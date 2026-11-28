@@ -11021,8 +11021,11 @@ namespace ndn_service_framework
                 if (packetCount > MAX_REQUEST_RESPONSE_SEGMENTS)
                     throw std::length_error("signed response manifest packet file capacity");
                 const auto diskLimit = packetCount * REQUEST_RESPONSE_PACKET_FILE_CHARGE;
+                const auto fetchTimeout =
+                    getRequestResponseManifestFetchTimeout(*reference.manifestSourceSegments);
                 postRequestScopedResponseBatch(
                     [this, groups = std::move(groups), sealContent, freshness, deadline, diskLimit,
+                     fetchTimeout,
                      mayCommit = std::move(mayCommit), ready = std::move(onReady),
                      finish = std::move(finishReference), failure, groupId = size_t{0},
                      retained = std::weak_ptr<RetainedPackets>{},
@@ -11073,7 +11076,7 @@ namespace ndn_service_framework
                             prepared = finish();
                             const std::lock_guard<std::mutex> lock(m_retainedPacketMutex);
                             scheduleRetainedPacketExpiry(saved, std::chrono::steady_clock::now() +
-                                2 * REQUEST_SCOPED_RESPONSE_FETCH_TIMEOUT);
+                                2 * fetchTimeout);
                             saved->visible = true;
                         }
                         catch (const std::exception& error) {

@@ -243,6 +243,18 @@ setFailure(RequestCryptoFailure* failure, RequestCryptoFailure value)
 
 } // namespace
 
+std::chrono::seconds
+getRequestResponseManifestFetchTimeout(uint32_t sourceSegments) noexcept
+{
+  constexpr auto GROUP_SIZE = SegmentManifestVerifier::MAX_SOURCE_PACKETS;
+  constexpr auto GROUP_BUDGET = std::chrono::seconds(8);
+  // Groups are fetched serially. Account for source packets and their signed index.
+  const auto bounded = std::min<std::uint64_t>(sourceSegments, MAX_REQUEST_RESPONSE_SEGMENTS);
+  const auto groups = (bounded + GROUP_SIZE - 1) / GROUP_SIZE;
+  const auto grouped = GROUP_BUDGET * static_cast<std::chrono::seconds::rep>(groups);
+  return std::max(REQUEST_SCOPED_RESPONSE_FETCH_TIMEOUT, grouped);
+}
+
 std::optional<RequestResponseManifestGroup>
 getRequestResponseManifestGroup(const LargeDataReference& reference,
                                 const RequestSecurityBinding& binding, uint32_t group)

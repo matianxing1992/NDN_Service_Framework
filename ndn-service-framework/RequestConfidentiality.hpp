@@ -23,6 +23,10 @@ inline constexpr std::uint64_t MAX_REQUEST_RESPONSE_SEGMENTS =
     MAX_REQUEST_RESPONSE_PACKET_FILE_BYTES / REQUEST_RESPONSE_PACKET_FILE_CHARGE;
 inline constexpr auto REQUEST_SCOPED_RESPONSE_FETCH_TIMEOUT = std::chrono::seconds(30);
 
+/** Bound reception of a signed response whose manifest groups are fetched in order. */
+std::chrono::seconds
+getRequestResponseManifestFetchTimeout(uint32_t sourceSegments) noexcept;
+
 /** Canonical, non-secret binding for one request attempt or stream event. */
 struct RequestSecurityBinding
 {

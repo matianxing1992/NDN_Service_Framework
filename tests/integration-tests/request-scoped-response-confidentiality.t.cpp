@@ -873,6 +873,18 @@ BOOST_AUTO_TEST_CASE(SignedManifestResponseAuthenticatesMultipleGroupsThroughPro
   runFullRuntimeResponseCase(true, false, {}, 8194, {}, StagingPolicy::NONE, true);
 }
 
+BOOST_AUTO_TEST_CASE(SignedManifestResponseFetchBudgetAccountsForSequentialGroups)
+{
+  const auto groupSize = SegmentManifestVerifier::MAX_SOURCE_PACKETS;
+  BOOST_CHECK_EQUAL(getRequestResponseManifestFetchTimeout(groupSize).count(), 30);
+  BOOST_CHECK_EQUAL(getRequestResponseManifestFetchTimeout(4 * groupSize + 1).count(), 40);
+  // The 720p RGB response used 66,001 source segments.
+  BOOST_CHECK_EQUAL(getRequestResponseManifestFetchTimeout(66001).count(), 136);
+  const auto maxSegments = static_cast<uint32_t>(MAX_REQUEST_RESPONSE_SEGMENTS);
+  BOOST_CHECK_EQUAL(getRequestResponseManifestFetchTimeout(UINT32_MAX).count(),
+                    getRequestResponseManifestFetchTimeout(maxSegments).count());
+}
+
 BOOST_AUTO_TEST_CASE(SignedManifestResponseLeavesCapacityForNextCollaboration)
 {
   runFullRuntimeResponseCase(true, false, {}, 9000, {}, StagingPolicy::NONE, true, true);
