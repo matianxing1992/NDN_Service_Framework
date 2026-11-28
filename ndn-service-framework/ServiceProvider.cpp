@@ -11075,8 +11075,13 @@ namespace ndn_service_framework
                                 throw std::runtime_error("signed response manifest retention expired");
                             prepared = finish();
                             const std::lock_guard<std::mutex> lock(m_retainedPacketMutex);
-                            scheduleRetainedPacketExpiry(saved, std::chrono::steady_clock::now() +
-                                2 * fetchTimeout);
+                            // Keep the originals for as long as a renewing Requester may
+                            // still fetch them: the geometry deadline plus the bounded
+                            // renewal budget, never past the invocation deadline.
+                            const auto retentionDeadline = std::min(
+                              deadline, std::chrono::steady_clock::now() + fetchTimeout +
+                                          REQUEST_RESPONSE_FETCH_RENEW_TOTAL);
+                            scheduleRetainedPacketExpiry(saved, retentionDeadline);
                             saved->visible = true;
                         }
                         catch (const std::exception& error) {

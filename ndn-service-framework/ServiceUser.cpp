@@ -13194,6 +13194,8 @@ namespace ndn_service_framework
           << " elapsed_ms=" << (active ? nowMilliseconds() - active->fetchStartedMs : 0));
         finish("large response fetch timed out");
       };
+      owner->fetchDeadlineMs = static_cast<std::int64_t>(owner->fetchStartedMs) +
+                               static_cast<std::int64_t>(fetchTimeout.count()) * 1000;
       owner->deadline = m_scheduler.schedule(
         ndn::time::seconds(fetchTimeout.count()), [timedOut] { timedOut(); });
 
@@ -13207,7 +13209,9 @@ namespace ndn_service_framework
       const int lifetimeMs = std::max(50,
         intEnvOrDefault("NDNSF_RESPONSE_LARGE_INTEREST_LIFETIME_MS", 4000));
       const auto consume = [this, weakOwner, current, authority, serviceName, timedOut,
-                             & reference](const ndn::Block& block) {
+                             fetchTimeout, name = reference->dataName,
+                             expectedSegments = reference->manifestSourceSegments.value_or(0)]
+                             (const ndn::Block& block) {
         const auto active = weakOwner.lock();
         if (!active || active->terminal || !active->error.empty()) return;
         if (!current() ||
@@ -13248,19 +13252,33 @@ namespace ndn_service_framework
         // deadline in bounded increments instead of failing a healthy transfer;
         // once it stalls the ordinary deadline fires. This also emits the
         // progress the operator needs to see which side is slow.
-        const auto elapsedMs = nowMilliseconds() - active->fetchStartedMs;
+        const auto now = nowMilliseconds();
+        const auto elapsedMs = now - active->fetchStartedMs;
         constexpr auto RENEW_AFTER_SEGMENTS = std::uint64_t{256};
-        constexpr auto RENEW_WINDOW_SECONDS = std::int64_t{10};
-        constexpr auto FETCH_HARD_LIMIT_MS = std::int64_t{600000};
-        if (active->receivedSegments % RENEW_AFTER_SEGMENTS == 0 &&
-            elapsedMs + RENEW_WINDOW_SECONDS * 1000 < FETCH_HARD_LIMIT_MS) {
-          active->deadline = m_scheduler.schedule(ndn::time::seconds(RENEW_WINDOW_SECONDS),
-            [timedOut] { timedOut(); });
+        const auto renewWindowMs =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+            REQUEST_RESPONSE_FETCH_RENEW_WINDOW).count();
+        const auto hardLimitMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+          REQUEST_RESPONSE_FETCH_RENEW_TOTAL + fetchTimeout).count();
+        const auto remainingMs = active->fetchDeadlineMs - static_cast<std::int64_t>(now);
+        if (active->receivedSegments % RENEW_AFTER_SEGMENTS == 0 && remainingMs > 0 &&
+            remainingMs < renewWindowMs && elapsedMs + renewWindowMs < hardLimitMs) {
+          // Extend to one window from now; this never shortens the deadline that
+          // the response geometry already granted.
+          auto nextDeadline = now + renewWindowMs;
+          if (keys->expiresAtMs != 0)
+            nextDeadline = std::min(nextDeadline, keys->expiresAtMs);
+          if (nextDeadline > active->fetchDeadlineMs) {
+            active->fetchDeadlineMs = nextDeadline;
+            active->deadline = m_scheduler.schedule(
+              ndn::time::milliseconds(nextDeadline - static_cast<std::int64_t>(now)),
+              [timedOut] { timedOut(); });
+          }
         }
         if (active->receivedSegments % 1024 == 0) {
-          NDN_LOG_INFO("NDNSF_REQUEST_SCOPED_RESPONSE_PROGRESS name=" << reference->dataName
+          NDN_LOG_INFO("NDNSF_REQUEST_SCOPED_RESPONSE_PROGRESS name=" << name
             << " received=" << active->receivedSegments
-            << " expected_segments=" << (reference->manifestSourceSegments.value_or(0))
+            << " expected_segments=" << expectedSegments
             << " expected_bytes=" << active->expectedBytes
             << " elapsed_ms=" << elapsedMs);
         }

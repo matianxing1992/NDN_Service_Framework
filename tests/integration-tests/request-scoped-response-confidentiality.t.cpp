@@ -10,6 +10,7 @@
 #include "ndn-service-framework/utils.hpp"
 
 #include <ndn-cxx/security/key-params.hpp>
+#include <ndn-cxx/util/logging.hpp>
 #include <ndn-cxx/security/signing-helpers.hpp>
 #include <ndn-cxx/security/verification-helpers.hpp>
 #include <ndn-cxx/util/dummy-client-face.hpp>
@@ -869,6 +870,26 @@ BOOST_AUTO_TEST_CASE(SignedManifestResponseAuthenticatesMultipleGroupsThroughPro
       ::setenv(variable, previous->c_str(), 1);
     else
       ::unsetenv(variable);
+  });
+  runFullRuntimeResponseCase(true, false, {}, 8194, {}, StagingPolicy::NONE, true);
+}
+
+BOOST_AUTO_TEST_CASE(SignedManifestResponseProgressLoggingCoversManyGroups)
+{
+  // The progress line dereferences the response geometry once per 1,024 segments.
+  // Evaluating it must be safe after the fetch setup returns (the callback only
+  // keeps copies of the name and segment count) and the multi-group case must
+  // still complete with INFO logging enabled.
+  constexpr auto chunkVariable = "NDNSF_REQUEST_SCOPED_RESPONSE_CHUNK_BYTES";
+  const char* previousChunk = std::getenv(chunkVariable);
+  const auto savedChunk = previousChunk ? std::optional<std::string>(previousChunk) : std::nullopt;
+  BOOST_REQUIRE_EQUAL(::setenv(chunkVariable, "2", 1), 0);
+  ndn::util::Logging::setLevel("ndn_service_framework.ServiceUser=INFO");
+  const auto restore = ndn::make_scope_exit([&] {
+    if (savedChunk)
+      ::setenv(chunkVariable, savedChunk->c_str(), 1);
+    else
+      ::unsetenv(chunkVariable);
   });
   runFullRuntimeResponseCase(true, false, {}, 8194, {}, StagingPolicy::NONE, true);
 }

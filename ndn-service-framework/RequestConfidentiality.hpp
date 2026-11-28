@@ -22,6 +22,13 @@ inline constexpr std::uint64_t REQUEST_RESPONSE_PACKET_FILE_CHARGE =
 inline constexpr std::uint64_t MAX_REQUEST_RESPONSE_SEGMENTS =
     MAX_REQUEST_RESPONSE_PACKET_FILE_BYTES / REQUEST_RESPONSE_PACKET_FILE_CHARGE;
 inline constexpr auto REQUEST_SCOPED_RESPONSE_FETCH_TIMEOUT = std::chrono::seconds(30);
+/** A progressing signed response extends its fetch deadline by one window.
+ *
+ * The fetch may keep renewing while segments keep arriving, but never past the
+ * absolute hard limit below. The Provider must retain the response originals
+ * for the same total budget so a renewing Requester cannot outlive them. */
+inline constexpr auto REQUEST_RESPONSE_FETCH_RENEW_WINDOW = std::chrono::seconds(10);
+inline constexpr auto REQUEST_RESPONSE_FETCH_RENEW_TOTAL = std::chrono::seconds(600);
 
 /** Bound reception of a signed response whose manifest groups are fetched in order. */
 std::chrono::seconds
