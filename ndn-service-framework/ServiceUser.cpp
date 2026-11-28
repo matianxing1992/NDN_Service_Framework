@@ -13181,12 +13181,21 @@ namespace ndn_service_framework
       }
       owner->keyId = keys->keyId;
       owner->expectedBytes = reference->plaintextSize;
+      owner->fetchStartedMs = nowMilliseconds();
       const auto fetchTimeout = reference->manifestSourceSegments ?
         getRequestResponseManifestFetchTimeout(*reference->manifestSourceSegments) :
         REQUEST_SCOPED_RESPONSE_FETCH_TIMEOUT;
+      const auto timedOut = [weakOwner, finish, name = reference->dataName,
+                             expected = reference->manifestSourceSegments.value_or(0)] {
+        const auto active = weakOwner.lock();
+        NDN_LOG_WARN("NDNSF_REQUEST_SCOPED_RESPONSE_TIMEOUT name=" << name
+          << " received=" << (active ? active->receivedSegments : 0)
+          << " expected_segments=" << expected
+          << " elapsed_ms=" << (active ? nowMilliseconds() - active->fetchStartedMs : 0));
+        finish("large response fetch timed out");
+      };
       owner->deadline = m_scheduler.schedule(
-        ndn::time::seconds(fetchTimeout.count()),
-        [finish] { finish("large response fetch timed out"); });
+        ndn::time::seconds(fetchTimeout.count()), [timedOut] { timedOut(); });
 
       // Finish outside the validation/data slot: SegmentFetcher is still
       // updating this window when it emits those two signals.
@@ -13197,7 +13206,8 @@ namespace ndn_service_framework
       };
       const int lifetimeMs = std::max(50,
         intEnvOrDefault("NDNSF_RESPONSE_LARGE_INTEREST_LIFETIME_MS", 4000));
-      const auto consume = [this, weakOwner, current, authority, serviceName](const ndn::Block& block) {
+      const auto consume = [this, weakOwner, current, authority, serviceName, timedOut,
+                             & reference](const ndn::Block& block) {
         const auto active = weakOwner.lock();
         if (!active || active->terminal || !active->error.empty()) return;
         if (!current() ||
@@ -13231,6 +13241,29 @@ namespace ndn_service_framework
         active->plaintext.insert(active->plaintext.end(), plaintext.begin(), plaintext.end());
         active->nonces.push_back(std::move(envelope.nonce));
         active->encodedBytes += block.size();
+        ++active->receivedSegments;
+        // A large signed response is fetched manifest group by manifest group,
+        // and real topology/bandwidth changes make a fixed deadline wrong in
+        // both directions. While the response keeps making progress, renew the
+        // deadline in bounded increments instead of failing a healthy transfer;
+        // once it stalls the ordinary deadline fires. This also emits the
+        // progress the operator needs to see which side is slow.
+        const auto elapsedMs = nowMilliseconds() - active->fetchStartedMs;
+        constexpr auto RENEW_AFTER_SEGMENTS = std::uint64_t{256};
+        constexpr auto RENEW_WINDOW_SECONDS = std::int64_t{10};
+        constexpr auto FETCH_HARD_LIMIT_MS = std::int64_t{600000};
+        if (active->receivedSegments % RENEW_AFTER_SEGMENTS == 0 &&
+            elapsedMs + RENEW_WINDOW_SECONDS * 1000 < FETCH_HARD_LIMIT_MS) {
+          active->deadline = m_scheduler.schedule(ndn::time::seconds(RENEW_WINDOW_SECONDS),
+            [timedOut] { timedOut(); });
+        }
+        if (active->receivedSegments % 1024 == 0) {
+          NDN_LOG_INFO("NDNSF_REQUEST_SCOPED_RESPONSE_PROGRESS name=" << reference->dataName
+            << " received=" << active->receivedSegments
+            << " expected_segments=" << (reference->manifestSourceSegments.value_or(0))
+            << " expected_bytes=" << active->expectedBytes
+            << " elapsed_ms=" << elapsedMs);
+        }
       };
       if (reference->manifestSourceSegments) {
         const auto window = std::clamp(

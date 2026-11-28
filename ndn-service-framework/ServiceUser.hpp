@@ -1681,6 +1681,8 @@ namespace ndn_service_framework{
               ndn::scheduler::ScopedEventId deadline;
               std::uint64_t expectedBytes = 0;
               std::uint64_t encodedBytes = 0;
+              std::uint64_t receivedSegments = 0;
+              std::uint64_t fetchStartedMs = 0;
               std::string keyId;
               std::string error;
               ndn::Buffer plaintext;
