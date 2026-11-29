@@ -572,36 +572,58 @@ readTurnSpecs(const ptree& config, const std::filesystem::path& base,
         "independent_requests requires turns without conversation_id");
     if (result.size() != 2)
       throw std::invalid_argument("independent_requests requires exactly two turns");
-    std::vector<std::filesystem::path> readOnlyPaths;
-    std::vector<std::filesystem::path> outputPaths;
-    for (const auto& turn : result) {
+    // A round writes its result with truncation before the later round reloads
+    // its own input and options, so every output is compared against every
+    // round's read-only files, not only the files of the round that owns it.
+    // The comparison is inode-based (existing refersToSameTurnFile helper), so
+    // a hard link, a relative/absolute spelling, or a symbolic link is caught.
+    struct PreflightFile
+    {
+      std::filesystem::path path;
+      std::string label;
+    };
+    const auto describe = [](const PreflightFile& file) {
+      return file.label + " " + file.path.string();
+    };
+    std::vector<PreflightFile> readOnlyFiles;
+    std::vector<PreflightFile> outputFiles;
+    for (std::size_t index = 0; index < result.size(); ++index) {
+      const auto& turn = result[index];
       if (turn.checkpoint)
         throw std::invalid_argument(
           "independent_requests forbids turn checkpoint_output_file");
-      readOnlyPaths.push_back(turn.input);
-      readOnlyPaths.push_back(turn.options);
+      const auto prefix = "turn " + std::to_string(index);
+      readOnlyFiles.push_back({turn.input, prefix + " input_file"});
+      readOnlyFiles.push_back({turn.options, prefix + " options_file"});
     }
     if (const auto statisticsFile = config.get_optional<std::string>("statistics_file")) {
       if (statisticsFile->empty())
         throw std::invalid_argument("statistics_file must not be empty");
       const auto path = relativeTo(base, *statisticsFile);
-      for (const auto& source : readOnlyPaths) {
-        if (refersToSameTurnFile(path, source, "independent request"))
+      for (const auto& source : readOnlyFiles) {
+        if (refersToSameTurnFile(path, source.path, "independent request"))
           throw std::invalid_argument(
-            "statistics_file cannot overwrite independent request input or options");
+            "statistics_file " + path.string() + " conflicts with independent request " +
+            describe(source));
       }
-      outputPaths.push_back(path);
+      outputFiles.push_back({path, "statistics_file"});
     }
-    for (const auto& turn : result) {
-      if (refersToSameTurnFile(turn.output, turn.input, "independent request") ||
-          refersToSameTurnFile(turn.output, turn.options, "independent request"))
-        throw std::invalid_argument(
-          "independent request output cannot overwrite its input or options");
-      for (const auto& previous : outputPaths) {
-        if (refersToSameTurnFile(turn.output, previous, "independent request"))
-          throw std::invalid_argument("independent request output paths must be unique");
+    for (std::size_t index = 0; index < result.size(); ++index) {
+      const PreflightFile output{result[index].output,
+        "turn " + std::to_string(index) + " output_file"};
+      for (const auto& source : readOnlyFiles) {
+        if (refersToSameTurnFile(output.path, source.path, "independent request"))
+          throw std::invalid_argument(
+            "independent request output " + describe(output) + " conflicts with " +
+            describe(source));
       }
-      outputPaths.push_back(turn.output);
+      for (const auto& previous : outputFiles) {
+        if (refersToSameTurnFile(output.path, previous.path, "independent request"))
+          throw std::invalid_argument(
+            "independent request output " + describe(output) + " conflicts with " +
+            describe(previous));
+      }
+      outputFiles.push_back(output);
     }
     // The two independent requests must not share a generation identity; a
     // missing identity is allocated per request by the native owner.
