@@ -164,7 +164,9 @@ df -B1 --output=size,avail /tmp /var/tmp
    与 `pp-1/pp-50.json`，输出目录可直接作为 `prepare-wan-video-run.py
    --checkpoint-workload` 的候选。用于把按整组件 `initializer_bytes` 虚高的预算
    换成按实测/分片的预算（例如 18 GiB/角色），再验证小卡（32 GiB）能否准入与执行。
-   预算不得低于实测峰值；一次通过后仍要完整成片与逐阶段验收。
+   预算不得低于实测峰值；一次通过后仍要完整成片与逐阶段验收。Hybrid 的单组件重绑入口是同目录的
+   `rebind-hybrid-dit.sbatch MODE BATCH_DIR CACHE IMAGE OUT_DIR WEIGHT_GIB`（MODE 为 `tp-pp` 或
+   `pp-tp`），它只重绑定 DiT 三角色并保留当前 graph 身份。
 7. **小卡角色预算按实测峰值核定**（2026-11-29 实测）：320p PP 一步在 RTX 5000 Ada（32,760 MiB）
    上单卡峰值约 12.7–15.8 GiB；把 DiT 三角色从 24 → 10 GiB 权重（总 22 GiB/角色）重绑后，
    3 张 32 GiB 卡完成 Hybrid(tp-pp/pp-tp) 一步，且与 3×H100、与纯 PP 布局的成片
@@ -174,7 +176,10 @@ df -B1 --output=size,avail /tmp /var/tmp
 8. **清理前先排除活跃作业**：任何 `/var/tmp` 或 `/tmp` 清理脚本必须先查
    `squeue -u $USER`（以及正在运行的 owner/child job id），跳过其依赖目录；只删除
    allowlist 内且确认不属于活跃作业的路径。2026-11-29 的清理因未做该检查，误删了
-   排队正式轮 `312902` 的 `/var/tmp` 运行时目录，导致其重投前即失效。
+   排队正式轮 `312902` 的 `/var/tmp` 运行时目录，导致其重投前即失效。维护版入口是
+   `Experiments/TigerCluster/adapters/slurm-apptainer/scripts/cleanup-run-tmp.sh`
+   `[--root DIR] [--dry-run]`：它只删 allowlist 内的 `wan271-*` 运行目录，跳过镜像/payload cache
+   以及任何名称含活跃 `squeue` 作业号的目录。
 9. 节点因 `SlurmdSpoolDir is full` 被 root 自动 `MIXED+DRAIN` 后，`pam_slurm_adopt`
    会拒绝无活动作业的 ssh，也不能提交新作业；需按官方优先级（UofM Wiki → 
    bigblue-FAQ Issues → `hpc-admins@memphis.edu` / TopDesk `https://umhelpdesk.memphis.edu`）
