@@ -1,0 +1,150 @@
+#ifndef NDNSF_DI_ADAPTERS_DEEPSEEK_DEEPSEEK_V41_FACTS_HPP
+#define NDNSF_DI_ADAPTERS_DEEPSEEK_DEEPSEEK_V41_FACTS_HPP
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace ndnsf::di::deepseek {
+
+/** How one DeepSeek-V4.1 layer builds attention over the compressed history.
+ *
+ * The official schedule uses plain sliding-window layers, CSA2 full-attention
+ * owners that create a new compression group, layers that reuse the group's
+ * compressed KV/index K, and re-index layers that recompute the current step's
+ * top-k from that group.  A layer's mode is a model fact; the splitter never
+ * infers it from graph shape.
+ */
+enum class DeepSeekV41AttentionMode
+{
+  SWA,
+  FULL,
+  REUSE,
+  REINDEX,
+};
+
+/** Compression group a CSA2 layer belongs to. */
+enum class DeepSeekV41CompressionMode
+{
+  NONE,
+  RATIO_1,
+  RATIO_2,
+};
+
+/** Physical validity rule of one declared persistent state slot. */
+enum class DeepSeekV41ValidRegionKind
+{
+  /** Independent sliding-window ring; `capacity` is the physical slot count. */
+  WINDOW,
+  /** Compressed-history buffer; `ratio` selects the compression group. */
+  COMPRESSED_GROUP,
+  /** Explicit length/cursor counter; `capacity` is its exclusive bound. */
+  COUNT,
+  /** Verified normalized Engram ID prefix tail; `capacity` is the n-gram bound. */
+  PREFIX_TAIL,
+};
+
+const char*
+toString(DeepSeekV41AttentionMode mode) noexcept;
+const char*
+toString(DeepSeekV41CompressionMode mode) noexcept;
+const char*
+toString(DeepSeekV41ValidRegionKind kind) noexcept;
+/** Compression group size of a declared mode; zero for `NONE`. */
+std::uint64_t
+compressionRatio(DeepSeekV41CompressionMode mode) noexcept;
+
+/** One expected persistent state slot of a layer.
+ *
+ * `name`, `dtype` and `shape` must match the sealed source export; the valid
+ * region describes which part of the fixed-capacity tensor is live.  The
+ * candidate carries the same tuple, so a state swap or silently changed shape
+ * cannot survive candidate validation.
+ */
+struct DeepSeekV41StateSlot
+{
+  std::string name;
+  std::string dtype;
+  std::vector<std::int64_t> shape;
+  DeepSeekV41ValidRegionKind validRegion = DeepSeekV41ValidRegionKind::COUNT;
+  std::uint64_t capacity = 0;
+  std::uint64_t ratio = 0;
+};
+
+/** Model facts of one decoder layer, including its source graph node ownership.
+ *
+ * Producers are named layers, never inferred from ordering: a `REUSE` layer
+ * names the `FULL` owner of its compression group, and a candidate-mask
+ * consumer names the layer that produced the mask.  This is what lets the
+ * splitter reject a cut that would separate a consumer from its producer.
+ */
+struct DeepSeekV41LayerFacts
+{
+  std::uint64_t index = 0;
+  DeepSeekV41AttentionMode attention = DeepSeekV41AttentionMode::SWA;
+  DeepSeekV41CompressionMode compression = DeepSeekV41CompressionMode::NONE;
+  bool engram = false;
+  std::vector<std::string> nodes;
+  std::optional<std::uint64_t> kvProducer;
+  std::optional<std::uint64_t> indexKProducer;
+  std::optional<std::uint64_t> candidateMaskProducer;
+  bool indexSource = false;
+  bool candidateSource = false;
+  bool candidateConsumer = false;
+  std::vector<DeepSeekV41StateSlot> stateSlots;
+};
+
+/** Engram layout facts: producer layers and the normalizer/hash layout identity. */
+struct DeepSeekV41EngramFacts
+{
+  std::vector<std::uint64_t> layers;
+  std::string layout;
+};
+
+/** Versioned `DEEPSEEK_V41` model facts section of the catalog.
+ *
+ * The section is bound to the catalog's `native-canonical` identity.  Every
+ * other member of this type is read from the authenticated section; absent or
+ * contradictory facts are rejected instead of being defaulted, because a
+ * silently completed state table would change what a role may execute.
+ */
+struct DeepSeekV41Facts
+{
+  static constexpr const char* SCHEMA = "ndnsf-di-deepseek-v41-facts-v1";
+
+  std::string schema;
+  std::string adapterId;
+  std::string modelName;
+  std::string revision;
+  std::uint64_t layerCount = 0;
+  std::uint64_t hiddenSize = 0;
+  DeepSeekV41EngramFacts engram;
+  std::uint64_t nonModelInputMaxBytes = 0;
+  std::uint64_t nonModelInputMaxTensors = 0;
+  std::vector<DeepSeekV41LayerFacts> layers;
+  /** Whole-layer cut points admitted for pipeline candidates; strictly increasing. */
+  std::vector<std::uint64_t> legalWholeLayerCuts;
+
+  void validate() const;
+  const DeepSeekV41LayerFacts& layerAt(std::uint64_t index) const;
+  /** Describe the producers a cut would separate; empty when the cut is dependency-safe. */
+  std::string dependencyConflict(std::uint64_t cut) const;
+  /** Cut points that the declared producers make dependency-safe.
+   *
+   * A cut is safe when no layer at or after it names a producer before it, and
+   * it starts a new dependency horizon (`FULL` owner) or the terminal pure-SWA
+   * run.  The declared `legalWholeLayerCuts` must be a subset; a catalog that
+   * admits a cut outside this set contradicts its own layer facts.
+   */
+  std::vector<std::uint64_t> derivedLegalWholeLayerCuts() const;
+
+  std::string canonicalJson() const;
+  std::string digest() const;
+  /** Decode and strictly validate the versioned facts section. */
+  static DeepSeekV41Facts fromJson(const std::string& json);
+};
+
+} // namespace ndnsf::di::deepseek
+
+#endif // NDNSF_DI_ADAPTERS_DEEPSEEK_DEEPSEEK_V41_FACTS_HPP

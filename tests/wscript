@@ -1084,6 +1084,8 @@ def build(bld):
         bld.path.parent.ant_glob(
             'NDNSF-DistributedInference/cpp/adapters/qwen/*.cpp') + \
         bld.path.parent.ant_glob(
+            'NDNSF-DistributedInference/cpp/adapters/deepseek/*.cpp') + \
+        bld.path.parent.ant_glob(
             'NDNSF-DistributedInference/cpp/adapters/wan/*.cpp')
 
     # Run publication counterexamples against the complete production DI
@@ -1425,6 +1427,23 @@ def build(bld):
                 source=[bld.path.parent.find_node('tests/main.cpp'),
                         bld.path.find_node('unit-tests/di-whole-region-stateful.t.cpp'),
                         bld.path.find_node('unit-tests/di-deepseek-v41-toy.t.cpp')],
+                includes=framework_includes,
+                use='ndnsf-distributed-inference ndn-service-framework ' +
+                    framework_use + ' ONNXRUNTIME',
+                defines=['HAVE_TESTS',
+                         'NDNSF_TEST_SOURCE_DIR="%s"' % bld.srcnode.abspath()],
+                cxxflags=['-fPIC', '-O0', '-g0'],
+                linkflags=['-Wl,--no-relax'],
+                rpath=[bld.bldnode.abspath()], install_path=None)
+
+    # Spec272 T02 batch 1: the DeepSeek-V4.1 whole-layer split strategy and its
+    # versioned model facts.  The case bodies use synthetic descriptors, graphs
+    # and facts JSON, so the selector needs no model asset and stays a fast CPU
+    # unit check.
+    bld.program(target='../spec272-deepseek-split',
+                name='spec272-deepseek-split',
+                source=[bld.path.parent.find_node('tests/main.cpp'),
+                        bld.path.find_node('unit-tests/deepseek-v41-split.t.cpp')],
                 includes=framework_includes,
                 use='ndnsf-distributed-inference ndn-service-framework ' +
                     framework_use + ' ONNXRUNTIME',
@@ -2038,6 +2057,7 @@ def build(bld):
                             'NDNSF-DistributedInference/cpp/adapters/onnx/*.cpp',
                             'NDNSF-DistributedInference/cpp/adapters/yolo/*.cpp',
                             'NDNSF-DistributedInference/cpp/adapters/qwen/*.cpp',
+                            'NDNSF-DistributedInference/cpp/adapters/deepseek/*.cpp',
                         ]) +
                         [bld.path.parent.find_node('examples/DI_NetworkProbeCalibration.cpp'),
                          # The ONNX reference oracle is a library (no `main`), and one unit case
