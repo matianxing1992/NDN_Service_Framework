@@ -3,11 +3,16 @@ import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain';
 import { z } from 'zod';
 import { AuditManager, AuditError } from './audit-manager.js';
 import { rm } from 'node:fs/promises';
-import { runCodex, checkCodex, readAuditModels } from './codex-runner.js';
+import { runCodex, checkCodex } from './codex-runner.js';
+import { runAgy, checkAgy } from './antigravity-runner.js';
+import { loadAuditCatalog } from './model-catalog.js';
+import { engineOf } from './engines.js';
 import { createSnapshot, checkSnapshotCurrent, describeBasis, resolveAuditWorkspace,
   createAuditScratch } from './snapshot.js';
 import { reviewDocumentChanges, applyDocumentChange } from './document-changes.js';
 import { serializeConversation } from './conversation.js';
+import { normalizeCrossSession, selectCrossSessions, serializeCrossSessions }
+  from './cross-session.js';
 import { readCodexSelection } from './model-observation.js';
 import { GoalGuard } from './goal-guard.js';
 
@@ -20,9 +25,12 @@ const initializers = [];
 export default class CodexAudit extends TypertRemoteService {
   static inject = ['agents', 'sessionQuery', 'storageDomain', 'typertGateway'];
 
-  constructor(ctx) {
+  constructor(ctx, options = {}) {
     super(ctx, 'codexAudit', { namespace: 'codexAudit' });
     for (const initializer of initializers) initializer.call(this);
+    // A caller may supply the model catalog (tests, or a future fixed profile);
+    // otherwise the host reads both CLI engines' own lists at startup.
+    this.catalogLoader = options.catalog ?? (() => loadAuditCatalog());
     this.timer = null;
     this.closing = false;
     this.ready = this.initialize().catch(error => {
@@ -43,8 +51,11 @@ export default class CodexAudit extends TypertRemoteService {
   async initialize() {
     this.domain = await this.ctx.storageDomain.open(spec);
     const table = this.domain.table('state');
+    // Both VS Code agent extensions' models are selectable; a signed-out
+    // Antigravity CLI keeps its bundled list and reports that state to the panel.
+    this.catalog = await this.catalogLoader();
     this.manager = new AuditManager({
-      models: await readAuditModels(),
+      models: this.catalog.models,
       load: async () => table.get('history'), save: value => table.put('history', value),
       active: id => this.auditEligible(id),
       captureBaseline: async id => {
@@ -64,13 +75,27 @@ export default class CodexAudit extends TypertRemoteService {
             '包括公开资源下载、数据库选型、依赖安装和配置；给出 DSH 可执行的步骤及验证。' +
             '只有缺少无法从已授权来源取得的私有凭据、付费授权、用户独有信息或真正无替代的外部条件时才等待，' +
             '不要建议绕过权限、安全检查或验收标准。用 blockedRecovery 返回解阻决策。' : '';
+          const crossSession = await this.collectCrossSessions(cut, settings.crossSession, signal);
           return await createSnapshot({ cwd: cut.header.cwd, seq: cut.cursor,
             conversation: serializeConversation(cut.events), prompt: record.prompt + blockedPrompt, signal,
-            period, trigger: record.trigger, intervalHours: settings.intervalHours });
+            period, trigger: record.trigger, intervalHours: settings.intervalHours, crossSession });
         } finally { cut[Symbol.dispose](); }
       },
       run: async request => {
-        const result = await runCodex(request);
+        const engine = request.record?.engine ?? engineOf(this.manager.models, request.settings.model);
+        const result = engine === 'agy' ? await runAgy(request) : await runCodex(request);
+        if (engine === 'agy') {
+          // The Antigravity CLI exposes no per-turn model record to compare
+          // against, so the panel states that instead of implying confirmation.
+          const observation = { status: 'unavailable', source: 'antigravity-cli',
+            threadId: result.threadId ?? null,
+            reason: result.threadId ?
+              'Antigravity CLI 未提供可核对的模型与思考等级记录。' :
+              'Antigravity CLI 未返回会话标识，无法核对实际模型。' };
+          result.modelObservation = observation;
+          request.record.modelObservation = observation;
+          if (result.threadId) request.record.conversationId = result.threadId;
+        }
         try { result.documentChanges = reviewDocumentChanges(result.documentChanges, request.snapshot); }
         catch (error) {
           result.documentChanges = [];
@@ -216,6 +241,48 @@ export default class CodexAudit extends TypertRemoteService {
       const goal = this.ctx.get('goals')?.get(agent);
       return goal?.phase === 'active' && goal.id === settings.goalId;
     } catch { return false; }
+  }
+
+  /**
+   * Read other same-workspace sessions as bounded background evidence.
+   * A session that cannot be read is kept in the manifest as a failure instead of
+   * failing the audit; nothing here widens the focused window.
+   */
+  async collectCrossSessions(primaryCut, config, signal) {
+    const settings = normalizeCrossSession(config);
+    if (!settings.enabled) return null;
+    // Cross-session background is supplementary: a host without the corpus API, or a
+    // corpus read failure, must not fail an audit that could otherwise run.
+    if (typeof this.ctx.sessionQuery.listSessions !== 'function') return null;
+    let records;
+    try { records = await this.ctx.sessionQuery.listSessions(signal); }
+    catch (error) {
+      if (signal?.aborted) throw error;
+      this.ctx.logger?.warn?.(`codex-audit: cross-session list failed: ${error?.message ?? error}`);
+      return null;
+    }
+    const selected = selectCrossSessions(records, { cwd: primaryCut.header.cwd,
+      excludeId: primaryCut.header.id, now: Date.now(),
+      windowHours: settings.windowHours, maxSessions: settings.maxSessions });
+    if (!selected.length) return null;
+    const sessions = [];
+    const failures = [];
+    for (const header of selected) {
+      signal?.throwIfAborted();
+      try {
+        const cut = await this.ctx.sessionQuery.observeSession(header.id, { signal, projectionMode: 'none' });
+        try { sessions.push({ id: header.id, createdAt: header.createdAt, events: cut.events }); }
+        finally { cut[Symbol.dispose](); }
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        failures.push({ id: header.id, createdAt: header.createdAt, totalEvents: 0,
+          includedEvents: 0, bytes: 0, truncated: false,
+          error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    const result = serializeCrossSessions(sessions, { maxBytes: settings.maxBytes });
+    for (const failure of failures) result.included.push(failure);
+    return result.text || failures.length ? result : null;
   }
 
   async deliver(record) {
@@ -385,7 +452,7 @@ export default class CodexAudit extends TypertRemoteService {
       } finally { cut[Symbol.dispose](); }
     }
     const settings = this.manager.publicSettings(sessionId);
-    return { settings, models: this.manager.models,
+    return { settings, models: this.manager.models, engines: this.catalog?.agy ?? null,
       efforts: this.manager.models.find(model => model.id === settings.model)?.efforts ?? [],
       guard: await this.guard.view(sessionId),
       records, total: all.length, offset,
@@ -426,11 +493,18 @@ export default class CodexAudit extends TypertRemoteService {
       await this.guard.resume(sessionId, request.goalRef);
     } else if (action === 'configure') {
       const patch = {};
-      for (const key of ['enabled', 'intervalHours', 'codexPath', 'model', 'effort']) {
+      for (const key of ['enabled', 'intervalHours', 'codexPath', 'agyPath', 'model', 'effort',
+        'crossSession']) {
         if (Object.hasOwn(request, key)) patch[key] = request[key];
       }
       if (patch.codexPath !== undefined && typeof patch.codexPath !== 'string') throw new Error('Invalid Codex path');
-      if (patch.enabled) await checkCodex(patch.codexPath ?? this.manager.settings(sessionId).codexPath);
+      if (patch.agyPath !== undefined && typeof patch.agyPath !== 'string') throw new Error('Invalid Antigravity path');
+      if (patch.enabled) {
+        const settings = this.manager.settings(sessionId);
+        const engine = engineOf(this.manager.models, patch.model ?? settings.model);
+        if (engine === 'agy') await checkAgy(patch.agyPath ?? settings.agyPath, { models: false });
+        else await checkCodex(patch.codexPath ?? settings.codexPath);
+      }
       await this.manager.configure(sessionId, patch);
       this.lastError = null;
     } else if (action === 'check') {
@@ -441,8 +515,24 @@ export default class CodexAudit extends TypertRemoteService {
         finally { cut[Symbol.dispose](); }
         const scratch = await createAuditScratch(cwd);
         await rm(scratch, { recursive: true, force: true });
-        const { binary, provider } = await checkCodex(this.manager.settings(sessionId).codexPath, { cwd });
-        return { cwd, codexPath: binary, provider: provider.id };
+        const settings = this.manager.settings(sessionId);
+        const engine = engineOf(this.manager.models, settings.model);
+        if (engine === 'agy') {
+          const check = await checkAgy(settings.agyPath, { cwd });
+          if (check.models?.length) {
+            // Signing in later should refresh the selector without a host restart.
+            this.manager.models = [...this.manager.models.filter(model => model.engine !== 'agy'),
+              ...check.models];
+            this.catalog.agy = { ...this.catalog.agy, available: true, source: 'live',
+              reason: null, binary: check.binary };
+          }
+          return { cwd, engine, agyPath: check.binary, modelCount: check.models?.length ?? 0,
+            authenticated: check.authenticated,
+            note: check.authenticated ? '已读取账户可用模型，审计模型列表已刷新。' :
+              'Antigravity CLI 未登录：面板显示内置模型清单，实际执行前需要在终端运行 agy 完成登录。' };
+        }
+        const { binary, provider } = await checkCodex(settings.codexPath, { cwd });
+        return { cwd, engine, codexPath: binary, provider: provider.id };
       }
       catch (error) { return { error: { code: error.code, message: error.message, remedy: error.remedy } }; }
     } else if (action === 'skip-next') {

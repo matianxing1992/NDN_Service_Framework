@@ -312,6 +312,8 @@ test('upgrade updates only the exact legacy default and never rewrites historica
 });
 
 test('opening old settings preserves the selected audit model without rewriting history', async () => {
+  // A stored selection outside the current catalog keeps its own effort instead
+  // of being silently rewritten to the new default.
   const oldSettings = { enabled: true, intervalHours: 3, nextDue: 7000,
     model: 'gpt-6.1-sol', effort: 'xhigh', prompt: 'custom instruction' };
   const historical = { id: 'old', status: 'completed',
@@ -321,18 +323,29 @@ test('opening old settings preserves the selected audit model without rewriting 
       records: [{ ...historical }] }),
     run: async ({ settings }) => {
       assert.equal(settings.model, oldSettings.model);
-      assert.equal(settings.effort, AUDIT_EFFORT);
-      return { report: 'audit using new selection' };
+      assert.equal(settings.effort, oldSettings.effort);
+      return { report: 'audit using the stored selection' };
     },
   });
-  const expected = oldSettings;
+  // Reading settings supplies the cross-session defaults without rewriting stored state.
+  const expected = { ...oldSettings, crossSession: { enabled: true, windowHours: 24,
+    maxSessions: 5, maxBytes: 4 * 1024 * 1024 } };
   assert.deepEqual(f.manager.publicSettings('s'), { ...expected, auditWindow: null });
-  assert.deepEqual(f.durable().sessions.s, expected);
+  assert.deepEqual(f.durable().sessions.s, oldSettings);
   const next = await f.manager.start('s');
   assert.equal(next.status, 'completed');
   assert.equal(next.model, oldSettings.model);
-  assert.equal(next.effort, AUDIT_EFFORT);
+  assert.equal(next.effort, oldSettings.effort);
+  assert.equal(next.engine, 'codex');
   assert.deepEqual(f.durable().records[0], historical);
+});
+
+test('a new session defaults to the Codex model at high effort', async () => {
+  const f = await fixture({});
+  const settings = f.manager.settings('fresh');
+  assert.equal(settings.model, AUDIT_MODEL);
+  assert.equal(settings.effort, 'high');
+  assert.equal(AUDIT_MODEL, 'gpt-6.2-sol');
 });
 
 test('host close prevents a delayed activation from re-enabling its disposed manager', async () => {

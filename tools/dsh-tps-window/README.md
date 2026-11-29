@@ -41,7 +41,7 @@ and `npm pack --ignore-scripts`. Install the tarball with
 `dsh-tps-window` occurs once in the Web profile's `dsh.profile.bundles` and
 restart the service through its existing owner.
 
-The supported host is DSH `0.2.2-rc.1` with Cordis `4.1.0`. The Web loader
+The supported host is DSH `^0.2.2-rc.1` with Cordis `4.1.0`. The Web loader
 supplies React and the host supplies session events and authenticated Web routes.
 The speed display needs no Codex CLI, credentials for quota providers, Codex
 Audit plugin, or NDNSF checkout. Optional quota readings use the corresponding

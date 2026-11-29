@@ -15,7 +15,8 @@ test('the audit catalog exposes listed Codex models and only their declared effo
       supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'high' }, { effort: 'bogus' }] };
     await writeFile(path, JSON.stringify({ models: [model, { ...model, slug: 'hidden', visibility: 'hide' }] }));
     assert.deepEqual(await readAuditModels(root),
-      [{ id: 'gpt-6.2-astra', efforts: ['medium', 'high'], defaultEffort: 'high' }]);
+      [{ id: 'gpt-6.2-astra', engine: 'codex', label: 'gpt-6.2-astra',
+        efforts: ['medium', 'high'], defaultEffort: 'high' }]);
     await writeFile(path, 'partial cache');
     assert.equal((await readAuditModels(root))[0].id, 'gpt-6.2-sol');
   } finally { await rm(root, { recursive: true, force: true }); }

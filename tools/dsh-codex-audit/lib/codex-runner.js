@@ -21,7 +21,8 @@ export async function readAuditModels(root = codexHomePath()) {
       const levels = Array.isArray(model.supported_reasoning_levels) ? model.supported_reasoning_levels : [];
       const efforts = [...new Set(levels.map(level => level?.effort).filter(level =>
         ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(level)))];
-      if (efforts.length) options.set(model.slug, { id: model.slug, efforts,
+      if (efforts.length) options.set(model.slug, { id: model.slug, engine: 'codex',
+        label: model.slug, efforts,
         defaultEffort: efforts.includes(model.default_reasoning_level) ? model.default_reasoning_level : efforts[0] });
     }
     return options.size ? [...options.values()] : DEFAULT_MODELS;
@@ -49,7 +50,7 @@ export function classifyFailure(message) {
 
 // No shell interpolation; the child owns its process group, deadline and output bounds.
 export function execute(binary, args, { cwd, input = '', signal, timeoutMs = 3600000,
-  processName = 'Codex', env } = {}) {
+  processName = 'Codex', env, classify } = {}) {
   return new Promise((resolve, reject) => {
     let child;
     let stdout = '';
@@ -93,8 +94,13 @@ export function execute(binary, args, { cwd, input = '', signal, timeoutMs = 360
       if (failure) reject(failure);
       else if (code !== 0) {
         const message = (stderr || stdout || `${processName} exit ${code ?? killedBy}`).trim();
-        reject(processName === 'Git' ? new AuditError('GIT_EXECUTION', message.slice(0, 2000),
-          '检查 DSH Host 上 Git 工作区的可读性和配置。') : classifyFailure(message));
+        const error = processName === 'Git' ? new AuditError('GIT_EXECUTION', message.slice(0, 2000),
+          '检查 DSH Host 上 Git 工作区的可读性和配置。') :
+          (classify ?? classifyFailure)(message);
+        // Engines that report a structured failure on stdout keep it for their parser.
+        error.stdout = stdout;
+        error.stderr = stderr;
+        reject(error);
       }
       else resolve({ stdout, stderr });
     });
