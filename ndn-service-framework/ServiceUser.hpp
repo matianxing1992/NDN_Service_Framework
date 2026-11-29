@@ -1682,9 +1682,10 @@ namespace ndn_service_framework{
               std::uint64_t expectedBytes = 0;
               std::uint64_t encodedBytes = 0;
               std::uint64_t receivedSegments = 0;
-              std::uint64_t fetchStartedMs = 0;
-              std::int64_t fetchDeadlineMs = 0;
-              std::int64_t lastRenewalMs = 0;
+              std::chrono::steady_clock::time_point fetchStarted;
+              std::chrono::steady_clock::time_point fetchDeadline;
+              std::chrono::steady_clock::time_point lastRenewal;
+              std::int64_t keyRemainingMs = 0;
               std::string keyId;
               std::string error;
               ndn::Buffer plaintext;

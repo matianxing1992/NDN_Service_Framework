@@ -13181,23 +13181,36 @@ namespace ndn_service_framework
       }
       owner->keyId = keys->keyId;
       owner->expectedBytes = reference->plaintextSize;
-      owner->fetchStartedMs = nowMilliseconds();
+      owner->fetchStarted = std::chrono::steady_clock::now();
+      owner->lastRenewal = owner->fetchStarted;
+      // All fetch timers use the steady clock. The invocation key expiry is the
+      // only wall-clock bound: convert it once into a relative budget so an NTP
+      // step cannot stop renewal or underflow elapsed time.
+      const auto wallNow = nowMilliseconds();
+      const auto keyExpiry = keys->expiresAtMs;
+      owner->keyRemainingMs = keyExpiry > wallNow ?
+        static_cast<std::int64_t>(keyExpiry - wallNow) : std::int64_t{0};
       const auto fetchTimeout = reference->manifestSourceSegments ?
         getRequestResponseManifestFetchTimeout(*reference->manifestSourceSegments) :
         REQUEST_SCOPED_RESPONSE_FETCH_TIMEOUT;
+      const auto budgetMs = static_cast<std::int64_t>(fetchTimeout.count()) * 1000;
+      const auto keyBudgetMs = budgetMs;
+      const auto start = owner->fetchStarted;
       const auto timedOut = [weakOwner, finish, name = reference->dataName,
-                             expected = reference->manifestSourceSegments.value_or(0)] {
+                             expected = reference->manifestSourceSegments.value_or(0), start] {
         const auto active = weakOwner.lock();
+        const auto elapsed = active ?
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start).count() : 0;
         NDN_LOG_WARN("NDNSF_REQUEST_SCOPED_RESPONSE_TIMEOUT name=" << name
           << " received=" << (active ? active->receivedSegments : 0)
           << " expected_segments=" << expected
-          << " elapsed_ms=" << (active ? nowMilliseconds() - active->fetchStartedMs : 0));
+          << " elapsed_ms=" << elapsed);
         finish("large response fetch timed out");
       };
-      owner->fetchDeadlineMs = static_cast<std::int64_t>(owner->fetchStartedMs) +
-                               static_cast<std::int64_t>(fetchTimeout.count()) * 1000;
+      owner->fetchDeadline = start + std::chrono::milliseconds(keyBudgetMs);
       owner->deadline = m_scheduler.schedule(
-        ndn::time::seconds(fetchTimeout.count()), [timedOut] { timedOut(); });
+        ndn::time::milliseconds(keyBudgetMs), [timedOut] { timedOut(); });
 
       // Finish outside the validation/data slot: SegmentFetcher is still
       // updating this window when it emits those two signals.
@@ -13210,7 +13223,8 @@ namespace ndn_service_framework
         intEnvOrDefault("NDNSF_RESPONSE_LARGE_INTEREST_LIFETIME_MS", 4000));
       const auto consume = [this, weakOwner, current, authority, serviceName, timedOut,
                              fetchTimeout, name = reference->dataName,
-                             expectedSegments = reference->manifestSourceSegments.value_or(0)]
+                             expectedSegments = reference->manifestSourceSegments.value_or(0),
+                             renewable = reference->manifestSourceSegments.has_value()]
                              (const ndn::Block& block) {
         const auto active = weakOwner.lock();
         if (!active || active->terminal || !active->error.empty()) return;
@@ -13252,30 +13266,34 @@ namespace ndn_service_framework
         // deadline in bounded increments instead of failing a healthy transfer;
         // once it stalls the ordinary deadline fires. This also emits the
         // progress the operator needs to see which side is slow.
-        const auto now = nowMilliseconds();
-        const auto elapsedMs = now - active->fetchStartedMs;
+        const auto now = std::chrono::steady_clock::now();
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+          now - active->fetchStarted).count();
         const auto renewWindowMs =
           std::chrono::duration_cast<std::chrono::milliseconds>(
             REQUEST_RESPONSE_FETCH_RENEW_WINDOW).count();
-        const auto hardLimitMs = static_cast<std::int64_t>(
-          active->fetchStartedMs) + std::chrono::duration_cast<std::chrono::milliseconds>(
-            REQUEST_RESPONSE_FETCH_RENEW_TOTAL + fetchTimeout).count();
-        const auto remainingMs = active->fetchDeadlineMs - static_cast<std::int64_t>(now);
+        const auto hardLimitMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+          REQUEST_RESPONSE_FETCH_RENEW_TOTAL + fetchTimeout).count();
+        const auto remainingMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+          active->fetchDeadline - now).count();
         // Renew on any progress once the remaining window is shorter than one
         // renewal window. Renewal is throttled to once per second so a fast
         // fetch does not reschedule the timer for every segment; because the
         // check runs on every segment, a slow fetch that crosses a segment
         // multiple boundary can no longer fall into a fixed-checkpoint gap.
-        if (remainingMs > 0 && remainingMs < renewWindowMs &&
-            static_cast<std::int64_t>(now) - active->lastRenewalMs >= 1000) {
+        // The extended budget stays inside the same key-expiry transform.
+        if (renewable && remainingMs > 0 && remainingMs < renewWindowMs &&
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+              now - active->lastRenewal).count() >= 1000) {
+          const auto keyCapMs = active->keyRemainingMs > 0 ? active->keyRemainingMs : 0;
           const auto nextDeadline = renewRequestResponseFetchDeadline(
-            static_cast<std::int64_t>(now), active->fetchDeadlineMs, hardLimitMs,
-            static_cast<std::int64_t>(keys->expiresAtMs), renewWindowMs);
-          if (nextDeadline > active->fetchDeadlineMs) {
-            active->fetchDeadlineMs = nextDeadline;
-            active->lastRenewalMs = static_cast<std::int64_t>(now);
+            elapsedMs, static_cast<std::int64_t>(elapsedMs) + remainingMs, hardLimitMs,
+            keyCapMs, renewWindowMs);
+          if (nextDeadline > static_cast<std::int64_t>(elapsedMs) + remainingMs) {
+            active->fetchDeadline = active->fetchStarted + std::chrono::milliseconds(nextDeadline);
+            active->lastRenewal = now;
             active->deadline = m_scheduler.schedule(
-              ndn::time::milliseconds(nextDeadline - static_cast<std::int64_t>(now)),
+              ndn::time::milliseconds(nextDeadline - static_cast<std::int64_t>(elapsedMs)),
               [timedOut] { timedOut(); });
           }
         }
