@@ -125,7 +125,17 @@ df -B1 --output=size,avail /tmp /var/tmp
 
 1. **多 GB 的运行输出、轨迹、日志、成片一律写作业私有 `/tmp`**；作业结束前由 owner
    把需要保留的证据（成片、统计、回执）复制到 `/project` 的 run 目录，再退出。
-   作业私有 `/tmp` 会随作业销毁，不能当作持久证据目录。
+   作业私有 `/tmp` 会随作业销毁，不能当作持久证据目录。owner 在创建输出根之前必须
+   调用随包脚本复核白名单：
+
+   ```bash
+   python3 Experiments/TigerCluster/adapters/slurm-apptainer/scripts/require-run-output-root.py \
+       --path "$local" --job-bound
+   ```
+
+   默认只接受 `/tmp/ndnsf-di-*` 与 `/project/` 前缀；`/var/tmp`、`/home`、`/dev/shm`
+   和相对路径一律以 `RUN_OUTPUT_ROOT_POLICY_INVALID` 拒绝，需要额外根时显式传
+   `--allow <prefix>`。`--job-bound` 还要求路径内含当前 `SLURM_JOB_ID`。
 2. `/var/tmp` 只放**跨作业需要、体积小**的受控物件（SIF 构建根、分发镜像、临时包），
    写之前检查 `findmnt` 与 `df`；在 tmpfs/rootfs 节点上不能放多 GB 输出。
 3. 诊断脚本不要默认开启 `--capture-fixture-trace`；它会按轨迹产生数十 GB 输出。

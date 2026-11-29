@@ -69,6 +69,18 @@ class SlurmNodeScriptsTest(unittest.TestCase):
             finally:
                 link.unlink(missing_ok=True)
                 shutil.rmtree(target, ignore_errors=True)
+    def test_run_output_root_policy_rejects_node_system_roots(self):
+        for path in ('/var/tmp/wan271-run', '/home/tma1/run', 'relative/run', '/tmp/other-run'):
+            r=subprocess.run([str(ROOT/"require-run-output-root.py"),"--path",path],text=True,capture_output=True,check=False)
+            self.assertEqual(r.returncode,3,path)
+            self.assertIn("RUN_OUTPUT_ROOT", r.stderr)
+    def test_run_output_root_policy_accepts_job_bound_tmp(self):
+        r=subprocess.run([str(ROOT/"require-run-output-root.py"),"--path","/tmp/ndnsf-di-702/output","--job-bound"],
+                         env={**os.environ,"SLURM_JOB_ID":"702"},text=True,capture_output=True,check=False)
+        self.assertEqual(r.returncode,0,r.stderr); self.assertEqual(json.loads(r.stdout)["status"],"PASS")
+    def test_run_output_root_policy_accepts_explicit_project_prefix(self):
+        r=subprocess.run([str(ROOT/"require-run-output-root.py"),"--path","/project/tma1/wan271-cuda-308265/run"],text=True,capture_output=True,check=False)
+        self.assertEqual(r.returncode,0,r.stderr)
     def test_bounded_scratch_fsync(self):
         with tempfile.TemporaryDirectory(dir='/tmp',prefix='ndnsf-di-unit-') as d:
             r=subprocess.run([str(ROOT/"check-scratch.py"),"--path",d,"--bytes","1048576"],text=True,capture_output=True,check=False)
