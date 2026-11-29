@@ -9,6 +9,7 @@ from __future__ import annotations
 import configparser
 import copy
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -237,7 +238,7 @@ def load_deployment(path, *, prepare_only=False):
     config = _object(_read_json(source), "deployment", {
         "schema", "deployment_id", "release", "platform", "nodes", "actors",
         "network", "security", "storage", "model", "requester", "artifact_authority", "operation",
-        "repo_benchmark",
+        "repo_benchmark", "service_window_seconds", "requester_edge",
     }, {"schema", "deployment_id", "release", "platform", "nodes", "actors",
         "network", "security", "storage", "model", "requester", "artifact_authority"})
     if config["schema"] != "ndnsf-di-deployment-v1":
@@ -281,6 +282,10 @@ def load_deployment(path, *, prepare_only=False):
     if not isinstance(platform["kind"], str) or platform["kind"] not in (
             "host", "minindn", "slurm-apptainer"):
         _fail("platform.kind", "unsupported platform")
+    if 'service_window_seconds' in config:
+        if platform['kind'] != 'slurm-apptainer' or config.get('operation', 'run') != 'run':
+            _fail('service_window_seconds', 'requires a Slurm inference deployment')
+        _integer(config['service_window_seconds'], 'service_window_seconds', 1)
     namespaced = platform["kind"] == "minindn"
     local = platform["kind"] != "slurm-apptainer"
     if benchmark and 'source_recipe' in spec:
@@ -348,8 +353,8 @@ def load_deployment(path, *, prepare_only=False):
             if key not in platform:
                 continue
             field = "platform." + key
-            if model_input.get("mode") != "source-cache":
-                _fail(field, "requires source-cache model input")
+            if model_input.get("mode") != "source-cache" and 'service_window_seconds' not in config:
+                _fail(field, "requires source-cache model input or an external Requester window")
             platform[key] = resolve(platform[key], field, directory=True)
         for key in ("sif", "build_record", "apptainer"):
             platform[key] = resolve(platform[key], "platform." + key, control=True, exists=True)
@@ -435,15 +440,16 @@ def load_deployment(path, *, prepare_only=False):
         if _integer(security["controller_policy_max_lease_ms"], field, 5000) > 300000:
             _fail(field, "expected integer <= 300000")
     for role in ("requester", "provider"):
-        lease_field = "security." + role + "_policy_max_lease_ms"
-        if lease_field in security:
-            name = lease_field.split(".", 1)[1]
-            if _integer(security[name], lease_field, 5000) > 300000:
+        # The dict keys carry no "security." prefix; keep the prefix only in the diagnostic name.
+        lease_name = role + "_policy_max_lease_ms"
+        if lease_name in security:
+            lease_field = "security." + lease_name
+            if _integer(security[lease_name], lease_field, 5000) > 300000:
                 _fail(lease_field, "expected integer <= 300000")
-        period_field = "security." + role + "_policy_revalidation_period_ms"
-        if period_field in security:
-            name = period_field.split(".", 1)[1]
-            if _integer(security[name], period_field, 1000) > 600000:
+        period_name = role + "_policy_revalidation_period_ms"
+        if period_name in security:
+            period_field = "security." + period_name
+            if _integer(security[period_name], period_field, 1000) > 600000:
                 _fail(period_field, "expected integer <= 600000")
     if "controller_policy_clock_skew_ms" in security:
         field = "security.controller_policy_clock_skew_ms"
@@ -577,6 +583,10 @@ def load_deployment(path, *, prepare_only=False):
     for kind in ("controller", "requester"):
         if len(by_kind[kind]) != 1:
             _fail("actors", "requires exactly one " + kind)
+    if 'service_window_seconds' in config and (
+            not by_kind['requester'][0]['external'] or
+            any(actor['external'] and actor['kind'] != 'requester' for actor in actors.values())):
+        _fail('service_window_seconds', 'requires an external Requester and owned services')
     secret_owners = [by_kind[kind][0] for kind in ("controller", "requester")]
     if any("file_keyring" in actor for actor in secret_owners):
         controller_ring, requester_ring = (actor_file_keyring(config, actor)
@@ -660,6 +670,36 @@ def load_deployment(path, *, prepare_only=False):
                 route["from"] not in nodes or route["to"] not in nodes or route["from"] == route["to"]):
             _fail("route", "expected two distinct declared nodes")
         _name(route["prefix"], "route.prefix")
+
+    if 'requester_edge' in config:
+        field = 'requester_edge'
+        if 'service_window_seconds' not in config:
+            _fail(field, 'requires an external Requester window')
+        edge = _object(config[field], field, {'node', 'peer_ipv4'}, {'node', 'peer_ipv4'})
+        node_id = _identifier(edge['node'], field + '.node')
+        if node_id not in nodes or nodes[node_id]['nfd']['mode'] != 'managed':
+            _fail(field + '.node', 'requires a managed allocation node')
+        for key, value in (('peer_ipv4', edge['peer_ipv4']), ('listen_ipv4', nodes[node_id]['nfd']['address'])):
+            try:
+                address = ipaddress.IPv4Address(_string(value, field + '.' + key))
+            except ValueError:
+                _fail(field + '.' + key, 'expected IPv4 address')
+            if address.is_unspecified or address.is_multicast:
+                _fail(field + '.' + key, 'requires a unicast address')
+        requester_name = by_kind['requester'][0]['identity']
+        requester_wire = _name(requester_name, field)
+        request_routes = [row for row in network['routes']
+                          if _name(row['prefix'], 'route.prefix') == requester_wire]
+        if any(row['to'] != node_id for row in request_routes):
+            _fail(field, 'Requester routes must lead to the edge node')
+        for sender in nodes.values():
+            if sender['id'] == node_id:
+                continue
+            if sender['nfd']['mode'] != 'managed':
+                _fail(field, 'Requester routes require managed forwarders')
+            if not any(row['from'] == sender['id'] for row in request_routes):
+                network['routes'].append({'from': sender['id'], 'to': node_id,
+                                          'prefix': requester_name})
 
     if not local:
         if benchmark and any(node['nfd']['mode'] != 'managed' for node in nodes.values()):
@@ -907,6 +947,11 @@ def _translate_native(config, by_kind, resolve):
             paths(parameters, ("artifact-cache-dir",), "provider.parameters", exists=False, directory=True)
             paths(parameters, ('cache-compatibility-source-dir',), 'provider.parameters',
                   optional=True, directory=True)
+            if ('service_window_seconds' in config and
+                    any(key in config['platform'] for key in ('source_cache_payloads', 'source_cache_objects')) and
+                    not parameters.get('cache-compatibility-source-dir')):
+                _fail('provider.parameters.cache-compatibility-source-dir',
+                      'requires an explicit Provider cache root for source-cache overlays')
             paths(parameters, ("statistics-file",), "provider.parameters", exists=False)
         elif actor['kind'] == 'repo':
             _object(parameters, 'repo.parameters', {'request-timeout-ms', 'repo-node',

@@ -7293,6 +7293,27 @@ def test_security_role_lease_must_cover_issuer_lease(ops, deployment):
     parser.load_deployment(write_config(root, config))
 
 
+def test_security_role_policy_ranges_are_enforced(ops, deployment):
+    # The range checks must key the unscoped security names; an earlier revision prefixed the lookup
+    # with "security." so every bound was silently skipped.
+    parser, _ = ops
+    root, config = deployment
+    security = config['security']
+    for name, value in (('requester_policy_max_lease_ms', 300001),
+                        ('provider_policy_max_lease_ms', 400000),
+                        ('requester_policy_revalidation_period_ms', 600001),
+                        ('provider_policy_revalidation_period_ms', 999)):
+        security[name] = value
+        with pytest.raises(parser.DeploymentConfigError):
+            parser.load_deployment(write_config(root, config))
+        security.pop(name)
+    security['requester_policy_max_lease_ms'] = 300000
+    security['provider_policy_max_lease_ms'] = 300000
+    security['requester_policy_revalidation_period_ms'] = 600000
+    security['provider_policy_revalidation_period_ms'] = 1000
+    parser.load_deployment(write_config(root, config))
+
+
 def test_apply_slurm_placement_supports_multi_gpu_provider_placement(monkeypatch, tmp_path):
     monkeypatch.syspath_prepend(str(ROOT / 'Experiments'))
     spec = importlib.util.spec_from_file_location(
