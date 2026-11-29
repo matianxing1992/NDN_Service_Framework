@@ -1,11 +1,18 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-catalog.hpp"
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRunnerPreparation.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-generation-feedback.hpp"
 
+#include <openssl/evp.h>
+
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -81,11 +88,13 @@ requireUint(const NativeJson& object, const std::string& where, const char* key,
 }
 
 std::vector<std::string>
-requireStringArray(const NativeJson& object, const std::string& where, const char* key)
+requireStringArray(const NativeJson& object, const std::string& where, const char* key,
+                   bool allowEmpty = false)
 {
   const auto& value = object.at(key);
-  if (!value.is_array() || value.empty())
-    fail("field '" + where + "." + key + "' is not a non-empty string array");
+  if (!value.is_array() || (!allowEmpty && value.empty()))
+    fail("field '" + where + "." + key + "' is not a " +
+         (allowEmpty ? std::string("string array") : std::string("non-empty string array")));
   std::vector<std::string> result;
   for (const auto& item : value) {
     if (!item.is_string() || item.get<std::string>().empty())
@@ -401,10 +410,28 @@ buildDeepSeekV41CatalogLayout(const NativeModelDescriptor& descriptor,
   control.requireActive();
   requireObject(splitter, "splitter");
   requireObject(factsSection, "deepseek_v41");
+  // A layout is either the single-role FULL layout over the whole frozen graph
+  // or the two-role pipeline layout split at one legal whole-layer cut.  The
+  // two forms deliberately carry different keys: a FULL layout has no cut and
+  // must not declare a cross-role handoff, and a pipeline layout needs both.
+  const auto roles = requireStringArray(splitter, "splitter", "roles");
+  if (roles.size() != 1 && roles.size() != 2)
+    fail("requires one (FULL) or two (pipeline) pipeline roles, not " +
+         std::to_string(roles.size()));
+  const bool fullLayout = roles.size() == 1;
+  if (roles.size() == 2 && roles[0] == roles[1])
+    fail("requires two distinct pipeline roles");
   requireExactKeys(splitter, "splitter",
-                   {"kind", "roles", "input_ingress_role", "result_egress_role", "layer_cut",
-                    "boundary_outputs", "facts_digest", "artifact_digests_by_role",
-                    "fragment_digests_by_role", "resources_by_role"});
+                   fullLayout
+                     ? std::initializer_list<const char*>{
+                         "kind", "roles", "input_ingress_role", "result_egress_role",
+                         "boundary_outputs", "facts_digest", "artifact_digests_by_role",
+                         "fragment_digests_by_role", "resources_by_role"}
+                     : std::initializer_list<const char*>{
+                         "kind", "roles", "input_ingress_role", "result_egress_role",
+                         "layer_cut", "boundary_outputs", "facts_digest",
+                         "artifact_digests_by_role", "fragment_digests_by_role",
+                         "resources_by_role"});
   if (requireString(splitter, "splitter", "kind") != "DEEPSEEK_V41")
     fail("splitter.kind is not DEEPSEEK_V41");
   // The versioned facts section is authenticated by the catalog as a whole; its
@@ -422,13 +449,29 @@ buildDeepSeekV41CatalogLayout(const NativeModelDescriptor& descriptor,
   if (requireDigest(splitter, "splitter", "facts_digest") != facts.digest())
     fail("sealed facts digest differs from the deepseek_v41 section");
 
-  const auto roles = requireStringArray(splitter, "splitter", "roles");
-  if (roles.size() != 2 || roles[0] == roles[1])
-    fail("requires exactly two distinct pipeline roles");
-  if (requireString(splitter, "splitter", "input_ingress_role") != roles[0] ||
-      requireString(splitter, "splitter", "result_egress_role") != roles[1])
+  if (fullLayout) {
+    if (requireString(splitter, "splitter", "input_ingress_role") != roles.front() ||
+        requireString(splitter, "splitter", "result_egress_role") != roles.front())
+      fail("a single-role FULL layout must use its only role as ingress and egress");
+    // The shared role preparer derives a role's layer interval from its semantic
+    // `layer-<n>` nodes only for the maintained stage/pipeline role kinds; a
+    // component-set name would silently leave the interval empty.  Keep the FULL
+    // role on the named whole-layer convention instead of guessing a default.
+    auto lowered = roles.front();
+    std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                   [] (unsigned char character) { return std::tolower(character); });
+    if (lowered.find("stage") == std::string::npos &&
+        lowered.find("pipeline") == std::string::npos)
+      fail("a single-role FULL layout role name must contain 'stage' or 'pipeline' "
+           "so the prepared role keeps its whole-layer interval");
+  }
+  else if (requireString(splitter, "splitter", "input_ingress_role") != roles[0] ||
+           requireString(splitter, "splitter", "result_egress_role") != roles[1])
     fail("the catalog ingress/egress roles are not the declared pipeline order");
-  const auto boundaryOutputs = requireStringArray(splitter, "splitter", "boundary_outputs");
+  const auto boundaryOutputs =
+    requireStringArray(splitter, "splitter", "boundary_outputs", true);
+  if (fullLayout && !boundaryOutputs.empty())
+    fail("a single-role FULL layout cannot declare a cross-role boundary");
   std::set<std::string> boundarySet(boundaryOutputs.begin(), boundaryOutputs.end());
   if (boundarySet.size() != boundaryOutputs.size())
     fail("splitter.boundary_outputs repeats a handoff tensor");
@@ -443,16 +486,22 @@ buildDeepSeekV41CatalogLayout(const NativeModelDescriptor& descriptor,
     found->second.validate();
   }
 
-  const auto cut = requireUint(splitter, "splitter", "layer_cut", false);
-  if (cut >= facts.layerCount)
-    fail("cut " + std::to_string(cut) + " is outside the " + std::to_string(facts.layerCount) +
-         "-layer model");
-  const auto conflict = facts.dependencyConflict(cut);
-  if (!conflict.empty())
-    fail("cut " + std::to_string(cut) + " " + conflict);
-  if (std::find(facts.legalWholeLayerCuts.begin(), facts.legalWholeLayerCuts.end(), cut) ==
-      facts.legalWholeLayerCuts.end())
-    fail("cut " + std::to_string(cut) + " is not an allowed whole-layer cut");
+  // A FULL layout executes the entire frozen graph as one role; a pipeline
+  // layout names one admitted whole-layer cut.  The cut is validated against
+  // the facts' dependency and legal-horizon rules in both cases it exists.
+  std::uint64_t cut = 0;
+  if (!fullLayout) {
+    cut = requireUint(splitter, "splitter", "layer_cut", false);
+    if (cut >= facts.layerCount)
+      fail("cut " + std::to_string(cut) + " is outside the " + std::to_string(facts.layerCount) +
+           "-layer model");
+    const auto conflict = facts.dependencyConflict(cut);
+    if (!conflict.empty())
+      fail("cut " + std::to_string(cut) + " " + conflict);
+    if (std::find(facts.legalWholeLayerCuts.begin(), facts.legalWholeLayerCuts.end(), cut) ==
+        facts.legalWholeLayerCuts.end())
+      fail("cut " + std::to_string(cut) + " is not an allowed whole-layer cut");
+  }
   control.requireActive();
 
   const auto semanticNodes = checkedSemanticNodes(facts, sourceGraph, nodeMapping);
@@ -460,7 +509,7 @@ buildDeepSeekV41CatalogLayout(const NativeModelDescriptor& descriptor,
   std::map<std::string, std::vector<std::uint64_t>> ownedByRole;
   std::map<std::string, std::string> nodeRoles;
   for (const auto& semantic : semanticNodes) {
-    const auto& role = semantic.layer < cut ? roles[0] : roles[1];
+    const auto& role = fullLayout || semantic.layer < cut ? roles[0] : roles[1];
     nodeRoles.emplace(semantic.id, role);
     auto& owned = ownedByRole[role];
     owned.insert(owned.end(), semantic.ordinals.begin(), semantic.ordinals.end());
@@ -470,7 +519,9 @@ buildDeepSeekV41CatalogLayout(const NativeModelDescriptor& descriptor,
 
   // The declared handoff frontier must be exactly the tensors that cross the
   // two roles in the inspected graph. This is what keeps `h`/`pre_mix` from
-  // being replaced by a stage output that the other role never consumes.
+  // being replaced by a stage output that the other role never consumes.  A
+  // single-role FULL layout has no crossing tensor by construction, so its
+  // handoff frontier must be empty.
   std::set<std::string> crossing;
   for (const auto& edge : layout.graph.edges) {
     const auto& producerRole = nodeRoles.at(edge.producer);
@@ -495,12 +546,14 @@ buildDeepSeekV41CatalogLayout(const NativeModelDescriptor& descriptor,
 
   // Derive the state table from the facts. Each layer's declared slot names are
   // the semantic contract names; the catalog maps them to the physical source
-  // input/output tensors that the assembler will bind.
+  // input/output tensors that the assembler will bind.  A FULL layout owns every
+  // layer's state as one role, including the model's single shared Engram tail;
+  // the pipeline layout keeps one role-local tail per role.
   std::map<std::string, SlotList> expectedSlots;
   std::map<std::string, std::vector<NativeTensorContract>> stateInputs;
   std::map<std::string, std::vector<NativeTensorContract>> stateOutputs;
   for (const auto& layer : facts.layers) {
-    const auto& role = layer.index < cut ? roles[0] : roles[1];
+    const auto& role = fullLayout || layer.index < cut ? roles[0] : roles[1];
     for (const auto& slot : layer.stateSlots) {
       expectedSlots[role].push_back(&slot);
       stateInputs[role].push_back(contractFromSlot(slot));
@@ -508,7 +561,8 @@ buildDeepSeekV41CatalogLayout(const NativeModelDescriptor& descriptor,
     }
   }
   if (stateMapping.inputs.size() != roles.size() || stateMapping.outputs.size() != roles.size())
-    fail("state map must cover exactly the two pipeline roles");
+    fail("state map must cover exactly the " + std::to_string(roles.size()) +
+         " declared pipeline role(s)");
   for (const auto& role : roles) {
     checkedStateSide(sourceGraph, graphMetadata, role, expectedSlots, ownedByRole,
                      stateMapping.inputs, true, control);
@@ -524,9 +578,11 @@ buildDeepSeekV41CatalogLayout(const NativeModelDescriptor& descriptor,
   candidate.model = descriptor;
   candidate.graphDigest = layout.graph.graphDigest;
   candidate.executionPlan.roles = roles;
-  candidate.executionPlan.dependencies.push_back(NativeDependencySpec{
-    {roles[0]}, {roles[1]}, HANDOFF_SCOPE, HANDOFF_TOPIC, HANDOFF_TEMPLATE, 1, 0,
-    boundaryOutputs});
+  if (!fullLayout) {
+    candidate.executionPlan.dependencies.push_back(NativeDependencySpec{
+      {roles[0]}, {roles[1]}, HANDOFF_SCOPE, HANDOFF_TOPIC, HANDOFF_TEMPLATE, 1, 0,
+      boundaryOutputs});
+  }
   candidate.nodeRoles = std::move(nodeRoles);
   candidate.crossPartitionTensors = boundaryOutputs;
   candidate.fragmentsByRole = fragments;
@@ -534,8 +590,8 @@ buildDeepSeekV41CatalogLayout(const NativeModelDescriptor& descriptor,
   candidate.requirementsByRole = std::move(requirements);
   candidate.roleStateInputsByRole = std::move(stateInputs);
   candidate.roleStateOutputsByRole = std::move(stateOutputs);
-  candidate.inputIngressRole = roles[0];
-  candidate.resultEgressRole = roles[1];
+  candidate.inputIngressRole = roles.front();
+  candidate.resultEgressRole = roles.back();
   candidate.candidateDigest = candidate.computedDigest();
   candidate.validate(layout.graph);
   control.requireActive();
@@ -621,7 +677,9 @@ roleStateSlots(const DeepSeekV41Facts& facts, std::uint64_t layerBegin,
                std::uint64_t layerEnd)
 {
   if (layerBegin >= layerEnd || layerEnd > facts.layerCount)
-    fail("prepared role layer interval is outside the model facts");
+    fail("prepared role layer interval [" + std::to_string(layerBegin) + "," +
+         std::to_string(layerEnd) + ") is outside the " + std::to_string(facts.layerCount) +
+         "-layer model facts");
   std::vector<const DeepSeekV41StateSlot*> slots;
   for (std::uint64_t layer = layerBegin; layer < layerEnd; ++layer) {
     for (const auto& slot : facts.layerAt(layer).stateSlots)
@@ -1113,6 +1171,275 @@ buildDeepSeekV41ExecutionPlan(const DeepSeekV41Facts& facts,
   }
   plan.validateSteps();
   return result;
+}
+
+namespace {
+
+constexpr std::uint64_t MAX_GENERATION_TOKEN_BYTES = 64U << 20;
+
+[[noreturn]] void
+failGeneration(const std::string& message)
+{
+  throw std::invalid_argument("deepseek generation contract " + message);
+}
+
+std::uint64_t
+dtypeByteWidth(const std::string& dtype)
+{
+  static const std::map<std::string, std::uint64_t> widths{
+    {"bool", 1},    {"uint8", 1},   {"int8", 1},   {"uint16", 2},
+    {"int16", 2},   {"float16", 2}, {"bfloat16", 2}, {"uint32", 4},
+    {"int32", 4},   {"float32", 4}, {"uint64", 8}, {"int64", 8},
+    {"float64", 8}};
+  const auto found = widths.find(dtype);
+  if (found == widths.end())
+    failGeneration("tensor dtype '" + dtype + "' has no fixed width");
+  return found->second;
+}
+
+/** Bytes of one tensor contract with symbolic dimensions charged at `extent`. */
+std::uint64_t
+boundedTensorBytes(const NativeAssemblyTensorContractV3& port, std::uint64_t extent)
+{
+  std::uint64_t elements = 1;
+  for (const auto& dimension : port.shape) {
+    const auto* fixed = std::get_if<std::int64_t>(&dimension);
+    const auto value = fixed == nullptr ? extent
+      : static_cast<std::uint64_t>(*fixed);
+    if (fixed != nullptr && *fixed <= 0)
+      failGeneration("tensor '" + port.name + "' has a non-positive dimension");
+    if (value == 0 || elements > std::numeric_limits<std::uint64_t>::max() / value)
+      failGeneration("tensor '" + port.name + "' element count overflows");
+    elements *= value;
+  }
+  const auto width = dtypeByteWidth(port.dtype);
+  if (elements > std::numeric_limits<std::uint64_t>::max() / width)
+    failGeneration("tensor '" + port.name + "' byte count overflows");
+  return elements * width;
+}
+
+std::uint64_t
+fixedTensorBytes(const NativeTensorContract& tensor)
+{
+  std::uint64_t elements = 1;
+  for (const auto& dimension : tensor.shape) {
+    const auto* fixed = std::get_if<std::int64_t>(&dimension);
+    if (fixed == nullptr || *fixed <= 0)
+      failGeneration("state tensor '" + tensor.name + "' is not fixed-size");
+    const auto value = static_cast<std::uint64_t>(*fixed);
+    if (elements > std::numeric_limits<std::uint64_t>::max() / value)
+      failGeneration("state tensor '" + tensor.name + "' element count overflows");
+    elements *= value;
+  }
+  const auto width = dtypeByteWidth(tensor.dtype);
+  if (elements > std::numeric_limits<std::uint64_t>::max() / width)
+    failGeneration("state tensor '" + tensor.name + "' byte count overflows");
+  return elements * width;
+}
+
+const NativeSelectionRoleV3&
+boundRole(const std::vector<NativeSelectionRoleV3>& roles, const std::string& name)
+{
+  const auto found = std::find_if(roles.begin(), roles.end(),
+    [&name] (const auto& role) { return role.role == name && role.rank == 0; });
+  if (found == roles.end())
+    failGeneration("prepared role '" + name + "' is absent from the layout");
+  return *found;
+}
+
+std::vector<std::uint8_t>
+decodeInlineBase64(const std::string& value, const std::string& what)
+{
+  if (value.empty() || value.size() % 4 != 0)
+    failGeneration(what + " is not a bounded base64 payload");
+  std::vector<std::uint8_t> payload(3 * (value.size() / 4));
+  const auto decoded = EVP_DecodeBlock(payload.data(),
+    reinterpret_cast<const unsigned char*>(value.data()),
+    static_cast<int>(value.size()));
+  if (decoded < 0)
+    failGeneration(what + " is not valid base64");
+  const auto padding = (value.back() == '=') + (value[value.size() - 2] == '=');
+  if (static_cast<std::size_t>(decoded) < padding)
+    failGeneration(what + " is truncated base64");
+  payload.resize(static_cast<std::size_t>(decoded) - padding);
+  return payload;
+}
+
+/** Read the request's inline prefill tokens from its authenticated payload. */
+std::vector<std::int64_t>
+requestPrefillTokens(const DeepSeekV41Facts& facts, const NativeEncodedRequest& request,
+                     const NativeRequestControl& control)
+{
+  const auto envelope = parseNativeRequestEnvelope(
+    std::string(request.wire.begin(), request.wire.end()));
+  if (!envelope)
+    failGeneration("request is not a native request envelope");
+  if (envelope->value("input_transport", std::string{}) != "INLINE")
+    failGeneration("requires an inline token input");
+  const auto payload = decodeInlineBase64(
+    envelope->value("input_payload_b64", std::string{}), "request input payload");
+  if (payload.empty() || payload.size() > MAX_GENERATION_TOKEN_BYTES ||
+      !isEncodedTensorBundle(payload))
+    failGeneration("request input is not an encoded token tensor bundle");
+  const auto tensors = decodeTensorBundle(payload, control.workStatistics);
+  const auto token = std::find_if(tensors.begin(), tensors.end(),
+    [&facts] (const auto& tensor) { return tensor.name == facts.generation.tokenInputName; });
+  if (token == tensors.end())
+    failGeneration("request input has no token tensor '" +
+                   facts.generation.tokenInputName + "'");
+  if (token->elementType != TensorElementType::Int64 ||
+      token->shape.size() != 2 || token->shape.front() != 1 ||
+      token->shape.back() <= 0 ||
+      token->payload.size() != static_cast<std::size_t>(token->shape.back()) *
+                                sizeof(std::int64_t))
+    failGeneration("token tensor is not an int64 [1,seq] token vector");
+  std::vector<std::int64_t> tokens(static_cast<std::size_t>(token->shape.back()));
+  if (!tokens.empty())
+    std::memcpy(tokens.data(), token->payload.data(), token->payload.size());
+  return tokens;
+}
+
+void
+validateTokenRange(const DeepSeekV41Facts& facts, std::int64_t token, const char* what)
+{
+  if (token < 0 || static_cast<std::uint64_t>(token) >= facts.generation.vocabularySize)
+    failGeneration(std::string(what) + " token id " + std::to_string(token) +
+                   " is outside the frozen vocabulary bound " +
+                   std::to_string(facts.generation.vocabularySize));
+}
+
+} // namespace
+
+DeepSeekV41GenerationAdmission
+validateDeepSeekV41GenerationRequest(const DeepSeekV41Facts& facts,
+                                     const NativeGenerationExecutionContractV1& generation,
+                                     const NativeEncodedRequest& request,
+                                     const NativeRequestControl& control)
+{
+  facts.validate();
+  control.requireActive();
+  if (generation.tokenInputName != facts.generation.tokenInputName)
+    failGeneration("request token input '" + generation.tokenInputName +
+                   "' differs from the frozen '" + facts.generation.tokenInputName + "'");
+  if (!generation.positionInputPolicy.empty())
+    failGeneration("request position policy '" + generation.positionInputPolicy +
+                   "' rewrites the frozen graph-internal cursor convention");
+  for (const auto* reserved : {"attention_mask", "position_ids", "cache_position"}) {
+    if (!generation.attentionMaskInputName.empty() &&
+        generation.attentionMaskInputName == reserved)
+      failGeneration(std::string("request declares reserved input '") + reserved + "'");
+    if (!generation.positionIdsInputName.empty() &&
+        generation.positionIdsInputName == reserved)
+      failGeneration(std::string("request declares reserved input '") + reserved + "'");
+    if (!generation.cachePositionInputName.empty() &&
+        generation.cachePositionInputName == reserved)
+      failGeneration(std::string("request declares reserved input '") + reserved + "'");
+  }
+  if (!generation.attentionMaskInputName.empty() ||
+      !generation.positionIdsInputName.empty() ||
+      !generation.cachePositionInputName.empty())
+    failGeneration("request declares a position/mask input the frozen graph does not use");
+  std::vector<std::int64_t> requestedEos = generation.eosTokenIds;
+  std::sort(requestedEos.begin(), requestedEos.end());
+  requestedEos.erase(std::unique(requestedEos.begin(), requestedEos.end()), requestedEos.end());
+  if (requestedEos.empty() || requestedEos != facts.generation.eosTokenIds)
+    failGeneration("request EOS list differs from the frozen stop contract");
+  const auto tokens = requestPrefillTokens(facts, request, control);
+  control.requireActive();
+  if (tokens.empty())
+    failGeneration("request has an empty prefill");
+  for (const auto token : tokens)
+    validateTokenRange(facts, token, "prefill");
+  for (const auto token : generation.committedPrefixTokenIds) {
+    validateTokenRange(facts, token, "committed prefix");
+    if (std::binary_search(facts.generation.eosTokenIds.begin(),
+                           facts.generation.eosTokenIds.end(), token))
+      failGeneration("committed prefix contains a frozen EOS token");
+  }
+  if (tokens.size() > facts.generation.maxContextTokens)
+    failGeneration("prefill length " + std::to_string(tokens.size()) +
+                   " exceeds the frozen context limit " +
+                   std::to_string(facts.generation.maxContextTokens));
+  const auto remaining = facts.generation.maxContextTokens -
+    static_cast<std::uint64_t>(tokens.size());
+  if (generation.maxGeneratedTokens > remaining)
+    failGeneration("prefill plus generation budget exceeds the frozen context limit " +
+                   std::to_string(facts.generation.maxContextTokens));
+  DeepSeekV41GenerationAdmission result;
+  result.prefillTokenCount = static_cast<std::uint64_t>(tokens.size());
+  return result;
+}
+
+void
+validateDeepSeekV41RequestInputBytes(const DeepSeekV41Facts& facts,
+                                     const NativeSplitCandidate& candidate,
+                                     const std::vector<NativeSelectionRoleV3>& roles)
+{
+  facts.validate();
+  if (candidate.executionPlan.roles.empty())
+    failGeneration("prepared candidate declares no role");
+  std::map<std::string, std::uint64_t> counts;
+  std::map<std::string, std::uint64_t> bytes;
+  const auto charge = [] (auto& total, std::uint64_t value, const std::string& what) {
+    if (total > std::numeric_limits<std::uint64_t>::max() - value)
+      failGeneration(what + " byte count overflows");
+    total += value;
+  };
+  for (const auto& roleName : candidate.executionPlan.roles) {
+    const auto& role = boundRole(roles, roleName);
+    auto& roleBytes = bytes[roleName];
+    auto& roleCount = counts[roleName];
+    const auto stateInputs = candidate.roleStateInputsByRole.find(roleName);
+    if (stateInputs != candidate.roleStateInputsByRole.end()) {
+      for (const auto& tensor : stateInputs->second) {
+        charge(roleBytes, fixedTensorBytes(tensor), "role '" + roleName + "'");
+        ++roleCount;
+      }
+    }
+    for (const auto& tensor : candidate.crossPartitionTensors) {
+      bool consumer = false;
+      for (const auto& dependency : candidate.executionPlan.dependencies) {
+        if (std::find(dependency.tensors.begin(), dependency.tensors.end(), tensor) ==
+            dependency.tensors.end())
+          continue;
+        consumer = dependency.consumers.size() == 1 &&
+          dependency.consumers.front() == roleName;
+        break;
+      }
+      if (!consumer) continue;
+      const auto port = std::find_if(role.expectedInputs.begin(), role.expectedInputs.end(),
+        [&tensor] (const auto& value) { return value.name == tensor; });
+      if (port == role.expectedInputs.end())
+        failGeneration("role '" + roleName + "' lacks the cross-role input '" + tensor + "'");
+      charge(roleBytes,
+             boundedTensorBytes(*port, facts.generation.maxContextTokens),
+             "role '" + roleName + "'");
+      ++roleCount;
+    }
+    const auto token = std::find_if(role.expectedInputs.begin(), role.expectedInputs.end(),
+      [&facts] (const auto& value) {
+        return value.name == facts.generation.tokenInputName;
+      });
+    if (token != role.expectedInputs.end()) {
+      charge(roleBytes,
+             boundedTensorBytes(*token, facts.generation.maxContextTokens),
+             "role '" + roleName + "'");
+      ++roleCount;
+    }
+  }
+  for (const auto& [roleName, count] : counts) {
+    if (count > facts.nonModelInputMaxTensors)
+      failGeneration("role '" + roleName + "' non-model inputs need " +
+                     std::to_string(count) + " tensors, over the sealed cap " +
+                     std::to_string(facts.nonModelInputMaxTensors));
+  }
+  for (const auto& [roleName, total] : bytes) {
+    if (total > facts.nonModelInputMaxBytes)
+      failGeneration("role '" + roleName + "' non-model inputs need " +
+                     std::to_string(total) + " bytes at the sealed context limit " +
+                     std::to_string(facts.generation.maxContextTokens) +
+                     ", over the sealed cap " + std::to_string(facts.nonModelInputMaxBytes));
+  }
 }
 
 void

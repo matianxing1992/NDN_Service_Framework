@@ -110,7 +110,12 @@ sameIdentity(const NativeStrategyIdentity& left, const NativeStrategyIdentity& r
          left.deterministic == right.deterministic;
 }
 
-/** The verified two-role layer partition implied by the sealed candidate. */
+/** The verified layer partition implied by the sealed candidate.
+ *
+ * A two-role pipeline layout reports the whole-layer cut that separates its
+ * upstream and downstream roles.  A single-role FULL layout covers the complete
+ * layer table and has no cut, no handoff frontier and no cross-role state; it is
+ * marked by `full` and leaves `cut` at zero. */
 struct LayerPartition
 {
   std::map<std::string, std::uint64_t> nodeLayer;
@@ -118,6 +123,7 @@ struct LayerPartition
   std::uint64_t cut = 0;
   std::string upstream;
   std::string downstream;
+  bool full = false;
 };
 
 LayerPartition
@@ -125,20 +131,28 @@ partitionLayers(const DeepSeekV41Facts& facts, const NativeGraphSnapshot& graph,
                 const NativeSplitCandidate& candidate)
 {
   const auto& roles = candidate.executionPlan.roles;
-  if (roles.size() != 2)
-    fail("requires exactly two pipeline roles, not " + std::to_string(roles.size()));
+  if (roles.size() != 1 && roles.size() != 2)
+    fail("requires one (FULL) or two (pipeline) roles, not " +
+         std::to_string(roles.size()));
   const std::set<std::string> roleSet(roles.begin(), roles.end());
-  if (roleSet.size() != 2)
+  if (roleSet.size() != roles.size())
     fail("candidate declares duplicate pipeline roles");
   LayerPartition result;
+  result.full = roles.size() == 1;
   result.upstream = candidate.inputIngressRole;
   result.downstream = candidate.resultEgressRole;
   if (result.upstream.empty() || result.downstream.empty())
     fail("candidate does not declare its ingress/egress roles");
   if (!roleSet.count(result.upstream) || !roleSet.count(result.downstream))
     fail("candidate ingress/egress role is undeclared");
-  if (result.upstream == result.downstream)
-    fail("candidate uses one role for both ingress and egress");
+  if (result.full) {
+    if (result.upstream != result.downstream)
+      fail("a single-role FULL layout must use its only role for ingress and egress");
+  }
+  else {
+    if (result.upstream == result.downstream)
+      fail("candidate uses one role for both ingress and egress");
+  }
   if (candidate.nodeRoles.size() != graph.nodes.size())
     fail("candidate does not partition every graph node");
 
@@ -175,6 +189,11 @@ partitionLayers(const DeepSeekV41Facts& facts, const NativeGraphSnapshot& graph,
     const auto& role = result.layerRole.at(static_cast<std::size_t>(index));
     if (role.empty())
       fail("candidate leaves layer " + std::to_string(index) + " unassigned");
+    if (result.full) {
+      if (role != result.upstream)
+        fail("a single-role FULL layout must own every layer");
+      continue;
+    }
     if (role == result.upstream) {
       if (downstreamSeen)
         fail("candidate layer ranges are not contiguous");
@@ -189,6 +208,8 @@ partitionLayers(const DeepSeekV41Facts& facts, const NativeGraphSnapshot& graph,
       fail("candidate assigns layer " + std::to_string(index) + " to a foreign role");
     }
   }
+  if (result.full)
+    return result;
   if (!downstreamSeen)
     fail("cut is out of range: the candidate owns no downstream layer");
   if (result.cut == 0)
@@ -253,6 +274,9 @@ void
 validateStateContracts(const NativeSplitCandidate& candidate, const LayerPartition& partition,
                         const ExpectedSlots& expected)
 {
+  // Role membership comes from the candidate itself; the partition was already
+  // validated by `partitionLayers`, and a FULL layout has no cut to consult.
+  (void)partition;
   const auto check = [&] (const std::map<std::string, std::vector<NativeTensorContract>>& contracts,
                           const std::string& role, const char* side,
                           const std::map<std::string, const DeepSeekV41StateSlot*>& required) {
@@ -279,14 +303,12 @@ validateStateContracts(const NativeSplitCandidate& candidate, const LayerPartiti
       fail("role '" + role + "' declares state " + side + " slot '" +
            declared.begin()->first + "' that the model facts do not own");
   };
-  check(candidate.roleStateInputsByRole, partition.upstream, "inputs",
-        expected.at(partition.upstream));
-  check(candidate.roleStateOutputsByRole, partition.upstream, "outputs",
-        expected.at(partition.upstream));
-  check(candidate.roleStateInputsByRole, partition.downstream, "inputs",
-        expected.at(partition.downstream));
-  check(candidate.roleStateOutputsByRole, partition.downstream, "outputs",
-        expected.at(partition.downstream));
+  // Each declared role is checked exactly once; the FULL layout's single role is
+  // both upstream and downstream, so the old pair-wise form would check it twice.
+  for (const auto& role : candidate.executionPlan.roles) {
+    check(candidate.roleStateInputsByRole, role, "inputs", expected.at(role));
+    check(candidate.roleStateOutputsByRole, role, "outputs", expected.at(role));
+  }
 }
 
 void
@@ -368,8 +390,10 @@ verifyFrontier(const NativeGraphSnapshot& graph, const NativeSplitCandidate& can
 {
   if (!sourceRegion)
     fail("requires the catalog source-region frontier, which is not wired yet");
-  if (frontier.empty())
+  if (!partition.full && frontier.empty())
     fail("requires a non-empty role handoff frontier");
+  if (partition.full && !frontier.empty())
+    fail("a single-role FULL layout cannot expose a cross-role frontier");
   NativeRequestControl requestControl;
   // The production role preparer validates this control as a real request-owner
   // fence; enumeration is a prepare-time step with its own stable identity.
@@ -378,6 +402,31 @@ verifyFrontier(const NativeGraphSnapshot& graph, const NativeSplitCandidate& can
   requestControl.deadline = control ? control->deadline
                                     : std::chrono::steady_clock::time_point::max();
   requestControl.cancelled = control ? control->cancelled : std::function<bool()>{};
+  const auto regionNodeIds = [&graph, &candidate] (const std::string& role) {
+    std::vector<std::string> nodeIds;
+    for (const auto& node : graph.topologicalOrder) {
+      const auto owner = candidate.nodeRoles.find(node);
+      if (owner != candidate.nodeRoles.end() && owner->second == role)
+        nodeIds.push_back(node);
+    }
+    return nodeIds;
+  };
+  if (partition.full) {
+    // The single role owns the whole frozen graph.  The region must still be a
+    // real prepared region with a stable identity, which keeps a FULL layout
+    // from being a hand-built candidate with no source.  The sealed state map is
+    // bound to the physical source tensors by the catalog and checked by
+    // `validateStateContracts` above; the region ports themselves carry the
+    // physical export names and are not a second semantic contract.
+    const auto boundary = sourceRegion(regionNodeIds(partition.upstream), {}, requestControl);
+    if (control)
+      control->requireActive();
+    if (boundary.identityDigest.empty())
+      fail("FULL region returned no region identity");
+    if (boundary.inputs.empty() || boundary.outputs.empty())
+      fail("FULL region exposes no source boundary");
+    return;
+  }
   // The upstream region must expose the handoff tensors as forced outputs.
   // Without this the assembly boundary would be inferred from consumer edges
   // alone, and an already-sealed `h`/`pre_mix` frontier would only be checked
@@ -386,13 +435,7 @@ verifyFrontier(const NativeGraphSnapshot& graph, const NativeSplitCandidate& can
   const std::vector<std::string> handoffOutputs(frontier.begin(), frontier.end());
   std::map<std::string, NativeSourceRegionBoundary> boundaries;
   for (const auto& role : {partition.upstream, partition.downstream}) {
-    std::vector<std::string> nodeIds;
-    for (const auto& node : graph.topologicalOrder) {
-      const auto owner = candidate.nodeRoles.find(node);
-      if (owner != candidate.nodeRoles.end() && owner->second == role)
-        nodeIds.push_back(node);
-    }
-    boundaries.emplace(role, sourceRegion(nodeIds,
+    boundaries.emplace(role, sourceRegion(regionNodeIds(role),
       role == partition.upstream ? handoffOutputs : std::vector<std::string>{},
       requestControl));
     if (control)
@@ -447,8 +490,9 @@ DeepSeekV41SplitStrategy::DeepSeekV41SplitStrategy(NativeSplitCandidate candidat
   m_identity = deepSeekV41SplitterIdentity(m_facts);
   if (m_candidate.source != "PRE_SPLIT" && m_candidate.source != "GENERATED")
     fail("candidate has an unsupported source");
-  if (m_candidate.executionPlan.roles.size() != 2)
-    fail("requires exactly two pipeline roles");
+  if (m_candidate.executionPlan.roles.size() != 1 &&
+      m_candidate.executionPlan.roles.size() != 2)
+    fail("requires one (FULL) or two (pipeline) roles");
   if (m_candidate.inputIngressRole.empty() || m_candidate.resultEgressRole.empty())
     fail("candidate does not declare its ingress/egress roles");
   if (!sameIdentity(m_candidate.splitter, m_identity))
@@ -528,7 +572,10 @@ DeepSeekV41SplitStrategy::enumerateImpl(const NativeModelDescriptor& model,
 
   const auto partition = partitionLayers(m_facts, graph, m_candidate);
   active();
-  validateCut(m_facts, partition.cut);
+  // A FULL layout has no cut: the whole frozen layer table belongs to its only
+  // role.  A pipeline layout must name a facts-admitted, dependency-safe cut.
+  if (!partition.full)
+    validateCut(m_facts, partition.cut);
   const auto frontier = frontierTensors(graph, partition);
   const auto& candidate = m_candidate;
   const std::set<std::string> declared(candidate.crossPartitionTensors.begin(),

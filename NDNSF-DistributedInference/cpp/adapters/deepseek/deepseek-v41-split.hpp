@@ -40,14 +40,18 @@ using DeepSeekV41SourceRegionFn = std::function<NativeSourceRegionBoundary(
 NativeStrategyIdentity
 deepSeekV41SplitterIdentity(const DeepSeekV41Facts& facts);
 
-/** DeepSeek-V4.1 whole-layer pipeline splitter (contract C2).
+/** DeepSeek-V4.1 whole-layer splitter (contract C2).
  *
  * The strategy owns one immutable, already validated candidate plus the model
- * facts and its model/graph identity.  It never copies weights, reads a model
- * file, chooses a Provider, or accepts a graph/ordinal the facts did not
- * verify.  Both enumeration overloads return the same frozen result and apply
- * the same budget check; the cooperative overload additionally enforces the
- * supplied deadline and cancellation predicate.
+ * facts and its model/graph identity.  A candidate with one role is the FULL
+ * whole-graph layout: it covers every model-fact layer, owns the single shared
+ * Engram tail as that role's state, and has no cut or cross-role frontier.  A
+ * candidate with two roles is the pipeline layout: it must name one facts-admitted
+ * whole-layer cut and one role-local Engram tail per role.  The strategy never
+ * copies weights, reads a model file, chooses a Provider, or accepts a
+ * graph/ordinal the facts did not verify.  Both enumeration overloads return the
+ * same frozen result and apply the same budget check; the cooperative overload
+ * additionally enforces the supplied deadline and cancellation predicate.
  */
 class DeepSeekV41SplitStrategy final : public NativeModelSplitStrategy,
                                        public CooperativeModelSplitStrategy
@@ -72,6 +76,13 @@ public:
                            DeepSeekV41SourceRegionFn sourceRegion = {});
 
   NativeStrategyIdentity identity() const override;
+
+  /** Versioned model facts frozen with the sealed layout.
+   *
+   * Request-time admission compares the generation contract and its
+   * `nonModelInputMaxBytes` bound against these values; the planner must never
+   * accept a request-owned substitute for a sealed fact. */
+  const DeepSeekV41Facts& frozenFacts() const noexcept { return m_facts; }
 
   std::vector<NativeSplitCandidate>
   enumerate(const NativeModelDescriptor& model, const NativeGraphSnapshot& graph,

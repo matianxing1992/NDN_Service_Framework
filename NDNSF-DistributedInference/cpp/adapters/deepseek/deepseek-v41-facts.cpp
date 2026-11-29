@@ -390,6 +390,28 @@ DeepSeekV41Facts::validate() const
     fail("the non-model input tensor cap is zero");
   if (engram.layout.empty())
     fail("the Engram layout identity is empty");
+  if (generation.tokenInputName.empty())
+    fail("the generation token input name is empty");
+  for (const auto* reserved : {"attention_mask", "position_ids", "cache_position"}) {
+    if (generation.tokenInputName == reserved)
+      fail(std::string("the generation token input uses the reserved name '") + reserved + "'");
+  }
+  if (generation.vocabularySize == 0)
+    fail("the frozen vocabulary bound is zero");
+  if (generation.eosTokenIds.empty())
+    fail("the frozen EOS list is empty");
+  for (std::size_t index = 0; index < generation.eosTokenIds.size(); ++index) {
+    const auto token = generation.eosTokenIds.at(index);
+    if (token < 0 || static_cast<std::uint64_t>(token) >= generation.vocabularySize)
+      fail("frozen EOS token " + std::to_string(token) + " is outside the vocabulary");
+    if (index != 0 && generation.eosTokenIds.at(index - 1) >= token)
+      fail("the frozen EOS list is not strictly increasing");
+  }
+  if (!generation.positionInputPolicy.empty())
+    fail("the DeepSeek position/cursor convention is graph-internal; "
+         "facts.generation.positionInputPolicy must be empty");
+  if (generation.maxContextTokens == 0)
+    fail("the frozen context limit is zero");
   if (layers.size() != layerCount)
     fail("the layer count does not match the layer table");
 
@@ -614,6 +636,11 @@ DeepSeekV41Facts::canonicalJson() const
     {"layerCount", layerCount},
     {"hiddenSize", hiddenSize},
     {"engram", NativeJson{{"layers", engram.layers}, {"layout", engram.layout}}},
+    {"generation", NativeJson{{"tokenInputName", generation.tokenInputName},
+                              {"vocabularySize", generation.vocabularySize},
+                              {"eosTokenIds", generation.eosTokenIds},
+                              {"positionInputPolicy", generation.positionInputPolicy},
+                              {"maxContextTokens", generation.maxContextTokens}}},
     {"nonModelInputMaxBytes", nonModelInputMaxBytes},
     {"nonModelInputMaxTensors", nonModelInputMaxTensors},
     {"layers", std::move(layersJson)},
@@ -634,7 +661,7 @@ DeepSeekV41Facts::fromJson(const std::string& json)
   requireObject(root, "root");
   requireExactKeys(root, "root",
                    {"schema", "adapterId", "modelName", "revision", "layerCount",
-                    "hiddenSize", "engram", "nonModelInputMaxBytes",
+                    "hiddenSize", "engram", "generation", "nonModelInputMaxBytes",
                     "nonModelInputMaxTensors", "layers", "legalWholeLayerCuts"});
   DeepSeekV41Facts facts;
   facts.schema = requireString(root, "root", "schema");
@@ -647,6 +674,30 @@ DeepSeekV41Facts::fromJson(const std::string& json)
   facts.hiddenSize = requireUint(root, "root", "hiddenSize", false);
   facts.nonModelInputMaxBytes = requireUint(root, "root", "nonModelInputMaxBytes", false);
   facts.nonModelInputMaxTensors = requireUint(root, "root", "nonModelInputMaxTensors", false);
+
+  const auto& generation = root.at("generation");
+  requireObject(generation, "root.generation");
+  requireExactKeys(generation, "root.generation",
+                   {"tokenInputName", "vocabularySize", "eosTokenIds",
+                    "positionInputPolicy", "maxContextTokens"});
+  facts.generation.tokenInputName =
+    requireString(generation, "root.generation", "tokenInputName");
+  facts.generation.vocabularySize =
+    requireUint(generation, "root.generation", "vocabularySize", false);
+  if (!generation.at("positionInputPolicy").is_string())
+    fail("field 'root.generation.positionInputPolicy' is not a string");
+  facts.generation.positionInputPolicy =
+    generation.at("positionInputPolicy").get<std::string>();
+  facts.generation.maxContextTokens =
+    requireUint(generation, "root.generation", "maxContextTokens", false);
+  const auto& eos = generation.at("eosTokenIds");
+  if (!eos.is_array() || eos.empty())
+    fail("field 'root.generation.eosTokenIds' is not a non-empty token array");
+  for (const auto& token : eos) {
+    if (!token.is_number_integer() || token.get<std::int64_t>() < 0)
+      fail("field 'root.generation.eosTokenIds' has a non-token entry");
+    facts.generation.eosTokenIds.push_back(token.get<std::int64_t>());
+  }
 
   const auto& engram = root.at("engram");
   requireObject(engram, "root.engram");

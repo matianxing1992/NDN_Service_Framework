@@ -102,6 +102,29 @@ struct DeepSeekV41EngramFacts
   std::string layout;
 };
 
+/** Frozen generation contract of one DeepSeek-V4.1 model revision.
+ *
+ * DeepSeek-V4.1 keeps the position/cursor arithmetic inside the frozen graph
+ * and the stop/vocabulary convention is a model fact, not a request preference.
+ * Sealing these values with the model facts is what lets request-time admission
+ * reject a caller-supplied substitute (for example a different EOS id that would
+ * terminate generation early) and bound the request's non-model input bytes by
+ * the model's own context limit.
+ */
+struct DeepSeekV41GenerationFacts
+{
+  /** Exact graph input tensor that carries the next-epoch token ids. */
+  std::string tokenInputName;
+  /** Exclusive upper bound of a valid token id. */
+  std::uint64_t vocabularySize = 0;
+  /** Frozen stop tokens, sorted and unique. */
+  std::vector<std::int64_t> eosTokenIds;
+  /** Sealed position/cursor convention; empty means the frozen graph owns it. */
+  std::string positionInputPolicy;
+  /** Maximum context (prefill plus generated) the frozen graph can advance. */
+  std::uint64_t maxContextTokens = 0;
+};
+
 /** Versioned `DEEPSEEK_V41` model facts section of the catalog.
  *
  * The section is bound to the catalog's `native-canonical` identity.  Every
@@ -120,6 +143,7 @@ struct DeepSeekV41Facts
   std::uint64_t layerCount = 0;
   std::uint64_t hiddenSize = 0;
   DeepSeekV41EngramFacts engram;
+  DeepSeekV41GenerationFacts generation;
   std::uint64_t nonModelInputMaxBytes = 0;
   std::uint64_t nonModelInputMaxTensors = 0;
   std::vector<DeepSeekV41LayerFacts> layers;

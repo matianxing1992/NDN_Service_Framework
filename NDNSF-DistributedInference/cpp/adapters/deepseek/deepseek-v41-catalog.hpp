@@ -14,6 +14,10 @@
 #include <string>
 #include <vector>
 
+namespace ndnsf::di {
+struct NativeEncodedRequest;
+} // namespace ndnsf::di
+
 namespace ndnsf::di::deepseek {
 
 /** One sealed DeepSeek-V4.1 layout derived from the versioned model facts and
@@ -37,7 +41,7 @@ struct DeepSeekV41CatalogLayout
   NativeCanonicalRolePreparer::NodeMap nodeMapping;
 };
 
-/** Build the sealed two-stage layout declared by one DeepSeek-V41 catalog.
+/** Build the sealed DeepSeek-V41 layout declared by one catalog.
  *
  * `splitter` is the catalog's `splitter` object with
  * `kind = "DEEPSEEK_V41"`; `factsSection` is `root.deepseek_v41`;
@@ -45,6 +49,15 @@ struct DeepSeekV41CatalogLayout
  * `graphMetadata` are the canonical ONNX inspection of the pinned source bytes,
  * whose graph digest must already equal the catalog's sealed
  * `canonical_graph_digest`.
+ *
+ * Two explicit forms are accepted.  A layout with one role is the FULL
+ * whole-graph form: it owns every model-fact layer, has no `layer_cut`, no
+ * cross-role `boundary_outputs`, and owns the model's single shared Engram tail
+ * as that role's state.  A layout with two roles is the pipeline form: it names
+ * one facts-admitted whole-layer cut, its exact handoff frontier, and one
+ * role-local Engram tail per role.  The FULL role name must keep the maintained
+ * `stage`/`pipeline` token so the shared role preparer derives its whole-layer
+ * interval.
  *
  * The returned facts/graph/candidate/state map are all-or-nothing: every check
  * runs before the layout is returned, so a rejected catalog publishes no partial
@@ -172,6 +185,40 @@ bindDeepSeekV41GenerationFeedback(NativeExecutionPlan& plan,
                                   const std::string& requestId,
                                   std::uint64_t attempt,
                                   const std::map<std::string, std::string>& providerByRole);
+
+/** Request-time admission result of the frozen generation contract. */
+struct DeepSeekV41GenerationAdmission
+{
+  std::uint64_t prefillTokenCount = 0;
+};
+
+/** Reject a request whose generation contract rewrites a sealed model fact.
+ *
+ * The request may not rename the token input, move the EOS list, introduce a
+ * position policy, address a token outside the frozen vocabulary or exceed the
+ * frozen context limit.  `request` supplies the authenticated inline token
+ * payload; the token tensor must carry the frozen token input name.  The model
+ * facts are sealed at preparation, so this is the request-time half of the same
+ * contract the catalog received.
+ */
+DeepSeekV41GenerationAdmission
+validateDeepSeekV41GenerationRequest(const DeepSeekV41Facts& facts,
+                                     const NativeGenerationExecutionContractV1& generation,
+                                     const NativeEncodedRequest& request,
+                                     const NativeRequestControl& control);
+
+/** Request-time consumer of the sealed non-model input caps.
+ *
+ * Charges each role's fixed-shape state inputs, every symbolic cross-role
+ * handoff tensor at the sealed context limit, and the token input at the same
+ * limit.  The prepare-time check charges a symbolic dimension as one, so only
+ * this request-time bound accounts for the context the request may actually
+ * execute.
+ */
+void
+validateDeepSeekV41RequestInputBytes(const DeepSeekV41Facts& facts,
+                                     const NativeSplitCandidate& candidate,
+                                     const std::vector<NativeSelectionRoleV3>& roles);
 
 } // namespace ndnsf::di::deepseek
 

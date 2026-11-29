@@ -35,7 +35,9 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeModelRunner.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeOfferAdmission.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPreparation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRunnerPreparation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
@@ -73,6 +75,9 @@
 #include <cstdlib>
 #include <unistd.h>
 
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+
 namespace ndnsf::di {
 namespace {
 
@@ -80,7 +85,10 @@ constexpr const char* MODEL_NAME = "deepseek-v41-toy";
 constexpr const char* MODEL_REVISION = "1bae0e1088993b9b82de08f59de5be5a34e42170";
 constexpr const char* ROLE0 = "/deepseek/toy/stage/0";
 constexpr const char* ROLE1 = "/deepseek/toy/stage/1";
-constexpr const char* FULL_ROLE = "/deepseek/toy/full";
+// The role preparer derives a PIPELINE_RANGE role's layer interval from its
+// semantic layer nodes; the name therefore keeps the maintained stage/pipeline
+// vocabulary even though a FULL layout owns every layer in one role.
+constexpr const char* FULL_ROLE = "/deepseek/toy/pipeline/full";
 constexpr const char* PROVIDER_IDENTITY = "/fixture/spec272-deepseek-toy-provider";
 constexpr const char* PROVIDER_BOOT_ID = "spec272-deepseek-toy-boot";
 constexpr const char* REQUEST_ID = "/fixture/spec272-deepseek-toy";
@@ -649,6 +657,13 @@ toyFactsJson(const Reference& reference, bool splitEngramState = true)
     {"hiddenSize", 64},
     {"engram", NativeJson{{"layers", engramLayers},
                           {"layout", "engram-token-prefix-v1"}}},
+    {"generation", NativeJson{{"tokenInputName", splitEngramState
+                                 ? std::string("input_ids")
+                                 : std::string("full.input_ids")},
+                              {"vocabularySize", 64},
+                              {"eosTokenIds", std::vector<std::int64_t>{1}},
+                              {"positionInputPolicy", ""},
+                              {"maxContextTokens", 32}}},
     {"nonModelInputMaxBytes", 16U << 20},
     {"nonModelInputMaxTensors", 512},
     {"layers", std::move(layers)},
@@ -751,6 +766,11 @@ mergedFactsJson(const Reference& reference)
     {"hiddenSize", 64},
     {"engram", NativeJson{{"layers", std::vector<std::uint64_t>{1, 4}},
                           {"layout", "engram-token-prefix-v1"}}},
+    {"generation", NativeJson{{"tokenInputName", "input_ids"},
+                              {"vocabularySize", 64},
+                              {"eosTokenIds", std::vector<std::int64_t>{1}},
+                              {"positionInputPolicy", ""},
+                              {"maxContextTokens", 32}}},
     {"nonModelInputMaxBytes", 16U << 20},
     {"nonModelInputMaxTensors", 512},
     {"layers", std::move(layers)},
@@ -1329,7 +1349,8 @@ executedOutputName(const std::string& referenceName,
 PassOutputs
 runPass(const PreparedRole& artifact, const std::string& sessionId, bool streaming,
         const CaseRef& implementation, const PassOutputs* handoffPass = nullptr,
-        const std::vector<std::pair<std::string, std::string>>& renames = {})
+        const std::vector<std::pair<std::string, std::string>>& renames = {},
+        const std::map<std::string, TensorBundle>& fixedGraphInputs = {})
 {
   const auto& meta = *artifact.meta;
   const auto& steps = implementation.stepsByArtifact.at(meta.id);
@@ -1350,6 +1371,8 @@ runPass(const PreparedRole& artifact, const std::string& sessionId, bool streami
     }
     RoleExecutionContext context;
     context.sessionId = sessionId;
+    for (const auto& [name, bundle] : fixedGraphInputs)
+      context.inputsByScope.emplace(name, bundle);
     context.role = artifact.role.selectedRole;
     context.requestId = REQUEST_ID;
     context.providerBootId = PROVIDER_BOOT_ID;
@@ -1952,6 +1975,225 @@ loadMergedCatalog(const MergedCatalog& catalog, const NativeAssemblyControl& con
                                     control);
 }
 
+
+// ------------------------------------------------------------ FULL layout
+
+/** One frozen whole-model source plus its explicit per-layer node ownership. */
+struct FullToySource
+{
+  std::vector<std::uint8_t> bytes;
+  NativeJson nodeMapping = NativeJson::object();
+  std::vector<std::vector<std::string>> nodes;
+  NativeJson facts;
+};
+
+std::vector<std::uint8_t>
+readGeneratedArtifact(const Reference& reference, const std::string& artifact)
+{
+  return readFile(reference.generatedRoot / reference.artifacts.at(artifact).file);
+}
+
+/** Facts of the real whole-model export.
+ *
+ * `full.onnx` shares one Engram tail between layers 1 and 4.  Only the highest
+ * Engram layer owns that physical successor, so the FULL layout declares it as
+ * that layer's state.  The two-role pipeline layout keeps the role-local tails
+ * of the exported role artifacts (`toyFactsJson(..., true)`): both layouts are
+ * expressed from the same frozen source model without copying weights or
+ * changing any arithmetic.
+ */
+FullToySource
+buildFullToySource(const Reference& reference)
+{
+  FullToySource result;
+  result.bytes = readGeneratedArtifact(reference, "full");
+  onnx::ModelProto model;
+  if (!model.ParseFromArray(result.bytes.data(),
+                            static_cast<int>(result.bytes.size())))
+    fail("cannot parse the generated full artifact");
+  // The maintained exporter appends every state successor `Identity` at the
+  // graph tail, so ordinal order alone cannot express layer ownership; the
+  // tensor names encode the ownership the catalog consumes explicitly.
+  const auto ownership = roleOwnership(model, 0, 8, 4);
+  result.nodes.resize(ownership.ordinalsByLayer.size());
+  for (std::size_t layer = 0; layer < ownership.ordinalsByLayer.size(); ++layer) {
+    auto ordinals = ownership.ordinalsByLayer.at(layer);
+    if (ordinals.empty()) fail("full graph layer has no owned node");
+    std::sort(ordinals.begin(), ordinals.end());
+    for (std::size_t index = 0; index < ordinals.size(); ++index) {
+      const auto id = index == 0 ? "layer-" + std::to_string(layer)
+                                 : "layer-" + std::to_string(layer) + "/onnx/" +
+                                     std::to_string(ordinals.at(index));
+      result.nodeMapping[id] = std::vector<std::uint64_t>{ordinals.at(index)};
+      result.nodes.at(layer).push_back(id);
+    }
+  }
+  result.facts = toyFactsJson(reference, false);
+  auto layers = result.facts.at("layers");
+  for (std::size_t layer = 0; layer < result.nodes.size(); ++layer) {
+    // The whole-model export shares ONE position counter: only layer 0's input
+    // is consumed, the remaining declared cursor inputs are dead.  A reusable
+    // state slot must name a tensor the role actually binds, so the facts list
+    // the single live cursor instead of the seven unused declarations.
+    NativeJson slots = NativeJson::array();
+    for (const auto& slot : layers.at(layer).at("stateSlots")) {
+      if (slotSuffix(slot.at("name").get<std::string>()) == "window_cursor" && layer != 0)
+        continue;
+      slots.push_back(slot);
+    }
+    layers.at(layer)["stateSlots"] = std::move(slots);
+    layers.at(layer)["nodes"] = result.nodes.at(layer);
+  }
+  result.facts["layers"] = std::move(layers);
+  return result;
+}
+
+/** Physical whole-model state tensor of one semantic facts slot. */
+std::string
+fullPhysicalStateName(const std::string& semanticSlot)
+{
+  return slotSuffix(semanticSlot) == "engram_tail"
+    ? std::string("full.engram_tail")
+    : "full." + semanticSlot;
+}
+
+/** Whole-model state map: one FULL role owning every facts slot. */
+NativeJson
+fullStateMappingJson(const Reference& reference, const NativeJson& factsJson)
+{
+  const auto facts = DeepSeekV41Facts::fromJson(nativeCanonicalJson(factsJson));
+  NativeJson roleInputs = NativeJson::object();
+  NativeJson roleOutputs = NativeJson::object();
+  for (std::uint64_t layer = 0; layer < facts.layerCount; ++layer) {
+    for (const auto& slot : facts.layerAt(layer).stateSlots) {
+      const auto physical = fullPhysicalStateName(slot.name);
+      const auto state = reference.artifacts.at("full").stateByInput(physical);
+      roleInputs[slot.name] = std::vector<std::string>{state.input};
+      roleOutputs[slot.name] = std::vector<std::string>{state.output};
+    }
+  }
+  return NativeJson{
+    {"inputs", NativeJson{{FULL_ROLE, std::move(roleInputs)}}},
+    {"outputs", NativeJson{{FULL_ROLE, std::move(roleOutputs)}}}};
+}
+
+/** One production catalog over the real whole-model export. */
+struct FullCatalog
+{
+  NativeJson json;
+  NativeModelDescriptor descriptor;
+  NativeCanonicalSource source;
+};
+
+FullCatalog
+makeFullCatalog(const Reference& reference, const NativeAssemblyControl& control)
+{
+  const auto source = buildFullToySource(reference);
+  FullCatalog result;
+  result.source.modelBytes = source.bytes;
+  const auto identity = canonicalOnnxSourceIdentity(result.source, control);
+  result.descriptor = fixture::completeModel(
+    {MODEL_NAME, digestOf("content|" + std::string(MODEL_NAME)),
+     digestOf("semantics|" + std::string(MODEL_NAME)), identity.graphDigest, "onnx", "fp32",
+     "deepseek-v41", "1"});
+  result.descriptor.sourceRevision = MODEL_REVISION;
+  const auto facts = DeepSeekV41Facts::fromJson(nativeCanonicalJson(source.facts));
+  const auto mapping = fullStateMappingJson(reference, source.facts);
+  result.json = NativeJson{
+    {"schema", "ndnsf-di-native-request-catalog-v1"},
+    {"model", nativeParseJson(result.descriptor.canonicalJson())},
+    {"source", {{"data_name", "/fixture/spec272/full-source"},
+                {"digest", nativePlanningDigest(source.bytes.data(), source.bytes.size())},
+                {"model_manifest_digest", digestOf("toy-manifest")},
+                {"canonical_graph_digest", identity.graphDigest}}},
+    {"recipe", {{"artifact_profile_digest", digestOf("toy-profile")},
+                {"assembler_descriptor_digest", digestOf("toy-assembler")},
+                {"backend_abi", "fixture-abi"},
+                {"precision", "fp32"},
+                {"quantization", "none"},
+                {"layout", "NCHW"},
+                {"padding", "none"},
+                {"protection_epoch", "fixture-epoch"},
+                {"max_source_bytes", 16U << 20},
+                {"max_assembled_bytes", 16U << 20},
+                {"max_nodes", 8192}}},
+    {"publication", {{"artifact_root", "/fixture/artifacts"}}},
+    {"input_format", "JSON"},
+    {"max_payload_bytes", 256},
+    {"splitter", {{"kind", "DEEPSEEK_V41"},
+                  {"roles", std::vector<std::string>{FULL_ROLE}},
+                  {"input_ingress_role", FULL_ROLE},
+                  {"result_egress_role", FULL_ROLE},
+                  {"boundary_outputs", std::vector<std::string>{}},
+                  {"facts_digest", facts.digest()},
+                  {"artifact_digests_by_role",
+                   NativeJson{{FULL_ROLE, std::vector<std::string>{digestOf("artifact-full")}}}},
+                  {"fragment_digests_by_role",
+                   NativeJson{{FULL_ROLE, digestOf("fragment-full")}}},
+                  {"resources_by_role",
+                   NativeJson{{FULL_ROLE, resourceProfileJson()}}}}},
+    {"deepseek_v41", source.facts},
+    {"node_mapping", source.nodeMapping},
+    {"state_inputs", mapping.at("inputs")},
+    {"state_outputs", mapping.at("outputs")}};
+  return result;
+}
+
+NativeRequestCatalog
+loadCatalogJson(const NativeJson& json, NativeCanonicalSource source,
+                const NativeAssemblyControl& control)
+{
+  return NativeRequestCatalog::load(nativeCanonicalJson(json), std::move(source), control);
+}
+
+const Reference&
+toyReference();
+
+/** One loaded catalog with the exact inputs it was sealed from.
+ *
+ * Inspecting and preparing the whole-model export is expensive, and every case
+ * below must observe the same sealed receipts.  The static bundles make the
+ * suite load each layout once instead of once per case. */
+struct LoadedCatalogBundle
+{
+  NativeJson json;
+  NativeCanonicalSource source;
+  NativeRequestCatalog catalog;
+};
+
+const LoadedCatalogBundle&
+loadedFullCatalogBundle()
+{
+  static const LoadedCatalogBundle bundle = [] {
+    const auto& reference = toyReference();
+    const auto control = assemblyControl();
+    const auto full = makeFullCatalog(reference, control);
+    LoadedCatalogBundle value;
+    value.json = full.json;
+    value.source = full.source;
+    value.catalog = loadCatalogJson(full.json, full.source, control);
+    return value;
+  }();
+  return bundle;
+}
+
+const LoadedCatalogBundle&
+loadedPipelineCatalogBundle()
+{
+  static const LoadedCatalogBundle bundle = [] {
+    const auto& reference = toyReference();
+    const auto control = assemblyControl();
+    const auto merged = mergeToyArtifacts(reference, reference.generatedRoot);
+    const auto pipeline = makeMergedCatalog(reference, merged, control);
+    LoadedCatalogBundle value;
+    value.json = pipeline.json;
+    value.source = pipeline.source;
+    value.catalog = loadCatalogJson(pipeline.json, pipeline.source, control);
+    return value;
+  }();
+  return bundle;
+}
+
 // ------------------------------------------------------------ tests
 
 const Reference&
@@ -2065,6 +2307,310 @@ BOOST_AUTO_TEST_CASE(LoadsTheRealExportedRolesThroughTheDeepSeekCatalogRoute)
                       firstFailure.find("belongs to a foreign role") != std::string::npos ||
                       firstFailure.find("node ownership") != std::string::npos,
                       "moved successor ownership must be rejected: " << firstFailure);
+}
+
+/** P1-1: the same frozen model exports seal both a FULL single-role layout and
+ * the two-role pipeline layout through the production catalog route.
+ *
+ * The whole-model export shares one Engram tail across its two Engram layers, so
+ * it can only be owned as the single FULL role's state.  The pipeline layout
+ * keeps the role-local tails of the two exported roles.  Both layouts carry
+ * independent receipts over their own canonical source/graph/initializer
+ * identities, while the shared weights keep their exported bytes.
+ */
+BOOST_AUTO_TEST_CASE(SealsFullAndPipelineLayoutsFromTheSameFrozenExports)
+{
+  const auto& reference = toyReference();
+  const auto control = assemblyControl();
+  const auto& fullCatalog = loadedFullCatalogBundle();
+  const auto& full = fullCatalog.catalog;
+  const auto& pipelineCatalog = loadedPipelineCatalogBundle();
+  const auto& pipeline = pipelineCatalog.catalog;
+  BOOST_REQUIRE(full.planningCache);
+  BOOST_REQUIRE(pipeline.planningCache);
+  BOOST_REQUIRE_EQUAL(full.planningCache->candidates.size(), 1U);
+  BOOST_REQUIRE_EQUAL(pipeline.planningCache->candidates.size(), 1U);
+  const auto& fullPrepared = full.planningCache->candidates.front();
+  const auto& pipelinePrepared = pipeline.planningCache->candidates.front();
+  const auto& fullPlan = fullPrepared.candidate.executionPlan;
+  const auto& pipelinePlan = pipelinePrepared.candidate.executionPlan;
+
+  // FULL form: one role over every layer, no cut and no cross-role state.
+  BOOST_REQUIRE_EQUAL(fullPlan.roles.size(), 1U);
+  BOOST_CHECK_EQUAL(fullPlan.roles.front(), std::string(FULL_ROLE));
+  BOOST_REQUIRE_EQUAL(fullPrepared.roles.size(), 1U);
+  BOOST_CHECK_EQUAL(fullPrepared.roles.front().selectedRole, std::string(FULL_ROLE));
+  BOOST_CHECK_EQUAL(fullPrepared.roles.front().layerBegin, 0U);
+  BOOST_CHECK_EQUAL(fullPrepared.roles.front().layerEnd, 8U);
+  BOOST_CHECK(fullPrepared.candidate.crossPartitionTensors.empty());
+  BOOST_CHECK(fullPlan.dependencies.empty());
+  BOOST_REQUIRE_EQUAL(fullPlan.steps.size(), 1U);
+  BOOST_CHECK_EQUAL(fullPlan.steps.front().stepId, std::string(FULL_ROLE) + "/call/0");
+  BOOST_CHECK_EQUAL(fullPlan.steps.front().operation, "CALL_SUBGRAPH");
+  const auto fullFacts = DeepSeekV41Facts::fromJson(
+    nativeCanonicalJson(fullCatalog.json.at("deepseek_v41")));
+  std::size_t fullSlots = 0;
+  for (std::uint64_t layer = 0; layer < fullFacts.layerCount; ++layer)
+    fullSlots += fullFacts.layerAt(layer).stateSlots.size();
+  // The single shared Engram tail is owned once, by the highest Engram layer,
+  // and the single live position cursor is owned by layer 0.
+  BOOST_CHECK_EQUAL(fullSlots, 18U);
+  BOOST_CHECK_EQUAL(fullPlan.steps.front().localStateSlots.size(), fullSlots);
+  const auto fullStates = deepseek::buildDeepSeekV41StateContract(
+    fullFacts, fullPrepared.candidate, fullPrepared.roles);
+  BOOST_CHECK_EQUAL(fullStates.stateInputNames.size(), fullSlots);
+  BOOST_CHECK(std::find(fullStates.stateInputNames.begin(), fullStates.stateInputNames.end(),
+                        "full.engram_tail") != fullStates.stateInputNames.end());
+
+  // Pipeline form keeps the role-local tails and the h/pre_mix handoff.
+  BOOST_REQUIRE_EQUAL(pipelinePlan.roles.size(), 2U);
+  BOOST_REQUIRE_EQUAL(pipelinePrepared.roles.size(), 2U);
+  BOOST_REQUIRE_EQUAL(pipelinePlan.steps.size(), 2U);
+  BOOST_REQUIRE_EQUAL(pipelinePlan.dependencies.size(), 2U);
+  BOOST_CHECK_EQUAL(pipelinePrepared.candidate.crossPartitionTensors.size(), 2U);
+
+  // Receipts are independent: distinct sealed candidate identities over distinct
+  // canonical source graphs, each bound to its own inspected model export.
+  BOOST_CHECK(fullPrepared.candidate.candidateDigest !=
+              pipelinePrepared.candidate.candidateDigest);
+  BOOST_CHECK(fullPrepared.candidate.graphDigest != pipelinePrepared.candidate.graphDigest);
+  const auto fullIdentity = canonicalOnnxSourceIdentity(fullCatalog.source, control);
+  const auto pipelineIdentity = canonicalOnnxSourceIdentity(pipelineCatalog.source, control);
+  BOOST_CHECK_EQUAL(full.model.canonicalSourceDigest,
+                    nativePlanningDigest(fullCatalog.source.modelBytes.data(),
+                                         fullCatalog.source.modelBytes.size()));
+  BOOST_CHECK_EQUAL(full.model.canonicalGraphDigest, fullIdentity.graphDigest);
+  BOOST_CHECK_EQUAL(full.model.canonicalInitializerDigest, fullIdentity.initializerDigest);
+  BOOST_CHECK_EQUAL(pipeline.model.canonicalSourceDigest,
+                    nativePlanningDigest(pipelineCatalog.source.modelBytes.data(),
+                                         pipelineCatalog.source.modelBytes.size()));
+  BOOST_CHECK_EQUAL(pipeline.model.canonicalGraphDigest, pipelineIdentity.graphDigest);
+  BOOST_CHECK_EQUAL(pipeline.model.canonicalInitializerDigest,
+                    pipelineIdentity.initializerDigest);
+  // Both layouts still describe the same immutable model revision and facts.
+  BOOST_CHECK_EQUAL(full.model.descriptor.modelName, pipeline.model.descriptor.modelName);
+  BOOST_CHECK_EQUAL(full.model.descriptor.sourceRevision,
+                    pipeline.model.descriptor.sourceRevision);
+  BOOST_CHECK_EQUAL(full.model.descriptor.adapterId, pipeline.model.descriptor.adapterId);
+  BOOST_CHECK_EQUAL(nativeCanonicalJson(fullCatalog.json.at("deepseek_v41").at("engram")),
+                    nativeCanonicalJson(pipelineCatalog.json.at("deepseek_v41").at("engram")));
+
+  // No weight copy: every initializer the pipeline source shares with the
+  // whole-model export keeps the exported bytes.
+  onnx::ModelProto fullModel;
+  onnx::ModelProto pipelineModel;
+  BOOST_REQUIRE(fullModel.ParseFromArray(fullCatalog.source.modelBytes.data(),
+                                         static_cast<int>(fullCatalog.source.modelBytes.size())));
+  BOOST_REQUIRE(pipelineModel.ParseFromArray(pipelineCatalog.source.modelBytes.data(),
+                                             static_cast<int>(pipelineCatalog.source.modelBytes.size())));
+  std::map<std::string, std::string> fullInitializers;
+  for (const auto& initializer : fullModel.graph().initializer())
+    fullInitializers.emplace(initializer.name(), initializer.SerializeAsString());
+  // The exporter's synthetic `const_*` gather indices are graph-local and may
+  // reuse a name for different values, so only the named weight tensors are a
+  // shared identity.  Every shared weight keeps the exported bytes.
+  std::size_t sharedWeights = 0;
+  for (const auto& initializer : pipelineModel.graph().initializer()) {
+    if (initializer.name().rfind("const_", 0) == 0) continue;
+    const auto found = fullInitializers.find(initializer.name());
+    if (found == fullInitializers.end()) continue;
+    ++sharedWeights;
+    BOOST_CHECK_MESSAGE(found->second == initializer.SerializeAsString(),
+                        "shared weight initializer '" << initializer.name()
+                                                      << "' changed its exported bytes");
+  }
+  BOOST_CHECK_GT(sharedWeights, 100U);
+  BOOST_TEST_MESSAGE("spec272 layouts: full candidates=1 roles="
+                     << fullPlan.roles.size() << " slots=" << fullSlots
+                     << " fullCandidate=" << fullPrepared.candidate.candidateDigest
+                     << " fullSource=" << full.model.canonicalSourceDigest
+                     << " fullGraph=" << full.model.canonicalGraphDigest
+                     << " pipeline roles=" << pipelinePlan.roles.size()
+                     << " pipelineCandidate=" << pipelinePrepared.candidate.candidateDigest
+                     << " pipelineSource=" << pipeline.model.canonicalSourceDigest
+                     << " pipelineGraph=" << pipeline.model.canonicalGraphDigest
+                     << " sharedWeights=" << sharedWeights);
+}
+
+/** P1-1 negatives: a layout declaration that contradicts the sealed form is
+ * rejected before any candidate or role is published. */
+BOOST_AUTO_TEST_CASE(RejectsMalformedFullAndPipelineLayoutDeclarations)
+{
+  const auto& reference = toyReference();
+  const auto control = assemblyControl();
+  const auto& fullCatalog = loadedFullCatalogBundle();
+  const auto& pipelineCatalog = loadedPipelineCatalogBundle();
+  const auto expectRejection = [&control] (const NativeJson& json,
+                                           NativeCanonicalSource source,
+                                           const std::string& needle,
+                                           const std::string& what) {
+    std::string message;
+    try {
+      (void)loadCatalogJson(json, std::move(source), control);
+      message = "no rejection";
+    }
+    catch (const std::exception& error) {
+      message = error.what();
+    }
+    BOOST_TEST_MESSAGE(what << ": " << message);
+    BOOST_CHECK_MESSAGE(message.find(needle) != std::string::npos,
+                        what << " must be rejected with '" << needle
+                             << "', got: " << message);
+  };
+
+  // A FULL layout has no cross-role handoff.
+  {
+    auto json = fullCatalog.json;
+    json["splitter"]["boundary_outputs"] =
+      std::vector<std::string>{"full.epoch_output.h"};
+    expectRejection(json, fullCatalog.source,
+                    "single-role FULL layout cannot declare a cross-role boundary",
+                    "FULL layout declaring boundary_outputs");
+  }
+  // A FULL layout has no whole-layer cut either.
+  {
+    auto json = fullCatalog.json;
+    json["splitter"]["layer_cut"] = 4;
+    expectRejection(json, fullCatalog.source, "unknown field 'layer_cut'",
+                    "FULL layout declaring a layer cut");
+  }
+  // A pipeline-shaped layout with one role but a two-role state map is refused.
+  {
+    auto json = pipelineCatalog.json;
+    json["splitter"]["roles"] = std::vector<std::string>{ROLE0};
+    json["splitter"]["input_ingress_role"] = ROLE0;
+    json["splitter"]["result_egress_role"] = ROLE0;
+    json["splitter"]["boundary_outputs"] = std::vector<std::string>{};
+    json["splitter"].erase("layer_cut");
+    const auto profile = json["splitter"]["resources_by_role"].at(ROLE0);
+    json["splitter"]["resources_by_role"] = NativeJson{{ROLE0, profile}};
+    json["splitter"]["artifact_digests_by_role"] =
+      NativeJson{{ROLE0, json["splitter"]["artifact_digests_by_role"].at(ROLE0)}};
+    json["splitter"]["fragment_digests_by_role"] =
+      NativeJson{{ROLE0, json["splitter"]["fragment_digests_by_role"].at(ROLE0)}};
+    expectRejection(json, pipelineCatalog.source,
+                    "state map must cover exactly the 1 declared pipeline role",
+                    "pipeline layout declaring roles=1");
+  }
+  // Cuts outside the model or across a declared compression group are illegal.
+  {
+    auto json = pipelineCatalog.json;
+    json["splitter"]["layer_cut"] = 9;
+    expectRejection(json, pipelineCatalog.source, "is outside the 8-layer model",
+                    "pipeline layout with an out-of-range cut");
+  }
+  {
+    auto json = pipelineCatalog.json;
+    json["splitter"]["layer_cut"] = 2;
+    expectRejection(json, pipelineCatalog.source,
+                    "splits the compression group owned by layer 1",
+                    "pipeline layout with a dependency-breaking cut");
+  }
+
+  // The splitter independently refuses a sealed FULL candidate that declares a
+  // cross-role frontier: the catalog check is not the only guard.
+  {
+    const auto& loaded = fullCatalog.catalog;
+    BOOST_REQUIRE(loaded.planningCache);
+    const auto facts = DeepSeekV41Facts::fromJson(
+      nativeCanonicalJson(fullCatalog.json.at("deepseek_v41")));
+    auto broken = loaded.planningCache->candidates.front().candidate;
+    broken.crossPartitionTensors = {"full.layer3.window_kv.next"};
+    broken.candidateDigest = broken.computedDigest();
+    deepseek::DeepSeekV41SplitStrategy strategy(
+      broken, facts,
+      [] (const std::vector<std::string>&, const std::vector<std::string>&,
+          const NativeRequestControl&) {
+        NativeSourceRegionBoundary boundary;
+        boundary.identityDigest = digestOf("broken-full-region");
+        return boundary;
+      });
+    NativeCandidateBudget budget{4, 60'000, 4};
+    std::string message;
+    try {
+      (void)strategy.enumerate(loaded.model.descriptor, loaded.model.graph, budget);
+      message = "no rejection";
+    }
+    catch (const std::exception& error) {
+      message = error.what();
+    }
+    BOOST_TEST_MESSAGE("FULL splitter declaring a frontier: " << message);
+    BOOST_CHECK(message.find("does not cross the roles") != std::string::npos ||
+                message.find("cannot expose a cross-role frontier") != std::string::npos);
+  }
+}
+
+/** P1-1: the catalog-sealed FULL plan executes on the real whole-model export.
+ *
+ * The plan, roles and state contract all come from the production catalog
+ * receipt; only the artifact file is copied to a scratch anchor.  Prefill plus
+ * three decode epochs are compared step by step with the independent reference.
+ */
+BOOST_AUTO_TEST_CASE(RunsTheCatalogSealedFullLayoutOnTheRealArtifact)
+{
+  const auto& reference = toyReference();
+  const auto& implementation = reference.cases.at("main");
+  const auto& fullCatalog = loadedFullCatalogBundle();
+  const auto& loaded = fullCatalog.catalog;
+  BOOST_REQUIRE(loaded.planningCache);
+  BOOST_REQUIRE_EQUAL(loaded.planningCache->candidates.size(), 1U);
+  const auto& preparedCandidate = loaded.planningCache->candidates.front();
+  const auto& candidate = preparedCandidate.candidate;
+  BOOST_REQUIRE_EQUAL(preparedCandidate.roles.size(), 1U);
+  const auto facts = DeepSeekV41Facts::fromJson(
+    nativeCanonicalJson(fullCatalog.json.at("deepseek_v41")));
+  const auto states = deepseek::buildDeepSeekV41StateContract(
+    facts, candidate, preparedCandidate.roles);
+
+  ScratchRoot scratch;
+  const auto& fullMeta = reference.artifacts.at("full");
+  // The maintained exporter declares seven window-cursor graph inputs that the
+  // frozen graph never consumes (it shares one counter).  The generic ONNX
+  // runner has no dead-declaration pass-through, so the executed copy of the
+  // *same* graph drops only those unused input declarations: no node, weight,
+  // output or arithmetic changes.  The plan still comes from the catalog receipt
+  // sealed over the original export.
+  auto bytes = readGeneratedArtifact(reference, "full");
+  onnx::ModelProto normalized;
+  BOOST_REQUIRE(normalized.ParseFromArray(bytes.data(), static_cast<int>(bytes.size())));
+  {
+    std::map<std::string, std::size_t> consumers;
+    for (const auto& node : normalized.graph().node())
+      for (const auto& input : node.input())
+        ++consumers[input];
+    auto* inputs = normalized.mutable_graph()->mutable_input();
+    for (int index = inputs->size() - 1; index >= 0; --index) {
+      if (consumers.count(inputs->Get(index).name()) == 0)
+        inputs->DeleteSubrange(index, 1);
+    }
+  }
+  std::filesystem::create_directories(scratch.path() / "full-normalized");
+  const auto normalizedPath = scratch.path() / "full-normalized" / "model.onnx";
+  {
+    const auto wire = normalized.SerializeAsString();
+    std::ofstream output(normalizedPath, std::ios::binary);
+    output.write(wire.data(), static_cast<std::streamsize>(wire.size()));
+    if (!output) fail("cannot write the normalized full artifact");
+  }
+  const auto normalizedBytes = readFile(normalizedPath);
+  const auto normalizedDigest =
+    nativePlanningDigest(normalizedBytes.data(), normalizedBytes.size());
+  BOOST_CHECK_EQUAL(static_cast<std::size_t>(normalized.graph().input_size()),
+                    states.stateInputNames.size() + 1);
+  const auto token = fullMeta.tokenInputName();
+  const auto prepared = prepareRole(fullMeta, normalizedPath, normalizedDigest,
+                                    preparedCandidate.roles.front(),
+                                    candidate.executionPlan, states, token, true, 1,
+                                    scratch.path());
+  NumericStats stats;
+  Comparator comparator(reference, stats);
+  const auto typed = runPass(*prepared, "spec272-catalog-full-typed", false, implementation);
+  for (const auto& step : implementation.stepsByArtifact.at("full"))
+    stats.merge(compareStep(*prepared, step, typed.at(step.step), comparator, {}));
+  reportStats("catalog FULL typed", stats);
+  BOOST_CHECK_EQUAL(stats.failures, 0U);
+  BOOST_CHECK_GT(stats.elements, 9000U);
+  prepared->runner->releaseSessionState("spec272-catalog-full-typed");
 }
 
 /** Audit 4: the FULL single-role plan executes on the real whole-model artifact.
@@ -2430,6 +2976,263 @@ BOOST_AUTO_TEST_CASE(RunsTheTwoRolePlanWithTheRealEpochHandoff)
   BOOST_CHECK_EQUAL(agreement.failures, 0U);
   prepared0->runner->releaseSessionState("spec272-role0-streaming");
   prepared1->runner->releaseSessionState("spec272-role1-streaming");
+}
+
+// ------------------------------------------------------------ request admission
+
+/** Outcome of one production planner call through the DeepSeek generation gate. */
+struct GenerationGateOutcome
+{
+  bool threw = false;
+  std::string message;
+};
+
+/** Minimal valid P1-2 admission fixture; the DeepSeek gate runs before it. */
+NativeOfferAdmission
+fixtureOfferAdmission()
+{
+  const std::string seed(32, 'a');
+  std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(
+    EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr,
+      reinterpret_cast<const unsigned char*>(seed.data()), seed.size()),
+    EVP_PKEY_free);
+  if (!key) fail("cannot create the fixture Ed25519 key");
+  std::array<unsigned char, 32> raw{};
+  std::size_t length = raw.size();
+  if (EVP_PKEY_get_raw_public_key(key.get(), raw.data(), &length) != 1)
+    fail("cannot export the fixture Ed25519 public key");
+  const auto keyId = nativePlanningDigest(
+    std::string(reinterpret_cast<const char*>(raw.data()), raw.size()));
+  std::unique_ptr<BIO, decltype(&BIO_free)> bio(BIO_new(BIO_s_mem()), BIO_free);
+  if (!bio || PEM_write_bio_PUBKEY(bio.get(), key.get()) != 1)
+    fail("cannot encode the fixture Ed25519 public key");
+  char* data = nullptr;
+  const auto size = BIO_get_mem_data(bio.get(), &data);
+  const std::string pem(data, static_cast<std::size_t>(size));
+  const auto candidateDigest = digestOf("fixture-candidate");
+  const NativeJson policy{
+    {"schema", "spec180-provider-offer-trust-v1"},
+    {"candidateId", "fixture-candidate"},
+    {"candidateDigest", candidateDigest},
+    {"trustSchema", "/fixture/trust"},
+    {"entries", NativeJson::array({NativeJson{
+      {"provider", "/fixture/provider"},
+      {"service", "/fixture/service"},
+      {"keyLocatorPrefix", "/fixture/provider/KEY/ksk"},
+      {"signerKeyId", keyId},
+      {"certificateName", "/fixture/provider/KEY/ksk/cert-1"}}})}};
+  return NativeOfferAdmission(nativeCanonicalJson(policy), {{keyId, pem}},
+                              candidateDigest);
+}
+
+GenerationGateOutcome
+runPlannerGenerationGate(const NativeRequestCatalog& catalog,
+                         const NativeJson& catalogJson,
+                         const std::vector<std::int64_t>& prefill,
+                         const NativeGenerationExecutionContractV1& generation,
+                         const std::string& requestId)
+{
+  const auto facts = DeepSeekV41Facts::fromJson(
+    nativeCanonicalJson(catalogJson.at("deepseek_v41")));
+  const auto& model = catalog.model;
+  NativeApplicationInput application;
+  application.taskName = "task";
+  application.inputSchemaDigest = model.descriptor.adapter.inputSchemaDigest;
+  application.optionsSchemaDigest = model.descriptor.adapter.optionsSchemaDigest;
+  application.payload =
+    int64Input(facts.generation.tokenInputName, {1, static_cast<std::int64_t>(prefill.size())},
+               prefill).payload;
+  NativeRequestContract contract;
+  contract.serviceName = "/fixture/service";
+  contract.taskName = "task";
+  contract.adapterName = model.descriptor.adapterId;
+  contract.adapterDescriptorDigest = model.descriptor.adapter.descriptorDigest();
+  contract.adapterCompositionDigest = digestOf("composition");
+  contract.taskDescriptorDigest = digestOf("task-descriptor");
+  contract.generationMode = "TOKEN_STREAMING";
+  contract.tokenizerDigest = digestOf("tokenizer");
+  const auto epochNow = static_cast<std::uint64_t>(
+    std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count());
+  const auto wireDeadlineMs = epochNow + 60000;
+  const auto encoded = encodeNativeRequestEnvelope(model.descriptor, application, contract,
+    requestId, 1, wireDeadlineMs);
+  NativePreSplitFirstPlacement placement;
+  auto registry = std::make_shared<NativeAdapterRegistry>();
+  registry->freeze();
+  NativeRequestPreparation preparation(registry);
+  const auto admission = fixtureOfferAdmission();
+  NativeRequestRuntime runtime;
+  runtime.contract = contract;
+  runtime.planningCache = catalog.planningCache;
+  runtime.budget.maxCandidates = 4;
+  NativeRequestOptions options;
+  options.generation = generation;
+  ndn_service_framework::CollaborationAckClosure closure;
+  closure.requestId = ndn::Name(requestId);
+  closure.digest = digestOf("ack");
+  auto cancelled = std::make_shared<std::atomic<bool>>(false);
+  NativeRequestControl control{requestId, 1,
+    std::chrono::steady_clock::now() + std::chrono::seconds(30),
+    [cancelled] { return cancelled->load(); }};
+  try {
+    (void)planNativeRequest(runtime, options, model, encoded, *catalog.splitter, placement,
+                            preparation, admission, closure, control, wireDeadlineMs,
+                            cancelled, nullptr, nullptr);
+    return {};
+  }
+  catch (const std::exception& error) {
+    return {true, error.what()};
+  }
+}
+
+/** The frozen generation contract of one catalog, with a valid baseline request. */
+NativeGenerationExecutionContractV1
+baselineGeneration(const DeepSeekV41Facts& facts)
+{
+  NativeGenerationExecutionContractV1 generation;
+  generation.enabled = true;
+  generation.mode = "TOKEN_STREAMING";
+  generation.maxGeneratedTokens = 3;
+  generation.tokenInputName = facts.generation.tokenInputName;
+  generation.stateInputNames = {};
+  generation.stateOutputNames = {};
+  generation.positionInputPolicy = "";
+  generation.eosTokenIds = facts.generation.eosTokenIds;
+  generation.tokenizerDigest = digestOf("tokenizer");
+  generation.samplingMode = "Greedy";
+  generation.samplingDigest = digestOf("sampling");
+  return generation;
+}
+
+/** P1-2: the production planner rejects every request that rewrites a sealed
+ * DeepSeek generation fact, and accepts the frozen request.
+ *
+ * The gate runs before ACK/offer admission, so a passing request reaches the
+ * next planner gate (the runtime/ACK binding check, which this synthetic
+ * fixture intentionally does not satisfy).  Every negative case is a real
+ * `planNativeRequest` call, not a helper-only unit.
+ */
+BOOST_AUTO_TEST_CASE(PlannerEnforcesTheFrozenDeepSeekGenerationContract)
+{
+  const auto& reference = toyReference();
+  const auto& fullCatalog = loadedFullCatalogBundle();
+  const auto& loaded = fullCatalog.catalog;
+  const auto facts = DeepSeekV41Facts::fromJson(
+    nativeCanonicalJson(fullCatalog.json.at("deepseek_v41")));
+  const std::vector<std::int64_t> prefill{0, 3, 7, 11, 19, 23, 5};
+  const auto generation = baselineGeneration(facts);
+  const auto expectRejection = [&] (const NativeGenerationExecutionContractV1& request,
+                                    const std::vector<std::int64_t>& tokens,
+                                    const std::string& needle, const std::string& what) {
+    const auto outcome = runPlannerGenerationGate(loaded, fullCatalog.json, tokens, request,
+                                                  "/fixture/deepseek-gate");
+    BOOST_TEST_MESSAGE(what << ": " << outcome.message);
+    BOOST_CHECK_MESSAGE(outcome.threw, what << " must be rejected");
+    BOOST_CHECK_MESSAGE(outcome.message.find(needle) != std::string::npos,
+                        what << " must be rejected with '" << needle
+                             << "', got: " << outcome.message);
+  };
+
+  // Positive: the frozen request passes the generation gate and the planner
+  // proceeds to its next (unfulfilled) admission requirement.
+  {
+    const auto outcome = runPlannerGenerationGate(loaded, fullCatalog.json, prefill,
+                                                  generation, "/fixture/deepseek-gate");
+    BOOST_TEST_MESSAGE("frozen DeepSeek request: " << outcome.message);
+    BOOST_CHECK(outcome.threw);
+    BOOST_CHECK_MESSAGE(outcome.message.find("deepseek generation") == std::string::npos,
+                        "the frozen request must not be rejected: " << outcome.message);
+    BOOST_CHECK_MESSAGE(
+      outcome.message.find("native request runtime/ACK binding is incomplete") !=
+        std::string::npos,
+      "the frozen request must pass the generation gate: " << outcome.message);
+  }
+  // EOS rewritten to the expected first token: generation would stop early.
+  {
+    auto request = generation;
+    request.eosTokenIds = {60};
+    expectRejection(request, prefill, "EOS list differs from the frozen stop contract",
+                    "request EOS 60 instead of the frozen EOS 1");
+  }
+  // Token outside the frozen vocabulary.
+  {
+    auto tokens = prefill;
+    tokens.at(2) = 200;
+    expectRejection(generation, tokens, "outside the frozen vocabulary bound",
+                    "prefill token 200 outside the 64-token vocabulary");
+  }
+  // Non-empty position policy on a graph-cursor model.
+  {
+    auto request = generation;
+    request.positionInputPolicy = "qwen-position-v1";
+    expectRejection(request, prefill,
+                    "rewrites the frozen graph-internal cursor convention",
+                    "request-declared position policy");
+  }
+  // Token input renamed.
+  {
+    auto request = generation;
+    request.tokenInputName = "input_ids";
+    expectRejection(request, prefill, "differs from the frozen", "renamed token input");
+  }
+  // Prefill longer than the sealed context.
+  {
+    const std::vector<std::int64_t> longPrefill(33, 3);
+    expectRejection(generation, longPrefill,
+                    "prefill length 33 exceeds the frozen context limit 32",
+                    "prefill longer than the sealed context");
+  }
+}
+
+/** P1-2: the request-time byte consumer charges symbolic cross-role and token
+ * tensors at the sealed context limit instead of one element.
+ *
+ * The prepare-time splitter cap sees a symbolic dimension as one; the same
+ * layout with a reduced sealed byte cap therefore loads, and only the
+ * request-time check refuses the frozen request.
+ */
+BOOST_AUTO_TEST_CASE(PlannerChargesDeepSeekRequestInputBytesAtTheSealedContextLimit)
+{
+  const auto& reference = toyReference();
+  const auto control = assemblyControl();
+  const auto merged = mergeToyArtifacts(reference, reference.generatedRoot);
+  const auto pipelineCatalog = makeMergedCatalog(reference, merged, control);
+  auto capped = pipelineCatalog;
+  auto factsJson = capped.json.at("deepseek_v41");
+  factsJson["nonModelInputMaxBytes"] = 12'000U;
+  const auto refreshed = DeepSeekV41Facts::fromJson(nativeCanonicalJson(factsJson));
+  capped.json["deepseek_v41"] = factsJson;
+  capped.json["splitter"]["facts_digest"] = refreshed.digest();
+  const auto loaded = loadMergedCatalog(capped, control);
+  const auto facts = DeepSeekV41Facts::fromJson(nativeCanonicalJson(factsJson));
+  const auto generation = baselineGeneration(facts);
+  const std::vector<std::int64_t> prefill{0, 3, 7, 11, 19, 23, 5};
+  const auto outcome = runPlannerGenerationGate(loaded, capped.json, prefill, generation,
+                                                "/fixture/deepseek-bytes");
+  BOOST_TEST_MESSAGE("sealed byte cap request: " << outcome.message);
+  BOOST_CHECK(outcome.threw);
+  BOOST_CHECK_MESSAGE(outcome.message.find("non-model inputs need") != std::string::npos,
+                      "the request must be refused by the byte cap: " << outcome.message);
+  BOOST_CHECK_MESSAGE(outcome.message.find("bytes at the sealed context limit 32") !=
+                        std::string::npos,
+                      "symbolic tensors must be charged at the context limit: " <<
+                        outcome.message);
+  BOOST_CHECK_MESSAGE(outcome.message.find("over the sealed cap 12000") != std::string::npos,
+                      "the rejection must name the sealed cap: " << outcome.message);
+
+  // Control: the same layout and request under its original cap pass the gate.
+  const auto& uncappedBundle = loadedPipelineCatalogBundle();
+  const auto uncappedFacts = DeepSeekV41Facts::fromJson(
+    nativeCanonicalJson(uncappedBundle.json.at("deepseek_v41")));
+  const auto accepted = runPlannerGenerationGate(
+    uncappedBundle.catalog, uncappedBundle.json, prefill,
+    baselineGeneration(uncappedFacts), "/fixture/deepseek-bytes");
+  BOOST_TEST_MESSAGE("uncapped byte cap request: " << accepted.message);
+  BOOST_CHECK(accepted.threw);
+  BOOST_CHECK_MESSAGE(accepted.message.find("deepseek generation") == std::string::npos,
+                      "the uncapped request must pass the generation gate: " <<
+                        accepted.message);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
