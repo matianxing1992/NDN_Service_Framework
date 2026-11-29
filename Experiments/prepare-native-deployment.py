@@ -387,16 +387,32 @@ def prepare_provider_signer(prefix, ndnsec, identity, rsa_metadata, home, inputs
 def load_slurm_placement(path):
     placement = read_json(path)
     required = {"platform", "release", "nodes", "model_input"}
-    if not isinstance(placement, dict) or set(placement) - {"turns"} != required:
+    allowed = required | {"turns", "provider_slots"}
+    if not isinstance(placement, dict) or set(placement) - allowed != set():
         raise ValueError("DEPLOYMENT_SLURM_PLACEMENT_FIELDS_INVALID")
     platform = placement["platform"]
     nodes = placement["nodes"]
     gpu_count = platform.get("slurm", {}).get("gpu", {}).get("count")
     if (platform.get("kind") != "slurm-apptainer" or type(gpu_count) is not int or
-            gpu_count not in (0, 1) or not isinstance(nodes, list) or len(nodes) != 2 or
-            len({node["id"] for node in nodes}) != 2 or len({node["host"] for node in nodes}) != 2 or
-            any(node.get("gpu_devices", []) != ["allocated:0"] * gpu_count for node in nodes)):
-        raise ValueError("DEPLOYMENT_SLURM_TWO_NODE_PLACEMENT_INVALID")
+            gpu_count not in (0, 1, 2, 3, 4) or not isinstance(nodes, list) or
+            not 1 <= len(nodes) <= 8 or
+            len({node["id"] for node in nodes}) != len(nodes) or
+            len({node["host"] for node in nodes}) != len(nodes) or
+            any(node.get("gpu_devices", []) != ["allocated:" + str(index)
+                                                for index in range(gpu_count)]
+                for node in nodes)):
+        raise ValueError("DEPLOYMENT_SLURM_PLACEMENT_INVALID")
+    if "provider_slots" in placement:
+        slots = placement["provider_slots"]
+        if (not isinstance(slots, list) or not slots or
+                any(not isinstance(slot, list) or len(slot) != 2 or
+                    any(type(value) is not int for value in slot) or
+                    not 0 <= slot[0] < len(nodes) or
+                    not 0 <= slot[1] < gpu_count for slot in slots)):
+            raise ValueError("DEPLOYMENT_SLURM_PROVIDER_SLOTS_INVALID")
+        devices = {(slot[0], slot[1]) for slot in slots}
+        if len(devices) != len(slots):
+            raise ValueError("DEPLOYMENT_SLURM_PROVIDER_SLOT_REUSED")
     if "turns" in placement:
         turns = placement["turns"]
         if not isinstance(turns, list) or len(turns) != 2 or any(not isinstance(t, str) or not t for t in turns):
@@ -419,16 +435,34 @@ def load_slurm_placement(path):
 
 
 def apply_slurm_placement(config, placement):
-    """Place one prepared Provider on each allocation node."""
+    """Place the prepared Providers on the allocation nodes.
+
+    Without provider_slots each Provider gets its own node (one GPU each).
+    provider_slots maps every Provider, in order, to (node index, GPU index),
+    which lets one node host the two ranks of a tensor-parallel segment on two
+    different GPUs while the pipeline handoff still crosses physical nodes.
+    """
     config.update(platform=placement["platform"], release=placement["release"], nodes=placement["nodes"])
     nodes = config["nodes"]
     providers = [actor for actor in config["actors"] if actor["kind"] == "provider"]
-    if not providers or len(providers) != len(nodes):
-        raise ValueError("DEPLOYMENT_SLURM_PROVIDER_NODE_COUNT_MISMATCH")
-    provider_nodes = {actor["id"]: node for actor, node in zip(providers, nodes)}
+    slots = placement.get("provider_slots")
+    if slots is not None:
+        if not providers or len(providers) != len(slots):
+            raise ValueError("DEPLOYMENT_SLURM_PROVIDER_SLOT_COUNT_MISMATCH")
+        provider_devices = {
+            actor["id"]: (nodes[slot[0]], [nodes[slot[0]]["gpu_devices"][slot[1]]])
+            for actor, slot in zip(providers, slots)}
+    else:
+        if not providers or len(providers) != len(nodes):
+            raise ValueError("DEPLOYMENT_SLURM_PROVIDER_NODE_COUNT_MISMATCH")
+        provider_devices = {
+            actor["id"]: (node, node.get("gpu_devices", []))
+            for actor, node in zip(providers, nodes)}
     for actor in config["actors"]:
-        node = provider_nodes.get(actor["id"], nodes[0])
-        devices = node.get("gpu_devices", []) if actor["kind"] == "provider" else []
+        if actor["kind"] == "provider":
+            node, devices = provider_devices[actor["id"]]
+        else:
+            node, devices = nodes[0], []
         actor["node"] = node["id"]
         actor["resources"].update(gpu_devices=devices, allow_sharing=False)
         if actor["kind"] == "provider":
