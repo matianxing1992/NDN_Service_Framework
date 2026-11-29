@@ -13254,22 +13254,26 @@ namespace ndn_service_framework
         // progress the operator needs to see which side is slow.
         const auto now = nowMilliseconds();
         const auto elapsedMs = now - active->fetchStartedMs;
-        constexpr auto RENEW_AFTER_SEGMENTS = std::uint64_t{256};
         const auto renewWindowMs =
           std::chrono::duration_cast<std::chrono::milliseconds>(
             REQUEST_RESPONSE_FETCH_RENEW_WINDOW).count();
-        const auto hardLimitMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-          REQUEST_RESPONSE_FETCH_RENEW_TOTAL + fetchTimeout).count();
+        const auto hardLimitMs = static_cast<std::int64_t>(
+          active->fetchStartedMs) + std::chrono::duration_cast<std::chrono::milliseconds>(
+            REQUEST_RESPONSE_FETCH_RENEW_TOTAL + fetchTimeout).count();
         const auto remainingMs = active->fetchDeadlineMs - static_cast<std::int64_t>(now);
-        if (active->receivedSegments % RENEW_AFTER_SEGMENTS == 0 && remainingMs > 0 &&
-            remainingMs < renewWindowMs && elapsedMs + renewWindowMs < hardLimitMs) {
-          // Extend to one window from now; this never shortens the deadline that
-          // the response geometry already granted.
-          auto nextDeadline = now + renewWindowMs;
-          if (keys->expiresAtMs != 0)
-            nextDeadline = std::min(nextDeadline, keys->expiresAtMs);
+        // Renew on any progress once the remaining window is shorter than one
+        // renewal window. Renewal is throttled to once per second so a fast
+        // fetch does not reschedule the timer for every segment; because the
+        // check runs on every segment, a slow fetch that crosses a segment
+        // multiple boundary can no longer fall into a fixed-checkpoint gap.
+        if (remainingMs > 0 && remainingMs < renewWindowMs &&
+            static_cast<std::int64_t>(now) - active->lastRenewalMs >= 1000) {
+          const auto nextDeadline = renewRequestResponseFetchDeadline(
+            static_cast<std::int64_t>(now), active->fetchDeadlineMs, hardLimitMs,
+            static_cast<std::int64_t>(keys->expiresAtMs), renewWindowMs);
           if (nextDeadline > active->fetchDeadlineMs) {
             active->fetchDeadlineMs = nextDeadline;
+            active->lastRenewalMs = static_cast<std::int64_t>(now);
             active->deadline = m_scheduler.schedule(
               ndn::time::milliseconds(nextDeadline - static_cast<std::int64_t>(now)),
               [timedOut] { timedOut(); });

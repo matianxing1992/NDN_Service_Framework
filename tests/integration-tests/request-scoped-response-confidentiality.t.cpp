@@ -885,6 +885,9 @@ BOOST_AUTO_TEST_CASE(SignedManifestResponseProgressLoggingCoversManyGroups)
   const auto savedChunk = previousChunk ? std::optional<std::string>(previousChunk) : std::nullopt;
   BOOST_REQUIRE_EQUAL(::setenv(chunkVariable, "2", 1), 0);
   ndn::util::Logging::setLevel("ndn_service_framework.ServiceUser=INFO");
+  const auto restoreLogging = ndn::make_scope_exit([&] {
+    ndn::util::Logging::setLevel("ndn_service_framework.ServiceUser=WARN");
+  });
   const auto restore = ndn::make_scope_exit([&] {
     if (savedChunk)
       ::setenv(chunkVariable, savedChunk->c_str(), 1);

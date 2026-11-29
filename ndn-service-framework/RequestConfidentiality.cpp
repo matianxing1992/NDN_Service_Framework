@@ -255,6 +255,28 @@ getRequestResponseManifestFetchTimeout(uint32_t sourceSegments) noexcept
   return std::max(REQUEST_SCOPED_RESPONSE_FETCH_TIMEOUT, grouped);
 }
 
+std::int64_t
+renewRequestResponseFetchDeadline(std::int64_t nowMs, std::int64_t deadlineMs,
+                                  std::int64_t hardDeadlineMs, std::int64_t keyExpiresAtMs,
+                                  std::int64_t renewalWindowMs) noexcept
+{
+  // The deadline never outlives the absolute hard limit or the invocation key.
+  if (hardDeadlineMs > 0)
+    deadlineMs = std::min(deadlineMs, hardDeadlineMs);
+  if (keyExpiresAtMs > 0)
+    deadlineMs = std::min(deadlineMs, keyExpiresAtMs);
+  if (nowMs < 0 || renewalWindowMs <= 0 || deadlineMs <= nowMs)
+    return deadlineMs;
+  if (deadlineMs - nowMs >= renewalWindowMs)
+    return deadlineMs;
+  auto next = nowMs + renewalWindowMs;
+  if (hardDeadlineMs > 0)
+    next = std::min(next, hardDeadlineMs);
+  if (keyExpiresAtMs > 0)
+    next = std::min(next, keyExpiresAtMs);
+  return std::max(deadlineMs, next);
+}
+
 std::optional<RequestResponseManifestGroup>
 getRequestResponseManifestGroup(const LargeDataReference& reference,
                                 const RequestSecurityBinding& binding, uint32_t group)

@@ -64,6 +64,33 @@ sha256Hex(const ndn::Block& block)
 
 BOOST_AUTO_TEST_SUITE(RequestScopedConfidentiality)
 
+BOOST_AUTO_TEST_CASE(ResponseFetchRenewalKeepsSlowProgressAlive)
+{
+  constexpr std::int64_t window = 10000;
+  constexpr std::int64_t hard = 610000;
+  // Plenty of time left: no change.
+  BOOST_CHECK_EQUAL(renewRequestResponseFetchDeadline(1000, 30000, hard, 0, window), 30000);
+  // Inside the window: extend to one window from now (never backwards).
+  BOOST_CHECK_EQUAL(renewRequestResponseFetchDeadline(25000, 30000, hard, 0, window), 35000);
+  // A slow fetch renews on every delivered segment (not only on a fixed
+  // segment multiple): 1.5 s per segment with a 10 s window stays alive, which
+  // is the dead zone that a checkpoint-only check cannot cover.
+  auto deadline = std::int64_t{30000};
+  auto now = std::int64_t{0};
+  for (int segment = 1; segment <= 40; ++segment) {
+    now += 1500;
+    deadline = renewRequestResponseFetchDeadline(now, deadline, hard, 0, window);
+    BOOST_REQUIRE_GT(deadline, now);
+  }
+  BOOST_CHECK_GT(deadline, now);
+  // The hard limit and the key expiry both cap the extension.
+  BOOST_CHECK_EQUAL(renewRequestResponseFetchDeadline(600000, 610000, hard, 0, window), hard);
+  BOOST_CHECK_EQUAL(renewRequestResponseFetchDeadline(600000, 610000, hard, 605000, window),
+                    605000);
+  // An expired deadline is not resurrected.
+  BOOST_CHECK_EQUAL(renewRequestResponseFetchDeadline(40000, 30000, hard, 0, window), 30000);
+}
+
 BOOST_AUTO_TEST_CASE(RequestSecurityBindingIsCanonicalAndRoundTrips)
 {
   const auto binding = makeBinding();

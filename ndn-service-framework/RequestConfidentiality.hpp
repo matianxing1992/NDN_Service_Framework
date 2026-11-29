@@ -30,6 +30,19 @@ inline constexpr auto REQUEST_SCOPED_RESPONSE_FETCH_TIMEOUT = std::chrono::secon
 inline constexpr auto REQUEST_RESPONSE_FETCH_RENEW_WINDOW = std::chrono::seconds(10);
 inline constexpr auto REQUEST_RESPONSE_FETCH_RENEW_TOTAL = std::chrono::seconds(600);
 
+/** Decide the fetch deadline after one progress observation.
+ *
+ * The deadline is extended to one renewal window in the future whenever the
+ * remaining time is shorter than that window, so a slow but progressing fetch
+ * cannot be failed between two renewal checkpoints. It is never moved
+ * backwards, never beyond the absolute hard limit and never beyond the
+ * invocation key expiry (when known).
+ */
+std::int64_t
+renewRequestResponseFetchDeadline(std::int64_t nowMs, std::int64_t deadlineMs,
+                                  std::int64_t hardDeadlineMs, std::int64_t keyExpiresAtMs,
+                                  std::int64_t renewalWindowMs) noexcept;
+
 /** Bound reception of a signed response whose manifest groups are fetched in order. */
 std::chrono::seconds
 getRequestResponseManifestFetchTimeout(uint32_t sourceSegments) noexcept;
