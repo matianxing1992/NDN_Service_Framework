@@ -122,12 +122,16 @@ GENERATION_IDS = ["0123456789abcdef0123456789abcdef",
 #: Provider captures complete epoch state plus the named graph outputs the
 #: independent reference compares.  The result head is named ``logits`` in the
 #: canonical source; the stage handoff keeps the consuming role's input name.
-#: Only the two live window cursors of the canonical source exist as outputs.
-#: The cap bounds one request well above the measured capture (189 KB) while
-#: rejecting an unbounded stream.
+#: Every per-layer window cursor the independent reference exports as state is
+#: recorded as a named output; the two live cursors are additionally covered by
+#: the complete state capture.  The cap bounds one request well above the
+#: measured capture (189 KB) while rejecting an unbounded stream.
 ORACLE_CAPTURE_LOGITS_OUTPUTS = (
     "logits", "role1.epoch_input.h", "role1.epoch_input.pre_mix",
     "role0.layer0.window_cursor.next", "role1.layer4.window_cursor.next",
+    "role0.layer1.window_cursor.next", "role0.layer2.window_cursor.next",
+    "role0.layer3.window_cursor.next", "role1.layer5.window_cursor.next",
+    "role1.layer6.window_cursor.next", "role1.layer7.window_cursor.next",
 )
 #: The two-Provider pipeline deployment compares the same frozen state and
 #: output tensors, but each Provider produces only its own stage's ports.  The
@@ -142,10 +146,14 @@ ORACLE_CAPTURE_ROLE_OUTPUTS = {
         # artifact exposes and the capture must record.
         "role1.epoch_input.h", "role1.epoch_input.pre_mix",
         "role0.layer0.window_cursor.next",
+        "role0.layer1.window_cursor.next", "role0.layer2.window_cursor.next",
+        "role0.layer3.window_cursor.next",
     ),
     ROLE1: (
         "logits",
         "role1.layer4.window_cursor.next",
+        "role1.layer5.window_cursor.next", "role1.layer6.window_cursor.next",
+        "role1.layer7.window_cursor.next",
     ),
 }
 ORACLE_CAPTURE_MAX_REQUEST_BYTES = 32 << 20
@@ -705,6 +713,32 @@ def role_ownership(model, layer_begin: int, layer_end: int,
     return ordinals_by_layer
 
 
+def unique_node_names(model) -> list[str]:
+    """Give every canonical-source node a deterministic unique name.
+
+    The two role exports are joined verbatim, so graph-local names shared by
+    both roles would appear twice.  The deployed assembler publishes that graph
+    to ONNX Runtime, which rejects a model with duplicate node names, while the
+    canonical graph identity deliberately ignores names.  Unique names therefore
+    change only the source bytes: operator, attributes, inputs, outputs and both
+    canonical digests stay identical.
+    """
+    used: set[str] = set()
+    renamed = []
+    for index, node in enumerate(model.graph.node):
+        name = node.name
+        if name and name not in used:
+            used.add(name)
+            continue
+        candidate = "%s#%d" % (name or "node", index)
+        while candidate in used:
+            candidate += "_"
+        node.name = candidate
+        used.add(candidate)
+        renamed.append(candidate)
+    return renamed
+
+
 def _shared_initializer_renames(role0, role1) -> list[str]:
     """Collapse byte-identical shared tables; keep distinct tables apart.
 
@@ -865,6 +899,7 @@ def build_canonical_source(generated: Path, reference: dict) -> dict:
             initializer_bytes[tensor.name] = wire
             graph.initializer.add().CopyFrom(tensor)
     dropped = drop_unconsumed_inputs(model)
+    renamed_nodes = unique_node_names(model)
     if len(layer_by_ordinal) != len(graph.node):
         raise ValueError("canonical ownership covers %d of %d nodes" %
                          (len(layer_by_ordinal), len(graph.node)))
@@ -904,6 +939,7 @@ def build_canonical_source(generated: Path, reference: dict) -> dict:
         "nodes": node_ids,
         "boundary_outputs": sorted(crossing),
         "dropped_input_declarations": dropped,
+        "renamed_duplicate_nodes": renamed_nodes,
         "pruned_role1_nodes": pruned_role1,
         "role1_initializer_renames": role1_initializer_renames,
         "private_tensor_renames": sorted(private_renames),
@@ -1707,6 +1743,7 @@ def export(generated: Path, reference: dict, topology: Path | None = None) -> di
             "node_count_per_layer": canonical["node_count_per_layer"],
             "boundary_outputs": list(canonical["boundary_outputs"]),
             "dropped_input_declarations": canonical["dropped_input_declarations"],
+            "renamed_duplicate_nodes": canonical["renamed_duplicate_nodes"],
             "pruned_role1_nodes": canonical["pruned_role1_nodes"],
         },
         "asset": {

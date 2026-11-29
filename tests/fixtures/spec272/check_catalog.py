@@ -1090,6 +1090,19 @@ class Checker:
                    pipeline["source"]["canonical_graph_digest"] ==
                    source["canonical_graph_digest"],
                    "same-source: both layouts pin one canonical graph digest")
+        # The deployed assembler hands this graph to ONNX Runtime, which rejects
+        # a model carrying the same node name twice; the joined source therefore
+        # renames every duplicate deterministically (node names are not part of
+        # the canonical graph identity).
+        source_model = onnx.load(str(self.generated / source["file"]),
+                                 load_external_data=False)
+        node_names = [node.name for node in source_model.graph.node]
+        self.check(len(node_names) == source["node_count"] and
+                   all(node_names) and len(node_names) == len(set(node_names)),
+                   "same-source: canonical source node names are unique")
+        self.check(set(index_source for index_source in
+                       source["renamed_duplicate_nodes"]) <= set(node_names),
+                   "same-source: renamed duplicate nodes are present")
         self.check(full_catalog["model"]["graph_digest"] ==
                    pipeline_catalog["model"]["graph_digest"] ==
                    source["canonical_graph_digest"],
@@ -1476,7 +1489,8 @@ class Checker:
                        "canonical_initializer_digest", "initializer_file",
                        "initializer_bytes", "initializer_digest", "node_count",
                        "node_count_per_layer", "boundary_outputs",
-                       "dropped_input_declarations", "pruned_role1_nodes"},
+                       "dropped_input_declarations", "renamed_duplicate_nodes",
+                       "pruned_role1_nodes"},
                    "catalog-files: one canonical source section")
         self.check(isinstance(index.get("asset"), dict) and
                    index["asset"].get("manifest") == "asset-manifest.json" and

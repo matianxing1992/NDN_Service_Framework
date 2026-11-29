@@ -1397,6 +1397,10 @@ struct DeepSeekComparison
   std::uint64_t discreteElements = 0;
   std::uint64_t unownedStateMissing = 0;
   std::uint64_t unownedStateCaptured = 0;
+  // The one shared Engram tail is owned by the upstream role only; the frozen
+  // reference still exports its value under every role artifact, so the
+  // downstream copy is counted here instead of being compared twice.
+  std::uint64_t unownedStateShared = 0;
   // Physical fixed-capacity state slots outside the frozen valid region are
   // retained by the provider and exported by the reference but are not
   // semantic state; the count below records them instead of hiding them.
@@ -1548,90 +1552,413 @@ deepSeekLoadCaptureDirectory(const std::filesystem::path& directory,
     deepSeekFailure("capture-directory-empty");
 }
 
-/** Resolve one reference handoff name onto the deployed boundary name.
- *
- * The independent reference names a cross-stage tensor after the artifact that
- * produced it (`role0.epoch_output.h`), while the assembled deployment graph
- * exposes that same tensor under the consuming artifact's input name
- * (`role1.epoch_input.h`). The deployment catalog is the authority for the
- * exposed name; this is a name resolution only, never a second tensor or a
- * relaxed comparison.
- */
-std::string
-deepSeekDeployedBoundaryName(const std::set<std::string>& catalogBoundaries,
-                             const std::string& referenceName,
-                             const std::string& producerArtifact,
-                             const std::string& consumerArtifact)
+/** One reference tensor resolved onto the deployed tensor that carries it. */
+struct DeepSeekDeploymentTensor
 {
-  const auto prefix = producerArtifact + ".epoch_output.";
-  if (referenceName.size() <= prefix.size() ||
-      referenceName.compare(0, prefix.size(), prefix) != 0)
-    deepSeekFailure("independent-boundary-alias:" + referenceName);
-  const auto suffix = referenceName.substr(prefix.size());
-  const auto expected = consumerArtifact + ".epoch_input." + suffix;
-  if (catalogBoundaries.count(expected) != 0)
-    return expected;
-  // An equivalent deployment mapping may use another exposing name for the
-  // same field; accept it only when the catalog exposes exactly one consuming
-  // input with that field name.
-  const auto field = "." + suffix;
-  std::string matched;
-  for (const auto& name : catalogBoundaries) {
-    if (name.size() <= field.size() ||
-        name.compare(name.size() - field.size(), field.size(), field) != 0 ||
-        name.size() <= consumerArtifact.size() ||
-        name.compare(0, consumerArtifact.size() + 1, consumerArtifact + ".") != 0)
-      continue;
-    if (!matched.empty())
-      deepSeekFailure("independent-boundary-alias:" + referenceName);
-    matched = name;
-  }
-  if (matched.empty())
-    deepSeekFailure("independent-boundary-alias:" + referenceName);
-  return matched;
+  std::string role;
+  std::string name;
+  // True only for a tensor the deployment's frozen state contract declares as
+  // persistent state; a per-layer window cursor the canonical source dropped
+  // from that contract is an observed activation, not state.
+  bool stateOwned = false;
+};
+
+/** Reference-name to deployment-name resolution of one DeepSeek deployment.
+ *
+ * The independent reference names tensors after the exported artifact that
+ * produced them (`full.*` for the whole canvas, `role0`/`role1` for the two
+ * stage exports). The same-source canonical deployment keeps the semantics but
+ * names persistent state after the physical lane that owns it (`role0.*`/
+ * `role1.*`), exposes the stage handoff under the consuming artifact's
+ * epoch-input name and the result head as the generic `logits` output.
+ * Resolving those names is all this owner does; dtype, shape, element count,
+ * tolerance and the compared valid region still come from the frozen reference.
+ */
+struct DeepSeekNameResolution
+{
+  std::map<std::pair<std::string, std::string>, DeepSeekDeploymentTensor> tensors;
+  std::vector<std::pair<std::string, std::string>> boundaries;
+  std::vector<std::string> sealedBoundaries;
+  std::vector<std::string> sharedStates;
+};
+
+/** Strip one ONNX successor suffix (`.next`) without other rewriting. */
+std::string
+deepSeekSuccessorBase(const std::string& name)
+{
+  static const std::string suffix = ".next";
+  return name.size() > suffix.size() &&
+      name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0
+    ? name.substr(0, name.size() - suffix.size()) : name;
 }
 
-/** Map every reference boundary tensor of a multi-role split onto the name the
- *  deployment catalog exposes for the same handoff. */
-std::map<std::string, std::string>
-deepSeekBoundaryAliases(const NativeJson& splitter,
+/** Split ``<owner>.<rest>`` into owner and rest; both must be non-empty. */
+std::pair<std::string, std::string>
+deepSeekSplitOwner(const std::string& name)
+{
+  const auto dot = name.find('.');
+  if (dot == std::string::npos || dot == 0 || dot + 1 >= name.size())
+    deepSeekFailure("independent-deployment-state-name:" + name);
+  return {name.substr(0, dot), name.substr(dot + 1)};
+}
+
+/** Layer ordinal of a canonical state slot name (`layer4.window_kv`). */
+std::uint64_t
+deepSeekSlotLayer(const std::string& semantic, std::uint64_t layerCount)
+{
+  static const std::string prefix = "layer";
+  const auto dot = semantic.find('.');
+  if (semantic.size() <= prefix.size() ||
+      semantic.compare(0, prefix.size(), prefix) != 0 ||
+      dot == std::string::npos || dot <= prefix.size())
+    deepSeekFailure("independent-deployment-state-slot:" + semantic);
+  std::uint64_t layer = 0;
+  for (std::size_t index = prefix.size(); index < dot; ++index) {
+    if (semantic[index] < '0' || semantic[index] > '9' || layer > 1000000)
+      deepSeekFailure("independent-deployment-state-slot:" + semantic);
+    layer = layer * 10 + static_cast<std::uint64_t>(semantic[index] - '0');
+  }
+  if (layer >= layerCount)
+    deepSeekFailure("independent-deployment-state-slot:" + semantic);
+  return layer;
+}
+
+/** Build the reference-name -> deployment-name map of one DeepSeek run.
+ *
+ * Only name resolution happens here. The deployment catalog is the authority
+ * for every deployed name: physical state names come from
+ * ``state_inputs``/``state_outputs``, pipeline handoffs from
+ * ``splitter.boundary_outputs``, and the single-role canvas derives the
+ * consuming lane of its internal whole-layer cut from the same state tables.
+ * Ambiguous, missing or unexpected names fail explicitly.
+ */
+DeepSeekNameResolution
+deepSeekDeploymentNames(const NativeJson& catalog, const NativeJson& splitter,
                         const std::vector<std::string>& roleOrder,
                         const std::map<std::string, std::string>& roleArtifacts,
                         const DeepSeekReference& reference)
 {
-  std::map<std::string, std::string> aliases;
-  if (roleOrder.size() <= 1)
-    return aliases;
+  if (!catalog.contains("deepseek_v41") ||
+      !catalog.contains("state_inputs") ||
+      !catalog.contains("state_outputs") ||
+      !catalog.at("deepseek_v41").is_object() ||
+      !catalog.at("state_inputs").is_object() ||
+      !catalog.at("state_outputs").is_object())
+    deepSeekFailure("independent-catalog-state");
+  const auto& facts = catalog.at("deepseek_v41");
+  const auto layerCount = nonnegativeInteger(facts.at("layerCount"));
+  const auto& stateInputs = catalog.at("state_inputs");
+  const auto& stateOutputs = catalog.at("state_outputs");
+  const std::set<std::string> configuredRoles(roleOrder.begin(), roleOrder.end());
+  if (stateInputs.size() != configuredRoles.size() ||
+      stateOutputs.size() != configuredRoles.size())
+    deepSeekFailure("independent-catalog-state-roles");
+
+  struct PhysicalState
+  {
+    std::string role;
+    std::string name;
+  };
+  std::map<std::string, PhysicalState> statesByTail;
+  std::map<std::uint64_t, std::string> laneByLayer;
+  std::map<std::string, std::string> roleByLane;
+  for (const auto& role : configuredRoles) {
+    if (!stateInputs.contains(role) || !stateOutputs.contains(role))
+      deepSeekFailure("independent-catalog-state-roles");
+    const auto& inputs = stateInputs.at(role);
+    const auto& outputs = stateOutputs.at(role);
+    if (!inputs.is_object() || !outputs.is_object() || inputs.empty() ||
+        inputs.size() != outputs.size())
+      deepSeekFailure("independent-catalog-state-roles");
+    for (auto slot = inputs.begin(); slot != inputs.end(); ++slot) {
+      if (!slot.value().is_array() || slot.value().size() != 1 ||
+          !slot.value().at(0).is_string())
+        deepSeekFailure("independent-catalog-state-name:" + slot.key());
+      const auto input = slot.value().at(0).get<std::string>();
+      const auto split = deepSeekSplitOwner(input);
+      if (!outputs.contains(slot.key()) ||
+          !outputs.at(slot.key()).is_array() ||
+          outputs.at(slot.key()).size() != 1 ||
+          !outputs.at(slot.key()).at(0).is_string() ||
+          deepSeekSuccessorBase(outputs.at(slot.key()).at(0).get<std::string>()) !=
+            input)
+        deepSeekFailure("independent-catalog-state-successor:" + slot.key());
+      const auto inserted = statesByTail.emplace(split.second,
+        PhysicalState{role, input});
+      if (!inserted.second &&
+          (inserted.first->second.role != role ||
+           inserted.first->second.name != input))
+        deepSeekFailure("independent-catalog-state-ambiguous:" + split.second);
+      const auto layer = deepSeekSlotLayer(slot.key(), layerCount);
+      const auto knownLane = laneByLayer.emplace(layer, split.first);
+      if (!knownLane.second && knownLane.first->second != split.first)
+        deepSeekFailure("independent-catalog-state-lane:" + slot.key());
+      const auto knownOwner = roleByLane.emplace(split.first, role);
+      if (!knownOwner.second && knownOwner.first->second != role)
+        deepSeekFailure("independent-catalog-state-lane:" + slot.key());
+    }
+    for (auto slot = outputs.begin(); slot != outputs.end(); ++slot)
+      if (!inputs.contains(slot.key()))
+        deepSeekFailure("independent-catalog-state-roles");
+  }
+
+  std::map<std::string, std::string> artifactRoles;
+  for (const auto& [role, artifact] : roleArtifacts)
+    if (!artifactRoles.emplace(artifact, role).second)
+      deepSeekFailure("independent-reference-artifact:" + artifact);
+
+  DeepSeekNameResolution resolution;
+  const auto addTensor = [&] (const std::string& artifactName,
+                              const std::string& referenceName,
+                              const std::string& role,
+                              const std::string& deployed,
+                              bool stateOwned,
+                              const std::string& label) {
+    const auto inserted = resolution.tensors.emplace(
+      std::make_pair(artifactName, referenceName),
+      DeepSeekDeploymentTensor{role, deployed, stateOwned});
+    if (!inserted.second &&
+        (inserted.first->second.role != role ||
+         inserted.first->second.name != deployed ||
+         inserted.first->second.stateOwned != stateOwned))
+      deepSeekFailure("independent-tensor-alias:" + label + ":" + referenceName);
+  };
+
+  // Persistent state: every reference artifact names the artifact-local owner,
+  // while the deployment names the physical lane that owns the tensor. The one
+  // shared Engram tail is owned upstream; its downstream export is not a
+  // second tensor.
+  for (const auto& [artifactName, role] : artifactRoles) {
+    bool seen = false;
+    for (const auto& caseEntry : reference.cases) {
+      const auto artifact = caseEntry.second.artifacts.find(artifactName);
+      if (artifact == caseEntry.second.artifacts.end())
+        continue;
+      seen = true;
+      for (const auto& step : artifact->second.steps) {
+        for (const auto& tensor : step.tensors) {
+          if (tensor.kind != "state")
+            continue;
+          const auto prefix = artifactName + ".";
+          if (tensor.normalized.size() <= prefix.size() ||
+              tensor.normalized.compare(0, prefix.size(), prefix) != 0)
+            deepSeekFailure("independent-state-name:" + tensor.normalized);
+          const auto tail = tensor.normalized.substr(prefix.size());
+          const auto state = statesByTail.find(tail);
+          if (state == statesByTail.end()) {
+            // The frozen reference exports a window cursor for every layer,
+            // but the canonical state contract declares only the live cursors.
+            // An undeclared cursor is a dead observation: it has no deployed
+            // state tensor and is counted, never compared under another name.
+            static const std::string cursor = ".window_cursor";
+            if (tail.size() <= cursor.size() ||
+                tail.compare(tail.size() - cursor.size(), cursor.size(),
+                             cursor) != 0)
+              deepSeekFailure("independent-state-name:" + tensor.normalized);
+            const auto layer = deepSeekSlotLayer(tail, layerCount);
+            bool declared = false;
+            for (const auto& slot : facts.at("layers").at(
+                   static_cast<std::size_t>(layer)).at("stateSlots"))
+              declared = declared || slot.value("name", std::string()) == tail;
+            if (declared)
+              deepSeekFailure("independent-state-name:" + tensor.normalized);
+            const auto cursorLane = laneByLayer.find(layer);
+            if (cursorLane == laneByLayer.end())
+              deepSeekFailure("independent-state-name:" + tensor.normalized);
+            const auto cursorRole = roleByLane.find(cursorLane->second);
+            if (cursorRole == roleByLane.end())
+              deepSeekFailure("independent-state-name:" + tensor.normalized);
+            addTensor(artifactName, tensor.normalized, cursorRole->second,
+                      cursorLane->second + "." + tail, false, "cursor");
+            continue;
+          }
+          const auto& physical = state->second;
+          if (physical.role == role) {
+            addTensor(artifactName, tensor.normalized, role, physical.name,
+                      true, "state");
+            continue;
+          }
+          // Shared persistent state (the one canonical Engram tail) is owned by
+          // the upstream role; the owner's reference artifact must carry the
+          // same canonical tensor, so the value is still compared exactly once.
+          const auto ownerArtifact = roleArtifacts.at(physical.role);
+          bool ownerCompares = false;
+          for (const auto& ownerCase : reference.cases) {
+            const auto owner = ownerCase.second.artifacts.find(ownerArtifact);
+            if (owner == ownerCase.second.artifacts.end())
+              continue;
+            for (const auto& ownerStep : owner->second.steps)
+              for (const auto& ownerTensor : ownerStep.tensors)
+                ownerCompares = ownerCompares ||
+                  (ownerTensor.kind == "state" &&
+                   ownerTensor.normalized == ownerArtifact + "." + tail);
+          }
+          if (!ownerCompares)
+            deepSeekFailure("independent-state-owner:" + tensor.normalized);
+          addTensor(artifactName, tensor.normalized, physical.role,
+                    physical.name, true, "shared-state");
+          resolution.sharedStates.push_back(tensor.normalized + "->" +
+                                            physical.name);
+        }
+      }
+    }
+    if (!seen)
+      deepSeekFailure("independent-reference-artifact:" + artifactName);
+  }
+
   if (!splitter.contains("boundary_outputs") ||
       !splitter.at("boundary_outputs").is_array())
     deepSeekFailure("independent-boundary-alias:catalog");
   std::set<std::string> catalogBoundaries;
   for (const auto& name : splitter.at("boundary_outputs")) {
-    if (!name.is_string() || name.get<std::string>().empty())
+    if (!name.is_string() || name.get<std::string>().empty() ||
+        !catalogBoundaries.insert(name.get<std::string>()).second)
       deepSeekFailure("independent-boundary-alias:catalog");
-    catalogBoundaries.insert(name.get<std::string>());
   }
-  for (std::size_t index = 0; index + 1 < roleOrder.size(); ++index) {
-    const auto& producerArtifact = roleArtifacts.at(roleOrder.at(index));
-    const auto& consumerArtifact = roleArtifacts.at(roleOrder.at(index + 1));
-    for (const auto& entry : reference.cases) {
-      for (const auto& artifact : entry.second.artifacts) {
-        if (artifact.first != producerArtifact) continue;
-        for (const auto& step : artifact.second.steps) {
+  std::set<std::string> recordedBoundaries;
+  std::set<std::string> mappedDeployedBoundaries;
+  if (roleOrder.size() > 1) {
+    for (std::size_t index = 0; index + 1 < roleOrder.size(); ++index) {
+      const auto& producerRole = roleOrder.at(index);
+      const auto& consumerRole = roleOrder.at(index + 1);
+      const auto& producerArtifact = roleArtifacts.at(producerRole);
+      const auto& consumerArtifact = roleArtifacts.at(consumerRole);
+      const auto prefix = producerArtifact + ".epoch_output.";
+      for (const auto& caseEntry : reference.cases) {
+        const auto artifact = caseEntry.second.artifacts.find(producerArtifact);
+        if (artifact == caseEntry.second.artifacts.end())
+          deepSeekFailure("independent-reference-artifact:" + producerArtifact);
+        for (const auto& step : artifact->second.steps) {
           for (const auto& tensor : step.tensors) {
-            if (tensor.kind != "epoch_boundary") continue;
-            const auto deployed = deepSeekDeployedBoundaryName(
-              catalogBoundaries, tensor.normalized, producerArtifact,
-              consumerArtifact);
-            const auto inserted = aliases.emplace(tensor.normalized, deployed);
-            if (!inserted.second && inserted.first->second != deployed)
-              deepSeekFailure("independent-boundary-alias:" + tensor.name);
+            if (tensor.kind != "epoch_boundary")
+              continue;
+            if (tensor.normalized.size() <= prefix.size() ||
+                tensor.normalized.compare(0, prefix.size(), prefix) != 0)
+              deepSeekFailure("independent-boundary-alias:" +
+                              tensor.normalized);
+            const auto suffix = tensor.normalized.substr(prefix.size());
+            std::string deployed;
+            const auto expected = consumerArtifact + ".epoch_input." + suffix;
+            if (catalogBoundaries.count(expected) != 0) {
+              deployed = expected;
+            }
+            else {
+              // The catalog is the authority; accept another exposing name for
+              // the same field only when exactly one consumer input matches.
+              const auto field = "." + suffix;
+              for (const auto& name : catalogBoundaries) {
+                if (name.size() <= field.size() ||
+                    name.compare(name.size() - field.size(), field.size(),
+                                 field) != 0 ||
+                    name.size() <= consumerArtifact.size() ||
+                    name.compare(0, consumerArtifact.size() + 1,
+                                 consumerArtifact + ".") != 0)
+                  continue;
+                if (!deployed.empty())
+                  deepSeekFailure("independent-boundary-alias:" +
+                                  tensor.normalized);
+                deployed = name;
+              }
+              if (deployed.empty())
+                deepSeekFailure("independent-boundary-alias:" +
+                                tensor.normalized);
+            }
+            addTensor(producerArtifact, tensor.normalized, producerRole,
+                      deployed, false, "boundary");
+            mappedDeployedBoundaries.insert(deployed);
+            if (recordedBoundaries.insert(tensor.normalized).second)
+              resolution.boundaries.emplace_back(tensor.normalized, deployed);
           }
+        }
+      }
+      // The shared Engram tail crosses as a sealed epoch projection with no
+      // independent tensor of its own; its value is the owner's state slot
+      // asserted above, never a silent comparison gap.
+      const auto sealed = consumerArtifact + ".engram_tail.epoch";
+      if (catalogBoundaries.count(sealed) == 0)
+        deepSeekFailure("independent-boundary-missing:" + sealed);
+      const auto tailState = statesByTail.find("engram_tail");
+      if (tailState == statesByTail.end() ||
+          tailState->second.role != producerRole)
+        deepSeekFailure("independent-boundary-owner:" + sealed);
+      resolution.sealedBoundaries.push_back(sealed);
+    }
+    for (const auto& name : catalogBoundaries)
+      if (!mappedDeployedBoundaries.count(name) &&
+          std::find(resolution.sealedBoundaries.begin(),
+                    resolution.sealedBoundaries.end(), name) ==
+            resolution.sealedBoundaries.end())
+        deepSeekFailure("independent-boundary-unresolved:" + name);
+  }
+  else {
+    // The single-role canvas has no catalog crossing set; its exported epoch
+    // handoff is internal. The consuming lane of its one legal whole-layer cut
+    // is authoritative for the deployed epoch-input names.
+    if (!catalogBoundaries.empty())
+      deepSeekFailure("independent-boundary-alias:catalog");
+    const auto& cuts = facts.at("legalWholeLayerCuts");
+    if (!cuts.is_array() || cuts.size() != 1)
+      deepSeekFailure("independent-boundary-cut");
+    const auto cut = nonnegativeInteger(cuts.at(0));
+    if (cut == 0 || cut >= layerCount)
+      deepSeekFailure("independent-boundary-cut");
+    const auto producerLane = laneByLayer.find(cut - 1);
+    const auto consumerLane = laneByLayer.find(cut);
+    if (producerLane == laneByLayer.end() ||
+        consumerLane == laneByLayer.end() ||
+        producerLane->second == consumerLane->second)
+      deepSeekFailure("independent-boundary-lane");
+    const auto& role = roleOrder.at(0);
+    const auto& artifactName = roleArtifacts.at(role);
+    const auto prefix = artifactName + ".epoch_output.";
+    for (const auto& caseEntry : reference.cases) {
+      const auto artifact = caseEntry.second.artifacts.find(artifactName);
+      if (artifact == caseEntry.second.artifacts.end())
+        deepSeekFailure("independent-reference-artifact:" + artifactName);
+      if (artifact->second.layersBegin != 0 ||
+          artifact->second.layersEnd != layerCount)
+        deepSeekFailure("independent-boundary-layer-span:" + artifactName);
+      for (const auto& step : artifact->second.steps) {
+        for (const auto& tensor : step.tensors) {
+          if (tensor.kind != "epoch_boundary")
+            continue;
+          if (tensor.normalized.size() <= prefix.size() ||
+              tensor.normalized.compare(0, prefix.size(), prefix) != 0)
+            deepSeekFailure("independent-boundary-alias:" + tensor.normalized);
+          const auto suffix = tensor.normalized.substr(prefix.size());
+          const auto deployed = consumerLane->second + ".epoch_input." + suffix;
+          addTensor(artifactName, tensor.normalized, role, deployed, false,
+                    "boundary");
+          if (recordedBoundaries.insert(tensor.normalized).second)
+            resolution.boundaries.emplace_back(tensor.normalized, deployed);
         }
       }
     }
   }
-  return aliases;
+
+  // The assembled artifact exposes the result head as the generic output name
+  // "logits"; the reference names the exported graph output.
+  for (const auto& [artifactName, role] : artifactRoles) {
+    for (const auto& caseEntry : reference.cases) {
+      const auto artifact = caseEntry.second.artifacts.find(artifactName);
+      if (artifact == caseEntry.second.artifacts.end())
+        continue;
+      for (const auto& step : artifact->second.steps) {
+        for (const auto& tensor : step.tensors) {
+          if (tensor.kind != "logits")
+            continue;
+          if (!artifact->second.hasLogits ||
+              tensor.normalized != artifactName + ".logits")
+            deepSeekFailure("independent-logits-name:" + tensor.normalized);
+          addTensor(artifactName, tensor.normalized, role, "logits", false,
+                    "logits");
+        }
+      }
+    }
+  }
+  if (resolution.tensors.empty())
+    deepSeekFailure("independent-name-resolution-empty");
+  return resolution;
 }
 
 NativeJson
@@ -1831,8 +2158,9 @@ validateIndependentDeepSeekDeployment(
     roleArtifacts.emplace(roleOrder[index],
       roleOrder.size() == 1 ? "full" : "role" + std::to_string(index));
   }
-  const auto boundaryAliases =
-    deepSeekBoundaryAliases(splitter, roleOrder, roleArtifacts, reference);
+  const auto nameResolution =
+    deepSeekDeploymentNames(catalog, splitter, roleOrder, roleArtifacts,
+                            reference);
 
   struct TurnEvidence
   {
@@ -2137,6 +2465,7 @@ validateIndependentDeepSeekDeployment(
                         ":epoch=" + std::to_string(epoch));
       std::uint64_t stepElements = 0;
       const DeepSeekReferenceTensor* expectedLogits = nullptr;
+      std::string expectedLogitsName;
       // The reference exports fixed-capacity state; only its frozen valid
       // window is semantic. Valid extents come from the same reference: each
       // layer's absolute window cursor is one of the exported state tensors.
@@ -2154,25 +2483,44 @@ validateIndependentDeepSeekDeployment(
         referenceCursors.emplace(tensor.normalized, cursor);
       }
       for (const auto& expected : step.tensors) {
-        const bool owned = expected.kind == "state" &&
-          ownedState.count(expected.normalized) != 0;
-        // The assembled artifact exposes its head tensor as the generic
-        // result output name "logits", while the independent reference names
-        // the exported graph output. The head has no other output candidate in
-        // one artifact, so this mapping is unique per step. A multi-role split
-        // additionally exposes its cross-stage handoff under the consuming
-        // artifact's input name; the deployment catalog resolves that name.
+        const auto mapping = nameResolution.tensors.find(
+          std::make_pair(artifactName, expected.normalized));
         auto capturedName = expected.normalized;
-        const auto boundaryAlias = boundaryAliases.find(expected.normalized);
-        if (boundaryAlias != boundaryAliases.end())
-          capturedName = boundaryAlias->second;
-        const auto key = std::make_tuple(observation.round, observation.role, epoch,
+        auto capturedRole = observation.role;
+        bool owned = false;
+        if (mapping != nameResolution.tensors.end()) {
+          capturedName = mapping->second.name;
+          capturedRole = mapping->second.role;
+          if (expected.kind == "state") {
+            if (!mapping->second.stateOwned) {
+              // An observed activation only: the canonical state contract does
+              // not declare this per-layer cursor, so it is compared when the
+              // capture records it and counted otherwise.
+            }
+            else if (capturedRole != observation.role) {
+              // The one shared Engram tail is owned upstream and observed
+              // there; this artifact's copy is not a second deployed tensor.
+              ++comparison.unownedStateShared;
+              continue;
+            }
+            else {
+              owned = ownedState.count(capturedName) != 0;
+              if (!owned)
+                deepSeekFailure("independent-state-contract:" + expected.name +
+                                ":role=" + observation.role);
+            }
+          }
+        }
+        else if (expected.kind != "state") {
+          deepSeekFailure("independent-tensor-name:" + expected.name +
+                          ":role=" + observation.role);
+        }
+        // A state tensor without a canonical slot (the exported per-layer
+        // window cursors the shared state contract does not declare) is only
+        // compared when the capture names it; otherwise it is counted.
+        const auto key = std::make_tuple(observation.round, capturedRole, epoch,
                                          capturedName);
         auto found = captured.find(key);
-        if (found == captured.end() && expected.kind == "logits" &&
-            parsedArtifact->second.hasLogits)
-          found = captured.find(std::make_tuple(observation.round, observation.role, epoch,
-                                                std::string("logits")));
         const std::string expectedChannel = owned ? "state" : "output";
         if (found == captured.end()) {
           if (expected.kind == "state" && !owned) {
@@ -2187,8 +2535,10 @@ validateIndependentDeepSeekDeployment(
           deepSeekFailure("independent-tensor-channel:" + expected.name);
         if (!consumed.insert(found->first).second)
           deepSeekFailure("independent-tensor-duplicate:" + expected.name);
-        if (expected.kind == "logits")
+        if (expected.kind == "logits") {
           expectedLogits = &expected;
+          expectedLogitsName = capturedName;
+        }
         if (expected.kind == "state" && expectedChannel == "output")
           ++comparison.unownedStateCaptured;
         std::uint64_t compareElements = expected.elements;
@@ -2239,10 +2589,7 @@ validateIndependentDeepSeekDeployment(
           deepSeekFailure("independent-reference-logits-missing:role=" +
                           observation.role);
         auto logits = captured.find(std::make_tuple(observation.round,
-          observation.role, epoch, expectedLogits->normalized));
-        if (logits == captured.end())
-          logits = captured.find(std::make_tuple(observation.round,
-            observation.role, epoch, std::string("logits")));
+          observation.role, epoch, expectedLogitsName));
         if (logits == captured.end())
           deepSeekFailure("independent-logits-missing:role=" + observation.role);
         const auto& shape = expectedLogits->shape;
@@ -2287,6 +2634,16 @@ validateIndependentDeepSeekDeployment(
   NativeJson captureReceipt = NativeJson::array();
   for (const auto& [requestId, bytes] : requestCaptureBytes)
     captureReceipt.push_back(NativeJson{{"requestId", requestId}, {"bytes", bytes}});
+  NativeJson boundaryReceipt = NativeJson::array();
+  for (const auto& [referenceName, deployed] : nameResolution.boundaries)
+    boundaryReceipt.push_back(
+      NativeJson{{"reference", referenceName}, {"deployed", deployed}});
+  NativeJson nameResolutionReceipt{
+    {"schema", "spec272-deepseek-deployment-name-resolution/1"},
+    {"mappedTensors", nameResolution.tensors.size()},
+    {"boundaries", boundaryReceipt},
+    {"sealedBoundaries", nameResolution.sealedBoundaries},
+    {"sharedStates", nameResolution.sharedStates}};
   return NativeJson{{"schema", "spec272-cpp-deepseek-reference-v1"},
     {"scope", "deepseek-independent-tensor-reference"},
     {"platform", "single-host"},
@@ -2309,7 +2666,9 @@ validateIndependentDeepSeekDeployment(
                     {"steps", comparison.steps},
                     {"unownedStateCaptured", comparison.unownedStateCaptured},
                     {"unownedStateMissing", comparison.unownedStateMissing},
+                    {"unownedStateShared", comparison.unownedStateShared},
                     {"uncomparedStateElements", comparison.uncomparedStateElements}}},
+    {"nameResolution", nameResolutionReceipt},
     {"status", mismatches.empty() ? "PASS" : "FAIL"},
     {"tokens", "PASS"}, {"stateOwnership", "PASS"},
     {"numerics", mismatches.empty() ? "PASS" : "FAIL"},
