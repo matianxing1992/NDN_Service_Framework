@@ -161,7 +161,13 @@ df -B1 --output=size,avail /tmp /var/tmp
    --checkpoint-workload` 的候选。用于把按整组件 `initializer_bytes` 虚高的预算
    换成按实测/分片的预算（例如 18 GiB/角色），再验证小卡（32 GiB）能否准入与执行。
    预算不得低于实测峰值；一次通过后仍要完整成片与逐阶段验收。
-7. 节点因 `SlurmdSpoolDir is full` 被 root 自动 `MIXED+DRAIN` 后，`pam_slurm_adopt`
+7. **小卡角色预算按实测峰值核定**（2026-11-29 实测）：320p PP 一步在 RTX 5000 Ada（32,760 MiB）
+   上单卡峰值约 12.7–15.8 GiB；把 DiT 三角色从 24 → 10 GiB 权重（总 22 GiB/角色）重绑后，
+   3 张 32 GiB 卡完成 Hybrid(tp-pp/pp-tp) 一步，且与 3×H100、与纯 PP 布局的成片
+   `max_abs=1`、`gt1=0`。可用 `Experiments/TigerCluster/jobs/wan/rebind-role-budget.sbatch`
+   （pp catalog）或项目内同类单组件重绑作业（hybrid catalog）把声明预算降到
+   「实测 + ≥4 GiB 余量」；低于实测峰值的预算不得用于正式轮。
+8. 节点因 `SlurmdSpoolDir is full` 被 root 自动 `MIXED+DRAIN` 后，`pam_slurm_adopt`
    会拒绝无活动作业的 ssh，也不能提交新作业；需按官方优先级（UofM Wiki → 
    bigblue-FAQ Issues → `hpc-admins@memphis.edu` / TopDesk `https://umhelpdesk.memphis.edu`）
    联系管理员清理 spool 并 resume，恢复后只清理自己 allowlist 内的路径。
