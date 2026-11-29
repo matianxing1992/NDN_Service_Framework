@@ -100,6 +100,68 @@ makeShapeMetadataModel()
   return model;
 }
 
+/** Integer metadata graph shaped like a stateful sliding-window model.
+ *
+ * The floating-point input only reaches the MatMul, while the host path derives
+ * a dimension from Shape, adds the persistent window cursor and reshapes that
+ * scalar through an empty int64 shape literal. The cursor update is exposed as
+ * an integral graph output, exactly like a persistent state record.
+ */
+onnx::ModelProto
+makeIntegerMetadataModel()
+{
+  onnx::ModelProto model;
+  model.set_ir_version(8);
+  model.add_opset_import()->set_version(18);
+  auto& graph = *model.mutable_graph();
+  auto addValue = [] (auto* value, const std::string& name,
+                      onnx::TensorProto::DataType type,
+                      const std::vector<std::int64_t>& dims) {
+    value->set_name(name);
+    auto* tensor = value->mutable_type()->mutable_tensor_type();
+    tensor->set_elem_type(type);
+    for (const auto dim : dims) tensor->mutable_shape()->add_dim()->set_dim_value(dim);
+  };
+  addValue(graph.add_input(), "input", onnx::TensorProto::FLOAT, {2, 2});
+  addValue(graph.add_input(), "cursor", onnx::TensorProto::INT64, {1});
+  // Multi-element integer model data: arithmetic over it is model computation.
+  addValue(graph.add_input(), "tokens", onnx::TensorProto::INT64, {2});
+  // An empty int64 initializer is the constant shape of a scalar Reshape.
+  auto* empty = graph.add_initializer();
+  empty->set_name("empty-shape");
+  empty->set_data_type(onnx::TensorProto::INT64);
+  empty->add_dims(0);
+  auto* one = graph.add_initializer();
+  one->set_name("one");
+  one->set_data_type(onnx::TensorProto::INT64);
+  one->add_dims(1);
+  one->add_int64_data(1);
+  auto addNode = [&graph] (const std::string& name, const std::string& op,
+                           const std::vector<std::string>& inputs,
+                           const std::vector<std::string>& outputs) {
+    auto* node = graph.add_node();
+    node->set_name(name); node->set_op_type(op);
+    for (const auto& input : inputs) node->add_input(input);
+    for (const auto& output : outputs) node->add_output(output);
+    return node;
+  };
+  addNode("shape", "Shape", {"input"}, {"dims"});
+  addNode("gather", "Gather", {"dims", "one"}, {"dim-zero"});
+  addNode("cursor-add", "Add", {"cursor", "dim-zero"}, {"cursor-next"});
+  addNode("scalar", "Reshape", {"dim-zero", "empty-shape"}, {"scalar-one"});
+  addNode("int-model", "Add", {"tokens", "one"}, {"shifted-tokens"});
+  auto* toFloat = addNode("to-float", "Cast", {"shifted-tokens"}, {"tokens-float"});
+  auto* to = toFloat->add_attribute();
+  to->set_name("to");
+  to->set_type(onnx::AttributeProto::INT);
+  to->set_i(onnx::TensorProto::FLOAT);
+  addNode("compute", "MatMul", {"input", "input"}, {"logits"});
+  addValue(graph.add_output(), "logits", onnx::TensorProto::FLOAT, {2, 2});
+  addValue(graph.add_output(), "cursor-next", onnx::TensorProto::INT64, {1});
+  addValue(graph.add_output(), "shifted-tokens", onnx::TensorProto::INT64, {2});
+  return model;
+}
+
 class TimingSnapshotRunner final : public NativeModelRunner
 {
 public:
@@ -1376,27 +1438,26 @@ BOOST_AUTO_TEST_CASE(GraphMetadataComesFromStructuralUsesAndFailsClosed)
   BOOST_CHECK(inventory.hostMetadataNodes.count("shape") == 0);
   BOOST_CHECK(inventory.modelNodes.count("shape") == 1);
 
-  // Integer model inputs do not become host metadata based on dtype alone.
-  model = makeShapeMetadataModel();
-  model.mutable_graph()->mutable_input(0)->mutable_type()->mutable_tensor_type()->
-    set_elem_type(onnx::TensorProto::INT64);
-  auto* shape = model.mutable_graph()->mutable_node(0);
-  shape->set_op_type("Add"); shape->add_input("input");
-  inventory = detail::inspectOnnxRuntimeGraphMetadata(fixture.write(model));
-  BOOST_CHECK(inventory.hostMetadataNodes.empty());
-
-  // A dimension can scale real position/token values without the dimension
-  // Gather becoming model data. The payload multiplication still needs CUDA.
+  // Approved integer host exception: an all-integral graph is bounded host
+  // control/index work, so every integral node is admitted and no CUDA model
+  // node is required.
   model = makeShapeMetadataModel();
   model.mutable_graph()->mutable_input(0)->mutable_type()->mutable_tensor_type()->
     set_elem_type(onnx::TensorProto::INT64);
   model.mutable_graph()->mutable_output(0)->mutable_type()->mutable_tensor_type()->
     set_elem_type(onnx::TensorProto::INT64);
+  model.mutable_graph()->mutable_node(2)->set_op_type("Add");
+  inventory = detail::inspectOnnxRuntimeGraphMetadata(fixture.write(model));
+  BOOST_REQUIRE_EQUAL(inventory.hostMetadataNodes.size(), 4);
+  BOOST_CHECK(inventory.modelNodes.empty());
+
+  // A floating-point node over the same values is model computation and must
+  // stay on CUDA even when its integer input is host metadata.
+  model = makeShapeMetadataModel();
   model.mutable_graph()->mutable_node(2)->set_op_type("Mul");
   inventory = detail::inspectOnnxRuntimeGraphMetadata(fixture.write(model));
-  BOOST_CHECK_EQUAL(inventory.hostMetadataNodes.at("shape"), "Shape");
-  BOOST_CHECK_EQUAL(inventory.hostMetadataNodes.at("shape-cast"), "Cast");
   BOOST_CHECK_EQUAL(inventory.modelNodes.at("reshape"), "Mul");
+  BOOST_CHECK(inventory.hostMetadataNodes.count("reshape") == 0);
 
   model = makeShapeMetadataModel();
   model.mutable_graph()->mutable_node(1)->set_name("shape");
@@ -1465,7 +1526,7 @@ BOOST_AUTO_TEST_CASE(GraphProfileRequiresCudaModelCoverageAndBoundedMetadata)
   BOOST_CHECK_THROW(apply("[" + shape + "]"), std::runtime_error);
   BOOST_CHECK_THROW(apply("[" + reshape + R"json(,
     {"cat":"Node","name":"shape_kernel_time","args":{"provider":"CPUExecutionProvider",
-    "op_name":"Shape","output_type_shape":[{"int64":[65]}]}}])json"), std::runtime_error);
+    "op_name":"Shape","output_type_shape":[{"int64":[4097]}]}}])json"), std::runtime_error);
   BOOST_CHECK_THROW(apply("[" + shape + R"json(,
     {"cat":"Node","name":"reshape_kernel_time","args":{"provider":"CPUExecutionProvider",
     "op_name":"Reshape"}}])json"), std::runtime_error);
@@ -1479,6 +1540,129 @@ BOOST_AUTO_TEST_CASE(GraphProfileRequiresCudaModelCoverageAndBoundedMetadata)
   BOOST_REQUIRE_EQUAL(evidence.getNodeProviderAssignments().size(), 2);
   BOOST_CHECK_EQUAL(evidence.gpuUuid, "GPU-one");
   BOOST_CHECK(!evidence.cpuFallbackUsed);
+}
+
+BOOST_AUTO_TEST_CASE(GraphProfileAcceptsBoundedIntegerMetadataOnCpu)
+{
+  GraphMetadataFixture fixture;
+  const auto inventory = detail::inspectOnnxRuntimeGraphMetadata(
+    fixture.write(makeIntegerMetadataModel()));
+  // Approved C5 exception: every integral/boolean node is bounded host
+  // control/index/state work. The float MatMul and the integer-to-float Cast are
+  // model computation and must run on the CUDA EP.
+  for (const auto* name : {"shape", "gather", "cursor-add", "scalar", "int-model"})
+    BOOST_CHECK_MESSAGE(inventory.hostMetadataNodes.count(name) == 1, name);
+  BOOST_CHECK_EQUAL(inventory.modelNodes.at("compute"), "MatMul");
+  BOOST_CHECK_EQUAL(inventory.modelNodes.at("to-float"), "Cast");
+  const std::string shape = R"json({"cat":"Node","name":"shape_kernel_time","args":{
+    "provider":"CPUExecutionProvider","op_name":"Shape",
+    "input_type_shape":[{"float":[2,2]}],"output_type_shape":[{"int64":[2]}]}})json";
+  const std::string gather = R"json({"cat":"Node","name":"gather_kernel_time","args":{
+    "provider":"CPUExecutionProvider","op_name":"Gather",
+    "input_type_shape":[{"int64":[2]},{"int64":[1]}],
+    "output_type_shape":[{"int64":[1]}]}})json";
+  const std::string scalar = R"json({"cat":"Node","name":"scalar_kernel_time","args":{
+    "provider":"CPUExecutionProvider","op_name":"Reshape",
+    "input_type_shape":[{"int64":[1]},{"int64":[0]}],
+    "output_type_shape":[{"int64":[]}]}})json";
+  const std::string cursor = R"json({"cat":"Node","name":"cursor-add_kernel_time","args":{
+    "provider":"CPUExecutionProvider","op_name":"Add",
+    "input_type_shape":[{"int64":[1]},{"int64":[1]}],
+    "output_type_shape":[{"int64":[1]}]}})json";
+  const std::string intModel = R"json({"cat":"Node","name":"int-model_kernel_time","args":{
+    "provider":"CPUExecutionProvider","op_name":"Add",
+    "input_type_shape":[{"int64":[2]},{"int64":[1]}],
+    "output_type_shape":[{"int64":[2]}]}})json";
+  const std::string toFloat = R"json({"cat":"Node","name":"to-float_kernel_time","args":{
+    "provider":"CUDAExecutionProvider","op_name":"Cast"}})json";
+  const std::string compute = R"json({"cat":"Node","name":"compute_kernel_time","args":{
+    "provider":"CUDAExecutionProvider","op_name":"MatMul"}})json";
+  ExecutionEvidence evidence;
+  evidence.runnerKind = RunnerKind::OnnxRuntimeCuda;
+  auto apply = [&] (const std::string& json) {
+    applyOnnxRuntimeProviderProfile(evidence, fixture.profile(json), "role", false, "GPU-int",
+      inventory.hostMetadataNodes, inventory.modelNodes, inventory.optionalModelNodes);
+  };
+  apply("[" + shape + "," + gather + "," + scalar + "," + cursor + "," + intModel +
+        "," + toFloat + "," + compute + "]");
+  BOOST_REQUIRE_EQUAL(evidence.getNodeProviderAssignments().size(), 7);
+  BOOST_CHECK(!evidence.getNodeProviderAssignments().front().modelNode);
+  BOOST_CHECK(evidence.getNodeProviderAssignments().back().modelNode);
+  // The receipt lists every admitted host integer tensor with its operator, use
+  // category and element count against the declared bounds.
+  BOOST_REQUIRE_EQUAL(evidence.cpuIntegerMetadataTensors.size(), 5);
+  std::uint64_t maxElements = 0;
+  for (const auto& tensor : evidence.cpuIntegerMetadataTensors) {
+    BOOST_CHECK(!tensor.nodeName.empty() && !tensor.op.empty() && !tensor.category.empty());
+    BOOST_CHECK_GT(tensor.elements, 0);
+    BOOST_CHECK_LE(tensor.elements, 4096);
+    maxElements = std::max(maxElements, tensor.elements);
+  }
+  BOOST_CHECK_EQUAL(maxElements, 2);
+
+  // ORT emits more than one provider event per node; the audit list keeps one
+  // bounded record per node instead of failing on a repeated observation.
+  ExecutionEvidence repeated;
+  repeated.runnerKind = RunnerKind::OnnxRuntimeCuda;
+  applyOnnxRuntimeProviderProfile(repeated, fixture.profile(
+    "[" + shape + "," + gather + "," + scalar + "," + cursor + "," + intModel +
+    "," + toFloat + "," + compute + "," + shape + "," + cursor + "]"),
+    "role", false, "GPU-int", inventory.hostMetadataNodes, inventory.modelNodes,
+    inventory.optionalModelNodes);
+  BOOST_REQUIRE_EQUAL(repeated.cpuIntegerMetadataTensors.size(), 5);
+  std::set<std::string> recorded;
+  for (const auto& tensor : repeated.cpuIntegerMetadataTensors)
+    BOOST_CHECK(recorded.insert(tensor.nodeName).second);
+
+  // Floating-point model computation on CPU stays a rejected fallback.
+  BOOST_CHECK_THROW(apply("[" + shape + "," + gather + "," + scalar + "," + cursor +
+    "," + intModel + R"json(,{"cat":"Node","name":"to-float_kernel_time","args":{
+      "provider":"CPUExecutionProvider","op_name":"Cast"}})json" + "," + compute + "]"),
+    std::runtime_error);
+  BOOST_CHECK_THROW(apply("[" + shape + "," + gather + "," + scalar + "," + cursor +
+    "," + intModel + "," + toFloat + R"json(,{"cat":"Node","name":"compute_kernel_time","args":{
+      "provider":"CPUExecutionProvider","op_name":"MatMul"}})json" + "]"),
+    std::runtime_error);
+  // The integer value may stay on the host, but its conversion to a float
+  // activation must happen on CUDA: a CPU integer-to-float Cast is rejected.
+  BOOST_CHECK_THROW(apply("[" + shape + "," + gather + "," + scalar + "," + cursor +
+    R"json(,{"cat":"Node","name":"int-model_kernel_time","args":{
+      "provider":"CPUExecutionProvider","op_name":"Add",
+      "input_type_shape":[{"int64":[2]},{"int64":[1]}],
+      "output_type_shape":[{"int64":[2]}]}})json" +
+    R"json(,{"cat":"Node","name":"to-float_kernel_time","args":{
+      "provider":"CPUExecutionProvider","op_name":"Cast",
+      "input_type_shape":[{"int64":[2]}],"output_type_shape":[{"float":[2]}]}})json" +
+    "," + compute + "]"), std::runtime_error);
+  // A single host integer tensor above 4096 elements is outside the exception.
+  BOOST_CHECK_THROW(apply("[" + shape + "," + scalar + "," + cursor + "," + intModel +
+    "," + toFloat + "," + compute + R"json(,{"cat":"Node","name":"gather_kernel_time","args":{
+      "provider":"CPUExecutionProvider","op_name":"Gather",
+      "input_type_shape":[{"int64":[2]},{"int64":[4097]}],
+      "output_type_shape":[{"int64":[4097]}]}})json" + "]"), std::runtime_error);
+  // A host metadata record outside the bounds is rejected by the evidence gate.
+  ExecutionEvidence bounded;
+  bounded.providerName = "provider";
+  bounded.providerBootId = "boot";
+  bounded.runtimeVersion = "1.31.1";
+  bounded.modelDigest = "sha256:model";
+  bounded.planDigest = "sha256:plan";
+  bounded.deviceKind = "cuda";
+  bounded.deviceId = "0";
+  bounded.runnerKind = RunnerKind::OnnxRuntimeCuda;
+  bounded.realCompute = true;
+  bounded.roles = {"role"};
+  bounded.artifactDigests = {{"role", "sha256:artifact"}};
+  bounded.createdAtMs = 1;
+  bounded.cpuIntegerMetadataTensors.clear();
+  for (std::size_t index = 0; index < 1025; ++index)
+    bounded.cpuIntegerMetadataTensors.push_back(
+      {"node-" + std::to_string(index), "Add", "control", 1});
+  BOOST_CHECK_THROW(bounded.validate(), std::invalid_argument);
+  bounded.cpuIntegerMetadataTensors = {{"node", "Add", "control", 4097}};
+  BOOST_CHECK_THROW(bounded.validate(), std::invalid_argument);
+  bounded.cpuIntegerMetadataTensors = {{"node", "Shape", "shape", 4096}};
+  BOOST_CHECK_NO_THROW(bounded.validate());
 }
 
 BOOST_AUTO_TEST_CASE(GraphMetadataSkipsBulkWeightsAndRejectsOversizedNodeMessages)

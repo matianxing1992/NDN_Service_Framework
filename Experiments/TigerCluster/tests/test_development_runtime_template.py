@@ -432,6 +432,46 @@ def test_builder_consumes_certified_base_without_external_builds(tmp_path):
     assert '-Wl,-rpath,/opt/ndnsf-di/current/lib' not in builder
 
 
+def test_final_prefix_exposes_the_base_ndn_tools(tmp_path):
+    text = render(tmp_path).read_text()
+    stages = {stage.name: stage for stage in boundary._parse_stages(text)}
+    final = stages['final'].sections['post']
+    block = re.search(r'    for tool in nfd nfdc ndnsec; do\n.*?\n    done\n', final, re.S)
+    assert block, 'release prefix tool loop missing'
+    # The host control plane launches nfd/nfdc/ndnsec from the release prefix bin
+    # in container mode and proves the native process by argv[0]/exe identity, so
+    # the prefix must carry byte-identical copies instead of symlinks. Execute the
+    # rendered loop against a temporary root to prove the copy contract.
+    script = block.group(0).replace('/opt/', str(tmp_path) + '/')
+    (tmp_path / 'ndnsf-di/current/bin').mkdir(parents=True)
+    payloads = {}
+    for tool in ('nfd', 'nfdc', 'ndnsec'):
+        source = tmp_path / 'ndn-base/bin' / tool
+        source.parent.mkdir(parents=True, exist_ok=True)
+        payloads[tool] = ('#!/bin/sh\nexit 0\n', 0o755)
+        source.write_text(payloads[tool][0])
+        source.chmod(payloads[tool][1])
+    subprocess.run(['/bin/sh', '-n'], input=script, text=True, check=True)
+    subprocess.run(['/bin/sh', '-eu'], input=script, text=True, check=True)
+    for tool, (content, mode) in payloads.items():
+        link = tmp_path / 'ndnsf-di/current/bin' / tool
+        assert link.is_file() and not link.is_symlink()
+        assert link.read_text() == content
+        assert stat.S_IMODE(link.stat().st_mode) == mode
+    # A missing base tool must fail the image build, not degrade to PATH.
+    (tmp_path / 'ndn-base/bin/nfdc').unlink()
+    failed = subprocess.run(['/bin/sh', '-eu'], input=script, text=True,
+                            capture_output=True)
+    assert failed.returncode != 0
+    # The copied payload is verified against its base identity in the image.
+    restored = tmp_path / 'ndn-base/bin/nfdc'
+    restored.parent.mkdir(parents=True, exist_ok=True)
+    restored.write_text(payloads['nfdc'][0])
+    restored.chmod(0o755)
+    (tmp_path / 'ndnsf-di/current/bin/nfdc').unlink()
+    subprocess.run(['/bin/sh', '-eu'], input=script, text=True, check=True)
+
+
 def test_repository_tokenizer_build_uses_base_vendor_identity(tmp_path):
     text = render(tmp_path).read_text()
     assert '@BUNDLE@' not in text

@@ -2579,6 +2579,49 @@ def test_cluster_creates_every_private_directory_with_group_writable_umask(ops, 
         assert path.stat().st_mode & 0o777 == 0o700
 
 
+def test_native_launch_creates_requester_outputs_as_private_directories(ops, deployment):
+    parser, _ = ops
+    base, config = deployment
+    frozen = parser.load_deployment(write_config(base, config))
+    requester = next(actor for actor in frozen['actors'] if actor['kind'] == 'requester')
+    work = base / 'work'
+    output = work / 'outputs' / 'turn-0.json'
+    checkpoint = work / 'checkpoints' / 'conversation.json'
+    frozen['requester']['turns'][0]['output_file'] = str(output)
+    frozen['requester']['conversation'] = {'checkpoint_output_file': str(checkpoint)}
+    directory = base / 'rendered'
+    directory.mkdir()
+    module = importlib.import_module('_spec217_ops.cluster')
+    state = dict(boot_id='a' * 32, configuration_sha256='b' * 64)
+    # A group-writable umask must not loosen the private operation directories the
+    # native requester is handed for its output and conversation checkpoint.
+    previous = os.umask(0o002)
+    try:
+        module._native_launch(frozen, requester, directory, state)
+    finally:
+        os.umask(previous)
+    for path in (work, work / 'outputs', work / 'checkpoints'):
+        assert path.is_dir()
+        assert path.stat().st_mode & 0o777 == 0o700
+
+
+def test_native_launch_rejects_public_requester_output_directory(ops, deployment):
+    parser, _ = ops
+    base, config = deployment
+    frozen = parser.load_deployment(write_config(base, config))
+    requester = next(actor for actor in frozen['actors'] if actor['kind'] == 'requester')
+    output = base / 'work' / 'outputs' / 'turn-0.json'
+    frozen['requester']['turns'][0]['output_file'] = str(output)
+    output.parent.mkdir(parents=True)
+    output.parent.chmod(0o755)
+    directory = base / 'rendered'
+    directory.mkdir()
+    module = importlib.import_module('_spec217_ops.cluster')
+    with pytest.raises(module.ClusterError, match='owned and mode 0700'):
+        module._native_launch(frozen, requester, directory,
+                              dict(boot_id='a' * 32, configuration_sha256='b' * 64))
+
+
 def test_cluster_rejects_writable_ancestor_before_creating_children(ops, tmp_path):
     cluster = importlib.import_module('_spec217_ops.cluster')
     parent = tmp_path / 'unsafe'
@@ -6105,6 +6148,80 @@ def test_post_job_oracle_wrapper_uses_fixed_cpu_workload_and_exact_read_only_fil
     blocked = run('--management', 'oracle', '--node', 'local', workload=('/bin/true',),
                   environment={'SLURM_JOB_ID': ''})
     assert blocked.returncode != 0 and 'CONTAINER_ORACLE_WORKLOAD_FIXED' in blocked.stderr
+
+
+def test_management_oracle_binds_deepseek_reference_and_capture_files(node_container):
+    config, container, frozen, capture, run = node_container
+    owner = importlib.import_module('_spec217_ops.allocation')
+    config['nodes'][0]['host'] = socket.gethostname()
+    environment = {'SLURM_JOB_ID': '12345', 'SLURM_STEP_ID': '3'}
+    args = SimpleNamespace(deployment=frozen)
+    for filename in ('allocation.json', 'operation.json'):
+        container.cluster.write_json(frozen.parent / filename, {})
+    for node in config['nodes']:
+        container.cluster.write_json(frozen.parent / 'nodes' / node['id'] /
+                                     'host-audit-final.json', {})
+        container.cluster.write_json(frozen.parent / 'nodes' / node['id'] /
+                                     'gpu-allocation.json', {})
+    for role in owner._roles(config):
+        container.cluster.write_json(owner._receipt_path(args, role), {})
+        container.cluster.write_json(frozen.parent / 'nodes' / role['node'] /
+                                     ('host-audit-' + role['id'] + '.json'), {})
+    # Frozen deepseek tensor reference: index + one tensor payload directory.
+    reference = frozen.parent / 'reference'
+    (reference / 'tensors/main').mkdir(parents=True)
+    (reference / 'tensors/main/step-0.bin').write_bytes(b'\0' * 16)
+    index = reference / 'index.json'
+    container.cluster.write_json(index, {'schema': 'fixture-reference'})
+    # Requester runtime evidence: configuration, statistics and turn files.
+    requester_id = next(actor['id'] for actor in config['actors']
+                        if actor['kind'] == 'requester')
+    runtime = frozen.parent / 'actors' / requester_id / 'runtime' / config['deployment_id']
+    runtime.mkdir(parents=True)
+    container.cluster.write_json(runtime / (requester_id + '.json'), {})
+    statistics = frozen.parent / 'statistics/requester.jsonl'
+    statistics.parent.mkdir()
+    statistics.write_text('{}\n')
+    config['requester']['statistics_file'] = str(statistics)
+    for turn in config['requester']['turns']:
+        for field in ('input_file', 'options_file', 'output_file'):
+            path = Path(turn[field])
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('{}\n')
+    # Provider statistics and their capture logs are the compared evidence.
+    capture_files = []
+    for actor in config['actors']:
+        if actor['kind'] != 'provider':
+            continue
+        directory = frozen.parent / 'statistics'
+        directory.mkdir(exist_ok=True)
+        path = directory / (actor['id'] + '.jsonl')
+        path.write_text('{}\n')
+        complete = Path(str(path) + '.kv-complete')
+        complete.write_text('{}\n')
+        actor.setdefault('parameters', {})['statistics-file'] = str(path)
+        capture_files += [path, complete]
+    result = run('--management', 'oracle', '--node', 'local',
+                 '--deepseek-reference-index', str(index), workload=None,
+                 environment=environment)
+    assert result.returncode == 0, result.stderr
+    item = json.loads(capture.read_text())
+    expected = [str(Path(config['release']['prefix']) / 'bin/multiturn-oracle'),
+                '--deployment-state', str(frozen.parent / 'allocation.json'),
+                '--require-multi-token', '--deepseek-reference-index', str(index)]
+    assert item['argv'][-len(expected):] == expected
+    binds = [item['argv'][index + 1] for index, value in enumerate(item['argv'])
+             if value == '--bind']
+    for path in [reference, statistics, runtime / (requester_id + '.json')] + capture_files:
+        assert str(path) + ':' + str(path) + ':ro' in binds, path
+    assert str(frozen.parent) + ':' + str(frozen.parent) + ':ro' not in binds
+    # Missing capture evidence fails before any container is started.
+    Path(str(capture_files[-1])).unlink()
+    refused = run('--management', 'oracle', '--node', 'local',
+                  '--deepseek-reference-index', str(index), workload=None,
+                  environment=environment)
+    assert refused.returncode != 0
+    assert 'CONTAINER_DEEPSEEK_CAPTURE_MISSING' in refused.stderr
 
 
 def test_gpu_native_mapping_uses_uuid_instead_of_slurm_or_nvml_number_equality(node_container, monkeypatch):

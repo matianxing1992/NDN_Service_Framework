@@ -1966,17 +1966,41 @@ validateIndependentDeepSeekDeployment(
   const std::filesystem::path& root, const NativeJson& config, const NativeJson& state,
   const std::string& boot, const std::string& digest, const std::string& requesterId,
   const std::filesystem::path& requesterRoot, const NativeJson& requesterConfig,
-  const std::filesystem::path& referenceIndexPath, bool continueOnMismatch)
+  const std::map<std::string, NativeJson>& roleReceipts,
+  const std::filesystem::path& referenceIndexPath, bool continueOnMismatch,
+  bool requireDistributedGpu)
 {
   if (referenceIndexPath.empty())
     deepSeekFailure("independent-reference-required");
-  if (state.contains("job_id"))
-    deepSeekFailure("independent-slurm-not-supported");
+  // A Slurm allocation keeps each actor's configuration, runtime state and
+  // receipt under its own runtime directory instead of the operation root.
+  // The independent-request branch resolves every evidence path through that
+  // same layout and validates the per-role allocation receipt, exactly like the
+  // conversation branch, so no host-only assumption leaks into the tensor
+  // comparison.
+  const bool slurm = state.contains("job_id");
+  const auto deploymentId = config.at("deployment_id").get<std::string>();
+  const auto actorRoot = [&] (const std::string& id) -> std::filesystem::path {
+    return slurm ? root / "actors" / id / "runtime" / deploymentId : root;
+  };
+  const auto roleReceipt = [&] (const std::string& id) -> const NativeJson& {
+    const auto found = roleReceipts.find(id);
+    if (!slurm || found == roleReceipts.end())
+      deepSeekFailure("independent-role-receipt:" + id);
+    return found->second;
+  };
+  const std::string requesterHost = slurm
+    ? roleReceipt(requesterId).at("host").get<std::string>() : "";
   const auto& request = requesterConfig.at("request");
   if (!request.contains("independent_requests") ||
       !request.at("independent_requests").is_boolean() ||
       request.at("independent_requests") != true)
     deepSeekFailure("independent-requests-marker");
+  // This branch accepts one Provider per role on one shared node (the C8
+  // single-node two-GPU layout). A caller that requires distributed GPU nodes
+  // must fail explicitly instead of treating a same-host run as qualified.
+  if (requireDistributedGpu)
+    deepSeekFailure("independent-distributed-gpu-unsupported");
   if (request.value("generation_mode", "") != "TOKEN_STREAMING")
     deepSeekFailure("independent-generation-mode");
   if (requesterConfig.contains("conversation") || requesterConfig.contains("kv_handoff"))
@@ -2094,6 +2118,8 @@ validateIndependentDeepSeekDeployment(
     std::string actor;
     std::string identity;
     std::string statisticsPath;
+    std::string host;
+    std::vector<std::string> admittedDevices;
     StatisticsRows rows;
   };
   std::vector<ProviderEvidence> providers;
@@ -2114,12 +2140,29 @@ validateIndependentDeepSeekDeployment(
     evidence.identity = identity;
     evidence.statisticsPath = actor.contains("parameters")
       ? actor.at("parameters").value("statistics-file",
-          (root / (id + "-statistics.jsonl")).string())
-      : (root / (id + "-statistics.jsonl")).string();
+          (actorRoot(id) / (id + "-statistics.jsonl")).string())
+      : (actorRoot(id) / (id + "-statistics.jsonl")).string();
     evidence.rows = readStatistics(evidence.statisticsPath,
       "ndnsf-di-native-request-statistics-v1", 2, true, false, 1);
+    // The GPU/process proof resolves the Provider's launch row by this actor id;
+    // leaving it empty made every Slurm independent run fail at
+    // deployment-gpu-execution-binding before any tensor was compared.
+    evidence.rows.actor = id;
     if (evidence.rows.provider != identity)
       deepSeekFailure("independent-provider-identity");
+    if (slurm) {
+      // The allocation receipt binds the host and the exact admitted GPU
+      // identities of this Provider process; a CPU-run role has no devices.
+      const auto& receipt = roleReceipt(id);
+      evidence.host = receipt.at("host").get<std::string>();
+      if (evidence.host.empty() || !matchesHost(requesterHost, evidence.host))
+        deepSeekFailure("independent-provider-host:" + id);
+      if (!actor.at("resources").at("gpu_devices").empty())
+        evidence.admittedDevices =
+          validateGpuAdmission(root, state, config, actor, receipt);
+      if (evidence.admittedDevices.empty())
+        deepSeekFailure("independent-provider-gpu-missing:" + id);
+    }
     providers.push_back(std::move(evidence));
   }
   if (providers.size() != roleProviders.size())
@@ -2137,6 +2180,22 @@ validateIndependentDeepSeekDeployment(
           roleProviders.at(role) != provider.identity ||
           !observedPlacement.emplace(role, provider.identity).second)
         deepSeekFailure("independent-role-placement:turn=" + std::to_string(round));
+      if (slurm) {
+        // The admitted GPU, the CUDA device identity and the native process of
+        // this Provider request must be the ones the allocation receipt recorded;
+        // a CPU fallback or a shared device fails closed here.
+        const auto& receipt = roleReceipt(provider.actor);
+        validateGpuExecution(row, provider.rows, round, receipt,
+                             provider.admittedDevices);
+        const auto interval =
+          *statisticsInterval(row, "startedSteadyNs", "finishedSteadyNs");
+        const auto requesterInterval = *statisticsInterval(
+          requester.requests.at(round), "startedSteadyNs", "finishedSteadyNs");
+        if (interval.first < requesterInterval.first ||
+            interval.second > requesterInterval.second)
+          deepSeekFailure("independent-provider-request-window:role=" + role +
+                          ":turn=" + std::to_string(round));
+      }
       DeepSeekRoleObservation observation;
       observation.round = round;
       observation.role = role;
@@ -2275,9 +2334,12 @@ validateIndependentDeepSeekDeployment(
     turnEvidence.push_back(std::move(evidence));
   }
 
+  // Approved C5 exception evidence: each Provider's admitted host integer
+  // control/state tensors are listed for the qualification receipt.
+  std::map<std::string, std::vector<ndnsf::di::ExecutionEvidence::CpuIntegerMetadataTensor>>
+    hostIntegerTensors;
   // Provider execution evidence: each observation is the actual process the
   // deployment launched for that role, and it executed this request's lineage.
-  const auto& launches = state.at("launches");
   for (const auto& observation : observations) {
     const auto& row = *observation.row;
     if (!row.contains("finalExecutionEvidence") ||
@@ -2285,13 +2347,22 @@ validateIndependentDeepSeekDeployment(
       deepSeekFailure("independent-execution-evidence:role=" + observation.role);
     const auto evidence =
       ndnsf::di::executionEvidenceFromJson(row.at("finalExecutionEvidence").dump());
+    hostIntegerTensors[observation.role] = evidence.cpuIntegerMetadataTensors;
+    // A Slurm allocation records the native Provider process in the role receipt
+    // (the host launcher's own `proof` pid is the allocation step, not the
+    // Provider). Single-host operation keeps the operation's launch records.
+    const auto& launchReceipt = slurm ? roleReceipt(observation.providerActor) : state;
+    const auto& launches = launchReceipt.at("launches");
+    const char* processProof = slurm &&
+      launchReceipt.at("cleanup_scope") == "HOST_AND_NATIVE_PROCESS_GROUPS"
+        ? "namespace_proof" : "proof";
     const auto launch = std::find_if(launches.begin(), launches.end(),
       [&] (const auto& item) { return item.at("id") == observation.providerActor; });
     const auto admittedModel = row.at("admittedModelDigest").get<std::string>();
     const auto admittedArtifact = row.at("admittedArtifactDigest").get<std::string>();
     const auto artifact = evidence.artifactDigests.find(observation.role);
     if (launch == launches.end() || evidence.processId == 0 ||
-        evidence.processId != nonnegativeInteger(launch->at("proof").at("pid")) ||
+        evidence.processId != nonnegativeInteger(launch->at(processProof).at("pid")) ||
         admittedModel.empty() || admittedArtifact.empty() ||
         evidence.providerName != observation.providerIdentity ||
         evidence.providerBootId != observation.providerBootId ||
@@ -2304,6 +2375,16 @@ validateIndependentDeepSeekDeployment(
         artifact->second != admittedArtifact ||
         evidence.roles != std::vector<std::string>{observation.role})
       deepSeekFailure("independent-execution-evidence:role=" + observation.role);
+    if (slurm) {
+      // The per-role receipt must prove this exact request row executed in the
+      // same allocation; reading it here (not only the operation launches) keeps
+      // the tensor comparison bound to the deployed container process.
+      const auto& receiptLaunches = launchReceipt.at("launches");
+      if (receiptLaunches.empty() ||
+          launchReceipt.at("boot_id") != boot ||
+          launchReceipt.at("configuration_sha256") != digest)
+        deepSeekFailure("independent-role-receipt-binding:" + observation.role);
+    }
     if (nonnegativeInteger(row.at("epochsExecuted")) !=
         turnEvidence.at(observation.round).epochs)
       deepSeekFailure("independent-epoch-count:role=" + observation.role);
@@ -2644,9 +2725,49 @@ validateIndependentDeepSeekDeployment(
     {"boundaries", boundaryReceipt},
     {"sealedBoundaries", nameResolution.sealedBoundaries},
     {"sharedStates", nameResolution.sharedStates}};
+  NativeJson integerByRole = NativeJson::object();
+  std::map<std::string, std::uint64_t> integerCategories;
+  std::uint64_t integerTensors = 0;
+  std::uint64_t integerMaxElements = 0;
+  for (const auto& entry : hostIntegerTensors) {
+    NativeJson rows = NativeJson::array();
+    for (const auto& tensor : entry.second) {
+      ++integerTensors;
+      ++integerCategories[tensor.category];
+      integerMaxElements = std::max(integerMaxElements, tensor.elements);
+      rows.push_back(NativeJson{{"node", tensor.nodeName}, {"op", tensor.op},
+                                {"dtype", "integral/bool"},
+                                {"category", tensor.category},
+                                {"elements", tensor.elements}});
+    }
+    integerByRole[entry.first] = rows;
+  }
+  NativeJson integerCategoryReceipt = NativeJson::object();
+  for (const auto& entry : integerCategories)
+    integerCategoryReceipt[entry.first] = entry.second;
+  NativeJson integerHostReceipt{
+    {"status", "APPROVED_EXCEPTION"},
+    {"contract", "bounded integer control/index/cursor/state host exception"},
+    {"limits", {{"maxElementsPerTensor", 4096}, {"maxTensors", 1024}}},
+    {"observed", {{"tensors", integerTensors},
+                  {"maxElements", integerMaxElements},
+                  {"categories", integerCategoryReceipt},
+                  {"marginElements", 4096 - integerMaxElements},
+                  {"marginTensors", 1024 - integerTensors}}},
+    {"byRole", integerByRole},
+    {"floatCompute", "CUDA_ONLY"},
+    {"integerToFloatConversion", "CUDA_CAST_ONLY"}};
+  NativeJson gpuReceipt = NativeJson::array();
+  for (const auto& provider : providers) {
+    for (const auto& uuid : provider.admittedDevices)
+      gpuReceipt.push_back(NativeJson{{"actor", provider.actor},
+                                      {"host", provider.host}, {"gpuUuid", uuid}});
+  }
   return NativeJson{{"schema", "spec272-cpp-deepseek-reference-v1"},
     {"scope", "deepseek-independent-tensor-reference"},
-    {"platform", "single-host"},
+    {"platform", slurm ? "slurm-apptainer" : "single-host"},
+    {"gpuAdmission", gpuReceipt},
+    {"integerHostException", integerHostReceipt},
     {"bootId", boot}, {"configurationSha256", digest},
     {"deploymentId", config.at("deployment_id")},
     {"requests", requestReceipt},
@@ -2746,8 +2867,8 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
       request.at("independent_requests").is_boolean() &&
       request.at("independent_requests") == true) {
     return validateIndependentDeepSeekDeployment(root, config, state, boot, digest,
-      requesterId, requesterRoot, requesterConfig, deepseekReferenceIndex,
-      deepseekDiagnostic);
+      requesterId, requesterRoot, requesterConfig, roleReceipts,
+      deepseekReferenceIndex, deepseekDiagnostic, requireDistributedGpu);
   }
   const auto& conversation = requesterConfig.at("conversation");
   const auto& owner = conversation.at("owner");

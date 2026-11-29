@@ -117,6 +117,25 @@ RunnerKind runnerKindFromString(const std::string& value)
   throw std::invalid_argument("unknown execution runner kind: " + value);
 }
 
+namespace {
+// The approved C5 contract exception: bounded integer control/state tensors may
+// run on the host. These limits are the contract, not tuning knobs.
+constexpr std::uint64_t MAX_HOST_INTEGER_TENSOR_ELEMENTS = 4096;
+constexpr std::size_t MAX_HOST_INTEGER_TENSORS = 1024;
+
+const char*
+integerMetadataCategory(const std::string& op)
+{
+  if (op == "Shape" || op == "Size") return "shape";
+  if (op == "Gather" || op == "GatherElements" || op == "Slice" || op == "Range" ||
+      op == "Reshape" || op == "Squeeze" || op == "Unsqueeze" || op == "Concat" ||
+      op == "Expand" || op == "Tile" || op == "ConstantOfShape")
+    return "index";
+  if (op == "Identity" || op == "Cast") return "state";
+  return "control";
+}
+} // namespace
+
 void ExecutionEvidence::validate() const
 {
   requireSchema(schema, "ndnsf-di-execution-evidence-v1");
@@ -151,6 +170,15 @@ void ExecutionEvidence::validate() const
   if (executionCompleted && (processId == 0 || requestId.empty() ||
                             attemptEpoch == 0 || exactForwardCacheHit)) {
     throw std::invalid_argument("completed execution evidence lacks a fresh request observation");
+  }
+  if (cpuIntegerMetadataTensors.size() > MAX_HOST_INTEGER_TENSORS)
+    throw std::invalid_argument("host integer metadata tensor count exceeds limit");
+  std::set<std::string> metadataNames;
+  for (const auto& tensor : cpuIntegerMetadataTensors) {
+    if (tensor.nodeName.empty() || tensor.op.empty() || tensor.category.empty() ||
+        tensor.elements == 0 || tensor.elements > MAX_HOST_INTEGER_TENSOR_ELEMENTS ||
+        !metadataNames.insert(tensor.nodeName).second)
+      throw std::invalid_argument("invalid host integer metadata tensor record");
   }
   std::set<std::string> entries, paths;
   for (const auto& profile : entryProfiles) {
@@ -252,6 +280,18 @@ std::string executionEvidenceToJson(const ExecutionEvidence& evidence)
     assignments.push_back({"", item});
   }
   root.add_child("nodeProviderAssignments", assignments);
+  if (!evidence.cpuIntegerMetadataTensors.empty()) {
+    ptree metadata;
+    for (const auto& value : evidence.cpuIntegerMetadataTensors) {
+      ptree item;
+      item.put("nodeName", value.nodeName);
+      item.put("op", value.op);
+      item.put("category", value.category);
+      item.put("elements", value.elements);
+      metadata.push_back({"", item});
+    }
+    root.add_child("cpuIntegerMetadataTensors", metadata);
+  }
   root.put("cpuFallbackUsed", evidence.cpuFallbackUsed);
   root.put("loadCompleted", evidence.loadCompleted);
   root.put("warmupCompleted", evidence.warmupCompleted);
@@ -323,6 +363,17 @@ ExecutionEvidence executionEvidenceFromJson(const std::string& json)
       });
     }
     evidence.setNodeProviderAssignments(values);
+  }
+  if (const auto metadata = root.get_child_optional("cpuIntegerMetadataTensors")) {
+    for (const auto& item : *metadata) {
+      if (!item.first.empty())
+        throw std::invalid_argument("cpuIntegerMetadataTensors must be an array");
+      evidence.cpuIntegerMetadataTensors.push_back({
+        item.second.get<std::string>("nodeName"),
+        item.second.get<std::string>("op"),
+        item.second.get<std::string>("category"),
+        item.second.get<std::uint64_t>("elements")});
+    }
   }
   evidence.cpuFallbackUsed = root.get<bool>("cpuFallbackUsed", false);
   evidence.loadCompleted = root.get<bool>("loadCompleted", false);
@@ -397,7 +448,11 @@ applyOnnxRuntimeProviderProfile(
         source->second != "Cast" || target->second != "Cast")
       throw std::runtime_error("invalid ONNX Runtime model cast alias inventory");
   }
-  auto smallIntegralTypes = [] (const ptree& event, const std::string& key) {
+  // Bounded integral/boolean tensors are the approved host exception. Every
+  // tensor of an admitted CPU metadata node must be integral, within the
+  // per-tensor element limit, and the node count is bounded below.
+  std::uint64_t metadataMaxElements = 0;
+  auto smallIntegralTypes = [&] (const ptree& event, const std::string& key) {
     const auto types = event.get_child_optional("args." + key);
     if (!types || types->empty()) return false;
     for (const auto& tensor : *types) {
@@ -408,13 +463,23 @@ applyOnnxRuntimeProviderProfile(
       std::uint64_t elements = 1;
       for (const auto& dimension : typedShape.second) {
         const auto size = dimension.second.get_value<std::int64_t>();
-        if (size <= 0 || size > 64 || elements > 64 / static_cast<std::uint64_t>(size))
+        // A zero-sized dimension is an empty shape tensor, which carries no
+        // element at all; it is the shape literal a scalar Reshape consumes.
+        if (size == 0) {
+          elements = 0;
+          continue;
+        }
+        if (size < 0 || size > MAX_HOST_INTEGER_TENSOR_ELEMENTS ||
+            elements > MAX_HOST_INTEGER_TENSOR_ELEMENTS /
+              static_cast<std::uint64_t>(size))
           return false;
-        elements *= size;
+        elements *= static_cast<std::uint64_t>(size);
       }
+      metadataMaxElements = std::max(metadataMaxElements, elements);
     }
     return true;
   };
+  std::set<std::string> recordedIntegerMetadata;
   for (const auto& event : root) {
     const auto& value = event.second;
     if (value.get<std::string>("cat", "") != "Node") {
@@ -444,9 +509,19 @@ applyOnnxRuntimeProviderProfile(
         modelNode = false;
         if (provider == "CPUExecutionProvider") {
           const bool shapeRead = op == "Shape" || op == "Size";
+          metadataMaxElements = 0;
           if (!smallIntegralTypes(value, "output_type_shape") ||
               (!shapeRead && !smallIntegralTypes(value, "input_type_shape")))
             throw std::runtime_error("ONNX Runtime host metadata exceeds integral bounds");
+          // ORT emits more than one provider event per node (for example the
+          // kernel-time event and its matching provider record). The audit list
+          // is per node, so a repeated node keeps its first bounded record.
+          if (recordedIntegerMetadata.insert(sourceName).second) {
+            if (recordedIntegerMetadata.size() > MAX_HOST_INTEGER_TENSORS)
+              throw std::runtime_error("ONNX Runtime host integer metadata count exceeds limit");
+            evidence.cpuIntegerMetadataTensors.push_back(
+              {sourceName, op, integerMetadataCategory(op), metadataMaxElements});
+          }
         }
         else if (provider != "CUDAExecutionProvider")
           throw std::runtime_error("ONNX Runtime metadata uses an unknown provider");

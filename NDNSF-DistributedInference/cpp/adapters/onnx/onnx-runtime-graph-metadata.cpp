@@ -245,9 +245,15 @@ isSmallLiteral(const onnx::TensorProto& tensor)
   if (!isIntegral(tensor.data_type())) return false;
   std::uint64_t elements = 1;
   for (auto dimension : tensor.dims()) {
-    if (dimension <= 0 || dimension > MAX_TENSOR_ELEMENTS ||
-        elements > MAX_TENSOR_ELEMENTS / static_cast<std::uint64_t>(dimension)) return false;
-    elements *= dimension;
+    if (dimension < 0 || dimension > MAX_TENSOR_ELEMENTS) return false;
+    // A zero-sized dimension is an empty shape literal, not a payload: it
+    // carries no element and is the shape a scalar Reshape consumes.
+    if (dimension == 0) {
+      elements = 0;
+      continue;
+    }
+    if (elements > MAX_TENSOR_ELEMENTS / static_cast<std::uint64_t>(dimension)) return false;
+    elements *= static_cast<std::uint64_t>(dimension);
   }
   const auto width = tensor.data_type() == onnx::TensorProto::INT64 ? 8 :
                      tensor.data_type() == onnx::TensorProto::INT32 ? 4 : 1;
@@ -260,6 +266,33 @@ bool
 isStandardOperator(const onnx::NodeProto& node)
 {
   return node.domain().empty() || node.domain() == "ai.onnx";
+}
+
+/** Declared integer input that can hold exactly one control value.
+ *
+ * A scalar or single-element integer input (a window cursor, a cache length)
+ * carries no tensor payload: one integer is a shape/index/control value, so it
+ * seeds integer metadata exactly like a small integer literal. Multi-element
+ * integer inputs remain externally supplied model data and never seed metadata;
+ * a single value cannot hide model computation because the graph classifier
+ * already rejects subgraph attributes and only integral tensors stay on this
+ * path, whose profile position is bounded separately.
+ */
+bool
+isSingleValueIntegerInput(const onnx::ValueInfoProto& input)
+{
+  if (!input.has_type() || !input.type().has_tensor_type()) return false;
+  const auto& type = input.type().tensor_type();
+  if (!isIntegral(type.elem_type()) || !type.has_shape()) return false;
+  std::uint64_t elements = 1;
+  for (const auto& dimension : type.shape().dim()) {
+    if (!dimension.has_dim_value() || dimension.dim_value() < 1 ||
+        dimension.dim_value() > MAX_TENSOR_ELEMENTS ||
+        elements > MAX_TENSOR_ELEMENTS /
+          static_cast<std::uint64_t>(dimension.dim_value())) return false;
+    elements *= static_cast<std::uint64_t>(dimension.dim_value());
+  }
+  return elements == 1;
 }
 
 bool
@@ -325,6 +358,7 @@ classify(onnx::ModelProto& model)
   std::set<std::string> shapeDerivedValues;
   for (const auto& input : graph.input()) {
     require(definitions.insert(input.name()).second);
+    if (isSingleValueIntegerInput(input)) knownGeometry.insert(input.name());
   }
   for (const auto& initializer : graph.initializer()) {
     // Old ONNX permits initializers to also be graph inputs. Such a value is
@@ -358,11 +392,20 @@ classify(onnx::ModelProto& model)
   for (const auto& value : graph.output()) rememberType(value);
   for (const auto& value : graph.value_info()) rememberType(value);
 
+  // Operators that can carry shape or index provenance.
+  // A candidate is either proven shape/constant/index geometry, or an
+  // integral/boolean control node admitted by the approved C5 exception. The
+  // exception is bounded at runtime: every CPU tensor is integral, at most 4096
+  // elements, and at most 1024 such nodes, all recorded as audit evidence.
+  // Floating-point model computation never qualifies and keeps failing closed.
   const std::set<std::string> geometryOps{
-    "Add", "And", "Cast", "Concat", "ConstantOfShape", "Div", "Equal", "Expand",
-    "Gather", "Greater", "GreaterOrEqual", "Identity", "Less", "LessOrEqual", "Mul",
-    "Not", "Or", "Range", "Reshape", "Slice", "Squeeze", "Sub", "Unsqueeze", "Where"};
+    "Add", "And", "BitwiseAnd", "BitwiseNot", "BitwiseOr", "BitwiseXor",
+    "Cast", "Concat", "ConstantOfShape", "Div", "Equal", "Expand", "Gather",
+    "Greater", "GreaterOrEqual", "Identity", "Less", "LessOrEqual", "Max", "Min",
+    "Mod", "Mul", "Not", "Or", "Range", "Reshape", "Slice", "Squeeze", "Sub",
+    "Unsqueeze", "Where"};
   std::set<std::string> candidates;
+  std::set<std::string> integerMetadataNodes;
   std::set<std::string> shapeDerivedNodes;
   std::set<std::string> noOpNodes;
   std::map<std::string, std::vector<std::pair<std::string, int>>> consumers;
@@ -371,7 +414,8 @@ classify(onnx::ModelProto& model)
   for (const auto& output : graph.output()) graphOutputs.insert(output.name());
 
   // ONNX graphs are topologically ordered. An unresolved/nonstandard value
-  // simply prevents an exception; integer model inputs are never geometry seeds.
+  // simply prevents an exception. Only single-value integer inputs seed
+  // metadata; multi-element integer inputs carry model data and never do.
   for (const auto& node : graph.node()) {
     nodes[node.name()] = &node;
     for (int i = 0; i < node.input_size(); ++i) {
@@ -425,6 +469,26 @@ classify(onnx::ModelProto& model)
             attribute.i() == inputType->second) noOpNodes.insert(node.name());
       }
     }
+    // Approved integer/boolean host exception: a standard node whose every input
+    // and output is integral or boolean carries control/index/cursor/state
+    // values, never a floating-point activation. The runtime provider profile
+    // enforces the per-tensor and per-provider bounds and records each admitted
+    // node for the qualification receipt. A Cast that changes dtype has a float
+    // output and therefore never qualifies; an integer value converted to float
+    // must cross a CUDA Cast and its arithmetic stays model computation.
+    bool integerMetadata = node.input_size() > 0;
+    for (const auto& name : node.input()) {
+      const auto type = name.empty() ? types.end() : types.find(name);
+      if (!name.empty() && (type == types.end() || !isIntegral(type->second)))
+        integerMetadata = false;
+    }
+    for (const auto& name : node.output()) {
+      const auto type = name.empty() ? types.end() : types.find(name);
+      if (!name.empty() && (type == types.end() || !isIntegral(type->second)))
+        integerMetadata = false;
+    }
+    if (integerMetadata && node.op_type() != "Cast")
+      integerMetadataNodes.insert(node.name());
   }
 
   // Shape-derived integer values remain metadata even when consumed by model
@@ -450,7 +514,8 @@ classify(onnx::ModelProto& model)
 
   OnnxRuntimeGraphMetadata result;
   for (const auto& node : graph.node()) {
-    if (candidates.count(node.name())) result.hostMetadataNodes[node.name()] = node.op_type();
+    if (candidates.count(node.name()) || integerMetadataNodes.count(node.name()))
+      result.hostMetadataNodes[node.name()] = node.op_type();
     else if (!isStandardOperator(node) || node.op_type() != "Constant") {
       auto& inventory = noOpNodes.count(node.name()) ? result.optionalModelNodes :
                                                      result.modelNodes;

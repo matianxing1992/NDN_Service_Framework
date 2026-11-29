@@ -320,13 +320,16 @@ def _native_launch(config, actor, directory, state, *, visible_devices=None, rep
         if (kind == 'requester' and config.get('operation') not in
                 ('prepare', 'repo-benchmark')):
             native.setdefault('statistics_file', str(directory / (actor['id'] + '-statistics.jsonl')))
+            # Native output and checkpoint parents are private request state, so
+            # they are created with the same 0700 contract the readiness checks
+            # enforce instead of the caller's umask.
             for turn in native.get('turns', []):
                 for key in ('output_file', 'checkpoint_output_file'):
                     if key in turn:
-                        Path(turn[key]).parent.mkdir(parents=True, exist_ok=True)
+                        _private_directory(Path(turn[key]).parent)
             checkpoint = native.get('conversation', {}).get('checkpoint_output_file')
             if checkpoint:
-                Path(checkpoint).parent.mkdir(parents=True, exist_ok=True)
+                _private_directory(Path(checkpoint).parent)
             if 'wan_generation' in native:
                 _private_directory(Path(native['wan_generation']['output_directory']).parent)
                 for component_path, component, _ in wan_component_files(native):

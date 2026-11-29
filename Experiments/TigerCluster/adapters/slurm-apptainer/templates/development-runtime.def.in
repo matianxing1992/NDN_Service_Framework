@@ -669,6 +669,19 @@ PY
     install -d /opt/ndnsf-di/current /opt/ndnsf-di /opt/venv/lib/python3.10/site-packages
     cp -a /opt/ndnsf-candidate/. /opt/ndnsf-di/current/
     cp -a /opt/ndnsf-di/current/python/. /opt/venv/lib/python3.10/site-packages/
+    # The host control plane resolves the NDN tools under the release prefix bin
+    # in container mode (nfd/nfdc/ndnsec). The dependency base owns the tools, so
+    # the prefix carries byte-identical copies. A copy rather than a symlink is
+    # required: the container process proof compares argv[0] with
+    # /proc/<pid>/exe, and an exec'd symlink records the base target instead of
+    # the release-prefix path the supervisor launched.
+    for tool in nfd nfdc ndnsec; do
+        test -x "/opt/ndn-base/bin/$tool"
+        cp -a "/opt/ndn-base/bin/$tool" "/opt/ndnsf-di/current/bin/$tool"
+        test -x "/opt/ndnsf-di/current/bin/$tool"
+        test "$(sha256sum "/opt/ndnsf-di/current/bin/$tool" | cut -d' ' -f1)" = \
+             "$(sha256sum "/opt/ndn-base/bin/$tool" | cut -d' ' -f1)"
+    done
     if [ "$NDNSF_RUNTIME_PROFILE" != di-runtime ]; then
       mv /opt/ndnsf-di/current/replay /opt/ndnsf-di/replay
     else
@@ -702,6 +715,9 @@ NDNSF_ENV
     fi
     for command in nfd nfdc ndnsec; do
       command -v "$command"
+      # The host control plane launches the same tools from the release prefix
+      # bin, so the link must resolve to an executable inside this image.
+      test -x "/opt/ndnsf-di/current/bin/$command"
     done
     if ldd /opt/ndnsf-di/current/bin/di-native-provider | grep -q 'not found'; then
       exit 1

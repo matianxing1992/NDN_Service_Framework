@@ -334,6 +334,67 @@ def _oracle_reference_inputs(config, args):
     return command, inputs, {_canonical(item['file']) for item in keys}
 
 
+def _deepseek_oracle_inputs(config, args):
+    """Resolve the Spec272 DeepSeek tensor reference and captured evidence.
+
+    The independent-request oracle compares every captured tensor against a
+    frozen reference index plus the providers' ``.kv-complete`` capture files.
+    All of these inputs are read-only: the reference directory and the requester
+    inputs are bound at their exact absolute paths, and the capture logs are
+    bound file-by-file. No checkout directory is ever mounted.
+    """
+    index = getattr(args, 'deepseek_reference_index', None)
+    diagnostic = bool(getattr(args, 'deepseek_diagnostic', False))
+    if not index:
+        if diagnostic:
+            raise cluster.ClusterError('CONTAINER_DEEPSEEK_REFERENCE_REQUIRED')
+        return [], []
+    if args.management != 'oracle' or not os.environ.get('SLURM_JOB_ID'):
+        raise cluster.ClusterError('CONTAINER_DEEPSEEK_REFERENCE_ORACLE_ONLY')
+    index = _canonical(Path(index))
+    info = index.lstat()
+    if (not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= (1 << 20)
+            or index.name != 'index.json'):
+        raise cluster.ClusterError('CONTAINER_DEEPSEEK_REFERENCE_INVALID')
+    reference = index.parent
+    inputs = [reference]
+    command = ['--deepseek-reference-index', str(index)]
+    if diagnostic:
+        command.append('--deepseek-diagnostic')
+    requester = next((actor for actor in config['actors']
+                      if actor['kind'] == 'requester' and not actor['external']), None)
+    if requester is None:
+        raise cluster.ClusterError('CONTAINER_DEEPSEEK_REQUESTER_REQUIRED')
+    runtime = (args.deployment.parent / 'actors' / requester['id'] / 'runtime'
+               / config['deployment_id'])
+    requester_config = runtime / (requester['id'] + '.json')
+    if not requester_config.is_file():
+        raise cluster.ClusterError('CONTAINER_DEEPSEEK_REQUESTER_CONFIG_MISSING')
+    inputs.append(requester_config)
+    requested = config['requester']
+    statistics = requested.get('statistics_file')
+    if not isinstance(statistics, str) or not Path(statistics).is_file():
+        raise cluster.ClusterError('CONTAINER_DEEPSEEK_REQUESTER_STATISTICS_MISSING')
+    inputs.append(Path(statistics))
+    for turn in requested.get('turns', []):
+        for field in ('input_file', 'options_file', 'output_file'):
+            path = turn.get(field)
+            if not isinstance(path, str) or not Path(path).is_file():
+                raise cluster.ClusterError('CONTAINER_DEEPSEEK_TURN_INPUT_MISSING:' + field)
+            inputs.append(Path(path))
+    for actor in config['actors']:
+        if actor['kind'] != 'provider':
+            continue
+        declared = actor.get('parameters', {}).get('statistics-file')
+        if not isinstance(declared, str) or not declared:
+            raise cluster.ClusterError('CONTAINER_DEEPSEEK_PROVIDER_STATISTICS_MISSING')
+        for path in (Path(declared), Path(declared + '.kv-complete')):
+            if not path.is_file():
+                raise cluster.ClusterError('CONTAINER_DEEPSEEK_CAPTURE_MISSING:' + str(path))
+            inputs.append(path)
+    return command, inputs
+
+
 def _wan_oracle_inputs(config, args):
     fixture = getattr(args, 'wan_fixture', None)
     reference = getattr(args, 'wan_reference', None)
@@ -500,7 +561,9 @@ def role_mounts(config, source, actor=None, *, node=None, management=None,
                 if key in turn:
                     add(turn[key])
         for path in oracle_inputs:
-            add(path, directory=wan is not None and Path(path).is_dir())
+            # The Spec272 DeepSeek reference is a directory; every other oracle
+            # input is an exact read-only file.
+            add(path, directory=Path(path).is_dir())
         for path in sorted(verification_keys):
             add(path, verification_key=True)
         return role_id, home, evidence, mounts, repository_locks
@@ -796,6 +859,7 @@ def execute(args):
     config = load_frozen(args.deployment, args.configuration_sha256, args.boot_id, args.release_sha256)
     reference_command, reference_inputs, verification_keys = _oracle_reference_inputs(config, args)
     wan_command, wan_inputs = _wan_oracle_inputs(config, args)
+    deepseek_command, deepseek_inputs = _deepseek_oracle_inputs(config, args)
     if getattr(args, 'command', None) in ([], ['--']) and args.management not in (
             'oracle', 'gpu-probe'):
         # Keep process orchestration on the host; each child enters the image
@@ -821,7 +885,8 @@ def execute(args):
         raise cluster.ClusterError('CONTAINER_ALLOCATION_NODE_MISMATCH')
     role_id, home, evidence, mounts, repository_locks = role_mounts(
         config, args.deployment, actor, node=node, management=args.management,
-        oracle_inputs=reference_inputs + wan_inputs, verification_keys=verification_keys,
+        oracle_inputs=reference_inputs + wan_inputs + deepseek_inputs,
+        verification_keys=verification_keys,
         phase_id=getattr(args, 'phase_id', None))
     large_data_mount = _large_data_mount(config, actor, evidence, mounts)
     target_plan = dict(mounts)
@@ -882,7 +947,8 @@ def execute(args):
             if 'wan_generation' in config['requester']:
                 raise cluster.ClusterError('CONTAINER_WAN_ORACLE_INPUTS_REQUIRED')
             workload = [str(binary_root / 'multiturn-oracle'), *allocation_state,
-                        '--require-multi-token', *reference_command]
+                        '--require-multi-token', *reference_command,
+                        *deepseek_command]
             fixed_tokens = getattr(args, 'require_fixed_role_conversation', None)
             if fixed_tokens:
                 workload += ['--require-fixed-role-conversation', *map(str, fixed_tokens)]
@@ -997,6 +1063,8 @@ def main(argv=None):
     parser.add_argument('--timing', action='store_true')
     parser.add_argument('--model-reference', action='store_true')
     parser.add_argument('--model-reference-source', type=Path)
+    parser.add_argument('--deepseek-reference-index', type=Path)
+    parser.add_argument('--deepseek-diagnostic', action='store_true')
     wan = parser.add_mutually_exclusive_group()
     wan.add_argument('--wan-fixture', type=Path)
     wan.add_argument('--wan-reference', type=Path, nargs=3,

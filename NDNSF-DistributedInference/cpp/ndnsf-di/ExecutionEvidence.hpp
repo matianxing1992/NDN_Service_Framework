@@ -103,6 +103,27 @@ struct ExecutionEvidence
   };
   std::vector<EntryProfile> entryProfiles;
 
+  /** One approved host-resident integer control/state tensor.
+   *
+   * The gate admits only bounded integral/boolean tensors on the CPU; every
+   * admitted node is recorded here so the qualification receipt can list the
+   * node, operator, use category and element count against the declared limits.
+   */
+  struct CpuIntegerMetadataTensor
+  {
+    std::string nodeName;
+    std::string op;
+    std::string category;
+    std::uint64_t elements = 0;
+
+    bool operator==(const CpuIntegerMetadataTensor& other) const
+    {
+      return nodeName == other.nodeName && op == other.op &&
+             category == other.category && elements == other.elements;
+    }
+  };
+  std::vector<CpuIntegerMetadataTensor> cpuIntegerMetadataTensors;
+
   void validate() const;
 
   /**

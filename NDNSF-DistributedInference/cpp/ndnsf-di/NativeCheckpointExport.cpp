@@ -126,8 +126,23 @@ detail::writePrivateCheckpointFile(const std::filesystem::path& destination,
   struct stat newFile{};
   bool renamedNew = false;
   const auto rename = [&] (unsigned flags) {
-    return ::syscall(SYS_renameat2, AT_FDCWD, temporaryPath.c_str(),
-                     AT_FDCWD, destination.c_str(), flags);
+    if (::syscall(SYS_renameat2, AT_FDCWD, temporaryPath.c_str(),
+                  AT_FDCWD, destination.c_str(), flags) == 0)
+      return 0;
+    const int error = errno;
+    if (flags == RENAME_NOREPLACE &&
+        (error == EINVAL || error == ENOTSUP || error == EOPNOTSUPP || error == ENOSYS)) {
+      // Some network filesystems do not implement renameat2(RENAME_NOREPLACE).
+      // A hard link in the same directory is the portable atomic no-replace
+      // publication: it fails with EEXIST and never exposes a partial file.
+      if (::link(temporaryPath.c_str(), destination.c_str()) != 0)
+        return -1;
+      if (::unlink(temporaryPath.c_str()) != 0)
+        return -1;
+      return 0;
+    }
+    errno = error;
+    return -1;
   };
   const auto discard = [] (const std::filesystem::path& path) {
     return ::unlink(path.c_str()) == 0 || errno == ENOENT;
