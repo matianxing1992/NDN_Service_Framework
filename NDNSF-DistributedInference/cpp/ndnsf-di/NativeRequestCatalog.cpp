@@ -6,6 +6,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/native-onnx-source-transform.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-catalog.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/NativeQwenPlanner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-split.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/wan/wan-preparation.hpp"
@@ -27,7 +28,7 @@
 
 namespace ndnsf::di {
 namespace {
-enum class CatalogRoute { QWEN, LLAMA, ONNX_SOURCE, AUTOMATIC };
+enum class CatalogRoute { QWEN, LLAMA, ONNX_SOURCE, AUTOMATIC, DEEPSEEK_V41 };
 
 CatalogRoute
 parseCatalogRoute(std::string_view kind)
@@ -40,6 +41,7 @@ parseCatalogRoute(std::string_view kind)
       "use splitter.kind=ONNX_SOURCE");
   if (kind == "ONNX_SOURCE") return CatalogRoute::ONNX_SOURCE;
   if (kind == "AUTOMATIC") return CatalogRoute::AUTOMATIC;
+  if (kind == "DEEPSEEK_V41") return CatalogRoute::DEEPSEEK_V41;
   throw std::invalid_argument("unsupported native request splitter");
 }
 
@@ -594,6 +596,12 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   model.descriptor = NativeModelDescriptor::fromCanonicalJson(nativeCanonicalJson(root.at("model")));
   const auto& split = root.at("splitter");
   const auto route = parseCatalogRoute(split.at("kind").get<std::string>());
+  // The DeepSeek route is versioned on both sides: only adapterId=deepseek-v41
+  // may use splitter.kind=DEEPSEEK_V41, and the adapter may not fall back to a
+  // legacy Qwen/LLAMA/ONNX_SOURCE/AUTOMATIC route.
+  if ((route == CatalogRoute::DEEPSEEK_V41) != (model.descriptor.adapterId == "deepseek-v41"))
+    throw std::invalid_argument(
+      "splitter.kind and adapterId must agree on the DeepSeek V4.1 catalog route");
   if (layouts != nullptr && route != CatalogRoute::ONNX_SOURCE)
     throw std::invalid_argument("tensor layout preflight requires ONNX_SOURCE");
   const bool canonicalSteps = route == CatalogRoute::ONNX_SOURCE &&
@@ -733,6 +741,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   // preparation as an enumerated candidate. A projected candidate with empty prepared
   // roles would fail role binding later, which is why it is not pushed alone.
   std::optional<NativeSplitCandidate> projectedCandidate;
+  std::optional<deepseek::DeepSeekV41CatalogLayout> deepseekLayout;
   std::map<std::string, std::string> sourceRoleByUnit;
   std::shared_ptr<qwen::NativeQwenLayerSplit> transformerStrategy;
   if (sourceDefined) {
@@ -1122,6 +1131,51 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     result.cooperativeSplitter = strategy;
     result.splitter = std::move(strategy);
   }
+  else if (route == CatalogRoute::DEEPSEEK_V41) {
+    // C1: an independent DeepSeek branch. The pinned source/weight digests and
+    // the descriptor were already checked above; the versioned facts section is
+    // parsed only after the inspected source graph identity is proven.
+    if (referenceOnly)
+      throw std::invalid_argument("DI_NATIVE_PREPARATION_REFERENCE_RESTORE_UNSUPPORTED");
+    if (model.descriptor.modelFormat != "onnx")
+      throw std::invalid_argument("DEEPSEEK_V41 requires an inspected ONNX source");
+    const auto graphWork = detail::nativePhaseStarted();
+    entry.sourceGraphInspection = inspectNativeOnnxSourceGraph(source, model.descriptor, control);
+    if (entry.sourceGraphInspection->canonicalIdentity.graphDigest !=
+          model.canonicalGraphDigest ||
+        entry.sourceGraphInspection->canonicalIdentity.initializerDigest !=
+          model.canonicalInitializerDigest)
+      throw std::invalid_argument(
+        "deepseek source graph or initializer digest differs from the pinned catalog");
+    // The semantic planning graph is a projection of this verified source graph,
+    // so it keeps the source graph identity instead of accepting a second,
+    // unverified planning digest from the catalog descriptor.
+    if (model.descriptor.graphDigest != model.canonicalGraphDigest)
+      throw std::invalid_argument(
+        "deepseek plan graph digest must equal the pinned canonical source graph digest");
+    const auto factsSection = root.find("deepseek_v41");
+    if (factsSection == root.end() || !factsSection->is_object())
+      throw std::invalid_argument(
+        "DEEPSEEK_V41 catalog requires a versioned deepseek_v41 facts section");
+    const auto& splitRoles = split.at("roles").get<std::vector<std::string>>();
+    auto requirements = resourceProfilesFromCatalog(split, splitRoles,
+                                                    model.descriptor.adapter.backends);
+    NativeStateTensorMapping mapping;
+    mapping.inputs = root.value("state_inputs", NativeStateTensorMapping::Roles{});
+    mapping.outputs = root.value("state_outputs", NativeStateTensorMapping::Roles{});
+    const std::string preparationId =
+      "/NDNSF/DI/PREPARE/" + model.canonicalSourceDigest.substr(7);
+    const NativeRequestControl layoutControl{
+      preparationId, 1, control.deadline,
+      [&control] { control.requireActive(); return false; }};
+    deepseekLayout = deepseek::buildDeepSeekV41CatalogLayout(
+      model.descriptor, entry.sourceGraphInspection->graph,
+      entry.sourceGraphInspection->graphMetadataJson, split, *factsSection, entry.nodes,
+      std::move(requirements), mapping, layoutControl);
+    model.graph = deepseekLayout->graph;
+    entry.nodes = deepseekLayout->nodeMapping;
+    detail::logNativeWorkPhase(preparationId, "catalog-deepseek-layout", graphWork);
+  }
   else {
     if (referenceOnly || source.externalFileRanges.size() > 1)
       throw std::invalid_argument("DI_NATIVE_PREPARATION_AUTOMATIC_SOURCE_UNSUPPORTED");
@@ -1240,6 +1294,25 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   result.preparation = std::make_shared<const NativeCanonicalPreparationCatalog>(
     std::move(entries), control,
     sourceDefined ? NativeStateContractBinding::SOURCE : NativeStateContractBinding::DECLARED);
+  if (deepseekLayout) {
+    // C1/C3: full-form strategy. The region port is the production role
+    // preparer bound to the exact owned model and catalog; the closure keeps the
+    // immutable preparation alive instead of borrowing a stack object.
+    std::shared_ptr<const NativeInspectedModel> ownedModel =
+      result.preparation->modelRefFor(result.model.descriptor);
+    std::shared_ptr<const NativeCanonicalPreparationCatalog> preparation = result.preparation;
+    auto strategy = std::make_shared<deepseek::DeepSeekV41SplitStrategy>(
+      std::move(deepseekLayout->candidate), std::move(deepseekLayout->facts),
+      [preparation, ownedModel] (const std::vector<std::string>& nodeIds,
+                                 const std::vector<std::string>& additionalOutputs,
+                                 const NativeRequestControl& regionControl) {
+        return preparation->sourceRegion(*ownedModel, nodeIds, additionalOutputs, regionControl);
+      });
+    result.cooperativeSplitter = strategy;
+    result.splitter = strategy;
+    result.stateMapping = std::move(deepseekLayout->stateMapping);
+    deepseekLayout.reset();
+  }
 
   // Freeze the graph-dependent planning facts at prepare time.  The request
   // planner still rechecks the candidate/roles and performs all request-bound

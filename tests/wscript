@@ -1453,6 +1453,22 @@ def build(bld):
                 linkflags=['-Wl,--no-relax'],
                 rpath=[bld.bldnode.abspath()], install_path=None)
 
+    # Spec272 T02 batch 2: the DeepSeek-V4.1 NativeRequestCatalog route and the
+    # facts-derived role/state binding.  The case bodies build a synthetic ONNX
+    # source and catalog inline, so the selector needs no model asset.
+    bld.program(target='../spec272-deepseek-catalog',
+                name='spec272-deepseek-catalog',
+                source=[bld.path.parent.find_node('tests/main.cpp'),
+                        bld.path.find_node('unit-tests/deepseek-v41-catalog.t.cpp')],
+                includes=framework_includes,
+                use='ndnsf-distributed-inference ndn-service-framework ' +
+                    framework_use + ' ONNXRUNTIME',
+                defines=['HAVE_TESTS',
+                         'NDNSF_TEST_SOURCE_DIR="%s"' % bld.srcnode.abspath()],
+                cxxflags=['-fPIC', '-O0', '-g0'],
+                linkflags=['-Wl,--no-relax'],
+                rpath=[bld.bldnode.abspath()], install_path=None)
+
     # Spec189 provider failure-cleanup selector: stale .staging/protected
     # assembly trees are reclaimable, live PID leases and valid assembled cache
     # entries are not.

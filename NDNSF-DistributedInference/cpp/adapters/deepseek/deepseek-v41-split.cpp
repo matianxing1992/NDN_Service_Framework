@@ -341,10 +341,22 @@ verifyFrontier(const NativeGraphSnapshot& graph, const NativeSplitCandidate& can
 {
   if (!sourceRegion)
     fail("requires the catalog source-region frontier, which is not wired yet");
+  if (frontier.empty())
+    fail("requires a non-empty role handoff frontier");
   NativeRequestControl requestControl;
+  // The production role preparer validates this control as a real request-owner
+  // fence; enumeration is a prepare-time step with its own stable identity.
+  requestControl.requestId = "deepseek-v41-region-frontier";
+  requestControl.attempt = 1;
   requestControl.deadline = control ? control->deadline
                                     : std::chrono::steady_clock::time_point::max();
   requestControl.cancelled = control ? control->cancelled : std::function<bool()>{};
+  // The upstream region must expose the handoff tensors as forced outputs.
+  // Without this the assembly boundary would be inferred from consumer edges
+  // alone, and an already-sealed `h`/`pre_mix` frontier would only be checked
+  // against the producer's incidental graph outputs rather than against the
+  // frontier the candidate declares.
+  const std::vector<std::string> handoffOutputs(frontier.begin(), frontier.end());
   std::map<std::string, NativeSourceRegionBoundary> boundaries;
   for (const auto& role : {partition.upstream, partition.downstream}) {
     std::vector<std::string> nodeIds;
@@ -353,7 +365,9 @@ verifyFrontier(const NativeGraphSnapshot& graph, const NativeSplitCandidate& can
       if (owner != candidate.nodeRoles.end() && owner->second == role)
         nodeIds.push_back(node);
     }
-    boundaries.emplace(role, sourceRegion(nodeIds, {}, requestControl));
+    boundaries.emplace(role, sourceRegion(nodeIds,
+      role == partition.upstream ? handoffOutputs : std::vector<std::string>{},
+      requestControl));
     if (control)
       control->requireActive();
   }

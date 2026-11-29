@@ -152,6 +152,7 @@
     "tests/unit-tests/di-whole-region-stateful.t.cpp": "di",
     "tests/unit-tests/di-deepseek-v41-toy.t.cpp": "di",
     "tests/unit-tests/deepseek-v41-split.t.cpp": "di",
+    "tests/unit-tests/deepseek-v41-catalog.t.cpp": "di",
     "tests/unit-tests/di-qwen-generation-session.t.cpp": "di",
     "tests/unit-tests/di-qwen-onnx-gpu.t.cpp": "di",
     "tests/unit-tests/di-reservation-lease.t.cpp": "di",

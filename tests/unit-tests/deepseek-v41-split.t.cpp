@@ -929,6 +929,36 @@ BOOST_AUTO_TEST_CASE(RejectsAFrontierThatOmitsTheHandoffTensor)
   BOOST_CHECK_EQUAL(*calls, 2);
 }
 
+BOOST_AUTO_TEST_CASE(TheCatalogRegionPortReceivesTheHandoffOutputs)
+{
+  // C1 binds the production role preparer as the region port. The strategy must
+  // ask the upstream region for the sealed handoff tensors explicitly instead of
+  // relying on incidental consumer edges, so a later `h`/`pre_mix` boundary can
+  // never be dropped from the forced region outputs.
+  const auto fixture = toyFixture();
+  const auto candidate = fixture.candidate(4);
+  const auto calls = std::make_shared<int>(0);
+  const auto base = fixture.frontier(calls);
+  const auto observed = std::make_shared<std::vector<std::vector<std::string>>>();
+  const DeepSeekV41SourceRegionFn recording =
+    [base, observed] (const std::vector<std::string>& nodeIds,
+                      const std::vector<std::string>& additionalOutputs,
+                      const NativeRequestControl& control) {
+      observed->push_back(additionalOutputs);
+      return base(nodeIds, additionalOutputs, control);
+    };
+  const DeepSeekV41SplitStrategy strategy(candidate, fixture.facts, recording);
+  const auto result = strategy.enumerate(fixture.model, fixture.graph, defaultBudget());
+  BOOST_REQUIRE_EQUAL(result.size(), 1U);
+  BOOST_REQUIRE_EQUAL(observed->size(), 2U);
+  BOOST_CHECK_EQUAL_COLLECTIONS(observed->at(0).begin(), observed->at(0).end(),
+                                candidate.crossPartitionTensors.begin(),
+                                candidate.crossPartitionTensors.end());
+  BOOST_CHECK(!observed->at(0).empty());
+  // The downstream region is a consumer, not a producer, of the frontier.
+  BOOST_CHECK(observed->at(1).empty());
+}
+
 BOOST_AUTO_TEST_CASE(CooperativeOverloadHonoursCancellationAndDeadline)
 {
   const auto fixture = toyFixture();
