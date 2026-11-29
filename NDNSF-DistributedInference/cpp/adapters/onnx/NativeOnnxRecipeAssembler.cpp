@@ -2347,7 +2347,7 @@ void materializeShapeInferenceInitializers(
                          "Einsum", "Equal", "Exp", "Flatten", "Gelu", "GemmaRotaryEmbedding",
                          "Gemm", "Greater", "GreaterOrEqual", "Identity", "LayerNormalization",
                          "Less", "LessOrEqual", "Log", "LogSoftmax", "MatMul", "MatMulInteger",
-                         "Mul",
+                         "Max", "Min", "Mod", "Mul",
                          "Neg", "Pow", "QLinearConv", "QLinearMatMul", "QuantizeLinear",
                          "Relu", "RotaryEmbedding", "ScatterElements", "ScatterND", "Sigmoid",
                          "SimplifiedLayerNormalization", "Size", "Softmax", "Sqrt", "Sub",

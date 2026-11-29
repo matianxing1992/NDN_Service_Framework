@@ -710,6 +710,20 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
     # Native statistics sinks open their file directly; the input owner creates
     # this private parent before any actor is launched.
     (root / "statistics").mkdir(mode=0o700)
+    # Deployment-owned file-protection key rings, generated beside the actor
+    # credentials, owner-only, and never reused across deployments.  The
+    # Controller refuses to start without the controller-abe entry that seals
+    # its durable ABE generation; a Requester that publishes a stored model
+    # seals that handle under the first entry of its own ring.  The deployment
+    # contract requires the two secret owners to hold distinct files.
+    controller_keyring = credentials / "controller-abe.keyring"
+    with open(controller_keyring, "x",
+              opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
+        stream.write("controller-abe " + secrets.token_hex(32) + "\n")
+    requester_keyring = credentials / "requester-model.keyring"
+    with open(requester_keyring, "x",
+              opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
+        stream.write("requester-model " + secrets.token_hex(32) + "\n")
     env = dict(env, HOME=str(operator_home))
     native_prefix = Path(placement["release"]["prefix"]) if image_tools else prefix
     identity_check = native_prefix / "bin/ndnsf-identity-check"
@@ -910,18 +924,37 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         executionPolicy="DATA_DRIVEN_V2", schemaVersion=3)]})
     write_json(service_manifest, {"version": 2, "services": [dict(service, name=network["service"], artifacts=[])]})
     package_digest = "sha256:" + file_digest(asset_manifest)
+    # Only a catalog that asks for a pinned initializer object gets one.  An
+    # inline-initializer catalog (the DeepSeek toy export) derives its canonical
+    # initializer content identity from the source bytes; handing its actors a
+    # second object would make the native reader compare against an object the
+    # graph never uses, and the assembled role model would keep external
+    # constants that ONNX Runtime cannot use for shape inference.
+    pins_initializer = "source" not in catalog or "initializer_file" in catalog["source"]
     catalog["source"] = {
         "file": str(assets["canonicalGraph"]), "bytes": graph_row["bytes"],
         "digest": "sha256:" + graph_row["sha256"],
         "canonical_graph_digest": profile["canonicalGraphIdentity"],
-        "initializer_file": str(assets["canonicalWeights"]), "initializer_bytes": weight_row["bytes"],
-        "initializer_digest": "sha256:" + weight_row["sha256"], "model_manifest_digest": package_digest,
+        "model_manifest_digest": package_digest,
         "data_name": identities["requester"] + "/source/" + graph_row["sha256"]}
-    catalog["publication"] = {
+    if pins_initializer:
+        catalog["source"].update(
+            initializer_file=str(assets["canonicalWeights"]),
+            initializer_bytes=weight_row["bytes"],
+            initializer_digest="sha256:" + weight_row["sha256"])
+    # Keep the sealed catalog's material bundling policy: with
+    # `prepared-role-v1` the stored model publishes one object per prepared
+    # role (plus its metadata), while dropping the field falls back to one
+    # object per graph node, which exceeds the bounded object count on a
+    # whole-region layout.
+    publication = {
         "artifact_root": identities["requester"] + "/model-artifacts/" + graph_row["sha256"],
         "package_manifest_digest": package_digest,
         "max_publication_bytes": catalog["recipe"]["max_source_bytes"] +
             catalog["recipe"]["max_assembled_bytes"] + profile["budgets"]["publicationMarginBytes"]}
+    if "material_bundle_policy" in catalog["publication"]:
+        publication["material_bundle_policy"] = catalog["publication"]["material_bundle_policy"]
+    catalog["publication"] = publication
     # Slurm stores the frozen deployment under evidence; that tree must stay read-only.
     output_root = root / ("outputs" if placement is not None else "evidence")
     turns, frozen = [], []
@@ -994,13 +1027,22 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
                            gpu_devices=local_devices,
                            allow_sharing=not (local_projection is not None and actor in provider_roles)),
             parameters=parameters.get(actor, {})))
+    for actor in actors:
+        if actor["kind"] == "controller":
+            actor["file_keyring"] = str(controller_keyring)
+        elif actor["kind"] == "requester":
+            actor["file_keyring"] = str(requester_keyring)
+    publication_source = dict(model_name=catalog["model"]["model_name"],
+        model_content_digest=catalog["model"]["content_digest"],
+        canonical_source_digest="sha256:" + graph_row["sha256"],
+        artifact_profile_digest=catalog["recipe"]["artifact_profile_digest"])
+    if pins_initializer:
+        publication_source["initializer_object_digest"] = "sha256:" + weight_row["sha256"]
     authority = dict(authority_private_key_file=str(authority_key[0]),
         requester_public_key_files={identities["requester"]: str(requester_key[1])},
         content_key_file=str(content_key), content_key_id=content_key_id, protection_epoch="epoch-1",
         recipient_public_key_files=recipients, allowed_model_manifests=[package_digest],
-        publication_sources={package_digest: dict(model_name=catalog["model"]["model_name"],
-            model_content_digest=catalog["model"]["content_digest"], canonical_source_digest="sha256:" + graph_row["sha256"],
-            initializer_object_digest="sha256:" + weight_row["sha256"], artifact_profile_digest=catalog["recipe"]["artifact_profile_digest"])})
+        publication_sources={package_digest: publication_source})
     admission_entries = [dict(provider=identities[actor], service=network["service"], signerKeyId=offers[actor][2],
         keyLocatorPrefix=offer_signers[actor]["keyName"],
         certificateName=offer_signers[actor]["certificateName"])

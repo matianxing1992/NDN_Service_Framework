@@ -222,8 +222,7 @@ std::vector<std::uint8_t> modelBytesWithNestedExternal()
 std::vector<std::uint8_t> serialize(const google::protobuf::MessageLite& message);
 
 std::vector<std::uint8_t> modelBytesWithShapeValue(bool external, const std::string& opType)
-{
-  onnx::ModelProto model;
+{  onnx::ModelProto model;
   model.set_ir_version(8);
   auto* opset = model.add_opset_import();
   opset->set_domain("");
@@ -264,6 +263,57 @@ std::vector<std::uint8_t> modelBytesWithShapeValue(bool external, const std::str
     shape.add_int64_data(2);
   }
   *graph->add_initializer() = std::move(shape);
+  return serialize(model);
+}
+
+// Broadcast data-only operator whose constant operand is an external
+// initializer: the operand's values never determine the output extents, so
+// shape inference must admit it without materializing the payload.
+std::vector<std::uint8_t> modelBytesWithBroadcastOperand(bool external,
+                                                        const std::string& opType)
+{
+  onnx::ModelProto model;
+  model.set_ir_version(8);
+  auto* opset = model.add_opset_import();
+  opset->set_domain("");
+  opset->set_version(13);
+  auto* graph = model.mutable_graph();
+  graph->set_name("spec272-broadcast-operand");
+  auto* input = graph->add_input();
+  input->set_name("x");
+  input->mutable_type()->mutable_tensor_type()->set_elem_type(onnx::TensorProto::FLOAT);
+  input->mutable_type()->mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(1);
+  input->mutable_type()->mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(4);
+  auto* output = graph->add_output();
+  output->set_name("y");
+  output->mutable_type()->mutable_tensor_type()->set_elem_type(onnx::TensorProto::FLOAT);
+  auto* node = graph->add_node();
+  node->set_op_type(opType);
+  node->add_input("x");
+  node->add_input("operand");
+  node->add_output("y");
+  onnx::TensorProto operand;
+  operand.set_name("operand");
+  operand.set_data_type(onnx::TensorProto::FLOAT);
+  operand.add_dims(1);
+  operand.add_dims(4);
+  if (external) {
+    operand.set_data_location(onnx::TensorProto::EXTERNAL);
+    auto* location = operand.add_external_data();
+    location->set_key("location");
+    location->set_value("weights.bin");
+    auto* offset = operand.add_external_data();
+    offset->set_key("offset");
+    offset->set_value("0");
+    auto* length = operand.add_external_data();
+    length->set_key("length");
+    length->set_value("16");
+  }
+  else {
+    operand.set_raw_data("\x00\x00\x00\x00\x00\x00\x00\x3f\x00\x00\x80\x3f"
+                         "\x00\x00\x00\x40", 16);
+  }
+  *graph->add_initializer() = std::move(operand);
   return serialize(model);
 }
 
@@ -1099,6 +1149,25 @@ BOOST_AUTO_TEST_CASE(ShapeInferenceMaterializesSelectiveExternalValues)
       NativeCanonicalSource{modelBytesWithShapeValue(true, "Spec189UnknownShapeOp"), shapeBytes},
       descriptor, control);
   }, "DI_NATIVE_ONNX_SHAPE_INPUT_UNSUPPORTED", "unknown external shape-input operator");
+
+  // The standard broadcast data-only operators admit an external constant
+  // operand: Max/Min/Mod output extents come from the operand shapes alone, so
+  // shape inference must not require materializing its values.
+  const std::vector<std::uint8_t> operandBytes{
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3f,
+    0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x00, 0x40};
+  for (const char* op : {"Max", "Min", "Mod"}) {
+    const auto externalOperand = inspectNativeOnnxSourceGraph(
+      NativeCanonicalSource{modelBytesWithBroadcastOperand(true, op), operandBytes},
+      descriptor, control);
+    const auto inlineOperand = inspectNativeOnnxSourceGraph(
+      NativeCanonicalSource{modelBytesWithBroadcastOperand(false, op), std::nullopt},
+      descriptor, control);
+    BOOST_CHECK_EQUAL(externalOperand.canonicalIdentity.graphDigest,
+                      inlineOperand.canonicalIdentity.graphDigest);
+    BOOST_CHECK_EQUAL(externalOperand.graphMetadataJson, inlineOperand.graphMetadataJson);
+    BOOST_CHECK(externalOperand.graphMetadataJson.find("\"shape\":[1,4]") != std::string::npos);
+  }
 
   onnx::ModelProto captured;
   const auto capturedBytes = modelBytesWithNestedExternal();

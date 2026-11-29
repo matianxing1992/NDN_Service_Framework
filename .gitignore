@@ -130,3 +130,6 @@ tests/container/**/actual/
 !tests/fixtures/spec261/conv-bypass.onnx
 !tests/fixtures/spec261/conv-single.onnx
 !tests/fixtures/spec261/conv-bypass2.onnx
+
+# Pinned dependency source checkouts created by the stack installer.
+/dependencies/

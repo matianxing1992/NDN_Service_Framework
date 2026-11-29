@@ -2188,7 +2188,10 @@ def build(bld):
                            'integration-tests/uav-tracking-main-app.t.cpp',
                            'integration-tests/uav-tracking-main-drone.t.cpp',
                            'integration-tests/uav-tracking-presentation.t.cpp',
-                           'integration-tests/uav-tracking-job-flow.t.cpp']) + [
+                           'integration-tests/uav-tracking-job-flow.t.cpp',
+                           # Owned by wan-checkpoint-oracle-contract, which links the WAN
+                           # video fixture that defines its writer.
+                           'integration-tests/wan-checkpoint-oracle.t.cpp']) + [
                         bld.path.parent.find_node('NDNSF-UAV-APP/shared/UavProtocol.cpp'),
                         bld.path.parent.find_node('NDNSF-UAV-APP/shared/UavMissionSession.cpp'),
                         bld.path.parent.find_node('NDNSF-UAV-APP/shared/UavDetectorProvider.cpp'),
