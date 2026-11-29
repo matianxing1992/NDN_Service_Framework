@@ -5,6 +5,7 @@ This creates credentials and configuration, then runs read-only cluster check.
 It never starts actors, copies an earlier deployment, or grants runtime permission.
 """
 import argparse
+import configparser
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -13,6 +14,7 @@ from pathlib import Path
 import re
 import secrets
 import shlex
+import struct
 import shutil
 import signal
 import stat
@@ -252,14 +254,15 @@ def load_profile(resources, name):
     return profile, layout
 
 
-def load_explicit_profile(path):
-    """Load committed host inputs; native code owns plan and tensor admission."""
+def load_explicit_inputs(path, schema):
+    """Verify the host inputs shared by explicit Slurm and local profiles."""
     path = path.absolute()
     if path.resolve(strict=True) != path or not path.is_file():
         raise ValueError("DEPLOYMENT_PROFILE_FILE_INVALID")
     profile = read_json(path)
-    if (profile.get("schema") != "ndnsf-experiment-profile-v1" or
-            re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", profile.get("id", "")) is None):
+    if profile.get("schema") != schema:
+        raise ValueError("DEPLOYMENT_PROFILE_FILE_INVALID")
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", profile.get("id", "")) is None:
         raise ValueError("DEPLOYMENT_PROFILE_FILE_INVALID")
     recipe, catalog, options = (
         read_json(verify_file(path.parent, profile[field]))
@@ -290,7 +293,13 @@ def load_explicit_profile(path):
     if "artifactCacheMaxMiB" in profile["budgets"] and (
             type(cache_mib) is not int or not 0 < cache_mib <= 2147483647):
         raise ValueError("DEPLOYMENT_PROFILE_ARTIFACT_CACHE_BUDGET_INVALID")
+    return path, profile, recipe, catalog, options
 
+
+def load_explicit_profile(path):
+    """Load committed host inputs; native code owns plan and tensor admission."""
+    path, profile, recipe, catalog, options = load_explicit_inputs(
+        path, "ndnsf-experiment-profile-v1")
     split = catalog["splitter"]
     roles = split["roles"]
     degrees = split["tensor_degrees"]
@@ -313,6 +322,255 @@ def load_explicit_profile(path):
     if rendering["addSpecialTokens"] is not False or rendering["bos"] != "none":
         raise ValueError("DEPLOYMENT_PROFILE_RENDERING_CONTRACT_MISMATCH")
     return profile, recipe, catalog, options, expected
+
+
+LOCAL_PROFILE_SCHEMA = "ndnsf-experiment-local-profile-v1"
+LOCAL_BUDGET_FIELDS = ("maxPreparedBytes", "conversationRetentionMs", "requestTimeoutMs",
+                       "permissionWaitMs", "noProgressMs", "publicationMarginBytes",
+                       "storageBytes", "bootstrapMs", "largeDataImsLimit")
+LOCAL_PLATFORMS = ("host", "minindn")
+MAX_FROZEN_TOKENS = 16 * 1024
+
+
+def encode_native_input_bundle(token_ids, tensor_name="input_ids"):
+    """Encode one int64 input tensor with the maintained NDITB001 framing.
+
+    The host writes only the frozen experiment input; the native runtime still
+    decodes and admits it through the one maintained TensorBundleCodec.
+    """
+    payload = struct.pack("<%dq" % len(token_ids), *token_ids)
+    name = tensor_name.encode("utf-8")
+    return (b"NDITB001" + struct.pack("<I", 1) +
+            struct.pack("<I", len(name)) + name +
+            struct.pack("<I", 3) + struct.pack("<I", 2) +
+            struct.pack("<qq", 1, len(token_ids)) +
+            struct.pack("<Q", len(payload)) + payload)
+
+
+def _local_object(value, field, required=(), optional=()):
+    if not isinstance(value, dict):
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_FIELDS_INVALID: " + field)
+    allowed = set(required) | set(optional)
+    if set(value) - allowed or set(required) - set(value):
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_FIELDS_INVALID: " + field)
+    return value
+
+
+def load_local_profile(path):
+    """Load one explicit local (non-Slurm) model configuration.
+
+    The same profile declares the committed model inputs, per-role Provider
+    placement and the frozen token/generation fixture used by the cold and
+    warm independent requests.
+    """
+    path, profile, recipe, catalog, options = load_explicit_inputs(
+        path, LOCAL_PROFILE_SCHEMA)
+    budgets = profile["budgets"]
+    for field in LOCAL_BUDGET_FIELDS:
+        if type(budgets.get(field)) is not int or budgets[field] <= 0:
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_BUDGET_INVALID: " + field)
+    split = catalog.get("splitter")
+    if not isinstance(split, dict):
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID")
+    roles = split.get("roles")
+    if (not isinstance(roles, list) or not 1 <= len(roles) <= 2 or
+            any(not isinstance(role, str) or not role for role in roles) or
+            len(set(roles)) != len(roles)):
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID")
+    model = profile["model"]
+    for field in ("name", "family"):
+        if not isinstance(model.get(field), str) or not model[field]:
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_MODEL_FIELD_INVALID: " + field)
+    if not isinstance(profile.get("canonicalGraphIdentity"), str) or re.fullmatch(
+            r"sha256:[0-9a-f]{64}", profile["canonicalGraphIdentity"]) is None:
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_GRAPH_IDENTITY_INVALID")
+    identities = _local_object(profile.get("requestIdentities"),
+                               "requestIdentities",
+                               ("taskDescriptor", "adapterComposition", "inputLayout"))
+    for field, value in identities.items():
+        if not isinstance(value, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", value) is None:
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_REQUEST_IDENTITY_INVALID: " + field)
+    if "tokenizer" not in recipe["files"]:
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_TOKENIZER_ASSET_REQUIRED")
+
+    platform = profile.get("platform", {"kind": "host"})
+    if isinstance(platform, str):
+        platform = {"kind": platform}
+    platform = _local_object(platform, "platform", ("kind",), ("topology", "default_node"))
+    kind = platform["kind"]
+    if kind not in LOCAL_PLATFORMS:
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLATFORM_INVALID")
+    topology_source = None
+    topology_hosts = None
+    if kind == "minindn":
+        if "topology" not in platform:
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_TOPOLOGY_REQUIRED")
+        try:
+            topology_source = verify_file(path.parent, platform["topology"])
+        except (ValueError, OSError) as error:
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_TOPOLOGY_INVALID: " + str(error)) from error
+        config = configparser.ConfigParser(delimiters=" ", allow_no_value=True)
+        config.optionxform = str
+        try:
+            config.read(topology_source)
+            topology_hosts = [row.split(":", 1)[0].strip()
+                              for row in config.options("nodes")]
+        except (configparser.Error, KeyError, UnicodeError) as error:
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_TOPOLOGY_INVALID: " + str(error)) from error
+        if not topology_hosts or len(set(topology_hosts)) != len(topology_hosts):
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_TOPOLOGY_INVALID")
+
+    provider_rows = profile.get("providers")
+    if not isinstance(provider_rows, list) or not 1 <= len(provider_rows) <= 2:
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDERS_INVALID")
+    provider_nodes, provider_devices, claimed = [], {}, {}
+    for index, row in enumerate(provider_rows):
+        row = _local_object(row, "providers", ("roles",), ("node", "gpu_devices"))
+        row_roles = row["roles"]
+        if (not isinstance(row_roles, list) or not row_roles or
+                any(not isinstance(role, str) or not role for role in row_roles)):
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDERS_INVALID")
+        node = row.get("node", "local" if kind == "host" else None)
+        if not isinstance(node, str) or not node:
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDERS_INVALID: node")
+        devices = row.get("gpu_devices", [])
+        if (not isinstance(devices, list) or
+                any(not isinstance(device, str) or not device for device in devices) or
+                len(set(devices)) != len(devices)):
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_DEVICES_INVALID")
+        for device in devices:
+            if device.startswith("allocated:"):
+                raise ValueError(
+                    "DEPLOYMENT_LOCAL_PROFILE_DEVICES_INVALID: allocation-relative device "
+                    "requires Slurm placement")
+            if device in claimed:
+                raise ValueError(
+                    "DEPLOYMENT_LOCAL_PROFILE_DEVICE_REUSED: " + device)
+            claimed[device] = index
+        provider_nodes.append(node)
+        provider_devices["provider-" + str(index)] = devices
+    covered = [role for row in provider_rows for role in row["roles"]]
+    if sorted(covered) != sorted(roles) or len(set(covered)) != len(covered):
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_ROLE_MAP_INVALID")
+    if kind == "host" and len(set(provider_nodes)) != 1:
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLATFORM_INVALID: host requires one node")
+
+    declared = profile.get("nodes")
+    node_rows = {}
+    if declared is not None:
+        if not isinstance(declared, list) or not declared:
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_NODES_INVALID")
+        for row in declared:
+            row = _local_object(row, "nodes", ("id",), ("host", "cpus", "gpu_devices"))
+            node_id = row["id"]
+            if not isinstance(node_id, str) or not node_id or node_id in node_rows:
+                raise ValueError("DEPLOYMENT_LOCAL_PROFILE_NODES_INVALID")
+            cpus = row.get("cpus", 6)
+            devices = row.get("gpu_devices", [])
+            if type(cpus) is not int or cpus <= 0 or not isinstance(devices, list) or (
+                    any(not isinstance(device, str) or not device for device in devices) or
+                    len(set(devices)) != len(devices)):
+                raise ValueError("DEPLOYMENT_LOCAL_PROFILE_NODES_INVALID")
+            node_rows[node_id] = dict(id=node_id, host=row.get("host", node_id),
+                                      cpus=cpus, gpu_devices=devices)
+        missing = set(provider_nodes) - set(node_rows)
+        if missing:
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_NODES_INVALID: undeclared provider node")
+    else:
+        for node in dict.fromkeys(provider_nodes):
+            node_rows[node] = dict(id=node, host=node, cpus=6,
+                                   gpu_devices=[device for device, owner in claimed.items()
+                                                if provider_nodes[owner] == node])
+    for node_id, row in node_rows.items():
+        if kind == "host":
+            if len(node_rows) != 1 or node_id != "local" or row["host"] != "local":
+                raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLATFORM_INVALID: host node")
+        elif row["host"] not in topology_hosts:
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_TOPOLOGY_INVALID: undeclared host")
+        for device in row["gpu_devices"]:
+            if device.startswith("allocated:"):
+                raise ValueError(
+                    "DEPLOYMENT_LOCAL_PROFILE_DEVICES_INVALID: allocation-relative device "
+                    "requires Slurm placement")
+        for device in (device for device in claimed if provider_nodes[claimed[device]] == node_id):
+            if device not in row["gpu_devices"]:
+                raise ValueError("DEPLOYMENT_LOCAL_PROFILE_DEVICES_INVALID: undeclared device")
+    default_node = platform.get("default_node", provider_nodes[0])
+    if default_node not in node_rows:
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLATFORM_INVALID: default node")
+    planner_kind = profile.get("plannerKind", "onnx-dag")
+    if not isinstance(planner_kind, str) or not planner_kind:
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLANNER_INVALID")
+
+    fixture = _local_object(profile.get("fixture"), "fixture", ("turns",),
+                            ("tensor_name", "expected_committed_prefix"))
+    raw_turns = fixture["turns"]
+    if not isinstance(raw_turns, list) or len(raw_turns) != 2:
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_REQUIRES_TWO_FROZEN_TURNS")
+    tensor_name = fixture.get("tensor_name", "input_ids")
+    if (not isinstance(tensor_name, str) or not tensor_name or len(tensor_name) > 1024 or
+            not tensor_name.isascii()):
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_TENSOR_NAME_INVALID")
+    native_tokenizer_digest = "sha256:" + recipe["files"]["tokenizer"]["sha256"]
+    turns, generation_ids = [], []
+    for raw in raw_turns:
+        raw = _local_object(raw, "fixture.turns", ("input_tokens",), ("generation",))
+        tokens = raw["input_tokens"]
+        if (not isinstance(tokens, list) or not tokens or len(tokens) > MAX_FROZEN_TOKENS or
+                any(type(token) is not int or token < 0 or token >= 2 ** 63 for token in tokens)):
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_TOKENS_INVALID")
+        generation = dict(options)
+        raw_generation = raw.get("generation", {})
+        if not isinstance(raw_generation, dict):
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_GENERATION_INVALID")
+        generation.update(raw_generation)
+        if generation.get("useCache") is not True:
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_GENERATION_INVALID: useCache")
+        if generation.get("outputMode") != "TOKEN_STREAMING":
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_GENERATION_INVALID: outputMode")
+        max_new = generation.get("maxNewTokens")
+        if type(max_new) is not int or max_new <= 0:
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_GENERATION_INVALID: maxNewTokens")
+        camel = generation.get("generationId")
+        snake = generation.get("generation_id")
+        generation.pop("generation_id", None)
+        if camel is not None and snake is not None and camel != snake:
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_GENERATION_INVALID: generationId")
+        generation_id = camel if camel is not None else snake
+        if generation_id is not None:
+            if (not isinstance(generation_id, str) or
+                    re.fullmatch(r"[0-9a-f]{32}", generation_id) is None):
+                raise ValueError("DEPLOYMENT_LOCAL_PROFILE_GENERATION_INVALID: generationId")
+            generation["generationId"] = generation_id
+        declared_digest = generation.get("tokenizerDigest")
+        if declared_digest is not None and declared_digest != native_tokenizer_digest:
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_TOKENIZER_DIGEST_MISMATCH")
+        generation["tokenizerDigest"] = native_tokenizer_digest
+        turns.append(dict(input_tokens=tokens, generation=generation,
+                          generation_id=generation_id, max_new_tokens=max_new))
+        generation_ids.append(generation_id)
+    if any(value is not None for value in generation_ids) and not all(
+            value is not None for value in generation_ids):
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_GENERATION_INVALID: generationId")
+    declared_ids = [value for value in generation_ids if value is not None]
+    if len(set(declared_ids)) != len(declared_ids):
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_GENERATION_IDS_NOT_DISTINCT")
+    expected = fixture.get("expected_committed_prefix")
+    if expected is not None and (
+            not isinstance(expected, list) or len(expected) != 2 or
+            any(type(value) is not int or value <= 0 for value in expected)):
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_EXPECTED_PREFIX_INVALID")
+    projection = dict(
+        platform=kind, topology_source=topology_source,
+        node_order=list(node_rows),
+        nodes=[node_rows[node_id] for node_id in node_rows],
+        provider_nodes=provider_nodes,
+        stage_providers=[next(index for index, row in enumerate(provider_rows)
+                              if role in row["roles"]) for role in roles],
+        provider_devices=provider_devices,
+        default_node=default_node, plannerKind=planner_kind,
+        turns=turns, expected_committed_prefix=expected)
+    return profile, recipe, catalog, options, roles, projection
 
 
 def apply_pipeline_layout(catalog, layout, graph_row, weight_row, generation_options):
@@ -442,7 +700,7 @@ def apply_slurm_placement(config, placement):
 
 def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, namespace,
             install_receipt, ndnsec, openssl, env, resources, interpreter, facilities, placement=None,
-            explicit_inputs=None, image_tools=False):
+            explicit_inputs=None, image_tools=False, local_projection=None):
     inputs = root / "inputs"
     inputs.mkdir(mode=0o700)
     credentials = root / "credentials"
@@ -472,10 +730,17 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
     wired = explicit_inputs is None and profile["id"] in WIRED_VARIANTS
     tensor_parallel = layout is None and (not wired or profile["id"] == WIRED_TP)
     if explicit_inputs is not None:
-        tensor_parallel = splitter["tensor_degrees"] == [2]
+        tensor_parallel = splitter.get("tensor_degrees") == [2]
         roles = explicit_roles
-        provider_nodes = ["control", "worker"]
-        stage_providers = [profile["providerRoles"].index(role) for role in roles]
+        if local_projection is not None:
+            # One explicit local Profile owns per-role Provider placement; the
+            # role order comes from the committed catalog, not a Qwen layout.
+            tensor_parallel = False
+            provider_nodes = local_projection["provider_nodes"]
+            stage_providers = local_projection["stage_providers"]
+        else:
+            provider_nodes = ["control", "worker"]
+            stage_providers = [profile["providerRoles"].index(role) for role in roles]
     elif wired:
         actor_nodes = profile["actorNodes"]
         node_names = profile["nodes"]
@@ -511,7 +776,11 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
     if placement is None:
         names.insert(3, "repo")
     identities = {name: namespace + "/" + name for name in names}
-    if not wired:
+    if local_projection is not None:
+        actor_nodes = dict.fromkeys(identities, local_projection["default_node"])
+        actor_nodes.update(zip(provider_roles, provider_nodes))
+        node_names = dict.fromkeys(local_projection["node_order"])
+    elif not wired:
         actor_nodes = dict.fromkeys(identities, "control")
         actor_nodes.update(zip(provider_roles, provider_nodes))
         node_names = dict.fromkeys(["control", *provider_nodes])
@@ -549,7 +818,8 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
     content_key = homes["authority"] / "content-key.bin"
     content_key.write_bytes(secrets.token_bytes(32))
     journal_key = homes["requester"] / "conversation.key"
-    journal_key.write_bytes(secrets.token_bytes(32))
+    if local_projection is None:
+        journal_key.write_bytes(secrets.token_bytes(32))
     content_key_id = "content-" + secrets.token_hex(16)
     recipients, offers, parameters = {}, {}, {}
     for actor, actor_roles in provider_roles.items():
@@ -574,8 +844,25 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
                 "authorityId": identities["authority"], "keyId": content_key_id}})
         key_map = homes[actor] / "recipient-map.json"
         write_json(key_map, {identities[actor]: str(recipient[0])})
-        parameters[actor] = {
-            "grant-authority-public-key": str(hint), "recipient-key-map": str(key_map),
+        if local_projection is not None:
+            # The local projection binds each Provider to its own node device;
+            # the Ops device-mutual-exclusion check still owns admission.
+            parameters[actor] = {
+                "grant-authority-public-key": str(hint), "recipient-key-map": str(key_map),
+                "selection-offer-key-file": str(offer[0]),
+                "offer-backend": ("onnxruntime-cuda"
+                                  if local_projection["provider_devices"][actor]
+                                  else "onnxruntime-cpu"),
+                "offer-can-provision": True, "allow-selection-generation-options": True,
+                "permission-wait-ms": profile["budgets"]["permissionWaitMs"],
+                "assembly-timeout-ms": profile["budgets"]["requestTimeoutMs"],
+                "repo-fetch-timeout-ms": profile["budgets"]["requestTimeoutMs"],
+                "conversation-retention-ms": profile["budgets"]["conversationRetentionMs"],
+                "statistics-file": str(root / "statistics" / (actor + ".jsonl")),
+                "roles": ",".join(actor_roles)}
+        else:
+            parameters[actor] = {
+                "grant-authority-public-key": str(hint), "recipient-key-map": str(key_map),
             "selection-offer-key-file": str(offer[0]), "offer-backend": profile["backend"],
             "offer-can-provision": True, "allow-selection-generation-options": True,
             "permission-wait-ms": profile["budgets"]["permissionWaitMs"],
@@ -591,7 +878,15 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
     trust = inputs / "trust-schema.conf"
     trust.write_text(render_anchored_probe_validation_schema(
         namespace, certificates.values(), sync_prefix=network["group"]))
-    if placement is None:
+    if local_projection is not None:
+        if local_projection["platform"] == "minindn":
+            topology = inputs / "topology.conf"
+            shutil.copyfile(local_projection["topology_source"], topology)
+            platform = dict(kind="minindn", topology=str(topology),
+                            topology_sha256="sha256:" + file_digest(topology))
+        else:
+            platform = dict(kind="host")
+    elif placement is None:
         topology = inputs / "topology.conf"
         shutil.copyfile(contained_file(resources, topology_resource), topology)
         platform = dict(kind="minindn", topology=str(topology),
@@ -606,7 +901,9 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
                    modelRepository=model["repository"], modelRevision=model["revision"],
                    dtype=model["precision"], quantization=model["quantization"],
                    runtimeBackend="onnxruntime",
-                   plannerKind="native-qwen-tensor-parallel" if tensor_parallel else "native-qwen-layer",
+                   plannerKind=local_projection["plannerKind"] if local_projection is not None
+                       else "native-qwen-tensor-parallel" if tensor_parallel
+                       else "native-qwen-layer",
                    roles=roles, dependencies=[])
     plan_path, service_manifest = inputs / "plan.json", inputs / "service-manifest.json"
     write_json(plan_path, {"version": 2, "services": [dict(service, service=network["service"],
@@ -625,34 +922,52 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         "package_manifest_digest": package_digest,
         "max_publication_bytes": catalog["recipe"]["max_source_bytes"] +
             catalog["recipe"]["max_assembled_bytes"] + profile["budgets"]["publicationMarginBytes"]}
-    rendering = profile["rendering"]
     # Slurm stores the frozen deployment under evidence; that tree must stay read-only.
     output_root = root / ("outputs" if placement is not None else "evidence")
     turns, frozen = [], []
-    for index, text in enumerate(profile["turns"]):
-        rendered = (rendering["priorTurnSuffix"] if index else "") + rendering["userPrefix"] + text + rendering["assistantSuffix"]
-        text_path = inputs / ("turn-" + str(index) + "-prompt.txt")
-        text_path.write_text(rendered)
-        encoded = json.loads(run(native_command([
-            native_prefix / "bin/ndnsf-di-tokenize-input", "--tokenizer", assets["tokenizer"],
-            "--tokenizer-digest", "sha256:" + recipe["files"]["tokenizer"]["sha256"],
-            "--text-file", text_path, "--no-special-tokens"], operator_home,
-            (inputs, assets["tokenizer"])), env, root))
-        if (len(encoded["tokenIds"]) != rendering["inputTokens"][index] or
-                encoded["decodedText"] != rendered or encoded["addSpecialTokens"] is not False):
-            raise ValueError("DEPLOYMENT_PROMPT_TOKENIZATION_MISMATCH: turn " + str(index))
-        input_path = inputs / ("turn-" + str(index) + "-input.bin")
-        input_path.write_bytes(bytes.fromhex(encoded["tensorBundleHex"]))
-        options = generation_options.copy()
-        options.update(generationId=secrets.token_hex(16), tokenizerDigest=encoded["tokenizerDigest"],
-                       maxNewTokens=rendering["maxNewTokens"][index])
-        options_path = inputs / ("turn-" + str(index) + "-options.json")
-        write_json(options_path, options)
-        turns.append(dict(input_file=str(input_path), options_file=str(options_path),
-                          output_file=str(output_root / ("turn-" + str(index) + "-output.json")),
-                          checkpoint_output_file=str(output_root / ("turn-" + str(index) + "-checkpoint.json"))))
-        frozen.append(dict(text=text, rendered=rendered, token_ids=encoded["tokenIds"],
-                           input_sha256=file_digest(input_path), options_sha256=file_digest(options_path)))
+    if local_projection is not None:
+        # A local profile carries the frozen token sequence and generation
+        # parameters; the host never re-renders text or runs a tokenizer.
+        for index, fixture in enumerate(local_projection["turns"]):
+            input_path = inputs / ("turn-" + str(index) + "-input.bin")
+            input_path.write_bytes(encode_native_input_bundle(
+                fixture["input_tokens"], "input_ids"))
+            options = dict(fixture["generation"])
+            options["generationId"] = fixture["generation_id"] or secrets.token_hex(16)
+            options["maxNewTokens"] = fixture["max_new_tokens"]
+            options_path = inputs / ("turn-" + str(index) + "-options.json")
+            write_json(options_path, options)
+            turns.append(dict(input_file=str(input_path), options_file=str(options_path),
+                              output_file=str(output_root / ("turn-" + str(index) + "-output.json"))))
+            frozen.append(dict(token_ids=fixture["input_tokens"],
+                               input_sha256=file_digest(input_path),
+                               options_sha256=file_digest(options_path)))
+    else:
+        rendering = profile["rendering"]
+        for index, text in enumerate(profile["turns"]):
+            rendered = (rendering["priorTurnSuffix"] if index else "") + rendering["userPrefix"] + text + rendering["assistantSuffix"]
+            text_path = inputs / ("turn-" + str(index) + "-prompt.txt")
+            text_path.write_text(rendered)
+            encoded = json.loads(run(native_command([
+                native_prefix / "bin/ndnsf-di-tokenize-input", "--tokenizer", assets["tokenizer"],
+                "--tokenizer-digest", "sha256:" + recipe["files"]["tokenizer"]["sha256"],
+                "--text-file", text_path, "--no-special-tokens"], operator_home,
+                (inputs, assets["tokenizer"])), env, root))
+            if (len(encoded["tokenIds"]) != rendering["inputTokens"][index] or
+                    encoded["decodedText"] != rendered or encoded["addSpecialTokens"] is not False):
+                raise ValueError("DEPLOYMENT_PROMPT_TOKENIZATION_MISMATCH: turn " + str(index))
+            input_path = inputs / ("turn-" + str(index) + "-input.bin")
+            input_path.write_bytes(bytes.fromhex(encoded["tensorBundleHex"]))
+            options = generation_options.copy()
+            options.update(generationId=secrets.token_hex(16), tokenizerDigest=encoded["tokenizerDigest"],
+                           maxNewTokens=rendering["maxNewTokens"][index])
+            options_path = inputs / ("turn-" + str(index) + "-options.json")
+            write_json(options_path, options)
+            turns.append(dict(input_file=str(input_path), options_file=str(options_path),
+                              output_file=str(output_root / ("turn-" + str(index) + "-output.json")),
+                              checkpoint_output_file=str(output_root / ("turn-" + str(index) + "-checkpoint.json"))))
+            frozen.append(dict(text=text, rendered=rendered, token_ids=encoded["tokenIds"],
+                               input_sha256=file_digest(input_path), options_sha256=file_digest(options_path)))
     candidate_inputs = profile if layout is None else dict(profile=profile, layout=layout)
     candidate_digest = digest(json.dumps(candidate_inputs, sort_keys=True, separators=(",", ":")).encode())
     security_digest = digest((namespace + "/security-domain/v1").encode())
@@ -665,12 +980,19 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         adapter_composition_digest=profile["requestIdentities"]["adapterComposition"],
         input_layout_digest=profile["requestIdentities"]["inputLayout"], security_policy_digest=security_digest,
         tokenizer_digest="sha256:" + recipe["files"]["tokenizer"]["sha256"])
+    if local_projection is not None:
+        # One Runtime/PreparedModel, two sequential independent requests.
+        request["independent_requests"] = True
     actors = []
     for actor, identity in identities.items():
         kind = "provider" if actor in provider_roles else "artifact-authority" if actor == "authority" else actor
+        local_devices = (local_projection["provider_devices"].get(actor, [])
+                         if local_projection is not None else [])
         actors.append(dict(id=actor, kind=kind, identity=identity, node=actor_nodes[actor],
             credential_home=str(homes[actor]), external=False,
-            resources=dict(cpus=len(provider_roles.get(actor, ())) or 1, gpu_devices=[], allow_sharing=True),
+            resources=dict(cpus=len(provider_roles.get(actor, ())) or 1,
+                           gpu_devices=local_devices,
+                           allow_sharing=not (local_projection is not None and actor in provider_roles)),
             parameters=parameters.get(actor, {})))
     authority = dict(authority_private_key_file=str(authority_key[0]),
         requester_public_key_files={identities["requester"]: str(requester_key[1])},
@@ -699,21 +1021,28 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         statistics_file=str(root / "statistics/requester.jsonl"),
         offer_admission=dict(candidate_digest=candidate_digest, public_key_files={key[2]: str(key[1]) for key in offers.values()},
             policy=dict(schema="spec180-provider-offer-trust-v1", candidateId=candidate_digest[7:],
-                candidateDigest=candidate_digest, trustSchema=namespace + "/trust", entries=admission_entries)),
-        conversation=dict(schema="ndnsf-di-native-conversation-v1",
+                candidateDigest=candidate_digest, trustSchema=namespace + "/trust", entries=admission_entries)))
+    if local_projection is not None:
+        # Independent requests own no conversation journal or checkpoint.
+        pass
+    else:
+        requester["conversation"] = dict(schema="ndnsf-di-native-conversation-v1",
             owner=dict(requester_identity=identities["requester"], service_name=network["service"], security_domain_digest=security_digest),
             journal=dict(identity=profile["id"] if explicit_inputs is not None
                          else "qwen-cpu-continuous-generation", state_root=str(root / "journal"),
                 quota_bytes=profile["budgets"]["journalBytes"], keys=[dict(id="active", file=str(journal_key))]),
-            turn=dict(mode="FULL_CONTEXT", retention_duration_ms=profile["budgets"]["conversationRetentionMs"])))
+            turn=dict(mode="FULL_CONTEXT", retention_duration_ms=profile["budgets"]["conversationRetentionMs"]))
     if layout is not None or wired or explicit_inputs is not None:
         requester["fixed_placement"] = {"role_providers": {
             role: identities[actor] for actor, actor_roles in provider_roles.items() for role in actor_roles}}
     config = dict(schema="ndnsf-di-deployment-v1", deployment_id=profile["id"] + "-" + secrets.token_hex(4),
         release=dict(prefix=str(prefix), manifest=str(install_receipt)),
         platform=platform,
-        nodes=[dict(id=name, host=name, cpus=6, gpu_devices=[], nfd=dict(mode="managed",
-            socket=str(root / "sockets" / (name + ".sock")), address="127.0.0.1", port=6363)) for name in node_names],
+        nodes=[dict(id=row["id"], host=row["host"], cpus=row["cpus"], gpu_devices=row["gpu_devices"],
+            nfd=dict(mode="managed", socket=str(root / "sockets" / (row["id"] + ".sock")),
+                     address="127.0.0.1", port=6363))
+            for row in (local_projection["nodes"] if local_projection is not None else
+                        [dict(id=name, host=name, cpus=6, gpu_devices=[]) for name in node_names])],
         actors=actors, network=network,
         security=dict(trust_schema=str(trust), controller_certificate=str(certificates["controller"]), controller_policy=str(policy)),
         storage=dict(state_root=str(root / "state"), evidence_root=str(root / "evidence"), scratch_root=str(root / "scratch"),
@@ -749,8 +1078,15 @@ print(json.dumps(proof))
     trust_proof = json.loads(run([interpreter, '-I', '-B', '-c', trust_code, output,
                                  json.dumps(list(map(str, trust_command)))], env, root))
     write_json(inputs / 'trust-resource-proof.json', trust_proof)
-    write_json(root / "frozen-inputs.json", dict(tokenizer_sha256=recipe["files"]["tokenizer"]["sha256"], turns=frozen,
-        new_tokens=rendering["inputTokens"], output_budget=rendering["maxNewTokens"], expected_committed_prefix=rendering["expectedCommittedPrefix"]))
+    if local_projection is not None:
+        write_json(root / "frozen-inputs.json", dict(
+            tokenizer_sha256=recipe["files"]["tokenizer"]["sha256"], turns=frozen,
+            new_tokens=[len(turn["input_tokens"]) for turn in local_projection["turns"]],
+            output_budget=[turn["max_new_tokens"] for turn in local_projection["turns"]],
+            expected_committed_prefix=local_projection["expected_committed_prefix"]))
+    else:
+        write_json(root / "frozen-inputs.json", dict(tokenizer_sha256=recipe["files"]["tokenizer"]["sha256"], turns=frozen,
+            new_tokens=rendering["inputTokens"], output_budget=rendering["maxNewTokens"], expected_committed_prefix=rendering["expectedCommittedPrefix"]))
     write_json(root / "preparation-receipt.json", dict(schema="ndnsf-deployment-preparation-v1",
         status="CONFIGURATION_AND_NATIVE_INPUTS_CHECKED", namespace=namespace, profile=profile["id"],
         provider_signing=profile.get("providerSigning", "rsa"),
@@ -771,6 +1107,8 @@ def main(argv=None):
     profiles.add_argument("--profile", choices=(TP_PROFILE, *PIPELINE_PROFILES, *WIRED_VARIANTS))
     profiles.add_argument("--profile-file", type=Path,
                           help="committed inputs for an explicit two-provider Slurm deployment")
+    profiles.add_argument("--local-profile-file", type=Path,
+                          help="committed inputs for one explicit local (non-Slurm) model deployment")
     parser.add_argument("--provider-signing", choices=("rsa", "ecdsa"), default="rsa",
                         help="use separate ECDSA signing certificates in the wired TP profile")
     parser.add_argument("--prefix", required=True, type=Path)
@@ -792,6 +1130,8 @@ def main(argv=None):
             raise ValueError("DEPLOYMENT_IMAGE_TOOLS_REQUIRE_SLURM_PLACEMENT")
         if args.profile_file is not None and placement is None:
             raise ValueError("DEPLOYMENT_PROFILE_FILE_REQUIRES_SLURM_PLACEMENT")
+        if args.local_profile_file is not None and placement is not None:
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_FORBIDS_SLURM_PLACEMENT")
         if args.provider_signing == "ecdsa" and args.profile != WIRED_TP:
             raise ValueError("DEPLOYMENT_ECDSA_REQUIRES_WIRED_TP_PROFILE")
         if re.fullmatch(r"/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+", args.namespace) is None:
@@ -802,11 +1142,13 @@ def main(argv=None):
             raise ValueError("DEPLOYMENT_WORK_ROOT_MUST_BE_NEW_WITH_EXISTING_PARENT")
         if any(path.is_symlink() for path in (root, *root.parents)):
             raise ValueError("DEPLOYMENT_WORK_ROOT_SYMLINK_REJECTED")
-        # This profile includes a durable Conversation journal. Match its
+        # Profiles that open a durable Conversation journal must match its
         # native admission contract before generating credentials, without a
         # test-only ephemeral-root override in an experiment configuration.
-        if any(root == base or base in root.parents for base in
-               (Path('/tmp'), Path('/run'), Path('/dev/shm'))):
+        # An explicit local independent-request profile owns no journal.
+        if args.local_profile_file is None and any(
+                root == base or base in root.parents for base in
+                (Path('/tmp'), Path('/run'), Path('/dev/shm'))):
             raise ValueError("DEPLOYMENT_PERSISTENT_WORK_ROOT_REQUIRED: conversation journal")
         prefix = args.prefix.resolve(strict=True)
         resources = prefix / "share/ndnsf/Experiments"
@@ -824,8 +1166,14 @@ def main(argv=None):
         else:
             receipt = installed_inputs(prefix, extra)
         explicit_inputs = None
+        local_projection = None
         if args.profile_file is not None:
             profile, recipe, catalog, generation_options, roles = load_explicit_profile(args.profile_file)
+            layout = None
+            explicit_inputs = (catalog, generation_options, roles)
+        elif args.local_profile_file is not None:
+            (profile, recipe, catalog, generation_options, roles,
+             local_projection) = load_local_profile(args.local_profile_file)
             layout = None
             explicit_inputs = (catalog, generation_options, roles)
         else:
@@ -876,8 +1224,12 @@ def main(argv=None):
             placement["model_input"] = prepare_source_cache(
                 placement["model_input"]["cache_root"], args.asset_manifest, recipe, assets)
         interpreter = operator_interpreter(prefix)
-        facilities = (platform_facilities(interpreter, env) if placement is None
-                      else {"platform": "slurm-apptainer", "allocation_checked": False})
+        if placement is not None:
+            facilities = {"platform": "slurm-apptainer", "allocation_checked": False}
+        elif local_projection is not None and local_projection["platform"] == "host":
+            facilities = {"platform": "host", "miniNDN": False}
+        else:
+            facilities = platform_facilities(interpreter, env)
         mask = os.umask(0o077)
         previous = signal.signal(signal.SIGTERM, interrupted)
         try:
@@ -885,7 +1237,8 @@ def main(argv=None):
             owned = True
             output = prepare(profile, layout, recipe, assets, args.asset_manifest, prefix, root,
                              args.namespace, receipt, ndnsec, openssl, env, resources,
-                             interpreter, facilities, placement, explicit_inputs, args.slurm_image_tools)
+                             interpreter, facilities, placement, explicit_inputs,
+                             args.slurm_image_tools, local_projection)
         finally:
             signal.signal(signal.SIGTERM, previous)
             os.umask(mask)

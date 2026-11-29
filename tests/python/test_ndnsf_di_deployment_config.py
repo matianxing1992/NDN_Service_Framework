@@ -7172,3 +7172,97 @@ def test_security_role_lease_must_cover_issuer_lease(ops, deployment):
     security['provider_policy_max_lease_ms'] = 20000
     security['requester_policy_max_lease_ms'] = 20000
     parser.load_deployment(write_config(root, config))
+
+
+def _independent_deployment(root, config):
+    """Two independent cold/warm requests over one PreparedModel."""
+    second = copy.deepcopy(config['requester']['turns'][0])
+    second['output_file'] = 'evidence_root/warm-output.json'
+    config['requester']['turns'].append(second)
+    config['requester']['request'] = {'independent_requests': True}
+    return config
+
+
+def test_independent_requests_forward_two_sequential_requests(ops, deployment):
+    parser, _ = ops
+    root, config = deployment
+    deployment_path = write_config(root, _independent_deployment(root, config))
+    frozen = parser.load_deployment(deployment_path)
+    assert frozen['requester']['request']['independent_requests'] is True
+    assert [turn['output_file'] for turn in frozen['requester']['turns']] == [
+        str(root / 'evidence_root/output.json'), str(root / 'evidence_root/warm-output.json')]
+    assert 'conversation' not in frozen['requester']
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    requester = next(actor for actor in frozen['actors'] if actor['kind'] == 'requester')
+    directory = root / 'rendered'
+    directory.mkdir()
+    argv, _ = cluster._native_launch(frozen, requester, directory,
+        dict(boot_id='a' * 32, configuration_sha256='b' * 64))
+    native = json.loads((directory / 'requester.json').read_text())
+    assert native['request']['independent_requests'] is True
+    assert len(native['turns']) == 2
+    assert not (root / 'evidence_root/warm-output.json').exists()
+
+
+@pytest.mark.parametrize('change, message', [
+    (lambda c: c['requester']['request'].update(independent_requests=1), 'expected boolean'),
+    (lambda c: c['requester']['request'].update(independent_requests='true'), 'expected boolean'),
+    (lambda c: c['requester'].update(conversation={'journal': {}, 'owner': {}}),
+     'cannot be combined with conversation'),
+    (lambda c: c['requester'].update(kv_handoff={}), 'cannot be combined with conversation or kv_handoff'),
+    (lambda c: c['requester']['turns'][1].update(conversation_id='a' * 16),
+     'forbid conversation_id and checkpoint_output_file'),
+    (lambda c: c['requester']['turns'][0].update(checkpoint_output_file='evidence_root/checkpoint.json'),
+     'forbid conversation_id and checkpoint_output_file'),
+    (lambda c: c['requester']['turns'][1].update(output_file='evidence_root/output.json'),
+     'independent request outputs must be unique'),
+    (lambda c: c['requester']['turns'].pop(), 'requires exactly two turns'),
+    (lambda c: c['requester']['turns'].append({'input_file': 'input.bin',
+                                               'options_file': 'options.json',
+                                               'output_file': 'evidence_root/third.json'}),
+     'requires exactly two turns'),
+    (lambda c: c['requester'].update(statistics_file='evidence_root/output.json'),
+     'independent request outputs must be unique'),
+    (lambda c: c['requester']['turns'][1].update(output_file='input.bin'),
+     'output overlaps protected input'),
+])
+def test_independent_requests_reject_invalid_combinations_before_side_effects(
+        ops, deployment, change, message):
+    parser, _ = ops
+    root, config = deployment
+    _independent_deployment(root, config)
+    change(config)
+    path = write_config(root, config)
+    before = sorted(str(item.relative_to(root)) for item in root.rglob('*'))
+    with pytest.raises(parser.DeploymentConfigError, match=message):
+        parser.load_deployment(path)
+    assert sorted(str(item.relative_to(root)) for item in root.rglob('*')) == before
+
+
+def test_legacy_conversation_turns_keep_their_meaning(ops, conversation_deployment):
+    parser, _ = ops
+    root, config = conversation_deployment
+    second = copy.deepcopy(config['requester']['turns'][0])
+    second['output_file'] = 'evidence_root/next-output.json'
+    config['requester']['turns'].append(second)
+    frozen = parser.load_deployment(write_config(root, config))
+    assert 'independent_requests' not in frozen['requester']['request']
+    assert 'conversation' in frozen['requester']
+    assert len(frozen['requester']['turns']) == 2
+
+
+def test_same_node_providers_require_distinct_gpu_devices(ops, deployment):
+    parser, _ = ops
+    root, config = deployment
+    config['nodes'][0]['gpu_devices'] = ['0', '1']
+    providers = [actor for actor in config['actors'] if actor['kind'] == 'provider']
+    for index, provider in enumerate(providers):
+        provider['resources']['gpu_devices'] = [str(index)]
+        provider.setdefault('parameters', {})['offer-backend'] = 'onnxruntime-cuda'
+    frozen = parser.load_deployment(write_config(root, config))
+    assert [actor['resources']['gpu_devices'] for actor in frozen['actors']
+            if actor['kind'] == 'provider'] == [['0'], ['1']]
+    assert len(frozen['nodes']) == 1
+    providers[1]['resources']['gpu_devices'] = ['0']
+    with pytest.raises(parser.DeploymentConfigError, match='shared device'):
+        parser.load_deployment(write_config(root, config))

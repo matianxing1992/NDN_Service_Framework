@@ -231,5 +231,294 @@ class NativePreparationBoundaryTest(unittest.TestCase):
             self.assertFalse((root / 'new').exists())
 
 
+def _decode_bundle(payload):
+    """Test-only readback of the maintained NDITB001 framing."""
+    import struct
+    assert payload[:8] == b"NDITB001"
+    count, = struct.unpack_from("<I", payload, 8)
+    offset = 12
+    tensors = []
+    for _ in range(count):
+        name_length, = struct.unpack_from("<I", payload, offset)
+        offset += 4
+        name = payload[offset:offset + name_length].decode()
+        offset += name_length
+        element_type, rank = struct.unpack_from("<II", payload, offset)
+        offset += 8
+        shape = list(struct.unpack_from("<%dq" % rank, payload, offset))
+        offset += 8 * rank
+        byte_length, = struct.unpack_from("<Q", payload, offset)
+        offset += 8
+        tensors.append((name, element_type, shape, payload[offset:offset + byte_length]))
+        offset += byte_length
+    assert offset == len(payload)
+    return tensors
+
+
+class LocalProfileProjectionTest(unittest.TestCase):
+    def fixture(self, root, *, platform=None, providers=None, turns=None,
+                nodes=None, budgets=None, generation=None):
+        def commit(name, value):
+            payload = json.dumps(value).encode()
+            (root / name).write_bytes(payload)
+            return dict(path=name, bytes=len(payload),
+                        sha256=hashlib.sha256(payload).hexdigest())
+        tokenizer = commit("tokenizer.json", {"version": "1.0", "model": {"type": "BPE"}})
+        recipe = dict(recipeVersion=1, revision="frozen", files=dict(
+            canonicalGraph=dict(path="graph.onnx", bytes=1, sha256="0" * 64),
+            canonicalWeights=dict(path="weights.bin", bytes=1, sha256="0" * 64),
+            tokenizer=tokenizer))
+        catalog = dict(
+            model=dict(model_name="deepseek-v41-toy", source_revision="frozen",
+                       precision="float32"),
+            splitter=dict(kind="DEEPSEEK_V41",
+                          roles=["/deepseek/pipeline/stage/0", "/deepseek/pipeline/stage/1"]))
+        options = dict(maxNewTokens=4, outputMode="TOKEN_STREAMING", useCache=True,
+                       tokenInputName="input_ids", sampling={"mode": "Greedy"})
+        if generation is not None:
+            options.update(generation)
+        profile = dict(
+            schema="ndnsf-experiment-local-profile-v1", id="deepseek-toy-local",
+            assetRecipe=commit("asset-recipe.json", recipe),
+            catalog=commit("catalog.json", catalog),
+            generationOptions=commit("generation-options.json", options),
+            model=dict(name="deepseek-v41-toy", family="deepseek",
+                       repository="deepseek-v41-toy", revision="frozen",
+                       precision="float32", quantization="none"),
+            budgets=budgets if budgets is not None else dict(
+                maxPreparedBytes=1 << 30, conversationRetentionMs=600000,
+                requestTimeoutMs=300000, permissionWaitMs=30000, noProgressMs=30000,
+                publicationMarginBytes=1 << 20, storageBytes=1 << 30, bootstrapMs=60000,
+                largeDataImsLimit=64),
+            requestIdentities={field: "sha256:" + "a" * 64 for field in
+                               ("taskDescriptor", "adapterComposition", "inputLayout")},
+            canonicalGraphIdentity="sha256:" + "b" * 64,
+            platform=platform if platform is not None else {"kind": "host"},
+            providers=providers if providers is not None else [
+                dict(roles=["/deepseek/pipeline/stage/0"], node="local", gpu_devices=["0"]),
+                dict(roles=["/deepseek/pipeline/stage/1"], node="local", gpu_devices=["1"])],
+            fixture=dict(
+                tensor_name="input_ids",
+                turns=turns if turns is not None else [
+                    dict(input_tokens=[0, 3, 7, 11, 19, 23, 5],
+                         generation=dict(generationId="1" * 32)),
+                    dict(input_tokens=[0, 3, 7, 11, 19, 23, 5],
+                         generation=dict(generationId="2" * 32))],
+                expected_committed_prefix=[4, 4]))
+        if nodes is not None:
+            profile["nodes"] = nodes
+        target = root / "profile.json"
+        target.write_text(json.dumps(profile))
+        return target, profile
+
+    def test_local_profile_projects_per_role_devices_and_frozen_turns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            target, profile = self.fixture(
+                root, nodes=[dict(id="local", cpus=8, gpu_devices=["0", "1"])])
+            loaded, recipe, catalog, options, roles, projection = prepare.load_local_profile(target)
+            self.assertEqual(loaded["id"], "deepseek-toy-local")
+            self.assertEqual(roles, catalog["splitter"]["roles"])
+            self.assertEqual(projection["platform"], "host")
+            self.assertEqual(projection["provider_nodes"], ["local", "local"])
+            self.assertEqual(projection["stage_providers"], [0, 1])
+            self.assertEqual(projection["provider_devices"],
+                             {"provider-0": ["0"], "provider-1": ["1"]})
+            self.assertEqual(projection["nodes"],
+                             [dict(id="local", host="local", cpus=8, gpu_devices=["0", "1"])])
+            self.assertEqual(projection["default_node"], "local")
+            self.assertEqual(projection["plannerKind"], "onnx-dag")
+            self.assertEqual([len(turn["input_tokens"]) for turn in projection["turns"]], [7, 7])
+            for turn in projection["turns"]:
+                self.assertEqual(turn["generation"]["outputMode"], "TOKEN_STREAMING")
+                self.assertEqual(turn["generation"]["useCache"], True)
+                self.assertEqual(turn["max_new_tokens"], 4)
+                self.assertEqual(turn["generation"]["tokenizerDigest"],
+                                 "sha256:" + recipe["files"]["tokenizer"]["sha256"])
+            self.assertEqual([turn["generation"]["generationId"] for turn in projection["turns"]],
+                             ["1" * 32, "2" * 32])
+            self.assertEqual(projection["expected_committed_prefix"], [4, 4])
+            bundle = prepare.encode_native_input_bundle(projection["turns"][0]["input_tokens"])
+            [(name, element_type, shape, payload)] = _decode_bundle(bundle)
+            self.assertEqual((name, element_type, shape), ("input_ids", 3, [1, 7]))
+            import struct
+            self.assertEqual(list(struct.unpack("<7q", payload)), [0, 3, 7, 11, 19, 23, 5])
+
+    def test_local_profile_infers_one_node_with_distinct_devices(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            target, _ = self.fixture(root)
+            *_, projection = prepare.load_local_profile(target)
+            self.assertEqual(projection["nodes"],
+                             [dict(id="local", host="local", cpus=6, gpu_devices=["0", "1"])])
+            self.assertEqual(projection["node_order"], ["local"])
+
+    def test_local_profile_projects_a_minindn_topology(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            topology = root / "toy-topology.conf"
+            topology.write_text("[nodes]\ncontrol: _\nworker: _\n[links]\ncontrol:worker delay=0.05ms\n")
+            commitment = dict(path="toy-topology.conf", bytes=topology.stat().st_size,
+                              sha256=hashlib.sha256(topology.read_bytes()).hexdigest())
+            target, _ = self.fixture(
+                root, platform={"kind": "minindn", "topology": commitment},
+                providers=[dict(roles=["/deepseek/pipeline/stage/0"], node="control"),
+                           dict(roles=["/deepseek/pipeline/stage/1"], node="worker")],
+                nodes=[dict(id="control", host="control"), dict(id="worker", host="worker")])
+            *_, projection = prepare.load_local_profile(target)
+            self.assertEqual(projection["platform"], "minindn")
+            self.assertEqual(projection["topology_source"], topology)
+            self.assertEqual(projection["provider_nodes"], ["control", "worker"])
+            self.assertEqual(projection["node_order"], ["control", "worker"])
+
+    def test_local_profile_rejects_unsafe_or_incomplete_configuration(self):
+        def reuse_device(profile):
+            profile["providers"][1]["gpu_devices"] = ["0"]
+
+        def drop_role(profile):
+            profile["providers"][1]["roles"] = ["/deepseek/pipeline/stage/0"]
+
+        def three_turns(profile):
+            profile["fixture"]["turns"].append(dict(
+                input_tokens=[0], generation=dict(generationId="3" * 32)))
+
+        def duplicate_generation(profile):
+            profile["fixture"]["turns"][1]["generation"]["generationId"] = "1" * 32
+
+        def mixed_generation(profile):
+            profile["fixture"]["turns"][1]["generation"].pop("generationId")
+
+        def allocation_relative_device(profile):
+            profile["providers"][0]["gpu_devices"] = ["allocated:0"]
+
+        def missing_budget(profile):
+            profile["budgets"].pop("storageBytes")
+
+        def bad_generation(profile):
+            profile["fixture"]["turns"][0]["generation"]["useCache"] = False
+
+        def foreign_host(profile):
+            profile["platform"] = {"kind": "minindn", "topology": {"path": "absent.conf",
+                                                                  "bytes": 0, "sha256": "0" * 64}}
+
+        def tokenizer_drift(profile):
+            profile["fixture"]["turns"][0]["generation"]["tokenizerDigest"] = "sha256:" + "c" * 64
+
+        cases = [
+            (reuse_device, "DEVICE_REUSED"),
+            (drop_role, "ROLE_MAP_INVALID"),
+            (three_turns, "REQUIRES_TWO_FROZEN_TURNS"),
+            (duplicate_generation, "GENERATION_IDS_NOT_DISTINCT"),
+            (mixed_generation, "GENERATION_INVALID"),
+            (allocation_relative_device, "DEVICES_INVALID"),
+            (missing_budget, "BUDGET_INVALID"),
+            (bad_generation, "GENERATION_INVALID"),
+            (foreign_host, "TOPOLOGY"),
+            (tokenizer_drift, "TOKENIZER_DIGEST_MISMATCH"),
+        ]
+        for mutate, message in cases:
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                target, profile = self.fixture(root)
+                mutate(profile)
+                target.write_text(json.dumps(profile))
+                with self.assertRaisesRegex(ValueError, message):
+                    prepare.load_local_profile(target)
+
+    def test_slurm_profile_file_still_requires_its_platform_projection(self):
+        profile = dict(schema="ndnsf-experiment-local-profile-v1", id="x",
+                       assetRecipe=dict(path="a", bytes=1, sha256="0" * 64),
+                       catalog=dict(path="b", bytes=1, sha256="0" * 64),
+                       generationOptions=dict(path="c", bytes=1, sha256="0" * 64),
+                       model=dict(repository="r", revision="v", precision="p",
+                                  quantization="none"),
+                       budgets=dict(maxPreparedBytes=1, conversationRetentionMs=2,
+                                    requestTimeoutMs=1),
+                       providerRoles=[], turns=[], rendering=dict())
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "profile.json"
+            target.write_text(json.dumps(profile))
+            with self.assertRaisesRegex(ValueError, "PROFILE_FILE_INVALID"):
+                prepare.load_explicit_profile(target)
+
+
+class LocalProfilePlanEntryTest(unittest.TestCase):
+    def build(self, root):
+        def commit(name, payload):
+            (root / name).write_bytes(payload)
+            return dict(path=name, bytes=len(payload),
+                        sha256=hashlib.sha256(payload).hexdigest())
+
+        assets = dict(canonicalGraph=commit("graph.onnx", b"graph"),
+                      canonicalWeights=commit("weights.bin", b"weights"),
+                      tokenizer=commit("tokenizer.json", b'{"version":"1.0"}'))
+        recipe = dict(assetId="deepseek-v41-toy", recipeVersion=1,
+                      repository="deepseek-v41-toy", revision="frozen",
+                      license="test-only", toolVersions=dict(onnx="test"),
+                      transforms=[], modelContract=dict(), files=assets)
+        manifest = dict(schema="ndnsf-model-assets-v1", state="SEALED",
+                        assetId=recipe["assetId"], recipeVersion=recipe["recipeVersion"],
+                        recipeDigest=hashlib.sha256(json.dumps(
+                            recipe, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+                        repository=recipe["repository"], revision=recipe["revision"],
+                        license=recipe["license"], toolVersions=recipe["toolVersions"],
+                        transforms=recipe["transforms"], modelContract=recipe["modelContract"],
+                        files=recipe["files"])
+        catalog = dict(model=dict(model_name="deepseek-v41-toy", source_revision="frozen",
+                                  precision="float32"),
+                       splitter=dict(kind="DEEPSEEK_V41",
+                                     roles=["/deepseek/pipeline/stage/0",
+                                            "/deepseek/pipeline/stage/1"]))
+        options = dict(maxNewTokens=4, outputMode="TOKEN_STREAMING", useCache=True,
+                       sampling={"mode": "Greedy"})
+        profile = dict(
+            schema="ndnsf-experiment-local-profile-v1", id="deepseek-toy-plan",
+            assetRecipe=commit("asset-recipe.json", json.dumps(recipe).encode()),
+            catalog=commit("catalog.json", json.dumps(catalog).encode()),
+            generationOptions=commit("generation-options.json", json.dumps(options).encode()),
+            model=dict(name="deepseek-v41-toy", family="deepseek",
+                       repository="deepseek-v41-toy", revision="frozen",
+                       precision="float32", quantization="none"),
+            budgets=dict(maxPreparedBytes=1 << 30, conversationRetentionMs=600000,
+                         requestTimeoutMs=300000, permissionWaitMs=30000, noProgressMs=30000,
+                         publicationMarginBytes=1 << 20, storageBytes=1 << 30,
+                         bootstrapMs=60000, largeDataImsLimit=64),
+            requestIdentities={field: "sha256:" + "a" * 64 for field in
+                               ("taskDescriptor", "adapterComposition", "inputLayout")},
+            canonicalGraphIdentity="sha256:" + "b" * 64,
+            platform={"kind": "host"},
+            nodes=[dict(id="local", cpus=8, gpu_devices=["0", "1"])],
+            providers=[dict(roles=["/deepseek/pipeline/stage/0"], node="local", gpu_devices=["0"]),
+                       dict(roles=["/deepseek/pipeline/stage/1"], node="local", gpu_devices=["1"])],
+            fixture=dict(turns=[
+                dict(input_tokens=[0, 3, 7], generation=dict(generationId="1" * 32)),
+                dict(input_tokens=[0, 3, 7], generation=dict(generationId="2" * 32))],
+                expected_committed_prefix=[4, 4]))
+        target = root / "profile.json"
+        target.write_text(json.dumps(profile))
+        manifest_path = root / "asset-manifest.json"
+        manifest_path.write_text(json.dumps(manifest))
+        return target, manifest_path
+
+    def test_local_profile_plan_validates_inputs_without_writing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            target, manifest = self.build(root)
+            prefix, _, _ = NativePreparationBoundaryTest.fixture_prefix(
+                NativePreparationBoundaryTest(), root / "delivery")
+            work = root / "work"
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+                result = prepare.main([
+                    "--local-profile-file", str(target), "--prefix", str(prefix),
+                    "--asset-manifest", str(manifest), "--work-root", str(work),
+                    "--namespace", "/portable/local-toy", "--plan"])
+            self.assertEqual(result, 0, output.getvalue())
+            plan = json.loads(output.getvalue())
+            self.assertEqual(plan["profile"], "deepseek-toy-plan")
+            self.assertFalse(plan["actors_launched"])
+            self.assertFalse(work.exists())
+
+
 if __name__ == '__main__':
     unittest.main()

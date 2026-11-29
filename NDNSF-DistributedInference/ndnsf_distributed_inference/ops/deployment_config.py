@@ -226,7 +226,8 @@ def preparation_deployment(config):
         for key in ('turns', 'grant', 'offer_admission', 'conversation', 'kv_handoff',
                     'test_stream_barrier', 'test_handoff_barrier'):
             requester.pop(key, None)
-        for key in ('options_file', 'placement_strategy', 'placement_score_mode'):
+        for key in ('options_file', 'placement_strategy', 'placement_score_mode',
+                    'independent_requests'):
             request.pop(key, None)
     return result
 
@@ -1204,6 +1205,27 @@ def _translate_requester(requester, network, security, controller, requester_ide
         _object(turn, "requester.turns", required={"input_file", "options_file", "output_file"})
         paths(turn, ("input_file", "options_file"), "requester.turns")
         paths(turn, ("output_file", "checkpoint_output_file"), "requester.turns", exists=False)
+    # Two independent requests reuse one PreparedModel but own separate
+    # generation state.  Only the shape of the field is enforced here; the
+    # native requester owns sequencing, cancellation and request identity.
+    independent = _boolean(request.get("independent_requests", False),
+                           "requester.request.independent_requests")
+    if independent:
+        if requester.keys() & {"conversation", "kv_handoff"}:
+            _fail("requester.request.independent_requests",
+                  "cannot be combined with conversation or kv_handoff")
+        turns = requester.get("turns", [])
+        if len(turns) != 2:
+            _fail("requester.request.independent_requests", "requires exactly two turns")
+        for turn in turns:
+            if turn.keys() & {"conversation_id", "checkpoint_output_file"}:
+                _fail("requester.turns",
+                      "independent requests forbid conversation_id and checkpoint_output_file")
+        outputs = [turn["output_file"] for turn in turns]
+        if "statistics_file" in requester:
+            outputs.insert(0, requester["statistics_file"])
+        if len(set(outputs)) != len(outputs):
+            _fail("requester.turns", "independent request outputs must be unique")
     if "conversation" in requester:
         conversation = _object(requester["conversation"], "requester.conversation",
                                required={"journal", "owner"})

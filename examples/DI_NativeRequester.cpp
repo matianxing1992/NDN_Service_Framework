@@ -459,10 +459,63 @@ struct TurnSpec
   std::optional<std::string> conversationId;
 };
 
+std::filesystem::path
+canonicalTurnPath(const std::filesystem::path& path, const char* failure)
+{
+  std::error_code error;
+  auto canonical = std::filesystem::weakly_canonical(
+    std::filesystem::absolute(path), error);
+  if (error)
+    throw std::invalid_argument(std::string(failure) + " path cannot be resolved");
+  return canonical;
+}
+
+bool
+refersToSameTurnFile(const std::filesystem::path& first,
+                     const std::filesystem::path& second, const char* failure)
+{
+  if (canonicalTurnPath(first, failure) == canonicalTurnPath(second, failure))
+    return true;
+  std::error_code error;
+  const bool firstExists = std::filesystem::exists(first, error);
+  if (error)
+    throw std::invalid_argument(std::string(failure) + " path cannot be inspected");
+  const bool secondExists = std::filesystem::exists(second, error);
+  if (error)
+    throw std::invalid_argument(std::string(failure) + " path cannot be inspected");
+  if (!firstExists || !secondExists)
+    return false;
+  const bool equivalent = std::filesystem::equivalent(first, second, error);
+  if (error)
+    throw std::invalid_argument(std::string(failure) + " path cannot be compared");
+  return equivalent;
+}
+
+std::string
+declaredGenerationId(const std::filesystem::path& optionsFile)
+{
+  const auto bytes = readBytes(optionsFile, 4 * 1024 * 1024);
+  ptree options;
+  try {
+    std::stringstream stream(std::string(bytes.begin(), bytes.end()));
+    boost::property_tree::read_json(stream, options);
+  }
+  catch (const std::exception&) {
+    throw std::invalid_argument("independent request options are unreadable");
+  }
+  const auto camel = options.get_optional<std::string>("generationId");
+  const auto snake = options.get_optional<std::string>("generation_id");
+  if (camel && snake && *camel != *snake)
+    throw std::invalid_argument(
+      "turn options declare conflicting generation identities");
+  return camel ? *camel : snake ? *snake : std::string{};
+}
+
 std::vector<TurnSpec>
 readTurnSpecs(const ptree& config, const std::filesystem::path& base,
              const std::optional<std::filesystem::path>& legacyInput,
-             const std::optional<std::filesystem::path>& legacyOutput)
+             const std::optional<std::filesystem::path>& legacyOutput,
+             bool independentRequests)
 {
   const auto turns = config.get_child_optional("turns");
   if (!turns) {
@@ -511,39 +564,62 @@ readTurnSpecs(const ptree& config, const std::filesystem::path& base,
     if (turn.conversationId.has_value() != grouped)
       throw std::invalid_argument("turn conversation_id must be present on every turn or none");
   }
-  if (grouped) {
+  if (independentRequests) {
+    // The cold and warm requests reuse one PreparedModel but never share
+    // generation state: every turn owns its input, options, and output files.
+    if (grouped)
+      throw std::invalid_argument(
+        "independent_requests requires turns without conversation_id");
+    if (result.size() != 2)
+      throw std::invalid_argument("independent_requests requires exactly two turns");
+    std::vector<std::filesystem::path> readOnlyPaths;
+    std::vector<std::filesystem::path> outputPaths;
+    for (const auto& turn : result) {
+      if (turn.checkpoint)
+        throw std::invalid_argument(
+          "independent_requests forbids turn checkpoint_output_file");
+      readOnlyPaths.push_back(turn.input);
+      readOnlyPaths.push_back(turn.options);
+    }
+    if (const auto statisticsFile = config.get_optional<std::string>("statistics_file")) {
+      if (statisticsFile->empty())
+        throw std::invalid_argument("statistics_file must not be empty");
+      const auto path = relativeTo(base, *statisticsFile);
+      for (const auto& source : readOnlyPaths) {
+        if (refersToSameTurnFile(path, source, "independent request"))
+          throw std::invalid_argument(
+            "statistics_file cannot overwrite independent request input or options");
+      }
+      outputPaths.push_back(path);
+    }
+    for (const auto& turn : result) {
+      if (refersToSameTurnFile(turn.output, turn.input, "independent request") ||
+          refersToSameTurnFile(turn.output, turn.options, "independent request"))
+        throw std::invalid_argument(
+          "independent request output cannot overwrite its input or options");
+      for (const auto& previous : outputPaths) {
+        if (refersToSameTurnFile(turn.output, previous, "independent request"))
+          throw std::invalid_argument("independent request output paths must be unique");
+      }
+      outputPaths.push_back(turn.output);
+    }
+    // The two independent requests must not share a generation identity; a
+    // missing identity is allocated per request by the native owner.
+    std::set<std::string> generationIds;
+    for (const auto& turn : result) {
+      const auto generationId = declaredGenerationId(turn.options);
+      if (!generationId.empty() && !generationIds.insert(generationId).second)
+        throw std::invalid_argument(
+          "independent requests require distinct generation identities");
+    }
+  }
+  else if (grouped) {
     if (result.size() > 10 || result.size() % 2 != 0)
       throw std::invalid_argument(
         "independent conversation groups require two turns each and at most five groups");
     std::set<std::string> conversationIds;
     std::vector<std::filesystem::path> readOnlyPaths;
     std::vector<std::filesystem::path> outputPaths;
-    const auto canonicalPath = [] (const std::filesystem::path& path) {
-      std::error_code error;
-      auto canonical = std::filesystem::weakly_canonical(
-        std::filesystem::absolute(path), error);
-      if (error)
-        throw std::invalid_argument("independent conversation path cannot be resolved");
-      return canonical;
-    };
-    const auto refersToSameFile = [&] (const std::filesystem::path& first,
-                                       const std::filesystem::path& second) {
-      if (canonicalPath(first) == canonicalPath(second))
-        return true;
-      std::error_code error;
-      const bool firstExists = std::filesystem::exists(first, error);
-      if (error)
-        throw std::invalid_argument("independent conversation path cannot be inspected");
-      const bool secondExists = std::filesystem::exists(second, error);
-      if (error)
-        throw std::invalid_argument("independent conversation path cannot be inspected");
-      if (!firstExists || !secondExists)
-        return false;
-      const bool equivalent = std::filesystem::equivalent(first, second, error);
-      if (error)
-        throw std::invalid_argument("independent conversation path cannot be compared");
-      return equivalent;
-    };
     for (std::size_t index = 0; index < result.size(); index += 2) {
       const auto& first = result[index];
       const auto& second = result[index + 1];
@@ -565,7 +641,7 @@ readTurnSpecs(const ptree& config, const std::filesystem::path& base,
         throw std::invalid_argument("statistics_file must not be empty");
       const auto path = relativeTo(base, *statisticsFile);
       for (const auto& source : readOnlyPaths) {
-        if (refersToSameFile(path, source))
+        if (refersToSameTurnFile(path, source, "independent conversation"))
           throw std::invalid_argument(
             "statistics_file cannot overwrite turn input or options");
       }
@@ -574,12 +650,12 @@ readTurnSpecs(const ptree& config, const std::filesystem::path& base,
     for (const auto& turn : result) {
       for (const auto& destination : {turn.output, *turn.checkpoint}) {
         for (const auto& source : readOnlyPaths) {
-          if (refersToSameFile(destination, source))
+          if (refersToSameTurnFile(destination, source, "independent conversation"))
             throw std::invalid_argument(
               "independent conversation output cannot overwrite input, options, or statistics");
         }
         for (const auto& previous : outputPaths) {
-          if (refersToSameFile(destination, previous))
+          if (refersToSameTurnFile(destination, previous, "independent conversation"))
             throw std::invalid_argument(
               "independent conversation output and checkpoint paths must be unique");
         }
@@ -1052,7 +1128,8 @@ run(int argc, char** argv, bool& drainFailed)
                  "       DI_NativeRequester --config FILE --import-legacy-journal PREFIX\n"
                  "Config schema: ndnsf-di-native-requester-v1\n"
                  "Optional statistics_file writes one JSONL timing row per turn.\n"
-                 "A config with a turns array runs every turn in one native Conversation.\n"
+                 "A config with a turns array runs every turn in one native Conversation, or\n"
+                 "exactly two independent requests when request.independent_requests is true.\n"
                  "The request uses Runtime -> native model preparation -> User::request.\n";
     return 0;
   }
@@ -1175,15 +1252,33 @@ run(int argc, char** argv, bool& drainFailed)
                    config.get_child_optional("conversation") ||
                    !config.get_child_optional("fixed_placement")))
     throw std::invalid_argument("Wan generation requires fixed placement and its own clip options");
+  // An independent-request round runs the same PreparedModel twice with no
+  // conversation checkpoint between the requests.  The flag is an inference
+  // option: a prepare-only invocation carries no turns and ignores it.
+  const bool independentRequests = !prepareOnly && !wanConfig &&
+    request.get<bool>("independent_requests", false);
   const auto turns = prepareOnly || wanConfig ? std::vector<TurnSpec>{} : readTurnSpecs(
     config, base,
     legacyArgs ? std::optional<std::filesystem::path>(
       std::filesystem::absolute(argv[4]).lexically_normal()) : std::nullopt,
     legacyArgs ? std::optional<std::filesystem::path>(
-      std::filesystem::absolute(argv[6]).lexically_normal()) : std::nullopt);
+      std::filesystem::absolute(argv[6]).lexically_normal()) : std::nullopt,
+    independentRequests);
   const bool groupedTurns = !turns.empty() && turns.front().conversationId.has_value();
-  if (turns.size() > 1 && !config.get_child_optional("conversation"))
+  if (independentRequests) {
+    if (config.get_child_optional("conversation"))
+      throw std::invalid_argument(
+        "request.independent_requests cannot be combined with conversation");
+    if (config.get_child_optional("kv_handoff"))
+      throw std::invalid_argument(
+        "request.independent_requests cannot be combined with kv_handoff");
+    if (turns.size() != 2)
+      throw std::invalid_argument(
+        "request.independent_requests requires exactly two turns");
+  }
+  else if (turns.size() > 1 && !config.get_child_optional("conversation")) {
     throw std::invalid_argument("NATIVE_TURNS_REQUIRES_CONVERSATION");
+  }
   if (groupedTurns) {
     const auto conversationConfig = config.get_child_optional("conversation");
     if (!conversationConfig)
@@ -1748,6 +1843,8 @@ run(int argc, char** argv, bool& drainFailed)
       throw std::invalid_argument("request.input_transport must be INLINE or REPO_REF");
     if (conversation && transport == "REPO_REF")
       throw std::invalid_argument("conversation input requires INLINE token ownership");
+    if (independentRequests && diagnosticOutputEnabled())
+      std::cout << "NATIVE_INDEPENDENT_REQUEST_BEGIN index=" << turnIndex << std::endl;
     RequestHandle handle = [&] {
       if (transport == "REPO_REF") {
         const auto reference = user.publishInput(prepared, payload, options.timeout);
@@ -1958,12 +2055,17 @@ run(int argc, char** argv, bool& drainFailed)
                 << " request=" << handle.id() << " plan=" << result.planDigest << '\n';
       std::cout << "NATIVE_REQUEST_SUCCEEDED request=" << handle.id()
                 << " plan=" << result.planDigest << '\n';
+      if (independentRequests)
+        std::cout << "NATIVE_INDEPENDENT_REQUEST_SUCCEEDED index=" << turnIndex
+                  << " request=" << handle.id() << " plan=" << result.planDigest << '\n';
     }
     statisticsCompleted = true;
   }
   finishProviderSwitch();
-  if (turns.size() > 1 && diagnosticOutputEnabled())
+  if (turns.size() > 1 && !independentRequests && diagnosticOutputEnabled())
     std::cout << "NATIVE_CONVERSATION_TURNS_SUCCEEDED count=" << turns.size() << '\n';
+  if (independentRequests && diagnosticOutputEnabled())
+    std::cout << "NATIVE_INDEPENDENT_REQUESTS_SUCCEEDED count=" << turns.size() << '\n';
   if (conversation) {
     conversation->close();
     conversation.reset();
