@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRunnerPreparation.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-catalog.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/OnnxRuntimeModelRunner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/yolo/NativeYoloMergeRunner.hpp"
@@ -107,6 +108,15 @@ bindNativeRunnerPreparationContext(NativeModelRunnerSpec& spec,
   }
   else if (spec.entryContract) {
     throw std::invalid_argument("whole-region runner requires its current sealed step plan");
+  }
+  if (projection.assemblyContract().adapterId == "deepseek-v41") {
+    // C5: materialize the facts-derived state successor contract as explicit
+    // runner metadata instead of letting the ONNX adapter infer state names from
+    // the legacy *_in/*_out convention.  Fixed-shape cursors and window buffers
+    // are declared by name so the dynamic-dimension heuristic is never consulted
+    // for them; no position policy is added.
+    for (const auto& [key, value] : deepseek::deepSeekV41RunnerStateMetadata(projection))
+      spec.metadata[key] = value;
   }
   spec.metadata["evidence.providerName"] = context.providerName;
   spec.metadata["evidence.providerBootId"] = context.providerBootId;

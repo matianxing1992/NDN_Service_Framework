@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-catalog.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-model.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-cancellation.hpp"
@@ -2019,6 +2020,19 @@ NativePlannedRequest planNativeRequestImpl(
       if (observedStateInputs.size() != generation.stateInputNames.size() ||
           observedStateOutputs.size() != generation.stateOutputNames.size()) {
         throw std::invalid_argument("generation state contract has an unbound role state");
+      }
+      if (candidate.model.adapterId == "deepseek-v41") {
+        // C5: the request may not reorder, rename or re-pair the prepared state.
+        // Two same-dtype/same-shape successor pairs swapped here would otherwise
+        // silently bind the wrong next-epoch tensor.
+        try {
+          deepseek::validateDeepSeekV41RequestStateContract(
+            deepseek::deepSeekV41PreparedStateContract(candidate), generation);
+        }
+        catch (const std::invalid_argument& error) {
+          throw std::invalid_argument(std::string("deepseek generation state contract: ") +
+                                      error.what());
+        }
       }
       // C6: one feedback edge per receiving unit, each bound to its own consumer
       // and its own operation index. Reusing the owner's bundle for the peer would

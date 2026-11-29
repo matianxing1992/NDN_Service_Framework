@@ -742,6 +742,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   // roles would fail role binding later, which is why it is not pushed alone.
   std::optional<NativeSplitCandidate> projectedCandidate;
   std::optional<deepseek::DeepSeekV41CatalogLayout> deepseekLayout;
+  std::optional<deepseek::DeepSeekV41Facts> deepseekFacts;
   std::map<std::string, std::string> sourceRoleByUnit;
   std::shared_ptr<qwen::NativeQwenLayerSplit> transformerStrategy;
   if (sourceDefined) {
@@ -1302,7 +1303,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       result.preparation->modelRefFor(result.model.descriptor);
     std::shared_ptr<const NativeCanonicalPreparationCatalog> preparation = result.preparation;
     auto strategy = std::make_shared<deepseek::DeepSeekV41SplitStrategy>(
-      std::move(deepseekLayout->candidate), std::move(deepseekLayout->facts),
+      std::move(deepseekLayout->candidate), deepseekLayout->facts,
       [preparation, ownedModel] (const std::vector<std::string>& nodeIds,
                                  const std::vector<std::string>& additionalOutputs,
                                  const NativeRequestControl& regionControl) {
@@ -1310,6 +1311,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       });
     result.cooperativeSplitter = strategy;
     result.splitter = strategy;
+    deepseekFacts = deepseekLayout->facts;
     result.stateMapping = std::move(deepseekLayout->stateMapping);
     deepseekLayout.reset();
   }
@@ -1499,6 +1501,22 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
           result.model, candidate, result.stateMapping, planningControl)
       : std::move(candidate);
     auto roles = result.preparation->prepareRoles(result.model, bound, planningControl);
+    if (route == CatalogRoute::DEEPSEEK_V41) {
+      // C4/C5: seal the facts-derived state contract and the V2 per-role step
+      // plan into the prepared receipt.  The plan is part of the candidate
+      // identity, so it is recomputed after the step-bound dependencies exist.
+      if (!deepseekFacts)
+        throw std::logic_error("deepseek facts were released before planning");
+      const auto& facts = *deepseekFacts;
+      deepseek::validateDeepSeekV41StateContract(facts, bound,
+                                                 result.stateMapping, roles);
+      auto sealed = deepseek::buildDeepSeekV41ExecutionPlan(
+        facts, bound, roles, bound.executionPlan.modelName.empty()
+          ? result.model.descriptor.modelName : bound.executionPlan.modelName);
+      bound.executionPlan = std::move(sealed.plan);
+      bound.candidateDigest = bound.computedDigest();
+      bound.validate(result.model.graph);
+    }
     preparedCandidates.push_back({std::move(bound), std::move(roles)});
   }
   if (projectedCandidate) {

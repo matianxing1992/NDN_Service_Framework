@@ -318,6 +318,8 @@
               "*"
             ],
             "excludeSuites": [
+              "Spec272DeepSeekToy",
+              "Spec272DeepSeekExecution",
               "Spec233AutomaticGeneration/CatalogAcceptsTheAutomaticSplitter",
               "Spec233AutomaticGeneration/RealQ06I4PrefillEightDecodeAndSecondRequestMatchRawOrt",
               "TensorParallel/PlanAndPlacement/TheEntryBoundaryNamesAreWhatTheProbeNeeds",

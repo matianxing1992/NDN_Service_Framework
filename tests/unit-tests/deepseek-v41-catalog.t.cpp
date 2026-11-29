@@ -20,12 +20,19 @@
 
 #include "tests/boost-test.hpp"
 
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-catalog.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-facts.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-split.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxRecipeAssembler.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeModelRunner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPreparation.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRunnerPreparation.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-entry-runner.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-generation-feedback.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-whole-region-entry.hpp"
 #include "tests/fixtures/spec182/native-model-fixture.hpp"
 
 #include <onnx/onnx_pb.h>
@@ -235,6 +242,10 @@ layerNodeIds(std::uint64_t index, const LayerSchedule& layer)
   }
   ids.push_back(nodeId(index, ""));
   ids.push_back(nodeId(index, "/pre_mix"));
+  // Every layer consumes the request token ids for its Engram/embedding path, so
+  // each role's source boundary exposes the same token port.  The C4 plan then
+  // declares EPOCH_INPUT per role and token feedback has two consumers.
+  ids.push_back(nodeId(index, "/token"));
   return ids;
 }
 
@@ -420,6 +431,7 @@ buildGraph(const std::vector<LayerSchedule>& schedule, bool omitPremixHandoff,
   }
   addInput(graph, "input.activation", onnx::TensorProto::FLOAT, {1, 7, 64});
   addInput(graph, "input.pre_mix", onnx::TensorProto::FLOAT, {1, 7, 4});
+  addInput(graph, "input_ids", onnx::TensorProto::INT64, {1, 7});
   addOutput(graph, "logits", onnx::TensorProto::FLOAT, {1, 7, 64});
 
   for (std::size_t index = 0; index < schedule.size(); ++index) {
@@ -435,6 +447,10 @@ buildGraph(const std::vector<LayerSchedule>& schedule, bool omitPremixHandoff,
     addIdentity(graph, nodeId(layer, ""), actInput,
                 activationOutput(layer, false, handoffCut, lastLayer));
     result.nodeMapping[nodeId(layer, "")] =
+      std::vector<std::uint64_t>{graph->node_size() - 1};
+    addIdentity(graph, nodeId(layer, "/token"), "input_ids",
+                "tokens.used." + std::to_string(layer));
+    result.nodeMapping[nodeId(layer, "/token")] =
       std::vector<std::uint64_t>{graph->node_size() - 1};
     const auto premixInput = index == 0 ? std::string("input.pre_mix")
       : (omitPremixHandoff && layer == handoffCut ? "h" : previous(layer, true));
@@ -779,6 +795,188 @@ BOOST_AUTO_TEST_CASE(LegalCatalogSealsTheTwoStageLayoutAndHandoff)
   BOOST_CHECK_EQUAL_COLLECTIONS(enumerated.front().crossPartitionTensors.begin(),
                                 enumerated.front().crossPartitionTensors.end(),
                                 expectedFrontier.begin(), expectedFrontier.end());
+}
+
+BOOST_AUTO_TEST_CASE(SealsThePerRoleV2StepPlanAndTokenFeedback)
+{
+  const auto fixture = makeCatalog(toySchedule(), {4}, 4);
+  const auto loaded = loadCatalog(fixture);
+  BOOST_REQUIRE(loaded.planningCache);
+  BOOST_REQUIRE_EQUAL(loaded.planningCache->candidates.size(), 1U);
+  const auto& prepared = loaded.planningCache->candidates.front();
+  const auto& plan = prepared.candidate.executionPlan;
+  const auto facts = DeepSeekV41Facts::fromJson(nativeCanonicalJson(fixture.facts));
+
+  // C4: one V2 step template, one whole-region CALL per role, no node cuts.
+  BOOST_CHECK_EQUAL(plan.stepPlanVersion, NATIVE_STEP_PLAN_VERSION_V2);
+  BOOST_REQUIRE_EQUAL(plan.roles.size(), 2U);
+  BOOST_REQUIRE_EQUAL(plan.steps.size(), 2U);
+  BOOST_REQUIRE_EQUAL(plan.stageLayout.size(), 2U);
+  BOOST_CHECK_EQUAL(plan.tensorDegree, 1U);
+  BOOST_CHECK_EQUAL(plan.modelFamily, "deepseek-v41");
+  plan.validateSteps();
+  for (std::size_t index = 0; index < plan.steps.size(); ++index) {
+    const auto& step = plan.steps.at(index);
+    const auto& stage = plan.stageLayout.at(index);
+    BOOST_CHECK_EQUAL(step.unitId, plan.roles.at(index));
+    BOOST_CHECK_EQUAL(step.operation, "CALL_SUBGRAPH");
+    BOOST_CHECK_EQUAL(step.artifactEntry, step.unitId + "/artifact/0");
+    BOOST_CHECK(step.onnxNodeIndices.empty());
+    BOOST_CHECK_EQUAL(stage.degree(), 1U);
+    BOOST_CHECK_EQUAL(stage.unitRoleIds.front(), step.unitId);
+    std::uint64_t slots = 0;
+    for (std::uint64_t layer = 0; layer < facts.layerCount; ++layer) {
+      const auto begin = index == 0 ? 0 : 4;
+      const auto end = index == 0 ? 4 : 8;
+      if (layer >= begin && layer < end) slots += facts.layerAt(layer).stateSlots.size();
+    }
+    BOOST_CHECK_EQUAL(step.localStateSlots.size(), slots);
+    bool token = false;
+    for (const auto& slot : step.inputSlots) {
+      if (slot.slotId == "input_ids") {
+        token = true;
+        BOOST_CHECK_EQUAL(slot.source, "EPOCH_INPUT");
+      }
+    }
+    BOOST_CHECK(token);
+  }
+  const auto& upstream = plan.steps.front();
+  const auto& downstream = plan.steps.back();
+  BOOST_CHECK_EQUAL(plan.roles.front(), ROLE0);
+  BOOST_CHECK_EQUAL(plan.roles.back(), ROLE1);
+  for (const auto& name : {"h", "pre_mix"}) {
+    const auto input = std::find_if(downstream.inputSlots.begin(),
+      downstream.inputSlots.end(), [&name] (const auto& slot) { return slot.slotId == name; });
+    BOOST_REQUIRE(input != downstream.inputSlots.end());
+    BOOST_CHECK_EQUAL(input->source, "REMOTE_STEP");
+    BOOST_CHECK_EQUAL(input->producerStepId, upstream.stepId);
+    BOOST_CHECK_EQUAL(input->producerSlotId, name);
+    const auto output = std::find_if(upstream.outputSlots.begin(),
+      upstream.outputSlots.end(), [&name] (const auto& slot) { return slot.slotId == name; });
+    BOOST_REQUIRE(output != upstream.outputSlots.end());
+    BOOST_CHECK_EQUAL(output->dtype, input->dtype);
+    BOOST_CHECK_EQUAL(output->layoutDigest, input->layoutDigest);
+  }
+  BOOST_CHECK_EQUAL(plan.dependencies.size(), 2U);
+  for (const auto& dependency : plan.dependencies) {
+    BOOST_CHECK_EQUAL(dependency.operationKind, "PIPELINE");
+    BOOST_CHECK_EQUAL(dependency.consumers.front(), ROLE1);
+    BOOST_CHECK_EQUAL(dependency.producerStepId, upstream.stepId);
+    BOOST_CHECK_EQUAL(dependency.consumerStepId, downstream.stepId);
+  }
+
+  // C4: the prepared plan also carries the facts-derived state contract that the
+  // request-time check and the runner metadata use.
+  const auto states = deepseek::buildDeepSeekV41StateContract(
+    facts, prepared.candidate, prepared.roles);
+  std::size_t totalSlots = 0;
+  for (const auto& layer : facts.layers) totalSlots += layer.stateSlots.size();
+  BOOST_CHECK_EQUAL(states.stateInputNames.size(), totalSlots);
+  BOOST_CHECK_EQUAL(states.stateOutputNames.size(), totalSlots);
+  BOOST_CHECK_EQUAL(states.successorInputByOutput.size(), totalSlots);
+  const auto parsePairs = [] (const std::string& encoded) {
+    std::map<std::string, std::string> pairs;
+    for (const auto& pair : parseNativeStateSuccessorMap(encoded))
+      pairs.emplace(pair.first, pair.second);
+    return pairs;
+  };
+  std::map<std::string, std::string> expectedInputToOutput;
+  for (std::size_t index = 0; index < states.stateInputNames.size(); ++index)
+    expectedInputToOutput.emplace(states.stateInputNames.at(index),
+                                  states.stateOutputNames.at(index));
+  BOOST_CHECK(parsePairs(states.stateSuccessorMap) == expectedInputToOutput);
+
+  // The existing generation feedback helper binds exactly one TOKEN_FEEDBACK
+  // edge per token-consuming role.
+  auto feedbackPlan = plan;
+  const auto feedbackProviders = std::map<std::string, std::string>{
+    {ROLE0, "/fixture/provider-0"}, {ROLE1, "/fixture/provider-1"}};
+  deepseek::bindDeepSeekV41GenerationFeedback(feedbackPlan, ROLE1, "input_ids",
+                                              "/fixture/request", 1, feedbackProviders);
+  std::set<std::string> feedbackConsumers;
+  std::set<std::uint64_t> feedbackIndexes;
+  for (const auto& dependency : feedbackPlan.dependencies) {
+    if (dependency.operationKind != "TOKEN_FEEDBACK") continue;
+    BOOST_CHECK_EQUAL(dependency.producers.front(), ROLE1);
+    BOOST_CHECK_EQUAL(dependency.tensors.front(), "input_ids");
+    feedbackConsumers.insert(dependency.consumers.front());
+    feedbackIndexes.insert(dependency.collectiveOperationIndex);
+  }
+  BOOST_CHECK_EQUAL(feedbackConsumers.size(), 2U);
+  BOOST_CHECK_EQUAL(feedbackIndexes.size(), 2U);
+  // The existing binder counts every transported tensor: two pipeline handoff
+  // edges plus two token-feedback edges.
+  BOOST_CHECK_EQUAL(feedbackPlan.streamingOperationStride, 4U);
+
+  // The plan is expressible as the existing selection projection and passes the
+  // whole-region entry binder for each prepared role.
+  for (const auto& roleName : plan.roles) {
+    const auto preparedRole = std::find_if(prepared.roles.begin(), prepared.roles.end(),
+      [&roleName] (const auto& role) { return role.role == roleName; });
+    BOOST_REQUIRE(preparedRole != prepared.roles.end());
+    NativeSelectionRoleV3 role = *preparedRole;
+    role.selectedRole = roleName;
+    role.backend = "onnxruntime-cpu";
+    role.backendAbi = "onnxruntime-1-cpu";
+    role.roleKind = "COMPONENT_SET";
+    NativeSelectionProjectionV3 projection;
+    projection.provider = "/fixture/catalog-provider";
+    projection.requestId = "/fixture/catalog-request";
+    projection.attempt = 1;
+    projection.planCoreDigest = digest("plan-core|" + roleName);
+    projection.planDigest = digest("plan|" + roleName);
+    projection.ackClosedDigest = digest("ack");
+    projection.offerDigest = digest("offer");
+    projection.securityPolicySnapshotDigest = digest("security");
+    projection.deadlineMs = 120000;
+    projection.selectedRole = role;
+    projection.assembly = role;
+    projection.executionRole.roleId = roleName;
+    projection.executionRole.stageId = plan.stageLayout.front().stageId;
+    projection.executionRole.layerBegin = role.layerBegin;
+    projection.executionRole.layerEnd = role.layerEnd;
+    projection.executionRole.backend = role.backend;
+    projection.executionRole.adapterId = role.adapterId;
+    projection.executionRole.adapterVersion = role.adapterVersion;
+    projection.dataflow.role = roleName;
+    projection.dataflow.requestId = projection.requestId;
+    projection.dataflow.attempt = projection.attempt;
+    projection.dataflow.planDigest = projection.planDigest;
+    projection.dataflow.dataflowDigest = digest("dataflow|" + roleName);
+    projection.dataflow.terminalResponseOwner = roleName == ROLE1;
+    projection.deviceBinding.mode = "CPU";
+    projection.deviceBinding.provider = projection.provider;
+    projection.deviceBinding.role = roleName;
+    projection.deviceBinding.offerDigest = projection.offerDigest;
+    projection.deviceBinding.sharingPolicy = "EXCLUSIVE_ROLE";
+    auto& generation = projection.generationContract;
+    generation.enabled = true;
+    generation.mode = "automatic";
+    generation.tokenInputName = "input_ids";
+    generation.stateInputNames = states.stateInputNames;
+    generation.stateOutputNames = states.stateOutputNames;
+    generation.stateSuccessorMap = states.stateSuccessorMap;
+    projection.plan = feedbackPlan;
+    NativeModelRunnerSpec spec;
+    spec.role = roleName;
+    spec.kind = "onnx";
+    spec.backend = role.backend;
+    spec.metadata["assembledModelDigest"] = digest("assembled|" + roleName);
+    if (!detail::bindNativeWholeRegionEntry(projection, spec))
+      BOOST_FAIL("prepared DeepSeek step plan did not bind as a whole-region entry");
+    BOOST_REQUIRE(spec.entryContract);
+    BOOST_CHECK_EQUAL(spec.entryContract->unitId, roleName);
+    BOOST_CHECK_EQUAL(spec.entryContract->entryId, roleName + "/artifact/0");
+    std::size_t localSlots = 0;
+    for (std::uint64_t layer = 0; layer < facts.layerCount; ++layer) {
+      const auto begin = roleName == ROLE0 ? 0 : 4;
+      const auto end = roleName == ROLE0 ? 4 : 8;
+      if (layer >= begin && layer < end) localSlots += facts.layerAt(layer).stateSlots.size();
+    }
+    BOOST_CHECK_EQUAL(spec.entryContract->stateSuccessorByInputGraphName.size(), localSlots);
+    BOOST_CHECK_EQUAL(spec.entryContract->inputNames.size(), role.expectedInputs.size());
+    BOOST_CHECK_EQUAL(spec.entryContract->outputNames.size(), role.expectedOutputs.size());
+  }
 }
 
 BOOST_AUTO_TEST_CASE(OfficialFortyLayerCatalogSealsAnotherAllowedCut)

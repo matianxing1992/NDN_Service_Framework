@@ -300,7 +300,29 @@ validateNonModelInputCaps(const DeepSeekV41Facts& facts, const NativeGraphSnapsh
   std::map<std::string, std::uint64_t> counts;
   std::map<std::string, std::uint64_t> bytes;
   std::map<std::string, bool> exact;
-  const auto charge = [&] (const std::string& role, std::optional<std::uint64_t> size) {
+  // Known bytes are a lower bound and are always accumulated, even after a
+  // symbolic dimension has been seen.  A symbolic dimension is charged at its
+  // minimum admissible extent (1) so the bound stays sound instead of being
+  // dropped: previously one symbolic tensor cleared `exact` and hid fixed state
+  // bytes that already exceeded the sealed cap.
+  const auto lowerBoundBytes = [&] (const NativeTensorContract& tensor)
+    -> std::optional<std::uint64_t> {
+    const auto width = dtypeBytes(tensor.dtype);
+    std::uint64_t elements = 1;
+    for (const auto& dimension : tensor.shape) {
+      const auto* value = std::get_if<std::int64_t>(&dimension);
+      const auto extent = (value == nullptr || *value <= 0)
+        ? std::uint64_t{1} : static_cast<std::uint64_t>(*value);
+      if (elements > std::numeric_limits<std::uint64_t>::max() / extent)
+        return std::nullopt;
+      elements *= extent;
+    }
+    if (elements > std::numeric_limits<std::uint64_t>::max() / width)
+      return std::nullopt;
+    return elements * width;
+  };
+  const auto charge = [&] (const std::string& role, std::optional<std::uint64_t> size,
+                           bool exactSize = true) {
     ++counts[role];
     auto& known = exact[role];
     if (!known)
@@ -309,6 +331,7 @@ validateNonModelInputCaps(const DeepSeekV41Facts& facts, const NativeGraphSnapsh
       known = false;
       return;
     }
+    if (!exactSize) known = false;
     auto& total = bytes[role];
     if (total > std::numeric_limits<std::uint64_t>::max() - *size)
       fail("role '" + role + "' non-model input bytes overflow");
@@ -324,12 +347,16 @@ validateNonModelInputCaps(const DeepSeekV41Facts& facts, const NativeGraphSnapsh
     const auto edge = edgeById.find(tensor);
     if (edge == edgeById.end())
       fail("frontier tensor '" + tensor + "' has no graph edge");
-    charge(partition.downstream, fixedTensorBytes(edge->second->tensor));
+    const auto fixed = fixedTensorBytes(edge->second->tensor);
+    charge(partition.downstream,
+           fixed ? fixed : lowerBoundBytes(edge->second->tensor),
+           fixed.has_value());
   }
   for (const auto& [role, count] : counts) {
     if (count > facts.nonModelInputMaxTensors)
       fail("role '" + role + "' non-model inputs overflow the model-fact tensor cap");
-    if (exact.at(role) && bytes.at(role) > facts.nonModelInputMaxBytes)
+    // The known lower bound is checked whether or not every dimension is static.
+    if (bytes.at(role) > facts.nonModelInputMaxBytes)
       fail("role '" + role + "' non-model inputs overflow the model-fact byte cap");
   }
 }

@@ -518,18 +518,30 @@ DeepSeekV41Facts::validate() const
         break;
       }
     }
-    if (!window || !count)
-      fail("layer " + std::to_string(index) +
-           " does not declare both a window slot and a count slot");
+    if (!window)
+      fail("layer " + std::to_string(index) + " declares no window state slot");
+    // A sliding-window layer owns its own position cursor, and the FULL owner
+    // of a compression group owns the group's count.  REUSE/REINDEX layers read
+    // the owner's compressed history and need not own a second count state; the
+    // generated export only declares a cursor on the first layer of each role.
+    if ((layer.attention == DeepSeekV41AttentionMode::SWA ||
+         layer.attention == DeepSeekV41AttentionMode::FULL) && !count)
+      fail("layer " + std::to_string(index) + " declares no count state slot");
     if (layer.attention == DeepSeekV41AttentionMode::SWA) {
       if (compressed)
         fail("SWA layer " + std::to_string(index) + " declares compressed-group state");
     }
-    else if (!compressed) {
-      fail("compressed layer " + std::to_string(index) + " declares no compressed-group state");
+    else if (layer.attention == DeepSeekV41AttentionMode::FULL && !compressed) {
+      // Only the FULL owner of a compression group owns compress_kv/index_k and
+      // its length state; REUSE/REINDEX layers read that owner's buffer.  The
+      // real export therefore declares compressed-group state only on owner
+      // layers, and a synthetic layout may still declare a per-layer copy.
+      fail("FULL layer " + std::to_string(index) +
+           " declares no compressed-group state");
     }
-    if (layer.engram != prefixTail)
-      fail("layer " + std::to_string(index) + " has an inconsistent Engram state declaration");
+    if (prefixTail && !layer.engram)
+      fail("layer " + std::to_string(index) +
+           " declares an Engram prefix tail without Engram facts");
   }
 
   std::vector<std::uint64_t> declaredEngram(engramLayers.begin(), engramLayers.end());

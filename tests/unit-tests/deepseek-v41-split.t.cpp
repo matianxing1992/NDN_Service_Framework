@@ -302,8 +302,10 @@ struct Fixture
   NativeModelDescriptor model;
   NativeGraphSnapshot graph;
 
+  using FrontierShape = std::vector<std::variant<std::int64_t, std::string>>;
+
   explicit Fixture(const NativeJson& json,
-                   std::vector<std::int64_t> frontierShape = {1, 1, 4, 64})
+                   FrontierShape frontierShape = {1, 1, 4, 64})
   {
     factsText = json.dump();
     facts = DeepSeekV41Facts::fromJson(factsText);
@@ -325,11 +327,9 @@ struct Fixture
       NativeTensorContract contract;
       contract.name = tensor;
       contract.dtype = "float32";
-      contract.shape = crossing ? std::vector<std::variant<std::int64_t, std::string>>(
-                                    frontierShape.begin(), frontierShape.end())
-                                : std::vector<std::variant<std::int64_t, std::string>>{
-                                    std::int64_t{1}, std::int64_t{1}, std::int64_t{4},
-                                    std::int64_t{64}};
+      contract.shape = crossing ? frontierShape
+                                : FrontierShape{std::int64_t{1}, std::int64_t{1},
+                                                std::int64_t{4}, std::int64_t{64}};
       graph.edges.push_back({tensor, graph.nodes[index].id, {graph.nodes[index + 1].id},
                              contract});
       graph.legalCutEdges.push_back(tensor);
@@ -511,7 +511,8 @@ expectRuntimeError(Callable&& call)
 Fixture
 toyFixture(std::vector<std::int64_t> frontierShape = {1, 1, 4, 64})
 {
-  return Fixture(buildFactsJson(toySchedule(), {1, 4}, {4}), std::move(frontierShape));
+  Fixture::FrontierShape converted(frontierShape.begin(), frontierShape.end());
+  return Fixture(buildFactsJson(toySchedule(), {1, 4}, {4}), std::move(converted));
 }
 
 Fixture
@@ -879,6 +880,24 @@ BOOST_AUTO_TEST_CASE(RejectsAMissingOrForeignPredecessorFrontierTensor)
     BOOST_CHECK(message.find("does not cross the roles") != std::string::npos);
     BOOST_CHECK_EQUAL(*calls, 0);
   }
+}
+
+BOOST_AUTO_TEST_CASE(RejectsFixedStateOverflowBehindASymbolicFrontier)
+{
+  // A symbolic frontier dimension used to clear the `exact` flag and hide the
+  // already-known fixed state bytes: the byte cap was skipped entirely.  The
+  // known lower bound is now always compared, so a role whose fixed state alone
+  // exceeds the sealed cap is rejected even when the frontier is symbolic.
+  const auto json = buildFactsJson(toySchedule(), {1, 4}, {4}, 1, 512);
+  const auto fixture = Fixture(
+    json, {std::int64_t{1}, std::string("seq"), std::int64_t{4}, std::int64_t{64}});
+  const auto candidate = fixture.candidate(4);
+  const auto calls = std::make_shared<int>(0);
+  const DeepSeekV41SplitStrategy strategy(candidate, fixture.facts, fixture.frontier(calls));
+  const auto message = expectInvalidArgument(
+    [&] { strategy.enumerate(fixture.model, fixture.graph, defaultBudget()); });
+  BOOST_CHECK(message.find("non-model inputs overflow the model-fact byte cap") !=
+              std::string::npos);
 }
 
 BOOST_AUTO_TEST_CASE(RejectsACandidateShapeOverflowAndAnUnwiredFrontier)

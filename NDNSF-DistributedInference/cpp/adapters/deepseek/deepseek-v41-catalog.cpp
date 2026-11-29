@@ -1,6 +1,8 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-catalog.hpp"
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRunnerPreparation.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-generation-feedback.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -137,15 +139,6 @@ contractFromSlot(const DeepSeekV41StateSlot& slot)
   return contract;
 }
 
-std::uint64_t
-maximumOrdinal(const std::vector<std::uint64_t>& ordinals)
-{
-  std::uint64_t result = 0;
-  for (const auto ordinal : ordinals)
-    result = std::max(result, ordinal);
-  return result;
-}
-
 /** One semantic planning node and the canonical source ordinals it covers. */
 struct SemanticNode
 {
@@ -155,7 +148,19 @@ struct SemanticNode
 };
 
 /** Validate the catalog's semantic mapping and derive the ordered planning
- * nodes from the model facts and the inspected source graph. */
+ * nodes from the model facts and the inspected source graph.
+ *
+ * A source export need not append a layer's state successor `Identity` node
+ * inside the layer's own source run: the maintained toy exporter appends every
+ * successor output at the graph tail (see
+ * `tests/fixtures/spec272/generate_deepseek_v41_toy.py`).  Ordinal order alone
+ * therefore cannot prove layer ownership, and requiring it would accept only a
+ * synthetic export shape.  Ownership is instead explicit in `node_mapping` and
+ * is checked structurally: every semantic node's ordinals are sorted, no
+ * ordinal belongs to two nodes, and every inspected tensor edge runs from an
+ * equal-or-earlier semantic node to a later one.  A caller-supplied mapping
+ * that reorders the graph against its own edges is still rejected.
+ */
 std::vector<SemanticNode>
 checkedSemanticNodes(const DeepSeekV41Facts& facts, const NativeGraphSnapshot& sourceGraph,
                      const NativeCanonicalRolePreparer::NodeMap& nodeMapping)
@@ -167,8 +172,7 @@ checkedSemanticNodes(const DeepSeekV41Facts& facts, const NativeGraphSnapshot& s
     fail("node mapping does not cover the model facts exactly");
   std::map<std::uint64_t, std::string> semanticByOrdinal;
   std::vector<SemanticNode> result;
-  std::uint64_t previousOrdinal = 0;
-  bool firstNode = true;
+  result.reserve(nodeMapping.size());
   for (const auto& layer : facts.layers) {
     for (const auto& node : layer.nodes) {
       const auto found = nodeMapping.find(node);
@@ -187,20 +191,41 @@ checkedSemanticNodes(const DeepSeekV41Facts& facts, const NativeGraphSnapshot& s
           fail("node mapping maps source ordinal " + std::to_string(ordinal) +
                " to more than one semantic node");
       }
-      // A semantic node owns a contiguous source run and the runs follow the
-      // model-fact order. This lets the planning graph stay a faithful view of
-      // the inspected graph without accepting a caller-supplied reordering.
       std::stable_sort(semantic.ordinals.begin(), semantic.ordinals.end());
-      const auto lowest = semantic.ordinals.front();
-      if (!firstNode && lowest <= previousOrdinal)
-        fail("node mapping for '" + node + "' overlaps or reorders its neighbour");
-      previousOrdinal = maximumOrdinal(semantic.ordinals);
-      firstNode = false;
+      if (std::adjacent_find(semantic.ordinals.begin(), semantic.ordinals.end()) !=
+          semantic.ordinals.end())
+        fail("node mapping repeats an ordinal for '" + node + "'");
       result.push_back(std::move(semantic));
     }
   }
   if (semanticByOrdinal.size() != sourceGraph.nodes.size())
     fail("node mapping omits a source graph node");
+  std::map<std::uint64_t, std::size_t> semanticIndexByOrdinal;
+  for (std::size_t index = 0; index < result.size(); ++index) {
+    for (const auto ordinal : result.at(index).ordinals)
+      semanticIndexByOrdinal.emplace(ordinal, index);
+  }
+  std::map<std::string, std::uint64_t> ordinalByNodeId;
+  for (const auto& node : sourceGraph.nodes)
+    ordinalByNodeId.emplace(node.id, node.ordinal);
+  for (const auto& edge : sourceGraph.edges) {
+    const auto producerNode = ordinalByNodeId.find(edge.producer);
+    if (producerNode == ordinalByNodeId.end())
+      fail("inspected graph edge '" + edge.id + "' has an unknown producer node");
+    const auto producer = semanticIndexByOrdinal.find(producerNode->second);
+    if (producer == semanticIndexByOrdinal.end())
+      fail("inspected graph edge '" + edge.id + "' has an unmapped producer");
+    for (const auto& consumerId : edge.consumers) {
+      const auto consumerNode = ordinalByNodeId.find(consumerId);
+      if (consumerNode == ordinalByNodeId.end())
+        fail("inspected graph edge '" + edge.id + "' has an unknown consumer node");
+      const auto consumer = semanticIndexByOrdinal.find(consumerNode->second);
+      if (consumer == semanticIndexByOrdinal.end())
+        fail("inspected graph edge '" + edge.id + "' has an unmapped consumer");
+      if (producer->second > consumer->second)
+        fail("node ownership reorders graph tensor '" + edge.id + "' against its edge");
+    }
+  }
   return result;
 }
 
@@ -517,6 +542,593 @@ buildDeepSeekV41CatalogLayout(const NativeModelDescriptor& descriptor,
   layout.candidate = std::move(candidate);
   layout.stateMapping = stateMapping;
   return layout;
+}
+
+} // namespace ndnsf::di::deepseek
+
+namespace ndnsf::di::deepseek {
+namespace {
+
+constexpr const char* PLAN_HANDOFF_OPERATION = "PIPELINE";
+constexpr const char* PLAN_STAGE_PREFIX = "deepseek-v41/stage/";
+
+std::string
+joinNames(const std::vector<std::string>& names)
+{
+  std::string result;
+  for (const auto& name : names) {
+    if (!result.empty()) result += ',';
+    result += name;
+  }
+  return result;
+}
+
+/** Layout identity of one step slot: a cross-role tensor is carried under the
+ * same source tensor name on both sides, so the role is not part of its layout. */
+std::string
+slotLayoutDigest(const NativeAssemblyTensorContractV3& port)
+{
+  NativeJson shape = NativeJson::array();
+  for (const auto& dimension : port.shape)
+    std::visit([&shape] (const auto& value) { shape.push_back(value); }, dimension);
+  return nativePlanningDigest(nativeCanonicalJson(
+    NativeJson{{"name", port.name}, {"dtype", port.dtype}, {"shape", std::move(shape)}}));
+}
+
+const NativeAssemblyTensorContractV3*
+findPort(const std::vector<NativeAssemblyTensorContractV3>& ports, const std::string& name)
+{
+  const auto found = std::find_if(ports.begin(), ports.end(),
+    [&name] (const auto& port) { return port.name == name; });
+  return found == ports.end() ? nullptr : &*found;
+}
+
+bool
+fixedShape(const NativeAssemblyTensorContractV3& port, std::vector<std::int64_t>& shape)
+{
+  shape.clear();
+  for (const auto& dimension : port.shape) {
+    const auto* value = std::get_if<std::int64_t>(&dimension);
+    if (value == nullptr || *value <= 0) return false;
+    shape.push_back(*value);
+  }
+  return !shape.empty();
+}
+
+const NativeSelectionRoleV3&
+preparedRole(const std::vector<NativeSelectionRoleV3>& roles, const std::string& role)
+{
+  const auto found = std::find_if(roles.begin(), roles.end(),
+    [&role] (const auto& value) { return value.role == role; });
+  if (found == roles.end())
+    fail("prepared role '" + role + "' is absent from the layout");
+  return *found;
+}
+
+const std::vector<NativeTensorContract>&
+requireStateSide(const std::map<std::string, std::vector<NativeTensorContract>>& byRole,
+                 const std::string& role, const char* side)
+{
+  const auto found = byRole.find(role);
+  if (found == byRole.end() || found->second.empty())
+    fail("role '" + role + "' declares no prepared state " + side);
+  return found->second;
+}
+
+/** Facts slots of one prepared role interval, in facts order. */
+std::vector<const DeepSeekV41StateSlot*>
+roleStateSlots(const DeepSeekV41Facts& facts, std::uint64_t layerBegin,
+               std::uint64_t layerEnd)
+{
+  if (layerBegin >= layerEnd || layerEnd > facts.layerCount)
+    fail("prepared role layer interval is outside the model facts");
+  std::vector<const DeepSeekV41StateSlot*> slots;
+  for (std::uint64_t layer = layerBegin; layer < layerEnd; ++layer) {
+    for (const auto& slot : facts.layerAt(layer).stateSlots)
+      slots.push_back(&slot);
+  }
+  if (slots.empty())
+    fail("prepared role declares no facts-derived state slot");
+  return slots;
+}
+
+/** The single sealed producer/consumer role pair of one cross-role tensor. */
+std::pair<std::string, std::string>
+crossingRoles(const NativeSplitCandidate& candidate, const std::string& tensor)
+{
+  std::pair<std::string, std::string> result;
+  bool found = false;
+  for (const auto& dependency : candidate.executionPlan.dependencies) {
+    const auto declared =
+      std::find(dependency.tensors.begin(), dependency.tensors.end(), tensor);
+    if (declared == dependency.tensors.end()) continue;
+    if (dependency.producers.size() != 1 || dependency.consumers.size() != 1)
+      fail("cross-role tensor '" + tensor + "' has an ambiguous owner");
+    if (found)
+      fail("cross-role tensor '" + tensor + "' is declared by more than one dependency");
+    result = {dependency.producers.front(), dependency.consumers.front()};
+    found = true;
+  }
+  if (!found)
+    fail("cross-role tensor '" + tensor + "' has no sealed dependency");
+  return result;
+}
+
+} // namespace
+
+DeepSeekV41StateContract
+deepSeekV41PreparedStateContract(const NativeSplitCandidate& candidate)
+{
+  if (candidate.executionPlan.roles.empty())
+    fail("prepared candidate declares no role");
+  DeepSeekV41StateContract contract;
+  std::set<std::string> inputs;
+  std::set<std::string> outputs;
+  for (const auto& roleName : candidate.executionPlan.roles) {
+    const auto& stateInputs = requireStateSide(candidate.roleStateInputsByRole, roleName,
+                                                "inputs");
+    const auto& stateOutputs = requireStateSide(candidate.roleStateOutputsByRole, roleName,
+                                                 "outputs");
+    if (stateInputs.size() != stateOutputs.size())
+      fail("role '" + roleName + "' prepared state input/output counts differ");
+    for (std::size_t index = 0; index < stateInputs.size(); ++index) {
+      const auto& input = stateInputs.at(index);
+      const auto& output = stateOutputs.at(index);
+      if (input.name.empty() || output.name.empty())
+        fail("role '" + roleName + "' prepared state tensor has an empty name");
+      if (input.dtype != output.dtype)
+        fail("role '" + roleName + "' prepared state pair has another dtype");
+      if (!inputs.insert(input.name).second || !outputs.insert(output.name).second)
+        fail("role '" + roleName + "' repeats a prepared state tensor");
+      contract.stateInputNames.push_back(input.name);
+      contract.stateOutputNames.push_back(output.name);
+      contract.successorInputByOutput.emplace(output.name, input.name);
+    }
+  }
+  if (contract.stateInputNames.empty())
+    fail("prepared candidate owns no state pair");
+  for (std::size_t index = 0; index < contract.stateInputNames.size(); ++index) {
+    if (index != 0) contract.stateSuccessorMap += ',';
+    contract.stateSuccessorMap += contract.stateInputNames.at(index) + '=' +
+                                  contract.stateOutputNames.at(index);
+  }
+  return contract;
+}
+
+DeepSeekV41StateContract
+buildDeepSeekV41StateContract(const DeepSeekV41Facts& facts,
+                              const NativeSplitCandidate& candidate,
+                              const std::vector<NativeSelectionRoleV3>& roles)
+{
+  facts.validate();
+  if (candidate.executionPlan.roles.empty())
+    fail("prepared candidate declares no role");
+  DeepSeekV41StateContract contract;
+  std::set<std::string> inputs;
+  std::set<std::string> outputs;
+  for (const auto& roleName : candidate.executionPlan.roles) {
+    const auto& role = preparedRole(roles, roleName);
+    const auto slots = roleStateSlots(facts, role.layerBegin, role.layerEnd);
+    const auto& stateInputs = requireStateSide(candidate.roleStateInputsByRole, roleName, "inputs");
+    const auto& stateOutputs = requireStateSide(candidate.roleStateOutputsByRole, roleName, "outputs");
+    if (stateInputs.size() != slots.size() || stateOutputs.size() != slots.size())
+      fail("role '" + roleName +
+           "' prepared state cover differs from the model-fact slot count");
+    for (std::size_t index = 0; index < slots.size(); ++index) {
+      const auto& slot = *slots.at(index);
+      const auto& input = stateInputs.at(index);
+      const auto& output = stateOutputs.at(index);
+      if (input.name.empty() || output.name.empty())
+        fail("role '" + roleName + "' prepared state tensor has an empty name");
+      if (input.dtype != slot.dtype || output.dtype != slot.dtype)
+        fail("role '" + roleName + "' state slot '" + slot.name +
+             "' has another prepared dtype");
+      const auto sameShape = [&slot] (const NativeTensorContract& tensor) {
+        if (tensor.shape.size() != slot.shape.size()) return false;
+        for (std::size_t dimension = 0; dimension < slot.shape.size(); ++dimension) {
+          const auto* value = std::get_if<std::int64_t>(&tensor.shape.at(dimension));
+          if (value == nullptr || *value != slot.shape.at(dimension)) return false;
+        }
+        return true;
+      };
+      if (!sameShape(input) || !sameShape(output))
+        fail("role '" + roleName + "' state slot '" + slot.name +
+             "' has another prepared shape");
+      if (!inputs.insert(input.name).second || !outputs.insert(output.name).second)
+        fail("role '" + roleName + "' repeats a prepared state tensor");
+      if (findPort(role.expectedInputs, input.name) == nullptr ||
+          findPort(role.expectedOutputs, output.name) == nullptr)
+        fail("role '" + roleName + "' state slot '" + slot.name +
+             "' is absent from its prepared source boundary");
+      contract.stateInputNames.push_back(input.name);
+      contract.stateOutputNames.push_back(output.name);
+      contract.successorInputByOutput.emplace(output.name, input.name);
+      std::vector<std::int64_t> shape;
+      if (fixedShape(*findPort(role.expectedInputs, input.name), shape))
+        contract.fixedStateShapes.emplace(input.name, std::move(shape));
+    }
+  }
+  for (std::size_t index = 0; index < contract.stateInputNames.size(); ++index) {
+    if (index != 0) contract.stateSuccessorMap += ',';
+    contract.stateSuccessorMap += contract.stateInputNames.at(index) + '=' +
+                                  contract.stateOutputNames.at(index);
+  }
+  return contract;
+}
+
+void
+validateDeepSeekV41StateContract(const DeepSeekV41Facts& facts,
+                                 const NativeSplitCandidate& candidate,
+                                 const NativeStateTensorMapping& mapping,
+                                 const std::vector<NativeSelectionRoleV3>& roles)
+{
+  facts.validate();
+  std::set<std::string> boundPhysical;
+  std::size_t checked = 0;
+  for (const auto& roleName : candidate.executionPlan.roles) {
+    const auto& role = preparedRole(roles, roleName);
+    const auto slots = roleStateSlots(facts, role.layerBegin, role.layerEnd);
+    const auto inputSide = mapping.inputs.find(roleName);
+    const auto outputSide = mapping.outputs.find(roleName);
+    if (inputSide == mapping.inputs.end() || outputSide == mapping.outputs.end() ||
+        inputSide->second.size() != slots.size() ||
+        outputSide->second.size() != slots.size())
+      fail("role '" + roleName + "' state mapping does not cover every model-fact slot");
+    const auto& preparedInputs = requireStateSide(candidate.roleStateInputsByRole, roleName,
+                                                  "inputs");
+    const auto& preparedOutputs = requireStateSide(candidate.roleStateOutputsByRole, roleName,
+                                                   "outputs");
+    if (preparedInputs.size() != slots.size() || preparedOutputs.size() != slots.size())
+      fail("role '" + roleName +
+           "' bound state contracts differ from the model-fact slot count");
+    for (std::size_t index = 0; index < slots.size(); ++index) {
+      const auto& slot = *slots.at(index);
+      const auto input = inputSide->second.find(slot.name);
+      const auto output = outputSide->second.find(slot.name);
+      if (input == inputSide->second.end() || output == outputSide->second.end() ||
+          input->second.size() != 1 || output->second.size() != 1)
+        fail("state slot '" + slot.name + "' needs exactly one physical input and output");
+      const auto& physicalInput = input->second.front();
+      const auto& physicalOutput = output->second.front();
+      if (physicalInput.empty() || physicalOutput.empty() ||
+          physicalInput == physicalOutput)
+        fail("state slot '" + slot.name + "' has an empty or shared physical tensor");
+      if (!boundPhysical.insert(physicalInput).second ||
+          !boundPhysical.insert(physicalOutput).second)
+        fail("state slot '" + slot.name + "' reuses another slot's physical tensor");
+      const auto* inputPort = findPort(role.expectedInputs, physicalInput);
+      const auto* outputPort = findPort(role.expectedOutputs, physicalOutput);
+      if (inputPort == nullptr || outputPort == nullptr)
+        fail("state slot '" + slot.name + "' physical tensor is absent from its role boundary");
+      const auto checkPhysical = [&slot] (const NativeAssemblyTensorContractV3& port) {
+        if (port.dtype != slot.dtype || port.shape.size() != slot.shape.size())
+          return false;
+        for (std::size_t dimension = 0; dimension < slot.shape.size(); ++dimension) {
+          const auto* value = std::get_if<std::int64_t>(&port.shape.at(dimension));
+          if (value == nullptr || *value != slot.shape.at(dimension)) return false;
+        }
+        return true;
+      };
+      if (!checkPhysical(*inputPort) || !checkPhysical(*outputPort))
+        fail("state slot '" + slot.name + "' physical tensor differs from its model-fact dtype/shape");
+      if (preparedInputs.at(index).name != physicalInput ||
+          preparedOutputs.at(index).name != physicalOutput)
+        fail("state slot '" + slot.name +
+             "' prepared contract differs from the catalog state mapping");
+      switch (slot.validRegion) {
+      case DeepSeekV41ValidRegionKind::WINDOW:
+        if (slot.capacity == 0 || slot.shape.size() < 2 ||
+            static_cast<std::uint64_t>(slot.shape.at(1)) != slot.capacity)
+          fail("window state slot '" + slot.name +
+               "' valid region does not match its physical rows");
+        break;
+      case DeepSeekV41ValidRegionKind::COUNT:
+        if (slot.capacity != 1 || slot.shape.size() != 1 || slot.shape.front() != 1)
+          fail("count state slot '" + slot.name +
+               "' is not an explicit scalar cursor");
+        break;
+      case DeepSeekV41ValidRegionKind::COMPRESSED_GROUP:
+        if (slot.capacity != 0 || slot.ratio == 0 || slot.shape.size() < 2 ||
+            slot.shape.at(1) < static_cast<std::int64_t>(slot.ratio))
+          fail("compressed state slot '" + slot.name +
+               "' valid region disagrees with its physical buffer");
+        break;
+      case DeepSeekV41ValidRegionKind::PREFIX_TAIL: {
+        // The physical tail holds at most `capacity - 1` preceding ids; a toy
+        // fixture may export the whole n-gram capacity as its fixed extent.
+        if (slot.capacity <= 1 || slot.shape.size() != 2)
+          fail("Engram state slot '" + slot.name +
+               "' valid region disagrees with its physical n-gram tail");
+        const auto rows = static_cast<std::uint64_t>(slot.shape.at(1));
+        if (rows > slot.capacity || rows + 1 < slot.capacity)
+          fail("Engram state slot '" + slot.name +
+               "' valid region disagrees with its physical n-gram tail");
+        break;
+      }
+      }
+      ++checked;
+    }
+  }
+  (void)checked;
+}
+
+void
+validateDeepSeekV41RequestStateContract(
+  const DeepSeekV41StateContract& prepared,
+  const NativeGenerationExecutionContractV1& request)
+{
+  if (request.stateInputNames.empty() || prepared.stateInputNames.empty())
+    fail("generation state contract is empty");
+  if (request.stateInputNames != prepared.stateInputNames ||
+      request.stateOutputNames != prepared.stateOutputNames)
+    fail("generation state input/output order differs from the prepared state contract");
+  if (request.tokenInputName.empty())
+    fail("generation token input name is empty");
+  std::map<std::string, std::string> requested;
+  for (const auto& pair : parseNativeStateSuccessorMap(request.stateSuccessorMap)) {
+    if (!requested.emplace(pair.second, pair.first).second)
+      fail("generation state successor map repeats an output");
+  }
+  if (requested != prepared.successorInputByOutput)
+    fail("generation state successor map differs from the prepared successor contract");
+}
+
+std::map<std::string, std::string>
+deepSeekV41RunnerStateMetadata(const NativeSelectionProjectionV3& projection)
+{
+  std::map<std::string, std::string> metadata;
+  const auto& generation = projection.generationContract;
+  if (!generation.enabled)
+    return metadata;
+  const auto& role = projection.assemblyContract();
+  // The DeepSeek position/cursor arithmetic is graph-internal.  Declaring the
+  // Qwen/Llama reserved names would select their proprietary position policy
+  // instead of the frozen Gather table, so such a boundary is refused here.
+  for (const auto& port : role.expectedInputs) {
+    for (const auto* reserved : {"attention_mask", "position_ids", "cache_position"}) {
+      if (port.name == reserved)
+        fail(std::string("DeepSeek role boundary must not declare the reserved input '") +
+             reserved + "'");
+    }
+  }
+  const auto localInput = [&role] (const std::string& name) {
+    return findPort(role.expectedInputs, name) != nullptr;
+  };
+  const auto localOutput = [&role] (const std::string& name) {
+    return findPort(role.expectedOutputs, name) != nullptr;
+  };
+  std::vector<std::string> inputs;
+  std::vector<std::string> outputs;
+  std::string successors;
+  for (std::size_t index = 0; index < generation.stateInputNames.size(); ++index) {
+    const auto& input = generation.stateInputNames.at(index);
+    const auto& requestedOutput = generation.stateOutputNames.at(index);
+    if (!localInput(input) && !localOutput(requestedOutput)) continue;
+    if (!localInput(input) || !localOutput(requestedOutput))
+      fail("generation state pair crosses the selected role boundary");
+    if (findPort(role.expectedInputs, input) == nullptr ||
+        findPort(role.expectedOutputs, requestedOutput) == nullptr)
+      fail("generation state pair is absent from the selected role boundary");
+    for (const auto* reserved : {"attention_mask", "position_ids", "cache_position"}) {
+      if (input == reserved || requestedOutput == reserved)
+        fail(std::string("DeepSeek state contract must not use the reserved input '") +
+             reserved + "'");
+    }
+    inputs.push_back(input);
+    outputs.push_back(requestedOutput);
+    if (!successors.empty()) successors += ',';
+    successors += input + '=' + requestedOutput;
+  }
+  if (inputs.empty())
+    fail("selected DeepSeek role owns no generation state");
+  metadata.emplace("statefulModel", "true");
+  metadata.emplace("stateInputNames", joinNames(inputs));
+  metadata.emplace("stateOutputNames", joinNames(outputs));
+  metadata.emplace("stateSuccessorMap", std::move(successors));
+  for (const auto& input : inputs) {
+    const auto* port = findPort(role.expectedInputs, input);
+    std::vector<std::int64_t> shape;
+    if (!fixedShape(*port, shape)) continue;
+    std::string encoded;
+    for (const auto dimension : shape) {
+      if (!encoded.empty()) encoded += ',';
+      encoded += std::to_string(dimension);
+    }
+    metadata.emplace("inputShape." + input, std::move(encoded));
+  }
+  return metadata;
+}
+
+DeepSeekV41ExecutionPlan
+buildDeepSeekV41ExecutionPlan(const DeepSeekV41Facts& facts,
+                              const NativeSplitCandidate& candidate,
+                              const std::vector<NativeSelectionRoleV3>& roles,
+                              const std::string& serviceName)
+{
+  if (serviceName.empty())
+    fail("execution plan service name is empty");
+  if (candidate.executionPlan.roles.empty() ||
+      (candidate.executionPlan.roles.size() != 1 &&
+       candidate.executionPlan.roles.size() != 2))
+    fail("execution plan requires a one- or two-role DeepSeek layout");
+  // The prepared role intervals must partition the model facts in candidate
+  // order; a FULL layout covers the whole model with one role.
+  std::uint64_t expectedBegin = 0;
+  for (const auto& roleName : candidate.executionPlan.roles) {
+    const auto& role = preparedRole(roles, roleName);
+    if (role.layerBegin != expectedBegin || role.layerEnd <= role.layerBegin)
+      fail("prepared roles do not partition the model-fact layers");
+    expectedBegin = role.layerEnd;
+  }
+  if (expectedBegin != facts.layerCount)
+    fail("prepared roles do not cover the whole model-fact layer table");
+
+  DeepSeekV41ExecutionPlan result;
+  result.states = buildDeepSeekV41StateContract(facts, candidate, roles);
+  auto& plan = result.plan;
+  plan.version = 1;
+  plan.serviceName = serviceName;
+  plan.modelName = candidate.model.modelName.empty() ? facts.modelName : candidate.model.modelName;
+  plan.modelFamily = "deepseek-v41";
+  plan.modelFormat = candidate.model.modelFormat.empty() ? "onnx" : candidate.model.modelFormat;
+  plan.plannerKind = "deepseek-v41-whole-region";
+  plan.executionPolicy = "DATA_DRIVEN_V2";
+  plan.stepPlanVersion = NATIVE_STEP_PLAN_VERSION_V2;
+  plan.roles = candidate.executionPlan.roles;
+  plan.tensorDegree = 1;
+  for (std::size_t index = 0; index < plan.roles.size(); ++index) {
+    NativeStageLayout stage;
+    stage.stageId = std::string(PLAN_STAGE_PREFIX) + std::to_string(index);
+    stage.sourceRegionDigest =
+      nativePlanningDigest("deepseek-v41/source-region/" + plan.roles.at(index));
+    stage.unitRoleIds = {plan.roles.at(index)};
+    plan.stageLayout.push_back(std::move(stage));
+  }
+
+  std::set<std::string> boundary(candidate.crossPartitionTensors.begin(),
+                                 candidate.crossPartitionTensors.end());
+  if (plan.roles.size() == 1 && !boundary.empty())
+    fail("a single-role layout cannot declare a cross-role tensor");
+  // Cross-role tensors are bound by name; the two role assemblies must expose the
+  // same source tensor name for a producer slot and its consumer slot.
+  std::set<std::string> consumedBoundary;
+  for (const auto& roleName : plan.roles) {
+    const auto& role = preparedRole(roles, roleName);
+    const auto artifacts = candidate.artifactsByRole.find(roleName);
+    if (artifacts == candidate.artifactsByRole.end() || artifacts->second.size() != 1)
+      fail("role '" + roleName + "' needs exactly one whole-region artifact");
+    NativeExecutionStepSpec step;
+    step.stepId = roleName + "/call/0";
+    step.unitId = roleName;
+    step.operation = "CALL_SUBGRAPH";
+    step.artifactEntry = roleName + "/artifact/0";
+    step.sourceLayers = {role.layerBegin, role.layerEnd};
+
+    const auto stateInput = [&result] (const std::string& name) {
+      return std::find(result.states.stateInputNames.begin(),
+                       result.states.stateInputNames.end(), name) !=
+             result.states.stateInputNames.end();
+    };
+    const auto stateOutput = [&result] (const std::string& name) {
+      return std::find(result.states.stateOutputNames.begin(),
+                       result.states.stateOutputNames.end(), name) !=
+             result.states.stateOutputNames.end();
+    };
+    for (const auto& port : role.expectedInputs) {
+      if (stateInput(port.name)) continue;
+      NativeStepSlotSpec slot;
+      slot.slotId = port.name;
+      slot.dtype = port.dtype;
+      slot.shape = port.shape;
+      slot.layoutDigest = slotLayoutDigest(port);
+      if (boundary.count(port.name) != 0) {
+        const auto crossing = crossingRoles(candidate, port.name);
+        if (crossing.second != roleName)
+          fail("cross-role tensor '" + port.name + "' names another consumer role");
+        const auto& producer = preparedRole(roles, crossing.first);
+        if (findPort(producer.expectedOutputs, port.name) == nullptr)
+          fail("cross-role tensor '" + port.name +
+               "' has no same-name producer boundary slot");
+        slot.source = "REMOTE_STEP";
+        slot.producerStepId = crossing.first + "/call/0";
+        slot.producerSlotId = port.name;
+        consumedBoundary.insert(port.name);
+      }
+      else {
+        slot.source = "EPOCH_INPUT";
+      }
+      step.inputSlots.push_back(std::move(slot));
+    }
+    for (const auto& port : role.expectedOutputs) {
+      if (stateOutput(port.name)) continue;
+      NativeStepSlotSpec slot;
+      slot.slotId = port.name;
+      slot.dtype = port.dtype;
+      slot.shape = port.shape;
+      slot.layoutDigest = slotLayoutDigest(port);
+      slot.source = "LOCAL_STEP";
+      step.outputSlots.push_back(std::move(slot));
+    }
+    step.localStateSlots = roleName == candidate.executionPlan.roles.front()
+      ? [&facts, &candidate, &roles, &roleName] {
+          std::vector<std::string> names;
+          const auto& role = preparedRole(roles, roleName);
+          for (std::uint64_t layer = role.layerBegin; layer < role.layerEnd; ++layer)
+            for (const auto& slot : facts.layerAt(layer).stateSlots)
+              names.push_back(slot.name);
+          return names;
+        }()
+      : [&facts, &candidate, &roles, &roleName] {
+          std::vector<std::string> names;
+          const auto& role = preparedRole(roles, roleName);
+          for (std::uint64_t layer = role.layerBegin; layer < role.layerEnd; ++layer)
+            for (const auto& slot : facts.layerAt(layer).stateSlots)
+              names.push_back(slot.name);
+          return names;
+        }();
+    plan.steps.push_back(std::move(step));
+  }
+  if (consumedBoundary != boundary)
+    fail("a sealed cross-role tensor has no consuming step input");
+
+  // Replace the layout's coarse handoff dependency with one step-bound edge per
+  // cross-role tensor; the step template requires an explicit producer/consumer
+  // slot pair and a unique dependency identity.
+  std::vector<NativeDependencySpec> original;
+  for (const auto& dependency : candidate.executionPlan.dependencies) {
+    if (dependency.operationKind == "TOKEN_FEEDBACK")
+      fail("the prepared layout already carries request-owned token feedback");
+    original.push_back(dependency);
+  }
+  plan.dependencies.clear();
+  for (const auto& tensor : candidate.crossPartitionTensors) {
+    const auto crossing = crossingRoles(candidate, tensor);
+    NativeDependencySpec dependency;
+    for (const auto& candidateDependency : original) {
+      if (std::find(candidateDependency.tensors.begin(), candidateDependency.tensors.end(),
+                    tensor) == candidateDependency.tensors.end()) continue;
+      dependency.keyScope = candidateDependency.keyScope + "/" + tensor;
+      dependency.topicPrefix = candidateDependency.topicPrefix;
+      dependency.objectNameTemplate = candidateDependency.objectNameTemplate;
+      dependency.expectedSegments = candidateDependency.expectedSegments;
+      dependency.expectedBytes = candidateDependency.expectedBytes;
+      break;
+    }
+    if (dependency.keyScope.empty()) {
+      dependency.keyScope = "deepseek-v41-handoff/" + tensor;
+      dependency.topicPrefix = "/NDNSF/DI/DeepSeekV41/Pipeline";
+      dependency.objectNameTemplate =
+        "/NDNSF/DI/DeepSeekV41/Pipeline/{sessionId}/{producerRole}/{sequence}";
+    }
+    dependency.producers = {crossing.first};
+    dependency.consumers = {crossing.second};
+    dependency.tensors = {tensor};
+    dependency.operationKind = PLAN_HANDOFF_OPERATION;
+    dependency.dependencyId = dependency.keyScope;
+    dependency.producerStepId = crossing.first + "/call/0";
+    dependency.producerSlotId = tensor;
+    dependency.consumerStepId = crossing.second + "/call/0";
+    dependency.consumerSlotId = tensor;
+    plan.dependencies.push_back(std::move(dependency));
+  }
+  plan.validateSteps();
+  return result;
+}
+
+void
+bindDeepSeekV41GenerationFeedback(NativeExecutionPlan& plan,
+                                  const std::string& egressRole,
+                                  const std::string& tokenInputName,
+                                  const std::string& requestId,
+                                  std::uint64_t attempt,
+                                  const std::map<std::string, std::string>& providerByRole)
+{
+  const auto topology = nativeGenerationFeedbackTopology(plan, egressRole, tokenInputName);
+  if (topology.consumerRoles.size() != plan.roles.size())
+    fail("generation feedback does not reach every token-consuming role");
+  bindNativeGenerationFeedback(plan, topology, tokenInputName, requestId, attempt,
+                               providerByRole);
+  plan.validateSteps();
 }
 
 } // namespace ndnsf::di::deepseek
