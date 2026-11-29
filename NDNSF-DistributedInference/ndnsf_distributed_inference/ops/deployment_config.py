@@ -825,6 +825,7 @@ def _translate_native(config, by_kind, resolve):
                 "allow-selection-generation-options", "sample-kv-state-values",
                 "enable-segment-manifest",
                 "capture-complete-kv-state", "capture-logits-output",
+                "capture-max-request-bytes",
                 "enable-admission-lease", "require-execution-lease", "execution-policy", "admission-lease-ttl-ms",
                 "grant-authority-public-key", "recipient-key-map", "repo-fetch-timeout-ms",
                 "assembly-timeout-ms", "core-work-timeout-ms", "core-svs-periodic-sync-ms",
@@ -870,8 +871,19 @@ def _translate_native(config, by_kind, resolve):
             if "capture-logits-output" in parameters:
                 field = "provider.parameters.capture-logits-output"
                 name = _string(parameters["capture-logits-output"], field)
-                if not parameters.get("capture-complete-kv-state") or len(name.encode()) > 1024:
-                    _fail(field, "requires complete KV mode and a tensor name of at most 1024 bytes")
+                names = name.split(",")
+                if (not parameters.get("capture-complete-kv-state") or
+                        len(name.encode()) > 4096 or len(names) > 64 or
+                        any(not value or len(value.encode()) > 1024 for value in names) or
+                        len(set(names)) != len(names)):
+                    _fail(field, "requires complete KV mode and unique output names of at most "
+                                 "1024 bytes each")
+            if "capture-max-request-bytes" in parameters:
+                field = "provider.parameters.capture-max-request-bytes"
+                if not parameters.get("capture-complete-kv-state"):
+                    _fail(field, "requires complete KV mode")
+                if _integer(parameters["capture-max-request-bytes"], field) > 4 * 1024 * 1024 * 1024:
+                    _fail(field, "exceeds qualification capture ceiling")
             for key in ("permission-wait-ms", "workers", "handler-threads", "ack-threads",
                         "admission-lease-ttl-ms", "repo-fetch-timeout-ms", "conversation-retention-ms",
                         "assembly-timeout-ms", "artifact-cache-entries", "artifact-cache-max-mib",

@@ -230,6 +230,9 @@ struct Options
   bool sampleKvStateValues = false;
   bool captureCompleteKvState = false;
   std::string captureLogitsOutput;
+  // Optional comma-separated named-output capture list and a per-request bound
+  // for complete KV capture. Zero means the built-in model-family default.
+  std::uint64_t captureMaxRequestBytes = 0;
   std::string kvHandoffConfigPath;
   bool checkKvHandoffConfig = false;
   std::string repoServiceName = "/NDNSF/DistributedRepo";
@@ -892,6 +895,15 @@ parseArgs(int argc, char** argv)
     else if (arg == "--capture-logits-output") {
       options.captureLogitsOutput = readValue();
     }
+    else if (arg == "--capture-max-request-bytes") {
+      const auto value = readValue();
+      if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
+        throw std::invalid_argument(arg + " must be a positive integer in bytes");
+      options.captureMaxRequestBytes = std::stoull(value);
+      if (options.captureMaxRequestBytes == 0 ||
+          options.captureMaxRequestBytes > MAX_COMPLETE_KV_CAPTURE_BYTES)
+        throw std::invalid_argument(arg + " exceeds the qualification byte ceiling");
+    }
     else if (arg == "--repo-service") {
       options.repoServiceName = readValue();
     }
@@ -1285,7 +1297,8 @@ printUsage(const char* program)
     << "[--cache-compatibility-source-dir <verified-cache-dir>] "
     << "[--tokenizer-json <path>] "
     << "[--statistics-file <jsonl-path>] [--sample-kv-state-values | --capture-complete-kv-state] "
-    << "[--capture-logits-output <tensor-name>] "
+    << "[--capture-logits-output <name[,name...]>] "
+    << "[--capture-max-request-bytes <positive-bytes>] "
     << "[--repo-fetch-timeout-ms <ms>] [--assembly-timeout-ms <ms>] "
     << "[--conversation-retention-ms <1..3600000>] "
     << "[--repo-ack-timeout-ms <ms>] "
@@ -1492,14 +1505,23 @@ main(int argc, char** argv)
       throw std::invalid_argument("choose one KV qualification mode");
     if (!options.captureLogitsOutput.empty() && !options.captureCompleteKvState)
       throw std::invalid_argument("logits qualification requires complete KV mode");
+    if (options.captureMaxRequestBytes != 0 && !options.captureCompleteKvState)
+      throw std::invalid_argument("request capture bound requires complete KV mode");
     if (options.sampleKvStateValues || options.captureCompleteKvState) {
       if (options.statisticsFile.empty() || options.wiringCheckOnly ||
           options.tracerDeterministicRunner)
         throw std::invalid_argument("KV qualification requires statistics and real ONNX execution");
+      // The DeepSeek qualification capture is bounded per request by default;
+      // other families retain their historical provider-wide capture bound.
+      auto captureMaxRequestBytes = options.captureMaxRequestBytes;
+      if (options.captureCompleteKvState && captureMaxRequestBytes == 0 &&
+          plan.modelFamily.rfind("deepseek", 0) == 0)
+        captureMaxRequestBytes = MAX_COMPLETE_KV_CAPTURE_REQUEST_BYTES;
       stateProbe = std::make_shared<OnnxKvStateProbe>(
         std::filesystem::absolute(options.statisticsFile +
           (options.captureCompleteKvState ? ".kv-complete" : ".kv-samples.json")),
-        options.providerName, options.captureCompleteKvState, options.captureLogitsOutput);
+        options.providerName, options.captureCompleteKvState, options.captureLogitsOutput,
+        captureMaxRequestBytes);
     }
     registerMaintainedNativeProviderBackends(*factory, sessionCache, std::move(stateProbe));
     if (options.wiringCheckOnly || options.tracerDeterministicRunner) {

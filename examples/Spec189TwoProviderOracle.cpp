@@ -28,6 +28,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -40,6 +41,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <utility>
 #include <vector>
 #include <fcntl.h>
@@ -1032,12 +1034,1206 @@ struct FixedRoleConversation
   std::uint64_t outputTokens;
 };
 
+// ---------------------------------------------------------------------------
+// Spec 272 C8: independent-request DeepSeek tensor reference.
+//
+// A deployment with request.independent_requests=true serves two independent
+// requests from one Runtime/PreparedModel and has no conversation checkpoint.
+// This selector independently reads the offline NumPy reference package
+// (index.json + little-endian *.bin), binds every captured Provider tensor to
+// the authenticated request/role/epoch of the Provider statistics, and
+// compares each tensor element by element. No Provider-produced tensor is used
+// as an oracle.
+// ---------------------------------------------------------------------------
+
+constexpr std::uint64_t MAX_DEEPSEEK_REFERENCE_INDEX_BYTES = 16ULL << 20;
+constexpr std::uint64_t MAX_DEEPSEEK_REFERENCE_TOTAL_BYTES = 512ULL << 20;
+constexpr std::uint64_t MAX_DEEPSEEK_CAPTURE_REQUEST_BYTES = 32ULL << 20;
+constexpr std::size_t MAX_DEEPSEEK_CAPTURE_RECORDS = 4096;
+constexpr double MAX_DEEPSEEK_REFERENCE_TOLERANCE = 1e-2;
+
+[[noreturn]] void
+deepSeekFailure(const std::string& reason)
+{
+  throw std::runtime_error(
+    "SPEC272_CPP_DEEPSEEK_REFERENCE_FAIL boundary=DEEPSEEK reason=" + reason);
+}
+
+std::vector<std::uint8_t>
+deepSeekReadBinary(const std::filesystem::path& path, std::uint64_t maxBytes,
+                   const std::string& label)
+{
+  std::error_code error;
+  if (!std::filesystem::is_regular_file(path, error) || error)
+    deepSeekFailure(label + "-missing");
+  const auto size = std::filesystem::file_size(path, error);
+  if (error || size == 0 || size > maxBytes)
+    deepSeekFailure(label + "-size");
+  std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+  std::ifstream input(path, std::ios::binary);
+  if (!input.read(reinterpret_cast<char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size())))
+    deepSeekFailure(label + "-read");
+  return bytes;
+}
+
+std::string
+deepSeekSha256(const std::vector<std::uint8_t>& bytes)
+{
+  return sha256Hex(bytes);
+}
+
+std::uint64_t
+deepSeekShapeElements(const std::vector<std::int64_t>& shape, const std::string& context)
+{
+  if (shape.empty() || shape.size() > 8)
+    deepSeekFailure("shape-rank:" + context);
+  std::uint64_t elements = 1;
+  for (const auto dimension : shape) {
+    if (dimension <= 0 || static_cast<std::uint64_t>(dimension) > (UINT64_MAX / elements))
+      deepSeekFailure("shape-extent:" + context);
+    elements *= static_cast<std::uint64_t>(dimension);
+  }
+  return elements;
+}
+
+std::uint64_t
+deepSeekElementWidth(const std::string& dtype)
+{
+  if (dtype == "float32") return 4;
+  if (dtype == "float16") return 2;
+  if (dtype == "int64") return 8;
+  if (dtype == "int32") return 4;
+  deepSeekFailure("dtype:" + dtype);
+}
+
+std::string
+deepSeekNormalizedName(const std::string& name)
+{
+  static const std::string suffix = ".next";
+  return name.size() > suffix.size() &&
+      name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0
+    ? name.substr(0, name.size() - suffix.size()) : name;
+}
+
+std::vector<std::int64_t>
+deepSeekIntegerArray(const NativeJson& value, const std::string& context)
+{
+  if (!value.is_array() || value.empty())
+    deepSeekFailure("integer-array:" + context);
+  std::vector<std::int64_t> result;
+  result.reserve(value.size());
+  for (const auto& item : value) {
+    if (!item.is_number_integer() ||
+        (item.is_number_unsigned() ? item.get<std::uint64_t>() > INT64_MAX
+                                   : item.get<std::int64_t>() < 0))
+      deepSeekFailure("integer-array:" + context);
+    result.push_back(item.get<std::int64_t>());
+  }
+  return result;
+}
+
+std::filesystem::path
+deepSeekTurnPath(const std::filesystem::path& requesterRoot, const NativeJson& value)
+{
+  if (!value.is_string() || value.get<std::string>().empty())
+    deepSeekFailure("turn-path");
+  std::filesystem::path path(value.get<std::string>());
+  if (path.is_relative())
+    path = requesterRoot / path;
+  std::error_code error;
+  auto canonical = std::filesystem::weakly_canonical(std::filesystem::absolute(path), error);
+  if (error)
+    deepSeekFailure("turn-path-resolution");
+  return canonical;
+}
+
+struct DeepSeekReferenceTensor
+{
+  std::string name;
+  std::string normalized;
+  std::string kind;
+  std::string dtype;
+  std::vector<std::int64_t> shape;
+  std::uint64_t offset = 0;
+  std::uint64_t bytes = 0;
+  std::uint64_t elements = 0;
+};
+
+struct DeepSeekReferenceStep
+{
+  std::uint64_t step = 0;
+  std::uint64_t seq = 0;
+  std::vector<std::int64_t> inputIds;
+  std::int64_t expectedToken = -1;
+  std::uint64_t binBytes = 0;
+  std::string binSha256;
+  std::vector<std::uint8_t> bin;
+  std::vector<DeepSeekReferenceTensor> tensors;
+};
+
+struct DeepSeekReferenceArtifact
+{
+  std::string name;
+  std::uint64_t layersBegin = 0;
+  std::uint64_t layersEnd = 0;
+  bool hasLogits = false;
+  std::string onnxSha256;
+  std::vector<DeepSeekReferenceStep> steps;
+};
+
+struct DeepSeekReferenceCase
+{
+  std::string name;
+  std::vector<std::int64_t> prompt;
+  std::vector<std::int64_t> expectedTokens;
+  std::map<std::string, DeepSeekReferenceArtifact> artifacts;
+};
+
+struct DeepSeekReference
+{
+  std::filesystem::path root;
+  std::string indexSha256;
+  double atol = 0;
+  double rtol = 0;
+  std::uint64_t totalTensorBytes = 0;
+  std::map<std::string, DeepSeekReferenceCase> cases;
+};
+
+void
+loadDeepSeekReference(const std::filesystem::path& indexPath, DeepSeekReference& reference)
+{
+  if (indexPath.empty() || !indexPath.is_absolute())
+    deepSeekFailure("reference-index-path");
+  const auto bytes = deepSeekReadBinary(indexPath, MAX_DEEPSEEK_REFERENCE_INDEX_BYTES,
+                                         "reference-index");
+  reference.indexSha256 = deepSeekSha256(bytes);
+  reference.root = indexPath.parent_path();
+  NativeJson index;
+  try {
+    index = ndnsf::di::nativeParseJson(std::string(bytes.begin(), bytes.end()));
+  }
+  catch (const std::exception&) {
+    deepSeekFailure("reference-index-json");
+  }
+  if (!index.is_object() ||
+      index.value("schema", "") != "ndnsf.spec272.deepseek_v41_toy.cpp_reference/1" ||
+      index.value("byte_order", "") != "little-endian" ||
+      index.value("layout", "") != "C-order (row-major)" ||
+      index.value("formula", "") !=
+        "abs(actual - reference) <= atol + rtol * abs(reference)") {
+    deepSeekFailure("reference-index-schema");
+  }
+  const auto tolerance = [&] (const char* key) {
+    if (!index.contains(key) || !index.at(key).is_number())
+      deepSeekFailure("reference-tolerance");
+    const auto value = index.at(key).get<double>();
+    if (!std::isfinite(value) || !(value > 0) ||
+        value > MAX_DEEPSEEK_REFERENCE_TOLERANCE)
+      deepSeekFailure("reference-tolerance");
+    return value;
+  };
+  reference.atol = tolerance("atol");
+  reference.rtol = tolerance("rtol");
+  if (!index.contains("artifacts") || !index.at("artifacts").is_object() ||
+      index.at("artifacts").empty() ||
+      !index.contains("cases") || !index.at("cases").is_object() ||
+      index.at("cases").empty()) {
+    deepSeekFailure("reference-index-coverage");
+  }
+  // Artifact identities are recorded, not inferred: the independent reference
+  // names the exact exported graph each tensor set came from.
+  std::map<std::string, NativeJson> artifactIdentity;
+  for (auto artifact = index.at("artifacts").begin();
+       artifact != index.at("artifacts").end(); ++artifact) {
+    const auto& value = artifact.value();
+    if (!value.is_object() || !value.contains("file_sha256") ||
+        !value.at("file_sha256").is_string() ||
+        value.at("file_sha256").get<std::string>().size() != 64)
+      deepSeekFailure("reference-artifact-identity");
+    artifactIdentity.emplace(artifact.key(), value);
+  }
+  for (auto entry = index.at("cases").begin(); entry != index.at("cases").end(); ++entry) {
+    const auto& value = entry.value();
+    if (!value.is_object() || !value.contains("prompt") || !value.contains("tokens") ||
+        !value.contains("expected_outputs") || !value.contains("artifacts"))
+      deepSeekFailure("reference-case");
+    DeepSeekReferenceCase parsed;
+    parsed.name = entry.key();
+    parsed.prompt = deepSeekIntegerArray(value.at("prompt"), "case-prompt");
+    parsed.expectedTokens = deepSeekIntegerArray(value.at("tokens"), "case-tokens");
+    if (nonnegativeInteger(value.at("expected_outputs")) != parsed.expectedTokens.size())
+      deepSeekFailure("reference-case-tokens");
+    const auto& artifacts = value.at("artifacts");
+    if (!artifacts.is_object() || artifacts.empty())
+      deepSeekFailure("reference-case-artifacts");
+    for (auto artifact = artifacts.begin(); artifact != artifacts.end(); ++artifact) {
+      const auto identity = artifactIdentity.find(artifact.key());
+      if (identity == artifactIdentity.end())
+        deepSeekFailure("reference-artifact-missing:" + artifact.key());
+      const auto& descriptor = artifact.value();
+      if (!descriptor.is_object() || !descriptor.contains("steps") ||
+          !descriptor.at("steps").is_array() || descriptor.at("steps").empty())
+        deepSeekFailure("reference-steps:" + artifact.key());
+      DeepSeekReferenceArtifact parsedArtifact;
+      parsedArtifact.name = artifact.key();
+      parsedArtifact.onnxSha256 = identity->second.at("file_sha256").get<std::string>();
+      parsedArtifact.hasLogits = identity->second.value("has_logits", false);
+      if (identity->second.contains("layers") &&
+          identity->second.at("layers").is_array() &&
+          identity->second.at("layers").size() == 2) {
+        parsedArtifact.layersBegin =
+          nonnegativeInteger(identity->second.at("layers").at(0));
+        parsedArtifact.layersEnd = nonnegativeInteger(identity->second.at("layers").at(1));
+      }
+      const auto& steps = descriptor.at("steps");
+      for (std::size_t index = 0; index < steps.size(); ++index) {
+        const auto& step = steps.at(index);
+        if (!step.is_object() || !step.contains("step") || !step.contains("seq") ||
+            !step.contains("input_ids") || !step.contains("expected_token") ||
+            !step.contains("bin") || !step.contains("bin_bytes") ||
+            !step.contains("bin_sha256") || !step.contains("tensors"))
+          deepSeekFailure("reference-step:" + artifact.key());
+        DeepSeekReferenceStep parsedStep;
+        parsedStep.step = nonnegativeInteger(step.at("step"));
+        parsedStep.seq = nonnegativeInteger(step.at("seq"));
+        parsedStep.inputIds = deepSeekIntegerArray(step.at("input_ids"), "step-input");
+        if (parsedStep.step != index || parsedStep.seq != parsedStep.inputIds.size())
+          deepSeekFailure("reference-step-order:" + artifact.key());
+        parsedStep.expectedToken = static_cast<std::int64_t>(
+          nonnegativeInteger(step.at("expected_token")));
+        if (!step.at("bin").is_string() || !step.at("bin_sha256").is_string())
+          deepSeekFailure("reference-step:" + artifact.key());
+        const auto bin = step.at("bin").get<std::string>();
+        std::filesystem::path binPath(bin);
+        if (bin.empty() || binPath.is_absolute())
+          deepSeekFailure("reference-bin-path");
+        parsedStep.binBytes = nonnegativeInteger(step.at("bin_bytes"));
+        parsedStep.binSha256 = step.at("bin_sha256").get<std::string>();
+        if (parsedStep.binBytes == 0 ||
+            parsedStep.binBytes > MAX_DEEPSEEK_REFERENCE_TOTAL_BYTES ||
+            reference.totalTensorBytes >
+              MAX_DEEPSEEK_REFERENCE_TOTAL_BYTES - parsedStep.binBytes)
+          deepSeekFailure("reference-bin-budget");
+        reference.totalTensorBytes += parsedStep.binBytes;
+        parsedStep.bin = deepSeekReadBinary(reference.root / binPath,
+                                             parsedStep.binBytes, "reference-bin");
+        if (parsedStep.bin.size() != parsedStep.binBytes)
+          deepSeekFailure("reference-bin-size:" + bin);
+        if (deepSeekSha256(parsedStep.bin) != parsedStep.binSha256)
+          deepSeekFailure("reference-bin-digest:" + bin);
+        const auto& tensors = step.at("tensors");
+        if (!tensors.is_array() || tensors.empty())
+          deepSeekFailure("reference-tensors:" + bin);
+        std::set<std::string> names;
+        std::uint64_t cursor = 0;
+        for (const auto& tensor : tensors) {
+          if (!tensor.is_object() || !tensor.contains("graph_output") ||
+              !tensor.contains("kind") || !tensor.contains("dtype") ||
+              !tensor.contains("shape") || !tensor.contains("offset") ||
+              !tensor.contains("bytes") || !tensor.contains("elements"))
+            deepSeekFailure("reference-tensor:" + bin);
+          DeepSeekReferenceTensor parsedTensor;
+          parsedTensor.name = tensor.at("graph_output").get<std::string>();
+          parsedTensor.normalized = deepSeekNormalizedName(parsedTensor.name);
+          parsedTensor.kind = tensor.at("kind").get<std::string>();
+          parsedTensor.dtype = tensor.at("dtype").get<std::string>();
+          parsedTensor.shape = deepSeekIntegerArray(tensor.at("shape"), "tensor-shape");
+          parsedTensor.offset = nonnegativeInteger(tensor.at("offset"));
+          parsedTensor.bytes = nonnegativeInteger(tensor.at("bytes"));
+          parsedTensor.elements = nonnegativeInteger(tensor.at("elements"));
+          if (parsedTensor.name.empty() || parsedTensor.name.size() > 1024 ||
+              !names.insert(parsedTensor.normalized).second ||
+              (parsedTensor.kind != "logits" && parsedTensor.kind != "epoch_boundary" &&
+               parsedTensor.kind != "state"))
+            deepSeekFailure("reference-tensor:" + bin);
+          if (parsedTensor.offset != cursor ||
+              parsedTensor.elements !=
+                deepSeekShapeElements(parsedTensor.shape, parsedTensor.name) ||
+              parsedTensor.bytes != parsedTensor.elements *
+                deepSeekElementWidth(parsedTensor.dtype) ||
+              parsedTensor.bytes > parsedStep.binBytes - cursor)
+            deepSeekFailure("reference-tensor-layout:" + bin + ":" + parsedTensor.name);
+          cursor += parsedTensor.bytes;
+          parsedStep.tensors.push_back(std::move(parsedTensor));
+        }
+        if (cursor != parsedStep.binBytes)
+          deepSeekFailure("reference-bin-coverage:" + bin);
+        parsedArtifact.steps.push_back(std::move(parsedStep));
+      }
+      parsed.artifacts.emplace(parsedArtifact.name, std::move(parsedArtifact));
+    }
+    reference.cases.emplace(parsed.name, std::move(parsed));
+  }
+}
+
+struct DeepSeekRoleObservation
+{
+  unsigned round = 0;
+  std::string role;
+  std::string providerIdentity;
+  std::string providerActor;
+  std::string statisticsPath;
+  std::string providerBootId;
+  const NativeJson* row = nullptr;
+};
+
+struct DeepSeekCapturedTensor
+{
+  std::string rawName;
+  std::string dtype;
+  std::vector<std::int64_t> shape;
+  std::vector<double> values;
+  std::string channel;
+  unsigned round = 0;
+  std::string role;
+  std::uint64_t epoch = 0;
+};
+
+struct DeepSeekComparison
+{
+  std::uint64_t elements = 0;
+  std::uint64_t floatElements = 0;
+  std::uint64_t discreteElements = 0;
+  std::uint64_t unownedStateMissing = 0;
+  std::uint64_t unownedStateCaptured = 0;
+  // Physical fixed-capacity state slots outside the frozen valid region are
+  // retained by the provider and exported by the reference but are not
+  // semantic state; the count below records them instead of hiding them.
+  std::uint64_t uncomparedStateElements = 0;
+  double maxAbsError = 0;
+  std::map<std::string, std::uint64_t> coverage;
+  NativeJson steps = NativeJson::array();
+};
+
+std::string
+deepSeekErrorText(double value)
+{
+  std::ostringstream text;
+  text.precision(9);
+  text << value;
+  return text.str();
+}
+
+void
+deepSeekCompareTensor(const std::string& context, const DeepSeekReferenceTensor& expected,
+                      const std::uint8_t* data, const DeepSeekCapturedTensor& observed,
+                      double atol, double rtol, std::uint64_t compareElements,
+                      bool continueOnMismatch, std::vector<std::string>& mismatches,
+                      DeepSeekComparison& comparison)
+{
+  // Structural mismatches cannot be compared element-wise; they always end
+  // this tensor. Element mismatches are recorded and skipped in diagnostic
+  // mode so the complete census is visible.
+  const auto structural = [&] (const std::string& reason) {
+    if (continueOnMismatch) {
+      mismatches.push_back(reason);
+      return;
+    }
+    deepSeekFailure(reason);
+  };
+  const auto elementFailure = [&] (const std::string& reason) {
+    if (continueOnMismatch) {
+      mismatches.push_back(reason);
+      return;
+    }
+    deepSeekFailure(reason);
+  };
+  if (expected.shape != observed.shape) {
+    structural("shape-mismatch:" + context);
+    return;
+  }
+  if (expected.dtype != observed.dtype) {
+    structural("dtype-mismatch:" + context);
+    return;
+  }
+  if (observed.values.size() != expected.elements ||
+      compareElements > expected.elements) {
+    structural("element-count:" + context);
+    return;
+  }
+  comparison.uncomparedStateElements += expected.elements - compareElements;
+  if (expected.dtype != "float32" && expected.dtype != "int64" &&
+      expected.dtype != "int32") {
+    structural("reference-dtype:" + context);
+    return;
+  }
+  for (std::size_t index = 0; index < compareElements; ++index) {
+    const auto actual = observed.values[index];
+    if (!std::isfinite(actual)) {
+      elementFailure("nonfinite-observation:" + context);
+      continue;
+    }
+    if (expected.dtype == "float32") {
+      float stored = 0;
+      std::memcpy(&stored, data + index * sizeof(stored), sizeof(stored));
+      const auto reference = static_cast<double>(stored);
+      if (!std::isfinite(reference)) {
+        elementFailure("nonfinite-reference:" + context);
+        continue;
+      }
+      const auto tolerance = atol + rtol * std::abs(reference);
+      const auto error = std::abs(actual - reference);
+      if (!(error <= tolerance))
+        elementFailure("float-mismatch:" + context + ":index=" +
+                       std::to_string(index) + ":error=" +
+                       deepSeekErrorText(error) + ":tolerance=" +
+                       deepSeekErrorText(tolerance));
+      comparison.maxAbsError = std::max(comparison.maxAbsError, error);
+      ++comparison.floatElements;
+    }
+    else if (expected.dtype == "int64") {
+      std::int64_t reference = 0;
+      std::memcpy(&reference, data + index * sizeof(reference), sizeof(reference));
+      constexpr double EXACT_INTEGER_LIMIT = 9007199254740992.0;
+      if (std::abs(static_cast<double>(reference)) >= EXACT_INTEGER_LIMIT ||
+          actual != static_cast<double>(reference))
+        elementFailure("discrete-mismatch:" + context + ":index=" +
+                       std::to_string(index) + ":actual=" + deepSeekErrorText(actual) +
+                       ":reference=" +
+                       deepSeekErrorText(static_cast<double>(reference)));
+      ++comparison.discreteElements;
+    }
+    else {
+      std::int32_t reference = 0;
+      std::memcpy(&reference, data + index * sizeof(reference), sizeof(reference));
+      if (actual != static_cast<double>(reference))
+        elementFailure("discrete-mismatch:" + context + ":index=" +
+                       std::to_string(index));
+      ++comparison.discreteElements;
+    }
+    ++comparison.elements;
+  }
+  comparison.coverage[expected.kind] += compareElements;
+}
+
+void
+deepSeekLoadCaptureDirectory(const std::filesystem::path& directory,
+                             const std::string& provider,
+                             std::vector<std::pair<NativeJson, std::uint64_t>>& records)
+{
+  if (!directory.is_absolute())
+    deepSeekFailure("capture-directory-path");
+  struct stat info{};
+  if (::lstat(directory.c_str(), &info) != 0)
+    deepSeekFailure("capture-directory-missing");
+  if (!S_ISDIR(info.st_mode) || info.st_uid != ::getuid() ||
+      (info.st_mode & 0777) != 0700 ||
+      std::filesystem::canonical(directory) != directory.lexically_normal())
+    deepSeekFailure("capture-directory-private");
+  std::size_t files = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+    struct stat fileInfo{};
+    if (++files > MAX_DEEPSEEK_CAPTURE_RECORDS ||
+        ::lstat(entry.path().c_str(), &fileInfo) != 0 || !S_ISREG(fileInfo.st_mode) ||
+        fileInfo.st_uid != ::getuid() || (fileInfo.st_mode & 0777) != 0600 ||
+        fileInfo.st_size <= 0)
+      deepSeekFailure("capture-record-file");
+    const auto bytes = deepSeekReadBinary(entry.path(), 16ULL << 20, "capture-record");
+    NativeJson document;
+    try {
+      document = ndnsf::di::nativeParseJson(std::string(bytes.begin(), bytes.end()));
+    }
+    catch (const std::exception&) {
+      deepSeekFailure("capture-record-json");
+    }
+    if (!document.is_object() ||
+        document.value("schema", "") != "ndnsf-di-kv-complete-v1" ||
+        document.value("provider", "") != provider ||
+        !document.contains("record") || !document.at("record").is_object())
+      deepSeekFailure("capture-record-schema");
+    records.emplace_back(std::move(document), static_cast<std::uint64_t>(bytes.size()));
+  }
+  if (files == 0)
+    deepSeekFailure("capture-directory-empty");
+}
+
+NativeJson
+validateIndependentDeepSeekDeployment(
+  const std::filesystem::path& root, const NativeJson& config, const NativeJson& state,
+  const std::string& boot, const std::string& digest, const std::string& requesterId,
+  const std::filesystem::path& requesterRoot, const NativeJson& requesterConfig,
+  const std::filesystem::path& referenceIndexPath, bool continueOnMismatch)
+{
+  if (referenceIndexPath.empty())
+    deepSeekFailure("independent-reference-required");
+  if (state.contains("job_id"))
+    deepSeekFailure("independent-slurm-not-supported");
+  const auto& request = requesterConfig.at("request");
+  if (!request.contains("independent_requests") ||
+      !request.at("independent_requests").is_boolean() ||
+      request.at("independent_requests") != true)
+    deepSeekFailure("independent-requests-marker");
+  if (request.value("generation_mode", "") != "TOKEN_STREAMING")
+    deepSeekFailure("independent-generation-mode");
+  if (requesterConfig.contains("conversation") || requesterConfig.contains("kv_handoff"))
+    deepSeekFailure("independent-conversation-or-handoff");
+  if (!requesterConfig.contains("statistics_file") ||
+      !requesterConfig.at("statistics_file").is_string())
+    deepSeekFailure("independent-statistics-file");
+  const auto& turns = requesterConfig.at("turns");
+  if (!turns.is_array() || turns.size() != 2)
+    deepSeekFailure("independent-turn-count");
+  for (const auto& turn : turns) {
+    if (!turn.is_object())
+      deepSeekFailure("independent-turn-shape");
+    for (const auto* field : {"input_file", "options_file", "output_file"}) {
+      if (!turn.contains(field) || !turn.at(field).is_string() ||
+          turn.at(field).get<std::string>().empty())
+        deepSeekFailure("independent-turn-fields");
+    }
+    for (const auto* field : {"conversation_id", "parent_state_file",
+                              "parent_checkpoint_digest", "checkpoint_output_file",
+                              "parent_context_epoch"}) {
+      if (turn.contains(field))
+        deepSeekFailure("independent-turn-conversation-fields");
+    }
+  }
+  if (!requesterConfig.contains("fixed_placement"))
+    deepSeekFailure("independent-placement-required");
+  const auto& placement = requesterConfig.at("fixed_placement").at("role_providers");
+  if (!placement.is_object() || placement.empty())
+    deepSeekFailure("independent-placement");
+  std::map<std::string, std::string> roleProviders;
+  for (auto entry = placement.begin(); entry != placement.end(); ++entry) {
+    if (!entry.value().is_string() || entry.value().get<std::string>().empty())
+      deepSeekFailure("independent-placement");
+    roleProviders.emplace(entry.key(), entry.value().get<std::string>());
+  }
+  if (!requesterConfig.contains("catalog") ||
+      !requesterConfig.at("catalog").contains("splitter") ||
+      !requesterConfig.at("catalog").contains("state_inputs") ||
+      !requesterConfig.at("catalog").contains("state_outputs"))
+    deepSeekFailure("independent-catalog");
+  const auto& catalog = requesterConfig.at("catalog");
+  const auto& splitter = catalog.at("splitter");
+  if (splitter.value("kind", "") != "DEEPSEEK_V41")
+    deepSeekFailure("independent-catalog-family");
+  const auto& catalogRoles = splitter.at("roles");
+  if (!catalogRoles.is_array() || catalogRoles.empty() || catalogRoles.size() > 2 ||
+      catalogRoles.size() != roleProviders.size())
+    deepSeekFailure("independent-catalog-roles");
+  std::vector<std::string> roleOrder;
+  for (const auto& role : catalogRoles) {
+    if (!role.is_string())
+      deepSeekFailure("independent-catalog-roles");
+    const auto name = role.get<std::string>();
+    if (!roleProviders.count(name))
+      deepSeekFailure("independent-catalog-roles");
+    roleOrder.push_back(name);
+  }
+  // The requester configuration written to evidence must be the frozen
+  // deployment configuration with only its derived runtime paths removed.
+  auto boundRequester = requesterConfig;
+  auto expectedRequester = config.at("requester");
+  if (expectedRequester.contains("model_input") &&
+      expectedRequester.at("model_input").value("mode", "") == "source-cache") {
+    const auto& input = expectedRequester.at("model_input");
+    expectedRequester["cache_compatibility"] = NativeJson{
+      {"enabled", true}, {"source_directory", input.at("source_directory")},
+      {"source_namespace", input.at("source_namespace")}};
+    expectedRequester.erase("model_input");
+  }
+  const auto requesterStatisticsPath =
+    requesterConfig.at("statistics_file").get<std::string>();
+  if (!config.at("requester").contains("statistics_file")) {
+    if (std::filesystem::path(requesterStatisticsPath) !=
+        requesterRoot / (requesterId + "-statistics.jsonl"))
+      deepSeekFailure("independent-statistics-path");
+    boundRequester.erase("statistics_file");
+  }
+  if (expectedRequester != boundRequester)
+    deepSeekFailure("independent-requester-configuration");
+
+  DeepSeekReference reference;
+  loadDeepSeekReference(referenceIndexPath, reference);
+
+  // Request plan: exactly two turns, distinct requestIds, completion order.
+  const auto requester = readStatistics(requesterStatisticsPath,
+    "ndnsf-di-native-requester-statistics-v1", 2, false);
+  std::vector<std::string> requestIds;
+  std::vector<std::string> requestPlans;
+  std::uint64_t previousFinish = 0;
+  for (unsigned round = 0; round < 2; ++round) {
+    const auto& row = requester.requests.at(round);
+    const auto requestId = row.at("requestId").get<std::string>();
+    const auto plan = row.at("planDigest").get<std::string>();
+    if (nonnegativeInteger(row.at("turn")) != round || row.at("completed") != true ||
+        requestId.empty() || plan.empty() ||
+        std::find(requestIds.begin(), requestIds.end(), requestId) != requestIds.end())
+      deepSeekFailure("independent-request-statistics:turn=" + std::to_string(round));
+    const auto interval = *statisticsInterval(row, "startedSteadyNs", "finishedSteadyNs");
+    if (round != 0 && interval.first < previousFinish)
+      deepSeekFailure("independent-request-order");
+    previousFinish = interval.second;
+    if (row.value("streaming", false) != true ||
+        row.value("terminalSeen", false) != true ||
+        row.value("checkpointWritten", true) != false)
+      deepSeekFailure("independent-request-progress:turn=" + std::to_string(round));
+    requestIds.push_back(requestId);
+    requestPlans.push_back(plan);
+  }
+
+  // Provider statistics: every configured Provider serves exactly one fixed
+  // role and exactly one request row per turn.
+  struct ProviderEvidence
+  {
+    std::string actor;
+    std::string identity;
+    std::string statisticsPath;
+    StatisticsRows rows;
+  };
+  std::vector<ProviderEvidence> providers;
+  std::set<std::string> providerIdentities;
+  for (const auto& actor : config.at("actors")) {
+    if (actor.at("kind") != "provider")
+      continue;
+    const auto id = actor.at("id").get<std::string>();
+    const auto identity = actor.at("identity").get<std::string>();
+    if (!providerIdentities.insert(identity).second)
+      deepSeekFailure("independent-provider-identity");
+    const auto roleCount = std::count_if(roleProviders.begin(), roleProviders.end(),
+      [&] (const auto& entry) { return entry.second == identity; });
+    if (roleCount != 1)
+      deepSeekFailure("independent-provider-role-count");
+    ProviderEvidence evidence;
+    evidence.actor = id;
+    evidence.identity = identity;
+    evidence.statisticsPath = actor.contains("parameters")
+      ? actor.at("parameters").value("statistics-file",
+          (root / (id + "-statistics.jsonl")).string())
+      : (root / (id + "-statistics.jsonl")).string();
+    evidence.rows = readStatistics(evidence.statisticsPath,
+      "ndnsf-di-native-request-statistics-v1", 2, true, false, 1);
+    if (evidence.rows.provider != identity)
+      deepSeekFailure("independent-provider-identity");
+    providers.push_back(std::move(evidence));
+  }
+  if (providers.size() != roleProviders.size())
+    deepSeekFailure("independent-provider-coverage");
+
+  std::vector<DeepSeekRoleObservation> observations;
+  for (unsigned round = 0; round < 2; ++round) {
+    std::map<std::string, std::string> observedPlacement;
+    for (auto& provider : providers) {
+      const auto& row = provider.rows.requests.at(round);
+      validateProviderStatistics(provider.rows, row, requestIds.at(round),
+                                 requestPlans.at(round), provider.identity);
+      const auto role = row.at("role").get<std::string>();
+      if (role.empty() || !roleProviders.count(role) ||
+          roleProviders.at(role) != provider.identity ||
+          !observedPlacement.emplace(role, provider.identity).second)
+        deepSeekFailure("independent-role-placement:turn=" + std::to_string(round));
+      DeepSeekRoleObservation observation;
+      observation.round = round;
+      observation.role = role;
+      observation.providerIdentity = provider.identity;
+      observation.providerActor = provider.actor;
+      observation.statisticsPath = provider.statisticsPath;
+      observation.providerBootId = provider.rows.boot;
+      observation.row = &row;
+      observations.push_back(std::move(observation));
+    }
+    if (observedPlacement.size() != roleProviders.size())
+      deepSeekFailure("independent-role-coverage:turn=" + std::to_string(round));
+  }
+
+  // A single source-defined stage exports one whole artifact; a two-stage
+  // split exports the reference's stage artifacts in splitter order.
+  std::map<std::string, std::string> roleArtifacts;
+  for (std::size_t index = 0; index < roleOrder.size(); ++index) {
+    roleArtifacts.emplace(roleOrder[index],
+      roleOrder.size() == 1 ? "full" : "role" + std::to_string(index));
+  }
+
+  struct TurnEvidence
+  {
+    std::vector<std::int64_t> inputTokens;
+    std::vector<std::int64_t> outputTokens;
+    std::uint64_t generatedTokens = 0;
+    std::uint64_t epochs = 0;
+    NativeJson options;
+    std::vector<std::string> stateInputs;
+    std::string caseName;
+  };
+  std::vector<TurnEvidence> turnEvidence;
+  std::set<std::string> caseNames;
+  std::set<std::string> generationIds;
+  for (unsigned round = 0; round < 2; ++round) {
+    const auto& turn = turns.at(round);
+    const auto optionsPath = deepSeekTurnPath(requesterRoot, turn.at("options_file"));
+    const auto outputPath = deepSeekTurnPath(requesterRoot, turn.at("output_file"));
+    const auto inputPath = deepSeekTurnPath(requesterRoot, turn.at("input_file"));
+    const auto options = readJson(optionsPath);
+    const auto output = readJson(outputPath);
+    // Independent requests have no checkpoint pass, so the conversation
+    // statistic branch of validateGenerationOutput does not apply; the same
+    // streaming/event facts are checked explicitly below.
+    const auto generation = validateGenerationOutput(request, options, output, true,
+                                                    nullptr);
+    if (nonnegativeInteger(requester.requests.at(round).at("observedEvents")) !=
+        generation.at("generatedTokens").get<std::uint64_t>())
+      deepSeekFailure("independent-stream-statistics:turn=" + std::to_string(round));
+    if (options.value("outputMode", "") != "TOKEN_STREAMING" ||
+        options.value("tokenInputName", "") != "input_ids" ||
+        options.value("useCache", false) != true ||
+        !options.contains("sampling") || !options.at("sampling").is_object() ||
+        options.at("sampling").value("mode", "") != "Greedy" ||
+        options.at("sampling").value("temperature", -1.0) != 0.0 ||
+        options.at("sampling").value("topK", -1) != 1 ||
+        !options.contains("generationId") || !options.at("generationId").is_string() ||
+        options.at("generationId").get<std::string>().empty())
+      deepSeekFailure("independent-generation-options:turn=" + std::to_string(round));
+    if (!generationIds.insert(options.at("generationId").get<std::string>()).second)
+      deepSeekFailure("independent-generation-id");
+    TurnEvidence evidence;
+    evidence.options = options;
+    evidence.generatedTokens = generation.at("generatedTokens").get<std::uint64_t>();
+    const auto& stateInputs = options.at("stateInputNames");
+    if (!stateInputs.is_array() || stateInputs.empty())
+      deepSeekFailure("independent-state-contract:turn=" + std::to_string(round));
+    for (const auto& name : stateInputs) {
+      if (!name.is_string() || name.get<std::string>().empty())
+        deepSeekFailure("independent-state-contract:turn=" + std::to_string(round));
+      evidence.stateInputs.push_back(name.get<std::string>());
+    }
+    // Input bundle: exactly one int64 input_ids tensor and no other inputs.
+    const auto bytes = deepSeekReadBinary(inputPath, 16ULL << 20, "turn-input");
+    const auto tensors = ndnsf::di::decodeTensorBundle(
+      std::vector<std::uint8_t>(bytes.begin(), bytes.end()));
+    unsigned inputTensors = 0;
+    for (const auto& tensor : tensors) {
+      if (tensor.name != "input_ids")
+        continue;
+      ++inputTensors;
+      if (tensor.elementType != ndnsf::di::TensorElementType::Int64 ||
+          tensor.shape.size() != 2 || tensor.shape.front() != 1 ||
+          tensor.shape.back() <= 0 ||
+          tensor.payload.size() != static_cast<std::size_t>(tensor.shape.back()) * 8)
+        deepSeekFailure("independent-input-layout:turn=" + std::to_string(round));
+      for (std::size_t offset = 0; offset < tensor.payload.size(); offset += 8) {
+        std::uint64_t token = 0;
+        for (unsigned byte = 0; byte < 8; ++byte)
+          token |= std::uint64_t(tensor.payload[offset + byte]) << (byte * 8);
+        if (token > INT64_MAX)
+          deepSeekFailure("independent-input-token");
+        evidence.inputTokens.push_back(static_cast<std::int64_t>(token));
+      }
+    }
+    if (inputTensors != 1)
+      deepSeekFailure("independent-input-count:turn=" + std::to_string(round));
+    if (!output.contains("tokenIds") || !output.at("tokenIds").is_array() ||
+        output.at("tokenIds").size() != evidence.generatedTokens)
+      deepSeekFailure("independent-output-count:turn=" + std::to_string(round));
+    for (const auto& token : output.at("tokenIds"))
+      evidence.outputTokens.push_back(token.get<std::int64_t>());
+    // Case selection is by the frozen prompt tokens, not by a caller-provided
+    // name: the deployed workload has to match one independent reference case.
+    const DeepSeekReferenceCase* matched = nullptr;
+    for (const auto& candidate : reference.cases) {
+      if (candidate.second.prompt != evidence.inputTokens)
+        continue;
+      if (matched)
+        deepSeekFailure("independent-reference-case-ambiguous");
+      matched = &candidate.second;
+    }
+    if (!matched)
+      deepSeekFailure("independent-reference-case-missing:turn=" + std::to_string(round));
+    if (matched->expectedTokens != evidence.outputTokens)
+      deepSeekFailure("independent-token-mismatch:turn=" + std::to_string(round));
+    evidence.epochs = matched->expectedTokens.size();
+    if (evidence.generatedTokens != evidence.epochs)
+      deepSeekFailure("independent-reference-output-count");
+    evidence.caseName = matched->name;
+    if (!caseNames.insert(matched->name).second)
+      deepSeekFailure("independent-reference-case-reused");
+    for (const auto& [artifact, parsedArtifact] : matched->artifacts) {
+      if (parsedArtifact.steps.size() != evidence.epochs)
+        deepSeekFailure("independent-reference-step-count:case=" + matched->name +
+                        ":artifact=" + artifact);
+      for (const auto& step : parsedArtifact.steps) {
+        if (step.seq != (step.step == 0 ? evidence.inputTokens.size() : 1U))
+          deepSeekFailure("independent-reference-step-input:case=" + matched->name);
+      }
+    }
+    turnEvidence.push_back(std::move(evidence));
+  }
+
+  // Provider execution evidence: each observation is the actual process the
+  // deployment launched for that role, and it executed this request's lineage.
+  const auto& launches = state.at("launches");
+  for (const auto& observation : observations) {
+    const auto& row = *observation.row;
+    if (!row.contains("finalExecutionEvidence") ||
+        row.at("finalExecutionEvidence").is_null())
+      deepSeekFailure("independent-execution-evidence:role=" + observation.role);
+    const auto evidence =
+      ndnsf::di::executionEvidenceFromJson(row.at("finalExecutionEvidence").dump());
+    const auto launch = std::find_if(launches.begin(), launches.end(),
+      [&] (const auto& item) { return item.at("id") == observation.providerActor; });
+    const auto admittedModel = row.at("admittedModelDigest").get<std::string>();
+    const auto admittedArtifact = row.at("admittedArtifactDigest").get<std::string>();
+    const auto artifact = evidence.artifactDigests.find(observation.role);
+    if (launch == launches.end() || evidence.processId == 0 ||
+        evidence.processId != nonnegativeInteger(launch->at("proof").at("pid")) ||
+        admittedModel.empty() || admittedArtifact.empty() ||
+        evidence.providerName != observation.providerIdentity ||
+        evidence.providerBootId != observation.providerBootId ||
+        evidence.requestId != requestIds.at(observation.round) ||
+        evidence.planDigest != requestPlans.at(observation.round) ||
+        evidence.attemptEpoch != nonnegativeInteger(row.at("attemptEpoch")) ||
+        !evidence.realCompute || !evidence.executionCompleted ||
+        evidence.exactForwardCacheHit || evidence.modelDigest != admittedModel ||
+        artifact == evidence.artifactDigests.end() ||
+        artifact->second != admittedArtifact ||
+        evidence.roles != std::vector<std::string>{observation.role})
+      deepSeekFailure("independent-execution-evidence:role=" + observation.role);
+    if (nonnegativeInteger(row.at("epochsExecuted")) !=
+        turnEvidence.at(observation.round).epochs)
+      deepSeekFailure("independent-epoch-count:role=" + observation.role);
+  }
+  for (unsigned round = 0; round < 2; ++round) {
+    unsigned publishers = 0;
+    for (const auto& observation : observations) {
+      if (observation.round != round)
+        continue;
+      const auto events = nonnegativeInteger(observation.row->at("eventsPublished"));
+      if (events != 0) {
+        ++publishers;
+        if (events != turnEvidence.at(round).generatedTokens)
+          deepSeekFailure("independent-event-count");
+      }
+    }
+    if (publishers != 1)
+      deepSeekFailure("independent-event-coverage");
+  }
+
+  // Captures: bounded, private, and bound to the authenticated request,
+  // role, epoch and session of the Provider statistics.
+  std::map<std::tuple<unsigned, std::string, std::uint64_t, std::string>,
+           DeepSeekCapturedTensor> captured;
+  std::map<std::string, std::uint64_t> requestCaptureBytes;
+  std::uint64_t captureRecords = 0;
+  for (const auto& provider : providers) {
+    std::vector<std::pair<NativeJson, std::uint64_t>> records;
+    deepSeekLoadCaptureDirectory(
+      std::filesystem::path(provider.statisticsPath + ".kv-complete"),
+      provider.identity, records);
+    for (auto& [document, bytes] : records) {
+      ++captureRecords;
+      const auto& record = document.at("record");
+      if (!record.is_object() || !record.contains("requestId") ||
+          !record.at("requestId").is_string() || !record.contains("role") ||
+          !record.at("role").is_string() || !record.contains("providerBootId") ||
+          !record.contains("attemptEpoch") || !record.contains("inferenceEpoch") ||
+          !record.contains("sessionId") || !record.contains("planDigest") ||
+          !record.contains("transitionKind") ||
+          !record.contains("logicalPrefixTokenCount"))
+        deepSeekFailure("independent-capture-fields");
+      const auto requestId = record.at("requestId").get<std::string>();
+      const auto round = static_cast<unsigned>(
+        std::find(requestIds.begin(), requestIds.end(), requestId) - requestIds.begin());
+      if (round >= requestIds.size())
+        deepSeekFailure("independent-capture-request");
+      const auto observation = std::find_if(observations.begin(), observations.end(),
+        [&] (const auto& item) {
+          return item.round == round && item.providerIdentity == provider.identity;
+        });
+      if (observation == observations.end())
+        deepSeekFailure("independent-capture-provider");
+      const auto& row = *observation->row;
+      const auto epoch = nonnegativeInteger(record.at("inferenceEpoch"));
+      const auto transition = record.at("transitionKind").get<std::string>();
+      if (record.at("role") != observation->role ||
+          record.at("providerBootId") != provider.rows.boot ||
+          record.at("attemptEpoch") != row.at("attemptEpoch") ||
+          record.at("planDigest") != requestPlans.at(round) ||
+          epoch >= nonnegativeInteger(row.at("epochsExecuted")) ||
+          record.at("sessionId") != row.at("runtimeMetrics").at(epoch)
+            .at("lastBackendExecution").at("sessionId") ||
+          nonnegativeInteger(record.at("logicalPrefixTokenCount")) !=
+            nonnegativeInteger(row.at("cacheObservations").at(epoch)
+              .at("representedPrefixTokenCount")) ||
+          transition != (epoch == 0 ? "PREFILL" : "DECODE"))
+        deepSeekFailure("independent-capture-binding:role=" + observation->role +
+                        ":epoch=" + std::to_string(epoch));
+      auto& requestBytes = requestCaptureBytes[requestId];
+      requestBytes += bytes;
+      if (requestBytes > MAX_DEEPSEEK_CAPTURE_REQUEST_BYTES)
+        deepSeekFailure("independent-capture-request-bound:turn=" + std::to_string(round));
+      const bool stateChannel = record.contains("tensors") && !record.contains("logits");
+      if (stateChannel == record.contains("logits"))
+        deepSeekFailure("independent-capture-channel");
+      const auto& array = stateChannel ? record.at("tensors") : record.at("logits");
+      if (!array.is_array() || array.empty() || array.size() > 256)
+        deepSeekFailure("independent-capture-channel-size");
+      if (!stateChannel && array.size() != 1)
+        deepSeekFailure("independent-capture-output-size");
+      for (const auto& tensor : array) {
+        DeepSeekCapturedTensor parsed;
+        if (!tensor.is_object() || !tensor.contains("inputName") ||
+            !tensor.at("inputName").is_string() || !tensor.contains("elementType") ||
+            !tensor.at("elementType").is_string() || !tensor.contains("shape") ||
+            !tensor.contains("values") || !tensor.at("values").is_array())
+          deepSeekFailure("independent-capture-tensor");
+        parsed.rawName = tensor.at("inputName").get<std::string>();
+        parsed.dtype = tensor.at("elementType").get<std::string>();
+        parsed.shape = deepSeekIntegerArray(tensor.at("shape"), "capture-shape");
+        if (parsed.rawName.empty() || parsed.rawName.size() > 1024 ||
+            deepSeekShapeElements(parsed.shape, parsed.rawName) !=
+              tensor.at("values").size())
+          deepSeekFailure("independent-capture-shape:" + parsed.rawName);
+        if (parsed.dtype != "float32" && parsed.dtype != "float16" &&
+            parsed.dtype != "int64" && parsed.dtype != "int32")
+          deepSeekFailure("independent-capture-dtype:" + parsed.rawName);
+        for (const auto& value : tensor.at("values")) {
+          if (!value.is_number())
+            deepSeekFailure("independent-capture-value:" + parsed.rawName);
+          const auto number = value.get<double>();
+          if (!std::isfinite(number))
+            deepSeekFailure("independent-capture-value:" + parsed.rawName);
+          parsed.values.push_back(number);
+        }
+        parsed.channel = stateChannel ? "state" : "output";
+        parsed.round = round;
+        parsed.role = observation->role;
+        parsed.epoch = epoch;
+        if (stateChannel) {
+          const auto& allowed = turnEvidence.at(round).stateInputs;
+          if (std::find(allowed.begin(), allowed.end(), parsed.rawName) == allowed.end())
+            deepSeekFailure("independent-capture-state-owner:" + parsed.rawName +
+                            ":role=" + observation->role);
+          const auto& catalogStates = catalog.at("state_inputs").at(observation->role);
+          bool catalogOwned = false;
+          for (auto slot = catalogStates.begin(); slot != catalogStates.end(); ++slot)
+            for (const auto& name : slot.value())
+              catalogOwned = catalogOwned || name == parsed.rawName;
+          if (!catalogOwned)
+            deepSeekFailure("independent-capture-state-owner:" + parsed.rawName +
+                            ":role=" + observation->role);
+        }
+        const auto key = std::make_tuple(round, observation->role, epoch,
+                                         deepSeekNormalizedName(parsed.rawName));
+        if (!captured.emplace(key, std::move(parsed)).second)
+          deepSeekFailure("independent-capture-duplicate:role=" + observation->role +
+                          ":epoch=" + std::to_string(epoch));
+      }
+    }
+  }
+  if (captured.empty())
+    deepSeekFailure("independent-capture-empty");
+
+  // Numeric comparison against the independent NumPy reference. Diagnostic
+  // mode continues past element mismatches to report the complete census; the
+  // receipt still FAILs and the process still exits non-zero.
+  DeepSeekComparison comparison;
+  std::vector<std::string> mismatches;
+  std::set<std::tuple<unsigned, std::string, std::uint64_t, std::string>> consumed;
+  for (const auto& observation : observations) {
+    const auto& turn = turnEvidence.at(observation.round);
+    const auto artifactName = roleArtifacts.at(observation.role);
+    const auto& matched = reference.cases.at(turn.caseName);
+    const auto parsedArtifact = matched.artifacts.find(artifactName);
+    if (parsedArtifact == matched.artifacts.end())
+      deepSeekFailure("independent-reference-artifact-missing:" + artifactName);
+    std::set<std::string> ownedState;
+    for (const auto& name : turn.stateInputs)
+      ownedState.insert(name);
+    for (const auto& step : parsedArtifact->second.steps) {
+      const auto epoch = step.step;
+      const std::vector<std::int64_t> expectedInput = epoch == 0 ? turn.inputTokens :
+        std::vector<std::int64_t>{turn.outputTokens.at(
+          static_cast<std::size_t>(epoch - 1))};
+      if (step.inputIds != expectedInput || step.seq != expectedInput.size())
+        deepSeekFailure("independent-step-input:role=" + observation.role +
+                        ":epoch=" + std::to_string(epoch));
+      std::uint64_t stepElements = 0;
+      const DeepSeekReferenceTensor* expectedLogits = nullptr;
+      // The reference exports fixed-capacity state; only its frozen valid
+      // window is semantic. Valid extents come from the same reference: each
+      // layer's absolute window cursor is one of the exported state tensors.
+      std::map<std::string, std::int64_t> referenceCursors;
+      const auto endsWith = [] (const std::string& value, const std::string& suffix) {
+        return value.size() > suffix.size() &&
+          value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
+      };
+      for (const auto& tensor : step.tensors) {
+        if (tensor.kind != "state" || tensor.dtype != "int64" ||
+            !endsWith(tensor.normalized, ".window_cursor"))
+          continue;
+        std::int64_t cursor = 0;
+        std::memcpy(&cursor, step.bin.data() + tensor.offset, sizeof(cursor));
+        referenceCursors.emplace(tensor.normalized, cursor);
+      }
+      for (const auto& expected : step.tensors) {
+        const bool owned = expected.kind == "state" &&
+          ownedState.count(expected.normalized) != 0;
+        // The assembled artifact exposes its head tensor as the generic
+        // result output name "logits", while the independent reference names
+        // the exported graph output. The head has no other output candidate in
+        // one artifact, so this mapping is unique per step.
+        const auto key = std::make_tuple(observation.round, observation.role, epoch,
+                                         expected.normalized);
+        auto found = captured.find(key);
+        if (found == captured.end() && expected.kind == "logits" &&
+            parsedArtifact->second.hasLogits)
+          found = captured.find(std::make_tuple(observation.round, observation.role, epoch,
+                                                std::string("logits")));
+        const std::string expectedChannel = owned ? "state" : "output";
+        if (found == captured.end()) {
+          if (expected.kind == "state" && !owned) {
+            ++comparison.unownedStateMissing;
+            continue;
+          }
+          deepSeekFailure("independent-tensor-missing:" + expected.name +
+                          ":role=" + observation.role +
+                          ":epoch=" + std::to_string(epoch));
+        }
+        if (found->second.channel != expectedChannel)
+          deepSeekFailure("independent-tensor-channel:" + expected.name);
+        if (!consumed.insert(found->first).second)
+          deepSeekFailure("independent-tensor-duplicate:" + expected.name);
+        if (expected.kind == "logits")
+          expectedLogits = &expected;
+        if (expected.kind == "state" && expectedChannel == "output")
+          ++comparison.unownedStateCaptured;
+        std::uint64_t compareElements = expected.elements;
+        const auto& normalized = expected.normalized;
+        const bool window = normalized.size() > 10 &&
+          normalized.compare(normalized.size() - 10, 10, ".window_kv") == 0;
+        const bool pending = (normalized.size() > 9 &&
+          normalized.compare(normalized.size() - 9, 9, ".kv_state") == 0) ||
+          (normalized.size() > 12 &&
+           normalized.compare(normalized.size() - 12, 12, ".score_state") == 0);
+        if (expected.kind == "state" && (window || pending)) {
+          const auto dot = normalized.rfind('.');
+          if (dot == std::string::npos)
+            deepSeekFailure("independent-state-layer:" + normalized);
+          const auto layerEnd = dot;
+          const auto layerStart = normalized.rfind('.', layerEnd - 1);
+          if (layerStart == std::string::npos)
+            deepSeekFailure("independent-state-layer:" + normalized);
+          const auto cursor = referenceCursors.find(
+            normalized.substr(0, layerStart) +
+            normalized.substr(layerStart, layerEnd - layerStart) +
+            ".window_cursor");
+          if (cursor == referenceCursors.end() || expected.shape.size() != 3 ||
+              expected.shape.at(0) != 1)
+            deepSeekFailure("independent-reference-cursor:" + normalized);
+          const auto cursorValue = static_cast<std::uint64_t>(
+            std::max<std::int64_t>(cursor->second, 0));
+          std::uint64_t rows = 0;
+          if (window)
+            rows = std::min<std::uint64_t>(cursorValue,
+              static_cast<std::uint64_t>(expected.shape.at(1)));
+          else
+            rows = cursorValue % static_cast<std::uint64_t>(expected.shape.at(1));
+          compareElements = rows * static_cast<std::uint64_t>(expected.shape.at(2));
+        }
+        deepSeekCompareTensor("role=" + observation.role + ":epoch=" +
+                              std::to_string(epoch) + ":tensor=" + expected.name,
+                              expected, step.bin.data() + expected.offset,
+                              found->second, reference.atol, reference.rtol,
+                              compareElements, continueOnMismatch, mismatches,
+                              comparison);
+        stepElements += compareElements;
+      }
+      // The captured logits of the artifact that owns the head must decode the
+      // frozen greedy token of this step.
+      if (parsedArtifact->second.hasLogits) {
+        if (!expectedLogits)
+          deepSeekFailure("independent-reference-logits-missing:role=" +
+                          observation.role);
+        auto logits = captured.find(std::make_tuple(observation.round,
+          observation.role, epoch, expectedLogits->normalized));
+        if (logits == captured.end())
+          logits = captured.find(std::make_tuple(observation.round,
+            observation.role, epoch, std::string("logits")));
+        if (logits == captured.end())
+          deepSeekFailure("independent-logits-missing:role=" + observation.role);
+        const auto& shape = expectedLogits->shape;
+        if (shape.size() != 3 || shape.front() != 1 || shape.back() <= 0 ||
+            static_cast<std::uint64_t>(shape.at(1)) != step.seq ||
+            logits->second.values.size() !=
+              static_cast<std::size_t>(step.seq) * static_cast<std::size_t>(shape.back()))
+          deepSeekFailure("independent-logits-shape:role=" + observation.role);
+        const auto vocabulary = static_cast<std::size_t>(shape.back());
+        const auto last = static_cast<std::size_t>(step.seq - 1) * vocabulary;
+        std::size_t best = 0;
+        for (std::size_t index = 1; index < vocabulary; ++index) {
+          if (logits->second.values[last + index] > logits->second.values[last + best])
+            best = index;
+        }
+        if (static_cast<std::int64_t>(best) != step.expectedToken)
+          deepSeekFailure("independent-logits-token:role=" + observation.role +
+                          ":epoch=" + std::to_string(epoch));
+      }
+      comparison.steps.push_back(NativeJson{{"round", observation.round},
+        {"role", observation.role}, {"artifact", artifactName}, {"epoch", epoch},
+        {"elements", stepElements}, {"expectedToken", step.expectedToken}});
+    }
+  }
+  for (const auto& [key, value] : captured) {
+    if (!consumed.count(key))
+      deepSeekFailure("independent-tensor-unexpected:" + std::get<3>(key));
+  }
+  if (comparison.elements == 0)
+    deepSeekFailure("independent-coverage-zero");
+
+  NativeJson requestReceipt = NativeJson::array();
+  for (unsigned round = 0; round < 2; ++round) {
+    requestReceipt.push_back(NativeJson{{"turn", round},
+      {"requestId", requestIds.at(round)}, {"planDigest", requestPlans.at(round)},
+      {"case", turnEvidence.at(round).caseName},
+      {"inputTokens", turnEvidence.at(round).inputTokens},
+      {"expectedTokens",
+        reference.cases.at(turnEvidence.at(round).caseName).expectedTokens},
+      {"generatedTokens", turnEvidence.at(round).generatedTokens}});
+  }
+  NativeJson captureReceipt = NativeJson::array();
+  for (const auto& [requestId, bytes] : requestCaptureBytes)
+    captureReceipt.push_back(NativeJson{{"requestId", requestId}, {"bytes", bytes}});
+  return NativeJson{{"schema", "spec272-cpp-deepseek-reference-v1"},
+    {"scope", "deepseek-independent-tensor-reference"},
+    {"platform", "single-host"},
+    {"bootId", boot}, {"configurationSha256", digest},
+    {"deploymentId", config.at("deployment_id")},
+    {"requests", requestReceipt},
+    {"reference", {{"indexSha256", reference.indexSha256},
+                   {"schema", "ndnsf.spec272.deepseek_v41_toy.cpp_reference/1"},
+                   {"atol", reference.atol}, {"rtol", reference.rtol},
+                   {"binBytes", reference.totalTensorBytes}}},
+    {"capture", {{"records", captureRecords},
+                 {"requestBytes", captureReceipt},
+                 {"requestBoundBytes", MAX_DEEPSEEK_CAPTURE_REQUEST_BYTES}}},
+    {"comparison", {{"elements", comparison.elements},
+                    {"floatElements", comparison.floatElements},
+                    {"discreteElements", comparison.discreteElements},
+                    {"maxAbsError", comparison.maxAbsError},
+                    {"atol", reference.atol}, {"rtol", reference.rtol},
+                    {"coverage", comparison.coverage},
+                    {"steps", comparison.steps},
+                    {"unownedStateCaptured", comparison.unownedStateCaptured},
+                    {"unownedStateMissing", comparison.unownedStateMissing},
+                    {"uncomparedStateElements", comparison.uncomparedStateElements}}},
+    {"status", mismatches.empty() ? "PASS" : "FAIL"},
+    {"tokens", "PASS"}, {"stateOwnership", "PASS"},
+    {"numerics", mismatches.empty() ? "PASS" : "FAIL"},
+    {"failures", mismatches},
+    {"deploymentEvidence", "PASS"}, {"performance", "NOT_RUN"},
+    {"cleanup", "ZERO_NONFORCED"},
+    {"fullPathQualification", "NOT_RUN"}};
+}
+
+
 NativeJson
 validateDeployment(const std::filesystem::path& statePath, bool requireMultiToken,
                    bool requireDistributedGpu = false, bool modelReference = false,
                    const std::filesystem::path& referenceSourcePath = {},
                    const std::optional<ExactConversation>& exact = {},
-                   const std::optional<FixedRoleConversation>& fixed = {})
+                   const std::optional<FixedRoleConversation>& fixed = {},
+                   const std::filesystem::path& deepseekReferenceIndex = {},
+                   bool deepseekDiagnostic = false)
 {
   const auto state = readJson(statePath);
   const bool slurm = state.contains("job_id");
@@ -1089,9 +2285,19 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
   const auto requesterRoot = actorRoot(requesterId);
   const auto requesterConfig = readJson(requesterRoot / (requesterId + ".json"));
   const auto& turns = requesterConfig.at("turns");
+  const auto& request = requesterConfig.at("request");
+  // Spec 272 C8: an independent-request deployment has no conversation; the
+  // DeepSeek tensor branch must run before the conversation configuration is
+  // required, and it fails explicitly when its independent reference is absent.
+  if (request.contains("independent_requests") &&
+      request.at("independent_requests").is_boolean() &&
+      request.at("independent_requests") == true) {
+    return validateIndependentDeepSeekDeployment(root, config, state, boot, digest,
+      requesterId, requesterRoot, requesterConfig, deepseekReferenceIndex,
+      deepseekDiagnostic);
+  }
   const auto& conversation = requesterConfig.at("conversation");
   const auto& owner = conversation.at("owner");
-  const auto& request = requesterConfig.at("request");
   const bool handoff = requesterConfig.contains("kv_handoff");
   const bool automaticPlacement = !requesterConfig.contains("fixed_placement");
   NativeJson placement = automaticPlacement ? NativeJson::object() :
@@ -2109,13 +3315,15 @@ main(int argc, char** argv)
                  " [--require-distributed-gpu] [--model-reference]"
                  " [--model-reference-source FILE]"
                  " [--require-exact-conversation TOKENS PROVIDERS |"
-                 " --require-fixed-role-conversation INPUT_TOKENS OUTPUT_TOKENS]\n"
+                 " --require-fixed-role-conversation INPUT_TOKENS OUTPUT_TOKENS]"
+                 " [--deepseek-reference-index FILE [--deepseek-diagnostic]]\n"
               << "       " << argv[0] << " --repo-lifecycle --repo-root DIRECTORY\n";
     return 0;
   }
   bool placementOnly = false, cacheCompatibility = false, expectedRevocationFailure = false,
        multiToken = false, repoLifecycle = false, invalidOptions = false,
-       quietPerformance = false, distributedGpu = false, modelReference = false;
+       quietPerformance = false, distributedGpu = false, modelReference = false,
+       deepseekDiagnostic = false;
   unsigned rounds = 1;
   bool roundsSeen = false;
   std::optional<ExactConversation> exact;
@@ -2124,6 +3332,7 @@ main(int argc, char** argv)
   const char* repoRootArg = nullptr;
   const char* deploymentStateArg = nullptr;
   const char* referenceSourceArg = nullptr;
+  const char* deepseekReferenceArg = nullptr;
   const auto parseCount = [] (std::string_view input, std::uint64_t& count) {
     const auto end = input.data() + input.size();
     const auto result = std::from_chars(input.data(), end, count);
@@ -2141,6 +3350,10 @@ main(int argc, char** argv)
     else if (option == "--model-reference" && !modelReference) modelReference = true;
     else if (option == "--model-reference-source" && !referenceSourceArg && i + 1 < argc)
       referenceSourceArg = argv[++i];
+    else if (option == "--deepseek-reference-index" && !deepseekReferenceArg && i + 1 < argc)
+      deepseekReferenceArg = argv[++i];
+    else if (option == "--deepseek-diagnostic" && !deepseekDiagnostic)
+      deepseekDiagnostic = true;
     else if (option == "--require-exact-conversation" && !exact && i + 2 < argc) {
       ExactConversation counts{};
       const std::string_view tokens(argv[++i]);
@@ -2179,6 +3392,8 @@ main(int argc, char** argv)
   }
   if (invalidOptions || ((distributedGpu || modelReference) && !deploymentStateArg) ||
       (referenceSourceArg && (!modelReference || !deploymentStateArg)) ||
+      (deepseekReferenceArg && !deploymentStateArg) ||
+      (deepseekDiagnostic && !deepseekReferenceArg) ||
       (exact && (!modelReference || distributedGpu)) ||
       (fixed && (!deploymentStateArg || exact)) ||
       (deploymentStateArg && (repoLifecycle || repoRootArg || runRootArg || placementOnly ||
@@ -2199,7 +3414,8 @@ main(int argc, char** argv)
                  " [--require-distributed-gpu] [--model-reference]"
                  " [--model-reference-source FILE]"
                  " [--require-exact-conversation TOKENS PROVIDERS |"
-                 " --require-fixed-role-conversation INPUT_TOKENS OUTPUT_TOKENS]\n"
+                 " --require-fixed-role-conversation INPUT_TOKENS OUTPUT_TOKENS]"
+                 " [--deepseek-reference-index FILE [--deepseek-diagnostic]]\n"
               << "       " << argv[0] << " --repo-lifecycle --repo-root DIRECTORY\n";
     return 2;
   }
@@ -2208,11 +3424,20 @@ main(int argc, char** argv)
       const auto receipt = validateDeployment(
         std::filesystem::absolute(deploymentStateArg), multiToken, distributedGpu, modelReference,
         referenceSourceArg ? std::filesystem::absolute(referenceSourceArg) : std::filesystem::path{},
-        exact, fixed);
-      std::cout << (modelReference ? "SPEC220_CPP_MODEL_REFERENCE_PASS " :
+        exact, fixed,
+        deepseekReferenceArg ? std::filesystem::absolute(deepseekReferenceArg)
+                             : std::filesystem::path{},
+        deepseekDiagnostic);
+      const bool deepseekReference =
+        receipt.value("scope", "") == "deepseek-independent-tensor-reference";
+      const bool deepseekPass = receipt.value("status", "PASS") == "PASS";
+      std::cout << (deepseekReference ?
+                      (deepseekPass ? "SPEC272_CPP_DEEPSEEK_REFERENCE_PASS " :
+                                      "SPEC272_CPP_DEEPSEEK_REFERENCE_FAIL ") :
+                    modelReference ? "SPEC220_CPP_MODEL_REFERENCE_PASS " :
                                     "SPEC217_CPP_DEPLOYMENT_EXECUTION_PASS ")
                 << ndnsf::di::nativeCanonicalJson(receipt) << '\n';
-      return 0;
+      return receipt.value("status", "PASS") == "PASS" ? 0 : 1;
     }
     if (repoLifecycle) {
       validateRepoLifecycle(std::filesystem::absolute(repoRootArg));

@@ -23,6 +23,12 @@ namespace ndnsf::di {
 // Two complete 28-layer Qwen-0.6B turns need up to 1,848 records per rank.
 inline constexpr std::size_t MAX_COMPLETE_KV_CAPTURE_RECORDS = 4096;
 inline constexpr std::uint64_t MAX_COMPLETE_KV_CAPTURE_BYTES = 4ULL * 1024U * 1024U * 1024U;
+// Complete capture is a diagnostic, not a checkpoint: one request may not grow
+// without bound. The DeepSeek toy evidence path uses this default; a Provider
+// that needs a larger qualification capture raises it explicitly.
+inline constexpr std::uint64_t MAX_COMPLETE_KV_CAPTURE_REQUEST_BYTES = 32ULL * 1024U * 1024U;
+// A named-output list stays short enough to inspect by eye in deployment logs.
+inline constexpr std::size_t MAX_QUALIFICATION_OUTPUT_NAMES = 64;
 
 /** Bounded private qualification output shared by this Provider's runners. */
 class OnnxKvStateProbe final : public OnnxKvStateObserver,
@@ -30,12 +36,18 @@ class OnnxKvStateProbe final : public OnnxKvStateObserver,
                               public OnnxOutputTensorObserver
 {
 public:
+  /** logitsOutput is a comma-separated list of bounded ONNX output names to
+   *  capture verbatim (logits plus explicitly named diagnostics); it requires
+   *  complete KV mode. maxRequestBytes, when nonzero, bounds the encoded
+   *  records of one requestId.
+   */
   OnnxKvStateProbe(std::filesystem::path destination, std::string provider,
-                   bool captureComplete = false, std::string logitsOutput = {})
+                   bool captureComplete = false, std::string logitsOutput = {},
+                   std::uint64_t maxRequestBytes = 0)
     : m_destination(std::move(destination))
     , m_provider(std::move(provider))
     , m_captureComplete(captureComplete)
-    , m_logitsOutput(std::move(logitsOutput))
+    , m_maxRequestBytes(maxRequestBytes)
   {
     std::error_code error;
     const auto status = std::filesystem::symlink_status(m_destination, error);
@@ -44,8 +56,24 @@ public:
       throw std::runtime_error("qualification KV destination must be absent");
     if (!m_destination.is_absolute() || m_provider.empty() || m_provider.size() > 4096)
       throw std::invalid_argument("invalid qualification KV destination or provider");
-    if ((!m_logitsOutput.empty() && !m_captureComplete) || m_logitsOutput.size() > 1024)
+    if (!logitsOutput.empty() && !m_captureComplete)
       throw std::invalid_argument("logits qualification requires complete KV mode");
+    if (m_captureComplete && m_maxRequestBytes > MAX_COMPLETE_KV_CAPTURE_BYTES)
+      throw std::invalid_argument("qualification request bound exceeds total bound");
+    if (!logitsOutput.empty() && logitsOutput.size() > 4096)
+      throw std::invalid_argument("logits qualification name list is too long");
+    for (std::size_t begin = 0; !logitsOutput.empty();) {
+      const auto comma = logitsOutput.find(',', begin);
+      const auto piece = logitsOutput.substr(begin, comma == std::string::npos
+        ? std::string::npos : comma - begin);
+      if (piece.empty() || piece.size() > 1024 ||
+          !m_outputNames.insert(piece).second ||
+          m_outputNames.size() > MAX_QUALIFICATION_OUTPUT_NAMES)
+        throw std::invalid_argument("invalid qualification output name");
+      if (comma == std::string::npos)
+        break;
+      begin = comma + 1;
+    }
     if (m_captureComplete && ::mkdir(m_destination.c_str(), S_IRWXU) != 0)
       throw std::runtime_error("cannot create private qualification KV directory");
   }
@@ -77,15 +105,16 @@ public:
   bool
   wantsOutput(const RoleExecutionContext& context, const std::string& name) const final
   {
-    return !m_logitsOutput.empty() && name == m_logitsOutput && wants(context);
+    return m_outputNames.count(name) != 0 && wants(context);
   }
 
   void
   recordOutput(const RoleExecutionContext& context, OnnxKvStateSample sample) final
   {
     if (!wantsOutput(context, sample.inputName) ||
-        (sample.elementType != "float32" && sample.elementType != "float16"))
-      throw std::invalid_argument("invalid qualification logits output");
+        (sample.elementType != "float32" && sample.elementType != "float16" &&
+         sample.elementType != "int64" && sample.elementType != "int32"))
+      throw std::invalid_argument("invalid qualification output");
     std::vector<OnnxKvStateSample> samples;
     samples.push_back(std::move(sample));
     recordTensors(context, std::move(samples), true);
@@ -190,6 +219,12 @@ private:
         const auto wire = document.dump();
         if (wire.size() > MAX_COMPLETE_KV_CAPTURE_BYTES - m_completeBytes)
           throw std::runtime_error("complete qualification KV directory byte bound exceeded");
+        if (m_maxRequestBytes) {
+          auto& requestBytes = m_requestBytes[context.requestId];
+          if (wire.size() > m_maxRequestBytes - requestBytes)
+            throw std::runtime_error("complete qualification KV per-request byte bound exceeded");
+          requestBytes += wire.size();
+        }
         detail::writePrivateCheckpointBytes(
           m_destination / (std::to_string(m_completeRecords) + ".json"), wire);
         seen.merge(batchNames);
@@ -215,10 +250,12 @@ private:
   const std::filesystem::path m_destination;
   const std::string m_provider;
   const bool m_captureComplete;
-  const std::string m_logitsOutput;
+  const std::uint64_t m_maxRequestBytes;
+  std::set<std::string> m_outputNames;
   std::mutex m_mutex;
   std::uint64_t m_completeBytes = 0;
   std::size_t m_completeRecords = 0;
+  std::map<std::string, std::uint64_t> m_requestBytes;
   std::map<EpochKey, std::set<std::string>> m_completeKeys;
   NativeJson m_records = NativeJson::array();
   std::set<EpochKey> m_keys;

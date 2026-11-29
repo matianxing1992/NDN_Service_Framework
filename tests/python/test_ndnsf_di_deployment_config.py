@@ -1663,6 +1663,49 @@ def test_kv_state_probe_requires_boolean_before_launch(ops, deployment, value, o
     assert not (root / 'state_root').exists()
 
 
+@pytest.mark.parametrize('value', [0, 'true', None, 5 * 1024 ** 3])
+def test_capture_request_bound_requires_integer_before_launch(ops, deployment, value):
+    module = importlib.import_module('_spec217_ops.deployment_config')
+    root, config = deployment
+    parameters = config['actors'][-1].setdefault('parameters', {})
+    parameters['capture-complete-kv-state'] = True
+    parameters['capture-max-request-bytes'] = value
+    with pytest.raises(ValueError, match='capture-max-request-bytes'):
+        module.load_deployment(write_config(root, config))
+    assert not (root / 'state_root').exists()
+
+
+def test_capture_request_bound_requires_complete_kv_mode(ops, deployment):
+    module = importlib.import_module('_spec217_ops.deployment_config')
+    root, config = deployment
+    config['actors'][-1].setdefault('parameters', {})['capture-max-request-bytes'] = 1 << 20
+    with pytest.raises(ValueError, match='capture-max-request-bytes'):
+        module.load_deployment(write_config(root, config))
+    assert not (root / 'state_root').exists()
+
+
+@pytest.mark.parametrize('names', [
+    'logits,epoch.h',
+    ','.join('output-' + str(index) for index in range(65)),
+    'logits,logits',
+    'logits,,epoch.h',
+])
+def test_capture_output_name_list_is_bounded_and_unique(ops, deployment, names):
+    module = importlib.import_module('_spec217_ops.deployment_config')
+    root, config = deployment
+    parameters = config['actors'][-1].setdefault('parameters', {})
+    parameters['capture-complete-kv-state'] = True
+    parameters['capture-logits-output'] = names
+    expect_error = (names.count(',') + 1 > 64 or ',,' in names or
+                    'logits,logits' == names)
+    if expect_error:
+        with pytest.raises(ValueError, match='capture-logits-output'):
+            module.load_deployment(write_config(root, config))
+        assert not (root / 'state_root').exists()
+    else:
+        module.load_deployment(write_config(root, config))
+
+
 def test_cli_prepare_intent_precedes_inference_validation(ops, deployment):
     module = importlib.import_module('_spec217_ops.deployment_config')
     root, config = _stored_deployment(deployment, prepare=True)
