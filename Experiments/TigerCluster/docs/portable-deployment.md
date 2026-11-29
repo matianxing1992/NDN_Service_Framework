@@ -136,23 +136,27 @@ df -B1 --output=size,avail /tmp /var/tmp
    默认只接受 `/tmp/ndnsf-di-*` 与 `/project/` 前缀；`/var/tmp`、`/home`、`/dev/shm`
    和相对路径一律以 `RUN_OUTPUT_ROOT_POLICY_INVALID` 拒绝，需要额外根时显式传
    `--allow <prefix>`。`--job-bound` 还要求路径内含当前 `SLURM_JOB_ID`。
-2. `/var/tmp` 只放**跨作业需要、体积小**的受控物件（SIF 构建根、分发镜像、临时包），
-   写之前检查 `findmnt` 与 `df`；在 tmpfs/rootfs 节点上不能放多 GB 输出。
+2. `/var/tmp` 只放**受控 staging**（SIF 构建根、分发镜像、payload cache、多节点预建的
+   scratch 目录），写之前检查 `findmnt` 与 `df`；不得把运行输出/日志/成片写在这里，
+   在 tmpfs/rootfs 节点上尤其不能放多 GB 数据。
 3. 诊断脚本不要默认开启 `--capture-fixture-trace`；它会按轨迹产生数十 GB 输出。
 4. 提交前按已有任务记录核对节点介质；itiger01 的 `/var/tmp` 是 tmpfs 这一事实早已记录，
    新脚本仍按旧模板写入即属于可避免的运维错误。
-5. **容器只绑定少数宿主路径**：`run-container.sh` 只把 `release/models/artifacts/identity/evidence`
-   与 **scratch（必须是 `/tmp/ndnsf-di-<job>` 或其 `-后缀`）** 绑定进容器；写在其它宿主路径（例如
-   任意 `/tmp/<别的名字>`、未绑定的 `/var/tmp/...`）会在容器私有 `/tmp` 内落地，容器退出即丢失。
-   因此运行输出与 `actor-log` 根必须放在绑定范围内（推荐 `local=/tmp/ndnsf-di-<job>/output`、
-   `scratch=/tmp/ndnsf-di-<job>`、`storage.scratch_root=$scratch`），并在 owner 退出前把成片、
-   统计和日志复制到 `/project/diag-out/<job>/`。2026-11-29 的 PP 重绑轮即因此出现
-   「allocation COMPLETED、requester exit 0 但宿主成片目录为空」。
-   2026-11-29 的同一候选对照把这条规则收窄为：**`/tmp/ndnsf-di-<job>/...` 下的
-   `output_directory` 在容器内不可见（成片与 actor-log 都不落宿主）**，而把同一
-   `output_directory` 改到 `/var/tmp/wan271-...` 后成片正常出现；因此运行输出优先放
-   `/var/tmp`（保持小体量、按 allowlist 清理），或放在实际绑定到容器的 scratch 根内，
-   不要假定 `/tmp` 的作业私有路径对容器可见。
+5. **跨作业/跨节点可见性**：`container.py` 会把 `output_directory` 的父目录与
+   `storage.actor_log_root` 显式以 `:rw` 绑定进容器，容器本身能写它们；真正的问题是
+   Tiger 的 `/tmp` 按 **Slurm 作业**隔离：`cluster up` 的 owner（Job A）提交的分配是
+   独立作业（Job B），Job B 写入自身 `/tmp` 后随退出销毁，Job A 看不到。因此：
+   - 小体量跨作业/跨节点产物（`output_directory`、`storage.actor_log_root`、多节点
+     `--control-python` venv）放在 `/project` 下**互不相交的独立目录**；
+   - 多 GB 临时缓冲（`storage.scratch_root`，承载 `/tmp/ndnsf-large-data` 与容器
+     `--workdir`）与每节点 Unix socket 放在节点本地 `/tmp`（单节点）；多节点时用
+     提交前在**每个节点**预建好的 `/var/tmp/<purpose>-<job>` 同名目录，并先确认目标
+     节点磁盘余量；
+   - 不要因为曾在 `/var/tmp` 成功过一次就默认把输出放 `/var/tmp`；2026-11-29 的
+     `312906/312917` A/B 差异应归因于 owner/child 的 `/tmp` 作业隔离，而不是"容器不绑定
+     output_directory"。
+   多节点 owner 的 ops venv 与 `output_directory` 必须在共享文件系统，否则第二个节点
+   加载不到 `--control-python`、也写不到日志（2026-11-29 的 `312902` 即因此作废）。
 6. **角色预算重绑入口**：`Experiments/TigerCluster/jobs/wan/rebind-role-budget.sbatch`
    `LAYOUT FROZEN_DIR CACHE_ROOT IMAGE OUT_DIR [WEIGHT_GIB]`。它在计算节点上用冻结
    `pipelines` 的 catalog 与 node-local payload cache 调
@@ -167,7 +171,11 @@ df -B1 --output=size,avail /tmp /var/tmp
    `max_abs=1`、`gt1=0`。可用 `Experiments/TigerCluster/jobs/wan/rebind-role-budget.sbatch`
    （pp catalog）或项目内同类单组件重绑作业（hybrid catalog）把声明预算降到
    「实测 + ≥4 GiB 余量」；低于实测峰值的预算不得用于正式轮。
-8. 节点因 `SlurmdSpoolDir is full` 被 root 自动 `MIXED+DRAIN` 后，`pam_slurm_adopt`
+8. **清理前先排除活跃作业**：任何 `/var/tmp` 或 `/tmp` 清理脚本必须先查
+   `squeue -u $USER`（以及正在运行的 owner/child job id），跳过其依赖目录；只删除
+   allowlist 内且确认不属于活跃作业的路径。2026-11-29 的清理因未做该检查，误删了
+   排队正式轮 `312902` 的 `/var/tmp` 运行时目录，导致其重投前即失效。
+9. 节点因 `SlurmdSpoolDir is full` 被 root 自动 `MIXED+DRAIN` 后，`pam_slurm_adopt`
    会拒绝无活动作业的 ssh，也不能提交新作业；需按官方优先级（UofM Wiki → 
    bigblue-FAQ Issues → `hpc-admins@memphis.edu` / TopDesk `https://umhelpdesk.memphis.edu`）
    联系管理员清理 spool 并 resume，恢复后只清理自己 allowlist 内的路径。

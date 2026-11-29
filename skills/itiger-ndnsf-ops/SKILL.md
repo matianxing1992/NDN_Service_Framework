@@ -82,13 +82,22 @@ The support scripts in this package provide bounded discovery and artifact check
   ssh (`pam_slurm_adopt`) and new jobs, so recovery needs the admins
   (`hpc-admins@memphis.edu` or <https://umhelpdesk.memphis.edu>). Disable
   `--capture-fixture-trace` in diagnostics unless the trace is the measurement.
-  The runtime container binds only the release/model/artifact/identity/evidence
-  mounts plus its `/tmp/ndnsf-di-<job>` scratch tree. Outputs and actor logs must
-  live inside that bound scratch (or evidence) tree and be copied to
-  `/project/...` before the owner exits; a path outside the bind set silently
-  lands in the container's private `/tmp` and disappears with the container.
-  A 2026-11-29 A/B run with the same deployment showed that an
-  `output_directory` under `/tmp/ndnsf-di-<job>/...` did not reach the host at
-  all (no clip, no actor logs), while the identical run with the output under
-  `/var/tmp/wan271-...` produced the clip; prefer `/var/tmp` (small, cleaned by
-  allowlist) or the actually bound scratch root for run outputs.
+  The runtime container itself binds the release/model/artifact/identity/
+  evidence mounts, the `output_directory` parent and `storage.actor_log_root`
+  into the container. The real constraint is that Tiger's `/tmp` is isolated per
+  Slurm job: `cluster up` runs as the owner job while its allocation is a separate
+  child job, so anything the child writes into its own `/tmp` disappears with it
+  and the owner sees an empty `/tmp`. Put small cross-job or cross-node products
+  (`output_directory`, `actor_log_root`, and the multi-node `--control-python`
+  venv) under disjoint `/project` directories; keep multi-GB scratch buffers and
+  per-node Unix sockets in the job-private `/tmp` for a single node, or in a
+  pre-created same-named `/var/tmp` directory on every node for a multi-node job.
+  Do not copy run outputs into `/var/tmp` just because one earlier run worked
+  there, and never clean `/var/tmp`/`/tmp` without first excluding the paths of
+  active jobs from `squeue -u $USER`.
+  Measure role budgets instead of trusting whole-component sizes: 320p PP one
+  step peaked at 12.7-15.8 GiB per RTX 5000 Ada card, and rebinding the hybrid
+  DiT roles to 10 GiB of weights (22 GiB per role, above the measured peak with
+  margin) let three 32 GiB cards complete both hybrid directions in one step and
+  match the 3xH100 and pure-PP clips at max_abs=1. Declare budgets from measured
+  peaks with at least a 4 GiB margin, never below the peak.
