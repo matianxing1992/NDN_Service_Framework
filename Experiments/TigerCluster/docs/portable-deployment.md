@@ -172,7 +172,10 @@ df -B1 --output=size,avail /tmp /var/tmp
    3 张 32 GiB 卡完成 Hybrid(tp-pp/pp-tp) 一步，且与 3×H100、与纯 PP 布局的成片
    `max_abs=1`、`gt1=0`。可用 `Experiments/TigerCluster/jobs/wan/rebind-role-budget.sbatch`
    （pp catalog）或项目内同类单组件重绑作业（hybrid catalog）把声明预算降到
-   「实测 + ≥4 GiB 余量」；低于实测峰值的预算不得用于正式轮。
+   「实测 + ≥4 GiB 余量」；低于实测峰值的预算不得用于正式轮。连续峰值采样用
+   `Experiments/TigerCluster/scripts/sample-gpu-memory.sh --jobid <child> --nodes N
+   --gpus-per-node K --output <file> --drain <file>`：owner 在 child RUNNING 后启动它，
+   收口时创建 drain 文件停止；采样走 child 分配的共享 GRES，不额外申请资源。
 8. **清理前先排除活跃作业**：任何 `/var/tmp` 或 `/tmp` 清理脚本必须先查
    `squeue -u $USER`（以及正在运行的 owner/child job id），跳过其依赖目录；只删除
    allowlist 内且确认不属于活跃作业的路径。2026-11-29 的清理因未做该检查，误删了
