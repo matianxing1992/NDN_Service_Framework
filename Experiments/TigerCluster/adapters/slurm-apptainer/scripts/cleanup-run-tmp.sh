@@ -2,7 +2,7 @@
 # Remove expired Wan run directories from a node-local tmp root, keeping images,
 # payload caches and any directory that belongs to an active Slurm job.
 #
-# Usage: cleanup-run-tmp.sh [--root DIR] [--dry-run]
+# Usage: cleanup-run-tmp.sh [--root DIR] [--dry-run] [--min-age-minutes N]
 # The allowlist is intentionally narrow: only names starting with wan271- and
 # matching a run output/runtime/scratch/diagnostic pattern are removed.  Anything
 # whose name contains an active job id is skipped, because an owner job may still
@@ -12,13 +12,16 @@ umask 077
 
 root=/var/tmp
 dry_run=0
+min_age_minutes=60
 while (( $# )); do
     case "$1" in
         --root) root=${2:?--root needs a directory}; shift 2 ;;
         --dry-run) dry_run=1; shift ;;
-        *) echo "usage: $0 [--root DIR] [--dry-run]" >&2; exit 2 ;;
+        --min-age-minutes) min_age_minutes=${2:?--min-age-minutes needs a number}; shift 2 ;;
+        *) echo "usage: $0 [--root DIR] [--dry-run] [--min-age-minutes N]" >&2; exit 2 ;;
     esac
 done
+now=$(date +%s)
 
 test -d "$root" || { echo "tmp root missing: $root" >&2; exit 2; }
 
@@ -34,6 +37,11 @@ for path in "$root"/wan271-*; do
     for id in $active; do
         case "$name" in *-"$id"|*"$id"-*) skip=1 ;; esac
     done
+    age=$(( now - $(stat -c %Y -- "$path") ))
+    if (( age < min_age_minutes * 60 )); then
+        kept=$((kept + 1))
+        continue
+    fi
     if (( skip )) || [[ $name == wan271-manifest-image-* || $name == wan271-tp-physical-* ||
                         $name == wan271-edge-ops-* || $name == wan271-retain* ]]; then
         kept=$((kept + 1))
