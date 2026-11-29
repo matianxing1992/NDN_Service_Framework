@@ -23,6 +23,25 @@ The bundled SSH helpers use the same default. Set `ITIGER_SSH_USER` to change
 the account for a bare host alias, or supply an explicit `USER@ALIAS` target.
 Keep credentials out of this skill and evidence.
 
+## Workspace and scratch directories on Tiger
+
+Never use `/var/tmp` on TigerCluster. It is a login/compute-shared system
+temporary directory whose cross-job retention and cleanup are outside this
+repository's control, so writing there is visible to other nodes and jobs and
+can be swept or collide with someone else's data.
+
+- Use `/tmp` for node-local, disposable build scratch, transfer intermediates
+  and container temp; treat it as lost when the job ends.
+- Use an owned directory under `/home` or `/project` for anything that must
+  survive the allocation: `$HOME/ndnsf-di/...`, `/project/$USER/ndnsf-di/...`.
+- `/var/tmp` is a read-only diagnostic target only (inspect and record, never
+  build, cache, transfer or host a workspace there). Do not blanket-delete,
+  migrate or re-permission it either.
+- If a container or tool defaults to `/var/tmp`, redirect it with `TMPDIR` or an
+  explicit job-local bind-mounted path before running it.
+- Record the actual directory and filesystem (`findmnt -T`, `df -B1`) in the
+  run receipt rather than inferring sharing or capacity from a directory name.
+
 ## Locate the task and its owner
 
 Identify the target checkout, authorized workload, current deployment owner and

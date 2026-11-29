@@ -16,7 +16,12 @@ import signal
 import subprocess
 
 
-DEFAULT_ROOT = Path(f"/var/tmp/ndnsf-di-workspaces-{os.geteuid()}")
+# Node-local disk scratch, never a shared system temporary directory such as
+# /var/tmp: TigerCluster runs must not leave build or experiment state where
+# other nodes and jobs can see or sweep it. Override with an owned directory.
+DEFAULT_ROOT = Path(os.environ.get(
+    "NDNSF_DI_WORKSPACE_ROOT",
+    f"/tmp/ndnsf-di-workspaces-{os.geteuid()}"))
 MARKER = "ndnsf-di-disposable-workspace-v1\n"
 
 

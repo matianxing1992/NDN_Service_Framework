@@ -25,6 +25,11 @@ full-file hashing and all inference run inside a Slurm compute allocation.
   candidate output and persistent caches. `df` does not prove user quota headroom;
   quota remains unknown if the service provides no limit. A directory named
   `/var/tmp` is not evidence of disk capacity or cross-node persistence.
+  **Do not use `/var/tmp` on Tiger for builds or intermediates**: use `/tmp`
+  (node-local, disposable) or an owned directory under `/home` or `/project`
+  (`$HOME/ndnsf-di/...`, `/project/$USER/ndnsf-di/...`). `/var/tmp` is a
+  read-only diagnostic target only; container defaults that write there must be
+  redirected with `TMPDIR` or an explicit bind-mounted job-local path.
 - Reuse a validated base and the existing locked workspace. If compilation
   completed and final packing alone failed, inspect the maintained
   `--builder-checkpoint` contract before recompiling. A checkpoint needs its
