@@ -616,15 +616,19 @@ void
 validateWanPlacement(const ptree& text, const ptree& denoiser, const ptree& decoder,
                      const std::map<std::string, std::string>& providerByRole)
 {
-  std::array<std::vector<std::size_t>, 3> degrees;
-  std::array<std::vector<ndn::Name>, 3> providers;
+  const std::vector<std::size_t> single{1}, tp{2}, pp{1, 1};
+  const std::vector<std::size_t> ppTp{1, 2}, tpPp{2, 1}, vaePp{1, 1, 1};
   const std::array<const ptree*, 3> components{&text, &denoiser, &decoder};
+  std::array<std::vector<std::size_t>, 3> allDegrees;
+  std::array<std::vector<ndn::Name>, 3> allProviders;
   for (std::size_t i = 0; i < components.size(); ++i) {
+    std::vector<std::size_t> degrees;
+    std::vector<ndn::Name> providers;
     std::set<ndn::Name> unique;
     for (const auto& stage : components[i]->get_child(
            "catalog.splitter.step_template_v2.stage_layout")) {
       const auto& roles = stage.second.get_child("unit_role_ids");
-      degrees[i].push_back(roles.size());
+      degrees.push_back(roles.size());
       for (const auto& role : roles) {
         const auto mapping = providerByRole.find(role.second.get_value<std::string>());
         if (mapping == providerByRole.end())
@@ -632,23 +636,31 @@ validateWanPlacement(const ptree& text, const ptree& denoiser, const ptree& deco
         ndn::Name provider(mapping->second);
         if (provider.empty() || !unique.insert(provider).second)
           throw std::invalid_argument("Wan component requires distinct Provider identities");
-        providers[i].push_back(std::move(provider));
+        providers.push_back(std::move(provider));
       }
     }
+    if (degrees != single && degrees != tp && degrees != pp &&
+        !(i == 1 && (degrees == ppTp || degrees == tpPp)) &&
+        !(i == 2 && degrees == vaePp))
+      throw std::invalid_argument(
+        "Wan component placements do not form a supported generation layout");
+    allDegrees[i] = std::move(degrees);
+    allProviders[i] = std::move(providers);
   }
-  const std::vector<std::size_t> tp{2}, pp{1, 1};
-  const std::vector<std::size_t> single{1};
-  if (degrees[0] == single && degrees[1] == single && degrees[2] == single &&
-      providers[0] == providers[1] && providers[0] == providers[2])
-    return;
-  if (degrees[0] == tp && degrees[1] == tp && degrees[2] == tp &&
-      providers[0] == providers[1] && providers[0] == providers[2])
-    return;
-  if (degrees[0] == pp && degrees[2] == pp &&
-      (degrees[1] == pp || degrees[1] == std::vector<std::size_t>{1, 2} ||
-       degrees[1] == std::vector<std::size_t>{2, 1}))
-    return;
-  throw std::invalid_argument("Wan component placements do not form a supported generation layout");
+  // Single and tensor-parallel generations execute the same Provider set for
+  // every component: a mixed placement would silently split one generation
+  // across unrelated Provider pairs. Pipeline (and Hybrid) layouts keep their
+  // component-specific stage mapping and may use an independent three-stage
+  // VAE, so they are validated per component above.
+  const auto sameProviders = [&] {
+    return allProviders[0] == allProviders[1] && allProviders[0] == allProviders[2];
+  };
+  if ((allDegrees[0] == single && allDegrees[1] == single && allDegrees[2] == single) ||
+      (allDegrees[0] == tp && allDegrees[1] == tp && allDegrees[2] == tp)) {
+    if (!sameProviders())
+      throw std::invalid_argument(
+        "Wan component placements must share the same Provider identities");
+  }
 }
 
 void
