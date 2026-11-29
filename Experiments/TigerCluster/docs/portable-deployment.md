@@ -146,8 +146,11 @@ df -B1 --output=size,avail /tmp /var/tmp
    `storage.actor_log_root` 显式以 `:rw` 绑定进容器，容器本身能写它们；真正的问题是
    Tiger 的 `/tmp` 按 **Slurm 作业**隔离：`cluster up` 的 owner（Job A）提交的分配是
    独立作业（Job B），Job B 写入自身 `/tmp` 后随退出销毁，Job A 看不到。因此：
-   - 小体量跨作业/跨节点产物（`output_directory`、`storage.actor_log_root`、多节点
-     `--control-python` venv）放在 `/project` 下**互不相交的独立目录**；
+   - 小体量跨作业/跨节点产物（`storage.actor_log_root`、多节点 `--control-python` venv）
+     放在 `/project` 下**互不相交的独立目录**；但 **`output_directory` 由容器内进程写入**，
+     在 Tiger 的 `/project`（NFS、root-squash/rename 语义）上可能提交失败
+     （2026-11-29 实测 `NATIVE_REQUESTER_FAILED: Wan clip output directory could not be committed`），
+     应放在 requester 所在节点的 `/var/tmp`，收口前由 owner 复制到 `/project`；
    - 多 GB 临时缓冲（`storage.scratch_root`，承载 `/tmp/ndnsf-large-data` 与容器
      `--workdir`）与每节点 Unix socket 放在节点本地 `/tmp`（单节点）；多节点时用
      提交前在**每个节点**预建好的 `/var/tmp/<purpose>-<job>` 同名目录，并先确认目标
