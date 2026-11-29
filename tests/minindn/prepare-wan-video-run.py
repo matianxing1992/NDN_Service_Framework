@@ -55,6 +55,7 @@ def installed_ledger(prefix, file_digest, capture_fixture_trace, local_model_cac
 def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_disk_mib,
             capture_fixture_trace, tile_dit=False, tensor_segment_bytes=None, wire_320p=False,
             checkpoint_workload=None, local_model_cache=False, vae_no_progress_ms=None,
+            request_timeout_ms=None,
             slurm_placement=None, proportional_layout=False, chunked_vae=False):
     if exact_packet_disk_mib is None:
         exact_packet_disk_mib = 0
@@ -328,7 +329,8 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
                    provider_names=[identities[role] for role in providers],
                    adapter_composition_digest=identity, task_descriptor_digest=identity,
                    input_layout_digest=identity, security_policy_digest=digest(policy.read_bytes()),
-                   timeout_ms=900000 if wire_320p else 180000, ack_timeout_ms=2000,
+                   timeout_ms=request_timeout_ms or (900000 if wire_320p else 180000),
+                   ack_timeout_ms=2000,
                    max_candidates=1, max_policy_ms=5000)
 
     def requester_config(component):
@@ -369,10 +371,10 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
             'guidance', 'seed', 'positive_tokens', 'negative_tokens')}
     clip_parent = root / ('clips' if slurm_placement is not None else 'evidence')
     wan.update(output_directory=str(clip_parent / 'clip'), generation_id='wan-video-' + mode,
-               timeout_ms=86400000 if checkpoint_workload else 900000,
+               timeout_ms=request_timeout_ms or (86400000 if checkpoint_workload else 900000),
                inline_limit_bytes=inline_limit)
     if checkpoint_workload:
-        request['timeout_ms'] = 3600000
+        request['timeout_ms'] = request_timeout_ms or 3600000
         if mode != 'single':
             # A real VAE edge can exceed the default 4096 segments.
             request['max_segments'] = 16384
@@ -499,6 +501,8 @@ def main():
     parser.add_argument('--tensor-segment-bytes', type=int)
     parser.add_argument('--vae-no-progress-ms', type=int,
                         help='override the checkpoint decoder request no-progress interval')
+    parser.add_argument('--request-timeout-ms', type=int,
+                        help='override the whole-request budget; checkpoint runs default to 3600000')
     parser.add_argument('--capture-fixture-trace', action='store_true')
     parser.add_argument('--tile-dit', action='store_true')
     parser.add_argument('--wire-320p', action='store_true',
@@ -520,6 +524,8 @@ def main():
     if args.vae_no_progress_ms is not None:
         if not args.checkpoint_workload or not 0 < args.vae_no_progress_ms <= 3600000:
             parser.error('--vae-no-progress-ms requires a checkpoint and must be in [1, 3600000]')
+    if args.request_timeout_ms is not None and not 0 < args.request_timeout_ms <= 86400000:
+        parser.error('--request-timeout-ms must be in [1, 86400000]')
     if args.proportional_layout and (args.checkpoint_workload or args.tile_dit or
                                    args.mode not in ('pp', 'pp-tp')):
         parser.error('--proportional-layout requires a tiny pp or pp-tp fixture without --tile-dit')
@@ -581,7 +587,8 @@ def main():
                       args.wire_320p,
                       args.checkpoint_workload.resolve() if args.checkpoint_workload else None,
                       args.local_model_cache, args.vae_no_progress_ms, placement,
-                      args.proportional_layout, args.chunked_vae))
+                      args.proportional_layout, args.chunked_vae,
+                      request_timeout_ms=args.request_timeout_ms))
 
 
 if __name__ == '__main__':
