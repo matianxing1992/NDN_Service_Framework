@@ -148,6 +148,11 @@ df -B1 --output=size,avail /tmp /var/tmp
    `scratch=/tmp/ndnsf-di-<job>`、`storage.scratch_root=$scratch`），并在 owner 退出前把成片、
    统计和日志复制到 `/project/diag-out/<job>/`。2026-11-29 的 PP 重绑轮即因此出现
    「allocation COMPLETED、requester exit 0 但宿主成片目录为空」。
+   2026-11-29 的同一候选对照把这条规则收窄为：**`/tmp/ndnsf-di-<job>/...` 下的
+   `output_directory` 在容器内不可见（成片与 actor-log 都不落宿主）**，而把同一
+   `output_directory` 改到 `/var/tmp/wan271-...` 后成片正常出现；因此运行输出优先放
+   `/var/tmp`（保持小体量、按 allowlist 清理），或放在实际绑定到容器的 scratch 根内，
+   不要假定 `/tmp` 的作业私有路径对容器可见。
 6. **角色预算重绑入口**：`Experiments/TigerCluster/jobs/wan/rebind-role-budget.sbatch`
    `LAYOUT FROZEN_DIR CACHE_ROOT IMAGE OUT_DIR [WEIGHT_GIB]`。它在计算节点上用冻结
    `pipelines` 的 catalog 与 node-local payload cache 调

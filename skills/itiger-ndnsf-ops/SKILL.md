@@ -87,3 +87,8 @@ The support scripts in this package provide bounded discovery and artifact check
   live inside that bound scratch (or evidence) tree and be copied to
   `/project/...` before the owner exits; a path outside the bind set silently
   lands in the container's private `/tmp` and disappears with the container.
+  A 2026-11-29 A/B run with the same deployment showed that an
+  `output_directory` under `/tmp/ndnsf-di-<job>/...` did not reach the host at
+  all (no clip, no actor logs), while the identical run with the output under
+  `/var/tmp/wan271-...` produced the clip; prefer `/var/tmp` (small, cleaned by
+  allowlist) or the actually bound scratch root for run outputs.
