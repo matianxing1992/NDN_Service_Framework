@@ -396,7 +396,8 @@ def load_local_profile(path):
     platform = profile.get("platform", {"kind": "host"})
     if isinstance(platform, str):
         platform = {"kind": platform}
-    platform = _local_object(platform, "platform", ("kind",), ("topology", "default_node"))
+    platform = _local_object(platform, "platform", ("kind",),
+                             ("topology", "default_node", "actor_nodes"))
     kind = platform["kind"]
     if kind not in LOCAL_PLATFORMS:
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLATFORM_INVALID")
@@ -498,6 +499,15 @@ def load_local_profile(path):
     default_node = platform.get("default_node", provider_nodes[0])
     if default_node not in node_rows:
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLATFORM_INVALID: default node")
+    # Optional per-control-actor placement; absent keeps the one default node.
+    # Providers are placed by their own rows and cannot be named here.
+    actor_nodes = platform.get("actor_nodes", {})
+    if (not isinstance(actor_nodes, dict) or
+            any(not isinstance(actor, str) or actor not in
+                ("controller", "authority", "requester", "repo") or
+                not isinstance(node, str) or node not in node_rows
+                for actor, node in actor_nodes.items())):
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_ACTOR_NODES_INVALID")
     planner_kind = profile.get("plannerKind", "onnx-dag")
     if not isinstance(planner_kind, str) or not planner_kind:
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLANNER_INVALID")
@@ -567,7 +577,7 @@ def load_local_profile(path):
         provider_nodes=provider_nodes,
         stage_providers=[next(index for index, row in enumerate(provider_rows)
                               if role in row["roles"]) for role in roles],
-        provider_devices=provider_devices,
+        provider_devices=provider_devices, actor_nodes=dict(actor_nodes),
         default_node=default_node, plannerKind=planner_kind,
         turns=turns, expected_committed_prefix=expected)
     return profile, recipe, catalog, options, roles, projection
@@ -792,6 +802,8 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
     identities = {name: namespace + "/" + name for name in names}
     if local_projection is not None:
         actor_nodes = dict.fromkeys(identities, local_projection["default_node"])
+        actor_nodes.update({actor: node for actor, node in
+                            local_projection["actor_nodes"].items() if actor in identities})
         actor_nodes.update(zip(provider_roles, provider_nodes))
         node_names = dict.fromkeys(local_projection["node_order"])
     elif not wired:

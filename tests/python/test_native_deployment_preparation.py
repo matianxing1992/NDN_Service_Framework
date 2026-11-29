@@ -361,7 +361,9 @@ class LocalProfileProjectionTest(unittest.TestCase):
             commitment = dict(path="toy-topology.conf", bytes=topology.stat().st_size,
                               sha256=hashlib.sha256(topology.read_bytes()).hexdigest())
             target, _ = self.fixture(
-                root, platform={"kind": "minindn", "topology": commitment},
+                root, platform={"kind": "minindn", "topology": commitment,
+                                "default_node": "control",
+                                "actor_nodes": {"requester": "worker", "repo": "control"}},
                 providers=[dict(roles=["/deepseek/pipeline/stage/0"], node="control"),
                            dict(roles=["/deepseek/pipeline/stage/1"], node="worker")],
                 nodes=[dict(id="control", host="control"), dict(id="worker", host="worker")])
@@ -370,6 +372,33 @@ class LocalProfileProjectionTest(unittest.TestCase):
             self.assertEqual(projection["topology_source"], topology)
             self.assertEqual(projection["provider_nodes"], ["control", "worker"])
             self.assertEqual(projection["node_order"], ["control", "worker"])
+            self.assertEqual(projection["default_node"], "control")
+            self.assertEqual(projection["actor_nodes"],
+                             {"requester": "worker", "repo": "control"})
+
+    def test_local_profile_rejects_actor_placement_outside_declared_nodes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            topology = root / "toy-topology.conf"
+            topology.write_text("[nodes]\ncontrol: _\nworker: _\n[links]\ncontrol:worker delay=0.05ms\n")
+            commitment = dict(path="toy-topology.conf", bytes=topology.stat().st_size,
+                              sha256=hashlib.sha256(topology.read_bytes()).hexdigest())
+            cases = {
+                "unknown node": {"requester": "router"},
+                "provider actor": {"provider-0": "control"},
+                "undeclared actor": {"broker": "control"},
+            }
+            for label, placement in cases.items():
+                with self.subTest(label=label):
+                    target, _ = self.fixture(
+                        root, platform={"kind": "minindn", "topology": commitment,
+                                        "actor_nodes": placement},
+                        providers=[dict(roles=["/deepseek/pipeline/stage/0"], node="control"),
+                                   dict(roles=["/deepseek/pipeline/stage/1"], node="worker")],
+                        nodes=[dict(id="control", host="control"),
+                               dict(id="worker", host="worker")])
+                    with self.assertRaisesRegex(ValueError, "ACTOR_NODES_INVALID"):
+                        prepare.load_local_profile(target)
 
     def test_local_profile_rejects_unsafe_or_incomplete_configuration(self):
         def reuse_device(profile):

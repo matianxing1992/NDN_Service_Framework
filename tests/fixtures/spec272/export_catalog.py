@@ -25,6 +25,10 @@ independent reference or C++ sources:
     profile) but the file must exist and hash stably.
   * ``catalog-files.json`` -- sidecar that maps every committed digest back to
     the generated file that produced it (used by ``check_catalog.py``).
+  * ``local-profile-pp-minindn.json`` -- optional MiniNDN projection of the PP
+    profile, emitted only with ``--minindn-topology <file>``. It keeps the two
+    frozen turns and binds the two Providers to ``provider0``/``provider1`` on
+    the committed four-host topology; the host profiles are unchanged.
 
 Two source-shape facts are imposed by the maintained consumers, not invented
 here:
@@ -1267,6 +1271,51 @@ def local_profile(layout: str, recipe_row: dict, catalog_row: dict,
     return profile
 
 
+#: Point-to-point MiniNDN placement used by the T03 two-Provider run. The
+#: topology hosts are fixed so the generated profile cannot silently bind a
+#: different graph; the committed topology bytes are copied into `generated/`
+#: and digest-bound from the profile.
+MININDN_HOSTS = ("requester", "provider0", "provider1", "router")
+MININDN_PROVIDER_NODES = ("provider0", "provider1")
+MININDN_ACTOR_NODES = {"controller": "router", "authority": "router",
+                       "repo": "router", "requester": "requester"}
+
+
+def minindn_local_profile(profile: dict, generated: Path, topology_row: dict,
+                          topology_source: Path) -> dict:
+    """Project the frozen PP profile onto the MiniNDN four-host topology.
+
+    Only the placement fields change: platform, Provider nodes and node table.
+    The frozen turns, budgets, request identities and asset commitments stay
+    byte-identical to `local-profile-pp.json`.
+    """
+    import configparser
+
+    committed = generated / topology_row["path"]
+    config = configparser.ConfigParser(delimiters=" ", allow_no_value=True)
+    config.optionxform = str
+    config.read(str(committed), encoding="utf-8")
+    hosts = [row.split(":", 1)[0].strip() for row in config.options("nodes")]
+    if sorted(hosts) != sorted(MININDN_HOSTS) or not config.has_section("links"):
+        raise ValueError("MININDN_TOPOLOGY_HOSTS_MISMATCH")
+    variant = json.loads(json.dumps(profile))
+    variant["id"] = profile["id"] + "-minindn"
+    variant["platform"] = {
+        "kind": "minindn",
+        "topology": dict(topology_row),
+        "default_node": "router",
+        "actor_nodes": dict(MININDN_ACTOR_NODES),
+    }
+    if len(variant["providers"]) != 2:
+        raise ValueError("MININDN_REQUIRES_TWO_PROVIDERS")
+    for row, node in zip(variant["providers"], MININDN_PROVIDER_NODES):
+        row["node"] = node
+        row["gpu_devices"] = []
+    variant["nodes"] = [{"id": host, "host": host, "cpus": 8, "gpu_devices": []}
+                        for host in MININDN_HOSTS]
+    return variant
+
+
 # ---------------------------------------------------------------------------
 # Main export
 # ---------------------------------------------------------------------------
@@ -1436,6 +1485,9 @@ def main(argv=None) -> int:
     parser.add_argument("--generated", type=Path, default=DEFAULT_GENERATED)
     parser.add_argument("--check", action="store_true",
                         help="run check_catalog.py after exporting")
+    parser.add_argument("--minindn-topology", type=Path,
+                        help="also emit local-profile-pp-minindn.json bound to this "
+                             "point-to-point topology (host profiles unchanged)")
     args = parser.parse_args(argv)
     generated = args.generated.absolute()
     if not (generated / "facts.json").is_file():
@@ -1462,6 +1514,27 @@ def main(argv=None) -> int:
         "seed": SEED,
         "layouts": {item["layout"]: item for item in exports},
     }
+    if args.minindn_topology is not None:
+        source = Path(args.minindn_topology).absolute()
+        if source.is_symlink() or not source.is_file():
+            print("EXPORT_FAILED: MiniNDN topology must be a regular file",
+                  file=sys.stderr)
+            return 2
+        source = source.resolve(strict=True)
+        committed = generated / ("minindn-topology-" + source.name)
+        committed.write_bytes(source.read_bytes())
+        variant = minindn_local_profile(
+            read_json(generated / "local-profile-pp.json"), generated,
+            file_row(committed, generated), source)
+        variant_path = generated / "local-profile-pp-minindn.json"
+        write_json(variant_path, variant)
+        index["minindn"] = {
+            "layout": "pp",
+            "topology_source": str(source),
+            "topology": file_row(committed, generated),
+            "profile": str(variant_path.relative_to(HERE)),
+            "profile_sha256": file_sha256(variant_path),
+        }
     write_json(generated / "catalog-files.json", index)
     print(json.dumps(index, indent=2, sort_keys=True))
     if args.check:
