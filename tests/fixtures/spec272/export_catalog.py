@@ -121,6 +121,24 @@ ORACLE_CAPTURE_LOGITS_OUTPUTS = (
     "full.layer5.window_cursor.next", "full.layer6.window_cursor.next",
     "full.layer7.window_cursor.next",
 )
+#: The two-Provider pipeline deployment compares the same frozen state and
+#: output tensors, but each Provider produces only its own stage's ports.  The
+#: reference exports the embedding stage boundary from ``role0`` and the head
+#: from ``role1``; the per-layer window cursors of layers whose cursor is not a
+#: declared state input travel as present-only outputs, exactly like the FULL
+#: case.  The assembled egress artifact exposes the head as ``logits``.
+ORACLE_CAPTURE_ROLE_OUTPUTS = {
+    ROLE0: (
+        "role0.epoch_output.h", "role0.epoch_output.pre_mix",
+        "role0.layer1.window_cursor.next", "role0.layer2.window_cursor.next",
+        "role0.layer3.window_cursor.next",
+    ),
+    ROLE1: (
+        "logits",
+        "role1.layer5.window_cursor.next", "role1.layer6.window_cursor.next",
+        "role1.layer7.window_cursor.next",
+    ),
+}
 ORACLE_CAPTURE_MAX_REQUEST_BYTES = 32 << 20
 
 #: Tokenizer placeholder: a real object the native Rust tokenizer engine
@@ -1301,6 +1319,18 @@ def local_profile(layout: str, recipe_row: dict, catalog_row: dict,
                 "capture-logits-output": list(ORACLE_CAPTURE_LOGITS_OUTPUTS),
                 "capture-max-request-bytes": ORACLE_CAPTURE_MAX_REQUEST_BYTES,
             },
+        }
+    else:
+        # The pipeline deployment's oracle compares each Provider's own stage
+        # artifact, so both Providers declare their bounded complete-state and
+        # named-output capture; no whole-model Provider exists to own it.
+        profile["providerCapture"] = {
+            "provider-" + str(index): {
+                "capture-complete-kv-state": True,
+                "capture-logits-output": list(ORACLE_CAPTURE_ROLE_OUTPUTS[role]),
+                "capture-max-request-bytes": ORACLE_CAPTURE_MAX_REQUEST_BYTES,
+            }
+            for index, role in enumerate(roles)
         }
     if not full:
         del profile["providers"][0]["node"]
