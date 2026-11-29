@@ -1410,6 +1410,65 @@ struct DeepSeekComparison
   NativeJson steps = NativeJson::array();
 };
 
+/** One element of the declared / referenced / captured state census. */
+struct DeepSeekStateCensusEntry
+{
+  std::string name;
+  // owned | shared-tail | epoch-boundary | sealed-boundary | observed-undeclared
+  std::string classification;
+};
+
+/** Declared and observed state sets of one (round, role, epoch). */
+struct DeepSeekStateCensusEpoch
+{
+  unsigned round = 0;
+  std::string role;
+  std::uint64_t epoch = 0;
+  std::vector<DeepSeekStateCensusEntry> declared;
+  std::vector<DeepSeekStateCensusEntry> reference;
+  std::vector<DeepSeekStateCensusEntry> capture;
+};
+
+/** Complete declared state contract of one DeepSeek deployment.
+ *
+ * The catalog prepared-state contract names every persistent state slot of a
+ * role and its successor; the splitter owners bind the catalog crossing and
+ * sealed boundary projections to the role that produces them. The canonical
+ * facts bind each declared slot to its dtype and shape.
+ */
+struct DeepSeekStateDeclaration
+{
+  std::map<std::string, std::vector<std::string>> owned;
+  std::map<std::string, std::vector<std::string>> sealed;
+  std::map<std::string, std::vector<std::string>> boundary;
+  std::map<std::string, std::string> semanticByPhysical;
+  std::map<std::string, std::string> outputByInput;
+  std::map<std::string, std::string> dtypeByPhysical;
+  std::map<std::string, std::vector<std::int64_t>> shapeByPhysical;
+};
+
+/** Three-way declared/reference/captured state reconciliation totals. */
+struct DeepSeekStateReconciliation
+{
+  std::uint64_t epochs = 0;
+  std::uint64_t declaredOwned = 0;
+  std::uint64_t declaredSealedBoundary = 0;
+  std::uint64_t declaredEpochBoundary = 0;
+  std::uint64_t referenceOwned = 0;
+  std::uint64_t captureOwned = 0;
+  std::uint64_t matchedOwned = 0;
+  std::uint64_t referenceEpochBoundary = 0;
+  std::uint64_t captureEpochBoundary = 0;
+  std::uint64_t matchedEpochBoundary = 0;
+  std::uint64_t sharedTail = 0;
+  std::uint64_t sealedBoundaryCaptured = 0;
+  std::uint64_t sealedBoundaryUncaptured = 0;
+  std::uint64_t observedUndeclared = 0;
+  std::uint64_t observedUndeclaredCaptured = 0;
+  std::vector<std::string> failures;
+  NativeJson receipt;
+};
+
 std::string
 deepSeekErrorText(double value)
 {
@@ -1580,6 +1639,11 @@ struct DeepSeekNameResolution
   std::vector<std::pair<std::string, std::string>> boundaries;
   std::vector<std::string> sealedBoundaries;
   std::vector<std::string> sharedStates;
+  // Producer role of each deployed crossing / sealed boundary projection. The
+  // declared-state reconciliation expects a projection in the epoch census of
+  // the role that produces it.
+  std::map<std::string, std::string> boundaryOwners;
+  std::map<std::string, std::string> sealedBoundaryOwners;
 };
 
 /** Strip one ONNX successor suffix (`.next`) without other rewriting. */
@@ -1621,6 +1685,392 @@ deepSeekSlotLayer(const std::string& semantic, std::uint64_t layerCount)
   if (layer >= layerCount)
     deepSeekFailure("independent-deployment-state-slot:" + semantic);
   return layer;
+}
+
+/** Classified census entries a declared state contract expects for one role. */
+std::vector<DeepSeekStateCensusEntry>
+deepSeekDeclaredCensusEntries(const DeepSeekStateDeclaration& declaration,
+                              const std::string& role)
+{
+  std::vector<DeepSeekStateCensusEntry> entries;
+  const auto append = [&] (const std::map<std::string, std::vector<std::string>>& byRole,
+                           const char* classification) {
+    const auto found = byRole.find(role);
+    if (found == byRole.end())
+      return;
+    for (const auto& name : found->second)
+      entries.push_back(DeepSeekStateCensusEntry{name, classification});
+  };
+  append(declaration.owned, "owned");
+  append(declaration.sealed, "sealed-boundary");
+  append(declaration.boundary, "epoch-boundary");
+  return entries;
+}
+
+/** Derive the declared state contract from the catalog prepared state contract.
+ *
+ * Every role declares its persistent state inputs and their successors; a
+ * declared input/output pair must be one ``.next`` step, and a physical state
+ * name may belong to exactly one role.
+ */
+DeepSeekStateDeclaration
+deepSeekDeclareStates(const NativeJson& catalog,
+                      const std::vector<std::string>& roleOrder,
+                      const std::map<std::string, std::string>& boundaryOwners,
+                      const std::map<std::string, std::string>& sealedOwners)
+{
+  if (!catalog.contains("state_inputs") || !catalog.contains("state_outputs") ||
+      !catalog.at("state_inputs").is_object() ||
+      !catalog.at("state_outputs").is_object())
+    deepSeekFailure("independent-state-contract:missing");
+  const auto& inputs = catalog.at("state_inputs");
+  const auto& outputs = catalog.at("state_outputs");
+  const std::set<std::string> roles(roleOrder.begin(), roleOrder.end());
+  if (roles.size() != roleOrder.size() || inputs.size() != roles.size() ||
+      outputs.size() != roles.size())
+    deepSeekFailure("independent-state-contract:roles");
+  DeepSeekStateDeclaration declaration;
+  std::set<std::string> physicalNames;
+  for (const auto& role : roleOrder) {
+    if (!inputs.contains(role) || !outputs.contains(role) ||
+        !inputs.at(role).is_object() || !outputs.at(role).is_object() ||
+        inputs.at(role).empty() || inputs.at(role).size() != outputs.at(role).size())
+      deepSeekFailure("independent-state-contract:" + role);
+    for (auto slot = inputs.at(role).begin(); slot != inputs.at(role).end(); ++slot) {
+      if (!slot.value().is_array() || slot.value().size() != 1 ||
+          !slot.value().at(0).is_string() ||
+          !outputs.at(role).contains(slot.key()) ||
+          !outputs.at(role).at(slot.key()).is_array() ||
+          outputs.at(role).at(slot.key()).size() != 1 ||
+          !outputs.at(role).at(slot.key()).at(0).is_string())
+        deepSeekFailure("independent-state-contract:" + slot.key());
+      const auto input = slot.value().at(0).get<std::string>();
+      const auto output = outputs.at(role).at(slot.key()).at(0).get<std::string>();
+      if (input.empty() || !physicalNames.insert(input).second ||
+          deepSeekSuccessorBase(output) != input)
+        deepSeekFailure("independent-state-contract:" + slot.key());
+      declaration.owned[role].push_back(input);
+      declaration.semanticByPhysical[input] = slot.key();
+      declaration.outputByInput[input] = output;
+    }
+  }
+  const auto bindOwners = [&] (const std::map<std::string, std::string>& owners,
+                               std::map<std::string, std::vector<std::string>>& target,
+                               const char* label) {
+    for (const auto& [name, owner] : owners) {
+      if (!roles.count(owner))
+        deepSeekFailure(std::string("independent-state-contract:") + label + ":" + owner);
+      target[owner].push_back(name);
+    }
+  };
+  bindOwners(boundaryOwners, declaration.boundary, "boundary");
+  bindOwners(sealedOwners, declaration.sealed, "sealed");
+  return declaration;
+}
+
+/** Bind the canonical facts slots to the declared state contract.
+ *
+ * The facts are the model's own statement of every persistent state slot of a
+ * layer. Each role artifact covers the layer span the reference records, so a
+ * role's declared slots must be exactly the facts slots of that span; the
+ * declared dtype and shape come from the same facts, not from the reference or
+ * the capture.
+ */
+void
+deepSeekBindDeclaredStateFacts(const NativeJson& catalog,
+                               const std::vector<std::string>& roleOrder,
+                               const std::map<std::string, std::string>& roleArtifacts,
+                               const DeepSeekReference& reference,
+                               DeepSeekStateDeclaration& declaration)
+{
+  if (!catalog.contains("deepseek_v41") || !catalog.at("deepseek_v41").is_object())
+    deepSeekFailure("state-declaration-facts");
+  const auto& facts = catalog.at("deepseek_v41");
+  if (!facts.contains("layers") || !facts.at("layers").is_array() ||
+      facts.at("layers").empty() || !facts.contains("layerCount"))
+    deepSeekFailure("state-declaration-facts");
+  const auto layerCount = nonnegativeInteger(facts.at("layerCount"));
+  if (facts.at("layers").size() != layerCount)
+    deepSeekFailure("state-declaration-facts");
+  std::vector<std::set<std::string>> slotsByLayer(layerCount);
+  std::map<std::string, std::pair<std::string, std::vector<std::int64_t>>> slotFacts;
+  for (const auto& layer : facts.at("layers")) {
+    if (!layer.is_object() || !layer.contains("index") ||
+        !layer.contains("stateSlots") || !layer.at("stateSlots").is_array())
+      deepSeekFailure("state-declaration-facts");
+    const auto index = nonnegativeInteger(layer.at("index"));
+    if (index >= layerCount)
+      deepSeekFailure("state-declaration-facts");
+    for (const auto& slot : layer.at("stateSlots")) {
+      if (!slot.is_object() || !slot.contains("name") ||
+          !slot.at("name").is_string() || !slot.contains("dtype") ||
+          !slot.at("dtype").is_string() || !slot.contains("shape"))
+        deepSeekFailure("state-declaration-facts");
+      const auto name = slot.at("name").get<std::string>();
+      if (name.empty() || deepSeekSlotLayer(name, layerCount) != index ||
+          !slotsByLayer.at(static_cast<std::size_t>(index)).insert(name).second)
+        deepSeekFailure("state-declaration-facts:" + name);
+      slotFacts[name] = {slot.at("dtype").get<std::string>(),
+                         deepSeekIntegerArray(slot.at("shape"), "state-declaration-shape")};
+    }
+  }
+  for (const auto& role : roleOrder) {
+    const auto artifact = roleArtifacts.find(role);
+    if (artifact == roleArtifacts.end())
+      deepSeekFailure("state-declaration-artifact:" + role);
+    std::uint64_t layersBegin = 0;
+    std::uint64_t layersEnd = 0;
+    bool found = false;
+    for (const auto& caseEntry : reference.cases) {
+      const auto parsed = caseEntry.second.artifacts.find(artifact->second);
+      if (parsed == caseEntry.second.artifacts.end())
+        continue;
+      layersBegin = parsed->second.layersBegin;
+      layersEnd = parsed->second.layersEnd;
+      found = true;
+      break;
+    }
+    if (!found || layersEnd <= layersBegin || layersEnd > layerCount)
+      deepSeekFailure("state-declaration-span:" + role);
+    std::set<std::string> expected;
+    for (auto layer = layersBegin; layer < layersEnd; ++layer) {
+      const auto& slots = slotsByLayer.at(static_cast<std::size_t>(layer));
+      expected.insert(slots.begin(), slots.end());
+    }
+    const auto owned = declaration.owned.find(role);
+    if (owned == declaration.owned.end() || owned->second.empty())
+      deepSeekFailure("state-declaration-slot:" + role);
+    std::set<std::string> declared;
+    for (const auto& physical : owned->second) {
+      const auto semantic = declaration.semanticByPhysical.find(physical);
+      const auto factsSlot = semantic == declaration.semanticByPhysical.end()
+        ? slotFacts.end() : slotFacts.find(semantic->second);
+      if (factsSlot == slotFacts.end())
+        deepSeekFailure("state-declaration-slot:" + physical);
+      declared.insert(semantic->second);
+      declaration.dtypeByPhysical[physical] = factsSlot->second.first;
+      declaration.shapeByPhysical[physical] = factsSlot->second.second;
+    }
+    if (declared != expected)
+      deepSeekFailure("state-declaration-slot:" + role);
+  }
+}
+
+/** Reconcile the declared full state set with the reference and the capture.
+ *
+ * The tensor comparison alone is reference-driven: a declared slot that both
+ * the reference and the capture omit would pass. This three-way reconciliation
+ * makes the catalog/facts declaration the authority and fails explicitly when
+ * the sources disagree, when a declared slot is unaccounted, or when a tensor
+ * is classified under the wrong state role. A sealed boundary is the epoch
+ * projection of an owned state slot; it has no independent reference tensor and
+ * its value is covered by the owned slot that is reconciled here.
+ */
+DeepSeekStateReconciliation
+deepSeekReconcileStateCensus(const std::vector<DeepSeekStateCensusEpoch>& epochs)
+{
+  DeepSeekStateReconciliation reconciliation;
+  reconciliation.epochs = epochs.size();
+  const std::set<std::string> declaredClasses{
+    "owned", "sealed-boundary", "epoch-boundary"};
+  const std::set<std::string> referenceClasses{
+    "owned", "shared-tail", "epoch-boundary", "observed-undeclared"};
+  const std::set<std::string> captureClasses{
+    "owned", "sealed-boundary", "epoch-boundary", "observed-undeclared"};
+  NativeJson coverage = NativeJson::array();
+  std::set<std::tuple<unsigned, std::string, std::uint64_t>> epochKeys;
+  const auto classify = [&] (const std::vector<DeepSeekStateCensusEntry>& entries,
+                             const std::set<std::string>& allowed,
+                             const std::string& source,
+                             std::map<std::string, std::string>& classified) {
+    for (const auto& entry : entries) {
+      if (allowed.count(entry.classification) == 0) {
+        reconciliation.failures.push_back("state-classification-mismatch:" +
+          entry.name + ":" + source + "=" + entry.classification);
+        continue;
+      }
+      if (!classified.emplace(entry.name, entry.classification).second)
+        reconciliation.failures.push_back("state-census-duplicate:" + source + ":" +
+                                          entry.name);
+    }
+  };
+  for (const auto& epoch : epochs) {
+    if (!epochKeys.insert(std::make_tuple(epoch.round, epoch.role, epoch.epoch)).second)
+      reconciliation.failures.push_back("state-census-epoch-duplicate:" + epoch.role +
+        ":round=" + std::to_string(epoch.round) +
+        ":epoch=" + std::to_string(epoch.epoch));
+    std::map<std::string, std::string> declared, reference, capture;
+    classify(epoch.declared, declaredClasses, "declared", declared);
+    classify(epoch.reference, referenceClasses, "reference", reference);
+    classify(epoch.capture, captureClasses, "capture", capture);
+    if (declared.empty() || reference.empty() || capture.empty())
+      reconciliation.failures.push_back("state-census-empty:" + epoch.role +
+        ":round=" + std::to_string(epoch.round) +
+        ":epoch=" + std::to_string(epoch.epoch));
+    std::uint64_t declaredOwned = 0, declaredSealed = 0, declaredBoundary = 0;
+    std::uint64_t matchedOwned = 0, matchedBoundary = 0, sealedCaptured = 0;
+    std::uint64_t sharedTail = 0, observed = 0, observedCaptured = 0;
+    for (const auto& [name, classification] : declared) {
+      if (classification == "owned") {
+        ++declaredOwned;
+        const auto referenceEntry = reference.find(name);
+        const auto captureEntry = capture.find(name);
+        const bool referenced =
+          referenceEntry != reference.end() && referenceEntry->second == "owned";
+        const bool capturedInState =
+          captureEntry != capture.end() && captureEntry->second == "owned";
+        if (referenced && capturedInState) {
+          ++matchedOwned;
+          continue;
+        }
+        if (!referenced && capturedInState)
+          reconciliation.failures.push_back("reference-missing-state:" + name);
+        else if (referenced && !capturedInState)
+          reconciliation.failures.push_back("capture-missing-state:" + name);
+        else
+          reconciliation.failures.push_back("unaccounted-declared-state:" + name);
+        if (referenceEntry != reference.end() && !referenced)
+          reconciliation.failures.push_back("state-classification-mismatch:" + name +
+            ":reference=" + referenceEntry->second);
+        if (captureEntry != capture.end() && !capturedInState)
+          reconciliation.failures.push_back("state-classification-mismatch:" + name +
+            ":capture=" + captureEntry->second);
+      }
+      else if (classification == "sealed-boundary") {
+        ++declaredSealed;
+        if (reference.count(name) != 0)
+          reconciliation.failures.push_back("sealed-boundary-reference-leak:" + name);
+        const auto captureEntry = capture.find(name);
+        if (captureEntry == capture.end())
+          ++reconciliation.sealedBoundaryUncaptured;
+        else if (captureEntry->second != "sealed-boundary")
+          reconciliation.failures.push_back("state-classification-mismatch:" + name +
+            ":capture=" + captureEntry->second);
+        else {
+          ++sealedCaptured;
+          ++reconciliation.sealedBoundaryCaptured;
+        }
+      }
+      else {
+        ++declaredBoundary;
+        const auto referenceEntry = reference.find(name);
+        const auto captureEntry = capture.find(name);
+        const bool referenced = referenceEntry != reference.end() &&
+          referenceEntry->second == "epoch-boundary";
+        const bool capturedInOutput = captureEntry != capture.end() &&
+          captureEntry->second == "epoch-boundary";
+        if (referenced && capturedInOutput) {
+          ++matchedBoundary;
+          continue;
+        }
+        if (!referenced && capturedInOutput)
+          reconciliation.failures.push_back("reference-missing-boundary:" + name);
+        else if (referenced && !capturedInOutput)
+          reconciliation.failures.push_back("capture-missing-boundary:" + name);
+        else
+          reconciliation.failures.push_back("unaccounted-declared-boundary:" + name);
+        if (referenceEntry != reference.end() && !referenced)
+          reconciliation.failures.push_back("state-classification-mismatch:" + name +
+            ":reference=" + referenceEntry->second);
+        if (captureEntry != capture.end() && !capturedInOutput)
+          reconciliation.failures.push_back("state-classification-mismatch:" + name +
+            ":capture=" + captureEntry->second);
+      }
+    }
+    for (const auto& [name, classification] : reference) {
+      if (declared.count(name) != 0)
+        continue;
+      if (classification == "observed-undeclared") {
+        ++observed;
+        const auto captureEntry = capture.find(name);
+        if (captureEntry != capture.end()) {
+          if (captureEntry->second != "observed-undeclared")
+            reconciliation.failures.push_back("state-classification-mismatch:" +
+              name + ":capture=" + captureEntry->second);
+          else
+            ++observedCaptured;
+        }
+      }
+      else if (classification == "shared-tail") {
+        ++sharedTail;
+        if (capture.count(name) != 0)
+          reconciliation.failures.push_back("state-classification-mismatch:" + name +
+            ":capture=" + capture.at(name));
+      }
+      else if (classification == "owned")
+        reconciliation.failures.push_back("unaccounted-reference-state:" + name);
+      else
+        reconciliation.failures.push_back("unaccounted-reference-boundary:" + name);
+    }
+    for (const auto& [name, classification] : capture) {
+      if (declared.count(name) != 0 || reference.count(name) != 0)
+        continue;
+      if (classification == "owned")
+        reconciliation.failures.push_back("unaccounted-capture-state:" + name);
+      else if (classification == "epoch-boundary")
+        reconciliation.failures.push_back("unaccounted-capture-boundary:" + name);
+      else if (classification == "sealed-boundary")
+        reconciliation.failures.push_back("unaccounted-capture-sealed-boundary:" + name);
+      else
+        reconciliation.failures.push_back("unaccounted-capture-observation:" + name);
+    }
+    std::uint64_t referenceOwned = 0, captureOwned = 0;
+    std::uint64_t referenceBoundary = 0, captureBoundary = 0;
+    for (const auto& [name, classification] : reference) {
+      if (classification == "owned") ++referenceOwned;
+      else if (classification == "epoch-boundary") ++referenceBoundary;
+    }
+    for (const auto& [name, classification] : capture) {
+      if (classification == "owned") ++captureOwned;
+      else if (classification == "epoch-boundary") ++captureBoundary;
+    }
+    reconciliation.declaredOwned += declaredOwned;
+    reconciliation.declaredSealedBoundary += declaredSealed;
+    reconciliation.declaredEpochBoundary += declaredBoundary;
+    reconciliation.referenceOwned += referenceOwned;
+    reconciliation.captureOwned += captureOwned;
+    reconciliation.matchedOwned += matchedOwned;
+    reconciliation.referenceEpochBoundary += referenceBoundary;
+    reconciliation.captureEpochBoundary += captureBoundary;
+    reconciliation.matchedEpochBoundary += matchedBoundary;
+    reconciliation.sharedTail += sharedTail;
+    reconciliation.observedUndeclared += observed;
+    reconciliation.observedUndeclaredCaptured += observedCaptured;
+    coverage.push_back(NativeJson{
+      {"round", epoch.round}, {"role", epoch.role}, {"epoch", epoch.epoch},
+      {"declaredOwned", declaredOwned},
+      {"declaredSealedBoundary", declaredSealed},
+      {"declaredEpochBoundary", declaredBoundary},
+      {"referenceOwned", referenceOwned}, {"captureOwned", captureOwned},
+      {"matchedOwned", matchedOwned}, {"sharedTail", sharedTail},
+      {"sealedBoundaryCaptured", sealedCaptured},
+      {"referenceEpochBoundary", referenceBoundary},
+      {"captureEpochBoundary", captureBoundary},
+      {"matchedEpochBoundary", matchedBoundary},
+      {"observedUndeclared", observed},
+      {"observedUndeclaredCaptured", observedCaptured}});
+  }
+  reconciliation.receipt = NativeJson{
+    {"schema", "spec272-deepseek-state-reconciliation/1"},
+    {"epochs", reconciliation.epochs},
+    {"declared", {{"owned", reconciliation.declaredOwned},
+                  {"sealedBoundary", reconciliation.declaredSealedBoundary},
+                  {"epochBoundary", reconciliation.declaredEpochBoundary}}},
+    {"reference", {{"owned", reconciliation.referenceOwned},
+                   {"sharedTail", reconciliation.sharedTail},
+                   {"epochBoundary", reconciliation.referenceEpochBoundary},
+                   {"observedUndeclared", reconciliation.observedUndeclared}}},
+    {"capture", {{"owned", reconciliation.captureOwned},
+                 {"sealedBoundary", reconciliation.sealedBoundaryCaptured},
+                 {"epochBoundary", reconciliation.captureEpochBoundary},
+                 {"observedUndeclared", reconciliation.observedUndeclaredCaptured}}},
+    {"matched", {{"owned", reconciliation.matchedOwned},
+                 {"epochBoundary", reconciliation.matchedEpochBoundary}}},
+    {"sealedBoundaryUncaptured", reconciliation.sealedBoundaryUncaptured},
+    {"coverage", coverage},
+    {"failures", reconciliation.failures},
+    {"status", reconciliation.failures.empty() ? "PASS" : "FAIL"}};
+  return reconciliation;
 }
 
 /** Build the reference-name -> deployment-name map of one DeepSeek run.
@@ -1866,6 +2316,10 @@ deepSeekDeploymentNames(const NativeJson& catalog, const NativeJson& splitter,
             addTensor(producerArtifact, tensor.normalized, producerRole,
                       deployed, false, "boundary");
             mappedDeployedBoundaries.insert(deployed);
+            const auto owner = resolution.boundaryOwners.emplace(deployed,
+              producerRole);
+            if (!owner.second && owner.first->second != producerRole)
+              deepSeekFailure("independent-boundary-owner:" + deployed);
             if (recordedBoundaries.insert(tensor.normalized).second)
               resolution.boundaries.emplace_back(tensor.normalized, deployed);
           }
@@ -1882,6 +2336,10 @@ deepSeekDeploymentNames(const NativeJson& catalog, const NativeJson& splitter,
           tailState->second.role != producerRole)
         deepSeekFailure("independent-boundary-owner:" + sealed);
       resolution.sealedBoundaries.push_back(sealed);
+      const auto sealedOwner =
+        resolution.sealedBoundaryOwners.emplace(sealed, producerRole);
+      if (!sealedOwner.second && sealedOwner.first->second != producerRole)
+        deepSeekFailure("independent-boundary-owner:" + sealed);
     }
     for (const auto& name : catalogBoundaries)
       if (!mappedDeployedBoundaries.count(name) &&
@@ -1929,6 +2387,12 @@ deepSeekDeploymentNames(const NativeJson& catalog, const NativeJson& splitter,
           const auto deployed = consumerLane->second + ".epoch_input." + suffix;
           addTensor(artifactName, tensor.normalized, role, deployed, false,
                     "boundary");
+          // The single-role canvas produces its internal whole-layer handoff in
+          // the one deployment role; the declared-state reconciliation binds the
+          // handoff to that role from the unique legal cut above.
+          const auto owner = resolution.boundaryOwners.emplace(deployed, role);
+          if (!owner.second && owner.first->second != role)
+            deepSeekFailure("independent-boundary-owner:" + deployed);
           if (recordedBoundaries.insert(tensor.normalized).second)
             resolution.boundaries.emplace_back(tensor.normalized, deployed);
         }
@@ -2702,6 +3166,201 @@ validateIndependentDeepSeekDeployment(
   if (comparison.elements == 0)
     deepSeekFailure("independent-coverage-zero");
 
+  // Spec 272 C8 audit AUD-d4e3b845: the comparison above is reference-driven, so
+  // a declared state slot that both the reference and the capture omit would
+  // pass. Derive the complete declared state set from the catalog prepared state
+  // contract and the canonical facts slots, classify each tensor's state role,
+  // and reconcile the declaration with the reference and the recorded capture
+  // epoch by epoch.
+  auto declaration = deepSeekDeclareStates(
+    catalog, roleOrder, nameResolution.boundaryOwners,
+    nameResolution.sealedBoundaryOwners);
+  deepSeekBindDeclaredStateFacts(catalog, roleOrder, roleArtifacts, reference,
+                                 declaration);
+  // The requester's frozen turn options must carry exactly the same contract: a
+  // plan that silently drops a declared slot is a capture-side declaration gap
+  // even before the capture records are examined.
+  for (unsigned round = 0; round < 2; ++round) {
+    const auto& options = turnEvidence.at(round).options;
+    const auto& stateInputNames = options.at("stateInputNames");
+    const auto& stateOutputNames = options.at("stateOutputNames");
+    if (!stateInputNames.is_array() || stateInputNames.empty() ||
+        !stateOutputNames.is_array() || stateOutputNames.empty() ||
+        !options.contains("stateSuccessorMap") ||
+        !options.at("stateSuccessorMap").is_string())
+      deepSeekFailure("independent-state-contract:turn=" + std::to_string(round));
+    std::set<std::string> optionInputs, optionOutputs;
+    for (const auto& name : stateInputNames) {
+      if (!name.is_string() || name.get<std::string>().empty() ||
+          !optionInputs.insert(name.get<std::string>()).second)
+        deepSeekFailure("independent-state-contract:turn=" + std::to_string(round));
+    }
+    for (const auto& name : stateOutputNames) {
+      if (!name.is_string() || name.get<std::string>().empty() ||
+          !optionOutputs.insert(name.get<std::string>()).second)
+        deepSeekFailure("independent-state-contract:turn=" + std::to_string(round));
+    }
+    std::set<std::string> declaredInputs, declaredOutputs;
+    for (const auto& [input, output] : declaration.outputByInput) {
+      declaredInputs.insert(input);
+      declaredOutputs.insert(output);
+    }
+    if (optionInputs != declaredInputs || optionOutputs != declaredOutputs)
+      deepSeekFailure("independent-state-contract:turn=" + std::to_string(round));
+    std::map<std::string, std::string> optionSuccessors;
+    const auto successorText = options.at("stateSuccessorMap").get<std::string>();
+    std::size_t begin = 0;
+    while (true) {
+      const auto separator = successorText.find('=', begin);
+      const auto end = separator == std::string::npos
+        ? std::string::npos : successorText.find(',', separator + 1);
+      if (separator == std::string::npos || separator <= begin ||
+          separator + 1 >= successorText.size())
+        deepSeekFailure("independent-state-contract:turn=" + std::to_string(round));
+      const auto input = successorText.substr(begin, separator - begin);
+      const auto output = successorText.substr(separator + 1,
+        end == std::string::npos ? std::string::npos : end - separator - 1);
+      if (input.empty() || output.empty() ||
+          !optionSuccessors.emplace(input, output).second)
+        deepSeekFailure("independent-state-contract:turn=" + std::to_string(round));
+      if (end == std::string::npos)
+        break;
+      begin = end + 1;
+    }
+    if (optionSuccessors != declaration.outputByInput)
+      deepSeekFailure("independent-state-contract:turn=" + std::to_string(round));
+  }
+
+  // Capture census: the Provider state channel carries owned persistent state;
+  // the output channel carries logits, the crossing handoffs and the per-layer
+  // cursors the canonical state contract does not declare (observations).
+  std::set<std::string> observedUndeclared;
+  for (const auto& entry : roleArtifacts) {
+    const auto& artifactName = entry.second;
+    for (const auto& caseEntry : reference.cases) {
+      const auto artifact = caseEntry.second.artifacts.find(artifactName);
+      if (artifact == caseEntry.second.artifacts.end())
+        continue;
+      for (const auto& step : artifact->second.steps) {
+        for (const auto& tensor : step.tensors) {
+          if (tensor.kind != "state")
+            continue;
+          const auto mapping = nameResolution.tensors.find(
+            std::make_pair(artifactName, tensor.normalized));
+          if (mapping == nameResolution.tensors.end())
+            deepSeekFailure("state-census-reference-unmapped:" + tensor.normalized);
+          if (!mapping->second.stateOwned)
+            observedUndeclared.insert(mapping->second.name);
+        }
+      }
+    }
+  }
+  using CensusKey = std::tuple<unsigned, std::string, std::uint64_t>;
+  std::map<CensusKey, std::vector<DeepSeekStateCensusEntry>> capturedCensus;
+  for (const auto& [key, tensor] : captured) {
+    const CensusKey epochKey{std::get<0>(key), std::get<1>(key), std::get<2>(key)};
+    DeepSeekStateCensusEntry entry;
+    if (tensor.channel == "state") {
+      const auto owned = declaration.owned.find(tensor.role);
+      if (owned == declaration.owned.end() ||
+          std::find(owned->second.begin(), owned->second.end(), tensor.rawName) ==
+            owned->second.end())
+        deepSeekFailure("unaccounted-capture-state:" + tensor.rawName +
+                        ":role=" + tensor.role);
+      entry = DeepSeekStateCensusEntry{tensor.rawName, "owned"};
+    }
+    else {
+      const auto normalized = deepSeekNormalizedName(tensor.rawName);
+      if (normalized == "logits")
+        continue;
+      if (nameResolution.boundaryOwners.count(normalized) != 0)
+        entry = DeepSeekStateCensusEntry{normalized, "epoch-boundary"};
+      else if (nameResolution.sealedBoundaryOwners.count(normalized) != 0)
+        entry = DeepSeekStateCensusEntry{normalized, "sealed-boundary"};
+      else if (observedUndeclared.count(normalized) != 0)
+        entry = DeepSeekStateCensusEntry{normalized, "observed-undeclared"};
+      else
+        deepSeekFailure("unaccounted-capture-output:" + tensor.rawName);
+    }
+    capturedCensus[epochKey].push_back(std::move(entry));
+  }
+  std::vector<DeepSeekStateCensusEpoch> census;
+  std::set<CensusKey> censusKeys;
+  for (const auto& observation : observations) {
+    const auto& turn = turnEvidence.at(observation.round);
+    const auto artifactName = roleArtifacts.at(observation.role);
+    const auto& matched = reference.cases.at(turn.caseName);
+    const auto parsedArtifact = matched.artifacts.find(artifactName);
+    if (parsedArtifact == matched.artifacts.end())
+      deepSeekFailure("independent-reference-artifact-missing:" + artifactName);
+    for (const auto& step : parsedArtifact->second.steps) {
+      DeepSeekStateCensusEpoch row;
+      row.round = observation.round;
+      row.role = observation.role;
+      row.epoch = step.step;
+      row.declared = deepSeekDeclaredCensusEntries(declaration, observation.role);
+      for (const auto& tensor : step.tensors) {
+        const auto mapping = nameResolution.tensors.find(
+          std::make_pair(artifactName, tensor.normalized));
+        if (mapping == nameResolution.tensors.end()) {
+          if (tensor.kind == "state")
+            deepSeekFailure("state-census-reference-unmapped:" + tensor.normalized);
+          continue;
+        }
+        std::string classification;
+        if (tensor.kind == "state") {
+          if (!mapping->second.stateOwned)
+            classification = "observed-undeclared";
+          else if (mapping->second.role == observation.role)
+            classification = "owned";
+          else
+            classification = "shared-tail";
+          if (classification == "owned") {
+            const auto dtype = declaration.dtypeByPhysical.find(mapping->second.name);
+            const auto shape = declaration.shapeByPhysical.find(mapping->second.name);
+            if (dtype == declaration.dtypeByPhysical.end() ||
+                shape == declaration.shapeByPhysical.end() ||
+                dtype->second != tensor.dtype || shape->second != tensor.shape)
+              deepSeekFailure("state-declaration-shape:" + mapping->second.name);
+          }
+        }
+        else if (tensor.kind == "epoch_boundary")
+          classification = "epoch-boundary";
+        else
+          continue;
+        row.reference.push_back(
+          DeepSeekStateCensusEntry{mapping->second.name, classification});
+      }
+      const CensusKey epochKey{observation.round, observation.role, step.step};
+      const auto capturedEpoch = capturedCensus.find(epochKey);
+      if (capturedEpoch != capturedCensus.end())
+        row.capture = capturedEpoch->second;
+      if (!censusKeys.insert(epochKey).second)
+        deepSeekFailure("state-census-epoch-duplicate:" + observation.role);
+      census.push_back(std::move(row));
+    }
+  }
+  for (const auto& [key, entries] : capturedCensus)
+    if (censusKeys.count(key) == 0)
+      deepSeekFailure("state-census-capture-orphan:" + std::get<1>(key) +
+                      ":round=" + std::to_string(std::get<0>(key)) +
+                      ":epoch=" + std::to_string(std::get<2>(key)));
+  for (const auto& observation : observations) {
+    std::size_t rows = 0;
+    for (const auto& row : census)
+      if (row.round == observation.round && row.role == observation.role)
+        ++rows;
+    if (rows != turnEvidence.at(observation.round).epochs)
+      deepSeekFailure("state-census-epoch-count:" + observation.role);
+  }
+  const auto stateReconciliation = deepSeekReconcileStateCensus(census);
+  if (!stateReconciliation.failures.empty()) {
+    if (!continueOnMismatch)
+      deepSeekFailure(stateReconciliation.failures.front());
+    for (const auto& failure : stateReconciliation.failures)
+      mismatches.push_back(failure);
+  }
+
   NativeJson requestReceipt = NativeJson::array();
   for (unsigned round = 0; round < 2; ++round) {
     requestReceipt.push_back(NativeJson{{"turn", round},
@@ -2790,8 +3449,11 @@ validateIndependentDeepSeekDeployment(
                     {"unownedStateShared", comparison.unownedStateShared},
                     {"uncomparedStateElements", comparison.uncomparedStateElements}}},
     {"nameResolution", nameResolutionReceipt},
+    {"stateReconciliation", stateReconciliation.receipt},
     {"status", mismatches.empty() ? "PASS" : "FAIL"},
-    {"tokens", "PASS"}, {"stateOwnership", "PASS"},
+    {"tokens", "PASS"},
+    {"stateOwnership",
+      stateReconciliation.failures.empty() ? "PASS" : "FAIL"},
     {"numerics", mismatches.empty() ? "PASS" : "FAIL"},
     {"failures", mismatches},
     {"deploymentEvidence", "PASS"}, {"performance", "NOT_RUN"},
@@ -2799,6 +3461,107 @@ validateIndependentDeepSeekDeployment(
     {"fullPathQualification", "NOT_RUN"}};
 }
 
+
+/** Re-run the declared-state reconciliation of the strict oracle on a receipt.
+ *
+ * The strict oracle derives its census from a real deployment. This probe takes
+ * a synthetic three-way census receipt (the catalog prepared state contract plus
+ * per-epoch reference and capture name lists) so a counterexample such as "one
+ * declared slot removed from both the reference list and the capture list" is an
+ * executable regression of the same reconciliation rules, not a claim.
+ */
+NativeJson
+validateDeepSeekStateReconciliationProbe(const std::filesystem::path& path)
+{
+  if (path.empty() || !path.is_absolute())
+    deepSeekFailure("state-reconciliation-probe-path");
+  const auto bytes = deepSeekReadBinary(path, MAX_DEEPSEEK_REFERENCE_INDEX_BYTES,
+                                         "state-reconciliation-probe");
+  NativeJson probe;
+  try {
+    probe = ndnsf::di::nativeParseJson(std::string(bytes.begin(), bytes.end()));
+  }
+  catch (const std::exception&) {
+    deepSeekFailure("state-reconciliation-probe-json");
+  }
+  if (!probe.is_object() ||
+      probe.value("schema", "") != "spec272-deepseek-state-reconciliation-probe/1" ||
+      !probe.contains("catalog") || !probe.at("catalog").is_object() ||
+      !probe.contains("roles") || !probe.at("roles").is_array() ||
+      probe.at("roles").empty() || !probe.contains("epochs") ||
+      !probe.at("epochs").is_array() || probe.at("epochs").empty())
+    deepSeekFailure("state-reconciliation-probe-schema");
+  std::vector<std::string> roles;
+  std::set<std::string> roleNames;
+  for (const auto& role : probe.at("roles")) {
+    if (!role.is_string() || role.get<std::string>().empty() ||
+        !roleNames.insert(role.get<std::string>()).second)
+      deepSeekFailure("state-reconciliation-probe-roles");
+    roles.push_back(role.get<std::string>());
+  }
+  std::map<std::string, std::string> boundaryOwners, sealedOwners;
+  if (probe.contains("declarations")) {
+    const auto& declarations = probe.at("declarations");
+    if (!declarations.is_object())
+      deepSeekFailure("state-reconciliation-probe-declarations");
+    const auto parseOwners = [&] (const char* label,
+                                  std::map<std::string, std::string>& owners) {
+      if (!declarations.contains(label))
+        return;
+      const auto& byRole = declarations.at(label);
+      if (!byRole.is_object())
+        deepSeekFailure(std::string("state-reconciliation-probe-declarations:") + label);
+      for (auto role = byRole.begin(); role != byRole.end(); ++role) {
+        if (!roleNames.count(role.key()) || !role.value().is_array())
+          deepSeekFailure(std::string("state-reconciliation-probe-declarations:") +
+                          label);
+        for (const auto& name : role.value()) {
+          if (!name.is_string() || name.get<std::string>().empty() ||
+              !owners.emplace(name.get<std::string>(), role.key()).second)
+            deepSeekFailure(std::string("state-reconciliation-probe-declarations:") +
+                            label);
+        }
+      }
+    };
+    parseOwners("boundary", boundaryOwners);
+    parseOwners("sealed", sealedOwners);
+  }
+  const auto declaration = deepSeekDeclareStates(probe.at("catalog"), roles,
+                                                 boundaryOwners, sealedOwners);
+  std::vector<DeepSeekStateCensusEpoch> census;
+  for (const auto& epoch : probe.at("epochs")) {
+    if (!epoch.is_object() || !epoch.contains("round") || !epoch.contains("role") ||
+        !epoch.contains("epoch") || !epoch.contains("reference") ||
+        !epoch.contains("capture") || !epoch.at("reference").is_array() ||
+        !epoch.at("capture").is_array() || !epoch.at("role").is_string() ||
+        !roleNames.count(epoch.at("role").get<std::string>()))
+      deepSeekFailure("state-reconciliation-probe-epoch");
+    const auto round = nonnegativeInteger(epoch.at("round"));
+    if (round > 0xFFFFFFFFULL)
+      deepSeekFailure("state-reconciliation-probe-epoch");
+    DeepSeekStateCensusEpoch row;
+    row.round = static_cast<unsigned>(round);
+    row.role = epoch.at("role").get<std::string>();
+    row.epoch = nonnegativeInteger(epoch.at("epoch"));
+    row.declared = deepSeekDeclaredCensusEntries(declaration, row.role);
+    const auto parseEntries = [&] (const NativeJson& entries,
+                                   std::vector<DeepSeekStateCensusEntry>& target) {
+      for (const auto& entry : entries) {
+        if (!entry.is_object() || !entry.contains("name") ||
+            !entry.at("name").is_string() || !entry.contains("class") ||
+            !entry.at("class").is_string())
+          deepSeekFailure("state-reconciliation-probe-entry");
+        target.push_back(DeepSeekStateCensusEntry{
+          entry.at("name").get<std::string>(),
+          entry.at("class").get<std::string>()});
+      }
+    };
+    parseEntries(epoch.at("reference"), row.reference);
+    parseEntries(epoch.at("capture"), row.capture);
+    census.push_back(std::move(row));
+  }
+  return deepSeekReconcileStateCensus(census).receipt;
+}
 
 NativeJson
 validateDeployment(const std::filesystem::path& statePath, bool requireMultiToken,
@@ -3891,6 +4654,8 @@ main(int argc, char** argv)
                  " [--require-exact-conversation TOKENS PROVIDERS |"
                  " --require-fixed-role-conversation INPUT_TOKENS OUTPUT_TOKENS]"
                  " [--deepseek-reference-index FILE [--deepseek-diagnostic]]\n"
+              << "       " << argv[0]
+                 << " --deepseek-state-reconciliation-probe FILE\n"
               << "       " << argv[0] << " --repo-lifecycle --repo-root DIRECTORY\n";
     return 0;
   }
@@ -3907,6 +4672,7 @@ main(int argc, char** argv)
   const char* deploymentStateArg = nullptr;
   const char* referenceSourceArg = nullptr;
   const char* deepseekReferenceArg = nullptr;
+  const char* reconciliationProbeArg = nullptr;
   const auto parseCount = [] (std::string_view input, std::uint64_t& count) {
     const auto end = input.data() + input.size();
     const auto result = std::from_chars(input.data(), end, count);
@@ -3928,6 +4694,9 @@ main(int argc, char** argv)
       deepseekReferenceArg = argv[++i];
     else if (option == "--deepseek-diagnostic" && !deepseekDiagnostic)
       deepseekDiagnostic = true;
+    else if (option == "--deepseek-state-reconciliation-probe" &&
+             !reconciliationProbeArg && i + 1 < argc)
+      reconciliationProbeArg = argv[++i];
     else if (option == "--require-exact-conversation" && !exact && i + 2 < argc) {
       ExactConversation counts{};
       const std::string_view tokens(argv[++i]);
@@ -3968,6 +4737,11 @@ main(int argc, char** argv)
       (referenceSourceArg && (!modelReference || !deploymentStateArg)) ||
       (deepseekReferenceArg && !deploymentStateArg) ||
       (deepseekDiagnostic && !deepseekReferenceArg) ||
+      (reconciliationProbeArg && (repoLifecycle || deploymentStateArg ||
+        runRootArg != nullptr || repoRootArg != nullptr || placementOnly ||
+        cacheCompatibility || expectedRevocationFailure || multiToken || roundsSeen ||
+        quietPerformance || distributedGpu || modelReference || referenceSourceArg ||
+        deepseekReferenceArg || deepseekDiagnostic)) ||
       (exact && (!modelReference || distributedGpu)) ||
       (fixed && (!deploymentStateArg || exact)) ||
       (deploymentStateArg && (repoLifecycle || repoRootArg || runRootArg || placementOnly ||
@@ -3975,7 +4749,7 @@ main(int argc, char** argv)
       (repoLifecycle && (repoRootArg == nullptr || runRootArg != nullptr ||
                          placementOnly || cacheCompatibility || expectedRevocationFailure ||
                          multiToken || roundsSeen || quietPerformance)) ||
-      (!repoLifecycle && !deploymentStateArg &&
+      (!repoLifecycle && !deploymentStateArg && !reconciliationProbeArg &&
         (runRootArg == nullptr || repoRootArg != nullptr)) ||
       (placementOnly && (cacheCompatibility || expectedRevocationFailure || multiToken || rounds > 1)) ||
       (expectedRevocationFailure && (placementOnly || cacheCompatibility || multiToken || roundsSeen)) ||
@@ -3990,6 +4764,8 @@ main(int argc, char** argv)
                  " [--require-exact-conversation TOKENS PROVIDERS |"
                  " --require-fixed-role-conversation INPUT_TOKENS OUTPUT_TOKENS]"
                  " [--deepseek-reference-index FILE [--deepseek-diagnostic]]\n"
+              << "       " << argv[0]
+                 << " --deepseek-state-reconciliation-probe FILE\n"
               << "       " << argv[0] << " --repo-lifecycle --repo-root DIRECTORY\n";
     return 2;
   }
@@ -4012,6 +4788,15 @@ main(int argc, char** argv)
                                     "SPEC217_CPP_DEPLOYMENT_EXECUTION_PASS ")
                 << ndnsf::di::nativeCanonicalJson(receipt) << '\n';
       return receipt.value("status", "PASS") == "PASS" ? 0 : 1;
+    }
+    if (reconciliationProbeArg) {
+      const auto receipt = validateDeepSeekStateReconciliationProbe(
+        std::filesystem::absolute(reconciliationProbeArg));
+      const bool pass = receipt.value("status", "FAIL") == "PASS";
+      std::cout << (pass ? "SPEC272_CPP_DEEPSEEK_STATE_RECONCILIATION_PASS " :
+                           "SPEC272_CPP_DEEPSEEK_STATE_RECONCILIATION_FAIL ")
+                << ndnsf::di::nativeCanonicalJson(receipt) << '\n';
+      return pass ? 0 : 1;
     }
     if (repoLifecycle) {
       validateRepoLifecycle(std::filesystem::absolute(repoRootArg));
