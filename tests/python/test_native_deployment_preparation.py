@@ -549,5 +549,253 @@ class LocalProfilePlanEntryTest(unittest.TestCase):
             self.assertFalse(work.exists())
 
 
+class SingleNodeSlurmProjectionTest(LocalProfilePlanEntryTest):
+    """One allocation node, two Providers on distinct allocation GPUs."""
+
+    def placement(self, root, *, gpu_count=2, slurm=None, nodes=None,
+                  providers=None, extra=None):
+        cache = root / "source-cache"
+        cache.mkdir(exist_ok=True)
+        (cache / "cache-identity.json").write_text("{}")
+        (root / "install.json").write_text("{}")
+        scheduler = dict(partition="bigTiger", account="devs", wallTime="00:30:00",
+                         memory="16G", nodes=1, tasksPerNode=1, cpusPerTask=8,
+                         gpu=dict(count=gpu_count, type="h100_80gb"))
+        if slurm is not None:
+            scheduler.update(slurm)
+        placement = dict(
+            platform=dict(kind="slurm-apptainer", apptainer="/usr/bin/apptainer",
+                          sif=str(root / "candidate.sif"),
+                          sif_sha256="sha256:" + "c" * 64,
+                          build_record=str(root / "build-record.json"),
+                          slurm=scheduler),
+            release=dict(prefix="/opt/ndnsf-di/current",
+                         manifest=str(root / "install.json")),
+            nodes=nodes if nodes is not None else [
+                dict(id="tiger", host="itiger05", cpus=8,
+                     gpu_devices=["allocated:0", "allocated:1"])],
+            providers=providers if providers is not None else [
+                dict(id="provider-0", gpu_devices=["allocated:0"]),
+                dict(id="provider-1", gpu_devices=["allocated:1"])],
+            model_input=dict(mode="source-cache", source_directory=str(cache),
+                             source_namespace="sha256:" + "d" * 64))
+        if extra is not None:
+            placement.update(extra)
+        target = root / "placement.json"
+        target.write_text(json.dumps(placement))
+        return target, placement
+
+    def projection(self, root):
+        target, _ = self.build(root)
+        *_, projection = prepare.load_local_profile(target)
+        return projection
+
+    def test_single_node_plan_binds_two_providers_to_distinct_allocation_gpus(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            profile, manifest = self.build(root)
+            placement_path, placement = self.placement(root)
+            loaded = prepare.load_slurm_placement(placement_path)
+            self.assertTrue(prepare.single_node_slurm_placement(loaded))
+            projection = prepare.apply_slurm_single_node_projection(
+                self.projection(root), loaded)
+            self.assertEqual(projection["provider_devices"],
+                             {"provider-0": ["allocated:0"],
+                              "provider-1": ["allocated:1"]})
+            self.assertEqual(projection["provider_nodes"], ["tiger", "tiger"])
+            self.assertEqual(projection["node_order"], ["tiger"])
+            self.assertEqual(projection["default_node"], "tiger")
+            self.assertEqual(projection["actor_nodes"], {})
+            self.assertEqual(projection["nodes"],
+                             [dict(id="tiger", host="itiger05", cpus=8,
+                                   gpu_devices=["allocated:0", "allocated:1"])])
+            # The frozen two-turn token fixture is unchanged by the Slurm bind.
+            self.assertEqual(len(projection["turns"]), 2)
+            self.assertEqual([turn["input_tokens"] for turn in projection["turns"]],
+                             [[0, 3, 7], [0, 3, 7]])
+            prefix, _, _ = NativePreparationBoundaryTest.fixture_prefix(
+                NativePreparationBoundaryTest(), root / "delivery")
+            work = root / "work"
+            output = io.StringIO()
+            with patch.object(prepare, "reject_ephemeral_work_root"), \
+                    contextlib.redirect_stdout(output), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                result = prepare.main([
+                    "--local-profile-file", str(profile),
+                    "--slurm-placement", str(placement_path),
+                    "--prefix", str(prefix), "--asset-manifest", str(manifest),
+                    "--work-root", str(work),
+                    "--namespace", "/portable/single-node-toy", "--plan"])
+            self.assertEqual(result, 0, output.getvalue())
+            self.assertEqual(json.loads(output.getvalue())["profile"], "deepseek-toy-plan")
+            self.assertFalse(work.exists())
+
+    def test_single_node_config_apply_keeps_devices_disjoint_and_exclusive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            self.build(root)
+            _, placement = self.placement(root)
+            config = dict(
+                platform=placement["platform"], release=placement["release"],
+                nodes=[dict(id="tiger", host="itiger05", cpus=8,
+                            gpu_devices=["allocated:0", "allocated:1"],
+                            nfd=dict(mode="managed", socket=str(root / "tiger.sock"),
+                                     address="127.0.0.1", port=6363))],
+                actors=[
+                    dict(id="controller", kind="controller", node="tiger",
+                         identity="/run/controller",
+                         resources=dict(cpus=1, gpu_devices=[], allow_sharing=True),
+                         parameters={}),
+                    dict(id="provider-0", kind="provider", node="tiger",
+                         identity="/run/provider-0",
+                         resources=dict(cpus=1, gpu_devices=["0"], allow_sharing=True),
+                         parameters={}),
+                    dict(id="provider-1", kind="provider", node="tiger",
+                         identity="/run/provider-1",
+                         resources=dict(cpus=1, gpu_devices=["1"], allow_sharing=True),
+                         parameters={})],
+                network=dict(group="/run/group",
+                             routes=[dict(from_node="tiger", to_node="tiger",
+                                          prefix="/run/group")]))
+            config["network"].pop("routes")
+            prepare.apply_slurm_single_node_placement(config, placement)
+            self.assertEqual(config["release"], placement["release"])
+            self.assertEqual(config["network"]["routes"], [])
+            for actor in config["actors"]:
+                self.assertEqual(actor["node"], "tiger")
+                self.assertFalse(actor["resources"]["allow_sharing"])
+            providers = {actor["id"]: actor for actor in config["actors"]}
+            self.assertEqual(providers["provider-0"]["resources"]["gpu_devices"],
+                             ["allocated:0"])
+            self.assertEqual(providers["provider-1"]["resources"]["gpu_devices"],
+                             ["allocated:1"])
+            self.assertEqual(providers["provider-0"]["parameters"]["offer-backend"],
+                             "onnxruntime-cuda")
+            self.assertEqual(providers["provider-1"]["parameters"]["offer-backend"],
+                             "onnxruntime-cuda")
+            self.assertEqual(providers["controller"]["resources"]["gpu_devices"], [])
+            config["nodes"][0]["host"] = "itiger06"
+            with self.assertRaisesRegex(ValueError, "NODE_MISMATCH"):
+                prepare.apply_slurm_single_node_placement(config, placement)
+
+    def test_single_node_placement_rejects_invalid_or_shared_devices(self):
+        def shared_card(placement):
+            placement["providers"][1]["gpu_devices"] = ["allocated:0"]
+
+        def host_device(placement):
+            placement["providers"][0]["gpu_devices"] = ["0"]
+
+        def beyond_reservation(placement):
+            placement["providers"][1]["gpu_devices"] = ["allocated:2"]
+
+        def one_gpu(placement):
+            placement["platform"]["slurm"]["gpu"]["count"] = 1
+
+        def two_nodes(placement):
+            placement["nodes"].append(dict(id="tiger2", host="itiger06", cpus=8,
+                                           gpu_devices=[]))
+
+        def wrong_scheduler_nodes(placement):
+            placement["platform"]["slurm"]["nodes"] = 2
+
+        def undeclared_node_device(placement):
+            placement["nodes"][0]["gpu_devices"] = ["allocated:0"]
+
+        def duplicate_provider(placement):
+            placement["providers"][1]["id"] = "provider-0"
+
+        def two_devices_per_provider(placement):
+            placement["providers"][0]["gpu_devices"] = ["allocated:0", "allocated:1"]
+
+        def legacy_turns(placement):
+            placement["turns"] = ["first", "next"]
+
+        cases = [(shared_card, "DEVICE_REUSED"),
+                 (host_device, "DEVICE_INVALID"),
+                 (beyond_reservation, "DEVICE_INVALID"),
+                 (one_gpu, "PLACEMENT_INVALID"),
+                 (two_nodes, "PLACEMENT_INVALID"),
+                 (wrong_scheduler_nodes, "PLACEMENT_INVALID"),
+                 (undeclared_node_device, "PLACEMENT_INVALID"),
+                 (duplicate_provider, "PROVIDERS_INVALID"),
+                 (two_devices_per_provider, "PROVIDERS_INVALID"),
+                 (legacy_turns, "FIELDS_INVALID")]
+        for mutate, message in cases:
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                placement_path, placement = self.placement(root)
+                mutate(placement)
+                placement_path.write_text(json.dumps(placement))
+                with self.assertRaisesRegex(ValueError, message):
+                    prepare.load_slurm_placement(placement_path)
+
+    def test_single_node_contract_requires_matching_profile_and_two_frozen_turns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            profile, manifest = self.build(root)
+            prefix, _, _ = NativePreparationBoundaryTest.fixture_prefix(
+                NativePreparationBoundaryTest(), root / "delivery")
+            placement_path, placement = self.placement(root)
+            work = root / "work"
+
+            def run(arguments):
+                errors = io.StringIO()
+                with patch.object(prepare, "reject_ephemeral_work_root"), \
+                        contextlib.redirect_stderr(errors):
+                    result = prepare.main([*arguments, "--prefix", str(prefix),
+                        "--asset-manifest", str(manifest), "--work-root", str(work),
+                        "--namespace", "/portable/single-node-toy"])
+                return result, errors.getvalue()
+
+            # A single-node projection is not the legacy rendered-turn form.
+            result, errors = run(["--profile-file", str(root / "explicit.json"),
+                                  "--slurm-placement", str(placement_path)])
+            self.assertEqual(result, 2)
+            self.assertIn("REQUIRES_TWO_NODE_SLURM_PLACEMENT", errors)
+            # A local frozen-token profile is not the two-physical-node form.
+            two_node = dict(placement, nodes=[
+                dict(id="a", host="itiger05", gpu_devices=["allocated:0"]),
+                dict(id="b", host="itiger06", gpu_devices=["allocated:0"])],
+                platform=dict(placement["platform"],
+                              slurm=dict(placement["platform"]["slurm"],
+                                         nodes=2, gpu=dict(count=1, type="h100_80gb"))))
+            two_node.pop("providers")
+            two_node["turns"] = ["first", "next"]
+            two_node_path = root / "two-node.json"
+            two_node_path.write_text(json.dumps(two_node))
+            result, errors = run(["--local-profile-file", str(profile),
+                                  "--slurm-placement", str(two_node_path)])
+            self.assertEqual(result, 2)
+            self.assertIn("REQUIRES_SINGLE_NODE_SLURM_PLACEMENT", errors)
+            # The built-in profiles cannot express per-Provider allocation devices.
+            result, errors = run(["--profile", "qwen06b-tp-cpu",
+                                  "--slurm-placement", str(placement_path)])
+            self.assertEqual(result, 2)
+            self.assertIn("REQUIRES_LOCAL_PROFILE", errors)
+            # The frozen token fixture must still be exactly two complete turns.
+            data = json.loads(profile.read_text())
+            data["fixture"]["turns"].append(dict(
+                input_tokens=[0], generation=dict(generationId="3" * 32)))
+            profile.write_text(json.dumps(data))
+            result, errors = run(["--local-profile-file", str(profile),
+                                  "--slurm-placement", str(placement_path)])
+            self.assertEqual(result, 2)
+            self.assertIn("REQUIRES_TWO_FROZEN_TURNS", errors)
+            data["fixture"]["turns"] = data["fixture"]["turns"][:2]
+            data["fixture"]["turns"][1].pop("input_tokens")
+            profile.write_text(json.dumps(data))
+            result, errors = run(["--local-profile-file", str(profile),
+                                  "--slurm-placement", str(placement_path)])
+            self.assertEqual(result, 2)
+            self.assertIn("FIELDS_INVALID: fixture.turns", errors)
+            data["fixture"]["turns"][1]["input_tokens"] = []
+            profile.write_text(json.dumps(data))
+            result, errors = run(["--local-profile-file", str(profile),
+                                  "--slurm-placement", str(placement_path)])
+            self.assertEqual(result, 2)
+            self.assertIn("TOKENS_INVALID", errors)
+            self.assertFalse(work.exists())
+
+
 if __name__ == '__main__':
     unittest.main()

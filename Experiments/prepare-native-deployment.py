@@ -652,11 +652,89 @@ def prepare_provider_signer(prefix, ndnsec, identity, rsa_metadata, home, inputs
     return metadata
 
 
-def load_slurm_placement(path):
-    placement = read_json(path)
-    required = {"platform", "release", "nodes", "model_input"}
-    if not isinstance(placement, dict) or set(placement) - {"turns"} != required:
-        raise ValueError("DEPLOYMENT_SLURM_PLACEMENT_FIELDS_INVALID")
+SINGLE_NODE_PROVIDERS = ("provider-0", "provider-1")
+SINGLE_NODE_GPU_COUNT = 2
+ALLOCATION_DEVICE = re.compile(r"allocated:(?:[0-9]|[1-5][0-9]|6[0-3])")
+
+
+def single_node_slurm_placement(placement):
+    """Return True for the one-node, two-GPU-Provider Slurm projection."""
+    return isinstance(placement, dict) and "providers" in placement
+
+
+def allocation_device_index(device, gpu_count):
+    """Validate one allocation-relative selector against the reservation.
+
+    The Ops allocation owner resolves the same selector through its native GPU
+    probe, so this projection never names a physical device or a visibility string.
+    """
+    if not isinstance(device, str) or ALLOCATION_DEVICE.fullmatch(device) is None:
+        raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_DEVICE_INVALID")
+    index = int(device[len("allocated:"):])
+    if index >= gpu_count:
+        raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_DEVICE_INVALID: exceeds reservation")
+    return index
+
+
+def validate_single_node_placement(placement):
+    """Bind two Providers to distinct allocation GPUs of one Slurm node.
+
+    The frozen two-turn token fixture belongs to the explicit local profile;
+    this projection must not declare its own rendered turns.
+    """
+    platform, nodes, providers = placement["platform"], placement["nodes"], placement["providers"]
+    count = platform.get("slurm", {}).get("gpu", {}).get("count") if isinstance(platform, dict) else None
+    if (not isinstance(platform, dict) or platform.get("kind") != "slurm-apptainer" or
+            type(count) is not int or count != SINGLE_NODE_GPU_COUNT):
+        raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PLACEMENT_INVALID")
+    if not isinstance(nodes, list) or len(nodes) != 1 or not isinstance(nodes[0], dict):
+        raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PLACEMENT_INVALID")
+    node = nodes[0]
+    if (set(node) - {"id", "host", "cpus", "gpu_devices"} or
+            re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", str(node.get("id", ""))) is None or
+            not isinstance(node.get("host"), str) or not node["host"] or
+            any(ord(char) < 32 for char in node["host"]) or
+            type(node.get("cpus", 6)) is not int or node.get("cpus", 6) <= 0):
+        raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PLACEMENT_INVALID: node")
+    slurm = platform.get("slurm")
+    if not isinstance(slurm, dict) or slurm.get("nodes") != 1:
+        raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PLACEMENT_INVALID: slurm.nodes")
+    for field in ("tasksPerNode", "cpusPerTask"):
+        if type(slurm.get(field)) is not int or slurm[field] <= 0:
+            raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PLACEMENT_INVALID: slurm." + field)
+    for field in ("partition", "account", "wallTime", "memory"):
+        if not isinstance(slurm.get(field), str) or not slurm[field]:
+            raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PLACEMENT_INVALID: slurm." + field)
+    gpu_type = slurm.get("gpu", {}).get("type")
+    if gpu_type is not None and (not isinstance(gpu_type, str) or not gpu_type):
+        raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PLACEMENT_INVALID: slurm.gpu.type")
+    if node.get("cpus", 6) > slurm["tasksPerNode"] * slurm["cpusPerTask"]:
+        raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PLACEMENT_INVALID: node.cpus")
+    devices = node.get("gpu_devices")
+    if not isinstance(devices, list) or len(set(devices)) != len(devices):
+        raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PLACEMENT_INVALID: node devices")
+    for device in devices:
+        allocation_device_index(device, count)
+    if (not isinstance(providers, list) or len(providers) != len(SINGLE_NODE_PROVIDERS) or
+            {row.get("id") for row in providers if isinstance(row, dict)} != set(SINGLE_NODE_PROVIDERS)):
+        raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PROVIDERS_INVALID")
+    claimed = {}
+    for row in providers:
+        if (set(row) != {"id", "gpu_devices"} or
+                not isinstance(row["gpu_devices"], list) or len(row["gpu_devices"]) != 1):
+            raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PROVIDERS_INVALID")
+        device = row["gpu_devices"][0]
+        allocation_device_index(device, count)
+        if device in claimed:
+            raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_DEVICE_REUSED")
+        claimed[device] = row["id"]
+    # Every declared allocation device is owned by exactly one Provider.
+    if set(devices) != set(claimed):
+        raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PLACEMENT_INVALID: node devices")
+
+
+def load_two_node_placement(placement):
+    """One Provider per allocation node, with the legacy frozen rendered turns."""
     platform = placement["platform"]
     nodes = placement["nodes"]
     gpu_count = platform.get("slurm", {}).get("gpu", {}).get("count")
@@ -669,6 +747,21 @@ def load_slurm_placement(path):
         turns = placement["turns"]
         if not isinstance(turns, list) or len(turns) != 2 or any(not isinstance(t, str) or not t for t in turns):
             raise ValueError("DEPLOYMENT_SLURM_TURNS_INVALID")
+
+
+def load_slurm_placement(path):
+    placement = read_json(path)
+    if not isinstance(placement, dict):
+        raise ValueError("DEPLOYMENT_SLURM_PLACEMENT_FIELDS_INVALID")
+    required = {"platform", "release", "nodes", "model_input"}
+    single_node = single_node_slurm_placement(placement)
+    optional = {"providers"} if single_node else {"turns"}
+    if set(placement) != required | optional:
+        raise ValueError("DEPLOYMENT_SLURM_PLACEMENT_FIELDS_INVALID")
+    if single_node:
+        validate_single_node_placement(placement)
+    else:
+        load_two_node_placement(placement)
     model_input = placement["model_input"]
     if isinstance(model_input, dict) and set(model_input) == {"mode", "cache_root"}:
         cache_root = Path(model_input["cache_root"])
@@ -706,6 +799,55 @@ def apply_slurm_placement(config, placement):
         {"from": local["id"], "to": remote["id"], "prefix": prefix}
         for local in nodes for remote in nodes if local["id"] != remote["id"]
         for prefix in (group, *(actor["identity"] for actor in config["actors"] if actor["node"] == remote["id"]))]
+
+
+def apply_slurm_single_node_projection(local_projection, placement):
+    """Rebind the local profile's Providers to the one Slurm allocation node.
+
+    The selected node hosts every local actor, so the control actors keep the
+    node default; only the two Providers keep distinct allocation-relative
+    devices. The frozen turns stay exactly as the local profile validated them.
+    """
+    node = placement["nodes"][0]
+    rows = placement["providers"]
+    if len(local_projection["provider_nodes"]) != len(rows):
+        raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PROVIDER_COUNT_MISMATCH")
+    projection = dict(local_projection)
+    projection["provider_devices"] = {row["id"]: list(row["gpu_devices"]) for row in rows}
+    projection["provider_nodes"] = [node["id"]] * len(rows)
+    projection["nodes"] = [dict(id=node["id"], host=node["host"], cpus=node.get("cpus", 6),
+                                gpu_devices=list(node["gpu_devices"]))]
+    projection["node_order"] = [node["id"]]
+    projection["default_node"] = node["id"]
+    projection["actor_nodes"] = {}
+    return projection
+
+
+def apply_slurm_single_node_placement(config, placement):
+    """Bind the prepared Providers to distinct GPUs of the single allocation node."""
+    node = placement["nodes"][0]
+    device_rows = {row["id"]: list(row["gpu_devices"]) for row in placement["providers"]}
+    config_nodes = {row["id"]: row for row in config["nodes"]}
+    if (set(config_nodes) != {node["id"]} or config_nodes[node["id"]]["host"] != node["host"] or
+            config_nodes[node["id"]]["gpu_devices"] != node["gpu_devices"]):
+        raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_NODE_MISMATCH")
+    providers = [actor for actor in config["actors"] if actor["kind"] == "provider"]
+    if sorted(actor["id"] for actor in providers) != sorted(device_rows):
+        raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PROVIDER_COUNT_MISMATCH")
+    claimed = set()
+    for actor in config["actors"]:
+        devices = device_rows.get(actor["id"], []) if actor["kind"] == "provider" else []
+        if actor["kind"] == "provider":
+            if claimed & set(devices):
+                raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_DEVICE_REUSED")
+            claimed.update(devices)
+            actor["parameters"]["offer-backend"] = (
+                "onnxruntime-cuda" if devices else "onnxruntime-cpu")
+        actor["node"] = node["id"]
+        actor["resources"].update(gpu_devices=devices, allow_sharing=False)
+    config.update(platform=placement["platform"], release=placement["release"])
+    # One allocation node has no inter-node route to configure.
+    config["network"]["routes"] = []
 
 
 def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, namespace,
@@ -904,7 +1046,13 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
     trust = inputs / "trust-schema.conf"
     trust.write_text(render_anchored_probe_validation_schema(
         namespace, certificates.values(), sync_prefix=network["group"]))
-    if local_projection is not None:
+    release = (placement["release"] if placement is not None
+               else dict(prefix=str(prefix), manifest=str(install_receipt)))
+    if placement is not None:
+        # A Slurm allocation runs the sealed in-image release; the host prefix
+        # only prepared and checked these inputs.
+        platform = placement["platform"]
+    elif local_projection is not None:
         if local_projection["platform"] == "minindn":
             topology = inputs / "topology.conf"
             shutil.copyfile(local_projection["topology_source"], topology)
@@ -912,13 +1060,11 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
                             topology_sha256="sha256:" + file_digest(topology))
         else:
             platform = dict(kind="host")
-    elif placement is None:
+    else:
         topology = inputs / "topology.conf"
         shutil.copyfile(contained_file(resources, topology_resource), topology)
         platform = dict(kind="minindn", topology=str(topology),
                         topology_sha256="sha256:" + file_digest(topology))
-    else:
-        platform = placement["platform"]
     policy = inputs / "controller-policy.info"
     policy.write_text(policy_text(identities, network, provider_roles,
                                   base_role if tensor_parallel else None))
@@ -1090,7 +1236,7 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         requester["fixed_placement"] = {"role_providers": {
             role: identities[actor] for actor, actor_roles in provider_roles.items() for role in actor_roles}}
     config = dict(schema="ndnsf-di-deployment-v1", deployment_id=profile["id"] + "-" + secrets.token_hex(4),
-        release=dict(prefix=str(prefix), manifest=str(install_receipt)),
+        release=release,
         platform=platform,
         nodes=[dict(id=row["id"], host=row["host"], cpus=row["cpus"], gpu_devices=row["gpu_devices"],
             nfd=dict(mode="managed", socket=str(root / "sockets" / (row["id"] + ".sock")),
@@ -1105,7 +1251,10 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         requester=requester, artifact_authority=dict(schema="ndnsf-di-native-authority-v1", authority=authority,
             max_grant_ttl_ms=profile["budgets"]["conversationRetentionMs"], permission_bootstrap_ms=profile["budgets"]["permissionWaitMs"]))
     if placement is not None:
-        apply_slurm_placement(config, placement)
+        if single_node_slurm_placement(placement):
+            apply_slurm_single_node_placement(config, placement)
+        else:
+            apply_slurm_placement(config, placement)
     output = root / "deployment.json"
     write_json(output, config)
     run([prefix / "bin/ndnsf-di", "cluster", "check", "--config", output], env, root)
@@ -1151,6 +1300,14 @@ print(json.dumps(proof))
     return output
 
 
+def reject_ephemeral_work_root(root, *, needs_persistent):
+    """A Slurm deployment or a durable conversation journal needs host persistence."""
+    if needs_persistent and any(
+            root == base or base in root.parents for base in
+            (Path('/tmp'), Path('/run'), Path('/dev/shm'))):
+        raise ValueError("DEPLOYMENT_PERSISTENT_WORK_ROOT_REQUIRED: deployment state")
+
+
 def interrupted(signum, frame):
     raise KeyboardInterrupt("deployment preparation cancelled by signal " + str(signum))
 
@@ -1162,7 +1319,8 @@ def main(argv=None):
     profiles.add_argument("--profile-file", type=Path,
                           help="committed inputs for an explicit two-provider Slurm deployment")
     profiles.add_argument("--local-profile-file", type=Path,
-                          help="committed inputs for one explicit local (non-Slurm) model deployment")
+                          help="committed inputs for one explicit local (non-Slurm) model deployment, "
+                               "or for a single-node two-GPU Slurm deployment")
     parser.add_argument("--provider-signing", choices=("rsa", "ecdsa"), default="rsa",
                         help="use separate ECDSA signing certificates in the wired TP profile")
     parser.add_argument("--prefix", required=True, type=Path)
@@ -1170,7 +1328,8 @@ def main(argv=None):
     parser.add_argument("--work-root", required=True, type=Path)
     parser.add_argument("--namespace", required=True)
     parser.add_argument("--slurm-placement", type=Path,
-                        help="explicit two-node Slurm placement, candidate, source cache and two turns")
+                        help="explicit Slurm placement: two nodes with one Provider each, or one node "
+                             "with two Providers on distinct allocation GPUs")
     parser.add_argument("--slurm-image-tools", action="store_true",
                         help="run candidate native tools via Apptainer and use the host Ops prefix")
     parser.add_argument("--offline", action="store_true", help="all inputs must be local; this tool never downloads")
@@ -1180,12 +1339,17 @@ def main(argv=None):
     root = args.work_root.absolute()
     try:
         placement = load_slurm_placement(args.slurm_placement) if args.slurm_placement else None
+        single_node = placement is not None and single_node_slurm_placement(placement)
         if args.slurm_image_tools and placement is None:
             raise ValueError("DEPLOYMENT_IMAGE_TOOLS_REQUIRE_SLURM_PLACEMENT")
         if args.profile_file is not None and placement is None:
             raise ValueError("DEPLOYMENT_PROFILE_FILE_REQUIRES_SLURM_PLACEMENT")
-        if args.local_profile_file is not None and placement is not None:
-            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_FORBIDS_SLURM_PLACEMENT")
+        if args.profile_file is not None and single_node:
+            raise ValueError("DEPLOYMENT_PROFILE_FILE_REQUIRES_TWO_NODE_SLURM_PLACEMENT")
+        if args.local_profile_file is not None and placement is not None and not single_node:
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_REQUIRES_SINGLE_NODE_SLURM_PLACEMENT")
+        if single_node and args.local_profile_file is None:
+            raise ValueError("DEPLOYMENT_SINGLE_NODE_SLURM_PLACEMENT_REQUIRES_LOCAL_PROFILE")
         if args.provider_signing == "ecdsa" and args.profile != WIRED_TP:
             raise ValueError("DEPLOYMENT_ECDSA_REQUIRES_WIRED_TP_PROFILE")
         if re.fullmatch(r"/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+", args.namespace) is None:
@@ -1200,10 +1364,8 @@ def main(argv=None):
         # native admission contract before generating credentials, without a
         # test-only ephemeral-root override in an experiment configuration.
         # An explicit local independent-request profile owns no journal.
-        if args.local_profile_file is None and any(
-                root == base or base in root.parents for base in
-                (Path('/tmp'), Path('/run'), Path('/dev/shm'))):
-            raise ValueError("DEPLOYMENT_PERSISTENT_WORK_ROOT_REQUIRED: conversation journal")
+        reject_ephemeral_work_root(
+            root, needs_persistent=args.local_profile_file is None or placement is not None)
         prefix = args.prefix.resolve(strict=True)
         resources = prefix / "share/ndnsf/Experiments"
         tool_path = str(prefix / "bin") + ":/usr/local/bin:/usr/bin:/bin"
@@ -1228,6 +1390,8 @@ def main(argv=None):
         elif args.local_profile_file is not None:
             (profile, recipe, catalog, generation_options, roles,
              local_projection) = load_local_profile(args.local_profile_file)
+            if single_node:
+                local_projection = apply_slurm_single_node_projection(local_projection, placement)
             layout = None
             explicit_inputs = (catalog, generation_options, roles)
         else:
@@ -1246,7 +1410,7 @@ def main(argv=None):
                 raise ValueError("DEPLOYMENT_PROFILE_RESOURCE_UNVERIFIED")
         elif explicit_inputs is None:
             profile, layout = load_profile(resources, args.profile)
-        if placement is not None:
+        if placement is not None and local_projection is None:
             if explicit_inputs is not None:
                 turns = placement.get("turns", profile["turns"])
             else:
