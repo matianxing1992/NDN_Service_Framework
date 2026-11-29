@@ -186,6 +186,10 @@ struct NativeEpochCoordinatorResult
   std::vector<RuntimeMetricsObservation> runtimeMetrics;
   // The final successful native call's existing observation, never a warmup
   // or a claim reconstructed from the assigned device. Owned once per request.
+  // A non-terminal role that stops on its upstream's terminal marker performs
+  // no execution in that drain epoch, so it retains the last completed role
+  // execution it made; `stoppedByUpstream` remains the reason for the stop and
+  // the evidence is never promoted to a commit.
   std::optional<ExecutionEvidence> finalExecutionEvidence;
 };
 

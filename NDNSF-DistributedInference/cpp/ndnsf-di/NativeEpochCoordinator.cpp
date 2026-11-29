@@ -1521,6 +1521,14 @@ runNativeEpochCoordinator(NativeEpochCoordinatorConfig config)
   std::optional<DecodeStateIdentityV1> committedStateIdentity;
   std::optional<PendingInputPrefetch> nextInputPrefetch;
   std::string finishHint = "MAX_TOKENS";
+  // The terminal-role paths expose the evidence of the execution that
+  // completed the request. A non-terminal role instead ends its loop by
+  // observing its upstream's terminal marker in the next drain epoch, before
+  // any ONNX Runtime call. That drain has no execution to observe, so retain
+  // this role's own last completed execution instead of inventing a commit:
+  // the returned `stoppedByUpstream` flag says why the loop ended, exactly as
+  // it does in the request statistics row.
+  std::optional<ExecutionEvidence> lastRoleExecutionEvidence;
   // A non-terminal upstream role needs one bounded drain epoch after the
   // terminal role emits its final feedback.  That epoch only observes the
   // terminal marker and returns before invoking ONNX Runtime; it is not an
@@ -1570,6 +1578,7 @@ runNativeEpochCoordinator(NativeEpochCoordinatorConfig config)
         if (!config.checkpointFinalize || !checkpointFinalization) {
           publishTerminalActivation(config, executable);
           result.stoppedByUpstream = true;
+          result.finalExecutionEvidence = std::move(lastRoleExecutionEvidence);
           return result;
         }
       }
@@ -1589,6 +1598,7 @@ runNativeEpochCoordinator(NativeEpochCoordinatorConfig config)
             if (!config.checkpointFinalize || !checkpointFinalization) {
               publishTerminalActivation(config, executable);
               result.stoppedByUpstream = true;
+              result.finalExecutionEvidence = std::move(lastRoleExecutionEvidence);
               return result;
             }
           }
@@ -1706,6 +1716,8 @@ runNativeEpochCoordinator(NativeEpochCoordinatorConfig config)
         std::move(inputs), {}, stopGuard);
     }
     traceEpoch("role_done", config.role, epoch);
+    if (roleResult.executionEvidence && roleResult.executionEvidence->executionCompleted)
+      lastRoleExecutionEvidence = roleResult.executionEvidence;
     try {
       throwIfStopped(config);
       if (config.resultObserver && !checkpointFinalization) {

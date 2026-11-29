@@ -129,7 +129,10 @@ ORACLE_CAPTURE_LOGITS_OUTPUTS = (
 #: case.  The assembled egress artifact exposes the head as ``logits``.
 ORACLE_CAPTURE_ROLE_OUTPUTS = {
     ROLE0: (
-        "role0.epoch_output.h", "role0.epoch_output.pre_mix",
+        # The merged deployment graph renames the embedding handoff to the
+        # consuming role's input name, so that is the output name the first
+        # Provider's assembled artifact exposes and the capture must record.
+        "role1.epoch_input.h", "role1.epoch_input.pre_mix",
         "role0.layer1.window_cursor.next", "role0.layer2.window_cursor.next",
         "role0.layer3.window_cursor.next",
     ),

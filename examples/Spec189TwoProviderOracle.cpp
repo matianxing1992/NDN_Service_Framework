@@ -1548,6 +1548,92 @@ deepSeekLoadCaptureDirectory(const std::filesystem::path& directory,
     deepSeekFailure("capture-directory-empty");
 }
 
+/** Resolve one reference handoff name onto the deployed boundary name.
+ *
+ * The independent reference names a cross-stage tensor after the artifact that
+ * produced it (`role0.epoch_output.h`), while the assembled deployment graph
+ * exposes that same tensor under the consuming artifact's input name
+ * (`role1.epoch_input.h`). The deployment catalog is the authority for the
+ * exposed name; this is a name resolution only, never a second tensor or a
+ * relaxed comparison.
+ */
+std::string
+deepSeekDeployedBoundaryName(const std::set<std::string>& catalogBoundaries,
+                             const std::string& referenceName,
+                             const std::string& producerArtifact,
+                             const std::string& consumerArtifact)
+{
+  const auto prefix = producerArtifact + ".epoch_output.";
+  if (referenceName.size() <= prefix.size() ||
+      referenceName.compare(0, prefix.size(), prefix) != 0)
+    deepSeekFailure("independent-boundary-alias:" + referenceName);
+  const auto suffix = referenceName.substr(prefix.size());
+  const auto expected = consumerArtifact + ".epoch_input." + suffix;
+  if (catalogBoundaries.count(expected) != 0)
+    return expected;
+  // An equivalent deployment mapping may use another exposing name for the
+  // same field; accept it only when the catalog exposes exactly one consuming
+  // input with that field name.
+  const auto field = "." + suffix;
+  std::string matched;
+  for (const auto& name : catalogBoundaries) {
+    if (name.size() <= field.size() ||
+        name.compare(name.size() - field.size(), field.size(), field) != 0 ||
+        name.size() <= consumerArtifact.size() ||
+        name.compare(0, consumerArtifact.size() + 1, consumerArtifact + ".") != 0)
+      continue;
+    if (!matched.empty())
+      deepSeekFailure("independent-boundary-alias:" + referenceName);
+    matched = name;
+  }
+  if (matched.empty())
+    deepSeekFailure("independent-boundary-alias:" + referenceName);
+  return matched;
+}
+
+/** Map every reference boundary tensor of a multi-role split onto the name the
+ *  deployment catalog exposes for the same handoff. */
+std::map<std::string, std::string>
+deepSeekBoundaryAliases(const NativeJson& splitter,
+                        const std::vector<std::string>& roleOrder,
+                        const std::map<std::string, std::string>& roleArtifacts,
+                        const DeepSeekReference& reference)
+{
+  std::map<std::string, std::string> aliases;
+  if (roleOrder.size() <= 1)
+    return aliases;
+  if (!splitter.contains("boundary_outputs") ||
+      !splitter.at("boundary_outputs").is_array())
+    deepSeekFailure("independent-boundary-alias:catalog");
+  std::set<std::string> catalogBoundaries;
+  for (const auto& name : splitter.at("boundary_outputs")) {
+    if (!name.is_string() || name.get<std::string>().empty())
+      deepSeekFailure("independent-boundary-alias:catalog");
+    catalogBoundaries.insert(name.get<std::string>());
+  }
+  for (std::size_t index = 0; index + 1 < roleOrder.size(); ++index) {
+    const auto& producerArtifact = roleArtifacts.at(roleOrder.at(index));
+    const auto& consumerArtifact = roleArtifacts.at(roleOrder.at(index + 1));
+    for (const auto& entry : reference.cases) {
+      for (const auto& artifact : entry.second.artifacts) {
+        if (artifact.first != producerArtifact) continue;
+        for (const auto& step : artifact.second.steps) {
+          for (const auto& tensor : step.tensors) {
+            if (tensor.kind != "epoch_boundary") continue;
+            const auto deployed = deepSeekDeployedBoundaryName(
+              catalogBoundaries, tensor.normalized, producerArtifact,
+              consumerArtifact);
+            const auto inserted = aliases.emplace(tensor.normalized, deployed);
+            if (!inserted.second && inserted.first->second != deployed)
+              deepSeekFailure("independent-boundary-alias:" + tensor.name);
+          }
+        }
+      }
+    }
+  }
+  return aliases;
+}
+
 NativeJson
 validateIndependentDeepSeekDeployment(
   const std::filesystem::path& root, const NativeJson& config, const NativeJson& state,
@@ -1745,6 +1831,8 @@ validateIndependentDeepSeekDeployment(
     roleArtifacts.emplace(roleOrder[index],
       roleOrder.size() == 1 ? "full" : "role" + std::to_string(index));
   }
+  const auto boundaryAliases =
+    deepSeekBoundaryAliases(splitter, roleOrder, roleArtifacts, reference);
 
   struct TurnEvidence
   {
@@ -2071,9 +2159,15 @@ validateIndependentDeepSeekDeployment(
         // The assembled artifact exposes its head tensor as the generic
         // result output name "logits", while the independent reference names
         // the exported graph output. The head has no other output candidate in
-        // one artifact, so this mapping is unique per step.
+        // one artifact, so this mapping is unique per step. A multi-role split
+        // additionally exposes its cross-stage handoff under the consuming
+        // artifact's input name; the deployment catalog resolves that name.
+        auto capturedName = expected.normalized;
+        const auto boundaryAlias = boundaryAliases.find(expected.normalized);
+        if (boundaryAlias != boundaryAliases.end())
+          capturedName = boundaryAlias->second;
         const auto key = std::make_tuple(observation.round, observation.role, epoch,
-                                         expected.normalized);
+                                         capturedName);
         auto found = captured.find(key);
         if (found == captured.end() && expected.kind == "logits" &&
             parsedArtifact->second.hasLogits)

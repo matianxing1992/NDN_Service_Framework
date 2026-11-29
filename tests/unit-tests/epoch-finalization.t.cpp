@@ -271,7 +271,16 @@ BOOST_AUTO_TEST_CASE(Spec189TwoRoleFinalizationCarriesRealActivation)
     BOOST_CHECK_EQUAL(aResult.finalExecutionEvidence->requestId, "request");
   }
   else {
-    BOOST_CHECK(!aResult.finalExecutionEvidence);
+    // The ordinary STOP path ends before the drain epoch executes, so the
+    // upstream role retains the last completed execution it made. That
+    // observation is process/request bound like the terminal one, while
+    // `stoppedByUpstream` (checked below) remains the reason for the stop.
+    BOOST_REQUIRE(aResult.finalExecutionEvidence);
+    BOOST_CHECK_EQUAL(aResult.finalExecutionEvidence->providerName, "/provider/0");
+    BOOST_CHECK_EQUAL(aResult.finalExecutionEvidence->requestId, "request");
+    BOOST_CHECK_EQUAL(aResult.finalExecutionEvidence->attemptEpoch, 1U);
+    BOOST_CHECK(!aResult.finalExecutionEvidence->realCompute);
+    BOOST_CHECK(aResult.finalExecutionEvidence->executionCompleted);
   }
   BOOST_CHECK_EQUAL(events, 1);
   // Both coordinators have joined: no IO writer can race these observations.
