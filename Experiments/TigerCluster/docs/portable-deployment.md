@@ -103,6 +103,43 @@ df 是整盘容量，配置的 cache max_bytes 是应用上限，两者都不是
 跨作业保留与清理策略分别核实，不能由目录名推断。
 /var/tmp 不应被宣称必定随作业删除；节点本地缓存也不是永久共享仓库。
 
+### 节点本地 `/tmp` 与 `/var/tmp` 的选择（2026-11-29 实测）
+
+同一个目录名在不同节点是不同的介质，必须先探测再写：
+
+```bash
+findmnt -T /tmp     -no FSTYPE,SOURCE,SIZE
+findmnt -T /var/tmp -no FSTYPE,SOURCE,SIZE
+df -B1 --output=size,avail /tmp /var/tmp
+```
+
+实测事实：
+
+| 节点 | `/tmp` | `/var/tmp` |
+| --- | --- | --- |
+| itiger01（H100） | 作业私有 NVMe XFS 绑定（约 15 TB），作业结束即删除 | **tmpfs，约 28–32 GB 级**，同时承载 `SlurmdSpoolDir` |
+| itiger11（RTX 5000） | 作业私有 NVMe XFS 绑定（约 14 TB），作业结束即删除（A/B 两个作业实测不可跨作业看到） | **节点 rootfs（250 GB）**，空闲约 146 GB；写满会伤及节点系统 |
+| itiger05/06 等 | 作业私有 NVMe | 节点磁盘（容量按节点核实） |
+
+规则：
+
+1. **多 GB 的运行输出、轨迹、日志、成片一律写作业私有 `/tmp`**；作业结束前由 owner
+   把需要保留的证据（成片、统计、回执）复制到 `/project` 的 run 目录，再退出。
+   作业私有 `/tmp` 会随作业销毁，不能当作持久证据目录。
+2. `/var/tmp` 只放**跨作业需要、体积小**的受控物件（SIF 构建根、分发镜像、临时包），
+   写之前检查 `findmnt` 与 `df`；在 tmpfs/rootfs 节点上不能放多 GB 输出。
+3. 诊断脚本不要默认开启 `--capture-fixture-trace`；它会按轨迹产生数十 GB 输出。
+4. 提交前按已有任务记录核对节点介质；itiger01 的 `/var/tmp` 是 tmpfs 这一事实早已记录，
+   新脚本仍按旧模板写入即属于可避免的运维错误。
+5. 节点因 `SlurmdSpoolDir is full` 被 root 自动 `MIXED+DRAIN` 后，`pam_slurm_adopt`
+   会拒绝无活动作业的 ssh，也不能提交新作业；需按官方优先级（UofM Wiki → 
+   bigblue-FAQ Issues → `hpc-admins@memphis.edu` / TopDesk `https://umhelpdesk.memphis.edu`）
+   联系管理员清理 spool 并 resume，恢复后只清理自己 allowlist 内的路径。
+
+2026-11-29 事故：Hybrid 320p 50 步诊断（`312714`，itiger01 单机 3×H100）的输出目录写到了
+itiger01 `/var/tmp` 且仍带 `--capture-fixture-trace`，产出 25 GB，打满该 tmpfs 与 slurmd
+spool，节点于 00:30 被自动 drain。根因是输出落点选择错误，不是模型或网络失败。
+
 Controller public parameters、配对 master key、根证书/私钥和必要代际/撤销状态要匹配保存。
 目录 0700、私有文件 0600，仅相应角色可读，不进 Git。必须验证完整跨进程恢复；
 保存证书不证明 ABE 主密钥/公参已恢复，持久身份也不替代当前授权检查。

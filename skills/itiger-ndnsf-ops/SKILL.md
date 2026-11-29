@@ -71,3 +71,14 @@ The support scripts in this package provide bounded discovery and artifact check
 - Archive bounded reports/statistics and the required audit data. Reclaim only
   explicit idle paths after checking active jobs, mounts and references; preserve
   models, original Repo Data and private state needed for reuse or recovery.
+- Probe node-local storage per node before writing: `findmnt -T /tmp` and
+  `findmnt -T /var/tmp` plus `df`. The same directory name is a different medium
+  on different nodes. Run outputs, traces, logs and clips go to the job-private
+  `/tmp` (NVMe bind, deleted with the job); copy the evidence to `/project`
+  before the owner exits. Keep `/var/tmp` for small cross-job staged artifacts
+  only. On itiger01 `/var/tmp` is a ~28-32 GB tmpfs that also holds
+  `SlurmdSpoolDir`; on itiger11 it is the 250 GB node rootfs. Multi-GB outputs
+  there can drain the node (`SlurmdSpoolDir is full`), and a drained node blocks
+  ssh (`pam_slurm_adopt`) and new jobs, so recovery needs the admins
+  (`hpc-admins@memphis.edu` or <https://umhelpdesk.memphis.edu>). Disable
+  `--capture-fixture-trace` in diagnostics unless the trace is the measurement.
