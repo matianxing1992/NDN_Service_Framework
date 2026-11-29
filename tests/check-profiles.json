@@ -153,6 +153,8 @@
     "tests/unit-tests/di-deepseek-v41-toy.t.cpp": "di",
     "tests/unit-tests/deepseek-v41-split.t.cpp": "di",
     "tests/unit-tests/deepseek-v41-catalog.t.cpp": "di",
+    "tests/unit-tests/deepseek-v41-execution.t.cpp": "di",
+    "tests/unit-tests/deepseek-v41-stored-model.t.cpp": "di",
     "tests/unit-tests/di-qwen-generation-session.t.cpp": "di",
     "tests/unit-tests/di-qwen-onnx-gpu.t.cpp": "di",
     "tests/unit-tests/di-reservation-lease.t.cpp": "di",
@@ -318,9 +320,8 @@
               "*"
             ],
             "excludeSuites": [
-              "Spec272DeepSeekToy",
-              "Spec272DeepSeekExecution",
-              "Spec233AutomaticGeneration/CatalogAcceptsTheAutomaticSplitter",
+"Spec272DeepSeekExecution",
+"Spec233AutomaticGeneration/CatalogAcceptsTheAutomaticSplitter",
               "Spec233AutomaticGeneration/RealQ06I4PrefillEightDecodeAndSecondRequestMatchRawOrt",
               "TensorParallel/PlanAndPlacement/TheEntryBoundaryNamesAreWhatTheProbeNeeds",
               "TensorParallel/PlanAndPlacement/TheRealOProjectionAgreesWithItsTwoShards",
@@ -411,7 +412,68 @@
         }
       ]
     },
-    "integration": {
+    "spec272-toy": {
+    "description": "Spec 272 DeepSeek-V4.1 toy promotion: the generated-fixture targets require an explicit fixture preparation (tests/fixtures/spec272/README.md); the split/catalog targets are asset-free. Never selected by default.",
+    "targets": [
+      {
+        "target": "spec272-deepseek-split",
+        "requiresComponents": [
+          "di"
+        ],
+        "selector": {
+          "include": [
+            "Spec272DeepSeekSplit/*"
+          ]
+        }
+      },
+      {
+        "target": "spec272-deepseek-catalog",
+        "requiresComponents": [
+          "di"
+        ],
+        "selector": {
+          "include": [
+            "Spec272DeepSeekCatalog/*"
+          ]
+        }
+      },
+      {
+        "target": "spec272-whole-region-stateful",
+        "requiresComponents": [
+          "di"
+        ],
+        "selector": {
+          "include": [
+            "Spec272WholeRegion/*",
+            "Spec272DeepSeekToy/*"
+          ]
+        }
+      },
+      {
+        "target": "spec272-deepseek-execution",
+        "requiresComponents": [
+          "di"
+        ],
+        "selector": {
+          "include": [
+            "Spec272DeepSeekExecution/*"
+          ]
+        }
+      },
+      {
+        "target": "spec272-deepseek-stored-model",
+        "requiresComponents": [
+          "di"
+        ],
+        "selector": {
+          "include": [
+            "Spec272DeepSeekStoredModel/*"
+          ]
+        }
+      }
+    ]
+  },
+  "integration": {
       "description": "Native integration cases that own their fixture processes; still asset-free.",
       "targets": [
         {

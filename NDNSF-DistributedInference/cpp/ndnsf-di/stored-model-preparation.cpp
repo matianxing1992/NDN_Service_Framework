@@ -54,7 +54,12 @@ payloadAudiences(const Manifest& manifest, const NativeJson& config,
   }
   if (groupByRole) {
     const auto& split = config.at("splitter");
-    require(split.at("kind") == "ONNX_SOURCE" && split.contains("step_template_v2") &&
+    // The role bundles are sealed by every catalog route that prepares
+    // per-role assignments: the canonical ONNX step template and the
+    // versioned DeepSeek whole-layer layout both carry them in the planning
+    // cache, so one role-scoped bundle serves each complete assignment.
+    require(((split.at("kind") == "ONNX_SOURCE" && split.contains("step_template_v2")) ||
+             split.at("kind") == "DEEPSEEK_V41") &&
             catalog.planningCache && !catalog.planningCache->candidates.empty());
     // Catalog roles authorize complete assignments independently of Provider or device.
     for (const auto& prepared : catalog.planningCache->candidates) {
@@ -147,7 +152,12 @@ sourceFreeConfiguration(const std::string& configuration)
   require(value.is_object() && value.at("schema") == "ndnsf-di-native-request-catalog-v1");
   const auto& split = value.at("splitter");
   const auto& kind = split.at("kind");
-  require(kind == "QWEN" || kind == "LLAMA" ||
+  // C6: the DeepSeek route keeps its versioned model facts, node ownership,
+  // state map, role recipe and source digests in the source-free configuration.
+  // Only the source-process payload (model/initializer bytes, loader locations
+  // and request transfer estimates) is dropped here; the facts are never
+  // rebuilt from a compatibility default on reopen.
+  require(kind == "QWEN" || kind == "LLAMA" || kind == "DEEPSEEK_V41" ||
           (kind == "ONNX_SOURCE" && split.contains("step_template_v2")));
   const auto& original = value.at("source");
   NativeJson source = NativeJson::object();
@@ -364,7 +374,9 @@ nativePublishStoredPreparedModel(ndn::KeyChain& keyChain, const ndn::Name& produ
   // N4 package facts come from the verified adapter and model descriptor.
   NativeStoredModelSemanticContext semantic;
   try {
-    const auto family = config.at("splitter").at("kind").get<std::string>() == "LLAMA" ? "llama" : "qwen";
+    const auto kind = config.at("splitter").at("kind").get<std::string>();
+    const auto family = kind == "LLAMA" ? "llama" :
+      (kind == "DEEPSEEK_V41" ? "deepseek-v41" : "qwen");
     const auto facts = nativeModelPathFacts(model, family, {});
     semantic.modelFamily = facts.family;
     semantic.modelSize = facts.size;

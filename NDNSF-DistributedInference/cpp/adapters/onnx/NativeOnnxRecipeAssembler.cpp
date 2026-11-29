@@ -4318,6 +4318,23 @@ restoreNativeOnnxPlanningGraph(const std::string& graphMetadataJson,
   return result;
 }
 
+NativeGraphSnapshot
+restoreNativeOnnxPlanningGraphFacts(const std::string& graphMetadataJson,
+                                    const std::string& adapterDescriptorDigest,
+                                    const NativeAssemblyControl& control)
+{
+  checkActive(control);
+  const auto metadata = nativeParseJson(graphMetadataJson);
+  auto result = planningGraphFromFacts(metadata, control);
+  result.graphDigest = planningGraphDigestFromMetadata(metadata, adapterDescriptorDigest);
+  // Structural validation only: the recorded graph identity is checked against the
+  // caller's sealed admission facts, not against a descriptor plan-graph digest.
+  NativeModelDescriptor graphIdentity;
+  graphIdentity.graphDigest = result.graphDigest;
+  result.validate(graphIdentity);
+  return result;
+}
+
 static NativeOnnxGraphInspection
 inspectSourceGraphFacts(const NativeCanonicalSource& source,
                         const NativeModelDescriptor& expectedModel,

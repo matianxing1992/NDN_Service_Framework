@@ -19,6 +19,20 @@ restoreNativeOnnxPlanningGraph(const std::string& graphMetadataJson,
                               const NativeModelDescriptor& model,
                               const NativeAssemblyControl& control);
 
+/** Rebuild the same planning graph without binding its derived identity to a
+ * descriptor plan-graph digest.
+ *
+ * The DeepSeek catalog route pins `graphDigest` to the canonical source identity
+ * while the graph metadata records the planning-graph identity, so a reference-only
+ * restore cannot use the descriptor-bound overload. The caller must still compare
+ * the returned `graphDigest` and node order with the sealed inspection facts it
+ * admitted; this function only proves the recorded facts are internally coherent.
+ */
+NativeGraphSnapshot
+restoreNativeOnnxPlanningGraphFacts(const std::string& graphMetadataJson,
+                                    const std::string& adapterDescriptorDigest,
+                                    const NativeAssemblyControl& control);
+
 /** Decoded preparation facts; neither signature trust nor execution permission. */
 struct NativePreparedOnnxMetadata
 {

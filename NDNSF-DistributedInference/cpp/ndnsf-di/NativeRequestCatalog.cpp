@@ -670,8 +670,12 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   if (entry.recipe.quantization != model.descriptor.quantizationSubtype)
     throw std::invalid_argument("request recipe quantization differs from model identity");
   const auto& publication = root.at("publication");
+  // Role-scoped material bundles are sealed by the routes that prepare complete
+  // per-role assignments: the canonical ONNX step template and the versioned
+  // DeepSeek whole-layer layout.
   if (publication.contains("material_bundle_policy") &&
-      (!canonicalSteps || publication.at("material_bundle_policy") != "prepared-role-v1"))
+      (!(canonicalSteps || route == CatalogRoute::DEEPSEEK_V41) ||
+       publication.at("material_bundle_policy") != "prepared-role-v1"))
     throw std::invalid_argument("native catalog material bundle policy is unsupported");
   entry.publication.artifactRoot = publication.at("artifact_root").get<std::string>();
   entry.publication.packageManifestDigest = publication.value("package_manifest_digest", model.modelManifestDigest);
@@ -1135,19 +1139,45 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   else if (route == CatalogRoute::DEEPSEEK_V41) {
     // C1: an independent DeepSeek branch. The pinned source/weight digests and
     // the descriptor were already checked above; the versioned facts section is
-    // parsed only after the inspected source graph identity is proven.
-    if (referenceOnly)
-      throw std::invalid_argument("DI_NATIVE_PREPARATION_REFERENCE_RESTORE_UNSUPPORTED");
+    // parsed only after the source graph identity is proven.
     if (model.descriptor.modelFormat != "onnx")
       throw std::invalid_argument("DEEPSEEK_V41 requires an inspected ONNX source");
     const auto graphWork = detail::nativePhaseStarted();
-    entry.sourceGraphInspection = inspectNativeOnnxSourceGraph(source, model.descriptor, control);
-    if (entry.sourceGraphInspection->canonicalIdentity.graphDigest !=
-          model.canonicalGraphDigest ||
-        entry.sourceGraphInspection->canonicalIdentity.initializerDigest !=
-          model.canonicalInitializerDigest)
-      throw std::invalid_argument(
-        "deepseek source graph or initializer digest differs from the pinned catalog");
+    if (referenceOnly) {
+      // C6: rebuild the exact same planning graph from the sealed source-free
+      // catalog. The prepared metadata carries the recorded graph facts; a
+      // missing, tampered or contradictory record is rejected instead of being
+      // completed by a compatibility default.
+      if (!entry.sourceGraphInspection)
+        throw std::invalid_argument(
+          "prepared deepseek source graph facts are missing from the sealed metadata");
+      auto& restored = *entry.sourceGraphInspection;
+      if (restored.canonicalIdentity.graphDigest != model.canonicalGraphDigest ||
+          restored.canonicalIdentity.initializerDigest != model.canonicalInitializerDigest)
+        throw std::invalid_argument(
+          "prepared deepseek source identity differs from the pinned catalog");
+      auto graph = restoreNativeOnnxPlanningGraphFacts(restored.graphMetadataJson,
+        model.descriptor.adapter.descriptorDigest(), control);
+      if (graph.graphDigest != restored.graph.graphDigest ||
+          graph.topologicalOrder != restored.nodeNames)
+        throw std::invalid_argument(
+          "prepared deepseek node index differs from the sealed graph record");
+      restored.graph = std::move(graph);
+      if (sourceConfig.contains("initializer_digest") &&
+          sourceConfig.at("initializer_digest").get<std::string>() !=
+            model.canonicalInitializerObjectDigest)
+        throw std::invalid_argument(
+          "prepared deepseek initializer object differs from the sealed catalog");
+    }
+    else {
+      entry.sourceGraphInspection = inspectNativeOnnxSourceGraph(source, model.descriptor, control);
+      if (entry.sourceGraphInspection->canonicalIdentity.graphDigest !=
+            model.canonicalGraphDigest ||
+          entry.sourceGraphInspection->canonicalIdentity.initializerDigest !=
+            model.canonicalInitializerDigest)
+        throw std::invalid_argument(
+          "deepseek source graph or initializer digest differs from the pinned catalog");
+    }
     // The semantic planning graph is a projection of this verified source graph,
     // so it keeps the source graph identity instead of accepting a second,
     // unverified planning digest from the catalog descriptor.
@@ -1229,7 +1259,10 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     // Only adapters with a reference-only restore contract publish this
     // metadata. Unsupported adapters remain on the source-backed path and
     // therefore cannot create a receipt that a later prepare cannot restore.
-    if (sourceDefined || canonicalSteps)
+    // C6: the DeepSeek route publishes the same prepared graph facts as the
+    // source-defined and canonical-step routes so a source-free reopen can
+    // rebuild its layout/candidate without the original ONNX bytes.
+    if (sourceDefined || canonicalSteps || route == CatalogRoute::DEEPSEEK_V41)
       source.preparedMetadataJson = encodeNativePreparedOnnxMetadata(
         model, *entry.sourceGraphInspection, nullptr, control);
     else if (route == CatalogRoute::AUTOMATIC) {

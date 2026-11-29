@@ -1486,6 +1486,23 @@ def build(bld):
                 linkflags=['-Wl,--no-relax'],
                 rpath=[bld.bldnode.abspath()], install_path=None)
 
+    # Spec272 T02 batch 4: C6 source-free stored-model publication and reopen.
+    # The case bodies consume the same generated toy tree as batch 3 and use a
+    # disk-backed Repo stand-in so a fresh instance/process, not an in-process
+    # packet map, proves the restart read-back.
+    bld.program(target='../spec272-deepseek-stored-model',
+                name='spec272-deepseek-stored-model',
+                source=[bld.path.parent.find_node('tests/main.cpp'),
+                        bld.path.find_node('unit-tests/deepseek-v41-stored-model.t.cpp')],
+                includes=framework_includes,
+                use='ndnsf-distributed-inference ndn-service-framework ' +
+                    framework_use + ' ONNXRUNTIME',
+                defines=['HAVE_TESTS',
+                         'NDNSF_TEST_SOURCE_DIR="%s"' % bld.srcnode.abspath()],
+                cxxflags=['-fPIC', '-O0', '-g0'],
+                linkflags=['-Wl,--no-relax'],
+                rpath=[bld.bldnode.abspath()], install_path=None)
+
     # Spec189 provider failure-cleanup selector: stale .staging/protected
     # assembly trees are reclaimable, live PID leases and valid assembled cache
     # entries are not.
@@ -2009,6 +2026,11 @@ def build(bld):
                         bld.path.ant_glob('unit-tests/**/*.cpp',
                             # Packet-level SVS checks have one canonical integration owner below.
                             excl=['unit-tests/sanitizer/**', 'unit-tests/ndn-svs-smoke.t.cpp',
+                                  # Spec272 toy suites need generated fixtures; their
+                                  # dedicated targets own them (profile spec272-toy).
+                                  'unit-tests/di-deepseek-v41-toy.t.cpp',
+                                  'unit-tests/deepseek-v41-execution.t.cpp',
+                                  'unit-tests/deepseek-v41-stored-model.t.cpp',
                                   'unit-tests/repo-io-benchmark.t.cpp',
                                   'unit-tests/model-repository-no-repo.t.cpp'] +
                                  (uav_unit_excludes
@@ -2091,6 +2113,10 @@ def build(bld):
                             'NDNSF-DistributedInference/cpp/adapters/yolo/*.cpp',
                             'NDNSF-DistributedInference/cpp/adapters/qwen/*.cpp',
                             'NDNSF-DistributedInference/cpp/adapters/deepseek/*.cpp',
+                            # The umbrella globs the WAN unit cases, so it must also compile
+                            # their adapter closure; the spec235 merge added the cases after
+                            # the last aggregate build.
+                            'NDNSF-DistributedInference/cpp/adapters/wan/*.cpp',
                         ]) +
                         [bld.path.parent.find_node('examples/DI_NetworkProbeCalibration.cpp'),
                          # The ONNX reference oracle is a library (no `main`), and one unit case
