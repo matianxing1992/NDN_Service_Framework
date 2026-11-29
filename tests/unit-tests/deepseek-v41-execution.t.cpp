@@ -2,12 +2,13 @@
 // state contract.
 //
 // The cases cover:
-//   * the real generated toy artifacts loaded through the production
-//     NativeRequestCatalog DEEPSEEK_V41 route, with explicit node ownership for
-//     the exporter's graph-tail state successor Identity nodes.  The merged
-//     role0+role1 source graph is the smallest export that keeps every role's
-//     own persistent state (the full graph shares one Engram tail between two
-//     Engram layers, which a two-role split cannot own; recorded below);
+//   * the real generated toy artifacts and the exported T03 catalogs loaded
+//     through the production NativeRequestCatalog DEEPSEEK_V41 route.  The two
+//     exported layouts are cut from one canonical source graph and one sealed
+//     model manifest (C3): the FULL single role takes the whole graph, the
+//     pipeline takes the two layer intervals, and the canonical source carries
+//     one shared Engram tail state expressed as an explicit cross-role epoch
+//     tensor;
 //   * a FULL single-role V2 plan executed on generated/deepseek_v41_toy_full.onnx
 //     through the real whole-region runner and ORT, compared step by step with
 //     the frozen C++ reference;
@@ -2309,31 +2310,100 @@ BOOST_AUTO_TEST_CASE(LoadsTheRealExportedRolesThroughTheDeepSeekCatalogRoute)
                       "moved successor ownership must be rejected: " << firstFailure);
 }
 
-/** P1-1: the same frozen model exports seal both a FULL single-role layout and
- * the two-role pipeline layout through the production catalog route.
+/** Exported (production) catalog of one layout over the one canonical source.
  *
- * The whole-model export shares one Engram tail across its two Engram layers, so
- * it can only be owned as the single FULL role's state.  The pipeline layout
- * keeps the role-local tails of the two exported roles.  Both layouts carry
- * independent receipts over their own canonical source/graph/initializer
- * identities, while the shared weights keep their exported bytes.
+ * The exporter writes exactly these files; the case loads them the same way the
+ * deployment does (catalog JSON + inline-initializer source bytes) so it proves
+ * the committed T03 inputs, not a test-side reconstruction. */
+struct ExportedCatalog
+{
+  NativeJson json;
+  NativeCanonicalSource source;
+  NativeRequestCatalog catalog;
+};
+
+ExportedCatalog
+loadExportedCatalog(const Reference& reference, const std::string& layout,
+                    const NativeAssemblyControl& control)
+{
+  const auto catalogPath = reference.generatedRoot / ("catalog-" + layout + ".json");
+  if (!std::filesystem::exists(catalogPath))
+    fail("missing exported catalog " + catalogPath.string() +
+         " (run export_catalog.py)");
+  ExportedCatalog result;
+  const auto text = readFile(catalogPath);
+  result.json = nativeParseJson(std::string(text.begin(), text.end()));
+  result.source.modelBytes = readFile(reference.generatedRoot /
+                                      "deepseek_v41_toy_source_t03.onnx");
+  result.catalog = NativeRequestCatalog::load(nativeCanonicalJson(result.json),
+                                              result.source, control);
+  return result;
+}
+
+const ExportedCatalog&
+loadedExportedFullCatalog()
+{
+  static const ExportedCatalog catalog = [] {
+    return loadExportedCatalog(toyReference(), "full", assemblyControl());
+  }();
+  return catalog;
+}
+
+const ExportedCatalog&
+loadedExportedPipelineCatalog()
+{
+  static const ExportedCatalog catalog = [] {
+    return loadExportedCatalog(toyReference(), "pp", assemblyControl());
+  }();
+  return catalog;
+}
+
+/** C3: one original graph and initializer set seal both layouts.
+ *
+ * The exported FULL and PP catalogs are loaded through the production
+ * `NativeRequestCatalog::load` route from the committed source bytes.  Both pin
+ * the same source file/canonical graph/canonical initializer/sealed model
+ * manifest identity and the same model facts; each seals its own layout/role
+ * prepared receipts and its own candidate, so a layout cannot silently bind a
+ * second export.
  */
 BOOST_AUTO_TEST_CASE(SealsFullAndPipelineLayoutsFromTheSameFrozenExports)
 {
-  const auto& reference = toyReference();
-  const auto control = assemblyControl();
-  const auto& fullCatalog = loadedFullCatalogBundle();
-  const auto& full = fullCatalog.catalog;
-  const auto& pipelineCatalog = loadedPipelineCatalogBundle();
-  const auto& pipeline = pipelineCatalog.catalog;
-  BOOST_REQUIRE(full.planningCache);
-  BOOST_REQUIRE(pipeline.planningCache);
-  BOOST_REQUIRE_EQUAL(full.planningCache->candidates.size(), 1U);
-  BOOST_REQUIRE_EQUAL(pipeline.planningCache->candidates.size(), 1U);
-  const auto& fullPrepared = full.planningCache->candidates.front();
-  const auto& pipelinePrepared = pipeline.planningCache->candidates.front();
+  const auto& fullCatalog = loadedExportedFullCatalog();
+  const auto& pipelineCatalog = loadedExportedPipelineCatalog();
+  BOOST_REQUIRE(fullCatalog.catalog.planningCache);
+  BOOST_REQUIRE(pipelineCatalog.catalog.planningCache);
+  BOOST_REQUIRE_EQUAL(fullCatalog.catalog.planningCache->candidates.size(), 1U);
+  BOOST_REQUIRE_EQUAL(pipelineCatalog.catalog.planningCache->candidates.size(), 1U);
+  const auto& fullPrepared = fullCatalog.catalog.planningCache->candidates.front();
+  const auto& pipelinePrepared = pipelineCatalog.catalog.planningCache->candidates.front();
   const auto& fullPlan = fullPrepared.candidate.executionPlan;
   const auto& pipelinePlan = pipelinePrepared.candidate.executionPlan;
+
+  // One source: the committed catalogs both read the same canonical bytes.
+  BOOST_CHECK(fullCatalog.source.modelBytes == pipelineCatalog.source.modelBytes);
+  BOOST_CHECK_EQUAL(fullCatalog.catalog.model.canonicalSourceDigest,
+                    pipelineCatalog.catalog.model.canonicalSourceDigest);
+  BOOST_CHECK_EQUAL(fullCatalog.catalog.model.canonicalGraphDigest,
+                    pipelineCatalog.catalog.model.canonicalGraphDigest);
+  BOOST_CHECK_EQUAL(fullCatalog.catalog.model.canonicalInitializerDigest,
+                    pipelineCatalog.catalog.model.canonicalInitializerDigest);
+  BOOST_CHECK_EQUAL(fullCatalog.catalog.model.modelManifestDigest,
+                    pipelineCatalog.catalog.model.modelManifestDigest);
+  BOOST_CHECK_EQUAL(fullCatalog.catalog.model.descriptor.graphDigest,
+                    pipelineCatalog.catalog.model.descriptor.graphDigest);
+  BOOST_CHECK_EQUAL(fullCatalog.catalog.model.descriptor.modelName,
+                    pipelineCatalog.catalog.model.descriptor.modelName);
+  BOOST_CHECK_EQUAL(fullCatalog.catalog.model.descriptor.sourceRevision,
+                    pipelineCatalog.catalog.model.descriptor.sourceRevision);
+  BOOST_CHECK_EQUAL(nativeCanonicalJson(fullCatalog.json.at("deepseek_v41")),
+                    nativeCanonicalJson(pipelineCatalog.json.at("deepseek_v41")));
+  const auto facts = DeepSeekV41Facts::fromJson(
+    nativeCanonicalJson(fullCatalog.json.at("deepseek_v41")));
+  std::size_t factSlots = 0;
+  for (std::uint64_t layer = 0; layer < facts.layerCount; ++layer)
+    factSlots += facts.layerAt(layer).stateSlots.size();
+  BOOST_CHECK_EQUAL(factSlots, 19U);
 
   // FULL form: one role over every layer, no cut and no cross-role state.
   BOOST_REQUIRE_EQUAL(fullPlan.roles.size(), 1U);
@@ -2347,89 +2417,143 @@ BOOST_AUTO_TEST_CASE(SealsFullAndPipelineLayoutsFromTheSameFrozenExports)
   BOOST_REQUIRE_EQUAL(fullPlan.steps.size(), 1U);
   BOOST_CHECK_EQUAL(fullPlan.steps.front().stepId, std::string(FULL_ROLE) + "/call/0");
   BOOST_CHECK_EQUAL(fullPlan.steps.front().operation, "CALL_SUBGRAPH");
-  const auto fullFacts = DeepSeekV41Facts::fromJson(
-    nativeCanonicalJson(fullCatalog.json.at("deepseek_v41")));
-  std::size_t fullSlots = 0;
-  for (std::uint64_t layer = 0; layer < fullFacts.layerCount; ++layer)
-    fullSlots += fullFacts.layerAt(layer).stateSlots.size();
-  // The single shared Engram tail is owned once, by the highest Engram layer,
-  // and the single live position cursor is owned by layer 0.
-  BOOST_CHECK_EQUAL(fullSlots, 18U);
-  BOOST_CHECK_EQUAL(fullPlan.steps.front().localStateSlots.size(), fullSlots);
+  BOOST_CHECK_EQUAL(fullPlan.steps.front().localStateSlots.size(), factSlots);
   const auto fullStates = deepseek::buildDeepSeekV41StateContract(
-    fullFacts, fullPrepared.candidate, fullPrepared.roles);
-  BOOST_CHECK_EQUAL(fullStates.stateInputNames.size(), fullSlots);
-  BOOST_CHECK(std::find(fullStates.stateInputNames.begin(), fullStates.stateInputNames.end(),
-                        "full.engram_tail") != fullStates.stateInputNames.end());
+    facts, fullPrepared.candidate, fullPrepared.roles);
+  BOOST_CHECK_EQUAL(fullStates.stateInputNames.size(), factSlots);
+  BOOST_CHECK(std::find(fullStates.stateInputNames.begin(),
+                        fullStates.stateInputNames.end(),
+                        "role0.engram_tail") != fullStates.stateInputNames.end());
+  BOOST_CHECK(std::find(fullStates.stateInputNames.begin(),
+                        fullStates.stateInputNames.end(),
+                        "role1.engram_tail") == fullStates.stateInputNames.end());
+  BOOST_CHECK(std::find(fullStates.stateInputNames.begin(),
+                        fullStates.stateInputNames.end(),
+                        "role1.layer4.window_kv") != fullStates.stateInputNames.end());
 
-  // Pipeline form keeps the role-local tails and the h/pre_mix handoff.
+  // Pipeline form: two roles over the same graph, one legal cut, and exactly
+  // the graph's crossing tensors as the sealed handoff (including the explicit
+  // shared-Engram-tail epoch tensor).
   BOOST_REQUIRE_EQUAL(pipelinePlan.roles.size(), 2U);
   BOOST_REQUIRE_EQUAL(pipelinePrepared.roles.size(), 2U);
   BOOST_REQUIRE_EQUAL(pipelinePlan.steps.size(), 2U);
-  BOOST_REQUIRE_EQUAL(pipelinePlan.dependencies.size(), 2U);
-  BOOST_CHECK_EQUAL(pipelinePrepared.candidate.crossPartitionTensors.size(), 2U);
+  BOOST_CHECK_EQUAL(pipelinePrepared.roles.at(0).layerBegin, 0U);
+  BOOST_CHECK_EQUAL(pipelinePrepared.roles.at(0).layerEnd, 4U);
+  BOOST_CHECK_EQUAL(pipelinePrepared.roles.at(1).layerBegin, 4U);
+  BOOST_CHECK_EQUAL(pipelinePrepared.roles.at(1).layerEnd, 8U);
+  BOOST_CHECK_EQUAL(pipelinePrepared.candidate.crossPartitionTensors.size(), 3U);
+  std::vector<std::string> expectedBoundary{
+    "role1.engram_tail.epoch", "role1.epoch_input.h", "role1.epoch_input.pre_mix"};
+  auto boundary = pipelinePrepared.candidate.crossPartitionTensors;
+  std::sort(boundary.begin(), boundary.end());
+  BOOST_CHECK(boundary == expectedBoundary);
+  // Each crossing tensor is a REMOTE_STEP input of the egress role and an
+  // output of the ingress step.
+  for (const auto& name : expectedBoundary) {
+    const auto input = std::find_if(pipelinePlan.steps.at(1).inputSlots.begin(),
+      pipelinePlan.steps.at(1).inputSlots.end(),
+      [&name] (const auto& slot) { return slot.slotId == name; });
+    BOOST_REQUIRE_MESSAGE(input != pipelinePlan.steps.at(1).inputSlots.end(),
+                          "missing REMOTE_STEP input " << name);
+    BOOST_CHECK_EQUAL(input->source, "REMOTE_STEP");
+    BOOST_CHECK_EQUAL(input->producerStepId, pipelinePlan.steps.at(0).stepId);
+  }
+  const auto pipelineStates = deepseek::buildDeepSeekV41StateContract(
+    facts, pipelinePrepared.candidate, pipelinePrepared.roles);
+  BOOST_CHECK_EQUAL(pipelineStates.stateInputNames.size(), factSlots);
+  BOOST_CHECK(std::find(pipelineStates.stateInputNames.begin(),
+                        pipelineStates.stateInputNames.end(),
+                        "role0.engram_tail") != pipelineStates.stateInputNames.end());
 
-  // Receipts are independent: distinct sealed candidate identities over distinct
-  // canonical source graphs, each bound to its own inspected model export.
+  // The canonical node mapping covers every source node in both catalogs.
+  std::size_t sourceNodes = 0;
+  {
+    onnx::ModelProto model;
+    BOOST_REQUIRE(model.ParseFromArray(fullCatalog.source.modelBytes.data(),
+                                       static_cast<int>(fullCatalog.source.modelBytes.size())));
+    sourceNodes = static_cast<std::size_t>(model.graph().node_size());
+  }
+  BOOST_CHECK_EQUAL(fullCatalog.catalog.model.graph.nodes.size(), sourceNodes);
+  BOOST_CHECK_EQUAL(pipelineCatalog.catalog.model.graph.nodes.size(), sourceNodes);
+
+  // Independent receipts: distinct candidates and layout identities, same
+  // model/source/graph/initializer/manifest identity.
   BOOST_CHECK(fullPrepared.candidate.candidateDigest !=
               pipelinePrepared.candidate.candidateDigest);
-  BOOST_CHECK(fullPrepared.candidate.graphDigest != pipelinePrepared.candidate.graphDigest);
-  const auto fullIdentity = canonicalOnnxSourceIdentity(fullCatalog.source, control);
-  const auto pipelineIdentity = canonicalOnnxSourceIdentity(pipelineCatalog.source, control);
-  BOOST_CHECK_EQUAL(full.model.canonicalSourceDigest,
-                    nativePlanningDigest(fullCatalog.source.modelBytes.data(),
-                                         fullCatalog.source.modelBytes.size()));
-  BOOST_CHECK_EQUAL(full.model.canonicalGraphDigest, fullIdentity.graphDigest);
-  BOOST_CHECK_EQUAL(full.model.canonicalInitializerDigest, fullIdentity.initializerDigest);
-  BOOST_CHECK_EQUAL(pipeline.model.canonicalSourceDigest,
-                    nativePlanningDigest(pipelineCatalog.source.modelBytes.data(),
-                                         pipelineCatalog.source.modelBytes.size()));
-  BOOST_CHECK_EQUAL(pipeline.model.canonicalGraphDigest, pipelineIdentity.graphDigest);
-  BOOST_CHECK_EQUAL(pipeline.model.canonicalInitializerDigest,
-                    pipelineIdentity.initializerDigest);
-  // Both layouts still describe the same immutable model revision and facts.
-  BOOST_CHECK_EQUAL(full.model.descriptor.modelName, pipeline.model.descriptor.modelName);
-  BOOST_CHECK_EQUAL(full.model.descriptor.sourceRevision,
-                    pipeline.model.descriptor.sourceRevision);
-  BOOST_CHECK_EQUAL(full.model.descriptor.adapterId, pipeline.model.descriptor.adapterId);
-  BOOST_CHECK_EQUAL(nativeCanonicalJson(fullCatalog.json.at("deepseek_v41").at("engram")),
-                    nativeCanonicalJson(pipelineCatalog.json.at("deepseek_v41").at("engram")));
-
-  // No weight copy: every initializer the pipeline source shares with the
-  // whole-model export keeps the exported bytes.
-  onnx::ModelProto fullModel;
-  onnx::ModelProto pipelineModel;
-  BOOST_REQUIRE(fullModel.ParseFromArray(fullCatalog.source.modelBytes.data(),
-                                         static_cast<int>(fullCatalog.source.modelBytes.size())));
-  BOOST_REQUIRE(pipelineModel.ParseFromArray(pipelineCatalog.source.modelBytes.data(),
-                                             static_cast<int>(pipelineCatalog.source.modelBytes.size())));
-  std::map<std::string, std::string> fullInitializers;
-  for (const auto& initializer : fullModel.graph().initializer())
-    fullInitializers.emplace(initializer.name(), initializer.SerializeAsString());
-  // The exporter's synthetic `const_*` gather indices are graph-local and may
-  // reuse a name for different values, so only the named weight tensors are a
-  // shared identity.  Every shared weight keeps the exported bytes.
-  std::size_t sharedWeights = 0;
-  for (const auto& initializer : pipelineModel.graph().initializer()) {
-    if (initializer.name().rfind("const_", 0) == 0) continue;
-    const auto found = fullInitializers.find(initializer.name());
-    if (found == fullInitializers.end()) continue;
-    ++sharedWeights;
-    BOOST_CHECK_MESSAGE(found->second == initializer.SerializeAsString(),
-                        "shared weight initializer '" << initializer.name()
-                                                      << "' changed its exported bytes");
-  }
-  BOOST_CHECK_GT(sharedWeights, 100U);
-  BOOST_TEST_MESSAGE("spec272 layouts: full candidates=1 roles="
-                     << fullPlan.roles.size() << " slots=" << fullSlots
+  BOOST_CHECK_EQUAL(fullPrepared.candidate.graphDigest,
+                    pipelinePrepared.candidate.graphDigest);
+  BOOST_CHECK_EQUAL(fullCatalog.catalog.model.canonicalGraphDigest,
+                    pipelineCatalog.catalog.model.canonicalGraphDigest);
+  BOOST_TEST_MESSAGE("spec272 same-source layouts: source="
+                     << fullCatalog.catalog.model.canonicalSourceDigest
+                     << " graph=" << fullCatalog.catalog.model.canonicalGraphDigest
+                     << " initializer="
+                     << fullCatalog.catalog.model.canonicalInitializerDigest
+                     << " manifest=" << fullCatalog.catalog.model.modelManifestDigest
                      << " fullCandidate=" << fullPrepared.candidate.candidateDigest
-                     << " fullSource=" << full.model.canonicalSourceDigest
-                     << " fullGraph=" << full.model.canonicalGraphDigest
-                     << " pipeline roles=" << pipelinePlan.roles.size()
                      << " pipelineCandidate=" << pipelinePrepared.candidate.candidateDigest
-                     << " pipelineSource=" << pipeline.model.canonicalSourceDigest
-                     << " pipelineGraph=" << pipeline.model.canonicalGraphDigest
-                     << " sharedWeights=" << sharedWeights);
+                     << " slots=" << factSlots
+                     << " boundary=" << expectedBoundary.size());
+}
+
+/** P1-2 negatives: a layout may not forge the shared source identity or hide a
+ * cross-role tensor from the sealed handoff. */
+BOOST_AUTO_TEST_CASE(RejectsForgedSameSourceAndUnsealedPipelineHandoff)
+{
+  const auto control = assemblyControl();
+  const auto& pipelineCatalog = loadedExportedPipelineCatalog();
+  const auto& fullCatalog = loadedExportedFullCatalog();
+  const auto expectRejection = [&control] (const NativeJson& json,
+                                           NativeCanonicalSource source,
+                                           const std::string& needle,
+                                           const std::string& what) {
+    std::string message;
+    try {
+      (void)loadCatalogJson(json, std::move(source), control);
+      message = "no rejection";
+    }
+    catch (const std::exception& error) {
+      message = error.what();
+    }
+    BOOST_TEST_MESSAGE(what << ": " << message);
+    BOOST_CHECK_MESSAGE(message.find(needle) != std::string::npos,
+                        what << " must be rejected with '" << needle
+                             << "', got: " << message);
+  };
+  // A catalog that pins another canonical graph identity than the source bytes
+  // is refused before any candidate is published.
+  {
+    auto json = pipelineCatalog.json;
+    json["source"]["canonical_graph_digest"] =
+      std::string("sha256:") + std::string(64, '0');
+    expectRejection(json, pipelineCatalog.source,
+                    "deepseek source graph or initializer digest differs",
+                    "forged canonical graph identity");
+  }
+  {
+    auto json = fullCatalog.json;
+    json["source"]["digest"] = std::string("sha256:") + std::string(64, '0');
+    expectRejection(json, fullCatalog.source,
+                    "request source bytes differ from pinned digest",
+                    "forged source file digest");
+  }
+  // The pipeline layout must seal every crossing tensor; dropping the explicit
+  // shared-Engram-tail epoch tensor is rejected.
+  {
+    auto json = pipelineCatalog.json;
+    auto boundary = json["splitter"]["boundary_outputs"];
+    NativeJson kept = NativeJson::array();
+    for (const auto& name : boundary) {
+      if (name.is_string() &&
+          name.get<std::string>() == "role1.engram_tail.epoch")
+        continue;
+      kept.push_back(name);
+    }
+    json["splitter"]["boundary_outputs"] = std::move(kept);
+    expectRejection(json, pipelineCatalog.source,
+                    "unsealed handoff tensor",
+                    "pipeline layout hiding the shared Engram tail");
+  }
 }
 
 /** P1-1 negatives: a layout declaration that contradicts the sealed form is

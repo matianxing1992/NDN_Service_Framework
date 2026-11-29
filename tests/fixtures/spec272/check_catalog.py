@@ -1,11 +1,21 @@
 #!/usr/bin/env python3
-"""Offline structural check of the exported Spec272 DeepSeek-V4.1 catalogs.
+"""Offline structural and numeric check of the exported Spec272 catalogs.
 
 The T03 deployment inputs must satisfy the *native* C++ readers, but a C++
-build is not part of this fixture gate.  This checker therefore re-reads the
-generated ONNX graphs with the ``onnx`` package and asserts the JSON contracts
-the native readers enforce:
+build is not part of this fixture gate.  This checker re-reads the generated
+ONNX graphs with the ``onnx`` package and asserts the JSON contracts the native
+readers enforce, plus the C3 same-source contract of the two layouts:
 
+  * one canonical source graph and one sealed model/asset manifest serve both
+    the FULL single-role layout and the two-role pipeline layout: the source
+    file digest, canonical graph digest, canonical initializer content digest
+    and model manifest digest are identical, while the layout content,
+    fragment, artifact and role receipts differ;
+  * the pipeline ``boundary_outputs`` are exactly the tensors that cross the
+    one legal whole-layer cut of the canonical graph (including the explicit
+    shared-Engram-tail epoch tensor), and the FULL layout has none;
+  * every facts state slot binds the canonical physical tensor of its layer
+    interval; both layouts bind the same canonical tensors;
   * the catalog parses and its top-level/recipe/publication/splitter keys match
     ``NativeRequestCatalog``'s accepted shape;
   * the versioned ``deepseek_v41`` facts section has the exact field set and
@@ -17,16 +27,15 @@ the native readers enforce:
     every tensor edge runs from an equal-or-earlier semantic node to a later one
     (``checkedSemanticNodes``), and tail output ``Identity`` nodes are owned by
     the layer their tensor name declares;
-  * ``state_inputs``/``state_outputs`` bind every facts state slot to exactly
-    one physical tensor that exists in the graph with the declared dtype and
-    shape;
-  * FULL (one role, no cut/handoff) and PP (two roles, one legal cut, exactly
-    the crossing tensors as ``boundary_outputs``) layout rules hold;
+  * a second export into an empty directory is byte-identical (deterministic
+    re-export), and the canonical source executed through ONNX Runtime still
+    matches the frozen independent ``cpp_reference`` oracle for both layouts
+    (every epoch, valid state regions, logits and greedy tokens);
   * every committed digest is recomputed from the bytes it names (source ONNX,
-    external initializer object, per-role artifacts, model/asset manifests,
-    facts canonical digest, canonical ONNX graph identity).
+    normalized initializer object, model/asset manifests, facts canonical
+    digest, canonical ONNX graph identity).
 
-Run with the fixture interpreter (onnx/numpy already installed):
+Run with the fixture interpreter (onnx/onnxruntime/numpy already installed):
 
     PYTHONDONTWRITEBYTECODE=1 \
       /home/tma1/.cache/ndnsf/spec261/integration.bGpgKVHY/assets/yolo-export/bin/python \
@@ -126,6 +135,7 @@ class Checker:
         self.failures: list[str] = []
         self.checks = 0
         self.notes: list[str] = []
+        self.index: dict = {}
 
     # -- helpers -----------------------------------------------------------
     def check(self, condition, message: str) -> None:
@@ -465,29 +475,21 @@ class Checker:
         identity = exporter.canonical_onnx_identity(source_path)
         self.check(identity["graph_digest"] == source["canonical_graph_digest"],
                    label + ": canonical graph identity recomputed")
-        self.check(identity["initializer_digest"] != "",
+        self.check(identity["initializer_digest"] ==
+                   self.index["source"]["canonical_initializer_digest"],
                    label + ": canonical initializer identity recomputed")
-        # The catalog source may keep its initializers inline (the DeepSeek toy
-        # export does).  A source that pins an initializer object is checked
-        # against that object; an inline source must not declare one and must
-        # expose no external data ranges.
-        if "initializer_file" in source:
-            data_path = self.generated / source["initializer_file"]
-            data_bytes = data_path.read_bytes()
-            self.check(self.file_digest(data_path) == source.get("initializer_digest"),
-                       label + ": initializer object digest")
-            self.check(source.get("initializer_bytes") == len(data_bytes),
-                       label + ": initializer byte count")
-        else:
-            self.check("initializer_bytes" not in source and
-                       "initializer_digest" not in source,
-                       label + ": inline source declares no initializer object")
-            model = onnx.load(str(source_path), load_external_data=False)
-            self.check(all(t.data_location != TensorProto.EXTERNAL
-                           for t in model.graph.initializer),
-                       label + ": inline source has no external initializers")
-
+        # Both layouts share one canonical source, kept inline so the native
+        # reader derives the initializer content identity from the graph bytes
+        # and no second initializer object is pinned.
+        self.check("initializer_file" not in source and
+                   "initializer_bytes" not in source and
+                   "initializer_digest" not in source,
+                   label + ": the shared canonical source declares no initializer object")
         model = onnx.load(str(source_path), load_external_data=False)
+        self.check(all(tensor.data_location != TensorProto.EXTERNAL
+                       for tensor in model.graph.initializer),
+                   label + ": canonical source has no external initializers")
+
         graph = model.graph
         nodes = list(graph.node)
         ordinal_count = len(nodes)
@@ -528,6 +530,8 @@ class Checker:
                    label + ": facts nodes equal node_mapping keys")
         self.check(sum(per_layer) == ordinal_count,
                    label + ": per-layer node counts sum to the graph")
+        self.check(per_layer == self.index["source"]["node_count_per_layer"],
+                   label + ": per-layer node counts are the committed canonical ones")
         self.notes.append(label + ": nodes=%d per-layer=%s" %
                           (ordinal_count, per_layer))
 
@@ -568,27 +572,20 @@ class Checker:
                     node.output[0] in graph_outputs:
                 tail_identity[index] = node.output[0]
 
-        # Tail output owners must agree with the tensor-name convention used by
-        # the exporter (layer / diag / engram / epoch / logits).
-        layer_count = len(facts["layers"])
-        full_layout_for_names = len(catalog["splitter"]["roles"]) == 1
+        # Tail output owners must agree with the canonical tensor-name
+        # convention (layer / diag / shared Engram tail / epoch handoff /
+        # logits); the one canonical graph is shared by both layouts, so the
+        # convention is layout-independent.
         for ordinal, output in tail_identity.items():
             layer = semantic_layer_by_ordinal[ordinal]
-            cut = catalog["splitter"].get("layer_cut")
-            if full_layout_for_names:
-                role_begin, role_end = 0, layer_count
-            elif layer < cut:
-                role_begin, role_end = 0, cut
-            else:
-                role_begin, role_end = cut, layer_count
-            highest_engram = 4 if (full_layout_for_names or layer >= cut) else 1
-            owner = self.output_owner_layer(output, role_begin, role_end,
-                                            highest_engram)
+            owner = self.tail_output_owner(output)
             self.check(owner == layer,
                        label + ": tail output %s owned by layer %s, mapped %s" %
                        (output, owner, layer))
 
-        # FULL/PP layout rules over the same ownership.
+        # Layout rules over the same ownership: FULL is one role over every
+        # layer with no cut/handoff; PP is the two role intervals split at the
+        # one legal whole-layer cut.
         splitter = catalog["splitter"]
         roles = splitter["roles"]
         full_layout = len(roles) == 1
@@ -654,7 +651,8 @@ class Checker:
                        resources["safety_margin"] >= 1.0,
                        label + ": role safety margin")
 
-        # Boundary = exactly the role-crossing tensors.
+        # Boundary = exactly the role-crossing tensors of the one canonical
+        # source graph.
         boundary = splitter.get("boundary_outputs") or []
         self.check(len(boundary) == len(set(boundary)),
                    label + ": boundary tensors unique")
@@ -674,8 +672,9 @@ class Checker:
         self.notes.append(label + ": roles=%s cut=%s boundary=%s" %
                           (roles, splitter.get("layer_cut"), boundary))
 
-        # State table: every facts slot bound to one physical graph tensor with
-        # the declared dtype/shape; roles exactly cover the splitter roles.
+        # State table: every facts slot bound to the canonical physical tensor
+        # of its layer interval with the declared dtype/shape; roles exactly
+        # cover the splitter roles.
         state_inputs = catalog["state_inputs"]
         state_outputs = catalog["state_outputs"]
         self.check(isinstance(state_inputs, dict) and
@@ -709,6 +708,7 @@ class Checker:
             return "unknown", []
 
         slots_checked = 0
+        bound_semantics = {}
         for layer in facts["layers"]:
             role = role_of_layer(layer["index"])
             for slot in layer["stateSlots"]:
@@ -722,6 +722,10 @@ class Checker:
                 if not inputs or not outputs:
                     continue
                 physical_input, physical_output = inputs[0], outputs[0]
+                expected_input, expected_output = exporter.physical_state_name(name)
+                self.check(physical_input == expected_input and
+                           physical_output == expected_output,
+                           label + ": slot %s binds the canonical physical tensor" % name)
                 self.check(physical_input in graph_input_info,
                            label + ": slot %s physical input in graph" % name)
                 self.check(physical_output in graph_output_info,
@@ -752,39 +756,43 @@ class Checker:
                 elif region["kind"] == "compressed-group":
                     self.check(slot["shape"][1] >= region["ratio"],
                                label + ": slot %s compressed rows" % name)
+                bound_semantics[name] = (physical_input, physical_output, role)
                 slots_checked += 1
         self.notes.append(label + ": state slots checked=%d" % slots_checked)
 
-        # Cross-links between catalog sections.
+        # Cross-links between catalog sections.  Source, graph and manifest
+        # identity are shared by both layouts; the sealed asset manifest is the
+        # model manifest both catalogs commit to.
         self.check(catalog["model"]["graph_digest"] ==
                    source["canonical_graph_digest"],
                    label + ": descriptor graph digest == source graph digest")
+        self.check(catalog["model"]["model_name"] == facts["modelName"],
+                   label + ": descriptor model name == facts model name")
         self.check(source["model_manifest_digest"] ==
                    catalog["publication"]["package_manifest_digest"],
                    label + ": publication package digest == model manifest")
-        model_manifest_path = self.generated / (
-            "model-manifest-" + label + ".json")
-        self.check(model_manifest_path.is_file(),
-                   label + ": model manifest exists")
-        if model_manifest_path.is_file():
-            self.check(self.file_digest(model_manifest_path) ==
-                       source["model_manifest_digest"],
-                       label + ": model manifest digest")
-            model_manifest = json.loads(model_manifest_path.read_text())
-            self.check(model_manifest.get("schema") ==
-                       "ndnsf.spec272.deepseek_v41_toy.model_manifest/1",
-                       label + ": model manifest schema")
-            files = model_manifest.get("files", {})
-            self.check(files.get(source["file"]) ==
-                       source["digest"][len("sha256:"):],
-                       label + ": model manifest source file commitment")
-            if "initializer_file" in source:
-                self.check(files.get(source["initializer_file"]) ==
-                           source["initializer_digest"][len("sha256:"):],
-                           label + ": model manifest initializer commitment")
-            else:
-                self.check(len(files) == 2 and source["file"] in files,
-                           label + ": inline model manifest file commitments")
+        asset_manifest_path = self.generated / "asset-manifest.json"
+        self.require(asset_manifest_path.is_file(),
+                     label + ": missing sealed asset manifest")
+        self.check(self.file_digest(asset_manifest_path) ==
+                   source["model_manifest_digest"],
+                   label + ": sealed asset manifest is the shared model manifest")
+        asset_manifest = json.loads(asset_manifest_path.read_text())
+        self.check(asset_manifest.get("schema") == "ndnsf-model-assets-v1" and
+                   asset_manifest.get("state") == "SEALED",
+                   label + ": sealed asset manifest schema")
+        files = asset_manifest.get("files", {})
+        self.check(files.get("canonicalGraph", {}).get("path") == source["file"] and
+                   files["canonicalGraph"].get("sha256") ==
+                   source["digest"][len("sha256:"):],
+                   label + ": asset package canonical graph commitment")
+        initializer_file = self.index["source"]["initializer_file"]
+        self.check(files.get("canonicalWeights", {}).get("path") ==
+                   initializer_file and
+                   files["canonicalWeights"].get("sha256") ==
+                   self.index["source"]["initializer_digest"][len("sha256:"):],
+                   label + ": asset package canonical weights commitment")
+        self.check("tokenizer" in files, label + ": asset package tokenizer")
         self.check(catalog.get("schema") == CATALOG_SCHEMA,
                    label + ": catalog schema")
         self.check(catalog.get("input_format") in ("JSON", "OPAQUE"),
@@ -820,11 +828,12 @@ class Checker:
             "cut": splitter.get("layer_cut"),
             "boundary": boundary,
             "source": source,
+            "state_bindings": bound_semantics,
         }
 
     @staticmethod
-    def output_owner_layer(name: str, layer_begin: int, layer_end: int,
-                           highest_engram: int) -> int:
+    def tail_output_owner(name: str) -> int:
+        """Owning layer of a canonical-source graph output from its name."""
         marker = name.find(".layer")
         if marker != -1:
             digits = name[marker + len(".layer"):]
@@ -846,11 +855,11 @@ class Checker:
                     break
             return int(matched)
         if name.endswith("engram_tail.next"):
-            return highest_engram
+            return ENGRAM_LAYERS[0]
         if "epoch_output." in name or "epoch_input." in name:
-            return layer_end - 1
+            return CANONICAL_CUT - 1
         if name.endswith("logits"):
-            return layer_end - 1
+            return LAYER_COUNT - 1
         raise CheckFailure("tail output '" + name + "' has no layer in its name")
 
     # -- layouts -----------------------------------------------------------
@@ -871,18 +880,21 @@ class Checker:
         self.check(catalog["schema"] == CATALOG_SCHEMA, label + ": catalog schema")
         self.check_model(catalog["model"], label + ".model")
         source_fields = set(catalog["source"])
-        self.check(source_fields == SOURCE_KEYS | {"file", "bytes"} or
-                   source_fields == SOURCE_KEYS | {
-                       "file", "bytes", "initializer_file", "initializer_bytes",
-                       "initializer_digest"}, label + ": source fields")
+        self.check(source_fields == SOURCE_KEYS | {"file", "bytes"},
+                   label + ": source fields")
         facts = self.check_facts(catalog["deepseek_v41"], label + ".facts")
         result = self.check_graph(catalog, facts, label)
         self.check(result["source"]["canonical_graph_digest"] ==
                    catalog["model"]["graph_digest"],
                    label + ": canonical ONNX graph identity")
         sidecar = index["layouts"][layout]
-        return {"catalog": catalog, "initializer_file": sidecar["initializer_file"],
-                "initializer_digest": sidecar["initializer_digest"], **result}
+        self.check(sidecar.get("facts_digest") ==
+                   catalog["splitter"]["facts_digest"],
+                   label + ": sidecar facts digest")
+        return {"catalog": catalog,
+                "initializer_file": index["source"]["initializer_file"],
+                "initializer_digest": index["source"]["initializer_digest"],
+                **result}
 
     # -- profiles / asset package -----------------------------------------
     def check_profile(self, layout: str, info: dict) -> None:
@@ -893,8 +905,8 @@ class Checker:
         self.check(profile.get("schema") == PROFILE_SCHEMA,
                    label + ": profile schema")
         self.check(profile.get("canonicalGraphIdentity") ==
-                   info["source"]["canonical_graph_digest"],
-                   label + ": profile canonicalGraphIdentity")
+                   self.index["source"]["canonical_graph_digest"],
+                   label + ": profile canonicalGraphIdentity is the shared source graph")
         model = profile.get("model", {})
         catalog_model = info["catalog"]["model"]
         self.check(model.get("repository") == catalog_model["model_name"],
@@ -954,14 +966,26 @@ class Checker:
                            not isinstance(capture.get("capture-max-request-bytes"), bool) and
                            0 < capture["capture-max-request-bytes"] <= 4 * 1024 ** 3,
                            label + ": providerCapture " + provider_id)
+                graph_outputs = {value.name for value in
+                                 onnx.load(str(self.generated /
+                                               info["source"]["file"]),
+                                           load_external_data=False).graph.output}
+                crossing = set(self.index["source"]["boundary_outputs"])
+                for name in capture["capture-logits-output"]:
+                    # A named capture is either a canonical graph output or a
+                    # sealed crossing tensor the role preparer exposes.
+                    if name in graph_outputs:
+                        continue
+                    self.check(name in crossing and name in info["boundary"],
+                               label + ": providerCapture output " + name +
+                               " is a canonical output or sealed crossing tensor")
         fixture = profile.get("fixture", {})
         turns = fixture.get("turns")
         self.check(isinstance(turns, list) and len(turns) == 2,
                    label + ": two frozen turns")
         self.check(fixture.get("tensor_name") == TOKEN_INPUT,
                    label + ": tensor_name")
-        options = json.loads((self.generated / ("generation-options-" + layout +
-                                                ".json")).read_text())
+        options = json.loads((self.generated / "generation-options.json").read_text())
         for turn_index, turn in enumerate(turns or []):
             tokens = turn.get("input_tokens")
             self.check(isinstance(tokens, list) and tokens and
@@ -996,11 +1020,11 @@ class Checker:
         expected = fixture.get("expected_committed_prefix")
         self.check(expected == [MAX_NEW_TOKENS["main"], MAX_NEW_TOKENS["short"]],
                    label + ": expected committed prefix")
-        # Asset package: recipe/manifest/profile commitments must agree and the
-        # sealed manifest must reproduce the recipe exactly.
-        manifest_path = self.generated / ("asset-manifest.json" if layout == "full"
-                                          else "asset-manifest-pp.json")
-        recipe_path = self.generated / ("asset-recipe-" + layout + ".json")
+        # Asset package: the shared recipe/manifest and the per-layout profile
+        # commitment must agree, and the sealed manifest must reproduce the
+        # recipe exactly.
+        manifest_path = self.generated / "asset-manifest.json"
+        recipe_path = self.generated / "asset-recipe.json"
         self.require(manifest_path.is_file() and recipe_path.is_file(),
                      label + ": missing asset package")
         manifest = json.loads(manifest_path.read_text())
@@ -1026,20 +1050,17 @@ class Checker:
                        row["sha256"], label + ": recipe file digest " + role)
         self.check(files.get("canonicalGraph", {}).get("path") ==
                    info["source"]["file"],
-                   label + ": canonicalGraph is the catalog source")
+                   label + ": canonicalGraph is the shared catalog source")
         self.check(files.get("canonicalWeights", {}).get("path") ==
                    info["initializer_file"],
                    label + ": canonicalWeights is the normalized initializer asset")
-        if "initializer_file" in info["source"]:
-            self.check(files.get("canonicalWeights", {}).get("path") ==
-                       info["source"]["initializer_file"],
-                       label + ": canonicalWeights is the pinned initializer object")
         self.check("tokenizer" in files, label + ": tokenizer asset")
-        # Profile commitments to the three JSON inputs are digest bound.
-        for field, name in (("assetRecipe", "asset-recipe-" + layout + ".json"),
+        # Profile commitments to the three JSON inputs are digest bound.  The
+        # asset recipe, manifest and generation options are the one shared
+        # package; each layout pins its own catalog.
+        for field, name in (("assetRecipe", "asset-recipe.json"),
                             ("catalog", "catalog-" + layout + ".json"),
-                            ("generationOptions",
-                             "generation-options-" + layout + ".json")):
+                            ("generationOptions", "generation-options.json")):
             row = profile.get(field, {})
             target = self.generated / name
             self.check(row.get("path") == name and row.get("bytes") ==
@@ -1050,17 +1071,428 @@ class Checker:
         self.notes.append(label + ": providers=%s turns=%s maxNew=%s" %
                           (covered, prompts, expected))
 
+    # -- same source / layout receipts -------------------------------------
+    def check_same_source(self, results: dict) -> None:
+        """C3: both layouts seal over one original graph and initializer set."""
+        full = results["full"]
+        pipeline = results["pp"]
+        full_catalog = full["catalog"]
+        pipeline_catalog = pipeline["catalog"]
+        full_source = full_catalog["source"]
+        pipeline_source = pipeline_catalog["source"]
+        source = self.index["source"]
+        self.check(full_source["file"] == pipeline_source["file"] == source["file"],
+                   "same-source: both layouts read one source file")
+        self.check(full_source["digest"] == pipeline_source["digest"] ==
+                   source["digest"],
+                   "same-source: both layouts pin one source file digest")
+        self.check(full["source"]["canonical_graph_digest"] ==
+                   pipeline["source"]["canonical_graph_digest"] ==
+                   source["canonical_graph_digest"],
+                   "same-source: both layouts pin one canonical graph digest")
+        self.check(full_catalog["model"]["graph_digest"] ==
+                   pipeline_catalog["model"]["graph_digest"] ==
+                   source["canonical_graph_digest"],
+                   "same-source: one model graph digest")
+        self.check(self.index["source"]["canonical_initializer_digest"] ==
+                   exporter.canonical_onnx_identity(
+                       self.generated / source["file"])["initializer_digest"],
+                   "same-source: one canonical initializer content digest")
+        self.check(full_source["model_manifest_digest"] ==
+                   pipeline_source["model_manifest_digest"] ==
+                   self.file_digest(self.generated / "asset-manifest.json"),
+                   "same-source: one sealed model manifest digest")
+        self.check(full_catalog["model"]["source_revision"] ==
+                   pipeline_catalog["model"]["source_revision"],
+                   "same-source: one source revision")
+        self.check(full_catalog["publication"]["package_manifest_digest"] ==
+                   pipeline_catalog["publication"]["package_manifest_digest"],
+                   "same-source: one publication package digest")
+        self.check(full_catalog["deepseek_v41"] == pipeline_catalog["deepseek_v41"],
+                   "same-source: one model facts section")
+        self.check(full["boundary"] == [] and
+                   pipeline["boundary"] == source["boundary_outputs"],
+                   "same-source: the pipeline frontier is the graph's crossing set")
+        self.check(pipeline["cut"] == CANONICAL_CUT,
+                   "same-source: the pipeline layout cuts the shared graph once")
+
+        # The physical state binding of one semantic slot is the same tensor in
+        # both layouts; the FULL role simply owns every slot.
+        full_bindings = full["state_bindings"]
+        pipeline_bindings = pipeline["state_bindings"]
+        self.check(full_bindings == pipeline_bindings or
+                   {name: value[:2] for name, value in full_bindings.items()} ==
+                   {name: value[:2] for name, value in pipeline_bindings.items()},
+                   "same-source: both layouts bind the same canonical state tensors")
+        self.check(len(full_bindings) == 19,
+                   "same-source: one canonical state layout with 19 slots")
+        full_tail = [name for name in full_bindings if name.endswith(".engram_tail")]
+        self.check(full_tail == ["layer1.engram_tail"],
+                   "same-source: one shared Engram tail owned by layer 1")
+        pipeline_roles = pipeline_catalog["splitter"]["roles"]
+        self.check(len(pipeline_bindings) == len(full_bindings),
+                   "same-source: the two pipeline roles cover every canonical slot")
+        self.check({value[2] for value in pipeline_bindings.values()} ==
+                   set(pipeline_roles),
+                   "same-source: pipeline roles bind every canonical slot")
+        for name, binding in pipeline_bindings.items():
+            layer = int(name[len("layer"):name.index(".")])
+            expected_role = (pipeline_roles[0] if layer < CANONICAL_CUT
+                             else pipeline_roles[1])
+            self.check(binding[2] == expected_role,
+                       "same-source: slot " + name + " binds its layer interval")
+
+        # Independent layout receipts over the shared identity: the prepared
+        # candidate/fragment/artifact identities differ per layout while the
+        # source, graph, initializer and manifest identities do not.
+        self.check(full_catalog["splitter"]["facts_digest"] ==
+                   pipeline_catalog["splitter"]["facts_digest"],
+                   "layout-receipt: one facts identity")
+        self.check(full_catalog["model"]["content_digest"] !=
+                   pipeline_catalog["model"]["content_digest"],
+                   "layout-receipt: distinct layout content digests")
+        self.check(full_catalog["model"]["semantics_digest"] !=
+                   pipeline_catalog["model"]["semantics_digest"],
+                   "layout-receipt: distinct layout semantics digests")
+        full_receipt = self.index["layouts"]["full"]["layout_receipt"]
+        pipeline_receipt = self.index["layouts"]["pp"]["layout_receipt"]
+        self.check(self.is_digest(full_receipt) and self.is_digest(pipeline_receipt) and
+                   full_receipt != pipeline_receipt,
+                   "layout-receipt: two distinct sealed layout receipts")
+        for role, digests in full_catalog["splitter"][
+                "artifact_digests_by_role"].items():
+            pipeline_digests = pipeline_catalog["splitter"][
+                "artifact_digests_by_role"].get(role)
+            if pipeline_digests is None:
+                continue
+            self.check(digests != pipeline_digests,
+                       "layout-receipt: role " + role + " receipts differ per layout")
+        self.check(full_catalog["splitter"]["artifact_digests_by_role"][
+                       full_catalog["splitter"]["roles"][0]][0] !=
+                   pipeline_catalog["splitter"]["artifact_digests_by_role"][
+                       pipeline_catalog["splitter"]["roles"][0]][0],
+                   "layout-receipt: FULL receipt differs from the pipeline ingress receipt")
+
+        # The generated options (state order and successor map) are one frozen
+        # model contract shared by the layouts.
+        options = json.loads((self.generated / "generation-options.json").read_text())
+        self.check(len(options.get("stateInputNames", [])) == 19 and
+                   len(options.get("stateOutputNames", [])) == 19,
+                   "same-source: one 19-slot generation state contract")
+        self.check(options["stateSuccessorMap"] ==
+                   ",".join("%s=%s" % (left, right) for left, right in
+                            zip(options["stateInputNames"],
+                                options["stateOutputNames"])),
+                   "same-source: canonical successor map")
+        self.notes.append("same-source: graph=%s initializer=%s manifest=%s" %
+                          (source["canonical_graph_digest"],
+                           source["canonical_initializer_digest"],
+                           self.file_digest(self.generated / "asset-manifest.json")))
+
+    # -- deterministic re-export -------------------------------------------
+    def check_reproducible_export(self) -> None:
+        import shutil
+        import subprocess
+        import tempfile
+        inputs = ("facts.json", "deepseek_v41_toy_full.onnx",
+                  "deepseek_v41_toy_role0.onnx", "deepseek_v41_toy_role1.onnx")
+        with tempfile.TemporaryDirectory(prefix="spec272-repro-") as directory:
+            root = Path(directory)
+            for name in inputs:
+                source = self.generated / name
+                self.check(source.is_file(), "reproducibility: missing input " + name)
+                if not source.is_file():
+                    return
+                shutil.copyfile(source, root / name)
+            result = subprocess.run(
+                [sys.executable, str(exporter.HERE / "export_catalog.py"),
+                 "--generated", str(root)],
+                capture_output=True, text=True)
+            self.check(result.returncode == 0,
+                       "reproducibility: export_catalog.py exits 0 (" +
+                       (result.stderr or result.stdout).strip()[-400:] + ")")
+            if result.returncode != 0:
+                return
+            fresh = json.loads((root / "catalog-files.json").read_text())
+            # The optional MiniNDN placement projection is a separately invoked
+            # output of the same export; the model/catalog export itself must be
+            # byte-identical.
+            without_projection = lambda value: {key: item for key, item in value.items()
+                                                if key != "minindn"}
+            self.check(without_projection(fresh) ==
+                       without_projection(self.index),
+                       "reproducibility: re-export sidecar is identical")
+            for name in exporter.EXPORTED_FILES:
+                if name == "catalog-files.json":
+                    continue  # compared above without the optional projection
+                committed = self.generated / name
+                regenerated = root / name
+                self.check(regenerated.is_file() and
+                           committed.read_bytes() == regenerated.read_bytes(),
+                           "reproducibility: " + name + " is byte-identical")
+        self.notes.append("reproducibility: second export is byte-identical")
+
+    # -- independent-reference numeric equivalence -------------------------
+    def check_numeric_equivalence(self) -> None:
+        """Both layouts from the shared source still match the frozen oracle.
+
+        The canonical source graph is executed as the whole-region FULL artifact
+        and its per-layer successors are also compared with the independent
+        ``role0``/``role1`` reference artifacts.  This proves the same-source
+        export did not change any numeric value or token.
+        """
+        try:
+            import numpy as np
+            import onnx
+            import onnxruntime as ort
+            import tempfile
+        except ImportError as error:  # pragma: no cover - fixed fixture env
+            self.failures.append("equivalence: missing numeric dependency: " +
+                                 str(error))
+            return
+        reference_path = self.generated / "cpp_reference" / "index.json"
+        if not reference_path.is_file():
+            self.failures.append(
+                "equivalence: missing generated/cpp_reference/index.json; run "
+                "check_fixture.py first")
+            return
+        reference = json.loads(reference_path.read_text())
+        facts = json.loads((self.generated / "facts.json").read_text())
+        source = self.index["source"]
+        model = onnx.load(str(self.generated / source["file"]))
+        # ONNX Runtime rejects duplicate node names; node names are not part of
+        # the canonical identity, so the measurement copy names every node.
+        for index, node in enumerate(model.graph.node):
+            node.name = "canonical_node_%d" % index
+        dtype_map = {"float32": np.float32, "int64": np.int64,
+                     "bool": np.bool_}
+        session_options = ort.SessionOptions()
+        session_options.intra_op_num_threads = 1
+        session_options.inter_op_num_threads = 1
+        session_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        session_options.graph_optimization_level = \
+            ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+        atol = reference["atol"]
+        rtol = reference["rtol"]
+
+        def read_step(case, artifact, step):
+            descriptor = reference["cases"][case]["artifacts"][artifact]["steps"][step]
+            payload = (self.generated / "cpp_reference" / descriptor["bin"]).read_bytes()
+            tensors = {}
+            for row in descriptor["tensors"]:
+                tensors[row["graph_output"]] = np.frombuffer(
+                    payload, dtype=dtype_map[row["dtype"]], count=row["elements"],
+                    offset=row["offset"]).reshape(row["shape"])
+            return descriptor, tensors
+
+        def canonical_input(name):
+            name = name[:-len(".next")] if name.endswith(".next") else name
+            if name.endswith("engram_tail"):
+                return exporter.SHARED_ENGRAM_TAIL
+            return exporter.physical_state_name(name.split(".", 1)[1])[0]
+
+        def canonical_output(name):
+            if name.endswith(".engram_tail.next"):
+                return exporter.SHARED_ENGRAM_TAIL_NEXT
+            name = name[:-len(".next")] if name.endswith(".next") else name
+            return exporter.physical_state_name(name.split(".", 1)[1])[1]
+
+        def initial_states(input_names):
+            states = {}
+            for slot in facts["artifacts"]["full"]["state_slots"]:
+                init = slot.get("init", {"kind": "zeros"})
+                kind = init.get("kind", "zeros")
+                if kind == "zeros":
+                    value = np.zeros(slot["shape"], np.float32)
+                elif kind == "neg_inf":
+                    value = np.full(slot["shape"], -np.inf, np.float32)
+                elif kind == "value":
+                    value = np.full(slot["shape"], init["value"], np.int64)
+                else:  # pragma: no cover - frozen facts
+                    raise CheckFailure("equivalence: unknown state init " + kind)
+                name = canonical_input(slot["name"])
+                if name in input_names:
+                    states[name] = value
+            return states
+
+        stats = {"float_elements": 0, "float_failures": 0, "discrete": 0,
+                 "discrete_failures": 0, "max_abs": 0.0, "tokens": 0}
+        failures_before = len(self.failures)
+
+        def fail(message):
+            self.failures.append(message)
+
+        with tempfile.TemporaryDirectory(prefix="spec272-equivalence-") as directory:
+            probe_path = Path(directory) / "canonical-source.onnx"
+            probe_path.write_bytes(model.SerializeToString())
+            session = ort.InferenceSession(str(probe_path),
+                                           sess_options=session_options,
+                                           providers=["CPUExecutionProvider"])
+            input_names = {value.name for value in session.get_inputs()}
+            output_names = {value.name for value in session.get_outputs()}
+
+            def rows_compared(name, outputs):
+                base = name[:-len(".next")]
+                suffix = base.rsplit(".", 1)[1]
+                layer = int(base.split(".")[1][len("layer"):])
+                cursor_name = ("role0.layer0.window_cursor.next"
+                               if layer < CANONICAL_CUT
+                               else "role1.layer4.window_cursor.next")
+                cursor = int(outputs[cursor_name].reshape(-1)[0])
+                if suffix == "window_kv":
+                    return min(cursor, int(outputs[name].shape[1])) * int(
+                        np.prod(outputs[name].shape[2:]))
+                if suffix in ("kv_state", "score_state"):
+                    ratio = int(outputs[name].shape[1])
+                    return (cursor % ratio) * int(np.prod(outputs[name].shape[2:]))
+                return None
+
+            def compare(outputs, canonical_name, expected, label):
+                if canonical_name not in output_names:
+                    fail("equivalence: " + label + " missing output " +
+                         canonical_name)
+                    return
+                actual = outputs[canonical_name]
+                if actual.shape != expected.shape:
+                    fail("equivalence: " + label + " shape differs for " +
+                         canonical_name)
+                    return
+                if expected.dtype == np.bool_ or np.issubdtype(expected.dtype,
+                                                               np.integer):
+                    bad = int((actual != expected).sum())
+                    stats["discrete"] += actual.size
+                    stats["discrete_failures"] += bad
+                    if bad:
+                        fail("equivalence: " + label + " discrete mismatch " +
+                             canonical_name)
+                    return
+                rows = rows_compared(canonical_name, outputs) \
+                    if canonical_name.endswith(".next") else None
+                left = actual.reshape(-1)
+                right = expected.reshape(-1)
+                if rows is not None:
+                    left = left[:rows]
+                    right = right[:rows]
+                delta = np.abs(left.astype(np.float64) -
+                               right.astype(np.float64))
+                excess = delta - (atol + rtol * np.abs(right.astype(np.float64)))
+                bad = int((excess > 0).sum())
+                stats["float_elements"] += left.size
+                stats["float_failures"] += bad
+                if left.size and np.isfinite(delta).all():
+                    stats["max_abs"] = max(stats["max_abs"], float(delta.max()))
+                if bad:
+                    fail("equivalence: " + label + " float mismatch " +
+                         canonical_name)
+
+            for case in ("main", "short"):
+                steps = len(reference["cases"][case]["artifacts"]["full"]["steps"])
+                states = initial_states(input_names)
+                for step in range(steps):
+                    descriptor, full_reference = read_step(case, "full", step)
+                    feed = {"input_ids": np.array(descriptor["input_ids"],
+                                                 np.int64).reshape(1, -1)}
+                    feed.update(states)
+                    values = session.run(None, feed)
+                    outputs = {output.name: value
+                               for output, value in zip(session.get_outputs(),
+                                                        values)}
+                    label = case + "/step" + str(step)
+                    compare(outputs, "logits", full_reference["full.logits"],
+                            label + ":FULL")
+                    compare(outputs, "role1.epoch_input.h",
+                            full_reference["full.epoch_output.h"],
+                            label + ":FULL")
+                    compare(outputs, "role1.epoch_input.pre_mix",
+                            full_reference["full.epoch_output.pre_mix"],
+                            label + ":FULL")
+                    for name, expected in full_reference.items():
+                        if not name.endswith(".next"):
+                            continue
+                        compare(outputs, canonical_output(name), expected,
+                                label + ":FULL")
+                    for artifact in ("role0", "role1"):
+                        _, role_reference = read_step(case, artifact, step)
+                        for name, expected in role_reference.items():
+                            if not name.endswith(".next"):
+                                continue
+                            if name.endswith("engram_tail.next"):
+                                # The pipeline keeps one shared tail state in
+                                # role0; both exported tails are the same value.
+                                compare(outputs, "role0.engram_tail.next",
+                                        expected, label + ":" + artifact)
+                                continue
+                            compare(outputs, canonical_output(name), expected,
+                                    label + ":" + artifact)
+                        if artifact == "role0":
+                            compare(outputs, "role1.epoch_input.h",
+                                    role_reference["role0.epoch_output.h"],
+                                    label + ":role0-boundary")
+                            compare(outputs, "role1.epoch_input.pre_mix",
+                                    role_reference["role0.epoch_output.pre_mix"],
+                                    label + ":role0-boundary")
+                    token = int(np.argmax(outputs["logits"][0, -1]))
+                    stats["tokens"] += 1
+                    if token != descriptor["expected_token"]:
+                        fail("equivalence: " + label + " greedy token " +
+                             str(token) + " != " + str(descriptor["expected_token"]))
+                    states = {name[:-len(".next")]: value
+                              for name, value in outputs.items()
+                              if name.endswith(".next") and
+                              name[:-len(".next")] in input_names}
+        self.check(stats["float_elements"] > 25000 and
+                   stats["float_failures"] == 0 and
+                   stats["discrete"] > 150 and
+                   stats["discrete_failures"] == 0 and
+                   stats["tokens"] == 7 and
+                   len(self.failures) == failures_before,
+                   "equivalence: canonical source matches the independent reference "
+                   "(floats=%d failures=%d discrete=%d failures=%d tokens=%d max=%g)" %
+                   (stats["float_elements"], stats["float_failures"],
+                    stats["discrete"], stats["discrete_failures"],
+                    stats["tokens"], stats["max_abs"]))
+        self.notes.append(
+            "equivalence: floats=%d failures=%d discrete=%d failures=%d "
+            "tokens=%d maxAbs=%.9g" %
+            (stats["float_elements"], stats["float_failures"],
+             stats["discrete"], stats["discrete_failures"], stats["tokens"],
+             stats["max_abs"]))
+
     # -- driver ------------------------------------------------------------
     def run(self) -> int:
         index_path = self.generated / "catalog-files.json"
         self.require(index_path.is_file(),
                      "missing generated/catalog-files.json; run export_catalog.py")
         index = json.loads(index_path.read_text(encoding="utf-8"))
+        self.index = index
         self.check(index.get("schema") ==
                    "ndnsf.spec272.deepseek_v41_toy.catalog_export/1",
                    "catalog-files: schema")
         self.check(set(index.get("layouts", {})) == {"full", "pp"},
                    "catalog-files: both layouts")
+        self.check(isinstance(index.get("source"), dict) and
+                   set(index["source"]) == {
+                       "file", "bytes", "digest", "canonical_graph_digest",
+                       "canonical_initializer_digest", "initializer_file",
+                       "initializer_bytes", "initializer_digest", "node_count",
+                       "node_count_per_layer", "boundary_outputs",
+                       "dropped_input_declarations", "pruned_role1_nodes"},
+                   "catalog-files: one canonical source section")
+        self.check(isinstance(index.get("asset"), dict) and
+                   index["asset"].get("manifest") == "asset-manifest.json" and
+                   index["asset"].get("recipe") == "asset-recipe.json" and
+                   index["asset"].get("generation_options") ==
+                   "generation-options.json",
+                   "catalog-files: one sealed asset package")
+        self.check(self.file_digest(self.generated / "asset-manifest.json") ==
+                   index["asset"]["manifest_digest"],
+                   "catalog-files: asset manifest digest")
+        self.check(self.file_digest(self.generated / "asset-recipe.json") ==
+                   "sha256:" + index["asset"]["recipe_digest"],
+                   "catalog-files: asset recipe digest")
+        self.check(self.file_digest(self.generated / "generation-options.json") ==
+                   "sha256:" + index["asset"]["generation_options_digest"],
+                   "catalog-files: generation options digest")
         results = {}
         try:
             for layout in ("full", "pp"):
@@ -1068,26 +1500,22 @@ class Checker:
                 results[layout] = info
                 self.check_profile(layout, info)
                 entry = index["layouts"][layout]
-                self.check(entry.get("canonical_graph_digest") ==
-                           info["source"]["canonical_graph_digest"],
-                           layout + ": sidecar canonical graph digest")
-                self.check(entry.get("source_digest") ==
-                           info["source"]["digest"],
-                           layout + ": sidecar source digest")
-                self.check(entry.get("canonical_initializer_digest") ==
-                           exporter.canonical_onnx_identity(
-                               self.generated / entry["source_file"])[
-                                   "initializer_digest"],
-                           layout + ": sidecar canonical initializer digest")
-                self.check(entry.get("initializer_digest") ==
-                           self.file_digest(
-                               self.generated / entry["initializer_file"]),
-                           layout + ": sidecar initializer asset digest")
-                for role, digests in info["catalog"]["splitter"][
-                        "artifact_digests_by_role"].items():
-                    self.check(all(self.is_digest(value) for value in digests),
-                               layout + ": artifact digest shape")
-                    self.notes.append(layout + ": artifact[" + role + "]=" + digests[0])
+                self.check(entry.get("layout") == layout and
+                           entry.get("catalog") == "catalog-" + layout + ".json" and
+                           entry.get("local_profile") ==
+                           "local-profile-" + layout + ".json",
+                           layout + ": sidecar layout entry")
+                self.check(entry.get("node_count") ==
+                           index["source"]["node_count"],
+                           layout + ": sidecar canonical node count")
+                self.check(self.is_digest(entry.get("layout_receipt")),
+                           layout + ": sidecar layout receipt")
+                self.check(entry.get("facts_digest") ==
+                           info["catalog"]["splitter"]["facts_digest"],
+                           layout + ": sidecar facts digest")
+            self.check_same_source(results)
+            self.check_reproducible_export()
+            self.check_numeric_equivalence()
         except CheckFailure as error:
             self.failures.append(str(error))
         self.notes.append("checks executed: %d" % self.checks)
@@ -1098,22 +1526,31 @@ class Checker:
                 print("  FAIL " + failure)
             return 1
         print("CATALOG_CHECK: PASS (%d checks)" % self.checks)
+        source = index["source"]
+        print("  source: file=%s bytes=%d nodes=%d per-layer=%s" %
+              (source["file"], source["bytes"], source["node_count"],
+               source["node_count_per_layer"]))
+        print("    digest=%s" % source["digest"])
+        print("    canonical_graph_digest=%s" %
+              source["canonical_graph_digest"])
+        print("    canonical_initializer_digest=%s" %
+              source["canonical_initializer_digest"])
+        print("    initializer_asset=%s digest=%s" %
+              (source["initializer_file"], source["initializer_digest"]))
+        print("    boundary=%s" % source["boundary_outputs"])
+        print("    manifest=%s" % index["asset"]["manifest_digest"])
         for layout in ("full", "pp"):
+            entry = index["layouts"][layout]
             info = results[layout]
-            print("  %s: nodes=%d per-layer=%s roles=%s cut=%s boundary=%s" %
-                  (layout, info["nodes"], info["per_layer"], info["roles"],
-                   info["cut"], info["boundary"]))
-            print("    state slots=%d facts_digest=%s" %
-                  (info["slots"],
-                   info["catalog"]["splitter"]["facts_digest"]))
-            print("    source=%s digest=%s" %
-                  (info["source"]["file"], info["source"]["digest"]))
-            print("    canonical_graph_digest=%s" %
-                  info["source"]["canonical_graph_digest"])
-            print("    source_initializer=%s" %
-                  (info["source"].get("initializer_file", "inline")))
-            print("    initializer_asset=%s digest=%s" %
-                  (info["initializer_file"], info["initializer_digest"]))
+            print("  %s: roles=%s cut=%s boundary=%s state=%s" %
+                  (layout, entry["roles"], info["cut"], info["boundary"],
+                   entry["state_slots_per_role"]))
+            print("    catalog=%s digest=%s" %
+                  (entry["catalog"], entry["catalog_digest"]))
+            print("    layout_receipt=%s" % entry["layout_receipt"])
+            print("    artifact_digests=%s" %
+                  {role: values[0] for role, values in
+                   entry["artifact_digests_by_role"].items()})
         for note in self.notes:
             print("  " + note)
         return 0
@@ -1144,6 +1581,9 @@ MAX_CONTEXT_TOKENS = 32
 PROMPT_TOKENS = [0, 3, 7, 11, 19, 23, 5]
 SHORT_PROMPT_TOKENS = [0]
 MAX_NEW_TOKENS = {"main": 4, "short": 3}
+CANONICAL_CUT = 4
+ENGRAM_LAYERS = [1, 4]
+LAYER_COUNT = 8
 
 
 def main(argv=None) -> int:

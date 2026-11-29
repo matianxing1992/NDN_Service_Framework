@@ -11,14 +11,25 @@ and a local deployment profile (``ndnsf-experiment-local-profile-v1``).
 This script derives those offline inputs without touching the generator, the
 independent reference or C++ sources:
 
+  * ``deepseek_v41_toy_source_t03.onnx`` -- the **one** canonical source graph
+    both layouts are cut from.  The T01 fixture exports the whole model and the
+    two role-local stage graphs separately; this source joins the two stage
+    graphs into one original model (shared request input, one stage handoff
+    tensor, one shared Engram tail state expressed as an explicit cross-role
+    epoch tensor, no duplicated weights, dead graph-local tensors pruned).  The
+    FULL layout takes the whole graph as its single role; the pipeline layout
+    takes the two layer intervals as its two roles.  Both catalogs therefore
+    commit to the same canonical graph digest, the same canonical initializer
+    digest and the same sealed package manifest digest, while each seals its
+    own layout/role prepared receipts.
   * ``catalog-full.json`` / ``catalog-pp.json`` -- versioned
     ``DEEPSEEK_V41`` native request catalogs (facts section, explicit
     ``node_mapping`` ownership, state tables, recipe, publication, splitter).
   * ``local-profile-full.json`` / ``local-profile-pp.json`` -- local profile
     with host platform, per-role Providers, two frozen turns and the exact
     digest-bound asset recipe/manifest/generation options.
-  * ``asset-recipe-*.json`` / ``asset-manifest*.json`` -- sealed
-    ``ndnsf-model-assets-v1`` package consumed by
+  * ``asset-recipe.json`` / ``asset-manifest.json`` -- one sealed
+    ``ndnsf-model-assets-v1`` package shared by both layouts and consumed by
     ``Experiments/model_assets.py::validate_manifest``.
   * ``tokenizer.json`` -- a real, tiny stand-in tokenizer object; the host only
     commits to its sha256 (it never re-renders text for a frozen-token local
@@ -30,19 +41,18 @@ independent reference or C++ sources:
     frozen turns and binds the two Providers to ``provider0``/``provider1`` on
     the committed four-host topology; the host profiles are unchanged.
 
-Two source-shape facts are imposed by the maintained consumers, not invented
+Three source-shape facts are imposed by the maintained consumers, not invented
 here:
 
  1. The host projection always encodes the request tensor bundle with the
     tensor name ``input_ids`` (``encode_native_input_bundle``) and the native
     DeepSeek generation gate requires that name to equal the sealed graph input
-    (``facts.generation.tokenInputName``).  A whole-model FULL layout
-    therefore exports a derived source where ``full.input_ids`` is renamed to
-    ``input_ids`` -- one graph input name, no arithmetic change.
+    (``facts.generation.tokenInputName``), so the canonical source declares
+    ``input_ids``.
  2. The generic ONNX runner has no dead-declaration pass-through (see the T02
     note in tasks.md).  The maintained exporter declares one window cursor per
-    layer but the graph consumes only the first cursor of each role export, so
-    the derived sources drop exactly those unconsumed input *declarations*
+    layer but the graph consumes only the first cursor of each role interval,
+    so the canonical source drops exactly those unconsumed input *declarations*
     (no node, initializer, output or arithmetic change).
  3. The catalog source keeps its initializers inline.  The native ONNX reader
     derives the canonical initializer content identity from the graph bytes and
@@ -110,36 +120,32 @@ GENERATION_IDS = ["0123456789abcdef0123456789abcdef",
 
 #: The FULL toy deployment is the Spec272 tensor-level oracle target: the
 #: Provider captures complete epoch state plus the named graph outputs the
-#: independent reference compares.  The result head is renamed ``logits`` in
-#: the assembled role; every other name is a frozen graph output.  The cap
-#: bounds one request well above the measured capture (189 KB) while rejecting
-#: an unbounded stream.
+#: independent reference compares.  The result head is named ``logits`` in the
+#: canonical source; the stage handoff keeps the consuming role's input name.
+#: Only the two live window cursors of the canonical source exist as outputs.
+#: The cap bounds one request well above the measured capture (189 KB) while
+#: rejecting an unbounded stream.
 ORACLE_CAPTURE_LOGITS_OUTPUTS = (
-    "logits", "full.epoch_output.h", "full.epoch_output.pre_mix",
-    "full.layer1.window_cursor.next", "full.layer2.window_cursor.next",
-    "full.layer3.window_cursor.next", "full.layer4.window_cursor.next",
-    "full.layer5.window_cursor.next", "full.layer6.window_cursor.next",
-    "full.layer7.window_cursor.next",
+    "logits", "role1.epoch_input.h", "role1.epoch_input.pre_mix",
+    "role0.layer0.window_cursor.next", "role1.layer4.window_cursor.next",
 )
 #: The two-Provider pipeline deployment compares the same frozen state and
 #: output tensors, but each Provider produces only its own stage's ports.  The
 #: reference exports the embedding stage boundary from ``role0`` and the head
-#: from ``role1``; the per-layer window cursors of layers whose cursor is not a
-#: declared state input travel as present-only outputs, exactly like the FULL
-#: case.  The assembled egress artifact exposes the head as ``logits``.
+#: from ``role1``; the crossing Engram-tail epoch tensor travels through the
+#: sealed dependency frontier and is not part of the independent tensor
+#: reference.  The assembled egress artifact exposes the head as ``logits``.
 ORACLE_CAPTURE_ROLE_OUTPUTS = {
     ROLE0: (
-        # The merged deployment graph renames the embedding handoff to the
-        # consuming role's input name, so that is the output name the first
-        # Provider's assembled artifact exposes and the capture must record.
+        # The canonical source names the handoff with the consuming role's
+        # input name, so that is the output name the first Provider's assembled
+        # artifact exposes and the capture must record.
         "role1.epoch_input.h", "role1.epoch_input.pre_mix",
-        "role0.layer1.window_cursor.next", "role0.layer2.window_cursor.next",
-        "role0.layer3.window_cursor.next",
+        "role0.layer0.window_cursor.next",
     ),
     ROLE1: (
         "logits",
-        "role1.layer5.window_cursor.next", "role1.layer6.window_cursor.next",
-        "role1.layer7.window_cursor.next",
+        "role1.layer4.window_cursor.next",
     ),
 }
 ORACLE_CAPTURE_MAX_REQUEST_BYTES = 32 << 20
@@ -498,8 +504,21 @@ def canonical_onnx_identity(path: Path) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# ONNX derivations: host-compatible source, merge, external data
+# ONNX derivations: one canonical source graph, external data, canonical facts
 # ---------------------------------------------------------------------------
+
+
+#: One canonical source graph and its one normalized initializer object.
+CANONICAL_SOURCE_FILE = "deepseek_v41_toy_source_t03.onnx"
+CANONICAL_EXTERNAL_FILE = "deepseek_v41_toy_source_t03_ext.onnx"
+CANONICAL_DATA_FILE = "deepseek_v41_toy_source_t03_ext.data"
+
+#: One stage handoff and one shared Engram tail in the canonical source graph.
+EPOCH_H = "role1.epoch_input.h"
+EPOCH_PRE_MIX = "role1.epoch_input.pre_mix"
+ENGRAM_EPOCH = "role1.engram_tail.epoch"
+SHARED_ENGRAM_TAIL = "role0.engram_tail"
+SHARED_ENGRAM_TAIL_NEXT = SHARED_ENGRAM_TAIL + ".next"
 
 
 def rename_tensor(model, old: str, new: str) -> None:
@@ -543,12 +562,52 @@ def drop_unconsumed_inputs(model) -> list[str]:
     return dropped
 
 
+def prune_dead_nodes(model) -> list[str]:
+    """Remove nodes and initializers no graph output depends on.
+
+    The role exports contain graph-local dead tensors (for example the second
+    sequence slice of the shared Engram tail, and per-layer candidate helpers a
+    role never exposes).  They have no consumer and no effect on any output;
+    removing them keeps the one canonical source graph minimal without touching
+    any arithmetic or weight.
+    """
+    produced: dict[str, int] = {}
+    for index, node in enumerate(model.graph.node):
+        for output in node.output:
+            if output:
+                produced.setdefault(output, index)
+    alive: set[int] = set()
+    pending = [value.name for value in model.graph.output]
+    while pending:
+        tensor = pending.pop()
+        producer = produced.get(tensor)
+        if producer is None or producer in alive:
+            continue
+        alive.add(producer)
+        pending.extend(model.graph.node[producer].input)
+    dropped = [node.name or ("#" + str(index)) for index, node in
+               enumerate(model.graph.node) if index not in alive]
+    kept = [node for index, node in enumerate(model.graph.node) if index in alive]
+    del model.graph.node[:]
+    model.graph.node.extend(kept)
+    used = set()
+    for node in model.graph.node:
+        used.update(name for name in node.input if name)
+    for value in list(model.graph.input) + list(model.graph.output):
+        used.add(value.name)
+    kept_initializers = [tensor for tensor in model.graph.initializer
+                         if tensor.name in used]
+    del model.graph.initializer[:]
+    model.graph.initializer.extend(kept_initializers)
+    return dropped
+
+
 def ends_with(value: str, suffix: str) -> bool:
     return value.endswith(suffix)
 
 
 def output_owner_layer(name: str, layer_begin: int, layer_end: int,
-                       highest_engram: int) -> int:
+                       lowest_engram: int) -> int:
     marker = name.find(".layer")
     if marker != -1:
         digits = name[marker + len(".layer"):]
@@ -570,7 +629,7 @@ def output_owner_layer(name: str, layer_begin: int, layer_end: int,
                 break
         return int(matched)
     if ends_with(name, "engram_tail.next"):
-        return highest_engram
+        return lowest_engram
     if "epoch_output." in name or "epoch_input." in name:
         return layer_end - 1
     if ends_with(name, "logits"):
@@ -579,7 +638,7 @@ def output_owner_layer(name: str, layer_begin: int, layer_end: int,
 
 
 def role_ownership(model, layer_begin: int, layer_end: int,
-                   highest_engram: int):
+                   lowest_engram: int):
     """Explicit semantic node ownership of one exported role artifact.
 
     The maintained exporter appends every state-successor ``Identity`` at the
@@ -604,7 +663,7 @@ def role_ownership(model, layer_begin: int, layer_end: int,
         if node.output[0] not in outputs:
             continue
         owner = output_owner_layer(node.output[0], layer_begin, layer_end,
-                                   highest_engram)
+                                   lowest_engram)
         if owner < layer_begin or owner >= layer_end:
             raise ValueError("graph output '" + node.output[0] +
                              "' maps to a foreign layer")
@@ -634,7 +693,7 @@ def role_ownership(model, layer_begin: int, layer_end: int,
                 owner = layer_begin + index
                 break
         if owner is None:
-            raise ValueError("in-layer node has no layer owner")
+            owner = layer_end - 1
         layer_by_ordinal[ordinal] = owner
     for ordinal, owner in output_owner.items():
         if ordinal < first_tail:
@@ -646,97 +705,211 @@ def role_ownership(model, layer_begin: int, layer_end: int,
     return ordinals_by_layer
 
 
-def merge_role_artifacts(role0, role1):
-    """Merge the two role exports into the single PP source graph.
+def _shared_initializer_renames(role0, role1) -> list[str]:
+    """Collapse byte-identical shared tables; keep distinct tables apart.
 
-    Only the shared request token input and the stage handoff are unified; every
-    other colliding tensor keeps its exported identity (role1 private tensors
-    are prefixed) so the merged graph has one producer per tensor.
+    Both role exports embed the frozen Engram tables under the same names.  The
+    canonical source graph keeps exactly one copy when the bytes agree and
+    suffixes the second copy when they do not, so no weight is duplicated and
+    no differing table is silently merged.
     """
+    first = {tensor.name: tensor for tensor in role0.graph.initializer}
+    collapsed = []
+    for tensor in role1.graph.initializer:
+        first_copy = first.get(tensor.name)
+        if first_copy is None:
+            continue
+        same = (first_copy.SerializeToString(deterministic=True) ==
+                tensor.SerializeToString(deterministic=True))
+        if same:
+            continue
+        renamed = tensor.name + "/role1"
+        for node in role1.graph.node:
+            for index, name in enumerate(node.input):
+                if name == tensor.name:
+                    node.input[index] = renamed
+        tensor.name = renamed
+        collapsed.append(renamed)
+    return collapsed
+
+
+def build_canonical_source(generated: Path, reference: dict) -> dict:
+    """One original graph shared by the FULL and pipeline layouts.
+
+    The T01 fixture exports three artifacts: the whole model and two role-local
+    exports of ``[0,4)`` / ``[4,8)``.  The canonical source is the role split
+    joined into one graph:
+
+      * the shared request token input and the stage handoff keep one name per
+        tensor (``input_ids`` / ``role1.epoch_input.*``);
+      * the two role-local Engram tails become one shared tail state owned by
+        the lowest Engram layer (layer 1, role 0); the second Engram layer gets
+        an explicit epoch projection of that tail as its cross-role input, so a
+        pipeline role never reads another role's persistent state;
+      * byte-identical shared initializers collapse to one copy; differing
+        graph-local constants keep role-suffixed names;
+      * dead graph-local tensors are pruned.
+
+    No weight is copied and no arithmetic changes: every node of either export
+    is preserved verbatim (modulo the documented tensor renames), so the same
+    source graph enumerates exactly the whole-model computation for the FULL
+    layout and the two stage regions for the pipeline layout.
+    """
+    role0 = onnx.load(str(generated / reference["artifacts"]["role0"]["file"]))
+    role1 = onnx.load(str(generated / reference["artifacts"]["role1"]["file"]))
     rename_tensor(role0, "role0.input_ids", TOKEN_INPUT)
     rename_tensor(role1, "role1.input_ids", TOKEN_INPUT)
-    rename_tensor(role0, "role0.epoch_output.h", "role1.epoch_input.h")
-    rename_tensor(role0, "role0.epoch_output.pre_mix", "role1.epoch_input.pre_mix")
+    # The stage handoff is one tensor: role0's epoch outputs are role1's inputs.
+    rename_tensor(role0, "role0.epoch_output.h", EPOCH_H)
+    rename_tensor(role0, "role0.epoch_output.pre_mix", EPOCH_PRE_MIX)
+    rename_tensor(role1, "role1.logits", "logits")
 
-    role0_names = set()
+    # The two exports reuse graph-local private tensor names; keep one producer
+    # per tensor by suffixing the second role's colliding names.
+    role0_names = {value.name for value in role0.graph.input}
+    role0_names.update(value.name for value in role0.graph.output)
     for node in role0.graph.node:
-        for output in node.output:
-            if output:
-                role0_names.add(output)
-    role0_names.update(value.name for value in role0.graph.input)
-    role0_names.update(initializer.name for initializer in role0.graph.initializer)
-    renames = {}
+        role0_names.update(output for output in node.output if output)
+    role0_names.update(tensor.name for tensor in role0.graph.initializer)
+    private_renames = {}
     for node in role1.graph.node:
         for output in node.output:
             if output and output in role0_names:
-                renames.setdefault(output, "r1/" + output)
-    if renames:
-        for node in role1.graph.node:
-            for index, name in enumerate(node.input):
-                node.input[index] = renames.get(name, name)
-            for index, name in enumerate(node.output):
-                node.output[index] = renames.get(name, name)
-        for value in role1.graph.output:
-            value.name = renames.get(value.name, value.name)
+                private_renames.setdefault(output, "r1/" + output)
+    for node in role1.graph.node:
+        for index, name in enumerate(node.input):
+            node.input[index] = private_renames.get(name, name)
+        for index, name in enumerate(node.output):
+            node.output[index] = private_renames.get(name, name)
+    for value in role1.graph.output:
+        value.name = private_renames.get(value.name, value.name)
 
-    first_names = {initializer.name for initializer in role0.graph.initializer}
-    initializer_renames = {}
-    for initializer in role1.graph.initializer:
-        if initializer.name in first_names:
-            initializer_renames.setdefault(initializer.name,
-                                           initializer.name + "/role1")
-    if initializer_renames:
-        for node in role1.graph.node:
-            for index, name in enumerate(node.input):
-                node.input[index] = initializer_renames.get(name, name)
-        for initializer in role1.graph.initializer:
-            initializer.name = initializer_renames.get(initializer.name,
-                                                       initializer.name)
+    role1_initializer_renames = _shared_initializer_renames(role0, role1)
 
-    ownership0 = role_ownership(role0, 0, 4, 1)
-    ownership1 = role_ownership(role1, 4, 8, 4)
+    # Role0 ownership is taken before the graph is edited, so the two epoch
+    # handoff outputs still resolve to layer 3 (role0's last layer).
+    ownership0 = role_ownership(role0, 0, PIPELINE_CUT, ENGRAM_LAYERS[0])
+    role0_count = len(role0.graph.node)
 
-    merged = onnx.ModelProto()
-    merged.ir_version = role0.ir_version
+    # One shared Engram tail: role1's hash section consumes an explicit epoch
+    # projection of role0's tail state instead of its own persistent tail.
+    if SHARED_ENGRAM_TAIL not in {value.name for value in role0.graph.input}:
+        raise ValueError("role0 export does not declare the shared Engram tail")
+    for node in role1.graph.node:
+        for index, name in enumerate(node.input):
+            if name == "role1.engram_tail":
+                node.input[index] = ENGRAM_EPOCH
+    role1.graph.input.remove(next(value for value in role1.graph.input
+                                  if value.name == "role1.engram_tail"))
+    role1.graph.output.remove(next(value for value in role1.graph.output
+                                   if value.name == "role1.engram_tail.next"))
+    role1.graph.node.remove(next(node for node in role1.graph.node
+                                 if "role1.engram_tail.next" in node.output))
+    pruned_role1 = prune_dead_nodes(role1)
+    ownership1 = role_ownership(role1, PIPELINE_CUT, LAYER_COUNT,
+                                ENGRAM_LAYERS[-1])
+
+    model = onnx.ModelProto()
+    model.ir_version = role0.ir_version
     for opset in role0.opset_import:
-        merged.opset_import.add().CopyFrom(opset)
-    graph = merged.graph
-    graph.name = "spec272-deepseek-toy-merged-source"
+        model.opset_import.add().CopyFrom(opset)
+    graph = model.graph
+    graph.name = "spec272-deepseek-toy-canonical-source"
+    epoch = graph.node.add()
+    epoch.name = "canonical_engram_tail_epoch"
+    epoch.op_type = "Identity"
+    epoch.input.append(SHARED_ENGRAM_TAIL)
+    epoch.output.append(ENGRAM_EPOCH)
+    layer_by_ordinal = {0: 0}
+    for layer, ordinals in enumerate(ownership0):
+        for ordinal in ordinals:
+            layer_by_ordinal[ordinal + 1] = layer
+    for node in role0.graph.node:
+        graph.node.add().CopyFrom(node)
+    for layer, ordinals in enumerate(ownership1):
+        for ordinal in ordinals:
+            layer_by_ordinal[ordinal + 1 + role0_count] = layer + PIPELINE_CUT
+    for node in role1.graph.node:
+        graph.node.add().CopyFrom(node)
+
     produced = set()
-    initializer_bytes: dict[str, bytes] = {}
-    for model in (role0, role1):
-        for node in model.graph.node:
-            graph.node.add().CopyFrom(node)
-            produced.update(name for name in node.output if name)
-        for initializer in model.graph.initializer:
-            wire = initializer.SerializeToString(deterministic=True)
-            known = initializer_bytes.get(initializer.name)
-            if known is not None:
-                if known != wire:
-                    raise ValueError("merged role artifacts disagree on initializer '" +
-                                     initializer.name + "'")
-                continue
-            initializer_bytes[initializer.name] = wire
-            graph.initializer.add().CopyFrom(initializer)
-    role0_nodes = len(role0.graph.node)
+    for node in graph.node:
+        produced.update(output for output in node.output if output)
     input_names = set()
-    for model in (role0, role1):
-        for value in model.graph.input:
+    for source in (role0, role1):
+        for value in source.graph.input:
             if value.name in input_names or value.name in produced:
                 continue
             input_names.add(value.name)
             graph.input.add().CopyFrom(value)
     output_names = set()
-    for model in (role0, role1):
-        for value in model.graph.output:
+    for source in (role0, role1):
+        for value in source.graph.output:
             if value.name in output_names:
                 continue
             output_names.add(value.name)
             graph.output.add().CopyFrom(value)
     for name in output_names:
         if name not in produced:
-            raise ValueError("merged graph output '" + name + "' has no producer")
-    return merged, (ownership0, role0_nodes, ownership1)
+            raise ValueError("canonical graph output '" + name + "' has no producer")
+    initializer_bytes: dict[str, bytes] = {}
+    for source in (role0, role1):
+        for tensor in source.graph.initializer:
+            wire = tensor.SerializeToString(deterministic=True)
+            known = initializer_bytes.get(tensor.name)
+            if known is not None:
+                if known != wire:
+                    raise ValueError("role exports disagree on initializer '" +
+                                     tensor.name + "'")
+                continue
+            initializer_bytes[tensor.name] = wire
+            graph.initializer.add().CopyFrom(tensor)
+    dropped = drop_unconsumed_inputs(model)
+    if len(layer_by_ordinal) != len(graph.node):
+        raise ValueError("canonical ownership covers %d of %d nodes" %
+                         (len(layer_by_ordinal), len(graph.node)))
+    if sorted(layer_by_ordinal) != list(range(len(graph.node))):
+        raise ValueError("canonical ownership is not a dense node cover")
+
+    # Cross-role frontier of the pipeline cut: every tensor one role produces
+    # and the other consumes, in deterministic order.
+    producers: dict[str, int] = {}
+    for index, node in enumerate(graph.node):
+        for output in node.output:
+            if output:
+                producers.setdefault(output, index)
+    crossing = set()
+    for index, node in enumerate(graph.node):
+        consumer_role = "role0" if layer_by_ordinal[index] < PIPELINE_CUT else "role1"
+        for name in node.input:
+            producer = producers.get(name)
+            if producer is None:
+                continue
+            producer_role = "role0" if layer_by_ordinal[producer] < PIPELINE_CUT else "role1"
+            if producer_role == consumer_role:
+                continue
+            if producer_role != "role0" or consumer_role != "role1":
+                raise ValueError("canonical tensor '" + name +
+                                 "' crosses the pipeline roles backwards")
+            crossing.add(name)
+
+    ordinals_by_layer = [[] for _ in range(LAYER_COUNT)]
+    for ordinal in sorted(layer_by_ordinal):
+        ordinals_by_layer[layer_by_ordinal[ordinal]].append(ordinal)
+    node_ids = node_ids_by_layer(ordinals_by_layer)
+    return {
+        "model": model,
+        "layer_by_ordinal": layer_by_ordinal,
+        "ordinals_by_layer": ordinals_by_layer,
+        "nodes": node_ids,
+        "boundary_outputs": sorted(crossing),
+        "dropped_input_declarations": dropped,
+        "pruned_role1_nodes": pruned_role1,
+        "role1_initializer_renames": role1_initializer_renames,
+        "private_tensor_renames": sorted(private_renames),
+        "node_count": len(graph.node),
+        "node_count_per_layer": [len(values) for values in ordinals_by_layer],
+    }
 
 
 def save_external(model, path: Path, data_name: str) -> None:
@@ -837,73 +1010,79 @@ def valid_region(suffix: str, shape: list, layer: int) -> dict:
             "ratio": 2 if layer < PIPELINE_CUT else 1}
 
 
-def build_facts(reference: dict, schedule: list, node_ids: list,
-                token_input: str, split_engram: bool) -> dict:
-    """Versioned ``deepseek_v41`` facts section of one layout."""
+#: Canonical slot order and inclusion rules: the role exports declare a window
+#: cursor per layer but only the first layer of each role interval consumes it,
+#: the compression owner layers own the compressed buffers, and the two Engram
+#: layers share one tail state in the canonical source graph.
+CANONICAL_SLOT_ORDER = ("window_kv", "window_cursor", "compress_kv", "index_k",
+                        "compress_len", "kv_state", "score_state",
+                        "engram_tail")
+
+
+def canonical_facts(reference: dict, schedule: list, nodes: list) -> dict:
+    """Versioned ``deepseek_v41`` facts of the one canonical source model.
+
+    Both layouts share this facts section: the semantic layers, node ownership,
+    state slots and generation contract are properties of the model, not of the
+    layout.  Only the physical state bindings differ per layout.
+    """
     artifacts = reference["artifacts"]
-    engram_tail_layer = ENGRAM_LAYERS
-    if split_engram:
-        # Pipeline layout keeps one role-local Engram tail per role, owned by
-        # the highest Engram layer of that role.
-        engram_tail_layer = ENGRAM_LAYERS
-    else:
-        # The whole-model export shares one physical Engram tail across both
-        # Engram layers; only the highest layer owns its successor.
-        engram_tail_layer = [ENGRAM_LAYERS[-1]]
+    template = {}
+    for artifact in ("role0", "role1"):
+        for slot in artifacts[artifact]["state_slots"]:
+            name = slot["name"].split(".", 1)[1]
+            if name.startswith("layer"):
+                template.setdefault((artifact, name), slot)
+            elif name == "engram_tail":
+                template.setdefault((artifact, "engram_tail"), slot)
     layers = []
     for entry in schedule:
         index = entry["index"]
         artifact = "role0" if index < PIPELINE_CUT else "role1"
-        artifact_name = "full" if not split_engram else artifact
-        prefix = "%s.layer%d." % (artifact_name, index)
-        slots = []
-        for slot in artifacts[artifact_name]["state_slots"]:
-            name = slot["name"]
+        prefix = "layer%d." % index
+        available = {}
+        for (source_artifact, name), slot in template.items():
+            if source_artifact != artifact:
+                continue
             if name.startswith(prefix):
-                suffix = name[len(prefix):]
-                keep_cursor = index in (0, PIPELINE_CUT) if split_engram else index == 0
-                if suffix == "window_cursor" and not keep_cursor:
-                    continue
-                slot_entry = {
-                    "name": "layer%d.%s" % (index, suffix),
-                    "dtype": slot["dtype"],
-                    "shape": slot["shape"],
-                    "validRegion": valid_region(suffix, slot["shape"], index),
-                }
-                # The historical canonical form omits the all-zero default;
-                # only a declared non-zero first-epoch value is exported.
-                init = slot.get("init")
-                if init is not None and init.get("kind", "zeros") != "zeros":
-                    slot_entry["init"] = dict(init)
-                slots.append(slot_entry)
-            elif name == artifact_name + ".engram_tail":
-                owner = 1 if artifact == "role0" else 4
-                if split_engram and index == owner:
-                    slot_entry = {
-                        "name": "layer%d.engram_tail" % index,
-                        "dtype": slot["dtype"],
-                        "shape": slot["shape"],
-                        "validRegion": {"kind": "prefix-tail",
-                                        "capacity": ENGRAM_TAIL_CAPACITY,
-                                        "ratio": 0},
-                    }
-                    init = slot.get("init")
-                    if init is not None and init.get("kind", "zeros") != "zeros":
-                        slot_entry["init"] = dict(init)
-                    slots.append(slot_entry)
-                elif not split_engram and index == ENGRAM_LAYERS[-1]:
-                    slot_entry = {
-                        "name": "layer%d.engram_tail" % index,
-                        "dtype": slot["dtype"],
-                        "shape": slot["shape"],
-                        "validRegion": {"kind": "prefix-tail",
-                                        "capacity": ENGRAM_TAIL_CAPACITY,
-                                        "ratio": 0},
-                    }
-                    init = slot.get("init")
-                    if init is not None and init.get("kind", "zeros") != "zeros":
-                        slot_entry["init"] = dict(init)
-                    slots.append(slot_entry)
+                available[name[len(prefix):]] = slot
+            elif name == "engram_tail" and index == ENGRAM_LAYERS[0]:
+                available["engram_tail"] = slot
+        slots = []
+        ratio = 2 if index < PIPELINE_CUT else 1
+        keep_cursor = index in (0, PIPELINE_CUT)
+        for suffix in CANONICAL_SLOT_ORDER:
+            if suffix == "window_kv":
+                include = True
+            elif suffix == "window_cursor":
+                include = keep_cursor
+            elif suffix in ("compress_kv", "index_k", "compress_len"):
+                # Only the FULL owner of a compression group owns the
+                # compressed buffers and its length; the role export declares
+                # no per-layer copy on the Reuse/Reindex layers.
+                include = entry["compression"] != "none" and entry["kvProducer"] == index
+            elif suffix in ("kv_state", "score_state"):
+                include = (entry["compression"] != "none" and ratio > 1 and
+                           entry["kvProducer"] == index)
+            else:
+                include = (entry["engram"] and
+                           index == ENGRAM_LAYERS[0])
+            if not include:
+                continue
+            slot = available.get(suffix)
+            if slot is None:
+                raise ValueError("role export has no state template for layer%d.%s" %
+                                 (index, suffix))
+            slot_entry = {
+                "name": "layer%d.%s" % (index, suffix),
+                "dtype": slot["dtype"],
+                "shape": slot["shape"],
+                "validRegion": valid_region(suffix, slot["shape"], index),
+            }
+            init = slot.get("init")
+            if init is not None and init.get("kind", "zeros") != "zeros":
+                slot_entry["init"] = dict(init)
+            slots.append(slot_entry)
         if not slots:
             raise ValueError("layer %d has no state slot" % index)
         layers.append({
@@ -911,7 +1090,7 @@ def build_facts(reference: dict, schedule: list, node_ids: list,
             "attention": entry["attention"],
             "compression": entry["compression"],
             "engram": entry["engram"],
-            "nodes": node_ids[index],
+            "nodes": nodes[index],
             "kvProducer": entry["kvProducer"],
             "indexKProducer": entry["indexKProducer"],
             "candidateMaskProducer": entry["candidateMaskProducer"],
@@ -929,7 +1108,7 @@ def build_facts(reference: dict, schedule: list, node_ids: list,
         "hiddenSize": HIDDEN_SIZE,
         "engram": {"layers": list(ENGRAM_LAYERS), "layout": ENGRAM_LAYOUT},
         "generation": {
-            "tokenInputName": token_input,
+            "tokenInputName": TOKEN_INPUT,
             "vocabularySize": VOCABULARY_SIZE,
             "eosTokenIds": list(EOS_TOKEN_IDS),
             "positionInputPolicy": "",
@@ -940,6 +1119,22 @@ def build_facts(reference: dict, schedule: list, node_ids: list,
         "layers": layers,
         "legalWholeLayerCuts": list(LEGAL_WHOLE_LAYER_CUTS),
     }
+
+
+def canonical_state_slots(facts: dict):
+    """(layer, semantic slot) pairs in model order."""
+    for layer in facts["layers"]:
+        for slot in layer["stateSlots"]:
+            yield layer["index"], slot
+
+
+def physical_state_name(semantic: str) -> tuple[str, str]:
+    if semantic.endswith(".engram_tail"):
+        return SHARED_ENGRAM_TAIL, SHARED_ENGRAM_TAIL_NEXT
+    layer = int(semantic[len("layer"):semantic.index(".")])
+    owner = "role0" if layer < PIPELINE_CUT else "role1"
+    name = owner + "." + semantic
+    return name, name + ".next"
 
 
 def node_mapping(ordinals_by_layer: list) -> dict:
@@ -961,62 +1156,25 @@ def node_ids_by_layer(ordinals_by_layer: list) -> list:
     return nodes
 
 
-def state_table(reference: dict, schedule: list, layout: str):
-    """semantic facts slot -> physical input/output tensors and role order."""
-    artifacts = reference["artifacts"]
-    state_inputs, state_outputs = {}, {}
-    ordered = []  # (role, semantic, physical_input, physical_output, dtype, shape)
+def state_table(layout: str, facts: dict):
+    """semantic facts slot -> physical input/output tensors of one layout."""
     if layout == "full":
-        role = FULL_ROLE
-        state_inputs[role], state_outputs[role] = {}, {}
-        artifact = artifacts["full"]
-        by_name = {slot["name"]: slot for slot in artifact["state_slots"]}
-        for entry in schedule:
-            index = entry["index"]
-            prefix = "full.layer%d." % index
-            for slot in artifact["state_slots"]:
-                name = slot["name"]
-                if name.startswith(prefix):
-                    suffix = name[len(prefix):]
-                    if suffix == "window_cursor" and index != 0:
-                        continue
-                    semantic = "layer%d.%s" % (index, suffix)
-                    state_inputs[role][semantic] = [name]
-                    state_outputs[role][semantic] = [slot["successor"]]
-                    ordered.append((role, semantic, name, slot["successor"],
-                                    slot["dtype"], slot["shape"]))
-                elif name == "full.engram_tail" and index == ENGRAM_LAYERS[-1]:
-                    semantic = "layer%d.engram_tail" % index
-                    state_inputs[role][semantic] = [name]
-                    state_outputs[role][semantic] = [slot["successor"]]
-                    ordered.append((role, semantic, name, slot["successor"],
-                                    slot["dtype"], slot["shape"]))
+        role_of_layer = lambda layer: FULL_ROLE
+        roles = [FULL_ROLE]
     else:
-        for role_name, begin, end, artifact_name in (
-                (ROLE0, 0, 4, "role0"), (ROLE1, 4, 8, "role1")):
-            state_inputs[role_name], state_outputs[role_name] = {}, {}
-            artifact = artifacts[artifact_name]
-            for index in range(begin, end):
-                entry = schedule[index]
-                prefix = "%s.layer%d." % (artifact_name, index)
-                for slot in artifact["state_slots"]:
-                    name = slot["name"]
-                    if name.startswith(prefix):
-                        suffix = name[len(prefix):]
-                        if suffix == "window_cursor" and index not in (0, 4):
-                            continue
-                        semantic = "layer%d.%s" % (index, suffix)
-                    elif name == artifact_name + ".engram_tail":
-                        owner = 1 if artifact_name == "role0" else 4
-                        if index != owner:
-                            continue
-                        semantic = "layer%d.engram_tail" % index
-                    else:
-                        continue
-                    state_inputs[role_name][semantic] = [name]
-                    state_outputs[role_name][semantic] = [slot["successor"]]
-                    ordered.append((role_name, semantic, name, slot["successor"],
-                                    slot["dtype"], slot["shape"]))
+        cut = PIPELINE_CUT
+        role_of_layer = lambda layer: ROLE0 if layer < cut else ROLE1
+        roles = [ROLE0, ROLE1]
+    state_inputs = {role: {} for role in roles}
+    state_outputs = {role: {} for role in roles}
+    ordered = []
+    for layer, slot in canonical_state_slots(facts):
+        role = role_of_layer(layer)
+        physical_input, physical_output = physical_state_name(slot["name"])
+        state_inputs[role][slot["name"]] = [physical_input]
+        state_outputs[role][slot["name"]] = [physical_output]
+        ordered.append((role, slot["name"], physical_input, physical_output,
+                        slot["dtype"], slot["shape"]))
     return state_inputs, state_outputs, ordered
 
 
@@ -1046,11 +1204,10 @@ def generation_options(facts: dict, ordered_states: list) -> dict:
     }
 
 
-def model_descriptor(layout: str, identity: dict) -> dict:
+def model_descriptor(layout: str, source_identity: dict) -> dict:
     adapter = dict(ADAPTER)
     for field, domain in ADAPTER_SCHEMA_DOMAINS.items():
         adapter[field] = digest_text(domain)
-    source_identity = identity
     content = canonical_digest({
         "layout": layout,
         "source_digest": source_identity["source_digest"],
@@ -1069,7 +1226,7 @@ def model_descriptor(layout: str, identity: dict) -> dict:
         "model_name": MODEL_NAME,
         "content_digest": content,
         "semantics_digest": semantics,
-        "graph_digest": identity["graph_digest"],
+        "graph_digest": source_identity["graph_digest"],
         "model_format": "onnx",
         "precision": "fp32",
         "adapter": adapter,
@@ -1077,9 +1234,39 @@ def model_descriptor(layout: str, identity: dict) -> dict:
     }
 
 
+def role_receipt(layout: str, role: str, layer_begin: int, layer_end: int,
+                 source_identity: dict, model_manifest_digest: str,
+                 state_inputs: dict, state_outputs: dict,
+                 boundary_outputs: list, ordinals: list) -> str:
+    """Prepared receipt of one role of one layout over the shared source.
+
+    The receipt binds the layout's role to the one canonical graph/initializer
+    identity and the exact node, state and boundary selection it prepares; the
+    FULL and pipeline layouts therefore seal distinct receipts over the same
+    original model.
+    """
+    return canonical_digest({
+        "schema": "spec272/deepseek-v41-toy.layout-role-receipt/1",
+        "layout": layout,
+        "role": role,
+        "layers": [layer_begin, layer_end],
+        "source_digest": source_identity["source_digest"],
+        "graph_digest": source_identity["graph_digest"],
+        "initializer_digest": source_identity["initializer_digest"],
+        "model_manifest_digest": model_manifest_digest,
+        "node_ordinals": sorted(ordinals),
+        "state_inputs": sorted([name, physical[0]]
+                               for name, physical in state_inputs.items()),
+        "state_outputs": sorted([name, physical[0]]
+                                for name, physical in state_outputs.items()),
+        "boundary_outputs": list(boundary_outputs),
+    })
+
+
 def build_catalog(layout: str, descriptor: dict, source_row: dict,
-                  facts: dict, mapping: dict, state_inputs: dict,
-                  state_outputs: dict, model_manifest_digest: str) -> dict:
+                  source_identity: dict, facts: dict, mapping: dict,
+                  state_inputs: dict, state_outputs: dict,
+                  boundary_outputs: list, model_manifest_digest: str) -> dict:
     full = layout == "full"
     roles = [FULL_ROLE] if full else [ROLE0, ROLE1]
     splitter = {
@@ -1087,21 +1274,21 @@ def build_catalog(layout: str, descriptor: dict, source_row: dict,
         "roles": roles,
         "input_ingress_role": roles[0],
         "result_egress_role": roles[-1],
-        "boundary_outputs": [] if full else
-            ["role1.epoch_input.h", "role1.epoch_input.pre_mix"],
+        "boundary_outputs": list(boundary_outputs),
         "facts_digest": canonical_digest(facts),
-        "artifact_digests_by_role": {role: [artifact_digest] for role, artifact_digest
-                                     in source_row["artifact_digests"].items()},
+        "artifact_digests_by_role": {
+            role: [source_row["role_receipts"][role]] for role in roles},
         "fragment_digests_by_role": {
             role: canonical_digest({
                 "layout": layout,
                 "role": role,
                 "graph_digest": descriptor["graph_digest"],
+                "initializer_digest": source_identity["initializer_digest"],
                 "state_inputs": sorted(state_inputs[role].items()),
                 "state_outputs": sorted(state_outputs[role].items()),
-                "layers": [0, 8] if full else
+                "layers": [0, LAYER_COUNT] if full else
                           ([0, PIPELINE_CUT] if role == ROLE0
-                           else [PIPELINE_CUT, 8]),
+                           else [PIPELINE_CUT, LAYER_COUNT]),
             }) for role in roles},
         "resources_by_role": {role: dict(RESOURCE_PROFILE) for role in roles},
     }
@@ -1111,21 +1298,16 @@ def build_catalog(layout: str, descriptor: dict, source_row: dict,
         "schema": "ndnsf-di-native-request-catalog-v1",
         "model": descriptor,
         "source": {
-            "data_name": "/ndnsf/spec272/deepseek-v41-toy/source/" + layout,
+            "data_name": "/ndnsf/spec272/deepseek-v41-toy/source",
             "file": source_row["file"],
             "bytes": source_row["bytes"],
             "digest": source_row["digest"],
             "canonical_graph_digest": descriptor["graph_digest"],
             "model_manifest_digest": model_manifest_digest,
-            # A catalog source without a pinned initializer object is an
-            # inline-initializer graph.  The native reader computes the
-            # canonical initializer content identity from the graph bytes; it
-            # never needs a second object, and keeping one declared would make
-            # the runtime require the object the inline graph does not use.
-            **({"initializer_file": source_row["initializer_file"],
-                "initializer_bytes": source_row["initializer_bytes"],
-                "initializer_digest": source_row["initializer_digest"]}
-               if "initializer_file" in source_row else {}),
+            # The catalog source keeps its initializers inline (see the module
+            # docstring): the native reader derives the canonical initializer
+            # content identity from the graph bytes, so a second pinned
+            # initializer object is never needed or accepted.
         },
         "recipe": {
             "artifact_profile_digest": canonical_digest({
@@ -1151,7 +1333,7 @@ def build_catalog(layout: str, descriptor: dict, source_row: dict,
             "max_nodes": RECIPE_MAX_NODES,
         },
         "publication": {
-            "artifact_root": "/ndnsf/spec272/deepseek-v41-toy/artifacts/" + layout,
+            "artifact_root": "/ndnsf/spec272/deepseek-v41-toy/artifacts",
             "package_manifest_digest": model_manifest_digest,
             "material_bundle_policy": "prepared-role-v1",
             "max_publication_bytes": PUBLICATION_MAX_BYTES,
@@ -1167,26 +1349,10 @@ def build_catalog(layout: str, descriptor: dict, source_row: dict,
     return catalog
 
 
-def model_manifest(layout: str, source_row: dict) -> dict:
+def asset_recipe(source_row: dict, tokenizer_row: dict) -> dict:
     return {
-        "schema": "ndnsf.spec272.deepseek_v41_toy.model_manifest/1",
-        "layout": layout,
-        "toy_version": TOY_VERSION,
-        "seed": SEED,
-        "model_name": MODEL_NAME,
-        "source_revision": REVISION,
-        "files": {
-            source_row["file"]: source_row["digest"][len("sha256:"):],
-            source_row["initializer_file"]:
-                source_row["initializer_digest"][len("sha256:"):],
-        },
-    }
-
-
-def asset_recipe(layout: str, source_row: dict, tokenizer_row: dict) -> dict:
-    return {
-        "assetId": MODEL_NAME + "-" + layout,
-        "recipeVersion": 1,
+        "assetId": MODEL_NAME,
+        "recipeVersion": 2,
         "repository": "spec272/local-toy",
         "revision": REVISION,
         "license": {
@@ -1207,11 +1373,13 @@ def asset_recipe(layout: str, source_row: dict, tokenizer_row: dict) -> dict:
              "sha256": file_sha256(HERE / "export_catalog.py")},
             {"tool": "export_catalog.py", "step": "inline-catalog-source",
              "normalized_initializer_asset": source_row["initializer_file"],
-             "note": "the catalog source keeps every initializer inline so the "
-                     "provider's assembled role model is self-contained; a "
-                     "normalized initializer artifact is committed separately "
-                     "for the asset package identity and is not pinned by the "
-                     "catalog source"},
+             "note": "one canonical source graph and one initializer set serve "
+                     "both the FULL and pipeline layouts; the catalog source "
+                     "keeps every initializer inline so the provider's "
+                     "assembled role model is self-contained; the normalized "
+                     "initializer artifact is committed for the sealed asset "
+                     "package identity and is not pinned by the catalog "
+                     "source"},
         ],
         "modelContract": {
             "layers": LAYER_COUNT,
@@ -1262,13 +1430,12 @@ def local_profile(layout: str, recipe_row: dict, catalog_row: dict,
     full = layout == "full"
     if full:
         providers = [{"roles": [FULL_ROLE], "node": "local", "gpu_devices": []}]
-        nodes = [{"id": "local", "host": "local", "cpus": 8, "gpu_devices": []}]
     else:
         providers = [
             {"roles": [ROLE0], "node": "local", "gpu_devices": []},
             {"roles": [ROLE1], "node": "local", "gpu_devices": []},
         ]
-        nodes = [{"id": "local", "host": "local", "cpus": 8, "gpu_devices": []}]
+    nodes = [{"id": "local", "host": "local", "cpus": 8, "gpu_devices": []}]
     profile = {
         "schema": "ndnsf-experiment-local-profile-v1",
         "id": "deepseek-v41-toy-local-" + layout,
@@ -1313,9 +1480,6 @@ def local_profile(layout: str, recipe_row: dict, catalog_row: dict,
         },
     }
     if full:
-        # The local FULL deployment feeds the Spec272 tensor-level oracle, so
-        # its Provider profile declares the bounded capture it needs instead of
-        # requiring a post-prepare injection into deployment.json.
         profile["providerCapture"] = {
             "provider-0": {
                 "capture-complete-kv-state": True,
@@ -1324,9 +1488,6 @@ def local_profile(layout: str, recipe_row: dict, catalog_row: dict,
             },
         }
     else:
-        # The pipeline deployment's oracle compares each Provider's own stage
-        # artifact, so both Providers declare their bounded complete-state and
-        # named-output capture; no whole-model Provider exists to own it.
         profile["providerCapture"] = {
             "provider-" + str(index): {
                 "capture-complete-kv-state": True,
@@ -1335,12 +1496,6 @@ def local_profile(layout: str, recipe_row: dict, catalog_row: dict,
             }
             for index, role in enumerate(roles)
         }
-    if not full:
-        del profile["providers"][0]["node"]
-        # Host platform shares one node; both Providers stay on it and the Ops
-        # device mutual-exclusion rule still owns admission.
-        profile["providers"][0]["node"] = "local"
-        profile["providers"][1]["node"] = "local"
     return profile
 
 
@@ -1393,119 +1548,60 @@ def minindn_local_profile(profile: dict, generated: Path, topology_row: dict,
 # Main export
 # ---------------------------------------------------------------------------
 
+#: Files this exporter owns.  They are rewritten (or removed) on every run so a
+#: stale layout input cannot survive a changed export.
+EXPORTED_FILES = (
+    "catalog-full.json", "catalog-pp.json",
+    "local-profile-full.json", "local-profile-pp.json",
+    "asset-recipe.json", "asset-manifest.json",
+    "generation-options.json", "tokenizer.json", "catalog-files.json",
+    CANONICAL_SOURCE_FILE, CANONICAL_EXTERNAL_FILE, CANONICAL_DATA_FILE,
+)
 
-def export_layout(layout: str, generated: Path, reference: dict,
-                  schedule: list, tokenizer_row: dict) -> dict:
-    full = layout == "full"
-    inline_name = ("deepseek_v41_toy_full_t03.onnx" if full else
-                   "deepseek_v41_toy_pp_t03.onnx")
-    data_name = ("deepseek_v41_toy_full_t03_ext.data" if full else
-                 "deepseek_v41_toy_pp_t03_ext.data")
-    inline_path = generated / inline_name
-    stem = inline_name[:-len(".onnx")]
-    external_path = generated / (stem + "_ext.onnx")
 
-    if full:
-        model = onnx.load(str(generated / reference["artifacts"]["full"]["file"]))
-        rename_tensor(model, "full.input_ids", TOKEN_INPUT)
-        # The production egress contract names the sampled logits tensor
-        # `logits`; the T01 fixture prefixes every tensor with its artifact so
-        # the reference can compare artifacts side by side.
-        rename_tensor(model, "full.logits", "logits")
-        dropped = drop_unconsumed_inputs(model)
-        write_bytes(inline_path, model.SerializeToString())
-        ordinals = role_ownership(model, 0, 8, ENGRAM_LAYERS[-1])
-        roles = [FULL_ROLE]
-    else:
-        role0 = onnx.load(str(generated / reference["artifacts"]["role0"]["file"]))
-        role1 = onnx.load(str(generated / reference["artifacts"]["role1"]["file"]))
-        merged, (ownership0, offset, ownership1) = merge_role_artifacts(role0, role1)
-        rename_tensor(merged, "role1.logits", "logits")
-        dropped = drop_unconsumed_inputs(merged)
-        write_bytes(inline_path, merged.SerializeToString())
-        ordinals = [[] for _ in range(LAYER_COUNT)]
-        for layer in range(4):
-            ordinals[layer].extend(ownership0[layer])
-        for layer in range(4):
-            ordinals[layer + 4].extend(offset + value for value in ownership1[layer])
-        for layer, values in enumerate(ordinals):
-            ordinals[layer] = sorted(values)
-        roles = [ROLE0, ROLE1]
-    node_ids = node_ids_by_layer(ordinals)
-    mapping = node_mapping(ordinals)
-    total_nodes = sum(len(values) for values in ordinals)
-    source_model = model if full else merged
-    if total_nodes != len(source_model.graph.node):
-        raise ValueError("explicit ownership does not cover every source node")
+def export(generated: Path, reference: dict, topology: Path | None = None) -> dict:
+    schedule = layer_schedule(reference)
+    for name in EXPORTED_FILES + (
+            "asset-recipe-full.json", "asset-recipe-pp.json",
+            "asset-manifest-pp.json", "model-manifest-full.json",
+            "model-manifest-pp.json", "generation-options-full.json",
+            "generation-options-pp.json", "deepseek_v41_toy_full_t03.onnx",
+            "deepseek_v41_toy_full_t03_ext.onnx",
+            "deepseek_v41_toy_full_t03_ext.data",
+            "deepseek_v41_toy_pp_t03.onnx", "deepseek_v41_toy_pp_t03_ext.onnx",
+            "deepseek_v41_toy_pp_t03_ext.data", "local-profile-pp-minindn.json"):
+        path = generated / name
+        if path.is_file() or path.is_symlink():
+            path.unlink()
 
-    # The catalog source keeps every initializer inline.  The native ONNX reader
-    # computes the canonical initializer content identity from those bytes, and
-    # the provider's assembled role then stays a self-contained inline model
-    # that ONNX Runtime can load.  (A source whose shape-critical constants are
-    # external makes ORT's shape inference fail with "Cannot parse data from
-    # external tensors".)  The asset package keeps one normalized initializer
-    # object as a separate committed artifact for asset identity only; the
-    # catalog does not pin it, so no actor is told to load it.
+    canonical = build_canonical_source(generated, reference)
+    inline_path = generated / CANONICAL_SOURCE_FILE
+    external_path = generated / CANONICAL_EXTERNAL_FILE
+    write_bytes(inline_path, canonical["model"].SerializeToString())
     inline_identity = canonical_onnx_identity(inline_path)
-    save_external(source_model, external_path, data_name)
+    save_external(canonical["model"], external_path, CANONICAL_DATA_FILE)
     external_identity = canonical_onnx_identity(external_path)
-    if external_identity["graph_digest"] != inline_identity["graph_digest"] or \
-            external_identity["initializer_digest"] != inline_identity["initializer_digest"]:
+    if (external_identity["graph_digest"] != inline_identity["graph_digest"] or
+            external_identity["initializer_digest"] !=
+            inline_identity["initializer_digest"]):
         raise ValueError("external-data asset changed the canonical ONNX identity")
-    data_path = generated / data_name
+    data_path = generated / CANONICAL_DATA_FILE
     if not data_path.is_file():
         raise ValueError("normalized initializer asset was not written")
-
     source_file_sha = file_sha256(inline_path)
     source_data_sha = file_sha256(data_path)
-    token_input = TOKEN_INPUT
-    facts_section = build_facts(reference, schedule, node_ids, token_input,
-                                split_engram=not full)
-    state_inputs, state_outputs, ordered_states = state_table(
-        reference, schedule, layout)
-    descriptor = model_descriptor(layout, {
+    source_identity = {
         "source_digest": "sha256:" + source_file_sha,
         "graph_digest": inline_identity["graph_digest"],
         "initializer_digest": inline_identity["initializer_digest"],
-    })
-    model_manifest_value = model_manifest(layout, {
-        "file": inline_path.name,
-        "digest": "sha256:" + source_file_sha,
-        "initializer_file": data_path.name,
-        "initializer_digest": "sha256:" + source_data_sha,
-    })
-    model_manifest_path = generated / ("model-manifest-" + layout + ".json")
-    write_json(model_manifest_path, model_manifest_value)
-    model_manifest_digest = file_digest(model_manifest_path)
+    }
+    facts = canonical_facts(reference, schedule, canonical["nodes"])
+    mapping = node_mapping(canonical["ordinals_by_layer"])
 
-    # The declared per-role artifact identity commits to the exported bytes the
-    # role is assembled from: the derived whole-region graph for FULL, and the
-    # two exported role artifacts for the pipeline layout.
-    if full:
-        artifact_digests = {FULL_ROLE: file_digest(inline_path)}
-    else:
-        artifact_digests = {
-            ROLE0: file_digest(generated / reference["artifacts"]["role0"]["file"]),
-            ROLE1: file_digest(generated / reference["artifacts"]["role1"]["file"]),
-        }
-    catalog = build_catalog(
-        layout, descriptor, {
-            "file": inline_path.name,
-            "bytes": inline_path.stat().st_size,
-            "digest": "sha256:" + source_file_sha,
-            "artifact_digests": artifact_digests,
-        }, facts_section, mapping, state_inputs, state_outputs,
-        model_manifest_digest)
-    catalog_path = generated / ("catalog-" + layout + ".json")
-    write_json(catalog_path, catalog)
-    catalog_row = file_row(catalog_path, generated)
-
-    options = generation_options(facts_section, ordered_states)
-    options_path = generated / ("generation-options-" + layout + ".json")
-    write_json(options_path, options)
-    options_row = file_row(options_path, generated)
-
-    recipe = asset_recipe(layout, {
+    tokenizer_path = generated / "tokenizer.json"
+    write_json(tokenizer_path, TOKENIZER_OBJECT)
+    tokenizer_row = file_row(tokenizer_path, generated)
+    recipe = asset_recipe({
         "file": inline_path.name,
         "bytes": inline_path.stat().st_size,
         "digest": "sha256:" + source_file_sha,
@@ -1513,44 +1609,137 @@ def export_layout(layout: str, generated: Path, reference: dict,
         "initializer_bytes": data_path.stat().st_size,
         "initializer_digest": "sha256:" + source_data_sha,
     }, tokenizer_row)
-    recipe_path = generated / ("asset-recipe-" + layout + ".json")
+    recipe_path = generated / "asset-recipe.json"
     write_json(recipe_path, recipe)
     recipe_row = file_row(recipe_path, generated)
     manifest = sealed_manifest(recipe)
-    manifest_path = generated / ("asset-manifest.json" if full else
-                                 "asset-manifest-pp.json")
+    manifest_path = generated / "asset-manifest.json"
     write_json(manifest_path, manifest)
+    manifest_digest = file_digest(manifest_path)
+    source_identity["model_manifest_digest"] = manifest_digest
+    model_manifest_digest = manifest_digest
 
-    profile = local_profile(layout, recipe_row, catalog_row, options_row, roles)
-    profile["canonicalGraphIdentity"] = inline_identity["graph_digest"]
-    profile_path = generated / ("local-profile-" + layout + ".json")
-    write_json(profile_path, profile)
-
-    return {
-        "layout": layout,
-        "source_file": inline_path.name,
-        "source_inline_file": inline_path.name,
-        "initializer_file": data_path.name,
-        "source_digest": "sha256:" + source_file_sha,
-        "initializer_digest": "sha256:" + source_data_sha,
-        "canonical_graph_digest": inline_identity["graph_digest"],
-        "canonical_initializer_digest": inline_identity["initializer_digest"],
-        "inline_graph_digest": inline_identity["graph_digest"],
-        "inline_initializer_digest": inline_identity["initializer_digest"],
-        "node_count": total_nodes,
-        "node_count_per_layer": [len(values) for values in ordinals],
-        "dropped_input_declarations": dropped,
-        "catalog": str(catalog_path.relative_to(HERE)),
-        "catalog_digest": "sha256:" + file_sha256(catalog_path),
-        "asset_manifest": str(manifest_path.relative_to(HERE)),
-        "asset_manifest_digest": file_digest(manifest_path),
-        "local_profile": str(profile_path.relative_to(HERE)),
-        "roles": roles,
-        "state_slots_per_role": {role: len(state_inputs[role]) for role in roles},
-        "facts_digest": catalog["splitter"]["facts_digest"],
-        "model_name": MODEL_NAME,
-        "revision": REVISION,
+    exports = {}
+    endpoints = {"full": ([FULL_ROLE], [0, LAYER_COUNT]),
+                 "pp": ([ROLE0, ROLE1], [0, PIPELINE_CUT, LAYER_COUNT])}
+    options = None
+    for layout in ("full", "pp"):
+        roles, cuts = endpoints[layout]
+        state_inputs, state_outputs, ordered_states = state_table(layout, facts)
+        role_receipts = {}
+        for index, role in enumerate(roles):
+            begin, end = cuts[index], cuts[index + 1]
+            if layout == "full":
+                ordinals = list(range(canonical["node_count"]))
+                boundary = []
+            else:
+                ordinals = [ordinal for ordinal in range(canonical["node_count"])
+                            if begin <= canonical["layer_by_ordinal"][ordinal] < end]
+                boundary = list(canonical["boundary_outputs"])
+            role_receipts[role] = role_receipt(
+                layout, role, begin, end, source_identity, model_manifest_digest,
+                state_inputs[role], state_outputs[role], boundary, ordinals)
+        descriptor = model_descriptor(layout, source_identity)
+        catalog = build_catalog(layout, descriptor, {
+            "file": inline_path.name,
+            "bytes": inline_path.stat().st_size,
+            "digest": "sha256:" + source_file_sha,
+            "role_receipts": role_receipts,
+        }, source_identity, facts, mapping, state_inputs, state_outputs,
+            canonical["boundary_outputs"] if layout == "pp" else [],
+            model_manifest_digest)
+        catalog_path = generated / ("catalog-" + layout + ".json")
+        write_json(catalog_path, catalog)
+        catalog_row = file_row(catalog_path, generated)
+        if options is None:
+            options = generation_options(facts, ordered_states)
+            write_json(generated / "generation-options.json", options)
+            options_row = file_row(generated / "generation-options.json",
+                                   generated)
+        profile = local_profile(layout, recipe_row, catalog_row, options_row,
+                                roles)
+        profile["canonicalGraphIdentity"] = inline_identity["graph_digest"]
+        profile_path = generated / ("local-profile-" + layout + ".json")
+        write_json(profile_path, profile)
+        exports[layout] = {
+            "layout": layout,
+            "roles": roles,
+            "node_count": canonical["node_count"],
+            "node_count_per_layer": canonical["node_count_per_layer"],
+            "facts_digest": canonical_digest(facts),
+            "catalog": catalog_path.name,
+            "catalog_digest": "sha256:" + file_sha256(catalog_path),
+            "local_profile": profile_path.name,
+            "state_slots_per_role": {role: len(state_inputs[role])
+                                     for role in roles},
+            "boundary_outputs": list(catalog["splitter"]["boundary_outputs"]),
+            "artifact_digests_by_role": {
+                role: catalog["splitter"]["artifact_digests_by_role"][role]
+                for role in roles},
+            "fragment_digests_by_role": catalog["splitter"]["fragment_digests_by_role"],
+            "layout_receipt": canonical_digest({
+                "layout": layout,
+                "facts_digest": canonical_digest(facts),
+                "roles": roles,
+                "layer_cut": catalog["splitter"].get("layer_cut"),
+                "boundary_outputs": catalog["splitter"]["boundary_outputs"],
+                "state_inputs": state_inputs,
+                "state_outputs": state_outputs,
+                "model_manifest_digest": model_manifest_digest,
+            }),
+            "state_input_order": [item[2] for item in ordered_states],
+        }
+    index = {
+        "schema": "ndnsf.spec272.deepseek_v41_toy.catalog_export/1",
+        "generated_by": "tests/fixtures/spec272/export_catalog.py",
+        "toy_version": TOY_VERSION,
+        "seed": SEED,
+        "source": {
+            "file": inline_path.name,
+            "bytes": inline_path.stat().st_size,
+            "digest": "sha256:" + source_file_sha,
+            "canonical_graph_digest": inline_identity["graph_digest"],
+            "canonical_initializer_digest": inline_identity["initializer_digest"],
+            "initializer_file": data_path.name,
+            "initializer_bytes": data_path.stat().st_size,
+            "initializer_digest": "sha256:" + source_data_sha,
+            "node_count": canonical["node_count"],
+            "node_count_per_layer": canonical["node_count_per_layer"],
+            "boundary_outputs": list(canonical["boundary_outputs"]),
+            "dropped_input_declarations": canonical["dropped_input_declarations"],
+            "pruned_role1_nodes": canonical["pruned_role1_nodes"],
+        },
+        "asset": {
+            "recipe": recipe_path.name,
+            "recipe_digest": recipe_row["sha256"],
+            "manifest": manifest_path.name,
+            "manifest_digest": manifest_digest,
+            "generation_options": "generation-options.json",
+            "generation_options_digest": options_row["sha256"],
+        },
+        "layouts": exports,
     }
+    if topology is not None:
+        source = Path(topology).absolute()
+        if source.is_symlink() or not source.is_file():
+            raise ValueError("MiniNDN topology must be a regular file")
+        source = source.resolve(strict=True)
+        committed = generated / ("minindn-topology-" + source.name)
+        committed.write_bytes(source.read_bytes())
+        variant = minindn_local_profile(
+            read_json(generated / "local-profile-pp.json"), generated,
+            file_row(committed, generated), source)
+        variant_path = generated / "local-profile-pp-minindn.json"
+        write_json(variant_path, variant)
+        index["minindn"] = {
+            "layout": "pp",
+            "topology_source": str(source),
+            "topology": file_row(committed, generated),
+            "profile": variant_path.name,
+            "profile_sha256": file_sha256(variant_path),
+        }
+    write_json(generated / "catalog-files.json", index)
+    return index
 
 
 def main(argv=None) -> int:
@@ -1571,44 +1760,11 @@ def main(argv=None) -> int:
     if reference.get("schema") != "ndnsf.spec272.deepseek_v41_toy.facts/1":
         print("EXPORT_FAILED: unexpected facts schema", file=sys.stderr)
         return 2
-    schedule = layer_schedule(reference)
-
-    tokenizer_path = generated / "tokenizer.json"
-    write_json(tokenizer_path, TOKENIZER_OBJECT)
-    tokenizer_row = file_row(tokenizer_path, generated)
-    # The T01 README's tokenizer role is named `tokenizer`; the host only
-    # requires recipe.files.tokenizer.
-    exports = [export_layout(layout, generated, reference, schedule, tokenizer_row)
-               for layout in ("full", "pp")]
-    index = {
-        "schema": "ndnsf.spec272.deepseek_v41_toy.catalog_export/1",
-        "generated_by": "tests/fixtures/spec272/export_catalog.py",
-        "toy_version": TOY_VERSION,
-        "seed": SEED,
-        "layouts": {item["layout"]: item for item in exports},
-    }
-    if args.minindn_topology is not None:
-        source = Path(args.minindn_topology).absolute()
-        if source.is_symlink() or not source.is_file():
-            print("EXPORT_FAILED: MiniNDN topology must be a regular file",
-                  file=sys.stderr)
-            return 2
-        source = source.resolve(strict=True)
-        committed = generated / ("minindn-topology-" + source.name)
-        committed.write_bytes(source.read_bytes())
-        variant = minindn_local_profile(
-            read_json(generated / "local-profile-pp.json"), generated,
-            file_row(committed, generated), source)
-        variant_path = generated / "local-profile-pp-minindn.json"
-        write_json(variant_path, variant)
-        index["minindn"] = {
-            "layout": "pp",
-            "topology_source": str(source),
-            "topology": file_row(committed, generated),
-            "profile": str(variant_path.relative_to(HERE)),
-            "profile_sha256": file_sha256(variant_path),
-        }
-    write_json(generated / "catalog-files.json", index)
+    try:
+        index = export(generated, reference, args.minindn_topology)
+    except ValueError as error:
+        print("EXPORT_FAILED: " + str(error), file=sys.stderr)
+        return 2
     print(json.dumps(index, indent=2, sort_keys=True))
     if args.check:
         import subprocess
