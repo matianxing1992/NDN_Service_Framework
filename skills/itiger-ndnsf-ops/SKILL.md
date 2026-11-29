@@ -82,3 +82,8 @@ The support scripts in this package provide bounded discovery and artifact check
   ssh (`pam_slurm_adopt`) and new jobs, so recovery needs the admins
   (`hpc-admins@memphis.edu` or <https://umhelpdesk.memphis.edu>). Disable
   `--capture-fixture-trace` in diagnostics unless the trace is the measurement.
+  The runtime container binds only the release/model/artifact/identity/evidence
+  mounts plus its `/tmp/ndnsf-di-<job>` scratch tree. Outputs and actor logs must
+  live inside that bound scratch (or evidence) tree and be copied to
+  `/project/...` before the owner exits; a path outside the bind set silently
+  lands in the container's private `/tmp` and disappears with the container.

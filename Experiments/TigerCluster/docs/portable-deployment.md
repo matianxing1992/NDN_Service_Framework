@@ -141,7 +141,14 @@ df -B1 --output=size,avail /tmp /var/tmp
 3. 诊断脚本不要默认开启 `--capture-fixture-trace`；它会按轨迹产生数十 GB 输出。
 4. 提交前按已有任务记录核对节点介质；itiger01 的 `/var/tmp` 是 tmpfs 这一事实早已记录，
    新脚本仍按旧模板写入即属于可避免的运维错误。
-5. 节点因 `SlurmdSpoolDir is full` 被 root 自动 `MIXED+DRAIN` 后，`pam_slurm_adopt`
+5. **容器只绑定少数宿主路径**：`run-container.sh` 只把 `release/models/artifacts/identity/evidence`
+   与 **scratch（必须是 `/tmp/ndnsf-di-<job>` 或其 `-后缀`）** 绑定进容器；写在其它宿主路径（例如
+   任意 `/tmp/<别的名字>`、未绑定的 `/var/tmp/...`）会在容器私有 `/tmp` 内落地，容器退出即丢失。
+   因此运行输出与 `actor-log` 根必须放在绑定范围内（推荐 `local=/tmp/ndnsf-di-<job>/output`、
+   `scratch=/tmp/ndnsf-di-<job>`、`storage.scratch_root=$scratch`），并在 owner 退出前把成片、
+   统计和日志复制到 `/project/diag-out/<job>/`。2026-11-29 的 PP 重绑轮即因此出现
+   「allocation COMPLETED、requester exit 0 但宿主成片目录为空」。
+6. 节点因 `SlurmdSpoolDir is full` 被 root 自动 `MIXED+DRAIN` 后，`pam_slurm_adopt`
    会拒绝无活动作业的 ssh，也不能提交新作业；需按官方优先级（UofM Wiki → 
    bigblue-FAQ Issues → `hpc-admins@memphis.edu` / TopDesk `https://umhelpdesk.memphis.edu`）
    联系管理员清理 spool 并 resume，恢复后只清理自己 allowlist 内的路径。
