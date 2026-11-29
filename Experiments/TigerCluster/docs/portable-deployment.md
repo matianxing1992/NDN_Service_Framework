@@ -148,7 +148,15 @@ df -B1 --output=size,avail /tmp /var/tmp
    `scratch=/tmp/ndnsf-di-<job>`、`storage.scratch_root=$scratch`），并在 owner 退出前把成片、
    统计和日志复制到 `/project/diag-out/<job>/`。2026-11-29 的 PP 重绑轮即因此出现
    「allocation COMPLETED、requester exit 0 但宿主成片目录为空」。
-6. 节点因 `SlurmdSpoolDir is full` 被 root 自动 `MIXED+DRAIN` 后，`pam_slurm_adopt`
+6. **角色预算重绑入口**：`Experiments/TigerCluster/jobs/wan/rebind-role-budget.sbatch`
+   `LAYOUT FROZEN_DIR CACHE_ROOT IMAGE OUT_DIR [WEIGHT_GIB]`。它在计算节点上用冻结
+   `pipelines` 的 catalog 与 node-local payload cache 调
+   `di-prepare-wan-checkpoint --absolute-roles` 重新生成 `umt5-pp.json`/`dit-pp.json`
+   与 `pp-1/pp-50.json`，输出目录可直接作为 `prepare-wan-video-run.py
+   --checkpoint-workload` 的候选。用于把按整组件 `initializer_bytes` 虚高的预算
+   换成按实测/分片的预算（例如 18 GiB/角色），再验证小卡（32 GiB）能否准入与执行。
+   预算不得低于实测峰值；一次通过后仍要完整成片与逐阶段验收。
+7. 节点因 `SlurmdSpoolDir is full` 被 root 自动 `MIXED+DRAIN` 后，`pam_slurm_adopt`
    会拒绝无活动作业的 ssh，也不能提交新作业；需按官方优先级（UofM Wiki → 
    bigblue-FAQ Issues → `hpc-admins@memphis.edu` / TopDesk `https://umhelpdesk.memphis.edu`）
    联系管理员清理 spool 并 resume，恢复后只清理自己 allowlist 内的路径。
