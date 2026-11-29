@@ -1416,6 +1416,24 @@ def build(bld):
                     defines=['HAVE_TESTS'], cxxflags=flags, linkflags=links,
                     rpath=[bld.bldnode.abspath()], install_path=None)
 
+    # Spec272 T01(b)/(c): explicit typed state on the real whole-region runner
+    # and the generated DeepSeek-V4.1 toy artifacts against the independent
+    # NumPy reference.  Both suites share one binary so a regression in the
+    # stateful runner fixture is visible together with the toy acceptance.
+    bld.program(target='../spec272-whole-region-stateful',
+                name='spec272-whole-region-stateful',
+                source=[bld.path.parent.find_node('tests/main.cpp'),
+                        bld.path.find_node('unit-tests/di-whole-region-stateful.t.cpp'),
+                        bld.path.find_node('unit-tests/di-deepseek-v41-toy.t.cpp')],
+                includes=framework_includes,
+                use='ndnsf-distributed-inference ndn-service-framework ' +
+                    framework_use + ' ONNXRUNTIME',
+                defines=['HAVE_TESTS',
+                         'NDNSF_TEST_SOURCE_DIR="%s"' % bld.srcnode.abspath()],
+                cxxflags=['-fPIC', '-O0', '-g0'],
+                linkflags=['-Wl,--no-relax'],
+                rpath=[bld.bldnode.abspath()], install_path=None)
+
     # Spec189 provider failure-cleanup selector: stale .staging/protected
     # assembly trees are reclaimable, live PID leases and valid assembled cache
     # entries are not.
