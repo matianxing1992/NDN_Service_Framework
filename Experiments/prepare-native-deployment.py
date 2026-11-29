@@ -570,8 +570,49 @@ def load_local_profile(path):
             not isinstance(expected, list) or len(expected) != 2 or
             any(type(value) is not int or value <= 0 for value in expected)):
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_EXPECTED_PREFIX_INVALID")
+    # Optional per-Provider bounded capture declaration.  The wire form is the
+    # exact deployment parameter set validated by the Ops configuration owner;
+    # the profile keeps the output names as a list so a fixture cannot smuggle
+    # an unparsed comma string.
+    capture_rows = profile.get("providerCapture")
+    provider_capture = {}
+    if capture_rows is not None:
+        if (not isinstance(capture_rows, dict) or not capture_rows or
+                set(capture_rows) - {"provider-" + str(index)
+                                      for index in range(len(provider_rows))}):
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDER_CAPTURE_INVALID")
+        for provider_id, row in capture_rows.items():
+            label = "providerCapture." + provider_id
+            row = _local_object(row, label, ("capture-complete-kv-state",),
+                                ("capture-logits-output",
+                                 "capture-max-request-bytes"))
+            complete = row["capture-complete-kv-state"]
+            if type(complete) is not bool:
+                raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDER_CAPTURE_INVALID: " + label)
+            values = {"capture-complete-kv-state": complete}
+            if "capture-logits-output" in row:
+                names = row["capture-logits-output"]
+                if (not isinstance(names, list) or not 1 <= len(names) <= 64 or
+                        any(not isinstance(name, str) or not name or
+                            len(name.encode()) > 1024 or not name.isascii()
+                            for name in names) or len(set(names)) != len(names)):
+                    raise ValueError(
+                        "DEPLOYMENT_LOCAL_PROFILE_PROVIDER_CAPTURE_INVALID: " + label)
+                values["capture-logits-output"] = ",".join(names)
+            if "capture-max-request-bytes" in row:
+                ceiling = row["capture-max-request-bytes"]
+                if type(ceiling) is not int or not 0 < ceiling <= 4 * 1024 ** 3:
+                    raise ValueError(
+                        "DEPLOYMENT_LOCAL_PROFILE_PROVIDER_CAPTURE_INVALID: " + label)
+                values["capture-max-request-bytes"] = ceiling
+            if any(key != "capture-complete-kv-state" for key in values) and not complete:
+                raise ValueError(
+                    "DEPLOYMENT_LOCAL_PROFILE_PROVIDER_CAPTURE_INVALID: " + label +
+                    " requires capture-complete-kv-state")
+            provider_capture[provider_id] = values
     projection = dict(
         platform=kind, topology_source=topology_source,
+        providerCapture=provider_capture,
         node_order=list(node_rows),
         nodes=[node_rows[node_id] for node_id in node_rows],
         provider_nodes=provider_nodes,
@@ -1028,6 +1069,11 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
                 "conversation-retention-ms": profile["budgets"]["conversationRetentionMs"],
                 "statistics-file": str(root / "statistics" / (actor + ".jsonl")),
                 "roles": ",".join(actor_roles)}
+            # A qualification local profile declares the bounded capture the
+            # independent tensor oracle reads; the deployment config owner still
+            # validates every value above.
+            parameters[actor].update(
+                local_projection.get("providerCapture", {}).get(actor, {}))
         else:
             parameters[actor] = {
                 "grant-authority-public-key": str(hint), "recipient-key-map": str(key_map),

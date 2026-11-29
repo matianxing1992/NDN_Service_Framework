@@ -55,12 +55,29 @@ toString(DeepSeekV41ValidRegionKind kind) noexcept;
 std::uint64_t
 compressionRatio(DeepSeekV41CompressionMode mode) noexcept;
 
+/** Declared epoch-zero value of one persistent state slot.
+ *
+ * The first epoch has no predecessor state, so the runner has to construct it.
+ * `ZEROS` is the ordinary all-zero initialization.  `VALUE` broadcasts one
+ * integer into every element of an integral slot (the toy model's Engram pad
+ * tail); `NEG_INF` fills a floating slot with negative infinity (compressed
+ * score buffers).  These declarations are model facts: they belong to the
+ * frozen export, not to a runner default or a caller preference.
+ */
+enum class DeepSeekV41StateInitKind
+{
+  ZEROS,
+  VALUE,
+  NEG_INF,
+};
+
 /** One expected persistent state slot of a layer.
  *
  * `name`, `dtype` and `shape` must match the sealed source export; the valid
  * region describes which part of the fixed-capacity tensor is live.  The
  * candidate carries the same tuple, so a state swap or silently changed shape
- * cannot survive candidate validation.
+ * cannot survive candidate validation.  `init` is the declared epoch-zero
+ * value; an omitted declaration means `ZEROS`.
  */
 struct DeepSeekV41StateSlot
 {
@@ -70,6 +87,8 @@ struct DeepSeekV41StateSlot
   DeepSeekV41ValidRegionKind validRegion = DeepSeekV41ValidRegionKind::COUNT;
   std::uint64_t capacity = 0;
   std::uint64_t ratio = 0;
+  DeepSeekV41StateInitKind initKind = DeepSeekV41StateInitKind::ZEROS;
+  std::int64_t initValue = 0;
 };
 
 /** Model facts of one decoder layer, including its source graph node ownership.

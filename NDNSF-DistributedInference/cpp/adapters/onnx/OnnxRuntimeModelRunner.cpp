@@ -6,6 +6,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/onnx-tensor-type.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-io.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-admission.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderHandler.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPreparation.hpp"
@@ -948,6 +949,119 @@ metadataNames(const NativeModelRunnerSpec& spec,
   return splitNames(value);
 }
 
+/** Declared epoch-zero state values carried by this runner's durable metadata.
+ *
+ * These declarations come from the authenticated plan through the adapter's
+ * ``initialState.<tensor>`` metadata.  They are only consulted when the caller
+ * supplied no state tensor for the first epoch.
+ */
+std::map<std::string, NativeStateInitialValue>
+declaredStateInitialValues(const NativeModelRunnerSpec& spec)
+{
+  constexpr const char* prefix = "initialState.";
+  const auto prefixLength = std::char_traits<char>::length(prefix);
+  std::map<std::string, NativeStateInitialValue> result;
+  for (const auto& [key, text] : spec.metadata) {
+    if (key.compare(0, prefixLength, prefix) != 0) continue;
+    const auto name = key.substr(prefixLength);
+    if (name.empty())
+      throw std::invalid_argument(
+        "ONNX Runtime state initial value has an empty tensor name");
+    result.emplace(name, nativeStateInitialValueFromSpelling(text));
+  }
+  return result;
+}
+
+/** Fill one state tensor's payload with its declared epoch-zero value. */
+void
+applyStateInitialValue(const NativeStateInitialValue& value,
+                       TensorElementType elementType,
+                       std::vector<std::uint8_t>& payload)
+{
+  const auto elementBytes = tensorElementByteSize(elementType);
+  if (elementBytes == 0 || payload.size() % elementBytes != 0)
+    throw std::invalid_argument("ONNX Runtime state initial value tensor has invalid bytes");
+  const auto elements = payload.size() / elementBytes;
+  const auto requireInteger = [] (TensorElementType type) {
+    return type == TensorElementType::Int64 || type == TensorElementType::Int32 ||
+           type == TensorElementType::INT8 || type == TensorElementType::UInt8;
+  };
+  switch (value.kind) {
+  case NativeStateInitialValue::Kind::Zeros:
+    // The caller already zero-initialized the payload.
+    return;
+  case NativeStateInitialValue::Kind::Value: {
+    if (!requireInteger(elementType))
+      throw std::invalid_argument(
+        "ONNX Runtime integer state initial value targets a non-integer tensor");
+    switch (elementType) {
+    case TensorElementType::Int64:
+      for (std::size_t index = 0; index < elements; ++index)
+        std::memcpy(payload.data() + index * elementBytes, &value.value, elementBytes);
+      return;
+    case TensorElementType::Int32: {
+      if (value.value < std::numeric_limits<std::int32_t>::min() ||
+          value.value > std::numeric_limits<std::int32_t>::max())
+        throw std::invalid_argument("ONNX Runtime state initial value does not fit int32");
+      const auto narrowed = static_cast<std::int32_t>(value.value);
+      for (std::size_t index = 0; index < elements; ++index)
+        std::memcpy(payload.data() + index * elementBytes, &narrowed, elementBytes);
+      return;
+    }
+    case TensorElementType::INT8: {
+      if (value.value < -128 || value.value > 127)
+        throw std::invalid_argument("ONNX Runtime state initial value does not fit int8");
+      const auto narrowed = static_cast<std::int8_t>(value.value);
+      for (std::size_t index = 0; index < elements; ++index)
+        std::memcpy(payload.data() + index * elementBytes, &narrowed, elementBytes);
+      return;
+    }
+    case TensorElementType::UInt8: {
+      if (value.value < 0 || value.value > 255)
+        throw std::invalid_argument("ONNX Runtime state initial value does not fit uint8");
+      const auto narrowed = static_cast<std::uint8_t>(value.value);
+      for (std::size_t index = 0; index < elements; ++index)
+        std::memcpy(payload.data() + index * elementBytes, &narrowed, elementBytes);
+      return;
+    }
+    default:
+      break;
+    }
+    throw std::invalid_argument(
+      "ONNX Runtime integer state initial value targets an unsupported tensor dtype");
+  }
+  case NativeStateInitialValue::Kind::NegInf:
+    switch (elementType) {
+    case TensorElementType::Float32: {
+      const std::uint32_t negativeInfinity = 0xFF800000U;
+      for (std::size_t index = 0; index < elements; ++index)
+        std::memcpy(payload.data() + index * elementBytes, &negativeInfinity,
+                    elementBytes);
+      return;
+    }
+    case TensorElementType::Float16: {
+      const std::uint16_t negativeInfinity = 0xFC00U;
+      for (std::size_t index = 0; index < elements; ++index)
+        std::memcpy(payload.data() + index * elementBytes, &negativeInfinity,
+                    elementBytes);
+      return;
+    }
+    case TensorElementType::BFLOAT16: {
+      const std::uint16_t negativeInfinity = 0xFF80U;
+      for (std::size_t index = 0; index < elements; ++index)
+        std::memcpy(payload.data() + index * elementBytes, &negativeInfinity,
+                    elementBytes);
+      return;
+    }
+    default:
+      break;
+    }
+    throw std::invalid_argument(
+      "ONNX Runtime negative-infinity state initial value targets a non-floating tensor");
+  }
+  throw std::invalid_argument("ONNX Runtime state initial value kind is unsupported");
+}
+
 std::size_t
 elementCount(const std::vector<int64_t>& shape)
 {
@@ -1289,6 +1403,7 @@ public:
     , selection(sharedSession->selection)
     , session(sharedSession->session)
     , sessionLease(std::move(sessionLease))
+    , stateInitialValues(declaredStateInitialValues(spec))
     , profilingEnabled(!runnerMetadataValue(
         spec, {"providerProfilePrefix", "provider_profile_prefix"}).empty())
   {
@@ -1297,6 +1412,7 @@ public:
         statefulIo = std::shared_ptr<const StatefulOnnxIoContractV1>(
           sharedSession, &sharedSession->automaticIo->io);
       }
+      validateDeclaredStateInitialValues();
       return;
     }
     const auto statefulInputMetadata = metadataNames(
@@ -1309,6 +1425,7 @@ public:
       spec, {"statefulModel", "stateful_model", "stateful"}) ||
       !statefulInputMetadata.empty() || !statefulOutputMetadata.empty();
     if (!statefulDeclared) {
+      validateDeclaredStateInitialValues();
       return;
     }
 
@@ -1409,6 +1526,7 @@ public:
       causalPositionInputs = std::move(positions);
     }
     statefulIo = std::make_shared<const StatefulOnnxIoContractV1>(std::move(contract));
+    validateDeclaredStateInitialValues();
   }
 
   ~Impl()
@@ -1429,11 +1547,38 @@ public:
     }
   }
 
+  /** Reject declarations that do not name a state input of this exact contract.
+   *
+   * The plan declares values for every state input, so an unknown name is a
+   * contract error rather than an ignored hint.  A non-stateful model cannot
+   * carry any declaration at all.
+   */
+  void
+  validateDeclaredStateInitialValues() const
+  {
+    if (stateInitialValues.empty()) return;
+    if (!statefulIo) {
+      throw std::invalid_argument(
+        "ONNX Runtime state initial values require a stateful model I/O contract");
+    }
+    for (const auto& [name, value] : stateInitialValues) {
+      (void)value;
+      if (std::find(statefulIo->stateInputNames.begin(),
+                    statefulIo->stateInputNames.end(), name) ==
+          statefulIo->stateInputNames.end()) {
+        throw std::invalid_argument(
+          "ONNX Runtime state initial value names an undeclared state input: " + name);
+      }
+    }
+  }
+
   std::shared_ptr<SharedSession> sharedSession;
   OnnxRuntimeProviderSelection selection;
   Ort::Session& session;
   OnnxRuntimeSessionCache::Lease sessionLease;
   std::shared_ptr<const StatefulOnnxIoContractV1> statefulIo;
+  // Declared epoch-zero value of each state input, from the authenticated plan.
+  std::map<std::string, NativeStateInitialValue> stateInitialValues;
   std::optional<CausalPositionInputContractV1> causalPositionInputs;
   bool profilingEnabled = false;
   bool profilingFailed = false;
@@ -2130,6 +2275,14 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
           state.shape = inputShapes.back();
           state.payload.assign(
             elementCount(state.shape) * tensorElementByteSize(state.elementType), 0);
+          // The model facts may declare a non-zero first-epoch value (an Engram
+          // pad tail or a negative-infinity score buffer).  Applying it here is
+          // the only place the epoch-zero default is constructed; a caller that
+          // supplied this state never reaches this branch.
+          if (const auto declared = m_impl->stateInitialValues.find(inputName);
+              declared != m_impl->stateInitialValues.end()) {
+            applyStateInitialValue(declared->second, state.elementType, state.payload);
+          }
           zeroState = makeEncodedTensorBundle(inputName, {std::move(state)});
           inputBundle = &zeroState;
         }

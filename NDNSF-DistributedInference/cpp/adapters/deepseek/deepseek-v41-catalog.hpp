@@ -91,6 +91,10 @@ struct DeepSeekV41StateContract
   std::string stateSuccessorMap;
   std::map<std::string, std::string> successorInputByOutput;
   std::map<std::string, std::vector<std::int64_t>> fixedStateShapes;
+  // Declared epoch-zero value of every physical state input.  The facts own the
+  // declaration; the runner uses it only when the caller supplied no state for
+  // the first epoch.  A complete contract declares every state input.
+  std::map<std::string, NativeStateInitialValue> stateInitialValues;
 };
 
 /** Derive the prepared state contract from the catalog's bound state mapping.

@@ -148,6 +148,25 @@ contractFromSlot(const DeepSeekV41StateSlot& slot)
   return contract;
 }
 
+/** Declared epoch-zero value of one facts slot in the plan's spelling. */
+NativeStateInitialValue
+initialValueFromSlot(const DeepSeekV41StateSlot& slot)
+{
+  NativeStateInitialValue value;
+  switch (slot.initKind) {
+  case DeepSeekV41StateInitKind::ZEROS:
+    return value;
+  case DeepSeekV41StateInitKind::VALUE:
+    value.kind = NativeStateInitialValue::Kind::Value;
+    value.value = slot.initValue;
+    return value;
+  case DeepSeekV41StateInitKind::NEG_INF:
+    value.kind = NativeStateInitialValue::Kind::NegInf;
+    return value;
+  }
+  fail("state slot '" + slot.name + "' has an unsupported initial value");
+}
+
 /** One semantic planning node and the canonical source ordinals it covers. */
 struct SemanticNode
 {
@@ -801,6 +820,7 @@ buildDeepSeekV41StateContract(const DeepSeekV41Facts& facts,
       contract.stateInputNames.push_back(input.name);
       contract.stateOutputNames.push_back(output.name);
       contract.successorInputByOutput.emplace(output.name, input.name);
+      contract.stateInitialValues.emplace(input.name, initialValueFromSlot(slot));
       std::vector<std::int64_t> shape;
       if (fixedShape(*findPort(role.expectedInputs, input.name), shape))
         contract.fixedStateShapes.emplace(input.name, std::move(shape));
@@ -994,6 +1014,46 @@ deepSeekV41RunnerStateMetadata(const NativeSelectionProjectionV3& projection)
     }
     metadata.emplace("inputShape." + input, std::move(encoded));
   }
+  if (!projection.plan.stateInitialValues.empty()) {
+    // The sealed plan declares the epoch-zero value of every state input.  A
+    // partial declaration would silently zero-fill the rest, and a name outside
+    // the authenticated state contract would bind an undeclared tensor.
+    for (const auto& [name, value] : projection.plan.stateInitialValues) {
+      (void)value;
+      if (std::find(generation.stateInputNames.begin(), generation.stateInputNames.end(),
+                    name) == generation.stateInputNames.end())
+        fail("plan declares an epoch-zero value for undeclared state input '" + name + "'");
+    }
+    const auto integralDtype = [] (const std::string& dtype) {
+      return dtype == "int64" || dtype == "int32" || dtype == "int8" || dtype == "uint8";
+    };
+    const auto floatingDtype = [] (const std::string& dtype) {
+      return dtype == "float32" || dtype == "float16" || dtype == "bfloat16";
+    };
+    for (const auto& input : inputs) {
+      const auto found = projection.plan.stateInitialValues.find(input);
+      if (found == projection.plan.stateInitialValues.end())
+        fail("plan omits the epoch-zero value of state input '" + input + "'");
+      const auto* port = findPort(role.expectedInputs, input);
+      switch (found->second.kind) {
+      case NativeStateInitialValue::Kind::Zeros:
+        break;
+      case NativeStateInitialValue::Kind::Value:
+        if (!integralDtype(port->dtype))
+          fail("state input '" + input + "' declares an integer epoch-zero value for dtype '" +
+               port->dtype + "'");
+        break;
+      case NativeStateInitialValue::Kind::NegInf:
+        if (!floatingDtype(port->dtype))
+          fail("state input '" + input +
+               "' declares a negative-infinity epoch-zero value for dtype '" +
+               port->dtype + "'");
+        break;
+      }
+      metadata.emplace("initialState." + input,
+                       nativeStateInitialValueSpelling(found->second));
+    }
+  }
   return metadata;
 }
 
@@ -1024,6 +1084,9 @@ buildDeepSeekV41ExecutionPlan(const DeepSeekV41Facts& facts,
   DeepSeekV41ExecutionPlan result;
   result.states = buildDeepSeekV41StateContract(facts, candidate, roles);
   auto& plan = result.plan;
+  // The declared epoch-zero state is a model fact, so it is sealed with the
+  // plan instead of relying on the ONNX adapter's all-zero fallback.
+  plan.stateInitialValues = result.states.stateInitialValues;
   plan.version = 1;
   plan.serviceName = serviceName;
   plan.modelName = candidate.model.modelName.empty() ? facts.modelName : candidate.model.modelName;

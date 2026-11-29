@@ -42,6 +42,57 @@ digestField(std::uint16_t tag, const std::string& lowerHex)
 } // namespace
 
 std::string
+nativeStateInitialValueSpelling(const NativeStateInitialValue& value)
+{
+  switch (value.kind) {
+  case NativeStateInitialValue::Kind::Zeros:
+    if (value.value != 0)
+      throw std::invalid_argument("zero state initial value carries a non-zero value");
+    return "zeros";
+  case NativeStateInitialValue::Kind::Value:
+    return "value:" + std::to_string(value.value);
+  case NativeStateInitialValue::Kind::NegInf:
+    if (value.value != 0)
+      throw std::invalid_argument("negative-infinity state initial value carries a value");
+    return "neg_inf";
+  }
+  throw std::invalid_argument("unknown state initial value kind");
+}
+
+NativeStateInitialValue
+nativeStateInitialValueFromSpelling(const std::string& text)
+{
+  NativeStateInitialValue value;
+  if (text == "zeros")
+    return value;
+  if (text == "neg_inf") {
+    value.kind = NativeStateInitialValue::Kind::NegInf;
+    return value;
+  }
+  constexpr const char* prefix = "value:";
+  const auto prefixLength = std::char_traits<char>::length(prefix);
+  if (text.compare(0, prefixLength, prefix) != 0 || text.size() == prefixLength)
+    throw std::invalid_argument("state initial value spelling is not canonical: " + text);
+  const auto digits = text.substr(prefixLength);
+  std::size_t consumed = 0;
+  long long parsed = 0;
+  try {
+    parsed = std::stoll(digits, &consumed, 10);
+  }
+  catch (const std::exception&) {
+    throw std::invalid_argument("state initial value is not an int64: " + text);
+  }
+  if (consumed != digits.size() ||
+      (digits.front() == '0' && digits.size() > 1) ||
+      (digits.front() == '+' ) ||
+      (digits.size() > 1 && digits.front() == '-' && digits.at(1) == '0'))
+    throw std::invalid_argument("state initial value spelling is not canonical: " + text);
+  value.kind = NativeStateInitialValue::Kind::Value;
+  value.value = static_cast<std::int64_t>(parsed);
+  return value;
+}
+
+std::string
 computeTensorExecutionObjectDigest(const NativeTensorEndpointV3& endpoint)
 {
   detail::validateTensorEndpointForNaming(endpoint);

@@ -409,6 +409,44 @@ struct NativeStageLayout
   std::string canonicalJson() const;
 };
 
+/** Declared epoch-zero value of one Provider-owned state input.
+ *
+ * The first inference epoch has no Provider-owned predecessor, so the runner
+ * must construct the state.  A model-fact declaration distinguishes the
+ * ordinary all-zero default from a declared broadcast integer (an Engram pad
+ * tail) and from a negative-infinity fill (compressed score buffers).  The
+ * declaration is sealed with the plan; a caller cannot supply or override it.
+ */
+struct NativeStateInitialValue
+{
+  enum class Kind
+  {
+    Zeros,
+    Value,
+    NegInf,
+  };
+
+  Kind kind = Kind::Zeros;
+  std::int64_t value = 0;
+
+  bool operator==(const NativeStateInitialValue& other) const noexcept
+  {
+    return kind == other.kind && value == other.value;
+  }
+  bool operator!=(const NativeStateInitialValue& other) const noexcept
+  {
+    return !(*this == other);
+  }
+};
+
+/** Canonical plan/metadata spelling: "zeros", "neg_inf" or "value:<int64>". */
+std::string
+nativeStateInitialValueSpelling(const NativeStateInitialValue& value);
+
+/** Parse the canonical spelling; throws std::invalid_argument on any other text. */
+NativeStateInitialValue
+nativeStateInitialValueFromSpelling(const std::string& text);
+
 struct NativeExecutionPlan
 {
   int version = 1;
@@ -438,6 +476,10 @@ struct NativeExecutionPlan
   // Per-stage unit membership. Empty for every v1 plan and for legacy whole-role
   // plans; a v2 plan may leave it empty only when it has a single implied stage.
   std::vector<NativeStageLayout> stageLayout;
+  // Declared epoch-zero value of each state input, keyed by the physical state
+  // input tensor name.  Empty keeps every legacy plan's canonical bytes and
+  // digest unchanged; a DeepSeek plan declares every facts state slot here.
+  std::map<std::string, NativeStateInitialValue> stateInitialValues;
 
   /** Reject malformed step templates, dependency bindings and version skew. */
   void validateSteps() const;

@@ -1671,9 +1671,22 @@ nativeV2StepTemplateJson(const NativeExecutionPlan& plan)
   auto stages = NativeJson::array();
   for (const auto& stage : plan.stageLayout)
     stages.push_back(nativeParseJson(stage.canonicalJson()));
-  return NativeJson{{"step_plan_version", plan.stepPlanVersion},
+  NativeJson result{{"step_plan_version", plan.stepPlanVersion},
     {"tensor_degree", plan.tensorDegree}, {"stage_layout", std::move(stages)},
     {"steps", nativeStepsJson(plan.steps)}};
+  // A plan without a declared epoch-zero state keeps its exact bytes.  When the
+  // adapter seals one fact per state input, the values travel with the plan so
+  // the Provider can construct the first epoch instead of assuming all zeros.
+  if (!plan.stateInitialValues.empty()) {
+    NativeJson values = NativeJson::object();
+    for (const auto& [name, value] : plan.stateInitialValues) {
+      if (name.empty())
+        throw std::invalid_argument("v2 state initial value has an empty tensor name");
+      values[name] = nativeStateInitialValueSpelling(value);
+    }
+    result["state_initial_values"] = std::move(values);
+  }
+  return result;
 }
 
 namespace {
@@ -1964,7 +1977,8 @@ nativeStageLayoutsFromJson(const NativeJson& rows)
 void
 readV2StepTemplate(const NativeJson& value, NativeExecutionPlan& plan)
 {
-  requireOnlyBindingKeys(value, {"step_plan_version", "tensor_degree", "stage_layout", "steps"});
+  requireOnlyBindingKeys(value, {"step_plan_version", "tensor_degree", "stage_layout",
+                                 "steps", "state_initial_values"});
   if (value.at("step_plan_version") != NATIVE_STEP_PLAN_VERSION_V2 ||
       !value.at("tensor_degree").is_number_integer() ||
       value.at("tensor_degree") <= 0 || !value.at("steps").is_array())
@@ -1973,6 +1987,17 @@ readV2StepTemplate(const NativeJson& value, NativeExecutionPlan& plan)
   plan.tensorDegree = value.at("tensor_degree").get<std::uint64_t>();
   plan.steps = nativeStepsFromTypedJson(value.at("steps"));
   plan.stageLayout = nativeStageLayoutsFromJson(value.at("stage_layout"));
+  if (const auto initials = value.find("state_initial_values");
+      initials != value.end()) {
+    if (!initials->is_object() || initials->empty() || initials->size() > 4096)
+      throw std::invalid_argument("v2 state initial values are not a bounded object");
+    for (const auto& item : initials->items()) {
+      if (item.key().empty() || item.key().size() > 1024 || !item.value().is_string())
+        throw std::invalid_argument("v2 state initial value has an invalid tensor name or value");
+      plan.stateInitialValues.emplace(item.key(), nativeStateInitialValueFromSpelling(
+        item.value().get<std::string>()));
+    }
+  }
 }
 
 NativeSelectionProjectionV3 decodeSelectionProjectionV3(
@@ -2814,6 +2839,15 @@ NativeJson fixedTemplateJson(const NativeFixedExecutionTemplateV1& value)
     result["steps"] = nativeStepsJson(value.steps);
     result["step_plan_version"] = value.stepPlanVersion;
     result["tensor_degree"] = value.tensorDegree;
+    if (!value.stateInitialValues.empty()) {
+      NativeJson initials = NativeJson::object();
+      for (const auto& [name, initial] : value.stateInitialValues) {
+        if (name.empty())
+          throw std::invalid_argument("fixed template state initial value has an empty name");
+        initials[name] = nativeStateInitialValueSpelling(initial);
+      }
+      result["state_initial_values"] = std::move(initials);
+    }
     // Only a v2 template has stages, so v1 bytes stay identical.
     if (!value.stageLayout.empty()) {
       auto stages = NativeJson::array();
@@ -3069,9 +3103,11 @@ NativeFixedExecutionTemplateV1 fixedTemplateFromJson(const NativeJson& value)
   NativeFixedExecutionTemplateV1 result;
   const bool withSteps = value.is_object() && value.contains("steps");
   const bool withLayout = value.is_object() && value.contains("stage_layout");
+  const bool withInitials = value.is_object() && value.contains("state_initial_values");
   if (!value.is_object() ||
-      value.size() != (withSteps ? 8U : 5U) + (withLayout ? 1U : 0U) ||
-      (withLayout && !withSteps) ||
+      value.size() != (withSteps ? 8U : 5U) + (withLayout ? 1U : 0U) +
+                        (withInitials ? 1U : 0U) ||
+      (withLayout && !withSteps) || (withInitials && !withSteps) ||
       (withSteps && (!value.at("steps").is_array() || value.at("steps").empty())) ||
       !value.at("dependencies").is_array() ||
       !value.at("expand_role_epochs").is_boolean())
@@ -3086,6 +3122,18 @@ NativeFixedExecutionTemplateV1 fixedTemplateFromJson(const NativeJson& value)
   }
   result.providerByRole = value.at("provider_by_role").get<std::map<std::string, std::string>>();
   result.expandRoleEpochs = value.at("expand_role_epochs").get<bool>();
+  if (withInitials) {
+    const auto& initials = value.at("state_initial_values");
+    if (!initials.is_object() || initials.empty() || initials.size() > 4096)
+      throw std::invalid_argument("fixed template state initial values are not bounded");
+    for (const auto& item : initials.items()) {
+      if (item.key().empty() || item.key().size() > 1024 || !item.value().is_string())
+        throw std::invalid_argument(
+          "fixed template state initial value has an invalid name or value");
+      result.stateInitialValues.emplace(item.key(),
+        nativeStateInitialValueFromSpelling(item.value().get<std::string>()));
+    }
+  }
   for (const auto& item : value.at("dependencies")) {
     auto dependency = dependencyFromV3Json(legacyTreeFromValue(item));
     const auto& naming = item.at("segment_naming");
@@ -3562,6 +3610,7 @@ void bindFixedTemplateSteps(NativeExecutionPlan& plan,
   plan.steps = fixed.steps;
   plan.stepPlanVersion = fixed.stepPlanVersion;
   plan.tensorDegree = fixed.tensorDegree;
+  plan.stateInitialValues = fixed.stateInitialValues;
   // Restore the stages with the steps: a Provider that read only the degree would give every
   // unit the plan-wide geometry again.
   plan.stageLayout = fixed.stageLayout;
@@ -3745,6 +3794,7 @@ bool NativeFixedRoleAssignmentV1::matchesExecutionTemplate(const NativeSelection
       !sameFixedGeneration(projection.generationContract, fixed.generation) ||
       !nativeStepContractsEqualV1(projection.plan, fixed.stepPlanVersion,
                                   fixed.tensorDegree, fixed.steps) ||
+      projection.plan.stateInitialValues != fixed.stateInitialValues ||
       projection.plan.stageLayout.size() != fixed.stageLayout.size() ||
       projection.plan.dependencies.size() != fixed.dependencies.size() ||
       current.role != fixed.dataflow.role || current.terminalResponseOwner != fixed.dataflow.terminalResponseOwner ||
@@ -3816,7 +3866,8 @@ nativeFixedRoleAssignmentV1FromProjection(NativeSelectionProjectionV3 projection
   // restored only steps and the plan-wide degree would give every unit the wrong geometry.
   NativeFixedExecutionTemplateV1 configuration{std::move(providerByRole), projection.plan.dependencies,
     projection.dataflow, projection.generationContract, false, projection.plan.steps,
-    projection.plan.stepPlanVersion, projection.plan.tensorDegree, projection.plan.stageLayout};
+    projection.plan.stepPlanVersion, projection.plan.tensorDegree, projection.plan.stageLayout,
+    projection.plan.stateInitialValues};
   collapseFixedRoleEpochs(configuration);
   auto executionTemplate = std::make_shared<const NativeFixedExecutionTemplateV1>(
     normalizeExecutionTemplate(std::move(configuration)));

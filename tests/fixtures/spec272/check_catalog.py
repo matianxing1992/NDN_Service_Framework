@@ -80,6 +80,9 @@ FACT_LAYER_KEYS = {"index", "attention", "compression", "engram", "nodes",
                    "indexSource", "candidateSource", "candidateConsumer",
                    "stateSlots"}
 FACT_SLOT_KEYS = {"name", "dtype", "shape", "validRegion"}
+FACT_SLOT_INIT_KEY = "init"
+INTEGER_DTYPES = {"int64", "int32", "int8", "uint8"}
+FLOATING_DTYPES = {"float32", "float16", "bfloat16"}
 FACT_REGION_KEYS = {"kind", "capacity", "ratio"}
 FACT_GENERATION_KEYS = {"tokenInputName", "vocabularySize", "eosTokenIds",
                         "positionInputPolicy", "maxContextTokens"}
@@ -255,7 +258,9 @@ class Checker:
             has_window = has_count = has_compressed = has_prefix = False
             for slot in slots or []:
                 slot_prefix = prefix + ".stateSlots"
-                self.check(set(slot) == FACT_SLOT_KEYS, slot_prefix + ": field set")
+                self.check(set(slot) in (FACT_SLOT_KEYS,
+                                         FACT_SLOT_KEYS | {FACT_SLOT_INIT_KEY}),
+                           slot_prefix + ": field set")
                 name = slot.get("name")
                 self.check(isinstance(name, str) and name and name not in state_names,
                            slot_prefix + ": unique non-empty name")
@@ -266,6 +271,25 @@ class Checker:
                 self.check(isinstance(shape, list) and shape and
                            all(isinstance(value, int) and value > 0
                                for value in shape), slot_prefix + ": positive shape")
+                if FACT_SLOT_INIT_KEY in slot:
+                    init = slot[FACT_SLOT_INIT_KEY]
+                    slot_dtype = slot.get("dtype")
+                    self.check(isinstance(init, dict), slot_prefix + ": init object")
+                    init_kind = init.get("kind") if isinstance(init, dict) else None
+                    if init_kind == "value":
+                        self.check(set(init) == {"kind", "value"} and
+                                   isinstance(init.get("value"), int) and
+                                   not isinstance(init.get("value"), bool) and
+                                   slot_dtype in INTEGER_DTYPES,
+                                   slot_prefix + ": declared integer init")
+                    elif init_kind == "neg_inf":
+                        self.check(set(init) == {"kind"} and
+                                   slot_dtype in FLOATING_DTYPES,
+                                   slot_prefix + ": declared negative-infinity init")
+                    else:
+                        # The historical canonical form omits the all-zero
+                        # default; any other declared kind is unknown.
+                        self.check(False, slot_prefix + ": known declared init kind")
                 region = slot.get("validRegion", {})
                 self.check(set(region) == FACT_REGION_KEYS,
                            slot_prefix + ": validRegion field set")
@@ -910,6 +934,26 @@ class Checker:
         if platform.get("kind") == "host":
             nodes = {row.get("node", "local") for row in providers or []}
             self.check(nodes == {"local"}, label + ": host providers share node local")
+        capture_rows = profile.get("providerCapture")
+        if capture_rows is not None:
+            self.check(isinstance(capture_rows, dict) and capture_rows and
+                       set(capture_rows) <= {"provider-" + str(index)
+                                             for index in range(len(providers))},
+                       label + ": providerCapture cover")
+            for provider_id, capture in capture_rows.items():
+                self.check(isinstance(capture, dict) and
+                           capture.get("capture-complete-kv-state") is True and
+                           isinstance(capture.get("capture-logits-output"), list) and
+                           capture["capture-logits-output"] and
+                           all(isinstance(name, str) and name and
+                               name.isascii() and len(name.encode()) <= 1024
+                               for name in capture["capture-logits-output"]) and
+                           len(set(capture["capture-logits-output"])) ==
+                           len(capture["capture-logits-output"]) and
+                           isinstance(capture.get("capture-max-request-bytes"), int) and
+                           not isinstance(capture.get("capture-max-request-bytes"), bool) and
+                           0 < capture["capture-max-request-bytes"] <= 4 * 1024 ** 3,
+                           label + ": providerCapture " + provider_id)
         fixture = profile.get("fixture", {})
         turns = fixture.get("turns")
         self.check(isinstance(turns, list) and len(turns) == 2,

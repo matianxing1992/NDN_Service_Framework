@@ -45,9 +45,25 @@ requireExactKeys(const NativeJson& object, const std::string& where,
   }
 }
 
-std::string
-requireString(const NativeJson& object, const std::string& where, const char* key)
+void
+requireAllowedKeys(const NativeJson& object, const std::string& where,
+                   std::initializer_list<const char*> keys)
 {
+  for (const auto& item : object.items()) {
+    bool allowed = false;
+    for (const auto* key : keys) {
+      if (item.key() == key) {
+        allowed = true;
+        break;
+      }
+    }
+    if (!allowed)
+      fail("unknown field '" + item.key() + "' in '" + where + "'");
+  }
+}
+
+std::string
+requireString(const NativeJson& object, const std::string& where, const char* key){
   const auto& value = object.at(key);
   if (!value.is_string())
     fail("field '" + where + "." + key + "' is not a string");
@@ -150,11 +166,50 @@ decodeRegionKind(const std::string& text, const std::string& where)
   fail("field '" + where + "' has unsupported valid-region kind '" + text + "'");
 }
 
+DeepSeekV41StateInitKind
+decodeInitKind(const std::string& text, const std::string& where)
+{
+  if (text == "zeros")
+    return DeepSeekV41StateInitKind::ZEROS;
+  if (text == "value")
+    return DeepSeekV41StateInitKind::VALUE;
+  if (text == "neg_inf")
+    return DeepSeekV41StateInitKind::NEG_INF;
+  fail("field '" + where + "' has unsupported initial-value kind '" + text + "'");
+}
+
+void
+decodeStateInit(const NativeJson& value, const std::string& where,
+                DeepSeekV41StateSlot& slot)
+{
+  requireObject(value, where);
+  slot.initKind = decodeInitKind(requireString(value, where, "kind"), where + ".kind");
+  if (slot.initKind != DeepSeekV41StateInitKind::VALUE) {
+    requireExactKeys(value, where, {"kind"});
+    slot.initValue = 0;
+    return;
+  }
+  requireExactKeys(value, where, {"kind", "value"});
+  const auto& number = value.at("value");
+  if (!number.is_number_integer() ||
+      (number.is_number_unsigned() &&
+       number.get<std::uint64_t>() >
+         static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))
+    fail("field '" + where + ".value' is not an int64 integer");
+  slot.initValue = number.get<std::int64_t>();
+}
+
 DeepSeekV41StateSlot
 decodeStateSlot(const NativeJson& value, const std::string& where)
 {
   requireObject(value, where);
-  requireExactKeys(value, where, {"name", "dtype", "shape", "validRegion"});
+  // `init` is optional so a canonical facts document that only declares the
+  // default all-zero initialization keeps its exact bytes and digest.
+  requireAllowedKeys(value, where, {"name", "dtype", "shape", "validRegion", "init"});
+  for (const auto* key : {"name", "dtype", "shape", "validRegion"}) {
+    if (!value.count(key))
+      fail("missing field '" + std::string(key) + "' in '" + where + "'");
+  }
   DeepSeekV41StateSlot slot;
   slot.name = requireString(value, where, "name");
   slot.dtype = requireString(value, where, "dtype");
@@ -166,6 +221,8 @@ decodeStateSlot(const NativeJson& value, const std::string& where)
   slot.validRegion = decodeRegionKind(requireString(region, regionWhere, "kind"), regionWhere);
   slot.capacity = requireUint(region, regionWhere, "capacity", true);
   slot.ratio = requireUint(region, regionWhere, "ratio", true);
+  if (value.contains("init"))
+    decodeStateInit(value.at("init"), where + ".init", slot);
   return slot;
 }
 
@@ -539,6 +596,35 @@ DeepSeekV41Facts::validate() const
         prefixTail = true;
         break;
       }
+      switch (slot.initKind) {
+      case DeepSeekV41StateInitKind::ZEROS:
+        if (slot.initValue != 0)
+          fail("state slot '" + slot.name + "' declares a value for its zero default");
+        break;
+      case DeepSeekV41StateInitKind::VALUE:
+        if (slot.dtype != "int64" && slot.dtype != "int32" &&
+            slot.dtype != "int8" && slot.dtype != "uint8")
+          fail("state slot '" + slot.name +
+               "' declares an integer initial value for dtype '" + slot.dtype + "'");
+        if (slot.dtype == "int8" &&
+            (slot.initValue < -128 || slot.initValue > 127))
+          fail("state slot '" + slot.name + "' initial value does not fit int8");
+        if (slot.dtype == "uint8" &&
+            (slot.initValue < 0 || slot.initValue > 255))
+          fail("state slot '" + slot.name + "' initial value does not fit uint8");
+        if (slot.dtype == "int32" &&
+            (slot.initValue < std::numeric_limits<std::int32_t>::min() ||
+             slot.initValue > std::numeric_limits<std::int32_t>::max()))
+          fail("state slot '" + slot.name + "' initial value does not fit int32");
+        break;
+      case DeepSeekV41StateInitKind::NEG_INF:
+        if (slot.dtype != "float32" && slot.dtype != "float16" &&
+            slot.dtype != "bfloat16")
+          fail("state slot '" + slot.name +
+               "' declares a negative-infinity initial value for dtype '" +
+               slot.dtype + "'");
+        break;
+      }
     }
     if (!window)
       fail("layer " + std::to_string(index) + " declares no window state slot");
@@ -603,13 +689,22 @@ DeepSeekV41Facts::canonicalJson() const
   for (const auto& layer : layers) {
     NativeJson slotsJson = NativeJson::array();
     for (const auto& slot : layer.stateSlots) {
-      slotsJson.push_back(NativeJson{
+      NativeJson slotJson{
         {"name", slot.name},
         {"dtype", slot.dtype},
         {"shape", slot.shape},
         {"validRegion", NativeJson{{"kind", toString(slot.validRegion)},
                                    {"capacity", slot.capacity},
-                                   {"ratio", slot.ratio}}}});
+                                   {"ratio", slot.ratio}}}};
+      // The all-zero default is the historical canonical form: omitting it
+      // keeps every facts document that declares no initial value byte-identical.
+      if (slot.initKind == DeepSeekV41StateInitKind::VALUE) {
+        slotJson["init"] = NativeJson{{"kind", "value"}, {"value", slot.initValue}};
+      }
+      else if (slot.initKind == DeepSeekV41StateInitKind::NEG_INF) {
+        slotJson["init"] = NativeJson{{"kind", "neg_inf"}};
+      }
+      slotsJson.push_back(std::move(slotJson));
     }
     layersJson.push_back(NativeJson{
       {"index", layer.index},

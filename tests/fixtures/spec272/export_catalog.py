@@ -108,6 +108,21 @@ SHORT_PROMPT_TOKENS = [0]
 GENERATION_IDS = ["0123456789abcdef0123456789abcdef",
                   "fedcba9876543210fedcba9876543210"]
 
+#: The FULL toy deployment is the Spec272 tensor-level oracle target: the
+#: Provider captures complete epoch state plus the named graph outputs the
+#: independent reference compares.  The result head is renamed ``logits`` in
+#: the assembled role; every other name is a frozen graph output.  The cap
+#: bounds one request well above the measured capture (189 KB) while rejecting
+#: an unbounded stream.
+ORACLE_CAPTURE_LOGITS_OUTPUTS = (
+    "logits", "full.epoch_output.h", "full.epoch_output.pre_mix",
+    "full.layer1.window_cursor.next", "full.layer2.window_cursor.next",
+    "full.layer3.window_cursor.next", "full.layer4.window_cursor.next",
+    "full.layer5.window_cursor.next", "full.layer6.window_cursor.next",
+    "full.layer7.window_cursor.next",
+)
+ORACLE_CAPTURE_MAX_REQUEST_BYTES = 32 << 20
+
 #: Tokenizer placeholder: a real object the native Rust tokenizer engine
 #: admits.  The local profile never tokenizes text (turns carry frozen token
 #: ids), but the Provider still constructs the digest-bound engine and decodes
@@ -828,32 +843,46 @@ def build_facts(reference: dict, schedule: list, node_ids: list,
                 keep_cursor = index in (0, PIPELINE_CUT) if split_engram else index == 0
                 if suffix == "window_cursor" and not keep_cursor:
                     continue
-                slots.append({
+                slot_entry = {
                     "name": "layer%d.%s" % (index, suffix),
                     "dtype": slot["dtype"],
                     "shape": slot["shape"],
                     "validRegion": valid_region(suffix, slot["shape"], index),
-                })
+                }
+                # The historical canonical form omits the all-zero default;
+                # only a declared non-zero first-epoch value is exported.
+                init = slot.get("init")
+                if init is not None and init.get("kind", "zeros") != "zeros":
+                    slot_entry["init"] = dict(init)
+                slots.append(slot_entry)
             elif name == artifact_name + ".engram_tail":
                 owner = 1 if artifact == "role0" else 4
                 if split_engram and index == owner:
-                    slots.append({
+                    slot_entry = {
                         "name": "layer%d.engram_tail" % index,
                         "dtype": slot["dtype"],
                         "shape": slot["shape"],
                         "validRegion": {"kind": "prefix-tail",
                                         "capacity": ENGRAM_TAIL_CAPACITY,
                                         "ratio": 0},
-                    })
+                    }
+                    init = slot.get("init")
+                    if init is not None and init.get("kind", "zeros") != "zeros":
+                        slot_entry["init"] = dict(init)
+                    slots.append(slot_entry)
                 elif not split_engram and index == ENGRAM_LAYERS[-1]:
-                    slots.append({
+                    slot_entry = {
                         "name": "layer%d.engram_tail" % index,
                         "dtype": slot["dtype"],
                         "shape": slot["shape"],
                         "validRegion": {"kind": "prefix-tail",
                                         "capacity": ENGRAM_TAIL_CAPACITY,
                                         "ratio": 0},
-                    })
+                    }
+                    init = slot.get("init")
+                    if init is not None and init.get("kind", "zeros") != "zeros":
+                        slot_entry["init"] = dict(init)
+                    slots.append(slot_entry)
         if not slots:
             raise ValueError("layer %d has no state slot" % index)
         layers.append({
@@ -1262,6 +1291,17 @@ def local_profile(layout: str, recipe_row: dict, catalog_row: dict,
                                           MAX_NEW_TOKENS["short"]],
         },
     }
+    if full:
+        # The local FULL deployment feeds the Spec272 tensor-level oracle, so
+        # its Provider profile declares the bounded capture it needs instead of
+        # requiring a post-prepare injection into deployment.json.
+        profile["providerCapture"] = {
+            "provider-0": {
+                "capture-complete-kv-state": True,
+                "capture-logits-output": list(ORACLE_CAPTURE_LOGITS_OUTPUTS),
+                "capture-max-request-bytes": ORACLE_CAPTURE_MAX_REQUEST_BYTES,
+            },
+        }
     if not full:
         del profile["providers"][0]["node"]
         # Host platform shares one node; both Providers stay on it and the Ops

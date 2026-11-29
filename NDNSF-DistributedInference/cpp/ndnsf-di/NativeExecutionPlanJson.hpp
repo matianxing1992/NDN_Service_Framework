@@ -266,6 +266,11 @@ struct NativeFixedExecutionTemplateV1
   // The stages the steps belong to. A v2 template must carry this, or a Provider that
   // restores it would have to guess each unit's degree from the plan-wide maximum.
   std::vector<NativeStageLayout> stageLayout;
+  // Declared epoch-zero value of each state input, sealed with the fixed template.
+  // A Provider restoring only the steps would otherwise reconstruct the state
+  // from the ONNX adapter's all-zero default, losing model facts such as the
+  // Engram pad tail. Empty keeps every legacy template's canonical bytes.
+  std::map<std::string, NativeStateInitialValue> stateInitialValues;
 };
 
 /** Restore a plan's step template (and its stage layout) from a sealed fixed template.
