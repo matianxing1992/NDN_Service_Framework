@@ -737,6 +737,7 @@
     "tests/unit-tests/spec273-deepseek-tp-slices.t.cpp": "di",
     "tests/unit-tests/spec273-host-module.t.cpp": "di",
     "tests/unit-tests/spec273-kernel-abi.t.cpp": "di",
+    "tests/unit-tests/spec273-moe-reference.t.cpp": "di",
     "tests/unit-tests/spec273-multi-publication.t.cpp": "di",
     "tests/unit-tests/spec273-parallel-facts.t.cpp": "di",
     "tests/unit-tests/spec273-publication-transport.t.cpp": "di",
