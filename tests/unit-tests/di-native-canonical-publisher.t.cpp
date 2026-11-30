@@ -3601,4 +3601,14 @@ BOOST_AUTO_TEST_CASE(UsesRealCoreIoAndEncryptedPublicationWithLocalMockKey)
   BOOST_CHECK_EQUAL(receiptName[expectedReceipt.size() + 1].type(), 8U);
   BOOST_CHECK_EQUAL(receiptName[expectedReceipt.size() + 1].value_size(), 32U);
 }
+BOOST_AUTO_TEST_CASE(ModelPublicationDefaultsToSignedSegmentManifests)
+{
+  ndn_service_framework::PublishedContentName contentName;
+  contentName.kind = ndn_service_framework::ContentDataKind::ModelFile;
+  contentName.label = "model.onnx";
+  const auto options = nativeModelPublicationOptions(contentName);
+  BOOST_CHECK(options.requireSegmentManifests);
+  BOOST_REQUIRE(options.contentName.has_value());
+  BOOST_CHECK_EQUAL(options.contentName->label, contentName.label);
+}
 BOOST_AUTO_TEST_SUITE_END()

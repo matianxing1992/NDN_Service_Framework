@@ -585,6 +585,15 @@ void NativePreparedCanonicalPublication::validate() const
   }
 }
 
+ndn_service_framework::LargeDataPublishOptions
+nativeModelPublicationOptions(const ndn_service_framework::PublishedContentName& contentName)
+{
+  ndn_service_framework::LargeDataPublishOptions options;
+  options.requireSegmentManifests = true;
+  options.contentName = contentName;
+  return options;
+}
+
 NativeCanonicalArtifactPublisher::NativeCanonicalArtifactPublisher(
   std::shared_ptr<ndn_service_framework::ServiceUser> user, std::string serviceName,
   NativeCanonicalPublicationOptions options, SourcePort source)
@@ -597,12 +606,7 @@ NativeCanonicalArtifactPublisher::NativeCanonicalArtifactPublisher(
       },
       [user](const auto& request, const auto& bytes, const auto& label,
              const auto& contentName, const auto& control) {
-        ndn_service_framework::LargeDataPublishOptions publishOptions;
-        // Signed segment manifests are the default model-publication path: they let the
-        // consumer fetch the whole object through the manifest instead of one Interest per
-        // segment. Single-segment objects continue on the inline path inside ServiceUser.
-        publishOptions.requireSegmentManifests = true;
-        publishOptions.contentName = contentName;
+        auto publishOptions = nativeModelPublicationOptions(contentName);
         if (!contentName.hasSemanticCoordinates())
           publishOptions.manifestSuffix = publicationManifestSuffix(label, bytes, contentName);
         if (!user->isOnIoThread())
@@ -620,12 +624,7 @@ NativeCanonicalArtifactPublisher::NativeCanonicalArtifactPublisher(
       [user, hasPublicationCatalog = digest(options.publicationIdentityDigest)]
       (const auto& request, const auto& bytes, const auto& label,
              const auto& publicationIdentity, const auto& contentName, const auto& control) {
-        ndn_service_framework::LargeDataPublishOptions publishOptions;
-        // Signed segment manifests are the default model-publication path: they let the
-        // consumer fetch the whole object through the manifest instead of one Interest per
-        // segment. Single-segment objects continue on the inline path inside ServiceUser.
-        publishOptions.requireSegmentManifests = true;
-        publishOptions.contentName = contentName;
+        auto publishOptions = nativeModelPublicationOptions(contentName);
         if (!contentName.hasSemanticCoordinates())
           publishOptions.manifestSuffix = publicationManifestSuffix(label, bytes, contentName);
         if (!user->supportsDurableEncryptedLargeData()) {
