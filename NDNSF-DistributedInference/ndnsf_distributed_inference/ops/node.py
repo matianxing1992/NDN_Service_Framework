@@ -41,6 +41,8 @@ def _receipt(state, target):
                    cleanup_scope=('HOST_AND_NATIVE_PROCESS_GROUPS' if state.get('host_container')
                                   else 'PID_NAMESPACE'),
                    host_audit='UNKNOWN')
+    if 'requester_edge' in state:
+        payload['requester_edge'] = state['requester_edge']
     write_json(target, payload)
     return payload
 
@@ -273,19 +275,66 @@ def _identity(config, actor, state, root, env, guard, container_args=None):
             container_args=container_args)
 
 
+def _management_rows(output):
+    return [dict(token.split('=', 1) for token in line.split() if '=' in token)
+            for line in output.splitlines()]
+
+
+def _bind_requester_edge(config, node, run, guard):
+    edge = config['requester_edge']
+    local = 'tcp4://' + node['nfd']['address'] + ':' + str(node['nfd']['port'])
+    peer = re.compile(r'tcp4://' + re.escape(edge['peer_ipv4']) + r':[0-9]+')
+    for _ in range(60):
+        guard()
+        faces = [row for row in _management_rows(run(['face', 'list']))
+                 if row.get('local') == local and peer.fullmatch(row.get('remote', '')) and
+                 row.get('faceid', '').isdigit() and int(row['faceid']) > 255]
+        if len(faces) > 1:
+            raise cluster.ClusterError('REQUESTER_EDGE_FACE_AMBIGUOUS')
+        if faces:
+            face = faces[0]
+            break
+        time.sleep(0.25)
+    else:
+        raise cluster.ClusterError('REQUESTER_EDGE_FACE_NOT_FOUND')
+
+    requester = next(actor['identity'] for actor in config['actors']
+                     if actor['kind'] == 'requester')
+    prefixes = {_name(prefix, 'requester_edge.prefix'): prefix
+                for prefix in (requester, config['network']['group'])}
+    for expected, prefix in prefixes.items():
+        run(['route', 'add', 'prefix', prefix, 'nexthop', face['faceid']])
+        for attempt in range(_ROUTE_READBACK_ATTEMPTS):
+            guard()
+            rows = _management_rows(run(['route', 'show', 'prefix', prefix], allow_route_not_found=True))
+            if any(row.get('nexthop') == face['faceid'] and
+                   _name(row['prefix'], 'route.readback.prefix') == expected
+                   for row in rows if 'prefix' in row):
+                break
+            if attempt + 1 == _ROUTE_READBACK_ATTEMPTS:
+                raise cluster.ClusterError('REQUESTER_EDGE_ROUTE_READBACK_MISSING')
+            time.sleep(_ROUTE_READBACK_INTERVAL)
+    return dict(node=node['id'], face_id=int(face['faceid']), remote=face['remote'],
+                local=face['local'], prefixes=list(prefixes.values()))
+
+
 def _management(config, node, state, root, env, guard, container_args=None):
     executable = (str(Path(config['release']['prefix']) / 'bin/nfdc') if container_args else
                   shutil.which('nfdc'))
     if not executable:
         raise cluster.ClusterError('NATIVE_NFDC_UNAVAILABLE')
+
+    def run(argv, **options):
+        return _finite(state, root, [executable, *argv], env, guard,
+                       container_args=container_args, **options)
+
     faces = {}
     for command in deployment_management_commands(config, node['id']):
         check = command.get('check')
         for attempt in range(_ROUTE_READBACK_ATTEMPTS if check == 'route' else 1):
             guard()
             options = {'allow_route_not_found': True} if check == 'route' else {}
-            output = _finite(state, root, [executable, *command['argv']], env, guard,
-                              container_args=container_args, **options)
+            output = run(command['argv'], **options)
             if check != 'route' or output.strip() != 'Route not found':
                 break
             if attempt + 1 == _ROUTE_READBACK_ATTEMPTS:
@@ -295,8 +344,7 @@ def _management(config, node, state, root, env, guard, container_args=None):
         if check == 'strategy':
             cluster._require_group_multicast(output, command['prefix'])
         elif check in ('face', 'route'):
-            rows = [dict(token.split('=', 1) for token in line.split() if '=' in token)
-                    for line in output.splitlines()]
+            rows = _management_rows(output)
             if check == 'face':
                 identifiers = {row['faceid'] for row in rows
                                if row.get('remote') == command['remote'] and
@@ -310,6 +358,8 @@ def _management(config, node, state, root, env, guard, container_args=None):
                            _name(row.get('prefix'), 'route.readback.prefix') == expected
                            for row in rows if 'prefix' in row):
                     raise cluster.ClusterError('NATIVE_ROUTE_READBACK_MISSING')
+    if config.get('requester_edge', {}).get('node') == node['id']:
+        state['requester_edge'] = _bind_requester_edge(config, node, run, guard)
 
 
 def run_role(args):
