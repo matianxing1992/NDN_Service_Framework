@@ -1,0 +1,45 @@
+#ifndef NDNSF_DI_ADAPTERS_DEEPSEEK_DEEPSEEK_V41_ENGRAM_HPP
+#define NDNSF_DI_ADAPTERS_DEEPSEEK_DEEPSEEK_V41_ENGRAM_HPP
+
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-facts.hpp"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace ndnsf::di::deepseek {
+
+/** One Engram table placement of a multi-rank layout (C13). */
+struct DeepSeekV41EngramGatherSpec
+{
+  std::uint64_t layer = 0;
+  /** `host-gather` or `tp-row-shard`. */
+  std::string placement;
+  /** Custom ONNX domain op the adapter registers for the gather. */
+  std::string opType;
+  /** Host module id for host-gather placements. */
+  std::string hostModuleId;
+  /** Ranks that gather from this table. */
+  std::vector<std::uint64_t> ranks;
+  /** Per-rank row range `[begin, end)` of a tp-row-shard table. */
+  std::uint64_t rowBegin = 0;
+  std::uint64_t rowEnd = 0;
+  std::uint64_t rowExtent = 0;
+  /** Gather bounds enforced per token. */
+  std::uint64_t rowsPerTokenMax = 0;
+  std::uint64_t bytesPerTokenMax = 0;
+};
+
+/** Derive the Engram placement of one degree from the sealed facts.
+ *
+ * host-gather keeps one read-only host module shared by the Provider ranks;
+ * tp-row-shard slices the declared Engram row axis per rank. The plan fails
+ * closed when the facts declare Engram layers without a placement, when the
+ * degree is not legal, or when a row-shard axis is missing or misaligned.
+ */
+std::vector<DeepSeekV41EngramGatherSpec>
+nativeDeepSeekEngramPlan(const DeepSeekV41Facts& facts, std::uint64_t degree);
+
+} // namespace ndnsf::di::deepseek
+
+#endif // NDNSF_DI_ADAPTERS_DEEPSEEK_DEEPSEEK_V41_ENGRAM_HPP
