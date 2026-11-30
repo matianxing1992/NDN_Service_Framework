@@ -433,7 +433,9 @@ BOOST_AUTO_TEST_CASE(CarriedEpochGateBoundsCommittedRetention)
   gate.publish(1, "compress_kv.1", "sha256:" + std::string(64, 'a'));
   gate.consume(1, "compress_kv.1", "sha256:" + std::string(64, 'a'));
   gate.commit(1);
+  BOOST_CHECK_EQUAL(gate.retainedEpochs(), 1u);
   gate.releaseThrough(1);
+  BOOST_CHECK_EQUAL(gate.retainedEpochs(), 0u);
   BOOST_CHECK(!gate.produced(1, "compress_kv.1"));
   BOOST_CHECK(!gate.consumed(1, "compress_kv.1"));
   // A released epoch can never be re-published or released backwards.
@@ -449,6 +451,7 @@ BOOST_AUTO_TEST_CASE(CarriedEpochGateBoundsCommittedRetention)
   gate.commit(3);
   BOOST_CHECK_NO_THROW(gate.releaseThrough(3));
   BOOST_CHECK(gate.lastEpoch() == 3u);
+  BOOST_CHECK_EQUAL(gate.retainedEpochs(), 0u);
 }
 
 

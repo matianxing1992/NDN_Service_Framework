@@ -41,6 +41,8 @@ public:
   bool consumed(std::uint64_t epoch, const std::string& key) const;
   /** Highest epoch that produced or consumed any key. */
   std::uint64_t lastEpoch() const noexcept { return m_lastEpoch; }
+  /** Epochs still retained in memory (bounded by releaseThrough). */
+  std::size_t retainedEpochs() const noexcept { return m_epochs.size(); }
 
 private:
   struct Entry
