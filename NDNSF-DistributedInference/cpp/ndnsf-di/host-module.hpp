@@ -1,0 +1,114 @@
+#ifndef NDNSF_DI_HOST_MODULE_HPP
+#define NDNSF_DI_HOST_MODULE_HPP
+
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace ndnsf::di {
+
+/** Declared host-resident weight module (C13), for example an Engram table.
+ *
+ * The module is a read-only mapping owned by the Provider process. Multiple
+ * ranks of one node acquire the same module id and digest; the registry keeps
+ * one mapping per distinct (id, digest) so the physical pages are shared.
+ */
+struct NativeHostModuleDescriptor
+{
+  std::string moduleId;
+  /** sha256 of the full module bytes (streamed at acquire). */
+  std::string tableDigest;
+  std::uint64_t bytes = 0;
+  std::filesystem::path path;
+  /** `provider-process` or `node-shared-readonly`. */
+  std::string sharingScope = "node-shared-readonly";
+  /** Per-token gather bounds enforced by the caller. */
+  std::uint64_t rowsPerTokenMax = 0;
+  std::uint64_t bytesPerTokenMax = 0;
+  /** Memory/env budget projection. */
+  std::uint64_t hostRamBytes = 0;
+  /** Verify the digest while mapping (costly for very large tables). */
+  bool verifyDigest = true;
+
+  /** Validate identifiers, digest shape and scope. Throws std::invalid_argument. */
+  void validate() const;
+};
+
+std::string
+nativeHostModuleDescriptorJson(const NativeHostModuleDescriptor& descriptor);
+
+NativeHostModuleDescriptor
+nativeHostModuleDescriptorFromJson(const std::string& json);
+
+/** Read-only mapping of one host module with an explicit reference count. */
+class NativeHostModuleLease
+{
+public:
+  NativeHostModuleLease() = default;
+  ~NativeHostModuleLease();
+  NativeHostModuleLease(NativeHostModuleLease&&) noexcept;
+  NativeHostModuleLease& operator=(NativeHostModuleLease&&) noexcept;
+  NativeHostModuleLease(const NativeHostModuleLease&) = delete;
+  NativeHostModuleLease& operator=(const NativeHostModuleLease&) = delete;
+
+  const NativeHostModuleDescriptor& descriptor() const noexcept { return m_descriptor; }
+  /** Base pointer of the read-only mapping (never null for a valid lease). */
+  const std::uint8_t* data() const noexcept { return m_data; }
+  std::uint64_t size() const noexcept { return m_descriptor.bytes; }
+  /** Shared mapping identity; equal for leases that share physical pages. */
+  std::uint64_t mappingId() const noexcept { return m_mappingId; }
+  std::uint64_t references() const noexcept { return m_references; }
+
+  void release();
+
+private:
+  friend class NativeHostModuleRegistry;
+  NativeHostModuleDescriptor m_descriptor;
+  const std::uint8_t* m_data = nullptr;
+  std::uint64_t m_mappingId = 0;
+  std::uint64_t m_references = 0;
+  bool m_active = false;
+};
+
+/** Process-wide registry of read-only host module mappings.
+ *
+ * `acquire` returns a lease that shares the mapping of an equal
+ * (moduleId, tableDigest) descriptor, including across ranks of one Provider.
+ * `release` drops one reference and unmaps only when the last lease drains.
+ */
+class NativeHostModuleRegistry
+{
+public:
+  static NativeHostModuleRegistry& instance();
+
+  NativeHostModuleLease acquire(const NativeHostModuleDescriptor& descriptor);
+  /** Number of live mappings (diagnostics/tests). */
+  std::size_t mappingCount() const;
+  /** Total bytes currently mapped (diagnostics/tests). */
+  std::uint64_t mappedBytes() const;
+
+  NativeHostModuleRegistry(const NativeHostModuleRegistry&) = delete;
+  NativeHostModuleRegistry& operator=(const NativeHostModuleRegistry&) = delete;
+
+private:
+  NativeHostModuleRegistry() = default;
+  ~NativeHostModuleRegistry();
+  friend class NativeHostModuleLease;
+
+  struct Mapping
+  {
+    const std::uint8_t* data = nullptr;
+    std::uint64_t references = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t mappingId = 0;
+  };
+  std::map<std::pair<std::string, std::string>, Mapping> m_mappings;
+  std::uint64_t m_nextMappingId = 1;
+};
+
+} // namespace ndnsf::di
+
+#endif // NDNSF_DI_HOST_MODULE_HPP

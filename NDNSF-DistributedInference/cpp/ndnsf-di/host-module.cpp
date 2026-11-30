@@ -1,0 +1,278 @@
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/host-module.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+
+#include <fcntl.h>
+#include <openssl/evp.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace ndnsf::di {
+namespace {
+
+constexpr const char* DESCRIPTOR_SCHEMA = "ndnsf-di-host-module-v1";
+
+void
+require(bool condition, const std::string& message)
+{
+  if (!condition)
+    throw std::invalid_argument("DI_HOST_MODULE_INVALID: " + message);
+}
+
+bool
+isDigest(const std::string& value)
+{
+  if (value.size() != 71 || value.compare(0, 7, "sha256:") != 0)
+    return false;
+  return std::all_of(value.begin() + 7, value.end(), [](char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+  });
+}
+
+std::string
+sha256File(const std::filesystem::path& path)
+{
+  std::ifstream stream(path, std::ios::binary);
+  require(static_cast<bool>(stream), "cannot open '" + path.string() + "'");
+  std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> hash(EVP_MD_CTX_new(),
+                                                              EVP_MD_CTX_free);
+  require(static_cast<bool>(hash) && EVP_DigestInit_ex(hash.get(), EVP_sha256(), nullptr) == 1,
+          "cannot initialise the digest");
+  std::vector<char> buffer(1U << 20);
+  while (stream) {
+    stream.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+    const auto count = stream.gcount();
+    if (count > 0)
+      require(EVP_DigestUpdate(hash.get(), buffer.data(),
+                               static_cast<std::size_t>(count)) == 1,
+              "cannot update the digest");
+  }
+  unsigned char bytes[EVP_MAX_MD_SIZE];
+  unsigned length = 0;
+  require(EVP_DigestFinal_ex(hash.get(), bytes, &length) == 1 && length == 32,
+          "cannot finalise the digest");
+  static constexpr char HEX[] = "0123456789abcdef";
+  std::string digest = "sha256:";
+  for (unsigned index = 0; index < length; ++index) {
+    digest.push_back(HEX[bytes[index] >> 4]);
+    digest.push_back(HEX[bytes[index] & 15]);
+  }
+  return digest;
+}
+
+} // namespace
+
+void
+NativeHostModuleDescriptor::validate() const
+{
+  require(!moduleId.empty() && moduleId.size() <= 128,
+          "module id is empty or too long");
+  for (const char character : moduleId) {
+    require((character >= 'a' && character <= 'z') ||
+            (character >= 'A' && character <= 'Z') ||
+            (character >= '0' && character <= '9') ||
+            character == '.' || character == '_' || character == '-',
+            "module id has an unsupported character");
+  }
+  require(isDigest(tableDigest), "table digest is not a sha256 digest");
+  require(bytes > 0, "module byte size is zero");
+  require(!path.empty(), "module path is empty");
+  require(sharingScope == "provider-process" || sharingScope == "node-shared-readonly",
+          "module sharing scope is unsupported");
+  require(bytesPerTokenMax > 0, "bytes-per-token bound is zero");
+  require(rowsPerTokenMax > 0, "rows-per-token bound is zero");
+  require(hostRamBytes == 0 || hostRamBytes >= bytes,
+          "host RAM budget is smaller than the module");
+}
+
+std::string
+nativeHostModuleDescriptorJson(const NativeHostModuleDescriptor& descriptor)
+{
+  descriptor.validate();
+  return nativeCanonicalJson(NativeJson{
+    {"schema", std::string(DESCRIPTOR_SCHEMA)},
+    {"moduleId", descriptor.moduleId},
+    {"tableDigest", descriptor.tableDigest},
+    {"bytes", descriptor.bytes},
+    {"path", descriptor.path.string()},
+    {"sharingScope", descriptor.sharingScope},
+    {"rowsPerTokenMax", descriptor.rowsPerTokenMax},
+    {"bytesPerTokenMax", descriptor.bytesPerTokenMax},
+    {"hostRamBytes", descriptor.hostRamBytes},
+    {"verifyDigest", descriptor.verifyDigest},
+  });
+}
+
+NativeHostModuleDescriptor
+nativeHostModuleDescriptorFromJson(const std::string& json)
+{
+  const auto value = nativeParseJson(json, 8);
+  require(value.is_object() && value.size() == 10, "descriptor has an unexpected shape");
+  const auto stringField = [&value](const char* key) {
+    const auto found = value.find(key);
+    require(found != value.end() && found->is_string(),
+            std::string("field '") + key + "' is missing or not a string");
+    return found->get<std::string>();
+  };
+  const auto unsignedField = [&value](const char* key) {
+    const auto found = value.find(key);
+    require(found != value.end() && found->is_number_unsigned(),
+            std::string("field '") + key + "' is missing or not unsigned");
+    return found->get<std::uint64_t>();
+  };
+  require(stringField("schema") == DESCRIPTOR_SCHEMA, "unsupported descriptor schema");
+  NativeHostModuleDescriptor descriptor;
+  descriptor.moduleId = stringField("moduleId");
+  descriptor.tableDigest = stringField("tableDigest");
+  descriptor.bytes = unsignedField("bytes");
+  descriptor.path = std::filesystem::path(stringField("path"));
+  descriptor.sharingScope = stringField("sharingScope");
+  descriptor.rowsPerTokenMax = unsignedField("rowsPerTokenMax");
+  descriptor.bytesPerTokenMax = unsignedField("bytesPerTokenMax");
+  descriptor.hostRamBytes = unsignedField("hostRamBytes");
+  const auto verify = value.find("verifyDigest");
+  require(verify != value.end() && verify->is_boolean(),
+          "field 'verifyDigest' is missing or not a boolean");
+  descriptor.verifyDigest = verify->get<bool>();
+  descriptor.validate();
+  return descriptor;
+}
+
+NativeHostModuleLease::~NativeHostModuleLease()
+{
+  release();
+}
+
+NativeHostModuleLease::NativeHostModuleLease(NativeHostModuleLease&& other) noexcept
+  : m_descriptor(std::move(other.m_descriptor))
+  , m_data(other.m_data)
+  , m_mappingId(other.m_mappingId)
+  , m_references(other.m_references)
+  , m_active(other.m_active)
+{
+  other.m_active = false;
+  other.m_data = nullptr;
+  other.m_references = 0;
+}
+
+NativeHostModuleLease&
+NativeHostModuleLease::operator=(NativeHostModuleLease&& other) noexcept
+{
+  if (this == &other)
+    return *this;
+  release();
+  m_descriptor = std::move(other.m_descriptor);
+  m_data = other.m_data;
+  m_mappingId = other.m_mappingId;
+  m_references = other.m_references;
+  m_active = other.m_active;
+  other.m_active = false;
+  other.m_data = nullptr;
+  other.m_references = 0;
+  return *this;
+}
+
+void
+NativeHostModuleLease::release()
+{
+  if (!m_active)
+    return;
+  m_active = false;
+  auto& registry = NativeHostModuleRegistry::instance();
+  const auto key = std::make_pair(m_descriptor.moduleId, m_descriptor.tableDigest);
+  auto found = registry.m_mappings.find(key);
+  if (found == registry.m_mappings.end()) {
+    m_data = nullptr;
+    return;
+  }
+  require(found->second.references > 0, "module reference count underflow");
+  --found->second.references;
+  if (found->second.references == 0) {
+    ::munmap(const_cast<std::uint8_t*>(found->second.data),
+             static_cast<std::size_t>(found->second.bytes));
+    registry.m_mappings.erase(found);
+  }
+  m_data = nullptr;
+}
+
+NativeHostModuleRegistry::~NativeHostModuleRegistry()
+{
+  for (auto& [key, mapping] : m_mappings) {
+    (void)key;
+    if (mapping.data != nullptr)
+      ::munmap(const_cast<std::uint8_t*>(mapping.data),
+               static_cast<std::size_t>(mapping.bytes));
+  }
+  m_mappings.clear();
+}
+
+NativeHostModuleRegistry&
+NativeHostModuleRegistry::instance()
+{
+  static NativeHostModuleRegistry registry;
+  return registry;
+}
+
+NativeHostModuleLease
+NativeHostModuleRegistry::acquire(const NativeHostModuleDescriptor& descriptor)
+{
+  descriptor.validate();
+  struct stat status{};
+  require(::stat(descriptor.path.c_str(), &status) == 0 && S_ISREG(status.st_mode),
+          "module file '" + descriptor.path.string() + "' is missing or not a regular file");
+  require(static_cast<std::uint64_t>(status.st_size) == descriptor.bytes,
+          "module file size differs from the descriptor");
+  if (descriptor.verifyDigest)
+    require(sha256File(descriptor.path) == descriptor.tableDigest,
+            "module digest differs from the descriptor");
+  const auto key = std::make_pair(descriptor.moduleId, descriptor.tableDigest);
+  auto found = m_mappings.find(key);
+  if (found == m_mappings.end()) {
+    const int handle = ::open(descriptor.path.c_str(), O_RDONLY | O_CLOEXEC);
+    require(handle >= 0, "cannot open the module file for mapping");
+    void* data = ::mmap(nullptr, static_cast<std::size_t>(descriptor.bytes), PROT_READ,
+                        MAP_PRIVATE, handle, 0);
+    ::close(handle);
+    require(data != MAP_FAILED, "cannot map the module file");
+    Mapping mapping;
+    mapping.data = static_cast<const std::uint8_t*>(data);
+    mapping.references = 0;
+    mapping.bytes = descriptor.bytes;
+    mapping.mappingId = m_nextMappingId++;
+    found = m_mappings.emplace(key, mapping).first;
+  }
+  ++found->second.references;
+  NativeHostModuleLease lease;
+  lease.m_descriptor = descriptor;
+  lease.m_data = found->second.data;
+  lease.m_mappingId = found->second.mappingId;
+  lease.m_references = found->second.references;
+  lease.m_active = true;
+  return lease;
+}
+
+std::size_t
+NativeHostModuleRegistry::mappingCount() const
+{
+  return m_mappings.size();
+}
+
+std::uint64_t
+NativeHostModuleRegistry::mappedBytes() const
+{
+  std::uint64_t total = 0;
+  for (const auto& [key, mapping] : m_mappings) {
+    (void)key;
+    total += mapping.bytes;
+  }
+  return total;
+}
+
+} // namespace ndnsf::di

@@ -1,0 +1,203 @@
+// Spec273 T23a: host-resident module descriptor and registry.
+//
+// One read-only mapping per (module id, digest) is shared by every lease in the
+// process (the ranks of one Provider), the digest and size are verified before
+// mapping, and the mapping is released only after the last lease drains.
+
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/host-module.hpp"
+
+#include <boost/test/unit_test.hpp>
+
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+using namespace ndnsf::di;
+
+namespace {
+
+std::string
+digestOf(const std::vector<std::uint8_t>& bytes)
+{
+  // Table digest is validated as sha256:<64 hex>; the registry verifies the real
+  // bytes, so the test needs a genuine digest of its file.
+  const auto path = std::filesystem::temp_directory_path() / "spec273-host-module-digest.bin";
+  {
+    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+    stream.write(reinterpret_cast<const char*>(bytes.data()),
+                 static_cast<std::streamsize>(bytes.size()));
+  }
+  const auto command = std::string("sha256sum ") + path.string() + " | cut -d' ' -f1";
+  FILE* pipe = ::popen(command.c_str(), "r");
+  BOOST_REQUIRE(pipe != nullptr);
+  char buffer[65] = {0};
+  BOOST_REQUIRE(::fgets(buffer, sizeof(buffer), pipe) != nullptr);
+  ::pclose(pipe);
+  std::filesystem::remove(path);
+  return "sha256:" + std::string(buffer, 64);
+}
+
+class ScratchRoot
+{
+public:
+  ScratchRoot()
+  {
+    std::string templ = (std::filesystem::temp_directory_path() /
+                         "spec273-host-module-XXXXXX").string();
+    std::vector<char> buffer(templ.begin(), templ.end());
+    buffer.push_back('\0');
+    const char* created = ::mkdtemp(buffer.data());
+    BOOST_REQUIRE(created != nullptr);
+    m_path = created;
+  }
+  ~ScratchRoot()
+  {
+    std::error_code error;
+    std::filesystem::remove_all(m_path, error);
+  }
+  ScratchRoot(const ScratchRoot&) = delete;
+  ScratchRoot& operator=(const ScratchRoot&) = delete;
+  const std::filesystem::path& path() const { return m_path; }
+
+private:
+  std::filesystem::path m_path;
+};
+
+NativeHostModuleDescriptor
+descriptor(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes)
+{
+  NativeHostModuleDescriptor value;
+  value.moduleId = "deepseek.engram.l1";
+  value.tableDigest = digestOf(bytes);
+  value.bytes = bytes.size();
+  value.path = path;
+  value.rowsPerTokenMax = 24;
+  value.bytesPerTokenMax = 12288;
+  value.hostRamBytes = bytes.size();
+  value.verifyDigest = true;
+  return value;
+}
+
+class RegistryReset
+{
+public:
+  ~RegistryReset()
+  {
+    // Leases own their references; this is only a guard for early test aborts.
+    BOOST_CHECK_EQUAL(NativeHostModuleRegistry::instance().mappingCount(), 0u);
+  }
+};
+
+} // namespace
+
+BOOST_AUTO_TEST_SUITE(Spec273HostModule)
+
+BOOST_AUTO_TEST_CASE(DescriptorRoundTripsAndValidates)
+{
+  ScratchRoot scratch;
+  const auto path = scratch.path() / "table.bin";
+  const std::vector<std::uint8_t> bytes(4096, 0x7a);
+  {
+    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+    stream.write(reinterpret_cast<const char*>(bytes.data()),
+                 static_cast<std::streamsize>(bytes.size()));
+  }
+  const auto value = descriptor(path, bytes);
+  const auto wire = nativeHostModuleDescriptorJson(value);
+  const auto decoded = nativeHostModuleDescriptorFromJson(wire);
+  BOOST_CHECK_EQUAL(decoded.moduleId, value.moduleId);
+  BOOST_CHECK_EQUAL(decoded.tableDigest, value.tableDigest);
+  BOOST_CHECK_EQUAL(decoded.bytes, value.bytes);
+  BOOST_CHECK_EQUAL(nativeHostModuleDescriptorJson(decoded), wire);
+
+  auto badDigest = value;
+  badDigest.tableDigest = "sha256:nothex";
+  BOOST_CHECK_THROW(badDigest.validate(), std::invalid_argument);
+  auto badScope = value;
+  badScope.sharingScope = "cluster";
+  BOOST_CHECK_THROW(badScope.validate(), std::invalid_argument);
+  auto noBudget = value;
+  noBudget.bytesPerTokenMax = 0;
+  BOOST_CHECK_THROW(noBudget.validate(), std::invalid_argument);
+  auto tooSmall = value;
+  tooSmall.hostRamBytes = value.bytes - 1;
+  BOOST_CHECK_THROW(tooSmall.validate(), std::invalid_argument);
+  std::string unknownKey = wire;
+  const auto position = unknownKey.find("\"moduleId\"");
+  BOOST_REQUIRE(position != std::string::npos);
+  unknownKey.insert(position, "\"unknown\":1,");
+  BOOST_CHECK_THROW(nativeHostModuleDescriptorFromJson(unknownKey), std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(EqualModulesShareOneReadOnlyMapping)
+{
+  ScratchRoot scratch;
+  const auto path = scratch.path() / "table.bin";
+  const std::vector<std::uint8_t> bytes(8192, 0x11);
+  {
+    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+    stream.write(reinterpret_cast<const char*>(bytes.data()),
+                 static_cast<std::streamsize>(bytes.size()));
+  }
+  const auto value = descriptor(path, bytes);
+  auto& registry = NativeHostModuleRegistry::instance();
+  const auto before = registry.mappingCount();
+  {
+    auto first = registry.acquire(value);
+    auto second = registry.acquire(value);
+    BOOST_CHECK_EQUAL(first.size(), bytes.size());
+    BOOST_CHECK_EQUAL(first.data(), second.data());
+    BOOST_CHECK_EQUAL(first.mappingId(), second.mappingId());
+    BOOST_CHECK_EQUAL(registry.mappingCount(), before + 1);
+    BOOST_CHECK_EQUAL(registry.mappedBytes(), bytes.size());
+    BOOST_CHECK_EQUAL(static_cast<char>(first.data()[0]), 0x11);
+    first.release();
+    BOOST_CHECK_EQUAL(registry.mappingCount(), before + 1);  // second still holds it
+    BOOST_CHECK_EQUAL(static_cast<char>(second.data()[7]), 0x11);
+  }
+  BOOST_CHECK_EQUAL(registry.mappingCount(), before);
+  BOOST_CHECK_EQUAL(registry.mappedBytes(), 0u);
+}
+
+BOOST_AUTO_TEST_CASE(BadFilesAndDigestsFailBeforeMapping)
+{
+  ScratchRoot scratch;
+  const auto path = scratch.path() / "table.bin";
+  const std::vector<std::uint8_t> bytes(1024, 0x22);
+  {
+    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+    stream.write(reinterpret_cast<const char*>(bytes.data()),
+                 static_cast<std::streamsize>(bytes.size()));
+  }
+  auto& registry = NativeHostModuleRegistry::instance();
+  const auto before = registry.mappingCount();
+
+  auto wrongDigest = descriptor(path, bytes);
+  wrongDigest.tableDigest = "sha256:" + std::string(64, 'a');
+  BOOST_CHECK_THROW(registry.acquire(wrongDigest), std::invalid_argument);
+  BOOST_CHECK_EQUAL(registry.mappingCount(), before);
+
+  auto wrongSize = descriptor(path, bytes);
+  wrongSize.bytes = bytes.size() + 1;
+  BOOST_CHECK_THROW(registry.acquire(wrongSize), std::invalid_argument);
+  BOOST_CHECK_EQUAL(registry.mappingCount(), before);
+
+  auto missing = descriptor(path, bytes);
+  missing.path = scratch.path() / "missing.bin";
+  BOOST_CHECK_THROW(registry.acquire(missing), std::invalid_argument);
+  BOOST_CHECK_EQUAL(registry.mappingCount(), before);
+
+  // Explicitly disabling verification maps the bytes without the digest check;
+  // the flag is the only way to skip it and is part of the descriptor identity.
+  auto unverified = descriptor(path, bytes);
+  unverified.verifyDigest = false;
+  unverified.tableDigest = wrongDigest.tableDigest;
+  auto lease = registry.acquire(unverified);
+  BOOST_CHECK_EQUAL(lease.size(), bytes.size());
+  lease.release();
+  BOOST_CHECK_EQUAL(registry.mappingCount(), before);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
