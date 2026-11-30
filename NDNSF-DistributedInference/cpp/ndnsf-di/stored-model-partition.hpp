@@ -4,6 +4,8 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-manifest.hpp"
 
 #include <cstdint>
+#include <map>
+#include <string>
 #include <vector>
 
 namespace ndnsf::di {
@@ -58,6 +60,20 @@ void
 nativeValidateStoredModelPartitionAgainstManifest(
   const NativeStoredModelObjectPartitionPlan& plan,
   const NativeStoredModelManifest& manifest);
+
+/** Exact object-identity coverage of an object partition.
+ *
+ * `objectIdsByPart` is the ordered object-id list of every part and
+ * `objectBytes` the sealed plaintext byte size of each object. Every part's
+ * declared bytes must equal the sum of its objects, no object may appear twice
+ * and the union must cover every sealed object exactly once; a short-fill or a
+ * swapped object cannot pass on shape alone.
+ */
+void
+nativeValidateStoredModelPartitionCoverage(
+  const NativeStoredModelObjectPartitionPlan& plan,
+  const std::vector<std::vector<std::string>>& objectIdsByPart,
+  const std::map<std::string, std::uint64_t>& objectBytes);
 
 NativeStoredModelObjectPartitionPlan
 nativePlanStoredModelPartitionByObjects(const std::vector<std::uint64_t>& objectBytes,

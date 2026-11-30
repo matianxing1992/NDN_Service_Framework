@@ -49,10 +49,19 @@ BOOST_AUTO_TEST_CASE(ExactAndSmallPlansStayExact)
 
   const auto remainder = nativePlanStoredModelPartition(10, 4, 1);
   BOOST_REQUIRE_EQUAL(remainder.partBytes.size(), 3u);
-  // Even split with the remainder on the last part.
-  BOOST_CHECK_EQUAL(remainder.partBytes.at(0), 3u);
+  // The remainder is spread over the first parts so no part exceeds the limit.
+  BOOST_CHECK_EQUAL(remainder.partBytes.at(0), 4u);
   BOOST_CHECK_EQUAL(remainder.partBytes.at(1), 3u);
-  BOOST_CHECK_EQUAL(remainder.partBytes.at(2), 4u);
+  BOOST_CHECK_EQUAL(remainder.partBytes.at(2), 3u);
+  // 14/4 used to reject a feasible input by putting 5 bytes on the last part.
+  const auto feasible = nativePlanStoredModelPartition(14, 4, 4);
+  BOOST_REQUIRE_EQUAL(feasible.partBytes.size(), 4u);
+  for (const auto bytes : feasible.partBytes)
+    BOOST_CHECK_LE(bytes, 4u);
+  BOOST_CHECK_EQUAL(feasible.partBytes.at(0), 4u);
+  BOOST_CHECK_EQUAL(feasible.partBytes.at(1), 4u);
+  BOOST_CHECK_EQUAL(feasible.partBytes.at(2), 3u);
+  BOOST_CHECK_EQUAL(feasible.partBytes.at(3), 3u);
 }
 
 BOOST_AUTO_TEST_CASE(ImpossibleOrInvalidPlansAreRejected)
@@ -143,6 +152,35 @@ BOOST_AUTO_TEST_CASE(ObjectPlanMustMatchTheSealedManifestParts)
   fewerParts.partBytes.pop_back();
   fewerParts.objectsPerPart.pop_back();
   BOOST_CHECK_THROW(nativeValidateStoredModelPartitionAgainstManifest(fewerParts, manifest),
+                    std::invalid_argument);
+}
+
+
+BOOST_AUTO_TEST_CASE(CoverageValidationRejectsShortFillAndSwappedObjects)
+{
+  const std::vector<std::uint64_t> objects = {400, 600, 400, 600};
+  const auto plan = nativePlanStoredModelPartitionByObjects(objects, 1000, 2);
+  const std::vector<std::vector<std::string>> idsByPart = {{"a", "b"}, {"c", "d"}};
+  const std::map<std::string, std::uint64_t> bytes = {
+    {"a", 400}, {"b", 600}, {"c", 400}, {"d", 600}};
+  BOOST_CHECK_NO_THROW(nativeValidateStoredModelPartitionCoverage(plan, idsByPart, bytes));
+
+  // A short-filled part (declared bytes smaller than its objects) is rejected.
+  auto shortFill = plan;
+  shortFill.partBytes.at(0) = 900;
+  BOOST_CHECK_THROW(nativeValidateStoredModelPartitionCoverage(shortFill, idsByPart, bytes),
+                    std::invalid_argument);
+  // An object appearing twice is rejected even when the shape matches.
+  const std::vector<std::vector<std::string>> duplicate = {{"a", "b"}, {"b", "d"}};
+  BOOST_CHECK_THROW(nativeValidateStoredModelPartitionCoverage(plan, duplicate, bytes),
+                    std::invalid_argument);
+  // Missing coverage is rejected.
+  const std::vector<std::vector<std::string>> missing = {{"a", "b"}, {"c"}};
+  BOOST_CHECK_THROW(nativeValidateStoredModelPartitionCoverage(plan, missing, bytes),
+                    std::invalid_argument);
+  // An unknown object has no sealed byte size.
+  const std::vector<std::vector<std::string>> unknown = {{"a", "x"}, {"c", "d"}};
+  BOOST_CHECK_THROW(nativeValidateStoredModelPartitionCoverage(plan, unknown, bytes),
                     std::invalid_argument);
 }
 

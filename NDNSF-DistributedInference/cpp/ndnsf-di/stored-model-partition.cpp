@@ -1,6 +1,9 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-partition.hpp"
 
+#include <map>
+#include <set>
 #include <stdexcept>
+#include <string>
 
 namespace ndnsf::di {
 namespace {
@@ -28,13 +31,44 @@ nativePlanStoredModelPartition(std::uint64_t totalBytes, std::uint64_t maxPartBy
   NativeStoredModelPartitionPlan plan;
   plan.totalBytes = totalBytes;
   plan.maxPartBytes = maxPartBytes;
+  // Spread the remainder over the first parts so no part exceeds the limit
+  // (putting it all on the last part would reject feasible inputs such as 14/4).
   const auto base = totalBytes / parts;
+  const auto remainder = totalBytes % parts;
   for (std::uint64_t index = 0; index < parts; ++index) {
-    const auto bytes = index + 1 == parts ? totalBytes - base * index : base;
+    const auto bytes = base + (index < remainder ? 1 : 0);
     require(bytes <= maxPartBytes, "a part exceeds the material limit");
     plan.partBytes.push_back(bytes);
   }
   return plan;
+}
+
+void
+nativeValidateStoredModelPartitionCoverage(
+  const NativeStoredModelObjectPartitionPlan& plan,
+  const std::vector<std::vector<std::string>>& objectIdsByPart,
+  const std::map<std::string, std::uint64_t>& objectBytes)
+{
+  require(plan.partBytes.size() == objectIdsByPart.size(),
+          "the coverage part count differs from the publication plan");
+  require(plan.objectsPerPart.size() == objectIdsByPart.size(),
+          "the coverage object counts are incomplete");
+  std::set<std::string> covered;
+  for (std::size_t index = 0; index < objectIdsByPart.size(); ++index) {
+    std::uint64_t partBytes = 0;
+    for (const auto& id : objectIdsByPart.at(index)) {
+      const auto bytes = objectBytes.find(id);
+      require(bytes != objectBytes.end(), "object '" + id + "' has no sealed byte size");
+      require(covered.insert(id).second, "object '" + id + "' appears in two parts");
+      partBytes += bytes->second;
+    }
+    require(plan.objectsPerPart.at(index) == objectIdsByPart.at(index).size(),
+            "part " + std::to_string(index) + " object count differs from its ids");
+    require(plan.partBytes.at(index) == partBytes,
+            "part " + std::to_string(index) + " bytes differ from its object sizes");
+  }
+  require(covered.size() == objectBytes.size(),
+          "the partition does not cover every sealed object");
 }
 
 void
