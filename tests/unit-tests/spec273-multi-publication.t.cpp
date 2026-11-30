@@ -1397,6 +1397,25 @@ BOOST_AUTO_TEST_CASE(SealedHandleReopensAcrossAFreshStoreAfterResume)
     BOOST_CHECK_EQUAL(recovered.manifestDigest, completed.manifestDigest);
     BOOST_REQUIRE_EQUAL(recovered.handle.parts.size(), 2u);
   }
+  {
+    // A wrong retained part key is refused before the recovery republishes.
+    DiskRepository store(objectsPath);
+    std::size_t republished = 0;
+    const auto publisher = [&] (const NativeStoredModelPart& part) {
+      ++republished;
+      return publishWeightPart(keys, store, part.partId);
+    };
+    auto wrongPart2 = secondPart.handle;
+    wrongPart2.masterKey.front() ^= 1;
+    const std::map<std::string, NativeStoredModelHandle> wrongRetained = {
+      {"1", resumedHandle}, {"2", wrongPart2}};
+    BOOST_CHECK_THROW(nativePublishStoredModelMultiPart(
+                        keys, ndn::Name("/ndnsf/spec273/publisher"),
+                        ndn::Name("/ndnsf/spec273/repo"), metaPrefix, manifest,
+                        journalPath, publisher, store.io(), &wrongRetained, &metaState),
+                      std::exception);
+    BOOST_CHECK_EQUAL(republished, 0u);
+  }
   // A second fresh store instance reopens the model only from the sealed handle.
   DiskRepository fresh(objectsPath);
   const auto handle = nativeLoadSealedStoredModelHandle(metaHandlePath, resolver);
