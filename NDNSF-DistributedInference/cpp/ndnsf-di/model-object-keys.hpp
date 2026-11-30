@@ -126,10 +126,24 @@ struct NativeModelObjectPartSelection
  * key index decides which objects belong to each part. A role without a
  * declared part, a duplicate role or an empty role list fails closed.
  */
+/** Validate that a requested object set is exactly scoped to the assigned roles.
+ *
+ * The requested names (for example the objects a sealed plan says it will read)
+ * must all belong to the roles' manifest parts; any object owned by another part
+ * is rejected, so a role cannot widen its own read set by naming foreign
+ * objects. The check does not mutate the index.
+ */
+void
+nativeValidateModelObjectSelectionForRoles(const NativeModelObjectKeyIndexV2& index,
+                                           const NativeStoredModelManifest& manifest,
+                                           const std::vector<std::string>& roles,
+                                           const std::vector<std::string>& requestedObjects);
+
 NativeModelObjectPartSelection
 nativeSelectModelObjectPartsForRoles(const NativeModelObjectKeyIndexV2& index,
                                      const NativeStoredModelManifest& manifest,
                                      const std::vector<std::string>& roles);
+
 
 NativeModelObjectPartSelection
 nativeSelectModelObjectPartsForAssignment(const NativeModelObjectKeyIndexV2& index,

@@ -1022,4 +1022,32 @@ BOOST_AUTO_TEST_CASE(MetadataReopenReconcilesTheAuthenticatedModelDigest)
     });
 }
 
+
+BOOST_AUTO_TEST_CASE(RequestedObjectsMustBelongToTheAssignedRoles)
+{
+  auto manifest = makeManifest();
+  manifest.parts[0].rootWireDigest = digest('a');
+  manifest.parts[1].rootWireDigest = digest('b');
+  const auto index = makeKeyIndexV2();
+  const std::vector<std::string> stage0 = {"/deepseek/spec273/pipeline/stage/0"};
+  const std::string part1Object = "/ndnsf/spec273/model/part-1/object-a";
+  const std::string part2Object = "/ndnsf/spec273/model/part-2/object-b";
+
+  BOOST_CHECK_NO_THROW(nativeValidateModelObjectSelectionForRoles(
+    index, manifest, stage0, {part1Object}));
+  // A role cannot widen its read set to another part's object.
+  BOOST_CHECK_EXCEPTION(
+    nativeValidateModelObjectSelectionForRoles(index, manifest, stage0, {part2Object}),
+    std::invalid_argument,
+    [](const std::exception& error) {
+      return std::string(error.what()).find("FOREIGN_OBJECT") != std::string::npos;
+    });
+  BOOST_CHECK_THROW(nativeValidateModelObjectSelectionForRoles(
+                      index, manifest, stage0, {"/ndnsf/unknown/object"}),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(nativeValidateModelObjectSelectionForRoles(
+                      index, manifest, stage0, {part1Object, part1Object}),
+                    std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

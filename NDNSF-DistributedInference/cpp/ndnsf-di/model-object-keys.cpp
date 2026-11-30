@@ -809,6 +809,24 @@ nativeFetchAndOpenStoredModelObjectCurrent(
 }
 
 
+void
+nativeValidateModelObjectSelectionForRoles(const NativeModelObjectKeyIndexV2& index,
+                                           const NativeStoredModelManifest& manifest,
+                                           const std::vector<std::string>& roles,
+                                           const std::vector<std::string>& requestedObjects)
+{
+  const auto selection = nativeSelectModelObjectPartsForRoles(index, manifest, roles);
+  std::set<std::string> wanted;
+  for (const auto& name : requestedObjects) {
+    if (name.empty() || !wanted.insert(name).second)
+      throw std::invalid_argument("MODEL_OBJECT_SELECTION_INVALID: " + name);
+  }
+  for (const auto& name : wanted) {
+    if (selection.objectNames.count(name) == 0)
+      throw std::invalid_argument("MODEL_OBJECT_SELECTION_FOREIGN_OBJECT: " + name);
+  }
+}
+
 NativeModelObjectPartSelection
 nativeSelectModelObjectPartsForRoles(const NativeModelObjectKeyIndexV2& index,
                                      const NativeStoredModelManifest& manifest,
