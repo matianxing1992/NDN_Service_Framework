@@ -1180,6 +1180,22 @@ BOOST_AUTO_TEST_CASE(MultiPartHandleCarriesPartKeys)
     part.validate();
   }
   BOOST_CHECK_EQUAL(result.handle.partReferences().size(), 2u);
+  // An object selects the part handle that owns its publication prefix.
+  for (const auto& part : result.handle.parts) {
+    NativeStoredModelHandle partHandle;
+    static_cast<NativeStoredModelReference&>(partHandle) = part.publication;
+    partHandle.masterKey = part.masterKey;
+    const auto catalog = nativeLoadStoredModelCatalog(partHandle, repository.io());
+    for (const auto& object : catalog.objects()) {
+      const auto selected = result.handle.objectHandle(object.second.object.name);
+      BOOST_CHECK(selected.masterKey == part.masterKey);
+      const auto plaintext = nativeReadStoredModelObject(selected, catalog, object.first,
+                                                         repository.io());
+      BOOST_CHECK(!plaintext.empty());
+    }
+  }
+  BOOST_CHECK_THROW(result.handle.objectHandle(ndn::Name("/unrelated/object")),
+                    std::exception);
   // A v1 handle degrades to one implicit part without inventing extra keys.
   auto legacy = result.handle;
   legacy.parts.clear();

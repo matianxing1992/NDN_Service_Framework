@@ -340,6 +340,26 @@ decodeHandleMetadata(const NativeJson& metadata, NativeStoredModelHandle& handle
 
 } // namespace
 
+NativeStoredModelHandle
+NativeStoredModelHandle::objectHandle(const ndn::Name& objectName) const
+{
+  validate();
+  if (parts.empty())
+    return *this;
+  for (const auto& part : parts) {
+    const auto prefix = part.publication.rootName.getPrefix(-1);
+    if (prefix.isPrefixOf(objectName)) {
+      NativeStoredModelHandle handle;
+      static_cast<NativeStoredModelReference&>(handle) = part.publication;
+      handle.masterKey = part.masterKey;
+      handle.validate();
+      return handle;
+    }
+  }
+  require(false);
+  return *this;
+}
+
 void
 nativeExportStoredModelHandle(const NativeStoredModelHandle& handle,
                               const std::filesystem::path& destination)

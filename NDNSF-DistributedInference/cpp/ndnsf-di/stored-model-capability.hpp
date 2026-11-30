@@ -55,6 +55,10 @@ struct NativeStoredModelHandle : NativeStoredModelReference
   void validate() const;
   /** Effective part list: v1 handles degrade to one implicit part (read-only). */
   std::vector<NativeStoredModelPartReference> partReferences() const;
+  /** Handle (publication reference + part key) that owns `objectName`.
+   *  A v1 handle returns itself; a v2 handle selects the part whose publication
+   *  prefix contains the object, failing closed when no part matches. */
+  NativeStoredModelHandle objectHandle(const ndn::Name& objectName) const;
 };
 
 /** Atomic private-file export. The parent directory must already exist. */
