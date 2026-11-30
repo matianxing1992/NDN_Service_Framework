@@ -797,4 +797,45 @@ BOOST_AUTO_TEST_CASE(MissingPartWireFailsTheFreshReopen)
   BOOST_CHECK_EQUAL(reopened.parts.size(), 2u);
 }
 
+
+BOOST_AUTO_TEST_CASE(AssignmentScopedPartSelectionReadsOnlyItsObjects)
+{
+  auto manifest = makeManifest();
+  manifest.parts[0].rootWireDigest = digest('a');
+  manifest.parts[1].rootWireDigest = digest('b');
+  const auto index = makeKeyIndexV2();
+
+  const auto first = nativeSelectModelObjectPartsForAssignment(index, manifest, {"1"});
+  BOOST_CHECK_EQUAL(first.objectNames.size(), 1u);
+  BOOST_CHECK(first.objectNames.count("/ndnsf/spec273/model/part-1/object-a") == 1);
+  BOOST_CHECK(first.objectNames.count("/ndnsf/spec273/model/part-2/object-b") == 0);
+  BOOST_CHECK_EQUAL(first.rootWireDigestByPartId.size(), 1u);
+  BOOST_CHECK_EQUAL(first.rootWireDigestByPartId.at("1"), digest('a'));
+
+  const auto both = nativeSelectModelObjectPartsForAssignment(index, manifest, {"1", "2"});
+  BOOST_CHECK_EQUAL(both.objectNames.size(), 2u);
+  BOOST_CHECK_EQUAL(both.rootWireDigestByPartId.size(), 2u);
+
+  BOOST_CHECK_THROW(nativeSelectModelObjectPartsForAssignment(index, manifest, {}),
+                    std::invalid_argument);
+  BOOST_CHECK_EXCEPTION(
+    nativeSelectModelObjectPartsForAssignment(index, manifest, {"3"}),
+    std::invalid_argument,
+    [](const std::exception& error) {
+      return std::string(error.what()).find("UNDECLARED") != std::string::npos;
+    });
+
+  auto wrongPinnedDigest = index;
+  wrongPinnedDigest.rootWireDigestByPartId["1"] = digest('c');
+  BOOST_CHECK_THROW(
+    nativeSelectModelObjectPartsForAssignment(wrongPinnedDigest, manifest, {"1"}),
+    std::invalid_argument);
+
+  auto wrongObjectDigest = index;
+  wrongObjectDigest.partByObjectName.begin()->second.partRootWireDigest = digest('e');
+  BOOST_CHECK_THROW(
+    nativeSelectModelObjectPartsForAssignment(wrongObjectDigest, manifest, {"1"}),
+    std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

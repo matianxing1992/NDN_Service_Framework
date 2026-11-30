@@ -3,6 +3,7 @@
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeGroupKeyAdmission.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPreparation.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-manifest.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-repository.hpp"
 #include "ndn-service-framework/ServiceProvider.hpp"
 
@@ -102,6 +103,25 @@ nativeStoredModelObjectKeyAssociatedDataV2(const NativeJson& context,
   const NativeStoredModelReference& publication,
   const NativeModelObjectPartBinding& part,
   const NativeStoredModelIndexedObject& object, const ndn::Name& forwardingHint);
+
+/** Assignment-scoped object selection from the V2 part table.
+ *
+ * A selected Provider reads only the objects bound to its admitted weight part,
+ * and the part digest it pins must equal the manifest's declared root wire
+ * digest. Unselected parts' objects are never returned; a selection that names
+ * an undeclared part, or an object bound to a part that cannot be matched to the
+ * manifest, fails closed.
+ */
+struct NativeModelObjectPartSelection
+{
+  std::set<std::string> objectNames;
+  std::map<std::string, std::string> rootWireDigestByPartId;
+};
+
+NativeModelObjectPartSelection
+nativeSelectModelObjectPartsForAssignment(const NativeModelObjectKeyIndexV2& index,
+                                          const NativeStoredModelManifest& manifest,
+                                          const std::set<std::string>& selectedPartIds);
 
 std::set<std::string>
 nativeSelectModelObjectKeyDataNames(const NativeModelObjectKeyIndexV1& index,

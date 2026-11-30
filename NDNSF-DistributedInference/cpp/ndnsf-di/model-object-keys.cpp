@@ -808,4 +808,46 @@ nativeFetchAndOpenStoredModelObjectCurrent(
   return ndn::Buffer(plaintext.begin(), plaintext.end());
 }
 
+
+NativeModelObjectPartSelection
+nativeSelectModelObjectPartsForAssignment(const NativeModelObjectKeyIndexV2& index,
+                                          const NativeStoredModelManifest& manifest,
+                                          const std::set<std::string>& selectedPartIds)
+{
+  nativeValidateStoredModelManifest(manifest);
+  nativeValidateModelObjectKeyIndexV2(index);
+  if (selectedPartIds.empty())
+    throw std::invalid_argument("MODEL_OBJECT_PART_SELECTION_EMPTY");
+  std::map<std::string, std::string> manifestDigestByPart;
+  for (const auto& part : manifest.parts)
+    manifestDigestByPart.emplace(part.partId, part.rootWireDigest);
+  NativeModelObjectPartSelection selection;
+  for (const auto& partId : selectedPartIds) {
+    const auto digest = manifestDigestByPart.find(partId);
+    if (digest == manifestDigestByPart.end())
+      throw std::invalid_argument("MODEL_OBJECT_PART_SELECTION_UNDECLARED: " + partId);
+    const auto pinned = index.rootWireDigestByPartId.find(partId);
+    if (pinned == index.rootWireDigestByPartId.end() ||
+        pinned->second != digest->second)
+      throw std::invalid_argument("MODEL_OBJECT_PART_SELECTION_DIGEST_MISMATCH: " + partId);
+    selection.rootWireDigestByPartId.emplace(partId, digest->second);
+  }
+  for (const auto& [objectName, binding] : index.partByObjectName) {
+    if (selectedPartIds.count(binding.partId) == 0)
+      continue;
+    const auto digest = manifestDigestByPart.find(binding.partId);
+    if (digest == manifestDigestByPart.end())
+      throw std::invalid_argument("MODEL_OBJECT_PART_SELECTION_UNDECLARED_OBJECT_PART: " +
+                                  objectName);
+    if (!binding.partRootWireDigest.empty() &&
+        binding.partRootWireDigest != digest->second)
+      throw std::invalid_argument("MODEL_OBJECT_PART_SELECTION_OBJECT_DIGEST_MISMATCH: " +
+                                  objectName);
+    selection.objectNames.insert(objectName);
+  }
+  if (selection.objectNames.empty())
+    throw std::invalid_argument("MODEL_OBJECT_PART_SELECTION_HAS_NO_OBJECT");
+  return selection;
+}
+
 } // namespace ndnsf::di
