@@ -404,20 +404,34 @@ main(int argc, char** argv)
     }
     const auto publishSeconds = secondsSince(publishStart);
 
+    // C11: the private handle is exported after the meta part is durable. Reopen
+    // from the sealed file so the read passes depend only on that capability.
+    const auto handlePath = workdir / "handle.sealed";
+    const NativeFileProtectionKey protection{"spec273-probe-key",
+                                             std::vector<std::uint8_t>(32, 0x33)};
+    nativeExportSealedStoredModelHandle(published.handle, handlePath, protection);
+    const auto resolver = [] (const std::string& keyId) {
+      if (keyId != "spec273-probe-key")
+        return std::optional<std::vector<std::uint8_t>>{};
+      return std::optional<std::vector<std::uint8_t>>(std::vector<std::uint8_t>(32, 0x33));
+    };
+    const auto sealedHandle = nativeLoadSealedStoredModelHandle(handlePath, resolver);
+    const auto handleBytes = readFile(handlePath.string());
+
     // Fresh store instance: release the writer (and its sqlite authority lock)
     // before opening the same persistent store again.
     repository.reset();
     auto reopened = makeRepository(workdir);
     const auto readStart = std::chrono::steady_clock::now();
-    const auto reopenedManifest = nativeLoadStoredModelManifest(published.handle,
+    const auto reopenedManifest = nativeLoadStoredModelManifest(sealedHandle,
                                                                reopened->io());
     std::uint64_t readBytes = 0;
     std::uint64_t mismatches = 0;
     for (std::size_t index = 0; index < sourcesByPart.size(); ++index) {
       NativeStoredModelHandle partHandle;
       static_cast<NativeStoredModelReference&>(partHandle) =
-        published.handle.parts.at(index).publication;
-      partHandle.masterKey = published.handle.parts.at(index).masterKey;
+        sealedHandle.parts.at(index).publication;
+      partHandle.masterKey = sealedHandle.parts.at(index).masterKey;
       const auto catalog = nativeLoadStoredModelCatalog(partHandle, reopened->io());
       for (const auto& source : sourcesByPart[index]) {
         const auto plaintext = nativeReadStoredModelObject(partHandle, catalog, source.id,
@@ -437,8 +451,8 @@ main(int argc, char** argv)
     for (std::size_t index = 0; index < sourcesByPart.size(); ++index) {
       NativeStoredModelHandle partHandle;
       static_cast<NativeStoredModelReference&>(partHandle) =
-        published.handle.parts.at(index).publication;
-      partHandle.masterKey = published.handle.parts.at(index).masterKey;
+        sealedHandle.parts.at(index).publication;
+      partHandle.masterKey = sealedHandle.parts.at(index).masterKey;
       const auto catalog = nativeLoadStoredModelCatalog(partHandle, reopened->io());
       for (const auto& source : sourcesByPart[index]) {
         const auto plaintext = nativeReadStoredModelObject(partHandle, catalog, source.id,
@@ -474,6 +488,8 @@ main(int argc, char** argv)
               << ",\"warmReadMbPerSecond\":" << warmMbps
               << ",\"interrupted\":" << (interrupt ? "true" : "false")
               << ",\"store\":" << (useRepoCore ? "\"repocore\"" : "\"disk\"")
+              << ",\"handleBytes\":" << handleBytes.size()
+              << ",\"sealedHandleParts\":" << sealedHandle.parts.size()
               << ",\"readMismatches\":" << mismatches
               << ",\"warmReadMismatches\":" << warmMismatches << "}\n";
     return (mismatches == 0 && warmMismatches == 0) ? 0 : 1;
