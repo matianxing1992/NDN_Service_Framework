@@ -505,6 +505,28 @@ nativeDeepSeekTensorDegrees(const DeepSeekV41Facts& facts, const NativeJson& spl
   return result;
 }
 
+void
+nativeValidateCarriedConsumerPorts(
+  const std::vector<DeepSeekV41CarriedPlanSlot>& slots,
+  const std::map<std::string,
+    std::map<std::string, DeepSeekV41CarriedOutputContract>>& consumerInputs)
+{
+  for (const auto& slot : slots) {
+    for (const auto& consumerRole : slot.consumerRoles) {
+      const auto role = consumerInputs.find(consumerRole);
+      if (role == consumerInputs.end())
+        fail("carried input '" + slot.name + "' has no sealed input contract for role '" +
+             consumerRole + "'");
+      const auto port = role->second.find(slot.name);
+      if (port == role->second.end())
+        continue;  // the remote slot itself declares the consumer's input
+      if (port->second.dtype != slot.dtype || port->second.shape != slot.shape)
+        fail("carried input '" + slot.name + "' conflicts with the sealed consumer port of '" +
+             consumerRole + "'");
+    }
+  }
+}
+
 std::vector<DeepSeekV41CarriedPlanSlot>
 nativeDeepSeekCarriedPlanSlots(const DeepSeekV41Facts& facts, std::uint64_t cut,
                                const std::map<std::string,
@@ -1583,6 +1605,25 @@ buildDeepSeekV41ExecutionPlan(const DeepSeekV41Facts& facts,
     }
     const auto carried = nativeDeepSeekCarriedPlanSlots(facts, cut, roleRanges, roleOutputs,
                                                         carriedPhysical);
+    // The consumer's sealed graph inputs must not disagree with the carried
+    // tensor (an absent port is fine: the remote step slot supplies it).
+    std::map<std::string,
+      std::map<std::string, DeepSeekV41CarriedOutputContract>> consumerInputs;
+    for (const auto& roleName : plan.roles) {
+      auto& contracts = consumerInputs[roleName];
+      for (const auto& port : preparedRole(roles, roleName).expectedInputs) {
+        DeepSeekV41CarriedOutputContract contract;
+        contract.dtype = port.dtype;
+        for (const auto& dimension : port.shape) {
+          if (const auto* value = std::get_if<std::int64_t>(&dimension))
+            contract.shape.push_back(*value);
+          else
+            fail("consumer input '" + port.name + "' has a non-integer dimension");
+        }
+        contracts.emplace(port.name, std::move(contract));
+      }
+    }
+    nativeValidateCarriedConsumerPorts(carried, consumerInputs);
     for (const auto& slot : carried) {
       auto& producerStep = [&] () -> NativeExecutionStepSpec& {
         for (auto& step : plan.steps) {

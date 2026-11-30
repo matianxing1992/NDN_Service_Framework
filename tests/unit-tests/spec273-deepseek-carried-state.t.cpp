@@ -451,4 +451,34 @@ BOOST_AUTO_TEST_CASE(CarriedEpochGateBoundsCommittedRetention)
   BOOST_CHECK(gate.lastEpoch() == 3u);
 }
 
+
+BOOST_AUTO_TEST_CASE(CarriedPortsMustAgreeWithTheConsumerContracts)
+{
+  DeepSeekV41CarriedPlanSlot slot;
+  slot.name = "carried.compress_kv.1";
+  slot.dtype = "bfloat16";
+  slot.shape = {4, 64};
+  slot.producerRole = "stage0";
+  slot.consumerRoles = {"stage1"};
+  using Contracts = std::map<std::string, DeepSeekV41CarriedOutputContract>;
+  const std::map<std::string, Contracts> matching = {
+    {"stage0", {}}, {"stage1", {{"carried.compress_kv.1", {"bfloat16", {4, 64}}}}}};
+  BOOST_CHECK_NO_THROW(nativeValidateCarriedConsumerPorts({slot}, matching));
+  // An absent consumer port is legal: the remote slot supplies it.
+  const std::map<std::string, Contracts> absent = {{"stage0", {}}, {"stage1", {}}};
+  BOOST_CHECK_NO_THROW(nativeValidateCarriedConsumerPorts({slot}, absent));
+  // A same-name port with another dtype/shape is a conflict.
+  const std::map<std::string, Contracts> conflicting = {
+    {"stage0", {}}, {"stage1", {{"carried.compress_kv.1", {"float32", {4, 64}}}}}};
+  BOOST_CHECK_EXCEPTION(nativeValidateCarriedConsumerPorts({slot}, conflicting),
+                        std::invalid_argument,
+                        [](const std::exception& error) {
+                          return std::string(error.what()).find("conflicts with the sealed consumer port") !=
+                                 std::string::npos;
+                        });
+  // A consumer role without a sealed input contract is rejected.
+  BOOST_CHECK_THROW(nativeValidateCarriedConsumerPorts({slot}, {{"stage0", {}}}),
+                    std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

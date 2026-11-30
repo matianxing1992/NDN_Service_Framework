@@ -59,6 +59,17 @@ struct DeepSeekV41CarriedOutputContract
   std::vector<std::int64_t> shape;
 };
 
+/** Validate that a carried remote slot does not conflict with a consumer's
+ *  sealed graph input: an existing same-name port must carry the same dtype and
+ *  shape; a consumer role without any sealed input contract is rejected, while
+ *  an absent port is legal because the remote slot supplies it.
+ */
+void
+nativeValidateCarriedConsumerPorts(
+  const std::vector<DeepSeekV41CarriedPlanSlot>& slots,
+  const std::map<std::string,
+    std::map<std::string, DeepSeekV41CarriedOutputContract>>& consumerInputs);
+
 /** Derive the remote carried slots of one cut from the facts.
  *
  * `roleRanges` maps role name to its half-open layer interval; `roleOutputs`
