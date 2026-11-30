@@ -156,11 +156,18 @@ std::string NativeRoleResourceRequirement::canonicalJson() const
 {
   validate();
   const auto value = [](const auto& bytes) { return bytes ? NativeJson(*bytes) : NativeJson(nullptr); };
-  return nativeCanonicalJson(NativeJson{
+  NativeJson json{
     {"backends", backends}, {"weight_bytes", value(weightBytes)},
     {"workspace_bytes", value(workspaceBytes)}, {"kv_bytes", value(kvBytes)},
     {"activation_bytes", value(activationBytes)}, {"transient_bytes", value(transientBytes)},
-    {"safety_margin", safetyMargin}});
+    {"safety_margin", safetyMargin}};
+  // The v2 fields are optional and only rendered when declared, so a legacy
+  // profile keeps its historical canonical bytes and identity.
+  if (hostModuleBytes)
+    json["host_module_bytes"] = *hostModuleBytes;
+  if (collectiveBytes)
+    json["collective_bytes"] = *collectiveBytes;
+  return nativeCanonicalJson(json);
 }
 
 std::optional<std::uint64_t> NativeRoleResourceRequirement::estimatedPeakGpuMemoryBytes() const
@@ -181,6 +188,109 @@ std::optional<std::uint64_t> NativeRoleResourceRequirement::estimatedPeakGpuMemo
   if (!std::isfinite(peak) || peak >= std::ldexp(1.0, 64))
     throw std::overflow_error("role memory peak exceeds uint64");
   return static_cast<std::uint64_t>(peak);
+}
+
+std::optional<std::uint64_t> NativeRoleResourceRequirement::estimatedPeakDeviceBytesWithCollectives() const
+{
+  validate();
+  const auto values = {weightBytes, workspaceBytes, kvBytes, activationBytes, transientBytes};
+  if (std::any_of(values.begin(), values.end(), [](const auto& value) { return !value; }) ||
+      !collectiveBytes)
+    return std::nullopt;
+  std::uint64_t sum = 0;
+  for (const auto& value : values) {
+    if (*value > std::numeric_limits<std::uint64_t>::max() - sum)
+      throw std::overflow_error("role memory budget exceeds uint64");
+    sum += *value;
+  }
+  if (*collectiveBytes > std::numeric_limits<std::uint64_t>::max() - sum)
+    throw std::overflow_error("role memory budget exceeds uint64");
+  sum += *collectiveBytes;
+  const double peak = static_cast<double>(sum) * safetyMargin;
+  if (!std::isfinite(peak) || peak >= std::ldexp(1.0, 64))
+    throw std::overflow_error("role memory peak exceeds uint64");
+  return static_cast<std::uint64_t>(peak);
+}
+
+std::optional<std::uint64_t> NativeRoleResourceRequirement::estimatedHostModuleBytes() const
+{
+  validate();
+  return hostModuleBytes;
+}
+
+NativeRoleResourceRequirement
+nativeRoleResourceRequirementFromJson(const NativeJson& entry, const std::string& context,
+                                      const std::vector<std::string>& allowedBackends)
+{
+  if (!entry.is_object())
+    throw std::invalid_argument(context + " resource profile is not an object");
+  const bool hasHost = entry.contains("host_module_bytes");
+  const bool hasCollective = entry.contains("collective_bytes");
+  if (hasHost != hasCollective ||
+      entry.size() != (hasHost ? 9U : 7U) ||
+      !entry.contains("backends") || !entry.at("backends").is_array() ||
+      !entry.contains("safety_margin") || !entry.at("safety_margin").is_number())
+    throw std::invalid_argument(context + " role resource profile is incomplete");
+  NativeRoleResourceRequirement profile;
+  for (const auto& backend : entry.at("backends")) {
+    if (!backend.is_string())
+      throw std::invalid_argument(context + " resource backend must be a string");
+    const auto name = backend.get<std::string>();
+    if (name.empty() ||
+        std::find(allowedBackends.begin(), allowedBackends.end(), name) == allowedBackends.end() ||
+        std::find(profile.backends.begin(), profile.backends.end(), name) != profile.backends.end())
+      throw std::invalid_argument(context + " resource backend is unsupported or repeated");
+    profile.backends.push_back(name);
+  }
+  const auto bytes = [&](const char* key) {
+    const auto value = entry.find(key);
+    if (value == entry.end() || !value->is_number_unsigned())
+      throw std::invalid_argument(context + " role resource budget is unknown or not uint64");
+    return value->get<std::uint64_t>();
+  };
+  profile.weightBytes = bytes("weight_bytes");
+  profile.workspaceBytes = bytes("workspace_bytes");
+  profile.kvBytes = bytes("kv_bytes");
+  profile.activationBytes = bytes("activation_bytes");
+  profile.transientBytes = bytes("transient_bytes");
+  profile.safetyMargin = entry.at("safety_margin").get<double>();
+  if (hasHost) {
+    profile.hostModuleBytes = bytes("host_module_bytes");
+    profile.collectiveBytes = bytes("collective_bytes");
+  }
+  if (!profile.estimatedPeakGpuMemoryBytes())
+    throw std::invalid_argument(context + " role resource peak is unknown");
+  return profile;
+}
+
+std::vector<NativeStageResourceSummary>
+nativeSummarizeStageResources(const std::map<std::string, std::vector<std::string>>& rolesByStage,
+                              const std::map<std::string, NativeRoleResourceRequirement>& profiles)
+{
+  std::vector<NativeStageResourceSummary> result;
+  for (const auto& [stage, roles] : rolesByStage) {
+    if (stage.empty() || roles.empty())
+      throw std::invalid_argument("stage resource summary requires a named non-empty stage");
+    NativeStageResourceSummary summary;
+    summary.stage = stage;
+    summary.ranks = roles.size();
+    for (const auto& role : roles) {
+      const auto profile = profiles.find(role);
+      if (profile == profiles.end())
+        throw std::invalid_argument("stage " + stage + " names a role without a resource profile");
+      const auto device = profile->second.estimatedPeakDeviceBytesWithCollectives()
+        ? profile->second.estimatedPeakDeviceBytesWithCollectives()
+        : profile->second.estimatedPeakGpuMemoryBytes();
+      if (!device)
+        throw std::invalid_argument("stage " + stage + " role peak is unknown");
+      summary.worstDeviceBytes = std::max(summary.worstDeviceBytes, *device);
+      if (profile->second.hostModuleBytes)
+        summary.hostModuleBytes = std::max(summary.hostModuleBytes,
+                                           *profile->second.hostModuleBytes);
+    }
+    result.push_back(std::move(summary));
+  }
+  return result;
 }
 
 void NativeAdapterDescriptor::validate() const

@@ -139,8 +139,26 @@ BOOST_AUTO_TEST_CASE(SchemaAndParallelSectionMustAgree)
 
 BOOST_AUTO_TEST_CASE(DegreesMustSatisfyEveryAxisAndBlockRule)
 {
-  // Degree 4 does not divide 60 query heads.
+  // Degree 4 divides 60 heads (15 per rank), so that document fails on the
+  // degree-8 check instead; assert the failure covers the degree-8 slice.
   expectFailure(withParallel(validParallel(60)));
+
+  // 6 index heads are not divisible by 4: an explicit degree-4 rejection.
+  {
+    std::string parallel = validParallel();
+    const auto position = parallel.find("\"extent\":1024");
+    BOOST_REQUIRE(position != std::string::npos);
+    parallel.replace(position, std::string("\"extent\":1024").size(),
+                     "\"extent\":\"__placeholder__\"");
+    // The hidden axis above stays valid; add a non-divisible index axis instead.
+    parallel.insert(parallel.find("{\"name\":\"hidden\"") - 1,
+                    ",{\"name\":\"index_heads\",\"kind\":\"index_heads\","
+                    "\"extent\":6,\"blockMultiple\":1,\"replicable\":false,"
+                    "\"stateOwner\":false}");
+    parallel.replace(parallel.find("\"__placeholder__\""),
+                     std::string("\"__placeholder__\"").size(), "1024");
+    expectFailure(withParallel(parallel));
+  }
 
   // Degree 4 leaves 16 query heads per rank, below the declared block of 32.
   expectFailure(withParallel(validParallel(64, 32)));
@@ -151,9 +169,13 @@ BOOST_AUTO_TEST_CASE(DegreesMustSatisfyEveryAxisAndBlockRule)
   // Expert slice 384/4=96 is not a multiple of 100.
   expectFailure(withParallel(validParallel(64, 1, 384, 100)));
 
-  // The replicable axis (128) is exempt from division, so a valid document
-  // still parses with the same degrees.
-  const auto facts = DeepSeekV41Facts::fromJson(withParallel(validParallel()));
+  // A replicable axis is exempt from division: the LoRA axis becomes 6, which
+  // no tested degree divides, yet the document still parses.
+  auto replicable = validParallel();
+  const auto extent = replicable.find("\"extent\":128");
+  BOOST_REQUIRE(extent != std::string::npos);
+  replicable.replace(extent, std::string("\"extent\":128").size(), "\"extent\":6");
+  const auto facts = DeepSeekV41Facts::fromJson(withParallel(replicable));
   BOOST_CHECK_EQUAL(facts.parallel->legalDegrees.size(), 4u);
 }
 

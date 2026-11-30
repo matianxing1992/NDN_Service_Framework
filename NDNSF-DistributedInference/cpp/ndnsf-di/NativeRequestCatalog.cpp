@@ -57,35 +57,17 @@ resourceProfilesFromCatalog(const NativeJson& split, const std::vector<std::stri
   for (const auto& role : roles) {
     if (role.empty()) throw std::invalid_argument("native role resource identity is empty");
     const auto entry = profiles->find(role);
-    if (entry == profiles->end() || !entry->is_object() || entry->size() != 7 ||
-        !entry->contains("backends") || !entry->at("backends").is_array() ||
-        !entry->contains("safety_margin") || !entry->at("safety_margin").is_number())
-      throw std::invalid_argument("native role resource profile is incomplete");
-    NativeRoleResourceRequirement profile;
-    for (const auto& backend : entry->at("backends")) {
-      if (!backend.is_string())
-        throw std::invalid_argument("native role resource backend must be a string");
-      const auto name = backend.get<std::string>();
-      if (name.empty() || std::find(allowedBackends.begin(), allowedBackends.end(), name) ==
-                            allowedBackends.end() ||
-          std::find(profile.backends.begin(), profile.backends.end(), name) != profile.backends.end())
-        throw std::invalid_argument("native role resource backend is unsupported or repeated");
-      profile.backends.push_back(name);
-    }
-    const auto bytes = [&](const char* key) {
-      const auto value = entry->find(key);
-      if (value == entry->end() || !value->is_number_unsigned())
-        throw std::invalid_argument("native role resource budget is unknown or not uint64");
-      return value->get<std::uint64_t>();
-    };
-    profile.weightBytes = bytes("weight_bytes");
-    profile.workspaceBytes = bytes("workspace_bytes");
-    profile.kvBytes = bytes("kv_bytes");
-    profile.activationBytes = bytes("activation_bytes");
-    profile.transientBytes = bytes("transient_bytes");
-    profile.safetyMargin = entry->at("safety_margin").get<double>();
-    if (!profile.estimatedPeakGpuMemoryBytes())
-      throw std::invalid_argument("native role resource peak is unknown");
+    if (entry == profiles->end())
+      throw std::invalid_argument("native role resource profile is missing");
+    NativeRoleResourceRequirement profile =
+      nativeRoleResourceRequirementFromJson(*entry, "native", allowedBackends);
+    // The placement/validation path still consumes the legacy five-budget peak
+    // and does not understand host-module or collective buffers yet. Admitting
+    // such a profile here would under-report device memory, so the normal
+    // entry rejects it until those consumers are extended.
+    if (profile.hostModuleBytes || profile.collectiveBytes)
+      throw std::invalid_argument("extended role resource budgets are not admitted by the "
+                                  "placement path yet");
     result.emplace(role, std::move(profile));
   }
   return result;

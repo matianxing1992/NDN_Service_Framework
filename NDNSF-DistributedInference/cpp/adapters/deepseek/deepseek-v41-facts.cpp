@@ -539,8 +539,6 @@ DeepSeekV41Facts::validateParallel() const
     if (parallel->expertParallel.count % degree != 0 ||
         (parallel->expertParallel.count / degree) % parallel->expertParallel.shardMultiple != 0)
       fail("degree " + std::to_string(degree) + " does not shard the expert axis evenly");
-    if (parallel->blockMultiple % 1 != 0)
-      fail("the quantization block multiple is invalid for degree " + std::to_string(degree));
   }
 }
 

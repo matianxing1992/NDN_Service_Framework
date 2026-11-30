@@ -639,12 +639,15 @@ BOOST_AUTO_TEST_CASE(MultiPartPublicationResumesAndCommitsMetaLast)
   MemoryRepository repository;
   ndn::KeyChain keys("pib-memory:", "tpm-memory:");
   std::vector<std::string> published;
+  std::vector<NativeStoredModelPublication> receipts;
   std::size_t failOnPart = 0;
   const auto publisher = [&] (const NativeStoredModelPart& part) {
     published.push_back(part.partId);
     if (failOnPart != 0 && part.partId == std::to_string(failOnPart))
       throw std::runtime_error("simulated part failure");
-    return publishWeightPart(keys, repository, part.partId);
+    const auto publication = publishWeightPart(keys, repository, part.partId);
+    receipts.push_back(publication);
+    return publication;
   };
   const auto metaPrefix = ndn::Name("/ndnsf/spec273/publisher/model/meta");
 
@@ -671,11 +674,22 @@ BOOST_AUTO_TEST_CASE(MultiPartPublicationResumesAndCommitsMetaLast)
     metaPrefix, manifest, journalPath, publisher, repository.io());
   BOOST_CHECK_EQUAL(published.size(), 1u);
   BOOST_CHECK_EQUAL(published.at(0), "2");
-  BOOST_CHECK_EQUAL(result.manifestDigest, nativeStoredModelManifestDigest(manifest));
+  // The committed meta carries the durable receipts, so its identity covers
+  // the reconciled manifest rather than the caller's planned placeholders.
+  BOOST_CHECK_EQUAL(result.manifestDigest, nativeStoredModelManifestDigest(result.manifest));
   BOOST_CHECK_EQUAL(result.metaPublication.objectCount, 2u);
   const auto reopened = nativeLoadStoredModelManifest(result.handle, repository.io());
-  BOOST_CHECK_EQUAL(nativeEncodeStoredModelManifest(reopened),
-                    nativeEncodeStoredModelManifest(manifest));
+  // The committed meta references the durable receipts, not the planned names.
+  BOOST_REQUIRE_EQUAL(reopened.parts.size(), 2u);
+  for (const auto& part : reopened.parts) {
+    const auto record = std::find_if(receipts.begin(), receipts.end(),
+                                     [&] (const NativeStoredModelPublication& publication) {
+                                       return publication.handle.rootName == part.root;
+                                     });
+    BOOST_CHECK(record != receipts.end());
+    if (record != receipts.end())
+      BOOST_CHECK_EQUAL(part.rootWireDigest, record->handle.rootWireDigest);
+  }
   {
     const auto journal = NativeStoredModelMultiPublicationJournal::open(journalPath, manifest);
     BOOST_CHECK(journal.metaCommitted());
@@ -733,7 +747,7 @@ BOOST_AUTO_TEST_CASE(MultiPartPublicationSurvivesAFreshRepoInstance)
   DiskRepository second(storeRoot);
   const auto reopened = nativeLoadStoredModelManifest(result.handle, second.io());
   BOOST_CHECK_EQUAL(nativeEncodeStoredModelManifest(reopened),
-                    nativeEncodeStoredModelManifest(manifest));
+                    nativeEncodeStoredModelManifest(result.manifest));
   BOOST_CHECK_EQUAL(nativeStoredModelManifestDigest(reopened), result.manifestDigest);
   // The journal also survives and keeps meta-last ordering.
   const auto journal = NativeStoredModelMultiPublicationJournal::open(journalPath, manifest);

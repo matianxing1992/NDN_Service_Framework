@@ -251,8 +251,30 @@ nativePublishStoredModelMultiPart(ndn::KeyChain& keyChain, const ndn::Name& prod
   if (!journal.readyForMeta())
     fail("DI_STORED_MULTI_PUBLICATION_INCOMPLETE", "weight parts are not all durable yet");
 
+  // Reconcile the caller-planned manifest with the durable receipts: a meta part
+  // may only reference the root names and wire digests that were actually
+  // published, otherwise a meta could point at an unrelated weight part.
+  auto reconciled = manifest;
+  for (auto& part : reconciled.parts) {
+    const auto record = std::find_if(journal.parts().begin(), journal.parts().end(),
+                                     [&] (const auto& entry) {
+                                       return entry.partId == part.partId;
+                                     });
+    if (record == journal.parts().end())
+      fail("DI_STORED_MULTI_PUBLICATION_INCOMPLETE", "a declared part has no durable record");
+    if (record->publication.producer != producer ||
+        record->publication.repository != repository)
+      fail("DI_STORED_MULTI_PUBLICATION_PART_IDENTITY",
+           "part " + part.partId + " was published under another producer/repository");
+    if (record->objectCount != part.objectCount)
+      fail("DI_STORED_MULTI_PUBLICATION_SHAPE",
+           "part " + part.partId + " record differs from the manifest");
+    part.root = record->publication.rootName;
+    part.rootWireDigest = record->publication.rootWireDigest;
+  }
+
   auto meta = nativePublishStoredModelManifest(keyChain, producer, repository, metaPrefix,
-                                               manifest, io);
+                                               reconciled, io);
   journal.commitMeta(meta.publication.handle);
 
   NativeStoredModelMultiPublicationResult result;
