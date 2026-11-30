@@ -1,0 +1,31 @@
+# Spec 273 CUDA probe
+
+`engram_gather_probe.cu` is the self-contained C13 experiment probe: it gathers
+24 Engram rows per token from an E4M3/UE8M0 encoded table and emits bf16 values,
+comparing the CUDA result against a host reference.
+
+## Reproduction
+
+On TigerCluster (login node for build, GPU node for execution):
+
+```bash
+# CUDA devel toolkit (already pulled; retained for the CUDA kernel experiments)
+SIF=/project/tma1/ndnsf-di/cuda/cuda-devel-12.4.1.sif
+sha256sum "$SIF"   # fe642231...6f1755 (cuda-devel-12.4.1, nvcc 12.4.131)
+
+# Build on the login node
+cd /project/tma1/ndnsf-di/cuda
+cp /path/to/engram_gather_probe.cu .
+apptainer exec "$SIF" nvcc -arch=sm_89 -O2 -o engram-gather-probe engram_gather_probe.cu
+
+# Run on one GPU node
+srun -p bigTiger --gres=gpu:1 -N1 -n1 --time=00:03:00 \
+  apptainer exec --nv "$SIF" ./engram-gather-probe
+```
+
+The observed run (itiger11, RTX 5000 Ada, driver 560.28.03) printed
+`ENGRAM_GATHER_PROBE tokens=32 values=196608 mismatches=0 rows=8`.
+
+This probe is an experiment boundary, not the product custom operator: it does
+not load through ORT, does not use the 203 GB table and does not cover the FP8
+or FP4 GEMM kernels.
