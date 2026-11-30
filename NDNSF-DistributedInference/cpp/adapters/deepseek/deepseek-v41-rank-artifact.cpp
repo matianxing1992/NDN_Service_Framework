@@ -3,6 +3,7 @@
 #include <onnx/onnx_pb.h>
 
 #include <limits>
+#include <map>
 #include <set>
 #include <stdexcept>
 
@@ -80,6 +81,36 @@ applySlice(onnx::TensorProto& tensor, const DeepSeekV41RankInitializerSlice& sli
 }
 
 } // namespace
+
+std::vector<DeepSeekV41RankInitializerSlice>
+nativeRankArtifactSlices(const DeepSeekV41RankWeightPlan& plan,
+                         const std::vector<DeepSeekV41TensorSpec>& tensors)
+{
+  std::map<std::string, const DeepSeekV41TensorSpec*> byName;
+  for (const auto& tensor : tensors)
+    require(byName.emplace(tensor.name, &tensor).second, "duplicate tensor '" + tensor.name + "'");
+  std::set<std::string> seen;
+  std::vector<DeepSeekV41RankInitializerSlice> slices;
+  for (const auto& slice : plan.slices) {
+    require(!slice.name.empty(), "weight-plan slice has no tensor name");
+    require(seen.insert(slice.name).second, "tensor '" + slice.name + "' appears twice");
+    const auto found = byName.find(slice.name);
+    require(found != byName.end(), "weight-plan tensor '" + slice.name + "' is undeclared");
+    const auto& tensor = *found->second;
+    if (slice.replicated)
+      continue;
+    require(tensor.shardDimension < tensor.dims.size(),
+            "tensor '" + slice.name + "' has no shard dimension");
+    require(slice.extent == tensor.dims.at(tensor.shardDimension),
+            "slice extent differs from tensor '" + slice.name + "' shape");
+    require(slice.end > slice.begin && slice.end <= slice.extent,
+            "slice range is outside tensor '" + slice.name + "'");
+    require(tensor.elementBytes > 0, "tensor '" + slice.name + "' has no element size");
+    slices.push_back(DeepSeekV41RankInitializerSlice{slice.name, tensor.shardDimension,
+                                                    slice.begin, slice.end - slice.begin});
+  }
+  return slices;
+}
 
 std::vector<std::uint8_t>
 nativeMaterializeRankOnnx(const std::vector<std::uint8_t>& frozenModel,

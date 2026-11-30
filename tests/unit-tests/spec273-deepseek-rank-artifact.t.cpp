@@ -7,6 +7,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace ndnsf::di::deepseek;
@@ -25,6 +26,27 @@ frozenModel(std::vector<float> values, std::vector<std::int64_t> dims)
   for (const auto dimension : dims) initializer->add_dims(dimension);
   initializer->set_raw_data(std::string(reinterpret_cast<const char*>(values.data()),
                                         values.size() * sizeof(float)));
+  std::string wire;
+  BOOST_REQUIRE(model.SerializeToString(&wire));
+  return std::vector<std::uint8_t>(wire.begin(), wire.end());
+}
+
+std::vector<std::uint8_t>
+frozenModelWith(const std::vector<std::pair<std::string, std::pair<std::vector<float>,
+                                                   std::vector<std::int64_t>>>>& tensors)
+{
+  onnx::ModelProto model;
+  model.set_ir_version(7);
+  model.mutable_graph()->set_name("rank-artifact-fixture");
+  for (const auto& [name, data] : tensors) {
+    auto* initializer = model.mutable_graph()->add_initializer();
+    initializer->set_name(name);
+    initializer->set_data_type(onnx::TensorProto::FLOAT);
+    for (const auto dimension : data.second) initializer->add_dims(dimension);
+    initializer->set_raw_data(std::string(
+      reinterpret_cast<const char*>(data.first.data()),
+      data.first.size() * sizeof(float)));
+  }
   std::string wire;
   BOOST_REQUIRE(model.SerializeToString(&wire));
   return std::vector<std::uint8_t>(wire.begin(), wire.end());
@@ -114,6 +136,63 @@ BOOST_AUTO_TEST_CASE(InvalidSlicesFailClosed)
   std::vector<std::uint8_t> truncated(model.begin(), model.end() - 2);
   BOOST_CHECK_THROW(nativeMaterializeRankOnnx(truncated, {}), std::invalid_argument);
   BOOST_CHECK_THROW(nativeMaterializeRankOnnx({}, {}), std::invalid_argument);
+}
+
+
+BOOST_AUTO_TEST_CASE(RankWeightPlanDrivesTheInitializerSlices)
+{
+  const auto sharded = rows(4, 6);
+  const std::vector<float> replicated = {1, 2, 3, 4};
+  const auto model = frozenModelWith({
+    {"w_sharded", {sharded, {4, 6}}},
+    {"w_replicated", {replicated, {2, 2}}}});
+  const std::vector<DeepSeekV41TensorSpec> tensors = {
+    {"w_sharded", 4, {4, 6}, "hidden", 0},
+    {"w_replicated", 4, {2, 2}, "", 0},
+  };
+  DeepSeekV41RankWeightPlan plan0;
+  plan0.rank = 0;
+  plan0.slices = {
+    DeepSeekV41RankTensorSlice{"w_sharded", false, 0, 2, 4, 48},
+    DeepSeekV41RankTensorSlice{"w_replicated", true, 0, 2, 2, 16}};
+  const auto slices0 = nativeRankArtifactSlices(plan0, tensors);
+  BOOST_REQUIRE_EQUAL(slices0.size(), 1u);
+  BOOST_CHECK_EQUAL(slices0.front().name, "w_sharded");
+  BOOST_CHECK_EQUAL(slices0.front().dimension, 0u);
+  BOOST_CHECK_EQUAL(slices0.front().offset, 0u);
+  BOOST_CHECK_EQUAL(slices0.front().extent, 2u);
+  const auto rank0 = nativeMaterializeRankOnnx(model, slices0);
+  onnx::ModelProto derived0;
+  BOOST_REQUIRE(derived0.ParseFromArray(rank0.data(), static_cast<int>(rank0.size())));
+  BOOST_REQUIRE_EQUAL(derived0.graph().initializer_size(), 2);
+  for (const auto& initialized : derived0.graph().initializer()) {
+    std::vector<std::int64_t> dims(initialized.dims().begin(), initialized.dims().end());
+    if (initialized.name() == "w_sharded")
+      BOOST_CHECK(dims == std::vector<std::int64_t>({2, 6}));
+    else
+      BOOST_CHECK(dims == std::vector<std::int64_t>({2, 2}));
+  }
+
+  DeepSeekV41RankWeightPlan plan1;
+  plan1.rank = 1;
+  plan1.slices = {
+    DeepSeekV41RankTensorSlice{"w_sharded", false, 2, 4, 4, 48},
+    DeepSeekV41RankTensorSlice{"w_replicated", true, 0, 2, 2, 16}};
+  std::vector<std::int64_t> dims1;
+  const auto values1 = initializerValues(nativeMaterializeRankOnnx(
+    model, nativeRankArtifactSlices(plan1, tensors)), dims1);
+  BOOST_CHECK(dims1 == std::vector<std::int64_t>({2, 6}));
+  BOOST_CHECK(values1.front() == 20.0f);
+
+  auto wrongExtent = plan0;
+  wrongExtent.slices.at(0).extent = 5;
+  BOOST_CHECK_THROW(nativeRankArtifactSlices(wrongExtent, tensors), std::invalid_argument);
+  auto undeclared = plan0;
+  undeclared.slices.at(0).name = "missing";
+  BOOST_CHECK_THROW(nativeRankArtifactSlices(undeclared, tensors), std::invalid_argument);
+  auto duplicated = plan0;
+  duplicated.slices.push_back(duplicated.slices.front());
+  BOOST_CHECK_THROW(nativeRankArtifactSlices(duplicated, tensors), std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -1,6 +1,8 @@
 #ifndef NDNSF_DI_DEEPSEEK_V41_RANK_ARTIFACT_HPP
 #define NDNSF_DI_DEEPSEEK_V41_RANK_ARTIFACT_HPP
 
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-tp.hpp"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -29,6 +31,17 @@ struct DeepSeekV41RankInitializerSlice
  * never modified; every slice must resolve to exactly one initializer and stay
  * inside its shape.
  */
+/** Convert a sealed per-rank weight plan into ONNX initializer slices.
+ *
+ * Replicated tensors are not sliced (every rank keeps the full initializer);
+ * every sharded slice must name a declared tensor, map to a real dimension and
+ * stay inside that dimension's extent, so the derived artifact cannot silently
+ * drop or double count weights.
+ */
+std::vector<DeepSeekV41RankInitializerSlice>
+nativeRankArtifactSlices(const DeepSeekV41RankWeightPlan& plan,
+                         const std::vector<DeepSeekV41TensorSpec>& tensors);
+
 std::vector<std::uint8_t>
 nativeMaterializeRankOnnx(const std::vector<std::uint8_t>& frozenModel,
                           const std::vector<DeepSeekV41RankInitializerSlice>& slices);
