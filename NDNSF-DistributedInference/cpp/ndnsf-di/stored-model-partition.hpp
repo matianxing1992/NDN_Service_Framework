@@ -4,6 +4,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-manifest.hpp"
 
 #include <cstdint>
+#include <set>
 #include <map>
 #include <string>
 #include <vector>
@@ -77,6 +78,26 @@ nativeValidateStoredModelPartitionCoverage(
   /** Optional authoritative object->part ownership; when supplied, an equal-size
    *  object swapped between two parts is rejected even though both byte sums fit. */
   const std::map<std::string, std::string>& expectedPartByObject = {});
+
+/** One object to place in a manifest part by its declared coverage. */
+struct NativeStoredModelObjectPlacement
+{
+  std::string objectId;
+  std::uint64_t bytes = 0;
+  std::vector<std::string> covers;
+};
+
+/** Place objects into the manifest parts that cover them and check the budgets.
+ *
+ * Each object must match exactly one declared part through one of its coverage
+ * entries (an ambiguous or uncovered object fails), every part must be non-empty
+ * and its declared object/material budget must not be exceeded, and the result is
+ * checked with the exact coverage validator so a swapped/heavy object cannot be
+ * published.
+ */
+std::vector<std::vector<std::string>>
+nativePlanStoredModelObjectParts(const NativeStoredModelManifest& manifest,
+                                 const std::vector<NativeStoredModelObjectPlacement>& objects);
 
 NativeStoredModelObjectPartitionPlan
 nativePlanStoredModelPartitionByObjects(const std::vector<std::uint64_t>& objectBytes,

@@ -1,5 +1,6 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-partition.hpp"
 
+#include <algorithm>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -99,6 +100,63 @@ nativeValidateStoredModelPartitionAgainstManifest(
       require(plan.objectsPerPart.at(index) == part.objectCount,
               "part '" + part.partId + "' object count differs from the manifest");
   }
+}
+
+std::vector<std::vector<std::string>>
+nativePlanStoredModelObjectParts(const NativeStoredModelManifest& manifest,
+                                 const std::vector<NativeStoredModelObjectPlacement>& objects)
+{
+  nativeValidateStoredModelManifest(manifest);
+  require(!objects.empty(), "there is no object to place");
+  std::vector<std::vector<std::string>> idsByPart(manifest.parts.size());
+  std::map<std::string, std::uint64_t> bytesByPart;
+  std::set<std::string> placed;
+  for (const auto& object : objects) {
+    require(!object.objectId.empty(), "an object has no identifier");
+    require(placed.insert(object.objectId).second, "object '" + object.objectId + "' appears twice");
+    require(object.bytes > 0, "object '" + object.objectId + "' has no byte size");
+    std::size_t matched = manifest.parts.size();
+    for (std::size_t index = 0; index < manifest.parts.size(); ++index) {
+      const auto& part = manifest.parts[index];
+      const bool covers = std::any_of(part.covers.begin(), part.covers.end(),
+        [&] (const auto& cover) {
+          return std::find(object.covers.begin(), object.covers.end(), cover) !=
+                 object.covers.end();
+        });
+      if (!covers)
+        continue;
+      require(matched == manifest.parts.size(),
+              "object '" + object.objectId + "' is covered by more than one part");
+      matched = index;
+    }
+    require(matched < manifest.parts.size(),
+            "object '" + object.objectId + "' is not covered by any part");
+    idsByPart.at(matched).push_back(object.objectId);
+    bytesByPart[manifest.parts.at(matched).partId] += object.bytes;
+  }
+  // Build the byte plan from the actual objects and enforce the declared budgets.
+  NativeStoredModelObjectPartitionPlan plan;
+  std::map<std::string, std::uint64_t> objectBytes;
+  for (const auto& object : objects) objectBytes.emplace(object.objectId, object.bytes);
+  for (std::size_t index = 0; index < manifest.parts.size(); ++index) {
+    const auto& part = manifest.parts[index];
+    const auto bytes = bytesByPart[part.partId];
+    require(!idsByPart.at(index).empty(),
+            "part '" + part.partId + "' receives no object");
+    require(bytes <= part.materialBytes,
+            "part '" + part.partId + "' exceeds its declared material budget");
+    plan.partBytes.push_back(bytes);
+    plan.objectsPerPart.push_back(idsByPart.at(index).size());
+  }
+  nativeValidateStoredModelPartitionCoverage(plan, idsByPart, objectBytes,
+    [&] {
+      std::map<std::string, std::string> ownership;
+      for (std::size_t index = 0; index < idsByPart.size(); ++index)
+        for (const auto& id : idsByPart.at(index))
+          ownership.emplace(id, manifest.parts.at(index).partId);
+      return ownership;
+    }());
+  return idsByPart;
 }
 
 NativeStoredModelObjectPartitionPlan

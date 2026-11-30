@@ -115,6 +115,67 @@ BOOST_AUTO_TEST_CASE(ObjectsAreGroupedWithoutSplittingAnyObject)
                     std::invalid_argument);
 }
 
+BOOST_AUTO_TEST_CASE(ObjectsArePlacedIntoThePartThatCoversThem)
+{
+  NativeStoredModelManifest manifest;
+  manifest.modelDigest = "sha256:" + std::string(64, '1');
+  manifest.canonicalGraphDigest = "sha256:" + std::string(64, '2');
+  manifest.initializerDigest = "sha256:" + std::string(64, '3');
+  manifest.producer = ndn::Name("/ndnsf");
+  manifest.sourceRevision = "spec273-fixture";
+  NativeStoredModelPart part;
+  part.partId = "1";
+  part.root = ndn::Name("/ndnsf/spec273/model/part-1");
+  part.manifest = part.root;
+  part.rootWireDigest = "sha256:" + std::string(64, 'a');
+  part.catalogDigest = "sha256:" + std::string(64, 'b');
+  part.materialBytes = 1000;
+  part.objectCount = 2;
+  part.bundleBytes = 64 * 1024;
+  part.covers = {"role:stage/0"};
+  manifest.parts.push_back(part);
+  part.partId = "2";
+  part.root = ndn::Name("/ndnsf/spec273/model/part-2");
+  part.manifest = part.root;
+  part.rootWireDigest = "sha256:" + std::string(64, 'c');
+  part.materialBytes = 1000;
+  part.covers = {"role:stage/1"};
+  manifest.parts.push_back(part);
+
+  const std::vector<NativeStoredModelObjectPlacement> objects = {
+    {"o1", 400, {"role:stage/0"}},
+    {"o2", 600, {"role:stage/0"}},
+    {"o3", 400, {"role:stage/1"}},
+    {"o4", 600, {"role:stage/1"}},
+  };
+  const auto ids = nativePlanStoredModelObjectParts(manifest, objects);
+  BOOST_REQUIRE_EQUAL(ids.size(), 2u);
+  BOOST_CHECK(ids.at(0) == std::vector<std::string>({"o1", "o2"}));
+  BOOST_CHECK(ids.at(1) == std::vector<std::string>({"o3", "o4"}));
+
+  auto ambiguous = objects;
+  ambiguous.at(0).covers = {"role:stage/0", "role:stage/1"};
+  BOOST_CHECK_THROW(nativePlanStoredModelObjectParts(manifest, ambiguous),
+                    std::invalid_argument);
+  auto uncovered = objects;
+  uncovered.at(0).covers = {"role:stage/9"};
+  BOOST_CHECK_THROW(nativePlanStoredModelObjectParts(manifest, uncovered),
+                    std::invalid_argument);
+  auto overBudget = objects;
+  overBudget.at(0).bytes = 5000;
+  BOOST_CHECK_THROW(nativePlanStoredModelObjectParts(manifest, overBudget),
+                    std::invalid_argument);
+  auto missingPart = objects;
+  missingPart.pop_back();
+  missingPart.pop_back();
+  BOOST_CHECK_THROW(nativePlanStoredModelObjectParts(manifest, missingPart),
+                    std::invalid_argument);
+  auto duplicate = objects;
+  duplicate.at(1).objectId = "o1";
+  BOOST_CHECK_THROW(nativePlanStoredModelObjectParts(manifest, duplicate),
+                    std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_CASE(ObjectPlanMustMatchTheSealedManifestParts)
 {
   NativeStoredModelManifest manifest;
