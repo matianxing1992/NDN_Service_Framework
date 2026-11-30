@@ -1,4 +1,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeModelRunner.hpp"
+
+#include <cstdlib>
+#include <filesystem>
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPreparation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-entry-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-source-transform.hpp"
@@ -12,6 +15,27 @@
 #include <utility>
 
 namespace ndnsf::di {
+
+std::string
+nativeRunnerCustomOpsLibrary(const NativeModelRunnerSpec& spec)
+{
+  std::string path = spec.customOpsLibraryPath;
+  if (path.empty()) {
+    if (const char* fromEnvironment = std::getenv("NDNSF_DI_CUSTOM_OPS_LIBRARY"))
+      path = fromEnvironment;
+  }
+  if (path.empty()) {
+    if (!spec.requiredCustomOpDomains.empty())
+      throw std::invalid_argument(
+        "DI_RUNNER_CUSTOM_OP_LIBRARY_REQUIRED: the plan requires custom ONNX domains");
+    return {};
+  }
+  std::error_code error;
+  if (!std::filesystem::is_regular_file(path, error))
+    throw std::invalid_argument(
+      "DI_RUNNER_CUSTOM_OP_LIBRARY_INVALID: the custom-op library does not exist");
+  return path;
+}
 
 namespace {
 

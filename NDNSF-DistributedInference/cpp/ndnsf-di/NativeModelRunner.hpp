@@ -52,7 +52,19 @@ struct NativeModelRunnerSpec
   // Rebound from the authenticated CALLs when the multi-entry runner is prepared.
   std::vector<std::string> dependencyInputWarmupEntries{};
   bool deferDependencyInputWarmup = false;
+  // C15: a plan whose kernel ABI names custom ONNX domains must be executed by a
+  // session that registered the matching custom-op library. The library path is
+  // explicit or comes from NDNSF_DI_CUSTOM_OPS_LIBRARY; a required domain without
+  // a library fails before the session is created.
+  std::string customOpsLibraryPath;
+  std::vector<std::string> requiredCustomOpDomains;
 };
+
+/** Resolve the custom-op library for one runner and fail closed when a required
+ *  domain has no library. Returns an empty string when no custom ops are needed.
+ */
+std::string
+nativeRunnerCustomOpsLibrary(const NativeModelRunnerSpec& spec);
 
 /** Immutable binding shared by observations from the same request and role. */
 struct NativeBackendExecutionIdentity

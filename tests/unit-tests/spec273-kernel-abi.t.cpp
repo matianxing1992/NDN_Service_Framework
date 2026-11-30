@@ -7,14 +7,20 @@
 
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-kernel-admission.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-kernels.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeModelRunner.hpp"
 
 #include <boost/test/unit_test.hpp>
 
+#include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <set>
 #include <string>
 #include <vector>
 
+#include <unistd.h>
+
+using namespace ndnsf::di;
 using namespace ndnsf::di::deepseek;
 
 namespace {
@@ -266,6 +272,37 @@ BOOST_AUTO_TEST_CASE(ProviderKernelAdmissionIsFailClosed)
   BOOST_CHECK_EQUAL(nativeAdmitProviderKernelAbi(abis, mapping, observed, wrongSm, expected)
                       .failureCode,
                     "KERNEL_ABI_DEVICE_SM_MISMATCH");
+}
+
+
+BOOST_AUTO_TEST_CASE(CustomOpLibraryIsRequiredForACustomDomain)
+{
+  NativeModelRunnerSpec plain;
+  plain.role = "role";
+  ::unsetenv("NDNSF_DI_CUSTOM_OPS_LIBRARY");
+  BOOST_CHECK(nativeRunnerCustomOpsLibrary(plain).empty());
+
+  auto required = plain;
+  required.requiredCustomOpDomains = {"ndnsf.deepseek"};
+  BOOST_CHECK_THROW(nativeRunnerCustomOpsLibrary(required), std::invalid_argument);
+
+  auto missing = plain;
+  missing.customOpsLibraryPath = "/nonexistent/libndnsf-custom-ops.so";
+  BOOST_CHECK_THROW(nativeRunnerCustomOpsLibrary(missing), std::invalid_argument);
+
+  char templ[] = "/tmp/spec273-custom-ops-XXXXXX";
+  const int descriptor = ::mkstemp(templ);
+  BOOST_REQUIRE(descriptor >= 0);
+  ::close(descriptor);
+  auto explicitPath = plain;
+  explicitPath.customOpsLibraryPath = templ;
+  BOOST_CHECK_EQUAL(nativeRunnerCustomOpsLibrary(explicitPath), templ);
+
+  auto fromEnvironment = required;
+  BOOST_REQUIRE_EQUAL(::setenv("NDNSF_DI_CUSTOM_OPS_LIBRARY", templ, 1), 0);
+  BOOST_CHECK_EQUAL(nativeRunnerCustomOpsLibrary(fromEnvironment), templ);
+  ::unsetenv("NDNSF_DI_CUSTOM_OPS_LIBRARY");
+  std::remove(templ);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
