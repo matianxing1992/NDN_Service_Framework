@@ -195,4 +195,64 @@ BOOST_AUTO_TEST_CASE(RankWeightPlanDrivesTheInitializerSlices)
   BOOST_CHECK_THROW(nativeRankArtifactSlices(duplicated, tensors), std::invalid_argument);
 }
 
+
+BOOST_AUTO_TEST_CASE(WeightSlicesProduceAlignedScaleSlices)
+{
+  const std::vector<float> weight = rows(64, 16);
+  const std::vector<float> scales = rows(2, 2);
+  const auto model = frozenModelWith({
+    {"w_sharded", {weight, {64, 16}}},
+    {"w_scale", {scales, {2, 2}}}});
+  const std::vector<DeepSeekV41TensorSpec> tensors = {
+    {"w_sharded", 4, {64, 16}, "hidden", 0},
+  };
+  const std::vector<DeepSeekV41ScaleTensorSpec> scaleSpecs = {
+    {"w_scale", "w_sharded", 0, 32, {2, 2}},
+  };
+  DeepSeekV41RankWeightPlan plan0;
+  plan0.slices = {DeepSeekV41RankTensorSlice{"w_sharded", false, 0, 32, 64, 0}};
+  const auto scale0 = nativeRankArtifactScaleSlices(plan0, scaleSpecs);
+  BOOST_REQUIRE_EQUAL(scale0.size(), 1u);
+  BOOST_CHECK_EQUAL(scale0.front().name, "w_scale");
+  BOOST_CHECK_EQUAL(scale0.front().dimension, 0u);
+  BOOST_CHECK_EQUAL(scale0.front().offset, 0u);
+  BOOST_CHECK_EQUAL(scale0.front().extent, 1u);
+  DeepSeekV41RankWeightPlan plan1;
+  plan1.slices = {DeepSeekV41RankTensorSlice{"w_sharded", false, 32, 64, 64, 0}};
+  const auto scale1 = nativeRankArtifactScaleSlices(plan1, scaleSpecs);
+  BOOST_REQUIRE_EQUAL(scale1.size(), 1u);
+  BOOST_CHECK_EQUAL(scale1.front().offset, 1u);
+  BOOST_CHECK_EQUAL(scale1.front().extent, 1u);
+
+  // Applying both weight and scale slices yields a rank-local graph.
+  auto slices = nativeRankArtifactSlices(plan0, tensors);
+  slices.insert(slices.end(), scale0.begin(), scale0.end());
+  const auto derived = nativeMaterializeRankOnnx(model, slices);
+  onnx::ModelProto parsed;
+  BOOST_REQUIRE(parsed.ParseFromArray(derived.data(), static_cast<int>(derived.size())));
+  for (const auto& initializer : parsed.graph().initializer()) {
+    std::vector<std::int64_t> dims(initializer.dims().begin(), initializer.dims().end());
+    if (initializer.name() == "w_sharded")
+      BOOST_CHECK(dims == std::vector<std::int64_t>({32, 16}));
+    else
+      BOOST_CHECK(dims == std::vector<std::int64_t>({1, 2}));
+  }
+
+  auto misaligned = plan0;
+  misaligned.slices.at(0).begin = 16;
+  BOOST_CHECK_THROW(nativeRankArtifactScaleSlices(misaligned, scaleSpecs),
+                    std::invalid_argument);
+  auto undeclared = plan0;
+  undeclared.slices.at(0).name = "missing";
+  BOOST_CHECK_THROW(nativeRankArtifactScaleSlices(undeclared, scaleSpecs),
+                    std::invalid_argument);
+  auto outOfRange = scaleSpecs;
+  outOfRange.at(0).dims = {1, 2};
+  BOOST_CHECK_THROW(nativeRankArtifactScaleSlices(plan1, outOfRange),
+                    std::invalid_argument);
+  DeepSeekV41RankWeightPlan replicated;
+  replicated.slices = {DeepSeekV41RankTensorSlice{"w_sharded", true, 0, 64, 64, 0}};
+  BOOST_CHECK(nativeRankArtifactScaleSlices(replicated, scaleSpecs).empty());
+}
+
 BOOST_AUTO_TEST_SUITE_END()

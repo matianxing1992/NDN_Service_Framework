@@ -112,6 +112,41 @@ nativeRankArtifactSlices(const DeepSeekV41RankWeightPlan& plan,
   return slices;
 }
 
+std::vector<DeepSeekV41RankInitializerSlice>
+nativeRankArtifactScaleSlices(const DeepSeekV41RankWeightPlan& plan,
+                              const std::vector<DeepSeekV41ScaleTensorSpec>& scales)
+{
+  std::map<std::string, const DeepSeekV41RankTensorSlice*> weightSlices;
+  for (const auto& slice : plan.slices)
+    require(weightSlices.emplace(slice.name, &slice).second,
+            "weight plan repeats tensor '" + slice.name + "'");
+  std::set<std::string> seen;
+  std::vector<DeepSeekV41RankInitializerSlice> slices;
+  for (const auto& scale : scales) {
+    require(!scale.name.empty() && !scale.weightName.empty(), "scale tensor is unnamed");
+    require(seen.insert(scale.name).second,
+            "scale tensor '" + scale.name + "' appears twice");
+    require(scale.unitsPerScale > 0, "scale tensor '" + scale.name + "' has zero block size");
+    require(scale.dimension < scale.dims.size(),
+            "scale tensor '" + scale.name + "' has no shard dimension");
+    const auto found = weightSlices.find(scale.weightName);
+    require(found != weightSlices.end(),
+            "scale tensor '" + scale.name + "' names an undeclared weight");
+    if (found->second->replicated)
+      continue;
+    const auto begin = found->second->begin;
+    const auto end = found->second->end;
+    require(begin % scale.unitsPerScale == 0 && (end - begin) % scale.unitsPerScale == 0,
+            "weight slice is not aligned to the scale block size");
+    const auto first = begin / scale.unitsPerScale;
+    const auto count = (end - begin) / scale.unitsPerScale;
+    require(count > 0 && first + count <= scale.dims.at(scale.dimension),
+            "scale slice is outside tensor '" + scale.name + "' shape");
+    slices.push_back(DeepSeekV41RankInitializerSlice{scale.name, scale.dimension, first, count});
+  }
+  return slices;
+}
+
 std::vector<std::uint8_t>
 nativeMaterializeRankOnnx(const std::vector<std::uint8_t>& frozenModel,
                           const std::vector<DeepSeekV41RankInitializerSlice>& slices)

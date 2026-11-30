@@ -42,6 +42,29 @@ std::vector<DeepSeekV41RankInitializerSlice>
 nativeRankArtifactSlices(const DeepSeekV41RankWeightPlan& plan,
                          const std::vector<DeepSeekV41TensorSpec>& tensors);
 
+/** One quantized weight's scale tensor as it appears in the frozen graph. */
+struct DeepSeekV41ScaleTensorSpec
+{
+  std::string name;
+  /** Frozen weight tensor whose rank slice selects this scale range. */
+  std::string weightName;
+  /** Dimension of the scale tensor that follows the sharded weight dimension. */
+  std::uint32_t dimension = 0;
+  /** Weight elements per one scale element along that dimension (FP8 32, FP4 32). */
+  std::uint64_t unitsPerScale = 0;
+  std::vector<std::uint64_t> dims;
+};
+
+/** Convert weight slices into the matching rank scale-tensor slices.
+ *
+ * A replicated weight keeps the full scale tensor. A sharded weight must align
+ * to whole scale blocks; the scale range is `[begin/units, end/units)` and must
+ * stay inside the declared scale shape.
+ */
+std::vector<DeepSeekV41RankInitializerSlice>
+nativeRankArtifactScaleSlices(const DeepSeekV41RankWeightPlan& plan,
+                              const std::vector<DeepSeekV41ScaleTensorSpec>& scales);
+
 std::vector<std::uint8_t>
 nativeMaterializeRankOnnx(const std::vector<std::uint8_t>& frozenModel,
                           const std::vector<DeepSeekV41RankInitializerSlice>& slices);
