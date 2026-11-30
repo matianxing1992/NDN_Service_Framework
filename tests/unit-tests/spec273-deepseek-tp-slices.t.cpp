@@ -74,6 +74,22 @@ findTensorSlice(const std::vector<DeepSeekV41RankTensorSlice>& slices, const std
   throw std::logic_error("unreachable");
 }
 
+
+DeepSeekV41InitializerSpec
+initializer(const std::string& name, std::uint32_t bits, std::vector<std::uint64_t> dims,
+            std::uint64_t byteCount, const std::string& axis = "",
+            std::uint32_t shardDimension = 0)
+{
+  DeepSeekV41InitializerSpec spec;
+  spec.name = name;
+  spec.elementBits = bits;
+  spec.dims = std::move(dims);
+  spec.bytes.assign(byteCount, 0x5a);
+  spec.shardAxis = axis;
+  spec.shardDimension = shardDimension;
+  return spec;
+}
+
 const DeepSeekV41AxisSlice&
 findSlice(const std::vector<DeepSeekV41AxisSlice>& slices, const std::string& name)
 {
@@ -242,6 +258,84 @@ BOOST_AUTO_TEST_CASE(PerRankWeightsRejectMalformedTensors)
   DeepSeekV41ParallelFacts coarse = parallel(512);
   BOOST_CHECK_THROW(nativeDeepSeekRankWeightPlan(coarse, 4,
     {tensor("misaligned", 2, {64, 1024}, "hidden", 1)}), std::invalid_argument);
+}
+
+
+BOOST_AUTO_TEST_CASE(PerRankInitializerRangesTilePackedBytes)
+{
+  // FP16 hidden [64,1024] sharded along hidden at degree 4.
+  const std::vector<DeepSeekV41InitializerSpec> fp16 = {
+    initializer("attn.hidden", 16, {1024, 64}, 1024 * 64 * 2, "hidden", 0),
+  };
+  const auto fp16Ranks = nativeDeepSeekRankInitializerSlices(parallel(), 4, fp16);
+  BOOST_REQUIRE_EQUAL(fp16Ranks.size(), 4u);
+  std::uint64_t expectedOffset = 0;
+  for (std::uint64_t rank = 0; rank < 4; ++rank) {
+    const auto& slice = fp16Ranks.at(rank).front();
+    BOOST_CHECK_EQUAL(slice.name, "attn.hidden");
+    BOOST_CHECK(!slice.replicated);
+    BOOST_CHECK_EQUAL(slice.byteOffset, expectedOffset);
+    BOOST_CHECK_EQUAL(slice.byteLength, 256u * 64u * 2u);
+    expectedOffset += slice.byteLength;
+  }
+  BOOST_CHECK_EQUAL(expectedOffset, 1024u * 64u * 2u);
+
+  // FP8 routed experts [384,512] sharded along the expert dimension.
+  const auto fp8Ranks = nativeDeepSeekRankInitializerSlices(parallel(), 4,
+    {initializer("moe.experts", 8, {384, 512}, 384 * 512, "experts", 0)});
+  BOOST_CHECK_EQUAL(fp8Ranks.at(0).front().byteLength, 96u * 512u);
+  BOOST_CHECK_EQUAL(fp8Ranks.at(3).front().byteOffset, 3u * 96u * 512u);
+
+  // FP4-packed [64,1024] sharded along hidden: 2 values per byte.
+  const auto fp4Ranks = nativeDeepSeekRankInitializerSlices(parallel(), 4,
+    {initializer("moe.packed", 4, {1024, 64}, 1024 * 64 / 2, "hidden", 0)});
+  for (std::uint64_t rank = 0; rank < 4; ++rank) {
+    BOOST_CHECK_EQUAL(fp4Ranks.at(rank).front().byteOffset, rank * (256u * 64u / 2));
+    BOOST_CHECK_EQUAL(fp4Ranks.at(rank).front().byteLength, 256u * 64u / 2);
+  }
+}
+
+BOOST_AUTO_TEST_CASE(ReplicatedInitializersStayWholeOnEveryRank)
+{
+  const auto ranks = nativeDeepSeekRankInitializerSlices(parallel(), 4,
+    {initializer("lora.replicated", 16, {128, 64}, 128 * 64 * 2)});
+  for (std::uint64_t rank = 0; rank < 4; ++rank) {
+    const auto& slice = ranks.at(rank).front();
+    BOOST_CHECK(slice.replicated);
+    BOOST_CHECK_EQUAL(slice.byteOffset, 0u);
+    BOOST_CHECK_EQUAL(slice.byteLength, 128u * 64u * 2u);
+  }
+}
+
+BOOST_AUTO_TEST_CASE(MalformedInitializersAreRejected)
+{
+  const auto check = [](const std::vector<DeepSeekV41InitializerSpec>& specs,
+                        std::uint64_t degree, const std::string& message) {
+    BOOST_CHECK_EXCEPTION(
+      nativeDeepSeekRankInitializerSlices(parallel(), degree, specs), std::invalid_argument,
+      [&message](const std::exception& error) {
+        return std::string(error.what()).find(message) != std::string::npos;
+      });
+  };
+  // Byte size disagrees with the packed shape.
+  check({initializer("bad.size", 16, {1024, 64}, 1024)}, 4, "byte size");
+  // Unsupported element width.
+  check({initializer("bad.bits", 12, {64}, 64)}, 1, "element width");
+  // Undeclared axis.
+  check({initializer("bad.axis", 8, {1024, 64}, 1024 * 64, "ffn", 0)}, 4, "undeclared");
+  // Shard extent differs from the axis extent.
+  check({initializer("bad.extent", 8, {512, 64}, 512 * 64, "hidden", 0)}, 4, "extent");
+  // 4-bit slice that does not start on a byte boundary: 6 query heads at degree 2
+  // leaves 3 elements per rank = 12 bits.
+  DeepSeekV41ParallelFacts oddHeads;
+  oddHeads.legalDegrees = {1, 2, 4, 8};
+  oddHeads.shardableAxes = {
+    axis("query_heads", DeepSeekV41ShardAxisKind::QUERY_HEADS, 6, 1)};
+  oddHeads.expertParallel = {384, 6, 1};
+  oddHeads.blockMultiple = 1;
+  oddHeads.engramMode = "none";
+  BOOST_CHECK_THROW(nativeDeepSeekRankInitializerSlices(oddHeads, 2,
+    {initializer("odd.packed", 4, {6}, 3, "query_heads", 0)}), std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

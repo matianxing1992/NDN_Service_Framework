@@ -113,6 +113,41 @@ DeepSeekV41WeightByteSummary
 nativeDeepSeekWeightByteSummary(const DeepSeekV41ParallelFacts& parallel, std::uint64_t degree,
                                 const std::vector<DeepSeekV41TensorSpec>& tensors);
 
+
+/** One sealed ONNX initializer as raw packed bytes (row-major, contiguous). */
+struct DeepSeekV41InitializerSpec
+{
+  std::string name;
+  /** 4, 8, 16 or 32 bits per element; 4-bit values are packed two per byte. */
+  std::uint32_t elementBits = 0;
+  std::vector<std::uint64_t> dims;
+  /** Raw little-endian row-major bytes of the packed tensor. */
+  std::vector<std::uint8_t> bytes;
+  /** Shardable axis name; empty means replicated. */
+  std::string shardAxis;
+  std::uint32_t shardDimension = 0;
+};
+
+/** Byte range one rank owns (or replicates) from one initializer. */
+struct DeepSeekV41InitializerSlice
+{
+  std::string name;
+  bool replicated = false;
+  /** Half-open element range along the shard dimension. */
+  std::uint64_t begin = 0;
+  std::uint64_t end = 0;
+  /** Half-open byte range into the source initializer. */
+  std::uint64_t byteOffset = 0;
+  std::uint64_t byteLength = 0;
+};
+
+/** Per-rank initializer byte ranges; the ranges of one sharded tensor tile its
+ *  source bytes exactly once, and a replicated tensor appears whole on each rank. */
+std::vector<std::vector<DeepSeekV41InitializerSlice>>
+nativeDeepSeekRankInitializerSlices(const DeepSeekV41ParallelFacts& parallel,
+                                    std::uint64_t degree,
+                                    const std::vector<DeepSeekV41InitializerSpec>& initializers);
+
 } // namespace ndnsf::di::deepseek
 
 #endif // NDNSF_DI_ADAPTERS_DEEPSEEK_DEEPSEEK_V41_TP_HPP

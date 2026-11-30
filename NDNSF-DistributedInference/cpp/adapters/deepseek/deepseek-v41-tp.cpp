@@ -232,4 +232,131 @@ nativeDeepSeekWeightByteSummary(const DeepSeekV41ParallelFacts& parallel, std::u
   return summary;
 }
 
+
+std::vector<std::vector<DeepSeekV41InitializerSlice>>
+nativeDeepSeekRankInitializerSlices(const DeepSeekV41ParallelFacts& parallel,
+                                    std::uint64_t degree,
+                                    const std::vector<DeepSeekV41InitializerSpec>& initializers)
+{
+  const auto rankSlices = nativeDeepSeekRankSlices(parallel, degree);
+  require(!initializers.empty(), "no initializer is declared");
+  std::vector<std::vector<DeepSeekV41InitializerSlice>> ranks(degree);
+  for (const auto& initializer : initializers) {
+    require(!initializer.name.empty(), "initializer name is empty");
+    require(initializer.elementBits == 4 || initializer.elementBits == 8 ||
+            initializer.elementBits == 16 || initializer.elementBits == 32,
+            "initializer '" + initializer.name + "' has an unsupported element width");
+    require(!initializer.dims.empty(), "initializer '" + initializer.name + "' has an empty shape");
+    std::uint64_t elements = 1;
+    for (const auto dim : initializer.dims) {
+      require(dim > 0, "initializer '" + initializer.name + "' has a zero dimension");
+      require(elements <= std::numeric_limits<std::uint64_t>::max() / dim,
+              "initializer '" + initializer.name + "' element count overflows uint64");
+      elements *= dim;
+    }
+    const auto packedBits = elements * initializer.elementBits;
+    const auto expectedBytes = (packedBits + 7) / 8;
+    require(initializer.bytes.size() == expectedBytes,
+            "initializer '" + initializer.name + "' byte size differs from its shape");
+    if (initializer.shardAxis.empty()) {
+      for (std::uint64_t rank = 0; rank < degree; ++rank) {
+        DeepSeekV41InitializerSlice slice;
+        slice.name = initializer.name;
+        slice.replicated = true;
+        slice.begin = 0;
+        slice.end = initializer.shardDimension < initializer.dims.size()
+          ? initializer.dims.at(initializer.shardDimension) : 0;
+        slice.byteOffset = 0;
+        slice.byteLength = initializer.bytes.size();
+        ranks.at(rank).push_back(std::move(slice));
+      }
+      continue;
+    }
+    const bool expertAxis = initializer.shardAxis == "experts";
+    const DeepSeekV41ShardableAxis* axis = nullptr;
+    std::uint64_t axisExtent = 0;
+    std::uint64_t axisBlock = 0;
+    if (expertAxis) {
+      axisExtent = parallel.expertParallel.count;
+      axisBlock = parallel.expertParallel.shardMultiple;
+      require(axisExtent % degree == 0,
+              "initializer '" + initializer.name + "' expert axis does not divide the degree");
+    }
+    else {
+      axis = &axisByName(parallel, initializer.shardAxis);
+      axisExtent = axis->extent;
+      axisBlock = axis->blockMultiple;
+    }
+    require(initializer.shardDimension < initializer.dims.size(),
+            "initializer '" + initializer.name + "' shard dimension is outside the shape");
+    // A contiguous byte range can only represent a prefix slice of the first
+    // (outermost) dimension; inner-dimension shards would be strided rows.
+    require(initializer.shardDimension == 0,
+            "initializer '" + initializer.name +
+            "' shards a non-outermost dimension, which is not a contiguous range");
+    require(initializer.dims.at(initializer.shardDimension) == axisExtent,
+            "initializer '" + initializer.name + "' shard extent differs from the axis");
+    // Row-major layout: the shard dimension stride is the product of the
+    // following dimensions times the element width.
+    std::uint64_t innerElements = 1;
+    for (std::size_t index = initializer.shardDimension + 1;
+         index < initializer.dims.size(); ++index) {
+      require(innerElements <= std::numeric_limits<std::uint64_t>::max() /
+                                initializer.dims.at(index),
+              "initializer '" + initializer.name + "' stride overflows uint64");
+      innerElements *= initializer.dims.at(index);
+    }
+    const auto bitsPerShardElement = innerElements * initializer.elementBits;
+    const auto widthBytes = [&] (std::uint64_t width) {
+      const auto bits = width * bitsPerShardElement;
+      require(bits % 8 == 0, "initializer '" + initializer.name +
+              "' rank slice does not start on a byte boundary");
+      return bits / 8;
+    };
+    std::uint64_t coveredBytes = 0;
+    std::uint64_t nextBegin = 0;
+    for (std::uint64_t rank = 0; rank < degree; ++rank) {
+      DeepSeekV41AxisSlice computed;
+      if (expertAxis) {
+        const auto width = axisExtent / degree;
+        computed.begin = width * rank;
+        computed.end = width * (rank + 1);
+      }
+      else {
+        const auto& candidate = [&] () -> const DeepSeekV41AxisSlice& {
+          for (const auto& slice : rankSlices.at(rank)) {
+            if (slice.axis == axis->name && !slice.replicated)
+              return slice;
+          }
+          require(false, "initializer '" + initializer.name + "' axis has no rank slice");
+          throw std::logic_error("unreachable");
+        }();
+        computed.begin = candidate.begin;
+        computed.end = candidate.end;
+      }
+      require(computed.begin == nextBegin,
+              "initializer '" + initializer.name + "' rank slices are not contiguous");
+      nextBegin = computed.end;
+      const auto width = computed.end - computed.begin;
+      require(width % axisBlock == 0, "initializer '" + initializer.name +
+              "' rank slice is not aligned to the axis block multiple");
+      const auto offset = widthBytes(computed.begin);
+      const auto length = widthBytes(width);
+      require(offset == coveredBytes, "initializer '" + initializer.name +
+              "' rank byte ranges are not contiguous");
+      coveredBytes += length;
+      DeepSeekV41InitializerSlice slice;
+      slice.name = initializer.name;
+      slice.begin = computed.begin;
+      slice.end = computed.end;
+      slice.byteOffset = offset;
+      slice.byteLength = length;
+      ranks.at(rank).push_back(std::move(slice));
+    }
+    require(coveredBytes == initializer.bytes.size(),
+            "initializer '" + initializer.name + "' rank slices do not cover its bytes");
+  }
+  return ranks;
+}
+
 } // namespace ndnsf::di::deepseek
