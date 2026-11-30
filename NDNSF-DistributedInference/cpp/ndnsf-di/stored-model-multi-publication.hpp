@@ -76,6 +76,24 @@ private:
   std::vector<Entry> m_entries;
 };
 
+/** One requested object resolved to the selected part that must serve it. */
+struct NativeStoredModelIndexSelection
+{
+  ndn::Name name;
+  std::string partId;
+};
+
+/** Resolve requested object names against selected part ids (T12 slice).
+ *
+ * Every requested name must exist in the model index and belong to a selected
+ * part; a request for an unselected part fails rather than reading it. The
+ * resolved list preserves the request order and contains no unselected part.
+ */
+std::vector<NativeStoredModelIndexSelection>
+nativeResolveModelIndexSelection(const NativeStoredModelMultiObjectIndex& index,
+                                 const std::vector<ndn::Name>& requested,
+                                 const std::vector<std::string>& selectedPartIds);
+
 
 /** Read-only metadata view of one multi-part stored model (T10b).
  *

@@ -1464,6 +1464,27 @@ BOOST_AUTO_TEST_CASE(MultiObjectIndexReadsEveryPartByName)
   }
   BOOST_CHECK_THROW(index.lookup(ndn::Name("/unrelated/object")), std::exception);
 
+  // Selection resolves only objects of the selected parts and never reads an
+  // unselected part.
+  std::map<std::string, std::vector<ndn::Name>> namesByPart;
+  for (const auto& entry : index.entries())
+    namesByPart[entry.partId].push_back(entry.catalog.objects().at(entry.objectId).object.name);
+  BOOST_REQUIRE_EQUAL(namesByPart.size(), 2u);
+  const auto resolved = nativeResolveModelIndexSelection(index, namesByPart.at("1"), {"1"});
+  BOOST_REQUIRE_EQUAL(resolved.size(), 2u);
+  for (const auto& item : resolved) BOOST_CHECK_EQUAL(item.partId, "1");
+  BOOST_CHECK_THROW(nativeResolveModelIndexSelection(index, namesByPart.at("2"), {"1"}),
+                    std::exception);
+  BOOST_CHECK_THROW(nativeResolveModelIndexSelection(index, namesByPart.at("1"), {}),
+                    std::exception);
+  BOOST_CHECK_THROW(nativeResolveModelIndexSelection(index, namesByPart.at("1"), {"9"}),
+                    std::exception);
+  BOOST_CHECK_THROW(nativeResolveModelIndexSelection(index, namesByPart.at("1"), {"1", "1"}),
+                    std::exception);
+  auto twice = namesByPart.at("1");
+  twice.push_back(twice.front());
+  BOOST_CHECK_THROW(nativeResolveModelIndexSelection(index, twice, {"1"}), std::exception);
+
   // A single-publication (v1) handle is a one-part index.
   const auto single = publishWeightPart(keys, repository, "9");
   const auto legacy = NativeStoredModelMultiObjectIndex::build(single.handle, repository.io());

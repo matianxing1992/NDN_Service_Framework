@@ -471,6 +471,39 @@ NativeStoredModelMultiObjectIndex::read(const ndn::Name& objectName,
   return nativeReadStoredModelObject(entry.handle, entry.catalog, entry.objectId, io);
 }
 
+std::vector<NativeStoredModelIndexSelection>
+nativeResolveModelIndexSelection(const NativeStoredModelMultiObjectIndex& index,
+                                 const std::vector<ndn::Name>& requested,
+                                 const std::vector<std::string>& selectedPartIds)
+{
+  if (selectedPartIds.empty())
+    fail("DI_STORED_MODEL_SELECTION_EMPTY", "no part was selected");
+  std::set<std::string> selected;
+  for (const auto& partId : selectedPartIds) {
+    if (!selected.insert(partId).second)
+      fail("DI_STORED_MODEL_SELECTION_DUPLICATE", "a part was selected twice");
+  }
+  std::set<std::string> knownParts;
+  for (const auto& entry : index.entries())
+    knownParts.insert(entry.partId);
+  for (const auto& partId : selected)
+    if (knownParts.count(partId) == 0)
+      fail("DI_STORED_MODEL_SELECTION_UNKNOWN", "a selected part is not in the model");
+  std::vector<NativeStoredModelIndexSelection> resolved;
+  resolved.reserve(requested.size());
+  std::set<ndn::Name> seen;
+  for (const auto& name : requested) {
+    if (!seen.insert(name).second)
+      fail("DI_STORED_MODEL_SELECTION_DUPLICATE", "an object was requested twice");
+    const auto& entry = index.lookup(name);
+    if (selected.count(entry.partId) == 0)
+      fail("DI_STORED_MODEL_SELECTION_UNSELECTED",
+           "a requested object belongs to an unselected part");
+    resolved.push_back(NativeStoredModelIndexSelection{name, entry.partId});
+  }
+  return resolved;
+}
+
 NativeStoredModelManifestPublication
 nativePublishStoredModelManifest(ndn::KeyChain& keyChain, const ndn::Name& producer,
                                  const ndn::Name& repository,
