@@ -635,10 +635,51 @@ makeSessionOptions(const OnnxRuntimeProviderSelection& selection,
     const auto device = std::to_string(deviceId);
     // The cuDNN Frontend heuristic can retry a spatial video Conv in TF32
     // after rejecting its FP32 plans. The DEFAULT search qualified this case.
-    const char* keys[] = {"device_id", "use_tf32", "cudnn_conv_algo_search"};
-    const char* values[] = {device.c_str(), "0", "DEFAULT"};
-    const std::size_t optionCount = graphMetadata.hasFp32SpatialVideoConvolution ? 3 : 2;
-    Ort::ThrowOnError(api.UpdateCUDAProviderOptions(cudaOptions.get(), keys, values, optionCount));
+    std::array<std::string, 5> optionStorage{"device_id", device, "use_tf32", "0",
+                                             "cudnn_conv_algo_search"};
+    std::vector<const char*> keys;
+    std::vector<const char*> values;
+    for (std::size_t index = 0; index < 2; ++index) {
+      keys.push_back(optionStorage[index * 2].c_str());
+      values.push_back(optionStorage[index * 2 + 1].c_str());
+    }
+    if (graphMetadata.hasFp32SpatialVideoConvolution) {
+      keys.push_back(optionStorage[4].c_str());
+      values.push_back("DEFAULT");
+    }
+    // The VAE workspace probe toggles these two CUDA provider options through
+    // catalog runner metadata. Absent metadata keeps the qualified defaults.
+    const auto workspaceSetting = runnerMetadataValue(
+      spec, {"cudnnConvUseMaxWorkspace", "cudnn_conv_use_max_workspace"});
+    if (!workspaceSetting.empty()) {
+      auto normalized = workspaceSetting;
+      std::transform(normalized.begin(), normalized.end(), normalized.begin(),
+                     [] (unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+      if (normalized == "1" || normalized == "true" || normalized == "yes" ||
+          normalized == "on") {
+        keys.push_back("cudnn_conv_use_max_workspace");
+        values.push_back("1");
+      }
+      else if (normalized == "0" || normalized == "false" || normalized == "no" ||
+               normalized == "off") {
+        keys.push_back("cudnn_conv_use_max_workspace");
+        values.push_back("0");
+      }
+      else {
+        throw std::invalid_argument("invalid cudnnConvUseMaxWorkspace runner metadata");
+      }
+    }
+    const auto arenaSetting = runnerMetadataValue(
+      spec, {"arenaExtendStrategy", "arena_extend_strategy"});
+    if (!arenaSetting.empty()) {
+      if (arenaSetting != "kSameAsRequested" && arenaSetting != "kNextPowerOfTwo") {
+        throw std::invalid_argument("invalid arenaExtendStrategy runner metadata");
+      }
+      keys.push_back("arena_extend_strategy");
+      values.push_back(arenaSetting.c_str());
+    }
+    Ort::ThrowOnError(api.UpdateCUDAProviderOptions(cudaOptions.get(), keys.data(),
+                                                    values.data(), keys.size()));
     options.AppendExecutionProvider_CUDA_V2(*cudaOptions);
     if (!runnerMetadataBool(spec, {"allowCpuFallback", "allow_cpu_fallback"}) &&
         graphMetadata.hostMetadataNodes.empty()) {
