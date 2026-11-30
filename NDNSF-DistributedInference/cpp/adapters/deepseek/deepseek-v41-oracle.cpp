@@ -180,7 +180,7 @@ DeepSeekV41OracleTypedCapture
 nativeParseOracleCaptureV3(const std::string& json)
 {
   const auto value = ndnsf::di::nativeParseJson(json, 16);
-  if (!value.is_object() || value.size() != 3)
+  if (!value.is_object() || (value.size() != 3 && value.size() != 5))
     throw std::invalid_argument("deepseek v41 typed capture: unexpected shape");
   const auto schema = value.find("schema");
   if (schema == value.end() || !schema->is_string() ||
@@ -190,6 +190,15 @@ nativeParseOracleCaptureV3(const std::string& json)
   if (identities == value.end())
     throw std::invalid_argument("deepseek v41 typed capture: no state identity");
   DeepSeekV41OracleTypedCapture result;
+  if (value.size() == 5) {
+    const auto model = value.find("modelDigest");
+    const auto revision = value.find("sourceRevision");
+    if (model == value.end() || !model->is_string() || revision == value.end() ||
+        !revision->is_string())
+      throw std::invalid_argument("deepseek v41 typed capture: incomplete frozen identity");
+    result.modelDigest = model->get<std::string>();
+    result.sourceRevision = revision->get<std::string>();
+  }
   result.stateIdentities = parseStateIdentities(*identities);
   NativeJson rounds = NativeJson::object();
   rounds["schema"] = std::string(DEEPSEEK_V41_ORACLE_CAPTURE_SCHEMA);
@@ -215,6 +224,24 @@ nativeParseOracleCaptureV3(const std::string& json)
     }
   }
   return result;
+}
+
+DeepSeekV41OracleTypedCapture
+nativeBindOracleCaptureToManifest(const std::string& json,
+                                  const std::string& manifestModelDigest,
+                                  const std::string& manifestSourceRevision)
+{
+  auto capture = nativeParseOracleCaptureV3(json);
+  if (capture.modelDigest.empty() || capture.sourceRevision.empty())
+    throw std::invalid_argument(
+      "deepseek v41 typed capture: frozen model identity is not declared");
+  if (capture.modelDigest != manifestModelDigest)
+    throw std::invalid_argument(
+      "deepseek v41 typed capture: capture model digest differs from the manifest");
+  if (capture.sourceRevision != manifestSourceRevision)
+    throw std::invalid_argument(
+      "deepseek v41 typed capture: capture sourceRevision differs from the manifest");
+  return capture;
 }
 
 std::map<std::string, std::vector<std::int64_t>>

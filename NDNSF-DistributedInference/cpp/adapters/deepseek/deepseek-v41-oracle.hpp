@@ -62,7 +62,21 @@ struct DeepSeekV41OracleTypedCapture
 {
   std::vector<DeepSeekV41OracleRound> rounds;
   std::map<std::string, DeepSeekV41OracleStateIdentity> stateIdentities;
+  /** Frozen model identity the capture was produced from (v3 optional fields). */
+  std::string modelDigest;
+  std::string sourceRevision;
 };
+
+/** Bind a typed capture to the frozen model manifest.
+ *
+ * A capture carrying modelDigest/sourceRevision must match the sealed manifest;
+ * a capture without them is rejected here (the frozen identity must be
+ * explicit), so a reference from another revision cannot be compared silently.
+ */
+DeepSeekV41OracleTypedCapture
+nativeBindOracleCaptureToManifest(const std::string& json,
+                                  const std::string& manifestModelDigest,
+                                  const std::string& manifestSourceRevision);
 
 DeepSeekV41OracleTypedCapture
 nativeParseOracleCaptureV3(const std::string& json);

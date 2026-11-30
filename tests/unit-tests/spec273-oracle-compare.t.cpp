@@ -380,4 +380,37 @@ BOOST_AUTO_TEST_CASE(TypedIdentityCaptureKeepsRoleRankEpochDtypeShape)
               "rounds":[{"tokens":[1],"logits":[0.5],"states":{"compress_kv":[1]}}]})");
 }
 
+
+BOOST_AUTO_TEST_CASE(CaptureBindsToTheFrozenManifestIdentity)
+{
+  const std::string capture = R"({"schema":"ndnsf-di-deepseek-v41-oracle-capture-v3",
+    "modelDigest":"sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "sourceRevision":"deepseek-v41-flash-1017-r1",
+    "stateIdentities":{
+      "compress_kv":{"role":"/deepseek/pipeline/stage/0","rank":0,"epoch":3,
+                     "dtype":"bfloat16","shape":[2,2]}},
+    "rounds":[{"tokens":[1],"logits":[0.5],"states":{"compress_kv":[1,2,3,4]}}]})";
+  const auto bound = nativeBindOracleCaptureToManifest(capture,
+    "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "deepseek-v41-flash-1017-r1");
+  BOOST_CHECK_EQUAL(bound.rounds.size(), 1u);
+  BOOST_CHECK_EQUAL(bound.sourceRevision, "deepseek-v41-flash-1017-r1");
+  BOOST_CHECK_THROW(nativeBindOracleCaptureToManifest(capture,
+                      "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                      "deepseek-v41-flash-1017-r1"), std::invalid_argument);
+  BOOST_CHECK_THROW(nativeBindOracleCaptureToManifest(capture,
+                      "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                      "deepseek-v41-flash-1017-r2"), std::invalid_argument);
+
+  // The frozen identity must be explicit; omitting it is not a wildcard.
+  const std::string unbound = R"({"schema":"ndnsf-di-deepseek-v41-oracle-capture-v3",
+    "stateIdentities":{
+      "compress_kv":{"role":"/deepseek/pipeline/stage/0","rank":0,"epoch":3,
+                     "dtype":"bfloat16","shape":[2,2]}},
+    "rounds":[{"tokens":[1],"logits":[0.5],"states":{"compress_kv":[1,2,3,4]}}]})";
+  BOOST_CHECK_THROW(nativeBindOracleCaptureToManifest(unbound,
+                      "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                      "deepseek-v41-flash-1017-r1"), std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
