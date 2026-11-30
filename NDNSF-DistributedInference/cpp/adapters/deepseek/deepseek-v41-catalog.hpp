@@ -41,6 +41,31 @@ struct DeepSeekV41CatalogLayout
   NativeCanonicalRolePreparer::NodeMap nodeMapping;
 };
 
+/** One carried tensor that crosses a pipeline cut and must become a remote
+ *  step slot on the consumer role (C14). */
+struct DeepSeekV41CarriedPlanSlot
+{
+  std::string name;
+  std::string dtype;
+  std::vector<std::int64_t> shape;
+  std::string producerRole;
+  std::vector<std::string> consumerRoles;
+};
+
+/** Derive the remote carried slots of one cut from the facts.
+ *
+ * `roleRanges` maps role name to its half-open layer interval; `roleOutputs`
+ * names the typed outputs each role's sealed assembly exposes. A crossing
+ * carried tensor must already be exposed by the producer role (owner extra
+ * output); when it is not, the caller fails closed instead of inventing an
+ * unbacked remote slot.
+ */
+std::vector<DeepSeekV41CarriedPlanSlot>
+nativeDeepSeekCarriedPlanSlots(const DeepSeekV41Facts& facts, std::uint64_t cut,
+                               const std::map<std::string,
+                                 std::pair<std::uint64_t, std::uint64_t>>& roleRanges,
+                               const std::map<std::string, std::set<std::string>>& roleOutputs);
+
 /** Declared tensor-parallel geometry of one DeepSeek catalog splitter.
  *
  * `degree` 1 keeps the historical single-rank form.  For degree>1 the splitter

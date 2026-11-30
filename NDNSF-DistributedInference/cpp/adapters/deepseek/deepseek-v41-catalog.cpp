@@ -492,6 +492,60 @@ nativeDeepSeekTensorDegrees(const DeepSeekV41Facts& facts, const NativeJson& spl
   return result;
 }
 
+std::vector<DeepSeekV41CarriedPlanSlot>
+nativeDeepSeekCarriedPlanSlots(const DeepSeekV41Facts& facts, std::uint64_t cut,
+                               const std::map<std::string,
+                                 std::pair<std::uint64_t, std::uint64_t>>& roleRanges,
+                               const std::map<std::string, std::set<std::string>>& roleOutputs)
+{
+  std::vector<DeepSeekV41CarriedPlanSlot> result;
+  if (cut == 0)
+    return result;
+  const auto roleOfLayer = [&roleRanges](std::uint64_t layer) -> std::string {
+    for (const auto& [role, range] : roleRanges) {
+      if (layer >= range.first && layer < range.second)
+        return role;
+    }
+    fail("carried state names layer " + std::to_string(layer) +
+         " outside every role range");
+    throw std::logic_error("unreachable");
+  };
+  std::set<std::string> names;
+  for (const auto& entry : facts.carriedState) {
+    const auto producerRole = roleOfLayer(entry.producerLayer);
+    std::vector<std::string> consumerRoles;
+    for (const auto consumer : entry.consumers) {
+      const auto role = roleOfLayer(consumer);
+      if (role == producerRole)
+        continue;
+      if (std::find(consumerRoles.begin(), consumerRoles.end(), role) == consumerRoles.end())
+        consumerRoles.push_back(role);
+    }
+    if (consumerRoles.empty())
+      continue;
+    if (consumerRoles.size() != 1)
+      fail("carried tensor '" + std::string(toString(entry.kind)) +
+           "' crosses more than one pipeline boundary");
+    const std::string name =
+      std::string("carried.") + toString(entry.kind) + "." +
+      std::to_string(entry.producerLayer);
+    if (!names.insert(name).second)
+      fail("carried tensor name '" + name + "' is declared twice");
+    const auto outputs = roleOutputs.find(producerRole);
+    if (outputs == roleOutputs.end() || outputs->second.count(name) == 0)
+      fail("C14 assembly wiring pending: producer role '" + producerRole +
+           "' does not expose the carried output '" + name + "'");
+    DeepSeekV41CarriedPlanSlot slot;
+    slot.name = name;
+    slot.dtype = entry.dtype;
+    slot.shape = entry.shape;
+    slot.producerRole = producerRole;
+    slot.consumerRoles = std::move(consumerRoles);
+    result.push_back(std::move(slot));
+  }
+  return result;
+}
+
 DeepSeekV41CatalogLayout
 buildDeepSeekV41CatalogLayout(const NativeModelDescriptor& descriptor,
                               const NativeGraphSnapshot& sourceGraph,
@@ -1309,6 +1363,78 @@ buildDeepSeekV41ExecutionPlan(const DeepSeekV41Facts& facts,
     dependency.consumerStepId = crossing.second + "/call/0";
     dependency.consumerSlotId = tensor;
     plan.dependencies.push_back(std::move(dependency));
+  }
+
+  // C14: carried state crossing the selected cut becomes a typed remote slot on
+  // the consumer step and a step-bound dependency from the owner step. The
+  // owner output must already be exposed by its sealed assembly; otherwise the
+  // plan fails closed instead of inventing an unbacked remote tensor.
+  if (plan.roles.size() == 2) {
+    std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> roleRanges;
+    std::map<std::string, std::set<std::string>> roleOutputs;
+    for (const auto& roleName : plan.roles) {
+      const auto& role = preparedRole(roles, roleName);
+      roleRanges.emplace(roleName, std::make_pair(role.layerBegin, role.layerEnd));
+      auto& outputs = roleOutputs[roleName];
+      for (const auto& port : role.expectedOutputs)
+        outputs.insert(port.name);
+    }
+    const auto cut = preparedRole(roles, plan.roles.front()).layerEnd;
+    const auto carried = nativeDeepSeekCarriedPlanSlots(facts, cut, roleRanges, roleOutputs);
+    for (const auto& slot : carried) {
+      auto& producerStep = [&] () -> NativeExecutionStepSpec& {
+        for (auto& step : plan.steps) {
+          if (step.unitId == slot.producerRole)
+            return step;
+        }
+        fail("carried tensor '" + slot.name + "' has no producer step");
+        throw std::logic_error("unreachable");
+      }();
+      NativeStepSlotSpec output;
+      output.slotId = slot.name;
+      output.dtype = slot.dtype;
+      for (const auto dimension : slot.shape)
+        output.shape.emplace_back(dimension);
+      output.layoutDigest = nativePlanningDigest("deepseek-v41/carried/" + slot.name);
+      output.source = "LOCAL_STEP";
+      producerStep.outputSlots.push_back(std::move(output));
+      for (const auto& consumerRole : slot.consumerRoles) {
+        auto& consumerStep = [&] () -> NativeExecutionStepSpec& {
+          for (auto& step : plan.steps) {
+            if (step.unitId == consumerRole)
+              return step;
+          }
+          fail("carried tensor '" + slot.name + "' has no consumer step");
+          throw std::logic_error("unreachable");
+        }();
+        NativeStepSlotSpec input;
+        input.slotId = slot.name;
+        input.dtype = slot.dtype;
+        for (const auto dimension : slot.shape)
+          input.shape.emplace_back(dimension);
+        input.layoutDigest = nativePlanningDigest("deepseek-v41/carried/" + slot.name);
+        input.source = "REMOTE_STEP";
+        input.producerStepId = slot.producerRole + "/call/0";
+        input.producerSlotId = slot.name;
+        consumerStep.inputSlots.push_back(std::move(input));
+
+        NativeDependencySpec dependency;
+        dependency.keyScope = "deepseek-v41-carried/" + slot.name;
+        dependency.topicPrefix = "/NDNSF/DI/DeepSeekV41/Pipeline";
+        dependency.objectNameTemplate =
+          "/NDNSF/DI/DeepSeekV41/Pipeline/{sessionId}/{producerRole}/{sequence}";
+        dependency.producers = {slot.producerRole};
+        dependency.consumers = {consumerRole};
+        dependency.tensors = {slot.name};
+        dependency.operationKind = PLAN_HANDOFF_OPERATION;
+        dependency.dependencyId = dependency.keyScope;
+        dependency.producerStepId = slot.producerRole + "/call/0";
+        dependency.producerSlotId = slot.name;
+        dependency.consumerStepId = consumerRole + "/call/0";
+        dependency.consumerSlotId = slot.name;
+        plan.dependencies.push_back(std::move(dependency));
+      }
+    }
   }
   plan.validateSteps();
   return result;

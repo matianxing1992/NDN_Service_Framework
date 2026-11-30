@@ -7,11 +7,15 @@
 // declared.  Closed-cut facts (v1) keep their historical bytes/digest.
 
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-facts.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-catalog.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-split.hpp"
 
 #include <boost/test/unit_test.hpp>
 
 #include <algorithm>
+#include <map>
+#include <set>
+#include <utility>
 #include <string>
 
 using namespace ndnsf::di::deepseek;
@@ -242,6 +246,46 @@ BOOST_AUTO_TEST_CASE(SharedCutAdmissionAcceptsDeclaredCrossCuts)
                         [](const std::exception& error) {
                           return std::string(error.what()).find(
                                    "splits the compression group") != std::string::npos;
+                        });
+}
+
+
+BOOST_AUTO_TEST_CASE(CarriedSlotsCrossTheDeclaredCut)
+{
+  const auto facts = DeepSeekV41Facts::fromJson(
+    factsJson(compressClosure(), true, "[1,2,3]"));
+  const std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> ranges = {
+    {"stage0", {0, 2}}, {"stage1", {2, 4}}};
+  const std::map<std::string, std::set<std::string>> outputs = {
+    {"stage0", {"carried.compress_kv.1", "carried.index_k.1"}},
+    {"stage1", {}}};
+
+  const auto slots = nativeDeepSeekCarriedPlanSlots(facts, 2, ranges, outputs);
+  BOOST_REQUIRE_EQUAL(slots.size(), 2u);
+  std::set<std::string> names;
+  for (const auto& slot : slots) {
+    names.insert(slot.name);
+    BOOST_CHECK_EQUAL(slot.producerRole, "stage0");
+    BOOST_REQUIRE_EQUAL(slot.consumerRoles.size(), 1u);
+    BOOST_CHECK_EQUAL(slot.consumerRoles.front(), "stage1");
+    BOOST_CHECK_EQUAL(slot.dtype, "bfloat16");
+    BOOST_CHECK(!slot.shape.empty());
+  }
+  BOOST_CHECK(names.count("carried.compress_kv.1") == 1);
+  BOOST_CHECK(names.count("carried.index_k.1") == 1);
+
+  // A cut that keeps the consumers in the owner's role needs no remote slot.
+  const auto sameRole = nativeDeepSeekCarriedPlanSlots(facts, 1,
+    {{"stage0", {0, 4}}}, {{"stage0", {"carried.compress_kv.1",
+                                       "carried.index_k.1"}}});
+  BOOST_CHECK(sameRole.empty());
+
+  // Missing owner output fails closed instead of inventing a remote tensor.
+  BOOST_CHECK_EXCEPTION(nativeDeepSeekCarriedPlanSlots(facts, 2, ranges, {{"stage0", {}}}),
+                        std::invalid_argument,
+                        [](const std::exception& error) {
+                          return std::string(error.what()).find(
+                                   "assembly wiring pending") != std::string::npos;
                         });
 }
 
