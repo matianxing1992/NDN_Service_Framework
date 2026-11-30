@@ -10,6 +10,7 @@
 
 #include <onnx/onnx_pb.h>
 
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <numeric>
@@ -117,9 +118,15 @@ plan(const std::string& graphPath, std::uint64_t minimumParts, std::uint64_t max
                                  initializer.name());
       ++externalObjects;
     }
-    objectBytes.push_back(bytes);
-    total += bytes;
-    largest = std::max(largest, bytes);
+    // One stored object is limited to 1 GiB, so materialize bounded payload
+    // chunks for the publication plan (object identity is the payload chunk).
+    constexpr std::uint64_t CHUNK = 512ULL << 20;
+    for (std::uint64_t offset = 0; offset < bytes; offset += CHUNK) {
+      const auto size = std::min(CHUNK, bytes - offset);
+      objectBytes.push_back(size);
+      total += size;
+      largest = std::max(largest, size);
+    }
   }
   const auto plan = ndnsf::di::nativePlanStoredModelPartitionByObjects(
     objectBytes, maxPartBytes, minimumParts);
