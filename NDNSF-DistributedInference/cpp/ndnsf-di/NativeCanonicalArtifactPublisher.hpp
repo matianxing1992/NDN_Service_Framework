@@ -12,25 +12,6 @@
 
 namespace ndnsf::di {
 
-/** Options for one model-publication object.
- *
- * Signed segment manifests are the default publication path so a consumer can
- * fetch the whole object through the manifest instead of one Interest per
- * segment; single-segment objects keep the inline path inside ServiceUser. The
- * legacy per-segment behavior is only a fallback when this option is cleared.
- */
-ndn_service_framework::LargeDataPublishOptions
-nativeModelPublicationOptions(const ndn_service_framework::PublishedContentName& contentName,
-                              bool segmentManifests = true);
-
-/** True when a transient object may use the signed manifest path.
- *
- * Keep a fixed envelope allowance below ServiceProvider's 1 GiB receive bound:
- * the consumer rejects descriptor.envelopeBytes > 1 GiB, and the envelope adds
- * nonce/tag/framing bytes around the plaintext.
- */
-bool nativeModelPublicationAllowsManifests(std::uint64_t plaintextBytes);
-
 /** Model publication identity excludes advisory per-request transfer geometry.
  * All source, recipe, split and publication contract fields remain bound. */
 std::string nativeCanonicalPublicationIdentity(const NativeJson& catalog);

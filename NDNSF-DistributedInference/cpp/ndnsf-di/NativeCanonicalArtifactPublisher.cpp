@@ -585,27 +585,6 @@ void NativePreparedCanonicalPublication::validate() const
   }
 }
 
-bool
-nativeModelPublicationAllowsManifests(std::uint64_t plaintextBytes)
-{
-  constexpr std::uint64_t ENVELOPE_ALLOWANCE = 64ULL << 10;
-  constexpr std::uint64_t RECEIVE_BOUND = 1ULL << 30;
-  return plaintextBytes <= RECEIVE_BOUND - ENVELOPE_ALLOWANCE;
-}
-
-ndn_service_framework::LargeDataPublishOptions
-nativeModelPublicationOptions(const ndn_service_framework::PublishedContentName& contentName,
-                              bool segmentManifests)
-{
-  ndn_service_framework::LargeDataPublishOptions options;
-  // The manifest path is a bounded transient-lease feature; durable and
-  // owner-recoverable publication stay on the legacy packet-set path until
-  // ServiceUser accepts manifests there.
-  options.requireSegmentManifests = segmentManifests;
-  options.contentName = contentName;
-  return options;
-}
-
 NativeCanonicalArtifactPublisher::NativeCanonicalArtifactPublisher(
   std::shared_ptr<ndn_service_framework::ServiceUser> user, std::string serviceName,
   NativeCanonicalPublicationOptions options, SourcePort source)
@@ -618,8 +597,8 @@ NativeCanonicalArtifactPublisher::NativeCanonicalArtifactPublisher(
       },
       [user](const auto& request, const auto& bytes, const auto& label,
              const auto& contentName, const auto& control) {
-        auto publishOptions = nativeModelPublicationOptions(
-          contentName, nativeModelPublicationAllowsManifests(bytes.size()));
+        ndn_service_framework::LargeDataPublishOptions publishOptions;
+        publishOptions.contentName = contentName;
         if (!contentName.hasSemanticCoordinates())
           publishOptions.manifestSuffix = publicationManifestSuffix(label, bytes, contentName);
         if (!user->isOnIoThread())
@@ -637,7 +616,8 @@ NativeCanonicalArtifactPublisher::NativeCanonicalArtifactPublisher(
       [user, hasPublicationCatalog = digest(options.publicationIdentityDigest)]
       (const auto& request, const auto& bytes, const auto& label,
              const auto& publicationIdentity, const auto& contentName, const auto& control) {
-        auto publishOptions = nativeModelPublicationOptions(contentName, false);
+        ndn_service_framework::LargeDataPublishOptions publishOptions;
+        publishOptions.contentName = contentName;
         if (!contentName.hasSemanticCoordinates())
           publishOptions.manifestSuffix = publicationManifestSuffix(label, bytes, contentName);
         if (!user->supportsDurableEncryptedLargeData()) {
@@ -687,9 +667,6 @@ NativeCanonicalArtifactPublisher::NativeCanonicalArtifactPublisher(
           {"attempt", control.attempt},
           {"rootDigest", nativePlanningDigest(wire)}}));
         ndn_service_framework::LargeDataPublishOptions options;
-        // The authorization manifest is a model-publication object too; keep the
-        // manifest-first default within the same transient receive bound.
-        options.requireSegmentManifests = nativeModelPublicationAllowsManifests(wire.size());
         // The invocation retains a serving lease. Only model objects outlive that lease.
         options.contentName = publicationContentName(model, "di-canonical-root");
         options.contentName->kind = ndn_service_framework::ContentDataKind::Assignment;

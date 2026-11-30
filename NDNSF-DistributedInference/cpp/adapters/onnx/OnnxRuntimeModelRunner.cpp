@@ -411,7 +411,7 @@ sessionIdentity(const NativeModelRunnerSpec& spec,
       // The resident identity is reused only when the CUDA allocator/workspace
       // switches are identical too.
       auto base = protectedIdentity;
-      if ((!cudnnWorkspace.empty() && cudnnWorkspace != "0") || !arenaStrategy.empty()) {
+      if (!cudnnWorkspace.empty() || !arenaStrategy.empty()) {
         base += ":cuda:" + std::to_string(cudnnWorkspace.size()) + ":" + cudnnWorkspace +
                 ":" + std::to_string(arenaStrategy.size()) + ":" + arenaStrategy;
       }
@@ -471,7 +471,7 @@ sessionIdentity(const NativeModelRunnerSpec& spec,
     frame(key);
     frame(metadata({key}));
   }
-  if ((!cudnnWorkspace.empty() && cudnnWorkspace != "0") || !arenaStrategy.empty()) {
+  if (!cudnnWorkspace.empty() || !arenaStrategy.empty()) {
     frame("cudaWorkspaceOptions");
     frame(cudnnWorkspace);
     frame(arenaStrategy);
@@ -499,6 +499,12 @@ sessionIdentity(const NativeModelRunnerSpec& spec,
 
 } // namespace
 
+std::string
+nativeSessionIdentity(const NativeModelRunnerSpec& spec,
+                      const OnnxRuntimeProviderSelection& selection)
+{
+  return sessionIdentity(spec, selection);
+}
 
 namespace {
 
