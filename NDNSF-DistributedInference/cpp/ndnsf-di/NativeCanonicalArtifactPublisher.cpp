@@ -586,10 +586,14 @@ void NativePreparedCanonicalPublication::validate() const
 }
 
 ndn_service_framework::LargeDataPublishOptions
-nativeModelPublicationOptions(const ndn_service_framework::PublishedContentName& contentName)
+nativeModelPublicationOptions(const ndn_service_framework::PublishedContentName& contentName,
+                              bool segmentManifests)
 {
   ndn_service_framework::LargeDataPublishOptions options;
-  options.requireSegmentManifests = true;
+  // The manifest path is a bounded transient-lease feature; durable and
+  // owner-recoverable publication stay on the legacy packet-set path until
+  // ServiceUser accepts manifests there.
+  options.requireSegmentManifests = segmentManifests;
   options.contentName = contentName;
   return options;
 }
@@ -606,7 +610,8 @@ NativeCanonicalArtifactPublisher::NativeCanonicalArtifactPublisher(
       },
       [user](const auto& request, const auto& bytes, const auto& label,
              const auto& contentName, const auto& control) {
-        auto publishOptions = nativeModelPublicationOptions(contentName);
+        auto publishOptions = nativeModelPublicationOptions(
+          contentName, bytes.size() <= (1ULL << 30));
         if (!contentName.hasSemanticCoordinates())
           publishOptions.manifestSuffix = publicationManifestSuffix(label, bytes, contentName);
         if (!user->isOnIoThread())
@@ -624,7 +629,7 @@ NativeCanonicalArtifactPublisher::NativeCanonicalArtifactPublisher(
       [user, hasPublicationCatalog = digest(options.publicationIdentityDigest)]
       (const auto& request, const auto& bytes, const auto& label,
              const auto& publicationIdentity, const auto& contentName, const auto& control) {
-        auto publishOptions = nativeModelPublicationOptions(contentName);
+        auto publishOptions = nativeModelPublicationOptions(contentName, false);
         if (!contentName.hasSemanticCoordinates())
           publishOptions.manifestSuffix = publicationManifestSuffix(label, bytes, contentName);
         if (!user->supportsDurableEncryptedLargeData()) {

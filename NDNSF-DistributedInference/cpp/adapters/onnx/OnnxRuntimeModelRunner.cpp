@@ -390,6 +390,9 @@ sessionIdentity(const NativeModelRunnerSpec& spec,
   if (automaticIo != spec.metadata.end() &&
       automaticIo->second.size() > NATIVE_AUTOMATIC_ONNX_IO_MAX_BYTES)
     throw std::invalid_argument("AUTOMATIC_IO_LIMIT");
+  const auto cudnnWorkspace = metadata({"cudnnConvUseMaxWorkspace",
+                                        "cudnn_conv_use_max_workspace"});
+  const auto arenaStrategy = metadata({"arenaExtendStrategy", "arena_extend_strategy"});
   const auto protectedIdentity = metadata({"protectedResidentIdentity"});
   if (!protectedIdentity.empty()) {
     if (automaticIo == spec.metadata.end()) {
@@ -404,6 +407,9 @@ sessionIdentity(const NativeModelRunnerSpec& spec,
     if (automaticSource != spec.metadata.end())
       framed += std::to_string(automaticSource->second.size()) + ":" + automaticSource->second;
     if (spec.deferDependencyInputWarmup) framed += ":deferred-dependency-warmup";
+    // CUDA allocator/workspace switches change the resident session identity.
+    framed += ":" + std::to_string(cudnnWorkspace.size()) + ":" + cudnnWorkspace;
+    framed += ":" + std::to_string(arenaStrategy.size()) + ":" + arenaStrategy;
     return sha256TensorBytes(std::vector<std::uint8_t>(framed.begin(), framed.end()));
   }
   const auto modelDigest = metadata({"assembledModelDigest", "artifactDigest",
@@ -442,7 +448,8 @@ sessionIdentity(const NativeModelRunnerSpec& spec,
                           "stateSuccessorMap", "positionInputPolicy",
                           "attentionMaskInputName", "positionIdsInputName",
                           "cachePositionInputName", "securityDomain",
-                          "protectionEpoch"}) {
+                          "protectionEpoch", "cudnnConvUseMaxWorkspace",
+                          "arenaExtendStrategy"}) {
     frame(key);
     frame(metadata({key}));
   }

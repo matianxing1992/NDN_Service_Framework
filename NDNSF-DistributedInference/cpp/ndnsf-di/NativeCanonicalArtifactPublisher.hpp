@@ -20,7 +20,8 @@ namespace ndnsf::di {
  * legacy per-segment behavior is only a fallback when this option is cleared.
  */
 ndn_service_framework::LargeDataPublishOptions
-nativeModelPublicationOptions(const ndn_service_framework::PublishedContentName& contentName);
+nativeModelPublicationOptions(const ndn_service_framework::PublishedContentName& contentName,
+                              bool segmentManifests = true);
 
 /** Model publication identity excludes advisory per-request transfer geometry.
  * All source, recipe, split and publication contract fields remain bound. */
