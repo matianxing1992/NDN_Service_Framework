@@ -4050,10 +4050,12 @@ BOOST_AUTO_TEST_CASE(MultiPartPublicationSurvivesARealRepoRestart)
   repo::RepoCore restarted(expected.capability, std::move(store));
   di::NativeStoredModelPacketIo io;
   io.requireCurrent = [] {};
-  io.fetch = [&restarted] (const std::vector<ndn::Name>& names) {
+  std::vector<std::string> fetchedUris;
+  io.fetch = [&restarted, &fetchedUris] (const std::vector<ndn::Name>& names) {
     di::NativeStoredModelPacketIo::PacketWires wires;
     for (const auto& name : names) {
       const auto uri = name.toUri(ndn::name::UriFormat::CANONICAL);
+      fetchedUris.push_back(uri);
       auto wire = restarted.getDataPacket(uri);
       if (wire.empty())
         throw std::runtime_error("restarted Repo is missing " + uri);
@@ -4096,6 +4098,13 @@ BOOST_AUTO_TEST_CASE(MultiPartPublicationSurvivesARealRepoRestart)
   }
   const auto partReferences = multi.metaHandle.partReferences();
   BOOST_REQUIRE_EQUAL(partReferences.size(), 2u);
+  // The selected role's objects never trigger a read of the unselected part.
+  fetchedUris.clear();
+  for (const auto& name : stage0Objects) (void)objectIndex.read(name, io);
+  for (const auto& uri : fetchedUris)
+    BOOST_CHECK_MESSAGE(uri.find("/part-2/") == std::string::npos,
+                        "unselected part was fetched: " << uri);
+  BOOST_CHECK(!fetchedUris.empty());
   for (const auto& reference : partReferences) {
     di::NativeStoredModelHandle partHandle;
     static_cast<di::NativeStoredModelReference&>(partHandle) = reference.publication;
