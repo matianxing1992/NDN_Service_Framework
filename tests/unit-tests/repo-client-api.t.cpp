@@ -398,8 +398,11 @@ BOOST_AUTO_TEST_CASE(DeclaredOptionsThatCannotBeHonouredAreRefused) {
   BOOST_CHECK_EXCEPTION(client.publishFile(stored, makeOptions()), RepoClientError,
     [&] (const RepoClientError& error) { return refused(error, "publishFile"); });
 
+  // An in-app client has no transport, so an ordinary publication is refused by
+  // the persistent-client requirement before the payload is examined.
   RepoDataPublication object;
   object.object = ProducerObjectSource{};
+  object.producerIdentity = "/example/producer";
   BOOST_CHECK_EXCEPTION(client.publishData(object, makeOptions()), RepoClientError,
     [&] (const RepoClientError& error) { return refused(error, "publishData"); });
 
