@@ -384,6 +384,31 @@ decodeStoredModelManifest(const NativeStoredModelHandle& handle,
   return nativeDecodeStoredModelManifest(wire, MAX_MANIFEST_OBJECT_BYTES);
 }
 
+/** Check a private v2 handle's parts against the authenticated meta manifest.
+ *  A v1 handle (no parts) keeps the single-publication behavior. */
+void
+validateHandlePartsAgainstManifest(const NativeStoredModelHandle& handle,
+                                   const NativeStoredModelManifest& manifest)
+{
+  if (handle.parts.empty())
+    return;
+  if (handle.parts.size() != manifest.parts.size())
+    fail("DI_STORED_MANIFEST_HANDLE_PARTS", "handle part count differs from the manifest");
+  std::map<std::string, const NativeStoredModelPartReference*> byId;
+  for (const auto& part : handle.parts)
+    byId.emplace(part.partId, &part);
+  for (const auto& part : manifest.parts) {
+    const auto found = byId.find(part.partId);
+    if (found == byId.end())
+      fail("DI_STORED_MANIFEST_HANDLE_PARTS",
+           "handle has no part '" + part.partId + "' declared by the manifest");
+    if (found->second->publication.rootName != part.root ||
+        found->second->publication.rootWireDigest != part.rootWireDigest)
+      fail("DI_STORED_MANIFEST_HANDLE_PARTS",
+           "handle part '" + part.partId + "' differs from the manifest root");
+  }
+}
+
 } // namespace
 
 NativeStoredModelManifest
@@ -391,7 +416,9 @@ nativeLoadStoredModelManifest(const NativeStoredModelHandle& handle,
                               const NativeStoredModelPacketIo& io)
 {
   const auto catalog = nativeLoadStoredModelCatalog(handle, io);
-  return decodeStoredModelManifest(handle, catalog, io);
+  auto manifest = decodeStoredModelManifest(handle, catalog, io);
+  validateHandlePartsAgainstManifest(handle, manifest);
+  return manifest;
 }
 
 NativeStoredPreparedModelMetadata

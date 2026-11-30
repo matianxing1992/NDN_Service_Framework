@@ -1196,6 +1196,21 @@ BOOST_AUTO_TEST_CASE(MultiPartHandleCarriesPartKeys)
   }
   BOOST_CHECK_THROW(result.handle.objectHandle(ndn::Name("/unrelated/object")),
                     std::exception);
+  // The reopened manifest must agree with the private handle's parts table.
+  const auto reopened = nativeLoadStoredModelManifest(result.handle, repository.io());
+  BOOST_CHECK_EQUAL(reopened.parts.size(), 2u);
+  auto wrongDigest = result.handle;
+  wrongDigest.parts.at(0).publication.rootWireDigest = digest('f');
+  BOOST_CHECK_EXCEPTION(nativeLoadStoredModelManifest(wrongDigest, repository.io()),
+                        StoredModelManifestError,
+                        [](const std::exception& error) {
+                          return std::string(error.what()).find("HANDLE_PARTS") !=
+                                 std::string::npos;
+                        });
+  auto wrongRoot = result.handle;
+  wrongRoot.parts.at(1).publication.rootName.append("other");
+  BOOST_CHECK_THROW(nativeLoadStoredModelManifest(wrongRoot, repository.io()),
+                    StoredModelManifestError);
   // A v1 handle degrades to one implicit part without inventing extra keys.
   auto legacy = result.handle;
   legacy.parts.clear();
