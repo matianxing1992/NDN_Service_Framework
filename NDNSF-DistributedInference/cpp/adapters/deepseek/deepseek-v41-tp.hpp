@@ -136,13 +136,17 @@ struct DeepSeekV41InitializerSlice
   /** Half-open element range along the shard dimension. */
   std::uint64_t begin = 0;
   std::uint64_t end = 0;
-  /** Half-open byte range into the source initializer. */
+  /** First (and for outermost-dimension shards only) byte range. */
   std::uint64_t byteOffset = 0;
   std::uint64_t byteLength = 0;
+  /** All byte ranges this rank owns; one row per outer index for a shard on a
+   *  non-outermost dimension (row-major strided slice). */
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> byteRanges;
 };
 
 /** Per-rank initializer byte ranges; the ranges of one sharded tensor tile its
- *  source bytes exactly once, and a replicated tensor appears whole on each rank. */
+ *  source bytes exactly once, and a replicated tensor appears whole on each rank.
+ *  A non-outermost shard dimension yields one strided range per outer index. */
 std::vector<std::vector<DeepSeekV41InitializerSlice>>
 nativeDeepSeekRankInitializerSlices(const DeepSeekV41ParallelFacts& parallel,
                                     std::uint64_t degree,

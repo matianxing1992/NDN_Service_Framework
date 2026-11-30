@@ -289,15 +289,17 @@ nativeDeepSeekRankInitializerSlices(const DeepSeekV41ParallelFacts& parallel,
     }
     require(initializer.shardDimension < initializer.dims.size(),
             "initializer '" + initializer.name + "' shard dimension is outside the shape");
-    // A contiguous byte range can only represent a prefix slice of the first
-    // (outermost) dimension; inner-dimension shards would be strided rows.
-    require(initializer.shardDimension == 0,
-            "initializer '" + initializer.name +
-            "' shards a non-outermost dimension, which is not a contiguous range");
     require(initializer.dims.at(initializer.shardDimension) == axisExtent,
             "initializer '" + initializer.name + "' shard extent differs from the axis");
-    // Row-major layout: the shard dimension stride is the product of the
-    // following dimensions times the element width.
+    // Row-major layout: preceding dimensions form the outer rows, following
+    // dimensions the contiguous inner elements of one shard value.
+    std::uint64_t outerElements = 1;
+    for (std::size_t index = 0; index < initializer.shardDimension; ++index) {
+      require(outerElements <= std::numeric_limits<std::uint64_t>::max() /
+                                initializer.dims.at(index),
+              "initializer '" + initializer.name + "' outer count overflows uint64");
+      outerElements *= initializer.dims.at(index);
+    }
     std::uint64_t innerElements = 1;
     for (std::size_t index = initializer.shardDimension + 1;
          index < initializer.dims.size(); ++index) {
@@ -306,15 +308,15 @@ nativeDeepSeekRankInitializerSlices(const DeepSeekV41ParallelFacts& parallel,
               "initializer '" + initializer.name + "' stride overflows uint64");
       innerElements *= initializer.dims.at(index);
     }
-    const auto bitsPerShardElement = innerElements * initializer.elementBits;
+    const auto bitsPerElement = initializer.elementBits;
     const auto widthBytes = [&] (std::uint64_t width) {
-      const auto bits = width * bitsPerShardElement;
+      const auto bits = width * innerElements * bitsPerElement;
       require(bits % 8 == 0, "initializer '" + initializer.name +
               "' rank slice does not start on a byte boundary");
       return bits / 8;
     };
-    std::uint64_t coveredBytes = 0;
     std::uint64_t nextBegin = 0;
+    std::uint64_t coveredBytes = 0;
     for (std::uint64_t rank = 0; rank < degree; ++rank) {
       DeepSeekV41AxisSlice computed;
       if (expertAxis) {
@@ -340,17 +342,25 @@ nativeDeepSeekRankInitializerSlices(const DeepSeekV41ParallelFacts& parallel,
       const auto width = computed.end - computed.begin;
       require(width % axisBlock == 0, "initializer '" + initializer.name +
               "' rank slice is not aligned to the axis block multiple");
-      const auto offset = widthBytes(computed.begin);
-      const auto length = widthBytes(width);
-      require(offset == coveredBytes, "initializer '" + initializer.name +
-              "' rank byte ranges are not contiguous");
-      coveredBytes += length;
       DeepSeekV41InitializerSlice slice;
       slice.name = initializer.name;
       slice.begin = computed.begin;
       slice.end = computed.end;
-      slice.byteOffset = offset;
-      slice.byteLength = length;
+      const auto rowBytes = widthBytes(initializer.dims.at(initializer.shardDimension));
+      const auto innerRowBytes = widthBytes(width);
+      const auto dimensionBytes = widthBytes(axisExtent);
+      for (std::uint64_t outer = 0; outer < outerElements; ++outer) {
+        const auto offset = outer * dimensionBytes +
+          widthBytes(computed.begin);
+        slice.byteRanges.emplace_back(offset, innerRowBytes);
+        slice.byteOffset = slice.byteRanges.empty() ? offset : slice.byteOffset;
+        if (slice.byteRanges.size() == 1) {
+          slice.byteOffset = offset;
+          slice.byteLength = innerRowBytes;
+        }
+      }
+      (void)rowBytes;
+      coveredBytes += innerRowBytes * outerElements;
       ranks.at(rank).push_back(std::move(slice));
     }
     require(coveredBytes == initializer.bytes.size(),

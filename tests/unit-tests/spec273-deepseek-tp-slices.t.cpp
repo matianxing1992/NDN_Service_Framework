@@ -338,4 +338,38 @@ BOOST_AUTO_TEST_CASE(MalformedInitializersAreRejected)
     {initializer("odd.packed", 4, {6}, 3, "query_heads", 0)}), std::invalid_argument);
 }
 
+
+BOOST_AUTO_TEST_CASE(InnerDimensionShardsProduceStridedRanges)
+{
+  // [64,1024] FP16 sharded along hidden (dimension 1): each rank owns a
+  // 256-element column slice of every outer row.
+  const auto ranks = nativeDeepSeekRankInitializerSlices(parallel(), 4,
+    {initializer("attn.inner", 16, {64, 1024}, 64 * 1024 * 2, "hidden", 1)});
+  BOOST_REQUIRE_EQUAL(ranks.size(), 4u);
+  for (std::uint64_t rank = 0; rank < 4; ++rank) {
+    const auto& slice = ranks.at(rank).front();
+    BOOST_REQUIRE_EQUAL(slice.byteRanges.size(), 64u);
+    BOOST_CHECK_EQUAL(slice.byteOffset, rank * 256u * 2u);
+    BOOST_CHECK_EQUAL(slice.byteLength, 256u * 2u);
+    std::uint64_t covered = 0;
+    for (std::uint64_t row = 0; row < 64; ++row) {
+      BOOST_CHECK_EQUAL(slice.byteRanges.at(row).first,
+                        row * (1024u * 2u) + rank * (256u * 2u));
+      BOOST_CHECK_EQUAL(slice.byteRanges.at(row).second, 256u * 2u);
+      covered += slice.byteRanges.at(row).second;
+    }
+    BOOST_CHECK_EQUAL(covered, 64u * 256u * 2u);
+  }
+
+  // A packed 4-bit inner shard whose rank width is not byte aligned fails.
+  DeepSeekV41ParallelFacts odd;
+  odd.legalDegrees = {1, 2, 4, 8};
+  odd.shardableAxes = {axis("query_heads", DeepSeekV41ShardAxisKind::QUERY_HEADS, 6, 1)};
+  odd.expertParallel = {384, 6, 1};
+  odd.blockMultiple = 1;
+  odd.engramMode = "none";
+  BOOST_CHECK_THROW(nativeDeepSeekRankInitializerSlices(odd, 2,
+    {initializer("odd.inner", 4, {2, 6}, 6, "query_heads", 1)}), std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
