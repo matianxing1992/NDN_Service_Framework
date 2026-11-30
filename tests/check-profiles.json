@@ -1,327 +1,335 @@
 {
-  "schema": "ndnsf-check-profiles-v1",
-  "note": "One entry per native check binary. A case that is not selected by any profile is an error, not a silent omission: see tests/run-checks.py. `model` profiles are never selected by default because they need an explicitly prepared asset.",
-  "sourceComponents": {
-    "tests/fixtures/spec180/fake-cuda-identity.cpp": "core",
-    "tests/fixtures/spec180/native-evidence-probe.cpp": "di",
-    "tests/fixtures/spec181/assembly-parity-driver.cpp": "di",
-    "tests/fixtures/spec181/native-storage-driver.cpp": "di",
-    "tests/fixtures/spec182/dependency-probes/onnx-probe.cpp": "di",
-    "tests/fixtures/spec182/dependency-probes/tokenizer/probe.cpp": "core",
-    "tests/fixtures/spec189/cli-oracle.cpp": "di",
-    "tests/fixtures/spec189/material-fetch-oracle.cpp": "core",
-    "tests/fixtures/spec189/provider-stage-oracle.cpp": "core",
-    "tests/fixtures/naming-installed-consumer.cpp": "core",
-    "tests/fixtures/gpu-query.cpp": "di",
-    "tests/fixtures/spec261/ort-detection-oracle.cpp": "di",
-    "tests/fixtures/wan-video/wan-video-fixture.cpp": "di",
-    "tests/fixtures/wan-video/wan-video-oracle.cpp": "di",
-    "tests/fixtures/wan-video/wan-video-reference.cpp": "di",
-    "tests/fixtures/wan-video/write-wan-video-fixture.cpp": "di",
-    "tests/standalone/native-source-inspect.cpp": "di",
-    "tests/standalone/native-yolo-tp-checkpoints.cpp": "di",
-    "tests/fixtures/spec220/ort-required-operators.cpp": "di",
-    "tests/fixtures/spec220/ort-runtime-probe.cpp": "di",
-    "tests/fixtures/spec221/kv-failure-oracle.cpp": "di",
-    "tests/installed-api/core-operation-consumer.cpp": "core",
-    "tests/installed-api/extension-header-consumer.cpp": "di",
-    "tests/installed-api/installed-ack-probe.cpp": "di",
-    "tests/installed-api/installed-automatic-catalog-probe.cpp": "di",
-    "tests/installed-api/installed-automatic-source-probe.cpp": "di",
-    "tests/installed-api/installed-credentials-consumer.cpp": "core",
-    "tests/installed-api/installed-identity-consumer.cpp": "core",
-    "tests/installed-api/installed-kv-handoff-api.cpp": "di",
-    "tests/installed-api/installed-material-plan-probe.cpp": "di",
-    "tests/installed-api/installed-onnx-model-load-probe.cpp": "di",
-    "tests/installed-api/installed-onnx-reference-probe.cpp": "di",
-    "tests/installed-api/installed-onnx-session-consumer.cpp": "di",
-    "tests/installed-api/installed-owned-initializer-probe.cpp": "di",
-    "tests/installed-api/installed-repo-catalog-probe.cpp": "repo",
-    "tests/installed-api/installed-repo-metadata-probe.cpp": "repo",
-    "tests/installed-api/installed-repo-packet-cost-probe.cpp": "repo",
-    "tests/installed-api/installed-runtime-consumer.cpp": "core",
-    "tests/installed-api/installed-worker-consumer.cpp": "di",
-    "tests/installed-api/runtime-api-consumer.cpp": "di",
-    "tests/installed-api/di-caller-consumer.cpp": "di",
-    "tests/installed-api/di-installed-consumer.cpp": "di",
-    "tests/installed-api/tokenizer-stable-probe.cpp": "core",
-    "tests/integration-tests/collaboration-input-admission.t.cpp": "core",
-    "tests/integration-tests/control-authorization-names.t.cpp": "core",
-    "tests/integration-tests/controller-bootstrap-lifetime.t.cpp": "core",
-    "tests/integration-tests/controller-revocation-flow.t.cpp": "core",
-    "tests/integration-tests/controller-version-refresh.t.cpp": "core",
-    "tests/integration-tests/di-core-operation.t.cpp": "di",
-    "tests/integration-tests/di-grant-publication-names.t.cpp": "di",
-    "tests/integration-tests/di-native-requester-grant.t.cpp": "di",
-    "tests/integration-tests/di-prepared-compatibility.t.cpp": "di",
-    "tests/integration-tests/di-prepared-conversation.t.cpp": "di",
-    "tests/integration-tests/di-prepared-process.t.cpp": "di",
-    "tests/integration-tests/di-prepared-provider.t.cpp": "di",
-    "tests/integration-tests/di-prepared-request.t.cpp": "di",
-    "tests/integration-tests/invocation-stream-flow.t.cpp": "di",
-    "tests/integration-tests/large-fetch-lifetime.t.cpp": "core",
-    "tests/integration-tests/ndnsf-data-v1-svs-flow.t.cpp": "di",
-    "tests/integration-tests/ndnsf-di-core-flow.t.cpp": "di",
-    "tests/integration-tests/ndnsf-di-native-assembly.t.cpp": "di",
-    "tests/integration-tests/ndnsf-di-protected-grant.t.cpp": "di",
-    "tests/integration-tests/ndnsf-integration-fixture.cpp": "core",
-    "tests/integration-tests/request-scoped-response-confidentiality.t.cpp": "core",
-    "tests/integration-tests/request-scoped-selection.t.cpp": "core",
-    "tests/integration-tests/exact-data-wire.t.cpp": "core",
-    "tests/integration-tests/wan-checkpoint-oracle.t.cpp": "di",
-    "tests/integration-tests/exact-tensor-transport.t.cpp": "di",
-    "tests/integration-tests/bounded-large-data-publisher.t.cpp": "core",
-    "tests/integration-tests/model-preparation-publication.t.cpp": "di",
-    "tests/integration-tests/prepared-request-projection.t.cpp": "di",
-    "tests/integration-tests/encrypted-repo-publication.t.cpp": "repo",
-    "tests/integration-tests/placement-oracle.t.cpp": "di",
-    "tests/integration-tests/request-reference.t.cpp": "di",
-    "tests/integration-tests/legacy-repo-import.t.cpp": "repo",
-    "tests/integration-tests/persistent-artifact-api.t.cpp": "di",
-    "tests/integration-tests/response-provider-identity.t.cpp": "core",
-    "tests/integration-tests/peer-probe.t.cpp": "di",
-    "tests/integration-tests/invocation-names.t.cpp": "core",
-    "tests/integration-tests/original-packet-publication.t.cpp": "repo",
-    "tests/integration-tests/uav-collaboration-flow.t.cpp": "uav",
-    "tests/integration-tests/uav-multiview-flow.t.cpp": "uav",
-    "tests/integration-tests/uav-observation-flow.t.cpp": "uav",
-    "tests/integration-tests/uav-person-admission.t.cpp": "uav",
-    "tests/integration-tests/uav-person-tracking-flow.t.cpp": "uav",
-    "tests/integration-tests/uav-static-metadata.t.cpp": "uav",
-    "tests/integration-tests/uav-tracking-flow.t.cpp": "uav",
-    "tests/integration-tests/uav-tracking-job-flow.t.cpp": "uav",
-    "tests/integration-tests/uav-tracking-main-app.t.cpp": "uav",
-    "tests/integration-tests/uav-tracking-main-drone.t.cpp": "uav",
-    "tests/integration-tests/uav-tracking-presentation.t.cpp": "uav",
-    "tests/integration-tests/uav-vehicle-packet-capacity.t.cpp": "uav",
-    "tests/main.cpp": "core",
-    "tests/minindn/public-trust-installer.cpp": "core",
-    "tests/native-external-runner/runner.cpp": "di",
-    "tests/sanitizer/dependency-wait-scheduler-sanitizer.cpp": "di",
-    "tests/standalone/native-source-transfer-profile.cpp": "di",
-    "tests/standalone/service-controller-readiness.cpp": "core",
-    "tests/standalone/installed-consumer.cpp": "di",
-    "tests/standalone/native-counterexample.cpp": "core",
-    "tests/standalone/native-grant-requester-process.cpp": "di",
-    "tests/standalone/worker-tools/block.cpp": "core",
-    "tests/standalone/worker-tools/garbage.cpp": "core",
-    "tests/standalone/worker-tools/sigkill.cpp": "core",
-    "tests/standalone/worker-tools/silent0.cpp": "core",
-    "tests/standalone/worker-tools/silent7.cpp": "core",
-    "tests/standalone/repo-client.cpp": "repo",
-    "tests/standalone/object-repo-server.cpp": "repo",
-    "tests/standalone/openabe-policy-lifecycle.cpp": "core",
-    "tests/standalone/calibration-provider.cpp": "core",
-    "tests/standalone/cached-signer-fixture.cpp": "core",
-    "tests/standalone/uav-immutable-publication-main.cpp": "core",
-    "tests/standalone/uav-observation-source-main.cpp": "core",
-    "tests/unit-tests/certificate-publisher.t.cpp": "core",
-    "tests/unit-tests/collaboration-input-identity.t.cpp": "core",
-    "tests/unit-tests/controller-revocation-policy.t.cpp": "core",
-    "tests/unit-tests/controller-revocation-state.t.cpp": "core",
-    "tests/unit-tests/core-operation-runtime.t.cpp": "core",
-    "tests/unit-tests/core.t.cpp": "core",
-    "tests/unit-tests/dependency-recovery.t.cpp": "core",
-    "tests/unit-tests/di-execution-lease-service.t.cpp": "di",
-    "tests/unit-tests/di-extension-contract.t.cpp": "di",
-    "tests/unit-tests/di-hybrid-cut.t.cpp": "di",
-    "tests/unit-tests/di-native-assembly.t.cpp": "di",
-    "tests/unit-tests/di-native-authority.t.cpp": "di",
-    "tests/unit-tests/di-native-canonical-json.t.cpp": "di",
-    "tests/unit-tests/di-native-canonical-publisher.t.cpp": "di",
-    "tests/unit-tests/di-native-checkpoint.t.cpp": "di",
-    "tests/unit-tests/di-native-client.t.cpp": "di",
-    "tests/unit-tests/di-native-conversation.t.cpp": "di",
-    "tests/unit-tests/di-native-fault-injection.t.cpp": "di",
-    "tests/unit-tests/di-native-grant-client.t.cpp": "di",
-    "tests/unit-tests/di-native-grant-issuer.t.cpp": "di",
-    "tests/unit-tests/di-native-grant.t.cpp": "di",
-    "tests/unit-tests/di-native-observed-offer.t.cpp": "di",
-    "tests/unit-tests/di-native-offer-admission.t.cpp": "di",
-    "tests/unit-tests/di-native-onnx-recipe.t.cpp": "di",
-    "tests/unit-tests/di-native-plan-sealer.t.cpp": "di",
-    "tests/unit-tests/di-native-planning.t.cpp": "di",
-    "tests/unit-tests/wan-source-layout.t.cpp": "di",
-    "tests/unit-tests/di-native-preparation.t.cpp": "di",
-    "tests/unit-tests/di-native-provider-host.t.cpp": "di",
-    "tests/unit-tests/di-native-tensor-parallel.t.cpp": "di",
-    "tests/unit-tests/di-native-tokenizer.t.cpp": "di",
-    "tests/unit-tests/di-native-v3-placement.t.cpp": "di",
-    "tests/unit-tests/di-onnxruntime-gpu-evidence.t.cpp": "di",
-    "tests/unit-tests/di-preparation.t.cpp": "di",
-    "tests/unit-tests/di-whole-region-stateful.t.cpp": "di",
-    "tests/unit-tests/di-deepseek-v41-toy.t.cpp": "di",
-    "tests/unit-tests/deepseek-v41-split.t.cpp": "di",
-    "tests/unit-tests/deepseek-v41-catalog.t.cpp": "di",
-    "tests/unit-tests/deepseek-v41-execution.t.cpp": "di",
-    "tests/unit-tests/deepseek-v41-stored-model.t.cpp": "di",
-    "tests/unit-tests/di-qwen-generation-session.t.cpp": "di",
-    "tests/unit-tests/di-qwen-onnx-gpu.t.cpp": "di",
-    "tests/unit-tests/di-reservation-lease.t.cpp": "di",
-    "tests/unit-tests/di-runtime-logging.t.cpp": "di",
-    "tests/unit-tests/di-runtime.t.cpp": "di",
-    "tests/unit-tests/distributed-execution-consistency.t.cpp": "di",
-    "tests/unit-tests/distributed-inference-async-runtime.t.cpp": "di",
-    "tests/unit-tests/distributed-inference-collective-runtime.t.cpp": "di",
-    "tests/unit-tests/distributed-inference-cross-provider-group.t.cpp": "di",
-    "tests/unit-tests/distributed-inference-native-grant-verifier.t.cpp": "di",
-    "tests/unit-tests/distributed-inference-native-plan.t.cpp": "di",
-    "tests/unit-tests/distributed-inference-native-preparation-context.t.cpp": "di",
-    "tests/unit-tests/distributed-inference-native-protected-provider.t.cpp": "di",
-    "tests/unit-tests/distributed-inference-native-yolo-merge.t.cpp": "di",
-    "tests/unit-tests/distributed-inference-protected-runtime-grant.t.cpp": "di",
-    "tests/unit-tests/distributed-inference-protected-runtime.t.cpp": "di",
-    "tests/unit-tests/distributed-inference-stream-recovery.t.cpp": "di",
-    "tests/unit-tests/distributed-inference-tokenizer.t.cpp": "di",
-    "tests/unit-tests/distributed-repo-artifact-manifest.t.cpp": "repo",
-    "tests/unit-tests/distributed-repo-artifact-receipt.t.cpp": "repo",
-    "tests/unit-tests/distributed-repo-artifact-transfer.t.cpp": "repo",
-    "tests/unit-tests/distributed-repo-artifact-types.t.cpp": "repo",
-    "tests/unit-tests/distributed-repo-deployment-mode.t.cpp": "repo",
-    "tests/unit-tests/distributed-repo-filesystem-artifact-store.t.cpp": "repo",
-    "tests/unit-tests/distributed-repo-inapp-artifact-api.t.cpp": "repo",
-    "tests/unit-tests/distributed-repo-legacy-import.t.cpp": "repo",
-    "tests/unit-tests/distributed-repo-operation-metrics.t.cpp": "repo",
-    "tests/unit-tests/distributed-repo-persistent-service.t.cpp": "repo",
-    "tests/unit-tests/distributed-repo-store-backend.t.cpp": "repo",
-    "tests/unit-tests/encrypted-permission-response.t.cpp": "core",
-    "tests/unit-tests/exact-data-congestion-window.t.cpp": "core",
-    "tests/unit-tests/face-data-reference-fetcher.t.cpp": "repo",
-    "tests/unit-tests/generic-admission-lease.t.cpp": "core",
-    "tests/unit-tests/generic-dynamic-api-collaboration-status.t.cpp": "di",
-    "tests/unit-tests/generic-dynamic-api-crypto-auth.t.cpp": "core",
-    "tests/unit-tests/generic-dynamic-api-deployment-control.t.cpp": "core",
-    "tests/unit-tests/generic-dynamic-api-local-invocation.t.cpp": "core",
-    "tests/unit-tests/generic-dynamic-api-prepared.t.cpp": "core",
-    "tests/unit-tests/generic-dynamic-api-selection.t.cpp": "core",
-    "tests/unit-tests/generic-dynamic-api-targeted.t.cpp": "core",
-    "tests/unit-tests/generic-dynamic-api-tokens-replay.t.cpp": "core",
-    "tests/unit-tests/generic-dynamic-api-workers.t.cpp": "core",
-    "tests/unit-tests/generic-execution-lease.t.cpp": "core",
-    "tests/unit-tests/immutable-protected-publication-store.t.cpp": "core",
-    "tests/unit-tests/invocation-stream-lifecycle.t.cpp": "core",
-    "tests/unit-tests/invocation-stream-message.t.cpp": "core",
-    "tests/unit-tests/message-validator-trust.t.cpp": "core",
-    "tests/unit-tests/model-repository-no-repo.t.cpp": "di",
-    "tests/unit-tests/nac-consumer-transport.t.cpp": "core",
-    "tests/unit-tests/native-kv-restore.t.cpp": "di",
-    "tests/unit-tests/native-kv-save.t.cpp": "di",
-    "tests/unit-tests/native-kv-state-lifecycle.t.cpp": "di",
-    "tests/unit-tests/native-portable-kv.t.cpp": "di",
-    "tests/unit-tests/native-private-kv-checkpoint.t.cpp": "di",
-    "tests/unit-tests/native-protected-kv-checkpoint.t.cpp": "di",
-    "tests/unit-tests/native-protected-kv-packets.t.cpp": "di",
-    "tests/unit-tests/native-provider-offer-gpu.t.cpp": "di",
-    "tests/unit-tests/ndn-svs-smoke.t.cpp": "core",
-    "tests/unit-tests/network-probe-rate.t.cpp": "core",
-    "tests/unit-tests/network-telemetry.t.cpp": "core",
-    "tests/unit-tests/opaque-selection-lifecycle.t.cpp": "core",
-    "tests/unit-tests/original-packet-store-contract.t.cpp": "core",
-    "tests/unit-tests/policy-parser.t.cpp": "core",
-    "tests/unit-tests/portable-test-resources.t.cpp": "core",
-    "tests/unit-tests/producer-data-naming.t.cpp": "core",
-    "tests/unit-tests/producer-signer-policy.t.cpp": "core",
-    "tests/unit-tests/published-content-name.t.cpp": "core",
-    "tests/unit-tests/repo-client-api.t.cpp": "repo",
-    "tests/unit-tests/repo-io-benchmark.t.cpp": "repo",
-    "tests/unit-tests/repo-owner-delete-cli.t.cpp": "repo",
-    "tests/unit-tests/repo-user-storage-journal.t.cpp": "repo",
-    "tests/unit-tests/repo-user-storage-wire.t.cpp": "repo",
-    "tests/unit-tests/request-scoped-confidentiality.t.cpp": "core",
-    "tests/unit-tests/request-work-statistics.t.cpp": "di",
-    "tests/unit-tests/runtime-status-store.t.cpp": "core",
-    "tests/unit-tests/service-authorization-table.t.cpp": "core",
-    "tests/unit-tests/service-container.t.cpp": "core",
-    "tests/unit-tests/service-user-identity-registration.t.cpp": "core",
-    "tests/unit-tests/service-user-response-identity.t.cpp": "core",
-    "tests/unit-tests/conversation-retention.t.cpp": "di",
-    "tests/unit-tests/epoch-finalization.t.cpp": "di",
-    "tests/unit-tests/evidence-lines.t.cpp": "di",
-    "tests/unit-tests/logits-dtype.t.cpp": "di",
-    "tests/unit-tests/provider-staging-cleanup.t.cpp": "di",
-    "tests/unit-tests/repo-fd-owner.t.cpp": "repo",
-    "tests/unit-tests/repo-publication.t.cpp": "di",
-    "tests/unit-tests/repo-quota.t.cpp": "repo",
-    "tests/unit-tests/selection-status.t.cpp": "core",
-    "tests/unit-tests/ack-window.t.cpp": "core",
-    "tests/unit-tests/live-turns.t.cpp": "core",
-    "tests/unit-tests/materialized-role.t.cpp": "di",
-    "tests/unit-tests/protected-material-reuse.t.cpp": "repo",
-    "tests/unit-tests/repo-lookup-reuse.t.cpp": "di",
-    "tests/unit-tests/repo-restart.t.cpp": "repo",
-    "tests/unit-tests/resident-session.t.cpp": "di",
-    "tests/unit-tests/stage-transfer.t.cpp": "di",
-    "tests/unit-tests/terminal-drain.t.cpp": "di",
-    "tests/unit-tests/timing.t.cpp": "di",
-    "tests/unit-tests/original-data-receipt.t.cpp": "repo",
-    "tests/unit-tests/conversation-session-runner.t.cpp": "di",
-    "tests/unit-tests/v4-offer.t.cpp": "di",
-    "tests/unit-tests/probe-calibration.t.cpp": "di",
-    "tests/unit-tests/collaboration-crypto.t.cpp": "core",
-    "tests/unit-tests/collaboration-names.t.cpp": "core",
-    "tests/unit-tests/probe-names.t.cpp": "core",
-    "tests/unit-tests/transparent-repo.t.cpp": "repo",
-    "tests/unit-tests/protected-carrier.t.cpp": "core",
-    "tests/unit-tests/security-profile.t.cpp": "core",
-    "tests/unit-tests/warm-evidence.t.cpp": "di",
-    "tests/unit-tests/controller-certificate.t.cpp": "core",
-    "tests/unit-tests/deployment-readiness.t.cpp": "di",
-    "tests/unit-tests/device-query.t.cpp": "di",
-    "tests/unit-tests/identity-check.t.cpp": "core",
-    "tests/unit-tests/onnx-reference.t.cpp": "di",
-    "tests/unit-tests/svs-loss.t.cpp": "core",
-    "tests/unit-tests/repo-ack-window.t.cpp": "repo",
-    "tests/unit-tests/automatic-generation.t.cpp": "di",
-    "tests/unit-tests/automatic-io.t.cpp": "di",
-    "tests/unit-tests/automatic-shapes.t.cpp": "di",
-    "tests/unit-tests/automatic-split.t.cpp": "di",
-    "tests/unit-tests/onnx-source.t.cpp": "di",
-    "tests/unit-tests/prepared-metadata.t.cpp": "di",
-    "tests/unit-tests/tensor-types.t.cpp": "di",
-    "tests/unit-tests/stored-model-capability.t.cpp": "di",
-    "tests/unit-tests/stream-facade.t.cpp": "core",
-    "tests/unit-tests/stream-owner-lease.t.cpp": "core",
-    "tests/unit-tests/stream-predictive.t.cpp": "core",
-    "tests/unit-tests/stream.t.cpp": "core",
-    "tests/unit-tests/uav-ack-publication.t.cpp": "core",
-    "tests/unit-tests/uav-frame-ingress.t.cpp": "uav",
-    "tests/unit-tests/uav-multiview-recognition.t.cpp": "uav",
-    "tests/unit-tests/uav-observation-source.t.cpp": "uav",
-    "tests/unit-tests/uav-person-computation.t.cpp": "uav",
-    "tests/unit-tests/uav-person-profile.t.cpp": "uav",
-    "tests/unit-tests/uav-person-published-frame.t.cpp": "uav",
-    "tests/unit-tests/uav-person-result.t.cpp": "uav",
-    "tests/unit-tests/uav-person-result-v2.t.cpp": "uav",
-    "tests/unit-tests/uav-person-sequence.t.cpp": "uav",
-    "tests/unit-tests/uav-person-tracking.t.cpp": "uav",
-    "tests/unit-tests/uav-protocol-state.t.cpp": "uav",
-    "tests/unit-tests/uav-source-generation.t.cpp": "uav",
-    "tests/unit-tests/uav-tracking-config.t.cpp": "uav",
-    "tests/unit-tests/uav-tracking-coordinator.t.cpp": "uav",
-    "tests/unit-tests/uav-tracking-evidence.t.cpp": "uav",
-    "tests/unit-tests/uav-tracking-job.t.cpp": "uav",
-    "tests/unit-tests/uav-tracking-provider.t.cpp": "uav",
-    "tests/unit-tests/uav-tracking-result-verifier.t.cpp": "uav",
-    "tests/unit-tests/uav-tracking-session.t.cpp": "uav",
-    "tests/unit-tests/uav-tracking-worker-transaction.t.cpp": "uav",
-    "tests/unit-tests/uav-two-lifecycle.t.cpp": "uav",
-    "tests/unit-tests/uav-vehicle-tracking-engine.t.cpp": "uav",
-    "tests/unit-tests/uav-window-binding.t.cpp": "uav"
+  "assets": {
+    "qwen3-0.6b-int4-frozen-export": {
+      "kind": "sealed-model-assets",
+      "note": "Only the pinned SEALED manifest is admissible; it binds raw automatic and canonical TP representations separately. Missing or changed files are PREREQUISITE_MISSING.",
+      "recipe": "qwen3-0.6b-int4"
+    }
   },
+  "note": "One entry per native check binary. A case that is not selected by any profile is an error, not a silent omission: see tests/run-checks.py. `model` profiles are never selected by default because they need an explicitly prepared asset.",
   "profiles": {
+    "gui": {
+      "description": "Native GTK presentation checks; require an existing display or installed Xvfb.",
+      "targets": [
+        {
+          "facilities": [
+            "display"
+          ],
+          "requiresComponents": [
+            "uav"
+          ],
+          "selector": {
+            "include": [
+              "*"
+            ]
+          },
+          "target": "uav-tracking-main-app-tests"
+        }
+      ]
+    },
+    "integration": {
+      "description": "Native integration cases that own their fixture processes; still asset-free.",
+      "targets": [
+        {
+          "selector": {
+            "excludeSuites": [
+              "DiProcess",
+              "Spec192LegacyRepoImportIntegration/productionCliMatchesNativeImportAndReplayWithoutSourceMutation",
+              "Spec175NativeAssembly/DirectInt8CandidateAssemblyRunsOrtAndContinuation",
+              "Spec181ExactTensorTransport/FileBackedExactPublicationFitsWanTileBudget",
+              "Spec181ExactTensorTransport/RepeatedExactPrefetchThreadAndCpuProbe",
+              "Spec181ExactTensorTransport/RepeatedPooledExactPrefetchThreadAndCpuProbe"
+            ],
+            "include": [
+              "*"
+            ]
+          },
+          "target": "integration-tests"
+        },
+        {
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "*"
+            ]
+          },
+          "target": "di-provider-assembly"
+        },
+        {
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "excludeSuites": [
+              "DiPreparedRequest/PreparedRequestFactoryErrorsMapAtPublicBoundary",
+              "DiPreparedRequest/PreparedRequestRejectsUnsupportedTextBeforeNativeSubmission",
+              "DiPreparedRequest/PreparedRequestRejectsUnsupportedGenerationContract"
+            ],
+            "include": [
+              "*"
+            ]
+          },
+          "target": "di-prepared-request"
+        },
+        {
+          "facilities": [
+            "wan-checkpoint-oracle"
+          ],
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "excludeSuites": [
+              "WanCheckpointOracleCli/CudaUnavailableBackendDoesNotFallback",
+              "WanCheckpointOracleCli/CudaExecutesWithCurrentProfile"
+            ],
+            "include": [
+              "*"
+            ]
+          },
+          "target": "wan-checkpoint-oracle-contract"
+        },
+        {
+          "requiresComponents": [
+            "uav"
+          ],
+          "selector": {
+            "include": [
+              "*"
+            ]
+          },
+          "target": "uav-tracking-main-drone-tests"
+        },
+        {
+          "requiresComponents": [
+            "uav"
+          ],
+          "selector": {
+            "include": [
+              "*"
+            ]
+          },
+          "target": "uav-tracking-job-flow-tests"
+        }
+      ]
+    },
+    "migration": {
+      "description": "Offline Repo migration CLI, replay, native parity and source immutability.",
+      "targets": [
+        {
+          "facilities": [
+            "repo-legacy-import"
+          ],
+          "requiresComponents": [
+            "repo"
+          ],
+          "selector": {
+            "include": [
+              "Spec192LegacyRepoImportIntegration/productionCliMatchesNativeImportAndReplayWithoutSourceMutation"
+            ]
+          },
+          "target": "integration-tests"
+        }
+      ]
+    },
+    "model": {
+      "description": "Cases that require an explicitly prepared model asset. Never selected by default.",
+      "targets": [
+        {
+          "assets": [
+            "qwen3-0.6b-int4-frozen-export"
+          ],
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "Spec233AutomaticGeneration/CatalogAcceptsTheAutomaticSplitter",
+              "Spec233AutomaticGeneration/RealQ06I4PrefillEightDecodeAndSecondRequestMatchRawOrt",
+              "TensorParallel/PlanAndPlacement/TheEntryBoundaryNamesAreWhatTheProbeNeeds",
+              "TensorParallel/PlanAndPlacement/TheRealOProjectionAgreesWithItsTwoShards",
+              "TensorParallel/PlanAndPlacement/FrozenExportPackingMatchesTheSliceAssumptions",
+              "TensorParallel/PlanAndPlacement/FrozenGraphClassifiesIntoTheEntryTaxonomy",
+              "TensorParallel/PlanAndPlacement/ExtractedEntryGraphIsSelfContainedAndLoadable",
+              "TensorParallel/PlanAndPlacement/WrittenEntryIsVerifiableAndStaysInsideItsRoot",
+              "TensorParallel/PlanAndPlacement/UnitEntryTableAssemblesFromOneRankArtifact",
+              "TensorParallel/PlanAndPlacement/RankSpecIsRewrittenIntoALoadableEntryTable",
+              "TensorParallel/PlanAndPlacement/TheDeclaredBoundaryEqualsTheOneExtractionProduces",
+              "TensorParallel/PlanAndPlacement/ShapeIsDerivedFromTheGraphNotFromCallerConstants",
+              "TensorParallel/PlanAndPlacement/ThePlannerHasNoGraphFactsToProjectFrom",
+              "TensorParallel/PlanAndPlacement/LayerOneUsesTheSkipNormFormAndStillReconstructs",
+              "TensorParallel/PlanAndPlacement/HeadIsNeverShardedSoItsLogitsMatchTheUnsplitHead",
+              "TensorParallel/PlanAndPlacement/ShardedAttentionAndMlpComposeThroughTheSharedResidual",
+              "TensorParallel/PlanAndPlacement/ShardedMlpPartialsSumToTheUnsplitExport",
+              "TensorParallel/PlanAndPlacement/ShardedAttentionPartialsSumToTheUnsplitExport",
+              "TensorParallel/PlanAndPlacement/TwoProvidersRunTheFullStackOverNamedDataAndSample",
+              "TensorParallel/PlanAndPlacement/ProviderCreatesTheParentRunnerFromARealAssembledTable",
+              "TensorParallel/PlanAndPlacement/AConversationRestoreFeedsTheSuccessorToTheNextEpoch",
+              "TensorParallel/PlanAndPlacement/ASecondEpochOfOneUnitReusesTheKvTheFirstEpochProduced",
+              "TensorParallel/PlanAndPlacement/CoordinatorSamplesTheTokenTheRanksProduced",
+              "TensorParallel/PlanAndPlacement/MetadataDerivationAgreesWithTheGraphDerivation",
+              "TensorParallel/PlanAndPlacement/UnsplitReferenceAgreesWithTheDistributedFirstToken",
+              "TensorParallel/PlanAndPlacement/TheWholeStackProducesTheSameKvAsTheUnsplitExportOnOneContext",
+              "TensorParallel/PlanAndPlacement/TheFirstTurnContinuesFromAnEmptyPrefixInTheUnsplitReference",
+              "TensorParallel/PlanAndPlacement/AThirdTurnContinuesFromTheSecondTurnsCommittedPrefix",
+              "TensorParallel/PlanAndPlacement/ARestoredPrefixContinuesTheDeploymentTurnInTheUnsplitReference",
+              "TensorParallel/PlanAndPlacement/UnsplitReferenceSamplesThroughTheProductionRunner",
+              "TensorParallel/PlanAndPlacement/TwoCoordinatorsRunTheFullStackAndOneSamples",
+              "TensorParallel/PlanAndPlacement/CoordinatorDrivesOneEpochWithARealAssembledStepTemplate",
+              "TensorParallel/PlanAndPlacement/TwoWorkersRunAllLayersAndSampleAToken",
+              "TensorParallel/PlanAndPlacement/WorkerDrivesAllTwentyEightLayersOnOneRank",
+              "TensorParallel/PlanAndPlacement/ProviderAcceptsATensorParallelPreparedSpec",
+              "TensorParallel/PlanAndPlacement/AssemblerTablesSurviveTheArtifactFileValidation",
+              "TensorParallel/PlanAndPlacement/RankSpecEntryIdentityFollowsTheEgressOwner",
+              "TensorParallel/PlanAndPlacement/ProjectedEntryIdsMatchWhatTheAssemblerWrites",
+              "TensorParallel/PlanAndPlacement/ConsecutiveLayersCarryResidualAndKvAcrossTheStepChain",
+              "TensorParallel/PlanAndPlacement/AssembledRankTablesRunThroughTheRealRunnerAndSumToTheReference",
+              "TensorParallel/PlanAndPlacement/FrozenExportAssemblesTwoDistinctRankEntryTables",
+              "TensorParallel/PlanAndPlacement/TwoRanksCommitAndRestoreTheirOwnHalvesOfTheState",
+              "TensorParallel/PlanAndPlacement/AnAddedGraphOutputReachesTheEntryBoundary",
+              "TensorParallel/PlanAndPlacement/TheValueProjectionShardCoversWholeHeadsAndOwnsItsScales",
+              "TensorParallel/PlanAndPlacement/FrozenShardedCatalogLoadPreparesTwoRankRoles",
+              "TensorParallel/PlanAndPlacement/ASecondTurnRunsOnThePreparedRunnerWithoutPreparingAgain",
+              "TensorParallel/PlanAndPlacement/AUnitHandsLocalValuesBetweenItsOwnStepsWithoutEncodingThem",
+              "TensorParallel/PlanAndPlacement/ASecondEpochConsumesTheKvTheFirstEpochCommitted",
+              "TensorParallel/ShapeFacts/FrozenExportMatchesTheRecordedShapeFacts",
+              "TensorParallel/GenerationReuse/ASecondTurnReusesThePreparedUnitAndItsChildSessions",
+              "TensorParallel/GenerationReuse/ASecondTurnFindsThePublishedRunnerAndReusesEveryChildSession",
+              "TensorParallel/GenerationReuse/AUnitWithoutKvChildrenStillReportsItsOwnState"
+            ],
+            "requireMatch": true
+          },
+          "target": "unit-tests"
+        }
+      ]
+    },
+    "process": {
+      "description": "Native cross-process oracles with owned NFD/PIB/TPM and host-only Python orchestration.",
+      "targets": [
+        {
+          "facilities": [
+            "native-process-python",
+            "ndn-tools",
+            "process-isolation"
+          ],
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "DiProcess/*"
+            ]
+          },
+          "target": "integration-tests"
+        }
+      ]
+    },
+    "qualification": {
+      "description": "Explicit real-input qualification. These cases assert nothing unless their external inputs are supplied, so they are excluded from the default profiles and selected only here.",
+      "targets": [
+        {
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "Spec190LiveTurns/ParentPipeReadsLiveEventsBeforeTerminal",
+              "DiOnnxRuntimeGpuEvidence/PortableGraphProfileMatchesFrozenCudaRun"
+            ]
+          },
+          "target": "unit-tests"
+        },
+        {
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "Spec175NativeAssembly/DirectInt8CandidateAssemblyRunsOrtAndContinuation",
+              "Spec181ExactTensorTransport/FileBackedExactPublicationFitsWanTileBudget",
+              "Spec181ExactTensorTransport/RepeatedExactPrefetchThreadAndCpuProbe",
+              "Spec181ExactTensorTransport/RepeatedPooledExactPrefetchThreadAndCpuProbe"
+            ]
+          },
+          "target": "integration-tests"
+        }
+      ]
+    },
+    "spec272-toy": {
+      "description": "Spec 272 DeepSeek-V4.1 toy promotion: the generated-fixture targets require an explicit fixture preparation (tests/fixtures/spec272/README.md); the split/catalog targets are asset-free. Never selected by default.",
+      "targets": [
+        {
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "Spec272DeepSeekSplit/*"
+            ]
+          },
+          "target": "spec272-deepseek-split"
+        },
+        {
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "Spec272DeepSeekCatalog/*"
+            ]
+          },
+          "target": "spec272-deepseek-catalog"
+        },
+        {
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "Spec272WholeRegion/*",
+              "Spec272DeepSeekToy/*"
+            ]
+          },
+          "target": "spec272-whole-region-stateful"
+        },
+        {
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "Spec272DeepSeekExecution/*"
+            ]
+          },
+          "target": "spec272-deepseek-execution"
+        },
+        {
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "Spec272DeepSeekStoredModel/*"
+            ]
+          },
+          "target": "spec272-deepseek-stored-model"
+        }
+      ]
+    },
     "unit": {
       "description": "Asset-free native unit cases: no model, no network, no cluster.",
       "targets": [
         {
-          "target": "unit-tests",
-          "facilities": ["identity-check", "repo-owner-delete"],
+          "facilities": [
+            "identity-check",
+            "repo-owner-delete"
+          ],
           "selector": {
-            "include": [
-              "*"
-            ],
             "excludeSuites": [
-"Spec272DeepSeekExecution",
-"Spec233AutomaticGeneration/CatalogAcceptsTheAutomaticSplitter",
+              "Spec272DeepSeekExecution",
+              "Spec233AutomaticGeneration/CatalogAcceptsTheAutomaticSplitter",
               "Spec233AutomaticGeneration/RealQ06I4PrefillEightDecodeAndSecondRequestMatchRawOrt",
               "TensorParallel/PlanAndPlacement/TheEntryBoundaryNamesAreWhatTheProbeNeeds",
               "TensorParallel/PlanAndPlacement/TheRealOProjectionAgreesWithItsTwoShards",
@@ -380,13 +388,20 @@
               "Spec190LiveTurns/ParentPipeReadsLiveEventsBeforeTerminal",
               "DiOnnxRuntimeGpuEvidence/PortableGraphProfileMatchesFrozenCudaRun"
             ],
+            "include": [
+              "*"
+            ],
             "note": "External-input TP cases belong to model. Fake-vendor query cases use a separate invocation with private test DSOs. All other synthetic tensor-parallel and provider-offer cases remain in this invocation."
-          }
+          },
+          "target": "unit-tests"
         },
         {
-          "target": "unit-tests",
-          "requiresComponents": ["di"],
-          "facilities": ["gpu-query-fixtures"],
+          "facilities": [
+            "gpu-query-fixtures"
+          ],
+          "requiresComponents": [
+            "di"
+          ],
           "selector": {
             "include": [
               "Spec217ProviderOfferGpu/CudaMemoryUsesRuntimeUuidInsteadOfNvmlIndex",
@@ -394,283 +409,366 @@
               "Spec217ProviderOfferGpu/OwnedCudaQueryReadsFreshValuesAndDrainsItsSession",
               "Spec217DeviceQuery/*"
             ]
-          }
+          },
+          "target": "unit-tests"
         },
         {
-          "target": "di-prepared-request",
-          "requiresComponents": ["di"],
-          "selector": {
-            "include": ["DiPreparedRequest/PreparedRequestFactoryErrorsMapAtPublicBoundary",
-                        "DiPreparedRequest/PreparedRequestRejectsUnsupportedTextBeforeNativeSubmission",
-                        "DiPreparedRequest/PreparedRequestRejectsUnsupportedGenerationContract"]
-          }
-        },
-        {
-          "target": "model-repository-no-repo",
-          "requiresComponents": ["di"],
-          "selector": {"include": ["ModelRepositoryWithoutRepo/*"]}
-        }
-      ]
-    },
-    "spec272-toy": {
-    "description": "Spec 272 DeepSeek-V4.1 toy promotion: the generated-fixture targets require an explicit fixture preparation (tests/fixtures/spec272/README.md); the split/catalog targets are asset-free. Never selected by default.",
-    "targets": [
-      {
-        "target": "spec272-deepseek-split",
-        "requiresComponents": [
-          "di"
-        ],
-        "selector": {
-          "include": [
-            "Spec272DeepSeekSplit/*"
-          ]
-        }
-      },
-      {
-        "target": "spec272-deepseek-catalog",
-        "requiresComponents": [
-          "di"
-        ],
-        "selector": {
-          "include": [
-            "Spec272DeepSeekCatalog/*"
-          ]
-        }
-      },
-      {
-        "target": "spec272-whole-region-stateful",
-        "requiresComponents": [
-          "di"
-        ],
-        "selector": {
-          "include": [
-            "Spec272WholeRegion/*",
-            "Spec272DeepSeekToy/*"
-          ]
-        }
-      },
-      {
-        "target": "spec272-deepseek-execution",
-        "requiresComponents": [
-          "di"
-        ],
-        "selector": {
-          "include": [
-            "Spec272DeepSeekExecution/*"
-          ]
-        }
-      },
-      {
-        "target": "spec272-deepseek-stored-model",
-        "requiresComponents": [
-          "di"
-        ],
-        "selector": {
-          "include": [
-            "Spec272DeepSeekStoredModel/*"
-          ]
-        }
-      }
-    ]
-  },
-  "integration": {
-      "description": "Native integration cases that own their fixture processes; still asset-free.",
-      "targets": [
-        {
-          "target": "integration-tests",
+          "requiresComponents": [
+            "di"
+          ],
           "selector": {
             "include": [
-              "*"
-            ],
-            "excludeSuites": ["DiProcess",
-                              "Spec192LegacyRepoImportIntegration/productionCliMatchesNativeImportAndReplayWithoutSourceMutation",
-                              "Spec175NativeAssembly/DirectInt8CandidateAssemblyRunsOrtAndContinuation",
-                              "Spec181ExactTensorTransport/FileBackedExactPublicationFitsWanTileBudget",
-                              "Spec181ExactTensorTransport/RepeatedExactPrefetchThreadAndCpuProbe",
-                              "Spec181ExactTensorTransport/RepeatedPooledExactPrefetchThreadAndCpuProbe"]
-          }
+              "DiPreparedRequest/PreparedRequestFactoryErrorsMapAtPublicBoundary",
+              "DiPreparedRequest/PreparedRequestRejectsUnsupportedTextBeforeNativeSubmission",
+              "DiPreparedRequest/PreparedRequestRejectsUnsupportedGenerationContract"
+            ]
+          },
+          "target": "di-prepared-request"
         },
         {
-          "target": "di-provider-assembly",
-          "requiresComponents": ["di"],
+          "requiresComponents": [
+            "di"
+          ],
           "selector": {
-            "include": ["*"]
-          }
-        },
-        {
-          "target": "di-prepared-request",
-          "requiresComponents": ["di"],
-          "selector": {
-            "include": ["*"],
-            "excludeSuites": ["DiPreparedRequest/PreparedRequestFactoryErrorsMapAtPublicBoundary",
-                              "DiPreparedRequest/PreparedRequestRejectsUnsupportedTextBeforeNativeSubmission",
-                              "DiPreparedRequest/PreparedRequestRejectsUnsupportedGenerationContract"]
-          }
-        },
-        {
-          "target": "wan-checkpoint-oracle-contract",
-          "requiresComponents": ["di"],
-          "facilities": ["wan-checkpoint-oracle"],
-          "selector": {
-            "include": ["*"],
-            "excludeSuites": ["WanCheckpointOracleCli/CudaUnavailableBackendDoesNotFallback",
-                              "WanCheckpointOracleCli/CudaExecutesWithCurrentProfile"]
-          }
-        },
-        {
-          "target": "uav-tracking-main-drone-tests",
-          "requiresComponents": ["uav"],
-          "selector": {"include": ["*"]}
-        },
-        {
-          "target": "uav-tracking-job-flow-tests",
-          "requiresComponents": ["uav"],
-          "selector": {"include": ["*"]}
+            "include": [
+              "ModelRepositoryWithoutRepo/*"
+            ]
+          },
+          "target": "model-repository-no-repo"
         }
       ]
     },
     "wan-checkpoint-oracle": {
       "description": "Tiny native checkpoint CLI, identity rejection and exclusive diagnostic outputs.",
-      "targets": [{
-        "target": "wan-checkpoint-oracle-contract",
-        "requiresComponents": ["di"],
-        "facilities": ["wan-checkpoint-oracle"],
-        "selector": {
-          "include": ["*"],
-          "excludeSuites": ["WanCheckpointOracleCli/CudaUnavailableBackendDoesNotFallback",
-                            "WanCheckpointOracleCli/CudaExecutesWithCurrentProfile"]
-        }
-      }]
-    },
-    "migration": {
-      "description": "Offline Repo migration CLI, replay, native parity and source immutability.",
-      "targets": [{
-        "target": "integration-tests",
-        "requiresComponents": ["repo"],
-        "facilities": ["repo-legacy-import"],
-        "selector": {
-          "include": ["Spec192LegacyRepoImportIntegration/productionCliMatchesNativeImportAndReplayWithoutSourceMutation"]
-        }
-      }]
-    },
-    "process": {
-      "description": "Native cross-process oracles with owned NFD/PIB/TPM and host-only Python orchestration.",
-      "targets": [{
-        "target": "integration-tests",
-        "requiresComponents": ["di"],
-        "facilities": ["native-process-python", "ndn-tools", "process-isolation"],
-        "selector": {"include": ["DiProcess/*"]}
-      }]
-    },
-    "gui": {
-      "description": "Native GTK presentation checks; require an existing display or installed Xvfb.",
-      "targets": [{
-        "target": "uav-tracking-main-app-tests",
-        "requiresComponents": ["uav"],
-        "facilities": ["display"],
-        "selector": {"include": ["*"]}
-      }]
-    },
-    "qualification": {
-      "description": "Explicit real-input qualification. These cases assert nothing unless their external inputs are supplied, so they are excluded from the default profiles and selected only here.",
       "targets": [
         {
-          "target": "unit-tests",
-          "requiresComponents": ["di"],
-          "selector": {
-            "include": [
-              "Spec190LiveTurns/ParentPipeReadsLiveEventsBeforeTerminal",
-              "DiOnnxRuntimeGpuEvidence/PortableGraphProfileMatchesFrozenCudaRun"
-            ]
-          }
-        },
-        {
-          "target": "integration-tests",
-          "requiresComponents": ["di"],
-          "selector": {
-            "include": ["Spec175NativeAssembly/DirectInt8CandidateAssemblyRunsOrtAndContinuation",
-                        "Spec181ExactTensorTransport/FileBackedExactPublicationFitsWanTileBudget",
-                        "Spec181ExactTensorTransport/RepeatedExactPrefetchThreadAndCpuProbe",
-                        "Spec181ExactTensorTransport/RepeatedPooledExactPrefetchThreadAndCpuProbe"]
-          }
-        }
-      ]
-    },
-    "model": {
-      "description": "Cases that require an explicitly prepared model asset. Never selected by default.",
-      "targets": [
-        {
-          "target": "unit-tests",
-          "selector": {
-            "include": [
-              "Spec233AutomaticGeneration/CatalogAcceptsTheAutomaticSplitter",
-              "Spec233AutomaticGeneration/RealQ06I4PrefillEightDecodeAndSecondRequestMatchRawOrt",
-              "TensorParallel/PlanAndPlacement/TheEntryBoundaryNamesAreWhatTheProbeNeeds",
-              "TensorParallel/PlanAndPlacement/TheRealOProjectionAgreesWithItsTwoShards",
-              "TensorParallel/PlanAndPlacement/FrozenExportPackingMatchesTheSliceAssumptions",
-              "TensorParallel/PlanAndPlacement/FrozenGraphClassifiesIntoTheEntryTaxonomy",
-              "TensorParallel/PlanAndPlacement/ExtractedEntryGraphIsSelfContainedAndLoadable",
-              "TensorParallel/PlanAndPlacement/WrittenEntryIsVerifiableAndStaysInsideItsRoot",
-              "TensorParallel/PlanAndPlacement/UnitEntryTableAssemblesFromOneRankArtifact",
-              "TensorParallel/PlanAndPlacement/RankSpecIsRewrittenIntoALoadableEntryTable",
-              "TensorParallel/PlanAndPlacement/TheDeclaredBoundaryEqualsTheOneExtractionProduces",
-              "TensorParallel/PlanAndPlacement/ShapeIsDerivedFromTheGraphNotFromCallerConstants",
-              "TensorParallel/PlanAndPlacement/ThePlannerHasNoGraphFactsToProjectFrom",
-              "TensorParallel/PlanAndPlacement/LayerOneUsesTheSkipNormFormAndStillReconstructs",
-              "TensorParallel/PlanAndPlacement/HeadIsNeverShardedSoItsLogitsMatchTheUnsplitHead",
-              "TensorParallel/PlanAndPlacement/ShardedAttentionAndMlpComposeThroughTheSharedResidual",
-              "TensorParallel/PlanAndPlacement/ShardedMlpPartialsSumToTheUnsplitExport",
-              "TensorParallel/PlanAndPlacement/ShardedAttentionPartialsSumToTheUnsplitExport",
-              "TensorParallel/PlanAndPlacement/TwoProvidersRunTheFullStackOverNamedDataAndSample",
-              "TensorParallel/PlanAndPlacement/ProviderCreatesTheParentRunnerFromARealAssembledTable",
-              "TensorParallel/PlanAndPlacement/AConversationRestoreFeedsTheSuccessorToTheNextEpoch",
-              "TensorParallel/PlanAndPlacement/ASecondEpochOfOneUnitReusesTheKvTheFirstEpochProduced",
-              "TensorParallel/PlanAndPlacement/CoordinatorSamplesTheTokenTheRanksProduced",
-              "TensorParallel/PlanAndPlacement/MetadataDerivationAgreesWithTheGraphDerivation",
-              "TensorParallel/PlanAndPlacement/UnsplitReferenceAgreesWithTheDistributedFirstToken",
-              "TensorParallel/PlanAndPlacement/TheWholeStackProducesTheSameKvAsTheUnsplitExportOnOneContext",
-              "TensorParallel/PlanAndPlacement/TheFirstTurnContinuesFromAnEmptyPrefixInTheUnsplitReference",
-              "TensorParallel/PlanAndPlacement/AThirdTurnContinuesFromTheSecondTurnsCommittedPrefix",
-              "TensorParallel/PlanAndPlacement/ARestoredPrefixContinuesTheDeploymentTurnInTheUnsplitReference",
-              "TensorParallel/PlanAndPlacement/UnsplitReferenceSamplesThroughTheProductionRunner",
-              "TensorParallel/PlanAndPlacement/TwoCoordinatorsRunTheFullStackAndOneSamples",
-              "TensorParallel/PlanAndPlacement/CoordinatorDrivesOneEpochWithARealAssembledStepTemplate",
-              "TensorParallel/PlanAndPlacement/TwoWorkersRunAllLayersAndSampleAToken",
-              "TensorParallel/PlanAndPlacement/WorkerDrivesAllTwentyEightLayersOnOneRank",
-              "TensorParallel/PlanAndPlacement/ProviderAcceptsATensorParallelPreparedSpec",
-              "TensorParallel/PlanAndPlacement/AssemblerTablesSurviveTheArtifactFileValidation",
-              "TensorParallel/PlanAndPlacement/RankSpecEntryIdentityFollowsTheEgressOwner",
-              "TensorParallel/PlanAndPlacement/ProjectedEntryIdsMatchWhatTheAssemblerWrites",
-              "TensorParallel/PlanAndPlacement/ConsecutiveLayersCarryResidualAndKvAcrossTheStepChain",
-              "TensorParallel/PlanAndPlacement/AssembledRankTablesRunThroughTheRealRunnerAndSumToTheReference",
-              "TensorParallel/PlanAndPlacement/FrozenExportAssemblesTwoDistinctRankEntryTables",
-              "TensorParallel/PlanAndPlacement/TwoRanksCommitAndRestoreTheirOwnHalvesOfTheState",
-              "TensorParallel/PlanAndPlacement/AnAddedGraphOutputReachesTheEntryBoundary",
-              "TensorParallel/PlanAndPlacement/TheValueProjectionShardCoversWholeHeadsAndOwnsItsScales",
-              "TensorParallel/PlanAndPlacement/FrozenShardedCatalogLoadPreparesTwoRankRoles",
-              "TensorParallel/PlanAndPlacement/ASecondTurnRunsOnThePreparedRunnerWithoutPreparingAgain",
-              "TensorParallel/PlanAndPlacement/AUnitHandsLocalValuesBetweenItsOwnStepsWithoutEncodingThem",
-              "TensorParallel/PlanAndPlacement/ASecondEpochConsumesTheKvTheFirstEpochCommitted",
-              "TensorParallel/ShapeFacts/FrozenExportMatchesTheRecordedShapeFacts",
-              "TensorParallel/GenerationReuse/ASecondTurnReusesThePreparedUnitAndItsChildSessions",
-              "TensorParallel/GenerationReuse/ASecondTurnFindsThePublishedRunnerAndReusesEveryChildSession",
-              "TensorParallel/GenerationReuse/AUnitWithoutKvChildrenStillReportsItsOwnState"
-            ],
-            "requireMatch": true
-          },
-          "assets": [
-            "qwen3-0.6b-int4-frozen-export"
+          "facilities": [
+            "wan-checkpoint-oracle"
           ],
-          "requiresComponents": ["di"]
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "excludeSuites": [
+              "WanCheckpointOracleCli/CudaUnavailableBackendDoesNotFallback",
+              "WanCheckpointOracleCli/CudaExecutesWithCurrentProfile"
+            ],
+            "include": [
+              "*"
+            ]
+          },
+          "target": "wan-checkpoint-oracle-contract"
         }
       ]
     }
   },
-  "assets": {
-    "qwen3-0.6b-int4-frozen-export": {
-      "kind": "sealed-model-assets",
-      "recipe": "qwen3-0.6b-int4",
-      "note": "Only the pinned SEALED manifest is admissible; it binds raw automatic and canonical TP representations separately. Missing or changed files are PREREQUISITE_MISSING."
-    }
+  "schema": "ndnsf-check-profiles-v1",
+  "sourceComponents": {
+    "tests/fixtures/gpu-query.cpp": "di",
+    "tests/fixtures/naming-installed-consumer.cpp": "core",
+    "tests/fixtures/spec180/fake-cuda-identity.cpp": "core",
+    "tests/fixtures/spec180/native-evidence-probe.cpp": "di",
+    "tests/fixtures/spec181/assembly-parity-driver.cpp": "di",
+    "tests/fixtures/spec181/native-storage-driver.cpp": "di",
+    "tests/fixtures/spec182/dependency-probes/onnx-probe.cpp": "di",
+    "tests/fixtures/spec182/dependency-probes/tokenizer/probe.cpp": "core",
+    "tests/fixtures/spec189/cli-oracle.cpp": "di",
+    "tests/fixtures/spec189/material-fetch-oracle.cpp": "core",
+    "tests/fixtures/spec189/provider-stage-oracle.cpp": "core",
+    "tests/fixtures/spec220/ort-required-operators.cpp": "di",
+    "tests/fixtures/spec220/ort-runtime-probe.cpp": "di",
+    "tests/fixtures/spec221/kv-failure-oracle.cpp": "di",
+    "tests/fixtures/spec261/ort-detection-oracle.cpp": "di",
+    "tests/fixtures/wan-video/wan-video-fixture.cpp": "di",
+    "tests/fixtures/wan-video/wan-video-oracle.cpp": "di",
+    "tests/fixtures/wan-video/wan-video-reference.cpp": "di",
+    "tests/fixtures/wan-video/write-wan-video-fixture.cpp": "di",
+    "tests/installed-api/core-operation-consumer.cpp": "core",
+    "tests/installed-api/di-caller-consumer.cpp": "di",
+    "tests/installed-api/di-installed-consumer.cpp": "di",
+    "tests/installed-api/extension-header-consumer.cpp": "di",
+    "tests/installed-api/installed-ack-probe.cpp": "di",
+    "tests/installed-api/installed-automatic-catalog-probe.cpp": "di",
+    "tests/installed-api/installed-automatic-source-probe.cpp": "di",
+    "tests/installed-api/installed-credentials-consumer.cpp": "core",
+    "tests/installed-api/installed-identity-consumer.cpp": "core",
+    "tests/installed-api/installed-kv-handoff-api.cpp": "di",
+    "tests/installed-api/installed-material-plan-probe.cpp": "di",
+    "tests/installed-api/installed-onnx-model-load-probe.cpp": "di",
+    "tests/installed-api/installed-onnx-reference-probe.cpp": "di",
+    "tests/installed-api/installed-onnx-session-consumer.cpp": "di",
+    "tests/installed-api/installed-owned-initializer-probe.cpp": "di",
+    "tests/installed-api/installed-repo-catalog-probe.cpp": "repo",
+    "tests/installed-api/installed-repo-metadata-probe.cpp": "repo",
+    "tests/installed-api/installed-repo-packet-cost-probe.cpp": "repo",
+    "tests/installed-api/installed-runtime-consumer.cpp": "core",
+    "tests/installed-api/installed-worker-consumer.cpp": "di",
+    "tests/installed-api/runtime-api-consumer.cpp": "di",
+    "tests/installed-api/tokenizer-stable-probe.cpp": "core",
+    "tests/integration-tests/bounded-large-data-publisher.t.cpp": "core",
+    "tests/integration-tests/collaboration-input-admission.t.cpp": "core",
+    "tests/integration-tests/control-authorization-names.t.cpp": "core",
+    "tests/integration-tests/controller-bootstrap-lifetime.t.cpp": "core",
+    "tests/integration-tests/controller-revocation-flow.t.cpp": "core",
+    "tests/integration-tests/controller-version-refresh.t.cpp": "core",
+    "tests/integration-tests/di-core-operation.t.cpp": "di",
+    "tests/integration-tests/di-grant-publication-names.t.cpp": "di",
+    "tests/integration-tests/di-native-requester-grant.t.cpp": "di",
+    "tests/integration-tests/di-prepared-compatibility.t.cpp": "di",
+    "tests/integration-tests/di-prepared-conversation.t.cpp": "di",
+    "tests/integration-tests/di-prepared-process.t.cpp": "di",
+    "tests/integration-tests/di-prepared-provider.t.cpp": "di",
+    "tests/integration-tests/di-prepared-request.t.cpp": "di",
+    "tests/integration-tests/encrypted-repo-publication.t.cpp": "repo",
+    "tests/integration-tests/exact-data-wire.t.cpp": "core",
+    "tests/integration-tests/exact-tensor-transport.t.cpp": "di",
+    "tests/integration-tests/invocation-names.t.cpp": "core",
+    "tests/integration-tests/invocation-stream-flow.t.cpp": "di",
+    "tests/integration-tests/large-fetch-lifetime.t.cpp": "core",
+    "tests/integration-tests/legacy-repo-import.t.cpp": "repo",
+    "tests/integration-tests/model-preparation-publication.t.cpp": "di",
+    "tests/integration-tests/ndnsf-data-v1-svs-flow.t.cpp": "di",
+    "tests/integration-tests/ndnsf-di-core-flow.t.cpp": "di",
+    "tests/integration-tests/ndnsf-di-native-assembly.t.cpp": "di",
+    "tests/integration-tests/ndnsf-di-protected-grant.t.cpp": "di",
+    "tests/integration-tests/ndnsf-integration-fixture.cpp": "core",
+    "tests/integration-tests/original-packet-publication.t.cpp": "repo",
+    "tests/integration-tests/peer-probe.t.cpp": "di",
+    "tests/integration-tests/persistent-artifact-api.t.cpp": "di",
+    "tests/integration-tests/placement-oracle.t.cpp": "di",
+    "tests/integration-tests/prepared-request-projection.t.cpp": "di",
+    "tests/integration-tests/request-reference.t.cpp": "di",
+    "tests/integration-tests/request-scoped-response-confidentiality.t.cpp": "core",
+    "tests/integration-tests/request-scoped-selection.t.cpp": "core",
+    "tests/integration-tests/response-provider-identity.t.cpp": "core",
+    "tests/integration-tests/uav-collaboration-flow.t.cpp": "uav",
+    "tests/integration-tests/uav-multiview-flow.t.cpp": "uav",
+    "tests/integration-tests/uav-observation-flow.t.cpp": "uav",
+    "tests/integration-tests/uav-person-admission.t.cpp": "uav",
+    "tests/integration-tests/uav-person-tracking-flow.t.cpp": "uav",
+    "tests/integration-tests/uav-static-metadata.t.cpp": "uav",
+    "tests/integration-tests/uav-tracking-flow.t.cpp": "uav",
+    "tests/integration-tests/uav-tracking-job-flow.t.cpp": "uav",
+    "tests/integration-tests/uav-tracking-main-app.t.cpp": "uav",
+    "tests/integration-tests/uav-tracking-main-drone.t.cpp": "uav",
+    "tests/integration-tests/uav-tracking-presentation.t.cpp": "uav",
+    "tests/integration-tests/uav-vehicle-packet-capacity.t.cpp": "uav",
+    "tests/integration-tests/wan-checkpoint-oracle.t.cpp": "di",
+    "tests/main.cpp": "core",
+    "tests/minindn/public-trust-installer.cpp": "core",
+    "tests/native-external-runner/runner.cpp": "di",
+    "tests/sanitizer/dependency-wait-scheduler-sanitizer.cpp": "di",
+    "tests/standalone/cached-signer-fixture.cpp": "core",
+    "tests/standalone/calibration-provider.cpp": "core",
+    "tests/standalone/installed-consumer.cpp": "di",
+    "tests/standalone/native-counterexample.cpp": "core",
+    "tests/standalone/native-grant-requester-process.cpp": "di",
+    "tests/standalone/native-source-inspect.cpp": "di",
+    "tests/standalone/native-source-transfer-profile.cpp": "di",
+    "tests/standalone/native-yolo-tp-checkpoints.cpp": "di",
+    "tests/standalone/object-repo-server.cpp": "repo",
+    "tests/standalone/openabe-policy-lifecycle.cpp": "core",
+    "tests/standalone/repo-client.cpp": "repo",
+    "tests/standalone/service-controller-readiness.cpp": "core",
+    "tests/standalone/uav-immutable-publication-main.cpp": "core",
+    "tests/standalone/uav-observation-source-main.cpp": "core",
+    "tests/standalone/worker-tools/block.cpp": "core",
+    "tests/standalone/worker-tools/garbage.cpp": "core",
+    "tests/standalone/worker-tools/sigkill.cpp": "core",
+    "tests/standalone/worker-tools/silent0.cpp": "core",
+    "tests/standalone/worker-tools/silent7.cpp": "core",
+    "tests/unit-tests/ack-window.t.cpp": "core",
+    "tests/unit-tests/automatic-generation.t.cpp": "di",
+    "tests/unit-tests/automatic-io.t.cpp": "di",
+    "tests/unit-tests/automatic-shapes.t.cpp": "di",
+    "tests/unit-tests/automatic-split.t.cpp": "di",
+    "tests/unit-tests/certificate-publisher.t.cpp": "core",
+    "tests/unit-tests/collaboration-crypto.t.cpp": "core",
+    "tests/unit-tests/collaboration-input-identity.t.cpp": "core",
+    "tests/unit-tests/collaboration-names.t.cpp": "core",
+    "tests/unit-tests/controller-certificate.t.cpp": "core",
+    "tests/unit-tests/controller-revocation-policy.t.cpp": "core",
+    "tests/unit-tests/controller-revocation-state.t.cpp": "core",
+    "tests/unit-tests/conversation-retention.t.cpp": "di",
+    "tests/unit-tests/conversation-session-runner.t.cpp": "di",
+    "tests/unit-tests/core-operation-runtime.t.cpp": "core",
+    "tests/unit-tests/core.t.cpp": "core",
+    "tests/unit-tests/deepseek-v41-catalog.t.cpp": "di",
+    "tests/unit-tests/deepseek-v41-execution.t.cpp": "di",
+    "tests/unit-tests/deepseek-v41-split.t.cpp": "di",
+    "tests/unit-tests/deepseek-v41-stored-model.t.cpp": "di",
+    "tests/unit-tests/dependency-recovery.t.cpp": "core",
+    "tests/unit-tests/deployment-readiness.t.cpp": "di",
+    "tests/unit-tests/device-query.t.cpp": "di",
+    "tests/unit-tests/di-deepseek-v41-toy.t.cpp": "di",
+    "tests/unit-tests/di-execution-lease-service.t.cpp": "di",
+    "tests/unit-tests/di-extension-contract.t.cpp": "di",
+    "tests/unit-tests/di-hybrid-cut.t.cpp": "di",
+    "tests/unit-tests/di-native-assembly.t.cpp": "di",
+    "tests/unit-tests/di-native-authority.t.cpp": "di",
+    "tests/unit-tests/di-native-canonical-json.t.cpp": "di",
+    "tests/unit-tests/di-native-canonical-publisher.t.cpp": "di",
+    "tests/unit-tests/di-native-checkpoint.t.cpp": "di",
+    "tests/unit-tests/di-native-client.t.cpp": "di",
+    "tests/unit-tests/di-native-conversation.t.cpp": "di",
+    "tests/unit-tests/di-native-fault-injection.t.cpp": "di",
+    "tests/unit-tests/di-native-grant-client.t.cpp": "di",
+    "tests/unit-tests/di-native-grant-issuer.t.cpp": "di",
+    "tests/unit-tests/di-native-grant.t.cpp": "di",
+    "tests/unit-tests/di-native-observed-offer.t.cpp": "di",
+    "tests/unit-tests/di-native-offer-admission.t.cpp": "di",
+    "tests/unit-tests/di-native-onnx-recipe.t.cpp": "di",
+    "tests/unit-tests/di-native-plan-sealer.t.cpp": "di",
+    "tests/unit-tests/di-native-planning.t.cpp": "di",
+    "tests/unit-tests/di-native-preparation.t.cpp": "di",
+    "tests/unit-tests/di-native-provider-host.t.cpp": "di",
+    "tests/unit-tests/di-native-tensor-parallel.t.cpp": "di",
+    "tests/unit-tests/di-native-tokenizer.t.cpp": "di",
+    "tests/unit-tests/di-native-v3-placement.t.cpp": "di",
+    "tests/unit-tests/di-onnxruntime-gpu-evidence.t.cpp": "di",
+    "tests/unit-tests/di-preparation.t.cpp": "di",
+    "tests/unit-tests/di-qwen-generation-session.t.cpp": "di",
+    "tests/unit-tests/di-qwen-onnx-gpu.t.cpp": "di",
+    "tests/unit-tests/di-reservation-lease.t.cpp": "di",
+    "tests/unit-tests/di-runtime-logging.t.cpp": "di",
+    "tests/unit-tests/di-runtime.t.cpp": "di",
+    "tests/unit-tests/di-whole-region-stateful.t.cpp": "di",
+    "tests/unit-tests/distributed-execution-consistency.t.cpp": "di",
+    "tests/unit-tests/distributed-inference-async-runtime.t.cpp": "di",
+    "tests/unit-tests/distributed-inference-collective-runtime.t.cpp": "di",
+    "tests/unit-tests/distributed-inference-cross-provider-group.t.cpp": "di",
+    "tests/unit-tests/distributed-inference-native-grant-verifier.t.cpp": "di",
+    "tests/unit-tests/distributed-inference-native-plan.t.cpp": "di",
+    "tests/unit-tests/distributed-inference-native-preparation-context.t.cpp": "di",
+    "tests/unit-tests/distributed-inference-native-protected-provider.t.cpp": "di",
+    "tests/unit-tests/distributed-inference-native-yolo-merge.t.cpp": "di",
+    "tests/unit-tests/distributed-inference-protected-runtime-grant.t.cpp": "di",
+    "tests/unit-tests/distributed-inference-protected-runtime.t.cpp": "di",
+    "tests/unit-tests/distributed-inference-stream-recovery.t.cpp": "di",
+    "tests/unit-tests/distributed-inference-tokenizer.t.cpp": "di",
+    "tests/unit-tests/distributed-repo-artifact-manifest.t.cpp": "repo",
+    "tests/unit-tests/distributed-repo-artifact-receipt.t.cpp": "repo",
+    "tests/unit-tests/distributed-repo-artifact-transfer.t.cpp": "repo",
+    "tests/unit-tests/distributed-repo-artifact-types.t.cpp": "repo",
+    "tests/unit-tests/distributed-repo-deployment-mode.t.cpp": "repo",
+    "tests/unit-tests/distributed-repo-filesystem-artifact-store.t.cpp": "repo",
+    "tests/unit-tests/distributed-repo-inapp-artifact-api.t.cpp": "repo",
+    "tests/unit-tests/distributed-repo-legacy-import.t.cpp": "repo",
+    "tests/unit-tests/distributed-repo-operation-metrics.t.cpp": "repo",
+    "tests/unit-tests/distributed-repo-persistent-service.t.cpp": "repo",
+    "tests/unit-tests/distributed-repo-store-backend.t.cpp": "repo",
+    "tests/unit-tests/encrypted-permission-response.t.cpp": "core",
+    "tests/unit-tests/epoch-finalization.t.cpp": "di",
+    "tests/unit-tests/evidence-lines.t.cpp": "di",
+    "tests/unit-tests/exact-data-congestion-window.t.cpp": "core",
+    "tests/unit-tests/face-data-reference-fetcher.t.cpp": "repo",
+    "tests/unit-tests/generic-admission-lease.t.cpp": "core",
+    "tests/unit-tests/generic-dynamic-api-collaboration-status.t.cpp": "di",
+    "tests/unit-tests/generic-dynamic-api-crypto-auth.t.cpp": "core",
+    "tests/unit-tests/generic-dynamic-api-deployment-control.t.cpp": "core",
+    "tests/unit-tests/generic-dynamic-api-local-invocation.t.cpp": "core",
+    "tests/unit-tests/generic-dynamic-api-prepared.t.cpp": "core",
+    "tests/unit-tests/generic-dynamic-api-selection.t.cpp": "core",
+    "tests/unit-tests/generic-dynamic-api-targeted.t.cpp": "core",
+    "tests/unit-tests/generic-dynamic-api-tokens-replay.t.cpp": "core",
+    "tests/unit-tests/generic-dynamic-api-workers.t.cpp": "core",
+    "tests/unit-tests/generic-execution-lease.t.cpp": "core",
+    "tests/unit-tests/identity-check.t.cpp": "core",
+    "tests/unit-tests/immutable-protected-publication-store.t.cpp": "core",
+    "tests/unit-tests/invocation-stream-lifecycle.t.cpp": "core",
+    "tests/unit-tests/invocation-stream-message.t.cpp": "core",
+    "tests/unit-tests/live-turns.t.cpp": "core",
+    "tests/unit-tests/logits-dtype.t.cpp": "di",
+    "tests/unit-tests/materialized-role.t.cpp": "di",
+    "tests/unit-tests/message-validator-trust.t.cpp": "core",
+    "tests/unit-tests/model-repository-no-repo.t.cpp": "di",
+    "tests/unit-tests/nac-consumer-transport.t.cpp": "core",
+    "tests/unit-tests/native-kv-restore.t.cpp": "di",
+    "tests/unit-tests/native-kv-save.t.cpp": "di",
+    "tests/unit-tests/native-kv-state-lifecycle.t.cpp": "di",
+    "tests/unit-tests/native-portable-kv.t.cpp": "di",
+    "tests/unit-tests/native-private-kv-checkpoint.t.cpp": "di",
+    "tests/unit-tests/native-protected-kv-checkpoint.t.cpp": "di",
+    "tests/unit-tests/native-protected-kv-packets.t.cpp": "di",
+    "tests/unit-tests/native-provider-offer-gpu.t.cpp": "di",
+    "tests/unit-tests/ndn-svs-smoke.t.cpp": "core",
+    "tests/unit-tests/network-probe-rate.t.cpp": "core",
+    "tests/unit-tests/network-telemetry.t.cpp": "core",
+    "tests/unit-tests/onnx-reference.t.cpp": "di",
+    "tests/unit-tests/onnx-source.t.cpp": "di",
+    "tests/unit-tests/opaque-selection-lifecycle.t.cpp": "core",
+    "tests/unit-tests/original-data-receipt.t.cpp": "repo",
+    "tests/unit-tests/original-packet-store-contract.t.cpp": "core",
+    "tests/unit-tests/policy-parser.t.cpp": "core",
+    "tests/unit-tests/portable-test-resources.t.cpp": "core",
+    "tests/unit-tests/prepared-metadata.t.cpp": "di",
+    "tests/unit-tests/probe-calibration.t.cpp": "di",
+    "tests/unit-tests/probe-names.t.cpp": "core",
+    "tests/unit-tests/producer-data-naming.t.cpp": "core",
+    "tests/unit-tests/producer-signer-policy.t.cpp": "core",
+    "tests/unit-tests/protected-carrier.t.cpp": "core",
+    "tests/unit-tests/protected-material-reuse.t.cpp": "repo",
+    "tests/unit-tests/provider-staging-cleanup.t.cpp": "di",
+    "tests/unit-tests/published-content-name.t.cpp": "core",
+    "tests/unit-tests/repo-ack-window.t.cpp": "repo",
+    "tests/unit-tests/repo-client-api.t.cpp": "repo",
+    "tests/unit-tests/repo-fd-owner.t.cpp": "repo",
+    "tests/unit-tests/repo-io-benchmark.t.cpp": "repo",
+    "tests/unit-tests/repo-lookup-reuse.t.cpp": "di",
+    "tests/unit-tests/repo-owner-delete-cli.t.cpp": "repo",
+    "tests/unit-tests/repo-publication.t.cpp": "di",
+    "tests/unit-tests/repo-quota.t.cpp": "repo",
+    "tests/unit-tests/repo-restart.t.cpp": "repo",
+    "tests/unit-tests/repo-user-storage-journal.t.cpp": "repo",
+    "tests/unit-tests/repo-user-storage-wire.t.cpp": "repo",
+    "tests/unit-tests/request-scoped-confidentiality.t.cpp": "core",
+    "tests/unit-tests/request-work-statistics.t.cpp": "di",
+    "tests/unit-tests/resident-session.t.cpp": "di",
+    "tests/unit-tests/runtime-status-store.t.cpp": "core",
+    "tests/unit-tests/security-profile.t.cpp": "core",
+    "tests/unit-tests/selection-status.t.cpp": "core",
+    "tests/unit-tests/service-authorization-table.t.cpp": "core",
+    "tests/unit-tests/service-container.t.cpp": "core",
+    "tests/unit-tests/service-user-identity-registration.t.cpp": "core",
+    "tests/unit-tests/service-user-response-identity.t.cpp": "core",
+    "tests/unit-tests/spec273-multi-publication.t.cpp": "di",
+    "tests/unit-tests/stage-transfer.t.cpp": "di",
+    "tests/unit-tests/stored-model-capability.t.cpp": "di",
+    "tests/unit-tests/stream-facade.t.cpp": "core",
+    "tests/unit-tests/stream-owner-lease.t.cpp": "core",
+    "tests/unit-tests/stream-predictive.t.cpp": "core",
+    "tests/unit-tests/stream.t.cpp": "core",
+    "tests/unit-tests/svs-loss.t.cpp": "core",
+    "tests/unit-tests/tensor-types.t.cpp": "di",
+    "tests/unit-tests/terminal-drain.t.cpp": "di",
+    "tests/unit-tests/timing.t.cpp": "di",
+    "tests/unit-tests/transparent-repo.t.cpp": "repo",
+    "tests/unit-tests/uav-ack-publication.t.cpp": "core",
+    "tests/unit-tests/uav-frame-ingress.t.cpp": "uav",
+    "tests/unit-tests/uav-multiview-recognition.t.cpp": "uav",
+    "tests/unit-tests/uav-observation-source.t.cpp": "uav",
+    "tests/unit-tests/uav-person-computation.t.cpp": "uav",
+    "tests/unit-tests/uav-person-profile.t.cpp": "uav",
+    "tests/unit-tests/uav-person-published-frame.t.cpp": "uav",
+    "tests/unit-tests/uav-person-result-v2.t.cpp": "uav",
+    "tests/unit-tests/uav-person-result.t.cpp": "uav",
+    "tests/unit-tests/uav-person-sequence.t.cpp": "uav",
+    "tests/unit-tests/uav-person-tracking.t.cpp": "uav",
+    "tests/unit-tests/uav-protocol-state.t.cpp": "uav",
+    "tests/unit-tests/uav-source-generation.t.cpp": "uav",
+    "tests/unit-tests/uav-tracking-config.t.cpp": "uav",
+    "tests/unit-tests/uav-tracking-coordinator.t.cpp": "uav",
+    "tests/unit-tests/uav-tracking-evidence.t.cpp": "uav",
+    "tests/unit-tests/uav-tracking-job.t.cpp": "uav",
+    "tests/unit-tests/uav-tracking-provider.t.cpp": "uav",
+    "tests/unit-tests/uav-tracking-result-verifier.t.cpp": "uav",
+    "tests/unit-tests/uav-tracking-session.t.cpp": "uav",
+    "tests/unit-tests/uav-tracking-worker-transaction.t.cpp": "uav",
+    "tests/unit-tests/uav-two-lifecycle.t.cpp": "uav",
+    "tests/unit-tests/uav-vehicle-tracking-engine.t.cpp": "uav",
+    "tests/unit-tests/uav-window-binding.t.cpp": "uav",
+    "tests/unit-tests/v4-offer.t.cpp": "di",
+    "tests/unit-tests/wan-source-layout.t.cpp": "di",
+    "tests/unit-tests/warm-evidence.t.cpp": "di"
   }
 }
