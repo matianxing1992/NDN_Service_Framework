@@ -27,6 +27,10 @@ struct DeepSeekV41OraclePolicy
   float stateAbsoluteTolerance = 1e-4f;
   /** Every state key the reference declares must also exist in the candidate. */
   bool requireStateCoverage = true;
+  /** State slices the frozen manifest requires in both sides, every round. */
+  std::vector<std::string> requiredStateSlices;
+  /** When non-zero, the reference must carry exactly this many rounds. */
+  std::uint64_t maxRounds = 0;
 };
 
 /** Result of comparing every required round; a comparison never stops at the

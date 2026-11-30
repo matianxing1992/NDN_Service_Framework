@@ -27,6 +27,10 @@ nativeEvaluateDeepSeekNodeCapacity(const DeepSeekV41NodeCapacityRequest& request
     throw std::invalid_argument("deepseek v41 capacity: the node bounds are incomplete");
   if (request.ranks.size() > request.deviceCount)
     return reject("CAPACITY_INSUFFICIENT_DEVICES");
+  if (request.hostTableCount > 0 && request.hostTableBytes == 0)
+    return reject("CAPACITY_HOST_TABLE_INVALID");
+  if (request.hostTableCount == 0 && request.hostTableBytes != 0)
+    return reject("CAPACITY_HOST_TABLE_INVALID");
 
   if (request.hostTableCount > 0 && request.hostTableBytes >
       std::numeric_limits<std::uint64_t>::max() / request.hostTableCount)

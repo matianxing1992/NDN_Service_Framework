@@ -42,8 +42,10 @@ DeepSeekV41OracleManifest::validate() const
       require(tokens.insert(token).second, "an EOS token id is repeated");
     }
   }
-  require(logitsAbsoluteTolerance >= 0.0f && stateAbsoluteTolerance >= 0.0f,
-          "a tolerance is negative");
+  require(std::isfinite(logitsAbsoluteTolerance) &&
+          std::isfinite(stateAbsoluteTolerance) &&
+          logitsAbsoluteTolerance >= 0.0f && stateAbsoluteTolerance >= 0.0f,
+          "a tolerance is negative or not finite");
   require(!requiredStateSlices.empty(), "no required state slice is declared");
   {
     std::set<std::string> slices;

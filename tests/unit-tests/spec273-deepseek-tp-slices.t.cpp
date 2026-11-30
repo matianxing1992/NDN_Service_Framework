@@ -304,6 +304,10 @@ BOOST_AUTO_TEST_CASE(ReplicatedInitializersStayWholeOnEveryRank)
     BOOST_CHECK(slice.replicated);
     BOOST_CHECK_EQUAL(slice.byteOffset, 0u);
     BOOST_CHECK_EQUAL(slice.byteLength, 128u * 64u * 2u);
+    // The unified range view must also describe a replicated tensor.
+    BOOST_REQUIRE_EQUAL(slice.byteRanges.size(), 1u);
+    BOOST_CHECK_EQUAL(slice.byteRanges.front().first, 0u);
+    BOOST_CHECK_EQUAL(slice.byteRanges.front().second, 128u * 64u * 2u);
   }
 }
 

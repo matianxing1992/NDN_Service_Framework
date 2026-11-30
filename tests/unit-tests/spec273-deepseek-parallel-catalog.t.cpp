@@ -217,6 +217,7 @@ BOOST_AUTO_TEST_CASE(RankStageProjectBindsOneArtifactPerRankAndSums)
   partial.layoutDigest = "sha256:" + std::string(64, 'f');
   partial.source = "LOCAL_STEP";
   NativeStepSlotSpec output = partial;
+  output.slotId = "hidden.final";
 
   const auto project = nativeBuildDeepSeekRankStagePlan(
     facts, 4, base, {0, 2}, artifacts, partial, output);
@@ -239,11 +240,14 @@ BOOST_AUTO_TEST_CASE(RankStageProjectBindsOneArtifactPerRankAndSums)
   BOOST_CHECK_EQUAL(sum.stepId, base + "/sum/0");
   BOOST_CHECK_EQUAL(sum.operation, "SUM");
   BOOST_REQUIRE_EQUAL(sum.inputSlots.size(), 4u);
+  std::set<std::string> inputIds;
   for (std::uint64_t rank = 0; rank < 4; ++rank) {
     BOOST_CHECK_EQUAL(sum.inputSlots.at(rank).source, "REMOTE_STEP");
     BOOST_CHECK_EQUAL(sum.inputSlots.at(rank).producerStepId,
                       project.roles.at(rank) + "/call/0");
+    BOOST_CHECK(inputIds.insert(sum.inputSlots.at(rank).slotId).second);
   }
+  BOOST_CHECK_EQUAL(sum.outputSlots.front().slotId, "hidden.final");
   BOOST_REQUIRE_EQUAL(project.dependencies.size(), 4u);
   std::set<std::string> scopes;
   for (const auto& dependency : project.dependencies) {
@@ -264,10 +268,10 @@ BOOST_AUTO_TEST_CASE(RankStageProjectBindsOneArtifactPerRankAndSums)
   BOOST_CHECK_THROW(nativeBuildDeepSeekRankStagePlan(
                       facts, 4, base, {0, 2}, duplicate, partial, output),
                     std::invalid_argument);
-  auto wrongName = output;
-  wrongName.slotId = "hidden.final";
+  auto sameName = output;
+  sameName.slotId = partial.slotId;
   BOOST_CHECK_THROW(nativeBuildDeepSeekRankStagePlan(
-                      facts, 4, base, {0, 2}, artifacts, partial, wrongName),
+                      facts, 4, base, {0, 2}, artifacts, partial, sameName),
                     std::invalid_argument);
   BOOST_CHECK_THROW(nativeBuildDeepSeekRankStagePlan(
                       facts, 4, base, {2, 1}, artifacts, partial, output),

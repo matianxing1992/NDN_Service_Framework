@@ -192,4 +192,47 @@ BOOST_AUTO_TEST_CASE(OracleManifestFreezesTheIdentity)
   BOOST_CHECK_THROW(nativeOracleManifestFromJson(tampered), std::invalid_argument);
 }
 
+
+BOOST_AUTO_TEST_CASE(EmptyOrUncoveredReferencesCannotPass)
+{
+  // Both sides carrying no logits is not a match.
+  DeepSeekV41OracleRound emptyLogits;
+  emptyLogits.tokens = {1};
+  emptyLogits.states["compress_kv"] = {1.0f};
+  const std::vector<DeepSeekV41OracleRound> emptyReference = {emptyLogits};
+  auto comparison = nativeCompareDeepSeekOracle(emptyReference, emptyReference, policy());
+  BOOST_CHECK(!comparison.matched);
+  BOOST_CHECK(comparison.reason.find("no logits") != std::string::npos);
+
+  // A required slice missing from both sides is a failure, not a vacuous pass.
+  auto required = policy();
+  required.requiredStateSlices = {"compress_kv", "index_k"};
+  DeepSeekV41OracleRound withState;
+  withState.tokens = {1};
+  withState.logits = {0.5f};
+  withState.states["compress_kv"] = {1.0f};
+  const std::vector<DeepSeekV41OracleRound> reference = {withState};
+  comparison = nativeCompareDeepSeekOracle(reference, reference, required);
+  BOOST_CHECK(!comparison.matched);
+  BOOST_CHECK(comparison.reason.find("index_k") != std::string::npos);
+
+  // A frozen round count that the reference does not carry is a failure.
+  auto rounds = policy();
+  rounds.maxRounds = 2;
+  comparison = nativeCompareDeepSeekOracle(reference, reference, rounds);
+  BOOST_CHECK(!comparison.matched);
+  BOOST_CHECK(comparison.reason.find("round count") != std::string::npos);
+
+  // Non-finite tolerances never pass.
+  auto infinite = policy();
+  infinite.logitsAbsoluteTolerance = std::numeric_limits<float>::infinity();
+  BOOST_CHECK_THROW(nativeCompareDeepSeekOracle(reference, reference, infinite),
+                    std::invalid_argument);
+
+  // The frozen manifest rejects a non-finite tolerance as well.
+  auto frozen = manifest();
+  frozen.stateAbsoluteTolerance = std::numeric_limits<float>::infinity();
+  BOOST_CHECK_THROW(frozen.validate(), std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

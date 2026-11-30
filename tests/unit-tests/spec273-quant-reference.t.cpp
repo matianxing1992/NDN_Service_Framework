@@ -148,7 +148,8 @@ BOOST_AUTO_TEST_CASE(FP4GemmMatchesTheBlockScaledOracle)
   for (std::uint64_t k = 0; k < 64; ++k)
     gemm.b[k * 16] = 0x42;   // low nibble 2 -> 1.0, high nibble 4 -> 2.0
   gemm.aScales.assign(1 * 2, SCALE_ONE);
-  gemm.bScales.assign(2 * 1, SCALE_ONE);  // one scale per 32x32 weight tile
+  // C15 FP4: one weight scale per output column and K block.
+  gemm.bScales.assign(2 * 32, SCALE_ONE);
   const auto out = referenceFP4Gemm(gemm);
   BOOST_REQUIRE_EQUAL(out.size(), 32u);
   BOOST_CHECK_EQUAL(out.at(0), 64.0f);
@@ -175,6 +176,21 @@ BOOST_AUTO_TEST_CASE(FP4GemmMatchesTheBlockScaledOracle)
   auto wrongScales = gemm;
   wrongScales.bScales.assign(1, SCALE_ONE);
   BOOST_CHECK_THROW(referenceFP4Gemm(wrongScales), std::invalid_argument);
+  // The FP4 scale is per column: two columns with identical packed weights but
+  // different column scales must produce different contributions.
+  DeepSeekV41FP4Gemm columns;
+  columns.m = 1;
+  columns.n = 2;
+  columns.k = 64;
+  columns.a.assign(32, 0x22);   // all 1.0
+  columns.b.assign(64, 0x22);   // each row: both columns are 1.0
+  columns.aScales.assign(2, SCALE_ONE);
+  columns.bScales.assign(2 * 2, SCALE_ONE);
+  columns.bScales.at(0 * 2 + 1) = SCALE_TWO;  // block 0, column 1
+  columns.bScales.at(1 * 2 + 1) = SCALE_TWO;  // block 1, column 1
+  const auto perColumn = referenceFP4Gemm(columns);
+  BOOST_CHECK_EQUAL(perColumn.at(0), 64.0f);
+  BOOST_CHECK_EQUAL(perColumn.at(1), 128.0f);
 }
 
 BOOST_AUTO_TEST_CASE(DynamicActivationScaleCoversTheE4M3Range)

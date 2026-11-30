@@ -136,16 +136,16 @@ referenceFP4Gemm(const DeepSeekV41FP4Gemm& gemm)
   constexpr std::uint64_t kBlock = 32;
   require(gemm.m > 0 && gemm.n > 0 && gemm.k > 0, "FP4 GEMM shape is empty");
   require(gemm.k % kBlock == 0, "FP4 GEMM K must be a multiple of 32");
-  require(gemm.n % kBlock == 0, "FP4 GEMM N must be a multiple of 32");
   require(gemm.a.size() == gemm.m * gemm.k / 2,
           "FP4 A byte size differs from packed [M,K]");
+  require(gemm.n % 2 == 0, "FP4 B column count must be even for packed rows");
   require(gemm.b.size() == gemm.k * gemm.n / 2,
           "FP4 B byte size differs from packed [K,N]");
   const auto blocks = gemm.k / kBlock;
-  const auto columnBlocks = gemm.n / kBlock;
   require(gemm.aScales.size() == gemm.m * blocks, "FP4 A scale count differs");
-  require(gemm.bScales.size() == blocks * columnBlocks,
-          "FP4 B scale count differs from [K/32,N/32]");
+  // C15: the FP4 weight scale is per output column and K block (1x32).
+  require(gemm.bScales.size() == blocks * gemm.n,
+          "FP4 B scale count differs from [K/32,N]");
   const auto nibbleAt = [] (const std::vector<std::uint8_t>& bytes, std::uint64_t index) {
     const auto byte = bytes.at(index / 2);
     return (index % 2 == 0) ? static_cast<std::uint8_t>(byte & 0x0F)
@@ -157,8 +157,7 @@ referenceFP4Gemm(const DeepSeekV41FP4Gemm& gemm)
       float sum = 0.0f;
       for (std::uint64_t block = 0; block < blocks; ++block) {
         const auto aScale = decodeUE8M0(gemm.aScales.at(m * blocks + block));
-        const auto bScale = decodeUE8M0(
-          gemm.bScales.at(block * columnBlocks + n / kBlock));
+        const auto bScale = decodeUE8M0(gemm.bScales.at(block * gemm.n + n));
         float blockSum = 0.0f;
         for (std::uint64_t offset = 0; offset < kBlock; ++offset) {
           const auto k = block * kBlock + offset;

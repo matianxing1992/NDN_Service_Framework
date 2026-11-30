@@ -595,8 +595,8 @@ nativeBuildDeepSeekRankStagePlan(const DeepSeekV41Facts& facts, std::uint64_t de
   require(!baseRole.empty(), "rank stage base role is empty");
   require(sourceLayers.first < sourceLayers.second &&
           sourceLayers.second <= facts.layerCount, "rank stage layer range is invalid");
-  require(partialSlot.slotId == outputSlot.slotId,
-          "rank partial and reduced output must share the tensor name");
+  require(partialSlot.slotId != outputSlot.slotId,
+          "rank partial and reduced output must have distinct slot names");
   require(!partialSlot.dtype.empty() && !partialSlot.shape.empty(),
           "rank partial contract is incomplete");
   require(partialSlot.source == "LOCAL_STEP", "partial slot must be a local step output");
@@ -640,9 +640,12 @@ nativeBuildDeepSeekRankStagePlan(const DeepSeekV41Facts& facts, std::uint64_t de
   for (std::uint64_t rank = 0; rank < degree; ++rank) {
     NativeStepSlotSpec input = partialSlot;
     input.source = "REMOTE_STEP";
+    // A SUM step needs one distinct input slot per contributing rank; the
+    // producer slot is always the partial output name.
+    input.slotId = partialSlot.slotId + "." + std::to_string(rank);
     input.producerStepId = project.roles.at(rank) + "/call/0";
     input.producerSlotId = partialSlot.slotId;
-    sum.inputSlots.push_back(std::move(input));
+    sum.inputSlots.push_back(input);
     NativeDependencySpec dependency;
     dependency.keyScope = "deepseek-v41/rank-partial/" + baseRole + "/" +
                           partialSlot.slotId + "/" + std::to_string(rank);
@@ -657,10 +660,14 @@ nativeBuildDeepSeekRankStagePlan(const DeepSeekV41Facts& facts, std::uint64_t de
     dependency.producerStepId = project.roles.at(rank) + "/call/0";
     dependency.producerSlotId = partialSlot.slotId;
     dependency.consumerStepId = sum.stepId;
-    dependency.consumerSlotId = partialSlot.slotId;
+    dependency.consumerSlotId = partialSlot.slotId + "." + std::to_string(rank);
     project.dependencies.push_back(std::move(dependency));
   }
   project.steps.push_back(std::move(sum));
+  // The project is only valid if every produced step satisfies the sealed step
+  // contract (unique slots, producer bindings, SUM input/output separation).
+  for (const auto& step : project.steps)
+    step.validate();
   return project;
 }
 

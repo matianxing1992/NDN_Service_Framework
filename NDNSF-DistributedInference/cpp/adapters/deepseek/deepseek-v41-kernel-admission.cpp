@@ -41,6 +41,19 @@ nativeAdmitProviderKernelAbi(const std::vector<DeepSeekV41KernelAbi>& abis,
     admission.failureCode = "KERNEL_ABI_UNCOVERED_OP";
     return admission;
   }
+  // The observed op type must be exactly the op type the admitted ABI declares:
+  // an external kind mapping alone must not let a different operator pass.
+  for (const auto& opType : observedOpTypes) {
+    const auto kind = opTypeToKind.at(opType);
+    const auto abi = std::find_if(abis.begin(), abis.end(),
+                                 [kind] (const DeepSeekV41KernelAbi& entry) {
+                                   return entry.kind == kind;
+                                 });
+    if (abi == abis.end() || abi->opType != opType) {
+      admission.failureCode = "KERNEL_ABI_OPTYPE_MISMATCH";
+      return admission;
+    }
+  }
   if (observedOpTypes.empty())
     return reject("KERNEL_ABI_EMPTY_OBSERVED_GRAPH");
   if (!isDigest(provider.libraryDigest) || !isDigest(expected.libraryDigest))
@@ -63,6 +76,13 @@ nativeAdmitProviderKernelAbi(const std::vector<DeepSeekV41KernelAbi>& abis,
   }
   if (!compatible)
     return reject("KERNEL_ABI_CUDA_ARCH_INCOMPATIBLE");
+  if (provider.deviceSm.empty())
+    return reject("KERNEL_ABI_DEVICE_SM_MISSING");
+  if (std::find(provider.cudaArchs.begin(), provider.cudaArchs.end(), provider.deviceSm) ==
+        provider.cudaArchs.end() ||
+      std::find(expected.cudaArchs.begin(), expected.cudaArchs.end(), provider.deviceSm) ==
+        expected.cudaArchs.end())
+    return reject("KERNEL_ABI_DEVICE_SM_MISMATCH");
   admission.admitted = true;
   return admission;
 }

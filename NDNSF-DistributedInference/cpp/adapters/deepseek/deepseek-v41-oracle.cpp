@@ -26,8 +26,13 @@ nativeCompareDeepSeekOracle(const std::vector<DeepSeekV41OracleRound>& reference
 {
   if (reference.empty())
     throw std::invalid_argument("deepseek v41 oracle: the reference has no round");
-  if (policy.logitsAbsoluteTolerance < 0.0f || policy.stateAbsoluteTolerance < 0.0f)
-    throw std::invalid_argument("deepseek v41 oracle: tolerance is negative");
+  if (!std::isfinite(policy.logitsAbsoluteTolerance) ||
+      !std::isfinite(policy.stateAbsoluteTolerance) ||
+      policy.logitsAbsoluteTolerance < 0.0f || policy.stateAbsoluteTolerance < 0.0f)
+    throw std::invalid_argument("deepseek v41 oracle: tolerance is negative or not finite");
+  if (policy.maxRounds != 0 && reference.size() != policy.maxRounds)
+    return fail(std::min<std::uint64_t>(reference.size(), policy.maxRounds),
+                "reference round count differs from the frozen manifest");
   if (candidate.size() < reference.size())
     return fail(candidate.size(), "candidate is missing a required round");
   if (candidate.size() > reference.size())
@@ -41,6 +46,8 @@ nativeCompareDeepSeekOracle(const std::vector<DeepSeekV41OracleRound>& reference
       return fail(round, "token count differs");
     if (policy.tokensExact && expected.tokens != actual.tokens)
       return fail(round, "token id differs");
+    if (expected.logits.empty() && actual.logits.empty())
+      return fail(round, "both sides carry no logits");
     if (expected.logits.size() != actual.logits.size())
       return fail(round, "logit vector length differs");
     for (std::size_t index = 0; index < expected.logits.size(); ++index) {
@@ -50,6 +57,12 @@ nativeCompareDeepSeekOracle(const std::vector<DeepSeekV41OracleRound>& reference
         return fail(round, "logit is not finite");
       if (std::abs(expectedValue - actualValue) > policy.logitsAbsoluteTolerance)
         return fail(round, "logit " + std::to_string(index) + " is outside tolerance");
+    }
+    for (const auto& name : policy.requiredStateSlices) {
+      if (expected.states.count(name) == 0)
+        return fail(round, "required state '" + name + "' is missing from the reference");
+      if (actual.states.count(name) == 0)
+        return fail(round, "required state '" + name + "' is missing from the candidate");
     }
     for (const auto& [name, expectedState] : expected.states) {
       const auto found = actual.states.find(name);

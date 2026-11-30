@@ -191,6 +191,7 @@ BOOST_AUTO_TEST_CASE(ProviderKernelAdmissionIsFailClosed)
   provider.libraryDigest = digest;
   provider.buildId = "build-1";
   provider.cudaDriverVersion = "12.4";
+  provider.deviceSm = "sm_90";
   DeepSeekV41ExpectedKernelIdentity expected;
   expected.cudaArchs = {"sm_90"};
   expected.libraryDigest = digest;
@@ -245,6 +246,26 @@ BOOST_AUTO_TEST_CASE(ProviderKernelAdmissionIsFailClosed)
   BOOST_CHECK_EQUAL(nativeAdmitProviderKernelAbi(abis, mapping, {}, provider, expected)
                       .failureCode,
                     "KERNEL_ABI_EMPTY_OBSERVED_GRAPH");
+
+  // An observed op whose declared ABI names another op type is rejected even
+  // when the caller's kind mapping points at a declared kind.
+  auto mismatchedAbi = abis;
+  mismatchedAbi.at(0).opType = "ndnsf.deepseek::other_gemm";
+  BOOST_CHECK_EQUAL(nativeAdmitProviderKernelAbi(mismatchedAbi, mapping, observed, provider,
+                                                 expected).failureCode,
+                    "KERNEL_ABI_OPTYPE_MISMATCH");
+
+  // The selected device SM must be one of the expected and installed targets.
+  auto noSm = provider;
+  noSm.deviceSm.clear();
+  BOOST_CHECK_EQUAL(nativeAdmitProviderKernelAbi(abis, mapping, observed, noSm, expected)
+                      .failureCode,
+                    "KERNEL_ABI_DEVICE_SM_MISSING");
+  auto wrongSm = provider;
+  wrongSm.deviceSm = "sm_80";
+  BOOST_CHECK_EQUAL(nativeAdmitProviderKernelAbi(abis, mapping, observed, wrongSm, expected)
+                      .failureCode,
+                    "KERNEL_ABI_DEVICE_SM_MISMATCH");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

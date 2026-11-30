@@ -268,6 +268,7 @@ nativeDeepSeekRankInitializerSlices(const DeepSeekV41ParallelFacts& parallel,
           ? initializer.dims.at(initializer.shardDimension) : 0;
         slice.byteOffset = 0;
         slice.byteLength = initializer.bytes.size();
+        slice.byteRanges.emplace_back(0, initializer.bytes.size());
         ranks.at(rank).push_back(std::move(slice));
       }
       continue;

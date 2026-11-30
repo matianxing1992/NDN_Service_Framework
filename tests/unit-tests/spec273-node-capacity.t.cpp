@@ -90,6 +90,16 @@ BOOST_AUTO_TEST_CASE(EachBoundFailsClosed)
   BOOST_CHECK(admitted.admitted);
   BOOST_CHECK_EQUAL(admitted.hostTableBytes, 400ULL << 30);
 
+  // A host table count without bytes (or bytes without a count) is malformed.
+  auto zeroTableBytes = request({rank(1ULL)});
+  zeroTableBytes.hostTableBytes = 0;
+  BOOST_CHECK_EQUAL(nativeEvaluateDeepSeekNodeCapacity(zeroTableBytes).failureCode,
+                    "CAPACITY_HOST_TABLE_INVALID");
+  auto tableBytesWithoutCount = request({rank(1ULL)});
+  tableBytesWithoutCount.hostTableCount = 0;
+  BOOST_CHECK_EQUAL(nativeEvaluateDeepSeekNodeCapacity(tableBytesWithoutCount).failureCode,
+                    "CAPACITY_HOST_TABLE_INVALID");
+
   // An incomplete per-rank budget is a fail-closed admission, not an average.
   auto incomplete = request({NativeRoleResourceRequirement{}});
   BOOST_CHECK_EQUAL(nativeEvaluateDeepSeekNodeCapacity(incomplete).failureCode,

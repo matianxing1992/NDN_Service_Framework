@@ -20,6 +20,8 @@ struct DeepSeekV41ProviderKernelIdentity
   std::string buildId;
   /** Driver/runtime versions the Provider reports before session creation. */
   std::string cudaDriverVersion;
+  /** Actual selected device compute capability (for example sm_90). */
+  std::string deviceSm;
 };
 
 /** Expected identity pinned by the sealed candidate/install manifest. */
