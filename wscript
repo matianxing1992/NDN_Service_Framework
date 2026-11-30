@@ -1125,6 +1125,17 @@ def build(bld):
                                        'NDNSF-DistributedInference/cpp'],
                       install_path=None if bld.env.sanitize_di else '${LIBDIR}',
                       linkflags=['-Wl,-rpath,$ORIGIN'] + di_sanitize_linkflags)
+        # C15: the EngramGather ORT custom-op library (CPU kernel). The CUDA
+        # variant is built from adapters/deepseek/cuda with nvcc.
+        if bld.env.HAVE_ONNXRUNTIME_CPP:
+            bld.shlib(features='cxx cxxshlib',
+                      name='ndnsf-deepseek-custom-ops',
+                      target='ndnsf-deepseek-custom-ops',
+                      source=['NDNSF-DistributedInference/cpp/adapters/deepseek/ort/engram-gather-custom-op.cc'],
+                      includes=list(bld.env.INCLUDES_ONNXRUNTIME),
+                      cxxflags=['-fPIC', '-std=c++17'],
+                      install_path='${LIBDIR}')
+
         if bld.env.enable_static:
             di_static = bld.stlib(features='cxx cxxstlib',
                       name='ndnsf-distributed-inference-static'
