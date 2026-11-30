@@ -23,7 +23,11 @@ public:
   void publish(std::uint64_t epoch, const std::string& key, const std::string& wireDigest);
   /** Record the consumer's single read; returns true only for the first read. */
   bool consume(std::uint64_t epoch, const std::string& key, const std::string& wireDigest);
-  /** Discard an unconsumed epoch; a consumed epoch is committed and rejected. */
+  /** Commit the epoch: only a commit may be rolled back against, and after it the
+   *  epoch can neither be rolled back nor advanced again. */
+  void commit(std::uint64_t epoch);
+  /** Discard an uncommitted epoch even when some inputs were already consumed;
+   *  a committed epoch is rejected. */
   void rollback(std::uint64_t epoch);
 
   bool produced(std::uint64_t epoch, const std::string& key) const;
@@ -40,8 +44,10 @@ private:
   struct EpochState
   {
     std::map<std::string, Entry> entries;
+    bool committed = false;
   };
   std::map<std::uint64_t, EpochState> m_epochs;
+  /** Highest epoch that was committed; older publications/consumptions are late. */
   std::uint64_t m_lastEpoch = 0;
 };
 

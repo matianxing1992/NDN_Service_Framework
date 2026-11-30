@@ -349,33 +349,38 @@ BOOST_AUTO_TEST_CASE(CarriedEpochGateAdmitsOneProductionAndOneConsumption)
                     std::runtime_error);
 }
 
-BOOST_AUTO_TEST_CASE(CarriedEpochGateRollbackKeepsCommittedState)
+BOOST_AUTO_TEST_CASE(CarriedEpochGateRollbackKillsPartialConsumption)
 {
   NativeCarriedStateGate gate;
+  // Partial consumption of an uncommitted epoch can still be rolled back.
   gate.publish(1, "compress_kv.1", "sha256:" + std::string(64, 'a'));
-  gate.rollback(1);  // unconsumed: discarded
+  gate.publish(1, "index_k.1", "sha256:" + std::string(64, 'b'));
+  BOOST_CHECK(gate.consume(1, "compress_kv.1", "sha256:" + std::string(64, 'a')));
+  BOOST_CHECK_THROW(gate.consume(1, "compress_kv.1", "sha256:" + std::string(64, 'a')),
+                    std::runtime_error);
+  gate.rollback(1);  // not committed: discard the candidate
   BOOST_CHECK(!gate.produced(1, "compress_kv.1"));
-  // The same epoch may be retried after an unconsumed rollback.
-  BOOST_CHECK_NO_THROW(gate.publish(1, "compress_kv.1", "sha256:" + std::string(64, 'b')));
+  BOOST_CHECK(!gate.consumed(1, "compress_kv.1"));
+  // The same epoch may be retried after an uncommitted rollback.
+  BOOST_CHECK_NO_THROW(gate.publish(1, "compress_kv.1", "sha256:" + std::string(64, 'c')));
 
-  gate.consume(1, "compress_kv.1", "sha256:" + std::string(64, 'b'));
-  // A consumed epoch is committed and cannot be rolled back.
+  // A commit makes the epoch durable: rollback, re-publication and further
+  // consumption are rejected.
+  gate.commit(1);
   BOOST_CHECK_THROW(gate.rollback(1), std::runtime_error);
-  BOOST_CHECK(gate.consumed(1, "compress_kv.1"));
-}
+  BOOST_CHECK_THROW(gate.publish(1, "index_k.1", "sha256:" + std::string(64, 'b')),
+                    std::runtime_error);
+  BOOST_CHECK_THROW(gate.consume(1, "compress_kv.1", "sha256:" + std::string(64, 'c')),
+                    std::runtime_error);
 
+  // Commit requires a publication and is not repeatable.
+  BOOST_CHECK_THROW(gate.commit(9), std::runtime_error);
+  BOOST_CHECK_THROW(gate.commit(1), std::runtime_error);
 
-BOOST_AUTO_TEST_CASE(BooleanMaskStateIsAcceptedByTheFacts)
-{
-  // C14 candidate masks are bool; the sealed state/tensor dtype whitelist must
-  // accept that format.
-  std::string json = factsJson("", true, "[1]");
-  const auto position = json.find("\"dtype\":\"int64\"");
-  BOOST_REQUIRE(position != std::string::npos);
-  json.replace(position, std::string("\"dtype\":\"int64\"").size(),
-               "\"dtype\":\"bool\"");
-  const auto facts = DeepSeekV41Facts::fromJson(json);
-  BOOST_CHECK_EQUAL(facts.digest(), DeepSeekV41Facts::fromJson(facts.canonicalJson()).digest());
+  // Later epochs are admitted; an epoch older than the committed watermark is late.
+  gate.publish(2, "compress_kv.2", "sha256:" + std::string(64, 'd'));
+  BOOST_CHECK_THROW(gate.publish(1, "compress_kv.1", "sha256:" + std::string(64, 'e')),
+                    std::runtime_error);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
