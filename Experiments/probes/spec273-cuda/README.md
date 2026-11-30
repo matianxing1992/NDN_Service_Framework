@@ -104,3 +104,12 @@ checks both the reduction and the expert-partition decomposition.
 
 Observed: `MOE_EP_PARTIAL_PROBE experts=4 ranks=2 tokens=8 ffn=32 elements=256
 reduction_mismatches=0 decomposition_mismatches=0`.
+
+## Kernel timing
+
+`kernels_bench.cu` records component latency of the product kernels (200
+iterations each): EngramGather 32 tokens x 24 rows, FP8 GEMM M=4 N=64 K=64, BF16
+reduction of 4 rank partials x 6144 elements. Observed on an idle-clocked
+RTX 5000 Ada: `engram_gather_ms=0.034043 fp8_gemm_ms=0.018279
+bf16_reduce_ms=0.001971`. These are component measurements, not model-level
+throughput.
