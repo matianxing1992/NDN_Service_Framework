@@ -584,6 +584,26 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   if ((route == CatalogRoute::DEEPSEEK_V41) != (model.descriptor.adapterId == "deepseek-v41"))
     throw std::invalid_argument(
       "splitter.kind and adapterId must agree on the DeepSeek V4.1 catalog route");
+  // C15: a quantized DeepSeek catalog must bind the portable kernel ABI; the
+  // CPU/FP32 profiles keep the historical catalog without the section.
+  std::optional<std::vector<deepseek::DeepSeekV41KernelAbi>> kernelAbi;
+  const bool quantized = route == CatalogRoute::DEEPSEEK_V41 &&
+    (model.descriptor.quantizationSubtype != "none" &&
+     !model.descriptor.quantizationSubtype.empty());
+  if (root.contains("kernel_abi")) {
+    if (route != CatalogRoute::DEEPSEEK_V41)
+      throw std::invalid_argument("kernel_abi is only admitted on the DeepSeek V4.1 route");
+    try {
+      kernelAbi = deepseek::nativeParseKernelAbiTable(root.at("kernel_abi"));
+    }
+    catch (const std::exception& error) {
+      throw std::invalid_argument(std::string("catalog kernel_abi is invalid: ") + error.what());
+    }
+  }
+  else if (quantized) {
+    throw std::invalid_argument(
+      "a quantized DeepSeek catalog must declare kernel_abi (C15)");
+  }
   if (layouts != nullptr && route != CatalogRoute::ONNX_SOURCE)
     throw std::invalid_argument("tensor layout preflight requires ONNX_SOURCE");
   const bool canonicalSteps = route == CatalogRoute::ONNX_SOURCE &&
@@ -722,6 +742,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   }
   NativeRequestCatalog result;
   result.automaticContract = std::move(automaticContract);
+  result.kernelAbi = std::move(kernelAbi);
   // Candidates built from a projected plan skip the splitter's per-stage enumeration, so
   // they are collected separately and prepared through the same state binding and role
   // preparation as an enumerated candidate. A projected candidate with empty prepared

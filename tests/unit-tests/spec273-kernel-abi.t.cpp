@@ -140,4 +140,38 @@ BOOST_AUTO_TEST_CASE(CoverageListsEveryObservedOpWithoutAKernel)
   BOOST_CHECK_EQUAL(missing.uncoveredOpTypes.front(), "ndnsf.deepseek::unknown_kernel");
 }
 
+
+BOOST_AUTO_TEST_CASE(TableJsonRoundTripsAndRejectsUnknownKinds)
+{
+  const auto abis = table();
+  const auto wire = nativeKernelAbiTableJson(abis);
+  const auto decoded = nativeParseKernelAbiTable(ndnsf::di::nativeParseJson(wire));
+  BOOST_REQUIRE_EQUAL(decoded.size(), 8u);
+  for (std::size_t index = 0; index < decoded.size(); ++index) {
+    BOOST_CHECK_EQUAL(decoded.at(index).kernelId, abis.at(index).kernelId);
+    BOOST_CHECK_EQUAL(toString(decoded.at(index).kind), toString(abis.at(index).kind));
+  }
+  BOOST_CHECK_EQUAL(nativeKernelAbiTableJson(decoded), wire);
+
+  // An unknown kernel kind in the table is rejected by the strict parser.
+  auto tampered = ndnsf::di::nativeParseJson(wire, 4);
+  tampered["kernels"][0]["kernelKind"] = "unknown_kernel";
+  BOOST_CHECK_THROW(nativeParseKernelAbiTable(tampered), std::invalid_argument);
+
+  // A missing kernelKind is rejected as well.
+  auto missingKind = ndnsf::di::nativeParseJson(wire, 4);
+  missingKind["kernels"][1].erase("kernelKind");
+  BOOST_CHECK_THROW(nativeParseKernelAbiTable(missingKind), std::invalid_argument);
+
+  // A duplicate kind in the table violates one-ABI-per-family.
+  auto duplicate = ndnsf::di::nativeParseJson(wire, 4);
+  duplicate["kernels"][1]["kernelKind"] = "fp8_gemm";
+  BOOST_CHECK_THROW(nativeParseKernelAbiTable(duplicate), std::invalid_argument);
+
+  // Unknown table schema.
+  auto wrongSchema = ndnsf::di::nativeParseJson(wire, 4);
+  wrongSchema["schema"] = "other";
+  BOOST_CHECK_THROW(nativeParseKernelAbiTable(wrongSchema), std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

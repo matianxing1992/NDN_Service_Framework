@@ -1,6 +1,8 @@
 #ifndef NDNSF_DI_ADAPTERS_DEEPSEEK_DEEPSEEK_V41_KERNELS_HPP
 #define NDNSF_DI_ADAPTERS_DEEPSEEK_DEEPSEEK_V41_KERNELS_HPP
 
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
+
 #include <cstdint>
 #include <map>
 #include <string>
@@ -51,6 +53,14 @@ nativeKernelAbiJson(const DeepSeekV41KernelAbi& abi);
 
 DeepSeekV41KernelAbi
 nativeKernelAbiFromJson(const std::string& json);
+
+/** Canonical JSON of the full ABI table (schema `ndnsf-di-quant-kernel-abi-table-v1`). */
+std::string
+nativeKernelAbiTableJson(const std::vector<DeepSeekV41KernelAbi>& abis);
+
+/** Parse and validate a table produced by the canonical renderer. */
+std::vector<DeepSeekV41KernelAbi>
+nativeParseKernelAbiTable(const NativeJson& value);
 
 /** Validate a complete ABI table: exactly one record per kernel kind, unique ids,
  *  a declared op type and layout, no fallback policy other than "none".

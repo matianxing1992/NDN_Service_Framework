@@ -136,6 +136,48 @@ nativeKernelAbiFromJson(const std::string& json)
   return abi;
 }
 
+std::string
+nativeKernelAbiTableJson(const std::vector<DeepSeekV41KernelAbi>& abis)
+{
+  nativeValidateKernelAbiTable(abis);
+  NativeJson kernels = NativeJson::array();
+  for (const auto& abi : abis) {
+    NativeJson entry = nativeParseJson(nativeKernelAbiJson(abi), 4);
+    entry["kernelKind"] = toString(abi.kind);
+    kernels.push_back(std::move(entry));
+  }
+  return nativeCanonicalJson(NativeJson{
+    {"schema", std::string("ndnsf-di-quant-kernel-abi-table-v1")},
+    {"kernels", std::move(kernels)}});
+}
+
+std::vector<DeepSeekV41KernelAbi>
+nativeParseKernelAbiTable(const NativeJson& value)
+{
+  require(value.is_object() && value.size() == 2, "ABI table has an unexpected shape");
+  require(value.at("schema").is_string() &&
+          value.at("schema").get<std::string>() == "ndnsf-di-quant-kernel-abi-table-v1",
+          "unsupported ABI table schema");
+  const auto& kernels = value.at("kernels");
+  require(kernels.is_array() && !kernels.empty(), "ABI table has no kernel");
+  std::vector<DeepSeekV41KernelAbi> result;
+  for (const auto& entry : kernels) {
+    require(entry.is_object(), "ABI table entry is not an object");
+    const auto kindValue = entry.find("kernelKind");
+    require(kindValue != entry.end() && kindValue->is_string(),
+            "ABI table entry has no kernelKind");
+    const auto kind = kindFromString(kindValue->get<std::string>());
+    require(kind.has_value(), "ABI table entry has an unknown kernelKind");
+    NativeJson record = entry;
+    record.erase("kernelKind");
+    auto abi = nativeKernelAbiFromJson(nativeCanonicalJson(record));
+    abi.kind = *kind;
+    result.push_back(std::move(abi));
+  }
+  nativeValidateKernelAbiTable(result);
+  return result;
+}
+
 void
 nativeValidateKernelAbiTable(const std::vector<DeepSeekV41KernelAbi>& abis)
 {
