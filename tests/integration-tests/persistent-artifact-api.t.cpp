@@ -4118,6 +4118,91 @@ BOOST_AUTO_TEST_CASE(MultiPartPublicationSurvivesARealRepoRestart)
   }
 }
 
+BOOST_AUTO_TEST_CASE(MissingPartPacketFailsWithoutWriting)
+{
+  TempRoot temporary;
+  const auto expected = runOwnerClientOriginalPacketRoundTrip(temporary, 0, true);
+  BOOST_REQUIRE(expected.multiPart.has_value());
+  const auto objectsPath = temporary.path() / "objects";
+  const auto makeIo = [&] (repo::RepoCore& core) {
+    di::NativeStoredModelPacketIo io;
+    io.requireCurrent = [] {};
+    io.fetch = [&core] (const std::vector<ndn::Name>& names) {
+      di::NativeStoredModelPacketIo::PacketWires wires;
+      for (const auto& name : names) {
+        const auto uri = name.toUri(ndn::name::UriFormat::CANONICAL);
+        auto wire = core.getDataPacket(uri);
+        if (wire.empty())
+          throw std::runtime_error("restarted Repo is missing " + uri);
+        wires.push_back(std::move(wire));
+      }
+      return wires;
+    };
+    return io;
+  };
+  const auto fileCount = [&] {
+    std::size_t count = 0;
+    for (const auto& item : std::filesystem::recursive_directory_iterator(objectsPath))
+      if (std::filesystem::is_regular_file(item.path())) ++count;
+    return count;
+  };
+  std::string removedObjectId;
+  ndn::Name removedObjectName;
+  {
+    auto store = std::make_shared<repo::FilesystemRepoStoreBackend>(
+      objectsPath.string(), 4 * 1024 * 1024, 1024, "owner-client",
+      repo::FilesystemRecoveryPolicy::KEEP_UNCONFIRMED);
+    repo::RepoCore core(expected.capability, std::move(store));
+    const auto io = makeIo(core);
+    const auto index = di::NativeStoredModelMultiObjectIndex::build(
+      expected.multiPart->metaHandle, io);
+    const auto& entry = index.entries().front();
+    const auto& object = entry.catalog.objects().at(entry.objectId);
+    const auto count = (object.object.ciphertextBytes + object.segmentBytes - 1) /
+                       object.segmentBytes;
+    const auto segmentName = [&] {
+      auto name = object.object.name;
+      name.appendSegment(0);
+      return name;
+    }();
+    const auto wire = io.fetch({segmentName}).front();
+    BOOST_REQUIRE(!wire.empty());
+    removedObjectId = entry.objectId;
+    removedObjectName = object.object.name;
+    // Remove only the persisted packet whose bytes are this segment wire.
+    std::size_t removed = 0;
+    for (const auto& item : std::filesystem::recursive_directory_iterator(objectsPath)) {
+      if (!std::filesystem::is_regular_file(item.path()))
+        continue;
+      std::ifstream stream(item.path(), std::ios::binary);
+      const std::vector<std::uint8_t> file((std::istreambuf_iterator<char>(stream)),
+                                           std::istreambuf_iterator<char>());
+      if (file != wire)
+        continue;
+      std::filesystem::remove(item.path());
+      ++removed;
+    }
+    BOOST_REQUIRE_MESSAGE(removed > 0, "could not locate the persisted part packet");
+    BOOST_CHECK(count >= 1u);
+  }
+  const auto filesBefore = fileCount();
+  auto store = std::make_shared<repo::FilesystemRepoStoreBackend>(
+    objectsPath.string(), 4 * 1024 * 1024, 1024, "owner-client",
+    repo::FilesystemRecoveryPolicy::KEEP_UNCONFIRMED);
+  repo::RepoCore core(expected.capability, std::move(store));
+  const auto io = makeIo(core);
+  const auto index = di::NativeStoredModelMultiObjectIndex::build(
+    expected.multiPart->metaHandle, io);
+  std::size_t matching = 0;
+  for (const auto& entry : index.entries())
+    if (entry.catalog.objects().at(entry.objectId).object.name == removedObjectName)
+      ++matching;
+  BOOST_REQUIRE_EQUAL(matching, 1u);
+  BOOST_CHECK_THROW(index.read(removedObjectName, io), std::exception);
+  // A failed read must not create new persisted packets.
+  BOOST_CHECK_EQUAL(fileCount(), filesBefore);
+}
+
 BOOST_AUTO_TEST_CASE(PersistentApiSelectsProvidersAndCountsOnlyDurableReceipts)
 {
   TempRoot temporary;
