@@ -54,6 +54,40 @@ struct DeepSeekV41QuantizedGemm
 std::vector<float>
 referenceQuantizedGemm(const DeepSeekV41QuantizedGemm& gemm);
 
+
+/** Reference FP4 GEMM for one 32-element K block (C15 FP4 path).
+ *
+ * A is `[M,K]` packed E2M1 (two values per byte, row-major), B is `[K,N]`
+ * packed E2M1 with packed rows, both with UE8M0 block scales. The reference
+ * computes the exact float32 sum per 32-element K block.
+ */
+struct DeepSeekV41FP4Gemm
+{
+  /** Row-major packed E2M1 bytes of `[M,K]`. */
+  std::vector<std::uint8_t> a;
+  /** Row-major packed E2M1 bytes of `[K,N]`. */
+  std::vector<std::uint8_t> b;
+  /** One UE8M0 byte per (row, K/32) block of A. */
+  std::vector<std::uint8_t> aScales;
+  /** One UE8M0 byte per (K/32, column) block of B. */
+  std::vector<std::uint8_t> bScales;
+  std::uint64_t m = 0;
+  std::uint64_t n = 0;
+  std::uint64_t k = 0;
+};
+
+std::vector<float>
+referenceFP4Gemm(const DeepSeekV41FP4Gemm& gemm);
+
+/** Choose the UE8M0 scale for dynamic activation quantization.
+ *
+ * Returns the power-of-two exponent byte such that `448 * scale >= maxAbs`
+ * (E4M3 FN maximum magnitude) and `maxAbs` is representable after scaling.
+ * Zero/negative or non-finite magnitudes are rejected.
+ */
+std::uint8_t
+nativeUE8M0ScaleForMaxAbs(float maxAbs);
+
 } // namespace ndnsf::di::deepseek
 
 #endif // NDNSF_DI_ADAPTERS_DEEPSEEK_DEEPSEEK_V41_QUANT_HPP

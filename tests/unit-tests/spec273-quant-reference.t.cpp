@@ -9,6 +9,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <cmath>
+#include <limits>
 #include <cstdint>
 #include <vector>
 
@@ -119,6 +120,62 @@ BOOST_AUTO_TEST_CASE(MisalignedOrIncompleteGemmInputsAreRejected)
   auto zeroScale = gemm;
   zeroScale.bScales.assign(2, 0);
   BOOST_CHECK_THROW(referenceQuantizedGemm(zeroScale), std::invalid_argument);
+}
+
+
+BOOST_AUTO_TEST_CASE(FP4GemmMatchesTheBlockScaledOracle)
+{
+  DeepSeekV41FP4Gemm gemm;
+  gemm.m = 1;
+  gemm.n = 2;
+  gemm.k = 64;
+  gemm.a.assign(32, 0x22);   // all 1.0
+  gemm.b.assign(64, 0x42);   // row: col0=1.0 (low), col1=2.0 (high)
+  gemm.aScales.assign(1 * 2, SCALE_ONE);
+  gemm.bScales.assign(2 * 2, SCALE_ONE);
+  const auto out = referenceFP4Gemm(gemm);
+  BOOST_REQUIRE_EQUAL(out.size(), 2u);
+  BOOST_CHECK_EQUAL(out.at(0), 64.0f);
+  BOOST_CHECK_EQUAL(out.at(1), 128.0f);
+
+  gemm.aScales = {SCALE_TWO, SCALE_ONE};
+  const auto scaled = referenceFP4Gemm(gemm);
+  BOOST_CHECK_EQUAL(scaled.at(0), 96.0f);
+  BOOST_CHECK_EQUAL(scaled.at(1), 192.0f);
+
+  // K not a multiple of 32, odd B columns, or wrong scale counts are rejected.
+  auto misaligned = gemm;
+  misaligned.k = 48;
+  misaligned.a.assign(24, 0x22);
+  misaligned.b.assign(48, 0x42);
+  misaligned.aScales.assign(2, SCALE_ONE);
+  misaligned.bScales.assign(2, SCALE_ONE);
+  BOOST_CHECK_THROW(referenceFP4Gemm(misaligned), std::invalid_argument);
+  auto oddColumns = gemm;
+  oddColumns.n = 1;
+  oddColumns.b.assign(32, 0x22);
+  oddColumns.bScales.assign(2, SCALE_ONE);
+  BOOST_CHECK_THROW(referenceFP4Gemm(oddColumns), std::invalid_argument);
+  auto wrongScales = gemm;
+  wrongScales.bScales.assign(1, SCALE_ONE);
+  BOOST_CHECK_THROW(referenceFP4Gemm(wrongScales), std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(DynamicActivationScaleCoversTheE4M3Range)
+{
+  for (const float magnitude : {1.0f, 448.0f, 1000.0f, 0.001f}) {
+    const auto scale = nativeUE8M0ScaleForMaxAbs(magnitude);
+    const auto decoded = decodeUE8M0(scale);
+    BOOST_CHECK_GE(448.0f * decoded, magnitude);
+    // The next smaller power of two would not cover the magnitude.
+    BOOST_CHECK_LT(448.0f * decoded * 0.5f, magnitude);
+  }
+  BOOST_CHECK_EQUAL(nativeUE8M0ScaleForMaxAbs(448.0f), 127);
+  BOOST_CHECK_EQUAL(nativeUE8M0ScaleForMaxAbs(1.0f), 119);
+  BOOST_CHECK_THROW(nativeUE8M0ScaleForMaxAbs(0.0f), std::invalid_argument);
+  BOOST_CHECK_THROW(nativeUE8M0ScaleForMaxAbs(-1.0f), std::invalid_argument);
+  BOOST_CHECK_THROW(nativeUE8M0ScaleForMaxAbs(std::numeric_limits<float>::infinity()),
+                    std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

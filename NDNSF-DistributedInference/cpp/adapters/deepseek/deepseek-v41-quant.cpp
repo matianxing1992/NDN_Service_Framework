@@ -121,4 +121,57 @@ referenceQuantizedGemm(const DeepSeekV41QuantizedGemm& gemm)
   return out;
 }
 
+
+std::vector<float>
+referenceFP4Gemm(const DeepSeekV41FP4Gemm& gemm)
+{
+  constexpr std::uint64_t kBlock = 32;
+  require(gemm.m > 0 && gemm.n > 0 && gemm.k > 0, "FP4 GEMM shape is empty");
+  require(gemm.k % kBlock == 0, "FP4 GEMM K must be a multiple of 32");
+  require(gemm.a.size() == gemm.m * gemm.k / 2,
+          "FP4 A byte size differs from packed [M,K]");
+  require(gemm.n % 2 == 0, "FP4 B column count must be even for packed rows");
+  require(gemm.b.size() == gemm.k * gemm.n / 2,
+          "FP4 B byte size differs from packed [K,N]");
+  const auto blocks = gemm.k / kBlock;
+  require(gemm.aScales.size() == gemm.m * blocks, "FP4 A scale count differs");
+  require(gemm.bScales.size() == blocks * gemm.n, "FP4 B scale count differs");
+  const auto nibbleAt = [] (const std::vector<std::uint8_t>& bytes, std::uint64_t index) {
+    const auto byte = bytes.at(index / 2);
+    return (index % 2 == 0) ? static_cast<std::uint8_t>(byte & 0x0F)
+                            : static_cast<std::uint8_t>((byte >> 4) & 0x0F);
+  };
+  std::vector<float> out(gemm.m * gemm.n, 0.0f);
+  for (std::uint64_t m = 0; m < gemm.m; ++m) {
+    for (std::uint64_t n = 0; n < gemm.n; ++n) {
+      float sum = 0.0f;
+      for (std::uint64_t block = 0; block < blocks; ++block) {
+        const auto aScale = decodeUE8M0(gemm.aScales.at(m * blocks + block));
+        const auto bScale = decodeUE8M0(gemm.bScales.at(block * gemm.n + n));
+        float blockSum = 0.0f;
+        for (std::uint64_t offset = 0; offset < kBlock; ++offset) {
+          const auto k = block * kBlock + offset;
+          blockSum += decodeE2M1Table(nibbleAt(gemm.a, m * gemm.k + k)) *
+                      decodeE2M1Table(nibbleAt(gemm.b, k * gemm.n + n));
+        }
+        sum += blockSum * aScale * bScale;
+      }
+      out[m * gemm.n + n] = sum;
+    }
+  }
+  return out;
+}
+
+std::uint8_t
+nativeUE8M0ScaleForMaxAbs(float maxAbs)
+{
+  require(std::isfinite(maxAbs) && maxAbs > 0.0f,
+          "activation magnitude must be finite and positive");
+  constexpr float E4M3_MAX = 448.0f;
+  const auto exponent = std::ceil(std::log2(maxAbs / E4M3_MAX));
+  const auto biased = static_cast<int>(exponent) + 127;
+  require(biased >= 1 && biased <= 254, "activation magnitude is outside the UE8M0 range");
+  return static_cast<std::uint8_t>(biased);
+}
+
 } // namespace ndnsf::di::deepseek
