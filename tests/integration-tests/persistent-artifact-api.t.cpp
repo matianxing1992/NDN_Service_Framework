@@ -3977,7 +3977,7 @@ runOwnerClientOriginalPacketRoundTrip(const TempRoot& temporary,
       const auto publication = di::nativePublishStoredModel(digestKeys, sourceIdentity,
         ndn::Name(target.providerIdentity),
         ndn::Name(sourceIdentity).append("model").append("part-" + part.partId),
-        di::nativePlanningDigest("spec273/multipart/part/" + part.partId),
+        manifest.modelDigest,
         "catalog", "manifest", [&]() -> std::optional<di::NativeStoredModelInput> {
           if (position == inputs.size()) return std::nullopt;
           return inputs[position++];
@@ -4069,6 +4069,31 @@ BOOST_AUTO_TEST_CASE(MultiPartPublicationSurvivesARealRepoRestart)
   BOOST_CHECK_EQUAL(manifest.parts.at(1).partId, "2");
   // The meta handle alone (v2 parts table) must be enough to open every part.
   BOOST_REQUIRE_EQUAL(multi.metaHandle.parts.size(), 2u);
+  // Build the Provider-side object index / V2 table from the real Repo read and
+  // authorize exactly one role's part through an assignment-bound lease.
+  const auto objectIndex = di::NativeStoredModelMultiObjectIndex::build(multi.metaHandle, io);
+  const auto keyIndex = di::nativeBuildModelObjectKeyIndexV2(objectIndex, manifest);
+  di::NativeStoredModelObjectKeyLease lease(
+    static_cast<const di::NativeStoredModelReference&>(multi.metaHandle), ndn::Name("/forwarder"));
+  lease.bindAssignment(keyIndex, manifest, {"/deepseek/spec273/pipeline/stage/0"});
+  std::vector<ndn::Name> stage0Objects;
+  for (const auto& entry : objectIndex.entries())
+    if (entry.partId == "1")
+      stage0Objects.push_back(entry.catalog.objects().at(entry.objectId).object.name);
+  BOOST_REQUIRE(!stage0Objects.empty());
+  const auto selection = di::nativeResolveModelIndexSelectionForRoles(
+    objectIndex, stage0Objects, manifest, {"/deepseek/spec273/pipeline/stage/0"});
+  di::nativeAddIndexSelectionToLease(objectIndex, selection, lease);
+  lease.finalize();
+  for (const auto& name : stage0Objects) {
+    BOOST_CHECK(lease.contains(name));
+    const auto& entry = objectIndex.lookup(name);
+    const auto plaintext = objectIndex.read(name, io);
+    const auto expectedPlaintext = multi.plaintextByObject.at(
+      entry.handle.rootName.toUri() + ":" + entry.objectId);
+    BOOST_REQUIRE_EQUAL(plaintext.size(), expectedPlaintext.size());
+    BOOST_CHECK(std::equal(plaintext.begin(), plaintext.end(), expectedPlaintext.begin()));
+  }
   const auto partReferences = multi.metaHandle.partReferences();
   BOOST_REQUIRE_EQUAL(partReferences.size(), 2u);
   for (const auto& reference : partReferences) {
