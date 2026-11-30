@@ -45,6 +45,37 @@ NativeStoredModelManifest
 nativeLoadStoredModelManifest(const NativeStoredModelHandle& handle,
                               const NativeStoredModelPacketIo& io);
 
+/** Object-name index over every weight part of a v2 model handle (C11 Requester side).
+ *
+ * Loads each part's catalog once, rejects duplicate object names across parts and
+ * keeps the owning part handle so an object can be read without guessing which
+ * part (and which part key) owns it. A v1 handle is a one-part model.
+ */
+class NativeStoredModelMultiObjectIndex
+{
+public:
+  struct Entry
+  {
+    std::string partId;
+    NativeStoredModelHandle handle;
+    NativeStoredModelCatalog catalog;
+    std::string objectId;
+  };
+
+  static NativeStoredModelMultiObjectIndex
+  build(const NativeStoredModelHandle& model, const NativeStoredModelPacketIo& io);
+
+  const Entry& lookup(const ndn::Name& objectName) const;
+  std::vector<std::uint8_t> read(const ndn::Name& objectName,
+                                 const NativeStoredModelPacketIo& io) const;
+  std::size_t size() const noexcept { return m_entries.size(); }
+  const std::vector<Entry>& entries() const noexcept { return m_entries; }
+
+private:
+  NativeStoredModelHandle m_model;
+  std::vector<Entry> m_entries;
+};
+
 
 /** Read-only metadata view of one multi-part stored model (T10b).
  *

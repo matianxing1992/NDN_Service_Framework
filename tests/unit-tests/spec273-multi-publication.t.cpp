@@ -177,14 +177,15 @@ private:
 
 template <typename Repository>
 NativeStoredModelPublication
-publishWeightPart(ndn::KeyChain& keys, Repository& repository, const std::string& partId)
+publishWeightPart(ndn::KeyChain& keys, Repository& repository, const std::string& partId,
+                  const std::string& modelDigest = digest('7'))
 {
   const auto io = repository.io();
   std::uint64_t emitted = 0;
   const std::vector<std::string> ids = {"part-catalog", "part-manifest"};
   return nativePublishStoredModel(
     keys, ndn::Name("/ndnsf/spec273/publisher"), ndn::Name("/ndnsf/spec273/repo"),
-    ndn::Name("/ndnsf/spec273/publisher/model/part-" + partId), digest('7'),
+    ndn::Name("/ndnsf/spec273/publisher/model/part-" + partId), modelDigest,
     "part-catalog", "part-manifest", [&] () -> std::optional<NativeStoredModelInput> {
       if (emitted >= ids.size())
         return std::nullopt;
@@ -1437,6 +1438,42 @@ BOOST_AUTO_TEST_CASE(SealedHandleReopensAcrossAFreshStoreAfterResume)
     }
   }
   BOOST_CHECK_EQUAL(objects, 4u);
+}
+
+
+BOOST_AUTO_TEST_CASE(MultiObjectIndexReadsEveryPartByName)
+{
+  ScratchRoot scratch;
+  const auto journalPath = scratch.path() / "journal.json";
+  const auto manifest = makeManifest();
+  MemoryRepository repository;
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  const auto result = nativePublishStoredModelMultiPart(
+    keys, ndn::Name("/ndnsf/spec273/publisher"), ndn::Name("/ndnsf/spec273/repo"),
+    ndn::Name("/ndnsf/spec273/publisher/model/meta"), manifest, journalPath,
+    [&] (const NativeStoredModelPart& part) {
+      return publishWeightPart(keys, repository, part.partId, manifest.modelDigest);
+    }, repository.io());
+  const auto index = NativeStoredModelMultiObjectIndex::build(result.handle, repository.io());
+  BOOST_REQUIRE_EQUAL(index.size(), 4u);
+  for (const auto& entry : index.entries()) {
+    const auto& object = entry.catalog.objects().at(entry.objectId).object;
+    const auto plaintext = index.read(object.name, repository.io());
+    const auto expected = "part payload " + entry.partId;
+    BOOST_CHECK(std::string(plaintext.begin(), plaintext.end()) == expected);
+  }
+  BOOST_CHECK_THROW(index.lookup(ndn::Name("/unrelated/object")), std::exception);
+
+  // A single-publication (v1) handle is a one-part index.
+  const auto single = publishWeightPart(keys, repository, "9");
+  const auto legacy = NativeStoredModelMultiObjectIndex::build(single.handle, repository.io());
+  BOOST_CHECK_EQUAL(legacy.size(), 2u);
+
+  // Two parts that publish the same object name cannot form one index.
+  auto duplicate = result.handle;
+  duplicate.parts.at(1) = duplicate.parts.at(0);
+  BOOST_CHECK_THROW(NativeStoredModelMultiObjectIndex::build(duplicate, repository.io()),
+                    std::exception);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

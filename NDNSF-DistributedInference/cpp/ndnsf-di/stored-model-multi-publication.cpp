@@ -424,6 +424,53 @@ nativePublishStoredModelMultiPart(ndn::KeyChain& keyChain, const ndn::Name& prod
   return result;
 }
 
+NativeStoredModelMultiObjectIndex
+NativeStoredModelMultiObjectIndex::build(const NativeStoredModelHandle& model,
+                                         const NativeStoredModelPacketIo& io)
+{
+  model.validate();
+  NativeStoredModelMultiObjectIndex index;
+  index.m_model = model;
+  std::set<ndn::Name> names;
+  std::optional<std::string> expectedModelDigest;
+  if (!model.parts.empty())
+    expectedModelDigest = nativeLoadStoredModelManifest(model, io).modelDigest;
+  for (const auto& reference : model.partReferences()) {
+    NativeStoredModelHandle part;
+    static_cast<NativeStoredModelReference&>(part) = reference.publication;
+    part.masterKey = reference.masterKey;
+    auto catalog = nativeLoadStoredModelCatalog(part, io);
+    if (expectedModelDigest.has_value() && catalog.modelDigest() != *expectedModelDigest)
+      fail("DI_STORED_MODEL_MULTI_INDEX", "a part belongs to another model");
+    for (const auto& [objectId, object] : catalog.objects()) {
+      if (!names.insert(object.object.name).second)
+        fail("DI_STORED_MODEL_MULTI_INDEX", "two parts publish the same object name");
+      index.m_entries.push_back(Entry{reference.partId, part, catalog, objectId});
+    }
+  }
+  if (index.m_entries.empty())
+    fail("DI_STORED_MODEL_MULTI_INDEX", "the model has no object");
+  return index;
+}
+
+const NativeStoredModelMultiObjectIndex::Entry&
+NativeStoredModelMultiObjectIndex::lookup(const ndn::Name& objectName) const
+{
+  for (const auto& entry : m_entries)
+    if (entry.catalog.objects().at(entry.objectId).object.name == objectName)
+      return entry;
+  fail("DI_STORED_MODEL_MULTI_INDEX", "the object does not belong to any weight part");
+  return m_entries.front();
+}
+
+std::vector<std::uint8_t>
+NativeStoredModelMultiObjectIndex::read(const ndn::Name& objectName,
+                                        const NativeStoredModelPacketIo& io) const
+{
+  const auto& entry = lookup(objectName);
+  return nativeReadStoredModelObject(entry.handle, entry.catalog, entry.objectId, io);
+}
+
 NativeStoredModelManifestPublication
 nativePublishStoredModelManifest(ndn::KeyChain& keyChain, const ndn::Name& producer,
                                  const ndn::Name& repository,
