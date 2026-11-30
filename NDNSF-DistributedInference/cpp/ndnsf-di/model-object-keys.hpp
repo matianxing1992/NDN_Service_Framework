@@ -73,6 +73,36 @@ private:
   bool m_finalized = false;
 };
 
+/** Multi-publication part that owns one stored-model object (C11). */
+struct NativeModelObjectPartBinding
+{
+  std::string partId;
+  std::string partRootWireDigest;
+};
+
+/** V2 request-scoped table: every stored object is bound to a declared weight
+ *  part, so an object key cannot be replayed across parts of the same model. */
+struct NativeModelObjectKeyIndexV2
+{
+  NativeModelObjectKeyIndexV1 v1;
+  /** Canonical object Name URI -> owning part. */
+  std::map<std::string, NativeModelObjectPartBinding> partByObjectName;
+  /** partId -> pinned root wire digest. */
+  std::map<std::string, std::string> rootWireDigestByPartId;
+};
+
+/** Validate the V2 table: object bindings must cover exactly the V1 objects,
+ *  reference declared parts and agree with the part root digests. */
+void
+nativeValidateModelObjectKeyIndexV2(const NativeModelObjectKeyIndexV2& index);
+
+/** AAD for one V2 object; differs from the V1 schema by the part binding. */
+NativeJson
+nativeStoredModelObjectKeyAssociatedDataV2(const NativeJson& context,
+  const NativeStoredModelReference& publication,
+  const NativeModelObjectPartBinding& part,
+  const NativeStoredModelIndexedObject& object, const ndn::Name& forwardingHint);
+
 std::set<std::string>
 nativeSelectModelObjectKeyDataNames(const NativeModelObjectKeyIndexV1& index,
                                     const std::vector<std::uint64_t>& nodeIndices);

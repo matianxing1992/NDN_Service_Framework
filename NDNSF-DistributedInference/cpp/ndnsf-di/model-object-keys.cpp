@@ -267,6 +267,46 @@ NativeStoredModelObjectKeyLease::open(const ndn::Name& name,
   return nativeOpenStoredModelObjectWithKey(m_publication, entry.object, entry.key, ciphertext);
 }
 
+void
+nativeValidateModelObjectKeyIndexV2(const NativeModelObjectKeyIndexV2& index)
+{
+  require(!index.v1.storedObjectsByName.empty() &&
+          index.v1.storedObjectsByName.size() <= 4096 &&
+          !index.rootWireDigestByPartId.empty());
+  for (const auto& item : index.rootWireDigestByPartId) {
+    if (item.first.empty() || item.first.size() > 8 ||
+        item.first.find_first_not_of("0123456789") != std::string::npos ||
+        (item.first.size() > 1 && item.first.front() == '0') || item.first == "0")
+      throw std::invalid_argument("DI_MODEL_OBJECT_KEYS_INVALID_PART_ID");
+    if (item.second.size() != 71 || item.second.compare(0, 7, "sha256:") != 0)
+      throw std::invalid_argument("DI_MODEL_OBJECT_KEYS_INVALID_PART_DIGEST");
+  }
+  require(index.partByObjectName.size() == index.v1.storedObjectsByName.size());
+  for (const auto& object : index.v1.storedObjectsByName) {
+    const auto binding = index.partByObjectName.find(object.first);
+    if (binding == index.partByObjectName.end())
+      throw std::invalid_argument("DI_MODEL_OBJECT_KEYS_MISSING_PART_BINDING");
+    const auto root = index.rootWireDigestByPartId.find(binding->second.partId);
+    if (root == index.rootWireDigestByPartId.end() ||
+        root->second != binding->second.partRootWireDigest)
+      throw std::invalid_argument("DI_MODEL_OBJECT_KEYS_PART_BINDING_MISMATCH");
+  }
+}
+
+NativeJson
+nativeStoredModelObjectKeyAssociatedDataV2(const NativeJson& context,
+  const NativeStoredModelReference& publication,
+  const NativeModelObjectPartBinding& part,
+  const NativeStoredModelIndexedObject& object, const ndn::Name& forwardingHint)
+{
+  require(!part.partId.empty() && part.partRootWireDigest.size() == 71);
+  return NativeJson{{"schema", "ndnsf-di-stored-model-object-key-aad-v2"},
+    {"context", context}, {"publication", storedPublicationJson(publication)},
+    {"part", NativeJson{{"partId", part.partId},
+                        {"rootWireDigest", part.partRootWireDigest}}},
+    {"object", storedObjectJson(object)}, {"retrieval", storedRetrievalJson(forwardingHint)}};
+}
+
 std::set<std::string>
 nativeSelectModelObjectKeyDataNames(const NativeModelObjectKeyIndexV1& index,
                                     const std::vector<std::uint64_t>& nodeIndices)

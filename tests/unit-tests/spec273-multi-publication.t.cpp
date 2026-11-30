@@ -5,6 +5,7 @@
 // decode rejection of malformed or non-canonical input, and the per-role
 // part selection used by T12's assignment-scoped reads.
 
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-multi-publication.hpp"
 
 #include <boost/test/unit_test.hpp>
@@ -104,6 +105,35 @@ public:
 private:
   std::map<std::string, std::vector<std::uint8_t>> m_wires;
 };
+
+
+NativeStoredModelIndexedObject
+indexedObject(const std::string& name)
+{
+  NativeStoredModelIndexedObject indexed;
+  indexed.object.name = ndn::Name(name);
+  indexed.object.plaintextBytes = 64;
+  indexed.object.ciphertextBytes = 64 + 28;
+  indexed.object.plaintextDigest = digest('c');
+  indexed.object.ciphertextDigest = digest('d');
+  indexed.segmentBytes = 4096;
+  return indexed;
+}
+
+NativeModelObjectKeyIndexV2
+makeKeyIndexV2()
+{
+  NativeModelObjectKeyIndexV2 index;
+  const std::string first = "/ndnsf/spec273/model/part-1/object-a";
+  const std::string second = "/ndnsf/spec273/model/part-2/object-b";
+  index.v1.storedObjectsByName.emplace(first, indexedObject(first));
+  index.v1.storedObjectsByName.emplace(second, indexedObject(second));
+  index.rootWireDigestByPartId.emplace("1", digest('a'));
+  index.rootWireDigestByPartId.emplace("2", digest('b'));
+  index.partByObjectName.emplace(first, NativeModelObjectPartBinding{"1", digest('a')});
+  index.partByObjectName.emplace(second, NativeModelObjectPartBinding{"2", digest('b')});
+  return index;
+}
 
 } // namespace
 
@@ -316,6 +346,61 @@ BOOST_AUTO_TEST_CASE(LoadingRejectsAPublicationWithoutTheMetaShape)
   BOOST_CHECK_EQUAL(publication.objectCount, 3u);
   BOOST_CHECK_THROW(nativeLoadStoredModelManifest(publication.handle, io),
                     StoredModelManifestError);
+}
+
+
+BOOST_AUTO_TEST_CASE(ObjectKeyIndexV2BindsEveryObjectToADeclaredPart)
+{
+  const auto index = makeKeyIndexV2();
+  BOOST_CHECK_NO_THROW(nativeValidateModelObjectKeyIndexV2(index));
+
+  auto missing = index;
+  missing.partByObjectName.erase(missing.partByObjectName.begin());
+  BOOST_CHECK_THROW(nativeValidateModelObjectKeyIndexV2(missing), std::invalid_argument);
+
+  auto mismatch = index;
+  mismatch.partByObjectName.begin()->second.partRootWireDigest = digest('e');
+  BOOST_CHECK_THROW(nativeValidateModelObjectKeyIndexV2(mismatch), std::invalid_argument);
+
+  auto metaPart = index;
+  {
+    const auto root = metaPart.rootWireDigestByPartId.begin()->second;
+    metaPart.rootWireDigestByPartId.clear();
+    metaPart.rootWireDigestByPartId.emplace("0", root);
+  }
+  BOOST_CHECK_THROW(nativeValidateModelObjectKeyIndexV2(metaPart), std::invalid_argument);
+
+  auto badDigest = index;
+  badDigest.rootWireDigestByPartId.begin()->second = "sha256:short";
+  BOOST_CHECK_THROW(nativeValidateModelObjectKeyIndexV2(badDigest), std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(ObjectKeyAssociatedDataV2CarriesThePartBinding)
+{
+  const auto index = makeKeyIndexV2();
+  const auto& name = index.partByObjectName.begin()->first;
+  const auto& binding = index.partByObjectName.begin()->second;
+  const auto& object = index.v1.storedObjectsByName.at(name);
+  NativeStoredModelReference publication;
+  publication.producer = ndn::Name("/ndnsf/spec273/publisher");
+  publication.repository = ndn::Name("/ndnsf/spec273/repo");
+  publication.rootName = ndn::Name("/ndnsf/spec273/publisher/model/part-1/root");
+  publication.rootWireDigest = digest('a');
+  const NativeJson context{{"request", "req-1"}};
+  const auto aad = nativeStoredModelObjectKeyAssociatedDataV2(
+    context, publication, binding, object, ndn::Name("/ndnsf/spec273/hint"));
+  BOOST_CHECK_EQUAL(aad.at("schema").get<std::string>(),
+                    "ndnsf-di-stored-model-object-key-aad-v2");
+  BOOST_CHECK_EQUAL(aad.at("part").at("partId").get<std::string>(), binding.partId);
+  BOOST_CHECK_EQUAL(aad.at("part").at("rootWireDigest").get<std::string>(),
+                    binding.partRootWireDigest);
+  // The same object under another part produces a different AAD.
+  auto other = binding;
+  other.partId = "2";
+  other.partRootWireDigest = digest('b');
+  BOOST_CHECK(nativeCanonicalJson(aad) != nativeCanonicalJson(
+    nativeStoredModelObjectKeyAssociatedDataV2(
+      context, publication, other, object, ndn::Name("/ndnsf/spec273/hint"))));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
