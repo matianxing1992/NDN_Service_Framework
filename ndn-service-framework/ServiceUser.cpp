@@ -19860,6 +19860,17 @@ void ServiceUser::finishRequestAckOnEventLoop(
     }
 }
 
+ndn_service_framework::ManifestPublication
+ndn_service_framework::ServiceUser::prepareSegmentManifest(
+    const SegmentManifestScope& scope, const SegmentManifestLimits& limits,
+    const std::vector<ndn::ConstBufferPtr>& sources,
+    const std::vector<uint8_t>& applicationManifest, ndn::time::milliseconds freshness)
+{
+    auto& keyChain = m_testSigningKeyChain ? *m_testSigningKeyChain : m_keyChain;
+    return ManifestPublication::prepare(keyChain, m_signingInfo, scope, limits, sources,
+                                        applicationManifest, freshness);
+}
+
 namespace ndnsf
 {
     namespace strategy

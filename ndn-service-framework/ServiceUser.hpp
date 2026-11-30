@@ -42,6 +42,8 @@
 #include <utility>
 #include <vector>
 
+#include "segment-manifest.hpp"
+
 
 namespace ndn_service_framework{
 
@@ -818,6 +820,16 @@ namespace ndn_service_framework{
                 const std::string& objectLabel, ndn::time::milliseconds freshness,
                 const LargeDataPublishOptions& options,
                 const std::function<void()>& requireActive = {});
+
+            /** Prepare and sign one authenticated segment manifest over the
+             * supplied source payloads with this user's runtime signing key.
+             * The caller owns publication, retention and deadline checks.
+             */
+            ManifestPublication prepareSegmentManifest(
+                const SegmentManifestScope& scope, const SegmentManifestLimits& limits,
+                const std::vector<ndn::ConstBufferPtr>& sources,
+                const std::vector<uint8_t>& applicationManifest,
+                ndn::time::milliseconds freshness = ndn::DEFAULT_FRESHNESS_PERIOD);
 
             /** Worker publication with an isolated object key durably encrypted
              * to this owner's certificate before committing original Repo Data.
