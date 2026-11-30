@@ -5,6 +5,7 @@
 // The plan fails closed without a placement or a legal/shardable geometry.
 
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-engram.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/host-module.hpp"
 
 #include <boost/test/unit_test.hpp>
 
@@ -12,6 +13,7 @@
 #include <vector>
 
 using namespace ndnsf::di::deepseek;
+using ndnsf::di::NativeHostModuleDescriptor;
 
 namespace {
 
@@ -56,6 +58,27 @@ factsJson(bool engramLayer, const std::string& mode, bool rowAxis)
     "\"}}";
 }
 
+NativeHostModuleDescriptor
+hostModule(const std::string& moduleId = "deepseek.engram.layer1",
+           std::uint64_t rowBytes = 264)
+{
+  NativeHostModuleDescriptor descriptor;
+  descriptor.moduleId = moduleId;
+  descriptor.path = "/tmp/spec273-engram-table.bin";
+  descriptor.tableDigest = "sha256:" + std::string(64, 'a');
+  descriptor.rowCount = 1000;
+  descriptor.rowBytes = rowBytes;
+  descriptor.bytes = descriptor.rowCount * descriptor.rowBytes;
+  descriptor.layoutDigest = "sha256:" + std::string(64, 'b');
+  descriptor.sourceRevision = "rev-1";
+  descriptor.objectIds = {"object-1", "object-2"};
+  descriptor.checksum = "sha256:" + std::string(64, 'c');
+  descriptor.rowsPerTokenMax = 24;
+  descriptor.bytesPerTokenMax = 24 * 264;
+  descriptor.hostRamBytes = descriptor.bytes;
+  return descriptor;
+}
+
 void
 expectFailure(const std::string& mode, bool rowAxis, std::uint64_t degree,
               const std::string& message)
@@ -84,13 +107,15 @@ BOOST_AUTO_TEST_CASE(NoEngramLayersNeedNoPlacement)
 BOOST_AUTO_TEST_CASE(HostGatherSharesOneModuleAcrossRanks)
 {
   const auto facts = DeepSeekV41Facts::fromJson(factsJson(true, "host-gather", false));
-  const auto plan = nativeDeepSeekEngramPlan(facts, 4);
+  const auto plan = nativeDeepSeekEngramPlan(facts, 4, {{1, hostModule()}});
   BOOST_REQUIRE_EQUAL(plan.size(), 1u);
   const auto& spec = plan.front();
   BOOST_CHECK_EQUAL(spec.layer, 1u);
   BOOST_CHECK_EQUAL(spec.placement, "host-gather");
   BOOST_CHECK_EQUAL(spec.opType, "ndnsf.deepseek::EngramGather");
   BOOST_CHECK_EQUAL(spec.hostModuleId, "deepseek.engram.layer1");
+  BOOST_CHECK_EQUAL(spec.hostModuleDigest, "sha256:" + std::string(64, 'a'));
+  BOOST_CHECK_EQUAL(spec.hostModuleRows, 1000u);
   BOOST_REQUIRE_EQUAL(spec.ranks.size(), 4u);
   BOOST_CHECK_EQUAL(spec.ranks.front(), 0u);
   BOOST_CHECK_EQUAL(spec.ranks.back(), 3u);
@@ -127,6 +152,20 @@ BOOST_AUTO_TEST_CASE(InvalidPlacementsFailClosed)
   expectFailure("tp-row-shard", false, 4, "engram_rows");
   // Degree 3 is not one of the legal degrees.
   expectFailure("host-gather", false, 3, "legal degree");
+
+  // host-gather without the sealed hostModule fails closed.
+  const auto missing = DeepSeekV41Facts::fromJson(factsJson(true, "host-gather", false));
+  BOOST_CHECK_EXCEPTION(nativeDeepSeekEngramPlan(missing, 4), std::invalid_argument,
+                        [](const std::exception& error) {
+                          return std::string(error.what()).find("hostModule") !=
+                                 std::string::npos;
+                        });
+  // A module with the wrong row layout is rejected.
+  BOOST_CHECK_THROW(nativeDeepSeekEngramPlan(missing, 4, {{1, hostModule("m", 256)}}),
+                    std::invalid_argument);
+  // tp-row-shard does not consume host modules.
+  const auto rowShard = DeepSeekV41Facts::fromJson(factsJson(true, "tp-row-shard", true));
+  BOOST_CHECK_EQUAL(nativeDeepSeekEngramPlan(rowShard, 4).size(), 4u);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

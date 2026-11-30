@@ -27,7 +27,8 @@ axisByName(const DeepSeekV41ParallelFacts& parallel, const std::string& name)
 } // namespace
 
 std::vector<DeepSeekV41EngramGatherSpec>
-nativeDeepSeekEngramPlan(const DeepSeekV41Facts& facts, std::uint64_t degree)
+nativeDeepSeekEngramPlan(const DeepSeekV41Facts& facts, std::uint64_t degree,
+                         const std::map<std::uint64_t, NativeHostModuleDescriptor>& hostModules)
 {
   facts.validate();
   if (facts.engram.layers.empty())
@@ -44,11 +45,25 @@ nativeDeepSeekEngramPlan(const DeepSeekV41Facts& facts, std::uint64_t degree)
   std::vector<DeepSeekV41EngramGatherSpec> result;
   if (parallel.engramMode == "host-gather") {
     for (const auto layer : facts.engram.layers) {
+      const auto module = hostModules.find(layer);
+      require(module != hostModules.end(),
+              "host-gather requires the sealed hostModule of Engram layer " +
+              std::to_string(layer));
+      const auto& hostModule = module->second;
+      hostModule.validate();
+      require(hostModule.rowBytes == 256 + 8,
+              "hostModule row bytes do not match the frozen [rows,256]+[rows,8] layout");
+      require(hostModule.rowCount >= 24,
+              "hostModule has fewer rows than the frozen K=24 gather");
+      require(hostModule.objectIds.size() > 0,
+              "hostModule names no table object");
       DeepSeekV41EngramGatherSpec spec;
       spec.layer = layer;
       spec.placement = parallel.engramMode;
       spec.opType = "ndnsf.deepseek::EngramGather";
-      spec.hostModuleId = "deepseek.engram.layer" + std::to_string(layer);
+      spec.hostModuleId = hostModule.moduleId;
+      spec.hostModuleDigest = hostModule.tableDigest;
+      spec.hostModuleRows = hostModule.rowCount;
       for (std::uint64_t rank = 0; rank < degree; ++rank)
         spec.ranks.push_back(rank);
       // C13 frozen ABI: K=(4-1)*8=24 rows, 24*(256+8)=6,336 packed bytes and

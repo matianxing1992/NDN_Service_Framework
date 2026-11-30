@@ -2,8 +2,10 @@
 #define NDNSF_DI_ADAPTERS_DEEPSEEK_DEEPSEEK_V41_ENGRAM_HPP
 
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-facts.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/host-module.hpp"
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -19,6 +21,9 @@ struct DeepSeekV41EngramGatherSpec
   std::string opType;
   /** Host module id for host-gather placements. */
   std::string hostModuleId;
+  /** Decoded table identity the module must expose (C13 hostModule). */
+  std::string hostModuleDigest;
+  std::uint64_t hostModuleRows = 0;
   /** Ranks that gather from this table. */
   std::vector<std::uint64_t> ranks;
   /** Per-rank row range `[begin, end)` of a tp-row-shard table. */
@@ -40,7 +45,9 @@ struct DeepSeekV41EngramGatherSpec
  * degree is not legal, or when a row-shard axis is missing or misaligned.
  */
 std::vector<DeepSeekV41EngramGatherSpec>
-nativeDeepSeekEngramPlan(const DeepSeekV41Facts& facts, std::uint64_t degree);
+nativeDeepSeekEngramPlan(const DeepSeekV41Facts& facts, std::uint64_t degree,
+                         const std::map<std::uint64_t, NativeHostModuleDescriptor>&
+                           hostModules = {});
 
 } // namespace ndnsf::di::deepseek
 
