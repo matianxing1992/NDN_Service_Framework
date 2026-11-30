@@ -1,6 +1,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-moe-plan.hpp"
 
 #include <algorithm>
+#include <set>
 #include <stdexcept>
 
 namespace ndnsf::di::deepseek {
@@ -45,6 +46,36 @@ nativeDeepSeekMoePlan(const DeepSeekV41Facts& facts, std::uint64_t degree)
       rank, perRank * rank, perRank * (rank + 1)});
   }
   return plan;
+}
+
+void
+nativeValidateMoePartialContributions(const DeepSeekV41MoePlan& plan,
+                                      const std::vector<DeepSeekV41MoeContribution>& contributions)
+{
+  require(!plan.shards.empty(), "the MoE plan has no rank");
+  require(contributions.size() == plan.shards.size(),
+          "the reduction contributions do not cover every rank");
+  std::set<std::uint64_t> ranks;
+  std::uint64_t sharedExpertOwners = 0;
+  for (const auto& contribution : contributions) {
+    if (contribution.rank >= plan.shards.size())
+      throw std::invalid_argument("deepseek v41 moe plan: contribution rank is out of range");
+    if (!ranks.insert(contribution.rank).second)
+      throw std::invalid_argument("deepseek v41 moe plan: rank contributes twice");
+    if (!contribution.routedExperts)
+      throw std::invalid_argument("deepseek v41 moe plan: rank has no routed-expert output");
+    if (contribution.sharedExpert) {
+      if (!plan.sharedExpertCountedOnceInReduction)
+        throw std::invalid_argument("deepseek v41 moe plan: shared expert reduction is not single-count");
+      ++sharedExpertOwners;
+      if (plan.partialSumRequired && contribution.rank + 1 != plan.shards.size())
+        throw std::invalid_argument(
+          "deepseek v41 moe plan: shared expert must be counted by the egress rank only");
+    }
+  }
+  if (sharedExpertOwners != 1)
+    throw std::invalid_argument(
+      "deepseek v41 moe plan: the shared expert must be counted exactly once");
 }
 
 } // namespace ndnsf::di::deepseek

@@ -91,4 +91,41 @@ BOOST_AUTO_TEST_CASE(InvalidExpertGeometryIsRejected)
   BOOST_CHECK(!single.partialSumRequired);
 }
 
+
+BOOST_AUTO_TEST_CASE(SharedExpertIsCountedOnceInTheReduction)
+{
+  const auto facts = DeepSeekV41Facts::fromJson(factsJson());
+  const auto plan = nativeDeepSeekMoePlan(facts, 4);
+  std::vector<DeepSeekV41MoeContribution> contributions;
+  for (std::uint64_t rank = 0; rank < 4; ++rank)
+    contributions.push_back(DeepSeekV41MoeContribution{rank, true, rank + 1 == 4});
+  BOOST_CHECK_NO_THROW(nativeValidateMoePartialContributions(plan, contributions));
+
+  auto wrongOwner = contributions;
+  wrongOwner.at(0).sharedExpert = true;
+  wrongOwner.at(3).sharedExpert = false;
+  BOOST_CHECK_THROW(nativeValidateMoePartialContributions(plan, wrongOwner),
+                    std::invalid_argument);
+  auto doubleCounted = contributions;
+  doubleCounted.at(2).sharedExpert = true;
+  BOOST_CHECK_THROW(nativeValidateMoePartialContributions(plan, doubleCounted),
+                    std::invalid_argument);
+  auto missingRank = contributions;
+  missingRank.pop_back();
+  BOOST_CHECK_THROW(nativeValidateMoePartialContributions(plan, missingRank),
+                    std::invalid_argument);
+  auto duplicate = contributions;
+  duplicate.at(1).rank = 0;
+  BOOST_CHECK_THROW(nativeValidateMoePartialContributions(plan, duplicate),
+                    std::invalid_argument);
+  auto noExperts = contributions;
+  noExperts.at(0).routedExperts = false;
+  BOOST_CHECK_THROW(nativeValidateMoePartialContributions(plan, noExperts),
+                    std::invalid_argument);
+  auto outOfRange = contributions;
+  outOfRange.at(0).rank = 9;
+  BOOST_CHECK_THROW(nativeValidateMoePartialContributions(plan, outOfRange),
+                    std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -28,7 +28,28 @@ struct DeepSeekV41MoePlan
   bool sharedExpertReplicated = true;
   /** A rank produces a routing/FFN partial that the egress rank must sum. */
   bool partialSumRequired = false;
+  /** When partial sums are reduced, the shared expert contribution must be
+   *  counted exactly once (by the egress rank) and never once per rank. */
+  bool sharedExpertCountedOnceInReduction = true;
 };
+
+/** One rank's declared contribution to the MoE partial reduction. */
+struct DeepSeekV41MoeContribution
+{
+  std::uint64_t rank = 0;
+  bool routedExperts = false;
+  bool sharedExpert = false;
+};
+
+/** Validate the per-rank reduction contributions of a MoE plan.
+ *
+ * Every rank contributes exactly once, every rank owns routed-expert output, and
+ * the shared expert appears exactly once across the whole reduction (the egress
+ * rank), so replicating the shared expert cannot double count it in the sum.
+ */
+void
+nativeValidateMoePartialContributions(const DeepSeekV41MoePlan& plan,
+                                      const std::vector<DeepSeekV41MoeContribution>& contributions);
 
 /** Derive the expert-parallel plan from the sealed facts.
  *
