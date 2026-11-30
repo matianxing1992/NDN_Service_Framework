@@ -48,6 +48,15 @@ struct DeepSeekV41KernelAdmission
  * architectures, and the build/driver identity must be present. A provider that
  * fails is never admitted with a generic CPU fallback.
  */
+/** Custom ONNX domains required by a sealed kernel ABI table (C15).
+ *
+ * Each ABI op type is `domain::op`. A table with a malformed op type fails; the
+ * result is the sorted unique domain set an ORT session must register before the
+ * first run. An empty table needs no custom-op library.
+ */
+std::vector<std::string>
+nativeRequiredCustomOpDomains(const std::vector<DeepSeekV41KernelAbi>& abis);
+
 DeepSeekV41KernelAdmission
 nativeAdmitProviderKernelAbi(const std::vector<DeepSeekV41KernelAbi>& abis,
                              const std::map<std::string, DeepSeekV41KernelKind>& opTypeToKind,

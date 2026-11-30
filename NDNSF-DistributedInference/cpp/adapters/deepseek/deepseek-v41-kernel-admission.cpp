@@ -27,6 +27,22 @@ reject(const std::string& code)
 
 } // namespace
 
+std::vector<std::string>
+nativeRequiredCustomOpDomains(const std::vector<DeepSeekV41KernelAbi>& abis)
+{
+  std::set<std::string> domains;
+  for (const auto& abi : abis) {
+    abi.validate();
+    const auto separator = abi.opType.find("::");
+    if (separator == std::string::npos || separator == 0 ||
+        separator + 2 >= abi.opType.size())
+      throw std::invalid_argument(
+        "deepseek v41 kernel admission: opType is not 'domain::op'");
+    domains.insert(abi.opType.substr(0, separator));
+  }
+  return std::vector<std::string>(domains.begin(), domains.end());
+}
+
 DeepSeekV41KernelAdmission
 nativeAdmitProviderKernelAbi(const std::vector<DeepSeekV41KernelAbi>& abis,
                              const std::map<std::string, DeepSeekV41KernelKind>& opTypeToKind,

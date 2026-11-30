@@ -305,4 +305,31 @@ BOOST_AUTO_TEST_CASE(CustomOpLibraryIsRequiredForACustomDomain)
   std::remove(templ);
 }
 
+
+BOOST_AUTO_TEST_CASE(KernelAbiNamesTheCustomOpDomainsToRegister)
+{
+  const std::vector<DeepSeekV41KernelAbi> abis = {
+    makeAbi(DeepSeekV41KernelKind::FP8_GEMM),
+    makeAbi(DeepSeekV41KernelKind::FP4_GEMM),
+    makeAbi(DeepSeekV41KernelKind::ENGRAM_GATHER)};
+  const auto domains = nativeRequiredCustomOpDomains(abis);
+  BOOST_REQUIRE_EQUAL(domains.size(), 1u);
+  BOOST_CHECK_EQUAL(domains.front(), "ndnsf.deepseek");
+  BOOST_CHECK(nativeRequiredCustomOpDomains({}).empty());
+
+  auto malformed = abis;
+  malformed.at(0).opType = "plain_op";
+  BOOST_CHECK_THROW(nativeRequiredCustomOpDomains(malformed), std::invalid_argument);
+  malformed.at(0).opType = "::missing_domain";
+  BOOST_CHECK_THROW(nativeRequiredCustomOpDomains(malformed), std::invalid_argument);
+  malformed.at(0).opType = "domain::";
+  BOOST_CHECK_THROW(nativeRequiredCustomOpDomains(malformed), std::invalid_argument);
+  auto other = abis;
+  other.at(1).opType = "other.domain::FP4";
+  const auto two = nativeRequiredCustomOpDomains(other);
+  BOOST_REQUIRE_EQUAL(two.size(), 2u);
+  BOOST_CHECK_EQUAL(two.at(0), "ndnsf.deepseek");
+  BOOST_CHECK_EQUAL(two.at(1), "other.domain");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
