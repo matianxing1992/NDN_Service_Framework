@@ -297,10 +297,33 @@ nativePublishStoredModelMultiPart(ndn::KeyChain& keyChain, const ndn::Name& prod
                                   const NativeStoredModelPacketIo& io,
                                   const std::map<std::string, NativeStoredModelHandle>*
                                     resumedPartHandles,
-                                  const std::filesystem::path* metaPreparationState)
+                                  const std::filesystem::path* metaPreparationState,
+                                  const std::vector<NativeStoredModelObjectPlacement>*
+                                    expectedObjects)
 {
   if (!publishPart)
     fail("DI_STORED_MULTI_PUBLICATION_CALLBACK", "no part publisher was supplied");
+  // The declared object set must place into the sealed parts before the journal
+  // or Repo sees anything: object identity, budgets and coverage are checked on
+  // the same manifest the meta part will reference.
+  if (expectedObjects != nullptr) {
+    std::vector<std::vector<std::string>> idsByPart;
+    try {
+      idsByPart = nativePlanStoredModelObjectParts(manifest, *expectedObjects);
+    }
+    catch (const StoredModelManifestError&) {
+      throw;
+    }
+    catch (const std::exception& error) {
+      fail("DI_STORED_MULTI_PUBLICATION_OBJECTS", error.what());
+    }
+    for (std::size_t index = 0; index < manifest.parts.size(); ++index) {
+      if (idsByPart.at(index).size() != manifest.parts.at(index).objectCount)
+        fail("DI_STORED_MULTI_PUBLICATION_OBJECTS",
+             "part " + manifest.parts.at(index).partId +
+             " object count differs from the declared manifest");
+    }
+  }
   auto journal = NativeStoredModelMultiPublicationJournal::open(journalPath, manifest);
   if (journal.metaCommitted()) {
     if (metaPreparationState == nullptr)

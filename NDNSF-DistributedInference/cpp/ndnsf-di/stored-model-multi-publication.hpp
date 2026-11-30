@@ -2,6 +2,7 @@
 #define NDNSF_DI_STORED_MODEL_MULTI_PUBLICATION_HPP
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-partition.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-manifest.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-repository.hpp"
 
@@ -241,7 +242,13 @@ nativePublishStoredModelMultiPart(ndn::KeyChain& keyChain, const ndn::Name& prod
                                    *  journal already committed the meta part, this
                                    *  lets a fresh process recover the same private
                                    *  handle without republishing or re-keying. */
-                                  const std::filesystem::path* metaPreparationState = nullptr);
+                                  const std::filesystem::path* metaPreparationState = nullptr,
+                                  /** When supplied, the declared objects must place
+                                   *  unambiguously into the manifest parts before
+                                   *  anything is published (object identity and
+                                   *  per-part budgets are checked up front). */
+                                  const std::vector<NativeStoredModelObjectPlacement>*
+                                    expectedObjects = nullptr);
 
 } // namespace ndnsf::di
 

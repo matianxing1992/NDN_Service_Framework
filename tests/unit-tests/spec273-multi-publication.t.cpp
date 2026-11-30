@@ -1565,4 +1565,56 @@ BOOST_AUTO_TEST_CASE(MultiObjectIndexReadsEveryPartByName)
                     std::exception);
 }
 
+
+BOOST_AUTO_TEST_CASE(PublicationChecksTheDeclaredObjectsBeforeWriting)
+{
+  ScratchRoot scratch;
+  const auto journalPath = scratch.path() / "objects-journal.json";
+  const auto manifest = makeManifest();
+  MemoryRepository repository;
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  const auto publisher = [&] (const NativeStoredModelPart& part) {
+    return publishWeightPart(keys, repository, part.partId, manifest.modelDigest);
+  };
+  const auto metaPrefix = ndn::Name("/ndnsf/spec273/publisher/model/meta");
+  const std::vector<NativeStoredModelObjectPlacement> objects = {
+    {"o1", 400, {"role:/deepseek/spec273/pipeline/stage/0"}},
+    {"o2", 600, {"role:/deepseek/spec273/pipeline/stage/0"}},
+    {"o3", 400, {"role:/deepseek/spec273/pipeline/stage/1"}},
+    {"o4", 600, {"role:/deepseek/spec273/pipeline/stage/1"}},
+  };
+  const auto result = nativePublishStoredModelMultiPart(
+    keys, ndn::Name("/ndnsf/spec273/publisher"), ndn::Name("/ndnsf/spec273/repo"),
+    metaPrefix, manifest, journalPath, publisher, repository.io(), nullptr, nullptr, &objects);
+  BOOST_REQUIRE_EQUAL(result.handle.parts.size(), 2u);
+
+  // An ambiguous or incomplete object set is refused before any write.
+  const auto rejectedPath = scratch.path() / "rejected-journal.json";
+  auto ambiguous = objects;
+  ambiguous.at(0).covers.push_back("role:/deepseek/spec273/pipeline/stage/1");
+  std::size_t published = 0;
+  const auto countingPublisher = [&] (const NativeStoredModelPart& part) {
+    ++published;
+    return publishWeightPart(keys, repository, part.partId, manifest.modelDigest);
+  };
+  BOOST_CHECK_THROW(nativePublishStoredModelMultiPart(
+                      keys, ndn::Name("/ndnsf/spec273/publisher"),
+                      ndn::Name("/ndnsf/spec273/repo"), metaPrefix, manifest,
+                      rejectedPath, countingPublisher, repository.io(), nullptr, nullptr,
+                      &ambiguous),
+                    StoredModelManifestError);
+  BOOST_CHECK_EQUAL(published, 0u);
+  BOOST_CHECK(!std::filesystem::exists(rejectedPath));
+  auto incomplete = objects;
+  incomplete.pop_back();
+  BOOST_CHECK_THROW(nativePublishStoredModelMultiPart(
+                      keys, ndn::Name("/ndnsf/spec273/publisher"),
+                      ndn::Name("/ndnsf/spec273/repo"), metaPrefix, manifest,
+                      rejectedPath, countingPublisher, repository.io(), nullptr, nullptr,
+                      &incomplete),
+                    StoredModelManifestError);
+  BOOST_CHECK_EQUAL(published, 0u);
+  BOOST_CHECK(!std::filesystem::exists(rejectedPath));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
