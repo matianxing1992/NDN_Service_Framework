@@ -44,3 +44,23 @@ apptainer exec --nv $BINDS "$SIF" bash -c \
 
 Observed: `available providers: TensorrtExecutionProvider CUDAExecutionProvider
 CPUExecutionProvider` and `MATMUL_RESULT 19.0 22.0 43.0 50.0`.
+
+## CUDA custom op
+
+`engram_gather_cuda_op.cu` registers the same `ndnsf.deepseek::EngramGather` for
+`CUDAExecutionProvider`; its kernel launches on ORT's CUDA compute stream and
+consumes device pointers. `ort_custom_op_cuda_probe.cc` loads it in a CUDA-EP
+session and compares the output with the host reference.
+
+Build with a **glibc 2.31** CUDA devel image (the ubuntu22.04 image produces a
+library requiring `GLIBC_2.34`, which the candidate SIF cannot load):
+
+```bash
+apptainer exec nvidia-cuda-12.4.1-devel-ubuntu20.04.sif nvcc -std=c++17 \
+  -arch=sm_89 -O2 -Xcompiler -fPIC -shared -I<ort-include> \
+  -o libengram_gather_cuda_op.so engram_gather_cuda_op.cu
+```
+
+Run in the candidate SIF on a GPU node with the host driver libraries bound
+individually (see the CUDA-EP section above). Observed on itiger08 (RTX 5000 Ada):
+`ORT_CUDA_CUSTOM_OP_PROBE elements=24576 mismatches=0 outputs=1`.
