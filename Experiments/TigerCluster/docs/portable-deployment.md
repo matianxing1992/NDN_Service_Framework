@@ -186,7 +186,16 @@ df -B1 --output=size,avail /tmp /var/tmp
    `Experiments/TigerCluster/adapters/slurm-apptainer/scripts/cleanup-run-tmp.sh`
    `[--root DIR] [--dry-run]`：它只删 allowlist 内的 `wan271-*` 运行目录，跳过镜像/payload cache
    以及任何名称含活跃 `squeue` 作业号的目录。
-9. 节点因 `SlurmdSpoolDir is full` 被 root 自动 `MIXED+DRAIN` 后，`pam_slurm_adopt`
+9. **Wan 5B 独立参考与 oracle 前置**（2026-11-29 实测）：①用
+   `Experiments/TigerCluster/scripts/wan-initial-latent.py --seed <seed> --shape 48,7,20,20`
+   复现 native 初始 latent（应与归档 `initial_latent_digest` 一致）；②在含官方资产与参考 venv 的节点运行
+   `prepare-wan22-video-reference.py --asset-root <assets> --workload <pp-1.json>
+   --initial-latent <raw> --initial-receipt <json> --device cuda --output <dir>`
+   生成轨迹参考；③oracle 的 `--deployment-state` 模式**只接受带 `requester.test_only` 与
+   `test_wan_fixture_trace` 的运行**（即 prepare 时加 `--capture-fixture-trace`），并会用
+   `release.json` 的原始 sha256 校验 `state.release_sha256`——因此必须用与构建记录一致的镜像；
+   对 312647 镜像该 sha256 为 `bfa93450…`，而旧 311117 为 `becfe3e8…`，不能互换。
+10. 节点因 `SlurmdSpoolDir is full` 被 root 自动 `MIXED+DRAIN` 后，`pam_slurm_adopt`
    会拒绝无活动作业的 ssh，也不能提交新作业；需按官方优先级（UofM Wiki → 
    bigblue-FAQ Issues → `hpc-admins@memphis.edu` / TopDesk `https://umhelpdesk.memphis.edu`）
    联系管理员清理 spool 并 resume，恢复后只清理自己 allowlist 内的路径。
