@@ -332,4 +332,29 @@ BOOST_AUTO_TEST_CASE(KernelAbiNamesTheCustomOpDomainsToRegister)
   BOOST_CHECK_EQUAL(two.at(1), "other.domain");
 }
 
+
+BOOST_AUTO_TEST_CASE(KernelAbiIsAttachedToTheRunnerSpec)
+{
+  const std::vector<DeepSeekV41KernelAbi> abis = {
+    makeAbi(DeepSeekV41KernelKind::FP8_GEMM),
+    makeAbi(DeepSeekV41KernelKind::ENGRAM_GATHER)};
+  NativeModelRunnerSpec spec;
+  spec.role = "stage#0";
+  nativeAttachKernelAbiCustomOps(spec, abis);
+  BOOST_REQUIRE_EQUAL(spec.requiredCustomOpDomains.size(), 1u);
+  BOOST_CHECK_EQUAL(spec.requiredCustomOpDomains.front(), "ndnsf.deepseek");
+  BOOST_CHECK(spec.customOpsLibraryPath.empty());
+
+  NativeModelRunnerSpec plain;
+  nativeAttachKernelAbiCustomOps(plain, {});
+  BOOST_CHECK(plain.requiredCustomOpDomains.empty());
+
+  auto malformed = abis;
+  malformed.at(0).opType = "plain_op";
+  NativeModelRunnerSpec broken;
+  BOOST_CHECK_THROW(nativeAttachKernelAbiCustomOps(broken, malformed),
+                    std::invalid_argument);
+  BOOST_CHECK(broken.requiredCustomOpDomains.empty());
+}
+
 BOOST_AUTO_TEST_SUITE_END()

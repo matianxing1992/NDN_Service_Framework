@@ -2,6 +2,7 @@
 #define NDNSF_DI_ADAPTERS_DEEPSEEK_DEEPSEEK_V41_KERNEL_ADMISSION_HPP
 
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-kernels.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeModelRunner.hpp"
 
 #include <map>
 #include <string>
@@ -56,6 +57,14 @@ struct DeepSeekV41KernelAdmission
  */
 std::vector<std::string>
 nativeRequiredCustomOpDomains(const std::vector<DeepSeekV41KernelAbi>& abis);
+
+/** Attach the custom domains named by a sealed kernel ABI table to a runner spec.
+ *  The library path stays empty (resolved from NDNSF_DI_CUSTOM_OPS_LIBRARY or an
+ *  explicit caller value at session creation); malformed ABI fails closed.
+ */
+void
+nativeAttachKernelAbiCustomOps(NativeModelRunnerSpec& spec,
+                               const std::vector<DeepSeekV41KernelAbi>& abis);
 
 DeepSeekV41KernelAdmission
 nativeAdmitProviderKernelAbi(const std::vector<DeepSeekV41KernelAbi>& abis,

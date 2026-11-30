@@ -43,6 +43,13 @@ nativeRequiredCustomOpDomains(const std::vector<DeepSeekV41KernelAbi>& abis)
   return std::vector<std::string>(domains.begin(), domains.end());
 }
 
+void
+nativeAttachKernelAbiCustomOps(NativeModelRunnerSpec& spec,
+                               const std::vector<DeepSeekV41KernelAbi>& abis)
+{
+  spec.requiredCustomOpDomains = nativeRequiredCustomOpDomains(abis);
+}
+
 DeepSeekV41KernelAdmission
 nativeAdmitProviderKernelAbi(const std::vector<DeepSeekV41KernelAbi>& abis,
                              const std::map<std::string, DeepSeekV41KernelKind>& opTypeToKind,
