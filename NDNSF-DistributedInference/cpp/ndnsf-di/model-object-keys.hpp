@@ -118,6 +118,19 @@ struct NativeModelObjectPartSelection
   std::map<std::string, std::string> rootWireDigestByPartId;
 };
 
+/** Role-scoped selection: resolve the manifest's part covers for the assigned
+ *  roles and return only the objects of those parts.
+ *
+ * This is the assignment boundary: the caller names the sealed roles it was
+ * granted, the manifest decides which weight parts cover them, and the object
+ * key index decides which objects belong to each part. A role without a
+ * declared part, a duplicate role or an empty role list fails closed.
+ */
+NativeModelObjectPartSelection
+nativeSelectModelObjectPartsForRoles(const NativeModelObjectKeyIndexV2& index,
+                                     const NativeStoredModelManifest& manifest,
+                                     const std::vector<std::string>& roles);
+
 NativeModelObjectPartSelection
 nativeSelectModelObjectPartsForAssignment(const NativeModelObjectKeyIndexV2& index,
                                           const NativeStoredModelManifest& manifest,

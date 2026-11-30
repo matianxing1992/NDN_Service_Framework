@@ -810,6 +810,26 @@ nativeFetchAndOpenStoredModelObjectCurrent(
 
 
 NativeModelObjectPartSelection
+nativeSelectModelObjectPartsForRoles(const NativeModelObjectKeyIndexV2& index,
+                                     const NativeStoredModelManifest& manifest,
+                                     const std::vector<std::string>& roles)
+{
+  if (roles.empty())
+    throw std::invalid_argument("MODEL_OBJECT_PART_SELECTION_NO_ROLE");
+  std::set<std::string> selected;
+  std::set<std::string> seenRoles;
+  for (const auto& role : roles) {
+    if (role.empty() || !seenRoles.insert(role).second)
+      throw std::invalid_argument("MODEL_OBJECT_PART_SELECTION_ROLE_INVALID: " + role);
+    const auto parts = nativeStoredModelPartsForRole(manifest, role);
+    if (parts.empty())
+      throw std::invalid_argument("MODEL_OBJECT_PART_SELECTION_ROLE_HAS_NO_PART: " + role);
+    selected.insert(parts.begin(), parts.end());
+  }
+  return nativeSelectModelObjectPartsForAssignment(index, manifest, selected);
+}
+
+NativeModelObjectPartSelection
 nativeSelectModelObjectPartsForAssignment(const NativeModelObjectKeyIndexV2& index,
                                           const NativeStoredModelManifest& manifest,
                                           const std::set<std::string>& selectedPartIds)

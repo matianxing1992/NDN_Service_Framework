@@ -885,4 +885,38 @@ BOOST_AUTO_TEST_CASE(MetadataReopenRejectsANonMetaPublication)
                     StoredModelManifestError);
 }
 
+
+BOOST_AUTO_TEST_CASE(RoleScopedSelectionResolvesTheManifestCovers)
+{
+  auto manifest = makeManifest();
+  manifest.parts[0].rootWireDigest = digest('a');
+  manifest.parts[1].rootWireDigest = digest('b');
+  const auto index = makeKeyIndexV2();
+
+  const auto stage0 = nativeSelectModelObjectPartsForRoles(
+    index, manifest, {"/deepseek/spec273/pipeline/stage/0"});
+  BOOST_CHECK_EQUAL(stage0.objectNames.size(), 1u);
+  BOOST_CHECK(stage0.objectNames.count("/ndnsf/spec273/model/part-1/object-a") == 1);
+  BOOST_CHECK_EQUAL(stage0.rootWireDigestByPartId.size(), 1u);
+  BOOST_CHECK_EQUAL(stage0.rootWireDigestByPartId.begin()->first, "1");
+
+  const auto both = nativeSelectModelObjectPartsForRoles(
+    index, manifest, {"/deepseek/spec273/pipeline/stage/0",
+                      "/deepseek/spec273/pipeline/stage/1"});
+  BOOST_CHECK_EQUAL(both.objectNames.size(), 2u);
+
+  BOOST_CHECK_THROW(nativeSelectModelObjectPartsForRoles(index, manifest, {}),
+                    std::invalid_argument);
+  BOOST_CHECK_EXCEPTION(
+    nativeSelectModelObjectPartsForRoles(index, manifest, {"/deepseek/unknown"}),
+    std::invalid_argument,
+    [](const std::exception& error) {
+      return std::string(error.what()).find("ROLE_HAS_NO_PART") != std::string::npos;
+    });
+  BOOST_CHECK_THROW(nativeSelectModelObjectPartsForRoles(
+                      index, manifest, {"/deepseek/spec273/pipeline/stage/0",
+                                        "/deepseek/spec273/pipeline/stage/0"}),
+                    std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
