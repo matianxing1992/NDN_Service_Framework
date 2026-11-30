@@ -318,6 +318,187 @@
         }
       ]
     },
+    "spec273": {
+      "description": "Spec 273 DeepSeek-V4.1 full-model component checks: pure unit cases for C11/C12/C13/C14/C15 planning, validation and reference math; asset-free, no network, no cluster.",
+      "targets": [
+        {
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "Spec273MultiPublication/*"
+            ]
+          },
+          "target": "spec273-multi-publication"
+        },
+        {
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "Spec273ParallelFacts/*"
+            ]
+          },
+          "target": "spec273-parallel-facts"
+        },
+        {
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "Spec273ResourceBudget/*"
+            ]
+          },
+          "target": "spec273-resource-budget"
+        },
+        {
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "Spec273DeepSeekParallelCatalog/*"
+            ]
+          },
+          "target": "spec273-deepseek-parallel-catalog"
+        },
+        {
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "Spec273PublicationTransport/*"
+            ]
+          },
+          "target": "spec273-publication-transport"
+        },
+        {
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "Spec273DeepSeekTpSlices/*"
+            ]
+          },
+          "target": "spec273-deepseek-tp-slices"
+        },
+        {
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "Spec273HostModule/*"
+            ]
+          },
+          "target": "spec273-host-module"
+        },
+        {
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "Spec273DeepSeekCarriedState/*"
+            ]
+          },
+          "target": "spec273-deepseek-carried-state"
+        },
+        {
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "Spec273KernelAbi/*"
+            ]
+          },
+          "target": "spec273-kernel-abi"
+        },
+        {
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "Spec273DeepSeekEngram/*"
+            ]
+          },
+          "target": "spec273-deepseek-engram"
+        },
+        {
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "Spec273QuantReference/*"
+            ]
+          },
+          "target": "spec273-quant-reference"
+        },
+        {
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "Spec273MoeReference/*"
+            ]
+          },
+          "target": "spec273-moe-reference"
+        },
+        {
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "Spec273OracleCompare/*"
+            ]
+          },
+          "target": "spec273-oracle-compare"
+        },
+        {
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "Spec273NodeCapacity/*"
+            ]
+          },
+          "target": "spec273-node-capacity"
+        },
+        {
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "Spec273PartitionPlan/*"
+            ]
+          },
+          "target": "spec273-partition-plan"
+        },
+        {
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "Spec273DeepSeekMoePlan/*"
+            ]
+          },
+          "target": "spec273-deepseek-moe-plan"
+        }
+      ]
+    },
     "unit": {
       "description": "Asset-free native unit cases: no model, no network, no cluster.",
       "targets": [
