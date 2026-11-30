@@ -539,6 +539,50 @@ nativeResolveModelIndexSelectionForRoles(const NativeStoredModelMultiObjectIndex
                                           nativeSelectedPartIdsForRoles(manifest, roles));
 }
 
+NativeModelObjectKeyIndexV2
+nativeBuildModelObjectKeyIndexV2(const NativeStoredModelMultiObjectIndex& index,
+                                 const NativeStoredModelManifest& manifest)
+{
+  nativeValidateStoredModelManifest(manifest);
+  NativeModelObjectKeyIndexV2 result;
+  result.v1.storedPublication = static_cast<const NativeStoredModelReference&>(
+    index.model());
+  std::map<std::string, std::string> rootDigestByPart;
+  for (const auto& part : manifest.parts)
+    rootDigestByPart.emplace(part.partId, part.rootWireDigest);
+  for (const auto& entry : index.entries()) {
+    const auto& object = entry.catalog.objects().at(entry.objectId);
+    // The lease compares default-format names, so index with the same format.
+    const auto name = object.object.name.toUri();
+    const auto digest = rootDigestByPart.find(entry.partId);
+    if (digest == rootDigestByPart.end())
+      fail("DI_STORED_MODEL_KEY_INDEX", "an object's part is not in the manifest");
+    result.v1.storedObjectsByName.emplace(name, object);
+    result.partByObjectName.emplace(name,
+      NativeModelObjectPartBinding{entry.partId, digest->second});
+  }
+  for (const auto& part : manifest.parts)
+    result.rootWireDigestByPartId.emplace(part.partId, part.rootWireDigest);
+  nativeValidateModelObjectKeyIndexV2(result);
+  return result;
+}
+
+void
+nativeAddIndexSelectionToLease(const NativeStoredModelMultiObjectIndex& index,
+                               const std::vector<NativeStoredModelIndexSelection>& selection,
+                               NativeStoredModelObjectKeyLease& lease)
+{
+  for (const auto& item : selection) {
+    const auto& entry = index.lookup(item.name);
+    if (entry.partId != item.partId)
+      fail("DI_STORED_MODEL_KEY_INDEX", "the selection disagrees with the owning part");
+    const auto& object = entry.catalog.objects().at(entry.objectId);
+    const auto key = nativeStoredModelObjectKey(entry.handle.masterKey,
+                                                entry.handle.producer, item.name);
+    lease.add(object, key);
+  }
+}
+
 NativeStoredModelManifestPublication
 nativePublishStoredModelManifest(ndn::KeyChain& keyChain, const ndn::Name& producer,
                                  const ndn::Name& repository,

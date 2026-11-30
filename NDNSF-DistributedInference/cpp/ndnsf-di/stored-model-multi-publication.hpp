@@ -1,6 +1,7 @@
 #ifndef NDNSF_DI_STORED_MODEL_MULTI_PUBLICATION_HPP
 #define NDNSF_DI_STORED_MODEL_MULTI_PUBLICATION_HPP
 
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-manifest.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-repository.hpp"
 
@@ -70,6 +71,7 @@ public:
                                  const NativeStoredModelPacketIo& io) const;
   std::size_t size() const noexcept { return m_entries.size(); }
   const std::vector<Entry>& entries() const noexcept { return m_entries; }
+  const NativeStoredModelHandle& model() const noexcept { return m_model; }
 
 private:
   NativeStoredModelHandle m_model;
@@ -109,6 +111,20 @@ nativeResolveModelIndexSelectionForRoles(const NativeStoredModelMultiObjectIndex
                                          const std::vector<ndn::Name>& requested,
                                          const NativeStoredModelManifest& manifest,
                                          const std::vector<std::string>& roles);
+
+/** Build the Provider V2 object-key index from the model index and manifest.
+ *  Every object is bound to its owning part and the manifest's root digest. */
+NativeModelObjectKeyIndexV2
+nativeBuildModelObjectKeyIndexV2(const NativeStoredModelMultiObjectIndex& index,
+                                 const NativeStoredModelManifest& manifest);
+
+/** Add the resolved objects (and part-derived keys) to an already bound lease.
+ *  The lease rejects an object outside its assignment, so an unselected part
+ *  cannot be read through this path. */
+void
+nativeAddIndexSelectionToLease(const NativeStoredModelMultiObjectIndex& index,
+                               const std::vector<NativeStoredModelIndexSelection>& selection,
+                               NativeStoredModelObjectKeyLease& lease);
 
 
 /** Read-only metadata view of one multi-part stored model (T10b).

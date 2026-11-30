@@ -1505,6 +1505,31 @@ BOOST_AUTO_TEST_CASE(MultiObjectIndexReadsEveryPartByName)
                       {"role:/deepseek/spec273/pipeline/stage/1"}),
                     std::exception);
 
+  // The Provider V2 table binds every object to its part; a lease bound to one
+  // role can add only that role's objects and keys.
+  const auto keyIndex = nativeBuildModelObjectKeyIndexV2(index, manifest);
+  BOOST_CHECK_EQUAL(keyIndex.partByObjectName.size(), index.size());
+  BOOST_CHECK_EQUAL(keyIndex.rootWireDigestByPartId.size(), 2u);
+  NativeStoredModelObjectKeyLease lease(
+    static_cast<const NativeStoredModelReference&>(index.model()), ndn::Name("/forwarder"));
+  lease.bindAssignment(keyIndex, manifest, {"role:/deepseek/spec273/pipeline/stage/0"});
+  const auto stage0Selection = nativeResolveModelIndexSelectionForRoles(
+    index, namesByPart.at("1"), manifest, {"role:/deepseek/spec273/pipeline/stage/0"});
+  nativeAddIndexSelectionToLease(index, stage0Selection, lease);
+  lease.finalize();
+  for (const auto& name : namesByPart.at("1")) {
+    BOOST_CHECK(lease.contains(name));
+    BOOST_CHECK_GT(lease.segmentBytes(name), 0u);
+  }
+  for (const auto& name : namesByPart.at("2")) BOOST_CHECK(!lease.contains(name));
+  NativeStoredModelObjectKeyLease foreign(
+    static_cast<const NativeStoredModelReference&>(index.model()), ndn::Name("/forwarder"));
+  foreign.bindAssignment(keyIndex, manifest, {"role:/deepseek/spec273/pipeline/stage/0"});
+  const auto stage1Selection = nativeResolveModelIndexSelectionForRoles(
+    index, namesByPart.at("2"), manifest, {"role:/deepseek/spec273/pipeline/stage/1"});
+  BOOST_CHECK_THROW(nativeAddIndexSelectionToLease(index, stage1Selection, foreign),
+                    std::exception);
+
   // A single-publication (v1) handle is a one-part index.
   const auto single = publishWeightPart(keys, repository, "9");
   const auto legacy = NativeStoredModelMultiObjectIndex::build(single.handle, repository.io());
