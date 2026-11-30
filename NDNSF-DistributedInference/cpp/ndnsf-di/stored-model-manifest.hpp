@@ -47,6 +47,26 @@ struct NativeStoredModelPart
   std::uint64_t bundleBytes = 0;
   /** Logical tensors, layers or roles this part covers. */
   std::vector<std::string> covers;
+  // C11.1 part fields. Empty/zero values fall back to the legacy aliases above
+  // where a single producer/bundle limit/coverage digest is enough.
+  ndn::Name producer;
+  std::uint64_t bundleObjectMaxBytes = 0;
+  std::string coverageDigest;
+  /** C11 area: roleIds == covers, plus optional rank/layer/object ranges. */
+  std::vector<std::string> rankRanges;
+  std::uint64_t layerBegin = 0;
+  std::uint64_t layerEnd = 0;
+  std::vector<std::string> objectIdRanges;
+};
+
+/** C11.1 manifest coverage over the weight material (meta part excluded). */
+struct NativeStoredModelManifestCoverage
+{
+  std::uint64_t objectCount = 0;
+  std::uint64_t materialBytes = 0;
+  std::vector<std::string> roles;
+  std::vector<std::string> rankCoverage;
+  std::vector<std::string> missing;
 };
 
 /** Meta-part payload listing the weight parts of one logical stored model. */
@@ -55,6 +75,13 @@ struct NativeStoredModelManifest
   std::string modelDigest;
   std::string canonicalGraphDigest;
   std::string initializerDigest;
+  /** Producer that owns every weight-part publication (C11.1). */
+  ndn::Name producer;
+  /** Frozen source revision of the exported text AR model (C11.1). */
+  std::string sourceRevision;
+  /** Computed/validated coverage of the weight parts. */
+  NativeStoredModelManifestCoverage coverage;
+  /** Legacy field, not part of the C11.1 wire; kept empty. */
   std::string modelKey;
   /** Weight parts only; the meta part is not listed. The meta publication's root
    *  wire digest is bound by the private handle, not by this payload (it cannot

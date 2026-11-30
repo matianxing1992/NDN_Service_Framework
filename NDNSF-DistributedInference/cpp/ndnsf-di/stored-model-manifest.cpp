@@ -146,51 +146,6 @@ requireNameField(const NativeJson& parent, const std::string& key, const std::st
   return {};
 }
 
-NativeJson
-encodePart(const NativeStoredModelPart& part)
-{
-  NativeJson covers = NativeJson::array();
-  for (const auto& cover : part.covers)
-    covers.push_back(cover);
-  return NativeJson{
-    {"partId", part.partId},
-    {"root", part.root.toUri()},
-    {"manifest", part.manifest.toUri()},
-    {"rootWireDigest", part.rootWireDigest},
-    {"catalogDigest", part.catalogDigest},
-    {"materialBytes", part.materialBytes},
-    {"objectCount", part.objectCount},
-    {"bundleBytes", part.bundleBytes},
-    {"covers", std::move(covers)},
-  };
-}
-
-NativeStoredModelPart
-decodePart(const NativeJson& value)
-{
-  if (!value.is_object())
-    fail("DI_STORED_MANIFEST_PART_INVALID", "part entry is not an object");
-  requireExactKeys(value, "part", {"partId", "root", "manifest", "rootWireDigest",
-                                   "catalogDigest", "materialBytes", "objectCount",
-                                   "bundleBytes", "covers"});
-  NativeStoredModelPart part;
-  part.partId = requireString(value, "partId", "DI_STORED_MANIFEST_PART_INVALID");
-  part.root = requireNameField(value, "root", "DI_STORED_MANIFEST_PART_INVALID");
-  part.manifest = requireNameField(value, "manifest", "DI_STORED_MANIFEST_PART_INVALID");
-  part.rootWireDigest = requireString(value, "rootWireDigest", "DI_STORED_MANIFEST_PART_INVALID");
-  part.catalogDigest = requireString(value, "catalogDigest", "DI_STORED_MANIFEST_PART_INVALID");
-  part.materialBytes = requireUnsigned(value, "materialBytes", "DI_STORED_MANIFEST_PART_INVALID");
-  part.objectCount = requireUnsigned(value, "objectCount", "DI_STORED_MANIFEST_PART_INVALID");
-  part.bundleBytes = requireUnsigned(value, "bundleBytes", "DI_STORED_MANIFEST_PART_INVALID");
-  const auto& covers = requireArray(value, "covers", "DI_STORED_MANIFEST_PART_INVALID");
-  for (const auto& cover : covers) {
-    if (!cover.is_string())
-      fail("DI_STORED_MANIFEST_PART_INVALID", "cover entry is not a string");
-    part.covers.push_back(cover.get<std::string>());
-  }
-  return part;
-}
-
 bool
 coverValueMatchesRole(const std::string& value, const std::string& role)
 {
@@ -213,6 +168,102 @@ coverMatchesRole(const std::string& cover, const std::string& role)
   return coverValueMatchesRole(cover.substr(colon + 1), role);
 }
 
+std::vector<std::string>
+uniqueRoles(const NativeStoredModelManifest& manifest)
+{
+  std::vector<std::string> roles;
+  std::set<std::string> seen;
+  for (const auto& part : manifest.parts)
+    for (const auto& cover : part.covers)
+      if (seen.insert(cover).second)
+        roles.push_back(cover);
+  return roles;
+}
+
+NativeStoredModelManifestCoverage
+computedCoverage(const NativeStoredModelManifest& manifest)
+{
+  NativeStoredModelManifestCoverage coverage;
+  for (const auto& part : manifest.parts) {
+    coverage.objectCount += part.objectCount;
+    coverage.materialBytes += part.materialBytes;
+  }
+  coverage.roles = uniqueRoles(manifest);
+  return coverage;
+}
+
+ndn::Name
+partProducer(const NativeStoredModelManifest& manifest, const NativeStoredModelPart& part)
+{
+  return part.producer.empty() ? manifest.producer : part.producer;
+}
+
+NativeJson
+encodeCoverage(const NativeStoredModelManifestCoverage& coverage)
+{
+  NativeJson roles = NativeJson::array();
+  for (const auto& role : coverage.roles) roles.push_back(role);
+  NativeJson rankCoverage = NativeJson::array();
+  for (const auto& rank : coverage.rankCoverage) rankCoverage.push_back(rank);
+  NativeJson missing = NativeJson::array();
+  for (const auto& item : coverage.missing) missing.push_back(item);
+  return NativeJson{
+    {"objectCount", coverage.objectCount},
+    {"materialBytes", coverage.materialBytes},
+    {"roles", std::move(roles)},
+    {"rankCoverage", std::move(rankCoverage)},
+    {"missing", std::move(missing)},
+  };
+}
+
+NativeJson
+encodePart(const NativeStoredModelManifest& manifest, const NativeStoredModelPart& part)
+{
+  NativeJson roleIds = NativeJson::array();
+  for (const auto& cover : part.covers) roleIds.push_back(cover);
+  NativeJson rankRanges = NativeJson::array();
+  for (const auto& range : part.rankRanges) rankRanges.push_back(range);
+  NativeJson objectIdRanges = NativeJson::array();
+  for (const auto& range : part.objectIdRanges) objectIdRanges.push_back(range);
+  return NativeJson{
+    {"partId", static_cast<std::uint64_t>(std::stoul(part.partId))},
+    {"producer", partProducer(manifest, part).toUri()},
+    {"rootName", part.root.toUri()},
+    {"rootWireDigest", part.rootWireDigest},
+    {"materialBytes", part.materialBytes},
+    {"objectCount", part.objectCount},
+    {"bundleObjectMaxBytes", part.bundleObjectMaxBytes != 0 ? part.bundleObjectMaxBytes
+                                                            : part.bundleBytes},
+    {"coverageDigest", part.coverageDigest.empty() ? part.catalogDigest : part.coverageDigest},
+    {"area", NativeJson{
+      {"roleIds", std::move(roleIds)},
+      {"rankRanges", std::move(rankRanges)},
+      {"layerBegin", part.layerBegin},
+      {"layerEnd", part.layerEnd},
+      {"objectIdRanges", std::move(objectIdRanges)},
+    }},
+  };
+}
+
+NativeJson
+manifestBody(const NativeStoredModelManifest& manifest)
+{
+  NativeJson parts = NativeJson::array();
+  for (const auto& part : manifest.parts)
+    parts.push_back(encodePart(manifest, part));
+  const auto coverage = computedCoverage(manifest);
+  return NativeJson{
+    {"schema", STORED_MODEL_MANIFEST_SCHEMA},
+    {"modelDigest", manifest.modelDigest},
+    {"graphDigest", manifest.canonicalGraphDigest},
+    {"initializerDigest", manifest.initializerDigest},
+    {"sourceRevision", manifest.sourceRevision},
+    {"partCount", static_cast<std::uint64_t>(manifest.parts.size() + 1)},
+    {"coverage", encodeCoverage(coverage)},
+    {"parts", std::move(parts)},
+  };
+}
+
 } // namespace
 
 void
@@ -221,8 +272,10 @@ nativeValidateStoredModelManifest(const NativeStoredModelManifest& manifest)
   requireDigest(manifest.modelDigest, "DI_STORED_MANIFEST_MODEL_DIGEST");
   requireDigest(manifest.canonicalGraphDigest, "DI_STORED_MANIFEST_GRAPH_DIGEST");
   requireDigest(manifest.initializerDigest, "DI_STORED_MANIFEST_INITIALIZER_DIGEST");
-  if (manifest.modelKey.empty())
-    fail("DI_STORED_MANIFEST_MODEL_KEY", "modelKey is empty");
+  if (manifest.sourceRevision.empty())
+    fail("DI_STORED_MANIFEST_SOURCE_REVISION", "sourceRevision is empty");
+  if (manifest.producer.empty())
+    fail("DI_STORED_MANIFEST_PRODUCER", "producer is empty");
   if (manifest.parts.empty())
     fail("DI_STORED_MANIFEST_EMPTY", "manifest lists no weight part");
   if (manifest.parts.size() > MAX_PARTS)
@@ -243,12 +296,19 @@ nativeValidateStoredModelManifest(const NativeStoredModelManifest& manifest)
     requirePublishableName(part.manifest, "DI_STORED_MANIFEST_PART_MANIFEST:" + part.partId);
     requireDigest(part.rootWireDigest, "DI_STORED_MANIFEST_PART_WIRE:" + part.partId);
     requireDigest(part.catalogDigest, "DI_STORED_MANIFEST_PART_CATALOG:" + part.partId);
+    const auto producer = partProducer(manifest, part);
+    requirePublishableName(producer, "DI_STORED_MANIFEST_PART_PRODUCER:" + part.partId);
+    if (!producer.isPrefixOf(part.root))
+      fail("DI_STORED_MANIFEST_PART_PRODUCER:" + part.partId,
+           "producer is not a prefix of the part root");
     if (part.materialBytes == 0 || part.materialBytes > STORED_MODEL_PART_MATERIAL_LIMIT)
       fail("DI_STORED_MANIFEST_PART_BUDGET:" + part.partId, "materialBytes outside the part budget");
     if (part.objectCount == 0 || part.objectCount > STORED_MODEL_PART_OBJECT_LIMIT)
       fail("DI_STORED_MANIFEST_PART_OBJECTS:" + part.partId, "objectCount outside the part budget");
-    if (part.bundleBytes == 0 || part.bundleBytes > STORED_MODEL_PART_BUNDLE_LIMIT)
-      fail("DI_STORED_MANIFEST_PART_BUNDLE:" + part.partId, "bundleBytes outside the bundle limit");
+    const auto bundleMax = part.bundleObjectMaxBytes != 0 ? part.bundleObjectMaxBytes
+                                                          : part.bundleBytes;
+    if (bundleMax == 0 || bundleMax > STORED_MODEL_PART_BUNDLE_LIMIT)
+      fail("DI_STORED_MANIFEST_PART_BUNDLE:" + part.partId, "bundle limit outside the range");
     if (part.covers.empty())
       fail("DI_STORED_MANIFEST_PART_COVERAGE:" + part.partId, "part declares no coverage");
     for (const auto& cover : part.covers) {
@@ -259,24 +319,26 @@ nativeValidateStoredModelManifest(const NativeStoredModelManifest& manifest)
              "coverage '" + cover + "' is declared by more than one part");
     }
   }
+  // A caller-provided coverage must agree with the weight parts it describes.
+  const auto expected = computedCoverage(manifest);
+  if (manifest.coverage.objectCount != 0 &&
+      manifest.coverage.objectCount != expected.objectCount)
+    fail("DI_STORED_MANIFEST_COVERAGE", "coverage objectCount differs from the parts");
+  if (manifest.coverage.materialBytes != 0 &&
+      manifest.coverage.materialBytes != expected.materialBytes)
+    fail("DI_STORED_MANIFEST_COVERAGE", "coverage materialBytes differs from the parts");
+  if (!manifest.coverage.roles.empty() && manifest.coverage.roles != expected.roles)
+    fail("DI_STORED_MANIFEST_COVERAGE", "coverage roles differ from the parts");
 }
 
 std::string
 nativeEncodeStoredModelManifest(const NativeStoredModelManifest& manifest)
 {
   nativeValidateStoredModelManifest(manifest);
-  NativeJson parts = NativeJson::array();
-  for (const auto& part : manifest.parts)
-    parts.push_back(encodePart(part));
-  NativeJson value{
-    {"schema", STORED_MODEL_MANIFEST_SCHEMA},
-    {"modelDigest", manifest.modelDigest},
-    {"canonicalGraphDigest", manifest.canonicalGraphDigest},
-    {"initializerDigest", manifest.initializerDigest},
-    {"modelKey", manifest.modelKey},
-    {"parts", std::move(parts)},
-  };
-  return nativeCanonicalJson(value);
+  auto body = manifestBody(manifest);
+  const auto bodyBytes = nativeCanonicalJson(body);
+  body["manifestDigest"] = nativePlanningDigest(bodyBytes);
+  return nativeCanonicalJson(body);
 }
 
 NativeStoredModelManifest
@@ -293,28 +355,109 @@ nativeDecodeStoredModelManifest(const std::string& wire, std::size_t maxBytes)
   }
   if (!value.is_object())
     fail("DI_STORED_MANIFEST_JSON", "manifest is not an object");
-  requireExactKeys(value, "manifest", {"schema", "modelDigest", "canonicalGraphDigest",
-                                       "initializerDigest", "modelKey", "parts"});
+  requireExactKeys(value, "manifest", {"schema", "modelDigest", "graphDigest",
+                                       "initializerDigest", "sourceRevision", "partCount",
+                                       "coverage", "parts", "manifestDigest"});
   if (requireString(value, "schema", "DI_STORED_MANIFEST_SCHEMA") != STORED_MODEL_MANIFEST_SCHEMA)
     fail("DI_STORED_MANIFEST_SCHEMA", "unsupported manifest schema");
   NativeStoredModelManifest manifest;
   manifest.modelDigest = requireString(value, "modelDigest", "DI_STORED_MANIFEST_FIELD");
-  manifest.canonicalGraphDigest =
-    requireString(value, "canonicalGraphDigest", "DI_STORED_MANIFEST_FIELD");
+  manifest.canonicalGraphDigest = requireString(value, "graphDigest", "DI_STORED_MANIFEST_FIELD");
   manifest.initializerDigest =
     requireString(value, "initializerDigest", "DI_STORED_MANIFEST_FIELD");
-  manifest.modelKey = requireString(value, "modelKey", "DI_STORED_MANIFEST_FIELD");
+  manifest.sourceRevision = requireString(value, "sourceRevision", "DI_STORED_MANIFEST_FIELD");
   const auto& parts = requireArray(value, "parts", "DI_STORED_MANIFEST_FIELD");
-  for (const auto& part : parts)
-    manifest.parts.push_back(decodePart(part));
+  for (const auto& part : parts) {
+    if (!part.is_object())
+      fail("DI_STORED_MANIFEST_PART_INVALID", "part entry is not an object");
+    requireExactKeys(part, "part", {"partId", "producer", "rootName", "rootWireDigest",
+                                    "materialBytes", "objectCount", "bundleObjectMaxBytes",
+                                    "coverageDigest", "area"});
+    NativeStoredModelPart decoded;
+    decoded.partId = std::to_string(requireUnsigned(part, "partId",
+                                                   "DI_STORED_MANIFEST_PART_INVALID"));
+    decoded.producer = requireNameField(part, "producer", "DI_STORED_MANIFEST_PART_INVALID");
+    decoded.root = requireNameField(part, "rootName", "DI_STORED_MANIFEST_PART_INVALID");
+    decoded.manifest = decoded.root;
+    decoded.rootWireDigest = requireString(part, "rootWireDigest",
+                                           "DI_STORED_MANIFEST_PART_INVALID");
+    decoded.materialBytes = requireUnsigned(part, "materialBytes",
+                                            "DI_STORED_MANIFEST_PART_INVALID");
+    decoded.objectCount = requireUnsigned(part, "objectCount",
+                                          "DI_STORED_MANIFEST_PART_INVALID");
+    decoded.bundleObjectMaxBytes = requireUnsigned(part, "bundleObjectMaxBytes",
+                                                   "DI_STORED_MANIFEST_PART_INVALID");
+    decoded.bundleBytes = decoded.bundleObjectMaxBytes;
+    decoded.coverageDigest = requireString(part, "coverageDigest",
+                                           "DI_STORED_MANIFEST_PART_INVALID");
+    decoded.catalogDigest = decoded.coverageDigest;
+    const auto& area = requireObject(part, "area", "DI_STORED_MANIFEST_PART_INVALID");
+    requireExactKeys(area, "area", {"roleIds", "rankRanges", "layerBegin", "layerEnd",
+                                    "objectIdRanges"});
+    const auto& roleIds = requireArray(area, "roleIds", "DI_STORED_MANIFEST_PART_INVALID");
+    for (const auto& role : roleIds) {
+      if (!role.is_string())
+        fail("DI_STORED_MANIFEST_PART_INVALID", "roleIds entry is not a string");
+      decoded.covers.push_back(role.get<std::string>());
+    }
+    const auto& rankRanges = requireArray(area, "rankRanges",
+                                          "DI_STORED_MANIFEST_PART_INVALID");
+    for (const auto& range : rankRanges) {
+      if (!range.is_string())
+        fail("DI_STORED_MANIFEST_PART_INVALID", "rankRanges entry is not a string");
+      decoded.rankRanges.push_back(range.get<std::string>());
+    }
+    decoded.layerBegin = requireUnsigned(area, "layerBegin", "DI_STORED_MANIFEST_PART_INVALID");
+    decoded.layerEnd = requireUnsigned(area, "layerEnd", "DI_STORED_MANIFEST_PART_INVALID");
+    const auto& objectIdRanges = requireArray(area, "objectIdRanges",
+                                              "DI_STORED_MANIFEST_PART_INVALID");
+    for (const auto& range : objectIdRanges) {
+      if (!range.is_string())
+        fail("DI_STORED_MANIFEST_PART_INVALID", "objectIdRanges entry is not a string");
+      decoded.objectIdRanges.push_back(range.get<std::string>());
+    }
+    manifest.parts.push_back(std::move(decoded));
+  }
+  if (manifest.parts.empty())
+    fail("DI_STORED_MANIFEST_EMPTY", "manifest lists no weight part");
+  manifest.producer = manifest.parts.front().producer;
+  const auto partCount = requireUnsigned(value, "partCount", "DI_STORED_MANIFEST_FIELD");
+  if (partCount != manifest.parts.size() + 1)
+    fail("DI_STORED_MANIFEST_PART_COUNT", "partCount differs from the listed weight parts");
+  const auto& coverage = requireObject(value, "coverage", "DI_STORED_MANIFEST_FIELD");
+  requireExactKeys(coverage, "coverage", {"objectCount", "materialBytes", "roles",
+                                          "rankCoverage", "missing"});
+  manifest.coverage.objectCount = requireUnsigned(coverage, "objectCount",
+                                                  "DI_STORED_MANIFEST_COVERAGE");
+  manifest.coverage.materialBytes = requireUnsigned(coverage, "materialBytes",
+                                                    "DI_STORED_MANIFEST_COVERAGE");
+  const auto readStrings = [] (const NativeJson& parent, const char* key) {
+    std::vector<std::string> result;
+    const auto& array = requireArray(parent, key, "DI_STORED_MANIFEST_COVERAGE");
+    for (const auto& item : array) {
+      if (!item.is_string())
+        fail("DI_STORED_MANIFEST_COVERAGE", "coverage entry is not a string");
+      result.push_back(item.get<std::string>());
+    }
+    return result;
+  };
+  manifest.coverage.roles = readStrings(coverage, "roles");
+  manifest.coverage.rankCoverage = readStrings(coverage, "rankCoverage");
+  manifest.coverage.missing = readStrings(coverage, "missing");
   nativeValidateStoredModelManifest(manifest);
+  // The self digest covers every field except itself; a mismatch means the
+  // metadata was changed in transit or produced by another encoder.
+  const auto expected = nativeStoredModelManifestDigest(manifest);
+  if (requireString(value, "manifestDigest", "DI_STORED_MANIFEST_SELF_DIGEST") != expected)
+    fail("DI_STORED_MANIFEST_SELF_DIGEST", "manifestDigest differs from the manifest body");
   return manifest;
 }
 
 std::string
 nativeStoredModelManifestDigest(const NativeStoredModelManifest& manifest)
 {
-  return nativePlanningDigest(nativeEncodeStoredModelManifest(manifest));
+  nativeValidateStoredModelManifest(manifest);
+  return nativePlanningDigest(nativeCanonicalJson(manifestBody(manifest)));
 }
 
 std::vector<std::string>

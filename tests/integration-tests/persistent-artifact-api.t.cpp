@@ -3931,7 +3931,8 @@ runOwnerClientOriginalPacketRoundTrip(const TempRoot& temporary,
     manifest.modelDigest = di::nativePlanningDigest("spec273/multipart/model");
     manifest.canonicalGraphDigest = di::nativePlanningDigest("spec273/multipart/graph");
     manifest.initializerDigest = di::nativePlanningDigest("spec273/multipart/initializers");
-    manifest.modelKey = "/deepseek/spec273/multipart";
+    manifest.producer = sourceIdentity;
+    manifest.sourceRevision = "spec273-multipart";
     const std::vector<std::vector<di::NativeStoredModelInput>> partInputs = {
       {{"catalog", {1, 2, 3}}, {"manifest", {4, 5, 6}}},
       {{"catalog", {7, 8, 9}}, {"manifest", {10, 11, 12}}},

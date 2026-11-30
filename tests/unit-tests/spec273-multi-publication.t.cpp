@@ -56,7 +56,8 @@ makeManifest()
   manifest.modelDigest = digest('1');
   manifest.canonicalGraphDigest = digest('2');
   manifest.initializerDigest = digest('3');
-  manifest.modelKey = "/deepseek/spec273/full";
+  manifest.producer = ndn::Name("/ndnsf");
+  manifest.sourceRevision = "spec273-fixture";
   manifest.parts.push_back(makePart(1, "role:/deepseek/spec273/pipeline/stage/0"));
   manifest.parts.push_back(makePart(2, "role:/deepseek/spec273/pipeline/stage/1"));
   return manifest;
@@ -391,8 +392,8 @@ BOOST_AUTO_TEST_CASE(DigestsAndModelKeyMustBePresent)
   expectFailure(badDigest, "DI_STORED_MANIFEST_MODEL_DIGEST");
 
   auto emptyKey = makeManifest();
-  emptyKey.modelKey.clear();
-  expectFailure(emptyKey, "DI_STORED_MANIFEST_MODEL_KEY");
+  emptyKey.sourceRevision.clear();
+  expectFailure(emptyKey, "DI_STORED_MANIFEST_SOURCE_REVISION");
 
   auto emptyParts = makeManifest();
   emptyParts.parts.clear();
@@ -410,7 +411,7 @@ BOOST_AUTO_TEST_CASE(DecodeRejectsUnknownFieldsAndOversizedInput)
                         });
 
   auto tampered = wire;
-  const std::string needle = "\"modelKey\":";
+  const std::string needle = "\"sourceRevision\":";
   const auto position = tampered.find(needle);
   BOOST_REQUIRE(position != std::string::npos);
   tampered.insert(position, "\"unknown\":1,");
@@ -503,7 +504,7 @@ BOOST_AUTO_TEST_CASE(LoadingRejectsAPublicationWithoutTheMetaShape)
   // A normal single-object publication is not a meta part: it has no catalog
   // object, so the manifest loader must reject it instead of guessing.
   std::uint64_t counter = 0;
-  const std::vector<std::string> ids = {"meta-catalog", "plain-manifest", "manifest"};
+  const std::vector<std::string> ids = {"meta-catalog", "plain-manifest", "publication-manifest"};
   const auto publication = nativePublishStoredModel(
     keys, ndn::Name("/ndnsf/spec273/publisher"), ndn::Name("/ndnsf/spec273/repo"),
     ndn::Name("/ndnsf/spec273/publisher/model/plain"), digest('5'), "meta-catalog",
@@ -941,7 +942,7 @@ BOOST_AUTO_TEST_CASE(MetadataReopenRejectsANonMetaPublication)
   const auto io = repository.io();
   ndn::KeyChain keys("pib-memory:", "tpm-memory:");
   std::uint64_t counter = 0;
-  const std::vector<std::string> ids = {"meta-catalog", "plain-manifest", "manifest"};
+  const std::vector<std::string> ids = {"meta-catalog", "plain-manifest", "publication-manifest"};
   const auto publication = nativePublishStoredModel(
     keys, ndn::Name("/ndnsf/spec273/publisher"), ndn::Name("/ndnsf/spec273/repo"),
     ndn::Name("/ndnsf/spec273/publisher/model/part-1"), digest('5'), "meta-catalog",
@@ -1072,19 +1073,21 @@ BOOST_AUTO_TEST_CASE(MetadataReopenReconcilesTheAuthenticatedModelDigest)
   const auto manifestWire = nativeEncodeStoredModelManifest(manifest);
   const std::vector<std::uint8_t> manifestPayload(manifestWire.begin(), manifestWire.end());
   std::uint64_t counter = 0;
-  const std::vector<std::string> ids = {"meta-catalog", "manifest"};
+  const std::string metaCatalog =
+    nativeCanonicalJson(NativeJson{{"schema", "ndnsf-di-meta-catalog-v1"}});
+  const std::vector<std::string> ids = {"meta-catalog", "publication-manifest"};
   const auto conflicting = nativePublishStoredModel(
     keys, ndn::Name("/ndnsf/spec273/publisher"), ndn::Name("/ndnsf/spec273/repo"),
     ndn::Name("/ndnsf/spec273/publisher/model/meta-conflict"), digest('9'), "meta-catalog",
-    "manifest", [&] () -> std::optional<NativeStoredModelInput> {
+    "publication-manifest", [&] () -> std::optional<NativeStoredModelInput> {
       if (counter >= ids.size())
         return std::nullopt;
       NativeStoredModelInput input;
       input.id = ids.at(counter++);
-      if (input.id == "manifest")
+      if (input.id == "publication-manifest")
         input.plaintext = manifestPayload;
       else
-        input.plaintext = {'{', '}'};
+        input.plaintext.assign(metaCatalog.begin(), metaCatalog.end());
       return input;
     }, io);
   BOOST_CHECK_EXCEPTION(

@@ -121,7 +121,8 @@ BOOST_AUTO_TEST_CASE(ObjectPlanMustMatchTheSealedManifestParts)
   manifest.modelDigest = "sha256:" + std::string(64, '1');
   manifest.canonicalGraphDigest = "sha256:" + std::string(64, '2');
   manifest.initializerDigest = "sha256:" + std::string(64, '3');
-  manifest.modelKey = "/deepseek/spec273/full";
+  manifest.producer = ndn::Name("/ndnsf");
+  manifest.sourceRevision = "spec273-fixture";
   for (std::size_t index = 0; index < 2; ++index) {
     NativeStoredModelPart part;
     part.partId = std::to_string(index + 1);

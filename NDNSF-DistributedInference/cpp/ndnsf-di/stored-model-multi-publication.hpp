@@ -12,7 +12,7 @@
 namespace ndnsf::di {
 
 /** Object identifier of the manifest inside the meta part. */
-inline constexpr char STORED_MODEL_MANIFEST_OBJECT_ID[] = "manifest";
+inline constexpr char STORED_MODEL_MANIFEST_OBJECT_ID[] = "publication-manifest";
 /** Catalog identifier used by the meta part publication. The publication's
  *  manifest object id is the same object that carries the manifest payload. */
 inline constexpr char STORED_MODEL_MANIFEST_CATALOG_ID[] = "meta-catalog";
