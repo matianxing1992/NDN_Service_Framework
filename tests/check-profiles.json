@@ -740,6 +740,7 @@
     "tests/unit-tests/spec273-multi-publication.t.cpp": "di",
     "tests/unit-tests/spec273-parallel-facts.t.cpp": "di",
     "tests/unit-tests/spec273-publication-transport.t.cpp": "di",
+    "tests/unit-tests/spec273-quant-reference.t.cpp": "di",
     "tests/unit-tests/spec273-resource-budget.t.cpp": "di",
     "tests/unit-tests/stage-transfer.t.cpp": "di",
     "tests/unit-tests/stored-model-capability.t.cpp": "di",

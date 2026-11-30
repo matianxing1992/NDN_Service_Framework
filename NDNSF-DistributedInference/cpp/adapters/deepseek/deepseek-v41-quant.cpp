@@ -1,0 +1,124 @@
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-quant.hpp"
+
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+
+namespace ndnsf::di::deepseek {
+namespace {
+
+void
+require(bool condition, const std::string& message)
+{
+  if (!condition)
+    throw std::invalid_argument("deepseek v41 quant reference: " + message);
+}
+
+// Standard E4M3 FN decode table: exponent 0 is subnormal, the all-ones
+// exponent/mantissa pattern is NaN (E4M3 FN has no infinity).
+float
+decodeE4M3Table(std::uint8_t value)
+{
+  const bool negative = (value & 0x80) != 0;
+  const std::uint8_t exponent = (value >> 3) & 0x0F;
+  const std::uint8_t mantissa = value & 0x07;
+  if (exponent == 0)
+    return (negative ? -1.0f : 1.0f) * std::ldexp(static_cast<float>(mantissa), -9);
+  if (exponent == 0x0F && mantissa == 0x07)
+    return std::nanf("");
+  return (negative ? -1.0f : 1.0f) *
+    std::ldexp(1.0f + static_cast<float>(mantissa) / 8.0f,
+               static_cast<int>(exponent) - 7);
+}
+
+// Standard E2M1 decode: subnormal 0.5 step, then 1/1.5/2/3/4/6.
+float
+decodeE2M1Table(std::uint8_t nibble)
+{
+  static const float magnitudes[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+  const bool negative = (nibble & 0x08) != 0;
+  const float magnitude = magnitudes[nibble & 0x07];
+  return negative ? -magnitude : magnitude;
+}
+
+} // namespace
+
+float
+decodeFP8E4M3(std::uint8_t value)
+{
+  return decodeE4M3Table(value);
+}
+
+float
+decodeFP4E2M1(std::uint8_t nibble)
+{
+  require((nibble & 0xF0) == 0, "FP4 nibble has bits outside the low nibble");
+  return decodeE2M1Table(nibble);
+}
+
+float
+decodeUE8M0(std::uint8_t value)
+{
+  require(value != 0, "UE8M0 value zero is reserved");
+  return std::ldexp(1.0f, static_cast<int>(value) - 127);
+}
+
+std::vector<float>
+decodeFP4Tile(const DeepSeekV41FP4Packed& packed, std::uint64_t rowBegin,
+              std::uint64_t rowEnd, std::uint64_t columnBegin,
+              std::uint64_t columnEnd)
+{
+  require(packed.rows > 0 && packed.columns > 0, "packed tile has an empty shape");
+  require(packed.columns % 2 == 0, "packed FP4 columns must be even");
+  require(rowBegin < rowEnd && rowEnd <= packed.rows, "row range is invalid");
+  require(columnBegin < columnEnd && columnEnd <= packed.columns,
+          "column range is invalid");
+  require(packed.bytes.size() == packed.rows * packed.columns / 2,
+          "packed byte size differs from the shape");
+  const auto rowBytes = packed.columns / 2;
+  std::vector<float> result;
+  result.reserve((rowEnd - rowBegin) * (columnEnd - columnBegin));
+  for (std::uint64_t row = rowBegin; row < rowEnd; ++row) {
+    const auto* source = packed.bytes.data() + row * rowBytes;
+    for (std::uint64_t column = columnBegin; column < columnEnd; ++column) {
+      const auto byte = source[column / 2];
+      const auto nibble = (column % 2 == 0) ? byte & 0x0F : (byte >> 4) & 0x0F;
+      result.push_back(decodeE2M1Table(nibble));
+    }
+  }
+  return result;
+}
+
+std::vector<float>
+referenceQuantizedGemm(const DeepSeekV41QuantizedGemm& gemm)
+{
+  constexpr std::uint64_t kBlock = 32;
+  require(gemm.m > 0 && gemm.n > 0 && gemm.k > 0, "GEMM shape is empty");
+  require(gemm.k % kBlock == 0, "GEMM K must be a multiple of the 32-element block");
+  const auto blocks = gemm.k / kBlock;
+  require(gemm.a.size() == gemm.m * gemm.k, "A byte size differs from [M,K]");
+  require(gemm.b.size() == gemm.k * gemm.n, "B byte size differs from [K,N]");
+  require(gemm.aScales.size() == gemm.m * blocks, "A scale count differs from [M,K/32]");
+  require(gemm.bScales.size() == blocks * gemm.n, "B scale count differs from [K/32,N]");
+  std::vector<float> out(gemm.m * gemm.n, 0.0f);
+  for (std::uint64_t m = 0; m < gemm.m; ++m) {
+    for (std::uint64_t n = 0; n < gemm.n; ++n) {
+      float sum = 0.0f;
+      for (std::uint64_t block = 0; block < blocks; ++block) {
+        const auto aScale = decodeUE8M0(gemm.aScales[m * blocks + block]);
+        const auto bScale = decodeUE8M0(gemm.bScales[block * gemm.n + n]);
+        float blockSum = 0.0f;
+        for (std::uint64_t offset = 0; offset < kBlock; ++offset) {
+          const auto k = block * kBlock + offset;
+          blockSum += decodeE4M3Table(gemm.a[m * gemm.k + k]) *
+                      decodeE4M3Table(gemm.b[k * gemm.n + n]);
+        }
+        sum += blockSum * aScale * bScale;
+      }
+      out[m * gemm.n + n] = sum;
+    }
+  }
+  return out;
+}
+
+} // namespace ndnsf::di::deepseek
