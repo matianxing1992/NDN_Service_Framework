@@ -48,6 +48,32 @@ parallel(std::uint64_t hiddenBlock = 32, std::uint64_t expertMultiple = 1,
   return facts;
 }
 
+
+DeepSeekV41TensorSpec
+tensor(const std::string& name, std::uint64_t elementBytes,
+       std::vector<std::uint64_t> dims, const std::string& axis = "",
+       std::uint32_t shardDimension = 0)
+{
+  DeepSeekV41TensorSpec spec;
+  spec.name = name;
+  spec.elementBytes = elementBytes;
+  spec.dims = std::move(dims);
+  spec.shardAxis = axis;
+  spec.shardDimension = shardDimension;
+  return spec;
+}
+
+const DeepSeekV41RankTensorSlice&
+findTensorSlice(const std::vector<DeepSeekV41RankTensorSlice>& slices, const std::string& name)
+{
+  for (const auto& slice : slices) {
+    if (slice.name == name)
+      return slice;
+  }
+  BOOST_FAIL("missing tensor slice for " + name);
+  throw std::logic_error("unreachable");
+}
+
 const DeepSeekV41AxisSlice&
 findSlice(const std::vector<DeepSeekV41AxisSlice>& slices, const std::string& name)
 {
@@ -154,6 +180,68 @@ BOOST_AUTO_TEST_CASE(SlicesCoverTheWholeExtentExactlyOnce)
   BOOST_CHECK_EQUAL(covered("query_heads"), 64u);
   BOOST_CHECK_EQUAL(covered("hidden"), 1024u);
   BOOST_CHECK_EQUAL(covered("lora"), 0u);  // replicated, not counted as coverage
+}
+
+
+BOOST_AUTO_TEST_CASE(PerRankWeightsConserveBytes)
+{
+  // hidden [64,1024] FP16 sharded along hidden; LoRA [128,64] FP16 replicated.
+  const std::vector<DeepSeekV41TensorSpec> tensors = {
+    tensor("attn.hidden", 2, {64, 1024}, "hidden", 1),
+    tensor("lora.replicated", 2, {128, 64}),
+  };
+  for (const auto degree : {2u, 4u, 8u}) {
+    const auto plans = nativeDeepSeekRankWeightPlan(parallel(), degree, tensors);
+    BOOST_REQUIRE_EQUAL(plans.size(), degree);
+    const auto shardWidth = 1024u / degree;
+    for (std::uint64_t rank = 0; rank < degree; ++rank) {
+      BOOST_CHECK_EQUAL(plans.at(rank).slices.size(), 2u);
+      const auto& hidden = findTensorSlice(plans.at(rank).slices, "attn.hidden");
+      BOOST_CHECK_EQUAL(hidden.begin, shardWidth * rank);
+      BOOST_CHECK_EQUAL(hidden.end, shardWidth * (rank + 1));
+      BOOST_CHECK_EQUAL(hidden.bytes, 64u * shardWidth * 2u);
+      const auto& lora = findTensorSlice(plans.at(rank).slices, "lora.replicated");
+      BOOST_CHECK(lora.replicated);
+      BOOST_CHECK_EQUAL(lora.bytes, 128u * 64u * 2u);
+      BOOST_CHECK_EQUAL(plans.at(rank).bytes, hidden.bytes + lora.bytes);
+    }
+    const auto summary = nativeDeepSeekWeightByteSummary(parallel(), degree, tensors);
+    BOOST_CHECK(summary.shardBytesConserved);
+    BOOST_CHECK_EQUAL(summary.shardedFullBytes, 64u * 1024u * 2u);
+    BOOST_CHECK_EQUAL(summary.replicatedFullBytes, 128u * 64u * 2u);
+    std::uint64_t sum = 0;
+    for (const auto bytes : summary.rankBytes)
+      sum += bytes;
+    BOOST_CHECK_EQUAL(sum, summary.shardedFullBytes +
+                             degree * summary.replicatedFullBytes);
+    BOOST_CHECK_EQUAL(summary.worstRankBytes,
+                      (64u * (1024u / degree) * 2u) + (128u * 64u * 2u));
+  }
+}
+
+BOOST_AUTO_TEST_CASE(PerRankWeightsRejectMalformedTensors)
+{
+  const auto check = [](const std::vector<DeepSeekV41TensorSpec>& tensors,
+                        const std::string& message) {
+    BOOST_CHECK_EXCEPTION(nativeDeepSeekRankWeightPlan(parallel(), 4, tensors),
+                          std::invalid_argument,
+                          [&message](const std::exception& error) {
+                            return std::string(error.what()).find(message) !=
+                                   std::string::npos;
+                          });
+  };
+  // Shard dimension differs from the declared axis extent.
+  check({tensor("bad.extent", 2, {64, 512}, "hidden", 1)}, "extent");
+  // Undeclared axis.
+  check({tensor("bad.axis", 2, {64, 1024}, "ffn", 1)}, "undeclared");
+  // Zero element size.
+  check({tensor("bad.dtype", 0, {64, 1024}, "hidden", 1)}, "element size");
+  // Shard dimension outside the shape.
+  check({tensor("bad.dim", 2, {64, 1024}, "hidden", 2)}, "shard dimension");
+  // The hidden block of 512 leaves a 256-wide slice at degree 4.
+  DeepSeekV41ParallelFacts coarse = parallel(512);
+  BOOST_CHECK_THROW(nativeDeepSeekRankWeightPlan(coarse, 4,
+    {tensor("misaligned", 2, {64, 1024}, "hidden", 1)}), std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

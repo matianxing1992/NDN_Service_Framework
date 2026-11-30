@@ -44,6 +44,75 @@ struct DeepSeekV41AxisSlice
 std::vector<std::vector<DeepSeekV41AxisSlice>>
 nativeDeepSeekRankSlices(const DeepSeekV41ParallelFacts& parallel, std::uint64_t degree);
 
+
+/** One frozen initializer/tensor as it appears in the sealed source graph. */
+struct DeepSeekV41TensorSpec
+{
+  std::string name;
+  /** Bytes per element (1 for FP8, 0.5-quarter packing is expressed by the caller
+   *  through the packed dimension; the helper only does integer bytes). */
+  std::uint64_t elementBytes = 0;
+  std::vector<std::uint64_t> dims;
+  /** Shardable axis name from the parallel facts; empty means replicated. */
+  std::string shardAxis;
+  /** Dimension index the shardable axis maps to. */
+  std::uint32_t shardDimension = 0;
+};
+
+/** The bytes one rank owns (or replicates) for one tensor. */
+struct DeepSeekV41RankTensorSlice
+{
+  std::string name;
+  bool replicated = false;
+  /** Half-open element range along the shard dimension; full extent when replicated. */
+  std::uint64_t begin = 0;
+  std::uint64_t end = 0;
+  std::uint64_t extent = 0;
+  /** Bytes this rank stores for the tensor. */
+  std::uint64_t bytes = 0;
+};
+
+/** Per-rank weight placement of one multi-rank layout. */
+struct DeepSeekV41RankWeightPlan
+{
+  std::uint64_t rank = 0;
+  std::vector<DeepSeekV41RankTensorSlice> slices;
+  std::uint64_t bytes = 0;
+};
+
+/** Aggregate byte accounting of one per-rank weight plan. */
+struct DeepSeekV41WeightByteSummary
+{
+  /** Bytes stored by each rank, index = rank. */
+  std::vector<std::uint64_t> rankBytes;
+  /** Larger value stored by any rank (the admission-relevant worst case). */
+  std::uint64_t worstRankBytes = 0;
+  /** Sum of sharded tensors' full bytes (independent of degree). */
+  std::uint64_t shardedFullBytes = 0;
+  /** Sum of replicated tensors' full bytes (stored once per rank). */
+  std::uint64_t replicatedFullBytes = 0;
+  /** True when every sharded tensor's slices sum exactly to its full bytes. */
+  bool shardBytesConserved = false;
+};
+
+/** Build the per-rank placement of the declared tensors and its byte summary.
+ *
+ * A sharded tensor must name a declared axis, map that axis to a real dimension
+ * whose extent equals the axis extent, and have every rank slice aligned to the
+ * axis block multiple. A replicated tensor keeps its full bytes on every rank.
+ * Byte conservation (sum of rank slices == full tensor bytes) and the
+ * worst-rank total are checked here, so a per-rank artifact plan cannot silently
+ * drop or double count weight bytes.
+ */
+std::vector<DeepSeekV41RankWeightPlan>
+nativeDeepSeekRankWeightPlan(const DeepSeekV41ParallelFacts& parallel, std::uint64_t degree,
+                             const std::vector<DeepSeekV41TensorSpec>& tensors);
+
+/** Byte summary of the plan above; throws when a tensor is malformed or loses bytes. */
+DeepSeekV41WeightByteSummary
+nativeDeepSeekWeightByteSummary(const DeepSeekV41ParallelFacts& parallel, std::uint64_t degree,
+                                const std::vector<DeepSeekV41TensorSpec>& tensors);
+
 } // namespace ndnsf::di::deepseek
 
 #endif // NDNSF_DI_ADAPTERS_DEEPSEEK_DEEPSEEK_V41_TP_HPP
