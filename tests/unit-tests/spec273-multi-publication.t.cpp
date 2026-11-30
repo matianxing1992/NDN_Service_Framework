@@ -919,4 +919,64 @@ BOOST_AUTO_TEST_CASE(RoleScopedSelectionResolvesTheManifestCovers)
                     std::invalid_argument);
 }
 
+
+BOOST_AUTO_TEST_CASE(SelectedPartReadsOnlyItsDurableObjects)
+{
+  ScratchRoot scratch;
+  const auto journalPath = scratch.path() / "journal.json";
+  const auto storeRoot = scratch.path() / "repo";
+  const auto manifest = makeManifest();
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  DiskRepository first(storeRoot);
+  std::vector<NativeStoredModelPublication> publications;
+  const auto publisher = [&] (const NativeStoredModelPart& part) {
+    auto publication = publishWeightPart(keys, first, part.partId);
+    publications.push_back(publication);
+    return publication;
+  };
+  const auto result = nativePublishStoredModelMultiPart(
+    keys, ndn::Name("/ndnsf/spec273/publisher"), ndn::Name("/ndnsf/spec273/repo"),
+    ndn::Name("/ndnsf/spec273/publisher/model/meta"), manifest, journalPath, publisher,
+    first.io());
+  BOOST_REQUIRE_EQUAL(publications.size(), 2u);
+
+  // Fresh instance: nothing comes from the writer's in-memory map. Count and
+  // record every fetch so the selected-part read set is verifiable.
+  DiskRepository second(storeRoot);
+  auto io = second.io();
+  const auto rawFetch = io.fetch;
+  std::vector<std::string> fetched;
+  io.fetch = [&fetched, rawFetch] (const std::vector<ndn::Name>& names) {
+    for (const auto& name : names)
+      fetched.push_back(name.toUri(ndn::name::UriFormat::DEFAULT));
+    return rawFetch(names);
+  };
+
+  const auto& part1 = publications.at(0).handle;
+  const auto catalog = nativeLoadStoredModelCatalog(part1, io);
+  BOOST_REQUIRE(!catalog.objects().empty());
+  const auto objectId = catalog.objects().begin()->first;
+  (void)nativeReadStoredModelObject(part1, catalog, objectId, io);
+  BOOST_CHECK(!fetched.empty());
+  for (const auto& name : fetched) {
+    // The selected part read must stay inside part 1's namespace.
+    BOOST_CHECK_MESSAGE(name.find("/part-2") == std::string::npos, "name=" << name);
+  }
+  // The meta part itself remains readable after the fresh reopen.
+  const auto meta = nativeLoadStoredModelManifest(result.handle, io);
+  BOOST_CHECK_EQUAL(meta.parts.size(), 2u);
+
+  // A declared part whose wire is gone fails the read rather than falling back.
+  const auto& part2 = publications.at(1).handle;
+  const auto part2Catalog = nativeLoadStoredModelCatalog(part2, io);
+  for (const auto& item : part2Catalog.objects()) {
+    auto name = item.second.object.name;
+    name.appendSegment(0);
+    second.removeWire(name);
+  }
+  const auto part2Object = part2Catalog.objects().begin()->first;
+  BOOST_CHECK_THROW(nativeReadStoredModelObject(part2, part2Catalog, part2Object, io),
+                    std::exception);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
