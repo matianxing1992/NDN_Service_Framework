@@ -178,4 +178,46 @@ BOOST_AUTO_TEST_CASE(DynamicActivationScaleCoversTheE4M3Range)
                     std::invalid_argument);
 }
 
+
+BOOST_AUTO_TEST_CASE(DynamicActivationQuantizationIsBlockLocal)
+{
+  // Block 0 holds exactly 1.0; block 1 holds a large magnitude.
+  std::vector<float> values(32, 1.0f);
+  values.insert(values.end(), 32, 1000.0f);
+  const auto quantized = quantizeActivationFP8(values, 1, 64);
+  BOOST_REQUIRE_EQUAL(quantized.bytes.size(), 64u);
+  BOOST_REQUIRE_EQUAL(quantized.blockScales.size(), 2u);
+  // Each 32-element block chooses its own scale; the small block is unaffected
+  // by the large block next to it.
+  BOOST_CHECK_EQUAL(quantized.blockScales.at(0), nativeUE8M0ScaleForMaxAbs(1.0f));
+  BOOST_CHECK_EQUAL(quantized.blockScales.at(1), nativeUE8M0ScaleForMaxAbs(1000.0f));
+  const auto decoded = dequantizeActivationFP8(quantized);
+  BOOST_REQUIRE_EQUAL(decoded.size(), 64u);
+  for (std::uint64_t index = 0; index < 32; ++index) {
+    BOOST_CHECK(std::abs(decoded.at(index) - 1.0f) <= 1e-6f);
+  }
+  for (std::uint64_t index = 32; index < 64; ++index) {
+    // E4M3 has three mantissa bits: round-to-nearest stays within 1/16 relative.
+    BOOST_CHECK(std::abs(decoded.at(index) - 1000.0f) <= 1000.0f / 16.0f);
+  }
+
+  // A zero block still has a valid scale and round-trips exactly.
+  const auto zeros = quantizeActivationFP8(std::vector<float>(32, 0.0f), 1, 32);
+  BOOST_CHECK_EQUAL(zeros.blockScales.at(0), nativeUE8M0ScaleForMaxAbs(1.0f));
+  const auto zeroDecoded = dequantizeActivationFP8(zeros);
+  for (const auto value : zeroDecoded)
+    BOOST_CHECK_EQUAL(value, 0.0f);
+
+  BOOST_CHECK_THROW(quantizeActivationFP8(std::vector<float>(33, 1.0f), 1, 33),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(quantizeActivationFP8(std::vector<float>(31, 1.0f), 1, 32),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(quantizeActivationFP8(
+                      {0.0f, 0.0f, std::numeric_limits<float>::quiet_NaN()}, 1, 32),
+                    std::invalid_argument);
+  auto broken = quantized;
+  broken.blockScales.pop_back();
+  BOOST_CHECK_THROW(dequantizeActivationFP8(broken), std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

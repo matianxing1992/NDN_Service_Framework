@@ -88,6 +88,28 @@ referenceFP4Gemm(const DeepSeekV41FP4Gemm& gemm);
 std::uint8_t
 nativeUE8M0ScaleForMaxAbs(float maxAbs);
 
+
+/** One row-major activation tensor after per-32-block FP8 quantization. */
+struct DeepSeekV41QuantizedActivation
+{
+  std::vector<std::uint8_t> bytes;
+  /** One UE8M0 scale per (row, column/32) block. */
+  std::vector<std::uint8_t> blockScales;
+  std::uint64_t rows = 0;
+  std::uint64_t columns = 0;
+};
+
+/** Reference dynamic activation quantization (C15): clamp to the E4M3 range,
+ *  choose a UE8M0 scale per 32-element block, and round each element to the
+ *  nearest E4M3 FN value. Columns must be a multiple of 32. */
+DeepSeekV41QuantizedActivation
+quantizeActivationFP8(const std::vector<float>& values, std::uint64_t rows,
+                      std::uint64_t columns);
+
+/** Reference dequantization of a dynamically quantized activation. */
+std::vector<float>
+dequantizeActivationFP8(const DeepSeekV41QuantizedActivation& activation);
+
 } // namespace ndnsf::di::deepseek
 
 #endif // NDNSF_DI_ADAPTERS_DEEPSEEK_DEEPSEEK_V41_QUANT_HPP

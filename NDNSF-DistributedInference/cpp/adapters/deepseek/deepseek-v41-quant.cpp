@@ -174,4 +174,86 @@ nativeUE8M0ScaleForMaxAbs(float maxAbs)
   return static_cast<std::uint8_t>(biased);
 }
 
+
+namespace {
+
+std::uint8_t
+encodeE4M3Nearest(float value)
+{
+  // The reference rounds by scanning the exact decode table: 255 finite codes
+  // plus signed zero. NaN (0x7F) is never produced.
+  const float clamped = std::max(-448.0f, std::min(448.0f, value));
+  std::uint8_t best = 0x00;
+  float bestDistance = std::abs(clamped);
+  for (std::uint32_t code = 0; code <= 0xFE; ++code) {
+    const auto candidate = decodeE4M3Table(static_cast<std::uint8_t>(code));
+    const auto distance = std::abs(candidate - clamped);
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      best = static_cast<std::uint8_t>(code);
+    }
+  }
+  return best;
+}
+
+} // namespace
+
+DeepSeekV41QuantizedActivation
+quantizeActivationFP8(const std::vector<float>& values, std::uint64_t rows,
+                      std::uint64_t columns)
+{
+  constexpr std::uint64_t block = 32;
+  require(rows > 0 && columns > 0, "activation shape is empty");
+  require(columns % block == 0, "activation columns must be a multiple of 32");
+  require(values.size() == rows * columns, "activation size differs from [rows, columns]");
+  const auto blocks = columns / block;
+  DeepSeekV41QuantizedActivation result;
+  result.rows = rows;
+  result.columns = columns;
+  result.bytes.resize(values.size());
+  result.blockScales.resize(rows * blocks);
+  for (std::uint64_t row = 0; row < rows; ++row) {
+    for (std::uint64_t columnBlock = 0; columnBlock < blocks; ++columnBlock) {
+      float maxAbs = 0.0f;
+      for (std::uint64_t offset = 0; offset < block; ++offset) {
+        const auto value = values.at(row * columns + columnBlock * block + offset);
+        require(std::isfinite(value), "activation value is not finite");
+        maxAbs = std::max(maxAbs, std::abs(value));
+      }
+      const auto scale = nativeUE8M0ScaleForMaxAbs(maxAbs == 0.0f ? 1.0f : maxAbs);
+      result.blockScales.at(row * blocks + columnBlock) = scale;
+      const auto decodedScale = decodeUE8M0(scale);
+      for (std::uint64_t offset = 0; offset < block; ++offset) {
+        const auto index = row * columns + columnBlock * block + offset;
+        result.bytes.at(index) = encodeE4M3Nearest(values.at(index) / decodedScale);
+      }
+    }
+  }
+  return result;
+}
+
+std::vector<float>
+dequantizeActivationFP8(const DeepSeekV41QuantizedActivation& activation)
+{
+  constexpr std::uint64_t block = 32;
+  require(activation.rows > 0 && activation.columns > 0, "activation shape is empty");
+  require(activation.columns % block == 0, "activation columns must be a multiple of 32");
+  require(activation.bytes.size() == activation.rows * activation.columns,
+          "activation byte count differs from the shape");
+  const auto blocks = activation.columns / block;
+  require(activation.blockScales.size() == activation.rows * blocks,
+          "activation scale count differs from [rows, columns/32]");
+  std::vector<float> result(activation.bytes.size(), 0.0f);
+  for (std::uint64_t row = 0; row < activation.rows; ++row) {
+    for (std::uint64_t columnBlock = 0; columnBlock < blocks; ++columnBlock) {
+      const auto scale = decodeUE8M0(activation.blockScales.at(row * blocks + columnBlock));
+      for (std::uint64_t offset = 0; offset < block; ++offset) {
+        const auto index = row * activation.columns + columnBlock * block + offset;
+        result.at(index) = decodeE4M3Table(activation.bytes.at(index)) * scale;
+      }
+    }
+  }
+  return result;
+}
+
 } // namespace ndnsf::di::deepseek
