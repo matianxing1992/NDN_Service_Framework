@@ -7,6 +7,7 @@
 // declared.  Closed-cut facts (v1) keep their historical bytes/digest.
 
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-facts.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-split.hpp"
 
 #include <boost/test/unit_test.hpp>
 
@@ -218,6 +219,30 @@ BOOST_AUTO_TEST_CASE(ProducerAndTensorFactsMustMatch)
     badCounter.replace(position, std::string("layer1.cursor").size(), "layer2.window_kv");
     expectFailure(factsJson("[" + badCounter + "]", true, "[1]"), "is not a count state");
   }
+}
+
+
+BOOST_AUTO_TEST_CASE(SharedCutAdmissionAcceptsDeclaredCrossCuts)
+{
+  const auto facts = DeepSeekV41Facts::fromJson(
+    factsJson(compressClosure(), true, "[1,2,3]"));
+  // Closed cut and the declared cross-cuts are admitted.
+  BOOST_CHECK_NO_THROW(nativeValidateDeepSeekCut(facts, 1));
+  BOOST_CHECK_NO_THROW(nativeValidateDeepSeekCut(facts, 2));
+  BOOST_CHECK_NO_THROW(nativeValidateDeepSeekCut(facts, 3));
+
+  // Out-of-range cuts are rejected before any table lookup.
+  BOOST_CHECK_THROW(nativeValidateDeepSeekCut(facts, 0), std::invalid_argument);
+  BOOST_CHECK_THROW(nativeValidateDeepSeekCut(facts, 4), std::invalid_argument);
+
+  // Without the carried declaration the same cross-cut is rejected.
+  const auto closed = DeepSeekV41Facts::fromJson(factsJson("", true, "[1]"));
+  BOOST_CHECK_NO_THROW(nativeValidateDeepSeekCut(closed, 1));
+  BOOST_CHECK_EXCEPTION(nativeValidateDeepSeekCut(closed, 2), std::invalid_argument,
+                        [](const std::exception& error) {
+                          return std::string(error.what()).find(
+                                   "splits the compression group") != std::string::npos;
+                        });
 }
 
 BOOST_AUTO_TEST_SUITE_END()

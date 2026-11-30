@@ -217,17 +217,6 @@ partitionLayers(const DeepSeekV41Facts& facts, const NativeGraphSnapshot& graph,
   return result;
 }
 
-void
-validateCut(const DeepSeekV41Facts& facts, std::uint64_t cut)
-{
-  const auto conflict = facts.dependencyConflict(cut);
-  if (!conflict.empty())
-    fail("cut " + std::to_string(cut) + " " + conflict);
-  if (std::find(facts.legalWholeLayerCuts.begin(), facts.legalWholeLayerCuts.end(), cut) ==
-      facts.legalWholeLayerCuts.end()) {
-    fail("cut " + std::to_string(cut) + " is not an allowed whole-layer cut");
-  }
-}
 
 std::set<std::string>
 frontierTensors(const NativeGraphSnapshot& graph, const LayerPartition& partition)
@@ -456,6 +445,24 @@ verifyFrontier(const NativeGraphSnapshot& graph, const NativeSplitCandidate& can
 
 } // namespace
 
+void
+nativeValidateDeepSeekCut(const DeepSeekV41Facts& facts, std::uint64_t cut)
+{
+  if (cut == 0 || cut >= facts.layerCount)
+    fail("cut " + std::to_string(cut) + " is outside the " +
+         std::to_string(facts.layerCount) + "-layer model");
+  const auto derived = facts.derivedLegalWholeLayerCuts();
+  if (std::find(derived.begin(), derived.end(), cut) == derived.end()) {
+    const auto conflict = facts.dependencyConflict(cut);
+    fail("cut " + std::to_string(cut) + (conflict.empty()
+      ? " is not an allowed whole-layer cut" : " " + conflict));
+  }
+  if (std::find(facts.legalWholeLayerCuts.begin(), facts.legalWholeLayerCuts.end(), cut) ==
+      facts.legalWholeLayerCuts.end()) {
+    fail("cut " + std::to_string(cut) + " is not an allowed whole-layer cut");
+  }
+}
+
 NativeStrategyIdentity
 deepSeekV41SplitterIdentity(const DeepSeekV41Facts& facts)
 {
@@ -575,7 +582,7 @@ DeepSeekV41SplitStrategy::enumerateImpl(const NativeModelDescriptor& model,
   // A FULL layout has no cut: the whole frozen layer table belongs to its only
   // role.  A pipeline layout must name a facts-admitted, dependency-safe cut.
   if (!partition.full)
-    validateCut(m_facts, partition.cut);
+    nativeValidateDeepSeekCut(m_facts, partition.cut);
   const auto frontier = frontierTensors(graph, partition);
   const auto& candidate = m_candidate;
   const std::set<std::string> declared(candidate.crossPartitionTensors.begin(),

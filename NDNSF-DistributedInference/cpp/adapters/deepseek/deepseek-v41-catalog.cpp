@@ -597,15 +597,7 @@ buildDeepSeekV41CatalogLayout(const NativeModelDescriptor& descriptor,
   std::uint64_t cut = 0;
   if (!fullLayout) {
     cut = requireUint(splitter, "splitter", "layer_cut", false);
-    if (cut >= facts.layerCount)
-      fail("cut " + std::to_string(cut) + " is outside the " + std::to_string(facts.layerCount) +
-           "-layer model");
-    const auto conflict = facts.dependencyConflict(cut);
-    if (!conflict.empty())
-      fail("cut " + std::to_string(cut) + " " + conflict);
-    if (std::find(facts.legalWholeLayerCuts.begin(), facts.legalWholeLayerCuts.end(), cut) ==
-        facts.legalWholeLayerCuts.end())
-      fail("cut " + std::to_string(cut) + " is not an allowed whole-layer cut");
+    nativeValidateDeepSeekCut(facts, cut);
   }
   control.requireActive();
 

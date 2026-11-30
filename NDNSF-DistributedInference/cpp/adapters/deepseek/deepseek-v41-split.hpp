@@ -53,6 +53,17 @@ deepSeekV41SplitterIdentity(const DeepSeekV41Facts& facts);
  * same frozen result and apply the same budget check; the cooperative overload
  * additionally enforces the supplied deadline and cancellation predicate.
  */
+/** Validate one whole-layer cut against the sealed facts.
+ *
+ * The cut must be admitted by the facts: either dependency-safe and starting a
+ * full-attention/terminal-SWA horizon (272 closed-cut rule), or separating only
+ * producers whose carried state is declared for every crossing consumer (C14).
+ * It must also be listed in `legalWholeLayerCuts`. Throws std::invalid_argument
+ * with the table's reason; shared by the split strategy and the catalog.
+ */
+void
+nativeValidateDeepSeekCut(const DeepSeekV41Facts& facts, std::uint64_t cut);
+
 class DeepSeekV41SplitStrategy final : public NativeModelSplitStrategy,
                                        public CooperativeModelSplitStrategy
 {
