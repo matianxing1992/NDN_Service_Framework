@@ -56,11 +56,17 @@ nativeLoadStoredModelManifest(const NativeStoredModelHandle& handle,
 class NativeStoredModelMultiObjectIndex
 {
 public:
-  struct Entry
+  /** One part's catalog/handle, shared by every object of that part. */
+  struct Part
   {
     std::string partId;
     NativeStoredModelHandle handle;
     NativeStoredModelCatalog catalog;
+  };
+
+  struct Entry
+  {
+    std::shared_ptr<const Part> part;
     std::string objectId;
   };
 
@@ -73,9 +79,14 @@ public:
   std::size_t size() const noexcept { return m_entries.size(); }
   const std::vector<Entry>& entries() const noexcept { return m_entries; }
   const NativeStoredModelHandle& model() const noexcept { return m_model; }
+  const std::vector<std::shared_ptr<const Part>>& parts() const noexcept
+  {
+    return m_parts;
+  }
 
 private:
   NativeStoredModelHandle m_model;
+  std::vector<std::shared_ptr<const Part>> m_parts;
   std::vector<Entry> m_entries;
 };
 

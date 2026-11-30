@@ -491,17 +491,19 @@ NativeStoredModelMultiObjectIndex::build(const NativeStoredModelHandle& model,
   if (!model.parts.empty())
     expectedModelDigest = nativeLoadStoredModelManifest(model, io).modelDigest;
   for (const auto& reference : model.partReferences()) {
-    NativeStoredModelHandle part;
-    static_cast<NativeStoredModelReference&>(part) = reference.publication;
-    part.masterKey = reference.masterKey;
-    auto catalog = nativeLoadStoredModelCatalog(part, io);
+    NativeStoredModelHandle partHandle;
+    static_cast<NativeStoredModelReference&>(partHandle) = reference.publication;
+    partHandle.masterKey = reference.masterKey;
+    auto catalog = nativeLoadStoredModelCatalog(partHandle, io);
     if (expectedModelDigest.has_value() && catalog.modelDigest() != *expectedModelDigest)
       fail("DI_STORED_MODEL_MULTI_INDEX", "a part belongs to another model");
-    for (const auto& [objectId, object] : catalog.objects()) {
+    auto part = std::make_shared<Part>(Part{reference.partId, partHandle, catalog});
+    for (const auto& [objectId, object] : part->catalog.objects()) {
       if (!names.insert(object.object.name).second)
         fail("DI_STORED_MODEL_MULTI_INDEX", "two parts publish the same object name");
-      index.m_entries.push_back(Entry{reference.partId, part, catalog, objectId});
+      index.m_entries.push_back(Entry{part, objectId});
     }
+    index.m_parts.push_back(part);
   }
   if (index.m_entries.empty())
     fail("DI_STORED_MODEL_MULTI_INDEX", "the model has no object");
@@ -512,7 +514,7 @@ const NativeStoredModelMultiObjectIndex::Entry&
 NativeStoredModelMultiObjectIndex::lookup(const ndn::Name& objectName) const
 {
   for (const auto& entry : m_entries)
-    if (entry.catalog.objects().at(entry.objectId).object.name == objectName)
+    if (entry.part->catalog.objects().at(entry.objectId).object.name == objectName)
       return entry;
   fail("DI_STORED_MODEL_MULTI_INDEX", "the object does not belong to any weight part");
   return m_entries.front();
@@ -523,7 +525,8 @@ NativeStoredModelMultiObjectIndex::read(const ndn::Name& objectName,
                                         const NativeStoredModelPacketIo& io) const
 {
   const auto& entry = lookup(objectName);
-  return nativeReadStoredModelObject(entry.handle, entry.catalog, entry.objectId, io);
+  return nativeReadStoredModelObject(entry.part->handle, entry.part->catalog, entry.objectId,
+                                     io);
 }
 
 std::vector<NativeStoredModelIndexSelection>
@@ -540,7 +543,7 @@ nativeResolveModelIndexSelection(const NativeStoredModelMultiObjectIndex& index,
   }
   std::set<std::string> knownParts;
   for (const auto& entry : index.entries())
-    knownParts.insert(entry.partId);
+    knownParts.insert(entry.part->partId);
   for (const auto& partId : selected)
     if (knownParts.count(partId) == 0)
       fail("DI_STORED_MODEL_SELECTION_UNKNOWN", "a selected part is not in the model");
@@ -551,10 +554,10 @@ nativeResolveModelIndexSelection(const NativeStoredModelMultiObjectIndex& index,
     if (!seen.insert(name).second)
       fail("DI_STORED_MODEL_SELECTION_DUPLICATE", "an object was requested twice");
     const auto& entry = index.lookup(name);
-    if (selected.count(entry.partId) == 0)
+    if (selected.count(entry.part->partId) == 0)
       fail("DI_STORED_MODEL_SELECTION_UNSELECTED",
            "a requested object belongs to an unselected part");
-    resolved.push_back(NativeStoredModelIndexSelection{name, entry.partId});
+    resolved.push_back(NativeStoredModelIndexSelection{name, entry.part->partId});
   }
   return resolved;
 }
@@ -606,15 +609,15 @@ nativeBuildModelObjectKeyIndexV2(const NativeStoredModelMultiObjectIndex& index,
   for (const auto& part : manifest.parts)
     rootDigestByPart.emplace(part.partId, part.rootWireDigest);
   for (const auto& entry : index.entries()) {
-    const auto& object = entry.catalog.objects().at(entry.objectId);
+    const auto& object = entry.part->catalog.objects().at(entry.objectId);
     // The lease compares default-format names, so index with the same format.
     const auto name = object.object.name.toUri();
-    const auto digest = rootDigestByPart.find(entry.partId);
+    const auto digest = rootDigestByPart.find(entry.part->partId);
     if (digest == rootDigestByPart.end())
       fail("DI_STORED_MODEL_KEY_INDEX", "an object's part is not in the manifest");
     result.v1.storedObjectsByName.emplace(name, object);
     result.partByObjectName.emplace(name,
-      NativeModelObjectPartBinding{entry.partId, digest->second});
+      NativeModelObjectPartBinding{entry.part->partId, digest->second});
   }
   for (const auto& part : manifest.parts)
     result.rootWireDigestByPartId.emplace(part.partId, part.rootWireDigest);
@@ -629,11 +632,11 @@ nativeAddIndexSelectionToLease(const NativeStoredModelMultiObjectIndex& index,
 {
   for (const auto& item : selection) {
     const auto& entry = index.lookup(item.name);
-    if (entry.partId != item.partId)
+    if (entry.part->partId != item.partId)
       fail("DI_STORED_MODEL_KEY_INDEX", "the selection disagrees with the owning part");
-    const auto& object = entry.catalog.objects().at(entry.objectId);
-    const auto key = nativeStoredModelObjectKey(entry.handle.masterKey,
-                                                entry.handle.producer, item.name);
+    const auto& object = entry.part->catalog.objects().at(entry.objectId);
+    const auto key = nativeStoredModelObjectKey(entry.part->handle.masterKey,
+                                                entry.part->handle.producer, item.name);
     lease.add(object, key);
   }
 }

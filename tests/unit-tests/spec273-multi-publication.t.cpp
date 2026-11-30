@@ -1459,10 +1459,13 @@ BOOST_AUTO_TEST_CASE(MultiObjectIndexReadsEveryPartByName)
     }, repository.io());
   const auto index = NativeStoredModelMultiObjectIndex::build(result.handle, repository.io());
   BOOST_REQUIRE_EQUAL(index.size(), 4u);
+  // Entries of one part share the same catalog object (no per-object copies).
+  BOOST_CHECK(&index.entries().at(0).part->catalog == &index.entries().at(1).part->catalog);
+  BOOST_CHECK(index.entries().at(0).part != index.entries().at(2).part);
   for (const auto& entry : index.entries()) {
-    const auto& object = entry.catalog.objects().at(entry.objectId).object;
+    const auto& object = entry.part->catalog.objects().at(entry.objectId).object;
     const auto plaintext = index.read(object.name, repository.io());
-    const auto expected = "part payload " + entry.partId;
+    const auto expected = "part payload " + entry.part->partId;
     BOOST_CHECK(std::string(plaintext.begin(), plaintext.end()) == expected);
   }
   BOOST_CHECK_THROW(index.lookup(ndn::Name("/unrelated/object")), std::exception);
@@ -1471,7 +1474,7 @@ BOOST_AUTO_TEST_CASE(MultiObjectIndexReadsEveryPartByName)
   // unselected part.
   std::map<std::string, std::vector<ndn::Name>> namesByPart;
   for (const auto& entry : index.entries())
-    namesByPart[entry.partId].push_back(entry.catalog.objects().at(entry.objectId).object.name);
+    namesByPart[entry.part->partId].push_back(entry.part->catalog.objects().at(entry.objectId).object.name);
   BOOST_REQUIRE_EQUAL(namesByPart.size(), 2u);
   const auto resolved = nativeResolveModelIndexSelection(index, namesByPart.at("1"), {"1"});
   BOOST_REQUIRE_EQUAL(resolved.size(), 2u);
@@ -1534,7 +1537,7 @@ BOOST_AUTO_TEST_CASE(MultiObjectIndexReadsEveryPartByName)
     const std::vector<std::uint8_t> assignedPlaintext(600, 0x42);
     NativeStoredModelObject sealedReference;
     const auto sealedCiphertext = nativeSealStoredModelObject(
-      entry.handle.masterKey, entry.handle.producer, name, assignedPlaintext, sealedReference);
+      entry.part->handle.masterKey, entry.part->handle.producer, name, assignedPlaintext, sealedReference);
     NativeStoredModelObjectKeyLease openingLease(
       static_cast<const NativeStoredModelReference&>(index.model()), ndn::Name("/forwarder"));
     openingLease.bindAssignment(keyIndex, manifest,
@@ -1543,7 +1546,7 @@ BOOST_AUTO_TEST_CASE(MultiObjectIndexReadsEveryPartByName)
     sealedObject.object = sealedReference;
     sealedObject.segmentBytes = 6144;
     openingLease.add(sealedObject, nativeStoredModelObjectKey(
-      entry.handle.masterKey, entry.handle.producer, name));
+      entry.part->handle.masterKey, entry.part->handle.producer, name));
     openingLease.finalize();
     const auto opened = openingLease.open(name, sealedCiphertext);
     BOOST_CHECK(opened == assignedPlaintext);
