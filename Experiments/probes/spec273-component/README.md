@@ -25,3 +25,19 @@ Observed results are recorded in
 `specs/273-deepseek-v41-1017-full/evidence/t13-real-component-planning.md`.
 This is planning/materialization evidence, not a Repo publication or throughput
 claim.
+
+## Full-scale publish/reopen
+
+`component_publish.cc` publishes the real 11.86 GB component as two C11 parts into
+a disk-backed original-packet store (512 MiB payload chunks) and reopens it from
+a fresh store instance, reading every object back:
+
+```bash
+component-publish deepseek_v41_1017_cut1_component.onnx model.onnx.data \
+  <workdir> 2
+```
+
+Observed: 37 objects, 11,862,540,288 B; parts [5,730,467,840 / 6,132,072,448];
+publish 214.0 s (55.4 MB/s) and read 119.2 s (99.5 MB/s) on the local disk store,
+0 read mismatches. These are local pipeline rates, not Repo/network throughput.
+The temporary store (~16 GB) is deleted after the run.
