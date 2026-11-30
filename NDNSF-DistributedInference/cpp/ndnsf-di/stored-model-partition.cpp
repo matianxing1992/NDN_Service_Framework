@@ -47,7 +47,8 @@ void
 nativeValidateStoredModelPartitionCoverage(
   const NativeStoredModelObjectPartitionPlan& plan,
   const std::vector<std::vector<std::string>>& objectIdsByPart,
-  const std::map<std::string, std::uint64_t>& objectBytes)
+  const std::map<std::string, std::uint64_t>& objectBytes,
+  const std::map<std::string, std::string>& expectedPartByObject)
 {
   require(plan.partBytes.size() == objectIdsByPart.size(),
           "the coverage part count differs from the publication plan");
@@ -60,6 +61,12 @@ nativeValidateStoredModelPartitionCoverage(
       const auto bytes = objectBytes.find(id);
       require(bytes != objectBytes.end(), "object '" + id + "' has no sealed byte size");
       require(covered.insert(id).second, "object '" + id + "' appears in two parts");
+      if (!expectedPartByObject.empty()) {
+        const auto owner = expectedPartByObject.find(id);
+        require(owner != expectedPartByObject.end(), "object '" + id + "' has no declared owner");
+        require(owner->second == std::to_string(index + 1),
+                "object '" + id + "' belongs to another part");
+      }
       partBytes += bytes->second;
     }
     require(plan.objectsPerPart.at(index) == objectIdsByPart.at(index).size(),
@@ -69,6 +76,9 @@ nativeValidateStoredModelPartitionCoverage(
   }
   require(covered.size() == objectBytes.size(),
           "the partition does not cover every sealed object");
+  if (!expectedPartByObject.empty())
+    require(expectedPartByObject.size() == objectBytes.size(),
+            "the declared ownership does not cover every sealed object");
 }
 
 void

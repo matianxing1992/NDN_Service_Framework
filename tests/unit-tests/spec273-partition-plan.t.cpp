@@ -182,6 +182,18 @@ BOOST_AUTO_TEST_CASE(CoverageValidationRejectsShortFillAndSwappedObjects)
   const std::vector<std::vector<std::string>> unknown = {{"a", "x"}, {"c", "d"}};
   BOOST_CHECK_THROW(nativeValidateStoredModelPartitionCoverage(plan, unknown, bytes),
                     std::invalid_argument);
+  // Equal-size objects swapped between parts pass every byte/count check, so an
+  // authoritative ownership map is required to catch the swap.
+  const std::map<std::string, std::string> ownership = {
+    {"a", "1"}, {"b", "1"}, {"c", "2"}, {"d", "2"}};
+  const std::vector<std::vector<std::string>> swapped = {{"a", "c"}, {"b", "d"}};
+  BOOST_CHECK_THROW(nativeValidateStoredModelPartitionCoverage(plan, swapped, bytes),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(nativeValidateStoredModelPartitionCoverage(plan, swapped, bytes, ownership),
+                    std::invalid_argument);
+  const std::vector<std::vector<std::string>> canonical = {{"a", "b"}, {"c", "d"}};
+  BOOST_CHECK_NO_THROW(nativeValidateStoredModelPartitionCoverage(plan, canonical, bytes,
+                                                                  ownership));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

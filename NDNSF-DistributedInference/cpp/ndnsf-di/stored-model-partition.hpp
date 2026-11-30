@@ -73,7 +73,10 @@ void
 nativeValidateStoredModelPartitionCoverage(
   const NativeStoredModelObjectPartitionPlan& plan,
   const std::vector<std::vector<std::string>>& objectIdsByPart,
-  const std::map<std::string, std::uint64_t>& objectBytes);
+  const std::map<std::string, std::uint64_t>& objectBytes,
+  /** Optional authoritative object->part ownership; when supplied, an equal-size
+   *  object swapped between two parts is rejected even though both byte sums fit. */
+  const std::map<std::string, std::string>& expectedPartByObject = {});
 
 NativeStoredModelObjectPartitionPlan
 nativePlanStoredModelPartitionByObjects(const std::vector<std::uint64_t>& objectBytes,
