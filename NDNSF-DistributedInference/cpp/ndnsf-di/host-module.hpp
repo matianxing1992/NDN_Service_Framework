@@ -79,6 +79,14 @@ public:
   /** Shared mapping identity; equal for leases that share physical pages. */
   std::uint64_t mappingId() const noexcept { return m_mappingId; }
   std::uint64_t references() const noexcept { return m_references; }
+  /** Rows gathered by this lease so far (C13 host-gather metering). */
+  std::uint64_t rowsRead() const noexcept { return m_rowsRead; }
+  /** Bytes gathered by this lease so far. */
+  std::uint64_t bytesRead() const noexcept { return m_bytesRead; }
+  /** Gather declared rows (row-major, rowBytes each) into `out`; only the
+   *  requested rows are touched and every row is bounds-checked before use. */
+  void gatherRows(const std::vector<std::uint64_t>& rows, std::uint64_t rowBytes,
+                  std::vector<std::uint8_t>& out);
 
   void release();
 
@@ -89,6 +97,8 @@ private:
   std::uint64_t m_mappingId = 0;
   std::uint64_t m_references = 0;
   bool m_active = false;
+  std::uint64_t m_rowsRead = 0;
+  std::uint64_t m_bytesRead = 0;
 };
 
 /** Process-wide registry of read-only host module mappings.

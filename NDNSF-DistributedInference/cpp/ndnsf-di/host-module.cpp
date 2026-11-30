@@ -226,6 +226,26 @@ NativeHostModuleLease::operator=(NativeHostModuleLease&& other) noexcept
 }
 
 void
+NativeHostModuleLease::gatherRows(const std::vector<std::uint64_t>& rows,
+                                   std::uint64_t rowBytes,
+                                   std::vector<std::uint8_t>& out)
+{
+  require(m_active && m_data != nullptr, "the module lease is not active");
+  require(rowBytes > 0 && m_descriptor.bytes % rowBytes == 0,
+          "the gather row size does not divide the module range");
+  const auto rowCount = m_descriptor.bytes / rowBytes;
+  out.clear();
+  out.reserve(static_cast<std::size_t>(rows.size() * rowBytes));
+  for (const auto row : rows) {
+    require(row < rowCount, "the gather row is outside the module range");
+    const auto* begin = m_data + row * rowBytes;
+    out.insert(out.end(), begin, begin + rowBytes);
+  }
+  m_rowsRead += rows.size();
+  m_bytesRead += rows.size() * rowBytes;
+}
+
+void
 NativeHostModuleLease::release()
 {
   if (!m_active)

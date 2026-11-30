@@ -339,4 +339,38 @@ BOOST_AUTO_TEST_CASE(TableRangeInsideALargerObjectIsMapped)
   lease.release();
 }
 
+
+BOOST_AUTO_TEST_CASE(HostGatherReadsOnlyDeclaredRowsAndCountsThem)
+{
+  ScratchRoot scratch;
+  const auto path = scratch.path() / "engram-table.bin";
+  std::vector<std::uint8_t> bytes(24 * 6336);
+  for (std::size_t index = 0; index < bytes.size(); ++index)
+    bytes[index] = static_cast<std::uint8_t>(index % 251);
+  {
+    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+    stream.write(reinterpret_cast<const char*>(bytes.data()),
+                 static_cast<std::streamsize>(bytes.size()));
+  }
+  const auto value = descriptor(path, bytes);
+  auto lease = NativeHostModuleRegistry::instance().acquire(value);
+  std::vector<std::uint8_t> gathered;
+  lease.gatherRows({0, 23, 5}, 6336, gathered);
+  BOOST_REQUIRE_EQUAL(gathered.size(), 3u * 6336);
+  BOOST_CHECK(std::equal(gathered.begin(), gathered.begin() + 6336, bytes.begin()));
+  BOOST_CHECK(std::equal(gathered.begin() + 6336, gathered.begin() + 2 * 6336,
+                         bytes.begin() + 23 * 6336));
+  BOOST_CHECK(std::equal(gathered.begin() + 2 * 6336, gathered.end(),
+                         bytes.begin() + 5 * 6336));
+  BOOST_CHECK_EQUAL(lease.rowsRead(), 3u);
+  BOOST_CHECK_EQUAL(lease.bytesRead(), 3u * 6336);
+  const auto rowsBefore = lease.rowsRead();
+  const auto bytesBefore = lease.bytesRead();
+  BOOST_CHECK_THROW(lease.gatherRows({24}, 6336, gathered), std::invalid_argument);
+  BOOST_CHECK_THROW(lease.gatherRows({0}, 6335, gathered), std::invalid_argument);
+  BOOST_CHECK_EQUAL(lease.rowsRead(), rowsBefore);
+  BOOST_CHECK_EQUAL(lease.bytesRead(), bytesBefore);
+  lease.release();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
