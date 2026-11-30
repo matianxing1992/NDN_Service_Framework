@@ -9,15 +9,18 @@ import configparser
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import secrets
 import shlex
+import socket
 import struct
 import shutil
 import signal
 import stat
+import subprocess
 import sys
 import tempfile
 
@@ -693,13 +696,30 @@ def prepare_provider_signer(prefix, ndnsec, identity, rsa_metadata, home, inputs
     return metadata
 
 
-SINGLE_NODE_PROVIDERS = ("provider-0", "provider-1")
-SINGLE_NODE_GPU_COUNT = 2
+# One Slurm allocation node carries one Provider on one exclusive GPU (the
+# A-route bounded component) or the existing two Providers on two exclusive
+# GPUs.  No other Provider count is a supported projection.
+SINGLE_NODE_PROVIDER_IDS = ("provider-0", "provider-1")
+SINGLE_NODE_GPU_COUNTS = (1, 2)
 ALLOCATION_DEVICE = re.compile(r"allocated:(?:[0-9]|[1-5][0-9]|6[0-3])")
+MIB = 1024 * 1024
+# The bounded component needs one 80 GiB device: weight/workspace/kv/activation/
+# transient peak is 63.82 GiB, so 32/48 GiB cards are not candidates.
+GPU_PREFLIGHT_MIN_MEMORY_MIB = 80 * 1024
+# Nominal device memory of the GRES types the Tiger partition exposes.  An
+# unmapped GRES type is not assumed to be large enough.
+GPU_GRES_MEMORY_MIB = {
+    "h100_80gb": GPU_PREFLIGHT_MIN_MEMORY_MIB,
+    "rtx_6000": 48 * 1024,
+    "rtx_5000": 32 * 1024,
+}
+GPU_PREFLIGHT_BLOCKED_STATES = ("DRAIN", "DOWN", "INVAL", "FAIL", "UNKNOWN", "MAINT")
+SCONTROL_TIMEOUT_SECONDS = 30
+NVIDIA_SMI_TIMEOUT_SECONDS = 10
 
 
 def single_node_slurm_placement(placement):
-    """Return True for the one-node, two-GPU-Provider Slurm projection."""
+    """Return True for the one-node, one- or two-GPU-Provider Slurm projection."""
     return isinstance(placement, dict) and "providers" in placement
 
 
@@ -718,15 +738,17 @@ def allocation_device_index(device, gpu_count):
 
 
 def validate_single_node_placement(placement):
-    """Bind two Providers to distinct allocation GPUs of one Slurm node.
+    """Bind one or two Providers to distinct allocation GPUs of one Slurm node.
 
-    The frozen two-turn token fixture belongs to the explicit local profile;
-    this projection must not declare its own rendered turns.
+    The A-route bounded component runs as one Provider on one exclusive GPU;
+    the existing two-Provider form keeps its exact device-mutual-exclusion
+    contract.  The frozen two-turn token fixture belongs to the explicit local
+    profile; this projection must not declare its own rendered turns.
     """
     platform, nodes, providers = placement["platform"], placement["nodes"], placement["providers"]
     count = platform.get("slurm", {}).get("gpu", {}).get("count") if isinstance(platform, dict) else None
     if (not isinstance(platform, dict) or platform.get("kind") != "slurm-apptainer" or
-            type(count) is not int or count != SINGLE_NODE_GPU_COUNT):
+            type(count) is not int or count not in SINGLE_NODE_GPU_COUNTS):
         raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PLACEMENT_INVALID")
     if not isinstance(nodes, list) or len(nodes) != 1 or not isinstance(nodes[0], dict):
         raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PLACEMENT_INVALID")
@@ -751,14 +773,19 @@ def validate_single_node_placement(placement):
         raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PLACEMENT_INVALID: slurm.gpu.type")
     if node.get("cpus", 6) > slurm["tasksPerNode"] * slurm["cpusPerTask"]:
         raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PLACEMENT_INVALID: node.cpus")
+    # The reserved GPU count and the Provider count must agree, and only the
+    # declared Provider IDs of that count are accepted.  Compare the counts
+    # before device-index bounds so a mismatched placement is reported as such.
+    if not isinstance(providers, list) or len(providers) != count:
+        raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PLACEMENT_INVALID: provider count")
+    if {row.get("id") for row in providers if isinstance(row, dict)} != set(
+            SINGLE_NODE_PROVIDER_IDS[:count]):
+        raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PROVIDERS_INVALID")
     devices = node.get("gpu_devices")
     if not isinstance(devices, list) or len(set(devices)) != len(devices):
         raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PLACEMENT_INVALID: node devices")
     for device in devices:
         allocation_device_index(device, count)
-    if (not isinstance(providers, list) or len(providers) != len(SINGLE_NODE_PROVIDERS) or
-            {row.get("id") for row in providers if isinstance(row, dict)} != set(SINGLE_NODE_PROVIDERS)):
-        raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PROVIDERS_INVALID")
     claimed = {}
     for row in providers:
         if (set(row) != {"id", "gpu_devices"} or
@@ -846,12 +873,15 @@ def apply_slurm_single_node_projection(local_projection, placement):
     """Rebind the local profile's Providers to the one Slurm allocation node.
 
     The selected node hosts every local actor, so the control actors keep the
-    node default; only the two Providers keep distinct allocation-relative
-    devices. The frozen turns stay exactly as the local profile validated them.
+    node default; only the one or two Providers keep distinct
+    allocation-relative devices.  The explicit local profile must declare the
+    same Provider count and IDs as the placement, and the frozen turns stay
+    exactly as the local profile validated them.
     """
     node = placement["nodes"][0]
     rows = placement["providers"]
-    if len(local_projection["provider_nodes"]) != len(rows):
+    if (len(local_projection["provider_nodes"]) != len(rows) or
+            sorted(local_projection["provider_devices"]) != sorted(row["id"] for row in rows)):
         raise ValueError("DEPLOYMENT_SLURM_SINGLE_NODE_PROVIDER_COUNT_MISMATCH")
     projection = dict(local_projection)
     projection["provider_devices"] = {row["id"]: list(row["gpu_devices"]) for row in rows}
@@ -889,6 +919,258 @@ def apply_slurm_single_node_placement(config, placement):
     config.update(platform=placement["platform"], release=placement["release"])
     # One allocation node has no inter-node route to configure.
     config["network"]["routes"] = []
+
+
+def estimated_role_memory_budgets(catalog):
+    """Return the native per-role GPU memory budget from the catalog.
+
+    NativeRoleResourceRequirement::estimatedPeakGpuMemoryBytes sums the five
+    declared byte fields, converts the exact integer sum to binary64, multiplies
+    by the declared safety margin and truncates to an integer.  Reproduce that
+    conversion (no ceiling or rounding of the native result) so the precheck
+    compares the same peak the native admission owner charges a device.
+    """
+    splitter = catalog.get("splitter") if isinstance(catalog, dict) else None
+    roles = splitter.get("roles") if isinstance(splitter, dict) else None
+    profiles = splitter.get("resources_by_role") if isinstance(splitter, dict) else None
+    if not isinstance(roles, list) or not roles or not isinstance(profiles, dict):
+        return {}
+    budgets = {}
+    for role in roles:
+        row = profiles.get(role)
+        if not isinstance(row, dict):
+            return {}
+        values = []
+        for field in ("weight_bytes", "workspace_bytes", "kv_bytes",
+                      "activation_bytes", "transient_bytes"):
+            value = row.get(field)
+            if type(value) is not int or value < 0:
+                return {}
+            values.append(value)
+        margin = row.get("safety_margin")
+        if (isinstance(margin, bool) or not isinstance(margin, (int, float)) or
+                not math.isfinite(margin) or margin < 1.0):
+            return {}
+        peak = int(sum(values) * margin)
+        budgets[role] = dict(
+            weightBytes=values[0], workspaceBytes=values[1], kvBytes=values[2],
+            activationBytes=values[3], transientBytes=values[4],
+            safetyMargin=margin, peakBytes=peak,
+            peakMiB=(peak + MIB - 1) // MIB)
+    return budgets
+
+
+def projected_provider_memory_budgets(local_projection, roles, catalog):
+    """Project each Provider's roles to one device memory peak."""
+    budgets = estimated_role_memory_budgets(catalog)
+    if not budgets:
+        return {}
+    result = {}
+    for index in range(len(local_projection["provider_nodes"])):
+        provider = "provider-" + str(index)
+        actor_roles = [role for role, stage in
+                       zip(roles, local_projection["stage_providers"]) if stage == index]
+        if not actor_roles or any(role not in budgets for role in actor_roles):
+            return {}
+        peak = sum(budgets[role]["peakBytes"] for role in actor_roles)
+        result[provider] = dict(roles=actor_roles, peakBytes=peak,
+                                peakMiB=(peak + MIB - 1) // MIB,
+                                roleBudgets={role: budgets[role] for role in actor_roles})
+    return result
+
+
+def _tres_gpu_count(tres):
+    if not isinstance(tres, str):
+        return 0
+    match = re.search(r"(?:^|,)gres/gpu=([0-9]+)(?:,|$)", tres)
+    return int(match.group(1)) if match is not None else 0
+
+
+def _gres_gpu(text):
+    """Return (type, count) for the first GPU GRES entry of a Slurm Gres= field."""
+    if not isinstance(text, str):
+        return None, 0
+    for item in text.split(","):
+        match = re.fullmatch(r"gpu(?::([A-Za-z0-9_.-]+))?:([0-9]+)(?:\([^)]*\))?", item.strip())
+        if match is not None:
+            return match.group(1), int(match.group(2))
+    return None, 0
+
+
+def parse_scontrol_show_node(text):
+    """Parse only the read-only Slurm node fields the GPU precheck consumes."""
+    nodes = []
+    for block in text.split("\n\n"):
+        fields = {}
+        for line in block.splitlines():
+            for match in re.finditer(r"([A-Za-z][A-Za-z0-9_]*)=(\S*)", line):
+                fields.setdefault(match.group(1), match.group(2))
+        name = fields.get("NodeName")
+        if not name:
+            continue
+        gres_type, gres_total = _gres_gpu(fields.get("Gres", ""))
+        total = gres_total or _tres_gpu_count(fields.get("CfgTRES", ""))
+        allocated = min(_tres_gpu_count(fields.get("AllocTRES", "")), total)
+        nodes.append(dict(node=name, host=fields.get("NodeHostName", name),
+                          state=fields.get("State", ""), gresType=gres_type,
+                          gpuTotal=total, gpuAllocated=allocated,
+                          gpuFree=max(0, total - allocated)))
+    return nodes
+
+
+def parse_nvidia_smi_memory(text):
+    rows = []
+    for line in text.splitlines():
+        fields = [value.strip() for value in line.split(",")]
+        if len(fields) != 3:
+            continue
+        try:
+            rows.append(dict(index=int(fields[0]), totalMiB=int(fields[1]),
+                             freeMiB=int(fields[2])))
+        except ValueError:
+            continue
+    return rows
+
+
+def probe_local_gpu_memory():
+    """Read this host's visible GPU memory, if any, without changing state."""
+    tool = shutil.which("nvidia-smi")
+    if tool is None:
+        return None
+    try:
+        result = subprocess.run(
+            [tool, "--query-gpu=index,memory.total,memory.free",
+             "--format=csv,noheader,nounits"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            timeout=NVIDIA_SMI_TIMEOUT_SECONDS)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode:
+        return None
+    rows = parse_nvidia_smi_memory(result.stdout)
+    return rows or None
+
+
+def probe_slurm_gpu_inventory(local_gpu_probe=None):
+    """Read Slurm GRES allocation and any visible local GPU memory, read-only.
+
+    Returns None when no Slurm client is available on this host (a login or CPU
+    node without the scheduler tools cannot prove a candidate window).
+    """
+    tool = shutil.which("scontrol")
+    if tool is None:
+        return None
+    try:
+        result = subprocess.run([tool, "show", "node"], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True,
+                                timeout=SCONTROL_TIMEOUT_SECONDS)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError("Slurm node query failed: " + str(error)) from error
+    if result.returncode:
+        raise RuntimeError("Slurm node query failed with status " + str(result.returncode))
+    inventory = parse_scontrol_show_node(result.stdout)
+    memory = (local_gpu_probe or probe_local_gpu_memory)()
+    if memory:
+        hosts = {socket.gethostname(), socket.gethostname().split(".")[0]}
+        for row in inventory:
+            if row["node"] in hosts or row["host"] in hosts:
+                # One exclusive device needs one card's total, not a sum over cards.
+                row.update(memoryTotalMiB=max(gpu["totalMiB"] for gpu in memory),
+                           memoryFreeMiB=max(gpu["freeMiB"] for gpu in memory),
+                           memorySource="nvidia-smi")
+    return inventory
+
+
+def select_gpu_candidates(inventory, required_mib=None,
+                          minimum_mib=GPU_PREFLIGHT_MIN_MEMORY_MIB):
+    """Select nodes with one schedulable 80 GiB device and enough free memory."""
+    candidates, rejected = [], []
+    for row in inventory or []:
+        name = row.get("node")
+        state = str(row.get("state") or "").upper()
+        if any(marker in state for marker in GPU_PREFLIGHT_BLOCKED_STATES):
+            rejected.append(dict(node=name, reason="node state " + state))
+            continue
+        gpu_total = row.get("gpuTotal")
+        if type(gpu_total) is not int or gpu_total < 1:
+            rejected.append(dict(node=name, reason="no GPU reservation"))
+            continue
+        gres_type = row.get("gresType")
+        memory_total = GPU_GRES_MEMORY_MIB.get(gres_type)
+        memory_source = "gres-type" if memory_total is not None else None
+        if memory_total is None:
+            memory_total = row.get("memoryTotalMiB")
+            memory_source = row.get("memorySource")
+        if type(memory_total) is not int:
+            rejected.append(dict(node=name, reason="device memory unknown"))
+            continue
+        if memory_total < minimum_mib:
+            rejected.append(dict(node=name,
+                                 reason="device memory below " + str(minimum_mib) + " MiB"))
+            continue
+        gpu_free = row.get("gpuFree")
+        if type(gpu_free) is not int or gpu_free < 1:
+            rejected.append(dict(node=name, reason="no free GPU"))
+            continue
+        memory_free = row.get("memoryFreeMiB")
+        if type(memory_free) is not int:
+            # Slurm allocates whole GPUs: an unallocated slot starts with the
+            # device's nominal memory free.  A memory total read inside this
+            # process's own allocation is never used to overwrite that.
+            memory_free = memory_total
+            memory_source = (memory_source or "device") + "-unallocated"
+        if required_mib is not None and memory_free < required_mib:
+            rejected.append(dict(node=name, reason="free memory below role budget"))
+            continue
+        candidates.append(dict(node=name, host=row.get("host", name), state=state,
+                               gresType=gres_type, gpuTotal=gpu_total, gpuFree=gpu_free,
+                               memoryTotalMiB=memory_total, memoryFreeMiB=memory_free,
+                               memorySource=memory_source))
+    return candidates, rejected
+
+
+def preflight_gpu_candidates(placement, required_mib, probe=None):
+    """Return a read-only candidate report before any allocation is submitted."""
+    count = placement["platform"]["slurm"]["gpu"]["count"]
+    report = dict(gpuCount=count, requiredMiB=required_mib,
+                  minimumDeviceMiB=GPU_PREFLIGHT_MIN_MEMORY_MIB,
+                  candidates=[], rejected=[])
+    try:
+        inventory = (probe or probe_slurm_gpu_inventory)()
+    except RuntimeError as error:
+        report.update(status="QUERY_FAILED", reason=str(error))
+        return report
+    if inventory is None:
+        report.update(status="UNAVAILABLE", reason="scontrol unavailable on this host")
+        return report
+    candidates, rejected = select_gpu_candidates(inventory, required_mib)
+    report.update(status="CANDIDATE" if candidates else "NO_CANDIDATE",
+                  candidates=candidates, rejected=rejected)
+    return report
+
+
+def slurm_single_node_projection_summary(profile, local_projection, placement, roles,
+                                         catalog, gpu_report):
+    """Describe the deployment fields the projection would generate, without writes."""
+    node = placement["nodes"][0]
+    budgets = projected_provider_memory_budgets(local_projection, roles, catalog)
+    providers = []
+    for row in placement["providers"]:
+        index = int(row["id"].split("-")[1])
+        devices = list(row["gpu_devices"])
+        providers.append(dict(
+            id=row["id"], node=node["id"], gpu_devices=devices,
+            offerBackend="onnxruntime-cuda" if devices else "onnxruntime-cpu",
+            roles=[role for role, stage in
+                   zip(roles, local_projection["stage_providers"]) if stage == index],
+            memoryBudget=budgets.get(row["id"])))
+    return dict(
+        platform=placement["platform"]["kind"],
+        nodes=[dict(id=node["id"], host=node["host"], cpus=node.get("cpus", 6),
+                    gpu_devices=list(node["gpu_devices"]))],
+        providerCount=len(providers), providers=providers,
+        artifactCacheMaxMiB=profile["budgets"].get("artifactCacheMaxMiB"),
+        gpuPrecheck=gpu_report)
 
 
 def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, namespace,
@@ -1366,7 +1648,7 @@ def main(argv=None):
                           help="committed inputs for an explicit two-provider Slurm deployment")
     profiles.add_argument("--local-profile-file", type=Path,
                           help="committed inputs for one explicit local (non-Slurm) model deployment, "
-                               "or for a single-node two-GPU Slurm deployment")
+                               "or for a single-node one- or two-Provider Slurm deployment")
     parser.add_argument("--provider-signing", choices=("rsa", "ecdsa"), default="rsa",
                         help="use separate ECDSA signing certificates in the wired TP profile")
     parser.add_argument("--prefix", required=True, type=Path)
@@ -1375,9 +1657,12 @@ def main(argv=None):
     parser.add_argument("--namespace", required=True)
     parser.add_argument("--slurm-placement", type=Path,
                         help="explicit Slurm placement: two nodes with one Provider each, or one node "
-                             "with two Providers on distinct allocation GPUs")
+                             "with one Provider on one allocation GPU or two Providers on two GPUs")
     parser.add_argument("--slurm-image-tools", action="store_true",
                         help="run candidate native tools via Apptainer and use the host Ops prefix")
+    parser.add_argument("--skip-gpu-precheck", action="store_true",
+                        help="local projection validation only: report the GPU precheck as SKIPPED "
+                             "instead of requiring a schedulable 80 GiB candidate; never use for submission")
     parser.add_argument("--offline", action="store_true", help="all inputs must be local; this tool never downloads")
     parser.add_argument("--plan", action="store_true", help="validate prerequisites and print the preparation plan without writes")
     args = parser.parse_args(argv)
@@ -1477,12 +1762,46 @@ def main(argv=None):
         openssl = shutil.which("openssl", path=tool_path)
         if not ndnsec or not openssl:
             raise ValueError("DEPLOYMENT_TOOL_MISSING: ndnsec and OpenSSL are required")
+        # A single allocation node with a GPU reservation proves its device and
+        # free-memory window before any credential or work root is created and
+        # before any allocation is submitted, instead of leaving the failure to
+        # a later Selection rejection.
+        slurm_projection = None
+        if single_node:
+            provider_budgets = projected_provider_memory_budgets(
+                local_projection, roles, catalog)
+            required_mib = (max(row["peakMiB"] for row in provider_budgets.values())
+                            if provider_budgets else None)
+            if args.skip_gpu_precheck:
+                gpu_report = dict(
+                    status="SKIPPED",
+                    gpuCount=placement["platform"]["slurm"]["gpu"]["count"],
+                    requiredMiB=required_mib,
+                    minimumDeviceMiB=GPU_PREFLIGHT_MIN_MEMORY_MIB,
+                    candidates=[], rejected=[])
+            else:
+                gpu_report = preflight_gpu_candidates(placement, required_mib)
+                if gpu_report["status"] in ("NO_CANDIDATE", "QUERY_FAILED"):
+                    raise ValueError("DEPLOYMENT_SLURM_GPU_PRECHECK_FAILED: " +
+                                     json.dumps(gpu_report, sort_keys=True))
+                if gpu_report["status"] == "UNAVAILABLE" and not args.plan:
+                    raise ValueError("DEPLOYMENT_SLURM_GPU_PRECHECK_UNAVAILABLE: " +
+                                     json.dumps(gpu_report, sort_keys=True))
+            slurm_projection = slurm_single_node_projection_summary(
+                profile, local_projection, placement, roles, catalog, gpu_report)
         if args.plan:
-            print(json.dumps(dict(profile=profile["id"], prefix=str(prefix), work_root=str(root),
+            steps = ["ndnsec isolated actor identities", "OpenSSL isolated Ed25519 keys",
+                     "native prompt encoding",
+                     "render anchored trust and native configuration",
+                     "installed cluster check"]
+            plan = dict(profile=profile["id"], prefix=str(prefix), work_root=str(root),
                 provider_signing=args.provider_signing,
                 namespace=args.namespace, asset_manifest=str(args.asset_manifest),
-                steps=["ndnsec isolated actor identities", "OpenSSL isolated Ed25519 keys", "native prompt encoding",
-                       "render anchored trust and native configuration", "installed cluster check"], actors_launched=False)))
+                steps=steps, actors_launched=False)
+            if slurm_projection is not None:
+                steps.insert(0, "read-only Slurm GPU candidate precheck")
+                plan["slurm_projection"] = slurm_projection
+            print(json.dumps(plan))
             return 0
         if placement is not None and "cache_root" in placement["model_input"]:
             placement["model_input"] = prepare_source_cache(

@@ -797,5 +797,447 @@ class SingleNodeSlurmProjectionTest(LocalProfilePlanEntryTest):
             self.assertFalse(work.exists())
 
 
+class SingleProviderGpuProjectionTest(unittest.TestCase):
+    """A-route bounded component: one Provider on one exclusive Slurm GPU."""
+
+    ROLE = "/deepseek/spec272/realcomp/pipeline/full"
+    RESOURCE_PROFILE = dict(weight_bytes=23622320128, workspace_bytes=30064771072,
+                            kv_bytes=8388608, activation_bytes=8388608,
+                            transient_bytes=8589934592, safety_margin=1.1)
+    # int((22 GiB + 28 GiB + 8 MiB + 8 MiB + 8 GiB) * 1.1) == int(sum * 1.1)
+    PEAK_BYTES = 68523183308
+    PEAK_MIB = 65349
+
+    def build(self, root):
+        def commit(name, payload):
+            (root / name).write_bytes(payload)
+            return dict(path=name, bytes=len(payload),
+                        sha256=hashlib.sha256(payload).hexdigest())
+
+        assets = dict(canonicalGraph=commit("graph.onnx", b"graph"),
+                      canonicalWeights=commit("weights.bin", b"weights"),
+                      tokenizer=commit("tokenizer.json", b'{"version":"1.0"}'))
+        recipe = dict(assetId="deepseek-v41-toy", recipeVersion=1,
+                      repository="deepseek-v41-toy", revision="frozen",
+                      license="test-only", toolVersions=dict(onnx="test"),
+                      transforms=[], modelContract=dict(), files=assets)
+        manifest = dict(schema="ndnsf-model-assets-v1", state="SEALED",
+                        assetId=recipe["assetId"], recipeVersion=recipe["recipeVersion"],
+                        recipeDigest=hashlib.sha256(json.dumps(
+                            recipe, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+                        repository=recipe["repository"], revision=recipe["revision"],
+                        license=recipe["license"], toolVersions=recipe["toolVersions"],
+                        transforms=recipe["transforms"], modelContract=recipe["modelContract"],
+                        files=recipe["files"])
+        catalog = dict(
+            model=dict(model_name="deepseek-v41-toy", source_revision="frozen",
+                       precision="float32"),
+            splitter=dict(kind="DEEPSEEK_V41", roles=[self.ROLE],
+                          resources_by_role={self.ROLE: dict(
+                              backends=["onnxruntime"], **self.RESOURCE_PROFILE)}))
+        options = dict(maxNewTokens=2, outputMode="TOKEN_STREAMING", useCache=True,
+                       sampling={"mode": "Greedy"})
+        profile = dict(
+            schema="ndnsf-experiment-local-profile-v1", id="deepseek-v41-single-gpu",
+            assetRecipe=commit("asset-recipe.json", json.dumps(recipe).encode()),
+            catalog=commit("catalog.json", json.dumps(catalog).encode()),
+            generationOptions=commit("generation-options.json", json.dumps(options).encode()),
+            model=dict(name="deepseek-v41-toy", family="deepseek",
+                       repository="deepseek-v41-toy", revision="frozen",
+                       precision="float32", quantization="none"),
+            budgets=dict(maxPreparedBytes=1 << 30, conversationRetentionMs=600000,
+                         requestTimeoutMs=300000, permissionWaitMs=30000, noProgressMs=30000,
+                         publicationMarginBytes=1 << 20, storageBytes=1 << 30,
+                         bootstrapMs=60000, largeDataImsLimit=64,
+                         artifactCacheMaxMiB=81920),
+            requestIdentities={field: "sha256:" + "a" * 64 for field in
+                               ("taskDescriptor", "adapterComposition", "inputLayout")},
+            canonicalGraphIdentity="sha256:" + "b" * 64,
+            platform={"kind": "host"},
+            nodes=[dict(id="local", cpus=8, gpu_devices=[])],
+            providers=[dict(roles=[self.ROLE], node="local", gpu_devices=[])],
+            fixture=dict(turns=[
+                dict(input_tokens=[0, 3, 7], generation=dict(generationId="1" * 32)),
+                dict(input_tokens=[19], generation=dict(generationId="2" * 32))],
+                expected_committed_prefix=[3, 2]))
+        target = root / "profile.json"
+        target.write_text(json.dumps(profile))
+        manifest_path = root / "asset-manifest.json"
+        manifest_path.write_text(json.dumps(manifest))
+        return target, manifest_path
+
+    def placement(self, root, *, gpu_count=1, nodes=None, providers=None):
+        cache = root / "source-cache"
+        cache.mkdir(exist_ok=True)
+        (cache / "cache-identity.json").write_text("{}")
+        (root / "install.json").write_text("{}")
+        placement = dict(
+            platform=dict(kind="slurm-apptainer", apptainer="/usr/bin/apptainer",
+                          sif=str(root / "candidate.sif"),
+                          sif_sha256="sha256:" + "c" * 64,
+                          build_record=str(root / "build-record.json"),
+                          slurm=dict(partition="bigTiger", account="devs",
+                                     wallTime="02:00:00", memory="64G", nodes=1,
+                                     tasksPerNode=1, cpusPerTask=8,
+                                     gpu=dict(count=gpu_count, type="h100_80gb"))),
+            release=dict(prefix="/opt/ndnsf-di/current",
+                         manifest=str(root / "install.json")),
+            nodes=nodes if nodes is not None else [
+                dict(id="tiger01", host="itiger01", cpus=8,
+                     gpu_devices=["allocated:" + str(index) for index in range(gpu_count)])],
+            providers=providers if providers is not None else [
+                dict(id="provider-" + str(index),
+                     gpu_devices=["allocated:" + str(index)]) for index in range(gpu_count)],
+            model_input=dict(mode="source-cache", source_directory=str(cache),
+                             source_namespace="sha256:" + "d" * 64))
+        target = root / "placement.json"
+        target.write_text(json.dumps(placement))
+        return target, placement
+
+    def delivery(self, root):
+        return NativePreparationBoundaryTest.fixture_prefix(
+            NativePreparationBoundaryTest(), root / "delivery")
+
+    def invoke(self, arguments, *, inventory):
+        output, errors = io.StringIO(), io.StringIO()
+        with patch.object(prepare, "probe_slurm_gpu_inventory",
+                          return_value=inventory), \
+                patch.object(prepare, "reject_ephemeral_work_root"), \
+                contextlib.redirect_stdout(output), \
+                contextlib.redirect_stderr(errors):
+            result = prepare.main(arguments)
+        return result, output.getvalue(), errors.getvalue()
+
+    def plan_arguments(self, root, prefix, profile, manifest, placement_path, work):
+        return ["--local-profile-file", str(profile),
+                "--slurm-placement", str(placement_path),
+                "--prefix", str(prefix), "--asset-manifest", str(manifest),
+                "--work-root", str(work), "--namespace", "/portable/single-gpu"]
+
+    def test_local_profile_projects_one_provider_to_one_allocation_gpu(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            target, _ = self.build(root)
+            loaded, recipe, catalog, options, roles, projection = prepare.load_local_profile(target)
+            self.assertEqual(loaded["providers"],
+                             [dict(roles=[self.ROLE], node="local", gpu_devices=[])])
+            self.assertEqual(roles, [self.ROLE])
+            self.assertEqual(projection["stage_providers"], [0])
+            self.assertEqual(projection["provider_devices"], {"provider-0": []})
+            placement_path, _ = self.placement(root)
+            effective = prepare.load_slurm_placement(placement_path)
+            self.assertTrue(prepare.single_node_slurm_placement(effective))
+            projected = prepare.apply_slurm_single_node_projection(projection, effective)
+            self.assertEqual(projected["provider_devices"],
+                             {"provider-0": ["allocated:0"]})
+            self.assertEqual(projected["provider_nodes"], ["tiger01"])
+            self.assertEqual(projected["node_order"], ["tiger01"])
+            self.assertEqual(projected["default_node"], "tiger01")
+            self.assertEqual(projected["nodes"],
+                             [dict(id="tiger01", host="itiger01", cpus=8,
+                                   gpu_devices=["allocated:0"])])
+            budgets = prepare.projected_provider_memory_budgets(projected, roles, catalog)
+            self.assertEqual(budgets["provider-0"]["peakBytes"], self.PEAK_BYTES)
+            self.assertEqual(budgets["provider-0"]["peakMiB"], self.PEAK_MIB)
+            self.assertEqual(budgets["provider-0"]["roles"], [self.ROLE])
+            self.assertEqual(budgets["provider-0"]["roleBudgets"][self.ROLE]["weightBytes"],
+                             23622320128)
+            self.assertEqual(budgets["provider-0"]["roleBudgets"][self.ROLE]["workspaceBytes"],
+                             30064771072)
+            self.assertEqual(budgets["provider-0"]["roleBudgets"][self.ROLE]["transientBytes"],
+                             8589934592)
+            self.assertEqual(budgets["provider-0"]["roleBudgets"][self.ROLE]["safetyMargin"], 1.1)
+
+    def test_plan_projects_one_provider_one_gpu_and_the_cache_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            profile, manifest = self.build(root)
+            placement_path, _ = self.placement(root)
+            prefix, _, _ = self.delivery(root)
+            work = root / "work"
+            inventory = [dict(node="itiger01", host="itiger01", state="IDLE",
+                              gresType="h100_80gb", gpuTotal=8, gpuAllocated=0, gpuFree=8)]
+            result, output, errors = self.invoke(
+                self.plan_arguments(root, prefix, profile, manifest, placement_path, work)
+                + ["--plan"], inventory=inventory)
+            self.assertEqual(result, 0, output + errors)
+            plan = json.loads(output)
+            projection = plan["slurm_projection"]
+            self.assertEqual(projection["providerCount"], 1)
+            self.assertEqual(projection["nodes"],
+                             [dict(id="tiger01", host="itiger01", cpus=8,
+                                   gpu_devices=["allocated:0"])])
+            providers = projection["providers"]
+            self.assertEqual([row["id"] for row in providers], ["provider-0"])
+            self.assertEqual(providers[0]["gpu_devices"], ["allocated:0"])
+            self.assertEqual(providers[0]["offerBackend"], "onnxruntime-cuda")
+            self.assertEqual(providers[0]["roles"], [self.ROLE])
+            self.assertEqual(projection["artifactCacheMaxMiB"], 81920)
+            budget = providers[0]["memoryBudget"]
+            self.assertEqual(budget["peakBytes"], self.PEAK_BYTES)
+            self.assertEqual(budget["peakMiB"], self.PEAK_MIB)
+            precheck = projection["gpuPrecheck"]
+            self.assertEqual(precheck["status"], "CANDIDATE")
+            self.assertEqual(precheck["requiredMiB"], self.PEAK_MIB)
+            self.assertEqual(precheck["minimumDeviceMiB"], 81920)
+            self.assertEqual([row["node"] for row in precheck["candidates"]], ["itiger01"])
+            self.assertEqual(precheck["candidates"][0]["memoryTotalMiB"], 81920)
+            self.assertEqual(precheck["candidates"][0]["memoryFreeMiB"], 81920)
+            self.assertEqual(precheck["candidates"][0]["memorySource"],
+                             "gres-type-unallocated")
+            self.assertFalse(work.exists())
+
+    def test_plan_fails_before_writes_without_an_80gib_free_candidate(self):
+        cases = {
+            "draining h100": [dict(node="itiger01", host="itiger01", state="IDLE+DRAIN",
+                                   gresType="h100_80gb", gpuTotal=8, gpuAllocated=0,
+                                   gpuFree=8)],
+            "48gib only": [dict(node="itiger06", host="itiger06", state="MIXED",
+                                gresType="rtx_6000", gpuTotal=8, gpuAllocated=4,
+                                gpuFree=4)],
+            "no free gpu": [dict(node="itiger01", host="itiger01", state="MIXED",
+                                 gresType="h100_80gb", gpuTotal=8, gpuAllocated=8,
+                                 gpuFree=0)],
+            "budget exceeds free memory": [dict(
+                node="itiger01", host="itiger01", state="MIXED", gresType="h100_80gb",
+                gpuTotal=8, gpuAllocated=0, gpuFree=8,
+                memoryFreeMiB=self.PEAK_MIB - 1)],
+        }
+        for label, inventory in cases.items():
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                profile, manifest = self.build(root)
+                placement_path, _ = self.placement(root)
+                prefix, _, _ = self.delivery(root)
+                work = root / "work"
+                result, output, errors = self.invoke(
+                    self.plan_arguments(root, prefix, profile, manifest, placement_path, work)
+                    + ["--plan"], inventory=inventory)
+                self.assertEqual(result, 2, output)
+                self.assertIn("GPU_PRECHECK_FAILED", errors)
+                self.assertFalse(work.exists())
+
+    def test_gpu_precheck_unavailable_is_tolerated_only_in_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            profile, manifest = self.build(root)
+            placement_path, _ = self.placement(root)
+            prefix, _, _ = self.delivery(root)
+            work = root / "work"
+            arguments = self.plan_arguments(root, prefix, profile, manifest,
+                                            placement_path, work)
+            result, output, errors = self.invoke(arguments + ["--plan"], inventory=None)
+            self.assertEqual(result, 0, output + errors)
+            precheck = json.loads(output)["slurm_projection"]["gpuPrecheck"]
+            self.assertEqual(precheck["status"], "UNAVAILABLE")
+            self.assertEqual(precheck["candidates"], [])
+            self.assertFalse(work.exists())
+            # A real preparation cannot prove the window, so it fails before
+            # credentials or a work root exist.
+            result, output, errors = self.invoke(arguments, inventory=None)
+            self.assertEqual(result, 2, output)
+            self.assertIn("GPU_PRECHECK_UNAVAILABLE", errors)
+            self.assertFalse(work.exists())
+
+    def test_scheduler_query_failure_fails_before_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            profile, manifest = self.build(root)
+            placement_path, _ = self.placement(root)
+            prefix, _, _ = self.delivery(root)
+            work = root / "work"
+            output, errors = io.StringIO(), io.StringIO()
+            with patch.object(prepare, "probe_slurm_gpu_inventory",
+                              side_effect=RuntimeError("scontrol exited 1")), \
+                    patch.object(prepare, "reject_ephemeral_work_root"), \
+                    contextlib.redirect_stdout(output), \
+                    contextlib.redirect_stderr(errors):
+                result = prepare.main(
+                    self.plan_arguments(root, prefix, profile, manifest,
+                                        placement_path, work) + ["--plan"])
+            self.assertEqual(result, 2, output.getvalue())
+            self.assertIn("GPU_PRECHECK_FAILED", errors.getvalue())
+            self.assertIn("scontrol exited 1", errors.getvalue())
+            self.assertFalse(work.exists())
+
+    def test_skipped_precheck_is_reported_as_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            profile, manifest = self.build(root)
+            placement_path, _ = self.placement(root)
+            prefix, _, _ = self.delivery(root)
+            work = root / "work"
+            result, output, errors = self.invoke(
+                self.plan_arguments(root, prefix, profile, manifest, placement_path, work)
+                + ["--plan", "--skip-gpu-precheck"], inventory=None)
+            self.assertEqual(result, 0, output + errors)
+            precheck = json.loads(output)["slurm_projection"]["gpuPrecheck"]
+            self.assertEqual(precheck["status"], "SKIPPED")
+            self.assertEqual(precheck["requiredMiB"], self.PEAK_MIB)
+            self.assertFalse(work.exists())
+
+    def test_single_provider_placement_rejects_unsupported_forms(self):
+        def no_providers(placement):
+            placement["providers"] = []
+
+        def three_providers(placement):
+            placement["platform"]["slurm"]["gpu"]["count"] = 3
+            placement["nodes"][0]["gpu_devices"] = [
+                "allocated:0", "allocated:1", "allocated:2"]
+            placement["providers"] = [
+                dict(id="provider-" + str(index), gpu_devices=["allocated:" + str(index)])
+                for index in range(3)]
+
+        def two_gpus_one_provider(placement):
+            placement["platform"]["slurm"]["gpu"]["count"] = 2
+            placement["nodes"][0]["gpu_devices"] = ["allocated:0", "allocated:1"]
+
+        def shared_device(placement):
+            placement["platform"]["slurm"]["gpu"]["count"] = 2
+            placement["nodes"][0]["gpu_devices"] = ["allocated:0", "allocated:1"]
+            placement["providers"] = [
+                dict(id="provider-0", gpu_devices=["allocated:0"]),
+                dict(id="provider-1", gpu_devices=["allocated:0"])]
+
+        def physical_device(placement):
+            placement["providers"][0]["gpu_devices"] = ["0"]
+
+        def beyond_reservation(placement):
+            placement["providers"][0]["gpu_devices"] = ["allocated:1"]
+
+        def undeclared_provider_device(placement):
+            placement["nodes"][0]["gpu_devices"] = []
+
+        def duplicate_provider(placement):
+            placement["platform"]["slurm"]["gpu"]["count"] = 2
+            placement["nodes"][0]["gpu_devices"] = ["allocated:0", "allocated:1"]
+            placement["providers"] = [
+                dict(id="provider-0", gpu_devices=["allocated:0"]),
+                dict(id="provider-0", gpu_devices=["allocated:1"])]
+
+        def two_devices_per_provider(placement):
+            placement["providers"][0]["gpu_devices"] = ["allocated:0", "allocated:1"]
+
+        def wrong_provider_id(placement):
+            placement["providers"][0]["id"] = "provider-1"
+
+        cases = [(no_providers, "PLACEMENT_INVALID"),
+                 (three_providers, "PLACEMENT_INVALID"),
+                 (two_gpus_one_provider, "PLACEMENT_INVALID"),
+                 (shared_device, "DEVICE_REUSED"),
+                 (physical_device, "DEVICE_INVALID"),
+                 (beyond_reservation, "DEVICE_INVALID"),
+                 (undeclared_provider_device, "PLACEMENT_INVALID"),
+                 (duplicate_provider, "PROVIDERS_INVALID"),
+                 (two_devices_per_provider, "PROVIDERS_INVALID"),
+                 (wrong_provider_id, "PROVIDERS_INVALID")]
+        for mutate, message in cases:
+            with self.subTest(message=mutate.__name__), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                placement_path, placement = self.placement(root)
+                mutate(placement)
+                placement_path.write_text(json.dumps(placement))
+                with self.assertRaisesRegex(ValueError, message):
+                    prepare.load_slurm_placement(placement_path)
+
+    def test_projection_requires_matching_profile_and_placement_providers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            one_provider = dict(provider_nodes=["local"], provider_devices={"provider-0": []})
+            placement_path, placement = self.placement(root, gpu_count=2,
+                nodes=[dict(id="tiger01", host="itiger01", cpus=8,
+                            gpu_devices=["allocated:0", "allocated:1"])],
+                providers=[dict(id="provider-0", gpu_devices=["allocated:0"]),
+                           dict(id="provider-1", gpu_devices=["allocated:1"])])
+            effective = prepare.load_slurm_placement(placement_path)
+            with self.assertRaisesRegex(ValueError, "PROVIDER_COUNT_MISMATCH"):
+                prepare.apply_slurm_single_node_projection(one_provider, effective)
+            two_providers = dict(provider_nodes=["local", "local"],
+                                 provider_devices={"provider-0": [], "provider-1": []})
+            single_path, _ = self.placement(root)
+            with self.assertRaisesRegex(ValueError, "PROVIDER_COUNT_MISMATCH"):
+                prepare.apply_slurm_single_node_projection(
+                    two_providers, prepare.load_slurm_placement(single_path))
+
+    def test_role_budget_matches_native_peak_and_rejects_incomplete_profiles(self):
+        catalog = dict(splitter=dict(
+            roles=[self.ROLE],
+            resources_by_role={self.ROLE: dict(backends=["onnxruntime"],
+                                               **self.RESOURCE_PROFILE)}))
+        budgets = prepare.estimated_role_memory_budgets(catalog)
+        self.assertEqual(budgets[self.ROLE]["peakBytes"], self.PEAK_BYTES)
+        self.assertEqual(budgets[self.ROLE]["peakMiB"], self.PEAK_MIB)
+        self.assertEqual(budgets[self.ROLE]["safetyMargin"], 1.1)
+        broken = [
+            ("transient_bytes", None),
+            ("transient_bytes", -1),
+            ("safety_margin", 0.5),
+            ("safety_margin", True),
+            ("weight_bytes", True),
+        ]
+        for field, value in broken:
+            with self.subTest(field=field, value=value):
+                row = dict(backends=["onnxruntime"], **self.RESOURCE_PROFILE)
+                if value is None:
+                    row.pop(field)
+                else:
+                    row[field] = value
+                self.assertEqual(prepare.estimated_role_memory_budgets(dict(
+                    splitter=dict(roles=[self.ROLE],
+                                  resources_by_role={self.ROLE: row}))), {})
+
+    def test_candidate_selection_requires_state_slot_memory_and_budget(self):
+        inventory = [
+            dict(node="h100-idle", state="IDLE", gresType="h100_80gb",
+                 gpuTotal=8, gpuAllocated=0, gpuFree=8),
+            dict(node="h100-drain", state="IDLE+DRAIN", gresType="h100_80gb",
+                 gpuTotal=8, gpuAllocated=0, gpuFree=8),
+            dict(node="h100-full", state="MIXED", gresType="h100_80gb",
+                 gpuTotal=8, gpuAllocated=8, gpuFree=0),
+            dict(node="h100-small-free", state="MIXED", gresType="h100_80gb",
+                 gpuTotal=8, gpuAllocated=0, gpuFree=8,
+                 memoryFreeMiB=self.PEAK_MIB - 1),
+            dict(node="rtx-48gib", state="MIXED", gresType="rtx_6000",
+                 gpuTotal=8, gpuAllocated=4, gpuFree=4),
+            dict(node="unknown-type", state="MIXED", gresType=None,
+                 gpuTotal=8, gpuAllocated=0, gpuFree=8),
+        ]
+        candidates, rejected = prepare.select_gpu_candidates(inventory, self.PEAK_MIB)
+        self.assertEqual([row["node"] for row in candidates], ["h100-idle"])
+        self.assertEqual({row["node"] for row in rejected},
+                         {"h100-drain", "h100-full", "h100-small-free",
+                          "rtx-48gib", "unknown-type"})
+
+    def test_scontrol_node_parser_reads_gres_state_and_allocation(self):
+        text = (
+            "NodeName=itiger01 Arch=x86_64\n"
+            "   Gres=gpu:h100_80gb:8(S:0-1)\n"
+            "   State=IDLE+DRAIN\n"
+            "   CfgTRES=cpu=64,mem=773000M,billing=64,gres/gpu=8,gres/gpu:h100_80gb=8\n"
+            "   AllocTRES=\n"
+            "\n"
+            "NodeName=itiger06 Arch=x86_64\n"
+            "   Gres=gpu:rtx_6000:8(S:0-1)\n"
+            "   State=MIXED\n"
+            "   CfgTRES=cpu=64,mem=515000M,billing=64,gres/gpu=8,gres/gpu:rtx_6000=8\n"
+            "   AllocTRES=cpu=34,mem=140G,gres/gpu=4,gres/gpu:rtx_6000=4\n")
+        rows = {row["node"]: row for row in prepare.parse_scontrol_show_node(text)}
+        self.assertEqual(set(rows), {"itiger01", "itiger06"})
+        self.assertEqual(rows["itiger01"]["gresType"], "h100_80gb")
+        self.assertEqual(rows["itiger01"]["gpuTotal"], 8)
+        self.assertEqual(rows["itiger01"]["gpuAllocated"], 0)
+        self.assertEqual(rows["itiger01"]["gpuFree"], 8)
+        self.assertEqual(rows["itiger01"]["state"], "IDLE+DRAIN")
+        self.assertEqual(rows["itiger06"]["gresType"], "rtx_6000")
+        self.assertEqual(rows["itiger06"]["gpuAllocated"], 4)
+        self.assertEqual(rows["itiger06"]["gpuFree"], 4)
+
+    def test_nvidia_smi_memory_parser_ignores_unrelated_csv(self):
+        rows = prepare.parse_nvidia_smi_memory(
+            "0, 81559, 80000\n1, 81559, 100\n[Not Supported]\n")
+        self.assertEqual(rows, [dict(index=0, totalMiB=81559, freeMiB=80000),
+                                dict(index=1, totalMiB=81559, freeMiB=100)])
+
+
 if __name__ == '__main__':
     unittest.main()
