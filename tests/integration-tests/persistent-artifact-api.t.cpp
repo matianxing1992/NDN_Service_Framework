@@ -4084,6 +4084,11 @@ BOOST_AUTO_TEST_CASE(MultiPartPublicationSurvivesARealRepoRestart)
       BOOST_REQUIRE_EQUAL(plaintext.size(), original.size());
       BOOST_CHECK_MESSAGE(std::equal(plaintext.begin(), plaintext.end(), original.begin()),
                           "object=" << key << " size=" << plaintext.size());
+      // A part key that does not match the sealed object must never decrypt.
+      auto wrongKey = partHandle;
+      wrongKey.masterKey.front() ^= 1;
+      BOOST_CHECK_THROW(di::nativeReadStoredModelObject(wrongKey, catalog, object.first, io),
+                        std::runtime_error);
     }
   }
 }
