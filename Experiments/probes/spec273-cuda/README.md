@@ -39,6 +39,19 @@ srun -p bigTiger --gres=gpu:1 -N1 -n1 --time=00:03:00 \
 Observed on itiger10 (RTX 5000 Ada, driver 560.28.03):
 `QUANT_GEMM_PROBE m=4 n=64 k=64 fp8_mismatch=0 fp4_mismatch=0`.
 
+`kernels_link_probe.cu` links the product kernel source
+(`NDNSF-DistributedInference/cpp/adapters/deepseek/cuda/deepseek-v41-cuda-kernels.cu`)
+and exercises its exported C ABI:
+
+```bash
+apptainer exec "$SIF" nvcc -arch=sm_89 -O2 -o kernels-link-probe \
+  kernels_link_probe.cu deepseek-v41-cuda-kernels.cu
+srun -p bigTiger --gres=gpu:1 -N1 -n1 --time=00:03:00 \
+  apptainer exec --nv "$SIF" ./kernels-link-probe
+```
+
+Observed: `KERNELS_LINK_PROBE gather_mismatch=0 fp8_mismatch=0 fp4_mismatch=0`.
+
 This probe is an experiment boundary, not the product custom operator: it does
 not load through ORT, does not use the 203 GB table and does not cover the FP8
 or FP4 GEMM kernels.
