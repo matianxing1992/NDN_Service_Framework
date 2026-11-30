@@ -496,7 +496,10 @@ std::vector<DeepSeekV41CarriedPlanSlot>
 nativeDeepSeekCarriedPlanSlots(const DeepSeekV41Facts& facts, std::uint64_t cut,
                                const std::map<std::string,
                                  std::pair<std::uint64_t, std::uint64_t>>& roleRanges,
-                               const std::map<std::string, std::set<std::string>>& roleOutputs)
+                               const std::map<std::string,
+                                 std::map<std::string, DeepSeekV41CarriedOutputContract>>& roleOutputs,
+                               const std::map<std::string, std::vector<std::string>>&
+                                 carriedPhysicalOutputs)
 {
   std::vector<DeepSeekV41CarriedPlanSlot> result;
   if (cut == 0)
@@ -526,22 +529,29 @@ nativeDeepSeekCarriedPlanSlots(const DeepSeekV41Facts& facts, std::uint64_t cut,
     if (consumerRoles.size() != 1)
       fail("carried tensor '" + std::string(toString(entry.kind)) +
            "' crosses more than one pipeline boundary");
-    const std::string name =
-      std::string("carried.") + toString(entry.kind) + "." +
-      std::to_string(entry.producerLayer);
-    if (!names.insert(name).second)
-      fail("carried tensor name '" + name + "' is declared twice");
+    const std::string key =
+      std::string(toString(entry.kind)) + "." + std::to_string(entry.producerLayer);
+    const auto physical = carriedPhysicalOutputs.find(key);
+    if (physical == carriedPhysicalOutputs.end() || physical->second.empty())
+      fail("C14 assembly wiring pending: no exported output for carried '" + key + "'");
     const auto outputs = roleOutputs.find(producerRole);
-    if (outputs == roleOutputs.end() || outputs->second.count(name) == 0)
-      fail("C14 assembly wiring pending: producer role '" + producerRole +
-           "' does not expose the carried output '" + name + "'");
-    DeepSeekV41CarriedPlanSlot slot;
-    slot.name = name;
-    slot.dtype = entry.dtype;
-    slot.shape = entry.shape;
-    slot.producerRole = producerRole;
-    slot.consumerRoles = std::move(consumerRoles);
-    result.push_back(std::move(slot));
+    if (outputs == roleOutputs.end())
+      fail("producer role '" + producerRole + "' has no sealed output contract");
+    for (const auto& name : physical->second) {
+      if (!names.insert(name).second)
+        fail("carried tensor output '" + name + "' is mapped twice");
+      const auto contract = outputs->second.find(name);
+      if (contract == outputs->second.end())
+        fail("C14 assembly wiring pending: producer role '" + producerRole +
+             "' does not expose the carried output '" + name + "'");
+      DeepSeekV41CarriedPlanSlot slot;
+      slot.name = name;
+      slot.dtype = contract->second.dtype;
+      slot.shape = contract->second.shape;
+      slot.producerRole = producerRole;
+      slot.consumerRoles = consumerRoles;
+      result.push_back(std::move(slot));
+    }
   }
   return result;
 }
@@ -1193,7 +1203,8 @@ DeepSeekV41ExecutionPlan
 buildDeepSeekV41ExecutionPlan(const DeepSeekV41Facts& facts,
                               const NativeSplitCandidate& candidate,
                               const std::vector<NativeSelectionRoleV3>& roles,
-                              const std::string& serviceName)
+                              const std::string& serviceName,
+                              const NativeStateTensorMapping* stateMapping)
 {
   if (serviceName.empty())
     fail("execution plan service name is empty");
@@ -1369,18 +1380,81 @@ buildDeepSeekV41ExecutionPlan(const DeepSeekV41Facts& facts,
   // the consumer step and a step-bound dependency from the owner step. The
   // owner output must already be exposed by its sealed assembly; otherwise the
   // plan fails closed instead of inventing an unbacked remote tensor.
-  if (plan.roles.size() == 2) {
+  if (plan.roles.size() == 2 && !facts.carriedState.empty()) {
+    if (stateMapping == nullptr)
+      fail("C14 assembly wiring pending: carried state requires the sealed state mapping");
     std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> roleRanges;
-    std::map<std::string, std::set<std::string>> roleOutputs;
+    std::map<std::string, std::map<std::string, DeepSeekV41CarriedOutputContract>> roleOutputs;
     for (const auto& roleName : plan.roles) {
       const auto& role = preparedRole(roles, roleName);
       roleRanges.emplace(roleName, std::make_pair(role.layerBegin, role.layerEnd));
       auto& outputs = roleOutputs[roleName];
-      for (const auto& port : role.expectedOutputs)
-        outputs.insert(port.name);
+      for (const auto& port : role.expectedOutputs) {
+        DeepSeekV41CarriedOutputContract contract;
+        contract.dtype = port.dtype;
+        for (const auto& dimension : port.shape) {
+          if (const auto* value = std::get_if<std::int64_t>(&dimension))
+            contract.shape.push_back(*value);
+          else
+            fail("carried output '" + port.name + "' has a non-integer dimension");
+        }
+        outputs.emplace(port.name, std::move(contract));
+      }
     }
     const auto cut = preparedRole(roles, plan.roles.front()).layerEnd;
-    const auto carried = nativeDeepSeekCarriedPlanSlots(facts, cut, roleRanges, roleOutputs);
+    // Physical successor tensors of the carried state: the owner assembly already
+    // exposes every state successor as an extra output, so the mapping is the
+    // sealed state-output table of the producer role.
+    std::map<std::string, std::vector<std::string>> carriedPhysical;
+    for (const auto& entry : facts.carriedState) {
+      std::string suffix;
+      switch (entry.kind) {
+      case DeepSeekV41CarriedTensorKind::COMPRESS_KV: suffix = ".compress_kv"; break;
+      case DeepSeekV41CarriedTensorKind::INDEX_K: suffix = ".index_k"; break;
+      case DeepSeekV41CarriedTensorKind::TOPK_IDX: suffix = ".topk_idx"; break;
+      case DeepSeekV41CarriedTensorKind::CANDIDATE_MASK: suffix = ".candidate_mask"; break;
+      case DeepSeekV41CarriedTensorKind::COUNTERS: suffix = ""; break;
+      }
+      const auto& producerLayer = facts.layerAt(entry.producerLayer);
+      std::vector<std::string> slotNames;
+      if (entry.kind == DeepSeekV41CarriedTensorKind::COUNTERS) {
+        slotNames = entry.counters;
+      }
+      else {
+        for (const auto& slot : producerLayer.stateSlots) {
+          if (slot.name.size() >= suffix.size() &&
+              slot.name.compare(slot.name.size() - suffix.size(), suffix.size(), suffix) == 0)
+            slotNames.push_back(slot.name);
+        }
+        if (slotNames.empty())
+          fail("C14 assembly wiring pending: producer layer has no '" + suffix +
+               "' state slot for the carried tensor");
+      }
+      std::vector<std::string>& physical =
+        carriedPhysical[std::string(toString(entry.kind)) + "." +
+                        std::to_string(entry.producerLayer)];
+      const std::string producerRole = [&] {
+        for (const auto& roleName : plan.roles) {
+          const auto& role = preparedRole(roles, roleName);
+          if (entry.producerLayer >= role.layerBegin && entry.producerLayer < role.layerEnd)
+            return roleName;
+        }
+        fail("carried producer layer has no plan role");
+        throw std::logic_error("unreachable");
+      }();
+      const auto outputs = stateMapping->outputs.find(producerRole);
+      if (outputs == stateMapping->outputs.end())
+        fail("C14 assembly wiring pending: state map has no outputs for the producer role");
+      for (const auto& slotName : slotNames) {
+        const auto mapped = outputs->second.find(slotName);
+        if (mapped == outputs->second.end() || mapped->second.empty())
+          fail("C14 assembly wiring pending: state map exposes no output for slot '" +
+               slotName + "'");
+        physical.insert(physical.end(), mapped->second.begin(), mapped->second.end());
+      }
+    }
+    const auto carried = nativeDeepSeekCarriedPlanSlots(facts, cut, roleRanges, roleOutputs,
+                                                        carriedPhysical);
     for (const auto& slot : carried) {
       auto& producerStep = [&] () -> NativeExecutionStepSpec& {
         for (auto& step : plan.steps) {

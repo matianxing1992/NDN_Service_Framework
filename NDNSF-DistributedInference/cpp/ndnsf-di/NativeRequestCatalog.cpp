@@ -1527,7 +1527,8 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
                                                  result.stateMapping, roles);
       auto sealed = deepseek::buildDeepSeekV41ExecutionPlan(
         facts, bound, roles, bound.executionPlan.modelName.empty()
-          ? result.model.descriptor.modelName : bound.executionPlan.modelName);
+          ? result.model.descriptor.modelName : bound.executionPlan.modelName,
+        &result.stateMapping);
       bound.executionPlan = std::move(sealed.plan);
       bound.candidateDigest = bound.computedDigest();
       bound.validate(result.model.graph);

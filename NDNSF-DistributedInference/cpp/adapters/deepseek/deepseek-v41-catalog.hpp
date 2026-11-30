@@ -52,19 +52,31 @@ struct DeepSeekV41CarriedPlanSlot
   std::vector<std::string> consumerRoles;
 };
 
+/** Typed contract of one role output tensor. */
+struct DeepSeekV41CarriedOutputContract
+{
+  std::string dtype;
+  std::vector<std::int64_t> shape;
+};
+
 /** Derive the remote carried slots of one cut from the facts.
  *
  * `roleRanges` maps role name to its half-open layer interval; `roleOutputs`
- * names the typed outputs each role's sealed assembly exposes. A crossing
- * carried tensor must already be exposed by the producer role (owner extra
- * output); when it is not, the caller fails closed instead of inventing an
- * unbacked remote slot.
+ * names the typed outputs each role's sealed assembly exposes;
+ * `carriedPhysicalOutputs` maps the logical carried key
+ * (`<kind>.<producerLayer>`) to the physical successor tensors the owner
+ * assembly exposes for it. A crossing carried tensor must already be exposed by
+ * the producer role (owner extra output); when it is not, the caller fails
+ * closed instead of inventing an unbacked remote slot.
  */
 std::vector<DeepSeekV41CarriedPlanSlot>
 nativeDeepSeekCarriedPlanSlots(const DeepSeekV41Facts& facts, std::uint64_t cut,
                                const std::map<std::string,
                                  std::pair<std::uint64_t, std::uint64_t>>& roleRanges,
-                               const std::map<std::string, std::set<std::string>>& roleOutputs);
+                               const std::map<std::string,
+                                 std::map<std::string, DeepSeekV41CarriedOutputContract>>& roleOutputs,
+                               const std::map<std::string, std::vector<std::string>>&
+                                 carriedPhysicalOutputs);
 
 /** Declared tensor-parallel geometry of one DeepSeek catalog splitter.
  *
@@ -224,7 +236,8 @@ DeepSeekV41ExecutionPlan
 buildDeepSeekV41ExecutionPlan(const DeepSeekV41Facts& facts,
                               const NativeSplitCandidate& candidate,
                               const std::vector<NativeSelectionRoleV3>& roles,
-                              const std::string& serviceName);
+                              const std::string& serviceName,
+                              const NativeStateTensorMapping* stateMapping = nullptr);
 
 /** Bind one TOKEN_FEEDBACK control edge per token-consuming role.
  *

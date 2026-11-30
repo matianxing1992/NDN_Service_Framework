@@ -256,11 +256,16 @@ BOOST_AUTO_TEST_CASE(CarriedSlotsCrossTheDeclaredCut)
     factsJson(compressClosure(), true, "[1,2,3]"));
   const std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> ranges = {
     {"stage0", {0, 2}}, {"stage1", {2, 4}}};
-  const std::map<std::string, std::set<std::string>> outputs = {
-    {"stage0", {"carried.compress_kv.1", "carried.index_k.1"}},
+  using Contracts = std::map<std::string, DeepSeekV41CarriedOutputContract>;
+  const std::map<std::string, Contracts> outputs = {
+    {"stage0", {{"role0.layer1.compress_kv.next", {"bfloat16", {4, 64}}},
+                {"role0.layer1.index_k.next", {"bfloat16", {4, 32}}}}},
     {"stage1", {}}};
+  const std::map<std::string, std::vector<std::string>> physical = {
+    {"compress_kv.1", {"role0.layer1.compress_kv.next"}},
+    {"index_k.1", {"role0.layer1.index_k.next"}}};
 
-  const auto slots = nativeDeepSeekCarriedPlanSlots(facts, 2, ranges, outputs);
+  const auto slots = nativeDeepSeekCarriedPlanSlots(facts, 2, ranges, outputs, physical);
   BOOST_REQUIRE_EQUAL(slots.size(), 2u);
   std::set<std::string> names;
   for (const auto& slot : slots) {
@@ -269,24 +274,36 @@ BOOST_AUTO_TEST_CASE(CarriedSlotsCrossTheDeclaredCut)
     BOOST_REQUIRE_EQUAL(slot.consumerRoles.size(), 1u);
     BOOST_CHECK_EQUAL(slot.consumerRoles.front(), "stage1");
     BOOST_CHECK_EQUAL(slot.dtype, "bfloat16");
-    BOOST_CHECK(!slot.shape.empty());
+    BOOST_REQUIRE_EQUAL(slot.shape.size(), 2u);
   }
-  BOOST_CHECK(names.count("carried.compress_kv.1") == 1);
-  BOOST_CHECK(names.count("carried.index_k.1") == 1);
+  BOOST_CHECK(names.count("role0.layer1.compress_kv.next") == 1);
+  BOOST_CHECK(names.count("role0.layer1.index_k.next") == 1);
 
   // A cut that keeps the consumers in the owner's role needs no remote slot.
-  const auto sameRole = nativeDeepSeekCarriedPlanSlots(facts, 1,
-    {{"stage0", {0, 4}}}, {{"stage0", {"carried.compress_kv.1",
-                                       "carried.index_k.1"}}});
+  const auto sameRole = nativeDeepSeekCarriedPlanSlots(facts, 1, {{"stage0", {0, 4}}},
+    {{"stage0", {{"role0.layer1.compress_kv.next", {"bfloat16", {4, 64}}},
+                 {"role0.layer1.index_k.next", {"bfloat16", {4, 32}}}}}},
+    physical);
   BOOST_CHECK(sameRole.empty());
 
-  // Missing owner output fails closed instead of inventing a remote tensor.
-  BOOST_CHECK_EXCEPTION(nativeDeepSeekCarriedPlanSlots(facts, 2, ranges, {{"stage0", {}}}),
-                        std::invalid_argument,
-                        [](const std::exception& error) {
-                          return std::string(error.what()).find(
-                                   "assembly wiring pending") != std::string::npos;
-                        });
+  // Missing exported carried output fails closed instead of inventing a tensor.
+  BOOST_CHECK_EXCEPTION(
+    nativeDeepSeekCarriedPlanSlots(facts, 2, ranges, outputs, {}),
+    std::invalid_argument,
+    [](const std::exception& error) {
+      return std::string(error.what()).find("assembly wiring pending") != std::string::npos;
+    });
+
+  // A mapped physical tensor the owner does not expose also fails closed.
+  auto wrongPhysical = physical;
+  wrongPhysical["compress_kv.1"] = {"role0.layer1.compress_kv.next", "role0.missing.next"};
+  BOOST_CHECK_EXCEPTION(
+    nativeDeepSeekCarriedPlanSlots(facts, 2, ranges, outputs, wrongPhysical),
+    std::invalid_argument,
+    [](const std::exception& error) {
+      return std::string(error.what()).find("does not expose the carried output") !=
+             std::string::npos;
+    });
 }
 
 BOOST_AUTO_TEST_SUITE_END()
