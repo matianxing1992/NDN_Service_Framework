@@ -486,6 +486,7 @@ nativeDeepSeekTensorDegrees(const DeepSeekV41Facts& facts, const NativeJson& spl
   if (!artifactsJson->is_object() ||
       artifactsJson->size() != expectedRoles.size())
     fail("splitter.rank_artifact_digests_by_role does not cover every rank role");
+  std::set<std::string> seenDigests;
   for (const auto& rankRole : expectedRoles) {
     const auto entry = artifactsJson->find(rankRole);
     if (entry == artifactsJson->end() || !entry->is_array() || entry->size() != 1)
@@ -494,6 +495,10 @@ nativeDeepSeekTensorDegrees(const DeepSeekV41Facts& facts, const NativeJson& spl
     if (!entry->front().is_string() || !looksLikeDigest(entry->front().get<std::string>()))
       fail("splitter.rank_artifact_digests_by_role has a non-digest artifact for '" +
            rankRole + "'");
+    // Every rank executes a different weight slice, so two rank roles sharing
+    // one artifact digest would silently execute the same weights twice.
+    if (!seenDigests.insert(entry->front().get<std::string>()).second)
+      fail("splitter.rank_artifact_digests_by_role reuses one artifact digest across ranks");
     result.artifactDigestsByRankRole.emplace(
       rankRole, std::vector<std::string>{entry->front().get<std::string>()});
   }

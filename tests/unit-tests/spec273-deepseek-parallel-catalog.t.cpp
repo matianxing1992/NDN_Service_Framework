@@ -93,8 +93,9 @@ artifactsFor(std::uint64_t degree)
     return value;
   }
   for (std::uint64_t rank = 0; rank < degree; ++rank) {
+    // Each rank executes its own weight slice, so the digests must differ.
     value[roles.front() + "#" + std::to_string(rank)] =
-      NativeJson::array({digest('a')});
+      NativeJson::array({digest("0123456789abcdef"[rank % 16])});
   }
   return value;
 }
@@ -185,6 +186,13 @@ BOOST_AUTO_TEST_CASE(RankArtifactTableMustMatchTheRankRoles)
   auto bad = artifactsFor(2);
   bad[roles.front() + "#0"] = NativeJson::array({"not-a-digest"});
   expectFailure(factsJson(true), splitter(2, bad), "non-digest artifact");
+
+  // Two ranks may not reuse one artifact digest: each rank executes its own
+  // weight slice.
+  auto duplicateDigest = artifactsFor(2);
+  duplicateDigest[roles.front() + "#1"] = duplicateDigest[roles.front() + "#0"];
+  expectFailure(factsJson(true), splitter(2, duplicateDigest),
+                "reuses one artifact digest across ranks");
 
   // Artifact table without the degree declaration.
   NativeJson noDegree{{"kind", "DEEPSEEK_V41"},
