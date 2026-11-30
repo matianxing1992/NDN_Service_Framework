@@ -979,4 +979,47 @@ BOOST_AUTO_TEST_CASE(SelectedPartReadsOnlyItsDurableObjects)
                     std::exception);
 }
 
+
+BOOST_AUTO_TEST_CASE(MetadataReopenReconcilesTheAuthenticatedModelDigest)
+{
+  const auto manifest = makeManifest();
+  MemoryRepository repository;
+  const auto io = repository.io();
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  const auto meta = nativePublishStoredModelManifest(
+    keys, ndn::Name("/ndnsf/spec273/publisher"), ndn::Name("/ndnsf/spec273/repo"),
+    ndn::Name("/ndnsf/spec273/publisher/model/meta"), manifest, io);
+  const auto opened = nativeOpenStoredModelMetadata(meta.publication.handle, repository.io());
+  BOOST_CHECK_EQUAL(opened.modelDigest, manifest.modelDigest);
+  BOOST_CHECK_EQUAL(opened.rootName, meta.publication.handle.rootName);
+  BOOST_CHECK_EQUAL(opened.rootWireDigest, meta.publication.handle.rootWireDigest);
+
+  // Craft a meta-shaped publication whose authenticated catalog model digest
+  // differs from the decoded manifest: the reopen must reject it.
+  const auto manifestWire = nativeEncodeStoredModelManifest(manifest);
+  const std::vector<std::uint8_t> manifestPayload(manifestWire.begin(), manifestWire.end());
+  std::uint64_t counter = 0;
+  const std::vector<std::string> ids = {"meta-catalog", "manifest"};
+  const auto conflicting = nativePublishStoredModel(
+    keys, ndn::Name("/ndnsf/spec273/publisher"), ndn::Name("/ndnsf/spec273/repo"),
+    ndn::Name("/ndnsf/spec273/publisher/model/meta-conflict"), digest('9'), "meta-catalog",
+    "manifest", [&] () -> std::optional<NativeStoredModelInput> {
+      if (counter >= ids.size())
+        return std::nullopt;
+      NativeStoredModelInput input;
+      input.id = ids.at(counter++);
+      if (input.id == "manifest")
+        input.plaintext = manifestPayload;
+      else
+        input.plaintext = {'{', '}'};
+      return input;
+    }, io);
+  BOOST_CHECK_EXCEPTION(
+    nativeOpenStoredModelMetadata(conflicting.handle, repository.io()),
+    StoredModelManifestError,
+    [](const std::exception& error) {
+      return std::string(error.what()).find("MODEL_DIGEST_MISMATCH") != std::string::npos;
+    });
+}
+
 BOOST_AUTO_TEST_SUITE_END()

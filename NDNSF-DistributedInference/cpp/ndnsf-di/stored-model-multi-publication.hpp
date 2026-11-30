@@ -55,6 +55,11 @@ nativeLoadStoredModelManifest(const NativeStoredModelHandle& handle,
 struct NativeStoredPreparedModelMetadata
 {
   NativeStoredModelManifest manifest;
+  /** Model digest authenticated by the meta catalog (must equal the manifest's). */
+  std::string modelDigest;
+  /** Root identity of the authenticated meta publication. */
+  ndn::Name rootName;
+  std::string rootWireDigest;
   std::string manifestDigest;
   /** Object Name URIs decoded from the fetched meta wires, in read order. */
   std::vector<std::string> readObjectNames;

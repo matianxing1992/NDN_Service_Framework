@@ -330,6 +330,40 @@ nativePublishStoredModelManifest(ndn::KeyChain& keyChain, const ndn::Name& produ
   return result;
 }
 
+namespace {
+
+NativeStoredModelManifest
+decodeStoredModelManifest(const NativeStoredModelHandle& handle,
+                          const NativeStoredModelCatalog& catalog,
+                          const NativeStoredModelPacketIo& io)
+{
+  const auto& objects = catalog.objects();
+  const auto found = objects.find(STORED_MODEL_MANIFEST_OBJECT_ID);
+  if (found == objects.end())
+    fail("DI_STORED_MANIFEST_OBJECT_MISSING", "meta part has no manifest object");
+  if (objects.size() != 2 ||
+      objects.count(STORED_MODEL_MANIFEST_CATALOG_ID) != 1 ||
+      objects.count(STORED_MODEL_MANIFEST_OBJECT_ID) != 1)
+    fail("DI_STORED_MANIFEST_PART_SHAPE",
+         "meta part must carry exactly the catalog and manifest objects");
+  if (found->second.object.plaintextBytes > MAX_MANIFEST_OBJECT_BYTES)
+    fail("DI_STORED_MANIFEST_OVERSIZED", "manifest object exceeds the byte limit");
+  const auto plaintext =
+    nativeReadStoredModelObject(handle, catalog, STORED_MODEL_MANIFEST_OBJECT_ID, io);
+  const std::string wire(plaintext.begin(), plaintext.end());
+  return nativeDecodeStoredModelManifest(wire, MAX_MANIFEST_OBJECT_BYTES);
+}
+
+} // namespace
+
+NativeStoredModelManifest
+nativeLoadStoredModelManifest(const NativeStoredModelHandle& handle,
+                              const NativeStoredModelPacketIo& io)
+{
+  const auto catalog = nativeLoadStoredModelCatalog(handle, io);
+  return decodeStoredModelManifest(handle, catalog, io);
+}
+
 NativeStoredPreparedModelMetadata
 nativeOpenStoredModelMetadata(const NativeStoredModelHandle& handle,
                               const NativeStoredModelPacketIo& io)
@@ -354,32 +388,23 @@ nativeOpenStoredModelMetadata(const NativeStoredModelHandle& handle,
     }
     return wires;
   };
-  metadata.manifest = nativeLoadStoredModelManifest(handle, traced);
+  const auto catalog = nativeLoadStoredModelCatalog(handle, traced);
+  metadata.manifest = decodeStoredModelManifest(handle, catalog, traced);
   metadata.manifestDigest = nativeStoredModelManifestDigest(metadata.manifest);
+  // Reconcile the decoded manifest with the authenticated meta catalog and the
+  // trust anchor: a manifest whose model digest or root identity differs from
+  // the sealed publication is never accepted as the readable metadata.
+  metadata.modelDigest = catalog.modelDigest();
+  metadata.rootName = catalog.publication().rootName;
+  metadata.rootWireDigest = catalog.publication().rootWireDigest;
+  if (metadata.manifest.modelDigest != metadata.modelDigest)
+    fail("DI_STORED_METADATA_MODEL_DIGEST_MISMATCH",
+         "manifest model digest differs from the authenticated meta catalog");
+  if (metadata.rootName != handle.rootName ||
+      metadata.rootWireDigest != handle.rootWireDigest)
+    fail("DI_STORED_METADATA_ROOT_MISMATCH",
+         "meta publication root differs from the private handle");
   return metadata;
-}
-
-NativeStoredModelManifest
-nativeLoadStoredModelManifest(const NativeStoredModelHandle& handle,
-                              const NativeStoredModelPacketIo& io)
-{
-  const auto catalog = nativeLoadStoredModelCatalog(handle, io);
-  const auto& objects = catalog.objects();
-  const auto found = objects.find(STORED_MODEL_MANIFEST_OBJECT_ID);
-  if (found == objects.end())
-    fail("DI_STORED_MANIFEST_OBJECT_MISSING", "meta part has no manifest object");
-  if (objects.size() != 2 ||
-      objects.count(STORED_MODEL_MANIFEST_CATALOG_ID) != 1 ||
-      objects.count(STORED_MODEL_MANIFEST_OBJECT_ID) != 1)
-    fail("DI_STORED_MANIFEST_PART_SHAPE",
-         "meta part must carry exactly the catalog and manifest objects");
-
-  if (found->second.object.plaintextBytes > MAX_MANIFEST_OBJECT_BYTES)
-    fail("DI_STORED_MANIFEST_OVERSIZED", "manifest object exceeds the byte limit");
-  const auto plaintext =
-    nativeReadStoredModelObject(handle, catalog, STORED_MODEL_MANIFEST_OBJECT_ID, io);
-  const std::string wire(plaintext.begin(), plaintext.end());
-  return nativeDecodeStoredModelManifest(wire, MAX_MANIFEST_OBJECT_BYTES);
 }
 
 } // namespace ndnsf::di
