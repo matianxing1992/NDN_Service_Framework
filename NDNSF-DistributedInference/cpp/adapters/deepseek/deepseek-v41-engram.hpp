@@ -25,9 +25,11 @@ struct DeepSeekV41EngramGatherSpec
   std::uint64_t rowBegin = 0;
   std::uint64_t rowEnd = 0;
   std::uint64_t rowExtent = 0;
-  /** Gather bounds enforced per token. */
+  /** Gather bounds of the frozen C13 ABI: 24 rows, 6,336 packed bytes and
+   *  12,288 output bytes per token per layer. */
   std::uint64_t rowsPerTokenMax = 0;
-  std::uint64_t bytesPerTokenMax = 0;
+  std::uint64_t encodedBytesPerToken = 0;
+  std::uint64_t outputBytesPerToken = 0;
 };
 
 /** Derive the Engram placement of one degree from the sealed facts.

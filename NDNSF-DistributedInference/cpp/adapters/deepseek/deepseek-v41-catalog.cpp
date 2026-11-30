@@ -1471,7 +1471,18 @@ buildDeepSeekV41ExecutionPlan(const DeepSeekV41Facts& facts,
         output.shape.emplace_back(dimension);
       output.layoutDigest = nativePlanningDigest("deepseek-v41/carried/" + slot.name);
       output.source = "LOCAL_STEP";
-      producerStep.outputSlots.push_back(std::move(output));
+      const auto existingOutput = std::find_if(producerStep.outputSlots.begin(),
+        producerStep.outputSlots.end(), [&slot] (const NativeStepSlotSpec& existing) {
+          return existing.slotId == slot.name;
+        });
+      if (existingOutput != producerStep.outputSlots.end()) {
+        if (existingOutput->source != "LOCAL_STEP" || existingOutput->dtype != output.dtype ||
+            existingOutput->shape != output.shape)
+          fail("carried output '" + slot.name + "' conflicts with the sealed owner output");
+      }
+      else {
+        producerStep.outputSlots.push_back(std::move(output));
+      }
       for (const auto& consumerRole : slot.consumerRoles) {
         auto& consumerStep = [&] () -> NativeExecutionStepSpec& {
           for (auto& step : plan.steps) {
@@ -1490,7 +1501,21 @@ buildDeepSeekV41ExecutionPlan(const DeepSeekV41Facts& facts,
         input.source = "REMOTE_STEP";
         input.producerStepId = slot.producerRole + "/call/0";
         input.producerSlotId = slot.name;
-        consumerStep.inputSlots.push_back(std::move(input));
+        const auto existingInput = std::find_if(consumerStep.inputSlots.begin(),
+          consumerStep.inputSlots.end(), [&slot] (const NativeStepSlotSpec& existing) {
+            return existing.slotId == slot.name;
+          });
+        if (existingInput != consumerStep.inputSlots.end()) {
+          if (existingInput->source != "REMOTE_STEP" ||
+              existingInput->producerStepId != input.producerStepId ||
+              existingInput->producerSlotId != input.producerSlotId ||
+              existingInput->dtype != input.dtype || existingInput->shape != input.shape)
+            fail("carried input '" + slot.name +
+                 "' conflicts with the sealed consumer input");
+        }
+        else {
+          consumerStep.inputSlots.push_back(std::move(input));
+        }
 
         NativeDependencySpec dependency;
         dependency.keyScope = "deepseek-v41-carried/" + slot.name;

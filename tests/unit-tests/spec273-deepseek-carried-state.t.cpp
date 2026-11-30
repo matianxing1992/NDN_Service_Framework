@@ -364,4 +364,18 @@ BOOST_AUTO_TEST_CASE(CarriedEpochGateRollbackKeepsCommittedState)
   BOOST_CHECK(gate.consumed(1, "compress_kv.1"));
 }
 
+
+BOOST_AUTO_TEST_CASE(BooleanMaskStateIsAcceptedByTheFacts)
+{
+  // C14 candidate masks are bool; the sealed state/tensor dtype whitelist must
+  // accept that format.
+  std::string json = factsJson("", true, "[1]");
+  const auto position = json.find("\"dtype\":\"int64\"");
+  BOOST_REQUIRE(position != std::string::npos);
+  json.replace(position, std::string("\"dtype\":\"int64\"").size(),
+               "\"dtype\":\"bool\"");
+  const auto facts = DeepSeekV41Facts::fromJson(json);
+  BOOST_CHECK_EQUAL(facts.digest(), DeepSeekV41Facts::fromJson(facts.canonicalJson()).digest());
+}
+
 BOOST_AUTO_TEST_SUITE_END()

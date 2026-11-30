@@ -89,13 +89,14 @@ BOOST_AUTO_TEST_CASE(HostGatherSharesOneModuleAcrossRanks)
   const auto& spec = plan.front();
   BOOST_CHECK_EQUAL(spec.layer, 1u);
   BOOST_CHECK_EQUAL(spec.placement, "host-gather");
-  BOOST_CHECK_EQUAL(spec.opType, "ndnsf.deepseek::engram_gather");
+  BOOST_CHECK_EQUAL(spec.opType, "ndnsf.deepseek::EngramGather");
   BOOST_CHECK_EQUAL(spec.hostModuleId, "deepseek.engram.layer1");
   BOOST_REQUIRE_EQUAL(spec.ranks.size(), 4u);
   BOOST_CHECK_EQUAL(spec.ranks.front(), 0u);
   BOOST_CHECK_EQUAL(spec.ranks.back(), 3u);
-  BOOST_CHECK_EQUAL(spec.rowsPerTokenMax, 6u);
-  BOOST_CHECK_EQUAL(spec.bytesPerTokenMax, 6u * 64u * 2u);
+  BOOST_CHECK_EQUAL(spec.rowsPerTokenMax, 24u);
+  BOOST_CHECK_EQUAL(spec.encodedBytesPerToken, 24u * (256u + 8u));
+  BOOST_CHECK_EQUAL(spec.outputBytesPerToken, 24u * 256u * 2u);
 }
 
 BOOST_AUTO_TEST_CASE(RowShardSlicesTheEngramRowsPerRank)

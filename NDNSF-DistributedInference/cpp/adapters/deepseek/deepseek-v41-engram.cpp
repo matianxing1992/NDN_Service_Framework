@@ -47,16 +47,16 @@ nativeDeepSeekEngramPlan(const DeepSeekV41Facts& facts, std::uint64_t degree)
       DeepSeekV41EngramGatherSpec spec;
       spec.layer = layer;
       spec.placement = parallel.engramMode;
-      spec.opType = "ndnsf.deepseek::engram_gather";
+      spec.opType = "ndnsf.deepseek::EngramGather";
       spec.hostModuleId = "deepseek.engram.layer" + std::to_string(layer);
       for (std::uint64_t rank = 0; rank < degree; ++rank)
         spec.ranks.push_back(rank);
-      // Engram hash lookup reads a bounded number of rows per token; the exact
-      // table extents belong to the prepared host module, so the plan records the
-      // declared bound derived from the frozen hash width (hiddenSize) and the
-      // bf16 element width.
-      spec.rowsPerTokenMax = parallel.expertParallel.topK;
-      spec.bytesPerTokenMax = spec.rowsPerTokenMax * facts.hiddenSize * 2;
+      // C13 frozen ABI: K=(4-1)*8=24 rows, 24*(256+8)=6,336 packed bytes and
+      // 24*256*2=12,288 BF16 output bytes per token per layer. Table identity is
+      // bound by the sealed hostModule descriptor, not by the layer number alone.
+      spec.rowsPerTokenMax = 24;
+      spec.encodedBytesPerToken = 24 * (256 + 8);
+      spec.outputBytesPerToken = 24 * 256 * 2;
       result.push_back(std::move(spec));
     }
     return result;
@@ -76,13 +76,14 @@ nativeDeepSeekEngramPlan(const DeepSeekV41Facts& facts, std::uint64_t degree)
       DeepSeekV41EngramGatherSpec spec;
       spec.layer = layer;
       spec.placement = parallel.engramMode;
-      spec.opType = "ndnsf.deepseek::engram_gather";
+      spec.opType = "ndnsf.deepseek::EngramGather";
       spec.ranks = {rank};
       spec.rowBegin = width * rank;
       spec.rowEnd = width * (rank + 1);
       spec.rowExtent = axis->extent;
-      spec.rowsPerTokenMax = parallel.expertParallel.topK;
-      spec.bytesPerTokenMax = spec.rowsPerTokenMax * facts.hiddenSize * 2;
+      spec.rowsPerTokenMax = 24;
+      spec.encodedBytesPerToken = 24 * (256 + 8);
+      spec.outputBytesPerToken = 24 * 256 * 2;
       result.push_back(std::move(spec));
     }
   }

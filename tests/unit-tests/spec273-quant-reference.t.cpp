@@ -41,6 +41,7 @@ BOOST_AUTO_TEST_CASE(FP8AndUE8M0DecodeTheFrozenFormats)
   BOOST_CHECK_EQUAL(decodeUE8M0(SCALE_TWO), 2.0f);
   BOOST_CHECK_EQUAL(decodeUE8M0(126), 0.5f);
   BOOST_CHECK_THROW(decodeUE8M0(0), std::invalid_argument);
+  BOOST_CHECK_THROW(decodeUE8M0(0xFF), std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_CASE(FP4NibblesDecodeAndRejectHighBits)
@@ -76,42 +77,51 @@ BOOST_AUTO_TEST_CASE(QuantizedGemmMatchesTheBlockScaledOracle)
 {
   DeepSeekV41QuantizedGemm gemm;
   gemm.m = 1;
-  gemm.n = 2;
+  gemm.n = 32;
   gemm.k = 64;
   gemm.a.assign(64, FP8_ONE);
-  gemm.b.assign(64 * 2, FP8_ONE);
-  for (std::uint64_t k = 0; k < 64; ++k)
-    gemm.b[k * 2 + 1] = FP8_TWO;
+  gemm.b.assign(64 * 32, 0x00);
+  for (std::uint64_t k = 0; k < 64; ++k) {
+    gemm.b[k * 32 + 0] = FP8_ONE;
+    gemm.b[k * 32 + 1] = FP8_TWO;
+  }
   gemm.aScales.assign(1 * 2, SCALE_ONE);
-  gemm.bScales.assign(2 * 2, SCALE_ONE);
+  // One UE8M0 scale per 32x32 weight tile: the whole N block shares it.
+  gemm.bScales.assign(2 * 1, SCALE_ONE);
   const auto out = referenceQuantizedGemm(gemm);
-  BOOST_REQUIRE_EQUAL(out.size(), 2u);
+  BOOST_REQUIRE_EQUAL(out.size(), 32u);
   BOOST_CHECK_EQUAL(out.at(0), 64.0f);
   BOOST_CHECK_EQUAL(out.at(1), 128.0f);
+  for (std::uint64_t n = 2; n < 32; ++n)
+    BOOST_CHECK_EQUAL(out.at(n), 0.0f);
 
   // A per-block activation scale applies to its 32-element block only.
   gemm.aScales = {SCALE_TWO, SCALE_ONE};
   const auto scaled = referenceQuantizedGemm(gemm);
-  BOOST_REQUIRE_EQUAL(scaled.size(), 2u);
-  BOOST_CHECK_EQUAL(scaled.at(0), 96.0f);   // 32*2 + 32*1
-  BOOST_CHECK_EQUAL(scaled.at(1), 192.0f);  // 32*2*2 + 32*1*2
+  BOOST_CHECK_EQUAL(scaled.at(0), 96.0f);
+  BOOST_CHECK_EQUAL(scaled.at(1), 192.0f);
+
+  // A non-finite weight scale is rejected by the UE8M0 range check.
+  auto infiniteScale = gemm;
+  infiniteScale.bScales.assign(2, 0xFF);
+  BOOST_CHECK_THROW(referenceQuantizedGemm(infiniteScale), std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_CASE(MisalignedOrIncompleteGemmInputsAreRejected)
 {
   DeepSeekV41QuantizedGemm gemm;
   gemm.m = 1;
-  gemm.n = 1;
+  gemm.n = 32;
   gemm.k = 48;
   gemm.a.assign(48, FP8_ONE);
-  gemm.b.assign(48, FP8_ONE);
+  gemm.b.assign(48 * 32, 0x00);
   gemm.aScales.assign(2, SCALE_ONE);
-  gemm.bScales.assign(2, SCALE_ONE);
+  gemm.bScales.assign(2 * 1, SCALE_ONE);
   BOOST_CHECK_THROW(referenceQuantizedGemm(gemm), std::invalid_argument);
 
   gemm.k = 64;
   gemm.a.assign(64, FP8_ONE);
-  gemm.b.assign(64, FP8_ONE);
+  gemm.b.assign(64 * 32, 0x00);
   gemm.aScales.assign(2, SCALE_ONE);
   gemm.bScales.assign(2, SCALE_ONE);
   auto wrongScales = gemm;
@@ -120,41 +130,47 @@ BOOST_AUTO_TEST_CASE(MisalignedOrIncompleteGemmInputsAreRejected)
   auto zeroScale = gemm;
   zeroScale.bScales.assign(2, 0);
   BOOST_CHECK_THROW(referenceQuantizedGemm(zeroScale), std::invalid_argument);
+  auto narrow = gemm;
+  narrow.n = 2;
+  narrow.b.assign(64 * 2, 0x00);
+  BOOST_CHECK_THROW(referenceQuantizedGemm(narrow), std::invalid_argument);
 }
-
 
 BOOST_AUTO_TEST_CASE(FP4GemmMatchesTheBlockScaledOracle)
 {
   DeepSeekV41FP4Gemm gemm;
   gemm.m = 1;
-  gemm.n = 2;
+  gemm.n = 32;
   gemm.k = 64;
   gemm.a.assign(32, 0x22);   // all 1.0
-  gemm.b.assign(64, 0x42);   // row: col0=1.0 (low), col1=2.0 (high)
+  // Row-major packed [K,32]: packed columns 0/1 carry 1.0/2.0, the rest zero.
+  gemm.b.assign(64 * 16, 0x00);
+  for (std::uint64_t k = 0; k < 64; ++k)
+    gemm.b[k * 16] = 0x42;   // low nibble 2 -> 1.0, high nibble 4 -> 2.0
   gemm.aScales.assign(1 * 2, SCALE_ONE);
-  gemm.bScales.assign(2 * 2, SCALE_ONE);
+  gemm.bScales.assign(2 * 1, SCALE_ONE);  // one scale per 32x32 weight tile
   const auto out = referenceFP4Gemm(gemm);
-  BOOST_REQUIRE_EQUAL(out.size(), 2u);
+  BOOST_REQUIRE_EQUAL(out.size(), 32u);
   BOOST_CHECK_EQUAL(out.at(0), 64.0f);
   BOOST_CHECK_EQUAL(out.at(1), 128.0f);
+  for (std::uint64_t n = 2; n < 32; ++n)
+    BOOST_CHECK_EQUAL(out.at(n), 0.0f);
 
   gemm.aScales = {SCALE_TWO, SCALE_ONE};
   const auto scaled = referenceFP4Gemm(gemm);
   BOOST_CHECK_EQUAL(scaled.at(0), 96.0f);
   BOOST_CHECK_EQUAL(scaled.at(1), 192.0f);
 
-  // K not a multiple of 32, odd B columns, or wrong scale counts are rejected.
   auto misaligned = gemm;
   misaligned.k = 48;
   misaligned.a.assign(24, 0x22);
-  misaligned.b.assign(48, 0x42);
+  misaligned.b.assign(48 * 16, 0x00);
   misaligned.aScales.assign(2, SCALE_ONE);
-  misaligned.bScales.assign(2, SCALE_ONE);
+  misaligned.bScales.assign(2 * 1, SCALE_ONE);
   BOOST_CHECK_THROW(referenceFP4Gemm(misaligned), std::invalid_argument);
   auto oddColumns = gemm;
-  oddColumns.n = 1;
-  oddColumns.b.assign(32, 0x22);
-  oddColumns.bScales.assign(2, SCALE_ONE);
+  oddColumns.n = 16;
+  oddColumns.b.assign(64 * 8, 0x00);
   BOOST_CHECK_THROW(referenceFP4Gemm(oddColumns), std::invalid_argument);
   auto wrongScales = gemm;
   wrongScales.bScales.assign(1, SCALE_ONE);
@@ -212,9 +228,11 @@ BOOST_AUTO_TEST_CASE(DynamicActivationQuantizationIsBlockLocal)
                     std::invalid_argument);
   BOOST_CHECK_THROW(quantizeActivationFP8(std::vector<float>(31, 1.0f), 1, 32),
                     std::invalid_argument);
-  BOOST_CHECK_THROW(quantizeActivationFP8(
-                      {0.0f, 0.0f, std::numeric_limits<float>::quiet_NaN()}, 1, 32),
-                    std::invalid_argument);
+  {
+    std::vector<float> withNaN(32, 1.0f);
+    withNaN.back() = std::numeric_limits<float>::quiet_NaN();
+    BOOST_CHECK_THROW(quantizeActivationFP8(withNaN, 1, 32), std::invalid_argument);
+  }
   auto broken = quantized;
   broken.blockScales.pop_back();
   BOOST_CHECK_THROW(dequantizeActivationFP8(broken), std::invalid_argument);

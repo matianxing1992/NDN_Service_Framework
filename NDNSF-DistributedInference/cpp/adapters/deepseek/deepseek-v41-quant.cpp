@@ -59,7 +59,10 @@ decodeFP4E2M1(std::uint8_t nibble)
 float
 decodeUE8M0(std::uint8_t value)
 {
-  require(value != 0, "UE8M0 value zero is reserved");
+  // 0x00 has no defined exponent and 0xFF decodes to +inf (2^128): both are
+  // outside the finite UE8M0 code range and must never enter a reference path.
+  require(value != 0 && value != 0xFF,
+          "UE8M0 value is reserved (zero or non-finite)");
   return std::ldexp(1.0f, static_cast<int>(value) - 127);
 }
 
@@ -95,18 +98,23 @@ referenceQuantizedGemm(const DeepSeekV41QuantizedGemm& gemm)
   constexpr std::uint64_t kBlock = 32;
   require(gemm.m > 0 && gemm.n > 0 && gemm.k > 0, "GEMM shape is empty");
   require(gemm.k % kBlock == 0, "GEMM K must be a multiple of the 32-element block");
+  require(gemm.n % kBlock == 0, "GEMM N must be a multiple of the 32-column weight tile");
   const auto blocks = gemm.k / kBlock;
+  const auto columnBlocks = gemm.n / kBlock;
   require(gemm.a.size() == gemm.m * gemm.k, "A byte size differs from [M,K]");
   require(gemm.b.size() == gemm.k * gemm.n, "B byte size differs from [K,N]");
   require(gemm.aScales.size() == gemm.m * blocks, "A scale count differs from [M,K/32]");
-  require(gemm.bScales.size() == blocks * gemm.n, "B scale count differs from [K/32,N]");
+  require(gemm.bScales.size() == blocks * columnBlocks,
+          "B scale count differs from [K/32,N/32]");
   std::vector<float> out(gemm.m * gemm.n, 0.0f);
   for (std::uint64_t m = 0; m < gemm.m; ++m) {
     for (std::uint64_t n = 0; n < gemm.n; ++n) {
       float sum = 0.0f;
       for (std::uint64_t block = 0; block < blocks; ++block) {
         const auto aScale = decodeUE8M0(gemm.aScales[m * blocks + block]);
-        const auto bScale = decodeUE8M0(gemm.bScales[block * gemm.n + n]);
+        // C15: the weight scale is shared by the whole 32x32 K/N tile.
+        const auto bScale = decodeUE8M0(
+          gemm.bScales[block * columnBlocks + n / kBlock]);
         float blockSum = 0.0f;
         for (std::uint64_t offset = 0; offset < kBlock; ++offset) {
           const auto k = block * kBlock + offset;
@@ -128,14 +136,16 @@ referenceFP4Gemm(const DeepSeekV41FP4Gemm& gemm)
   constexpr std::uint64_t kBlock = 32;
   require(gemm.m > 0 && gemm.n > 0 && gemm.k > 0, "FP4 GEMM shape is empty");
   require(gemm.k % kBlock == 0, "FP4 GEMM K must be a multiple of 32");
+  require(gemm.n % kBlock == 0, "FP4 GEMM N must be a multiple of 32");
   require(gemm.a.size() == gemm.m * gemm.k / 2,
           "FP4 A byte size differs from packed [M,K]");
-  require(gemm.n % 2 == 0, "FP4 B column count must be even for packed rows");
   require(gemm.b.size() == gemm.k * gemm.n / 2,
           "FP4 B byte size differs from packed [K,N]");
   const auto blocks = gemm.k / kBlock;
+  const auto columnBlocks = gemm.n / kBlock;
   require(gemm.aScales.size() == gemm.m * blocks, "FP4 A scale count differs");
-  require(gemm.bScales.size() == blocks * gemm.n, "FP4 B scale count differs");
+  require(gemm.bScales.size() == blocks * columnBlocks,
+          "FP4 B scale count differs from [K/32,N/32]");
   const auto nibbleAt = [] (const std::vector<std::uint8_t>& bytes, std::uint64_t index) {
     const auto byte = bytes.at(index / 2);
     return (index % 2 == 0) ? static_cast<std::uint8_t>(byte & 0x0F)
@@ -147,7 +157,8 @@ referenceFP4Gemm(const DeepSeekV41FP4Gemm& gemm)
       float sum = 0.0f;
       for (std::uint64_t block = 0; block < blocks; ++block) {
         const auto aScale = decodeUE8M0(gemm.aScales.at(m * blocks + block));
-        const auto bScale = decodeUE8M0(gemm.bScales.at(block * gemm.n + n));
+        const auto bScale = decodeUE8M0(
+          gemm.bScales.at(block * columnBlocks + n / kBlock));
         float blockSum = 0.0f;
         for (std::uint64_t offset = 0; offset < kBlock; ++offset) {
           const auto k = block * kBlock + offset;

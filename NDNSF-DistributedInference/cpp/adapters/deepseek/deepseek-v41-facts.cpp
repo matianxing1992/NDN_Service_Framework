@@ -313,8 +313,10 @@ previousFullOwner(const std::vector<DeepSeekV41LayerFacts>& layers, std::uint64_
 const std::set<std::string>&
 knownDtypes()
 {
+  // "bool" is the C14 candidate-mask dtype; the remaining formats are the
+  // frozen state/tensor formats of the official export.
   static const std::set<std::string> value{"float32", "float16", "bfloat16", "int64",
-                                           "int32", "uint8", "int8"};
+                                           "int32", "uint8", "int8", "bool"};
   return value;
 }
 
@@ -670,7 +672,7 @@ DeepSeekV41Facts::validateCarriedState() const
     }
     const auto integerDtype = [&] {
       return item.dtype == "int32" || item.dtype == "int64" ||
-             item.dtype == "uint8" || item.dtype == "int8";
+             item.dtype == "uint8" || item.dtype == "int8" || item.dtype == "bool";
     };
     switch (item.kind) {
     case DeepSeekV41CarriedTensorKind::COMPRESS_KV:
