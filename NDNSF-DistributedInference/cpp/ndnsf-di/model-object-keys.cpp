@@ -828,6 +828,28 @@ nativeFetchAndOpenStoredModelObjectCurrent(
 }
 
 
+std::map<std::string, NativeModelObjectPartBinding>
+nativeBindSelectedObjectsToParts(const NativeModelObjectKeyIndexV2& index,
+                                 const std::vector<std::string>& selectedObjects)
+{
+  nativeValidateModelObjectKeyIndexV2(index);
+  std::set<std::string> wanted;
+  for (const auto& name : selectedObjects) {
+    if (name.empty() || !wanted.insert(name).second)
+      throw std::invalid_argument("MODEL_OBJECT_SELECTION_INVALID: " + name);
+  }
+  if (wanted.empty())
+    throw std::invalid_argument("MODEL_OBJECT_SELECTION_EMPTY");
+  std::map<std::string, NativeModelObjectPartBinding> bindings;
+  for (const auto& name : wanted) {
+    const auto binding = index.partByObjectName.find(name);
+    if (binding == index.partByObjectName.end())
+      throw std::invalid_argument("MODEL_OBJECT_SELECTION_MISSING_PART_BINDING: " + name);
+    bindings.emplace(name, binding->second);
+  }
+  return bindings;
+}
+
 void
 nativeValidateModelObjectSelectionForRoles(const NativeModelObjectKeyIndexV2& index,
                                            const NativeStoredModelManifest& manifest,

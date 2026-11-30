@@ -144,6 +144,16 @@ struct NativeModelObjectPartSelection
  * is rejected, so a role cannot widen its own read set by naming foreign
  * objects. The check does not mutate the index.
  */
+/** Resolve already-selected object names to their V2 part bindings.
+ *
+ * The Requester/Provider selection path keeps V1 object references; this maps
+ * each selected object to the declared weight part it belongs to, failing closed
+ * when an object has no part binding (never assuming a default part).
+ */
+std::map<std::string, NativeModelObjectPartBinding>
+nativeBindSelectedObjectsToParts(const NativeModelObjectKeyIndexV2& index,
+                                 const std::vector<std::string>& selectedObjects);
+
 void
 nativeValidateModelObjectSelectionForRoles(const NativeModelObjectKeyIndexV2& index,
                                            const NativeStoredModelManifest& manifest,

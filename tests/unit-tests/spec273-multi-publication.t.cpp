@@ -1109,4 +1109,23 @@ BOOST_AUTO_TEST_CASE(LeaseBindsOnlyObjectsOfTheAssignedRoles)
                     std::logic_error);
 }
 
+
+BOOST_AUTO_TEST_CASE(SelectedObjectsResolveToTheirDeclaredParts)
+{
+  const auto index = makeKeyIndexV2();
+  const auto bindings = nativeBindSelectedObjectsToParts(
+    index, {"/ndnsf/spec273/model/part-1/object-a"});
+  BOOST_REQUIRE_EQUAL(bindings.size(), 1u);
+  const auto& binding = bindings.at("/ndnsf/spec273/model/part-1/object-a");
+  BOOST_CHECK_EQUAL(binding.partId, "1");
+  BOOST_CHECK_EQUAL(binding.partRootWireDigest, digest('a'));
+  BOOST_CHECK_THROW(nativeBindSelectedObjectsToParts(index, {"/ndnsf/unknown/object"}),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(nativeBindSelectedObjectsToParts(index, {}), std::invalid_argument);
+  BOOST_CHECK_THROW(nativeBindSelectedObjectsToParts(
+                      index, {"/ndnsf/spec273/model/part-1/object-a",
+                              "/ndnsf/spec273/model/part-1/object-a"}),
+                    std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
