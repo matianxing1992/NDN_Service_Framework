@@ -4,6 +4,8 @@
 // local publish/read throughput. This is a pipeline-scale check, not a Repo
 // service or network measurement.
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-multi-publication.hpp"
+#include "NDNSF-DistributedRepo/include/ndnsf-distributed-repo/RepoCore.hpp"
+#include "NDNSF-DistributedRepo/include/ndnsf-distributed-repo/RepoTypes.hpp"
 
 #include <onnx/onnx_pb.h>
 
@@ -17,6 +19,8 @@
 #include <optional>
 #include <string>
 #include <vector>
+
+namespace repo = ndnsf_distributed_repo;
 
 namespace {
 
@@ -61,9 +65,17 @@ struct ObjectSource
   std::uint64_t length = 0;
 };
 
+/** Common PacketIo factory for the two experiment stores. */
+class Repository
+{
+public:
+  virtual ~Repository() = default;
+  virtual NativeStoredModelPacketIo io() = 0;
+};
+
 /** Disk-backed original-packet store: one file per committed packet, keyed by
  *  the canonical Data name, so a fresh instance only sees persisted wires. */
-class DiskRepository
+class DiskRepository : public Repository
 {
 public:
   explicit DiskRepository(std::filesystem::path root) : m_root(std::move(root))
@@ -73,7 +85,7 @@ public:
     if (error) throw std::runtime_error("cannot create the disk store");
   }
 
-  NativeStoredModelPacketIo io()
+  NativeStoredModelPacketIo io() override
   {
     NativeStoredModelPacketIo port;
     port.requireCurrent = [] {};
@@ -142,6 +154,70 @@ private:
   std::filesystem::path m_root;
 };
 
+/** Real RepoCore persistent store (filesystem/sqlite backend) as PacketIo. */
+class RepoCoreRepository : public Repository
+{
+public:
+  explicit RepoCoreRepository(const std::filesystem::path& databasePath)
+    : m_core(makeCapability(), repo::makeSqliteRepoStore(databasePath.string()))
+  {
+  }
+
+  repo::RepoCore& core() { return m_core; }
+
+  NativeStoredModelPacketIo io() override
+  {
+    NativeStoredModelPacketIo port;
+    port.requireCurrent = [] {};
+    port.commit = [this] (NativeStoredModelPacketIo::PacketWires wires,
+                          const std::string&) {
+      for (const auto& wire : wires) {
+        const ndn::Data packet{ndn::Block(ndn::span<const std::uint8_t>(
+          wire.data(), wire.size()))};
+        const auto name = packet.getName().toUri(ndn::name::UriFormat::CANONICAL);
+        if (m_core.has(name)) {
+          const auto existing = m_core.getDataPacket(name);
+          if (existing != wire)
+            throw std::runtime_error("RepoCore wire differs on recommit");
+          continue;
+        }
+        m_core.putDataPacket(name, wire);
+      }
+    };
+    port.requireCommitted = [this] (const ndn::Name& name, const std::string& digest,
+                                    std::uint64_t bytes) {
+      const auto wire = m_core.getDataPacket(
+        name.toUri(ndn::name::UriFormat::CANONICAL));
+      if (wire.empty() || wire.size() != bytes ||
+          nativePlanningDigest(wire.data(), wire.size()) != digest)
+        throw std::runtime_error("RepoCore packet differs from its receipt");
+    };
+    port.fetch = [this] (const std::vector<ndn::Name>& names) {
+      NativeStoredModelPacketIo::PacketWires result;
+      for (const auto& name : names) {
+        auto wire = m_core.getDataPacket(name.toUri(ndn::name::UriFormat::CANONICAL));
+        if (wire.empty())
+          throw std::runtime_error("RepoCore packet is missing: " + name.toUri());
+        result.push_back(std::move(wire));
+      }
+      return result;
+    };
+    return port;
+  }
+
+private:
+  static repo::StorageCapability makeCapability()
+  {
+    repo::StorageCapability capability;
+    capability.repoNode = "/ndnsf/spec273/component/repo";
+    capability.repoMode = "persistent";
+    capability.freeBytes = 256ULL * 1024 * 1024 * 1024;
+    return capability;
+  }
+
+  repo::RepoCore m_core;
+};
+
 double
 secondsSince(const std::chrono::steady_clock::time_point& start)
 {
@@ -156,7 +232,8 @@ main(int argc, char** argv)
   try {
     if (argc < 5) {
       std::cerr << "usage: " << argv[0]
-                << " graph.onnx data.bin workdir degree [limitBytes] [interrupt]\n";
+                << " graph.onnx data.bin workdir degree [limitBytes] [interrupt]"
+                << " [repoCore]\n";
       return 2;
     }
     const std::string graphPath = argv[1];
@@ -218,10 +295,12 @@ main(int argc, char** argv)
     for (const auto& source : sources) totalBytes += source.length;
     const auto target = totalBytes / degree + 1;
     NativeStoredModelManifest manifest;
-    manifest.modelDigest = nativePlanningDigest("deepseek-v41-1017-cut1-component");
     manifest.canonicalGraphDigest = nativePlanningDigest(
       graphWire.data(), graphWire.size());
-    manifest.initializerDigest = nativePlanningDigest("deepseek-v41-1017-cut1-initializers");
+    manifest.initializerDigest = nativePlanningDigest(data.data(), data.size());
+    manifest.modelDigest = nativePlanningDigest(
+      "deepseek-v41-1017-cut1-component:" + manifest.canonicalGraphDigest + ":" +
+      manifest.initializerDigest);
     manifest.producer = ndn::Name("/ndnsf/spec273/component");
     manifest.sourceRevision = "deepseek-v41-flash-1017-1bae0e10-cut1";
     std::vector<std::vector<ObjectSource>> sourcesByPart;
@@ -253,10 +332,21 @@ main(int argc, char** argv)
       manifest.parts.push_back(std::move(part));
     }
 
-    const auto objects = workdir / "objects";
     const auto journal = workdir / "journal.json";
     std::filesystem::remove_all(workdir);
-    DiskRepository repository(objects);
+    const bool useRepoCore = argc > 7 && std::stoull(argv[7]) != 0;
+    const auto makeRepository = [&](const std::filesystem::path& root)
+      -> std::unique_ptr<Repository> {
+      std::error_code directoryError;
+      std::filesystem::create_directories(root, directoryError);
+      if (directoryError)
+        throw std::runtime_error("cannot create the store directory: " +
+                                 directoryError.message());
+      if (useRepoCore)
+        return std::make_unique<RepoCoreRepository>(root / "repo.sqlite3");
+      return std::make_unique<DiskRepository>(root / "objects");
+    };
+    auto repository = makeRepository(workdir);
     ndn::KeyChain keys("pib-memory:", "tpm-memory:");
     const auto metaPrefix = ndn::Name("/ndnsf/spec273/component/meta");
     std::vector<NativeStoredModelPublication> partReceipts(degree);
@@ -277,7 +367,7 @@ main(int argc, char** argv)
             input.plaintext.assign(data.begin() + source.offset,
                                    data.begin() + source.offset + source.length);
             return input;
-          }, repository.io());
+          }, repository->io());
         partReceipts[index] = publication;
         return publication;
     };
@@ -290,7 +380,7 @@ main(int argc, char** argv)
           keys, manifest.producer, ndn::Name("/ndnsf/spec273/repo"), metaPrefix, manifest,
           journal, [&] (const NativeStoredModelPart& part) {
             return publisher(part, true);
-          }, repository.io());
+          }, repository->io());
         throw std::runtime_error("the interrupted attempt unexpectedly succeeded");
       }
       catch (const std::runtime_error& error) {
@@ -303,22 +393,24 @@ main(int argc, char** argv)
         keys, manifest.producer, ndn::Name("/ndnsf/spec273/repo"), metaPrefix, manifest,
         journal, [&] (const NativeStoredModelPart& part) {
           return publisher(part, false);
-        }, repository.io(), &resumed);
+        }, repository->io(), &resumed);
     }
     else {
       published = nativePublishStoredModelMultiPart(
         keys, manifest.producer, ndn::Name("/ndnsf/spec273/repo"), metaPrefix, manifest,
         journal, [&] (const NativeStoredModelPart& part) {
           return publisher(part, false);
-        }, repository.io());
+        }, repository->io());
     }
     const auto publishSeconds = secondsSince(publishStart);
 
-    // Fresh store instance: only persisted wires are visible.
-    DiskRepository reopened(objects);
+    // Fresh store instance: release the writer (and its sqlite authority lock)
+    // before opening the same persistent store again.
+    repository.reset();
+    auto reopened = makeRepository(workdir);
     const auto readStart = std::chrono::steady_clock::now();
     const auto reopenedManifest = nativeLoadStoredModelManifest(published.handle,
-                                                               reopened.io());
+                                                               reopened->io());
     std::uint64_t readBytes = 0;
     std::uint64_t mismatches = 0;
     for (std::size_t index = 0; index < sourcesByPart.size(); ++index) {
@@ -326,10 +418,10 @@ main(int argc, char** argv)
       static_cast<NativeStoredModelReference&>(partHandle) =
         published.handle.parts.at(index).publication;
       partHandle.masterKey = published.handle.parts.at(index).masterKey;
-      const auto catalog = nativeLoadStoredModelCatalog(partHandle, reopened.io());
+      const auto catalog = nativeLoadStoredModelCatalog(partHandle, reopened->io());
       for (const auto& source : sourcesByPart[index]) {
         const auto plaintext = nativeReadStoredModelObject(partHandle, catalog, source.id,
-                                                           reopened.io());
+                                                           reopened->io());
         const auto expected = data.begin() + source.offset;
         if (plaintext.size() != source.length ||
             !std::equal(plaintext.begin(), plaintext.end(), expected))
@@ -347,10 +439,10 @@ main(int argc, char** argv)
       static_cast<NativeStoredModelReference&>(partHandle) =
         published.handle.parts.at(index).publication;
       partHandle.masterKey = published.handle.parts.at(index).masterKey;
-      const auto catalog = nativeLoadStoredModelCatalog(partHandle, reopened.io());
+      const auto catalog = nativeLoadStoredModelCatalog(partHandle, reopened->io());
       for (const auto& source : sourcesByPart[index]) {
         const auto plaintext = nativeReadStoredModelObject(partHandle, catalog, source.id,
-                                                           reopened.io());
+                                                           reopened->io());
         const auto expected = data.begin() + source.offset;
         if (plaintext.size() != source.length ||
             !std::equal(plaintext.begin(), plaintext.end(), expected))
@@ -381,9 +473,10 @@ main(int argc, char** argv)
               << ",\"readMbPerSecond\":" << readMbps
               << ",\"warmReadMbPerSecond\":" << warmMbps
               << ",\"interrupted\":" << (interrupt ? "true" : "false")
+              << ",\"store\":" << (useRepoCore ? "\"repocore\"" : "\"disk\"")
               << ",\"readMismatches\":" << mismatches
               << ",\"warmReadMismatches\":" << warmMismatches << "}\n";
-    return mismatches == 0 ? 0 : 1;
+    return (mismatches == 0 && warmMismatches == 0) ? 0 : 1;
   }
   catch (const std::exception& error) {
     std::cerr << "PROBE_FAILED " << error.what() << "\n";

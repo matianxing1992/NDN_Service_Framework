@@ -306,6 +306,8 @@ nativePublishStoredModelMultiPart(ndn::KeyChain& keyChain, const ndn::Name& prod
   // The declared object set must place into the sealed parts before the journal
   // or Repo sees anything: object identity, budgets and coverage are checked on
   // the same manifest the meta part will reference.
+  std::vector<std::set<std::string>> expectedIdsByPart;
+  std::vector<std::uint64_t> expectedBytesByPart;
   if (expectedObjects != nullptr) {
     std::vector<std::vector<std::string>> idsByPart;
     try {
@@ -322,8 +324,37 @@ nativePublishStoredModelMultiPart(ndn::KeyChain& keyChain, const ndn::Name& prod
         fail("DI_STORED_MULTI_PUBLICATION_OBJECTS",
              "part " + manifest.parts.at(index).partId +
              " object count differs from the declared manifest");
+      expectedIdsByPart.emplace_back(idsByPart.at(index).begin(),
+                                    idsByPart.at(index).end());
+      std::uint64_t bytes = 0;
+      for (const auto& object : *expectedObjects)
+        if (expectedIdsByPart.back().count(object.objectId)) bytes += object.bytes;
+      expectedBytesByPart.push_back(bytes);
     }
   }
+  // Bind the expected object set to what the part publication actually stored:
+  // the catalog ids and the publication's plaintext byte count must match.
+  const auto validatePublishedPart = [&] (const NativeStoredModelPublication& publication,
+                                          const NativeStoredModelPart& part) {
+    if (expectedObjects == nullptr)
+      return;
+    const auto index = static_cast<std::size_t>(std::stoull(part.partId)) - 1;
+    std::set<std::string> actualIds;
+    try {
+      const auto catalog = nativeLoadStoredModelCatalog(publication.handle, io);
+      for (const auto& item : catalog.objects()) actualIds.insert(item.first);
+    }
+    catch (const std::exception& error) {
+      fail("DI_STORED_MULTI_PUBLICATION_OBJECTS",
+           std::string("published part cannot be read back: ") + error.what());
+    }
+    if (actualIds != expectedIdsByPart.at(index))
+      fail("DI_STORED_MULTI_PUBLICATION_OBJECTS",
+           "part " + part.partId + " published a different object set than planned");
+    if (publication.sourceBytes != expectedBytesByPart.at(index))
+      fail("DI_STORED_MULTI_PUBLICATION_OBJECTS",
+           "part " + part.partId + " published different plaintext bytes than planned");
+  };
   auto journal = NativeStoredModelMultiPublicationJournal::open(journalPath, manifest);
   if (journal.metaCommitted()) {
     if (metaPreparationState == nullptr)
@@ -372,6 +403,7 @@ nativePublishStoredModelMultiPart(ndn::KeyChain& keyChain, const ndn::Name& prod
     if (publication.objectCount != part.objectCount)
       fail("DI_STORED_MULTI_PUBLICATION_SHAPE",
            "part " + part.partId + " published an unexpected object count");
+    validatePublishedPart(publication, part);
     publishedHandles.emplace(part.partId, publication.handle);
     journal.record(part.partId, publication);
   }

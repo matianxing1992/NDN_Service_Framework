@@ -1573,15 +1573,50 @@ BOOST_AUTO_TEST_CASE(PublicationChecksTheDeclaredObjectsBeforeWriting)
   const auto manifest = makeManifest();
   MemoryRepository repository;
   ndn::KeyChain keys("pib-memory:", "tpm-memory:");
-  const auto publisher = [&] (const NativeStoredModelPart& part) {
-    return publishWeightPart(keys, repository, part.partId, manifest.modelDigest);
-  };
-  const auto metaPrefix = ndn::Name("/ndnsf/spec273/publisher/model/meta");
   const std::vector<NativeStoredModelObjectPlacement> objects = {
     {"o1", 400, {"role:/deepseek/spec273/pipeline/stage/0"}},
     {"o2", 600, {"role:/deepseek/spec273/pipeline/stage/0"}},
     {"o3", 400, {"role:/deepseek/spec273/pipeline/stage/1"}},
     {"o4", 600, {"role:/deepseek/spec273/pipeline/stage/1"}},
+  };
+  const auto metaPrefix = ndn::Name("/ndnsf/spec273/publisher/model/meta");
+  const auto publishPlannedPart = [&] (const NativeStoredModelPart& part,
+                                       bool wrongIds) {
+    const auto index = static_cast<std::size_t>(std::stoull(part.partId)) - 1;
+    std::vector<NativeStoredModelObjectPlacement> planned;
+    for (const auto& object : objects)
+      if (object.covers.front().find("/stage/" + part.partId) != std::string::npos ||
+          (part.partId == "1" && object.objectId == "o1") ||
+          (part.partId == "2" && object.objectId == "o3"))
+        planned.push_back(object);
+    // The plan assigns o1/o2 to part 1 and o3/o4 to part 2.
+    planned.clear();
+    const std::vector<std::string> ids = index == 0
+      ? std::vector<std::string>{"o1", "o2"}
+      : std::vector<std::string>{"o3", "o4"};
+    for (const auto& id : ids) {
+      for (const auto& object : objects)
+        if (object.objectId == id) planned.push_back(object);
+    }
+    std::size_t position = 0;
+    const auto catalogId = wrongIds ? "wrong-" + part.partId + "-a" : planned.at(0).objectId;
+    const auto manifestId = wrongIds ? "wrong-" + part.partId + "-b" : planned.at(1).objectId;
+    return nativePublishStoredModel(
+      keys, ndn::Name("/ndnsf/spec273/publisher"), ndn::Name("/ndnsf/spec273/repo"),
+      ndn::Name("/ndnsf/spec273/publisher").append("model").append("planned-" + part.partId),
+      manifest.modelDigest, catalogId, manifestId,
+      [&] () -> std::optional<NativeStoredModelInput> {
+        if (position == planned.size()) return std::nullopt;
+        const auto& object = planned.at(position++);
+        NativeStoredModelInput input;
+        input.id = wrongIds ? "wrong-" + part.partId + (position == 1 ? "-a" : "-b")
+                            : object.objectId;
+        input.plaintext.assign(object.bytes, 0x5a);
+        return input;
+      }, repository.io());
+  };
+  const auto publisher = [&] (const NativeStoredModelPart& part) {
+    return publishPlannedPart(part, false);
   };
   const auto result = nativePublishStoredModelMultiPart(
     keys, ndn::Name("/ndnsf/spec273/publisher"), ndn::Name("/ndnsf/spec273/repo"),
@@ -1615,6 +1650,26 @@ BOOST_AUTO_TEST_CASE(PublicationChecksTheDeclaredObjectsBeforeWriting)
                     StoredModelManifestError);
   BOOST_CHECK_EQUAL(published, 0u);
   BOOST_CHECK(!std::filesystem::exists(rejectedPath));
+
+  // Same object count but different identities must be rejected before journal/meta.
+  const auto wrongJournal = scratch.path() / "wrong-ids-journal.json";
+  std::size_t wrongPublished = 0;
+  BOOST_CHECK_THROW(nativePublishStoredModelMultiPart(
+                      keys, ndn::Name("/ndnsf/spec273/publisher"),
+                      ndn::Name("/ndnsf/spec273/repo"), metaPrefix, manifest,
+                      wrongJournal,
+                      [&] (const NativeStoredModelPart& part) {
+                        ++wrongPublished;
+                        return publishPlannedPart(part, true);
+                      }, repository.io(), nullptr, nullptr, &objects),
+                    StoredModelManifestError);
+  BOOST_CHECK_EQUAL(wrongPublished, 1u);
+  {
+    const auto journal = NativeStoredModelMultiPublicationJournal::open(wrongJournal,
+                                                                       manifest);
+    BOOST_CHECK(!journal.metaCommitted());
+    BOOST_CHECK(journal.parts().empty());
+  }
 }
 
 BOOST_AUTO_TEST_SUITE_END()
