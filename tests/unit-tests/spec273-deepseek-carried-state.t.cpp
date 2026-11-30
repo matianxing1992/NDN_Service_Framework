@@ -1,0 +1,223 @@
+// Spec273 T30a: cross-cut carried-state declaration of the DeepSeek facts.
+//
+// Facts v2 declare which producer layer carries live state to which consumer
+// layers, with dtype/shape/validity/counters.  The declaration is the exact
+// consumer closure of the layer producer fields, and a cut that separates a
+// producer from its consumers is only legal when every crossing dependency is
+// declared.  Closed-cut facts (v1) keep their historical bytes/digest.
+
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-facts.hpp"
+
+#include <boost/test/unit_test.hpp>
+
+#include <algorithm>
+#include <string>
+
+using namespace ndnsf::di::deepseek;
+
+namespace {
+
+std::string
+slots(const std::string& prefix, bool window, bool count, bool compressed,
+       bool indexK = false)
+{
+  std::string value = "[";
+  bool first = true;
+  const auto add = [&](const std::string& slot) {
+    if (!first) value += ",";
+    first = false;
+    value += slot;
+  };
+  if (window)
+    add(R"({"name":")" + prefix + R"(.window_kv","dtype":"float32","shape":[4,64],
+         "validRegion":{"kind":"window","capacity":4,"ratio":0}})");
+  if (count)
+    add(R"({"name":")" + prefix + R"(.cursor","dtype":"int64","shape":[1],
+         "validRegion":{"kind":"count","capacity":32,"ratio":0}})");
+  if (compressed)
+    add(R"({"name":")" + prefix + R"(.compress_kv","dtype":"float32","shape":[4,64],
+         "validRegion":{"kind":"compressed-group","capacity":0,"ratio":1}})");
+  if (indexK)
+    add(R"({"name":")" + prefix + R"(.index_k","dtype":"float32","shape":[4,32],
+         "validRegion":{"kind":"compressed-group","capacity":0,"ratio":1}})");
+  value += "]";
+  return value;
+}
+
+std::string
+layer(std::uint64_t index, const std::string& attention, const std::string& compression,
+      const std::string& slotsJson, const std::string& producers)
+{
+  return "{\"index\":" + std::to_string(index) +
+    ",\"attention\":\"" + attention + "\",\"compression\":\"" + compression +
+    "\",\"engram\":false,\"nodes\":[\"n" + std::to_string(index) + "\"]," +
+    producers + ",\"indexSource\":" +
+    (attention == "REINDEX" || attention == "FULL" ? "true" : "false") +
+    ",\"candidateSource\":false,\"candidateConsumer\":false,\"stateSlots\":" +
+    slotsJson + "}";
+}
+
+std::string
+factsJson(const std::string& carriedState, bool parallel, const std::string& cuts)
+{
+  const std::string withCarried = carriedState.empty()
+    ? "" : R"(,"carriedState":)" + carriedState;
+  const std::string withParallel = parallel
+    ? R"(,"parallel":{"shardableAxes":[
+        {"name":"query_heads","kind":"query_heads","extent":64,"blockMultiple":1,
+         "replicable":false,"stateOwner":false},
+        {"name":"lora","kind":"hidden","extent":128,"blockMultiple":1,
+         "replicable":true,"stateOwner":false}],
+       "expertParallel":{"count":384,"topK":6,"shardMultiple":1},
+       "blockMultiple":32,"legalDegrees":[1,2,4,8],"engramMode":"host-gather"})"
+    : "";
+  const std::string schema = parallel
+    ? "ndnsf-di-deepseek-v41-facts-v2" : "ndnsf-di-deepseek-v41-facts-v1";
+  return std::string(R"({"schema":")") + schema + R"(","adapterId":"deepseek-v41",
+    "modelName":"spec273-carried","revision":"rev-1","layerCount":4,"hiddenSize":64,
+    "engram":{"layers":[],"layout":"none"},
+    "generation":{"tokenInputName":"input_ids","vocabularySize":64,
+                  "eosTokenIds":[63],"positionInputPolicy":"","maxContextTokens":32},
+    "nonModelInputMaxBytes":1024,"nonModelInputMaxTensors":8,
+    "layers":[
+      )" + layer(0, "SWA", "none", slots("layer0", true, true, false), R"("kvProducer":null,"indexKProducer":null,"candidateMaskProducer":null)") + R"(,
+      )" + layer(1, "FULL", "ratio1", slots("layer1", true, true, true, true),
+                  R"("kvProducer":1,"indexKProducer":1,"candidateMaskProducer":null)") + R"(,
+      )" + layer(2, "REUSE", "ratio1", slots("layer2", true, false, false),
+                  R"("kvProducer":1,"indexKProducer":1,"candidateMaskProducer":null)") + R"(,
+      )" + layer(3, "REUSE", "ratio1", slots("layer3", true, false, false),
+                  R"("kvProducer":1,"indexKProducer":1,"candidateMaskProducer":null)") + R"(],
+    "legalWholeLayerCuts":)" + cuts + withParallel + withCarried + "}";
+}
+
+const std::string counters = R"(["layer1.cursor"])";
+
+std::string
+carried(const std::string& producerLayer, const std::string& kind,
+        const std::string& consumers, const std::string& dtype,
+        const std::string& shape, const std::string& region)
+{
+  return std::string(R"({"producerLayer":)") + producerLayer +
+    R"(,"tensorKind":")" + kind + R"(","consumers":)" + consumers +
+    R"(,"dtype":")" + dtype + R"(","shape":)" + shape +
+    R"(,"validRegion":)" + region + R"(,"counters":)" + counters + "}";
+}
+
+std::string
+compressClosure()
+{
+  return "[" + carried("1", "compress_kv", "[2,3]", "bfloat16", "[4,64]",
+                       R"({"kind":"compressed-group","capacity":0,"ratio":1})") + "," +
+         carried("1", "index_k", "[2,3]", "bfloat16", "[4,32]",
+                 R"({"kind":"compressed-group","capacity":0,"ratio":1})") + "]";
+}
+
+void
+expectFailure(const std::string& json, const std::string& message)
+{
+  try {
+    (void)DeepSeekV41Facts::fromJson(json);
+    BOOST_FAIL("expected rejection");
+  }
+  catch (const std::exception& error) {
+    const std::string actual = error.what();
+    BOOST_CHECK_MESSAGE(actual.find(message) != std::string::npos,
+                        "expected '" << message << "' in: " << actual);
+  }
+}
+
+} // namespace
+
+BOOST_AUTO_TEST_SUITE(Spec273DeepSeekCarriedState)
+
+BOOST_AUTO_TEST_CASE(ClosedCutFactsKeepTheirHistoricalDigest)
+{
+  const auto facts = DeepSeekV41Facts::fromJson(factsJson("", false, "[1]"));
+  BOOST_CHECK(facts.carriedState.empty());
+  BOOST_CHECK(facts.canonicalJson().find("carriedState") == std::string::npos);
+  // Pinned literal: proves the historical closed-cut facts identity did not
+  // drift when the carried-state section was added.
+  BOOST_CHECK_EQUAL(facts.digest(), "sha256:8542f636185b9647710b55d4a5961383a178a288f6f34ab68f00e8a4b97a47a9");
+}
+
+BOOST_AUTO_TEST_CASE(DeclaredClosureParsesAndChangesIdentity)
+{
+  const auto facts = DeepSeekV41Facts::fromJson(factsJson(compressClosure(), true, "[1]"));
+  BOOST_REQUIRE_EQUAL(facts.carriedState.size(), 2u);
+  const auto baseline = DeepSeekV41Facts::fromJson(factsJson("", false, "[1]"));
+  BOOST_CHECK_NE(facts.digest(), baseline.digest());
+  BOOST_CHECK_EQUAL(facts.digest(), DeepSeekV41Facts::fromJson(facts.canonicalJson()).digest());
+  BOOST_CHECK_EQUAL(facts.carriedState.at(0).dtype, "bfloat16");
+  BOOST_CHECK_EQUAL(facts.carriedState.at(0).counters.size(), 1u);
+}
+
+BOOST_AUTO_TEST_CASE(CarriedStateRequiresFactsV2)
+{
+  // v1 with a carried state section is rejected rather than silently accepted.
+  expectFailure(factsJson(compressClosure(), false, "[1]"), "facts v2");
+}
+
+BOOST_AUTO_TEST_CASE(DeclaredCrossCutIsAdmittedAndUndeclaredCutIsRejected)
+{
+  // cut 2 separates the FULL owner (layer 1) from its REUSE consumers; with the
+  // exact closure declared it is admitted alongside the closed cut 1.
+  const auto declared = DeepSeekV41Facts::fromJson(
+    factsJson(compressClosure(), true, "[1,2]"));
+  BOOST_CHECK_EQUAL(declared.legalWholeLayerCuts.size(), 2u);
+  const auto derived = declared.derivedLegalWholeLayerCuts();
+  BOOST_CHECK(std::find(derived.begin(), derived.end(), 2u) != derived.end());
+
+  // Without the declaration the same cut remains illegal.
+  expectFailure(factsJson("", true, "[1,2]"), "splits the compression group");
+}
+
+BOOST_AUTO_TEST_CASE(ClosureMustBeExact)
+{
+  const auto oneComponent = [&](const std::string& compressConsumers) {
+    return "[" + carried("1", "compress_kv", compressConsumers, "bfloat16", "[4,64]",
+                         R"({"kind":"compressed-group","capacity":0,"ratio":1})") + "," +
+           carried("1", "index_k", "[2,3]", "bfloat16", "[4,32]",
+                   R"({"kind":"compressed-group","capacity":0,"ratio":1})") + "]";
+  };
+  // Omits layer 3 although it reads the producer.
+  expectFailure(factsJson(oneComponent("[2]"), true, "[1]"), "closure omits layer 3");
+  // Duplicate consumer.
+  expectFailure(factsJson(oneComponent("[2,3,3]"), true, "[1]"), "strictly increasing");
+  // Declared twice for the same producer and kind.
+  const std::string twice = "[" +
+    carried("1", "compress_kv", "[2,3]", "bfloat16", "[4,64]",
+            R"({"kind":"compressed-group","capacity":0,"ratio":1})") + "," +
+    carried("1", "compress_kv", "[2,3]", "bfloat16", "[4,64]",
+            R"({"kind":"compressed-group","capacity":0,"ratio":1})") + "]";
+  expectFailure(factsJson(twice, true, "[1]"), "declared twice");
+}
+
+BOOST_AUTO_TEST_CASE(ProducerAndTensorFactsMustMatch)
+{
+  // Unknown tensor kind.
+  expectFailure(factsJson("[" + carried("1", "kv", "[2]", "bfloat16", "[4,64]",
+                                        R"({"kind":"compressed-group","capacity":0,"ratio":1})") + "]",
+                          true, "[1]"),
+                "known carried tensor kind");
+  // compress_kv producer must be a FULL attention owner.
+  expectFailure(factsJson("[" + carried("0", "compress_kv", "[1]", "bfloat16", "[4,64]",
+                                        R"({"kind":"compressed-group","capacity":0,"ratio":1})") + "]",
+                          true, "[1]"),
+                "not a full-attention owner");
+  // Unknown dtype.
+  expectFailure(factsJson("[" + carried("1", "compress_kv", "[2]", "float8", "[4,64]",
+                                        R"({"kind":"compressed-group","capacity":0,"ratio":1})") + "]",
+                          true, "[1]"),
+                "unsupported dtype");
+  // Counter that is not a count state of the producer.
+  {
+    std::string badCounter = carried("1", "compress_kv", "[2]", "bfloat16", "[4,64]",
+                                     R"({"kind":"compressed-group","capacity":0,"ratio":1})");
+    const auto position = badCounter.find("layer1.cursor");
+    BOOST_REQUIRE(position != std::string::npos);
+    badCounter.replace(position, std::string("layer1.cursor").size(), "layer2.window_kv");
+    expectFailure(factsJson("[" + badCounter + "]", true, "[1]"), "is not a count state");
+  }
+}
+
+BOOST_AUTO_TEST_SUITE_END()

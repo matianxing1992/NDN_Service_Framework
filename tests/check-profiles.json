@@ -731,6 +731,7 @@
     "tests/unit-tests/service-container.t.cpp": "core",
     "tests/unit-tests/service-user-identity-registration.t.cpp": "core",
     "tests/unit-tests/service-user-response-identity.t.cpp": "core",
+    "tests/unit-tests/spec273-deepseek-carried-state.t.cpp": "di",
     "tests/unit-tests/spec273-deepseek-parallel-catalog.t.cpp": "di",
     "tests/unit-tests/spec273-deepseek-tp-slices.t.cpp": "di",
     "tests/unit-tests/spec273-host-module.t.cpp": "di",

@@ -198,6 +198,43 @@ struct DeepSeekV41ParallelFacts
   std::string engramMode;
 };
 
+
+/** One cross-cut live state carried from a producer layer to later consumers.
+ *
+ * `compress_kv` and `index_k` are produced by a FULL-attention owner and read by
+ * every REUSE/REINDEX layer of its compression group; `candidate_mask` is
+ * produced by a layer with `candidateSource` and consumed by layers naming it.
+ * The declaration is the exact consumer closure: a cut may not separate a
+ * producer from an undeclared consumer.
+ */
+enum class DeepSeekV41CarriedTensorKind
+{
+  COMPRESS_KV,
+  INDEX_K,
+  TOPK_IDX,
+  CANDIDATE_MASK,
+  COUNTERS,
+};
+
+const char*
+toString(DeepSeekV41CarriedTensorKind kind) noexcept;
+
+struct DeepSeekV41CarriedTensorFacts
+{
+  DeepSeekV41CarriedTensorKind kind = DeepSeekV41CarriedTensorKind::COMPRESS_KV;
+  std::uint64_t producerLayer = 0;
+  /** Strictly increasing layer indexes that read the producer's state. */
+  std::vector<std::uint64_t> consumers;
+  /** Frozen tensor dtype of the carried state (for example bfloat16/int32/bool). */
+  std::string dtype;
+  std::vector<std::int64_t> shape;
+  /** Validity rule; compressed tensors use COMPRESSED_GROUP with the frozen ratio. */
+  DeepSeekV41ValidRegionKind validRegion = DeepSeekV41ValidRegionKind::COMPRESSED_GROUP;
+  std::uint64_t capacity = 0;
+  std::uint64_t ratio = 0;
+  /** Producer state-slot names that bound the valid region (for example compress_len). */
+  std::vector<std::string> counters;
+};
 /** Versioned `DEEPSEEK_V41` model facts section of the catalog.
  *
  * The section is bound to the catalog's `native-canonical` identity.  Every
@@ -226,9 +263,13 @@ struct DeepSeekV41Facts
   std::vector<std::uint64_t> legalWholeLayerCuts;
   /** Present only for facts v2; absent means degree=1 only. */
   std::optional<DeepSeekV41ParallelFacts> parallel;
+  /** Cross-cut live state declarations; empty keeps the closed-cut behavior. */
+  std::vector<DeepSeekV41CarriedTensorFacts> carriedState;
 
   /** Validate the declared degrees against every shardable axis and block rule. */
   void validateParallel() const;
+  /** Validate the carried-state declarations against the layer producer fields. */
+  void validateCarriedState() const;
   void validate() const;
   const DeepSeekV41LayerFacts& layerAt(std::uint64_t index) const;
   /** Describe the producers a cut would separate; empty when the cut is dependency-safe. */
