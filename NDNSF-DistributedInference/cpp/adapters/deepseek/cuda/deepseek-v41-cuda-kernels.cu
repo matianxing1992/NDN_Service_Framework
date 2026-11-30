@@ -126,6 +126,22 @@ fp4GemmKernel(const unsigned char* a, const unsigned char* b,
   out[row * n + column] = sum;
 }
 
+// C12: BF16 rank reduction without a host floating-point fallback. Each output
+// element is the exact float sum of the ranks' bf16 contributions, emitted as
+// bf16; the partial count is bounded so the pointer table stays bounded too.
+__global__ void
+bf16RankSumKernel(const __nv_bfloat16* const* partials, __nv_bfloat16* output,
+                  std::uint64_t elements, std::uint32_t ranks)
+{
+  const auto index = blockIdx.x * blockDim.x + threadIdx.x;
+  if (index >= elements)
+    return;
+  float sum = 0.0f;
+  for (std::uint32_t rank = 0; rank < ranks; ++rank)
+    sum += __bfloat162float(partials[rank][index]);
+  output[index] = __float2bfloat16(sum);
+}
+
 } // namespace
 
 extern "C" {
@@ -155,6 +171,22 @@ ndnsf_deepseek_fp8_gemm_cuda(const unsigned char* a, const unsigned char* b,
     return cudaErrorInvalidValue;
   const auto grid = dim3(static_cast<unsigned>((n + 31) / 32), static_cast<unsigned>(m));
   fp8GemmKernel<<<grid, 32, 0, stream>>>(a, b, aScales, bScales, out, m, n, k);
+  return cudaGetLastError();
+}
+
+cudaError_t
+ndnsf_deepseek_bf16_rank_sum_cuda(const void* const* partials, void* output,
+                                  std::uint64_t elements, std::uint32_t ranks,
+                                  cudaStream_t stream)
+{
+  if (partials == nullptr || output == nullptr || elements == 0 ||
+      ranks == 0 || ranks > 8)
+    return cudaErrorInvalidValue;
+  const auto threads = 256;
+  const auto blocks = static_cast<unsigned>((elements + threads - 1) / threads);
+  bf16RankSumKernel<<<blocks, threads, 0, stream>>>(
+    reinterpret_cast<const __nv_bfloat16* const*>(partials),
+    static_cast<__nv_bfloat16*>(output), elements, ranks);
   return cudaGetLastError();
 }
 

@@ -78,3 +78,11 @@ B rows and B-scale blocks) across two ranks, runs the product FP8 GEMM per shard
 and sums the partial outputs against the full-K single-device GEMM.
 
 Observed: `TP_ROW_PARALLEL_PROBE ranks=2 m=4 n=64 k=64 elements=256 mismatches=0`.
+
+## BF16 rank reduction (C12)
+
+`bf16_reduce_probe.cu` checks `ndnsf_deepseek_bf16_rank_sum_cuda`: four bf16 rank
+partials of 6144 elements are summed on the GPU and compared with a host
+reference (no host floating-point sum in the kernel path).
+
+Observed: `BF16_RANK_SUM_PROBE ranks=4 elements=6144 mismatches=0`.
