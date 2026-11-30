@@ -40,10 +40,10 @@ slots(const std::string& prefix, bool window, bool count, bool compressed,
     add(R"({"name":")" + prefix + R"(.cursor","dtype":"int64","shape":[1],
          "validRegion":{"kind":"count","capacity":32,"ratio":0}})");
   if (compressed)
-    add(R"({"name":")" + prefix + R"(.compress_kv","dtype":"float32","shape":[4,64],
+    add(R"({"name":")" + prefix + R"(.compress_kv","dtype":"bfloat16","shape":[4,64],
          "validRegion":{"kind":"compressed-group","capacity":0,"ratio":1}})");
   if (indexK)
-    add(R"({"name":")" + prefix + R"(.index_k","dtype":"float32","shape":[4,32],
+    add(R"({"name":")" + prefix + R"(.index_k","dtype":"bfloat16","shape":[4,32],
          "validRegion":{"kind":"compressed-group","capacity":0,"ratio":1}})");
   value += "]";
   return value;
@@ -142,7 +142,7 @@ BOOST_AUTO_TEST_CASE(ClosedCutFactsKeepTheirHistoricalDigest)
   BOOST_CHECK(facts.canonicalJson().find("carriedState") == std::string::npos);
   // Pinned literal: proves the historical closed-cut facts identity did not
   // drift when the carried-state section was added.
-  BOOST_CHECK_EQUAL(facts.digest(), "sha256:8542f636185b9647710b55d4a5961383a178a288f6f34ab68f00e8a4b97a47a9");
+  BOOST_CHECK_EQUAL(facts.digest(), "sha256:90b8f8320742423d60d52fc507c080a596099c8c9364b183b00b53b29f95ea33");
 }
 
 BOOST_AUTO_TEST_CASE(DeclaredClosureParsesAndChangesIdentity)
@@ -214,6 +214,20 @@ BOOST_AUTO_TEST_CASE(ProducerAndTensorFactsMustMatch)
                                         R"({"kind":"compressed-group","capacity":0,"ratio":1})") + "]",
                           true, "[1]"),
                 "unsupported dtype");
+  // Validity rule that differs from the producer slot.
+  expectFailure(factsJson("[" + carried("1", "compress_kv", "[2]", "bfloat16", "[4,64]",
+                                        R"({"kind":"compressed-group","capacity":4,"ratio":1})") + "]",
+                          true, "[1]"),
+                "must use the compressed-group validity rule");
+  // Dtype/shape that differ from the producer slot.
+  expectFailure(factsJson("[" + carried("1", "compress_kv", "[2]", "float32", "[4,64]",
+                                        R"({"kind":"compressed-group","capacity":0,"ratio":1})") + "]",
+                          true, "[1]"),
+                "dtype differs");
+  expectFailure(factsJson("[" + carried("1", "compress_kv", "[2]", "bfloat16", "[4,32]",
+                                        R"({"kind":"compressed-group","capacity":0,"ratio":1})") + "]",
+                          true, "[1]"),
+                "shape differs");
   // Counter that is not a count state of the producer.
   {
     std::string badCounter = carried("1", "compress_kv", "[2]", "bfloat16", "[4,64]",

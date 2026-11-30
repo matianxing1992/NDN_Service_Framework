@@ -712,17 +712,51 @@ DeepSeekV41Facts::validateCarriedState() const
     }
     if (item.counters.empty())
       fail("carried state '" + kindName + "' declares no counter slot");
-    for (const auto& counter : item.counters) {
-      bool found = false;
+    const auto slotNamed = [&producerLayer] (const std::string& name)
+      -> const DeepSeekV41StateSlot* {
       for (const auto& slot : producerLayer.stateSlots) {
-        if (slot.name == counter && slot.validRegion == DeepSeekV41ValidRegionKind::COUNT) {
-          found = true;
-          break;
-        }
+        if (slot.name == name)
+          return &slot;
       }
-      if (!found)
+      return nullptr;
+    };
+    const auto slotWithSuffix = [&producerLayer] (const std::string& suffix)
+      -> const DeepSeekV41StateSlot* {
+      for (const auto& slot : producerLayer.stateSlots) {
+        if (slot.name.size() >= suffix.size() &&
+            slot.name.compare(slot.name.size() - suffix.size(), suffix.size(), suffix) == 0)
+          return &slot;
+      }
+      return nullptr;
+    };
+    // The carried declaration must reference a real producer state slot with the
+    // same validity rule and dtype; otherwise the "carried" tensor is a second
+    // invention next to the sealed state contract.
+    if (item.kind != DeepSeekV41CarriedTensorKind::COUNTERS) {
+      const std::string suffix = std::string(".") + toString(item.kind);
+      const auto* slot = slotWithSuffix(suffix);
+      if (slot == nullptr)
+        fail("carried state '" + kindName + "' has no producer state slot with suffix '" +
+             suffix + "'");
+      if (slot->validRegion != item.validRegion || slot->capacity != item.capacity ||
+          slot->ratio != item.ratio)
+        fail("carried state '" + kindName + "' validity differs from producer slot '" +
+             slot->name + "'");
+      if (slot->dtype != item.dtype)
+        fail("carried state '" + kindName + "' dtype differs from producer slot '" +
+             slot->name + "'");
+      if (slot->shape != item.shape)
+        fail("carried state '" + kindName + "' shape differs from producer slot '" +
+             slot->name + "'");
+    }
+    for (const auto& counter : item.counters) {
+      const auto* slot = slotNamed(counter);
+      if (slot == nullptr || slot->validRegion != DeepSeekV41ValidRegionKind::COUNT)
         fail("carried state '" + kindName + "' counter '" + counter +
              "' is not a count state of the producer layer");
+      if (slot->capacity == 0 || slot->ratio != 0)
+        fail("carried state '" + kindName + "' counter '" + counter +
+             "' has an invalid count region");
     }
     const auto readsProducer = [&] (const DeepSeekV41LayerFacts& layer) {
       switch (item.kind) {
