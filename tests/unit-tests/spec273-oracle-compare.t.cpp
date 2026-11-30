@@ -4,6 +4,7 @@
 // logits outside tolerance, missing state coverage or non-finite values fail with
 // the first mismatching round instead of an aggregate score.
 
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-oracle-manifest.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-oracle.hpp"
 
 #include <boost/test/unit_test.hpp>
@@ -116,6 +117,79 @@ BOOST_AUTO_TEST_CASE(RoundCoverageAndPolicyAreStrict)
   negative.stateAbsoluteTolerance = -1.0f;
   BOOST_CHECK_THROW(nativeCompareDeepSeekOracle(reference, reference, negative),
                     std::invalid_argument);
+}
+
+
+namespace {
+
+DeepSeekV41OracleManifest
+manifest()
+{
+  DeepSeekV41OracleManifest value;
+  value.modelRevision = "1bae0e10";
+  value.tokenizerDigest = "sha256:" + std::string(64, 'a');
+  value.bosPolicy = "add_bos";
+  value.eosTokenIds = {151643};
+  value.requiredStateSlices = {"compress_kv", "index_k"};
+  value.maxRounds = 4;
+  value.seed = 7;
+  return value;
+}
+
+} // namespace
+
+BOOST_AUTO_TEST_CASE(OracleManifestFreezesTheIdentity)
+{
+  const auto frozen = manifest();
+  const auto wire = nativeOracleManifestJson(frozen);
+  const auto decoded = nativeOracleManifestFromJson(wire);
+  BOOST_CHECK_EQUAL(decoded.modelRevision, frozen.modelRevision);
+  BOOST_CHECK_EQUAL(decoded.tokenizerDigest, frozen.tokenizerDigest);
+  BOOST_CHECK_EQUAL(decoded.bosPolicy, "add_bos");
+  BOOST_CHECK_EQUAL(decoded.requiredStateSlices.size(), 2u);
+  BOOST_CHECK_EQUAL(nativeOracleManifestJson(decoded), wire);
+
+  // Matching candidate identity passes; any revision/tokenizer drift fails.
+  BOOST_CHECK(nativeMatchOracleCandidate(frozen, {frozen.modelRevision,
+                                                  frozen.tokenizerDigest}).empty());
+  BOOST_CHECK_EQUAL(nativeMatchOracleCandidate(frozen, {"other-rev",
+                                                       frozen.tokenizerDigest}),
+                    "ORACLE_MODEL_REVISION_MISMATCH");
+  BOOST_CHECK_EQUAL(nativeMatchOracleCandidate(frozen, {frozen.modelRevision,
+                                                       "sha256:" + std::string(64, 'b')}),
+                    "ORACLE_TOKENIZER_DIGEST_MISMATCH");
+
+  auto badSchema = frozen;
+  badSchema.schema = "other";
+  BOOST_CHECK_THROW(badSchema.validate(), std::invalid_argument);
+  auto badDigest = frozen;
+  badDigest.tokenizerDigest = "sha256:short";
+  BOOST_CHECK_THROW(badDigest.validate(), std::invalid_argument);
+  auto badBos = frozen;
+  badBos.bosPolicy = "auto";
+  BOOST_CHECK_THROW(badBos.validate(), std::invalid_argument);
+  auto emptyEos = frozen;
+  emptyEos.eosTokenIds.clear();
+  BOOST_CHECK_THROW(emptyEos.validate(), std::invalid_argument);
+  auto duplicateEos = frozen;
+  duplicateEos.eosTokenIds = {1, 1};
+  BOOST_CHECK_THROW(duplicateEos.validate(), std::invalid_argument);
+  auto negativeTolerance = frozen;
+  negativeTolerance.stateAbsoluteTolerance = -1.0f;
+  BOOST_CHECK_THROW(negativeTolerance.validate(), std::invalid_argument);
+  auto duplicateSlices = frozen;
+  duplicateSlices.requiredStateSlices = {"compress_kv", "compress_kv"};
+  BOOST_CHECK_THROW(duplicateSlices.validate(), std::invalid_argument);
+  auto noRounds = frozen;
+  noRounds.maxRounds = 0;
+  BOOST_CHECK_THROW(noRounds.validate(), std::invalid_argument);
+
+  // Unknown JSON fields are rejected instead of silently interpreted.
+  std::string tampered = wire;
+  const auto position = tampered.find("\"seed\"");
+  BOOST_REQUIRE(position != std::string::npos);
+  tampered.insert(position, "\"unknown\":1,");
+  BOOST_CHECK_THROW(nativeOracleManifestFromJson(tampered), std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
