@@ -1,3 +1,4 @@
+#include "NDNSF-DistributedInference/cpp/adapters/onnx/OnnxRuntimeModelRunner.hpp"
 #include "tests/boost-test.hpp"
 
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxRecipeAssembler.hpp"
@@ -1341,6 +1342,16 @@ BOOST_AUTO_TEST_CASE(ConstantOfShapeRejectsNonBooleanOrMissingFillBytes)
   }
 }
 
+BOOST_AUTO_TEST_CASE(ControlledCudaWorkspaceSwitchHasOneCacheSpelling)
+{
+  for (const auto* value : {"1", "true", "TRUE", "yes", "On"}) {
+    BOOST_CHECK_EQUAL(normalizeCudaWorkspaceSwitch(value), "1");
+  }
+  for (const auto* value : {"0", "false", "FALSE", "no", "off"}) {
+    BOOST_CHECK_EQUAL(normalizeCudaWorkspaceSwitch(value), "0");
+  }
+  BOOST_CHECK_EQUAL(normalizeCudaWorkspaceSwitch("custom"), "custom");
+}
 BOOST_AUTO_TEST_SUITE_END()
 
 } // namespace ndnsf::di::tests

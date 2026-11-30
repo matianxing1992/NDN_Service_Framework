@@ -15,6 +15,13 @@
 
 namespace ndnsf::di {
 
+/** Normalize the controlled cudnn workspace switch to "1"/"0".
+ *
+ * The runner and its resident-session cache key must agree on one spelling so
+ * equivalent metadata (true/yes/on, false/no/off) cannot split the cache.
+ */
+std::string normalizeCudaWorkspaceSwitch(const std::string& value);
+
 class OnnxRuntimeSessionCache;
 struct AutomaticOnnxGenerationProbe;
 

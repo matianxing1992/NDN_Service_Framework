@@ -35,6 +35,18 @@
 #include <sstream>
 
 namespace ndnsf::di {
+
+std::string
+normalizeCudaWorkspaceSwitch(const std::string& value)
+{
+  auto lowered = value;
+  std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                 [] (unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+  if (lowered == "1" || lowered == "true" || lowered == "yes" || lowered == "on") return "1";
+  if (lowered == "0" || lowered == "false" || lowered == "no" || lowered == "off") return "0";
+  return lowered;
+}
+
 namespace {
 
 class ScopedBackendExecutionTiming
@@ -390,8 +402,8 @@ sessionIdentity(const NativeModelRunnerSpec& spec,
   if (automaticIo != spec.metadata.end() &&
       automaticIo->second.size() > NATIVE_AUTOMATIC_ONNX_IO_MAX_BYTES)
     throw std::invalid_argument("AUTOMATIC_IO_LIMIT");
-  const auto cudnnWorkspace = metadata({"cudnnConvUseMaxWorkspace",
-                                        "cudnn_conv_use_max_workspace"});
+  const auto cudnnWorkspace = normalizeCudaWorkspaceSwitch(metadata(
+    {"cudnnConvUseMaxWorkspace", "cudnn_conv_use_max_workspace"}));
   const auto arenaStrategy = metadata({"arenaExtendStrategy", "arena_extend_strategy"});
   const auto protectedIdentity = metadata({"protectedResidentIdentity"});
   if (!protectedIdentity.empty()) {
@@ -399,7 +411,7 @@ sessionIdentity(const NativeModelRunnerSpec& spec,
       // The resident identity is reused only when the CUDA allocator/workspace
       // switches are identical too.
       auto base = protectedIdentity;
-      if (!cudnnWorkspace.empty() || !arenaStrategy.empty()) {
+      if ((!cudnnWorkspace.empty() && cudnnWorkspace != "0") || !arenaStrategy.empty()) {
         base += ":cuda:" + std::to_string(cudnnWorkspace.size()) + ":" + cudnnWorkspace +
                 ":" + std::to_string(arenaStrategy.size()) + ":" + arenaStrategy;
       }
@@ -459,7 +471,7 @@ sessionIdentity(const NativeModelRunnerSpec& spec,
     frame(key);
     frame(metadata({key}));
   }
-  if (!cudnnWorkspace.empty() || !arenaStrategy.empty()) {
+  if ((!cudnnWorkspace.empty() && cudnnWorkspace != "0") || !arenaStrategy.empty()) {
     frame("cudaWorkspaceOptions");
     frame(cudnnWorkspace);
     frame(arenaStrategy);

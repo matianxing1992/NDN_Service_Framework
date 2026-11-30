@@ -687,9 +687,9 @@ NativeCanonicalArtifactPublisher::NativeCanonicalArtifactPublisher(
           {"attempt", control.attempt},
           {"rootDigest", nativePlanningDigest(wire)}}));
         ndn_service_framework::LargeDataPublishOptions options;
-        // The authorization manifest is a model-publication object too; keep the same
-        // manifest-first default so a consumer can fetch it in one bounded transfer.
-        options.requireSegmentManifests = true;
+        // The authorization manifest is a model-publication object too; keep the
+        // manifest-first default within the same transient receive bound.
+        options.requireSegmentManifests = nativeModelPublicationAllowsManifests(wire.size());
         // The invocation retains a serving lease. Only model objects outlive that lease.
         options.contentName = publicationContentName(model, "di-canonical-root");
         options.contentName->kind = ndn_service_framework::ContentDataKind::Assignment;
