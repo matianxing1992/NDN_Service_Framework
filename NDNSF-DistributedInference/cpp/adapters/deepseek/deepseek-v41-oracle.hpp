@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <map>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -31,6 +32,9 @@ struct DeepSeekV41OraclePolicy
   std::vector<std::string> requiredStateSlices;
   /** When non-zero, the reference must carry exactly this many rounds. */
   std::uint64_t maxRounds = 0;
+  /** Required state shape per slice name; the element count must match exactly
+   *  on both sides, so a truncated vector cannot pass on equal lengths alone. */
+  std::map<std::string, std::vector<std::int64_t>> requiredStateShapes;
 };
 
 /** Result of comparing every required round; a comparison never stops at the
@@ -46,6 +50,10 @@ struct DeepSeekV41OracleComparison
 /** Schema of one frozen multi-turn reference capture. */
 inline constexpr char DEEPSEEK_V41_ORACLE_CAPTURE_SCHEMA[] =
   "ndnsf-di-deepseek-v41-oracle-capture-v1";
+/** Typed capture: every state slice declares its shape (and therefore its
+ *  element count) so the identity of the compared state is not lost. */
+inline constexpr char DEEPSEEK_V41_ORACLE_CAPTURE_SCHEMA_V2[] =
+  "ndnsf-di-deepseek-v41-oracle-capture-v2";
 
 /** Parse and validate a frozen reference capture (T42).
  *
@@ -56,6 +64,11 @@ inline constexpr char DEEPSEEK_V41_ORACLE_CAPTURE_SCHEMA[] =
  */
 std::vector<DeepSeekV41OracleRound>
 nativeParseOracleCapture(const std::string& json);
+
+/** Typed capture parse: v2 requires a `stateShapes` object, every round state
+ *  must be declared there and its element count must match the shape. */
+std::vector<DeepSeekV41OracleRound>
+nativeParseOracleCaptureV2(const std::string& json);
 
 /** Compare the candidate rounds against the frozen reference rounds.
  *

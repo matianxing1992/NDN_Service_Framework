@@ -267,4 +267,44 @@ BOOST_AUTO_TEST_CASE(CaptureParsingIsStrictAndComplete)
               "rounds":[{"tokens":[1],"logits":[0.5],"states":{"s":[1.0]},"extra":1}]})");
 }
 
+
+BOOST_AUTO_TEST_CASE(TypedCaptureCarriesStateShapes)
+{
+  const std::string capture = R"({"schema":"ndnsf-di-deepseek-v41-oracle-capture-v2",
+    "stateShapes":{"compress_kv":[2,2],"index_k":[3]},
+    "rounds":[{"tokens":[1],"logits":[0.5],
+               "states":{"compress_kv":[1,2,3,4],"index_k":[5,6,7]}}]})";
+  const auto rounds = nativeParseOracleCaptureV2(capture);
+  BOOST_REQUIRE_EQUAL(rounds.size(), 1u);
+  BOOST_CHECK_EQUAL(rounds.at(0).states.at("compress_kv").size(), 4u);
+  // The comparator enforces the shape lengths on both sides.
+  auto shaped = policy();
+  shaped.requiredStateShapes = {{"compress_kv", {2, 2}}, {"index_k", {3}}};
+  BOOST_CHECK(nativeCompareDeepSeekOracle(rounds, rounds, shaped).matched);
+  auto truncated = rounds;
+  truncated.at(0).states["compress_kv"] = {1, 2};
+  const auto comparison = nativeCompareDeepSeekOracle(rounds, truncated, shaped);
+  BOOST_CHECK(!comparison.matched);
+  BOOST_CHECK(comparison.reason.find("declared shape") != std::string::npos);
+  auto missing = rounds;
+  missing.at(0).states.erase("index_k");
+  BOOST_CHECK(!nativeCompareDeepSeekOracle(rounds, missing, shaped).matched);
+
+  const auto invalid = [](const std::string& json) {
+    BOOST_CHECK_THROW(nativeParseOracleCaptureV2(json), std::invalid_argument);
+  };
+  invalid(R"({"schema":"ndnsf-di-deepseek-v41-oracle-capture-v2",
+              "stateShapes":{},
+              "rounds":[{"tokens":[1],"logits":[0.5],"states":{"index_k":[1]}}]})");
+  invalid(R"({"schema":"ndnsf-di-deepseek-v41-oracle-capture-v2",
+              "stateShapes":{"compress_kv":[2,2]},
+              "rounds":[{"tokens":[1],"logits":[0.5],"states":{"compress_kv":[1]}}]})");
+  invalid(R"({"schema":"ndnsf-di-deepseek-v41-oracle-capture-v2",
+              "stateShapes":{"compress_kv":[2,2]},
+              "rounds":[{"tokens":[1],"logits":[0.5],"states":{"other":[1,2,3,4]}}]})");
+  invalid(R"({"schema":"ndnsf-di-deepseek-v41-oracle-capture-v2",
+              "stateShapes":{"compress_kv":[2,2]},
+              "rounds":[{"tokens":[1],"logits":[0.5],"states":{}}]})");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
