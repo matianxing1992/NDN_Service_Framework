@@ -24,6 +24,22 @@ std::vector<DeepSeekV41MoeRoute>
 referenceMoeRouting(const std::vector<float>& logits, std::uint64_t tokens,
                     std::uint64_t experts, std::uint64_t topK);
 
+
+/** Reference group-limited MoE routing (the frozen DeepSeek grouping).
+ *
+ * Experts are divided into equal `groups`; the group score is the sum of the
+ * `groupTopK` highest selection scores in that group (selection score is the
+ * sigmoid affinity plus the optional per-expert bias), only the top
+ * `groupTopK` groups stay eligible, and the final `topK` experts are chosen from
+ * them by selection score (ties by lower id). Returned weights are the original
+ * sigmoid affinities of the selected experts, normalized to one.
+ */
+std::vector<DeepSeekV41MoeRoute>
+referenceGroupLimitedMoeRouting(const std::vector<float>& logits, std::uint64_t tokens,
+                                std::uint64_t experts, std::uint64_t groups,
+                                std::uint64_t groupTopK, std::uint64_t topK,
+                                const std::vector<float>& expertBias = {});
+
 /** Reference Sinkhorn normalization of a positive `[rows, cols]` matrix.
  *
  * Alternates row normalization and column normalization for `iterations` passes;

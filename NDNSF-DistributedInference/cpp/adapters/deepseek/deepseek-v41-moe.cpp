@@ -1,6 +1,8 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-moe.hpp"
 
 #include <algorithm>
+#include <functional>
+#include <set>
 #include <cmath>
 #include <numeric>
 #include <stdexcept>
@@ -50,6 +52,76 @@ referenceMoeRouting(const std::vector<float>& logits, std::uint64_t tokens,
     require(selected > 0.0f, "selected expert gates sum to zero");
     for (std::uint64_t index = 0; index < topK; ++index)
       route.weights.push_back(scored.at(index).first / selected);
+  }
+  return routes;
+}
+
+std::vector<DeepSeekV41MoeRoute>
+referenceGroupLimitedMoeRouting(const std::vector<float>& logits, std::uint64_t tokens,
+                                std::uint64_t experts, std::uint64_t groups,
+                                std::uint64_t groupTopK, std::uint64_t topK,
+                                const std::vector<float>& expertBias)
+{
+  require(tokens > 0 && experts > 0, "routing shape is empty");
+  require(groups > 0 && experts % groups == 0, "experts do not divide into the groups");
+  require(groupTopK > 0 && groupTopK <= groups, "groupTopK is outside the group range");
+  require(topK > 0 && topK <= experts, "topK is outside the expert range");
+  require(logits.size() == tokens * experts, "logit count differs from [tokens, experts]");
+  require(expertBias.empty() || expertBias.size() == experts,
+          "expert bias count differs from the expert count");
+  const auto expertsPerGroup = experts / groups;
+  require(topK <= groupTopK * expertsPerGroup,
+          "topK exceeds the experts available in the selected groups");
+  std::vector<DeepSeekV41MoeRoute> routes(tokens);
+  for (std::uint64_t token = 0; token < tokens; ++token) {
+    std::vector<float> affinity(experts, 0.0f);
+    std::vector<float> selection(experts, 0.0f);
+    for (std::uint64_t expert = 0; expert < experts; ++expert) {
+      const auto logit = logits.at(token * experts + expert);
+      require(std::isfinite(logit), "router logit is not finite");
+      affinity.at(expert) = 1.0f / (1.0f + std::exp(-logit));
+      selection.at(expert) = affinity.at(expert) +
+        (expertBias.empty() ? 0.0f : expertBias.at(expert));
+    }
+    std::vector<std::pair<float, std::uint64_t>> groupScores;
+    for (std::uint64_t group = 0; group < groups; ++group) {
+      std::vector<float> inGroup;
+      for (std::uint64_t index = 0; index < expertsPerGroup; ++index)
+        inGroup.push_back(selection.at(group * expertsPerGroup + index));
+      std::sort(inGroup.begin(), inGroup.end(), std::greater<float>());
+      float score = 0.0f;
+      for (std::uint64_t index = 0; index < groupTopK; ++index)
+        score += inGroup.at(index);
+      groupScores.emplace_back(score, group);
+    }
+    std::sort(groupScores.begin(), groupScores.end(), [](const auto& left, const auto& right) {
+      if (left.first != right.first)
+        return left.first > right.first;
+      return left.second < right.second;
+    });
+    std::set<std::uint64_t> eligible;
+    for (std::uint64_t index = 0; index < groupTopK; ++index) {
+      const auto group = groupScores.at(index).second;
+      for (std::uint64_t offset = 0; offset < expertsPerGroup; ++offset)
+        eligible.insert(group * expertsPerGroup + offset);
+    }
+    std::vector<std::pair<float, std::uint64_t>> scored;
+    for (const auto expert : eligible)
+      scored.emplace_back(selection.at(expert), expert);
+    std::sort(scored.begin(), scored.end(), [](const auto& left, const auto& right) {
+      if (left.first != right.first)
+        return left.first > right.first;
+      return left.second < right.second;
+    });
+    auto& route = routes.at(token);
+    float selected = 0.0f;
+    for (std::uint64_t index = 0; index < topK; ++index) {
+      route.expertIds.push_back(scored.at(index).second);
+      selected += affinity.at(scored.at(index).second);
+    }
+    require(selected > 0.0f, "selected expert gates sum to zero");
+    for (std::uint64_t index = 0; index < topK; ++index)
+      route.weights.push_back(affinity.at(scored.at(index).second) / selected);
   }
   return routes;
 }

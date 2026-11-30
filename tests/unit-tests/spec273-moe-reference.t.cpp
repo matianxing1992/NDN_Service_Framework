@@ -104,4 +104,41 @@ BOOST_AUTO_TEST_CASE(AttentionSinkAddsOneSoftmaxClass)
                     std::numeric_limits<float>::infinity()), std::invalid_argument);
 }
 
+
+BOOST_AUTO_TEST_CASE(GroupLimitedRoutingSelectsFromTopGroupsOnly)
+{
+  // Two groups of three experts: group 0 clearly dominates the group score.
+  const std::vector<float> logits = {10.0f, 8.0f, 0.0f, 2.0f, 2.0f, 2.0f};
+  const auto routes = referenceGroupLimitedMoeRouting(logits, 1, 6, 2, 1, 2);
+  BOOST_REQUIRE_EQUAL(routes.size(), 1u);
+  BOOST_REQUIRE_EQUAL(routes.at(0).expertIds.size(), 2u);
+  BOOST_CHECK_EQUAL(routes.at(0).expertIds.at(0), 0u);
+  BOOST_CHECK_EQUAL(routes.at(0).expertIds.at(1), 1u);
+  BOOST_CHECK(closeTo(routes.at(0).weights.at(0) + routes.at(0).weights.at(1), 1.0f));
+
+  // The group bias affects group admission, not the reported weights.
+  const auto biased = referenceGroupLimitedMoeRouting(
+    logits, 1, 6, 2, 1, 2, {0.0f, 0.0f, 0.0f, 5.0f, 5.0f, 5.0f});
+  BOOST_CHECK_EQUAL(biased.at(0).expertIds.at(0), 3u);
+  BOOST_CHECK_EQUAL(biased.at(0).expertIds.at(1), 4u);
+  BOOST_CHECK(closeTo(biased.at(0).weights.at(0) + biased.at(0).weights.at(1), 1.0f));
+
+  // With no group limit the result matches the plain top-K routing.
+  const auto global = referenceMoeRouting(logits, 1, 6, 2);
+  const auto unlimited = referenceGroupLimitedMoeRouting(logits, 1, 6, 2, 2, 2);
+  BOOST_CHECK(global.at(0).expertIds == unlimited.at(0).expertIds);
+  BOOST_CHECK(closeTo(global.at(0).weights.at(0), unlimited.at(0).weights.at(0)));
+  BOOST_CHECK(closeTo(global.at(0).weights.at(1), unlimited.at(0).weights.at(1)));
+
+  BOOST_CHECK_THROW(referenceGroupLimitedMoeRouting(logits, 1, 6, 4, 1, 2),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(referenceGroupLimitedMoeRouting(logits, 1, 6, 2, 3, 2),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(referenceGroupLimitedMoeRouting(logits, 1, 6, 2, 1, 4),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(referenceGroupLimitedMoeRouting(logits, 1, 6, 2, 1, 2,
+                                                    {1.0f}),
+                    std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
