@@ -19,11 +19,12 @@ void
 NativeCarriedStateGate::publish(std::uint64_t epoch, const std::string& key,
                                 const std::string& wireDigest)
 {
-  if (epoch <= m_releasedEpoch)
+  if (m_hasReleased && epoch <= m_releasedEpoch)
     fail("LATE", "epoch " + std::to_string(epoch) + " was released");
-  if (epoch < m_lastEpoch)
+  if (m_hasEpoch && epoch < m_lastEpoch)
     fail("LATE", "epoch " + std::to_string(epoch) + " is older than the committed epoch " +
          std::to_string(m_lastEpoch));
+  m_hasEpoch = true;
   if (key.empty() || wireDigest.empty())
     fail("INVALID", "key or wire digest is empty");
   auto& epochState = m_epochs[epoch];
@@ -45,9 +46,9 @@ bool
 NativeCarriedStateGate::consume(std::uint64_t epoch, const std::string& key,
                                 const std::string& wireDigest)
 {
-  if (epoch <= m_releasedEpoch)
+  if (m_hasReleased && epoch <= m_releasedEpoch)
     fail("LATE", "epoch " + std::to_string(epoch) + " was released");
-  if (epoch < m_lastEpoch)
+  if (m_hasEpoch && epoch < m_lastEpoch)
     fail("LATE", "epoch " + std::to_string(epoch) + " is older than the committed epoch " +
          std::to_string(m_lastEpoch));
   const auto epochState = m_epochs.find(epoch);
@@ -71,9 +72,9 @@ NativeCarriedStateGate::consume(std::uint64_t epoch, const std::string& key,
 void
 NativeCarriedStateGate::expect(std::uint64_t epoch, std::vector<std::string> keys)
 {
-  if (epoch <= m_releasedEpoch)
+  if (m_hasReleased && epoch <= m_releasedEpoch)
     fail("LATE", "epoch " + std::to_string(epoch) + " was released");
-  if (epoch < m_lastEpoch)
+  if (m_hasEpoch && epoch < m_lastEpoch)
     fail("LATE", "epoch " + std::to_string(epoch) + " is older than the committed epoch " +
          std::to_string(m_lastEpoch));
   std::set<std::string> unique;
@@ -84,15 +85,21 @@ NativeCarriedStateGate::expect(std::uint64_t epoch, std::vector<std::string> key
   auto& state = m_epochs[epoch];
   if (state.committed)
     fail("EPOCH_COMMITTED", "epoch " + std::to_string(epoch) + " is already committed");
+  // The declared input set is frozen once written: a later (for example empty)
+  // rewrite could otherwise hide a required input from commit.
+  if (!state.expected.empty())
+    fail("EXPECT_DUPLICATE", "epoch " + std::to_string(epoch) +
+         " already declared its expected inputs");
   state.expected = std::move(keys);
+  m_hasEpoch = true;
 }
 
 void
 NativeCarriedStateGate::commit(std::uint64_t epoch)
 {
-  if (epoch <= m_releasedEpoch)
+  if (m_hasReleased && epoch <= m_releasedEpoch)
     fail("LATE", "epoch " + std::to_string(epoch) + " was released");
-  if (epoch < m_lastEpoch)
+  if (m_hasEpoch && epoch < m_lastEpoch)
     fail("LATE", "epoch " + std::to_string(epoch) + " is older than the committed epoch " +
          std::to_string(m_lastEpoch));
   const auto epochState = m_epochs.find(epoch);
@@ -109,6 +116,7 @@ NativeCarriedStateGate::commit(std::uint64_t epoch)
   }
   epochState->second.committed = true;
   m_lastEpoch = std::max(m_lastEpoch, epoch);
+  m_hasEpoch = true;
 }
 
 void
@@ -117,7 +125,7 @@ NativeCarriedStateGate::releaseThrough(std::uint64_t epoch)
   if (epoch > m_lastEpoch)
     fail("RELEASE_UNCOMMITTED", "epoch " + std::to_string(epoch) +
          " is newer than the committed epoch");
-  if (epoch < m_releasedEpoch)
+  if (m_hasEpoch && epoch < m_releasedEpoch)
     fail("RELEASE_BACKWARDS", "epoch " + std::to_string(epoch) +
          " is older than the released epoch " + std::to_string(m_releasedEpoch));
   for (auto iterator = m_epochs.begin(); iterator != m_epochs.end();) {
@@ -131,6 +139,7 @@ NativeCarriedStateGate::releaseThrough(std::uint64_t epoch)
     iterator = m_epochs.erase(iterator);
   }
   m_releasedEpoch = epoch;
+  m_hasReleased = true;
 }
 
 void

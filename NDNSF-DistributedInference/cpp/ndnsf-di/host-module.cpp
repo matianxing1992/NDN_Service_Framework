@@ -288,16 +288,42 @@ NativeHostModuleRegistry::acquire(const NativeHostModuleDescriptor& descriptor)
                                                    : descriptor.fileBytes;
   require(static_cast<std::uint64_t>(status.st_size) == fileBytes,
           "module file size differs from the descriptor");
+  const auto key = std::make_pair(descriptor.moduleId, descriptor.tableDigest);
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto found = m_mappings.find(key);
+    if (found != m_mappings.end()) {
+      // A cache hit must address the same inode AND the same table range; a
+      // different range of the same object gets a separate mapping.
+      require(found->second.device == static_cast<std::uint64_t>(status.st_dev) &&
+              found->second.inode == static_cast<std::uint64_t>(status.st_ino),
+              "module path now names another inode for the same sealed identity");
+      require(found->second.byteOffset == descriptor.byteOffset &&
+              found->second.rangeBytes == descriptor.bytes,
+              "module identity refers to another byte range of the same object");
+      ++found->second.references;
+      NativeHostModuleLease lease;
+      lease.m_descriptor = descriptor;
+      lease.m_data = found->second.data;
+      lease.m_mappingId = found->second.mappingId;
+      lease.m_references = found->second.references;
+      lease.m_active = true;
+      return lease;
+    }
+  }
+  // First use of this sealed identity: the digest is verified once from the same
+  // descriptor before the read-only mapping is created.
   if (descriptor.verifyDigest)
     require(sha256Descriptor(handle) == descriptor.tableDigest,
             "module digest differs from the descriptor");
-  const auto key = std::make_pair(descriptor.moduleId, descriptor.tableDigest);
   std::lock_guard<std::mutex> lock(m_mutex);
   auto found = m_mappings.find(key);
   if (found != m_mappings.end()) {
     require(found->second.device == static_cast<std::uint64_t>(status.st_dev) &&
-            found->second.inode == static_cast<std::uint64_t>(status.st_ino),
-            "module path now names another inode for the same sealed identity");
+            found->second.inode == static_cast<std::uint64_t>(status.st_ino) &&
+            found->second.byteOffset == descriptor.byteOffset &&
+            found->second.rangeBytes == descriptor.bytes,
+            "module identity changed while acquiring it");
     ++found->second.references;
   }
   else {
@@ -317,6 +343,8 @@ NativeHostModuleRegistry::acquire(const NativeHostModuleDescriptor& descriptor)
     mapping.mappingId = m_nextMappingId++;
     mapping.device = static_cast<std::uint64_t>(status.st_dev);
     mapping.inode = static_cast<std::uint64_t>(status.st_ino);
+    mapping.byteOffset = descriptor.byteOffset;
+    mapping.rangeBytes = descriptor.bytes;
     found = m_mappings.emplace(key, mapping).first;
   }
   NativeHostModuleLease lease;

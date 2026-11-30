@@ -129,6 +129,8 @@ private:
     // silently shared under the same module identity.
     std::uint64_t device = 0;
     std::uint64_t inode = 0;
+    std::uint64_t byteOffset = 0;
+    std::uint64_t rangeBytes = 0;
   };
   std::map<std::pair<std::string, std::string>, Mapping> m_mappings;
   std::uint64_t m_nextMappingId = 1;

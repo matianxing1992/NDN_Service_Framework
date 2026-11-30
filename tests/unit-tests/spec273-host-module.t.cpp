@@ -304,6 +304,16 @@ BOOST_AUTO_TEST_CASE(TableRangeInsideALargerObjectIsMapped)
   value.rowCount = 2;
   value.rowBytes = 256;
   auto opened = NativeHostModuleRegistry::instance().acquire(value);
+  // The same sealed identity with another range of the same inode is not a cache
+  // hit and must not return the previous address.
+  auto otherRange = value;
+  otherRange.byteOffset = 0;
+  BOOST_CHECK_EXCEPTION(NativeHostModuleRegistry::instance().acquire(otherRange),
+                        std::invalid_argument,
+                        [](const std::exception& error) {
+                          return std::string(error.what()).find("another byte range") !=
+                                 std::string::npos;
+                        });
   BOOST_REQUIRE_EQUAL(opened.size(), 512u);
   for (std::size_t index = 0; index < 512; ++index)
     BOOST_CHECK_EQUAL(opened.data()[index], bytes.at(4096 + index));

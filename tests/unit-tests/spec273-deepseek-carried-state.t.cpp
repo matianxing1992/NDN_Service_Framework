@@ -542,4 +542,23 @@ BOOST_AUTO_TEST_CASE(CarriedPlanSlotsDriveTwoEpochGateRuns)
   BOOST_CHECK_THROW(incomplete.commit(9), std::runtime_error);
 }
 
+
+BOOST_AUTO_TEST_CASE(CarriedEpochGateStartsAtEpochZero)
+{
+  NativeCarriedStateGate gate;
+  const auto digest = "sha256:" + std::string(64, 'a');
+  gate.expect(0, {"compress_kv.0"});
+  gate.publish(0, "compress_kv.0", digest == "" ? digest : "sha256:" + std::string(64, 'b'));
+  gate.consume(0, "compress_kv.0", "sha256:" + std::string(64, 'b'));
+  BOOST_CHECK_NO_THROW(gate.commit(0));
+  BOOST_CHECK_NO_THROW(gate.releaseThrough(0));
+  BOOST_CHECK_THROW(gate.publish(0, "compress_kv.0", digest), std::runtime_error);
+  // The expected input set is frozen once declared: a second declaration (for
+  // example with an empty vector) must not hide it from commit.
+  NativeCarriedStateGate frozen;
+  frozen.expect(1, {"index_k.1"});
+  BOOST_CHECK_THROW(frozen.expect(1, {}), std::runtime_error);
+  BOOST_CHECK_THROW(frozen.expect(1, {"index_k.1"}), std::runtime_error);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

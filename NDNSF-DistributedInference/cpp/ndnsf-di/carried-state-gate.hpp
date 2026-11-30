@@ -61,6 +61,10 @@ private:
   std::uint64_t m_lastEpoch = 0;
   /** Highest epoch whose committed state was released (bounded retention). */
   std::uint64_t m_releasedEpoch = 0;
+  /** True once any epoch was published/expected/committed; epoch 0 is valid. */
+  bool m_hasEpoch = false;
+  /** True once a committed epoch was released; epoch 0 is valid before that. */
+  bool m_hasReleased = false;
 };
 
 } // namespace ndnsf::di
