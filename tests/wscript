@@ -1491,6 +1491,18 @@ def build(bld):
     # disk-backed Repo stand-in so a fresh instance/process, not an in-process
     # packet map, proves the restart read-back.
     # Spec273 T10a (C11): multi-publication manifest contract.
+    bld.program(target='../spec273-deepseek-tp-slices',
+                name='spec273-deepseek-tp-slices',
+                source=[bld.path.parent.find_node('tests/main.cpp'),
+                        bld.path.find_node('unit-tests/spec273-deepseek-tp-slices.t.cpp')],
+                includes=framework_includes,
+                use='ndnsf-distributed-inference ndn-service-framework ' +
+                    framework_use,
+                defines=['HAVE_TESTS'],
+                cxxflags=['-fPIC', '-O0', '-g0'],
+                linkflags=['-Wl,--no-relax'],
+                rpath=[bld.bldnode.abspath()], install_path=None)
+
     bld.program(target='../spec273-publication-transport',
                 name='spec273-publication-transport',
                 source=[bld.path.parent.find_node('tests/main.cpp'),
