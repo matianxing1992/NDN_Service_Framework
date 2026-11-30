@@ -585,6 +585,14 @@ void NativePreparedCanonicalPublication::validate() const
   }
 }
 
+bool
+nativeModelPublicationAllowsManifests(std::uint64_t plaintextBytes)
+{
+  constexpr std::uint64_t ENVELOPE_ALLOWANCE = 64ULL << 10;
+  constexpr std::uint64_t RECEIVE_BOUND = 1ULL << 30;
+  return plaintextBytes <= RECEIVE_BOUND - ENVELOPE_ALLOWANCE;
+}
+
 ndn_service_framework::LargeDataPublishOptions
 nativeModelPublicationOptions(const ndn_service_framework::PublishedContentName& contentName,
                               bool segmentManifests)
@@ -611,7 +619,7 @@ NativeCanonicalArtifactPublisher::NativeCanonicalArtifactPublisher(
       [user](const auto& request, const auto& bytes, const auto& label,
              const auto& contentName, const auto& control) {
         auto publishOptions = nativeModelPublicationOptions(
-          contentName, bytes.size() <= (1ULL << 30));
+          contentName, nativeModelPublicationAllowsManifests(bytes.size()));
         if (!contentName.hasSemanticCoordinates())
           publishOptions.manifestSuffix = publicationManifestSuffix(label, bytes, contentName);
         if (!user->isOnIoThread())

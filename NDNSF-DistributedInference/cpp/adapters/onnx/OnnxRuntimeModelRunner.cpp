@@ -396,8 +396,15 @@ sessionIdentity(const NativeModelRunnerSpec& spec,
   const auto protectedIdentity = metadata({"protectedResidentIdentity"});
   if (!protectedIdentity.empty()) {
     if (automaticIo == spec.metadata.end()) {
-      if (!spec.deferDependencyInputWarmup) return protectedIdentity;
-      const auto framed = "ndnsf-di-deferred-dependency-warmup:" + protectedIdentity;
+      // The resident identity is reused only when the CUDA allocator/workspace
+      // switches are identical too.
+      auto base = protectedIdentity;
+      if (!cudnnWorkspace.empty() || !arenaStrategy.empty()) {
+        base += ":cuda:" + std::to_string(cudnnWorkspace.size()) + ":" + cudnnWorkspace +
+                ":" + std::to_string(arenaStrategy.size()) + ":" + arenaStrategy;
+      }
+      if (!spec.deferDependencyInputWarmup) return base;
+      const auto framed = "ndnsf-di-deferred-dependency-warmup:" + base;
       return sha256TensorBytes(std::vector<std::uint8_t>(framed.begin(), framed.end()));
     }
     auto framed = std::string(automaticSource == spec.metadata.end()
@@ -448,10 +455,14 @@ sessionIdentity(const NativeModelRunnerSpec& spec,
                           "stateSuccessorMap", "positionInputPolicy",
                           "attentionMaskInputName", "positionIdsInputName",
                           "cachePositionInputName", "securityDomain",
-                          "protectionEpoch", "cudnnConvUseMaxWorkspace",
-                          "arenaExtendStrategy"}) {
+                          "protectionEpoch"}) {
     frame(key);
     frame(metadata({key}));
+  }
+  if (!cudnnWorkspace.empty() || !arenaStrategy.empty()) {
+    frame("cudaWorkspaceOptions");
+    frame(cudnnWorkspace);
+    frame(arenaStrategy);
   }
   if (selection.selectedProvider == "cpu" && runnerMetadataBool(spec, {"disableCpuMemArena"})) {
     frame("disableCpuMemArena");

@@ -823,7 +823,10 @@ namespace ndn_service_framework{
 
             /** Prepare and sign one authenticated segment manifest over the
              * supplied source payloads with this user's runtime signing key.
-             * The caller owns publication, retention and deadline checks.
+             * Must be called on this User's Face I/O thread (the KeyChain and
+             * SigningInfo are Face-owner state); worker threads marshal it
+             * through postToIo(). The caller owns publication, retention and
+             * deadline checks.
              */
             ManifestPublication prepareSegmentManifest(
                 const SegmentManifestScope& scope, const SegmentManifestLimits& limits,
