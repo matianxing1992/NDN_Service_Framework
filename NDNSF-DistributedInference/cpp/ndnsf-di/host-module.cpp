@@ -233,6 +233,13 @@ NativeHostModuleLease::gatherRows(const std::vector<std::uint64_t>& rows,
   require(m_active && m_data != nullptr, "the module lease is not active");
   require(rowBytes > 0 && m_descriptor.bytes % rowBytes == 0,
           "the gather row size does not divide the module range");
+  // C13 bounds the per-token gather: at most the declared rows and bytes.
+  if (m_descriptor.rowsPerTokenMax != 0)
+    require(rows.size() <= m_descriptor.rowsPerTokenMax,
+            "the gather exceeds the declared rows per token");
+  if (m_descriptor.bytesPerTokenMax != 0)
+    require(rows.size() * rowBytes <= m_descriptor.bytesPerTokenMax,
+            "the gather exceeds the declared bytes per token");
   const auto rowCount = m_descriptor.bytes / rowBytes;
   out.clear();
   out.reserve(static_cast<std::size_t>(rows.size() * rowBytes));

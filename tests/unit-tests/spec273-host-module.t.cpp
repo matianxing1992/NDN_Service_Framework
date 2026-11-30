@@ -352,7 +352,8 @@ BOOST_AUTO_TEST_CASE(HostGatherReadsOnlyDeclaredRowsAndCountsThem)
     stream.write(reinterpret_cast<const char*>(bytes.data()),
                  static_cast<std::streamsize>(bytes.size()));
   }
-  const auto value = descriptor(path, bytes);
+  auto value = descriptor(path, bytes);
+  value.bytesPerTokenMax = 24 * 6336;
   auto lease = NativeHostModuleRegistry::instance().acquire(value);
   std::vector<std::uint8_t> gathered;
   lease.gatherRows({0, 23, 5}, 6336, gathered);
@@ -370,6 +371,15 @@ BOOST_AUTO_TEST_CASE(HostGatherReadsOnlyDeclaredRowsAndCountsThem)
   BOOST_CHECK_THROW(lease.gatherRows({0}, 6335, gathered), std::invalid_argument);
   BOOST_CHECK_EQUAL(lease.rowsRead(), rowsBefore);
   BOOST_CHECK_EQUAL(lease.bytesRead(), bytesBefore);
+  // The frozen C13 per-token bounds are enforced on every gather.
+  std::vector<std::uint64_t> tooManyRows(25, 0);
+  BOOST_CHECK_THROW(lease.gatherRows(tooManyRows, 6336, gathered), std::invalid_argument);
+  auto tightBytes = value;
+  tightBytes.bytesPerTokenMax = 10000;
+  auto tightLease = NativeHostModuleRegistry::instance().acquire(tightBytes);
+  BOOST_CHECK_NO_THROW(tightLease.gatherRows({0}, 6336, gathered));
+  BOOST_CHECK_THROW(tightLease.gatherRows({0, 1}, 6336, gathered), std::invalid_argument);
+  tightLease.release();
   lease.release();
 }
 
