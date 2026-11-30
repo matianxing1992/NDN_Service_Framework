@@ -55,3 +55,18 @@ Observed: `KERNELS_LINK_PROBE gather_mismatch=0 fp8_mismatch=0 fp4_mismatch=0`.
 This probe is an experiment boundary, not the product custom operator: it does
 not load through ORT, does not use the 203 GB table and does not cover the FP8
 or FP4 GEMM kernels.
+
+## Two-rank column split (C12)
+
+`tp_column_split_probe.cu` runs the product FP8 GEMM kernel as two ranks, each
+owning half of the output columns and its own 32x32 B-scale columns, then compares
+the combined partial outputs with the single-device full GEMM:
+
+```bash
+nvcc -arch=sm_89 -O2 -o tp-column-split-probe \
+  tp_column_split_probe.cu deepseek-v41-cuda-kernels.cu
+srun -p bigTiger --gres=gpu:1 -N1 -n1 --time=00:03:00 \
+  apptainer exec --nv "$CANDIDATE_SIF" ./tp-column-split-probe
+```
+
+Observed: `TP_COLUMN_SPLIT_PROBE ranks=2 m=4 n=64 k=64 elements=256 mismatches=0`.
