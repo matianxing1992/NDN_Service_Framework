@@ -4,6 +4,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-tp.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -65,9 +66,14 @@ std::vector<DeepSeekV41RankInitializerSlice>
 nativeRankArtifactScaleSlices(const DeepSeekV41RankWeightPlan& plan,
                               const std::vector<DeepSeekV41ScaleTensorSpec>& scales);
 
+/** Resolve one ONNX external-data location to its full file bytes. */
+using DeepSeekV41ExternalDataLoader =
+  std::function<std::vector<std::uint8_t>(const std::string& location)>;
+
 std::vector<std::uint8_t>
 nativeMaterializeRankOnnx(const std::vector<std::uint8_t>& frozenModel,
-                          const std::vector<DeepSeekV41RankInitializerSlice>& slices);
+                          const std::vector<DeepSeekV41RankInitializerSlice>& slices,
+                          const DeepSeekV41ExternalDataLoader& externalData = {});
 
 } // namespace ndnsf::di::deepseek
 

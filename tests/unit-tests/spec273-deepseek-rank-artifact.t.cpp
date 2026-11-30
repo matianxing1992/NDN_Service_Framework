@@ -255,4 +255,47 @@ BOOST_AUTO_TEST_CASE(WeightSlicesProduceAlignedScaleSlices)
   BOOST_CHECK(nativeRankArtifactScaleSlices(replicated, scaleSpecs).empty());
 }
 
+
+BOOST_AUTO_TEST_CASE(ExternalDataInitializersAreInlinedBeforeSlicing)
+{
+  const auto values = rows(4, 6);
+  std::vector<std::uint8_t> file(values.size() * sizeof(float));
+  std::memcpy(file.data(), values.data(), file.size());
+  onnx::ModelProto model;
+  model.set_ir_version(7);
+  model.mutable_graph()->set_name("rank-artifact-external");
+  auto* initializer = model.mutable_graph()->add_initializer();
+  initializer->set_name("weight");
+  initializer->set_data_type(onnx::TensorProto::FLOAT);
+  initializer->add_dims(4);
+  initializer->add_dims(6);
+  initializer->set_data_location(onnx::TensorProto::EXTERNAL);
+  initializer->add_external_data()->set_key("location");
+  initializer->mutable_external_data(0)->set_value("weights.bin");
+  initializer->add_external_data()->set_key("offset");
+  initializer->mutable_external_data(1)->set_value("0");
+  initializer->add_external_data()->set_key("length");
+  initializer->mutable_external_data(2)->set_value(std::to_string(file.size()));
+  std::string serialized;
+  BOOST_REQUIRE(model.SerializeToString(&serialized));
+  const std::vector<std::uint8_t> frozen(serialized.begin(), serialized.end());
+  const auto loader = [&] (const std::string& location) {
+    BOOST_REQUIRE_EQUAL(location, "weights.bin");
+    return file;
+  };
+  const auto derived = nativeMaterializeRankOnnx(frozen, {{"weight", 0, 1, 2}}, loader);
+  std::vector<std::int64_t> dims;
+  const auto sliced = initializerValues(derived, dims);
+  BOOST_CHECK(dims == std::vector<std::int64_t>({2, 6}));
+  std::vector<float> expected = {10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25};
+  BOOST_CHECK(sliced == expected);
+  BOOST_CHECK_THROW(nativeMaterializeRankOnnx(frozen, {{"weight", 0, 0, 1}}),
+                    std::invalid_argument);
+  const auto shortLoader = [&] (const std::string&) {
+    return std::vector<std::uint8_t>(file.begin(), file.begin() + 64);
+  };
+  BOOST_CHECK_THROW(nativeMaterializeRankOnnx(frozen, {{"weight", 0, 0, 1}}, shortLoader),
+                    std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

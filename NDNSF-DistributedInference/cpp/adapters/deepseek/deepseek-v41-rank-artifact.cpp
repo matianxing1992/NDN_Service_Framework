@@ -47,6 +47,42 @@ checkedProduct(const std::vector<std::int64_t>& dims, std::size_t begin, std::si
 }
 
 void
+inlineExternalData(onnx::TensorProto& tensor,
+                   const DeepSeekV41ExternalDataLoader& loader)
+{
+  if (tensor.has_raw_data())
+    return;
+  require(tensor.data_location() == onnx::TensorProto::EXTERNAL,
+          "initializer has no raw_data to slice");
+  require(static_cast<bool>(loader), "external-data initializer needs a loader");
+  std::string location;
+  std::uint64_t offset = 0;
+  std::uint64_t length = std::numeric_limits<std::uint64_t>::max();
+  for (const auto& entry : tensor.external_data()) {
+    if (entry.key() == "location")
+      location = entry.value();
+    else if (entry.key() == "offset")
+      offset = std::stoull(entry.value());
+    else if (entry.key() == "length")
+      length = std::stoull(entry.value());
+    else
+      require(false, "unsupported external-data key '" + entry.key() + "'");
+  }
+  require(!location.empty(), "external-data initializer has no location");
+  const auto file = loader(location);
+  require(!file.empty(), "external-data file '" + location + "' is empty");
+  if (length == std::numeric_limits<std::uint64_t>::max())
+    length = file.size();
+  require(offset <= file.size() && length <= file.size() - offset,
+          "external-data range is outside the file");
+  std::string raw(reinterpret_cast<const char*>(file.data() + offset),
+                  static_cast<std::size_t>(length));
+  tensor.clear_external_data();
+  tensor.set_data_location(onnx::TensorProto::DEFAULT);
+  tensor.set_raw_data(std::move(raw));
+}
+
+void
 applySlice(onnx::TensorProto& tensor, const DeepSeekV41RankInitializerSlice& slice)
 {
   require(tensor.has_raw_data(), "initializer has no raw_data to slice");
@@ -149,7 +185,8 @@ nativeRankArtifactScaleSlices(const DeepSeekV41RankWeightPlan& plan,
 
 std::vector<std::uint8_t>
 nativeMaterializeRankOnnx(const std::vector<std::uint8_t>& frozenModel,
-                          const std::vector<DeepSeekV41RankInitializerSlice>& slices)
+                          const std::vector<DeepSeekV41RankInitializerSlice>& slices,
+                          const DeepSeekV41ExternalDataLoader& externalData)
 {
   require(!frozenModel.empty(), "frozen model is empty");
   onnx::ModelProto model;
@@ -171,6 +208,7 @@ nativeMaterializeRankOnnx(const std::vector<std::uint8_t>& frozenModel,
       target = &initializer;
     }
     require(target != nullptr, "initializer '" + slice.name + "' is missing");
+    inlineExternalData(*target, externalData);
     applySlice(*target, slice);
   }
   std::string serialized;
