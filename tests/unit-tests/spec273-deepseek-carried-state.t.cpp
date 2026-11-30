@@ -7,6 +7,7 @@
 // declared.  Closed-cut facts (v1) keep their historical bytes/digest.
 
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-facts.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/carried-state-gate.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-catalog.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-split.hpp"
 
@@ -19,6 +20,7 @@
 #include <string>
 
 using namespace ndnsf::di::deepseek;
+using ndnsf::di::NativeCarriedStateGate;
 
 namespace {
 
@@ -318,6 +320,48 @@ BOOST_AUTO_TEST_CASE(CarriedSlotsCrossTheDeclaredCut)
       return std::string(error.what()).find("does not expose the carried output") !=
              std::string::npos;
     });
+}
+
+
+BOOST_AUTO_TEST_CASE(CarriedEpochGateAdmitsOneProductionAndOneConsumption)
+{
+  NativeCarriedStateGate gate;
+  gate.publish(1, "compress_kv.1", "sha256:" + std::string(64, 'a'));
+  BOOST_CHECK(gate.produced(1, "compress_kv.1"));
+  // Re-publishing the same identity/digest is idempotent.
+  BOOST_CHECK_NO_THROW(gate.publish(1, "compress_kv.1", "sha256:" + std::string(64, 'a')));
+  // Another digest for the same epoch/key is a conflict.
+  BOOST_CHECK_THROW(gate.publish(1, "compress_kv.1", "sha256:" + std::string(64, 'b')),
+                    std::runtime_error);
+  // Consumption before publication is impossible for a new key.
+  BOOST_CHECK_THROW(gate.consume(1, "index_k.1", "sha256:" + std::string(64, 'a')),
+                    std::runtime_error);
+  BOOST_CHECK(gate.consume(1, "compress_kv.1", "sha256:" + std::string(64, 'a')));
+  BOOST_CHECK(gate.consumed(1, "compress_kv.1"));
+  // Duplicate consumption in one epoch is rejected.
+  BOOST_CHECK_THROW(gate.consume(1, "compress_kv.1", "sha256:" + std::string(64, 'a')),
+                    std::runtime_error);
+  // A later epoch is admitted; an older one is late.
+  gate.publish(2, "compress_kv.1", "sha256:" + std::string(64, 'c'));
+  BOOST_CHECK_THROW(gate.publish(1, "compress_kv.1", "sha256:" + std::string(64, 'a')),
+                    std::runtime_error);
+  BOOST_CHECK_THROW(gate.consume(1, "compress_kv.1", "sha256:" + std::string(64, 'a')),
+                    std::runtime_error);
+}
+
+BOOST_AUTO_TEST_CASE(CarriedEpochGateRollbackKeepsCommittedState)
+{
+  NativeCarriedStateGate gate;
+  gate.publish(1, "compress_kv.1", "sha256:" + std::string(64, 'a'));
+  gate.rollback(1);  // unconsumed: discarded
+  BOOST_CHECK(!gate.produced(1, "compress_kv.1"));
+  // The same epoch may be retried after an unconsumed rollback.
+  BOOST_CHECK_NO_THROW(gate.publish(1, "compress_kv.1", "sha256:" + std::string(64, 'b')));
+
+  gate.consume(1, "compress_kv.1", "sha256:" + std::string(64, 'b'));
+  // A consumed epoch is committed and cannot be rolled back.
+  BOOST_CHECK_THROW(gate.rollback(1), std::runtime_error);
+  BOOST_CHECK(gate.consumed(1, "compress_kv.1"));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

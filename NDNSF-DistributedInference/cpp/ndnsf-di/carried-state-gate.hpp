@@ -1,0 +1,50 @@
+#ifndef NDNSF_DI_CARRIED_STATE_GATE_HPP
+#define NDNSF_DI_CARRIED_STATE_GATE_HPP
+
+#include <cstdint>
+#include <map>
+#include <string>
+
+namespace ndnsf::di {
+
+/** Epoch-scoped admission gate for one cross-segment carried tensor (C14).
+ *
+ * The owner publishes a carried tensor once per epoch; a consumer reads it once
+ * in the same epoch.  Re-publishing the same wire digest is idempotent, a
+ * conflicting digest or a consumption before publication is rejected, duplicate
+ * consumption in one epoch is rejected, and an unconsumed epoch may be rolled
+ * back without advancing persistent state.  A committed (consumed) epoch cannot
+ * be rolled back.
+ */
+class NativeCarriedStateGate
+{
+public:
+  /** Record the owner's single publication of `key` in `epoch`. */
+  void publish(std::uint64_t epoch, const std::string& key, const std::string& wireDigest);
+  /** Record the consumer's single read; returns true only for the first read. */
+  bool consume(std::uint64_t epoch, const std::string& key, const std::string& wireDigest);
+  /** Discard an unconsumed epoch; a consumed epoch is committed and rejected. */
+  void rollback(std::uint64_t epoch);
+
+  bool produced(std::uint64_t epoch, const std::string& key) const;
+  bool consumed(std::uint64_t epoch, const std::string& key) const;
+  /** Highest epoch that produced or consumed any key. */
+  std::uint64_t lastEpoch() const noexcept { return m_lastEpoch; }
+
+private:
+  struct Entry
+  {
+    std::string wireDigest;
+    bool consumed = false;
+  };
+  struct EpochState
+  {
+    std::map<std::string, Entry> entries;
+  };
+  std::map<std::uint64_t, EpochState> m_epochs;
+  std::uint64_t m_lastEpoch = 0;
+};
+
+} // namespace ndnsf::di
+
+#endif // NDNSF_DI_CARRIED_STATE_GATE_HPP
