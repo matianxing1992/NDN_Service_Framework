@@ -221,7 +221,6 @@ nativeValidateStoredModelManifest(const NativeStoredModelManifest& manifest)
   requireDigest(manifest.modelDigest, "DI_STORED_MANIFEST_MODEL_DIGEST");
   requireDigest(manifest.canonicalGraphDigest, "DI_STORED_MANIFEST_GRAPH_DIGEST");
   requireDigest(manifest.initializerDigest, "DI_STORED_MANIFEST_INITIALIZER_DIGEST");
-  requireDigest(manifest.metaRootWireDigest, "DI_STORED_MANIFEST_META_WIRE_DIGEST");
   if (manifest.modelKey.empty())
     fail("DI_STORED_MANIFEST_MODEL_KEY", "modelKey is empty");
   if (manifest.parts.empty())
@@ -275,7 +274,6 @@ nativeEncodeStoredModelManifest(const NativeStoredModelManifest& manifest)
     {"canonicalGraphDigest", manifest.canonicalGraphDigest},
     {"initializerDigest", manifest.initializerDigest},
     {"modelKey", manifest.modelKey},
-    {"metaRootWireDigest", manifest.metaRootWireDigest},
     {"parts", std::move(parts)},
   };
   return nativeCanonicalJson(value);
@@ -296,8 +294,7 @@ nativeDecodeStoredModelManifest(const std::string& wire, std::size_t maxBytes)
   if (!value.is_object())
     fail("DI_STORED_MANIFEST_JSON", "manifest is not an object");
   requireExactKeys(value, "manifest", {"schema", "modelDigest", "canonicalGraphDigest",
-                                       "initializerDigest", "modelKey", "metaRootWireDigest",
-                                       "parts"});
+                                       "initializerDigest", "modelKey", "parts"});
   if (requireString(value, "schema", "DI_STORED_MANIFEST_SCHEMA") != STORED_MODEL_MANIFEST_SCHEMA)
     fail("DI_STORED_MANIFEST_SCHEMA", "unsupported manifest schema");
   NativeStoredModelManifest manifest;
@@ -307,8 +304,6 @@ nativeDecodeStoredModelManifest(const std::string& wire, std::size_t maxBytes)
   manifest.initializerDigest =
     requireString(value, "initializerDigest", "DI_STORED_MANIFEST_FIELD");
   manifest.modelKey = requireString(value, "modelKey", "DI_STORED_MANIFEST_FIELD");
-  manifest.metaRootWireDigest =
-    requireString(value, "metaRootWireDigest", "DI_STORED_MANIFEST_FIELD");
   const auto& parts = requireArray(value, "parts", "DI_STORED_MANIFEST_FIELD");
   for (const auto& part : parts)
     manifest.parts.push_back(decodePart(part));

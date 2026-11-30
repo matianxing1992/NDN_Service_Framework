@@ -56,9 +56,9 @@ struct NativeStoredModelManifest
   std::string canonicalGraphDigest;
   std::string initializerDigest;
   std::string modelKey;
-  /** Pinned root-wire digest of the meta publication itself. */
-  std::string metaRootWireDigest;
-  /** Weight parts only; the meta part is not listed. */
+  /** Weight parts only; the meta part is not listed. The meta publication's root
+   *  wire digest is bound by the private handle, not by this payload (it cannot
+   *  appear here without making the manifest self-referential). */
   std::vector<NativeStoredModelPart> parts;
 };
 

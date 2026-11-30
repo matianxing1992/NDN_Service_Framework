@@ -5,10 +5,15 @@
 // decode rejection of malformed or non-canonical input, and the per-role
 // part selection used by T12's assignment-scoped reads.
 
-#include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-manifest.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-multi-publication.hpp"
 
 #include <boost/test/unit_test.hpp>
 
+#include <ndn-cxx/data.hpp>
+#include <ndn-cxx/security/key-chain.hpp>
+
+#include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -46,7 +51,6 @@ makeManifest()
   manifest.canonicalGraphDigest = digest('2');
   manifest.initializerDigest = digest('3');
   manifest.modelKey = "/deepseek/spec273/full";
-  manifest.metaRootWireDigest = digest('4');
   manifest.parts.push_back(makePart(1, "role:/deepseek/spec273/pipeline/stage/0"));
   manifest.parts.push_back(makePart(2, "role:/deepseek/spec273/pipeline/stage/1"));
   return manifest;
@@ -62,6 +66,44 @@ expectFailure(const NativeStoredModelManifest& manifest, const std::string& code
                             std::string::npos;
                         });
 }
+
+
+/** In-memory stand-in for Repo's original-packet store used by the meta-part
+ *  publish/load cases. A real Repo restart is covered by T11. */
+class MemoryRepository
+{
+public:
+  NativeStoredModelPacketIo
+  io()
+  {
+    NativeStoredModelPacketIo port;
+    port.requireCurrent = [] {};
+    port.commit = [this] (NativeStoredModelPacketIo::PacketWires wires,
+                          const std::string&) {
+      for (auto& wire : wires) {
+        const ndn::Data packet{ndn::Block(ndn::span<const std::uint8_t>(
+          wire.data(), wire.size()))};
+        m_wires[packet.getName().toUri(ndn::name::UriFormat::CANONICAL)] = wire;
+      }
+    };
+    port.fetch = [this] (const std::vector<ndn::Name>& names) {
+      NativeStoredModelPacketIo::PacketWires result;
+      for (const auto& name : names) {
+        const auto found = m_wires.find(name.toUri(ndn::name::UriFormat::CANONICAL));
+        if (found == m_wires.end())
+          throw std::runtime_error("memory repository packet is missing: " + name.toUri());
+        result.push_back(found->second);
+      }
+      return result;
+    };
+    return port;
+  }
+
+  std::size_t size() const { return m_wires.size(); }
+
+private:
+  std::map<std::string, std::vector<std::uint8_t>> m_wires;
+};
 
 } // namespace
 
@@ -211,6 +253,69 @@ BOOST_AUTO_TEST_CASE(SinglePartManifestStaysExplicit)
   BOOST_CHECK_EQUAL(decoded.parts.at(0).partId, "1");
   BOOST_CHECK(nativeStoredModelPartsForRole(
                 decoded, "/deepseek/spec273/pipeline/stage/0").size() == 1);
+}
+
+
+BOOST_AUTO_TEST_CASE(MetaPartPublishesAndReopensTheManifest)
+{
+  const auto manifest = makeManifest();
+  MemoryRepository repository;
+  const auto io = repository.io();
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  const auto published = nativePublishStoredModelManifest(
+    keys, ndn::Name("/ndnsf/spec273/publisher"), ndn::Name("/ndnsf/spec273/repo"),
+    ndn::Name("/ndnsf/spec273/publisher/model/meta"), manifest, io);
+  BOOST_CHECK_EQUAL(published.publication.objectCount, 2u);
+  BOOST_CHECK_GT(published.publication.wireBytes, 0u);
+  BOOST_CHECK_EQUAL(published.manifestDigest, nativeStoredModelManifestDigest(manifest));
+
+  const auto reopened = nativeLoadStoredModelManifest(published.publication.handle, io);
+  BOOST_CHECK_EQUAL(nativeEncodeStoredModelManifest(reopened),
+                    nativeEncodeStoredModelManifest(manifest));
+  BOOST_CHECK_EQUAL(reopened.parts.size(), 2u);
+  BOOST_CHECK_EQUAL(nativeStoredModelManifestDigest(reopened), published.manifestDigest);
+}
+
+BOOST_AUTO_TEST_CASE(MetaPartRejectsAnInvalidManifestBeforePublication)
+{
+  auto manifest = makeManifest();
+  manifest.parts.clear();
+  MemoryRepository repository;
+  const auto io = repository.io();
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  BOOST_CHECK_THROW(nativePublishStoredModelManifest(
+                      keys, ndn::Name("/ndnsf/spec273/publisher"),
+                      ndn::Name("/ndnsf/spec273/repo"),
+                      ndn::Name("/ndnsf/spec273/publisher/model/meta"), manifest, io),
+                    StoredModelManifestError);
+  BOOST_CHECK_EQUAL(repository.size(), 0u);
+}
+
+
+BOOST_AUTO_TEST_CASE(LoadingRejectsAPublicationWithoutTheMetaShape)
+{
+  MemoryRepository repository;
+  const auto io = repository.io();
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  // A normal single-object publication is not a meta part: it has no catalog
+  // object, so the manifest loader must reject it instead of guessing.
+  std::uint64_t counter = 0;
+  const std::vector<std::string> ids = {"meta-catalog", "plain-manifest", "manifest"};
+  const auto publication = nativePublishStoredModel(
+    keys, ndn::Name("/ndnsf/spec273/publisher"), ndn::Name("/ndnsf/spec273/repo"),
+    ndn::Name("/ndnsf/spec273/publisher/model/plain"), digest('5'), "meta-catalog",
+    "plain-manifest", [&] () -> std::optional<NativeStoredModelInput> {
+      if (counter >= ids.size())
+        return std::nullopt;
+      NativeStoredModelInput input;
+      input.id = ids.at(counter++);
+      const std::string payload = "not a meta part";
+      input.plaintext.assign(payload.begin(), payload.end());
+      return input;
+    }, io);
+  BOOST_CHECK_EQUAL(publication.objectCount, 3u);
+  BOOST_CHECK_THROW(nativeLoadStoredModelManifest(publication.handle, io),
+                    StoredModelManifestError);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
