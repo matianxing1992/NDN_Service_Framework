@@ -95,3 +95,12 @@ selected with lower-index tie-breaking.
 
 Observed: `INDEX_REDUCE_TOPK_PROBE tokens=8 candidates=64 k=6 ranks=2
 value_mismatches=0 index_mismatches=0`.
+
+## Expert-parallel partial sum (C12.4)
+
+`moe_partial_sum_probe.cu` splits four synthetic experts over two ranks, computes
+each rank's FP8 GEMM partial output, reduces the bf16 partials on the GPU and
+checks both the reduction and the expert-partition decomposition.
+
+Observed: `MOE_EP_PARTIAL_PROBE experts=4 ranks=2 tokens=8 ffn=32 elements=256
+reduction_mismatches=0 decomposition_mismatches=0`.
