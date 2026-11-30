@@ -70,3 +70,11 @@ srun -p bigTiger --gres=gpu:1 -N1 -n1 --time=00:03:00 \
 ```
 
 Observed: `TP_COLUMN_SPLIT_PROBE ranks=2 m=4 n=64 k=64 elements=256 mismatches=0`.
+
+## Two-rank row split (C12)
+
+`tp_row_parallel_probe.cu` shards the K dimension (A columns, A-scale blocks,
+B rows and B-scale blocks) across two ranks, runs the product FP8 GEMM per shard
+and sums the partial outputs against the full-K single-device GEMM.
+
+Observed: `TP_ROW_PARALLEL_PROBE ranks=2 m=4 n=64 k=64 elements=256 mismatches=0`.
