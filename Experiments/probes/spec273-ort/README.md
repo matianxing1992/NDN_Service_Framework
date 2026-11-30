@@ -21,3 +21,26 @@ cover the CUDA execution provider.
 Note: generating the ONNX model on the host requires linking
 `build/libndnsf-distributed-inference.so` because standalone links against the
 prebuilt `libonnx_proto.a` crash during protobuf static initialization.
+
+## CUDA EP environment probe
+
+`ort_cuda_probe.cc` creates an ORT session with CUDA EP and runs a 2x2 MatMul;
+`gen_matmul.cc` generates the model (build with `-DONNX_ML=1
+-DONNX_NAMESPACE=onnx` and link `build/libndnsf-distributed-inference.so` because
+the standalone onnx_proto link crashes in protobuf static initialization).
+
+On a Tiger GPU node the container needs the host driver libraries; binding them
+one by one avoided the ld.so breakage of binding all of `/usr/lib64`:
+
+```bash
+BINDS="--bind /project"
+for lib in /usr/lib64/libcuda.so.1 /usr/lib64/libnvidia-ml.so.1 \
+           /usr/lib64/libnvidia-ptxjitcompiler.so.1 /usr/lib64/libnvidia-nvvm.so.4; do
+  BINDS="$BINDS --bind $lib:/usr/lib/x86_64-linux-gnu/$(basename "$lib")"
+done
+apptainer exec --nv $BINDS "$SIF" bash -c \
+  "LD_LIBRARY_PATH=/opt/onnxruntime/lib:/usr/lib/x86_64-linux-gnu ./ort-cuda-probe matmul.onnx"
+```
+
+Observed: `available providers: TensorrtExecutionProvider CUDAExecutionProvider
+CPUExecutionProvider` and `MATMUL_RESULT 19.0 22.0 43.0 50.0`.
