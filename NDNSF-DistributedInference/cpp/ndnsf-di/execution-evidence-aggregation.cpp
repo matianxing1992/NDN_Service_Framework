@@ -87,6 +87,9 @@ aggregateEvidence(const EvidenceReferences& items)
     seedGpuUuids(item);
     aggregate.roles.insert(aggregate.roles.end(), item.roles.begin(), item.roles.end());
     aggregate.artifactDigests.insert(item.artifactDigests.begin(), item.artifactDigests.end());
+    // The C5 host-integer audit is per runner; a unit that spans several
+    // runners keeps every capture and the per-node maximum, not just the first.
+    mergeCpuIntegerMetadataObservation(aggregate, item);
     if (aggregate.providerProfilePath.empty()) {
       aggregate.providerProfilePath = item.providerProfilePath;
     }

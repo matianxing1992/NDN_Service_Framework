@@ -500,11 +500,18 @@ NativeEntryRunner::executionEvidenceSnapshot() const
     if (profiles.size() == m_entries.size()) {
       unit->entryProfiles = std::move(profiles);
       unit->concatenateNodeProviderAssignments(groups);
+      // Keep every entry's C5 host-integer capture and per-node maximum in the
+      // unit evidence instead of answering only with the first entry.
+      for (std::size_t i = 1; i < cudaChildren.size(); ++i) {
+        mergeCpuIntegerMetadataObservation(*unit, cudaChildren[i]);
+      }
     }
     else {
       // Readiness can precede profiling, but partial coverage must never qualify a rank.
       unit->entryProfiles.clear();
       unit->setNodeProviderAssignments({});
+      unit->cpuIntegerMetadataTensors.clear();
+      unit->profileCoverage.clear();
       unit->providerProfilePath.clear();
       unit->profileRequestId.clear();
       unit->profileAttemptEpoch = 0;

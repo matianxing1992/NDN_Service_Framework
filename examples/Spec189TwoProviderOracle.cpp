@@ -2425,6 +2425,121 @@ deepSeekDeploymentNames(const NativeJson& catalog, const NativeJson& splitter,
   return resolution;
 }
 
+/** One role's approved-C5 host-integer audit accumulated over observations.
+ *
+ * Provider statistics rows are cumulative snapshots: the same request/epoch
+ * capture appears in later rows and must be counted once. Each node keeps the
+ * maximum element count over every capture, never the first observation.
+ */
+struct DeepSeekHostIntegerAggregate
+{
+  std::vector<ndnsf::di::ExecutionEvidence::CpuIntegerMetadataTensor> tensors;
+  std::vector<NativeJson> samples;
+  std::set<std::string> sampleKeys;
+};
+
+void
+accumulateDeepSeekHostIntegerObservation(
+  std::map<std::string, DeepSeekHostIntegerAggregate>& aggregates,
+  unsigned round, const std::string& role,
+  const ndnsf::di::ExecutionEvidence& evidence)
+{
+  auto& aggregate = aggregates[role];
+  for (const auto& tensor : evidence.cpuIntegerMetadataTensors) {
+    const auto existing = std::find_if(
+      aggregate.tensors.begin(), aggregate.tensors.end(),
+      [&] (const auto& value) { return value.nodeName == tensor.nodeName; });
+    if (existing == aggregate.tensors.end()) {
+      aggregate.tensors.push_back(tensor);
+      continue;
+    }
+    if (existing->op != tensor.op || existing->category != tensor.category)
+      deepSeekFailure("integer-host-node-identity:role=" + role +
+                      ":node=" + tensor.nodeName);
+    existing->elements = std::max(existing->elements, tensor.elements);
+  }
+  // A CUDA Provider whose profile never exposed per-epoch coverage cannot prove
+  // the C5 exception; the receipt must not fall back to a single aggregate.
+  if (evidence.runnerKind == ndnsf::di::RunnerKind::OnnxRuntimeCuda &&
+      evidence.profileCoverage.empty())
+    deepSeekFailure("integer-host-profile-coverage-missing:role=" + role);
+  for (const auto& coverage : evidence.profileCoverage) {
+    // A cumulative snapshot repeats earlier samples; key by their own request
+    // identity, not by the row that carried them, so each epoch is counted once.
+    const auto key = role + '\x1f' + coverage.requestId + '\x1f' +
+      std::to_string(coverage.attemptEpoch) + '\x1f' +
+      std::to_string(coverage.epoch);
+    if (!aggregate.sampleKeys.insert(key).second)
+      continue;
+    aggregate.samples.push_back(NativeJson{
+      {"round", round},
+      {"requestId", coverage.requestId},
+      {"attemptEpoch", coverage.attemptEpoch},
+      {"epoch", coverage.epoch},
+      {"observedNodes", coverage.observedNodes},
+      {"maxElements", coverage.maxElements}});
+  }
+}
+
+NativeJson
+buildDeepSeekIntegerHostReceipt(
+  const std::map<std::string, DeepSeekHostIntegerAggregate>& hostIntegerTensors)
+{
+  NativeJson integerByRole = NativeJson::object();
+  std::map<std::string, std::uint64_t> integerCategories;
+  std::uint64_t integerTensors = 0;
+  std::uint64_t integerMaxElements = 0;
+  NativeJson integerCoverage = NativeJson::array();
+  std::uint64_t integerProfileSamples = 0;
+  std::uint64_t integerCoveredMaxElements = 0;
+  std::uint64_t integerWorstMargin = 4096;
+  for (const auto& entry : hostIntegerTensors) {
+    NativeJson rows = NativeJson::array();
+    for (const auto& tensor : entry.second.tensors) {
+      ++integerTensors;
+      ++integerCategories[tensor.category];
+      integerMaxElements = std::max(integerMaxElements, tensor.elements);
+      rows.push_back(NativeJson{{"node", tensor.nodeName}, {"op", tensor.op},
+                                {"dtype", "integral/bool"},
+                                {"category", tensor.category},
+                                {"elements", tensor.elements}});
+    }
+    integerByRole[entry.first] = rows;
+    for (const auto& sample : entry.second.samples) {
+      ++integerProfileSamples;
+      const auto sampleMax = sample.at("maxElements").get<std::uint64_t>();
+      integerCoveredMaxElements = std::max(integerCoveredMaxElements, sampleMax);
+      integerWorstMargin = std::min(integerWorstMargin, 4096 - sampleMax);
+      NativeJson row = sample;
+      row["role"] = entry.first;
+      row["marginElements"] = 4096 - sampleMax;
+      integerCoverage.push_back(std::move(row));
+    }
+  }
+  // The persisted per-node maximum must match the worst capture across every
+  // request/epoch; a first-observation-only aggregate is rejected here.
+  if (integerTensors != 0 && integerMaxElements != integerCoveredMaxElements)
+    deepSeekFailure("integer-host-aggregate-under-reported");
+  NativeJson integerCategoryReceipt = NativeJson::object();
+  for (const auto& entry : integerCategories)
+    integerCategoryReceipt[entry.first] = entry.second;
+  return NativeJson{
+    {"status", "APPROVED_EXCEPTION"},
+    {"contract", "bounded integer control/index/cursor/state host exception"},
+    {"limits", {{"maxElementsPerTensor", 4096}, {"maxTensors", 1024}}},
+    {"observed", {{"tensors", integerTensors},
+                  {"maxElements", integerMaxElements},
+                  {"categories", integerCategoryReceipt},
+                  {"marginElements", 4096 - integerMaxElements},
+                  {"marginTensors", 1024 - integerTensors},
+                  {"profileSamples", integerProfileSamples},
+                  {"worstSampleMarginElements", integerWorstMargin}}},
+    {"coverage", integerCoverage},
+    {"byRole", integerByRole},
+    {"floatCompute", "CUDA_ONLY"},
+    {"integerToFloatConversion", "CUDA_CAST_ONLY"}};
+}
+
 NativeJson
 validateIndependentDeepSeekDeployment(
   const std::filesystem::path& root, const NativeJson& config, const NativeJson& state,
@@ -2799,9 +2914,11 @@ validateIndependentDeepSeekDeployment(
   }
 
   // Approved C5 exception evidence: each Provider's admitted host integer
-  // control/state tensors are listed for the qualification receipt.
-  std::map<std::string, std::vector<ndnsf::di::ExecutionEvidence::CpuIntegerMetadataTensor>>
-    hostIntegerTensors;
+  // control/state tensors are listed for the qualification receipt. Provider
+  // statistics rows are cumulative snapshots, so the audit aggregates per role
+  // with a per-node maximum and keeps every request/epoch profile sample; a
+  // later request extends the coverage instead of replacing the earlier one.
+  std::map<std::string, DeepSeekHostIntegerAggregate> hostIntegerTensors;
   // Provider execution evidence: each observation is the actual process the
   // deployment launched for that role, and it executed this request's lineage.
   for (const auto& observation : observations) {
@@ -2811,7 +2928,8 @@ validateIndependentDeepSeekDeployment(
       deepSeekFailure("independent-execution-evidence:role=" + observation.role);
     const auto evidence =
       ndnsf::di::executionEvidenceFromJson(row.at("finalExecutionEvidence").dump());
-    hostIntegerTensors[observation.role] = evidence.cpuIntegerMetadataTensors;
+    accumulateDeepSeekHostIntegerObservation(
+      hostIntegerTensors, observation.round, observation.role, evidence);
     // A Slurm allocation records the native Provider process in the role receipt
     // (the host launcher's own `proof` pid is the allocation step, not the
     // Provider). Single-host operation keeps the operation's launch records.
@@ -3384,38 +3502,7 @@ validateIndependentDeepSeekDeployment(
     {"boundaries", boundaryReceipt},
     {"sealedBoundaries", nameResolution.sealedBoundaries},
     {"sharedStates", nameResolution.sharedStates}};
-  NativeJson integerByRole = NativeJson::object();
-  std::map<std::string, std::uint64_t> integerCategories;
-  std::uint64_t integerTensors = 0;
-  std::uint64_t integerMaxElements = 0;
-  for (const auto& entry : hostIntegerTensors) {
-    NativeJson rows = NativeJson::array();
-    for (const auto& tensor : entry.second) {
-      ++integerTensors;
-      ++integerCategories[tensor.category];
-      integerMaxElements = std::max(integerMaxElements, tensor.elements);
-      rows.push_back(NativeJson{{"node", tensor.nodeName}, {"op", tensor.op},
-                                {"dtype", "integral/bool"},
-                                {"category", tensor.category},
-                                {"elements", tensor.elements}});
-    }
-    integerByRole[entry.first] = rows;
-  }
-  NativeJson integerCategoryReceipt = NativeJson::object();
-  for (const auto& entry : integerCategories)
-    integerCategoryReceipt[entry.first] = entry.second;
-  NativeJson integerHostReceipt{
-    {"status", "APPROVED_EXCEPTION"},
-    {"contract", "bounded integer control/index/cursor/state host exception"},
-    {"limits", {{"maxElementsPerTensor", 4096}, {"maxTensors", 1024}}},
-    {"observed", {{"tensors", integerTensors},
-                  {"maxElements", integerMaxElements},
-                  {"categories", integerCategoryReceipt},
-                  {"marginElements", 4096 - integerMaxElements},
-                  {"marginTensors", 1024 - integerTensors}}},
-    {"byRole", integerByRole},
-    {"floatCompute", "CUDA_ONLY"},
-    {"integerToFloatConversion", "CUDA_CAST_ONLY"}};
+  const NativeJson integerHostReceipt = buildDeepSeekIntegerHostReceipt(hostIntegerTensors);
   NativeJson gpuReceipt = NativeJson::array();
   for (const auto& provider : providers) {
     for (const auto& uuid : provider.admittedDevices)

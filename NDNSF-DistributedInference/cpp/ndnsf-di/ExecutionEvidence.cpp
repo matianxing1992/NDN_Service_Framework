@@ -180,6 +180,49 @@ void ExecutionEvidence::validate() const
         !metadataNames.insert(tensor.nodeName).second)
       throw std::invalid_argument("invalid host integer metadata tensor record");
   }
+  if (!profileCoverage.empty()) {
+    std::vector<std::size_t> observedPerSample(profileCoverage.size(), 0);
+    for (std::size_t index = 0; index < profileCoverage.size(); ++index) {
+      const auto& coverage = profileCoverage[index];
+      if (coverage.sample != index || coverage.path.empty() ||
+          (coverage.observedNodes == 0) != (coverage.maxElements == 0) ||
+          coverage.maxElements > MAX_HOST_INTEGER_TENSOR_ELEMENTS)
+        throw std::invalid_argument("invalid host integer metadata profile coverage record");
+    }
+    std::uint64_t worstTensorElements = 0;
+    for (const auto& tensor : cpuIntegerMetadataTensors) {
+      if (tensor.observedSamples.empty())
+        throw std::invalid_argument("host integer metadata tensor lacks profile coverage");
+      std::uint64_t previousSample = 0;
+      bool firstSample = true;
+      for (const auto sample : tensor.observedSamples) {
+        if (sample >= profileCoverage.size() ||
+            (!firstSample && sample <= previousSample))
+          throw std::invalid_argument("host integer metadata sample index is invalid");
+        firstSample = false;
+        previousSample = sample;
+        ++observedPerSample[sample];
+      }
+      worstTensorElements = std::max(worstTensorElements, tensor.elements);
+    }
+    std::uint64_t worstCapturedElements = 0;
+    for (std::size_t index = 0; index < profileCoverage.size(); ++index) {
+      if (observedPerSample[index] != profileCoverage[index].observedNodes)
+        throw std::invalid_argument("host integer metadata profile coverage mismatch");
+      worstCapturedElements =
+        std::max(worstCapturedElements, profileCoverage[index].maxElements);
+    }
+    // A record that froze its first observation keeps a smaller maximum than
+    // the per-epoch captures actually saw; never persist that under-report.
+    if (worstTensorElements != worstCapturedElements)
+      throw std::invalid_argument("host integer metadata element maximum is under-reported");
+  }
+  else {
+    for (const auto& tensor : cpuIntegerMetadataTensors) {
+      if (!tensor.observedSamples.empty())
+        throw std::invalid_argument("host integer metadata sample without profile coverage");
+    }
+  }
   std::set<std::string> entries, paths;
   for (const auto& profile : entryProfiles) {
     if (runnerKind != RunnerKind::OnnxRuntimeCuda || profile.entryId.empty() ||
@@ -288,9 +331,33 @@ std::string executionEvidenceToJson(const ExecutionEvidence& evidence)
       item.put("op", value.op);
       item.put("category", value.category);
       item.put("elements", value.elements);
+      if (!value.observedSamples.empty()) {
+        ptree samples;
+        for (const auto sample : value.observedSamples) {
+          ptree entry;
+          entry.put_value(sample);
+          samples.push_back({"", entry});
+        }
+        item.add_child("observedSamples", samples);
+      }
       metadata.push_back({"", item});
     }
     root.add_child("cpuIntegerMetadataTensors", metadata);
+  }
+  if (!evidence.profileCoverage.empty()) {
+    ptree coverage;
+    for (const auto& value : evidence.profileCoverage) {
+      ptree item;
+      item.put("sample", value.sample);
+      item.put("epoch", value.epoch);
+      item.put("requestId", value.requestId);
+      item.put("attemptEpoch", value.attemptEpoch);
+      item.put("path", value.path);
+      item.put("observedNodes", value.observedNodes);
+      item.put("maxElements", value.maxElements);
+      coverage.push_back({"", item});
+    }
+    root.add_child("profileCoverage", coverage);
   }
   root.put("cpuFallbackUsed", evidence.cpuFallbackUsed);
   root.put("loadCompleted", evidence.loadCompleted);
@@ -368,11 +435,35 @@ ExecutionEvidence executionEvidenceFromJson(const std::string& json)
     for (const auto& item : *metadata) {
       if (!item.first.empty())
         throw std::invalid_argument("cpuIntegerMetadataTensors must be an array");
-      evidence.cpuIntegerMetadataTensors.push_back({
+      ExecutionEvidence::CpuIntegerMetadataTensor tensor{
         item.second.get<std::string>("nodeName"),
         item.second.get<std::string>("op"),
         item.second.get<std::string>("category"),
-        item.second.get<std::uint64_t>("elements")});
+        item.second.get<std::uint64_t>("elements"),
+        {}};
+      if (const auto samples = item.second.get_child_optional("observedSamples")) {
+        for (const auto& sample : *samples) {
+          if (!sample.first.empty())
+            throw std::invalid_argument("observedSamples must be an array");
+          tensor.observedSamples.push_back(sample.second.get_value<std::uint64_t>());
+        }
+      }
+      evidence.cpuIntegerMetadataTensors.push_back(std::move(tensor));
+    }
+  }
+  if (const auto coverage = root.get_child_optional("profileCoverage")) {
+    for (const auto& item : *coverage) {
+      if (!item.first.empty())
+        throw std::invalid_argument("profileCoverage must be an array");
+      rejectSecretFields(item.second);
+      evidence.profileCoverage.push_back({
+        item.second.get<std::uint64_t>("sample", evidence.profileCoverage.size()),
+        item.second.get<std::uint64_t>("epoch", 0),
+        item.second.get<std::string>("requestId", ""),
+        item.second.get<std::uint64_t>("attemptEpoch", 0),
+        item.second.get<std::string>("path", ""),
+        item.second.get<std::size_t>("observedNodes", 0),
+        item.second.get<std::uint64_t>("maxElements", 0)});
     }
   }
   evidence.cpuFallbackUsed = root.get<bool>("cpuFallbackUsed", false);
@@ -411,6 +502,71 @@ ExecutionEvidence executionEvidenceFromJson(const std::string& json)
 }
 
 void
+mergeCpuIntegerMetadataObservation(ExecutionEvidence& evidence,
+                                   const ExecutionEvidence& observation)
+{
+  if (observation.profileCoverage.empty() &&
+      std::any_of(observation.cpuIntegerMetadataTensors.begin(),
+                  observation.cpuIntegerMetadataTensors.end(),
+                  [] (const auto& tensor) { return !tensor.observedSamples.empty(); })) {
+    throw std::invalid_argument("host integer metadata observation lacks profile coverage");
+  }
+  // Build the merged observation first so a rejected identity leaves the
+  // retained evidence untouched.
+  auto mergedTensors = evidence.cpuIntegerMetadataTensors;
+  auto mergedCoverage = evidence.profileCoverage;
+  std::map<std::string, std::size_t> tensorIndex;
+  for (std::size_t index = 0; index < mergedTensors.size(); ++index) {
+    tensorIndex.emplace(mergedTensors[index].nodeName, index);
+  }
+  const auto offset = mergedCoverage.size();
+  for (std::size_t index = 0; index < observation.profileCoverage.size(); ++index) {
+    auto entry = observation.profileCoverage[index];
+    if (entry.sample != index)
+      throw std::invalid_argument("host integer metadata profile coverage is not sequential");
+    entry.sample = offset + index;
+    mergedCoverage.push_back(std::move(entry));
+  }
+  for (const auto& tensor : observation.cpuIntegerMetadataTensors) {
+    if (tensor.observedSamples.empty())
+      throw std::invalid_argument("host integer metadata tensor lacks profile coverage");
+    std::vector<std::uint64_t> samples;
+    samples.reserve(tensor.observedSamples.size());
+    std::uint64_t previousSample = 0;
+    bool firstSample = true;
+    for (const auto sample : tensor.observedSamples) {
+      if (sample >= observation.profileCoverage.size() ||
+          (!firstSample && sample <= previousSample))
+        throw std::invalid_argument("host integer metadata sample index is invalid");
+      firstSample = false;
+      previousSample = sample;
+      samples.push_back(offset + sample);
+    }
+    const auto found = tensorIndex.find(tensor.nodeName);
+    if (found == tensorIndex.end()) {
+      auto copy = tensor;
+      copy.observedSamples = std::move(samples);
+      tensorIndex.emplace(copy.nodeName, mergedTensors.size());
+      mergedTensors.push_back(std::move(copy));
+      continue;
+    }
+    auto& existing = mergedTensors[found->second];
+    if (existing.op != tensor.op || existing.category != tensor.category) {
+      throw std::runtime_error(
+        "host integer metadata node identity changed: " + tensor.nodeName);
+    }
+    existing.elements = std::max(existing.elements, tensor.elements);
+    existing.observedSamples.insert(existing.observedSamples.end(),
+                                    samples.begin(), samples.end());
+  }
+  if (mergedTensors.size() > MAX_HOST_INTEGER_TENSORS) {
+    throw std::runtime_error("ONNX Runtime host integer metadata count exceeds limit");
+  }
+  evidence.cpuIntegerMetadataTensors = std::move(mergedTensors);
+  evidence.profileCoverage = std::move(mergedCoverage);
+}
+
+void
 applyOnnxRuntimeProviderProfile(ExecutionEvidence& evidence,
                                 const std::string& profilePath,
                                 const std::string& role,
@@ -428,7 +584,8 @@ applyOnnxRuntimeProviderProfile(
   const std::map<std::string, std::string>& hostMetadataNodes,
   const std::map<std::string, std::string>& modelNodes,
   const std::map<std::string, std::string>& optionalModelNodes,
-  const std::map<std::string, std::string>& modelNodeAliases)
+  const std::map<std::string, std::string>& modelNodeAliases,
+  const ProfileObservationScope& scope)
 {
   std::ifstream input(profilePath);
   if (!input) {
@@ -479,7 +636,7 @@ applyOnnxRuntimeProviderProfile(
     }
     return true;
   };
-  std::set<std::string> recordedIntegerMetadata;
+  std::map<std::string, ExecutionEvidence::CpuIntegerMetadataTensor> observedMetadata;
   for (const auto& event : root) {
     const auto& value = event.second;
     if (value.get<std::string>("cat", "") != "Node") {
@@ -515,12 +672,21 @@ applyOnnxRuntimeProviderProfile(
             throw std::runtime_error("ONNX Runtime host metadata exceeds integral bounds");
           // ORT emits more than one provider event per node (for example the
           // kernel-time event and its matching provider record). The audit list
-          // is per node, so a repeated node keeps its first bounded record.
-          if (recordedIntegerMetadata.insert(sourceName).second) {
-            if (recordedIntegerMetadata.size() > MAX_HOST_INTEGER_TENSORS)
+          // is per node, so repeated events are merged and the maximum element
+          // count is the one that matters.
+          const auto recorded = observedMetadata.find(sourceName);
+          if (recorded == observedMetadata.end()) {
+            if (observedMetadata.size() >= MAX_HOST_INTEGER_TENSORS)
               throw std::runtime_error("ONNX Runtime host integer metadata count exceeds limit");
-            evidence.cpuIntegerMetadataTensors.push_back(
-              {sourceName, op, integerMetadataCategory(op), metadataMaxElements});
+            observedMetadata.emplace(sourceName,
+              ExecutionEvidence::CpuIntegerMetadataTensor{
+                sourceName, op, integerMetadataCategory(op), metadataMaxElements, {}});
+          }
+          else {
+            if (recorded->second.op != op)
+              throw std::runtime_error("ONNX Runtime metadata operator identity mismatch");
+            recorded->second.elements =
+              std::max(recorded->second.elements, metadataMaxElements);
           }
         }
         else if (provider != "CUDAExecutionProvider")
@@ -560,6 +726,23 @@ applyOnnxRuntimeProviderProfile(
         throw std::runtime_error("CUDA provider profile lacks a required model node: " +
                                  required.first);
     }
+  }
+  if (graphAdmission) {
+    ExecutionEvidence observation;
+    std::uint64_t coverageMaxElements = 0;
+    for (auto& entry : observedMetadata) {
+      entry.second.observedSamples = {0};
+      coverageMaxElements = std::max(coverageMaxElements, entry.second.elements);
+    }
+    observation.profileCoverage.push_back(
+      {0, scope.epoch, scope.requestId, scope.attemptEpoch, profilePath,
+       observedMetadata.size(), coverageMaxElements});
+    for (auto& entry : observedMetadata) {
+      observation.cpuIntegerMetadataTensors.push_back(std::move(entry.second));
+    }
+    // Every capture is an epoch sample: later epochs extend the audit with
+    // per-node maximums and their sample indices instead of replacing the first.
+    mergeCpuIntegerMetadataObservation(evidence, observation);
   }
   evidence.setNodeProviderAssignments(assignments);
   evidence.cpuFallbackUsed = cpuFallbackUsed;

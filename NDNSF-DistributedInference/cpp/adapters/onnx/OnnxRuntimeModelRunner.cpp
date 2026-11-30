@@ -26,6 +26,7 @@
 #include <chrono>
 #include <cstring>
 #include <cstdlib>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -97,6 +98,59 @@ private:
 
   NativeBackendExecutionTiming* m_timing = nullptr;
 };
+
+/** Profile files ORT already wrote for one run-scoped prefix.
+ *
+ * Profiling is enabled per execution epoch through RunOptions, so every sampled
+ * run produces its own `[prefix]_[timestamp].json`. The returned paths let the
+ * caller identify exactly the file this run produced even when a reused cache
+ * directory still holds a file from an earlier Provider boot.
+ */
+std::vector<std::string>
+listProviderProfileCaptures(const std::string& prefix)
+{
+  const std::filesystem::path path(prefix);
+  const auto directory = path.has_parent_path()
+    ? path.parent_path() : std::filesystem::path(".");
+  const auto base = path.filename().string() + "_";
+  std::vector<std::string> captures;
+  std::error_code error;
+  for (std::filesystem::directory_iterator it(directory, error), end;
+       !error && it != end; it.increment(error)) {
+    const auto name = it->path().filename().string();
+    if (name.size() <= base.size() || name.compare(0, base.size(), base) != 0 ||
+        it->path().extension() != ".json") {
+      continue;
+    }
+    captures.push_back(it->path().string());
+  }
+  if (error) {
+    throw std::runtime_error(
+      "cannot inspect the ONNX Runtime provider profile directory: " + directory.string());
+  }
+  return captures;
+}
+
+std::string
+findProviderProfileCapture(const std::string& prefix,
+                           const std::vector<std::string>& previous)
+{
+  std::vector<std::string> produced;
+  for (auto& capture : listProviderProfileCaptures(prefix)) {
+    if (std::find(previous.begin(), previous.end(), capture) == previous.end()) {
+      produced.push_back(std::move(capture));
+    }
+  }
+  if (produced.empty()) {
+    throw std::runtime_error(
+      "ONNX Runtime provider profile was not produced for this epoch: " + prefix);
+  }
+  if (produced.size() != 1) {
+    throw std::runtime_error(
+      "ONNX Runtime provider profile capture is ambiguous: " + prefix);
+  }
+  return produced.front();
+}
 
 std::string
 runnerMetadataValue(const NativeModelRunnerSpec& spec,
@@ -560,11 +614,9 @@ makeSessionOptions(const OnnxRuntimeProviderSelection& selection,
   // memory pattern learned from the warmup shape can retain a larger plan
   // than the next token needs while both role sessions remain resident.
   options.DisableMemPattern();
-  const auto profilePrefix = runnerMetadataValue(
-    spec, {"providerProfilePrefix", "provider_profile_prefix"});
-  if (!profilePrefix.empty()) {
-    options.EnableProfiling(profilePrefix.c_str());
-  }
+  // The profile is enabled per execution epoch through Ort::RunOptions below.
+  // Enabling it on the session would make EndProfiling terminal and freeze the
+  // audit at the first epoch it happened to see.
   if (selection.selectedProvider == "cuda") {
     int deviceId;
     try {
@@ -1582,7 +1634,9 @@ public:
   std::optional<CausalPositionInputContractV1> causalPositionInputs;
   bool profilingEnabled = false;
   bool profilingFailed = false;
-  std::atomic<bool> profilingCaptured{false};
+  // Monotonic per-session capture index. Each sampled execution epoch gets its
+  // own run-scoped profile prefix so later epochs extend the audit.
+  std::uint64_t profileSampleCount = 0;
   mutable std::mutex profileMutex;
   // A stateful session keeps the state tensors in ORT-managed memory between
   // request-scoped epochs.  CUDA and CPU use separate maps because their
@@ -2035,14 +2089,6 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
   std::unique_lock<std::mutex> executionLock(m_impl->executionMutex);
   if (m_impl->profilingFailed)
     throw std::runtime_error("ONNX Runtime provider profile was previously rejected");
-  std::unique_lock<std::mutex> firstProfileRunLock;
-  if (m_impl->profilingEnabled &&
-      !m_impl->profilingCaptured.load(std::memory_order_acquire)) {
-    firstProfileRunLock = std::unique_lock<std::mutex>(m_impl->profileMutex);
-    if (m_impl->profilingCaptured.load(std::memory_order_acquire)) {
-      firstProfileRunLock.unlock();
-    }
-  }
   lockWork.finish();
   const auto collectStart = std::chrono::steady_clock::now();
   NativeWorkScope contextWork(ctx.workStatistics, "onnx-input-context", NativeWorkKind::LOCAL);
@@ -2384,6 +2430,29 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
   }
 
   const auto runStart = std::chrono::steady_clock::now();
+  // Sample one provider profile per execution epoch. Session-level profiling
+  // only captured the first qualifying run because EndProfiling is terminal;
+  // run-scoped profiling lets later epochs keep extending the C5 audit.
+  const bool captureRequestProfile =
+    !runnerMetadataBool(m_spec, {"profileAfterRequest"}) ||
+    (!ctx.requestId.empty() && ctx.attemptEpoch != 0) ||
+    (!m_impl->sharedSession->graphMetadata.hostMetadataNodes.empty() &&
+     m_evidence && m_evidence->warmupCompleted);
+  const bool sampleProviderProfile = m_impl->profilingEnabled && captureRequestProfile &&
+    m_evidence && kind == InvocationKind::REQUEST;
+  std::string profileCapturePrefix;
+  std::vector<std::string> profileCapturesBefore;
+  Ort::RunOptions runOptions(nullptr);
+  if (sampleProviderProfile) {
+    ++m_impl->profileSampleCount;
+    profileCapturePrefix = runnerMetadataValue(
+      m_spec, {"providerProfilePrefix", "provider_profile_prefix"}) +
+      "-sample-" + std::to_string(m_impl->profileSampleCount) +
+      "-epoch-" + std::to_string(effectiveContext.inferenceEpoch);
+    profileCapturesBefore = listProviderProfileCaptures(profileCapturePrefix);
+    runOptions = Ort::RunOptions{};
+    runOptions.EnableProfiling(profileCapturePrefix.c_str());
+  }
   std::vector<Ort::Value> outputs;
   std::optional<Ort::IoBinding> ioBinding;
   std::optional<Ort::MemoryInfo> cudaMemoryInfo;
@@ -2441,7 +2510,7 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
     {
       NativeWorkScope backendWork(ctx.workStatistics, "onnx-run-envelope", NativeWorkKind::BACKEND);
       ScopedBackendExecutionTiming timing(m_impl->runtimeMetrics, effectiveContext);
-      m_impl->session.Run(Ort::RunOptions{nullptr}, *ioBinding);
+      m_impl->session.Run(runOptions, *ioBinding);
       // The engine interval ends only when device outputs are ready. Leaving
       // synchronization outside it misattributes inference wait to DI work.
       ioBinding->SynchronizeOutputs();
@@ -2463,7 +2532,7 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
       NativeWorkScope backendWork(ctx.workStatistics, "onnx-run-envelope", NativeWorkKind::BACKEND);
       ScopedBackendExecutionTiming timing(m_impl->runtimeMetrics, effectiveContext);
       outputs = m_impl->session.Run(
-        Ort::RunOptions{nullptr},
+        runOptions,
         inputNamePtrs.data(),
         inputValues.data(),
         inputValues.size(),
@@ -2475,18 +2544,12 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
                     phaseAttempt, phaseFields);
   }
   const auto runDone = std::chrono::steady_clock::now();
-  const bool captureRequestProfile =
-    !runnerMetadataBool(m_spec, {"profileAfterRequest"}) ||
-    (!ctx.requestId.empty() && ctx.attemptEpoch != 0) ||
-    (!m_impl->sharedSession->graphMetadata.hostMetadataNodes.empty() &&
-     m_evidence && m_evidence->warmupCompleted);
-  if (m_impl->profilingEnabled && captureRequestProfile &&
-      !m_impl->profilingCaptured.load(std::memory_order_relaxed) && m_evidence) {
-    // EndProfiling is terminal. A rejected or unreadable profile must not let
-    // a later call execute again without a usable admission record.
+  if (sampleProviderProfile) {
+    // A rejected or unreadable capture must not let a later call execute again
+    // without a usable admission record.
     m_impl->profilingFailed = true;
-    auto profile = m_impl->session.EndProfilingAllocated(allocator);
-    const std::string profilePath(profile.get());
+    const std::string profilePath =
+      findProviderProfileCapture(profileCapturePrefix, profileCapturesBefore);
     applyOnnxRuntimeProviderProfile(
       *m_evidence,
       profilePath,
@@ -2496,10 +2559,10 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
       m_impl->sharedSession->graphMetadata.hostMetadataNodes,
       m_impl->sharedSession->graphMetadata.modelNodes,
       m_impl->sharedSession->graphMetadata.optionalModelNodes,
-      m_impl->sharedSession->graphMetadata.modelNodeAliases);
+      m_impl->sharedSession->graphMetadata.modelNodeAliases,
+      {effectiveContext.inferenceEpoch, ctx.requestId, ctx.attemptEpoch});
     m_evidence->profileRequestId = ctx.requestId;
     m_evidence->profileAttemptEpoch = ctx.attemptEpoch;
-    m_impl->profilingCaptured.store(true, std::memory_order_release);
     m_impl->profilingFailed = false;
   }
   const auto executionDelayMs = metadataDoubleValue(

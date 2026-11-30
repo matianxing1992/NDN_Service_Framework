@@ -114,15 +114,51 @@ struct ExecutionEvidence
     std::string nodeName;
     std::string op;
     std::string category;
+    // Maximum element count observed over every sampled profile capture. A
+    // later epoch may legitimately carry a bigger tensor than the first one, so
+    // the audit never freezes the first observation.
     std::uint64_t elements = 0;
+    // Ascending indexes into `profileCoverage` of the captures that observed
+    // this node. Empty only for legacy records written before per-epoch
+    // sampling; validation keeps the two lists mutually consistent.
+    std::vector<std::uint64_t> observedSamples;
 
     bool operator==(const CpuIntegerMetadataTensor& other) const
     {
       return nodeName == other.nodeName && op == other.op &&
-             category == other.category && elements == other.elements;
+             category == other.category && elements == other.elements &&
+             observedSamples == other.observedSamples;
     }
   };
   std::vector<CpuIntegerMetadataTensor> cpuIntegerMetadataTensors;
+
+  /** One consumed ONNX Runtime provider-profile capture.
+   *
+   * CUDA profiling is sampled once per execution epoch instead of once per
+   * Provider boot. Each record names the request/epoch the capture covered and
+   * how many host integer nodes/elements it contained, so a receipt can report
+   * per-request/per-epoch coverage and the worst margin rather than one
+   * first-observation aggregate.
+   */
+  struct ProfileCoverage
+  {
+    std::uint64_t sample = 0;
+    std::uint64_t epoch = 0;
+    std::string requestId;
+    std::uint64_t attemptEpoch = 0;
+    std::string path;
+    std::size_t observedNodes = 0;
+    std::uint64_t maxElements = 0;
+
+    bool operator==(const ProfileCoverage& other) const
+    {
+      return sample == other.sample && epoch == other.epoch &&
+             requestId == other.requestId && attemptEpoch == other.attemptEpoch &&
+             path == other.path && observedNodes == other.observedNodes &&
+             maxElements == other.maxElements;
+    }
+  };
+  std::vector<ProfileCoverage> profileCoverage;
 
   void validate() const;
 
@@ -155,6 +191,14 @@ void bindExecutionObservation(ExecutionEvidence& evidence,
                               const std::string& requestId,
                               std::uint64_t attemptEpoch, bool cacheHit);
 
+/** Identity of the request/epoch one provider-profile capture covers. */
+struct ProfileObservationScope
+{
+  std::uint64_t epoch = 0;
+  std::string requestId;
+  std::uint64_t attemptEpoch = 0;
+};
+
 void applyOnnxRuntimeProviderProfile(ExecutionEvidence& evidence,
                                      const std::string& profilePath,
                                      const std::string& role,
@@ -164,6 +208,8 @@ void applyOnnxRuntimeProviderProfile(ExecutionEvidence& evidence,
 /** Admit graph-proven host metadata while requiring all model kernels on CUDA.
  * Inventories must come from the adapter's actual graph inspection. Optional
  * model nodes are proven no-ops that ORT may omit, never CPU exceptions.
+ * Supplying `scope` records the capture in `profileCoverage` so later epochs
+ * aggregate instead of replacing the first observation.
  */
 void applyOnnxRuntimeProviderProfile(
   ExecutionEvidence& evidence, const std::string& profilePath, const std::string& role,
@@ -171,7 +217,18 @@ void applyOnnxRuntimeProviderProfile(
   const std::map<std::string, std::string>& hostMetadataNodes,
   const std::map<std::string, std::string>& modelNodes,
   const std::map<std::string, std::string>& optionalModelNodes,
-  const std::map<std::string, std::string>& modelNodeAliases = {});
+  const std::map<std::string, std::string>& modelNodeAliases = {},
+  const ProfileObservationScope& scope = {});
+
+/** Merge one profile capture's approved host integer audit into `evidence`.
+ *
+ * Per-node element counts become the maximum across all captures and the
+ * capture's sample indexes are re-based onto `evidence.profileCoverage`. The
+ * merge is transactional: a conflicting node identity leaves `evidence`
+ * untouched and throws.
+ */
+void mergeCpuIntegerMetadataObservation(ExecutionEvidence& evidence,
+                                        const ExecutionEvidence& observation);
 
 std::string executionEvidenceToJson(const ExecutionEvidence& evidence);
 ExecutionEvidence executionEvidenceFromJson(const std::string& json);

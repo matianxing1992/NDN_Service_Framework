@@ -1665,6 +1665,163 @@ BOOST_AUTO_TEST_CASE(GraphProfileAcceptsBoundedIntegerMetadataOnCpu)
   BOOST_CHECK_NO_THROW(bounded.validate());
 }
 
+BOOST_AUTO_TEST_CASE(ProviderProfileAggregatesHostIntegerAuditAcrossEpochs)
+{
+  GraphMetadataFixture fixture;
+  const std::map<std::string, std::string> hostMetadata{{"shape", "Shape"}};
+  const std::map<std::string, std::string> modelNodes{{"reshape", "Reshape"}};
+  const std::map<std::string, std::string> optionalModelNodes;
+  const std::string shape = R"json({"cat":"Node","name":"shape_kernel_time","args":{
+    "provider":"CPUExecutionProvider","op_name":"Shape",
+    "input_type_shape":[{"float":[2,2]}],"output_type_shape":[{"int64":[2]}]}})json";
+  const std::string reshape = R"json({"cat":"Node","name":"reshape_kernel_time","args":{
+    "provider":"CUDAExecutionProvider","op_name":"Reshape"}})json";
+  ExecutionEvidence evidence;
+  evidence.providerName = "/test/provider/epochs";
+  evidence.providerBootId = "epoch-boot";
+  evidence.runnerKind = RunnerKind::OnnxRuntimeCuda;
+  evidence.realCompute = true;
+  evidence.deviceKind = "cuda";
+  evidence.deviceId = "0";
+  evidence.runtimeVersion = "1.26.0";
+  evidence.modelDigest = "sha256:model";
+  evidence.planDigest = "sha256:plan";
+  evidence.roles = {"role"};
+  evidence.artifactDigests = {{"role", "sha256:artifact"}};
+  evidence.createdAtMs = 1;
+  auto apply = [&] (const std::string& json, std::uint64_t epoch) {
+    applyOnnxRuntimeProviderProfile(
+      evidence, fixture.profile(json), "role", false, "GPU-epoch",
+      hostMetadata, modelNodes, optionalModelNodes, {}, {epoch, "/test/request/1", 1});
+  };
+  apply("[" + shape + "," + reshape + "]", 0);
+  BOOST_REQUIRE_EQUAL(evidence.cpuIntegerMetadataTensors.size(), 1U);
+  BOOST_CHECK_EQUAL(evidence.cpuIntegerMetadataTensors.front().elements, 2U);
+  BOOST_REQUIRE_EQUAL(evidence.profileCoverage.size(), 1U);
+  BOOST_CHECK_EQUAL(evidence.profileCoverage.front().observedNodes, 1U);
+  BOOST_CHECK_EQUAL(evidence.profileCoverage.front().maxElements, 2U);
+  BOOST_CHECK_EQUAL(evidence.profileCoverage.front().epoch, 0U);
+  BOOST_CHECK_EQUAL(evidence.profileCoverage.front().attemptEpoch, 1U);
+  BOOST_CHECK_EQUAL(evidence.profileCoverage.front().requestId, "/test/request/1");
+
+  // The same node carries a bigger tensor in the next epoch. The audit keeps the
+  // maximum and both samples instead of freezing the first observation.
+  const std::string bigger = R"json({"cat":"Node","name":"shape_kernel_time","args":{
+    "provider":"CPUExecutionProvider","op_name":"Shape",
+    "input_type_shape":[{"float":[4,2]}],"output_type_shape":[{"int64":[4]}]}})json";
+  apply("[" + bigger + "," + reshape + "]", 1);
+  BOOST_REQUIRE_EQUAL(evidence.cpuIntegerMetadataTensors.size(), 1U);
+  BOOST_CHECK_EQUAL(evidence.cpuIntegerMetadataTensors.front().elements, 4U);
+  BOOST_CHECK_EQUAL(evidence.cpuIntegerMetadataTensors.front().observedSamples.size(), 2U);
+  BOOST_REQUIRE_EQUAL(evidence.profileCoverage.size(), 2U);
+  BOOST_CHECK_EQUAL(evidence.profileCoverage.back().observedNodes, 1U);
+  BOOST_CHECK_EQUAL(evidence.profileCoverage.back().maxElements, 4U);
+  BOOST_CHECK_EQUAL(evidence.profileCoverage.back().epoch, 1U);
+  BOOST_CHECK_NO_THROW(evidence.validate());
+  const auto roundTrip = executionEvidenceFromJson(executionEvidenceToJson(evidence));
+  BOOST_CHECK(roundTrip.cpuIntegerMetadataTensors == evidence.cpuIntegerMetadataTensors);
+  BOOST_CHECK(roundTrip.profileCoverage == evidence.profileCoverage);
+
+  // A first-observation-only aggregate is detected: the persisted element
+  // maximum no longer matches the worst per-epoch capture.
+  auto underReported = evidence;
+  underReported.cpuIntegerMetadataTensors.front().elements = 2;
+  BOOST_CHECK_THROW(underReported.validate(), std::invalid_argument);
+  // Dropping a later epoch's observation is detected by the per-sample count.
+  auto droppedSample = evidence;
+  droppedSample.profileCoverage[1].observedNodes = 2;
+  BOOST_CHECK_THROW(droppedSample.validate(), std::invalid_argument);
+  // A capture whose node exceeds the C5 per-tensor limit is still rejected, and
+  // a rejected capture leaves the retained audit unchanged.
+  BOOST_CHECK_THROW(apply("[" + std::string(R"json({"cat":"Node","name":"shape_kernel_time","args":{
+    "provider":"CPUExecutionProvider","op_name":"Shape",
+    "output_type_shape":[{"int64":[4097]}]}})json") + "," + reshape + "]", 2),
+    std::runtime_error);
+  BOOST_CHECK_THROW(apply("[" + shape + std::string(R"json(,{"cat":"Node","name":"reshape_kernel_time","args":{
+    "provider":"CPUExecutionProvider","op_name":"Reshape"}})json") + "]", 3),
+    std::runtime_error);
+  BOOST_CHECK_EQUAL(evidence.cpuIntegerMetadataTensors.front().elements, 4U);
+  BOOST_CHECK_EQUAL(evidence.profileCoverage.size(), 2U);
+}
+
+BOOST_AUTO_TEST_CASE(ProviderProfileSamplesEveryExecutionEpoch)
+{
+  GraphMetadataFixture fixture;
+  onnx::ModelProto model;
+  model.set_ir_version(8);
+  model.add_opset_import()->set_version(18);
+  auto& graph = *model.mutable_graph();
+  graph.set_name("epoch-profile");
+  const auto addValue = [] (onnx::ValueInfoProto* value, const std::string& name) {
+    value->set_name(name);
+    auto* tensor = value->mutable_type()->mutable_tensor_type();
+    tensor->set_elem_type(onnx::TensorProto::FLOAT);
+    for (const auto dim : {2, 2}) tensor->mutable_shape()->add_dim()->set_dim_value(dim);
+  };
+  addValue(graph.add_input(), "input");
+  addValue(graph.add_output(), "output");
+  auto* negate = graph.add_node();
+  negate->set_op_type("Neg");
+  negate->add_input("input");
+  negate->add_output("output");
+  const auto prefix = (fixture.directory / "epoch-profile").string();
+  NativeModelRunnerSpec spec;
+  spec.role = "/Test/EpochProfile";
+  spec.backend = "onnxruntime-cpu";
+  spec.path = fixture.write(model);
+  spec.metadata = {{"inputNames", "input"}, {"outputNames", "output"},
+    {"outputScope", "raw"},
+    {"providerProfilePrefix", prefix},
+    {"profileAfterRequest", "true"},
+    {"evidence.providerName", "/test/provider/epoch-profile"},
+    {"evidence.providerBootId", "epoch-profile-boot"},
+    {"evidence.modelDigest", "sha256:" + std::string(64, '1')},
+    {"evidence.planDigest", "sha256:" + std::string(64, '2')},
+    {"evidence.artifactDigest", "sha256:" + std::string(64, '3')},
+    {"evidence.createdAtMs", "1"}};
+  auto profileCaptures = [&] {
+    std::vector<std::string> captures;
+    for (const auto& entry : std::filesystem::directory_iterator(fixture.directory)) {
+      const auto name = entry.path().filename().string();
+      if (name.rfind("epoch-profile-", 0) == 0) captures.push_back(entry.path().string());
+    }
+    std::sort(captures.begin(), captures.end());
+    return captures;
+  };
+  OnnxRuntimeModelRunner runner(spec);
+  // Construction warm-up is not a request epoch and must not consume a capture.
+  BOOST_CHECK(profileCaptures().empty());
+  RoleExecutionContext context;
+  context.sessionId = "epoch-profile-session";
+  context.role = spec.role;
+  context.requestId = "/test/request/epoch-profile";
+  context.attemptEpoch = 1;
+  context.inferenceEpoch = 0;
+  context.inputsByScope.emplace("activation", makeEncodedTensorBundle("activation", {
+    {"input", TensorElementType::Float32, {2, 2}, float32Payload({1, 2, 3, 4})}}));
+  (void)runner.run(context);
+  BOOST_REQUIRE_EQUAL(profileCaptures().size(), 1U);
+  const auto firstEvidence = runner.executionEvidenceSnapshot();
+  BOOST_REQUIRE(firstEvidence);
+  const auto firstProfile = firstEvidence->providerProfilePath;
+  BOOST_REQUIRE(!firstProfile.empty());
+  BOOST_CHECK(std::any_of(
+    firstEvidence->getNodeProviderAssignments().begin(),
+    firstEvidence->getNodeProviderAssignments().end(),
+    [] (const auto& item) { return item.provider == "CPUExecutionProvider"; }));
+
+  // The same session keeps sampling the following execution epoch instead of
+  // ending profiling after the first capture.
+  context.inferenceEpoch = 1;
+  (void)runner.run(context);
+  BOOST_REQUIRE_EQUAL(profileCaptures().size(), 2U);
+  const auto evidence = runner.executionEvidenceSnapshot();
+  BOOST_REQUIRE(evidence);
+  BOOST_CHECK_NE(evidence->providerProfilePath, firstProfile);
+  BOOST_CHECK_EQUAL(evidence->profileRequestId, context.requestId);
+  BOOST_CHECK_EQUAL(evidence->profileAttemptEpoch, 1U);
+}
+
 BOOST_AUTO_TEST_CASE(GraphMetadataSkipsBulkWeightsAndRejectsOversizedNodeMessages)
 {
   GraphMetadataFixture fixture;
