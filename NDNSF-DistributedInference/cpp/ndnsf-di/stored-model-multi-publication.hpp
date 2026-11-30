@@ -90,6 +90,31 @@ private:
   std::vector<Entry> m_entries;
 };
 
+/** One selected weight part expanded after the meta-only open.
+ *
+ * C11.1 staged read order: `openStoredModel` reads only the meta part; once the
+ * roles are known the Requester expands exactly the selected parts' authenticated
+ * indexes, and never opens an unselected part.
+ */
+struct NativeStoredModelPartView
+{
+  std::string partId;
+  NativeStoredModelHandle handle;
+  NativeStoredModelCatalog catalog;
+};
+
+/** Read the meta manifest and expand only the selected part catalogs. */
+std::vector<NativeStoredModelPartView>
+nativeExpandSelectedModelParts(const NativeStoredModelHandle& model,
+                               const NativeStoredModelPacketIo& io,
+                               const std::vector<std::string>& selectedPartIds);
+
+/** Read one object through the expanded selected parts (never an unselected one). */
+std::vector<std::uint8_t>
+nativeReadSelectedModelObject(const std::vector<NativeStoredModelPartView>& parts,
+                              const ndn::Name& objectName,
+                              const NativeStoredModelPacketIo& io);
+
 /** One requested object resolved to the selected part that must serve it. */
 struct NativeStoredModelIndexSelection
 {

@@ -1675,4 +1675,62 @@ BOOST_AUTO_TEST_CASE(PublicationChecksTheDeclaredObjectsBeforeWriting)
   }
 }
 
+
+BOOST_AUTO_TEST_CASE(StagedOpenExpandsOnlyTheSelectedParts)
+{
+  ScratchRoot scratch;
+  const auto journalPath = scratch.path() / "staged-journal.json";
+  const auto manifest = makeManifest();
+  MemoryRepository repository;
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  const auto result = nativePublishStoredModelMultiPart(
+    keys, ndn::Name("/ndnsf/spec273/publisher"), ndn::Name("/ndnsf/spec273/repo"),
+    ndn::Name("/ndnsf/spec273/publisher/model/meta"), manifest, journalPath,
+    [&] (const NativeStoredModelPart& part) {
+      return publishWeightPart(keys, repository, part.partId, manifest.modelDigest);
+    }, repository.io());
+
+  std::vector<std::string> fetched;
+  auto traced = repository.io();
+  auto fetch = traced.fetch;
+  traced.fetch = [&] (const std::vector<ndn::Name>& names) {
+    for (const auto& name : names) fetched.push_back(name.toUri());
+    return fetch(names);
+  };
+  for (const auto& part : result.handle.parts) {
+    BOOST_CHECK(part.publication.producer.isPrefixOf(part.publication.rootName));
+    BOOST_CHECK(!part.publication.rootWireDigest.empty());
+  }
+  const auto views = nativeExpandSelectedModelParts(result.handle, traced, {"1"});
+  BOOST_REQUIRE_EQUAL(views.size(), 1u);
+  BOOST_CHECK_EQUAL(views.front().partId, "1");
+  const auto reopened = nativeLoadStoredModelManifest(result.handle, repository.io());
+  BOOST_REQUIRE_EQUAL(reopened.parts.size(), 2u);
+
+  // The unselected part's catalog/objects were never fetched.
+  for (const auto& uri : fetched)
+    BOOST_CHECK_MESSAGE(uri.find("/part-2/") == std::string::npos,
+                        "unselected part was fetched: " << uri);
+  BOOST_CHECK(!fetched.empty());
+
+  const auto& part1Object = views.front().catalog.objects().begin()->second.object;
+  const auto plaintext = nativeReadSelectedModelObject(views, part1Object.name,
+                                                       repository.io());
+  BOOST_CHECK_EQUAL(std::string(plaintext.begin(), plaintext.end()), "part payload 1");
+  const auto& part2Object = result.handle.parts.at(1).publication;
+  (void)part2Object;
+  const auto part2Catalog = nativeLoadStoredModelCatalog(result.handle.parts.at(1).publication,
+    repository.io());
+  const auto unselected = part2Catalog.objects().begin()->second.object.name;
+  BOOST_CHECK_THROW(nativeReadSelectedModelObject(views, unselected, repository.io()),
+                    std::exception);
+  BOOST_CHECK_THROW(nativeExpandSelectedModelParts(result.handle, repository.io(), {}),
+                    std::exception);
+  BOOST_CHECK_THROW(nativeExpandSelectedModelParts(result.handle, repository.io(),
+                                                  {"1", "1"}),
+                    std::exception);
+  BOOST_CHECK_THROW(nativeExpandSelectedModelParts(result.handle, repository.io(), {"9"}),
+                    std::exception);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

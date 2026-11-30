@@ -529,6 +529,61 @@ NativeStoredModelMultiObjectIndex::read(const ndn::Name& objectName,
                                      io);
 }
 
+std::vector<NativeStoredModelPartView>
+nativeExpandSelectedModelParts(const NativeStoredModelHandle& model,
+                               const NativeStoredModelPacketIo& io,
+                               const std::vector<std::string>& selectedPartIds)
+{
+  model.validate();
+  if (selectedPartIds.empty())
+    fail("DI_STORED_MODEL_SELECTION_EMPTY", "no part was selected");
+  std::set<std::string> selected;
+  for (const auto& partId : selectedPartIds) {
+    if (!selected.insert(partId).second)
+      fail("DI_STORED_MODEL_SELECTION_DUPLICATE", "a part was selected twice");
+  }
+  // Meta first: the manifest must authenticate the part list before any part
+  // catalog is opened.
+  const auto manifest = nativeLoadStoredModelManifest(model, io);
+  // partReferences() returns by value: keep owned copies, never pointers into
+  // the temporary vector.
+  std::map<std::string, NativeStoredModelPartReference> references;
+  for (auto reference : model.partReferences())
+    references.emplace(reference.partId, std::move(reference));
+  std::vector<NativeStoredModelPartView> views;
+  for (const auto& partId : selected) {
+    const auto reference = references.find(partId);
+    if (reference == references.end())
+      fail("DI_STORED_MODEL_SELECTION_UNKNOWN", "a selected part is not in the model");
+    NativeStoredModelHandle handle;
+    static_cast<NativeStoredModelReference&>(handle) = reference->second.publication;
+    handle.masterKey = reference->second.masterKey;
+    auto catalog = nativeLoadStoredModelCatalog(handle, io);
+    const auto declared = std::find_if(manifest.parts.begin(), manifest.parts.end(),
+      [&] (const auto& part) { return part.partId == partId; });
+    if (declared == manifest.parts.end() || catalog.modelDigest() != manifest.modelDigest ||
+        reference->second.publication.rootName != declared->root ||
+        reference->second.publication.rootWireDigest != declared->rootWireDigest)
+      fail("DI_STORED_MODEL_SELECTION_MISMATCH",
+           "the selected part differs from the authenticated manifest");
+    views.push_back(NativeStoredModelPartView{partId, handle, std::move(catalog)});
+  }
+  return views;
+}
+
+std::vector<std::uint8_t>
+nativeReadSelectedModelObject(const std::vector<NativeStoredModelPartView>& parts,
+                              const ndn::Name& objectName,
+                              const NativeStoredModelPacketIo& io)
+{
+  for (const auto& part : parts)
+    for (const auto& [objectId, object] : part.catalog.objects())
+      if (object.object.name == objectName)
+        return nativeReadStoredModelObject(part.handle, part.catalog, objectId, io);
+  fail("DI_STORED_MODEL_SELECTION_UNKNOWN", "the object is not in a selected part");
+  return {};
+}
+
 std::vector<NativeStoredModelIndexSelection>
 nativeResolveModelIndexSelection(const NativeStoredModelMultiObjectIndex& index,
                                  const std::vector<ndn::Name>& requested,
