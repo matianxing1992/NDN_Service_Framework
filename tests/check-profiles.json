@@ -733,6 +733,7 @@
     "tests/unit-tests/service-user-response-identity.t.cpp": "core",
     "tests/unit-tests/spec273-deepseek-carried-state.t.cpp": "di",
     "tests/unit-tests/spec273-deepseek-engram.t.cpp": "di",
+    "tests/unit-tests/spec273-deepseek-moe-plan.t.cpp": "di",
     "tests/unit-tests/spec273-deepseek-parallel-catalog.t.cpp": "di",
     "tests/unit-tests/spec273-deepseek-tp-slices.t.cpp": "di",
     "tests/unit-tests/spec273-host-module.t.cpp": "di",
