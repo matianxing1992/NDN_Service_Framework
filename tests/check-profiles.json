@@ -496,6 +496,17 @@
             ]
           },
           "target": "spec273-deepseek-moe-plan"
+        },
+        {
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "Spec273DeepSeekRankArtifact/*"
+            ]
+          },
+          "target": "spec273-deepseek-rank-artifact"
         }
       ]
     },
@@ -916,6 +927,7 @@
     "tests/unit-tests/spec273-deepseek-engram.t.cpp": "di",
     "tests/unit-tests/spec273-deepseek-moe-plan.t.cpp": "di",
     "tests/unit-tests/spec273-deepseek-parallel-catalog.t.cpp": "di",
+    "tests/unit-tests/spec273-deepseek-rank-artifact.t.cpp": "di",
     "tests/unit-tests/spec273-deepseek-tp-slices.t.cpp": "di",
     "tests/unit-tests/spec273-host-module.t.cpp": "di",
     "tests/unit-tests/spec273-kernel-abi.t.cpp": "di",
