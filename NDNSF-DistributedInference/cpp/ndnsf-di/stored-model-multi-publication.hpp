@@ -5,6 +5,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-repository.hpp"
 
 #include <filesystem>
+#include <map>
 #include <optional>
 
 namespace ndnsf::di {
@@ -148,7 +149,12 @@ nativePublishStoredModelMultiPart(ndn::KeyChain& keyChain, const ndn::Name& prod
                                   const std::filesystem::path& journalPath,
                                   const std::function<NativeStoredModelPublication(
                                     const NativeStoredModelPart&)>& publishPart,
-                                  const NativeStoredModelPacketIo& io);
+                                  const NativeStoredModelPacketIo& io,
+                                  /** Part handles retained by the caller across an
+                                   *  interrupted attempt; a resumed run uses them
+                                   *  to rebuild the v2 handle part keys. */
+                                  const std::map<std::string, NativeStoredModelHandle>*
+                                    resumedPartHandles = nullptr);
 
 } // namespace ndnsf::di
 

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 #include <stdexcept>
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
@@ -104,7 +105,10 @@ nativeParseOracleCaptureV2(const std::string& json)
     for (const auto& dimension : dimensions) {
       if (!dimension.is_number_integer() || dimension.get<std::int64_t>() <= 0)
         throw std::invalid_argument("deepseek v41 typed capture: invalid state dimension");
-      length *= static_cast<std::uint64_t>(dimension.get<std::int64_t>());
+      const auto value = static_cast<std::uint64_t>(dimension.get<std::int64_t>());
+      if (length > std::numeric_limits<std::uint64_t>::max() / value)
+        throw std::invalid_argument("deepseek v41 typed capture: state shape overflows uint64");
+      length *= value;
     }
     lengths[item.key()] = length;
   }
@@ -127,6 +131,35 @@ nativeParseOracleCaptureV2(const std::string& json)
     }
   }
   return parsed;
+}
+
+std::map<std::string, std::vector<std::int64_t>>
+nativeOracleCaptureStateShapes(const std::string& json)
+{
+  const auto value = ndnsf::di::nativeParseJson(json, 16);
+  if (!value.is_object())
+    throw std::invalid_argument("deepseek v41 typed capture: unexpected shape");
+  const auto schema = value.find("schema");
+  if (schema == value.end() || !schema->is_string() ||
+      schema->get<std::string>() != DEEPSEEK_V41_ORACLE_CAPTURE_SCHEMA_V2)
+    throw std::invalid_argument("deepseek v41 typed capture: unsupported schema");
+  const auto shapes = value.find("stateShapes");
+  if (shapes == value.end() || !shapes->is_object() || shapes->empty())
+    throw std::invalid_argument("deepseek v41 typed capture: no state shape");
+  std::map<std::string, std::vector<std::int64_t>> result;
+  for (const auto& item : shapes->items()) {
+    const auto& dimensions = item.value();
+    if (!dimensions.is_array() || dimensions.empty())
+      throw std::invalid_argument("deepseek v41 typed capture: invalid state shape");
+    std::vector<std::int64_t> shape;
+    for (const auto& dimension : dimensions) {
+      if (!dimension.is_number_integer() || dimension.get<std::int64_t>() <= 0)
+        throw std::invalid_argument("deepseek v41 typed capture: invalid state dimension");
+      shape.push_back(dimension.get<std::int64_t>());
+    }
+    result.emplace(item.key(), std::move(shape));
+  }
+  return result;
 }
 
 DeepSeekV41OracleComparison
@@ -179,6 +212,9 @@ nativeCompareDeepSeekOracle(const std::vector<DeepSeekV41OracleRound>& reference
       for (const auto dimension : shape) {
         if (dimension <= 0)
           throw std::invalid_argument("deepseek v41 oracle: required state shape is invalid");
+        if (expectedLength > std::numeric_limits<std::uint64_t>::max() /
+                               static_cast<std::uint64_t>(dimension))
+          throw std::invalid_argument("deepseek v41 oracle: state shape overflows uint64");
         expectedLength *= static_cast<std::uint64_t>(dimension);
       }
       const auto referenceState = expected.states.find(name);
@@ -188,6 +224,13 @@ nativeCompareDeepSeekOracle(const std::vector<DeepSeekV41OracleRound>& reference
       if (referenceState->second.size() != expectedLength ||
           candidateState->second.size() != expectedLength)
         return fail(round, "state '" + name + "' length differs from its declared shape");
+    }
+    for (const auto& [name, referenceShape] : policy.referenceStateShapes) {
+      const auto candidateShape = policy.candidateStateShapes.find(name);
+      if (candidateShape == policy.candidateStateShapes.end())
+        continue;
+      if (referenceShape != candidateShape->second)
+        return fail(round, "state '" + name + "' shape differs between reference and candidate");
     }
     for (const auto& [name, expectedState] : expected.states) {
       const auto found = actual.states.find(name);

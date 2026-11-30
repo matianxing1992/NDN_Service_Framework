@@ -289,6 +289,17 @@ BOOST_AUTO_TEST_CASE(TypedCaptureCarriesStateShapes)
   auto missing = rounds;
   missing.at(0).states.erase("index_k");
   BOOST_CHECK(!nativeCompareDeepSeekOracle(rounds, missing, shaped).matched);
+  // Equal element count but a different declared shape is not a match.
+  auto differentShape = policy();
+  differentShape.referenceStateShapes = {{"compress_kv", {2, 2}}};
+  differentShape.candidateStateShapes = {{"compress_kv", {4}}};
+  const auto shapeComparison = nativeCompareDeepSeekOracle(rounds, rounds, differentShape);
+  BOOST_CHECK(!shapeComparison.matched);
+  BOOST_CHECK(shapeComparison.reason.find("shape differs") != std::string::npos);
+  const auto shapes = nativeOracleCaptureStateShapes(capture);
+  BOOST_REQUIRE_EQUAL(shapes.size(), 2u);
+  BOOST_CHECK(shapes.at("compress_kv") == std::vector<std::int64_t>({2, 2}));
+  BOOST_CHECK(shapes.at("index_k") == std::vector<std::int64_t>({3}));
 
   const auto invalid = [](const std::string& json) {
     BOOST_CHECK_THROW(nativeParseOracleCaptureV2(json), std::invalid_argument);
@@ -305,6 +316,11 @@ BOOST_AUTO_TEST_CASE(TypedCaptureCarriesStateShapes)
   invalid(R"({"schema":"ndnsf-di-deepseek-v41-oracle-capture-v2",
               "stateShapes":{"compress_kv":[2,2]},
               "rounds":[{"tokens":[1],"logits":[0.5],"states":{}}]})");
+  // A shape whose element count overflows uint64 is rejected instead of wrapping.
+  invalid(R"({"schema":"ndnsf-di-deepseek-v41-oracle-capture-v2",
+              "stateShapes":{"compress_kv":[4294967296,4294967296]},
+              "rounds":[{"tokens":[1],"logits":[0.5],
+                         "states":{"compress_kv":[1.0]}}]})");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -33,6 +33,14 @@ struct NativeStoredModelPartReference
   NativeStoredModelReference publication;
   std::vector<std::uint8_t> masterKey;
 
+  NativeStoredModelPartReference() = default;
+  NativeStoredModelPartReference(const NativeStoredModelPartReference&) = default;
+  NativeStoredModelPartReference(NativeStoredModelPartReference&&) noexcept = default;
+  NativeStoredModelPartReference& operator=(const NativeStoredModelPartReference&) = default;
+  NativeStoredModelPartReference& operator=(NativeStoredModelPartReference&&) noexcept = default;
+  /** Wipe the part key when the reference is destroyed. */
+  ~NativeStoredModelPartReference();
+
   void validate() const;
 };
 

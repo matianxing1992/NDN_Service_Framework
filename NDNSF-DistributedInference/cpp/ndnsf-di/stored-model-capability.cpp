@@ -214,8 +214,16 @@ NativeStoredModelHandle::operator=(NativeStoredModelHandle&& other) noexcept
     rootName = std::move(other.rootName);
     rootWireDigest = std::move(other.rootWireDigest);
     masterKey = std::move(other.masterKey);
+    // The parts table is part of the private capability: dropping it here made
+    // an assigned handle silently lose every part reference and key.
+    parts = std::move(other.parts);
   }
   return *this;
+}
+
+NativeStoredModelPartReference::~NativeStoredModelPartReference()
+{
+  OPENSSL_cleanse(masterKey.data(), masterKey.size());
 }
 
 void

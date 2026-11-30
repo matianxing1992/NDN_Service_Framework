@@ -35,6 +35,10 @@ struct DeepSeekV41OraclePolicy
   /** Required state shape per slice name; the element count must match exactly
    *  on both sides, so a truncated vector cannot pass on equal lengths alone. */
   std::map<std::string, std::vector<std::int64_t>> requiredStateShapes;
+  /** Declared reference/candidate shapes. When both exist for a slice their full
+   *  dimensions must be equal, not merely their element count ([2,2] != [4]). */
+  std::map<std::string, std::vector<std::int64_t>> referenceStateShapes;
+  std::map<std::string, std::vector<std::int64_t>> candidateStateShapes;
 };
 
 /** Result of comparing every required round; a comparison never stops at the
@@ -69,6 +73,10 @@ nativeParseOracleCapture(const std::string& json);
  *  must be declared there and its element count must match the shape. */
 std::vector<DeepSeekV41OracleRound>
 nativeParseOracleCaptureV2(const std::string& json);
+
+/** State shapes declared by one typed capture (v2 only). */
+std::map<std::string, std::vector<std::int64_t>>
+nativeOracleCaptureStateShapes(const std::string& json);
 
 /** Compare the candidate rounds against the frozen reference rounds.
  *

@@ -240,7 +240,9 @@ nativePublishStoredModelMultiPart(ndn::KeyChain& keyChain, const ndn::Name& prod
                                   const std::filesystem::path& journalPath,
                                   const std::function<NativeStoredModelPublication(
                                     const NativeStoredModelPart&)>& publishPart,
-                                  const NativeStoredModelPacketIo& io)
+                                  const NativeStoredModelPacketIo& io,
+                                  const std::map<std::string, NativeStoredModelHandle>*
+                                    resumedPartHandles)
 {
   if (!publishPart)
     fail("DI_STORED_MULTI_PUBLICATION_CALLBACK", "no part publisher was supplied");
@@ -249,6 +251,45 @@ nativePublishStoredModelMultiPart(ndn::KeyChain& keyChain, const ndn::Name& prod
     fail("DI_STORED_MULTI_PUBLICATION_META_COMMITTED",
          "the journal already committed a meta part; reopen it through its handle");
   std::map<std::string, NativeStoredModelHandle> publishedHandles;
+  // A resumed attempt must supply the retained handle of every already-recorded
+  // part: without its key the eventual meta handle could never reopen that part.
+  // Check this before publishing anything or committing a meta part.
+  for (const auto& part : manifest.parts) {
+    if (!journal.hasPart(part.partId))
+      continue;
+    if (resumedPartHandles == nullptr ||
+        resumedPartHandles->count(part.partId) == 0)
+      fail("DI_STORED_MULTI_PUBLICATION_RESUME_HANDLE_REQUIRED",
+           "resuming part " + part.partId + " requires its retained private handle");
+    const auto& resumed = resumedPartHandles->at(part.partId);
+    resumed.validate();
+    const auto record = std::find_if(journal.parts().begin(), journal.parts().end(),
+                                     [&] (const auto& entry) {
+                                       return entry.partId == part.partId;
+                                     });
+    if (record == journal.parts().end() ||
+        static_cast<const NativeStoredModelReference&>(resumed).rootName !=
+          record->publication.rootName ||
+        resumed.rootWireDigest != record->publication.rootWireDigest)
+      fail("DI_STORED_MULTI_PUBLICATION_PART_HANDLE",
+           "a resumed part handle differs from the durable record");
+    // A same-length but wrong key is only detectable by opening one sealed
+    // object of that part; do it before anything new is written or committed.
+    try {
+      const auto catalog = nativeLoadStoredModelCatalog(resumed, io);
+      if (catalog.objects().empty())
+        fail("DI_STORED_MULTI_PUBLICATION_PART_HANDLE", "a resumed part has no object");
+      (void)nativeReadStoredModelObject(resumed, catalog, catalog.objects().begin()->first, io);
+    }
+    catch (const StoredModelManifestError&) {
+      throw;
+    }
+    catch (const std::exception& error) {
+      fail("DI_STORED_MULTI_PUBLICATION_PART_HANDLE",
+           std::string("a resumed part handle cannot open its part: ") + error.what());
+    }
+    publishedHandles.emplace(part.partId, resumed);
+  }
   for (const auto& part : manifest.parts) {
     if (journal.hasPart(part.partId))
       continue;
@@ -261,6 +302,22 @@ nativePublishStoredModelMultiPart(ndn::KeyChain& keyChain, const ndn::Name& prod
   }
   if (!journal.readyForMeta())
     fail("DI_STORED_MULTI_PUBLICATION_INCOMPLETE", "weight parts are not all durable yet");
+  if (publishedHandles.size() != manifest.parts.size())
+    fail("DI_STORED_MULTI_PUBLICATION_RESUME_HANDLE_REQUIRED",
+         "every declared part needs a private handle before the meta part is published");
+  for (const auto& part : manifest.parts) {
+    const auto found = publishedHandles.find(part.partId);
+    if (found == publishedHandles.end())
+      fail("DI_STORED_MULTI_PUBLICATION_PART_HANDLE", "a part handle is missing");
+    NativeStoredModelPartReference reference;
+    reference.partId = part.partId;
+    static_cast<NativeStoredModelReference&>(reference.publication) = found->second;
+    reference.masterKey = found->second.masterKey;
+    reference.validate();
+    if (reference.publication.producer != producer)
+      fail("DI_STORED_MULTI_PUBLICATION_PART_HANDLE",
+           "a part publication belongs to another producer");
+  }
 
   // Reconcile the caller-planned manifest with the durable receipts: a meta part
   // may only reference the root names and wire digests that were actually

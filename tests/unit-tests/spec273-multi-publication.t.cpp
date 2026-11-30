@@ -668,11 +668,51 @@ BOOST_AUTO_TEST_CASE(MultiPartPublicationResumesAndCommitsMetaLast)
     BOOST_CHECK(!journal.metaCommitted());
   }
 
-  // Second attempt resumes: only part 2 is published again.
+  // Second attempt resumes: only part 2 is published again; the caller supplies
+  // part 1's retained handle so the returned v2 handle still carries both keys.
   published.clear();
+  // Without the retained part handle the resumed attempt must refuse before it
+  // publishes a new part or commits a meta that could never reopen part 1.
+  BOOST_CHECK_THROW(nativePublishStoredModelMultiPart(
+                      keys, ndn::Name("/ndnsf/spec273/publisher"),
+                      ndn::Name("/ndnsf/spec273/repo"), metaPrefix, manifest,
+                      journalPath, publisher, repository.io()),
+                    StoredModelManifestError);
+  BOOST_CHECK(published.empty());
+  {
+    const auto journal = NativeStoredModelMultiPublicationJournal::open(journalPath, manifest);
+    BOOST_CHECK(!journal.metaCommitted());
+  }
+  const std::map<std::string, NativeStoredModelHandle> resumedHandles = {
+    {"1", receipts.at(0).handle}};
+  {
+    // A same-length wrong key is rejected before any meta publication.
+    auto wrongKey = resumedHandles;
+    wrongKey.at("1").masterKey.front() ^= 1;
+    const auto publishedBefore = published.size();
+    BOOST_CHECK_THROW(nativePublishStoredModelMultiPart(
+                        keys, ndn::Name("/ndnsf/spec273/publisher"),
+                        ndn::Name("/ndnsf/spec273/repo"), metaPrefix, manifest,
+                        journalPath, publisher, repository.io(), &wrongKey),
+                      StoredModelManifestError);
+    BOOST_CHECK_EQUAL(published.size(), publishedBefore);
+    const auto journal = NativeStoredModelMultiPublicationJournal::open(journalPath, manifest);
+    BOOST_CHECK(!journal.metaCommitted());
+  }
+  auto wrongResumed = resumedHandles;
+  wrongResumed.at("1").rootWireDigest = digest('e');
+  BOOST_CHECK_THROW(nativePublishStoredModelMultiPart(
+                      keys, ndn::Name("/ndnsf/spec273/publisher"),
+                      ndn::Name("/ndnsf/spec273/repo"), metaPrefix, manifest,
+                      journalPath, publisher, repository.io(), &wrongResumed),
+                    StoredModelManifestError);
   const auto result = nativePublishStoredModelMultiPart(
     keys, ndn::Name("/ndnsf/spec273/publisher"), ndn::Name("/ndnsf/spec273/repo"),
-    metaPrefix, manifest, journalPath, publisher, repository.io());
+    metaPrefix, manifest, journalPath, publisher, repository.io(), &resumedHandles);
+  BOOST_REQUIRE_EQUAL(result.handle.parts.size(), 2u);
+
+  BOOST_CHECK(result.handle.parts.at(0).masterKey == receipts.at(0).handle.masterKey);
+  BOOST_CHECK(result.handle.parts.at(1).masterKey == receipts.at(1).handle.masterKey);
   BOOST_CHECK_EQUAL(published.size(), 1u);
   BOOST_CHECK_EQUAL(published.at(0), "2");
   // The committed meta carries the durable receipts, so its identity covers
