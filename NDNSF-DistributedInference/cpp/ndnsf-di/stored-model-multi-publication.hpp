@@ -94,6 +94,22 @@ nativeResolveModelIndexSelection(const NativeStoredModelMultiObjectIndex& index,
                                  const std::vector<ndn::Name>& requested,
                                  const std::vector<std::string>& selectedPartIds);
 
+/** Part ids declared by the manifest for the assigned roles (T12 slice).
+ *
+ * Every role must be covered by at least one part; a role the manifest does not
+ * cover fails instead of silently selecting every part.
+ */
+std::vector<std::string>
+nativeSelectedPartIdsForRoles(const NativeStoredModelManifest& manifest,
+                              const std::vector<std::string>& roles);
+
+/** Resolve requested objects for an assignment's roles. */
+std::vector<NativeStoredModelIndexSelection>
+nativeResolveModelIndexSelectionForRoles(const NativeStoredModelMultiObjectIndex& index,
+                                         const std::vector<ndn::Name>& requested,
+                                         const NativeStoredModelManifest& manifest,
+                                         const std::vector<std::string>& roles);
+
 
 /** Read-only metadata view of one multi-part stored model (T10b).
  *

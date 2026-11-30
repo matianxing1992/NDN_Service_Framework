@@ -433,12 +433,12 @@ BOOST_AUTO_TEST_CASE(RoleSelectionReadsOnlyItsParts)
 {
   const auto manifest = makeManifest();
   const auto stage0 = nativeStoredModelPartsForRole(
-    manifest, "/deepseek/spec273/pipeline/stage/0");
+    manifest, "role:/deepseek/spec273/pipeline/stage/0");
   BOOST_CHECK_EQUAL(stage0.size(), 1u);
   BOOST_CHECK_EQUAL(stage0.at(0), "1");
 
   const auto stage1 = nativeStoredModelPartsForRole(
-    manifest, "/deepseek/spec273/pipeline/stage/1");
+    manifest, "role:/deepseek/spec273/pipeline/stage/1");
   BOOST_CHECK_EQUAL(stage1.size(), 1u);
   BOOST_CHECK_EQUAL(stage1.at(0), "2");
 
@@ -455,7 +455,7 @@ BOOST_AUTO_TEST_CASE(SinglePartManifestStaysExplicit)
   BOOST_CHECK_EQUAL(decoded.parts.size(), 1u);
   BOOST_CHECK_EQUAL(decoded.parts.at(0).partId, "1");
   BOOST_CHECK(nativeStoredModelPartsForRole(
-                decoded, "/deepseek/spec273/pipeline/stage/0").size() == 1);
+                decoded, "role:/deepseek/spec273/pipeline/stage/0").size() == 1);
 }
 
 
@@ -967,15 +967,15 @@ BOOST_AUTO_TEST_CASE(RoleScopedSelectionResolvesTheManifestCovers)
   const auto index = makeKeyIndexV2();
 
   const auto stage0 = nativeSelectModelObjectPartsForRoles(
-    index, manifest, {"/deepseek/spec273/pipeline/stage/0"});
+    index, manifest, {"role:/deepseek/spec273/pipeline/stage/0"});
   BOOST_CHECK_EQUAL(stage0.objectNames.size(), 1u);
   BOOST_CHECK(stage0.objectNames.count("/ndnsf/spec273/model/part-1/object-a") == 1);
   BOOST_CHECK_EQUAL(stage0.rootWireDigestByPartId.size(), 1u);
   BOOST_CHECK_EQUAL(stage0.rootWireDigestByPartId.begin()->first, "1");
 
   const auto both = nativeSelectModelObjectPartsForRoles(
-    index, manifest, {"/deepseek/spec273/pipeline/stage/0",
-                      "/deepseek/spec273/pipeline/stage/1"});
+    index, manifest, {"role:/deepseek/spec273/pipeline/stage/0",
+                      "role:/deepseek/spec273/pipeline/stage/1"});
   BOOST_CHECK_EQUAL(both.objectNames.size(), 2u);
 
   BOOST_CHECK_THROW(nativeSelectModelObjectPartsForRoles(index, manifest, {}),
@@ -987,8 +987,8 @@ BOOST_AUTO_TEST_CASE(RoleScopedSelectionResolvesTheManifestCovers)
       return std::string(error.what()).find("ROLE_HAS_NO_PART") != std::string::npos;
     });
   BOOST_CHECK_THROW(nativeSelectModelObjectPartsForRoles(
-                      index, manifest, {"/deepseek/spec273/pipeline/stage/0",
-                                        "/deepseek/spec273/pipeline/stage/0"}),
+                      index, manifest, {"role:/deepseek/spec273/pipeline/stage/0",
+                                        "role:/deepseek/spec273/pipeline/stage/0"}),
                     std::invalid_argument);
 }
 
@@ -1102,7 +1102,7 @@ BOOST_AUTO_TEST_CASE(RequestedObjectsMustBelongToTheAssignedRoles)
   manifest.parts[0].rootWireDigest = digest('a');
   manifest.parts[1].rootWireDigest = digest('b');
   const auto index = makeKeyIndexV2();
-  const std::vector<std::string> stage0 = {"/deepseek/spec273/pipeline/stage/0"};
+  const std::vector<std::string> stage0 = {"role:/deepseek/spec273/pipeline/stage/0"};
   const std::string part1Object = "/ndnsf/spec273/model/part-1/object-a";
   const std::string part2Object = "/ndnsf/spec273/model/part-2/object-b";
 
@@ -1143,7 +1143,7 @@ BOOST_AUTO_TEST_CASE(LeaseBindsOnlyObjectsOfTheAssignedRoles)
   };
 
   NativeStoredModelObjectKeyLease lease(publication, ndn::Name("/ndnsf/spec273/repo-provider"));
-  lease.bindAssignment(index, manifest, {"/deepseek/spec273/pipeline/stage/0"});
+  lease.bindAssignment(index, manifest, {"role:/deepseek/spec273/pipeline/stage/0"});
   const std::string part1Object = "/ndnsf/spec273/model/part-1/object-a";
   const std::string part2Object = "/ndnsf/spec273/model/part-2/object-b";
   {
@@ -1166,9 +1166,9 @@ BOOST_AUTO_TEST_CASE(LeaseBindsOnlyObjectsOfTheAssignedRoles)
 
   // Binding twice or after finalize is rejected.
   NativeStoredModelObjectKeyLease twice(publication, ndn::Name("/ndnsf/spec273/repo-provider"));
-  twice.bindAssignment(index, manifest, {"/deepseek/spec273/pipeline/stage/0"});
+  twice.bindAssignment(index, manifest, {"role:/deepseek/spec273/pipeline/stage/0"});
   BOOST_CHECK_THROW(twice.bindAssignment(index, manifest,
-                                         {"/deepseek/spec273/pipeline/stage/0"}),
+                                         {"role:/deepseek/spec273/pipeline/stage/0"}),
                     std::logic_error);
   {
     const auto [object, ciphertext] = sealed(part1Object);
@@ -1178,7 +1178,7 @@ BOOST_AUTO_TEST_CASE(LeaseBindsOnlyObjectsOfTheAssignedRoles)
   }
   twice.finalize();
   BOOST_CHECK_THROW(twice.bindAssignment(index, manifest,
-                                         {"/deepseek/spec273/pipeline/stage/0"}),
+                                         {"role:/deepseek/spec273/pipeline/stage/0"}),
                     std::logic_error);
 }
 
@@ -1484,6 +1484,26 @@ BOOST_AUTO_TEST_CASE(MultiObjectIndexReadsEveryPartByName)
   auto twice = namesByPart.at("1");
   twice.push_back(twice.front());
   BOOST_CHECK_THROW(nativeResolveModelIndexSelection(index, twice, {"1"}), std::exception);
+
+  // The manifest's covers bind roles to parts; an uncovered role fails closed.
+  const auto part1 = nativeSelectedPartIdsForRoles(
+    manifest, {"role:/deepseek/spec273/pipeline/stage/0"});
+  BOOST_REQUIRE_EQUAL(part1.size(), 1u);
+  BOOST_CHECK_EQUAL(part1.at(0), "1");
+  const auto both = nativeSelectedPartIdsForRoles(
+    manifest, {"role:/deepseek/spec273/pipeline/stage/0", "role:/deepseek/spec273/pipeline/stage/1"});
+  BOOST_CHECK_EQUAL(both.size(), 2u);
+  BOOST_CHECK_THROW(nativeSelectedPartIdsForRoles(manifest, {"/unknown/role"}),
+                    std::exception);
+  BOOST_CHECK_THROW(nativeSelectedPartIdsForRoles(manifest, {}), std::exception);
+  const auto forRole = nativeResolveModelIndexSelectionForRoles(
+    index, namesByPart.at("2"), manifest, {"role:/deepseek/spec273/pipeline/stage/1"});
+  BOOST_REQUIRE_EQUAL(forRole.size(), namesByPart.at("2").size());
+  for (const auto& item : forRole) BOOST_CHECK_EQUAL(item.partId, "2");
+  BOOST_CHECK_THROW(nativeResolveModelIndexSelectionForRoles(
+                      index, namesByPart.at("1"), manifest,
+                      {"role:/deepseek/spec273/pipeline/stage/1"}),
+                    std::exception);
 
   // A single-publication (v1) handle is a one-part index.
   const auto single = publishWeightPart(keys, repository, "9");

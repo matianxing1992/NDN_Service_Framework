@@ -504,6 +504,41 @@ nativeResolveModelIndexSelection(const NativeStoredModelMultiObjectIndex& index,
   return resolved;
 }
 
+std::vector<std::string>
+nativeSelectedPartIdsForRoles(const NativeStoredModelManifest& manifest,
+                              const std::vector<std::string>& roles)
+{
+  if (roles.empty())
+    fail("DI_STORED_MODEL_SELECTION_EMPTY", "the assignment has no role");
+  std::vector<std::string> parts;
+  for (const auto& role : roles) {
+    bool covered = false;
+    for (const auto& part : manifest.parts) {
+      const bool match = std::find(part.covers.begin(), part.covers.end(), role) !=
+                         part.covers.end();
+      covered = covered || match;
+      if (match && std::find(parts.begin(), parts.end(), part.partId) == parts.end())
+        parts.push_back(part.partId);
+    }
+    if (!covered)
+      fail("DI_STORED_MODEL_SELECTION_UNCOVERED",
+           "a role is not covered by any manifest part");
+  }
+  if (parts.empty())
+    fail("DI_STORED_MODEL_SELECTION_EMPTY", "the roles cover no part");
+  return parts;
+}
+
+std::vector<NativeStoredModelIndexSelection>
+nativeResolveModelIndexSelectionForRoles(const NativeStoredModelMultiObjectIndex& index,
+                                         const std::vector<ndn::Name>& requested,
+                                         const NativeStoredModelManifest& manifest,
+                                         const std::vector<std::string>& roles)
+{
+  return nativeResolveModelIndexSelection(index, requested,
+                                          nativeSelectedPartIdsForRoles(manifest, roles));
+}
+
 NativeStoredModelManifestPublication
 nativePublishStoredModelManifest(ndn::KeyChain& keyChain, const ndn::Name& producer,
                                  const ndn::Name& repository,
