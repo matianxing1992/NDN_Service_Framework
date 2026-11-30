@@ -1522,14 +1522,34 @@ BOOST_AUTO_TEST_CASE(MultiObjectIndexReadsEveryPartByName)
     BOOST_CHECK_GT(lease.segmentBytes(name), 0u);
   }
   for (const auto& name : namesByPart.at("2")) BOOST_CHECK(!lease.contains(name));
-  NativeStoredModelObjectKeyLease foreign(
-    static_cast<const NativeStoredModelReference&>(index.model()), ndn::Name("/forwarder"));
-  foreign.bindAssignment(keyIndex, manifest, {"role:/deepseek/spec273/pipeline/stage/0"});
-  const auto stage1Selection = nativeResolveModelIndexSelectionForRoles(
-    index, namesByPart.at("2"), manifest, {"role:/deepseek/spec273/pipeline/stage/1"});
-  BOOST_CHECK_THROW(nativeAddIndexSelectionToLease(index, stage1Selection, foreign),
-                    std::exception);
-
+  // The assigned lease opens the object's ciphertext without a master capability.
+  {
+    // A lease bound to stage0 opens a freshly sealed object whose Name belongs to
+    // its assignment, and still rejects a foreign-part object or tampered wire.
+    const auto name = namesByPart.at("1").front();
+    const auto& entry = index.lookup(name);
+    const std::vector<std::uint8_t> assignedPlaintext(600, 0x42);
+    NativeStoredModelObject sealedReference;
+    const auto sealedCiphertext = nativeSealStoredModelObject(
+      entry.handle.masterKey, entry.handle.producer, name, assignedPlaintext, sealedReference);
+    NativeStoredModelObjectKeyLease openingLease(
+      static_cast<const NativeStoredModelReference&>(index.model()), ndn::Name("/forwarder"));
+    openingLease.bindAssignment(keyIndex, manifest,
+                                {"role:/deepseek/spec273/pipeline/stage/0"});
+    NativeStoredModelIndexedObject sealedObject;
+    sealedObject.object = sealedReference;
+    sealedObject.segmentBytes = 6144;
+    openingLease.add(sealedObject, nativeStoredModelObjectKey(
+      entry.handle.masterKey, entry.handle.producer, name));
+    openingLease.finalize();
+    const auto opened = openingLease.open(name, sealedCiphertext);
+    BOOST_CHECK(opened == assignedPlaintext);
+    auto tampered = sealedCiphertext;
+    tampered.back() ^= 1;
+    BOOST_CHECK_THROW(openingLease.open(name, tampered), std::exception);
+    BOOST_CHECK_THROW(openingLease.open(namesByPart.at("2").front(), sealedCiphertext),
+                      std::exception);
+  }
   // A single-publication (v1) handle is a one-part index.
   const auto single = publishWeightPart(keys, repository, "9");
   const auto legacy = NativeStoredModelMultiObjectIndex::build(single.handle, repository.io());
