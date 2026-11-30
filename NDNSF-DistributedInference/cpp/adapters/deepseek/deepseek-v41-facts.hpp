@@ -144,6 +144,60 @@ struct DeepSeekV41GenerationFacts
   std::uint64_t maxContextTokens = 0;
 };
 
+
+/** True model axis a parallel candidate may shard or replicate. */
+enum class DeepSeekV41ShardAxisKind
+{
+  QUERY_HEADS,
+  KV_HEADS,
+  INDEX_HEADS,
+  HIDDEN,
+  INTERMEDIATE,
+  EXPERTS,
+  OUTPUT_GROUPS,
+};
+
+const char*
+toString(DeepSeekV41ShardAxisKind kind) noexcept;
+
+/** One shardable/replicated model axis declared by the frozen source. */
+struct DeepSeekV41ShardableAxis
+{
+  /** Stable axis name used by the sealed candidate (e.g. "query_heads"). */
+  std::string name;
+  DeepSeekV41ShardAxisKind kind = DeepSeekV41ShardAxisKind::HIDDEN;
+  /** True model extent; a legal degree must divide it for a sharded axis. */
+  std::uint64_t extent = 0;
+  /** Per-rank slice must be a multiple of this (quantization/group alignment). */
+  std::uint64_t blockMultiple = 1;
+  /** Weights on this axis are replicated per rank instead of sharded. */
+  bool replicable = false;
+  /** Persistent state ownership follows this axis for sharded candidates. */
+  bool stateOwner = false;
+};
+
+/** Expert-parallel facts of the routed MoE block. */
+struct DeepSeekV41ExpertParallelFacts
+{
+  std::uint64_t count = 0;
+  std::uint64_t topK = 0;
+  /** Per-rank expert slice must be a multiple of this. */
+  std::uint64_t shardMultiple = 1;
+};
+
+/** Parallelism facts a candidate may rely on (facts v2 only). */
+struct DeepSeekV41ParallelFacts
+{
+  std::vector<DeepSeekV41ShardableAxis> shardableAxes;
+  DeepSeekV41ExpertParallelFacts expertParallel;
+  /** Quantization block multiple of the frozen weights. */
+  std::uint64_t blockMultiple = 0;
+  /** Degrees the geometry may use; each must satisfy every axis constraint. */
+  std::vector<std::uint64_t> legalDegrees;
+  /** Engram placement mode declared by the frozen source (C13). */
+  std::string engramMode;
+};
+
 /** Versioned `DEEPSEEK_V41` model facts section of the catalog.
  *
  * The section is bound to the catalog's `native-canonical` identity.  Every
@@ -154,6 +208,8 @@ struct DeepSeekV41GenerationFacts
 struct DeepSeekV41Facts
 {
   static constexpr const char* SCHEMA = "ndnsf-di-deepseek-v41-facts-v1";
+  /** Multi-rank facts schema; adds the `parallel` section. */
+  static constexpr const char* SCHEMA_V2 = "ndnsf-di-deepseek-v41-facts-v2";
 
   std::string schema;
   std::string adapterId;
@@ -168,7 +224,11 @@ struct DeepSeekV41Facts
   std::vector<DeepSeekV41LayerFacts> layers;
   /** Whole-layer cut points admitted for pipeline candidates; strictly increasing. */
   std::vector<std::uint64_t> legalWholeLayerCuts;
+  /** Present only for facts v2; absent means degree=1 only. */
+  std::optional<DeepSeekV41ParallelFacts> parallel;
 
+  /** Validate the declared degrees against every shardable axis and block rule. */
+  void validateParallel() const;
   void validate() const;
   const DeepSeekV41LayerFacts& layerAt(std::uint64_t index) const;
   /** Describe the producers a cut would separate; empty when the cut is dependency-safe. */

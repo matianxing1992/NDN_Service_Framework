@@ -1,5 +1,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-facts.hpp"
 
+#include <set>
+
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 
@@ -40,6 +42,24 @@ requireExactKeys(const NativeJson& object, const std::string& where,
       fail("unknown field '" + item.key() + "' in '" + where + "'");
   }
   for (const auto* key : keys) {
+    if (!object.count(key))
+      fail("missing field '" + std::string(key) + "' in '" + where + "'");
+  }
+}
+
+void
+requireKeysExcept(const NativeJson& object, const std::string& where,
+                  std::initializer_list<const char*> required,
+                  std::initializer_list<const char*> optional)
+{
+  std::set<std::string> allowed;
+  for (const auto* key : required) allowed.insert(key);
+  for (const auto* key : optional) allowed.insert(key);
+  for (const auto& item : object.items()) {
+    if (!allowed.count(item.key()))
+      fail("unknown field '" + item.key() + "' in '" + where + "'");
+  }
+  for (const auto* key : required) {
     if (!object.count(key))
       fail("missing field '" + std::string(key) + "' in '" + where + "'");
   }
@@ -346,6 +366,50 @@ toString(DeepSeekV41ValidRegionKind kind) noexcept
   return "count";
 }
 
+const char*
+toString(DeepSeekV41ShardAxisKind kind) noexcept
+{
+  switch (kind) {
+  case DeepSeekV41ShardAxisKind::QUERY_HEADS:
+    return "query_heads";
+  case DeepSeekV41ShardAxisKind::KV_HEADS:
+    return "kv_heads";
+  case DeepSeekV41ShardAxisKind::INDEX_HEADS:
+    return "index_heads";
+  case DeepSeekV41ShardAxisKind::HIDDEN:
+    return "hidden";
+  case DeepSeekV41ShardAxisKind::INTERMEDIATE:
+    return "intermediate";
+  case DeepSeekV41ShardAxisKind::EXPERTS:
+    return "experts";
+  case DeepSeekV41ShardAxisKind::OUTPUT_GROUPS:
+    return "output_groups";
+  }
+  return "hidden";
+}
+
+namespace {
+
+std::optional<DeepSeekV41ShardAxisKind>
+shardAxisKind(const std::string& value)
+{
+  for (const auto* candidate : {"query_heads", "kv_heads", "index_heads", "hidden",
+                                "intermediate", "experts", "output_groups"}) {
+    if (value == candidate) {
+      if (value == "query_heads") return DeepSeekV41ShardAxisKind::QUERY_HEADS;
+      if (value == "kv_heads") return DeepSeekV41ShardAxisKind::KV_HEADS;
+      if (value == "index_heads") return DeepSeekV41ShardAxisKind::INDEX_HEADS;
+      if (value == "intermediate") return DeepSeekV41ShardAxisKind::INTERMEDIATE;
+      if (value == "experts") return DeepSeekV41ShardAxisKind::EXPERTS;
+      if (value == "output_groups") return DeepSeekV41ShardAxisKind::OUTPUT_GROUPS;
+      return DeepSeekV41ShardAxisKind::HIDDEN;
+    }
+  }
+  return std::nullopt;
+}
+
+} // namespace
+
 std::uint64_t
 compressionRatio(DeepSeekV41CompressionMode mode) noexcept
 {
@@ -427,10 +491,71 @@ DeepSeekV41Facts::derivedLegalWholeLayerCuts() const
 }
 
 void
+DeepSeekV41Facts::validateParallel() const
+{
+  if (!parallel)
+    fail("facts v2 requires the parallel section");
+  if (parallel->shardableAxes.empty())
+    fail("the parallel section declares no shardable axis");
+  if (parallel->expertParallel.count == 0 || parallel->expertParallel.topK == 0 ||
+      parallel->expertParallel.topK > parallel->expertParallel.count)
+    fail("the expert-parallel count/topK declaration is invalid");
+  if (parallel->expertParallel.shardMultiple == 0)
+    fail("the expert-parallel shard multiple is zero");
+  if (parallel->blockMultiple == 0)
+    fail("the quantization block multiple is zero");
+  if (parallel->engramMode != "host-gather" && parallel->engramMode != "tp-row-shard" &&
+      parallel->engramMode != "none")
+    fail("the Engram mode '" + parallel->engramMode + "' is not a known placement");
+  if (parallel->legalDegrees.empty())
+    fail("the parallel section declares no legal degree");
+  std::set<std::string> names;
+  for (const auto& axis : parallel->shardableAxes) {
+    if (axis.name.empty())
+      fail("a shardable axis has an empty name");
+    if (!names.insert(axis.name).second)
+      fail("the shardable axis '" + axis.name + "' is declared twice");
+    if (axis.extent == 0)
+      fail("the shardable axis '" + axis.name + "' has zero extent");
+    if (axis.blockMultiple == 0 || axis.extent % axis.blockMultiple != 0)
+      fail("the shardable axis '" + axis.name + "' is not block aligned");
+  }
+  std::uint64_t previousDegree = 0;
+  for (const auto degree : parallel->legalDegrees) {
+    if (degree != 1 && degree != 2 && degree != 4 && degree != 8)
+      fail("legal degree " + std::to_string(degree) + " is not one of 1/2/4/8");
+    if (degree <= previousDegree)
+      fail("the legal-degree list is not strictly increasing");
+    previousDegree = degree;
+    for (const auto& axis : parallel->shardableAxes) {
+      if (axis.replicable)
+        continue;
+      if (axis.extent % degree != 0)
+        fail("degree " + std::to_string(degree) + " does not divide axis '" + axis.name + "'");
+      if ((axis.extent / degree) % axis.blockMultiple != 0)
+        fail("degree " + std::to_string(degree) + " leaves axis '" + axis.name +
+             "' outside its block multiple");
+    }
+    if (parallel->expertParallel.count % degree != 0 ||
+        (parallel->expertParallel.count / degree) % parallel->expertParallel.shardMultiple != 0)
+      fail("degree " + std::to_string(degree) + " does not shard the expert axis evenly");
+    if (parallel->blockMultiple % 1 != 0)
+      fail("the quantization block multiple is invalid for degree " + std::to_string(degree));
+  }
+}
+
+void
 DeepSeekV41Facts::validate() const
 {
-  if (schema != SCHEMA)
+  if (schema != SCHEMA && schema != SCHEMA_V2)
     fail("unsupported schema '" + schema + "'");
+  if ((schema == SCHEMA_V2) != parallel.has_value()) {
+    if (schema == SCHEMA)
+      fail("facts v1 must not carry a parallel section");
+    fail("facts v2 requires the parallel section");
+  }
+  if (parallel)
+    validateParallel();
   if (adapterId != "deepseek-v41")
     fail("only the deepseek-v41 adapter is admitted, not '" + adapterId + "'");
   if (modelName.empty())
@@ -723,7 +848,7 @@ DeepSeekV41Facts::canonicalJson() const
       {"candidateConsumer", layer.candidateConsumer},
       {"stateSlots", std::move(slotsJson)}});
   }
-  const NativeJson value{
+  NativeJson value{
     {"schema", schema},
     {"adapterId", adapterId},
     {"modelName", modelName},
@@ -740,6 +865,25 @@ DeepSeekV41Facts::canonicalJson() const
     {"nonModelInputMaxTensors", nonModelInputMaxTensors},
     {"layers", std::move(layersJson)},
     {"legalWholeLayerCuts", legalWholeLayerCuts}};
+  if (parallel) {
+    NativeJson axes = NativeJson::array();
+    for (const auto& axis : parallel->shardableAxes) {
+      axes.push_back(NativeJson{{"name", axis.name},
+                                {"kind", toString(axis.kind)},
+                                {"extent", axis.extent},
+                                {"blockMultiple", axis.blockMultiple},
+                                {"replicable", axis.replicable},
+                                {"stateOwner", axis.stateOwner}});
+    }
+    value["parallel"] = NativeJson{
+      {"shardableAxes", std::move(axes)},
+      {"expertParallel", NativeJson{{"count", parallel->expertParallel.count},
+                                    {"topK", parallel->expertParallel.topK},
+                                    {"shardMultiple", parallel->expertParallel.shardMultiple}}},
+      {"blockMultiple", parallel->blockMultiple},
+      {"legalDegrees", parallel->legalDegrees},
+      {"engramMode", parallel->engramMode}};
+  }
   return nativeCanonicalJson(value);
 }
 
@@ -754,14 +898,71 @@ DeepSeekV41Facts::fromJson(const std::string& json)
 {
   const auto root = nativeParseJson(json);
   requireObject(root, "root");
-  requireExactKeys(root, "root",
-                   {"schema", "adapterId", "modelName", "revision", "layerCount",
-                    "hiddenSize", "engram", "generation", "nonModelInputMaxBytes",
-                    "nonModelInputMaxTensors", "layers", "legalWholeLayerCuts"});
+  requireKeysExcept(root, "root",
+                    {"schema", "adapterId", "modelName", "revision", "layerCount",
+                     "hiddenSize", "engram", "generation", "nonModelInputMaxBytes",
+                     "nonModelInputMaxTensors", "layers", "legalWholeLayerCuts"},
+                    {"parallel"});
   DeepSeekV41Facts facts;
   facts.schema = requireString(root, "root", "schema");
-  if (facts.schema != SCHEMA)
+  if (facts.schema != SCHEMA && facts.schema != SCHEMA_V2)
     fail("unsupported schema '" + facts.schema + "'");
+  if (root.contains("parallel")) {
+    if (facts.schema != SCHEMA_V2)
+      fail("facts v1 must not carry a parallel section");
+    const auto& parallelJson = root.at("parallel");
+    requireObject(parallelJson, "root.parallel");
+    requireExactKeys(parallelJson, "root.parallel",
+                     {"shardableAxes", "expertParallel", "blockMultiple", "legalDegrees",
+                      "engramMode"});
+    DeepSeekV41ParallelFacts parallel;
+    parallel.blockMultiple = requireUint(parallelJson, "root.parallel", "blockMultiple", false);
+    parallel.engramMode = requireString(parallelJson, "root.parallel", "engramMode");
+    const auto& axes = parallelJson.at("shardableAxes");
+    if (!axes.is_array() || axes.empty())
+      fail("field 'root.parallel.shardableAxes' is not a non-empty array");
+    for (std::size_t index = 0; index < axes.size(); ++index) {
+      const auto& axis = axes.at(index);
+      requireObject(axis, "root.parallel.shardableAxes");
+      requireExactKeys(axis, "root.parallel.shardableAxes",
+                       {"name", "kind", "extent", "blockMultiple", "replicable", "stateOwner"});
+      DeepSeekV41ShardableAxis parsed;
+      parsed.name = requireString(axis, "root.parallel.shardableAxes", "name");
+      const auto kind = shardAxisKind(requireString(axis, "root.parallel.shardableAxes", "kind"));
+      if (!kind)
+        fail("field 'root.parallel.shardableAxes.kind' is not a known axis kind");
+      parsed.kind = *kind;
+      parsed.extent = requireUint(axis, "root.parallel.shardableAxes", "extent", false);
+      parsed.blockMultiple =
+        requireUint(axis, "root.parallel.shardableAxes", "blockMultiple", false);
+      if (!axis.at("replicable").is_boolean() || !axis.at("stateOwner").is_boolean())
+        fail("field 'root.parallel.shardableAxes' has a non-boolean flag");
+      parsed.replicable = axis.at("replicable").get<bool>();
+      parsed.stateOwner = axis.at("stateOwner").get<bool>();
+      parallel.shardableAxes.push_back(std::move(parsed));
+    }
+    const auto& experts = parallelJson.at("expertParallel");
+    requireObject(experts, "root.parallel.expertParallel");
+    requireExactKeys(experts, "root.parallel.expertParallel", {"count", "topK", "shardMultiple"});
+    parallel.expertParallel.count =
+      requireUint(experts, "root.parallel.expertParallel", "count", false);
+    parallel.expertParallel.topK =
+      requireUint(experts, "root.parallel.expertParallel", "topK", false);
+    parallel.expertParallel.shardMultiple =
+      requireUint(experts, "root.parallel.expertParallel", "shardMultiple", false);
+    const auto& degrees = parallelJson.at("legalDegrees");
+    if (!degrees.is_array() || degrees.empty())
+      fail("field 'root.parallel.legalDegrees' is not a non-empty array");
+    for (const auto& degree : degrees) {
+      if (!degree.is_number_unsigned())
+        fail("field 'root.parallel.legalDegrees' has a non-unsigned degree");
+      parallel.legalDegrees.push_back(degree.get<std::uint64_t>());
+    }
+    facts.parallel = std::move(parallel);
+  }
+  else if (facts.schema == SCHEMA_V2) {
+    fail("facts v2 requires the parallel section");
+  }
   facts.adapterId = requireString(root, "root", "adapterId");
   facts.modelName = requireString(root, "root", "modelName");
   facts.revision = requireString(root, "root", "revision");
