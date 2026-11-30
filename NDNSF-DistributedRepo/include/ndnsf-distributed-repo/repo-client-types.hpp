@@ -310,14 +310,21 @@ struct PacketSource
   std::string expectedDigest;
 };
 
-/** Opaque producer-side object description: names, segmentation and the signer
- *  stay with the application; no master key is accepted here. */
+/** The Producer's own application payload for one immutable object.
+ *
+ * This is the ordinary publication input: the caller supplies the payload and the
+ * object prefix below its own Producer identity, and the client prepares and signs
+ * the Segment Manifest that carries it. The application keeps its master key and
+ * its encoding; the client owns only the transport preparation. */
 struct ProducerObjectSource
 {
+  /** Object prefix strictly below the publishing Producer identity. */
   std::string prefix;
   uint64_t payloadBytes = 0;
   uint64_t segmentBytes = 0;
   std::string payloadDigest;
+  /** Ordered payload chunks; false when exhausted. */
+  std::function<bool(std::vector<uint8_t>&)> nextPayload;
 };
 
 /** Requested original-Data publication. The wire verifier is caller-owned; the
@@ -362,6 +369,11 @@ struct RepoManifestBoundFetch
   std::string expectedSha256;
   uint64_t expectedWireBytes = 0;
   std::string producerIdentity;
+  /** Producer scope for the signed manifest path. When set, the reader checks the
+   *  root, every page and every segment against this scope, so the caller does not
+   *  supply a per-packet verifier; an empty scope is the historical exact-packet
+   *  path and still requires one. */
+  std::shared_ptr<const ndn_service_framework::SegmentManifestScope> segmentManifest;
   uint64_t maxPacketCount = 65536;
   uint64_t maxPacketWireBytes = 256ULL * 1024 * 1024;
   uint64_t maxManifestWireBytes = 4ULL * 1024 * 1024;

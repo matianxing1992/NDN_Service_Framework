@@ -3981,7 +3981,13 @@ RepoClient::fetchData(const RepoDataFetch& input,
                           "fetchData");
   if (input.operationLifetime && (input.ownerClaim || input.manifestBound))
     throw RepoClientError("UNSUPPORTED", "owner lease requires a named packet read", "fetchData");
-  if (!input.ownerClaim || !input.ownerClaim->segmentManifest)
+  // A caller that supplies the manifest scope asks the client to check the root,
+  // pages and segments itself. Only the historical exact-packet paths still need a
+  // caller-owned per-packet verifier.
+  const bool scopedManifest =
+    (input.ownerClaim && input.ownerClaim->segmentManifest) ||
+    (input.manifestBound && input.manifestBound->segmentManifest);
+  if (!scopedManifest)
     requireWireVerifier(input.verifyWire, "fetchData");
   requireLiveDeadline(options.deadline, "fetchData");
   if (input.ownerClaim) {
@@ -4036,11 +4042,23 @@ RepoClient::fetchData(const RepoDataFetch& input,
     const auto verifier = input.verifyWire;
     const auto verifyPacket = [verifier](const ndn::Data& packet) {
       const auto& wire = packet.wireEncode();
-      return (*verifier)(std::vector<uint8_t>(wire.begin(), wire.end()));
+      return verifier && (*verifier)(std::vector<uint8_t>(wire.begin(), wire.end()));
     };
+    // The scope the caller attached to the committed manifest decides the transport
+    // path: a scoped read is verified from the Producer root, an unscoped historical
+    // read keeps its per-packet verifier.
+    const auto scope = bound.segmentManifest
+      ? std::optional(*bound.segmentManifest) : std::nullopt;
+    if (scope) {
+      if (scope->producer != ndn::Name(bound.producerIdentity) ||
+          scope->rootName() != ndn::Name(reference.objectName)) {
+        throw std::invalid_argument(
+          "manifestBound received a scope that does not match the committed manifest");
+      }
+    }
     auto wires = RepoClientCompat::fetchOriginalDataPacketSet(
       *m_impl->user, reference, verifyPacket, remainingMs(options.deadline), limits,
-      options.requireCurrent);
+      options.requireCurrent, scope);
     RepoDataFetchResult result;
     // The caller's own manifest is a commitment, so report what was checked instead of
     // handing back bytes with no verdict: the ordered-wire digest and the declared size.

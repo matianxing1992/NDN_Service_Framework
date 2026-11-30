@@ -3614,6 +3614,52 @@ runOwnerClientOriginalPacketRoundTrip(const TempRoot& temporary,
       manifestObject, {}, 15000, limits, {}, manifestScope);
   });
   BOOST_CHECK(targetedRead.packetWires() == manifestWires);
+
+  // The ordinary read entry, not the Owner claim: the caller holds the committed
+  // manifest and asks for exactly its packets. With the Producer scope attached the
+  // client must check the root, pages and segments itself, so no per-packet verifier
+  // is supplied. Without a scope this historical shape still needs one.
+  const auto committedManifest = node->core().getManifest(manifestObject);
+  const auto manifestBoundFetch = [&](const SegmentManifestScope& scope, bool attachScope) {
+    repo::RepoDataFetch input;
+    input.manifestBound.emplace();
+    input.manifestBound->manifest =
+      std::make_shared<const repo::RepoObjectManifest>(committedManifest);
+    input.manifestBound->objectName = committedManifest.objectName;
+    input.manifestBound->dataPrefix = committedManifest.dataPrefix;
+    input.manifestBound->expectedSha256 = committedManifest.sha256;
+    input.manifestBound->expectedWireBytes = committedManifest.size;
+    input.manifestBound->producerIdentity = sourceIdentity.toUri();
+    if (attachScope)
+      input.manifestBound->segmentManifest =
+        std::make_shared<const SegmentManifestScope>(scope);
+    return runWithFacePump(environment, [&] {
+      repo::RepoOperationOptions options;
+      options.deadline = std::chrono::steady_clock::now() + 15s;
+      return manifestReader.fetchData(input, options);
+    });
+  };
+  const auto scopedBound = manifestBoundFetch(manifestScope, true);
+  BOOST_CHECK(scopedBound.packets == manifestWires);
+  BOOST_CHECK(scopedBound.digestVerified);
+  BOOST_CHECK_EQUAL(scopedBound.wireDigest,
+                    repo::canonicalSha256Digest("sha256:" + manifestInsert.reference.expectedSha256));
+  BOOST_CHECK(!scopedBound.ownerPacketSet);
+  // A scope that does not belong to the committed manifest is refused before any
+  // fetch, and never re-reads through the historical path.
+  auto foreignBoundScope = manifestScope;
+  foreignBoundScope.objectPrefix = ndn::Name(sourceIdentity).append("NDNSF").append("OTHER");
+  BOOST_CHECK_EXCEPTION(manifestBoundFetch(foreignBoundScope, true), std::invalid_argument,
+    [](const auto& error) {
+      return std::string_view(error.what()) ==
+             "manifestBound received a scope that does not match the committed manifest";
+    });
+  // The unscoped historical shape keeps its verifier requirement.
+  BOOST_CHECK_EXCEPTION(manifestBoundFetch(manifestScope, false), repo::RepoClientError,
+    [](const auto& error) {
+      return error.code() == "VERIFIER_REQUIRED" && error.phase() == "fetchData";
+    });
+
   const repo::RepoUserStorageDeleteRequest manifestCleanup{1, "client-manifest-cleanup",
     manifestObject, manifestGrantReply.ownerEpoch};
   // Advance the Owner's deletion fence after the original packets have passed
