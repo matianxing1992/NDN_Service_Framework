@@ -142,9 +142,72 @@ bf16RankSumKernel(const __nv_bfloat16* const* partials, __nv_bfloat16* output,
   output[index] = __float2bfloat16(sum);
 }
 
+// C12 indexer: sum rank partial scores, then pick top-k per token. Ties are
+// resolved by the lower candidate index so every rank's selection is identical.
+__global__ void
+indexReduceKernel(const float* const* partials, float* reduced,
+                  std::uint64_t elements, std::uint32_t ranks)
+{
+  const auto index = blockIdx.x * blockDim.x + threadIdx.x;
+  if (index >= elements)
+    return;
+  float sum = 0.0f;
+  for (std::uint32_t rank = 0; rank < ranks; ++rank)
+    sum += partials[rank][index];
+  reduced[index] = sum;
+}
+
+__global__ void
+indexTopKKernel(const float* reduced, std::int32_t* output, std::uint64_t tokens,
+                std::uint64_t candidates, std::uint32_t k)
+{
+  const auto token = blockIdx.x;
+  if (token >= tokens)
+    return;
+  for (std::uint32_t slot = 0; slot < k; ++slot) {
+    std::uint64_t best = candidates;
+    float bestValue = 0.0f;
+    for (std::uint64_t candidate = 0; candidate < candidates; ++candidate) {
+      bool already = false;
+      for (std::uint32_t previous = 0; previous < slot; ++previous)
+        if (static_cast<std::uint64_t>(output[token * k + previous]) == candidate) {
+          already = true;
+          break;
+        }
+      if (already)
+        continue;
+      const float value = reduced[token * candidates + candidate];
+      if (best == candidates || value > bestValue ||
+          (value == bestValue && candidate < best))
+        best = candidate, bestValue = value;
+    }
+    output[token * k + slot] = static_cast<std::int32_t>(best);
+  }
+}
+
 } // namespace
 
 extern "C" {
+// C12: reduce rank index scores and select top-k per token on the GPU.
+cudaError_t
+ndnsf_deepseek_index_reduce_topk_cuda(const float* const* partials, float* reduced,
+                                      std::int32_t* indices, std::uint64_t tokens,
+                                      std::uint64_t candidates, std::uint32_t k,
+                                      std::uint32_t ranks, cudaStream_t stream)
+{
+  if (partials == nullptr || reduced == nullptr || indices == nullptr ||
+      tokens == 0 || candidates == 0 || k == 0 || k > candidates ||
+      ranks == 0 || ranks > 8)
+    return cudaErrorInvalidValue;
+  const auto elements = tokens * candidates;
+  const auto threads = 256;
+  const auto blocks = static_cast<unsigned>((elements + threads - 1) / threads);
+  indexReduceKernel<<<blocks, threads, 0, stream>>>(
+    reinterpret_cast<const float* const*>(partials), reduced, elements, ranks);
+  indexTopKKernel<<<static_cast<unsigned>(tokens), 1, 0, stream>>>(
+    reduced, indices, tokens, candidates, k);
+  return cudaGetLastError();
+}
 
 cudaError_t
 ndnsf_deepseek_engram_gather_cuda(const std::int64_t* indices,

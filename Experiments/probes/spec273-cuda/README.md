@@ -86,3 +86,12 @@ partials of 6144 elements are summed on the GPU and compared with a host
 reference (no host floating-point sum in the kernel path).
 
 Observed: `BF16_RANK_SUM_PROBE ranks=4 elements=6144 mismatches=0`.
+
+## Indexer reduce + top-k (C12)
+
+`index_reduce_probe.cu` checks `ndnsf_deepseek_index_reduce_topk_cuda`: two rank
+float score partials are reduced per element and the per-token top-k (k=6) is
+selected with lower-index tie-breaking.
+
+Observed: `INDEX_REDUCE_TOPK_PROBE tokens=8 candidates=64 k=6 ranks=2
+value_mismatches=0 index_mismatches=0`.
