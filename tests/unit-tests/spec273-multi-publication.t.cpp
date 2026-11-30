@@ -1654,6 +1654,24 @@ BOOST_AUTO_TEST_CASE(PublicationChecksTheDeclaredObjectsBeforeWriting)
   BOOST_CHECK_EQUAL(published, 0u);
   BOOST_CHECK(!std::filesystem::exists(rejectedPath));
 
+  // A declared part budget that is not the exact planned material is rejected
+  // before any publication.
+  auto wrongBudget = manifest;
+  wrongBudget.parts.at(0).materialBytes = 999;
+  const auto budgetJournal = scratch.path() / "wrong-budget-journal.json";
+  std::size_t budgetPublished = 0;
+  BOOST_CHECK_THROW(nativePublishStoredModelMultiPart(
+                      keys, ndn::Name("/ndnsf/spec273/publisher"),
+                      ndn::Name("/ndnsf/spec273/repo"), metaPrefix, wrongBudget,
+                      budgetJournal,
+                      [&] (const NativeStoredModelPart& part) {
+                        ++budgetPublished;
+                        return publishPlannedPart(part, false);
+                      }, repository.io(), nullptr, nullptr, &objects),
+                    StoredModelManifestError);
+  BOOST_CHECK_EQUAL(budgetPublished, 0u);
+  BOOST_CHECK(!std::filesystem::exists(budgetJournal));
+
   // Same object count but different identities must be rejected before journal/meta.
   const auto wrongJournal = scratch.path() / "wrong-ids-journal.json";
   std::size_t wrongPublished = 0;

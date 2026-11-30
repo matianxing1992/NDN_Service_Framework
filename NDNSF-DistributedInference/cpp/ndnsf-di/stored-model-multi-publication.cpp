@@ -329,6 +329,12 @@ nativePublishStoredModelMultiPart(ndn::KeyChain& keyChain, const ndn::Name& prod
       std::uint64_t bytes = 0;
       for (const auto& object : *expectedObjects)
         if (expectedIdsByPart.back().count(object.objectId)) bytes += object.bytes;
+      // The sealed part budget is the exact material of the plan, not an
+      // arbitrary upper bound: a mismatch would publish a differently sized part.
+      if (manifest.parts.at(index).materialBytes != bytes)
+        fail("DI_STORED_MULTI_PUBLICATION_OBJECTS",
+             "part " + manifest.parts.at(index).partId +
+             " materialBytes differs from the planned object bytes");
       expectedBytesByPart.push_back(bytes);
     }
   }
