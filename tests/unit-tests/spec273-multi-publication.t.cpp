@@ -12,6 +12,7 @@
 
 #include <ndn-cxx/data.hpp>
 #include <ndn-cxx/security/key-chain.hpp>
+#include <ndn-cxx/security/signing-helpers.hpp>
 
 #include <cstdlib>
 #include <filesystem>
@@ -164,8 +165,9 @@ private:
   std::filesystem::path m_path;
 };
 
+template <typename Repository>
 NativeStoredModelPublication
-publishWeightPart(ndn::KeyChain& keys, MemoryRepository& repository, const std::string& partId)
+publishWeightPart(ndn::KeyChain& keys, Repository& repository, const std::string& partId)
 {
   const auto io = repository.io();
   std::uint64_t emitted = 0;
@@ -183,6 +185,95 @@ publishWeightPart(ndn::KeyChain& keys, MemoryRepository& repository, const std::
       return input;
     }, io);
 }
+
+
+/** Disk-backed stand-in for Repo's original-packet store. Each committed packet
+ *  becomes one file keyed by the canonical Data Name, so a fresh instance can
+ *  only serve what was actually persisted (the property a Repo restart
+ *  exposes). */
+class DiskRepository
+{
+public:
+  explicit DiskRepository(std::filesystem::path root)
+    : m_root(std::move(root))
+  {
+    std::error_code error;
+    std::filesystem::create_directories(m_root, error);
+    BOOST_REQUIRE(!error);
+  }
+
+  NativeStoredModelPacketIo
+  io()
+  {
+    NativeStoredModelPacketIo port;
+    port.requireCurrent = [] {};
+    port.commit = [this] (NativeStoredModelPacketIo::PacketWires wires,
+                          const std::string&) {
+      for (auto& wire : wires) {
+        const ndn::Data packet{ndn::Block(ndn::span<const std::uint8_t>(
+          wire.data(), wire.size()))};
+        const auto path = pathFor(packet.getName());
+        if (std::filesystem::is_regular_file(path)) {
+          std::ifstream existing(path, std::ios::binary);
+          const std::string current((std::istreambuf_iterator<char>(existing)),
+                                     std::istreambuf_iterator<char>());
+          BOOST_REQUIRE(current.size() == wire.size());
+          BOOST_REQUIRE(std::equal(current.begin(), current.end(), wire.begin()));
+        }
+        else {
+          std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+          stream.write(reinterpret_cast<const char*>(wire.data()),
+                       static_cast<std::streamsize>(wire.size()));
+        }
+      }
+    };
+    port.fetch = [this] (const std::vector<ndn::Name>& names) {
+      NativeStoredModelPacketIo::PacketWires result;
+      for (const auto& name : names) {
+        const auto path = pathFor(name);
+        if (!std::filesystem::is_regular_file(path))
+          throw std::runtime_error("disk repository packet is missing: " + name.toUri());
+        std::ifstream stream(path, std::ios::binary);
+        result.emplace_back(std::istreambuf_iterator<char>(stream),
+                            std::istreambuf_iterator<char>());
+      }
+      return result;
+    };
+    return port;
+  }
+
+  void removeWire(const ndn::Name& name)
+  {
+    std::error_code error;
+    std::filesystem::remove(pathFor(name), error);
+    BOOST_REQUIRE(!error);
+  }
+
+private:
+  std::filesystem::path
+  pathFor(const ndn::Name& name) const
+  {
+    const auto uri = name.toUri(ndn::name::UriFormat::CANONICAL);
+    std::string encoded;
+    encoded.reserve(uri.size() * 2);
+    for (unsigned char c : uri) {
+      const bool safe = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+                        (c >= 'A' && c <= 'Z') || c == '_' || c == '-';
+      if (safe)
+        encoded.push_back(static_cast<char>(c));
+      else {
+        static const char hex[] = "0123456789abcdef";
+        encoded.push_back('%');
+        encoded.push_back(hex[c >> 4]);
+        encoded.push_back(hex[c & 0xF]);
+      }
+    }
+    return m_root / encoded;
+  }
+
+  std::filesystem::path m_root;
+};
+
 
 } // namespace
 
@@ -618,6 +709,78 @@ BOOST_AUTO_TEST_CASE(MultiPartPublicationRejectsAPartWithAWrongShape)
   const auto journal = NativeStoredModelMultiPublicationJournal::open(journalPath, manifest);
   BOOST_CHECK(!journal.hasPart("1"));
   BOOST_CHECK(!journal.metaCommitted());
+}
+
+
+BOOST_AUTO_TEST_CASE(MultiPartPublicationSurvivesAFreshRepoInstance)
+{
+  ScratchRoot scratch;
+  const auto journalPath = scratch.path() / "journal.json";
+  const auto storeRoot = scratch.path() / "repo";
+  const auto manifest = makeManifest();
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  DiskRepository first(storeRoot);
+  const auto metaPrefix = ndn::Name("/ndnsf/spec273/publisher/model/meta");
+  const auto publisher = [&] (const NativeStoredModelPart& part) {
+    return publishWeightPart(keys, first, part.partId);
+  };
+  const auto result = nativePublishStoredModelMultiPart(
+    keys, ndn::Name("/ndnsf/spec273/publisher"), ndn::Name("/ndnsf/spec273/repo"),
+    metaPrefix, manifest, journalPath, publisher, first.io());
+  BOOST_CHECK_EQUAL(result.metaPublication.objectCount, 2u);
+
+  // A fresh instance has no in-process packet map; it serves only persisted files.
+  DiskRepository second(storeRoot);
+  const auto reopened = nativeLoadStoredModelManifest(result.handle, second.io());
+  BOOST_CHECK_EQUAL(nativeEncodeStoredModelManifest(reopened),
+                    nativeEncodeStoredModelManifest(manifest));
+  BOOST_CHECK_EQUAL(nativeStoredModelManifestDigest(reopened), result.manifestDigest);
+  // The journal also survives and keeps meta-last ordering.
+  const auto journal = NativeStoredModelMultiPublicationJournal::open(journalPath, manifest);
+  BOOST_CHECK(journal.metaCommitted());
+  BOOST_CHECK_EQUAL(journal.parts().size(), 2u);
+
+  // The published part references are themselves durable and unchanged.
+  const auto partCatalog = nativeLoadStoredModelCatalog(journal.parts().at(0).publication,
+                                                        second.io());
+  BOOST_CHECK(!partCatalog.objects().empty());
+}
+
+BOOST_AUTO_TEST_CASE(MissingPartWireFailsTheFreshReopen)
+{
+  ScratchRoot scratch;
+  const auto journalPath = scratch.path() / "journal.json";
+  const auto storeRoot = scratch.path() / "repo";
+  const auto manifest = makeManifest();
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  DiskRepository first(storeRoot);
+  const auto metaPrefix = ndn::Name("/ndnsf/spec273/publisher/model/meta");
+  const std::vector<NativeStoredModelPublication> publications = {
+    publishWeightPart(keys, first, "1"), publishWeightPart(keys, first, "2")};
+  auto journal = NativeStoredModelMultiPublicationJournal::open(journalPath, manifest);
+  journal.record("1", publications.at(0));
+  journal.record("2", publications.at(1));
+  const auto meta = nativePublishStoredModelManifest(
+    keys, ndn::Name("/ndnsf/spec273/publisher"), ndn::Name("/ndnsf/spec273/repo"),
+    metaPrefix, manifest, first.io());
+  journal.commitMeta(meta.publication.handle);
+
+  // Remove every object wire of part 2 from the durable store.
+  const auto catalog = nativeLoadStoredModelCatalog(publications.at(1).handle, first.io());
+  for (const auto& item : catalog.objects()) {
+    // Best-effort: remove the first segment packet of each object.
+    auto name = item.second.object.name;
+    name.appendSegment(0);
+    first.removeWire(name);
+  }
+  DiskRepository second(storeRoot);
+  const auto objectId = catalog.objects().begin()->first;
+  BOOST_CHECK_THROW(
+    nativeReadStoredModelObject(publications.at(1).handle, catalog, objectId, second.io()),
+    std::exception);
+  // The meta part is independent and remains readable.
+  const auto reopened = nativeLoadStoredModelManifest(meta.publication.handle, second.io());
+  BOOST_CHECK_EQUAL(reopened.parts.size(), 2u);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
