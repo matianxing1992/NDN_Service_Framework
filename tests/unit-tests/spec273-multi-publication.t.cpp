@@ -1128,4 +1128,32 @@ BOOST_AUTO_TEST_CASE(SelectedObjectsResolveToTheirDeclaredParts)
                     std::invalid_argument);
 }
 
+
+BOOST_AUTO_TEST_CASE(JournalBindsTheWholeManifestLayout)
+{
+  ScratchRoot scratch;
+  const auto journalPath = scratch.path() / "journal.json";
+  const auto manifest = makeManifest();
+  MemoryRepository repository;
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  auto journal = NativeStoredModelMultiPublicationJournal::open(journalPath, manifest);
+  journal.record("1", publishWeightPart(keys, repository, "1"));
+  journal.record("2", publishWeightPart(keys, repository, "2"));
+
+  // The same model with a changed part layout must not resume the old receipts.
+  auto changed = makeManifest();
+  changed.parts.at(0).materialBytes = 2000;
+  changed.parts.at(0).rootWireDigest = digest('c');
+  BOOST_CHECK_EXCEPTION(
+    NativeStoredModelMultiPublicationJournal::open(journalPath, changed),
+    StoredModelManifestError,
+    [](const std::exception& error) {
+      return std::string(error.what()).find("another manifest layout") != std::string::npos;
+    });
+  // The original layout still reopens with both recorded parts.
+  const auto reopened = NativeStoredModelMultiPublicationJournal::open(journalPath, manifest);
+  BOOST_CHECK_EQUAL(reopened.parts().size(), 2u);
+  BOOST_CHECK(reopened.readyForMeta());
+}
+
 BOOST_AUTO_TEST_SUITE_END()

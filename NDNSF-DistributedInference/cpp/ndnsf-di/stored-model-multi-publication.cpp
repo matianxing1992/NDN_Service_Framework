@@ -28,7 +28,7 @@ fail(const std::string& code, const std::string& detail)
 namespace {
 
 constexpr std::size_t MAX_JOURNAL_BYTES = 1U << 20;
-constexpr char JOURNAL_SCHEMA[] = "ndnsf-di-multi-publication-journal-v1";
+constexpr char JOURNAL_SCHEMA[] = "ndnsf-di-multi-publication-journal-v2";
 
 NativeJson
 referenceJson(const NativeStoredModelReference& reference)
@@ -102,13 +102,20 @@ NativeStoredModelMultiPublicationJournal::open(const std::filesystem::path& path
   catch (const std::exception& error) {
     fail("DI_STORED_JOURNAL_JSON", error.what());
   }
-  if (!value.is_object() || value.size() < 2 || value.size() > 4 ||
+  if (!value.is_object() || value.size() < 3 || value.size() > 5 ||
       value.value("schema", std::string()) != JOURNAL_SCHEMA ||
       !value.contains("modelDigest") || !value.at("modelDigest").is_string() ||
+      !value.contains("manifestDigest") || !value.at("manifestDigest").is_string() ||
       !value.contains("parts") || !value.at("parts").is_array())
     fail("DI_STORED_JOURNAL_SCHEMA", "unsupported journal payload");
   if (value.at("modelDigest").get<std::string>() != manifest.modelDigest)
     fail("DI_STORED_JOURNAL_MODEL", "journal belongs to another model");
+  // The journal binds the complete manifest identity (parts, budgets, covers):
+  // a same-model layout change must not resume and reuse the previous part
+  // receipts.
+  if (value.at("manifestDigest").get<std::string>() !=
+      nativeStoredModelManifestDigest(manifest))
+    fail("DI_STORED_JOURNAL_MANIFEST", "journal belongs to another manifest layout");
   std::size_t expected = 1;
   for (const auto& item : value.at("parts")) {
     if (!item.is_object() || item.size() != 3 ||
@@ -148,6 +155,7 @@ NativeStoredModelMultiPublicationJournal::encode() const
   }
   NativeJson value{{"schema", JOURNAL_SCHEMA},
                    {"modelDigest", m_manifest.modelDigest},
+                   {"manifestDigest", nativeStoredModelManifestDigest(m_manifest)},
                    {"parts", std::move(parts)}};
   if (m_meta)
     value["meta"] = referenceJson(*m_meta);
