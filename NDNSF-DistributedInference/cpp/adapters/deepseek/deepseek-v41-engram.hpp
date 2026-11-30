@@ -62,6 +62,36 @@ struct DeepSeekV41EngramRemovalPlan
   std::map<std::uint64_t, std::uint64_t> removedBytesByLayer;
 };
 
+
+/** The custom ONNX node that replaces the in-graph Engram table (C13 §4). */
+struct DeepSeekV41EngramGatherNode
+{
+  std::uint64_t layer = 0;
+  std::string nodeName;
+  std::string domain = "ndnsf.deepseek";
+  std::string opType = "EngramGather";
+  std::uint64_t version = 1;
+  std::string moduleId;
+  std::string tableDigest;
+  /** `indices` is int64 [B,S,24]; `output` is bfloat16 [B,S,24,256]. */
+  std::vector<std::int64_t> indicesShape;
+  std::vector<std::int64_t> outputShape;
+  std::uint64_t encodedBytesPerToken = 0;
+  std::uint64_t outputBytesPerToken = 0;
+};
+
+/** Build the typed gather node of one host-gather Engram layer.
+ *
+ * The node carries the exact C13 ABI: `ndnsf.deepseek::EngramGather` v1, int64
+ * `[B,S,K]` indices with K=24, bfloat16 `[B,S,K,256]` output, and the frozen
+ * 6,336 encoded / 12,288 output bytes per token; the sealed host module id and
+ * table digest bind it to its table.
+ */
+DeepSeekV41EngramGatherNode
+nativeBuildEngramGatherNode(const DeepSeekV41EngramGatherSpec& spec,
+                            const NativeHostModuleDescriptor& hostModule,
+                            std::uint64_t batchSize, std::uint64_t sequenceLength);
+
 /** Plan the removal of the Engram table/scale initializers for host-gather.
  *
  * Every Engram layer must own exactly one `table` (rowCount*256 bytes) and one

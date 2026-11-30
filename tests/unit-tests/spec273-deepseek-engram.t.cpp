@@ -210,4 +210,51 @@ BOOST_AUTO_TEST_CASE(HostGatherRemovesTheEngramInitializers)
                     std::invalid_argument);
 }
 
+
+BOOST_AUTO_TEST_CASE(GatherNodeUsesTheC13Abi)
+{
+  const auto facts = DeepSeekV41Facts::fromJson(factsJson(true, "host-gather", false));
+  const auto module = hostModule();
+  const auto plan = nativeDeepSeekEngramPlan(facts, 4, {{1, module}});
+  BOOST_REQUIRE_EQUAL(plan.size(), 1u);
+  const auto node = nativeBuildEngramGatherNode(plan.front(), module, 1, 128);
+  BOOST_CHECK_EQUAL(node.layer, 1u);
+  BOOST_CHECK_EQUAL(node.domain, "ndnsf.deepseek");
+  BOOST_CHECK_EQUAL(node.opType, "EngramGather");
+  BOOST_CHECK_EQUAL(node.version, 1u);
+  BOOST_CHECK_EQUAL(node.moduleId, module.moduleId);
+  BOOST_CHECK_EQUAL(node.tableDigest, module.tableDigest);
+  BOOST_REQUIRE_EQUAL(node.indicesShape.size(), 3u);
+  BOOST_CHECK_EQUAL(node.indicesShape.at(0), 1);
+  BOOST_CHECK_EQUAL(node.indicesShape.at(1), 128);
+  BOOST_CHECK_EQUAL(node.indicesShape.at(2), 24);
+  BOOST_REQUIRE_EQUAL(node.outputShape.size(), 4u);
+  BOOST_CHECK_EQUAL(node.outputShape.at(2), 24);
+  BOOST_CHECK_EQUAL(node.outputShape.at(3), 256);
+  BOOST_CHECK_EQUAL(node.encodedBytesPerToken, 24 * (256 + 8));
+  BOOST_CHECK_EQUAL(node.outputBytesPerToken, 24 * 256 * 2);
+  BOOST_CHECK_EQUAL(node.nodeName, "engram_gather.layer1");
+
+  // The node is only defined for host-gather, and the module identity must match.
+  const auto rowShard = DeepSeekV41Facts::fromJson(factsJson(true, "tp-row-shard", true));
+  const auto rowPlan = nativeDeepSeekEngramPlan(rowShard, 4);
+  BOOST_CHECK_THROW(nativeBuildEngramGatherNode(rowPlan.front(), module, 1, 8),
+                    std::invalid_argument);
+  auto wrongModule = module;
+  wrongModule.moduleId = "deepseek.engram.other";
+  BOOST_CHECK_THROW(nativeBuildEngramGatherNode(plan.front(), wrongModule, 1, 8),
+                    std::invalid_argument);
+  auto smallTable = hostModule();
+  smallTable.rowCount = 16;
+  smallTable.bytes = smallTable.rowCount * smallTable.rowBytes;
+  BOOST_CHECK_THROW(nativeBuildEngramGatherNode(plan.front(), smallTable, 1, 8),
+                    std::invalid_argument);
+  auto wrongSpec = plan.front();
+  wrongSpec.rowsPerTokenMax = 23;
+  BOOST_CHECK_THROW(nativeBuildEngramGatherNode(wrongSpec, module, 1, 8),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(nativeBuildEngramGatherNode(plan.front(), module, 0, 8),
+                    std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

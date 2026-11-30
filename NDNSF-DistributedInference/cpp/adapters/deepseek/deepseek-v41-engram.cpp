@@ -29,6 +29,40 @@ axisByName(const DeepSeekV41ParallelFacts& parallel, const std::string& name)
 } // namespace
 
 
+
+DeepSeekV41EngramGatherNode
+nativeBuildEngramGatherNode(const DeepSeekV41EngramGatherSpec& spec,
+                            const NativeHostModuleDescriptor& hostModule,
+                            std::uint64_t batchSize, std::uint64_t sequenceLength)
+{
+  require(spec.placement == "host-gather",
+          "the gather node only exists for host-gather placements");
+  require(batchSize > 0 && sequenceLength > 0, "the gather batch/sequence is empty");
+  hostModule.validate();
+  require(hostModule.moduleId == spec.hostModuleId,
+          "the host module id differs from the planned Engram module");
+  require(hostModule.tableDigest == spec.hostModuleDigest,
+          "the host module digest differs from the planned Engram module");
+  require(hostModule.rowCount >= 24,
+          "the host module has fewer rows than the frozen K=24 gather");
+  DeepSeekV41EngramGatherNode node;
+  node.layer = spec.layer;
+  node.nodeName = "engram_gather.layer" + std::to_string(spec.layer);
+  node.moduleId = hostModule.moduleId;
+  node.tableDigest = hostModule.tableDigest;
+  const auto b = static_cast<std::int64_t>(batchSize);
+  const auto s = static_cast<std::int64_t>(sequenceLength);
+  node.indicesShape = {b, s, 24};
+  node.outputShape = {b, s, 24, 256};
+  node.encodedBytesPerToken = 24 * (256 + 8);
+  node.outputBytesPerToken = 24 * 256 * 2;
+  require(spec.rowsPerTokenMax == 24 &&
+          spec.encodedBytesPerToken == node.encodedBytesPerToken &&
+          spec.outputBytesPerToken == node.outputBytesPerToken,
+          "the planned Engram gather bytes differ from the C13 ABI");
+  return node;
+}
+
 DeepSeekV41EngramRemovalPlan
 nativePlanEngramInitializerRemoval(
   const std::vector<DeepSeekV41EngramGatherSpec>& gatherPlan,
