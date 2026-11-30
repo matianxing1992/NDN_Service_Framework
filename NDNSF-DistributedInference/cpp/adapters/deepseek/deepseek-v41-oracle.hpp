@@ -43,6 +43,20 @@ struct DeepSeekV41OracleComparison
   std::string reason;
 };
 
+/** Schema of one frozen multi-turn reference capture. */
+inline constexpr char DEEPSEEK_V41_ORACLE_CAPTURE_SCHEMA[] =
+  "ndnsf-di-deepseek-v41-oracle-capture-v1";
+
+/** Parse and validate a frozen reference capture (T42).
+ *
+ * The capture is an array of rounds with `tokens`, `logits` and `states`; every
+ * value must be finite, a round must carry at least one token and one logit, and
+ * state slices must be non-empty. Unknown fields, missing data and oversized
+ * vectors fail closed instead of producing an empty comparison.
+ */
+std::vector<DeepSeekV41OracleRound>
+nativeParseOracleCapture(const std::string& json);
+
 /** Compare the candidate rounds against the frozen reference rounds.
  *
  * Missing/extra rounds, token mismatch, logits outside the absolute tolerance,

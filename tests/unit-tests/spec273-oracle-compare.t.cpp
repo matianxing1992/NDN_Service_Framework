@@ -235,4 +235,36 @@ BOOST_AUTO_TEST_CASE(EmptyOrUncoveredReferencesCannotPass)
   BOOST_CHECK_THROW(frozen.validate(), std::invalid_argument);
 }
 
+
+BOOST_AUTO_TEST_CASE(CaptureParsingIsStrictAndComplete)
+{
+  const std::string capture = R"({"schema":"ndnsf-di-deepseek-v41-oracle-capture-v1",
+    "rounds":[{"tokens":[1,2],"logits":[0.25,0.5],
+               "states":{"compress_kv":[1.0,2.0],"index_k":[3.0]}},
+              {"tokens":[3],"logits":[0.75],"states":{"compress_kv":[4.0]}}]})";
+  const auto rounds = nativeParseOracleCapture(capture);
+  BOOST_REQUIRE_EQUAL(rounds.size(), 2u);
+  BOOST_CHECK_EQUAL(rounds.at(0).tokens.size(), 2u);
+  BOOST_CHECK_EQUAL(rounds.at(0).logits.at(1), 0.5f);
+  BOOST_CHECK_EQUAL(rounds.at(0).states.at("compress_kv").size(), 2u);
+  BOOST_CHECK_EQUAL(rounds.at(1).states.at("compress_kv").at(0), 4.0f);
+  // The parsed capture is directly comparable with itself.
+  const auto comparison = nativeCompareDeepSeekOracle(rounds, rounds, policy());
+  BOOST_CHECK(comparison.matched);
+
+  const auto invalid = [](const std::string& json) {
+    BOOST_CHECK_THROW(nativeParseOracleCapture(json), std::invalid_argument);
+  };
+  invalid(R"({"schema":"other","rounds":[]})");
+  invalid(R"({"schema":"ndnsf-di-deepseek-v41-oracle-capture-v1","rounds":[]})");
+  invalid(R"({"schema":"ndnsf-di-deepseek-v41-oracle-capture-v1",
+              "rounds":[{"tokens":[1],"logits":[0.5],"states":{"s":[]}}]})");
+  invalid(R"({"schema":"ndnsf-di-deepseek-v41-oracle-capture-v1",
+              "rounds":[{"tokens":[],"logits":[0.5],"states":{"s":[1.0]}}]})");
+  invalid(R"({"schema":"ndnsf-di-deepseek-v41-oracle-capture-v1",
+              "rounds":[{"tokens":[1],"logits":[],"states":{"s":[1.0]}}]})");
+  invalid(R"({"schema":"ndnsf-di-deepseek-v41-oracle-capture-v1",
+              "rounds":[{"tokens":[1],"logits":[0.5],"states":{"s":[1.0]},"extra":1}]})");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <vector>
 #include <stdexcept>
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 
 namespace ndnsf::di::deepseek {
 namespace {
@@ -18,6 +21,66 @@ fail(std::uint64_t round, const std::string& reason)
 }
 
 } // namespace
+
+std::vector<DeepSeekV41OracleRound>
+nativeParseOracleCapture(const std::string& json)
+{
+  const auto value = ndnsf::di::nativeParseJson(json, 16);
+  if (!value.is_object() || value.size() != 2)
+    throw std::invalid_argument("deepseek v41 oracle capture: unexpected shape");
+  const auto schema = value.find("schema");
+  if (schema == value.end() || !schema->is_string() ||
+      schema->get<std::string>() != DEEPSEEK_V41_ORACLE_CAPTURE_SCHEMA)
+    throw std::invalid_argument("deepseek v41 oracle capture: unsupported schema");
+  const auto rounds = value.find("rounds");
+  if (rounds == value.end() || !rounds->is_array() || rounds->empty())
+    throw std::invalid_argument("deepseek v41 oracle capture: no round");
+  std::vector<DeepSeekV41OracleRound> result;
+  constexpr std::uint64_t MAX_LOGITS = 1U << 20;
+  for (const auto& entry : *rounds) {
+    if (!entry.is_object() || entry.size() != 3 ||
+        entry.find("tokens") == entry.end() || entry.find("logits") == entry.end() ||
+        entry.find("states") == entry.end())
+      throw std::invalid_argument("deepseek v41 oracle capture: malformed round");
+    DeepSeekV41OracleRound round;
+    const auto& tokens = entry.at("tokens");
+    if (!tokens.is_array() || tokens.empty())
+      throw std::invalid_argument("deepseek v41 oracle capture: round has no token");
+    for (const auto& token : tokens) {
+      if (!token.is_number_integer() || token.get<std::int64_t>() < 0)
+        throw std::invalid_argument("deepseek v41 oracle capture: invalid token");
+      round.tokens.push_back(token.get<std::int64_t>());
+    }
+    const auto& logits = entry.at("logits");
+    if (!logits.is_array() || logits.empty() || logits.size() > MAX_LOGITS)
+      throw std::invalid_argument("deepseek v41 oracle capture: invalid logits");
+    for (const auto& logit : logits) {
+      if (!logit.is_number())
+        throw std::invalid_argument("deepseek v41 oracle capture: non-numeric logit");
+      const auto valueFloat = logit.get<float>();
+      if (!std::isfinite(valueFloat))
+        throw std::invalid_argument("deepseek v41 oracle capture: non-finite logit");
+      round.logits.push_back(valueFloat);
+    }
+    const auto& states = entry.at("states");
+    if (!states.is_object() || states.empty())
+      throw std::invalid_argument("deepseek v41 oracle capture: round has no state");
+    for (const auto& item : states.items()) {
+      if (!item.value().is_array() || item.value().empty())
+        throw std::invalid_argument("deepseek v41 oracle capture: empty state slice");
+      for (const auto& element : item.value()) {
+        if (!element.is_number())
+          throw std::invalid_argument("deepseek v41 oracle capture: non-numeric state");
+        const auto valueFloat = element.get<float>();
+        if (!std::isfinite(valueFloat))
+          throw std::invalid_argument("deepseek v41 oracle capture: non-finite state");
+        round.states[item.key()].push_back(valueFloat);
+      }
+    }
+    result.push_back(std::move(round));
+  }
+  return result;
+}
 
 DeepSeekV41OracleComparison
 nativeCompareDeepSeekOracle(const std::vector<DeepSeekV41OracleRound>& reference,
