@@ -237,18 +237,20 @@ BOOST_AUTO_TEST_CASE(RankStageProjectBindsOneArtifactPerRankAndSums)
     BOOST_CHECK_EQUAL(step.outputSlots.front().slotId, "hidden.partial");
   }
   const auto& sum = project.steps.back();
-  BOOST_CHECK_EQUAL(sum.stepId, base + "/sum/0");
+  BOOST_CHECK_EQUAL(sum.stepId, project.roles.back() + "/sum/0");
   BOOST_CHECK_EQUAL(sum.operation, "SUM");
   BOOST_REQUIRE_EQUAL(sum.inputSlots.size(), 4u);
   std::set<std::string> inputIds;
   for (std::uint64_t rank = 0; rank < 4; ++rank) {
-    BOOST_CHECK_EQUAL(sum.inputSlots.at(rank).source, "REMOTE_STEP");
+    // The last rank reduces its own local partial; the peers arrive remotely.
+    BOOST_CHECK_EQUAL(sum.inputSlots.at(rank).source,
+                      rank + 1 == 4 ? "LOCAL_STEP" : "REMOTE_STEP");
     BOOST_CHECK_EQUAL(sum.inputSlots.at(rank).producerStepId,
                       project.roles.at(rank) + "/call/0");
     BOOST_CHECK(inputIds.insert(sum.inputSlots.at(rank).slotId).second);
   }
   BOOST_CHECK_EQUAL(sum.outputSlots.front().slotId, "hidden.final");
-  BOOST_REQUIRE_EQUAL(project.dependencies.size(), 4u);
+  BOOST_REQUIRE_EQUAL(project.dependencies.size(), 3u);
   std::set<std::string> scopes;
   for (const auto& dependency : project.dependencies) {
     BOOST_CHECK_EQUAL(dependency.operationKind, "RANK_PARTIAL");
@@ -256,6 +258,26 @@ BOOST_AUTO_TEST_CASE(RankStageProjectBindsOneArtifactPerRankAndSums)
     BOOST_CHECK_EQUAL(dependency.tensors.at(0), "hidden.partial");
     BOOST_CHECK(scopes.insert(dependency.keyScope).second);
   }
+
+  // The project is also admitted by the sealed step-plan validator: the SUM is
+  // owned by a declared rank unit and every remote input has one bound edge.
+  NativeExecutionPlan sealed;
+  sealed.version = 2;
+  sealed.serviceName = "/svc";
+  sealed.modelName = "spec273-rank-stage";
+  sealed.modelFamily = "deepseek-v41";
+  sealed.modelFormat = "onnx";
+  sealed.roles = project.roles;
+  sealed.steps = project.steps;
+  sealed.dependencies = project.dependencies;
+  sealed.stepPlanVersion = NATIVE_STEP_PLAN_VERSION_V2;
+  sealed.tensorDegree = 4;
+  NativeStageLayout stage;
+  stage.stageId = "stage0";
+  stage.sourceRegionDigest = "sha256:" + std::string(64, 'd');
+  stage.unitRoleIds = project.roles;
+  sealed.stageLayout = {stage};
+  BOOST_CHECK_NO_THROW(sealed.validateSteps());
 
   // Missing rank artifact, duplicate artifact and mismatched slot names fail.
   auto incomplete = artifacts;

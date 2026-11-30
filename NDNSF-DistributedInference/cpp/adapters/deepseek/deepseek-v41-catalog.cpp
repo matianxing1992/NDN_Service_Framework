@@ -654,20 +654,26 @@ nativeBuildDeepSeekRankStagePlan(const DeepSeekV41Facts& facts, std::uint64_t de
   }
   // The receiving SUM step reduces the per-rank partials into the final tensor.
   NativeExecutionStepSpec sum;
-  sum.stepId = baseRole + "/sum/0";
-  sum.unitId = baseRole;
+  // The receiving SUM is executed by an already declared rank unit; the last
+  // rank consumes its own partial as a local step and the peers' partials over
+  // Named Data, so the plan never names an undeclared unit.
+  sum.stepId = project.roles.back() + "/sum/0";
+  sum.unitId = project.roles.back();
   sum.operation = "SUM";
   NativeStepSlotSpec reduced = outputSlot;
   sum.outputSlots.push_back(std::move(reduced));
   for (std::uint64_t rank = 0; rank < degree; ++rank) {
     NativeStepSlotSpec input = partialSlot;
-    input.source = "REMOTE_STEP";
+    const bool localContribution = rank + 1 == degree;
+    input.source = localContribution ? "LOCAL_STEP" : "REMOTE_STEP";
     // A SUM step needs one distinct input slot per contributing rank; the
     // producer slot is always the partial output name.
     input.slotId = partialSlot.slotId + "." + std::to_string(rank);
     input.producerStepId = project.roles.at(rank) + "/call/0";
     input.producerSlotId = partialSlot.slotId;
     sum.inputSlots.push_back(input);
+    if (localContribution)
+      continue;
     NativeDependencySpec dependency;
     dependency.keyScope = "deepseek-v41/rank-partial/" + baseRole + "/" +
                           partialSlot.slotId + "/" + std::to_string(rank);
@@ -675,7 +681,7 @@ nativeBuildDeepSeekRankStagePlan(const DeepSeekV41Facts& facts, std::uint64_t de
     dependency.objectNameTemplate =
       "/NDNSF/DI/DeepSeekV41/RankPartial/{sessionId}/{producerRole}/{sequence}";
     dependency.producers = {project.roles.at(rank)};
-    dependency.consumers = {baseRole};
+    dependency.consumers = {project.roles.back()};
     dependency.tensors = {partialSlot.slotId};
     dependency.operationKind = "RANK_PARTIAL";
     dependency.dependencyId = dependency.keyScope;
