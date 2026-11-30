@@ -106,4 +106,44 @@ BOOST_AUTO_TEST_CASE(ObjectsAreGroupedWithoutSplittingAnyObject)
                     std::invalid_argument);
 }
 
+BOOST_AUTO_TEST_CASE(ObjectPlanMustMatchTheSealedManifestParts)
+{
+  NativeStoredModelManifest manifest;
+  manifest.modelDigest = "sha256:" + std::string(64, '1');
+  manifest.canonicalGraphDigest = "sha256:" + std::string(64, '2');
+  manifest.initializerDigest = "sha256:" + std::string(64, '3');
+  manifest.modelKey = "/deepseek/spec273/full";
+  for (std::size_t index = 0; index < 2; ++index) {
+    NativeStoredModelPart part;
+    part.partId = std::to_string(index + 1);
+    part.root = ndn::Name("/ndnsf/spec273/model/part-" + std::to_string(index + 1));
+    part.manifest = part.root;
+    part.rootWireDigest = "sha256:" + std::string(64, 'a' + static_cast<char>(index));
+    part.catalogDigest = "sha256:" + std::string(64, 'b');
+    part.materialBytes = 1000;
+    part.objectCount = 2;
+    part.bundleBytes = 64 * 1024;
+    part.covers.push_back("/deepseek/spec273/pipeline/stage/" + std::to_string(index));
+    manifest.parts.push_back(part);
+  }
+  const std::vector<std::uint64_t> objects = {400, 600, 400, 600};
+  const auto plan = nativePlanStoredModelPartitionByObjects(objects, 1000, 2);
+  BOOST_REQUIRE_EQUAL(plan.partBytes.size(), 2u);
+  BOOST_CHECK_NO_THROW(nativeValidateStoredModelPartitionAgainstManifest(plan, manifest));
+
+  auto tooLarge = plan;
+  tooLarge.partBytes.at(0) = 1001;
+  BOOST_CHECK_THROW(nativeValidateStoredModelPartitionAgainstManifest(tooLarge, manifest),
+                    std::invalid_argument);
+  auto wrongCount = plan;
+  wrongCount.objectsPerPart.at(1) = 1;
+  BOOST_CHECK_THROW(nativeValidateStoredModelPartitionAgainstManifest(wrongCount, manifest),
+                    std::invalid_argument);
+  auto fewerParts = plan;
+  fewerParts.partBytes.pop_back();
+  fewerParts.objectsPerPart.pop_back();
+  BOOST_CHECK_THROW(nativeValidateStoredModelPartitionAgainstManifest(fewerParts, manifest),
+                    std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

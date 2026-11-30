@@ -1,6 +1,8 @@
 #ifndef NDNSF_DI_STORED_MODEL_PARTITION_HPP
 #define NDNSF_DI_STORED_MODEL_PARTITION_HPP
 
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-manifest.hpp"
+
 #include <cstdint>
 #include <vector>
 
@@ -44,6 +46,18 @@ struct NativeStoredModelObjectPartitionPlan
   std::vector<std::uint64_t> objectsPerPart;
   std::uint64_t totalObjects = 0;
 };
+
+/** Bind an object partition to the sealed manifest parts (C11).
+ *
+ * The publication plan must declare exactly the manifest's parts, in order, and
+ * each part's actual object count/bytes must fit the declared budget; a plan
+ * that would publish fewer/more parts, split objects differently or exceed a
+ * declared material budget fails before any publication starts.
+ */
+void
+nativeValidateStoredModelPartitionAgainstManifest(
+  const NativeStoredModelObjectPartitionPlan& plan,
+  const NativeStoredModelManifest& manifest);
 
 NativeStoredModelObjectPartitionPlan
 nativePlanStoredModelPartitionByObjects(const std::vector<std::uint64_t>& objectBytes,

@@ -37,6 +37,26 @@ nativePlanStoredModelPartition(std::uint64_t totalBytes, std::uint64_t maxPartBy
   return plan;
 }
 
+void
+nativeValidateStoredModelPartitionAgainstManifest(
+  const NativeStoredModelObjectPartitionPlan& plan,
+  const NativeStoredModelManifest& manifest)
+{
+  nativeValidateStoredModelManifest(manifest);
+  require(plan.partBytes.size() == manifest.parts.size(),
+          "the publication plan part count differs from the manifest");
+  require(plan.objectsPerPart.size() == manifest.parts.size(),
+          "the publication plan object counts are incomplete");
+  for (std::size_t index = 0; index < manifest.parts.size(); ++index) {
+    const auto& part = manifest.parts.at(index);
+    require(plan.partBytes.at(index) <= part.materialBytes,
+            "part '" + part.partId + "' exceeds its declared material budget");
+    if (part.objectCount != 0)
+      require(plan.objectsPerPart.at(index) == part.objectCount,
+              "part '" + part.partId + "' object count differs from the manifest");
+  }
+}
+
 NativeStoredModelObjectPartitionPlan
 nativePlanStoredModelPartitionByObjects(const std::vector<std::uint64_t>& objectBytes,
                                         std::uint64_t maxPartBytes,
