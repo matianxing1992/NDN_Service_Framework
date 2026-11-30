@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstring>
 #include <fstream>
+#include <set>
 #include <stdexcept>
 #include <string>
 
@@ -82,6 +83,23 @@ NativeHostModuleDescriptor::validate() const
             "module id has an unsupported character");
   }
   require(isDigest(tableDigest), "table digest is not a sha256 digest");
+  require(quant == "fp8-e4m3x1x32-ue8m0", "module quant identity is unsupported");
+  require(rowCount > 0, "module row count is zero");
+  require(rowBytes > 0, "module row bytes is zero");
+  require(isDigest(layoutDigest), "layout digest is not a sha256 digest");
+  require(!sourceRevision.empty(), "source revision is empty");
+  require(!objectIds.empty(), "module names no publication object");
+  {
+    std::set<std::string> objects;
+    for (const auto& id : objectIds) {
+      require(!id.empty() && objects.insert(id).second,
+              "module object id is empty or repeated");
+    }
+  }
+  require(isDigest(checksum), "module checksum is not a sha256 digest");
+  require(mode == "host-readonly-mmap", "module mode must be host-readonly-mmap");
+  require(bytes == rowCount * rowBytes,
+          "module byte size differs from rowCount*rowBytes");
   require(bytes > 0, "module byte size is zero");
   require(!path.empty(), "module path is empty");
   require(sharingScope == "provider-process" || sharingScope == "node-shared-readonly",
@@ -100,6 +118,14 @@ nativeHostModuleDescriptorJson(const NativeHostModuleDescriptor& descriptor)
     {"schema", std::string(DESCRIPTOR_SCHEMA)},
     {"moduleId", descriptor.moduleId},
     {"tableDigest", descriptor.tableDigest},
+    {"quant", descriptor.quant},
+    {"rowCount", descriptor.rowCount},
+    {"rowBytes", descriptor.rowBytes},
+    {"layoutDigest", descriptor.layoutDigest},
+    {"sourceRevision", descriptor.sourceRevision},
+    {"objectIds", descriptor.objectIds},
+    {"checksum", descriptor.checksum},
+    {"mode", descriptor.mode},
     {"bytes", descriptor.bytes},
     {"path", descriptor.path.string()},
     {"sharingScope", descriptor.sharingScope},
@@ -114,7 +140,7 @@ NativeHostModuleDescriptor
 nativeHostModuleDescriptorFromJson(const std::string& json)
 {
   const auto value = nativeParseJson(json, 8);
-  require(value.is_object() && value.size() == 10, "descriptor has an unexpected shape");
+  require(value.is_object() && value.size() == 18, "descriptor has an unexpected shape");
   const auto stringField = [&value](const char* key) {
     const auto found = value.find(key);
     require(found != value.end() && found->is_string(),
@@ -131,6 +157,19 @@ nativeHostModuleDescriptorFromJson(const std::string& json)
   NativeHostModuleDescriptor descriptor;
   descriptor.moduleId = stringField("moduleId");
   descriptor.tableDigest = stringField("tableDigest");
+  descriptor.quant = stringField("quant");
+  descriptor.rowCount = unsignedField("rowCount");
+  descriptor.rowBytes = unsignedField("rowBytes");
+  descriptor.layoutDigest = stringField("layoutDigest");
+  descriptor.sourceRevision = stringField("sourceRevision");
+  descriptor.checksum = stringField("checksum");
+  descriptor.mode = stringField("mode");
+  const auto& objectIds = value.at("objectIds");
+  require(objectIds.is_array() && !objectIds.empty(), "objectIds is not a non-empty array");
+  for (const auto& id : objectIds) {
+    require(id.is_string(), "objectIds has a non-string entry");
+    descriptor.objectIds.push_back(id.get<std::string>());
+  }
   descriptor.bytes = unsignedField("bytes");
   descriptor.path = std::filesystem::path(stringField("path"));
   descriptor.sharingScope = stringField("sharingScope");

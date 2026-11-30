@@ -71,6 +71,13 @@ descriptor(const std::filesystem::path& path, const std::vector<std::uint8_t>& b
   NativeHostModuleDescriptor value;
   value.moduleId = "deepseek.engram.l1";
   value.tableDigest = digestOf(bytes);
+  BOOST_REQUIRE_EQUAL(bytes.size() % 256, 0u);
+  value.rowCount = bytes.size() / 256;
+  value.rowBytes = 256;
+  value.layoutDigest = "sha256:" + std::string(64, 'c');
+  value.sourceRevision = "rev-1";
+  value.objectIds = {"object-1", "object-2"};
+  value.checksum = digestOf(bytes);
   value.bytes = bytes.size();
   value.path = path;
   value.rowsPerTokenMax = 24;
@@ -198,6 +205,42 @@ BOOST_AUTO_TEST_CASE(BadFilesAndDigestsFailBeforeMapping)
   BOOST_CHECK_EQUAL(lease.size(), bytes.size());
   lease.release();
   BOOST_CHECK_EQUAL(registry.mappingCount(), before);
+}
+
+
+BOOST_AUTO_TEST_CASE(DescriptorIdentityIsStrict)
+{
+  ScratchRoot scratch;
+  const auto path = scratch.path() / "table.bin";
+  const std::vector<std::uint8_t> bytes(512, 0x33);
+  {
+    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+    stream.write(reinterpret_cast<const char*>(bytes.data()),
+                 static_cast<std::streamsize>(bytes.size()));
+  }
+  const auto value = descriptor(path, bytes);
+
+  auto badQuant = value;
+  badQuant.quant = "fp4-e2m1x1x32-ue8m0";
+  BOOST_CHECK_THROW(badQuant.validate(), std::invalid_argument);
+  auto badLayout = value;
+  badLayout.layoutDigest = "sha256:short";
+  BOOST_CHECK_THROW(badLayout.validate(), std::invalid_argument);
+  auto badChecksum = value;
+  badChecksum.checksum = "not-a-digest";
+  BOOST_CHECK_THROW(badChecksum.validate(), std::invalid_argument);
+  auto badMode = value;
+  badMode.mode = "device-copy";
+  BOOST_CHECK_THROW(badMode.validate(), std::invalid_argument);
+  auto duplicateObjects = value;
+  duplicateObjects.objectIds = {"object-1", "object-1"};
+  BOOST_CHECK_THROW(duplicateObjects.validate(), std::invalid_argument);
+  auto wrongBytes = value;
+  wrongBytes.bytes = value.bytes + 1;
+  BOOST_CHECK_THROW(wrongBytes.validate(), std::invalid_argument);
+  auto wrongRows = value;
+  wrongRows.rowCount = value.rowCount + 1;
+  BOOST_CHECK_THROW(wrongRows.validate(), std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

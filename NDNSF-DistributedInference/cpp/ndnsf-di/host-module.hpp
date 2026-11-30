@@ -21,6 +21,18 @@ struct NativeHostModuleDescriptor
   std::string moduleId;
   /** sha256 of the full module bytes (streamed at acquire). */
   std::string tableDigest;
+  /** Decoded table identity fields of the C13 host-module object. */
+  std::string quant = "fp8-e4m3x1x32-ue8m0";
+  std::uint64_t rowCount = 0;
+  std::uint64_t rowBytes = 0;
+  std::string layoutDigest;
+  std::string sourceRevision;
+  /** Publication object ids that carry this table's packed bytes/scales. */
+  std::vector<std::string> objectIds;
+  /** File/tables checksum recorded by the installer. */
+  std::string checksum;
+  /** Only the read-only host mmap mode is admitted. */
+  std::string mode = "host-readonly-mmap";
   std::uint64_t bytes = 0;
   std::filesystem::path path;
   /** `provider-process` or `node-shared-readonly`. */
