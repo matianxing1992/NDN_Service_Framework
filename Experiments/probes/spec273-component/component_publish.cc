@@ -154,15 +154,17 @@ int
 main(int argc, char** argv)
 {
   try {
-    if (argc != 5) {
+    if (argc < 5) {
       std::cerr << "usage: " << argv[0]
-                << " graph.onnx data.bin workdir degree\n";
+                << " graph.onnx data.bin workdir degree [limitBytes] [interrupt]\n";
       return 2;
     }
     const std::string graphPath = argv[1];
     const std::string dataPath = argv[2];
     const std::filesystem::path workdir = argv[3];
     const auto degree = std::stoull(argv[4]);
+    const auto limitBytes = argc > 5 ? std::stoull(argv[5]) : 0;
+    const bool interrupt = argc > 6 && std::stoull(argv[6]) != 0;
 
     const auto graphWire = readFile(graphPath);
     onnx::ModelProto model;
@@ -183,11 +185,30 @@ main(int argc, char** argv)
       constexpr std::uint64_t CHUNK = 512ULL << 20;
       for (std::uint64_t chunk = 0, index = 0; chunk < length; chunk += CHUNK, ++index) {
         const auto size = std::min(CHUNK, length - chunk);
-        sources.push_back(ObjectSource{
-          initializer.name() + ".p" + std::to_string(index), offset + chunk, size});
+        auto id = initializer.name() + ".p" + std::to_string(index);
+        // Stored object ids are bounded to 128 characters of [A-Za-z0-9._-].
+        if (id.size() > 120 ||
+            id.find_first_not_of("abcdefghijklmnopqrstuvwxyz"
+                                 "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") !=
+              std::string::npos)
+          id = "obj-" + std::to_string(sources.size());
+        sources.push_back(ObjectSource{std::move(id), offset + chunk, size});
       }
     }
     if (sources.empty()) throw std::runtime_error("component has no external objects");
+    if (limitBytes != 0) {
+      std::sort(sources.begin(), sources.end(),
+                [] (const auto& left, const auto& right) { return left.id < right.id; });
+      std::vector<ObjectSource> limited;
+      std::uint64_t used = 0;
+      for (const auto& source : sources) {
+        if (used + source.length > limitBytes) break;
+        limited.push_back(source);
+        used += source.length;
+      }
+      if (limited.size() < 2) throw std::runtime_error("limit leaves too few objects");
+      sources = std::move(limited);
+    }
     const auto data = readFile(dataPath);
 
     // Split the initializer list into `degree` byte-balanced parts.
@@ -217,6 +238,8 @@ main(int argc, char** argv)
       bytesByPart[best] += source.length;
     }
     for (std::uint64_t rank = 0; rank < degree; ++rank) {
+      if (sourcesByPart[rank].size() < 2)
+        throw std::runtime_error("every part needs at least two payload chunks");
       NativeStoredModelPart part;
       part.partId = std::to_string(rank + 1);
       part.root = ndn::Name(manifest.producer).append("part").append(part.partId);
@@ -236,22 +259,16 @@ main(int argc, char** argv)
     DiskRepository repository(objects);
     ndn::KeyChain keys("pib-memory:", "tpm-memory:");
     const auto metaPrefix = ndn::Name("/ndnsf/spec273/component/meta");
-    const auto publishStart = std::chrono::steady_clock::now();
-    const auto published = nativePublishStoredModelMultiPart(
-      keys, manifest.producer, ndn::Name("/ndnsf/spec273/repo"), metaPrefix, manifest,
-      journal,
-      [&] (const NativeStoredModelPart& part) {
+    std::vector<NativeStoredModelPublication> partReceipts(degree);
+    const auto publisher = [&] (const NativeStoredModelPart& part, bool failOnSecond) {
         const auto index = static_cast<std::size_t>(std::stoull(part.partId)) - 1;
+        if (failOnSecond && index == 1)
+          throw std::runtime_error("simulated interruption after part 1");
         std::size_t next = 0;
-        // Reuse two already-published payload chunks as the catalog/manifest ids
-        // so no synthetic objects are added to the material accounting.
-        const auto& partSources = sourcesByPart[index];
-        if (partSources.size() < 2)
-          throw std::runtime_error("a part needs at least two objects");
-        return nativePublishStoredModel(
+        const auto publication = nativePublishStoredModel(
           keys, manifest.producer, ndn::Name("/ndnsf/spec273/repo"),
           ndn::Name(manifest.producer).append("part").append(part.partId),
-          manifest.modelDigest, partSources[0].id, partSources[1].id,
+          manifest.modelDigest, sourcesByPart[index][0].id, sourcesByPart[index][1].id,
           [&] () -> std::optional<NativeStoredModelInput> {
             if (next == sourcesByPart[index].size()) return std::nullopt;
             const auto& source = sourcesByPart[index][next++];
@@ -261,7 +278,40 @@ main(int argc, char** argv)
                                    data.begin() + source.offset + source.length);
             return input;
           }, repository.io());
-      }, repository.io());
+        partReceipts[index] = publication;
+        return publication;
+    };
+    const auto publishStart = std::chrono::steady_clock::now();
+    NativeStoredModelMultiPublicationResult published;
+    if (interrupt) {
+      BOOST_TRY_PLACEHOLDER:;
+      try {
+        (void)nativePublishStoredModelMultiPart(
+          keys, manifest.producer, ndn::Name("/ndnsf/spec273/repo"), metaPrefix, manifest,
+          journal, [&] (const NativeStoredModelPart& part) {
+            return publisher(part, true);
+          }, repository.io());
+        throw std::runtime_error("the interrupted attempt unexpectedly succeeded");
+      }
+      catch (const std::runtime_error& error) {
+        if (std::string(error.what()).find("simulated interruption") == std::string::npos)
+          throw;
+      }
+      std::map<std::string, NativeStoredModelHandle> resumed;
+      resumed.emplace("1", partReceipts[0].handle);
+      published = nativePublishStoredModelMultiPart(
+        keys, manifest.producer, ndn::Name("/ndnsf/spec273/repo"), metaPrefix, manifest,
+        journal, [&] (const NativeStoredModelPart& part) {
+          return publisher(part, false);
+        }, repository.io(), &resumed);
+    }
+    else {
+      published = nativePublishStoredModelMultiPart(
+        keys, manifest.producer, ndn::Name("/ndnsf/spec273/repo"), metaPrefix, manifest,
+        journal, [&] (const NativeStoredModelPart& part) {
+          return publisher(part, false);
+        }, repository.io());
+    }
     const auto publishSeconds = secondsSince(publishStart);
 
     // Fresh store instance: only persisted wires are visible.
@@ -288,10 +338,33 @@ main(int argc, char** argv)
       }
     }
     const auto readSeconds = secondsSince(readStart);
+    // Warm read: the same fresh instance serves the already-touched store.
+    const auto warmStart = std::chrono::steady_clock::now();
+    std::uint64_t warmBytes = 0;
+    std::uint64_t warmMismatches = 0;
+    for (std::size_t index = 0; index < sourcesByPart.size(); ++index) {
+      NativeStoredModelHandle partHandle;
+      static_cast<NativeStoredModelReference&>(partHandle) =
+        published.handle.parts.at(index).publication;
+      partHandle.masterKey = published.handle.parts.at(index).masterKey;
+      const auto catalog = nativeLoadStoredModelCatalog(partHandle, reopened.io());
+      for (const auto& source : sourcesByPart[index]) {
+        const auto plaintext = nativeReadStoredModelObject(partHandle, catalog, source.id,
+                                                           reopened.io());
+        const auto expected = data.begin() + source.offset;
+        if (plaintext.size() != source.length ||
+            !std::equal(plaintext.begin(), plaintext.end(), expected))
+          ++warmMismatches;
+        warmBytes += source.length;
+      }
+    }
+    const auto warmSeconds = secondsSince(warmStart);
     const auto publishMbps = publishSeconds > 0
       ? static_cast<double>(totalBytes) / 1e6 / publishSeconds : 0.0;
     const auto readMbps = readSeconds > 0
       ? static_cast<double>(readBytes) / 1e6 / readSeconds : 0.0;
+    const auto warmMbps = warmSeconds > 0
+      ? static_cast<double>(warmBytes) / 1e6 / warmSeconds : 0.0;
     std::cout << "{\"schema\":\"ndnsf-spec273-component-publish/1\",\"degree\":"
               << degree << ",\"objects\":" << sources.size()
               << ",\"materialBytes\":" << totalBytes
@@ -306,7 +379,10 @@ main(int argc, char** argv)
               << ",\"readSeconds\":" << readSeconds
               << ",\"publishMbPerSecond\":" << publishMbps
               << ",\"readMbPerSecond\":" << readMbps
-              << ",\"readMismatches\":" << mismatches << "}\n";
+              << ",\"warmReadMbPerSecond\":" << warmMbps
+              << ",\"interrupted\":" << (interrupt ? "true" : "false")
+              << ",\"readMismatches\":" << mismatches
+              << ",\"warmReadMismatches\":" << warmMismatches << "}\n";
     return mismatches == 0 ? 0 : 1;
   }
   catch (const std::exception& error) {

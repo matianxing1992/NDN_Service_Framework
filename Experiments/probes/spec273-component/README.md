@@ -38,6 +38,10 @@ component-publish deepseek_v41_1017_cut1_component.onnx model.onnx.data \
 ```
 
 Observed: 37 objects, 11,862,540,288 B; parts [5,730,467,840 / 6,132,072,448];
-publish 214.0 s (55.4 MB/s) and read 119.2 s (99.5 MB/s) on the local disk store,
-0 read mismatches. These are local pipeline rates, not Repo/network throughput.
-The temporary store (~16 GB) is deleted after the run.
+publish 214.0 s (55.4 MB/s) and cold/warm reads ~100 MB/s on the local disk
+store, 0 mismatches. Optional positional arguments select a byte limit and an
+interrupted-then-resumed run (`... <workdir> 2 <limitBytes> 1`); the 11.86 GB
+interrupted run completed with `interrupted=true`, 0 read mismatches, publish
+218.6 s (54.3 MB/s), cold read 100.5 MB/s, warm read 101.7 MB/s. These are local
+pipeline rates, not Repo/network throughput. The temporary store (~16 GB) is
+deleted after the run.
