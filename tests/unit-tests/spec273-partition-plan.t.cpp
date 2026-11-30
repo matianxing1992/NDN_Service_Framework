@@ -66,4 +66,44 @@ BOOST_AUTO_TEST_CASE(ImpossibleOrInvalidPlansAreRejected)
   BOOST_CHECK_THROW(nativePlanStoredModelPartition(1, 1, 0), std::invalid_argument);
 }
 
+BOOST_AUTO_TEST_CASE(ObjectsAreGroupedWithoutSplittingAnyObject)
+{
+  // Six 90 GB objects with a 96.48 GB part limit: one object per part.
+  const std::vector<std::uint64_t> objects(6, 90'000'000'000ULL);
+  const auto plan = nativePlanStoredModelPartitionByObjects(
+    objects, 96'480'000'000ULL, 6);
+  BOOST_REQUIRE_EQUAL(plan.partBytes.size(), 6u);
+  BOOST_CHECK_EQUAL(plan.totalObjects, 6u);
+  for (const auto bytes : plan.partBytes)
+    BOOST_CHECK_EQUAL(bytes, 90'000'000'000ULL);
+  for (const auto count : plan.objectsPerPart)
+    BOOST_CHECK_EQUAL(count, 1u);
+
+  // Smaller objects pack several per part; order and conservation hold.
+  const std::vector<std::uint64_t> small = {10, 20, 30, 40, 50};
+  const auto packed = nativePlanStoredModelPartitionByObjects(small, 50, 1);
+  // Contiguous greedy grouping: [10,20] [30] [40] [50].
+  BOOST_REQUIRE_EQUAL(packed.partBytes.size(), 4u);
+  BOOST_CHECK_EQUAL(packed.partBytes.at(0), 30u);
+  BOOST_CHECK_EQUAL(packed.partBytes.at(1), 30u);
+  BOOST_CHECK_EQUAL(packed.partBytes.at(2), 40u);
+  BOOST_CHECK_EQUAL(packed.partBytes.at(3), 50u);
+  BOOST_CHECK_EQUAL(packed.objectsPerPart.at(0), 2u);
+  BOOST_CHECK_EQUAL(packed.objectsPerPart.at(1), 1u);
+  BOOST_CHECK_EQUAL(packed.objectsPerPart.at(2), 1u);
+  BOOST_CHECK_EQUAL(packed.objectsPerPart.at(3), 1u);
+  std::uint64_t sum = 0;
+  for (const auto bytes : packed.partBytes)
+    sum += bytes;
+  BOOST_CHECK_EQUAL(sum, 150u);
+
+  // An object over the limit, empty input or an unreachable part count fails.
+  BOOST_CHECK_THROW(nativePlanStoredModelPartitionByObjects({51}, 50, 1),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(nativePlanStoredModelPartitionByObjects({}, 50, 1),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(nativePlanStoredModelPartitionByObjects({10, 20, 30}, 40, 3),
+                    std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

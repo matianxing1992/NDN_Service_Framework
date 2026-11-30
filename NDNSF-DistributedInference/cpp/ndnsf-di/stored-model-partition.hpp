@@ -31,6 +31,25 @@ NativeStoredModelPartitionPlan
 nativePlanStoredModelPartition(std::uint64_t totalBytes, std::uint64_t maxPartBytes,
                                std::uint64_t minimumParts);
 
+/** Object-granular variant: a sealed object is never split across parts.
+ *
+ * Objects are grouped in publication order into parts of at most `maxPartBytes`;
+ * an object larger than the limit, an empty object list or a grouping that needs
+ * fewer parts than `minimumParts` fails closed.
+ */
+struct NativeStoredModelObjectPartitionPlan
+{
+  std::vector<std::uint64_t> partBytes;
+  /** Number of objects in each part, in publication order. */
+  std::vector<std::uint64_t> objectsPerPart;
+  std::uint64_t totalObjects = 0;
+};
+
+NativeStoredModelObjectPartitionPlan
+nativePlanStoredModelPartitionByObjects(const std::vector<std::uint64_t>& objectBytes,
+                                        std::uint64_t maxPartBytes,
+                                        std::uint64_t minimumParts);
+
 } // namespace ndnsf::di
 
 #endif // NDNSF_DI_STORED_MODEL_PARTITION_HPP

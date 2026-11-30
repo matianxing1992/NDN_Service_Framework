@@ -37,4 +37,36 @@ nativePlanStoredModelPartition(std::uint64_t totalBytes, std::uint64_t maxPartBy
   return plan;
 }
 
+NativeStoredModelObjectPartitionPlan
+nativePlanStoredModelPartitionByObjects(const std::vector<std::uint64_t>& objectBytes,
+                                        std::uint64_t maxPartBytes,
+                                        std::uint64_t minimumParts)
+{
+  require(!objectBytes.empty(), "the model has no object");
+  require(maxPartBytes > 0, "the part limit is zero");
+  require(minimumParts > 0, "the minimum part count is zero");
+  NativeStoredModelObjectPartitionPlan plan;
+  plan.totalObjects = objectBytes.size();
+  std::uint64_t currentBytes = 0;
+  std::uint64_t currentObjects = 0;
+  for (const auto bytes : objectBytes) {
+    require(bytes > 0, "an object has no bytes");
+    require(bytes <= maxPartBytes, "an object exceeds the material limit");
+    if (currentBytes + bytes > maxPartBytes) {
+      plan.partBytes.push_back(currentBytes);
+      plan.objectsPerPart.push_back(currentObjects);
+      currentBytes = 0;
+      currentObjects = 0;
+    }
+    currentBytes += bytes;
+    ++currentObjects;
+  }
+  plan.partBytes.push_back(currentBytes);
+  plan.objectsPerPart.push_back(currentObjects);
+  require(plan.partBytes.size() >= minimumParts,
+          "the object grouping needs " + std::to_string(plan.partBytes.size()) +
+          " parts, below the required " + std::to_string(minimumParts));
+  return plan;
+}
+
 } // namespace ndnsf::di
