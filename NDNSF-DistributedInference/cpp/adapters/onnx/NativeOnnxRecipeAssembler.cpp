@@ -3762,6 +3762,48 @@ materializeCanonicalModel(NativeCanonicalSource& source,
       }
       rawBytes = checkedAdd(rawBytes, chunk->second->byteSize());
     }
+    // ONNX Runtime (and its shape inference) must read the *values* of small
+    // tensors that feed Reshape/Range/Slice shape inputs; an external-data
+    // reference there fails model load with "Cannot parse data from external
+    // tensors".  Keep bounded small initializers inline in the materialized
+    // role graph -- exactly the split a large published source carries -- while
+    // the material-sized weights stay in the external sidecar.  The raw byte
+    // accounting and payload authentication are identical to the sidecar path.
+    constexpr std::uint64_t inlineInitializerLimit = 1ULL << 20;
+    if (files != nullptr && rawBytes != 0 && rawBytes <= inlineInitializerLimit &&
+        initializer.data_type() != onnx::TensorProto::INT4 &&
+        initializer.data_type() != onnx::TensorProto::UINT4 &&
+        initializer.data_type() != onnx::TensorProto::STRING) {
+      if (rawBytes != rawByteLength(initializer.data_type(),
+                                    tensorElementCount(initializer)))
+        fail("MATERIAL_INITIALIZER");
+      std::vector<std::uint8_t> inlineRaw;
+      inlineRaw.reserve(static_cast<std::size_t>(rawBytes));
+      ndn::util::Sha256 inlineHash;
+      for (const auto& chunkId : reference.chunkPayloadIds) {
+        checkActive(control);
+        const auto chunk = payloads.find(chunkId);
+        if (chunk == payloads.end() ||
+            chunk->second->byteSize() > NativeCanonicalMaterialBundleMaxBytes)
+          fail("MATERIAL_INITIALIZER");
+        const auto bytes = chunk->second->copyBytes(checkMaterialActive);
+        if (digest(bytes) != chunk->second->digest)
+          fail("MATERIAL_PAYLOAD");
+        const auto view = ndn::span<const std::uint8_t>(bytes.data(), bytes.size());
+        inlineRaw.insert(inlineRaw.end(), bytes.begin(), bytes.end());
+        inlineHash.update(view);
+        releaseMaterialPayload(chunkId);
+      }
+      if (inlineRaw.size() != rawBytes ||
+          finishHash(inlineHash) != reference.sharedDigest)
+        fail("MATERIAL_INITIALIZER");
+      initializer.clear_external_data();
+      initializer.set_data_location(onnx::TensorProto::DEFAULT);
+      initializer.set_raw_data(reinterpret_cast<const char*>(inlineRaw.data()),
+                               static_cast<int>(inlineRaw.size()));
+      releaseMaterialPayload(reference.payloadId);
+      return initializer;
+    }
     if (files != nullptr && initializer.data_type() != onnx::TensorProto::INT4 &&
         initializer.data_type() != onnx::TensorProto::UINT4 &&
         initializer.data_type() != onnx::TensorProto::STRING) {

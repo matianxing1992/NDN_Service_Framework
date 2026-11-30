@@ -1163,9 +1163,33 @@ BOOST_AUTO_TEST_CASE(CanonicalCallGraphsUseCertifiedRoleOnColdAndWarmAssembly)
   const auto table = readNativeOnnxEntryTable(prepared);
   BOOST_REQUIRE_EQUAL(table.size(), 2U);
   const auto parent = std::filesystem::path(prepared.path).parent_path();
+  // Small initializers stay inline in the materialized role graph: ONNX Runtime
+  // and its shape inference must read the values of tensors that feed
+  // Reshape/Range/Slice shape inputs, and an external-data reference there
+  // fails model load.  Only material-sized weights go to the sidecar.
   const auto localWeights = readBytes(parent / "model.onnx.data");
-  BOOST_REQUIRE_EQUAL(localWeights.size(), 2 * sizeof(float));
-  BOOST_CHECK(std::memcmp(localWeights.data(), weights.data(), localWeights.size()) == 0);
+  BOOST_CHECK(localWeights.empty());
+  onnx::ModelProto roleGraph;
+  const auto roleBytes = readBytes(prepared.path);
+  BOOST_REQUIRE(!roleBytes.empty());
+  BOOST_REQUIRE(roleGraph.ParseFromArray(roleBytes.data(),
+                                        static_cast<int>(roleBytes.size())));
+  bool inlineWeights = false;
+  std::uint64_t inlineWeightBytes = 0;
+  for (const auto& initializer : roleGraph.graph().initializer()) {
+    if (initializer.data_type() != onnx::TensorProto::FLOAT ||
+        initializer.dims_size() != 1 || initializer.dims(0) != 2 ||
+        initializer.external_data_size() != 0 ||
+        initializer.raw_data().size() != 2 * sizeof(float))
+      continue;
+    if (std::memcmp(initializer.raw_data().data(), weights.data(),
+                    2 * sizeof(float)) == 0) {
+      inlineWeights = true;
+      inlineWeightBytes += initializer.raw_data().size();
+    }
+  }
+  BOOST_CHECK(inlineWeights);
+  BOOST_CHECK_EQUAL(inlineWeightBytes, 2 * sizeof(float));
   auto charged = std::filesystem::file_size(prepared.path) + localWeights.size();
   for (const auto& entry : table) {
     const auto bytes = readBytes(parent / entry.relativeGraphPath);

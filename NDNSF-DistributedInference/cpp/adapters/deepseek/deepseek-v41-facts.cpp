@@ -799,8 +799,13 @@ DeepSeekV41Facts::fromJson(const std::string& json)
   requireExactKeys(engram, "root.engram", {"layers", "layout"});
   facts.engram.layout = requireString(engram, "root.engram", "layout");
   const auto& engramLayers = engram.at("layers");
-  if (!engramLayers.is_array() || engramLayers.empty())
-    fail("field 'root.engram.layers' is not a non-empty layer array");
+  // A bounded component may legitimately contain no Engram layer at all (the
+  // A-route cut-1 stage0 component is the frozen embedding + backbone layer 0,
+  // and the official checkpoint places its Engram tables on layers 1 and 14);
+  // an empty list is only accepted when no layer declares Engram, which the
+  // cross-check below still enforces.
+  if (!engramLayers.is_array())
+    fail("field 'root.engram.layers' is not a layer array");
   for (const auto& layer : engramLayers) {
     if (!layer.is_number_unsigned())
       fail("field 'root.engram.layers' has a non-unsigned layer index");

@@ -1283,4 +1283,30 @@ BOOST_AUTO_TEST_CASE(OnnxSourceCatalogStillLoads)
   BOOST_CHECK_EQUAL(roles.size(), 1U);
 }
 
+/** A bounded component may legitimately contain no Engram layer at all.  The
+ * official backbone places its two Engram tables on layers 1 and 14, so the
+ * A-route cut-1 stage0 component (embedding + backbone layer 0) has none.  The
+ * facts parser accepts the empty list only when no layer declares Engram; a
+ * layer/table contradiction still fails closed. */
+BOOST_AUTO_TEST_CASE(FactsAdmitAComponentWithoutEngramLayers)
+{
+  std::vector<LayerSchedule> schedule(2);
+  schedule[0].attention = "SWA";
+  schedule[1].attention = "SWA";
+  const auto accepted = DeepSeekV41Facts::fromJson(
+    nativeCanonicalJson(buildFactsJson(schedule, {1})));
+  BOOST_CHECK_EQUAL(accepted.layerCount, 2U);
+  BOOST_CHECK(accepted.engram.layers.empty());
+  BOOST_REQUIRE_EQUAL(accepted.layers.size(), 2U);
+  BOOST_CHECK(!accepted.layers.at(0).engram);
+  BOOST_CHECK(!accepted.layers.at(1).engram);
+
+  auto contradicted = buildFactsJson(schedule, {1});
+  contradicted["layers"][1]["engram"] = true;
+  const auto message = expectRejected([&] {
+    DeepSeekV41Facts::fromJson(nativeCanonicalJson(contradicted));
+  });
+  BOOST_CHECK(message.find("Engram") != std::string::npos);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
