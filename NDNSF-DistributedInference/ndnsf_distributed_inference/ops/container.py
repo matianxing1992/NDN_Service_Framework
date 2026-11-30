@@ -63,7 +63,7 @@ def _contains(parent, child):
     return parent == child or parent in child.parents
 
 
-def _source_cache_overlays(config, kind):
+def _source_cache_overlays(config, kind, actor=None):
     if kind not in ('requester', 'provider'):
         return {}
     platform = config['platform']
@@ -71,7 +71,10 @@ def _source_cache_overlays(config, kind):
                if 'source_cache_' + part in platform}
     if not sources:
         return {}
-    cache = _canonical(config['requester']['model_input']['source_directory'])
+    if kind == 'provider':
+        cache = _canonical(actor['parameters']['cache-compatibility-source-dir'])
+    else:
+        cache = _canonical(config['requester']['model_input']['source_directory'])
     return {_canonical(cache / part): _canonical(source) for part, source in sources.items()}
 
 
@@ -552,8 +555,12 @@ def role_mounts(config, source, actor=None, *, node=None, management=None,
                                       str(runtime / (current['id'] + '-statistics.jsonl'))))
             else:
                 add(current['parameters'].get('statistics-file', str(runtime / (current['id'] + '-statistics.jsonl'))))
-                if wan is not None:
+                if wan is not None and (runtime / (current['id'] + '.log')).is_file():
                     add(runtime / (current['id'] + '.log'))
+        if wan is not None and 'actor_log_root' in config['storage']:
+            # Host-side actor logging keeps Provider logs outside the evidence tree.
+            # Mount the configured root so the oracle resolves the same files.
+            add(Path(config['storage']['actor_log_root']), directory=True)
         if wan is not None:
             add(wan['output_directory'], directory=True)
         for turn in requester.get('turns', []):
@@ -723,7 +730,7 @@ def role_mounts(config, source, actor=None, *, node=None, management=None,
             add(Path(journal['state_root']) / journal['identity'], writable=True, directory=True)
             for key in journal['keys']:
                 add(key['file'])
-    overlays = _source_cache_overlays(config, kind)
+    overlays = _source_cache_overlays(config, kind, actor)
     protected_roots = [*mounts, *(Path(item['credential_home']) for item in config['actors']
                                   if not item['external'])]
     for target, local_source in overlays.items():
@@ -1026,7 +1033,7 @@ def execute(args):
     if journal_mount:
         parent, target = journal_mount
         command += ['--bind', str(parent) + ':' + str(target) + ':ro']
-    overlays = _source_cache_overlays(config, actor['kind'] if actor is not None else None)
+    overlays = _source_cache_overlays(config, actor['kind'] if actor is not None else None, actor)
     for path, mode in sorted(mounts.items(), key=lambda item: str(item[0])):
         command += ['--bind', str(overlays.get(path, path)) + ':' + str(path) + ':' + mode]
     command += [image, *workload]

@@ -149,3 +149,15 @@ back to 401, with the DSH service PID and active test processes retained.
 The first OpenDesign quota reference was removed with DSH's native
 credential writer. The second reference and the other saved references were
 verified against their prior values.
+
+## 0.5.10 accepts the 0.2.2 release-candidate line (2026-11-28)
+
+- The `@deepseek-ai/dsh-llm` dependency is now `^0.2.2-rc.1`, so an install
+  resolves the helper at the runtime's version instead of pinning `0.2.2-rc.1`;
+  the lockfile resolves it to `0.2.2-rc.5`.
+- Compatibility evidence: a scratch copy with the 0.2.2-rc.5 packages ran
+  `node test/run.js` and passed 14/14.
+- Installed `dsh-tps-window-0.5.10.tgz` into the Web profile. The manager
+  reported `application: applied` with no warnings and row `tps-window` reports
+  `fiberPhase: active`. Not verified: the refreshed Web pill and a live quota
+  reading.

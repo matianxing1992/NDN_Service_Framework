@@ -90,3 +90,33 @@ The support scripts in this package provide bounded discovery and artifact check
 - Archive bounded reports/statistics and the required audit data. Reclaim only
   explicit idle paths after checking active jobs, mounts and references; preserve
   models, original Repo Data and private state needed for reuse or recovery.
+- Probe node-local storage per node before writing: `findmnt -T /tmp` and
+  `findmnt -T /var/tmp` plus `df`. The same directory name is a different medium
+  on different nodes. Run outputs, traces, logs and clips go to the job-private
+  `/tmp` (NVMe bind, deleted with the job); copy the evidence to `/project`
+  before the owner exits. Keep `/var/tmp` for small cross-job staged artifacts
+  only. On itiger01 `/var/tmp` is a ~28-32 GB tmpfs that also holds
+  `SlurmdSpoolDir`; on itiger11 it is the 250 GB node rootfs. Multi-GB outputs
+  there can drain the node (`SlurmdSpoolDir is full`), and a drained node blocks
+  ssh (`pam_slurm_adopt`) and new jobs, so recovery needs the admins
+  (`hpc-admins@memphis.edu` or <https://umhelpdesk.memphis.edu>). Disable
+  `--capture-fixture-trace` in diagnostics unless the trace is the measurement.
+  The runtime container itself binds the release/model/artifact/identity/
+  evidence mounts, the `output_directory` parent and `storage.actor_log_root`
+  into the container. The real constraint is that Tiger's `/tmp` is isolated per
+  Slurm job: `cluster up` runs as the owner job while its allocation is a separate
+  child job, so anything the child writes into its own `/tmp` disappears with it
+  and the owner sees an empty `/tmp`. Put small cross-job or cross-node products
+  (`output_directory`, `actor_log_root`, and the multi-node `--control-python`
+  venv) under disjoint `/project` directories; keep multi-GB scratch buffers and
+  per-node Unix sockets in the job-private `/tmp` for a single node, or in a
+  pre-created same-named `/var/tmp` directory on every node for a multi-node job.
+  Do not copy run outputs into `/var/tmp` just because one earlier run worked
+  there, and never clean `/var/tmp`/`/tmp` without first excluding the paths of
+  active jobs from `squeue -u $USER`.
+  Measure role budgets instead of trusting whole-component sizes: 320p PP one
+  step peaked at 12.7-15.8 GiB per RTX 5000 Ada card, and rebinding the hybrid
+  DiT roles to 10 GiB of weights (22 GiB per role, above the measured peak with
+  margin) let three 32 GiB cards complete both hybrid directions in one step and
+  match the 3xH100 and pure-PP clips at max_abs=1. Declare budgets from measured
+  peaks with at least a 4 GiB margin, never below the peak.

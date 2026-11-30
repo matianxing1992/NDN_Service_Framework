@@ -16,6 +16,7 @@ struct VideoRotaryTile
   std::int64_t headWidth;
   std::int64_t firstToken;
   std::int64_t tokens;
+  std::int64_t normalizedQueryTile = 0;
 };
 
 /** Compile Wan2.1 3-D RoPE for one [1, heads, tokens, headWidth] tile.

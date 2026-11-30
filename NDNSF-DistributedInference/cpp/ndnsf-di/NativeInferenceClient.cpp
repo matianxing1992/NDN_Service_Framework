@@ -2749,6 +2749,11 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
             "request budget cannot accommodate the ACK window", operation->requestId, operation->attempt);
         operation->coreOptions = operation->options;
         operation->coreOptions.timeoutMs = static_cast<std::uint64_t>(remaining);
+        logRuntimeEvidence("NDNSF_DI_NATIVE_CORE_TIMER requestId=" + operation->requestId +
+          " attempt=" + std::to_string(operation->attempt) + " timeout_ms=" +
+          std::to_string(operation->coreOptions.timeoutMs) + " ack_timeout_ms=" +
+          std::to_string(operation->coreOptions.ackTimeoutMs) + " budget_remaining_ms=" +
+          std::to_string(remaining));
         operation->phase = DiRequestPhase::Requesting;
         operation->coreActive = true;
       }
@@ -3078,6 +3083,8 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
             std::lock_guard<std::mutex> lock(operation->mutex);
             if (operation->cancelled->load() || operation->attempt != sourceAttempt) return;
           }
+          logRuntimeEvidence("NDNSF_DI_NATIVE_CORE_TIMEOUT requestId=" + operation->requestId +
+            " attempt=" + std::to_string(sourceAttempt));
           throw NativeDiError("NATIVE_REQUEST_TIMEOUT", "local", "Core",
             "Core request deadline expired", operation->requestId, sourceAttempt);
         }, "Core-timeout", sourceAttempt);

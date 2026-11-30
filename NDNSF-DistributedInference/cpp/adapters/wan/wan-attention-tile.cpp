@@ -7,9 +7,10 @@
 #include <string>
 
 namespace ndnsf::di::wan {
+namespace {
 
-onnx::ModelProto
-makeAttentionTileUpdate(const AttentionTileShape& shape, std::uint64_t scoreBytes)
+void
+validateScoreTile(const AttentionTileShape& shape, std::uint64_t scoreBytes)
 {
   if (shape.headWidth <= 0) {
     throw std::invalid_argument("Wan attention head width must be positive");
@@ -21,6 +22,14 @@ makeAttentionTileUpdate(const AttentionTileShape& shape, std::uint64_t scoreByte
     }
     bytes *= static_cast<std::uint64_t>(extent);
   }
+}
+
+} // namespace
+
+onnx::ModelProto
+makeAttentionTileUpdate(const AttentionTileShape& shape, std::uint64_t scoreBytes)
+{
+  validateScoreTile(shape, scoreBytes);
 
   onnx::ModelProto model;
   model.set_ir_version(9);
@@ -219,6 +228,114 @@ makeAttentionQueryBlock(const AttentionTileShape& shape, std::int64_t contextTok
   emit(*graph, "Equal", "empty-query", {"final-denominator", "initial-zero"});
   emit(*graph, "Where", "safe-denominator", {"empty-query", "safe-unit", "final-denominator"});
   emit(*graph, "Div", "attention", {"final-weighted", "safe-denominator"});
+  return model;
+}
+
+onnx::ModelProto
+makeNormalizedAttentionQueryTiles(const AttentionTileShape& shape, std::int64_t queryTile,
+                                  std::uint64_t scoreBytes)
+{
+  if (!shape.keyOnlyMask || queryTile <= 0 || shape.queries <= 0 || shape.queries % queryTile != 0)
+    throw std::invalid_argument("Wan full-key attention requires complete query tiles and a key mask");
+  auto tile = shape;
+  tile.queries = queryTile;
+  validateScoreTile(tile, scoreBytes);
+  constexpr auto LIMIT = std::numeric_limits<std::int64_t>::max();
+  if (shape.queries > LIMIT / shape.batches / shape.heads / shape.headWidth ||
+      shape.keys > LIMIT / shape.batches / shape.heads / shape.headWidth)
+    throw std::invalid_argument("Wan full-key attention shape exceeds addressable range");
+
+  onnx::ModelProto model;
+  model.set_ir_version(9);
+  model.add_opset_import()->set_version(18);
+  auto& graph = *model.mutable_graph();
+  graph.set_name("wan-normalized-attention-query-tiles");
+  const auto declare = [](onnx::ValueInfoProto& value, const char* name, int type,
+                          std::initializer_list<std::int64_t> dimensions) {
+    value.set_name(name);
+    auto* tensor = value.mutable_type()->mutable_tensor_type();
+    tensor->set_elem_type(type);
+    auto* size = tensor->mutable_shape();
+    for (auto extent : dimensions) size->add_dim()->set_dim_value(extent);
+  };
+  using Type = onnx::TensorProto;
+  const auto queryShape = {shape.batches, shape.heads, shape.queries, shape.headWidth};
+  const auto contextShape = {shape.batches, shape.heads, shape.keys, shape.headWidth};
+  declare(*graph.add_input(), "query", Type::FLOAT, queryShape);
+  declare(*graph.add_input(), "context-key", Type::FLOAT, contextShape);
+  declare(*graph.add_input(), "context-value", Type::FLOAT, contextShape);
+  declare(*graph.add_input(), "context-valid", Type::BOOL,
+          {shape.batches, 1, 1, shape.keys});
+  declare(*graph.add_output(), "attention", Type::FLOAT, queryShape);
+
+  const auto tensor = [](onnx::GraphProto& g, const char* name, int type) {
+    auto* initializer = g.add_initializer();
+    initializer->set_name(name);
+    initializer->set_data_type(type);
+    return initializer;
+  };
+  const auto integers = [&](onnx::GraphProto& g, const char* name,
+                            std::initializer_list<std::int64_t> values) {
+    auto* initializer = tensor(g, name, Type::INT64);
+    initializer->add_dims(values.size());
+    for (auto value : values) initializer->add_int64_data(value);
+  };
+  const auto emit = [](onnx::GraphProto& g, const char* op, const char* output,
+                       std::initializer_list<const char*> inputs) {
+    auto* node = g.add_node();
+    node->set_op_type(op);
+    node->set_name(output);
+    for (const auto* input : inputs) node->add_input(input);
+    node->add_output(output);
+    return node;
+  };
+  const auto permutation = [](onnx::NodeProto& node, std::initializer_list<std::int64_t> axes) {
+    auto* attribute = node.add_attribute();
+    attribute->set_name("perm");
+    attribute->set_type(onnx::AttributeProto::INTS);
+    for (auto axis : axes) attribute->add_ints(axis);
+  };
+  tensor(graph, "query-tile-count", Type::INT64)->add_int64_data(shape.queries / queryTile);
+  tensor(graph, "keep-running", Type::BOOL)->add_int32_data(1);
+  tensor(graph, "operand-scale", Type::FLOAT)->add_float_data(static_cast<float>(
+    std::sqrt(1.0 / std::sqrt(static_cast<double>(shape.headWidth)))));
+  integers(graph, "attention-shape", queryShape);
+  permutation(*emit(graph, "Transpose", "transposed-key", {"context-key"}), {0, 1, 3, 2});
+  emit(graph, "Mul", "scaled-key", {"transposed-key", "operand-scale"});
+  auto* loop = emit(graph, "Loop", "query-tiles", {"query-tile-count", "keep-running"});
+  auto* attribute = loop->add_attribute();
+  attribute->set_name("body");
+  attribute->set_type(onnx::AttributeProto::GRAPH);
+  auto& body = *attribute->mutable_g();
+  body.set_name("wan-full-key-attention-tile");
+  declare(*body.add_input(), "iteration", Type::INT64, {});
+  declare(*body.add_input(), "condition", Type::BOOL, {});
+  declare(*body.add_output(), "condition-out", Type::BOOL, {});
+  declare(*body.add_output(), "attended-tile", Type::FLOAT,
+          {shape.batches, shape.heads, queryTile, shape.headWidth});
+  tensor(body, "query-tile-width", Type::INT64)->add_int64_data(queryTile);
+  tensor(body, "masked-score", Type::FLOAT)->add_float_data(std::numeric_limits<float>::lowest());
+  tensor(body, "zero", Type::FLOAT)->add_float_data(0);
+  integers(body, "to-vector", {0});
+  integers(body, "token-axis", {2});
+  emit(body, "Identity", "condition-out", {"condition"});
+  emit(body, "Mul", "start", {"iteration", "query-tile-width"});
+  emit(body, "Add", "end", {"start", "query-tile-width"});
+  emit(body, "Unsqueeze", "starts", {"start", "to-vector"});
+  emit(body, "Unsqueeze", "ends", {"end", "to-vector"});
+  emit(body, "Slice", "query-tile", {"query", "starts", "ends", "token-axis"});
+  emit(body, "Mul", "scaled-query", {"query-tile", "operand-scale"});
+  emit(body, "MatMul", "scaled-scores", {"scaled-query", "scaled-key"});
+  emit(body, "Where", "scores", {"context-valid", "scaled-scores", "masked-score"});
+  auto* axis = emit(body, "Softmax", "normalized", {"scores"})->add_attribute();
+  axis->set_name("axis");
+  axis->set_type(onnx::AttributeProto::INT);
+  axis->set_i(-1);
+  // Mask again so an entirely masked context yields zero rather than uniform weights.
+  emit(body, "Where", "weights", {"context-valid", "normalized", "zero"});
+  emit(body, "MatMul", "attended-tile", {"weights", "context-value"});
+  permutation(*emit(graph, "Transpose", "head-major", {"query-tiles"}), {1, 2, 0, 3, 4});
+  emit(graph, "Reshape", "attention", {"head-major", "attention-shape"});
   return model;
 }
 

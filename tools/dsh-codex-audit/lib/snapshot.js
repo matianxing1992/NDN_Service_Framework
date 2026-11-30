@@ -5,6 +5,7 @@ import { join, dirname, relative, isAbsolute, extname, sep } from 'node:path';
 import { execute } from './codex-runner.js';
 import { AuditError } from './audit-manager.js';
 import { conversationParts } from './conversation.js';
+import { describeCrossSessions } from './cross-session.js';
 import { auditScope, describeScope } from './audit-scope.js';
 
 const MAX_BYTES = 256 * 1024 * 1024;
@@ -138,7 +139,8 @@ export const REPORT_SCHEMA = {
 
 // Capture the working tree, not HEAD alone. Ignored active Spec documents are included explicitly.
 export async function createSnapshot({ cwd, conversation = '', seq, prompt, signal,
-  baselineOnly = false, period = null, trigger = 'manual', intervalHours = 3 }) {
+  baselineOnly = false, period = null, trigger = 'manual', intervalHours = 3,
+  crossSession = null }) {
   if (Buffer.byteLength(conversation) > 64 * 1024 * 1024) {
     throw new AuditError('CONVERSATION_CAPACITY', '完整消息记录超过 64 MiB 审计输入上限。',
       '请为该超大会话提供明确的审计范围；插件没有静默截断对话。');
@@ -199,7 +201,9 @@ export async function createSnapshot({ cwd, conversation = '', seq, prompt, sign
     }
     const basis = { cwd, head, seq, feature, sourceMode: 'working-tree',
       capturedAt: Date.now(), workingTreeChanges, files: Object.keys(hashes).length,
-      bytes, manifestHash: digest(JSON.stringify(hashes)) };
+      bytes, manifestHash: digest(JSON.stringify(hashes)),
+      crossSessions: crossSession?.included ?? [],
+      crossSessionBytes: crossSession ? Buffer.byteLength(crossSession.text) : 0 };
     const admission = await checkSnapshotCurrent({ originalCwd: cwd, hashes, basis });
     if (admission.stale) throw new AuditError('SNAPSHOT_CHANGED',
       '复制期间源码或文件清单发生变化。', '在下一个稳定步骤重新审计。', true);
@@ -235,6 +239,17 @@ export async function createSnapshot({ cwd, conversation = '', seq, prompt, sign
     }
     basis.conversationBytes = Buffer.byteLength(conversation);
     basis.conversationParts = index.length;
+    const crossIndex = [];
+    if (crossSession?.text) {
+      for (const [i, part] of conversationParts(crossSession.text).entries()) {
+        const file = `cross-session-${String(i).padStart(4, '0')}.jsonl`;
+        await writeFile(join(inputPath, file), part, { mode: 0o600 });
+        crossIndex.push({ file, bytes: Buffer.byteLength(part), sha256: digest(part) });
+      }
+      await writeFile(join(inputPath, 'cross-session.txt'),
+        describeCrossSessions(crossSession.included) + '\n' + JSON.stringify(crossIndex, null, 2) + '\n',
+        { mode: 0o600 });
+    }
     await writeFile(join(inputPath, 'conversation.txt'),
       '完整对话按时间顺序保存在下列 JSONL 文件中，没有截断消息。' +
       '先读 focus.txt 的本期工作，再按需回溯此处的历史背景；窗口外不声明全面覆盖。\n' + JSON.stringify(index, null, 2), { mode: 0o600 });
@@ -247,6 +262,8 @@ export async function createSnapshot({ cwd, conversation = '', seq, prompt, sign
         describeScope(window.scope) + '\n' +
         '先读 __audit_input__/focus.txt、scope.json、source-changes.json；' +
         '完整历史索引在 conversation.txt，仅按需回溯。旧文件正文未保存时不要臆测差异行。' +
+        (crossSession?.text ? describeCrossSessions(crossSession.included) +
+          '跨会话背景见 __audit_input__/cross-session.txt 与其 JSONL；' : '') +
         '快照仅含选定源码类型与活动 Spec，未提供的历史证据不等于从未执行或不存在。\n' +
         '必须审计快照中的当前源码、未提交改动及当前 Spec，并沿调用链检查；' +
         '对话中的旧 commit、旧审计结论和旧代码只能作为历史线索，不能替代当前文件。' +

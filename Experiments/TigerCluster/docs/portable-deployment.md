@@ -111,6 +111,107 @@ df 是整盘容量，配置的 cache max_bytes 是应用上限，两者都不是
 也不得 blanket 删除或迁移它。容器内如果确有程序默认写 `/var/tmp`，用
 `TMPDIR`/显式路径改到 `/tmp` 或绑定挂载的作业本地目录。
 
+### 节点本地 `/tmp` 与 `/var/tmp` 的选择（2026-11-29 实测）
+
+同一个目录名在不同节点是不同的介质，必须先探测再写：
+
+```bash
+findmnt -T /tmp     -no FSTYPE,SOURCE,SIZE
+findmnt -T /var/tmp -no FSTYPE,SOURCE,SIZE
+df -B1 --output=size,avail /tmp /var/tmp
+```
+
+实测事实：
+
+| 节点 | `/tmp` | `/var/tmp` |
+| --- | --- | --- |
+| itiger01（H100） | 作业私有 NVMe XFS 绑定（约 15 TB），作业结束即删除 | **tmpfs，约 28–32 GB 级**，同时承载 `SlurmdSpoolDir` |
+| itiger11（RTX 5000） | 作业私有 NVMe XFS 绑定（约 14 TB），作业结束即删除（A/B 两个作业实测不可跨作业看到） | **节点 rootfs（250 GB）**，空闲约 146 GB；写满会伤及节点系统 |
+| itiger05/06 等 | 作业私有 NVMe | 节点磁盘（容量按节点核实） |
+
+规则：
+
+1. **多 GB 的运行输出、轨迹、日志、成片一律写作业私有 `/tmp`**；作业结束前由 owner
+   把需要保留的证据（成片、统计、回执）复制到 `/project` 的 run 目录，再退出。
+   作业私有 `/tmp` 会随作业销毁，不能当作持久证据目录。owner 在创建输出根之前必须
+   调用随包脚本复核白名单：
+
+   ```bash
+   python3 Experiments/TigerCluster/adapters/slurm-apptainer/scripts/require-run-output-root.py \
+       --path "$local" --job-bound
+   ```
+
+   默认只接受 `/tmp/ndnsf-di-*` 与 `/project/` 前缀；`/var/tmp`、`/home`、`/dev/shm`
+   和相对路径一律以 `RUN_OUTPUT_ROOT_POLICY_INVALID` 拒绝，需要额外根时显式传
+   `--allow <prefix>`。`--job-bound` 还要求路径内含当前 `SLURM_JOB_ID`。
+2. `/var/tmp` 只放**受控 staging**（SIF 构建根、分发镜像、payload cache、多节点预建的
+   scratch 目录），写之前检查 `findmnt` 与 `df`；不得把运行输出/日志/成片写在这里，
+   在 tmpfs/rootfs 节点上尤其不能放多 GB 数据。
+3. 诊断脚本不要默认开启 `--capture-fixture-trace`；它会按轨迹产生数十 GB 输出。
+4. 提交前按已有任务记录核对节点介质；itiger01 的 `/var/tmp` 是 tmpfs 这一事实早已记录，
+   新脚本仍按旧模板写入即属于可避免的运维错误。
+5. **跨作业/跨节点可见性**：`container.py` 会把 `output_directory` 的父目录与
+   `storage.actor_log_root` 显式以 `:rw` 绑定进容器，容器本身能写它们；真正的问题是
+   Tiger 的 `/tmp` 按 **Slurm 作业**隔离：`cluster up` 的 owner（Job A）提交的分配是
+   独立作业（Job B），Job B 写入自身 `/tmp` 后随退出销毁，Job A 看不到。因此：
+   - 小体量跨作业/跨节点产物（`storage.actor_log_root`、多节点 `--control-python` venv）
+     放在 `/project` 下**互不相交的独立目录**；但 **`output_directory` 由容器内进程写入**，
+     在 Tiger 的 `/project`（NFS、root-squash/rename 语义）上可能提交失败
+     （2026-11-29 实测 `NATIVE_REQUESTER_FAILED: Wan clip output directory could not be committed`），
+     应放在 requester 所在节点的 `/var/tmp`，收口前由 owner 复制到 `/project`；
+   - 多 GB 临时缓冲（`storage.scratch_root`，承载 `/tmp/ndnsf-large-data` 与容器
+     `--workdir`）与每节点 Unix socket 放在节点本地 `/tmp`（单节点）；多节点时用
+     提交前在**每个节点**预建好的 `/var/tmp/<purpose>-<job>` 同名目录，并先确认目标
+     节点磁盘余量；
+   - 不要因为曾在 `/var/tmp` 成功过一次就默认把输出放 `/var/tmp`；2026-11-29 的
+     `312906/312917` A/B 差异应归因于 owner/child 的 `/tmp` 作业隔离，而不是"容器不绑定
+     output_directory"。
+   多节点 owner 的 ops venv 与 `output_directory` 必须在共享文件系统，否则第二个节点
+   加载不到 `--control-python`、也写不到日志（2026-11-29 的 `312902` 即因此作废）。
+6. **角色预算重绑入口**：`Experiments/TigerCluster/jobs/wan/rebind-role-budget.sbatch`
+   `LAYOUT FROZEN_DIR CACHE_ROOT IMAGE OUT_DIR [WEIGHT_GIB]`。它在计算节点上用冻结
+   `pipelines` 的 catalog 与 node-local payload cache 调
+   `di-prepare-wan-checkpoint --absolute-roles` 重新生成 `umt5-pp.json`/`dit-pp.json`
+   与 `pp-1/pp-50.json`，输出目录可直接作为 `prepare-wan-video-run.py
+   --checkpoint-workload` 的候选。用于把按整组件 `initializer_bytes` 虚高的预算
+   换成按实测/分片的预算（例如 18 GiB/角色），再验证小卡（32 GiB）能否准入与执行。
+   预算不得低于实测峰值；一次通过后仍要完整成片与逐阶段验收。Hybrid 的单组件重绑入口是同目录的
+   `rebind-hybrid-dit.sbatch MODE BATCH_DIR CACHE IMAGE OUT_DIR WEIGHT_GIB`（MODE 为 `tp-pp` 或
+   `pp-tp`），它只重绑定 DiT 三角色并保留当前 graph 身份。
+7. **小卡角色预算按实测峰值核定**（2026-11-29 实测）：320p PP 一步在 RTX 5000 Ada（32,760 MiB）
+   上单卡峰值约 12.7–15.8 GiB；把 DiT 三角色从 24 → 10 GiB 权重（总 22 GiB/角色）重绑后，
+   3 张 32 GiB 卡完成 Hybrid(tp-pp/pp-tp) 一步，且与 3×H100、与纯 PP 布局的成片
+   `max_abs=1`、`gt1=0`。可用 `Experiments/TigerCluster/jobs/wan/rebind-role-budget.sbatch`
+   （pp catalog）或项目内同类单组件重绑作业（hybrid catalog）把声明预算降到
+   「实测 + ≥4 GiB 余量」；低于实测峰值的预算不得用于正式轮。连续峰值采样用
+   `Experiments/TigerCluster/scripts/sample-gpu-memory.sh --jobid <child> --nodes N
+   --gpus-per-node K --output <file> --drain <file>`：owner 在 child RUNNING 后启动它，
+   收口时创建 drain 文件停止；采样走 child 分配的共享 GRES，不额外申请资源。
+8. **清理前先排除活跃作业**：任何 `/var/tmp` 或 `/tmp` 清理脚本必须先查
+   `squeue -u $USER`（以及正在运行的 owner/child job id），跳过其依赖目录；只删除
+   allowlist 内且确认不属于活跃作业的路径。2026-11-29 的清理因未做该检查，误删了
+   排队正式轮 `312902` 的 `/var/tmp` 运行时目录，导致其重投前即失效。维护版入口是
+   `Experiments/TigerCluster/adapters/slurm-apptainer/scripts/cleanup-run-tmp.sh`
+   `[--root DIR] [--dry-run]`：它只删 allowlist 内的 `wan271-*` 运行目录，跳过镜像/payload cache
+   以及任何名称含活跃 `squeue` 作业号的目录。
+9. **Wan 5B 独立参考与 oracle 前置**（2026-11-29 实测）：①用
+   `Experiments/TigerCluster/scripts/wan-initial-latent.py --seed <seed> --shape 48,7,20,20`
+   复现 native 初始 latent（应与归档 `initial_latent_digest` 一致）；②在含官方资产与参考 venv 的节点运行
+   `prepare-wan22-video-reference.py --asset-root <assets> --workload <pp-1.json>
+   --initial-latent <raw> --initial-receipt <json> --device cuda --output <dir>`
+   生成轨迹参考；③oracle 的 `--deployment-state` 模式**只接受带 `requester.test_only` 与
+   `test_wan_fixture_trace` 的运行**（即 prepare 时加 `--capture-fixture-trace`），并会用
+   `release.json` 的原始 sha256 校验 `state.release_sha256`——因此必须用与构建记录一致的镜像；
+   对 312647 镜像该 sha256 为 `bfa93450…`，而旧 311117 为 `becfe3e8…`，不能互换。
+10. 节点因 `SlurmdSpoolDir is full` 被 root 自动 `MIXED+DRAIN` 后，`pam_slurm_adopt`
+   会拒绝无活动作业的 ssh，也不能提交新作业；需按官方优先级（UofM Wiki → 
+   bigblue-FAQ Issues → `hpc-admins@memphis.edu` / TopDesk `https://umhelpdesk.memphis.edu`）
+   联系管理员清理 spool 并 resume，恢复后只清理自己 allowlist 内的路径。
+
+2026-11-29 事故：Hybrid 320p 50 步诊断（`312714`，itiger01 单机 3×H100）的输出目录写到了
+itiger01 `/var/tmp` 且仍带 `--capture-fixture-trace`，产出 25 GB，打满该 tmpfs 与 slurmd
+spool，节点于 00:30 被自动 drain。根因是输出落点选择错误，不是模型或网络失败。
+
 Controller public parameters、配对 master key、根证书/私钥和必要代际/撤销状态要匹配保存。
 目录 0700、私有文件 0600，仅相应角色可读，不进 Git。必须验证完整跨进程恢复；
 保存证书不证明 ABE 主密钥/公参已恢复，持久身份也不替代当前授权检查。

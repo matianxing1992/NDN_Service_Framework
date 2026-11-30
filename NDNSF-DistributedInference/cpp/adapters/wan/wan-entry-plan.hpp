@@ -287,22 +287,33 @@ compileParallelEntries(const onnx::GraphProto& graph, const NativeStageLayout& s
  */
 inline OnnxParallelPlan
 makeStagedEntryPlan(const onnx::GraphProto& graph, const OnnxParallelPlan& tensorParallel,
-                    const std::array<NativeStageLayout, 2>& stages,
-                    const std::vector<std::size_t>& stageByNode)
+                    const std::vector<NativeStageLayout>& stages,
+                    const std::vector<std::size_t>& regionByNode,
+                    const std::vector<std::size_t>& stageByRegion = {})
 {
   using Port = NativeAssemblyTensorContractV3;
   const auto& base = tensorParallel.plan;
   base.validateSteps();
-  if (base.roles.size() != 2 || stageByNode.size() != static_cast<std::size_t>(graph.node_size()) ||
-      (stages[0].degree() != 1 && stages[1].degree() != 1))
+  const auto parallelStages = std::count_if(stages.begin(), stages.end(),
+    [] (const auto& stage) { return stage.degree() == 2; });
+  const bool localRegions = !stageByRegion.empty();
+  if (base.roles.size() != 2 || regionByNode.size() != static_cast<std::size_t>(graph.node_size()) ||
+      stages.size() < (localRegions ? 1U : 2U) || stages.size() > 3 || parallelStages > 1 ||
+      std::any_of(stages.begin(), stages.end(),
+        [] (const auto& stage) { return stage.degree() != 1 && stage.degree() != 2; }) ||
+      ((stages.size() == 3 || localRegions) && parallelStages != 0) ||
+      std::any_of(stageByRegion.begin(), stageByRegion.end(),
+        [&] (auto stage) { return stage >= stages.size(); }))
     throw std::invalid_argument("invalid Wan PP/Hybrid stage assignment");
+  const auto regionCount = localRegions ? stageByRegion.size() : stages.size();
   OnnxParallelPlan result;
-  EntryPlanBuilder builder(graph, std::vector<NativeStageLayout>(stages.begin(), stages.end()),
-                           result.plan, result.entries);
+  EntryPlanBuilder builder(graph, stages, result.plan, result.entries);
+  std::vector<std::vector<std::uint64_t>> nodesByRegion(regionCount);
   std::map<std::string, std::size_t> producerNodes;
-  for (std::size_t i = 0; i < stageByNode.size(); ++i) {
-    if (stageByNode[i] >= stages.size())
-      throw std::invalid_argument("Wan node has no stage");
+  for (std::size_t i = 0; i < regionByNode.size(); ++i) {
+    if (regionByNode[i] >= regionCount)
+      throw std::invalid_argument("Wan node has no region");
+    nodesByRegion[regionByNode[i]].push_back(i);
     for (const auto& output : graph.node(static_cast<int>(i)).output()) {
       if (!output.empty() && !producerNodes.emplace(output, i).second)
         throw std::invalid_argument("Wan graph has multiple producers for: " + output);
@@ -314,9 +325,9 @@ makeStagedEntryPlan(const onnx::GraphProto& graph, const OnnxParallelPlan& tenso
     std::map<std::string, Port> inputs;
     std::map<std::string, Port> outputs;
   };
-  std::array<Region, 2> regions;
-  std::vector<const NativeExecutionStepSpec*> covered(stageByNode.size(), nullptr);
-  std::map<std::string, std::size_t> stageByStep;
+  std::vector<Region> regions(regionCount);
+  std::vector<const NativeExecutionStepSpec*> covered(regionByNode.size(), nullptr);
+  std::map<std::string, std::size_t> regionByStep;
   for (const auto& step : base.steps) {
     std::vector<std::uint64_t> nodes;
     if (step.operation == "CALL_SUBGRAPH") {
@@ -333,9 +344,9 @@ makeStagedEntryPlan(const onnx::GraphProto& graph, const OnnxParallelPlan& tenso
         throw std::invalid_argument("Wan stage SUM has no corresponding canonical Add");
       nodes = {node};
     }
-    const auto region = stageByNode.at(nodes.at(0));
+    const auto region = regionByNode.at(nodes.at(0));
     for (const auto node : nodes) {
-      if (stageByNode.at(node) != region)
+      if (regionByNode.at(node) != region)
         throw std::invalid_argument("Wan stage boundary splits a physical entry");
       const auto* previous = covered.at(node);
       if (previous && (step.operation != "SUM" || previous->operation != "SUM" ||
@@ -344,7 +355,7 @@ makeStagedEntryPlan(const onnx::GraphProto& graph, const OnnxParallelPlan& tenso
       covered[node] = &step;
     }
     regions[region].steps.push_back(&step);
-    stageByStep.emplace(step.stepId, region);
+    regionByStep.emplace(step.stepId, region);
   }
   if (std::find(covered.begin(), covered.end(), nullptr) != covered.end())
     throw std::invalid_argument("Wan stage leaves canonical nodes unassigned");
@@ -358,13 +369,13 @@ makeStagedEntryPlan(const onnx::GraphProto& graph, const OnnxParallelPlan& tenso
       throw std::invalid_argument("Wan stage has inconsistent boundary port: " + value.name);
   };
   for (const auto& step : base.steps) {
-    const auto current = stageByStep.at(step.stepId);
+    const auto current = regionByStep.at(step.stepId);
     for (const auto& slot : step.inputSlots) {
       if (slot.source == "EPOCH_INPUT") {
         insert(regions[current].inputs, port(slot));
         continue;
       }
-      const auto upstream = stageByStep.at(slot.producerStepId);
+      const auto upstream = regionByStep.at(slot.producerStepId);
       if (upstream == current) continue;
       if (upstream > current || slot.slotId != slot.producerSlotId)
         throw std::invalid_argument("Wan stage boundary has a reverse or mismatched dependency");
@@ -377,24 +388,30 @@ makeStagedEntryPlan(const onnx::GraphProto& graph, const OnnxParallelPlan& tenso
     const auto& outputs = covered[node]->outputSlots;
     const auto found = std::find_if(outputs.begin(), outputs.end(),
                                     [&] (const auto& slot) { return slot.slotId == output.name(); });
-    if (found == outputs.end() || stageByNode[node] != 1)
+    if (found == outputs.end() || regionByNode[node] != regionCount - 1)
       throw std::invalid_argument("Wan staged result must be produced by the final stage");
-    insert(regions[1].outputs, port(*found));
+    insert(regions.back().outputs, port(*found));
   }
 
-  std::size_t unitBase = 0;
+  std::vector<std::size_t> firstUnitByStage;
+  std::size_t nextUnit = 0;
+  for (const auto& stage : stages) {
+    firstUnitByStage.push_back(nextUnit);
+    nextUnit += stage.degree();
+  }
   for (std::size_t region = 0; region < regions.size(); ++region) {
     const auto& group = regions[region];
+    const auto stage = localRegions ? stageByRegion[region] : region;
+    const auto unitBase = firstUnitByStage[stage];
     if (group.inputs.empty() || group.outputs.empty() || group.steps.empty())
       throw std::invalid_argument("Wan stage needs inputs, outputs and computation");
-    if (stages[region].degree() == 1) {
+    if (stages[stage].degree() == 1) {
       OnnxEntryCut combined;
-      for (std::size_t node = 0; node < stageByNode.size(); ++node) {
-        if (stageByNode[node] == region) combined.nodeIndices.push_back(node);
-      }
+      combined.nodeIndices = std::move(nodesByRegion[region]);
       for (const auto& [name, value] : group.inputs) combined.inputs.push_back(value);
       for (const auto& [name, value] : group.outputs) combined.outputs.push_back(value);
-      builder.call("region", unitBase, combined);
+      builder.call(localRegions ? "region-" + std::to_string(region) : "region",
+                   unitBase, combined);
     }
     else {
       for (const auto* step : group.steps) {
@@ -408,7 +425,6 @@ makeStagedEntryPlan(const onnx::GraphProto& graph, const OnnxParallelPlan& tenso
         }
       }
     }
-    unitBase += stages[region].degree();
   }
   result.plan.validateSteps();
   return result;
@@ -422,7 +438,7 @@ makeContiguousEntryPlan(const onnx::GraphProto& graph, const OnnxParallelPlan& t
   if (cut == 0 || cut >= nodes) throw std::invalid_argument("Wan cut leaves a stage empty");
   std::vector<std::size_t> stageByNode(nodes, 1);
   std::fill_n(stageByNode.begin(), cut, 0);
-  return makeStagedEntryPlan(graph, tensorParallel, stages, stageByNode);
+  return makeStagedEntryPlan(graph, tensorParallel, {stages.begin(), stages.end()}, stageByNode);
 }
 
 } // namespace ndnsf::di::wan

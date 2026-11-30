@@ -83,18 +83,38 @@ struct WanDenoiserGeometry
   std::uint64_t scoreBytes;
   std::uint64_t rotaryBytes;
   std::optional<std::uint64_t> fp64SelfKeyProjectionBlock = std::nullopt;
+  std::int64_t normalizedVideoQueryTile = 0;
+};
+
+struct WanDenoiserTensorSplit
+{
+  std::array<std::uint64_t, 2> weights;
+  std::optional<std::size_t> stageIndex;
+  std::size_t prefixBlocks = 0;
+  std::optional<std::array<std::uint64_t, 2>> pipelineWeights;
+};
+
+struct WanDenoiserRankRanges
+{
+  std::size_t block;
+  std::uint64_t heads;
+  std::uint64_t firstRankHeads;
+  std::uint64_t channels;
+  std::uint64_t firstRankChannels;
 };
 
 struct CheckpointDenoiser
 {
   VideoDenoiserLayout layout;
   std::shared_ptr<const NativeCanonicalByteRangeSource> initializerRangeSource;
+  std::vector<WanDenoiserRankRanges> rankRanges;
 };
 
 /** Bind Wan2.1 DiT state dict parameters to a portable graph and one bounded sidecar. */
 CheckpointDenoiser
 lowerWan21Denoiser(const WanCheckpoint& checkpoint, const WanDenoiserGeometry& geometry,
-                   const NativeStageLayout& stage);
+                   const NativeStageLayout& stage,
+                   const std::optional<WanDenoiserTensorSplit>& tensorSplit = std::nullopt);
 
 /** Connect all denoiser stages for one fixed rectangular patch grid. */
 VideoDenoiserLayout

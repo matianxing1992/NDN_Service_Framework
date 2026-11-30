@@ -143,6 +143,8 @@ def _allocation_result(state, result):
         phase_roles = {'requester': last_requester}
         if last_write is not None:
             phase_roles['repo'] = 'incarnation-{}'.format(last_write.get('round'))
+    edge = config.get('requester_edge')
+    edge_receipt = None
     for role in value['roles']:
         receipt = read_role(args, role, job_id=reference['job_id'],
                             phase_id=phase_roles.get(role['id']))
@@ -194,8 +196,23 @@ def _allocation_result(state, result):
                 raise cluster.ClusterError('SLURM_RESULT_NATIVE_HOST_PROOF:' + role['id'])
         if role['kind'] == 'requester':
             requesters.append(receipt)
-    if len(requesters) > 1 or (finished and len(requesters) != 1):
+        if edge and role['kind'] == 'nfdc' and role['node'] == edge['node']:
+            edge_receipt = receipt.get('requester_edge')
+    service_window = config.get('service_window_seconds')
+    if (service_window is not None and requesters) or len(requesters) > 1 or (
+            finished and service_window is None and len(requesters) != 1):
         raise cluster.ClusterError('SLURM_RESULT_REQUESTER_COVERAGE')
+    if service_window is not None and finished:
+        window = _private_json(root / 'service-window.json')
+        binding = dict(boot_id=boot, configuration_sha256=digest,
+                       release_sha256=reference['release_sha256'], job_id=reference['job_id'],
+                       seconds=service_window)
+        if (value.get('readiness') != 'OWNED_SERVICES_READY' or
+                window != value.get('service_window') or
+                any(window.get(key) != item for key, item in binding.items())):
+            raise cluster.ClusterError('SLURM_RESULT_SERVICE_WINDOW_BINDING')
+        if edge and (not edge_receipt or window.get('requester_edge') != edge_receipt):
+            raise cluster.ClusterError('SLURM_RESULT_REQUESTER_EDGE_BINDING')
     for node in config['nodes']:
         audit = _private_json(root / 'nodes' / node['id'] / 'host-audit-final.json')
         binding = dict(schema='ndnsf-di-host-node-audit-v1', boot_id=boot,
@@ -207,11 +224,13 @@ def _allocation_result(state, result):
                 node['host'] not in (host, host.split('.')[0])):
             raise cluster.ClusterError('SLURM_RESULT_NODE_CLEANUP:' + node['id'])
     result.update(actor_cleanup='ZERO', processes=[], requester=dict(
-        completion=requesters[0]['execution'] if requesters else 'NOT_STARTED',
+        completion=(requesters[0]['execution'] if requesters else
+                    'EXTERNAL_UNVERIFIED' if service_window is not None else 'NOT_STARTED'),
         exit_code=requesters[0]['exit_code'] if requesters else None))
     complete = (value['execution'] == 'COMPLETE' and not result['failure'] and
                 scheduler['state'] == 'COMPLETED' and scheduler['exit_code'] == '0:0' and
-                requesters[0]['execution'] == 'COMPLETE' and requesters[0]['exit_code'] == 0)
+                (service_window is not None or
+                 (requesters[0]['execution'] == 'COMPLETE' and requesters[0]['exit_code'] == 0)))
     result['status'] = ('COMPLETE' if complete and not value['external_references'] else
                         'EXTERNAL_UNVERIFIED' if complete else
                         'INTERRUPTED' if value['execution'] == 'INTERRUPTED' else 'FAILED')
@@ -412,6 +431,8 @@ def _remaining(deadline):
 
 def up(config, source, root, timeout, debug=False, timing=False, repo_benchmark=None):
     """Persist a single submission intent before allowing any scheduler side effect."""
+    if config.get('service_window_seconds', 0) >= timeout:
+        raise cluster.ClusterError('ALLOCATION_SERVICE_WINDOW_EXCEEDS_BUDGET')
     log_filter = cluster._diagnostic_log_filter() if debug else None
     if repo_benchmark is not None:
         if config.get('operation') != 'repo-benchmark':

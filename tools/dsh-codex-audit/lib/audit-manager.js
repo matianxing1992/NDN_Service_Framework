@@ -1,4 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { AGY_DEFAULT_EFFORT, AGY_EFFORTS, AGY_MODEL, AUDIT_EFFORT, AUDIT_EFFORTS, AUDIT_MODEL }
+  from './engines.js';
+import { DEFAULT_CROSS_SESSION, normalizeCrossSession } from './cross-session.js';
+
+export { AUDIT_EFFORT, AUDIT_EFFORTS, AUDIT_MODEL, AGY_DEFAULT_EFFORT, AGY_EFFORTS, AGY_MODEL };
 
 export const LEGACY_PROMPT = '阅读 DSH 对话和当前 Spec 文档以及代码，沿着调用链条审计，修正文档并给出建议，不动代码。';
 export const DEFAULT_PROMPT = '重点审计插件指定窗口内 DSH 围绕用户目标完成和尝试的工作。' +
@@ -9,11 +14,11 @@ export const DEFAULT_PROMPT = '重点审计插件指定窗口内 DSH 围绕用�
   '允许回溯窗口外决定和证据，但区分本期新增、原有内容和来源不明变化，不声称全面审计历史。' +
   '输出本期进展、按影响排序的问题及证据、最小下一步与验证方法；无实质问题直接说明，不扩大目标。' +
   '只提出有据文档修正，不修改产品代码、不构建或实验；目标、范围和验收条件变更仅作建议。';
-export const AUDIT_MODEL = 'gpt-6.2-sol';
-export const AUDIT_EFFORT = 'xhigh';
-export const AUDIT_EFFORTS = Object.freeze(['medium', 'high', 'xhigh', 'ultra']);
 export const DEFAULT_MODELS = Object.freeze([
-  Object.freeze({ id: AUDIT_MODEL, efforts: AUDIT_EFFORTS, defaultEffort: AUDIT_EFFORT }),
+  Object.freeze({ id: AUDIT_MODEL, engine: 'codex', label: AUDIT_MODEL,
+    efforts: AUDIT_EFFORTS, defaultEffort: AUDIT_EFFORT }),
+  Object.freeze({ id: AGY_MODEL, engine: 'agy', label: 'Gemini 4 Neon (High)',
+    efforts: AGY_EFFORTS, defaultEffort: AGY_DEFAULT_EFFORT }),
 ]);
 
 const HOUR = 3600000;
@@ -91,9 +96,12 @@ export class AuditManager {
 
   settings(sessionId) {
     const model = this.models.find(option => option.id === AUDIT_MODEL) ?? this.models[0];
-    return this.state.sessions[sessionId] ?? { enabled: false, intervalHours: 3,
+    const stored = this.state.sessions[sessionId];
+    if (stored) return { ...stored, crossSession: normalizeCrossSession(stored.crossSession) };
+    return { enabled: false, intervalHours: 3,
       nextDue: null, reservationAt: null, model: model.id,
-      effort: model.efforts.includes(AUDIT_EFFORT) ? AUDIT_EFFORT : model.defaultEffort, prompt: DEFAULT_PROMPT };
+      effort: model.efforts.includes(AUDIT_EFFORT) ? AUDIT_EFFORT : model.defaultEffort,
+      prompt: DEFAULT_PROMPT, crossSession: { ...DEFAULT_CROSS_SESSION } };
   }
 
   publicSettings(sessionId) {
@@ -108,6 +116,7 @@ export class AuditManager {
     if (!sessionId) throw new Error('sessionId required');
     const previous = this.settings(sessionId);
     const value = { ...previous, ...patch };
+    value.crossSession = normalizeCrossSession(value.crossSession);
     const selectionChanged = Object.hasOwn(patch, 'model') || Object.hasOwn(patch, 'effort');
     const model = this.models.find(option => option.id === value.model);
     if (Object.hasOwn(patch, 'model') && !Object.hasOwn(patch, 'effort') &&
@@ -222,6 +231,8 @@ export class AuditManager {
       ...(reservationAt === null ? {} : { reservationAt }),
       blockedGoal: blockedGoal ? structuredClone(blockedGoal) : null,
       model: settings.model, effort: settings.effort, effectiveModel: null,
+      engine: this.models.find(option => option.id === settings.model)?.engine ?? 'codex',
+      modelLabel: this.models.find(option => option.id === settings.model)?.label ?? settings.model,
       effectiveEffort: null,
       // A per-audit override is recorded on the record, which is exactly the scope it has; the
       // session settings keep whatever the operator configured.

@@ -10,7 +10,8 @@ namespace ndnsf::di::wan {
 
 NormalizedProjectionLayout
 lowerNormalizedProjection(const onnx::ModelProto& source, std::uint64_t headWidth,
-                           const WanInitializerAccess& material)
+                           const WanInitializerAccess& material,
+                           std::optional<std::uint64_t> firstRankHeads)
 {
   const auto& graph = source.graph();
   const std::array<const char*, 8> operations{
@@ -88,7 +89,7 @@ lowerNormalizedProjection(const onnx::ModelProto& source, std::uint64_t headWidt
   }
 
   const auto width = static_cast<std::uint64_t>(weights.dims(1));
-  const auto headRanges = nativeConvInputChannelRanges(width / headWidth, 2);
+  const auto headRanges = wanTwoRankRanges(width / headWidth, firstRankHeads);
   const auto fixedPort = [] (const onnx::ValueInfoProto& value, std::int64_t channels) {
     const auto& type = value.type().tensor_type();
     const auto& dims = type.shape().dim();

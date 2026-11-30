@@ -5,6 +5,8 @@ window.__ModuleLoader__.load({ id: 'dsh-codex-audit', factory: require => {
   const { MarkdownText } = require('@deepseek-ai/dsh-client-ui-primitives');
   const EFFORT_LABEL = { none: '无', minimal: '最低', low: '低', medium: '中等',
     high: '高', xhigh: '极高（Extra high）', max: 'Max', ultra: 'Ultra' };
+
+  const ENGINE_LABEL = { codex: 'Codex 模型', agy: 'Antigravity 模型' };
   const markdownLabels = { code: { copyLabel: '复制', copiedLabel: '已复制',
     toolbarLabels: { codeLabel: '代码', wrapLabel: '自动换行', unwrapLabel: '取消换行' } }, footnotes: '注释' };
   const css = `
@@ -104,7 +106,7 @@ window.__ModuleLoader__.load({ id: 'dsh-codex-audit', factory: require => {
           setExpanded(event.currentTarget.open ? { sessionId, id } : null);
         }
       } },
-    h('summary', null, h('strong', null, 'Codex 审计完成'), h('time', null, date(card.finishedAt)),
+    h('summary', null, h('strong', null, 'AI 审计完成'), h('time', null, date(card.finishedAt)),
       h('span', { className: 'ca-chat-progress', 'aria-live': 'polite' },
         h('span', { 'data-reached': true }, '报告已完成'),
         h('span', { 'data-reached': card.admitted || card.replied }, 'DSH 已接收'),
@@ -135,7 +137,10 @@ window.__ModuleLoader__.load({ id: 'dsh-codex-audit', factory: require => {
     const [data, setData] = React.useState(null);
     const [error, setError] = React.useState('');
     const [busy, setBusy] = React.useState(false);
-    const [path, setPath] = React.useState('');
+    // One state slot holds both engine paths so the component's hook order is stable.
+    const [paths, setPaths] = React.useState({ codex: '', agy: '' });
+    const path = paths.codex;
+    const agyPath = paths.agy;
     const [check, setCheck] = React.useState('');
     const [offset, setOffset] = React.useState(0);
     const [details, setDetails] = React.useState({});
@@ -145,7 +150,8 @@ window.__ModuleLoader__.load({ id: 'dsh-codex-audit', factory: require => {
     const [promptOpen, setPromptOpen] = React.useState(false);
     const expanded = React.useRef(new Set());
     React.useEffect(() => {
-      setOpen(false); setData(null); setDetails({}); setOffset(0); setCheck(''); setPath('');
+      setOpen(false); setData(null); setDetails({}); setOffset(0); setCheck('');
+      setPaths({ codex: '', agy: '' });
       setRunPrompt(null); setPromptOpen(false);
       expanded.current.clear();
     }, [sessionId]);
@@ -186,8 +192,11 @@ window.__ModuleLoader__.load({ id: 'dsh-codex-audit', factory: require => {
         const value = await rpc('control', { sessionId, action, ...values });
         if (action === 'check') setCheck(value.error ?
           `${value.error.code}: ${value.error.message} ${value.error.remedy}` :
-          `Git 工作区：${value.cwd}\n临时目录可写 · Codex CLI 参数兼容：${value.codexPath}\n` +
-          `Provider 配置通过：${value.provider}\n认证及模型调用待实跑确认。`);
+          `Git 工作区：${value.cwd}\n临时目录可写 · ` + (value.engine === 'agy' ?
+            `Antigravity CLI 参数兼容：${value.agyPath}\n可选模型：${value.modelCount} 个` +
+              `${value.note ? `\n${value.note}` : ''}\n认证及模型调用待实跑确认。` :
+            `Codex CLI 参数兼容：${value.codexPath}\nProvider 配置通过：${value.provider}\n` +
+              '认证及模型调用待实跑确认。'));
         await refresh();
       } catch (error) { setError(error.message); }
       finally { setBusy(false); }
@@ -226,7 +235,7 @@ window.__ModuleLoader__.load({ id: 'dsh-codex-audit', factory: require => {
       h('span', { className: 'ca-stack' }, h('strong', null, date(record.startedAt)),
         h('span', { className: 'ca-muted' },
           `${({ manual: '手动审计', scheduled: '定时审计', reservation: '预约审计',
-            'goal-blocked': '阻塞审计' })[record.trigger] ?? '其他触发'} · ${record.model} · ${record.effort}`)),
+            'goal-blocked': '阻塞审计' })[record.trigger] ?? '其他触发'} · ${record.modelLabel ?? record.model} · ${record.effort}`)),
       h('span', { className: 'ca-badges' },
         badge(label[record.status] ?? record.status, record.status === 'completed' ? 'good' : record.status === 'running' ? 'live' : 'bad'),
         badge(record.replies.length ? 'DSH 已回应' : record.delivery === 'delivered' &&
@@ -235,9 +244,9 @@ window.__ModuleLoader__.load({ id: 'dsh-codex-audit', factory: require => {
     h('p', null, `${record.id}；完成：${date(record.finishedAt)}；耗时：` +
       `${Math.round(((record.finishedAt ?? Date.now()) - record.startedAt) / 1000)} 秒；尝试 ${record.attempts} 次`),
     h('p', null, record.modelObservation?.status === 'confirmed' ?
-      `Codex 运行记录确认：${record.effectiveModel} · ${record.effectiveEffort === 'xhigh' ? 'Extra high（xhigh）' : record.effectiveEffort}` :
+      `运行记录确认：${record.effectiveModel} · ${record.effectiveEffort === 'xhigh' ? 'Extra high（xhigh）' : record.effectiveEffort}` :
       record.attempts === 0 ? '本轮未发起模型请求。' :
-        `请求配置：${record.model} · ${record.effort}；${record.modelObservation?.reason ?? '运行记录尚未提供确认信息。'}`),
+        `请求配置：${record.modelLabel ?? record.model} · ${record.effort}；${record.modelObservation?.reason ?? '运行记录尚未提供确认信息。'}`),
     record.modelMismatch && h('p', { className: 'ca-alert' }, '历史运行配置与请求配置不同，请复核此报告。'),
     record.basis?.sourceMode === 'working-tree' && h('p', { className: 'ca-muted' },
       `工作区快照：${date(record.basis.capturedAt)}；HEAD 仅为基线，包含 ` +
@@ -285,16 +294,16 @@ window.__ModuleLoader__.load({ id: 'dsh-codex-audit', factory: require => {
     return h(React.Fragment, null,
       h('style', null, css),
       h('button', { type: 'button', className: 'ca-dock', 'aria-expanded': open,
-        'aria-label': 'Codex 审计', onClick: () => setOpen(!open) },
+        'aria-label': 'AI 审计', onClick: () => setOpen(!open) },
         h('span', { className: `ca-dot ${problem ? 'error' : settings?.enabled ? 'on' : ''}` }),
-        data?.running ? 'Codex 审计中' : 'Codex 审计',
+        data?.running ? 'AI 审计中' : 'AI 审计',
         problem && h('span', null, '· 有错误')),
       open && createPortal(h('div', { className: 'ca-overlay', onClick: event => {
         if (event.target === event.currentTarget) setOpen(false);
       } }, h('section', { className: 'ca-panel', role: 'dialog', 'aria-modal': true,
-        'aria-label': 'Codex 审计历史', 'data-audit-session': sessionId },
+        'aria-label': 'AI 审计历史', 'data-audit-session': sessionId },
       h('header', { className: 'ca-head' }, h('div', null,
-        h('div', { className: 'ca-eyebrow' }, 'CODEX AUDIT'),
+        h('div', { className: 'ca-eyebrow' }, 'AI AUDIT'),
         h('h2', { className: 'ca-title' }, '独立审计'),
         h('div', { className: 'ca-muted' }, '后台并行复核，DSH 继续当前任务。')),
         h('button', { className: 'ca-close', type: 'button', 'aria-label': '关闭审计面板',
@@ -316,7 +325,13 @@ window.__ModuleLoader__.load({ id: 'dsh-codex-audit', factory: require => {
             onChange: event => act('configure', { model: event.target.value }) },
           !models.some(model => model.id === settings.model) &&
             h('option', { value: settings.model, disabled: true }, settings.model),
-          models.map(model => h('option', { key: model.id, value: model.id }, model.id)))),
+          Object.entries(ENGINE_LABEL).map(([engine, label]) => {
+            const group = models.filter(model => (model.engine ?? 'codex') === engine);
+            return group.length === 0 ? null : h('optgroup', { key: engine, label },
+              group.map(model => h('option', { key: model.id, value: model.id },
+                model.label && model.label !== model.id ? `${model.label} · ${model.id}` : model.id)));
+          }))),
+        data?.engines?.reason && h('p', { className: 'ca-muted' }, data.engines.reason),
         h('div', { className: 'ca-field' },
           h('label', { htmlFor: 'ca-effort' }, '思考强度'),
           h('select', { id: 'ca-effort', value: settings.effort, disabled: busy || !efforts.length,
@@ -329,6 +344,19 @@ window.__ModuleLoader__.load({ id: 'dsh-codex-audit', factory: require => {
           value: settings.intervalHours, disabled: busy,
           onChange: event => act('configure', { intervalHours: Number(event.target.value) }) },
         [1, 2, 3, 4, 5].map(value => h('option', { key: value, value }, `每 ${value} 小时`)))),
+        h('div', { className: 'ca-field' },
+          h('label', { htmlFor: 'ca-cross-session' }, '跨会话背景'),
+          h('select', { id: 'ca-cross-session',
+            value: !settings.crossSession?.enabled ? 'off' : String(settings.crossSession.windowHours),
+            disabled: busy,
+            onChange: event => act('configure', { crossSession: {
+              ...settings.crossSession,
+              enabled: event.target.value !== 'off',
+              windowHours: event.target.value === 'off' ? settings.crossSession?.windowHours ?? 24
+                : Number(event.target.value) } }) },
+          h('option', { value: 'off' }, '关闭'),
+          [6, 24, 72].map(hours => h('option', { key: hours, value: String(hours) },
+            `同工作区最近 ${hours} 小时`)))),
         h('div', { className: 'ca-field' }, h('label', null, '下次审计'),
           h('div', { className: 'ca-next' }, settings.enabled ? date(settings.nextDue) :
             reserved ? date(settings.reservationAt) : '未安排'))),
@@ -406,8 +434,13 @@ window.__ModuleLoader__.load({ id: 'dsh-codex-audit', factory: require => {
         h('div', { className: 'ca-stack' }, h('label', { className: 'ca-muted' }, 'Codex 可执行文件路径'),
         h('input', { value: path, placeholder: settings.codexPath || '自动查找 Codex CLI',
           'aria-label': 'Codex 可执行文件路径',
-          onChange: event => setPath(event.target.value) }),
-        h('div', { className: 'ca-row' }, button('保存路径', () => act('configure', { codexPath: path })),
+          onChange: event => setPaths({ ...paths, codex: event.target.value }) }),
+        h('div', { className: 'ca-row' }, button('保存 Codex 路径', () => act('configure', { codexPath: path })))),
+        h('div', { className: 'ca-stack' }, h('label', { className: 'ca-muted' }, 'Antigravity 可执行文件路径'),
+        h('input', { value: agyPath, placeholder: settings.agyPath || '自动查找 agy CLI',
+          'aria-label': 'Antigravity 可执行文件路径',
+          onChange: event => setPaths({ ...paths, agy: event.target.value }) }),
+        h('div', { className: 'ca-row' }, button('保存 Antigravity 路径', () => act('configure', { agyPath })),
         button('检查本机条件', () => act('check')))),
         check && h('p', { className: 'ca-muted' }, check))),
       h('div', { className: 'ca-row ca-between ca-history-head' },

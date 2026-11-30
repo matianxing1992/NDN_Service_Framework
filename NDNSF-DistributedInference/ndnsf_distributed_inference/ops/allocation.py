@@ -389,8 +389,11 @@ def _stop_role_owners(config, args, state, children):
             row = dict(role_id=role['id'], status='REQUESTED')
             requests.append(row)
             write_json(root / 'cancel.json', {'boot_id': args.boot_id})
-            # Each owner gets its grace after receiving the stop request.
-            deadline = time.monotonic() + _ROLE_STOP_GRACE_SECONDS
+            launch = next((item for item in receipt.get('launches', ())
+                           if item['id'] == role['id']), {})
+            native_grace = cluster._provider_stop_grace(launch) or 0
+            # Allow the node owner to finish its native drain and publish the closeout.
+            deadline = time.monotonic() + native_grace + _ROLE_STOP_GRACE_SECONDS
             while child.poll() is None and time.monotonic() < deadline:
                 time.sleep(min(0.05, max(0.001, deadline - time.monotonic())))
             if child.poll() is None:
@@ -407,7 +410,10 @@ def _stop_role_owners(config, args, state, children):
 def run_allocation(args, config):
     """Own ordered native role steps, preserve failures, and require host audits."""
     roles = _roles(config)
-    if not any(role['kind'] == 'requester' for role in roles):
+    service_window = config.get('service_window_seconds')
+    if service_window is not None and service_window >= args.timeout:
+        raise cluster.ClusterError('ALLOCATION_SERVICE_WINDOW_EXCEEDS_BUDGET')
+    if service_window is None and not any(role['kind'] == 'requester' for role in roles):
         raise cluster.ClusterError('ALLOCATION_OWNED_FINITE_REQUESTER_REQUIRED')
     if len(roles) > 256:
         raise cluster.ClusterError('ALLOCATION_ROLE_CAPACITY_EXCEEDED')
@@ -746,6 +752,13 @@ def run_allocation(args, config):
                 for role in roles:
                     if role['kind'] == 'nfd':
                         await_ready(role_step(role), role)
+                edge = config.get('requester_edge')
+                if edge:
+                    node = next(node for node in config['nodes'] if node['id'] == edge['node'])
+                    write_json(args.deployment.parent / 'requester-edge.json', dict(
+                        boot_id=args.boot_id, configuration_sha256=args.configuration_sha256,
+                        release_sha256=args.release_sha256, job_id=state['job_id'],
+                        node=node['id'], address=node['nfd']['address'], port=node['nfd']['port']))
                 # The maintained routes script dispatches to this same owner.
                 # Start its stable Python process directly for durable PID proof.
                 command = [sys.executable, '-I', '-m',
@@ -753,6 +766,14 @@ def run_allocation(args, config):
                 command += _bound_arguments(args, remaining())
                 child = launch('route-config', 'routes', command)
                 wait(child, 'route-config')
+                if edge:
+                    role = next(role for role in roles if role['kind'] == 'nfdc' and
+                                role['node'] == edge['node'])
+                    observed = read_role(args, role)
+                    if (not observed or observed['readiness'] != 'MANAGEMENT_VERIFIED' or
+                            observed['execution'] != 'COMPLETE' or
+                            not observed.get('requester_edge')):
+                        raise cluster.ClusterError('ALLOCATION_REQUESTER_EDGE_NOT_VERIFIED')
                 for kind in ('controller', 'artifact-authority', 'repo', 'provider'):
                     for role in roles:
                         if role['kind'] == kind:
@@ -760,6 +781,21 @@ def run_allocation(args, config):
                 state['readiness'] = ('OWNED_SERVICES_READY' if state['external_references'] else 'SERVICES_READY')
                 if config.get('operation') == 'repo-benchmark':
                     benchmark_sequence()
+                elif service_window is not None:
+                    if service_window >= remaining():
+                        raise cluster.ClusterError('ALLOCATION_SERVICE_WINDOW_EXCEEDS_REMAINING_BUDGET')
+                    state['service_window'] = dict(
+                        boot_id=args.boot_id, configuration_sha256=args.configuration_sha256,
+                        release_sha256=args.release_sha256, job_id=state['job_id'],
+                        seconds=service_window, ready_at=time.time())
+                    if edge:
+                        state['service_window']['requester_edge'] = observed['requester_edge']
+                    write_json(args.deployment.parent / 'service-window.json', state['service_window'])
+                    window_end = time.monotonic() + service_window
+                    while time.monotonic() < window_end:
+                        guard()
+                        time.sleep(max(0, min(0.25, window_end - time.monotonic())))
+                    guard()
                 else:
                     role = next(role for role in roles if role['kind'] == 'requester')
                     child = role_step(role)
@@ -833,13 +869,11 @@ def run_allocation(args, config):
                         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                             state.update(status='UNKNOWN', failure=state['failure'] or str(error))
                 state['wall_seconds'] = time.monotonic() - started
-                state['code_version'] = 'r128-phase-ids'
                 write_json(root / 'state.json', state)
                 target = args.deployment.parent / ('routes.json' if args.routes_only else 'allocation.json')
                 write_json(target, state)
             finally:
                 signal.signal(signal.SIGTERM, handler)
-        state['code_version'] = 'r127-phase-ids'
         return state
 
 
@@ -870,8 +904,6 @@ def main(argv=None):
         parser.error('allocation, finite bounded timeout and bound evidence path are required')
     try:
         config = load_frozen(args.deployment, args.configuration_sha256, args.boot_id, args.release_sha256)
-        import sys as _sys
-        print('NDNSF_ALLOCATION_CODE=r126-phase-ids', file=_sys.stderr, flush=True)
         result = audit_node(args, config) if args.audit_node else run_allocation(args, config)
     except (OSError, ValueError, RuntimeError, KeyError, StopIteration) as error:
         parser.exit(1, str(error) + '\n')

@@ -32,22 +32,50 @@ def identity(info):
             info.st_mtime_ns, info.st_ctime_ns)
 
 
-def locations(root, output_root):
+def locations(root, output_root, actor=None):
     root = Path(root).resolve(strict=True)
     config = read_json(root / 'd/deployment-real.json')
     host = socket.gethostname().split('.')[0]
     node, = [n for n in config['nodes'] if n['host'].split('.')[0] == host]
-    provider, = [a for a in config['actors']
-                 if a['kind'] == 'provider' and a['node'] == node['id']]
+    candidates = [a for a in config['actors']
+                  if a['kind'] == 'provider' and a['node'] == node['id']]
+    if actor is not None:
+        provider, = [a for a in candidates if a['id'] == actor] if any(
+            a['id'] == actor for a in candidates) else ()
+    elif len(candidates) == 1:
+        provider = candidates[0]
+    else:
+        raise ValueError('profile observer must select one Provider with --actor; candidates: ' +
+                         ','.join(a['id'] for a in candidates))
     clip = Path(config['requester']['wan_generation']['output_directory'])
     output = ((Path(output_root) if output_root is not None else clip.parents[1]) /
               'profiles' / provider['id'])
     return root, config, node, provider, output
 
 
+def providerDevice(provider, observed):
+    """Return the GPU allocation entry this Provider owns on its node."""
+    devices = observed['devices']
+    resources = provider.get('resources') or {}
+    allocations = [value for value in resources.get('gpu_devices', [])
+                   if isinstance(value, str) and value.startswith('allocated:')]
+    if not allocations:
+        # Legacy one-Provider-per-GPU receipts carry the single observed device
+        # directly and do not need an allocated:<slot> binding.
+        if len(devices) != 1:
+            raise ValueError('profile observer cannot bind one Provider to several devices')
+        return devices[0]
+    if len(allocations) != 1:
+        raise ValueError('profile observer requires exactly one allocated device per Provider')
+    index = int(allocations[0].split(':', 1)[1])
+    if not 0 <= index < len(devices):
+        raise ValueError('profile observer allocation index exceeds the observed devices')
+    return devices[index]
+
+
 def capture(root, timeout=9000, max_bytes=2 << 30, max_profiles=8192, output_root=None,
-            compress=False, max_stored_bytes=None):
-    root, config, node, provider, output = locations(root, output_root)
+            compress=False, max_stored_bytes=None, actor=None):
+    root, config, node, provider, output = locations(root, output_root, actor)
     deployment = config['deployment_id']
     host = socket.gethostname().split('.')[0]
     actor = provider['id']
@@ -84,7 +112,7 @@ def capture(root, timeout=9000, max_bytes=2 << 30, max_profiles=8192, output_roo
                 if (str(observed['job_id']) != job or
                         observed['host'].split('.')[0] != host):
                     raise ValueError('profile observer GPU receipt binding differs')
-                device, = observed['devices']
+                device = providerDevice(provider, observed)
                 gpu = device['uuid']
                 if not gpu.startswith('GPU-'):
                     raise ValueError('profile observer requires a GPU UUID')
@@ -197,8 +225,8 @@ def capture(root, timeout=9000, max_bytes=2 << 30, max_profiles=8192, output_roo
 
 
 def verify(root, max_bytes=2 << 30, max_profiles=8192, output_root=None,
-           compress=False, max_stored_bytes=None):
-    root, config, node, provider, output = locations(root, output_root)
+           compress=False, max_stored_bytes=None, actor=None):
+    root, config, node, provider, output = locations(root, output_root, actor)
     actor = provider['id']
     operation = read_json(root / 'd/state' / config['deployment_id'] / 'state.json')
     evidence = root / 'd/evidence' / config['deployment_id'] / operation['boot_id']
@@ -206,7 +234,7 @@ def verify(root, max_bytes=2 << 30, max_profiles=8192, output_root=None,
     if (str(observed['job_id']) != str(operation['job_reference']['job_id']) or
             observed['host'].split('.')[0] != socket.gethostname().split('.')[0]):
         raise ValueError('archive verification GPU receipt binding differs')
-    device, = observed['devices']
+    device = providerDevice(provider, observed)
     total = 0
     stored = 0
     storage_limit = max_bytes if max_stored_bytes is None else max_stored_bytes
@@ -275,6 +303,7 @@ def main():
                         help='preserve raw SHA-256 using gzip; at most 256 MiB per source profile')
     parser.add_argument('--max-stored-bytes', type=int,
                         help='archive disk budget; defaults to the uncompressed --max-bytes budget')
+    parser.add_argument('--actor', help='Provider id when one node hosts several Providers')
     args = parser.parse_args()
     if not (0 < args.timeout <= 86400 and 0 < args.max_bytes <= 64 << 30 and
             0 < args.max_profiles <= 200000 and
@@ -282,10 +311,10 @@ def main():
         parser.error('observer deadline or capacity is outside its supported bounds')
     if args.verify_only:
         verify(args.operation_root, args.max_bytes, args.max_profiles, args.output_root,
-               args.compress, args.max_stored_bytes)
+               args.compress, args.max_stored_bytes, args.actor)
     else:
         capture(args.operation_root, args.timeout, args.max_bytes, args.max_profiles,
-                args.output_root, args.compress, args.max_stored_bytes)
+                args.output_root, args.compress, args.max_stored_bytes, args.actor)
 
 
 if __name__ == '__main__':

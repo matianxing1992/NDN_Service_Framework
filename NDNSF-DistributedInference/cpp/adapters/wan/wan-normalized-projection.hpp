@@ -29,7 +29,8 @@ struct NormalizedProjectionLayout
  */
 NormalizedProjectionLayout
 lowerNormalizedProjection(const onnx::ModelProto& source, std::uint64_t headWidth,
-                           const WanInitializerAccess& material = {});
+                           const WanInitializerAccess& material = {},
+                           std::optional<std::uint64_t> firstRankHeads = std::nullopt);
 
 } // namespace ndnsf::di::wan
 

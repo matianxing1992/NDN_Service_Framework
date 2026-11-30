@@ -5,6 +5,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/wan/wan-umt5.hpp"
 
 #include <array>
+#include <cstdint>
 #include <initializer_list>
 #include <map>
 #include <stdexcept>
@@ -67,10 +68,41 @@ writeWanCheckpointOracleFixture(const std::filesystem::path& root);
 /** Write the same three tiny canonical graphs for TP, PP and both Hybrid layouts.
  * Return the fixture identity, component catalogs and the per-mode role groups.
  */
+/** Geometry of one generated Wan-video fixture.
+ *
+ * The default layout is the tiny fixture that keeps every runtime path
+ * (planning, splitting, encryption, manifests, cleanup) but produces a few
+ * kilobytes of response.  A wire layout keeps the same graph structure and
+ * keeps the weights tiny; only the latent geometry grows so the decoded video
+ * response reaches a real deployment's wire size and segment count, which lets
+ * MiniNDN cover large-response, multi-group manifest and fetch-budget behavior
+ * locally.
+ */
+struct WanFixtureLayout
+{
+  int latentFrames = 3;
+  int latentHeight = 4;
+  int latentWidth = 4;
+  int videoTokens = 12;
+  int keyTileTokens = 3;
+  int outputFrames = 9;
+  int outputHeight = 32;
+  int outputWidth = 32;
+  std::size_t attentionBudgetBytes = 64U << 10;
+  std::uint64_t maxPayloadBytes = 128ULL << 10;
+  std::uint64_t byteLimitBytes = 32ULL << 20;
+  std::uint64_t assemblyLimitBytes = 64ULL << 20;
+};
+
+WanFixtureLayout
+wireLayout320p();
+
 NativeJson
 writeWanVideoFixture(const std::filesystem::path& root, const ndn::Name& requester,
                      const ndn::Name& service, const std::string& protectionEpoch,
-                     bool tileDit = false);
+                     bool tileDit = false, bool alternateDecoder = false,
+                     bool proportionalLayout = false, bool chunkedVae = false,
+                     const WanFixtureLayout& layout = WanFixtureLayout{});
 
 } // namespace ndnsf::di::wan::fixture
 

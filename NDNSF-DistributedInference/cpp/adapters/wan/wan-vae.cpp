@@ -1076,6 +1076,8 @@ connectVaeDecoder(const VaeConvTile& latentTile, const VaeDecoderParameters& par
   for (auto& [id, stage] : stages) {
     if (id.empty() || id.find('/') != std::string::npos || !ids.insert(id).second)
       throw std::invalid_argument("invalid or duplicate Wan VAE stage ID");
+    if (id == "decoder.upsamples.2" && p.outputPatchSize == 2)
+      result.thirdUpsampleBegin = static_cast<std::size_t>(graph.node_size());
     hidden = composer.addStage(std::move(stage), "decoder/" + id + "/", hidden);
     if (id == "decoder.middle.2")
       result.decoderMiddleEnd = static_cast<std::size_t>(graph.node_size());
@@ -1438,6 +1440,16 @@ composeVaeClip(const VaeStageLayout& first, const VaeStageLayout& later,
   std::map<std::string, TensorPort> history;
   std::vector<TensorPort> frames;
   const bool pipeline = first.decoderMiddleEnd && (latentFrames == 1 || later.decoderMiddleEnd);
+  const bool threeStages = pipeline && first.thirdUpsampleBegin &&
+                           (latentFrames == 1 || later.thirdUpsampleBegin);
+  const auto addStage = [&] (const VaeStageLayout& phase, std::size_t node) {
+    if (!pipeline)
+      return;
+    const std::size_t stage = node >= *phase.decoderMiddleEnd;
+    result.pipelineStageByNode.push_back(stage);
+    if (threeStages)
+      result.threeStageByNode.push_back(stage + (node >= *phase.thirdUpsampleBegin));
+  };
   for (std::int64_t index = 0; index < latentFrames; ++index) {
     const bool initial = index == 0;
     const auto& phase = initial ? first : later;
@@ -1450,6 +1462,7 @@ composeVaeClip(const VaeStageLayout& first, const VaeStageLayout& later,
     const auto slice = static_cast<std::uint64_t>(graph.node_size());
     emit("Slice", latent.name, {clip.name, prefix + "start", prefix + "end", "time-axis"});
     if (pipeline) result.pipelineStageByNode.push_back(0);
+    if (threeStages) result.threeStageByNode.push_back(0);
     result.entries.emplace(prefix + "slice", OnnxEntryCut{{slice}, {clip}, {latent}});
 
     auto bindings = initial ? materialFirst : materialLater;
@@ -1471,10 +1484,7 @@ composeVaeClip(const VaeStageLayout& first, const VaeStageLayout& later,
         ints(id + "/shape", shape);
         const auto zero = static_cast<std::uint64_t>(graph.node_size());
         emit("ConstantOfShape", id, {id + "/shape"});
-        if (pipeline) {
-          const auto ownerNode = phase.entries.at(entry.entryId).nodeIndices.at(0);
-          result.pipelineStageByNode.push_back(ownerNode >= *phase.decoderMiddleEnd);
-        }
+        addStage(phase, phase.entries.at(entry.entryId).nodeIndices.at(0));
         zerosByEntry[entry.entryId].emplace(in, zero);
       }
       bindings.emplace(in, value.name);
@@ -1512,9 +1522,10 @@ composeVaeClip(const VaeStageLayout& first, const VaeStageLayout& later,
     onnx::GraphProto fragment;
     *fragment.mutable_node() = source.node();
     appendFragment(graph, std::move(fragment), prefix, bindings);
+    result.latentChunkEnds.push_back(static_cast<std::size_t>(graph.node_size()));
     if (pipeline) {
       for (std::size_t node = 0; node < static_cast<std::size_t>(source.node_size()); ++node)
-        result.pipelineStageByNode.push_back(node >= *phase.decoderMiddleEnd);
+        addStage(phase, node);
     }
     auto rgb = initial ? firstRgb : laterRgb;
     rgb.name = prefix + rgb.name;
@@ -1527,6 +1538,7 @@ composeVaeClip(const VaeStageLayout& first, const VaeStageLayout& later,
   const auto node = static_cast<std::uint64_t>(graph.node_size());
   auto* axis = emit("Concat", rgb.name, sources)->add_attribute();
   if (pipeline) result.pipelineStageByNode.push_back(1);
+  if (threeStages) result.threeStageByNode.push_back(2);
   axis->set_name("axis");
   axis->set_type(onnx::AttributeProto::INT);
   axis->set_i(2);
@@ -1593,12 +1605,36 @@ lowerWan22VaeClip(const WanCheckpoint& checkpoint, const VaeConvTile& tile,
 }
 
 OnnxParallelPlan
-makeVaePipelinePlan(const VaeStageLayout& layout, const std::array<NativeStageLayout, 2>& stages)
+makeVaePipelinePlan(const VaeStageLayout& layout, const std::vector<NativeStageLayout>& stages)
 {
-  if (layout.pipelineStageByNode.empty() || stages[0].degree() != 1 || stages[1].degree() != 1)
-    throw std::invalid_argument("Wan VAE PP needs two single-unit stages and the decoder middle cut");
+  const auto& stageByNode = stages.size() == 3 ? layout.threeStageByNode : layout.pipelineStageByNode;
+  if (stageByNode.empty() || stages.size() < 2 || stages.size() > 3 ||
+      std::any_of(stages.begin(), stages.end(), [] (const auto& stage) { return stage.degree() != 1; }))
+    throw std::invalid_argument("Wan VAE PP needs two or three single-unit stages and legal cuts");
   const auto ranked = makeVaeTensorParallelPlan(layout, {"decoder", {}, {"rank0", "rank1"}});
-  return makeStagedEntryPlan(layout.model.graph(), ranked, stages, layout.pipelineStageByNode);
+  return makeStagedEntryPlan(layout.model.graph(), ranked, stages, stageByNode);
+}
+
+OnnxParallelPlan
+makeVaeChunkedPlan(const VaeStageLayout& layout, const NativeStageLayout& stage)
+{
+  const auto& graph = layout.model.graph();
+  const auto nodes = static_cast<std::size_t>(graph.node_size());
+  const auto& ends = layout.latentChunkEnds;
+  if (stage.degree() != 1 || ends.empty() || ends.back() + 1 != nodes)
+    throw std::invalid_argument("Wan chunked VAE requires one Provider and a complete clip");
+  std::vector<std::size_t> regionByNode(nodes, ends.size());
+  std::size_t begin = 0;
+  for (std::size_t chunk = 0; chunk < ends.size(); ++chunk) {
+    const auto end = ends[chunk];
+    if (end <= begin || end >= nodes)
+      throw std::invalid_argument("Wan VAE chunk bounds are out of order");
+    std::fill(regionByNode.begin() + begin, regionByNode.begin() + end, chunk);
+    begin = end;
+  }
+  const auto ranked = makeVaeTensorParallelPlan(layout, {"decoder", {}, {"rank0", "rank1"}});
+  return makeStagedEntryPlan(graph, ranked, {stage}, regionByNode,
+                            std::vector<std::size_t>(ends.size() + 1, 0));
 }
 
 } // namespace ndnsf::di::wan

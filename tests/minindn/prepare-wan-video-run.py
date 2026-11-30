@@ -53,9 +53,10 @@ def installed_ledger(prefix, file_digest, capture_fixture_trace, local_model_cac
 
 
 def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_disk_mib,
-            capture_fixture_trace, tile_dit=False, tensor_segment_bytes=None,
+            capture_fixture_trace, tile_dit=False, tensor_segment_bytes=None, wire_320p=False,
             checkpoint_workload=None, local_model_cache=False, vae_no_progress_ms=None,
-            slurm_placement=None):
+            slurm_placement=None, proportional_layout=False, chunked_vae=False,
+            child_timeout_ms=None, generation_timeout_ms=None):
     if exact_packet_disk_mib is None:
         exact_packet_disk_mib = 0
         if checkpoint_workload and mode != 'single':
@@ -90,6 +91,12 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
         build_command = [str(builder), str(workload), requester, network['service'], epoch]
         if tile_dit:
             build_command.append('--tile-dit')
+        if proportional_layout:
+            build_command.append('--proportional-layout')
+        if chunked_vae:
+            build_command.append('--chunked-vae')
+        if wire_320p:
+            build_command.append('--wire-320p')
         if image_command is not None:
             # The native exporter commits with RENAME_NOREPLACE. Keep that
             # commit on the owner node before copying the finished fixture.
@@ -112,10 +119,33 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
         workload.mkdir(mode=0o700)
         write_json(workload / 'fixture.json', fixture)
     layout = fixture['modes'][mode]
-    count = max(sum(map(len, row['stages'])) for row in layout.values())
+    roles_by_component = [sum(layout[component]['stages'], []) for component in COMPONENTS]
+    roles = [role for group in roles_by_component for role in group]
+    if len(set(roles)) != len(roles):
+        raise ValueError('Wan workload contains duplicate component roles')
+    by_slot = {role: slot for group in roles_by_component for slot, role in enumerate(group)}
+    if checkpoint_workload is not None and 'provider_slots' in fixture:
+        by_slot = fixture['provider_slots']
+        if (not isinstance(by_slot, dict) or set(by_slot) != set(roles) or
+                any(type(slot) is not int or not 0 <= slot < len(PROVIDERS)
+                    for slot in by_slot.values())):
+            raise ValueError('Wan workload Provider slots must cover all component roles')
+        if any(len({by_slot[role] for role in group}) != len(group)
+               for group in roles_by_component):
+            raise ValueError('Wan component roles require distinct Provider slots')
+    count = max(by_slot.values(), default=-1) + 1
+    if not 1 <= count <= len(PROVIDERS):
+        raise ValueError('Wan fixture exceeds the supported Provider count')
+    if set(by_slot.values()) != set(range(count)):
+        raise ValueError('Wan workload Provider slots must be contiguous from zero')
+    if slurm_placement is not None:
+        if slurm_placement.get('provider_slots') is not None:
+            if len(slurm_placement['provider_slots']) != count:
+                raise ValueError('Wan provider slots must cover every Provider once')
+        elif len(slurm_placement['nodes']) != count:
+            raise ValueError('Slurm placement requires one node per Wan Provider in the fixture')
     providers = ['provider-' + str(rank) for rank in range(count)]
-    by_role = {role: providers[rank] for component in COMPONENTS
-               for rank, role in enumerate(sum(layout[component]['stages'], []))}
+    by_role = {role: providers[slot] for role, slot in by_slot.items()}
     provider_roles = {provider: [role for role, actor in by_role.items() if actor == provider]
                       for provider in providers}
 
@@ -299,7 +329,9 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
                    provider_names=[identities[role] for role in providers],
                    adapter_composition_digest=identity, task_descriptor_digest=identity,
                    input_layout_digest=identity, security_policy_digest=digest(policy.read_bytes()),
-                   timeout_ms=180000, ack_timeout_ms=2000, max_candidates=1, max_policy_ms=5000)
+                   timeout_ms=child_timeout_ms or (900000 if wire_320p else 180000),
+                   ack_timeout_ms=2000,
+                   max_candidates=1, max_policy_ms=5000)
 
     def requester_config(component):
         catalog, base = catalogs[component]
@@ -339,10 +371,11 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
             'guidance', 'seed', 'positive_tokens', 'negative_tokens')}
     clip_parent = root / ('clips' if slurm_placement is not None else 'evidence')
     wan.update(output_directory=str(clip_parent / 'clip'), generation_id='wan-video-' + mode,
-               timeout_ms=86400000 if checkpoint_workload else 900000,
+               timeout_ms=generation_timeout_ms or (
+                   86400000 if checkpoint_workload else 900000),
                inline_limit_bytes=inline_limit)
     if checkpoint_workload:
-        request['timeout_ms'] = 3600000
+        request['timeout_ms'] = child_timeout_ms or 3600000
         if mode != 'single':
             # A real VAE edge can exceed the default 4096 segments.
             request['max_segments'] = 16384
@@ -469,8 +502,18 @@ def main():
     parser.add_argument('--tensor-segment-bytes', type=int)
     parser.add_argument('--vae-no-progress-ms', type=int,
                         help='override the checkpoint decoder request no-progress interval')
+    parser.add_argument('--child-timeout-ms', type=int,
+                        help='override one child request budget (max 3600000, the grant TTL cap)')
+    parser.add_argument('--generation-timeout-ms', type=int,
+                        help='override the whole generation budget (max 259200000)')
     parser.add_argument('--capture-fixture-trace', action='store_true')
     parser.add_argument('--tile-dit', action='store_true')
+    parser.add_argument('--wire-320p', action='store_true',
+                        help='tiny fixture with real 320p wire geometry (24x320x320 response)')
+    parser.add_argument('--proportional-layout', action='store_true',
+                        help='use the tiny fixture with a later PP cut and unequal PP-to-TP ranks')
+    parser.add_argument('--chunked-vae', action='store_true',
+                        help='use the tiny PP fixture with local VAE chunk execution')
     parser.add_argument('--local-model-cache', action='store_true')
     parser.add_argument('--slurm-placement', type=Path,
                         help='JSON with platform, release, and one node per Provider')
@@ -484,24 +527,51 @@ def main():
     if args.vae_no_progress_ms is not None:
         if not args.checkpoint_workload or not 0 < args.vae_no_progress_ms <= 3600000:
             parser.error('--vae-no-progress-ms requires a checkpoint and must be in [1, 3600000]')
+    if args.child_timeout_ms is not None and not 0 < args.child_timeout_ms <= 3600000:
+        parser.error('--child-timeout-ms must be in [1, 3600000]')
+    if args.generation_timeout_ms is not None and not 0 < args.generation_timeout_ms <= 259200000:
+        parser.error('--generation-timeout-ms must be in [1, 259200000]')
+    if args.proportional_layout and (args.checkpoint_workload or args.tile_dit or
+                                   args.mode not in ('pp', 'pp-tp')):
+        parser.error('--proportional-layout requires a tiny pp or pp-tp fixture without --tile-dit')
+    if args.wire_320p and (args.checkpoint_workload or args.proportional_layout or
+                           args.chunked_vae or args.tile_dit or not args.mode):
+        parser.error('--wire-320p applies only to the generated tiny fixture')
+    if args.chunked_vae and (args.checkpoint_workload or args.tile_dit or
+                            args.proportional_layout or args.mode != 'pp'):
+        parser.error('--chunked-vae requires a tiny pp fixture without other fixture options')
     os.umask(0o077)
     placement = None
     if args.slurm_placement:
         if not args.local_model_cache or not args.mode or args.warm_from:
             parser.error('--slurm-placement requires a cold --mode and --local-model-cache')
         placement = json.loads(args.slurm_placement.read_bytes())
-        if not isinstance(placement, dict) or set(placement) != {'platform', 'release', 'nodes'}:
+        if (not isinstance(placement, dict) or
+                not {'platform', 'release', 'nodes'} <= set(placement) or
+                set(placement) - {'platform', 'release', 'nodes', 'provider_slots'}):
             parser.error('Slurm placement requires platform, release, and nodes')
         if placement['platform'].get('kind') != 'slurm-apptainer':
             parser.error('Slurm placement requires platform.kind=slurm-apptainer')
-        count = {'single': 1, 'tp': 2, 'pp': 2, 'pp-tp': 3, 'tp-pp': 3}[args.mode]
         nodes = placement['nodes']
-        if not isinstance(nodes, list) or len(nodes) != count:
-            parser.error('Slurm placement requires one node per Wan Provider')
-        if any(node.get('gpu_devices') != ['allocated:0'] for node in nodes):
-            parser.error('Tiger Wan requires one allocated GPU per Provider')
+        if (not isinstance(nodes, list) or not 1 <= len(nodes) <= len(PROVIDERS) or
+                any(not isinstance(node, dict) for node in nodes)):
+            parser.error('Slurm placement requires a valid Wan Provider node list')
+        gpu_count = placement['platform'].get('slurm', {}).get('gpu', {}).get('count')
+        expected_devices = ['allocated:' + str(index) for index in range(gpu_count or 0)]
+        if any(node.get('gpu_devices') != expected_devices for node in nodes):
+            parser.error('Tiger Wan requires the node GPU devices declared by the platform')
+        slots = placement.get('provider_slots')
+        if slots is not None and (not isinstance(slots, list) or not slots or
+                                  any(not isinstance(slot, list) or len(slot) != 2 or
+                                      any(type(value) is not int for value in slot) or
+                                      not 0 <= slot[0] < len(nodes) or
+                                      not 0 <= slot[1] < len(expected_devices)
+                                      for slot in slots)):
+            parser.error('Tiger Wan provider slots must map each Provider to one node GPU')
+        if slots is not None and len({(slot[0], slot[1]) for slot in slots}) != len(slots):
+            parser.error('Tiger Wan provider slots must not reuse one node GPU')
     if args.warm_from:
-        if args.exact_packet_disk_mib is not None or any((
+        if args.wire_320p or args.exact_packet_disk_mib is not None or any((
                 args.prefix, args.builder, args.output, args.mode,
                 args.capture_fixture_trace, args.tile_dit, args.local_model_cache,
                 args.tensor_segment_bytes,
@@ -519,8 +589,11 @@ def main():
                       args.mode, args.namespace, args.inline_limit_bytes,
                       args.exact_packet_disk_mib, args.capture_fixture_trace, args.tile_dit,
                       args.tensor_segment_bytes,
+                      args.wire_320p,
                       args.checkpoint_workload.resolve() if args.checkpoint_workload else None,
-                      args.local_model_cache, args.vae_no_progress_ms, placement))
+                      args.local_model_cache, args.vae_no_progress_ms, placement,
+                      args.proportional_layout, args.chunked_vae,
+                      args.child_timeout_ms, args.generation_timeout_ms))
 
 
 if __name__ == '__main__':

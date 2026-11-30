@@ -5451,7 +5451,9 @@ def test_native_launch_preserves_physical_mask_and_offers_logical_cuda(node_cont
     assert argv[argv.index('--offer-device') + 1] == 'cuda:0'
 
 
-def test_allocation_roles_receive_their_own_stop_grace(ops, monkeypatch, tmp_path):
+@pytest.mark.parametrize('advertised_grace', [None, 20_000])
+def test_allocation_roles_receive_their_own_stop_grace(ops, monkeypatch, tmp_path,
+                                                       advertised_grace):
     module = importlib.import_module('_spec217_ops.allocation')
     roles = [{'id': name} for name in ('nfd.worker', 'provider-1')]
     state = {'roles': roles}
@@ -5468,7 +5470,14 @@ def test_allocation_roles_receive_their_own_stop_grace(ops, monkeypatch, tmp_pat
 
     def poll(role_id):
         started = stop_times.get(role_id)
-        return 0 if started is not None and now - started >= 6.0 else None
+        duration = 16.0 if advertised_grace and role_id == 'provider-1' else 6.0
+        return 0 if started is not None and now - started >= duration else None
+
+    def read_role(args, role, **kwargs):
+        launches = []
+        if advertised_grace and role['id'] == 'provider-1':
+            launches.append(dict(id=role['id'], kind='provider', stop_grace_ms=advertised_grace))
+        return dict(status='SERVICES_READY', launches=launches)
 
     for role in roles:
         role_root = tmp_path / role['id']
@@ -5479,7 +5488,7 @@ def test_allocation_roles_receive_their_own_stop_grace(ops, monkeypatch, tmp_pat
                 for role in roles}
     monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic=lambda: now, sleep=sleep))
     monkeypatch.setattr(module, 'write_json', write_stop)
-    monkeypatch.setattr(module, 'read_role', lambda *args, **kwargs: {'status': 'SERVICES_READY'})
+    monkeypatch.setattr(module, 'read_role', read_role)
     monkeypatch.setattr(module, '_receipt_path',
                         lambda args, role, **kwargs: tmp_path / role['id'] / 'receipt.json')
 
@@ -5490,6 +5499,8 @@ def test_allocation_roles_receive_their_own_stop_grace(ops, monkeypatch, tmp_pat
         {'role_id': 'nfd.worker', 'status': 'EXITED'},
     ]
     assert now > module._ROLE_STOP_GRACE_SECONDS
+    if advertised_grace:
+        assert stop_times['nfd.worker'] - stop_times['provider-1'] >= 16.0
 
 
 @pytest.fixture
@@ -5951,6 +5962,63 @@ def test_external_requester_is_rejected_before_any_allocation_process(allocation
     with pytest.raises(module.cluster.ClusterError, match='OWNED_FINITE_REQUESTER_REQUIRED'):
         module.run_allocation(args, config)
     assert not events.exists() and not children
+
+
+def test_external_requester_window_owns_services_and_closes_without_requester(allocation_facility):
+    config, module, args, _, events, children = allocation_facility
+    requester = next(actor for actor in config['actors'] if actor['kind'] == 'requester')
+    requester['external'] = True
+    config['service_window_seconds'] = args.timeout
+    with pytest.raises(module.cluster.ClusterError, match='SERVICE_WINDOW_EXCEEDS_BUDGET'):
+        module.run_allocation(args, config)
+    assert not events.exists() and not children
+
+    config['service_window_seconds'] = 1
+    result = module.run_allocation(args, config)
+    assert result['status'] == 'STOPPED'
+    assert result['execution'] == 'COMPLETE' and result['failure'] is None
+    assert result['readiness'] == 'OWNED_SERVICES_READY'
+    window = module._private_json(args.deployment.parent / 'service-window.json')
+    assert result['service_window'] == window
+    assert window['seconds'] == 1 and window['job_id'] == '12345'
+    assert window['boot_id'] == args.boot_id and window['configuration_sha256'] == args.configuration_sha256
+    rows = [json.loads(line) for line in events.read_text().splitlines()]
+    assert ['role', requester['id']] not in rows
+    assert ['audit', 'final'] in rows
+    assert all(item['status'] == 'ZERO' and not item.get('forced') for item in result['cleanup'])
+    assert all(child.poll() is not None for child in children)
+
+
+@pytest.mark.parametrize('case', ['valid', 'owned-requester', 'missing-provider-root'])
+def test_slurm_external_window_binds_provider_source_cache(ops, deployment, case):
+    parser, _ = ops
+    root, config = deployment
+    _tiger_config(root, config)
+    requester = next(actor for actor in config['actors'] if actor['kind'] == 'requester')
+    if case != 'owned-requester':
+        for field in ('node', 'credential_home', 'resources', 'parameters'):
+            requester.pop(field, None)
+        requester['external'] = True
+        config['requester'] = {}
+    config['service_window_seconds'] = 10
+    config['requester_edge'] = dict(node=config['nodes'][0]['id'], peer_ipv4='192.0.2.2')
+    config['platform']['source_cache_objects'] = '/var/tmp/edge-local-objects'
+    providers = [actor for actor in config['actors'] if actor['kind'] == 'provider']
+    if case != 'missing-provider-root':
+        for actor in providers:
+            actor.setdefault('parameters', {})['cache-compatibility-source-dir'] = '/remote/source-cache'
+    path = write_config(root, config)
+    if case != 'valid':
+        message = 'requires an external Requester' if case == 'owned-requester' else 'explicit Provider cache root'
+        with pytest.raises(parser.DeploymentConfigError, match=message):
+            parser.load_deployment(path)
+    else:
+        frozen = parser.load_deployment(path)
+        assert frozen['requester_edge'] == config['requester_edge']
+        actor = next(actor for actor in frozen['actors'] if actor['kind'] == 'provider')
+        container = importlib.import_module('_spec217_ops.container')
+        overlays = container._source_cache_overlays(frozen, actor['kind'], actor)
+        assert overlays == {Path('/remote/source-cache/objects'): Path('/var/tmp/edge-local-objects')}
 
 
 def _gpu_event(config, args, role_id, visible=None, visibility='0,1'):
@@ -6561,6 +6629,44 @@ def test_inner_management_checks_native_route_readback(node_container, monkeypat
     assert result['status'] == 'STOPPED' and result['host_audit'] == 'UNKNOWN'
 
 
+@pytest.mark.parametrize('case', ['verified', 'ambiguous', 'wrong-local', 'wrong-nexthop'])
+def test_requester_edge_binds_only_unique_inbound_face(ops, monkeypatch, case):
+    node_module = importlib.import_module('_spec217_ops.node')
+    monkeypatch.setattr(node_module.time, 'sleep', lambda seconds: None)
+    config = dict(requester_edge=dict(node='edge', peer_ipv4='192.0.2.9'),
+                  network=dict(group='/test/group'),
+                  actors=[dict(kind='requester', identity='/test/user')])
+    node = dict(id='edge', nfd=dict(address='192.0.2.5', port=6363))
+    calls = []
+
+    def run(argv, **options):
+        calls.append(argv)
+        if argv == ['face', 'list']:
+            local = '59600' if case == 'wrong-local' else '6363'
+            face = 'faceid=258 remote=tcp4://192.0.2.9:33223 local=tcp4://192.0.2.5:' + local + '\n'
+            return face + (face.replace('258', '259').replace('33223', '33224')
+                           if case == 'ambiguous' else '')
+        if argv[:2] == ['route', 'add']:
+            assert argv[-2:] == ['nexthop', '258']
+            return ''
+        assert argv[:3] == ['route', 'show', 'prefix'] and options['allow_route_not_found']
+        return 'prefix=' + argv[-1] + ' nexthop=' + ('259' if case == 'wrong-nexthop' else '258')
+
+    if case == 'verified':
+        observed = node_module._bind_requester_edge(config, node, run, lambda: None)
+        assert observed == dict(node='edge', face_id=258, remote='tcp4://192.0.2.9:33223',
+                                local='tcp4://192.0.2.5:6363', prefixes=['/test/user', '/test/group'])
+        assert calls.count(['route', 'show', 'prefix', '/test/user']) == 1
+        assert calls.count(['route', 'show', 'prefix', '/test/group']) == 1
+    else:
+        expected = {'ambiguous': 'FACE_AMBIGUOUS', 'wrong-local': 'FACE_NOT_FOUND',
+                    'wrong-nexthop': 'ROUTE_READBACK_MISSING'}
+        with pytest.raises(node_module.cluster.ClusterError, match='REQUESTER_EDGE_' + expected[case]):
+            node_module._bind_requester_edge(config, node, run, lambda: None)
+        if case != 'wrong-nexthop':
+            assert all(call == ['face', 'list'] for call in calls)
+
+
 @pytest.mark.parametrize('code,message,allowed', [
     (6, 'Route not found', True), (6, 'RIB dataset failed', True),
     (7, 'Route not found', True), (6, 'Route not found', False), (0, 'ready', False)])
@@ -6616,13 +6722,18 @@ def test_tiger_submit_check_does_not_read_remote_credentials(ops, deployment):
                                   'early-zero-exit', 'early-bool-exit', 'early-float-exit',
                                   'early-none-exit', 'early-foreign-owner', 'early-open-role',
                                   'early-complete', 'early-forced', 'early-survivor',
-                                  'early-missing-final', 'repo-startup-failure', 'repo-complete-missing'])
+                                  'early-missing-final', 'repo-startup-failure', 'repo-complete-missing',
+                                  'service-window', 'service-window-foreign'])
 def test_slurm_snapshot_consumes_bound_closeout_without_runtime_inputs(node_container, monkeypatch, change):
     """Receipt admission only: no assertion about synthetic native inference results."""
     config, container, frozen, _, run = node_container
     if change == 'external':
         next(actor for actor in config['actors'] if actor['kind'] == 'controller')['external'] = True
     assert run('--actor', 'p0').returncode == 0
+    if change.startswith('service-window'):
+        next(actor for actor in config['actors'] if actor['kind'] == 'requester')['external'] = True
+        config['service_window_seconds'] = 10
+        container.cluster.write_json(frozen, config)
     if change.startswith('repo-'):
         config['operation'] = 'repo-benchmark'
         config['repo_benchmark'] = {'repetitions': 3}
@@ -6756,16 +6867,24 @@ def test_slurm_snapshot_consumes_bound_closeout_without_runtime_inputs(node_cont
             container.cluster.write_json(root / 'nodes' / node['id'] / 'host-audit-final.json', audit)
     if change == 'wrong-job':
         allocation['job_id'] = '999'
-    if change == 'external':
+    if change == 'external' or change.startswith('service-window'):
         allocation['external_references'] = [dict(id=actor['id'], kind=actor['kind'], verification='NOT_PROBED')
                                              for actor in config['actors'] if actor['external']]
+    if change.startswith('service-window'):
+        window = dict(binding, seconds=10, ready_at=1.0)
+        allocation.update(service_window=window, readiness='OWNED_SERVICES_READY')
+        published = dict(window, boot_id='foreign') if change.endswith('foreign') else window
+        container.cluster.write_json(root / 'service-window.json', published)
     container.cluster.write_json(root / 'allocation.json', allocation)
     # Status/down must not re-admit missing model, release or image runtime inputs.
     Path(config['platform']['sif']).unlink()
     Path(config['release']['manifest']).unlink()
     result = backend.snapshot(state, timeout=2)
     assert result['oracle'] == 'NOT_RUN'
-    if change in ('complete', 'external', 'failed-request', 'early-native-exit') or partial:
+    if change == 'service-window':
+        assert result['status'] == 'EXTERNAL_UNVERIFIED' and result['actor_cleanup'] == 'ZERO'
+        assert result['requester'] == dict(completion='EXTERNAL_UNVERIFIED', exit_code=None)
+    elif change in ('complete', 'external', 'failed-request', 'early-native-exit') or partial:
         expected = ('FAILED' if partial else
                     {'complete': 'COMPLETE', 'external': 'EXTERNAL_UNVERIFIED',
                      'failed-request': 'FAILED', 'early-native-exit': 'FAILED'}[change])
@@ -7426,3 +7545,90 @@ def test_same_node_providers_require_distinct_gpu_devices(ops, deployment):
     providers[1]['resources']['gpu_devices'] = ['0']
     with pytest.raises(parser.DeploymentConfigError, match='shared device'):
         parser.load_deployment(write_config(root, config))
+def test_security_role_policy_ranges_are_enforced(ops, deployment):
+    # The range checks must key the unscoped security names; an earlier revision prefixed the lookup
+    # with "security." so every bound was silently skipped.
+    parser, _ = ops
+    root, config = deployment
+    security = config['security']
+    for name, value in (('requester_policy_max_lease_ms', 300001),
+                        ('provider_policy_max_lease_ms', 400000),
+                        ('requester_policy_revalidation_period_ms', 600001),
+                        ('provider_policy_revalidation_period_ms', 999)):
+        security[name] = value
+        with pytest.raises(parser.DeploymentConfigError):
+            parser.load_deployment(write_config(root, config))
+        security.pop(name)
+    security['requester_policy_max_lease_ms'] = 300000
+    security['provider_policy_max_lease_ms'] = 300000
+    security['requester_policy_revalidation_period_ms'] = 600000
+    security['provider_policy_revalidation_period_ms'] = 1000
+    parser.load_deployment(write_config(root, config))
+
+
+def test_apply_slurm_placement_supports_multi_gpu_provider_placement(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(ROOT / 'Experiments'))
+    spec = importlib.util.spec_from_file_location(
+        '_spec271_prepare_native_deployment',
+        ROOT / 'Experiments/prepare-native-deployment.py',
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    base_config = {
+        'network': {'group': '/spec271/group', 'routes': []},
+        'actors': [
+            {'id': 'controller', 'kind': 'controller', 'node': 'a', 'identity': '/spec271/ctrl',
+             'resources': {'cpus': 1, 'gpu_devices': [], 'allow_sharing': False}, 'parameters': {}},
+            {'id': 'requester', 'kind': 'requester', 'node': 'a', 'identity': '/spec271/req',
+             'resources': {'cpus': 1, 'gpu_devices': [], 'allow_sharing': False}, 'parameters': {}},
+            {'id': 'provider-0', 'kind': 'provider', 'node': 'a', 'identity': '/spec271/p0',
+             'resources': {'cpus': 2, 'gpu_devices': [], 'allow_sharing': False}, 'parameters': {}},
+            {'id': 'provider-1', 'kind': 'provider', 'node': 'b', 'identity': '/spec271/p1',
+             'resources': {'cpus': 2, 'gpu_devices': [], 'allow_sharing': False}, 'parameters': {}},
+            {'id': 'provider-2', 'kind': 'provider', 'node': 'c', 'identity': '/spec271/p2',
+             'resources': {'cpus': 2, 'gpu_devices': [], 'allow_sharing': False}, 'parameters': {}},
+        ],
+    }
+    placement = {
+        'platform': {'kind': 'slurm-apptainer', 'slurm': {'gpu': {'count': 2}}},
+        'release': {'prefix': '/opt/ndnsf-di/current', 'manifest': '/img/release.json'},
+        'nodes': [
+            {'id': 'gpu0', 'host': 'itiger03', 'cpus': 8, 'gpu_devices': ['allocated:0', 'allocated:1']},
+            {'id': 'gpu1', 'host': 'itiger06', 'cpus': 8, 'gpu_devices': ['allocated:0', 'allocated:1']},
+        ],
+        'provider_slots': [[0, 0], [0, 1], [1, 0]],
+    }
+
+    cfg = copy.deepcopy(base_config)
+    module.apply_slurm_placement(cfg, placement)
+    by_id = {actor['id']: actor for actor in cfg['actors']}
+    assert by_id['provider-0']['node'] == 'gpu0'
+    assert by_id['provider-0']['resources']['gpu_devices'] == ['allocated:0']
+    assert by_id['provider-1']['node'] == 'gpu0'
+    assert by_id['provider-1']['resources']['gpu_devices'] == ['allocated:1']
+    assert by_id['provider-2']['node'] == 'gpu1'
+    assert by_id['provider-2']['resources']['gpu_devices'] == ['allocated:0']
+    assert all(by_id[p]['parameters']['offer-backend'] == 'onnxruntime-cuda'
+               for p in ('provider-0', 'provider-1', 'provider-2'))
+    # Cross-node routes must cover actors on both nodes
+    route_pairs = {(r['from'], r['to'], r['prefix']) for r in cfg['network']['routes']}
+    assert ('gpu0', 'gpu1', '/spec271/p2') in route_pairs
+    assert ('gpu1', 'gpu0', '/spec271/p0') in route_pairs
+    assert ('gpu1', 'gpu0', '/spec271/p1') in route_pairs
+
+    # Reusing one device for two Providers must be rejected by the loader.
+    dup_placement = copy.deepcopy(placement)
+    dup_placement['provider_slots'] = [[0, 0], [0, 0], [1, 0]]
+    dup_path = tmp_path / 'duplicate-slots.json'
+    dup_path.write_text(json.dumps(dup_placement))
+    with pytest.raises(ValueError, match='PROVIDER_SLOT_REUSED'):
+        module.load_slurm_placement(dup_path)
+
+    # A slot index outside the node list must be rejected by the loader.
+    bad_node = copy.deepcopy(placement)
+    bad_node['provider_slots'] = [[0, 0], [0, 1], [9, 0]]
+    bad_path = tmp_path / 'invalid-slot.json'
+    bad_path.write_text(json.dumps(bad_node))
+    with pytest.raises(ValueError, match='PROVIDER_SLOTS_INVALID'):
+        module.load_slurm_placement(bad_path)

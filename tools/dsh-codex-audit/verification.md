@@ -1,5 +1,68 @@
 # Verification: dsh-codex-audit
 
+## 0.2.2 restore the composer dock button after the 0.2.0 regression (2026-11-28)
+
+- 0.2.0 merged the panel's two executable-path state slots into one `paths` state
+  but left the session-reset effect calling the removed `setPath('')`. React runs
+  that effect on mount, the ReferenceError unmounts the component tree, and the
+  composer's audit button disappears — the 0.2.0 dock was never visible.
+- The client tests rendered the component but stubbed `React.useEffect` out, so
+  they could not see a throwing effect. `test/client-lifecycle.test.js` now mounts
+  the dock with effects executing and re-runs their cleanups; reintroducing
+  `setPath('')` makes it fail. A second case statically rejects any `setX(...)`
+  call that neither `React.useState` nor a local helper declares.
+- Reverted the two speculative layout changes from 0.2.1 (a dock wrap rule and
+  hiding the built-in turns/steps pill): they were aimed at a width theory that
+  the crash explains, and the user asked not to hide the stats pill.
+- `node test/run.js` 101/101. Installed 0.2.2 and verified the served client
+  bundle rev changed and no longer contains `setPath(`.
+
+## 0.2.0 audit is no longer Codex-only (2026-11-28)
+
+- The audit card now selects models from two local agent CLI engines. Codex models
+  come from the existing `models_cache.json`; Antigravity models come from
+  `agy models` when the CLI is signed in, otherwise from a bundled list that the
+  panel marks as such. Model ids stay the plain slug, so stored settings and
+  history records migrate without rewriting. The record also stores the engine
+  and the display label.
+- Defaults: `gpt-6.2-sol` at `high` for Codex, `gemini-4-neon-high` at `high` for
+  Antigravity. The panel groups models by engine and renames the dock/card to AI 审计.
+- The Antigravity runner is `agy --print <prompt> --model <slug> --effort <level>
+  --json-schema <file> --output-format json --sandbox --disable-slash-commands`.
+  Its print-mode JSON envelope is parsed; a structured error keeps its own
+  classification (auth/quota/model/transient) and the record states that no
+  per-turn model observation is available instead of implying confirmation.
+- Verified: `node test/run.js` 99/99, including new cases for slug labels and
+  default efforts, `agy models` parsing (with ANSI and duplicate rows), signed-out
+  fallback marking, live-vs-bundled catalog replacement, envelope parsing and
+  classification, runner argument construction, `resolveAgy` order, and a host
+  test proving both engines reach the panel and each keeps its own effort list.
+- Real catalog on this host: 10 Codex models from `~/.codex/models_cache.json` and
+  33 Antigravity models from the bundled list, `agy.source = fallback` with the
+  sign-in notice. The installed 0.2.0 host runs `agy models` at startup (observed
+  at 12:01:08 and again after reinstall at 12:02:39), so the live host built the
+  same catalog.
+- Installed `dsh-codex-audit-0.2.0.tgz` into the Web profile. A same-version
+  reinstall is rejected as already installed, so the second packaging was applied
+  with `remove_bundle` then `install_bundle`; every installed `lib/` file now
+  matches the tracked source byte for byte and row `codex-audit` is active.
+- Not verified: a real Antigravity model request (the CLI on this host is not
+  signed in; it prints a Google authorization URL and waits), and the refreshed
+  Web panel rendering in the browser.
+
+## 0.1.25 accepts the 0.2.2 release-candidate line (2026-11-28)
+
+- The manifest pinned `engines.dsh` to `0.2.2-rc.1`, so DSH 0.2.2-rc.5 rejected
+  the installation with `incompatible-version`. `engines.dsh` is now
+  `^0.2.2-rc.1`; the storage, storage-domain and typert-protocol peers carry the
+  same range, Cordis stays `4.1.0`, and the lockfile resolves them to `0.2.2-rc.5`.
+- Compatibility evidence: a scratch copy installed the 0.2.2-rc.5 packages and
+  `node test/run.js` passed 84/84.
+- Installed `dsh-codex-audit-0.1.25.tgz` (`npm pack --ignore-scripts`) into the
+  Web profile. The manager reported `application: applied` with no warnings, and
+  row `codex-audit` reports `fiberPhase: active`. Not verified: a real Codex
+  audit and the refreshed Web panel.
+
 ## 0.1.17 migrate the pinned selection for existing sessions (2026-11-18)
 
 - An existing Web session still persisted `gpt-6.1-sol` after 0.1.16 was installed.

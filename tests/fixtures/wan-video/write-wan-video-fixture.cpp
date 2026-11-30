@@ -18,16 +18,23 @@ main(int argc, char** argv)
     }
   }
   const bool tileDit = argc == 6 && std::string_view(argv[5]) == "--tile-dit";
-  if (argc != 5 && !tileDit) {
+  const bool alternateDecoder = argc == 6 && std::string_view(argv[5]) == "--alternate-decoder";
+  const bool proportionalLayout = argc == 6 && std::string_view(argv[5]) == "--proportional-layout";
+  const bool chunkedVae = argc == 6 && std::string_view(argv[5]) == "--chunked-vae";
+  const bool wire320p = argc == 6 && std::string_view(argv[5]) == "--wire-320p";
+  if (argc != 5 && !tileDit && !alternateDecoder && !proportionalLayout && !chunkedVae &&
+      !wire320p) {
     std::cerr << "Usage: write-wan-video-fixture OUTPUT REQUESTER_NAME SERVICE_NAME EPOCH "
-                 "[--tile-dit]\n"
+                 "[--tile-dit | --alternate-decoder | --proportional-layout | --chunked-vae |"
+                 " --wire-320p]\n"
                  "       write-wan-video-fixture --checkpoint-oracle NEW_OUTPUT\n";
     return 2;
   }
   try {
     namespace fixture = ndnsf::di::wan::fixture;
     fixture::writeWanVideoFixture(argv[1], ndn::Name(argv[2]), ndn::Name(argv[3]), argv[4],
-                                  tileDit);
+                                  tileDit, alternateDecoder, proportionalLayout, chunkedVae,
+                                  wire320p ? fixture::wireLayout320p() : fixture::WanFixtureLayout{});
     std::cout << (std::filesystem::absolute(argv[1]) / "fixture.json").string() << '\n';
     return 0;
   }

@@ -36,11 +36,18 @@ def make_request(args):
     tokens = latent_frames * (height // 2) * (width // 2)
     padded = (tokens + 127) // 128 * 128
     component = args.component
+    if args.vae_chunked and (component != 'vae' or args.layout != 'single'):
+        raise ValueError('--vae-chunked requires --component vae --layout single')
     if args.layout == 'single':
         stages = [dict(id=component, roles=['/' + component + '/single'])]
     elif args.layout == 'tp':
         stages = [dict(id=component, roles=['/' + component + '/rank-0',
                                             '/' + component + '/rank-1'])]
+    elif args.layout == 'pp3':
+        if component != 'vae':
+            raise ValueError('pp3 requires the Wan2.2 VAE component')
+        stages = [dict(id='vae/' + name, roles=['/vae/' + name + '/rank-0'])
+                  for name in ('front', 'middle', 'back')]
     else:
         degrees = (1, 1)
         if component == 'dit':
@@ -62,12 +69,14 @@ def make_request(args):
     if component == 'dit':
         shards = {name: identity(sources[name]) for name in recipe['shards']}
         index = identity(sources['diffusion_pytorch_model.safetensors.index.json'])
-        # Match the Wan2.2 FP32 reference at block 29's self-attention key projection.
         geometry = dict(grid=dict(frames=latent_frames, height=height // 2, width=width // 2,
                                   padded_tokens=padded), heads=24, text_tokens=512,
                         video_key_tile=128, text_key_tile=128, prefix_blocks=15,
-                        score_bytes=512 << 20, rotary_bytes=256 << 20,
-                        fp64_self_key_projection_block=29)
+                        score_bytes=512 << 20, rotary_bytes=256 << 20)
+        if (args.frames, args.height, args.width) == (25, 704, 1280):
+            geometry['normalized_video_query_tile'] = 128
+        else:
+            geometry['fp64_self_key_projection_block'] = 29
     elif component == 'vae':
         row = recipe['converted_vae']
         shards = {row['file']: identity(row)}
@@ -92,9 +101,16 @@ def make_request(args):
     source_identity = digest({str(path.relative_to(checkout)): digest(path.read_bytes())
                              for directory in closure for path in sorted(directory.rglob('*'))
                              if path.suffix in ('.hpp', '.cpp')})
-    preparation = digest(dict(model=binding, stages=stages,
-                              max_exact_bundle_bytes=MAX_EXACT_BUNDLE_BYTES,
-                              source=source_identity, generator=digest(Path(__file__).read_bytes())))
+    preparation_input = dict(model=binding, stages=stages,
+                             max_exact_bundle_bytes=MAX_EXACT_BUNDLE_BYTES,
+                             source=source_identity, generator=digest(Path(__file__).read_bytes()))
+    if args.pipeline_weights is not None:
+        preparation_input['pipeline_weights'] = args.pipeline_weights
+    if args.tensor_rank_weights is not None:
+        preparation_input['tensor_rank_weights'] = args.tensor_rank_weights
+    if args.vae_chunked:
+        preparation_input['vae_chunked'] = True
+    preparation = digest(preparation_input)
     adapter = dict(name='wan', version='1', abi='wan-onnx-source-v1',
                    state_digest=source_identity, model_formats=['onnx'], tasks=['video-generation'],
                    backends=['onnxruntime'], precisions=['fp32'], graph_inspectable=True,
@@ -147,6 +163,12 @@ def make_request(args):
     request = dict(schema='ndnsf-di-wan-checkpoint-preparation-v1', component=component,
                    stages=stages, shards=shards, geometry=geometry, catalog=catalog,
                    max_exact_bundle_bytes=MAX_EXACT_BUNDLE_BYTES, timeout_ms=86400000)
+    if args.pipeline_weights is not None:
+        request['pipeline_weights'] = args.pipeline_weights
+    if args.tensor_rank_weights is not None:
+        request['tensor_rank_weights'] = args.tensor_rank_weights
+    if args.vae_chunked:
+        request['vae_chunked'] = True
     if index is not None:
         request['index'] = index
     return request
@@ -157,7 +179,14 @@ def main():
     parser.add_argument('--asset-root', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--component', choices=COMPONENTS, required=True)
-    parser.add_argument('--layout', choices=('single', 'tp', 'pp', 'pp-tp', 'tp-pp'), required=True)
+    parser.add_argument('--layout', choices=('single', 'tp', 'pp', 'pp-tp', 'tp-pp', 'pp3'),
+                        required=True)
+    parser.add_argument('--pipeline-weights', type=int, nargs=2, metavar=('FRONT', 'BACK'),
+                        help='relative layer or block weights for two DiT or UMT5 stages')
+    parser.add_argument('--tensor-rank-weights', type=int, nargs=2, metavar=('RANK0', 'RANK1'),
+                        help='relative head and FFN weights for the two ranks in a DiT TP stage')
+    parser.add_argument('--vae-chunked', action='store_true',
+                        help='decode one latent chunk per entry on a single VAE Provider')
     parser.add_argument('--frames', type=int, default=361)
     parser.add_argument('--height', type=int, required=True)
     parser.add_argument('--width', type=int, required=True)

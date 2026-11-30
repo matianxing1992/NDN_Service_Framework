@@ -212,18 +212,37 @@ makeCatalogTemplate(const NativeModelDescriptor& descriptor,
                   {"resources_by_role", std::move(resourceRows)}}}};
 }
 
+WanFixtureLayout
+wireLayout320p()
+{
+  // The causal VAE upsampler emits 1 + 4 * (latentFrames - 1) frames and 8x
+  // spatial. 7 latent frames therefore decode to 25 frames of 320x320x3 float
+  // samples, about 30.7 MB and 7,500 response segments at the maintained 4 KiB
+  // response chunk - the same wire geometry as the real 320p workload.
+  WanFixtureLayout layout;
+  layout.latentFrames = 7;
+  layout.latentHeight = 40;
+  layout.latentWidth = 40;
+  layout.videoTokens = 7 * (40 / 2) * (40 / 2);
+  layout.keyTileTokens = 8;
+  layout.outputFrames = 25;
+  layout.outputHeight = 320;
+  layout.outputWidth = 320;
+  layout.attentionBudgetBytes = 64U << 20;
+  layout.maxPayloadBytes = 64ULL << 20;
+  layout.byteLimitBytes = 64ULL << 20;
+  layout.assemblyLimitBytes = 256ULL << 20;
+  return layout;
+}
 namespace {
 
 constexpr int TEXT_WIDTH = 2;
 constexpr int TEXT_SLOTS = 3;
 constexpr int HIDDEN = 24;
-constexpr int VIDEO_TOKENS = 12;
 constexpr int HEADS = 4;
 constexpr int HEAD_WIDTH = HIDDEN / HEADS;
 constexpr int CHANNELS = 2;
-constexpr int LATENT_FRAMES = 3;
-constexpr int LATENT_HEIGHT = 4;
-constexpr int LATENT_WIDTH = 4;
+
 // The adapter bound covers both task input and the final FP32 TensorBundle.
 constexpr std::size_t VIDEO_TASK_PAYLOAD_LIMIT = 128U << 10;
 constexpr std::uint64_t BYTE_LIMIT = 32U << 20;
@@ -260,7 +279,7 @@ setIntList(onnx::NodeProto& node, const char* name, std::initializer_list<int> v
 }
 
 onnx::ModelProto
-makePatchSource()
+makePatchSource(const WanFixtureLayout& layout)
 {
   onnx::ModelProto source;
   source.set_ir_version(9);
@@ -274,9 +293,10 @@ makePatchSource()
     type->set_elem_type(onnx::TensorProto::FLOAT);
     for (const int dim : dims) type->mutable_shape()->add_dim()->set_dim_value(dim);
   };
-  declare(graph.add_input(), "latent", {1, CHANNELS, LATENT_FRAMES, LATENT_HEIGHT, LATENT_WIDTH});
+  declare(graph.add_input(), "latent",
+          {1, CHANNELS, layout.latentFrames, layout.latentHeight, layout.latentWidth});
   declare(graph.add_output(), "projection",
-          {1, HIDDEN, LATENT_FRAMES, LATENT_HEIGHT / 2, LATENT_WIDTH / 2});
+          {1, HIDDEN, layout.latentFrames, layout.latentHeight / 2, layout.latentWidth / 2});
   auto* weight = graph.add_initializer();
   *weight = filledTensor({HIDDEN, CHANNELS, 1, 2, 2});
   weight->set_name("weight");
@@ -349,27 +369,38 @@ stage(const std::string& component, const std::string& label, bool parallel)
 }
 
 VideoDenoiserLayout
-makeDenoiser(std::map<std::string, onnx::TensorProto>* checkpoint = nullptr)
+makeDenoiser(const WanFixtureLayout& layout,
+             std::map<std::string, onnx::TensorProto>* checkpoint = nullptr,
+             std::optional<std::size_t> unevenBlock = std::nullopt)
 {
-  const VideoHeadGrid grid{LATENT_FRAMES, LATENT_HEIGHT / 2, LATENT_WIDTH / 2, VIDEO_TOKENS};
+  const VideoHeadGrid grid{layout.latentFrames, layout.latentHeight / 2, layout.latentWidth / 2,
+                           layout.videoTokens};
   const VideoRotaryTile tile{grid.frames, grid.height, grid.width, HEADS, HEAD_WIDTH, 0,
                              grid.paddedTokens};
-  const auto q = makeLinearSource(VIDEO_TOKENS, HIDDEN, HIDDEN, channelMap(HIDDEN, HIDDEN), true);
-  const auto k = makeLinearSource(VIDEO_TOKENS, HIDDEN, HIDDEN, channelMap(HIDDEN, HIDDEN, 1), true);
-  const auto v = makeLinearSource(VIDEO_TOKENS, HIDDEN, HIDDEN, channelMap(HIDDEN, HIDDEN, 2), false);
-  const auto o = makeLinearSource(VIDEO_TOKENS, HIDDEN, HIDDEN, channelMap(HIDDEN, HIDDEN, 3), false);
+  const auto q = makeLinearSource(layout.videoTokens, HIDDEN, HIDDEN, channelMap(HIDDEN, HIDDEN),
+                                  true);
+  const auto k = makeLinearSource(layout.videoTokens, HIDDEN, HIDDEN, channelMap(HIDDEN, HIDDEN, 1),
+                                  true);
+  const auto v = makeLinearSource(layout.videoTokens, HIDDEN, HIDDEN, channelMap(HIDDEN, HIDDEN, 2),
+                                  false);
+  const auto o = makeLinearSource(layout.videoTokens, HIDDEN, HIDDEN, channelMap(HIDDEN, HIDDEN, 3),
+                                  false);
   const auto textK = makeLinearSource(TEXT_SLOTS, HIDDEN, HIDDEN, channelMap(HIDDEN, HIDDEN), true);
   const auto textV = makeLinearSource(TEXT_SLOTS, HIDDEN, HIDDEN, channelMap(HIDDEN, HIDDEN, 5),
                                       false);
   const VideoBlockAttention self{
-    lowerVideoAttentionContext(k, v, tile, ATTENTION_BUDGET),
-    lowerVideoAttentionQuery(q, o, tile, VIDEO_TOKENS, 3, ATTENTION_BUDGET, ATTENTION_BUDGET)};
+    lowerVideoAttentionContext(k, v, tile,
+                               static_cast<std::size_t>(layout.attentionBudgetBytes)),
+    lowerVideoAttentionQuery(q, o, tile, layout.videoTokens, layout.keyTileTokens,
+                            static_cast<std::size_t>(layout.attentionBudgetBytes),
+                            static_cast<std::size_t>(layout.attentionBudgetBytes))};
   const VideoBlockAttention cross{
     lowerTextAttentionContext(textK, textV, HEADS, HEAD_WIDTH),
-    lowerTextAttentionQuery(q, o, HEADS, HEAD_WIDTH, TEXT_SLOTS, 1, ATTENTION_BUDGET)};
-  const auto ffnSource = makeFfnSource(VIDEO_TOKENS, HIDDEN, HIDDEN + 8, false);
+    lowerTextAttentionQuery(q, o, HEADS, HEAD_WIDTH, TEXT_SLOTS, 1,
+                                static_cast<std::size_t>(layout.attentionBudgetBytes))};
+  const auto ffnSource = makeFfnSource(layout.videoTokens, HIDDEN, HIDDEN + 8, false);
   const auto textSource = makeFfnSource(TEXT_SLOTS, TEXT_WIDTH, HIDDEN, true);
-  const auto patchSource = makePatchSource();
+  const auto patchSource = makePatchSource(layout);
   const auto ffn = lowerFeedForward(ffnSource);
   const auto text = lowerTextEmbedding(textSource, TEXT_SLOTS);
   const auto patch = lowerPatchEmbedding(patchSource);
@@ -456,8 +487,26 @@ makeDenoiser(std::map<std::string, onnx::TensorProto>* checkpoint = nullptr)
       saveAttention("self_attn", k, v);
       saveAttention("cross_attn", textK, textV);
     }
-    blocks.push_back(connectVideoBlock(
-      lowerVideoBlock(VIDEO_TOKENS, modulation, scale, bias, 1e-6F), self, cross, ffn, tp));
+    auto block = lowerVideoBlock(layout.videoTokens, modulation, scale, bias, 1e-6F);
+    if (unevenBlock == blocks.size()) {
+      const std::array<std::uint64_t, 2> weights{1, 2};
+      const auto heads = resolveWanTwoWayPrefix(HEADS, weights);
+      const auto channels = resolveWanTwoWayPrefix(HIDDEN + 8, weights);
+      blocks.push_back(connectVideoBlock(std::move(block), {
+        lowerVideoAttentionContext(k, v, tile,
+                                   static_cast<std::size_t>(layout.attentionBudgetBytes), {}, heads),
+        lowerVideoAttentionQuery(q, o, tile, layout.videoTokens, layout.keyTileTokens,
+                                 static_cast<std::size_t>(layout.attentionBudgetBytes),
+                                 static_cast<std::size_t>(layout.attentionBudgetBytes), {}, heads)}, {
+        lowerTextAttentionContext(textK, textV, HEADS, HEAD_WIDTH, {}, heads),
+        lowerTextAttentionQuery(q, o, HEADS, HEAD_WIDTH, TEXT_SLOTS, 1,
+                                static_cast<std::size_t>(layout.attentionBudgetBytes),
+                                {}, heads)},
+        lowerFeedForward(ffnSource, {}, channels), tp));
+    }
+    else {
+      blocks.push_back(connectVideoBlock(std::move(block), self, cross, ffn, tp));
+    }
   }
   return connectVideoDenoiser(patch, text, time, blocks, head, grid, tp);
 }
@@ -474,7 +523,8 @@ canonicalSource(const onnx::ModelProto& model)
 NativeJson
 writeComponent(const std::filesystem::path& root, const std::string& component,
                const NativeCanonicalSource& source, const OnnxParallelPlan& layout,
-               const ndn::Name& requester, const ndn::Name& service, const std::string& epoch,
+               const WanFixtureLayout& fixture, const ndn::Name& requester,
+               const ndn::Name& service, const std::string& epoch,
                const NativeAssemblyControl& control, bool tileComponent = false)
 {
   const auto modelName = "tiny-wan-" + component;
@@ -490,15 +540,15 @@ writeComponent(const std::filesystem::path& root, const std::string& component,
   const auto descriptor = ndnsf::di::fixture::completeModel({
     modelName, contentDigest, nativePlanningDigest(modelName), graphDigest,
     "onnx", "fp32", "wan", "1"});
-  const auto assembledBytes = component == "vae" ? ASSEMBLY_LIMIT : BYTE_LIMIT;
+  const auto assembledBytes = std::max(fixture.byteLimitBytes, fixture.assemblyLimitBytes);
   const NativeRoleRecipeProfile profile{
     nativePlanningDigest("wan-fixture/profile/" + component),
     nativePlanningDigest("wan-fixture/assembler"), "onnxruntime-cpu-v1", "fp32", "none",
-    "native", "right", epoch, BYTE_LIMIT, assembledBytes, NODE_LIMIT};
+    "native", "right", epoch, fixture.byteLimitBytes, assembledBytes, NODE_LIMIT};
   std::map<std::string, NativeRoleResourceRequirement> resources;
   for (const auto& role : layout.plan.roles)
-    resources[role] = {descriptor.adapter.backends, 4U << 20, assembledBytes, 0,
-                       8U << 20, 16U << 20, 1.0};
+    resources[role] = {descriptor.adapter.backends, fixture.byteLimitBytes, assembledBytes, 0,
+                       fixture.byteLimitBytes, fixture.byteLimitBytes, 1.0};
   auto catalog = makeCatalogTemplate(descriptor, profile,
     ndn::Name(requester).append("model-source").append(component)
       .append(contentDigest.substr(7)).toUri(),
@@ -506,8 +556,9 @@ writeComponent(const std::filesystem::path& root, const std::string& component,
     ndn::Name(requester).append("model-artifacts").append(component)
       .append(contentDigest.substr(7)).toUri(),
     service.toUri(), resources);
-  catalog["max_payload_bytes"] = VIDEO_TASK_PAYLOAD_LIMIT;
-  auto package = compileWanComponent(source, layout, tileComponent ? TILED_BYTES : BYTE_LIMIT,
+  catalog["max_payload_bytes"] = fixture.maxPayloadBytes;
+  auto package = compileWanComponent(source, layout,
+                                     tileComponent ? TILED_BYTES : fixture.byteLimitBytes,
                                      catalog, control);
   const auto loaded = NativeRequestCatalog::load(package.configurationJson, package.source, control);
   const auto& candidate = loaded.planningCache->candidates.at(0).candidate;
@@ -532,7 +583,7 @@ std::map<std::string, onnx::TensorProto>
 makeDitCheckpointWeights()
 {
   std::map<std::string, onnx::TensorProto> weights;
-  (void)makeDenoiser(&weights);
+  (void)makeDenoiser(WanFixtureLayout{}, &weights);
   return weights;
 }
 
@@ -593,7 +644,9 @@ writeWanCheckpointOracleFixture(const std::filesystem::path& root)
 
 NativeJson
 writeWanVideoFixture(const std::filesystem::path& destination, const ndn::Name& requester,
-                     const ndn::Name& service, const std::string& protectionEpoch, bool tileDit)
+                     const ndn::Name& service, const std::string& protectionEpoch, bool tileDit,
+                     bool alternateDecoder, bool proportionalLayout, bool chunkedVae,
+                     const WanFixtureLayout& layout)
 {
   if (destination.empty() || requester.empty() || service.empty() || protectionEpoch.empty())
     throw std::invalid_argument("Wan fixture requires an output and explicit deployment identities");
@@ -607,28 +660,38 @@ writeWanVideoFixture(const std::filesystem::path& destination, const ndn::Name& 
   const auto textTp = makeUmt5TensorParallelPlan(encoder, stage("umt5", "split", true));
   const auto textPp = makeUmt5PipelinePlan(encoder, 1, {stage("umt5", "first", false),
                                                       stage("umt5", "later", false)});
-  const auto dit = makeDenoiser();
+  const auto dit = makeDenoiser(layout);
   const auto ditSource = canonicalSource(dit.model);
-  const auto ditPp = makeVideoDenoiserStagedPlan(dit, 1, {stage("dit", "first", false),
-                                                       stage("dit", "later", false)});
-  const auto ppTp = makeVideoDenoiserStagedPlan(dit, 1, {stage("dit", "first", false),
-                                                      stage("dit", "later", true)});
+  const auto prefix = proportionalLayout ? 2U : 1U;
+  const auto proportional = proportionalLayout ? makeDenoiser(layout, nullptr, prefix) :
+                                                 VideoDenoiserLayout{};
+  const auto ditPp = makeVideoDenoiserStagedPlan(dit, prefix, {stage("dit", "first", false),
+                                                            stage("dit", "later", false)});
+  const auto ppTp = makeVideoDenoiserStagedPlan(proportionalLayout ? proportional : dit,
+    prefix, {stage("dit", "first", false), stage("dit", "later", true)});
   const auto tpPp = makeVideoDenoiserStagedPlan(dit, 2, {stage("dit", "first", true),
                                                       stage("dit", "later", false)});
   auto weights = makeVaeWeights();
+  if (alternateDecoder) {
+    weights.at("decoder.head.2.bias").set_float_data(0, -0.25F);
+  }
   weights.at("conv2.weight").set_float_data(3, 0.5F);
   auto& projection = weights.at("decoder.conv1.weight");
   for (int c = 0; c < 8; ++c) projection.set_float_data(c * 54 + 49, c % 2 ? 0.25F : -0.5F);
-  const VaeConvTile tile{1, LATENT_HEIGHT, LATENT_WIDTH};
-  const auto initial = lowerWan21VaeDecoder(tile, weights, {0, 0}, {1, 1}, true, 4,
-                                            ATTENTION_BUDGET);
-  const auto later = lowerWan21VaeDecoder(tile, weights, {0, 0}, {1, 1}, false, 4,
-                                          ATTENTION_BUDGET);
-  const auto clip = connectVaeClip(initial, later, LATENT_FRAMES, NODE_LIMIT);
+  const VaeConvTile tile{1, layout.latentHeight, layout.latentWidth};
+  const auto initial = lowerWan21VaeDecoder(
+    tile, weights, {0, 0}, {1, 1}, true, 4,
+    static_cast<std::size_t>(layout.attentionBudgetBytes));
+  const auto later = lowerWan21VaeDecoder(
+    tile, weights, {0, 0}, {1, 1}, false, 4,
+    static_cast<std::size_t>(layout.attentionBudgetBytes));
+  const auto clip = connectVaeClip(initial, later, layout.latentFrames, NODE_LIMIT);
   const auto clipSource = canonicalSource(clip.model);
   const auto vaeTp = makeVaeTensorParallelPlan(clip, stage("vae", "split", true));
   const auto vaePp = makeVaePipelinePlan(clip, {stage("vae", "first", false),
                                               stage("vae", "later", false)});
+  const auto vaeChunked = chunkedVae ? makeVaeChunkedPlan(clip, stage("vae", "first", false))
+                                    : OnnxParallelPlan{};
 
   NativeJson modes = NativeJson::object();
   for (const auto& [name, plan] :
@@ -637,24 +700,31 @@ writeWanVideoFixture(const std::filesystem::path& destination, const ndn::Name& 
     const auto mode = root / name;
     std::filesystem::create_directory(mode);
     const auto tp = plan == &dit.tensorParallel;
+    const auto& decoderPlan = chunkedVae && plan == &ditPp ? vaeChunked : tp ? vaeTp : vaePp;
     modes[name] = {
-      {"umt5", writeComponent(mode, "umt5", encoder.source, tp ? textTp : textPp,
+      {"umt5", writeComponent(mode, "umt5", encoder.source, tp ? textTp : textPp, layout,
                              requester, service, protectionEpoch, control)},
-      {"dit", writeComponent(mode, "dit", ditSource, *plan, requester, service,
+      {"dit", writeComponent(mode, "dit", proportionalLayout && plan == &ppTp ?
+                              canonicalSource(proportional.model) : ditSource,
+                            *plan, layout, requester, service,
                             protectionEpoch, control, tileDit)},
-      {"vae", writeComponent(mode, "vae", clipSource, tp ? vaeTp : vaePp,
+      {"vae", writeComponent(mode, "vae", clipSource, decoderPlan, layout,
                             requester, service, protectionEpoch, control)}};
   }
   NativeJson manifest{
     {"schema", "ndnsf-test-wan-video-fixture-v1"},
     {"requester", requester.toUri()}, {"service", service.toUri()},
     {"protection_epoch", protectionEpoch},
-    {"latent_shape", {CHANNELS, LATENT_FRAMES, LATENT_HEIGHT, LATENT_WIDTH}},
-    {"frames_height_width", {9, 32, 32}}, {"padded_video_tokens", VIDEO_TOKENS},
+    {"latent_shape", {CHANNELS, layout.latentFrames, layout.latentHeight, layout.latentWidth}},
+    {"frames_height_width", {layout.outputFrames, layout.outputHeight, layout.outputWidth}},
+    {"padded_video_tokens", layout.videoTokens},
     {"text_width", TEXT_WIDTH}, {"steps", 3}, {"shift", 3.0}, {"guidance", 2.0}, {"seed", 271},
     {"positive_tokens", {{"ids", {2, 0, 1}}, {"valid_tokens", 3}}},
     {"negative_tokens", {{"ids", {1, 0, 0}}, {"valid_tokens", 1}}},
     {"modes", std::move(modes)}};
+  if (alternateDecoder) {
+    manifest["decoder_red_bias"] = -0.25;
+  }
   std::ofstream output(root / "fixture.json", std::ios::binary);
   output << nativeCanonicalJson(manifest) << '\n';
   output.close();

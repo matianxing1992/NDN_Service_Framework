@@ -1,16 +1,19 @@
-# DSH Codex parallel audit
+# DSH AI parallel audit
 
-Development version. The host independently schedules read-only Codex audits while
+Development version. The host independently schedules read-only AI audits while
 DSH continues its task. The conversation composer provides an audit-history panel.
-Select **审计模型** and **思考强度** in the automatic audit card. The host reads
-listed models and their supported effort levels from the local Codex model
-cache at plugin startup. Without a readable catalog the panel offers the
-existing `gpt-6.2-sol` settings. Changing models keeps the previous effort if
-supported, otherwise it uses the new model's default. Both selections are
-saved per session for future manual, scheduled, and blocked-goal audits.
-Changing either preserves the next scheduled audit time.
+Select **审计模型** and **思考强度** in the automatic audit card. Two local agent
+exits supply the choices: the Codex CLI and the Antigravity CLI (`agy`), each
+reading its own model list and reasoning levels at plugin startup. Models are
+grouped by engine in the selector. Codex defaults to `gpt-6.2-sol` at `high`;
+Antigravity defaults to `gemini-4-neon-high` at `high`. A signed-out Antigravity
+CLI keeps a bundled model list and the panel says so; run `agy` once in a
+terminal to sign in and read the account's own list. Changing models keeps the
+previous effort if supported, otherwise it uses the new model's default. Both
+selections are saved per session for future manual, scheduled, and blocked-goal
+audits. Changing either preserves the next scheduled audit time.
 
-Click **Codex 审计** beside the conversation composer to open the side panel and
+Click **AI 审计** beside the conversation composer to open the side panel and
 use its automatic-audit switch. **立即审计** first opens a dialog with the configured
 default prompt; clear it to type a prompt for that one audit. A per-run prompt is
 never saved and does not change the automatic audit's configured prompt. The panel starts collapsed, closes on Session
@@ -150,6 +153,22 @@ audit; the completion recheck marks subsequent changes for review rather than
 claiming a running audit continuously observes future edits. Source/security
 exclusions above still apply.
 
+**Cross-session background.** By default an audit also reads *other* DSH sessions
+from the same Git workspace as background: the panel's **跨会话背景** selector
+offers off, the last 6, 24 (default) or 72 hours, capped at five sessions, four
+MiB, and subagent children are skipped. Each session is written to
+`__audit_input__/cross-session-*.jsonl` behind a `cross-session/header` JSONL line
+that records its id, event counts and whether older events were dropped; when
+budget runs out the newest events are kept and the header marks the session
+truncated. The snapshot basis records the included ids under `crossSessions`, and
+the prompt states that this material is background only: it is not part of the
+focused window, cannot be claimed as audited work, and truncated events are
+unknown. A corpus that cannot be listed or one session that cannot be read degrades
+to no background (or a `读取失败` entry) instead of failing the audit. Cross-session
+text leaves the host exactly like the primary conversation, so turn the selector
+to **关闭** when other sessions may contain secrets you do not want sent to the
+audit model.
+
 Codex uses an independent process, JSONL completion events, a structured response,
 read-only shell sandbox and no approvals. User configuration is excluded to avoid
 inheriting writable MCP tools and hooks; authentication still uses `CODEX_HOME`.
@@ -161,6 +180,11 @@ audit's completion time. Existing history is backfilled on plugin initialization
 The UI identifies this evidence as Codex runtime confirmation; it does not claim
 knowledge of a server's internal routing. Missing logs retain an explicit reason
 instead of inventing a confirmation; contradictory runtime selection is an error.
+An Antigravity run uses `agy --print` with the same report schema, `--sandbox` and
+the chosen `--model`/`--effort`; its print-mode JSON envelope is the only output
+contract, so the panel records that no per-turn model record could be confirmed
+rather than implying one. A structured error in that envelope keeps its own
+classification (auth, quota, model, transient) in the audit record.
 The plugin does not control
 the VSCode sidebar or promise its audit thread appears there.
 
@@ -203,12 +227,15 @@ automatic audit requests. Transient Codex failures have at most three attempts.
 ## Install on another machine
 
 On the machine running the DSH Web host, check `dsh --version` before installing.
-This package declares DSH `0.2.2-rc.1` with its Cordis `4.1.0` runtime contracts.
+This package declares DSH `^0.2.2-rc.1` with its Cordis `4.1.0` runtime contracts.
+Selecting an Antigravity model runs `agy --print` on the DSH host; install the
+Antigravity CLI and sign it in once, or set its absolute path in the panel.
+Audits run read-only: Codex gets `--sandbox read-only` and Antigravity `--sandbox`.
 That DSH release requires Node.js 24.9 or newer. Install the tarball from an
 absolute path on that machine:
 
 ```sh
-dsh plugin --profile web add "/absolute/path/to/dsh-codex-audit-0.1.25.tgz"
+dsh plugin --profile web add "/absolute/path/to/dsh-codex-audit-0.2.0.tgz"
 ```
 
 Use the profile that actually serves your Web UI if it has another name.

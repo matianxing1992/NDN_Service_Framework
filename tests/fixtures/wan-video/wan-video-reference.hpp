@@ -34,7 +34,7 @@ struct WanVideoReference
 
 /** Reproduce the tiny fixture's fixed seed, prompts, shift and guidance in FP64. */
 WanVideoReference
-referenceWanVideo(double projectionEpsilon = 0.25);
+referenceWanVideo(double projectionEpsilon = 0.25, double decoderRedBias = 0);
 
 } // namespace ndnsf::di::wan::fixture
 
