@@ -598,6 +598,10 @@ NativeCanonicalArtifactPublisher::NativeCanonicalArtifactPublisher(
       [user](const auto& request, const auto& bytes, const auto& label,
              const auto& contentName, const auto& control) {
         ndn_service_framework::LargeDataPublishOptions publishOptions;
+        // Signed segment manifests are the default model-publication path: they let the
+        // consumer fetch the whole object through the manifest instead of one Interest per
+        // segment. Single-segment objects continue on the inline path inside ServiceUser.
+        publishOptions.requireSegmentManifests = true;
         publishOptions.contentName = contentName;
         if (!contentName.hasSemanticCoordinates())
           publishOptions.manifestSuffix = publicationManifestSuffix(label, bytes, contentName);
@@ -617,6 +621,10 @@ NativeCanonicalArtifactPublisher::NativeCanonicalArtifactPublisher(
       (const auto& request, const auto& bytes, const auto& label,
              const auto& publicationIdentity, const auto& contentName, const auto& control) {
         ndn_service_framework::LargeDataPublishOptions publishOptions;
+        // Signed segment manifests are the default model-publication path: they let the
+        // consumer fetch the whole object through the manifest instead of one Interest per
+        // segment. Single-segment objects continue on the inline path inside ServiceUser.
+        publishOptions.requireSegmentManifests = true;
         publishOptions.contentName = contentName;
         if (!contentName.hasSemanticCoordinates())
           publishOptions.manifestSuffix = publicationManifestSuffix(label, bytes, contentName);
@@ -667,6 +675,9 @@ NativeCanonicalArtifactPublisher::NativeCanonicalArtifactPublisher(
           {"attempt", control.attempt},
           {"rootDigest", nativePlanningDigest(wire)}}));
         ndn_service_framework::LargeDataPublishOptions options;
+        // The authorization manifest is a model-publication object too; keep the same
+        // manifest-first default so a consumer can fetch it in one bounded transfer.
+        options.requireSegmentManifests = true;
         // The invocation retains a serving lease. Only model objects outlive that lease.
         options.contentName = publicationContentName(model, "di-canonical-root");
         options.contentName->kind = ndn_service_framework::ContentDataKind::Assignment;
