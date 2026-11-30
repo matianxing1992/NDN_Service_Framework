@@ -481,4 +481,62 @@ BOOST_AUTO_TEST_CASE(CarriedPortsMustAgreeWithTheConsumerContracts)
                     std::invalid_argument);
 }
 
+
+BOOST_AUTO_TEST_CASE(CarriedPlanSlotsDriveTwoEpochGateRuns)
+{
+  // The physical carried slots of one plan become the declared gate inputs.
+  const auto facts = DeepSeekV41Facts::fromJson(
+    factsJson(compressClosure(), true, "[1,2,3]"));
+  const std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> ranges = {
+    {"stage0", {0, 2}}, {"stage1", {2, 4}}};
+  using Contracts = std::map<std::string, DeepSeekV41CarriedOutputContract>;
+  const std::map<std::string, Contracts> outputs = {
+    {"stage0", {{"role0.layer1.compress_kv.next", {"bfloat16", {4, 64}}},
+                {"role0.layer1.index_k.next", {"bfloat16", {4, 32}}},
+                {"role0.layer1.cursor.next", {"int64", {1}}}}},
+    {"stage1", {}}};
+  const std::map<std::string, std::vector<std::string>> physical = {
+    {"compress_kv.1", {"role0.layer1.compress_kv.next"}},
+    {"compress_kv.1.counters", {"role0.layer1.cursor.next"}},
+    {"index_k.1", {"role0.layer1.index_k.next"}},
+    {"index_k.1.counters", {"role0.layer1.cursor.next"}}};
+  const auto slots = nativeDeepSeekCarriedPlanSlots(facts, 2, ranges, outputs, physical);
+  std::vector<std::string> plannedNames;
+  for (const auto& slot : slots)
+    plannedNames.push_back(slot.name);
+  BOOST_REQUIRE_EQUAL(plannedNames.size(), 3u);
+
+  NativeCarriedStateGate gate;
+  const auto digest = [] (char filler) {
+    return "sha256:" + std::string(64, filler);
+  };
+  const auto runEpoch = [&] (std::uint64_t epoch, char filler) {
+    gate.expect(epoch, plannedNames);
+    for (const auto& name : plannedNames)
+      gate.publish(epoch, name, digest(filler));
+    for (const auto& name : plannedNames) {
+      BOOST_CHECK(gate.consume(epoch, name, digest(filler)));
+      BOOST_CHECK(gate.consumed(epoch, name));
+    }
+    gate.commit(epoch);
+  };
+  runEpoch(7, 'a');
+  // A second epoch carries the same planned identities with new digests.
+  runEpoch(8, 'b');
+  // Releasing the first epoch keeps the second usable and makes the first late.
+  gate.releaseThrough(7);
+  BOOST_CHECK(!gate.consumed(7, plannedNames.front()));
+  BOOST_CHECK(gate.consumed(8, plannedNames.front()));
+  BOOST_CHECK_THROW(gate.publish(7, plannedNames.front(), digest('c')),
+                    std::runtime_error);
+  // A commit that is missing one declared input is refused.
+  NativeCarriedStateGate incomplete;
+  incomplete.expect(9, plannedNames);
+  for (std::size_t index = 0; index + 1 < plannedNames.size(); ++index) {
+    incomplete.publish(9, plannedNames.at(index), digest('d'));
+    incomplete.consume(9, plannedNames.at(index), digest('d'));
+  }
+  BOOST_CHECK_THROW(incomplete.commit(9), std::runtime_error);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
