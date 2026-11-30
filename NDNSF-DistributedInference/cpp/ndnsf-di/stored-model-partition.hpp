@@ -1,0 +1,36 @@
+#ifndef NDNSF_DI_STORED_MODEL_PARTITION_HPP
+#define NDNSF_DI_STORED_MODEL_PARTITION_HPP
+
+#include <cstdint>
+#include <vector>
+
+namespace ndnsf::di {
+
+/** Byte plan of one multi-publication attempt (C11/T13b).
+ *
+ * Each part must stay inside the per-part material limit, the parts must cover
+ * the model exactly once, and a model whose minimum part count is higher than
+ * what the limit allows is rejected before any publication starts.
+ */
+struct NativeStoredModelPartitionPlan
+{
+  std::uint64_t totalBytes = 0;
+  std::uint64_t maxPartBytes = 0;
+  /** Byte size of every part, in publication order. */
+  std::vector<std::uint64_t> partBytes;
+};
+
+/** Split `totalBytes` into parts of at most `maxPartBytes`.
+ *
+ * Part sizes are as even as possible with the remainder on the last part, so a
+ * resumed publication keeps stable sizes; `minimumParts` documents the
+ * geometry requirement (the full official model needs at least six parts). The
+ * plan fails closed if even the limit cannot reach the required part count.
+ */
+NativeStoredModelPartitionPlan
+nativePlanStoredModelPartition(std::uint64_t totalBytes, std::uint64_t maxPartBytes,
+                               std::uint64_t minimumParts);
+
+} // namespace ndnsf::di
+
+#endif // NDNSF_DI_STORED_MODEL_PARTITION_HPP

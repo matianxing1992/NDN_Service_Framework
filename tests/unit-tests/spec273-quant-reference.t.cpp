@@ -101,6 +101,18 @@ BOOST_AUTO_TEST_CASE(QuantizedGemmMatchesTheBlockScaledOracle)
   BOOST_CHECK_EQUAL(scaled.at(0), 96.0f);
   BOOST_CHECK_EQUAL(scaled.at(1), 192.0f);
 
+  // C15 FP8: one weight scale per 32x32 tile, so a per-column table is invalid.
+  auto perColumnFp8 = gemm;
+  perColumnFp8.bScales.assign(2 * 32, SCALE_ONE);
+  BOOST_CHECK_THROW(referenceQuantizedGemm(perColumnFp8), std::invalid_argument);
+  // The shared tile scale multiplies every column of the tile.
+  auto sharedTile = gemm;
+  sharedTile.aScales = {SCALE_ONE, SCALE_ONE};
+  sharedTile.bScales = {SCALE_TWO, SCALE_TWO};
+  const auto sharedOut = referenceQuantizedGemm(sharedTile);
+  BOOST_CHECK_EQUAL(sharedOut.at(0), 128.0f);
+  BOOST_CHECK_EQUAL(sharedOut.at(1), 256.0f);
+
   // A non-finite weight scale is rejected by the UE8M0 range check.
   auto infiniteScale = gemm;
   infiniteScale.bScales.assign(2, 0xFF);
