@@ -13,6 +13,9 @@
 #include <ndn-cxx/data.hpp>
 #include <ndn-cxx/security/key-chain.hpp>
 
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <optional>
 #include <string>
@@ -133,6 +136,52 @@ makeKeyIndexV2()
   index.partByObjectName.emplace(first, NativeModelObjectPartBinding{"1", digest('a')});
   index.partByObjectName.emplace(second, NativeModelObjectPartBinding{"2", digest('b')});
   return index;
+}
+
+
+class ScratchRoot
+{
+public:
+  ScratchRoot()
+  {
+    std::string templ = (std::filesystem::temp_directory_path() / "spec273-journal-XXXXXX").string();
+    std::vector<char> buffer(templ.begin(), templ.end());
+    buffer.push_back('\0');
+    const char* created = ::mkdtemp(buffer.data());
+    BOOST_REQUIRE(created != nullptr);
+    m_path = created;
+  }
+  ~ScratchRoot()
+  {
+    std::error_code error;
+    std::filesystem::remove_all(m_path, error);
+  }
+  ScratchRoot(const ScratchRoot&) = delete;
+  ScratchRoot& operator=(const ScratchRoot&) = delete;
+  const std::filesystem::path& path() const { return m_path; }
+
+private:
+  std::filesystem::path m_path;
+};
+
+NativeStoredModelPublication
+publishWeightPart(ndn::KeyChain& keys, MemoryRepository& repository, const std::string& partId)
+{
+  const auto io = repository.io();
+  std::uint64_t emitted = 0;
+  const std::vector<std::string> ids = {"part-catalog", "part-manifest"};
+  return nativePublishStoredModel(
+    keys, ndn::Name("/ndnsf/spec273/publisher"), ndn::Name("/ndnsf/spec273/repo"),
+    ndn::Name("/ndnsf/spec273/publisher/model/part-" + partId), digest('7'),
+    "part-catalog", "part-manifest", [&] () -> std::optional<NativeStoredModelInput> {
+      if (emitted >= ids.size())
+        return std::nullopt;
+      NativeStoredModelInput input;
+      input.id = ids.at(emitted++);
+      const std::string payload = "part payload " + partId;
+      input.plaintext.assign(payload.begin(), payload.end());
+      return input;
+    }, io);
 }
 
 } // namespace
@@ -401,6 +450,93 @@ BOOST_AUTO_TEST_CASE(ObjectKeyAssociatedDataV2CarriesThePartBinding)
   BOOST_CHECK(nativeCanonicalJson(aad) != nativeCanonicalJson(
     nativeStoredModelObjectKeyAssociatedDataV2(
       context, publication, other, object, ndn::Name("/ndnsf/spec273/hint"))));
+}
+
+
+BOOST_AUTO_TEST_CASE(JournalRecordsPartsAndCommitsMetaLast)
+{
+  ScratchRoot scratch;
+  const auto journalPath = scratch.path() / "journal.json";
+  const auto manifest = makeManifest();
+  MemoryRepository repository;
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  const auto part1 = publishWeightPart(keys, repository, "1");
+  const auto part2 = publishWeightPart(keys, repository, "2");
+  BOOST_REQUIRE_EQUAL(part1.objectCount, 2u);
+  BOOST_REQUIRE_EQUAL(part2.objectCount, 2u);
+
+  auto journal = NativeStoredModelMultiPublicationJournal::open(journalPath, manifest);
+  BOOST_CHECK(!journal.hasPart("1"));
+  BOOST_CHECK(!journal.readyForMeta());
+  // Meta may not be committed before the weight parts are durable.
+  NativeStoredModelReference metaReference(part1.handle);
+  BOOST_CHECK_THROW(journal.commitMeta(metaReference), StoredModelManifestError);
+
+  journal.record("1", part1);
+  BOOST_CHECK(journal.hasPart("1"));
+  BOOST_CHECK(!journal.hasPart("2"));
+  BOOST_CHECK_THROW(journal.record("1", part1), StoredModelManifestError);
+  BOOST_CHECK_THROW(journal.record("3", part2), StoredModelManifestError);
+
+  journal.record("2", part2);
+  BOOST_CHECK(journal.readyForMeta());
+  BOOST_CHECK_THROW(journal.record("1", part1), StoredModelManifestError);
+
+  // A fresh instance resumes from the durable journal and keeps the meta gate.
+  auto resumed = NativeStoredModelMultiPublicationJournal::open(journalPath, manifest);
+  BOOST_CHECK(resumed.hasPart("1"));
+  BOOST_CHECK(resumed.hasPart("2"));
+  BOOST_CHECK(resumed.readyForMeta());
+  BOOST_CHECK(!resumed.metaCommitted());
+  resumed.commitMeta(metaReference);
+  BOOST_CHECK(resumed.metaCommitted());
+  const auto reopened = NativeStoredModelMultiPublicationJournal::open(journalPath, manifest);
+  BOOST_CHECK(reopened.metaCommitted());
+  BOOST_CHECK_EQUAL(reopened.parts().size(), 2u);
+  BOOST_CHECK_EQUAL(reopened.meta()->rootWireDigest, metaReference.rootWireDigest);
+}
+
+BOOST_AUTO_TEST_CASE(JournalRejectsForeignOrCorruptState)
+{
+  ScratchRoot scratch;
+  const auto path = scratch.path() / "journal.json";
+  const auto manifest = makeManifest();
+  MemoryRepository repository;
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  const auto part1 = publishWeightPart(keys, repository, "1");
+  {
+    auto journal = NativeStoredModelMultiPublicationJournal::open(path, manifest);
+    journal.record("1", part1);
+  }
+  // Another model digest is a different journal.
+  auto otherManifest = manifest;
+  otherManifest.modelDigest = digest('9');
+  BOOST_CHECK_THROW(NativeStoredModelMultiPublicationJournal::open(path, otherManifest),
+                    StoredModelManifestError);
+
+  // Corrupt payload is rejected rather than silently reset.
+  {
+    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+    stream << "{not a journal";
+  }
+  BOOST_CHECK_THROW(NativeStoredModelMultiPublicationJournal::open(path, manifest),
+                    StoredModelManifestError);
+
+  // A hand-written journal that commits meta before the weight parts is rejected.
+  {
+    const auto modelDigest = manifest.modelDigest;
+    const std::string payload =
+      std::string("{\"schema\":\"ndnsf-di-multi-publication-journal-v1\",") +
+      "\"modelDigest\":\"" + modelDigest + "\",\"parts\":[]," +
+      "\"meta\":{\"producer\":\"/ndnsf/spec273/publisher\"," +
+      "\"repository\":\"/ndnsf/spec273/repo\"," +
+      "\"rootName\":\"/ndnsf/spec273/publisher/model/part-1\"," +
+      "\"rootWireDigest\":\"" + digest('a') + "\"}}";
+    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+    stream << payload;
+  }
+  BOOST_CHECK_THROW(NativeStoredModelMultiPublicationJournal::open(path, manifest),
+                    StoredModelManifestError);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

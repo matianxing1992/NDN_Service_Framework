@@ -2,8 +2,13 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-capability.hpp"
 
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <utility>
 
 namespace ndnsf::di {
@@ -18,6 +23,205 @@ fail(const std::string& code, const std::string& detail)
 }
 
 } // namespace
+
+
+namespace {
+
+constexpr std::size_t MAX_JOURNAL_BYTES = 1U << 20;
+constexpr char JOURNAL_SCHEMA[] = "ndnsf-di-multi-publication-journal-v1";
+
+NativeJson
+referenceJson(const NativeStoredModelReference& reference)
+{
+  reference.validate();
+  return NativeJson{
+    {"producer", reference.producer.toUri(ndn::name::UriFormat::CANONICAL)},
+    {"repository", reference.repository.toUri(ndn::name::UriFormat::CANONICAL)},
+    {"rootName", reference.rootName.toUri(ndn::name::UriFormat::CANONICAL)},
+    {"rootWireDigest", reference.rootWireDigest},
+  };
+}
+
+NativeStoredModelReference
+referenceFromJson(const NativeJson& value)
+{
+  if (!value.is_object() || value.size() != 4 ||
+      !value.at("producer").is_string() || !value.at("repository").is_string() ||
+      !value.at("rootName").is_string() || !value.at("rootWireDigest").is_string())
+    fail("DI_STORED_JOURNAL_INVALID", "invalid stored-model reference");
+  NativeStoredModelReference reference;
+  reference.producer = ndn::Name(value.at("producer").get<std::string>());
+  reference.repository = ndn::Name(value.at("repository").get<std::string>());
+  reference.rootName = ndn::Name(value.at("rootName").get<std::string>());
+  reference.rootWireDigest = value.at("rootWireDigest").get<std::string>();
+  reference.validate();
+  return reference;
+}
+
+const NativeStoredModelPart&
+declaredPart(const NativeStoredModelManifest& manifest, const std::string& partId)
+{
+  for (const auto& part : manifest.parts) {
+    if (part.partId == partId)
+      return part;
+  }
+  fail("DI_STORED_JOURNAL_UNDECLARED_PART", "part " + partId + " is not declared by the manifest");
+  throw std::logic_error("unreachable");
+}
+
+} // namespace
+
+NativeStoredModelMultiPublicationJournal::NativeStoredModelMultiPublicationJournal(
+  NativeStoredModelManifest manifest, std::filesystem::path path)
+  : m_manifest(std::move(manifest))
+  , m_path(std::move(path))
+{
+  nativeValidateStoredModelManifest(m_manifest);
+}
+
+NativeStoredModelMultiPublicationJournal
+NativeStoredModelMultiPublicationJournal::open(const std::filesystem::path& path,
+                                               const NativeStoredModelManifest& manifest)
+{
+  nativeValidateStoredModelManifest(manifest);
+  NativeStoredModelMultiPublicationJournal journal(manifest, path);
+  if (!std::filesystem::exists(path)) {
+    journal.flush();
+    return journal;
+  }
+  std::ifstream stream(path, std::ios::binary);
+  if (!stream)
+    fail("DI_STORED_JOURNAL_IO", "cannot read the journal file");
+  std::string wire((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+  if (wire.size() > MAX_JOURNAL_BYTES)
+    fail("DI_STORED_JOURNAL_OVERSIZED", "journal exceeds the byte limit");
+  NativeJson value;
+  try {
+    value = nativeParseJson(wire, 8);
+  }
+  catch (const std::exception& error) {
+    fail("DI_STORED_JOURNAL_JSON", error.what());
+  }
+  if (!value.is_object() || value.size() < 2 || value.size() > 4 ||
+      value.value("schema", std::string()) != JOURNAL_SCHEMA ||
+      !value.contains("modelDigest") || !value.at("modelDigest").is_string() ||
+      !value.contains("parts") || !value.at("parts").is_array())
+    fail("DI_STORED_JOURNAL_SCHEMA", "unsupported journal payload");
+  if (value.at("modelDigest").get<std::string>() != manifest.modelDigest)
+    fail("DI_STORED_JOURNAL_MODEL", "journal belongs to another model");
+  std::size_t expected = 1;
+  for (const auto& item : value.at("parts")) {
+    if (!item.is_object() || item.size() != 3 ||
+        !item.value("partId", std::string()).size())
+      fail("DI_STORED_JOURNAL_INVALID", "invalid part record");
+    const auto partId = item.at("partId").get<std::string>();
+    if (partId != std::to_string(expected))
+      fail("DI_STORED_JOURNAL_ORDER", "part records are not contiguous from 1");
+    ++expected;
+    const auto& part = declaredPart(manifest, partId);
+    const auto publication = referenceFromJson(item.at("publication"));
+    if (!item.at("objectCount").is_number_unsigned() ||
+        item.at("objectCount").get<std::uint64_t>() != part.objectCount)
+      fail("DI_STORED_JOURNAL_OBJECTS", "recorded object count differs from the manifest");
+    if (std::find_if(journal.m_parts.begin(), journal.m_parts.end(),
+                     [&] (const auto& record) { return record.partId == partId; }) !=
+        journal.m_parts.end())
+      fail("DI_STORED_JOURNAL_DUPLICATE", "duplicate part record");
+    journal.m_parts.push_back(NativeStoredModelPartRecord{partId, publication, part.objectCount});
+  }
+  if (value.contains("meta")) {
+    if (!journal.readyForMeta())
+      fail("DI_STORED_JOURNAL_META_EARLY", "journal commits meta before every weight part");
+    journal.m_meta = referenceFromJson(value.at("meta"));
+  }
+  return journal;
+}
+
+std::string
+NativeStoredModelMultiPublicationJournal::encode() const
+{
+  NativeJson parts = NativeJson::array();
+  for (const auto& record : m_parts) {
+    parts.push_back(NativeJson{{"partId", record.partId},
+                               {"publication", referenceJson(record.publication)},
+                               {"objectCount", record.objectCount}});
+  }
+  NativeJson value{{"schema", JOURNAL_SCHEMA},
+                   {"modelDigest", m_manifest.modelDigest},
+                   {"parts", std::move(parts)}};
+  if (m_meta)
+    value["meta"] = referenceJson(*m_meta);
+  return nativeCanonicalJson(value);
+}
+
+void
+NativeStoredModelMultiPublicationJournal::flush() const
+{
+  const auto wire = encode();
+  if (wire.size() > MAX_JOURNAL_BYTES)
+    fail("DI_STORED_JOURNAL_OVERSIZED", "journal exceeds the byte limit");
+  const auto temporary = m_path.string() + ".tmp";
+  {
+    std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
+    if (!stream)
+      fail("DI_STORED_JOURNAL_IO", "cannot write the journal file");
+    stream.write(wire.data(), static_cast<std::streamsize>(wire.size()));
+    stream.flush();
+    if (!stream)
+      fail("DI_STORED_JOURNAL_IO", "cannot flush the journal file");
+  }
+  std::error_code error;
+  std::filesystem::permissions(temporary, std::filesystem::perms::owner_read |
+    std::filesystem::perms::owner_write, std::filesystem::perm_options::replace, error);
+  std::filesystem::rename(temporary, m_path, error);
+  if (error)
+    fail("DI_STORED_JOURNAL_IO", "cannot replace the journal file: " + error.message());
+}
+
+bool
+NativeStoredModelMultiPublicationJournal::hasPart(const std::string& partId) const
+{
+  return std::any_of(m_parts.begin(), m_parts.end(),
+                     [&] (const auto& record) { return record.partId == partId; });
+}
+
+void
+NativeStoredModelMultiPublicationJournal::record(const std::string& partId,
+                                                 const NativeStoredModelPublication& publication)
+{
+  if (hasPart(partId))
+    fail("DI_STORED_JOURNAL_DUPLICATE", "part " + partId + " is already recorded");
+  const auto& part = declaredPart(m_manifest, partId);
+  publication.handle.validate();
+  if (publication.objectCount != part.objectCount)
+    fail("DI_STORED_JOURNAL_OBJECTS", "publication object count differs from the manifest");
+  NativeStoredModelReference reference(publication.handle);
+  m_parts.push_back(NativeStoredModelPartRecord{partId, std::move(reference), part.objectCount});
+  flush();
+}
+
+bool
+NativeStoredModelMultiPublicationJournal::readyForMeta() const
+{
+  return m_parts.size() == m_manifest.parts.size();
+}
+
+void
+NativeStoredModelMultiPublicationJournal::commitMeta(
+  const NativeStoredModelReference& metaReference)
+{
+  if (!readyForMeta())
+    fail("DI_STORED_JOURNAL_META_EARLY", "weight parts are not all durable yet");
+  metaReference.validate();
+  if (m_meta) {
+    if (m_meta->rootName != metaReference.rootName ||
+        m_meta->rootWireDigest != metaReference.rootWireDigest)
+      fail("DI_STORED_JOURNAL_DUPLICATE", "a different meta part is already committed");
+    return;
+  }
+  m_meta = metaReference;
+  flush();
+}
 
 NativeStoredModelManifestPublication
 nativePublishStoredModelManifest(ndn::KeyChain& keyChain, const ndn::Name& producer,

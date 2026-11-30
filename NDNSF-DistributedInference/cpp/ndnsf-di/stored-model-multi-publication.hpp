@@ -4,6 +4,9 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-manifest.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-repository.hpp"
 
+#include <filesystem>
+#include <optional>
+
 namespace ndnsf::di {
 
 /** Object identifier of the manifest inside the meta part. */
@@ -39,6 +42,61 @@ nativePublishStoredModelManifest(ndn::KeyChain& keyChain, const ndn::Name& produ
 NativeStoredModelManifest
 nativeLoadStoredModelManifest(const NativeStoredModelHandle& handle,
                               const NativeStoredModelPacketIo& io);
+
+
+/** Durable per-part record of one multi-publication attempt (C11, D5).
+ *  A journal is bound to one logical model and one manifest; weight parts are
+ *  recorded as they become durable and the meta part may only be committed
+ *  after every declared part is recorded (meta last). */
+struct NativeStoredModelPartRecord
+{
+  std::string partId;
+  NativeStoredModelReference publication;
+  std::uint64_t objectCount = 0;
+};
+
+class NativeStoredModelMultiPublicationJournal
+{
+public:
+  /** Open an existing journal or create an empty one. The manifest is the
+   *  authority for the declared parts and the model digest. */
+  static NativeStoredModelMultiPublicationJournal open(
+    const std::filesystem::path& path, const NativeStoredModelManifest& manifest);
+
+  NativeStoredModelMultiPublicationJournal(const NativeStoredModelMultiPublicationJournal&) = delete;
+  NativeStoredModelMultiPublicationJournal& operator=(const NativeStoredModelMultiPublicationJournal&) = delete;
+  NativeStoredModelMultiPublicationJournal(NativeStoredModelMultiPublicationJournal&&) noexcept = default;
+  NativeStoredModelMultiPublicationJournal& operator=(NativeStoredModelMultiPublicationJournal&&) noexcept = default;
+
+  const NativeStoredModelManifest& manifest() const noexcept { return m_manifest; }
+  bool hasPart(const std::string& partId) const;
+  const std::vector<NativeStoredModelPartRecord>& parts() const noexcept { return m_parts; }
+
+  /** Record one durable weight part; duplicate ids or undeclared parts are rejected. */
+  void record(const std::string& partId, const NativeStoredModelPublication& publication);
+
+  /** True when every declared weight part is recorded. */
+  bool readyForMeta() const;
+
+  /** Commit the meta part reference; rejected until every weight part is recorded. */
+  void commitMeta(const NativeStoredModelReference& metaReference);
+
+  bool metaCommitted() const noexcept { return m_meta.has_value(); }
+  const std::optional<NativeStoredModelReference>& meta() const noexcept { return m_meta; }
+
+  /** Canonical journal payload bytes (for receipts/tests). */
+  std::string encode() const;
+
+private:
+  NativeStoredModelMultiPublicationJournal(NativeStoredModelManifest manifest,
+                                           std::filesystem::path path);
+  void flush() const;
+
+  NativeStoredModelManifest m_manifest;
+  std::filesystem::path m_path;
+  std::vector<NativeStoredModelPartRecord> m_parts;
+  std::optional<NativeStoredModelReference> m_meta;
+};
 
 } // namespace ndnsf::di
 
