@@ -4067,12 +4067,19 @@ BOOST_AUTO_TEST_CASE(MultiPartPublicationSurvivesARealRepoRestart)
   BOOST_CHECK_EQUAL(manifest.modelDigest, multi.manifest.modelDigest);
   BOOST_CHECK_EQUAL(manifest.parts.at(0).partId, "1");
   BOOST_CHECK_EQUAL(manifest.parts.at(1).partId, "2");
-  for (const auto& publication : multi.parts) {
-    const auto catalog = di::nativeLoadStoredModelCatalog(publication.handle, io);
+  // The meta handle alone (v2 parts table) must be enough to open every part.
+  BOOST_REQUIRE_EQUAL(multi.metaHandle.parts.size(), 2u);
+  const auto partReferences = multi.metaHandle.partReferences();
+  BOOST_REQUIRE_EQUAL(partReferences.size(), 2u);
+  for (const auto& reference : partReferences) {
+    di::NativeStoredModelHandle partHandle;
+    static_cast<di::NativeStoredModelReference&>(partHandle) = reference.publication;
+    partHandle.masterKey = reference.masterKey;
+    const auto catalog = di::nativeLoadStoredModelCatalog(partHandle, io);
     for (const auto& object : catalog.objects()) {
-      const auto key = publication.handle.rootName.toUri() + ":" + object.first;
+      const auto key = reference.publication.rootName.toUri() + ":" + object.first;
       const auto plaintext = di::nativeReadStoredModelObject(
-        publication.handle, catalog, object.first, io);
+        partHandle, catalog, object.first, io);
       const auto& original = multi.plaintextByObject.at(key);
       BOOST_REQUIRE_EQUAL(plaintext.size(), original.size());
       BOOST_CHECK_MESSAGE(std::equal(plaintext.begin(), plaintext.end(), original.begin()),

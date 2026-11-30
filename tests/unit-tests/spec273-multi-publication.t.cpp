@@ -6,6 +6,7 @@
 // part selection used by T12's assignment-scoped reads.
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-capability.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-multi-publication.hpp"
 
 #include <boost/test/unit_test.hpp>
@@ -1154,6 +1155,57 @@ BOOST_AUTO_TEST_CASE(JournalBindsTheWholeManifestLayout)
   const auto reopened = NativeStoredModelMultiPublicationJournal::open(journalPath, manifest);
   BOOST_CHECK_EQUAL(reopened.parts().size(), 2u);
   BOOST_CHECK(reopened.readyForMeta());
+}
+
+
+BOOST_AUTO_TEST_CASE(MultiPartHandleCarriesPartKeys)
+{
+  ScratchRoot scratch;
+  const auto journalPath = scratch.path() / "journal.json";
+  const auto manifest = makeManifest();
+  MemoryRepository repository;
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  const auto publisher = [&] (const NativeStoredModelPart& part) {
+    return publishWeightPart(keys, repository, part.partId);
+  };
+  const auto result = nativePublishStoredModelMultiPart(
+    keys, ndn::Name("/ndnsf/spec273/publisher"), ndn::Name("/ndnsf/spec273/repo"),
+    ndn::Name("/ndnsf/spec273/publisher/model/meta"), manifest, journalPath, publisher,
+    repository.io());
+  BOOST_REQUIRE_EQUAL(result.handle.parts.size(), 2u);
+  BOOST_CHECK_EQUAL(result.handle.parts.at(0).partId, "1");
+  BOOST_CHECK_EQUAL(result.handle.parts.at(1).partId, "2");
+  for (const auto& part : result.handle.parts) {
+    BOOST_CHECK_EQUAL(part.masterKey.size(), 32u);
+    part.validate();
+  }
+  BOOST_CHECK_EQUAL(result.handle.partReferences().size(), 2u);
+  // A v1 handle degrades to one implicit part without inventing extra keys.
+  auto legacy = result.handle;
+  legacy.parts.clear();
+  const auto implicit = legacy.partReferences();
+  BOOST_REQUIRE_EQUAL(implicit.size(), 1u);
+  BOOST_CHECK_EQUAL(implicit.front().partId, "1");
+  BOOST_CHECK(implicit.front().masterKey == legacy.masterKey);
+
+  // Multi-part handles require the sealed envelope, and the sealed round-trip
+  // preserves every part reference and key.
+  BOOST_CHECK_THROW(nativeExportStoredModelHandle(result.handle,
+                                                  scratch.path() / "unsealed.bin"),
+                    std::runtime_error);
+  const NativeFileProtectionKey protection{"spec273-key", std::vector<std::uint8_t>(32, 0x11)};
+  const auto sealedPath = scratch.path() / "handle.sealed";
+  nativeExportSealedStoredModelHandle(result.handle, sealedPath, protection);
+  const auto resolver = [] (const std::string& keyId) {
+    if (keyId != "spec273-key")
+      return std::optional<std::vector<std::uint8_t>>{};
+    return std::optional<std::vector<std::uint8_t>>(std::vector<std::uint8_t>(32, 0x11));
+  };
+  const auto loaded = nativeLoadSealedStoredModelHandle(sealedPath, resolver);
+  BOOST_REQUIRE_EQUAL(loaded.parts.size(), 2u);
+  BOOST_CHECK_EQUAL(loaded.parts.at(1).partId, "2");
+  BOOST_CHECK(loaded.parts.at(0).masterKey == result.handle.parts.at(0).masterKey);
+  BOOST_CHECK(loaded.parts.at(1).masterKey == result.handle.parts.at(1).masterKey);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

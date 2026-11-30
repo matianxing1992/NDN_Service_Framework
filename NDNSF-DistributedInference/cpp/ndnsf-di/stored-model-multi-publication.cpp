@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iterator>
 #include <optional>
+#include <map>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -247,6 +248,7 @@ nativePublishStoredModelMultiPart(ndn::KeyChain& keyChain, const ndn::Name& prod
   if (journal.metaCommitted())
     fail("DI_STORED_MULTI_PUBLICATION_META_COMMITTED",
          "the journal already committed a meta part; reopen it through its handle");
+  std::map<std::string, NativeStoredModelHandle> publishedHandles;
   for (const auto& part : manifest.parts) {
     if (journal.hasPart(part.partId))
       continue;
@@ -254,6 +256,7 @@ nativePublishStoredModelMultiPart(ndn::KeyChain& keyChain, const ndn::Name& prod
     if (publication.objectCount != part.objectCount)
       fail("DI_STORED_MULTI_PUBLICATION_SHAPE",
            "part " + part.partId + " published an unexpected object count");
+    publishedHandles.emplace(part.partId, publication.handle);
     journal.record(part.partId, publication);
   }
   if (!journal.readyForMeta())
@@ -287,6 +290,25 @@ nativePublishStoredModelMultiPart(ndn::KeyChain& keyChain, const ndn::Name& prod
 
   NativeStoredModelMultiPublicationResult result;
   result.handle = meta.publication.handle;
+  // A fresh run knows every part's master key and can fill the v2 handle parts.
+  // A resumed run only has durable references (keys are not persisted in the
+  // journal), so it keeps the meta-only handle rather than inventing keys; the
+  // export path refuses a non-v1 handle until v2 part-key persistence lands.
+  if (publishedHandles.size() == manifest.parts.size()) {
+    result.handle.parts.clear();
+    for (const auto& part : manifest.parts) {
+      const auto found = publishedHandles.find(part.partId);
+      if (found == publishedHandles.end())
+        fail("DI_STORED_MULTI_PUBLICATION_PART_HANDLE", "a part handle is missing");
+      NativeStoredModelPartReference reference;
+      reference.partId = part.partId;
+      static_cast<NativeStoredModelReference&>(reference.publication) =
+        static_cast<const NativeStoredModelReference&>(found->second);
+      reference.masterKey = found->second.masterKey;
+      result.handle.parts.push_back(std::move(reference));
+    }
+    result.handle.validate();
+  }
   result.manifest = meta.manifest;
   result.manifestDigest = meta.manifestDigest;
   result.metaPublication = meta.publication;
