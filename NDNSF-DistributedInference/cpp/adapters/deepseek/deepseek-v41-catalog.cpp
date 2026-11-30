@@ -63,6 +63,24 @@ requireExactKeys(const NativeJson& object, const std::string& where,
   }
 }
 
+
+void
+requireKeysExcept(const NativeJson& object, const std::string& where,
+                  std::initializer_list<const char*> required,
+                  std::initializer_list<const char*> optional)
+{
+  std::set<std::string> allowed;
+  for (const auto* key : required) allowed.insert(key);
+  for (const auto* key : optional) allowed.insert(key);
+  for (const auto& item : object.items()) {
+    if (!allowed.count(item.key()))
+      fail("unknown field '" + item.key() + "' in '" + where + "'");
+  }
+  for (const auto* key : required) {
+    if (!object.count(key))
+      fail("field '" + std::string(key) + "' is missing in '" + where + "'");
+  }
+}
 std::string
 requireString(const NativeJson& object, const std::string& where, const char* key)
 {
@@ -415,6 +433,65 @@ requireRoleArtifacts(const NativeJson& splitter, const std::vector<std::string>&
 
 } // namespace
 
+DeepSeekV41TensorDegrees
+nativeDeepSeekTensorDegrees(const DeepSeekV41Facts& facts, const NativeJson& splitter,
+                            const std::vector<std::string>& roles)
+{
+  requireObject(splitter, "splitter");
+  DeepSeekV41TensorDegrees result;
+  const auto degreeJson = splitter.find("tensor_degrees");
+  const auto artifactsJson = splitter.find("rank_artifact_digests_by_role");
+  if (degreeJson == splitter.end()) {
+    if (artifactsJson != splitter.end())
+      fail("splitter.rank_artifact_digests_by_role requires tensor_degrees");
+    return result;
+  }
+  if (!degreeJson->is_number_unsigned())
+    fail("splitter.tensor_degrees is not an unsigned integer");
+  result.degree = degreeJson->get<std::uint64_t>();
+  if (result.degree == 0)
+    fail("splitter.tensor_degrees must be positive");
+  if (result.degree > 1) {
+    if (!facts.parallel)
+      fail("tensor_degrees>1 requires deepseek facts v2 with the parallel section");
+    const auto& legal = facts.parallel->legalDegrees;
+    if (std::find(legal.begin(), legal.end(), result.degree) == legal.end())
+      fail("tensor_degrees " + std::to_string(result.degree) +
+           " is not a legal degree declared by the facts");
+  }
+  std::vector<std::string> expectedRoles;
+  for (const auto& role : roles) {
+    if (role.empty())
+      fail("a DeepSeek role name is empty");
+    if (result.degree == 1)
+      expectedRoles.push_back(role);
+    else {
+      for (std::uint64_t rank = 0; rank < result.degree; ++rank)
+        expectedRoles.push_back(role + "#" + std::to_string(rank));
+    }
+  }
+  if (artifactsJson == splitter.end()) {
+    if (result.degree > 1)
+      fail("tensor_degrees>1 requires splitter.rank_artifact_digests_by_role");
+    return result;
+  }
+  if (!artifactsJson->is_object() ||
+      artifactsJson->size() != expectedRoles.size())
+    fail("splitter.rank_artifact_digests_by_role does not cover every rank role");
+  for (const auto& rankRole : expectedRoles) {
+    const auto entry = artifactsJson->find(rankRole);
+    if (entry == artifactsJson->end() || !entry->is_array() || entry->size() != 1)
+      fail("splitter.rank_artifact_digests_by_role needs exactly one artifact for '" +
+           rankRole + "'");
+    if (!entry->front().is_string() || !looksLikeDigest(entry->front().get<std::string>()))
+      fail("splitter.rank_artifact_digests_by_role has a non-digest artifact for '" +
+           rankRole + "'");
+    result.artifactDigestsByRankRole.emplace(
+      rankRole, std::vector<std::string>{entry->front().get<std::string>()});
+  }
+  return result;
+}
+
 DeepSeekV41CatalogLayout
 buildDeepSeekV41CatalogLayout(const NativeModelDescriptor& descriptor,
                               const NativeGraphSnapshot& sourceGraph,
@@ -440,17 +517,18 @@ buildDeepSeekV41CatalogLayout(const NativeModelDescriptor& descriptor,
   const bool fullLayout = roles.size() == 1;
   if (roles.size() == 2 && roles[0] == roles[1])
     fail("requires two distinct pipeline roles");
-  requireExactKeys(splitter, "splitter",
-                   fullLayout
-                     ? std::initializer_list<const char*>{
-                         "kind", "roles", "input_ingress_role", "result_egress_role",
-                         "boundary_outputs", "facts_digest", "artifact_digests_by_role",
-                         "fragment_digests_by_role", "resources_by_role"}
-                     : std::initializer_list<const char*>{
-                         "kind", "roles", "input_ingress_role", "result_egress_role",
-                         "layer_cut", "boundary_outputs", "facts_digest",
-                         "artifact_digests_by_role", "fragment_digests_by_role",
-                         "resources_by_role"});
+  requireKeysExcept(splitter, "splitter",
+                    fullLayout
+                      ? std::initializer_list<const char*>{
+                          "kind", "roles", "input_ingress_role", "result_egress_role",
+                          "boundary_outputs", "facts_digest", "artifact_digests_by_role",
+                          "fragment_digests_by_role", "resources_by_role"}
+                      : std::initializer_list<const char*>{
+                          "kind", "roles", "input_ingress_role", "result_egress_role",
+                          "layer_cut", "boundary_outputs", "facts_digest",
+                          "artifact_digests_by_role", "fragment_digests_by_role",
+                          "resources_by_role"},
+                    {"tensor_degrees", "rank_artifact_digests_by_role"});
   if (requireString(splitter, "splitter", "kind") != "DEEPSEEK_V41")
     fail("splitter.kind is not DEEPSEEK_V41");
   // The versioned facts section is authenticated by the catalog as a whole; its
@@ -467,6 +545,14 @@ buildDeepSeekV41CatalogLayout(const NativeModelDescriptor& descriptor,
     fail("the facts bind another source revision than the catalog descriptor");
   if (requireDigest(splitter, "splitter", "facts_digest") != facts.digest())
     fail("sealed facts digest differs from the deepseek_v41 section");
+  // Multi-rank geometry is declared and validated here, but the sealed plan
+  // builder still emits a single-rank plan; admitting degree>1 would silently
+  // drop the rank partition, so the catalog fails closed until T20b completes.
+  const auto degrees = nativeDeepSeekTensorDegrees(facts, splitter, roles);
+  if (degrees.degree > 1)
+    fail("DEEPSEEK_MULTI_RANK_PLAN_UNSUPPORTED: tensor_degrees " +
+         std::to_string(degrees.degree) +
+         " is declared and valid, but the sealed plan builder is still single-rank");
 
   if (fullLayout) {
     if (requireString(splitter, "splitter", "input_ingress_role") != roles.front() ||

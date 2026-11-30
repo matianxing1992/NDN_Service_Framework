@@ -1,0 +1,192 @@
+// Spec273 T20b (C12/B1): DeepSeek tensor-degree declaration of one catalog.
+//
+// The splitter may declare `tensor_degrees` together with one artifact digest
+// per rank role.  Parsing is fail-closed: absent fields mean degree 1 (the 272
+// byte-compatible form), degree>1 requires facts v2 and a legal degree, and the
+// digest table must cover exactly the rank roles `<base>#<rank>`.
+
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-catalog.hpp"
+
+#include <boost/test/unit_test.hpp>
+
+#include <string>
+#include <vector>
+
+using namespace ndnsf::di;
+using namespace ndnsf::di::deepseek;
+
+namespace {
+
+std::string
+digest(char filler)
+{
+  return "sha256:" + std::string(64, filler);
+}
+
+std::string
+factsJson(bool parallel)
+{
+  const std::string parallelSection = parallel
+    ? R"(,"parallel":{"shardableAxes":[
+         {"name":"query_heads","kind":"query_heads","extent":64,"blockMultiple":1,
+          "replicable":false,"stateOwner":false},
+         {"name":"hidden","kind":"hidden","extent":1024,"blockMultiple":32,
+          "replicable":false,"stateOwner":false},
+         {"name":"lora","kind":"hidden","extent":128,"blockMultiple":1,
+          "replicable":true,"stateOwner":false}],
+        "expertParallel":{"count":384,"topK":6,"shardMultiple":1},
+        "blockMultiple":32,"legalDegrees":[1,2,4,8],
+        "engramMode":"host-gather"})"
+    : "";
+  const std::string schema = parallel ? "ndnsf-di-deepseek-v41-facts-v2"
+                                      : "ndnsf-di-deepseek-v41-facts-v1";
+  return std::string(R"({"schema":")") + schema + R"(",
+    "adapterId":"deepseek-v41","modelName":"spec273-catalog","revision":"rev-1",
+    "layerCount":2,"hiddenSize":64,
+    "engram":{"layers":[],"layout":"none"},
+    "generation":{"tokenInputName":"input_ids","vocabularySize":64,
+                  "eosTokenIds":[63],"positionInputPolicy":"","maxContextTokens":32},
+    "nonModelInputMaxBytes":1024,"nonModelInputMaxTensors":8,
+    "layers":[
+      {"index":0,"attention":"SWA","compression":"none","engram":false,"nodes":["n0"],
+       "kvProducer":null,"indexKProducer":null,"candidateMaskProducer":null,
+       "indexSource":false,"candidateSource":false,"candidateConsumer":false,
+       "stateSlots":[
+         {"name":"layer0.window_kv","dtype":"float32","shape":[4,64],
+          "validRegion":{"kind":"window","capacity":4,"ratio":0}},
+         {"name":"layer0.window_cursor","dtype":"int64","shape":[1],
+          "validRegion":{"kind":"count","capacity":32,"ratio":0}}]},
+      {"index":1,"attention":"SWA","compression":"none","engram":false,"nodes":["n1"],
+       "kvProducer":null,"indexKProducer":null,"candidateMaskProducer":null,
+       "indexSource":false,"candidateSource":false,"candidateConsumer":false,
+       "stateSlots":[
+         {"name":"layer1.window_kv","dtype":"float32","shape":[4,64],
+          "validRegion":{"kind":"window","capacity":4,"ratio":0}},
+         {"name":"layer1.window_cursor","dtype":"int64","shape":[1],
+          "validRegion":{"kind":"count","capacity":32,"ratio":0}}]}],
+    "legalWholeLayerCuts":[1])" + parallelSection + "}";
+}
+
+NativeJson
+splitter(std::uint64_t degree, const NativeJson& artifacts)
+{
+  NativeJson value{{"kind", "DEEPSEEK_V41"},
+                   {"roles", NativeJson::array({"/deepseek/spec273/pipeline/full"})},
+                   {"tensor_degrees", degree}};
+  if (!artifacts.is_null())
+    value["rank_artifact_digests_by_role"] = artifacts;
+  return value;
+}
+
+const std::vector<std::string> roles = {"/deepseek/spec273/pipeline/full"};
+
+NativeJson
+artifactsFor(std::uint64_t degree)
+{
+  NativeJson value = NativeJson::object();
+  if (degree == 1) {
+    value[roles.front()] = NativeJson::array({digest('a')});
+    return value;
+  }
+  for (std::uint64_t rank = 0; rank < degree; ++rank) {
+    value[roles.front() + "#" + std::to_string(rank)] =
+      NativeJson::array({digest('a')});
+  }
+  return value;
+}
+
+void
+expectFailure(const std::string& facts, const NativeJson& split, const std::string& message)
+{
+  BOOST_CHECK_EXCEPTION(nativeDeepSeekTensorDegrees(DeepSeekV41Facts::fromJson(facts), split, roles),
+                        std::exception,
+                        [&message](const std::exception& error) {
+                          return std::string(error.what()).find(message) != std::string::npos;
+                        });
+}
+
+} // namespace
+
+BOOST_AUTO_TEST_SUITE(Spec273DeepSeekParallelCatalog)
+
+BOOST_AUTO_TEST_CASE(AbsentDeclarationKeepsDegreeOne)
+{
+  const auto facts = DeepSeekV41Facts::fromJson(factsJson(false));
+  NativeJson split{{"kind", "DEEPSEEK_V41"},
+                   {"roles", NativeJson::array({roles.front()})},
+                   {"facts_digest", facts.digest()}};
+  const auto degrees = nativeDeepSeekTensorDegrees(facts, split, roles);
+  BOOST_CHECK_EQUAL(degrees.degree, 1u);
+  BOOST_CHECK(degrees.artifactDigestsByRankRole.empty());
+}
+
+BOOST_AUTO_TEST_CASE(DegreeOneAcceptsOneArtifactPerRole)
+{
+  const auto facts = DeepSeekV41Facts::fromJson(factsJson(false));
+  const auto degrees = nativeDeepSeekTensorDegrees(
+    facts, splitter(1, artifactsFor(1)), roles);
+  BOOST_CHECK_EQUAL(degrees.degree, 1u);
+  BOOST_CHECK_EQUAL(degrees.artifactDigestsByRankRole.size(), 1u);
+  BOOST_CHECK_EQUAL(degrees.artifactDigestsByRankRole.at(roles.front()).size(), 1u);
+}
+
+BOOST_AUTO_TEST_CASE(LegalMultiRankDeclarationParsesRankRoles)
+{
+  const auto facts = DeepSeekV41Facts::fromJson(factsJson(true));
+  for (const auto degree : {2u, 4u, 8u}) {
+    const auto degrees = nativeDeepSeekTensorDegrees(
+      facts, splitter(degree, artifactsFor(degree)), roles);
+    BOOST_CHECK_EQUAL(degrees.degree, degree);
+    BOOST_CHECK_EQUAL(degrees.artifactDigestsByRankRole.size(), degree);
+    BOOST_CHECK(degrees.artifactDigestsByRankRole.count(roles.front() + "#0") == 1);
+    BOOST_CHECK(degrees.artifactDigestsByRankRole.count(roles.front() + "#" +
+                                                         std::to_string(degree - 1)) == 1);
+  }
+}
+
+BOOST_AUTO_TEST_CASE(MultiRankRequiresFactsV2AndALegalDegree)
+{
+  expectFailure(factsJson(false), splitter(2, artifactsFor(2)),
+                "requires deepseek facts v2");
+
+  const auto facts = DeepSeekV41Facts::fromJson(factsJson(true));
+  BOOST_CHECK_THROW(nativeDeepSeekTensorDegrees(facts, splitter(3, artifactsFor(3)), roles),
+                    std::exception);
+
+  // Degree 0 is rejected even when facts v2 is present.
+  NativeJson zero{{"kind", "DEEPSEEK_V41"},
+                  {"roles", NativeJson::array({roles.front()})},
+                  {"tensor_degrees", std::uint64_t{0}}};
+  BOOST_CHECK_THROW(nativeDeepSeekTensorDegrees(facts, zero, roles), std::exception);
+}
+
+BOOST_AUTO_TEST_CASE(RankArtifactTableMustMatchTheRankRoles)
+{
+  const auto facts = DeepSeekV41Facts::fromJson(factsJson(true));
+
+  // Missing table.
+  expectFailure(factsJson(true), splitter(2, NativeJson()), "rank_artifact_digests_by_role");
+
+  // Missing one rank.
+  auto missing = artifactsFor(2);
+  missing.erase(roles.front() + "#1");
+  expectFailure(factsJson(true), splitter(2, missing), "does not cover every rank role");
+
+  // More than one artifact for a rank.
+  auto extra = artifactsFor(2);
+  extra[roles.front() + "#0"] = NativeJson::array({digest('a'), digest('b')});
+  expectFailure(factsJson(true), splitter(2, extra), "exactly one artifact");
+
+  // Non-digest entry.
+  auto bad = artifactsFor(2);
+  bad[roles.front() + "#0"] = NativeJson::array({"not-a-digest"});
+  expectFailure(factsJson(true), splitter(2, bad), "non-digest artifact");
+
+  // Artifact table without the degree declaration.
+  NativeJson noDegree{{"kind", "DEEPSEEK_V41"},
+                      {"roles", NativeJson::array({roles.front()})},
+                      {"rank_artifact_digests_by_role", artifactsFor(1)}};
+  expectFailure(factsJson(true), noDegree, "requires tensor_degrees");
+}
+
+BOOST_AUTO_TEST_SUITE_END()

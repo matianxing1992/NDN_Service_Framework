@@ -1,4 +1,5 @@
 #include "model-repository-publication.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/model-publication-transport.hpp"
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-repository.hpp"
@@ -14,7 +15,9 @@
 #include <openssl/evp.h>
 
 #include <algorithm>
+#include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -88,6 +91,21 @@ commitPacketGroup(ndn_service_framework::ServiceUser& writer,
   std::uint32_t schemaVersion, const std::string& digest,
   const std::shared_ptr<repo::RepoClient>& facade)
 {
+  // Segment manifest is the default transport.  The writer has no public
+  // manifest-preparation entry point yet, so the legacy packet path is the
+  // explicit fallback until that Core API and the stored-model naming scheme are
+  // available; the reason is logged once instead of hidden per group.
+  const auto transport = nativeResolveModelPublicationTransport(
+    NativeManifestTransportReadiness::RequiresWriterManifestPreparation);
+  static std::once_flag transportNotice;
+  std::call_once(transportNotice, [&transport] {
+    if (transport.requested == NativeModelPublicationTransport::SegmentManifest) {
+      std::clog << "ndnsf-di: model publication transport requested="
+                << toString(transport.requested) << " effective="
+                << toString(transport.effective) << " readiness="
+                << toString(transport.readiness) << std::endl;
+    }
+  });
   auto& reference = group.reference;
   reference.expectedSha256 = reference.packetSetMetadata->sha256 = digest;
   reference.packetSetMetadata->size = reference.expectedSize;

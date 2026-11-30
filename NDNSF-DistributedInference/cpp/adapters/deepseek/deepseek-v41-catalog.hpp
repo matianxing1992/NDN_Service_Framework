@@ -41,6 +41,31 @@ struct DeepSeekV41CatalogLayout
   NativeCanonicalRolePreparer::NodeMap nodeMapping;
 };
 
+/** Declared tensor-parallel geometry of one DeepSeek catalog splitter.
+ *
+ * `degree` 1 keeps the historical single-rank form.  For degree>1 the splitter
+ * must carry one artifact digest per rank role (`<base>#<rank>`, rank from 0);
+ * the facts v2 `parallel` section is the authority on whether the degree is
+ * legal for every shardable axis.
+ */
+struct DeepSeekV41TensorDegrees
+{
+  std::uint64_t degree = 1;
+  /** Rank role id -> artifact digests; exactly one whole-region artifact per rank. */
+  std::map<std::string, std::vector<std::string>> artifactDigestsByRankRole;
+};
+
+/** Parse and validate the optional `tensor_degrees` / `rank_artifact_digests_by_role`
+ *  declaration of a DEEPSEEK_V41 splitter against the sealed facts.
+ *
+ * Absent `tensor_degrees` means degree 1 and keeps the 272 byte-compatible form;
+ * the two fields must appear together.  A degree above one requires facts v2
+ * with the parallel section, a legal degree and one digest per rank role.
+ */
+DeepSeekV41TensorDegrees
+nativeDeepSeekTensorDegrees(const DeepSeekV41Facts& facts, const NativeJson& splitter,
+                            const std::vector<std::string>& roles);
+
 /** Build the sealed DeepSeek-V41 layout declared by one catalog.
  *
  * `splitter` is the catalog's `splitter` object with
