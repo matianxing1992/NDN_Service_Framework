@@ -5,6 +5,7 @@
 // that lists observed op types without a declared kernel instead of assuming
 // they are covered.
 
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-kernel-admission.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-kernels.hpp"
 
 #include <boost/test/unit_test.hpp>
@@ -172,6 +173,78 @@ BOOST_AUTO_TEST_CASE(TableJsonRoundTripsAndRejectsUnknownKinds)
   auto wrongSchema = ndnsf::di::nativeParseJson(wire, 4);
   wrongSchema["schema"] = "other";
   BOOST_CHECK_THROW(nativeParseKernelAbiTable(wrongSchema), std::invalid_argument);
+}
+
+
+BOOST_AUTO_TEST_CASE(ProviderKernelAdmissionIsFailClosed)
+{
+  const auto abis = table();
+  const std::map<std::string, DeepSeekV41KernelKind> mapping = {
+    {"ndnsf.deepseek::fp8_gemm", DeepSeekV41KernelKind::FP8_GEMM},
+    {"ndnsf.deepseek::moe_routing", DeepSeekV41KernelKind::MOE_ROUTING},
+  };
+  const std::vector<std::string> observed = {"ndnsf.deepseek::fp8_gemm",
+                                             "ndnsf.deepseek::moe_routing"};
+  const std::string digest = "sha256:" + std::string(64, 'a');
+  DeepSeekV41ProviderKernelIdentity provider;
+  provider.cudaArchs = {"sm_90"};
+  provider.libraryDigest = digest;
+  provider.buildId = "build-1";
+  provider.cudaDriverVersion = "12.4";
+  DeepSeekV41ExpectedKernelIdentity expected;
+  expected.cudaArchs = {"sm_90"};
+  expected.libraryDigest = digest;
+
+  const auto admitted = nativeAdmitProviderKernelAbi(abis, mapping, observed, provider, expected);
+  BOOST_CHECK(admitted.admitted);
+  BOOST_CHECK(admitted.failureCode.empty());
+  BOOST_CHECK(admitted.uncoveredOpTypes.empty());
+
+  const auto unknownOp = nativeAdmitProviderKernelAbi(
+    abis, mapping, {"ndnsf.deepseek::unknown"}, provider, expected);
+  BOOST_CHECK(!unknownOp.admitted);
+  BOOST_CHECK_EQUAL(unknownOp.failureCode, "KERNEL_ABI_UNCOVERED_OP");
+  BOOST_REQUIRE_EQUAL(unknownOp.uncoveredOpTypes.size(), 1u);
+
+  auto wrongDigest = provider;
+  wrongDigest.libraryDigest = "sha256:" + std::string(64, 'b');
+  BOOST_CHECK_EQUAL(nativeAdmitProviderKernelAbi(abis, mapping, observed, wrongDigest, expected)
+                      .failureCode,
+                    "KERNEL_ABI_LIBRARY_DIGEST_MISMATCH");
+
+  auto badDigest = provider;
+  badDigest.libraryDigest = "sha256:short";
+  BOOST_CHECK_EQUAL(nativeAdmitProviderKernelAbi(abis, mapping, observed, badDigest, expected)
+                      .failureCode,
+                    "KERNEL_ABI_LIBRARY_DIGEST_INVALID");
+
+  auto noArch = provider;
+  noArch.cudaArchs.clear();
+  BOOST_CHECK_EQUAL(nativeAdmitProviderKernelAbi(abis, mapping, observed, noArch, expected)
+                      .failureCode,
+                    "KERNEL_ABI_CUDA_ARCH_MISSING");
+
+  auto wrongArch = provider;
+  wrongArch.cudaArchs = {"sm_80"};
+  BOOST_CHECK_EQUAL(nativeAdmitProviderKernelAbi(abis, mapping, observed, wrongArch, expected)
+                      .failureCode,
+                    "KERNEL_ABI_CUDA_ARCH_INCOMPATIBLE");
+
+  auto noBuild = provider;
+  noBuild.buildId.clear();
+  BOOST_CHECK_EQUAL(nativeAdmitProviderKernelAbi(abis, mapping, observed, noBuild, expected)
+                      .failureCode,
+                    "KERNEL_ABI_BUILD_ID_MISSING");
+
+  auto noDriver = provider;
+  noDriver.cudaDriverVersion.clear();
+  BOOST_CHECK_EQUAL(nativeAdmitProviderKernelAbi(abis, mapping, observed, noDriver, expected)
+                      .failureCode,
+                    "KERNEL_ABI_DRIVER_VERSION_MISSING");
+
+  BOOST_CHECK_EQUAL(nativeAdmitProviderKernelAbi(abis, mapping, {}, provider, expected)
+                      .failureCode,
+                    "KERNEL_ABI_EMPTY_OBSERVED_GRAPH");
 }
 
 BOOST_AUTO_TEST_SUITE_END()
