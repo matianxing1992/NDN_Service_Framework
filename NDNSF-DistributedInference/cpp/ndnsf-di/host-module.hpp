@@ -34,6 +34,11 @@ struct NativeHostModuleDescriptor
   std::string checksum;
   /** Only the read-only host mmap mode is admitted. */
   std::string mode = "host-readonly-mmap";
+  /** Total size of the object file that holds this table (0 means `bytes`). */
+  std::uint64_t fileBytes = 0;
+  /** Byte offset of the table range inside the object file. */
+  std::uint64_t byteOffset = 0;
+  /** Length of the mapped table range. */
   std::uint64_t bytes = 0;
   std::filesystem::path path;
   /** `provider-process` or `node-shared-readonly`. */
@@ -114,6 +119,9 @@ private:
   struct Mapping
   {
     const std::uint8_t* data = nullptr;
+    /** Base/length handed to munmap (page-aligned range). */
+    const std::uint8_t* mappingBase = nullptr;
+    std::uint64_t mappingLength = 0;
     std::uint64_t references = 0;
     std::uint64_t bytes = 0;
     std::uint64_t mappingId = 0;

@@ -78,6 +78,8 @@ descriptor(const std::filesystem::path& path, const std::vector<std::uint8_t>& b
   value.sourceRevision = "rev-1";
   value.objectIds = {"object-1", "object-2"};
   value.checksum = digestOf(bytes);
+  value.fileBytes = bytes.size();
+  value.byteOffset = 0;
   value.bytes = bytes.size();
   value.path = path;
   value.rowsPerTokenMax = 24;
@@ -280,6 +282,51 @@ BOOST_AUTO_TEST_CASE(ReplacedPathInodeIsNotSharedUnderTheSameIdentity)
   BOOST_CHECK_EQUAL(replacementLease.size(), bytes.size());
   replacementLease.release();
   BOOST_CHECK_EQUAL(registry.mappingCount(), before);
+}
+
+
+BOOST_AUTO_TEST_CASE(TableRangeInsideALargerObjectIsMapped)
+{
+  ScratchRoot scratch;
+  const auto path = scratch.path() / "object.bin";
+  std::vector<std::uint8_t> bytes(8192, 0x00);
+  for (std::size_t index = 0; index < bytes.size(); ++index)
+    bytes.at(index) = static_cast<std::uint8_t>(index % 251);
+  {
+    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+    stream.write(reinterpret_cast<const char*>(bytes.data()),
+                 static_cast<std::streamsize>(bytes.size()));
+  }
+  auto value = descriptor(path, bytes);
+  value.fileBytes = bytes.size();
+  value.byteOffset = 4096;
+  value.bytes = 512;
+  value.rowCount = 2;
+  value.rowBytes = 256;
+  auto opened = NativeHostModuleRegistry::instance().acquire(value);
+  BOOST_REQUIRE_EQUAL(opened.size(), 512u);
+  for (std::size_t index = 0; index < 512; ++index)
+    BOOST_CHECK_EQUAL(opened.data()[index], bytes.at(4096 + index));
+  opened.release();
+
+  // The range may not exceed the object file.
+  auto tooFar = value;
+  tooFar.byteOffset = 8192;
+  BOOST_CHECK_THROW(NativeHostModuleRegistry::instance().acquire(tooFar),
+                    std::invalid_argument);
+  // A file smaller than the range is rejected before mapping.
+  auto tooLarge = value;
+  tooLarge.fileBytes = 4096;
+  BOOST_CHECK_THROW(NativeHostModuleRegistry::instance().acquire(tooLarge),
+                    std::invalid_argument);
+  // An unaligned offset is still served through the page-aligned mapping.
+  auto unaligned = value;
+  unaligned.byteOffset = 100;
+  unaligned.bytes = 256;
+  unaligned.rowCount = 1;
+  auto lease = NativeHostModuleRegistry::instance().acquire(unaligned);
+  BOOST_CHECK_EQUAL(lease.data()[0], bytes.at(100));
+  lease.release();
 }
 
 BOOST_AUTO_TEST_SUITE_END()

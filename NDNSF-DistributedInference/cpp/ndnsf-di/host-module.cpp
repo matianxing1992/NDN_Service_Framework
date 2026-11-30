@@ -101,6 +101,9 @@ NativeHostModuleDescriptor::validate() const
   require(bytes == rowCount * rowBytes,
           "module byte size differs from rowCount*rowBytes");
   require(bytes > 0, "module byte size is zero");
+  const auto totalBytes = fileBytes == 0 ? bytes : fileBytes;
+  require(totalBytes >= bytes, "module file is smaller than the table range");
+  require(byteOffset <= totalBytes - bytes, "module table range exceeds the file");
   require(!path.empty(), "module path is empty");
   require(sharingScope == "provider-process" || sharingScope == "node-shared-readonly",
           "module sharing scope is unsupported");
@@ -126,6 +129,8 @@ nativeHostModuleDescriptorJson(const NativeHostModuleDescriptor& descriptor)
     {"objectIds", descriptor.objectIds},
     {"checksum", descriptor.checksum},
     {"mode", descriptor.mode},
+    {"fileBytes", descriptor.fileBytes},
+    {"byteOffset", descriptor.byteOffset},
     {"bytes", descriptor.bytes},
     {"path", descriptor.path.string()},
     {"sharingScope", descriptor.sharingScope},
@@ -140,7 +145,7 @@ NativeHostModuleDescriptor
 nativeHostModuleDescriptorFromJson(const std::string& json)
 {
   const auto value = nativeParseJson(json, 8);
-  require(value.is_object() && value.size() == 18, "descriptor has an unexpected shape");
+  require(value.is_object() && value.size() == 20, "descriptor has an unexpected shape");
   const auto stringField = [&value](const char* key) {
     const auto found = value.find(key);
     require(found != value.end() && found->is_string(),
@@ -170,6 +175,8 @@ nativeHostModuleDescriptorFromJson(const std::string& json)
     require(id.is_string(), "objectIds has a non-string entry");
     descriptor.objectIds.push_back(id.get<std::string>());
   }
+  descriptor.fileBytes = unsignedField("fileBytes");
+  descriptor.byteOffset = unsignedField("byteOffset");
   descriptor.bytes = unsignedField("bytes");
   descriptor.path = std::filesystem::path(stringField("path"));
   descriptor.sharingScope = stringField("sharingScope");
@@ -235,8 +242,8 @@ NativeHostModuleLease::release()
   require(found->second.references > 0, "module reference count underflow");
   --found->second.references;
   if (found->second.references == 0) {
-    ::munmap(const_cast<std::uint8_t*>(found->second.data),
-             static_cast<std::size_t>(found->second.bytes));
+    ::munmap(const_cast<std::uint8_t*>(found->second.mappingBase),
+             static_cast<std::size_t>(found->second.mappingLength));
     registry.m_mappings.erase(found);
   }
   m_data = nullptr;
@@ -246,9 +253,9 @@ NativeHostModuleRegistry::~NativeHostModuleRegistry()
 {
   for (auto& [key, mapping] : m_mappings) {
     (void)key;
-    if (mapping.data != nullptr)
-      ::munmap(const_cast<std::uint8_t*>(mapping.data),
-               static_cast<std::size_t>(mapping.bytes));
+    if (mapping.mappingBase != nullptr)
+      ::munmap(const_cast<std::uint8_t*>(mapping.mappingBase),
+               static_cast<std::size_t>(mapping.mappingLength));
   }
   m_mappings.clear();
 }
@@ -277,7 +284,9 @@ NativeHostModuleRegistry::acquire(const NativeHostModuleDescriptor& descriptor)
   struct stat status{};
   require(::fstat(handle, &status) == 0 && S_ISREG(status.st_mode),
           "module file is missing or not a regular file");
-  require(static_cast<std::uint64_t>(status.st_size) == descriptor.bytes,
+  const auto fileBytes = descriptor.fileBytes == 0 ? descriptor.bytes
+                                                   : descriptor.fileBytes;
+  require(static_cast<std::uint64_t>(status.st_size) == fileBytes,
           "module file size differs from the descriptor");
   if (descriptor.verifyDigest)
     require(sha256Descriptor(handle) == descriptor.tableDigest,
@@ -292,11 +301,17 @@ NativeHostModuleRegistry::acquire(const NativeHostModuleDescriptor& descriptor)
     ++found->second.references;
   }
   else {
-    void* data = ::mmap(nullptr, static_cast<std::size_t>(descriptor.bytes), PROT_READ,
-                        MAP_PRIVATE, handle, 0);
-    require(data != MAP_FAILED, "cannot map the module file");
+    const auto pageSize = static_cast<std::uint64_t>(::sysconf(_SC_PAGESIZE));
+    const auto alignedOffset = descriptor.byteOffset - descriptor.byteOffset % pageSize;
+    const auto delta = descriptor.byteOffset - alignedOffset;
+    const auto mappingLength = delta + descriptor.bytes;
+    void* base = ::mmap(nullptr, static_cast<std::size_t>(mappingLength), PROT_READ,
+                        MAP_PRIVATE, handle, static_cast<off_t>(alignedOffset));
+    require(base != MAP_FAILED, "cannot map the module file");
     Mapping mapping;
-    mapping.data = static_cast<const std::uint8_t*>(data);
+    mapping.mappingBase = static_cast<const std::uint8_t*>(base);
+    mapping.mappingLength = mappingLength;
+    mapping.data = mapping.mappingBase + delta;
     mapping.references = 1;
     mapping.bytes = descriptor.bytes;
     mapping.mappingId = m_nextMappingId++;
