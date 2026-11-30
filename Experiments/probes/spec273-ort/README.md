@@ -64,3 +64,20 @@ apptainer exec nvidia-cuda-12.4.1-devel-ubuntu20.04.sif nvcc -std=c++17 \
 Run in the candidate SIF on a GPU node with the host driver libraries bound
 individually (see the CUDA-EP section above). Observed on itiger08 (RTX 5000 Ada):
 `ORT_CUDA_CUSTOM_OP_PROBE elements=24576 mismatches=0 outputs=1`.
+
+## FP8/FP4 GEMM CUDA custom ops
+
+`deepseek_quant_cuda_ops.cu` registers `ndnsf.deepseek::FP8Gemm` and
+`FP4Gemm` for `CUDAExecutionProvider`; `ort_quant_cuda_probe.cc` drives them with
+`gen_matmul.cc fp8gemm|fp4gemm` models (M=4, N=64, K=64). Build the library with
+the glibc 2.31 CUDA devel image exactly like the Engram op:
+
+```bash
+apptainer exec nvidia-cuda-12.4.1-devel-ubuntu20.04.sif nvcc -std=c++17 \
+  -arch=sm_89 -O2 -Xcompiler -fPIC -shared -I<ort-include> \
+  -o libdeepseek_quant_cuda_ops.so deepseek_quant_cuda_ops.cu
+```
+
+Observed on itiger08 (RTX 5000 Ada):
+`ORT_FP8_GEMM_CUDA_PROBE elements=256 mismatches=0` and
+`ORT_FP4_GEMM_CUDA_PROBE elements=256 mismatches=0`.
