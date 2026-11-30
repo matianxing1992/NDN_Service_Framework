@@ -6,9 +6,13 @@
 // digest table must cover exactly the rank roles `<base>#<rank>`.
 
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-catalog.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-tp.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlan.hpp"
 
 #include <boost/test/unit_test.hpp>
 
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -187,6 +191,79 @@ BOOST_AUTO_TEST_CASE(RankArtifactTableMustMatchTheRankRoles)
                       {"roles", NativeJson::array({roles.front()})},
                       {"rank_artifact_digests_by_role", artifactsFor(1)}};
   expectFailure(factsJson(true), noDegree, "requires tensor_degrees");
+}
+
+
+BOOST_AUTO_TEST_CASE(RankStageProjectBindsOneArtifactPerRankAndSums)
+{
+  const auto facts = DeepSeekV41Facts::fromJson(factsJson(true));
+  const std::string base = "/deepseek/spec273/pipeline/full";
+  std::map<std::string, std::string> artifacts;
+  for (std::uint64_t rank = 0; rank < 4; ++rank)
+    artifacts[nativeDeepSeekRankRole(base, 4, rank)] =
+      "sha256:" + std::string(1, static_cast<char>('a' + rank)) + std::string(63, '0');
+  NativeStepSlotSpec partial;
+  partial.slotId = "hidden.partial";
+  partial.dtype = "float32";
+  partial.shape = {std::int64_t{4}, std::int64_t{64}};
+  partial.layoutDigest = "sha256:" + std::string(64, 'f');
+  partial.source = "LOCAL_STEP";
+  NativeStepSlotSpec output = partial;
+
+  const auto project = nativeBuildDeepSeekRankStagePlan(
+    facts, 4, base, {0, 2}, artifacts, partial, output);
+  BOOST_REQUIRE_EQUAL(project.roles.size(), 4u);
+  BOOST_CHECK_EQUAL(project.roles.at(0), base + "#0");
+  BOOST_CHECK_EQUAL(project.roles.at(3), base + "#3");
+  // Four CALL_SUBGRAPH rank steps plus the receiving SUM step.
+  BOOST_REQUIRE_EQUAL(project.steps.size(), 5u);
+  for (std::uint64_t rank = 0; rank < 4; ++rank) {
+    const auto& step = project.steps.at(rank);
+    BOOST_CHECK_EQUAL(step.operation, "CALL_SUBGRAPH");
+    BOOST_CHECK_EQUAL(step.unitId, project.roles.at(rank));
+    BOOST_CHECK_EQUAL(step.artifactEntry, project.roles.at(rank) + "/artifact/0");
+    BOOST_CHECK_EQUAL(step.sourceLayers.first, 0u);
+    BOOST_CHECK_EQUAL(step.sourceLayers.second, 2u);
+    BOOST_REQUIRE_EQUAL(step.outputSlots.size(), 1u);
+    BOOST_CHECK_EQUAL(step.outputSlots.front().slotId, "hidden.partial");
+  }
+  const auto& sum = project.steps.back();
+  BOOST_CHECK_EQUAL(sum.stepId, base + "/sum/0");
+  BOOST_CHECK_EQUAL(sum.operation, "SUM");
+  BOOST_REQUIRE_EQUAL(sum.inputSlots.size(), 4u);
+  for (std::uint64_t rank = 0; rank < 4; ++rank) {
+    BOOST_CHECK_EQUAL(sum.inputSlots.at(rank).source, "REMOTE_STEP");
+    BOOST_CHECK_EQUAL(sum.inputSlots.at(rank).producerStepId,
+                      project.roles.at(rank) + "/call/0");
+  }
+  BOOST_REQUIRE_EQUAL(project.dependencies.size(), 4u);
+  std::set<std::string> scopes;
+  for (const auto& dependency : project.dependencies) {
+    BOOST_CHECK_EQUAL(dependency.operationKind, "RANK_PARTIAL");
+    BOOST_CHECK_EQUAL(dependency.consumerStepId, sum.stepId);
+    BOOST_CHECK_EQUAL(dependency.tensors.at(0), "hidden.partial");
+    BOOST_CHECK(scopes.insert(dependency.keyScope).second);
+  }
+
+  // Missing rank artifact, duplicate artifact and mismatched slot names fail.
+  auto incomplete = artifacts;
+  incomplete.erase(base + "#3");
+  BOOST_CHECK_THROW(nativeBuildDeepSeekRankStagePlan(
+                      facts, 4, base, {0, 2}, incomplete, partial, output),
+                    std::invalid_argument);
+  auto duplicate = artifacts;
+  duplicate[base + "#3"] = artifacts.at(base + "#0");
+  BOOST_CHECK_THROW(nativeBuildDeepSeekRankStagePlan(
+                      facts, 4, base, {0, 2}, duplicate, partial, output),
+                    std::invalid_argument);
+  auto wrongName = output;
+  wrongName.slotId = "hidden.final";
+  BOOST_CHECK_THROW(nativeBuildDeepSeekRankStagePlan(
+                      facts, 4, base, {0, 2}, artifacts, partial, wrongName),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(nativeBuildDeepSeekRankStagePlan(
+                      facts, 4, base, {2, 1}, artifacts, partial, output),
+                    std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

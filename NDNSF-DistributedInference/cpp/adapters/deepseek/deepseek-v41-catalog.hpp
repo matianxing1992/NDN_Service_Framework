@@ -78,6 +78,35 @@ nativeDeepSeekCarriedPlanSlots(const DeepSeekV41Facts& facts, std::uint64_t cut,
                                const std::map<std::string, std::vector<std::string>>&
                                  carriedPhysicalOutputs);
 
+
+/** Rank-stage project of a single-stage tensor-parallel layout (C12/T20b).
+ *
+ * One CALL_SUBGRAPH step per rank owns the full declared layer range and the
+ * per-rank artifact digest; one receiving SUM step reduces the per-rank partial
+ * outputs. The stage-bound dependencies are included so the plan builder can
+ * adopt the project without re-deriving the rank geometry.
+ */
+struct DeepSeekV41RankStagePlan
+{
+  std::vector<std::string> roles;
+  std::vector<NativeExecutionStepSpec> steps;
+  std::vector<NativeDependencySpec> dependencies;
+};
+
+/** Build the rank-stage project of one base role at `degree`.
+ *
+ * `artifactDigestByRankRole` must declare exactly one frozen ONNX artifact per
+ * rank role; `partialSlot`/`outputSlot` describe the typed partial and reduced
+ * tensor. The helper is layout-only: it does not inspect ONNX bytes.
+ */
+DeepSeekV41RankStagePlan
+nativeBuildDeepSeekRankStagePlan(const DeepSeekV41Facts& facts, std::uint64_t degree,
+                                 const std::string& baseRole,
+                                 std::pair<std::uint64_t, std::uint64_t> sourceLayers,
+                                 const std::map<std::string, std::string>& artifactDigestByRankRole,
+                                 const NativeStepSlotSpec& partialSlot,
+                                 const NativeStepSlotSpec& outputSlot);
+
 /** Declared tensor-parallel geometry of one DeepSeek catalog splitter.
  *
  * `degree` 1 keeps the historical single-rank form.  For degree>1 the splitter

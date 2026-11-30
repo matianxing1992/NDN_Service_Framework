@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-catalog.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-tp.hpp"
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.hpp"
@@ -36,6 +37,13 @@ constexpr const char* HANDOFF_TEMPLATE =
 fail(const std::string& message)
 {
   throw std::invalid_argument("deepseek v41 catalog " + message);
+}
+
+void
+require(bool condition, const std::string& message)
+{
+  if (!condition)
+    fail(message);
 }
 
 const NativeJson&
@@ -554,6 +562,86 @@ nativeDeepSeekCarriedPlanSlots(const DeepSeekV41Facts& facts, std::uint64_t cut,
     }
   }
   return result;
+}
+
+DeepSeekV41RankStagePlan
+nativeBuildDeepSeekRankStagePlan(const DeepSeekV41Facts& facts, std::uint64_t degree,
+                                 const std::string& baseRole,
+                                 std::pair<std::uint64_t, std::uint64_t> sourceLayers,
+                                 const std::map<std::string, std::string>& artifactDigestByRankRole,
+                                 const NativeStepSlotSpec& partialSlot,
+                                 const NativeStepSlotSpec& outputSlot)
+{
+  require(!baseRole.empty(), "rank stage base role is empty");
+  require(sourceLayers.first < sourceLayers.second &&
+          sourceLayers.second <= facts.layerCount, "rank stage layer range is invalid");
+  require(partialSlot.slotId == outputSlot.slotId,
+          "rank partial and reduced output must share the tensor name");
+  require(!partialSlot.dtype.empty() && !partialSlot.shape.empty(),
+          "rank partial contract is incomplete");
+  require(partialSlot.source == "LOCAL_STEP", "partial slot must be a local step output");
+  require(outputSlot.source == "LOCAL_STEP", "reduced slot must be a local step output");
+  // The degree must be declared and legal for every shardable axis.
+  (void)nativeDeepSeekRankSlices(*facts.parallel, degree);
+  DeepSeekV41RankStagePlan project;
+  project.roles.reserve(degree);
+  std::set<std::string> digests;
+  for (std::uint64_t rank = 0; rank < degree; ++rank) {
+    const auto role = nativeDeepSeekRankRole(baseRole, degree, rank);
+    project.roles.push_back(role);
+    const auto digest = artifactDigestByRankRole.find(role);
+    if (digest == artifactDigestByRankRole.end() ||
+        digest->second.size() != 71 ||
+        digest->second.compare(0, 7, "sha256:") != 0)
+      fail("rank role '" + role + "' has no sealed artifact digest");
+    if (!digests.insert(digest->second).second)
+      fail("rank roles share the same artifact digest");
+    NativeExecutionStepSpec step;
+    step.stepId = role + "/call/0";
+    step.unitId = role;
+    step.operation = "CALL_SUBGRAPH";
+    step.artifactEntry = role + "/artifact/0";
+    step.sourceLayers = sourceLayers;
+    step.outputSlots.push_back(partialSlot);
+    const auto rejectReserved = [&role] (const NativeStepSlotSpec& slot) {
+      if (slot.slotId == "banked_state" || slot.slotId == "request_input")
+        fail("rank step '" + role + "' reuses a reserved slot name");
+    };
+    rejectReserved(partialSlot);
+    project.steps.push_back(std::move(step));
+  }
+  // The receiving SUM step reduces the per-rank partials into the final tensor.
+  NativeExecutionStepSpec sum;
+  sum.stepId = baseRole + "/sum/0";
+  sum.unitId = baseRole;
+  sum.operation = "SUM";
+  NativeStepSlotSpec reduced = outputSlot;
+  sum.outputSlots.push_back(std::move(reduced));
+  for (std::uint64_t rank = 0; rank < degree; ++rank) {
+    NativeStepSlotSpec input = partialSlot;
+    input.source = "REMOTE_STEP";
+    input.producerStepId = project.roles.at(rank) + "/call/0";
+    input.producerSlotId = partialSlot.slotId;
+    sum.inputSlots.push_back(std::move(input));
+    NativeDependencySpec dependency;
+    dependency.keyScope = "deepseek-v41/rank-partial/" + baseRole + "/" +
+                          partialSlot.slotId + "/" + std::to_string(rank);
+    dependency.topicPrefix = "/NDNSF/DI/DeepSeekV41/RankPartial";
+    dependency.objectNameTemplate =
+      "/NDNSF/DI/DeepSeekV41/RankPartial/{sessionId}/{producerRole}/{sequence}";
+    dependency.producers = {project.roles.at(rank)};
+    dependency.consumers = {baseRole};
+    dependency.tensors = {partialSlot.slotId};
+    dependency.operationKind = "RANK_PARTIAL";
+    dependency.dependencyId = dependency.keyScope;
+    dependency.producerStepId = project.roles.at(rank) + "/call/0";
+    dependency.producerSlotId = partialSlot.slotId;
+    dependency.consumerStepId = sum.stepId;
+    dependency.consumerSlotId = partialSlot.slotId;
+    project.dependencies.push_back(std::move(dependency));
+  }
+  project.steps.push_back(std::move(sum));
+  return project;
 }
 
 DeepSeekV41CatalogLayout
