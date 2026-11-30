@@ -83,3 +83,46 @@ test('snapshot includes dirty tracked, untracked and ignored active Spec without
 test('legacy history does not invent an uncommitted-file count', () => {
   assert.match(describeBasis({ head: 'old' }), /旧记录未保存工作区改动清单/);
 });
+
+test('a transcript beyond the background budget still snapshots and states what was omitted', async () => {
+  const root = await mkdtemp('/tmp/dsh-audit-overflow-');
+  let snapshot;
+  try {
+    const git = args => execute('git', ['-C', root, ...args]);
+    await git(['init', '-q']);
+    await writeFile(join(root, 'source.cpp'), 'source');
+    await git(['add', 'source.cpp']);
+    await git(['-c', 'user.name=Audit Test', '-c', 'user.email=audit@example.invalid',
+      '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture']);
+    const now = Date.now();
+    const events = [];
+    for (let seq = 1; seq <= 3000; seq += 1) {
+      events.push(JSON.stringify({ seq, time: now - 2 * 3600000, type: 'tool/result',
+        data: 'z'.repeat(8192) }));
+    }
+    for (let seq = 3001; seq <= 3010; seq += 1) {
+      events.push(JSON.stringify({ seq, time: now - 60000, type: 'tool/result', data: 'recent' }));
+    }
+    snapshot = await createSnapshot({ cwd: root, conversation: events.join('\n'), seq: 3010,
+      prompt: 'audit only', trigger: 'manual', intervalHours: 1 });
+    const conversation = snapshot.basis.conversation;
+    assert.equal(conversation.totalEvents, 3010);
+    assert.ok(conversation.background.omittedEvents > 0);
+    assert.equal(conversation.background.omittedEvents + conversation.background.keptEvents, 3010);
+    assert.ok(conversation.background.bytes <= 16 * 1024 * 1024);
+    assert.equal(conversation.focus.events, 10);
+    assert.equal(conversation.focus.omittedEvents, 0);
+    assert.match(snapshot.prompt, /历史背景纳入/);
+    assert.match(snapshot.prompt, /省略部分内容未知/);
+    const conversationText = await readFile(join(snapshot.path, '__audit_input__/conversation.txt'), 'utf8');
+    assert.match(conversationText, /被省略的旧事件不在快照内/);
+    const first = await readFile(join(snapshot.path, '__audit_input__/conversation-0000.jsonl'), 'utf8');
+    assert.ok(JSON.parse(first.split('\n')[0]).seq > 1,
+      'the oldest retained chunk starts after the omitted events');
+    const focus = await readFile(join(snapshot.path, '__audit_input__/focus-0000.jsonl'), 'utf8');
+    assert.match(focus, /recent/);
+  } finally {
+    await snapshot?.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});

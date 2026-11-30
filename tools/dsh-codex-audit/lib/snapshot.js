@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname, relative, isAbsolute, extname, sep } from 'node:path';
 import { execute } from './codex-runner.js';
 import { AuditError } from './audit-manager.js';
-import { conversationParts } from './conversation.js';
+import { boundConversation, CONVERSATION_LIMITS, conversationParts } from './conversation.js';
 import { describeCrossSessions } from './cross-session.js';
 import { auditScope, describeScope } from './audit-scope.js';
 
@@ -120,6 +120,41 @@ export function safeRelative(path) {
     !path.includes('\\') && !path.split('/').some(p => p === '..' || p === '' || p === '.');
 }
 
+function describeBudgeted(bound) {
+  return { keptEvents: bound.keptLines, omittedEvents: bound.droppedLines,
+    oversizedEvents: bound.oversized, bytes: bound.bytes, fromSeq: bound.fromSeq,
+    toSeq: bound.toSeq };
+}
+
+/**
+ * One provenance sentence per transcript section. The audit prompt and focus.txt use it
+ * so the model never treats a byte-bounded transcript as a complete conversation.
+ * @param conversation - `basis.conversation` recorded by {@link createSnapshot}.
+ * @param section - which transcript the sentence must describe.
+ */
+export function describeConversationInput(conversation, section) {
+  const part = conversation?.[section];
+  const heading = section === 'focused' ? '本期 focused 消息' : '可回溯的历史背景';
+  if (!part) return `${heading}：旧记录未保存输入统计。`;
+  const seq = Number.isSafeInteger(part.fromSeq) && Number.isSafeInteger(part.toSeq) ?
+    `，seq ${part.fromSeq}–${part.toSeq}` : '';
+  const kept = `${part.keptEvents} 条、${(part.bytes / 1048576).toFixed(1)} MiB${seq}`;
+  const total = `会话共 ${conversation.totalEvents} 条记录、` +
+    `${(conversation.totalBytes / 1048576).toFixed(1)} MiB；`;
+  if (section === 'focused') {
+    const omitted = part.omittedEvents ?
+      `；超出输入上限省略较旧的 ${part.omittedEvents} 条` +
+      (part.oversizedEvents ? `（含 ${part.oversizedEvents} 条单条超限）` : '') : '';
+    return `${total}本期 focused 窗口 ${part.events} 条，纳入 ${kept}${omitted}。` +
+      '省略部分内容未知，不能假定其不存在、未执行或已完成。';
+  }
+  const omitted = part.omittedEvents ?
+    `；按输入上限省略较旧的 ${part.omittedEvents} 条` +
+    (part.oversizedEvents ? `（含 ${part.oversizedEvents} 条超限）` : '') : '；未省略';
+  return `${total}历史背景纳入 ${kept}${omitted}。` +
+    '省略部分内容未知，不能假定其不存在、未执行或已完成。';
+}
+
 export const REPORT_SCHEMA = {
   type: 'object', additionalProperties: false,
   properties: {
@@ -141,10 +176,7 @@ export const REPORT_SCHEMA = {
 export async function createSnapshot({ cwd, conversation = '', seq, prompt, signal,
   baselineOnly = false, period = null, trigger = 'manual', intervalHours = 3,
   crossSession = null }) {
-  if (Buffer.byteLength(conversation) > 64 * 1024 * 1024) {
-    throw new AuditError('CONVERSATION_CAPACITY', '完整消息记录超过 64 MiB 审计输入上限。',
-      '请为该超大会话提供明确的审计范围；插件没有静默截断对话。');
-  }
+  const totalConversationBytes = Buffer.byteLength(conversation);
   const workspace = await resolveAuditWorkspace(cwd, signal);
   cwd = workspace.cwd;
   const git = async args => (await runGit(cwd, args, signal)).stdout;
@@ -214,6 +246,17 @@ export async function createSnapshot({ cwd, conversation = '', seq, prompt, sign
     });
     const window = auditScope({ period, trigger, events, basis, hashes, intervalHours });
     basis.scope = window.scope;
+    const focus = boundConversation(window.selected.map(event => JSON.stringify(event)).join('\n'),
+      CONVERSATION_LIMITS.focusBytes, CONVERSATION_LIMITS.lineBytes);
+    const history = boundConversation(conversation,
+      CONVERSATION_LIMITS.backgroundBytes, CONVERSATION_LIMITS.lineBytes);
+    basis.conversation = { totalEvents: events.length, totalBytes: totalConversationBytes,
+      focus: { events: window.selected.length, ...describeBudgeted(focus) },
+      background: describeBudgeted(history) };
+    if (focus.omittedEvents) {
+      basis.scope.coverage += `本期 focused 消息仍超出输入上限，已保留最近 ${focus.keptLines} 条、` +
+        `省略较旧 ${focus.omittedEvents} 条。`;
+    }
     const inputPath = join(path, '__audit_input__');
     if (hashes.__audit_input__) throw new Error('Reserved snapshot path collision');
     await mkdir(inputPath);
@@ -221,15 +264,16 @@ export async function createSnapshot({ cwd, conversation = '', seq, prompt, sign
     await writeFile(join(inputPath, 'source-changes.json'), JSON.stringify({
       comparable: window.changes !== null, changes: window.changes }), { mode: 0o600 });
     const focusIndex = [];
-    for (const [i, part] of conversationParts(window.selected.map(event => JSON.stringify(event)).join('\n')).entries()) {
+    for (const [i, part] of conversationParts(focus.text).entries()) {
       const file = `focus-${String(i).padStart(4, '0')}.jsonl`;
       await writeFile(join(inputPath, file), part, { mode: 0o600 });
       focusIndex.push({ file, bytes: Buffer.byteLength(part), sha256: digest(part) });
     }
     await writeFile(join(inputPath, 'focus.txt'), describeScope(window.scope) + '\n' +
+      describeConversationInput(basis.conversation, 'focused') + '\n' +
       JSON.stringify(focusIndex, null, 2), { mode: 0o600 });
     const index = [];
-    for (const [i, part] of conversationParts(conversation).entries()) {
+    for (const [i, part] of conversationParts(history.text).entries()) {
       const file = `conversation-${String(i).padStart(4, '0')}.jsonl`;
       await writeFile(join(inputPath, file), part, { mode: 0o600 });
       const lines = part.split('\n');
@@ -237,7 +281,6 @@ export async function createSnapshot({ cwd, conversation = '', seq, prompt, sign
       index.push({ file, fromSeq: parseSeq(lines[0]), toSeq: parseSeq(lines.at(-1)),
         bytes: Buffer.byteLength(part), sha256: digest(part) });
     }
-    basis.conversationBytes = Buffer.byteLength(conversation);
     basis.conversationParts = index.length;
     const crossIndex = [];
     if (crossSession?.text) {
@@ -251,8 +294,11 @@ export async function createSnapshot({ cwd, conversation = '', seq, prompt, sign
         { mode: 0o600 });
     }
     await writeFile(join(inputPath, 'conversation.txt'),
-      '完整对话按时间顺序保存在下列 JSONL 文件中，没有截断消息。' +
-      '先读 focus.txt 的本期工作，再按需回溯此处的历史背景；窗口外不声明全面覆盖。\n' + JSON.stringify(index, null, 2), { mode: 0o600 });
+      describeConversationInput(basis.conversation, 'background') +
+      '快照内可回溯的历史按时间顺序保存在下列 JSONL 文件中；被省略的旧事件不在快照内，' +
+      '其内容未知，不能据此判断其不存在、未执行或已完成。' +
+      '先读 focus.txt 的本期工作，再按需回溯此处的历史背景；窗口外不声明全面覆盖。\n' +
+      JSON.stringify(index, null, 2), { mode: 0o600 });
     await writeFile(join(inputPath, 'manifest.json'), JSON.stringify({ basis, hashes }), { mode: 0o600 });
     const schemaPath = join(inputPath, 'report-schema.json');
     await writeFile(schemaPath, JSON.stringify(REPORT_SCHEMA), { mode: 0o600 });
@@ -260,8 +306,11 @@ export async function createSnapshot({ cwd, conversation = '', seq, prompt, sign
       prompt: `${prompt}\n\n只读审计快照，禁止构建、实验、提交及修改源码。\n` +
         describeBasis(basis) + '\n' +
         describeScope(window.scope) + '\n' +
+        describeConversationInput(basis.conversation, 'focused') + '\n' +
+        describeConversationInput(basis.conversation, 'background') + '\n' +
         '先读 __audit_input__/focus.txt、scope.json、source-changes.json；' +
-        '完整历史索引在 conversation.txt，仅按需回溯。旧文件正文未保存时不要臆测差异行。' +
+        '可回溯历史索引在 conversation.txt，仅按需回溯；其未保留的事件内容未知。' +
+        '旧文件正文未保存时不要臆测差异行。' +
         (crossSession?.text ? describeCrossSessions(crossSession.included) +
           '跨会话背景见 __audit_input__/cross-session.txt 与其 JSONL；' : '') +
         '快照仅含选定源码类型与活动 Spec，未提供的历史证据不等于从未执行或不存在。\n' +

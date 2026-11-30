@@ -136,6 +136,14 @@ untracked source), the ignored active Spec selected by `.specify/feature.json`,
 and an exact DSH conversation cutoff through `sessionQuery`. Complete settled
 messages and tool calls are retained in ordered, hashed chunks; duplicate stream
 frames are excluded. A source manifest and conversation index locate the inputs.
+Long-lived sessions exceed any fixed input cap, so the transcript is bounded by
+byte budgets instead of failing: the focused window keeps its newest 8 MiB and
+the background history its newest 16 MiB, one event above 16 MiB is dropped, and
+the recorded `basis.conversation` counts, seq range and prompt lines report every
+omitted event. Omission is asymmetric evidence, so the model is told that omitted
+events are unknown rather than absent or unfinished; the panel shows the same
+counts. Ageing history is therefore never a reason to ask for another audit range,
+and no message is silently dropped from the retained tail.
 Bounded scratch snapshots use the DSH host's OS temporary directory (`TMPDIR`
 on Linux/macOS, `TEMP` or `TMP` on Windows) and are removed after the attempt.
 Set the temporary directory outside the audited worktree in the environment

@@ -35,6 +35,24 @@ window.__ModuleLoader__.load({ id: 'dsh-codex-audit', factory: require => {
   const markdown = text => h('div', { className: 'ca-markdown' },
     h(MarkdownText, { text, labels: markdownLabels }));
   const date = value => value ? new Date(value).toLocaleString() : '—';
+  const mib = bytes => `${(bytes / 1048576).toFixed(1)} MiB`;
+  // A long session exceeds any fixed transcript budget, so the panel states what the
+  // model actually received instead of implying the whole conversation was audited.
+  const conversationInput = value => {
+    if (!value?.focus) return '';
+    const focused = `本期 ${value.totalEvents} 条记录中纳入 ${value.focus.events} 条` +
+      `（${mib(value.focus.bytes)}）`;
+    const parts = [focused];
+    if (value.background?.omittedEvents) {
+      parts.push(`历史背景保留最近 ${value.background.keptEvents} 条` +
+        `（${mib(value.background.bytes)}），省略较旧 ${value.background.omittedEvents} 条`);
+    } else parts.push('历史背景未省略');
+    if (value.focus.omittedEvents) {
+      parts.push(`本期 focused 消息仍超限，省略较旧 ${value.focus.omittedEvents} 条`);
+    }
+    return parts.join('；') + (value.focus.omittedEvents || value.background?.omittedEvents ?
+      '；省略部分内容未知。' : '。');
+  };
   const label = { running: '审计中', completed: '审计完成', failed: '审计失败',
     interrupted: '审计中断', cancelled: '已取消', pending: '待投递',
     delivered: '已投递', held: '报告已保留', 'not-ready': '未就绪' };
@@ -258,6 +276,8 @@ window.__ModuleLoader__.load({ id: 'dsh-codex-audit', factory: require => {
       `本期消息 ${record.basis.scope.focusedEvents} 条，变化文件 ${record.basis.scope.sourceChangeCount ?? '未比较'} 个。`),
     record.basis?.scope && h('p', { className: 'ca-muted' },
       record.basis.scope.coverage + '历史背景按需追溯，不声明全面覆盖。'),
+    conversationInput(record.basis?.conversation) && h('p', { className: 'ca-muted' },
+      conversationInput(record.basis?.conversation)),
     record.sourceCheck?.stale && h('p', { role: 'status', style: { color: '#ffd080' } },
       record.sourceCheck.error ? `源码复核失败：${record.sourceCheck.error.message}；本报告只对旧快照有效。` :
       `审计期间源码已变化（${record.sourceCheck.changedCount} 个源码文件，` +

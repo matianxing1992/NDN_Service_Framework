@@ -1,5 +1,49 @@
 # Verification: dsh-codex-audit
 
+## 0.2.3 long sessions are byte-bounded instead of rejected (2026-11-30)
+
+- Repro: audit of session `8353786a` failed in ~500 ms with
+  `CONVERSATION_CAPACITY` before any Git work. Its stored session is 64 MiB
+  compressed / 112392 events, and `serializeConversation` expands it to 64.8 MiB
+  (48825 retained events); the guard rejected exactly that string, so the plugin
+  could no longer audit this session at all. Earlier records (0.1.25) completed at
+  62–65.6 MiB, i.e. the cap was reached by ordinary growth, not a new regression.
+- Sizes were measured on the real transcript: 3 h ≈ 1.7 MiB, 7 d ≈ 23.9 MiB,
+  30 d ≈ 64.8 MiB; an 8 MiB newest-first tail reaches back ~10 days. A single event
+  is at most ~0.1 MiB, so per-line loss is not the problem.
+- Fix: `boundConversation` keeps the newest events within a byte budget and counts
+  what it dropped; `createSnapshot` records `basis.conversation` (total events/bytes,
+  focused and background kept/omitted/seq range), states both sections in the audit
+  prompt and `focus.txt`/`conversation.txt`, and the panel renders the same counts.
+  The 64 MiB throw is gone; an oversized event stops the retained tail and is
+  counted instead of being half-read. Omitted events are declared unknown, not
+  absent or unfinished.
+- Budgets: focused 8 MiB, background 16 MiB, single event 16 MiB. Rationale: the
+  focused window carries the audit's actual subject; background only needs to reach
+  back past the largest plausible audit interval. If the focused window itself is
+  over budget, `basis.scope.coverage` says so.
+- `node test/run.js` 114/114 in `build/dsh-audit-plugin-test` (tracked `node_modules`
+  is a read-only symlink into the DSH install and has no `@iarna/toml`, so the scratch
+  copy links the DSH packages and the profile's `@iarna`). New cases: newest-first
+  budget keeps the tail and reports omission, oversized event, within-budget whole
+  retention, and a real 25 MiB snapshot whose background omits oldest events while
+  the focused window stays complete.
+- Real transcript check (decompressed `session.v4.jsonl.zstd`, 113147 events,
+  65.4 MiB serialized): a manual lookback snapshots in 8.3 s with the focused
+  window complete (1481 events, 2.3 MiB) and background 16.0 MiB / 10620 events
+  reaching back ~10 days, omitting the 38529 older events it reports.
+- Packed `dsh-codex-audit-0.2.3.tgz` (SHA-256
+  `dd7b2ed6c5ec9bb15b99cf7dbe890e32368335b3317804fcbcc5cbb36ccb6d78`) and
+  installed it into the Web profile; every installed `lib/` file matches this
+  source and `list_bundles` shows `dsh-codex-audit 0.2.3` active. The same probe
+  against the installed package reproduces the bounded snapshot on the real
+  session (65.4 MiB, focus 1504 events complete, background 10620 kept /
+  38552 omitted, 26.7 s including the 3101-file source hash pass).
+- Not verified yet: the live host still runs the 0.1.25 code loaded at its
+  2026-11-29 start, so the capacity fix activates only after the DSH host is
+  restarted in an idle window; the panel rendering of the new counts is
+  likewise unverified in the browser.
+
 ## 0.2.2 restore the composer dock button after the 0.2.0 regression (2026-11-28)
 
 - 0.2.0 merged the panel's two executable-path state slots into one `paths` state
