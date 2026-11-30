@@ -544,15 +544,30 @@ nativeDeepSeekCarriedPlanSlots(const DeepSeekV41Facts& facts, std::uint64_t cut,
            "' crosses more than one pipeline boundary");
     const std::string key =
       std::string(toString(entry.kind)) + "." + std::to_string(entry.producerLayer);
+    std::vector<std::string> physicalNames;
     const auto physical = carriedPhysicalOutputs.find(key);
     if (physical == carriedPhysicalOutputs.end() || physical->second.empty())
       fail("C14 assembly wiring pending: no exported output for carried '" + key + "'");
+    physicalNames.insert(physicalNames.end(), physical->second.begin(), physical->second.end());
+    // C14 bundles the validity counters with the tensor: the consumer cannot
+    // interpret the valid region from the tensor alone.
+    if (!entry.counters.empty()) {
+      const auto counters = carriedPhysicalOutputs.find(key + ".counters");
+      if (counters == carriedPhysicalOutputs.end() || counters->second.empty())
+        fail("C14 assembly wiring pending: no exported counter output for carried '" +
+             key + "'");
+      physicalNames.insert(physicalNames.end(), counters->second.begin(),
+                           counters->second.end());
+    }
     const auto outputs = roleOutputs.find(producerRole);
     if (outputs == roleOutputs.end())
       fail("producer role '" + producerRole + "' has no sealed output contract");
-    for (const auto& name : physical->second) {
+    for (const auto& name : physicalNames) {
+      // The same counter tensor bounds several carried tensors (for example one
+      // compress_len shared by the KV/index pair), so an identical physical
+      // output is carried once rather than rejected as a duplicate.
       if (!names.insert(name).second)
-        fail("carried tensor output '" + name + "' is mapped twice");
+        continue;
       const auto contract = outputs->second.find(name);
       if (contract == outputs->second.end())
         fail("C14 assembly wiring pending: producer role '" + producerRole +
@@ -1544,6 +1559,19 @@ buildDeepSeekV41ExecutionPlan(const DeepSeekV41Facts& facts,
           fail("C14 assembly wiring pending: state map exposes no output for slot '" +
                slotName + "'");
         physical.insert(physical.end(), mapped->second.begin(), mapped->second.end());
+      }
+      if (!entry.counters.empty()) {
+        auto& counterPhysical =
+          carriedPhysical[std::string(toString(entry.kind)) + "." +
+                          std::to_string(entry.producerLayer) + ".counters"];
+        for (const auto& counter : entry.counters) {
+          const auto mapped = outputs->second.find(counter);
+          if (mapped == outputs->second.end() || mapped->second.empty())
+            fail("C14 assembly wiring pending: state map exposes no counter output for '" +
+                 counter + "'");
+          counterPhysical.insert(counterPhysical.end(), mapped->second.begin(),
+                                 mapped->second.end());
+        }
       }
     }
     const auto carried = nativeDeepSeekCarriedPlanSlots(facts, cut, roleRanges, roleOutputs,
