@@ -1279,4 +1279,91 @@ BOOST_AUTO_TEST_CASE(MultiPartHandleCarriesPartKeys)
   BOOST_CHECK(loaded.parts.at(1).masterKey == result.handle.parts.at(1).masterKey);
 }
 
+
+BOOST_AUTO_TEST_CASE(SealedHandleReopensAcrossAFreshStoreAfterResume)
+{
+  ScratchRoot scratch;
+  const auto journalPath = scratch.path() / "journal.json";
+  const auto objectsPath = scratch.path() / "objects";
+  const auto manifest = makeManifest();
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  const auto metaPrefix = ndn::Name("/ndnsf/spec273/publisher/model/meta");
+
+  NativeStoredModelPublication firstPart;
+  {
+    DiskRepository store(objectsPath);
+    std::size_t calls = 0;
+    const auto publisher = [&] (const NativeStoredModelPart& part) {
+      if (++calls == 2)
+        throw std::runtime_error("simulated interruption after part 1");
+      firstPart = publishWeightPart(keys, store, part.partId);
+      return firstPart;
+    };
+    BOOST_CHECK_THROW(nativePublishStoredModelMultiPart(
+                        keys, ndn::Name("/ndnsf/spec273/publisher"),
+                        ndn::Name("/ndnsf/spec273/repo"), metaPrefix, manifest,
+                        journalPath, publisher, store.io()),
+                      std::runtime_error);
+  }
+  // The retained part handle survives a process-shaped boundary as a sealed file.
+  const NativeFileProtectionKey protection{"spec273-resume-key",
+                                            std::vector<std::uint8_t>(32, 0x22)};
+  const auto resolver = [] (const std::string& keyId) {
+    if (keyId != "spec273-resume-key")
+      return std::optional<std::vector<std::uint8_t>>{};
+    return std::optional<std::vector<std::uint8_t>>(std::vector<std::uint8_t>(32, 0x22));
+  };
+  const auto resumedHandlePath = scratch.path() / "part-1.sealed";
+  nativeExportSealedStoredModelHandle(firstPart.handle, resumedHandlePath, protection);
+  const auto resumedHandle = nativeLoadSealedStoredModelHandle(resumedHandlePath, resolver);
+
+  NativeStoredModelMultiPublicationResult completed;
+  {
+    // A fresh store instance must resume only from persisted wires.
+    DiskRepository store(objectsPath);
+    std::vector<std::string> published;
+    const auto publisher = [&] (const NativeStoredModelPart& part) {
+      published.push_back(part.partId);
+      return publishWeightPart(keys, store, part.partId);
+    };
+    const std::map<std::string, NativeStoredModelHandle> resumed = {
+      {"1", resumedHandle}};
+    completed = nativePublishStoredModelMultiPart(
+      keys, ndn::Name("/ndnsf/spec273/publisher"), ndn::Name("/ndnsf/spec273/repo"),
+      metaPrefix, manifest, journalPath, publisher, store.io(), &resumed);
+    BOOST_REQUIRE_EQUAL(published.size(), 1u);
+    BOOST_CHECK_EQUAL(published.at(0), "2");
+    BOOST_REQUIRE_EQUAL(completed.handle.parts.size(), 2u);
+  }
+  const auto metaHandlePath = scratch.path() / "meta.sealed";
+  nativeExportSealedStoredModelHandle(completed.handle, metaHandlePath, protection);
+  const auto wrongResolver = [] (const std::string&) {
+    return std::optional<std::vector<std::uint8_t>>(std::vector<std::uint8_t>(32, 0x23));
+  };
+  BOOST_CHECK_THROW(nativeLoadSealedStoredModelHandle(metaHandlePath, wrongResolver),
+                    std::exception);
+
+  // A second fresh store instance reopens the model only from the sealed handle.
+  DiskRepository fresh(objectsPath);
+  const auto handle = nativeLoadSealedStoredModelHandle(metaHandlePath, resolver);
+  BOOST_REQUIRE_EQUAL(handle.parts.size(), 2u);
+  const auto reopened = nativeLoadStoredModelManifest(handle, fresh.io());
+  BOOST_REQUIRE_EQUAL(reopened.parts.size(), 2u);
+  std::size_t objects = 0;
+  for (const auto& reference : handle.partReferences()) {
+    NativeStoredModelHandle partHandle;
+    static_cast<NativeStoredModelReference&>(partHandle) = reference.publication;
+    partHandle.masterKey = reference.masterKey;
+    const auto catalog = nativeLoadStoredModelCatalog(partHandle, fresh.io());
+    for (const auto& object : catalog.objects()) {
+      const auto plaintext = nativeReadStoredModelObject(partHandle, catalog, object.first,
+                                                         fresh.io());
+      const std::string expected = "part payload " + reference.partId;
+      BOOST_CHECK(std::string(plaintext.begin(), plaintext.end()) == expected);
+      ++objects;
+    }
+  }
+  BOOST_CHECK_EQUAL(objects, 4u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
