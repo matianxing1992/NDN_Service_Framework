@@ -838,4 +838,51 @@ BOOST_AUTO_TEST_CASE(AssignmentScopedPartSelectionReadsOnlyItsObjects)
     std::invalid_argument);
 }
 
+
+BOOST_AUTO_TEST_CASE(MetadataReopenReadsOnlyTheMetaPart)
+{
+  const auto manifest = makeManifest();
+  MemoryRepository repository;
+  const auto io = repository.io();
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  const auto meta = nativePublishStoredModelManifest(
+    keys, ndn::Name("/ndnsf/spec273/publisher"), ndn::Name("/ndnsf/spec273/repo"),
+    ndn::Name("/ndnsf/spec273/publisher/model/meta"), manifest, io);
+
+  const auto opened = nativeOpenStoredModelMetadata(meta.publication.handle, repository.io());
+  BOOST_CHECK_EQUAL(opened.manifestDigest, meta.manifestDigest);
+  BOOST_CHECK_EQUAL(nativeEncodeStoredModelManifest(opened.manifest),
+                    nativeEncodeStoredModelManifest(manifest));
+  BOOST_CHECK_GE(opened.readObjectNames.size(), 2u);
+  BOOST_CHECK_GT(opened.readWireBytes, 0u);
+  for (const auto& name : opened.readObjectNames) {
+    BOOST_CHECK_MESSAGE(name.find("/model/meta") != std::string::npos, "name=" << name);
+    BOOST_CHECK(name.find("/part-1/") == std::string::npos);
+    BOOST_CHECK(name.find("/part-2/") == std::string::npos);
+  }
+}
+
+BOOST_AUTO_TEST_CASE(MetadataReopenRejectsANonMetaPublication)
+{
+  MemoryRepository repository;
+  const auto io = repository.io();
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  std::uint64_t counter = 0;
+  const std::vector<std::string> ids = {"meta-catalog", "plain-manifest", "manifest"};
+  const auto publication = nativePublishStoredModel(
+    keys, ndn::Name("/ndnsf/spec273/publisher"), ndn::Name("/ndnsf/spec273/repo"),
+    ndn::Name("/ndnsf/spec273/publisher/model/part-1"), digest('5'), "meta-catalog",
+    "plain-manifest", [&] () -> std::optional<NativeStoredModelInput> {
+      if (counter >= ids.size())
+        return std::nullopt;
+      NativeStoredModelInput input;
+      input.id = ids.at(counter++);
+      const std::string payload = "not a meta part";
+      input.plaintext.assign(payload.begin(), payload.end());
+      return input;
+    }, io);
+  BOOST_CHECK_THROW(nativeOpenStoredModelMetadata(publication.handle, repository.io()),
+                    StoredModelManifestError);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

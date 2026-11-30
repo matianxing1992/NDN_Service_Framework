@@ -330,6 +330,35 @@ nativePublishStoredModelManifest(ndn::KeyChain& keyChain, const ndn::Name& produ
   return result;
 }
 
+NativeStoredPreparedModelMetadata
+nativeOpenStoredModelMetadata(const NativeStoredModelHandle& handle,
+                              const NativeStoredModelPacketIo& io)
+{
+  NativeStoredPreparedModelMetadata metadata;
+  // Wrap the read port so the reopen trace is exactly what this call fetched.
+  NativeStoredModelPacketIo traced = io;
+  const auto fetch = io.fetch;
+  traced.fetch = [&metadata, fetch] (const std::vector<ndn::Name>& names) {
+    auto wires = fetch(names);
+    for (const auto& wire : wires) {
+      metadata.readWireBytes += wire.size();
+      try {
+        const ndn::Data packet{ndn::Block(ndn::span<const std::uint8_t>(
+          wire.data(), wire.size()))};
+        metadata.readObjectNames.push_back(
+          packet.getName().toUri(ndn::name::UriFormat::DEFAULT));
+      }
+      catch (const std::exception&) {
+        fail("DI_STORED_METADATA_TRACE_INVALID", "fetched wire is not a Data packet");
+      }
+    }
+    return wires;
+  };
+  metadata.manifest = nativeLoadStoredModelManifest(handle, traced);
+  metadata.manifestDigest = nativeStoredModelManifestDigest(metadata.manifest);
+  return metadata;
+}
+
 NativeStoredModelManifest
 nativeLoadStoredModelManifest(const NativeStoredModelHandle& handle,
                               const NativeStoredModelPacketIo& io)

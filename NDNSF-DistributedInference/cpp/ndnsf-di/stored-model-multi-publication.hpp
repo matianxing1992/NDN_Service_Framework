@@ -44,6 +44,27 @@ nativeLoadStoredModelManifest(const NativeStoredModelHandle& handle,
                               const NativeStoredModelPacketIo& io);
 
 
+/** Read-only metadata view of one multi-part stored model (T10b).
+ *
+ * Only the meta part is fetched: the trace records exactly the meta objects the
+ * implementation read, so a reopened model does not touch weight part objects.
+ * Manifest decode/validation and the meta-part shape check are the same as
+ * `nativeLoadStoredModelManifest`; a malformed meta or a trace outside the meta
+ * part fails closed.
+ */
+struct NativeStoredPreparedModelMetadata
+{
+  NativeStoredModelManifest manifest;
+  std::string manifestDigest;
+  /** Object Name URIs decoded from the fetched meta wires, in read order. */
+  std::vector<std::string> readObjectNames;
+  std::uint64_t readWireBytes = 0;
+};
+
+NativeStoredPreparedModelMetadata
+nativeOpenStoredModelMetadata(const NativeStoredModelHandle& handle,
+                              const NativeStoredModelPacketIo& io);
+
 /** Durable per-part record of one multi-publication attempt (C11, D5).
  *  A journal is bound to one logical model and one manifest; weight parts are
  *  recorded as they become durable and the meta part may only be committed
