@@ -34,7 +34,8 @@ nativePublishStoredModelManifest(ndn::KeyChain& keyChain, const ndn::Name& produ
                                  const ndn::Name& repository,
                                  const ndn::Name& publicationPrefix,
                                  const NativeStoredModelManifest& manifest,
-                                 const NativeStoredModelPacketIo& io);
+                                 const NativeStoredModelPacketIo& io,
+                                 const std::filesystem::path* preparationState = nullptr);
 
 /** Read the meta part back through its private handle and decode the manifest.
  *  The meta publication must carry exactly the catalog and manifest objects;
@@ -154,7 +155,12 @@ nativePublishStoredModelMultiPart(ndn::KeyChain& keyChain, const ndn::Name& prod
                                    *  interrupted attempt; a resumed run uses them
                                    *  to rebuild the v2 handle part keys. */
                                   const std::map<std::string, NativeStoredModelHandle>*
-                                    resumedPartHandles = nullptr);
+                                    resumedPartHandles = nullptr,
+                                  /** Existing locked meta preparation state. When the
+                                   *  journal already committed the meta part, this
+                                   *  lets a fresh process recover the same private
+                                   *  handle without republishing or re-keying. */
+                                  const std::filesystem::path* metaPreparationState = nullptr);
 
 } // namespace ndnsf::di
 

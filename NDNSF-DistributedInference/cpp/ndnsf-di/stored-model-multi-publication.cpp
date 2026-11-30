@@ -233,6 +233,60 @@ NativeStoredModelMultiPublicationJournal::commitMeta(
 }
 
 
+namespace {
+
+/** Resolve every recorded part to its retained private handle and verify it.
+ *  A resumed attempt must prove each handle belongs to the durable record and can
+ *  actually open the part before any new part or meta is published.
+ */
+std::map<std::string, NativeStoredModelHandle>
+resolveRecordedParts(const std::vector<NativeStoredModelPart>& declaredParts,
+                     const NativeStoredModelMultiPublicationJournal& journal,
+                     const std::map<std::string, NativeStoredModelHandle>* resumed,
+                     const NativeStoredModelPacketIo& io, const ndn::Name& producer)
+{
+  std::map<std::string, NativeStoredModelHandle> resolved;
+  for (const auto& part : declaredParts) {
+    if (!journal.hasPart(part.partId))
+      continue;
+    if (resumed == nullptr || resumed->count(part.partId) == 0)
+      fail("DI_STORED_MULTI_PUBLICATION_RESUME_HANDLE_REQUIRED",
+           "resuming part " + part.partId + " requires its retained private handle");
+    const auto& handle = resumed->at(part.partId);
+    handle.validate();
+    if (handle.producer != producer)
+      fail("DI_STORED_MULTI_PUBLICATION_PART_HANDLE",
+           "a resumed part handle belongs to another producer");
+    const auto record = std::find_if(journal.parts().begin(), journal.parts().end(),
+                                     [&] (const auto& entry) {
+                                       return entry.partId == part.partId;
+                                     });
+    if (record == journal.parts().end() ||
+        static_cast<const NativeStoredModelReference&>(handle).rootName !=
+          record->publication.rootName ||
+        handle.rootWireDigest != record->publication.rootWireDigest)
+      fail("DI_STORED_MULTI_PUBLICATION_PART_HANDLE",
+           "a resumed part handle differs from the durable record");
+    try {
+      const auto catalog = nativeLoadStoredModelCatalog(handle, io);
+      if (catalog.objects().empty())
+        fail("DI_STORED_MULTI_PUBLICATION_PART_HANDLE", "a resumed part has no object");
+      (void)nativeReadStoredModelObject(handle, catalog, catalog.objects().begin()->first, io);
+    }
+    catch (const StoredModelManifestError&) {
+      throw;
+    }
+    catch (const std::exception& error) {
+      fail("DI_STORED_MULTI_PUBLICATION_PART_HANDLE",
+           std::string("a resumed part handle cannot open its part: ") + error.what());
+    }
+    resolved.emplace(part.partId, handle);
+  }
+  return resolved;
+}
+
+} // namespace
+
 NativeStoredModelMultiPublicationResult
 nativePublishStoredModelMultiPart(ndn::KeyChain& keyChain, const ndn::Name& producer,
                                   const ndn::Name& repository, const ndn::Name& metaPrefix,
@@ -242,54 +296,52 @@ nativePublishStoredModelMultiPart(ndn::KeyChain& keyChain, const ndn::Name& prod
                                     const NativeStoredModelPart&)>& publishPart,
                                   const NativeStoredModelPacketIo& io,
                                   const std::map<std::string, NativeStoredModelHandle>*
-                                    resumedPartHandles)
+                                    resumedPartHandles,
+                                  const std::filesystem::path* metaPreparationState)
 {
   if (!publishPart)
     fail("DI_STORED_MULTI_PUBLICATION_CALLBACK", "no part publisher was supplied");
   auto journal = NativeStoredModelMultiPublicationJournal::open(journalPath, manifest);
-  if (journal.metaCommitted())
-    fail("DI_STORED_MULTI_PUBLICATION_META_COMMITTED",
-         "the journal already committed a meta part; reopen it through its handle");
-  std::map<std::string, NativeStoredModelHandle> publishedHandles;
-  // A resumed attempt must supply the retained handle of every already-recorded
-  // part: without its key the eventual meta handle could never reopen that part.
-  // Check this before publishing anything or committing a meta part.
-  for (const auto& part : manifest.parts) {
-    if (!journal.hasPart(part.partId))
-      continue;
-    if (resumedPartHandles == nullptr ||
-        resumedPartHandles->count(part.partId) == 0)
+  if (journal.metaCommitted()) {
+    if (metaPreparationState == nullptr)
+      fail("DI_STORED_MULTI_PUBLICATION_META_COMMITTED",
+           "the journal already committed a meta part; recover it through its preparation state");
+    if (!std::filesystem::exists(*metaPreparationState))
+      fail("DI_STORED_MULTI_PUBLICATION_META_STATE",
+           "the meta preparation state is missing; refuse to republish a committed meta");
+    auto resolved = resolveRecordedParts(manifest.parts, journal, resumedPartHandles, io, producer);
+    if (resolved.size() != manifest.parts.size())
       fail("DI_STORED_MULTI_PUBLICATION_RESUME_HANDLE_REQUIRED",
-           "resuming part " + part.partId + " requires its retained private handle");
-    const auto& resumed = resumedPartHandles->at(part.partId);
-    resumed.validate();
-    const auto record = std::find_if(journal.parts().begin(), journal.parts().end(),
-                                     [&] (const auto& entry) {
-                                       return entry.partId == part.partId;
-                                     });
-    if (record == journal.parts().end() ||
-        static_cast<const NativeStoredModelReference&>(resumed).rootName !=
-          record->publication.rootName ||
-        resumed.rootWireDigest != record->publication.rootWireDigest)
-      fail("DI_STORED_MULTI_PUBLICATION_PART_HANDLE",
-           "a resumed part handle differs from the durable record");
-    // A same-length but wrong key is only detectable by opening one sealed
-    // object of that part; do it before anything new is written or committed.
-    try {
-      const auto catalog = nativeLoadStoredModelCatalog(resumed, io);
-      if (catalog.objects().empty())
-        fail("DI_STORED_MULTI_PUBLICATION_PART_HANDLE", "a resumed part has no object");
-      (void)nativeReadStoredModelObject(resumed, catalog, catalog.objects().begin()->first, io);
+           "recovering a committed meta requires every part handle");
+    auto meta = nativePublishStoredModelManifest(keyChain, producer, repository, metaPrefix,
+                                                 manifest, io, metaPreparationState);
+    if (!journal.meta().has_value() ||
+        meta.publication.handle.rootName != journal.meta()->rootName ||
+        meta.publication.handle.rootWireDigest != journal.meta()->rootWireDigest)
+      fail("DI_STORED_MULTI_PUBLICATION_META_STATE",
+           "the recovered meta publication differs from the journal record");
+    NativeStoredModelMultiPublicationResult result;
+    result.handle = meta.publication.handle;
+    result.handle.parts.clear();
+    for (const auto& part : manifest.parts) {
+      const auto found = resolved.find(part.partId);
+      if (found == resolved.end())
+        fail("DI_STORED_MULTI_PUBLICATION_PART_HANDLE", "a recovered part handle is missing");
+      NativeStoredModelPartReference reference;
+      reference.partId = part.partId;
+      static_cast<NativeStoredModelReference&>(reference.publication) = found->second;
+      reference.masterKey = found->second.masterKey;
+      result.handle.parts.push_back(std::move(reference));
     }
-    catch (const StoredModelManifestError&) {
-      throw;
-    }
-    catch (const std::exception& error) {
-      fail("DI_STORED_MULTI_PUBLICATION_PART_HANDLE",
-           std::string("a resumed part handle cannot open its part: ") + error.what());
-    }
-    publishedHandles.emplace(part.partId, resumed);
+    result.handle.validate();
+    result.manifest = nativeLoadStoredModelManifest(result.handle, io);
+    result.manifestDigest = nativeStoredModelManifestDigest(result.manifest);
+    result.metaPublication = meta.publication;
+    return result;
   }
+
+  auto publishedHandles = resolveRecordedParts(manifest.parts, journal, resumedPartHandles, io,
+                                               producer);
   for (const auto& part : manifest.parts) {
     if (journal.hasPart(part.partId))
       continue;
@@ -342,7 +394,7 @@ nativePublishStoredModelMultiPart(ndn::KeyChain& keyChain, const ndn::Name& prod
   }
 
   auto meta = nativePublishStoredModelManifest(keyChain, producer, repository, metaPrefix,
-                                               reconciled, io);
+                                               reconciled, io, metaPreparationState);
   journal.commitMeta(meta.publication.handle);
 
   NativeStoredModelMultiPublicationResult result;
@@ -377,7 +429,8 @@ nativePublishStoredModelManifest(ndn::KeyChain& keyChain, const ndn::Name& produ
                                  const ndn::Name& repository,
                                  const ndn::Name& publicationPrefix,
                                  const NativeStoredModelManifest& manifest,
-                                 const NativeStoredModelPacketIo& io)
+                                 const NativeStoredModelPacketIo& io,
+                                 const std::filesystem::path* preparationState)
 {
   const auto wire = nativeEncodeStoredModelManifest(manifest);
   if (wire.size() > MAX_MANIFEST_OBJECT_BYTES)
@@ -407,12 +460,22 @@ nativePublishStoredModelManifest(ndn::KeyChain& keyChain, const ndn::Name& produ
   NativeStoredModelManifestPublication result;
   result.manifest = manifest;
   result.manifestDigest = nativeStoredModelManifestDigest(manifest);
-  result.publication = nativePublishStoredModel(
-    keyChain, producer, repository, publicationPrefix, manifest.modelDigest,
-    STORED_MODEL_MANIFEST_CATALOG_ID, STORED_MODEL_MANIFEST_OBJECT_ID, nextObject, io);
+  if (preparationState != nullptr) {
+    result.publication = nativePublishStoredModel(
+      keyChain, producer, repository, publicationPrefix, manifest.modelDigest,
+      STORED_MODEL_MANIFEST_CATALOG_ID, STORED_MODEL_MANIFEST_OBJECT_ID, nextObject, io,
+      *preparationState);
+  }
+  else {
+    result.publication = nativePublishStoredModel(
+      keyChain, producer, repository, publicationPrefix, manifest.modelDigest,
+      STORED_MODEL_MANIFEST_CATALOG_ID, STORED_MODEL_MANIFEST_OBJECT_ID, nextObject, io);
+  }
   if (result.publication.objectCount != 2)
     fail("DI_STORED_MANIFEST_PART_SHAPE", "meta part must carry catalog and manifest objects");
-  if (emitted != 2)
+  // A READY checkpoint hit does not consume the source callback; every fresh
+  // publication must have emitted exactly the two meta objects.
+  if (emitted != 0 && emitted != 2)
     fail("DI_STORED_MANIFEST_PART_SHAPE", "meta part publication did not consume the manifest");
   return result;
 }

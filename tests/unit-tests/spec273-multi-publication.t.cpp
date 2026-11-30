@@ -92,6 +92,15 @@ public:
         m_wires[packet.getName().toUri(ndn::name::UriFormat::CANONICAL)] = wire;
       }
     };
+    port.requireCommitted = [this] (const ndn::Name& name, const std::string& digest,
+                                    std::uint64_t bytes) {
+      const auto found = m_wires.find(name.toUri(ndn::name::UriFormat::CANONICAL));
+      if (found == m_wires.end())
+        throw std::runtime_error("committed packet is missing: " + name.toUri());
+      BOOST_REQUIRE_EQUAL(found->second.size(), bytes);
+      BOOST_REQUIRE_EQUAL(nativePlanningDigest(found->second.data(), found->second.size()),
+                          digest);
+    };
     port.fetch = [this] (const std::vector<ndn::Name>& names) {
       NativeStoredModelPacketIo::PacketWires result;
       for (const auto& name : names) {
@@ -227,6 +236,28 @@ public:
                        static_cast<std::streamsize>(wire.size()));
         }
       }
+    };
+    port.requireCommitted = [this] (const ndn::Name& name, const std::string& digest,
+                                    std::uint64_t bytes) {
+      const auto path = pathFor(name);
+      if (!std::filesystem::is_regular_file(path))
+        throw std::runtime_error("committed packet is missing: " + name.toUri());
+      std::ifstream stream(path, std::ios::binary);
+      const std::vector<std::uint8_t> wire((std::istreambuf_iterator<char>(stream)),
+                                           std::istreambuf_iterator<char>());
+      BOOST_REQUIRE_EQUAL(wire.size(), bytes);
+      BOOST_REQUIRE_EQUAL(nativePlanningDigest(wire.data(), wire.size()), digest);
+    };
+    port.requireCommitted = [this] (const ndn::Name& name, const std::string& digest,
+                                    std::uint64_t bytes) {
+      const auto path = pathFor(name);
+      if (!std::filesystem::is_regular_file(path))
+        throw std::runtime_error("committed packet is missing: " + name.toUri());
+      std::ifstream stream(path, std::ios::binary);
+      const std::vector<std::uint8_t> wire((std::istreambuf_iterator<char>(stream)),
+                                           std::istreambuf_iterator<char>());
+      BOOST_REQUIRE_EQUAL(wire.size(), bytes);
+      BOOST_REQUIRE_EQUAL(nativePlanningDigest(wire.data(), wire.size()), digest);
     };
     port.fetch = [this] (const std::vector<ndn::Name>& names) {
       NativeStoredModelPacketIo::PacketWires result;
@@ -1318,19 +1349,22 @@ BOOST_AUTO_TEST_CASE(SealedHandleReopensAcrossAFreshStoreAfterResume)
   const auto resumedHandle = nativeLoadSealedStoredModelHandle(resumedHandlePath, resolver);
 
   NativeStoredModelMultiPublicationResult completed;
+  NativeStoredModelPublication secondPart;
+  const auto metaState = scratch.path() / "meta-preparation-state";
   {
     // A fresh store instance must resume only from persisted wires.
     DiskRepository store(objectsPath);
     std::vector<std::string> published;
     const auto publisher = [&] (const NativeStoredModelPart& part) {
       published.push_back(part.partId);
-      return publishWeightPart(keys, store, part.partId);
+      secondPart = publishWeightPart(keys, store, part.partId);
+      return secondPart;
     };
     const std::map<std::string, NativeStoredModelHandle> resumed = {
       {"1", resumedHandle}};
     completed = nativePublishStoredModelMultiPart(
       keys, ndn::Name("/ndnsf/spec273/publisher"), ndn::Name("/ndnsf/spec273/repo"),
-      metaPrefix, manifest, journalPath, publisher, store.io(), &resumed);
+      metaPrefix, manifest, journalPath, publisher, store.io(), &resumed, &metaState);
     BOOST_REQUIRE_EQUAL(published.size(), 1u);
     BOOST_CHECK_EQUAL(published.at(0), "2");
     BOOST_REQUIRE_EQUAL(completed.handle.parts.size(), 2u);
@@ -1343,6 +1377,26 @@ BOOST_AUTO_TEST_CASE(SealedHandleReopensAcrossAFreshStoreAfterResume)
   BOOST_CHECK_THROW(nativeLoadSealedStoredModelHandle(metaHandlePath, wrongResolver),
                     std::exception);
 
+  // A crash after the meta commit but before the caller exported the handle is
+  // recoverable from the locked meta preparation state, without republishing.
+  {
+    DiskRepository store(objectsPath);
+    std::size_t republished = 0;
+    const auto publisher = [&] (const NativeStoredModelPart& part) {
+      ++republished;
+      return publishWeightPart(keys, store, part.partId);
+    };
+    const std::map<std::string, NativeStoredModelHandle> allRetained = {
+      {"1", resumedHandle}, {"2", secondPart.handle}};
+    const auto recovered = nativePublishStoredModelMultiPart(
+      keys, ndn::Name("/ndnsf/spec273/publisher"), ndn::Name("/ndnsf/spec273/repo"),
+      metaPrefix, manifest, journalPath, publisher, store.io(), &allRetained, &metaState);
+    BOOST_CHECK_EQUAL(republished, 0u);
+    BOOST_CHECK_EQUAL(recovered.handle.rootName, completed.handle.rootName);
+    BOOST_CHECK_EQUAL(recovered.handle.rootWireDigest, completed.handle.rootWireDigest);
+    BOOST_CHECK_EQUAL(recovered.manifestDigest, completed.manifestDigest);
+    BOOST_REQUIRE_EQUAL(recovered.handle.parts.size(), 2u);
+  }
   // A second fresh store instance reopens the model only from the sealed handle.
   DiskRepository fresh(objectsPath);
   const auto handle = nativeLoadSealedStoredModelHandle(metaHandlePath, resolver);
