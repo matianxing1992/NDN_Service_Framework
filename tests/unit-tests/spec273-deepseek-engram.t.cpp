@@ -168,4 +168,46 @@ BOOST_AUTO_TEST_CASE(InvalidPlacementsFailClosed)
   BOOST_CHECK_EQUAL(nativeDeepSeekEngramPlan(rowShard, 4).size(), 4u);
 }
 
+
+BOOST_AUTO_TEST_CASE(HostGatherRemovesTheEngramInitializers)
+{
+  const auto facts = DeepSeekV41Facts::fromJson(factsJson(true, "host-gather", false));
+  const auto module = hostModule();
+  const auto plan = nativeDeepSeekEngramPlan(facts, 4, {{1, module}});
+  const std::vector<DeepSeekV41EngramInitializer> initializers = {
+    {"layer1.engram.table", 1, "table", module.rowCount * 256},
+    {"layer1.engram.scale", 1, "scale", module.rowCount * 8},
+    {"attn.weight", 0, "table", 123},
+  };
+  const auto removal = nativePlanEngramInitializerRemoval(plan, {{1, module}}, initializers);
+  BOOST_CHECK_EQUAL(removal.removedNames.size(), 2u);
+  BOOST_CHECK_EQUAL(removal.removedBytes, module.rowCount * (256 + 8));
+  BOOST_CHECK_EQUAL(removal.preservedCount, 1u);
+  BOOST_REQUIRE_EQUAL(removal.removedBytesByLayer.size(), 1u);
+  BOOST_CHECK_EQUAL(removal.removedBytesByLayer.at(1), module.rowCount * (256 + 8));
+  BOOST_CHECK_EQUAL(removal.removedNames.at(0), "layer1.engram.table");
+  BOOST_CHECK_EQUAL(removal.removedNames.at(1), "layer1.engram.scale");
+
+  // Missing pair, wrong sizes, duplicate names and non-host-gather plans fail.
+  auto missingScale = initializers;
+  missingScale.pop_back();  // keep only the table plus attn weight
+  missingScale.erase(missingScale.begin() + 1);
+  BOOST_CHECK_THROW(nativePlanEngramInitializerRemoval(plan, {{1, module}}, missingScale),
+                    std::invalid_argument);
+  auto wrongSize = initializers;
+  wrongSize.at(0).byteCount = 10;
+  BOOST_CHECK_THROW(nativePlanEngramInitializerRemoval(plan, {{1, module}}, wrongSize),
+                    std::invalid_argument);
+  auto duplicate = initializers;
+  duplicate.at(2).name = "layer1.engram.table";
+  BOOST_CHECK_THROW(nativePlanEngramInitializerRemoval(plan, {{1, module}}, duplicate),
+                    std::invalid_argument);
+  const auto rowShard = DeepSeekV41Facts::fromJson(factsJson(true, "tp-row-shard", true));
+  const auto rowPlan = nativeDeepSeekEngramPlan(rowShard, 4);
+  BOOST_CHECK_THROW(nativePlanEngramInitializerRemoval(rowPlan, {}, initializers),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(nativePlanEngramInitializerRemoval({}, {}, initializers),
+                    std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

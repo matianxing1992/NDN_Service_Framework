@@ -2,6 +2,8 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-tp.hpp"
 
 #include <algorithm>
+#include <map>
+#include <set>
 #include <stdexcept>
 
 namespace ndnsf::di::deepseek {
@@ -25,6 +27,73 @@ axisByName(const DeepSeekV41ParallelFacts& parallel, const std::string& name)
 }
 
 } // namespace
+
+
+DeepSeekV41EngramRemovalPlan
+nativePlanEngramInitializerRemoval(
+  const std::vector<DeepSeekV41EngramGatherSpec>& gatherPlan,
+  const std::map<std::uint64_t, NativeHostModuleDescriptor>& hostModules,
+  const std::vector<DeepSeekV41EngramInitializer>& initializers)
+{
+  require(!gatherPlan.empty(), "the Engram gather plan is empty");
+  std::set<std::uint64_t> layers;
+  for (const auto& spec : gatherPlan) {
+    require(spec.placement == "host-gather",
+            "initializer removal only applies to host-gather placements");
+    if (!layers.insert(spec.layer).second)
+      require(false, "Engram layer " + std::to_string(spec.layer) + " appears twice in the plan");
+  }
+  DeepSeekV41EngramRemovalPlan result;
+  std::set<std::string> seen;
+  std::map<std::uint64_t, std::vector<const DeepSeekV41EngramInitializer*>> byLayer;
+  for (const auto& initializer : initializers) {
+    require(!initializer.name.empty(), "an initializer has an empty name");
+    if (!seen.insert(initializer.name).second)
+      require(false, "initializer '" + initializer.name + "' is declared twice");
+    require(initializer.kind == "table" || initializer.kind == "scale",
+            "initializer '" + initializer.name + "' has an unknown Engram kind");
+    if (layers.count(initializer.layer) == 0)
+      continue;  // not an Engram table tensor
+    byLayer[initializer.layer].push_back(&initializer);
+  }
+  for (const auto layer : layers) {
+    const auto module = hostModules.find(layer);
+    require(module != hostModules.end(),
+            "initializer removal requires the hostModule of Engram layer " +
+            std::to_string(layer));
+    const auto& hostModule = module->second;
+    const auto found = byLayer.find(layer);
+    if (found == byLayer.end())
+      require(false, "Engram layer " + std::to_string(layer) + " has no table initializer");
+    const DeepSeekV41EngramInitializer* table = nullptr;
+    const DeepSeekV41EngramInitializer* scale = nullptr;
+    for (const auto* initializer : found->second) {
+      if (initializer->kind == "table") {
+        require(table == nullptr,
+                "Engram layer " + std::to_string(layer) + " has more than one table");
+        table = initializer;
+      }
+      else {
+        require(scale == nullptr,
+                "Engram layer " + std::to_string(layer) + " has more than one scale");
+        scale = initializer;
+      }
+    }
+    require(table != nullptr && scale != nullptr,
+            "Engram layer " + std::to_string(layer) + " has no table/scale pair");
+    require(table->byteCount == hostModule.rowCount * 256,
+            "Engram table initializer size differs from rowCount*256");
+    require(scale->byteCount == hostModule.rowCount * 8,
+            "Engram scale initializer size differs from rowCount*8");
+    const auto tableBytes = table->byteCount + scale->byteCount;
+    result.removedBytesByLayer[layer] = tableBytes;
+    result.removedBytes += tableBytes;
+    result.removedNames.push_back(table->name);
+    result.removedNames.push_back(scale->name);
+  }
+  result.preservedCount = initializers.size() - result.removedNames.size();
+  return result;
+}
 
 std::vector<DeepSeekV41EngramGatherSpec>
 nativeDeepSeekEngramPlan(const DeepSeekV41Facts& facts, std::uint64_t degree,

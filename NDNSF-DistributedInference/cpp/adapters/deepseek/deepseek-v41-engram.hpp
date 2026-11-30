@@ -37,6 +37,44 @@ struct DeepSeekV41EngramGatherSpec
   std::uint64_t outputBytesPerToken = 0;
 };
 
+
+/** One ONNX initializer of the sealed source graph that belongs to an Engram
+ *  table. `kind` is `table` (E4M3 values) or `scale` (UE8M0 block scales). */
+struct DeepSeekV41EngramInitializer
+{
+  std::string name;
+  std::uint64_t layer = 0;
+  /** `table` or `scale`. */
+  std::string kind;
+  /** Raw initializer byte count declared by the sealed graph. */
+  std::uint64_t byteCount = 0;
+};
+
+/** Host-gather initializer removal plan (C13: the table must not stay as a
+ *  second in-device copy once it is host-mapped). */
+struct DeepSeekV41EngramRemovalPlan
+{
+  std::vector<std::string> removedNames;
+  std::uint64_t removedBytes = 0;
+  /** Initializers that stay in the graph (all non-Engram tensors). */
+  std::uint64_t preservedCount = 0;
+  /** Per-layer table byte accounting for the budget record. */
+  std::map<std::uint64_t, std::uint64_t> removedBytesByLayer;
+};
+
+/** Plan the removal of the Engram table/scale initializers for host-gather.
+ *
+ * Every Engram layer must own exactly one `table` (rowCount*256 bytes) and one
+ * `scale` (rowCount*8 bytes) initializer whose byte counts match the sealed
+ * hostModule; duplicate names, missing pairs or wrong sizes fail closed.
+ * tp-row-shard keeps the sharded initializers and is rejected here.
+ */
+DeepSeekV41EngramRemovalPlan
+nativePlanEngramInitializerRemoval(
+  const std::vector<DeepSeekV41EngramGatherSpec>& gatherPlan,
+  const std::map<std::uint64_t, NativeHostModuleDescriptor>& hostModules,
+  const std::vector<DeepSeekV41EngramInitializer>& initializers);
+
 /** Derive the Engram placement of one degree from the sealed facts.
  *
  * host-gather keeps one read-only host module shared by the Provider ranks;
