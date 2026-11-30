@@ -87,6 +87,38 @@ struct DeploymentEvidence
   std::map<std::string, ProviderTrace> traces;
 };
 
+// Provider logs live under storage.actor_log_root when the deployment configures
+// it (host-side actor logging).  Resolve that layout first so the native oracle
+// can read the same files in a standalone job; fall back to the evidence-local
+// runtime path used when actor_log_root is absent.
+fs::path
+providerLogPath(const NativeJson& state, const NativeJson& configuration,
+                const NativeJson& actor, const fs::path& runtime, const fs::path& root)
+{
+  const auto& storage = configuration.at("storage");
+  const auto configured = storage.find("actor_log_root");
+  if (configured != storage.end() && configured->is_string()) {
+    const auto id = actor.at("id").get<std::string>();
+    const auto base = fs::path(configured->get<std::string>()) /
+      configuration.at("deployment_id").get<std::string>() /
+      state.at("boot_id").get<std::string>() /
+      actor.at("node").get<std::string>() / id;
+    auto candidate = base / (id + ".log");
+    if (fs::exists(candidate)) return candidate;
+    const auto phases = base / "phases";
+    if (fs::is_directory(phases)) {
+      for (const auto& entry : fs::directory_iterator(phases)) {
+        candidate = entry.path() / (id + ".log");
+        if (fs::exists(candidate)) return candidate;
+      }
+    }
+    throw std::runtime_error("missing actor log under storage.actor_log_root: " + candidate.string());
+  }
+  const auto id = actor.at("id").get<std::string>();
+  auto candidate = runtime / (id + ".log");
+  if (fs::exists(candidate)) return candidate;
+  return root / (id + ".log");
+}
 ProviderTrace
 readProviderTrace(const fs::path& path, const ndn::Name& producer, std::size_t byteLimit,
                   bool cuda, bool checkSegmentManifests = false)
@@ -289,7 +321,7 @@ readSlurmDeployment(const NativeJson& state, const NativeJson& config, const fs:
       "statistics-file", (runtime / (id + "-statistics.jsonl")).string());
     readProviderStatistics(result, statistics, provider, *launch, statisticsByteLimit, uuid.front(),
                            receipt.at("gpu_visibility").get<std::string>());
-    result.traces.emplace(provider, readProviderTrace(runtime / (id + ".log"),
+    result.traces.emplace(provider, readProviderTrace(providerLogPath(state, config, actor, runtime, root),
                                                     ndn::Name(provider), logByteLimit, true));
   }
   // The formal checkpoint layouts keep their physical-node handoff, while a
@@ -394,8 +426,8 @@ readDeployment(const NativeJson& state, const NativeJson& configuration, const f
             routed.count(provider + "/KEY"), "Provider identity, route or executable");
     readProviderStatistics(result, root / (id + "-statistics.jsonl"), provider, launch,
                            statisticsByteLimit);
-    result.traces.emplace(provider, readProviderTrace(root / (id + ".log"), ndn::Name(provider),
-                                                    logByteLimit, false));
+    result.traces.emplace(provider, readProviderTrace(providerLogPath(state, configuration, actor, root, root),
+                                                    ndn::Name(provider), logByteLimit, false));
   }
   require(launches.size() == configuration.at("actors").size() + namespaces.size(),
           "unexpected actor launches");
@@ -651,7 +683,8 @@ readExternalCudaDeployment(const fs::path& root, const NativeJson& state,
     readProviderStatistics(observed, root / (id + "-statistics.jsonl"), provider, *launch,
                            statisticsByteLimit, uuid.front(), receipt.at("gpu_visibility").get<std::string>());
     observed.traces.emplace(provider,
-      readProviderTrace(root / (id + ".log"), ndn::Name(provider), logByteLimit, true, true));
+      readProviderTrace(providerLogPath(state, config, actor, root, root), ndn::Name(provider),
+                         logByteLimit, true, true));
   }
   require(devices.size() == 2, "external CUDA deployment requires both Providers");
   require(!requireCrossNodeEdge || hosts.size() == devices.size(),
