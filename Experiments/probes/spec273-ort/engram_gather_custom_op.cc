@@ -137,7 +137,9 @@ extern "C" OrtStatus* ORT_API_CALL
 RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
 {
   Ort::InitApi(api->GetApi(ORT_API_VERSION));
-  Ort::SessionOptions sessionOptions(options);
-  sessionOptions.Add(customDomain());
+  // Use the C API directly: wrapping the host's OrtSessionOptions in the owning
+  // C++ wrapper would release it when RegisterCustomOps returns and ORT would
+  // later use freed memory.
+  Ort::ThrowOnError(Ort::GetApi().AddCustomOpDomain(options, customDomain()));
   return nullptr;
 }
