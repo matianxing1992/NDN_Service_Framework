@@ -539,4 +539,85 @@ BOOST_AUTO_TEST_CASE(JournalRejectsForeignOrCorruptState)
                     StoredModelManifestError);
 }
 
+
+BOOST_AUTO_TEST_CASE(MultiPartPublicationResumesAndCommitsMetaLast)
+{
+  ScratchRoot scratch;
+  const auto journalPath = scratch.path() / "journal.json";
+  const auto manifest = makeManifest();
+  MemoryRepository repository;
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  std::vector<std::string> published;
+  std::size_t failOnPart = 0;
+  const auto publisher = [&] (const NativeStoredModelPart& part) {
+    published.push_back(part.partId);
+    if (failOnPart != 0 && part.partId == std::to_string(failOnPart))
+      throw std::runtime_error("simulated part failure");
+    return publishWeightPart(keys, repository, part.partId);
+  };
+  const auto metaPrefix = ndn::Name("/ndnsf/spec273/publisher/model/meta");
+
+  // First attempt fails on part 2: part 1 stays durable and no meta is promised.
+  failOnPart = 2;
+  BOOST_CHECK_THROW(nativePublishStoredModelMultiPart(
+                      keys, ndn::Name("/ndnsf/spec273/publisher"),
+                      ndn::Name("/ndnsf/spec273/repo"), metaPrefix, manifest,
+                      journalPath, publisher, repository.io()),
+                    std::runtime_error);
+  failOnPart = 0;
+  BOOST_CHECK_EQUAL(published.size(), 2u);
+  {
+    const auto journal = NativeStoredModelMultiPublicationJournal::open(journalPath, manifest);
+    BOOST_CHECK(journal.hasPart("1"));
+    BOOST_CHECK(!journal.hasPart("2"));
+    BOOST_CHECK(!journal.metaCommitted());
+  }
+
+  // Second attempt resumes: only part 2 is published again.
+  published.clear();
+  const auto result = nativePublishStoredModelMultiPart(
+    keys, ndn::Name("/ndnsf/spec273/publisher"), ndn::Name("/ndnsf/spec273/repo"),
+    metaPrefix, manifest, journalPath, publisher, repository.io());
+  BOOST_CHECK_EQUAL(published.size(), 1u);
+  BOOST_CHECK_EQUAL(published.at(0), "2");
+  BOOST_CHECK_EQUAL(result.manifestDigest, nativeStoredModelManifestDigest(manifest));
+  BOOST_CHECK_EQUAL(result.metaPublication.objectCount, 2u);
+  const auto reopened = nativeLoadStoredModelManifest(result.handle, repository.io());
+  BOOST_CHECK_EQUAL(nativeEncodeStoredModelManifest(reopened),
+                    nativeEncodeStoredModelManifest(manifest));
+  {
+    const auto journal = NativeStoredModelMultiPublicationJournal::open(journalPath, manifest);
+    BOOST_CHECK(journal.metaCommitted());
+    BOOST_CHECK_EQUAL(journal.parts().size(), 2u);
+  }
+  // A journal with a committed meta part cannot silently start a new run.
+  BOOST_CHECK_THROW(nativePublishStoredModelMultiPart(
+                      keys, ndn::Name("/ndnsf/spec273/publisher"),
+                      ndn::Name("/ndnsf/spec273/repo"), metaPrefix, manifest,
+                      journalPath, publisher, repository.io()),
+                    StoredModelManifestError);
+}
+
+BOOST_AUTO_TEST_CASE(MultiPartPublicationRejectsAPartWithAWrongShape)
+{
+  ScratchRoot scratch;
+  const auto journalPath = scratch.path() / "journal.json";
+  auto manifest = makeManifest();
+  MemoryRepository repository;
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  manifest.parts.at(0).objectCount = 3;
+  const auto publisher = [&] (const NativeStoredModelPart& part) {
+    return publishWeightPart(keys, repository, part.partId);
+  };
+  BOOST_CHECK_THROW(nativePublishStoredModelMultiPart(
+                      keys, ndn::Name("/ndnsf/spec273/publisher"),
+                      ndn::Name("/ndnsf/spec273/repo"),
+                      ndn::Name("/ndnsf/spec273/publisher/model/meta"), manifest,
+                      journalPath, publisher, repository.io()),
+                    StoredModelManifestError);
+  const auto journal = NativeStoredModelMultiPublicationJournal::open(journalPath, manifest);
+  BOOST_CHECK(!journal.hasPart("1"));
+  BOOST_CHECK(!journal.metaCommitted());
+}
+
 BOOST_AUTO_TEST_SUITE_END()

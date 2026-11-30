@@ -98,6 +98,32 @@ private:
   std::optional<NativeStoredModelReference> m_meta;
 };
 
+
+/** Outcome of a complete multi-part publication attempt. */
+struct NativeStoredModelMultiPublicationResult
+{
+  /** Private handle of the committed meta part. */
+  NativeStoredModelHandle handle;
+  NativeStoredModelManifest manifest;
+  std::string manifestDigest;
+  NativeStoredModelPublication metaPublication;
+};
+
+/** Publish every weight part once, then commit the meta part last (C11/D5).
+ *
+ *  `publishPart` must produce exactly the objects of one declared part; already
+ *  recorded parts are skipped so an interrupted run resumes from its journal.
+ *  A failed part leaves the journal resumable and never exposes a meta handle.
+ */
+NativeStoredModelMultiPublicationResult
+nativePublishStoredModelMultiPart(ndn::KeyChain& keyChain, const ndn::Name& producer,
+                                  const ndn::Name& repository, const ndn::Name& metaPrefix,
+                                  const NativeStoredModelManifest& manifest,
+                                  const std::filesystem::path& journalPath,
+                                  const std::function<NativeStoredModelPublication(
+                                    const NativeStoredModelPart&)>& publishPart,
+                                  const NativeStoredModelPacketIo& io);
+
 } // namespace ndnsf::di
 
 #endif // NDNSF_DI_STORED_MODEL_MULTI_PUBLICATION_HPP

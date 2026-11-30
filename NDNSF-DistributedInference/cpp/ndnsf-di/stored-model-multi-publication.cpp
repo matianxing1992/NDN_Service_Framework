@@ -223,6 +223,46 @@ NativeStoredModelMultiPublicationJournal::commitMeta(
   flush();
 }
 
+
+NativeStoredModelMultiPublicationResult
+nativePublishStoredModelMultiPart(ndn::KeyChain& keyChain, const ndn::Name& producer,
+                                  const ndn::Name& repository, const ndn::Name& metaPrefix,
+                                  const NativeStoredModelManifest& manifest,
+                                  const std::filesystem::path& journalPath,
+                                  const std::function<NativeStoredModelPublication(
+                                    const NativeStoredModelPart&)>& publishPart,
+                                  const NativeStoredModelPacketIo& io)
+{
+  if (!publishPart)
+    fail("DI_STORED_MULTI_PUBLICATION_CALLBACK", "no part publisher was supplied");
+  auto journal = NativeStoredModelMultiPublicationJournal::open(journalPath, manifest);
+  if (journal.metaCommitted())
+    fail("DI_STORED_MULTI_PUBLICATION_META_COMMITTED",
+         "the journal already committed a meta part; reopen it through its handle");
+  for (const auto& part : manifest.parts) {
+    if (journal.hasPart(part.partId))
+      continue;
+    const auto publication = publishPart(part);
+    if (publication.objectCount != part.objectCount)
+      fail("DI_STORED_MULTI_PUBLICATION_SHAPE",
+           "part " + part.partId + " published an unexpected object count");
+    journal.record(part.partId, publication);
+  }
+  if (!journal.readyForMeta())
+    fail("DI_STORED_MULTI_PUBLICATION_INCOMPLETE", "weight parts are not all durable yet");
+
+  auto meta = nativePublishStoredModelManifest(keyChain, producer, repository, metaPrefix,
+                                               manifest, io);
+  journal.commitMeta(meta.publication.handle);
+
+  NativeStoredModelMultiPublicationResult result;
+  result.handle = meta.publication.handle;
+  result.manifest = meta.manifest;
+  result.manifestDigest = meta.manifestDigest;
+  result.metaPublication = meta.publication;
+  return result;
+}
+
 NativeStoredModelManifestPublication
 nativePublishStoredModelManifest(ndn::KeyChain& keyChain, const ndn::Name& producer,
                                  const ndn::Name& repository,
