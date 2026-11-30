@@ -33,6 +33,9 @@ public:
   /** Discard an uncommitted epoch even when some inputs were already consumed;
    *  a committed epoch is rejected. */
   void rollback(std::uint64_t epoch);
+  /** Release committed epochs up to and including `epoch` so the gate does not
+   *  grow without bound over a long request; older epochs then count as late. */
+  void releaseThrough(std::uint64_t epoch);
 
   bool produced(std::uint64_t epoch, const std::string& key) const;
   bool consumed(std::uint64_t epoch, const std::string& key) const;
@@ -54,6 +57,8 @@ private:
   std::map<std::uint64_t, EpochState> m_epochs;
   /** Highest epoch that was committed; older publications/consumptions are late. */
   std::uint64_t m_lastEpoch = 0;
+  /** Highest epoch whose committed state was released (bounded retention). */
+  std::uint64_t m_releasedEpoch = 0;
 };
 
 } // namespace ndnsf::di

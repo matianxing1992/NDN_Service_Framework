@@ -425,4 +425,30 @@ BOOST_AUTO_TEST_CASE(CarriedEpochGateRequiresDeclaredConsumptionBeforeCommit)
   BOOST_CHECK_THROW(gate.expect(1, {"compress_kv.1"}), std::runtime_error);
 }
 
+
+BOOST_AUTO_TEST_CASE(CarriedEpochGateBoundsCommittedRetention)
+{
+  NativeCarriedStateGate gate;
+  gate.expect(1, {"compress_kv.1"});
+  gate.publish(1, "compress_kv.1", "sha256:" + std::string(64, 'a'));
+  gate.consume(1, "compress_kv.1", "sha256:" + std::string(64, 'a'));
+  gate.commit(1);
+  gate.releaseThrough(1);
+  BOOST_CHECK(!gate.produced(1, "compress_kv.1"));
+  BOOST_CHECK(!gate.consumed(1, "compress_kv.1"));
+  // A released epoch can never be re-published or released backwards.
+  BOOST_CHECK_THROW(gate.publish(1, "compress_kv.1", "sha256:" + std::string(64, 'a')),
+                    std::runtime_error);
+  BOOST_CHECK_THROW(gate.releaseThrough(0), std::runtime_error);
+  // Releasing a newer uncommitted/unknown epoch is rejected.
+  BOOST_CHECK_THROW(gate.releaseThrough(4), std::runtime_error);
+  gate.publish(3, "compress_kv.3", "sha256:" + std::string(64, 'c'));
+  BOOST_CHECK_THROW(gate.releaseThrough(3), std::runtime_error);
+  // After the epoch commits, retention can be bounded.
+  gate.consume(3, "compress_kv.3", "sha256:" + std::string(64, 'c'));
+  gate.commit(3);
+  BOOST_CHECK_NO_THROW(gate.releaseThrough(3));
+  BOOST_CHECK(gate.lastEpoch() == 3u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
