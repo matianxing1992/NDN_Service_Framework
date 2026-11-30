@@ -133,6 +133,90 @@ nativeParseOracleCaptureV2(const std::string& json)
   return parsed;
 }
 
+void
+DeepSeekV41OracleStateIdentity::validate() const
+{
+  if (role.empty() || dtype.empty() || shape.empty())
+    throw std::invalid_argument("deepseek v41 oracle identity: incomplete state identity");
+  for (const auto dimension : shape)
+    if (dimension <= 0)
+      throw std::invalid_argument("deepseek v41 oracle identity: non-positive shape dimension");
+}
+
+namespace {
+
+std::map<std::string, DeepSeekV41OracleStateIdentity>
+parseStateIdentities(const NativeJson& value)
+{
+  if (!value.is_object() || value.empty())
+    throw std::invalid_argument("deepseek v41 typed capture: no state identity");
+  std::map<std::string, DeepSeekV41OracleStateIdentity> identities;
+  for (const auto& item : value.items()) {
+    const auto& entry = item.value();
+    if (!entry.is_object() || entry.size() != 5)
+      throw std::invalid_argument("deepseek v41 typed capture: malformed state identity");
+    DeepSeekV41OracleStateIdentity identity;
+    identity.role = entry.at("role").get<std::string>();
+    identity.rank = entry.at("rank").get<std::uint64_t>();
+    identity.epoch = entry.at("epoch").get<std::uint64_t>();
+    identity.dtype = entry.at("dtype").get<std::string>();
+    const auto& shape = entry.at("shape");
+    if (!shape.is_array() || shape.empty())
+      throw std::invalid_argument("deepseek v41 typed capture: invalid state identity shape");
+    for (const auto& dimension : shape) {
+      if (!dimension.is_number_integer() || dimension.get<std::int64_t>() <= 0)
+        throw std::invalid_argument("deepseek v41 typed capture: invalid identity dimension");
+      identity.shape.push_back(dimension.get<std::int64_t>());
+    }
+    identity.validate();
+    identities.emplace(item.key(), std::move(identity));
+  }
+  return identities;
+}
+
+} // namespace
+
+DeepSeekV41OracleTypedCapture
+nativeParseOracleCaptureV3(const std::string& json)
+{
+  const auto value = ndnsf::di::nativeParseJson(json, 16);
+  if (!value.is_object() || value.size() != 3)
+    throw std::invalid_argument("deepseek v41 typed capture: unexpected shape");
+  const auto schema = value.find("schema");
+  if (schema == value.end() || !schema->is_string() ||
+      schema->get<std::string>() != DEEPSEEK_V41_ORACLE_CAPTURE_SCHEMA_V3)
+    throw std::invalid_argument("deepseek v41 typed capture: unsupported schema");
+  const auto identities = value.find("stateIdentities");
+  if (identities == value.end())
+    throw std::invalid_argument("deepseek v41 typed capture: no state identity");
+  DeepSeekV41OracleTypedCapture result;
+  result.stateIdentities = parseStateIdentities(*identities);
+  NativeJson rounds = NativeJson::object();
+  rounds["schema"] = std::string(DEEPSEEK_V41_ORACLE_CAPTURE_SCHEMA);
+  rounds["rounds"] = value.at("rounds");
+  result.rounds = nativeParseOracleCapture(ndnsf::di::nativeCanonicalJson(rounds));
+  for (const auto& round : result.rounds) {
+    if (round.states.size() != result.stateIdentities.size())
+      throw std::invalid_argument("deepseek v41 typed capture: unexpected state set");
+    for (const auto& [name, elements] : round.states) {
+      const auto identity = result.stateIdentities.find(name);
+      if (identity == result.stateIdentities.end())
+        throw std::invalid_argument("deepseek v41 typed capture: undeclared state '" + name + "'");
+      std::uint64_t length = 1;
+      for (const auto dimension : identity->second.shape) {
+        if (length > std::numeric_limits<std::uint64_t>::max() /
+                       static_cast<std::uint64_t>(dimension))
+          throw std::invalid_argument("deepseek v41 typed capture: identity shape overflows");
+        length *= static_cast<std::uint64_t>(dimension);
+      }
+      if (elements.size() != length)
+        throw std::invalid_argument("deepseek v41 typed capture: state '" + name +
+                                    "' length differs from its identity shape");
+    }
+  }
+  return result;
+}
+
 std::map<std::string, std::vector<std::int64_t>>
 nativeOracleCaptureStateShapes(const std::string& json)
 {
@@ -224,6 +308,17 @@ nativeCompareDeepSeekOracle(const std::vector<DeepSeekV41OracleRound>& reference
       if (referenceState->second.size() != expectedLength ||
           candidateState->second.size() != expectedLength)
         return fail(round, "state '" + name + "' length differs from its declared shape");
+    }
+    for (const auto& [name, referenceIdentity] : policy.referenceStateIdentities) {
+      const auto candidateIdentity = policy.candidateStateIdentities.find(name);
+      if (candidateIdentity == policy.candidateStateIdentities.end())
+        return fail(round, "state '" + name + "' has no candidate identity");
+      if (referenceIdentity.role != candidateIdentity->second.role ||
+          referenceIdentity.rank != candidateIdentity->second.rank ||
+          referenceIdentity.epoch != candidateIdentity->second.epoch ||
+          referenceIdentity.dtype != candidateIdentity->second.dtype ||
+          referenceIdentity.shape != candidateIdentity->second.shape)
+        return fail(round, "state '" + name + "' identity differs between reference and candidate");
     }
     for (const auto& [name, referenceShape] : policy.referenceStateShapes) {
       const auto candidateShape = policy.candidateStateShapes.find(name);

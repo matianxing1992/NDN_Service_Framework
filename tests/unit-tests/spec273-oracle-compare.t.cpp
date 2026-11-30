@@ -10,6 +10,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <cmath>
+#include <functional>
 #include <cstdint>
 #include <limits>
 #include <vector>
@@ -321,6 +322,62 @@ BOOST_AUTO_TEST_CASE(TypedCaptureCarriesStateShapes)
               "stateShapes":{"compress_kv":[4294967296,4294967296]},
               "rounds":[{"tokens":[1],"logits":[0.5],
                          "states":{"compress_kv":[1.0]}}]})");
+}
+
+
+BOOST_AUTO_TEST_CASE(TypedIdentityCaptureKeepsRoleRankEpochDtypeShape)
+{
+  const std::string capture = R"({"schema":"ndnsf-di-deepseek-v41-oracle-capture-v3",
+    "stateIdentities":{
+      "compress_kv":{"role":"/deepseek/pipeline/stage/0","rank":0,"epoch":3,
+                     "dtype":"bfloat16","shape":[2,2]},
+      "index_k":{"role":"/deepseek/pipeline/stage/0","rank":0,"epoch":3,
+                 "dtype":"bfloat16","shape":[3]}},
+    "rounds":[{"tokens":[1],"logits":[0.5],
+               "states":{"compress_kv":[1,2,3,4],"index_k":[5,6,7]}}]})";
+  const auto typed = nativeParseOracleCaptureV3(capture);
+  BOOST_REQUIRE_EQUAL(typed.rounds.size(), 1u);
+  BOOST_REQUIRE_EQUAL(typed.stateIdentities.size(), 2u);
+  BOOST_CHECK_EQUAL(typed.stateIdentities.at("compress_kv").epoch, 3u);
+  BOOST_CHECK_EQUAL(typed.stateIdentities.at("compress_kv").dtype, "bfloat16");
+  BOOST_CHECK(typed.stateIdentities.at("compress_kv").shape ==
+              std::vector<std::int64_t>({2, 2}));
+
+  auto shaped = policy();
+  shaped.referenceStateIdentities = typed.stateIdentities;
+  shaped.candidateStateIdentities = typed.stateIdentities;
+  BOOST_CHECK(nativeCompareDeepSeekOracle(typed.rounds, typed.rounds, shaped).matched);
+  for (const auto& mutation : std::vector<std::function<void(DeepSeekV41OracleStateIdentity&)>>{
+           [] (auto& identity) { identity.role = "/other/role"; },
+           [] (auto& identity) { identity.rank = 1; },
+           [] (auto& identity) { identity.epoch = 4; },
+           [] (auto& identity) { identity.dtype = "float32"; },
+           [] (auto& identity) { identity.shape = {4}; }}) {
+    auto candidate = typed.stateIdentities;
+    mutation(candidate.at("compress_kv"));
+    auto policyValue = policy();
+    policyValue.referenceStateIdentities = typed.stateIdentities;
+    policyValue.candidateStateIdentities = candidate;
+    const auto comparison = nativeCompareDeepSeekOracle(typed.rounds, typed.rounds, policyValue);
+    BOOST_CHECK(!comparison.matched);
+    BOOST_CHECK(comparison.reason.find("identity differs") != std::string::npos);
+  }
+  auto missing = policy();
+  missing.referenceStateIdentities = typed.stateIdentities;
+  BOOST_CHECK(!nativeCompareDeepSeekOracle(typed.rounds, typed.rounds, missing).matched);
+
+  const auto invalid = [](const std::string& json) {
+    BOOST_CHECK_THROW(nativeParseOracleCaptureV3(json), std::invalid_argument);
+  };
+  invalid(R"({"schema":"ndnsf-di-deepseek-v41-oracle-capture-v3","rounds":[]})");
+  invalid(R"({"schema":"ndnsf-di-deepseek-v41-oracle-capture-v3",
+              "stateIdentities":{"compress_kv":{"role":"r","rank":0,"epoch":0,
+                                                "dtype":"bfloat16","shape":[2,2]}},
+              "rounds":[]})");
+  invalid(R"({"schema":"ndnsf-di-deepseek-v41-oracle-capture-v3",
+              "stateIdentities":{"compress_kv":{"role":"r","rank":0,"epoch":0,
+                                                "dtype":"bfloat16","shape":[2,2]}},
+              "rounds":[{"tokens":[1],"logits":[0.5],"states":{"compress_kv":[1]}}]})");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

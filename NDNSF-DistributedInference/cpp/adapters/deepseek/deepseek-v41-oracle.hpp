@@ -20,6 +20,18 @@ struct DeepSeekV41OracleRound
   std::map<std::string, std::vector<float>> states;
 };
 
+/** Typed identity of one compared state slice (C14/T42). */
+struct DeepSeekV41OracleStateIdentity
+{
+  std::string role;
+  std::uint64_t rank = 0;
+  std::uint64_t epoch = 0;
+  std::string dtype;
+  std::vector<std::int64_t> shape;
+
+  void validate() const;
+};
+
 /** Tolerance/coverage policy of one comparison. */
 struct DeepSeekV41OraclePolicy
 {
@@ -39,7 +51,21 @@ struct DeepSeekV41OraclePolicy
    *  dimensions must be equal, not merely their element count ([2,2] != [4]). */
   std::map<std::string, std::vector<std::int64_t>> referenceStateShapes;
   std::map<std::string, std::vector<std::int64_t>> candidateStateShapes;
+  /** Full typed identity of each state slice (role/rank/epoch/dtype/shape); when
+   *  both sides declare it for a slice the identities must match exactly. */
+  std::map<std::string, DeepSeekV41OracleStateIdentity> referenceStateIdentities;
+  std::map<std::string, DeepSeekV41OracleStateIdentity> candidateStateIdentities;
 };
+
+/** Typed capture v3: rounds plus a full identity per state slice. */
+struct DeepSeekV41OracleTypedCapture
+{
+  std::vector<DeepSeekV41OracleRound> rounds;
+  std::map<std::string, DeepSeekV41OracleStateIdentity> stateIdentities;
+};
+
+DeepSeekV41OracleTypedCapture
+nativeParseOracleCaptureV3(const std::string& json);
 
 /** Result of comparing every required round; a comparison never stops at the
  *  final aggregate: the first mismatching round and reason are reported. */
@@ -58,6 +84,9 @@ inline constexpr char DEEPSEEK_V41_ORACLE_CAPTURE_SCHEMA[] =
  *  element count) so the identity of the compared state is not lost. */
 inline constexpr char DEEPSEEK_V41_ORACLE_CAPTURE_SCHEMA_V2[] =
   "ndnsf-di-deepseek-v41-oracle-capture-v2";
+/** Full-identity capture: each state declares role/rank/epoch/dtype/shape. */
+inline constexpr char DEEPSEEK_V41_ORACLE_CAPTURE_SCHEMA_V3[] =
+  "ndnsf-di-deepseek-v41-oracle-capture-v3";
 
 /** Parse and validate a frozen reference capture (T42).
  *
