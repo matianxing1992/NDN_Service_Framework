@@ -404,4 +404,25 @@ BOOST_AUTO_TEST_CASE(CarriedEpochGateRollbackKillsPartialConsumption)
                     std::runtime_error);
 }
 
+
+BOOST_AUTO_TEST_CASE(CarriedEpochGateRequiresDeclaredConsumptionBeforeCommit)
+{
+  NativeCarriedStateGate gate;
+  gate.expect(1, {"compress_kv.1", "index_k.1"});
+  // Commit is refused until every declared input was produced and consumed.
+  gate.publish(1, "compress_kv.1", "sha256:" + std::string(64, 'a'));
+  BOOST_CHECK_THROW(gate.commit(1), std::runtime_error);
+  gate.publish(1, "index_k.1", "sha256:" + std::string(64, 'b'));
+  gate.consume(1, "compress_kv.1", "sha256:" + std::string(64, 'a'));
+  BOOST_CHECK_THROW(gate.commit(1), std::runtime_error);
+  gate.consume(1, "index_k.1", "sha256:" + std::string(64, 'b'));
+  BOOST_CHECK_NO_THROW(gate.commit(1));
+
+  // Empty or repeated expectations are rejected.
+  BOOST_CHECK_THROW(gate.expect(2, {""}), std::runtime_error);
+  BOOST_CHECK_THROW(gate.expect(2, {"a", "a"}), std::runtime_error);
+  // An expectation on a committed epoch is rejected.
+  BOOST_CHECK_THROW(gate.expect(1, {"compress_kv.1"}), std::runtime_error);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

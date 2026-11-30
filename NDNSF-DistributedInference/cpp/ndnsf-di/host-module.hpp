@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -116,9 +117,14 @@ private:
     std::uint64_t references = 0;
     std::uint64_t bytes = 0;
     std::uint64_t mappingId = 0;
+    // Identity of the mapped inode; a replaced file with another inode is never
+    // silently shared under the same module identity.
+    std::uint64_t device = 0;
+    std::uint64_t inode = 0;
   };
   std::map<std::pair<std::string, std::string>, Mapping> m_mappings;
   std::uint64_t m_nextMappingId = 1;
+  mutable std::mutex m_mutex;
 };
 
 } // namespace ndnsf::di

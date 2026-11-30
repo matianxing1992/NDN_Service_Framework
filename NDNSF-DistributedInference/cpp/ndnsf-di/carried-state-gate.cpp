@@ -1,6 +1,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/carried-state-gate.hpp"
 
 #include <algorithm>
+#include <set>
 #include <stdexcept>
 
 namespace ndnsf::di {
@@ -64,6 +65,23 @@ NativeCarriedStateGate::consume(std::uint64_t epoch, const std::string& key,
 }
 
 void
+NativeCarriedStateGate::expect(std::uint64_t epoch, std::vector<std::string> keys)
+{
+  if (epoch < m_lastEpoch)
+    fail("LATE", "epoch " + std::to_string(epoch) + " is older than the committed epoch " +
+         std::to_string(m_lastEpoch));
+  std::set<std::string> unique;
+  for (const auto& key : keys) {
+    if (key.empty() || !unique.insert(key).second)
+      fail("INVALID", "expected input key is empty or repeated");
+  }
+  auto& state = m_epochs[epoch];
+  if (state.committed)
+    fail("EPOCH_COMMITTED", "epoch " + std::to_string(epoch) + " is already committed");
+  state.expected = std::move(keys);
+}
+
+void
 NativeCarriedStateGate::commit(std::uint64_t epoch)
 {
   if (epoch < m_lastEpoch)
@@ -75,6 +93,12 @@ NativeCarriedStateGate::commit(std::uint64_t epoch)
          "epoch " + std::to_string(epoch) + " has no publication");
   if (epochState->second.committed)
     fail("COMMIT_DUPLICATE", "epoch " + std::to_string(epoch) + " was already committed");
+  for (const auto& key : epochState->second.expected) {
+    const auto found = epochState->second.entries.find(key);
+    if (found == epochState->second.entries.end() || !found->second.consumed)
+      fail("COMMIT_REQUIRES_CONSUMED", "epoch " + std::to_string(epoch) + " input '" +
+           key + "' was not consumed");
+  }
   epochState->second.committed = true;
   m_lastEpoch = std::max(m_lastEpoch, epoch);
 }

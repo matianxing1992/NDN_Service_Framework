@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <vector>
 
 namespace ndnsf::di {
 
@@ -23,8 +24,11 @@ public:
   void publish(std::uint64_t epoch, const std::string& key, const std::string& wireDigest);
   /** Record the consumer's single read; returns true only for the first read. */
   bool consume(std::uint64_t epoch, const std::string& key, const std::string& wireDigest);
+  /** Declare the carried inputs the epoch must consume before it may commit. */
+  void expect(std::uint64_t epoch, std::vector<std::string> keys);
   /** Commit the epoch: only a commit may be rolled back against, and after it the
-   *  epoch can neither be rolled back nor advanced again. */
+   *  epoch can neither be rolled back nor advanced again. Every declared input
+   *  must be produced and consumed by this epoch first. */
   void commit(std::uint64_t epoch);
   /** Discard an uncommitted epoch even when some inputs were already consumed;
    *  a committed epoch is rejected. */
@@ -45,6 +49,7 @@ private:
   {
     std::map<std::string, Entry> entries;
     bool committed = false;
+    std::vector<std::string> expected;
   };
   std::map<std::uint64_t, EpochState> m_epochs;
   /** Highest epoch that was committed; older publications/consumptions are late. */

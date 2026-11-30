@@ -38,22 +38,22 @@ isDigest(const std::string& value)
 }
 
 std::string
-sha256File(const std::filesystem::path& path)
+sha256Descriptor(int fd)
 {
-  std::ifstream stream(path, std::ios::binary);
-  require(static_cast<bool>(stream), "cannot open '" + path.string() + "'");
   std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> hash(EVP_MD_CTX_new(),
                                                               EVP_MD_CTX_free);
   require(static_cast<bool>(hash) && EVP_DigestInit_ex(hash.get(), EVP_sha256(), nullptr) == 1,
           "cannot initialise the digest");
   std::vector<char> buffer(1U << 20);
-  while (stream) {
-    stream.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-    const auto count = stream.gcount();
-    if (count > 0)
-      require(EVP_DigestUpdate(hash.get(), buffer.data(),
-                               static_cast<std::size_t>(count)) == 1,
-              "cannot update the digest");
+  std::uint64_t offset = 0;
+  while (true) {
+    const auto count = ::pread(fd, buffer.data(), buffer.size(), static_cast<off_t>(offset));
+    require(count >= 0, "cannot read the module file for its digest");
+    if (count == 0)
+      break;
+    require(EVP_DigestUpdate(hash.get(), buffer.data(), static_cast<std::size_t>(count)) == 1,
+            "cannot update the digest");
+    offset += static_cast<std::uint64_t>(count);
   }
   unsigned char bytes[EVP_MAX_MD_SIZE];
   unsigned length = 0;
@@ -225,6 +225,7 @@ NativeHostModuleLease::release()
     return;
   m_active = false;
   auto& registry = NativeHostModuleRegistry::instance();
+  std::lock_guard<std::mutex> lock(registry.m_mutex);
   const auto key = std::make_pair(m_descriptor.moduleId, m_descriptor.tableDigest);
   auto found = registry.m_mappings.find(key);
   if (found == registry.m_mappings.end()) {
@@ -263,31 +264,46 @@ NativeHostModuleLease
 NativeHostModuleRegistry::acquire(const NativeHostModuleDescriptor& descriptor)
 {
   descriptor.validate();
+  // Open the file once and derive size, digest and mapping from the same file
+  // descriptor, so a path replacement between stat/hash/mmap cannot slip a
+  // different inode under the sealed module identity.
+  const int handle = ::open(descriptor.path.c_str(), O_RDONLY | O_CLOEXEC);
+  require(handle >= 0, "cannot open the module file");
+  struct DescriptorGuard
+  {
+    int fd;
+    ~DescriptorGuard() { ::close(fd); }
+  } guard{handle};
   struct stat status{};
-  require(::stat(descriptor.path.c_str(), &status) == 0 && S_ISREG(status.st_mode),
-          "module file '" + descriptor.path.string() + "' is missing or not a regular file");
+  require(::fstat(handle, &status) == 0 && S_ISREG(status.st_mode),
+          "module file is missing or not a regular file");
   require(static_cast<std::uint64_t>(status.st_size) == descriptor.bytes,
           "module file size differs from the descriptor");
   if (descriptor.verifyDigest)
-    require(sha256File(descriptor.path) == descriptor.tableDigest,
+    require(sha256Descriptor(handle) == descriptor.tableDigest,
             "module digest differs from the descriptor");
   const auto key = std::make_pair(descriptor.moduleId, descriptor.tableDigest);
+  std::lock_guard<std::mutex> lock(m_mutex);
   auto found = m_mappings.find(key);
-  if (found == m_mappings.end()) {
-    const int handle = ::open(descriptor.path.c_str(), O_RDONLY | O_CLOEXEC);
-    require(handle >= 0, "cannot open the module file for mapping");
+  if (found != m_mappings.end()) {
+    require(found->second.device == static_cast<std::uint64_t>(status.st_dev) &&
+            found->second.inode == static_cast<std::uint64_t>(status.st_ino),
+            "module path now names another inode for the same sealed identity");
+    ++found->second.references;
+  }
+  else {
     void* data = ::mmap(nullptr, static_cast<std::size_t>(descriptor.bytes), PROT_READ,
                         MAP_PRIVATE, handle, 0);
-    ::close(handle);
     require(data != MAP_FAILED, "cannot map the module file");
     Mapping mapping;
     mapping.data = static_cast<const std::uint8_t*>(data);
-    mapping.references = 0;
+    mapping.references = 1;
     mapping.bytes = descriptor.bytes;
     mapping.mappingId = m_nextMappingId++;
+    mapping.device = static_cast<std::uint64_t>(status.st_dev);
+    mapping.inode = static_cast<std::uint64_t>(status.st_ino);
     found = m_mappings.emplace(key, mapping).first;
   }
-  ++found->second.references;
   NativeHostModuleLease lease;
   lease.m_descriptor = descriptor;
   lease.m_data = found->second.data;

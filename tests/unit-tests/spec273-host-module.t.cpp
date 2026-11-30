@@ -243,4 +243,43 @@ BOOST_AUTO_TEST_CASE(DescriptorIdentityIsStrict)
   BOOST_CHECK_THROW(wrongRows.validate(), std::invalid_argument);
 }
 
+
+BOOST_AUTO_TEST_CASE(ReplacedPathInodeIsNotSharedUnderTheSameIdentity)
+{
+  ScratchRoot scratch;
+  const auto path = scratch.path() / "table.bin";
+  const std::vector<std::uint8_t> bytes(512, 0x44);
+  {
+    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+    stream.write(reinterpret_cast<const char*>(bytes.data()),
+                 static_cast<std::streamsize>(bytes.size()));
+  }
+  const auto value = descriptor(path, bytes);
+  auto& registry = NativeHostModuleRegistry::instance();
+  const auto before = registry.mappingCount();
+  {
+    auto lease = registry.acquire(value);
+    // Replace the path with a byte-identical file that has a different inode.
+    const auto replacement = scratch.path() / "table.replacement";
+    {
+      std::ofstream stream(replacement, std::ios::binary | std::ios::trunc);
+      stream.write(reinterpret_cast<const char*>(bytes.data()),
+                   static_cast<std::streamsize>(bytes.size()));
+    }
+    std::filesystem::rename(replacement, path);
+    BOOST_CHECK_EXCEPTION(registry.acquire(value), std::invalid_argument,
+                          [](const std::exception& error) {
+                            return std::string(error.what()).find("another inode") !=
+                                   std::string::npos;
+                          });
+    lease.release();
+  }
+  BOOST_CHECK_EQUAL(registry.mappingCount(), before);
+  // After the mapping drains, the replacement inode may be mapped afresh.
+  auto replacementLease = registry.acquire(value);
+  BOOST_CHECK_EQUAL(replacementLease.size(), bytes.size());
+  replacementLease.release();
+  BOOST_CHECK_EQUAL(registry.mappingCount(), before);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
