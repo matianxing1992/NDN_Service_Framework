@@ -217,7 +217,8 @@ lowerCheckpointMatrixOperands(VideoDenoiserLayout& layout,
 
 CheckpointDenoiser
 lowerWan21Denoiser(const WanCheckpoint& checkpoint, const WanDenoiserGeometry& shape,
-                   const NativeStageLayout& stage)
+                   const NativeStageLayout& stage,
+                   const std::optional<WanDenoiserTensorSplit>& tensorSplit)
 {
   const auto& parameters = checkpoint.parameters();
   constexpr std::size_t FIXED_PARAMETERS = 15;
@@ -229,6 +230,22 @@ lowerWan21Denoiser(const WanCheckpoint& checkpoint, const WanDenoiserGeometry& s
       shape.grid.width > LIMIT / 2 || shape.grid.height <= 0 || shape.grid.width <= 0)
     throw std::invalid_argument("invalid Wan DiT checkpoint or geometry");
   const auto count = (parameters.size() - FIXED_PARAMETERS) / PARAMETERS_PER_BLOCK;
+  std::size_t tensorBegin = 0;
+  std::size_t tensorEnd = count;
+  std::optional<std::uint64_t> tensorHeadPrefix;
+  if (tensorSplit) {
+    tensorHeadPrefix = resolveWanTwoWayPrefix(shape.heads, tensorSplit->weights);
+    if (tensorSplit->stageIndex) {
+      const auto prefix = tensorSplit->pipelineWeights ?
+        resolveWanTwoWayPrefix(count, *tensorSplit->pipelineWeights) : tensorSplit->prefixBlocks;
+      if (prefix == 0 || prefix >= count || *tensorSplit->stageIndex > 1)
+        throw std::invalid_argument("Wan tensor split has an invalid hybrid stage");
+      if (*tensorSplit->stageIndex == 0)
+        tensorEnd = prefix;
+      else
+        tensorBegin = prefix;
+    }
+  }
   std::string fp64Key;
   if (shape.fp64SelfKeyProjectionBlock) {
     if (*shape.fp64SelfKeyProjectionBlock >= count)
@@ -312,8 +329,10 @@ lowerWan21Denoiser(const WanCheckpoint& checkpoint, const WanDenoiserGeometry& s
 
   const auto width = patchWeight.dims(0) / shape.heads;
   const VideoRotaryTile rotary{shape.grid.frames, shape.grid.height, shape.grid.width,
-                               shape.heads, width, 0, shape.grid.paddedTokens};
-  const auto attention = [&](const std::string& prefix, bool video) {
+                               shape.heads, width, 0, shape.grid.paddedTokens,
+                               shape.normalizedVideoQueryTile};
+  const auto attention = [&](const std::string& prefix, bool video,
+                             std::optional<std::uint64_t> firstRankHeads) {
     const auto q = matrix(prefix + "q");
     const auto k = matrix(prefix + "k");
     const auto v = matrix(prefix + "v");
@@ -327,28 +346,40 @@ lowerWan21Denoiser(const WanCheckpoint& checkpoint, const WanDenoiserGeometry& s
     const auto value = linearGraph(v, tokens);
     if (video) {
       return VideoBlockAttention{
-        lowerVideoAttentionContext(key, value, rotary, shape.rotaryBytes, material),
+        lowerVideoAttentionContext(key, value, rotary, shape.rotaryBytes, material, firstRankHeads),
         lowerVideoAttentionQuery(query, out, rotary, tokens, shape.videoKeyTile,
-                                 shape.scoreBytes, shape.rotaryBytes, material)};
+                                 shape.scoreBytes, shape.rotaryBytes, material, firstRankHeads)};
     }
     return VideoBlockAttention{
-      lowerTextAttentionContext(key, value, shape.heads, width, material),
+      lowerTextAttentionContext(key, value, shape.heads, width, material, firstRankHeads),
       lowerTextAttentionQuery(query, out, shape.heads, width, tokens, shape.textKeyTile,
-                              shape.scoreBytes, material)};
+                              shape.scoreBytes, material, firstRankHeads)};
   };
   std::vector<ConnectedVideoBlock> blocks;
+  std::vector<WanDenoiserRankRanges> rankRanges;
   blocks.reserve(count);
   for (std::size_t index = 0; index < count; ++index) {
     const auto prefix = "blocks." + std::to_string(index) + ".";
     const auto expansion = matrix(prefix + "ffn.0");
     const auto contraction = matrix(prefix + "ffn.2");
+    std::optional<std::uint64_t> firstRankHeads;
+    std::optional<std::uint64_t> firstRankChannels;
+    if (tensorHeadPrefix && index >= tensorBegin && index < tensorEnd) {
+      const auto channels = expansion.first.dims(1);
+      if (channels < 2)
+        throw std::invalid_argument("Wan FFN needs two nonempty channel ranges");
+      firstRankHeads = tensorHeadPrefix;
+      firstRankChannels = resolveWanTwoWayPrefix(channels, tensorSplit->weights);
+      rankRanges.push_back({index, static_cast<std::uint64_t>(shape.heads), *firstRankHeads,
+                            static_cast<std::uint64_t>(channels), *firstRankChannels});
+    }
     auto ffn = lowerFeedForward(linearGraph(expansion, shape.grid.paddedTokens, &contraction),
-                                material);
+                                material, firstRankChannels);
     auto block = lowerVideoBlock(shape.grid.paddedTokens, bind(prefix + "modulation"),
                                  bind(prefix + "norm3.weight"), bind(prefix + "norm3.bias"),
                                  1e-6F, material);
-    auto self = attention(prefix + "self_attn.", true);
-    auto cross = attention(prefix + "cross_attn.", false);
+    auto self = attention(prefix + "self_attn.", true, firstRankHeads);
+    auto cross = attention(prefix + "cross_attn.", false, firstRankHeads);
     blocks.push_back(connectVideoBlock(std::move(block), std::move(self), std::move(cross),
                                        std::move(ffn), stage));
   }
@@ -359,7 +390,7 @@ lowerWan21Denoiser(const WanCheckpoint& checkpoint, const WanDenoiserGeometry& s
   auto layout = connectVideoDenoiser(std::move(patch), std::move(text), std::move(time),
                                     std::move(blocks), std::move(head), shape.grid, stage);
   lowerCheckpointMatrixOperands(layout, physicalMatrices, fp64KeyWeights, fp64KeyBiases);
-  return {std::move(layout), std::move(sidecar)};
+  return {std::move(layout), std::move(sidecar), std::move(rankRanges)};
 }
 
 } // namespace ndnsf::di::wan

@@ -13,7 +13,8 @@ namespace {
 
 SummedProjection
 lowerProjection(const onnx::ModelProto& source, const WanInitializerAccess& material,
-                std::optional<std::int64_t> textLength)
+                std::optional<std::int64_t> textLength,
+                std::optional<std::uint64_t> firstRankChannels = std::nullopt)
 {
   const auto& graph = source.graph();
   if (!std::any_of(source.opset_import().begin(), source.opset_import().end(),
@@ -164,7 +165,7 @@ lowerProjection(const onnx::ModelProto& source, const WanInitializerAccess& mate
       padsName = intVector("pads", {0, 0, 0, 0, *textLength - *tokens, 0});
     }
   }
-  const auto ranges = nativeConvInputChannelRanges(expansion.dims(1), 2);
+  const auto ranges = wanTwoRankRanges(expansion.dims(1), firstRankChannels);
   for (std::size_t rank = 0; rank < ranges.size(); ++rank) {
     const auto name = prefix + "rank-" + std::to_string(rank) + "/";
     const auto [begin, end] = ranges[rank];
@@ -235,9 +236,10 @@ lowerProjection(const onnx::ModelProto& source, const WanInitializerAccess& mate
 } // namespace
 
 SummedProjection
-lowerFeedForward(const onnx::ModelProto& source, const WanInitializerAccess& material)
+lowerFeedForward(const onnx::ModelProto& source, const WanInitializerAccess& material,
+                 std::optional<std::uint64_t> firstRankChannels)
 {
-  return lowerProjection(source, material, std::nullopt);
+  return lowerProjection(source, material, std::nullopt, firstRankChannels);
 }
 
 SummedProjection

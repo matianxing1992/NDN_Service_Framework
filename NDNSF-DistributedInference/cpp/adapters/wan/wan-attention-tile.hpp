@@ -39,6 +39,11 @@ onnx::ModelProto
 makeAttentionQueryBlock(const AttentionTileShape& shape, std::int64_t contextTokens,
                         std::uint64_t scoreBytes);
 
+/** Attend over the full key axis in bounded query tiles with a broadcast key mask. */
+onnx::ModelProto
+makeNormalizedAttentionQueryTiles(const AttentionTileShape& shape, std::int64_t queryTile,
+                                  std::uint64_t scoreBytes);
+
 } // namespace ndnsf::di::wan
 
 #endif // NDNSF_DI_WAN_ATTENTION_TILE_HPP

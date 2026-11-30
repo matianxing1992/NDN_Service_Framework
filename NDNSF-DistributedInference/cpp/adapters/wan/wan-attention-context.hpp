@@ -42,7 +42,8 @@ struct AttentionQueryLayout
 AttentionContextLayout
 lowerVideoAttentionContext(const onnx::ModelProto& key, const onnx::ModelProto& value,
                            const VideoRotaryTile& context, std::uint64_t rotaryBytes,
-                           const WanInitializerAccess& material = {});
+                           const WanInitializerAccess& material = {},
+                           std::optional<std::uint64_t> firstRankHeads = std::nullopt);
 
 /** Compile Q projection, local self-attention and row-parallel O projection.
  * Connect the four matching K/V outputs of lowerVideoAttentionContext and
@@ -52,20 +53,23 @@ AttentionQueryLayout
 lowerVideoAttentionQuery(const onnx::ModelProto& query, const onnx::ModelProto& output,
                          const VideoRotaryTile& tile, std::int64_t contextTokens,
                          std::int64_t keyTileTokens, std::uint64_t scoreBytes,
-                         std::uint64_t rotaryBytes, const WanInitializerAccess& material = {});
+                         std::uint64_t rotaryBytes, const WanInitializerAccess& material = {},
+                         std::optional<std::uint64_t> firstRankHeads = std::nullopt);
 
 /** Prepare K/V for every projected text slot, including Wan's projected padding. */
 AttentionContextLayout
 lowerTextAttentionContext(const onnx::ModelProto& key, const onnx::ModelProto& value,
                           std::int64_t heads, std::int64_t headWidth,
-                          const WanInitializerAccess& material = {});
+                          const WanInitializerAccess& material = {},
+                          std::optional<std::uint64_t> firstRankHeads = std::nullopt);
 
 /** Attend the prepared text context without video RoPE or an UMT5 padding mask. */
 AttentionQueryLayout
 lowerTextAttentionQuery(const onnx::ModelProto& query, const onnx::ModelProto& output,
                         std::int64_t heads, std::int64_t headWidth, std::int64_t contextTokens,
                         std::int64_t keyTileTokens, std::uint64_t scoreBytes,
-                        const WanInitializerAccess& material = {});
+                        const WanInitializerAccess& material = {},
+                        std::optional<std::uint64_t> firstRankHeads = std::nullopt);
 
 } // namespace ndnsf::di::wan
 

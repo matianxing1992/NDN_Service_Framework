@@ -204,7 +204,7 @@ referenceUmt5(ndn::span<const std::int64_t> ids, std::size_t valid)
 }
 
 WanVideoReference
-referenceWanVideo(double projectionEpsilon)
+referenceWanVideo(double projectionEpsilon, double decoderRedBias)
 {
   WanVideoReference result;
   const std::array<std::int64_t, 3> positive{2, 0, 1}, negative{1, 0, 0};
@@ -259,6 +259,12 @@ referenceWanVideo(double projectionEpsilon)
     step.latent = sample;
   }
   result.rgb = referenceVaeRgb(sample.data(), 3, 4, 4, {-0.25, 0.125});
+  if (decoderRedBias != 0) {
+    const auto redEnd = result.rgb.begin() + result.rgb.size() / 3;
+    std::transform(result.rgb.begin(), redEnd, result.rgb.begin(), [decoderRedBias] (double red) {
+      return std::clamp(red + decoderRedBias, -1.0, 1.0);
+    });
+  }
   return result;
 }
 

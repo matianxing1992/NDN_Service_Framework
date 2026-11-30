@@ -8,7 +8,8 @@ namespace ndnsf::di::wan {
 
 HeadProjectionLayout
 lowerHeadProjection(const onnx::ModelProto& source, std::uint64_t headWidth,
-                     ProjectionParallelism parallelism, const WanInitializerAccess& material)
+                     ProjectionParallelism parallelism, const WanInitializerAccess& material,
+                     std::optional<std::uint64_t> firstRankHeads)
 {
   const auto& graph = source.graph();
   if (graph.input_size() != 1 || graph.output_size() != 1 ||
@@ -58,7 +59,7 @@ lowerHeadProjection(const onnx::ModelProto& source, std::uint64_t headWidth,
   if (headWidth == 0 || channels % headWidth != 0 || channels / headWidth < 2) {
     throw std::invalid_argument("Wan head projection requires complete head partitions");
   }
-  const auto ranges = nativeConvInputChannelRanges(channels / headWidth, 2);
+  const auto ranges = wanTwoRankRanges(channels / headWidth, firstRankHeads);
   const std::array<std::string, 2> rankPrefix{prefix + "rank-0/", prefix + "rank-1/"};
 
   const auto fixedPort = [] (const onnx::ValueInfoProto& value, std::int64_t width) {

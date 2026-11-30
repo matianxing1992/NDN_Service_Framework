@@ -59,6 +59,24 @@ bindPorts(const std::vector<NativeAssemblyTensorContractV3>& ports,
   return bound;
 }
 
+std::array<std::uint64_t, 2>
+readTwoWayWeights(const NativeJson& value)
+{
+  if (!value.is_array() || value.size() != 2)
+    throw std::invalid_argument("Wan split requires two weights");
+  std::array<std::uint64_t, 2> weights{};
+  for (std::size_t i = 0; i < weights.size(); ++i) {
+    const auto& item = value.at(i);
+    if (!item.is_number_integer() ||
+        (!item.is_number_unsigned() && item.get<std::int64_t>() <= 0))
+      throw std::invalid_argument("Wan split weights must be positive integers");
+    weights[i] = item.get<std::uint64_t>();
+    if (weights[i] == 0 || weights[i] > std::numeric_limits<std::uint32_t>::max())
+      throw std::invalid_argument("Wan split weight exceeds its bound");
+  }
+  return weights;
+}
+
 } // namespace
 
 CompiledComponent
@@ -225,6 +243,15 @@ prepareWanCheckpointComponent(NativeJson request, const std::filesystem::path& b
   if (kind != "umt5" && kind != "dit" && kind != "vae")
     throw std::invalid_argument("unknown Wan checkpoint component: " + kind);
   std::optional<std::uint64_t> fp64SelfKeyProjectionBlock;
+  std::int64_t normalizedVideoQueryTile = 0;
+  if (const auto tile = bounds.find("normalized_video_query_tile"); tile != bounds.end()) {
+    if (kind != "dit" || !tile->is_number_integer() ||
+        (tile->is_number_unsigned() && tile->get<std::uint64_t>() >
+         static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) ||
+        tile->get<std::int64_t>() <= 0)
+      throw std::invalid_argument("Wan normalized video query tile requires a positive DiT size");
+    normalizedVideoQueryTile = tile->get<std::int64_t>();
+  }
   if (const auto block = bounds.find("fp64_self_key_projection_block"); block != bounds.end()) {
     if (kind != "dit" || !block->is_number_integer() ||
         (!block->is_number_unsigned() && block->get<std::int64_t>() < 0))
@@ -237,14 +264,48 @@ prepareWanCheckpointComponent(NativeJson request, const std::filesystem::path& b
       data.at("id").get<std::string>(), {}, data.at("roles").get<std::vector<std::string>>()});
     stage.validate();
   }
+  const auto threeStageVae = kind == "vae" && stages.size() == 3 &&
+    std::all_of(stages.begin(), stages.end(), [] (const auto& stage) { return stage.degree() == 1; });
   if ((stages.size() == 1 && stages.front().degree() > 2) ||
       (stages.size() == 2 && (stages[0].degree() > 2 || stages[1].degree() > 2 ||
                             stages[0].degree() + stages[1].degree() > (kind == "dit" ? 3 : 2))) ||
-      stages.empty() || stages.size() > 2)
+      stages.empty() || (stages.size() > 2 && !threeStageVae))
     throw std::invalid_argument("unsupported Wan component stage layout");
-  const auto staged = stages.size() == 2;
+  const auto staged = stages.size() > 1;
   const auto single = !staged && stages.front().degree() == 1;
+  const auto vaeChunked = request.value("vae_chunked", false);
+  if (vaeChunked && (kind != "vae" || !single))
+    throw std::invalid_argument("Wan chunked VAE requires one VAE stage with one role");
   const auto pipeline = [&] { return std::array{stages.at(0), stages.at(1)}; };
+  std::optional<std::array<std::uint64_t, 2>> pipelineWeights;
+  if (const auto weights = request.find("pipeline_weights"); weights != request.end()) {
+    if (!staged || kind == "vae")
+      throw std::invalid_argument("Wan pipeline weights require two DiT or UMT5 stages");
+    pipelineWeights = readTwoWayWeights(*weights);
+  }
+  std::optional<WanDenoiserTensorSplit> tensorSplit;
+  if (const auto weights = request.find("tensor_rank_weights"); weights != request.end()) {
+    const auto parallel = std::find_if(stages.begin(), stages.end(),
+      [] (const auto& stage) { return stage.degree() == 2; });
+    if (kind != "dit" || parallel == stages.end())
+      throw std::invalid_argument("Wan tensor rank weights require a two-rank DiT stage");
+    tensorSplit.emplace(WanDenoiserTensorSplit{readTwoWayWeights(*weights),
+                                               std::nullopt, 0, pipelineWeights});
+    if (staged) {
+      tensorSplit->stageIndex = std::distance(stages.begin(), parallel);
+      if (!pipelineWeights)
+        tensorSplit->prefixBlocks = bounds.at("prefix_blocks").get<std::size_t>();
+    }
+  }
+  std::vector<WanDenoiserRankRanges> resolvedRankRanges;
+  std::optional<std::array<std::size_t, 2>> resolvedStageUnits;
+  const auto prefixUnits = [&] (const char* field, std::size_t units) {
+    if (!pipelineWeights)
+      return bounds.at(field).get<std::size_t>();
+    const auto prefix = static_cast<std::size_t>(resolveWanTwoWayPrefix(units, *pipelineWeights));
+    resolvedStageUnits = std::array{prefix, units - prefix};
+    return prefix;
+  };
   const auto tileBytes = request.at("max_exact_bundle_bytes").get<std::uint64_t>();
   const auto& files = request.at("shards");
   if (!files.is_object() || files.empty() || files.size() > 64)
@@ -289,7 +350,8 @@ prepareWanCheckpointComponent(NativeJson request, const std::filesystem::path& b
       auto encoder = lowerWan21Umt5Encoder(checkpoint, bounds.at("text_tokens"),
                                            bounds.at("score_bytes"));
       const NativeStageLayout ranked{"umt5", {}, {"rank0", "rank1"}};
-      auto layout = staged ? makeUmt5PipelinePlan(encoder, bounds.at("prefix_layers"), pipeline())
+      auto layout = staged ? makeUmt5PipelinePlan(encoder,
+                               prefixUnits("prefix_layers", encoder.layerEnds.size()), pipeline())
                            : makeUmt5TensorParallelPlan(encoder, single ? ranked : stages[0]);
       if (single) {
         onnx::ModelProto graph;
@@ -309,12 +371,15 @@ prepareWanCheckpointComponent(NativeJson request, const std::filesystem::path& b
         {grid.at("frames"), grid.at("height"), grid.at("width"), grid.at("padded_tokens")},
         bounds.at("heads"), bounds.at("text_tokens"), bounds.at("video_key_tile"),
         bounds.at("text_key_tile"), bounds.at("score_bytes"), bounds.at("rotary_bytes"),
-        fp64SelfKeyProjectionBlock};
+        fp64SelfKeyProjectionBlock, normalizedVideoQueryTile};
       // Staged compilation derives its cuts from the same two-rank graph.
       const NativeStageLayout ranked{"dit", {}, {"rank0", "rank1"}};
-      auto denoiser = lowerWan21Denoiser(checkpoint, geometry, (staged || single) ? ranked : stages[0]);
+      auto denoiser = lowerWan21Denoiser(checkpoint, geometry,
+                                        (staged || single) ? ranked : stages[0], tensorSplit);
+      resolvedRankRanges = std::move(denoiser.rankRanges);
       auto layout = staged ? makeVideoDenoiserStagedPlan(denoiser.layout,
-                                    bounds.at("prefix_blocks"), pipeline())
+                               prefixUnits("prefix_blocks", denoiser.layout.blockEnds.size()),
+                               pipeline())
                            : std::move(denoiser.layout.tensorParallel);
       if (single)
         layout = makeWanSingleProviderPlan(denoiser.layout.model.graph(), layout, stages[0]);
@@ -333,9 +398,15 @@ prepareWanCheckpointComponent(NativeJson request, const std::filesystem::path& b
       bounds.at("latent_frames"), bounds.at("key_tile"), bounds.at("score_bytes"),
       catalog.at("recipe").at("max_nodes"));
     const NativeStageLayout ranked{"vae", {}, {"rank0", "rank1"}};
-    auto layout = staged ? makeVaePipelinePlan(decoder.layout, pipeline())
-                         : makeVaeTensorParallelPlan(decoder.layout, single ? ranked : stages[0]);
-    if (single) layout = makeWanSingleProviderPlan(decoder.layout.model.graph(), layout, stages[0]);
+    auto layout = [&] {
+      if (staged)
+        return makeVaePipelinePlan(decoder.layout, stages);
+      if (vaeChunked)
+        return makeVaeChunkedPlan(decoder.layout, stages[0]);
+      auto tp = makeVaeTensorParallelPlan(decoder.layout, single ? ranked : stages[0]);
+      return single ? makeWanSingleProviderPlan(decoder.layout.model.graph(), tp, stages[0])
+                    : std::move(tp);
+    }();
     source.initializerRangeSource = std::move(decoder.sidecar);
     return compileWanComponent(std::move(decoder.layout.model), std::move(layout), tileBytes,
                                std::move(source), std::move(catalog), guarded);
@@ -351,6 +422,22 @@ prepareWanCheckpointComponent(NativeJson request, const std::filesystem::path& b
     {"candidate_digest", loaded.planningCache->candidates.front().candidate.candidateDigest},
     {"source_digest", source.at("digest")},
     {"initializer_digest", source.value("initializer_digest", std::string{})}};
+  if (vaeChunked)
+    configuration["preparation_facts"]["vae_chunked"] = true;
+  if (resolvedStageUnits) {
+    configuration["preparation_facts"]["pipeline_weights"] = *pipelineWeights;
+    configuration["preparation_facts"]["pipeline_stage_units"] = *resolvedStageUnits;
+  }
+  if (tensorSplit) {
+    auto ranges = NativeJson::array();
+    for (const auto& entry : resolvedRankRanges) {
+      ranges.push_back({{"block", entry.block},
+        {"head_ranges", {{0, entry.firstRankHeads}, {entry.firstRankHeads, entry.heads}}},
+        {"ffn_ranges", {{0, entry.firstRankChannels}, {entry.firstRankChannels, entry.channels}}}});
+    }
+    configuration["preparation_facts"]["tensor_rank_weights"] = tensorSplit->weights;
+    configuration["preparation_facts"]["tensor_rank_ranges"] = std::move(ranges);
+  }
   compiled.configurationJson = nativeCanonicalJson(configuration);
   return writeWanComponent(compiled, directory, guarded);
 }

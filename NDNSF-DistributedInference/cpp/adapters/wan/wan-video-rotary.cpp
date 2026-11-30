@@ -191,15 +191,18 @@ makeVideoAttentionQueryBlock(const VideoRotaryTile& query, std::int64_t contextT
     throw std::invalid_argument("Wan attention query or grid exceeds the padded context");
   }
   auto rotary = makeVideoRotaryEmbedding(query, rotaryBytes);
-  auto model = makeAttentionQueryBlock(
-    {1, query.heads, query.tokens, keyTileTokens, query.headWidth, true},
-    contextTokens, scoreBytes);
+  auto model = query.normalizedQueryTile == 0
+    ? makeAttentionQueryBlock({1, query.heads, query.tokens, keyTileTokens, query.headWidth, true},
+                              contextTokens, scoreBytes)
+    : makeNormalizedAttentionQueryTiles(
+        {1, query.heads, query.tokens, contextTokens, query.headWidth, true},
+        query.normalizedQueryTile, scoreBytes);
   auto* graph = model.mutable_graph();
   graph->set_name("wan-video-attention-query-block");
   graph->mutable_input(0)->set_name("query-unrotated");
 
-  // The key Loop captures the outer value named "query". Produce that name
-  // before the existing attention nodes to preserve the Loop's bindings.
+  // Produce the attention input "query" before the attention nodes so its
+  // Loop can still capture the rotated query.
   onnx::GraphProto attention;
   attention.mutable_node()->Swap(graph->mutable_node());
   const auto rotaryPort = [] (const std::string& name) -> std::string {

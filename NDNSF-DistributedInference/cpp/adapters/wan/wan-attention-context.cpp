@@ -73,6 +73,7 @@ struct HeadLayout
   std::int64_t heads;
   std::int64_t headWidth;
   std::int64_t tokens;
+  std::optional<std::uint64_t> firstRankHeads;
 };
 
 using TensorPort = NativeAssemblyTensorContractV3;
@@ -147,10 +148,12 @@ lowerAttentionContext(const onnx::ModelProto& key, const onnx::ModelProto& value
     throw std::invalid_argument("Wan key and value must share a supported ONNX opset");
   }
 
-  auto keyLayout = lowerNormalizedProjection(key, context.headWidth, material);
+  auto keyLayout = lowerNormalizedProjection(key, context.headWidth, material,
+                                             context.firstRankHeads);
   auto& keys = keyLayout.model;
   auto valueLayout = lowerHeadProjection(value, context.headWidth,
-                                          ProjectionParallelism::OUTPUT_CHANNELS, material);
+                                          ProjectionParallelism::OUTPUT_CHANNELS, material,
+                                          context.firstRankHeads);
   auto& values = valueLayout.model;
   const auto keyInput = staticFloatShape(keys.graph().input(0));
   const std::vector<std::int64_t> expected{1, context.tokens, context.heads * context.headWidth};
@@ -179,7 +182,7 @@ lowerAttentionContext(const onnx::ModelProto& key, const onnx::ModelProto& value
   const auto valueOffset = static_cast<std::uint64_t>(graph->node_size());
   appendFragment(*graph, std::move(*values.mutable_graph()), "value/", valuePorts);
 
-  const auto ranges = nativeConvInputChannelRanges(context.heads, 2);
+  const auto ranges = wanTwoRankRanges(context.heads, context.firstRankHeads);
   for (std::size_t rank = 0; rank < ranges.size(); ++rank) {
     auto& cuts = layout.ranks[rank];
     cuts.project = rebaseCut(std::move(keyLayout.ranks[rank].project), 0, "key/", keyPorts);
@@ -234,10 +237,11 @@ lowerAttentionQuery(const onnx::ModelProto& query, const onnx::ModelProto& outpu
       tile.heads > std::numeric_limits<std::int64_t>::max() / tile.headWidth) {
     throw std::invalid_argument("invalid Wan attention query opset or head geometry");
   }
-  auto queryLayout = lowerNormalizedProjection(query, tile.headWidth, material);
+  auto queryLayout = lowerNormalizedProjection(query, tile.headWidth, material, tile.firstRankHeads);
   auto& queries = queryLayout.model;
   auto projectionLayout = lowerHeadProjection(output, tile.headWidth,
-                                               ProjectionParallelism::INPUT_CHANNELS, material);
+                                               ProjectionParallelism::INPUT_CHANNELS, material,
+                                               tile.firstRankHeads);
   auto& projection = projectionLayout.model;
   const auto hiddenShape = staticFloatShape(queries.graph().input(0));
   const std::vector<std::int64_t> projectedShape{1, tile.tokens, tile.heads * tile.headWidth};
@@ -285,7 +289,7 @@ lowerAttentionQuery(const onnx::ModelProto& query, const onnx::ModelProto& outpu
     }
   }
 
-  const auto ranges = nativeConvInputChannelRanges(tile.heads, 2);
+  const auto ranges = wanTwoRankRanges(tile.heads, tile.firstRankHeads);
   for (std::size_t rank = 0; rank < ranges.size(); ++rank) {
     auto& cuts = layout.ranks[rank];
     cuts.project = rebaseCut(std::move(queryLayout.ranks[rank].project),
@@ -372,42 +376,48 @@ lowerAttentionQuery(const onnx::ModelProto& query, const onnx::ModelProto& outpu
 AttentionContextLayout
 lowerVideoAttentionContext(const onnx::ModelProto& key, const onnx::ModelProto& value,
                            const VideoRotaryTile& context, std::uint64_t rotaryBytes,
-                           const WanInitializerAccess& material)
+                           const WanInitializerAccess& material,
+                           std::optional<std::uint64_t> firstRankHeads)
 {
   if (context.firstToken != 0 || context.frames <= 0 || context.height <= 0 ||
       context.width <= 0 || context.frames > context.tokens / context.height / context.width) {
     throw std::invalid_argument("invalid Wan attention context grid");
   }
-  return lowerAttentionContext(key, value, {context.heads, context.headWidth, context.tokens},
-                                &context, rotaryBytes, material);
+  return lowerAttentionContext(key, value,
+    {context.heads, context.headWidth, context.tokens, firstRankHeads},
+    &context, rotaryBytes, material);
 }
 
 AttentionQueryLayout
 lowerVideoAttentionQuery(const onnx::ModelProto& query, const onnx::ModelProto& output,
                          const VideoRotaryTile& tile, std::int64_t contextTokens,
                          std::int64_t keyTileTokens, std::uint64_t scoreBytes,
-                         std::uint64_t rotaryBytes, const WanInitializerAccess& material)
+                         std::uint64_t rotaryBytes, const WanInitializerAccess& material,
+                         std::optional<std::uint64_t> firstRankHeads)
 {
-  return lowerAttentionQuery(query, output, {tile.heads, tile.headWidth, tile.tokens},
-                              &tile, contextTokens, keyTileTokens, scoreBytes, rotaryBytes, material);
+  return lowerAttentionQuery(query, output, {tile.heads, tile.headWidth, tile.tokens, firstRankHeads},
+                             &tile, contextTokens, keyTileTokens, scoreBytes, rotaryBytes, material);
 }
 
 AttentionContextLayout
 lowerTextAttentionContext(const onnx::ModelProto& key, const onnx::ModelProto& value,
                           std::int64_t heads, std::int64_t headWidth,
-                          const WanInitializerAccess& material)
+                          const WanInitializerAccess& material,
+                          std::optional<std::uint64_t> firstRankHeads)
 {
-  return lowerAttentionContext(key, value, {heads, headWidth, tokenCount(key)}, nullptr, 0, material);
+  return lowerAttentionContext(key, value, {heads, headWidth, tokenCount(key), firstRankHeads},
+                               nullptr, 0, material);
 }
 
 AttentionQueryLayout
 lowerTextAttentionQuery(const onnx::ModelProto& query, const onnx::ModelProto& output,
                         std::int64_t heads, std::int64_t headWidth, std::int64_t contextTokens,
                         std::int64_t keyTileTokens, std::uint64_t scoreBytes,
-                        const WanInitializerAccess& material)
+                        const WanInitializerAccess& material,
+                        std::optional<std::uint64_t> firstRankHeads)
 {
-  return lowerAttentionQuery(query, output, {heads, headWidth, tokenCount(query)},
-                              nullptr, contextTokens, keyTileTokens, scoreBytes, 0, material);
+  return lowerAttentionQuery(query, output, {heads, headWidth, tokenCount(query), firstRankHeads},
+                             nullptr, contextTokens, keyTileTokens, scoreBytes, 0, material);
 }
 
 } // namespace ndnsf::di::wan

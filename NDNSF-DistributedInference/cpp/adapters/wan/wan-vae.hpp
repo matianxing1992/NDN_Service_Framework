@@ -6,6 +6,7 @@
 
 #include <memory>
 #include <set>
+#include <vector>
 
 namespace ndnsf::di {
 class NativeCanonicalByteRangeSource;
@@ -64,7 +65,10 @@ struct VaeStageLayout
   std::map<std::uint64_t, OnnxReductionCut> reductions;
   std::set<std::string> parameterNames;
   std::optional<std::size_t> decoderMiddleEnd;
+  std::optional<std::size_t> thirdUpsampleBegin;
   std::vector<std::size_t> pipelineStageByNode;
+  std::vector<std::size_t> threeStageByNode;
+  std::vector<std::size_t> latentChunkEnds;
 };
 
 /** Compile one latent phase into the existing two-rank CALL/SUM template.
@@ -188,9 +192,15 @@ lowerWan22VaeClip(const WanCheckpoint& checkpoint, const VaeConvTile& tile,
                   std::int64_t latentFrames, std::int64_t keyTile, std::uint64_t scoreBytes,
                   std::size_t maxGraphNodes);
 
-/** Cut a Wan2.1 clip after the middle decoder group in every latent chunk. */
+/** Cut each latent chunk after the decoder middle group, with an optional Wan2.2 cut before
+ * the third upsample group.
+ */
 OnnxParallelPlan
-makeVaePipelinePlan(const VaeStageLayout& layout, const std::array<NativeStageLayout, 2>& stages);
+makeVaePipelinePlan(const VaeStageLayout& layout, const std::vector<NativeStageLayout>& stages);
+
+/** Keep causal history between latent chunks local to one Provider. */
+OnnxParallelPlan
+makeVaeChunkedPlan(const VaeStageLayout& layout, const NativeStageLayout& stage);
 
 } // namespace ndnsf::di::wan
 

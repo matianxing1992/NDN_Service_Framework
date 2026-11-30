@@ -11,7 +11,8 @@ namespace ndnsf::di::wan {
  * The model retains its source ports. TP uses the independent partial and bias cuts.
  */
 SummedProjection
-lowerFeedForward(const onnx::ModelProto& source, const WanInitializerAccess& material = {});
+lowerFeedForward(const onnx::ModelProto& source, const WanInitializerAccess& material = {},
+                 std::optional<std::uint64_t> firstRankChannels = std::nullopt);
 
 /** Pad a trimmed [1, tokens, textWidth] context before tensor-parallel text embedding.
  * The source may declare the middle axis as valid_tokens for variable prompt lengths.

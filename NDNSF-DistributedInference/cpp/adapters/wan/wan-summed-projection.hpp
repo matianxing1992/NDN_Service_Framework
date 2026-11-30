@@ -3,12 +3,44 @@
 
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/native-onnx-source-transform.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-source-transform.hpp"
 
 #include <onnx/onnx_pb.h>
 
 #include <array>
+#include <limits>
+#include <optional>
+#include <stdexcept>
 
 namespace ndnsf::di::wan {
+
+inline std::uint64_t
+resolveWanTwoWayPrefix(std::uint64_t extent, const std::array<std::uint64_t, 2>& weights)
+{
+  for (const auto weight : weights) {
+    if (weight == 0 || weight > std::numeric_limits<std::uint32_t>::max())
+      throw std::invalid_argument("Wan split weight is outside its bound");
+  }
+  if (extent > std::numeric_limits<std::uint64_t>::max() / weights[0])
+    throw std::overflow_error("Wan split quota overflow");
+  const auto totalWeight = weights[0] + weights[1];
+  const auto quota = extent * weights[0];
+  // Largest remainder, with ties assigned to the first stage or rank.
+  const auto prefix = quota / totalWeight + (quota % totalWeight >= (totalWeight + 1) / 2);
+  if (prefix == 0 || prefix >= extent)
+    throw std::invalid_argument("Wan split produces an empty stage or rank");
+  return prefix;
+}
+
+inline std::vector<std::pair<std::uint64_t, std::uint64_t>>
+wanTwoRankRanges(std::uint64_t extent, std::optional<std::uint64_t> prefix)
+{
+  if (!prefix)
+    return nativeConvInputChannelRanges(extent, 2);
+  if (*prefix == 0 || *prefix >= extent)
+    throw std::invalid_argument("Wan tensor split does not cover two nonempty ranks");
+  return {{0, *prefix}, {*prefix, extent}};
+}
 
 /** Select inline slicing or the checkpoint sidecar while lowering a graph fragment. */
 struct WanInitializerAccess

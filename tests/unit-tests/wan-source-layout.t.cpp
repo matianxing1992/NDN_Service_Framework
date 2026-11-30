@@ -883,6 +883,49 @@ BOOST_AUTO_TEST_CASE(Wan21DitCheckpointBindsAllBlocksAndRunsHybridEntries)
   const auto offline = prepareWanCheckpointComponent(request, directory, directory / "offline",
                                                      control);
   BOOST_REQUIRE(std::filesystem::is_regular_file(offline));
+  auto weighted = request;
+  weighted["pipeline_weights"] = {2, 1};
+  weighted["tensor_rank_weights"] = {1, 2};
+  const auto weightedCatalog = prepareWanCheckpointComponent(
+    weighted, directory, directory / "weighted", control);
+  NativeJson originalFacts;
+  NativeJson weightedFacts;
+  std::ifstream(offline) >> originalFacts;
+  std::ifstream(weightedCatalog) >> weightedFacts;
+  const auto& facts = weightedFacts.at("preparation_facts");
+  BOOST_CHECK(facts.at("pipeline_weights") == NativeJson::array({2, 1}));
+  BOOST_CHECK(facts.at("pipeline_stage_units") == NativeJson::array({2, 1}));
+  BOOST_CHECK(facts.at("tensor_rank_weights") == NativeJson::array({1, 2}));
+  const auto& ranges = facts.at("tensor_rank_ranges");
+  BOOST_REQUIRE_EQUAL(ranges.size(), 1);
+  BOOST_CHECK_EQUAL(ranges[0].at("block"), 2);
+  BOOST_CHECK(ranges[0].at("head_ranges") == NativeJson({{0, 1}, {1, 4}}));
+  const auto ffnChannels = header.at("blocks.2.ffn.0.weight").at("shape").at(0).get<int>();
+  const auto firstRankFfnChannels = (ffnChannels + 1) / 3;
+  BOOST_CHECK(ranges[0].at("ffn_ranges") ==
+              NativeJson({{0, firstRankFfnChannels}, {firstRankFfnChannels, ffnChannels}}));
+  BOOST_CHECK(!originalFacts.at("preparation_facts").contains("pipeline_stage_units"));
+  BOOST_CHECK(facts.at("candidate_digest") !=
+              originalFacts.at("preparation_facts").at("candidate_digest"));
+  weighted["pipeline_weights"] = {1, 100};
+  BOOST_CHECK_EXCEPTION(prepareWanCheckpointComponent(weighted, directory, directory / "empty",
+                                                     control), std::invalid_argument,
+    [](const auto& error) {
+      return std::string_view(error.what()) == "Wan split produces an empty stage or rank";
+    });
+  BOOST_CHECK(!std::filesystem::exists(directory / "empty"));
+  weighted["pipeline_weights"] = {true, 1};
+  BOOST_CHECK_EXCEPTION(prepareWanCheckpointComponent(weighted, directory, directory / "bad-ratio",
+                                                     control), std::invalid_argument,
+    [](const auto& error) {
+      return std::string_view(error.what()) == "Wan split weights must be positive integers";
+    });
+  BOOST_CHECK(!std::filesystem::exists(directory / "bad-ratio"));
+  auto emptyRank = request;
+  emptyRank["tensor_rank_weights"] = {100, 1};
+  BOOST_CHECK_THROW(prepareWanCheckpointComponent(emptyRank, directory, directory / "empty-rank",
+                                                  control), std::invalid_argument);
+  BOOST_CHECK(!std::filesystem::exists(directory / "empty-rank"));
   onnx::ModelProto prepared;
   std::ifstream preparedGraph(offline.parent_path() / "model.onnx", std::ios::binary);
   BOOST_REQUIRE(prepared.ParseFromIstream(&preparedGraph));
@@ -903,6 +946,17 @@ BOOST_AUTO_TEST_CASE(Wan21DitCheckpointBindsAllBlocksAndRunsHybridEntries)
   source.initializerRangeSource = std::move(checkpoint.initializerRangeSource);
   source.materialManifest = deriveNativeCanonicalMaterialManifest(source, control);
   BOOST_REQUIRE(source.materialManifest);
+  auto weightedDenoiser = lowerWan21Denoiser(weights, preciseShape, tp,
+    WanDenoiserTensorSplit{{1, 2}, 1, 0, std::array<std::uint64_t, 2>{2, 1}});
+  const auto weightedPlan = makeVideoDenoiserStagedPlan(weightedDenoiser.layout, 2, {serial, tp});
+  NativeCanonicalSource weightedSource;
+  const auto weightedWire = weightedDenoiser.layout.model.SerializeAsString();
+  weightedSource.modelBytes.assign(weightedWire.begin(), weightedWire.end());
+  weightedSource.initializerRangeSource = std::move(weightedDenoiser.initializerRangeSource);
+  auto weightedControl = control;
+  weightedControl.deadline = std::chrono::steady_clock::now() + assemblyTimeout;
+  weightedSource.materialManifest = deriveNativeCanonicalMaterialManifest(weightedSource,
+                                                                           weightedControl);
 
   const auto reference = videoFixture::referenceWanVideo(1e-6);
   const auto& step = reference.steps.front();
@@ -921,7 +975,7 @@ BOOST_AUTO_TEST_CASE(Wan21DitCheckpointBindsAllBlocksAndRunsHybridEntries)
     return Ort::Value::CreateTensor<Scalar>(memory, data, cells, dims.data(), dims.size());
   };
   for (const auto* candidate : {&std::as_const(checkpoint.layout.tensorParallel), &single, &pp,
-                                &hybrid, &reverse}) {
+                                &hybrid, &reverse, &weightedPlan}) {
     std::map<std::string, Ort::Value> values;
     values.emplace("latent", makeTensor(latent.data(), latent.size(), {1, 2, 3, 4, 4}));
     values.emplace("timestep", makeTensor(&timestep, 1, {1}));
@@ -929,7 +983,8 @@ BOOST_AUTO_TEST_CASE(Wan21DitCheckpointBindsAllBlocksAndRunsHybridEntries)
     values.emplace("video-valid", makeTensor(mask.data(), mask.size(), {1, 1, 1, 12}));
     auto layoutControl = control;
     layoutControl.deadline = std::chrono::steady_clock::now() + assemblyTimeout;
-    runCompiledEntriesFixture(*candidate, source, values, env, options, memory, layoutControl, true);
+    runCompiledEntriesFixture(*candidate, candidate == &weightedPlan ? weightedSource : source,
+                              values, env, options, memory, layoutControl, true);
     const auto& prediction = values.at("prediction");
     BOOST_REQUIRE_EQUAL(prediction.GetTensorTypeAndShapeInfo().GetElementCount(), latent.size());
     const auto* actual = prediction.GetTensorData<float>();
@@ -2804,6 +2859,42 @@ BOOST_AUTO_TEST_CASE(AttentionTilesMatchDenseMaskedReferenceWithLargeScores)
   BOOST_CHECK_EQUAL(maskedValues[2], 0);
   BOOST_CHECK_EQUAL(maskedValues[3], 0);
 
+  const AttentionTileShape fullKeys{1, 1, 2, 6, 2, true};
+  BOOST_CHECK_THROW(makeNormalizedAttentionQueryTiles(fullKeys, 1, 23), std::invalid_argument);
+  BOOST_CHECK_THROW(makeNormalizedAttentionQueryTiles(fullKeys, 3, 72), std::invalid_argument);
+  const auto normalized = makeNormalizedAttentionQueryTiles(fullKeys, 1, 24).SerializeAsString();
+  Ort::Session normalizedSession(env, normalized.data(), normalized.size(), options);
+  const std::array<std::int64_t, 4> sharedMaskShape{1, 1, 1, 6};
+  std::array<bool, 6> sharedMask{};
+  std::copy_n(contextMask.begin(), 6, sharedMask.begin());
+  std::copy(sharedMask.begin(), sharedMask.end(), contextMask.begin() + 6);
+  const std::array<Ort::Value, 4> normalizedInputs{
+    valueTensor(query),
+    Ort::Value::CreateTensor<float>(memory, contextKeys.data(), contextKeys.size(),
+                                    contextShape.data(), contextShape.size()),
+    Ort::Value::CreateTensor<float>(memory, contextValues.data(), contextValues.size(),
+                                    contextShape.data(), contextShape.size()),
+    Ort::Value::CreateTensor<bool>(memory, sharedMask.data(), sharedMask.size(),
+                                   sharedMaskShape.data(), sharedMaskShape.size())
+  };
+  const auto normalizedOutput = normalizedSession.Run(
+    Ort::RunOptions{}, blockPorts.data(), normalizedInputs.data(), normalizedInputs.size(),
+    &attentionPort, 1);
+  const auto broadcast = blockSession.Run(Ort::RunOptions{}, blockPorts.data(), blockInputs.data(),
+                                          blockInputs.size(), &attentionPort, 1);
+  BOOST_REQUIRE_EQUAL(normalizedOutput.front().GetTensorTypeAndShapeInfo().GetElementCount(), 4);
+  for (std::size_t i = 0; i < 4; ++i) {
+    BOOST_CHECK_SMALL(normalizedOutput.front().GetTensorData<float>()[i] -
+                      broadcast.front().GetTensorData<float>()[i], 1e-4F);
+  }
+  sharedMask.fill(false);
+  const auto normalizedMasked = normalizedSession.Run(
+    Ort::RunOptions{}, blockPorts.data(), normalizedInputs.data(), normalizedInputs.size(),
+    &attentionPort, 1);
+  BOOST_CHECK(std::all_of(normalizedMasked.front().GetTensorData<float>(),
+                         normalizedMasked.front().GetTensorData<float>() + 4,
+                         [](float cell) { return cell == 0; }));
+
   // The unscaled dot product overflows FP32, but the scaled score stays finite.
   query[0] = query[1] = 1.6e19F;
   contextKeys[0] = contextKeys[1] = 1.2e19F;
@@ -2924,18 +3015,20 @@ BOOST_AUTO_TEST_CASE(SelfAttentionRotatesQueriesAgainstTheSamePreparedContext)
   const auto matching = std::exp(1.0 / std::sqrt(6.0));
   const auto other = std::exp(std::cos(1.0) / std::sqrt(6.0));
   for (std::int64_t position = 0; position < 2; ++position) {
-    const VideoRotaryTile tile{1, 1, 2, 1, 6, position, 1};
-    const auto graph = makeVideoAttentionQueryBlock(tile, 2, 1, sizeof(float), 48);
-    const auto wire = graph.SerializeAsString();
-    Ort::Session session(env, wire.data(), wire.size(), options);
-    const auto result = session.Run(Ort::RunOptions{}, ports.data(), inputs.data(),
-                                    inputs.size(), &output, 1);
-    BOOST_REQUIRE_EQUAL(result.front().GetTensorTypeAndShapeInfo().GetElementCount(), 6);
     const auto expected = position == 0 ? (2 * matching + 7 * other) / (matching + other)
                                         : (7 * matching + 2 * other) / (matching + other);
-    const auto* actual = result.front().GetTensorData<float>();
-    for (std::size_t channel = 0; channel < query.size(); ++channel) {
-      BOOST_CHECK_SMALL(actual[channel] - expected, 1e-6);
+    for (const std::int64_t queryTile : {0, 1}) {
+      const VideoRotaryTile tile{1, 1, 2, 1, 6, position, 1, queryTile};
+      const auto graph = makeVideoAttentionQueryBlock(tile, 2, 1, 2 * sizeof(float), 48);
+      const auto wire = graph.SerializeAsString();
+      Ort::Session session(env, wire.data(), wire.size(), options);
+      const auto result = session.Run(Ort::RunOptions{}, ports.data(), inputs.data(),
+                                      inputs.size(), &output, 1);
+      BOOST_REQUIRE_EQUAL(result.front().GetTensorTypeAndShapeInfo().GetElementCount(), 6);
+      const auto* actual = result.front().GetTensorData<float>();
+      for (std::size_t channel = 0; channel < query.size(); ++channel) {
+        BOOST_CHECK_SMALL(actual[channel] - expected, 1e-6);
+      }
     }
   }
   const VideoRotaryTile outside{1, 1, 2, 1, 6, 2, 1};
@@ -5862,10 +5955,10 @@ BOOST_AUTO_TEST_CASE(Wan21CheckpointDecoderRunsFirstAndLaterFrames)
     {file.filename().string(),
      writeFixtureSafeTensors(file, nativeCanonicalJson(header), payload, checkpointControl)}});
   BOOST_REQUIRE_EQUAL(checkpoint.parameters().size(), weights.size());
-  const std::array<NativeStageLayout, 2> stages{{
+  const std::vector<NativeStageLayout> stages{
     {"vae-first", nativePlanningDigest("fixture/vae-first"), {"vae/first"}},
     {"vae-later", nativePlanningDigest("fixture/vae-later"), {"vae/later"}},
-  }};
+  };
   const auto offline = prepareWanCheckpointComponent(
     offlineCheckpointRequest("vae", file, {stages[0], stages[1]},
       {{"height", 1}, {"width", 1}, {"latent_frames", 3}, {"key_tile", 1}, {"score_bytes", 4},
@@ -6092,6 +6185,28 @@ BOOST_AUTO_TEST_CASE(Wan21CheckpointDecoderRunsFirstAndLaterFrames)
                 (std::vector<std::int64_t>{1, 3, RGB_FRAMES, 8, 8}));
   for (std::size_t pixel = 0; pixel < expected.size(); ++pixel)
     BOOST_CHECK_SMALL(double(externalRgb.GetTensorData<float>()[pixel]) - expected[pixel], 1e-6);
+
+  const auto chunked = makeVaeChunkedPlan(external.layout, stages[0]);
+  BOOST_REQUIRE_EQUAL(chunked.plan.steps.size(), 4);
+  BOOST_CHECK(chunked.plan.dependencies.empty());
+  for (std::size_t i = 1; i < 3; ++i) {
+    const auto& step = chunked.plan.steps[i];
+    const auto& previous = chunked.plan.steps[i - 1];
+    BOOST_CHECK(std::any_of(step.inputSlots.begin(), step.inputSlots.end(),
+      [&] (const auto& slot) {
+        return slot.source == "LOCAL_STEP" && slot.producerStepId == previous.stepId;
+      }));
+  }
+  std::map<std::string, Ort::Value> chunkedValues;
+  chunkedValues.emplace("latent-clip", Ort::Value::CreateTensor<float>(
+    memory, latents.data(), latents.size(), latentShape.data(), latentShape.size()));
+  externalControl.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  runCompiledEntriesFixture(chunked, source, chunkedValues, env, options, memory, externalControl);
+  const auto& chunkedRgb = chunkedValues.at("rgb");
+  BOOST_REQUIRE(chunkedRgb.GetTensorTypeAndShapeInfo().GetShape() ==
+                externalRgb.GetTensorTypeAndShapeInfo().GetShape());
+  for (std::size_t pixel = 0; pixel < expected.size(); ++pixel)
+    BOOST_CHECK_SMALL(double(chunkedRgb.GetTensorData<float>()[pixel]) - expected[pixel], 1e-6);
 
   if (const auto* root = std::getenv("NDNSF_DI_WAN_CHECKPOINT_METADATA_ROOT")) {
     const std::filesystem::path directory(root);
@@ -6666,8 +6781,8 @@ BOOST_AUTO_TEST_CASE(Wan22CheckpointDecoderBindsGroupedUpsamplesAndPackedHead)
   const WanCheckpoint checkpoint({{"decoder", writeFixtureSafeTensors(
     path, nativeCanonicalJson(header), payload, control)}});
   const auto clip = lowerWan22VaeClip(checkpoint, {1, 1, 1}, {0, 0}, {1, 1}, 3, 1, 4, 32768);
-  const std::array<NativeStageLayout, 2> stages{{
-    {"front", {}, {"rank0"}}, {"back", {}, {"rank1"}}}};
+  const std::vector<NativeStageLayout> stages{
+    {"front", {}, {"rank0"}}, {"back", {}, {"rank1"}}};
   const auto pipeline = makeVaePipelinePlan(clip.layout, stages);
   NativeCanonicalSource source;
   const auto wire = clip.layout.model.SerializeAsString();
@@ -6676,13 +6791,32 @@ BOOST_AUTO_TEST_CASE(Wan22CheckpointDecoderBindsGroupedUpsamplesAndPackedHead)
   source.materialManifest = deriveNativeCanonicalMaterialManifest(source, control);
   std::vector<float> latent(6, 0);
   const std::array<std::int64_t, 5> shape{1, 2, 3, 1, 1};
+  const std::vector<NativeStageLayout> threeStages{
+    stages[0], {"middle", {}, {"rank2"}}, stages[1]};
+  const auto threeStagePlan = makeVaePipelinePlan(clip.layout, threeStages);
+  BOOST_REQUIRE_EQUAL(threeStagePlan.plan.steps.size(), 3);
+  BOOST_CHECK_EQUAL(threeStagePlan.plan.steps.back().unitId, "rank1");
+  auto missingBoundary = clip.layout;
+  missingBoundary.threeStageByNode.clear();
+  BOOST_CHECK_THROW(makeVaePipelinePlan(missingBoundary, threeStages), std::invalid_argument);
   std::map<std::string, Ort::Value> values;
   values.emplace("latent-clip", Ort::Value::CreateTensor<float>(memory,
     latent.data(), latent.size(), shape.data(), shape.size()));
   runCompiledEntriesFixture(pipeline, source, values, env, options, memory, control);
+  std::map<std::string, Ort::Value> threeStageValues;
+  threeStageValues.emplace("latent-clip", Ort::Value::CreateTensor<float>(memory,
+    latent.data(), latent.size(), shape.data(), shape.size()));
+  runCompiledEntriesFixture(threeStagePlan, source, threeStageValues, env, options, memory, control);
+  const auto& threeStageRgb = threeStageValues.at("rgb");
   const auto& rgb = values.at("rgb");
   BOOST_REQUIRE(rgb.GetTensorTypeAndShapeInfo().GetShape() ==
     (std::vector<std::int64_t>{1, 3, 9, 16, 16}));
+  BOOST_REQUIRE(threeStageRgb.GetTensorTypeAndShapeInfo().GetShape() ==
+                rgb.GetTensorTypeAndShapeInfo().GetShape());
+  const auto rgbCount = rgb.GetTensorTypeAndShapeInfo().GetElementCount();
+  BOOST_CHECK_EQUAL_COLLECTIONS(threeStageRgb.GetTensorData<float>(),
+    threeStageRgb.GetTensorData<float>() + rgbCount,
+    rgb.GetTensorData<float>(), rgb.GetTensorData<float>() + rgbCount);
   for (int c = 0; c < 3; ++c) {
     for (int t = 0; t < 9; ++t) {
       for (int y = 0; y < 16; ++y) {
@@ -6695,16 +6829,21 @@ BOOST_AUTO_TEST_CASE(Wan22CheckpointDecoderBindsGroupedUpsamplesAndPackedHead)
 
   const std::vector<std::vector<NativeStageLayout>> layouts{
     {{"vae22", {}, {"rank0", "rank1"}}}, {stages[0], stages[1]},
-    {{"baseline", {}, {"provider"}}}};
+    {{"baseline", {}, {"provider"}}}, {threeStages[0], threeStages[1], threeStages[2]},
+    {{"chunked", {}, {"provider"}}}};
   for (std::size_t i = 0; i < layouts.size(); ++i) {
     auto prepareControl = control;
     prepareControl.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(90);
     const auto output = path.parent_path() / ("prepared-" + std::to_string(i));
-    const auto catalog = prepareWanCheckpointComponent(
-      offlineCheckpointRequest("vae", path, layouts[i],
+    auto request = offlineCheckpointRequest("vae", path, layouts[i],
         {{"height", 1}, {"width", 1}, {"latent_frames", 3}, {"key_tile", 1},
          {"score_bytes", 4}, {"latent_mean", {0, 0}}, {"latent_inverse_std", {1, 1}}},
-        prepareControl), path.parent_path(), output, prepareControl);
+        prepareControl);
+    const auto isChunked = layouts[i].front().stageId == "chunked";
+    if (isChunked)
+      request["vae_chunked"] = true;
+    const auto catalog = prepareWanCheckpointComponent(request, path.parent_path(), output,
+                                                       prepareControl);
     BOOST_CHECK(std::filesystem::is_regular_file(catalog));
     onnx::ModelProto graph;
     std::ifstream graphFile(output / "model.onnx", std::ios::binary);
@@ -6737,6 +6876,11 @@ BOOST_AUTO_TEST_CASE(Wan22CheckpointDecoderBindsGroupedUpsamplesAndPackedHead)
     const auto& candidate = admitted.planningCache->candidates.front().candidate;
     BOOST_CHECK(facts.at("candidate_digest") == candidate.candidateDigest);
     BOOST_REQUIRE_EQUAL(candidate.executionPlan.stageLayout.size(), layouts[i].size());
+    if (isChunked) {
+      BOOST_CHECK(facts.at("vae_chunked") == true);
+      BOOST_CHECK_EQUAL(candidate.executionPlan.steps.size(), 4);
+      BOOST_CHECK(candidate.executionPlan.dependencies.empty());
+    }
     for (std::size_t stage = 0; stage < layouts[i].size(); ++stage) {
       BOOST_CHECK(candidate.executionPlan.stageLayout[stage].unitRoleIds ==
                   layouts[i][stage].unitRoleIds);

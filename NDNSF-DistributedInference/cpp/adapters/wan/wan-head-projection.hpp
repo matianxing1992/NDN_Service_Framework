@@ -24,7 +24,8 @@ struct HeadProjectionLayout
 HeadProjectionLayout
 lowerHeadProjection(const onnx::ModelProto& source, std::uint64_t headWidth,
                      ProjectionParallelism parallelism,
-                     const WanInitializerAccess& material = {});
+                     const WanInitializerAccess& material = {},
+                     std::optional<std::uint64_t> firstRankHeads = std::nullopt);
 
 } // namespace ndnsf::di::wan
 
