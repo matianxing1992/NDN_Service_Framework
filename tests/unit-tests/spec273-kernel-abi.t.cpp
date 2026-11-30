@@ -1,0 +1,143 @@
+// Spec273 T40a: portable quantized-kernel ABI table and coverage audit.
+//
+// The ABI is a portable contract: one record per kernel family, custom ONNX
+// domain op types, no fallback policy other than "none", and a coverage check
+// that lists observed op types without a declared kernel instead of assuming
+// they are covered.
+
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-kernels.hpp"
+
+#include <boost/test/unit_test.hpp>
+
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+using namespace ndnsf::di::deepseek;
+
+namespace {
+
+DeepSeekV41KernelAbi
+makeAbi(DeepSeekV41KernelKind kind, const std::string& idSuffix = "")
+{
+  DeepSeekV41KernelAbi value;
+  value.kind = kind;
+  value.kernelId = std::string("deepseek.") + toString(kind) + ".v1" + idSuffix;
+  value.opType = std::string("ndnsf.deepseek::") + toString(kind);
+  value.version = 1;
+  value.weightQuant = "fp8-e4m3x32-ue8m0";
+  value.actQuant = "bf16";
+  value.blockScale = "ue8m0";
+  value.layout = "row-major/tile-128";
+  value.sourceRevision = "1bae0e10";
+  return value;
+}
+
+std::vector<DeepSeekV41KernelAbi>
+table()
+{
+  return {makeAbi(DeepSeekV41KernelKind::FP8_GEMM), makeAbi(DeepSeekV41KernelKind::FP4_GEMM),
+          makeAbi(DeepSeekV41KernelKind::MOE_EXPERTS), makeAbi(DeepSeekV41KernelKind::MOE_ROUTING),
+          makeAbi(DeepSeekV41KernelKind::SINKHORN), makeAbi(DeepSeekV41KernelKind::SWA_SINK),
+          makeAbi(DeepSeekV41KernelKind::ENGRAM_GATHER), makeAbi(DeepSeekV41KernelKind::ACT_QUANT)};
+}
+
+void
+expectTableFailure(const std::vector<DeepSeekV41KernelAbi>& value, const std::string& message)
+{
+  try {
+    nativeValidateKernelAbiTable(value);
+    BOOST_FAIL("expected ABI table rejection");
+  }
+  catch (const std::exception& error) {
+    BOOST_CHECK_MESSAGE(std::string(error.what()).find(message) != std::string::npos,
+                        "expected '" << message << "' in: " << error.what());
+  }
+}
+
+} // namespace
+
+BOOST_AUTO_TEST_SUITE(Spec273KernelAbi)
+
+BOOST_AUTO_TEST_CASE(CompleteTableRoundTrips)
+{
+  const auto abis = table();
+  nativeValidateKernelAbiTable(abis);
+  for (const auto& entry : abis) {
+    const auto wire = nativeKernelAbiJson(entry);
+    const auto decoded = nativeKernelAbiFromJson(wire);
+    BOOST_CHECK_EQUAL(decoded.kernelId, entry.kernelId);
+    BOOST_CHECK_EQUAL(decoded.opType, entry.opType);
+    BOOST_CHECK_EQUAL(decoded.version, entry.version);
+    BOOST_CHECK_EQUAL(nativeKernelAbiJson(decoded), wire);
+  }
+}
+
+BOOST_AUTO_TEST_CASE(TableShapeIsStrict)
+{
+  auto duplicateKind = table();
+  duplicateKind.push_back(makeAbi(DeepSeekV41KernelKind::FP8_GEMM, ".extra"));
+  expectTableFailure(duplicateKind, "declared twice");
+
+  auto duplicateId = table();
+  duplicateId.at(1).kernelId = duplicateId.at(0).kernelId;
+  expectTableFailure(duplicateId, "kernel id is declared twice");
+
+  auto duplicateOp = table();
+  duplicateOp.at(2).opType = duplicateOp.at(1).opType;
+  expectTableFailure(duplicateOp, "op type is declared twice");
+
+  auto missing = table();
+  missing.pop_back();
+  expectTableFailure(missing, "has no declared ABI");
+
+  auto fallback = table();
+  fallback.at(0).fallbackPolicy = "cpu";
+  expectTableFailure(fallback, "fallback policy");
+
+  auto emptyLayout = table();
+  emptyLayout.at(0).layout.clear();
+  expectTableFailure(emptyLayout, "layout is empty");
+}
+
+BOOST_AUTO_TEST_CASE(AbiJsonIsStrict)
+{
+  const auto wire = nativeKernelAbiJson(makeAbi(DeepSeekV41KernelKind::FP8_GEMM));
+  BOOST_CHECK_EXCEPTION(
+    nativeKernelAbiFromJson(wire.substr(0, wire.size() - 1) + ",\"unknown\":1}"),
+    std::invalid_argument, [](const std::exception&) { return true; });
+  auto tampered = wire;
+  const auto schema = tampered.find("ndnsf-di-quant-kernel-abi-v1");
+  BOOST_REQUIRE(schema != std::string::npos);
+  tampered.replace(schema, std::string("ndnsf-di-quant-kernel-abi-v1").size(), "other-schema");
+  BOOST_CHECK_THROW(nativeKernelAbiFromJson(tampered), std::invalid_argument);
+
+  auto badDomain = wire;
+  const auto domain = badDomain.find("ndnsf.deepseek");
+  BOOST_REQUIRE(domain != std::string::npos);
+  badDomain.replace(domain, std::string("ndnsf.deepseek").size(), "ndnsf.other");
+  BOOST_CHECK_THROW(nativeKernelAbiFromJson(badDomain), std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(CoverageListsEveryObservedOpWithoutAKernel)
+{
+  const auto abis = table();
+  const std::map<std::string, DeepSeekV41KernelKind> mapping = {
+    {"ndnsf.deepseek::fp8_gemm", DeepSeekV41KernelKind::FP8_GEMM},
+    {"ndnsf.deepseek::moe_routing", DeepSeekV41KernelKind::MOE_ROUTING},
+  };
+  const auto covered =
+    nativeKernelCoverage(abis, mapping,
+                         {"ndnsf.deepseek::fp8_gemm", "ndnsf.deepseek::moe_routing"});
+  BOOST_CHECK(covered.uncoveredOpTypes.empty());
+  BOOST_CHECK_EQUAL(covered.coveredKinds.size(), 2u);
+
+  // An observed op without a mapping is reported uncovered, never assumed.
+  const auto missing = nativeKernelCoverage(
+    abis, mapping, {"ndnsf.deepseek::fp8_gemm", "ndnsf.deepseek::unknown_kernel"});
+  BOOST_REQUIRE_EQUAL(missing.uncoveredOpTypes.size(), 1u);
+  BOOST_CHECK_EQUAL(missing.uncoveredOpTypes.front(), "ndnsf.deepseek::unknown_kernel");
+}
+
+BOOST_AUTO_TEST_SUITE_END()
