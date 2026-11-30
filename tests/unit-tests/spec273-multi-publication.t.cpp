@@ -1050,4 +1050,63 @@ BOOST_AUTO_TEST_CASE(RequestedObjectsMustBelongToTheAssignedRoles)
                     std::invalid_argument);
 }
 
+
+BOOST_AUTO_TEST_CASE(LeaseBindsOnlyObjectsOfTheAssignedRoles)
+{
+  auto manifest = makeManifest();
+  manifest.parts[0].rootWireDigest = digest('a');
+  manifest.parts[1].rootWireDigest = digest('b');
+  const auto index = makeKeyIndexV2();
+  const ndn::Name producer("/ndnsf/spec273");
+  NativeStoredModelReference publication{producer, ndn::Name("/ndnsf/spec273/repo"),
+    ndn::Name("/ndnsf/spec273/model/meta"), digest('a')};
+  const std::vector<std::uint8_t> masterKey(32, 0x42);
+  const auto sealed = [&] (const std::string& name) {
+    NativeStoredModelObject object;
+    const std::vector<std::uint8_t> plaintext{'m', 'o', 'd', 'e', 'l'};
+    const auto ciphertext = nativeSealStoredModelObject(
+      masterKey, producer, ndn::Name(name), plaintext, object);
+    return std::make_pair(object, ciphertext);
+  };
+
+  NativeStoredModelObjectKeyLease lease(publication, ndn::Name("/ndnsf/spec273/repo-provider"));
+  lease.bindAssignment(index, manifest, {"/deepseek/spec273/pipeline/stage/0"});
+  const std::string part1Object = "/ndnsf/spec273/model/part-1/object-a";
+  const std::string part2Object = "/ndnsf/spec273/model/part-2/object-b";
+  {
+    const auto [object, ciphertext] = sealed(part1Object);
+    (void)ciphertext;
+    lease.add(NativeStoredModelIndexedObject{object, 4096},
+              nativeStoredModelObjectKey(masterKey, producer, ndn::Name(part1Object)));
+  }
+  const auto [foreignObject, foreignCiphertext] = sealed(part2Object);
+  (void)foreignCiphertext;
+  BOOST_CHECK_EXCEPTION(
+    lease.add(NativeStoredModelIndexedObject{foreignObject, 4096},
+              nativeStoredModelObjectKey(masterKey, producer, ndn::Name(part2Object))),
+    std::invalid_argument,
+    [](const std::exception& error) {
+      return std::string(error.what()).find("FOREIGN_OBJECT") != std::string::npos;
+    });
+  lease.finalize();
+  BOOST_CHECK(lease.contains(ndn::Name(part1Object)));
+
+  // Binding twice or after finalize is rejected.
+  NativeStoredModelObjectKeyLease twice(publication, ndn::Name("/ndnsf/spec273/repo-provider"));
+  twice.bindAssignment(index, manifest, {"/deepseek/spec273/pipeline/stage/0"});
+  BOOST_CHECK_THROW(twice.bindAssignment(index, manifest,
+                                         {"/deepseek/spec273/pipeline/stage/0"}),
+                    std::logic_error);
+  {
+    const auto [object, ciphertext] = sealed(part1Object);
+    (void)ciphertext;
+    twice.add(NativeStoredModelIndexedObject{object, 4096},
+              nativeStoredModelObjectKey(masterKey, producer, ndn::Name(part1Object)));
+  }
+  twice.finalize();
+  BOOST_CHECK_THROW(twice.bindAssignment(index, manifest,
+                                         {"/deepseek/spec273/pipeline/stage/0"}),
+                    std::logic_error);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

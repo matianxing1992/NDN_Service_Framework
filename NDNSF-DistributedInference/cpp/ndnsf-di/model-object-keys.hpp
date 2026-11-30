@@ -15,6 +15,8 @@ namespace ndn_service_framework { class ServiceUser; }
 namespace ndnsf::di {
 
 struct NativePreparedCanonicalPublication;
+struct NativeModelObjectKeyIndexV2;
+struct NativeModelObjectPartBinding;
 
 struct NativeModelObjectKeyIndexV1
 {
@@ -39,6 +41,12 @@ public:
   NativeStoredModelObjectKeyLease(const NativeStoredModelObjectKeyLease&) = delete;
   NativeStoredModelObjectKeyLease& operator=(const NativeStoredModelObjectKeyLease&) = delete;
 
+  /** Bind the lease to a sealed assignment: only objects of the assigned roles'
+   *  weight parts may be added afterwards. Without a binding the historical
+   *  behavior is preserved for the existing single-publication callers. */
+  void bindAssignment(const NativeModelObjectKeyIndexV2& index,
+                      const NativeStoredModelManifest& manifest,
+                      const std::vector<std::string>& roles);
   void add(NativeStoredModelIndexedObject object, std::vector<std::uint8_t> key);
   void finalize();
   const NativeStoredModelReference& publication() const noexcept { return m_publication; }
@@ -72,6 +80,9 @@ private:
   std::map<std::string, Entry> m_entries;
   std::string m_cacheIdentity;
   bool m_finalized = false;
+  /** Objects admitted by the bound assignment; empty means unbound. */
+  std::set<std::string> m_assignedObjects;
+  bool m_hasAssignment = false;
 };
 
 /** Multi-publication part that owns one stored-model object (C11). */

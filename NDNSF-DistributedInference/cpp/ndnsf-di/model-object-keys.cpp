@@ -183,6 +183,20 @@ NativeStoredModelObjectKeyLease::~NativeStoredModelObjectKeyLease() noexcept
 }
 
 void
+NativeStoredModelObjectKeyLease::bindAssignment(const NativeModelObjectKeyIndexV2& index,
+                                                const NativeStoredModelManifest& manifest,
+                                                const std::vector<std::string>& roles)
+{
+  if (m_finalized)
+    throw std::logic_error("MODEL_OBJECT_LEASE_FINALIZED");
+  if (m_hasAssignment)
+    throw std::logic_error("MODEL_OBJECT_LEASE_ASSIGNMENT_BOUND");
+  const auto selection = nativeSelectModelObjectPartsForRoles(index, manifest, roles);
+  m_assignedObjects = selection.objectNames;
+  m_hasAssignment = true;
+}
+
+void
 NativeStoredModelObjectKeyLease::add(NativeStoredModelIndexedObject indexed,
                                      std::vector<std::uint8_t> key)
 {
@@ -195,6 +209,11 @@ NativeStoredModelObjectKeyLease::add(NativeStoredModelIndexedObject indexed,
         OPENSSL_cleanse(key.data(), key.size());
     }
   } keyWiper{key};
+  if (m_hasAssignment) {
+    const auto name = indexed.object.name.toUri();
+    if (m_assignedObjects.count(name) == 0)
+      throw std::invalid_argument("MODEL_OBJECT_LEASE_FOREIGN_OBJECT: " + name);
+  }
   require(!m_finalized && m_entries.size() < 4096 && key.size() == STORED_OBJECT_KEY_BYTES &&
     m_publication.producer.isPrefixOf(indexed.object.name) && indexed.segmentBytes > 0 &&
     indexed.object.plaintextBytes > 0 && indexed.object.plaintextBytes <= (1ULL << 30) &&
