@@ -1,6 +1,8 @@
 #pragma once
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-kernels.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalPreparationCatalog.hpp"
 #include <cstddef>
+#include <optional>
 #include <map>
 #include <utility>
 
@@ -131,6 +133,8 @@ struct NativeRequestCatalog
   std::shared_ptr<const NativePreparedPlanningCache> planningCache;
   /** Immutable automatic facts; absent for legacy prepared metadata. */
   std::shared_ptr<const AutomaticOnnxContract> automaticContract;
+  /** Portable quantized-kernel ABI table (C15); required for quantized DeepSeek catalogs. */
+  std::optional<std::vector<deepseek::DeepSeekV41KernelAbi>> kernelAbi;
 
   static NativeRequestCatalog load(const std::string& configurationJson,
     NativeCanonicalSource source, const NativeAssemblyControl& control);

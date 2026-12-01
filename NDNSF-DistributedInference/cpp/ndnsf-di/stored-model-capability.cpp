@@ -214,8 +214,16 @@ NativeStoredModelHandle::operator=(NativeStoredModelHandle&& other) noexcept
     rootName = std::move(other.rootName);
     rootWireDigest = std::move(other.rootWireDigest);
     masterKey = std::move(other.masterKey);
+    // The parts table is part of the private capability: dropping it here made
+    // an assigned handle silently lose every part reference and key.
+    parts = std::move(other.parts);
   }
   return *this;
+}
+
+NativeStoredModelPartReference::~NativeStoredModelPartReference()
+{
+  OPENSSL_cleanse(masterKey.data(), masterKey.size());
 }
 
 void
@@ -227,10 +235,137 @@ NativeStoredModelReference::validate() const
 }
 
 void
+NativeStoredModelPartReference::validate() const
+{
+  require(!partId.empty() && partId.size() <= 16 &&
+          partId.find_first_not_of("0123456789") == std::string::npos);
+  publication.validate();
+  require(masterKey.size() == 32);
+}
+
+void
 NativeStoredModelHandle::validate() const
 {
   NativeStoredModelReference::validate();
   require(masterKey.size() == 32);
+  std::set<std::string> ids;
+  for (const auto& part : parts) {
+    part.validate();
+    require(part.publication.producer == producer);
+    require(ids.insert(part.partId).second);
+  }
+  require(parts.size() <= 4096);
+}
+
+std::vector<NativeStoredModelPartReference>
+NativeStoredModelHandle::partReferences() const
+{
+  if (!parts.empty())
+    return parts;
+  // v1 downgrade: the single publication is the only implicit part.
+  NativeStoredModelPartReference part;
+  part.partId = "1";
+  static_cast<NativeStoredModelReference&>(part.publication) =
+    static_cast<const NativeStoredModelReference&>(*this);
+  part.masterKey = masterKey;
+  return {std::move(part)};
+}
+
+namespace {
+
+std::string
+encodeHex(const std::vector<std::uint8_t>& bytes)
+{
+  static const char* digits = "0123456789abcdef";
+  std::string out;
+  out.reserve(bytes.size() * 2);
+  for (const auto byte : bytes) {
+    out.push_back(digits[byte >> 4]);
+    out.push_back(digits[byte & 0x0F]);
+  }
+  return out;
+}
+
+NativeJson
+handleMetadataJson(const NativeStoredModelHandle& handle)
+{
+  NativeJson metadata{
+    {"producer", handle.producer.toUri(ndn::name::UriFormat::CANONICAL)},
+    {"repository", handle.repository.toUri(ndn::name::UriFormat::CANONICAL)},
+    {"rootName", handle.rootName.toUri(ndn::name::UriFormat::CANONICAL)},
+    {"rootWireDigest", handle.rootWireDigest}};
+  if (!handle.parts.empty()) {
+    NativeJson parts = NativeJson::array();
+    for (const auto& part : handle.parts) {
+      parts.push_back(NativeJson{
+        {"partId", part.partId},
+        {"producer", part.publication.producer.toUri(ndn::name::UriFormat::CANONICAL)},
+        {"repository", part.publication.repository.toUri(ndn::name::UriFormat::CANONICAL)},
+        {"rootName", part.publication.rootName.toUri(ndn::name::UriFormat::CANONICAL)},
+        {"rootWireDigest", part.publication.rootWireDigest},
+        {"masterKey", encodeHex(part.masterKey)}});
+    }
+    metadata["parts"] = std::move(parts);
+  }
+  return metadata;
+}
+
+void
+decodeHandleMetadata(const NativeJson& metadata, NativeStoredModelHandle& handle)
+{
+  require(metadata.is_object() && (metadata.size() == 4 || metadata.size() == 5));
+  handle.producer = ndn::Name(metadata.at("producer").get<std::string>());
+  handle.repository = ndn::Name(metadata.at("repository").get<std::string>());
+  handle.rootName = ndn::Name(metadata.at("rootName").get<std::string>());
+  handle.rootWireDigest = metadata.at("rootWireDigest").get<std::string>();
+  if (metadata.size() == 5) {
+    const auto& parts = metadata.at("parts");
+    require(parts.is_array() && !parts.empty() && parts.size() <= 4096);
+    for (const auto& item : parts) {
+      require(item.is_object() && item.size() == 6);
+      NativeStoredModelPartReference part;
+      part.partId = item.at("partId").get<std::string>();
+      part.publication.producer = ndn::Name(item.at("producer").get<std::string>());
+      part.publication.repository = ndn::Name(item.at("repository").get<std::string>());
+      part.publication.rootName = ndn::Name(item.at("rootName").get<std::string>());
+      part.publication.rootWireDigest = item.at("rootWireDigest").get<std::string>();
+      const auto key = item.at("masterKey").get<std::string>();
+      require(key.size() == 64);
+      part.masterKey.resize(32);
+      for (std::size_t index = 0; index < 32; ++index) {
+        const auto nibble = [](char c) -> unsigned {
+          if (c >= '0' && c <= '9') return static_cast<unsigned>(c - '0');
+          require(c >= 'a' && c <= 'f');
+          return static_cast<unsigned>(c - 'a' + 10);
+        };
+        part.masterKey.at(index) = static_cast<std::uint8_t>(
+          (nibble(key[index * 2]) << 4) | nibble(key[index * 2 + 1]));
+      }
+      handle.parts.push_back(std::move(part));
+    }
+  }
+}
+
+} // namespace
+
+NativeStoredModelHandle
+NativeStoredModelHandle::objectHandle(const ndn::Name& objectName) const
+{
+  validate();
+  if (parts.empty())
+    return *this;
+  for (const auto& part : parts) {
+    const auto prefix = part.publication.rootName.getPrefix(-1);
+    if (prefix.isPrefixOf(objectName)) {
+      NativeStoredModelHandle handle;
+      static_cast<NativeStoredModelReference&>(handle) = part.publication;
+      handle.masterKey = part.masterKey;
+      handle.validate();
+      return handle;
+    }
+  }
+  require(false);
+  return *this;
 }
 
 void
@@ -240,12 +375,9 @@ nativeExportStoredModelHandle(const NativeStoredModelHandle& handle,
   FileDescriptor lock{-1};
   lockHandleOutput(destination, lock);
   handle.validate();
+  require(handle.parts.empty());
   // Only nonsecret metadata passes through JSON. Key bytes are written directly.
-  const auto metadata = nativeCanonicalJson(NativeJson{
-    {"producer", handle.producer.toUri(ndn::name::UriFormat::CANONICAL)},
-    {"repository", handle.repository.toUri(ndn::name::UriFormat::CANONICAL)},
-    {"rootName", handle.rootName.toUri(ndn::name::UriFormat::CANONICAL)},
-    {"rootWireDigest", handle.rootWireDigest}});
+  const auto metadata = nativeCanonicalJson(handleMetadataJson(handle));
   const auto prefix = std::string(HANDLE_MAGIC) + metadata + '\n';
   require(prefix.size() + handle.masterKey.size() <= 32768);
   detail::writePrivateCheckpointFile(destination, {}, [&] (int fd) {
@@ -287,15 +419,12 @@ decodeBytes(const std::string& text)
   return out;
 }
 
-/** The v1 body: canonical metadata, a newline, then the raw 32-byte key. */
+/** Canonical metadata, a newline, then the raw 32-byte meta key. A multi-part
+ *  handle additionally carries each part reference and its hex-encoded key. */
 std::vector<std::uint8_t>
 sealableHandleBody(const NativeStoredModelHandle& handle)
 {
-  const auto metadata = nativeCanonicalJson(NativeJson{
-    {"producer", handle.producer.toUri(ndn::name::UriFormat::CANONICAL)},
-    {"repository", handle.repository.toUri(ndn::name::UriFormat::CANONICAL)},
-    {"rootName", handle.rootName.toUri(ndn::name::UriFormat::CANONICAL)},
-    {"rootWireDigest", handle.rootWireDigest}});
+  const auto metadata = nativeCanonicalJson(handleMetadataJson(handle));
   std::vector<std::uint8_t> body(metadata.begin(), metadata.end());
   body.push_back('\n');
   body.insert(body.end(), handle.masterKey.begin(), handle.masterKey.end());
@@ -310,11 +439,7 @@ decodeHandleBody(const std::vector<std::uint8_t>& body)
   NativeStoredModelHandle handle;
   try {
     const auto metadata = nativeParseJson(std::string(body.begin(), newline));
-    require(metadata.is_object() && metadata.size() == 4);
-    handle.producer = ndn::Name(metadata.at("producer").get<std::string>());
-    handle.repository = ndn::Name(metadata.at("repository").get<std::string>());
-    handle.rootName = ndn::Name(metadata.at("rootName").get<std::string>());
-    handle.rootWireDigest = metadata.at("rootWireDigest").get<std::string>();
+    decodeHandleMetadata(metadata, handle);
     handle.masterKey.assign(newline + 1, body.end());
     handle.validate();
   }
@@ -503,11 +628,7 @@ nativeLoadStoredModelHandle(const std::filesystem::path& source)
   NativeStoredModelHandle handle;
   try {
     const auto metadata = nativeParseJson(std::string(bytes.begin() + magic.size(), end));
-    require(metadata.is_object() && metadata.size() == 4);
-    handle.producer = ndn::Name(metadata.at("producer").get<std::string>());
-    handle.repository = ndn::Name(metadata.at("repository").get<std::string>());
-    handle.rootName = ndn::Name(metadata.at("rootName").get<std::string>());
-    handle.rootWireDigest = metadata.at("rootWireDigest").get<std::string>();
+    decodeHandleMetadata(metadata, handle);
     handle.masterKey.assign(end + 1, bytes.end());
     handle.validate();
   }

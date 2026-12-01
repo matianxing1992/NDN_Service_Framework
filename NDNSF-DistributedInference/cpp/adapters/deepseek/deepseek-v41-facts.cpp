@@ -1,5 +1,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-facts.hpp"
 
+#include <set>
+
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 
@@ -40,6 +42,24 @@ requireExactKeys(const NativeJson& object, const std::string& where,
       fail("unknown field '" + item.key() + "' in '" + where + "'");
   }
   for (const auto* key : keys) {
+    if (!object.count(key))
+      fail("missing field '" + std::string(key) + "' in '" + where + "'");
+  }
+}
+
+void
+requireKeysExcept(const NativeJson& object, const std::string& where,
+                  std::initializer_list<const char*> required,
+                  std::initializer_list<const char*> optional)
+{
+  std::set<std::string> allowed;
+  for (const auto* key : required) allowed.insert(key);
+  for (const auto* key : optional) allowed.insert(key);
+  for (const auto& item : object.items()) {
+    if (!allowed.count(item.key()))
+      fail("unknown field '" + item.key() + "' in '" + where + "'");
+  }
+  for (const auto* key : required) {
     if (!object.count(key))
       fail("missing field '" + std::string(key) + "' in '" + where + "'");
   }
@@ -293,8 +313,10 @@ previousFullOwner(const std::vector<DeepSeekV41LayerFacts>& layers, std::uint64_
 const std::set<std::string>&
 knownDtypes()
 {
+  // "bool" is the C14 candidate-mask dtype; the remaining formats are the
+  // frozen state/tensor formats of the official export.
   static const std::set<std::string> value{"float32", "float16", "bfloat16", "int64",
-                                           "int32", "uint8", "int8"};
+                                           "int32", "uint8", "int8", "bool"};
   return value;
 }
 
@@ -345,6 +367,79 @@ toString(DeepSeekV41ValidRegionKind kind) noexcept
   }
   return "count";
 }
+
+const char*
+toString(DeepSeekV41ShardAxisKind kind) noexcept
+{
+  switch (kind) {
+  case DeepSeekV41ShardAxisKind::QUERY_HEADS:
+    return "query_heads";
+  case DeepSeekV41ShardAxisKind::KV_HEADS:
+    return "kv_heads";
+  case DeepSeekV41ShardAxisKind::INDEX_HEADS:
+    return "index_heads";
+  case DeepSeekV41ShardAxisKind::HIDDEN:
+    return "hidden";
+  case DeepSeekV41ShardAxisKind::INTERMEDIATE:
+    return "intermediate";
+  case DeepSeekV41ShardAxisKind::EXPERTS:
+    return "experts";
+  case DeepSeekV41ShardAxisKind::OUTPUT_GROUPS:
+    return "output_groups";
+  }
+  return "hidden";
+}
+
+namespace {
+
+std::optional<DeepSeekV41ShardAxisKind>
+shardAxisKind(const std::string& value)
+{
+  for (const auto* candidate : {"query_heads", "kv_heads", "index_heads", "hidden",
+                                "intermediate", "experts", "output_groups"}) {
+    if (value == candidate) {
+      if (value == "query_heads") return DeepSeekV41ShardAxisKind::QUERY_HEADS;
+      if (value == "kv_heads") return DeepSeekV41ShardAxisKind::KV_HEADS;
+      if (value == "index_heads") return DeepSeekV41ShardAxisKind::INDEX_HEADS;
+      if (value == "intermediate") return DeepSeekV41ShardAxisKind::INTERMEDIATE;
+      if (value == "experts") return DeepSeekV41ShardAxisKind::EXPERTS;
+      if (value == "output_groups") return DeepSeekV41ShardAxisKind::OUTPUT_GROUPS;
+      return DeepSeekV41ShardAxisKind::HIDDEN;
+    }
+  }
+  return std::nullopt;
+}
+
+} // namespace
+const char*
+toString(DeepSeekV41CarriedTensorKind kind) noexcept
+{
+  switch (kind) {
+  case DeepSeekV41CarriedTensorKind::COMPRESS_KV:
+    return "compress_kv";
+  case DeepSeekV41CarriedTensorKind::INDEX_K:
+    return "index_k";
+  case DeepSeekV41CarriedTensorKind::TOPK_IDX:
+    return "topk_idx";
+  case DeepSeekV41CarriedTensorKind::CANDIDATE_MASK:
+    return "candidate_mask";
+  case DeepSeekV41CarriedTensorKind::COUNTERS:
+    return "counters";
+  }
+  return "compress_kv";
+}
+
+std::optional<DeepSeekV41CarriedTensorKind>
+carriedKind(const std::string& value)
+{
+  if (value == "compress_kv") return DeepSeekV41CarriedTensorKind::COMPRESS_KV;
+  if (value == "index_k") return DeepSeekV41CarriedTensorKind::INDEX_K;
+  if (value == "topk_idx") return DeepSeekV41CarriedTensorKind::TOPK_IDX;
+  if (value == "candidate_mask") return DeepSeekV41CarriedTensorKind::CANDIDATE_MASK;
+  if (value == "counters") return DeepSeekV41CarriedTensorKind::COUNTERS;
+  return std::nullopt;
+}
+
 
 std::uint64_t
 compressionRatio(DeepSeekV41CompressionMode mode) noexcept
@@ -399,6 +494,54 @@ DeepSeekV41Facts::dependencyConflict(std::uint64_t cut) const
   return join(parts);
 }
 
+namespace {
+
+bool
+carriedCoversProducerField(const std::vector<DeepSeekV41CarriedTensorFacts>& carried,
+                           std::uint64_t producer, std::uint64_t consumer,
+                           std::initializer_list<DeepSeekV41CarriedTensorKind> kinds)
+{
+  for (const auto& entry : carried) {
+    if (entry.producerLayer != producer)
+      continue;
+    if (std::find(kinds.begin(), kinds.end(), entry.kind) == kinds.end())
+      continue;
+    if (std::find(entry.consumers.begin(), entry.consumers.end(), consumer) !=
+        entry.consumers.end())
+      return true;
+  }
+  return false;
+}
+
+bool
+carriedResolvesCut(const std::vector<DeepSeekV41LayerFacts>& layers,
+                   const std::vector<DeepSeekV41CarriedTensorFacts>& carried,
+                   std::uint64_t cut)
+{
+  if (carried.empty())
+    return false;
+  for (std::uint64_t consumer = cut; consumer < layers.size(); ++consumer) {
+    const auto& layer = layers.at(static_cast<std::size_t>(consumer));
+    if (layer.kvProducer && *layer.kvProducer < cut &&
+        !carriedCoversProducerField(carried, *layer.kvProducer, consumer,
+                                    {DeepSeekV41CarriedTensorKind::COMPRESS_KV}))
+      return false;
+    if (layer.indexKProducer && *layer.indexKProducer < cut &&
+        !carriedCoversProducerField(carried, *layer.indexKProducer, consumer,
+                                    {DeepSeekV41CarriedTensorKind::INDEX_K}))
+      return false;
+    if (layer.candidateMaskProducer && *layer.candidateMaskProducer < cut &&
+        !carriedCoversProducerField(carried,
+                                    *layer.candidateMaskProducer, consumer,
+                                    {DeepSeekV41CarriedTensorKind::CANDIDATE_MASK,
+                                     DeepSeekV41CarriedTensorKind::TOPK_IDX}))
+      return false;
+  }
+  return true;
+}
+
+} // namespace
+
 std::vector<std::uint64_t>
 DeepSeekV41Facts::derivedLegalWholeLayerCuts() const
 {
@@ -406,8 +549,14 @@ DeepSeekV41Facts::derivedLegalWholeLayerCuts() const
   if (layers.size() != layerCount)
     return result;
   for (std::uint64_t cut = 1; cut < layerCount; ++cut) {
-    if (!dependencyConflict(cut).empty())
+    const auto conflict = dependencyConflict(cut);
+    if (!conflict.empty()) {
+      // A cut that separates a declared producer from its declared consumers is
+      // admitted by C14; an undeclared crossing remains illegal.
+      if (carriedResolvesCut(layers, carriedState, cut))
+        result.push_back(cut);
       continue;
+    }
     bool starts = layers.at(static_cast<std::size_t>(cut)).attention ==
                   DeepSeekV41AttentionMode::FULL;
     if (!starts) {
@@ -427,10 +576,233 @@ DeepSeekV41Facts::derivedLegalWholeLayerCuts() const
 }
 
 void
+DeepSeekV41Facts::validateParallel() const
+{
+  if (!parallel)
+    fail("facts v2 requires the parallel section");
+  if (parallel->shardableAxes.empty())
+    fail("the parallel section declares no shardable axis");
+  if (parallel->expertParallel.count == 0 || parallel->expertParallel.topK == 0 ||
+      parallel->expertParallel.topK > parallel->expertParallel.count)
+    fail("the expert-parallel count/topK declaration is invalid");
+  if (parallel->expertParallel.shardMultiple == 0)
+    fail("the expert-parallel shard multiple is zero");
+  if (parallel->blockMultiple == 0)
+    fail("the quantization block multiple is zero");
+  if (parallel->engramMode != "host-gather" && parallel->engramMode != "tp-row-shard" &&
+      parallel->engramMode != "none")
+    fail("the Engram mode '" + parallel->engramMode + "' is not a known placement");
+  if (parallel->legalDegrees.empty())
+    fail("the parallel section declares no legal degree");
+  std::set<std::string> names;
+  for (const auto& axis : parallel->shardableAxes) {
+    if (axis.name.empty())
+      fail("a shardable axis has an empty name");
+    if (!names.insert(axis.name).second)
+      fail("the shardable axis '" + axis.name + "' is declared twice");
+    if (axis.extent == 0)
+      fail("the shardable axis '" + axis.name + "' has zero extent");
+    if (axis.blockMultiple == 0 || axis.extent % axis.blockMultiple != 0)
+      fail("the shardable axis '" + axis.name + "' is not block aligned");
+  }
+  std::uint64_t previousDegree = 0;
+  for (const auto degree : parallel->legalDegrees) {
+    if (degree != 1 && degree != 2 && degree != 4 && degree != 8)
+      fail("legal degree " + std::to_string(degree) + " is not one of 1/2/4/8");
+    if (degree <= previousDegree)
+      fail("the legal-degree list is not strictly increasing");
+    previousDegree = degree;
+    for (const auto& axis : parallel->shardableAxes) {
+      if (axis.replicable)
+        continue;
+      if (axis.extent % degree != 0)
+        fail("degree " + std::to_string(degree) + " does not divide axis '" + axis.name + "'");
+      if ((axis.extent / degree) % axis.blockMultiple != 0)
+        fail("degree " + std::to_string(degree) + " leaves axis '" + axis.name +
+             "' outside its block multiple");
+    }
+    if (parallel->expertParallel.count % degree != 0 ||
+        (parallel->expertParallel.count / degree) % parallel->expertParallel.shardMultiple != 0)
+      fail("degree " + std::to_string(degree) + " does not shard the expert axis evenly");
+  }
+}
+
+void
+DeepSeekV41Facts::validateCarriedState() const
+{
+  if (carriedState.empty())
+    return;
+  if (schema != SCHEMA_V2)
+    fail("carriedState requires the facts v2 schema");
+  std::set<std::pair<std::uint64_t, std::uint64_t>> declared;
+  for (const auto& item : carriedState) {
+    const std::string kindName = toString(item.kind);
+    if (item.producerLayer >= layerCount)
+      fail("carried state '" + kindName + "' names a producer layer out of range");
+    if (item.consumers.empty())
+      fail("carried state '" + kindName + "' declares no consumer");
+    if (!declared.insert({item.producerLayer,
+                          static_cast<std::uint64_t>(item.kind)}).second)
+      fail("carried state '" + kindName + "' is declared twice for producer layer " +
+           std::to_string(item.producerLayer));
+    const auto& producerLayer = layers.at(static_cast<std::size_t>(item.producerLayer));
+    std::set<std::uint64_t> consumers;
+    std::uint64_t previous = 0;
+    bool first = true;
+    for (const auto consumer : item.consumers) {
+      if (consumer >= layerCount)
+        fail("carried state '" + kindName + "' names a consumer layer out of range");
+      if (consumer <= item.producerLayer)
+        fail("carried state '" + kindName + "' consumer " + std::to_string(consumer) +
+             " does not follow producer " + std::to_string(item.producerLayer));
+      if (!first && consumer <= previous)
+        fail("carried state '" + kindName + "' consumers are not strictly increasing");
+      previous = consumer;
+      first = false;
+      if (!consumers.insert(consumer).second)
+        fail("carried state '" + kindName + "' declares a duplicate consumer");
+    }
+    if (!knownDtypes().count(item.dtype))
+      fail("carried state '" + kindName + "' has unsupported dtype '" + item.dtype + "'");
+    if (item.shape.empty())
+      fail("carried state '" + kindName + "' has an empty shape");
+    for (const auto dimension : item.shape) {
+      if (dimension <= 0)
+        fail("carried state '" + kindName + "' has a non-positive dimension");
+    }
+    const auto integerDtype = [&] {
+      return item.dtype == "int32" || item.dtype == "int64" ||
+             item.dtype == "uint8" || item.dtype == "int8" || item.dtype == "bool";
+    };
+    switch (item.kind) {
+    case DeepSeekV41CarriedTensorKind::COMPRESS_KV:
+    case DeepSeekV41CarriedTensorKind::INDEX_K:
+      if (producerLayer.attention != DeepSeekV41AttentionMode::FULL)
+        fail("carried state '" + kindName + "' producer layer " +
+             std::to_string(item.producerLayer) + " is not a full-attention owner");
+      if (item.validRegion != DeepSeekV41ValidRegionKind::COMPRESSED_GROUP ||
+          item.capacity != 0 || item.ratio != compressionRatio(producerLayer.compression))
+        fail("carried state '" + kindName +
+             "' must use the compressed-group validity rule of its owner group");
+      break;
+    case DeepSeekV41CarriedTensorKind::TOPK_IDX:
+      if (!producerLayer.candidateSource)
+        fail("carried state 'topk_idx' producer does not produce routing state");
+      if (!integerDtype())
+        fail("carried state 'topk_idx' must use an integer dtype");
+      if (item.validRegion != DeepSeekV41ValidRegionKind::COMPRESSED_GROUP ||
+          item.capacity != 0 || item.ratio == 0)
+        fail("carried state 'topk_idx' must declare a non-zero compressed-group ratio");
+      break;
+    case DeepSeekV41CarriedTensorKind::CANDIDATE_MASK:
+      if (!producerLayer.candidateSource)
+        fail("carried candidate-mask producer layer " + std::to_string(item.producerLayer) +
+             " does not produce a candidate mask");
+      if (!integerDtype())
+        fail("carried state 'candidate_mask' must use an integer/bool dtype");
+      if (item.validRegion != DeepSeekV41ValidRegionKind::COMPRESSED_GROUP ||
+          item.capacity != 0 || item.ratio == 0)
+        fail("carried state 'candidate_mask' must declare a non-zero compressed-group ratio");
+      break;
+    case DeepSeekV41CarriedTensorKind::COUNTERS:
+      if (!integerDtype())
+        fail("carried state 'counters' must use an integer dtype");
+      if (item.validRegion != DeepSeekV41ValidRegionKind::COUNT || item.capacity == 0 ||
+          item.ratio != 0)
+        fail("carried state 'counters' must declare a count validity rule");
+      break;
+    }
+    if (item.counters.empty())
+      fail("carried state '" + kindName + "' declares no counter slot");
+    const auto slotNamed = [&producerLayer] (const std::string& name)
+      -> const DeepSeekV41StateSlot* {
+      for (const auto& slot : producerLayer.stateSlots) {
+        if (slot.name == name)
+          return &slot;
+      }
+      return nullptr;
+    };
+    const auto slotWithSuffix = [&producerLayer] (const std::string& suffix)
+      -> const DeepSeekV41StateSlot* {
+      for (const auto& slot : producerLayer.stateSlots) {
+        if (slot.name.size() >= suffix.size() &&
+            slot.name.compare(slot.name.size() - suffix.size(), suffix.size(), suffix) == 0)
+          return &slot;
+      }
+      return nullptr;
+    };
+    // The carried declaration must reference a real producer state slot with the
+    // same validity rule and dtype; otherwise the "carried" tensor is a second
+    // invention next to the sealed state contract.
+    if (item.kind != DeepSeekV41CarriedTensorKind::COUNTERS) {
+      const std::string suffix = std::string(".") + toString(item.kind);
+      const auto* slot = slotWithSuffix(suffix);
+      if (slot == nullptr)
+        fail("carried state '" + kindName + "' has no producer state slot with suffix '" +
+             suffix + "'");
+      if (slot->validRegion != item.validRegion || slot->capacity != item.capacity ||
+          slot->ratio != item.ratio)
+        fail("carried state '" + kindName + "' validity differs from producer slot '" +
+             slot->name + "'");
+      if (slot->dtype != item.dtype)
+        fail("carried state '" + kindName + "' dtype differs from producer slot '" +
+             slot->name + "'");
+      if (slot->shape != item.shape)
+        fail("carried state '" + kindName + "' shape differs from producer slot '" +
+             slot->name + "'");
+    }
+    for (const auto& counter : item.counters) {
+      const auto* slot = slotNamed(counter);
+      if (slot == nullptr || slot->validRegion != DeepSeekV41ValidRegionKind::COUNT)
+        fail("carried state '" + kindName + "' counter '" + counter +
+             "' is not a count state of the producer layer");
+      if (slot->capacity == 0 || slot->ratio != 0)
+        fail("carried state '" + kindName + "' counter '" + counter +
+             "' has an invalid count region");
+    }
+    const auto readsProducer = [&] (const DeepSeekV41LayerFacts& layer) {
+      switch (item.kind) {
+      case DeepSeekV41CarriedTensorKind::COMPRESS_KV:
+      case DeepSeekV41CarriedTensorKind::COUNTERS:
+        return layer.kvProducer && *layer.kvProducer == item.producerLayer;
+      case DeepSeekV41CarriedTensorKind::INDEX_K:
+        return layer.indexKProducer && *layer.indexKProducer == item.producerLayer;
+      case DeepSeekV41CarriedTensorKind::TOPK_IDX:
+      case DeepSeekV41CarriedTensorKind::CANDIDATE_MASK:
+        return layer.candidateMaskProducer &&
+               *layer.candidateMaskProducer == item.producerLayer;
+      }
+      return false;
+    };
+    for (std::uint64_t index = 0; index < layerCount; ++index) {
+      if (index == item.producerLayer)
+        continue;
+      if (readsProducer(layers.at(static_cast<std::size_t>(index))) &&
+          consumers.count(index) == 0) {
+        fail("carried state '" + kindName + "' consumer closure omits layer " +
+             std::to_string(index));
+      }
+    }
+    for (const auto consumer : item.consumers) {
+      if (!readsProducer(layers.at(static_cast<std::size_t>(consumer))))
+        fail("carried state '" + kindName + "' consumer " + std::to_string(consumer) +
+             " does not read producer " + std::to_string(item.producerLayer));
+    }
+  }
+}
+
+void
 DeepSeekV41Facts::validate() const
 {
-  if (schema != SCHEMA)
+  if (schema != SCHEMA && schema != SCHEMA_V2)
     fail("unsupported schema '" + schema + "'");
+  if ((schema == SCHEMA_V2) != parallel.has_value()) {
+    if (schema == SCHEMA)
+      fail("facts v1 must not carry a parallel section");
+    fail("facts v2 requires the parallel section");
+  }
+  if (parallel)
+    validateParallel();
   if (adapterId != "deepseek-v41")
     fail("only the deepseek-v41 adapter is admitted, not '" + adapterId + "'");
   if (modelName.empty())
@@ -660,6 +1032,8 @@ DeepSeekV41Facts::validate() const
       fail("Engram layer " + std::to_string(layer) + " is out of range");
   }
 
+  validateCarriedState();
+
   if (legalWholeLayerCuts.empty())
     fail("no whole-layer cut is admitted");
   std::uint64_t previous = 0;
@@ -723,7 +1097,7 @@ DeepSeekV41Facts::canonicalJson() const
       {"candidateConsumer", layer.candidateConsumer},
       {"stateSlots", std::move(slotsJson)}});
   }
-  const NativeJson value{
+  NativeJson value{
     {"schema", schema},
     {"adapterId", adapterId},
     {"modelName", modelName},
@@ -740,6 +1114,46 @@ DeepSeekV41Facts::canonicalJson() const
     {"nonModelInputMaxTensors", nonModelInputMaxTensors},
     {"layers", std::move(layersJson)},
     {"legalWholeLayerCuts", legalWholeLayerCuts}};
+  if (parallel) {
+    NativeJson axes = NativeJson::array();
+    for (const auto& axis : parallel->shardableAxes) {
+      axes.push_back(NativeJson{{"name", axis.name},
+                                {"kind", toString(axis.kind)},
+                                {"extent", axis.extent},
+                                {"blockMultiple", axis.blockMultiple},
+                                {"replicable", axis.replicable},
+                                {"stateOwner", axis.stateOwner}});
+    }
+    value["parallel"] = NativeJson{
+      {"shardableAxes", std::move(axes)},
+      {"expertParallel", NativeJson{{"count", parallel->expertParallel.count},
+                                    {"topK", parallel->expertParallel.topK},
+                                    {"shardMultiple", parallel->expertParallel.shardMultiple}}},
+      {"blockMultiple", parallel->blockMultiple},
+      {"legalDegrees", parallel->legalDegrees},
+      {"engramMode", parallel->engramMode}};
+  }
+  if (!carriedState.empty()) {
+    auto sorted = carriedState;
+    std::sort(sorted.begin(), sorted.end(), [](const auto& left, const auto& right) {
+      return std::make_pair(left.producerLayer, static_cast<std::uint64_t>(left.kind)) <
+             std::make_pair(right.producerLayer, static_cast<std::uint64_t>(right.kind));
+    });
+    NativeJson carried = NativeJson::array();
+    for (const auto& item : sorted) {
+      carried.push_back(NativeJson{
+        {"producerLayer", item.producerLayer},
+        {"tensorKind", toString(item.kind)},
+        {"consumers", item.consumers},
+        {"dtype", item.dtype},
+        {"shape", item.shape},
+        {"validRegion", NativeJson{{"kind", toString(item.validRegion)},
+                                   {"capacity", item.capacity},
+                                   {"ratio", item.ratio}}},
+        {"counters", item.counters}});
+    }
+    value["carriedState"] = std::move(carried);
+  }
   return nativeCanonicalJson(value);
 }
 
@@ -754,14 +1168,71 @@ DeepSeekV41Facts::fromJson(const std::string& json)
 {
   const auto root = nativeParseJson(json);
   requireObject(root, "root");
-  requireExactKeys(root, "root",
-                   {"schema", "adapterId", "modelName", "revision", "layerCount",
-                    "hiddenSize", "engram", "generation", "nonModelInputMaxBytes",
-                    "nonModelInputMaxTensors", "layers", "legalWholeLayerCuts"});
+  requireKeysExcept(root, "root",
+                    {"schema", "adapterId", "modelName", "revision", "layerCount",
+                     "hiddenSize", "engram", "generation", "nonModelInputMaxBytes",
+                     "nonModelInputMaxTensors", "layers", "legalWholeLayerCuts"},
+                    {"parallel", "carriedState"});
   DeepSeekV41Facts facts;
   facts.schema = requireString(root, "root", "schema");
-  if (facts.schema != SCHEMA)
+  if (facts.schema != SCHEMA && facts.schema != SCHEMA_V2)
     fail("unsupported schema '" + facts.schema + "'");
+  if (root.contains("parallel")) {
+    if (facts.schema != SCHEMA_V2)
+      fail("facts v1 must not carry a parallel section");
+    const auto& parallelJson = root.at("parallel");
+    requireObject(parallelJson, "root.parallel");
+    requireExactKeys(parallelJson, "root.parallel",
+                     {"shardableAxes", "expertParallel", "blockMultiple", "legalDegrees",
+                      "engramMode"});
+    DeepSeekV41ParallelFacts parallel;
+    parallel.blockMultiple = requireUint(parallelJson, "root.parallel", "blockMultiple", false);
+    parallel.engramMode = requireString(parallelJson, "root.parallel", "engramMode");
+    const auto& axes = parallelJson.at("shardableAxes");
+    if (!axes.is_array() || axes.empty())
+      fail("field 'root.parallel.shardableAxes' is not a non-empty array");
+    for (std::size_t index = 0; index < axes.size(); ++index) {
+      const auto& axis = axes.at(index);
+      requireObject(axis, "root.parallel.shardableAxes");
+      requireExactKeys(axis, "root.parallel.shardableAxes",
+                       {"name", "kind", "extent", "blockMultiple", "replicable", "stateOwner"});
+      DeepSeekV41ShardableAxis parsed;
+      parsed.name = requireString(axis, "root.parallel.shardableAxes", "name");
+      const auto kind = shardAxisKind(requireString(axis, "root.parallel.shardableAxes", "kind"));
+      if (!kind)
+        fail("field 'root.parallel.shardableAxes.kind' is not a known axis kind");
+      parsed.kind = *kind;
+      parsed.extent = requireUint(axis, "root.parallel.shardableAxes", "extent", false);
+      parsed.blockMultiple =
+        requireUint(axis, "root.parallel.shardableAxes", "blockMultiple", false);
+      if (!axis.at("replicable").is_boolean() || !axis.at("stateOwner").is_boolean())
+        fail("field 'root.parallel.shardableAxes' has a non-boolean flag");
+      parsed.replicable = axis.at("replicable").get<bool>();
+      parsed.stateOwner = axis.at("stateOwner").get<bool>();
+      parallel.shardableAxes.push_back(std::move(parsed));
+    }
+    const auto& experts = parallelJson.at("expertParallel");
+    requireObject(experts, "root.parallel.expertParallel");
+    requireExactKeys(experts, "root.parallel.expertParallel", {"count", "topK", "shardMultiple"});
+    parallel.expertParallel.count =
+      requireUint(experts, "root.parallel.expertParallel", "count", false);
+    parallel.expertParallel.topK =
+      requireUint(experts, "root.parallel.expertParallel", "topK", false);
+    parallel.expertParallel.shardMultiple =
+      requireUint(experts, "root.parallel.expertParallel", "shardMultiple", false);
+    const auto& degrees = parallelJson.at("legalDegrees");
+    if (!degrees.is_array() || degrees.empty())
+      fail("field 'root.parallel.legalDegrees' is not a non-empty array");
+    for (const auto& degree : degrees) {
+      if (!degree.is_number_unsigned())
+        fail("field 'root.parallel.legalDegrees' has a non-unsigned degree");
+      parallel.legalDegrees.push_back(degree.get<std::uint64_t>());
+    }
+    facts.parallel = std::move(parallel);
+  }
+  else if (facts.schema == SCHEMA_V2) {
+    fail("facts v2 requires the parallel section");
+  }
   facts.adapterId = requireString(root, "root", "adapterId");
   facts.modelName = requireString(root, "root", "modelName");
   facts.revision = requireString(root, "root", "revision");
@@ -827,6 +1298,66 @@ DeepSeekV41Facts::fromJson(const std::string& json)
     if (!cut.is_number_unsigned())
       fail("field 'root.legalWholeLayerCuts' has a non-unsigned cut");
     facts.legalWholeLayerCuts.push_back(cut.get<std::uint64_t>());
+  }
+  if (root.contains("carriedState")) {
+    const auto& carried = root.at("carriedState");
+    if (!carried.is_array() || carried.empty())
+      fail("field 'root.carriedState' is not a non-empty array");
+    for (const auto& item : carried) {
+      requireObject(item, "root.carriedState");
+      requireExactKeys(item, "root.carriedState",
+                       {"producerLayer", "tensorKind", "consumers", "dtype", "shape",
+                        "validRegion", "counters"});
+      const auto kind = carriedKind(requireString(item, "root.carriedState", "tensorKind"));
+      if (!kind)
+        fail("field 'root.carriedState.tensorKind' is not a known carried tensor kind");
+      DeepSeekV41CarriedTensorFacts entry;
+      entry.kind = *kind;
+      entry.producerLayer = requireUint(item, "root.carriedState", "producerLayer", true);
+      entry.dtype = requireString(item, "root.carriedState", "dtype");
+      const auto& consumers = item.at("consumers");
+      if (!consumers.is_array() || consumers.empty())
+        fail("field 'root.carriedState.consumers' is not a non-empty array");
+      for (const auto& consumer : consumers) {
+        if (!consumer.is_number_unsigned())
+          fail("field 'root.carriedState.consumers' has a non-unsigned layer");
+        entry.consumers.push_back(consumer.get<std::uint64_t>());
+      }
+      const auto& shape = item.at("shape");
+      if (!shape.is_array() || shape.empty())
+        fail("field 'root.carriedState.shape' is not a non-empty array");
+      for (const auto& dimension : shape) {
+        if (!dimension.is_number_integer() || dimension.get<std::int64_t>() <= 0)
+          fail("field 'root.carriedState.shape' has a non-positive dimension");
+        entry.shape.push_back(dimension.get<std::int64_t>());
+      }
+      const auto& region = item.at("validRegion");
+      requireObject(region, "root.carriedState.validRegion");
+      requireExactKeys(region, "root.carriedState.validRegion",
+                       {"kind", "capacity", "ratio"});
+      const auto regionKind = requireString(region, "root.carriedState.validRegion", "kind");
+      if (regionKind == "window")
+        entry.validRegion = DeepSeekV41ValidRegionKind::WINDOW;
+      else if (regionKind == "compressed-group")
+        entry.validRegion = DeepSeekV41ValidRegionKind::COMPRESSED_GROUP;
+      else if (regionKind == "count")
+        entry.validRegion = DeepSeekV41ValidRegionKind::COUNT;
+      else if (regionKind == "prefix-tail")
+        entry.validRegion = DeepSeekV41ValidRegionKind::PREFIX_TAIL;
+      else
+        fail("field 'root.carriedState.validRegion.kind' is not a known region kind");
+      entry.capacity = requireUint(region, "root.carriedState.validRegion", "capacity", true);
+      entry.ratio = requireUint(region, "root.carriedState.validRegion", "ratio", true);
+      const auto& counters = item.at("counters");
+      if (!counters.is_array() || counters.empty())
+        fail("field 'root.carriedState.counters' is not a non-empty array");
+      for (const auto& counter : counters) {
+        if (!counter.is_string() || counter.get<std::string>().empty())
+          fail("field 'root.carriedState.counters' has an invalid name");
+        entry.counters.push_back(counter.get<std::string>());
+      }
+      facts.carriedState.push_back(std::move(entry));
+    }
   }
   facts.validate();
   return facts;

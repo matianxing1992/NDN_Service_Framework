@@ -7,6 +7,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/protected-kv-packets.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-kv-publication.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/model-repository-publication.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-multi-publication.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-repository.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 
@@ -2729,16 +2730,27 @@ BOOST_AUTO_TEST_CASE(RecoveredPendingPublishTargetGetsOneDurableReceipt)
   BOOST_CHECK(lossCatalog.lookupAggregateReceipt(lossStatus.receiptId) == lossAggregate);
 }
 
+struct MultiPartRepoExpectation
+{
+  di::NativeStoredModelHandle metaHandle;
+  di::NativeStoredModelManifest manifest;
+  std::vector<di::NativeStoredModelPublication> parts;
+  /** partId:objectId -> plaintext bytes as read before the restart. */
+  std::map<std::string, std::vector<uint8_t>> plaintextByObject;
+};
+
 struct OwnerClientRestartExpectation
 {
   repo::StorageCapability capability;
   std::string name;
   std::vector<uint8_t> wire;
+  std::optional<MultiPartRepoExpectation> multiPart;
 };
 
 OwnerClientRestartExpectation
 runOwnerClientOriginalPacketRoundTrip(const TempRoot& temporary,
-                                     std::size_t additionalCommits = 0)
+                                     std::size_t additionalCommits = 0,
+                                     bool withMultiPart = false)
 {
   constexpr int ACK_COLLECTION_MS = 3000;
   std::vector<std::pair<const char*, std::optional<std::string>>> previousEnvironment;
@@ -3912,9 +3924,97 @@ runOwnerClientOriginalPacketRoundTrip(const TempRoot& temporary,
   BOOST_CHECK_EQUAL(sourceReads, 3U);
   BOOST_CHECK_EQUAL(sourceModelReplies, 0U);
   BOOST_CHECK_EQUAL(node->core().list().size(), objectCount);
+  std::optional<MultiPartRepoExpectation> multiPart;
+  if (withMultiPart) {
+    runWithFacePump(environment, [&] {
+    di::NativeStoredModelManifest manifest;
+    manifest.modelDigest = di::nativePlanningDigest("spec273/multipart/model");
+    manifest.canonicalGraphDigest = di::nativePlanningDigest("spec273/multipart/graph");
+    manifest.initializerDigest = di::nativePlanningDigest("spec273/multipart/initializers");
+    manifest.producer = sourceIdentity;
+    manifest.sourceRevision = "spec273-multipart";
+    const std::vector<std::vector<di::NativeStoredModelInput>> partInputs = {
+      {{"catalog", {1, 2, 3}}, {"manifest", {4, 5, 6}}},
+      {{"catalog", {7, 8, 9}}, {"manifest", {10, 11, 12}}},
+    };
+    const std::vector<std::string> coverRoles = {
+      "/deepseek/spec273/pipeline/stage/0", "/deepseek/spec273/pipeline/stage/1"};
+    for (std::size_t index = 0; index < partInputs.size(); ++index) {
+      di::NativeStoredModelPart part;
+      part.partId = std::to_string(index + 1);
+      part.root = ndn::Name(sourceIdentity).append("model").append("part-" + part.partId);
+      part.manifest = part.root;
+      part.rootWireDigest = "sha256:" + std::string(64, '0');
+      part.catalogDigest = part.rootWireDigest;
+      part.materialBytes = 4096;
+      part.objectCount = partInputs.at(index).size();
+      part.bundleBytes = 64 * 1024;
+      part.covers.push_back(coverRoles.at(index));
+      manifest.parts.push_back(std::move(part));
+    }
+    const auto journalPath = temporary.path() / "multipart-journal.json";
+    const auto metaPrefix = ndn::Name(sourceIdentity).append("model").append("meta");
+    const auto signProof = [&] (const ndn::Name& name, const std::vector<uint8_t>& content) {
+      auto sign = std::make_shared<std::packaged_task<std::vector<uint8_t>()>>(
+        [&, name, content] {
+          ndn::Data proof(name);
+          proof.setContent(ndn::span<const uint8_t>(content));
+          environment.keyChain().sign(proof, ndn::security::signingByCertificate(producer));
+          const auto& wire = proof.wireEncode();
+          return std::vector<uint8_t>(wire.begin(), wire.end());
+        });
+      auto result = sign->get_future();
+      const auto lease = sourceWriter->postToIoWithFace([sign](ndn::Face&) { (*sign)(); });
+      return result.get();
+    };
+    std::vector<di::NativeStoredModelPublication> partPublications;
+    const auto publishPart = [&] (const di::NativeStoredModelPart& part) {
+      const auto index = static_cast<std::size_t>(std::stoull(part.partId)) - 1;
+      const auto& inputs = partInputs.at(index);
+      std::size_t position = 0;
+      auto transport = di::nativeStoredModelRepositoryIo(sourceWriter, target, modelDeadline,
+                                                          active, true);
+      transport.signProducerProof = signProof;
+      const auto publication = di::nativePublishStoredModel(digestKeys, sourceIdentity,
+        ndn::Name(target.providerIdentity),
+        ndn::Name(sourceIdentity).append("model").append("part-" + part.partId),
+        manifest.modelDigest,
+        "catalog", "manifest", [&]() -> std::optional<di::NativeStoredModelInput> {
+          if (position == inputs.size()) return std::nullopt;
+          return inputs[position++];
+        }, transport);
+      partPublications.push_back(publication);
+      return publication;
+    };
+    auto metaTransport = di::nativeStoredModelRepositoryIo(sourceWriter, target, modelDeadline,
+                                                            active, true);
+    metaTransport.signProducerProof = signProof;
+    const auto published = di::nativePublishStoredModelMultiPart(digestKeys, sourceIdentity,
+      ndn::Name(target.providerIdentity), metaPrefix, manifest, journalPath, publishPart,
+      metaTransport);
+    // Capture the plaintext of every part object so the restarted Repo can be
+    // compared byte for byte.
+    di::NativeStoredModelPacketIo readIo = di::nativeStoredModelRepositoryIo(
+      sourceWriter, target, modelDeadline, active, false);
+    std::map<std::string, std::vector<uint8_t>> plaintext;
+    for (const auto& publication : partPublications) {
+      const auto catalog = di::nativeLoadStoredModelCatalog(publication.handle, readIo);
+      for (const auto& object : catalog.objects()) {
+        plaintext[publication.handle.rootName.toUri() + ":" + object.first] =
+          di::nativeReadStoredModelObject(publication.handle, catalog, object.first, readIo);
+      }
+    }
+    multiPart = MultiPartRepoExpectation{published.handle, published.manifest,
+                                         std::move(partPublications), std::move(plaintext)};
+    BOOST_CHECK_EQUAL(multiPart->manifest.parts.size(), 2u);
+    BOOST_CHECK_EQUAL(multiPart->plaintextByObject.size(), 4u);
+    return true;
+    });
+  }
   node->stopOriginalPacketOperations();
   return {capability,
-    storedPublication.handle.rootName.toUri(ndn::name::UriFormat::CANONICAL), storedRootWire};
+    storedPublication.handle.rootName.toUri(ndn::name::UriFormat::CANONICAL), storedRootWire,
+    std::move(multiPart)};
 }
 
 BOOST_AUTO_TEST_CASE(OwnerClientCommitsAndReadsOriginalPacketsThroughAuthenticatedRepoServices)
@@ -3938,6 +4038,179 @@ BOOST_AUTO_TEST_CASE(RepeatedOriginalPacketCommitsKeepLargeManifestRepliesAlive)
     repo::FilesystemRecoveryPolicy::KEEP_UNCONFIRMED);
   repo::RepoCore restarted(expected.capability, std::move(store));
   BOOST_CHECK(restarted.getDataPacket(expected.name) == expected.wire);
+}
+
+BOOST_AUTO_TEST_CASE(MultiPartPublicationSurvivesARealRepoRestart)
+{
+  TempRoot temporary;
+  const auto expected = runOwnerClientOriginalPacketRoundTrip(temporary, 0, true);
+  BOOST_REQUIRE(expected.multiPart.has_value());
+  auto store = std::make_shared<repo::FilesystemRepoStoreBackend>(
+    (temporary.path() / "objects").string(), 4 * 1024 * 1024, 1024, "owner-client",
+    repo::FilesystemRecoveryPolicy::KEEP_UNCONFIRMED);
+  repo::RepoCore restarted(expected.capability, std::move(store));
+  di::NativeStoredModelPacketIo io;
+  io.requireCurrent = [] {};
+  std::vector<std::string> fetchedUris;
+  io.fetch = [&restarted, &fetchedUris] (const std::vector<ndn::Name>& names) {
+    di::NativeStoredModelPacketIo::PacketWires wires;
+    for (const auto& name : names) {
+      const auto uri = name.toUri(ndn::name::UriFormat::CANONICAL);
+      fetchedUris.push_back(uri);
+      auto wire = restarted.getDataPacket(uri);
+      if (wire.empty())
+        throw std::runtime_error("restarted Repo is missing " + uri);
+      wires.push_back(std::move(wire));
+    }
+    return wires;
+  };
+  const auto& multi = *expected.multiPart;
+  const auto manifest = di::nativeLoadStoredModelManifest(multi.metaHandle, io);
+  BOOST_CHECK_EQUAL(manifest.parts.size(), 2u);
+  BOOST_CHECK_EQUAL(manifest.modelDigest, multi.manifest.modelDigest);
+  BOOST_CHECK_EQUAL(manifest.parts.at(0).partId, "1");
+  BOOST_CHECK_EQUAL(manifest.parts.at(1).partId, "2");
+  // The meta handle alone (v2 parts table) must be enough to open every part.
+  BOOST_REQUIRE_EQUAL(multi.metaHandle.parts.size(), 2u);
+  // Build the Provider-side object index / V2 table from the real Repo read and
+  // authorize exactly one role's part through an assignment-bound lease.
+  const auto objectIndex = di::NativeStoredModelMultiObjectIndex::build(multi.metaHandle, io);
+  const auto keyIndex = di::nativeBuildModelObjectKeyIndexV2(objectIndex, manifest);
+  di::NativeStoredModelObjectKeyLease lease(
+    static_cast<const di::NativeStoredModelReference&>(multi.metaHandle), ndn::Name("/forwarder"));
+  lease.bindAssignment(keyIndex, manifest, {"/deepseek/spec273/pipeline/stage/0"});
+  std::vector<ndn::Name> stage0Objects;
+  for (const auto& entry : objectIndex.entries())
+    if (entry.part->partId == "1")
+      stage0Objects.push_back(entry.part->catalog.objects().at(entry.objectId).object.name);
+  BOOST_REQUIRE(!stage0Objects.empty());
+  const auto selection = di::nativeResolveModelIndexSelectionForRoles(
+    objectIndex, stage0Objects, manifest, {"/deepseek/spec273/pipeline/stage/0"});
+  di::nativeAddIndexSelectionToLease(objectIndex, selection, lease);
+  lease.finalize();
+  for (const auto& name : stage0Objects) {
+    BOOST_CHECK(lease.contains(name));
+    const auto& entry = objectIndex.lookup(name);
+    const auto plaintext = objectIndex.read(name, io);
+    const auto expectedPlaintext = multi.plaintextByObject.at(
+      entry.part->handle.rootName.toUri() + ":" + entry.objectId);
+    BOOST_REQUIRE_EQUAL(plaintext.size(), expectedPlaintext.size());
+    BOOST_CHECK(std::equal(plaintext.begin(), plaintext.end(), expectedPlaintext.begin()));
+  }
+  const auto partReferences = multi.metaHandle.partReferences();
+  BOOST_REQUIRE_EQUAL(partReferences.size(), 2u);
+  // The selected role's objects never trigger a read of the unselected part.
+  fetchedUris.clear();
+  for (const auto& name : stage0Objects) (void)objectIndex.read(name, io);
+  for (const auto& uri : fetchedUris)
+    BOOST_CHECK_MESSAGE(uri.find("/part-2/") == std::string::npos,
+                        "unselected part was fetched: " << uri);
+  BOOST_CHECK(!fetchedUris.empty());
+  for (const auto& reference : partReferences) {
+    di::NativeStoredModelHandle partHandle;
+    static_cast<di::NativeStoredModelReference&>(partHandle) = reference.publication;
+    partHandle.masterKey = reference.masterKey;
+    const auto catalog = di::nativeLoadStoredModelCatalog(partHandle, io);
+    for (const auto& object : catalog.objects()) {
+      const auto key = reference.publication.rootName.toUri() + ":" + object.first;
+      const auto plaintext = di::nativeReadStoredModelObject(
+        partHandle, catalog, object.first, io);
+      const auto& original = multi.plaintextByObject.at(key);
+      BOOST_REQUIRE_EQUAL(plaintext.size(), original.size());
+      BOOST_CHECK_MESSAGE(std::equal(plaintext.begin(), plaintext.end(), original.begin()),
+                          "object=" << key << " size=" << plaintext.size());
+      // A part key that does not match the sealed object must never decrypt.
+      auto wrongKey = partHandle;
+      wrongKey.masterKey.front() ^= 1;
+      BOOST_CHECK_THROW(di::nativeReadStoredModelObject(wrongKey, catalog, object.first, io),
+                        std::runtime_error);
+    }
+  }
+}
+
+BOOST_AUTO_TEST_CASE(MissingPartPacketFailsWithoutWriting)
+{
+  TempRoot temporary;
+  const auto expected = runOwnerClientOriginalPacketRoundTrip(temporary, 0, true);
+  BOOST_REQUIRE(expected.multiPart.has_value());
+  const auto objectsPath = temporary.path() / "objects";
+  const auto makeIo = [&] (repo::RepoCore& core) {
+    di::NativeStoredModelPacketIo io;
+    io.requireCurrent = [] {};
+    io.fetch = [&core] (const std::vector<ndn::Name>& names) {
+      di::NativeStoredModelPacketIo::PacketWires wires;
+      for (const auto& name : names) {
+        const auto uri = name.toUri(ndn::name::UriFormat::CANONICAL);
+        auto wire = core.getDataPacket(uri);
+        if (wire.empty())
+          throw std::runtime_error("restarted Repo is missing " + uri);
+        wires.push_back(std::move(wire));
+      }
+      return wires;
+    };
+    return io;
+  };
+  const auto fileCount = [&] {
+    std::size_t count = 0;
+    for (const auto& item : std::filesystem::recursive_directory_iterator(objectsPath))
+      if (std::filesystem::is_regular_file(item.path())) ++count;
+    return count;
+  };
+  std::string removedObjectId;
+  ndn::Name removedObjectName;
+  {
+    auto store = std::make_shared<repo::FilesystemRepoStoreBackend>(
+      objectsPath.string(), 4 * 1024 * 1024, 1024, "owner-client",
+      repo::FilesystemRecoveryPolicy::KEEP_UNCONFIRMED);
+    repo::RepoCore core(expected.capability, std::move(store));
+    const auto io = makeIo(core);
+    const auto index = di::NativeStoredModelMultiObjectIndex::build(
+      expected.multiPart->metaHandle, io);
+    const auto& entry = index.entries().front();
+    const auto& object = entry.part->catalog.objects().at(entry.objectId);
+    const auto count = (object.object.ciphertextBytes + object.segmentBytes - 1) /
+                       object.segmentBytes;
+    const auto segmentName = [&] {
+      auto name = object.object.name;
+      name.appendSegment(0);
+      return name;
+    }();
+    const auto wire = io.fetch({segmentName}).front();
+    BOOST_REQUIRE(!wire.empty());
+    removedObjectId = entry.objectId;
+    removedObjectName = object.object.name;
+    // Remove only the persisted packet whose bytes are this segment wire.
+    std::size_t removed = 0;
+    for (const auto& item : std::filesystem::recursive_directory_iterator(objectsPath)) {
+      if (!std::filesystem::is_regular_file(item.path()))
+        continue;
+      std::ifstream stream(item.path(), std::ios::binary);
+      const std::vector<std::uint8_t> file((std::istreambuf_iterator<char>(stream)),
+                                           std::istreambuf_iterator<char>());
+      if (file != wire)
+        continue;
+      std::filesystem::remove(item.path());
+      ++removed;
+    }
+    BOOST_REQUIRE_MESSAGE(removed > 0, "could not locate the persisted part packet");
+    BOOST_CHECK(count >= 1u);
+  }
+  const auto filesBefore = fileCount();
+  auto store = std::make_shared<repo::FilesystemRepoStoreBackend>(
+    objectsPath.string(), 4 * 1024 * 1024, 1024, "owner-client",
+    repo::FilesystemRecoveryPolicy::KEEP_UNCONFIRMED);
+  repo::RepoCore core(expected.capability, std::move(store));
+  const auto io = makeIo(core);
+  const auto index = di::NativeStoredModelMultiObjectIndex::build(
+    expected.multiPart->metaHandle, io);
+  std::size_t matching = 0;
+  for (const auto& entry : index.entries())
+    if (entry.part->catalog.objects().at(entry.objectId).object.name == removedObjectName)
+      ++matching;
+  BOOST_REQUIRE_EQUAL(matching, 1u);
+  BOOST_CHECK_THROW(index.read(removedObjectName, io), std::exception);
+  // A failed read must not create new persisted packets.
+  BOOST_CHECK_EQUAL(fileCount(), filesBefore);
 }
 
 BOOST_AUTO_TEST_CASE(PersistentApiSelectsProvidersAndCountsOnlyDurableReceipts)

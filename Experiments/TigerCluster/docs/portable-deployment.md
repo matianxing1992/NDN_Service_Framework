@@ -216,6 +216,17 @@ Controller public parameters、配对 master key、根证书/私钥和必要代�
 目录 0700、私有文件 0600，仅相应角色可读，不进 Git。必须验证完整跨进程恢复；
 保存证书不证明 ABE 主密钥/公参已恢复，持久身份也不替代当前授权检查。
 
+## 基线（2026-11-30）
+
+- `Experimental` 当前基线为 `bc42d478`（含 Spec 271 合并）。**模型发布路径尚未默认启用 271 的
+  manifest 认证与 compact INSERT**，从该基线切出的分支做保护发布仍走旧逐包路径（约 8 MB/s）：
+  **不要用该分支的发布耗时/吞吐做结论或验收。**
+- 「manifest 认证 + compact INSERT 作为模型发布默认」将由负责人在 `Experimental` 之上单独提交；
+  落地后以新 commit 为基线，rebase 后再测。
+- 只需 Spec 272 工作、不想带 271 的分支，正确基点是 `a2090369`（272 tip），不是 `bc42d478`。
+- 自检：`git merge-base --is-ancestor bc42d478 HEAD`；只保留自己的提交：
+  `git rebase --onto <新基线> <旧基点> <分支>`；无自有提交则从目标基线重切。
+
 ## 5. 从小模型到目标模型
 
 共享机制修改先完成 focused native 检查和 installed MiniNDN CPU cold/warm。

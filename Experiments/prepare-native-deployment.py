@@ -696,11 +696,11 @@ def prepare_provider_signer(prefix, ndnsec, identity, rsa_metadata, home, inputs
     return metadata
 
 
-# One Slurm allocation node carries one Provider on one exclusive GPU (the
-# A-route bounded component) or the existing two Providers on two exclusive
-# GPUs.  No other Provider count is a supported projection.
-SINGLE_NODE_PROVIDER_IDS = ("provider-0", "provider-1")
-SINGLE_NODE_GPU_COUNTS = (1, 2)
+# One Slurm allocation node carries one Provider per exclusive GPU.  The
+# supported rank counts match the legal tensor degrees (1/2/4/8); any other
+# count is not a supported projection.
+SINGLE_NODE_PROVIDER_IDS = tuple("provider-" + str(index) for index in range(8))
+SINGLE_NODE_GPU_COUNTS = (1, 2, 4, 8)
 ALLOCATION_DEVICE = re.compile(r"allocated:(?:[0-9]|[1-5][0-9]|6[0-3])")
 MIB = 1024 * 1024
 # The bounded component needs one 80 GiB device: weight/workspace/kv/activation/
@@ -738,12 +738,14 @@ def allocation_device_index(device, gpu_count):
 
 
 def validate_single_node_placement(placement):
-    """Bind one or two Providers to distinct allocation GPUs of one Slurm node.
+    """Bind one, two, four or eight Providers to distinct allocation GPUs of one
+    Slurm node.
 
     The A-route bounded component runs as one Provider on one exclusive GPU;
-    the existing two-Provider form keeps its exact device-mutual-exclusion
-    contract.  The frozen two-turn token fixture belongs to the explicit local
-    profile; this projection must not declare its own rendered turns.
+    the two-Provider form keeps its exact device-mutual-exclusion contract; the
+    4/8 rank forms are the multi-rank geometries once their catalog exists.
+    The frozen two-turn token fixture belongs to the explicit local profile;
+    this projection must not declare its own rendered turns.
     """
     platform, nodes, providers = placement["platform"], placement["nodes"], placement["providers"]
     count = platform.get("slurm", {}).get("gpu", {}).get("count") if isinstance(platform, dict) else None
@@ -857,7 +859,11 @@ def load_slurm_placement(path):
     # remaining fields are wrong; check them before the field-set comparison.
     if not single_node and "provider_slots" in placement:
         validate_multi_gpu_placement(placement)
-    if set(placement) != required | optional:
+    # Two-node placements keep their historical `turns`-only form; the
+    # multi-GPU form adds `provider_slots`.  Both are subsets of the optional
+    # set, but the required fields must always be present.
+    keys = set(placement)
+    if not required <= keys <= required | optional:
         raise ValueError("DEPLOYMENT_SLURM_PLACEMENT_FIELDS_INVALID")
     if single_node:
         validate_single_node_placement(placement)

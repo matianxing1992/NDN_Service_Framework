@@ -3,6 +3,7 @@
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeGroupKeyAdmission.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPreparation.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-manifest.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-repository.hpp"
 #include "ndn-service-framework/ServiceProvider.hpp"
 
@@ -14,6 +15,8 @@ namespace ndn_service_framework { class ServiceUser; }
 namespace ndnsf::di {
 
 struct NativePreparedCanonicalPublication;
+struct NativeModelObjectKeyIndexV2;
+struct NativeModelObjectPartBinding;
 
 struct NativeModelObjectKeyIndexV1
 {
@@ -38,6 +41,12 @@ public:
   NativeStoredModelObjectKeyLease(const NativeStoredModelObjectKeyLease&) = delete;
   NativeStoredModelObjectKeyLease& operator=(const NativeStoredModelObjectKeyLease&) = delete;
 
+  /** Bind the lease to a sealed assignment: only objects of the assigned roles'
+   *  weight parts may be added afterwards. Without a binding the historical
+   *  behavior is preserved for the existing single-publication callers. */
+  void bindAssignment(const NativeModelObjectKeyIndexV2& index,
+                      const NativeStoredModelManifest& manifest,
+                      const std::vector<std::string>& roles);
   void add(NativeStoredModelIndexedObject object, std::vector<std::uint8_t> key);
   void finalize();
   const NativeStoredModelReference& publication() const noexcept { return m_publication; }
@@ -71,7 +80,96 @@ private:
   std::map<std::string, Entry> m_entries;
   std::string m_cacheIdentity;
   bool m_finalized = false;
+  /** Objects admitted by the bound assignment; empty means unbound. */
+  std::set<std::string> m_assignedObjects;
+  bool m_hasAssignment = false;
 };
+
+/** Multi-publication part that owns one stored-model object (C11). */
+struct NativeModelObjectPartBinding
+{
+  std::string partId;
+  std::string partRootWireDigest;
+};
+
+/** V2 request-scoped table: every stored object is bound to a declared weight
+ *  part, so an object key cannot be replayed across parts of the same model. */
+struct NativeModelObjectKeyIndexV2
+{
+  NativeModelObjectKeyIndexV1 v1;
+  /** Canonical object Name URI -> owning part. */
+  std::map<std::string, NativeModelObjectPartBinding> partByObjectName;
+  /** partId -> pinned root wire digest. */
+  std::map<std::string, std::string> rootWireDigestByPartId;
+};
+
+/** Validate the V2 table: object bindings must cover exactly the V1 objects,
+ *  reference declared parts and agree with the part root digests. */
+void
+nativeValidateModelObjectKeyIndexV2(const NativeModelObjectKeyIndexV2& index);
+
+/** AAD for one V2 object; differs from the V1 schema by the part binding. */
+NativeJson
+nativeStoredModelObjectKeyAssociatedDataV2(const NativeJson& context,
+  const NativeStoredModelReference& publication,
+  const NativeModelObjectPartBinding& part,
+  const NativeStoredModelIndexedObject& object, const ndn::Name& forwardingHint);
+
+/** Assignment-scoped object selection from the V2 part table.
+ *
+ * A selected Provider reads only the objects bound to its admitted weight part,
+ * and the part digest it pins must equal the manifest's declared root wire
+ * digest. Unselected parts' objects are never returned; a selection that names
+ * an undeclared part, or an object bound to a part that cannot be matched to the
+ * manifest, fails closed.
+ */
+struct NativeModelObjectPartSelection
+{
+  std::set<std::string> objectNames;
+  std::map<std::string, std::string> rootWireDigestByPartId;
+};
+
+/** Role-scoped selection: resolve the manifest's part covers for the assigned
+ *  roles and return only the objects of those parts.
+ *
+ * This is the assignment boundary: the caller names the sealed roles it was
+ * granted, the manifest decides which weight parts cover them, and the object
+ * key index decides which objects belong to each part. A role without a
+ * declared part, a duplicate role or an empty role list fails closed.
+ */
+/** Validate that a requested object set is exactly scoped to the assigned roles.
+ *
+ * The requested names (for example the objects a sealed plan says it will read)
+ * must all belong to the roles' manifest parts; any object owned by another part
+ * is rejected, so a role cannot widen its own read set by naming foreign
+ * objects. The check does not mutate the index.
+ */
+/** Resolve already-selected object names to their V2 part bindings.
+ *
+ * The Requester/Provider selection path keeps V1 object references; this maps
+ * each selected object to the declared weight part it belongs to, failing closed
+ * when an object has no part binding (never assuming a default part).
+ */
+std::map<std::string, NativeModelObjectPartBinding>
+nativeBindSelectedObjectsToParts(const NativeModelObjectKeyIndexV2& index,
+                                 const std::vector<std::string>& selectedObjects);
+
+void
+nativeValidateModelObjectSelectionForRoles(const NativeModelObjectKeyIndexV2& index,
+                                           const NativeStoredModelManifest& manifest,
+                                           const std::vector<std::string>& roles,
+                                           const std::vector<std::string>& requestedObjects);
+
+NativeModelObjectPartSelection
+nativeSelectModelObjectPartsForRoles(const NativeModelObjectKeyIndexV2& index,
+                                     const NativeStoredModelManifest& manifest,
+                                     const std::vector<std::string>& roles);
+
+
+NativeModelObjectPartSelection
+nativeSelectModelObjectPartsForAssignment(const NativeModelObjectKeyIndexV2& index,
+                                          const NativeStoredModelManifest& manifest,
+                                          const std::set<std::string>& selectedPartIds);
 
 std::set<std::string>
 nativeSelectModelObjectKeyDataNames(const NativeModelObjectKeyIndexV1& index,

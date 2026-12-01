@@ -22,12 +22,37 @@ struct NativeStoredModelReference
   void validate() const;
 };
 
+/** One weight part of a multi-publication model (C11 handle v2).
+ *
+ * The part carries its own publication reference and part-level master key; the
+ * meta handle remains the public trust anchor and owns this list.
+ */
+struct NativeStoredModelPartReference
+{
+  std::string partId;
+  NativeStoredModelReference publication;
+  std::vector<std::uint8_t> masterKey;
+
+  NativeStoredModelPartReference() = default;
+  NativeStoredModelPartReference(const NativeStoredModelPartReference&) = default;
+  NativeStoredModelPartReference(NativeStoredModelPartReference&&) noexcept = default;
+  NativeStoredModelPartReference& operator=(const NativeStoredModelPartReference&) = default;
+  NativeStoredModelPartReference& operator=(NativeStoredModelPartReference&&) noexcept = default;
+  /** Wipe the part key when the reference is destroyed. */
+  ~NativeStoredModelPartReference();
+
+  void validate() const;
+};
+
 /** Private capability transferred through a trusted channel, never public Repo metadata.
  * The root wire digest is the trust anchor; DigestSha256 alone does not prove origin.
  */
 struct NativeStoredModelHandle : NativeStoredModelReference
 {
   std::vector<std::uint8_t> masterKey;
+  /** Empty for a v1 single-publication handle; non-empty for a multi-part v2
+   *  handle whose meta publication anchors every weight part. */
+  std::vector<NativeStoredModelPartReference> parts;
 
   NativeStoredModelHandle() = default;
   NativeStoredModelHandle(const NativeStoredModelHandle&) = default;
@@ -36,6 +61,12 @@ struct NativeStoredModelHandle : NativeStoredModelReference
   NativeStoredModelHandle& operator=(NativeStoredModelHandle&&) noexcept;
   ~NativeStoredModelHandle();
   void validate() const;
+  /** Effective part list: v1 handles degrade to one implicit part (read-only). */
+  std::vector<NativeStoredModelPartReference> partReferences() const;
+  /** Handle (publication reference + part key) that owns `objectName`.
+   *  A v1 handle returns itself; a v2 handle selects the part whose publication
+   *  prefix contains the object, failing closed when no part matches. */
+  NativeStoredModelHandle objectHandle(const ndn::Name& objectName) const;
 };
 
 /** Atomic private-file export. The parent directory must already exist. */

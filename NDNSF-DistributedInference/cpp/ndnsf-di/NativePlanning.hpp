@@ -245,13 +245,56 @@ struct NativeRoleResourceRequirement
   std::optional<std::uint64_t> activationBytes;
   std::optional<std::uint64_t> transientBytes;
   double safetyMargin = 1.1;
+  // Appended after every historical member so existing positional aggregate
+  // initialization `{backends, weight, workspace, kv, activation, transient,
+  // margin}` keeps its exact meaning.
+  /** C13: read-only host mapping (for example an Engram table) owned by the role. */
+  std::optional<std::uint64_t> hostModuleBytes;
+  /** C12: per-rank collective/transfer buffers needed by a multi-rank role. */
+  std::optional<std::uint64_t> collectiveBytes;
 
   void validate() const;
-  /** Complete maintained RoleResourceRequirement schema, preserving nulls. */
+  /** Complete maintained RoleResourceRequirement schema, preserving nulls.
+   *  The host/collective fields appear only when a v2 profile declared them,
+   *  so legacy canonical bytes keep their historical identity. */
   std::string canonicalJson() const;
   /** Python-compatible integer peak; null if unknown, throws on uint64 overflow. */
   std::optional<std::uint64_t> estimatedPeakGpuMemoryBytes() const;
+  /** Device peak including the per-rank collective buffers (v2 only). */
+  std::optional<std::uint64_t> estimatedPeakDeviceBytesWithCollectives() const;
+  /** Host mapping bytes that must fit on the node; null when undeclared. */
+  std::optional<std::uint64_t> estimatedHostModuleBytes() const;
 };
+
+/** Parse one resource profile entry.
+ *
+ *  Accepts the legacy 7-key profile (`backends` + five byte budgets +
+ *  `safety_margin`) and the v2 9-key profile that additionally declares
+ *  `host_module_bytes` and `collective_bytes`. Any other shape is rejected.
+ */
+NativeRoleResourceRequirement
+nativeRoleResourceRequirementFromJson(const NativeJson& entry, const std::string& context,
+                                      const std::vector<std::string>& allowedBackends);
+
+/** Worst-case resource summary of one pipeline stage.
+ *
+ *  Device bytes are the maximum over the stage's ranks (a stage cannot be
+ *  admitted by averaging a hot rank against a cold one). Host module bytes are
+ *  the largest declared host mapping of the stage, assuming the ranks of one
+ *  stage share the same read-only inode (C13); the total is the sum over stages
+ *  because different stages may map different modules.
+ */
+struct NativeStageResourceSummary
+{
+  std::string stage;
+  std::size_t ranks = 0;
+  std::uint64_t worstDeviceBytes = 0;
+  std::uint64_t hostModuleBytes = 0;
+};
+
+std::vector<NativeStageResourceSummary>
+nativeSummarizeStageResources(const std::map<std::string, std::vector<std::string>>& rolesByStage,
+                              const std::map<std::string, NativeRoleResourceRequirement>& profiles);
 
 struct NativeProviderPlanningView
 {
@@ -315,6 +358,9 @@ struct NativeSplitCandidate
   std::vector<std::string> crossPartitionTensors;
   std::map<std::string, std::uint64_t> tensorDegreesByRole;
   std::map<std::string, std::vector<std::string>> rankArtifactDigestsByRole;
+  /** Custom ONNX domains required by the sealed kernel ABI (C15); copied from
+   *  the catalog and carried into every expanded role. */
+  std::vector<std::string> customOpDomains;
   int selectionPriority = 0;
   std::string inputIngressRole;
   std::string resultEgressRole;

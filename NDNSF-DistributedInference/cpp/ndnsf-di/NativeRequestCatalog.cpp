@@ -7,6 +7,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-catalog.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-kernel-admission.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/NativeQwenPlanner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-split.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/wan/wan-preparation.hpp"
@@ -57,35 +58,17 @@ resourceProfilesFromCatalog(const NativeJson& split, const std::vector<std::stri
   for (const auto& role : roles) {
     if (role.empty()) throw std::invalid_argument("native role resource identity is empty");
     const auto entry = profiles->find(role);
-    if (entry == profiles->end() || !entry->is_object() || entry->size() != 7 ||
-        !entry->contains("backends") || !entry->at("backends").is_array() ||
-        !entry->contains("safety_margin") || !entry->at("safety_margin").is_number())
-      throw std::invalid_argument("native role resource profile is incomplete");
-    NativeRoleResourceRequirement profile;
-    for (const auto& backend : entry->at("backends")) {
-      if (!backend.is_string())
-        throw std::invalid_argument("native role resource backend must be a string");
-      const auto name = backend.get<std::string>();
-      if (name.empty() || std::find(allowedBackends.begin(), allowedBackends.end(), name) ==
-                            allowedBackends.end() ||
-          std::find(profile.backends.begin(), profile.backends.end(), name) != profile.backends.end())
-        throw std::invalid_argument("native role resource backend is unsupported or repeated");
-      profile.backends.push_back(name);
-    }
-    const auto bytes = [&](const char* key) {
-      const auto value = entry->find(key);
-      if (value == entry->end() || !value->is_number_unsigned())
-        throw std::invalid_argument("native role resource budget is unknown or not uint64");
-      return value->get<std::uint64_t>();
-    };
-    profile.weightBytes = bytes("weight_bytes");
-    profile.workspaceBytes = bytes("workspace_bytes");
-    profile.kvBytes = bytes("kv_bytes");
-    profile.activationBytes = bytes("activation_bytes");
-    profile.transientBytes = bytes("transient_bytes");
-    profile.safetyMargin = entry->at("safety_margin").get<double>();
-    if (!profile.estimatedPeakGpuMemoryBytes())
-      throw std::invalid_argument("native role resource peak is unknown");
+    if (entry == profiles->end())
+      throw std::invalid_argument("native role resource profile is missing");
+    NativeRoleResourceRequirement profile =
+      nativeRoleResourceRequirementFromJson(*entry, "native", allowedBackends);
+    // The placement/validation path still consumes the legacy five-budget peak
+    // and does not understand host-module or collective buffers yet. Admitting
+    // such a profile here would under-report device memory, so the normal
+    // entry rejects it until those consumers are extended.
+    if (profile.hostModuleBytes || profile.collectiveBytes)
+      throw std::invalid_argument("extended role resource budgets are not admitted by the "
+                                  "placement path yet");
     result.emplace(role, std::move(profile));
   }
   return result;
@@ -602,6 +585,26 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   if ((route == CatalogRoute::DEEPSEEK_V41) != (model.descriptor.adapterId == "deepseek-v41"))
     throw std::invalid_argument(
       "splitter.kind and adapterId must agree on the DeepSeek V4.1 catalog route");
+  // C15: a quantized DeepSeek catalog must bind the portable kernel ABI; the
+  // CPU/FP32 profiles keep the historical catalog without the section.
+  std::optional<std::vector<deepseek::DeepSeekV41KernelAbi>> kernelAbi;
+  const bool quantized = route == CatalogRoute::DEEPSEEK_V41 &&
+    (model.descriptor.quantizationSubtype != "none" &&
+     !model.descriptor.quantizationSubtype.empty());
+  if (root.contains("kernel_abi")) {
+    if (route != CatalogRoute::DEEPSEEK_V41)
+      throw std::invalid_argument("kernel_abi is only admitted on the DeepSeek V4.1 route");
+    try {
+      kernelAbi = deepseek::nativeParseKernelAbiTable(root.at("kernel_abi"));
+    }
+    catch (const std::exception& error) {
+      throw std::invalid_argument(std::string("catalog kernel_abi is invalid: ") + error.what());
+    }
+  }
+  else if (quantized) {
+    throw std::invalid_argument(
+      "a quantized DeepSeek catalog must declare kernel_abi (C15)");
+  }
   if (layouts != nullptr && route != CatalogRoute::ONNX_SOURCE)
     throw std::invalid_argument("tensor layout preflight requires ONNX_SOURCE");
   const bool canonicalSteps = route == CatalogRoute::ONNX_SOURCE &&
@@ -740,6 +743,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   }
   NativeRequestCatalog result;
   result.automaticContract = std::move(automaticContract);
+  result.kernelAbi = std::move(kernelAbi);
   // Candidates built from a projected plan skip the splitter's per-stage enumeration, so
   // they are collected separately and prepared through the same state binding and role
   // preparation as an enumerated candidate. A projected candidate with empty prepared
@@ -1329,6 +1333,16 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     std::move(entries), control,
     sourceDefined ? NativeStateContractBinding::SOURCE : NativeStateContractBinding::DECLARED);
   if (deepseekLayout) {
+    // C15: carry the sealed kernel ABI's custom domains into the candidate so
+    // every expanded role and Provider session knows which library it needs.
+    if (result.kernelAbi.has_value()) {
+      deepseekLayout->candidate.customOpDomains =
+        deepseek::nativeRequiredCustomOpDomains(*result.kernelAbi);
+      // The candidate was sealed before the kernel ABI was attached; recompute
+      // its digest so the identity covers the required custom domains.
+      deepseekLayout->candidate.candidateDigest =
+        deepseekLayout->candidate.computedDigest();
+    }
     // C1/C3: full-form strategy. The region port is the production role
     // preparer bound to the exact owned model and catalog; the closure keeps the
     // immutable preparation alive instead of borrowing a stack object.
@@ -1545,7 +1559,8 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
                                                  result.stateMapping, roles);
       auto sealed = deepseek::buildDeepSeekV41ExecutionPlan(
         facts, bound, roles, bound.executionPlan.modelName.empty()
-          ? result.model.descriptor.modelName : bound.executionPlan.modelName);
+          ? result.model.descriptor.modelName : bound.executionPlan.modelName,
+        &result.stateMapping);
       bound.executionPlan = std::move(sealed.plan);
       bound.candidateDigest = bound.computedDigest();
       bound.validate(result.model.graph);

@@ -1380,6 +1380,42 @@ BOOST_AUTO_TEST_CASE(CudaSwitchesSplitTheResidentSessionIdentity)
   spec.metadata["arenaExtendStrategy"] = "kSameAsRequested";
   BOOST_CHECK(nativeSessionIdentity(spec, selection) != base);
 }
+
+BOOST_AUTO_TEST_CASE(ProtectedSessionIdentityBindsCudaOptionsAndCustomOps)
+{
+  NativeModelRunnerSpec spec;
+  spec.metadata["protectedResidentIdentity"] = "protected-model";
+  OnnxRuntimeProviderSelection selection;
+  selection.selectedProvider = "cuda";
+  BOOST_CHECK_EQUAL(nativeSessionIdentity(spec, selection), "protected-model");
+
+  for (const bool withIo : {false, true}) {
+    if (withIo) spec.metadata["automaticIoContract"] = "{}";
+    const auto base = nativeSessionIdentity(spec, selection);
+    spec.metadata["cudnnConvUseMaxWorkspace"] = "0";
+    const auto explicitZero = nativeSessionIdentity(spec, selection);
+    BOOST_CHECK_NE(explicitZero, base);
+
+    spec.customOpsLibraryPath = "/opt/ndnsf/lib/deepseek-custom-ops.so";
+    spec.customOpsLibraryDigest = "first-digest";
+    spec.requiredCustomOpDomains = {"ndnsf.deepseek"};
+    spec.requiredCustomOpTypes = {"Gemm", "Reduce"};
+    const auto withLibrary = nativeSessionIdentity(spec, selection);
+    BOOST_CHECK_NE(withLibrary, explicitZero);
+    spec.customOpsLibraryDigest = "replacement-digest";
+    BOOST_CHECK_NE(nativeSessionIdentity(spec, selection), withLibrary);
+    spec.customOpsLibraryDigest = "first-digest";
+    spec.requiredCustomOpDomains = {"ndnsf.deepseek", "Gemm"};
+    spec.requiredCustomOpTypes = {"Reduce"};
+    BOOST_CHECK_NE(nativeSessionIdentity(spec, selection), withLibrary);
+
+    spec.metadata.erase("cudnnConvUseMaxWorkspace");
+    spec.customOpsLibraryPath.clear();
+    spec.customOpsLibraryDigest.clear();
+    spec.requiredCustomOpDomains.clear();
+    spec.requiredCustomOpTypes.clear();
+  }
+}
 BOOST_AUTO_TEST_SUITE_END()
 
 } // namespace ndnsf::di::tests

@@ -183,6 +183,20 @@ NativeStoredModelObjectKeyLease::~NativeStoredModelObjectKeyLease() noexcept
 }
 
 void
+NativeStoredModelObjectKeyLease::bindAssignment(const NativeModelObjectKeyIndexV2& index,
+                                                const NativeStoredModelManifest& manifest,
+                                                const std::vector<std::string>& roles)
+{
+  if (m_finalized)
+    throw std::logic_error("MODEL_OBJECT_LEASE_FINALIZED");
+  if (m_hasAssignment)
+    throw std::logic_error("MODEL_OBJECT_LEASE_ASSIGNMENT_BOUND");
+  const auto selection = nativeSelectModelObjectPartsForRoles(index, manifest, roles);
+  m_assignedObjects = selection.objectNames;
+  m_hasAssignment = true;
+}
+
+void
 NativeStoredModelObjectKeyLease::add(NativeStoredModelIndexedObject indexed,
                                      std::vector<std::uint8_t> key)
 {
@@ -195,6 +209,11 @@ NativeStoredModelObjectKeyLease::add(NativeStoredModelIndexedObject indexed,
         OPENSSL_cleanse(key.data(), key.size());
     }
   } keyWiper{key};
+  if (m_hasAssignment) {
+    const auto name = indexed.object.name.toUri();
+    if (m_assignedObjects.count(name) == 0)
+      throw std::invalid_argument("MODEL_OBJECT_LEASE_FOREIGN_OBJECT: " + name);
+  }
   require(!m_finalized && m_entries.size() < 4096 && key.size() == STORED_OBJECT_KEY_BYTES &&
     m_publication.producer.isPrefixOf(indexed.object.name) && indexed.segmentBytes > 0 &&
     indexed.object.plaintextBytes > 0 && indexed.object.plaintextBytes <= (1ULL << 30) &&
@@ -265,6 +284,46 @@ NativeStoredModelObjectKeyLease::open(const ndn::Name& name,
 {
   const auto& entry = find(name);
   return nativeOpenStoredModelObjectWithKey(m_publication, entry.object, entry.key, ciphertext);
+}
+
+void
+nativeValidateModelObjectKeyIndexV2(const NativeModelObjectKeyIndexV2& index)
+{
+  require(!index.v1.storedObjectsByName.empty() &&
+          index.v1.storedObjectsByName.size() <= 4096 &&
+          !index.rootWireDigestByPartId.empty());
+  for (const auto& item : index.rootWireDigestByPartId) {
+    if (item.first.empty() || item.first.size() > 8 ||
+        item.first.find_first_not_of("0123456789") != std::string::npos ||
+        (item.first.size() > 1 && item.first.front() == '0') || item.first == "0")
+      throw std::invalid_argument("DI_MODEL_OBJECT_KEYS_INVALID_PART_ID");
+    if (item.second.size() != 71 || item.second.compare(0, 7, "sha256:") != 0)
+      throw std::invalid_argument("DI_MODEL_OBJECT_KEYS_INVALID_PART_DIGEST");
+  }
+  require(index.partByObjectName.size() == index.v1.storedObjectsByName.size());
+  for (const auto& object : index.v1.storedObjectsByName) {
+    const auto binding = index.partByObjectName.find(object.first);
+    if (binding == index.partByObjectName.end())
+      throw std::invalid_argument("DI_MODEL_OBJECT_KEYS_MISSING_PART_BINDING");
+    const auto root = index.rootWireDigestByPartId.find(binding->second.partId);
+    if (root == index.rootWireDigestByPartId.end() ||
+        root->second != binding->second.partRootWireDigest)
+      throw std::invalid_argument("DI_MODEL_OBJECT_KEYS_PART_BINDING_MISMATCH");
+  }
+}
+
+NativeJson
+nativeStoredModelObjectKeyAssociatedDataV2(const NativeJson& context,
+  const NativeStoredModelReference& publication,
+  const NativeModelObjectPartBinding& part,
+  const NativeStoredModelIndexedObject& object, const ndn::Name& forwardingHint)
+{
+  require(!part.partId.empty() && part.partRootWireDigest.size() == 71);
+  return NativeJson{{"schema", "ndnsf-di-stored-model-object-key-aad-v2"},
+    {"context", context}, {"publication", storedPublicationJson(publication)},
+    {"part", NativeJson{{"partId", part.partId},
+                        {"rootWireDigest", part.partRootWireDigest}}},
+    {"object", storedObjectJson(object)}, {"retrieval", storedRetrievalJson(forwardingHint)}};
 }
 
 std::set<std::string>
@@ -766,6 +825,108 @@ nativeFetchAndOpenStoredModelObjectCurrent(
   const auto plaintext = lease.open(name,
     std::vector<std::uint8_t>(ciphertext->begin(), ciphertext->end()));
   return ndn::Buffer(plaintext.begin(), plaintext.end());
+}
+
+
+std::map<std::string, NativeModelObjectPartBinding>
+nativeBindSelectedObjectsToParts(const NativeModelObjectKeyIndexV2& index,
+                                 const std::vector<std::string>& selectedObjects)
+{
+  nativeValidateModelObjectKeyIndexV2(index);
+  std::set<std::string> wanted;
+  for (const auto& name : selectedObjects) {
+    if (name.empty() || !wanted.insert(name).second)
+      throw std::invalid_argument("MODEL_OBJECT_SELECTION_INVALID: " + name);
+  }
+  if (wanted.empty())
+    throw std::invalid_argument("MODEL_OBJECT_SELECTION_EMPTY");
+  std::map<std::string, NativeModelObjectPartBinding> bindings;
+  for (const auto& name : wanted) {
+    const auto binding = index.partByObjectName.find(name);
+    if (binding == index.partByObjectName.end())
+      throw std::invalid_argument("MODEL_OBJECT_SELECTION_MISSING_PART_BINDING: " + name);
+    bindings.emplace(name, binding->second);
+  }
+  return bindings;
+}
+
+void
+nativeValidateModelObjectSelectionForRoles(const NativeModelObjectKeyIndexV2& index,
+                                           const NativeStoredModelManifest& manifest,
+                                           const std::vector<std::string>& roles,
+                                           const std::vector<std::string>& requestedObjects)
+{
+  const auto selection = nativeSelectModelObjectPartsForRoles(index, manifest, roles);
+  std::set<std::string> wanted;
+  for (const auto& name : requestedObjects) {
+    if (name.empty() || !wanted.insert(name).second)
+      throw std::invalid_argument("MODEL_OBJECT_SELECTION_INVALID: " + name);
+  }
+  for (const auto& name : wanted) {
+    if (selection.objectNames.count(name) == 0)
+      throw std::invalid_argument("MODEL_OBJECT_SELECTION_FOREIGN_OBJECT: " + name);
+  }
+}
+
+NativeModelObjectPartSelection
+nativeSelectModelObjectPartsForRoles(const NativeModelObjectKeyIndexV2& index,
+                                     const NativeStoredModelManifest& manifest,
+                                     const std::vector<std::string>& roles)
+{
+  if (roles.empty())
+    throw std::invalid_argument("MODEL_OBJECT_PART_SELECTION_NO_ROLE");
+  std::set<std::string> selected;
+  std::set<std::string> seenRoles;
+  for (const auto& role : roles) {
+    if (role.empty() || !seenRoles.insert(role).second)
+      throw std::invalid_argument("MODEL_OBJECT_PART_SELECTION_ROLE_INVALID: " + role);
+    const auto parts = nativeStoredModelPartsForRole(manifest, role);
+    if (parts.empty())
+      throw std::invalid_argument("MODEL_OBJECT_PART_SELECTION_ROLE_HAS_NO_PART: " + role);
+    selected.insert(parts.begin(), parts.end());
+  }
+  return nativeSelectModelObjectPartsForAssignment(index, manifest, selected);
+}
+
+NativeModelObjectPartSelection
+nativeSelectModelObjectPartsForAssignment(const NativeModelObjectKeyIndexV2& index,
+                                          const NativeStoredModelManifest& manifest,
+                                          const std::set<std::string>& selectedPartIds)
+{
+  nativeValidateStoredModelManifest(manifest);
+  nativeValidateModelObjectKeyIndexV2(index);
+  if (selectedPartIds.empty())
+    throw std::invalid_argument("MODEL_OBJECT_PART_SELECTION_EMPTY");
+  std::map<std::string, std::string> manifestDigestByPart;
+  for (const auto& part : manifest.parts)
+    manifestDigestByPart.emplace(part.partId, part.rootWireDigest);
+  NativeModelObjectPartSelection selection;
+  for (const auto& partId : selectedPartIds) {
+    const auto digest = manifestDigestByPart.find(partId);
+    if (digest == manifestDigestByPart.end())
+      throw std::invalid_argument("MODEL_OBJECT_PART_SELECTION_UNDECLARED: " + partId);
+    const auto pinned = index.rootWireDigestByPartId.find(partId);
+    if (pinned == index.rootWireDigestByPartId.end() ||
+        pinned->second != digest->second)
+      throw std::invalid_argument("MODEL_OBJECT_PART_SELECTION_DIGEST_MISMATCH: " + partId);
+    selection.rootWireDigestByPartId.emplace(partId, digest->second);
+  }
+  for (const auto& [objectName, binding] : index.partByObjectName) {
+    if (selectedPartIds.count(binding.partId) == 0)
+      continue;
+    const auto digest = manifestDigestByPart.find(binding.partId);
+    if (digest == manifestDigestByPart.end())
+      throw std::invalid_argument("MODEL_OBJECT_PART_SELECTION_UNDECLARED_OBJECT_PART: " +
+                                  objectName);
+    if (!binding.partRootWireDigest.empty() &&
+        binding.partRootWireDigest != digest->second)
+      throw std::invalid_argument("MODEL_OBJECT_PART_SELECTION_OBJECT_DIGEST_MISMATCH: " +
+                                  objectName);
+    selection.objectNames.insert(objectName);
+  }
+  if (selection.objectNames.empty())
+    throw std::invalid_argument("MODEL_OBJECT_PART_SELECTION_HAS_NO_OBJECT");
+  return selection;
 }
 
 } // namespace ndnsf::di

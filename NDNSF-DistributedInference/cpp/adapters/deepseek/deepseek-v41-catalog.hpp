@@ -41,6 +41,108 @@ struct DeepSeekV41CatalogLayout
   NativeCanonicalRolePreparer::NodeMap nodeMapping;
 };
 
+/** One carried tensor that crosses a pipeline cut and must become a remote
+ *  step slot on the consumer role (C14). */
+struct DeepSeekV41CarriedPlanSlot
+{
+  std::string name;
+  std::string dtype;
+  std::vector<std::int64_t> shape;
+  std::string producerRole;
+  std::vector<std::string> consumerRoles;
+};
+
+/** Typed contract of one role output tensor. */
+struct DeepSeekV41CarriedOutputContract
+{
+  std::string dtype;
+  std::vector<std::int64_t> shape;
+};
+
+/** Validate that a carried remote slot does not conflict with a consumer's
+ *  sealed graph input: an existing same-name port must carry the same dtype and
+ *  shape; a consumer role without any sealed input contract is rejected, while
+ *  an absent port is legal because the remote slot supplies it.
+ */
+void
+nativeValidateCarriedConsumerPorts(
+  const std::vector<DeepSeekV41CarriedPlanSlot>& slots,
+  const std::map<std::string,
+    std::map<std::string, DeepSeekV41CarriedOutputContract>>& consumerInputs);
+
+/** Derive the remote carried slots of one cut from the facts.
+ *
+ * `roleRanges` maps role name to its half-open layer interval; `roleOutputs`
+ * names the typed outputs each role's sealed assembly exposes;
+ * `carriedPhysicalOutputs` maps the logical carried key
+ * (`<kind>.<producerLayer>`) to the physical successor tensors the owner
+ * assembly exposes for it. A crossing carried tensor must already be exposed by
+ * the producer role (owner extra output); when it is not, the caller fails
+ * closed instead of inventing an unbacked remote slot.
+ */
+std::vector<DeepSeekV41CarriedPlanSlot>
+nativeDeepSeekCarriedPlanSlots(const DeepSeekV41Facts& facts, std::uint64_t cut,
+                               const std::map<std::string,
+                                 std::pair<std::uint64_t, std::uint64_t>>& roleRanges,
+                               const std::map<std::string,
+                                 std::map<std::string, DeepSeekV41CarriedOutputContract>>& roleOutputs,
+                               const std::map<std::string, std::vector<std::string>>&
+                                 carriedPhysicalOutputs);
+
+
+/** Rank-stage project of a single-stage tensor-parallel layout (C12/T20b).
+ *
+ * One CALL_SUBGRAPH step per rank owns the full declared layer range and the
+ * per-rank artifact digest; one receiving SUM step reduces the per-rank partial
+ * outputs. The stage-bound dependencies are included so the plan builder can
+ * adopt the project without re-deriving the rank geometry.
+ */
+struct DeepSeekV41RankStagePlan
+{
+  std::vector<std::string> roles;
+  std::vector<NativeExecutionStepSpec> steps;
+  std::vector<NativeDependencySpec> dependencies;
+};
+
+/** Build the rank-stage project of one base role at `degree`.
+ *
+ * `artifactDigestByRankRole` must declare exactly one frozen ONNX artifact per
+ * rank role; `partialSlot`/`outputSlot` describe the typed partial and reduced
+ * tensor. The helper is layout-only: it does not inspect ONNX bytes.
+ */
+DeepSeekV41RankStagePlan
+nativeBuildDeepSeekRankStagePlan(const DeepSeekV41Facts& facts, std::uint64_t degree,
+                                 const std::string& baseRole,
+                                 std::pair<std::uint64_t, std::uint64_t> sourceLayers,
+                                 const std::map<std::string, std::string>& artifactDigestByRankRole,
+                                 const NativeStepSlotSpec& partialSlot,
+                                 const NativeStepSlotSpec& outputSlot);
+
+/** Declared tensor-parallel geometry of one DeepSeek catalog splitter.
+ *
+ * `degree` 1 keeps the historical single-rank form.  For degree>1 the splitter
+ * must carry one artifact digest per rank role (`<base>#<rank>`, rank from 0);
+ * the facts v2 `parallel` section is the authority on whether the degree is
+ * legal for every shardable axis.
+ */
+struct DeepSeekV41TensorDegrees
+{
+  std::uint64_t degree = 1;
+  /** Rank role id -> artifact digests; exactly one whole-region artifact per rank. */
+  std::map<std::string, std::vector<std::string>> artifactDigestsByRankRole;
+};
+
+/** Parse and validate the optional `tensor_degrees` / `rank_artifact_digests_by_role`
+ *  declaration of a DEEPSEEK_V41 splitter against the sealed facts.
+ *
+ * Absent `tensor_degrees` means degree 1 and keeps the 272 byte-compatible form;
+ * the two fields must appear together.  A degree above one requires facts v2
+ * with the parallel section, a legal degree and one digest per rank role.
+ */
+DeepSeekV41TensorDegrees
+nativeDeepSeekTensorDegrees(const DeepSeekV41Facts& facts, const NativeJson& splitter,
+                            const std::vector<std::string>& roles);
+
 /** Build the sealed DeepSeek-V41 layout declared by one catalog.
  *
  * `splitter` is the catalog's `splitter` object with
@@ -174,7 +276,8 @@ DeepSeekV41ExecutionPlan
 buildDeepSeekV41ExecutionPlan(const DeepSeekV41Facts& facts,
                               const NativeSplitCandidate& candidate,
                               const std::vector<NativeSelectionRoleV3>& roles,
-                              const std::string& serviceName);
+                              const std::string& serviceName,
+                              const NativeStateTensorMapping* stateMapping = nullptr);
 
 /** Bind one TOKEN_FEEDBACK control edge per token-consuming role.
  *

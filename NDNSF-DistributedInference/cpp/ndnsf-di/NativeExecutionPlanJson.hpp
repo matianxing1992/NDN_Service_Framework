@@ -64,6 +64,8 @@ struct NativeSelectionRoleV3
   std::string adapterDescriptorDigest;
   std::string assemblerDescriptorDigest;
   std::string backendAbi;
+  /** C15: custom ONNX domains this role's session must register before running. */
+  std::vector<std::string> customOpDomains;
   std::vector<std::uint64_t> nodeIndices;
   std::vector<NativeAssemblyTensorContractV3> expectedInputs;
   std::vector<NativeAssemblyTensorContractV3> expectedOutputs;
@@ -245,6 +247,13 @@ stringArrayFromJson(const boost::property_tree::ptree& node, const std::string& 
  * Provider-only canonicalArtifactName and legacy plan metadata are not wire fields.
  */
 std::string nativeSelectionProjectionV3ToJson(const NativeSelectionProjectionV3& projection);
+
+/** Canonical role wire used inside a V3 Selection (C15 custom domains included). */
+std::string nativeSelectionRoleV3ToJson(const NativeSelectionRoleV3& role);
+
+/** Decode a canonical role wire; `selectedRole` is carried outside the role body. */
+NativeSelectionRoleV3 nativeSelectionRoleV3FromJson(const std::string& wire,
+                                                    const std::string& selectedRole);
 
 /** Immutable execution configuration. Names, input and deadlines use fixed
  * placeholders here and are rebound by each authenticated invocation. */

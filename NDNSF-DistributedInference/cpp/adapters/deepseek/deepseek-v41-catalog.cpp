@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-catalog.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-tp.hpp"
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.hpp"
@@ -38,6 +39,13 @@ fail(const std::string& message)
   throw std::invalid_argument("deepseek v41 catalog " + message);
 }
 
+void
+require(bool condition, const std::string& message)
+{
+  if (!condition)
+    fail(message);
+}
+
 const NativeJson&
 requireObject(const NativeJson& value, const std::string& where)
 {
@@ -63,6 +71,24 @@ requireExactKeys(const NativeJson& object, const std::string& where,
   }
 }
 
+
+void
+requireKeysExcept(const NativeJson& object, const std::string& where,
+                  std::initializer_list<const char*> required,
+                  std::initializer_list<const char*> optional)
+{
+  std::set<std::string> allowed;
+  for (const auto* key : required) allowed.insert(key);
+  for (const auto* key : optional) allowed.insert(key);
+  for (const auto& item : object.items()) {
+    if (!allowed.count(item.key()))
+      fail("unknown field '" + item.key() + "' in '" + where + "'");
+  }
+  for (const auto* key : required) {
+    if (!object.count(key))
+      fail("field '" + std::string(key) + "' is missing in '" + where + "'");
+  }
+}
 std::string
 requireString(const NativeJson& object, const std::string& where, const char* key)
 {
@@ -415,6 +441,264 @@ requireRoleArtifacts(const NativeJson& splitter, const std::vector<std::string>&
 
 } // namespace
 
+DeepSeekV41TensorDegrees
+nativeDeepSeekTensorDegrees(const DeepSeekV41Facts& facts, const NativeJson& splitter,
+                            const std::vector<std::string>& roles)
+{
+  requireObject(splitter, "splitter");
+  DeepSeekV41TensorDegrees result;
+  const auto degreeJson = splitter.find("tensor_degrees");
+  const auto artifactsJson = splitter.find("rank_artifact_digests_by_role");
+  if (degreeJson == splitter.end()) {
+    if (artifactsJson != splitter.end())
+      fail("splitter.rank_artifact_digests_by_role requires tensor_degrees");
+    return result;
+  }
+  if (!degreeJson->is_number_unsigned())
+    fail("splitter.tensor_degrees is not an unsigned integer");
+  result.degree = degreeJson->get<std::uint64_t>();
+  if (result.degree == 0)
+    fail("splitter.tensor_degrees must be positive");
+  if (result.degree > 1) {
+    if (!facts.parallel)
+      fail("tensor_degrees>1 requires deepseek facts v2 with the parallel section");
+    const auto& legal = facts.parallel->legalDegrees;
+    if (std::find(legal.begin(), legal.end(), result.degree) == legal.end())
+      fail("tensor_degrees " + std::to_string(result.degree) +
+           " is not a legal degree declared by the facts");
+  }
+  std::vector<std::string> expectedRoles;
+  for (const auto& role : roles) {
+    if (role.empty())
+      fail("a DeepSeek role name is empty");
+    if (result.degree == 1)
+      expectedRoles.push_back(role);
+    else {
+      for (std::uint64_t rank = 0; rank < result.degree; ++rank)
+        expectedRoles.push_back(role + "#" + std::to_string(rank));
+    }
+  }
+  if (artifactsJson == splitter.end()) {
+    if (result.degree > 1)
+      fail("tensor_degrees>1 requires splitter.rank_artifact_digests_by_role");
+    return result;
+  }
+  if (!artifactsJson->is_object() ||
+      artifactsJson->size() != expectedRoles.size())
+    fail("splitter.rank_artifact_digests_by_role does not cover every rank role");
+  std::set<std::string> seenDigests;
+  for (const auto& rankRole : expectedRoles) {
+    const auto entry = artifactsJson->find(rankRole);
+    if (entry == artifactsJson->end() || !entry->is_array() || entry->size() != 1)
+      fail("splitter.rank_artifact_digests_by_role needs exactly one artifact for '" +
+           rankRole + "'");
+    if (!entry->front().is_string() || !looksLikeDigest(entry->front().get<std::string>()))
+      fail("splitter.rank_artifact_digests_by_role has a non-digest artifact for '" +
+           rankRole + "'");
+    // Every rank executes a different weight slice, so two rank roles sharing
+    // one artifact digest would silently execute the same weights twice.
+    if (!seenDigests.insert(entry->front().get<std::string>()).second)
+      fail("splitter.rank_artifact_digests_by_role reuses one artifact digest across ranks");
+    result.artifactDigestsByRankRole.emplace(
+      rankRole, std::vector<std::string>{entry->front().get<std::string>()});
+  }
+  return result;
+}
+
+void
+nativeValidateCarriedConsumerPorts(
+  const std::vector<DeepSeekV41CarriedPlanSlot>& slots,
+  const std::map<std::string,
+    std::map<std::string, DeepSeekV41CarriedOutputContract>>& consumerInputs)
+{
+  for (const auto& slot : slots) {
+    for (const auto& consumerRole : slot.consumerRoles) {
+      const auto role = consumerInputs.find(consumerRole);
+      if (role == consumerInputs.end())
+        fail("carried input '" + slot.name + "' has no sealed input contract for role '" +
+             consumerRole + "'");
+      const auto port = role->second.find(slot.name);
+      if (port == role->second.end())
+        continue;  // the remote slot itself declares the consumer's input
+      if (port->second.dtype != slot.dtype || port->second.shape != slot.shape)
+        fail("carried input '" + slot.name + "' conflicts with the sealed consumer port of '" +
+             consumerRole + "'");
+    }
+  }
+}
+
+std::vector<DeepSeekV41CarriedPlanSlot>
+nativeDeepSeekCarriedPlanSlots(const DeepSeekV41Facts& facts, std::uint64_t cut,
+                               const std::map<std::string,
+                                 std::pair<std::uint64_t, std::uint64_t>>& roleRanges,
+                               const std::map<std::string,
+                                 std::map<std::string, DeepSeekV41CarriedOutputContract>>& roleOutputs,
+                               const std::map<std::string, std::vector<std::string>>&
+                                 carriedPhysicalOutputs)
+{
+  std::vector<DeepSeekV41CarriedPlanSlot> result;
+  if (cut == 0)
+    return result;
+  const auto roleOfLayer = [&roleRanges](std::uint64_t layer) -> std::string {
+    for (const auto& [role, range] : roleRanges) {
+      if (layer >= range.first && layer < range.second)
+        return role;
+    }
+    fail("carried state names layer " + std::to_string(layer) +
+         " outside every role range");
+    throw std::logic_error("unreachable");
+  };
+  std::set<std::string> names;
+  for (const auto& entry : facts.carriedState) {
+    const auto producerRole = roleOfLayer(entry.producerLayer);
+    std::vector<std::string> consumerRoles;
+    for (const auto consumer : entry.consumers) {
+      const auto role = roleOfLayer(consumer);
+      if (role == producerRole)
+        continue;
+      if (std::find(consumerRoles.begin(), consumerRoles.end(), role) == consumerRoles.end())
+        consumerRoles.push_back(role);
+    }
+    if (consumerRoles.empty())
+      continue;
+    if (consumerRoles.size() != 1)
+      fail("carried tensor '" + std::string(toString(entry.kind)) +
+           "' crosses more than one pipeline boundary");
+    const std::string key =
+      std::string(toString(entry.kind)) + "." + std::to_string(entry.producerLayer);
+    std::vector<std::string> physicalNames;
+    const auto physical = carriedPhysicalOutputs.find(key);
+    if (physical == carriedPhysicalOutputs.end() || physical->second.empty())
+      fail("C14 assembly wiring pending: no exported output for carried '" + key + "'");
+    physicalNames.insert(physicalNames.end(), physical->second.begin(), physical->second.end());
+    // C14 bundles the validity counters with the tensor: the consumer cannot
+    // interpret the valid region from the tensor alone.
+    if (!entry.counters.empty()) {
+      const auto counters = carriedPhysicalOutputs.find(key + ".counters");
+      if (counters == carriedPhysicalOutputs.end() || counters->second.empty())
+        fail("C14 assembly wiring pending: no exported counter output for carried '" +
+             key + "'");
+      physicalNames.insert(physicalNames.end(), counters->second.begin(),
+                           counters->second.end());
+    }
+    const auto outputs = roleOutputs.find(producerRole);
+    if (outputs == roleOutputs.end())
+      fail("producer role '" + producerRole + "' has no sealed output contract");
+    for (const auto& name : physicalNames) {
+      // The same counter tensor bounds several carried tensors (for example one
+      // compress_len shared by the KV/index pair), so an identical physical
+      // output is carried once rather than rejected as a duplicate.
+      if (!names.insert(name).second)
+        continue;
+      const auto contract = outputs->second.find(name);
+      if (contract == outputs->second.end())
+        fail("C14 assembly wiring pending: producer role '" + producerRole +
+             "' does not expose the carried output '" + name + "'");
+      DeepSeekV41CarriedPlanSlot slot;
+      slot.name = name;
+      slot.dtype = contract->second.dtype;
+      slot.shape = contract->second.shape;
+      slot.producerRole = producerRole;
+      slot.consumerRoles = consumerRoles;
+      result.push_back(std::move(slot));
+    }
+  }
+  return result;
+}
+
+DeepSeekV41RankStagePlan
+nativeBuildDeepSeekRankStagePlan(const DeepSeekV41Facts& facts, std::uint64_t degree,
+                                 const std::string& baseRole,
+                                 std::pair<std::uint64_t, std::uint64_t> sourceLayers,
+                                 const std::map<std::string, std::string>& artifactDigestByRankRole,
+                                 const NativeStepSlotSpec& partialSlot,
+                                 const NativeStepSlotSpec& outputSlot)
+{
+  require(!baseRole.empty(), "rank stage base role is empty");
+  require(sourceLayers.first < sourceLayers.second &&
+          sourceLayers.second <= facts.layerCount, "rank stage layer range is invalid");
+  require(partialSlot.slotId != outputSlot.slotId,
+          "rank partial and reduced output must have distinct slot names");
+  require(!partialSlot.dtype.empty() && !partialSlot.shape.empty(),
+          "rank partial contract is incomplete");
+  require(partialSlot.source == "LOCAL_STEP", "partial slot must be a local step output");
+  require(outputSlot.source == "LOCAL_STEP", "reduced slot must be a local step output");
+  // The degree must be declared and legal for every shardable axis.
+  (void)nativeDeepSeekRankSlices(*facts.parallel, degree);
+  DeepSeekV41RankStagePlan project;
+  project.roles.reserve(degree);
+  std::set<std::string> digests;
+  for (std::uint64_t rank = 0; rank < degree; ++rank) {
+    const auto role = nativeDeepSeekRankRole(baseRole, degree, rank);
+    project.roles.push_back(role);
+    const auto digest = artifactDigestByRankRole.find(role);
+    if (digest == artifactDigestByRankRole.end() ||
+        digest->second.size() != 71 ||
+        digest->second.compare(0, 7, "sha256:") != 0)
+      fail("rank role '" + role + "' has no sealed artifact digest");
+    if (!digests.insert(digest->second).second)
+      fail("rank roles share the same artifact digest");
+    NativeExecutionStepSpec step;
+    step.stepId = role + "/call/0";
+    step.unitId = role;
+    step.operation = "CALL_SUBGRAPH";
+    step.artifactEntry = role + "/artifact/0";
+    step.sourceLayers = sourceLayers;
+    step.outputSlots.push_back(partialSlot);
+    const auto rejectReserved = [&role] (const NativeStepSlotSpec& slot) {
+      if (slot.slotId == "banked_state" || slot.slotId == "request_input")
+        fail("rank step '" + role + "' reuses a reserved slot name");
+    };
+    rejectReserved(partialSlot);
+    project.steps.push_back(std::move(step));
+  }
+  // The receiving SUM step reduces the per-rank partials into the final tensor.
+  NativeExecutionStepSpec sum;
+  // The receiving SUM is executed by an already declared rank unit; the last
+  // rank consumes its own partial as a local step and the peers' partials over
+  // Named Data, so the plan never names an undeclared unit.
+  sum.stepId = project.roles.back() + "/sum/0";
+  sum.unitId = project.roles.back();
+  sum.operation = "SUM";
+  NativeStepSlotSpec reduced = outputSlot;
+  sum.outputSlots.push_back(std::move(reduced));
+  for (std::uint64_t rank = 0; rank < degree; ++rank) {
+    NativeStepSlotSpec input = partialSlot;
+    const bool localContribution = rank + 1 == degree;
+    input.source = localContribution ? "LOCAL_STEP" : "REMOTE_STEP";
+    // A SUM step needs one distinct input slot per contributing rank; the
+    // producer slot is always the partial output name.
+    input.slotId = partialSlot.slotId + "." + std::to_string(rank);
+    input.producerStepId = project.roles.at(rank) + "/call/0";
+    input.producerSlotId = partialSlot.slotId;
+    sum.inputSlots.push_back(input);
+    if (localContribution)
+      continue;
+    NativeDependencySpec dependency;
+    dependency.keyScope = "deepseek-v41/rank-partial/" + baseRole + "/" +
+                          partialSlot.slotId + "/" + std::to_string(rank);
+    dependency.topicPrefix = "/NDNSF/DI/DeepSeekV41/RankPartial";
+    dependency.objectNameTemplate =
+      "/NDNSF/DI/DeepSeekV41/RankPartial/{sessionId}/{producerRole}/{sequence}";
+    dependency.producers = {project.roles.at(rank)};
+    dependency.consumers = {project.roles.back()};
+    dependency.tensors = {partialSlot.slotId};
+    dependency.operationKind = "RANK_PARTIAL";
+    dependency.dependencyId = dependency.keyScope;
+    dependency.producerStepId = project.roles.at(rank) + "/call/0";
+    dependency.producerSlotId = partialSlot.slotId;
+    dependency.consumerStepId = sum.stepId;
+    dependency.consumerSlotId = partialSlot.slotId + "." + std::to_string(rank);
+    project.dependencies.push_back(std::move(dependency));
+  }
+  project.steps.push_back(std::move(sum));
+  // The project is only valid if every produced step satisfies the sealed step
+  // contract (unique slots, producer bindings, SUM input/output separation).
+  for (const auto& step : project.steps)
+    step.validate();
+  return project;
+}
+
 DeepSeekV41CatalogLayout
 buildDeepSeekV41CatalogLayout(const NativeModelDescriptor& descriptor,
                               const NativeGraphSnapshot& sourceGraph,
@@ -440,17 +724,18 @@ buildDeepSeekV41CatalogLayout(const NativeModelDescriptor& descriptor,
   const bool fullLayout = roles.size() == 1;
   if (roles.size() == 2 && roles[0] == roles[1])
     fail("requires two distinct pipeline roles");
-  requireExactKeys(splitter, "splitter",
-                   fullLayout
-                     ? std::initializer_list<const char*>{
-                         "kind", "roles", "input_ingress_role", "result_egress_role",
-                         "boundary_outputs", "facts_digest", "artifact_digests_by_role",
-                         "fragment_digests_by_role", "resources_by_role"}
-                     : std::initializer_list<const char*>{
-                         "kind", "roles", "input_ingress_role", "result_egress_role",
-                         "layer_cut", "boundary_outputs", "facts_digest",
-                         "artifact_digests_by_role", "fragment_digests_by_role",
-                         "resources_by_role"});
+  requireKeysExcept(splitter, "splitter",
+                    fullLayout
+                      ? std::initializer_list<const char*>{
+                          "kind", "roles", "input_ingress_role", "result_egress_role",
+                          "boundary_outputs", "facts_digest", "artifact_digests_by_role",
+                          "fragment_digests_by_role", "resources_by_role"}
+                      : std::initializer_list<const char*>{
+                          "kind", "roles", "input_ingress_role", "result_egress_role",
+                          "layer_cut", "boundary_outputs", "facts_digest",
+                          "artifact_digests_by_role", "fragment_digests_by_role",
+                          "resources_by_role"},
+                    {"tensor_degrees", "rank_artifact_digests_by_role"});
   if (requireString(splitter, "splitter", "kind") != "DEEPSEEK_V41")
     fail("splitter.kind is not DEEPSEEK_V41");
   // The versioned facts section is authenticated by the catalog as a whole; its
@@ -467,6 +752,14 @@ buildDeepSeekV41CatalogLayout(const NativeModelDescriptor& descriptor,
     fail("the facts bind another source revision than the catalog descriptor");
   if (requireDigest(splitter, "splitter", "facts_digest") != facts.digest())
     fail("sealed facts digest differs from the deepseek_v41 section");
+  // Multi-rank geometry is declared and validated here, but the sealed plan
+  // builder still emits a single-rank plan; admitting degree>1 would silently
+  // drop the rank partition, so the catalog fails closed until T20b completes.
+  const auto degrees = nativeDeepSeekTensorDegrees(facts, splitter, roles);
+  if (degrees.degree > 1)
+    fail("DEEPSEEK_MULTI_RANK_PLAN_UNSUPPORTED: tensor_degrees " +
+         std::to_string(degrees.degree) +
+         " is declared and valid, but the sealed plan builder is still single-rank");
 
   if (fullLayout) {
     if (requireString(splitter, "splitter", "input_ingress_role") != roles.front() ||
@@ -511,15 +804,7 @@ buildDeepSeekV41CatalogLayout(const NativeModelDescriptor& descriptor,
   std::uint64_t cut = 0;
   if (!fullLayout) {
     cut = requireUint(splitter, "splitter", "layer_cut", false);
-    if (cut >= facts.layerCount)
-      fail("cut " + std::to_string(cut) + " is outside the " + std::to_string(facts.layerCount) +
-           "-layer model");
-    const auto conflict = facts.dependencyConflict(cut);
-    if (!conflict.empty())
-      fail("cut " + std::to_string(cut) + " " + conflict);
-    if (std::find(facts.legalWholeLayerCuts.begin(), facts.legalWholeLayerCuts.end(), cut) ==
-        facts.legalWholeLayerCuts.end())
-      fail("cut " + std::to_string(cut) + " is not an allowed whole-layer cut");
+    nativeValidateDeepSeekCut(facts, cut);
   }
   control.requireActive();
 
@@ -1061,7 +1346,8 @@ DeepSeekV41ExecutionPlan
 buildDeepSeekV41ExecutionPlan(const DeepSeekV41Facts& facts,
                               const NativeSplitCandidate& candidate,
                               const std::vector<NativeSelectionRoleV3>& roles,
-                              const std::string& serviceName)
+                              const std::string& serviceName,
+                              const NativeStateTensorMapping* stateMapping)
 {
   if (serviceName.empty())
     fail("execution plan service name is empty");
@@ -1231,6 +1517,198 @@ buildDeepSeekV41ExecutionPlan(const DeepSeekV41Facts& facts,
     dependency.consumerStepId = crossing.second + "/call/0";
     dependency.consumerSlotId = tensor;
     plan.dependencies.push_back(std::move(dependency));
+  }
+
+  // C14: carried state crossing the selected cut becomes a typed remote slot on
+  // the consumer step and a step-bound dependency from the owner step. The
+  // owner output must already be exposed by its sealed assembly; otherwise the
+  // plan fails closed instead of inventing an unbacked remote tensor.
+  if (plan.roles.size() == 2 && !facts.carriedState.empty()) {
+    if (stateMapping == nullptr)
+      fail("C14 assembly wiring pending: carried state requires the sealed state mapping");
+    std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> roleRanges;
+    std::map<std::string, std::map<std::string, DeepSeekV41CarriedOutputContract>> roleOutputs;
+    for (const auto& roleName : plan.roles) {
+      const auto& role = preparedRole(roles, roleName);
+      roleRanges.emplace(roleName, std::make_pair(role.layerBegin, role.layerEnd));
+      auto& outputs = roleOutputs[roleName];
+      for (const auto& port : role.expectedOutputs) {
+        DeepSeekV41CarriedOutputContract contract;
+        contract.dtype = port.dtype;
+        for (const auto& dimension : port.shape) {
+          if (const auto* value = std::get_if<std::int64_t>(&dimension))
+            contract.shape.push_back(*value);
+          else
+            fail("carried output '" + port.name + "' has a non-integer dimension");
+        }
+        outputs.emplace(port.name, std::move(contract));
+      }
+    }
+    const auto cut = preparedRole(roles, plan.roles.front()).layerEnd;
+    // Physical successor tensors of the carried state: the owner assembly already
+    // exposes every state successor as an extra output, so the mapping is the
+    // sealed state-output table of the producer role.
+    std::map<std::string, std::vector<std::string>> carriedPhysical;
+    for (const auto& entry : facts.carriedState) {
+      std::string suffix;
+      switch (entry.kind) {
+      case DeepSeekV41CarriedTensorKind::COMPRESS_KV: suffix = ".compress_kv"; break;
+      case DeepSeekV41CarriedTensorKind::INDEX_K: suffix = ".index_k"; break;
+      case DeepSeekV41CarriedTensorKind::TOPK_IDX: suffix = ".topk_idx"; break;
+      case DeepSeekV41CarriedTensorKind::CANDIDATE_MASK: suffix = ".candidate_mask"; break;
+      case DeepSeekV41CarriedTensorKind::COUNTERS: suffix = ""; break;
+      }
+      const auto& producerLayer = facts.layerAt(entry.producerLayer);
+      std::vector<std::string> slotNames;
+      if (entry.kind == DeepSeekV41CarriedTensorKind::COUNTERS) {
+        slotNames = entry.counters;
+      }
+      else {
+        for (const auto& slot : producerLayer.stateSlots) {
+          if (slot.name.size() >= suffix.size() &&
+              slot.name.compare(slot.name.size() - suffix.size(), suffix.size(), suffix) == 0)
+            slotNames.push_back(slot.name);
+        }
+        if (slotNames.empty())
+          fail("C14 assembly wiring pending: producer layer has no '" + suffix +
+               "' state slot for the carried tensor");
+      }
+      std::vector<std::string>& physical =
+        carriedPhysical[std::string(toString(entry.kind)) + "." +
+                        std::to_string(entry.producerLayer)];
+      const std::string producerRole = [&] {
+        for (const auto& roleName : plan.roles) {
+          const auto& role = preparedRole(roles, roleName);
+          if (entry.producerLayer >= role.layerBegin && entry.producerLayer < role.layerEnd)
+            return roleName;
+        }
+        fail("carried producer layer has no plan role");
+        throw std::logic_error("unreachable");
+      }();
+      const auto outputs = stateMapping->outputs.find(producerRole);
+      if (outputs == stateMapping->outputs.end())
+        fail("C14 assembly wiring pending: state map has no outputs for the producer role");
+      for (const auto& slotName : slotNames) {
+        const auto mapped = outputs->second.find(slotName);
+        if (mapped == outputs->second.end() || mapped->second.empty())
+          fail("C14 assembly wiring pending: state map exposes no output for slot '" +
+               slotName + "'");
+        physical.insert(physical.end(), mapped->second.begin(), mapped->second.end());
+      }
+      if (!entry.counters.empty()) {
+        auto& counterPhysical =
+          carriedPhysical[std::string(toString(entry.kind)) + "." +
+                          std::to_string(entry.producerLayer) + ".counters"];
+        for (const auto& counter : entry.counters) {
+          const auto mapped = outputs->second.find(counter);
+          if (mapped == outputs->second.end() || mapped->second.empty())
+            fail("C14 assembly wiring pending: state map exposes no counter output for '" +
+                 counter + "'");
+          counterPhysical.insert(counterPhysical.end(), mapped->second.begin(),
+                                 mapped->second.end());
+        }
+      }
+    }
+    const auto carried = nativeDeepSeekCarriedPlanSlots(facts, cut, roleRanges, roleOutputs,
+                                                        carriedPhysical);
+    // The consumer's sealed graph inputs must not disagree with the carried
+    // tensor (an absent port is fine: the remote step slot supplies it).
+    std::map<std::string,
+      std::map<std::string, DeepSeekV41CarriedOutputContract>> consumerInputs;
+    for (const auto& roleName : plan.roles) {
+      auto& contracts = consumerInputs[roleName];
+      for (const auto& port : preparedRole(roles, roleName).expectedInputs) {
+        DeepSeekV41CarriedOutputContract contract;
+        contract.dtype = port.dtype;
+        for (const auto& dimension : port.shape) {
+          if (const auto* value = std::get_if<std::int64_t>(&dimension))
+            contract.shape.push_back(*value);
+          else
+            fail("consumer input '" + port.name + "' has a non-integer dimension");
+        }
+        contracts.emplace(port.name, std::move(contract));
+      }
+    }
+    nativeValidateCarriedConsumerPorts(carried, consumerInputs);
+    for (const auto& slot : carried) {
+      auto& producerStep = [&] () -> NativeExecutionStepSpec& {
+        for (auto& step : plan.steps) {
+          if (step.unitId == slot.producerRole)
+            return step;
+        }
+        fail("carried tensor '" + slot.name + "' has no producer step");
+        throw std::logic_error("unreachable");
+      }();
+      NativeStepSlotSpec output;
+      output.slotId = slot.name;
+      output.dtype = slot.dtype;
+      for (const auto dimension : slot.shape)
+        output.shape.emplace_back(dimension);
+      output.layoutDigest = nativePlanningDigest("deepseek-v41/carried/" + slot.name);
+      output.source = "LOCAL_STEP";
+      const auto existingOutput = std::find_if(producerStep.outputSlots.begin(),
+        producerStep.outputSlots.end(), [&slot] (const NativeStepSlotSpec& existing) {
+          return existing.slotId == slot.name;
+        });
+      if (existingOutput != producerStep.outputSlots.end()) {
+        if (existingOutput->source != "LOCAL_STEP" || existingOutput->dtype != output.dtype ||
+            existingOutput->shape != output.shape)
+          fail("carried output '" + slot.name + "' conflicts with the sealed owner output");
+      }
+      else {
+        producerStep.outputSlots.push_back(std::move(output));
+      }
+      for (const auto& consumerRole : slot.consumerRoles) {
+        auto& consumerStep = [&] () -> NativeExecutionStepSpec& {
+          for (auto& step : plan.steps) {
+            if (step.unitId == consumerRole)
+              return step;
+          }
+          fail("carried tensor '" + slot.name + "' has no consumer step");
+          throw std::logic_error("unreachable");
+        }();
+        NativeStepSlotSpec input;
+        input.slotId = slot.name;
+        input.dtype = slot.dtype;
+        for (const auto dimension : slot.shape)
+          input.shape.emplace_back(dimension);
+        input.layoutDigest = nativePlanningDigest("deepseek-v41/carried/" + slot.name);
+        input.source = "REMOTE_STEP";
+        input.producerStepId = slot.producerRole + "/call/0";
+        input.producerSlotId = slot.name;
+        const auto existingInput = std::find_if(consumerStep.inputSlots.begin(),
+          consumerStep.inputSlots.end(), [&slot] (const NativeStepSlotSpec& existing) {
+            return existing.slotId == slot.name;
+          });
+        if (existingInput != consumerStep.inputSlots.end()) {
+          if (existingInput->source != "REMOTE_STEP" ||
+              existingInput->producerStepId != input.producerStepId ||
+              existingInput->producerSlotId != input.producerSlotId ||
+              existingInput->dtype != input.dtype || existingInput->shape != input.shape)
+            fail("carried input '" + slot.name +
+                 "' conflicts with the sealed consumer input");
+        }
+        else {
+          consumerStep.inputSlots.push_back(std::move(input));
+        }
+
+        NativeDependencySpec dependency;
+        dependency.keyScope = "deepseek-v41-carried/" + slot.name;
+        dependency.topicPrefix = "/NDNSF/DI/DeepSeekV41/Pipeline";
+        dependency.objectNameTemplate =
+          "/NDNSF/DI/DeepSeekV41/Pipeline/{sessionId}/{producerRole}/{sequence}";
+        dependency.producers = {slot.producerRole};
+        dependency.consumers = {consumerRole};
+        dependency.tensors = {slot.name};
+        dependency.operationKind = PLAN_HANDOFF_OPERATION;
+        dependency.dependencyId = dependency.keyScope;
+        dependency.producerStepId = slot.producerRole + "/call/0";
+        dependency.producerSlotId = slot.name;
+        dependency.consumerStepId = consumerRole + "/call/0";
+        dependency.consumerSlotId = slot.name;
+        plan.dependencies.push_back(std::move(dependency));
+      }
+    }
   }
   plan.validateSteps();
   return result;

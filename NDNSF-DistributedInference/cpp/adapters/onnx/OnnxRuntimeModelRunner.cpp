@@ -405,6 +405,24 @@ sessionIdentity(const NativeModelRunnerSpec& spec,
   const auto cudnnWorkspace = normalizeCudaWorkspaceSwitch(metadata(
     {"cudnnConvUseMaxWorkspace", "cudnn_conv_use_max_workspace"}));
   const auto arenaStrategy = metadata({"arenaExtendStrategy", "arena_extend_strategy"});
+  const auto customOpsIdentity = [&spec] {
+    if (spec.customOpsLibraryPath.empty() && spec.customOpsLibraryDigest.empty() &&
+        spec.requiredCustomOpDomains.empty() && spec.requiredCustomOpTypes.empty()) {
+      return std::string{};
+    }
+    std::ostringstream identity;
+    const auto frame = [&identity] (const std::string& value) {
+      identity << value.size() << ':' << value;
+    };
+    frame("customOpsLibrary");
+    frame(spec.customOpsLibraryPath);
+    frame(spec.customOpsLibraryDigest);
+    frame(std::to_string(spec.requiredCustomOpDomains.size()));
+    for (const auto& domain : spec.requiredCustomOpDomains) frame(domain);
+    frame(std::to_string(spec.requiredCustomOpTypes.size()));
+    for (const auto& type : spec.requiredCustomOpTypes) frame(type);
+    return identity.str();
+  }();
   const auto protectedIdentity = metadata({"protectedResidentIdentity"});
   if (!protectedIdentity.empty()) {
     if (automaticIo == spec.metadata.end()) {
@@ -415,6 +433,7 @@ sessionIdentity(const NativeModelRunnerSpec& spec,
         base += ":cuda:" + std::to_string(cudnnWorkspace.size()) + ":" + cudnnWorkspace +
                 ":" + std::to_string(arenaStrategy.size()) + ":" + arenaStrategy;
       }
+      base += customOpsIdentity;
       if (!spec.deferDependencyInputWarmup) return base;
       const auto framed = "ndnsf-di-deferred-dependency-warmup:" + base;
       return sha256TensorBytes(std::vector<std::uint8_t>(framed.begin(), framed.end()));
@@ -429,6 +448,7 @@ sessionIdentity(const NativeModelRunnerSpec& spec,
     // CUDA allocator/workspace switches change the resident session identity.
     framed += ":" + std::to_string(cudnnWorkspace.size()) + ":" + cudnnWorkspace;
     framed += ":" + std::to_string(arenaStrategy.size()) + ":" + arenaStrategy;
+    framed += customOpsIdentity;
     return sha256TensorBytes(std::vector<std::uint8_t>(framed.begin(), framed.end()));
   }
   const auto modelDigest = metadata({"assembledModelDigest", "artifactDigest",
@@ -476,6 +496,7 @@ sessionIdentity(const NativeModelRunnerSpec& spec,
     frame(cudnnWorkspace);
     frame(arenaStrategy);
   }
+  canonical << customOpsIdentity;
   if (selection.selectedProvider == "cpu" && runnerMetadataBool(spec, {"disableCpuMemArena"})) {
     frame("disableCpuMemArena");
   }
@@ -721,6 +742,14 @@ makeSessionOptions(const OnnxRuntimeProviderSelection& selection,
         graphMetadata.hostMetadataNodes.empty()) {
       options.AddConfigEntry("session.disable_cpu_ep_fallback", "1");
     }
+  }
+  // C15: a plan that names custom kernel domains must have its custom-op library
+  // registered before the session is created; a missing library fails here.
+  const auto customOpsLibrary = nativeRunnerCustomOpsLibrary(spec);
+  if (!customOpsLibrary.empty()) {
+    void* libraryHandle = nullptr;
+    Ort::ThrowOnError(Ort::GetApi().RegisterCustomOpsLibrary(
+      static_cast<OrtSessionOptions*>(options), customOpsLibrary.c_str(), &libraryHandle));
   }
   return options;
 }

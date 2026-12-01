@@ -1140,6 +1140,89 @@ class SingleProviderGpuProjectionTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     prepare.load_slurm_placement(placement_path)
 
+    def test_multi_rank_single_node_projections_are_validated(self):
+        def entries(count):
+            return [dict(id="provider-" + str(index),
+                         gpu_devices=["allocated:" + str(index)]) for index in range(count)]
+
+        for count in (4, 8):
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                placement_path, placement = self.placement(
+                    root, gpu_count=count,
+                    nodes=[dict(id="tiger01", host="itiger01", cpus=8,
+                                gpu_devices=["allocated:" + str(index)
+                                             for index in range(count)])],
+                    providers=entries(count))
+                effective = prepare.load_slurm_placement(placement_path)
+                self.assertEqual(
+                    [row["id"] for row in effective["providers"]],
+                    ["provider-" + str(index) for index in range(count)])
+
+        def unsupported_count(count):
+            def mutate(placement):
+                placement["platform"]["slurm"]["gpu"]["count"] = count
+                placement["nodes"][0]["gpu_devices"] = [
+                    "allocated:" + str(index) for index in range(count)]
+                placement["providers"] = entries(count)
+            return mutate
+
+        def missing_rank(placement):
+            placement["platform"]["slurm"]["gpu"]["count"] = 4
+            placement["nodes"][0]["gpu_devices"] = [
+                "allocated:" + str(index) for index in range(4)]
+            placement["providers"] = entries(3)
+
+        def reused_rank_device(placement):
+            placement["platform"]["slurm"]["gpu"]["count"] = 4
+            placement["nodes"][0]["gpu_devices"] = [
+                "allocated:" + str(index) for index in range(4)]
+            placement["providers"] = entries(4)
+            placement["providers"][3]["gpu_devices"] = ["allocated:0"]
+
+        def unknown_rank_id(placement):
+            placement["platform"]["slurm"]["gpu"]["count"] = 4
+            placement["nodes"][0]["gpu_devices"] = [
+                "allocated:" + str(index) for index in range(4)]
+            placement["providers"] = entries(4)
+            placement["providers"][0]["id"] = "provider-9"
+
+        cases = [(unsupported_count(3), "PLACEMENT_INVALID"),
+                 (unsupported_count(5), "PLACEMENT_INVALID"),
+                 (unsupported_count(6), "PLACEMENT_INVALID"),
+                 (missing_rank, "PLACEMENT_INVALID"),
+                 (reused_rank_device, "DEVICE_REUSED"),
+                 (unknown_rank_id, "PROVIDERS_INVALID")]
+        for mutate, message in cases:
+            with self.subTest(message=mutate.__name__), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                placement_path, placement = self.placement(root)
+                mutate(placement)
+                placement_path.write_text(json.dumps(placement))
+                with self.assertRaisesRegex(ValueError, message):
+                    prepare.load_slurm_placement(placement_path)
+
+        # A one-provider local profile cannot claim a four-rank placement yet:
+        # the multi-rank catalog (T20b) must exist before that projection binds.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            profile, manifest = self.build(root)
+            placement_path, _ = self.placement(
+                root, gpu_count=4,
+                nodes=[dict(id="tiger01", host="itiger01", cpus=8,
+                            gpu_devices=["allocated:" + str(index)
+                                         for index in range(4)])],
+                providers=entries(4))
+            prefix, _, _ = self.delivery(root)
+            work = root / "work"
+            inventory = [dict(node="itiger01", host="itiger01", state="IDLE",
+                              gresType="h100_80gb", gpuTotal=8, gpuAllocated=0, gpuFree=8)]
+            result, _, errors = self.invoke(
+                self.plan_arguments(root, prefix, profile, manifest, placement_path, work),
+                inventory=inventory)
+            self.assertEqual(result, 2)
+            self.assertIn("SINGLE_NODE_PROVIDER_COUNT_MISMATCH", errors)
+
     def test_projection_requires_matching_profile_and_placement_providers(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
