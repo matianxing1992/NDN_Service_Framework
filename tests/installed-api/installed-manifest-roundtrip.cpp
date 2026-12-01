@@ -1,6 +1,11 @@
-// Installed-contract check: build a preserved manifest from Producer-signed packets,
-// commit it into a fresh on-disk Repo, then reopen the store in a separate process
-// and verify the same packets come back byte for byte.
+// Installed-contract check for the storage layer: build a preserved manifest from
+// Producer-signed packets, commit each wire through the atomic original-packet entry,
+// then reopen the store in a separate process and verify every packet comes back
+// unchanged in bytes and in signature type.
+//
+// This exercises RepoCore, not the RepoClient facade. The facade's publishData needs a
+// persistent client bound to a ServiceUser and a live Face, so grant binding and
+// read-side root/page verification are covered elsewhere.
 #include <ndnsf-distributed-repo/FilesystemRepoStoreBackend.hpp>
 #include <ndnsf-distributed-repo/RepoNode.hpp>
 #include <ndn-service-framework/segment-manifest.hpp>
@@ -134,7 +139,7 @@ main(int argc, char** argv)
 
   std::ifstream meta((root / "expect.json").string());
   std::string text((std::istreambuf_iterator<char>(meta)), std::istreambuf_iterator<char>());
-  std::size_t position = 0, checked = 0;
+  std::size_t position = 0, checked = 0, certificate = 0, digestSha256 = 0;
   while ((position = text.find("\"name\":\"", position)) != std::string::npos) {
     position += 8;
     const auto end = text.find('"', position);
@@ -153,9 +158,16 @@ main(int argc, char** argv)
       std::cerr << "wire changed after reopen: " << name << "\n";
       return 1;
     }
+    // A preserved manifest must keep the Producer's certificate signature; a Sha256
+    // digest signature would mean the sources were re-signed on the way in.
+    const ndn::Data packet{ndn::Block(ndn::span<const uint8_t>(wire.data(), wire.size()))};
+    if (packet.getSignatureType() == ndn::tlv::DigestSha256) ++digestSha256;
+    else ++certificate;
     ++checked;
     position = end;
   }
-  std::cout << "READ_AFTER_RESTART verified=" << checked << "\n";
-  return checked == 0 ? 1 : 0;
+  std::cout << "READ_AFTER_RESTART verified=" << checked
+            << " certificate=" << certificate << " digestSha256=" << digestSha256 << "\n";
+  // Every packet must be the Producer's own certificate-signed wire.
+  return (checked == 0 || digestSha256 != 0) ? 1 : 0;
 }
