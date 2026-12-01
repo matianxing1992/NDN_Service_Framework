@@ -664,7 +664,10 @@ localGenerationStateNames(const NativeSelectionProjectionV3& projection)
       result.outputs.push_back(name);
     }
   }
-  if (result.inputs.empty() || result.inputs.size() != result.outputs.size()) {
+  if (result.inputs.size() != result.outputs.size() ||
+      (result.inputs.empty() && (projection.dataflow.terminalResponseOwner ||
+        !nativeCanonicalOnnxUsesRemoteGenerationLineage(projection.plan,
+                                                       projection.assemblyContract())))) {
     throw std::invalid_argument(
       "authenticated generation state contract does not match local role");
   }

@@ -1156,8 +1156,6 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     // parsed only after the source graph identity is proven.
     if (model.descriptor.modelFormat != "onnx")
       throw std::invalid_argument("DEEPSEEK_V41 requires an inspected ONNX source");
-    if (physicalDeepSeekRanks && referenceOnly)
-      throw std::invalid_argument("physical DeepSeek rank preparation requires canonical ONNX bytes");
     const auto graphWork = detail::nativePhaseStarted();
     if (referenceOnly) {
       // C6: rebuild the exact same planning graph from the sealed source-free
@@ -1193,6 +1191,9 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
             model.canonicalInitializerDigest)
         throw std::invalid_argument(
           "deepseek source graph or initializer digest differs from the pinned catalog");
+      if (physicalDeepSeekRanks)
+        deepseek::recordDeepSeekV41RankNodeFacts(*entry.sourceGraphInspection,
+                                                source.modelBytes, control);
     }
     // The semantic planning graph is a projection of this verified source graph,
     // so it keeps the source graph identity instead of accepting a second,
@@ -1224,7 +1225,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       if (splitRoles.size() == 2)
         ends.emplace_back(splitRoles.front(), split.at("layer_cut").get<std::uint64_t>());
       ends.emplace_back(splitRoles.back(), deepseekLayout->facts.layerCount);
-      deepseek::expandDeepSeekV41RankCatalogLayout(*deepseekLayout, source.modelBytes,
+      deepseek::expandDeepSeekV41RankCatalogLayout(*deepseekLayout, model.canonicalSourceDigest,
         *entry.sourceGraphInspection, root.at("rank_source"), ends, layoutControl);
     }
     model.graph = deepseekLayout->graph;
@@ -1586,6 +1587,11 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       bound.validate(result.model.graph);
     }
     if (physicalDeepSeekRanks) {
+      deepseek::validateDeepSeekV41StateContract(*deepseekFacts, bound, result.stateMapping, roles);
+      bound.executionPlan.stateInitialValues =
+        deepseek::buildDeepSeekV41StateContract(*deepseekFacts, bound, roles).stateInitialValues;
+      bound.candidateDigest = bound.computedDigest();
+      bound.validate(result.model.graph);
       deepseek::validateDeepSeekV41RequestInputBytes(*deepseekFacts, bound, roles);
       NativeRequestPreparation::validateRoles(result.model, bound, roles);
     }

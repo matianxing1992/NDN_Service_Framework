@@ -7,6 +7,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-generation-feedback.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-entry-runner.hpp"
 
 #include <onnx/onnx_pb.h>
 #include <openssl/evp.h>
@@ -15,6 +16,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <set>
@@ -1008,10 +1010,10 @@ preparedRole(const std::vector<NativeSelectionRoleV3>& roles, const std::string&
 
 const std::vector<NativeTensorContract>&
 requireStateSide(const std::map<std::string, std::vector<NativeTensorContract>>& byRole,
-                 const std::string& role, const char* side)
+                 const std::string& role, const char* side, bool allowEmpty)
 {
   const auto found = byRole.find(role);
-  if (found == byRole.end() || found->second.empty())
+  if (found == byRole.end() || (!allowEmpty && found->second.empty()))
     fail("role '" + role + "' declares no prepared state " + side);
   return found->second;
 }
@@ -1060,7 +1062,8 @@ crossingRoles(const NativeSplitCandidate& candidate, const std::string& tensor)
 } // namespace
 
 DeepSeekV41StateContract
-deepSeekV41PreparedStateContract(const NativeSplitCandidate& candidate)
+deepSeekV41PreparedStateContract(const NativeSplitCandidate& candidate,
+                                const std::vector<NativeSelectionRoleV3>& roles)
 {
   if (candidate.executionPlan.roles.empty())
     fail("prepared candidate declares no role");
@@ -1068,10 +1071,12 @@ deepSeekV41PreparedStateContract(const NativeSplitCandidate& candidate)
   std::set<std::string> inputs;
   std::set<std::string> outputs;
   for (const auto& roleName : candidate.executionPlan.roles) {
+    const bool remoteLineage = !roles.empty() && nativeCanonicalOnnxUsesRemoteGenerationLineage(
+      candidate.executionPlan, preparedRole(roles, roleName));
     const auto& stateInputs = requireStateSide(candidate.roleStateInputsByRole, roleName,
-                                                "inputs");
+                                              "inputs", remoteLineage);
     const auto& stateOutputs = requireStateSide(candidate.roleStateOutputsByRole, roleName,
-                                                 "outputs");
+                                               "outputs", remoteLineage);
     if (stateInputs.size() != stateOutputs.size())
       fail("role '" + roleName + "' prepared state input/output counts differ");
     for (std::size_t index = 0; index < stateInputs.size(); ++index) {
@@ -1112,8 +1117,14 @@ buildDeepSeekV41StateContract(const DeepSeekV41Facts& facts,
   for (const auto& roleName : candidate.executionPlan.roles) {
     const auto& role = preparedRole(roles, roleName);
     const auto slots = roleStateSlots(facts, role.layerBegin, role.layerEnd);
-    const auto& stateInputs = requireStateSide(candidate.roleStateInputsByRole, roleName, "inputs");
-    const auto& stateOutputs = requireStateSide(candidate.roleStateOutputsByRole, roleName, "outputs");
+    const bool remoteLineage =
+      nativeCanonicalOnnxUsesRemoteGenerationLineage(candidate.executionPlan, role);
+    const auto& stateInputs = requireStateSide(candidate.roleStateInputsByRole, roleName,
+                                              "inputs", remoteLineage);
+    const auto& stateOutputs = requireStateSide(candidate.roleStateOutputsByRole, roleName,
+                                               "outputs", remoteLineage);
+    if (stateInputs.empty() && stateOutputs.empty())
+      continue;
     if (stateInputs.size() != slots.size() || stateOutputs.size() != slots.size())
       fail("role '" + roleName +
            "' prepared state cover differs from the model-fact slot count");
@@ -1171,7 +1182,10 @@ validateDeepSeekV41StateContract(const DeepSeekV41Facts& facts,
   std::size_t checked = 0;
   for (const auto& roleName : candidate.executionPlan.roles) {
     const auto& role = preparedRole(roles, roleName);
-    const auto slots = roleStateSlots(facts, role.layerBegin, role.layerEnd);
+    const bool remoteLineage =
+      nativeCanonicalOnnxUsesRemoteGenerationLineage(candidate.executionPlan, role);
+    const auto slots = remoteLineage ? SlotList{} :
+      roleStateSlots(facts, role.layerBegin, role.layerEnd);
     const auto inputSide = mapping.inputs.find(roleName);
     const auto outputSide = mapping.outputs.find(roleName);
     if (inputSide == mapping.inputs.end() || outputSide == mapping.outputs.end() ||
@@ -1179,9 +1193,9 @@ validateDeepSeekV41StateContract(const DeepSeekV41Facts& facts,
         outputSide->second.size() != slots.size())
       fail("role '" + roleName + "' state mapping does not cover every model-fact slot");
     const auto& preparedInputs = requireStateSide(candidate.roleStateInputsByRole, roleName,
-                                                  "inputs");
+                                                 "inputs", remoteLineage);
     const auto& preparedOutputs = requireStateSide(candidate.roleStateOutputsByRole, roleName,
-                                                   "outputs");
+                                                  "outputs", remoteLineage);
     if (preparedInputs.size() != slots.size() || preparedOutputs.size() != slots.size())
       fail("role '" + roleName +
            "' bound state contracts differ from the model-fact slot count");
@@ -1323,6 +1337,9 @@ deepSeekV41RunnerStateMetadata(const NativeSelectionProjectionV3& projection)
     if (!successors.empty()) successors += ',';
     successors += input + '=' + requestedOutput;
   }
+  if (inputs.empty() && !projection.dataflow.terminalResponseOwner &&
+      nativeCanonicalOnnxUsesRemoteGenerationLineage(projection.plan, role))
+    return metadata;
   if (inputs.empty())
     fail("selected DeepSeek role owns no generation state");
   metadata.emplace("statefulModel", "true");
@@ -2052,9 +2069,33 @@ bindDeepSeekV41GenerationFeedback(NativeExecutionPlan& plan,
   plan.validateSteps();
 }
 
+void
+recordDeepSeekV41RankNodeFacts(NativeOnnxGraphInspection& source,
+                              const std::vector<std::uint8_t>& canonicalBytes,
+                              const NativeAssemblyControl& control)
+{
+  control.requireActive();
+  onnx::ModelProto model;
+  require(canonicalBytes.size() <= static_cast<std::size_t>(std::numeric_limits<int>::max()) &&
+          model.ParseFromArray(canonicalBytes.data(), static_cast<int>(canonicalBytes.size())) &&
+          model.functions_size() == 0 &&
+          static_cast<std::size_t>(model.graph().node_size()) == source.graph.nodes.size(),
+          "rank source is not the inspected canonical ONNX graph");
+  auto metadata = nativeParseJson(source.graphMetadataJson);
+  NativeJson ordinals{{"Add", NativeJson::array()}, {"Identity", NativeJson::array()}};
+  for (int index = 0; index < model.graph().node_size(); ++index) {
+    control.requireActive();
+    const auto& node = model.graph().node(index);
+    if (node.domain().empty() && node.attribute_size() == 0 && ordinals.contains(node.op_type()))
+      ordinals.at(node.op_type()).push_back(static_cast<std::uint64_t>(index));
+  }
+  metadata["plainRankOpOrdinals"] = std::move(ordinals);
+  source.graphMetadataJson = nativeCanonicalJson(metadata);
+}
+
 NativeExecutionPlan
 nativeCompileDeepSeekV41RankPlan(
-  const std::vector<std::uint8_t>& canonicalBytes, const NativeOnnxGraphInspection& source,
+  const std::string& canonicalSourceDigest, const NativeOnnxGraphInspection& source,
   const DeepSeekV41Facts& facts,
   const NativeCanonicalRolePreparer::NodeMap& nodeMapping,
   const NativeJson& rankSource, const std::vector<std::pair<std::string, std::uint64_t>>& stageEnds,
@@ -2062,8 +2103,7 @@ nativeCompileDeepSeekV41RankPlan(
   const NativeRequestControl& control)
 {
   control.requireActive();
-  require(rankSource.at("digest") == nativePlanningDigest(canonicalBytes.data(),
-                                                          canonicalBytes.size()) &&
+  require(rankSource.at("digest") == canonicalSourceDigest &&
           rankSource.at("canonical_graph_digest") == source.canonicalIdentity.graphDigest &&
           rankSource.at("canonical_initializer_digest") == source.canonicalIdentity.initializerDigest,
           "rank source identity differs from the inspected graph");
@@ -2091,8 +2131,8 @@ nativeCompileDeepSeekV41RankPlan(
     const auto digest = nativePlanningDigest(nativeCanonicalJson(NativeJson{
       {"graph", source.canonicalIdentity.graphDigest}, {"mode", mode}, {"begin", begin}, {"end", end}
     }));
-    NativeStageLayout stage{name, digest, {nativeDeepSeekRankRole(name, 2, 0),
-                                           nativeDeepSeekRankRole(name, 2, 1)}};
+    // These units are scoped by the Controller as NDN role permissions.
+    NativeStageLayout stage{name, digest, {name + "/Tensor/Rank/0", name + "/Tensor/Rank/1"}};
     plan.roles.insert(plan.roles.end(), stage.unitRoleIds.begin(), stage.unitRoleIds.end());
     stageByLayer.resize(end, plan.stageLayout.size());
     plan.stageLayout.push_back(std::move(stage));
@@ -2107,15 +2147,19 @@ nativeCompileDeepSeekV41RankPlan(
   const auto outputs = metadata.at("outputs").get<std::set<std::string>>();
   require(nodes.size() == source.graph.nodes.size() &&
           rankSource.at("node_count") == nodes.size(), "rank source has an invalid node count");
-  onnx::ModelProto canonical;
-  require(canonicalBytes.size() <= static_cast<std::size_t>(std::numeric_limits<int>::max()) &&
-          canonical.ParseFromArray(canonicalBytes.data(), static_cast<int>(canonicalBytes.size())) &&
-          canonical.functions_size() == 0 &&
-          static_cast<std::size_t>(canonical.graph().node_size()) == nodes.size(),
-          "rank source is not the inspected canonical ONNX graph");
+  require(metadata.contains("plainRankOpOrdinals"), "rank source lacks prepared operator facts");
+  const auto& encodedOps = metadata.at("plainRankOpOrdinals");
+  requireExactKeys(encodedOps, "prepared rank operators", {"Add", "Identity"});
+  const auto plainOps = encodedOps.get<std::map<std::string, std::vector<std::uint64_t>>>();
+  for (const auto& [op, ordinals] : plainOps) {
+    require(!ordinals.empty() && ordinals.back() < nodes.size() &&
+            std::is_sorted(ordinals.begin(), ordinals.end()) &&
+            std::adjacent_find(ordinals.begin(), ordinals.end()) == ordinals.end(),
+            "rank source has invalid prepared " + op + " facts");
+  }
   const auto isBuiltin = [&](std::uint64_t ordinal, const char* op) {
-    const auto& node = canonical.graph().node(static_cast<int>(ordinal));
-    return node.domain().empty() && node.attribute_size() == 0 && node.op_type() == op;
+    const auto& ordinals = plainOps.at(op);
+    return std::binary_search(ordinals.begin(), ordinals.end(), ordinal);
   };
   std::vector<std::uint64_t> layerByNode(nodes.size());
   for (const auto& semantic : checkedSemanticNodes(facts, source.graph, nodeMapping)) {
@@ -2399,7 +2443,7 @@ nativeCompileDeepSeekV41RankPlan(
 
 void
 expandDeepSeekV41RankCatalogLayout(
-  DeepSeekV41CatalogLayout& layout, const std::vector<std::uint8_t>& canonicalBytes,
+  DeepSeekV41CatalogLayout& layout, const std::string& canonicalSourceDigest,
   const NativeOnnxGraphInspection& source, const NativeJson& rankSource,
   const std::vector<std::pair<std::string, std::uint64_t>>& stageEnds,
   const NativeRequestControl& control)
@@ -2424,7 +2468,7 @@ expandDeepSeekV41RankCatalogLayout(
       encodedSuccessors += ports.front() + '=' + successors.front();
     }
   }
-  auto plan = nativeCompileDeepSeekV41RankPlan(canonicalBytes, source, layout.facts,
+  auto plan = nativeCompileDeepSeekV41RankPlan(canonicalSourceDigest, source, layout.facts,
     layout.nodeMapping, rankSource, stageEnds, encodedSuccessors, layout.facts.modelName, control);
 
   auto result = base;
@@ -2489,18 +2533,22 @@ expandDeepSeekV41RankCatalogLayout(
       mapping.inputs.at(step.unitId)[semantic] = layout.stateMapping.inputs.at(stage).at(semantic);
       mapping.outputs.at(step.unitId)[semantic] =
         layout.stateMapping.outputs.at(stage).at(semantic);
-      const auto copyContract = [&](const auto& declared, auto& target) {
-        const auto& list = declared.at(stage);
-        const auto match = std::find_if(list.begin(), list.end(),
-          [&](const auto& contract) { return contract.name == semantic; });
-        require(match != list.end(), "compiled rank state has no declared facts slot");
-        target.at(step.unitId).push_back(*match);
-      };
-      copyContract(base.roleStateInputsByRole, result.roleStateInputsByRole);
-      copyContract(base.roleStateOutputsByRole, result.roleStateOutputsByRole);
     }
   }
   require(ownedStates.size() == stageByInput.size(), "compiled rank state has incomplete coverage");
+  for (const auto& [unit, stage] : stageByRole) {
+    // The generation wire order comes from the model facts, independently of CALL ordering.
+    const auto copyContracts = [&](const auto& declared, const auto& side, auto& target) {
+      const auto& bindings = side.at(unit);
+      const auto& contracts = declared.at(stage);
+      auto& owned = target.at(unit);
+      std::copy_if(contracts.begin(), contracts.end(), std::back_inserter(owned),
+        [&](const auto& tensor) { return bindings.count(tensor.name) != 0; });
+      require(owned.size() == bindings.size(), "compiled rank state has no declared facts slot");
+    };
+    copyContracts(base.roleStateInputsByRole, mapping.inputs, result.roleStateInputsByRole);
+    copyContracts(base.roleStateOutputsByRole, mapping.outputs, result.roleStateOutputsByRole);
+  }
   for (const auto& [id, nodes] : layout.nodeMapping) {
     control.requireActive();
     const auto& owner = ownerByNode.at(nodes.front());

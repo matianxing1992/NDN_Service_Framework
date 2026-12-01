@@ -15,6 +15,8 @@
 
 namespace ndnsf::di {
 
+struct NativeSelectionRoleV3;
+
 /** Byte identity of one model and its optional external initializer in a source program. */
 struct NativeSourceEntryFiles
 {
@@ -63,6 +65,11 @@ inline constexpr const char* NATIVE_ONNX_ENTRY_TABLE = "canonicalOnnxEntries";
 inline constexpr const char* NATIVE_ONNX_ENTRY_CAPABILITY_V1 = "onnx-call-entry-v1";
 inline constexpr const char* NATIVE_ONNX_STATEFUL_ENTRY_CAPABILITY_V1 =
   "onnx-stateful-call-entry-v1";
+
+/** Check that an indexed peer rank gets epoch lineage from its first CALL input. */
+bool
+nativeCanonicalOnnxUsesRemoteGenerationLineage(const NativeExecutionPlan& plan,
+                                               const NativeSelectionRoleV3& role);
 
 /** Resolve the signed ordinary slots and physical generation state ports of each cut. */
 std::map<std::string, NativeSubgraphEntryContract>

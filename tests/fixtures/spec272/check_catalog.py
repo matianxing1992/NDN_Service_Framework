@@ -1231,11 +1231,12 @@ class Checker:
             # output of the same export; the model/catalog export itself must be
             # byte-identical.
             without_projection = lambda value: {key: item for key, item in value.items()
-                                                if key != "minindn"}
+                                                if key not in ("minindn", "rank_minindn")}
             self.check(without_projection(fresh) ==
                        without_projection(self.index),
                        "reproducibility: re-export sidecar is identical")
-            ranked = ("catalog-rank.json",) if "rank_catalog" in self.index else ()
+            ranked = ("catalog-rank.json", "local-profile-rank.json") \
+                if "rank_catalog" in self.index else ()
             for name in exporter.EXPORTED_FILES + ranked:
                 if name == "catalog-files.json":
                     continue  # compared above without the optional projection

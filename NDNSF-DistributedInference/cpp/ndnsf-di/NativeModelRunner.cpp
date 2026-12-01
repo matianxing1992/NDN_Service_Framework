@@ -476,6 +476,19 @@ RegistryNativeModelRunnerFactory::create(const NativeModelRunnerSpec& spec) cons
         throw std::invalid_argument("whole-region entry differs from its assembled artifact");
       entries.push_back(entry);
     }
+    constexpr char INITIAL_STATE_PREFIX[] = "initialState.";
+    constexpr auto INITIAL_STATE_PREFIX_SIZE = sizeof(INITIAL_STATE_PREFIX) - 1;
+    if (canonicalEntries) {
+      for (const auto& item : spec.metadata) {
+        const auto& key = item.first;
+        if (key.rfind(INITIAL_STATE_PREFIX, 0) != 0) continue;
+        const auto name = key.substr(INITIAL_STATE_PREFIX_SIZE);
+        if (std::none_of(entries.begin(), entries.end(), [&](const auto& entry) {
+              return entry.stateSuccessorByInputGraphName.count(name) != 0;
+            }))
+          throw std::invalid_argument("canonical ONNX initial state lacks a CALL owner: " + name);
+      }
+    }
     const auto makeChild = [&] (const NativeSubgraphEntryContract& entry) {
       auto child = spec;
       child.entryContract.reset();
@@ -488,8 +501,12 @@ RegistryNativeModelRunnerFactory::create(const NativeModelRunnerSpec& spec) cons
       if (sourceProgram || canonicalEntries) {
         child.path = (root / entry.relativeGraphPath).string();
         for (auto metadata = child.metadata.begin(); metadata != child.metadata.end();) {
+          const bool otherEntryState = canonicalEntries &&
+            metadata->first.rfind(INITIAL_STATE_PREFIX, 0) == 0 &&
+            entry.stateSuccessorByInputGraphName.count(
+              metadata->first.substr(INITIAL_STATE_PREFIX_SIZE)) == 0;
           if (metadata->first.rfind("inputScope.", 0) == 0 ||
-              metadata->first.rfind("outputScope.", 0) == 0)
+              metadata->first.rfind("outputScope.", 0) == 0 || otherEntryState)
             metadata = child.metadata.erase(metadata);
           else
             ++metadata;

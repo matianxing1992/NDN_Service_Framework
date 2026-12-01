@@ -3852,11 +3852,30 @@ BOOST_AUTO_TEST_CASE(PreparesTheRankCatalogThroughTheNativeRequesterEntry)
   std::set<std::string> artifacts, recipes;
   std::set<std::uint64_t> owned;
   const auto layerCut = catalog.at("splitter").value("layer_cut", std::uint64_t{8});
+  const auto generationBytes = readFile(root / "generation-options.json");
+  const auto generation = nativeParseJson({generationBytes.begin(), generationBytes.end()});
+  const auto profileBytes = readFile(root / "local-profile-rank.json");
+  const auto providers = nativeParseJson({profileBytes.begin(), profileBytes.end()}).at("providers");
+  BOOST_REQUIRE_EQUAL(providers.size(), prepared.roles.size());
+  NativeSelectionProjectionV3 projection;
+  projection.plan = plan;
+  projection.generationContract.enabled = true;
+  projection.generationContract.stateInputNames =
+    generation.at("stateInputNames").get<std::vector<std::string>>();
+  projection.generationContract.stateOutputNames =
+    generation.at("stateOutputNames").get<std::vector<std::string>>();
+  projection.generationContract.stateSuccessorMap = generation.at("stateSuccessorMap");
+  const auto preparedState = deepseek::deepSeekV41PreparedStateContract(prepared.candidate,
+                                                                       prepared.roles);
+  BOOST_CHECK(preparedState.stateInputNames == projection.generationContract.stateInputNames);
+  BOOST_CHECK(preparedState.stateOutputNames == projection.generationContract.stateOutputNames);
+  BOOST_CHECK_EQUAL(plan.stateInitialValues.size(), preparedState.stateInputNames.size());
   for (std::size_t i = 0; i < prepared.roles.size(); ++i) {
     const auto& role = prepared.roles.at(i);
     const auto stage = i / 2;
     const auto rank = i % 2;
     BOOST_CHECK_EQUAL(role.selectedRole, plan.stageLayout.at(stage).unitRoleIds.at(rank));
+    BOOST_CHECK_EQUAL(role.selectedRole, providers.at(i).at("roles").at(0).get<std::string>());
     BOOST_CHECK_EQUAL(role.tensorParallelDegree, 2);
     BOOST_CHECK_EQUAL(role.tensorParallelRank, rank);
     BOOST_CHECK_EQUAL(role.layerBegin, stage == 0 ? 0 : layerCut);
@@ -3868,9 +3887,53 @@ BOOST_AUTO_TEST_CASE(PreparesTheRankCatalogThroughTheNativeRequesterEntry)
     BOOST_CHECK_EQUAL(inputs.size(), outputs.size());
     BOOST_CHECK_EQUAL(inputs.empty(), rank != 0);
     for (const auto node : role.nodeIndices) BOOST_CHECK(owned.insert(node).second);
+    projection.assembly = role;
+    projection.dataflow.terminalResponseOwner =
+      role.selectedRole == prepared.candidate.resultEgressRole;
+    const auto entries = nativeCanonicalOnnxEntryContracts(projection);
+    BOOST_REQUIRE(!entries.empty());
+    std::size_t successors = 0;
+    for (const auto& [step, entry] : entries) {
+      (void)step;
+      successors += entry.stateSuccessorByInputGraphName.size();
+    }
+    BOOST_CHECK_EQUAL(successors, inputs.size());
+    BOOST_CHECK_EQUAL(deepseek::deepSeekV41RunnerStateMetadata(projection).empty(), rank != 0);
+    if (rank == 0) continue;
+    auto broken = projection;
+    for (auto& edge : broken.plan.dependencies) {
+      if (edge.consumers == std::vector<std::string>{role.selectedRole} &&
+          edge.operationKind == "ACTIVATION")
+        edge.operationKind = "PIPELINE_TRANSFER";
+    }
+    BOOST_CHECK_THROW(nativeCanonicalOnnxEntryContracts(broken), std::invalid_argument);
+    BOOST_CHECK_THROW(deepseek::deepSeekV41RunnerStateMetadata(broken), std::invalid_argument);
+    broken = projection;
+    broken.dataflow.terminalResponseOwner = true;
+    BOOST_CHECK_THROW(nativeCanonicalOnnxEntryContracts(broken), std::invalid_argument);
   }
   BOOST_CHECK_EQUAL(owned.size() + rankSource.at("parallel_phases").size(),
                     rankSource.at("node_count").get<std::size_t>());
+
+  const auto coldSource = parsed.preparation->sourceRefFor(parsed.model.descriptor);
+  BOOST_REQUIRE(coldSource && coldSource->materialManifest);
+  BOOST_REQUIRE(!coldSource->preparedMetadataJson.empty());
+  NativeCanonicalSource reference;
+  reference.preparedMetadataJson = coldSource->preparedMetadataJson;
+  const auto manifest = coldSource->materialManifest->canonicalJson();
+  reference.materialManifest = parseNativeCanonicalMaterialManifest({manifest.begin(),
+                                                                      manifest.end()});
+  BOOST_REQUIRE(reference.materialManifest && !reference.materialManifest->payloadsComplete);
+  const auto reopened = NativeRequestCatalog::load(wire, std::move(reference), assemblyControl());
+  BOOST_REQUIRE(reopened.planningCache);
+  BOOST_REQUIRE_EQUAL(reopened.planningCache->candidates.size(), 1);
+  const auto& restored = reopened.planningCache->candidates.front();
+  BOOST_CHECK_EQUAL(restored.candidate.candidateDigest, prepared.candidate.candidateDigest);
+  BOOST_REQUIRE_EQUAL(restored.roles.size(), prepared.roles.size());
+  for (std::size_t i = 0; i < prepared.roles.size(); ++i) {
+    BOOST_CHECK_EQUAL(restored.roles.at(i).selectedRole, prepared.roles.at(i).selectedRole);
+    BOOST_CHECK_EQUAL(restored.roles.at(i).recipeDigest, prepared.roles.at(i).recipeDigest);
+  }
 }
 
 BOOST_AUTO_TEST_CASE(CompilesThePhysicalToyIntoTypedRankCallsAndReductions)
@@ -3892,7 +3955,10 @@ BOOST_AUTO_TEST_CASE(CompilesThePhysicalToyIntoTypedRankCallsAndReductions)
      rankSource.at("canonical_graph_digest").get<std::string>(), "onnx", "fp32",
      "deepseek-v41", "1"});
   const auto assembly = assemblyControl();
-  const auto inspection = inspectNativeOnnxSourceGraph(canonical, descriptor, assembly);
+  auto inspection = inspectNativeOnnxSourceGraph(canonical, descriptor, assembly);
+  deepseek::recordDeepSeekV41RankNodeFacts(inspection, canonical.modelBytes, assembly);
+  const auto sourceDigest = nativePlanningDigest(canonical.modelBytes.data(),
+                                                  canonical.modelBytes.size());
   const auto generation = loadNativeJson("generation-options.json");
   const auto successorMap = generation.at("stateSuccessorMap").get<std::string>();
   const NativeRequestControl control{"/fixture/deepseek-rank", 1, assembly.deadline, [] {
@@ -3902,7 +3968,7 @@ BOOST_AUTO_TEST_CASE(CompilesThePhysicalToyIntoTypedRankCallsAndReductions)
   const StageEnds twoStages{{ROLE0, 4}, {ROLE1, 8}};
   const auto compile = [&](const NativeJson& layout, const StageEnds& stages,
                            const std::string& states) {
-    return deepseek::nativeCompileDeepSeekV41RankPlan(canonical.modelBytes, inspection,
+    return deepseek::nativeCompileDeepSeekV41RankPlan(sourceDigest, inspection,
       facts, mapping, layout, stages, states, "/fixture/rank-generation", control);
   };
   const auto plan = compile(rankSource, twoStages, successorMap);
@@ -3987,6 +4053,16 @@ BOOST_AUTO_TEST_CASE(CompilesThePhysicalToyIntoTypedRankCallsAndReductions)
   BOOST_CHECK_THROW(compile(wrong, twoStages, successorMap), std::invalid_argument);
   BOOST_CHECK_THROW(compile(rankSource, twoStages, successorMap.substr(successorMap.find(',') + 1)),
                     std::invalid_argument);
+  const auto graphMetadata = inspection.graphMetadataJson;
+  auto missingFacts = nativeParseJson(graphMetadata);
+  missingFacts.erase("plainRankOpOrdinals");
+  inspection.graphMetadataJson = nativeCanonicalJson(missingFacts);
+  BOOST_CHECK_EXCEPTION(compile(rankSource, twoStages, successorMap), std::invalid_argument,
+    [](const auto& error) {
+      return std::string_view(error.what()).find("lacks prepared operator facts") !=
+        std::string_view::npos;
+    });
+  inspection.graphMetadataJson = graphMetadata;
 
   // Exercise the provider's canonical extraction for the built plan, including
   // its real state-bearing CALLs and its dependency inputs from virtual SUMs.

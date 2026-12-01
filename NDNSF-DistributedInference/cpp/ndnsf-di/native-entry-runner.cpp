@@ -115,6 +115,44 @@ readNativeOnnxEntryTable(const NativeModelRunnerSpec& spec)
   return entries;
 }
 
+bool
+nativeCanonicalOnnxUsesRemoteGenerationLineage(const NativeExecutionPlan& plan,
+                                               const NativeSelectionRoleV3& role)
+{
+  if (plan.stepPlanVersion != NATIVE_STEP_PLAN_VERSION_V2 || role.nodeIndices.empty() ||
+      role.tensorParallelRank == 0 || role.tensorParallelRank >= role.tensorParallelDegree ||
+      !role.sourceTransformV1.empty())
+    return false;
+  const auto stage = std::find_if(plan.stageLayout.begin(), plan.stageLayout.end(),
+    [&](const auto& item) {
+      return item.degree() == role.tensorParallelDegree &&
+        item.unitRoleIds.at(role.tensorParallelRank) == role.selectedRole;
+    });
+  if (stage == plan.stageLayout.end()) return false;
+  const NativeExecutionStepSpec* first = nullptr;
+  for (const auto& step : plan.steps) {
+    if (step.unitId != role.selectedRole) continue;
+    if (step.operation != "CALL_SUBGRAPH" || step.onnxNodeIndices.empty() ||
+        !step.localStateSlots.empty() ||
+        std::any_of(step.inputSlots.begin(), step.inputSlots.end(), [](const auto& slot) {
+          return slot.source != "LOCAL_STEP" && slot.source != "REMOTE_STEP";
+        }))
+      return false;
+    if (first == nullptr) first = &step;
+  }
+  if (first == nullptr) return false;
+  return std::any_of(plan.dependencies.begin(), plan.dependencies.end(), [&](const auto& edge) {
+    if (edge.operationKind != "ACTIVATION" || edge.consumerStepId != first->stepId ||
+        edge.consumers != std::vector<std::string>{role.selectedRole} ||
+        edge.producers != std::vector<std::string>{stage->unitRoleIds.front()})
+      return false;
+    return std::any_of(first->inputSlots.begin(), first->inputSlots.end(), [&](const auto& slot) {
+      return slot.source == "REMOTE_STEP" && slot.slotId == edge.consumerSlotId &&
+        slot.producerStepId == edge.producerStepId && slot.producerSlotId == edge.producerSlotId;
+    });
+  });
+}
+
 std::map<std::string, NativeSubgraphEntryContract>
 nativeCanonicalOnnxEntryContracts(const NativeSelectionProjectionV3& projection)
 {
@@ -145,7 +183,9 @@ nativeCanonicalOnnxEntryContracts(const NativeSelectionProjectionV3& projection)
         throw std::invalid_argument("canonical ONNX state successor crosses its role boundary");
       if (localInput) unowned.emplace(pair);
     }
-    if (!inputs.empty() || !outputs.empty() || unowned.empty())
+    if (!inputs.empty() || !outputs.empty() ||
+        (unowned.empty() && (projection.dataflow.terminalResponseOwner ||
+                            !nativeCanonicalOnnxUsesRemoteGenerationLineage(projection.plan, role))))
       throw std::invalid_argument("canonical ONNX generation needs explicit local successors");
   }
 

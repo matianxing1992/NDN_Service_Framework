@@ -5,6 +5,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-cancellation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-generation-feedback.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-entry-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-kv-owner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-kv-restore.hpp"
 #include "request-work-statistics.hpp"
@@ -2049,7 +2050,9 @@ NativePlannedRequest planNativeRequestImpl(
             observedStateOutputs.insert(generation.stateOutputNames[index]);
           }
         }
-        if (localStateCount == 0)
+        if (localStateCount == 0 &&
+            (role.selectedRole == stepFeedback.producerRole ||
+             !nativeCanonicalOnnxUsesRemoteGenerationLineage(execution, role)))
           throw std::invalid_argument("generation role omits all sealed state pairs");
       }
       if (observedStateInputs.size() != generation.stateInputNames.size() ||
@@ -2062,7 +2065,7 @@ NativePlannedRequest planNativeRequestImpl(
         // silently bind the wrong next-epoch tensor.
         try {
           deepseek::validateDeepSeekV41RequestStateContract(
-            deepseek::deepSeekV41PreparedStateContract(candidate), generation);
+            deepseek::deepSeekV41PreparedStateContract(candidate, proposal.roles), generation);
         }
         catch (const std::invalid_argument& error) {
           throw std::invalid_argument(std::string("deepseek generation state contract: ") +

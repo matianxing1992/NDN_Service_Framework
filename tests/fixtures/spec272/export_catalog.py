@@ -1738,28 +1738,20 @@ def local_profile(layout: str, recipe_row: dict, catalog_row: dict,
 #: topology hosts are fixed so the generated profile cannot silently bind a
 #: different graph; the committed topology bytes are copied into `generated/`
 #: and digest-bound from the profile.
-MININDN_HOSTS = ("requester", "provider0", "provider1", "router")
-MININDN_PROVIDER_NODES = ("provider0", "provider1")
 MININDN_ACTOR_NODES = {"controller": "router", "authority": "router",
                        "repo": "router", "requester": "requester"}
 
 
-def minindn_local_profile(profile: dict, generated: Path, topology_row: dict,
-                          topology_source: Path) -> dict:
-    """Project the frozen PP profile onto the MiniNDN four-host topology.
+def minindn_local_profile(profile: dict, hosts: list, topology_row: dict) -> dict:
+    """Project the frozen profile onto its matching MiniNDN star topology.
 
     Only the placement fields change: platform, Provider nodes and node table.
     The frozen turns, budgets, request identities and asset commitments stay
-    byte-identical to `local-profile-pp.json`.
+    byte-identical to the corresponding host profile.
     """
-    import configparser
-
-    committed = generated / topology_row["path"]
-    config = configparser.ConfigParser(delimiters=" ", allow_no_value=True)
-    config.optionxform = str
-    config.read(str(committed), encoding="utf-8")
-    hosts = [row.split(":", 1)[0].strip() for row in config.options("nodes")]
-    if sorted(hosts) != sorted(MININDN_HOSTS) or not config.has_section("links"):
+    provider_nodes = [f"provider{index}" for index in range(len(profile["providers"]))]
+    expected = ["requester", *provider_nodes, "router"]
+    if sorted(hosts) != sorted(expected):
         raise ValueError("MININDN_TOPOLOGY_HOSTS_MISMATCH")
     variant = json.loads(json.dumps(profile))
     variant["id"] = profile["id"] + "-minindn"
@@ -1769,13 +1761,11 @@ def minindn_local_profile(profile: dict, generated: Path, topology_row: dict,
         "default_node": "router",
         "actor_nodes": dict(MININDN_ACTOR_NODES),
     }
-    if len(variant["providers"]) != 2:
-        raise ValueError("MININDN_REQUIRES_TWO_PROVIDERS")
-    for row, node in zip(variant["providers"], MININDN_PROVIDER_NODES):
+    for row, node in zip(variant["providers"], provider_nodes):
         row["node"] = node
         row["gpu_devices"] = []
     variant["nodes"] = [{"id": host, "host": host, "cpus": 8, "gpu_devices": []}
-                        for host in MININDN_HOSTS]
+                        for host in expected]
     return variant
 
 
@@ -1802,7 +1792,7 @@ def export(fixture_root: Path, reference: dict, topology: Path | None = None,
         generated.mkdir(exist_ok=True)
     schedule = layer_schedule(reference)
     for name in EXPORTED_FILES + (
-            "catalog-rank.json",
+            "catalog-rank.json", "local-profile-rank.json", "local-profile-rank-minindn.json",
             "asset-recipe-full.json", "asset-recipe-pp.json",
             "asset-manifest-pp.json", "model-manifest-full.json",
             "model-manifest-pp.json", "generation-options-full.json",
@@ -1974,6 +1964,7 @@ def export(fixture_root: Path, reference: dict, topology: Path | None = None,
         },
         "layouts": exports,
     }
+    rank_profile = None
     if "parallel_phases" in canonical:
         index["source"]["parallel_layout"] = reference["parallel_layout"]
         index["source"]["parallel_phases"] = canonical["parallel_phases"]
@@ -1989,25 +1980,52 @@ def export(fixture_root: Path, reference: dict, topology: Path | None = None,
         rank_path = generated / "catalog-rank.json"
         write_json(rank_path, ranked)
         index["rank_catalog"] = file_row(rank_path, generated)
+        rank_profile = read_json(generated / f"local-profile-{base}.json")
+        rank_profile["id"] = "deepseek-v41-toy-local-" + reference["parallel_layout"]
+        rank_profile["catalog"] = index["rank_catalog"]
+        rank_profile["providers"] = [
+            {"roles": [f"{stage}/Tensor/Rank/{rank}"], "node": "local", "gpu_devices": []}
+            for stage in ranked["splitter"]["roles"] for rank in range(2)]
+        rank_profile["providerCapture"] = {
+            f"provider-{2 * index}": capture
+            for index, capture in enumerate(rank_profile["providerCapture"].values())}
+        rank_profile_path = generated / "local-profile-rank.json"
+        write_json(rank_profile_path, rank_profile)
+        index["rank_profile"] = file_row(rank_profile_path, generated)
     if topology is not None:
+        import configparser
+
         source = Path(topology).absolute()
         if source.is_symlink() or not source.is_file():
             raise ValueError("MiniNDN topology must be a regular file")
         source = source.resolve(strict=True)
         committed = generated / ("minindn-topology-" + source.name)
         committed.write_bytes(source.read_bytes())
-        variant = minindn_local_profile(
-            read_json(generated / "local-profile-pp.json"), generated,
-            file_row(committed, generated), source)
-        variant_path = generated / "local-profile-pp-minindn.json"
-        write_json(variant_path, variant)
-        index["minindn"] = {
-            "layout": "pp",
-            "topology_source": str(source),
-            "topology": file_row(committed, generated),
-            "profile": variant_path.name,
-            "profile_sha256": file_sha256(variant_path),
-        }
+        config = configparser.ConfigParser(delimiters=" ", allow_no_value=True)
+        config.optionxform = str
+        config.read(str(committed), encoding="utf-8")
+        if not config.has_section("links") or not config.has_section("nodes"):
+            raise ValueError("MININDN_TOPOLOGY_HOSTS_MISMATCH")
+        hosts = [row.split(":", 1)[0].strip() for row in config.options("nodes")]
+        profile_rows = {"pp": read_json(generated / "local-profile-pp.json")}
+        if rank_profile is not None:
+            profile_rows["rank"] = rank_profile
+        topology_row = file_row(committed, generated)
+        exported_minindn = False
+        for kind, profile in profile_rows.items():
+            if len(profile["providers"]) + 2 != len(hosts):
+                continue
+            variant = minindn_local_profile(profile, hosts, topology_row)
+            variant_path = generated / f"local-profile-{kind}-minindn.json"
+            write_json(variant_path, variant)
+            index["minindn" if kind == "pp" else "rank_minindn"] = {
+                "layout": kind,
+                "topology_source": str(source), "topology": topology_row,
+                "profile": variant_path.name, "profile_sha256": file_sha256(variant_path),
+            }
+            exported_minindn = True
+        if not exported_minindn:
+            raise ValueError("MININDN_TOPOLOGY_HOSTS_MISMATCH")
     write_json(generated / "catalog-files.json", index)
     return index
 
@@ -2018,8 +2036,7 @@ def main(argv=None) -> int:
     parser.add_argument("--check", action="store_true",
                         help="run check_catalog.py after exporting")
     parser.add_argument("--minindn-topology", type=Path,
-                        help="also emit local-profile-pp-minindn.json bound to this "
-                             "point-to-point topology (host profiles unchanged)")
+                        help="also emit MiniNDN profiles with the matching Provider count")
     args = parser.parse_args(argv)
     generated = args.generated.absolute()
     if not (generated / "facts.json").is_file():

@@ -380,6 +380,16 @@ def load_local_profile(path):
             any(not isinstance(role, str) or not role for role in roles) or
             len(set(roles)) != len(roles)):
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID")
+    ranked = "rank_source" in catalog
+    if ranked:
+        rank_source = catalog["rank_source"]
+        mode = rank_source.get("parallel_layout") if isinstance(rank_source, dict) else None
+        if (profile["model"].get("family") != "deepseek" or mode not in ("tp", "ep", "tp-ep") or
+                len(roles) != (2 if mode == "tp-ep" else 1)):
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: rank source")
+        # These are provisioned role names. The C++ catalog verifies the physical graph and
+        # derives the candidate that can actually execute on the declared Providers.
+        roles = [f"{stage}/Tensor/Rank/{rank}" for stage in roles for rank in range(2)]
     model = profile["model"]
     for field in ("name", "family"):
         if not isinstance(model.get(field), str) or not model[field]:
@@ -425,8 +435,10 @@ def load_local_profile(path):
             raise ValueError("DEPLOYMENT_LOCAL_PROFILE_TOPOLOGY_INVALID")
 
     provider_rows = profile.get("providers")
-    if not isinstance(provider_rows, list) or not 1 <= len(provider_rows) <= 2:
+    if not isinstance(provider_rows, list) or not 1 <= len(provider_rows) <= len(roles):
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDERS_INVALID")
+    if ranked and len(provider_rows) != len(roles):
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDERS_INVALID: one Provider per rank")
     provider_nodes, provider_devices, claimed = [], {}, {}
     for index, row in enumerate(provider_rows):
         row = _local_object(row, "providers", ("roles",), ("node", "gpu_devices"))

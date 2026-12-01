@@ -179,8 +179,9 @@ bindNativeRunnerPreparationContext(NativeModelRunnerSpec& spec,
     const auto stateOutputs = localNames(
       projection.generationContract.stateOutputNames,
       projection.assemblyContract().expectedOutputs);
-    if (stateInputs.empty() && stateOutputs.empty() && spec.entryContract &&
-        spec.entryContract->stateSuccessorByInputGraphName.empty()) {
+    if (stateInputs.empty() && stateOutputs.empty() &&
+        (canonicalEntries || (spec.entryContract &&
+         spec.entryContract->stateSuccessorByInputGraphName.empty()))) {
       spec.metadata.erase("statefulModel");
       spec.metadata.erase("stateInputNames");
       spec.metadata.erase("stateOutputNames");

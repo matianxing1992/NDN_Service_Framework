@@ -740,6 +740,8 @@ BOOST_AUTO_TEST_CASE(CanonicalCutsKeepDisjointTypedStateAcrossDecode)
   auto spec = wholeRegionRunnerSpec(file, role);
   spec.metadata["inputNames"] = "x,state_in,cursor_in";
   spec.metadata["outputNames"] = "y,state_out,cursor_out";
+  spec.metadata["initialState.state_in"] = "zeros";
+  spec.metadata["initialState.cursor_in"] = "value:3";
   spec.metadata[NATIVE_ONNX_ENTRY_TABLE] = nativeCanonicalJson(table);
   spec.metadata["canonicalOnnxEntryBinding"] = nativeCanonicalOnnxEntryBinding(projection);
   auto tampered = spec;
@@ -754,6 +756,12 @@ BOOST_AUTO_TEST_CASE(CanonicalCutsKeepDisjointTypedStateAcrossDecode)
   auto probe = std::make_shared<CapturingStateProbe>();
   RegistryNativeModelRunnerFactory factory;
   registerMaintainedNativeProviderBackends(factory, nullptr, probe);
+  auto unownedInitial = spec;
+  unownedInitial.metadata["initialState.other"] = "zeros";
+  BOOST_CHECK_EXCEPTION(factory.create(unownedInitial), std::invalid_argument,
+    [](const auto& error) {
+      return std::string(error.what()) == "canonical ONNX initial state lacks a CALL owner: other";
+    });
   const auto runner = factory.create(spec);
   BOOST_REQUIRE(runner);
   BOOST_CHECK(runner->supportsOpaqueStateHandles());
@@ -766,7 +774,7 @@ BOOST_AUTO_TEST_CASE(CanonicalCutsKeepDisjointTypedStateAcrossDecode)
   ctx.attemptEpoch = projection.attempt;
   ctx.streamingStateExecution = true;
   ctx.roleSteps = roleSteps(projection.plan, ctx.role);
-  TypedStateReference reference{{0, 0, 0, 0}, 0};
+  TypedStateReference reference{{0, 0, 0, 0}, 3};
   const std::vector<std::vector<float>> tokens{{1, 2, 3, 4}, {1, -1, 2, 0}, {2, 3, -1, 1}};
   for (std::size_t epoch = 0; epoch < tokens.size(); ++epoch) {
     std::vector<float> expectedState, expectedOutput;
