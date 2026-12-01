@@ -340,6 +340,7 @@ export async function createSnapshot({ cwd, conversation = '', seq, prompt, sign
     const schemaPath = join(inputPath, 'report-schema.json');
     await writeFile(schemaPath, JSON.stringify(REPORT_SCHEMA), { mode: 0o600 });
     return { path, schemaPath, basis, hashes, originalCwd: cwd,
+      auditPrompt: prompt,
       prompt: `${prompt}\n\n只读审计快照，禁止构建、实验、提交及修改源码。\n` +
         describeBasis(basis) + '\n' +
         describeScope(window.scope) + '\n' +

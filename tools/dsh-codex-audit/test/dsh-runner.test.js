@@ -175,3 +175,39 @@ test('DSH audit rejects a report that never read changed source', async t => {
   assert.equal(round, 3);
   assert.equal(result.report, report.report);
 });
+
+test('DSH audit keeps a stable cache prefix across audits', async t => {
+  const path = await mkdtemp(join(tmpdir(), 'dsh-audit-prefix-'));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  await mkdir(join(path, '__audit_input__'));
+  const report = { report: 'Evidence reviewed', documentChanges: [],
+    blockedRecovery: { decision: 'not-applicable', summary: '', steps: [] } };
+  let firstPrefix;
+  let secondPrefix;
+  const run = async () => {
+    let seen;
+    const llm = { async prepareCall(config) {
+      return { config, async *stream(request) {
+        seen = request.messages.slice(0, 3).map(message => message.content[0].text);
+        yield block({ type: 'text', text: JSON.stringify(report) });
+        yield finish('stop');
+      } };
+    } };
+    const result = await runDshAudit(llm, { engine: 'dsh', provider: 'p', modelId: flash }, {
+      record: { sessionId: 's' },
+      snapshot: { path, hashes: {}, prompt: '固定审计指令\n\n动态快照描述',
+        auditPrompt: '固定审计指令' },
+      settings: { effort: DSH_DEFAULT_EFFORT },
+    });
+    return { seen, digest: result.cachePrefixDigest };
+  };
+  const first = await run();
+  const second = await run();
+  firstPrefix = first.seen;
+  secondPrefix = second.seen;
+  assert.match(firstPrefix[0], /你是只读审计器/);
+  assert.equal(firstPrefix[1], '固定审计指令');
+  assert.match(firstPrefix[2], /动态快照描述/);
+  assert.deepEqual(secondPrefix, firstPrefix);
+  assert.equal(second.digest, first.digest);
+});

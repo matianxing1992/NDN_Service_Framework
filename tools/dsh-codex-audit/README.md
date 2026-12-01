@@ -14,7 +14,15 @@ a provider advertises it. If the
 provider exposes no reasoning choices, the panel hides the effort control and
 the request leaves that setting to the provider. A DSH audit can list, grep and read
 bounded pages of the frozen snapshot; its prompt requires reading the listed
-source changes and citing `path:line` before reporting a defect. Its model request neither uses the main
+source changes and citing `path:line` before reporting a defect.
+The native DSH path is prompt-cache aware: the audit contract, tool schemas and
+configured prompt occupy a byte-stable prefix, the dynamic snapshot description
+follows, and tool results are append-only.  This lets the provider reuse its
+cached prefix across rounds and, for repeated audits, across executions when the
+configured prompt is unchanged.  Each audit stores input/cache-read token totals
+and a hit rate; use it to verify reuse rather than assume it.  For open-design,
+keep the provider's `cacheRetention` at `short` or `long` (not `none`); the
+default is `short`, and `long` reduced cross-audit misses in local measurements. Its model request neither uses the main
 session's tools nor starts a turn in that session. Reports use the existing
 delivery path.
 

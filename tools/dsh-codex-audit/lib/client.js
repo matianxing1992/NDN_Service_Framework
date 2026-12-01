@@ -229,7 +229,19 @@ window.__ModuleLoader__.load({ id: 'dsh-codex-audit', factory: require => {
     const goalRef = guard?.goal ? { id: guard.goal.id, revision: guard.goal.revision } : null;
     const problem = error || (data?.error ?
       `${data.error.code ?? ''}: ${data.error.message} ${data.error.remedy ?? ''}` : '');
-    const button = (text, onClick, disabled = false, variant = '') => h('button',
+    const cacheMetricsOf = record => {
+    if (record.cacheMetrics) return record.cacheMetrics;
+    const calls = record.usage?.calls;
+    if (!Array.isArray(calls) || !calls.length) return null;
+    const sum = calls.reduce((total, call) => ({
+      inputTokens: total.inputTokens + (call.inputTokens ?? 0),
+      cacheReadTokens: total.cacheReadTokens + (call.cacheReadTokens ?? 0),
+      outputTokens: total.outputTokens + (call.outputTokens ?? 0),
+    }), { inputTokens: 0, cacheReadTokens: 0, outputTokens: 0 });
+    const promptTokens = sum.inputTokens + sum.cacheReadTokens;
+    return { ...sum, promptTokens, hitRate: promptTokens > 0 ? sum.cacheReadTokens / promptTokens : 0 };
+  };
+  const button = (text, onClick, disabled = false, variant = '') => h('button',
       { type: 'button', className: `ca-btn ${variant}`, onClick, disabled: disabled || busy }, text);
     const box = { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere',
       background: 'var(--dsw-alias-bg-layer-1,#20242c)', padding: 12, borderRadius: 8,
@@ -263,9 +275,9 @@ window.__ModuleLoader__.load({ id: 'dsh-codex-audit', factory: require => {
           record.replies.length ? 'good' : ''))),
     h('p', null, `${record.id}；完成：${date(record.finishedAt)}；耗时：` +
       `${Math.round(((record.finishedAt ?? Date.now()) - record.startedAt) / 1000)} 秒；尝试 ${record.attempts} 次`),
-    record.cacheMetrics && h('p', null,
-      `缓存命中：${(record.cacheMetrics.hitRate * 100).toFixed(1)}%` +
-      `（缓存读 ${record.cacheMetrics.cacheReadTokens} / 提示 ${record.cacheMetrics.promptTokens} tokens）`),
+    (() => { const metrics = cacheMetricsOf(record); return metrics ? h('p', null,
+      `缓存命中：${(metrics.hitRate * 100).toFixed(1)}%` +
+      `（缓存读 ${metrics.cacheReadTokens} / 提示 ${metrics.promptTokens} tokens）`) : null; })(),
     h('p', null, record.modelObservation?.status === 'confirmed' ?
       `运行记录确认：${record.effectiveModel} · ${record.effectiveEffort === 'xhigh' ? 'Extra high（xhigh）' : record.effectiveEffort}` :
       record.modelObservation?.status === 'routed' ?

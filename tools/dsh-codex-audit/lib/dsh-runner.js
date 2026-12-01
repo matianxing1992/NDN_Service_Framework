@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open, realpath, readdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -218,10 +218,27 @@ export async function runDshAudit(llm, option, { record, settings, snapshot, sig
     '只读审计：禁止构建、实验、提交及修改源码。',
     '\n最终仅返回符合此 schema 的 JSON：' + JSON.stringify(REPORT_SCHEMA),
   ].join('\n');
+  const configuredPrompt = typeof snapshot.auditPrompt === 'string' ? snapshot.auditPrompt : '';
+  // Only split the prompt when the snapshot actually embeds it; otherwise keep
+  // the full prompt as the dynamic message instead of injecting it twice.
+  const splitPrompt = configuredPrompt.length > 0 && snapshot.prompt.startsWith(configuredPrompt);
+  const dynamicPrompt = splitPrompt ? snapshot.prompt.slice(configuredPrompt.length)
+                                    : snapshot.prompt;
+  const stablePrompt = splitPrompt ? configuredPrompt : '';
   const messages = [
     { role: 'user', content: [{ type: 'text', text: auditContract }] },
-    { role: 'user', content: [{ type: 'text', text: snapshot.prompt }] },
+    ...(stablePrompt ? [{ role: 'user', content: [{ type: 'text', text: stablePrompt }] }] : []),
+    { role: 'user', content: [{ type: 'text', text: dynamicPrompt }] },
   ];
+  const cachePrefixDigest = createHash('sha256').update(JSON.stringify({
+    contract: auditContract, tools,
+    configuredPrompt: stablePrompt,
+  })).digest('hex');
+  // Keep audits in their own stable provider cache bucket: repeated audits for
+  // the same DSH session share the static prefix, while the main chat's cache
+  // entries cannot evict it as readily.
+  const auditCacheSessionId = 'dsh-audit-' +
+    createHash('sha256').update(String(record.sessionId ?? '')).digest('hex').slice(0, 32);
   let contextBytes = 0;
   let calls = 0;
   let unreadReportRetried = false;
@@ -247,7 +264,7 @@ export async function runDshAudit(llm, option, { record, settings, snapshot, sig
       finish = undefined;
       try {
         for await (const chunk of call.stream({ ...call.config, messages: [...messages],
-          tools: finalOnly ? [] : tools, sessionId: record.sessionId, signal })) {
+          tools, sessionId: auditCacheSessionId, signal })) {
           signal.throwIfAborted();
           if (chunk.type.endsWith('-delta')) {
             bytes += Buffer.byteLength(chunk.text ?? chunk.argumentsDelta ?? '');
@@ -303,6 +320,7 @@ export async function runDshAudit(llm, option, { record, settings, snapshot, sig
           continue;
         }
         return { ...result, usage: usage.length ? { calls: usage } : undefined,
+          cachePrefixDigest, cacheKey: auditCacheSessionId,
           effectiveModel: call.config.model, effectiveEffort: selectedEffort,
           modelObservation: { status: 'routed', source: 'dsh-llm', provider: call.config.provider } };
       } catch { throw new AuditError('DSH_INVALID_REPORT', 'DSH 模型未返回完整的结构化报告。',
@@ -318,6 +336,17 @@ export async function runDshAudit(llm, option, { record, settings, snapshot, sig
         continue;
       }
       break;
+    }
+    if (finalOnly) {
+      // Keep the tool schema in the request prefix for cache reuse, but refuse
+      // more reads once the budget is spent. The model gets explicit tool
+      // errors and must submit the final JSON next round.
+      for (const req of requested) {
+        messages.push({ id: randomUUID(), role: 'tool', toolCallId: req.id,
+          source: { kind: 'tool', callId: req.id }, isError: true,
+          content: [{ type: 'text', text: '工具调用预算已用完；请立即返回最终 JSON 报告。' }] });
+      }
+      continue;
     }
     calls += requested.length;
     contextBytes += Buffer.byteLength(JSON.stringify(content));

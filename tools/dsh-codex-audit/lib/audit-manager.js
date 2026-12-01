@@ -323,6 +323,8 @@ export class AuditManager {
       record.modelObservation = result.modelObservation ?? null;
       record.codexThreadId = result.threadId ?? null;
       record.usage = result.usage ?? null;
+      record.cachePrefixDigest = result.cachePrefixDigest ?? null;
+      record.cacheKey = result.cacheKey ?? null;
       if (Array.isArray(result.usage?.calls) && result.usage.calls.length) {
         const sum = result.usage.calls.reduce((total, call) => ({
           inputTokens: total.inputTokens + (call.inputTokens ?? 0),
