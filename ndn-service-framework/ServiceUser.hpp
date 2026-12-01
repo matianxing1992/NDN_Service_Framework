@@ -357,6 +357,17 @@ namespace ndn_service_framework{
                 ndn::span<const uint8_t> applicationManifest = {},
                 ndn::time::milliseconds freshness = ndn::time::seconds(60));
 
+            /** Prepare a manifest that keeps already-signed Producer packets.
+             *
+             * For objects whose packet names and certificate signatures are part of
+             * the application contract, the manifest only adds the root and page
+             * index over these exact wires. */
+            ManifestPublication preparePreservedManifestPublication(
+                const SegmentManifestScope& scope, const SegmentManifestLimits& limits,
+                ndn::span<const ndn::Data> sources,
+                ndn::span<const uint8_t> applicationManifest = {},
+                ndn::time::milliseconds freshness = ndn::time::seconds(60));
+
             using AcksHandler =
                 std::function<std::vector<ndn_service_framework::RequestAckMessage>(
                     const std::vector<ndn_service_framework::RequestAckMessage>&)>;

@@ -11984,6 +11984,21 @@ namespace ndn_service_framework
                                         applicationManifest, freshness);
   }
 
+  ManifestPublication
+  ServiceUser::preparePreservedManifestPublication(const SegmentManifestScope& scope,
+    const SegmentManifestLimits& limits, ndn::span<const ndn::Data> sources,
+    ndn::span<const uint8_t> applicationManifest, ndn::time::milliseconds freshness)
+  {
+    if (identity.empty() || !identity.isPrefixOf(scope.producer) ||
+        !scope.producer.isPrefixOf(scope.objectPrefix) ||
+        scope.producer == scope.objectPrefix) {
+      throw std::invalid_argument("manifest preparation requires this user's producer scope");
+    }
+    auto& keyChain = m_testSigningKeyChain ? *m_testSigningKeyChain : m_keyChain;
+    return ManifestPublication::preserve(keyChain, m_signingInfo, scope, limits, sources,
+                                         applicationManifest, freshness);
+  }
+
   void
   ServiceUser::stopProducerPacketValidation() noexcept
   {

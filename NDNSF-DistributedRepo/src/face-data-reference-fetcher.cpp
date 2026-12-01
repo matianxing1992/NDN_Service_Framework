@@ -1530,9 +1530,16 @@ FaceDataReferenceFetcher::fetchManifest(const RepoDataReference& reference,
   }
   if (names) {
     for (uint32_t i = 0; i < proof->sourceCount(); ++i) {
-      if (!matchesIndexedName((*names)[1 + proof->pageCount() + i], scope.sourceName(i))) {
+      // A preserved manifest names the Producer's packet, so the index must match the
+      // name the root recorded; a generated manifest uses the synthesised segment name.
+      const auto expected = proof->preservesOriginalPackets()
+        ? proof->sourceFullName(i) : scope.sourceName(i);
+      const auto candidate = ndn::Name((*names)[1 + proof->pageCount() + i]);
+      const auto matched = proof->preservesOriginalPackets()
+        ? candidate == expected.getPrefix(-1) || candidate == expected
+        : matchesIndexedName((*names)[1 + proof->pageCount() + i], expected);
+      if (!matched)
         throw std::invalid_argument("repo-manifest-source-name-mismatch");
-      }
     }
   }
   // A verified index determines unique source names. Only the active Interest
@@ -1551,7 +1558,10 @@ FaceDataReferenceFetcher::fetchManifest(const RepoDataReference& reference,
     return name;
   };
   RepoDataReference routing;
-  routing.dataPrefix = sourceNameAt(0).toUri();
+  // The spool routing prefix is the common prefix shared by the sources, not a full
+  // source name: a preserved source carries its own name plus the wire digest.
+  routing.dataPrefix = proof->preservesOriginalPackets()
+    ? proof->sourceFullName(0).getPrefix(-1).toUri() : sourceNameAt(0).toUri();
   routing.forwardingHint = reference.forwardingHint;
   routing.expectedSize = reference.expectedSize - spools->totalWireBytes();
   if (routing.expectedSize < proof->sourceCount()) {
