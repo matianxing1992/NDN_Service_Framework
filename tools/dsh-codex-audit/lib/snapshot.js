@@ -160,7 +160,7 @@ export function describeConversationInput(conversation, section) {
   if (section === 'focused') {
     const omitted = part.omittedEvents ?
       `；超出输入上限省略较旧的 ${part.omittedEvents} 条` +
-      (part.oversizedEvents ? `（含 ${part.oversizedEvents} 条单条超限）` : '') : '';
+      (part.oversizedEvents ? `（含 ${part.oversizedEvents} 条单条超限）` : '') : '；未省略';
     return `${total}本期 focused 窗口 ${part.events} 条，纳入 ${kept}${omitted}。` +
       '省略部分内容未知，不能假定其不存在、未执行或已完成。';
   }
