@@ -5810,9 +5810,12 @@ BOOST_AUTO_TEST_CASE(PersistentApiSelectsProvidersAndCountsOnlyDurableReceipts)
         boundedOtherRequestStarts.fetch_add(1, std::memory_order_acq_rel);
       }
     };
-  // RequestPublisher suppresses the initial request, so no Provider ACK can
-  // arrive. This checks that begin stops after its first STATUS attempt; the
-  // lock-contention checks below cover operation-deadline enforcement.
+  // RequestPublisher suppresses the initial request, so no Provider ACK and no
+  // response can arrive. A named Provider is addressed directly (no ACK
+  // exchange), so the suppressed request surfaces as the targeted request
+  // deadline rather than an ACK-selection failure. This still checks that begin
+  // stops after its first STATUS attempt; the lock-contention checks below
+  // cover operation-deadline enforcement.
   const auto boundedBeginStartedAt = std::chrono::steady_clock::now();
   std::string boundedBeginError;
   try {
@@ -5830,7 +5833,7 @@ BOOST_AUTO_TEST_CASE(PersistentApiSelectsProvidersAndCountsOnlyDurableReceipts)
   BOOST_CHECK_EQUAL(boundedStatusStarts.load(std::memory_order_acquire), 1U);
   BOOST_CHECK_EQUAL(boundedOtherRequestStarts.load(std::memory_order_acquire), 0U);
   BOOST_CHECK_MESSAGE(
-    boundedBeginError.find("repo-ack-authentication-failed:") == 0,
+    boundedBeginError.find("repo-request-timeout:") == 0,
     "suppressed STATUS request error=" << boundedBeginError);
   BOOST_CHECK_LE(boundedBeginElapsed.count(), 1200);
 
