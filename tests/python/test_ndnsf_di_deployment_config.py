@@ -4381,6 +4381,7 @@ def test_stored_model_private_paths_have_only_requester_mounts(node_container, m
         model_input['preparation_state_file'] = str(private / 'preparation.json')
     if mode == 'publish-stored':
         config['operation'] = 'prepare'
+        config['requester']['catalog']['publication'] = {'stored_part_material_bytes': 2 << 20}
         for key in ('grant', 'turns', 'conversation', 'offer_admission'):
             config['requester'].pop(key, None)
     config['requester']['model_input'] = model_input
@@ -4395,6 +4396,14 @@ def test_stored_model_private_paths_have_only_requester_mounts(node_container, m
     provider = next(a for a in config['actors'] if a['kind'] == 'provider')
     provider_mounts = container.role_mounts(config, frozen, provider)[3]
     assert not any(container._contains(path, handle) for path in provider_mounts)
+    if mode == 'publish-stored':
+        part_state = private / 'preparation.json.part-1'
+        part_state.write_text('private part journal fixture')
+        part_state.chmod(0o600)
+        provider['parameters']['selection-offer-key-file'] = str(part_state)
+        container.cluster.write_json(frozen, config)
+        with pytest.raises(container.cluster.ClusterError, match='CONTAINER_FOREIGN_CREDENTIAL_EXPOSURE'):
+            container.role_mounts(config, frozen, provider)
 
 
 def _slurm_wan_requester(root, config):

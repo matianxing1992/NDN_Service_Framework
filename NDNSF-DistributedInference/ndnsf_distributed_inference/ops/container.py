@@ -460,8 +460,12 @@ def role_mounts(config, source, actor=None, *, node=None, management=None,
     if kind != 'requester':
         if 'requester_private_key_file' in requester.get('grant', {}):
             protected.append(Path(requester['grant']['requester_private_key_file']))
-        protected.extend(Path(value) for key, value in requester.get('model_input', {}).items()
+        model_input = requester.get('model_input', {})
+        protected.extend(Path(value) for key, value in model_input.items()
                          if key in ('private_handle_file', 'preparation_state_file'))
+        if (model_input.get('mode') == 'publish-stored' and
+                'stored_part_material_bytes' in requester['catalog'].get('publication', {})):
+            protected.append(Path(model_input['preparation_state_file']).parent)
         journal = requester.get('conversation', {}).get('journal', {})
         if kind != 'oracle' or not verification_keys:
             protected.extend(Path(item['file']) for item in journal.get('keys', []))
