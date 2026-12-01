@@ -40,7 +40,8 @@ def main():
     parser.add_argument('--native-clip', type=Path, required=True)
     parser.add_argument('--reference', type=Path, required=True)
     parser.add_argument('--catalog', type=Path, required=True)
-    parser.add_argument('--phase', action='append', required=True)
+    parser.add_argument('--phase', action='append', required=True,
+                        help='DiT denoise phase after step zero, or decode alone with a VAE catalog')
     parser.add_argument('--model-file', type=Path, required=True,
                         help='absolute graph path admitted on the later GPU replay node')
     parser.add_argument('--output', type=Path, required=True)
@@ -57,8 +58,9 @@ def main():
         raise ValueError('reference is not bound to the original native clip')
     generation = reference['generation']
     steps = generation['steps']
+    decode = args.phase == ['decode']
     if (not 0 < steps <= 1000 or len(args.phase) > 2 * steps or
-            len(set(args.phase)) != len(args.phase)):
+            len(set(args.phase)) != len(args.phase) or ('decode' in args.phase and not decode)):
         raise ValueError('invalid or duplicate replay phase cover')
     trace = manifest['fixture_trace']
     if len(trace) != 3 + 3 * steps or len(reference['tensors']) != len(trace):
@@ -71,7 +73,7 @@ def main():
     if len(children) != 2 * steps + 3:
         raise ValueError('incomplete native child bindings')
 
-    def recorded(phase):
+    def recorded(phase, limit=64 << 20):
         index, row = trace_rows[phase]
         expected = expected_rows[phase]
         shape, name = expected['shape'], expected['name']
@@ -81,10 +83,10 @@ def main():
         if expected['dtype'] != 'float32' or row['file'] != f'trace-{index}.bundle':
             raise ValueError('unsupported native checkpoint layout')
         count = math.prod(shape)
-        if count * 4 > 64 << 20:
-            raise ValueError('DiT replay checkpoint exceeds 64 MiB')
+        if count * 4 > limit:
+            raise ValueError('replay checkpoint exceeds its byte bound')
         header = b'NDITB001' + struct.pack('<I', 1) + tensor_header(name, 1, shape, count * 4)
-        wire = bounded_file(clip / row['file'], (64 << 20) + (1 << 20))
+        wire = bounded_file(clip / row['file'], limit + (1 << 20))
         if (digest(wire) != row['digest'] or not wire.startswith(header) or
                 len(wire) != len(header) + count * 4):
             raise ValueError('native checkpoint identity differs: ' + phase)
@@ -95,7 +97,7 @@ def main():
 
     catalog_wire = bounded_file(args.catalog, 16 << 20)
     source = json.loads(catalog_wire)['source']
-    graph = bounded_file(Path(source['file']), 16 << 20)
+    graph = bounded_file(args.catalog.parent / source['file'], 16 << 20)
     if len(graph) != source['bytes'] or digest(graph) != source['digest']:
         raise ValueError('source graph differs from the original catalog')
     output = args.output.absolute()
@@ -104,33 +106,50 @@ def main():
     files = {'model.onnx': graph}
     receipts = []
     latent_shape = [1] + generation['latent_shape']
-    _, frames, height, width = generation['latent_shape']
-    valid_tokens = frames * (height // 2) * (width // 2)
-    padded_tokens = generation['padded_video_tokens']
-    if not 0 < valid_tokens <= padded_tokens:
-        raise ValueError('invalid recorded video token cover')
-    files['video-valid.raw'] = bytes([1]) * valid_tokens + bytes(padded_tokens - valid_tokens)
+    if not decode:
+        _, frames, height, width = generation['latent_shape']
+        valid_tokens = frames * (height // 2) * (width // 2)
+        padded_tokens = generation['padded_video_tokens']
+        if not 0 < valid_tokens <= padded_tokens:
+            raise ValueError('invalid recorded video token cover')
+        files['video-valid.raw'] = bytes([1]) * valid_tokens + bytes(padded_tokens - valid_tokens)
     for phase in args.phase:
-        match = re.fullmatch(r'denoise/(\d+)/(positive|negative)', phase)
-        if not match or phase not in children:
-            raise ValueError('unknown DiT replay phase: ' + phase)
-        step, branch = int(match[1]), match[2]
-        if not 0 < step < steps:
-            raise ValueError('replay requires a prior recorded latent, after step zero')
-        actual, prediction_shape = recorded(phase)
-        latent, shape = recorded(f'latent/{step - 1}')
-        context, context_shape = recorded('text/' + branch)
-        if shape != latent_shape or prediction_shape != latent_shape:
-            raise ValueError('DiT replay latent shape differs')
-        timestep = trace_rows[f'latent/{step}'][1]['timestep']
         name = phase.replace('/', '-')
-        latent_file, context_file = f'latent-step-{step}.raw', f'text-{branch}.raw'
-        files[latent_file], files[context_file] = latent, context
-        files[name + '-timestep.raw'] = struct.pack('<q', timestep)
-        inputs = [("latent", 1, latent_shape, latent_file, 'float32'),
-                  ("context", 1, context_shape, context_file, 'float32'),
-                  ("timestep", 3, [1], name + '-timestep.raw', 'int64'),
-                  ("video-valid", 4, [1, 1, 1, padded_tokens], 'video-valid.raw', 'bool')]
+        if phase not in children:
+            raise ValueError('unknown replay phase: ' + phase)
+        if decode:
+            limit = 384 << 20
+            actual, output_shape = recorded(phase, limit)
+            latent, shape = recorded(f'latent/{steps - 1}')
+            expected_shape = [1, 3, manifest['frames'], manifest['height'], manifest['width']]
+            if shape != latent_shape or output_shape != expected_shape:
+                raise ValueError('VAE replay input or output shape differs')
+            output_name = 'rgb'
+            timestep = None
+            files['latent-clip.raw'] = latent
+            inputs = [('latent-clip', 1, latent_shape, 'latent-clip.raw', 'float32')]
+        else:
+            limit = 64 << 20
+            match = re.fullmatch(r'denoise/(\d+)/(positive|negative)', phase)
+            if not match:
+                raise ValueError('unknown DiT replay phase: ' + phase)
+            step, branch = int(match[1]), match[2]
+            if not 0 < step < steps:
+                raise ValueError('replay requires a prior recorded latent, after step zero')
+            actual, output_shape = recorded(phase)
+            latent, shape = recorded(f'latent/{step - 1}')
+            context, context_shape = recorded('text/' + branch)
+            if shape != latent_shape or output_shape != latent_shape:
+                raise ValueError('DiT replay latent shape differs')
+            output_name = 'prediction'
+            timestep = trace_rows[f'latent/{step}'][1]['timestep']
+            latent_file, context_file = f'latent-step-{step}.raw', f'text-{branch}.raw'
+            files[latent_file], files[context_file] = latent, context
+            files[name + '-timestep.raw'] = struct.pack('<q', timestep)
+            inputs = [("latent", 1, latent_shape, latent_file, 'float32'),
+                      ("context", 1, context_shape, context_file, 'float32'),
+                      ("timestep", 3, [1], name + '-timestep.raw', 'int64'),
+                      ("video-valid", 4, [1, 1, 1, padded_tokens], 'video-valid.raw', 'bool')]
         # This is an independent receipt check, not a production wire producer.
         commitment = b'NDITB001' + struct.pack('<I', len(inputs))
         for port, dtype, shape, filename, _ in inputs:
@@ -141,8 +160,9 @@ def main():
         row = expected_rows[phase]
         if not re.fullmatch(r'\d+\.f32', row['file']):
             raise ValueError('unsupported independent reference filename')
-        expected = bounded_file(args.reference.parent / row['file'], 64 << 20)
-        if digest(expected) != row['digest'] or len(expected) != len(actual):
+        expected = bounded_file(args.reference.parent / row['file'], limit)
+        if (row['name'] != output_name or digest(expected) != row['digest'] or
+                len(expected) != len(actual)):
             raise ValueError('independent stage identity differs: ' + phase)
         native_values, reference_values = array.array('f'), array.array('f')
         native_values.frombytes(actual)
@@ -154,7 +174,8 @@ def main():
             failures += abs(value - wanted) > (
                 reference['absolute_tolerance'] + reference['relative_tolerance'] * abs(wanted))
         files[name + '-reference.raw'] = expected
-        files[name + '-distributed.raw'] = actual
+        if not decode:
+            files[name + '-distributed.raw'] = actual
         config = dict(schema='ndnsf-di-wan-checkpoint-oracle-v1',
                       model_file=str(args.model_file), model_graph_digest=source['digest'],
                       absolute_tolerance=reference['absolute_tolerance'],
@@ -162,7 +183,7 @@ def main():
                       inputs=[dict(name=port, dtype=dtype, shape=shape, file=filename,
                                    digest=digest(files[filename]))
                               for port, _, shape, filename, dtype in inputs],
-                      reference=dict(name='prediction', shape=prediction_shape,
+                      reference=dict(name=output_name, shape=output_shape,
                                      file=name + '-reference.raw', digest=digest(expected)))
         files[name + '.json'] = json.dumps(config, sort_keys=True).encode()
         if sum(map(len, files.values())) > 512 << 20:
