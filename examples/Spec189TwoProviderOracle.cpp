@@ -2111,7 +2111,7 @@ deepSeekDeploymentNames(const NativeJson& catalog, const NativeJson& splitter,
   };
   std::map<std::string, PhysicalState> statesByTail;
   std::map<std::uint64_t, std::string> laneByLayer;
-  std::map<std::string, std::string> roleByLane;
+  std::map<std::uint64_t, std::string> roleByLayer;
   for (const auto& role : configuredRoles) {
     if (!stateInputs.contains(role) || !stateOutputs.contains(role))
       deepSeekFailure("independent-catalog-state-roles");
@@ -2143,9 +2143,9 @@ deepSeekDeploymentNames(const NativeJson& catalog, const NativeJson& splitter,
       const auto knownLane = laneByLayer.emplace(layer, split.first);
       if (!knownLane.second && knownLane.first->second != split.first)
         deepSeekFailure("independent-catalog-state-lane:" + slot.key());
-      const auto knownOwner = roleByLane.emplace(split.first, role);
+      const auto knownOwner = roleByLayer.emplace(layer, role);
       if (!knownOwner.second && knownOwner.first->second != role)
-        deepSeekFailure("independent-catalog-state-lane:" + slot.key());
+        deepSeekFailure("independent-catalog-state-owner:" + slot.key());
     }
     for (auto slot = outputs.begin(); slot != outputs.end(); ++slot)
       if (!inputs.contains(slot.key()))
@@ -2215,8 +2215,8 @@ deepSeekDeploymentNames(const NativeJson& catalog, const NativeJson& splitter,
             const auto cursorLane = laneByLayer.find(layer);
             if (cursorLane == laneByLayer.end())
               deepSeekFailure("independent-state-name:" + tensor.normalized);
-            const auto cursorRole = roleByLane.find(cursorLane->second);
-            if (cursorRole == roleByLane.end())
+            const auto cursorRole = roleByLayer.find(layer);
+            if (cursorRole == roleByLayer.end())
               deepSeekFailure("independent-state-name:" + tensor.normalized);
             addTensor(artifactName, tensor.normalized, cursorRole->second,
                       cursorLane->second + "." + tail, false, "cursor");
@@ -2329,12 +2329,17 @@ deepSeekDeploymentNames(const NativeJson& catalog, const NativeJson& splitter,
       // independent tensor of its own; its value is the owner's state slot
       // asserted above, never a silent comparison gap.
       const auto sealed = consumerArtifact + ".engram_tail.epoch";
-      if (catalogBoundaries.count(sealed) == 0)
-        deepSeekFailure("independent-boundary-missing:" + sealed);
       const auto tailState = statesByTail.find("engram_tail");
       if (tailState == statesByTail.end() ||
           tailState->second.role != producerRole)
         deepSeekFailure("independent-boundary-owner:" + sealed);
+      if (catalogBoundaries.count(sealed) == 0) {
+        const auto observed = consumerArtifact + ".epoch_input.engram_tail";
+        const auto owner = resolution.boundaryOwners.find(observed);
+        if (owner == resolution.boundaryOwners.end() || owner->second != producerRole)
+          deepSeekFailure("independent-boundary-missing:" + observed);
+        continue;
+      }
       resolution.sealedBoundaries.push_back(sealed);
       const auto sealedOwner =
         resolution.sealedBoundaryOwners.emplace(sealed, producerRole);

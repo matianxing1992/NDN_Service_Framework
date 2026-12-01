@@ -245,6 +245,12 @@ $PY export_cpp_reference.py
 `generated/check_report.json`；失败时打印 `FIRST FAILURE BOUNDARY` 与退出码 1。
 完整 stdout 保存在 `generated/check_stdout.txt`（本轮为 PASS 记录）。
 
+`export_catalog.py --check` 同时生成原有未切分与闭合 PP 的 catalog，以及
+`generated/cross-group/` 下的 `cut=2` catalog。跨组 PP 部署使用该目录内的 profile。
+传入 `--minindn-topology Experiments/Topology/spec270-wired-star.conf` 可生成有线
+MiniNDN profile。部署前用 `export_cpp_reference.py --cross-group` 生成跨组参考索引，
+它逐 epoch 对照两条请求的八条跨组边界、logits 和各段状态。
+
 ### 6.1 C++ whole-region runner 验收（Spec272 T01(c)）
 
 `check_fixture.py` 成功后会把同一份独立参考导出成 C++ 可直接读的

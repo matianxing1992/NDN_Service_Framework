@@ -496,6 +496,18 @@ DeepSeekV41Facts::dependencyConflict(std::uint64_t cut) const
 
 namespace {
 
+std::optional<std::uint64_t>
+lastIndexProducer(const std::vector<DeepSeekV41LayerFacts>& layers,
+                  const DeepSeekV41LayerFacts& consumer)
+{
+  for (auto index = consumer.index; index > 0; --index) {
+    const auto& layer = layers.at(index - 1);
+    if (layer.kvProducer == consumer.kvProducer && layer.indexSource)
+      return layer.index;
+  }
+  return std::nullopt;
+}
+
 bool
 carriedCoversProducerField(const std::vector<DeepSeekV41CarriedTensorFacts>& carried,
                            std::uint64_t producer, std::uint64_t consumer,
@@ -520,16 +532,26 @@ carriedResolvesCut(const std::vector<DeepSeekV41LayerFacts>& layers,
 {
   if (carried.empty())
     return false;
+  const bool live = !carried.front().liveTensor.empty();
   for (std::uint64_t consumer = cut; consumer < layers.size(); ++consumer) {
     const auto& layer = layers.at(static_cast<std::size_t>(consumer));
     if (layer.kvProducer && *layer.kvProducer < cut &&
-        !carriedCoversProducerField(carried, *layer.kvProducer, consumer,
-                                    {DeepSeekV41CarriedTensorKind::COMPRESS_KV}))
+        (!carriedCoversProducerField(carried, *layer.kvProducer, consumer,
+                                     {DeepSeekV41CarriedTensorKind::COMPRESS_KV}) ||
+         (live && !carriedCoversProducerField(carried, *layer.kvProducer, consumer,
+                                             {DeepSeekV41CarriedTensorKind::COUNTERS}))))
       return false;
-    if (layer.indexKProducer && *layer.indexKProducer < cut &&
+    if ((!live || layer.indexSource) && layer.indexKProducer && *layer.indexKProducer < cut &&
         !carriedCoversProducerField(carried, *layer.indexKProducer, consumer,
                                     {DeepSeekV41CarriedTensorKind::INDEX_K}))
       return false;
+    if (live && layer.attention == DeepSeekV41AttentionMode::REUSE) {
+      const auto producer = lastIndexProducer(layers, layer);
+      if (!producer || (*producer < cut &&
+          !carriedCoversProducerField(carried, *producer, consumer,
+                                      {DeepSeekV41CarriedTensorKind::TOPK_IDX})))
+        return false;
+    }
     if (layer.candidateMaskProducer && *layer.candidateMaskProducer < cut &&
         !carriedCoversProducerField(carried,
                                     *layer.candidateMaskProducer, consumer,
@@ -634,9 +656,15 @@ DeepSeekV41Facts::validateCarriedState() const
     return;
   if (schema != SCHEMA_V2)
     fail("carriedState requires the facts v2 schema");
+  const bool live = !carriedState.front().liveTensor.empty();
+  std::set<std::string> liveTensors;
   std::set<std::pair<std::uint64_t, std::uint64_t>> declared;
   for (const auto& item : carriedState) {
     const std::string kindName = toString(item.kind);
+    if (live != !item.liveTensor.empty())
+      fail("carriedState mixes live graph tensors and persistent slot declarations");
+    if (live && !liveTensors.insert(item.liveTensor).second)
+      fail("carriedState repeats live tensor '" + item.liveTensor + "'");
     if (item.producerLayer >= layerCount)
       fail("carried state '" + kindName + "' names a producer layer out of range");
     if (item.consumers.empty())
@@ -666,9 +694,13 @@ DeepSeekV41Facts::validateCarriedState() const
       fail("carried state '" + kindName + "' has unsupported dtype '" + item.dtype + "'");
     if (item.shape.empty())
       fail("carried state '" + kindName + "' has an empty shape");
-    for (const auto dimension : item.shape) {
-      if (dimension <= 0)
-        fail("carried state '" + kindName + "' has a non-positive dimension");
+    const bool tokenIndexed = live && item.kind == DeepSeekV41CarriedTensorKind::TOPK_IDX;
+    if (tokenIndexed && (item.shape.size() != 3 || item.shape[0] != 1 ||
+        item.shape[1] != DeepSeekV41CarriedTensorFacts::TOKEN_SEQUENCE_DIMENSION))
+      fail("live topk_idx must have shape [1, seq, topK]");
+    for (std::size_t axis = 0; axis < item.shape.size(); ++axis) {
+      if (item.shape[axis] <= 0 && !(tokenIndexed && axis == 1))
+        fail("carried state '" + kindName + "' has an invalid tensor dimension");
     }
     const auto integerDtype = [&] {
       return item.dtype == "int32" || item.dtype == "int64" ||
@@ -686,12 +718,13 @@ DeepSeekV41Facts::validateCarriedState() const
              "' must use the compressed-group validity rule of its owner group");
       break;
     case DeepSeekV41CarriedTensorKind::TOPK_IDX:
-      if (!producerLayer.candidateSource)
+      if (!(live ? producerLayer.indexSource : producerLayer.candidateSource))
         fail("carried state 'topk_idx' producer does not produce routing state");
       if (!integerDtype())
         fail("carried state 'topk_idx' must use an integer dtype");
       if (item.validRegion != DeepSeekV41ValidRegionKind::COMPRESSED_GROUP ||
-          item.capacity != 0 || item.ratio == 0)
+          item.capacity != 0 || item.ratio == 0 ||
+          (live && item.ratio != compressionRatio(producerLayer.compression)))
         fail("carried state 'topk_idx' must declare a non-zero compressed-group ratio");
       break;
     case DeepSeekV41CarriedTensorKind::CANDIDATE_MASK:
@@ -734,7 +767,7 @@ DeepSeekV41Facts::validateCarriedState() const
     // The carried declaration must reference a real producer state slot with the
     // same validity rule and dtype; otherwise the "carried" tensor is a second
     // invention next to the sealed state contract.
-    if (item.kind != DeepSeekV41CarriedTensorKind::COUNTERS) {
+    if (item.kind != DeepSeekV41CarriedTensorKind::COUNTERS && !tokenIndexed) {
       const std::string suffix = std::string(".") + toString(item.kind);
       const auto* slot = slotWithSuffix(suffix);
       if (slot == nullptr)
@@ -759,6 +792,10 @@ DeepSeekV41Facts::validateCarriedState() const
       if (slot->capacity == 0 || slot->ratio != 0)
         fail("carried state '" + kindName + "' counter '" + counter +
              "' has an invalid count region");
+      if (live && item.kind == DeepSeekV41CarriedTensorKind::COUNTERS &&
+          (item.counters.size() != 1 || item.dtype != slot->dtype ||
+           item.shape != slot->shape || item.capacity != slot->capacity))
+        fail("live counter contract differs from state slot '" + counter + "'");
     }
     const auto readsProducer = [&] (const DeepSeekV41LayerFacts& layer) {
       switch (item.kind) {
@@ -766,8 +803,13 @@ DeepSeekV41Facts::validateCarriedState() const
       case DeepSeekV41CarriedTensorKind::COUNTERS:
         return layer.kvProducer && *layer.kvProducer == item.producerLayer;
       case DeepSeekV41CarriedTensorKind::INDEX_K:
-        return layer.indexKProducer && *layer.indexKProducer == item.producerLayer;
+        return (!live || layer.indexSource) && layer.indexKProducer &&
+               *layer.indexKProducer == item.producerLayer;
       case DeepSeekV41CarriedTensorKind::TOPK_IDX:
+        if (live)
+          return layer.attention == DeepSeekV41AttentionMode::REUSE &&
+                 lastIndexProducer(layers, layer) == item.producerLayer;
+        [[fallthrough]];
       case DeepSeekV41CarriedTensorKind::CANDIDATE_MASK:
         return layer.candidateMaskProducer &&
                *layer.candidateMaskProducer == item.producerLayer;
@@ -1141,7 +1183,7 @@ DeepSeekV41Facts::canonicalJson() const
     });
     NativeJson carried = NativeJson::array();
     for (const auto& item : sorted) {
-      carried.push_back(NativeJson{
+      NativeJson encoded{
         {"producerLayer", item.producerLayer},
         {"tensorKind", toString(item.kind)},
         {"consumers", item.consumers},
@@ -1150,7 +1192,15 @@ DeepSeekV41Facts::canonicalJson() const
         {"validRegion", NativeJson{{"kind", toString(item.validRegion)},
                                    {"capacity", item.capacity},
                                    {"ratio", item.ratio}}},
-        {"counters", item.counters}});
+        {"counters", item.counters}};
+      if (!item.liveTensor.empty()) {
+        encoded["liveTensor"] = item.liveTensor;
+        for (std::size_t axis = 0; axis < item.shape.size(); ++axis) {
+          if (item.shape[axis] == DeepSeekV41CarriedTensorFacts::TOKEN_SEQUENCE_DIMENSION)
+            encoded["shape"][axis] = "seq";
+        }
+      }
+      carried.push_back(std::move(encoded));
     }
     value["carriedState"] = std::move(carried);
   }
@@ -1305,9 +1355,9 @@ DeepSeekV41Facts::fromJson(const std::string& json)
       fail("field 'root.carriedState' is not a non-empty array");
     for (const auto& item : carried) {
       requireObject(item, "root.carriedState");
-      requireExactKeys(item, "root.carriedState",
-                       {"producerLayer", "tensorKind", "consumers", "dtype", "shape",
-                        "validRegion", "counters"});
+      requireKeysExcept(item, "root.carriedState",
+                        {"producerLayer", "tensorKind", "consumers", "dtype", "shape",
+                         "validRegion", "counters"}, {"liveTensor"});
       const auto kind = carriedKind(requireString(item, "root.carriedState", "tensorKind"));
       if (!kind)
         fail("field 'root.carriedState.tensorKind' is not a known carried tensor kind");
@@ -1315,6 +1365,8 @@ DeepSeekV41Facts::fromJson(const std::string& json)
       entry.kind = *kind;
       entry.producerLayer = requireUint(item, "root.carriedState", "producerLayer", true);
       entry.dtype = requireString(item, "root.carriedState", "dtype");
+      if (item.contains("liveTensor"))
+        entry.liveTensor = requireString(item, "root.carriedState", "liveTensor");
       const auto& consumers = item.at("consumers");
       if (!consumers.is_array() || consumers.empty())
         fail("field 'root.carriedState.consumers' is not a non-empty array");
@@ -1327,9 +1379,12 @@ DeepSeekV41Facts::fromJson(const std::string& json)
       if (!shape.is_array() || shape.empty())
         fail("field 'root.carriedState.shape' is not a non-empty array");
       for (const auto& dimension : shape) {
-        if (!dimension.is_number_integer() || dimension.get<std::int64_t>() <= 0)
+        if (!entry.liveTensor.empty() && dimension == "seq")
+          entry.shape.push_back(DeepSeekV41CarriedTensorFacts::TOKEN_SEQUENCE_DIMENSION);
+        else if (!dimension.is_number_integer() || dimension.get<std::int64_t>() <= 0)
           fail("field 'root.carriedState.shape' has a non-positive dimension");
-        entry.shape.push_back(dimension.get<std::int64_t>());
+        else
+          entry.shape.push_back(dimension.get<std::int64_t>());
       }
       const auto& region = item.at("validRegion");
       requireObject(region, "root.carriedState.validRegion");

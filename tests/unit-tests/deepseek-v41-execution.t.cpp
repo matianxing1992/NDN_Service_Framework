@@ -42,6 +42,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPreparation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRunnerPreparation.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/ProviderRoleWorker.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-generation-feedback.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-whole-region-entry.hpp"
@@ -54,12 +55,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -2325,18 +2328,17 @@ struct ExportedCatalog
 };
 
 ExportedCatalog
-loadExportedCatalog(const Reference& reference, const std::string& layout,
+loadExportedCatalog(const std::filesystem::path& directory, const std::string& layout,
                     const NativeAssemblyControl& control)
 {
-  const auto catalogPath = reference.generatedRoot / ("catalog-" + layout + ".json");
+  const auto catalogPath = directory / ("catalog-" + layout + ".json");
   if (!std::filesystem::exists(catalogPath))
     fail("missing exported catalog " + catalogPath.string() +
          " (run export_catalog.py)");
   ExportedCatalog result;
   const auto text = readFile(catalogPath);
   result.json = nativeParseJson(std::string(text.begin(), text.end()));
-  result.source.modelBytes = readFile(reference.generatedRoot /
-                                      "deepseek_v41_toy_source_t03.onnx");
+  result.source.modelBytes = readFile(directory / "deepseek_v41_toy_source_t03.onnx");
   result.catalog = NativeRequestCatalog::load(nativeCanonicalJson(result.json),
                                               result.source, control);
   return result;
@@ -2346,7 +2348,7 @@ const ExportedCatalog&
 loadedExportedFullCatalog()
 {
   static const ExportedCatalog catalog = [] {
-    return loadExportedCatalog(toyReference(), "full", assemblyControl());
+    return loadExportedCatalog(toyReference().generatedRoot, "full", assemblyControl());
   }();
   return catalog;
 }
@@ -2355,9 +2357,164 @@ const ExportedCatalog&
 loadedExportedPipelineCatalog()
 {
   static const ExportedCatalog catalog = [] {
-    return loadExportedCatalog(toyReference(), "pp", assemblyControl());
+    return loadExportedCatalog(toyReference().generatedRoot, "pp", assemblyControl());
   }();
   return catalog;
+}
+
+const ExportedCatalog&
+loadedCrossGroupCatalog()
+{
+  static const auto catalog = loadExportedCatalog(toyReference().generatedRoot / "cross-group",
+                                                   "pp", assemblyControl());
+  return catalog;
+}
+
+BOOST_AUTO_TEST_CASE(SealsCrossGroupLiveGraphPortsBeforePlanning)
+{
+  const auto control = assemblyControl();
+  const auto& exported = loadedCrossGroupCatalog();
+  BOOST_REQUIRE(exported.catalog.planningCache);
+  BOOST_REQUIRE_EQUAL(exported.catalog.planningCache->candidates.size(), 1U);
+  const auto& prepared = exported.catalog.planningCache->candidates.front();
+  const auto& plan = prepared.candidate.executionPlan;
+  BOOST_REQUIRE_EQUAL(plan.steps.size(), 2U);
+  BOOST_CHECK_EQUAL(prepared.roles.at(0).layerEnd, 2U);
+  BOOST_CHECK_EQUAL(prepared.roles.at(1).layerBegin, 2U);
+  BOOST_CHECK_EQUAL(prepared.roles.at(1).layerEnd, 8U);
+
+  const std::vector<std::string> frontier{
+    "role1.epoch_input.L1.compress_idx", "role1.epoch_input.L1.compress_kv",
+    "role1.epoch_input.L1.compress_len", "role1.epoch_input.L1.h",
+    "role1.epoch_input.L1.index_k", "role1.epoch_input.L1.pre_mix",
+    "role1.epoch_input.engram_tail", "role1.epoch_input.window_cursor"};
+  BOOST_CHECK(prepared.candidate.crossPartitionTensors == frontier);
+  BOOST_CHECK_EQUAL(plan.dependencies.size(), frontier.size());
+  for (const auto& name : frontier) {
+    const auto& inputs = plan.steps.at(1).inputSlots;
+    const auto slot = std::find_if(inputs.begin(), inputs.end(), [&name] (const auto& input) {
+      return input.slotId == name;
+    });
+    BOOST_REQUIRE_MESSAGE(slot != inputs.end(), "missing consumer port " << name);
+    BOOST_CHECK_EQUAL(slot->source, "REMOTE_STEP");
+    BOOST_CHECK_EQUAL(slot->producerStepId, plan.steps.front().stepId);
+    BOOST_CHECK_EQUAL(slot->producerSlotId, name);
+    if (name == frontier.front()) {
+      BOOST_CHECK_EQUAL(slot->dtype, "int64");
+      BOOST_REQUIRE_EQUAL(slot->shape.size(), 3U);
+      BOOST_CHECK_EQUAL(std::get<std::string>(slot->shape.at(1)), "seq");
+    }
+  }
+
+  for (const auto& [wrongSize, reason] : std::vector<std::pair<bool, std::string>>{
+         {false, "has no matching graph producer"}, {true, "graph type differs from facts"}}) {
+    auto broken = exported.json;
+    auto& facts = broken.at("deepseek_v41");
+    auto& topK = facts.at("carriedState").at(2);
+    if (wrongSize)
+      topK.at("shape").at(2) = 4;
+    else
+      topK.at("liveTensor") = "role1.epoch_input.L1.unproduced";
+    broken.at("splitter")["facts_digest"] = DeepSeekV41Facts::fromJson(
+      nativeCanonicalJson(facts)).digest();
+    BOOST_CHECK_EXCEPTION(loadCatalogJson(broken, exported.source, control), std::exception,
+                          [&reason] (const auto& error) {
+                            return std::string(error.what()).find(reason) != std::string::npos;
+                          });
+  }
+}
+
+BOOST_AUTO_TEST_CASE(RejectsStaleOrCancelledCrossGroupTopKBeforeTheCall)
+{
+  class HandoffIo final : public DependencyIo
+  {
+  public:
+    std::future<TensorBundle>
+    prefetchInput(const std::string&, const DependencyEdge& edge) override
+    {
+      if (edge.consumerSlotId == "role1.epoch_input.L1.compress_idx") ++topKReads;
+      std::promise<TensorBundle> output;
+      output.set_value(inputs.at(edge.scope));
+      return output.get_future();
+    }
+
+    void
+    publishOutput(const std::string&, const DependencyEdge&, const TensorBundle&) override
+    {
+      ++publications;
+    }
+
+    std::map<std::string, TensorBundle> inputs;
+    std::atomic<int> topKReads{0};
+    std::atomic<int> publications{0};
+  };
+
+  const auto& plan = loadedCrossGroupCatalog().catalog.planningCache->candidates.front()
+                       .candidate.executionPlan;
+  NativeProviderAssignment placement;
+  placement.providerByRole = {{ROLE0, "/fixture/provider-0"}, {ROLE1, "/fixture/provider-1"}};
+  auto role = roleSpecFor(plan, ROLE1, REQUEST_ID, placement, "/fixture/provider-1", 2);
+  role.requestId = REQUEST_ID;
+  role.attemptEpoch = 1;
+  role.inferenceEpoch = 2;
+  GenerationEpochLineageV1 lineage;
+  lineage.requestId = REQUEST_ID;
+  lineage.attemptEpoch = 1;
+  lineage.planDigest = digestOf("cross-group-plan");
+  lineage.generationId = "cross-group-decode";
+  lineage.streamEpoch = 2;
+  lineage.inferenceEpoch = 2;
+  lineage.transitionKind = GenerationEpochLineageV1::DECODE;
+  lineage.logicalPrefixDigest = digestOf("cross-group-prefix");
+  lineage.logicalPrefixTokenCount = 8;
+  lineage.positionDigest = digestOf("cross-group-position");
+  role.generationLineage = lineage;
+
+  for (const bool cancel : {false, true}) {
+    auto io = std::make_shared<HandoffIo>();
+    for (const auto& edge : role.inputs) {
+      const auto& slots = role.steps->front().inputSlots;
+      const auto slot = std::find_if(slots.begin(), slots.end(), [&edge] (const auto& input) {
+        return input.slotId == edge.consumerSlotId;
+      });
+      BOOST_REQUIRE(slot != slots.end());
+      NamedTensor tensor;
+      tensor.name = slot->slotId;
+      tensor.elementType = slot->dtype == "int64" ? TensorElementType::Int64
+                                                : TensorElementType::Float32;
+      std::size_t elements = 1;
+      for (const auto& dim : slot->shape) {
+        const auto* fixed = std::get_if<std::int64_t>(&dim);
+        tensor.shape.push_back(fixed ? *fixed : 1);
+        elements *= tensor.shape.back();
+      }
+      tensor.payload.resize(elements * (tensor.elementType == TensorElementType::Int64 ? 8 : 4));
+      auto expected = lineage;
+      expected.producerRole = edge.producerRole;
+      expected.consumerRole = edge.consumerRole;
+      expected.operationIndex = edge.collectiveOperationIndex;
+      if (!cancel && tensor.name == "role1.epoch_input.L1.compress_idx")
+        --expected.inferenceEpoch;
+      io->inputs.emplace(edge.scope, attachGenerationEpochLineage(
+        makeEncodedTensorBundle(edge.scope, {std::move(tensor)}), expected));
+    }
+    ProviderRoleWorker worker(1);
+    std::atomic<int> calls{0};
+    auto runner = makeNativeModelRunner([&calls] (const RoleExecutionContext&) {
+      ++calls;
+      return std::map<std::string, TensorBundle>{};
+    });
+    auto result = worker.executeAsync(REQUEST_ID, role, io, std::move(runner), {}, {}, [&] {
+      if (cancel && io->topKReads.load() != 0) throw std::runtime_error("ATTEMPT_CANCELLED");
+    });
+    BOOST_CHECK_EXCEPTION(result.get(), std::runtime_error, [cancel] (const auto& error) {
+      return std::string(error.what()) ==
+             (cancel ? "ATTEMPT_CANCELLED" : "GENERATION_EPOCH_LINEAGE_MISMATCH");
+    });
+    BOOST_CHECK_EQUAL(io->topKReads.load(), 1);
+    BOOST_CHECK_EQUAL(io->publications.load(), 0);
+    BOOST_CHECK_EQUAL(calls.load(), 0);
+  }
 }
 
 /** C3: one original graph and initializer set seal both layouts.

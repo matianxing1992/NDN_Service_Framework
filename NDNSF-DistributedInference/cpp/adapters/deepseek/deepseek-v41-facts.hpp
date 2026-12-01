@@ -221,6 +221,8 @@ toString(DeepSeekV41CarriedTensorKind kind) noexcept;
 
 struct DeepSeekV41CarriedTensorFacts
 {
+  static constexpr std::int64_t TOKEN_SEQUENCE_DIMENSION = -1;
+
   DeepSeekV41CarriedTensorKind kind = DeepSeekV41CarriedTensorKind::COMPRESS_KV;
   std::uint64_t producerLayer = 0;
   /** Strictly increasing layer indexes that read the producer's state. */
@@ -234,6 +236,8 @@ struct DeepSeekV41CarriedTensorFacts
   std::uint64_t ratio = 0;
   /** Producer state-slot names that bound the valid region (for example compress_len). */
   std::vector<std::string> counters;
+  /** Explicit source graph tensor for an epoch handoff, independent of persistent state. */
+  std::string liveTensor;
 };
 /** Versioned `DEEPSEEK_V41` model facts section of the catalog.
  *

@@ -1324,7 +1324,7 @@ def state_slot_specs(prefix: str, layers, engram_layers):
     return slots
 
 
-def build_artifact(artifact, store: WeightStore):
+def build_artifact(artifact, store: WeightStore, *, layer_starts: list[int] | None = None):
     prefix = artifact["id"]
     lo, hi = artifact["layers"]
     b = Builder(prefix, store)
@@ -1367,6 +1367,8 @@ def build_artifact(artifact, store: WeightStore):
     diag_outputs = []
     boundary = {}
     for i in range(lo, hi):
+        if layer_starts is not None:
+            layer_starts.append(len(b.nodes))
         layer = LAYERS[i]
         if layer["engram"]:
             h, gate = build_engram_apply(b, i, h, hash_by_layer[i])

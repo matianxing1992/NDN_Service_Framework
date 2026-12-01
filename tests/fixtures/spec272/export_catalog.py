@@ -76,6 +76,7 @@ identities replicate the maintained Python reference
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_right
 import hashlib
 import json
 import sys
@@ -112,6 +113,7 @@ ENGRAM_LAYOUT = "engram-token-prefix-v1"
 ENGRAM_TAIL_CAPACITY = 4
 LEGAL_WHOLE_LAYER_CUTS = [4]
 PIPELINE_CUT = 4
+CROSS_GROUP_CUT = 2
 MAX_NEW_TOKENS = {"main": 4, "short": 3}
 PROMPT_TOKENS = [0, 3, 7, 11, 19, 23, 5]
 SHORT_PROMPT_TOKENS = [0]
@@ -713,6 +715,41 @@ def role_ownership(model, layer_begin: int, layer_end: int,
     return ordinals_by_layer
 
 
+def recorded_role_owners(generated: Path, reference: dict) -> dict[str, dict[str, int]]:
+    """Recover exact build-time layer ownership without changing the frozen ONNX exports."""
+    from generate_deepseek_v41_toy import (
+        WeightStore, artifact_specs, build_artifact, build_fixed_arrays, weight_specs,
+    )
+
+    specs = weight_specs()
+    store = WeightStore(specs, build_fixed_arrays(specs))
+    roles = {}
+    for artifact in artifact_specs():
+        role = artifact["id"]
+        if role == "full":
+            continue
+        starts = []
+        model, _ = build_artifact(artifact, store, layer_starts=starts)
+        path = generated / reference["artifacts"][role]["file"]
+        if file_sha256(path) != sha256_hex(model.SerializeToString()):
+            raise ValueError(f"{role} layer ownership does not match the frozen ONNX bytes")
+
+        begin, end = artifact["layers"]
+        outputs = {value.name for value in model.graph.output}
+        owners = {}
+        for ordinal, node in enumerate(model.graph.node):
+            if len(node.output) == 1 and node.output[0] in outputs:
+                layer = output_owner_layer(node.output[0], begin, end,
+                                           artifact["engram_layers"][0])
+            else:
+                layer = begin + max(0, bisect_right(starts, ordinal) - 1)
+            if not node.name or node.name in owners or not begin <= layer < end:
+                raise ValueError(f"invalid owner for {role} node {node.name!r}")
+            owners[node.name] = layer
+        roles[role] = owners
+    return roles
+
+
 def unique_node_names(model) -> list[str]:
     """Give every canonical-source node a deterministic unique name.
 
@@ -767,7 +804,58 @@ def _shared_initializer_renames(role0, role1) -> list[str]:
     return collapsed
 
 
-def build_canonical_source(generated: Path, reference: dict) -> dict:
+def declare_cross_group_handoffs(model, owners: dict[int, int]) -> None:
+    """Seal live (pre-commit) tensors at the cut using the frozen output types."""
+    graph = model.graph
+    outputs = {port.name: port for port in graph.output}
+    aliases = {node.output[0]: node.input[0] for node in graph.node
+               if node.op_type == "Identity" and len(node.input) == len(node.output) == 1
+               and node.output[0] in outputs}
+    live_outputs = {
+        "h": "role0.diag.L1.h_out",
+        "pre_mix": "role0.diag.L1.pre_mix_out",
+        "compress_len": "role0.layer1.compress_len.next",
+        "compress_kv": "role0.layer1.compress_kv.next",
+        "index_k": "role0.layer1.index_k.next",
+        "compress_idx": "role0.diag.L1.compress_idx",
+    }
+    for name, output in live_outputs.items():
+        live_name = "role1.epoch_input.L1." + name
+        rename_tensor(model, aliases[output], live_name)
+        graph.value_info.add().CopyFrom(outputs[output])
+        graph.value_info[-1].name = live_name
+
+    engram_handoff = "role1.epoch_input.engram_tail"
+    rename_tensor(model, ENGRAM_EPOCH, engram_handoff)
+    engram_port = next(port for port in graph.input if port.name == SHARED_ENGRAM_TAIL)
+    graph.value_info.add().CopyFrom(engram_port)
+    graph.value_info[-1].name = engram_handoff
+
+    # Later layers of the original first export read its start position. Route
+    # that value from the state's owner, separately from the new cursor value.
+    cursor = "role0.layer0.window_cursor"
+    cursor_handoff = "role1.epoch_input.window_cursor"
+    cursor_port = next(port for port in graph.input if port.name == cursor)
+    downstream_reads = 0
+    for ordinal, node in enumerate(graph.node):
+        if owners[ordinal] < CROSS_GROUP_CUT:
+            continue
+        for index, name in enumerate(node.input):
+            if name == cursor:
+                node.input[index] = cursor_handoff
+                downstream_reads += 1
+    if downstream_reads == 0:
+        raise ValueError("cross-group consumer no longer reads the epoch start cursor")
+    graph.node.insert(0, onnx.helper.make_node(
+        "Identity", [cursor], [cursor_handoff], name="canonical_window_cursor_epoch"))
+    for ordinal in reversed(range(len(owners))):
+        owners[ordinal + 1] = owners[ordinal]
+    owners[0] = 0
+    graph.value_info.add().CopyFrom(cursor_port)
+    graph.value_info[-1].name = cursor_handoff
+
+
+def build_canonical_source(generated: Path, reference: dict, *, cut: int = PIPELINE_CUT) -> dict:
     """One original graph shared by the FULL and pipeline layouts.
 
     The T01 fixture exports three artifacts: the whole model and two role-local
@@ -789,8 +877,11 @@ def build_canonical_source(generated: Path, reference: dict) -> dict:
     source graph enumerates exactly the whole-model computation for the FULL
     layout and the two stage regions for the pipeline layout.
     """
+    if cut not in (PIPELINE_CUT, CROSS_GROUP_CUT):
+        raise ValueError(f"no toy fixture for cut {cut}")
     role0 = onnx.load(str(generated / reference["artifacts"]["role0"]["file"]))
     role1 = onnx.load(str(generated / reference["artifacts"]["role1"]["file"]))
+    recorded = recorded_role_owners(generated, reference) if cut != PIPELINE_CUT else None
     rename_tensor(role0, "role0.input_ids", TOKEN_INPUT)
     rename_tensor(role1, "role1.input_ids", TOKEN_INPUT)
     # The stage handoff is one tensor: role0's epoch outputs are role1's inputs.
@@ -822,8 +913,8 @@ def build_canonical_source(generated: Path, reference: dict) -> dict:
 
     # Role0 ownership is taken before the graph is edited, so the two epoch
     # handoff outputs still resolve to layer 3 (role0's last layer).
-    ownership0 = role_ownership(role0, 0, PIPELINE_CUT, ENGRAM_LAYERS[0])
-    role0_count = len(role0.graph.node)
+    if recorded is None:
+        ownership0 = role_ownership(role0, 0, PIPELINE_CUT, ENGRAM_LAYERS[0])
 
     # One shared Engram tail: role1's hash section consumes an explicit epoch
     # projection of role0's tail state instead of its own persistent tail.
@@ -840,8 +931,16 @@ def build_canonical_source(generated: Path, reference: dict) -> dict:
     role1.graph.node.remove(next(node for node in role1.graph.node
                                  if "role1.engram_tail.next" in node.output))
     pruned_role1 = prune_dead_nodes(role1)
-    ownership1 = role_ownership(role1, PIPELINE_CUT, LAYER_COUNT,
-                                ENGRAM_LAYERS[-1])
+    if recorded is None:
+        ownership1 = role_ownership(role1, PIPELINE_CUT, LAYER_COUNT,
+                                    ENGRAM_LAYERS[-1])
+        recorded = {
+            "role0": {role0.graph.node[ordinal].name: layer
+                      for layer, ordinals in enumerate(ownership0) for ordinal in ordinals},
+            "role1": {role1.graph.node[ordinal].name: layer
+                      for layer, ordinals in enumerate(ownership1, PIPELINE_CUT)
+                      for ordinal in ordinals},
+        }
 
     model = onnx.ModelProto()
     model.ir_version = role0.ir_version
@@ -855,16 +954,10 @@ def build_canonical_source(generated: Path, reference: dict) -> dict:
     epoch.input.append(SHARED_ENGRAM_TAIL)
     epoch.output.append(ENGRAM_EPOCH)
     layer_by_ordinal = {0: 0}
-    for layer, ordinals in enumerate(ownership0):
-        for ordinal in ordinals:
-            layer_by_ordinal[ordinal + 1] = layer
-    for node in role0.graph.node:
-        graph.node.add().CopyFrom(node)
-    for layer, ordinals in enumerate(ownership1):
-        for ordinal in ordinals:
-            layer_by_ordinal[ordinal + 1 + role0_count] = layer + PIPELINE_CUT
-    for node in role1.graph.node:
-        graph.node.add().CopyFrom(node)
+    for role, source in (("role0", role0), ("role1", role1)):
+        for node in source.graph.node:
+            layer_by_ordinal[len(graph.node)] = recorded[role][node.name]
+            graph.node.add().CopyFrom(node)
 
     produced = set()
     for node in graph.node:
@@ -898,6 +991,8 @@ def build_canonical_source(generated: Path, reference: dict) -> dict:
                 continue
             initializer_bytes[tensor.name] = wire
             graph.initializer.add().CopyFrom(tensor)
+    if cut == CROSS_GROUP_CUT:
+        declare_cross_group_handoffs(model, layer_by_ordinal)
     dropped = drop_unconsumed_inputs(model)
     renamed_nodes = unique_node_names(model)
     if len(layer_by_ordinal) != len(graph.node):
@@ -915,18 +1010,23 @@ def build_canonical_source(generated: Path, reference: dict) -> dict:
                 producers.setdefault(output, index)
     crossing = set()
     for index, node in enumerate(graph.node):
-        consumer_role = "role0" if layer_by_ordinal[index] < PIPELINE_CUT else "role1"
+        consumer_role = "role0" if layer_by_ordinal[index] < cut else "role1"
         for name in node.input:
             producer = producers.get(name)
             if producer is None:
                 continue
-            producer_role = "role0" if layer_by_ordinal[producer] < PIPELINE_CUT else "role1"
+            producer_role = "role0" if layer_by_ordinal[producer] < cut else "role1"
             if producer_role == consumer_role:
                 continue
             if producer_role != "role0" or consumer_role != "role1":
                 raise ValueError("canonical tensor '" + name +
                                  "' crosses the pipeline roles backwards")
             crossing.add(name)
+    if cut == CROSS_GROUP_CUT:
+        typed = {value.name for value in graph.value_info}
+        if crossing != typed:
+            raise ValueError(f"cross-group frontier differs from its typed ports: {crossing ^ typed}")
+        onnx.checker.check_model(model)
 
     ordinals_by_layer = [[] for _ in range(LAYER_COUNT)]
     for ordinal in sorted(layer_by_ordinal):
@@ -1164,6 +1264,45 @@ def canonical_state_slots(facts: dict):
             yield layer["index"], slot
 
 
+def add_cross_group_facts(facts: dict, canonical: dict, config: dict) -> None:
+    facts["schema"] = "ndnsf-di-deepseek-v41-facts-v2"
+    facts["legalWholeLayerCuts"] = [CROSS_GROUP_CUT]
+    facts["parallel"] = {
+        "shardableAxes": [
+            {"name": kind, "kind": kind, "extent": config[field], "blockMultiple": 1,
+             "replicable": False, "stateOwner": True}
+            for kind, field in (("query_heads", "n_heads"), ("output_groups", "o_groups"),
+                                ("index_heads", "index_n_heads"))
+        ],
+        "expertParallel": {"count": config["n_routed_experts"],
+                           "topK": config["n_activated_experts"], "shardMultiple": 1},
+        "blockMultiple": 1, "legalDegrees": [1], "engramMode": "host-gather",
+    }
+    model = canonical["model"]
+    owners = canonical["layer_by_ordinal"]
+    types = {value.name: value.type.tensor_type for value in model.graph.value_info}
+    kinds = (("compress_kv", "compress_kv"), ("index_k", "index_k"),
+             ("topk_idx", "compress_idx"), ("counters", "compress_len"))
+    entries = []
+    for kind, port in kinds:
+        name = "role1.epoch_input.L1." + port
+        producer, = {owners[i] for i, node in enumerate(model.graph.node) if name in node.output}
+        consumers = sorted({owners[i] for i, node in enumerate(model.graph.node)
+                            if name in node.input and owners[i] != producer})
+        tensor = types[name]
+        entries.append({
+            "producerLayer": producer, "tensorKind": kind, "consumers": consumers,
+            "liveTensor": name,
+            "dtype": {TensorProto.INT64: "int64", TensorProto.FLOAT: "float32"}[tensor.elem_type],
+            "shape": [dim.dim_value if dim.HasField("dim_value") else dim.dim_param
+                      for dim in tensor.shape.dim],
+            "validRegion": {"kind": "count", "capacity": 1, "ratio": 0} if kind == "counters"
+                           else valid_region(port, [], producer),
+            "counters": [f"layer{producer}.compress_len"],
+        })
+    facts["carriedState"] = entries
+
+
 def physical_state_name(semantic: str) -> tuple[str, str]:
     if semantic.endswith(".engram_tail"):
         return SHARED_ENGRAM_TAIL, SHARED_ENGRAM_TAIL_NEXT
@@ -1192,13 +1331,12 @@ def node_ids_by_layer(ordinals_by_layer: list) -> list:
     return nodes
 
 
-def state_table(layout: str, facts: dict):
+def state_table(layout: str, facts: dict, cut: int = PIPELINE_CUT):
     """semantic facts slot -> physical input/output tensors of one layout."""
     if layout == "full":
         role_of_layer = lambda layer: FULL_ROLE
         roles = [FULL_ROLE]
     else:
-        cut = PIPELINE_CUT
         role_of_layer = lambda layer: ROLE0 if layer < cut else ROLE1
         roles = [ROLE0, ROLE1]
     state_inputs = {role: {} for role in roles}
@@ -1302,7 +1440,8 @@ def role_receipt(layout: str, role: str, layer_begin: int, layer_end: int,
 def build_catalog(layout: str, descriptor: dict, source_row: dict,
                   source_identity: dict, facts: dict, mapping: dict,
                   state_inputs: dict, state_outputs: dict,
-                  boundary_outputs: list, model_manifest_digest: str) -> dict:
+                  boundary_outputs: list, model_manifest_digest: str,
+                  cut: int = PIPELINE_CUT) -> dict:
     full = layout == "full"
     roles = [FULL_ROLE] if full else [ROLE0, ROLE1]
     splitter = {
@@ -1323,18 +1462,20 @@ def build_catalog(layout: str, descriptor: dict, source_row: dict,
                 "state_inputs": sorted(state_inputs[role].items()),
                 "state_outputs": sorted(state_outputs[role].items()),
                 "layers": [0, LAYER_COUNT] if full else
-                          ([0, PIPELINE_CUT] if role == ROLE0
-                           else [PIPELINE_CUT, LAYER_COUNT]),
+                          ([0, cut] if role == ROLE0 else [cut, LAYER_COUNT]),
             }) for role in roles},
         "resources_by_role": {role: dict(RESOURCE_PROFILE) for role in roles},
     }
     if not full:
-        splitter["layer_cut"] = PIPELINE_CUT
+        splitter["layer_cut"] = cut
+    source_root = "/ndnsf/spec272/deepseek-v41-toy"
+    if cut == CROSS_GROUP_CUT:
+        source_root += "/cross-group"
     catalog = {
         "schema": "ndnsf-di-native-request-catalog-v1",
         "model": descriptor,
         "source": {
-            "data_name": "/ndnsf/spec272/deepseek-v41-toy/source",
+            "data_name": source_root + "/source",
             "file": source_row["file"],
             "bytes": source_row["bytes"],
             "digest": source_row["digest"],
@@ -1369,7 +1510,7 @@ def build_catalog(layout: str, descriptor: dict, source_row: dict,
             "max_nodes": RECIPE_MAX_NODES,
         },
         "publication": {
-            "artifact_root": "/ndnsf/spec272/deepseek-v41-toy/artifacts",
+            "artifact_root": source_root + "/artifacts",
             "package_manifest_digest": model_manifest_digest,
             "material_bundle_policy": "prepared-role-v1",
             "max_publication_bytes": PUBLICATION_MAX_BYTES,
@@ -1595,7 +1736,12 @@ EXPORTED_FILES = (
 )
 
 
-def export(generated: Path, reference: dict, topology: Path | None = None) -> dict:
+def export(fixture_root: Path, reference: dict, topology: Path | None = None,
+           *, cut: int = PIPELINE_CUT) -> dict:
+    generated = fixture_root
+    if cut == CROSS_GROUP_CUT:
+        generated = fixture_root / "cross-group"
+        generated.mkdir(exist_ok=True)
     schedule = layer_schedule(reference)
     for name in EXPORTED_FILES + (
             "asset-recipe-full.json", "asset-recipe-pp.json",
@@ -1610,7 +1756,7 @@ def export(generated: Path, reference: dict, topology: Path | None = None) -> di
         if path.is_file() or path.is_symlink():
             path.unlink()
 
-    canonical = build_canonical_source(generated, reference)
+    canonical = build_canonical_source(fixture_root, reference, cut=cut)
     inline_path = generated / CANONICAL_SOURCE_FILE
     external_path = generated / CANONICAL_EXTERNAL_FILE
     write_bytes(inline_path, canonical["model"].SerializeToString())
@@ -1632,6 +1778,8 @@ def export(generated: Path, reference: dict, topology: Path | None = None) -> di
         "initializer_digest": inline_identity["initializer_digest"],
     }
     facts = canonical_facts(reference, schedule, canonical["nodes"])
+    if cut == CROSS_GROUP_CUT:
+        add_cross_group_facts(facts, canonical, reference["config"])
     mapping = node_mapping(canonical["ordinals_by_layer"])
 
     tokenizer_path = generated / "tokenizer.json"
@@ -1657,11 +1805,11 @@ def export(generated: Path, reference: dict, topology: Path | None = None) -> di
 
     exports = {}
     endpoints = {"full": ([FULL_ROLE], [0, LAYER_COUNT]),
-                 "pp": ([ROLE0, ROLE1], [0, PIPELINE_CUT, LAYER_COUNT])}
+                 "pp": ([ROLE0, ROLE1], [0, cut, LAYER_COUNT])}
     options = None
-    for layout in ("full", "pp"):
+    for layout in (("pp",) if cut == CROSS_GROUP_CUT else ("full", "pp")):
         roles, cuts = endpoints[layout]
-        state_inputs, state_outputs, ordered_states = state_table(layout, facts)
+        state_inputs, state_outputs, ordered_states = state_table(layout, facts, cut)
         role_receipts = {}
         for index, role in enumerate(roles):
             begin, end = cuts[index], cuts[index + 1]
@@ -1683,7 +1831,7 @@ def export(generated: Path, reference: dict, topology: Path | None = None) -> di
             "role_receipts": role_receipts,
         }, source_identity, facts, mapping, state_inputs, state_outputs,
             canonical["boundary_outputs"] if layout == "pp" else [],
-            model_manifest_digest)
+            model_manifest_digest, cut)
         catalog_path = generated / ("catalog-" + layout + ".json")
         write_json(catalog_path, catalog)
         catalog_row = file_row(catalog_path, generated)
@@ -1694,6 +1842,17 @@ def export(generated: Path, reference: dict, topology: Path | None = None) -> di
                                    generated)
         profile = local_profile(layout, recipe_row, catalog_row, options_row,
                                 roles)
+        if cut == CROSS_GROUP_CUT:
+            profile["id"] += "-cross-group"
+            for index, role in enumerate(roles):
+                begin, end = cuts[index:index + 2]
+                named = [physical_state_name(f"layer{layer}.window_cursor")[1]
+                         for layer in range(begin, end)]
+                if index == 0:
+                    named.extend(canonical["boundary_outputs"])
+                else:
+                    named.append("logits")
+                profile["providerCapture"][f"provider-{index}"]["capture-logits-output"] = named
         profile["canonicalGraphIdentity"] = inline_identity["graph_digest"]
         profile_path = generated / ("local-profile-" + layout + ".json")
         write_json(profile_path, profile)
@@ -1799,6 +1958,7 @@ def main(argv=None) -> int:
         return 2
     try:
         index = export(generated, reference, args.minindn_topology)
+        export(generated, reference, args.minindn_topology, cut=CROSS_GROUP_CUT)
     except ValueError as error:
         print("EXPORT_FAILED: " + str(error), file=sys.stderr)
         return 2

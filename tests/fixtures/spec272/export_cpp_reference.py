@@ -114,12 +114,11 @@ def export_artifact(generated: Path, meta: dict) -> dict:
     }
 
 
-def export_case(generated: Path, facts: dict, reference_expected: dict,
-                arrays: dict, case: str, out_root: Path) -> dict:
+def export_case(artifacts: dict, reference_expected: dict, arrays: dict,
+                case: str, out_root: Path, *, cross_group: bool = False) -> dict:
     case_meta = reference_expected["cases"][case]
     descriptors = {}
-    for artifact in ARTIFACTS:
-        meta = facts["artifacts"][artifact]
+    for artifact, meta in artifacts.items():
         steps = []
         for step in case_meta["steps"]:
             index = int(step["step"])
@@ -148,10 +147,26 @@ def export_case(generated: Path, facts: dict, reference_expected: dict,
                 payloads.append(data)
 
             prefix = f"{case}.step{index}"
-            if artifact in ("full", "role1"):
+            if meta["has_head"]:
                 add("logits", f"{artifact}.logits", f"{prefix}.logits",
                     arrays[f"{prefix}.logits"])
-            if artifact in ("full", "role0"):
+            if cross_group and artifact == "role0":
+                for name, field in (("h", "layer1.h_out"), ("pre_mix", "layer1.pre_mix_out"),
+                                    ("compress_idx", "layer1.compress_idx"),
+                                    ("compress_kv", "state1.compress_kv"),
+                                    ("index_k", "state1.index_k"),
+                                    ("compress_len", "state1.compress_len")):
+                    key = f"{prefix}.{field}"
+                    add("epoch_boundary", "role0.epoch_output.L1." + name, key, arrays[key])
+                add("epoch_boundary", "role0.epoch_output.window_cursor", f"{prefix}.start_pos",
+                    np.array([step["start_pos"]], dtype=np.int64))
+                tail = next(slot for slot in meta["state_slots"] if slot["kind"] == "engram_tail")
+                key = f"{case}.step{index - 1}.engram_tail"
+                previous_tail = (arrays[key] if index else
+                                 np.full(tail["shape"], tail["init"]["value"], dtype=np.int64))
+                add("epoch_boundary", "role0.epoch_output.engram_tail",
+                    key if index else "initial_engram_tail", previous_tail)
+            elif meta["has_embed"] and not cross_group:
                 add("epoch_boundary", f"{artifact}.epoch_output.h",
                     f"{prefix}.boundary.h", arrays[f"{prefix}.boundary.h"])
                 add("epoch_boundary", f"{artifact}.epoch_output.pre_mix",
@@ -187,12 +202,46 @@ def export_case(generated: Path, facts: dict, reference_expected: dict,
     }
 
 
-def export(generated: Path, out_root: Path | None = None) -> dict:
+def cross_group_artifacts(generated: Path, full: dict) -> dict:
+    from export_catalog import CANONICAL_SOURCE_FILE, CROSS_GROUP_CUT
+
+    source = "cross-group/" + CANONICAL_SOURCE_FILE
+    if not (generated / source).is_file():
+        raise ValueError("cross-group canonical source is missing; run export_catalog.py first")
+    artifacts = {}
+    for role, begin, end in (("role0", 0, CROSS_GROUP_CUT),
+                             ("role1", CROSS_GROUP_CUT, full["layers"][1])):
+        slots = []
+        for template in full["state_slots"]:
+            layer = template["layer"]
+            if not (role == "role0" if layer is None else begin <= layer < end):
+                continue
+            slot = dict(template)
+            for field in ("name", "successor"):
+                slot[field] = role + template[field][len("full"):]
+            slots.append(slot)
+        artifacts[role] = {"file": source, "layers": [begin, end],
+                           "has_embed": begin == 0, "has_head": end == full["layers"][1],
+                           "state_slots": slots}
+    return artifacts
+
+
+def export(generated: Path, out_root: Path | None = None, *, cross_group: bool = False) -> dict:
     """Write the C++ reference package and return its index (also written to disk)."""
     facts = json.loads((generated / "facts.json").read_text())
     reference_expected = json.loads((generated / "reference_expected.json").read_text())
     arrays = dict(np.load(generated / "reference.npz"))
-    out_root = out_root or (generated / "cpp_reference")
+    if cross_group:
+        artifacts = cross_group_artifacts(generated, facts["artifacts"]["full"])
+        out_root = out_root or (generated / "cross-group" / "cpp_reference")
+        descriptors = {name: {"file": meta["file"], "layers": meta["layers"],
+                              "file_sha256": sha256_file(generated / meta["file"]),
+                              "has_logits": meta["has_head"]}
+                       for name, meta in artifacts.items()}
+    else:
+        artifacts = {name: facts["artifacts"][name] for name in ARTIFACTS}
+        out_root = out_root or (generated / "cpp_reference")
+        descriptors = {name: export_artifact(generated, meta) for name, meta in artifacts.items()}
     if out_root.exists():
         shutil.rmtree(out_root)
     out_root.mkdir(parents=True)
@@ -204,10 +253,9 @@ def export(generated: Path, out_root: Path | None = None) -> dict:
         "formula": facts["compare"]["formula"],
         "byte_order": "little-endian",
         "layout": "C-order (row-major)",
-        "artifacts": {artifact: export_artifact(generated, facts["artifacts"][artifact])
-                      for artifact in ARTIFACTS},
-        "cases": {case: export_case(generated, facts, reference_expected, arrays,
-                                   case, out_root)
+        "artifacts": descriptors,
+        "cases": {case: export_case(artifacts, reference_expected, arrays,
+                                   case, out_root, cross_group=cross_group)
                   for case in CASES},
     }
     index_path = out_root / "index.json"
@@ -232,10 +280,12 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--generated", type=Path, default=DEFAULT_GENERATED)
     parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--cross-group", action="store_true",
+                        help="export the eight live cut=2 boundaries for the native oracle")
     args = parser.parse_args(argv)
-    index = export(args.generated, args.out)
+    index = export(args.generated, args.out, cross_group=args.cross_group)
     print("cpp_reference: ok  " + json.dumps(index["_summary"], sort_keys=True))
-    for artifact in ARTIFACTS:
+    for artifact in (() if args.cross_group else ARTIFACTS):
         meta = index["artifacts"][artifact]
         print(f"  {artifact:5s} states={len(meta['state_slots']):2d} "
               f"inputs={len(meta['inputs']):2d} outputs={len(meta['outputs']):3d} "

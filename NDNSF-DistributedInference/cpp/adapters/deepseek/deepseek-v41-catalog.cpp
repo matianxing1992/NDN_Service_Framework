@@ -328,6 +328,43 @@ planningGraph(const std::string& graphDigest, const std::vector<SemanticNode>& s
   return result;
 }
 
+void
+checkLiveCarriedEdges(const DeepSeekV41Facts& facts, const NativeGraphSnapshot& graph,
+                      const std::vector<SemanticNode>& semanticNodes)
+{
+  if (facts.carriedState.empty() || facts.carriedState.front().liveTensor.empty())
+    return;
+  std::map<std::string, std::uint64_t> layerByNode;
+  for (const auto& node : semanticNodes)
+    layerByNode.emplace(node.id, node.layer);
+
+  for (const auto& entry : facts.carriedState) {
+    const auto edge = std::find_if(graph.edges.begin(), graph.edges.end(), [&entry] (const auto& e) {
+      return e.id == entry.liveTensor;
+    });
+    if (edge == graph.edges.end() || layerByNode.at(edge->producer) != entry.producerLayer)
+      fail("live carried tensor '" + entry.liveTensor + "' has no matching graph producer");
+    std::set<std::uint64_t> consumers;
+    for (const auto& node : edge->consumers) {
+      const auto layer = layerByNode.at(node);
+      if (layer != entry.producerLayer)
+        consumers.insert(layer);
+    }
+    if (consumers != std::set<std::uint64_t>{entry.consumers.begin(), entry.consumers.end()})
+      fail("live carried tensor '" + entry.liveTensor + "' graph consumers differ from facts");
+
+    NativeTensorContract contract;
+    for (const auto dimension : entry.shape) {
+      if (dimension == DeepSeekV41CarriedTensorFacts::TOKEN_SEQUENCE_DIMENSION)
+        contract.shape.emplace_back("seq");
+      else
+        contract.shape.emplace_back(dimension);
+    }
+    if (edge->tensor.dtype != entry.dtype || edge->tensor.shape != contract.shape)
+      fail("live carried tensor '" + entry.liveTensor + "' graph type differs from facts");
+  }
+}
+
 /** Physical tensors of one state-map side, checked against the facts. */
 void
 checkedStateSide(const NativeGraphSnapshot& sourceGraph,
@@ -821,6 +858,7 @@ buildDeepSeekV41CatalogLayout(const NativeModelDescriptor& descriptor,
     layout.nodeMapping.emplace(semantic.id, semantic.ordinals);
   }
   layout.graph = planningGraph(descriptor.graphDigest, semanticNodes, sourceGraph);
+  checkLiveCarriedEdges(facts, layout.graph, semanticNodes);
 
   // The declared handoff frontier must be exactly the tensors that cross the
   // two roles in the inspected graph. This is what keeps `h`/`pre_mix` from
@@ -1520,11 +1558,10 @@ buildDeepSeekV41ExecutionPlan(const DeepSeekV41Facts& facts,
     plan.dependencies.push_back(std::move(dependency));
   }
 
-  // C14: carried state crossing the selected cut becomes a typed remote slot on
-  // the consumer step and a step-bound dependency from the owner step. The
-  // owner output must already be exposed by its sealed assembly; otherwise the
-  // plan fails closed instead of inventing an unbacked remote tensor.
-  if (plan.roles.size() == 2 && !facts.carriedState.empty()) {
+  // Live graph handoffs are already typed, step-bound dependencies above. The
+  // legacy C14 declaration instead refers to persistent successor ports.
+  if (plan.roles.size() == 2 && !facts.carriedState.empty() &&
+      facts.carriedState.front().liveTensor.empty()) {
     if (stateMapping == nullptr)
       fail("C14 assembly wiring pending: carried state requires the sealed state mapping");
     std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> roleRanges;
