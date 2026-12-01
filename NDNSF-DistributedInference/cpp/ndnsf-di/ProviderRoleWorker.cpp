@@ -1476,19 +1476,28 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
     // suspension has to live on the item: a local map would die with the frame and the earlier
     // contribution would be neither admitted nor pending, which is reported as "never started".
     // Only one step's inputs are ever stored, and they are erased when the step completes.
-    auto& inputs = item.stepCollectedInputs[step.stepId];
-    for (const auto& slot : step.inputSlots) {
-      // A LOCAL_STEP is produced by an earlier step of this same unit. A
-      // REMOTE_STEP names a producer in the peer unit, which this worker never
-      // executes, so it is resolved from the admitted inputs below instead.
-      if (slot.producerStepId.empty() || slot.source == "REMOTE_STEP") continue;
-      const auto key = slot.producerStepId + "\n" + slot.producerSlotId;
-      const auto found = produced.find(key);
-      if (found == produced.end()) {
-        throw std::runtime_error(
-          "sealed step input was never produced: " + slot.slotId);
+    const auto [collected, firstVisit] = item.stepCollectedInputs.try_emplace(step.stepId);
+    auto& inputs = collected->second;
+    if (firstVisit) {
+      for (const auto& slot : step.inputSlots) {
+        if (slot.producerStepId.empty() || slot.source == "REMOTE_STEP") continue;
+        const auto key = slot.producerStepId + "\n" + slot.producerSlotId;
+        const auto found = produced.find(key);
+        if (found == produced.end())
+          throw std::runtime_error("sealed step input was never produced: " + slot.slotId);
+        inputs.emplace(slot.slotId, found->second);
       }
-      inputs.emplace(slot.slotId, found->second);
+      // The coordinator may already have delivered a lineage carrier for this CALL.
+      // Admit it once, before any step-scoped read can release the compute lane.
+      for (const auto& edge : item.role.inputs) {
+        if (edge.consumerStepId != step.stepId) continue;
+        const auto preSatisfied = ctx.inputsByScope.find(edge.scope);
+        if (preSatisfied == ctx.inputsByScope.end()) continue;
+        if (!inputs.emplace(edge.consumerSlotId,
+                            admitPeerContribution(item.role, edge, preSatisfied->second)).second)
+          throw std::runtime_error(
+            "sealed step has duplicate contributions for one slot: " + edge.consumerSlotId);
+      }
     }
     // Remote partials are awaited per step, not up front: a step runs as soon as
     // its own slots are present, which is what lets the peer produce later
@@ -1557,16 +1566,8 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
       }
     }
     for (const auto& edge : item.role.inputs) {
-      if (edge.consumerStepId != step.stepId) continue;
-      const auto preSatisfied = ctx.inputsByScope.find(edge.scope);
-      if (preSatisfied != ctx.inputsByScope.end()) {
-        if (!inputs.emplace(edge.consumerSlotId,
-                            admitPeerContribution(item.role, edge, preSatisfied->second)).second) {
-          throw std::runtime_error(
-            "sealed step has duplicate contributions for one slot: " + edge.consumerSlotId);
-        }
+      if (edge.consumerStepId != step.stepId || ctx.inputsByScope.count(edge.scope) != 0)
         continue;
-      }
 
       TensorBundle bundle;
       const auto resumed = item.stepRemoteInputs.find(edge.scope);

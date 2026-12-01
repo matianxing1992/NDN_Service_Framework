@@ -20052,7 +20052,7 @@ BOOST_AUTO_TEST_CASE(AStepWithTwoRemoteContributionsKeepsBothAcrossItsWaits)
     BOOST_CHECK_GE(remoteSlots, 2U);
   }
 
-  enum class Delivery { READY, LATER, EXCEPTION, EXPIRED, CANCEL_ON_REQUEUE };
+  enum class Delivery { READY, LATER, PARTIALLY_READY, EXCEPTION, EXPIRED, CANCEL_ON_REQUEUE };
   class SplitDeliveryIo final : public DependencyIo
   {
   public:
@@ -20061,11 +20061,9 @@ BOOST_AUTO_TEST_CASE(AStepWithTwoRemoteContributionsKeepsBothAcrossItsWaits)
     {
     }
 
-    std::future<TensorBundle>
-    prefetchInput(const std::string&, const DependencyEdge& edge) override
+    static TensorBundle
+    contribution(const DependencyEdge& edge)
     {
-      std::promise<TensorBundle> promise;
-      auto future = promise.get_future();
       NamedTensor tensor;
       tensor.name = "partial";
       tensor.elementType = TensorElementType::Float32;
@@ -20073,11 +20071,20 @@ BOOST_AUTO_TEST_CASE(AStepWithTwoRemoteContributionsKeepsBothAcrossItsWaits)
       const std::array<float, 4> values{1.0f, 1.0f, 1.0f, 1.0f};
       tensor.payload.resize(sizeof(values));
       std::memcpy(tensor.payload.data(), values.data(), sizeof(values));
-      auto bundle = makeEncodedTensorBundle(edge.scope, {std::move(tensor)});
+      return makeEncodedTensorBundle(edge.scope, {std::move(tensor)});
+    }
+
+    std::future<TensorBundle>
+    prefetchInput(const std::string&, const DependencyEdge& edge) override
+    {
+      std::promise<TensorBundle> promise;
+      auto future = promise.get_future();
+      auto bundle = contribution(edge);
       if (m_mode == Delivery::EXCEPTION) {
         promise.set_exception(std::make_exception_ptr(std::runtime_error("fixture fetch failed")));
       }
-      else if (m_mode == Delivery::LATER || m_mode == Delivery::CANCEL_ON_REQUEUE) {
+      else if (m_mode == Delivery::LATER || m_mode == Delivery::PARTIALLY_READY ||
+               m_mode == Delivery::CANCEL_ON_REQUEUE) {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_pending.emplace_back(std::move(promise), std::move(bundle));
       }
@@ -20124,9 +20131,19 @@ BOOST_AUTO_TEST_CASE(AStepWithTwoRemoteContributionsKeepsBothAcrossItsWaits)
     {"prompt_positions", makeEncodedTensorBundle("prompt_positions",
       {promptToken("position_ids", 0)})},
   };
-  for (const auto mode : {Delivery::READY, Delivery::LATER, Delivery::EXCEPTION,
+  for (const auto mode : {Delivery::READY, Delivery::LATER, Delivery::PARTIALLY_READY,
+                          Delivery::EXCEPTION,
                           Delivery::EXPIRED, Delivery::CANCEL_ON_REQUEUE}) {
     auto candidate = role;
+    auto supplied = initial;
+    auto expectedFetches = expectedReceives;
+    if (mode == Delivery::PARTIALLY_READY) {
+      const auto edge = std::find_if(candidate.inputs.begin(), candidate.inputs.end(),
+        [](const auto& value) { return value.operationKind == "TENSOR_PARTIAL"; });
+      BOOST_REQUIRE(edge != candidate.inputs.end());
+      supplied.emplace(edge->scope, SplitDeliveryIo::contribution(*edge));
+      BOOST_REQUIRE_EQUAL(expectedFetches.erase(edge->plannedDataName), 1U);
+    }
     const auto observations = std::make_shared<NativeWorkStatistics>(
       NativeWorkStatistics::Clock{}, true);
     candidate.workStatistics = observations;
@@ -20149,9 +20166,10 @@ BOOST_AUTO_TEST_CASE(AStepWithTwoRemoteContributionsKeepsBothAcrossItsWaits)
     ProviderRoleWorker worker(1, 1, 8, std::chrono::seconds(10));
     auto future = worker.executePreparedAsync(
       "/session/three-contributions", std::move(candidate), io,
-      [runner] { return runner; }, initial, {}, guard);
-    if (mode == Delivery::LATER || mode == Delivery::CANCEL_ON_REQUEUE) {
-      const auto count = mode == Delivery::LATER ? expectedReceives.size() : 1U;
+      [runner] { return runner; }, std::move(supplied), {}, guard);
+    const bool deferred = mode == Delivery::LATER || mode == Delivery::PARTIALLY_READY;
+    if (deferred || mode == Delivery::CANCEL_ON_REQUEUE) {
+      const auto count = deferred ? expectedFetches.size() : 1U;
       for (std::size_t index = 0; index < count; ++index) {
         const auto started = [&] {
           const auto state = worker.snapshot();
@@ -20162,7 +20180,7 @@ BOOST_AUTO_TEST_CASE(AStepWithTwoRemoteContributionsKeepsBothAcrossItsWaits)
           const auto snapshot = observations->snapshot();
           return std::count_if(snapshot.transfers.begin(), snapshot.transfers.end(),
             [] (const auto& row) { return row.point == NativeTransferPoint::WORKER_INPUT; }) ==
-            static_cast<std::ptrdiff_t>(index);
+            static_cast<std::ptrdiff_t>(index + expectedReceives.size() - expectedFetches.size());
         };
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         while (!started() && std::chrono::steady_clock::now() < deadline) {
@@ -20194,7 +20212,7 @@ BOOST_AUTO_TEST_CASE(AStepWithTwoRemoteContributionsKeepsBothAcrossItsWaits)
     }
     const auto result = future.get();
     BOOST_CHECK_EQUAL(worker.snapshot().dependencyWaitCompleted,
-                      mode == Delivery::LATER ? expectedReceives.size() : 0U);
+                      deferred ? expectedFetches.size() : 0U);
     BOOST_CHECK_GT(result.outputsByScope.size(), 0U);
     BOOST_CHECK(!result.exactForwardCacheKey.empty());
     const auto snapshot = observations->snapshot();
