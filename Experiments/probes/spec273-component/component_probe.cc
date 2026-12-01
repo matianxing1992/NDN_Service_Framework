@@ -5,6 +5,8 @@
 //             partition exactly covers the component bytes.
 //   --slice : materialize two per-rank ONNX graphs for one real external-data
 //             initializer and verify the rank slices concatenate to the source.
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-kernel-coverage.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-kernel-admission.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-rank-artifact.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-partition.hpp"
 
@@ -221,15 +223,86 @@ slice(const std::string& graphPath, const std::string& dataPath, std::uint64_t d
 } // namespace
 
 int
+coverage(const std::string& graphPath)
+{
+  namespace ds = ndnsf::di::deepseek;
+  const auto model = readModel(graphPath);
+  std::map<std::string, std::uint64_t> standardOps;
+  std::map<std::string, std::uint64_t> customOps;
+  for (const auto& node : model.graph().node()) {
+    const auto key = node.domain().empty() ? node.op_type() : node.domain() + "::" + node.op_type();
+    if (node.domain().empty()) ++standardOps[key]; else ++customOps[key];
+  }
+  std::vector<ds::DeepSeekV41KernelAbi> abis;
+  for (const auto kind : {ds::DeepSeekV41KernelKind::FP8_GEMM,
+                          ds::DeepSeekV41KernelKind::FP4_GEMM,
+                          ds::DeepSeekV41KernelKind::MOE_EXPERTS,
+                          ds::DeepSeekV41KernelKind::MOE_ROUTING,
+                          ds::DeepSeekV41KernelKind::SINKHORN,
+                          ds::DeepSeekV41KernelKind::SWA_SINK,
+                          ds::DeepSeekV41KernelKind::ENGRAM_GATHER,
+                          ds::DeepSeekV41KernelKind::ACT_QUANT}) {
+    ds::DeepSeekV41KernelAbi abi;
+    abi.kind = kind;
+    abi.kernelId = std::string("probe.") + ds::toString(kind);
+    abi.opType = std::string("ndnsf.ds::") + ds::toString(kind);
+    abi.version = 1;
+    abi.weightQuant = "fp8-e4m3x32-ue8m0";
+    abi.actQuant = "bf16";
+    abi.blockScale = "ue8m0";
+    abi.layout = "row-major";
+    abi.sourceRevision = "spec273-coverage-probe";
+    abis.push_back(std::move(abi));
+  }
+  ds::NativeKernelCoverageRequest request;
+  for (const auto& [op, count] : standardOps)
+    for (std::uint64_t index = 0; index < count; ++index) request.nodeOpTypes.push_back(op);
+  for (const auto& [op, count] : customOps)
+    for (std::uint64_t index = 0; index < count; ++index) request.nodeOpTypes.push_back(op);
+  request.kernelAbi = abis;
+  // Declared builtin set for the standard ONNX ops observed in this graph. This
+  // is an explicit assumption, not a measured CUDA EP coverage list.
+  for (const auto& [op, count] : standardOps) request.builtinOps.push_back(op);
+  const auto audit = ds::nativeAuditKernelCoverage(request);
+  std::cout << "{\"schema\":\"ndnsf-spec273-kernel-coverage/1\",\"nodes\":"
+            << audit.nodeCount << ",\"standardOps\":{";
+  bool first = true;
+  for (const auto& [op, count] : standardOps) {
+    if (!first) std::cout << ',';
+    first = false;
+    std::cout << "\"" << op << "\":" << count;
+  }
+  std::cout << "},\"customOps\":{";
+  first = true;
+  for (const auto& [op, count] : customOps) {
+    if (!first) std::cout << ',';
+    first = false;
+    std::cout << "\"" << op << "\":" << count;
+  }
+  std::cout << "},\"cudaBuiltinNodes\":";
+  std::uint64_t builtinNodes = 0;
+  for (const auto& item : audit.cudaBuiltinCounts) builtinNodes += item.second;
+  std::cout << builtinNodes << ",\"customOpNodes\":";
+  std::uint64_t customNodes = 0;
+  for (const auto& item : audit.customOpCounts) customNodes += item.second;
+  std::cout << customNodes << ",\"exceptionNodes\":" << audit.exceptionNodeCount
+            << ",\"uncoveredNodes\":" << audit.uncoveredOps.size() << "}\n";
+  return 0;
+}
+
+int
 main(int argc, char** argv)
 {
   try {
     if (argc < 3) {
       std::cerr << "usage: " << argv[0] << " --plan graph.onnx [minParts maxPartBytes] |"
-                << " --slice graph.onnx data.bin [degree]\n";
+                << " --slice graph.onnx data.bin [degree] | --coverage graph.onnx\n";
       return 2;
     }
     const std::string mode = argv[1];
+    if (mode == "--coverage") {
+      return coverage(argv[2]);
+    }
     if (mode == "--plan") {
       const auto minimumParts = argc > 3 ? std::stoull(argv[3]) : 6;
       const auto maxPartBytes = argc > 4 ? std::stoull(argv[4]) : (96ULL << 30);
