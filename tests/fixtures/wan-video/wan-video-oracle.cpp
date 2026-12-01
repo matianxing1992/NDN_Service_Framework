@@ -865,7 +865,8 @@ validateCheckpoint(const fs::path& operation, const fs::path& referenceFile,
   const auto shape = generation.at("latent_shape").get<std::array<std::int64_t, 4>>();
   const bool compactGeometry = shape[2] >= 2 && shape[2] <= 20 && shape[2] % 2 == 0 &&
                                shape[3] >= 2 && shape[3] <= 20 && shape[3] % 2 == 0;
-  const bool qualityGeometry = shape[1] == 7 && shape[2] == 44 && shape[3] == 80;
+  const bool qualityGeometry = shape[1] == 7 &&
+    ((shape[2] == 22 && shape[3] == 40) || (shape[2] == 44 && shape[3] == 80));
   require(shape[0] == 48 && shape[1] > 0 && shape[1] <= 91 &&
           (compactGeometry || qualityGeometry) &&
           generation.at("vae_spatial_stride") == 16 && generation.at("text_width") == 4096 &&

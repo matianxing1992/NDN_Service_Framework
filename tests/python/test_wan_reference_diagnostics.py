@@ -1,6 +1,7 @@
 """Host diagnostic guards only; fake modules do not qualify tensor arithmetic or CUDA."""
 
 import importlib.util
+from math import prod
 from pathlib import Path
 import sys
 import types
@@ -73,6 +74,36 @@ def test_valid_cli_modes_reach_device_setup_before_loading_files(
     monkeypatch.setattr(sys, 'argv', args)
     with pytest.raises(RuntimeError, match='fixture stops before device setup'):
         module.main()
+
+
+@pytest.mark.parametrize('height,width,accepted', [(22, 40, True), (24, 40, False)])
+def test_reference_workload_profile(diagnostics, monkeypatch, tmp_path, height, width, accepted):
+    module, torch = diagnostics
+    torch.device = str
+    module.np.prod = prod
+    workload = tmp_path / 'workload.json'
+    workload.touch()
+    tokens = 7 * (height // 2) * (width // 2)
+    generation = dict(latent_shape=[48, 7, height, width], steps=1, shift=5, guidance=5,
+                      vae_spatial_stride=16, text_width=4096, frames_per_second=24,
+                      tokenizer={'slots': 512}, seed=0, padded_video_tokens=(tokens + 127) // 128 * 128)
+
+    def read_input(path):
+        if path == workload:
+            return dict(schema='ndnsf-di-wan-checkpoint-workload-v1', generation=generation)
+        raise RuntimeError('fixture reached the initial latent receipt')
+
+    monkeypatch.setattr(module, 'read_json', read_input)
+    monkeypatch.setattr(sys, 'argv', [
+        'reference', '--asset-root', 'unused', '--workload', str(workload),
+        '--initial-latent', 'unused', '--initial-receipt', 'initial.json',
+        '--output', str(tmp_path / 'output')])
+    if accepted:
+        with pytest.raises(RuntimeError, match='fixture reached the initial latent receipt'):
+            module.main()
+    else:
+        with pytest.raises(ValueError, match='bounded Wan2.2 reference profile'):
+            module.main()
 
 
 def test_unfused_diagnostic_restores_linear_after_arithmetic_failure(diagnostics):

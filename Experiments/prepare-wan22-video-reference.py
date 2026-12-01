@@ -178,7 +178,7 @@ def main():
     if (not isinstance(shape, list) or len(shape) != 4 or
             any(type(value) is not int for value in shape) or shape[0] != 48 or
             not 1 <= shape[1] <= 91 or
-            (shape[1:] != [7, 44, 80] and
+            (shape[1:] not in ([7, 22, 40], [7, 44, 80]) and
              any(not 2 <= value <= 20 or value % 2 for value in shape[2:])) or
             type(generation['steps']) is not int or not 1 <= generation['steps'] <= 50 or
             generation['shift'] != 5 or generation['guidance'] != 5 or
