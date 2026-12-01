@@ -8,7 +8,7 @@
   `basis.conversation.focus` key. A missing key or a legacy `focused` key returns
   the explicit `本快照未包含输入统计` fallback, never
   `旧记录未保存输入统计`. `node --test test/snapshot.test.js` covers both the
-  normal and legacy shapes (5/5); `npm test` is 125/125; `test/audit-panel-conversation.test.js` covers the panel
+  normal and legacy shapes (5/5); `npm test` is 125/125; `test/audit-panel-conversation.test.js` renders the panel and covers all three focused branches.
 - `createSnapshot` always writes `basis.conversation.focus` and both `focus.txt`
   and the prompt use the same describer, so a correctly generated snapshot shows
   the focused event count, byte count, seq range and omission note; a non-omitted
@@ -16,13 +16,13 @@
   the panel's `conversationInput` string states it too; legacy records without a
   focus section show the explicit missing-statistics sentence, and the rendered
   panel test covers the non-omitted, omitted and legacy branches.
-- Live activation gap: the installed 0.2.21 package could not be activated in the
+- Live activation gap: the installed 0.2.24 package could not be activated in the
   running Host; `plugin_manager set_bundle` returned
   `HMR transactions cannot be nested`, so snapshots generated before a Host
   restart still came from 0.2.18 and still printed the legacy sentence. Source and
   package tests do not prove live activation. A DSH Web Host restart (or clearing
   the pending HMR transaction) is required; the live panel should then be checked
-  for `dsh-codex-audit 0.2.21` and a new snapshot's first focus line.
+  for `dsh-codex-audit 0.2.24` and a new snapshot's first focus line.
 
 ## 0.2.18 prompt-cache measurements and config source (2026-12-01)
 
