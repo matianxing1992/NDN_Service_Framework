@@ -1,5 +1,9 @@
 ## 0.2.21 focused provenance and live activation (2026-12-01)
 
+- 0.2.22/0.2.23 (commit cd27a098): the focused non-omission wording was unified
+  first in the snapshot describer and then in the panel's `conversationInput`;
+  the panel branch has a rendered test, not only a source assertion.
+
 - `describeConversationInput` maps section `focused` to the stored
   `basis.conversation.focus` key. A missing key or a legacy `focused` key returns
   the explicit `本快照未包含输入统计` fallback, never
