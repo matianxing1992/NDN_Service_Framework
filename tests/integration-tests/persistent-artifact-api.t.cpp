@@ -6868,6 +6868,79 @@ BOOST_AUTO_TEST_CASE(OrdinaryPublicationPreparesAndSignsTheProducerPayload)
            "publishData payload size does not match its declaration";
   });
   BOOST_CHECK_EQUAL(node->core().list().size(), objectsBefore);
+
+  // A grant for a different root cannot authorize this payload: the client signs the
+  // manifest its payload produces, and the Repo rejects a binding that names another.
+  const auto otherRoot = ndn::Name(producerIdentity).append("ordinary").append("other")
+    .append("MANIFEST").toUri(ndn::name::UriFormat::ALTERNATE);
+  const repo::RepoUserStorageGrantRequest otherGrant{1, "ordinary-other-grant",
+    producerIdentity.toUri(ndn::name::UriFormat::ALTERNATE), otherRoot, statusNow + 120000};
+  const auto otherGrantResponse = ownerCall([&](auto timeout, auto complete) {
+    return repo::RepoClientCompat::requestUserStorageGrant(environment.user(), target,
+      otherGrant, 60000, std::move(timeout), std::move(complete));
+  });
+  BOOST_REQUIRE_MESSAGE(otherGrantResponse.getStatus(), otherGrantResponse.getErrorInfo());
+  const auto otherGrantPayload = otherGrantResponse.getPayload();
+  const auto otherGranted = repo::RepoUserStorageGrantReply::fromJson(
+    std::string(otherGrantPayload.begin(), otherGrantPayload.end()));
+  std::size_t thirdDrained = 0;
+  repo::RepoDataPublication mismatched = publication;
+  thirdDrained = 0;
+  mismatched.object->nextPayload = [&](std::vector<uint8_t>& chunk) {
+    if (thirdDrained == chunks.size())
+      return false;
+    chunk = chunks[thirdDrained++];
+    return true;
+  };
+  mismatched.grantId = otherGranted.grant.grantId;
+  mismatched.ownerEpoch = otherGranted.grant.ownerEpoch;
+  mismatched.ownerIdentity = otherGranted.grant.ownerIdentity;
+  const auto objectsBeforeMismatch = node->core().list().size();
+  BOOST_CHECK_THROW(runWithFacePump(environment, [&] {
+    return writer.publishData(mismatched, options);
+  }), std::runtime_error);
+  BOOST_CHECK_EQUAL(node->core().list().size(), objectsBeforeMismatch);
+
+  // Declaring a digest the payload does not have is refused before signing.
+  std::size_t fourthDrained = 0;
+  repo::RepoDataPublication wrongDigest = publication;
+  wrongDigest.object->payloadDigest = "sha256:" + std::string(64, 'a');
+  wrongDigest.object->nextPayload = [&](std::vector<uint8_t>& chunk) {
+    if (fourthDrained == chunks.size())
+      return false;
+    chunk = chunks[fourthDrained++];
+    return true;
+  };
+  BOOST_CHECK_EXCEPTION(runWithFacePump(environment, [&] {
+    return writer.publishData(wrongDigest, options);
+  }), std::invalid_argument, [](const auto& error) {
+    return std::string_view(error.what()) ==
+           "publishData payload does not match its declared digest";
+  });
+  BOOST_CHECK_EQUAL(node->core().list().size(), objectsBeforeMismatch);
+
+  // An object prefix at or above the Producer identity is refused: a Producer signs
+  // its own namespace and cannot claim a broader one.
+  std::size_t fifthDrained = 0;
+  repo::RepoDataPublication tooWide = publication;
+  tooWide.object->prefix = producerIdentity.toUri(ndn::name::UriFormat::ALTERNATE);
+  tooWide.object->nextPayload = [&](std::vector<uint8_t>& chunk) {
+    if (fifthDrained == chunks.size())
+      return false;
+    chunk = chunks[fifthDrained++];
+    return true;
+  };
+  BOOST_CHECK_EXCEPTION(runWithFacePump(environment, [&] {
+    return writer.publishData(tooWide, options);
+  }), std::invalid_argument, [](const auto& error) {
+    return std::string_view(error.what()) ==
+           "publishData producer does not own the object prefix";
+  });
+
+  // The committed object survives the negative cases and still reads back.
+  const auto reread = node->core().getManifest(expectedRoot);
+  BOOST_CHECK_EQUAL(reread.lifecycleState, "COMMITTED");
+  BOOST_CHECK_EQUAL(reread.sha256, stored.sha256);
 }
 
 BOOST_AUTO_TEST_CASE(CloseWhileAnOperationWaitsReportsTheTruth)
