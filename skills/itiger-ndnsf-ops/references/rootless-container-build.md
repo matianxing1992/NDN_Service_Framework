@@ -43,13 +43,16 @@ verified toolchain contract.
   transfer. A 4.33 GB case hit 2 GiB twice and succeeded at 6 GiB with a
   streaming SSH copy, full length and SHA256 verification. Size the cgroup
   from observed behavior on the actual filesystem.
-- An allocation's `sbcast` failed in the 4.33 GB case with a header-length
-  error, and a multi-node `srun` stdin retry OOMed. Stop a failed transfer
-  through its own job/step and verify terminal state before cleaning partials.
-  Prefer the authenticated SSH/rsync path already exercised for sealed
-  delivery or the recovered shared source. Keep the maintained stage lock,
-  exact hash check and native launch path. Use a cache location override
-  only when the invoked launcher explicitly supports it.
+- If a shared quota delays delivery, stage the sealed image in private `/tmp`
+  directories within the same allocation as the consumers. A single 4.33 GB
+  `sbcast` hit a header-length error. Splitting it into 256 MiB files and using
+  `sbcast --size=1048576` for each file succeeded on two Tiger nodes. Assemble
+  the files in order and verify the sealed byte count and SHA-256 on every
+  node before launching. Clean the owned temporary files and write the compact
+  evidence to verified shared storage before allocation exit. An authenticated
+  SSH/rsync transfer to verified shared storage also works for sealed delivery.
+  Keep the maintained stage lock and native launch path. Use a cache location
+  override only when the launcher supports it.
 - For a corrected mount, host reference or supported model/layout config,
   reuse the exact candidate when its native bits have not changed. A
   code/runtime change requires a new sealed application and requalification
