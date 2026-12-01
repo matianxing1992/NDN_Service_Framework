@@ -479,8 +479,16 @@ export default class CodexAudit extends TypertRemoteService {
       } finally { cut[Symbol.dispose](); }
     }
     const settings = this.manager.publicSettings(sessionId);
+    const agent = this.ctx.agents.get(sessionId);
+    const scheduler = { enabled: settings.enabled,
+      nextDue: settings.nextDue ?? null,
+      eligible: this.auditEligible(sessionId),
+      running: this.manager.running.has(sessionId),
+      sessionStatus: agent?.status ?? 'unloaded',
+      warning: settings.warning ?? null };
     return { settings, models: this.manager.models, engines: this.catalog?.agy ?? null,
       efforts: this.manager.models.find(model => model.id === settings.model)?.efforts ?? [],
+      scheduler,
       guard: await this.guard.view(sessionId),
       records, total: all.length, offset,
       running: this.manager.running.has(sessionId), error: this.lastError ?? null };
@@ -526,16 +534,10 @@ export default class CodexAudit extends TypertRemoteService {
       }
       if (patch.codexPath !== undefined && typeof patch.codexPath !== 'string') throw new Error('Invalid Codex path');
       if (patch.agyPath !== undefined && typeof patch.agyPath !== 'string') throw new Error('Invalid Antigravity path');
-      if (patch.enabled) {
-        const settings = this.manager.settings(sessionId);
-        const engine = engineOf(this.manager.models, patch.model ?? settings.model);
-        if (engine === 'dsh') {
-          const option = this.manager.models.find(model => model.id === (patch.model ?? settings.model));
-          await prepareDshAudit(this.ctx.get('llm'), option,
-            patch.effort ?? (patch.model ? option?.defaultEffort : settings.effort));
-        } else if (engine === 'agy') await checkAgy(patch.agyPath ?? settings.agyPath, { models: false });
-        else await checkCodex(patch.codexPath ?? settings.codexPath);
-      }
+      // Enabling is a scheduling decision, not a model-call acceptance test.
+      // A later audit reports provider/auth failures as a normal audit record;
+      // blocking the switch here made an idle machine look like the switch did
+      // nothing at all. "检查本机条件" remains the explicit preflight.
       await this.manager.configure(sessionId, patch);
       this.lastError = null;
     } else if (action === 'check') {

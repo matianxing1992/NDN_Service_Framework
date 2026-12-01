@@ -86,7 +86,13 @@ export function describeBasis(basis) {
     `，字节上限省略 ${selection.omittedBySize} 个）；未纳入的文件在本轮只能标为未验证。` : '';
   return `审计依据：${new Date(basis.capturedAt).toISOString()} 的最新工作区快照；` +
     `HEAD=${basis.head} 仅为基线，另含 ${basis.workingTreeChanges.length} 项暂存、未暂存或未跟踪路径变化。` +
-    '审计以快照文件实际内容为准，包含删除；不是仅审计该 commit。' + limits;
+    '审计以快照文件实际内容为准，包含删除；不是仅审计该 commit。' +
+    (basis.capture && (basis.capture.changedCount > 0 || basis.capture.statusChanged ||
+      basis.capture.headChanged || basis.capture.admissionChanged > 0) ?
+      `快照捕获期间工作区仍在变化（${basis.capture.changedCount} 个文件正文变化` +
+      `${basis.capture.statusChanged ? '、改动清单变化' : ''}${basis.capture.headChanged ? '、HEAD 变化' : ''}` +
+      `${basis.capture.admissionChanged > 0 ? `、复核时 ${basis.capture.admissionChanged} 处差异` : ''}）；` +
+      '报告只对快照内容有效，不得据此声称当前工作区未变化。' : '') + limits;
 }
 
 export async function checkSnapshotCurrent(snapshot) {
@@ -246,18 +252,20 @@ export async function createSnapshot({ cwd, conversation = '', seq, prompt, sign
         await writeFile(join(path, name), content, { mode: 0o600 });
       }
     }
+    // A read-only audit snapshot remains valid for the bytes it captured even if
+    // the workspace keeps moving. Record the race instead of failing the audit:
+    // automatic audits run precisely while DSH may still be editing files.
+    const capturedChanged = [];
     for (const [name, hash] of Object.entries(hashes)) {
-      if (digest(await readFile(join(cwd, name))) !== hash) throw new AuditError('SNAPSHOT_CHANGED',
-        '复制期间源码发生变化，本轮未使用不一致快照。', '在下一个稳定步骤重新审计。', true);
+      if (digest(await readFile(join(cwd, name))) !== hash) capturedChanged.push(name);
     }
-    if ((await git(['rev-parse', 'HEAD'])).trim() !== head) throw new Error('HEAD changed during snapshot');
-    if (JSON.stringify(await workingTreeStatus()) !== JSON.stringify(workingTreeChanges)) {
-      throw new AuditError('SNAPSHOT_CHANGED', '复制期间工作区改动清单发生变化。',
-        '在下一个稳定步骤重新审计。', true);
-    }
+    const headChanged = (await git(['rev-parse', 'HEAD'])).trim() !== head;
+    const statusChanged = JSON.stringify(await workingTreeStatus()) !== JSON.stringify(workingTreeChanges);
     const basis = { cwd, head, seq, feature, sourceMode: 'working-tree',
       capturedAt: Date.now(), workingTreeChanges, files: Object.keys(hashes).length,
       bytes, manifestHash: digest(JSON.stringify(hashes)),
+      capture: { headChanged, statusChanged, changedPaths: capturedChanged.slice(0, 100),
+        changedCount: capturedChanged.length },
       selection: { candidateFiles: candidates.length, includedFiles: Object.keys(hashes).length,
         cappedFiles: Math.max(0, candidates.length - selected.length),
         skippedLargeFiles: skippedLargeFiles.slice(0, 100),
@@ -266,10 +274,10 @@ export async function createSnapshot({ cwd, conversation = '', seq, prompt, sign
       crossSessions: crossSession?.included ?? [],
       crossSessionBytes: crossSession ? Buffer.byteLength(crossSession.text) : 0 };
     const admission = await checkSnapshotCurrent({ originalCwd: cwd, hashes, basis });
-    if (admission.stale) throw new AuditError('SNAPSHOT_CHANGED',
-      '复制期间源码或文件清单发生变化。', '在下一个稳定步骤重新审计。', true);
+    basis.capture.admissionChanged = admission.changedCount;
+    basis.capture.admissionChangedPaths = admission.changedFiles.slice(0, 100);
     if (baselineOnly) return { basis: { cwd, head, seq, capturedAt: basis.capturedAt,
-      manifestHash: basis.manifestHash, workingTreeChanges }, hashes };
+      manifestHash: basis.manifestHash, workingTreeChanges, capture: basis.capture }, hashes };
     const events = conversation.split('\n').filter(Boolean).flatMap(line => {
       try { return [JSON.parse(line)]; } catch { return []; }
     });

@@ -335,6 +335,15 @@ window.__ModuleLoader__.load({ id: 'dsh-codex-audit', factory: require => {
           onClick: () => setOpen(false) }, '×')),
       h('div', { className: 'ca-body' },
       problem && h('div', { role: 'alert', className: 'ca-alert' }, problem),
+      data?.scheduler?.warning && h('div', { role: 'alert', className: 'ca-alert' },
+        `自动审计已开启，但基线捕获失败：${data.scheduler.warning.code}: ${data.scheduler.warning.message}。` +
+        '下一次审计会重新尝试并在审计记录中报告结果。'),
+      settings?.enabled && data?.scheduler && !data.scheduler.eligible &&
+        h('div', { role: 'status', className: 'ca-muted' },
+          '自动审计已开启，但当前会话尚未加载或不可审计；打开会话后会在下一个维护周期启动。'),
+      settings?.enabled && data?.scheduler?.eligible && !data.scheduler.running &&
+        h('div', { role: 'status', className: 'ca-muted' },
+          `自动审计已开启，下一次到期时间：${date(data.scheduler.nextDue)}。`),
       settings && h(React.Fragment, null, h('div', { className: 'ca-card' },
         h('div', { className: 'ca-row ca-between' },
           h('h3', { className: 'ca-section-title' }, '自动审计'),

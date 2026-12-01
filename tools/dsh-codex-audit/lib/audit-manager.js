@@ -126,7 +126,16 @@ export class AuditManager {
     this.configurationRequests.set(sessionId, token);
     const selectionOnly = selectionChanged && Object.keys(patch).every(key => key === 'model' || key === 'effort');
     if (!selectionOnly && value.enabled && (!previous.enabled || !previous.auditPeriod)) {
-      value.auditPeriod = await this.newPeriod(sessionId);
+      try {
+        value.auditPeriod = await this.newPeriod(sessionId);
+        delete value.warning;
+      } catch (error) {
+        // Keep the schedule enabled; the first run will report the workspace or
+        // baseline failure as an audit error instead of rejecting the switch.
+        value.auditPeriod = null;
+        value.warning = { code: error.code ?? 'BASELINE_UNAVAILABLE',
+          message: error.message ?? String(error) };
+      }
     }
     if (this.disposed) throw new Error('Audit manager disposed');
     if (this.configurationRequests.get(sessionId) !== token) throw new AuditError(
