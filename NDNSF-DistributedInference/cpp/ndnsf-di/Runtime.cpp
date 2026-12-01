@@ -1457,6 +1457,7 @@ std::shared_ptr<NativeInferenceClient> makeRuntimeClient(
     if (multipart && storedModel->bundleReceipts.empty())
       throw DiError("STORED_MODEL_PREPARATION_INVALID", "local", "request",
                     "multipart model has no authenticated bundle receipts");
+    runtime.requiresStoredModelParts = multipart;
     modelObjectKeyIndex = nativeBuildStoredModelObjectKeyIndex(
       storedModel->objects.publication(), storedModel->objects, *package->preparedPublication,
       multipart);

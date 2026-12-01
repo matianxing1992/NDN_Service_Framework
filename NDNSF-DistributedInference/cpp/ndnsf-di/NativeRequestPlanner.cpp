@@ -1584,7 +1584,13 @@ NativePlannedRequest planNativeRequestImpl(
     if (!ack.ack.getStatus() ||
         (encoded.recovery && ack.providerName.toUri() == encoded.recovery->failedProvider))
       continue;
-    offers.push_back(admission.verify(ack, context, epochMs()));
+    auto admitted = admission.verify(ack, context, epochMs());
+    const auto& capabilities = admitted.observation().capabilities;
+    if (runtime.requiresStoredModelParts &&
+        std::find(capabilities.begin(), capabilities.end(),
+                  NATIVE_STORED_MODEL_PARTS_CAPABILITY) == capabilities.end())
+      continue;
+    offers.push_back(std::move(admitted));
     // Stateless requests have no decode history. The admitted ACK also authenticates
     // the transport capability used to size speculative exact reads for fixed source ports.
     if ((reusePinnedConversationPlacement || stateless) && ack.ack.hasProviderCapabilityOffer()) {
@@ -1605,6 +1611,8 @@ NativePlannedRequest planNativeRequestImpl(
       }
     }
   }
+  if (runtime.requiresStoredModelParts && offers.empty())
+    throw std::runtime_error("DI_STORED_MODEL_PROVIDER_CAPABILITY_MISSING");
   // V4 is a whole-request profile. A missing, duplicate, stale, or invalid
   // Provider offer drops the complete observation set and leaves the request
   // on its existing V3 admission path.

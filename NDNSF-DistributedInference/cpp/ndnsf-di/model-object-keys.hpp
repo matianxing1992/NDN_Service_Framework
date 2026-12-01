@@ -14,6 +14,8 @@ namespace ndn_service_framework { class ServiceUser; }
 
 namespace ndnsf::di {
 
+inline constexpr char NATIVE_STORED_MODEL_PARTS_CAPABILITY[] = "stored-model-publication-parts-v1";
+
 struct NativePreparedCanonicalPublication;
 struct NativeModelObjectKeyIndexV2;
 

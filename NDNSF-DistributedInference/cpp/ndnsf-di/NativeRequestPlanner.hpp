@@ -70,6 +70,7 @@ struct NativeRequestRuntime
     const NativeArtifactBinding&, const NativeSelectionProjectionV3&,
     const NativeFixedRoleAssignmentV1&, const NativeRecipientKeyMaterialV1&,
     const std::string&, std::uint64_t, const NativeRequestControl&)> modelObjectKeyPublisher;
+  bool requiresStoredModelParts = false;
   // Adapter-owned synchronous binding; captures only immutable source facts.
   // The borrowed control and prepared payload must not escape the call.
   std::function<NativeAutomaticShapeSeed(

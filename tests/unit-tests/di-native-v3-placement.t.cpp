@@ -3134,6 +3134,34 @@ BOOST_AUTO_TEST_CASE(RequestPlannerComposesAuthenticatedGrantsAndCoreAssignments
     NativePreSplitFirstPlacement(), preparation, admission, closure, control, input.context.deadlineMs, cancelled), std::runtime_error);
   BOOST_CHECK_EQUAL(publications, successfulPublications);
   BOOST_CHECK_EQUAL(grantPublications, successfulGrantPublications);
+
+  cancelled->store(false);
+  auto multipartRuntime = runtime;
+  multipartRuntime.requiresStoredModelParts = true;
+  multipartRuntime.fixedRoleAssignments = std::make_shared<NativeFixedRoleAssignmentCache>();
+  BOOST_CHECK_EXCEPTION(planNativeRequest(multipartRuntime, {}, input.inspected, encoded,
+    splitter, NativePreSplitFirstPlacement(), preparation, admission, closure, control,
+    input.context.deadlineMs, cancelled), std::runtime_error, [](const auto& error) {
+      return std::string(error.what()) == "DI_STORED_MODEL_PROVIDER_CAPABILITY_MISSING";
+    });
+  BOOST_CHECK_EQUAL(publications, successfulPublications);
+  BOOST_CHECK_EQUAL(grantPublications, successfulGrantPublications);
+
+  auto qualified = closure;
+  const auto next = std::find_if(qualified.candidates.begin(), qualified.candidates.end(),
+    [&](const auto& candidate) { return candidate.providerName == selected.front().provider; });
+  BOOST_REQUIRE(next != qualified.candidates.end());
+  const auto payload = next->ack.getPayload();
+  auto offer = nativeParseJson(std::string(payload.begin(), payload.end()));
+  if (!offer.contains("capabilities")) offer["capabilities"] = NativeJson::array();
+  offer["capabilities"].push_back(NATIVE_STORED_MODEL_PARTS_CAPABILITY);
+  const auto wire = resignOfferAcceptingRole(nativeCanonicalJson(offer), input.roles.front().role);
+  ndn::Buffer signedPayload(wire.begin(), wire.end());
+  next->ack.setPayload(signedPayload, signedPayload.size());
+  const auto multipart = planNativeRequest(multipartRuntime, {}, input.inspected, encoded,
+    splitter, NativePreSplitFirstPlacement(), preparation, admission, qualified, control,
+    input.context.deadlineMs, cancelled);
+  BOOST_CHECK_EQUAL(multipart.terminalProvider, next->providerName.toUri());
 }
 
 BOOST_AUTO_TEST_CASE(SharedTpPlanningUsesSignedAckAndReopensFixedSelections)

@@ -18,6 +18,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeOfferAdmission.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV3.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV4.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeStandaloneTokenizer.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeYoloMergeRunner.hpp"
@@ -1424,6 +1425,7 @@ main(int argc, char** argv)
       // a Provider that says so; an empty list refused every step plan at screening.
       config.capabilities = {NATIVE_STEP_PLAN_CAPABILITY_V1, NATIVE_STEP_PLAN_CAPABILITY_V2,
                              NATIVE_SUM_CAPABILITY_V1, NATIVE_TENSOR_SHARD_CAPABILITY_V1,
+                             NATIVE_STORED_MODEL_PARTS_CAPABILITY,
                              NATIVE_SHARED_TP_PARTIAL_CAPABILITY_V1,
                              NATIVE_RECEIVING_STAGE_SUM_CAPABILITY_V1,
                              // The worker lowers an admitted ONNX source transform
