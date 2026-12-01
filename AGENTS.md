@@ -687,6 +687,13 @@ approval again or hide an exception in a special-case branch.
   disk-backed and has enough capacity; `/tmp` can be RAM-backed on other hosts
   or inside containers. Set `TMPDIR` and explicit build/staging paths accordingly;
   do not assume that `TMPDIR` overrides a tool's configured output directory.
+  On TigerCluster, use the allocated job's `/tmp` backed by
+  `/scratch/$SLURM_JOB_ID` for disposable storage. Pin `TMPDIR`,
+  `APPTAINER_TMPDIR`, `APPTAINER_CACHEDIR` and contained temporary mounts to
+  private paths there before pull, build or exec. Probe each participating
+  node from inside the allocation. Keep cross-job inputs and retained results
+  in the owned project directory. Treat Tiger `/var/tmp` as read-only for
+  diagnosis and leave any remediation of pre-existing data to a separate task.
   Keep model caches, original Repo Data, retained experiment workspaces,
   credentials and durable evidence outside automatically cleaned scratch.
   For routine local model work, retain one verified reusable prepared cache

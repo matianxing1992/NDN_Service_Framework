@@ -74,7 +74,9 @@ def inspect_resources(command, schema, env, timeout):
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     started = time.monotonic()
     failure = None
-    with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as diagnostic:
+    temporary = env.get('TMPDIR')
+    with tempfile.TemporaryFile(dir=temporary) as output, \
+            tempfile.TemporaryFile(dir=temporary) as diagnostic:
         try:
             run_finite_application('trust-resource-inspection', command, diagnostic, cleanup,
                                    seconds=min(15, timeout), env=env, stdout=output)

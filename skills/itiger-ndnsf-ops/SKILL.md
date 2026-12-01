@@ -25,22 +25,25 @@ Keep credentials out of this skill and evidence.
 
 ## Workspace and scratch directories on Tiger
 
-Never use `/var/tmp` on TigerCluster. It is a login/compute-shared system
-temporary directory whose cross-job retention and cleanup are outside this
-repository's control, so writing there is visible to other nodes and jobs and
-can be swept or collide with someone else's data.
+Tiger administrators confirmed that `/tmp` inside a compute allocation is
+bound to `/scratch/$SLURM_JOB_ID` on the node's NVMe disk (roughly 15 TB).
+`/var/tmp` uses node system storage and is available for read-only diagnosis.
 
-- Use `/tmp` for node-local, disposable build scratch, transfer intermediates
-  and container temp; treat it as lost when the job ends.
-- Use an owned directory under `/home` or `/project` for anything that must
-  survive the allocation: `$HOME/ndnsf-di/...`, `/project/$USER/ndnsf-di/...`.
-- `/var/tmp` is a read-only diagnostic target only (inspect and record, never
-  build, cache, transfer or host a workspace there). Do not blanket-delete,
-  migrate or re-permission it either.
-- If a container or tool defaults to `/var/tmp`, redirect it with `TMPDIR` or an
-  explicit job-local bind-mounted path before running it.
-- Record the actual directory and filesystem (`findmnt -T`, `df -B1`) in the
-  run receipt rather than inferring sharing or capacity from a directory name.
+- Create private directories within the executing job's `/tmp` on every
+  participating node. Put Apptainer pull/build intermediates, SIF staging,
+  large temporary files, per-node spool and sockets there.
+- Before pull, build or exec, set `APPTAINER_CACHEDIR` and `APPTAINER_TMPDIR`
+  to private subdirectories and set host `TMPDIR` to the same temporary root.
+  Set Apptainer `--workdir` for contained execution so container `/tmp` and
+  `/var/tmp` resolve to the job-owned backing store. Treat inherited temporary
+  settings from login or owner jobs as untrusted on the compute node.
+- Verify `findmnt -T`, `df -B1` and a bounded write from the actual allocation
+  and keep the mount and capacity evidence with the existing run receipt.
+- Keep sealed images, inputs, credentials, reusable caches and cross-job
+  control/evidence in the owned `/project/$USER/ndnsf-di/` directory. Export
+  required job-local results inside the child allocation before it exits.
+- Use the project deployment guide for the archive path and NFS checks. Audit
+  prior `/var/tmp` usage separately and preserve active jobs and their data.
 
 ## Locate the task and its owner
 
@@ -90,31 +93,8 @@ The support scripts in this package provide bounded discovery and artifact check
 - Archive bounded reports/statistics and the required audit data. Reclaim only
   explicit idle paths after checking active jobs, mounts and references; preserve
   models, original Repo Data and private state needed for reuse or recovery.
-- Probe node-local storage per node before writing: `findmnt -T /tmp` and
-  `findmnt -T /var/tmp` plus `df`. The same directory name is a different medium
-  on different nodes. Run outputs, traces, logs and clips go to the job-private
-  `/tmp` (NVMe bind, deleted with the job); copy the evidence to `/project`
-  before the owner exits. Keep `/var/tmp` for small cross-job staged artifacts
-  only. On itiger01 `/var/tmp` is a ~28-32 GB tmpfs that also holds
-  `SlurmdSpoolDir`; on itiger11 it is the 250 GB node rootfs. Multi-GB outputs
-  there can drain the node (`SlurmdSpoolDir is full`), and a drained node blocks
-  ssh (`pam_slurm_adopt`) and new jobs, so recovery needs the admins
-  (`hpc-admins@memphis.edu` or <https://umhelpdesk.memphis.edu>). Disable
-  `--capture-fixture-trace` in diagnostics unless the trace is the measurement.
-  The runtime container itself binds the release/model/artifact/identity/
-  evidence mounts, the `output_directory` parent and `storage.actor_log_root`
-  into the container. The real constraint is that Tiger's `/tmp` is isolated per
-  Slurm job: `cluster up` runs as the owner job while its allocation is a separate
-  child job, so anything the child writes into its own `/tmp` disappears with it
-  and the owner sees an empty `/tmp`. Put small cross-job or cross-node products
-  (`output_directory`, `actor_log_root`, and the multi-node `--control-python`
-  venv) under disjoint `/project` directories; keep multi-GB scratch buffers and
-  per-node Unix sockets in the job-private `/tmp` for a single node, or in a
-  pre-created same-named `/var/tmp` directory on every node for a multi-node job.
-  Do not copy run outputs into `/var/tmp` just because one earlier run worked
-  there, and never clean `/var/tmp`/`/tmp` without first excluding the paths of
-  active jobs from `squeue -u $USER`.
-  Measure role budgets instead of trusting whole-component sizes: 320p PP one
+- Keep `--capture-fixture-trace` off in diagnostics unless the trace is the
+  measurement. Measure role budgets from actual execution. A 320p PP one-step
   step peaked at 12.7-15.8 GiB per RTX 5000 Ada card, and rebinding the hybrid
   DiT roles to 10 GiB of weights (22 GiB per role, above the measured peak with
   margin) let three 32 GiB cards complete both hybrid directions in one step and

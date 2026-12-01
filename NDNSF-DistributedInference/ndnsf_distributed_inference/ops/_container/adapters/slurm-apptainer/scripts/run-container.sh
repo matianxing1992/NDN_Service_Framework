@@ -127,16 +127,22 @@ if [ "$gpu_count" -gt 0 ]; then
   gpu_args='--nv'
 fi
 mkdir -p "$scratch/home"
+apptainer_work=$(mktemp -d "$scratch/apptainer.XXXXXXXX")
+(umask 077; mkdir "$apptainer_work/tmp" "$apptainer_work/cache" "$apptainer_work/session")
+export TMPDIR="$apptainer_work/tmp" APPTAINER_TMPDIR="$apptainer_work/tmp"
+export APPTAINER_CACHEDIR="$apptainer_work/cache"
 home_target="/home/$(id -un)"
 
 # shellcheck disable=SC2086
 # Do not let host APPTAINERENV_* variables override the isolated HOME/PWD
 # contract.  Slurm/login environments may export APPTAINERENV_HOME pointing at
 # a host directory that is not writable or not mounted in the SIF.
-exec env -u APPTAINERENV_HOME -u APPTAINERENV_PWD -u SINGULARITYENV_HOME \
-  -u SINGULARITYENV_PWD apptainer exec --cleanenv --containall --pwd /scratch \
-  --home "$scratch/home:$home_target" $gpu_args \
-  --env SLURM_JOB_ID="$SLURM_JOB_ID",PYTHONNOUSERSITE=1,PYTHONDONTWRITEBYTECODE=1,NDNSF_MODEL_ROOT=/models,NDNSF_ARTIFACT_ROOT=/artifacts \
+exec env -u APPTAINERENV_HOME -u APPTAINERENV_PWD -u APPTAINERENV_TMPDIR \
+  -u SINGULARITYENV_HOME -u SINGULARITYENV_PWD -u SINGULARITYENV_TMPDIR \
+  -u SINGULARITY_CACHEDIR -u SINGULARITY_TMPDIR -u SINGULARITY_WORKDIR \
+  apptainer exec --cleanenv --containall --pwd /scratch \
+  --home "$scratch/home:$home_target" --workdir "$apptainer_work/session" $gpu_args \
+  --env SLURM_JOB_ID="$SLURM_JOB_ID",TMPDIR=/tmp,PYTHONNOUSERSITE=1,PYTHONDONTWRITEBYTECODE=1,NDNSF_MODEL_ROOT=/models,NDNSF_ARTIFACT_ROOT=/artifacts \
   --bind "$release:/release:ro" \
   --bind "$models:/models:ro" \
   --bind "$artifacts:/artifacts:ro" \

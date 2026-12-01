@@ -6,13 +6,14 @@
 #SBATCH --ntasks=1
 
 set -euo pipefail
+umask 077
 
 : "${PROBE_DIR:?PROBE_DIR must be exported by the submitter}"
 : "${CUDA_IMAGE:?CUDA_IMAGE must be exported by the submitter}"
 mkdir -p "${PROBE_DIR}"
 exec > >(tee "${PROBE_DIR}/probe.log") 2>&1
 
-scratch="/tmp/${USER}/ndnsf-gpu-probe-${SLURM_JOB_ID}"
+scratch=$(mktemp -d "/tmp/ndnsf-di-${SLURM_JOB_ID}-gpu-probe.XXXXXXXX")
 result_file="${PROBE_DIR}/result.txt"
 
 finish()
@@ -27,9 +28,11 @@ finish()
 }
 trap finish EXIT
 
-mkdir -p "${scratch}/cache" "${scratch}/tmp"
+mkdir -p "${scratch}/cache" "${scratch}/tmp" "${scratch}/work"
 export APPTAINER_CACHEDIR="${scratch}/cache"
 export APPTAINER_TMPDIR="${scratch}/tmp"
+export APPTAINER_WORKDIR="${scratch}/work"
+export TMPDIR="$APPTAINER_TMPDIR"
 image="${scratch}/gpu-probe.sif"
 
 scontrol show job "${SLURM_JOB_ID}" -dd > "${PROBE_DIR}/slurm-job.txt"
@@ -68,7 +71,7 @@ printf '%s\n' '=== OCI TO SIF AND NVIDIA PASSTHROUGH ==='
 apptainer pull "${image}" "${CUDA_IMAGE}"
 sif_sha256="$(sha256sum "${image}" | awk '{print $1}')"
 printf 'OCI_SOURCE=%s\nSIF_SHA256=%s\n' "${CUDA_IMAGE}" "${sif_sha256}" | tee "${PROBE_DIR}/container.sha256"
-apptainer exec --nv "${image}" bash -lc '
+apptainer exec --nv --containall --env TMPDIR=/tmp "${image}" bash -lc '
   set -e
   printf "CONTAINER_HOSTNAME=%s\n" "$(hostname)"
   test -e /dev/nvidiactl

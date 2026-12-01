@@ -84,6 +84,14 @@ fi
 [ ! -e "$record" ] || { echo LOCAL_SIF_RECORD_EXISTS >&2; exit 4; }
 [ -x "$apptainer_bin" ] || { echo LOCAL_SIF_APPTAINER_NOT_EXECUTABLE >&2; exit 4; }
 apptainer_bin=$(readlink -f "$apptainer_bin")
+if [ -n "${SLURM_JOB_ID:-}" ]; then
+  [[ "$SLURM_JOB_ID" =~ ^[0-9]+$ ]] || { echo LOCAL_SIF_SLURM_JOB_ID_INVALID >&2; exit 4; }
+  for output in "$sif" "$record"; do
+    case "$(realpath -m -- "$output")" in
+      /var/tmp|/var/tmp/*) echo LOCAL_SIF_SYSTEM_TMP_FORBIDDEN >&2; exit 4 ;;
+    esac
+  done
+fi
 
 normalize_version() {
   printf '%s\n' "$1" | sed -E 's/[^0-9]*([0-9]+\.[0-9]+\.[0-9]+).*/\1/'
@@ -370,6 +378,18 @@ fi
 
 # A pathname and available bytes do not establish disk-backed build storage.
 build_tmp=${APPTAINER_TMPDIR:-${TMPDIR:-/tmp}}
+if [ -n "${SLURM_JOB_ID:-}" ]; then
+  job_scratch=$(mktemp -d "/tmp/ndnsf-di-${SLURM_JOB_ID}-apptainer.XXXXXXXX")
+  (umask 077; mkdir "$job_scratch"/{tmp,cache,work})
+  build_tmp="$job_scratch/tmp"
+  export APPTAINER_CACHEDIR="$job_scratch/cache" APPTAINER_WORKDIR="$job_scratch/work"
+  export TMPDIR="$build_tmp"
+  unset SINGULARITY_CACHEDIR SINGULARITY_TMPDIR SINGULARITY_WORKDIR
+  unset APPTAINERENV_TMPDIR SINGULARITYENV_TMPDIR
+  findmnt -n -o TARGET,SOURCE,FSTYPE -T "$job_scratch"
+  df -B1 --output=size,avail,target "$job_scratch"
+fi
+export APPTAINER_TMPDIR="$build_tmp"
 mkdir -p "$build_tmp"
 build_tmp_filesystem=$(findmnt -n -o FSTYPE -T "$build_tmp")
 case "$build_tmp_filesystem" in
@@ -652,6 +672,9 @@ PY
 mv "$record_partial" "$record"
 
 trap - EXIT INT TERM
+if [ -n "${job_scratch:-}" ]; then
+  rm -rf -- "$job_scratch"
+fi
 if [ "$build_only" = 1 ]; then
   printf 'LOCAL_SIF_BUILT_UNQUALIFIED sif=%s sha256:%s apptainer=%s\n' "$sif" "$sif_sha256" "$local_version"
 else

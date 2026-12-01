@@ -476,6 +476,8 @@ def load_deployment(path, *, prepare_only=False):
     for key in storage.keys() - {"max_bytes"}:
         storage[key] = resolve(storage[key], "storage." + key)
         candidate = Path(storage[key])
+        if not local and (candidate == Path('/var/tmp') or Path('/var/tmp') in candidate.parents):
+            _fail('storage.' + key, 'Slurm storage must not use /var/tmp')
         if candidate == Path("/") or any(
                 candidate == other or candidate in other.parents or other in candidate.parents
                 for other in roots):
@@ -514,6 +516,8 @@ def load_deployment(path, *, prepare_only=False):
         if not isinstance(nfd["mode"], str) or nfd["mode"] not in {"managed", "external"}:
             _fail("node.nfd.mode", "expected managed or external")
         nfd["socket"] = resolve(nfd["socket"], "node.nfd.socket")
+        if not local and Path('/var/tmp') in (Path(nfd['socket']), *Path(nfd['socket']).parents):
+            _fail('node.nfd.socket', 'Slurm endpoints must not use /var/tmp')
         if namespaced and (nfd['mode'] != 'managed' or any(
                 nfd['socket'] == previous['nfd']['socket'] for previous in nodes.values())):
             _fail('node.nfd', 'MiniNDN requires managed NFDs with distinct local sockets')

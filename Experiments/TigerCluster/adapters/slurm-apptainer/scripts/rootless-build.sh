@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 usage() {
   echo "usage: $0 --mode diagnostic|full --source-root PATH --project-root PATH --release-id ID --evidence-dir PATH --builder-mode auto|host|apptainer-sif --builder-oci REF@sha256:HEX --probe-base REF@sha256:HEX --foundation-base REF@sha256:HEX --gpu-build-base REF@sha256:HEX --gpu-runtime-base REF@sha256:HEX" >&2
@@ -49,26 +50,13 @@ if [[ "${NDNSF_SPEC110_ALLOW_TEST_ROOT:-0}" != 1 ]]; then
 fi
 [[ "$evidence_dir" == "$project_root/campaigns/spec110/"* ]] || { echo ROOTLESS_BUILD_EVIDENCE_ROOT_INVALID >&2; exit 4; }
 
-scratch_base=
-scratch_source=
-if [[ -n "${SLURM_TMPDIR:-}" && -d "$SLURM_TMPDIR" && -w "$SLURM_TMPDIR" ]]; then
-  scratch_base=$(canonical "$SLURM_TMPDIR")
-  scratch_source=SLURM_TMPDIR
-elif [[ -d /scratch && -w /scratch ]]; then
-  scratch_base="/scratch/${USER}"
-  scratch_source=TmpFS
-else
-  scratch_base="/tmp/${USER}"
-  scratch_source='tmp-fallback'
-fi
+scratch_base="/tmp/${USER}"
+scratch_source='slurm-job-tmp'
 scratch=$(canonical "$scratch_base/ndnsf-di/${SLURM_JOB_ID}/${release_id}")
 case "$scratch" in
-  /home/*|/project/*) echo ROOTLESS_BUILD_SCRATCH_DURABLE_PATH_FORBIDDEN >&2; exit 4 ;;
+  "/tmp/${USER}/ndnsf-di/${SLURM_JOB_ID}/"*) ;;
+  *) echo ROOTLESS_BUILD_SCRATCH_OUTSIDE_JOB_TMP >&2; exit 4 ;;
 esac
-if [[ "$scratch_source" != SLURM_TMPDIR && "$scratch" != *"/${USER}/"* ]]; then
-  echo ROOTLESS_BUILD_SCRATCH_USER_INVALID >&2; exit 4
-fi
-[[ "$scratch" == *"/${SLURM_JOB_ID}/"* ]] || { echo ROOTLESS_BUILD_SCRATCH_JOB_INVALID >&2; exit 4; }
 
 mkdir -p "$evidence_dir"
 manifest="$evidence_dir/manifest.json"
@@ -83,6 +71,17 @@ export HOME="$scratch/container/home"
 export XDG_RUNTIME_DIR="$scratch/xdg"
 export XDG_CACHE_HOME="$cache"
 export TMPDIR="$tmp"
+export APPTAINER_CACHEDIR="$cache/apptainer" APPTAINER_TMPDIR="$tmp"
+export APPTAINER_WORKDIR="$scratch/container/work"
+unset SINGULARITY_CACHEDIR SINGULARITY_TMPDIR SINGULARITY_WORKDIR
+unset APPTAINERENV_TMPDIR SINGULARITYENV_TMPDIR
+mkdir -p "$APPTAINER_WORKDIR" "$APPTAINER_CACHEDIR"
+scratch_filesystem=$(findmnt -n -o FSTYPE -T "$scratch")
+case "$scratch_filesystem" in
+  ''|rootfs|ramfs|tmpfs) echo ROOTLESS_BUILD_SCRATCH_REQUIRES_DISK >&2; exit 4 ;;
+esac
+findmnt -n -o TARGET,SOURCE,FSTYPE -T "$scratch"
+df -B1 --output=size,avail,target "$scratch"
 export BUILDAH_ISOLATION=chroot
 
 status=FAIL
@@ -235,9 +234,6 @@ builder_exec() {
         TMPDIR="$TMPDIR" BUILDAH_ISOLATION=chroot "$@"
 }
 if [[ "$effective_builder_mode" == apptainer-sif ]]; then
-  export APPTAINER_CACHEDIR="$cache/apptainer"
-  export APPTAINER_TMPDIR="$tmp"
-  mkdir -p "$APPTAINER_CACHEDIR"
   apptainer build "$builder_sif.partial" "docker://$builder_oci" \
     >"$evidence_dir/builder-sif.log" 2>&1 || {
       reason=ROOTLESS_BUILD_BUILDER_SIF_FAILED

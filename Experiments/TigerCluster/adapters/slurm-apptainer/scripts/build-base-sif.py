@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import tarfile
+import tempfile
 import urllib.request
 
 HERE = Path(__file__).resolve().parent
@@ -30,9 +31,40 @@ def regular_path(value, exists=True):
         raise ValueError('BASE_PATH_SYMLINK:' + str(path))
     if not re.fullmatch(r'[A-Za-z0-9_./-]+', str(path)):
         raise ValueError('BASE_DEFINITION_UNSAFE_PATH:' + str(path))
+    if not exists and os.environ.get('SLURM_JOB_ID') and (
+            path == Path('/var/tmp') or Path('/var/tmp') in path.parents):
+        raise ValueError('BASE_SYSTEM_TMP_FORBIDDEN:' + str(path))
     if exists and not path.is_file():
         raise ValueError('BASE_INPUT_NOT_REGULAR:' + str(path))
     return path
+
+
+def apptainer_environment(parent, prefix=''):
+    env = {name: value for name, value in os.environ.items()
+           if not name.startswith(('APPTAINER', 'SINGULARITY', 'PYTHON', 'LD_'))}
+    env['PATH'] = '/usr/bin:/bin:/usr/sbin:/sbin'
+    job = env.get('SLURM_JOB_ID')
+    if job:
+        if not re.fullmatch(r'[0-9]+', job):
+            raise ValueError('BASE_SLURM_JOB_ID_INVALID')
+        parent = Path(tempfile.mkdtemp(prefix=f'ndnsf-di-{job}-base-', dir='/tmp'))
+        mount = subprocess.check_output(
+            ['findmnt', '-n', '-o', 'FSTYPE', '-T', str(parent)], text=True).strip()
+        if mount in ('', 'rootfs', 'ramfs', 'tmpfs'):
+            raise ValueError('BASE_APPTAINER_TMP_REQUIRES_DISK:' + mount)
+        subprocess.run(['findmnt', '-n', '-o', 'TARGET,SOURCE,FSTYPE', '-T', str(parent)],
+                       check=True)
+        subprocess.run(['df', '-B1', '--output=size,avail,target', str(parent)], check=True)
+        work = parent / 'work'
+        work.mkdir(mode=0o700)
+        env['APPTAINER_WORKDIR'] = str(work)
+    temporary = parent / (prefix + 'tmp')
+    cache = parent / (prefix + 'cache')
+    temporary.mkdir(mode=0o700)
+    cache.mkdir(mode=0o700)
+    env.update(TMPDIR=str(temporary), APPTAINER_TMPDIR=str(temporary),
+               APPTAINER_CACHEDIR=str(cache))
+    return env
 
 
 def build(args):
@@ -105,13 +137,7 @@ def build(args):
                             for p in inputs.rglob('*') if p.is_file()}
         record['definitionSha256'] = digest(definition)
         record_path.write_text(json.dumps(record, indent=2) + '\n')
-        env = {k: v for k, v in os.environ.items()
-               if not k.startswith(('APPTAINER', 'SINGULARITY', 'PYTHON', 'LD_'))}
-        env['PATH'] = '/usr/bin:/bin:/usr/sbin:/sbin'
-        for name in ('tmp', 'cache'):
-            (out / name).mkdir()
-        env['APPTAINER_TMPDIR'] = str(out / 'tmp')
-        env['APPTAINER_CACHEDIR'] = str(out / 'cache')
+        env = apptainer_environment(out)
         with (out / 'build.log').open('x') as log:
             # Reject a corrupt/extraction-incompatible parent before any build.
             subprocess.run([str(apptainer), 'exec', '--cleanenv', '--containall',
@@ -362,13 +388,7 @@ def reseal_base(args, tokenizer_bundle=None, nac_bundle=None, ort_bundle=None,
     record_path = out / 'build-record.json'
     record_path.write_text(json.dumps(record, indent=2) + '\n')
     try:
-        env = {k: v for k, v in os.environ.items()
-               if not k.startswith(('APPTAINER', 'SINGULARITY', 'PYTHON', 'LD_'))}
-        env['PATH'] = '/usr/bin:/bin:/usr/sbin:/sbin'
-        for name in ('tmp', 'cache'):
-            (work / (mode + '-' + name)).mkdir()
-        env.update(APPTAINER_TMPDIR=str(work / (mode + '-tmp')),
-                   APPTAINER_CACHEDIR=str(work / (mode + '-cache')))
+        env = apptainer_environment(work, mode + '-')
         image = out / 'base.sif'
         with (out / 'build.log').open('x') as log:
             # The caller already owns a root-mapped namespace. Requesting
@@ -471,12 +491,7 @@ def build_dependency_sdk(args):
         record['inputs'] = {str(p.relative_to(out)): digest(p) for p in inputs.rglob('*') if p.is_file()}
         record['definitionSha256'] = digest(definition)
         (out / 'build-record.json').write_text(json.dumps(record, indent=2) + '\n')
-        env = {k: v for k, v in os.environ.items()
-               if not k.startswith(('APPTAINER', 'SINGULARITY', 'PYTHON', 'LD_'))}
-        env['PATH'] = '/usr/bin:/bin:/usr/sbin:/sbin'
-        for name in ['tmp', 'cache']:
-            (out / name).mkdir()
-        env.update(APPTAINER_TMPDIR=str(out / 'tmp'), APPTAINER_CACHEDIR=str(out / 'cache'))
+        env = apptainer_environment(out)
         with (out / 'build.log').open('x') as log:
             subprocess.run([str(apptainer), 'build', '--fakeroot', '--no-cleanup',
                 '--mksquashfs-args', '-processors 4', str(out / 'base.sif'), str(definition)],

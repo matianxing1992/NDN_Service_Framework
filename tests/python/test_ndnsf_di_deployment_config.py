@@ -4028,7 +4028,8 @@ def test_tiger_credential_home_cannot_alias_a_nested_linux_path(ops, deployment)
     ('slurm', 'actor-logs', 'node/runtime path must be absolute'),
     ('slurm', '/remote/evidence_root/logs', 'storage roots must be disjoint'),
     ('slurm', '/remote/credentials', 'output overlaps installed runtime or credentials'),
-    ('slurm', '/var/tmp/test-actor-logs', None),
+    ('slurm', '/var/tmp/test-actor-logs', 'Slurm storage must not use /var/tmp'),
+    ('slurm', '/project/ndnsf-test/actor-logs', None),
 ])
 def test_actor_log_root_is_an_explicit_disjoint_slurm_runtime_path(ops, deployment,
                                                                   platform, path, error):
@@ -4211,7 +4212,9 @@ def test_container_cli_preserves_failed_trust_probe_evidence(node_container, cha
 
 def test_normalized_wrapper_scopes_actual_cpu_mounts_and_stages_exact_image(node_container):
     config, container, frozen, capture, run = node_container
-    result = run('--actor', 'p0')
+    result = run('--actor', 'p0', environment={
+        key: '/var/tmp/stale/' + key for key in ('TMPDIR', 'APPTAINER_TMPDIR',
+                                               'APPTAINER_CACHEDIR', 'APPTAINER_WORKDIR')})
     assert result.returncode == 0, result.stderr
     item = json.loads(capture.read_text())
     argv = item['argv']
@@ -4227,11 +4230,25 @@ def test_normalized_wrapper_scopes_actual_cpu_mounts_and_stages_exact_image(node
             assert not any(other['credential_home'] in bind for bind in binds)
     assert not any(config['release']['prefix'] in bind for bind in binds)
     assert not any(key.startswith(('APPTAINERENV_', 'SINGULARITYENV_')) for key in item['host_env'])
+    job_tmp = Path(f'/tmp/ndnsf-di-apptainer-{os.getuid()}-12345')
+    assert item['host_env']['APPTAINER_TMPDIR'] == item['host_env']['TMPDIR'] == str(job_tmp / 'tmp')
+    assert item['host_env']['APPTAINER_CACHEDIR'] == str(job_tmp / 'cache')
+    assert 'APPTAINER_WORKDIR' not in item['host_env']
+    assert job_tmp.stat().st_mode & 0o7777 == 0o700
+    assert 'TMPDIR=/tmp\n' in item['envfile']
     assert 'CUDA_VISIBLE_DEVICES=\n' in item['envfile']
     assert 'NDNSF_DEPLOYMENT_ACTOR_ID=p0\n' in item['envfile']
     assert Path(argv[-2]).read_bytes() == Path(config['platform']['sif']).read_bytes()
     assert any('SIF_STAGE_VERIFY_PASS' in path.read_text()
                for path in frozen.parent.glob('actors/p0/staging/*/*.log'))
+
+
+def test_normalized_wrapper_rejects_prohibited_sif_cache_before_copy(node_container):
+    _, _, _, capture, run = node_container
+    result = run('--actor', 'p0', environment={'NDNSF_SIF_CACHE_DIR': '/var/tmp/ndnsf-forbidden'})
+    assert result.returncode != 0
+    assert 'SIF_CACHE_SYSTEM_TMP_FORBIDDEN' in result.stderr
+    assert not capture.exists()
 
 
 @pytest.mark.parametrize('actor_id', ['requester', 'repo'])

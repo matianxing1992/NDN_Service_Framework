@@ -63,6 +63,28 @@ def _contains(parent, child):
     return parent == child or parent in child.parents
 
 
+def _apptainer_host_environment(evidence):
+    """Give Apptainer and contained temporary directories job-local disk."""
+    host_env = {key: value for key, value in os.environ.items()
+                if key in ('PATH', 'LANG', 'LC_ALL', 'TZ', 'CUDA_VISIBLE_DEVICES') or
+                key.startswith('SLURM_')}
+    job = host_env.get('SLURM_JOB_ID')
+    if not job:
+        return host_env, []
+    if not re.fullmatch(r'[0-9]+', job):
+        raise cluster.ClusterError('APPTAINER_SLURM_JOB_ID_INVALID')
+    root = Path('/tmp') / f'ndnsf-di-apptainer-{os.getuid()}-{job}'
+    cluster._private_directory(root)
+    temporary = root / 'tmp'
+    cache = root / 'cache'
+    session = root / 'sessions' / hashlib.sha256(str(evidence).encode()).hexdigest()
+    for path in (temporary, cache, session):
+        cluster._private_directory(path)
+    host_env.update(TMPDIR=str(temporary), APPTAINER_TMPDIR=str(temporary),
+                    APPTAINER_CACHEDIR=str(cache))
+    return host_env, ['--workdir', str(session)]
+
+
 def _source_cache_overlays(config, kind, actor=None):
     if kind not in ('requester', 'provider'):
         return {}
@@ -100,6 +122,8 @@ def _large_data_mount(config, actor, evidence, mounts):
     # Bind the spool to this exact actor/boot through its unique evidence path.
     source = _canonical(Path(config['storage']['scratch_root']) / 'large-data' /
                         hashlib.sha256(str(evidence).encode()).hexdigest())
+    if _contains(Path('/var/tmp'), source):
+        raise cluster.ClusterError('CONTAINER_SYSTEM_TMP_FORBIDDEN:' + str(source))
     cluster._private_directory(source)
     return source, target
 
@@ -493,6 +517,8 @@ def role_mounts(config, source, actor=None, *, node=None, management=None,
     def add(path, *, writable=False, directory=False, credential=False, create_file=False,
             verification_key=False):
         value = _canonical(path)
+        if (writable or create_file) and _contains(Path('/var/tmp'), value):
+            raise cluster.ClusterError('CONTAINER_SYSTEM_TMP_FORBIDDEN:' + str(value))
         _admit_runtime_mount(value, config)
         excluded = set()
         if verification_key:
@@ -904,6 +930,7 @@ def execute(args):
     if large_data_mount:
         target_plan[large_data_mount[1]] = 'rw'
     journal_mount = _journal_root_mount(config, actor, evidence, target_plan)
+    host_env, job_workdir = _apptainer_host_environment(evidence)
     platform = config['platform']
     probe = args.management == 'gpu-probe'
     if probe and not 0 < platform['slurm']['gpu']['count'] <= 64:
@@ -925,12 +952,12 @@ def execute(args):
         schema = _canonical(config['security']['trust_schema'])
         command = [platform['apptainer'], 'exec', '--cleanenv', '--containall', '--no-eval',
                    '--no-mount', 'hostfs,bind-paths', '--no-home', '--pwd', '/tmp',
+                   *job_workdir,
                    '--bind', str(schema) + ':' + str(schema) + ':ro', image,
                    str(Path(config['release']['prefix']) / 'bin/ndnsf-identity-check'),
                    '--trust-resources', str(schema)]
-        host_env = {key: value for key, value in os.environ.items()
-                    if key in ('PATH', 'LANG', 'LC_ALL', 'TZ') or key.startswith('SLURM_')}
-        resources, trust_proof = inspect_resources(command, schema, host_env, args.timeout)
+        probe_env = {key: value for key, value in host_env.items() if key != 'CUDA_VISIBLE_DEVICES'}
+        resources, trust_proof = inspect_resources(command, schema, probe_env, args.timeout)
         try:
             present = admit_resources(config, resources)
             role_id, home, evidence, mounts, repository_locks = role_mounts(
@@ -997,7 +1024,7 @@ def execute(args):
         # Loader search paths remain the image's own declared environment.
         env.update({key: value for key, value in native_env.items()
                     if key not in ('PATH', 'LD_LIBRARY_PATH', 'PYTHONPATH')})
-    env.update(PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1')
+    env.update(PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1', TMPDIR='/tmp')
     if os.environ.get('SLURM_JOB_ID'):
         env['SLURM_JOB_ID'] = os.environ['SLURM_JOB_ID']
     if 'SLURM_STEP_ID' in os.environ:
@@ -1034,6 +1061,8 @@ def execute(args):
         cluster._private_directory(workdir)
         command += ['--workdir', str(workdir),
                     '--bind', str(source) + ':' + str(target) + ':rw']
+    else:
+        command += job_workdir
     if journal_mount:
         parent, target = journal_mount
         command += ['--bind', str(parent) + ':' + str(target) + ':ro']
@@ -1043,9 +1072,6 @@ def execute(args):
     command += [image, *workload]
     # Apptainer itself needs the host Slurm/GPU environment, but none of the
     # user's container override or loader variables may alter this invocation.
-    host_env = {key: value for key, value in os.environ.items()
-                if key in ('PATH', 'LANG', 'LC_ALL', 'TZ', 'CUDA_VISIBLE_DEVICES') or
-                key.startswith('SLURM_')}
     available = os.sched_getaffinity(0)
     cpus = role_cpu_affinity(config, node, actor, args.management, available)
     if cpus is not None:

@@ -1620,17 +1620,25 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
     if layout is not None or wired or explicit_inputs is not None:
         requester["fixed_placement"] = {"role_providers": {
             role: identities[actor] for actor, actor_roles in provider_roles.items() for role in actor_roles}}
-    config = dict(schema="ndnsf-di-deployment-v1", deployment_id=profile["id"] + "-" + secrets.token_hex(4),
+    deployment_id = profile["id"] + "-" + secrets.token_hex(4)
+    runtime_root = root
+    if placement is not None:
+        # The child job owns this path on each node. The control and evidence
+        # directories still have to be visible from both the owner and child.
+        scratch_id = hashlib.sha256(f"{root}/{deployment_id}".encode()).hexdigest()[:20]
+        runtime_root = Path('/tmp') / f'ndnsf-di-{scratch_id}'
+    config = dict(schema="ndnsf-di-deployment-v1", deployment_id=deployment_id,
         release=release,
         platform=platform,
         nodes=[dict(id=row["id"], host=row["host"], cpus=row["cpus"], gpu_devices=row["gpu_devices"],
-            nfd=dict(mode="managed", socket=str(root / "sockets" / (row["id"] + ".sock")),
+            nfd=dict(mode="managed", socket=str(runtime_root / "sockets" / (row["id"] + ".sock")),
                      address="127.0.0.1", port=6363))
             for row in (local_projection["nodes"] if local_projection is not None else
                         [dict(id=name, host=name, cpus=6, gpu_devices=[]) for name in node_names])],
         actors=actors, network=network,
         security=dict(trust_schema=str(trust), controller_certificate=str(certificates["controller"]), controller_policy=str(policy)),
-        storage=dict(state_root=str(root / "state"), evidence_root=str(root / "evidence"), scratch_root=str(root / "scratch"),
+        storage=dict(state_root=str(root / "state"), evidence_root=str(root / "evidence"),
+            scratch_root=str(runtime_root / "scratch"),
             cache_root=str(root / "cache"), repo_root=str(root / "repo"), max_bytes=profile["budgets"]["storageBytes"]),
         model=dict(plan=str(plan_path), manifest=str(service_manifest), tokenizer=str(assets["tokenizer"])),
         requester=requester, artifact_authority=dict(schema="ndnsf-di-native-authority-v1", authority=authority,

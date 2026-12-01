@@ -10,7 +10,7 @@
 set -euo pipefail
 umask 077
 
-root=/var/tmp
+root=/tmp
 dry_run=0
 min_age_minutes=60
 while (( $# )); do
@@ -21,17 +21,24 @@ while (( $# )); do
         *) echo "usage: $0 [--root DIR] [--dry-run] [--min-age-minutes N]" >&2; exit 2 ;;
     esac
 done
+[[ "$min_age_minutes" =~ ^[1-9][0-9]{0,8}$ ]] || { echo CLEANUP_AGE_INVALID >&2; exit 2; }
 now=$(date +%s)
 
 test -d "$root" || { echo "tmp root missing: $root" >&2; exit 2; }
+root=$(realpath -e -- "$root")
+case "$root" in
+    /tmp|/tmp/*) ;;
+    /var/tmp|/var/tmp/*) (( dry_run )) || { echo CLEANUP_SYSTEM_TMP_READ_ONLY >&2; exit 2; } ;;
+    *) echo CLEANUP_TMP_ROOT_INVALID >&2; exit 2 ;;
+esac
 
-active=$({ squeue -u "$USER" -h -o %i 2>/dev/null || true; echo "${SLURM_JOB_ID:-}"; } |
-         sed 's/[^0-9].*//' | grep -E '^[0-9]+$' | sort -u)
+ids=$(squeue -u "$(id -un)" -h -o %i) || { echo CLEANUP_ACTIVE_JOB_CHECK_FAILED >&2; exit 3; }
+active=$(printf '%s\n' "$ids" "${SLURM_JOB_ID:-}" | sed -nE 's/^([0-9]+).*/\1/p' | sort -u)
 
 removed=0
 kept=0
 for path in "$root"/wan271-*; do
-    [ -e "$path" ] || continue
+    [[ -d "$path" && ! -L "$path" && -O "$path" ]] || continue
     name=${path##*/}
     skip=0
     for id in $active; do

@@ -315,6 +315,13 @@ exec {scratch_fd}<"$scratch" || {
 }
 scratch_identity=$(stat -Lc '%d:%i' "/proc/self/fd/$scratch_fd")
 mkdir "$scratch/home"
+if [ "$local_mode" = 0 ]; then
+  mkdir -m 0700 "$scratch/apptainer-tmp" "$scratch/apptainer-cache" "$scratch/apptainer-work"
+  export TMPDIR="$scratch/apptainer-tmp" APPTAINER_TMPDIR="$scratch/apptainer-tmp"
+  export APPTAINER_CACHEDIR="$scratch/apptainer-cache" APPTAINER_WORKDIR="$scratch/apptainer-work"
+  unset SINGULARITY_CACHEDIR SINGULARITY_TMPDIR SINGULARITY_WORKDIR
+  unset APPTAINERENV_TMPDIR SINGULARITYENV_TMPDIR
+fi
 chmod 700 "$scratch" "$scratch/home"
 [ "$(stat -c '%u' "$scratch")" = "$(id -u)" ] || {
   echo APPTAINER_PAIR_SCRATCH_OWNER_MISMATCH >&2; exit 4;
