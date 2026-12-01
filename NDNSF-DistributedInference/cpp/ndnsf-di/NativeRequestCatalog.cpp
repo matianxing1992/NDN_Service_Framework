@@ -7,6 +7,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-catalog.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-kernel-admission.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/NativeQwenPlanner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-split.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/wan/wan-preparation.hpp"
@@ -1332,6 +1333,11 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     std::move(entries), control,
     sourceDefined ? NativeStateContractBinding::SOURCE : NativeStateContractBinding::DECLARED);
   if (deepseekLayout) {
+    // C15: carry the sealed kernel ABI's custom domains into the candidate so
+    // every expanded role and Provider session knows which library it needs.
+    if (kernelAbi.has_value())
+      deepseekLayout->candidate.customOpDomains =
+        deepseek::nativeRequiredCustomOpDomains(*kernelAbi);
     // C1/C3: full-form strategy. The region port is the production role
     // preparer bound to the exact owned model and catalog; the closure keeps the
     // immutable preparation alive instead of borrowing a stack object.

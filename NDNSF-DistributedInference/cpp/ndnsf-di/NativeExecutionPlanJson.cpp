@@ -121,6 +121,8 @@ void visitRoleFields(const NativeSelectionRoleV3& value, Sink&& sink)
   sink("adapter_descriptor_digest", value.adapterDescriptorDigest);
   sink("assembler_descriptor_digest", value.assemblerDescriptorDigest);
   sink("backend_abi", value.backendAbi);
+  if (!value.customOpDomains.empty())
+    sink("custom_op_domains", value.customOpDomains);
   sink("node_indices", value.nodeIndices);
   sink("expected_inputs", value.expectedInputs);
   sink("expected_outputs", value.expectedOutputs);
@@ -776,6 +778,7 @@ selectionRoleFromV3Json(const boost::property_tree::ptree& node,
   role.assemblerDescriptorDigest = node.get<std::string>(
     "assembler_descriptor_digest", "");
   role.backendAbi = node.get<std::string>("backend_abi", "");
+  role.customOpDomains = stringArrayFromJson(node, "custom_op_domains");
   role.nodeIndices = uintArrayFromJson(node, "node_indices");
   role.expectedInputs = assemblyTensorContractsFromJson(node, "expected_inputs");
   role.expectedOutputs = assemblyTensorContractsFromJson(node, "expected_outputs");

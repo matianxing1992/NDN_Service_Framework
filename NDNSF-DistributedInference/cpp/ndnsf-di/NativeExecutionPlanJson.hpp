@@ -64,6 +64,8 @@ struct NativeSelectionRoleV3
   std::string adapterDescriptorDigest;
   std::string assemblerDescriptorDigest;
   std::string backendAbi;
+  /** C15: custom ONNX domains this role's session must register before running. */
+  std::vector<std::string> customOpDomains;
   std::vector<std::uint64_t> nodeIndices;
   std::vector<NativeAssemblyTensorContractV3> expectedInputs;
   std::vector<NativeAssemblyTensorContractV3> expectedOutputs;

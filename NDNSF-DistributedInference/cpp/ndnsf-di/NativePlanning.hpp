@@ -358,6 +358,9 @@ struct NativeSplitCandidate
   std::vector<std::string> crossPartitionTensors;
   std::map<std::string, std::uint64_t> tensorDegreesByRole;
   std::map<std::string, std::vector<std::string>> rankArtifactDigestsByRole;
+  /** Custom ONNX domains required by the sealed kernel ABI (C15); copied from
+   *  the catalog and carried into every expanded role. */
+  std::vector<std::string> customOpDomains;
   int selectionPriority = 0;
   std::string inputIngressRole;
   std::string resultEgressRole;

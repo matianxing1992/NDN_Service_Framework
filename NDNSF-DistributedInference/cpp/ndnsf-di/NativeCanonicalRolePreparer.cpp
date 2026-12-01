@@ -776,6 +776,7 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
         role.layerEnd = layers.empty() ? planningIndices.size() : *layers.rbegin() + 1;
       }
       role.backend = requirement.backends.front(); role.requiredDeviceMemoryMb = *peak / 1048576 + (*peak % 1048576 != 0);
+      role.customOpDomains = candidate.customOpDomains;
       role.artifactDigest = digests.at(rank); role.adapterId = model.descriptor.adapterId;
       role.adapterVersion = model.descriptor.adapterVersion; role.modelManifestDigest = model.modelManifestDigest;
       role.artifactProfileDigest = m_profile.artifactProfileDigest; role.graphDigest = model.canonicalGraphDigest;

@@ -2438,6 +2438,7 @@ tryLoadNativeCanonicalOnnxRoleFromCache(
     spec.role = projection.assemblyContract().selectedRole;
     spec.kind = "onnx";
     spec.backend = projection.assemblyContract().backend;
+    spec.requiredCustomOpDomains = projection.assemblyContract().customOpDomains;
     // Encrypted protected hits expose only a durable ciphertext descriptor;
     // the provider authenticates it against the current runtime and stages a
     // request-scoped plaintext file. Stable plaintext hits are already
@@ -4532,6 +4533,7 @@ prepareNativeCanonicalOnnxRole(
     spec.role = projection.assemblyContract().selectedRole;
     spec.kind = "onnx";
     spec.backend = projection.assemblyContract().backend;
+    spec.requiredCustomOpDomains = projection.assemblyContract().customOpDomains;
     spec.path = finalModel.string();
     spec.metadata = {
       {"artifactDigest", projection.assemblyContract().artifactDigest},
