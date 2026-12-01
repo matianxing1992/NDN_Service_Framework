@@ -37,12 +37,12 @@ def configure(conf):
                    uselib_store='OPENSSL', mandatory=True)
     conf.check_cfg(package='libnac-abe', args='--cflags --libs',
                    uselib_store='NAC', mandatory=True)
-    # Core's pkg-config closure also adds /usr/local/lib. Keep the selected
-    # NAC SDK ahead of that directory when a consumer directly calls NAC APIs.
+    # Select the candidate runtime first. A NAC dependency in /usr/local/lib
+    # can otherwise make the linker pick an older NDNSF from the same directory.
     nac_libdir = conf.cmd_and_log(['pkg-config', '--variable=libdir', 'libnac-abe']).strip()
     if not Path(nac_libdir).is_absolute():
         conf.fatal('Selected NAC SDK must declare an absolute library directory')
-    conf.env.prepend_value('LIBPATH', [nac_libdir])
+    conf.env.prepend_value('LIBPATH', [str(runtime / 'lib'), nac_libdir])
     conf.env.NAC_LIBDIR = nac_libdir
     conf.check_cfg(package='sqlite3', args='--cflags --libs',
                    uselib_store='SQLITE', mandatory=True)
@@ -145,6 +145,15 @@ def build(bld):
                 rpath=[str(runtime / 'lib')], install_path=None)
     bld.program(target='installed-repo-metadata-probe',
                 source='installed-repo-metadata-probe.cpp',
+                includes=[str(runtime / 'include')],
+                use='REPO NDNSF CORE OPENSSL SQLITE',
+                cxxflags=['-std=c++17', '-O0', '-g0'],
+                rpath=[str(runtime / 'lib'), str(bld.env.NAC_LIBDIR)], install_path=None)
+    # Preserved-manifest round trip through the installed contract: publish a manifest
+    # whose sources keep the Producer's own names and signatures, then reopen the store
+    # in a separate process and re-read every packet.
+    bld.program(target='installed-manifest-roundtrip',
+                source='installed-manifest-roundtrip.cpp',
                 includes=[str(runtime / 'include')],
                 use='REPO NDNSF CORE OPENSSL SQLITE',
                 cxxflags=['-std=c++17', '-O0', '-g0'],

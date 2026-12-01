@@ -208,6 +208,9 @@ public:
   bool close(std::chrono::steady_clock::time_point deadline);
 
 private:
+  /** Ordinary publication: prepare and sign this client's own payload, then commit. */
+  RepoPublishResult publishProducerObject(const RepoDataPublication& input,
+                                          const RepoOperationOptions& options);
   RepoPublishResult publishDataImpl(const RepoDataPublication& input,
                                     const ndn_service_framework::ManifestPublication* prepared,
                                     const RepoOperationOptions& options,

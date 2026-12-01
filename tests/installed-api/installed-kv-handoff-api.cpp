@@ -22,7 +22,14 @@ auto serviceWithdrawalMethod = &NativeServiceRegistration::withdraw;
 auto ownerContextResolver = &resolveNativeConversationHandoffOwnerContextV1;
 auto originalPacketFetch =
   &ndnsf_distributed_repo::RepoClient::fetchOriginalDataPacketSetFromUserStorage;
-auto originalPacketCommit = &ndnsf_distributed_repo::RepoClient::commitUserStorageOriginalPackets;
+// The original-packet commit moved onto the unified client; the old static lived in
+// repo-client-compat.hpp, which is deliberately not installed.
+using PublishMethod = ndnsf_distributed_repo::RepoPublishResult
+  (ndnsf_distributed_repo::RepoClient::*)(
+    const ndnsf_distributed_repo::RepoDataPublication&,
+    const ndnsf_distributed_repo::RepoOperationOptions&);
+PublishMethod originalPacketCommit =
+  static_cast<PublishMethod>(&ndnsf_distributed_repo::RepoClient::publishData);
 
 int
 main()

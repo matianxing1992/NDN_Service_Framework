@@ -532,6 +532,105 @@ BOOST_AUTO_TEST_CASE(ManifestProofBindsOriginalPacketsAndCurrentTrust)
   BOOST_CHECK(!proof.matchesSource(0, publication.packets()[1]));
 }
 
+BOOST_AUTO_TEST_CASE(PreservedManifestKeepsProducerPacketsUnchanged)
+{
+  ScopedSystemClock testClock;
+  Fixture fixture;
+  const auto now = ndn::time::system_clock::now();
+  const ndn::security::ValidityPeriod caPeriod(now - ndn::time::hours(1),
+                                              now + ndn::time::hours(1));
+  const auto chain = makeChain(fixture.keys, std::nullopt, caPeriod);
+  const auto schema = writeSchema(fixture.isolation, chain.root);
+  auto validator = std::make_shared<MessageValidator>(schema.string(), std::nullopt, &fixture.face);
+  const SegmentManifestScope scope{
+    ndn::Name(ACTOR), ndn::Name(ACTOR).append("NDNSF").append("model").append("canonical")};
+  const ndn::Buffer app{4, 5, 6};
+  const auto signer = ndn::security::signingByCertificate(chain.actor);
+  const auto validateRoot = [&] (const ndn::Data& packet) {
+    using Result = std::optional<ValidatedManifestRoot>;
+    auto result = std::make_shared<std::optional<Result>>();
+    validator->validateManifestRoot(packet, scope,
+      [result] (Result root) { result->emplace(std::move(root)); });
+    for (int i = 0; i < 100 && !result->has_value(); ++i)
+      fixture.face.processEvents(ndn::time::milliseconds(2));
+    BOOST_REQUIRE_MESSAGE(result->has_value(), "preserved manifest root did not validate");
+    BOOST_REQUIRE(result->value().has_value());
+    return std::move(*result->value());
+  };
+
+  // Two Producer packets with their own semantic names and certificate signatures.
+  // A preserved manifest must not rename them, re-sign them or change their bytes.
+  std::vector<ndn::Data> sources;
+  for (std::uint32_t index = 0; index < 3; ++index) {
+    ndn::Data packet(ndn::Name(scope.objectPrefix).append("part").appendNumber(index));
+    packet.setFreshnessPeriod(ndn::time::milliseconds(4000))
+      .setContent(ndn::Buffer{static_cast<uint8_t>(index), 0x5a});
+    fixture.keys.sign(packet, signer);
+    sources.push_back(packet);
+  }
+  const SegmentManifestLimits limits{4096, 1024 * 1024, 3};
+  const auto publication = ManifestPublication::preserve(fixture.keys, signer, scope, limits,
+    sources, app, ndn::time::milliseconds(4000));
+  BOOST_CHECK(publication.preservesOriginalPackets());
+  const auto& packets = publication.packets();
+  // root, no pages (3 <= 128), then the three unchanged producer packets.
+  BOOST_REQUIRE_EQUAL(packets.size(), 4U);
+  for (std::size_t index = 0; index < sources.size(); ++index) {
+    BOOST_CHECK(packets[1 + index].wireEncode() == sources[index].wireEncode());
+    BOOST_CHECK(packets[1 + index].getName() == sources[index].getName());
+    // Still the Producer's certificate signature, not a replacement digest.
+    BOOST_CHECK(packets[1 + index].getSignatureType() != ndn::tlv::DigestSha256);
+  }
+
+  const auto root = validateRoot(packets.front());
+  SegmentManifestVerifier proof(root, scope, limits);
+  BOOST_CHECK(proof.preservesOriginalPackets());
+  BOOST_CHECK_EQUAL(proof.sourceCount(), sources.size());
+  BOOST_CHECK_EQUAL(proof.pageCount(), 0U);
+  BOOST_CHECK_EQUAL_COLLECTIONS(proof.applicationManifest().begin(),
+                                proof.applicationManifest().end(), app.begin(), app.end());
+  for (std::uint32_t index = 0; index < sources.size(); ++index) {
+    BOOST_CHECK(proof.matchesSource(index, packets[1 + index]));
+    // The recorded full name is the Producer's name plus the wire digest.
+    BOOST_CHECK(proof.sourceFullName(index) == packets[1 + index].getFullName());
+    BOOST_CHECK_EQUAL(proof.sourceWireSize(index), packets[1 + index].wireEncode().size());
+    // A packet the Producer did not publish under that name is not accepted.
+    auto renamed = packets[1 + index];
+    renamed.setName(ndn::Name(scope.objectPrefix).append("part").appendNumber(index + 10));
+    BOOST_CHECK(!proof.matchesSource(index, renamed));
+  }
+  // Content changed under the same name is rejected by the digest.
+  auto tampered = packets[1];
+  tampered.setContent(ndn::Buffer{0xff});
+  BOOST_CHECK(!proof.matchesSource(0, tampered));
+  // A paged V2 root indexes pages rather than including the sources' names.
+  const auto pagedCount = SegmentManifestVerifier::SOURCE_PACKETS_PER_PAGE + 1;
+  std::vector<ndn::Data> pagedSources;
+  for (uint32_t i = 0; i < pagedCount; ++i) {
+    ndn::Data source(ndn::Name(scope.producer).appendNumber(i));
+    source.setContent(ndn::Buffer{0x5a});
+    fixture.keys.sign(source, signer);
+    pagedSources.push_back(std::move(source));
+  }
+  const SegmentManifestLimits pagedLimits{4096, 1024 * 1024, pagedCount};
+  const auto paged = ManifestPublication::preserve(fixture.keys, signer, scope,
+    pagedLimits, pagedSources, app, ndn::time::milliseconds(4000));
+  SegmentManifestVerifier pagedProof(validateRoot(paged.packets().front()), scope, pagedLimits);
+  BOOST_REQUIRE_EQUAL(pagedProof.pageCount(), 3U);
+  for (uint32_t page = 0; page < pagedProof.pageCount(); ++page)
+    pagedProof.acceptPage(page, paged.packets()[1 + page]);
+  for (uint32_t i = 0; i < pagedCount; ++i) {
+    BOOST_CHECK(pagedProof.matchesSource(i, pagedSources[i]));
+    BOOST_CHECK(pagedProof.sourceFullName(i) == pagedSources[i].getFullName());
+  }
+
+  // A preserved manifest is still a version-distinct wire: a version 1 verifier must
+  // not accept its root.
+  const SegmentManifestScope otherScope{ndn::Name(ACTOR),
+    ndn::Name(ACTOR).append("NDNSF").append("model").append("canonical").appendNumber(2)};
+  BOOST_CHECK_THROW(SegmentManifestVerifier(root, otherScope, limits), std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_CASE(FaceOwnedCachedValidationRetainsSecurityAndGeneralDeferral)
 {
   Fixture fixture;

@@ -3626,6 +3626,52 @@ runOwnerClientOriginalPacketRoundTrip(const TempRoot& temporary,
       manifestObject, {}, 15000, limits, {}, manifestScope);
   });
   BOOST_CHECK(targetedRead.packetWires() == manifestWires);
+
+  // The ordinary read entry, not the Owner claim: the caller holds the committed
+  // manifest and asks for exactly its packets. With the Producer scope attached the
+  // client must check the root, pages and segments itself, so no per-packet verifier
+  // is supplied. Without a scope this historical shape still needs one.
+  const auto committedManifest = node->core().getManifest(manifestObject);
+  const auto manifestBoundFetch = [&](const SegmentManifestScope& scope, bool attachScope) {
+    repo::RepoDataFetch input;
+    input.manifestBound.emplace();
+    input.manifestBound->manifest =
+      std::make_shared<const repo::RepoObjectManifest>(committedManifest);
+    input.manifestBound->objectName = committedManifest.objectName;
+    input.manifestBound->dataPrefix = committedManifest.dataPrefix;
+    input.manifestBound->expectedSha256 = committedManifest.sha256;
+    input.manifestBound->expectedWireBytes = committedManifest.size;
+    input.manifestBound->producerIdentity = sourceIdentity.toUri();
+    if (attachScope)
+      input.manifestBound->segmentManifest =
+        std::make_shared<const SegmentManifestScope>(scope);
+    return runWithFacePump(environment, [&] {
+      repo::RepoOperationOptions options;
+      options.deadline = std::chrono::steady_clock::now() + 15s;
+      return manifestReader.fetchData(input, options);
+    });
+  };
+  const auto scopedBound = manifestBoundFetch(manifestScope, true);
+  BOOST_CHECK(scopedBound.packets == manifestWires);
+  BOOST_CHECK(scopedBound.digestVerified);
+  BOOST_CHECK_EQUAL(scopedBound.wireDigest,
+                    repo::canonicalSha256Digest("sha256:" + manifestInsert.reference.expectedSha256));
+  BOOST_CHECK(!scopedBound.ownerPacketSet);
+  // A scope that does not belong to the committed manifest is refused before any
+  // fetch, and never re-reads through the historical path.
+  auto foreignBoundScope = manifestScope;
+  foreignBoundScope.objectPrefix = ndn::Name(sourceIdentity).append("NDNSF").append("OTHER");
+  BOOST_CHECK_EXCEPTION(manifestBoundFetch(foreignBoundScope, true), std::invalid_argument,
+    [](const auto& error) {
+      return std::string_view(error.what()) ==
+             "manifestBound received a scope that does not match the committed manifest";
+    });
+  // The unscoped historical shape keeps its verifier requirement.
+  BOOST_CHECK_EXCEPTION(manifestBoundFetch(manifestScope, false), repo::RepoClientError,
+    [](const auto& error) {
+      return error.code() == "VERIFIER_REQUIRED" && error.phase() == "fetchData";
+    });
+
   const repo::RepoUserStorageDeleteRequest manifestCleanup{1, "client-manifest-cleanup",
     manifestObject, manifestGrantReply.ownerEpoch};
   // Advance the Owner's deletion fence after the original packets have passed
@@ -6037,9 +6083,12 @@ BOOST_AUTO_TEST_CASE(PersistentApiSelectsProvidersAndCountsOnlyDurableReceipts)
         boundedOtherRequestStarts.fetch_add(1, std::memory_order_acq_rel);
       }
     };
-  // RequestPublisher suppresses the initial request, so no Provider ACK can
-  // arrive. This checks that begin stops after its first STATUS attempt; the
-  // lock-contention checks below cover operation-deadline enforcement.
+  // RequestPublisher suppresses the initial request, so no Provider ACK and no
+  // response can arrive. A named Provider is addressed directly (no ACK
+  // exchange), so the suppressed request surfaces as the targeted request
+  // deadline rather than an ACK-selection failure. This still checks that begin
+  // stops after its first STATUS attempt; the lock-contention checks below
+  // cover operation-deadline enforcement.
   const auto boundedBeginStartedAt = std::chrono::steady_clock::now();
   std::string boundedBeginError;
   try {
@@ -6057,7 +6106,7 @@ BOOST_AUTO_TEST_CASE(PersistentApiSelectsProvidersAndCountsOnlyDurableReceipts)
   BOOST_CHECK_EQUAL(boundedStatusStarts.load(std::memory_order_acquire), 1U);
   BOOST_CHECK_EQUAL(boundedOtherRequestStarts.load(std::memory_order_acquire), 0U);
   BOOST_CHECK_MESSAGE(
-    boundedBeginError.find("repo-ack-authentication-failed:") == 0,
+    boundedBeginError.find("repo-request-timeout:") == 0,
     "suppressed STATUS request error=" << boundedBeginError);
   BOOST_CHECK_LE(boundedBeginElapsed.count(), 1200);
 
@@ -6878,6 +6927,371 @@ BOOST_AUTO_TEST_CASE(PublishDataRejectsAMissingVerifierBeforeAnySideEffect)
   BOOST_CHECK_EQUAL(node->core().list().size(), 0U);
 }
 
+
+BOOST_AUTO_TEST_CASE(OrdinaryPublicationPreparesAndSignsTheProducerPayload)
+{
+  TempRoot temporary;
+  const ndn::Name servicePrefix(repo::RepoClient::DEFAULT_SERVICE_NAME);
+  const std::vector<std::string> operations{
+    "USER_STORAGE_GRANT", "USER_STORAGE_LIST", "USER_STORAGE_USAGE", "USER_STORAGE_DELETE",
+    "INSERT", "MANIFEST"};
+  BootstrapProfile profile;
+  profile.groupPrefix = "/ndnsf/spec265/ordinary/group";
+  profile.syncPrefix = "/ndnsf/spec265/ordinary/sync";
+  profile.userIdentity = "/test/user/spec265/ordinary";
+  profile.providerIdentity = "/test/provider/spec265/ordinary";
+  profile.userNode = ndn::Name(profile.userIdentity).append("user");
+  profile.providerNode = ndn::Name(profile.providerIdentity).append("provider");
+  profile.attributeAuthority = "/test/aa/spec265/ordinary";
+  profile.providerCount = 3;
+  profile.providerCanActAsUser = true;
+  profile.validateSvsPackets = true;
+  profile.serviceName = repoService(servicePrefix, operations.front());
+  for (std::size_t i = 1; i < operations.size(); ++i)
+    profile.additionalServices.push_back(repoService(servicePrefix, operations[i]));
+  NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() == EnvironmentStatus::Ready);
+  auto publisher = makeRepoPublisherUser(environment, 0, servicePrefix, operations, true);
+  const auto controller = profile.attributeAuthority;
+  environment.user().fetchPermissionsFromController(controller);
+  publisher->fetchPermissionsFromController(controller);
+  const auto statusNow = static_cast<uint64_t>(std::chrono::duration_cast<
+    std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+  const auto controllerCertificate = environment.keyChain().getPib().getIdentity(controller)
+    .getDefaultKey().getDefaultCertificate();
+  for (const auto& operation : operations) {
+    PolicyStatusData status;
+    status.setServiceName(repoService(servicePrefix, operation));
+    status.setControllerVersion(ControllerVersion{statusNow, 1});
+    status.setValidity(statusNow - 1000, statusNow + 120000);
+    status.setPolicyDigest("sha256:" + std::string(64, '0'));
+    status.setControllerCertificate(controllerCertificate.getName());
+    status.setAbePublicParametersName(environment.attributeAuthorityPublicParametersName());
+    status.setAbePublicParametersDigest(environment.attributeAuthorityPublicParametersDigest());
+    BOOST_REQUIRE(environment.user().installControllerStatus(status));
+    BOOST_REQUIRE(publisher->installControllerStatus(status));
+    for (std::size_t i = 0; i < environment.providerCount(); ++i)
+      BOOST_REQUIRE(environment.provider(i).installControllerStatus(status));
+  }
+  environment.pumpUntilWithAttributeAuthority([] { return false; });
+  BOOST_REQUIRE(environment.user().hasRequestScopedDefault());
+  BOOST_REQUIRE(publisher->hasRequestScopedDefault());
+
+  const auto producerIdentity = environment.provider(0).getName();
+  const repo::RepoArtifactTarget target{"/logical/spec265/ordinary",
+    environment.provider(1).getName().toUri(ndn::name::UriFormat::ALTERNATE),
+    servicePrefix.toUri(ndn::name::UriFormat::ALTERNATE)};
+  repo::StorageCapability capability;
+  capability.repoNode = target.repoNode;
+  capability.repoMode = "persistent";
+  capability.freeBytes = 4 * 1024 * 1024;
+  auto node = std::make_shared<repo::RepoNode>(servicePrefix, capability,
+    std::make_shared<repo::FilesystemRepoStoreBackend>(
+      (temporary.path() / "objects").string(), 4 * 1024 * 1024, 1024, "ordinary-payload",
+      repo::FilesystemRecoveryPolicy::KEEP_UNCONFIRMED),
+    target.repoNode, target.providerIdentity, (temporary.path() / "metadata.sqlite3").string());
+  node->registerServices(environment.provider(1));
+  node->registerOriginalDataServing(environment.providerFace(1));
+  // The Repo admits a manifest INSERT by fetching the Producer's root, pages and
+  // sources itself and validating the root signature, so it needs the production
+  // fetcher rather than a bare reference fetch.
+  node->setManifestPacketFetcher(
+    [&environment](const repo::RepoDataReference& reference,
+      const ndn_service_framework::SegmentManifestScope& scope,
+      std::chrono::steady_clock::time_point deadline, std::function<void()> requireCurrent) {
+      auto& actor = environment.provider(1);
+      const repo::detail::FaceDataReferenceFetcher fetch(
+        environment.providerFace(1), 1s, 10s);
+      return fetch.fetchManifest(reference, scope, deadline,
+        [&actor](const auto& wire, const auto& expected, auto expires) {
+          return actor.validateManifestRootUntil(wire, expected, expires);
+        }, std::move(requireCurrent), repo::detail::MAX_NAMED_PACKET_COUNT);
+    });
+  // Without production ingress the Provider never serves the request, which is the
+  // only reason an Owner grant would time out here.
+  environment.enableProductionIngressForTest();
+  environment.pumpUntilWithAttributeAuthority([&] {
+    return node->isOriginalDataServingReady();
+  });
+  BOOST_REQUIRE(node->isOriginalDataServingReady());
+
+  repo::PersistentRepoClientConfig config;
+  config.servicePrefix = servicePrefix;
+  config.providerScope = {ndn::Name(target.providerIdentity)};
+  config.dataOnly = true;
+  auto writer = repo::RepoClient::makePersistent(publisher, config);
+
+  std::vector<std::vector<uint8_t>> chunks;
+  for (std::uint8_t index = 0; index < 4; ++index)
+    chunks.push_back(std::vector<uint8_t>{index, static_cast<std::uint8_t>(index + 0x40)});
+  const auto objectPrefix = ndn::Name(producerIdentity).append("ordinary").append("payload");
+  const auto expectedRoot =
+    ndn::Name(objectPrefix).append("MANIFEST").toUri(ndn::name::UriFormat::ALTERNATE);
+
+  const auto ownerCall = [&](auto start) {
+    auto result = std::make_shared<std::promise<ResponseMessage>>();
+    auto ready = result->get_future();
+    environment.user().postToIo([start, result] {
+      try {
+        const auto requestId = start([result](const ndn::Name&) {
+          result->set_exception(std::make_exception_ptr(std::runtime_error("owner-call-timeout")));
+        }, [result](const ResponseMessage& response) { result->set_value(response); });
+        if (requestId.empty())
+          throw std::runtime_error("owner-call-not-admitted");
+      }
+      catch (...) { result->set_exception(std::current_exception()); }
+    });
+    const auto deadline = std::chrono::steady_clock::now() + 100s;
+    return runWithFacePump(environment, [&] {
+      if (ready.wait_until(deadline) != std::future_status::ready)
+        throw std::runtime_error("owner-call-callback-deadline");
+      return ready.get();
+    });
+  };
+
+  // The grant authorizes the root the payload will produce. That root is a function of
+  // the object prefix, so the Owner grants it before the manifest is signed.
+  const repo::RepoUserStorageGrantRequest grant{1, "ordinary-payload-grant",
+    producerIdentity.toUri(ndn::name::UriFormat::ALTERNATE), expectedRoot,
+    statusNow + 120000};
+  const auto grantResponse = ownerCall([&](auto timeout, auto complete) {
+    return repo::RepoClientCompat::requestUserStorageGrant(environment.user(), target,
+      grant, 60000, std::move(timeout), std::move(complete));
+  });
+  BOOST_REQUIRE_MESSAGE(grantResponse.getStatus(), grantResponse.getErrorInfo());
+  const auto grantPayload = grantResponse.getPayload();
+  const auto granted = repo::RepoUserStorageGrantReply::fromJson(
+    std::string(grantPayload.begin(), grantPayload.end()));
+  BOOST_CHECK_EQUAL(granted.grant.ownerIdentity,
+                    profile.userIdentity.toUri(ndn::name::UriFormat::ALTERNATE));
+
+  std::size_t drained = 0;
+  repo::RepoDataPublication publication;
+  repo::ProducerObjectSource object;
+  object.prefix = objectPrefix.toUri(ndn::name::UriFormat::ALTERNATE);
+  object.payloadBytes = 8;
+  object.nextPayload = [&](std::vector<uint8_t>& chunk) {
+    if (drained == chunks.size())
+      return false;
+    chunk = chunks[drained++];
+    return true;
+  };
+  publication.object = std::move(object);
+  publication.target = {target.repoNode, target.providerIdentity, target.servicePrefix};
+  publication.producerIdentity = producerIdentity.toUri();
+  publication.ownerIdentity = granted.grant.ownerIdentity;
+  publication.grantId = granted.grant.grantId;
+  publication.ownerEpoch = granted.grant.ownerEpoch;
+  publication.generation = 1;
+  repo::RepoOperationOptions options;
+  options.deadline = std::chrono::steady_clock::now() + 60s;
+  // No scope, no verifier, no packet geometry: the client signs the manifest for
+  // exactly the granted root and commits it.
+  const auto committed = runWithFacePump(environment, [&] {
+    return writer.publishData(publication, options);
+  });
+  BOOST_REQUIRE(committed.packetSet);
+  BOOST_CHECK_EQUAL(drained, chunks.size());
+  BOOST_CHECK_EQUAL(committed.packetSet->lifecycleState, "COMMITTED");
+  // The commit reports the canonical alternate spelling of the same name.
+  BOOST_CHECK(ndn::Name(committed.packetSet->objectName) == ndn::Name(expectedRoot));
+  BOOST_CHECK_EQUAL(ndn::Name(committed.packetSet->objectName)
+                      .toUri(ndn::name::UriFormat::ALTERNATE), expectedRoot);
+  const auto stored = node->core().getManifest(expectedRoot);
+  BOOST_CHECK_EQUAL(stored.lifecycleState, "COMMITTED");
+  BOOST_CHECK_GT(stored.packetNames.size(), chunks.size());
+
+  // A payload cannot be published under a Producer this client is not: the declared
+  // Producer must still own the object prefix, so it cannot simply be swapped.
+  repo::RepoDataPublication foreign = publication;
+  foreign.producerIdentity = ndn::Name(producerIdentity).append("other").toUri();
+  BOOST_CHECK_EXCEPTION(runWithFacePump(environment, [&] {
+    return writer.publishData(foreign, options);
+  }), std::invalid_argument, [](const auto& error) {
+    return std::string_view(error.what()) ==
+           "publishData producer does not own the object prefix";
+  });
+  // A Producer that does own the prefix but is not this client is refused too.
+  repo::RepoDataPublication notOwner = publication;
+  notOwner.producerIdentity = ndn::Name(producerIdentity).toUri();
+  notOwner.object->prefix =
+    ndn::Name(producerIdentity).append("ordinary").append("payload")
+      .toUri(ndn::name::UriFormat::ALTERNATE);
+  auto otherHandle = std::shared_ptr<ServiceUser>(&environment.user(), [](ServiceUser*) {});
+  auto otherWriter = repo::RepoClient::makePersistent(otherHandle, config);
+  BOOST_CHECK_EXCEPTION(runWithFacePump(environment, [&] {
+    return otherWriter.publishData(notOwner, options);
+  }), std::invalid_argument, [](const auto& error) {
+    return std::string_view(error.what()) ==
+           "publishData publishes only this client's own namespace";
+  });
+  // A declared size the payload does not reach is refused before any transport work.
+  repo::RepoDataPublication wrongSize = publication;
+  wrongSize.object->payloadBytes = 9;
+  std::size_t reDrained = 0;
+  wrongSize.object->nextPayload = [&](std::vector<uint8_t>& chunk) {
+    if (reDrained == chunks.size())
+      return false;
+    chunk = chunks[reDrained++];
+    return true;
+  };
+  const auto objectsBefore = node->core().list().size();
+  BOOST_CHECK_EXCEPTION(runWithFacePump(environment, [&] {
+    return writer.publishData(wrongSize, options);
+  }), std::invalid_argument, [](const auto& error) {
+    return std::string_view(error.what()) ==
+           "publishData payload size does not match its declaration";
+  });
+  BOOST_CHECK_EQUAL(node->core().list().size(), objectsBefore);
+
+  auto mixed = wrongSize;
+  mixed.packets.emplace();
+  reDrained = 0;
+  BOOST_CHECK_EXCEPTION(runWithFacePump(environment, [&] {
+    return writer.publishData(mixed, options);
+  }), std::invalid_argument, [](const auto& error) {
+    return std::string_view(error.what()) == "publishData requires exactly one publication source";
+  });
+  BOOST_CHECK_EQUAL(reDrained, 0U);
+
+  auto cancelled = options;
+  cancelled.requireCurrent = [] { throw std::runtime_error("ordinary-payload-cancelled"); };
+  BOOST_CHECK_EXCEPTION(runWithFacePump(environment, [&] {
+    return writer.publishData(wrongSize, cancelled);
+  }), std::runtime_error, [](const auto& error) {
+    return std::string_view(error.what()) == "ordinary-payload-cancelled";
+  });
+  BOOST_CHECK_EQUAL(reDrained, 0U);
+  BOOST_CHECK_EQUAL(node->core().list().size(), objectsBefore);
+
+  // A grant for a different root cannot authorize this payload: the client signs the
+  // manifest its payload produces, and the Repo rejects a binding that names another.
+  const auto otherRoot = ndn::Name(producerIdentity).append("ordinary").append("other")
+    .append("MANIFEST").toUri(ndn::name::UriFormat::ALTERNATE);
+  const repo::RepoUserStorageGrantRequest otherGrant{1, "ordinary-other-grant",
+    producerIdentity.toUri(ndn::name::UriFormat::ALTERNATE), otherRoot, statusNow + 120000};
+  const auto otherGrantResponse = ownerCall([&](auto timeout, auto complete) {
+    return repo::RepoClientCompat::requestUserStorageGrant(environment.user(), target,
+      otherGrant, 60000, std::move(timeout), std::move(complete));
+  });
+  BOOST_REQUIRE_MESSAGE(otherGrantResponse.getStatus(), otherGrantResponse.getErrorInfo());
+  const auto otherGrantPayload = otherGrantResponse.getPayload();
+  const auto otherGranted = repo::RepoUserStorageGrantReply::fromJson(
+    std::string(otherGrantPayload.begin(), otherGrantPayload.end()));
+  std::size_t thirdDrained = 0;
+  repo::RepoDataPublication mismatched = publication;
+  thirdDrained = 0;
+  mismatched.object->nextPayload = [&](std::vector<uint8_t>& chunk) {
+    if (thirdDrained == chunks.size())
+      return false;
+    chunk = chunks[thirdDrained++];
+    return true;
+  };
+  mismatched.grantId = otherGranted.grant.grantId;
+  mismatched.ownerEpoch = otherGranted.grant.ownerEpoch;
+  mismatched.ownerIdentity = otherGranted.grant.ownerIdentity;
+  const auto objectsBeforeMismatch = node->core().list().size();
+  BOOST_CHECK_THROW(runWithFacePump(environment, [&] {
+    return writer.publishData(mismatched, options);
+  }), std::runtime_error);
+  BOOST_CHECK_EQUAL(node->core().list().size(), objectsBeforeMismatch);
+
+  // Declaring a digest the payload does not have is refused before signing.
+  std::size_t fourthDrained = 0;
+  repo::RepoDataPublication wrongDigest = publication;
+  wrongDigest.object->payloadDigest = "sha256:" + std::string(64, 'a');
+  wrongDigest.object->nextPayload = [&](std::vector<uint8_t>& chunk) {
+    if (fourthDrained == chunks.size())
+      return false;
+    chunk = chunks[fourthDrained++];
+    return true;
+  };
+  BOOST_CHECK_EXCEPTION(runWithFacePump(environment, [&] {
+    return writer.publishData(wrongDigest, options);
+  }), std::invalid_argument, [](const auto& error) {
+    return std::string_view(error.what()) ==
+           "publishData payload does not match its declared digest";
+  });
+  BOOST_CHECK_EQUAL(node->core().list().size(), objectsBeforeMismatch);
+
+  // An object prefix at or above the Producer identity is refused: a Producer signs
+  // its own namespace and cannot claim a broader one.
+  std::size_t fifthDrained = 0;
+  repo::RepoDataPublication tooWide = publication;
+  tooWide.object->prefix = producerIdentity.toUri(ndn::name::UriFormat::ALTERNATE);
+  tooWide.object->nextPayload = [&](std::vector<uint8_t>& chunk) {
+    if (fifthDrained == chunks.size())
+      return false;
+    chunk = chunks[fifthDrained++];
+    return true;
+  };
+  BOOST_CHECK_EXCEPTION(runWithFacePump(environment, [&] {
+    return writer.publishData(tooWide, options);
+  }), std::invalid_argument, [](const auto& error) {
+    return std::string_view(error.what()) ==
+           "publishData producer does not own the object prefix";
+  });
+
+  const SegmentManifestScope preservedScope{
+    producerIdentity, ndn::Name(producerIdentity).append("ordinary").append("preserved")};
+  std::vector<ndn::Data> originals;
+  for (const auto* suffix : {"meta", "weights"}) {
+    ndn::Data data(ndn::Name(preservedScope.objectPrefix).append(suffix));
+    data.setContent(ndn::Buffer{0x12, 0x34});
+    environment.keyChain().sign(data, ndn::security::signingByIdentity(producerIdentity));
+    originals.push_back(std::move(data));
+  }
+  auto prepared = runWithFacePump(environment, [&] {
+    return publisher->preparePreservedManifestPublication(preservedScope,
+      {2, 64 * 1024, 2}, originals);
+  });
+  const auto preservedRoot = preservedScope.rootName().toUri(ndn::name::UriFormat::ALTERNATE);
+  const repo::RepoUserStorageGrantRequest preservedGrantRequest{1, "ordinary-preserved-grant",
+    producerIdentity.toUri(ndn::name::UriFormat::ALTERNATE), preservedRoot,
+    statusNow + 120000};
+  const auto preservedGrantResponse = ownerCall([&](auto timeout, auto complete) {
+    return repo::RepoClientCompat::requestUserStorageGrant(environment.user(), target,
+      preservedGrantRequest, 60000, std::move(timeout), std::move(complete));
+  });
+  BOOST_REQUIRE_MESSAGE(preservedGrantResponse.getStatus(), preservedGrantResponse.getErrorInfo());
+  const auto grantWire = preservedGrantResponse.getPayload();
+  const auto preservedGrant = repo::RepoUserStorageGrantReply::fromJson(
+    std::string(grantWire.begin(), grantWire.end())).grant;
+
+  const auto request = repo::makeManifestInsertRequest(prepared, producerIdentity,
+    std::string(64, 'b'), 1, {1, preservedGrant.ownerIdentity,
+    preservedGrant.grantId, preservedGrant.ownerEpoch});
+  const auto& manifest = *request.reference.packetSetMetadata;
+  repo::RepoDataPublication indexed;
+  indexed.target = publication.target;
+  indexed.producerIdentity = publication.producerIdentity;
+  indexed.ownerIdentity = preservedGrant.ownerIdentity;
+  indexed.grantId = preservedGrant.grantId;
+  indexed.ownerEpoch = preservedGrant.ownerEpoch;
+  indexed.generation = 1;
+  indexed.idempotencyKey = request.operationId;
+  indexed.segmentManifest = std::make_shared<const SegmentManifestScope>(preservedScope);
+  indexed.packets.emplace();
+  indexed.packets->packetNames = manifest.packetNames;
+  indexed.packets->packetOffsets = manifest.packetOffsets;
+  indexed.packets->expectedWireBytes = manifest.size;
+  indexed.packets->expectedDigest = "sha256:" + manifest.sha256;
+  const auto indexedResult = runWithFacePump(environment, [&] {
+    return writer.publishPreparedManifest(indexed, prepared, options);
+  });
+  BOOST_REQUIRE(indexedResult.packetSet);
+  BOOST_CHECK_EQUAL(indexedResult.packetSet->lifecycleState, "COMMITTED");
+  for (const auto& packet : originals) {
+    const auto& wire = packet.wireEncode();
+    BOOST_CHECK(node->core().getDataPacket(packet.getName().toUri()) ==
+                std::vector<uint8_t>(wire.begin(), wire.end()));
+  }
+  // The committed object survives the negative cases and still reads back.
+  const auto reread = node->core().getManifest(expectedRoot);
+  BOOST_CHECK_EQUAL(reread.lifecycleState, "COMMITTED");
+  BOOST_CHECK_EQUAL(reread.sha256, stored.sha256);
+}
 
 BOOST_AUTO_TEST_CASE(CloseWhileAnOperationWaitsReportsTheTruth)
 {

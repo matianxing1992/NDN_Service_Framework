@@ -19,12 +19,17 @@ signatures are opaque storage bytes: consumers validate their original signature
 application context independently. NDNSF control-message authentication and authorization remain
 required. Repo stores and serves the original Data unchanged. Independent requests fetch and hash
 concurrently; shared storage admission and commit retain transaction synchronization.
-Opt-in schema 3 (`RPOI3`) additionally authenticates the Producer's signed segment-manifest root
-and verifies each original packet against its committed wire digest before inserting the set.
-For a Repo with schema 4 support, the caller can set `RepoDataPublication::compactSegmentManifestInsert`
-on a segment-manifest publication. `RPOI4` sends the source count and existing object, binding, grant,
-and digest fields. Repo derives names from the bounded count and object prefix, confirms them against
-the signed root and authenticated packets, and derives offsets from the original wires before storage.
+The ordinary native `RepoClient::publishData` input `ProducerObjectSource` prepares a signed
+segment-manifest root and uses indexed `RPOI3` by default. Supply one immutable object prefix below
+the current Producer, the declared payload bytes, and a bounded source of two or more chunks.
+The client verifies the declared size and optional digest before signing or seeking a write grant.
+An already signed packet set can use a preserved manifest with `RPOI3` when the original names lie
+under the manifest object prefix. The signed root and index bind the original wires. Consumers
+that require the preserved packets' original certificate signatures still validate them.
+For generated segment names, the caller can select `compactSegmentManifestInsert` on a Repo that
+supports schema 4. `RPOI4` sends the source count and object, binding, grant, and digest fields.
+Repo derives the names and offsets and checks them against the signed root and original wires.
+Exact-packet callers without a manifest scope continue to use the original publishing contract.
 Owner metadata schema 17 records the admission mode and the manifest binding. An RPOI3 or RPOI4
 claim becomes visible after the current grant and Producer proof pass the final transaction check.
 After restart, unfinished manifest writes and unclassified older writes stay hidden and charged.

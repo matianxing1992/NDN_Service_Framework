@@ -398,7 +398,7 @@ encodeDataReferenceRequest(const RepoDataReference& reference)
 namespace {
 
 uint32_t
-validateSegmentManifestInsert(const RepoDataReference& reference)
+validateSegmentManifestInsert(const RepoDataReference& reference, bool compact = false)
 {
   using ndn_service_framework::SegmentManifestScope;
   using ndn_service_framework::SegmentManifestVerifier;
@@ -411,14 +411,17 @@ validateSegmentManifestInsert(const RepoDataReference& reference)
       ndn::Name(reference.objectName) != names.rootName()) {
     throw std::invalid_argument("repo-segment-manifest-insert-layout-invalid");
   }
-  const ndn::Name last(metadata.packetNames.back());
-  if (last.empty() || !last.at(-1).isSegment() ||
-      last.at(-1).toSegment() >= SegmentManifestVerifier::MAX_SOURCE_PACKETS) {
-    throw std::invalid_argument("repo-segment-manifest-insert-source-count-invalid");
+  // The indexed request includes the page names. The signed root later
+  // authenticates the exact layout, names and wire sizes.
+  const auto entries = static_cast<uint32_t>(metadata.packetNames.size() - 1);
+  uint32_t pages = 0;
+  while (pages < entries && ndn::Name(metadata.packetNames[1 + pages]) == names.pageName(pages)) {
+    ++pages;
   }
-  const auto count = static_cast<uint32_t>(1 + last.at(-1).toSegment());
-  const auto pages = SegmentManifestVerifier::pageCountFor(count);
-  if (count < 2 || metadata.packetNames.size() != 1 + pages + count) {
+  const auto count = entries - pages;
+  if (count < 2 || count > SegmentManifestVerifier::MAX_SOURCE_PACKETS ||
+      (pages != SegmentManifestVerifier::pageCountFor(count) &&
+       (compact || pages != SegmentManifestVerifier::pageCountFor(count, true)))) {
     throw std::invalid_argument("repo-segment-manifest-insert-source-count-invalid");
   }
   auto remainingNameBytes = detail::MAX_NAMED_PACKET_NAME_BYTES;
@@ -446,10 +449,10 @@ validateSegmentManifestInsert(const RepoDataReference& reference)
   for (uint32_t i = 0; i < count; ++i) {
     const auto encoded = sourcePrefix + ndn::name::Component::fromSegment(i).toUri(canonical);
     const auto& text = metadata.packetNames[1 + pages + i];
-    if (text != encoded && ndn::Name(text) != names.sourceName(i)) {
+    if (compact && text != encoded && ndn::Name(text) != names.sourceName(i)) {
       throw std::invalid_argument("repo-segment-manifest-insert-source-name-invalid");
     }
-    chargeName(encoded.size());
+    chargeName(text.size());
   }
   return count;
 }
@@ -584,7 +587,7 @@ encodeUserStorageInsertRequest(const RepoUserStorageInsertRequest& request)
   }
   request.reference.validateExactPacketSet();
   const auto sourceCount = request.segmentManifestBinding
-    ? validateSegmentManifestInsert(request.reference) : 0;
+    ? validateSegmentManifestInsert(request.reference, request.schemaVersion == 4) : 0;
   const auto reference = [&] {
     if (request.schemaVersion != 4) {
       return request.reference.toJson();

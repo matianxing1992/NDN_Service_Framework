@@ -51,14 +51,30 @@ public:
           ndn::span<const ndn::ConstBufferPtr> sources, ndn::span<const uint8_t> applicationManifest,
           ndn::time::milliseconds freshness);
 
+  /** Prepare a manifest that keeps the Producer's own packets.
+   *
+   * Version 2 exists for objects whose packet names and signatures are part of the
+   * application contract: model artifacts and protected KV checkpoints carry
+   * typed name labels and per-packet Producer certificates. The sources are not
+   * renamed or re-signed; the manifest only adds the root and page index over the
+   * exact wires it was handed. */
+  static ManifestPublication
+  preserve(ndn::security::KeyChain& keyChain, const ndn::security::SigningInfo& signer,
+           const SegmentManifestScope& scope, const SegmentManifestLimits& limits,
+           ndn::span<const ndn::Data> sources, ndn::span<const uint8_t> applicationManifest,
+           ndn::time::milliseconds freshness);
+
   const SegmentManifestScope& scope() const { return m_scope; }
   const std::vector<ndn::Data>& packets() const { return m_packets; }
+  /** True when the manifest preserved the Producer's packets (version 2). */
+  bool preservesOriginalPackets() const { return m_preservesSources; }
 
 private:
   explicit ManifestPublication(SegmentManifestScope scope);
 
   SegmentManifestScope m_scope;
   std::vector<ndn::Data> m_packets;
+  bool m_preservesSources = false;
 };
 
 /** A successful checked root and a fence tied to its validator's current trust state. */
@@ -91,16 +107,20 @@ public:
   static constexpr uint32_t MAX_SOURCE_PACKETS = 4096;
   static constexpr uint32_t SOURCE_PACKETS_PER_PAGE = 128;
   static bool hasRootContent(const ndn::Data& data);
-  static constexpr uint32_t pageCountFor(uint32_t sourceCount)
+  static constexpr uint32_t PRESERVED_SOURCE_PACKETS_PER_PAGE = 64;
+
+  static constexpr uint32_t pageCountFor(uint32_t sourceCount, bool preserved = false)
   {
-    return sourceCount <= SOURCE_PACKETS_PER_PAGE ? 0 :
-      1 + (sourceCount - 1) / SOURCE_PACKETS_PER_PAGE;
+    const auto pageSize = preserved ? PRESERVED_SOURCE_PACKETS_PER_PAGE : SOURCE_PACKETS_PER_PAGE;
+    return sourceCount <= SOURCE_PACKETS_PER_PAGE ? 0 : 1 + (sourceCount - 1) / pageSize;
   }
 
   SegmentManifestVerifier(ValidatedManifestRoot root, const SegmentManifestScope& scope,
                           const SegmentManifestLimits& limits);
 
   ndn::span<const uint8_t> applicationManifest() const;
+  /** True when the root was produced by preserve(): sources keep the Producer names. */
+  bool preservesOriginalPackets() const { return m_preservesSources; }
   uint32_t sourceCount() const { return static_cast<uint32_t>(m_sources.size()); }
   uint32_t pageCount() const { return static_cast<uint32_t>(m_pages.size()); }
   bool isCurrent() const { return m_root.isCurrent(); }
@@ -121,13 +141,24 @@ private:
   static Record record(const ndn::Data& data);
   static ndn::Name fullName(ndn::Name name, const Record& record);
   static bool matches(const ndn::Data& data, const ndn::Name& fullName, const Record& record);
+
+  /** One indexed source: its full wire, name and digest. */
+  struct SourceEntry
+  {
+    Record record;
+    ndn::Name name;
+  };
+
+  friend ManifestPublication;
   void requireCurrent() const;
 
   ValidatedManifestRoot m_root;
   SegmentManifestScope m_scope;
   ndn::span<const uint8_t> m_applicationManifest;
   std::vector<Record> m_pages;
-  std::vector<std::optional<Record>> m_sources;
+  std::vector<std::optional<SourceEntry>> m_sources;
+  /// Version 2: sources keep their Producer names and certificate signatures.
+  bool m_preservesSources = false;
   uint64_t m_sourceWireBytes = 0;
   uint64_t m_indexedSourceWireBytes = 0;
   uint32_t m_indexedPages = 0;

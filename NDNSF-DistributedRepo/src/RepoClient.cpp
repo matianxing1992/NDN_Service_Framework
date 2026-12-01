@@ -1031,7 +1031,12 @@ RepoClient::fetchOriginalDataPacketSetFromUserStorage(
     }
     const auto sourcePrefix = segmentManifest->sourceName(0).getPrefix(-1).toUri(canonical) + '/';
     for (uint32_t segment = 0; segment < manifestProof->sourceCount(); ++segment) {
-      append(sourcePrefix + ndn::name::Component::fromSegment(segment).toUri(canonical));
+      if (manifestProof->preservesOriginalPackets()) {
+        append(manifestProof->sourceFullName(segment).getPrefix(-1).toUri(canonical));
+      }
+      else {
+        append(sourcePrefix + ndn::name::Component::fromSegment(segment).toUri(canonical));
+      }
     }
     const auto reconstructed = manifest.toJson();
     if (reconstructed.size() != initialClaim.object.manifestBytes ||
@@ -1358,7 +1363,7 @@ commitOriginalPacketPublication(
         (!request.segmentManifestBinding && !verifyProducerSignature(data)))
       throw std::invalid_argument("repo-original-publication-packet-invalid");
     const bool isSource = publication->proof && i > publication->proof->pageCount();
-    if (!isSource &&
+    if ((!isSource || publication->proof->preservesOriginalPackets()) &&
         !publication->index.emplace(name.deepCopy(), std::make_pair(i, wire.size())).second)
       throw std::invalid_argument("repo-original-publication-packet-invalid");
     current();
@@ -1462,7 +1467,8 @@ commitOriginalPacketPublication(
             }
             size_t packetIndex;
             size_t packetBytes;
-            if (state->proof && name.size() == state->sourcePrefix.size() + 1 &&
+            if (state->proof && !state->proof->preservesOriginalPackets() &&
+                name.size() == state->sourcePrefix.size() + 1 &&
                 state->sourcePrefix.isPrefixOf(name) && name[-1].isSegment()) {
               uint64_t segment;
               try {
@@ -3673,6 +3679,128 @@ RepoClient::publishPreparedManifest(const RepoDataPublication& input, RepoPrepar
 }
 
 RepoPublishResult
+RepoClient::publishProducerObject(const RepoDataPublication& input,
+                                 const RepoOperationOptions& options)
+{
+  const auto& object = *input.object;
+  if (!object.nextPayload || object.payloadBytes == 0 || object.payloadBytes > REPO_USER_STORAGE_OBJECT_MAX_BYTES ||
+      object.prefix.empty()) {
+    throw std::invalid_argument("publishData requires a bounded producer payload");
+  }
+  const ndn::Name producer(input.producerIdentity);
+  const ndn::Name objectPrefix(object.prefix);
+  // A Producer signs its own namespace, so the object must sit strictly below it and
+  // the publishing User must be that Producer.
+  if (producer.empty() || !producer.isPrefixOf(objectPrefix) || producer == objectPrefix)
+    throw std::invalid_argument("publishData producer does not own the object prefix");
+  if (m_impl->user->getName() != producer)
+    throw std::invalid_argument("publishData publishes only this client's own namespace");
+
+  // Read the payload once: the signed manifest carries exactly these bytes, so a
+  // source drained twice would sign one set and send another.
+  const auto maxSources =
+    static_cast<std::size_t>(ndn_service_framework::SegmentManifestVerifier::MAX_SOURCE_PACKETS);
+  std::vector<ndn::ConstBufferPtr> segments;
+  std::uint64_t payloadBytes = 0;
+  ndn::util::Sha256 payloadDigest;
+  while (true) {
+    requireLiveDeadline(options.deadline, "publishData");
+    if (options.requireCurrent) options.requireCurrent();
+    std::vector<uint8_t> chunk;
+    if (!object.nextPayload(chunk))
+      break;
+    if (chunk.empty() || chunk.size() > ndn::MAX_NDN_PACKET_SIZE)
+      throw std::invalid_argument("publishData payload chunk exceeds its bound");
+    if (chunk.size() > object.payloadBytes - payloadBytes)
+      throw std::invalid_argument("publishData payload size does not match its declaration");
+    if (segments.size() == maxSources)
+      throw std::invalid_argument("publishData payload needs one manifest-sized group");
+    payloadBytes += chunk.size();
+    payloadDigest.update(ndn::span<const uint8_t>(chunk.data(), chunk.size()));
+    segments.push_back(std::make_shared<const ndn::Buffer>(chunk.begin(), chunk.end()));
+  }
+  requireLiveDeadline(options.deadline, "publishData");
+  if (options.requireCurrent) options.requireCurrent();
+  if (payloadBytes == 0 || payloadBytes != object.payloadBytes)
+    throw std::invalid_argument("publishData payload size does not match its declaration");
+  if (!object.payloadDigest.empty()) {
+    const auto actual = toLowerHex(payloadDigest.toString());
+    const auto declared = canonicalSha256Digest(object.payloadDigest);
+    if (declared != "sha256:" + actual)
+      throw std::invalid_argument("publishData payload does not match its declared digest");
+  }
+  if (segments.size() < 2)
+    throw std::invalid_argument("publishData payload needs one manifest-sized group");
+
+  ndn_service_framework::SegmentManifestScope scope{producer, objectPrefix};
+  {
+    // Same binding a caller-packed scope computes, so an internally prepared
+    // publication and an explicit one describe one transport identity.
+    const auto& encodedPrefix = scope.objectPrefix.wireEncode();
+    ndn::util::Sha256 hasher;
+    hasher.update(ndn::span<const uint8_t>(encodedPrefix.data(), encodedPrefix.size()));
+    const auto digest = hasher.computeDigest();
+    std::copy(digest->begin(), digest->end(), scope.bindingDigest.begin());
+  }
+  const auto sourceCount = static_cast<std::uint32_t>(segments.size());
+  auto prepared = std::make_unique<ndn_service_framework::ManifestPublication>(
+    m_impl->user->prepareManifestPublication(scope,
+      {sourceCount, REPO_USER_STORAGE_OBJECT_MAX_BYTES, sourceCount}, segments, {},
+      ndn::time::seconds(60)));
+  const auto& publication = *prepared;
+
+  // The grant authorizes the root this publication will produce. That root is a
+  // function of the object prefix alone, so it is known before anything is signed:
+  // a caller therefore never has to prepare first just to learn the name.
+  const auto rootName = publication.scope().rootName().toUri(ndn::name::UriFormat::ALTERNATE);
+  auto grant = input.grantId;
+  auto ownerIdentity = input.ownerIdentity;
+  auto ownerEpoch = input.ownerEpoch;
+  if (grant.empty()) {
+    RepoWriteAuthorization authorization;
+    authorization.target = input.target;
+    authorization.writerIdentity = producer.toUri(ndn::name::UriFormat::ALTERNATE);
+    authorization.objectName = rootName;
+    authorization.grantId = "publish-" + rootName;
+    authorization.expiresAtMs = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count()) +
+      static_cast<std::uint64_t>(std::max(1, remainingMs(options.deadline)));
+    const auto issued = authorizeWrite(authorization, options);
+    grant = issued.grantId;
+    ownerIdentity = issued.ownerIdentity;
+    ownerEpoch = issued.ownerEpoch;
+  }
+
+  auto request = makeManifestInsertRequest(publication, producer,
+    input.idempotencyKey.empty() ? "publish-" + rootName : input.idempotencyKey,
+    input.generation == 0 ? 1 : input.generation,
+    RepoUserStorageBinding{1, ownerIdentity, grant, ownerEpoch});
+  request.schemaVersion = input.compactSegmentManifestInsert ? 4 : 3;
+  if (publication.packets().size() != request.reference.packetSetMetadata->packetNames.size())
+    throw std::logic_error("prepared manifest and its index disagree");
+
+  constexpr int PUBLICATION_ACK_COLLECTION_MS = 1000;
+  const auto target = m_impl->target(input.target);
+  const auto manifest = commitOriginalPacketPublication(
+    *m_impl->user, target, request, {}, {}, PUBLICATION_ACK_COLLECTION_MS,
+    remainingMs(options.deadline), options.requireCurrent, prepared.get(), &prepared,
+    nullptr, m_impl->retainedWriterWireBytes);
+  RepoPublishResult result;
+  RepoPacketSetResult committedSet;
+  committedSet.objectName = manifest.objectName;
+  committedSet.packetNames = manifest.packetNames;
+  committedSet.wireBytes = manifest.size;
+  committedSet.wireDigest = canonicalSha256Digest("sha256:" + manifest.sha256);
+  committedSet.generation = manifest.generation;
+  committedSet.operationId = manifest.operationId;
+  committedSet.lifecycleState = manifest.lifecycleState;
+  result.packetSet = std::move(committedSet);
+  result.state = RepoPublishState::COMMITTED;
+  return result;
+}
+
+RepoPublishResult
 RepoClient::publishDataImpl(const RepoDataPublication& input,
                             const ndn_service_framework::ManifestPublication* prepared,
                             const RepoOperationOptions& options,
@@ -3687,15 +3815,18 @@ RepoClient::publishDataImpl(const RepoDataPublication& input,
     throw RepoClientError("UNSUPPORTED",
                           "original-Data publication requires a persistent client",
                           "publishData");
-  if (!input.segmentManifest)
-    requireWireVerifier(input.verifyWire, "publishData");
   if (input.producerIdentity.empty())
     throw std::invalid_argument("publishData requires the Producer namespace");
-  if (input.object)
-    throw RepoClientError(
-      "UNSUPPORTED",
-      "publishData transfers caller packets; an opaque producer-object source is not a "
-      "publication path", "publishData");
+  // Ordinary publication: the Producer hands over its application payload and the
+  // client prepares and signs the Segment Manifest that carries it. The grant must
+  // name the root this preparation produces, so preparation happens before INSERT.
+  if (input.object) {
+    if (input.packets || prepared || input.segmentManifest || input.packetSetManifest)
+      throw std::invalid_argument("publishData requires exactly one publication source");
+    return publishProducerObject(input, options);
+  }
+  if (!input.segmentManifest)
+    requireWireVerifier(input.verifyWire, "publishData");
   if (!input.packets || (!prepared && !input.packets->next))
     throw std::invalid_argument("publishData requires a packet source");
   if (prepared && (!input.segmentManifest || input.packets->next))
@@ -3981,7 +4112,13 @@ RepoClient::fetchData(const RepoDataFetch& input,
                           "fetchData");
   if (input.operationLifetime && (input.ownerClaim || input.manifestBound))
     throw RepoClientError("UNSUPPORTED", "owner lease requires a named packet read", "fetchData");
-  if (!input.ownerClaim || !input.ownerClaim->segmentManifest)
+  // A caller that supplies the manifest scope asks the client to check the root,
+  // pages and segments itself. Only the historical exact-packet paths still need a
+  // caller-owned per-packet verifier.
+  const bool scopedManifest = input.ownerClaim
+    ? bool(input.ownerClaim->segmentManifest)
+    : input.manifestBound && bool(input.manifestBound->segmentManifest);
+  if (!scopedManifest)
     requireWireVerifier(input.verifyWire, "fetchData");
   requireLiveDeadline(options.deadline, "fetchData");
   if (input.ownerClaim) {
@@ -4036,11 +4173,23 @@ RepoClient::fetchData(const RepoDataFetch& input,
     const auto verifier = input.verifyWire;
     const auto verifyPacket = [verifier](const ndn::Data& packet) {
       const auto& wire = packet.wireEncode();
-      return (*verifier)(std::vector<uint8_t>(wire.begin(), wire.end()));
+      return verifier && (*verifier)(std::vector<uint8_t>(wire.begin(), wire.end()));
     };
+    // The scope the caller attached to the committed manifest decides the transport
+    // path: a scoped read is verified from the Producer root, an unscoped historical
+    // read keeps its per-packet verifier.
+    const auto scope = bound.segmentManifest
+      ? std::optional(*bound.segmentManifest) : std::nullopt;
+    if (scope) {
+      if (scope->producer != ndn::Name(bound.producerIdentity) ||
+          scope->rootName() != ndn::Name(reference.objectName)) {
+        throw std::invalid_argument(
+          "manifestBound received a scope that does not match the committed manifest");
+      }
+    }
     auto wires = RepoClientCompat::fetchOriginalDataPacketSet(
       *m_impl->user, reference, verifyPacket, remainingMs(options.deadline), limits,
-      options.requireCurrent);
+      options.requireCurrent, scope);
     RepoDataFetchResult result;
     // The caller's own manifest is a commitment, so report what was checked instead of
     // handing back bytes with no verdict: the ordered-wire digest and the declared size.

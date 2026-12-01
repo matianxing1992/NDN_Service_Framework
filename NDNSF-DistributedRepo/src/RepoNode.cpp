@@ -1008,6 +1008,14 @@ RepoNode::enqueuePublishOperation(const std::string& operationId)
 }
 
 void
+RepoNode::requirePublishWorkerRunning() const
+{
+  if (m_stopPublishWorker.load(std::memory_order_acquire)) {
+    throw std::runtime_error("repo-publish-worker-stopping");
+  }
+}
+
+void
 RepoNode::runPublishOperationWorker()
 {
   constexpr auto RetryBackoff = std::chrono::seconds(5);
@@ -1016,9 +1024,10 @@ RepoNode::runPublishOperationWorker()
     {
       std::unique_lock<std::mutex> lock(m_publishWorkerMutex);
       m_publishWorkerWake.wait(lock, [this] {
-        return m_stopPublishWorker || !m_publishQueue.empty();
+        return m_stopPublishWorker.load(std::memory_order_acquire) ||
+               !m_publishQueue.empty();
       });
-      if (m_stopPublishWorker) return;
+      if (m_stopPublishWorker.load(std::memory_order_acquire)) return;
       operationId = std::move(m_publishQueue.front());
       m_publishQueue.pop_front();
       m_publishQueued.erase(operationId);
@@ -1038,7 +1047,7 @@ RepoNode::runPublishOperationWorker()
     {
       std::unique_lock<std::mutex> lock(m_publishWorkerMutex);
       if (m_publishWorkerWake.wait_for(lock, RetryBackoff, [this] {
-            return m_stopPublishWorker;
+            return m_stopPublishWorker.load(std::memory_order_acquire);
           })) {
         return;
       }
@@ -1177,12 +1186,28 @@ RepoNode::runPublishOperationPass(const std::string& operationId)
     return false;
   }
 
+  // A pass interrupted by shutdown did not get a Repo verdict. Record that the
+  // target is still pending so the next start replays it instead of treating the
+  // interruption as a rejection or as an exhausted retry.
+  const auto restoreInterruptedTarget = [&] (auto& targetStatus,
+                                             uint32_t previousAttemptCount) {
+    targetStatus.state = "QUEUED";
+    targetStatus.attemptCount = previousAttemptCount;
+    targetStatus.failureCode.clear();
+    targetStatus.receipt.reset();
+    targetStatus.updatedAtMs = nowMilliseconds();
+  };
+
   bool ownerSourceFailed = false;
   bool deferredForBootstrap = false;
   bool retryForUncertainOutcome = false;
   for (size_t index = 0; index < status.targets.size(); ++index) {
+    // Each pending target costs one bounded request and they are serial, so a pass
+    // can outlast any fixed join bound. Shutdown must be observable between them.
+    if (m_stopPublishWorker.load(std::memory_order_acquire)) return false;
     auto& targetStatus = status.targets[index];
     if (!isPublishTargetPending(targetStatus)) continue;
+    const uint32_t previousAttemptCount = targetStatus.attemptCount;
     if (targetStatus.target == status.seed) {
       // The seed receipt is the acceptance barrier and is never re-written by
       // its own placement worker.
@@ -1215,7 +1240,6 @@ RepoNode::runPublishOperationPass(const std::string& operationId)
       continue;
     }
 
-    const uint32_t previousAttemptCount = targetStatus.attemptCount;
     const bool reconcilingPriorAttempt = previousAttemptCount != 0;
     if (previousAttemptCount >= 65535) {
       targetStatus.state = "FAILED";
@@ -1256,11 +1280,19 @@ RepoNode::runPublishOperationPass(const std::string& operationId)
           response = RepoClientCompat::requestSelectedService(
             *m_publishUser, providerIdentity, serviceName,
             write.toWire(m_artifactLimits), m_publishAckCollectionTimeMs,
-            m_publishRequestTimeoutMs, requestMayHaveBeenEmitted);
+            m_publishRequestTimeoutMs, requestMayHaveBeenEmitted,
+            [this] { requirePublishWorkerRunning(); });
         }
         else {
           uint64_t offset = 0;
           while (offset < status.reference.sizeBytes) {
+            if (m_stopPublishWorker.load(std::memory_order_acquire)) {
+              restoreInterruptedTarget(targetStatus, previousAttemptCount);
+              status.targets[index] = targetStatus;
+              m_artifactMetadataStore->updatePublishOperationTarget(
+                operationId, targetStatus, targetStatus.updatedAtMs);
+              return false;
+            }
             const auto length = std::min<uint64_t>(
               chunkBytes, status.reference.sizeBytes - offset);
             readingSeed = true;
@@ -1283,7 +1315,8 @@ RepoNode::runPublishOperationPass(const std::string& operationId)
             const auto staged = RepoClientCompat::requestSelectedService(
               *m_publishUser, providerIdentity, rangeService,
               write.toWire(m_artifactLimits), m_publishAckCollectionTimeMs,
-              m_publishRequestTimeoutMs, requestMayHaveBeenEmitted);
+              m_publishRequestTimeoutMs, requestMayHaveBeenEmitted,
+            [this] { requirePublishWorkerRunning(); });
             if (std::string(staged.begin(), staged.end()) != "staged") {
               throw std::runtime_error(
                 "repo-target-range-stage-invalid: selected Repo returned an unexpected stage response");
@@ -1305,7 +1338,8 @@ RepoNode::runPublishOperationPass(const std::string& operationId)
           response = RepoClientCompat::requestSelectedService(
             *m_publishUser, providerIdentity, commitService,
             commit.toWire(m_artifactLimits), m_publishAckCollectionTimeMs,
-            m_publishRequestTimeoutMs, requestMayHaveBeenEmitted);
+            m_publishRequestTimeoutMs, requestMayHaveBeenEmitted,
+            [this] { requirePublishWorkerRunning(); });
         }
 
         const std::string receiptWire(response.begin(), response.end());
@@ -1327,7 +1361,10 @@ RepoNode::runPublishOperationPass(const std::string& operationId)
         targetStatus.updatedAtMs = targetStatus.receipt->completedAtMs;
       }
       catch (const std::exception& error) {
-        if (readingSeed) {
+        if (m_stopPublishWorker.load(std::memory_order_acquire)) {
+          restoreInterruptedTarget(targetStatus, previousAttemptCount);
+        }
+        else if (readingSeed) {
           ownerSourceFailed = true;
           targetStatus.state = "FAILED";
           targetStatus.failureCode = "repo-seed-source-invalid";

@@ -11967,6 +11967,38 @@ namespace ndn_service_framework
     return validator->validateManifestRootUntil(wire, scope, deadline);
   }
 
+  ManifestPublication
+  ServiceUser::prepareManifestPublication(const SegmentManifestScope& scope,
+    const SegmentManifestLimits& limits, ndn::span<const ndn::ConstBufferPtr> sources,
+    ndn::span<const uint8_t> applicationManifest, ndn::time::milliseconds freshness)
+  {
+    // The User signs with its own identity, so it must not prepare a group under a
+    // namespace it does not hold.
+    if (identity.empty() || !identity.isPrefixOf(scope.producer) ||
+        !scope.producer.isPrefixOf(scope.objectPrefix) ||
+        scope.producer == scope.objectPrefix) {
+      throw std::invalid_argument("manifest preparation requires this user's producer scope");
+    }
+    auto& keyChain = m_testSigningKeyChain ? *m_testSigningKeyChain : m_keyChain;
+    return ManifestPublication::prepare(keyChain, m_signingInfo, scope, limits, sources,
+                                        applicationManifest, freshness);
+  }
+
+  ManifestPublication
+  ServiceUser::preparePreservedManifestPublication(const SegmentManifestScope& scope,
+    const SegmentManifestLimits& limits, ndn::span<const ndn::Data> sources,
+    ndn::span<const uint8_t> applicationManifest, ndn::time::milliseconds freshness)
+  {
+    if (identity.empty() || !identity.isPrefixOf(scope.producer) ||
+        !scope.producer.isPrefixOf(scope.objectPrefix) ||
+        scope.producer == scope.objectPrefix) {
+      throw std::invalid_argument("manifest preparation requires this user's producer scope");
+    }
+    auto& keyChain = m_testSigningKeyChain ? *m_testSigningKeyChain : m_keyChain;
+    return ManifestPublication::preserve(keyChain, m_signingInfo, scope, limits, sources,
+                                         applicationManifest, freshness);
+  }
+
   void
   ServiceUser::stopProducerPacketValidation() noexcept
   {

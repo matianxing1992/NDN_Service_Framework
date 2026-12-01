@@ -348,6 +348,28 @@ namespace ndn_service_framework{
                 const SegmentManifestScope& scope, std::chrono::steady_clock::time_point deadline);
             void stopProducerPacketValidation() noexcept;
 
+            /** Prepare and sign one manifest group for an object this User produces.
+             *
+             * The User owns the signing identity, so a caller holding only the
+             * application payload does not need a KeyChain. Runs on the application
+             * thread and returns root, page and source packets ready to publish. */
+            ManifestPublication prepareManifestPublication(
+                const SegmentManifestScope& scope, const SegmentManifestLimits& limits,
+                ndn::span<const ndn::ConstBufferPtr> sources,
+                ndn::span<const uint8_t> applicationManifest = {},
+                ndn::time::milliseconds freshness = ndn::time::seconds(60));
+
+            /** Prepare a manifest that keeps already-signed Producer packets.
+             *
+             * For objects whose packet names and certificate signatures are part of
+             * the application contract, the manifest only adds the root and page
+             * index over these exact wires. */
+            ManifestPublication preparePreservedManifestPublication(
+                const SegmentManifestScope& scope, const SegmentManifestLimits& limits,
+                ndn::span<const ndn::Data> sources,
+                ndn::span<const uint8_t> applicationManifest = {},
+                ndn::time::milliseconds freshness = ndn::time::seconds(60));
+
             using AcksHandler =
                 std::function<std::vector<ndn_service_framework::RequestAckMessage>(
                     const std::vector<ndn_service_framework::RequestAckMessage>&)>;

@@ -279,7 +279,6 @@ class APPClient:
         async_workers: int = 4,
         adaptive_admission: bool = False,
         optimization_suite=None,
-        automatic_planner=None,
     ) -> "APPClient":
         trace_init = os.environ.get("NDNSF_DI_INIT_TRACE") == "1"
         if trace_init:
@@ -304,7 +303,6 @@ class APPClient:
             deployment,
             client,
             optimization_suite=optimization_suite,
-            automatic_planner=automatic_planner,
         )
 
     def infer(self, plan: DistributedInferencePlan, payload: bytes, *,
