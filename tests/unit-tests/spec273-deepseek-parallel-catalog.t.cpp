@@ -14,6 +14,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace ndnsf::di;
@@ -278,6 +279,15 @@ BOOST_AUTO_TEST_CASE(RankStageProjectBindsOneArtifactPerRankAndSums)
   stage.unitRoleIds = project.roles;
   sealed.stageLayout = {stage};
   BOOST_CHECK_NO_THROW(sealed.validateSteps());
+
+  auto legacyFacts = facts;
+  legacyFacts.parallel.reset();
+  BOOST_CHECK_EXCEPTION(nativeBuildDeepSeekRankStagePlan(
+                          legacyFacts, 4, base, {0, 2}, artifacts, partial, output),
+                        std::invalid_argument, [] (const auto& error) {
+                          return std::string_view(error.what()).find(
+                            "rank stage requires parallel facts") != std::string_view::npos;
+                        });
 
   // Missing rank artifact, duplicate artifact and mismatched slot names fail.
   auto incomplete = artifacts;

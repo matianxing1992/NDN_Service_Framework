@@ -29,6 +29,7 @@
 
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-catalog.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-facts.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-rank-artifact.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/OnnxRuntimeModelRunner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/OnnxRuntimeSessionCache.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxRecipeAssembler.hpp"
@@ -68,6 +69,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <variant>
@@ -3357,6 +3359,131 @@ BOOST_AUTO_TEST_CASE(PlannerChargesDeepSeekRequestInputBytesAtTheSealedContextLi
   BOOST_CHECK_MESSAGE(accepted.message.find("deepseek generation") == std::string::npos,
                       "the uncapped request must pass the generation gate: " <<
                         accepted.message);
+}
+
+BOOST_AUTO_TEST_CASE(DeepSeekToyRankProjectionsMatchTheUncutFp32MatMul)
+{
+  const auto& reference = toyReference();
+  const auto source = readFile(reference.generatedRoot / "deepseek_v41_toy_source_t03.onnx");
+  onnx::ModelProto full;
+  BOOST_REQUIRE(full.ParseFromArray(source.data(), static_cast<int>(source.size())));
+  ScratchRoot scratch;
+  // Use actual toy weights. The probe covers projection arithmetic, not the attention block.
+  for (const auto* weightName : {"L0.wo_b", "L0.wq_b"}) {
+    BOOST_TEST_CONTEXT(weightName) {
+      const bool rowParallel = std::string_view(weightName) == "L0.wo_b";
+      const std::size_t axis = rowParallel ? 0 : 1;
+      const auto& initializers = full.graph().initializer();
+      const auto weight = std::find_if(initializers.begin(), initializers.end(),
+        [weightName] (const auto& tensor) { return tensor.name() == weightName; });
+      BOOST_REQUIRE(weight != initializers.end());
+      BOOST_REQUIRE_EQUAL(weight->data_type(), onnx::TensorProto::FLOAT);
+      BOOST_REQUIRE_EQUAL(weight->dims_size(), 2);
+      const auto inputs = weight->dims(0);
+      const auto outputs = weight->dims(1);
+      std::vector<float> weights(inputs * outputs);
+      BOOST_REQUIRE_EQUAL(weight->raw_data().size(), weights.size() * sizeof(float));
+      std::memcpy(weights.data(), weight->raw_data().data(), weight->raw_data().size());
+
+      deepseek::DeepSeekV41ParallelFacts geometry;
+      geometry.legalDegrees = {1, 2};
+      geometry.blockMultiple = 1;
+      geometry.expertParallel = {8, 2, 1};
+      geometry.shardableAxes.push_back({"projection", deepseek::DeepSeekV41ShardAxisKind::HIDDEN,
+        static_cast<std::uint64_t>(weight->dims(axis)), 1, false, false});
+      const std::vector<deepseek::DeepSeekV41TensorSpec> tensors{
+        {weightName, sizeof(float), {static_cast<std::uint64_t>(inputs),
+          static_cast<std::uint64_t>(outputs)}, "projection", axis}};
+      const auto partitions = deepseek::nativeDeepSeekRankWeightPlan(geometry, 2, tensors);
+      BOOST_REQUIRE_EQUAL(partitions.size(), 2U);
+
+      for (const std::int64_t tokens : {7, 1}) {
+        const auto run = [&] (const deepseek::DeepSeekV41RankWeightPlan* rank) {
+          onnx::ModelProto graph;
+          graph.set_ir_version(7);
+          graph.add_opset_import()->set_version(13);
+          auto& body = *graph.mutable_graph();
+          body.set_name("deepseek-fp32-projection");
+          *body.add_initializer() = *weight;
+          const auto setPort = [tokens] (onnx::ValueInfoProto* port, const char* name,
+                                         std::int64_t width) {
+            port->set_name(name);
+            auto* type = port->mutable_type()->mutable_tensor_type();
+            type->set_elem_type(onnx::TensorProto::FLOAT);
+            type->mutable_shape()->add_dim()->set_dim_value(tokens);
+            type->mutable_shape()->add_dim()->set_dim_value(width);
+          };
+          const auto inputWidth = rank && rowParallel ? inputs / 2 : inputs;
+          const auto outputWidth = rank && !rowParallel ? outputs / 2 : outputs;
+          setPort(body.add_input(), "x", inputWidth);
+          setPort(body.add_output(), "y", outputWidth);
+          auto& matmul = *body.add_node();
+          matmul.set_op_type("MatMul");
+          matmul.add_input("x");
+          matmul.add_input(weightName);
+          matmul.add_output("y");
+          const auto encoded = graph.SerializeAsString();
+          const auto artifact = rank
+            ? deepseek::nativeMaterializeRankOnnx({encoded.begin(), encoded.end()},
+                deepseek::nativeRankArtifactSlices(*rank, tensors))
+            : std::vector<std::uint8_t>{encoded.begin(), encoded.end()};
+          const auto role = rank ? std::to_string(rank->rank) : std::string("full");
+          const auto path = scratch.path() / (std::string(weightName) + "-" + role + ".onnx");
+          ScratchCopy file(path, artifact);
+          NativeModelRunnerSpec spec;
+          spec.role = role;
+          spec.kind = "onnx";
+          spec.backend = "onnxruntime-cpu";
+          spec.path = path.string();
+          spec.metadata = {{"inputNames", "x"}, {"outputNames", "y"},
+                           {"forceOutputBundle", "true"}, {"outputBundleScope", "y"}};
+          OnnxRuntimeModelRunner runner(spec);
+          RoleExecutionContext context;
+          context.role = role;
+          const auto offset = rank && rowParallel
+            ? static_cast<std::int64_t>(rank->slices.front().begin) : 0;
+          NamedTensor input{"x", TensorElementType::Float32, {tokens, inputWidth}, {}};
+          input.payload.resize(tokens * inputWidth * sizeof(float));
+          for (std::int64_t t = 0; t < tokens; ++t) {
+            for (std::int64_t i = 0; i < inputWidth; ++i) {
+              const float value = static_cast<float>((t + i + offset) % 11 - 5) / 8;
+              std::memcpy(input.payload.data() + (t * inputWidth + i) * sizeof(float),
+                          &value, sizeof(float));
+            }
+          }
+          context.inputsByScope.emplace("x", makeEncodedTensorBundle("x", {std::move(input)}));
+          return runner.run(context).at("y");
+        };
+
+        const auto uncut = floatValues(decodeSingle(run(nullptr), "uncut projection"));
+        const std::array<TensorBundle, 2> partials{run(&partitions[0]), run(&partitions[1])};
+        const auto rank0 = floatValues(decodeSingle(partials[0], "rank zero"));
+        const auto rank1 = floatValues(decodeSingle(partials[1], "rank one"));
+        const auto observed = rowParallel ? floatValues(decodeSingle(sumTensorBundleViews("y",
+          {decodeTensorBundleViews(partials[0]), decodeTensorBundleViews(partials[1])}),
+          "summed projection")) : std::vector<double>{};
+        BOOST_REQUIRE_EQUAL(uncut.size(), tokens * outputs);
+        BOOST_REQUIRE_EQUAL(rank0.size(), rank1.size());
+        BOOST_REQUIRE_EQUAL(rank0.size(), tokens * (rowParallel ? outputs : outputs / 2));
+        if (rowParallel)
+          BOOST_REQUIRE_EQUAL(observed.size(), uncut.size());
+        for (std::int64_t t = 0; t < tokens; ++t) {
+          for (std::int64_t out = 0; out < outputs; ++out) {
+            double want = 0;
+            for (std::int64_t i = 0; i < inputs; ++i)
+              want += ((t + i) % 11 - 5) / 8.0 * weights[i * outputs + out];
+            const auto index = t * outputs + out;
+            const auto shardIndex = t * (outputs / 2) + out % (outputs / 2);
+            const auto split = rowParallel ? observed.at(index) :
+              (out < outputs / 2 ? rank0.at(shardIndex) : rank1.at(shardIndex));
+            const auto tolerance = FROZEN_ATOL + FROZEN_RTOL * std::abs(want);
+            BOOST_CHECK_SMALL(uncut.at(index) - want, tolerance);
+            BOOST_CHECK_SMALL(split - want, tolerance);
+          }
+        }
+      }
+    }
+  }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

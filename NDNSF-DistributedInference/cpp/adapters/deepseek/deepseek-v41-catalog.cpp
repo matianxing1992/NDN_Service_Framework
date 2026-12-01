@@ -624,6 +624,7 @@ nativeBuildDeepSeekRankStagePlan(const DeepSeekV41Facts& facts, std::uint64_t de
   require(partialSlot.source == "LOCAL_STEP", "partial slot must be a local step output");
   require(outputSlot.source == "LOCAL_STEP", "reduced slot must be a local step output");
   // The degree must be declared and legal for every shardable axis.
+  require(facts.parallel.has_value(), "rank stage requires parallel facts");
   (void)nativeDeepSeekRankSlices(*facts.parallel, degree);
   DeepSeekV41RankStagePlan project;
   project.roles.reserve(degree);
