@@ -140,3 +140,11 @@ test('a missing focused section is reported as missing, not as an old record', (
   assert.match(text, /本快照未包含输入统计/);
   assert.doesNotMatch(text, /旧记录未保存输入统计/);
 });
+
+test('a legacy focused-key basis falls back to the missing-statistics message', () => {
+  const text = describeConversationInput({ totalEvents: 1, totalBytes: 1,
+    focused: { keptEvents: 1, omittedEvents: 0, oversizedEvents: 0, bytes: 1,
+      fromSeq: 1, toSeq: 1 } }, 'focused');
+  assert.match(text, /本快照未包含输入统计/);
+  assert.doesNotMatch(text, /旧记录未保存输入统计/);
+});

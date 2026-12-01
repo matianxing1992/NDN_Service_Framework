@@ -31,8 +31,18 @@
 - Baseline before the cache fixes (`AUD-9dfb68b0` with 0.2.11): 14 calls,
   input 122,761 / cacheRead 318,238 / hit 72.16%, but the final call was
   input 61,736 + cacheRead 0 because the prefix was mutated by context pruning.
-- `npm test`: 122 passed. Failed transient attempts no longer contribute usage
+- `npm test`: 124 passed. Failed transient attempts no longer contribute usage
   to the aggregate (only a completed attempt's usage is appended).
+- Focused provenance regression: `describeConversationInput` maps `focused` to the
+  stored `focus` key; a missing or legacy `focused` basis returns the explicit
+  "本快照未包含输入统计" fallback, never `旧记录未保存输入统计`. `node --test
+  test/snapshot.test.js` covers both the normal and legacy shapes.
+- HMR state (2026-12-01): the installed 0.2.21 package could not be activated in the
+  running Host; `plugin_manager` returned `HMR transactions cannot be nested`, so
+  snapshots generated before a Host restart still came from 0.2.18. A restart of the
+  DSH Web Host (or clearing the pending HMR transaction) is required before live
+  snapshots show the fixed focused statistics; source/package tests do not prove
+  live activation.
 - Limitation: provider-side caching is automatic and not guaranteed by the
   plugin; profile config is deployment-side and must be repeated on another
   host. `cacheRetention: long` storage/expiry behavior is provider-specific.
