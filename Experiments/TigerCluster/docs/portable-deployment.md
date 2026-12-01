@@ -99,7 +99,10 @@ df 是整盘容量，配置的 cache max_bytes 是应用上限，两者都不是
 只读输入根与可写 objects/output 分开挂载；不要让 RW 父目录覆盖冻结输入。
 
 实际容器会把部署 scratch 绑定为 /scratch：宿主同名路径可能被遮蔽。
-在目标节点和候选 SIF 内检查 mount、可写性与容量；/scratch、/tmp、/var/tmp 的共享、
+Tiger 每个计算节点将 `/scratch/$SLURM_JOB_ID` 的 15 TB NVMe 绑定到作业内 `/tmp`。
+作业在 pull、build 或 exec 前设置 `APPTAINER_CACHEDIR=/tmp`、`APPTAINER_TMPDIR=/tmp`
+和 `TMPDIR=/tmp`，容器的 `--workdir` 用该目录下的私有子目录。在各目标节点记录
+`findmnt -T /tmp`、`df -h /tmp` 和有界写入回执。仍需在候选 SIF 内核对 mount 和可写性。
 跨作业保留与清理策略分别核实，不能由目录名推断。
 /var/tmp 不应被宣称必定随作业删除；节点本地缓存也不是永久共享仓库。
 

@@ -84,6 +84,13 @@ fi
 [ ! -e "$record" ] || { echo LOCAL_SIF_RECORD_EXISTS >&2; exit 4; }
 [ -x "$apptainer_bin" ] || { echo LOCAL_SIF_APPTAINER_NOT_EXECUTABLE >&2; exit 4; }
 apptainer_bin=$(readlink -f "$apptainer_bin")
+container_scratch=()
+if [ -n "${SLURM_JOB_ID:-}" ]; then
+  export APPTAINER_CACHEDIR=/tmp APPTAINER_TMPDIR=/tmp TMPDIR=/tmp
+  container_scratch=(--workdir "$(mktemp -d /tmp/ndnsf-sif-exec.XXXXXXXX)")
+  findmnt -T /tmp -o TARGET,SOURCE,FSTYPE
+  df -h /tmp
+fi
 
 normalize_version() {
   printf '%s\n' "$1" | sed -E 's/[^0-9]*([0-9]+\.[0-9]+\.[0-9]+).*/\1/'
@@ -456,7 +463,8 @@ fi
 # verifies the bytes without extracting them or starting a Python runtime in
 # the SIF. Keep the same check for normal builds and retained-rootfs repacks.
 if [ "$runtime_layout" = installed-v1 ]; then
-runtime_exec=("$apptainer_bin" exec --cleanenv --containall --no-mount home,cwd,hostfs,bind-paths "$partial")
+runtime_exec=("$apptainer_bin" exec --cleanenv --containall "${container_scratch[@]}"
+  --no-mount home,cwd,hostfs,bind-paths "$partial")
 python3 - "$source_seal_sha256" "$base_sif_sha256" "${runtime_exec[@]}" <<'PY'
 import hashlib
 import json
@@ -555,7 +563,8 @@ PY
 (
   smoke_home=$(mktemp -d "$build_tmp/ndnsf-sif-smoke.XXXXXX")
   trap 'rm -rf -- "$smoke_home"' EXIT
-  native_exec=("$apptainer_bin" exec --cleanenv --containall --no-mount cwd,hostfs,bind-paths
+  native_exec=("$apptainer_bin" exec --cleanenv --containall "${container_scratch[@]}"
+    --no-mount cwd,hostfs,bind-paths
     --pwd / --home "$smoke_home:/home/ndnsf-smoke" "$partial")
   "${native_exec[@]}" /opt/ndnsf-di/current/bin/DI_NativeRequester --help
   "${native_exec[@]}" /opt/ndnsf-di/current/bin/DI_NativeArtifactAuthority --help

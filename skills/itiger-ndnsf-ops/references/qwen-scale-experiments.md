@@ -25,7 +25,7 @@
   prefix recomputation, coverage of all required state ports and correct
   progression. Only claim GPU state-value agreement if the oracle compared it.
 - Read Slurm's `JobContainerType` before choosing where to retain the raw ORT
-  profile. Tiger's `job_container/tmpfs` isolates `/tmp` per allocation. A
+  profile. Tiger mounts the allocation's NVMe scratch at `/tmp` on each node. A
   subsequent job on the same host cannot read the original profile path. When
   raw profiles are required, archive them from the original allocation before
   teardown. Verify the job, boot, configuration, provider and profile request

@@ -34,6 +34,8 @@ for value in sys.argv[1:]:
     path = Path(value)
     if not path.is_absolute() or path.resolve() != path:
         raise SystemExit('SIF_CACHE_PATH_ALIAS_FORBIDDEN')
+    if os.environ.get('SLURM_JOB_ID') and Path('/var/tmp') in path.parents:
+        raise SystemExit('SIF_CACHE_SYSTEM_TMP_FORBIDDEN')
     path.mkdir(parents=True, mode=0o700, exist_ok=True)
     info = path.lstat()
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or

@@ -134,9 +134,10 @@ home_target="/home/$(id -un)"
 # contract.  Slurm/login environments may export APPTAINERENV_HOME pointing at
 # a host directory that is not writable or not mounted in the SIF.
 exec env -u APPTAINERENV_HOME -u APPTAINERENV_PWD -u SINGULARITYENV_HOME \
-  -u SINGULARITYENV_PWD apptainer exec --cleanenv --containall --pwd /scratch \
+  -u SINGULARITYENV_PWD APPTAINER_CACHEDIR=/tmp APPTAINER_TMPDIR=/tmp TMPDIR=/tmp \
+  apptainer exec --cleanenv --containall --workdir "$scratch" --pwd /scratch \
   --home "$scratch/home:$home_target" $gpu_args \
-  --env SLURM_JOB_ID="$SLURM_JOB_ID",PYTHONNOUSERSITE=1,PYTHONDONTWRITEBYTECODE=1,NDNSF_MODEL_ROOT=/models,NDNSF_ARTIFACT_ROOT=/artifacts \
+  --env SLURM_JOB_ID="$SLURM_JOB_ID",TMPDIR=/tmp,PYTHONNOUSERSITE=1,PYTHONDONTWRITEBYTECODE=1,NDNSF_MODEL_ROOT=/models,NDNSF_ARTIFACT_ROOT=/artifacts \
   --bind "$release:/release:ro" \
   --bind "$models:/models:ro" \
   --bind "$artifacts:/artifacts:ro" \

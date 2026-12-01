@@ -170,7 +170,8 @@ def check_slurm_image_inputs(placement, resources, env):
     prefix = Path(release["prefix"])
     receipt = Path(release["manifest"])
     validator = resources / "TigerCluster/adapters/slurm-apptainer/scripts/validate-local-sif-build-record.py"
-    with tempfile.TemporaryDirectory(prefix="ndnsf-preparation-image-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="ndnsf-preparation-image-",
+                                     dir=env.get("APPTAINER_TMPDIR")) as temporary:
         home = Path(temporary)
         run([sys.executable, validator, "--record", platform["build_record"], "--sif",
              platform["sif"], "--expected-sha256", platform["sif_sha256"],
@@ -811,6 +812,8 @@ def main(argv=None):
                      WIRED_FULL_CATALOG if args.profile == WIRED_SINGLE
                      else "fixtures/native-deployment/qwen06b-pp14-catalog.json")
         if args.slurm_image_tools:
+            if os.environ.get("SLURM_JOB_ID"):
+                env.update(APPTAINER_CACHEDIR="/tmp", APPTAINER_TMPDIR="/tmp", TMPDIR="/tmp")
             resources = Path(__file__).resolve().parent
             receipt = check_slurm_image_inputs(placement, resources, env)
         else:

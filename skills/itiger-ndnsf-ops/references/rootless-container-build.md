@@ -35,7 +35,9 @@ verified toolchain contract.
   recover during one run. Rate measurements and checkpoint lifetime determine
   whether a current independent oracle can still authenticate on time.
 - Verify writable mount, filesystem type, cross-job visibility, ownership and
-  free capacity on the actual compute host. `/scratch/$USER` on a login host
+  free capacity on the actual compute host. Record `findmnt -T /tmp` and `df -h /tmp`
+  before extraction. Set the Apptainer cache and build temp inside the allocation's
+  `/tmp` bind before starting the tool. `/scratch/$USER` on a login host
   may be absent on a worker. Cache large SIFs on verified storage only where
   they will be used. File cache can be charged to a Slurm memory cgroup during
   transfer. A 4.33 GB case hit 2 GiB twice and succeeded at 6 GiB with a

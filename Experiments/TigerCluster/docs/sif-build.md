@@ -25,6 +25,17 @@ full-file hashing and all inference run inside a Slurm compute allocation.
   candidate output and persistent caches. `df` does not prove user quota headroom;
   quota remains unknown if the service provides no limit. A directory named
   `/var/tmp` is not evidence of disk capacity or cross-node persistence.
+  On Tiger compute nodes, `/tmp` is the job-private bind of `/scratch/$SLURM_JOB_ID`
+  on 15 TB NVMe. `/var/tmp` is a separate 250 GB system disk. Record `findmnt -T /tmp`
+  and `df -h /tmp` inside the allocation. Set the host environment before invoking
+  Apptainer, including when the definition bootstraps from an existing SIF.
+
+  ```bash
+  export APPTAINER_CACHEDIR=/tmp APPTAINER_TMPDIR=/tmp TMPDIR=/tmp
+  ```
+
+  Keep contained session work directories there and retain the final sealed SIF,
+  build record and any required resume checkpoint explicitly on persistent storage.
 - Reuse a validated base and the existing locked workspace. If compilation
   completed and final packing alone failed, inspect the maintained
   `--builder-checkpoint` contract before recompiling. A checkpoint needs its

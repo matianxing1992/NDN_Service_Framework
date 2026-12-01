@@ -3108,6 +3108,7 @@ def node_container(ops, deployment):
                    PATH=str(installed_root.parents[2] / 'bin') + os.pathsep + os.defpath,
                    SLURM_JOB_ID='12345', SLURM_STEP_ID='3',
                    NDNSF_SIF_CACHE_DIR=str(root / 'image-cache'),
+                   APPTAINER_CACHEDIR='/var/tmp', APPTAINER_TMPDIR='/var/tmp',
                    APPTAINERENV_LD_LIBRARY_PATH='/undeclared/host/libs',
                    SINGULARITYENV_HOME='/foreign/credentials')
         env.update(environment or {})
@@ -3203,6 +3204,10 @@ def test_normalized_wrapper_scopes_actual_cpu_mounts_and_stages_exact_image(node
             assert not any(other['credential_home'] in bind for bind in binds)
     assert not any(config['release']['prefix'] in bind for bind in binds)
     assert not any(key.startswith(('APPTAINERENV_', 'SINGULARITYENV_')) for key in item['host_env'])
+    assert all(item['host_env'][key] == '/tmp'
+               for key in ('APPTAINER_CACHEDIR', 'APPTAINER_TMPDIR', 'TMPDIR'))
+    assert Path(argv[argv.index('--workdir') + 1]).parent == Path('/tmp')
+    assert 'TMPDIR=/tmp\n' in item['envfile']
     assert 'CUDA_VISIBLE_DEVICES=\n' in item['envfile']
     assert 'NDNSF_DEPLOYMENT_ACTOR_ID=p0\n' in item['envfile']
     assert Path(argv[-2]).read_bytes() == Path(config['platform']['sif']).read_bytes()

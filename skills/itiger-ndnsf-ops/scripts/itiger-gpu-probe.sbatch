@@ -30,6 +30,7 @@ trap finish EXIT
 mkdir -p "${scratch}/cache" "${scratch}/tmp"
 export APPTAINER_CACHEDIR="${scratch}/cache"
 export APPTAINER_TMPDIR="${scratch}/tmp"
+export TMPDIR="$APPTAINER_TMPDIR"
 image="${scratch}/gpu-probe.sif"
 
 scontrol show job "${SLURM_JOB_ID}" -dd > "${PROBE_DIR}/slurm-job.txt"
@@ -68,7 +69,7 @@ printf '%s\n' '=== OCI TO SIF AND NVIDIA PASSTHROUGH ==='
 apptainer pull "${image}" "${CUDA_IMAGE}"
 sif_sha256="$(sha256sum "${image}" | awk '{print $1}')"
 printf 'OCI_SOURCE=%s\nSIF_SHA256=%s\n' "${CUDA_IMAGE}" "${sif_sha256}" | tee "${PROBE_DIR}/container.sha256"
-apptainer exec --nv "${image}" bash -lc '
+apptainer exec --nv --containall --workdir "$scratch" --env TMPDIR=/tmp "${image}" bash -lc '
   set -e
   printf "CONTAINER_HOSTNAME=%s\n" "$(hostname)"
   test -e /dev/nvidiactl

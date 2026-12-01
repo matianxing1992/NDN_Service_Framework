@@ -51,6 +51,11 @@ The support scripts in this package provide bounded discovery and artifact check
 
 - Login nodes handle light editing, control-input transfer, submission and status.
   Builds, model processing, bulk hashing and inference run through Slurm.
+- Inside each Tiger allocation, use `/tmp` for temporary files. The site binds it
+  to `/scratch/$SLURM_JOB_ID` on the node's 15 TB NVMe. Before any Apptainer
+  pull, build or exec, set `APPTAINER_CACHEDIR`, `APPTAINER_TMPDIR`, and `TMPDIR`
+  to `/tmp` or owned directories beneath it. Use the same disk for contained
+  sessions. `/var/tmp` is the node's smaller shared system disk.
 - Before every allocation, inspect global nodes, reservations and own jobs.
   Choose any eligible node; CPU work does not wait for free GPUs. Poll within the
   authorized window, normally every 600 seconds, under one operation owner.

@@ -35,6 +35,20 @@ def regular_path(value, exists=True):
     return path
 
 
+def apptainer_environment(workspace, prefix=''):
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(('APPTAINER', 'SINGULARITY', 'PYTHON', 'LD_'))}
+    env['PATH'] = '/usr/bin:/bin:/usr/sbin:/sbin'
+    if env.get('SLURM_JOB_ID'):
+        env.update(APPTAINER_TMPDIR='/tmp', APPTAINER_CACHEDIR='/tmp', TMPDIR='/tmp')
+    else:
+        for name in ('tmp', 'cache'):
+            (workspace / (prefix + name)).mkdir()
+        env.update(APPTAINER_TMPDIR=str(workspace / (prefix + 'tmp')),
+                   APPTAINER_CACHEDIR=str(workspace / (prefix + 'cache')))
+    return env
+
+
 def build(args):
     if getattr(args, 'upgrade_onnxruntime', None):
         if any(getattr(args, name, None) for name in (
@@ -103,13 +117,7 @@ def build(args):
                             for p in inputs.rglob('*') if p.is_file()}
         record['definitionSha256'] = digest(definition)
         record_path.write_text(json.dumps(record, indent=2) + '\n')
-        env = {k: v for k, v in os.environ.items()
-               if not k.startswith(('APPTAINER', 'SINGULARITY', 'PYTHON', 'LD_'))}
-        env['PATH'] = '/usr/bin:/bin:/usr/sbin:/sbin'
-        for name in ('tmp', 'cache'):
-            (out / name).mkdir()
-        env['APPTAINER_TMPDIR'] = str(out / 'tmp')
-        env['APPTAINER_CACHEDIR'] = str(out / 'cache')
+        env = apptainer_environment(out)
         with (out / 'build.log').open('x') as log:
             # Reject a corrupt/extraction-incompatible parent before any build.
             subprocess.run([str(apptainer), 'exec', '--cleanenv', '--containall',
@@ -355,13 +363,7 @@ def reseal_base(args, tokenizer_bundle=None, nac_bundle=None, metadata_only=Fals
     record_path = out / 'build-record.json'
     record_path.write_text(json.dumps(record, indent=2) + '\n')
     try:
-        env = {k: v for k, v in os.environ.items()
-               if not k.startswith(('APPTAINER', 'SINGULARITY', 'PYTHON', 'LD_'))}
-        env['PATH'] = '/usr/bin:/bin:/usr/sbin:/sbin'
-        for name in ('tmp', 'cache'):
-            (work / (mode + '-' + name)).mkdir()
-        env.update(APPTAINER_TMPDIR=str(work / (mode + '-tmp')),
-                   APPTAINER_CACHEDIR=str(work / (mode + '-cache')))
+        env = apptainer_environment(work, mode + '-')
         image = out / 'base.sif'
         with (out / 'build.log').open('x') as log:
             # The caller already owns a root-mapped namespace. Requesting
@@ -465,12 +467,7 @@ def build_dependency_sdk(args):
         record['inputs'] = {str(p.relative_to(out)): digest(p) for p in inputs.rglob('*') if p.is_file()}
         record['definitionSha256'] = digest(definition)
         (out / 'build-record.json').write_text(json.dumps(record, indent=2) + '\n')
-        env = {k: v for k, v in os.environ.items()
-               if not k.startswith(('APPTAINER', 'SINGULARITY', 'PYTHON', 'LD_'))}
-        env['PATH'] = '/usr/bin:/bin:/usr/sbin:/sbin'
-        for name in ['tmp', 'cache']:
-            (out / name).mkdir()
-        env.update(APPTAINER_TMPDIR=str(out / 'tmp'), APPTAINER_CACHEDIR=str(out / 'cache'))
+        env = apptainer_environment(out)
         with (out / 'build.log').open('x') as log:
             subprocess.run([str(apptainer), 'build', '--fakeroot', '--no-cleanup',
                 '--mksquashfs-args', '-processors 4', str(out / 'base.sif'), str(definition)],

@@ -622,6 +622,8 @@ def _stage_owned(config, args, root, home, role_id, endpoint):
              'evidence_root': str(root), 'status': 'STARTING', 'launches': []}
     stage_id = 'stage-' + hashlib.sha256(role_id.encode()).hexdigest()[:24]
     env = cluster._environment(home, endpoint, stage_id, state)
+    if os.environ.get('SLURM_JOB_ID'):
+        env['SLURM_JOB_ID'] = os.environ['SLURM_JOB_ID']
     if 'NDNSF_SIF_CACHE_DIR' in os.environ:
         env['NDNSF_SIF_CACHE_DIR'] = os.environ['NDNSF_SIF_CACHE_DIR']
     record = _read_json(Path(config['platform']['build_record']))
@@ -723,6 +725,9 @@ def execute(args):
         config, args.deployment, actor, node=node, management=args.management,
         oracle_inputs=reference_inputs, verification_keys=verification_keys,
         phase_id=getattr(args, 'phase_id', None))
+    job = os.environ.get('SLURM_JOB_ID')
+    workdir = Path(tempfile.mkdtemp(prefix='ndnsf-apptainer-', dir='/tmp')) if job else None
+    host_scratch = dict(APPTAINER_TMPDIR='/tmp', APPTAINER_CACHEDIR='/tmp', TMPDIR='/tmp') if job else {}
     large_data_mount = _large_data_mount(config, actor, evidence, mounts)
     target_plan = dict(mounts)
     if large_data_mount:
@@ -748,12 +753,15 @@ def execute(args):
         image = stage_image(config, args, evidence, home, role_id, node['nfd']['socket'])
         schema = _canonical(config['security']['trust_schema'])
         command = [platform['apptainer'], 'exec', '--cleanenv', '--containall', '--no-eval',
-                   '--no-mount', 'hostfs,bind-paths', '--no-home', '--pwd', '/tmp',
-                   '--bind', str(schema) + ':' + str(schema) + ':ro', image,
-                   str(Path(config['release']['prefix']) / 'bin/ndnsf-identity-check'),
-                   '--trust-resources', str(schema)]
+                   '--no-mount', 'hostfs,bind-paths', '--no-home', '--pwd', '/tmp']
+        if workdir:
+            command += ['--workdir', str(workdir), '--env', 'TMPDIR=/tmp']
+        command += ['--bind', str(schema) + ':' + str(schema) + ':ro', image,
+                    str(Path(config['release']['prefix']) / 'bin/ndnsf-identity-check'),
+                    '--trust-resources', str(schema)]
         host_env = {key: value for key, value in os.environ.items()
                     if key in ('PATH', 'LANG', 'LC_ALL', 'TZ') or key.startswith('SLURM_')}
+        host_env.update(host_scratch)
         resources, trust_proof = inspect_resources(command, schema, host_env, args.timeout)
         try:
             present = admit_resources(config, resources)
@@ -816,8 +824,8 @@ def execute(args):
         env.update({key: value for key, value in native_env.items()
                     if key not in ('PATH', 'LD_LIBRARY_PATH', 'PYTHONPATH')})
     env.update(PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1')
-    if os.environ.get('SLURM_JOB_ID'):
-        env['SLURM_JOB_ID'] = os.environ['SLURM_JOB_ID']
+    if job:
+        env.update(SLURM_JOB_ID=job, TMPDIR='/tmp')
     if 'SLURM_STEP_ID' in os.environ:
         env['SLURM_STEP_ID'] = os.environ['SLURM_STEP_ID']
     if gpu and 'SLURM_STEP_GPUS' in os.environ:
@@ -845,13 +853,12 @@ def execute(args):
     command += ['--env-file', str(env_file)]
     if large_data_mount:
         source, target = large_data_mount
-        # libc tmpfile() uses /tmp rather than the configured bulk-data path.
-        # Keep the contained session's temporary files on this actor's disk,
-        # independently of the explicit Core bulk-data mount.
-        workdir = _canonical(source.parent / (source.name + '-session'))
-        cluster._private_directory(workdir)
-        command += ['--workdir', str(workdir),
-                    '--bind', str(source) + ':' + str(target) + ':rw']
+        if workdir is None:
+            workdir = _canonical(source.parent / (source.name + '-session'))
+            cluster._private_directory(workdir)
+        command += ['--bind', str(source) + ':' + str(target) + ':rw']
+    if workdir:
+        command += ['--workdir', str(workdir)]
     if journal_mount:
         parent, target = journal_mount
         command += ['--bind', str(parent) + ':' + str(target) + ':ro']
@@ -863,6 +870,7 @@ def execute(args):
     host_env = {key: value for key, value in os.environ.items()
                 if key in ('PATH', 'LANG', 'LC_ALL', 'TZ', 'CUDA_VISIBLE_DEVICES') or
                 key.startswith('SLURM_')}
+    host_env.update(host_scratch)
     available = os.sched_getaffinity(0)
     cpus = role_cpu_affinity(config, node, actor, args.management, available)
     if cpus is not None:

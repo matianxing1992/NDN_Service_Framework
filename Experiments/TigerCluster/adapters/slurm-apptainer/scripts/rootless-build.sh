@@ -49,25 +49,10 @@ if [[ "${NDNSF_SPEC110_ALLOW_TEST_ROOT:-0}" != 1 ]]; then
 fi
 [[ "$evidence_dir" == "$project_root/campaigns/spec110/"* ]] || { echo ROOTLESS_BUILD_EVIDENCE_ROOT_INVALID >&2; exit 4; }
 
-scratch_base=
-scratch_source=
-if [[ -n "${SLURM_TMPDIR:-}" && -d "$SLURM_TMPDIR" && -w "$SLURM_TMPDIR" ]]; then
-  scratch_base=$(canonical "$SLURM_TMPDIR")
-  scratch_source=SLURM_TMPDIR
-elif [[ -d /scratch && -w /scratch ]]; then
-  scratch_base="/scratch/${USER}"
-  scratch_source=TmpFS
-else
-  scratch_base="/tmp/${USER}"
-  scratch_source='tmp-fallback'
-fi
+scratch_base="/tmp/${USER}"
+scratch_source=/tmp
 scratch=$(canonical "$scratch_base/ndnsf-di/${SLURM_JOB_ID}/${release_id}")
-case "$scratch" in
-  /home/*|/project/*) echo ROOTLESS_BUILD_SCRATCH_DURABLE_PATH_FORBIDDEN >&2; exit 4 ;;
-esac
-if [[ "$scratch_source" != SLURM_TMPDIR && "$scratch" != *"/${USER}/"* ]]; then
-  echo ROOTLESS_BUILD_SCRATCH_USER_INVALID >&2; exit 4
-fi
+[[ "$scratch" == "$scratch_base/"* ]] || { echo ROOTLESS_BUILD_SCRATCH_USER_INVALID >&2; exit 4; }
 [[ "$scratch" == *"/${SLURM_JOB_ID}/"* ]] || { echo ROOTLESS_BUILD_SCRATCH_JOB_INVALID >&2; exit 4; }
 
 mkdir -p "$evidence_dir"
@@ -83,6 +68,8 @@ export HOME="$scratch/container/home"
 export XDG_RUNTIME_DIR="$scratch/xdg"
 export XDG_CACHE_HOME="$cache"
 export TMPDIR="$tmp"
+export APPTAINER_CACHEDIR="$cache/apptainer" APPTAINER_TMPDIR="$tmp"
+mkdir -p "$APPTAINER_CACHEDIR"
 export BUILDAH_ISOLATION=chroot
 
 status=FAIL
@@ -229,15 +216,12 @@ rm -f "$probe_file"
 
 builder_sif="$scratch/container/builder.sif"
 builder_exec() {
-  apptainer exec --containall --no-home --cleanenv --fakeroot \
+  apptainer exec --containall --workdir "$scratch" --no-home --cleanenv --fakeroot \
     --bind "$scratch:$scratch" "$builder_sif" \
     env HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_CACHE_HOME="$XDG_CACHE_HOME" \
         TMPDIR="$TMPDIR" BUILDAH_ISOLATION=chroot "$@"
 }
 if [[ "$effective_builder_mode" == apptainer-sif ]]; then
-  export APPTAINER_CACHEDIR="$cache/apptainer"
-  export APPTAINER_TMPDIR="$tmp"
-  mkdir -p "$APPTAINER_CACHEDIR"
   apptainer build "$builder_sif.partial" "docker://$builder_oci" \
     >"$evidence_dir/builder-sif.log" 2>&1 || {
       reason=ROOTLESS_BUILD_BUILDER_SIF_FAILED
@@ -411,7 +395,7 @@ apptainer build "$partial/runtime.sif.partial" "oci-archive:$partial/runtime.oci
 # read-only.  Keep the acceptance probe independent of the submitter's login
 # working directory and home so a valid SIF is not rejected after materialization.
 probe_sif() {
-  apptainer exec --containall --no-home --pwd / --env HOME=/tmp \
+  apptainer exec --containall --workdir "$scratch" --no-home --pwd / --env HOME=/tmp,TMPDIR=/tmp \
     "$partial/runtime.sif.partial" "$@"
 }
 if [[ "$mode" == diagnostic ]]; then
