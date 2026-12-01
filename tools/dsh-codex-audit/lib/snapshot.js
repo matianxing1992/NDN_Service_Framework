@@ -145,7 +145,9 @@ function describeBudgeted(bound) {
  * @param section - which transcript the sentence must describe.
  */
 export function describeConversationInput(conversation, section) {
-  const part = conversation?.[section];
+  // createSnapshot records the focused transcript under `focus`; callers keep
+  // the prose section name `focused`.
+  const part = conversation?.[section === 'focused' ? 'focus' : section];
   const heading = section === 'focused' ? '本期 focused 消息' : '可回溯的历史背景';
   if (!part) return `${heading}：旧记录未保存输入统计。`;
   const seq = Number.isSafeInteger(part.fromSeq) && Number.isSafeInteger(part.toSeq) ?

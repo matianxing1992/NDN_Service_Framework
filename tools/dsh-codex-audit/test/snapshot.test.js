@@ -121,6 +121,9 @@ test('a transcript beyond the background budget still snapshots and states what 
       'the oldest retained chunk starts after the omitted events');
     const focus = await readFile(join(snapshot.path, '__audit_input__/focus-0000.jsonl'), 'utf8');
     assert.match(focus, /recent/);
+    const focusText = await readFile(join(snapshot.path, '__audit_input__/focus.txt'), 'utf8');
+    assert.match(focusText, /本期 focused 窗口 10 条/);
+    assert.doesNotMatch(focusText, /旧记录未保存输入统计/);
   } finally {
     await snapshot?.dispose();
     await rm(root, { recursive: true, force: true });
