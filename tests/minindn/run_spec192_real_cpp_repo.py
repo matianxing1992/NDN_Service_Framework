@@ -1521,7 +1521,11 @@ def run_scenario(ndn, output: Path, processes: List[Dict[str, Any]],
     work = output / "artifacts"
     work.mkdir(parents=True, exist_ok=True)
     source = work / "cpp-inapp-payload.bin"
-    payload = bytes((index * 31 + 7) % 256 for index in range(9001))
+    # This fixture drives the ranged transfer: the client and the Repo publish worker
+    # both switch to STORE_RANGE once the object exceeds one chunk (COPY_CHUNK_BYTES is
+    # 1 MiB), and the explicit-archive trace below asserts that ranged path. An object
+    # under the chunk bound would silently exercise the single-packet branch instead.
+    payload = bytes((index * 31 + 7) % 256 for index in range(1024 * 1024 + 4096))
     source.write_bytes(payload)
     local_root = app_home / "spec192-inapp-root"
     local_handle = output / "artifacts/inapp-handle.json"
