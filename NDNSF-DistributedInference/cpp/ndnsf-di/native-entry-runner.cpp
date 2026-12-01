@@ -2,6 +2,7 @@
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRunnerPreparation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
 
@@ -77,7 +78,7 @@ readNativeOnnxEntryTable(const NativeModelRunnerSpec& spec)
   std::vector<NativeSubgraphEntryContract> entries;
   std::set<std::string> paths, ids;
   for (const auto& row : table) {
-    if (!row.is_object() || row.size() != 5)
+    if (!row.is_object() || row.size() != 5 + row.count("stateSuccessors"))
       throw std::invalid_argument("canonical ONNX entry table row is invalid");
     NativeSubgraphEntryContract entry;
     entry.unitId = spec.role;
@@ -86,8 +87,24 @@ readNativeOnnxEntryTable(const NativeModelRunnerSpec& spec)
     entry.outputNames = row.at("outputs").get<std::vector<std::string>>();
     entry.relativeGraphPath = row.at("file").get<std::string>();
     entry.graphDigest = row.at("digest").get<std::string>();
-    for (const auto& name : entry.inputNames) entry.inputSlotByGraphName.emplace(name, name);
-    for (const auto& name : entry.outputNames) entry.outputSlotByGraphName.emplace(name, name);
+    std::set<std::string> successors;
+    if (row.contains("stateSuccessors")) {
+      const auto& state = row.at("stateSuccessors");
+      if (!state.is_object() || state.empty())
+        throw std::invalid_argument("canonical ONNX entry state table is invalid");
+      entry.stateSuccessorByInputGraphName =
+        state.get<decltype(entry.stateSuccessorByInputGraphName)>();
+      for (const auto& pair : entry.stateSuccessorByInputGraphName)
+        successors.insert(pair.second);
+    }
+    for (const auto& name : entry.inputNames) {
+      if (entry.stateSuccessorByInputGraphName.count(name) == 0)
+        entry.inputSlotByGraphName.emplace(name, name);
+    }
+    for (const auto& name : entry.outputNames) {
+      if (successors.count(name) == 0)
+        entry.outputSlotByGraphName.emplace(name, name);
+    }
     entry.validate();
     if (entry.graphDigest.empty() ||
         entry.relativeGraphPath != "entry-" + entry.graphDigest.substr(7) + ".onnx" ||
@@ -96,6 +113,103 @@ readNativeOnnxEntryTable(const NativeModelRunnerSpec& spec)
     entries.push_back(std::move(entry));
   }
   return entries;
+}
+
+std::map<std::string, NativeSubgraphEntryContract>
+nativeCanonicalOnnxEntryContracts(const NativeSelectionProjectionV3& projection)
+{
+  const auto& role = projection.assemblyContract();
+  const auto& generation = projection.generationContract;
+  if (projection.automaticShapeSeed || (generation.enabled && !generation.positionInputPolicy.empty()))
+    throw std::invalid_argument("canonical ONNX entry cuts need a fixed graph boundary");
+  std::map<std::string, std::string> unowned;
+  std::set<std::string> localStatePorts;
+  if (generation.enabled) {
+    std::set<std::string> inputs, outputs;
+    const std::set<std::string> declaredInputs(generation.stateInputNames.begin(),
+                                              generation.stateInputNames.end());
+    const std::set<std::string> declaredOutputs(generation.stateOutputNames.begin(),
+                                               generation.stateOutputNames.end());
+    for (const auto& port : role.expectedInputs) {
+      if (declaredInputs.count(port.name) != 0) inputs.insert(port.name);
+    }
+    for (const auto& port : role.expectedOutputs) {
+      if (declaredOutputs.count(port.name) != 0) outputs.insert(port.name);
+    }
+    localStatePorts = inputs;
+    localStatePorts.insert(outputs.begin(), outputs.end());
+    for (const auto& pair : parseNativeStateSuccessorMap(generation.stateSuccessorMap)) {
+      const bool localInput = inputs.erase(pair.first) != 0;
+      const bool localOutput = outputs.erase(pair.second) != 0;
+      if (localInput != localOutput)
+        throw std::invalid_argument("canonical ONNX state successor crosses its role boundary");
+      if (localInput) unowned.emplace(pair);
+    }
+    if (!inputs.empty() || !outputs.empty() || unowned.empty())
+      throw std::invalid_argument("canonical ONNX generation needs explicit local successors");
+  }
+
+  std::map<std::string, NativeSubgraphEntryContract> result;
+  for (const auto& step : projection.plan.steps) {
+    if (step.unitId != role.selectedRole || step.operation != "CALL_SUBGRAPH") continue;
+    if (step.onnxNodeIndices.empty())
+      throw std::invalid_argument("canonical ONNX entry has no authorized nodes");
+    NativeSubgraphEntryContract entry;
+    entry.entryId = step.artifactEntry;
+    entry.unitId = role.selectedRole;
+    const auto bind = [&] (const auto& slots, auto& names, auto& bindings) {
+      for (const auto& slot : slots) {
+        if (localStatePorts.count(slot.slotId) != 0)
+          throw std::invalid_argument("canonical ONNX state cannot use ordinary step slots");
+        names.push_back(slot.slotId);
+        bindings.emplace(slot.slotId, slot.slotId);
+      }
+    };
+    bind(step.inputSlots, entry.inputNames, entry.inputSlotByGraphName);
+    bind(step.outputSlots, entry.outputNames, entry.outputSlotByGraphName);
+    for (const auto& name : step.localStateSlots) {
+      const auto owner = unowned.find(name);
+      if (owner == unowned.end())
+        throw std::invalid_argument("canonical ONNX local state has an invalid or duplicate owner");
+      entry.inputNames.push_back(name);
+      entry.outputNames.push_back(owner->second);
+      entry.stateSuccessorByInputGraphName.emplace(*owner);
+      unowned.erase(owner);
+    }
+    entry.validate();
+    if (!result.emplace(step.stepId, std::move(entry)).second)
+      throw std::invalid_argument("canonical ONNX entry duplicates a step");
+  }
+  if (!unowned.empty())
+    throw std::invalid_argument("canonical ONNX local state is missing a CALL owner");
+  return result;
+}
+
+std::string
+nativeCanonicalOnnxEntryBinding(const NativeSelectionProjectionV3& projection)
+{
+  const auto& role = projection.assemblyContract().selectedRole;
+  const auto steps = detail::nativeRoleStepContractDigest(projection.plan, role);
+  if (!projection.generationContract.enabled)
+    return steps;
+  auto owners = NativeJson::object();
+  for (const auto& [id, entry] : nativeCanonicalOnnxEntryContracts(projection)) {
+    if (!entry.stateSuccessorByInputGraphName.empty())
+      owners[id] = entry.stateSuccessorByInputGraphName;
+  }
+  return nativePlanningDigest(nativeCanonicalJson(
+    NativeJson{{"steps", steps}, {"stateSuccessorsByStep", std::move(owners)}}));
+}
+
+NativeJson
+nativeCanonicalOnnxEntryRow(const NativeSubgraphEntryContract& entry)
+{
+  NativeJson row{{"id", entry.entryId}, {"file", entry.relativeGraphPath},
+                 {"digest", entry.graphDigest}, {"inputs", entry.inputNames},
+                 {"outputs", entry.outputNames}};
+  if (!entry.stateSuccessorByInputGraphName.empty())
+    row["stateSuccessors"] = entry.stateSuccessorByInputGraphName;
+  return row;
 }
 
 std::vector<std::string>
@@ -121,33 +235,29 @@ checkOnnxEntryTable(const NativeSelectionProjectionV3& projection,
 {
   const auto& role = projection.assemblyContract();
   validateNativeOnnxEntrySelection(projection.plan, role);
-  if (projection.generationContract.enabled || projection.automaticShapeSeed || spec.entryContract ||
+  if (spec.entryContract ||
       spec.role != role.selectedRole || spec.backend != role.backend ||
       spec.metadata.at("canonicalOnnxEntryBinding") !=
-        detail::nativeRoleStepContractDigest(projection.plan, spec.role))
+        nativeCanonicalOnnxEntryBinding(projection))
     throw std::invalid_argument("canonical ONNX entries differ from the selected execution");
   const auto entries = readNativeOnnxEntryTable(spec);
+  const auto contracts = nativeCanonicalOnnxEntryContracts(projection);
   auto rebound = NativeJson::array();
   std::set<std::string> ids;
   std::size_t index = 0;
-  const auto matches = [](const auto& names, const auto& slots) {
-    return std::equal(names.begin(), names.end(), slots.begin(), slots.end(),
-                      [](const auto& name, const auto& slot) { return name == slot.slotId; });
-  };
   for (const auto& step : projection.plan.steps) {
     if (step.unitId != spec.role || step.operation != "CALL_SUBGRAPH") continue;
-    if (index >= entries.size() || step.onnxNodeIndices.empty() || step.artifactEntry.empty() ||
-        !ids.insert(step.artifactEntry).second ||
-        (!rebind && step.artifactEntry != entries[index].entryId) ||
-        !matches(entries[index].inputNames, step.inputSlots) ||
-        !matches(entries[index].outputNames, step.outputSlots))
+    if (index >= entries.size() || !ids.insert(step.artifactEntry).second)
       throw std::invalid_argument("canonical ONNX entry table has an unbound CALL");
-    if (rebind) {
-      const auto& entry = entries[index];
-      rebound.push_back({{"id", step.artifactEntry}, {"file", entry.relativeGraphPath},
-                         {"digest", entry.graphDigest}, {"inputs", entry.inputNames},
-                         {"outputs", entry.outputNames}});
-    }
+    const auto& entry = entries[index];
+    auto expected = contracts.at(step.stepId);
+    expected.relativeGraphPath = entry.relativeGraphPath;
+    expected.graphDigest = entry.graphDigest;
+    if (rebind) expected.entryId = entry.entryId;
+    if (!(expected == entry))
+      throw std::invalid_argument("canonical ONNX entry table has an unbound CALL");
+    expected.entryId = step.artifactEntry;
+    if (rebind) rebound.push_back(nativeCanonicalOnnxEntryRow(expected));
     ++index;
   }
   if (index != entries.size())

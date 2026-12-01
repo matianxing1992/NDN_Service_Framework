@@ -10,6 +10,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/RuntimeTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-entry-runner.hpp"
 
 #include <ndn-cxx/util/sha256.hpp>
 
@@ -3972,6 +3973,7 @@ extractNativeOnnxEntryGraphs(
         role.nodeIndices.size())
     fail("ENTRY_SOURCE");
   const auto& graph = source.graph();
+  const auto contracts = nativeCanonicalOnnxEntryContracts(projection);
   std::set<std::string> initializers;
   for (const auto& value : graph.initializer()) initializers.insert(value.name());
 
@@ -3992,8 +3994,20 @@ extractNativeOnnxEntryGraphs(
         values.push_back(makeMaterialValueInfo({slot.slotId, slot.dtype, slot.shape}));
       return values;
     };
-    const auto inputs = makeValues(step.inputSlots);
-    const auto outputs = makeValues(step.outputSlots);
+    auto inputs = makeValues(step.inputSlots);
+    auto outputs = makeValues(step.outputSlots);
+    const auto addStatePort = [] (auto& values, const auto& boundary, const auto& name) {
+      const auto found = std::find_if(boundary.begin(), boundary.end(),
+        [&] (const auto& port) { return port.name == name; });
+      if (found == boundary.end()) fail("ENTRY_BOUNDARY");
+      values.push_back(makeMaterialValueInfo({found->name, found->dtype, found->shape}));
+    };
+    const auto& entryContract = contracts.at(step.stepId);
+    // Append state ports in the same order as the resolved entry table.
+    for (std::size_t i = step.inputSlots.size(); i < entryContract.inputNames.size(); ++i)
+      addStatePort(inputs, role.expectedInputs, entryContract.inputNames[i]);
+    for (std::size_t i = step.outputSlots.size(); i < entryContract.outputNames.size(); ++i)
+      addStatePort(outputs, role.expectedOutputs, entryContract.outputNames[i]);
     std::vector<const onnx::ValueInfoProto*> inputPointers, outputPointers;
     std::set<std::string> inputNames, readInputs, produced;
     for (const auto& port : inputs) {

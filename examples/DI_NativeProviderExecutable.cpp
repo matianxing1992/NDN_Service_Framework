@@ -1436,8 +1436,10 @@ main(int argc, char** argv)
                              NATIVE_SOURCE_ATTENTION_ENTRY_CAPABILITY_V1,
                              NATIVE_SOURCE_TENSOR_LAYOUT_CAPABILITY_V1};
       if (options.offerBackend == "onnxruntime" || options.offerBackend == "onnxruntime-cpu" ||
-          options.offerBackend == "onnxruntime-cuda")
+          options.offerBackend == "onnxruntime-cuda") {
         config.capabilities.emplace_back(NATIVE_ONNX_ENTRY_CAPABILITY_V1);
+        config.capabilities.emplace_back(NATIVE_ONNX_STATEFUL_ENTRY_CAPABILITY_V1);
+      }
       if (options.exactPacketDiskMiB != 0)
         config.capabilities.emplace_back(ndnsf::di::detail::NATIVE_EXACT_RETENTION_SCOPE);
       if (options.offerBackend == "onnxruntime-cuda" && options.offerDevices.size() == 1)

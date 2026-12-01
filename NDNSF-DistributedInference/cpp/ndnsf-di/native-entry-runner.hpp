@@ -1,6 +1,7 @@
 #ifndef NDNSF_DI_NATIVE_ENTRY_RUNNER_HPP
 #define NDNSF_DI_NATIVE_ENTRY_RUNNER_HPP
 
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeModelRunner.hpp"
 
@@ -60,6 +61,20 @@ struct NativeSubgraphEntryContract
 
 inline constexpr const char* NATIVE_ONNX_ENTRY_TABLE = "canonicalOnnxEntries";
 inline constexpr const char* NATIVE_ONNX_ENTRY_CAPABILITY_V1 = "onnx-call-entry-v1";
+inline constexpr const char* NATIVE_ONNX_STATEFUL_ENTRY_CAPABILITY_V1 =
+  "onnx-stateful-call-entry-v1";
+
+/** Resolve the signed ordinary slots and physical generation state ports of each cut. */
+std::map<std::string, NativeSubgraphEntryContract>
+nativeCanonicalOnnxEntryContracts(const NativeSelectionProjectionV3& projection);
+
+/** Cache binding for a canonical cut, including its selected generation successors. */
+std::string
+nativeCanonicalOnnxEntryBinding(const NativeSelectionProjectionV3& projection);
+
+/** Encode one validated local entry file and its graph boundary. */
+NativeJson
+nativeCanonicalOnnxEntryRow(const NativeSubgraphEntryContract& entry);
 
 std::vector<NativeSubgraphEntryContract>
 readNativeOnnxEntryTable(const NativeModelRunnerSpec& spec);

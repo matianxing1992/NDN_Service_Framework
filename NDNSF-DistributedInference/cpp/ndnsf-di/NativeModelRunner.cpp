@@ -504,7 +504,11 @@ RegistryNativeModelRunnerFactory::create(const NativeModelRunnerSpec& spec) cons
         else {
           child.metadata.erase(NATIVE_ONNX_ENTRY_TABLE);
           child.metadata.erase("canonicalOnnxEntryBinding");
-          // Each stateless entry owns a session. Bound its retained Conv workspace.
+          // The child discovers port order from its own graph, including local state.
+          for (const auto* key : {"inputNames", "input_names", "input_tensors", "input_tensor",
+                                  "outputNames", "output_names", "output_tensors", "output_tensor"})
+            child.metadata.erase(key);
+          // Each entry owns a session. Bound the workspace retained by its arena.
           if (!child.protectedResidentUse)
             child.metadata["disableCpuMemArena"] = "true";
         }
@@ -536,7 +540,8 @@ RegistryNativeModelRunnerFactory::create(const NativeModelRunnerSpec& spec) cons
         child.metadata["statefulModel"] = "true";
         child.metadata["stateInputNames"] = std::move(inputs);
         child.metadata["stateOutputNames"] = std::move(outputs);
-        child.metadata["stateSuccessorMap"] = std::move(successors);
+        child.metadata["stateSuccessorMap"] = successors;
+        child.metadata["kvTensorMap"] = std::move(successors);
       }
       else {
         for (const auto* key : {"statefulModel", "stateInputNames", "stateOutputNames",

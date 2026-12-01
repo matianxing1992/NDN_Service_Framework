@@ -762,7 +762,7 @@ canonicalEntryBinding(const NativeSelectionProjectionV3& projection)
                      return step.unitId == role.selectedRole && !step.onnxNodeIndices.empty();
                    }))
     return {};
-  return detail::nativeRoleStepContractDigest(projection.plan, role.selectedRole);
+  return nativeCanonicalOnnxEntryBinding(projection);
 }
 
 std::string
@@ -1134,6 +1134,7 @@ configureCanonicalOnnxEntries(const NativeSelectionProjectionV3& projection,
     throw std::runtime_error("DI_NATIVE_ONNX_ENTRY_SOURCE_DIGEST");
   const auto external = spec.metadata.find("externalInitializerBytes");
   const auto initializerBytes = external == spec.metadata.end() ? 0 : std::stoull(external->second);
+  auto contracts = nativeCanonicalOnnxEntryContracts(projection);
   auto table = NativeJson::array();
   extractNativeOnnxEntryGraphs(projection, bytes, initializerBytes, control,
     [&](const auto& step, auto child) {
@@ -1149,14 +1150,10 @@ configureCanonicalOnnxEntries(const NativeSelectionProjectionV3& projection,
       if (!std::filesystem::exists(path)) writeFileAtomic(path, child);
       else if (sha256File(path, child.size(), control.requireActive) != digest)
         throw std::runtime_error("DI_NATIVE_ONNX_ENTRY_DIGEST");
-      const auto names = [](const auto& slots) {
-        auto result = NativeJson::array();
-        for (const auto& slot : slots) result.push_back(slot.slotId);
-        return result;
-      };
-      table.push_back(NativeJson{{"id", step.artifactEntry}, {"file", file}, {"digest", digest},
-                                 {"inputs", names(step.inputSlots)},
-                                 {"outputs", names(step.outputSlots)}});
+      auto& entry = contracts.at(step.stepId);
+      entry.relativeGraphPath = file;
+      entry.graphDigest = digest;
+      table.push_back(nativeCanonicalOnnxEntryRow(entry));
     });
   spec.metadata[NATIVE_ONNX_ENTRY_TABLE] = nativeCanonicalJson(table);
   spec.metadata["canonicalOnnxEntryBinding"] = binding;

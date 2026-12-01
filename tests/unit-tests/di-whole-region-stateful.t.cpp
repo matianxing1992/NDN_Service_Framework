@@ -12,6 +12,7 @@
 #include "tests/boost-test.hpp"
 
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/OnnxRuntimeModelRunner.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/onnx/native-onnx-entry-extraction.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeModelRunner.hpp"
@@ -669,6 +670,148 @@ checkStreamingHandleBundle(const TensorBundle& bundle,
 } // namespace
 
 BOOST_AUTO_TEST_SUITE(Spec272WholeRegion)
+
+BOOST_AUTO_TEST_CASE(CanonicalCutsKeepDisjointTypedStateAcrossDecode)
+{
+  auto model = explicitTypedStateModel();
+  auto* graph = model.mutable_graph();
+  addNode(graph, "Identity", "forward-activation", {"state_out"}, "activation");
+  graph->mutable_node(2)->set_input(0, "activation");
+  for (int index = graph->node_size() - 1; index > 1; --index)
+    graph->mutable_node()->SwapElements(index, index - 1);
+  const ModelFile file(model, "typed-entry-cuts");
+  const auto serialized = model.SerializeAsString();
+  const std::vector<std::uint8_t> bytes(serialized.begin(), serialized.end());
+
+  auto plan = twoRolePlan();
+  plan.roles.resize(1);
+  plan.stageLayout.resize(1);
+  plan.steps.resize(1);
+  auto& first = plan.steps.front();
+  first.onnxNodeIndices = {0, 1};
+  first.localStateSlots = {"state_in"};
+  auto activation = first.outputSlots.front();
+  activation.producerStepId = first.stepId;
+  activation.producerSlotId = activation.slotId;
+  auto second = stepWithSlots("stage0/call/1", "stage0", "spec272/stage0/cursor", {0, 1},
+    {activation}, {slot("y", "LOCAL_STEP", "float32", {1, 4})}, {"cursor_in"});
+  second.onnxNodeIndices = {2, 3, 4};
+  plan.steps.push_back(second);
+  auto projection = twoRoleProjection(plan, true);
+  auto& role = projection.assembly;
+  role.nodeIndices = {0, 1, 2, 3, 4};
+  role.expectedOutputs.front().name = "y";
+  projection.selectedRole = role;
+  const auto capabilities = nativePlanRequiredCapabilities(plan);
+  BOOST_CHECK(std::find(capabilities.begin(), capabilities.end(),
+                        NATIVE_ONNX_STATEFUL_ENTRY_CAPABILITY_V1) != capabilities.end());
+
+  auto invalid = projection;
+  invalid.plan.steps[1].localStateSlots = {"state_in"};
+  BOOST_CHECK_THROW(nativeCanonicalOnnxEntryContracts(invalid), std::invalid_argument);
+  invalid.plan.steps[1].localStateSlots.clear();
+  BOOST_CHECK_THROW(nativeCanonicalOnnxEntryContracts(invalid), std::invalid_argument);
+  invalid = projection;
+  invalid.generationContract.stateSuccessorMap = "state_in=cursor_out,cursor_in=state_out";
+  BOOST_CHECK_NE(nativeCanonicalOnnxEntryBinding(projection),
+                 nativeCanonicalOnnxEntryBinding(invalid));
+  const NativeAssemblyControl control{std::chrono::steady_clock::now() + std::chrono::seconds(15),
+                                      [] {}, role.maxSourceBytes, role.maxAssembledBytes};
+  BOOST_CHECK_EXCEPTION(extractNativeOnnxEntryGraphs(invalid, bytes, 0, control,
+    [] (const auto&, auto) { BOOST_FAIL("misowned state produced an ONNX graph"); }),
+    std::runtime_error, [] (const auto& error) {
+      return std::string(error.what()) == "DI_NATIVE_ONNX_ENTRY_BOUNDARY";
+    });
+
+  auto contracts = nativeCanonicalOnnxEntryContracts(projection);
+  auto table = NativeJson::array();
+  extractNativeOnnxEntryGraphs(projection, bytes, 0, control,
+    [&] (const auto& step, const auto& child) {
+      auto& entry = contracts.at(step.stepId);
+      entry.graphDigest = nativePlanningDigest(child.data(), child.size());
+      entry.relativeGraphPath = "entry-" + entry.graphDigest.substr(7) + ".onnx";
+      std::ofstream output(file.root() / entry.relativeGraphPath, std::ios::binary);
+      output.write(reinterpret_cast<const char*>(child.data()), child.size());
+      output.close();
+      BOOST_REQUIRE(output.good());
+      table.push_back(nativeCanonicalOnnxEntryRow(entry));
+    });
+  BOOST_REQUIRE_EQUAL(table.size(), 2);
+  auto spec = wholeRegionRunnerSpec(file, role);
+  spec.metadata["inputNames"] = "x,state_in,cursor_in";
+  spec.metadata["outputNames"] = "y,state_out,cursor_out";
+  spec.metadata[NATIVE_ONNX_ENTRY_TABLE] = nativeCanonicalJson(table);
+  spec.metadata["canonicalOnnxEntryBinding"] = nativeCanonicalOnnxEntryBinding(projection);
+  auto tampered = spec;
+  table.at(1).erase("stateSuccessors");
+  tampered.metadata[NATIVE_ONNX_ENTRY_TABLE] = nativeCanonicalJson(table);
+  BOOST_CHECK_THROW(validateNativeOnnxEntryTable(projection, tampered), std::invalid_argument);
+
+  projection.plan.steps[1].artifactEntry = "current/cursor";
+  bindNativeRunnerPreparationContext(spec, projection,
+                                     {PROVIDER_IDENTITY, PROVIDER_BOOT_ID, 1, file.root().string()});
+  validateNativeOnnxEntryTable(projection, spec);
+  auto probe = std::make_shared<CapturingStateProbe>();
+  RegistryNativeModelRunnerFactory factory;
+  registerMaintainedNativeProviderBackends(factory, nullptr, probe);
+  const auto runner = factory.create(spec);
+  BOOST_REQUIRE(runner);
+  BOOST_CHECK(runner->supportsOpaqueStateHandles());
+
+  RoleExecutionContext ctx;
+  ctx.sessionId = "stateful-entry-session";
+  ctx.requestId = projection.requestId;
+  ctx.role = role.selectedRole;
+  ctx.providerBootId = PROVIDER_BOOT_ID;
+  ctx.attemptEpoch = projection.attempt;
+  ctx.streamingStateExecution = true;
+  ctx.roleSteps = roleSteps(projection.plan, ctx.role);
+  TypedStateReference reference{{0, 0, 0, 0}, 0};
+  const std::vector<std::vector<float>> tokens{{1, 2, 3, 4}, {1, -1, 2, 0}, {2, 3, -1, 1}};
+  for (std::size_t epoch = 0; epoch < tokens.size(); ++epoch) {
+    std::vector<float> expectedState, expectedOutput;
+    std::int64_t expectedCursor = 0;
+    applyTypedStateReference(reference, tokens[epoch], expectedState, expectedOutput,
+                             expectedCursor);
+    ctx.inferenceEpoch = epoch;
+    ctx.activeStep = std::make_shared<const NativeExecutionStepSpec>(ctx.roleSteps->at(0));
+    ctx.stepInputsBySlot = {{"x", floatInput("x", tokens[epoch])}};
+    const auto prefix = runner->run(ctx);
+    checkStreamingHandleBundle(prefix.at("state_out"), {{"state_out", "state_in"}});
+    const auto& state = probe->records.at(epoch);
+    BOOST_REQUIRE_EQUAL(state.size(), 1);
+    BOOST_CHECK_EQUAL(state.front().inputName, "state_in");
+    BOOST_CHECK_EQUAL(state.front().elementType, "float32");
+    BOOST_CHECK(state.front().shape == std::vector<std::int64_t>({1, 4}));
+    BOOST_REQUIRE_EQUAL(state.front().values.size(), expectedState.size());
+    for (std::size_t i = 0; i < expectedState.size(); ++i) {
+      BOOST_CHECK_EQUAL(state.front().indices.at(i), i);
+      BOOST_CHECK_EQUAL(state.front().values.at(i), expectedState[i]);
+    }
+    ctx.activeStep = std::make_shared<const NativeExecutionStepSpec>(ctx.roleSteps->at(1));
+    ctx.stepInputsBySlot = {{"activation", prefix.at("activation")}};
+    const auto suffix = runner->run(ctx);
+    checkStreamingHandleBundle(suffix.at("cursor_out"), {{"cursor_out", "cursor_in"}});
+    const auto& cursor = probe->records.at(epoch);
+    BOOST_REQUIRE_EQUAL(cursor.size(), 1);
+    BOOST_CHECK_EQUAL(cursor.front().inputName, "cursor_in");
+    BOOST_CHECK_EQUAL(cursor.front().elementType, "int64");
+    BOOST_CHECK(cursor.front().shape == std::vector<std::int64_t>({1}));
+    BOOST_REQUIRE_EQUAL(cursor.front().values.size(), 1);
+    BOOST_CHECK_EQUAL(cursor.front().values.front(), expectedCursor);
+    const auto activationViews = decodeTensorBundleViews(prefix.at("activation"));
+    const auto outputViews = decodeTensorBundleViews(suffix.at("y"));
+    BOOST_REQUIRE_EQUAL(activationViews.size(), 1);
+    BOOST_REQUIRE_EQUAL(outputViews.size(), 1);
+    checkFloatValues(floatValues(activationViews.front()), expectedState,
+                     "canonical state epoch " + std::to_string(epoch));
+    checkFloatValues(floatValues(outputViews.front()), expectedOutput,
+                     "canonical output epoch " + std::to_string(epoch));
+    BOOST_REQUIRE(runner->stateHandleSnapshot(ctx.sessionId));
+  }
+  runner->releaseSessionState(ctx.sessionId);
+  BOOST_CHECK(!runner->stateHandleSnapshot(ctx.sessionId));
+}
 
 /** Real OnnxRuntimeModelRunner, explicit typed state, PREFILL -> DECODE -> DECODE.
  *

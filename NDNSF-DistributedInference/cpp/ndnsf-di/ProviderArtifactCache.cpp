@@ -3,6 +3,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-backend-variant.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/RuntimeTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-entry-runner.hpp"
 
 #include <algorithm>
 #include <condition_variable>
@@ -22,9 +23,16 @@ std::string
 artifactTemplateKey(const ProviderArtifactKey& key, const NativeSelectionProjectionV3& projection)
 {
   auto result = key.canonicalKey();
-  if (!projection.plan.steps.empty())
-    result += "|sealed-role-steps-v1|" +
-      detail::nativeRoleStepContractDigest(projection.plan, key.role);
+  if (!projection.plan.steps.empty()) {
+    const bool statefulCut = projection.generationContract.enabled &&
+      std::any_of(projection.plan.steps.begin(), projection.plan.steps.end(),
+        [&] (const auto& step) {
+          return step.unitId == key.role && !step.onnxNodeIndices.empty();
+        });
+    result += "|sealed-role-steps-v1|" + (statefulCut
+      ? nativeCanonicalOnnxEntryBinding(projection)
+      : detail::nativeRoleStepContractDigest(projection.plan, key.role));
+  }
   return result;
 }
 

@@ -1074,6 +1074,10 @@ nativePlanRequiredCapabilities(const NativeExecutionPlan& plan)
   if (std::any_of(plan.steps.begin(), plan.steps.end(),
                   [] (const auto& step) { return !step.onnxNodeIndices.empty(); })) {
     required.emplace_back(NATIVE_ONNX_ENTRY_CAPABILITY_V1);
+    if (std::any_of(plan.steps.begin(), plan.steps.end(), [] (const auto& step) {
+          return !step.onnxNodeIndices.empty() && !step.localStateSlots.empty();
+        }))
+      required.emplace_back(NATIVE_ONNX_STATEFUL_ENTRY_CAPABILITY_V1);
   }
   return required;
 }

@@ -121,10 +121,11 @@ struct NativeExecutionStepSpec
   std::string artifactEntry;
   std::vector<NativeStepSlotSpec> inputSlots;
   std::vector<NativeStepSlotSpec> outputSlots;
+  // Indexed canonical entries use physical input names from the signed generation contract.
   std::vector<std::string> localStateSlots;
   // Half-open interval of source model layers owned by this step, if declared.
   std::pair<std::uint64_t, std::uint64_t> sourceLayers{};
-  // Canonical source node selection for stateless ONNX CALLs. Its owning
+  // Canonical source node selection for ONNX CALLs. Its owning
   // role's assembly recipe independently restricts the union of these cuts.
   std::vector<std::uint64_t> onnxNodeIndices;
 

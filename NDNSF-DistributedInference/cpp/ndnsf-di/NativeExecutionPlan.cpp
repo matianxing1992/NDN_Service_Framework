@@ -691,7 +691,7 @@ NativeExecutionStepSpec::validate() const
     throw std::invalid_argument("execution step artifact entry disagrees with its operation");
   }
   if (!onnxNodeIndices.empty() &&
-      (operation != "CALL_SUBGRAPH" || !localStateSlots.empty() ||
+      (operation != "CALL_SUBGRAPH" ||
        inputSlots.empty() || outputSlots.empty() ||
        std::adjacent_find(onnxNodeIndices.begin(), onnxNodeIndices.end(),
                           std::greater_equal<std::uint64_t>{}) != onnxNodeIndices.end())) {
