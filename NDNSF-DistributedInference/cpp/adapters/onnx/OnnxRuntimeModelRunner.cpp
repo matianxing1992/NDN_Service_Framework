@@ -35,6 +35,18 @@
 #include <sstream>
 
 namespace ndnsf::di {
+
+std::string
+normalizeCudaWorkspaceSwitch(const std::string& value)
+{
+  auto lowered = value;
+  std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                 [] (unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+  if (lowered == "1" || lowered == "true" || lowered == "yes" || lowered == "on") return "1";
+  if (lowered == "0" || lowered == "false" || lowered == "no" || lowered == "off") return "0";
+  return lowered;
+}
+
 namespace {
 
 class ScopedBackendExecutionTiming
@@ -390,11 +402,21 @@ sessionIdentity(const NativeModelRunnerSpec& spec,
   if (automaticIo != spec.metadata.end() &&
       automaticIo->second.size() > NATIVE_AUTOMATIC_ONNX_IO_MAX_BYTES)
     throw std::invalid_argument("AUTOMATIC_IO_LIMIT");
+  const auto cudnnWorkspace = normalizeCudaWorkspaceSwitch(metadata(
+    {"cudnnConvUseMaxWorkspace", "cudnn_conv_use_max_workspace"}));
+  const auto arenaStrategy = metadata({"arenaExtendStrategy", "arena_extend_strategy"});
   const auto protectedIdentity = metadata({"protectedResidentIdentity"});
   if (!protectedIdentity.empty()) {
     if (automaticIo == spec.metadata.end()) {
-      if (!spec.deferDependencyInputWarmup) return protectedIdentity;
-      const auto framed = "ndnsf-di-deferred-dependency-warmup:" + protectedIdentity;
+      // The resident identity is reused only when the CUDA allocator/workspace
+      // switches are identical too.
+      auto base = protectedIdentity;
+      if (!cudnnWorkspace.empty() || !arenaStrategy.empty()) {
+        base += ":cuda:" + std::to_string(cudnnWorkspace.size()) + ":" + cudnnWorkspace +
+                ":" + std::to_string(arenaStrategy.size()) + ":" + arenaStrategy;
+      }
+      if (!spec.deferDependencyInputWarmup) return base;
+      const auto framed = "ndnsf-di-deferred-dependency-warmup:" + base;
       return sha256TensorBytes(std::vector<std::uint8_t>(framed.begin(), framed.end()));
     }
     auto framed = std::string(automaticSource == spec.metadata.end()
@@ -404,6 +426,9 @@ sessionIdentity(const NativeModelRunnerSpec& spec,
     if (automaticSource != spec.metadata.end())
       framed += std::to_string(automaticSource->second.size()) + ":" + automaticSource->second;
     if (spec.deferDependencyInputWarmup) framed += ":deferred-dependency-warmup";
+    // CUDA allocator/workspace switches change the resident session identity.
+    framed += ":" + std::to_string(cudnnWorkspace.size()) + ":" + cudnnWorkspace;
+    framed += ":" + std::to_string(arenaStrategy.size()) + ":" + arenaStrategy;
     return sha256TensorBytes(std::vector<std::uint8_t>(framed.begin(), framed.end()));
   }
   const auto modelDigest = metadata({"assembledModelDigest", "artifactDigest",
@@ -446,6 +471,11 @@ sessionIdentity(const NativeModelRunnerSpec& spec,
     frame(key);
     frame(metadata({key}));
   }
+  if (!cudnnWorkspace.empty() || !arenaStrategy.empty()) {
+    frame("cudaWorkspaceOptions");
+    frame(cudnnWorkspace);
+    frame(arenaStrategy);
+  }
   if (selection.selectedProvider == "cpu" && runnerMetadataBool(spec, {"disableCpuMemArena"})) {
     frame("disableCpuMemArena");
   }
@@ -469,6 +499,12 @@ sessionIdentity(const NativeModelRunnerSpec& spec,
 
 } // namespace
 
+std::string
+nativeSessionIdentity(const NativeModelRunnerSpec& spec,
+                      const OnnxRuntimeProviderSelection& selection)
+{
+  return sessionIdentity(spec, selection);
+}
 
 namespace {
 
@@ -635,10 +671,51 @@ makeSessionOptions(const OnnxRuntimeProviderSelection& selection,
     const auto device = std::to_string(deviceId);
     // The cuDNN Frontend heuristic can retry a spatial video Conv in TF32
     // after rejecting its FP32 plans. The DEFAULT search qualified this case.
-    const char* keys[] = {"device_id", "use_tf32", "cudnn_conv_algo_search"};
-    const char* values[] = {device.c_str(), "0", "DEFAULT"};
-    const std::size_t optionCount = graphMetadata.hasFp32SpatialVideoConvolution ? 3 : 2;
-    Ort::ThrowOnError(api.UpdateCUDAProviderOptions(cudaOptions.get(), keys, values, optionCount));
+    std::array<std::string, 5> optionStorage{"device_id", device, "use_tf32", "0",
+                                             "cudnn_conv_algo_search"};
+    std::vector<const char*> keys;
+    std::vector<const char*> values;
+    for (std::size_t index = 0; index < 2; ++index) {
+      keys.push_back(optionStorage[index * 2].c_str());
+      values.push_back(optionStorage[index * 2 + 1].c_str());
+    }
+    if (graphMetadata.hasFp32SpatialVideoConvolution) {
+      keys.push_back(optionStorage[4].c_str());
+      values.push_back("DEFAULT");
+    }
+    // The VAE workspace probe toggles these two CUDA provider options through
+    // catalog runner metadata. Absent metadata keeps the qualified defaults.
+    const auto workspaceSetting = runnerMetadataValue(
+      spec, {"cudnnConvUseMaxWorkspace", "cudnn_conv_use_max_workspace"});
+    if (!workspaceSetting.empty()) {
+      auto normalized = workspaceSetting;
+      std::transform(normalized.begin(), normalized.end(), normalized.begin(),
+                     [] (unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+      if (normalized == "1" || normalized == "true" || normalized == "yes" ||
+          normalized == "on") {
+        keys.push_back("cudnn_conv_use_max_workspace");
+        values.push_back("1");
+      }
+      else if (normalized == "0" || normalized == "false" || normalized == "no" ||
+               normalized == "off") {
+        keys.push_back("cudnn_conv_use_max_workspace");
+        values.push_back("0");
+      }
+      else {
+        throw std::invalid_argument("invalid cudnnConvUseMaxWorkspace runner metadata");
+      }
+    }
+    const auto arenaSetting = runnerMetadataValue(
+      spec, {"arenaExtendStrategy", "arena_extend_strategy"});
+    if (!arenaSetting.empty()) {
+      if (arenaSetting != "kSameAsRequested" && arenaSetting != "kNextPowerOfTwo") {
+        throw std::invalid_argument("invalid arenaExtendStrategy runner metadata");
+      }
+      keys.push_back("arena_extend_strategy");
+      values.push_back(arenaSetting.c_str());
+    }
+    Ort::ThrowOnError(api.UpdateCUDAProviderOptions(cudaOptions.get(), keys.data(),
+                                                    values.data(), keys.size()));
     options.AppendExecutionProvider_CUDA_V2(*cudaOptions);
     if (!runnerMetadataBool(spec, {"allowCpuFallback", "allow_cpu_fallback"}) &&
         graphMetadata.hostMetadataNodes.empty()) {

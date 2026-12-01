@@ -205,6 +205,17 @@ validate(const fs::path& configuration, const std::optional<fs::path>& cudaOutpu
     spec.metadata["evidence.modelDigest"] = graphDigest;
     spec.metadata["evidence.artifactDigest"] = graphDigest;
     spec.metadata["evidence.planDigest"] = configurationDigest;
+    // T07 VAE workspace/arena probe: forward the controlled CUDA options so a
+    // single-stage diagnostic can exercise the same session builder the
+    // production runner uses.
+    for (const auto* key : {"cudnnConvUseMaxWorkspace", "cudnn_conv_use_max_workspace",
+                            "arenaExtendStrategy", "arena_extend_strategy"}) {
+      const auto found = config.find(key);
+      if (found == config.end()) continue;
+      if (!found->is_string() || found->get<std::string>().empty())
+        throw std::invalid_argument("checkpoint oracle CUDA option is invalid");
+      spec.metadata[key] = found->get<std::string>();
+    }
     spec.metadata["evidence.epoch"] = "1";
     spec.metadata["evidence.createdAtMs"] = std::to_string(
       std::chrono::duration_cast<std::chrono::milliseconds>(

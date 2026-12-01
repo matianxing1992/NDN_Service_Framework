@@ -86,7 +86,10 @@ namespace ndn_service_framework
     };
   namespace {
   constexpr std::uint64_t MAX_RETAINED_PACKET_DISK_BYTES = 128ULL << 30;
-  constexpr std::size_t MAX_RETAINED_PACKET_REQUESTS = 32;
+  // A Wan generation issues 103 sequential child requests and keeps each
+  // response reference until the clip is assembled, so a 32-request cap rejects
+  // the 33rd child.  Keep the retention bounded but admit the full generation.
+  constexpr std::size_t MAX_RETAINED_PACKET_REQUESTS = 256;
   constexpr std::uint64_t MAX_IN_MEMORY_RESPONSE_SEGMENTS = 256;
 
   std::string sha256DigestString(ndn::span<const std::uint8_t> payload);

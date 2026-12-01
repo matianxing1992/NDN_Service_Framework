@@ -15,6 +15,22 @@
 
 namespace ndnsf::di {
 
+/** Normalize the controlled cudnn workspace switch to "1"/"0".
+ *
+ * The runner and its resident-session cache key must agree on one spelling so
+ * equivalent metadata (true/yes/on, false/no/off) cannot split the cache.
+ */
+std::string normalizeCudaWorkspaceSwitch(const std::string& value);
+
+struct OnnxRuntimeProviderSelection;
+
+/** Stable resident-session identity used as the cache key.
+ *
+ * Exposed so the cache-key contract (including the controlled CUDA switches)
+ * can be asserted without constructing a runner. */
+std::string nativeSessionIdentity(const NativeModelRunnerSpec& spec,
+                                  const OnnxRuntimeProviderSelection& selection);
+
 class OnnxRuntimeSessionCache;
 struct AutomaticOnnxGenerationProbe;
 

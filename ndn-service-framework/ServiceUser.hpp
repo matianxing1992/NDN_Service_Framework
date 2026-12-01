@@ -42,6 +42,8 @@
 #include <utility>
 #include <vector>
 
+#include "segment-manifest.hpp"
+
 
 namespace ndn_service_framework{
 

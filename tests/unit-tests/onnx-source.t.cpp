@@ -1,3 +1,4 @@
+#include "NDNSF-DistributedInference/cpp/adapters/onnx/OnnxRuntimeModelRunner.hpp"
 #include "tests/boost-test.hpp"
 
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxRecipeAssembler.hpp"
@@ -1341,6 +1342,44 @@ BOOST_AUTO_TEST_CASE(ConstantOfShapeRejectsNonBooleanOrMissingFillBytes)
   }
 }
 
+BOOST_AUTO_TEST_CASE(ControlledCudaWorkspaceSwitchHasOneCacheSpelling)
+{
+  for (const auto* value : {"1", "true", "TRUE", "yes", "On"}) {
+    BOOST_CHECK_EQUAL(normalizeCudaWorkspaceSwitch(value), "1");
+  }
+  for (const auto* value : {"0", "false", "FALSE", "no", "off"}) {
+    BOOST_CHECK_EQUAL(normalizeCudaWorkspaceSwitch(value), "0");
+  }
+  BOOST_CHECK_EQUAL(normalizeCudaWorkspaceSwitch("custom"), "custom");
+}
+BOOST_AUTO_TEST_CASE(CudaSwitchesSplitTheResidentSessionIdentity)
+{
+  NativeModelRunnerSpec spec;
+  spec.role = "encoder";
+  spec.kind = "onnx-model";
+  spec.backend = "onnxruntime-cuda";
+  const std::string digest = "sha256:" + std::string(64, 'a');
+  for (const auto* key : {"assembledModelDigest", "graphDigest",
+                          "canonicalInitializerDigest", "recipeDigest", "backendAbi"}) {
+    spec.metadata[key] = digest;
+  }
+  OnnxRuntimeProviderSelection selection;
+  selection.selectedProvider = "cuda";
+  selection.deviceId = "0";
+  const auto base = nativeSessionIdentity(spec, selection);
+  BOOST_REQUIRE(!base.empty());
+  spec.metadata["cudnnConvUseMaxWorkspace"] = "0";
+  const auto zero = nativeSessionIdentity(spec, selection);
+  BOOST_CHECK(zero != base);
+  spec.metadata["cudnnConvUseMaxWorkspace"] = "true";
+  const auto enabled = nativeSessionIdentity(spec, selection);
+  spec.metadata["cudnn_conv_use_max_workspace"] = "1";
+  BOOST_CHECK_EQUAL(nativeSessionIdentity(spec, selection), enabled);
+  spec.metadata.erase("cudnnConvUseMaxWorkspace");
+  spec.metadata.erase("cudnn_conv_use_max_workspace");
+  spec.metadata["arenaExtendStrategy"] = "kSameAsRequested";
+  BOOST_CHECK(nativeSessionIdentity(spec, selection) != base);
+}
 BOOST_AUTO_TEST_SUITE_END()
 
 } // namespace ndnsf::di::tests
