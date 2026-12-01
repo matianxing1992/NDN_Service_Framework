@@ -17,12 +17,17 @@ bounded pages of the frozen snapshot; its prompt requires reading the listed
 source changes and citing `path:line` before reporting a defect.
 The native DSH path is prompt-cache aware: the audit contract, tool schemas and
 configured prompt occupy a byte-stable prefix, the dynamic snapshot description
-follows, and tool results are append-only.  This lets the provider reuse its
+follows, and tool results are append-only. This lets the provider reuse its
 cached prefix across rounds and, for repeated audits, across executions when the
-configured prompt is unchanged.  Each audit stores input/cache-read token totals
-and a hit rate; use it to verify reuse rather than assume it.  For open-design,
-keep the provider's `cacheRetention` at `short` or `long` (not `none`); the
-default is `short`, and `long` reduced cross-audit misses in local measurements. Its model request neither uses the main
+configured prompt is unchanged. Each audit stores input/cache-read token totals
+and a hit rate; use it to verify reuse rather than assume it.
+
+Prompt-cache retention is a provider/profile setting, not a plugin field. For
+open-design, configure `cacheRetention: short` or `long` (not `none`) in the
+profile and verify the installed DSH pi-ai build supports that retention. The
+local host used `long`; the measured audits and the exact profile/adaptor paths
+are recorded in `verification.md`. The plugin itself does not set or claim the
+provider's retention policy. Its model request neither uses the main
 session's tools nor starts a turn in that session. Reports use the existing
 delivery path.
 

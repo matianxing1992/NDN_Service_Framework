@@ -260,6 +260,7 @@ export async function runDshAudit(llm, option, { record, settings, snapshot, sig
     let finish;
     for (let transientAttempt = 0; ; ++transientAttempt) {
       content = [];
+      const attemptUsage = [];
       let bytes = 0;
       finish = undefined;
       try {
@@ -271,7 +272,7 @@ export async function runDshAudit(llm, option, { record, settings, snapshot, sig
           } else if (chunk.type === 'block-end') {
             content.push(chunk.block);
             bytes += Buffer.byteLength(JSON.stringify(chunk.block));
-          } else if (chunk.type === 'usage') usage.push(chunk.usage);
+          } else if (chunk.type === 'usage') attemptUsage.push(chunk.usage);
           else if (chunk.type === 'finish') finish = chunk;
           if (bytes > RESPONSE_BYTES) throw new AuditError('DSH_RESPONSE_LIMIT',
             'DSH 审计模型单轮输出过长。', '缩小审计范围或改用其他审计模型。');
@@ -296,6 +297,7 @@ export async function runDshAudit(llm, option, { record, settings, snapshot, sig
           failure?.message ?? 'DSH 模型调用失败。', '检查 DSH 的提供商登录状态、配额和模型配置。',
           dshFailureIsTransient(failure));
       }
+      usage.push(...attemptUsage);
       break;
     }
     signal.throwIfAborted();

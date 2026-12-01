@@ -1,3 +1,42 @@
+## 0.2.18 prompt-cache measurements and config source (2026-12-01)
+
+- Prefix layout: message 1 is a byte-stable audit contract/tool schema, message 2
+  is the configured prompt when the snapshot embeds it, and message 3 is the
+  per-audit snapshot description; tool results are append-only. The stored
+  `cachePrefixDigest` for the measured audits was
+  `ad34e49782daad9efc0a8aef85ca5d4f425ee86b32677f9e289f006d49cc9edf`.
+- Provider: installed DSH pi-ai adapter at
+  `/home/tma1/.local/share/dsh-vscode/runtime/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-llm-pi-ai/lib/index.js`.
+  Its `mapUsage` maps `usage.input` to `inputTokens` and `usage.cacheRead` to
+  `cacheReadTokens`; pi-ai's `openai-responses-shared.js` sets `usage.input` to
+  `input_tokens - cached_tokens - cache_write_tokens`, so the recorded
+  `inputTokens` does not include cache reads. The observed sample satisfies
+  `totalTokens = inputTokens + cacheReadTokens + outputTokens`
+  (e.g. 1141 + 1273 + 227 = 2641).
+- Retention config is outside the repository, in
+  `/home/tma1/.dsh/profiles/web/cordis.patch.yml` under `llm-pi-ai.providers.open-design`:
+  `cacheRetention: long`. The installed pi-ai `resolveCacheRetention` defaults to
+  `short` when the profile does not set it; `long` sends the longer retention
+  request when the provider compatibility supports it. The plugin neither reads
+  nor sets this provider field.
+- Measured in the live host, same session and same audit prompt:
+  - `AUD-71f87786`: 6 calls, input 39,156 / cacheRead 65,172 / hit 62.47%;
+    first call input 1,141 + cacheRead 1,273; final call input 10,494 +
+    cacheRead 29,923.
+  - `AUD-f24f35c2`: 6 calls, input 38,939 / cacheRead 66,749 / hit 63.16%;
+    first call input 1,141 + cacheRead 1,273; final call input 427 +
+    cacheRead 39,775.
+  - Both audits share the prefix digest above and the same audit cache key
+    `dsh-audit-a930a6f20306a7be164a8c73caa14c73`.
+- Baseline before the cache fixes (`AUD-9dfb68b0` with 0.2.11): 14 calls,
+  input 122,761 / cacheRead 318,238 / hit 72.16%, but the final call was
+  input 61,736 + cacheRead 0 because the prefix was mutated by context pruning.
+- `npm test`: 122 passed. Failed transient attempts no longer contribute usage
+  to the aggregate (only a completed attempt's usage is appended).
+- Limitation: provider-side caching is automatic and not guaranteed by the
+  plugin; profile config is deployment-side and must be repeated on another
+  host. `cacheRetention: long` storage/expiry behavior is provider-specific.
+
 # Verification: dsh-codex-audit
 
 ## 0.2.4 DSH models (2026-11-30)
