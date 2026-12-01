@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtemp, writeFile, mkdir, readFile, rm, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { execute } from '../lib/codex-runner.js';
-import { createSnapshot, digest, checkSnapshotCurrent, describeBasis } from '../lib/snapshot.js';
+import { createSnapshot, digest, checkSnapshotCurrent, describeBasis,
+  describeConversationInput } from '../lib/snapshot.js';
 
 test('snapshot includes dirty tracked, untracked and ignored active Spec without credentials or escaping links', async () => {
   const root = await mkdtemp('/tmp/dsh-audit-source-test-');
@@ -84,6 +85,20 @@ test('legacy history does not invent an uncommitted-file count', () => {
   assert.match(describeBasis({ head: 'old' }), /旧记录未保存工作区改动清单/);
 });
 
+test('focused transcript descriptors use the recorded focus budget', () => {
+  const kept = describeConversationInput({ totalEvents: 20, totalBytes: 2048,
+    focus: { events: 5, keptEvents: 5, omittedEvents: 0, oversizedEvents: 0,
+      bytes: 1024, fromSeq: 10, toSeq: 14 } }, 'focused');
+  assert.match(kept, /本期 focused 窗口 5 条/);
+  assert.doesNotMatch(kept, /旧记录未保存输入统计/);
+  const omitted = describeConversationInput({ totalEvents: 20, totalBytes: 2048,
+    focus: { events: 5, keptEvents: 3, omittedEvents: 2, oversizedEvents: 1,
+      bytes: 512, fromSeq: 10, toSeq: 14 } }, 'focused');
+  assert.match(omitted, /省略较旧的 2 条/);
+  assert.match(omitted, /含 1 条单条超限/);
+  assert.match(omitted, /省略部分内容未知/);
+});
+
 test('a transcript beyond the background budget still snapshots and states what was omitted', async () => {
   const root = await mkdtemp('/tmp/dsh-audit-overflow-');
   let snapshot;
@@ -113,6 +128,7 @@ test('a transcript beyond the background budget still snapshots and states what 
     assert.equal(conversation.focus.events, 10);
     assert.equal(conversation.focus.omittedEvents, 0);
     assert.match(snapshot.prompt, /历史背景纳入/);
+    assert.match(snapshot.prompt, /本期 focused 窗口 10 条/);
     assert.match(snapshot.prompt, /省略部分内容未知/);
     const conversationText = await readFile(join(snapshot.path, '__audit_input__/conversation.txt'), 'utf8');
     assert.match(conversationText, /被省略的旧事件不在快照内/);
