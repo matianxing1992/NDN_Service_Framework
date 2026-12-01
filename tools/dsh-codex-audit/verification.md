@@ -1,5 +1,8 @@
 ## 0.2.21–0.2.24 focused provenance and live activation (2026-12-01)
 
+- 0.2.25: malformed DSH reports are repaired with two JSON-only correction turns;
+  if repair still fails, the raw analysis is kept as a completed report with a
+  needs-user recovery note instead of failing the audit.
 - 0.2.22/0.2.23 (commit cd27a098): the focused non-omission wording was unified
   first in the snapshot describer and then in the panel's `conversationInput`;
   the panel branch has a rendered test, not only a source assertion.
@@ -8,7 +11,7 @@
   `basis.conversation.focus` key. A missing key or a legacy `focused` key returns
   the explicit `本快照未包含输入统计` fallback, never
   `旧记录未保存输入统计`. `node --test test/snapshot.test.js` covers both the
-  normal and legacy shapes (5/5); `npm test` is 125/125; `test/audit-panel-conversation.test.js` renders the panel and covers all three focused branches.
+  normal and legacy shapes (5/5); `npm test` is 127/127; `test/audit-panel-conversation.test.js` renders the panel and covers all three focused branches.
 - `createSnapshot` always writes `basis.conversation.focus` and both `focus.txt`
   and the prompt use the same describer, so a correctly generated snapshot shows
   the focused event count, byte count, seq range and omission note; a non-omitted

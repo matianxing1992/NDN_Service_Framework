@@ -211,3 +211,55 @@ test('DSH audit keeps a stable cache prefix across audits', async t => {
   assert.deepEqual(secondPrefix, firstPrefix);
   assert.equal(second.digest, first.digest);
 });
+
+test('DSH audit repairs a malformed report instead of failing the run', async t => {
+  const path = await mkdtemp(join(tmpdir(), 'dsh-audit-repair-'));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  await mkdir(join(path, '__audit_input__'));
+  const report = { report: 'Recovered report', documentChanges: [],
+    blockedRecovery: { decision: 'not-applicable', summary: '', steps: [] } };
+  let round = 0;
+  const llm = { async prepareCall(config) {
+    return { config, async *stream(request) {
+      ++round;
+      if (round === 1) {
+        yield block({ type: 'text', text: 'not json' });
+        yield finish('stop');
+      } else {
+        const last = request.messages.findLast(message => message.role === 'user');
+        assert.match(last.content[0].text, /上一条不是有效的 JSON/);
+        yield block({ type: 'text', text: JSON.stringify(report) });
+        yield finish('stop');
+      }
+    } };
+  } };
+  const result = await runDshAudit(llm, { engine: 'dsh', provider: 'p', modelId: flash }, {
+    record: { sessionId: 's' }, snapshot: { path, hashes: {}, prompt: 'audit' },
+    settings: { effort: DSH_DEFAULT_EFFORT },
+  });
+  assert.equal(result.report, report.report);
+  assert.equal(result.reportRepairs, 1);
+});
+
+test('DSH audit keeps raw output when structured repair also fails', async t => {
+  const path = await mkdtemp(join(tmpdir(), 'dsh-audit-raw-'));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  await mkdir(join(path, '__audit_input__'));
+  let round = 0;
+  const llm = { async prepareCall(config) {
+    return { config, async *stream() {
+      ++round;
+      yield block({ type: 'text', text: 'analysis without json' });
+      yield finish('stop');
+    } };
+  } };
+  const result = await runDshAudit(llm, { engine: 'dsh', provider: 'p', modelId: flash }, {
+    record: { sessionId: 's' }, snapshot: { path, hashes: {}, prompt: 'audit' },
+    settings: { effort: DSH_DEFAULT_EFFORT },
+  });
+  assert.equal(round, 3);
+  assert.match(result.report, /模型未返回结构化 JSON/);
+  assert.match(result.report, /analysis without json/);
+  assert.equal(result.blockedRecovery.decision, 'needs-user');
+  assert.equal(result.reportRepairs, 2);
+});

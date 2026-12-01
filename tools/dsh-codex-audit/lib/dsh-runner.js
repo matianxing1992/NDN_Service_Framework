@@ -32,6 +32,20 @@ const reportSchema = z.strictObject({ report: z.string().trim().min(1),
     summary: z.string(), steps: z.array(z.string()),
   }) });
 
+/** Parse a model report with one tolerant rescue for fenced/preceded JSON. */
+function parseReportPayload(text) {
+  const raw = String(text ?? '').trim();
+  const fenced = raw.replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1').trim();
+  const candidates = [fenced];
+  const start = fenced.indexOf('{');
+  const end = fenced.lastIndexOf('}');
+  if (start >= 0 && end > start) candidates.push(fenced.slice(start, end + 1));
+  for (const candidate of candidates) {
+    try { return reportSchema.parse(JSON.parse(candidate)); } catch { /* try next shape */ }
+  }
+  return null;
+}
+
 export async function readDshModels(llm) {
   if (!llm || typeof llm.listProviders !== 'function') return [];
   let providers;
@@ -242,6 +256,7 @@ export async function runDshAudit(llm, option, { record, settings, snapshot, sig
   let contextBytes = 0;
   let calls = 0;
   let unreadReportRetried = false;
+  let reportRepairs = 0;
   let finalOnly = false;
   const sourceChanges = snapshot.basis?.workingTreeChanges?.length ?? 0;
   const usage = [];
@@ -304,29 +319,53 @@ export async function runDshAudit(llm, option, { record, settings, snapshot, sig
     const reason = finish?.reason;
     if (reason?.kind === 'stop') {
       const text = content.filter(block => block.type === 'text').map(block => block.text).join('');
-      try {
-        const result = reportSchema.parse(JSON.parse(text.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1')));
-        // A report that never opened a source file cannot have checked the
-        // working-tree changes it claims to audit. Give the model one guided
-        // chance to read the evidence instead of accepting an ungrounded report.
-        if (sourceChanges > 0 && stats.sourceReads === 0 && !unreadReportRetried &&
-            !finalOnly && round < MAX_ROUNDS - 3) {
-          unreadReportRetried = true;
+      const result = parseReportPayload(text);
+      if (!result) {
+        // Models occasionally wrap or preface JSON. Ask for a correction while
+        // the round budget remains; if that also fails, keep the raw analysis as
+        // a completed report instead of dropping the whole audit.
+        if (reportRepairs < 2 && round < MAX_ROUNDS - 1) {
+          ++reportRepairs;
           messages.push({ id: randomUUID(), role: 'assistant', content, source: {
             kind: 'model', provider: call.config.provider, model: call.config.model,
             replayState: finish.replayState } });
           messages.push({ id: randomUUID(), role: 'user', content: [{ type: 'text', text:
-            '报告未被接受：快照含当前源码/工作区改动，但本轮没有实际读取任何源码。' +
-            '请先用 grep_snapshot 定位，再用 read_snapshot 读取 source-changes.json 中列出的文件' +
-            '及其调用链，然后重新提交报告；未读取的文件只能标为未验证。' }] });
+            '上一条不是有效的 JSON 报告。请只输出一个 JSON 对象，字段为 report、documentChanges、' +
+            'blockedRecovery；不要代码围栏、解释或前后缀。' + JSON.stringify(REPORT_SCHEMA) }] });
           continue;
         }
-        return { ...result, usage: usage.length ? { calls: usage } : undefined,
+        const rawReport = text.trim();
+        return { report: (rawReport ? '模型未返回结构化 JSON，以下为原始输出：\n' + rawReport :
+            '模型未返回可解析的审计报告；请人工复核本次运行。'),
+          documentChanges: [],
+          blockedRecovery: { decision: 'needs-user',
+            summary: '模型未返回符合 schema 的结构化报告；已保留原始输出供人工复核。', steps: [] },
+          usage: usage.length ? { calls: usage } : undefined,
           cachePrefixDigest, cacheKey: auditCacheSessionId,
           effectiveModel: call.config.model, effectiveEffort: selectedEffort,
+          reportRepairs,
           modelObservation: { status: 'routed', source: 'dsh-llm', provider: call.config.provider } };
-      } catch { throw new AuditError('DSH_INVALID_REPORT', 'DSH 模型未返回完整的结构化报告。',
-        '缩小本次审计范围后重试。'); }
+      }
+      // A report that never opened a source file cannot have checked the
+      // working-tree changes it claims to audit. Give the model one guided
+      // chance to read the evidence instead of accepting an ungrounded report.
+      if (sourceChanges > 0 && stats.sourceReads === 0 && !unreadReportRetried &&
+          !finalOnly && round < MAX_ROUNDS - 3) {
+        unreadReportRetried = true;
+        messages.push({ id: randomUUID(), role: 'assistant', content, source: {
+          kind: 'model', provider: call.config.provider, model: call.config.model,
+          replayState: finish.replayState } });
+        messages.push({ id: randomUUID(), role: 'user', content: [{ type: 'text', text:
+          '报告未被接受：快照含当前源码/工作区改动，但本轮没有实际读取任何源码。' +
+          '请先用 grep_snapshot 定位，再用 read_snapshot 读取 source-changes.json 中列出的文件' +
+          '及其调用链，然后重新提交报告；未读取的文件只能标为未验证。' }] });
+        continue;
+      }
+      return { ...result, usage: usage.length ? { calls: usage } : undefined,
+        cachePrefixDigest, cacheKey: auditCacheSessionId,
+        effectiveModel: call.config.model, effectiveEffort: selectedEffort,
+        reportRepairs,
+        modelObservation: { status: 'routed', source: 'dsh-llm', provider: call.config.provider } };
     }
     const requested = content.filter(block => block.type === 'tool-call');
     if (reason?.kind !== 'tool-calls' || !requested.length) break;
