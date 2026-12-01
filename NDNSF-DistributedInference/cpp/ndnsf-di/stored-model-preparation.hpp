@@ -23,6 +23,7 @@ struct NativeStoredPreparedModel
   NativePreparedCanonicalPublication publication;
   NativeStoredModelCatalog objects;
   std::string configurationJson;
+  NativeStoredModelBundleReceipts bundleReceipts;
 };
 
 /** Publish existing inspected materials directly into the stored format, once.

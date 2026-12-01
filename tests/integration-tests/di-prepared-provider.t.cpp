@@ -723,7 +723,8 @@ static std::weak_ptr<MessageValidator>
 runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
                                                    bool restartHandler = false,
                                                    bool includeStoredKeyTable = false,
-                                                   ProviderOracleMode mode = ProviderOracleMode::NORMAL)
+                                                   ProviderOracleMode mode = ProviderOracleMode::NORMAL,
+                                                   bool multipart = false)
 {
   // This C++ ingress fixture uses the production Provider::serve path.  The
   // only test seam injects an already-bootstrapped Core owner and a
@@ -822,7 +823,7 @@ runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
     });
   auto runs = std::make_shared<std::atomic<unsigned>>(0);
   auto preparationFactory =
-    [planDigest, artifactDigest, bootId, storedReads] (
+    [planDigest, artifactDigest, bootId, storedReads, multipart] (
       ndn_service_framework::ServiceProvider::CollaborationContext& ctx,
       const NativeSelectionProjectionV3& projection,
       const std::shared_ptr<ProtectedRuntime>& protectedRuntime) {
@@ -837,6 +838,11 @@ runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
           expected = storedReads->expectedByRequest.at(projection.requestId);
         }
         storedReads->attempts.fetch_add(1, std::memory_order_relaxed);
+        if (multipart) {
+          const auto unassigned = nativeStoredModelObjectName(
+            ndn::Name("/spec222/model-owner/parts/selected"), "unused-model-payload");
+          BOOST_CHECK(!projection.storedModelObjectKeyLease->contains(unassigned));
+        }
         std::optional<ndn::Buffer> opened;
         try {
           opened = nativeFetchAndOpenStoredModelObjectCurrent(ctx,
@@ -896,7 +902,11 @@ runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
     NativeStoredModelHandle handle;
     ndn::Name payloadName;
     std::vector<std::uint8_t> plaintext;
+    NativeStoredModelBundleReceipts receipts;
+    std::map<ndn::Name, std::vector<std::uint8_t>> partWires;
+    std::set<ndn::Name> partIndexNames;
   };
+  const auto storedModelDigest = nativePlanningDigest("spec222-stored-key-fixture");
   std::map<int, StoredAssignmentFixture> storedFixtures;
   const auto storedFixture = [&] (int fault) -> StoredAssignmentFixture& {
     const auto existing = storedFixtures.find(fault);
@@ -914,7 +924,7 @@ runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
     fixture.handle.masterKey.assign(32, 0x42);
     fixture.index->storedPublication = NativeStoredModelReference{producer,
       fixture.handle.repository, fixture.handle.rootName, fixture.handle.rootWireDigest};
-    fixture.plaintext.resize(10'000);
+    fixture.plaintext.resize(multipart ? 14'000 : 10'000);
     for (std::size_t i = 0; i < fixture.plaintext.size(); ++i)
       fixture.plaintext[i] = static_cast<std::uint8_t>(i % 251);
     ndn::Segmenter segmenter(environment.keyChain(), ndn::security::signingWithSha256());
@@ -967,7 +977,80 @@ runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
     };
     for (const auto& id : {"business-root", "material-manifest", "material-receipt"})
       addObject(id, false);
-    addObject("fixture-model-payload", true);
+    if (!multipart) {
+      addObject("fixture-model-payload", true);
+    }
+    else {
+      BOOST_REQUIRE_EQUAL(fault, 0);
+      fixture.index->deferredStoredBundles = true;
+      const auto partPrefix = ndn::Name(producer).append("parts").append("selected");
+      NativeStoredModelPacketIo port;
+      port.requireCurrent = [] {};
+      port.commit = [&](auto wires, const std::string&) {
+        for (auto& wire : wires) {
+          const ndn::Data packet{ndn::Block(ndn::span<const std::uint8_t>(wire))};
+          fixture.partWires.emplace(packet.getName(), std::move(wire));
+        }
+      };
+      port.fetch = [&](const auto& names) {
+        NativeStoredModelPacketIo::PacketWires wires;
+        for (const auto& name : names)
+          wires.push_back(fixture.partWires.at(name));
+        return wires;
+      };
+      const std::vector<NativeStoredModelInput> inputs{
+        {"fixture-model-payload", fixture.plaintext}, {"unused-model-payload", {'u'}}};
+      std::size_t position = 0;
+      const auto weight = nativePublishStoredModel(environment.keyChain(), producer,
+        fixture.handle.repository, partPrefix, storedModelDigest, inputs.front().id,
+        inputs.back().id, [&]() -> std::optional<NativeStoredModelInput> {
+          if (position == inputs.size()) return std::nullopt;
+          return inputs.at(position++);
+        }, port);
+      NativeStoredModelPartReference selected;
+      selected.partId = "1";
+      selected.publication = weight.handle;
+      selected.masterKey = weight.handle.masterKey;
+      fixture.handle.parts.push_back(std::move(selected));
+      auto unselected = fixture.handle.parts.front();
+      unselected.partId = "2";
+      unselected.publication.rootName = ndn::Name(producer).append("parts").append("unselected")
+        .append("root");
+      unselected.publication.rootWireDigest = nativePlanningDigest("unselected-part");
+      fixture.handle.parts.push_back(std::move(unselected));
+      const auto index = nativeLoadStoredModelCatalog(weight.handle, port);
+      for (const auto& [id, indexed] : index.objects()) {
+        fixture.receipts.emplace(indexed.object.name.toUri(ndn::name::UriFormat::CANONICAL),
+          NativeStoredModelBundleReceipt{"1", indexed.object.plaintextDigest,
+                                         indexed.object.plaintextBytes});
+      }
+      fixture.payloadName = index.objects().at(inputs.front().id).object.name;
+      const auto payloadUri = fixture.payloadName.toUri(ndn::name::UriFormat::CANONICAL);
+      fixture.index->templatePayloadIds.insert(inputs.front().id);
+      fixture.index->payloadIdsByDataName[payloadUri].insert(inputs.front().id);
+      fixture.index->payloadIdsByNode[0].insert(inputs.front().id);
+      const auto unusedUri = index.objects().at(inputs.back().id).object.name.toUri(
+        ndn::name::UriFormat::CANONICAL);
+      fixture.index->payloadIdsByDataName[unusedUri].insert(inputs.back().id);
+      fixture.index->payloadIdsByNode[1].insert(inputs.back().id);
+      const auto foreignName = nativeStoredModelObjectName(
+        fixture.handle.parts.back().publication.rootName.getPrefix(-1), "foreign-model-payload");
+      const auto foreignUri = foreignName.toUri(ndn::name::UriFormat::CANONICAL);
+      fixture.receipts.emplace(foreignUri,
+        NativeStoredModelBundleReceipt{"2", nativePlanningDigest("foreign"), 7});
+      fixture.index->payloadIdsByDataName[foreignUri].insert("foreign-model-payload");
+      fixture.index->payloadIdsByNode[2].insert("foreign-model-payload");
+      for (const auto& [name, wire] : fixture.partWires) {
+        if (!fixture.payloadName.isPrefixOf(name) &&
+            !index.objects().at(inputs.back().id).object.name.isPrefixOf(name)) {
+          fixture.partIndexNames.insert(name);
+          continue;
+        }
+        auto packet = std::make_shared<ndn::Data>(ndn::Block(ndn::span<const std::uint8_t>(wire)));
+        std::lock_guard<std::mutex> lock(storedReads->mutex);
+        BOOST_REQUIRE(storedReads->packets.emplace(name, std::move(packet)).second);
+      }
+    }
     return storedFixtures.emplace(fault, std::move(fixture)).first->second;
   };
   const auto attachStoredKeyTable = [&] (const std::string& fullWire,
@@ -975,7 +1058,8 @@ runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
                                          bool injectPublisherFailure = false,
                                          int objectFault = 0,
                                          bool useWrongObjectKey = false,
-                                         int peerTableCase = 0) {
+                                         int peerTableCase = 0,
+                                         bool missingSelectedPart = false) {
     std::istringstream projectionInput(fullWire);
     auto projection = nativeSelectionProjectionV3FromJson(projectionInput, "/Backbone");
     projection.plan.modelName = "spec222-stored-key-fixture";
@@ -987,8 +1071,10 @@ runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
     NativeArtifactBinding artifacts;
     artifacts.modelObjectKeyIndex = fixture.index;
     auto handle = fixture.handle;
-    if (useWrongObjectKey)
-      handle.masterKey.front() ^= 1;
+    if (useWrongObjectKey) {
+      auto& key = multipart ? handle.parts.front().masterKey : handle.masterKey;
+      key.front() ^= 1;
+    }
     {
       std::lock_guard<std::mutex> lock(storedReads->mutex);
       BOOST_REQUIRE(storedReads->expectedByRequest.size() < 16);
@@ -1071,15 +1157,22 @@ runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
               providerName, recipient.certificateName,
               ndn::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(aad.data()),
                                            aad.size()));
-            if (peerTableCase != 2 || object.name != fixture.payloadName)
-              rows.push_back(NativeJson{{"object", objectJson}, {"capsule", capsule.getFields()}});
+            if (peerTableCase != 2 || object.name != fixture.payloadName) {
+              NativeJson row{{"object", objectJson}, {"capsule", capsule.getFields()}};
+              // A v2 table must never accept capsules authenticated with the v1 AAD.
+              if (multipart)
+                row["part"] = {{"partId", "0"}, {"rootName", publicationJson.at("rootName")},
+                               {"rootWireDigest", publication.rootWireDigest}};
+              rows.push_back(std::move(row));
+            }
           }
           if (peerTableCase == 4)
             std::reverse(rows.begin(), rows.end());
           if (peerTableCase == 5)
             retrieval["forwardingHint"] = ndn::Name("/spec222/other-repo-provider").toUri(
               ndn::name::UriFormat::CANONICAL);
-          NativeJson table{{"schema", "ndnsf-di-stored-model-object-keys-v1"},
+          NativeJson table{{"schema", multipart ? "ndnsf-di-stored-model-object-keys-v2"
+                                                : "ndnsf-di-stored-model-object-keys-v1"},
             {"context", context}, {"publication", publicationJson},
             {"objects", std::move(rows)}, {"retrieval", retrieval}};
           if (peerTableCase == 3) {
@@ -1099,10 +1192,24 @@ runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
             std::vector<std::uint8_t>(wire.begin(), wire.end()), "di-stored-model-object-keys",
             ndn::DEFAULT_FRESHNESS_PERIOD, options, [control] { control.requireActive(); });
         }
+        NativeStoredModelPacketIo partIo;
+        partIo.requireCurrent = [&] { control.requireActive(); };
+        partIo.fetch = [&](const auto& names) {
+          NativeStoredModelPacketIo::PacketWires wires;
+          for (const auto& name : names) {
+            if (fixture.partIndexNames.count(name) != 1)
+              throw std::runtime_error("read outside selected part index");
+            if (missingSelectedPart && name == handle.parts.front().publication.rootName)
+              throw std::runtime_error("selected part root is absent");
+            wires.push_back(fixture.partWires.at(name));
+          }
+          return wires;
+        };
+        const NativeStoredModelPartAccess partAccess{fixture.receipts, partIo, storedModelDigest};
         return nativePublishStoredModelObjectKeys(user,
           serviceName.toUri(ndn::name::UriFormat::CANONICAL), artifacts, handle,
           ndn::Name("/spec222/repo-provider"), projection, *fixed, recipient, bootId,
-          expiresAtMs, control);
+          expiresAtMs, control, multipart ? &partAccess : nullptr);
       });
     auto publishResult = publishTask.get_future();
     std::thread publisher(std::move(publishTask));
@@ -1279,6 +1386,12 @@ runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
       std::runtime_error, [] (const std::runtime_error& error) {
         return std::string(error.what()) == "spec222 publisher worker failure";
       });
+    if (multipart) {
+      BOOST_CHECK_EXCEPTION(attachStoredKeyTable(assignmentProjection, false, false, 0, false,
+                            0, true), std::runtime_error, [] (const std::runtime_error& error) {
+        return std::string_view(error.what()) == "DI_MODEL_OBJECT_PART_UNAVAILABLE: 1";
+      });
+    }
     assignmentProjection = attachStoredKeyTable(assignmentProjection, false);
   }
 
@@ -1473,7 +1586,10 @@ runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
     : std::vector<int>{-1, 0, 1, 4, 2, 3, 5, 6, 7, 8, 9, 10};
   auto mutations = useFixedReferences ? fixedMutations
     : std::vector<int>{0, 1, 2, 11, 12, 13, 14};
-  if (includeStoredKeyTable) {
+  if (multipart) {
+    mutations = {15, 19, 31};
+  }
+  else if (includeStoredKeyTable) {
     mutations.insert(mutations.begin(), -5);
     mutations.insert(mutations.begin(), -4);
     for (const auto mutation : {15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30})
@@ -1516,7 +1632,7 @@ runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
     assignmentProjection = providerProjection(
       projectionProvider, requestId, planDigest, artifactDigest,
       projectionEpoch, issuedGrant.grantName, projectionGrantDigest);
-    if (mutation < 0 || (mutation >= 11 && mutation <= 30)) {
+    if (mutation < 0 || (mutation >= 11 && mutation <= 31)) {
       auto warmGrantRequest = grantRequest;
       warmGrantRequest.requestId = requestId.toUri();
       const auto warmGrant = NativeArtifactGrantIssuer(issuerConfig).issue(
@@ -1569,6 +1685,8 @@ runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
     if (mutation == -5 || (mutation >= 20 && mutation <= 24))
       assignmentProjection = attachStoredKeyTable(assignmentProjection, false, false, 0, false,
         mutation == -5 ? 1 : mutation - 18);
+    if (mutation == 31)
+      assignmentProjection = attachStoredKeyTable(assignmentProjection, false, false, 0, false, 7);
     if (mutation == 25 || mutation == 26) {
       auto withWrongName = nativeParseJson(attachStoredKeyTable(assignmentProjection, false));
       auto& table = withWrongName.at("model_object_keys");
@@ -1850,7 +1968,7 @@ runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
       BOOST_CHECK_EQUAL(storedReads->servedSegments.load(std::memory_order_relaxed),
                         storedSegmentsBefore);
     }
-    if (mutation >= 21 && mutation <= 24) {
+    if ((mutation >= 21 && mutation <= 24) || mutation == 31) {
       BOOST_CHECK_MESSAGE(providerFailure.find("DI_MODEL_OBJECT_KEYS_INVALID") != std::string::npos,
                           "Provider: " + providerFailure + "; User: " + rejectionFailure);
       BOOST_CHECK_GT(modelKeyTableInterests.load(std::memory_order_relaxed),
@@ -1924,6 +2042,13 @@ BOOST_AUTO_TEST_CASE(AuthenticatedSelectionAdmitsStoredModelKeysAndRejectsWrongC
   const auto validator = runAuthenticatedProviderAssignmentCase(false, false, true);
   // Exact-fetch callbacks retain the configured validator. It must expire
   // after the real Face/Provider environment drains, including failed reads.
+  BOOST_CHECK(validator.expired());
+}
+
+BOOST_AUTO_TEST_CASE(AuthenticatedSelectionUsesOnlySelectedMultipartIndexesAndKeys)
+{
+  const auto validator = runAuthenticatedProviderAssignmentCase(false, false, true,
+    ProviderOracleMode::NORMAL, true);
   BOOST_CHECK(validator.expired());
 }
 

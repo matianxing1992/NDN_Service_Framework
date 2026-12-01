@@ -1450,19 +1450,35 @@ std::shared_ptr<NativeInferenceClient> makeRuntimeClient(
       throw DiError("STORED_MODEL_PREPARATION_INVALID", "local", "request",
                     "stored model package has no prepared publication receipt");
     const auto storedModel = package->storedModel;
-    if (!storedModel->handle.parts.empty())
-      throw DiError("STORED_MODEL_PART_ASSIGNMENT_UNAVAILABLE", "local", "request",
-                    "multipart model requests require assignment-scoped object keys");
+    const bool multipart = !storedModel->handle.parts.empty();
+    if (multipart && storedModel->bundleReceipts.empty())
+      throw DiError("STORED_MODEL_PREPARATION_INVALID", "local", "request",
+                    "multipart model has no authenticated bundle receipts");
     modelObjectKeyIndex = nativeBuildStoredModelObjectKeyIndex(
-      storedModel->objects.publication(), storedModel->objects, *package->preparedPublication);
+      storedModel->objects.publication(), storedModel->objects, *package->preparedPublication,
+      multipart);
     runtime.modelObjectKeyPublisher = [user = state->coreUser,
-      service = runtime.contract.serviceName, storedModel](
+      service = runtime.contract.serviceName, storedModel, multipart,
+      owner = std::weak_ptr<detail::CoreRuntimeOwner>(state->coreOwner)](
         const NativeArtifactBinding& artifacts, const NativeSelectionProjectionV3& projection,
         const NativeFixedRoleAssignmentV1& fixed, const NativeRecipientKeyMaterialV1& recipient,
         const std::string& boot, std::uint64_t expires, const NativeRequestControl& control) {
+      const ndn::Name forwardingHint(storedModel->repositoryTarget->providerIdentity);
+      if (!multipart) {
+        return nativePublishStoredModelObjectKeys(user, service, artifacts, storedModel->handle,
+          forwardingHint, projection, fixed, recipient, boot, expires, control);
+      }
+      const auto io = nativeStoredModelRepositoryIo(user, *storedModel->repositoryTarget,
+        control.deadline, [control] { control.requireActive(); }, false, [owner] {
+          auto currentOwner = owner.lock();
+          if (!currentOwner)
+            throw std::runtime_error("MODEL_REPO_CORE_OWNER_UNAVAILABLE");
+          return detail::makeCoreIoOperationLifetime(std::move(currentOwner));
+        });
+      const NativeStoredModelPartAccess access{storedModel->bundleReceipts, io,
+                                              storedModel->objects.modelDigest()};
       return nativePublishStoredModelObjectKeys(user, service, artifacts, storedModel->handle,
-        ndn::Name(storedModel->repositoryTarget->providerIdentity),
-        projection, fixed, recipient, boot, expires, control);
+        forwardingHint, projection, fixed, recipient, boot, expires, control, &access);
     };
   }
   auto preparation = package->catalog.preparation->makePreparation(

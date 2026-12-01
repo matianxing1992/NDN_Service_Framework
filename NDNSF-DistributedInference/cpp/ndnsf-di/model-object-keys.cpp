@@ -152,6 +152,38 @@ storedObjectKeyAssociatedData(const NativeJson& context,
     {"object", storedObjectJson(object)}, {"retrieval", storedRetrievalJson(forwardingHint)}};
 }
 
+NativeJson
+storedPartJson(const NativeModelObjectPartBinding& part)
+{
+  NativeJson value{{"partId", part.partId}, {"rootWireDigest", part.partRootWireDigest}};
+  if (!part.partRootName.empty())
+    value["rootName"] = part.partRootName.toUri(ndn::name::UriFormat::CANONICAL);
+  return value;
+}
+
+void
+validateStoredPart(const NativeModelObjectPartBinding& part,
+                   const NativeStoredModelReference& meta, const ndn::Name& objectName)
+{
+  require(!part.partId.empty() && part.partId.size() <= 4 &&
+    part.partId.find_first_not_of("0123456789") == std::string::npos &&
+    (part.partId.size() == 1 || part.partId.front() != '0') &&
+    std::stoul(part.partId) <= 4096);
+  requireDigest(part.partRootWireDigest);
+  require(meta.producer.size() + 1 < part.partRootName.size() &&
+    meta.producer.isPrefixOf(part.partRootName) &&
+    part.partRootName[-1] == ndn::name::Component("root"));
+  const auto prefix = part.partRootName.getPrefix(-1);
+  require(prefix.size() < objectName.size() && prefix.isPrefixOf(objectName));
+  if (part.partId == "0") {
+    require(part.partRootName == meta.rootName && part.partRootWireDigest == meta.rootWireDigest);
+  }
+  else {
+    const auto metaPrefix = meta.rootName.getPrefix(-1);
+    require(!metaPrefix.isPrefixOf(prefix) && !prefix.isPrefixOf(metaPrefix));
+  }
+}
+
 } // namespace
 
 NativeStoredModelObjectKeyLease::Entry::Entry(NativeStoredModelObject objectValue,
@@ -198,7 +230,8 @@ NativeStoredModelObjectKeyLease::bindAssignment(const NativeModelObjectKeyIndexV
 
 void
 NativeStoredModelObjectKeyLease::add(NativeStoredModelIndexedObject indexed,
-                                     std::vector<std::uint8_t> key)
+                                     std::vector<std::uint8_t> key,
+                                     std::optional<NativeModelObjectPartBinding> part)
 {
   struct KeyWiper
   {
@@ -221,8 +254,24 @@ NativeStoredModelObjectKeyLease::add(NativeStoredModelIndexedObject indexed,
   requireDigest(indexed.object.plaintextDigest);
   requireDigest(indexed.object.ciphertextDigest);
   const auto name = indexed.object.name.toUri(ndn::name::UriFormat::CANONICAL);
-  const auto inserted = m_entries.emplace(name, Entry(std::move(indexed.object),
-    indexed.segmentBytes, std::move(key)));
+  require(m_entries.count(name) == 0);
+  require(m_entries.empty() || part.has_value() == !m_parts.empty());
+  if (part) {
+    validateStoredPart(*part, m_publication, indexed.object.name);
+    const auto found = m_parts.find(part->partId);
+    if (found == m_parts.end()) {
+      require(m_partRoots.count(part->partRootName) == 0);
+      m_parts.emplace(part->partId, *part);
+      m_partRoots.insert(part->partRootName);
+    }
+    else {
+      require(found->second.partRootName == part->partRootName &&
+              found->second.partRootWireDigest == part->partRootWireDigest);
+    }
+  }
+  Entry entry(std::move(indexed.object), indexed.segmentBytes, std::move(key));
+  entry.part = std::move(part);
+  const auto inserted = m_entries.emplace(name, std::move(entry));
   require(inserted.second);
 }
 
@@ -242,10 +291,13 @@ NativeStoredModelObjectKeyLease::finalize()
     auto row = storedObjectJson(NativeStoredModelIndexedObject{
       entry->object, entry->segmentBytes});
     row["keyDigest"] = nativePlanningDigest(entry->key.data(), entry->key.size());
+    if (entry->part)
+      row["part"] = storedPartJson(*entry->part);
     rows.push_back(std::move(row));
   }
   m_cacheIdentity = nativePlanningDigest(nativeCanonicalJson(NativeJson{
-    {"schema", "ndnsf-di-stored-model-cache-identity-v1"},
+    {"schema", m_parts.empty() ? "ndnsf-di-stored-model-cache-identity-v1"
+                                : "ndnsf-di-stored-model-cache-identity-v2"},
     {"publication", storedPublicationJson(m_publication)}, {"objects", std::move(rows)}}));
   m_finalized = true;
 }
@@ -321,8 +373,7 @@ nativeStoredModelObjectKeyAssociatedDataV2(const NativeJson& context,
   require(!part.partId.empty() && part.partRootWireDigest.size() == 71);
   return NativeJson{{"schema", "ndnsf-di-stored-model-object-key-aad-v2"},
     {"context", context}, {"publication", storedPublicationJson(publication)},
-    {"part", NativeJson{{"partId", part.partId},
-                        {"rootWireDigest", part.partRootWireDigest}}},
+    {"part", storedPartJson(part)},
     {"object", storedObjectJson(object)}, {"retrieval", storedRetrievalJson(forwardingHint)}};
 }
 
@@ -342,7 +393,9 @@ nativeSelectModelObjectKeyDataNames(const NativeModelObjectKeyIndexV1& index,
     require(isCanonicalName(name));
   if (index.storedPublication) {
     index.storedPublication->validate();
-    require(index.storedObjectsByName.size() > index.providerAssemblyMetadataNames.size());
+    require(index.deferredStoredBundles
+      ? index.storedObjectsByName.size() >= index.providerAssemblyMetadataNames.size()
+      : index.storedObjectsByName.size() > index.providerAssemblyMetadataNames.size());
     for (const auto& item : index.storedObjectsByName) {
       require(isCanonicalName(item.first) && item.first ==
         item.second.object.name.toUri(ndn::name::UriFormat::CANONICAL) &&
@@ -385,7 +438,7 @@ nativeSelectModelObjectKeyDataNames(const NativeModelObjectKeyIndexV1& index,
     if (isSubset)
       result.insert(item.first);
   }
-  if (index.storedPublication) {
+  if (index.storedPublication && !index.deferredStoredBundles) {
     for (const auto& name : result)
       require(index.storedObjectsByName.count(name) == 1);
   }
@@ -395,7 +448,7 @@ nativeSelectModelObjectKeyDataNames(const NativeModelObjectKeyIndexV1& index,
 std::shared_ptr<const NativeModelObjectKeyIndexV1>
 nativeBuildStoredModelObjectKeyIndex(const NativeStoredModelReference& publication,
   const NativeStoredModelCatalog& objects,
-  const NativePreparedCanonicalPublication& preparedPublication)
+  const NativePreparedCanonicalPublication& preparedPublication, bool deferredStoredBundles)
 {
   publication.validate();
   require(objects.publication().producer == publication.producer &&
@@ -411,6 +464,7 @@ nativeBuildStoredModelObjectKeyIndex(const NativeStoredModelReference& publicati
 
   auto index = std::make_shared<NativeModelObjectKeyIndexV1>();
   index->storedPublication = publication;
+  index->deferredStoredBundles = deferredStoredBundles;
   for (const auto& item : objects.objects()) {
     const auto name = item.second.object.name.toUri(ndn::name::UriFormat::CANONICAL);
     require(publication.producer.isPrefixOf(item.second.object.name) &&
@@ -443,7 +497,7 @@ nativeBuildStoredModelObjectKeyIndex(const NativeStoredModelReference& publicati
     const auto name = ndn::Name(preparedPublication.materialDataNames[i])
       .toUri(ndn::name::UriFormat::CANONICAL);
     require(!payloadId.empty() && isCanonicalName(name) &&
-      index->storedObjectsByName.count(name) == 1 &&
+      (deferredStoredBundles || index->storedObjectsByName.count(name) == 1) &&
       index->payloadIdsByDataName[name].insert(payloadId).second);
   }
   for (const auto& reference : manifest.references) {
@@ -576,7 +630,7 @@ nativePublishStoredModelObjectKeys(
   const NativeSelectionProjectionV3& projection,
   const NativeFixedRoleAssignmentV1& fixed, const NativeRecipientKeyMaterialV1& recipient,
   const std::string& providerBootId, std::uint64_t expiresAtMs,
-  const NativeRequestControl& control)
+  const NativeRequestControl& control, const NativeStoredModelPartAccess* parts)
 {
   control.requireActive();
   require(user && artifacts.modelObjectKeyIndex &&
@@ -586,14 +640,71 @@ nativePublishStoredModelObjectKeys(
   const auto retrieval = storedRetrievalJson(forwardingHint);
   require(forwardingHint != handle.producer);
   const auto& publication = *artifacts.modelObjectKeyIndex->storedPublication;
+  const auto& objectIndex = *artifacts.modelObjectKeyIndex;
+  require((parts != nullptr) == !handle.parts.empty() &&
+          (parts != nullptr) == objectIndex.deferredStoredBundles);
   require(handle.producer == publication.producer && handle.repository == publication.repository &&
     handle.rootName == publication.rootName && handle.rootWireDigest == publication.rootWireDigest);
   const auto& role = *fixed.roleOwner();
   require(role.selectedRole == projection.selectedRoleContract().selectedRole &&
     role.nodeIndices == projection.selectedRoleContract().nodeIndices);
-  const auto selectedNames = nativeSelectModelObjectKeyDataNames(
-    *artifacts.modelObjectKeyIndex, role.nodeIndices);
+  const auto selectedNames = nativeSelectModelObjectKeyDataNames(objectIndex, role.nodeIndices);
   require(!selectedNames.empty() && selectedNames.size() <= 4096);
+
+  struct SelectedObject
+  {
+    NativeStoredModelIndexedObject indexed;
+    const NativeStoredModelPartReference* part;
+  };
+  std::map<std::string, SelectedObject> weightObjects;
+  if (parts) {
+    requireDigest(parts->modelDigest);
+    std::map<std::string, const NativeStoredModelPartReference*> byId;
+    for (const auto& part : handle.parts)
+      byId.emplace(part.partId, &part);
+    std::map<std::string, const NativeStoredModelPartReference*> selectedParts;
+    for (const auto& name : selectedNames) {
+      if (objectIndex.providerAssemblyMetadataNames.count(name) != 0)
+        continue;
+      const auto receipt = parts->receipts.find(name);
+      require(receipt != parts->receipts.end() && byId.count(receipt->second.partId) == 1);
+      selectedParts.emplace(receipt->second.partId, byId.at(receipt->second.partId));
+    }
+    std::map<std::string, std::size_t> objectCounts;
+    for (const auto& [name, receipt] : parts->receipts) {
+      if (selectedParts.count(receipt.partId))
+        ++objectCounts[receipt.partId];
+    }
+    for (const auto& [partId, part] : selectedParts) {
+      control.requireActive();
+      try {
+        require(part->publication.repository == publication.repository);
+        auto catalog = nativeLoadStoredModelCatalog(part->publication, parts->io);
+        require(catalog.modelDigest() == parts->modelDigest &&
+                catalog.objects().size() == objectCounts.at(partId));
+        std::size_t count = 0;
+        for (const auto& [id, indexed] : catalog.objects()) {
+          const auto name = indexed.object.name.toUri(ndn::name::UriFormat::CANONICAL);
+          const auto receipt = parts->receipts.find(name);
+          require(receipt != parts->receipts.end() && receipt->second.partId == partId &&
+                  receipt->second.plaintextDigest == indexed.object.plaintextDigest &&
+                  receipt->second.plaintextBytes == indexed.object.plaintextBytes);
+          if (selectedNames.count(name)) {
+            validateStoredPart({partId, part->publication.rootWireDigest,
+                                part->publication.rootName}, publication, indexed.object.name);
+            require(weightObjects.emplace(name, SelectedObject{indexed, part}).second);
+          }
+          ++count;
+        }
+        if (control.workStatistics)
+          control.workStatistics->addCount("storedModelObjectKeys.partIndexObjects", count);
+      }
+      catch (const std::exception&) {
+        control.requireActive();
+        std::throw_with_nested(std::runtime_error("DI_MODEL_OBJECT_PART_UNAVAILABLE: " + partId));
+      }
+    }
+  }
 
   const auto context = nativeModelObjectKeyContext(projection, user->getName(), ndn::Name(service),
     providerBootId, recipient.certificateName, recipient.publicKeyDigest, expiresAtMs, epochMs());
@@ -607,11 +718,16 @@ nativePublishStoredModelObjectKeys(
   std::sort(orderedNames.begin(), orderedNames.end(), storedNameWireLess);
   for (const auto& name : orderedNames) {
     control.requireActive();
-    const auto found = artifacts.modelObjectKeyIndex->storedObjectsByName.find(
-      name.toUri(ndn::name::UriFormat::CANONICAL));
-    require(found != artifacts.modelObjectKeyIndex->storedObjectsByName.end());
-    auto key = nativeStoredModelObjectKey(handle.masterKey, publication.producer,
-                                           found->second.object.name);
+    const auto uri = name.toUri(ndn::name::UriFormat::CANONICAL);
+    const auto weight = weightObjects.find(uri);
+    const auto* part = weight == weightObjects.end() ? nullptr : weight->second.part;
+    const auto& indexed = part ? weight->second.indexed : objectIndex.storedObjectsByName.at(uri);
+    require(!parts || part || objectIndex.providerAssemblyMetadataNames.count(uri) == 1);
+    const auto& root = part ? part->publication : publication;
+    const NativeModelObjectPartBinding binding{part ? part->partId : "0",
+                                               root.rootWireDigest, root.rootName};
+    auto key = nativeStoredModelObjectKey(part ? part->masterKey : handle.masterKey,
+                                          publication.producer, indexed.object.name);
     struct KeyWiper
     {
       std::vector<std::uint8_t>& key;
@@ -621,14 +737,18 @@ nativePublishStoredModelObjectKeys(
           OPENSSL_cleanse(key.data(), key.size());
       }
     } keyWiper{key};
-    const auto associatedData = contextBytes(
-      storedObjectKeyAssociatedData(context, publication, found->second, forwardingHint));
+    const auto associatedData = contextBytes(parts
+      ? nativeStoredModelObjectKeyAssociatedDataV2(context, publication, binding, indexed,
+                                                  forwardingHint)
+      : storedObjectKeyAssociatedData(context, publication, indexed, forwardingHint));
     const auto capsule = ndn_service_framework::encryptRecipientAssignment(
       ndn::span<const std::uint8_t>(key.data(), key.size()),
       ndn::span<const std::uint8_t>(recipient.publicKey.data(), recipient.publicKey.size()),
       ndn::Name(projection.provider), recipient.certificateName,
       ndn::span<const std::uint8_t>(associatedData.data(), associatedData.size()));
-    NativeJson row{{"object", storedObjectJson(found->second)}, {"capsule", capsule.getFields()}};
+    NativeJson row{{"object", storedObjectJson(indexed)}, {"capsule", capsule.getFields()}};
+    if (parts)
+      row["part"] = storedPartJson(binding);
     const auto bytes = nativeCanonicalJson(row).size();
     require(bytes <= MAX_TABLE_BYTES - std::min<std::uint64_t>(rowBytes, MAX_TABLE_BYTES));
     rowBytes += bytes;
@@ -636,7 +756,8 @@ nativePublishStoredModelObjectKeys(
   }
   capsuleWork.finish();
   const auto wire = nativeCanonicalJson(NativeJson{
-    {"schema", "ndnsf-di-stored-model-object-keys-v1"},
+    {"schema", parts ? "ndnsf-di-stored-model-object-keys-v2"
+                     : "ndnsf-di-stored-model-object-keys-v1"},
     {"context", context}, {"publication", storedPublicationJson(publication)},
     {"objects", std::move(rows)}, {"retrieval", retrieval}});
   if (wire.size() > MAX_TABLE_BYTES)
@@ -712,7 +833,8 @@ nativeInstallModelObjectKeys(ndn_service_framework::ServiceProvider::Collaborati
   require(table.is_object() && table.at("context") == expected && table.at("objects").is_array() &&
     !table.at("objects").empty() && table.at("objects").size() <= 4096);
   const auto schema = table.value("schema", std::string{});
-  if (storedReference && schema == "ndnsf-di-stored-model-object-keys-v1") {
+  const bool multipart = schema == "ndnsf-di-stored-model-object-keys-v2";
+  if (storedReference && (schema == "ndnsf-di-stored-model-object-keys-v1" || multipart)) {
     require(table.size() == 5 && table.contains("retrieval") &&
       table.at("retrieval").is_object() && table.at("retrieval").size() == 1 &&
       table.at("retrieval").contains("forwardingHint") &&
@@ -729,13 +851,23 @@ nativeInstallModelObjectKeys(ndn_service_framework::ServiceProvider::Collaborati
     NativeWorkScope import(workStatistics, "stored-model-object-key-import",
                            NativeWorkKind::UNCLASSIFIED);
     for (const auto& row : table.at("objects")) {
-      require(epochMs() < expires && row.is_object() && row.size() == 2 &&
+      require(epochMs() < expires && row.is_object() && row.size() == (multipart ? 3U : 2U) &&
         row.at("object").is_object() && row.at("capsule").is_object() &&
         row.at("capsule").size() == 10);
       const auto indexed = storedObjectFromJson(row.at("object"), publication);
       require(!previousName || storedNameWireLess(*previousName, indexed.object.name));
       previousName = indexed.object.name;
       require(names.insert(indexed.object.name).second);
+      std::optional<NativeModelObjectPartBinding> part;
+      if (multipart) {
+        const auto& value = row.at("part");
+        require(value.is_object() && value.size() == 3);
+        part.emplace(NativeModelObjectPartBinding{value.at("partId").get<std::string>(),
+          value.at("rootWireDigest").get<std::string>(),
+          ndn::Name(value.at("rootName").get<std::string>())});
+        require(storedPartJson(*part) == value);
+        validateStoredPart(*part, publication, indexed.object.name);
+      }
       ndn_service_framework::RecipientEncryptedAssignment capsule;
       for (const auto& field : row.at("capsule").items()) {
         require(field.value().is_string());
@@ -743,8 +875,10 @@ nativeInstallModelObjectKeys(ndn_service_framework::ServiceProvider::Collaborati
         require(field.key().size() <= 64 && value.size() <= 4096);
         capsule.setField(field.key(), value);
       }
-      const auto associatedData = contextBytes(
-        storedObjectKeyAssociatedData(expected, publication, indexed, forwardingHint));
+      const auto associatedData = contextBytes(part
+        ? nativeStoredModelObjectKeyAssociatedDataV2(expected, publication, *part, indexed,
+                                                     forwardingHint)
+        : storedObjectKeyAssociatedData(expected, publication, indexed, forwardingHint));
       std::vector<std::uint8_t> objectKey;
       struct KeyWiper
       {
@@ -761,7 +895,7 @@ nativeInstallModelObjectKeys(ndn_service_framework::ServiceProvider::Collaborati
           objectKey.assign(plaintext.begin(), plaintext.end());
         });
       require(admitted && objectKey.size() == STORED_OBJECT_KEY_BYTES);
-      lease->add(indexed, std::move(objectKey));
+      lease->add(indexed, std::move(objectKey), std::move(part));
     }
     lease->finalize();
     if (workStatistics) {

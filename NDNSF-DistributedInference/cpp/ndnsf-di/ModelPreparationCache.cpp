@@ -876,7 +876,8 @@ std::shared_ptr<const PreparedModelPackage> ModelPreparationCache::buildPackage(
   std::shared_ptr<const NativeStoredModelBinding> storedBinding;
   if (storedModel) {
     auto binding = std::make_shared<NativeStoredModelBinding>(
-      *spec.storedModelHandle, std::move(storedModel->objects), spec.storedRepositoryTarget);
+      *spec.storedModelHandle, std::move(storedModel->objects), spec.storedRepositoryTarget,
+      std::move(storedModel->bundleReceipts));
     addSize(retained, sizeof(NativeStoredModelBinding));
     addSize(retained, sizeof(ndnsf_distributed_repo::RepoArtifactTarget));
     addSize(retained, binding->repositoryTarget->repoNode.size());
@@ -905,6 +906,12 @@ std::shared_ptr<const PreparedModelPackage> ModelPreparationCache::buildPackage(
       addSize(retained, item.second.object.name.wireEncode().size());
       addSize(retained, item.second.object.plaintextDigest.size());
       addSize(retained, item.second.object.ciphertextDigest.size());
+    }
+    for (const auto& [name, receipt] : binding->bundleReceipts) {
+      addSize(retained, sizeof(std::pair<const std::string, NativeStoredModelBundleReceipt>));
+      addSize(retained, name.size());
+      addSize(retained, receipt.partId.size());
+      addSize(retained, receipt.plaintextDigest.size());
     }
     storedBinding = std::move(binding);
   }

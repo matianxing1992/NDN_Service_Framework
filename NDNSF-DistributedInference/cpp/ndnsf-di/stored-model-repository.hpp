@@ -106,6 +106,16 @@ struct NativeStoredModelIndexedObject
   std::uint32_t segmentBytes = 0;
 };
 
+struct NativeStoredModelBundleReceipt
+{
+  std::string partId;
+  std::string plaintextDigest;
+  std::uint64_t plaintextBytes;
+};
+
+/** Canonical object Name to its authenticated prepared-meta receipt. */
+using NativeStoredModelBundleReceipts = std::map<std::string, NativeStoredModelBundleReceipt>;
+
 /** One owned logical object from the existing model/material preparation owner. */
 struct NativeStoredModelInput
 {

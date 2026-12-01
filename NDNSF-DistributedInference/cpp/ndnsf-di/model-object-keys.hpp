@@ -16,7 +16,14 @@ namespace ndnsf::di {
 
 struct NativePreparedCanonicalPublication;
 struct NativeModelObjectKeyIndexV2;
-struct NativeModelObjectPartBinding;
+
+/** Committed part identity bound to an object's current-recipient capsule. */
+struct NativeModelObjectPartBinding
+{
+  std::string partId;
+  std::string partRootWireDigest;
+  ndn::Name partRootName;
+};
 
 struct NativeModelObjectKeyIndexV1
 {
@@ -27,6 +34,7 @@ struct NativeModelObjectKeyIndexV1
   std::set<std::string> templatePayloadIds;
   std::map<std::uint64_t, std::set<std::string>> payloadIdsByNode;
   std::map<std::string, std::set<std::string>> payloadIdsByDataName;
+  bool deferredStoredBundles = false;
 };
 
 /** Request-scoped Provider keys for one admitted stored-model assignment.
@@ -47,7 +55,8 @@ public:
   void bindAssignment(const NativeModelObjectKeyIndexV2& index,
                       const NativeStoredModelManifest& manifest,
                       const std::vector<std::string>& roles);
-  void add(NativeStoredModelIndexedObject object, std::vector<std::uint8_t> key);
+  void add(NativeStoredModelIndexedObject object, std::vector<std::uint8_t> key,
+           std::optional<NativeModelObjectPartBinding> part = std::nullopt);
   void finalize();
   const NativeStoredModelReference& publication() const noexcept { return m_publication; }
   const ndn::Name& forwardingHint() const noexcept { return m_forwardingHint; }
@@ -72,24 +81,20 @@ private:
     NativeStoredModelObject object;
     std::uint32_t segmentBytes = 0;
     std::vector<std::uint8_t> key;
+    std::optional<NativeModelObjectPartBinding> part;
   };
 
   const Entry& find(const ndn::Name& name) const;
   NativeStoredModelReference m_publication;
   ndn::Name m_forwardingHint;
   std::map<std::string, Entry> m_entries;
+  std::map<std::string, NativeModelObjectPartBinding> m_parts;
+  std::set<ndn::Name> m_partRoots;
   std::string m_cacheIdentity;
   bool m_finalized = false;
   /** Objects admitted by the bound assignment; empty means unbound. */
   std::set<std::string> m_assignedObjects;
   bool m_hasAssignment = false;
-};
-
-/** Multi-publication part that owns one stored-model object (C11). */
-struct NativeModelObjectPartBinding
-{
-  std::string partId;
-  std::string partRootWireDigest;
 };
 
 /** V2 request-scoped table: every stored object is bound to a declared weight
@@ -178,7 +183,16 @@ nativeSelectModelObjectKeyDataNames(const NativeModelObjectKeyIndexV1& index,
 std::shared_ptr<const NativeModelObjectKeyIndexV1>
 nativeBuildStoredModelObjectKeyIndex(const NativeStoredModelReference& publication,
   const NativeStoredModelCatalog& objects,
-  const NativePreparedCanonicalPublication& preparedPublication);
+  const NativePreparedCanonicalPublication& preparedPublication,
+  bool deferredStoredBundles = false);
+
+/** Request-owned port to read authenticated indexes for selected weight bundles. */
+struct NativeStoredModelPartAccess
+{
+  const NativeStoredModelBundleReceipts& receipts;
+  const NativeStoredModelPacketIo& io;
+  const std::string& modelDigest;
+};
 
 NativeJson
 nativeModelObjectKeyContext(const NativeSelectionProjectionV3& projection,
@@ -200,7 +214,7 @@ nativePublishStoredModelObjectKeys(const std::shared_ptr<ndn_service_framework::
   const NativeSelectionProjectionV3& projection,
   const NativeFixedRoleAssignmentV1& fixed, const NativeRecipientKeyMaterialV1& recipient,
   const std::string& providerBootId, std::uint64_t expiresAtMs,
-  const NativeRequestControl& control);
+  const NativeRequestControl& control, const NativeStoredModelPartAccess* parts = nullptr);
 
 std::shared_ptr<const NativeStoredModelObjectKeyLease>
 nativeInstallModelObjectKeys(ndn_service_framework::ServiceProvider::CollaborationContext& context,

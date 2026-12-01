@@ -539,6 +539,7 @@ nativeOpenStoredPreparedModel(const NativeStoredModelHandle& handle,
         require(parts.count(parent) == 0);
     }
   }
+  NativeStoredModelBundleReceipts bundleReceipts;
   for (auto& [name, bundle] : bundles) {
     control.requireActive();
     std::sort(bundle.ranges.begin(), bundle.ranges.end());
@@ -576,6 +577,8 @@ nativeOpenStoredPreparedModel(const NativeStoredModelHandle& handle,
     require(count < reference->objectCount && bundle.size <= reference->materialBytes - bytes);
     ++count;
     bytes += bundle.size;
+    bundleReceipts.emplace(name.toUri(ndn::name::UriFormat::CANONICAL),
+      NativeStoredModelBundleReceipt{reference->partId, std::move(bundle.digest), bundle.size});
   }
   for (const auto& item : parts) {
     const auto& [reference, count, bytes] = item.second;
@@ -618,7 +621,8 @@ nativeOpenStoredPreparedModel(const NativeStoredModelHandle& handle,
           facts.at("materialIdentityDigest") == publication.materialManifest->manifestDigest &&
           publication.artifactProfileDigest ==
             catalog.preparation->publicationFor(catalog.model.descriptor).artifactProfileDigest);
-  return {std::move(catalog), std::move(publication), std::move(objects), configuration};
+  return {std::move(catalog), std::move(publication), std::move(objects), configuration,
+          std::move(bundleReceipts)};
 }
 
 } // namespace ndnsf::di

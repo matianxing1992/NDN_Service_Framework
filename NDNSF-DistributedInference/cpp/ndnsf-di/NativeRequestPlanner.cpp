@@ -2382,7 +2382,7 @@ NativePlannedRequest planNativeRequestImpl(
     NativeWorkScope selectionWork(control.workStatistics, "selection-build",
                                   NativeWorkKind::LOCAL);
     if (!runtime.fixedRoleSourcePublisher) {
-      if (core.artifacts.ownerRecoverableObjects)
+      if (core.artifacts.ownerRecoverableObjects || hasStoredModelObjects)
         throw std::invalid_argument("protected model objects require the fixed role source path");
       roleWires = NativePlanSealer::projectAndEncodeAll(ownedSealed, projections);
     }

@@ -39,16 +39,19 @@ struct NativeStoredModelBinding
 {
   NativeStoredModelBinding(const NativeStoredModelHandle& modelHandle,
                            NativeStoredModelCatalog admittedObjects,
-                           std::shared_ptr<const ndnsf_distributed_repo::RepoArtifactTarget> target)
+                           std::shared_ptr<const ndnsf_distributed_repo::RepoArtifactTarget> target,
+                           NativeStoredModelBundleReceipts receipts = {})
     : handle(modelHandle)
     , objects(std::move(admittedObjects))
     , repositoryTarget(std::move(target))
+    , bundleReceipts(std::move(receipts))
   {
   }
 
   NativeStoredModelHandle handle;
   NativeStoredModelCatalog objects;
   std::shared_ptr<const ndnsf_distributed_repo::RepoArtifactTarget> repositoryTarget;
+  NativeStoredModelBundleReceipts bundleReceipts;
 };
 
 /**
