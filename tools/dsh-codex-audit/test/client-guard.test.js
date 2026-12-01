@@ -68,6 +68,21 @@ test('guard panel stays collapsed by default and exposes blocked progress and ex
   } });
   const resume = rendered.find(n => n.type === 'button' && n.children.includes('恢复当前目标'));
   assert.equal(resume.props.disabled, true, 'blocked goals require their audit route');
+
+  data.settings.model = 'dsh/signed-in/deepseek-v4.1-flash';
+  data.settings.effort = 'provider-default';
+  data.efforts = ['provider-default'];
+  data.models = [{ id: 'gpt-6.2-sol', engine: 'codex' },
+    { id: data.settings.model, engine: 'dsh', label: 'DSV4.1F · signed-in', provider: 'signed-in' }];
+  stateIndex = 0;
+  const routed = nodes(Panel(props));
+  assert.equal(routed.find(n => n.type === 'optgroup').props.label, 'DSH 模型');
+  assert.ok(routed.some(n => n.children.includes('DSV4.1F · signed-in')));
+  assert.ok(!routed.some(n => n.props.id === 'ca-effort'));
+  assert.ok(!routed.some(n => n.props['aria-label'] === 'Codex 可执行文件路径'));
+  data.efforts.push('high');
+  stateIndex = 0;
+  assert.ok(nodes(Panel(props)).some(n => n.props.id === 'ca-effort'));
 });
 
 test('a manual audit prompts for this run only, and clearing it is not an empty instruction', async () => {

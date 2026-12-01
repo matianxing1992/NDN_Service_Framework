@@ -3,10 +3,10 @@ window.__ModuleLoader__.load({ id: 'dsh-codex-audit', factory: require => {
   const h = React.createElement;
   const { createPortal } = require('react-dom');
   const { MarkdownText } = require('@deepseek-ai/dsh-client-ui-primitives');
-  const EFFORT_LABEL = { none: '无', minimal: '最低', low: '低', medium: '中等',
+  const EFFORT_LABEL = { 'provider-default': '提供商默认', none: '无', minimal: '最低', low: '低', medium: '中等',
     high: '高', xhigh: '极高（Extra high）', max: 'Max', ultra: 'Ultra' };
 
-  const ENGINE_LABEL = { codex: 'Codex 模型', agy: 'Antigravity 模型' };
+  const ENGINE_LABEL = { dsh: 'DSH 模型', codex: 'Codex 模型', agy: 'Antigravity 模型' };
   const markdownLabels = { code: { copyLabel: '复制', copiedLabel: '已复制',
     toolbarLabels: { codeLabel: '代码', wrapLabel: '自动换行', unwrapLabel: '取消换行' } }, footnotes: '注释' };
   const css = `
@@ -210,7 +210,8 @@ window.__ModuleLoader__.load({ id: 'dsh-codex-audit', factory: require => {
         const value = await rpc('control', { sessionId, action, ...values });
         if (action === 'check') setCheck(value.error ?
           `${value.error.code}: ${value.error.message} ${value.error.remedy}` :
-          `Git 工作区：${value.cwd}\n临时目录可写 · ` + (value.engine === 'agy' ?
+          `Git 工作区：${value.cwd}\n临时目录可写 · ` + (value.engine === 'dsh' ?
+            `DSH 路由：${value.provider} / ${value.model}\n认证及模型调用待实跑确认。` : value.engine === 'agy' ?
             `Antigravity CLI 参数兼容：${value.agyPath}\n可选模型：${value.modelCount} 个` +
               `${value.note ? `\n${value.note}` : ''}\n认证及模型调用待实跑确认。` :
             `Codex CLI 参数兼容：${value.codexPath}\nProvider 配置通过：${value.provider}\n` +
@@ -223,6 +224,7 @@ window.__ModuleLoader__.load({ id: 'dsh-codex-audit', factory: require => {
     const reserved = Number.isFinite(settings?.reservationAt);
     const models = data?.models ?? [];
     const efforts = data?.efforts ?? [];
+    const dshModel = models.find(model => model.id === settings?.model && model.engine === 'dsh');
     const guard = data?.guard;
     const goalRef = guard?.goal ? { id: guard.goal.id, revision: guard.goal.revision } : null;
     const problem = error || (data?.error ?
@@ -253,7 +255,7 @@ window.__ModuleLoader__.load({ id: 'dsh-codex-audit', factory: require => {
       h('span', { className: 'ca-stack' }, h('strong', null, date(record.startedAt)),
         h('span', { className: 'ca-muted' },
           `${({ manual: '手动审计', scheduled: '定时审计', reservation: '预约审计',
-            'goal-blocked': '阻塞审计' })[record.trigger] ?? '其他触发'} · ${record.modelLabel ?? record.model} · ${record.effort}`)),
+            'goal-blocked': '阻塞审计' })[record.trigger] ?? '其他触发'} · ${record.modelLabel ?? record.model} · ${record.effort === 'provider-default' ? EFFORT_LABEL[record.effort] : record.effort}`)),
       h('span', { className: 'ca-badges' },
         badge(label[record.status] ?? record.status, record.status === 'completed' ? 'good' : record.status === 'running' ? 'live' : 'bad'),
         badge(record.replies.length ? 'DSH 已回应' : record.delivery === 'delivered' &&
@@ -263,8 +265,11 @@ window.__ModuleLoader__.load({ id: 'dsh-codex-audit', factory: require => {
       `${Math.round(((record.finishedAt ?? Date.now()) - record.startedAt) / 1000)} 秒；尝试 ${record.attempts} 次`),
     h('p', null, record.modelObservation?.status === 'confirmed' ?
       `运行记录确认：${record.effectiveModel} · ${record.effectiveEffort === 'xhigh' ? 'Extra high（xhigh）' : record.effectiveEffort}` :
+      record.modelObservation?.status === 'routed' ?
+        `DSH 请求路由：${record.modelObservation.provider} / ${record.effectiveModel} · ` +
+          (EFFORT_LABEL[record.effectiveEffort] ?? record.effectiveEffort ?? EFFORT_LABEL['provider-default']) :
       record.attempts === 0 ? '本轮未发起模型请求。' :
-        `请求配置：${record.modelLabel ?? record.model} · ${record.effort}；${record.modelObservation?.reason ?? '运行记录尚未提供确认信息。'}`),
+        `请求配置：${record.modelLabel ?? record.model} · ${EFFORT_LABEL[record.effort] ?? record.effort}；${record.modelObservation?.reason ?? '运行记录尚未提供确认信息。'}`),
     record.modelMismatch && h('p', { className: 'ca-alert' }, '历史运行配置与请求配置不同，请复核此报告。'),
     record.basis?.sourceMode === 'working-tree' && h('p', { className: 'ca-muted' },
       `工作区快照：${date(record.basis.capturedAt)}；HEAD 仅为基线，包含 ` +
@@ -349,10 +354,11 @@ window.__ModuleLoader__.load({ id: 'dsh-codex-audit', factory: require => {
             const group = models.filter(model => (model.engine ?? 'codex') === engine);
             return group.length === 0 ? null : h('optgroup', { key: engine, label },
               group.map(model => h('option', { key: model.id, value: model.id },
-                model.label && model.label !== model.id ? `${model.label} · ${model.id}` : model.id)));
+                model.engine === 'dsh' ? model.label :
+                  model.label && model.label !== model.id ? `${model.label} · ${model.id}` : model.id)));
           }))),
         data?.engines?.reason && h('p', { className: 'ca-muted' }, data.engines.reason),
-        h('div', { className: 'ca-field' },
+        !(efforts.length === 1 && efforts[0] === 'provider-default') && h('div', { className: 'ca-field' },
           h('label', { htmlFor: 'ca-effort' }, '思考强度'),
           h('select', { id: 'ca-effort', value: settings.effort, disabled: busy || !efforts.length,
             onChange: event => act('configure', { effort: event.target.value }) },
@@ -451,12 +457,13 @@ window.__ModuleLoader__.load({ id: 'dsh-codex-audit', factory: require => {
                 `${entry.outcome ? ` · ${entry.outcome === 'resumed' ? '已恢复' : '失败'}` : ''}` +
                 `${entry.error ? ` · ${entry.error}` : ''}`)))),
         h('details', { className: 'ca-settings' }, h('summary', null, '连接与运行环境'),
-        h('div', { className: 'ca-stack' }, h('label', { className: 'ca-muted' }, 'Codex 可执行文件路径'),
+        dshModel && h('p', { className: 'ca-muted' }, `使用 DSH 已配置的提供商 ${dshModel.provider}。`),
+        !dshModel && h('div', { className: 'ca-stack' }, h('label', { className: 'ca-muted' }, 'Codex 可执行文件路径'),
         h('input', { value: path, placeholder: settings.codexPath || '自动查找 Codex CLI',
           'aria-label': 'Codex 可执行文件路径',
           onChange: event => setPaths({ ...paths, codex: event.target.value }) }),
         h('div', { className: 'ca-row' }, button('保存 Codex 路径', () => act('configure', { codexPath: path })))),
-        h('div', { className: 'ca-stack' }, h('label', { className: 'ca-muted' }, 'Antigravity 可执行文件路径'),
+        !dshModel && h('div', { className: 'ca-stack' }, h('label', { className: 'ca-muted' }, 'Antigravity 可执行文件路径'),
         h('input', { value: agyPath, placeholder: settings.agyPath || '自动查找 agy CLI',
           'aria-label': 'Antigravity 可执行文件路径',
           onChange: event => setPaths({ ...paths, agy: event.target.value }) }),

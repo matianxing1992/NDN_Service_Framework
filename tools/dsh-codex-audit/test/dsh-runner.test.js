@@ -1,0 +1,84 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { DSH_DEFAULT_EFFORT, readDshModels, runDshAudit } from '../lib/dsh-runner.js';
+
+const flash = 'deepseek-v4.1-flash';
+const finish = (kind, failure) => ({ type: 'finish', reason: { kind, failure } });
+const block = block => ({ type: 'block-end', block });
+
+test('DSH catalog keeps route identities, prioritizes DSV4.1F and uses declared effort choices', async () => {
+  const llm = {
+    listProviders: () => [{ id: 'local' }, { id: 'signed-in' }, { id: 'unavailable' }],
+    listModels: async provider => {
+      if (provider === 'unavailable') throw new Error('provider offline');
+      return [{ id: 'other', name: 'Other' }, { id: flash, name: 'Flash' }];
+    },
+    resolveModelInfo: async (provider, model) => model === flash ? {} :
+      { reasoning: { efforts: [{ id: 'high' }] } },
+  };
+  const models = await readDshModels(llm);
+  assert.deepEqual(models.map(model => model.id), [
+    `dsh/local/${flash}`, `dsh/signed-in/${flash}`, 'dsh/local/other', 'dsh/signed-in/other',
+  ]);
+  assert.equal(models[0].label, 'DSV4.1F · local');
+  assert.deepEqual(models[0].efforts, [DSH_DEFAULT_EFFORT]);
+  assert.deepEqual(models[2].efforts, [DSH_DEFAULT_EFFORT, 'high']);
+});
+
+test('DSH audit routes through the host with read-only tools and produces a report', async t => {
+  const path = await mkdtemp(join(tmpdir(), 'dsh-audit-native-'));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  await mkdir(join(path, '__audit_input__'));
+  await writeFile(join(path, '__audit_input__', 'focus.txt'), 'current witness evidence');
+  await symlink(join(path, '__audit_input__', 'focus.txt'), join(path, 'alias.js'));
+  const snapshot = { path, hashes: { 'alias.js': 'fixture' }, prompt: 'audit this snapshot' };
+  const option = { engine: 'dsh', provider: 'signed-in', modelId: flash, efforts: [DSH_DEFAULT_EFFORT] };
+  const report = { report: 'Evidence reviewed', documentChanges: [],
+    blockedRecovery: { decision: 'not-applicable', summary: '', steps: [] } };
+  let rounds = 0;
+  let attempts = 0;
+  const llm = { async prepareCall(config, signal) {
+    assert.deepEqual(config, { provider: 'signed-in', model: flash });
+    return { config, async *stream(request) {
+      assert.equal(request.signal, signal);
+      assert.deepEqual(request.tools.map(tool => tool.name), ['list_snapshot', 'read_snapshot']);
+      if (++rounds === 1) {
+        for (const [id, path] of [['one', '__audit_input__/focus.txt'], ['two', '../outside'],
+          ['three', 'alias.js'], ['four', 'unlisted.js']]) {
+          yield block({ type: 'tool-call', name: 'read_snapshot', id, arguments: JSON.stringify({ path }) });
+        }
+        yield finish('tool-calls');
+      } else {
+        const results = request.messages.filter(message => message.role === 'tool');
+        assert.deepEqual(results.map(message => message.isError), [false, true, true, true]);
+        assert.match(results[0].content[0].text, /current witness evidence/);
+        yield block({ type: 'text', text: JSON.stringify(report) });
+        yield finish('stop');
+      }
+    } };
+  } };
+  const result = await runDshAudit(llm, option, { record: { sessionId: 's' }, snapshot,
+    settings: { effort: DSH_DEFAULT_EFFORT }, onAttempt: () => attempts++ });
+  assert.equal(rounds, 2);
+  assert.equal(attempts, 1);
+  assert.equal(result.report, report.report);
+  assert.equal(result.effectiveModel, flash);
+  assert.equal(result.effectiveEffort, null);
+  assert.equal(result.modelObservation.provider, 'signed-in');
+});
+
+test('DSH audit surfaces a missing provider credential without fallback', async t => {
+  const path = await mkdtemp(join(tmpdir(), 'dsh-audit-auth-'));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  await mkdir(join(path, '__audit_input__'));
+  const llm = { async prepareCall(config) { return { config, async *stream() {
+    yield finish('error', { code: 'MISSING_CREDENTIAL', message: 'Sign in first' });
+  } }; } };
+  await assert.rejects(runDshAudit(llm, { engine: 'dsh', provider: 'fixture', modelId: flash }, {
+    record: { sessionId: 's' }, snapshot: { path, hashes: {}, prompt: 'audit' },
+    settings: { effort: DSH_DEFAULT_EFFORT },
+  }), { code: 'MISSING_CREDENTIAL' });
+});

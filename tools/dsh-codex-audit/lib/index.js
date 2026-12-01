@@ -5,6 +5,7 @@ import { AuditManager, AuditError } from './audit-manager.js';
 import { rm } from 'node:fs/promises';
 import { runCodex, checkCodex } from './codex-runner.js';
 import { runAgy, checkAgy } from './antigravity-runner.js';
+import { prepareDshAudit, readDshModels, runDshAudit } from './dsh-runner.js';
 import { loadAuditCatalog } from './model-catalog.js';
 import { engineOf } from './engines.js';
 import { createSnapshot, checkSnapshotCurrent, describeBasis, resolveAuditWorkspace,
@@ -23,13 +24,12 @@ const spec = defineDomain({ name: 'codex_audit', version: 1,
 const initializers = [];
 
 export default class CodexAudit extends TypertRemoteService {
-  static inject = ['agents', 'sessionQuery', 'storageDomain', 'typertGateway'];
+  static inject = ['agents', 'sessionQuery', 'storageDomain', 'typertGateway', 'llm'];
 
   constructor(ctx, options = {}) {
     super(ctx, 'codexAudit', { namespace: 'codexAudit' });
     for (const initializer of initializers) initializer.call(this);
-    // A caller may supply the model catalog (tests, or a future fixed profile);
-    // otherwise the host reads both CLI engines' own lists at startup.
+    // Tests can supply CLI catalog entries. DSH routes always come from the Host registry.
     this.catalogLoader = options.catalog ?? (() => loadAuditCatalog());
     this.timer = null;
     this.closing = false;
@@ -53,7 +53,10 @@ export default class CodexAudit extends TypertRemoteService {
     const table = this.domain.table('state');
     // Both VS Code agent extensions' models are selectable; a signed-out
     // Antigravity CLI keeps its bundled list and reports that state to the panel.
-    this.catalog = await this.catalogLoader();
+    const [externalCatalog, dshModels] = await Promise.all([
+      this.catalogLoader(), readDshModels(this.ctx.get('llm')),
+    ]);
+    this.catalog = { ...externalCatalog, models: [...dshModels, ...externalCatalog.models] };
     this.manager = new AuditManager({
       models: this.catalog.models,
       load: async () => table.get('history'), save: value => table.put('history', value),
@@ -83,7 +86,9 @@ export default class CodexAudit extends TypertRemoteService {
       },
       run: async request => {
         const engine = request.record?.engine ?? engineOf(this.manager.models, request.settings.model);
-        const result = engine === 'agy' ? await runAgy(request) : await runCodex(request);
+        const result = engine === 'dsh' ? await runDshAudit(this.ctx.get('llm'),
+          this.manager.models.find(option => option.id === request.settings.model), request) :
+          engine === 'agy' ? await runAgy(request) : await runCodex(request);
         if (engine === 'agy') {
           // The Antigravity CLI exposes no per-turn model record to compare
           // against, so the panel states that instead of implying confirmation.
@@ -117,6 +122,9 @@ export default class CodexAudit extends TypertRemoteService {
     this.guard = new GoalGuard({ manager: this.manager,
       agent: id => this.ctx.agents.get(id), goals: () => this.ctx.get('goals'),
       observe: id => this.ctx.sessionQuery.observeSession(id, { projectionMode: 'none' }) });
+    const refreshModels = () => { this.refreshDshModels().catch(error => this.ctx.logger.error(error)); };
+    this.ctx.on('llm/adapters-updated', refreshModels);
+    this.ctx.on('llm/models-updated', refreshModels);
     this.ctx.on('session/event', (session, event) => {
       if (['turn/end', 'goal/change', 'user/message'].includes(event.type)) {
         this.guard.invalidate(this.ctx.agents.get(session.id));
@@ -140,6 +148,14 @@ export default class CodexAudit extends TypertRemoteService {
     }
     if (observed) await this.manager.persist();
     this.schedule();
+  }
+
+  async refreshDshModels() {
+    const generation = Symbol();
+    this.dshCatalogGeneration = generation;
+    const models = await readDshModels(this.ctx.get('llm'));
+    if (this.closing || this.dshCatalogGeneration !== generation) return;
+    this.manager.models = [...models, ...this.manager.models.filter(model => model.engine !== 'dsh')];
   }
 
   schedule() {
@@ -502,7 +518,11 @@ export default class CodexAudit extends TypertRemoteService {
       if (patch.enabled) {
         const settings = this.manager.settings(sessionId);
         const engine = engineOf(this.manager.models, patch.model ?? settings.model);
-        if (engine === 'agy') await checkAgy(patch.agyPath ?? settings.agyPath, { models: false });
+        if (engine === 'dsh') {
+          const option = this.manager.models.find(model => model.id === (patch.model ?? settings.model));
+          await prepareDshAudit(this.ctx.get('llm'), option,
+            patch.effort ?? (patch.model ? option?.defaultEffort : settings.effort));
+        } else if (engine === 'agy') await checkAgy(patch.agyPath ?? settings.agyPath, { models: false });
         else await checkCodex(patch.codexPath ?? settings.codexPath);
       }
       await this.manager.configure(sessionId, patch);
@@ -517,6 +537,13 @@ export default class CodexAudit extends TypertRemoteService {
         await rm(scratch, { recursive: true, force: true });
         const settings = this.manager.settings(sessionId);
         const engine = engineOf(this.manager.models, settings.model);
+        if (engine === 'dsh') {
+          const llm = this.ctx.get('llm');
+          await this.refreshDshModels();
+          const option = this.manager.models.find(model => model.id === settings.model);
+          const { config } = await prepareDshAudit(llm, option, settings.effort);
+          return { cwd, engine, provider: config.provider, model: config.model };
+        }
         if (engine === 'agy') {
           const check = await checkAgy(settings.agyPath, { cwd });
           if (check.models?.length) {

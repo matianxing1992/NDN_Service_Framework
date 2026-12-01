@@ -2,10 +2,17 @@
 
 Development version. The host independently schedules read-only AI audits while
 DSH continues its task. The conversation composer provides an audit-history panel.
-Select **审计模型** and **思考强度** in the automatic audit card. Two local agent
-exits supply the choices: the Codex CLI and the Antigravity CLI (`agy`), each
-reading its own model list and reasoning levels at plugin startup. Models are
-grouped by engine in the selector. Codex defaults to `gpt-6.2-sol` at `high`;
+Select **审计模型** and **思考强度** in the automatic audit card. The selector
+groups models from the DSH Host, Codex CLI, and Antigravity CLI (`agy`). DSH
+uses the registered provider's existing authentication and model settings.
+DSV4.1F appears first in the DSH group when a provider advertises it. If the
+provider exposes no reasoning choices, the panel hides the effort control and
+the request leaves that setting to the provider. A DSH audit can list and read
+bounded pages of the frozen snapshot. Its model request neither uses the main
+session's tools nor starts a turn in that session. Reports use the existing
+delivery path.
+
+Codex defaults to `gpt-6.2-sol` at `high`;
 Antigravity defaults to `gemini-4-neon-high` at `high`. A signed-out Antigravity
 CLI keeps a bundled model list and the panel says so; run `agy` once in a
 terminal to sign in and read the account's own list. Changing models keeps the

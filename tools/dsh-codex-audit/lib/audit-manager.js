@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { AGY_DEFAULT_EFFORT, AGY_EFFORTS, AGY_MODEL, AUDIT_EFFORT, AUDIT_EFFORTS, AUDIT_MODEL }
+import { AGY_DEFAULT_EFFORT, AGY_EFFORTS, AGY_MODEL, AUDIT_EFFORT, AUDIT_EFFORTS, AUDIT_MODEL, engineOf }
   from './engines.js';
 import { DEFAULT_CROSS_SESSION, normalizeCrossSession } from './cross-session.js';
 
@@ -231,7 +231,7 @@ export class AuditManager {
       ...(reservationAt === null ? {} : { reservationAt }),
       blockedGoal: blockedGoal ? structuredClone(blockedGoal) : null,
       model: settings.model, effort: settings.effort, effectiveModel: null,
-      engine: this.models.find(option => option.id === settings.model)?.engine ?? 'codex',
+      engine: engineOf(this.models, settings.model),
       modelLabel: this.models.find(option => option.id === settings.model)?.label ?? settings.model,
       effectiveEffort: null,
       // A per-audit override is recorded on the record, which is exactly the scope it has; the

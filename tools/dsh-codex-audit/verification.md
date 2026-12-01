@@ -1,5 +1,17 @@
 # Verification: dsh-codex-audit
 
+## 0.2.4 DSH models (2026-11-30)
+
+- The DSH group uses the Host LLM registry and keeps provider and model IDs
+  distinct. GUI tests cover DSV4.1F at the top, a hidden effort selector when
+  only the provider default is available, and hidden CLI paths for DSH.
+- The DSH runner fixture covers the exact provider route, multi-round
+  snapshot reads, rejection of traversal and symlinks, structured report
+  output, and missing credentials without an engine fallback.
+- `npm test`: 117 passed against the local Harness dependencies; the
+  0.2.4 tarball includes `lib/dsh-runner.js`. No live provider request was
+  made during verification.
+
 ## 0.2.3 long sessions are byte-bounded instead of rejected (2026-11-30)
 
 - Repro: audit of session `8353786a` failed in ~500 ms with
