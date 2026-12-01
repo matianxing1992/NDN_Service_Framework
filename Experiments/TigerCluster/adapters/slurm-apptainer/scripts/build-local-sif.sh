@@ -368,8 +368,23 @@ if [ "$bootstrap" = localimage ]; then
   base_sif_bytes=$(stat -c '%s' "$base_sif")
 fi
 
-# A pathname and available bytes do not establish disk-backed build storage.
-build_tmp=${APPTAINER_TMPDIR:-${TMPDIR:-/tmp}}
+# Inside a Tiger allocation /tmp is the node's job-private NVMe mount.
+if [ -n "${SLURM_JOB_ID:-}" ]; then
+  APPTAINER_TMPDIR=$(readlink -m -- "${APPTAINER_TMPDIR:-/tmp}")
+  APPTAINER_CACHEDIR=$(readlink -m -- "${APPTAINER_CACHEDIR:-/tmp}")
+  for directory in "$APPTAINER_TMPDIR" "$APPTAINER_CACHEDIR"; do
+    case "$directory" in
+      /tmp|/tmp/*) ;;
+      *) echo "LOCAL_SIF_APPTAINER_REQUIRES_JOB_TMP path=$directory" >&2; exit 4 ;;
+    esac
+  done
+  mkdir -p "$APPTAINER_TMPDIR" "$APPTAINER_CACHEDIR"
+  export APPTAINER_CACHEDIR
+else
+  APPTAINER_TMPDIR=${APPTAINER_TMPDIR:-${TMPDIR:-/tmp}}
+fi
+export APPTAINER_TMPDIR
+build_tmp=$APPTAINER_TMPDIR
 mkdir -p "$build_tmp"
 build_tmp_filesystem=$(findmnt -n -o FSTYPE -T "$build_tmp")
 case "$build_tmp_filesystem" in

@@ -98,76 +98,49 @@ df 是整盘容量，配置的 cache max_bytes 是应用上限，两者都不是
 来源缓存可在同文件系统使用已核验 hardlink，跨文件系统才做有界复制。
 只读输入根与可写 objects/output 分开挂载；不要让 RW 父目录覆盖冻结输入。
 
-实际容器会把部署 scratch 绑定为 /scratch：宿主同名路径可能被遮蔽。
-在目标节点和候选 SIF 内检查 mount、可写性与容量；/scratch、/tmp、/var/tmp 的共享、
-跨作业保留与清理策略分别核实，不能由目录名推断。
+### Tiger 的作业私有存储
 
-**Tiger 上不要使用 `/var/tmp`**：它是登录节点与计算节点共享的系统临时目录，
-跨作业保留与清理策略不受本仓库控制，写入会被其他节点/作业看到，也容易在
-配额或清理时污染别人的数据。构建临时文件、传输中间量、容器 scratch、模型/Repo
-缓存和实验工作区一律使用 `/tmp`（节点本地、作业结束可丢弃）或 `/home`、`/project`
-下本仓库自己的目 录（`$HOME/ndnsf-di/...`、`/project/$USER/ndnsf-di/...`）。
-`/var/tmp` 只作为只读诊断对象：可查看、可记录，不作为构建/缓存/传输/工作区目录；
-也不得 blanket 删除或迁移它。容器内如果确有程序默认写 `/var/tmp`，用
-`TMPDIR`/显式路径改到 `/tmp` 或绑定挂载的作业本地目录。
+Tiger 管理员确认，Slurm 把每个计算节点在本次分配中看到的 `/tmp` 绑定到
+`/scratch/$SLURM_JOB_ID`，介质是约 15 TB 的 NVMe。不同节点或不同 Slurm job
+使用各自的目录。登录节点、工作站和容器内的 `/tmp` 需要分别核对。`/var/tmp`
+保留给历史问题的只读诊断。实测 itiger01 的该路径曾与 `SlurmdSpoolDir` 共用
+tmpfs，itiger11 的该路径位于约 250 GB 的系统盘。
 
-### 节点本地 `/tmp` 与 `/var/tmp` 的选择（2026-11-29 实测）
+1. 在每个实际分配节点检查挂载、容量和原子写入。构建、拉镜像、解包和运行
+   Apptainer 前，把 cache 和临时目录放到该节点的作业内 `/tmp`。随后启动的
+   工具可复用同一私有目录。
 
-同一个目录名在不同节点是不同的介质，必须先探测再写：
+   ```bash
+   findmnt -T /tmp -o TARGET,SOURCE,FSTYPE
+   df -B1 /tmp
+   job_tmp=$(mktemp -d "/tmp/ndnsf-di-${SLURM_JOB_ID}.XXXXXXXX")
+   install -d -m 700 "$job_tmp/cache" "$job_tmp/tmp"
+   export APPTAINER_CACHEDIR="$job_tmp/cache"
+   export APPTAINER_TMPDIR="$job_tmp/tmp"
+   export TMPDIR="$job_tmp/tmp"
+   ```
 
-```bash
-findmnt -T /tmp     -no FSTYPE,SOURCE,SIZE
-findmnt -T /var/tmp -no FSTYPE,SOURCE,SIZE
-df -B1 --output=size,avail /tmp /var/tmp
-```
-
-实测事实：
-
-| 节点 | `/tmp` | `/var/tmp` |
-| --- | --- | --- |
-| itiger01（H100） | 作业私有 NVMe XFS 绑定（约 15 TB），作业结束即删除 | **tmpfs，约 28–32 GB 级**，同时承载 `SlurmdSpoolDir` |
-| itiger11（RTX 5000） | 作业私有 NVMe XFS 绑定（约 14 TB），作业结束即删除（A/B 两个作业实测不可跨作业看到） | **节点 rootfs（250 GB）**，空闲约 146 GB；写满会伤及节点系统 |
-| itiger05/06 等 | 作业私有 NVMe | 节点磁盘（容量按节点核实） |
-
-规则：
-
-1. **多 GB 的运行输出、轨迹、日志、成片一律写作业私有 `/tmp`**；作业结束前由 owner
-   把需要保留的证据（成片、统计、回执）复制到 `/project` 的 run 目录，再退出。
-   作业私有 `/tmp` 会随作业销毁，不能当作持久证据目录。owner 在创建输出根之前必须
-   调用随包脚本复核白名单：
+2. `storage.scratch_root`、SIF 和模型的本轮缓存、装配 spool、Unix socket、
+   多 GB 的 trace 和成片临时目录都用当前 job 的 `/tmp`。多节点可以用相同的
+   配置路径，在各自的 job step 创建并验证目录。Apptainer 的宿主变量负责其
+   cache 和临时文件。应用的临时文件由 `--workdir`、显式 `TMPDIR` 或受管路径
+   绑定到这块盘，仍须在实际容器内读回确认。
+3. `cluster up` 的 owner 和它提交的 Slurm child 具有不同的 `/tmp`。成片在
+   Requester 所在节点的 child `/tmp` 完成原子提交。从同一分配、同一节点在
+   退出前运行宿主侧归档步骤，复制后核对字节与 SHA-256。普通 host owner 在
+   child 退出后无法读它的 `/tmp`。待归档的运行须在提交前验证这个步骤；
+   `--capture-fixture-trace` 只为确需对照的轮次开启。
+4. 两侧共享的配置、控制环境、收据以及要跨作业复用的模型或 SIF，存入独立的
+   用户 HOME 或 `/project` 目录。提交前按该目的地的实际配额预算完整归档和
+   控制回执。多个目录若共用一个配额，分别命名也会相互挤占。先确认同步写入，
+   并为最终状态和清理回执留空间。
+5. 对通过脚本创建的节点本地输出根，可调用维护入口校验其路径及 job ID。
 
    ```bash
    python3 Experiments/TigerCluster/adapters/slurm-apptainer/scripts/require-run-output-root.py \
-       --path "$local" --job-bound
+       --path "$job_tmp" --job-bound
    ```
 
-   默认只接受 `/tmp/ndnsf-di-*` 与 `/project/` 前缀；`/var/tmp`、`/home`、`/dev/shm`
-   和相对路径一律以 `RUN_OUTPUT_ROOT_POLICY_INVALID` 拒绝，需要额外根时显式传
-   `--allow <prefix>`。`--job-bound` 还要求路径内含当前 `SLURM_JOB_ID`。
-2. `/var/tmp` 只放**受控 staging**（SIF 构建根、分发镜像、payload cache、多节点预建的
-   scratch 目录），写之前检查 `findmnt` 与 `df`；不得把运行输出/日志/成片写在这里，
-   在 tmpfs/rootfs 节点上尤其不能放多 GB 数据。
-3. 诊断脚本不要默认开启 `--capture-fixture-trace`；它会按轨迹产生数十 GB 输出。
-4. 提交前按已有任务记录核对节点介质；itiger01 的 `/var/tmp` 是 tmpfs 这一事实早已记录，
-   新脚本仍按旧模板写入即属于可避免的运维错误。
-5. **跨作业/跨节点可见性**：`container.py` 会把 `output_directory` 的父目录与
-   `storage.actor_log_root` 显式以 `:rw` 绑定进容器，容器本身能写它们；真正的问题是
-   Tiger 的 `/tmp` 按 **Slurm 作业**隔离：`cluster up` 的 owner（Job A）提交的分配是
-   独立作业（Job B），Job B 写入自身 `/tmp` 后随退出销毁，Job A 看不到。因此：
-   - 小体量跨作业/跨节点产物（`storage.actor_log_root`、多节点 `--control-python` venv）
-     放在 `/project` 下**互不相交的独立目录**；但 **`output_directory` 由容器内进程写入**，
-     在 Tiger 的 `/project`（NFS、root-squash/rename 语义）上可能提交失败
-     （2026-11-29 实测 `NATIVE_REQUESTER_FAILED: Wan clip output directory could not be committed`），
-     应放在 requester 所在节点的 `/var/tmp`，收口前由 owner 复制到 `/project`；
-   - 多 GB 临时缓冲（`storage.scratch_root`，承载 `/tmp/ndnsf-large-data` 与容器
-     `--workdir`）与每节点 Unix socket 放在节点本地 `/tmp`（单节点）；多节点时用
-     提交前在**每个节点**预建好的 `/var/tmp/<purpose>-<job>` 同名目录，并先确认目标
-     节点磁盘余量；
-   - 不要因为曾在 `/var/tmp` 成功过一次就默认把输出放 `/var/tmp`；2026-11-29 的
-     `312906/312917` A/B 差异应归因于 owner/child 的 `/tmp` 作业隔离，而不是"容器不绑定
-     output_directory"。
-   多节点 owner 的 ops venv 与 `output_directory` 必须在共享文件系统，否则第二个节点
-   加载不到 `--control-python`、也写不到日志（2026-11-29 的 `312902` 即因此作废）。
 6. **角色预算重绑入口**：`Experiments/TigerCluster/jobs/wan/rebind-role-budget.sbatch`
    `LAYOUT FROZEN_DIR CACHE_ROOT IMAGE OUT_DIR [WEIGHT_GIB]`。它在计算节点上用冻结
    `pipelines` 的 catalog 与 node-local payload cache 调
@@ -187,11 +160,13 @@ df -B1 --output=size,avail /tmp /var/tmp
    `Experiments/TigerCluster/scripts/sample-gpu-memory.sh --jobid <child> --nodes N
    --gpus-per-node K --output <file> --drain <file>`：owner 在 child RUNNING 后启动它，
    收口时创建 drain 文件停止；采样走 child 分配的共享 GRES，不额外申请资源。
-8. **清理前先排除活跃作业**：任何 `/var/tmp` 或 `/tmp` 清理脚本必须先查
+8. **清理前先排除活跃作业**。清理任何明确归属的旧路径前，先查
    `squeue -u $USER`（以及正在运行的 owner/child job id），跳过其依赖目录；只删除
    allowlist 内且确认不属于活跃作业的路径。2026-11-29 的清理因未做该检查，误删了
    排队正式轮 `312902` 的 `/var/tmp` 运行时目录，导致其重投前即失效。维护版入口是
-   `Experiments/TigerCluster/adapters/slurm-apptainer/scripts/cleanup-run-tmp.sh`
+   `Experiments/TigerCluster/adapters/slurm-apptainer/scripts/cleanup-run-tmp.sh`。
+   `--dry-run` 可列候选。实际删除传入每个已复核的 `--path`，先确认所有者、
+   进程和挂载、保留证据及源物料。Slurm 查询失败或活跃作业变化时停止本批。
    `[--root DIR] [--dry-run]`：它只删 allowlist 内的 `wan271-*` 运行目录，跳过镜像/payload cache
    以及任何名称含活跃 `squeue` 作业号的目录。
 9. **Wan 5B 独立参考与 oracle 前置**（2026-11-29 实测）：①用

@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import tarfile
+import tempfile
 import urllib.request
 
 HERE = Path(__file__).resolve().parent
@@ -33,6 +34,25 @@ def regular_path(value, exists=True):
     if exists and not path.is_file():
         raise ValueError('BASE_INPUT_NOT_REGULAR:' + str(path))
     return path
+
+
+def apptainer_build_environment(work, prefix=''):
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(('APPTAINER', 'SINGULARITY', 'PYTHON', 'LD_'))}
+    env['PATH'] = '/usr/bin:/bin:/usr/sbin:/sbin'
+    if env.get('SLURM_JOB_ID'):
+        filesystem = subprocess.check_output(
+            ['findmnt', '-T', '/tmp', '-n', '-o', 'FSTYPE'], text=True).strip()
+        if filesystem in ('', 'rootfs', 'ramfs', 'tmpfs'):
+            raise ValueError('BASE_BUILD_REQUIRES_JOB_DISK:' + filesystem)
+        work = Path(tempfile.mkdtemp(prefix='ndnsf-di-base-', dir='/tmp'))
+    for key, name in (('APPTAINER_TMPDIR', 'tmp'), ('APPTAINER_CACHEDIR', 'cache')):
+        directory = work / (prefix + name)
+        directory.mkdir(mode=0o700)
+        env[key] = str(directory)
+    if env.get('SLURM_JOB_ID'):
+        env['TMPDIR'] = env['APPTAINER_TMPDIR']
+    return env
 
 
 def build(args):
@@ -105,13 +125,7 @@ def build(args):
                             for p in inputs.rglob('*') if p.is_file()}
         record['definitionSha256'] = digest(definition)
         record_path.write_text(json.dumps(record, indent=2) + '\n')
-        env = {k: v for k, v in os.environ.items()
-               if not k.startswith(('APPTAINER', 'SINGULARITY', 'PYTHON', 'LD_'))}
-        env['PATH'] = '/usr/bin:/bin:/usr/sbin:/sbin'
-        for name in ('tmp', 'cache'):
-            (out / name).mkdir()
-        env['APPTAINER_TMPDIR'] = str(out / 'tmp')
-        env['APPTAINER_CACHEDIR'] = str(out / 'cache')
+        env = apptainer_build_environment(out)
         with (out / 'build.log').open('x') as log:
             # Reject a corrupt/extraction-incompatible parent before any build.
             subprocess.run([str(apptainer), 'exec', '--cleanenv', '--containall',
@@ -362,13 +376,7 @@ def reseal_base(args, tokenizer_bundle=None, nac_bundle=None, ort_bundle=None,
     record_path = out / 'build-record.json'
     record_path.write_text(json.dumps(record, indent=2) + '\n')
     try:
-        env = {k: v for k, v in os.environ.items()
-               if not k.startswith(('APPTAINER', 'SINGULARITY', 'PYTHON', 'LD_'))}
-        env['PATH'] = '/usr/bin:/bin:/usr/sbin:/sbin'
-        for name in ('tmp', 'cache'):
-            (work / (mode + '-' + name)).mkdir()
-        env.update(APPTAINER_TMPDIR=str(work / (mode + '-tmp')),
-                   APPTAINER_CACHEDIR=str(work / (mode + '-cache')))
+        env = apptainer_build_environment(work, mode + '-')
         image = out / 'base.sif'
         with (out / 'build.log').open('x') as log:
             # The caller already owns a root-mapped namespace. Requesting
@@ -471,12 +479,7 @@ def build_dependency_sdk(args):
         record['inputs'] = {str(p.relative_to(out)): digest(p) for p in inputs.rglob('*') if p.is_file()}
         record['definitionSha256'] = digest(definition)
         (out / 'build-record.json').write_text(json.dumps(record, indent=2) + '\n')
-        env = {k: v for k, v in os.environ.items()
-               if not k.startswith(('APPTAINER', 'SINGULARITY', 'PYTHON', 'LD_'))}
-        env['PATH'] = '/usr/bin:/bin:/usr/sbin:/sbin'
-        for name in ['tmp', 'cache']:
-            (out / name).mkdir()
-        env.update(APPTAINER_TMPDIR=str(out / 'tmp'), APPTAINER_CACHEDIR=str(out / 'cache'))
+        env = apptainer_build_environment(out)
         with (out / 'build.log').open('x') as log:
             subprocess.run([str(apptainer), 'build', '--fakeroot', '--no-cleanup',
                 '--mksquashfs-args', '-processors 4', str(out / 'base.sif'), str(definition)],

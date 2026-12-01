@@ -28,6 +28,11 @@ mkdir -m 700 "$output"
 exec >"$output/prepare.log" 2>&1
 stage=$(mktemp -d "/tmp/ndnsf-di-role-budget-${SLURM_JOB_ID:-manual}.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
+mkdir -m 700 "$stage/apptainer-cache" "$stage/apptainer-tmp"
+export APPTAINER_CACHEDIR="$stage/apptainer-cache"
+export APPTAINER_TMPDIR="$stage/apptainer-tmp"
+findmnt -T "$stage" -o TARGET,SOURCE,FSTYPE
+df -B1 "$stage"
 
 python3 -B - "$frozen" "$cache" "$stage" "$weight_gib" <<'PY'
 import json

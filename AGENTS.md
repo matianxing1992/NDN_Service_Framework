@@ -683,6 +683,13 @@ approval again or hide an exception in a special-case branch.
   condition, not a routine build or an extra retained install.
   Necessary isolated dependency/container builds and transport intermediates
   use an owned, reusable purpose directory under `/tmp`, not `/var/tmp`.
+  On Tiger, Slurm binds each allocated node's `/tmp` to that job's
+  `/scratch/$SLURM_JOB_ID` on NVMe. Use that mount for builds, Apptainer cache
+  and temporary files, SIF staging, assembly, sockets and bulk run outputs.
+  Set `APPTAINER_CACHEDIR` and `APPTAINER_TMPDIR` to `/tmp` or owned directories
+  below it before Apptainer runs. Archive needed files from the allocation and
+  node that wrote them before it exits. Keep cross-job control and retained
+  artifacts in owned HOME or project directories with verified quota headroom.
   Verify that the actual filesystem is
   disk-backed and has enough capacity; `/tmp` can be RAM-backed on other hosts
   or inside containers. Set `TMPDIR` and explicit build/staging paths accordingly;

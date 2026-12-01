@@ -26,6 +26,14 @@ from .trust_resources import TrustResourceError, describe_failure
 SCRIPTS = Path(__file__).parent / '_container/adapters/slurm-apptainer/scripts'
 
 
+def _apptainer_host_environment():
+    env = {key: value for key, value in os.environ.items()
+           if key in ('PATH', 'LANG', 'LC_ALL', 'TZ') or key.startswith('SLURM_')}
+    if env.get('SLURM_JOB_ID'):
+        env.update(APPTAINER_CACHEDIR='/tmp', APPTAINER_TMPDIR='/tmp')
+    return env
+
+
 def load_frozen(path, digest, boot_id, release_digest, *, private_parent=True):
     """Check the frozen control input without probing every remote role's files."""
     source = Path(path)
@@ -791,6 +799,8 @@ def _stage_owned(config, args, root, home, role_id, endpoint):
              'evidence_root': str(root), 'status': 'STARTING', 'launches': []}
     stage_id = 'stage-' + hashlib.sha256(role_id.encode()).hexdigest()[:24]
     env = cluster._environment(home, endpoint, stage_id, state)
+    if 'SLURM_JOB_ID' in os.environ:
+        env['SLURM_JOB_ID'] = os.environ['SLURM_JOB_ID']
     if 'NDNSF_SIF_CACHE_DIR' in os.environ:
         env['NDNSF_SIF_CACHE_DIR'] = os.environ['NDNSF_SIF_CACHE_DIR']
     record = _read_json(Path(config['platform']['build_record']))
@@ -924,9 +934,8 @@ def execute(args):
                    '--bind', str(schema) + ':' + str(schema) + ':ro', image,
                    str(Path(config['release']['prefix']) / 'bin/ndnsf-identity-check'),
                    '--trust-resources', str(schema)]
-        host_env = {key: value for key, value in os.environ.items()
-                    if key in ('PATH', 'LANG', 'LC_ALL', 'TZ') or key.startswith('SLURM_')}
-        resources, trust_proof = inspect_resources(command, schema, host_env, args.timeout)
+        resources, trust_proof = inspect_resources(command, schema, _apptainer_host_environment(),
+                                                   args.timeout)
         try:
             present = admit_resources(config, resources)
             role_id, home, evidence, mounts, repository_locks = role_mounts(
@@ -1039,9 +1048,9 @@ def execute(args):
     command += [image, *workload]
     # Apptainer itself needs the host Slurm/GPU environment, but none of the
     # user's container override or loader variables may alter this invocation.
-    host_env = {key: value for key, value in os.environ.items()
-                if key in ('PATH', 'LANG', 'LC_ALL', 'TZ', 'CUDA_VISIBLE_DEVICES') or
-                key.startswith('SLURM_')}
+    host_env = _apptainer_host_environment()
+    if 'CUDA_VISIBLE_DEVICES' in os.environ:
+        host_env['CUDA_VISIBLE_DEVICES'] = os.environ['CUDA_VISIBLE_DEVICES']
     available = os.sched_getaffinity(0)
     cpus = role_cpu_affinity(config, node, actor, args.management, available)
     if cpus is not None:

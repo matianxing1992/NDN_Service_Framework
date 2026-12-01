@@ -21,15 +21,22 @@ full-file hashing and all inference run inside a Slurm compute allocation.
 - Inspect the actual consumed headers, libraries, compiler and Waf configuration.
   Build application outputs inside the sealed container boundary. Do not copy
   host-built libraries or extensions into the image.
-- Check the actual filesystems and writable capacity for build temporary files,
-  candidate output and persistent caches. `df` does not prove user quota headroom;
-  quota remains unknown if the service provides no limit. A directory named
-  `/var/tmp` is not evidence of disk capacity or cross-node persistence.
-  **Do not use `/var/tmp` on Tiger for builds or intermediates**: use `/tmp`
-  (node-local, disposable) or an owned directory under `/home` or `/project`
-  (`$HOME/ndnsf-di/...`, `/project/$USER/ndnsf-di/...`). `/var/tmp` is a
-  read-only diagnostic target only; container defaults that write there must be
-  redirected with `TMPDIR` or an explicit bind-mounted job-local path.
+- Tiger Slurm binds `/tmp` to each allocated node's `/scratch/$SLURM_JOB_ID`,
+  on roughly 15 TB of NVMe. Check its mount and available capacity from inside
+  the build allocation with `findmnt -T /tmp` and `df -B1 /tmp`. Put the build
+  tree, temporary rootfs, intermediate files and candidate SIF under `/tmp`.
+  Before pulling, building or running an image, set both `APPTAINER_CACHEDIR`
+  and `APPTAINER_TMPDIR` to `/tmp` or owned subdirectories there. Set `TMPDIR`
+  or an explicit path for build tools and any other writer that needs scratch.
+- Before allocating build time, check the publication destination's user or
+  project quota independently of `df`. Keep the source seal, installed probes,
+  and partial publication in the owning job until it verifies the retained SIF
+  and records. Use an owned HOME or project directory and promote the SIF only
+  after its byte count and SHA-256 match. Budget for the candidate, partial
+  publication and still-required prior artifacts. Record `EDQUOT` as a failed
+  publication, even when the build and installed CPU probe passed. Select the
+  retained location before starting the copy and leave space for control logs
+  and final receipts. Treat `/var/tmp` as read-only for historical diagnoses.
 - Reuse a validated base and the existing locked workspace. If compilation
   completed and final packing alone failed, inspect the maintained
   `--builder-checkpoint` contract before recompiling. A checkpoint needs its
