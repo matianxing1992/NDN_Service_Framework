@@ -422,6 +422,17 @@ BOOST_AUTO_TEST_CASE(RunnerLibraryDigestBindsTheSealedAbi)
   spec.customOpsLibraryDigest = expected;
   BOOST_CHECK_EQUAL(nativeRunnerCustomOpsLibrary(spec), std::string(path));
 
+  NativeModelRunnerSpec opOnly;
+  opOnly.requiredCustomOpTypes = {"ndnsf.deepseek::FP8Gemm"};
+  try {
+    (void)nativeRunnerCustomOpsLibrary(opOnly);
+    BOOST_FAIL("expected a required library for ABI op types");
+  }
+  catch (const std::invalid_argument& error) {
+    BOOST_CHECK(std::string(error.what()).find("DI_RUNNER_CUSTOM_OP_LIBRARY_REQUIRED") !=
+                std::string::npos);
+  }
+
   spec.customOpsLibraryDigest = digest('0');
   try {
     (void)nativeRunnerCustomOpsLibrary(spec);

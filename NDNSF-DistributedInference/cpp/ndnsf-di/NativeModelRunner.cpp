@@ -27,9 +27,9 @@ nativeRunnerCustomOpsLibrary(const NativeModelRunnerSpec& spec)
       path = fromEnvironment;
   }
   if (path.empty()) {
-    if (!spec.requiredCustomOpDomains.empty())
+    if (!spec.requiredCustomOpDomains.empty() || !spec.requiredCustomOpTypes.empty())
       throw std::invalid_argument(
-        "DI_RUNNER_CUSTOM_OP_LIBRARY_REQUIRED: the plan requires custom ONNX domains");
+        "DI_RUNNER_CUSTOM_OP_LIBRARY_REQUIRED: the plan requires custom ONNX ops");
     return {};
   }
   std::error_code error;
