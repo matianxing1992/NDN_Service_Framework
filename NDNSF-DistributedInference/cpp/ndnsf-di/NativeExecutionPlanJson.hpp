@@ -248,6 +248,13 @@ stringArrayFromJson(const boost::property_tree::ptree& node, const std::string& 
  */
 std::string nativeSelectionProjectionV3ToJson(const NativeSelectionProjectionV3& projection);
 
+/** Canonical role wire used inside a V3 Selection (C15 custom domains included). */
+std::string nativeSelectionRoleV3ToJson(const NativeSelectionRoleV3& role);
+
+/** Decode a canonical role wire; `selectedRole` is carried outside the role body. */
+NativeSelectionRoleV3 nativeSelectionRoleV3FromJson(const std::string& wire,
+                                                    const std::string& selectedRole);
+
 /** Immutable execution configuration. Names, input and deadlines use fixed
  * placeholders here and are rebound by each authenticated invocation. */
 struct NativeFixedExecutionTemplateV1

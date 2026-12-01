@@ -5367,4 +5367,27 @@ NativeSelectionProjectionRoleFactory::operator()(
     m_state->projection, m_state->localProvider, sequence, false);
 }
 
+std::string
+nativeSelectionRoleV3ToJson(const NativeSelectionRoleV3& role)
+{
+  std::set<std::string> domains;
+  for (const auto& domain : role.customOpDomains)
+    if (domain.empty() || !domains.insert(domain).second)
+      throw std::invalid_argument("selection role has an invalid custom op domain");
+  return nativeCanonicalJson(jsonValue(role));
+}
+
+NativeSelectionRoleV3
+nativeSelectionRoleV3FromJson(const std::string& wire, const std::string& selectedRole)
+{
+  const auto value = nativeParseJson(wire, 64);
+  auto role = selectionRoleFromV3Json(legacyTreeFromValue(value), selectedRole);
+  if (std::set<std::string>(role.customOpDomains.begin(), role.customOpDomains.end())
+        .size() != role.customOpDomains.size() ||
+      std::any_of(role.customOpDomains.begin(), role.customOpDomains.end(),
+                  [] (const auto& domain) { return domain.empty(); }))
+    throw std::invalid_argument("selection role has an invalid custom op domain");
+  return role;
+}
+
 } // namespace ndnsf::di

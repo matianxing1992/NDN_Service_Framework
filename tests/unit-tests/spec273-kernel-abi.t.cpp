@@ -7,6 +7,7 @@
 
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-kernel-admission.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-kernels.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeModelRunner.hpp"
 
 #include <boost/test/unit_test.hpp>
@@ -24,6 +25,13 @@ using namespace ndnsf::di;
 using namespace ndnsf::di::deepseek;
 
 namespace {
+
+std::string
+digest(char filler)
+{
+  return "sha256:" + std::string(64, filler);
+}
+
 
 DeepSeekV41KernelAbi
 makeAbi(DeepSeekV41KernelKind kind, const std::string& idSuffix = "")
@@ -355,6 +363,32 @@ BOOST_AUTO_TEST_CASE(KernelAbiIsAttachedToTheRunnerSpec)
   BOOST_CHECK_THROW(nativeAttachKernelAbiCustomOps(broken, malformed),
                     std::invalid_argument);
   BOOST_CHECK(broken.requiredCustomOpDomains.empty());
+}
+
+
+BOOST_AUTO_TEST_CASE(SelectionRoleWireCarriesTheCustomOpDomains)
+{
+  NativeSelectionRoleV3 role;
+  role.role = "/deepseek/pipeline/stage/0";
+  role.selectedRole = "/deepseek/pipeline/stage/0#0";
+  role.backend = "cuda";
+  role.roleKind = "HYBRID_RANK";
+  role.customOpDomains = {"ndnsf.deepseek"};
+  const auto wire = nativeSelectionRoleV3ToJson(role);
+  BOOST_CHECK(wire.find("\"custom_op_domains\":[\"ndnsf.deepseek\"]") != std::string::npos);
+
+  // A legacy role without custom domains keeps its exact wire (no field).
+  auto legacy = role;
+  legacy.customOpDomains.clear();
+  const auto legacyWire = nativeSelectionRoleV3ToJson(legacy);
+  BOOST_CHECK(legacyWire.find("custom_op_domains") == std::string::npos);
+
+  auto duplicate = role;
+  duplicate.customOpDomains = {"ndnsf.deepseek", "ndnsf.deepseek"};
+  BOOST_CHECK_THROW(nativeSelectionRoleV3ToJson(duplicate), std::invalid_argument);
+  auto empty = role;
+  empty.customOpDomains = {""};
+  BOOST_CHECK_THROW(nativeSelectionRoleV3ToJson(empty), std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
