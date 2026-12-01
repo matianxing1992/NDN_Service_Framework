@@ -1802,6 +1802,7 @@ def export(fixture_root: Path, reference: dict, topology: Path | None = None,
         generated.mkdir(exist_ok=True)
     schedule = layer_schedule(reference)
     for name in EXPORTED_FILES + (
+            "catalog-rank.json",
             "asset-recipe-full.json", "asset-recipe-pp.json",
             "asset-manifest-pp.json", "model-manifest-full.json",
             "model-manifest-pp.json", "generation-options-full.json",
@@ -1976,6 +1977,18 @@ def export(fixture_root: Path, reference: dict, topology: Path | None = None,
     if "parallel_phases" in canonical:
         index["source"]["parallel_layout"] = reference["parallel_layout"]
         index["source"]["parallel_phases"] = canonical["parallel_phases"]
+        base = "pp" if reference["parallel_layout"] == "tp-ep" else "full"
+        ranked = read_json(generated / f"catalog-{base}.json")
+        ranked["rank_source"] = {key: index["source"][key] for key in (
+            "digest", "canonical_graph_digest", "canonical_initializer_digest", "node_count",
+            "parallel_layout", "parallel_phases")}
+        # The Producer can publish the base and ranked catalogs independently.
+        # The immutable source name includes the identity of this physical graph.
+        ranked["source"]["data_name"] += "/" + source_file_sha
+        ranked["publication"]["artifact_root"] += "/rank"
+        rank_path = generated / "catalog-rank.json"
+        write_json(rank_path, ranked)
+        index["rank_catalog"] = file_row(rank_path, generated)
     if topology is not None:
         source = Path(topology).absolute()
         if source.is_symlink() or not source.is_file():

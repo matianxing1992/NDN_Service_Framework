@@ -1326,6 +1326,13 @@ def build_moe(b: Builder, layer: dict, x):
 
     if not b.expert_parallel:
         routed_outs = [expert(f"L{i}.moe.e{e}", None) for e in range(experts)]
+        if b.tensor_parallel:
+            # These values cross the shared-expert reduction in the TP-only plan.
+            for output in routed_outs:
+                b.note_parallel_port(output, TensorProto.FLOAT, ["seq", DIM])
+            b.note_parallel_port(idx, TensorProto.INT64, ["seq", activated])
+            b.note_parallel_port(weights, TensorProto.FLOAT, ["seq", activated])
+            b.note_parallel_port(seq, TensorProto.INT64, [1])
 
     def shared_expert(rank):
         return (expert(f"L{i}.moe.shared", rank),)

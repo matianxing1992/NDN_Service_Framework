@@ -1235,7 +1235,8 @@ class Checker:
             self.check(without_projection(fresh) ==
                        without_projection(self.index),
                        "reproducibility: re-export sidecar is identical")
-            for name in exporter.EXPORTED_FILES:
+            ranked = ("catalog-rank.json",) if "rank_catalog" in self.index else ()
+            for name in exporter.EXPORTED_FILES + ranked:
                 if name == "catalog-files.json":
                     continue  # compared above without the optional projection
                 committed = self.generated / name

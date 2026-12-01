@@ -31,6 +31,8 @@ using DeepSeekV41SourceRegionFn = std::function<NativeSourceRegionBoundary(
   const std::vector<std::string>& additionalOutputs,
   const NativeRequestControl& control)>;
 
+inline constexpr const char* NATIVE_DEEPSEEK_RANK_PLANNER = "native-deepseek-rank";
+
 /** Strategy identity bound to the versioned `DEEPSEEK_V41` facts section.
  *
  * The catalog must place this identity into the candidate's `splitter` field

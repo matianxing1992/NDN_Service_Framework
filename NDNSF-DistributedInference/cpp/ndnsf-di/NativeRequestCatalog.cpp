@@ -610,6 +610,10 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     throw std::invalid_argument("tensor layout preflight requires ONNX_SOURCE");
   const bool canonicalSteps = route == CatalogRoute::ONNX_SOURCE &&
     split.contains("step_template_v2");
+  const bool physicalDeepSeekRanks = root.contains("rank_source");
+  if (physicalDeepSeekRanks &&
+      (route != CatalogRoute::DEEPSEEK_V41 || quantized || model.descriptor.precision != "fp32"))
+    throw std::invalid_argument("rank_source requires a DeepSeek FP32 catalog");
   const bool sourceDefined = route == CatalogRoute::QWEN || route == CatalogRoute::LLAMA;
   using RankArtifacts = std::map<std::string, std::vector<std::string>>;
   const auto rankArtifacts = sourceDefined
@@ -1152,6 +1156,8 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     // parsed only after the source graph identity is proven.
     if (model.descriptor.modelFormat != "onnx")
       throw std::invalid_argument("DEEPSEEK_V41 requires an inspected ONNX source");
+    if (physicalDeepSeekRanks && referenceOnly)
+      throw std::invalid_argument("physical DeepSeek rank preparation requires canonical ONNX bytes");
     const auto graphWork = detail::nativePhaseStarted();
     if (referenceOnly) {
       // C6: rebuild the exact same planning graph from the sealed source-free
@@ -1213,6 +1219,14 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       model.descriptor, entry.sourceGraphInspection->graph,
       entry.sourceGraphInspection->graphMetadataJson, split, *factsSection, entry.nodes,
       std::move(requirements), mapping, layoutControl);
+    if (physicalDeepSeekRanks) {
+      std::vector<std::pair<std::string, std::uint64_t>> ends;
+      if (splitRoles.size() == 2)
+        ends.emplace_back(splitRoles.front(), split.at("layer_cut").get<std::uint64_t>());
+      ends.emplace_back(splitRoles.back(), deepseekLayout->facts.layerCount);
+      deepseek::expandDeepSeekV41RankCatalogLayout(*deepseekLayout, source.modelBytes,
+        *entry.sourceGraphInspection, root.at("rank_source"), ends, layoutControl);
+    }
     model.graph = deepseekLayout->graph;
     entry.nodes = deepseekLayout->nodeMapping;
     detail::logNativeWorkPhase(preparationId, "catalog-deepseek-layout", graphWork);
@@ -1554,7 +1568,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
           result.model, candidate, result.stateMapping, planningControl)
       : std::move(candidate);
     auto roles = result.preparation->prepareRoles(result.model, bound, planningControl);
-    if (route == CatalogRoute::DEEPSEEK_V41) {
+    if (route == CatalogRoute::DEEPSEEK_V41 && !physicalDeepSeekRanks) {
       // C4/C5: seal the facts-derived state contract and the V2 per-role step
       // plan into the prepared receipt.  The plan is part of the candidate
       // identity, so it is recomputed after the step-bound dependencies exist.
@@ -1570,6 +1584,10 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       bound.executionPlan = std::move(sealed.plan);
       bound.candidateDigest = bound.computedDigest();
       bound.validate(result.model.graph);
+    }
+    if (physicalDeepSeekRanks) {
+      deepseek::validateDeepSeekV41RequestInputBytes(*deepseekFacts, bound, roles);
+      NativeRequestPreparation::validateRoles(result.model, bound, roles);
     }
     preparedCandidates.push_back({std::move(bound), std::move(roles)});
   }

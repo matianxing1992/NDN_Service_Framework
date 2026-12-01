@@ -5,6 +5,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRunnerPreparation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-generation-feedback.hpp"
 
 #include <onnx/onnx_pb.h>
@@ -1977,16 +1978,29 @@ validateDeepSeekV41RequestInputBytes(const DeepSeekV41Facts& facts,
       }
     }
     for (const auto& tensor : candidate.crossPartitionTensors) {
-      bool consumer = false;
-      for (const auto& dependency : candidate.executionPlan.dependencies) {
-        if (std::find(dependency.tensors.begin(), dependency.tensors.end(), tensor) ==
-            dependency.tensors.end())
-          continue;
-        consumer = dependency.consumers.size() == 1 &&
-          dependency.consumers.front() == roleName;
-        break;
+      const auto& plan = candidate.executionPlan;
+      const auto dependency = std::find_if(plan.dependencies.begin(), plan.dependencies.end(),
+        [&](const auto& edge) {
+          return edge.consumers.size() == 1 && edge.consumers.front() == roleName &&
+                 std::find(edge.tensors.begin(), edge.tensors.end(), tensor) != edge.tensors.end();
+        });
+      if (dependency == plan.dependencies.end()) continue;
+      if (plan.plannerKind == NATIVE_DEEPSEEK_RANK_PLANNER) {
+        // SUM consumes peer tensors in the worker, outside the ORT graph.
+        const auto step = std::find_if(plan.steps.begin(), plan.steps.end(), [&](const auto& item) {
+          return item.stepId == dependency->consumerStepId && item.unitId == roleName;
+        });
+        if (step == plan.steps.end())
+          failGeneration("role '" + roleName + "' lacks a bound rank input step");
+        const auto port = std::find_if(step->inputSlots.begin(), step->inputSlots.end(),
+          [&](const auto& input) { return input.slotId == dependency->consumerSlotId; });
+        if (port == step->inputSlots.end())
+          failGeneration("role '" + roleName + "' lacks the bound rank input '" + tensor + "'");
+        charge(roleBytes, boundedTensorBytes({tensor, port->dtype, port->shape},
+          facts.generation.maxContextTokens), "role '" + roleName + "'");
+        ++roleCount;
+        continue;
       }
-      if (!consumer) continue;
       const auto port = std::find_if(role.expectedInputs.begin(), role.expectedInputs.end(),
         [&tensor] (const auto& value) { return value.name == tensor; });
       if (port == role.expectedInputs.end())
@@ -2064,7 +2078,7 @@ nativeCompileDeepSeekV41RankPlan(
   plan.modelName = facts.modelName;
   plan.modelFamily = "deepseek";
   plan.modelFormat = "onnx";
-  plan.plannerKind = "native-deepseek-rank";
+  plan.plannerKind = NATIVE_DEEPSEEK_RANK_PLANNER;
   plan.stepPlanVersion = NATIVE_STEP_PLAN_VERSION_V2;
   plan.tensorDegree = 2;
   std::vector<std::size_t> stageByLayer;
@@ -2381,6 +2395,132 @@ nativeCompileDeepSeekV41RankPlan(
   plan.validateSteps();
   control.requireActive();
   return plan;
+}
+
+void
+expandDeepSeekV41RankCatalogLayout(
+  DeepSeekV41CatalogLayout& layout, const std::vector<std::uint8_t>& canonicalBytes,
+  const NativeOnnxGraphInspection& source, const NativeJson& rankSource,
+  const std::vector<std::pair<std::string, std::uint64_t>>& stageEnds,
+  const NativeRequestControl& control)
+{
+  requireExactKeys(rankSource, "rank_source", {"digest", "canonical_graph_digest",
+    "canonical_initializer_digest", "node_count", "parallel_layout", "parallel_phases"});
+  const auto& base = layout.candidate;
+  std::map<std::string, std::string> stageByInput;
+  std::map<std::string, std::string> semanticByInput;
+  std::string encodedSuccessors;
+  for (const auto& stage : base.executionPlan.roles) {
+    const auto& inputs = layout.stateMapping.inputs.at(stage);
+    const auto& outputs = layout.stateMapping.outputs.at(stage);
+    for (const auto& [semantic, ports] : inputs) {
+      const auto& successors = outputs.at(semantic);
+      require(ports.size() == 1 && successors.size() == 1,
+              "rank state requires one concrete source pair per slot");
+      require(stageByInput.emplace(ports.front(), stage).second,
+              "rank state repeats a physical input");
+      semanticByInput.emplace(ports.front(), semantic);
+      if (!encodedSuccessors.empty()) encodedSuccessors += ',';
+      encodedSuccessors += ports.front() + '=' + successors.front();
+    }
+  }
+  auto plan = nativeCompileDeepSeekV41RankPlan(canonicalBytes, source, layout.facts,
+    layout.nodeMapping, rankSource, stageEnds, encodedSuccessors, layout.facts.modelName, control);
+
+  auto result = base;
+  result.executionPlan = std::move(plan);
+  const auto& execution = result.executionPlan;
+  result.inputIngressRole = execution.stageLayout.front().unitRoleIds.front();
+  result.resultEgressRole = execution.stageLayout.back().unitRoleIds.front();
+  result.nodeRoles.clear();
+  result.roleStateInputsByRole.clear();
+  result.roleStateOutputsByRole.clear();
+  result.fragmentsByRole.clear();
+  result.artifactsByRole.clear();
+  result.requirementsByRole.clear();
+  NativeStateTensorMapping mapping;
+  std::map<std::string, std::string> stageByRole;
+  for (const auto& stage : execution.stageLayout) {
+    const auto& requirement = base.requirementsByRole.at(stage.stageId);
+    require(std::all_of(requirement.backends.begin(), requirement.backends.end(),
+      [](const auto& backend) { return backend == "onnxruntime" || backend == "onnxruntime-cpu"; }),
+      "physical rank plans require the FP32 CPU backend");
+    for (std::size_t rank = 0; rank < stage.unitRoleIds.size(); ++rank) {
+      const auto& unit = stage.unitRoleIds.at(rank);
+      stageByRole.emplace(unit, stage.stageId);
+      const auto digest = nativePlanningDigest(nativeCanonicalJson(NativeJson{
+        {"graph", source.canonicalIdentity.graphDigest},
+        {"initializers", source.canonicalIdentity.initializerDigest},
+        {"stage", stage.sourceRegionDigest}, {"rank", rank},
+        {"steps", detail::nativeRoleStepContractDigest(execution, unit)}
+      }));
+      result.fragmentsByRole.emplace(unit, digest);
+      result.artifactsByRole.emplace(unit, std::vector<std::string>{digest});
+      result.requirementsByRole.emplace(unit, requirement);
+      result.tensorIdentityByRole.emplace(unit, NativeSplitCandidate::RoleTensorIdentity{
+        stage.degree(), rank, {}});
+      mapping.inputs[unit] = {};
+      mapping.outputs[unit] = {};
+      result.roleStateInputsByRole[unit] = {};
+      result.roleStateOutputsByRole[unit] = {};
+    }
+  }
+
+  const auto metadata = nativeParseJson(source.graphMetadataJson);
+  const auto& producers = metadata.at("tensorProducers");
+  std::vector<std::string> ownerByNode(source.graph.nodes.size());
+  std::set<std::uint64_t> virtualNodes;
+  std::set<std::string> ownedStates;
+  for (const auto& step : execution.steps) {
+    control.requireActive();
+    if (step.operation == "SUM") {
+      const auto ordinal = producers.at(step.outputSlots.front().slotId).get<std::uint64_t>();
+      ownerByNode.at(ordinal) = step.unitId;
+      virtualNodes.insert(ordinal);
+    }
+    else {
+      for (const auto ordinal : step.onnxNodeIndices) ownerByNode.at(ordinal) = step.unitId;
+    }
+    for (const auto& input : step.localStateSlots) {
+      const auto& stage = stageByInput.at(input);
+      const auto& semantic = semanticByInput.at(input);
+      require(stage == stageByRole.at(step.unitId) && ownedStates.insert(input).second,
+              "compiled rank state violates the facts stage or its unique owner");
+      mapping.inputs.at(step.unitId)[semantic] = layout.stateMapping.inputs.at(stage).at(semantic);
+      mapping.outputs.at(step.unitId)[semantic] =
+        layout.stateMapping.outputs.at(stage).at(semantic);
+      const auto copyContract = [&](const auto& declared, auto& target) {
+        const auto& list = declared.at(stage);
+        const auto match = std::find_if(list.begin(), list.end(),
+          [&](const auto& contract) { return contract.name == semantic; });
+        require(match != list.end(), "compiled rank state has no declared facts slot");
+        target.at(step.unitId).push_back(*match);
+      };
+      copyContract(base.roleStateInputsByRole, result.roleStateInputsByRole);
+      copyContract(base.roleStateOutputsByRole, result.roleStateOutputsByRole);
+    }
+  }
+  require(ownedStates.size() == stageByInput.size(), "compiled rank state has incomplete coverage");
+  for (const auto& [id, nodes] : layout.nodeMapping) {
+    control.requireActive();
+    const auto& owner = ownerByNode.at(nodes.front());
+    const bool virtualNode = virtualNodes.count(nodes.front()) != 0;
+    require(!owner.empty() && std::all_of(nodes.begin(), nodes.end(), [&](const auto node) {
+      return ownerByNode.at(node) == owner && (virtualNodes.count(node) != 0) == virtualNode;
+    }), "semantic node straddles incompatible compiled rank owners");
+    result.nodeRoles.emplace(id, owner);
+    if (!virtualNode) result.roleNodeIdsByRole[owner].push_back(id);
+  }
+  for (const auto& role : execution.roles)
+    require(result.roleNodeIdsByRole.count(role) == 1, "compiled rank has no physical CALL nodes");
+  std::set<std::string> cuts;
+  for (const auto& dependency : execution.dependencies)
+    cuts.insert(dependency.tensors.begin(), dependency.tensors.end());
+  result.crossPartitionTensors.assign(cuts.begin(), cuts.end());
+  result.candidateDigest = result.computedDigest();
+  result.validate(layout.graph);
+  layout.candidate = std::move(result);
+  layout.stateMapping = std::move(mapping);
 }
 
 } // namespace ndnsf::di::deepseek

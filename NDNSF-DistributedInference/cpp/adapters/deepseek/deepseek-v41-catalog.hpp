@@ -189,6 +189,14 @@ nativeCompileDeepSeekV41RankPlan(
   const std::string& stateSuccessorMap, const std::string& serviceName,
   const NativeRequestControl& control);
 
+/** Expand a checked whole-layer layout into physical placement roles and recipes. */
+void
+expandDeepSeekV41RankCatalogLayout(
+  DeepSeekV41CatalogLayout& layout, const std::vector<std::uint8_t>& canonicalBytes,
+  const NativeOnnxGraphInspection& source, const NativeJson& rankSource,
+  const std::vector<std::pair<std::string, std::uint64_t>>& stageEnds,
+  const NativeRequestControl& control);
+
 /** Facts-derived persistent state contract of one sealed DeepSeek-V4.1 layout.
  *
  * The names are the physical source boundary tensors the role assemblies bind,

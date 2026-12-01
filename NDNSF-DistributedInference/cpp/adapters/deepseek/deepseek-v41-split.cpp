@@ -497,7 +497,8 @@ DeepSeekV41SplitStrategy::DeepSeekV41SplitStrategy(NativeSplitCandidate candidat
   m_identity = deepSeekV41SplitterIdentity(m_facts);
   if (m_candidate.source != "PRE_SPLIT" && m_candidate.source != "GENERATED")
     fail("candidate has an unsupported source");
-  if (m_candidate.executionPlan.roles.size() != 1 &&
+  if (m_candidate.executionPlan.plannerKind != NATIVE_DEEPSEEK_RANK_PLANNER &&
+      m_candidate.executionPlan.roles.size() != 1 &&
       m_candidate.executionPlan.roles.size() != 2)
     fail("requires one (FULL) or two (pipeline) roles");
   if (m_candidate.inputIngressRole.empty() || m_candidate.resultEgressRole.empty())
@@ -577,6 +578,13 @@ DeepSeekV41SplitStrategy::enumerateImpl(const NativeModelDescriptor& model,
     return m_cache->candidates;
   }
 
+  if (m_candidate.executionPlan.plannerKind == NATIVE_DEEPSEEK_RANK_PLANNER) {
+    // The native rank compiler already verified the source frontier of each
+    // step against the checked whole-layer layout and the original ONNX graph.
+    m_candidate.validate(graph);
+    active();
+    return {m_candidate};
+  }
   const auto partition = partitionLayers(m_facts, graph, m_candidate);
   active();
   // A FULL layout has no cut: the whole frozen layer table belongs to its only

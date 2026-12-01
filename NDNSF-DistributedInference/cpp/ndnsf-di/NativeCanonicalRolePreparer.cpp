@@ -562,6 +562,16 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
       ? 0 : tensorIdentity->second.rank;
     if (shardDegree != 0 && (shardRank >= shardDegree || shardDegree < 2))
       throw std::invalid_argument("native role tensor identity is out of range");
+    std::pair<std::uint64_t, std::uint64_t> indexedLayers{};
+    if (shardDegree > 1) {
+      for (const auto& step : candidate.executionPlan.steps) {
+        if (step.unitId != name || step.onnxNodeIndices.empty() || step.sourceLayers.second == 0)
+          continue;
+        indexedLayers.first = indexedLayers.second == 0 ? step.sourceLayers.first :
+          std::min(indexedLayers.first, step.sourceLayers.first);
+        indexedLayers.second = std::max(indexedLayers.second, step.sourceLayers.second);
+      }
+    }
     const auto& requirement = candidate.requirementsByRole.at(name);
     // This is a source-derived lower bound, not backend peak memory. Rank
     // sharding and native postprocessing do not load this full ONNX weight set.
@@ -770,6 +780,11 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
         // sparse set, so its ordinal envelope differs from its node count.
         role.layerBegin = *owned.begin();
         role.layerEnd = *owned.rbegin() + 1;
+      }
+      else if (indexedLayers.second != 0) {
+        role.roleKind = "HYBRID_RANK";
+        role.layerBegin = indexedLayers.first;
+        role.layerEnd = indexedLayers.second;
       }
       else if (role.roleKind != "COMPONENT_SET") {
         role.layerBegin = layers.empty() ? 0 : *layers.begin();

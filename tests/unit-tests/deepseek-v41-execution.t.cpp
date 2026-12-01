@@ -3826,6 +3826,53 @@ BOOST_AUTO_TEST_SUITE_END()
 
 BOOST_AUTO_TEST_SUITE(Spec273DeepSeekRankPlan)
 
+BOOST_AUTO_TEST_CASE(PreparesTheRankCatalogThroughTheNativeRequesterEntry)
+{
+  const auto& root = toyReference().generatedRoot;
+  const auto bytes = readFile(root / "catalog-rank.json");
+  const auto wire = std::string(bytes.begin(), bytes.end());
+  const auto catalog = nativeParseJson(wire);
+  NativeCanonicalSource source;
+  source.modelBytes = readFile(root / catalog.at("source").at("file").get<std::string>());
+  const auto parsed = NativeRequestCatalog::load(wire, std::move(source), assemblyControl());
+  BOOST_REQUIRE(parsed.planningCache);
+  BOOST_REQUIRE_EQUAL(parsed.planningCache->candidates.size(), 1);
+  const auto& prepared = parsed.planningCache->candidates.front();
+  const auto& plan = prepared.candidate.executionPlan;
+  const auto& rankSource = catalog.at("rank_source");
+  const auto stages = catalog.at("splitter").at("roles").size();
+  BOOST_CHECK_EQUAL(plan.plannerKind, deepseek::NATIVE_DEEPSEEK_RANK_PLANNER);
+  BOOST_REQUIRE_EQUAL(plan.stageLayout.size(), stages);
+  BOOST_REQUIRE_EQUAL(prepared.roles.size(), 2 * stages);
+  BOOST_CHECK_EQUAL(prepared.candidate.resultEgressRole,
+                    plan.stageLayout.back().unitRoleIds.front());
+  BOOST_CHECK_EQUAL(std::count_if(plan.steps.begin(), plan.steps.end(), [](const auto& step) {
+    return step.operation == "SUM";
+  }), rankSource.at("parallel_phases").size());
+  std::set<std::string> artifacts, recipes;
+  std::set<std::uint64_t> owned;
+  const auto layerCut = catalog.at("splitter").value("layer_cut", std::uint64_t{8});
+  for (std::size_t i = 0; i < prepared.roles.size(); ++i) {
+    const auto& role = prepared.roles.at(i);
+    const auto stage = i / 2;
+    const auto rank = i % 2;
+    BOOST_CHECK_EQUAL(role.selectedRole, plan.stageLayout.at(stage).unitRoleIds.at(rank));
+    BOOST_CHECK_EQUAL(role.tensorParallelDegree, 2);
+    BOOST_CHECK_EQUAL(role.tensorParallelRank, rank);
+    BOOST_CHECK_EQUAL(role.layerBegin, stage == 0 ? 0 : layerCut);
+    BOOST_CHECK_EQUAL(role.layerEnd, stage == 0 ? layerCut : 8);
+    BOOST_CHECK(artifacts.insert(role.artifactDigest).second);
+    BOOST_CHECK(recipes.insert(role.recipeDigest).second);
+    const auto& inputs = parsed.stateMapping.inputs.at(role.selectedRole);
+    const auto& outputs = parsed.stateMapping.outputs.at(role.selectedRole);
+    BOOST_CHECK_EQUAL(inputs.size(), outputs.size());
+    BOOST_CHECK_EQUAL(inputs.empty(), rank != 0);
+    for (const auto node : role.nodeIndices) BOOST_CHECK(owned.insert(node).second);
+  }
+  BOOST_CHECK_EQUAL(owned.size() + rankSource.at("parallel_phases").size(),
+                    rankSource.at("node_count").get<std::size_t>());
+}
+
 BOOST_AUTO_TEST_CASE(CompilesThePhysicalToyIntoTypedRankCallsAndReductions)
 {
   const auto& root = toyReference().generatedRoot;
