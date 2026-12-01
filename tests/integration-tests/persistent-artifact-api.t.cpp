@@ -3972,6 +3972,7 @@ runOwnerClientOriginalPacketRoundTrip(const TempRoot& temporary,
   BOOST_CHECK_EQUAL(node->core().list().size(), objectCount);
   std::optional<MultiPartRepoExpectation> multiPart;
   if (withMultiPart) {
+    std::map<ndn::Name, std::vector<uint8_t>> originalPartWires;
     runWithFacePump(environment, [&] {
     di::NativeStoredModelManifest manifest;
     manifest.modelDigest = di::nativePlanningDigest("spec273/multipart/model");
@@ -4042,6 +4043,16 @@ runOwnerClientOriginalPacketRoundTrip(const TempRoot& temporary,
     // compared byte for byte.
     di::NativeStoredModelPacketIo readIo = di::nativeStoredModelRepositoryIo(
       sourceWriter, target, modelDeadline, active, false);
+    const auto fetch = readIo.fetch;
+    readIo.fetch = [&](const std::vector<ndn::Name>& names) {
+      auto wires = fetch(names);
+      BOOST_REQUIRE_EQUAL(wires.size(), names.size());
+      for (size_t i = 0; i < names.size(); ++i)
+        originalPartWires.emplace(names.at(i), wires.at(i));
+      return wires;
+    };
+    const auto metadata = di::nativeOpenStoredModelMetadata(published.handle, readIo);
+    BOOST_CHECK_EQUAL(metadata.manifestDigest, published.manifestDigest);
     std::map<std::string, std::vector<uint8_t>> plaintext;
     for (const auto& publication : partPublications) {
       const auto catalog = di::nativeLoadStoredModelCatalog(publication.handle, readIo);
@@ -4055,6 +4066,60 @@ runOwnerClientOriginalPacketRoundTrip(const TempRoot& temporary,
     BOOST_CHECK_EQUAL(multiPart->manifest.parts.size(), 2u);
     BOOST_CHECK_EQUAL(multiPart->plaintextByObject.size(), 4u);
     return true;
+    });
+
+    // Recreate the actual serving node and make all reads through the Repo transport.
+    const std::weak_ptr<repo::RepoNode> previousRepo = node;
+    releaseRepoNodeServiceHandlersForRestart(environment.provider(1), servicePrefix, *node);
+    runWithFacePump(environment, [&] { node.reset(); return true; });
+    BOOST_REQUIRE(previousRepo.expired());
+    node = openRepo();
+    environment.pumpUntilWithAttributeAuthority([&] { return node->isOriginalDataServingReady(); });
+    BOOST_REQUIRE(node->isOriginalDataServingReady());
+
+    runWithFacePump(environment, [&] {
+      const auto deadline = std::chrono::steady_clock::now() + 60s;
+      auto readIo = di::nativeStoredModelRepositoryIo(secondOwner, target, deadline, active);
+      const auto& handle = multiPart->metaHandle;
+      const auto selectedPrefix = ndn::Name(sourceIdentity).append("model").append("part-1");
+      const auto unselectedPrefix = ndn::Name(sourceIdentity).append("model").append("part-2");
+      BOOST_REQUIRE(secondOwner->getName() != handle.producer);
+      BOOST_REQUIRE(readIo.fetchProducerProof);
+      const auto fetch = readIo.fetch;
+      std::set<ndn::Name> fetched;
+      readIo.fetch = [&](const std::vector<ndn::Name>& names) {
+        auto wires = fetch(names);
+        BOOST_REQUIRE_EQUAL(wires.size(), names.size());
+        for (size_t i = 0; i < names.size(); ++i) {
+          const auto& name = names.at(i);
+          fetched.insert(name);
+          BOOST_REQUIRE(originalPartWires.count(name) == 1);
+          BOOST_CHECK(wires.at(i) == originalPartWires.at(name));
+          BOOST_CHECK(!unselectedPrefix.isPrefixOf(name));
+        }
+        return wires;
+      };
+      const auto metadata = di::nativeOpenStoredModelMetadata(handle, readIo);
+      BOOST_CHECK_EQUAL(metadata.manifestDigest,
+                        di::nativeStoredModelManifestDigest(multiPart->manifest));
+      BOOST_CHECK(fetched.count(handle.rootName) == 1);
+      for (const auto& name : fetched)
+        BOOST_CHECK(!selectedPrefix.isPrefixOf(name));
+
+      const auto selectedIds = di::nativeSelectedPartIdsForRoles(metadata.manifest,
+        {"/deepseek/spec273/pipeline/stage/0"});
+      const auto selected = di::nativeExpandSelectedModelParts(handle, readIo, selectedIds);
+      BOOST_REQUIRE_EQUAL(selected.size(), 1U);
+      const auto& part = selected.front();
+      BOOST_CHECK_EQUAL(part.partId, "1");
+      BOOST_CHECK(fetched.count(part.handle.rootName) == 1);
+      for (const auto& [id, indexed] : part.catalog.objects()) {
+        const auto key = part.handle.rootName.toUri() + ":" + id;
+        const auto& expected = multiPart->plaintextByObject.at(key);
+        BOOST_CHECK(di::nativeReadSelectedModelObject(selected, indexed.object.name, readIo) ==
+                    expected);
+      }
+      return true;
     });
   }
   node->stopOriginalPacketOperations();

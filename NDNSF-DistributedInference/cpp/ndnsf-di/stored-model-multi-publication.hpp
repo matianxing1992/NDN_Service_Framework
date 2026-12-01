@@ -79,6 +79,7 @@ public:
   std::size_t size() const noexcept { return m_entries.size(); }
   const std::vector<Entry>& entries() const noexcept { return m_entries; }
   const NativeStoredModelHandle& model() const noexcept { return m_model; }
+  const std::string& manifestDigest() const noexcept { return m_manifestDigest; }
   const std::vector<std::shared_ptr<const Part>>& parts() const noexcept
   {
     return m_parts;
@@ -86,6 +87,7 @@ public:
 
 private:
   NativeStoredModelHandle m_model;
+  std::string m_manifestDigest;
   std::vector<std::shared_ptr<const Part>> m_parts;
   std::vector<Entry> m_entries;
 };

@@ -24,6 +24,15 @@ fail(const std::string& code, const std::string& detail)
   throw StoredModelManifestError(code + ": " + detail);
 }
 
+void
+requireIndexManifest(const NativeStoredModelMultiObjectIndex& index,
+                     const NativeStoredModelManifest& manifest)
+{
+  if (index.manifestDigest().empty() ||
+      index.manifestDigest() != nativeStoredModelManifestDigest(manifest))
+    fail("DI_STORED_MODEL_MANIFEST_BINDING", "the manifest differs from the admitted index");
+}
+
 } // namespace
 
 
@@ -433,6 +442,7 @@ nativePublishStoredModelMultiPart(ndn::KeyChain& keyChain, const ndn::Name& prod
   // may only reference the root names and wire digests that were actually
   // published, otherwise a meta could point at an unrelated weight part.
   auto reconciled = manifest;
+  reconciled.producer = producer;
   for (auto& part : reconciled.parts) {
     const auto record = std::find_if(journal.parts().begin(), journal.parts().end(),
                                      [&] (const auto& entry) {
@@ -449,6 +459,7 @@ nativePublishStoredModelMultiPart(ndn::KeyChain& keyChain, const ndn::Name& prod
            "part " + part.partId + " record differs from the manifest");
     part.root = record->publication.rootName;
     part.rootWireDigest = record->publication.rootWireDigest;
+    part.producer = record->publication.producer;
   }
 
   // Without a caller-supplied preparation state, keep a deterministic one beside
@@ -499,8 +510,11 @@ NativeStoredModelMultiObjectIndex::build(const NativeStoredModelHandle& model,
   index.m_model = model;
   std::set<ndn::Name> names;
   std::optional<std::string> expectedModelDigest;
-  if (!model.parts.empty())
-    expectedModelDigest = nativeLoadStoredModelManifest(model, io).modelDigest;
+  if (!model.parts.empty()) {
+    const auto manifest = nativeLoadStoredModelManifest(model, io);
+    expectedModelDigest = manifest.modelDigest;
+    index.m_manifestDigest = nativeStoredModelManifestDigest(manifest);
+  }
   for (const auto& reference : model.partReferences()) {
     NativeStoredModelHandle partHandle;
     static_cast<NativeStoredModelReference&>(partHandle) = reference.publication;
@@ -546,7 +560,7 @@ nativeExpandSelectedModelParts(const NativeStoredModelHandle& model,
                                const std::vector<std::string>& selectedPartIds)
 {
   model.validate();
-  if (selectedPartIds.empty())
+  if (selectedPartIds.empty() || model.parts.empty())
     fail("DI_STORED_MODEL_SELECTION_EMPTY", "no part was selected");
   std::set<std::string> selected;
   for (const auto& partId : selectedPartIds) {
@@ -561,23 +575,22 @@ nativeExpandSelectedModelParts(const NativeStoredModelHandle& model,
   std::map<std::string, NativeStoredModelPartReference> references;
   for (auto reference : model.partReferences())
     references.emplace(reference.partId, std::move(reference));
-  std::vector<NativeStoredModelPartView> views;
   for (const auto& partId : selected) {
-    const auto reference = references.find(partId);
-    if (reference == references.end())
+    if (references.count(partId) == 0)
       fail("DI_STORED_MODEL_SELECTION_UNKNOWN", "a selected part is not in the model");
+  }
+  std::vector<NativeStoredModelPartView> views;
+  views.reserve(selected.size());
+  for (const auto& partId : selected) {
+    const auto& reference = references.at(partId);
     NativeStoredModelHandle handle;
-    static_cast<NativeStoredModelReference&>(handle) = reference->second.publication;
-    handle.masterKey = reference->second.masterKey;
+    static_cast<NativeStoredModelReference&>(handle) = reference.publication;
+    handle.masterKey = reference.masterKey;
     auto catalog = nativeLoadStoredModelCatalog(handle, io);
-    const auto declared = std::find_if(manifest.parts.begin(), manifest.parts.end(),
-      [&] (const auto& part) { return part.partId == partId; });
-    if (declared == manifest.parts.end() || catalog.modelDigest() != manifest.modelDigest ||
-        reference->second.publication.rootName != declared->root ||
-        reference->second.publication.rootWireDigest != declared->rootWireDigest)
+    if (catalog.modelDigest() != manifest.modelDigest)
       fail("DI_STORED_MODEL_SELECTION_MISMATCH",
            "the selected part differs from the authenticated manifest");
-    views.push_back(NativeStoredModelPartView{partId, handle, std::move(catalog)});
+    views.push_back(NativeStoredModelPartView{partId, std::move(handle), std::move(catalog)});
   }
   return views;
 }
@@ -659,6 +672,7 @@ nativeResolveModelIndexSelectionForRoles(const NativeStoredModelMultiObjectIndex
                                          const NativeStoredModelManifest& manifest,
                                          const std::vector<std::string>& roles)
 {
+  requireIndexManifest(index, manifest);
   return nativeResolveModelIndexSelection(index, requested,
                                           nativeSelectedPartIdsForRoles(manifest, roles));
 }
@@ -667,7 +681,7 @@ NativeModelObjectKeyIndexV2
 nativeBuildModelObjectKeyIndexV2(const NativeStoredModelMultiObjectIndex& index,
                                  const NativeStoredModelManifest& manifest)
 {
-  nativeValidateStoredModelManifest(manifest);
+  requireIndexManifest(index, manifest);
   NativeModelObjectKeyIndexV2 result;
   result.v1.storedPublication = static_cast<const NativeStoredModelReference&>(
     index.model());
@@ -805,11 +819,25 @@ validateHandlePartsAgainstManifest(const NativeStoredModelHandle& handle,
     if (found == byId.end())
       fail("DI_STORED_MANIFEST_HANDLE_PARTS",
            "handle has no part '" + part.partId + "' declared by the manifest");
-    if (found->second->publication.rootName != part.root ||
+    if (found->second->publication.repository != handle.repository ||
+        found->second->publication.rootName != part.root ||
         found->second->publication.rootWireDigest != part.rootWireDigest)
       fail("DI_STORED_MANIFEST_HANDLE_PARTS",
-           "handle part '" + part.partId + "' differs from the manifest root");
+           "handle part '" + part.partId + "' differs from the admitted root or Repo");
   }
+}
+
+NativeStoredModelManifest
+admitStoredModelManifest(const NativeStoredModelHandle& handle,
+                         const NativeStoredModelCatalog& catalog,
+                         const NativeStoredModelPacketIo& io)
+{
+  auto manifest = decodeStoredModelManifest(handle, catalog, io);
+  if (manifest.modelDigest != catalog.modelDigest())
+    fail("DI_STORED_METADATA_MODEL_DIGEST_MISMATCH",
+         "manifest model digest differs from the authenticated meta catalog");
+  validateHandlePartsAgainstManifest(handle, manifest);
+  return manifest;
 }
 
 } // namespace
@@ -819,9 +847,7 @@ nativeLoadStoredModelManifest(const NativeStoredModelHandle& handle,
                               const NativeStoredModelPacketIo& io)
 {
   const auto catalog = nativeLoadStoredModelCatalog(handle, io);
-  auto manifest = decodeStoredModelManifest(handle, catalog, io);
-  validateHandlePartsAgainstManifest(handle, manifest);
-  return manifest;
+  return admitStoredModelManifest(handle, catalog, io);
 }
 
 NativeStoredPreparedModelMetadata
@@ -849,21 +875,11 @@ nativeOpenStoredModelMetadata(const NativeStoredModelHandle& handle,
     return wires;
   };
   const auto catalog = nativeLoadStoredModelCatalog(handle, traced);
-  metadata.manifest = decodeStoredModelManifest(handle, catalog, traced);
+  metadata.manifest = admitStoredModelManifest(handle, catalog, traced);
   metadata.manifestDigest = nativeStoredModelManifestDigest(metadata.manifest);
-  // Reconcile the decoded manifest with the authenticated meta catalog and the
-  // trust anchor: a manifest whose model digest or root identity differs from
-  // the sealed publication is never accepted as the readable metadata.
   metadata.modelDigest = catalog.modelDigest();
   metadata.rootName = catalog.publication().rootName;
   metadata.rootWireDigest = catalog.publication().rootWireDigest;
-  if (metadata.manifest.modelDigest != metadata.modelDigest)
-    fail("DI_STORED_METADATA_MODEL_DIGEST_MISMATCH",
-         "manifest model digest differs from the authenticated meta catalog");
-  if (metadata.rootName != handle.rootName ||
-      metadata.rootWireDigest != handle.rootWireDigest)
-    fail("DI_STORED_METADATA_ROOT_MISMATCH",
-         "meta publication root differs from the private handle");
   return metadata;
 }
 

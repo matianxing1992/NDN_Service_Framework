@@ -1105,12 +1105,13 @@ BOOST_AUTO_TEST_CASE(MetadataReopenReconcilesTheAuthenticatedModelDigest)
         input.plaintext.assign(metaCatalog.begin(), metaCatalog.end());
       return input;
     }, io);
-  BOOST_CHECK_EXCEPTION(
-    nativeOpenStoredModelMetadata(conflicting.handle, repository.io()),
-    StoredModelManifestError,
-    [](const std::exception& error) {
-      return std::string(error.what()).find("MODEL_DIGEST_MISMATCH") != std::string::npos;
-    });
+  const auto wrongModel = [](const StoredModelManifestError& error) {
+    return std::string(error.what()).find("MODEL_DIGEST_MISMATCH") != std::string::npos;
+  };
+  BOOST_CHECK_EXCEPTION(nativeOpenStoredModelMetadata(conflicting.handle, io),
+                        StoredModelManifestError, wrongModel);
+  BOOST_CHECK_EXCEPTION(nativeLoadStoredModelManifest(conflicting.handle, io),
+                        StoredModelManifestError, wrongModel);
 }
 
 
@@ -1463,15 +1464,19 @@ BOOST_AUTO_TEST_CASE(MultiObjectIndexReadsEveryPartByName)
 {
   ScratchRoot scratch;
   const auto journalPath = scratch.path() / "journal.json";
-  const auto manifest = makeManifest();
+  const auto draft = makeManifest();
   MemoryRepository repository;
   ndn::KeyChain keys("pib-memory:", "tpm-memory:");
   const auto result = nativePublishStoredModelMultiPart(
     keys, ndn::Name("/ndnsf/spec273/publisher"), ndn::Name("/ndnsf/spec273/repo"),
-    ndn::Name("/ndnsf/spec273/publisher/model/meta"), manifest, journalPath,
+    ndn::Name("/ndnsf/spec273/publisher/model/meta"), draft, journalPath,
     [&] (const NativeStoredModelPart& part) {
-      return publishWeightPart(keys, repository, part.partId, manifest.modelDigest);
+      return publishWeightPart(keys, repository, part.partId, draft.modelDigest);
     }, repository.io());
+  const auto& manifest = result.manifest;
+  BOOST_CHECK_EQUAL(manifest.producer, result.handle.producer);
+  for (const auto& part : manifest.parts)
+    BOOST_CHECK_EQUAL(part.producer, result.handle.producer);
   const auto index = NativeStoredModelMultiObjectIndex::build(result.handle, repository.io());
   BOOST_REQUIRE_EQUAL(index.size(), 4u);
   // Entries of one part share the same catalog object (no per-object copies).
@@ -1531,6 +1536,23 @@ BOOST_AUTO_TEST_CASE(MultiObjectIndexReadsEveryPartByName)
   const auto keyIndex = nativeBuildModelObjectKeyIndexV2(index, manifest);
   BOOST_CHECK_EQUAL(keyIndex.partByObjectName.size(), index.size());
   BOOST_CHECK_EQUAL(keyIndex.rootWireDigestByPartId.size(), 2u);
+  for (const auto& part : result.handle.parts) {
+    BOOST_CHECK_EQUAL(keyIndex.rootWireDigestByPartId.at(part.partId),
+                      part.publication.rootWireDigest);
+  }
+  const auto unadmittedManifest = [](const StoredModelManifestError& error) {
+    return std::string(error.what()).find("DI_STORED_MODEL_MANIFEST_BINDING") != std::string::npos;
+  };
+  BOOST_CHECK_EXCEPTION(nativeBuildModelObjectKeyIndexV2(index, draft),
+                        StoredModelManifestError, unadmittedManifest);
+  auto changedCoverage = manifest;
+  std::swap(changedCoverage.parts.at(0).covers, changedCoverage.parts.at(1).covers);
+  changedCoverage.coverage = {};
+  BOOST_CHECK_NO_THROW(nativeValidateStoredModelManifest(changedCoverage));
+  BOOST_CHECK_EXCEPTION(nativeResolveModelIndexSelectionForRoles(
+                          index, namesByPart.at("1"), changedCoverage,
+                          {"role:/deepseek/spec273/pipeline/stage/1"}),
+                        StoredModelManifestError, unadmittedManifest);
   NativeStoredModelObjectKeyLease lease(
     static_cast<const NativeStoredModelReference&>(index.model()), ndn::Name("/forwarder"));
   lease.bindAssignment(keyIndex, manifest, {"role:/deepseek/spec273/pipeline/stage/0"});
@@ -1759,6 +1781,28 @@ BOOST_AUTO_TEST_CASE(StagedOpenExpandsOnlyTheSelectedParts)
     BOOST_CHECK_MESSAGE(uri.find("/part-2/") == std::string::npos,
                         "unselected part was fetched: " << uri);
   BOOST_CHECK(!fetched.empty());
+
+  const auto metaNames = nativeOpenStoredModelMetadata(result.handle, traced).readObjectNames;
+  BOOST_REQUIRE(!metaNames.empty());
+  fetched.clear();
+  const auto wrongPart = [](const StoredModelManifestError& error) {
+    return std::string(error.what()).find("DI_STORED_MANIFEST_HANDLE_PARTS") != std::string::npos;
+  };
+  auto wrongRoot = result.handle;
+  wrongRoot.parts.at(1).publication.rootWireDigest = digest('d');
+  BOOST_CHECK_EXCEPTION(nativeOpenStoredModelMetadata(wrongRoot, traced),
+                        StoredModelManifestError, wrongPart);
+  BOOST_CHECK_EQUAL_COLLECTIONS(fetched.begin(), fetched.end(), metaNames.begin(), metaNames.end());
+  fetched.clear();
+  auto wrongRepository = result.handle;
+  wrongRepository.parts.at(1).publication.repository = ndn::Name("/another-repo");
+  BOOST_CHECK_EXCEPTION(nativeExpandSelectedModelParts(wrongRepository, traced, {"1"}),
+                        StoredModelManifestError, wrongPart);
+  BOOST_CHECK_EQUAL_COLLECTIONS(fetched.begin(), fetched.end(), metaNames.begin(), metaNames.end());
+  fetched.clear();
+  BOOST_CHECK_THROW(nativeExpandSelectedModelParts(result.handle, traced, {"1", "9"}),
+                    StoredModelManifestError);
+  BOOST_CHECK_EQUAL_COLLECTIONS(fetched.begin(), fetched.end(), metaNames.begin(), metaNames.end());
 
   const auto& part1Object = views.front().catalog.objects().begin()->second.object;
   const auto plaintext = nativeReadSelectedModelObject(views, part1Object.name,
