@@ -3665,6 +3665,162 @@ BOOST_AUTO_TEST_CASE(DeepSeekToyRankProjectionsMatchTheUncutFp32MatMul)
   }
 }
 
+BOOST_AUTO_TEST_CASE(DeepSeekToySharedExpertCallReducesBothRankPartials)
+{
+  const auto& reference = toyReference();
+  NativeCanonicalSource source;
+  source.modelBytes = readFile(reference.generatedRoot / "deepseek_v41_toy_source_t03.onnx");
+  onnx::ModelProto frozen;
+  BOOST_REQUIRE(frozen.ParseFromArray(source.modelBytes.data(), source.modelBytes.size()));
+  const auto& graph = frozen.graph();
+  const auto facts = readJson(reference.generatedRoot / "facts.json");
+  const auto intermediate = facts.get<std::uint64_t>("config.moe_inter_dim");
+  const auto limit = facts.get<double>("config.swiglu_limit");
+  const std::array<std::string, 3> names{"L0.moe.shared.w1", "L0.moe.shared.w3",
+                                         "L0.moe.shared.w2"};
+  const auto* axis = deepseek::toString(deepseek::DeepSeekV41ShardAxisKind::INTERMEDIATE);
+  std::array<std::uint64_t, 3> projections{};
+  std::array<std::vector<float>, 3> weights;
+  std::vector<deepseek::DeepSeekV41TensorSpec> tensors;
+  std::uint64_t width = 0;
+  for (std::size_t i = 0; i < names.size(); ++i) {
+    const auto tensor = std::find_if(graph.initializer().begin(), graph.initializer().end(),
+      [&] (const auto& value) { return value.name() == names[i]; });
+    BOOST_REQUIRE(tensor != graph.initializer().end());
+    BOOST_REQUIRE_EQUAL(tensor->data_type(), onnx::TensorProto::FLOAT);
+    BOOST_REQUIRE_EQUAL(tensor->dims_size(), 2);
+    const std::uint32_t dimension = i == 2 ? 0 : 1;
+    if (i == 0) width = tensor->dims(0);
+    BOOST_REQUIRE_EQUAL(tensor->dims(dimension), intermediate);
+    BOOST_REQUIRE_EQUAL(tensor->dims(1 - dimension), width);
+    weights[i].resize(width * intermediate);
+    BOOST_REQUIRE_EQUAL(tensor->raw_data().size(), weights[i].size() * sizeof(float));
+    std::memcpy(weights[i].data(), tensor->raw_data().data(), tensor->raw_data().size());
+    tensors.push_back({names[i], sizeof(float),
+                      {static_cast<std::uint64_t>(tensor->dims(0)),
+                       static_cast<std::uint64_t>(tensor->dims(1))}, axis, dimension, 1});
+    std::vector<std::uint64_t> uses;
+    for (int index = 0; index < graph.node_size(); ++index) {
+      const auto& node = graph.node(index);
+      if (std::find(node.input().begin(), node.input().end(), names[i]) != node.input().end()) {
+        BOOST_REQUIRE_EQUAL(node.op_type(), "MatMul");
+        BOOST_REQUIRE_EQUAL(node.input(1), names[i]);
+        uses.push_back(index);
+      }
+    }
+    BOOST_REQUIRE_EQUAL(uses.size(), 1);
+    projections[i] = uses.front();
+  }
+  const auto& inputName = graph.node(projections[0]).input(0);
+  BOOST_REQUIRE_EQUAL(graph.node(projections[1]).input(0), inputName);
+  BOOST_REQUIRE(projections[0] < projections[1] && projections[1] < projections[2]);
+  const auto& outputName = graph.node(projections[2]).output(0);
+  std::vector<std::uint64_t> nodes;
+  for (auto index = projections[0]; index <= projections[2]; ++index)
+    nodes.push_back(index);
+  const std::vector<std::variant<std::int64_t, std::string>> shape{
+    std::string("tokens"), static_cast<std::int64_t>(width)};
+  const NativeAssemblyControl control{std::chrono::steady_clock::now() + std::chrono::seconds(10),
+                                      [] {}, 16U << 20, 16U << 20};
+  const auto producer = deriveNativeCanonicalMaterialManifest(source, control);
+  const auto wire = producer->canonicalJson();
+  NativeCanonicalSource selected;
+  selected.materialManifest = parseNativeCanonicalMaterialManifest({wire.begin(), wire.end()});
+  const auto closure = selectNativeCanonicalMaterialPayloads(
+    *selected.materialManifest, nodes, {}, control.requireActive);
+  for (const auto& payload : producer->payloads) {
+    if (closure.count(payload.payloadId) != 0)
+      selected.materialPayloads.push_back(payload);
+  }
+  const auto fullCall = materializeNativeCanonicalModel(
+    selected, nodes, {{inputName, "float32", shape}}, {{outputName, "float32", shape}}, control);
+  deepseek::DeepSeekV41ParallelFacts geometry;
+  geometry.legalDegrees = {1, 2};
+  geometry.blockMultiple = 1;
+  geometry.expertParallel = {8, 2, 1};
+  geometry.shardableAxes = {
+    {axis, deepseek::DeepSeekV41ShardAxisKind::INTERMEDIATE, intermediate, 1, false, false}};
+  const auto partitions = deepseek::nativeDeepSeekRankWeightPlan(geometry, 2, tensors);
+  BOOST_REQUIRE_EQUAL(partitions.size(), 2);
+  ScratchRoot scratch;
+  const auto load = [&] (const auto& bytes, const std::string& name) {
+    const auto path = scratch.path() / (name + ".onnx");
+    ScratchCopy file(path, bytes);
+    NativeModelRunnerSpec spec;
+    spec.role = name;
+    spec.kind = "onnx";
+    spec.backend = "onnxruntime-cpu";
+    spec.path = path.string();
+    spec.metadata = {{"inputShape." + inputName, "1," + std::to_string(width)},
+                     {"forceOutputBundle", "true"}, {"outputBundleScope", outputName}};
+    return std::make_shared<OnnxRuntimeModelRunner>(spec);
+  };
+  const auto full = load(fullCall, "shared-full");
+  const auto rank0 = load(deepseek::nativeMaterializeRankOnnx(
+    fullCall, deepseek::nativeRankArtifactSlices(partitions[0], tensors)), "shared-rank0");
+  const auto rank1 = load(deepseek::nativeMaterializeRankOnnx(
+    fullCall, deepseek::nativeRankArtifactSlices(partitions[1], tensors)), "shared-rank1");
+  const auto half = partitions[0].slices.front().end;
+  BOOST_REQUIRE_EQUAL(half * 2, intermediate);
+
+  for (const std::int64_t tokens : {7, 1}) {
+    std::vector<float> input(tokens * width);
+    for (std::size_t index = 0; index < input.size(); ++index)
+      input[index] = (static_cast<int>(index % 17) - 8) / 8.0f;
+    NamedTensor tensor{inputName, TensorElementType::Float32,
+                       {tokens, static_cast<std::int64_t>(width)},
+                       std::vector<std::uint8_t>(input.size() * sizeof(float))};
+    std::memcpy(tensor.payload.data(), input.data(), tensor.payload.size());
+    RoleExecutionContext context;
+    context.inputsByScope.emplace(inputName, makeEncodedTensorBundle(inputName, {std::move(tensor)}));
+    const auto run = [&] (const auto& runner, const std::string& name) {
+      context.role = name;
+      return runner->run(context).at(outputName);
+    };
+    const auto uncut = floatValues(decodeSingle(run(full, "shared-full"), "shared expert"));
+    const auto left = run(rank0, "shared-rank0");
+    const auto right = run(rank1, "shared-rank1");
+    const auto combined = sumTensorBundleViews(outputName,
+      {decodeTensorBundleViews(left), decodeTensorBundleViews(right)});
+    const auto reduced = floatValues(decodeSingle(combined, "reduced shared expert"));
+    const auto leftValues = floatValues(decodeSingle(left, "shared rank zero"));
+    const auto rightValues = floatValues(decodeSingle(right, "shared rank one"));
+    BOOST_REQUIRE_EQUAL(uncut.size(), input.size());
+    BOOST_REQUIRE_EQUAL(reduced.size(), input.size());
+    BOOST_REQUIRE_EQUAL(leftValues.size(), input.size());
+    BOOST_REQUIRE_EQUAL(rightValues.size(), input.size());
+    for (std::int64_t token = 0; token < tokens; ++token) {
+      std::vector<double> active(intermediate);
+      for (std::size_t unit = 0; unit < intermediate; ++unit) {
+        double gate = 0;
+        double up = 0;
+        for (std::size_t i = 0; i < width; ++i) {
+          const double value = input[token * width + i];
+          gate += value * weights[0][i * intermediate + unit];
+          up += value * weights[1][i * intermediate + unit];
+        }
+        gate = std::min(gate, limit);
+        up = std::clamp(up, -limit, limit);
+        active[unit] = gate / (1 + std::exp(-gate)) * up;
+      }
+      for (std::size_t output = 0; output < width; ++output) {
+        std::array<double, 2> partial{};
+        for (std::size_t unit = 0; unit < intermediate; ++unit)
+          partial[unit / half] += active[unit] * weights[2][unit * width + output];
+        const auto index = token * width + output;
+        const double expected = partial[0] + partial[1];
+        const auto check = [] (double observed, double want) {
+          BOOST_CHECK_SMALL(observed - want, FROZEN_ATOL + FROZEN_RTOL * std::abs(want));
+        };
+        check(leftValues[index], partial[0]);
+        check(rightValues[index], partial[1]);
+        check(uncut[index], expected);
+        check(reduced[index], expected);
+      }
+    }
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 } // namespace
