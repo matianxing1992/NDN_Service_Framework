@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, writeFile, mkdir, readFile, rm, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { execute } from '../lib/codex-runner.js';
-import { createSnapshot, digest, checkSnapshotCurrent, describeBasis } from '../lib/snapshot.js';
+import { createSnapshot, digest, checkSnapshotCurrent, describeBasis, describeConversationInput } from '../lib/snapshot.js';
 
 test('snapshot includes dirty tracked, untracked and ignored active Spec without credentials or escaping links', async () => {
   const root = await mkdtemp('/tmp/dsh-audit-source-test-');
@@ -131,4 +131,12 @@ test('a transcript beyond the background budget still snapshots and states what 
     await snapshot?.dispose();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('a missing focused section is reported as missing, not as an old record', () => {
+  const text = describeConversationInput({ totalEvents: 1, totalBytes: 1,
+    background: { keptEvents: 1, omittedEvents: 0, oversizedEvents: 0, bytes: 1,
+      fromSeq: 1, toSeq: 1 } }, 'focused');
+  assert.match(text, /本快照未包含输入统计/);
+  assert.doesNotMatch(text, /旧记录未保存输入统计/);
 });

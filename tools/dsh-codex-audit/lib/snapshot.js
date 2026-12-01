@@ -150,7 +150,8 @@ export function describeConversationInput(conversation, section) {
   // shape used by the client.
   const part = conversation?.[section === 'focused' ? 'focus' : section];
   const heading = section === 'focused' ? '本期 focused 消息' : '可回溯的历史背景';
-  if (!part) return `${heading}：旧记录未保存输入统计。`;
+  if (!part) return `${heading}：本快照未包含输入统计（生成器过旧或记录缺失）；` +
+    '不能据此判断窗口内没有内容，也不能把缺失当作已省略。';
   const seq = Number.isSafeInteger(part.fromSeq) && Number.isSafeInteger(part.toSeq) ?
     `，seq ${part.fromSeq}–${part.toSeq}` : '';
   const kept = `${part.keptEvents} 条、${(part.bytes / 1048576).toFixed(1)} MiB${seq}`;
