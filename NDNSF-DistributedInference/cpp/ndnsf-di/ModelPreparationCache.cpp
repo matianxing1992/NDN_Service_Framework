@@ -191,6 +191,19 @@ std::string preparationIdentityDigest(const PreparationSpec& spec)
       {"repo_node", ndn::Name(target.repoNode).toUri()},
       {"provider_identity", ndn::Name(target.providerIdentity).toUri()},
       {"service_prefix", ndn::Name(target.servicePrefix).toUri()}};
+    if (!handle.parts.empty()) {
+      auto parts = NativeJson::object();
+      for (const auto& part : handle.parts) {
+        const auto& publication = part.publication;
+        parts[part.partId] = NativeJson{
+          {"producer", publication.producer.toUri(ndn::name::UriFormat::CANONICAL)},
+          {"repository", publication.repository.toUri(ndn::name::UriFormat::CANONICAL)},
+          {"root_name", publication.rootName.toUri(ndn::name::UriFormat::CANONICAL)},
+          {"root_wire_digest", publication.rootWireDigest},
+          {"capability_digest", nativePlanningDigest(part.masterKey.data(), part.masterKey.size())}};
+      }
+      identity["stored_binding"]["parts"] = std::move(parts);
+    }
   }
   return nativePlanningDigest(nativeCanonicalJson(identity));
 }
@@ -874,6 +887,15 @@ std::shared_ptr<const PreparedModelPackage> ModelPreparationCache::buildPackage(
     addSize(retained, binding->handle.rootName.wireEncode().size());
     addSize(retained, binding->handle.rootWireDigest.size());
     addSize(retained, binding->handle.masterKey.size());
+    for (const auto& part : binding->handle.parts) {
+      addSize(retained, sizeof(NativeStoredModelPartReference));
+      addSize(retained, part.partId.size());
+      addSize(retained, part.publication.producer.wireEncode().size());
+      addSize(retained, part.publication.repository.wireEncode().size());
+      addSize(retained, part.publication.rootName.wireEncode().size());
+      addSize(retained, part.publication.rootWireDigest.size());
+      addSize(retained, part.masterKey.size());
+    }
     addSize(retained, binding->objects.modelDigest().size());
     addSize(retained, binding->objects.catalogId().size());
     addSize(retained, binding->objects.manifestId().size());

@@ -1450,6 +1450,9 @@ std::shared_ptr<NativeInferenceClient> makeRuntimeClient(
       throw DiError("STORED_MODEL_PREPARATION_INVALID", "local", "request",
                     "stored model package has no prepared publication receipt");
     const auto storedModel = package->storedModel;
+    if (!storedModel->handle.parts.empty())
+      throw DiError("STORED_MODEL_PART_ASSIGNMENT_UNAVAILABLE", "local", "request",
+                    "multipart model requests require assignment-scoped object keys");
     modelObjectKeyIndex = nativeBuildStoredModelObjectKeyIndex(
       storedModel->objects.publication(), storedModel->objects, *package->preparedPublication);
     runtime.modelObjectKeyPublisher = [user = state->coreUser,

@@ -777,6 +777,18 @@ nativePublishStoredModelManifest(ndn::KeyChain& keyChain, const ndn::Name& produ
   return result;
 }
 
+bool
+nativeIsStoredPreparedModelMeta(const NativeStoredModelCatalog& catalog)
+{
+  const auto& objects = catalog.objects();
+  return catalog.manifestId() == STORED_MODEL_MANIFEST_OBJECT_ID &&
+         catalog.catalogId().size() == 72 && catalog.catalogId().compare(0, 8, "catalog-") == 0 &&
+         objects.size() == 6 && objects.count(catalog.catalogId()) == 1 &&
+         objects.count(STORED_MODEL_MANIFEST_OBJECT_ID) == 1 &&
+         objects.count("business-root") == 1 && objects.count("prepared-metadata") == 1 &&
+         objects.count("material-manifest") == 1 && objects.count("material-receipt") == 1;
+}
+
 namespace {
 
 NativeStoredModelManifest
@@ -788,11 +800,13 @@ decodeStoredModelManifest(const NativeStoredModelHandle& handle,
   const auto found = objects.find(STORED_MODEL_MANIFEST_OBJECT_ID);
   if (found == objects.end())
     fail("DI_STORED_MANIFEST_OBJECT_MISSING", "meta part has no manifest object");
-  if (objects.size() != 2 ||
-      objects.count(STORED_MODEL_MANIFEST_CATALOG_ID) != 1 ||
-      objects.count(STORED_MODEL_MANIFEST_OBJECT_ID) != 1)
+  const bool manifestOnly = objects.size() == 2 &&
+                            objects.count(STORED_MODEL_MANIFEST_CATALOG_ID) == 1 &&
+                            catalog.catalogId() == STORED_MODEL_MANIFEST_CATALOG_ID &&
+                            catalog.manifestId() == STORED_MODEL_MANIFEST_OBJECT_ID;
+  if (!manifestOnly && !nativeIsStoredPreparedModelMeta(catalog))
     fail("DI_STORED_MANIFEST_PART_SHAPE",
-         "meta part must carry exactly the catalog and manifest objects");
+         "meta part has an invalid metadata object inventory");
   if (found->second.object.plaintextBytes > MAX_MANIFEST_OBJECT_BYTES)
     fail("DI_STORED_MANIFEST_OVERSIZED", "manifest object exceeds the byte limit");
   const auto plaintext =
@@ -827,11 +841,17 @@ validateHandlePartsAgainstManifest(const NativeStoredModelHandle& handle,
   }
 }
 
+} // namespace
+
 NativeStoredModelManifest
-admitStoredModelManifest(const NativeStoredModelHandle& handle,
-                         const NativeStoredModelCatalog& catalog,
-                         const NativeStoredModelPacketIo& io)
+nativeLoadStoredModelManifest(const NativeStoredModelHandle& handle,
+                             const NativeStoredModelCatalog& catalog,
+                             const NativeStoredModelPacketIo& io)
 {
+  const auto& meta = catalog.publication();
+  if (meta.rootName != handle.rootName || meta.rootWireDigest != handle.rootWireDigest ||
+      meta.producer != handle.producer || meta.repository != handle.repository)
+    fail("DI_STORED_METADATA_ROOT_MISMATCH", "meta index differs from the private handle");
   auto manifest = decodeStoredModelManifest(handle, catalog, io);
   if (manifest.modelDigest != catalog.modelDigest())
     fail("DI_STORED_METADATA_MODEL_DIGEST_MISMATCH",
@@ -840,14 +860,12 @@ admitStoredModelManifest(const NativeStoredModelHandle& handle,
   return manifest;
 }
 
-} // namespace
-
 NativeStoredModelManifest
 nativeLoadStoredModelManifest(const NativeStoredModelHandle& handle,
                               const NativeStoredModelPacketIo& io)
 {
   const auto catalog = nativeLoadStoredModelCatalog(handle, io);
-  return admitStoredModelManifest(handle, catalog, io);
+  return nativeLoadStoredModelManifest(handle, catalog, io);
 }
 
 NativeStoredPreparedModelMetadata
@@ -875,7 +893,7 @@ nativeOpenStoredModelMetadata(const NativeStoredModelHandle& handle,
     return wires;
   };
   const auto catalog = nativeLoadStoredModelCatalog(handle, traced);
-  metadata.manifest = admitStoredModelManifest(handle, catalog, traced);
+  metadata.manifest = nativeLoadStoredModelManifest(handle, catalog, traced);
   metadata.manifestDigest = nativeStoredModelManifestDigest(metadata.manifest);
   metadata.modelDigest = catalog.modelDigest();
   metadata.rootName = catalog.publication().rootName;

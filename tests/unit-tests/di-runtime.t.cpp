@@ -9,6 +9,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeOfferAdmission.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/RuntimeTestAccess.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-capability.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-multi-publication.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-preparation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-repository.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxRecipeAssembler.hpp"
@@ -24,6 +25,7 @@
 #include <boost/asio/io_context.hpp>
 
 #include <ndn-cxx/security/key-chain.hpp>
+#include <ndn-cxx/security/verification-helpers.hpp>
 #include <ndn-cxx/util/io.hpp>
 
 #include <openssl/evp.h>
@@ -389,6 +391,111 @@ private:
   std::unique_ptr<ndn_service_framework::test::ScopedEnvironmentValue> m_controllerEnvironment;
 };
 
+ndnsf::di::NativeStoredModelHandle
+publishMultipartPreparedFixture(ndn::KeyChain& keys,
+                                 const ndnsf::di::NativeStoredModelHandle& single,
+                                 const ndnsf::di::NativeRequestCatalog& source,
+                                 const std::string& role,
+                                 const ndnsf::di::NativeStoredModelPacketIo& io)
+{
+  using namespace ndnsf::di;
+  const auto objects = nativeLoadStoredModelCatalog(single, io);
+  const auto read = [&](const std::string& id) {
+    return nativeReadStoredModelObject(single, objects, id, io);
+  };
+  auto receipt = nativeParseJson([&] {
+    const auto wire = read("material-receipt");
+    return std::string(wire.begin(), wire.end());
+  }());
+  const auto publish = [&](const ndn::Name& prefix, const std::string& catalogId,
+                           const std::string& manifestId,
+                           const std::vector<NativeStoredModelInput>& inputs) {
+    std::size_t position = 0;
+    return nativePublishStoredModel(keys, single.producer, single.repository, prefix,
+      source.model.descriptor.modelDigest(), catalogId, manifestId,
+      [&]() -> std::optional<NativeStoredModelInput> {
+        if (position == inputs.size()) return std::nullopt;
+        return inputs.at(position++);
+      }, io);
+  };
+  const auto partPrefix = ndn::Name(single.producer).append("models").append("weights");
+  std::vector<NativeStoredModelInput> weightInputs;
+  std::map<ndn::Name, std::vector<std::uint8_t>> oldBundles;
+  for (const auto& [id, object] : objects.objects()) {
+    if (id.compare(0, 16, "material-bundle-") == 0)
+      oldBundles.emplace(object.object.name, read(id));
+  }
+  for (auto& row : receipt.at("materialObjects")) {
+    const auto name = ndn::Name(row.at("dataName").get<std::string>());
+    const auto& original = oldBundles.at(name);
+    const auto offset = row.at("bundleOffset").get<std::size_t>();
+    const auto size = row.at("bytes").get<std::size_t>();
+    BOOST_REQUIRE(offset <= original.size() && size <= original.size() - offset);
+    const auto id = "material-bundle-" + std::to_string(weightInputs.size());
+    weightInputs.push_back({id, {original.begin() + offset, original.begin() + offset + size}});
+    row["dataName"] = nativeStoredModelObjectName(partPrefix, id)
+      .toUri(ndn::name::UriFormat::CANONICAL);
+    row["bundleOffset"] = 0U;
+    row["bundleBytes"] = size;
+    row["bundleDigest"] = row.at("digest");
+  }
+  BOOST_REQUIRE_GE(weightInputs.size(), 2U);
+  const auto weights = publish(partPrefix, weightInputs.front().id, weightInputs.back().id,
+                               weightInputs);
+
+  NativeStoredModelManifest manifest;
+  manifest.modelDigest = source.model.descriptor.modelDigest();
+  manifest.canonicalGraphDigest = source.model.canonicalGraphDigest;
+  manifest.initializerDigest = source.model.canonicalInitializerDigest;
+  manifest.sourceRevision = source.model.descriptor.sourceRevision;
+  manifest.producer = single.producer;
+  NativeStoredModelPart part;
+  part.partId = "1";
+  part.producer = weights.handle.producer;
+  part.root = weights.handle.rootName;
+  part.manifest = weights.handle.rootName;
+  part.rootWireDigest = weights.handle.rootWireDigest;
+  part.catalogDigest = nativePlanningDigest("fixture-weight-cover");
+  part.materialBytes = weights.sourceBytes;
+  part.objectCount = weights.objectCount;
+  part.bundleObjectMaxBytes = STORED_MODEL_PART_BUNDLE_LIMIT;
+  part.covers = {role};
+  manifest.parts.push_back(std::move(part));
+
+  const auto metaPrefix = ndn::Name(single.producer).append("models").append("meta");
+  const auto oldRoot = read("business-root");
+  auto root = nativeParseJson(std::string(oldRoot.begin(), oldRoot.end()));
+  const auto receiptText = nativeCanonicalJson(receipt);
+  std::vector<NativeStoredModelInput> metaInputs{
+    {"material-manifest", read("material-manifest")},
+    {"material-receipt", {receiptText.begin(), receiptText.end()}},
+    {"prepared-metadata", read("prepared-metadata")}};
+  const std::vector<std::string> fields{"materialManifest", "materialReceipt", "preparedMetadata"};
+  for (std::size_t i = 0; i < fields.size(); ++i) {
+    const auto& [id, material] = metaInputs.at(i);
+    auto& metadata = root.at("metadata");
+    metadata[fields.at(i) + "DataName"] = nativeStoredModelObjectName(metaPrefix, id)
+      .toUri(ndn::name::UriFormat::CANONICAL);
+    metadata[fields.at(i) + "Digest"] = nativePlanningDigest(material.data(), material.size());
+    metadata[fields.at(i) + "Bytes"] = material.size();
+  }
+  const auto rootText = nativeCanonicalJson(root);
+  const auto manifestText = nativeEncodeStoredModelManifest(manifest);
+  metaInputs.push_back({"business-root", {rootText.begin(), rootText.end()}});
+  metaInputs.push_back({objects.catalogId(), read(objects.catalogId())});
+  metaInputs.push_back({STORED_MODEL_MANIFEST_OBJECT_ID,
+                        {manifestText.begin(), manifestText.end()}});
+  auto handle = publish(metaPrefix, objects.catalogId(), STORED_MODEL_MANIFEST_OBJECT_ID,
+                        metaInputs).handle;
+  NativeStoredModelPartReference reference;
+  reference.partId = "1";
+  reference.publication = weights.handle;
+  reference.masterKey = weights.handle.masterKey;
+  handle.parts.push_back(std::move(reference));
+  handle.validate();
+  return handle;
+}
+
 } // namespace
 
 BOOST_AUTO_TEST_SUITE(DiRuntime)
@@ -644,8 +751,25 @@ BOOST_AUTO_TEST_CASE(StoredModelOpenKeepsCoreOwnerUntilQuietReadCallbacksDrain)
     catalogJson, canonicalSource, preparationControl);
   std::map<ndn::Name, std::vector<std::uint8_t>> originalPackets;
   ndn::KeyChain publisherKeys{"pib-memory:", "tpm-memory:"};
+  const auto publisherCert = ndn_service_framework::test::makeRsaIdentity(
+    publisherKeys, ndn::Name("/model-preparer"));
+  const auto publisherCertPath = files.root() / "model-parameter-producer.cert";
+  ndn::io::save(publisherCert, publisherCertPath.string());
+  {
+    std::ofstream trust(files.root() / "trust.conf", std::ios::app);
+    trust << "trust-anchor { type file file-name \"" << publisherCertPath.string() << "\" }\n";
+    BOOST_REQUIRE(trust.good());
+  }
   ndnsf::di::NativeStoredModelPacketIo publisherIo;
   publisherIo.requireCurrent = [] {};
+  publisherIo.signProducerProof = [&](const ndn::Name& name,
+                                     const std::vector<std::uint8_t>& content) {
+    ndn::Data proof(name);
+    proof.setContent(ndn::span<const std::uint8_t>(content));
+    publisherKeys.sign(proof, ndn::security::signingByCertificate(publisherCert));
+    const auto& wire = proof.wireEncode();
+    return std::vector<std::uint8_t>(wire.begin(), wire.end());
+  };
   publisherIo.commit = [&] (auto wires, const std::string&) {
     for (auto& wire : wires) {
       const ndn::Data packet{ndn::Block(ndn::span<const std::uint8_t>(wire))};
@@ -658,11 +782,20 @@ BOOST_AUTO_TEST_CASE(StoredModelOpenKeepsCoreOwnerUntilQuietReadCallbacksDrain)
       wires.push_back(originalPackets.at(name));
     return wires;
   };
+  publisherIo.fetchProducerProof = [&](const ndn::Name& name, const ndn::Name& producer) {
+    BOOST_REQUIRE_EQUAL(producer, publisherCert.getIdentity());
+    const auto& wire = originalPackets.at(name);
+    const ndn::Data proof{ndn::Block(ndn::span<const std::uint8_t>(wire))};
+    BOOST_REQUIRE(ndn::security::verifySignature(proof, publisherCert));
+    return wire;
+  };
   const auto publicationPrefix = ndn::Name("/model-preparer/models").appendVersion(1);
   const auto publication = ndnsf::di::nativePublishStoredPreparedModel(
     publisherKeys, ndn::Name("/model-preparer"), ndn::Name("/repo"), publicationPrefix,
     catalog, catalogJson, publisherIo, {});
   const auto handle = publication.handle;
+  const auto multipart = publishMultipartPreparedFixture(publisherKeys, handle, catalog,
+    storedCatalog.at("splitter").at("roles").at(0).get<std::string>(), publisherIo);
   const auto packetStore = std::make_shared<decltype(originalPackets)>(
     std::move(originalPackets));
   runtimeJson["catalog"] = std::move(storedCatalog);
@@ -774,7 +907,11 @@ BOOST_AUTO_TEST_CASE(StoredModelOpenKeepsCoreOwnerUntilQuietReadCallbacksDrain)
   auto interestGate = fixtureFace.onSendInterest.connect(
     [&fixtureFace, packetStore, observations, gate,
      rootName] (const ndn::Interest& interest) {
-    if (interest.getName() == rootName &&
+    const auto& name = interest.getName();
+    // LocalServiceUser starts NAC bootstrap, which is outside this read fixture.
+    if (name == ndn::Name("/aa/PUBPARAMS"))
+      return;
+    if (name == rootName &&
         observations->pauseRoot.load(std::memory_order_acquire)) {
       std::unique_lock<std::mutex> lock(gate->mutex);
       gate->entered = true;
@@ -785,16 +922,21 @@ BOOST_AUTO_TEST_CASE(StoredModelOpenKeepsCoreOwnerUntilQuietReadCallbacksDrain)
       gate->condition.notify_all();
       return;
     }
-    const auto found = packetStore->find(interest.getName());
+    const auto found = packetStore->find(!name.empty() && name[-1].isImplicitSha256Digest()
+      ? name.getPrefix(-1) : name);
     if (found == packetStore->end()) {
+      observations->unexpectedInterests.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    const ndn::Data packet{ndn::Block(ndn::span<const std::uint8_t>(found->second))};
+    if (!interest.matchesData(packet)) {
       observations->unexpectedInterests.fetch_add(1, std::memory_order_relaxed);
       return;
     }
     {
       std::lock_guard<std::mutex> lock(observations->mutex);
-      observations->fetchedNames.insert(interest.getName());
+      observations->fetchedNames.insert(name);
     }
-    const ndn::Data packet{ndn::Block(ndn::span<const std::uint8_t>(found->second))};
     fixtureFace.receive(packet);
   });
   BOOST_CHECK(interestGate.isConnected());
@@ -878,6 +1020,51 @@ BOOST_AUTO_TEST_CASE(StoredModelOpenKeepsCoreOwnerUntilQuietReadCallbacksDrain)
     const auto rebound = successfulRuntime->user().openStoredModel(
       "default", handlePath, alternateRepository, std::chrono::seconds(10));
     BOOST_CHECK_NE(rebound.receipt().preparationKeyDigest, originalKey);
+  }
+  {
+    const auto path = files.root() / "multipart-handle";
+    ndnsf::di::nativeExportSealedStoredModelHandle(multipart, path, *protection);
+    const auto takeReads = [&] {
+      std::lock_guard<std::mutex> lock(observations->mutex);
+      auto reads = std::move(observations->fetchedNames);
+      observations->fetchedNames.clear();
+      return reads;
+    };
+    (void)takeReads();
+    const auto reopen = [&](const std::filesystem::path& handleFile) {
+      return successfulRuntime->user().openStoredModel(
+        "default", handleFile, repositoryConfig, std::chrono::seconds(10));
+    };
+    const auto cold = reopen(path);
+    BOOST_CHECK_EQUAL(cold.manifest().modelName, "QwenFixture");
+    const auto metaPrefix = multipart.rootName.getPrefix(-1);
+    const auto coldReads = takeReads();
+    BOOST_CHECK(coldReads.count(multipart.rootName) == 1);
+    for (const auto& name : coldReads)
+      BOOST_CHECK(metaPrefix.isPrefixOf(name));
+    const auto warm = reopen(path);
+    BOOST_CHECK(warm.receipt().origin == ndnsf::di::PreparationReceipt::Origin::CacheHit);
+    BOOST_CHECK_EQUAL(warm.receipt().preparationKeyDigest, cold.receipt().preparationKeyDigest);
+    BOOST_CHECK(takeReads().empty());
+
+    auto changedKey = multipart;
+    changedKey.parts.front().masterKey.front() ^= 1;
+    const auto changedKeyPath = files.root() / "different-weight-key";
+    ndnsf::di::nativeExportSealedStoredModelHandle(changedKey, changedKeyPath, *protection);
+    const auto changed = reopen(changedKeyPath);
+    BOOST_CHECK_NE(changed.receipt().preparationKeyDigest, cold.receipt().preparationKeyDigest);
+    BOOST_CHECK(takeReads() == coldReads);
+
+    auto wrongRoot = multipart;
+    wrongRoot.parts.front().publication.rootWireDigest = ndnsf::di::nativePlanningDigest("wrong");
+    const auto wrongRootPath = files.root() / "wrong-weight-root";
+    ndnsf::di::nativeExportSealedStoredModelHandle(wrongRoot, wrongRootPath, *protection);
+    BOOST_CHECK_EXCEPTION(reopen(wrongRootPath), DiError, [] (const auto& error) {
+      return std::string_view(error.what()).find("DI_STORED_MANIFEST_HANDLE_PARTS") !=
+             std::string_view::npos;
+    });
+    for (const auto& name : takeReads())
+      BOOST_CHECK(metaPrefix.isPrefixOf(name));
   }
   successfulRuntime->close();
   BOOST_CHECK(successfulRuntime->drain(std::chrono::seconds(2)));

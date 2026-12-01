@@ -3,6 +3,7 @@
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/material-receipt.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-multi-publication.hpp"
 
 #include <algorithm>
 #include <set>
@@ -400,11 +401,19 @@ nativeOpenStoredPreparedModel(const NativeStoredModelHandle& handle,
   require(maxCatalogBytes > 0 && maxCatalogBytes <= NATIVE_REQUEST_CATALOG_MAX_BYTES);
   auto objects = nativeLoadStoredModelCatalog(handle, io);
   const auto& catalogId = objects.catalogId();
-  require(catalogId.size() == 72 && catalogId.compare(0, 8, "catalog-") == 0 &&
-          objects.manifestId() == "business-root");
-  require(objects.objects().size() > METADATA_OBJECTS);
+  std::optional<NativeStoredModelManifest> manifest;
+  if (!handle.parts.empty()) {
+    require(nativeIsStoredPreparedModelMeta(objects));
+    manifest = nativeLoadStoredModelManifest(handle, objects, io);
+  }
+  else {
+    require(catalogId.size() == 72 && catalogId.compare(0, 8, "catalog-") == 0 &&
+            objects.manifestId() == "business-root" && objects.objects().size() > METADATA_OBJECTS);
+  }
   for (const auto& item : objects.objects()) {
     const auto& id = item.first;
+    if (manifest && id == STORED_MODEL_MANIFEST_OBJECT_ID)
+      continue; // The manifest opener owns its size, schema and identity checks.
     const auto limit = id == catalogId ? maxCatalogBytes :
       (id == "business-root" ? 4096 : (id == "prepared-metadata" ?
         NATIVE_PREPARED_METADATA_MAX_BYTES : NativeCanonicalMaterialPublicationMaxBytes));
@@ -469,43 +478,108 @@ nativeOpenStoredPreparedModel(const NativeStoredModelHandle& handle,
   require(requiredIds.size() == rows.size());
   publication.materialManifest = source.materialManifest;
   auto catalog = NativeRequestCatalog::load(configuration, std::move(source), control);
+  if (manifest) {
+    require(manifest->canonicalGraphDigest == catalog.model.canonicalGraphDigest &&
+            manifest->initializerDigest == catalog.model.canonicalInitializerDigest &&
+            manifest->sourceRevision == catalog.model.descriptor.sourceRevision);
+  }
   const auto audiences = payloadAudiences(*publication.materialManifest, config, catalog,
     [&] { control.requireActive(); });
   require(audiences.size() == rows.size());
-  std::map<ndn::Name, std::vector<std::pair<std::uint64_t, std::uint64_t>>> ranges;
-  std::map<ndn::Name, Audience> bundleAudiences;
+  struct BundleReceipt
+  {
+    std::uint64_t size;
+    std::string digest;
+    const Audience* audience;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+  };
+  std::map<ndn::Name, BundleReceipt> bundles;
   for (const auto& item : rows) {
+    control.requireActive();
     const auto& row = *item.second;
-    const auto dataName = ndn::Name(row.at("dataName").get<std::string>());
-    const auto found = std::find_if(objects.objects().begin(), objects.objects().end(),
-      [&](const auto& value) { return value.second.object.name == dataName; });
-    require(found != objects.objects().end() &&
-            found->first.compare(0, 16, "material-bundle-") == 0);
-    const auto& object = found->second.object;
+    const auto& name = row.at("dataName").get_ref<const std::string&>();
+    const ndn::Name dataName(name);
+    if (manifest)
+      require(name == dataName.toUri(ndn::name::UriFormat::CANONICAL));
+    const auto bundleBytes = row.at("bundleBytes").get<std::uint64_t>();
+    const auto& bundleDigest = row.at("bundleDigest").get_ref<const std::string&>();
     const auto offset = row.at("bundleOffset").get<std::uint64_t>();
     const auto size = row.at("bytes").get<std::uint64_t>();
     require(size && size <= NativeCanonicalMaterialBundleMaxBytes &&
-            offset <= object.plaintextBytes && size <= object.plaintextBytes - offset &&
-            row.at("bundleBytes") == object.plaintextBytes &&
-            row.at("bundleDigest") == object.plaintextDigest);
-    require(audiences.count(item.first));
-    const auto inserted = bundleAudiences.emplace(dataName, audiences.at(item.first));
-    require(inserted.second || inserted.first->second == audiences.at(item.first));
-    ranges[dataName].emplace_back(offset, size);
+            offset <= bundleBytes && size <= bundleBytes - offset);
+    const auto& audience = audiences.at(item.first);
+    auto [bundle, inserted] = bundles.try_emplace(dataName,
+      BundleReceipt{bundleBytes, bundleDigest, &audience, {}});
+    require(inserted || (bundle->second.size == bundleBytes &&
+                         bundle->second.digest == bundleDigest &&
+                         *bundle->second.audience == audience));
+    bundle->second.ranges.emplace_back(offset, size);
     publication.materialPayloadIds.push_back(item.first);
     publication.materialDataNames.push_back(dataName.toUri(ndn::name::UriFormat::CANONICAL));
     publication.materialDigests.push_back(row.at("digest").get<std::string>());
   }
-  for (auto& item : ranges) {
-    std::sort(item.second.begin(), item.second.end());
+  struct PartInventory
+  {
+    const NativeStoredModelPart* reference;
+    std::uint64_t count = 0;
+    std::uint64_t bytes = 0;
+  };
+  std::map<ndn::Name, PartInventory> parts;
+  if (manifest) {
+    const auto metaPrefix = objects.publication().rootName.getPrefix(-1);
+    for (const auto& part : manifest->parts) {
+      const auto prefix = part.root.getPrefix(-1);
+      require(part.producer == handle.producer && part.root[-1] == ndn::name::Component("root") &&
+              !metaPrefix.isPrefixOf(prefix) && !prefix.isPrefixOf(metaPrefix) &&
+              parts.emplace(prefix, PartInventory{&part}).second);
+    }
+    for (const auto& item : parts) {
+      for (auto parent = item.first.getPrefix(-1); parent.size() >= handle.producer.size();
+           parent = parent.getPrefix(-1))
+        require(parts.count(parent) == 0);
+    }
+  }
+  for (auto& [name, bundle] : bundles) {
+    control.requireActive();
+    std::sort(bundle.ranges.begin(), bundle.ranges.end());
     std::uint64_t next = 0;
-    for (const auto& range : item.second) {
+    for (const auto& range : bundle.ranges) {
       require(range.first == next);
       next += range.second;
     }
-    const auto found = std::find_if(objects.objects().begin(), objects.objects().end(),
-      [&](const auto& value) { return value.second.object.name == item.first; });
-    require(found != objects.objects().end() && next == found->second.object.plaintextBytes);
+    require(next == bundle.size);
+    if (!manifest) {
+      const auto found = std::find_if(objects.objects().begin(), objects.objects().end(),
+        [&](const auto& value) { return value.second.object.name == name; });
+      require(found != objects.objects().end() &&
+              found->first.compare(0, 16, "material-bundle-") == 0 &&
+              found->second.object.plaintextBytes == bundle.size &&
+              found->second.object.plaintextDigest == bundle.digest);
+      continue;
+    }
+    // The meta receipt admits the plaintext identity and part namespace only.
+    // Exact ciphertext index membership is established for the assigned parts at Selection.
+    auto owner = parts.end();
+    for (auto prefix = name.getPrefix(-1); prefix.size() >= handle.producer.size();
+         prefix = prefix.getPrefix(-1)) {
+      owner = parts.find(prefix);
+      if (owner != parts.end())
+        break;
+    }
+    require(owner != parts.end());
+    auto& [reference, count, bytes] = owner->second;
+    require(bundle.size <= reference->bundleObjectMaxBytes &&
+            bundle.digest.size() == 71 && bundle.digest.compare(0, 7, "sha256:") == 0 &&
+            std::all_of(bundle.digest.begin() + 7, bundle.digest.end(), [](char c) {
+              return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            }));
+    require(count < reference->objectCount && bundle.size <= reference->materialBytes - bytes);
+    ++count;
+    bytes += bundle.size;
+  }
+  for (const auto& item : parts) {
+    const auto& [reference, count, bytes] = item.second;
+    require(count == reference->objectCount && bytes == reference->materialBytes);
   }
   const auto setReference = [&](const std::string& id, std::string& name, std::string& digest,
                                 std::uint64_t& size) {

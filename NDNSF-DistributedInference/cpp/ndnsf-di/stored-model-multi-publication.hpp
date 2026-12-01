@@ -40,12 +40,21 @@ nativePublishStoredModelManifest(ndn::KeyChain& keyChain, const ndn::Name& produ
                                  const std::filesystem::path* preparationState = nullptr);
 
 /** Read the meta part back through its private handle and decode the manifest.
- *  The meta publication must carry exactly the catalog and manifest objects;
- *  anything else is rejected rather than partially interpreted.
+ * The index must match either the manifest-only or canonical prepared meta inventory.
  */
 NativeStoredModelManifest
 nativeLoadStoredModelManifest(const NativeStoredModelHandle& handle,
                               const NativeStoredModelPacketIo& io);
+
+/** Validate the manifest using an already authenticated index of this meta root. */
+NativeStoredModelManifest
+nativeLoadStoredModelManifest(const NativeStoredModelHandle& handle,
+                             const NativeStoredModelCatalog& catalog,
+                             const NativeStoredModelPacketIo& io);
+
+/** Check the exact canonical preparation object inventory of a prepared meta part. */
+bool
+nativeIsStoredPreparedModelMeta(const NativeStoredModelCatalog& catalog);
 
 /** Object-name index over every weight part of a v2 model handle (C11 Requester side).
  *
