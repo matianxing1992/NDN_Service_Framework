@@ -2313,7 +2313,8 @@ nativeCompileDeepSeekV41RankPlan(
           edge.objectNameTemplate = "{producerProvider}/NDNSF/DI/DeepSeekV41/Rank/"
                                     "{sessionId}/{producerRole}/{keyScope}/{sequence}";
           edge.tensors = {port.name};
-          edge.operationKind = step.operation == "SUM" ? "TENSOR_PARTIAL" : "ACTIVATION";
+          edge.operationKind = step.operation == "SUM" ? "TENSOR_PARTIAL" :
+            groups.at(owner).stage != group.stage ? "ACTIVATION" : "PIPELINE_TRANSFER";
           edge.useNdnsfDataV1 = true;
           edge.producerStepId = upstream.stepId;
           edge.producerSlotId = port.name;
@@ -2350,6 +2351,32 @@ nativeCompileDeepSeekV41RankPlan(
         require(firstNodeByStep.at(input.producerStepId) < firstNodeByStep.at(step.stepId),
                 "rank step needs a future source group");
     }
+  }
+  // A rank without token input needs one initial lineage carrier. The
+  // remaining same-stage values are fetched by the worker at their CALL.
+  std::set<std::string> epochIngress;
+  for (const auto& step : plan.steps) {
+    if (std::any_of(step.inputSlots.begin(), step.inputSlots.end(),
+                    [](const auto& input) { return input.source == "EPOCH_INPUT"; }))
+      epochIngress.insert(step.unitId);
+  }
+  std::map<std::string, NativeDependencySpec*> firstTransfer;
+  for (auto& edge : plan.dependencies) {
+    const auto& consumer = edge.consumers.front();
+    if (edge.operationKind == "ACTIVATION") {
+      epochIngress.insert(consumer);
+    }
+    else if (edge.operationKind == "PIPELINE_TRANSFER") {
+      auto [it, inserted] = firstTransfer.emplace(consumer, &edge);
+      if (!inserted && firstNodeByStep.at(edge.consumerStepId) <
+                       firstNodeByStep.at(it->second->consumerStepId))
+        it->second = &edge;
+    }
+  }
+  for (const auto& role : plan.roles) {
+    if (epochIngress.count(role) != 0) continue;
+    require(firstTransfer.count(role) != 0, "rank role has no epoch lineage input");
+    firstTransfer.at(role)->operationKind = "ACTIVATION";
   }
   plan.validateSteps();
   control.requireActive();

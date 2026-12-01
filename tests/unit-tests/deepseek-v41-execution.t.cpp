@@ -3904,6 +3904,29 @@ BOOST_AUTO_TEST_CASE(CompilesThePhysicalToyIntoTypedRankCallsAndReductions)
            e.consumers.front() == plan.stageLayout.at(1).unitRoleIds.front() &&
            e.producerSlotId == "role1.epoch_input.h" && e.useNdnsfDataV1;
   }));
+  for (const auto& stage : plan.stageLayout) {
+    const auto& main = stage.unitRoleIds.front();
+    const auto& peer = stage.unitRoleIds.back();
+    std::size_t earlyInputs = 0;
+    std::size_t stepInputs = 0;
+    const auto firstPeerCall = std::find_if(plan.steps.begin(), plan.steps.end(),
+      [&](const auto& step) { return step.unitId == peer; });
+    BOOST_REQUIRE(firstPeerCall != plan.steps.end());
+    for (const auto& dependency : plan.dependencies) {
+      if (dependency.producers.front() == peer && dependency.consumers.front() == main)
+        BOOST_CHECK_NE(dependency.operationKind, "ACTIVATION");
+      if (dependency.producers.front() != main || dependency.consumers.front() != peer) continue;
+      if (dependency.operationKind == "ACTIVATION") {
+        ++earlyInputs;
+        BOOST_CHECK_EQUAL(dependency.consumerStepId, firstPeerCall->stepId);
+      }
+      else if (dependency.operationKind == "PIPELINE_TRANSFER") {
+        ++stepInputs;
+      }
+    }
+    BOOST_CHECK_EQUAL(earlyInputs, 1U);
+    BOOST_CHECK_GT(stepInputs, 1U);
+  }
   const auto oneStage = compile(rankSource, {{FULL_ROLE, 8}}, successorMap);
   BOOST_CHECK_EQUAL(oneStage.roles.size(), 2);
   BOOST_CHECK_EQUAL(oneStage.steps.size(), plan.steps.size() - 1);
