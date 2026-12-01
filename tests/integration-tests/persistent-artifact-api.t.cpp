@@ -4081,8 +4081,8 @@ BOOST_AUTO_TEST_CASE(MultiPartPublicationSurvivesARealRepoRestart)
   lease.bindAssignment(keyIndex, manifest, {"/deepseek/spec273/pipeline/stage/0"});
   std::vector<ndn::Name> stage0Objects;
   for (const auto& entry : objectIndex.entries())
-    if (entry.partId == "1")
-      stage0Objects.push_back(entry.catalog.objects().at(entry.objectId).object.name);
+    if (entry.part->partId == "1")
+      stage0Objects.push_back(entry.part->catalog.objects().at(entry.objectId).object.name);
   BOOST_REQUIRE(!stage0Objects.empty());
   const auto selection = di::nativeResolveModelIndexSelectionForRoles(
     objectIndex, stage0Objects, manifest, {"/deepseek/spec273/pipeline/stage/0"});
@@ -4093,7 +4093,7 @@ BOOST_AUTO_TEST_CASE(MultiPartPublicationSurvivesARealRepoRestart)
     const auto& entry = objectIndex.lookup(name);
     const auto plaintext = objectIndex.read(name, io);
     const auto expectedPlaintext = multi.plaintextByObject.at(
-      entry.handle.rootName.toUri() + ":" + entry.objectId);
+      entry.part->handle.rootName.toUri() + ":" + entry.objectId);
     BOOST_REQUIRE_EQUAL(plaintext.size(), expectedPlaintext.size());
     BOOST_CHECK(std::equal(plaintext.begin(), plaintext.end(), expectedPlaintext.begin()));
   }
@@ -4167,7 +4167,7 @@ BOOST_AUTO_TEST_CASE(MissingPartPacketFailsWithoutWriting)
     const auto index = di::NativeStoredModelMultiObjectIndex::build(
       expected.multiPart->metaHandle, io);
     const auto& entry = index.entries().front();
-    const auto& object = entry.catalog.objects().at(entry.objectId);
+    const auto& object = entry.part->catalog.objects().at(entry.objectId);
     const auto count = (object.object.ciphertextBytes + object.segmentBytes - 1) /
                        object.segmentBytes;
     const auto segmentName = [&] {
@@ -4205,7 +4205,7 @@ BOOST_AUTO_TEST_CASE(MissingPartPacketFailsWithoutWriting)
     expected.multiPart->metaHandle, io);
   std::size_t matching = 0;
   for (const auto& entry : index.entries())
-    if (entry.catalog.objects().at(entry.objectId).object.name == removedObjectName)
+    if (entry.part->catalog.objects().at(entry.objectId).object.name == removedObjectName)
       ++matching;
   BOOST_REQUIRE_EQUAL(matching, 1u);
   BOOST_CHECK_THROW(index.read(removedObjectName, io), std::exception);
