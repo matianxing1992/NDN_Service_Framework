@@ -12,8 +12,9 @@ resolve a model's metadata still contributes the model with provider-default eff
 instead of dropping out of the selector. DSV4.1F appears first in the DSH group when
 a provider advertises it. If the
 provider exposes no reasoning choices, the panel hides the effort control and
-the request leaves that setting to the provider. A DSH audit can list and read
-bounded pages of the frozen snapshot. Its model request neither uses the main
+the request leaves that setting to the provider. A DSH audit can list, grep and read
+bounded pages of the frozen snapshot; its prompt requires reading the listed
+source changes and citing `path:line` before reporting a defect. Its model request neither uses the main
 session's tools nor starts a turn in that session. Reports use the existing
 delivery path.
 

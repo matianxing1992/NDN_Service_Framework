@@ -44,7 +44,7 @@ test('DSH audit routes through the host with read-only tools and produces a repo
     assert.deepEqual(config, { provider: 'signed-in', model: flash });
     return { config, async *stream(request) {
       assert.equal(request.signal, signal);
-      assert.deepEqual(request.tools.map(tool => tool.name), ['list_snapshot', 'read_snapshot']);
+      assert.deepEqual(request.tools.map(tool => tool.name), ['list_snapshot', 'read_snapshot', 'grep_snapshot']);
       if (++rounds === 1) {
         for (const [id, path] of [['one', '__audit_input__/focus.txt'], ['two', '../outside'],
           ['three', 'alias.js'], ['four', 'unlisted.js']]) {
@@ -107,4 +107,34 @@ test('DSH catalog tolerates an adapter without metadata helpers', async () => {
   assert.equal(models.length, 1);
   assert.equal(models[0].id, 'dsh/late-provider/other');
   assert.deepEqual(models[0].efforts, [DSH_DEFAULT_EFFORT]);
+});
+
+test('DSH audit can grep source and must read code before reporting', async t => {
+  const path = await mkdtemp(join(tmpdir(), 'dsh-audit-grep-'));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  await mkdir(join(path, '__audit_input__'));
+  await writeFile(join(path, 'source.cpp'), 'int main() { return targetBug; }\n');
+  const snapshot = { path, hashes: { 'source.cpp': 'fixture' }, prompt: 'audit code' };
+  const report = { report: 'Evidence reviewed', documentChanges: [],
+    blockedRecovery: { decision: 'not-applicable', summary: '', steps: [] } };
+  let round = 0;
+  const llm = { async prepareCall(config, signal) {
+    return { config, async *stream(request) {
+      assert.deepEqual(request.tools.map(tool => tool.name),
+        ['list_snapshot', 'read_snapshot', 'grep_snapshot']);
+      if (++round === 1) {
+        yield block({ type: 'tool-call', name: 'grep_snapshot', id: 'g', arguments: JSON.stringify({ pattern: 'targetBug' }) });
+        yield finish('tool-calls');
+      } else {
+        const result = request.messages.find(message => message.role === 'tool');
+        assert.match(result.content[0].text, /source\.cpp:1:.*targetBug/);
+        yield block({ type: 'text', text: JSON.stringify(report) });
+        yield finish('stop');
+      }
+    } };
+  } };
+  const result = await runDshAudit(llm, { engine: 'dsh', provider: 'p', modelId: flash }, {
+    record: { sessionId: 's' }, snapshot, settings: { effort: DSH_DEFAULT_EFFORT },
+  });
+  assert.equal(result.report, report.report);
 });
