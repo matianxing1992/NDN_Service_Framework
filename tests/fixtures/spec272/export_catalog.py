@@ -729,7 +729,8 @@ def recorded_role_owners(generated: Path, reference: dict) -> dict[str, dict[str
         if role == "full":
             continue
         starts = []
-        model, _ = build_artifact(artifact, store, layer_starts=starts)
+        model, _ = build_artifact(artifact, store, layer_starts=starts,
+                                  parallel=reference.get("parallel_layout", "none"))
         path = generated / reference["artifacts"][role]["file"]
         if file_sha256(path) != sha256_hex(model.SerializeToString()):
             raise ValueError(f"{role} layer ownership does not match the frozen ONNX bytes")
@@ -855,6 +856,52 @@ def declare_cross_group_handoffs(model, owners: dict[int, int]) -> None:
     graph.value_info[-1].name = cursor_handoff
 
 
+def bind_parallel_phases(graph, stages: dict, reference: dict) -> list[dict]:
+    """Bind build-time branch labels to the merged source's actual SSA frontier."""
+    producers = {name: ordinal for ordinal, node in enumerate(graph.node)
+                 for name in node.output if name}
+    consumers: dict[str, set] = {}
+    for ordinal, node in enumerate(graph.node):
+        for name in node.input:
+            consumers.setdefault(name, set()).add(ordinal)
+    terminals = {value.name for value in graph.output}
+    typed = {value.name for value in (*graph.input, *graph.output, *graph.value_info)}
+    initializers = {value.name for value in graph.initializer}
+    phases = []
+    assigned = set()
+    for role, ordinals in stages.items():
+        for phase in reference["artifacts"][role]["parallel_phases"]:
+            join = ordinals[phase["sum_node"]]
+            add = graph.node[join]
+            if join in assigned or add.op_type != "Add" or len(add.input) != 2:
+                raise ValueError("parallel phase has an invalid Add")
+            assigned.add(join)
+            branches = []
+            for rank, branch in enumerate(phase["ranks"]):
+                nodes = [ordinals[name] for name in branch["nodes"]]
+                owned = set(nodes)
+                partial = add.input[rank]
+                if (branch["rank"] != rank or not owned or assigned & owned
+                        or producers[partial] not in owned or max(nodes) >= join):
+                    raise ValueError("parallel phase has invalid rank ownership")
+                assigned.update(owned)
+                inputs = {name for ordinal in owned for name in graph.node[ordinal].input
+                          if name and name not in initializers
+                          and producers.get(name) not in owned}
+                outputs = {name for ordinal in owned for name in graph.node[ordinal].output
+                           if name and (name in terminals or consumers.get(name, set()) - owned)}
+                if (inputs | outputs) - typed:
+                    raise ValueError(f"untyped {phase['phase']} rank frontier: "
+                                     f"{(inputs | outputs) - typed}")
+                branches.append({"rank": rank, "node_indices": nodes, "partial": partial,
+                                 "inputs": sorted(inputs), "outputs": sorted(outputs)})
+            if len(branches) != 2 or len(add.output) != 1 or add.output[0] not in typed:
+                raise ValueError("parallel phase has an invalid reduction boundary")
+            phases.append({"layer": phase["layer"], "phase": phase["phase"], "ranks": branches,
+                           "sum_node_index": join, "output": add.output[0]})
+    return phases
+
+
 def build_canonical_source(generated: Path, reference: dict, *, cut: int = PIPELINE_CUT) -> dict:
     """One original graph shared by the FULL and pipeline layouts.
 
@@ -881,7 +928,9 @@ def build_canonical_source(generated: Path, reference: dict, *, cut: int = PIPEL
         raise ValueError(f"no toy fixture for cut {cut}")
     role0 = onnx.load(str(generated / reference["artifacts"]["role0"]["file"]))
     role1 = onnx.load(str(generated / reference["artifacts"]["role1"]["file"]))
-    recorded = recorded_role_owners(generated, reference) if cut != PIPELINE_CUT else None
+    parallel = reference.get("parallel_layout")
+    recorded = (recorded_role_owners(generated, reference)
+                if cut != PIPELINE_CUT or parallel else None)
     rename_tensor(role0, "role0.input_ids", TOKEN_INPUT)
     rename_tensor(role1, "role1.input_ids", TOKEN_INPUT)
     # The stage handoff is one tensor: role0's epoch outputs are role1's inputs.
@@ -906,7 +955,7 @@ def build_canonical_source(generated: Path, reference: dict, *, cut: int = PIPEL
             node.input[index] = private_renames.get(name, name)
         for index, name in enumerate(node.output):
             node.output[index] = private_renames.get(name, name)
-    for value in role1.graph.output:
+    for value in (*role1.graph.output, *role1.graph.value_info):
         value.name = private_renames.get(value.name, value.name)
 
     role1_initializer_renames = _shared_initializer_renames(role0, role1)
@@ -954,10 +1003,15 @@ def build_canonical_source(generated: Path, reference: dict, *, cut: int = PIPEL
     epoch.input.append(SHARED_ENGRAM_TAIL)
     epoch.output.append(ENGRAM_EPOCH)
     layer_by_ordinal = {0: 0}
+    stage_ordinals: dict[str, dict] = {}
     for role, source in (("role0", role0), ("role1", role1)):
+        stage_ordinals[role] = {}
         for node in source.graph.node:
             layer_by_ordinal[len(graph.node)] = recorded[role][node.name]
+            if parallel:
+                stage_ordinals[role][node.name] = len(graph.node)
             graph.node.add().CopyFrom(node)
+        graph.value_info.extend(source.graph.value_info)
 
     produced = set()
     for node in graph.node:
@@ -1032,7 +1086,7 @@ def build_canonical_source(generated: Path, reference: dict, *, cut: int = PIPEL
     for ordinal in sorted(layer_by_ordinal):
         ordinals_by_layer[layer_by_ordinal[ordinal]].append(ordinal)
     node_ids = node_ids_by_layer(ordinals_by_layer)
-    return {
+    result = {
         "model": model,
         "layer_by_ordinal": layer_by_ordinal,
         "ordinals_by_layer": ordinals_by_layer,
@@ -1046,6 +1100,10 @@ def build_canonical_source(generated: Path, reference: dict, *, cut: int = PIPEL
         "node_count": len(graph.node),
         "node_count_per_layer": [len(values) for values in ordinals_by_layer],
     }
+    if parallel:
+        result["parallel_phases"] = bind_parallel_phases(graph, stage_ordinals, reference)
+        onnx.checker.check_model(model)
+    return result
 
 
 def save_external(model, path: Path, data_name: str) -> None:
@@ -1915,6 +1973,9 @@ def export(fixture_root: Path, reference: dict, topology: Path | None = None,
         },
         "layouts": exports,
     }
+    if "parallel_phases" in canonical:
+        index["source"]["parallel_layout"] = reference["parallel_layout"]
+        index["source"]["parallel_phases"] = canonical["parallel_phases"]
     if topology is not None:
         source = Path(topology).absolute()
         if source.is_symlink() or not source.is_file():
@@ -1958,7 +2019,8 @@ def main(argv=None) -> int:
         return 2
     try:
         index = export(generated, reference, args.minindn_topology)
-        export(generated, reference, args.minindn_topology, cut=CROSS_GROUP_CUT)
+        if "parallel_layout" not in reference:
+            export(generated, reference, args.minindn_topology, cut=CROSS_GROUP_CUT)
     except ValueError as error:
         print("EXPORT_FAILED: " + str(error), file=sys.stderr)
         return 2

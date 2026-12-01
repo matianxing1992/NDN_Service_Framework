@@ -1273,6 +1273,14 @@ class Checker:
         facts = json.loads((self.generated / "facts.json").read_text())
         source = self.index["source"]
         model = onnx.load(str(self.generated / source["file"]))
+        phases = source.get("parallel_phases", [])
+        if phases:
+            rank_ports = {name for phase in phases for name in
+                          [phase["output"], *(branch["partial"] for branch in phase["ranks"])]}
+            typed = {value.name: value for value in model.graph.value_info}
+            self.require(rank_ports <= typed.keys(), "equivalence: missing typed rank ports")
+            for name in sorted(rank_ports):
+                model.graph.output.add().CopyFrom(typed[name])
         # ONNX Runtime rejects duplicate node names; node names are not part of
         # the canonical identity, so the measurement copy names every node.
         for index, node in enumerate(model.graph.node):
@@ -1329,12 +1337,19 @@ class Checker:
             return states
 
         stats = {"float_elements": 0, "float_failures": 0, "discrete": 0,
-                 "discrete_failures": 0, "max_abs": 0.0, "tokens": 0}
+                 "discrete_failures": 0, "max_abs": 0.0, "tokens": 0,
+                 "rank_elements": 0, "no_hit_rows": 0}
         failures_before = len(self.failures)
 
         def fail(message):
             self.failures.append(message)
 
+        rank_reference = {}
+        routing_kinds = ("moe_experts", "moe_weights", "compress_idx", "candidates")
+        if phases:
+            with np.load(self.generated / "reference.npz") as arrays:
+                rank_reference = {key: arrays[key] for key in arrays
+                                  if ".rank." in key or key.rsplit(".", 1)[-1] in routing_kinds}
         with tempfile.TemporaryDirectory(prefix="spec272-equivalence-") as directory:
             probe_path = Path(directory) / "canonical-source.onnx"
             probe_path.write_bytes(model.SerializeToString())
@@ -1411,6 +1426,40 @@ class Checker:
                                for output, value in zip(session.get_outputs(),
                                                         values)}
                     label = case + "/step" + str(step)
+                    if phases:
+                        for row in facts["layer_schedule"]:
+                            layer = row["layer"]
+                            role = "role0" if layer < CANONICAL_CUT else "role1"
+                            kinds = list(routing_kinds[:2])
+                            if row["compress_ratio"]:
+                                kinds.append("compress_idx")
+                            if row["candidate_source"]:
+                                kinds.append("candidates")
+                            for kind in kinds:
+                                expected = rank_reference[f"{case}.step{step}.layer{layer}.{kind}"]
+                                compare(outputs, f"{role}.diag.L{layer}.{kind}", expected,
+                                        label + ":routing")
+                    for phase in phases:
+                        layer, name = phase["layer"], phase["phase"]
+                        key = f"{case}.step{step}.layer{layer}"
+                        wanted = f"{key}.rank.{name}"
+                        ports = [(str(rank["rank"]), rank["partial"]) for rank in phase["ranks"]]
+                        ports.append(("sum", phase["output"]))
+                        for rank, port in ports:
+                            expected = rank_reference.get(f"{wanted}.{rank}")
+                            self.require(expected is not None,
+                                         f"equivalence: missing partial reference {wanted}.{rank}")
+                            actual = outputs[port]
+                            self.check(np.isfinite(actual).all(), f"equivalence: nonfinite {port}")
+                            compare(outputs, port, expected, f"{label}:rank-{name}-{rank}")
+                            stats["rank_elements"] += expected.size
+                            if name == "routed-experts" and rank != "sum":
+                                experts = rank_reference[f"{key}.moe_experts"][0]
+                                half = facts["config"]["n_routed_experts"] // 2
+                                no_hit = ~np.any(experts // half == int(rank), axis=1)
+                                self.check((actual[no_hit] == 0).all(),
+                                           f"equivalence: nonzero unselected rank {port}")
+                                stats["no_hit_rows"] += int(no_hit.sum())
                     compare(outputs, "logits", full_reference["full.logits"],
                             label + ":FULL")
                     compare(outputs, "role1.epoch_input.h",
@@ -1464,12 +1513,113 @@ class Checker:
                    (stats["float_elements"], stats["float_failures"],
                     stats["discrete"], stats["discrete_failures"],
                     stats["tokens"], stats["max_abs"]))
+        if phases:
+            self.check(stats["rank_elements"] > 0, "equivalence: empty rank comparison")
+            if source["parallel_layout"] in ("ep", "tp-ep"):
+                self.check(stats["no_hit_rows"] > 0, "equivalence: no unselected expert rank cases")
+            self.notes.append("rank equivalence: elements=%d unselectedExpertRows=%d" %
+                              (stats["rank_elements"], stats["no_hit_rows"]))
         self.notes.append(
             "equivalence: floats=%d failures=%d discrete=%d failures=%d "
             "tokens=%d maxAbs=%.9g" %
             (stats["float_elements"], stats["float_failures"],
              stats["discrete"], stats["discrete_failures"], stats["tokens"],
              stats["max_abs"]))
+
+    def check_parallel_source(self, source: dict) -> None:
+        import numpy as np
+        from onnx import numpy_helper
+
+        mode = source["parallel_layout"]
+        self.require(mode in ("tp", "ep", "tp-ep"), "rank source: unknown layout")
+        self.require(isinstance(source["parallel_phases"], list), "rank source: missing phases")
+        facts = json.loads((self.generated / "facts.json").read_text())
+        self.check(mode == facts.get("parallel_layout"), "rank source: fixture layout binding")
+        model = onnx.load(str(self.generated / source["file"]))
+        graph = model.graph
+        weights = {tensor.name: numpy_helper.to_array(tensor) for tensor in graph.initializer}
+        nodes = list(graph.node)
+        consumers = {}
+        producers = {}
+        for index, node in enumerate(nodes):
+            for name in node.input:
+                consumers.setdefault(name, set()).add(index)
+            for name in node.output:
+                producers[name] = index
+        external = {value.name for value in graph.output}
+        typed = {value.name for value in (*graph.input, *graph.output, *graph.value_info)}
+        expected = set()
+        for row in facts["layer_schedule"]:
+            layer = row["layer"]
+            if mode in ("tp", "tp-ep"):
+                expected.update({(layer, "attention"), (layer, "shared-expert")})
+                if row["index_source"]:
+                    expected.add((layer, "index-score"))
+            if mode in ("ep", "tp-ep"):
+                expected.add((layer, "routed-experts"))
+        active_phases = set()
+        assigned = set()
+        slices_by_phase = {
+            "attention": {"wq_b": 1, "attn_sink": 0, "wo_a": 0, "wo_b": 0},
+            "index-score": {"idx.wq_b": 1, "idx.weights": 1},
+            "shared-expert": {"moe.shared.w1": 1, "moe.shared.w3": 1, "moe.shared.w2": 0},
+        }
+        with np.load(self.generated / "weights.npz") as frozen:
+            for phase in source["parallel_phases"]:
+                layer, operation = phase["layer"], phase["phase"]
+                label = f"rank source: layer {layer} {operation}"
+                self.require((layer, operation) in expected - active_phases,
+                             label + " unexpected or duplicated phase")
+                active_phases.add((layer, operation))
+                join = phase["sum_node_index"]
+                self.require(join in range(len(nodes)) and join not in assigned,
+                             label + " invalid reduction owner")
+                assigned.add(join)
+                add = nodes[join]
+                ranks = phase["ranks"]
+                self.require([branch["rank"] for branch in ranks] == [0, 1],
+                             label + " does not bind both ranks in order")
+                self.check(add.op_type == "Add" and
+                           list(add.input) == [branch["partial"] for branch in ranks] and
+                           list(add.output) == [phase["output"]],
+                           label + " binds the real reduction")
+                for branch in ranks:
+                    rank = branch["rank"]
+                    owned = set(branch["node_indices"])
+                    self.require(owned and len(owned) == len(branch["node_indices"]) and
+                                 not assigned & owned and min(owned) >= 0 and max(owned) < join,
+                                 label + " invalid node ownership")
+                    assigned.update(owned)
+                    input_names = {name for i in owned for name in nodes[i].input if name}
+                    inputs = {name for name in input_names - weights.keys()
+                              if producers.get(name) not in owned}
+                    outputs = {name for i in owned for name in nodes[i].output
+                               if name in external or consumers.get(name, set()) - owned}
+                    self.check(inputs == set(branch["inputs"]) and
+                               outputs == set(branch["outputs"]) and
+                               (inputs | outputs) <= typed and branch["partial"] in outputs,
+                               label + f" rank {rank} has the exact typed frontier")
+                    materials = {name for name in input_names & weights.keys()
+                                 if name.startswith(f"L{layer}.")}
+                    if operation in slices_by_phase:
+                        slices = slices_by_phase[operation]
+                        pairs = {f"L{layer}.{key}.rank{rank}": (f"L{layer}.{key}", axis)
+                                 for key, axis in slices.items()}
+                        self.check(materials == pairs.keys(),
+                                   label + f" rank {rank} owns exactly its projections")
+                        for name, (original, axis) in pairs.items():
+                            wanted = np.split(frozen[original], 2, axis=axis)[rank]
+                            self.check(name in weights and np.array_equal(weights[name], wanted),
+                                       label + f" {name} matches its frozen slice")
+                    else:
+                        count = facts["config"]["n_routed_experts"] // 2
+                        wanted = {f"L{layer}.moe.e{e}.w{w}"
+                                  for e in range(rank * count, (rank + 1) * count)
+                                  for w in (1, 2, 3)}
+                        self.check(materials == wanted and all(
+                            np.array_equal(weights[name], frozen[name]) for name in wanted),
+                            label + f" rank {rank} owns exactly its frozen experts")
+        self.check(active_phases == expected, "rank source: complete phase coverage")
 
     # -- driver ------------------------------------------------------------
     def run(self) -> int:
@@ -1483,8 +1633,10 @@ class Checker:
                    "catalog-files: schema")
         self.check(set(index.get("layouts", {})) == {"full", "pp"},
                    "catalog-files: both layouts")
-        self.check(isinstance(index.get("source"), dict) and
-                   set(index["source"]) == {
+        source = index.get("source")
+        self.require(isinstance(source, dict), "catalog-files: missing canonical source")
+        parallel = {"parallel_layout", "parallel_phases"} if "parallel_layout" in source else set()
+        self.check(set(source) == parallel | {
                        "file", "bytes", "digest", "canonical_graph_digest",
                        "canonical_initializer_digest", "initializer_file",
                        "initializer_bytes", "initializer_digest", "node_count",
@@ -1509,6 +1661,8 @@ class Checker:
                    "catalog-files: generation options digest")
         results = {}
         try:
+            if parallel:
+                self.check_parallel_source(source)
             for layout in ("full", "pp"):
                 info = self.check_layout(layout, index)
                 results[layout] = info

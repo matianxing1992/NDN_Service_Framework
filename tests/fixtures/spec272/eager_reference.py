@@ -160,6 +160,7 @@ def select_candidate_blocks(logits, compress_lens, topk_blocks, block_size):
 # --------------------------------------------------------------------------------------
 class EagerReference:
     def __init__(self, facts: dict, weights: dict):
+        self.parallel = facts.get("parallel_layout", "none")
         self.facts = facts
         self.cfg = facts["config"]
         self.W = {k: np.asarray(v) for k, v in weights.items()}
@@ -335,7 +336,13 @@ class EagerReference:
         index_k = shared["index_k"][0, :end_pos // ratio]
         scores = np.einsum("shd,td->sht", q, index_k)  # [S,heads,C]
         scores = np.maximum(scores, 0.0)
-        scores = np.sum(scores * weights[:, :, None] * scale, axis=1)  # [S,C]
+        weighted = scores * weights[:, :, None] * scale
+        scores = np.sum(weighted, axis=1)  # [S,C]
+        parts = None
+        if self.parallel in ("tp", "tp-ep"):
+            capacity = shared["index_k"].shape[1]
+            parts = tuple(np.pad(heads.sum(axis=1), ((0, 0), (0, capacity - scores.shape[1])))
+                          for heads in np.split(weighted, 2, axis=1))
         if start_pos == 0:
             compress_lens = (np.arange(1, seq + 1) // ratio)[:, None]
             mask = np.arange(seq // ratio)[None, :] >= compress_lens
@@ -358,7 +365,7 @@ class EagerReference:
             lens = (int(compress_lens[s, 0]) if start_pos == 0 else int(compress_lens))
             for j, pos in enumerate(chosen[:self.idx_topk]):
                 result[s, j] = int(pos) if int(pos) < lens else -1
-        return result, candidates
+        return result, candidates, parts
 
     # -- attention -----------------------------------------------------------------
     def attention(self, state, shared, layer, x, start_pos):
@@ -402,6 +409,7 @@ class EagerReference:
         shared["window_pos"] = window_pos
         compress_idx = None
         candidates = None
+        rank_parts = {}
         if ratio:
             if layer["kv_source"]:
                 latent, group_positions, entry = self.compressor(
@@ -418,8 +426,10 @@ class EagerReference:
             else:
                 latent, group_positions = None, None
             if layer["index_source"]:
-                compress_idx, candidates = self.indexer(
+                compress_idx, candidates, index_parts = self.indexer(
                     state, shared, layer, x, qr, start_pos, latent, group_positions)
+                if index_parts is not None:
+                    rank_parts["index-score"] = index_parts
                 shared["compress_idx"] = compress_idx
                 if candidates is not None:
                     shared["candidates"] = candidates
@@ -441,6 +451,11 @@ class EagerReference:
         grouped = np.einsum("sgd,gdr->sgr", groups, wo_a)
         flat = grouped.reshape(seq, -1)
         attn_out = linear(flat, self.W[f"L{i}.wo_b"])  # [S,64]
+        if self.parallel in ("tp", "tp-ep"):
+            offset = flat.shape[1] // 2
+            weight = self.W[f"L{i}.wo_b"]
+            rank_parts["attention"] = (linear(flat[:, :offset], weight[:offset])[None, :, :],
+                                       linear(flat[:, offset:], weight[offset:])[None, :, :])
         return attn_out[None, :, :].astype(np.float32), dict(
             compress_idx=compress_idx,
             window_pos=window_pos,
@@ -450,6 +465,7 @@ class EagerReference:
             kv_rope=kv[None, :, :].astype(np.float32),
             attn_o=out[None, :, :, :].astype(np.float32),
             attn_out=attn_out[None, :, :].astype(np.float32),
+            rank_parts=rank_parts,
         )
 
     def sparse_attn(self, q, kv, sink, idxs):
@@ -548,15 +564,26 @@ class EagerReference:
         gathered = np.take_along_axis(expert_outs,
                                       idx[:, :, None] * np.ones((1, 1, self.dim), np.int64),
                                       axis=1)
-        routed = np.sum(gathered * weights[:, :, None], axis=1)
+        weighted = gathered * weights[:, :, None]
+        routed = np.sum(weighted, axis=1)
         shared_gate = linear(x2, self.W[f"L{layer_index}.moe.shared.w1"])
         shared_up = linear(x2, self.W[f"L{layer_index}.moe.shared.w3"])
         shared_up = np.clip(shared_up, -limit, limit)
         shared_gate = np.minimum(shared_gate, limit)
-        shared = linear(silu(shared_gate) * shared_up,
-                        self.W[f"L{layer_index}.moe.shared.w2"])
+        activated = silu(shared_gate) * shared_up
+        projection = self.W[f"L{layer_index}.moe.shared.w2"]
+        shared = linear(activated, projection)
+        parts = {}
+        if self.parallel in ("tp", "tp-ep"):
+            middle = activated.shape[1] // 2
+            parts["shared-expert"] = (linear(activated[:, :middle], projection[:middle]),
+                                      linear(activated[:, middle:], projection[middle:]))
+        if self.parallel in ("ep", "tp-ep"):
+            middle = expert_outs.shape[1] // 2
+            parts["routed-experts"] = tuple(np.where(mask[:, :, None], weighted, 0).sum(axis=1)
+                                            for mask in (idx < middle, idx >= middle))
         out = routed + shared
-        return out.reshape(1, seq, self.dim).astype(np.float32), idx, weights
+        return out.reshape(1, seq, self.dim).astype(np.float32), idx, weights, parts
 
     def block(self, state, shared, layer, h, pre_mix, start_pos):
         i = int(layer["layer"])
@@ -570,7 +597,8 @@ class EagerReference:
         ffn_pre, ffn_post, ffn_comb = self.hc_mixes(i, x, "ffn")
         x = rmsnorm(self.hc_pre(x, attn_pre), self.W[f"L{i}.ffn_norm"],
                     self.cfg["norm_eps"])
-        x, moe_idx, moe_weights = self.moe(i, x)
+        x, moe_idx, moe_weights, parts = self.moe(i, x)
+        attn_info["rank_parts"].update(parts)
         x = self.hc_post(x, residual, ffn_post, ffn_comb)
         return x, ffn_pre, attn_info, moe_idx, moe_weights
 
@@ -613,6 +641,7 @@ class EagerReference:
                 "kv_rope": attn_info["kv_rope"],
                 "attn_o": attn_info["attn_o"],
                 "attn_out": attn_info["attn_out"],
+                "rank_parts": attn_info["rank_parts"],
             }
             if attn_info.get("candidates") is not None:
                 record["layers"][i]["candidates"] = attn_info["candidates"]
@@ -702,6 +731,10 @@ def collect_reference_outputs(cases, max_seq):
                 arrays[f"{base}.kv_rope"] = layer_rec["kv_rope"]
                 arrays[f"{base}.attn_o"] = layer_rec["attn_o"]
                 arrays[f"{base}.attn_out"] = layer_rec["attn_out"]
+                for phase, (rank0, rank1) in layer_rec["rank_parts"].items():
+                    arrays[f"{base}.rank.{phase}.0"] = rank0
+                    arrays[f"{base}.rank.{phase}.1"] = rank1
+                    arrays[f"{base}.rank.{phase}.sum"] = rank0 + rank1
                 if layer_rec["compress_idx"] is not None:
                     arrays[f"{base}.compress_idx"] = layer_rec["compress_idx"][None, :, :]
                     arrays[f"{base}.compress_len"] = np.array(

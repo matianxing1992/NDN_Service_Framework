@@ -395,13 +395,16 @@ def main(argv=None) -> int:
     parser.add_argument("--generated", type=Path, default=DEFAULT_GENERATED)
     parser.add_argument("--no-rebuild", action="store_true",
                         help="reuse existing generated artifacts")
+    parser.add_argument("--parallel", choices=("none", "tp", "ep", "tp-ep"), default="none",
+                        help="generate and check the requested physical rank graph")
     parser.add_argument("--report", type=Path, default=None)
     args = parser.parse_args(argv)
     generated = args.generated
     py = sys.executable
 
     if not args.no_rebuild:
-        gen_cmd = [py, str(HERE / "generate_deepseek_v41_toy.py"), "--out", str(generated)]
+        gen_cmd = [py, str(HERE / "generate_deepseek_v41_toy.py"), "--out", str(generated),
+                   "--parallel", args.parallel]
         print("$ " + " ".join(gen_cmd))
         printed = subprocess.run(gen_cmd, cwd=str(HERE), capture_output=True, text=True)
         if printed.returncode != 0:

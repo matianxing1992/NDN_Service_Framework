@@ -414,7 +414,7 @@ def np_tensor(arr, name):
 
 
 class Builder:
-    def __init__(self, name: str, store: WeightStore):
+    def __init__(self, name: str, store: WeightStore, parallel: str = "none"):
         self.name = name
         self.store = store
         self.nodes = []
@@ -424,6 +424,10 @@ class Builder:
         self._n = 0
         self._winit: dict[str, str] = {}
         self._const_cache: dict[tuple, str] = {}
+        self.parallel_ports = {}
+        self.tensor_parallel = parallel in ("tp", "tp-ep")
+        self.expert_parallel = parallel in ("ep", "tp-ep")
+        self.parallel_phases = []
 
     def uniq(self, hint: str) -> str:
         self._n += 1
@@ -436,6 +440,43 @@ class Builder:
         self.inits.append(np_tensor(arr, name))
         self._winit[name] = name
         return name
+
+    def rank_weight(self, name: str, axis: int, rank: int | None) -> str:
+        if rank is None:
+            return self.w(name)
+        array = self.store.get(name)
+        extent = array.shape[axis]
+        if extent % 2 or rank not in (0, 1):
+            raise ValueError(f"invalid two-rank slice for {name}")
+        shard = f"{name}.rank{rank}"
+        if shard not in self._winit:
+            offset = rank * (extent // 2)
+            selection = [slice(None)] * array.ndim
+            selection[axis] = slice(offset, offset + extent // 2)
+            self.inits.append(np_tensor(np.ascontiguousarray(array[tuple(selection)]), shard))
+            self._winit[shard] = shard
+        return shard
+
+    def note_parallel_port(self, name, dtype, shape):
+        port = (dtype, tuple(shape))
+        if self.parallel_ports.setdefault(name, port) != port:
+            raise ValueError(f"incompatible parallel port {name}")
+
+    def rank_sum(self, layer: int, phase: str, shape, emit):
+        """Record the physical branches and the Add they replace at deployment."""
+        branches = []
+        values = []
+        for rank in (0, 1):
+            begin = len(self.nodes)
+            outputs = emit(rank)
+            self.note_parallel_port(outputs[0], TensorProto.FLOAT, shape)
+            values.append(outputs)
+            branches.append({"rank": rank, "nodes": [node.name for node in self.nodes[begin:]]})
+        reduced = self.add(values[0][0], values[1][0])
+        self.note_parallel_port(reduced, TensorProto.FLOAT, shape)
+        self.parallel_phases.append({"layer": layer, "phase": phase, "ranks": branches,
+                                     "sum_node": self.nodes[-1].name})
+        return reduced, values
 
     def const(self, arr) -> str:
         a = np.asarray(arr)
@@ -990,21 +1031,39 @@ def build_indexer(b: Builder, layer: dict, qr, x, start_pos, compress_len_next,
     capacity = max_comp(ratio)
     seq = b.dim_of(x, 1)
     scale = IDX_DIM ** -0.5
-    q = b.reshape(b.linear(b.reshape(qr, -1, CFG["q_lora_rank"]), f"L{i}.idx.wq_b"),
-                  -1, IDX_HEADS, IDX_DIM)
-    positions = b.range_(start_pos, b.add(start_pos, seq),
-                         b.i64(np.array([1], np.int64)))
-    q = apply_rope(b, q, b.w("freqs.cos_comp"), b.w("freqs.sin_comp"), positions,
-                   tail_dims=[-1, IDX_HEADS, ROPE // 2, 2], nope_dim=0,
-                   cos_dims=[-1, 1, ROPE // 2])
-    k_flat = b.reshape(index_k, capacity, IDX_DIM)
-    scores = b.reduce_sum(b.mul(b.unsqueeze(q, [2]),
-                                b.reshape(k_flat, 1, 1, capacity, IDX_DIM)), [-1],
-                          keepdims=0)  # [S,2,capacity]
-    scores = b.relu(scores)
-    weight = b.linear(b.reshape(x, -1, DIM), f"L{i}.idx.weights")  # [S,2]
-    weight = b.mul(weight, b.f32(np.array([scale * IDX_HEADS ** -0.5], np.float32)))
-    scores = b.reduce_sum(b.mul(scores, b.unsqueeze(weight, [-1])), [1], keepdims=0)
+    if b.tensor_parallel:
+        shared_positions = b.range_(start_pos, b.add(start_pos, seq),
+                                    b.i64(np.array([1], np.int64)))
+
+    def score(rank):
+        heads = IDX_HEADS if rank is None else IDX_HEADS // 2
+        q_base = b.reshape(qr, -1, CFG["q_lora_rank"])
+        q = b.reshape(b.matmul(q_base, b.rank_weight(f"L{i}.idx.wq_b", 1, rank)),
+                      -1, heads, IDX_DIM)
+        positions = shared_positions if rank is not None else b.range_(
+            start_pos, b.add(start_pos, seq), b.i64(np.array([1], np.int64)))
+        q = apply_rope(b, q, b.w("freqs.cos_comp"), b.w("freqs.sin_comp"), positions,
+                       tail_dims=[-1, heads, ROPE // 2, 2], nope_dim=0,
+                       cos_dims=[-1, 1, ROPE // 2])
+        k_flat = b.reshape(index_k, capacity, IDX_DIM)
+        per_head = b.reduce_sum(b.mul(b.unsqueeze(q, [2]),
+                                      b.reshape(k_flat, 1, 1, capacity, IDX_DIM)), [-1],
+                                keepdims=0)
+        per_head = b.relu(per_head)
+        flat = b.reshape(x, -1, DIM)
+        weight = b.matmul(flat, b.rank_weight(f"L{i}.idx.weights", 1, rank))
+        # Each rank uses the scaling of the complete indexer.
+        weight = b.mul(weight, b.f32(np.array([scale * IDX_HEADS ** -0.5], np.float32)))
+        return (b.reduce_sum(b.mul(per_head, b.unsqueeze(weight, [-1])), [1], keepdims=0),)
+
+    if b.tensor_parallel:
+        b.note_parallel_port(x, TensorProto.FLOAT, [1, "seq", DIM])
+        b.note_parallel_port(qr, TensorProto.FLOAT, ["seq", CFG["q_lora_rank"]])
+        b.note_parallel_port(shared_positions, TensorProto.INT64, ["seq"])
+        b.note_parallel_port(index_k, TensorProto.FLOAT, [1, capacity, IDX_DIM])
+        scores, _ = b.rank_sum(i, "index-score", ["seq", capacity], score)
+    else:
+        scores = score(None)[0]
     # visibility: a compressed block is visible once the query has passed its last token
     tpos = b.range_(start_pos, b.add(start_pos, seq), b.i64(np.array([1], np.int64)))
     compress_lens = b.div(b.add(tpos, b.i64(np.array([1], np.int64))),
@@ -1038,16 +1097,21 @@ def build_attention(b: Builder, layer: dict, x, start_pos, state, shared):
     seq = b.dim_of(x, 1)
     x2 = b.reshape(x, -1, DIM)
     qr = b.rmsnorm(b.linear(x2, f"L{i}.wq_a"), f"L{i}.q_norm")  # [S,16]
-    q = b.reshape(b.linear(qr, f"L{i}.wq_b"), -1, HEADS, HEAD_DIM)
+    if not b.tensor_parallel:
+        q = b.reshape(b.linear(qr, f"L{i}.wq_b"), -1, HEADS, HEAD_DIM)
     positions = b.range_(start_pos, b.add(start_pos, seq),
                          b.i64(np.array([1], np.int64)))
     if ratio:
         rope_cos, rope_sin = b.w("freqs.cos_comp"), b.w("freqs.sin_comp")
     else:
         rope_cos, rope_sin = b.w("freqs.cos_swa"), b.w("freqs.sin_swa")
-    q = apply_rope(b, q, rope_cos, rope_sin, positions,
-                   tail_dims=[-1, HEADS, ROPE // 2, 2], nope_dim=HEAD_DIM - ROPE,
-                   cos_dims=[-1, 1, ROPE // 2])
+    def rotate_query(query, heads):
+        return apply_rope(b, query, rope_cos, rope_sin, positions,
+                          tail_dims=[-1, heads, ROPE // 2, 2], nope_dim=HEAD_DIM - ROPE,
+                          cos_dims=[-1, 1, ROPE // 2])
+
+    if not b.tensor_parallel:
+        q = rotate_query(q, HEADS)
     kv = b.rmsnorm(b.linear(x2, f"L{i}.wkv"), f"L{i}.kv_norm")
     kv = apply_rope(b, kv, rope_cos, rope_sin, positions,
                     tail_dims=[-1, ROPE // 2, 2], nope_dim=HEAD_DIM - ROPE,
@@ -1094,10 +1158,10 @@ def build_attention(b: Builder, layer: dict, x, start_pos, state, shared):
     keys_window = b.concat([b.unsqueeze(r, [1]) for r in key_rows], axis=1)  # [S,4,16]
     valid_window = b.concat([b.unsqueeze(v, [1]) for v in key_valids], axis=1)  # [S,4]
     window_pos = b.concat([b.unsqueeze(c, [1]) for c in pos_cols], axis=1)  # [S,4]
-    diag = {"window_pos": b.unsqueeze(window_pos, [0]),
-            "window_cursor": cursor_next,
-            "q_rope": b.reshape(q, 1, seq, HEADS, HEAD_DIM),
-            "kv_rope": b.reshape(kv, 1, seq, HEAD_DIM)}
+    diag = {"window_pos": b.unsqueeze(window_pos, [0]), "window_cursor": cursor_next}
+    if not b.tensor_parallel:
+        diag["q_rope"] = b.reshape(q, 1, seq, HEADS, HEAD_DIM)
+    diag["kv_rope"] = b.reshape(kv, 1, seq, HEAD_DIM)
     compress_idx = None
     candidates = None
     if ratio:
@@ -1136,33 +1200,58 @@ def build_attention(b: Builder, layer: dict, x, start_pos, state, shared):
         keys = keys_window
         valid = valid_window
     n_keys = WIN + (IDX_TOPK if ratio else 0)
-    scores = b.reduce_sum(b.mul(b.unsqueeze(q, [2]),
-                                b.unsqueeze(keys, [1])), [-1], keepdims=0)  # [S,4,K]
-    scores = b.mul(scores, b.f32(np.array([HEAD_DIM ** -0.5], np.float32)))
-    sink_col = b.expand(b.reshape(b.w(f"L{i}.attn_sink"), 1, HEADS, 1),
-                        b.dims(seq, HEADS, 1))  # [S,4,1]
-    scores = b.concat([scores, sink_col], axis=-1)  # [S,4,K+1]
-    ones = b.expand(b.const(np.array([[True]])), b.dims(seq, 1))
-    valid = b.concat([valid, ones], axis=1)  # [S,K+1]
-    masked = b.where(b.unsqueeze(valid, [1]), scores,
-                     b.f32(np.array([-np.inf], np.float32)))
-    probs = b.softmax(masked, axis=-1)  # [S,4,K+1]
-    zero_row = b.expand(b.const(np.array([0.0], np.float32)), b.dims(seq, 1, HEAD_DIM))
-    values = b.concat([keys, zero_row], axis=1)  # [S,K+1,16]
-    out = b.reduce_sum(b.mul(b.unsqueeze(probs, [3]), b.unsqueeze(values, [1])),
-                       [2], keepdims=0)  # [S,4,16]
-    out = apply_rope(b, out, rope_cos, rope_sin, positions,
-                     tail_dims=[-1, HEADS, ROPE // 2, 2], nope_dim=HEAD_DIM - ROPE,
-                     cos_dims=[-1, 1, ROPE // 2], inverse=True)
-    diag["attn_o"] = b.reshape(out, 1, seq, HEADS, HEAD_DIM)
-    # grouped output LoRA: wo_a is block-diagonal over output groups
-    grouped_in = b.reshape(out, seq, O_GROUPS, IN_PER_GROUP)
-    # official wo_a is [n_groups*o_lora, in_per_group] viewed as [g, r, d]
-    wo_a = b.reshape(b.transpose(b.w(f"L{i}.wo_a"), [0, 2, 1]),
-                     1, O_GROUPS, O_LORA, IN_PER_GROUP)
-    grouped = b.reduce_sum(b.mul(b.unsqueeze(grouped_in, [2]), wo_a), [-1], keepdims=0)
-    flat = b.reshape(grouped, seq, O_GROUPS * O_LORA)
-    attn_out = b.reshape(b.linear(flat, f"L{i}.wo_b"), 1, seq, DIM)
+    def project_heads(rank, query):
+        heads = HEADS if rank is None else HEADS // 2
+        groups = O_GROUPS if rank is None else O_GROUPS // 2
+        if rank is not None:
+            query = b.matmul(qr, b.rank_weight(f"L{i}.wq_b", 1, rank))
+            query = rotate_query(b.reshape(query, -1, heads, HEAD_DIM), heads)
+            query_view = b.reshape(query, 1, seq, heads, HEAD_DIM)
+        else:
+            query_view = diag["q_rope"]
+        scores = b.reduce_sum(b.mul(b.unsqueeze(query, [2]),
+                                    b.unsqueeze(keys, [1])), [-1], keepdims=0)
+        scores = b.mul(scores, b.f32(np.array([HEAD_DIM ** -0.5], np.float32)))
+        sink = b.rank_weight(f"L{i}.attn_sink", 0, rank)
+        sink_col = b.expand(b.reshape(sink, 1, heads, 1), b.dims(seq, heads, 1))
+        scores = b.concat([scores, sink_col], axis=-1)
+        ones = b.expand(b.const(np.array([[True]])), b.dims(seq, 1))
+        valid_with_sink = b.concat([valid, ones], axis=1)
+        masked = b.where(b.unsqueeze(valid_with_sink, [1]), scores,
+                         b.f32(np.array([-np.inf], np.float32)))
+        probs = b.softmax(masked, axis=-1)
+        zero_row = b.expand(b.const(np.array([0.0], np.float32)), b.dims(seq, 1, HEAD_DIM))
+        values = b.concat([keys, zero_row], axis=1)
+        out = b.reduce_sum(b.mul(b.unsqueeze(probs, [3]), b.unsqueeze(values, [1])),
+                           [2], keepdims=0)
+        out = apply_rope(b, out, rope_cos, rope_sin, positions,
+                         tail_dims=[-1, heads, ROPE // 2, 2], nope_dim=HEAD_DIM - ROPE,
+                         cos_dims=[-1, 1, ROPE // 2], inverse=True)
+        attention_view = b.reshape(out, 1, seq, heads, HEAD_DIM)
+        # The LoRA projection is block-diagonal over output groups.
+        grouped_in = b.reshape(out, seq, groups, IN_PER_GROUP)
+        wo_a = b.rank_weight(f"L{i}.wo_a", 0, rank)
+        wo_a = b.reshape(b.transpose(wo_a, [0, 2, 1]), 1, groups, O_LORA, IN_PER_GROUP)
+        grouped = b.reduce_sum(b.mul(b.unsqueeze(grouped_in, [2]), wo_a), [-1], keepdims=0)
+        flat = b.reshape(grouped, seq, groups * O_LORA)
+        partial = b.matmul(flat, b.rank_weight(f"L{i}.wo_b", 0, rank))
+        return b.reshape(partial, 1, seq, DIM), query_view, attention_view
+
+    if b.tensor_parallel:
+        b.note_parallel_port(qr, TensorProto.FLOAT, ["seq", CFG["q_lora_rank"]])
+        b.note_parallel_port(positions, TensorProto.INT64, ["seq"])
+        b.note_parallel_port(keys, TensorProto.FLOAT, ["seq", n_keys, HEAD_DIM])
+        b.note_parallel_port(valid, TensorProto.BOOL, ["seq", n_keys])
+        b.note_parallel_port(seq, TensorProto.INT64, [1])
+        attn_out, parts = b.rank_sum(i, "attention", [1, "seq", DIM],
+                                     lambda rank: project_heads(rank, None))
+        for part in parts:
+            for tensor in part[1:]:
+                b.note_parallel_port(tensor, TensorProto.FLOAT, [1, "seq", HEADS // 2, HEAD_DIM])
+        diag["q_rope"] = b.concat([part[1] for part in parts], axis=2)
+        diag["attn_o"] = b.concat([part[2] for part in parts], axis=2)
+    else:
+        attn_out, _, diag["attn_o"] = project_heads(None, q)
     result = {
         "attn_out": attn_out,
         "window_kv_next": ring_next,
@@ -1201,29 +1290,64 @@ def build_moe(b: Builder, layer: dict, x):
         weights = b.div(weights, b.add(b.reduce_sum(weights, [-1], keepdims=1),
                                        b.f32(np.array([1e-20], np.float32))))
     weights = b.mul(weights, b.f32(np.array([CFG["route_scale"]], np.float32)))
-    expert_outs = []
-    for e in range(CFG["n_routed_experts"]):
-        gate = b.linear(x2, f"L{i}.moe.e{e}.w1")
-        up = b.linear(x2, f"L{i}.moe.e{e}.w3")
+    experts = CFG["n_routed_experts"]
+    activated = CFG["n_activated_experts"]
+
+    def expert(prefix, rank):
+        gate = b.matmul(x2, b.rank_weight(f"{prefix}.w1", 1, rank))
+        up = b.matmul(x2, b.rank_weight(f"{prefix}.w3", 1, rank))
         limit = CFG["swiglu_limit"]
         up = b.min_(b.max_(up, b.f32(np.array([-limit], np.float32))),
                     b.f32(np.array([limit], np.float32)))
         gate = b.min_(gate, b.f32(np.array([limit], np.float32)))
-        expert_outs.append(b.linear(b.mul(b.mul(gate, b.sigmoid(gate)), up),
-                                    f"L{i}.moe.e{e}.w2"))
-    shared_gate = b.linear(x2, f"L{i}.moe.shared.w1")
-    shared_up = b.linear(x2, f"L{i}.moe.shared.w3")
-    limit = CFG["swiglu_limit"]
-    shared_up = b.min_(b.max_(shared_up, b.f32(np.array([-limit], np.float32))),
-                       b.f32(np.array([limit], np.float32)))
-    shared_gate = b.min_(shared_gate, b.f32(np.array([limit], np.float32)))
-    shared = b.linear(b.mul(b.mul(shared_gate, b.sigmoid(shared_gate)), shared_up),
-                      f"L{i}.moe.shared.w2")
-    stacked = b.concat([b.unsqueeze(o, [1]) for o in expert_outs], axis=1)  # [S,8,64]
-    gathered = b.gather_elements(
-        stacked, b.expand(b.unsqueeze(idx, [-1]),
-                          b.dims(seq, CFG["n_activated_experts"], DIM)), axis=1)
-    routed = b.reduce_sum(b.mul(gathered, b.unsqueeze(weights, [-1])), [1], keepdims=0)
+        product = b.mul(b.mul(gate, b.sigmoid(gate)), up)
+        return b.matmul(product, b.rank_weight(f"{prefix}.w2", 0, rank))
+
+    def gather_experts(outputs, indices):
+        stacked = b.concat([b.unsqueeze(o, [1]) for o in outputs], axis=1)
+        return b.gather_elements(stacked, b.expand(b.unsqueeze(indices, [-1]),
+                                                   b.dims(seq, activated, DIM)), axis=1)
+
+    if not b.expert_parallel:
+        routed_outs = [expert(f"L{i}.moe.e{e}", None) for e in range(experts)]
+
+    def shared_expert(rank):
+        return (expert(f"L{i}.moe.shared", rank),)
+
+    if b.tensor_parallel:
+        b.note_parallel_port(x2, TensorProto.FLOAT, ["seq", DIM])
+        shared, _ = b.rank_sum(i, "shared-expert", ["seq", DIM], shared_expert)
+    else:
+        shared = shared_expert(None)[0]
+
+    if b.expert_parallel:
+        if experts % 2:
+            raise ValueError("the toy routed expert count must divide between two ranks")
+        count = experts // 2
+
+        def routed_rank(rank):
+            begin = rank * count
+            outs = [expert(f"L{i}.moe.e{e}", None) for e in range(begin, begin + count)]
+            local = b.sub(idx, b.i64(np.array([begin], np.int64)))
+            zero = b.i64(np.array([0], np.int64))
+            maximum = b.i64(np.array([count - 1], np.int64))
+            owned = b.logical_and(b.less_equal(zero, local), b.less_equal(local, maximum))
+            # Clamp solely for GatherElements. An unowned choice contributes zero.
+            safe = b.min_(b.max_(local, zero), maximum)
+            gathered = gather_experts(outs, safe)
+            gathered = b.where(b.unsqueeze(owned, [-1]), gathered,
+                               b.f32(np.array([0.0], np.float32)))
+            return (b.reduce_sum(b.mul(gathered, b.unsqueeze(weights, [-1])),
+                                 [1], keepdims=0),)
+
+        b.note_parallel_port(x2, TensorProto.FLOAT, ["seq", DIM])
+        b.note_parallel_port(idx, TensorProto.INT64, ["seq", activated])
+        b.note_parallel_port(weights, TensorProto.FLOAT, ["seq", activated])
+        b.note_parallel_port(seq, TensorProto.INT64, [1])
+        routed, _ = b.rank_sum(i, "routed-experts", ["seq", DIM], routed_rank)
+    else:
+        gathered = gather_experts(routed_outs, idx)
+        routed = b.reduce_sum(b.mul(gathered, b.unsqueeze(weights, [-1])), [1], keepdims=0)
     out = b.add(routed, shared)
     return b.reshape(out, 1, seq, DIM), idx, weights
 
@@ -1324,10 +1448,11 @@ def state_slot_specs(prefix: str, layers, engram_layers):
     return slots
 
 
-def build_artifact(artifact, store: WeightStore, *, layer_starts: list[int] | None = None):
+def build_artifact(artifact, store: WeightStore, *, layer_starts: list[int] | None = None,
+                   parallel: str = "none"):
     prefix = artifact["id"]
     lo, hi = artifact["layers"]
-    b = Builder(prefix, store)
+    b = Builder(prefix, store, parallel)
     input_ids = f"{prefix}.input_ids"
     b.add_input(input_ids, TensorProto.INT64, [1, "seq"])
     if not artifact["has_embed"]:
@@ -1461,6 +1586,10 @@ def build_artifact(artifact, store: WeightStore, *, layer_starts: list[int] | No
         doc_string=f"DeepSeek-V4.1-Flash-1017 isomorphic FP32 toy artifact {prefix}",
     )
     model.ir_version = 9
+    boundaries = {value.name for value in b.inputs + b.outputs}
+    for name, (dtype, shape) in b.parallel_ports.items():
+        if name not in boundaries:
+            model.graph.value_info.add().CopyFrom(helper.make_tensor_value_info(name, dtype, shape))
     onnx.checker.check_model(model)
     dtype_name = {TensorProto.INT64: "int64", TensorProto.FLOAT: "float32",
                   TensorProto.BOOL: "bool"}
@@ -1485,6 +1614,8 @@ def build_artifact(artifact, store: WeightStore, *, layer_starts: list[int] | No
                     for vi in b.outputs],
         "weight_names": sorted(b._winit.keys()),
     }
+    if b.parallel_phases:
+        meta["parallel_phases"] = b.parallel_phases
     return model, meta
 
 
@@ -1733,6 +1864,8 @@ def build_facts(artifacts_meta, model_hashes, init_hashes, store):
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--parallel", choices=("none", "tp", "ep", "tp-ep"), default="none",
+                        help="emit physical rank branches for the local toy")
     args = parser.parse_args(argv)
     out_dir = args.out
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1748,7 +1881,7 @@ def main(argv=None) -> int:
     model_hashes = {}
     init_hashes = {}
     for artifact in artifact_specs():
-        model, meta = build_artifact(artifact, store)
+        model, meta = build_artifact(artifact, store, parallel=args.parallel)
         path = out_dir / artifact["file"]
         path.write_bytes(model.SerializeToString())
         artifacts_meta[artifact["id"]] = meta
@@ -1765,6 +1898,8 @@ def main(argv=None) -> int:
     generated["weights.npz"] = sha256_file(npz_path)
 
     facts = build_facts(artifacts_meta, model_hashes, init_hashes, store)
+    if args.parallel != "none":
+        facts["parallel_layout"] = args.parallel
     facts["files"] = dict(generated)
     facts_path = out_dir / "facts.json"
     facts_path.write_text(json.dumps(facts, indent=2, sort_keys=True) + "\n")

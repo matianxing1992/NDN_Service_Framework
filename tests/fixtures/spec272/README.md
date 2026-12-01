@@ -123,6 +123,12 @@ tests/fixtures/spec272/
 ONNX 采用**内嵌 FP32 initializer**（与 `weights.npz` 是同一批确定性数组；二者各自有
 sha256）。没有外部权重下载，也没有 `.npy` 大文件散落。
 
+Spec 273 的两 rank 工件复用这套权重和参考。对每种 `tp`、`ep` 或 `tp-ep` 形态，在独立
+生成目录运行 `check_fixture.py --parallel <形态> --generated <目录>`，随后运行
+`export_catalog.py --generated <目录> --check`。生成的 `catalog-files.json` 记录每个归约
+的 ONNX 节点、两 rank 分支和类型化端口。检查程序以独立 NumPy 参考逐 epoch 比较分支部分和
+及归约输出，并核对原始权重切片和专家归属。这一批检查执行物理切分源图的完整 ONNX 计算。
+
 ## 3. ONNX I/O 与 state 合同
 
 每个 artifact 都是**整图 stateful**（不是 per-node 子图）：一次 `session.run` 完成一个
