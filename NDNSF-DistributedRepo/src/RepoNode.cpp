@@ -1186,6 +1186,18 @@ RepoNode::runPublishOperationPass(const std::string& operationId)
     return false;
   }
 
+  // A pass interrupted by shutdown did not get a Repo verdict. Record that the
+  // target is still pending so the next start replays it instead of treating the
+  // interruption as a rejection or as an exhausted retry.
+  const auto restoreInterruptedTarget = [&] (auto& targetStatus,
+                                             uint32_t previousAttemptCount) {
+    targetStatus.state = "QUEUED";
+    targetStatus.attemptCount = previousAttemptCount;
+    targetStatus.failureCode.clear();
+    targetStatus.receipt.reset();
+    targetStatus.updatedAtMs = nowMilliseconds();
+  };
+
   bool ownerSourceFailed = false;
   bool deferredForBootstrap = false;
   bool retryForUncertainOutcome = false;
@@ -1195,6 +1207,7 @@ RepoNode::runPublishOperationPass(const std::string& operationId)
     if (m_stopPublishWorker.load(std::memory_order_acquire)) return false;
     auto& targetStatus = status.targets[index];
     if (!isPublishTargetPending(targetStatus)) continue;
+    const uint32_t previousAttemptCount = targetStatus.attemptCount;
     if (targetStatus.target == status.seed) {
       // The seed receipt is the acceptance barrier and is never re-written by
       // its own placement worker.
@@ -1227,7 +1240,6 @@ RepoNode::runPublishOperationPass(const std::string& operationId)
       continue;
     }
 
-    const uint32_t previousAttemptCount = targetStatus.attemptCount;
     const bool reconcilingPriorAttempt = previousAttemptCount != 0;
     if (previousAttemptCount >= 65535) {
       targetStatus.state = "FAILED";
@@ -1274,7 +1286,13 @@ RepoNode::runPublishOperationPass(const std::string& operationId)
         else {
           uint64_t offset = 0;
           while (offset < status.reference.sizeBytes) {
-            if (m_stopPublishWorker.load(std::memory_order_acquire)) return false;
+            if (m_stopPublishWorker.load(std::memory_order_acquire)) {
+              restoreInterruptedTarget(targetStatus, previousAttemptCount);
+              status.targets[index] = targetStatus;
+              m_artifactMetadataStore->updatePublishOperationTarget(
+                operationId, targetStatus, targetStatus.updatedAtMs);
+              return false;
+            }
             const auto length = std::min<uint64_t>(
               chunkBytes, status.reference.sizeBytes - offset);
             readingSeed = true;
@@ -1344,14 +1362,7 @@ RepoNode::runPublishOperationPass(const std::string& operationId)
       }
       catch (const std::exception& error) {
         if (m_stopPublishWorker.load(std::memory_order_acquire)) {
-          // Shutdown interrupted this target before its request completed. It was
-          // not rejected by the Repo, so it must stay replayable instead of being
-          // recorded as FAILED or UNKNOWN for the next start to skip.
-          targetStatus.state = "QUEUED";
-          targetStatus.attemptCount = previousAttemptCount;
-          targetStatus.failureCode.clear();
-          targetStatus.receipt.reset();
-          targetStatus.updatedAtMs = nowMilliseconds();
+          restoreInterruptedTarget(targetStatus, previousAttemptCount);
         }
         else if (readingSeed) {
           ownerSourceFailed = true;
