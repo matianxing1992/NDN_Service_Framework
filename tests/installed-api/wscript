@@ -149,6 +149,15 @@ def build(bld):
                 use='REPO NDNSF CORE OPENSSL SQLITE',
                 cxxflags=['-std=c++17', '-O0', '-g0'],
                 rpath=[str(runtime / 'lib'), str(bld.env.NAC_LIBDIR)], install_path=None)
+    # Preserved-manifest round trip through the installed contract: publish a manifest
+    # whose sources keep the Producer's own names and signatures, then reopen the store
+    # in a separate process and re-read every packet.
+    bld.program(target='installed-manifest-roundtrip',
+                source='installed-manifest-roundtrip.cpp',
+                includes=[str(runtime / 'include')],
+                use='REPO NDNSF CORE OPENSSL SQLITE',
+                cxxflags=['-std=c++17', '-O0', '-g0'],
+                rpath=[str(runtime / 'lib'), str(bld.env.NAC_LIBDIR)], install_path=None)
     bld.program(target='installed-repo-catalog-consumer',
                 source=['installed-credentials-consumer.cpp',
                         '../unit-tests/transparent-repo.t.cpp'],
