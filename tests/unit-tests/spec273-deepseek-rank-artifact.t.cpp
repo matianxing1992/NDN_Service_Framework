@@ -342,11 +342,39 @@ BOOST_AUTO_TEST_CASE(ByteAlignedQuantizedInitializersSliceByRow)
   BOOST_CHECK(std::equal(initializer.raw_data().begin(), initializer.raw_data().end(),
                          fp8.begin() + 32));
 
-  // Packed sub-byte FP4/INT4 material needs explicit packing semantics and must
-  // fail closed instead of being sliced as whole bytes.
+  // Packed 4-bit material is sliced nibble-wise (low nibble first) and repacked.
+  std::vector<std::uint8_t> packed(4 * 32 / 2);
+  for (std::size_t index = 0; index < packed.size(); ++index)
+    packed[index] = static_cast<std::uint8_t>((index * 2) % 16 | (((index * 2 + 1) % 16) << 4));
+  const auto packedDerived = nativeMaterializeRankOnnx(
+    frozenModelWithDtype(onnx::TensorProto::INT4, packed, {4, 32}), slices,
+    [] (const std::string&) { return std::vector<std::uint8_t>{}; });
+  onnx::ModelProto packedModel;
+  BOOST_REQUIRE(packedModel.ParseFromArray(packedDerived.data(),
+                                           static_cast<int>(packedDerived.size())));
+  const auto& packedInitializer = packedModel.graph().initializer(0);
+  BOOST_CHECK_EQUAL(packedInitializer.data_type(), onnx::TensorProto::INT4);
+  BOOST_CHECK_EQUAL(packedInitializer.dims(0), 2);
+  BOOST_CHECK_EQUAL(packedInitializer.dims(1), 32);
+  BOOST_REQUIRE_EQUAL(packedInitializer.raw_data().size(), 32u);
+  for (std::size_t byte = 0; byte < 32; ++byte) {
+    const auto first = static_cast<std::uint8_t>(packedInitializer.raw_data().at(byte)) & 0xF;
+    const auto second = (static_cast<std::uint8_t>(packedInitializer.raw_data().at(byte)) >> 4) & 0xF;
+    const auto sourceNibble = static_cast<std::size_t>(32 + byte * 2);
+    BOOST_CHECK_EQUAL(first, sourceNibble % 16);
+    BOOST_CHECK_EQUAL(second, (sourceNibble + 1) % 16);
+  }
+
+  // A slice whose packed element count is not byte-aligned must fail closed.
+  DeepSeekV41RankInitializerSlice unaligned;
+  unaligned.name = "weight";
+  unaligned.dimension = 0;
+  unaligned.extent = 1;
+  unaligned.offset = 0;
   BOOST_CHECK_THROW(nativeMaterializeRankOnnx(
-                      frozenModelWithDtype(onnx::TensorProto::INT4, std::vector<std::uint8_t>(16, 0),
-                                           {4, 32}), slices,
+                      frozenModelWithDtype(onnx::TensorProto::INT4,
+                                           std::vector<std::uint8_t>(6, 0), {2, 3}),
+                      std::vector<DeepSeekV41RankInitializerSlice>{unaligned},
                       [] (const std::string&) { return std::vector<std::uint8_t>{}; }),
                     std::invalid_argument);
 }

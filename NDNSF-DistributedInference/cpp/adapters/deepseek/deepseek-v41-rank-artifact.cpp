@@ -18,6 +18,21 @@ require(bool condition, const std::string& detail)
 }
 
 std::uint32_t
+elementBytes(int dataType);
+
+std::uint32_t
+elementBits(int dataType)
+{
+  switch (dataType) {
+    case onnx::TensorProto::INT4:
+    case onnx::TensorProto::UINT4:
+      return 4;
+    default:
+      return 8 * elementBytes(dataType);
+  }
+}
+
+std::uint32_t
 elementBytes(int dataType)
 {
   switch (dataType) {
@@ -38,10 +53,6 @@ elementBytes(int dataType)
     case onnx::TensorProto::UINT8:
     case onnx::TensorProto::BOOL:
       return 1;
-    case onnx::TensorProto::INT4:
-    case onnx::TensorProto::UINT4:
-      throw std::invalid_argument(
-        "deepseek v41 rank artifact: packed sub-byte initializer needs explicit packing support");
     default:
       throw std::invalid_argument(
         "deepseek v41 rank artifact: initializer dtype is not a supported numeric type");
@@ -110,21 +121,47 @@ applySlice(onnx::TensorProto& tensor, const DeepSeekV41RankInitializerSlice& sli
   const auto full = static_cast<std::uint64_t>(dims.at(dimension));
   require(slice.offset <= full && slice.extent <= full - slice.offset,
           "slice range is outside '" + slice.name + "'");
-  const auto bytes = elementBytes(tensor.data_type());
+  const auto bits = elementBits(tensor.data_type());
   const auto outer = checkedProduct(dims, 0, dimension);
   const auto inner = checkedProduct(dims, dimension + 1, dims.size());
   const auto elements = checkedProduct(dims, 0, dims.size());
-  require(tensor.raw_data().size() == elements * bytes,
+  require(tensor.raw_data().size() * 8 == elements * bits,
           "initializer raw_data does not match its shape");
   const std::string& source = tensor.raw_data();
-  const auto rowBytes = full * inner * bytes;
-  const auto sliceBytes = slice.extent * inner * bytes;
   std::string sliced;
-  sliced.reserve(static_cast<std::size_t>(outer * sliceBytes));
-  for (std::uint64_t index = 0; index < outer; ++index) {
-    const auto offset = index * rowBytes + slice.offset * inner * bytes;
-    sliced.append(source, static_cast<std::size_t>(offset),
-                  static_cast<std::size_t>(sliceBytes));
+  if (bits % 8 == 0) {
+    const auto bytes = bits / 8;
+    const auto rowBytes = full * inner * bytes;
+    const auto sliceBytes = slice.extent * inner * bytes;
+    sliced.reserve(static_cast<std::size_t>(outer * sliceBytes));
+    for (std::uint64_t index = 0; index < outer; ++index) {
+      const auto offset = index * rowBytes + slice.offset * inner * bytes;
+      sliced.append(source, static_cast<std::size_t>(offset),
+                    static_cast<std::size_t>(sliceBytes));
+    }
+  }
+  else {
+    require(bits == 4, "only 4-bit packed initializers are supported");
+    const auto outputElements = outer * slice.extent * inner;
+    require(outputElements % 2 == 0,
+            "packed 4-bit slice is not byte-aligned");
+    sliced.assign(static_cast<std::size_t>(outputElements / 2), '\0');
+    std::uint64_t outputNibble = 0;
+    for (std::uint64_t index = 0; index < outer; ++index) {
+      for (std::uint64_t element = slice.offset * inner;
+           element < (slice.offset + slice.extent) * inner; ++element) {
+        const auto sourceIndex = index * full * inner + element;
+        const auto sourceByte = static_cast<std::uint8_t>(
+          source.at(static_cast<std::size_t>(sourceIndex / 2)));
+        const auto nibble = static_cast<std::uint8_t>(
+          (sourceByte >> (sourceIndex % 2 == 0 ? 0 : 4)) & 0xF);
+        auto& byte = sliced[static_cast<std::size_t>(outputNibble / 2)];
+        const auto value = static_cast<std::uint8_t>(outputNibble % 2 == 0
+          ? nibble : static_cast<std::uint8_t>(nibble << 4));
+        byte = static_cast<char>(static_cast<std::uint8_t>(byte) | value);
+        ++outputNibble;
+      }
+    }
   }
   dims.at(dimension) = static_cast<std::int64_t>(slice.extent);
   tensor.clear_dims();
