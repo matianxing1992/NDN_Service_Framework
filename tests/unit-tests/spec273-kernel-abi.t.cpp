@@ -6,6 +6,7 @@
 // they are covered.
 
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-kernel-admission.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-kernel-coverage.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-kernels.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeModelRunner.hpp"
@@ -443,6 +444,49 @@ BOOST_AUTO_TEST_CASE(RunnerLibraryDigestBindsTheSealedAbi)
                 std::string::npos);
   }
   ::unlink(path);
+}
+
+
+BOOST_AUTO_TEST_CASE(KernelCoverageAuditClassifiesEveryNode)
+{
+  NativeKernelCoverageRequest request;
+  const auto completeAbi = table();
+  const auto customOp = completeAbi.front().opType;
+  request.nodeOpTypes = {"MatMul", "Softmax", customOp, "MatMul", "CustomScale"};
+  request.kernelAbi = completeAbi;
+  request.builtinOps = {"MatMul", "Softmax"};
+  request.integerExceptions = {"CustomScale"};
+  const auto coverage = nativeAuditKernelCoverage(request);
+  BOOST_CHECK_EQUAL(coverage.nodeCount, 5u);
+  BOOST_CHECK_EQUAL(coverage.cudaBuiltinCounts.at("MatMul"), 2u);
+  BOOST_CHECK_EQUAL(coverage.customOpCounts.at(customOp), 1u);
+  BOOST_CHECK_EQUAL(coverage.integerExceptionCounts.at("CustomScale"), 1u);
+  BOOST_CHECK_EQUAL(coverage.exceptionNodeCount, 1u);
+  BOOST_CHECK(coverage.uncoveredOps.empty());
+
+  auto uncovered = request;
+  uncovered.integerExceptions.clear();
+  try {
+    (void)nativeAuditKernelCoverage(uncovered);
+    BOOST_FAIL("expected an uncovered node");
+  }
+  catch (const std::runtime_error& error) {
+    const std::string message(error.what());
+    BOOST_CHECK(message.find("DI_QUANT_KERNEL_UNCOVERED_NODE") != std::string::npos);
+    BOOST_CHECK(message.find("CustomScale") != std::string::npos);
+  }
+
+  auto duplicate = request;
+  duplicate.integerExceptions.push_back("CustomScale");
+  BOOST_CHECK_THROW(nativeAuditKernelCoverage(duplicate), std::invalid_argument);
+
+  auto empty = request;
+  empty.nodeOpTypes.clear();
+  BOOST_CHECK_THROW(nativeAuditKernelCoverage(empty), std::invalid_argument);
+
+  auto badAbi = request;
+  badAbi.kernelAbi.at(0).fallbackPolicy = "cpu-fallback";
+  BOOST_CHECK_THROW(nativeAuditKernelCoverage(badAbi), std::exception);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
