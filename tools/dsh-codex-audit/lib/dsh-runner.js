@@ -265,9 +265,34 @@ export async function runDshAudit(llm, option, { record, settings, snapshot, sig
       let isError = false;
       try { text = await read(req.name, JSON.parse(req.arguments)); }
       catch { text = 'Snapshot tool request failed; check the relative path and byte offset.'; isError = true; }
+      // Bound the audit's own prompt instead of failing the run. Drop the
+      // oldest tool outputs first, then truncate this one to the remaining
+      // budget; the model can re-read a precise range if it still matters.
+      const placeholder = '[older snapshot output omitted to keep the audit context bounded]';
+      while (contextBytes + Buffer.byteLength(text) > TOOL_CONTEXT_BYTES) {
+        const victim = messages.find(message => message.role === 'tool' &&
+          message.content?.[0]?.type === 'text' && message.content[0].text !== placeholder &&
+          !message.content[0].text.startsWith('[older snapshot output omitted'));
+        if (!victim) break;
+        contextBytes -= Buffer.byteLength(victim.content[0].text);
+        victim.content[0].text = placeholder;
+        contextBytes += Buffer.byteLength(placeholder);
+      }
+      let remaining = TOOL_CONTEXT_BYTES - contextBytes;
+      if (remaining < 1024) remaining = 1024;  // keep the newest result useful
+      if (Buffer.byteLength(text) > remaining) {
+        let bytes = 0;
+        let end = 0;
+        for (const character of text) {
+          const width = Buffer.byteLength(character);
+          if (bytes + width > remaining - 80) break;
+          bytes += width;
+          end += character.length;
+        }
+        text = text.slice(0, end) +
+          '\n[snapshot output truncated to keep the audit context bounded; read a narrower range if needed]';
+      }
       contextBytes += Buffer.byteLength(text);
-      if (contextBytes > TOOL_CONTEXT_BYTES) throw new AuditError('DSH_CONTEXT_LIMIT',
-        'DSH 审计快照读取已达到本轮输入上限。', '缩小本次审计范围，或选择具备独立工作区的审计引擎。');
       messages.push({ id: randomUUID(), role: 'tool', toolCallId: req.id,
         source: { kind: 'tool', callId: req.id }, content: [{ type: 'text', text }], isError });
     }

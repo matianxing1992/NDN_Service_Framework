@@ -148,6 +148,20 @@ export class AuditManager {
 
   async tick() {
     if (this.disposed) return;
+    // Automatic starts must wait for the single audit slot instead of surfacing
+    // AUDIT_CAPACITY. Consume missed periodic slots now (they never queue) and
+    // retry the next deadline after the running audit drains.
+    if (this.running.size) {
+      let changed = false;
+      for (const settings of Object.values(this.state.sessions)) {
+        if (settings.enabled && settings.nextDue <= this.now()) {
+          settings.nextDue = this.now() + settings.intervalHours * HOUR;
+          changed = true;
+        }
+      }
+      if (changed) await this.persist();
+      return;
+    }
     if (!this.running.size) {
       const due = Object.entries(this.state.sessions)
         .filter(([, settings]) => Number.isFinite(settings.reservationAt) && settings.reservationAt <= this.now())
@@ -258,7 +272,22 @@ export class AuditManager {
     try {
       await this.persist();
       signal.throwIfAborted();
-      snapshot = await this.snapshot(sessionId, signal, record, period, settings);
+      let snapshotAttempt = 0;
+      while (true) {
+        try {
+          snapshot = await this.snapshot(sessionId, signal, record, period, settings);
+          break;
+        } catch (error) {
+          // An automatic audit often starts while the agent is still editing the
+          // workspace. Re-capture a few times before surfacing a changed-snapshot
+          // error; the user asked for an audit, not a transient race report.
+          if (error.code !== 'SNAPSHOT_CHANGED' || snapshotAttempt >= 2 || signal.aborted)
+            throw error;
+          ++snapshotAttempt;
+          await new Promise(resolve => setTimeout(resolve, 1000 * snapshotAttempt));
+          signal.throwIfAborted();
+        }
+      }
       record.basis = snapshot.basis;
       record.dispatchedPrompt = snapshot.prompt;
       await this.persist();

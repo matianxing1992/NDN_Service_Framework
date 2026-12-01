@@ -78,9 +78,15 @@ export function describeBasis(basis) {
   if (basis.sourceMode !== 'working-tree') {
     return `历史审计依据 HEAD=${basis.head}；旧记录未保存工作区改动清单，不能据此判断是否包含未提交改动。`;
   }
+  const selection = basis.selection;
+  const limits = selection && (selection.cappedFiles > 0 || selection.skippedLargeCount > 0 ||
+    selection.omittedBySize > 0) ?
+    `快照受容量约束：候选 ${selection.candidateFiles} 个文件，实际纳入 ${selection.includedFiles} 个` +
+    `（超出文件数上限 ${selection.cappedFiles} 个，跳过 ${selection.skippedLargeCount} 个超大文件` +
+    `，字节上限省略 ${selection.omittedBySize} 个）；未纳入的文件在本轮只能标为未验证。` : '';
   return `审计依据：${new Date(basis.capturedAt).toISOString()} 的最新工作区快照；` +
     `HEAD=${basis.head} 仅为基线，另含 ${basis.workingTreeChanges.length} 项暂存、未暂存或未跟踪路径变化。` +
-    '审计以快照文件实际内容为准，包含删除；不是仅审计该 commit。';
+    '审计以快照文件实际内容为准，包含删除；不是仅审计该 commit。' + limits;
 }
 
 export async function checkSnapshotCurrent(snapshot) {
@@ -192,17 +198,28 @@ export async function createSnapshot({ cwd, conversation = '', seq, prompt, sign
     names.push(...ignored.split('\0').filter(Boolean));
     names.push('.specify/feature.json');
   } catch (error) { if (error.code !== 'ENOENT') throw error; }
-  const selected = [...new Set(names)].filter(path => safeRelative(path) && !EXCLUDED.test(path) &&
+  const candidates = [...new Set(names)].filter(path => safeRelative(path) && !EXCLUDED.test(path) &&
     (SOURCE_EXTENSIONS.has(extname(path)) || path.endsWith('/wscript') || path === 'wscript'));
-  const selectedNames = new Set(selected);
-  const workingTreeStatus = async () => (await git(['status', '--porcelain=v1', '-z',
+  const statusRows = (await git(['status', '--porcelain=v1', '-z',
     '--untracked-files=all', '--no-renames'])).split('\0').filter(Boolean)
-    .map(row => ({ path: row.slice(3), index: row[0], worktree: row[1] }))
-    .filter(row => selectedNames.has(row.path));
+    .map(row => ({ path: row.slice(3), index: row[0], worktree: row[1] }));
+  const changedPaths = new Set(statusRows.map(row => row.path));
+  // Changed files and the active Spec are the audit's first-class evidence, so
+  // they must survive any size cap instead of failing the whole audit.
+  const selected = candidates.sort((left, right) => {
+    const changed = Number(changedPaths.has(right)) - Number(changedPaths.has(left));
+    if (changed) return changed;
+    const featured = Number(Boolean(feature) && right.startsWith(feature + '/')) -
+      Number(Boolean(feature) && left.startsWith(feature + '/'));
+    return featured || left.localeCompare(right);
+  }).slice(0, MAX_FILES);
+  const selectedNames = new Set(selected);
+  const workingTreeStatus = async () => statusRows.filter(row => selectedNames.has(row.path));
   const workingTreeChanges = await workingTreeStatus();
-  if (selected.length > MAX_FILES) throw new Error('Snapshot exceeds 15000 source files');
   const path = baselineOnly ? null : await createAuditScratch(cwd);
   const hashes = {};
+  const skippedLargeFiles = [];
+  let omittedBySize = 0;
   let bytes = 0;
   try {
     for (const name of selected.sort()) {
@@ -213,8 +230,15 @@ export async function createSnapshot({ cwd, conversation = '', seq, prompt, sign
       if (!stat.isFile() || stat.isSymbolicLink()) continue;
       const resolved = await realpath(original);
       if (relative(cwd, resolved).startsWith('..')) throw new Error(`Source escapes workspace: ${name}`);
+      if (stat.size > 8 * 1024 * 1024) {
+        skippedLargeFiles.push(name);
+        continue;
+      }
+      if (bytes + stat.size > MAX_BYTES) {
+        omittedBySize = selected.length - Object.keys(hashes).length - skippedLargeFiles.length;
+        break;
+      }
       bytes += stat.size;
-      if (bytes > MAX_BYTES || stat.size > 8 * 1024 * 1024) throw new Error('Snapshot source size limit exceeded');
       const content = await readFile(original);
       hashes[name] = digest(content);
       if (!baselineOnly) {
@@ -234,6 +258,11 @@ export async function createSnapshot({ cwd, conversation = '', seq, prompt, sign
     const basis = { cwd, head, seq, feature, sourceMode: 'working-tree',
       capturedAt: Date.now(), workingTreeChanges, files: Object.keys(hashes).length,
       bytes, manifestHash: digest(JSON.stringify(hashes)),
+      selection: { candidateFiles: candidates.length, includedFiles: Object.keys(hashes).length,
+        cappedFiles: Math.max(0, candidates.length - selected.length),
+        skippedLargeFiles: skippedLargeFiles.slice(0, 100),
+        skippedLargeCount: skippedLargeFiles.length,
+        omittedBySize }, 
       crossSessions: crossSession?.included ?? [],
       crossSessionBytes: crossSession ? Buffer.byteLength(crossSession.text) : 0 };
     const admission = await checkSnapshotCurrent({ originalCwd: cwd, hashes, basis });
