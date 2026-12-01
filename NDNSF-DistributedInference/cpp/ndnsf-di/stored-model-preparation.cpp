@@ -646,6 +646,10 @@ nativeOpenStoredPreparedModel(const NativeStoredModelHandle& handle,
   require(configuration == sourceFreeConfiguration(configuration) &&
           catalogId == "catalog-" + nativePlanningDigest(configuration).substr(7));
   const auto config = nativeParseJson(configuration);
+  const auto& publicationConfig = config.at("publication");
+  const bool canonicalLayout = publicationConfig.contains("stored_part_material_bytes");
+  const auto partBudget = publicationConfig.value("stored_part_material_bytes", std::uint64_t{0});
+  require(!canonicalLayout || manifest.has_value());
   NativePreparedCanonicalPublication publication;
   publication.canonicalManifestJson = read("business-root");
   publication.manifestDigest = nativePlanningDigest(publication.canonicalManifestJson);
@@ -741,12 +745,32 @@ nativeOpenStoredPreparedModel(const NativeStoredModelHandle& handle,
   std::map<ndn::Name, PartInventory> parts;
   if (manifest) {
     const auto metaPrefix = objects.publication().rootName.getPrefix(-1);
+    std::size_t nextBundleId = 0;
     for (const auto& part : manifest->parts) {
       const auto prefix = part.root.getPrefix(-1);
       require(part.producer == handle.producer && part.root[-1] == ndn::name::Component("root") &&
               !metaPrefix.isPrefixOf(prefix) && !prefix.isPrefixOf(metaPrefix) &&
               parts.emplace(prefix, PartInventory{&part}).second);
+      if (!canonicalLayout)
+        continue;
+      require(part.materialBytes <= partBudget &&
+              part.objectCount <= bundles.size() - nextBundleId);
+      const auto firstId = "material-bundle-" + std::to_string(nextBundleId);
+      const auto end = nextBundleId + part.objectCount;
+      const auto lastId = "material-bundle-" + std::to_string(end - 1);
+      require(part.objectIdRanges == std::vector<std::string>{firstId + ".." + lastId});
+      auto coverage = NativeJson::array();
+      while (nextBundleId < end) {
+        control.requireActive();
+        const auto id = "material-bundle-" + std::to_string(nextBundleId++);
+        const auto object = bundles.find(nativeStoredModelObjectName(prefix, id));
+        require(object != bundles.end());
+        coverage.push_back({id, object->second.size, object->second.digest});
+      }
+      if (part.catalogDigest != nativePlanningDigest(nativeCanonicalJson(coverage)))
+        throw std::invalid_argument("DI_STORED_PREPARATION_PART_COVERAGE_DIGEST");
     }
+    require(!canonicalLayout || nextBundleId == bundles.size());
     for (const auto& item : parts) {
       for (auto parent = item.first.getPrefix(-1); parent.size() >= handle.producer.size();
            parent = parent.getPrefix(-1))

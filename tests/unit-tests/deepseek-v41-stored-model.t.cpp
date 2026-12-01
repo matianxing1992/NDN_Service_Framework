@@ -1174,6 +1174,36 @@ BOOST_AUTO_TEST_CASE(CanonicalMultipartPublicationResumesAndReopensWithoutSource
     BOOST_CHECK_EQUAL(digestOf(material), receipt.plaintextDigest);
   }
 
+  auto wrongCoverage = meta;
+  wrongCoverage.parts.front().catalogDigest = digestOf("unrelated authenticated coverage");
+  wrongCoverage.parts.front().coverageDigest = wrongCoverage.parts.front().catalogDigest;
+  const auto invalidPrefix = ndn::Name(sealed.producer).append("invalid-model").appendVersion(1);
+  const auto index = nativeLoadStoredModelCatalog(sealed, secondIo);
+  auto inputs = readAllObjects(sealed, index, secondIo);
+  auto root = nativeParseJson(std::string(inputs.at("business-root").begin(),
+                                         inputs.at("business-root").end()));
+  for (const auto& [id, field] : {std::pair{"material-manifest", "materialManifestDataName"},
+       {"material-receipt", "materialReceiptDataName"},
+       {"prepared-metadata", "preparedMetadataDataName"}}) {
+    root["metadata"][field] = nativeStoredModelObjectName(invalidPrefix, id)
+      .toUri(ndn::name::UriFormat::CANONICAL);
+  }
+  inputs.at("business-root") = bytesOf(nativeCanonicalJson(root));
+  inputs.at(STORED_MODEL_MANIFEST_OBJECT_ID) = bytesOf(nativeEncodeStoredModelManifest(wrongCoverage));
+  auto input = inputs.begin();
+  auto invalid = nativePublishStoredModel(keys, sealed.producer, sealed.repository, invalidPrefix,
+    loadedCatalog.model.descriptor.modelDigest(), index.catalogId(), index.manifestId(),
+    [&]() -> std::optional<NativeStoredModelInput> {
+      if (input == inputs.end()) return std::nullopt;
+      const auto item = input++;
+      return NativeStoredModelInput{item->first, std::move(item->second)};
+    }, secondIo);
+  invalid.handle.parts = sealed.parts;
+  BOOST_CHECK_EXCEPTION(nativeOpenStoredPreparedModel(invalid.handle, secondIo, control),
+    std::invalid_argument, [](const auto& error) {
+      return std::string(error.what()) == "DI_STORED_PREPARATION_PART_COVERAGE_DIGEST";
+    });
+
   DiskRepository readyRepo(scratch.path() / "repo");
   auto readyIo = readyRepo.io();
   std::filesystem::remove(handlePath);
