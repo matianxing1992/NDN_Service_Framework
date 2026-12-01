@@ -14,6 +14,10 @@ cudaError_t ndnsf_deepseek_fp8_gemm_cuda(const unsigned char*, const unsigned ch
                                          const unsigned char*, const unsigned char*, float*,
                                          std::uint64_t, std::uint64_t, std::uint64_t,
                                          cudaStream_t);
+cudaError_t ndnsf_deepseek_fp4_gemm_cuda(const unsigned char*, const unsigned char*,
+                                         const unsigned char*, const unsigned char*, float*,
+                                         std::uint64_t, std::uint64_t, std::uint64_t,
+                                         cudaStream_t);
 cudaError_t ndnsf_deepseek_bf16_rank_sum_cuda(const void* const* partials, void* output,
                                               std::uint64_t elements, std::uint32_t ranks,
                                               cudaStream_t);
@@ -100,7 +104,38 @@ main()
                                  deviceOut, M, N, K, nullptr);
   }, 200);
 
-  // 3. BF16 rank reduction of 4 partials x 6144 elements.
+  // 3. Decode-shaped FP8/F4 GEMMs: M=4, N=2048, K=2048.
+  constexpr std::uint64_t DM = 4, DN = 2048, DK = 2048;
+  std::vector<unsigned char> da(DM * DK, 0x38), db8(DK * DN, 0x38);
+  std::vector<unsigned char> daScales(DM * DK / 32, 127), db8Scales(DK / 32 * DN / 32, 127);
+  unsigned char *dA = nullptr, *dB8 = nullptr, *dAS = nullptr, *dB8S = nullptr;
+  float* dOut = nullptr;
+  cudaMalloc(&dA, da.size());
+  cudaMalloc(&dB8, db8.size());
+  cudaMalloc(&dAS, daScales.size());
+  cudaMalloc(&dB8S, db8Scales.size());
+  cudaMalloc(&dOut, DM * DN * sizeof(float));
+  cudaMemcpy(dA, da.data(), da.size(), cudaMemcpyHostToDevice);
+  cudaMemcpy(dB8, db8.data(), db8.size(), cudaMemcpyHostToDevice);
+  cudaMemcpy(dAS, daScales.data(), daScales.size(), cudaMemcpyHostToDevice);
+  cudaMemcpy(dB8S, db8Scales.data(), db8Scales.size(), cudaMemcpyHostToDevice);
+  const auto fp8DecodeMs = timeMs([&] {
+    ndnsf_deepseek_fp8_gemm_cuda(dA, dB8, dAS, dB8S, dOut, DM, DN, DK, nullptr);
+  }, 100);
+
+  std::vector<unsigned char> db4(DK * DN / 2, 0x22);
+  std::vector<unsigned char> db4Scales((DK / 32) * DN, 127);
+  unsigned char* dB4 = nullptr;
+  unsigned char* dB4S = nullptr;
+  cudaMalloc(&dB4, db4.size());
+  cudaMalloc(&dB4S, db4Scales.size());
+  cudaMemcpy(dB4, db4.data(), db4.size(), cudaMemcpyHostToDevice);
+  cudaMemcpy(dB4S, db4Scales.data(), db4Scales.size(), cudaMemcpyHostToDevice);
+  const auto fp4DecodeMs = timeMs([&] {
+    ndnsf_deepseek_fp4_gemm_cuda(dA, dB4, dAS, dB4S, dOut, DM, DN, DK, nullptr);
+  }, 100);
+
+  // 4. BF16 rank reduction of 4 partials x 6144 elements.
   constexpr std::uint64_t ELEMENTS = 6144;
   constexpr std::uint32_t RANKS = 4;
   std::vector<void*> buffers;
@@ -130,10 +165,23 @@ main()
   cudaFree(deviceAScales);
   cudaFree(deviceBScales);
   cudaFree(deviceOut);
+  cudaFree(dA);
+  cudaFree(dB8);
+  cudaFree(dAS);
+  cudaFree(dB8S);
+  cudaFree(dB4);
+  cudaFree(dB4S);
+  cudaFree(dOut);
   for (auto buffer : buffers) cudaFree(buffer);
   cudaFree(tablePointers);
   cudaFree(sumOut);
-  std::printf("KERNEL_BENCH engram_gather_ms=%.6f fp8_gemm_ms=%.6f bf16_reduce_ms=%.6f\n",
-              gatherMs, gemmMs, reduceMs);
+  const auto gflops = [] (double ms, double m, double n, double k) {
+    return ms > 0 ? (2.0 * m * n * k / 1e9) / (ms / 1e3) : 0.0;
+  };
+  std::printf("KERNEL_BENCH engram_gather_ms=%.6f fp8_gemm_ms=%.6f bf16_reduce_ms=%.6f "
+              "fp8_decode_4x2048x2048_ms=%.6f fp4_decode_4x2048x2048_ms=%.6f "
+              "fp8_decode_gflops=%.2f fp4_decode_gflops=%.2f\n",
+              gatherMs, gemmMs, reduceMs, fp8DecodeMs, fp4DecodeMs,
+              gflops(fp8DecodeMs, 4, 2048, 2048), gflops(fp4DecodeMs, 4, 2048, 2048));
   return 0;
 }
