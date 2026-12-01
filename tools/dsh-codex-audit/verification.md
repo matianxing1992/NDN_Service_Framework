@@ -4,12 +4,13 @@
   `basis.conversation.focus` key. A missing key or a legacy `focused` key returns
   the explicit `本快照未包含输入统计` fallback, never
   `旧记录未保存输入统计`. `node --test test/snapshot.test.js` covers both the
-  normal and legacy shapes (5/5); `npm test` is 124/124.
+  normal and legacy shapes (5/5); `npm test` is 125/125; `test/audit-panel-conversation.test.js` covers the panel
 - `createSnapshot` always writes `basis.conversation.focus` and both `focus.txt`
   and the prompt use the same describer, so a correctly generated snapshot shows
   the focused event count, byte count, seq range and omission note; a non-omitted
   focused window now states `未省略` for parity with the background section, and
-  the panel's `conversationInput` string states it too.
+  the panel's `conversationInput` string states it too, and the panel test covers
+  both the non-omitted and omitted focused branches.
 - Live activation gap: the installed 0.2.21 package could not be activated in the
   running Host; `plugin_manager set_bundle` returned
   `HMR transactions cannot be nested`, so snapshots generated before a Host
