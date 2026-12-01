@@ -339,7 +339,9 @@ export class AuditManager {
         remedy: error.remedy ?? '检查执行记录后重试。' };
       if (['CODEX_AUTH', 'CODEX_QUOTA', 'CODEX_MODEL', 'CODEX_SELECTION_MISMATCH',
         'CODEX_NOT_FOUND', 'CODEX_CLI_UNSUPPORTED', 'CODEX_PROVIDER_CONFIG',
-        'CODEX_PROVIDER_ENV_MISSING'].includes(error.code)) {
+        'CODEX_PROVIDER_ENV_MISSING', 'DSH_MODEL_UNAVAILABLE', 'MISSING_CREDENTIAL',
+        'UNAUTHENTICATED', 'PERMISSION_DENIED', 'RESOURCE_EXHAUSTED', 'QUOTA_EXCEEDED',
+        'MODEL_NOT_FOUND', 'INVALID_CONFIG'].includes(error.code)) {
         const current = this.state.sessions[sessionId];
         if (current) { current.enabled = false; current.nextDue = null; }
       }

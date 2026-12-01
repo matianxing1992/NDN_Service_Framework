@@ -259,6 +259,9 @@ export default class CodexAudit extends TypertRemoteService {
     const agent = this.ctx.agents.get(id);
     if (!agent) return false;
     if (agent.status === 'running') return true;
+    // Scheduled audits must fire while the operator is away; an idle loaded
+    // session with automatic auditing enabled is eligible.
+    if (this.manager.settings(id).enabled) return true;
     const settings = this.manager.settings(id).guard;
     if (!settings?.enabled) return false;
     try {
