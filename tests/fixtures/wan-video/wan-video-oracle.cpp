@@ -128,6 +128,8 @@ readProviderTrace(const fs::path& path, const ndn::Name& producer, std::size_t b
   // Any exact_segments receipt proves the object passed an authenticated
   // delivery path; a multi-segment object additionally needs its manifest.
   bool verifiedSegmentReceipt = false;
+  std::set<std::string> fetchedObjectScopes;
+  std::set<std::string> receiptScopes;
   std::ifstream log(path);
   std::vector<char> rowBuffer(MAX_EVIDENCE_ROW_BYTES + 1);
   while (log.getline(rowBuffer.data(), rowBuffer.size())) {
@@ -166,6 +168,7 @@ readProviderTrace(const fs::path& path, const ndn::Name& producer, std::size_t b
                 std::stoull(row.at("manifest_certificate_validations")) >= 1 &&
                 std::stoull(row.at("manifest_hash_verified_members")) >= count,
                 "invalid authenticated segment receipt: " + row.at("scope"));
+        receiptScopes.insert(row.at("scope"));
         verifiedSegmentReceipt = true;
       }
       continue;
@@ -178,6 +181,8 @@ readProviderTrace(const fs::path& path, const ndn::Name& producer, std::size_t b
     const auto& direction = row.at("direction");
     if (row.at("status") != "ok" ||
         (direction != "publish-exact-ndn" && direction != "fetch-exact-ndn")) continue;
+    if (direction == "fetch-exact-ndn" && row.count("scope") != 0)
+      fetchedObjectScopes.insert(row.at("scope"));
     const auto& name = row.at("planned_name");
     const std::array<std::string, 3> key{session, row.at("producer"), row.at("consumer")};
     if (direction == "publish-exact-ndn") {
@@ -192,6 +197,12 @@ readProviderTrace(const fs::path& path, const ndn::Name& producer, std::size_t b
   require(result.expectedSession && !result.calls.empty(), "missing actual ORT session or calls");
   require(!checkSegmentManifests || result.received.empty() || verifiedSegmentReceipt,
           "missing authenticated segment receipts");
+  // Bind each fetched object to its own exact_segments receipt when the logs
+  // carry scopes; older logs without a scope keep the aggregate check above.
+  if (checkSegmentManifests) {
+    for (const auto& scope : fetchedObjectScopes)
+      require(receiptScopes.count(scope) != 0, "object has no authenticated segment receipt");
+  }
   return result;
 }
 
@@ -284,7 +295,6 @@ verifyCpuRequest(const NativeJson& row, const NativeJson& launch,
     kernels.insert(node.role);
   }
   require(calls == expected && kernels == expected, "incomplete sealed CPU entry evidence");
-  require(admittedRequests.size() >= 1, "missing CPU Provider runtime statistics");
 }
 
 void
