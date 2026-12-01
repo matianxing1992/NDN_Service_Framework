@@ -1588,22 +1588,13 @@ def run_scenario(ndn, output: Path, processes: List[Dict[str, Any]],
     }
     seed_events = store_by_repo[REPO_A_ID]
     replication_events = store_by_repo[REPO_B_ID]
-    # The client picks the transport by payload size: one STORE when the object fits a
-    # chunk, otherwise STORE_RANGE chunks plus one COMMIT_RANGES. This fixture is well
-    # under a chunk, so requiring the ranged path made the check unsatisfiable no
-    # matter what the client did. The seed's STORE count also cannot stand in for a
-    # commit, because the publish intent query uses that same STORE service.
-    def wrote_data(events):
-        return any(event["operation"] in {"STORE", "STORE_RANGE"} for event in events)
-
-    def committed(events):
-        return (any(event["operation"] == "COMMIT_RANGES" for event in events) or
-                any(event["operation"] == "STORE" for event in events))
-
     if (any(event["requester"] != USER for event in seed_events) or
-            not wrote_data(seed_events) or
+            not any(event["operation"] == "STORE" for event in seed_events) or
+            not any(event["operation"] == "STORE_RANGE" for event in seed_events) or
+            sum(event["operation"] == "COMMIT_RANGES" for event in seed_events) != 1 or
             any(event["requester"] != REPO_A_PROVIDER for event in replication_events) or
-            not wrote_data(replication_events) or not committed(replication_events)):
+            not any(event["operation"] == "STORE_RANGE" for event in replication_events) or
+            sum(event["operation"] == "COMMIT_RANGES" for event in replication_events) != 1):
         raise RuntimeError(
             "explicit archive STORE/STORE_RANGE/COMMIT_RANGES trace did not bind "
             "the user seed and selected Repo A replication")
