@@ -1,0 +1,186 @@
+diff --git a/examples/DI_NativeRequester.cpp b/examples/DI_NativeRequester.cpp
+index f3b38194..280004ac 100644
+--- a/examples/DI_NativeRequester.cpp
++++ b/examples/DI_NativeRequester.cpp
+@@ -616,15 +616,19 @@ void
+ validateWanPlacement(const ptree& text, const ptree& denoiser, const ptree& decoder,
+                      const std::map<std::string, std::string>& providerByRole)
+ {
+-  std::array<std::vector<std::size_t>, 3> degrees;
+-  std::array<std::vector<ndn::Name>, 3> providers;
++  const std::vector<std::size_t> single{1}, tp{2}, pp{1, 1};
++  const std::vector<std::size_t> ppTp{1, 2}, tpPp{2, 1}, vaePp{1, 1, 1};
+   const std::array<const ptree*, 3> components{&text, &denoiser, &decoder};
++  std::array<std::vector<std::size_t>, 3> allDegrees;
++  std::array<std::vector<ndn::Name>, 3> allProviders;
+   for (std::size_t i = 0; i < components.size(); ++i) {
++    std::vector<std::size_t> degrees;
++    std::vector<ndn::Name> providers;
+     std::set<ndn::Name> unique;
+     for (const auto& stage : components[i]->get_child(
+            "catalog.splitter.step_template_v2.stage_layout")) {
+       const auto& roles = stage.second.get_child("unit_role_ids");
+-      degrees[i].push_back(roles.size());
++      degrees.push_back(roles.size());
+       for (const auto& role : roles) {
+         const auto mapping = providerByRole.find(role.second.get_value<std::string>());
+         if (mapping == providerByRole.end())
+@@ -632,23 +636,31 @@ validateWanPlacement(const ptree& text, const ptree& denoiser, const ptree& deco
+         ndn::Name provider(mapping->second);
+         if (provider.empty() || !unique.insert(provider).second)
+           throw std::invalid_argument("Wan component requires distinct Provider identities");
+-        providers[i].push_back(std::move(provider));
++        providers.push_back(std::move(provider));
+       }
+     }
++    if (degrees != single && degrees != tp && degrees != pp &&
++        !(i == 1 && (degrees == ppTp || degrees == tpPp)) &&
++        !(i == 2 && degrees == vaePp))
++      throw std::invalid_argument(
++        "Wan component placements do not form a supported generation layout");
++    allDegrees[i] = std::move(degrees);
++    allProviders[i] = std::move(providers);
++  }
++  // Single and tensor-parallel generations execute the same Provider set for
++  // every component: a mixed placement would silently split one generation
++  // across unrelated Provider pairs. Pipeline (and Hybrid) layouts keep their
++  // component-specific stage mapping and may use an independent three-stage
++  // VAE, so they are validated per component above.
++  const auto sameProviders = [&] {
++    return allProviders[0] == allProviders[1] && allProviders[0] == allProviders[2];
++  };
++  if ((allDegrees[0] == single && allDegrees[1] == single && allDegrees[2] == single) ||
++      (allDegrees[0] == tp && allDegrees[1] == tp && allDegrees[2] == tp)) {
++    if (!sameProviders())
++      throw std::invalid_argument(
++        "Wan component placements must share the same Provider identities");
+   }
+-  const std::vector<std::size_t> tp{2}, pp{1, 1};
+-  const std::vector<std::size_t> single{1};
+-  if (degrees[0] == single && degrees[1] == single && degrees[2] == single &&
+-      providers[0] == providers[1] && providers[0] == providers[2])
+-    return;
+-  if (degrees[0] == tp && degrees[1] == tp && degrees[2] == tp &&
+-      providers[0] == providers[1] && providers[0] == providers[2])
+-    return;
+-  if (degrees[0] == pp && degrees[2] == pp &&
+-      (degrees[1] == pp || degrees[1] == std::vector<std::size_t>{1, 2} ||
+-       degrees[1] == std::vector<std::size_t>{2, 1}))
+-    return;
+-  throw std::invalid_argument("Wan component placements do not form a supported generation layout");
+ }
+ 
+ void
+diff --git a/tests/fixtures/wan-video/wan-video-oracle.cpp b/tests/fixtures/wan-video/wan-video-oracle.cpp
+index cc76f06f..35774812 100644
+--- a/tests/fixtures/wan-video/wan-video-oracle.cpp
++++ b/tests/fixtures/wan-video/wan-video-oracle.cpp
+@@ -191,11 +191,50 @@ verifyCudaRequest(const NativeJson& row, const NativeJson& process,
+           "incomplete sealed CUDA entry evidence");
+ }
+ 
++void
++verifyCpuRequest(const NativeJson& row, const NativeJson& launch,
++                 const std::set<std::pair<std::string, std::string>>& admittedRequests)
++{
++  const auto evidence = executionEvidenceFromJson(row.at("finalExecutionEvidence").dump());
++  const auto role = row.at("role").get<std::string>();
++  const auto artifact = evidence.artifactDigests.find(role);
++  require(evidence.runnerKind == RunnerKind::OnnxRuntimeCpu && evidence.deviceKind == "cpu" &&
++          evidence.realCompute && !evidence.cpuFallbackUsed &&
++          evidence.loadCompleted && evidence.warmupCompleted && evidence.executionCompleted &&
++          evidence.requestId == row.at("requestId") && evidence.attemptEpoch == 1 &&
++          evidence.providerName == row.at("provider") &&
++          evidence.providerBootId == row.at("providerBootId") &&
++          evidence.planDigest == row.at("planDigest") &&
++          evidence.modelDigest == row.at("admittedModelDigest") &&
++          evidence.roles == std::vector<std::string>{role} &&
++          artifact != evidence.artifactDigests.end() &&
++          artifact->second == row.at("admittedArtifactDigest"),
++          "CPU request, device or artifact evidence mismatch");
++  const auto entries = row.at("sealedComputeEntries").get<std::vector<std::string>>();
++  const std::set<std::string> expected(entries.begin(), entries.end());
++  std::set<std::string> calls, kernels;
++  require(!expected.empty() && expected.size() == entries.size(), "missing sealed CPU entries");
++  for (const auto& metrics : row.at("runtimeMetrics")) {
++    for (const auto& step : metrics.at("stepBackendExecutions")) {
++      if (step.at("operation") != "CALL_SUBGRAPH") continue;
++      require(step.at("completed") == true, "incomplete CPU entry call");
++      calls.insert(step.at("entryId").get<std::string>());
++    }
++  }
++  for (const auto& node : evidence.getNodeProviderAssignments()) {
++    if (!node.modelNode) continue;
++    require(!node.nodeName.empty() && node.provider == "CPUExecutionProvider",
++            "model node executed outside the CPU EP");
++    kernels.insert(node.role);
++  }
++  require(calls == expected && kernels == expected, "incomplete sealed CPU entry evidence");
++}
++
+ void
+ readProviderStatistics(DeploymentEvidence& result, const fs::path& statistics,
+                        const std::string& provider, const NativeJson& launch,
+                        std::size_t byteLimit, const std::string& uuid = "",
+-                       const std::string& visibility = "")
++                       const std::string& visibility = "", bool cpuExpected = false)
+ {
+   require(fs::file_size(statistics) <= byteLimit, "Provider statistics exceed fixture budget");
+   std::ifstream stats(statistics);
+@@ -218,7 +257,10 @@ readProviderStatistics(DeploymentEvidence& result, const fs::path& statistics,
+               {"role", row.at("role")}, {"planDigest", row.at("planDigest")}}).second,
+             "Provider completion or artifact binding");
+     admittedRequests.emplace(request, artifact);
+-    if (!uuid.empty()) {
++    if (cpuExpected) {
++      verifyCpuRequest(row, launch, admittedRequests);
++    }
++    else if (!uuid.empty()) {
+       verifyCudaRequest(row, launch.at(launch.contains("namespace_proof") ?
+                                       "namespace_proof" : "proof"),
+                         uuid, visibility, admittedRequests);
+@@ -252,11 +294,23 @@ readSlurmDeployment(const NativeJson& state, const NativeJson& config, const fs:
+     const auto id = actor.at("id").get<std::string>();
+     const auto provider = actor.at("identity").get<std::string>();
+     const auto& receipt = receipts.at(id);
+-    const auto uuid = oracle::validateGpuAdmission(root, state, config, actor, receipt);
+-    require(!requireDistinctGpuNodes || nodes.insert(actor.at("node").get<std::string>()).second,
+-            "Wan checkpoint Providers require distinct nodes");
+-    require(uuid.size() == 1 && devices.insert(uuid.front()).second,
+-            "Wan Providers require distinct devices");
++    const auto backend = actor.at("parameters").value(
++      "offer-backend", std::string("onnxruntime-cuda"));
++    const auto& providerDevices = actor.at("resources").at("gpu_devices");
++    std::string uuid;
++    if (backend == "onnxruntime-cpu") {
++      require(providerDevices.empty(), "CPU Wan Provider must not bind a GPU");
++      require(receipt.at("gpu_visibility").get<std::string>().empty(),
++              "CPU Wan Provider must not report GPU visibility");
++    }
++    else {
++      const auto admission = oracle::validateGpuAdmission(root, state, config, actor, receipt);
++      require(!requireDistinctGpuNodes || nodes.insert(actor.at("node").get<std::string>()).second,
++              "Wan checkpoint Providers require distinct nodes");
++      require(admission.size() == 1 && devices.insert(admission.front()).second,
++              "Wan Providers require distinct devices");
++      uuid = admission.front();
++    }
+     const auto launches = receipt.at("launches");
+     const auto launch = std::find_if(launches.begin(), launches.end(),
+                                      [&] (const auto& row) { return row.at("id") == id; });
+@@ -265,10 +319,12 @@ readSlurmDeployment(const NativeJson& state, const NativeJson& config, const fs:
+     const auto runtime = root / "actors" / id / "runtime" / config.at("deployment_id").get<std::string>();
+     const auto statistics = actor.at("parameters").value(
+       "statistics-file", (runtime / (id + "-statistics.jsonl")).string());
+-    readProviderStatistics(result, statistics, provider, *launch, statisticsByteLimit, uuid.front(),
+-                           receipt.at("gpu_visibility").get<std::string>());
++    readProviderStatistics(result, statistics, provider, *launch, statisticsByteLimit, uuid,
++                           receipt.at("gpu_visibility").get<std::string>(),
++                           backend == "onnxruntime-cpu");
+     result.traces.emplace(provider, readProviderTrace(runtime / (id + ".log"),
+-                                                    ndn::Name(provider), logByteLimit, true));
++                                                    ndn::Name(provider), logByteLimit,
++                                                    backend != "onnxruntime-cpu"));
+   }
+   return result;
+ }
