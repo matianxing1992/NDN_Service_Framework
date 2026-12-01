@@ -7,6 +7,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-generation-feedback.hpp"
 
+#include <onnx/onnx_pb.h>
 #include <openssl/evp.h>
 
 #include <algorithm>
@@ -2035,6 +2036,324 @@ bindDeepSeekV41GenerationFeedback(NativeExecutionPlan& plan,
   bindNativeGenerationFeedback(plan, topology, tokenInputName, requestId, attempt,
                                providerByRole);
   plan.validateSteps();
+}
+
+NativeExecutionPlan
+nativeCompileDeepSeekV41RankPlan(
+  const std::vector<std::uint8_t>& canonicalBytes, const NativeOnnxGraphInspection& source,
+  const DeepSeekV41Facts& facts,
+  const NativeCanonicalRolePreparer::NodeMap& nodeMapping,
+  const NativeJson& rankSource, const std::vector<std::pair<std::string, std::uint64_t>>& stageEnds,
+  const std::string& stateSuccessorMap, const std::string& serviceName,
+  const NativeRequestControl& control)
+{
+  control.requireActive();
+  require(rankSource.at("digest") == nativePlanningDigest(canonicalBytes.data(),
+                                                          canonicalBytes.size()) &&
+          rankSource.at("canonical_graph_digest") == source.canonicalIdentity.graphDigest &&
+          rankSource.at("canonical_initializer_digest") == source.canonicalIdentity.initializerDigest,
+          "rank source identity differs from the inspected graph");
+  const auto mode = requireString(rankSource, "rank source", "parallel_layout");
+  const bool tensorParallel = mode == "tp" || mode == "tp-ep";
+  const bool expertParallel = mode == "ep" || mode == "tp-ep";
+  require(tensorParallel || expertParallel, "rank source has an unknown parallel layout");
+  require(!stageEnds.empty() && !serviceName.empty(), "rank plan has no stages or service");
+
+  NativeExecutionPlan plan;
+  plan.serviceName = serviceName;
+  plan.modelName = facts.modelName;
+  plan.modelFamily = "deepseek";
+  plan.modelFormat = "onnx";
+  plan.plannerKind = "native-deepseek-rank";
+  plan.stepPlanVersion = NATIVE_STEP_PLAN_VERSION_V2;
+  plan.tensorDegree = 2;
+  std::vector<std::size_t> stageByLayer;
+  std::set<std::string> stageNames;
+  for (const auto& [name, end] : stageEnds) {
+    const auto begin = stageByLayer.size();
+    require(!name.empty() && stageNames.insert(name).second &&
+            end > begin && end <= facts.layerCount, "rank plan has an invalid stage range");
+    if (begin != 0) nativeValidateDeepSeekCut(facts, begin);
+    const auto digest = nativePlanningDigest(nativeCanonicalJson(NativeJson{
+      {"graph", source.canonicalIdentity.graphDigest}, {"mode", mode}, {"begin", begin}, {"end", end}
+    }));
+    NativeStageLayout stage{name, digest, {nativeDeepSeekRankRole(name, 2, 0),
+                                           nativeDeepSeekRankRole(name, 2, 1)}};
+    plan.roles.insert(plan.roles.end(), stage.unitRoleIds.begin(), stage.unitRoleIds.end());
+    stageByLayer.resize(end, plan.stageLayout.size());
+    plan.stageLayout.push_back(std::move(stage));
+  }
+  require(stageByLayer.size() == facts.layerCount, "rank stages do not cover the model");
+
+  const auto metadata = nativeParseJson(source.graphMetadataJson);
+  const auto& nodes = metadata.at("nodes");
+  const auto& producers = metadata.at("tensorProducers");
+  const auto& consumers = metadata.at("tensorConsumers");
+  const auto inputs = metadata.at("inputs").get<std::set<std::string>>();
+  const auto outputs = metadata.at("outputs").get<std::set<std::string>>();
+  require(nodes.size() == source.graph.nodes.size() &&
+          rankSource.at("node_count") == nodes.size(), "rank source has an invalid node count");
+  onnx::ModelProto canonical;
+  require(canonicalBytes.size() <= static_cast<std::size_t>(std::numeric_limits<int>::max()) &&
+          canonical.ParseFromArray(canonicalBytes.data(), static_cast<int>(canonicalBytes.size())) &&
+          canonical.functions_size() == 0 &&
+          static_cast<std::size_t>(canonical.graph().node_size()) == nodes.size(),
+          "rank source is not the inspected canonical ONNX graph");
+  const auto isBuiltin = [&](std::uint64_t ordinal, const char* op) {
+    const auto& node = canonical.graph().node(static_cast<int>(ordinal));
+    return node.domain().empty() && node.attribute_size() == 0 && node.op_type() == op;
+  };
+  std::vector<std::uint64_t> layerByNode(nodes.size());
+  for (const auto& semantic : checkedSemanticNodes(facts, source.graph, nodeMapping)) {
+    for (const auto node : semantic.ordinals) layerByNode.at(node) = semantic.layer;
+  }
+
+  struct Group
+  {
+    std::size_t stage;
+    std::size_t rank;
+    std::set<std::uint64_t> nodes;
+    std::vector<std::string> orderedSumInputs;
+    std::set<std::string> stateInputs;
+    std::set<std::string> stateOutputs;
+    const NativeJson* branch = nullptr;
+  };
+  constexpr auto UNASSIGNED = std::numeric_limits<std::size_t>::max();
+  std::vector<std::size_t> groupByNode(nodes.size(), UNASSIGNED);
+  std::vector<Group> groups;
+  const auto newGroup = [&](std::size_t stage, std::size_t rank) {
+    groups.push_back(Group{stage, rank, {}, {}, {}, {}, nullptr});
+    return groups.size() - 1;
+  };
+  const auto assign = [&](std::uint64_t node, std::size_t group, std::uint64_t layer) {
+    require(node < nodes.size() && layerByNode.at(node) == layer &&
+            groupByNode.at(node) == UNASSIGNED, "rank phase repeats or crosses a node owner");
+    groupByNode.at(node) = group;
+    groups.at(group).nodes.insert(node);
+  };
+  std::set<std::pair<std::uint64_t, std::string>> requiredPhases;
+  for (const auto& layer : facts.layers) {
+    if (tensorParallel) {
+      requiredPhases.emplace(layer.index, "attention");
+      requiredPhases.emplace(layer.index, "shared-expert");
+      if (layer.indexSource) requiredPhases.emplace(layer.index, "index-score");
+    }
+    if (expertParallel) requiredPhases.emplace(layer.index, "routed-experts");
+  }
+  const auto& phases = rankSource.at("parallel_phases");
+  require(phases.is_array() && phases.size() == requiredPhases.size(),
+          "rank source does not cover its required phases");
+  for (const auto& phase : phases) {
+    control.requireActive();
+    requireExactKeys(phase, "rank phase", {"layer", "phase", "ranks", "sum_node_index", "output"});
+    const auto layer = requireUint(phase, "rank phase", "layer", true);
+    const auto operation = requireString(phase, "rank phase", "phase");
+    require(requiredPhases.erase({layer, operation}) == 1, "rank phase is repeated or unexpected");
+    const auto stage = stageByLayer.at(layer);
+    const auto sum = requireUint(phase, "rank phase", "sum_node_index", false);
+    const auto sumGroup = newGroup(stage, 0);
+    assign(sum, sumGroup, layer);
+    const auto& add = nodes.at(sum);
+    require(isBuiltin(sum, "Add") && add.at("opType") == "Add" &&
+            add.at("inputs").size() == 2 && add.at("outputs").size() == 1 &&
+            add.at("outputs").at(0) == phase.at("output"), "rank reduction is not the source Add");
+    const auto& ranks = phase.at("ranks");
+    require(ranks.is_array() && ranks.size() == 2, "rank phase needs two ordered branches");
+    for (std::size_t rank = 0; rank < ranks.size(); ++rank) {
+      const auto& branch = ranks.at(rank);
+      requireExactKeys(branch, "rank branch", {"rank", "node_indices", "partial", "inputs", "outputs"});
+      require(branch.at("rank") == rank && add.at("inputs").at(rank) == branch.at("partial"),
+              "rank branch has an invalid contribution order");
+      const auto ids = branch.at("node_indices").get<std::vector<std::uint64_t>>();
+      require(!ids.empty() && std::is_sorted(ids.begin(), ids.end()) && ids.back() < sum,
+              "rank branch has an invalid node selection");
+      const auto group = newGroup(stage, rank);
+      groups.at(group).branch = &branch;
+      for (const auto node : ids) assign(node, group, layer);
+      const auto partial = branch.at("partial").get<std::string>();
+      require(groups.at(group).nodes.count(producers.at(partial).get<std::uint64_t>()) == 1,
+              "rank contribution is not produced by its branch");
+      groups.at(sumGroup).orderedSumInputs.push_back(partial);
+    }
+  }
+
+  std::vector<std::size_t> common(plan.stageLayout.size(), UNASSIGNED);
+  for (std::uint64_t node = 0; node < nodes.size(); ++node) {
+    control.requireActive();
+    const auto layer = layerByNode.at(node);
+    const auto stage = stageByLayer.at(layer);
+    if (groupByNode.at(node) == UNASSIGNED) {
+      if (common.at(stage) == UNASSIGNED) common.at(stage) = newGroup(stage, 0);
+      assign(node, common.at(stage), layer);
+    }
+    else if (!groups.at(groupByNode.at(node)).orderedSumInputs.empty()) {
+      common.at(stage) = UNASSIGNED;
+    }
+  }
+
+  const auto successors = parseNativeStateSuccessorMap(stateSuccessorMap);
+  std::set<std::string> claimedInputs;
+  for (const auto& [input, output] : successors) {
+    control.requireActive();
+    require(inputs.count(input) == 1 && outputs.count(output) == 1,
+            "rank state pair does not name physical graph ports");
+    const auto& uses = consumers.at(input);
+    require(!uses.empty(), "rank state input is unused");
+    const auto owner = groupByNode.at(uses.front().get<std::uint64_t>());
+    auto& group = groups.at(owner);
+    require(group.orderedSumInputs.empty() &&
+            std::all_of(uses.begin(), uses.end(), [&](const auto& at) {
+              return groupByNode.at(at.template get<std::uint64_t>()) == owner;
+            }), "rank state input crosses CALL owners");
+    const auto alias = producers.at(output).get<std::uint64_t>();
+    const auto& node = nodes.at(alias);
+    require(isBuiltin(alias, "Identity") && node.at("opType") == "Identity" &&
+            node.at("inputs").size() == 1 && node.at("outputs").size() == 1,
+            "rank state successor needs an explicit output alias");
+    const auto computed = node.at("inputs").at(0).get<std::string>();
+    require(groupByNode.at(producers.at(computed).get<std::uint64_t>()) == owner &&
+            groups.at(groupByNode.at(alias)).stage == group.stage,
+            "rank state successor crosses CALL owners");
+    groups.at(groupByNode.at(alias)).nodes.erase(alias);
+    group.nodes.insert(alias);
+    groupByNode.at(alias) = owner;
+    group.stateInputs.insert(input);
+    group.stateOutputs.insert(output);
+    claimedInputs.insert(input);
+  }
+  const auto& tokenInput = facts.generation.tokenInputName;
+  require(inputs.count(tokenInput) == 1 && claimedInputs.insert(tokenInput).second &&
+          claimedInputs == inputs, "rank source contains an undeclared epoch input");
+
+  std::vector<NativeSourceRegionBoundary> boundaries(groups.size());
+  std::map<std::string, std::uint64_t> firstNodeByStep;
+  plan.steps.resize(groups.size());
+  for (std::size_t index = 0; index < groups.size(); ++index) {
+    control.requireActive();
+    const auto& group = groups.at(index);
+    require(!group.nodes.empty(), "rank plan contains an empty CALL");
+    auto& step = plan.steps.at(index);
+    step.unitId = plan.stageLayout.at(group.stage).unitRoleIds.at(group.rank);
+    step.stepId = step.unitId + "/step/" + std::to_string(index);
+    firstNodeByStep.emplace(step.stepId, *group.nodes.begin());
+    const bool isCall = group.orderedSumInputs.empty();
+    step.operation = isCall ? "CALL_SUBGRAPH" : "SUM";
+    if (isCall) {
+      step.artifactEntry = step.stepId;
+      step.onnxNodeIndices.assign(group.nodes.begin(), group.nodes.end());
+      step.localStateSlots.assign(group.stateInputs.begin(), group.stateInputs.end());
+    }
+    std::uint64_t lo = facts.layerCount;
+    std::uint64_t hi = 0;
+    for (const auto node : group.nodes) {
+      lo = std::min(lo, layerByNode.at(node));
+      hi = std::max(hi, layerByNode.at(node) + 1);
+    }
+    step.sourceLayers = {lo, hi};
+    auto& frontier = boundaries.at(index);
+    frontier = inspectNativeSourceBoundary(source.graph, metadata, group.nodes, {},
+                                          [&] { control.requireActive(); });
+    if (group.branch != nullptr) {
+      const auto portNames = [](const auto& ports) {
+        std::vector<std::string> result;
+        for (const auto& [name, port] : ports) result.push_back(name);
+        return result;
+      };
+      require(group.branch->at("inputs") == portNames(frontier.inputs) &&
+              group.branch->at("outputs") == portNames(frontier.outputs),
+              "rank branch frontier differs from the inspected graph");
+    }
+    for (const auto& name : group.stateInputs) {
+      require(frontier.inputs.erase(name) == 1, "rank state input is missing from its CALL");
+    }
+    for (const auto& name : group.stateOutputs) {
+      require(frontier.outputs.erase(name) == 1, "rank state successor is missing from its CALL");
+    }
+  }
+
+  const auto slot = [&](const NativeAssemblyTensorContractV3& port) {
+    require(!port.shape.empty() && (port.dtype == "float32" || port.dtype == "int64" ||
+            port.dtype == "bool"), "rank graph port '" + port.name + "' has no supported type");
+    for (const auto& dimension : port.shape) {
+      const auto* symbol = std::get_if<std::string>(&dimension);
+      require(symbol != nullptr ? *symbol == "seq" : std::get<std::int64_t>(dimension) > 0,
+              "rank graph port '" + port.name + "' has an unresolved dimension");
+    }
+    return NativeStepSlotSpec{port.name, port.dtype, port.shape, slotLayoutDigest(port),
+                              "LOCAL_STEP", {}, {}};
+  };
+  for (std::size_t index = 0; index < plan.steps.size(); ++index) {
+    control.requireActive();
+    auto& step = plan.steps.at(index);
+    const auto& group = groups.at(index);
+    const auto& frontier = boundaries.at(index);
+    for (const auto& [name, port] : frontier.outputs) step.outputSlots.push_back(slot(port));
+    const auto appendInput = [&](const NativeAssemblyTensorContractV3& port) {
+      auto input = slot(port);
+      const auto producer = producers.find(port.name);
+      if (producer == producers.end()) {
+        require(port.name == tokenInput, "rank CALL has an unauthorized epoch input");
+        input.source = "EPOCH_INPUT";
+      }
+      else {
+        const auto owner = groupByNode.at(producer->get<std::uint64_t>());
+        const auto& upstream = plan.steps.at(owner);
+        require(boundaries.at(owner).outputs.count(port.name) == 1,
+                "rank CALL uses a non-exported producer port");
+        input.producerStepId = upstream.stepId;
+        input.producerSlotId = port.name;
+        if (upstream.unitId != step.unitId) {
+          input.source = "REMOTE_STEP";
+          NativeDependencySpec edge;
+          edge.keyScope = "deepseek-rank-" + std::to_string(plan.dependencies.size());
+          edge.dependencyId = edge.keyScope;
+          edge.producers = {upstream.unitId};
+          edge.consumers = {step.unitId};
+          edge.topicPrefix = "/NDNSF/DI/DeepSeekV41/Rank";
+          edge.objectNameTemplate = "{producerProvider}/NDNSF/DI/DeepSeekV41/Rank/"
+                                    "{sessionId}/{producerRole}/{keyScope}/{sequence}";
+          edge.tensors = {port.name};
+          edge.operationKind = step.operation == "SUM" ? "TENSOR_PARTIAL" : "ACTIVATION";
+          edge.useNdnsfDataV1 = true;
+          edge.producerStepId = upstream.stepId;
+          edge.producerSlotId = port.name;
+          edge.consumerStepId = step.stepId;
+          edge.consumerSlotId = port.name;
+          plan.dependencies.push_back(std::move(edge));
+        }
+      }
+      step.inputSlots.push_back(std::move(input));
+    };
+    if (group.orderedSumInputs.empty()) {
+      for (const auto& [name, port] : frontier.inputs) appendInput(port);
+    }
+    else {
+      require(frontier.inputs.size() == 2 && frontier.outputs.size() == 1,
+              "rank SUM has an invalid frontier");
+      const auto& output = step.outputSlots.front();
+      for (const auto& name : group.orderedSumInputs) {
+        const auto& port = frontier.inputs.at(name);
+        require(port.dtype == "float32" && output.dtype == port.dtype && output.shape == port.shape,
+                "rank SUM would need an unsupported conversion or broadcast");
+        appendInput(port);
+      }
+    }
+  }
+  // The Provider walks its role's subsequence in order. A valid DAG alone is
+  // insufficient because a later local CALL cannot satisfy an earlier step.
+  std::sort(plan.steps.begin(), plan.steps.end(), [&](const auto& left, const auto& right) {
+    return firstNodeByStep.at(left.stepId) < firstNodeByStep.at(right.stepId);
+  });
+  for (const auto& step : plan.steps) {
+    for (const auto& input : step.inputSlots) {
+      if (!input.producerStepId.empty())
+        require(firstNodeByStep.at(input.producerStepId) < firstNodeByStep.at(step.stepId),
+                "rank step needs a future source group");
+    }
+  }
+  plan.validateSteps();
+  control.requireActive();
+  return plan;
 }
 
 } // namespace ndnsf::di::deepseek

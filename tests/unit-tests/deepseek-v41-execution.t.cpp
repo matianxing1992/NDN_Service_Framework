@@ -33,6 +33,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/OnnxRuntimeModelRunner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/OnnxRuntimeSessionCache.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxRecipeAssembler.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/onnx/native-onnx-entry-extraction.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalPreparationCatalog.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
@@ -3819,6 +3820,158 @@ BOOST_AUTO_TEST_CASE(DeepSeekToySharedExpertCallReducesBothRankPartials)
       }
     }
   }
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_AUTO_TEST_SUITE(Spec273DeepSeekRankPlan)
+
+BOOST_AUTO_TEST_CASE(CompilesThePhysicalToyIntoTypedRankCallsAndReductions)
+{
+  const auto& root = toyReference().generatedRoot;
+  const auto loadNativeJson = [&](const char* filename) {
+    const auto bytes = readFile(root / filename);
+    return nativeParseJson(std::string(bytes.begin(), bytes.end()));
+  };
+  const auto rankSource = loadNativeJson("catalog-files.json").at("source");
+  BOOST_REQUIRE_EQUAL(rankSource.at("parallel_layout").get<std::string>(), "tp-ep");
+  const auto catalog = loadNativeJson("catalog-pp.json");
+  const auto facts = DeepSeekV41Facts::fromJson(nativeCanonicalJson(catalog.at("deepseek_v41")));
+  const auto mapping = catalog.at("node_mapping").get<NativeCanonicalRolePreparer::NodeMap>();
+  NativeCanonicalSource canonical;
+  canonical.modelBytes = readFile(root / "deepseek_v41_toy_source_t03.onnx");
+  const auto descriptor = fixture::completeModel(
+    {MODEL_NAME, digestOf("physical-rank-toy"), digestOf("physical-rank-semantics"),
+     rankSource.at("canonical_graph_digest").get<std::string>(), "onnx", "fp32",
+     "deepseek-v41", "1"});
+  const auto assembly = assemblyControl();
+  const auto inspection = inspectNativeOnnxSourceGraph(canonical, descriptor, assembly);
+  const auto generation = loadNativeJson("generation-options.json");
+  const auto successorMap = generation.at("stateSuccessorMap").get<std::string>();
+  const NativeRequestControl control{"/fixture/deepseek-rank", 1, assembly.deadline, [] {
+    return false;
+  }};
+  using StageEnds = std::vector<std::pair<std::string, std::uint64_t>>;
+  const StageEnds twoStages{{ROLE0, 4}, {ROLE1, 8}};
+  const auto compile = [&](const NativeJson& layout, const StageEnds& stages,
+                           const std::string& states) {
+    return deepseek::nativeCompileDeepSeekV41RankPlan(canonical.modelBytes, inspection,
+      facts, mapping, layout, stages, states, "/fixture/rank-generation", control);
+  };
+  const auto plan = compile(rankSource, twoStages, successorMap);
+  BOOST_REQUIRE_EQUAL(plan.roles.size(), 4);
+  BOOST_REQUIRE_EQUAL(plan.stageLayout.size(), 2);
+  for (const auto& stage : plan.stageLayout) BOOST_CHECK_EQUAL(stage.degree(), 2);
+  std::set<std::uint64_t> callNodes;
+  std::set<std::string> stateOwners;
+  std::map<std::string, const NativeExecutionStepSpec*> sums;
+  std::map<std::string, const NativeExecutionStepSpec*> byStep;
+  for (const auto& step : plan.steps) {
+    byStep.emplace(step.stepId, &step);
+    if (step.operation == "SUM") {
+      BOOST_REQUIRE_EQUAL(step.outputSlots.size(), 1);
+      BOOST_CHECK(step.onnxNodeIndices.empty());
+      BOOST_CHECK(step.artifactEntry.empty());
+      BOOST_CHECK(sums.emplace(step.outputSlots.front().slotId, &step).second);
+      continue;
+    }
+    for (const auto node : step.onnxNodeIndices) BOOST_CHECK(callNodes.insert(node).second);
+    for (const auto& state : step.localStateSlots) BOOST_CHECK(stateOwners.insert(state).second);
+  }
+  BOOST_CHECK_EQUAL(callNodes.size() + sums.size(), inspection.graph.nodes.size());
+  BOOST_CHECK_EQUAL(stateOwners.size(), parseNativeStateSuccessorMap(successorMap).size());
+  const auto& phases = rankSource.at("parallel_phases");
+  BOOST_REQUIRE_EQUAL(sums.size(), phases.size());
+  for (const auto& phase : phases) {
+    const auto sum = sums.at(phase.at("output").get<std::string>());
+    BOOST_REQUIRE_EQUAL(sum->inputSlots.size(), 2);
+    const auto layer = phase.at("layer").get<std::uint64_t>();
+    const auto& stage = plan.stageLayout.at(layer < 4 ? 0 : 1);
+    BOOST_CHECK_EQUAL(sum->unitId, stage.unitRoleIds.front());
+    for (std::size_t rank = 0; rank < 2; ++rank) {
+      const auto& input = sum->inputSlots.at(rank);
+      const auto source = byStep.at(input.producerStepId);
+      const auto& recorded = phase.at("ranks").at(rank);
+      BOOST_CHECK_EQUAL(source->unitId, stage.unitRoleIds.at(rank));
+      BOOST_CHECK_EQUAL(input.producerSlotId, recorded.at("partial").get<std::string>());
+      BOOST_CHECK(source->onnxNodeIndices ==
+                  recorded.at("node_indices").get<std::vector<std::uint64_t>>());
+      BOOST_CHECK_EQUAL(input.source, rank == 0 ? "LOCAL_STEP" : "REMOTE_STEP");
+    }
+  }
+  BOOST_CHECK(std::any_of(plan.dependencies.begin(), plan.dependencies.end(), [&] (const auto& e) {
+    return e.producers.front() == plan.stageLayout.at(0).unitRoleIds.front() &&
+           e.consumers.front() == plan.stageLayout.at(1).unitRoleIds.front() &&
+           e.producerSlotId == "role1.epoch_input.h" && e.useNdnsfDataV1;
+  }));
+  const auto oneStage = compile(rankSource, {{FULL_ROLE, 8}}, successorMap);
+  BOOST_CHECK_EQUAL(oneStage.roles.size(), 2);
+  BOOST_CHECK_EQUAL(oneStage.steps.size(), plan.steps.size() - 1);
+
+  auto wrong = rankSource;
+  auto& first = wrong.at("parallel_phases").at(0);
+  first.at("ranks").at(1).at("node_indices") = first.at("ranks").at(0).at("node_indices");
+  BOOST_CHECK_THROW(compile(wrong, twoStages, successorMap), std::invalid_argument);
+  wrong = rankSource;
+  wrong.at("parallel_phases").at(0).at("ranks").at(1).at("inputs").erase(0);
+  BOOST_CHECK_THROW(compile(wrong, twoStages, successorMap), std::invalid_argument);
+  BOOST_CHECK_THROW(compile(rankSource, twoStages, successorMap.substr(successorMap.find(',') + 1)),
+                    std::invalid_argument);
+
+  // Exercise the provider's canonical extraction for the built plan, including
+  // its real state-bearing CALLs and its dependency inputs from virtual SUMs.
+  NativeSelectionProjectionV3 projection;
+  projection.plan = plan;
+  auto& role = projection.assembly;
+  role.selectedRole = plan.stageLayout.front().unitRoleIds.front();
+  role.tensorParallelDegree = 2;
+  role.maxNodes = inspection.graph.nodes.size();
+  std::set<std::uint64_t> owned;
+  std::size_t calls = 0;
+  for (const auto& step : plan.steps) {
+    if (step.unitId != role.selectedRole || step.operation != "CALL_SUBGRAPH") continue;
+    owned.insert(step.onnxNodeIndices.begin(), step.onnxNodeIndices.end());
+    ++calls;
+  }
+  role.nodeIndices.assign(owned.begin(), owned.end());
+  const auto frontier = inspectNativeSourceBoundary(inspection.graph,
+    nativeParseJson(inspection.graphMetadataJson), owned, {}, assembly.requireActive);
+  for (const auto& [name, port] : frontier.inputs) role.expectedInputs.push_back(port);
+  for (const auto& [name, port] : frontier.outputs) role.expectedOutputs.push_back(port);
+  projection.generationContract.enabled = true;
+  projection.generationContract.stateSuccessorMap = successorMap;
+  projection.generationContract.stateInputNames =
+    generation.at("stateInputNames").get<std::vector<std::string>>();
+  projection.generationContract.stateOutputNames =
+    generation.at("stateOutputNames").get<std::vector<std::string>>();
+  const auto producer = deriveNativeCanonicalMaterialManifest(canonical, assembly);
+  const auto manifest = producer->canonicalJson();
+  NativeCanonicalSource selected;
+  selected.materialManifest =
+    parseNativeCanonicalMaterialManifest({manifest.begin(), manifest.end()});
+  const auto closure = selectNativeCanonicalMaterialPayloads(*selected.materialManifest,
+    role.nodeIndices, {}, assembly.requireActive);
+  for (const auto& payload : producer->payloads) {
+    if (closure.count(payload.payloadId) != 0) selected.materialPayloads.push_back(payload);
+  }
+  const auto roleBytes = materializeNativeCanonicalModel(selected, role.nodeIndices,
+    role.expectedInputs, role.expectedOutputs, assembly);
+  std::size_t verifiedEntries = 0;
+  std::size_t verifiedStateEntries = 0;
+  extractNativeOnnxEntryGraphs(projection, roleBytes, 0, assembly,
+    [&](const auto& call, const auto& bytes) {
+      onnx::ModelProto entry;
+      BOOST_REQUIRE(entry.ParseFromArray(bytes.data(), static_cast<int>(bytes.size())));
+      BOOST_CHECK_EQUAL(entry.graph().node_size(), call.onnxNodeIndices.size());
+      BOOST_CHECK_EQUAL(entry.graph().input_size(),
+                        call.inputSlots.size() + call.localStateSlots.size());
+      BOOST_CHECK_EQUAL(entry.graph().output_size(),
+                        call.outputSlots.size() + call.localStateSlots.size());
+      ++verifiedEntries;
+      if (!call.localStateSlots.empty()) ++verifiedStateEntries;
+    });
+  BOOST_CHECK_EQUAL(verifiedEntries, calls);
+  BOOST_CHECK_GT(verifiedStateEntries, 1U);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

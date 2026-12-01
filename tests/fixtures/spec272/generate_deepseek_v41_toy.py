@@ -427,6 +427,7 @@ class Builder:
         self.parallel_ports = {}
         self.tensor_parallel = parallel in ("tp", "tp-ep")
         self.expert_parallel = parallel in ("ep", "tp-ep")
+        self.parallel = self.tensor_parallel or self.expert_parallel
         self.parallel_phases = []
 
     def uniq(self, hint: str) -> str:
@@ -458,6 +459,8 @@ class Builder:
         return shard
 
     def note_parallel_port(self, name, dtype, shape):
+        if not self.parallel:
+            return
         port = (dtype, tuple(shape))
         if self.parallel_ports.setdefault(name, port) != port:
             raise ValueError(f"incompatible parallel port {name}")
@@ -862,6 +865,10 @@ def build_hc_mixes(b: Builder, layer: dict, x, tag: str):
     for _ in range(CFG["hc_sinkhorn_iters"]):
         matrix = b.div(matrix, b.reduce_sum(matrix, [2], keepdims=1))
         matrix = b.div(matrix, b.reduce_sum(matrix, [3], keepdims=1))
+    b.note_parallel_port(x, TensorProto.FLOAT, [1, "seq", HC, DIM])
+    b.note_parallel_port(pre, TensorProto.FLOAT, [1, "seq", HC])
+    b.note_parallel_port(post, TensorProto.FLOAT, [1, "seq", HC])
+    b.note_parallel_port(matrix, TensorProto.FLOAT, [1, "seq", HC, HC])
     return pre, post, matrix
 
 
@@ -1157,6 +1164,8 @@ def build_attention(b: Builder, layer: dict, x, start_pos, state, shared):
         pos_cols.append(b.where(valid, pos, b.i64(np.array([-1], np.int64))))
     keys_window = b.concat([b.unsqueeze(r, [1]) for r in key_rows], axis=1)  # [S,4,16]
     valid_window = b.concat([b.unsqueeze(v, [1]) for v in key_valids], axis=1)  # [S,4]
+    b.note_parallel_port(keys_window, TensorProto.FLOAT, ["seq", WIN, HEAD_DIM])
+    b.note_parallel_port(valid_window, TensorProto.BOOL, ["seq", WIN])
     window_pos = b.concat([b.unsqueeze(c, [1]) for c in pos_cols], axis=1)  # [S,4]
     diag = {"window_pos": b.unsqueeze(window_pos, [0]), "window_cursor": cursor_next}
     if not b.tensor_parallel:
@@ -1188,6 +1197,13 @@ def build_attention(b: Builder, layer: dict, x, start_pos, state, shared):
         else:
             compress_idx = shared["compress_idx"]
         diag["compress_len"] = shared["compress_len"]
+        b.note_parallel_port(shared["compress_len"], TensorProto.INT64, [1])
+        b.note_parallel_port(shared["compress_kv"], TensorProto.FLOAT,
+                             [1, max_comp(ratio), HEAD_DIM])
+        b.note_parallel_port(compress_idx, TensorProto.INT64, [1, "seq", IDX_TOPK])
+        if shared.get("candidates") is not None:
+            b.note_parallel_port(shared["candidates"], TensorProto.BOOL,
+                                 [1, "seq", CFG["max_seq_len"]])
         comp_buf = b.reshape(shared["compress_kv"], -1, HEAD_DIM)
         idx_clamped = b.max_(compress_idx, b.i64(np.array([0], np.int64)))
         keys_comp = b.gather(comp_buf, idx_clamped, axis=0)  # [1,S,3,16]
@@ -1472,6 +1488,10 @@ def build_artifact(artifact, store: WeightStore, *, layer_starts: list[int] | No
         if slot["layer"] is not None:
             layer_slots.setdefault(slot["layer"], {})[slot["kind"]] = slot["name"]
     start_pos = slot_names[(lo, "window_cursor")]
+    if b.parallel:
+        # One CALL owns the persistent port. Later CALLs consume its epoch projection.
+        start_pos = b.op("Identity", [start_pos])
+        b.note_parallel_port(start_pos, TensorProto.INT64, [1])
     if artifact["has_embed"]:
         h = b.gather(b.w("embed"), input_ids, axis=0)  # [1,S,64]
         h = b.expand(b.reshape(h, 1, b.dim_of(input_ids, 1), 1, DIM),
@@ -1576,6 +1596,7 @@ def build_artifact(artifact, store: WeightStore, *, layer_starts: list[int] | No
         succ_outputs.append((f"{prefix}.engram_tail.next", TensorProto.INT64,
                              [1, NGRAM - 1], tail_next))
     for name, dtype, shape, value in succ_outputs + diag_outputs:
+        b.note_parallel_port(value, dtype, shape)
         b.add_output(name, dtype, shape)
         b.op("Identity", [value], n_out=1)
         b.nodes[-1].output[0] = name

@@ -128,6 +128,9 @@ Spec 273 的两 rank 工件复用这套权重和参考。对每种 `tp`、`ep` �
 `export_catalog.py --generated <目录> --check`。生成的 `catalog-files.json` 记录每个归约
 的 ONNX 节点、两 rank 分支和类型化端口。检查程序以独立 NumPy 参考逐 epoch 比较分支部分和
 及归约输出，并核对原始权重切片和专家归属。这一批检查执行物理切分源图的完整 ONNX 计算。
+`spec273-toy-rank-plan` 原生检查使用 `tp-ep` 夹具。将生成目录放在
+`NDNSF_TEST_FIXTURE_ROOT/spec272/generated`，用现有 Waf 测试入口运行该 profile，
+验证两 rank 与四 rank 的 CALL 端口、状态归属和归约依赖。
 
 ## 3. ONNX I/O 与 state 合同
 

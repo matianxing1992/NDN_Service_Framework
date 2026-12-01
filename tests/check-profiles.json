@@ -318,6 +318,22 @@
         }
       ]
     },
+    "spec273-toy-rank-plan": {
+      "description": "Native CALL and SUM compilation for the generated Spec 273 tp-ep fixture.",
+      "targets": [
+        {
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "Spec273DeepSeekRankPlan/*"
+            ]
+          },
+          "target": "spec272-deepseek-execution"
+        }
+      ]
+    },
     "spec273": {
       "description": "Spec 273 DeepSeek-V4.1 full-model component checks: pure unit cases for C11/C12/C13/C14/C15 planning, validation and reference math; asset-free, no network, no cluster.",
       "targets": [

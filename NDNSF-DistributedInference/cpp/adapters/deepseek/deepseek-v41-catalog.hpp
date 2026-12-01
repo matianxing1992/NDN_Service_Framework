@@ -176,6 +176,19 @@ buildDeepSeekV41CatalogLayout(const NativeModelDescriptor& descriptor,
                               const NativeStateTensorMapping& stateMapping,
                               const NativeRequestControl& control);
 
+/** Compile physically partitioned rank graphs against the inspected canonical source.
+ * Stage ends are exclusive and must cover the model in order. The state map
+ * names the physical source input and successor pairs for this graph.
+ */
+NativeExecutionPlan
+nativeCompileDeepSeekV41RankPlan(
+  const std::vector<std::uint8_t>& canonicalBytes, const NativeOnnxGraphInspection& source,
+  const DeepSeekV41Facts& facts,
+  const NativeCanonicalRolePreparer::NodeMap& nodeMapping,
+  const NativeJson& rankSource, const std::vector<std::pair<std::string, std::uint64_t>>& stageEnds,
+  const std::string& stateSuccessorMap, const std::string& serviceName,
+  const NativeRequestControl& control);
+
 /** Facts-derived persistent state contract of one sealed DeepSeek-V4.1 layout.
  *
  * The names are the physical source boundary tensors the role assemblies bind,
