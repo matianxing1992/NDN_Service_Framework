@@ -5,7 +5,6 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/private-buffer-wiper.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/protected-kv-packets.hpp"
 
-#include "ndn-service-framework/ProducerDataNaming.hpp"
 #include "ndn-service-framework/ServiceUser.hpp"
 #include "ndnsf-distributed-repo/RepoClient.hpp"
 #include "ndnsf-distributed-repo/repo-client-compat.hpp"
@@ -190,12 +189,6 @@ NativeKvHandoffOwner::verifyAndPromote(std::shared_ptr<User> user,
     require(role.repoNode == target.repoNode && role.repoProvider == target.providerIdentity &&
       role.repoServicePrefix == target.servicePrefix, "handoff pinned Repo target changed");
     const repo::RepoArtifactTarget replica{role.repoNode, role.repoProvider, role.repoServicePrefix};
-    // A current checkpoint's role root is a signed manifest root, so its Producer scope
-    // is recoverable and the Owner claim is verified from the root downward. A pre-row
-    // role keeps its recorded name shape and its per-packet verifier.
-    const auto roleRoot = ndn::Name(role.rootName);
-    const bool manifestRoot = !roleRoot.empty() &&
-      roleRoot[-1] == ndn::name::Component("MANIFEST");
     const auto verifier = [context, producer = role.protection.producerPrefix](const ndn::Data& data) {
       context->current();
       const auto& wire = data.wireEncode();
@@ -215,27 +208,12 @@ NativeKvHandoffOwner::verifyAndPromote(std::shared_ptr<User> user,
     claim.maxPacketCount = limits.maxPacketCount;
     claim.maxPacketWireBytes = limits.maxPacketWireBytes;
     claim.maxManifestWireBytes = limits.maxManifestWireBytes;
-    if (manifestRoot) {
-      ndn_service_framework::SegmentManifestScope roleScope{
-        role.protection.producerPrefix, roleRoot.getPrefix(-1)};
-      const auto& encodedPrefix = roleScope.objectPrefix.wireEncode();
-      const auto binding = ndn_service_framework::makeNamingDigestComponent(
-        std::string(encodedPrefix.begin(), encodedPrefix.end()));
-      require(binding.value_size() == roleScope.bindingDigest.size(),
-        "handoff role manifest binding is malformed");
-      std::copy(binding.value_begin(), binding.value_end(), roleScope.bindingDigest.begin());
-      claim.segmentManifest =
-        std::make_shared<const ndn_service_framework::SegmentManifestScope>(roleScope);
-    }
     ownerRequest.ownerClaim = std::move(claim);
-    if (!manifestRoot) {
-      ownerRequest.verifyWire =
-        std::make_shared<const std::function<bool(const std::vector<uint8_t>&)>>(
-          [verifier](const std::vector<uint8_t>& wire) {
-            const ndn::Data packet{ndn::Block(ndn::span<const std::uint8_t>(wire.data(), wire.size()))};
-            return verifier(packet);
-          });
-    }
+    ownerRequest.verifyWire = std::make_shared<const std::function<bool(const std::vector<uint8_t>&)>>(
+      [verifier](const std::vector<uint8_t>& wire) {
+        const ndn::Data packet{ndn::Block(ndn::span<const uint8_t>(wire.data(), wire.size()))};
+        return verifier(packet);
+      });
     repo::RepoOperationOptions ownerOptions;
     ownerOptions.deadline = std::chrono::steady_clock::now() +
       std::chrono::milliseconds(std::max(1, context->remaining()));
