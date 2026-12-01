@@ -114,6 +114,12 @@ test('a transcript beyond the background budget still snapshots and states what 
     assert.equal(conversation.focus.omittedEvents, 0);
     assert.match(snapshot.prompt, /历史背景纳入/);
     assert.match(snapshot.prompt, /省略部分内容未知/);
+    assert.match(snapshot.prompt, /本期 focused 窗口 10 条，纳入/);
+    assert.match(snapshot.prompt, /seq 3001–3010|seq 3001-3010/);
+    assert.doesNotMatch(snapshot.prompt, /旧记录未保存输入统计/);
+    const focusText = await readFile(join(snapshot.path, '__audit_input__/focus.txt'), 'utf8');
+    assert.match(focusText, /本期 focused 窗口 10 条，纳入/);
+    assert.doesNotMatch(focusText, /旧记录未保存输入统计/);
     const conversationText = await readFile(join(snapshot.path, '__audit_input__/conversation.txt'), 'utf8');
     assert.match(conversationText, /被省略的旧事件不在快照内/);
     const first = await readFile(join(snapshot.path, '__audit_input__/conversation-0000.jsonl'), 'utf8');
