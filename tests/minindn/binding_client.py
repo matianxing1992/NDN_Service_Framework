@@ -145,7 +145,7 @@ def main() -> int:
         payload = args.source.read_bytes()
         digest = hashlib.sha256(payload).hexdigest()
         reference = ArtifactReference(
-            f"/spec192/e2e/{args.source.name}",
+            f"{args.user}/ARTIFACT/e2e/{args.source.name}",
             digest,
             len(payload),
             f"{args.user}/NDNSF/ARTIFACT/{digest}/root",

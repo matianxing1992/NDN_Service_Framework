@@ -183,7 +183,9 @@ makeReference(const fs::path& source, const std::string& publisher)
   const auto bytes = readBytes(source);
   const auto digest = sha256(bytes);
   repo::ArtifactReference reference;
-  reference.logicalName = "/spec192/e2e/" + source.filename().string();
+  // The reference must live under its own publisher namespace; the Repo rejects a
+  // logical name that belongs to another producer.
+  reference.logicalName = publisher + "/ARTIFACT/e2e/" + source.filename().string();
   reference.contentDigest = digest;
   reference.sizeBytes = bytes.size();
   reference.rootManifestName = publisher + "/NDNSF/ARTIFACT/" + digest + "/root";
