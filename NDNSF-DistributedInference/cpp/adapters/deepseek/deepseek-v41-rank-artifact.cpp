@@ -22,13 +22,29 @@ elementBytes(int dataType)
 {
   switch (dataType) {
     case onnx::TensorProto::FLOAT:
+    case onnx::TensorProto::INT32:
       return 4;
     case onnx::TensorProto::FLOAT16:
     case onnx::TensorProto::BFLOAT16:
+    case onnx::TensorProto::INT16:
       return 2;
+    case onnx::TensorProto::DOUBLE:
+    case onnx::TensorProto::INT64:
+      return 8;
+    case onnx::TensorProto::FLOAT8E4M3FN:
+    case onnx::TensorProto::FLOAT8E4M3FNUZ:
+    case onnx::TensorProto::FLOAT8E5M2:
+    case onnx::TensorProto::INT8:
+    case onnx::TensorProto::UINT8:
+    case onnx::TensorProto::BOOL:
+      return 1;
+    case onnx::TensorProto::INT4:
+    case onnx::TensorProto::UINT4:
+      throw std::invalid_argument(
+        "deepseek v41 rank artifact: packed sub-byte initializer needs explicit packing support");
     default:
       throw std::invalid_argument(
-        "deepseek v41 rank artifact: initializer dtype is not a supported float type");
+        "deepseek v41 rank artifact: initializer dtype is not a supported numeric type");
   }
 }
 

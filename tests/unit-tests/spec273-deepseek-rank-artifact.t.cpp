@@ -75,6 +75,24 @@ rows(std::size_t rowCount, std::size_t columns)
   return values;
 }
 
+
+std::vector<std::uint8_t>
+frozenModelWithDtype(int dataType, const std::vector<std::uint8_t>& bytes,
+                     const std::vector<std::int64_t>& dims)
+{
+  onnx::ModelProto model;
+  model.set_ir_version(7);
+  model.mutable_graph()->set_name("rank-artifact-fixture");
+  auto* initializer = model.mutable_graph()->add_initializer();
+  initializer->set_name("weight");
+  initializer->set_data_type(dataType);
+  for (const auto dimension : dims) initializer->add_dims(dimension);
+  initializer->set_raw_data(std::string(bytes.begin(), bytes.end()));
+  std::string wire;
+  BOOST_REQUIRE(model.SerializeToString(&wire));
+  return std::vector<std::uint8_t>(wire.begin(), wire.end());
+}
+
 } // namespace
 
 BOOST_AUTO_TEST_SUITE(Spec273DeepSeekRankArtifact)
@@ -295,6 +313,41 @@ BOOST_AUTO_TEST_CASE(ExternalDataInitializersAreInlinedBeforeSlicing)
     return std::vector<std::uint8_t>(file.begin(), file.begin() + 64);
   };
   BOOST_CHECK_THROW(nativeMaterializeRankOnnx(frozen, {{"weight", 0, 0, 1}}, shortLoader),
+                    std::invalid_argument);
+}
+
+
+BOOST_AUTO_TEST_CASE(ByteAlignedQuantizedInitializersSliceByRow)
+{
+  std::vector<std::uint8_t> fp8(4 * 32);
+  for (std::size_t index = 0; index < fp8.size(); ++index)
+    fp8[index] = static_cast<std::uint8_t>(index % 256);
+  DeepSeekV41RankInitializerSlice slice;
+  slice.name = "weight";
+  slice.dimension = 0;
+  slice.extent = 2;
+  slice.offset = 1;
+  const auto slices = std::vector<DeepSeekV41RankInitializerSlice>{slice};
+  const auto derived = nativeMaterializeRankOnnx(
+    frozenModelWithDtype(onnx::TensorProto::FLOAT8E4M3FN, fp8, {4, 32}), slices,
+    [] (const std::string&) { return std::vector<std::uint8_t>{}; });
+  onnx::ModelProto model;
+  BOOST_REQUIRE(model.ParseFromArray(derived.data(), static_cast<int>(derived.size())));
+  const auto& initializer = model.graph().initializer(0);
+  BOOST_CHECK_EQUAL(initializer.data_type(), onnx::TensorProto::FLOAT8E4M3FN);
+  BOOST_REQUIRE_EQUAL(initializer.dims_size(), 2);
+  BOOST_CHECK_EQUAL(initializer.dims(0), 2);
+  BOOST_CHECK_EQUAL(initializer.dims(1), 32);
+  BOOST_CHECK_EQUAL(initializer.raw_data().size(), 64u);
+  BOOST_CHECK(std::equal(initializer.raw_data().begin(), initializer.raw_data().end(),
+                         fp8.begin() + 32));
+
+  // Packed sub-byte FP4/INT4 material needs explicit packing semantics and must
+  // fail closed instead of being sliced as whole bytes.
+  BOOST_CHECK_THROW(nativeMaterializeRankOnnx(
+                      frozenModelWithDtype(onnx::TensorProto::INT4, std::vector<std::uint8_t>(16, 0),
+                                           {4, 32}), slices,
+                      [] (const std::string&) { return std::vector<std::uint8_t>{}; }),
                     std::invalid_argument);
 }
 
