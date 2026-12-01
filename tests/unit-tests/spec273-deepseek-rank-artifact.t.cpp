@@ -379,4 +379,42 @@ BOOST_AUTO_TEST_CASE(ByteAlignedQuantizedInitializersSliceByRow)
                     std::invalid_argument);
 }
 
+
+BOOST_AUTO_TEST_CASE(ScaleSlicesFollowTheWeightBlockAlignment)
+{
+  DeepSeekV41RankWeightPlan plan;
+  plan.rank = 1;
+  plan.slices.push_back(DeepSeekV41RankTensorSlice{"weight", false, 32, 64, 128, 0});
+  DeepSeekV41ScaleTensorSpec fp8Scale;
+  fp8Scale.name = "weight_scale";
+  fp8Scale.weightName = "weight";
+  fp8Scale.dimension = 0;
+  fp8Scale.unitsPerScale = 32;
+  fp8Scale.dims = {4, 8};
+  const auto scales = nativeRankArtifactScaleSlices(plan, {fp8Scale});
+  BOOST_REQUIRE_EQUAL(scales.size(), 1u);
+  BOOST_CHECK_EQUAL(scales.front().name, "weight_scale");
+  BOOST_CHECK_EQUAL(scales.front().dimension, 0u);
+  BOOST_CHECK_EQUAL(scales.front().offset, 1u);
+  BOOST_CHECK_EQUAL(scales.front().extent, 1u);
+
+  auto misaligned = plan;
+  misaligned.slices.front().begin = 16;
+  misaligned.slices.front().end = 48;
+  BOOST_CHECK_THROW(nativeRankArtifactScaleSlices(misaligned, {fp8Scale}),
+                    std::invalid_argument);
+
+  auto replicated = plan;
+  replicated.slices.front().replicated = true;
+  BOOST_CHECK(nativeRankArtifactScaleSlices(replicated, {fp8Scale}).empty());
+
+  auto outside = fp8Scale;
+  outside.dims = {1, 8};
+  BOOST_CHECK_THROW(nativeRankArtifactScaleSlices(plan, {outside}), std::invalid_argument);
+
+  auto missing = fp8Scale;
+  missing.weightName = "other";
+  BOOST_CHECK_THROW(nativeRankArtifactScaleSlices(plan, {missing}), std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
