@@ -24,10 +24,24 @@ scratch_real=$(readlink -f -- "$scratch" 2>/dev/null || true)
 [ -n "$scratch_real" ] && [ "$scratch_real" = "$scratch_input" ] || {
   echo COMPUTE_SCRATCH_SYMLINK_FORBIDDEN >&2; exit 3;
 }
-mkdir -p "$scratch/evidence"; apptainer version > "$scratch/evidence/apptainer-version.txt"
+scratch_fs=$(findmnt -n -o FSTYPE --mountpoint /tmp) || scratch_fs=
+case "$scratch_fs" in
+  ''|rootfs|ramfs|tmpfs|overlay)
+    echo COMPUTE_JOB_TMP_MOUNT_REQUIRED >&2; exit 3 ;;
+esac
+umask 077
+mkdir -p "$scratch/evidence"
+probe=$(mktemp "$scratch/.write-probe.XXXXXXXX")
+trap 'rm -f -- "$probe"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 {
-  findmnt -n -o TARGET,SOURCE,FSTYPE -T "$scratch"
+  findmnt -n -o TARGET,SOURCE,FSTYPE --mountpoint /tmp
+  findmnt -n -o TARGET,SOURCE,FSTYPE,FSROOT -T "$scratch"
   df -B1 --output=size,avail,target "$scratch"
+  dd if=/dev/zero of="$probe" bs=1M count=1 conv=fsync status=none
+  printf 'scratchWriteBytes=%s\n' "$(stat -c '%s' "$probe")"
 } > "$scratch/evidence/scratch-filesystem.txt"
+apptainer version > "$scratch/evidence/apptainer-version.txt"
 [ "$gpu_count" -gt 0 ] && nvidia-smi --query-gpu=index,uuid,name,memory.total,driver_version --format=csv,noheader,nounits > "$scratch/evidence/host-gpu.csv"
 printf 'gpuType=%s\ngpuCount=%s\nslurmJobGpus=%s\ncudaVisibleDevices=%s\n' "$gpu_type" "$gpu_count" "${SLURM_JOB_GPUS:-}" "${CUDA_VISIBLE_DEVICES:-}" > "$scratch/evidence/allocation.env"

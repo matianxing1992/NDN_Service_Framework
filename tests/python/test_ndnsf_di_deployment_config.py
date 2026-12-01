@@ -4234,6 +4234,9 @@ def test_normalized_wrapper_scopes_actual_cpu_mounts_and_stages_exact_image(node
     assert item['host_env']['APPTAINER_TMPDIR'] == item['host_env']['TMPDIR'] == str(job_tmp / 'tmp')
     assert item['host_env']['APPTAINER_CACHEDIR'] == str(job_tmp / 'cache')
     assert 'APPTAINER_WORKDIR' not in item['host_env']
+    workdir = Path(argv[argv.index('--workdir') + 1])
+    assert workdir.parent == Path(config['storage']['scratch_root']) / 'large-data'
+    assert workdir.stat().st_mode & 0o7777 == 0o700
     assert job_tmp.stat().st_mode & 0o7777 == 0o700
     assert 'TMPDIR=/tmp\n' in item['envfile']
     assert 'CUDA_VISIBLE_DEVICES=\n' in item['envfile']

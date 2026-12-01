@@ -30,8 +30,10 @@ full-file hashing and all inference run inside a Slurm compute allocation.
   `TMPDIR`, `APPTAINER_TMPDIR`, `APPTAINER_CACHEDIR` and contained temporary
   mounts before pulling, packing or checking an image. The application and
   base builders select these paths inside allocations. Keep sealed bases, final
-  SIFs and retained records in the owned project directory. Treat `/var/tmp` as
-  a read-only diagnostic location. [Apptainer 1.5 build environment](https://apptainer.org/docs/user/latest/build_env.html)
+  SIFs and retained records in the owned project directory. Treat the host's
+  `/var/tmp` as a read-only diagnostic location. For a manual contained run,
+  pass `--workdir` pointing to a private directory under the allocation's `/tmp`
+  so the image's `/tmp` and `/var/tmp` share that disk. [Apptainer 1.5 build environment](https://apptainer.org/docs/user/1.5/build_env.html) [Apptainer exec](https://apptainer.org/docs/user/1.5/cli/apptainer_exec.html)
 - Reuse a validated base and the existing locked workspace. If compilation
   completed and final packing alone failed, inspect the maintained
   `--builder-checkpoint` contract before recompiling. A checkpoint needs its

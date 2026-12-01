@@ -17,6 +17,11 @@ class SlurmNodeScriptsTest(unittest.TestCase):
             apptainer=fake_bin/"apptainer"
             apptainer.write_text("#!/bin/sh\n[ \"$1\" = version ]\necho fake-apptainer\n")
             apptainer.chmod(0o700)
+            findmnt=fake_bin/"findmnt"
+            findmnt.write_text("#!/bin/sh\ncase \"$3\" in\n"
+                               "  FSTYPE) echo xfs ;;\n"
+                               "  *) echo '/tmp /dev/nvme0n1[/701] xfs' ;;\nesac\n")
+            findmnt.chmod(0o700)
             target=Path(tempfile.mkdtemp(prefix="ndnsf-di-701-", dir="/tmp"))
             try:
                 r=subprocess.run(
@@ -27,8 +32,29 @@ class SlurmNodeScriptsTest(unittest.TestCase):
                     check=False)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertIn("fake-apptainer", (target/"evidence/apptainer-version.txt").read_text())
+                receipt = (target/"evidence/scratch-filesystem.txt").read_text()
+                self.assertIn("/dev/nvme0n1[/701]", receipt)
+                self.assertIn("scratchWriteBytes=1048576", receipt)
+                self.assertFalse(list(target.glob(".write-probe.*")))
             finally:
                 shutil.rmtree(target, ignore_errors=True)
+
+    def test_compute_preflight_rejects_missing_or_memory_backed_job_mount(self):
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="ndnsf-di-701-") as directory:
+            scratch = Path(directory)
+            findmnt = scratch / "findmnt"
+            env = {**os.environ, "PATH": f"{scratch}:{os.environ['PATH']}",
+                   "SLURM_JOB_ID": "701"}
+            for command in ("exit 1", "echo tmpfs", "echo overlay"):
+                findmnt.write_text(f"#!/bin/sh\n{command}\n")
+                findmnt.chmod(0o700)
+                result = subprocess.run(
+                    [str(ROOT / "preflight-compute.sh"), "--scratch", directory,
+                     "--gpu-type", "cpu", "--gpu-count", "0"],
+                    env=env, text=True, capture_output=True, check=False)
+                self.assertEqual(result.returncode, 3, result.stderr)
+                self.assertIn("COMPUTE_JOB_TMP_MOUNT_REQUIRED", result.stderr)
+                self.assertFalse((scratch / "evidence").exists())
 
     def test_compute_preflight_rejects_other_job_or_nested_scratch(self):
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="ndnsf-preflight-") as d:

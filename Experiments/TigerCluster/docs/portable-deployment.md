@@ -104,7 +104,7 @@ df 是整盘容量，配置的 cache max_bytes 是应用上限，两者都不是
 
 管理员确认计算作业内的 `/tmp` 绑定到该节点的 `/scratch/$SLURM_JOB_ID`，后端是约
 15 TB 的 NVMe。受影响节点的 `/var/tmp` 位于约 250 GB 的系统盘，管理员报告 NDNSF
-相关占用构成了当时所见的大部分用量。以每个 allocation 的挂载和剩余空间实测为准。
+相关文件约占当时所见用量的 90%。以每个 allocation 的挂载和剩余空间实测为准。
 `/var/tmp` 仅供只读盘点。镜像 staging、容器临时文件、每节点 spool、临时缓存和中间结果
 放在实际作业内私有的 `/tmp` 目录。模型、原始 Repo Data、已验证 SIF、控制配置和需跨作业
 保留的结果存放在项目拥有的 `/project/$USER/ndnsf-di/` 目录下。
@@ -112,7 +112,12 @@ df 是整盘容量，配置的 cache max_bytes 是应用上限，两者都不是
 Apptainer 的缓存和解包目录分别由 `APPTAINER_CACHEDIR` 和 `APPTAINER_TMPDIR` 指定，
 主机 `TMPDIR` 同样指向作业 scratch。`--containall` 配合位于该作业内的 `--workdir`，把
 容器自身的临时目录落到受控磁盘。`container.py` 在真正执行的节点为 Apptainer 和 trust
-probe 设置这些路径，SIF staging 继续校验原始 digest。 [Apptainer 1.5 构建环境](https://apptainer.org/docs/user/latest/build_env.html)
+probe 设置这些路径，SIF staging 继续校验原始 digest。同一节点后续作业从已验证的项目
+副本重新 staging。 [Apptainer 1.5 构建环境](https://apptainer.org/docs/user/1.5/build_env.html) [Apptainer exec](https://apptainer.org/docs/user/1.5/cli/apptainer_exec.html)
+
+原生大对象路径把 `libc tmpfile()` 使用的容器临时目录和 bulk spool 一并计入
+`storage.scratch_root` 的磁盘预算。提交此类 Tiger 作业时，将该根指向实际执行作业的
+私有 `/tmp`，在该节点记录挂载和容量。
 
 ### 节点本地 `/tmp` 与 `/var/tmp` 的选择（2026-11-29 实测）
 
@@ -147,9 +152,11 @@ df -B1 --output=size,avail /tmp /var/tmp
    默认只接受 `/tmp/ndnsf-di-*` 与 `/project/` 前缀；`/var/tmp`、`/home`、`/dev/shm`
    和相对路径一律以 `RUN_OUTPUT_ROOT_POLICY_INVALID` 拒绝，需要额外根时显式传
    `--allow <prefix>`。`--job-bound` 还要求路径内含当前 `SLURM_JOB_ID`。
-2. 在 child allocation 内逐节点检查实际 scratch 的 `findmnt`、`df -B1` 和可写性，再启动
-   pull、build 或 exec。计算 uncompressed rootfs、缓存、spool 和输出的同时峰值。最终
-   SIF 和可重用的大输入放在已核实配额的项目目录，以既有 hash/manifest 绑定重用。
+2. 在 child allocation 内逐节点检查 `/tmp` 是否为单独挂载、实际 scratch 的挂载来源、
+   `df -B1` 和有界写入，再启动 pull、build 或 exec。批处理的 `preflight-compute.sh`
+   把这些信息写入 `scratch-filesystem.txt`。GPU 探针也会核对容器内 `/tmp` 和 `/var/tmp`
+   能读到 job-local workdir 中的标记。计算解包后的 rootfs、缓存、spool 和输出的同时峰值。
+   最终 SIF 和可重用的大输入放在已核实配额的项目目录，以既有 hash/manifest 绑定重用。
 3. 诊断脚本不要默认开启 `--capture-fixture-trace`；它会按轨迹产生数十 GB 输出。
 4. 提交前按已有任务记录核对节点介质；itiger01 的 `/var/tmp` 是 tmpfs 这一事实早已记录，
    新脚本仍按旧模板写入即属于可避免的运维错误。

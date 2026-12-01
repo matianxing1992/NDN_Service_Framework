@@ -15,7 +15,8 @@ set -euo pipefail
 RUN_ID=@@RUN_ID@@
 scratch="/tmp/ndnsf-di-${SLURM_JOB_ID}-${RUN_ID}"
 staging="$scratch/evidence"
-mkdir -p "$staging" "@@LOG_ROOT@@"
+mkdir -p "@@LOG_ROOT@@"
+@@COMPUTE_PREFLIGHT@@ --scratch "$scratch" --gpu-type "@@GPU_TYPE@@" --gpu-count "@@GPU_COUNT@@"
 finish() {
   rc=$?
   trap - EXIT INT TERM
@@ -26,7 +27,6 @@ finish() {
   exit "$rc"
 }
 trap finish EXIT INT TERM
-@@COMPUTE_PREFLIGHT@@ --scratch "$scratch" --gpu-type "@@GPU_TYPE@@" --gpu-count "@@GPU_COUNT@@"
 @@RUN_CONTAINER@@ \
   --sif "@@SIF_PATH@@" \
   --sif-sha256 "@@SIF_SHA256@@" \

@@ -27,7 +27,8 @@ Keep credentials out of this skill and evidence.
 
 Tiger administrators confirmed that `/tmp` inside a compute allocation is
 bound to `/scratch/$SLURM_JOB_ID` on the node's NVMe disk (roughly 15 TB).
-`/var/tmp` uses node system storage and is available for read-only diagnosis.
+On the affected nodes, `/var/tmp` uses about 250 GB of node system storage.
+Use the host's `/var/tmp` only for read-only diagnosis.
 
 - Create private directories within the executing job's `/tmp` on every
   participating node. Put Apptainer pull/build intermediates, SIF staging,
@@ -37,8 +38,10 @@ bound to `/scratch/$SLURM_JOB_ID` on the node's NVMe disk (roughly 15 TB).
   Set Apptainer `--workdir` for contained execution so container `/tmp` and
   `/var/tmp` resolve to the job-owned backing store. Treat inherited temporary
   settings from login or owner jobs as untrusted on the compute node.
-- Verify `findmnt -T`, `df -B1` and a bounded write from the actual allocation
-  and keep the mount and capacity evidence with the existing run receipt.
+- Verify the `/tmp` mount with `findmnt`, check available bytes with `df -B1`,
+  and perform a bounded write on each participating node in the allocation.
+  The GPU probe also checks both contained temporary mounts against its
+  job-local workdir before running the NVIDIA diagnostics. Retain the receipt.
 - Keep sealed images, inputs, credentials, reusable caches and cross-job
   control/evidence in the owned `/project/$USER/ndnsf-di/` directory. Export
   required job-local results inside the child allocation before it exits.

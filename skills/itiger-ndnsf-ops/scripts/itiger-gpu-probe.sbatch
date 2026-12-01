@@ -13,6 +13,12 @@ umask 077
 mkdir -p "${PROBE_DIR}"
 exec > >(tee "${PROBE_DIR}/probe.log") 2>&1
 
+[[ "${SLURM_JOB_ID:-}" =~ ^[0-9]+$ ]] || { echo GPU_PROBE_REQUIRES_SLURM >&2; exit 3; }
+scratch_fs=$(findmnt -n -o FSTYPE --mountpoint /tmp) || scratch_fs=
+case "$scratch_fs" in
+  ''|rootfs|ramfs|tmpfs|overlay)
+    echo GPU_PROBE_JOB_TMP_MOUNT_REQUIRED >&2; exit 3 ;;
+esac
 scratch=$(mktemp -d "/tmp/ndnsf-di-${SLURM_JOB_ID}-gpu-probe.XXXXXXXX")
 result_file="${PROBE_DIR}/result.txt"
 
@@ -28,11 +34,12 @@ finish()
 }
 trap finish EXIT
 
-mkdir -p "${scratch}/cache" "${scratch}/tmp" "${scratch}/work"
+mkdir -p "${scratch}/cache" "${scratch}/tmp" "${scratch}/work"/{tmp,var_tmp}
 export APPTAINER_CACHEDIR="${scratch}/cache"
 export APPTAINER_TMPDIR="${scratch}/tmp"
-export APPTAINER_WORKDIR="${scratch}/work"
 export TMPDIR="$APPTAINER_TMPDIR"
+unset SINGULARITY_CACHEDIR SINGULARITY_TMPDIR SINGULARITY_WORKDIR
+unset APPTAINERENV_TMPDIR SINGULARITYENV_TMPDIR
 image="${scratch}/gpu-probe.sif"
 
 scontrol show job "${SLURM_JOB_ID}" -dd > "${PROBE_DIR}/slurm-job.txt"
@@ -60,8 +67,8 @@ command -v singularity
 singularity --version
 
 printf '%s\n' '=== COMPUTE NODE TMP ==='
-df -hT /tmp
-findmnt -T /tmp -o TARGET,SOURCE,FSTYPE,OPTIONS
+findmnt -T "$scratch" -o TARGET,SOURCE,FSTYPE,FSROOT
+df -B1 --output=size,avail,target "$scratch"
 dd if=/dev/zero of="${scratch}/write-test.bin" bs=1M count=64 conv=fsync status=none
 test "$(stat -c %s "${scratch}/write-test.bin")" -eq 67108864
 rm -f "${scratch}/write-test.bin"
@@ -71,8 +78,14 @@ printf '%s\n' '=== OCI TO SIF AND NVIDIA PASSTHROUGH ==='
 apptainer pull "${image}" "${CUDA_IMAGE}"
 sif_sha256="$(sha256sum "${image}" | awk '{print $1}')"
 printf 'OCI_SOURCE=%s\nSIF_SHA256=%s\n' "${CUDA_IMAGE}" "${sif_sha256}" | tee "${PROBE_DIR}/container.sha256"
-apptainer exec --nv --containall --env TMPDIR=/tmp "${image}" bash -lc '
+probe_name=".${scratch##*/}"
+touch "$scratch/work/tmp/$probe_name" "$scratch/work/var_tmp/$probe_name"
+apptainer exec --nv --cleanenv --containall --workdir "$scratch/work" \
+  --env TMPDIR=/tmp "${image}" bash -c '
   set -e
+  test "$TMPDIR" = /tmp
+  test -f "/tmp/$1" && test -f "/var/tmp/$1" || exit 3
+  echo CONTAINER_TMP_MOUNTS=PASS
   printf "CONTAINER_HOSTNAME=%s\n" "$(hostname)"
   test -e /dev/nvidiactl
   ls -1 /dev/nvidia* | head -20
@@ -82,7 +95,7 @@ apptainer exec --nv --containall --env TMPDIR=/tmp "${image}" bash -lc '
   test "${container_gpu_count}" -eq 1
   ldconfig -p | grep -E "libcuda\.so|libnvidia-ml\.so" | head -20
   echo CONTAINER_NVIDIA_TEST=PASS
-'
+' bash "$probe_name"
 
 printf 'PROBE_FINISHED_AT=%s\n' "$(date --iso-8601=seconds)"
 echo 'RESULT=PASS' | tee "${result_file}"

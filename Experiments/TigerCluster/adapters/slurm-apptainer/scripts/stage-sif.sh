@@ -10,9 +10,8 @@ case "$source_sif_bytes" in
   ''|*[!0-9]*) echo SIF_SIZE_INVALID >&2; exit 4 ;;
 esac
 # Hashing a multi-gigabyte SIF directly on project storage can exceed a short
-# Slurm preflight window. Stage it to node-local storage and retain one
-# verified copy per immutable digest. A job-specific scratch path alone would
-# force every D0/D1/D2 case on the same node to copy the same 4+ GB image again.
+# Slurm preflight window. Reuse one verified copy per digest within the job's
+# node-local /tmp. A later allocation stages the durable source again.
 sif_cache_key=${sif_sha#sha256:}
 case "$sif_cache_key" in
   ''|*[!0-9a-fA-F]*) echo SIF_DIGEST_INVALID >&2; exit 4 ;;

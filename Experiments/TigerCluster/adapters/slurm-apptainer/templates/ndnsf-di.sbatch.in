@@ -17,7 +17,8 @@ PROJECT_ROOT=@@PROJECT_ROOT@@
 SCRATCH_ROOT="/tmp/ndnsf-di-${SLURM_JOB_ID}-${RUN_ID}"
 EVIDENCE_ROOT=@@EVIDENCE_ROOT@@
 FINALIZER=@@FINALIZER@@
-mkdir -p "$SCRATCH_ROOT/evidence" "@@LOG_ROOT@@"
+mkdir -p "@@LOG_ROOT@@"
+@@COMPUTE_PREFLIGHT@@ --scratch "$SCRATCH_ROOT" --gpu-type @@GPU_TYPE@@ --gpu-count @@GPU_COUNT@@
 finish() {
   rc=$?
   trap - EXIT TERM INT
@@ -25,5 +26,4 @@ finish() {
   "$FINALIZER" --staging "$SCRATCH_ROOT/evidence" --destination "$EVIDENCE_ROOT" --run-id "$RUN_ID" --state "$state" --exit-code "$rc"
 }
 trap finish EXIT TERM INT
-@@COMPUTE_PREFLIGHT@@ --scratch "$SCRATCH_ROOT" --gpu-type @@GPU_TYPE@@ --gpu-count @@GPU_COUNT@@
 @@RUN_CONTAINER@@ --sif @@SIF_PATH@@ --sif-sha256 @@SIF_SHA256@@ --gpu-count @@GPU_COUNT@@ --project "$PROJECT_ROOT" --scratch "$SCRATCH_ROOT" --identity @@IDENTITY_ROOT@@ -- @@WORKLOAD@@
