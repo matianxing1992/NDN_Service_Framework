@@ -352,6 +352,11 @@ BOOST_AUTO_TEST_CASE(KernelAbiIsAttachedToTheRunnerSpec)
   BOOST_REQUIRE_EQUAL(spec.requiredCustomOpDomains.size(), 1u);
   BOOST_CHECK_EQUAL(spec.requiredCustomOpDomains.front(), "ndnsf.deepseek");
   BOOST_CHECK(spec.customOpsLibraryPath.empty());
+  BOOST_CHECK_EQUAL(spec.requiredCustomOpTypes.size(), 2u);
+  BOOST_CHECK_EQUAL(spec.requiredCustomOpTypes.front(),
+                    std::string("ndnsf.deepseek::") + toString(DeepSeekV41KernelKind::ENGRAM_GATHER));
+  BOOST_CHECK_EQUAL(spec.requiredCustomOpTypes.back(),
+                    std::string("ndnsf.deepseek::") + toString(DeepSeekV41KernelKind::FP8_GEMM));
 
   NativeModelRunnerSpec plain;
   nativeAttachKernelAbiCustomOps(plain, {});
@@ -397,6 +402,36 @@ BOOST_AUTO_TEST_CASE(SelectionRoleWireCarriesTheCustomOpDomains)
                     std::invalid_argument);
   BOOST_CHECK_THROW(nativeSelectionRoleV3FromJson("not-json", role.selectedRole),
                     std::exception);
+}
+
+
+BOOST_AUTO_TEST_CASE(RunnerLibraryDigestBindsTheSealedAbi)
+{
+  char path[] = "/tmp/spec273-custom-ops-XXXXXX";
+  const int fd = ::mkstemp(path);
+  BOOST_REQUIRE(fd >= 0);
+  const std::vector<std::uint8_t> bytes{0x7f, 'E', 'L', 'F', 1, 2, 3, 4};
+  BOOST_REQUIRE_EQUAL(::write(fd, bytes.data(), bytes.size()),
+                      static_cast<ssize_t>(bytes.size()));
+  ::close(fd);
+  const auto expected = nativePlanningDigest(bytes.data(), bytes.size());
+
+  NativeModelRunnerSpec spec;
+  spec.customOpsLibraryPath = path;
+  spec.requiredCustomOpDomains = {"ndnsf.deepseek"};
+  spec.customOpsLibraryDigest = expected;
+  BOOST_CHECK_EQUAL(nativeRunnerCustomOpsLibrary(spec), std::string(path));
+
+  spec.customOpsLibraryDigest = digest('0');
+  try {
+    (void)nativeRunnerCustomOpsLibrary(spec);
+    BOOST_FAIL("expected a digest mismatch");
+  }
+  catch (const std::invalid_argument& error) {
+    BOOST_CHECK(std::string(error.what()).find("DI_RUNNER_CUSTOM_OP_LIBRARY_DIGEST") !=
+                std::string::npos);
+  }
+  ::unlink(path);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

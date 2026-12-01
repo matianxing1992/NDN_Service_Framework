@@ -57,7 +57,11 @@ struct NativeModelRunnerSpec
   // explicit or comes from NDNSF_DI_CUSTOM_OPS_LIBRARY; a required domain without
   // a library fails before the session is created.
   std::string customOpsLibraryPath;
+  /** When set, the library file must hash to this canonical sha256 digest. */
+  std::string customOpsLibraryDigest;
   std::vector<std::string> requiredCustomOpDomains;
+  /** Custom op type names the sealed kernel ABI binds; recorded for admission. */
+  std::vector<std::string> requiredCustomOpTypes;
 };
 
 /** Resolve the custom-op library for one runner and fail closed when a required

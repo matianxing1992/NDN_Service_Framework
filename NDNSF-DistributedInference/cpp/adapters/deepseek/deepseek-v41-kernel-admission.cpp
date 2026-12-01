@@ -48,6 +48,11 @@ nativeAttachKernelAbiCustomOps(NativeModelRunnerSpec& spec,
                                const std::vector<DeepSeekV41KernelAbi>& abis)
 {
   spec.requiredCustomOpDomains = nativeRequiredCustomOpDomains(abis);
+  std::set<std::string> opTypes;
+  for (const auto& abi : abis) {
+    if (!abi.opType.empty()) opTypes.insert(abi.opType);
+  }
+  spec.requiredCustomOpTypes.assign(opTypes.begin(), opTypes.end());
 }
 
 DeepSeekV41KernelAdmission

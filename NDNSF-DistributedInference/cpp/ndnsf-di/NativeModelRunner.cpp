@@ -1,5 +1,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeModelRunner.hpp"
 
+#include <fstream>
+
 #include <cstdlib>
 #include <filesystem>
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPreparation.hpp"
@@ -34,6 +36,22 @@ nativeRunnerCustomOpsLibrary(const NativeModelRunnerSpec& spec)
   if (!std::filesystem::is_regular_file(path, error))
     throw std::invalid_argument(
       "DI_RUNNER_CUSTOM_OP_LIBRARY_INVALID: the custom-op library does not exist");
+  if (!spec.customOpsLibraryDigest.empty()) {
+    constexpr std::uintmax_t MAX_LIBRARY_BYTES = 256ULL << 20;
+    const auto size = std::filesystem::file_size(path, error);
+    if (error || size == 0 || size > MAX_LIBRARY_BYTES)
+      throw std::invalid_argument(
+        "DI_RUNNER_CUSTOM_OP_LIBRARY_INVALID: the custom-op library size is invalid");
+    std::ifstream stream(path, std::ios::binary);
+    std::vector<char> bytes(static_cast<std::size_t>(size));
+    if (!stream.read(bytes.data(), static_cast<std::streamsize>(bytes.size())))
+      throw std::invalid_argument(
+        "DI_RUNNER_CUSTOM_OP_LIBRARY_INVALID: the custom-op library cannot be read");
+    if (nativePlanningDigest(reinterpret_cast<const std::uint8_t*>(bytes.data()),
+                                  bytes.size()) != spec.customOpsLibraryDigest)
+      throw std::invalid_argument(
+        "DI_RUNNER_CUSTOM_OP_LIBRARY_DIGEST: the custom-op library digest differs from the ABI");
+  }
   return path;
 }
 
