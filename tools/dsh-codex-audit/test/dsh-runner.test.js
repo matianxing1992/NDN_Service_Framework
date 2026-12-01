@@ -82,3 +82,29 @@ test('DSH audit surfaces a missing provider credential without fallback', async 
     settings: { effort: DSH_DEFAULT_EFFORT },
   }), { code: 'MISSING_CREDENTIAL' });
 });
+
+test('DSH catalog keeps advertised models when metadata resolution fails', async () => {
+  const llm = {
+    listProviders: async () => [{ id: 'open-design', name: 'Open Design' }],
+    listModels: async () => [{ id: flash }, { id: 'glm-5.3-flashx', name: 'GLM' }],
+    resolveModelInfo: async () => { throw new Error('metadata temporarily unavailable'); },
+  };
+  const models = await readDshModels(llm);
+  assert.deepEqual(models.map(model => model.id), [
+    `dsh/open-design/${flash}`, 'dsh/open-design/glm-5.3-flashx',
+  ]);
+  assert.deepEqual(models[0].efforts, [DSH_DEFAULT_EFFORT]);
+  assert.equal(models[0].defaultEffort, DSH_DEFAULT_EFFORT);
+  assert.equal(models[0].label, 'DSV4.1F · Open Design');
+});
+
+test('DSH catalog tolerates an adapter without metadata helpers', async () => {
+  const llm = {
+    listProviders: () => Promise.resolve([{ id: 'late-provider' }]),
+    listModels: () => Promise.resolve([{ id: 'other', name: 'Other' }]),
+  };
+  const models = await readDshModels(llm);
+  assert.equal(models.length, 1);
+  assert.equal(models[0].id, 'dsh/late-provider/other');
+  assert.deepEqual(models[0].efforts, [DSH_DEFAULT_EFFORT]);
+});

@@ -28,19 +28,51 @@ const reportSchema = z.strictObject({ report: z.string().trim().min(1),
   }) });
 
 export async function readDshModels(llm) {
-  if (!llm) return [];
-  const groups = await Promise.allSettled(llm.listProviders().map(async provider => {
-    const models = await llm.listModels(provider.id);
-    const entries = await Promise.allSettled(models.map(async model => {
-      const resolved = await llm.resolveModelInfo(provider.id, model.id);
-      if (resolved.inputModalities && !resolved.inputModalities.includes('text')) return null;
-      const efforts = resolved.reasoning?.efforts.map(effort => effort.id) ?? [];
-      return { id: `dsh/${encodeURIComponent(provider.id)}/${encodeURIComponent(model.id)}`,
+  if (!llm || typeof llm.listProviders !== 'function') return [];
+  let providers;
+  try {
+    // The Host may expose either a synchronous array or a thenable; both are
+    // normal for a service under live reload.
+    providers = await llm.listProviders();
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(providers)) return [];
+  const groups = await Promise.allSettled(providers.map(async provider => {
+    if (!provider?.id) return [];
+    let models;
+    try {
+      models = await llm.listModels(provider.id);
+    } catch {
+      return [];
+    }
+    if (!Array.isArray(models)) return [];
+    const entries = [];
+    for (const model of models) {
+      if (!model?.id) continue;
+      // Model metadata is an optimisation, not a discovery gate. A provider
+      // that cannot resolve a model (older adapter, live reload, transient
+      // failure) must still contribute its advertised models with the default
+      // effort; otherwise the DSH group silently disappears and the panel only
+      // shows the Codex CLI catalog.
+      let resolved = {};
+      if (typeof llm.resolveModelInfo === 'function') {
+        try {
+          resolved = (await llm.resolveModelInfo(provider.id, model.id)) ?? {};
+        } catch {
+          resolved = {};
+        }
+      }
+      if (resolved.inputModalities && !resolved.inputModalities.includes('text')) continue;
+      const efforts = Array.isArray(resolved.reasoning?.efforts)
+        ? resolved.reasoning.efforts.map(effort => effort?.id).filter(effort => typeof effort === 'string')
+        : [];
+      entries.push({ id: `dsh/${encodeURIComponent(provider.id)}/${encodeURIComponent(model.id)}`,
         engine: 'dsh', provider: provider.id, modelId: model.id,
         label: `${model.id === FLASH ? 'DSV4.1F' : model.name || model.id} · ${provider.name || provider.id}`,
-        efforts: [DSH_DEFAULT_EFFORT, ...efforts], defaultEffort: DSH_DEFAULT_EFFORT };
-    }));
-    return entries.flatMap(entry => entry.status === 'fulfilled' && entry.value ? [entry.value] : []);
+        efforts: [DSH_DEFAULT_EFFORT, ...efforts], defaultEffort: DSH_DEFAULT_EFFORT });
+    }
+    return entries;
   }));
   return groups.flatMap(group => group.status === 'fulfilled' ? group.value : [])
     .sort((a, b) => Number(b.modelId === FLASH) - Number(a.modelId === FLASH));

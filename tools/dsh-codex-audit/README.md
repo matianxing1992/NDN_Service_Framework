@@ -5,7 +5,12 @@ DSH continues its task. The conversation composer provides an audit-history pane
 Select **审计模型** and **思考强度** in the automatic audit card. The selector
 groups models from the DSH Host, Codex CLI, and Antigravity CLI (`agy`). DSH
 uses the registered provider's existing authentication and model settings.
-DSV4.1F appears first in the DSH group when a provider advertises it. If the
+The DSH group comes from every Host-registered provider at startup and is refreshed
+on `llm/models-updated`, so a provider that registers or publishes its catalog late
+still appears without per-provider plugin configuration. A provider that cannot
+resolve a model's metadata still contributes the model with provider-default effort
+instead of dropping out of the selector. DSV4.1F appears first in the DSH group when
+a provider advertises it. If the
 provider exposes no reasoning choices, the panel hides the effort control and
 the request leaves that setting to the provider. A DSH audit can list and read
 bounded pages of the frozen snapshot. Its model request neither uses the main
