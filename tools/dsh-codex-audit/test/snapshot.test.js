@@ -149,3 +149,24 @@ test('a legacy focused-key basis falls back to the missing-statistics message', 
   assert.match(text, /本快照未包含输入统计/);
   assert.doesNotMatch(text, /旧记录未保存输入统计/);
 });
+
+test('a malformed feature pointer does not block the snapshot', async () => {
+  const root = await mkdtemp('/tmp/dsh-audit-feature-');
+  try {
+    const git = args => execute('git', ['-C', root, ...args]);
+    await git(['init', '-q']);
+    await writeFile(join(root, 'source.cpp'), 'source');
+    await mkdir(join(root, '.specify'));
+    await writeFile(join(root, '.specify/feature.json'), '{not json');
+    await git(['add', 'source.cpp']);
+    await git(['-c', 'user.name=Audit Test', '-c', 'user.email=audit@example.invalid',
+      '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture']);
+    const snapshot = await createSnapshot({ cwd: root, conversation: '', seq: 1,
+      prompt: 'audit', trigger: 'manual', intervalHours: 1 });
+    try {
+      assert.equal(snapshot.basis.feature, null);
+      assert.ok(snapshot.basis.featureError);
+      assert.match(snapshot.prompt, /活动 Spec 指针无法读取/);
+    } finally { await snapshot.dispose(); }
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

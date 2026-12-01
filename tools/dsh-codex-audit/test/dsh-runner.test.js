@@ -263,3 +263,43 @@ test('DSH audit keeps raw output when structured repair also fails', async t => 
   assert.equal(result.blockedRecovery.decision, 'needs-user');
   assert.equal(result.reportRepairs, 2);
 });
+
+test('DSH audit fills default report fields and ignores extra keys', async t => {
+  const path = await mkdtemp(join(tmpdir(), 'dsh-audit-defaults-'));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  await mkdir(join(path, '__audit_input__'));
+  const llm = { async prepareCall(config) {
+    return { config, async *stream() {
+      yield block({ type: 'text', text: JSON.stringify({ report: 'only report',
+        extra: 'ignored' }) });
+      yield finish('stop');
+    } };
+  } };
+  const result = await runDshAudit(llm, { engine: 'dsh', provider: 'p', modelId: flash }, {
+    record: { sessionId: 's' }, snapshot: { path, hashes: {}, prompt: 'audit' },
+    settings: { effort: DSH_DEFAULT_EFFORT },
+  });
+  assert.equal(result.report, 'only report');
+  assert.deepEqual(result.documentChanges, []);
+  assert.equal(result.blockedRecovery.decision, 'not-applicable');
+  assert.equal(result.reportRepairs, 0);
+});
+
+test('DSH audit accepts a report with trailing commas', async t => {
+  const path = await mkdtemp(join(tmpdir(), 'dsh-audit-comma-'));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  await mkdir(join(path, '__audit_input__'));
+  const llm = { async prepareCall(config) {
+    return { config, async *stream() {
+      yield block({ type: 'text', text:
+        '{"report":"comma tolerated","documentChanges":[],"blockedRecovery":{"decision":"not-applicable","summary":"","steps":[],},}' });
+      yield finish('stop');
+    } };
+  } };
+  const result = await runDshAudit(llm, { engine: 'dsh', provider: 'p', modelId: flash }, {
+    record: { sessionId: 's' }, snapshot: { path, hashes: {}, prompt: 'audit' },
+    settings: { effort: DSH_DEFAULT_EFFORT },
+  });
+  assert.equal(result.report, 'comma tolerated');
+  assert.equal(result.reportRepairs, 0);
+});

@@ -1,3 +1,20 @@
+## 0.2.26 robustness audit fixes (2026-12-01)
+
+- Report parsing: tolerant fenced/prefaced JSON, trailing commas, extra keys and
+  missing optional fields; up to two JSON-only repair turns; raw analysis is kept
+  as a completed needs-user report if repair still fails.
+- `grep_snapshot`: bounded to 64 MiB and 2000 files per call, 8 KiB line matching,
+  with an explicit partial-coverage note, and rejects nested-quantifier patterns
+  that can cause pathological backtracking.
+- Snapshot: malformed optional `.specify/feature.json` no longer aborts the
+  audit; `basis.featureError` is recorded and stated in the prompt. Snapshot
+  cleanup errors are swallowed so they cannot replace the audit result.
+- Tests: 130/130, including malformed report, raw fallback, defaults/extra keys,
+  trailing commas, and malformed feature pointer.
+- Remaining limits: grep is still a JS regex without a hard timeout; the nested
+  quantifier check is heuristic. `persist()`/provider failures can still fail a
+  record, which is intentional rather than reported as success.
+
 ## 0.2.21–0.2.24 focused provenance and live activation (2026-12-01)
 
 - 0.2.25: malformed DSH reports are repaired with two JSON-only correction turns;
@@ -11,7 +28,7 @@
   `basis.conversation.focus` key. A missing key or a legacy `focused` key returns
   the explicit `本快照未包含输入统计` fallback, never
   `旧记录未保存输入统计`. `node --test test/snapshot.test.js` covers both the
-  normal and legacy shapes (5/5); `npm test` is 127/127; `test/audit-panel-conversation.test.js` renders the panel and covers all three focused branches.
+  normal and legacy shapes (5/5); `npm test` is 130/130; `test/audit-panel-conversation.test.js` renders the panel and covers all three focused branches.
 - `createSnapshot` always writes `basis.conversation.focus` and both `focus.txt`
   and the prompt use the same describer, so a correctly generated snapshot shows
   the focused event count, byte count, seq range and omission note; a non-omitted

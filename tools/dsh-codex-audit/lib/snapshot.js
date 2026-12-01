@@ -87,6 +87,8 @@ export function describeBasis(basis) {
   return `审计依据：${new Date(basis.capturedAt).toISOString()} 的最新工作区快照；` +
     `HEAD=${basis.head} 仅为基线，另含 ${basis.workingTreeChanges.length} 项暂存、未暂存或未跟踪路径变化。` +
     '审计以快照文件实际内容为准，包含删除；不是仅审计该 commit。' +
+    (basis.featureError ? `活动 Spec 指针无法读取（${basis.featureError.code}: ` +
+      `${basis.featureError.message}），本轮未纳入活动 Spec 文件。` : '') +
     (basis.capture && (basis.capture.changedCount > 0 || basis.capture.statusChanged ||
       basis.capture.headChanged || basis.capture.admissionChanged > 0) ?
       `快照捕获期间工作区仍在变化（${basis.capture.changedCount} 个文件正文变化` +
@@ -200,14 +202,29 @@ export async function createSnapshot({ cwd, conversation = '', seq, prompt, sign
   const names = (await git(['ls-files', '-z', '--cached', '--others', '--exclude-standard']))
     .split('\0').filter(Boolean);
   let feature = null;
+  let featureError = null;
   try {
-    feature = JSON.parse(await readFile(join(cwd, '.specify/feature.json'), 'utf8')).feature_directory;
+    const parsedFeature = JSON.parse(await readFile(join(cwd, '.specify/feature.json'), 'utf8'));
+    feature = parsedFeature?.feature_directory;
     if (!safeRelative(feature)) throw new Error('Invalid active feature path');
-    // Git can enumerate ignored files in the selected feature without traversing other caches.
-    const ignored = await git(['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--', feature]);
-    names.push(...ignored.split('\0').filter(Boolean));
-    names.push('.specify/feature.json');
-  } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  } catch (error) {
+    if (error.code !== 'ENOENT') {
+      // A malformed optional feature pointer must not block an audit of the
+      // working tree; record the omission and continue without it.
+      feature = null;
+      featureError = { code: error.code ?? 'INVALID_FEATURE_POINTER', message: error.message };
+    }
+  }
+  if (feature) {
+    try {
+      // Git can enumerate ignored files in the selected feature without traversing other caches.
+      const ignored = await git(['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--', feature]);
+      names.push(...ignored.split('\0').filter(Boolean));
+      names.push('.specify/feature.json');
+    } catch (error) {
+      featureError = { code: error.code ?? 'FEATURE_ENUMERATION_FAILED', message: error.message };
+    }
+  }
   const candidates = [...new Set(names)].filter(path => safeRelative(path) && !EXCLUDED.test(path) &&
     (SOURCE_EXTENSIONS.has(extname(path)) || path.endsWith('/wscript') || path === 'wscript'));
   const statusRows = (await git(['status', '--porcelain=v1', '-z',
@@ -265,7 +282,7 @@ export async function createSnapshot({ cwd, conversation = '', seq, prompt, sign
     }
     const headChanged = (await git(['rev-parse', 'HEAD'])).trim() !== head;
     const statusChanged = JSON.stringify(await workingTreeStatus()) !== JSON.stringify(workingTreeChanges);
-    const basis = { cwd, head, seq, feature, sourceMode: 'working-tree',
+    const basis = { cwd, head, seq, feature, featureError, sourceMode: 'working-tree',
       capturedAt: Date.now(), workingTreeChanges, files: Object.keys(hashes).length,
       bytes, manifestHash: digest(JSON.stringify(hashes)),
       capture: { headChanged, statusChanged, changedPaths: capturedChanged.slice(0, 100),
@@ -371,7 +388,8 @@ export async function createSnapshot({ cwd, conversation = '', seq, prompt, sign
         '报告须区分确认缺陷、条件风险和未验证事项，并给出调用链及文件位置。\n' +
         '文档修正以 documentChanges 返回完整替换内容及原始 baseHash，不直接写入。\n' +
         '仅修正有证据的事实及措辞；目标、依赖、验收标准的变更必须 changesContract=true，留作建议。',
-      dispose: () => rm(path, { recursive: true, force: true }),
+      // Cleanup failure must not replace the audit result or its error.
+      dispose: () => rm(path, { recursive: true, force: true }).catch(() => {}),
     };
   } catch (error) {
     if (path) await rm(path, { recursive: true, force: true });

@@ -26,11 +26,13 @@ const tools = [
       path: { type: 'string', description: 'Optional relative path or directory prefix.' } },
       required: ['pattern'] } },
 ];
-const reportSchema = z.strictObject({ report: z.string().trim().min(1),
-  documentChanges: z.array(z.unknown()), blockedRecovery: z.strictObject({
-    decision: z.enum(REPORT_SCHEMA.properties.blockedRecovery.properties.decision.enum),
-    summary: z.string(), steps: z.array(z.string()),
-  }) });
+const reportSchema = z.object({ report: z.string().trim().min(1),
+  documentChanges: z.array(z.unknown()).default([]),
+  blockedRecovery: z.object({
+    decision: z.enum(REPORT_SCHEMA.properties.blockedRecovery.properties.decision.enum)
+      .default('not-applicable'),
+    summary: z.string().default(''), steps: z.array(z.string()).default([]),
+  }).default({ decision: 'not-applicable', summary: '', steps: [] }) });
 
 /** Parse a model report with one tolerant rescue for fenced/preceded JSON. */
 function parseReportPayload(text) {
@@ -40,6 +42,8 @@ function parseReportPayload(text) {
   const start = fenced.indexOf('{');
   const end = fenced.lastIndexOf('}');
   if (start >= 0 && end > start) candidates.push(fenced.slice(start, end + 1));
+  // Tolerate the common trailing-comma mistake without accepting arbitrary text.
+  candidates.push(...candidates.map(candidate => candidate.replace(/,\s*([}\]])/g, '$1')));
   for (const candidate of candidates) {
     try { return reportSchema.parse(JSON.parse(candidate)); } catch { /* try next shape */ }
   }
@@ -124,6 +128,9 @@ async function snapshotReader(snapshot) {
     if (name === 'grep_snapshot') {
       if (typeof args?.pattern !== 'string' || args.pattern.length === 0 || args.pattern.length > 200)
         throw new Error('grep_snapshot needs a non-empty regular expression up to 200 characters');
+      // Avoid pathological backtracking from a model-supplied nested quantifier.
+      if (/\((?:[^()]|\\.)*[+*](?:[^()]|\\.)*\)[+*{]/.test(args.pattern))
+        throw new Error('grep_snapshot pattern is too complex; simplify the nested quantifiers');
       let expression;
       try { expression = new RegExp(args.pattern, 'i'); }
       catch (error) { throw new Error('Invalid grep_snapshot regular expression'); }
@@ -134,7 +141,16 @@ async function snapshotReader(snapshot) {
       const matches = [];
       const truncated = [];
       let bytes = 0;
+      let scannedBytes = 0;
+      let scannedFiles = 0;
+      let scanStopped = false;
+      const GREP_SCAN_BYTES = 64 * 1024 * 1024;
+      const GREP_SCAN_FILES = 2000;
       for (const path of paths) {
+        if (scannedFiles >= GREP_SCAN_FILES || scannedBytes >= GREP_SCAN_BYTES) {
+          scanStopped = true;
+          break;
+        }
         if (!allowed.has(path) || path.startsWith('__audit_input__/') ||
             (prefix !== '' && path !== prefix && !path.startsWith(prefix.endsWith('/') ? prefix : prefix + '/')))
           continue;
@@ -145,11 +161,14 @@ async function snapshotReader(snapshot) {
           const scanBytes = 2 * 1024 * 1024;
           const content = Buffer.alloc(Math.min(stat.size, scanBytes));
           const { bytesRead } = await file.read(content, 0, content.length, 0);
+          ++scannedFiles;
+          scannedBytes += bytesRead;
           if (stat.size > bytesRead) truncated.push(path);
           const lines = content.toString('utf8', 0, bytesRead).split('\n');
           for (let index = 0; index < lines.length; ++index) {
-            if (!expression.test(lines[index])) continue;
-            const row = `${path}:${index + 1}: ${lines[index].slice(0, 400)}\n`;
+            const line = lines[index].slice(0, 8192);
+            if (!expression.test(line)) continue;
+            const row = `${path}:${index + 1}: ${line.slice(0, 400)}\n`;
             if (bytes + Buffer.byteLength(row) > TOOL_RESULT_BYTES - 512) {
               matches.push('\n[grep result truncated; narrow the pattern or path]');
               return matches.join('');
@@ -160,9 +179,12 @@ async function snapshotReader(snapshot) {
         } finally { await file.close(); }
       }
       if (matches.length) ++stats.evidenceReads;
-      const note = truncated.length ?
-        `[grep scanned only the first 2 MiB of: ${truncated.slice(0, 20).join(', ')}` +
-        `${truncated.length > 20 ? ` (+${truncated.length - 20} more)` : ''}; a miss there is not proof of absence]\n` : '';
+      const note = (truncated.length || scanStopped) ?
+        `[grep coverage is partial${scanStopped ? ' (scan budget reached)' : ''}; ` +
+        `searched ${scannedFiles} files / ${(scannedBytes / 1048576).toFixed(1)} MiB` +
+        (truncated.length ? `; first 2 MiB only for: ${truncated.slice(0, 20).join(', ')}` +
+          `${truncated.length > 20 ? ` (+${truncated.length - 20} more)` : ''}` : '') +
+        '; a miss there is not proof of absence]\n' : '';
       return matches.length ? note + matches.join('') :
         note + 'no matches in the frozen snapshot; widen the pattern or check the path prefix';
     }
