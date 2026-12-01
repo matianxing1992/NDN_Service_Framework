@@ -172,6 +172,7 @@ struct NativeProviderHandlerConfig
   NativeProviderAssignment assignment;
   std::shared_ptr<NativeModelRunnerFactory> runnerFactory;
   std::vector<NativeModelRunnerSpec> runnerSpecs;
+  NativeReductionObserver observeReduction;
   // Normal V3 path: invoked on a bounded Provider worker after Selection to
   // fetch/assemble/validate one exact role, then return its local ORT spec.
   RunnerPreparationFactory runnerPreparationFactory;

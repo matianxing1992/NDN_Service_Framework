@@ -243,6 +243,9 @@ executableRoleForEpoch(const NativeEpochCoordinatorConfig& config,
 
   RoleSpec executable = role;
   executable.inferenceEpoch = epoch;
+  if (config.stateIdentityTemplate) {
+    executable.providerBootId = config.stateIdentityTemplate->providerBootId;
+  }
   executable.stateInputNames = config.stateInputNames;
   executable.stateOutputNames = config.stateOutputNames;
   executable.deferStateCommit = !config.stateInputNames.empty();

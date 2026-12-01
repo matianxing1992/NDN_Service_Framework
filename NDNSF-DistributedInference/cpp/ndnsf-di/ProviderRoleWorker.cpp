@@ -1718,9 +1718,12 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
           values.front().name = outputSlot;
         }
       }
-      produced.emplace(step.stepId + "\n" + outputSlot,
-                       sumTensorBundleViews(outputSlot, contributions,
-                                            item.role.workStatistics));
+      auto output = sumTensorBundleViews(outputSlot, contributions, item.role.workStatistics);
+      if (item.role.observeReduction) {
+        if (item.executionGuard) item.executionGuard();
+        item.role.observeReduction(ctx, output);
+      }
+      produced.emplace(step.stepId + "\n" + outputSlot, std::move(output));
       releaseStepInputs(step, item.resumeStepIndex);
       continue;
     }
@@ -1998,7 +2001,8 @@ ProviderRoleWorker::runReadyRole(WorkItem& item)
   ctx.role = item.role.role;
   ctx.requestId = item.role.requestId;
   ctx.providerBootId = item.role.candidateDecodeStateIdentity ?
-    item.role.candidateDecodeStateIdentity->providerBootId : "none";
+    item.role.candidateDecodeStateIdentity->providerBootId : item.role.providerBootId;
+  if (ctx.providerBootId.empty()) ctx.providerBootId = "none";
   ctx.attemptEpoch = item.role.attemptEpoch;
   ctx.inferenceEpoch = item.role.inferenceEpoch;
   ctx.streamingStateExecution = item.role.streamingStateExecution;

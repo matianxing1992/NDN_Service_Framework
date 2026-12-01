@@ -1660,6 +1660,39 @@ def sealed_manifest(recipe: dict) -> dict:
     }
 
 
+def rank_reference_artifacts(layout: str, schedule: list, phases: list) -> dict:
+    """Bind independent reference keys to the physical ports observed on each rank."""
+    cuts = (0, PIPELINE_CUT, len(schedule)) if layout == "tp-ep" else (0, len(schedule))
+    artifacts = {}
+    for stage, (begin, end) in enumerate(zip(cuts, cuts[1:])):
+        for rank in range(2):
+            outputs = {}
+            for phase in phases:
+                layer, name = phase["layer"], phase["phase"]
+                if not begin <= layer < end:
+                    continue
+                prefix = f"layer{layer}"
+                outputs[phase["ranks"][rank]["partial"]] = f"{prefix}.rank.{name}.{rank}"
+                if rank == 0:
+                    outputs[phase["output"]] = f"{prefix}.rank.{name}.sum"
+                    if name == "routed-experts":
+                        region = 0 if layer < PIPELINE_CUT else 1
+                        for kind in ("moe_experts", "moe_weights"):
+                            outputs[f"role{region}.diag.L{layer}.{kind}"] = f"{prefix}.{kind}"
+            if rank == 0 and layout != "ep":
+                for row in schedule[begin:end]:
+                    layer = row["index"]
+                    region = 0 if layer < PIPELINE_CUT else 1
+                    if row["candidateSource"]:
+                        outputs[f"role{region}.diag.L{layer}.candidates"] = f"layer{layer}.candidates"
+            artifacts[f"rank{stage}-{rank}"] = {
+                "file": CANONICAL_SOURCE_FILE, "layers": [begin, end],
+                "has_head": False, "has_embed": False, "state_slots": [],
+                "rank_outputs": outputs,
+            }
+    return artifacts
+
+
 def local_profile(layout: str, recipe_row: dict, catalog_row: dict,
                   options_row: dict, roles: list) -> dict:
     full = layout == "full"
@@ -1989,6 +2022,19 @@ def export(fixture_root: Path, reference: dict, topology: Path | None = None,
         rank_profile["providerCapture"] = {
             f"provider-{2 * index}": capture
             for index, capture in enumerate(rank_profile["providerCapture"].values())}
+        rank_artifacts = rank_reference_artifacts(
+            reference["parallel_layout"], schedule, canonical["parallel_phases"])
+        for provider, artifact in enumerate(rank_artifacts.values()):
+            capture = rank_profile["providerCapture"].setdefault(f"provider-{provider}", {
+                "capture-complete-kv-state": True,
+                "capture-logits-output": [],
+                "capture-max-request-bytes": ORACLE_CAPTURE_MAX_REQUEST_BYTES,
+            })
+            capture["capture-logits-output"].extend(artifact["rank_outputs"])
+        from export_cpp_reference import export as export_reference
+        rank_reference_dir = generated / "cpp_reference_rank"
+        export_reference(generated, rank_reference_dir, rank_artifacts=rank_artifacts)
+        index["rank_reference"] = file_row(rank_reference_dir / "index.json", generated)
         rank_profile_path = generated / "local-profile-rank.json"
         write_json(rank_profile_path, rank_profile)
         index["rank_profile"] = file_row(rank_profile_path, generated)

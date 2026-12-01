@@ -147,6 +147,9 @@ def export_case(artifacts: dict, reference_expected: dict, arrays: dict,
                 payloads.append(data)
 
             prefix = f"{case}.step{index}"
+            for name, suffix in meta.get("rank_outputs", {}).items():
+                key = f"{prefix}.{suffix}"
+                add("rank_output", name, key, arrays[key])
             if meta["has_head"]:
                 add("logits", f"{artifact}.logits", f"{prefix}.logits",
                     arrays[f"{prefix}.logits"])
@@ -226,7 +229,8 @@ def cross_group_artifacts(generated: Path, full: dict) -> dict:
     return artifacts
 
 
-def export(generated: Path, out_root: Path | None = None, *, cross_group: bool = False) -> dict:
+def export(generated: Path, out_root: Path | None = None, *, cross_group: bool = False,
+           rank_artifacts: dict | None = None) -> dict:
     """Write the C++ reference package and return its index (also written to disk)."""
     facts = json.loads((generated / "facts.json").read_text())
     reference_expected = json.loads((generated / "reference_expected.json").read_text())
@@ -242,6 +246,13 @@ def export(generated: Path, out_root: Path | None = None, *, cross_group: bool =
         artifacts = {name: facts["artifacts"][name] for name in ARTIFACTS}
         out_root = out_root or (generated / "cpp_reference")
         descriptors = {name: export_artifact(generated, meta) for name, meta in artifacts.items()}
+    if rank_artifacts:
+        artifacts.update(rank_artifacts)
+        for name, meta in rank_artifacts.items():
+            descriptors[name] = {
+                "file": meta["file"], "file_sha256": sha256_file(generated / meta["file"]),
+                "layers": meta["layers"], "has_logits": False,
+            }
     if out_root.exists():
         shutil.rmtree(out_root)
     out_root.mkdir(parents=True)

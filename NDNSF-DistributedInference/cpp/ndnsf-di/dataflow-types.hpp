@@ -23,6 +23,7 @@ namespace ndnsf::di {
 // to carry a borrowed view of them, so they are declared here rather than
 // including the planner from this shared value header.
 struct NativeExecutionStepSpec;
+struct RoleExecutionContext;
 class AutomaticOnnxRequestBinding;
 class LocalDependencyDelivery;
 class LocalPipelineDependencyIo;
@@ -52,6 +53,10 @@ struct TensorBundle
   // In-process admission of this value for one sealed consumer edge.
   std::shared_ptr<const LocalDependencyDelivery> localDelivery = {};
 };
+
+/** Optional synchronous observation of an actual sealed SUM output. */
+using NativeReductionObserver =
+  std::function<void(const RoleExecutionContext&, const TensorBundle&)>;
 
 /** Adapter-certified tensor-layout transition at one pipeline boundary. */
 struct RedistributionSpec
@@ -305,6 +310,9 @@ struct RoleSpec
   // tensors or slot names.
   std::shared_ptr<const std::vector<NativeExecutionStepSpec>> steps;
   std::string stepPlanVersion;
+  // Provider-local qualification, never part of a plan or artifact cache key.
+  NativeReductionObserver observeReduction;
+  std::string providerBootId;
   // Process-local scheduling policy for ordinary sealed roles.
   bool stepScopedDependencyReads = false;
   std::size_t dependencyReadWidth() const;

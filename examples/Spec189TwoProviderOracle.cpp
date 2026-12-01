@@ -1104,6 +1104,7 @@ deepSeekElementWidth(const std::string& dtype)
   if (dtype == "float16") return 2;
   if (dtype == "int64") return 8;
   if (dtype == "int32") return 4;
+  if (dtype == "bool") return 1;
   deepSeekFailure("dtype:" + dtype);
 }
 
@@ -1345,7 +1346,7 @@ loadDeepSeekReference(const std::filesystem::path& indexPath, DeepSeekReference&
           if (parsedTensor.name.empty() || parsedTensor.name.size() > 1024 ||
               !names.insert(parsedTensor.normalized).second ||
               (parsedTensor.kind != "logits" && parsedTensor.kind != "epoch_boundary" &&
-               parsedTensor.kind != "state"))
+               parsedTensor.kind != "state" && parsedTensor.kind != "rank_output"))
             deepSeekFailure("reference-tensor:" + bin);
           if (parsedTensor.offset != cursor ||
               parsedTensor.elements !=
@@ -1377,6 +1378,88 @@ struct DeepSeekRoleObservation
   std::string providerBootId;
   const NativeJson* row = nullptr;
 };
+
+struct DeepSeekRankQualification
+{
+  std::string artifact;
+  std::uint64_t layersBegin = 0;
+  std::uint64_t layersEnd = 0;
+  std::set<std::string> outputs;
+  std::map<std::string, std::pair<std::string, unsigned>> routedPartials;
+};
+
+std::map<std::string, DeepSeekRankQualification>
+deepSeekRankQualification(const NativeJson& catalog, const std::vector<std::string>& roles)
+{
+  const auto& source = catalog.at("rank_source");
+  const auto mode = source.at("parallel_layout").get<std::string>();
+  if ((mode == "tp-ep" && roles.size() != 2) ||
+      ((mode == "tp" || mode == "ep") && roles.size() != 1) ||
+      (mode != "tp-ep" && mode != "tp" && mode != "ep"))
+    deepSeekFailure("independent-rank-layout");
+  const auto& facts = catalog.at("deepseek_v41");
+  const auto layerCount = nonnegativeInteger(facts.at("layerCount"));
+  const auto& cuts = facts.at("legalWholeLayerCuts");
+  if (!cuts.is_array() || cuts.size() != 1)
+    deepSeekFailure("independent-rank-cut");
+  const auto cut = nonnegativeInteger(cuts.at(0));
+  if (cut == 0 || cut >= layerCount)
+    deepSeekFailure("independent-rank-cut");
+  std::map<std::string, DeepSeekRankQualification> qualification;
+  for (std::size_t stage = 0; stage < roles.size(); ++stage) {
+    const auto begin = stage == 0 ? 0 : cut;
+    const auto end = stage + 1 == roles.size() ? layerCount : cut;
+    for (unsigned rank = 0; rank < 2; ++rank) {
+      const auto role = roles[stage] + "/Tensor/Rank/" + std::to_string(rank);
+      qualification.emplace(role, DeepSeekRankQualification{
+        "rank" + std::to_string(stage) + "-" + std::to_string(rank), begin, end, {}, {}});
+    }
+  }
+  const auto add = [&] (std::uint64_t layer, unsigned rank, const std::string& name) {
+    if (layer >= layerCount || name.empty())
+      deepSeekFailure("independent-rank-port");
+    const auto stage = roles.size() == 2 && layer >= cut ? 1 : 0;
+    auto& entry = qualification.at(roles[stage] + "/Tensor/Rank/" + std::to_string(rank));
+    if (!entry.outputs.insert(name).second)
+      deepSeekFailure("independent-rank-port-duplicate:" + name);
+    return &entry;
+  };
+  const auto diagnostic = [&] (std::uint64_t layer) {
+    return "role" + std::to_string(layer >= cut ? 1 : 0) + ".diag.L" +
+      std::to_string(layer) + ".";
+  };
+  const auto& phases = source.at("parallel_phases");
+  if (!phases.is_array() || phases.empty())
+    deepSeekFailure("independent-rank-phases");
+  for (const auto& phase : phases) {
+    const auto layer = nonnegativeInteger(phase.at("layer"));
+    const auto& ranks = phase.at("ranks");
+    if (!ranks.is_array() || ranks.size() != 2)
+      deepSeekFailure("independent-rank-phases");
+    for (unsigned rank = 0; rank < 2; ++rank) {
+      if (nonnegativeInteger(ranks.at(rank).at("rank")) != rank)
+        deepSeekFailure("independent-rank-order");
+      const auto port = ranks.at(rank).at("partial").get<std::string>();
+      auto* entry = add(layer, rank, port);
+      if (phase.at("phase") == "routed-experts")
+        entry->routedPartials.emplace(port, std::make_pair(diagnostic(layer) + "moe_experts", rank));
+    }
+    add(layer, 0, phase.at("output").get<std::string>());
+    if (phase.at("phase") == "routed-experts") {
+      add(layer, 0, diagnostic(layer) + "moe_experts");
+      add(layer, 0, diagnostic(layer) + "moe_weights");
+    }
+  }
+  if (mode != "ep") {
+    for (const auto& layer : facts.at("layers")) {
+      if (!layer.at("candidateSource").get<bool>())
+        continue;
+      const auto index = nonnegativeInteger(layer.at("index"));
+      add(index, 0, diagnostic(index) + "candidates");
+    }
+  }
+  return qualification;
+}
 
 struct DeepSeekCapturedTensor
 {
@@ -1517,7 +1600,7 @@ deepSeekCompareTensor(const std::string& context, const DeepSeekReferenceTensor&
   }
   comparison.uncomparedStateElements += expected.elements - compareElements;
   if (expected.dtype != "float32" && expected.dtype != "int64" &&
-      expected.dtype != "int32") {
+      expected.dtype != "int32" && expected.dtype != "bool") {
     structural("reference-dtype:" + context);
     return;
   }
@@ -1557,12 +1640,18 @@ deepSeekCompareTensor(const std::string& context, const DeepSeekReferenceTensor&
                        deepSeekErrorText(static_cast<double>(reference)));
       ++comparison.discreteElements;
     }
-    else {
+    else if (expected.dtype == "int32") {
       std::int32_t reference = 0;
       std::memcpy(&reference, data + index * sizeof(reference), sizeof(reference));
       if (actual != static_cast<double>(reference))
         elementFailure("discrete-mismatch:" + context + ":index=" +
                        std::to_string(index));
+      ++comparison.discreteElements;
+    }
+    else {
+      const auto reference = data[index];
+      if (reference > 1 || actual != reference)
+        elementFailure("discrete-mismatch:" + context + ":index=" + std::to_string(index));
       ++comparison.discreteElements;
     }
     ++comparison.elements;
@@ -2631,17 +2720,29 @@ validateIndependentDeepSeekDeployment(
   if (splitter.value("kind", "") != "DEEPSEEK_V41")
     deepSeekFailure("independent-catalog-family");
   const auto& catalogRoles = splitter.at("roles");
-  if (!catalogRoles.is_array() || catalogRoles.empty() || catalogRoles.size() > 2 ||
-      catalogRoles.size() != roleProviders.size())
+  if (!catalogRoles.is_array() || catalogRoles.empty() || catalogRoles.size() > 2)
     deepSeekFailure("independent-catalog-roles");
   std::vector<std::string> roleOrder;
   for (const auto& role : catalogRoles) {
     if (!role.is_string())
       deepSeekFailure("independent-catalog-roles");
-    const auto name = role.get<std::string>();
-    if (!roleProviders.count(name))
+    roleOrder.push_back(role.get<std::string>());
+  }
+  const auto rankQualification = catalog.contains("rank_source")
+    ? deepSeekRankQualification(catalog, roleOrder)
+    : std::map<std::string, DeepSeekRankQualification>{};
+  if (roleProviders.size() != (rankQualification.empty() ? roleOrder.size()
+                                                        : rankQualification.size()))
+    deepSeekFailure("independent-catalog-roles");
+  std::map<std::string, std::string> stateRoleByProviderRole;
+  for (const auto& role : roleOrder) {
+    const auto physical = rankQualification.empty() ? role : role + "/Tensor/Rank/0";
+    if (!roleProviders.count(physical) || !stateRoleByProviderRole.emplace(physical, role).second)
       deepSeekFailure("independent-catalog-roles");
-    roleOrder.push_back(name);
+  }
+  for (const auto& [role, qualification] : rankQualification) {
+    if (!roleProviders.count(role) || qualification.outputs.empty())
+      deepSeekFailure("independent-catalog-rank:" + role);
   }
   // The requester configuration written to evidence must be the frozen
   // deployment configuration with only its derived runtime paths removed.
@@ -2996,6 +3097,7 @@ validateIndependentDeepSeekDeployment(
   // role, epoch and session of the Provider statistics.
   std::map<std::tuple<unsigned, std::string, std::uint64_t, std::string>,
            DeepSeekCapturedTensor> captured;
+  decltype(captured) rankCaptures;
   std::map<std::string, std::uint64_t> requestCaptureBytes;
   std::uint64_t captureRecords = 0;
   for (const auto& provider : providers) {
@@ -3068,7 +3170,8 @@ validateIndependentDeepSeekDeployment(
               tensor.at("values").size())
           deepSeekFailure("independent-capture-shape:" + parsed.rawName);
         if (parsed.dtype != "float32" && parsed.dtype != "float16" &&
-            parsed.dtype != "int64" && parsed.dtype != "int32")
+            parsed.dtype != "int64" && parsed.dtype != "int32" &&
+            !(parsed.dtype == "bool" && !stateChannel))
           deepSeekFailure("independent-capture-dtype:" + parsed.rawName);
         for (const auto& value : tensor.at("values")) {
           if (!value.is_number())
@@ -3080,14 +3183,26 @@ validateIndependentDeepSeekDeployment(
         }
         parsed.channel = stateChannel ? "state" : "output";
         parsed.round = round;
-        parsed.role = observation->role;
+        const auto rank = rankQualification.find(observation->role);
+        if (!stateChannel && rank != rankQualification.end() &&
+            rank->second.outputs.count(parsed.rawName) != 0) {
+          parsed.role = observation->role;
+          const auto key = std::make_tuple(round, parsed.role, epoch, parsed.rawName);
+          if (!rankCaptures.emplace(key, std::move(parsed)).second)
+            deepSeekFailure("independent-rank-capture-duplicate:" + std::get<3>(key));
+          continue;
+        }
+        const auto owner = stateRoleByProviderRole.find(observation->role);
+        if (owner == stateRoleByProviderRole.end())
+          deepSeekFailure("independent-rank-capture-unexpected:" + parsed.rawName);
+        parsed.role = owner->second;
         parsed.epoch = epoch;
         if (stateChannel) {
           const auto& allowed = turnEvidence.at(round).stateInputs;
           if (std::find(allowed.begin(), allowed.end(), parsed.rawName) == allowed.end())
             deepSeekFailure("independent-capture-state-owner:" + parsed.rawName +
                             ":role=" + observation->role);
-          const auto& catalogStates = catalog.at("state_inputs").at(observation->role);
+          const auto& catalogStates = catalog.at("state_inputs").at(parsed.role);
           bool catalogOwned = false;
           for (auto slot = catalogStates.begin(); slot != catalogStates.end(); ++slot)
             for (const auto& name : slot.value())
@@ -3096,7 +3211,7 @@ validateIndependentDeepSeekDeployment(
             deepSeekFailure("independent-capture-state-owner:" + parsed.rawName +
                             ":role=" + observation->role);
         }
-        const auto key = std::make_tuple(round, observation->role, epoch,
+        const auto key = std::make_tuple(round, parsed.role, epoch,
                                          deepSeekNormalizedName(parsed.rawName));
         if (!captured.emplace(key, std::move(parsed)).second)
           deepSeekFailure("independent-capture-duplicate:role=" + observation->role +
@@ -3113,7 +3228,86 @@ validateIndependentDeepSeekDeployment(
   DeepSeekComparison comparison;
   std::vector<std::string> mismatches;
   std::set<std::tuple<unsigned, std::string, std::uint64_t, std::string>> consumed;
-  for (const auto& observation : observations) {
+  decltype(consumed) consumedRanks;
+  std::uint64_t noHitRows = 0;
+  std::vector<DeepSeekRoleObservation> stateObservations;
+  for (const auto& physical : observations) {
+    if (const auto owner = stateRoleByProviderRole.find(physical.role);
+        owner != stateRoleByProviderRole.end()) {
+      auto observation = physical;
+      observation.role = owner->second;
+      stateObservations.push_back(std::move(observation));
+    }
+    const auto rank = rankQualification.find(physical.role);
+    if (rank == rankQualification.end())
+      continue;
+    if (!stateRoleByProviderRole.count(physical.role) && physical.row->at("stoppedByUpstream") != true)
+      deepSeekFailure("independent-rank-drain:" + physical.role);
+    const auto& qualification = rank->second;
+    const auto& turn = turnEvidence.at(physical.round);
+    const auto& artifacts = reference.cases.at(turn.caseName).artifacts;
+    const auto found = artifacts.find(qualification.artifact);
+    if (found == artifacts.end() ||
+        "sha256:" + found->second.onnxSha256 != catalog.at("rank_source").at("digest") ||
+        found->second.layersBegin != qualification.layersBegin ||
+        found->second.layersEnd != qualification.layersEnd)
+      deepSeekFailure("independent-rank-reference:" + physical.role);
+    for (const auto& step : found->second.steps) {
+      const auto epoch = step.step;
+      const auto context = "role=" + physical.role + ":epoch=" + std::to_string(epoch);
+      const auto input = epoch == 0 ? turn.inputTokens :
+        std::vector<std::int64_t>{turn.outputTokens.at(epoch - 1)};
+      if (step.inputIds != input || step.tensors.size() != qualification.outputs.size())
+        deepSeekFailure("independent-rank-reference-coverage:" + context);
+      for (const auto& tensor : step.tensors) {
+        if (tensor.kind != "rank_output" || !qualification.outputs.count(tensor.name))
+          deepSeekFailure("independent-rank-port-unexpected:" + tensor.name + ":" + context);
+        const auto key = std::make_tuple(physical.round, physical.role, epoch, tensor.name);
+        const auto observation = rankCaptures.find(key);
+        if (observation == rankCaptures.end() || !consumedRanks.insert(key).second)
+          deepSeekFailure("independent-rank-capture-missing:" + tensor.name + ":" + context);
+        deepSeekCompareTensor(tensor.name + ":" + context, tensor, step.bin.data() + tensor.offset,
+                              observation->second, reference.atol, reference.rtol, tensor.elements,
+                              continueOnMismatch, mismatches, comparison);
+        const auto routed = qualification.routedPartials.find(tensor.name);
+        if (routed == qualification.routedPartials.end())
+          continue;
+        const auto [routerPort, rankIndex] = routed->second;
+        const auto primary = physical.role.substr(0, physical.role.size() - 1) + "0";
+        const auto routing = rankCaptures.find(
+          std::make_tuple(physical.round, primary, epoch, routerPort));
+        const auto& partial = observation->second;
+        if (routing == rankCaptures.end() || partial.shape.size() != 2 ||
+            routing->second.shape.size() != 3 || routing->second.shape.front() != 1 ||
+            routing->second.shape[1] != partial.shape.front())
+          deepSeekFailure("independent-rank-routing-shape:" + context);
+        const auto topK = static_cast<std::size_t>(routing->second.shape.back());
+        const auto hiddenSize = static_cast<std::size_t>(partial.shape.back());
+        const auto& experts = routing->second.values;
+        for (std::size_t row = 0; row < static_cast<std::size_t>(partial.shape.front()); ++row) {
+          constexpr double TOY_EXPERTS_PER_RANK = 4;
+          const auto firstExpert = experts.begin() + row * topK;
+          const bool hit = std::any_of(firstExpert, firstExpert + topK, [rankIndex] (double expert) {
+            return expert >= rankIndex * TOY_EXPERTS_PER_RANK &&
+                   expert < (rankIndex + 1) * TOY_EXPERTS_PER_RANK;
+          });
+          if (!hit) {
+            const auto start = partial.values.begin() + row * hiddenSize;
+            if (std::any_of(start, start + hiddenSize, [] (double value) { return value != 0; }))
+              deepSeekFailure("independent-rank-unselected-nonzero:" + context);
+            ++noHitRows;
+          }
+        }
+      }
+    }
+  }
+  if (consumedRanks.size() != rankCaptures.size())
+    deepSeekFailure("independent-rank-capture-coverage");
+  if (std::any_of(rankQualification.begin(), rankQualification.end(), [] (const auto& entry) {
+        return !entry.second.routedPartials.empty();
+      }) && noHitRows == 0)
+    deepSeekFailure("independent-rank-unselected-coverage");
+  for (const auto& observation : stateObservations) {
     const auto& turn = turnEvidence.at(observation.round);
     const auto artifactName = roleArtifacts.at(observation.role);
     const auto& matched = reference.cases.at(turn.caseName);
@@ -3409,7 +3603,7 @@ validateIndependentDeepSeekDeployment(
   }
   std::vector<DeepSeekStateCensusEpoch> census;
   std::set<CensusKey> censusKeys;
-  for (const auto& observation : observations) {
+  for (const auto& observation : stateObservations) {
     const auto& turn = turnEvidence.at(observation.round);
     const auto artifactName = roleArtifacts.at(observation.role);
     const auto& matched = reference.cases.at(turn.caseName);
@@ -3468,7 +3662,7 @@ validateIndependentDeepSeekDeployment(
       deepSeekFailure("state-census-capture-orphan:" + std::get<1>(key) +
                       ":round=" + std::to_string(std::get<0>(key)) +
                       ":epoch=" + std::to_string(std::get<2>(key)));
-  for (const auto& observation : observations) {
+  for (const auto& observation : stateObservations) {
     std::size_t rows = 0;
     for (const auto& row : census)
       if (row.round == observation.round && row.role == observation.role)
@@ -3506,6 +3700,7 @@ validateIndependentDeepSeekDeployment(
     {"mappedTensors", nameResolution.tensors.size()},
     {"boundaries", boundaryReceipt},
     {"sealedBoundaries", nameResolution.sealedBoundaries},
+    {"stateRoleByProviderRole", stateRoleByProviderRole},
     {"sharedStates", nameResolution.sharedStates}};
   const NativeJson integerHostReceipt = buildDeepSeekIntegerHostReceipt(hostIntegerTensors);
   NativeJson gpuReceipt = NativeJson::array();
@@ -3540,6 +3735,7 @@ validateIndependentDeepSeekDeployment(
                     {"unownedStateMissing", comparison.unownedStateMissing},
                     {"unownedStateShared", comparison.unownedStateShared},
                     {"uncomparedStateElements", comparison.uncomparedStateElements}}},
+    {"rankComparison", {{"tensors", consumedRanks.size()}, {"noHitRows", noHitRows}}},
     {"nameResolution", nameResolutionReceipt},
     {"stateReconciliation", stateReconciliation.receipt},
     {"status", mismatches.empty() ? "PASS" : "FAIL"},

@@ -3,10 +3,12 @@
 
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/OnnxRuntimeModelRunner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCheckpointExport.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-private-checkpoint-file.hpp"
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <map>
 #include <mutex>
@@ -113,11 +115,41 @@ public:
   {
     if (!wantsOutput(context, sample.inputName) ||
         (sample.elementType != "float32" && sample.elementType != "float16" &&
-         sample.elementType != "int64" && sample.elementType != "int32"))
+         sample.elementType != "int64" && sample.elementType != "int32" &&
+         sample.elementType != "bool"))
       throw std::invalid_argument("invalid qualification output");
     std::vector<OnnxKvStateSample> samples;
     samples.push_back(std::move(sample));
     recordTensors(context, std::move(samples), true);
+  }
+
+  void
+  recordReduction(const RoleExecutionContext& context, const TensorBundle& bundle)
+  {
+    if (!wantsOutput(context, bundle.name))
+      return;
+    const auto tensors = decodeTensorBundleViews(bundle);
+    if (tensors.size() != 1 || tensors.front().name != bundle.name ||
+        tensors.front().elementType != TensorElementType::Float32)
+      throw std::invalid_argument("qualification reduction requires a named FP32 tensor");
+    const auto& tensor = tensors.front();
+    const auto count = tensor.payload.size() / sizeof(float);
+    if (count == 0 || count > MAX_COMPLETE_ONNX_KV_ELEMENTS ||
+        count * sizeof(float) != tensor.payload.size())
+      throw std::invalid_argument("qualification reduction exceeds the tensor bound");
+    OnnxKvStateSample sample;
+    sample.inputName = tensor.name;
+    sample.elementType = "float32";
+    sample.shape = tensor.shape;
+    sample.indices.reserve(count);
+    sample.values.reserve(count);
+    for (std::size_t index = 0; index < count; ++index) {
+      float value;
+      std::memcpy(&value, tensor.payload.data() + index * sizeof(float), sizeof(float));
+      sample.indices.push_back(index);
+      sample.values.push_back(value);
+    }
+    recordOutput(context, std::move(sample));
   }
 
 private:
@@ -150,7 +182,8 @@ private:
           sample.indices.size() != sample.values.size())
         throw std::invalid_argument("qualification KV sample bound exceeded");
       if (sample.elementType != "float32" && sample.elementType != "float16" &&
-          sample.elementType != "int64" && sample.elementType != "int32")
+          sample.elementType != "int64" && sample.elementType != "int32" &&
+          !(logits && sample.elementType == "bool"))
         throw std::invalid_argument("unsupported qualification KV sample type");
       for (const auto value : sample.values)
         if (!std::isfinite(value))

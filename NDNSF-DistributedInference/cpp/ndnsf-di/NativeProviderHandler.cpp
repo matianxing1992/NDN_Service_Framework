@@ -4747,10 +4747,12 @@ makeNativeProviderCollaborationRuntime(NativeProviderHandlerConfig config)
           }
           coordinatorConfig.roleSpecFactory =
             [controlPlan = std::move(controlPlan), assignmentForCoordinator, roleFactory,
-             workStatistics, roleId = projection.executionRole.roleId,
+             workStatistics, observeReduction = config.observeReduction,
+             roleId = projection.executionRole.roleId,
              request = projection.requestId, generation = projection.generationContract.enabled]
             (std::size_t sequence) {
               auto projected = (*roleFactory)(sequence, workStatistics);
+              projected.observeReduction = observeReduction;
               // Cross-role feedback is a signed C04 endpoint in the role factory; only an
               // exact same-role loop remains local control served by LocalDependencyIo. The
               // loop belongs to the sampler, so it is restored exactly when this role is the

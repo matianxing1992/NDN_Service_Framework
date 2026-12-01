@@ -899,6 +899,7 @@ sampleKvState(const Ort::Value& value, const std::string& inputName, bool comple
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16: sample.elementType = "float16"; width = 2; break;
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64: sample.elementType = "int64"; width = 8; break;
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32: sample.elementType = "int32"; width = 4; break;
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL: sample.elementType = "bool"; width = 1; break;
     default: throw std::runtime_error("unsupported qualification KV scalar type");
   }
   if (!count || count > std::numeric_limits<std::size_t>::max() / width)
@@ -948,10 +949,15 @@ sampleKvState(const Ort::Value& value, const std::string& inputName, bool comple
         throw std::runtime_error("qualification KV integer exceeds exact scalar range");
       number = static_cast<double>(scalar);
     }
-    else {
+    else if (sample.elementType == "int32") {
       std::int32_t scalar;
       std::memcpy(&scalar, bytes.data(), sizeof(scalar));
       number = scalar;
+    }
+    else {
+      if (bytes.front() > 1)
+        throw std::runtime_error("invalid qualification boolean scalar");
+      number = bytes.front();
     }
     if (!std::isfinite(number))
       throw std::runtime_error("nonfinite qualification KV scalar");

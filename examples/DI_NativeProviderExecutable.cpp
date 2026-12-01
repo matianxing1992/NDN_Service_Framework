@@ -1527,7 +1527,7 @@ main(int argc, char** argv)
         options.providerName, options.captureCompleteKvState, options.captureLogitsOutput,
         captureMaxRequestBytes);
     }
-    registerMaintainedNativeProviderBackends(*factory, sessionCache, std::move(stateProbe));
+    registerMaintainedNativeProviderBackends(*factory, sessionCache, stateProbe);
     if (options.wiringCheckOnly || options.tracerDeterministicRunner) {
       factory->registerBackend(
         "onnxruntime",
@@ -2206,6 +2206,7 @@ main(int argc, char** argv)
          providerBootId,
          providerStartedAtMs,
          factory,
+         stateProbe,
          artifactCache,
          protectedPlaintextCache,
          persistentRecipeResidencyIndex,
@@ -2664,6 +2665,12 @@ main(int argc, char** argv)
             config.kvStateStore->setProviderBootId(providerBootId);
             config.stageServiceTimeObserver = stageServiceTimeObserver;
             config.executionEvidenceObserver = executionEvidenceObserver;
+            if (stateProbe && !options.captureLogitsOutput.empty()) {
+              config.observeReduction = [stateProbe] (const RoleExecutionContext& context,
+                                                       const TensorBundle& output) {
+                stateProbe->recordReduction(context, output);
+              };
+            }
             if (statisticsOutput) {
               config.requestStatisticsObserver = std::make_shared<
                 std::function<void(const NativeRequestStatistics&)>>(

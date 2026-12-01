@@ -1209,6 +1209,8 @@ class Checker:
         import tempfile
         inputs = ("facts.json", "deepseek_v41_toy_full.onnx",
                   "deepseek_v41_toy_role0.onnx", "deepseek_v41_toy_role1.onnx")
+        if "rank_catalog" in self.index:
+            inputs += ("reference_expected.json", "reference.npz")
         with tempfile.TemporaryDirectory(prefix="spec272-repro-") as directory:
             root = Path(directory)
             for name in inputs:
@@ -1237,12 +1239,19 @@ class Checker:
                        "reproducibility: re-export sidecar is identical")
             ranked = ("catalog-rank.json", "local-profile-rank.json") \
                 if "rank_catalog" in self.index else ()
+            if ranked:
+                reference_dir = "cpp_reference_rank"
+                reference_files = tuple(sorted(path.relative_to(root).as_posix()
+                                               for path in (root / reference_dir).rglob("*")
+                                               if path.is_file()))
+                self.check(bool(reference_files), "reproducibility: ranked reference files")
+                ranked += reference_files
             for name in exporter.EXPORTED_FILES + ranked:
                 if name == "catalog-files.json":
                     continue  # compared above without the optional projection
                 committed = self.generated / name
                 regenerated = root / name
-                self.check(regenerated.is_file() and
+                self.check(regenerated.is_file() and committed.is_file() and
                            committed.read_bytes() == regenerated.read_bytes(),
                            "reproducibility: " + name + " is byte-identical")
         self.notes.append("reproducibility: second export is byte-identical")
