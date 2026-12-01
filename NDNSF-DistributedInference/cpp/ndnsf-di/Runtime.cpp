@@ -443,6 +443,9 @@ FrozenConfig freezeConfig(const std::filesystem::path& path,
   if (bootstrapMs > 86400000)
     throw DiError("INVALID_RUNTIME_CONFIGURATION", "local", "limits",
                   "bootstrap_ms exceeds 24 hours");
+  if (limits.contains("publication_ms") && positiveUnsigned(limits, "publication_ms") > 86400000)
+    throw DiError("INVALID_RUNTIME_CONFIGURATION", "local", "limits",
+                  "publication_ms exceeds 24 hours");
   const auto bootstrapDeadline = std::chrono::steady_clock::now() +
                                  std::chrono::milliseconds(bootstrapMs);
   const auto requireBootstrapBudget = [&] {

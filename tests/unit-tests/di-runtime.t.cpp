@@ -695,6 +695,15 @@ BOOST_AUTO_TEST_CASE(PublishStoredModeDoesNotRequireInferenceKeysOrGenerationBud
   TempRuntimeConfig files;
   RuntimeConfig config;
   config.nativeConfigPath = files.makePublishStoredConfig("publish-only.json").string();
+  auto withTimeout = config;
+  withTimeout.nativeConfigPath = files.rewrite("publish-only.json", "invalid-publication.json",
+    "\"bootstrap_ms\":1000", "\"bootstrap_ms\":1000,\"publication_ms\":86400001").string();
+  BOOST_CHECK_EXCEPTION(Runtime::open(withTimeout), DiError, [](const DiError& error) {
+    return error.code() == "INVALID_RUNTIME_CONFIGURATION" &&
+           std::string(error.what()).find("publication_ms") != std::string::npos;
+  });
+  config.nativeConfigPath = files.rewrite("publish-only.json", "publication.json",
+    "\"bootstrap_ms\":1000", "\"bootstrap_ms\":1000,\"publication_ms\":1800000").string();
 
   auto runtime = Runtime::open(config);
   BOOST_REQUIRE(runtime);

@@ -1196,6 +1196,18 @@ run(int argc, char** argv, bool& drainFailed)
   if (modelInputMode != "source" && modelInputMode != "publish-stored" &&
       modelInputMode != "stored")
     throw std::invalid_argument("model_input.mode is unsupported");
+  std::optional<std::chrono::milliseconds> publicationTimeout;
+  if (const auto value = config.get_optional<std::uint64_t>("limits.publication_ms")) {
+    if (*value == 0 || *value > 86400000)
+      throw std::invalid_argument("limits.publication_ms must be within 1..86400000");
+    publicationTimeout.emplace(*value);
+  }
+  if (config.get_child_optional("catalog.publication.stored_part_material_bytes")) {
+    if (modelInputMode == "source")
+      throw std::invalid_argument("multipart publication requires model_input.mode=publish-stored");
+    if (modelInputMode == "publish-stored" && !publicationTimeout)
+      throw std::invalid_argument("multipart publication requires limits.publication_ms");
+  }
   ndn::Name legacyJournalPrefix;
   if (importLegacyJournal) {
     legacyJournalPrefix = ndn::Name(argv[4]);
@@ -1517,11 +1529,12 @@ run(int argc, char** argv, bool& drainFailed)
   }
   auto user = runtime->user();
   if (modelInputMode == "publish-stored") {
+    const auto timeout = publicationTimeout.value_or(prepareOptions.timeout);
     const auto receipt = importLegacyJournal
       ? user.publishStoredModel("default", *storedModelRepository, storedPreparationState,
-          storedPrivateHandle, prepareOptions.timeout, legacyJournalPrefix)
+          storedPrivateHandle, timeout, legacyJournalPrefix)
       : user.publishStoredModel("default", *storedModelRepository, storedPreparationState,
-          storedPrivateHandle, prepareOptions.timeout);
+          storedPrivateHandle, timeout);
     if (!runtimeGuard.close(std::chrono::seconds(5)))
       throw std::runtime_error("NATIVE_PREPARATION_DRAIN_TIMEOUT");
     std::cout << nativeCanonicalJson(NativeJson{
@@ -1534,6 +1547,8 @@ run(int argc, char** argv, bool& drainFailed)
       }},
       {"sourceBytes", receipt.sourceBytes}, {"wireBytes", receipt.wireBytes},
       {"packetGroups", receipt.packetGroups}, {"objects", receipt.objectCount},
+      {"bootstrapTimeoutMs", prepareOptions.timeout.count()},
+      {"publicationTimeoutMs", timeout.count()},
     }) << std::endl;
     return 0;
   }

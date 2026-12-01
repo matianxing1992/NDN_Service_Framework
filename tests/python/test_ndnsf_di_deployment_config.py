@@ -1389,6 +1389,33 @@ def test_direct_stored_preparation_needs_no_inference_credentials_or_turns(ops, 
     assert not (root / 'evidence_root').exists()
 
 
+@pytest.mark.parametrize('publication_ms, message', [
+    (None, 'required for multipart publication'),
+    (0, 'expected integer'),
+    (True, 'expected integer'),
+    (86400001, 'exceeds 24 hours'),
+    (1800000, None),
+])
+def test_multipart_stored_preparation_has_independent_publication_timeout(
+        ops, deployment, publication_ms, message):
+    module = importlib.import_module('_spec217_ops.deployment_config')
+    root, config = _stored_deployment(deployment, prepare=True)
+    requester = config['requester']
+    requester['catalog']['publication'] = {'stored_part_material_bytes': 2 << 20}
+    requester['limits'] = {'bootstrap_ms': 600000}
+    if publication_ms is not None:
+        requester['limits']['publication_ms'] = publication_ms
+    path = write_config(root, config)
+    if message is not None:
+        with pytest.raises(module.DeploymentConfigError, match=message):
+            module.load_deployment(path)
+        assert not (root / 'private-model').exists()
+    else:
+        frozen = module.load_deployment(path)
+        assert frozen['requester']['limits'] == requester['limits']
+        assert frozen['requester']['catalog']['publication'] == requester['catalog']['publication']
+
+
 @pytest.mark.parametrize('timeout', [None, 30000, 2147483647])
 def test_repo_operation_budget_reaches_native_launch(ops, deployment, timeout):
     module = importlib.import_module('_spec217_ops.deployment_config')

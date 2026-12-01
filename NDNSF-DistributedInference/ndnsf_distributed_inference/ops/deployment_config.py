@@ -1101,6 +1101,11 @@ def _translate_requester(requester, network, security, controller, requester_ide
     mode = model_input.get('mode')
     if mode not in ('source', 'publish-stored', 'stored', 'source-cache'):
         _fail('requester.model_input.mode', 'expected source, publish-stored, stored or source-cache')
+    limits = _object(requester.get('limits', {}), 'requester.limits')
+    if 'publication_ms' in limits:
+        field = 'requester.limits.publication_ms'
+        if _integer(limits['publication_ms'], field) > 86400000:
+            _fail(field, 'exceeds 24 hours')
     wan = requester.get('wan_generation')
     if 'wan_generation' in requester:
         if operation != 'run' or mode not in ('source', 'stored', 'source-cache') or (
@@ -1182,6 +1187,15 @@ def _translate_requester(requester, network, security, controller, requester_ide
               'requester.model_input.repo_target.service_prefix', name=True)
         paths(model_input, ('private_handle_file',), 'requester.model_input', exists=mode == 'stored')
         catalog = _object(requester.get('catalog'), 'requester.catalog')
+        publication = _object(catalog.get('publication', {}), 'requester.catalog.publication')
+        if 'stored_part_material_bytes' in publication:
+            field = 'requester.catalog.publication.stored_part_material_bytes'
+            if _integer(publication['stored_part_material_bytes'], field, 3) > 96480000000:
+                _fail(field, 'exceeds the native part material budget')
+            if mode == 'source':
+                _fail(field, 'multipart publication requires publish-stored mode')
+            if mode == 'publish-stored' and 'publication_ms' not in limits:
+                _fail('requester.limits.publication_ms', 'required for multipart publication')
         source = _object(catalog.get('source'), 'requester.catalog.source')
         if mode in ('source', 'publish-stored'):
             paths(model_input, ('preparation_state_file',), 'requester.model_input', exists=False)
