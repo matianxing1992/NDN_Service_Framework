@@ -47,9 +47,10 @@ CPUExecutionProvider` and `MATMUL_RESULT 19.0 22.0 43.0 50.0`.
 
 ## CUDA custom op
 
-`engram_gather_cuda_op.cu` registers the same `ndnsf.deepseek::EngramGather` for
-`CUDAExecutionProvider`; its kernel launches on ORT's CUDA compute stream and
-consumes device pointers. `ort_custom_op_cuda_probe.cc` loads it in a CUDA-EP
+The product library
+`NDNSF-DistributedInference/cpp/adapters/deepseek/cuda/ort/engram-gather-cuda-custom-op.cu`
+registers `ndnsf.deepseek::EngramGather` for `CUDAExecutionProvider`; it wraps the
+product CUDA kernel ABI and launches on ORT's CUDA compute stream. `ort_custom_op_cuda_probe.cc` loads it in a CUDA-EP
 session and compares the output with the host reference.
 
 Build with a **glibc 2.31** CUDA devel image (the ubuntu22.04 image produces a
@@ -58,7 +59,9 @@ library requiring `GLIBC_2.34`, which the candidate SIF cannot load):
 ```bash
 apptainer exec nvidia-cuda-12.4.1-devel-ubuntu20.04.sif nvcc -std=c++17 \
   -arch=sm_89 -O2 -Xcompiler -fPIC -shared -I<ort-include> \
-  -o libengram_gather_cuda_op.so engram_gather_cuda_op.cu
+  -o libengram_gather_cuda_op.so \
+  <repo>/NDNSF-DistributedInference/cpp/adapters/deepseek/cuda/ort/engram-gather-cuda-custom-op.cu \
+  <repo>/NDNSF-DistributedInference/cpp/adapters/deepseek/cuda/deepseek-v41-cuda-kernels.cu
 ```
 
 Run in the candidate SIF on a GPU node with the host driver libraries bound
@@ -67,15 +70,18 @@ individually (see the CUDA-EP section above). Observed on itiger08 (RTX 5000 Ada
 
 ## FP8/FP4 GEMM CUDA custom ops
 
-`deepseek_quant_cuda_ops.cu` registers `ndnsf.deepseek::FP8Gemm` and
-`FP4Gemm` for `CUDAExecutionProvider`; `ort_quant_cuda_probe.cc` drives them with
+The product library
+`NDNSF-DistributedInference/cpp/adapters/deepseek/cuda/ort/deepseek-quant-cuda-custom-ops.cu`
+registers `ndnsf.deepseek::FP8Gemm` and `FP4Gemm` for `CUDAExecutionProvider`; `ort_quant_cuda_probe.cc` drives them with
 `gen_matmul.cc fp8gemm|fp4gemm` models (M=4, N=64, K=64). Build the library with
 the glibc 2.31 CUDA devel image exactly like the Engram op:
 
 ```bash
 apptainer exec nvidia-cuda-12.4.1-devel-ubuntu20.04.sif nvcc -std=c++17 \
   -arch=sm_89 -O2 -Xcompiler -fPIC -shared -I<ort-include> \
-  -o libdeepseek_quant_cuda_ops.so deepseek_quant_cuda_ops.cu
+  -o libdeepseek_quant_cuda_ops.so \
+  <repo>/NDNSF-DistributedInference/cpp/adapters/deepseek/cuda/ort/deepseek-quant-cuda-custom-ops.cu \
+  <repo>/NDNSF-DistributedInference/cpp/adapters/deepseek/cuda/deepseek-v41-cuda-kernels.cu
 ```
 
 Observed on itiger08 (RTX 5000 Ada):
