@@ -4010,6 +4010,7 @@ BOOST_AUTO_TEST_CASE(CompilesThePhysicalToyIntoTypedRankCallsAndReductions)
       BOOST_CHECK(source->onnxNodeIndices ==
                   recorded.at("node_indices").get<std::vector<std::uint64_t>>());
       BOOST_CHECK_EQUAL(input.source, rank == 0 ? "LOCAL_STEP" : "REMOTE_STEP");
+      BOOST_CHECK_EQUAL(input.layoutDigest, sum->outputSlots.front().layoutDigest);
     }
   }
   BOOST_CHECK(std::any_of(plan.dependencies.begin(), plan.dependencies.end(), [&] (const auto& e) {

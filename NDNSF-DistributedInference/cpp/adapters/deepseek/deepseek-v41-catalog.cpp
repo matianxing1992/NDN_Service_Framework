@@ -2337,7 +2337,11 @@ nativeCompileDeepSeekV41RankPlan(
       require(symbol != nullptr ? *symbol == "seq" : std::get<std::int64_t>(dimension) > 0,
               "rank graph port '" + port.name + "' has an unresolved dimension");
     }
-    return NativeStepSlotSpec{port.name, port.dtype, port.shape, slotLayoutDigest(port),
+    // The slot already names the SSA port. Dense rank contributions with the
+    // same type and shape have the same layout even when the Add names differ.
+    auto layout = port;
+    layout.name.clear();
+    return NativeStepSlotSpec{port.name, port.dtype, port.shape, slotLayoutDigest(layout),
                               "LOCAL_STEP", {}, {}};
   };
   for (std::size_t index = 0; index < plan.steps.size(); ++index) {
