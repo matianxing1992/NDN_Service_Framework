@@ -136,6 +136,14 @@ tmpfs，itiger11 的该路径位于约 250 GB 的系统盘。
    用户 HOME 或 `/project` 目录。提交前按该目的地的实际配额预算完整归档和
    控制回执。多个目录若共用一个配额，分别命名也会相互挤占。先确认同步写入，
    并为最终状态和清理回执留空间。
+   共享配额不足时，可把大 SIF 保留在工作站，并设 `platform.sif_source` 为
+   `job-tmp`，`platform.sif` 指向计算节点 `/tmp` 下的专用路径。`build_record`、
+   release 清单、冻结配置和角色收据仍由共享目录持有。`cluster up` 先校验构建记录，
+   计算节点在原有 staging 时限内等实际 SIF。取得本次 child 作业号后，可用
+   `srun --jobid=<child> --overlap -N <节点数> -n <节点数> --ntasks-per-node=1 --input=all`
+   把同一份 SIF 送到各节点。接收 step 在 `0700` 目录写临时文件，核对摘要后
+   原子改名为配置路径。
+   镜像加载前仍由同一 staging 入口校验完整字节和 SHA-256。时限须包含传输时间。
 5. 对通过脚本创建的节点本地输出根，可调用维护入口校验其路径及 job ID。
 
    ```bash

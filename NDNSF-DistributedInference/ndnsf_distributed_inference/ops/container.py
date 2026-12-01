@@ -813,6 +813,21 @@ def _stage_owned(config, args, root, home, role_id, endpoint):
     platform = config['platform']
     started = time.monotonic()
     try:
+        if platform.get('sif_source') == 'job-tmp':
+            if not env.get('SLURM_JOB_ID'):
+                raise cluster.ClusterError('SIF_JOB_TMP_REQUIRES_ALLOCATION')
+            source = Path(platform['sif'])
+            while not source.exists() and not source.is_symlink():
+                guard()
+                time.sleep(0.2)
+            guard()
+            info = source.lstat()
+            if (Path('/tmp') not in source.parents or source.resolve() != source or
+                    not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()):
+                raise cluster.ClusterError('SIF_JOB_TMP_SOURCE_INVALID')
+            if info.st_size != record['sif']['bytes']:
+                raise cluster.ClusterError('SIF_JOB_TMP_SOURCE_SIZE_MISMATCH')
+            cluster._private_directory(source.parent)
         child, row = cluster._spawn(state, root, stage_id, 'staging',
             ['/bin/sh', str(SCRIPTS / 'stage-sif.sh'), platform['sif'],
              platform['sif_sha256'], str(record['sif']['bytes'])], env, guard)

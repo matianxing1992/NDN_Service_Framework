@@ -278,7 +278,7 @@ def load_deployment(path, *, prepare_only=False):
     model_input = _object(requester_input.get('model_input', {}), 'requester.model_input')
     publish_only = config.get('operation') == 'prepare' and model_input.get('mode') == 'publish-stored'
     platform = _object(config["platform"], "platform", {
-        "kind", "sif", "sif_sha256", "build_record", "apptainer", "slurm",
+        "kind", "sif", "sif_sha256", "sif_source", "build_record", "apptainer", "slurm",
         "topology", "topology_sha256", "source_cache_payloads", "source_cache_objects"}, {"kind"})
     if not isinstance(platform["kind"], str) or platform["kind"] not in (
             "host", "minindn", "slurm-apptainer"):
@@ -350,6 +350,9 @@ def load_deployment(path, *, prepare_only=False):
 
     if not local:
         _object(platform, "platform", required={"sif", "sif_sha256", "build_record", "apptainer", "slurm"})
+        sif_source = platform.get('sif_source', 'shared')
+        if sif_source not in ('shared', 'job-tmp'):
+            _fail('platform.sif_source', 'expected shared or job-tmp')
         for key in ("source_cache_payloads", "source_cache_objects"):
             if key not in platform:
                 continue
@@ -357,8 +360,16 @@ def load_deployment(path, *, prepare_only=False):
             if model_input.get("mode") != "source-cache" and 'service_window_seconds' not in config:
                 _fail(field, "requires source-cache model input or an external Requester window")
             platform[key] = resolve(platform[key], field, directory=True)
-        for key in ("sif", "build_record", "apptainer"):
+        for key in ("build_record", "apptainer"):
             platform[key] = resolve(platform[key], "platform." + key, control=True, exists=True)
+        if sif_source == 'job-tmp':
+            image = Path(resolve(platform['sif'], 'platform.sif'))
+            if Path('/tmp') not in image.parents:
+                _fail('platform.sif', 'job-tmp source must be beneath /tmp')
+            platform['sif'] = str(image)
+            read_paths.add(image)
+        else:
+            platform['sif'] = resolve(platform['sif'], 'platform.sif', control=True, exists=True)
         if not DIGEST.fullmatch(_string(platform["sif_sha256"], "platform.sif_sha256")):
             _fail("platform.sif_sha256", "expected sha256 digest")
         # Reuse the exact wrapper admission implementation shipped in this wheel.
@@ -369,7 +380,8 @@ def load_deployment(path, *, prepare_only=False):
         _read_json(Path(platform['build_record']))
         try:
             validator['validate'](platform['build_record'], platform['sif'],
-                                  platform['sif_sha256'], purpose='deployment')
+                                  platform['sif_sha256'], verify_sif_hash=sif_source == 'shared',
+                                  purpose='deployment')
         except (validator['BuildRecordError'], OSError) as error:
             _fail('platform.build_record', str(error))
         slurm = _object(platform["slurm"], "platform.slurm", {

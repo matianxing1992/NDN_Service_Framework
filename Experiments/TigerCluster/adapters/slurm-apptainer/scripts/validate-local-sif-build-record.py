@@ -100,10 +100,9 @@ def validate(record_path: Path | str, sif_path: Path | str,
     recorded_sif = record.get("sif")
     if not isinstance(recorded_sif, dict) or recorded_sif.get("sha256") != expected_sha256:
         _fail("SPEC170_BUILD_RECORD_SIF_DIGEST_MISMATCH")
-    if verify_sif_hash:
-        if (not isinstance(recorded_sif.get("bytes"), int)
-                or recorded_sif["bytes"] != sif.stat().st_size):
-            _fail("SPEC170_BUILD_RECORD_SIF_SIZE_MISMATCH")
+    if (type(recorded_sif.get("bytes")) is not int or recorded_sif["bytes"] <= 0 or
+            (verify_sif_hash and recorded_sif["bytes"] != sif.stat().st_size)):
+        _fail("SPEC170_BUILD_RECORD_SIF_SIZE_MISMATCH")
     actual = expected_sha256
     if verify_sif_hash:
         actual = _sha256(sif)
@@ -133,8 +132,8 @@ def main() -> int:
         "--metadata-only",
         action="store_true",
         help=(
-            "Validate the immutable build record and SIF size without reading "
-            "the full SIF; the caller must hash the staged SIF before execution."
+            "Validate the immutable build record and its declared SIF size. "
+            "The caller must verify the actual SIF before execution."
         ),
     )
     args = parser.parse_args()

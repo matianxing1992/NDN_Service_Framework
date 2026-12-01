@@ -3951,6 +3951,35 @@ def test_tiger_configuration_requires_actual_image_provenance(ops, deployment, m
         parser.load_deployment(write_config(root, config))
 
 
+@pytest.mark.parametrize('case, expected', [
+    ('delivered-later', None), ('shared-missing', 'required input is unavailable'),
+    ('outside-tmp', 'must be beneath /tmp'), ('bad-metadata', 'SIF_SIZE_MISMATCH'),
+])
+def test_tiger_accepts_deferred_sif_only_with_a_sealed_job_tmp_source(ops, deployment, case, expected):
+    parser, _ = ops
+    root, config = deployment
+    _tiger_config(root, config)
+    platform = config['platform']
+    platform['sif'] = str(root / 'intake' / 'application.sif')
+    if case != 'shared-missing':
+        platform['sif_source'] = 'job-tmp'
+    if case == 'outside-tmp':
+        platform['sif'] = '/project/incorrect/application.sif'
+    if case == 'bad-metadata':
+        record = json.loads((root / 'build-record.json').read_text())
+        record['sif']['bytes'] = 0
+        _write_tiger_record(root, record)
+    path = write_config(root, config)
+    if expected:
+        with pytest.raises(parser.DeploymentConfigError, match=expected):
+            parser.load_deployment(path)
+    else:
+        normalized = parser.load_deployment(path)
+        assert normalized['platform']['sif'] == platform['sif']
+        assert normalized['platform']['sif_source'] == 'job-tmp'
+        assert not Path(platform['sif']).exists()
+
+
 def test_host_rejects_container_build_record(ops, deployment):
     parser, _ = ops
     root, config = deployment
@@ -4953,6 +4982,55 @@ def test_node_staging_timeout_closes_real_shell_and_worker(node_container, monke
     assert state['cleanup'][0]['status'] == 'ZERO'
     assert not Path('/proc', pid_file.read_text().strip()).exists()
     assert container.cluster.owned_state(state['launches'][0]['proof']) == 'EXITED'
+
+
+@pytest.mark.parametrize('case, expected', [
+    ('arrival', None), ('missing', 'SIF_STAGE_TIMEOUT'),
+    ('wrong-size', 'SIF_JOB_TMP_SOURCE_SIZE_MISMATCH'), ('wrong-bytes', 'SIF_DIGEST_MISMATCH'),
+])
+def test_node_only_stages_exact_sif_after_job_tmp_arrival(node_container, monkeypatch, case, expected):
+    config, container, frozen, _, _ = node_container
+    platform = config['platform']
+    original = Path(platform['sif']).read_bytes()
+    incoming = frozen.parent / 'intake' / 'application.sif'
+    incoming.parent.mkdir(mode=0o700)
+    platform.update(sif=str(incoming), sif_source='job-tmp')
+    monkeypatch.setenv('SLURM_JOB_ID', '12345')
+    monkeypatch.setenv('NDNSF_SIF_CACHE_DIR', str(frozen.parent / 'image-cache'))
+    actor = next(actor for actor in config['actors'] if actor['id'] == 'p0')
+    evidence = frozen.parent / 'actors/p0'
+    container.cluster._private_directory(evidence)
+    args = SimpleNamespace(boot_id='b' * 32, configuration_sha256='a' * 64,
+                           timeout=0.1 if case == 'missing' else 3)
+    if case == 'wrong-size':
+        incoming.write_bytes(original + b'extra')
+    elif case == 'wrong-bytes':
+        incoming.write_bytes(bytes(byte ^ 0xff for byte in original))
+    elif case == 'arrival':
+        partial = incoming.with_suffix('.partial')
+        partial.write_bytes(original)
+        real_sleep = container.time.sleep
+
+        def deliver_on_wait(seconds):
+            if partial.exists():
+                partial.rename(incoming)
+            real_sleep(seconds)
+
+        monkeypatch.setattr(container.time, 'sleep', deliver_on_wait)
+
+    def stage_image():
+        return container.stage_image(config, args, evidence, actor['credential_home'],
+                                     actor['id'], config['nodes'][0]['nfd']['socket'])
+
+    if expected:
+        with pytest.raises(container.cluster.ClusterError, match=expected):
+            stage_image()
+    else:
+        assert Path(stage_image()).read_bytes() == original
+    state = json.loads((evidence / 'staging' / config['deployment_id'] / 'state.json').read_text())
+    assert state['status'] == 'STOPPED'
+    assert bool(state['launches']) == (case in ('arrival', 'wrong-bytes'))
+    assert all(row['status'] == 'ZERO' for row in state['cleanup'])
 
 
 @pytest.mark.parametrize('status', ['STARTING', 'UNKNOWN', 'lock-held'])
