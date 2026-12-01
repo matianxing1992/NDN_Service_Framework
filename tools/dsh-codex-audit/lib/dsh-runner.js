@@ -89,7 +89,8 @@ async function snapshotReader(snapshot) {
   const paths = [...Object.keys(snapshot.hashes),
     ...input.filter(entry => entry.isFile()).map(entry => `__audit_input__/${entry.name}`)].sort();
   const allowed = new Set(paths);
-  return async (name, args) => {
+  const stats = { evidenceReads: 0 };
+  const read = async (name, args) => {
     const offset = args?.offset ?? 0;
     if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid snapshot offset');
     if (name === 'list_snapshot' && typeof args?.query === 'string') {
@@ -139,6 +140,7 @@ async function snapshotReader(snapshot) {
           }
         } finally { await file.close(); }
       }
+      if (matches.length) ++stats.evidenceReads;
       return matches.length ? matches.join('') :
         'no matches in the frozen snapshot; widen the pattern or check the path prefix';
     }
@@ -164,10 +166,12 @@ async function snapshotReader(snapshot) {
           if (first + width > length) length = first;
         }
       }
+      ++stats.evidenceReads;
       return `path=${args.path}; offset=${offset}; nextOffset=` +
         `${offset + length < stat.size ? offset + length : 'end'}\n${buffer.toString('utf8', 0, length)}`;
     } finally { await file.close(); }
   };
+  return { read, stats };
 }
 
 export function prepareDshAudit(llm, option, effort, signal) {
@@ -184,7 +188,7 @@ export function prepareDshAudit(llm, option, effort, signal) {
 export async function runDshAudit(llm, option, { record, settings, snapshot, signal, onAttempt }) {
   const deadline = AbortSignal.timeout(settings.timeoutMs ?? 3600000);
   signal = signal ? AbortSignal.any([signal, deadline]) : deadline;
-  const read = await snapshotReader(snapshot);
+  const { read, stats } = await snapshotReader(snapshot);
   const messages = [{ role: 'user', content: [{ type: 'text', text: snapshot.prompt +
     '\n使用 list_snapshot、grep_snapshot 和 read_snapshot 检查证据，以字节偏移继续读取。' +
     '先读 source-changes.json；对其列出的每个源码文件，必须实际读取相关代码（或精确 grep 后读取命中处）再下结论，' +
@@ -193,6 +197,8 @@ export async function runDshAudit(llm, option, { record, settings, snapshot, sig
     '\n最终仅返回符合此 schema 的 JSON：' + JSON.stringify(REPORT_SCHEMA) }] }];
   let contextBytes = 0;
   let calls = 0;
+  let unreadReportRetried = false;
+  const sourceChanges = snapshot.basis?.workingTreeChanges?.length ?? 0;
   const usage = [];
   let selectedEffort;
   for (let round = 0; round < MAX_ROUNDS; round++) {
@@ -227,6 +233,20 @@ export async function runDshAudit(llm, option, { record, settings, snapshot, sig
       const text = content.filter(block => block.type === 'text').map(block => block.text).join('');
       try {
         const result = reportSchema.parse(JSON.parse(text.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1')));
+        // A report that never opened a source file cannot have checked the
+        // working-tree changes it claims to audit. Give the model one guided
+        // chance to read the evidence instead of accepting an ungrounded report.
+        if (sourceChanges > 0 && stats.evidenceReads === 0 && !unreadReportRetried) {
+          unreadReportRetried = true;
+          messages.push({ id: randomUUID(), role: 'assistant', content, source: {
+            kind: 'model', provider: call.config.provider, model: call.config.model,
+            replayState: finish.replayState } });
+          messages.push({ id: randomUUID(), role: 'user', content: [{ type: 'text', text:
+            '报告未被接受：快照含当前源码/工作区改动，但本轮没有实际读取任何源码。' +
+            '请先用 grep_snapshot 定位，再用 read_snapshot 读取 source-changes.json 中列出的文件' +
+            '及其调用链，然后重新提交报告；未读取的文件只能标为未验证。' }] });
+          continue;
+        }
         return { ...result, usage: usage.length ? { calls: usage } : undefined,
           effectiveModel: call.config.model, effectiveEffort: selectedEffort,
           modelObservation: { status: 'routed', source: 'dsh-llm', provider: call.config.provider } };

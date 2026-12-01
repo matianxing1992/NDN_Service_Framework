@@ -138,3 +138,40 @@ test('DSH audit can grep source and must read code before reporting', async t =>
   });
   assert.equal(result.report, report.report);
 });
+
+test('DSH audit rejects a report that never read changed source', async t => {
+  const path = await mkdtemp(join(tmpdir(), 'dsh-audit-gate-'));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  await mkdir(join(path, '__audit_input__'));
+  await writeFile(join(path, 'source.cpp'), 'int main() { return 0; }\n');
+  const snapshot = { path, hashes: { 'source.cpp': 'fixture' }, prompt: 'audit code',
+    basis: { workingTreeChanges: [{ path: 'source.cpp', index: ' ', worktree: 'M' }] } };
+  const report = { report: 'Evidence reviewed', documentChanges: [],
+    blockedRecovery: { decision: 'not-applicable', summary: '', steps: [] } };
+  let round = 0;
+  const llm = { async prepareCall(config) {
+    return { config, async *stream(request) {
+      ++round;
+      if (round === 1) {
+        yield block({ type: 'text', text: JSON.stringify(report) });
+        yield finish('stop');
+      } else if (round === 2) {
+        const rejection = request.messages.findLast(message => message.role === 'user');
+        assert.match(rejection.content[0].text, /报告未被接受/);
+        yield block({ type: 'tool-call', name: 'read_snapshot', id: 'r',
+          arguments: JSON.stringify({ path: 'source.cpp' }) });
+        yield finish('tool-calls');
+      } else {
+        const tool = request.messages.findLast(message => message.role === 'tool');
+        assert.match(tool.content[0].text, /int main/);
+        yield block({ type: 'text', text: JSON.stringify(report) });
+        yield finish('stop');
+      }
+    } };
+  } };
+  const result = await runDshAudit(llm, { engine: 'dsh', provider: 'p', modelId: flash }, {
+    record: { sessionId: 's' }, snapshot, settings: { effort: DSH_DEFAULT_EFFORT },
+  });
+  assert.equal(round, 3);
+  assert.equal(result.report, report.report);
+});
