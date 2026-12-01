@@ -39,7 +39,7 @@ window.__ModuleLoader__.load({ id: 'dsh-codex-audit', factory: require => {
   // A long session exceeds any fixed transcript budget, so the panel states what the
   // model actually received instead of implying the whole conversation was audited.
   const conversationInput = value => {
-    if (!value?.focus) return '';
+    if (!value?.focus) return '本快照未包含输入统计（生成器过旧或记录缺失）';
     const focused = `本期 ${value.totalEvents} 条记录中纳入 ${value.focus.events} 条` +
       `（${mib(value.focus.bytes)}）`;
     const parts = [focused];
