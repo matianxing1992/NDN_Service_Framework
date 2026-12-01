@@ -1836,6 +1836,7 @@ run(int argc, char** argv, bool& drainFailed)
       ? makeNativeWorkStatistics() : nullptr;
     std::int64_t requestSubmittedSteadyNs = 0;
     std::int64_t requestSubmittedCpuNs = -1;
+    std::int64_t firstStreamEventEmittedSteadyNs = 0;
     const auto statisticsStartedCpu = statisticsOutput
       ? ndnsf::di::detail::nativeProcessCpuTimeNs() : -1;
     const auto statisticsStarted = statisticsOutput
@@ -1859,6 +1860,8 @@ run(int argc, char** argv, bool& drainFailed)
               ? NativeJson(nullptr) : NativeJson(requestSubmittedSteadyNs)},
             {"requestSubmittedProcessCpuNs", requestSubmittedCpuNs < 0
               ? NativeJson(nullptr) : NativeJson(requestSubmittedCpuNs)},
+            {"firstStreamEventEmittedSteadyNs", firstStreamEventEmittedSteadyNs == 0
+              ? NativeJson(nullptr) : NativeJson(firstStreamEventEmittedSteadyNs)},
             {"startedBoundary", "before-input-and-options-read"},
             {"submittedBoundary", "before-native-request-call"},
             {"clockDomain", clockDomain ? NativeJson(*clockDomain) : NativeJson(nullptr)},
@@ -1994,6 +1997,10 @@ run(int argc, char** argv, bool& drainFailed)
         // marker follows actual text output from the requester executable and
         // its flush boundary, with a distinct execution role.
         std::cout.flush();
+        if (firstEvent && statisticsOutput) {
+          firstStreamEventEmittedSteadyNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        }
         if (firstEvent && diagnosticOutputEnabled()) {
           std::cout << "NATIVE_STREAM_FIRST_EVENT index=" << turnIndex
                     << " request=" << handle.id() << std::endl;
