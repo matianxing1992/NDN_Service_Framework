@@ -41,6 +41,7 @@ export default class CodexAudit extends TypertRemoteService {
     ctx.effect(() => async () => {
       this.closing = true;
       clearTimeout(this.timer);
+      clearInterval(this.modelRefreshTimer);
       await this.ready;
       await Promise.all([this.guard?.close(), this.manager?.close()]);
       await this.blockedWork;
@@ -133,6 +134,13 @@ export default class CodexAudit extends TypertRemoteService {
     this.ctx.on('goal/changed', ({ change }) => {
       if (change.operation === 'block') this.requestBlockedReview();
     });
+    // Provider catalogs can change without a reliable event (manual profile
+    // patch, external settings writer, late credential resolution). Poll the
+    // Host registry so the DSH group converges without any panel action.
+    this.modelRefreshTimer = setInterval(() => {
+      if (!this.closing) this.refreshDshModels().catch(error => this.ctx.logger.error(error));
+    }, 30000);
+    this.modelRefreshTimer.unref?.();
     let observed = false;
     for (const record of this.manager.state.records) {
       if (record.status !== 'completed' || !record.codexThreadId || record.modelObservation?.status === 'confirmed') continue;
