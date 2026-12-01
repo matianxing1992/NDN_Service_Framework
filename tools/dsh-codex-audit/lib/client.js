@@ -263,6 +263,9 @@ window.__ModuleLoader__.load({ id: 'dsh-codex-audit', factory: require => {
           record.replies.length ? 'good' : ''))),
     h('p', null, `${record.id}；完成：${date(record.finishedAt)}；耗时：` +
       `${Math.round(((record.finishedAt ?? Date.now()) - record.startedAt) / 1000)} 秒；尝试 ${record.attempts} 次`),
+    record.cacheMetrics && h('p', null,
+      `缓存命中：${(record.cacheMetrics.hitRate * 100).toFixed(1)}%` +
+      `（缓存读 ${record.cacheMetrics.cacheReadTokens} / 提示 ${record.cacheMetrics.promptTokens} tokens）`),
     h('p', null, record.modelObservation?.status === 'confirmed' ?
       `运行记录确认：${record.effectiveModel} · ${record.effectiveEffort === 'xhigh' ? 'Extra high（xhigh）' : record.effectiveEffort}` :
       record.modelObservation?.status === 'routed' ?

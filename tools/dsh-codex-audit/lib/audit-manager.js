@@ -323,6 +323,16 @@ export class AuditManager {
       record.modelObservation = result.modelObservation ?? null;
       record.codexThreadId = result.threadId ?? null;
       record.usage = result.usage ?? null;
+      if (Array.isArray(result.usage?.calls) && result.usage.calls.length) {
+        const sum = result.usage.calls.reduce((total, call) => ({
+          inputTokens: total.inputTokens + (call.inputTokens ?? 0),
+          cacheReadTokens: total.cacheReadTokens + (call.cacheReadTokens ?? 0),
+          outputTokens: total.outputTokens + (call.outputTokens ?? 0),
+        }), { inputTokens: 0, cacheReadTokens: 0, outputTokens: 0 });
+        const promptTokens = sum.inputTokens + sum.cacheReadTokens;
+        record.cacheMetrics = { ...sum, promptTokens,
+          hitRate: promptTokens > 0 ? sum.cacheReadTokens / promptTokens : 0 };
+      }
       record.sourceCheck = result.sourceCheck ?? null;
       record.documentError = result.documentError ?? null;
       record.status = 'completed';
