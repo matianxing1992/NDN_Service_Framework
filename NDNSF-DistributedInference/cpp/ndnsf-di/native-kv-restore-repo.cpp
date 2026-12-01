@@ -151,6 +151,13 @@ nativeRestoreKvForInvocation(NativeProviderRuntime& runtime,
     reference.expectedSha256 = restore.saved.originalWireSha256;
     reference.forwardingHint = ndn::Name(policy.repoProvider).toUri();
     reference.packetSetMetadata = manifest;
+    const auto verifier = [writer = policy.storageWriter, current, deadline,
+                           producer = restore.saved.protection.producerPrefix](const ndn::Data& data) {
+      current();
+      const auto& wire = data.wireEncode();
+      return writer->validateProducerPacketWireUntil(ndn::Buffer(wire.begin(), wire.end()),
+        producer, deadline);
+    };
     auto restoreConfig = repo::PersistentRepoClientConfig{};
     restoreConfig.servicePrefix = ndn::Name(policy.repoServicePrefix);
     restoreConfig.providerScope = {ndn::Name(policy.repoProvider)};
@@ -169,45 +176,13 @@ nativeRestoreKvForInvocation(NativeProviderRuntime& runtime,
     bound.maxPacketWireBytes = limits.maxPacketWireBytes;
     bound.maxManifestWireBytes = limits.maxManifestWireBytes;
     bound.ackCollectionTimeMs = limits.ackCollectionTimeMs;
-    // A current checkpoint's root is "<objectPrefix>/MANIFEST", so the Producer scope
-    // is recoverable and the reader checks root, pages and segments itself. A
-    // pre-row checkpoint kept a different recorded name shape; it is not a manifest
-    // root, so it stays on the historical exact-packet path with its verifier.
-    const auto rootName = ndn::Name(reference.objectName);
-    const bool manifestRoot = !rootName.empty() &&
-      rootName[-1] == ndn::name::Component("MANIFEST");
-    if (manifestRoot) {
-      ndn_service_framework::SegmentManifestScope restoreScope{
-        restore.saved.protection.producerPrefix, rootName.getPrefix(-1)};
-      // Same binding the writer computes: the digest of the object prefix wire.
-      const auto& encodedPrefix = restoreScope.objectPrefix.wireEncode();
-      const auto binding = ndn_service_framework::makeNamingDigestComponent(
-        std::string(encodedPrefix.begin(), encodedPrefix.end()));
-      if (binding.value_size() != restoreScope.bindingDigest.size())
-        throw std::invalid_argument("KV restore manifest binding is malformed");
-      std::copy(binding.value_begin(), binding.value_end(),
-                restoreScope.bindingDigest.begin());
-      bound.segmentManifest =
-        std::make_shared<const ndn_service_framework::SegmentManifestScope>(restoreScope);
-    }
     restoreRequest.manifestBound = std::move(bound);
     restoreRequest.target = {"", policy.repoProvider, policy.repoServicePrefix};
-    if (!manifestRoot) {
-      const auto verifier = [writer = policy.storageWriter, current, deadline,
-                             producer = restore.saved.protection.producerPrefix](
-        const ndn::Data& data) {
-        current();
-        const auto& wire = data.wireEncode();
-        return writer->validateProducerPacketWireUntil(ndn::Buffer(wire.begin(), wire.end()),
-          producer, deadline);
-      };
-      restoreRequest.verifyWire =
-        std::make_shared<const std::function<bool(const std::vector<std::uint8_t>&)>>(
-          [verifier](const std::vector<std::uint8_t>& wire) {
-            const ndn::Data packet{ndn::Block(ndn::span<const std::uint8_t>(wire.data(), wire.size()))};
-            return verifier(packet);
-          });
-    }
+    restoreRequest.verifyWire = std::make_shared<const std::function<bool(const std::vector<std::uint8_t>&)>>(
+      [verifier](const std::vector<std::uint8_t>& wire) {
+        const ndn::Data packet{ndn::Block(ndn::span<const std::uint8_t>(wire.data(), wire.size()))};
+        return verifier(packet);
+      });
     repo::RepoOperationOptions restoreOptions;
     restoreOptions.deadline = std::chrono::steady_clock::now() +
       std::chrono::milliseconds(std::max(1, remaining()));
