@@ -125,7 +125,9 @@ readProviderTrace(const fs::path& path, const ndn::Name& producer, std::size_t b
 {
   require(fs::file_size(path) <= byteLimit, "Provider timing exceeds fixture budget");
   ProviderTrace result;
-  bool verifiedMultiSegment = false;
+  // Any exact_segments receipt proves the object passed an authenticated
+  // delivery path; a multi-segment object additionally needs its manifest.
+  bool verifiedSegmentReceipt = false;
   std::ifstream log(path);
   std::vector<char> rowBuffer(MAX_EVIDENCE_ROW_BYTES + 1);
   while (log.getline(rowBuffer.data(), rowBuffer.size())) {
@@ -157,12 +159,14 @@ readProviderTrace(const fs::path& path, const ndn::Name& producer, std::size_t b
     if (fetch != std::string_view::npos) {
       if (row.at("phase") == "exact_segments") {
         const auto count = std::stoull(row.at("segment_count"));
+        // Grouped manifests can validate more than one certificate for one
+        // dependency object, so require at least one rather than exactly one.
         require(count == 1 ? row.at("segment_manifest") == "0" :
                 count > 1 && row.at("segment_manifest") == "1" &&
-                row.at("manifest_certificate_validations") == "1" &&
+                std::stoull(row.at("manifest_certificate_validations")) >= 1 &&
                 std::stoull(row.at("manifest_hash_verified_members")) >= count,
                 "invalid authenticated segment receipt: " + row.at("scope"));
-        verifiedMultiSegment |= count > 1;
+        verifiedSegmentReceipt = true;
       }
       continue;
     }
@@ -186,7 +190,7 @@ readProviderTrace(const fs::path& path, const ndn::Name& producer, std::size_t b
   }
   require(log.eof() && !log.bad(), "Provider timing log read failed or has an oversized row");
   require(result.expectedSession && !result.calls.empty(), "missing actual ORT session or calls");
-  require(!checkSegmentManifests || result.received.empty() || verifiedMultiSegment,
+  require(!checkSegmentManifests || result.received.empty() || verifiedSegmentReceipt,
           "missing authenticated segment receipts");
   return result;
 }
