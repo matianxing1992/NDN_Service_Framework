@@ -1294,10 +1294,11 @@ BOOST_AUTO_TEST_CASE(ReopensInAFreshProcessAndMatchesTheSourcePreparation)
  * handle from the exported file, rebuilds the Repo view from disk only, reads
  * every original packet by its recorded name and reopens the source-free
  * catalog, then reports the reproduced fingerprint. */
-BOOST_AUTO_TEST_CASE(ChildReopensTheStoredModelReadBack)
+BOOST_AUTO_TEST_CASE(ChildReopensTheStoredModelReadBack, *boost::unit_test::disabled())
 {
   const char* directoryValue = std::getenv(CHILD_DIR_ENV);
-  if (directoryValue == nullptr || *directoryValue == '\0') return;  // parent-only case
+  BOOST_REQUIRE_MESSAGE(directoryValue != nullptr && *directoryValue != '\0',
+                        "the parent reopen test must supply the scratch directory");
   const std::filesystem::path directory(directoryValue);
   const auto expectedBytes = readFile(directory / "expected-fingerprint.json");
   const auto expectedFingerprint = nativeParseJson(
