@@ -1,3 +1,21 @@
+## 0.2.21 focused provenance and live activation (2026-12-01)
+
+- `describeConversationInput` maps section `focused` to the stored
+  `basis.conversation.focus` key. A missing key or a legacy `focused` key returns
+  the explicit `本快照未包含输入统计` fallback, never
+  `旧记录未保存输入统计`. `node --test test/snapshot.test.js` covers both the
+  normal and legacy shapes (5/5); `npm test` is 124/124.
+- `createSnapshot` always writes `basis.conversation.focus` and both `focus.txt`
+  and the prompt use the same describer, so a correctly generated snapshot shows
+  the focused event count, byte count, seq range and omission note.
+- Live activation gap: the installed 0.2.21 package could not be activated in the
+  running Host; `plugin_manager set_bundle` returned
+  `HMR transactions cannot be nested`, so snapshots generated before a Host
+  restart still came from 0.2.18 and still printed the legacy sentence. Source and
+  package tests do not prove live activation. A DSH Web Host restart (or clearing
+  the pending HMR transaction) is required; the live panel should then be checked
+  for `dsh-codex-audit 0.2.21` and a new snapshot's first focus line.
+
 ## 0.2.18 prompt-cache measurements and config source (2026-12-01)
 
 - Prefix layout: message 1 is a byte-stable audit contract/tool schema, message 2
@@ -33,16 +51,6 @@
   input 61,736 + cacheRead 0 because the prefix was mutated by context pruning.
 - `npm test`: 124 passed. Failed transient attempts no longer contribute usage
   to the aggregate (only a completed attempt's usage is appended).
-- Focused provenance regression: `describeConversationInput` maps `focused` to the
-  stored `focus` key; a missing or legacy `focused` basis returns the explicit
-  "本快照未包含输入统计" fallback, never `旧记录未保存输入统计`. `node --test
-  test/snapshot.test.js` covers both the normal and legacy shapes.
-- HMR state (2026-12-01): the installed 0.2.21 package could not be activated in the
-  running Host; `plugin_manager` returned `HMR transactions cannot be nested`, so
-  snapshots generated before a Host restart still came from 0.2.18. A restart of the
-  DSH Web Host (or clearing the pending HMR transaction) is required before live
-  snapshots show the fixed focused statistics; source/package tests do not prove
-  live activation.
 - Limitation: provider-side caching is automatic and not guaranteed by the
   plugin; profile config is deployment-side and must be repeated on another
   host. `cacheRetention: long` storage/expiry behavior is provider-specific.
