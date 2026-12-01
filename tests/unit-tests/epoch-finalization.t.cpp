@@ -89,6 +89,84 @@ DecodeStateIdentityV1 identityFor(unsigned stage)
 }
 }
 
+BOOST_AUTO_TEST_CASE(StopsAnActivationOnlyPeerOfTheTerminalRank)
+{
+  auto io = std::make_shared<EpochIo>();
+  NativeProviderRuntime terminal(1), peer(1);
+  NativeExecutionPlan plan;
+  plan.roles = {"/Stage/0", "/Stage/1"};
+  NativeDependencySpec activation;
+  activation.producers = {plan.roles[0]};
+  activation.consumers = {plan.roles[1]};
+  activation.keyScope = "activation";
+  activation.topicPrefix = "/test";
+  activation.objectNameTemplate = "/test/activation/{sequence}";
+  activation.operationKind = "ACTIVATION";
+  activation.tensors = {"hidden"};
+  auto feedback = activation;
+  feedback.consumers = feedback.producers;
+  feedback.keyScope = "feedback";
+  feedback.objectNameTemplate = "/test/feedback/{sequence}";
+  feedback.operationKind = "TOKEN_FEEDBACK";
+  feedback.tensors = {"input_ids"};
+  plan.dependencies = {activation, feedback};
+  NativeProviderAssignment assignment;
+  assignment.providerByRole = {{plan.roles[0], "/provider/0"}, {plan.roles[1], "/provider/1"}};
+  std::array<unsigned, 2> calls{};
+  const auto configure = [&](unsigned index, NativeProviderRuntime& runtime) {
+    const auto identity = identityFor(index);
+    NativeModelRunnerSpec spec;
+    spec.role = identity.roleName;
+    spec.kind = "onnx-model";
+    spec.backend = "test-terminal-activation";
+    spec.path = "/fixture/no-file";
+    auto runner = makeNativeModelRunner([&, index](const RoleExecutionContext& context) {
+      ++calls[index];
+      const NamedTensor hidden{"hidden", TensorElementType::Int64, {1}, raw<std::int64_t>({7})};
+      if (index == 1) {
+        const auto received = decodeTensorBundle(context.inputsByScope.at("activation").payload);
+        if (findTensor(received, "hidden").payload != hidden.payload)
+          throw std::runtime_error("peer received another activation");
+        return std::map<std::string, TensorBundle>{};
+      }
+      const NamedTensor logits{"logits", TensorElementType::Float32, {1, 2}, raw<float>({0, 1})};
+      return std::map<std::string, TensorBundle>{
+        {"activation", makeEncodedTensorBundle("activation", {hidden})},
+        {"result", makeEncodedTensorBundle("result", {logits})}};
+    });
+    runtime.registerRunner(spec, runner);
+    NativeEpochCoordinatorConfig config{runtime, plan, assignment, io};
+    config.sessionId = "session";
+    config.requestId = "request";
+    config.role = identity.roleName;
+    config.localProvider = identity.providerIdentity;
+    config.lineagePlanDigest = hash('0');
+    config.stateIdentityTemplate = identity;
+    config.positionPolicyDigest = identity.positionDigest;
+    config.samplingDigest = hash('1');
+    config.maxEpochs = 1;
+    config.terminalRole = index == 0;
+    config.prepareRunner = [runner] { return runner; };
+    if (index == 0)
+      config.initialInputs = {{"prompt", makeEncodedTensorBundle("prompt", {
+        {"input_ids", TensorElementType::Int64, {1, 1}, raw<std::int64_t>({7})}})}};
+    return config;
+  };
+  auto peerRun = std::async(std::launch::async, [config = configure(1, peer)]() mutable {
+    return runNativeEpochCoordinator(std::move(config));
+  });
+  const auto terminalResult = runNativeEpochCoordinator(configure(0, terminal));
+  const auto peerResult = peerRun.get();
+  BOOST_REQUIRE(terminalResult.finalPayload);
+  BOOST_CHECK(peerResult.stoppedByUpstream);
+  BOOST_CHECK(!peerResult.finalPayload);
+  BOOST_CHECK_EQUAL(peerResult.epochsExecuted, 1U);
+  BOOST_CHECK_EQUAL(peerResult.cacheObservations.size(), 1U);
+  BOOST_CHECK_EQUAL(calls[0], 1U);
+  BOOST_CHECK_EQUAL(calls[1], 1U);
+  BOOST_CHECK_EQUAL(io->objects.count("/test/activation/1"), 1U);
+}
+
 BOOST_AUTO_TEST_CASE(Spec189TwoRoleFinalizationCarriesRealActivation)
 {
   // 0: empty feedback digest; 1-4: existing finalization failure boundaries;

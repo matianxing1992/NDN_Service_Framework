@@ -2060,6 +2060,9 @@ runNativeEpochCoordinator(NativeEpochCoordinatorConfig config)
           // before that state-only pass has committed the receipt state.
           continue;
         }
+        // A terminal rank can also feed an activation-only peer. Feedback only
+        // reaches token consumers, so drain its activation edges explicitly.
+        publishTerminalActivation(config, nextRole);
         result.finalExecutionEvidence = std::move(roleResult.executionEvidence);
         return result;
       }
