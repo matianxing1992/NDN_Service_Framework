@@ -389,6 +389,14 @@ BOOST_AUTO_TEST_CASE(SelectionRoleWireCarriesTheCustomOpDomains)
   auto empty = role;
   empty.customOpDomains = {""};
   BOOST_CHECK_THROW(nativeSelectionRoleV3ToJson(empty), std::invalid_argument);
+
+  // Decoding enforces the complete V3 local-role contract: a prepared role
+  // fragment without the assignment/projection context is rejected, and
+  // malformed wire fails at parse time.
+  BOOST_CHECK_THROW(nativeSelectionRoleV3FromJson(wire, role.selectedRole),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(nativeSelectionRoleV3FromJson("not-json", role.selectedRole),
+                    std::exception);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
