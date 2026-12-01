@@ -661,8 +661,8 @@ def role_mounts(config, source, actor=None, *, node=None, management=None,
                         add(values[field])
 
             track_wan_component_paths(requester, add_component_inputs, shared_source_cache=True)
-            # The native Requester creates a sibling staging directory and renames it.
-            output(wan['output_directory'])
+            # Only the job-local native commit is writable inside the image.
+            output(cluster._wan_clip_path(config, evidence / 'runtime' / config['deployment_id']))
         for key, path in requester.get('grant', {}).items():
             if key.endswith('_file'):
                 add(path)

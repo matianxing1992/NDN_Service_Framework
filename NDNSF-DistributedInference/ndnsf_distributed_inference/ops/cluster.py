@@ -234,6 +234,15 @@ def _valid_intent(row, state):
         return False
 
 
+def _wan_clip_path(config, directory):
+    """Keep the native clip commit local to the Slurm Requester step."""
+    destination = Path(config['requester']['wan_generation']['output_directory'])
+    if config['platform']['kind'] != 'slurm-apptainer' or Path('/tmp') in destination.parents:
+        return destination
+    scope = hashlib.sha256(os.fsencode(directory)).hexdigest()
+    return Path(config['storage']['scratch_root']) / 'wan-clips' / scope / 'clip'
+
+
 def _native_launch(config, actor, directory, state, *, visible_devices=None, repo_benchmark=None):
     """Translate only maintained native CLI/config inputs, never model task placement."""
     prefix = Path(config['release']['prefix']) / 'bin'
@@ -331,7 +340,13 @@ def _native_launch(config, actor, directory, state, *, visible_devices=None, rep
             if checkpoint:
                 _private_directory(Path(checkpoint).parent)
             if 'wan_generation' in native:
-                _private_directory(Path(native['wan_generation']['output_directory']).parent)
+                destination = Path(native['wan_generation']['output_directory'])
+                _private_directory(destination.parent)
+                output = _wan_clip_path(config, directory)
+                if output != destination and (destination.exists() or destination.is_symlink()):
+                    raise ClusterError('WAN_CLIP_ARCHIVE_DESTINATION_EXISTS:' + str(destination))
+                _private_directory(output.parent)
+                native['wan_generation'] = dict(native['wan_generation'], output_directory=str(output))
                 for component_path, component, _ in wan_component_files(native):
                     if not source_cache and component['model_input']['mode'] == 'source':
                         for key in ('preparation_state_file', 'private_handle_file'):

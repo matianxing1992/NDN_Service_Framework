@@ -14,6 +14,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 from . import cluster
@@ -43,8 +44,73 @@ def _receipt(state, target):
                    host_audit='UNKNOWN')
     if 'requester_edge' in state:
         payload['requester_edge'] = state['requester_edge']
+    if 'wan_clip_archive' in state:
+        payload['wan_clip_archive'] = state['wan_clip_archive']
     write_json(target, payload)
     return payload
+
+
+def _archive_wan_clip(source, destination, max_bytes, guard):
+    """Copy the exact native output inside its owning Slurm step."""
+    guard()
+    if not source.exists():
+        raise cluster.ClusterError('WAN_CLIP_ARCHIVE_SOURCE_MISSING:' + str(source))
+    info = source.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or source.resolve() != source or
+            info.st_uid != os.getuid()):
+        raise cluster.ClusterError('WAN_CLIP_ARCHIVE_SOURCE_INVALID')
+    files = {}
+    for path in sorted(source.iterdir()):
+        guard()
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
+                not re.fullmatch(r'manifest\.json|frames\.rgb24|trace-[0-9]+\.bundle', path.name)):
+            raise cluster.ClusterError('WAN_CLIP_ARCHIVE_MEMBER_INVALID:' + path.name)
+        files[path.name] = info.st_size
+    total = sum(files.values())
+    if not files.get('manifest.json') or not files.get('frames.rgb24') or total > max_bytes:
+        raise cluster.ClusterError('WAN_CLIP_ARCHIVE_INCOMPLETE_OR_OVER_BUDGET')
+
+    try:
+        with cluster._lock(destination.parent):
+            if destination.exists() or destination.is_symlink():
+                raise cluster.ClusterError('WAN_CLIP_ARCHIVE_DESTINATION_EXISTS:' + str(destination))
+            with tempfile.TemporaryDirectory(prefix='.wan-archive-', dir=destination.parent) as partial:
+                staging = Path(partial) / 'clip'
+                staging.mkdir(mode=0o700)
+                digests = {}
+                for name, size in files.items():
+                    digest = hashlib.sha256()
+                    copied = 0
+                    target = staging / name
+                    with (source / name).open('rb') as reader, target.open('xb') as writer:
+                        for block in iter(lambda: reader.read(1024 * 1024), b''):
+                            guard()
+                            copied += len(block)
+                            if copied > size:
+                                raise cluster.ClusterError('WAN_CLIP_ARCHIVE_SOURCE_CHANGED:' + name)
+                            writer.write(block)
+                            digest.update(block)
+                        writer.flush()
+                        os.fsync(writer.fileno())
+                    verified = hashlib.sha256()
+                    with target.open('rb') as reader:
+                        for block in iter(lambda: reader.read(1024 * 1024), b''):
+                            guard()
+                            verified.update(block)
+                    if copied != size or verified.digest() != digest.digest():
+                        raise cluster.ClusterError('WAN_CLIP_ARCHIVE_READBACK_MISMATCH:' + name)
+                    digests[name] = 'sha256:' + digest.hexdigest()
+                guard()
+                # Only a complete directory is made visible. The destination
+                # parent uses the same owner lock for concurrent publications.
+                if destination.exists() or destination.is_symlink():
+                    raise cluster.ClusterError('WAN_CLIP_ARCHIVE_DESTINATION_EXISTS:' + str(destination))
+                os.rename(staging, destination)
+    except OSError as error:
+        raise cluster.ClusterError('WAN_CLIP_ARCHIVE_IO:' + str(error)) from error
+    return dict(path=str(destination), bytes=total, files=len(files),
+                manifest_sha256=digests['manifest.json'])
 
 
 def _container_command(args, argv, *, separate_session=True):
@@ -627,6 +693,12 @@ def run_role(args):
                         break
                     if kind != 'requester' or code != 0:
                         raise cluster.ClusterError('NATIVE_CHILD_EXIT:' + role_id + ':' + str(code))
+                    if 'wan_generation' in config['requester'] and config.get('operation') != 'prepare':
+                        destination = Path(config['requester']['wan_generation']['output_directory'])
+                        output = cluster._wan_clip_path(config, root)
+                        if output != destination:
+                            state['wan_clip_archive'] = _archive_wan_clip(
+                                output, destination, config['storage']['max_bytes'], guard)
                     state.update(readiness='FINITE_EXITED', execution='COMPLETE',
                                  requester={'completion': 'COMPLETE', 'exit_code': code})
                     break

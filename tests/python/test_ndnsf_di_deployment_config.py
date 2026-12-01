@@ -4501,6 +4501,134 @@ def test_container_mounts_wan_component_inputs_and_clip_parent(node_container, m
     assert mounts[output.parent] == 'rw' and not output.exists()
 
 
+def test_retained_slurm_wan_clip_binds_job_scratch_for_requester(node_container):
+    config, container, frozen, _, _ = node_container
+    requester = _slurm_wan_requester(frozen.parent.parent, config)
+    destination = Path('/project/fixture/retained-wan/clip')
+    requester['wan_generation']['output_directory'] = str(destination)
+    container.cluster.write_json(frozen, config)
+    actor = next(a for a in config['actors'] if a['kind'] == 'requester')
+    _, _, evidence, mounts, _ = container.role_mounts(config, frozen, actor)
+    runtime = evidence / 'runtime' / config['deployment_id']
+    staging = container.cluster._wan_clip_path(config, runtime)
+    assert Path(config['storage']['scratch_root']) in staging.parents
+    assert mounts[staging.parent] == 'rw'
+    assert not any(path == destination.parent or path in destination.parents for path in mounts)
+    other = container.cluster._wan_clip_path(config, runtime.with_name('different-operation'))
+    assert staging != other
+
+
+@pytest.mark.parametrize('failure, message', [
+    (None, None),
+    ('missing', 'INCOMPLETE_OR_OVER_BUDGET'),
+    ('oversized', 'INCOMPLETE_OR_OVER_BUDGET'),
+    ('symlink', 'MEMBER_INVALID'),
+    ('exists', 'DESTINATION_EXISTS'),
+    ('io', 'ARCHIVE_IO.*quota'),
+    ('cancel', 'fixture cancelled'),
+])
+def test_wan_clip_archive_retains_exact_bytes_or_no_clip(ops, tmp_path, monkeypatch, failure, message):
+    node = importlib.import_module('_spec217_ops.node')
+    source = tmp_path / 'native'
+    source.mkdir()
+    destination = tmp_path / 'archive' / 'clip'
+    destination.parent.mkdir()
+    inputs = {'frames.rgb24': b'RGB', 'manifest.json': b'{"frames":1}',
+              'trace-0.bundle': b'raw-tensor'}
+    for name, content in inputs.items():
+        (source / name).write_bytes(content)
+    limit = 8192
+
+    def guard():
+        if failure == 'cancel':
+            raise node.cluster.ClusterError('fixture cancelled')
+
+    if failure == 'missing':
+        (source / 'manifest.json').unlink()
+    elif failure == 'oversized':
+        limit = 1
+    elif failure == 'symlink':
+        (source / 'trace-0.bundle').unlink()
+        (source / 'trace-0.bundle').symlink_to(source / 'frames.rgb24')
+    elif failure == 'exists':
+        destination.mkdir()
+        (destination / 'marker').write_bytes(b'keep previous clip')
+    elif failure == 'io':
+        def fsync(_fd):
+            raise OSError(122, 'Disk quota exceeded')
+
+        monkeypatch.setattr(node.os, 'fsync', fsync)
+
+    if failure:
+        with pytest.raises(node.cluster.ClusterError, match=message):
+            node._archive_wan_clip(source, destination, limit, guard)
+        if failure == 'exists':
+            assert (destination / 'marker').read_bytes() == b'keep previous clip'
+        else:
+            assert not destination.exists()
+        assert not list(destination.parent.glob('.wan-archive-*'))
+        return
+
+    receipt = node._archive_wan_clip(source, destination, limit, guard)
+    assert receipt == {'path': str(destination), 'bytes': sum(map(len, inputs.values())),
+                       'files': 3, 'manifest_sha256': 'sha256:' +
+                       hashlib.sha256(inputs['manifest.json']).hexdigest()}
+    assert {p.name: p.read_bytes() for p in destination.iterdir()} == inputs
+    assert {p.name: p.read_bytes() for p in source.iterdir()} == inputs
+
+
+@pytest.mark.parametrize('over_budget', [False, True])
+def test_wan_requester_completes_only_after_clip_is_retained(node_container, monkeypatch, over_budget):
+    config, container, frozen, _, _ = node_container
+    requester = _slurm_wan_requester(frozen.parent.parent, config)
+    destination = Path(requester['wan_generation']['output_directory'])
+    staged = frozen.parent.parent / 'job-scratch' / 'clip'
+    args = _role_args(config, frozen, timeout=3)
+    container.cluster.write_json(frozen, config)
+    _role_environment(monkeypatch, args, 'requester')
+    node = importlib.import_module('_spec217_ops.node')
+    monkeypatch.setattr(node, '_identity', lambda *a, **kw: None)
+    monkeypatch.setattr(container.cluster, '_wan_clip_path', lambda *a: staged)
+    original = container.cluster._native_launch
+    frames = 'abc'
+
+    def launch(current, actor, root, state, **kwargs):
+        argv, env = original(current, actor, root, state, **kwargs)
+        assert not destination.exists()
+        code = """
+from pathlib import Path
+import json
+import sys
+import time
+
+configuration = json.loads(Path(sys.argv[1]).read_text())
+clip = Path(configuration['wan_generation']['output_directory'])
+clip.mkdir()
+(clip / 'manifest.json').write_text('{}')
+(clip / 'frames.rgb24').write_text(sys.argv[2])
+time.sleep(0.1)
+"""
+        return [sys.executable, '-c', code, argv[argv.index('--config') + 1], frames], env
+
+    if over_budget:
+        archive = node._archive_wan_clip
+        monkeypatch.setattr(node, '_archive_wan_clip',
+                            lambda source, target, _, guard: archive(source, target, 1, guard))
+    monkeypatch.setattr(container.cluster, '_native_launch', launch)
+    receipt = node.run_role(args)
+    assert receipt['status'] == 'STOPPED' and receipt['exit_code'] == 0, receipt
+    assert all(row['status'] == 'ZERO' for row in receipt['cleanup'])
+    assert (staged / 'frames.rgb24').read_text() == frames
+    if over_budget:
+        assert receipt['execution'] == 'FAILED'
+        assert receipt['failure'] == 'WAN_CLIP_ARCHIVE_INCOMPLETE_OR_OVER_BUDGET'
+        assert 'wan_clip_archive' not in receipt and not destination.exists()
+    else:
+        assert receipt['execution'] == 'COMPLETE' and receipt['failure'] is None
+        assert receipt['wan_clip_archive']['path'] == str(destination)
+        assert (destination / 'frames.rgb24').read_text() == frames
+
+
 def test_container_mounts_only_the_current_actors_file_keyring(node_container):
     config, container, frozen, _, _ = node_container
     rings = {}

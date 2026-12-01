@@ -126,10 +126,12 @@ tmpfs，itiger11 的该路径位于约 250 GB 的系统盘。
    cache 和临时文件。应用的临时文件由 `--workdir`、显式 `TMPDIR` 或受管路径
    绑定到这块盘，仍须在实际容器内读回确认。
 3. `cluster up` 的 owner 和它提交的 Slurm child 具有不同的 `/tmp`。成片在
-   Requester 所在节点的 child `/tmp` 完成原子提交。从同一分配、同一节点在
-   退出前运行宿主侧归档步骤，复制后核对字节与 SHA-256。普通 host owner 在
-   child 退出后无法读它的 `/tmp`。待归档的运行须在提交前验证这个步骤；
-   `--capture-fixture-trace` 只为确需对照的轮次开启。
+   Requester 所在节点的 child `/tmp` 完成原子提交。`wan_generation.output_directory`
+   指向持久目录时，宿主管理器在同一个 Requester step 等待 C++ 进程成功退出，
+   在 `storage.max_bytes` 内复制和读回校验原件，然后发布完整目录及
+   `wan_clip_archive` 收据。显式设为 `/tmp` 下的路径时，成片留在该 job，
+   需要保留时须在它退出前收集。普通 host owner 在 child 退出后无法读它的 `/tmp`。
+   待归档的运行须在提交前验证这个步骤。`--capture-fixture-trace` 只为确需对照的轮次开启。
 4. 两侧共享的配置、控制环境、收据以及要跨作业复用的模型或 SIF，存入独立的
    用户 HOME 或 `/project` 目录。提交前按该目的地的实际配额预算完整归档和
    控制回执。多个目录若共用一个配额，分别命名也会相互挤占。先确认同步写入，
