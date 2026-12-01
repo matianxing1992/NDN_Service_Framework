@@ -263,6 +263,7 @@ void
 verifyCpuRequest(const NativeJson& row, const NativeJson& launch,
                  const std::set<std::pair<std::string, std::string>>& admittedRequests)
 {
+  require(!row.at("finalExecutionEvidence").is_null(), "missing CPU request evidence");
   const auto evidence = executionEvidenceFromJson(row.at("finalExecutionEvidence").dump());
   const auto role = row.at("role").get<std::string>();
   const auto artifact = evidence.artifactDigests.find(role);

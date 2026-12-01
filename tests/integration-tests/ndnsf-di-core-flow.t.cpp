@@ -4956,6 +4956,7 @@ runProductionNativeD2bCase(bool tamperCapability,
   auto evidenceMutex = std::make_shared<std::mutex>();
   auto observedEvidence = std::make_shared<
     std::map<std::string, ExecutionEvidence>>();
+  auto headStatistics = std::make_shared<std::optional<NativeRequestStatistics>>();
   std::array<std::string, 2> selectionDigests;
   std::array<std::atomic<size_t>, 2> preparationFactoryCalls{};
   std::mutex responseNamesMutex;
@@ -5136,6 +5137,14 @@ runProductionNativeD2bCase(bool tamperCapability,
           (*observedEvidence)[evidence.providerName + ":" + evidence.roles.front()] =
             evidence;
         });
+      if (index == 1 && !streamed) {
+        config.requestStatisticsObserver = std::make_shared<
+          std::function<void(const NativeRequestStatistics&)>>(
+          [evidenceMutex, headStatistics] (const NativeRequestStatistics& statistics) {
+            std::lock_guard<std::mutex> lock(*evidenceMutex);
+            *headStatistics = statistics;
+          });
+      }
     }
     auto runtime = makeNativeProviderCollaborationRuntime(std::move(config));
     auto nativeHandler = std::move(runtime.handler);
@@ -5527,8 +5536,11 @@ runProductionNativeD2bCase(bool tamperCapability,
       return streamedComplete || streamedError || timedOut ||
              (tamperCapability && selectionFailed());
     }
-    return (!tamperCapability && uniqueResponsePublications.load() == 1) || streamedComplete ||
-           streamedError || timedOut ||
+    if (!tamperCapability && uniqueResponsePublications.load() == 1) {
+      std::lock_guard<std::mutex> lock(*evidenceMutex);
+      if (!useRealOnnx || headStatistics->has_value()) return true;
+    }
+    return streamedComplete || streamedError || timedOut ||
            (tamperCapability && selectionFailed() && deniedResponses.load() != 0);
   });
 
@@ -5608,6 +5620,18 @@ runProductionNativeD2bCase(bool tamperCapability,
       provider0Name.toUri() + ":/Aux") != 0);
     BOOST_CHECK(observedEvidence->count(
       provider1Name.toUri() + ":/Head/Shard/0") != 0);
+    if (!streamed) {
+      BOOST_REQUIRE(*headStatistics);
+      const auto& statistics = **headStatistics;
+      BOOST_CHECK(statistics.completionAdmitted);
+      BOOST_REQUIRE(statistics.finalExecutionEvidence);
+      const auto& headEvidence = *statistics.finalExecutionEvidence;
+      BOOST_CHECK(headEvidence.runnerKind == RunnerKind::OnnxRuntimeCpu);
+      BOOST_CHECK(headEvidence.executionCompleted);
+      BOOST_CHECK_EQUAL(headEvidence.requestId, requestId.toUri());
+      BOOST_CHECK_EQUAL(headEvidence.planDigest, planDigest);
+      BOOST_REQUIRE_EQUAL(statistics.runtimeMetrics.size(), 1U);
+    }
   }
   if (!tamperCapability && usePostSelectionAssembly) {
     BOOST_CHECK_EQUAL(preparationFactoryCalls[0].load(), streamed ? 1U : 2U);

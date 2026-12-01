@@ -5425,7 +5425,8 @@ makeNativeProviderCollaborationRuntime(NativeProviderHandlerConfig config)
           }
           if (requestStatistics && selectionProjection && localRoles.size() == 1 &&
               result.executionEvidence &&
-              result.executionEvidence->runnerKind == RunnerKind::OnnxRuntimeCuda) {
+              (result.executionEvidence->runnerKind == RunnerKind::OnnxRuntimeCpu ||
+               result.executionEvidence->runnerKind == RunnerKind::OnnxRuntimeCuda)) {
             auto evidence = *result.executionEvidence;
             if (evidence.planDigest.empty()) {
               evidence.planDigest = selectionProjection->planDigest;
