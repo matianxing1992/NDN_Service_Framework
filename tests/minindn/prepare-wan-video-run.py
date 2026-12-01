@@ -18,7 +18,7 @@ import tempfile
 CHECKOUT = Path(__file__).resolve().parents[2]
 TOPOLOGY = CHECKOUT / 'Experiments/Topology/spec261-hybrid.conf'
 HOSTS = ('requester', 'control', 'provider', 'provider2')
-PROVIDERS = ('provider', 'provider2', 'control')
+PROVIDERS = ('provider', 'provider2', 'control', 'provider3')
 COMPONENTS = ('umt5', 'dit', 'vae')
 
 
@@ -56,7 +56,7 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
             capture_fixture_trace, tile_dit=False, tensor_segment_bytes=None, wire_320p=False,
             checkpoint_workload=None, local_model_cache=False, vae_no_progress_ms=None,
             slurm_placement=None, proportional_layout=False, chunked_vae=False,
-            child_timeout_ms=None, generation_timeout_ms=None):
+            child_timeout_ms=None, generation_timeout_ms=None, mixed_backend=False):
     if exact_packet_disk_mib is None:
         exact_packet_disk_mib = 0
         if checkpoint_workload and mode != 'single':
@@ -148,6 +148,24 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
     by_role = {role: providers[slot] for role, slot in by_slot.items()}
     provider_roles = {provider: [role for role, actor in by_role.items() if actor == provider]
                       for provider in providers}
+    if mixed_backend:
+        slots = None
+        if slurm_placement is not None:
+            slots = slurm_placement.get('provider_slots')
+        if slots is None:
+            raise ValueError('mixed backend requires explicit Provider slots')
+        umt5_roles = set(roles_by_component[0])
+        cpu_slots = {index for index, slot in enumerate(slots) if slot[1] == -1}
+        provider_slots = {provider: index for index, provider in enumerate(providers)}
+        for role, provider in by_role.items():
+            slot = slots[provider_slots[provider]]
+            if role in umt5_roles:
+                if slot[1] != -1:
+                    raise ValueError('mixed backend requires UMT5 on a CPU Provider')
+            elif slot[1] < 0:
+                raise ValueError('mixed backend requires DiT/VAE on CUDA Providers')
+        if not umt5_roles or len(cpu_slots) != 1:
+            raise ValueError('mixed backend requires exactly one CPU Provider for UMT5')
 
     topology = root / 'topology.conf'
     shutil.copyfile(TOPOLOGY, topology)
@@ -515,6 +533,8 @@ def main():
     parser.add_argument('--chunked-vae', action='store_true',
                         help='use the tiny PP fixture with local VAE chunk execution')
     parser.add_argument('--local-model-cache', action='store_true')
+    parser.add_argument('--mixed-backend', action='store_true',
+                        help='require UMT5 roles on a CPU Provider and DiT/VAE roles on CUDA')
     parser.add_argument('--slurm-placement', type=Path,
                         help='JSON with platform, release, and one node per Provider')
     args = parser.parse_args()
@@ -561,15 +581,19 @@ def main():
         if any(node.get('gpu_devices') != expected_devices for node in nodes):
             parser.error('Tiger Wan requires the node GPU devices declared by the platform')
         slots = placement.get('provider_slots')
+        # -1 marks a CPU Provider that shares the node without claiming a GPU.
         if slots is not None and (not isinstance(slots, list) or not slots or
                                   any(not isinstance(slot, list) or len(slot) != 2 or
                                       any(type(value) is not int for value in slot) or
                                       not 0 <= slot[0] < len(nodes) or
-                                      not 0 <= slot[1] < len(expected_devices)
+                                      not (slot[1] == -1 or
+                                           0 <= slot[1] < len(expected_devices))
                                       for slot in slots)):
-            parser.error('Tiger Wan provider slots must map each Provider to one node GPU')
-        if slots is not None and len({(slot[0], slot[1]) for slot in slots}) != len(slots):
-            parser.error('Tiger Wan provider slots must not reuse one node GPU')
+            parser.error('Tiger Wan provider slots must map each Provider to a node GPU or -1')
+        if slots is not None:
+            gpu_slots = [(slot[0], slot[1]) for slot in slots if slot[1] >= 0]
+            if len(set(gpu_slots)) != len(gpu_slots):
+                parser.error('Tiger Wan provider slots must not reuse one node GPU')
     if args.warm_from:
         if args.wire_320p or args.exact_packet_disk_mib is not None or any((
                 args.prefix, args.builder, args.output, args.mode,
@@ -593,7 +617,8 @@ def main():
                       args.checkpoint_workload.resolve() if args.checkpoint_workload else None,
                       args.local_model_cache, args.vae_no_progress_ms, placement,
                       args.proportional_layout, args.chunked_vae,
-                      args.child_timeout_ms, args.generation_timeout_ms))
+                      args.child_timeout_ms, args.generation_timeout_ms,
+                      args.mixed_backend))
 
 
 if __name__ == '__main__':

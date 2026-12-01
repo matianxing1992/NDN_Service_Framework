@@ -833,14 +833,16 @@ def validate_multi_gpu_placement(placement):
         raise ValueError("DEPLOYMENT_SLURM_PLACEMENT_INVALID")
     if "provider_slots" in placement:
         slots = placement["provider_slots"]
+        # -1 marks a CPU Provider that shares the node without claiming a GPU.
         if (not isinstance(slots, list) or not slots or
                 any(not isinstance(slot, list) or len(slot) != 2 or
                     any(type(value) is not int for value in slot) or
                     not 0 <= slot[0] < len(nodes) or
-                    not 0 <= slot[1] < gpu_count for slot in slots)):
+                    not (slot[1] == -1 or 0 <= slot[1] < gpu_count)
+                    for slot in slots)):
             raise ValueError("DEPLOYMENT_SLURM_PROVIDER_SLOTS_INVALID")
-        devices = {(slot[0], slot[1]) for slot in slots}
-        if len(devices) != len(slots):
+        devices = {(slot[0], slot[1]) for slot in slots if slot[1] >= 0}
+        if len(devices) != len([slot for slot in slots if slot[1] >= 0]):
             raise ValueError("DEPLOYMENT_SLURM_PROVIDER_SLOT_REUSED")
     if "turns" in placement:
         turns = placement["turns"]
@@ -900,7 +902,8 @@ def apply_slurm_placement(config, placement):
         if not providers or len(providers) != len(slots):
             raise ValueError("DEPLOYMENT_SLURM_PROVIDER_SLOT_COUNT_MISMATCH")
         provider_devices = {
-            actor["id"]: (nodes[slot[0]], [nodes[slot[0]]["gpu_devices"][slot[1]]])
+            actor["id"]: (nodes[slot[0]],
+                          [] if slot[1] < 0 else [nodes[slot[0]]["gpu_devices"][slot[1]]])
             for actor, slot in zip(providers, slots)}
     else:
         if not providers or len(providers) != len(nodes):

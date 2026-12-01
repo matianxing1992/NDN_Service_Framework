@@ -244,10 +244,50 @@ verifyCudaRequest(const NativeJson& row, const NativeJson& process,
 }
 
 void
+verifyCpuRequest(const NativeJson& row, const NativeJson& launch,
+                 const std::set<std::pair<std::string, std::string>>& admittedRequests)
+{
+  const auto evidence = executionEvidenceFromJson(row.at("finalExecutionEvidence").dump());
+  const auto role = row.at("role").get<std::string>();
+  const auto artifact = evidence.artifactDigests.find(role);
+  require(evidence.runnerKind == RunnerKind::OnnxRuntimeCpu && evidence.deviceKind == "cpu" &&
+          evidence.realCompute && !evidence.cpuFallbackUsed &&
+          evidence.loadCompleted && evidence.warmupCompleted && evidence.executionCompleted &&
+          evidence.requestId == row.at("requestId") && evidence.attemptEpoch == 1 &&
+          evidence.providerName == row.at("provider") &&
+          evidence.providerBootId == row.at("providerBootId") &&
+          evidence.planDigest == row.at("planDigest") &&
+          evidence.modelDigest == row.at("admittedModelDigest") &&
+          evidence.roles == std::vector<std::string>{role} &&
+          artifact != evidence.artifactDigests.end() &&
+          artifact->second == row.at("admittedArtifactDigest"),
+          "CPU request, device or artifact evidence mismatch");
+  const auto entries = row.at("sealedComputeEntries").get<std::vector<std::string>>();
+  const std::set<std::string> expected(entries.begin(), entries.end());
+  std::set<std::string> calls, kernels;
+  require(!expected.empty() && expected.size() == entries.size(), "missing sealed CPU entries");
+  for (const auto& metrics : row.at("runtimeMetrics")) {
+    for (const auto& step : metrics.at("stepBackendExecutions")) {
+      if (step.at("operation") != "CALL_SUBGRAPH") continue;
+      require(step.at("completed") == true, "incomplete CPU entry call");
+      calls.insert(step.at("entryId").get<std::string>());
+    }
+  }
+  for (const auto& node : evidence.getNodeProviderAssignments()) {
+    if (!node.modelNode) continue;
+    require(!node.nodeName.empty() && node.provider == "CPUExecutionProvider",
+            "model node executed outside the CPU EP");
+    kernels.insert(node.role);
+  }
+  require(calls == expected && kernels == expected, "incomplete sealed CPU entry evidence");
+  require(admittedRequests.size() >= 1, "missing CPU Provider runtime statistics");
+}
+
+void
 readProviderStatistics(DeploymentEvidence& result, const fs::path& statistics,
                        const std::string& provider, const NativeJson& launch,
                        std::size_t byteLimit, const std::string& uuid = "",
-                       const std::string& visibility = "")
+                       const std::string& visibility = "", bool cpuExpected = false)
 {
   require(fs::file_size(statistics) <= byteLimit, "Provider statistics exceed fixture budget");
   std::ifstream stats(statistics);
@@ -271,7 +311,10 @@ readProviderStatistics(DeploymentEvidence& result, const fs::path& statistics,
               {"modelDigest", row.at("admittedModelDigest")}}).second,
             "Provider completion or artifact binding");
     admittedRequests.emplace(request, artifact);
-    if (!uuid.empty()) {
+    if (cpuExpected) {
+      verifyCpuRequest(row, launch, admittedRequests);
+    }
+    else if (!uuid.empty()) {
       verifyCudaRequest(row, launch.at(launch.contains("namespace_proof") ?
                                       "namespace_proof" : "proof"),
                         uuid, visibility, admittedRequests);
@@ -306,11 +349,26 @@ readSlurmDeployment(const NativeJson& state, const NativeJson& config, const fs:
     const auto id = actor.at("id").get<std::string>();
     const auto provider = actor.at("identity").get<std::string>();
     const auto& receipt = receipts.at(id);
-    const auto uuid = oracle::validateGpuAdmission(root, state, config, actor, receipt);
+    const auto backend = actor.at("parameters").value(
+      "offer-backend", std::string("onnxruntime-cuda"));
+    const auto& providerDevices = actor.at("resources").at("gpu_devices");
     ++providerCount;
     nodes.insert(actor.at("node").get<std::string>());
-    require(uuid.size() == 1 && devices.insert(uuid.front()).second,
-            "Wan Providers require distinct devices");
+    std::string uuid;
+    if (backend == "onnxruntime-cpu") {
+      require(providerDevices.empty(), "CPU Wan Provider must not bind a GPU");
+      require(receipt.at("gpu_visibility").get<std::string>().empty(),
+              "CPU Wan Provider must not report GPU visibility");
+    }
+    else {
+      require(backend == "onnxruntime-cuda" && providerDevices.size() == 1 &&
+              receipt.at("gpu_visibility").get<std::string>().size() > 0,
+              "CUDA Wan Provider requires one bound GPU");
+      const auto admission = oracle::validateGpuAdmission(root, state, config, actor, receipt);
+      require(admission.size() == 1 && devices.insert(admission.front()).second,
+              "Wan Providers require distinct devices");
+      uuid = admission.front();
+    }
     const auto launches = receipt.at("launches");
     const auto launch = std::find_if(launches.begin(), launches.end(),
                                      [&] (const auto& row) { return row.at("id") == id; });
@@ -319,10 +377,12 @@ readSlurmDeployment(const NativeJson& state, const NativeJson& config, const fs:
     const auto runtime = root / "actors" / id / "runtime" / config.at("deployment_id").get<std::string>();
     const auto statistics = actor.at("parameters").value(
       "statistics-file", (runtime / (id + "-statistics.jsonl")).string());
-    readProviderStatistics(result, statistics, provider, *launch, statisticsByteLimit, uuid.front(),
-                           receipt.at("gpu_visibility").get<std::string>());
-    result.traces.emplace(provider, readProviderTrace(providerLogPath(state, config, actor, runtime, root),
-                                                    ndn::Name(provider), logByteLimit, true));
+    readProviderStatistics(result, statistics, provider, *launch, statisticsByteLimit, uuid,
+                           receipt.at("gpu_visibility").get<std::string>(),
+                           backend == "onnxruntime-cpu");
+    result.traces.emplace(provider, readProviderTrace(
+      providerLogPath(state, config, actor, runtime, root), ndn::Name(provider), logByteLimit,
+      backend != "onnxruntime-cpu"));
   }
   // The formal checkpoint layouts keep their physical-node handoff, while a
   // diagnostic run may place several Providers on one allocation node through
