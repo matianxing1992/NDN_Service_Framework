@@ -248,6 +248,16 @@ BOOST_AUTO_TEST_CASE(PerRankWeightsRejectMalformedTensors)
   };
   // Shard dimension differs from the declared axis extent.
   check({tensor("bad.extent", 2, {64, 512}, "hidden", 1)}, "extent");
+  auto packed = tensor("packed.hidden", 2, {64, 2048}, "hidden", 1);
+  packed.elementsPerAxisUnit = 2;
+  const auto plans = nativeDeepSeekRankWeightPlan(parallel(), 4, {packed});
+  BOOST_REQUIRE_EQUAL(plans.size(), 4u);
+  BOOST_CHECK_EQUAL(plans.at(1).slices.front().begin, 512u);
+  BOOST_CHECK_EQUAL(plans.at(1).slices.front().end, 1024u);
+  BOOST_CHECK_EQUAL(plans.at(1).slices.front().extent, 2048u);
+  BOOST_CHECK_EQUAL(plans.at(1).slices.front().bytes, 64u * 512u * 2u);
+  packed.elementsPerAxisUnit = 0;
+  check({packed}, "extent");
   // Undeclared axis.
   check({tensor("bad.axis", 2, {64, 1024}, "ffn", 1)}, "undeclared");
   // Zero element size.

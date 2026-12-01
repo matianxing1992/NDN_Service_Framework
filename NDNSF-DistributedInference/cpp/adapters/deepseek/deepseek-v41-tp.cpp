@@ -164,8 +164,11 @@ nativeDeepSeekRankWeightPlan(const DeepSeekV41ParallelFacts& parallel, std::uint
     const auto& axis = axisByName(parallel, tensor.shardAxis);
     requireTensor(tensor.shardDimension < tensor.dims.size(), tensor.name,
                   "shard dimension is outside the shape");
-    requireTensor(tensor.dims.at(tensor.shardDimension) == axis.extent, tensor.name,
-                  "shard dimension extent differs from the axis extent");
+    const auto unitWidth = tensor.elementsPerAxisUnit;
+    const auto dimension = tensor.dims.at(tensor.shardDimension);
+    requireTensor(unitWidth > 0 && dimension % unitWidth == 0 &&
+                    dimension / unitWidth == axis.extent, tensor.name,
+                  "shard dimension extent differs from the packed axis extent");
     const auto restElements = productExcept(tensor.dims, tensor.shardDimension);
     requireTensor(restElements <= std::numeric_limits<std::uint64_t>::max() /
                               tensor.elementBytes,
@@ -185,10 +188,10 @@ nativeDeepSeekRankWeightPlan(const DeepSeekV41ParallelFacts& parallel, std::uint
                     "rank slice is not aligned to the axis block multiple");
       DeepSeekV41RankTensorSlice slice;
       slice.name = tensor.name;
-      slice.begin = axisSlice.begin;
-      slice.end = axisSlice.end;
-      slice.extent = axis.extent;
-      slice.bytes = width * bytesPerElement;
+      slice.begin = axisSlice.begin * unitWidth;
+      slice.end = axisSlice.end * unitWidth;
+      slice.extent = dimension;
+      slice.bytes = (slice.end - slice.begin) * bytesPerElement;
       plans.at(rank).bytes += slice.bytes;
       plans.at(rank).slices.push_back(std::move(slice));
     }

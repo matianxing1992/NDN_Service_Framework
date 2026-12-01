@@ -3525,11 +3525,30 @@ BOOST_AUTO_TEST_CASE(DeepSeekToyRankProjectionsMatchTheUncutFp32MatMul)
   onnx::ModelProto full;
   BOOST_REQUIRE(full.ParseFromArray(source.data(), static_cast<int>(source.size())));
   ScratchRoot scratch;
-  // Use actual toy weights. The probe covers projection arithmetic, not the attention block.
-  for (const auto* weightName : {"L0.wo_b", "L0.wq_b"}) {
+  const auto facts = readJson(reference.generatedRoot / "facts.json");
+  using Kind = deepseek::DeepSeekV41ShardAxisKind;
+  struct Projection
+  {
+    const char* name;
+    Kind axisKind;
+    const char* extent;
+    const char* unitWidth;
+    bool rowParallel;
+  };
+  const std::vector<Projection> projections{
+    {"L0.wo_b", Kind::OUTPUT_GROUPS, "config.o_groups", "config.o_lora_rank", true},
+    {"L0.wq_b", Kind::QUERY_HEADS, "config.n_heads", "config.head_dim", false},
+    {"L1.idx.wq_b", Kind::INDEX_HEADS, "config.index_n_heads", "config.index_head_dim", false},
+    {"L1.idx.weights", Kind::INDEX_HEADS, "config.index_n_heads", nullptr, false},
+    {"L0.moe.shared.w1", Kind::INTERMEDIATE, "config.moe_inter_dim", nullptr, false},
+    {"L0.moe.shared.w3", Kind::INTERMEDIATE, "config.moe_inter_dim", nullptr, false},
+    {"L0.moe.shared.w2", Kind::INTERMEDIATE, "config.moe_inter_dim", nullptr, true}};
+  // Bind the logical head/group/channel units to the actual FP32 weight dimension.
+  for (const auto& projection : projections) {
+    const auto* weightName = projection.name;
     BOOST_TEST_CONTEXT(weightName) {
-      const bool rowParallel = std::string_view(weightName) == "L0.wo_b";
-      const std::size_t axis = rowParallel ? 0 : 1;
+      const auto rowParallel = projection.rowParallel;
+      const std::uint32_t axis = rowParallel ? 0 : 1;
       const auto& initializers = full.graph().initializer();
       const auto weight = std::find_if(initializers.begin(), initializers.end(),
         [weightName] (const auto& tensor) { return tensor.name() == weightName; });
@@ -3546,13 +3565,16 @@ BOOST_AUTO_TEST_CASE(DeepSeekToyRankProjectionsMatchTheUncutFp32MatMul)
       geometry.legalDegrees = {1, 2};
       geometry.blockMultiple = 1;
       geometry.expertParallel = {8, 2, 1};
-      geometry.shardableAxes.push_back({"projection", deepseek::DeepSeekV41ShardAxisKind::HIDDEN,
-        static_cast<std::uint64_t>(weight->dims(axis)), 1, false, false});
+      const auto extent = facts.get<std::uint64_t>(projection.extent);
+      const auto unitWidth = projection.unitWidth ? facts.get<std::uint64_t>(projection.unitWidth) : 1;
+      const auto* axisName = deepseek::toString(projection.axisKind);
+      geometry.shardableAxes.push_back({axisName, projection.axisKind, extent, 1, false, false});
       const std::vector<deepseek::DeepSeekV41TensorSpec> tensors{
         {weightName, sizeof(float), {static_cast<std::uint64_t>(inputs),
-          static_cast<std::uint64_t>(outputs)}, "projection", axis}};
+          static_cast<std::uint64_t>(outputs)}, axisName, axis, unitWidth}};
       const auto partitions = deepseek::nativeDeepSeekRankWeightPlan(geometry, 2, tensors);
       BOOST_REQUIRE_EQUAL(partitions.size(), 2U);
+      BOOST_CHECK_EQUAL(partitions[1].slices.front().begin, extent / 2 * unitWidth);
 
       for (const std::int64_t tokens : {7, 1}) {
         const auto run = [&] (const deepseek::DeepSeekV41RankWeightPlan* rank) {

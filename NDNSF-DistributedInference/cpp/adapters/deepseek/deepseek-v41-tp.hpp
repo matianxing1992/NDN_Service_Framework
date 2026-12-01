@@ -57,6 +57,8 @@ struct DeepSeekV41TensorSpec
   std::string shardAxis;
   /** Dimension index the shardable axis maps to. */
   std::uint32_t shardDimension = 0;
+  /** Contiguous elements of that dimension in one logical axis unit, such as one head. */
+  std::uint64_t elementsPerAxisUnit = 1;
 };
 
 /** The bytes one rank owns (or replicates) for one tensor. */
@@ -98,8 +100,9 @@ struct DeepSeekV41WeightByteSummary
 /** Build the per-rank placement of the declared tensors and its byte summary.
  *
  * A sharded tensor must name a declared axis, map that axis to a real dimension
- * whose extent equals the axis extent, and have every rank slice aligned to the
- * axis block multiple. A replicated tensor keeps its full bytes on every rank.
+ * whose extent equals the axis extent times its elements per unit. Each rank
+ * is aligned to logical axis blocks and keeps whole units. A replicated tensor
+ * keeps its full bytes on every rank.
  * Byte conservation (sum of rank slices == full tensor bytes) and the
  * worst-rank total are checked here, so a per-rank artifact plan cannot silently
  * drop or double count weight bytes.
