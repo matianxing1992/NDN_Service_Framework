@@ -217,11 +217,10 @@ def policy_text(identities, network, provider_roles, tp_base_role):
     def role_permission(role):
         if role.startswith('/') and re.fullmatch(r'/[A-Za-z0-9/_.-]+', role):
             return network["service"] + "/ROLE" + role
-        if re.fullmatch(r'[A-Za-z0-9/_.-]+', role):
-            # Relative catalog role IDs are one component, including any slashes.
-            suffix = role.replace('/', '%2F') if role.strip('.') else '...' + role
+        if re.fullmatch(r'[A-Za-z0-9_.-]+', role):
+            suffix = role if role.strip('.') else '...' + role
             return network["service"] + "/ROLE/" + suffix
-        raise ValueError('Controller role requires an absolute Name or a safe relative role ID')
+        raise ValueError('Controller role requires an absolute Name or a safe single label')
     providers = [rule("provider", identities["repo"], repo_services)] if repo_services else []
     providers.append(rule("provider", identities["authority"], [network["artifact_service"]]))
     for actor, roles in provider_roles.items():

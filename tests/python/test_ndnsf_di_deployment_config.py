@@ -7705,15 +7705,3 @@ def test_apply_slurm_placement_supports_multi_gpu_provider_placement(monkeypatch
     bad_path.write_text(json.dumps(bad_node))
     with pytest.raises(ValueError, match='PROVIDER_SLOTS_INVALID'):
         module.load_slurm_placement(bad_path)
-
-
-def test_native_policy_keeps_relative_catalog_role_as_one_name_component(monkeypatch):
-    monkeypatch.syspath_prepend(str(ROOT / 'Experiments'))
-    helper = runpy.run_path(str(ROOT / 'Experiments/prepare-native-deployment.py'))
-    identities = dict(controller='/test/ctrl', authority='/test/grant', requester='/test/user',
-                      p0='/test/provider')
-    network = dict(service='/test/service', artifact_service='/test/artifact')
-    policy = helper['policy_text'](identities, network, {'p0': ['umt5/single', '/dit/rank-0']}, None)
-    assert '/test/service/ROLE/umt5%2Fsingle' in policy
-    assert '/test/service/ROLE/dit/rank-0' in policy
-    assert '/test/service/ROLE/umt5/single' not in policy

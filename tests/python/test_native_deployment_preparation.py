@@ -24,8 +24,9 @@ class NativePreparationBoundaryTest(unittest.TestCase):
             dict(controller='/controller', authority='/authority', requester='/user',
                  provider='/provider'),
             dict(service='/infer', artifact_service='/grant'),
-            {'provider': ['umt5-single', '/dit/rank/0']}, None)
+            {'provider': ['umt5-single', '/umt5/single', '/dit/rank/0']}, None)
         self.assertIn('/infer/ROLE/umt5-single\n', policy)
+        self.assertIn('/infer/ROLE/umt5/single\n', policy)
         self.assertIn('/infer/ROLE/dit/rank/0\n', policy)
         with self.assertRaisesRegex(ValueError, 'absolute Name or a safe single label'):
             prepare.policy_text(
