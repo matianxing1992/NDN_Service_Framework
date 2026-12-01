@@ -81,6 +81,13 @@ int main(int argc, char** argv) {
               << "\n";
     if (catalog.planningCache && !catalog.planningCache->candidates.empty()) {
       const auto& prepared = catalog.planningCache->candidates.front();
+      const auto withDomains = prepared.candidate.computedDigest();
+      auto withoutDomainsCandidate = prepared.candidate;
+      withoutDomainsCandidate.customOpDomains.clear();
+      const auto withoutDomains = withoutDomainsCandidate.computedDigest();
+      std::cout << "CANDIDATE_DIGEST with=" << withDomains
+                << " without=" << withoutDomains
+                << " bound=" << (withDomains != withoutDomains ? "true" : "false") << "\n";
       std::cout << "CANDIDATE_DOMAINS=" << prepared.candidate.customOpDomains.size();
       for (const auto& domain : prepared.candidate.customOpDomains)
         std::cout << " " << domain;

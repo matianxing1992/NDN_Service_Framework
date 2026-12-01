@@ -25,7 +25,9 @@ nativePlanStoredModelPartition(std::uint64_t totalBytes, std::uint64_t maxPartBy
   require(totalBytes > 0, "the model has no bytes");
   require(maxPartBytes > 0, "the part limit is zero");
   require(minimumParts > 0, "the minimum part count is zero");
-  const auto parts = (totalBytes + maxPartBytes - 1) / maxPartBytes;
+  // Compute the ceiling division without `total + limit - 1`, which overflows
+  // for large but valid 64-bit inputs.
+  const auto parts = totalBytes / maxPartBytes + (totalBytes % maxPartBytes != 0 ? 1 : 0);
   require(parts >= minimumParts,
           "the part limit admits " + std::to_string(parts) + " parts, below the required " +
           std::to_string(minimumParts));
@@ -174,7 +176,9 @@ nativePlanStoredModelPartitionByObjects(const std::vector<std::uint64_t>& object
   for (const auto bytes : objectBytes) {
     require(bytes > 0, "an object has no bytes");
     require(bytes <= maxPartBytes, "an object exceeds the material limit");
-    if (currentBytes + bytes > maxPartBytes) {
+    // Unsigned-safe: currentBytes is always <= maxPartBytes here, so compare
+    // against the remaining room instead of summing two large values.
+    if (bytes > maxPartBytes - currentBytes) {
       plan.partBytes.push_back(currentBytes);
       plan.objectsPerPart.push_back(currentObjects);
       currentBytes = 0;

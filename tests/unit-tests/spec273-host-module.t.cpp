@@ -101,6 +101,8 @@ public:
 
 } // namespace
 
+BOOST_TEST_GLOBAL_FIXTURE(RegistryReset);
+
 BOOST_AUTO_TEST_SUITE(Spec273HostModule)
 
 BOOST_AUTO_TEST_CASE(DescriptorRoundTripsAndValidates)
@@ -381,6 +383,65 @@ BOOST_AUTO_TEST_CASE(HostGatherReadsOnlyDeclaredRowsAndCountsThem)
   BOOST_CHECK_THROW(tightLease.gatherRows({0, 1}, 6336, gathered), std::invalid_argument);
   tightLease.release();
   lease.release();
+}
+
+
+BOOST_AUTO_TEST_CASE(LeaseMoveKeepsGatherMetering)
+{
+  ScratchRoot scratch;
+  const auto path = scratch.path() / "move.bin";
+  const std::vector<std::uint8_t> bytes(4096, 0x31);
+  {
+    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+    stream.write(reinterpret_cast<const char*>(bytes.data()),
+                 static_cast<std::streamsize>(bytes.size()));
+  }
+  auto lease = NativeHostModuleRegistry::instance().acquire(descriptor(path, bytes));
+  std::vector<std::uint8_t> out;
+  lease.gatherRows({0, 1}, 256, out);
+  BOOST_REQUIRE_EQUAL(lease.rowsRead(), 2u);
+  BOOST_REQUIRE_GT(lease.bytesRead(), 0u);
+  const auto rows = lease.rowsRead();
+  const auto gathered = lease.bytesRead();
+
+  NativeHostModuleLease moved(std::move(lease));
+  BOOST_CHECK_EQUAL(moved.rowsRead(), rows);
+  BOOST_CHECK_EQUAL(moved.bytesRead(), gathered);
+  moved.gatherRows({2, 3}, 256, out);
+  BOOST_CHECK_EQUAL(moved.rowsRead(), rows + 2);
+  BOOST_CHECK_GT(moved.bytesRead(), gathered);
+
+  NativeHostModuleLease assigned = NativeHostModuleRegistry::instance().acquire(
+    descriptor(path, bytes));
+  assigned = std::move(moved);
+  BOOST_CHECK_EQUAL(assigned.rowsRead(), rows + 2);
+  BOOST_CHECK_EQUAL(assigned.bytesRead(), moved.bytesRead());
+  assigned.release();
+}
+
+BOOST_AUTO_TEST_CASE(VerifyingAcquireCannotInheritAnUnverifiedMapping)
+{
+  ScratchRoot scratch;
+  const auto path = scratch.path() / "verify.bin";
+  const std::vector<std::uint8_t> bytes(4096, 0x52);
+  {
+    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+    stream.write(reinterpret_cast<const char*>(bytes.data()),
+                 static_cast<std::streamsize>(bytes.size()));
+  }
+  auto unverified = descriptor(path, bytes);
+  unverified.verifyDigest = false;
+  unverified.moduleId = "deepseek.engram.shared";
+  unverified.tableDigest = "sha256:" + std::string(64, 'a');
+  auto first = NativeHostModuleRegistry::instance().acquire(unverified);
+
+  auto verifying = unverified;
+  verifying.verifyDigest = true;
+  // The cache hit must re-hash the mapped file instead of trusting the earlier
+  // unverified acquire.
+  BOOST_CHECK_THROW(NativeHostModuleRegistry::instance().acquire(verifying),
+                    std::invalid_argument);
+  first.release();
 }
 
 BOOST_AUTO_TEST_SUITE_END()

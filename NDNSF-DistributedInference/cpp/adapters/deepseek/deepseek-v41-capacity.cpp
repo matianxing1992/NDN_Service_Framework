@@ -48,6 +48,8 @@ nativeEvaluateDeepSeekNodeCapacity(const DeepSeekV41NodeCapacityRequest& request
     if (!peak)
       return reject("CAPACITY_RANK_BUDGET_INCOMPLETE");
     result.worstRankDeviceBytes = std::max(result.worstRankDeviceBytes, *peak);
+    if (*peak > std::numeric_limits<std::uint64_t>::max() - result.totalDeviceBytes)
+      return reject("CAPACITY_TOTAL_DEVICE_BYTES_OVERFLOW");
     result.totalDeviceBytes += *peak;
   }
   if (result.worstRankDeviceBytes > request.deviceBytes)

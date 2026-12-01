@@ -157,7 +157,7 @@ NativeCarriedStateGate::rollback(std::uint64_t epoch)
 bool
 NativeCarriedStateGate::produced(std::uint64_t epoch, const std::string& key) const
 {
-  if (epoch <= m_releasedEpoch)
+  if (m_hasReleased && epoch <= m_releasedEpoch)
     return false;
   const auto epochState = m_epochs.find(epoch);
   return epochState != m_epochs.end() && epochState->second.entries.count(key) != 0;
@@ -166,7 +166,7 @@ NativeCarriedStateGate::produced(std::uint64_t epoch, const std::string& key) co
 bool
 NativeCarriedStateGate::consumed(std::uint64_t epoch, const std::string& key) const
 {
-  if (epoch <= m_releasedEpoch)
+  if (m_hasReleased && epoch <= m_releasedEpoch)
     return false;
   const auto epochState = m_epochs.find(epoch);
   if (epochState == m_epochs.end())

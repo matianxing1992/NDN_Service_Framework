@@ -333,12 +333,14 @@ BOOST_AUTO_TEST_CASE(KernelAbiNamesTheCustomOpDomainsToRegister)
   BOOST_CHECK_THROW(nativeRequiredCustomOpDomains(malformed), std::invalid_argument);
   malformed.at(0).opType = "domain::";
   BOOST_CHECK_THROW(nativeRequiredCustomOpDomains(malformed), std::invalid_argument);
+  auto foreignTable = table();
+  foreignTable.at(1).opType = "other.domain::FP4";
+  BOOST_CHECK_THROW(nativeValidateKernelAbiTable(foreignTable), std::exception);
+
+  // The C15 ABI domain is fixed: a foreign domain is not a portable record.
   auto other = abis;
   other.at(1).opType = "other.domain::FP4";
-  const auto two = nativeRequiredCustomOpDomains(other);
-  BOOST_REQUIRE_EQUAL(two.size(), 2u);
-  BOOST_CHECK_EQUAL(two.at(0), "ndnsf.deepseek");
-  BOOST_CHECK_EQUAL(two.at(1), "other.domain");
+  BOOST_CHECK_THROW(nativeRequiredCustomOpDomains(other), std::invalid_argument);
 }
 
 
@@ -452,7 +454,8 @@ BOOST_AUTO_TEST_CASE(KernelCoverageAuditClassifiesEveryNode)
   NativeKernelCoverageRequest request;
   const auto completeAbi = table();
   const auto customOp = completeAbi.front().opType;
-  request.nodeOpTypes = {"MatMul", "Softmax", customOp, "MatMul", "CustomScale"};
+  const auto plainCustomOp = customOp.substr(customOp.rfind("::") + 2);
+  request.nodeOpTypes = {"MatMul", "Softmax", plainCustomOp, "MatMul", "CustomScale"};
   request.kernelAbi = completeAbi;
   request.builtinOps = {"MatMul", "Softmax"};
   request.integerExceptions = {"CustomScale"};

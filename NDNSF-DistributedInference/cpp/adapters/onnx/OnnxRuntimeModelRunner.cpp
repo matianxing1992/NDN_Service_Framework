@@ -446,6 +446,16 @@ sessionIdentity(const NativeModelRunnerSpec& spec,
     frame(key);
     frame(metadata({key}));
   }
+  // A different custom-op library (install upgrade or env change) must not reuse
+  // a session built by the previous artifact.
+  if (!spec.customOpsLibraryPath.empty() || !spec.customOpsLibraryDigest.empty() ||
+      !spec.requiredCustomOpDomains.empty() || !spec.requiredCustomOpTypes.empty()) {
+    frame("customOpsLibrary");
+    frame(spec.customOpsLibraryPath);
+    frame(spec.customOpsLibraryDigest);
+    for (const auto& domain : spec.requiredCustomOpDomains) frame(domain);
+    for (const auto& type : spec.requiredCustomOpTypes) frame(type);
+  }
   if (selection.selectedProvider == "cpu" && runnerMetadataBool(spec, {"disableCpuMemArena"})) {
     frame("disableCpuMemArena");
   }

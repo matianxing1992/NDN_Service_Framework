@@ -55,10 +55,13 @@ nativeValidateMoePartialContributions(const DeepSeekV41MoePlan& plan,
   require(!plan.shards.empty(), "the MoE plan has no rank");
   require(contributions.size() == plan.shards.size(),
           "the reduction contributions do not cover every rank");
+  std::set<std::uint64_t> shardRanks;
+  for (const auto& shard : plan.shards)
+    shardRanks.insert(shard.rank);
   std::set<std::uint64_t> ranks;
   std::uint64_t sharedExpertOwners = 0;
   for (const auto& contribution : contributions) {
-    if (contribution.rank >= plan.shards.size())
+    if (shardRanks.count(contribution.rank) == 0)
       throw std::invalid_argument("deepseek v41 moe plan: contribution rank is out of range");
     if (!ranks.insert(contribution.rank).second)
       throw std::invalid_argument("deepseek v41 moe plan: rank contributes twice");
@@ -68,7 +71,7 @@ nativeValidateMoePartialContributions(const DeepSeekV41MoePlan& plan,
       if (!plan.sharedExpertCountedOnceInReduction)
         throw std::invalid_argument("deepseek v41 moe plan: shared expert reduction is not single-count");
       ++sharedExpertOwners;
-      if (plan.partialSumRequired && contribution.rank + 1 != plan.shards.size())
+      if (plan.partialSumRequired && contribution.rank != plan.shards.back().rank)
         throw std::invalid_argument(
           "deepseek v41 moe plan: shared expert must be counted by the egress rank only");
     }

@@ -71,9 +71,9 @@ nativeValidateKernelAbiTable(const std::vector<DeepSeekV41KernelAbi>& abis);
 /** Coverage of the graph op types the runtime observed.
  *
  * `opTypeToKind` is the maintained mapping of ONNX/custom op types to kernel
- * families. Returns the sorted kernel kinds with a declared ABI, and fails closed
- * by listing (in the thrown message) every observed op type without a matching
- * kernel family. Unknown op types are never assumed covered.
+ * families. Returns the sorted kernel kinds with a declared ABI and lists every
+ * observed op type without a matching kernel family; unknown op types are never
+ * assumed covered. Admission callers must reject a non-empty uncovered list.
  */
 struct DeepSeekV41KernelCoverage
 {

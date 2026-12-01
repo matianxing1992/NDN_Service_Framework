@@ -227,8 +227,8 @@ encodePart(const NativeStoredModelManifest& manifest, const NativeStoredModelPar
   for (const auto& range : part.objectIdRanges) objectIdRanges.push_back(range);
   return NativeJson{
     {"partId", static_cast<std::uint64_t>(std::stoul(part.partId))},
-    {"producer", partProducer(manifest, part).toUri()},
-    {"rootName", part.root.toUri()},
+    {"producer", partProducer(manifest, part).toUri(ndn::name::UriFormat::CANONICAL)},
+    {"rootName", part.root.toUri(ndn::name::UriFormat::CANONICAL)},
     {"rootWireDigest", part.rootWireDigest},
     {"materialBytes", part.materialBytes},
     {"objectCount", part.objectCount},
@@ -296,6 +296,15 @@ nativeValidateStoredModelManifest(const NativeStoredModelManifest& manifest)
     requirePublishableName(part.manifest, "DI_STORED_MANIFEST_PART_MANIFEST:" + part.partId);
     requireDigest(part.rootWireDigest, "DI_STORED_MANIFEST_PART_WIRE:" + part.partId);
     requireDigest(part.catalogDigest, "DI_STORED_MANIFEST_PART_CATALOG:" + part.partId);
+    // The wire has one coverage digest; an alias must not silently drop the
+    // catalog digest on decode.
+    if (!part.coverageDigest.empty()) {
+      requireDigest(part.coverageDigest,
+                    "DI_STORED_MANIFEST_PART_COVERAGE_DIGEST:" + part.partId);
+      if (part.coverageDigest != part.catalogDigest)
+        fail("DI_STORED_MANIFEST_PART_COVERAGE_DIGEST:" + part.partId,
+             "coverage digest differs from the catalog digest");
+    }
     const auto producer = partProducer(manifest, part);
     requirePublishableName(producer, "DI_STORED_MANIFEST_PART_PRODUCER:" + part.partId);
     if (!producer.isPrefixOf(part.root))

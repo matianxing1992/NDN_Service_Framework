@@ -64,8 +64,8 @@ DeepSeekV41KernelAbi::validate() const
             character == '_' || character == '-', "kernel id has an unsupported character");
   }
   require(!opType.empty(), "op type is empty");
-  require(opType.find('.') != std::string::npos,
-          "op type must be a custom-domain op (domain.name)");
+  require(opType.rfind("ndnsf.deepseek::", 0) == 0 && opType.size() > 15,
+          "op type must be a ndnsf.deepseek custom-domain op");
   require(version > 0, "kernel version is zero");
   require(!weightQuant.empty() && !actQuant.empty() && !blockScale.empty(),
           "quantization description is incomplete");

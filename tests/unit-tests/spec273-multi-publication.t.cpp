@@ -179,7 +179,7 @@ private:
 template <typename Repository>
 NativeStoredModelPublication
 publishWeightPart(ndn::KeyChain& keys, Repository& repository, const std::string& partId,
-                  const std::string& modelDigest = digest('7'))
+                  const std::string& modelDigest = digest('1'))
 {
   const auto io = repository.io();
   std::uint64_t emitted = 0;
@@ -650,16 +650,31 @@ BOOST_AUTO_TEST_CASE(JournalRejectsForeignOrCorruptState)
   // A hand-written journal that commits meta before the weight parts is rejected.
   {
     const auto modelDigest = manifest.modelDigest;
-    const std::string payload =
-      std::string("{\"schema\":\"ndnsf-di-multi-publication-journal-v1\",") +
-      "\"modelDigest\":\"" + modelDigest + "\",\"parts\":[]," +
+    const auto payload =
+      std::string("{\"schema\":\"ndnsf-di-multi-publication-journal-v2\",") +
+      "\"modelDigest\":\"" + modelDigest + "\"," +
+      "\"manifestDigest\":\"" + nativeStoredModelManifestDigest(manifest) + "\"," +
+      "\"parts\":[]," +
       "\"meta\":{\"producer\":\"/ndnsf/spec273/publisher\"," +
       "\"repository\":\"/ndnsf/spec273/repo\"," +
       "\"rootName\":\"/ndnsf/spec273/publisher/model/part-1\"," +
       "\"rootWireDigest\":\"" + digest('a') + "\"}}";
-    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
-    stream << payload;
+    {
+      std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+      stream << payload;
+      stream.flush();
+    }
+    try {
+      (void)NativeStoredModelMultiPublicationJournal::open(path, manifest);
+      BOOST_FAIL("expected a meta-early journal rejection");
+    }
+    catch (const StoredModelManifestError& error) {
+      BOOST_TEST_MESSAGE("meta-early error: " << error.what());
+      BOOST_CHECK(std::string(error.what()).find("DI_STORED_JOURNAL_META_EARLY") !=
+                  std::string::npos);
+    }
   }
+  // The schema itself must be the v2 journal.
   BOOST_CHECK_THROW(NativeStoredModelMultiPublicationJournal::open(path, manifest),
                     StoredModelManifestError);
 }
@@ -1561,11 +1576,25 @@ BOOST_AUTO_TEST_CASE(MultiObjectIndexReadsEveryPartByName)
   const auto legacy = NativeStoredModelMultiObjectIndex::build(single.handle, repository.io());
   BOOST_CHECK_EQUAL(legacy.size(), 2u);
 
-  // Two parts that publish the same object name cannot form one index.
+  // A handle whose two parts resolve to one publication root would expose the
+  // same object names; the sealed-handle check rejects that geometry before the
+  // index can be built.
   auto duplicate = result.handle;
-  duplicate.parts.at(1) = duplicate.parts.at(0);
-  BOOST_CHECK_THROW(NativeStoredModelMultiObjectIndex::build(duplicate, repository.io()),
-                    std::exception);
+  duplicate.parts.at(1).publication.rootName = duplicate.parts.at(0).publication.rootName;
+  duplicate.parts.at(1).publication.rootWireDigest =
+    duplicate.parts.at(0).publication.rootWireDigest;
+  duplicate.parts.at(1).publication.producer = duplicate.parts.at(0).publication.producer;
+  duplicate.parts.at(1).publication.repository = duplicate.parts.at(0).publication.repository;
+  duplicate.parts.at(1).masterKey = duplicate.parts.at(0).masterKey;
+  try {
+    (void)NativeStoredModelMultiObjectIndex::build(duplicate, repository.io());
+    BOOST_FAIL("expected a duplicate object name rejection");
+  }
+  catch (const std::exception& error) {
+    BOOST_TEST_MESSAGE("duplicate index error: " << error.what());
+    BOOST_CHECK(std::string(error.what()).find("DI_STORED_MANIFEST_HANDLE_PARTS") !=
+                std::string::npos);
+  }
 }
 
 
@@ -1749,6 +1778,44 @@ BOOST_AUTO_TEST_CASE(StagedOpenExpandsOnlyTheSelectedParts)
                     std::exception);
   BOOST_CHECK_THROW(nativeExpandSelectedModelParts(result.handle, repository.io(), {"9"}),
                     std::exception);
+}
+
+
+BOOST_AUTO_TEST_CASE(PublicationRejectsAPartFromAnotherModel)
+{
+  ScratchRoot scratch;
+  const auto journalPath = scratch.path() / "cross-model-journal.json";
+  const auto manifest = makeManifest();
+  MemoryRepository repository;
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  BOOST_CHECK_THROW(nativePublishStoredModelMultiPart(
+                      keys, ndn::Name("/ndnsf/spec273/publisher"),
+                      ndn::Name("/ndnsf/spec273/repo"),
+                      ndn::Name("/ndnsf/spec273/publisher/model/meta"), manifest, journalPath,
+                      [&] (const NativeStoredModelPart& part) {
+                        // Same shape, wrong model identity.
+                        return publishWeightPart(keys, repository, part.partId, digest('7'));
+                      }, repository.io()),
+                    StoredModelManifestError);
+  const auto journal = NativeStoredModelMultiPublicationJournal::open(journalPath, manifest);
+  BOOST_CHECK(journal.parts().empty());
+  BOOST_CHECK(!journal.metaCommitted());
+}
+
+BOOST_AUTO_TEST_CASE(ManifestRejectsACoverageDigestAliasMismatch)
+{
+  auto manifest = makeManifest();
+  manifest.parts.at(0).coverageDigest = digest('9');
+  BOOST_CHECK_THROW(nativeEncodeStoredModelManifest(manifest), StoredModelManifestError);
+
+  // A consistent alias round-trips unchanged.
+  auto consistent = makeManifest();
+  consistent.parts.at(0).coverageDigest = consistent.parts.at(0).catalogDigest;
+  const auto wire = nativeEncodeStoredModelManifest(consistent);
+  const auto decoded = nativeDecodeStoredModelManifest(wire);
+  BOOST_CHECK_EQUAL(decoded.parts.at(0).catalogDigest,
+                    consistent.parts.at(0).catalogDigest);
+  BOOST_CHECK_EQUAL(nativeEncodeStoredModelManifest(decoded), wire);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

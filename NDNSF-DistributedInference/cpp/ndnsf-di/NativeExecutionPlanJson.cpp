@@ -97,9 +97,22 @@ NativeJson jsonValue(const NativeAssemblyTensorContractV3& value)
   return result;
 }
 
+bool
+validCustomOpDomains(const std::vector<std::string>& domains)
+{
+  std::set<std::string> unique;
+  for (const auto& domain : domains) {
+    if (domain.empty() || !unique.insert(domain).second) return false;
+    if (domain.find('.') == std::string::npos) return false;
+  }
+  return true;
+}
+
 template<typename Sink>
 void visitRoleFields(const NativeSelectionRoleV3& value, Sink&& sink)
 {
+  if (!validCustomOpDomains(value.customOpDomains))
+    throw std::invalid_argument("selection role has an invalid custom op domain");
   sink("role", value.role);
   sink("rank", value.rank);
   sink("layer_begin", value.layerBegin);
@@ -779,6 +792,8 @@ selectionRoleFromV3Json(const boost::property_tree::ptree& node,
     "assembler_descriptor_digest", "");
   role.backendAbi = node.get<std::string>("backend_abi", "");
   role.customOpDomains = stringArrayFromJson(node, "custom_op_domains");
+  if (!validCustomOpDomains(role.customOpDomains))
+    throw std::invalid_argument("V3 Selection role has an invalid custom op domain");
   role.nodeIndices = uintArrayFromJson(node, "node_indices");
   role.expectedInputs = assemblyTensorContractsFromJson(node, "expected_inputs");
   role.expectedOutputs = assemblyTensorContractsFromJson(node, "expected_outputs");
@@ -837,6 +852,7 @@ sameAssembly(const NativeSelectionRoleV3& left,
          left.adapterDescriptorDigest == right.adapterDescriptorDigest &&
          left.assemblerDescriptorDigest == right.assemblerDescriptorDigest &&
          left.backendAbi == right.backendAbi &&
+         left.customOpDomains == right.customOpDomains &&
          left.nodeIndices == right.nodeIndices &&
          sameAssemblyTensorContracts(left.expectedInputs, right.expectedInputs) &&
          sameAssemblyTensorContracts(left.expectedOutputs, right.expectedOutputs) &&

@@ -47,15 +47,21 @@ struct EngramGatherKernel
     const auto indicesInfo = indices.GetTensorTypeAndShapeInfo();
     const auto tableInfo = table.GetTensorTypeAndShapeInfo();
     const auto shape = indicesInfo.GetShape();
-    if (shape.size() != 2 || shape[1] != 24)
-      throw std::runtime_error("EngramGather expects [tokens,24] int64 indices");
+    if (shape.size() < 2 || shape.back() != 24)
+      throw std::runtime_error("EngramGather expects indices [...,24]");
     if (tableInfo.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8)
       throw std::runtime_error("EngramGather expects a uint8 encoded table");
-    const auto tokens = static_cast<std::size_t>(shape[0]);
+    std::size_t tokens = 1;
+    for (std::size_t index = 0; index + 1 < shape.size(); ++index) {
+      if (shape[index] <= 0)
+        throw std::runtime_error("EngramGather token dimension is unknown");
+      tokens *= static_cast<std::size_t>(shape[index]);
+    }
     const auto* indicesData = indices.GetTensorData<std::int64_t>();
     const auto* tableData = table.GetTensorData<std::uint8_t>();
     const auto tableBytes = tableInfo.GetElementCount();
-    std::vector<std::int64_t> outputShape{static_cast<std::int64_t>(tokens), 24, 256};
+    std::vector<std::int64_t> outputShape(shape.begin(), shape.end());
+    outputShape.push_back(256);
     auto output = ctx.GetOutput(0, outputShape);
     auto* outputData = output.GetTensorMutableData<Ort::BFloat16_t>();
     for (std::size_t token = 0; token < tokens; ++token) {

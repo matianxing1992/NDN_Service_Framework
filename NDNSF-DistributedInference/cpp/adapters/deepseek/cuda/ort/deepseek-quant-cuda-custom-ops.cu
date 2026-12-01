@@ -47,13 +47,21 @@ struct Fp8GemmKernel
     const auto bScales = ctx.GetInput(3);
     const auto aShape = a.GetTensorTypeAndShapeInfo().GetShape();
     const auto bShape = b.GetTensorTypeAndShapeInfo().GetShape();
-    requireShape(aShape.size() == 2 && bShape.size() == 2,
-                  "FP8 GEMM expects 2-D A and B");
+    const auto aScaleShape = aScales.GetTensorTypeAndShapeInfo().GetShape();
+    const auto bScaleShape = bScales.GetTensorTypeAndShapeInfo().GetShape();
+    requireShape(aShape.size() == 2 && bShape.size() == 2 &&
+                 aScaleShape.size() == 2 && bScaleShape.size() == 2,
+                  "FP8 GEMM expects 2-D A, B and scale tensors");
     const std::uint64_t m = static_cast<std::uint64_t>(aShape[0]);
     const std::uint64_t k = static_cast<std::uint64_t>(aShape[1]);
     requireShape(static_cast<std::uint64_t>(bShape[0]) == k, "A/B K mismatch");
     const std::uint64_t n = static_cast<std::uint64_t>(bShape[1]);
     requireShape(k % 32 == 0 && n % 32 == 0, "FP8 GEMM K/N must be multiples of 32");
+    requireShape(static_cast<std::uint64_t>(aScaleShape[0]) == m &&
+                 static_cast<std::uint64_t>(aScaleShape[1]) == k / 32 &&
+                 static_cast<std::uint64_t>(bScaleShape[0]) == k / 32 &&
+                 static_cast<std::uint64_t>(bScaleShape[1]) == n / 32,
+                  "FP8 GEMM scale shapes do not match A/B blocks");
     std::vector<std::int64_t> outputShape{static_cast<std::int64_t>(m),
                                           static_cast<std::int64_t>(n)};
     auto output = ctx.GetOutput(0, outputShape);
@@ -80,14 +88,23 @@ struct Fp4GemmKernel
     const auto aScales = ctx.GetInput(2);
     const auto bScales = ctx.GetInput(3);
     const auto aShape = a.GetTensorTypeAndShapeInfo().GetShape();
-    const auto bScalaShape = bScales.GetTensorTypeAndShapeInfo().GetShape();
-    requireShape(aShape.size() == 2 && bScalaShape.size() == 2,
-                  "FP4 GEMM expects 2-D packed A and bScales");
+    const auto bShape = b.GetTensorTypeAndShapeInfo().GetShape();
+    const auto aScaleShape = aScales.GetTensorTypeAndShapeInfo().GetShape();
+    const auto bScaleShape = bScales.GetTensorTypeAndShapeInfo().GetShape();
+    requireShape(aShape.size() == 2 && bShape.size() == 2 &&
+                 aScaleShape.size() == 2 && bScaleShape.size() == 2,
+                  "FP4 GEMM expects 2-D packed A/B and scale tensors");
     const std::uint64_t m = static_cast<std::uint64_t>(aShape[0]);
     const std::uint64_t k = static_cast<std::uint64_t>(aShape[1]) * 2;
-    requireShape(static_cast<std::uint64_t>(bScalaShape[0]) == k / 32,
+    const std::uint64_t n = static_cast<std::uint64_t>(bScaleShape[1]);
+    requireShape(static_cast<std::uint64_t>(bShape[0]) == k &&
+                 static_cast<std::uint64_t>(bShape[1]) * 2 == n,
+                  "FP4 B shape does not match packed K/N");
+    requireShape(static_cast<std::uint64_t>(bScaleShape[0]) == k / 32,
                   "FP4 bScales K-block count mismatch");
-    const std::uint64_t n = static_cast<std::uint64_t>(bScalaShape[1]);
+    requireShape(static_cast<std::uint64_t>(aScaleShape[0]) == m &&
+                 static_cast<std::uint64_t>(aScaleShape[1]) == k / 32,
+                  "FP4 aScales shape mismatch");
     requireShape(k % 32 == 0 && n % 2 == 0, "FP4 GEMM K/N shape is invalid");
     std::vector<std::int64_t> outputShape{static_cast<std::int64_t>(m),
                                           static_cast<std::int64_t>(n)};

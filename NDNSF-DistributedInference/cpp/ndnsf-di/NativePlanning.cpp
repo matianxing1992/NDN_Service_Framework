@@ -698,7 +698,7 @@ std::string NativeSplitCandidate::canonicalJson() const
       executionPlanJson["stage_layout"] = std::move(stages);
     }
   }
-  return nativeCanonicalJson(NativeJson{
+  auto value = NativeJson{
     {"source", source}, {"splitter", {{"name", splitter.name}, {"version", splitter.version},
       {"state_digest", splitter.configurationDigest}, {"deterministic", splitter.deterministic}}},
     {"model", nativeParseJson(model.canonicalJson())}, {"graph_digest", graphDigest},
@@ -711,7 +711,19 @@ std::string NativeSplitCandidate::canonicalJson() const
     {"role_state_outputs_by_role", states(roleStateOutputsByRole)},
     {"hybrid_plan", hybridPlan ? nativeParseJson(hybridPlan->canonicalJson()) : NativeJson(nullptr)},
     {"selection_priority", selectionPriority}, {"input_ingress_role", inputIngressRole},
-    {"result_egress_role", resultEgressRole}, {"merge_kind", mergeKind}, {"postprocessing", postprocessing}});
+    {"result_egress_role", resultEgressRole}, {"merge_kind", mergeKind}, {"postprocessing", postprocessing}};
+  // Two catalogs that bind different sealed kernel ABIs differ in what the
+  // Provider must load even when every other planning field matches, so the
+  // required custom domains are part of the candidate identity.
+  if (!customOpDomains.empty()) {
+    std::set<std::string> domains;
+    for (const auto& domain : customOpDomains) {
+      if (domain.empty() || !domains.insert(domain).second)
+        throw std::invalid_argument("split candidate has an invalid custom op domain");
+    }
+    value["custom_op_domains"] = std::vector<std::string>(domains.begin(), domains.end());
+  }
+  return nativeCanonicalJson(value);
 }
 
 std::string NativeSplitCandidate::computedDigest() const

@@ -92,15 +92,18 @@ inlineExternalData(onnx::TensorProto& tensor,
       offset = std::stoull(entry.value());
     else if (entry.key() == "length")
       length = std::stoull(entry.value());
+    else if (entry.key() == "checksum")
+      continue;  // optional integrity hint; the frozen material identity is the loader's
     else
       require(false, "unsupported external-data key '" + entry.key() + "'");
   }
   require(!location.empty(), "external-data initializer has no location");
   const auto file = loader(location);
   require(!file.empty(), "external-data file '" + location + "' is empty");
+  require(offset <= file.size(), "external-data offset is outside the file");
   if (length == std::numeric_limits<std::uint64_t>::max())
-    length = file.size();
-  require(offset <= file.size() && length <= file.size() - offset,
+    length = file.size() - offset;  // ONNX: absent length means rest of the file
+  require(length <= file.size() - offset,
           "external-data range is outside the file");
   std::string raw(reinterpret_cast<const char*>(file.data() + offset),
                   static_cast<std::size_t>(length));

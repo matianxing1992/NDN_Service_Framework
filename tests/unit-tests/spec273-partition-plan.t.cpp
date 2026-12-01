@@ -9,6 +9,8 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <limits>
+
 #include <cstdint>
 #include <numeric>
 
@@ -256,6 +258,31 @@ BOOST_AUTO_TEST_CASE(CoverageValidationRejectsShortFillAndSwappedObjects)
   const std::vector<std::vector<std::string>> canonical = {{"a", "b"}, {"c", "d"}};
   BOOST_CHECK_NO_THROW(nativeValidateStoredModelPartitionCoverage(plan, canonical, bytes,
                                                                   ownership));
+}
+
+
+BOOST_AUTO_TEST_CASE(ObjectGroupingDoesNotWrapTheByteSum)
+{
+  // The uint64 sum of these two objects wraps to zero. The grouping must not
+  // silently produce a zero-byte part: it splits them across two parts.
+  const std::vector<std::uint64_t> objects{
+    std::numeric_limits<std::uint64_t>::max(), 1};
+  const auto plan = nativePlanStoredModelPartitionByObjects(
+    objects, std::numeric_limits<std::uint64_t>::max(), 1);
+  BOOST_REQUIRE_EQUAL(plan.partBytes.size(), 2u);
+  BOOST_CHECK_EQUAL(plan.partBytes.at(0), std::numeric_limits<std::uint64_t>::max());
+  BOOST_CHECK_EQUAL(plan.partBytes.at(1), 1u);
+  BOOST_CHECK_EQUAL(plan.totalObjects, 2u);
+}
+
+BOOST_AUTO_TEST_CASE(PartitionAcceptsTheLargestValid64BitExtent)
+{
+  const auto plan = nativePlanStoredModelPartition(
+    std::numeric_limits<std::uint64_t>::max(),
+    std::numeric_limits<std::uint64_t>::max(), 1);
+  BOOST_REQUIRE_EQUAL(plan.partBytes.size(), 1u);
+  BOOST_CHECK_EQUAL(plan.partBytes.front(), std::numeric_limits<std::uint64_t>::max());
+  BOOST_CHECK_EQUAL(plan.totalBytes, std::numeric_limits<std::uint64_t>::max());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

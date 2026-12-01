@@ -549,10 +549,17 @@ BOOST_AUTO_TEST_CASE(CarriedEpochGateStartsAtEpochZero)
   const auto digest = "sha256:" + std::string(64, 'a');
   gate.expect(0, {"compress_kv.0"});
   gate.publish(0, "compress_kv.0", digest == "" ? digest : "sha256:" + std::string(64, 'b'));
+  // Epoch zero is real: the query API must report the publication before any
+  // release, not treat it as already released.
+  BOOST_CHECK(gate.produced(0, "compress_kv.0"));
+  BOOST_CHECK(!gate.consumed(0, "compress_kv.0"));
   gate.consume(0, "compress_kv.0", "sha256:" + std::string(64, 'b'));
+  BOOST_CHECK(gate.consumed(0, "compress_kv.0"));
   BOOST_CHECK_NO_THROW(gate.commit(0));
   BOOST_CHECK_NO_THROW(gate.releaseThrough(0));
   BOOST_CHECK_THROW(gate.publish(0, "compress_kv.0", digest), std::runtime_error);
+  BOOST_CHECK(!gate.produced(0, "compress_kv.0"));
+  BOOST_CHECK(!gate.consumed(0, "compress_kv.0"));
   // The expected input set is frozen once declared: a second declaration (for
   // example with an empty vector) must not hide it from commit.
   NativeCarriedStateGate frozen;

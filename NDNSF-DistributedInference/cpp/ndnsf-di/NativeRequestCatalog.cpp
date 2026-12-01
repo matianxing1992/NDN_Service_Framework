@@ -1335,9 +1335,14 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   if (deepseekLayout) {
     // C15: carry the sealed kernel ABI's custom domains into the candidate so
     // every expanded role and Provider session knows which library it needs.
-    if (result.kernelAbi.has_value())
+    if (result.kernelAbi.has_value()) {
       deepseekLayout->candidate.customOpDomains =
         deepseek::nativeRequiredCustomOpDomains(*result.kernelAbi);
+      // The candidate was sealed before the kernel ABI was attached; recompute
+      // its digest so the identity covers the required custom domains.
+      deepseekLayout->candidate.candidateDigest =
+        deepseekLayout->candidate.computedDigest();
+    }
     // C1/C3: full-form strategy. The region port is the production role
     // preparer bound to the exact owned model and catalog; the closure keeps the
     // immutable preparation alive instead of borrowing a stack object.

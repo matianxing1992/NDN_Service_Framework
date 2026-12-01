@@ -31,18 +31,45 @@ struct CudaEngramGatherKernel
     Ort::KernelContext ctx(context);
     const auto indices = ctx.GetInput(0);
     const auto table = ctx.GetInput(1);
-    const auto indicesShape = indices.GetTensorTypeAndShapeInfo().GetShape();
-    if (indicesShape.size() != 2 || indicesShape[1] != 24)
-      throw std::runtime_error("EngramGather expects [tokens,24] int64 indices");
-    const auto tokens = static_cast<std::int64_t>(indicesShape[0]);
-    std::vector<std::int64_t> outputShape{tokens, 24, 256};
-    auto output = ctx.GetOutput(0, outputShape);
+    const auto indicesInfo = indices.GetTensorTypeAndShapeInfo();
+    const auto tableInfo = table.GetTensorTypeAndShapeInfo();
+    const auto indicesShape = indicesInfo.GetShape();
+    if (indicesShape.size() < 2 || indicesShape.back() != 24)
+      throw std::runtime_error("EngramGather expects indices [...,24]");
+    if (tableInfo.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8)
+      throw std::runtime_error("EngramGather expects a uint8 encoded table");
+    std::uint64_t tokens = 1;
+    for (std::size_t index = 0; index + 1 < indicesShape.size(); ++index) {
+      if (indicesShape[index] <= 0)
+        throw std::runtime_error("EngramGather token dimension is unknown");
+      tokens *= static_cast<std::uint64_t>(indicesShape[index]);
+    }
+    const auto tableBytes = tableInfo.GetElementCount();
+    if (tableBytes == 0 || tableBytes % 264 != 0)
+      throw std::runtime_error("EngramGather table is not a multiple of 264 bytes");
+    const auto rows = tableBytes / 264;
+    const auto indexCount = tokens * 24;
+    std::vector<std::int64_t> hostIndices(static_cast<std::size_t>(indexCount));
     const auto* indicesData = indices.GetTensorData<std::int64_t>();
+    auto* stream = static_cast<cudaStream_t>(ctx.GetGPUComputeStream());
+    auto status = cudaMemcpyAsync(hostIndices.data(), indicesData,
+                                  hostIndices.size() * sizeof(std::int64_t),
+                                  cudaMemcpyDeviceToHost, stream);
+    if (status == cudaSuccess) status = cudaStreamSynchronize(stream);
+    if (status != cudaSuccess)
+      throw std::runtime_error(std::string("EngramGather index copy failed: ") +
+                               cudaGetErrorString(status));
+    for (const auto row : hostIndices) {
+      if (row < 0 || static_cast<std::uint64_t>(row) >= rows)
+        throw std::runtime_error("EngramGather row is outside the encoded table");
+    }
+    std::vector<std::int64_t> outputShape(indicesShape.begin(), indicesShape.end());
+    outputShape.push_back(256);
+    auto output = ctx.GetOutput(0, outputShape);
     const auto* tableData = table.GetTensorData<std::uint8_t>();
     auto* outputData = output.GetTensorMutableData<Ort::BFloat16_t>();
-    const auto status = ndnsf_deepseek_engram_gather_cuda(
-      indicesData, tableData, outputData, static_cast<std::uint64_t>(tokens),
-      static_cast<cudaStream_t>(ctx.GetGPUComputeStream()));
+    status = ndnsf_deepseek_engram_gather_cuda(
+      indicesData, tableData, outputData, tokens, stream);
     if (status != cudaSuccess)
       throw std::runtime_error(std::string("EngramGather CUDA launch failed: ") +
                                cudaGetErrorString(status));

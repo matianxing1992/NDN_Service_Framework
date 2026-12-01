@@ -113,9 +113,12 @@ nativeParseOracleCaptureV2(const std::string& json)
     lengths[item.key()] = length;
   }
   // Reuse the v1 round parser by rebuilding a v1 document with the same rounds.
+  const auto roundsField = value.find("rounds");
+  if (roundsField == value.end())
+    throw std::invalid_argument("deepseek v41 typed capture: rounds are missing");
   NativeJson rounds = NativeJson::object();
   rounds["schema"] = std::string(DEEPSEEK_V41_ORACLE_CAPTURE_SCHEMA);
-  rounds["rounds"] = value.at("rounds");
+  rounds["rounds"] = *roundsField;
   const auto parsed = nativeParseOracleCapture(ndnsf::di::nativeCanonicalJson(rounds));
   for (const auto& round : parsed) {
     if (round.states.size() != lengths.size())
@@ -200,9 +203,12 @@ nativeParseOracleCaptureV3(const std::string& json)
     result.sourceRevision = revision->get<std::string>();
   }
   result.stateIdentities = parseStateIdentities(*identities);
+  const auto roundsField = value.find("rounds");
+  if (roundsField == value.end())
+    throw std::invalid_argument("deepseek v41 typed capture: rounds are missing");
   NativeJson rounds = NativeJson::object();
   rounds["schema"] = std::string(DEEPSEEK_V41_ORACLE_CAPTURE_SCHEMA);
-  rounds["rounds"] = value.at("rounds");
+  rounds["rounds"] = *roundsField;
   result.rounds = nativeParseOracleCapture(ndnsf::di::nativeCanonicalJson(rounds));
   for (const auto& round : result.rounds) {
     if (round.states.size() != result.stateIdentities.size())

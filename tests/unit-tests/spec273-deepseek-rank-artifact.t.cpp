@@ -93,6 +93,40 @@ frozenModelWithDtype(int dataType, const std::vector<std::uint8_t>& bytes,
   return std::vector<std::uint8_t>(wire.begin(), wire.end());
 }
 
+
+std::vector<std::uint8_t>
+frozenExternalModel(std::int64_t offset, std::int64_t length, bool includeChecksum)
+{
+  onnx::ModelProto model;
+  model.set_ir_version(7);
+  model.mutable_graph()->set_name("rank-artifact-fixture");
+  auto* initializer = model.mutable_graph()->add_initializer();
+  initializer->set_name("weight");
+  initializer->set_data_type(onnx::TensorProto::FLOAT);
+  initializer->add_dims(2);
+  initializer->add_dims(2);
+  initializer->set_data_location(onnx::TensorProto::EXTERNAL);
+  auto* location = initializer->add_external_data();
+  location->set_key("location");
+  location->set_value("weights.bin");
+  auto* offsetEntry = initializer->add_external_data();
+  offsetEntry->set_key("offset");
+  offsetEntry->set_value(std::to_string(offset));
+  if (length >= 0) {
+    auto* lengthEntry = initializer->add_external_data();
+    lengthEntry->set_key("length");
+    lengthEntry->set_value(std::to_string(length));
+  }
+  if (includeChecksum) {
+    auto* checksum = initializer->add_external_data();
+    checksum->set_key("checksum");
+    checksum->set_value("0123456789abcdef0123456789abcdef01234567");
+  }
+  std::string wire;
+  BOOST_REQUIRE(model.SerializeToString(&wire));
+  return std::vector<std::uint8_t>(wire.begin(), wire.end());
+}
+
 } // namespace
 
 BOOST_AUTO_TEST_SUITE(Spec273DeepSeekRankArtifact)
@@ -373,7 +407,7 @@ BOOST_AUTO_TEST_CASE(ByteAlignedQuantizedInitializersSliceByRow)
   unaligned.offset = 0;
   BOOST_CHECK_THROW(nativeMaterializeRankOnnx(
                       frozenModelWithDtype(onnx::TensorProto::INT4,
-                                           std::vector<std::uint8_t>(6, 0), {2, 3}),
+                                           std::vector<std::uint8_t>(3, 0), {2, 3}),
                       std::vector<DeepSeekV41RankInitializerSlice>{unaligned},
                       [] (const std::string&) { return std::vector<std::uint8_t>{}; }),
                     std::invalid_argument);
@@ -415,6 +449,40 @@ BOOST_AUTO_TEST_CASE(ScaleSlicesFollowTheWeightBlockAlignment)
   auto missing = fp8Scale;
   missing.weightName = "other";
   BOOST_CHECK_THROW(nativeRankArtifactScaleSlices(plan, {missing}), std::invalid_argument);
+}
+
+
+BOOST_AUTO_TEST_CASE(ExternalDataDefaultsToTheRestOfTheFile)
+{
+  std::vector<std::uint8_t> file(24, 0);
+  for (std::size_t index = 0; index < file.size(); ++index)
+    file[index] = static_cast<std::uint8_t>(index);
+  DeepSeekV41RankInitializerSlice slice;
+  slice.name = "weight";
+  slice.dimension = 0;
+  slice.extent = 1;
+  slice.offset = 1;
+  // offset=8 with no length: the remaining 16 bytes are the [2,2] float tensor.
+  const auto derived = nativeMaterializeRankOnnx(
+    frozenExternalModel(8, -1, true), {slice},
+    [] (const std::string& location) {
+      BOOST_CHECK_EQUAL(location, "weights.bin");
+      return std::vector<std::uint8_t>(24, 0);
+    });
+  onnx::ModelProto model;
+  BOOST_REQUIRE(model.ParseFromArray(derived.data(), static_cast<int>(derived.size())));
+  const auto& initializer = model.graph().initializer(0);
+  BOOST_CHECK_EQUAL(initializer.raw_data().size(), 8u);
+  BOOST_CHECK_EQUAL(initializer.dims(0), 1);
+  BOOST_CHECK_EQUAL(initializer.dims(1), 2);
+
+  // An explicit length still wins and a range past the file is rejected.
+  BOOST_CHECK_THROW(nativeMaterializeRankOnnx(
+                      frozenExternalModel(16, 16, false), {slice},
+                      [] (const std::string&) {
+                        return std::vector<std::uint8_t>(24, 0);
+                      }),
+                    std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-multi-publication.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-private-checkpoint-file.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-capability.hpp"
 
@@ -169,22 +170,14 @@ NativeStoredModelMultiPublicationJournal::flush() const
   const auto wire = encode();
   if (wire.size() > MAX_JOURNAL_BYTES)
     fail("DI_STORED_JOURNAL_OVERSIZED", "journal exceeds the byte limit");
-  const auto temporary = m_path.string() + ".tmp";
-  {
-    std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
-    if (!stream)
-      fail("DI_STORED_JOURNAL_IO", "cannot write the journal file");
-    stream.write(wire.data(), static_cast<std::streamsize>(wire.size()));
-    stream.flush();
-    if (!stream)
-      fail("DI_STORED_JOURNAL_IO", "cannot flush the journal file");
+  // Durable private replace: fsyncs the temporary file and the parent directory
+  // before the rename, so a crash cannot leave a torn "durable" part record.
+  try {
+    detail::writePrivateCheckpointBytes(m_path, wire);
   }
-  std::error_code error;
-  std::filesystem::permissions(temporary, std::filesystem::perms::owner_read |
-    std::filesystem::perms::owner_write, std::filesystem::perm_options::replace, error);
-  std::filesystem::rename(temporary, m_path, error);
-  if (error)
-    fail("DI_STORED_JOURNAL_IO", "cannot replace the journal file: " + error.message());
+  catch (const std::exception& error) {
+    fail("DI_STORED_JOURNAL_IO", std::string("cannot write the journal file: ") + error.what());
+  }
 }
 
 bool
@@ -342,18 +335,22 @@ nativePublishStoredModelMultiPart(ndn::KeyChain& keyChain, const ndn::Name& prod
   // the catalog ids and the publication's plaintext byte count must match.
   const auto validatePublishedPart = [&] (const NativeStoredModelPublication& publication,
                                           const NativeStoredModelPart& part) {
-    if (expectedObjects == nullptr)
-      return;
-    const auto index = static_cast<std::size_t>(std::stoull(part.partId)) - 1;
-    std::set<std::string> actualIds;
+    std::optional<NativeStoredModelCatalog> catalog;
     try {
-      const auto catalog = nativeLoadStoredModelCatalog(publication.handle, io);
-      for (const auto& item : catalog.objects()) actualIds.insert(item.first);
+      catalog = nativeLoadStoredModelCatalog(publication.handle, io);
     }
     catch (const std::exception& error) {
       fail("DI_STORED_MULTI_PUBLICATION_OBJECTS",
            std::string("published part cannot be read back: ") + error.what());
     }
+    if (catalog->modelDigest() != manifest.modelDigest)
+      fail("DI_STORED_MULTI_PUBLICATION_MODEL",
+           "part " + part.partId + " was published for another model digest");
+    if (expectedObjects == nullptr)
+      return;
+    const auto index = static_cast<std::size_t>(std::stoull(part.partId)) - 1;
+    std::set<std::string> actualIds;
+    for (const auto& item : catalog->objects()) actualIds.insert(item.first);
     if (actualIds != expectedIdsByPart.at(index))
       fail("DI_STORED_MULTI_PUBLICATION_OBJECTS",
            "part " + part.partId + " published a different object set than planned");
@@ -454,8 +451,16 @@ nativePublishStoredModelMultiPart(ndn::KeyChain& keyChain, const ndn::Name& prod
     part.rootWireDigest = record->publication.rootWireDigest;
   }
 
+  // Without a caller-supplied preparation state, keep a deterministic one beside
+  // the journal. A crash after the Repo meta commit but before the journal record
+  // then resumes the same immutable meta publication instead of republishing it
+  // under a fresh key.
+  std::filesystem::path defaultMetaState = journalPath;
+  defaultMetaState += ".meta";
+  const auto* metaState = metaPreparationState != nullptr ? metaPreparationState
+                                                          : &defaultMetaState;
   auto meta = nativePublishStoredModelManifest(keyChain, producer, repository, metaPrefix,
-                                               reconciled, io, metaPreparationState);
+                                               reconciled, io, metaState);
   journal.commitMeta(meta.publication.handle);
 
   NativeStoredModelMultiPublicationResult result;
