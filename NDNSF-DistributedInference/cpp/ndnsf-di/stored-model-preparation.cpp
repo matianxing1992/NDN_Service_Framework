@@ -37,6 +37,35 @@ struct Bundle
   std::uint64_t size = 0;
 };
 
+struct BundlePart
+{
+  std::size_t begin;
+  std::size_t end;
+  std::uint64_t size;
+};
+
+std::vector<BundlePart>
+planParts(const std::vector<Bundle>& bundles, std::uint64_t budget)
+{
+  require(bundles.size() >= 2);
+  std::vector<BundlePart> parts;
+  for (std::size_t begin = 0; begin < bundles.size();) {
+    auto end = begin;
+    std::uint64_t size = 0;
+    while (end < bundles.size() && end - begin < STORED_MODEL_PART_OBJECT_LIMIT &&
+           bundles[end].size <= budget - size) {
+      size += bundles[end++].size;
+    }
+    // Each index has distinct catalog and manifest anchors. Keep two objects
+    // available for the final part if the greedy cut leaves a single one.
+    if (bundles.size() - end == 1) size -= bundles[--end].size;
+    require(end - begin >= 2);
+    parts.push_back({begin, end, size});
+    begin = end;
+  }
+  return parts;
+}
+
 std::map<std::string, Audience>
 payloadAudiences(const Manifest& manifest, const NativeJson& config,
                  const NativeRequestCatalog& catalog, const std::function<void()>& current)
@@ -113,7 +142,7 @@ payloadAudiences(const Manifest& manifest, const NativeJson& config,
 
 std::vector<Bundle>
 planBundles(const Manifest& manifest, const std::map<std::string, Audience>& audience,
-            const std::function<void()>& current)
+            std::uint64_t bundleLimit, bool multipart, const std::function<void()>& current)
 {
   require(manifest.payloadsComplete);
   // Template bytes are needed by every role and must not share an encryption key with weights.
@@ -121,7 +150,7 @@ planBundles(const Manifest& manifest, const std::map<std::string, Audience>& aud
   for (std::size_t i = 0; i < manifest.payloads.size(); ++i) {
     current();
     const auto& payload = manifest.payloads[i];
-    require(!payload.empty() && payload.byteSize() <= NativeCanonicalMaterialBundleMaxBytes);
+    require(!payload.empty() && payload.byteSize() <= bundleLimit);
     if (payload.payloadId == manifest.templatePayloadId)
       groups[Audience{}].push_back(i);
     else {
@@ -134,8 +163,8 @@ planBundles(const Manifest& manifest, const std::map<std::string, Audience>& aud
     for (const auto i : group.second) {
       const auto size = manifest.payloads[i].byteSize();
       if (result.empty() || i == group.second.front() ||
-          size > NativeCanonicalMaterialPublicationMaxBytes - result.back().size) {
-        require(result.size() < MAX_OBJECTS - METADATA_OBJECTS);
+          size > bundleLimit - result.back().size) {
+        require(multipart || result.size() < MAX_OBJECTS - METADATA_OBJECTS);
         result.push_back({"material-bundle-" + std::to_string(result.size()), {}, 0});
       }
       result.back().payloads.push_back(i);
@@ -212,16 +241,39 @@ nativePublishStoredPreparedModel(ndn::KeyChain& keyChain, const ndn::Name& produ
   const auto configuration = sourceFreeConfiguration(configurationJson);
   const auto catalogId = "catalog-" + nativePlanningDigest(configuration).substr(7);
   const auto config = nativeParseJson(configuration);
+  const auto& publicationConfig = config.at("publication");
+  const bool multipart = publicationConfig.contains("stored_part_material_bytes");
+  const auto partBudget = publicationConfig.value("stored_part_material_bytes", std::uint64_t{0});
+  require(!multipart || (partBudget >= 3 && partBudget <= STORED_MODEL_PART_MATERIAL_LIMIT &&
+          !preparationState.empty() && publicationPrefix.empty() && !importLegacyJournal &&
+          output != nullptr && !output->path.empty() && !output->loadParts));
+  if (multipart) {
+    const auto parent = [](const std::filesystem::path& path) {
+      return std::filesystem::weakly_canonical(std::filesystem::absolute(path).parent_path());
+    };
+    require(parent(preparationState) != parent(output->path) ||
+            output->path.filename().string().rfind(
+              preparationState.filename().string() + ".part-", 0) != 0);
+  }
+  const auto bundleLimit = multipart ? std::min(partBudget / 3, STORED_MODEL_PART_BUNDLE_LIMIT)
+                                     : NativeCanonicalMaterialPublicationMaxBytes;
   const auto model = NativeModelDescriptor::fromCanonicalJson(nativeCanonicalJson(config.at("model")));
   NativeRequestCatalog catalog;
   std::shared_ptr<const NativeCanonicalSource> source;
   NativeCanonicalPublicationOptions options;
   std::vector<Bundle> bundles;
+  std::vector<BundlePart> parts;
+  std::vector<ndn::Name> partPrefixes;
+  NativeStoredModelManifest publicationManifest;
+  NativeStoredModelPublication partTotals;
+  std::vector<NativeStoredModelPartReference> partReferences;
   std::string materialJson;
   ndn::Name prefix;
+  const auto objectName = [](const ndn::Name& owner, const std::string& id) {
+    return nativeStoredModelObjectName(owner, id).toUri(ndn::name::UriFormat::CANONICAL);
+  };
   const auto name = [&](const std::string& id) {
-    return nativeStoredModelObjectName(prefix, id).toUri(
-      ndn::name::UriFormat::CANONICAL);
+    return objectName(prefix, id);
   };
   const auto makeMetadata = [&](NativeJson objectRows) {
     const auto& manifest = *source->materialManifest;
@@ -277,6 +329,37 @@ nativePublishStoredPreparedModel(ndn::KeyChain& keyChain, const ndn::Name& produ
       {"prepared-metadata", bytes(source->preparedMetadataJson)},
       {"business-root", bytes(root)}, {catalogId, bytes(configuration)}};
   };
+  const auto appendRows = [&](NativeJson& rows, const Bundle& bundle, const ndn::Name& owner,
+                              const std::string& digest) {
+    const auto dataName = objectName(owner, bundle.id);
+    require(dataName.size() <= NativeCanonicalMaterialReceiptDataNameMaxBytes);
+    std::uint64_t offset = 0;
+    for (const auto index : bundle.payloads) {
+      io.requireCurrent();
+      const auto& payload = source->materialManifest->payloads[index];
+      rows.push_back(NativeJson{{"payloadId", payload.payloadId}, {"dataName", dataName},
+        {"digest", payload.digest}, {"bytes", payload.byteSize()}, {"bundleBytes", bundle.size},
+        {"bundleOffset", offset}, {"bundleDigest", digest}});
+      offset += payload.byteSize();
+    }
+  };
+  const auto makeBundle = [&](const Bundle& bundle) {
+    NativeStoredModelInput input{bundle.id, {}};
+    input.plaintext.reserve(bundle.size);
+    for (const auto index : bundle.payloads) {
+      const auto& payload = source->materialManifest->payloads[index];
+      const auto value = payload.copyBytes(io.requireCurrent);
+      require(value.size() == payload.byteSize() &&
+              nativePlanningDigest(value.data(), value.size()) == payload.digest);
+      input.plaintext.insert(input.plaintext.end(), value.begin(), value.end());
+    }
+    return input;
+  };
+  const auto manifestObject = [&] {
+    auto wire = nativeEncodeStoredModelManifest(publicationManifest);
+    require(wire.size() <= STORED_MODEL_MANIFEST_OBJECT_MAX_BYTES);
+    return NativeStoredModelInput{STORED_MODEL_MANIFEST_OBJECT_ID, bytes(wire)};
+  };
   const auto bindPrefix = [&](const ndn::Name& resolved) {
     prefix = resolved;
     catalog = loadCatalog();
@@ -301,23 +384,82 @@ nativePublishStoredPreparedModel(ndn::KeyChain& keyChain, const ndn::Name& produ
     require(mapping.size() == catalog.model.graph.nodes.size());
     for (const auto& node : catalog.model.graph.nodes) require(mapping.count(node.id));
     bundles = planBundles(manifest, payloadAudiences(manifest, config, catalog, io.requireCurrent),
-                          io.requireCurrent);
+                          bundleLimit, multipart, io.requireCurrent);
     require(!bundles.empty());
     materialJson = manifest.canonicalJson();
     require(materialJson.size() <= NativeCanonicalMaterialPublicationMaxBytes &&
             source->preparedMetadataJson.size() <= NATIVE_PREPARED_METADATA_MAX_BYTES);
     NativeJson plannedRows = NativeJson::array();
     const auto placeholderDigest = nativePlanningDigest("stored-bundle-preflight");
-    for (const auto& bundle : bundles) {
-      require(name(bundle.id).size() <= NativeCanonicalMaterialReceiptDataNameMaxBytes);
-      std::uint64_t offset = 0;
-      for (const auto index : bundle.payloads) {
-        const auto& payload = manifest.payloads[index];
-        plannedRows.push_back(NativeJson{{"payloadId", payload.payloadId},
-          {"dataName", name(bundle.id)}, {"digest", payload.digest}, {"bytes", payload.byteSize()},
-          {"bundleBytes", bundle.size}, {"bundleOffset", offset},
-          {"bundleDigest", placeholderDigest}});
-        offset += payload.byteSize();
+    std::uint64_t totalBytes = 0;
+    std::vector<std::pair<std::string, std::uint64_t>> plan;
+    if (multipart) {
+      require(nativeStoredModelSemanticPrefix(prefix));
+      const auto modelPath = prefix.getSubName(producer.size() + 2, 5);
+      std::vector<std::string> coordinates;
+      for (const auto& component : modelPath)
+        coordinates.emplace_back(reinterpret_cast<const char*>(component.value()),
+                                 component.value_size());
+      parts = planParts(bundles, partBudget);
+      auto layout = NativeJson::array();
+      for (const auto& bundle : bundles)
+        layout.push_back(bundle.payloads);
+      for (const auto& part : parts)
+        layout.push_back(part.end);
+      const auto layoutDigest = nativePlanningDigest(nativeCanonicalJson(NativeJson{
+        {"configuration", catalogId}, {"material", nativePlanningDigest(materialJson)},
+        {"layout", std::move(layout)}}));
+      publicationManifest.modelDigest = model.modelDigest();
+      publicationManifest.canonicalGraphDigest = catalog.model.canonicalGraphDigest;
+      publicationManifest.initializerDigest = catalog.model.canonicalInitializerDigest;
+      publicationManifest.sourceRevision = model.sourceRevision;
+      publicationManifest.producer = producer;
+      NativeStoredModelHandle plannedHandle;
+      plannedHandle.producer = producer;
+      plannedHandle.repository = repository;
+      plannedHandle.rootName = ndn::Name(prefix).append("root");
+      plannedHandle.rootWireDigest = placeholderDigest;
+      plannedHandle.masterKey.resize(32);
+      for (const auto& part : parts) {
+        io.requireCurrent();
+        NativeStoredModelPart declared;
+        declared.partId = std::to_string(partPrefixes.size() + 1);
+        const auto partId = nativePlanningDigest(prefix.toUri(ndn::name::UriFormat::CANONICAL) +
+          "/weight-part/" + layoutDigest + '/' + declared.partId).substr(7);
+        const auto owner = nativeStoredModelPackagePrefix(producer, coordinates, partId);
+        partPrefixes.push_back(owner);
+        declared.producer = producer;
+        declared.root = ndn::Name(owner).append("root");
+        declared.manifest = declared.root;
+        declared.rootWireDigest = placeholderDigest;
+        declared.catalogDigest = placeholderDigest;
+        declared.materialBytes = part.size;
+        declared.objectCount = part.end - part.begin;
+        declared.bundleObjectMaxBytes = bundleLimit;
+        declared.objectIdRanges = {bundles[part.begin].id + ".." + bundles[part.end - 1].id};
+        declared.covers = declared.objectIdRanges;
+        NativeStoredModelPartReference reference;
+        reference.partId = declared.partId;
+        reference.publication = {producer, repository, declared.root, placeholderDigest};
+        reference.masterKey.resize(32);
+        plannedHandle.parts.push_back(std::move(reference));
+        publicationManifest.parts.push_back(std::move(declared));
+        std::vector<std::pair<std::string, std::uint64_t>> partPlan;
+        for (auto i = part.begin; i < part.end; ++i) {
+          appendRows(plannedRows, bundles[i], owner, placeholderDigest);
+          partPlan.emplace_back(bundles[i].id, bundles[i].size);
+        }
+        totalBytes += part.size;
+        (void)nativePreflightStoredModelPublication(keyChain, producer, owner, model.modelDigest(),
+          partPlan.front().first, partPlan.back().first, partPlan);
+      }
+      nativePreflightSealedStoredModelHandle(plannedHandle, output->protection);
+    }
+    else {
+      for (const auto& bundle : bundles) {
+        appendRows(plannedRows, bundle, prefix, placeholderDigest);
+        totalBytes += bundle.size;
+        plan.emplace_back(bundle.id, bundle.size);
       }
     }
     // Digest values have fixed width. Reserve actual encoded rows, not 4KiB per 1MiB chunk:
@@ -325,22 +467,33 @@ nativePublishStoredPreparedModel(ndn::KeyChain& keyChain, const ndn::Name& produ
     require(nativeCanonicalJson(plannedRows).size() <=
       NativeCanonicalMaterialPublicationMaxBytes - NativeCanonicalMaterialReceiptEnvelopeMaxBytes);
 
-    {
-      const auto plannedMetadata = makeMetadata(std::move(plannedRows));
-      std::uint64_t totalBytes = 0;
-      std::vector<std::pair<std::string, std::uint64_t>> plan;
-      for (const auto& bundle : bundles) {
-        totalBytes += bundle.size;
-        plan.emplace_back(bundle.id, bundle.size);
-      }
-      for (const auto& item : plannedMetadata) {
-        totalBytes += item.plaintext.size();
-        plan.emplace_back(item.id, item.plaintext.size());
-      }
-      require(options.maxPublicationBytes == 0 || totalBytes <= options.maxPublicationBytes);
-      (void)nativePreflightStoredModelPublication(keyChain, producer, prefix,
-        catalog.model.descriptor.modelDigest(), catalogId, "business-root", plan);
+    auto plannedMetadata = makeMetadata(std::move(plannedRows));
+    if (multipart) plannedMetadata.push_back(manifestObject());
+    for (const auto& item : plannedMetadata) {
+      totalBytes += item.plaintext.size();
+      plan.emplace_back(item.id, item.plaintext.size());
     }
+    require(options.maxPublicationBytes == 0 || totalBytes <= options.maxPublicationBytes);
+    (void)nativePreflightStoredModelPublication(keyChain, producer, prefix, model.modelDigest(),
+      catalogId, multipart ? STORED_MODEL_MANIFEST_OBJECT_ID : "business-root", plan);
+  };
+  const auto partState = [&](const std::string& id) {
+    return std::filesystem::path(preparationState.string() + ".part-" + id);
+  };
+  const auto publishPart = [&](const std::string& id, const ndn::Name& owner,
+      const std::string& partCatalog, const std::string& partManifest,
+      const std::function<std::optional<NativeStoredModelInput>()>& nextObject) {
+    const std::filesystem::path noExport;
+    const NativeStoredModelHandleOutput protectionOnly{noExport, output->protection};
+    return nativePublishStoredModel(keyChain, producer, repository, owner, model.modelDigest(),
+      partCatalog, partManifest, nextObject, io, partState(id), {}, false, &protectionOnly);
+  };
+  const auto partReference = [](const std::string& id, const NativeStoredModelHandle& handle) {
+    NativeStoredModelPartReference reference;
+    reference.partId = id;
+    reference.publication = handle;
+    reference.masterKey = handle.masterKey;
+    return reference;
   };
   NativeJson rows = NativeJson::array();
   std::vector<NativeStoredModelInput> metadata;
@@ -348,27 +501,49 @@ nativePublishStoredPreparedModel(ndn::KeyChain& keyChain, const ndn::Name& produ
   std::size_t nextMetadata = 0;
   const auto next = [&]() -> std::optional<NativeStoredModelInput> {
     io.requireCurrent();
-    const auto& manifest = *source->materialManifest;
-    if (nextBundle < bundles.size()) {
+    if (!multipart && nextBundle < bundles.size()) {
       const auto& bundle = bundles[nextBundle++];
-      NativeStoredModelInput input{bundle.id, {}};
-      input.plaintext.reserve(bundle.size);
-      const auto rowBegin = rows.size();
-      for (const auto index : bundle.payloads) {
-        const auto& payload = manifest.payloads[index];
-        const auto value = payload.copyBytes(io.requireCurrent);
-        require(value.size() == payload.byteSize() &&
-                nativePlanningDigest(value.data(), value.size()) == payload.digest);
-        rows.push_back(NativeJson{{"payloadId", payload.payloadId}, {"dataName", name(bundle.id)},
-          {"digest", payload.digest}, {"bytes", value.size()},
-          {"bundleBytes", bundle.size}, {"bundleOffset", input.plaintext.size()}});
-        input.plaintext.insert(input.plaintext.end(), value.begin(), value.end());
-      }
-      const auto digest = nativePlanningDigest(input.plaintext.data(), input.plaintext.size());
-      for (std::size_t i = rowBegin; i < rows.size(); ++i) rows[i]["bundleDigest"] = digest;
+      auto input = makeBundle(bundle);
+      appendRows(rows, bundle, prefix,
+                 nativePlanningDigest(input.plaintext.data(), input.plaintext.size()));
       return input;
     }
-    if (metadata.empty()) metadata = makeMetadata(std::move(rows));
+    if (metadata.empty()) {
+      for (std::size_t i = 0; i < parts.size(); ++i) {
+        const auto begin = parts[i].begin;
+        const auto end = parts[i].end;
+        const auto& owner = partPrefixes[i];
+        auto& declared = publicationManifest.parts[i];
+        auto index = begin;
+        const auto published = publishPart(declared.partId, owner, bundles[begin].id,
+          bundles[end - 1].id, [&]() -> std::optional<NativeStoredModelInput> {
+            if (index == end) return std::nullopt;
+            return makeBundle(bundles[index++]);
+          });
+        require(published.handle.rootName == declared.root && published.objectCount == end - begin);
+        const auto admitted = nativeLoadStoredModelCatalog(published.handle, io);
+        require(admitted.modelDigest() == model.modelDigest() &&
+                admitted.objects().size() == end - begin);
+        NativeJson coverage = NativeJson::array();
+        for (auto j = begin; j < end; ++j) {
+          const auto& bundle = bundles[j];
+          const auto& object = admitted.objects().at(bundle.id).object;
+          require(object.name == nativeStoredModelObjectName(owner, bundle.id) &&
+                  object.plaintextBytes == bundle.size);
+          appendRows(rows, bundle, owner, object.plaintextDigest);
+          coverage.push_back({bundle.id, bundle.size, object.plaintextDigest});
+        }
+        declared.catalogDigest = nativePlanningDigest(nativeCanonicalJson(coverage));
+        declared.rootWireDigest = published.handle.rootWireDigest;
+        partReferences.push_back(partReference(declared.partId, published.handle));
+        partTotals.sourceBytes += published.sourceBytes;
+        partTotals.wireBytes += published.wireBytes;
+        partTotals.packetGroups += published.packetGroups;
+        partTotals.objectCount += published.objectCount;
+      }
+      metadata = makeMetadata(std::move(rows));
+      if (multipart) metadata.push_back(manifestObject());
+    }
     if (nextMetadata == metadata.size()) return std::nullopt;
     return std::move(metadata[nextMetadata++]);
   };
@@ -387,9 +562,48 @@ nativePublishStoredPreparedModel(ndn::KeyChain& keyChain, const ndn::Name& produ
   catch (const std::exception&) {
     // A configuration without the declared splitter keeps the explicit `unspecified` words.
   }
-  return nativePublishStoredModel(keyChain, producer, repository, publicationPrefix,
-    model.modelDigest(), catalogId, "business-root", next, io, preparationState, bindPrefix,
-    semantic, importLegacyJournal, output);
+  if (!multipart)
+    return nativePublishStoredModel(keyChain, producer, repository, publicationPrefix,
+      model.modelDigest(), catalogId, "business-root", next, io, preparationState, bindPrefix,
+      semantic, importLegacyJournal, output);
+
+  const NativeStoredModelHandleOutput multipartOutput{output->path, output->protection,
+    [&](const NativeStoredModelHandle& handle) {
+      const auto meta = nativeLoadStoredModelCatalog(handle, io);
+      require(nativeIsStoredPreparedModelMeta(meta));
+      auto admittedHandle = handle;
+      admittedHandle.parts = std::move(partReferences);
+      const auto manifest = nativeLoadStoredModelManifest(admittedHandle, meta, io);
+      if (admittedHandle.parts.empty()) {
+        // A READY resume has no source loader. Recover the private keys from
+        // the original part journals using the admitted Repo indices.
+        for (const auto& part : manifest.parts) {
+          io.requireCurrent();
+          const NativeStoredModelReference reference{
+            producer, repository, part.root, part.rootWireDigest};
+          const auto index = nativeLoadStoredModelCatalog(reference, io);
+          require(index.modelDigest() == model.modelDigest() &&
+                  index.objects().size() == part.objectCount);
+          const auto recovered = publishPart(part.partId, part.root.getPrefix(-1),
+            index.catalogId(), index.manifestId(), []() -> std::optional<NativeStoredModelInput> {
+              throw std::runtime_error("DI_STORED_PREPARATION_PART_NOT_READY");
+            });
+          require(recovered.handle.rootName == part.root &&
+                  recovered.handle.rootWireDigest == part.rootWireDigest);
+          partTotals.objectCount += recovered.objectCount;
+          admittedHandle.parts.push_back(partReference(part.partId, recovered.handle));
+        }
+      }
+      return std::move(admittedHandle.parts);
+    }};
+  auto published = nativePublishStoredModel(keyChain, producer, repository, publicationPrefix,
+    model.modelDigest(), catalogId, STORED_MODEL_MANIFEST_OBJECT_ID, next, io, preparationState,
+    bindPrefix, semantic, false, &multipartOutput);
+  published.sourceBytes += partTotals.sourceBytes;
+  published.wireBytes += partTotals.wireBytes;
+  published.packetGroups += partTotals.packetGroups;
+  published.objectCount += partTotals.objectCount;
+  return published;
 }
 
 NativeStoredPreparedModel

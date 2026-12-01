@@ -16,6 +16,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativePhaseTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-state-role-mapping.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-step-template-json.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-manifest.hpp"
 
 #include <onnx/onnx_pb.h>
 
@@ -680,6 +681,11 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       (!(canonicalSteps || route == CatalogRoute::DEEPSEEK_V41) ||
        publication.at("material_bundle_policy") != "prepared-role-v1"))
     throw std::invalid_argument("native catalog material bundle policy is unsupported");
+  if (const auto partBytes = publication.find("stored_part_material_bytes");
+      partBytes != publication.end() &&
+      (!partBytes->is_number_unsigned() || *partBytes < 3 ||
+       partBytes->get<std::uint64_t>() > STORED_MODEL_PART_MATERIAL_LIMIT))
+    throw std::invalid_argument("native catalog stored part material budget is out of range");
   entry.publication.artifactRoot = publication.at("artifact_root").get<std::string>();
   entry.publication.packageManifestDigest = publication.value("package_manifest_digest", model.modelManifestDigest);
   if (entry.publication.packageManifestDigest != model.modelManifestDigest)

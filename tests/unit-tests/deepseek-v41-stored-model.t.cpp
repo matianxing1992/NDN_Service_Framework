@@ -35,8 +35,10 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-step-template-json.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-multi-publication.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-preparation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-repository.hpp"
+#include "tests/unit-tests/generic-dynamic-api-fixture.hpp"
 
 #include <onnx/onnx_pb.h>
 
@@ -872,6 +874,21 @@ public:
       }
       return result;
     };
+    port.requireCommitted = [this] (const ndn::Name& first, const std::string& digest,
+                                    std::uint64_t bytes) {
+      auto name = first;
+      Bytes joined;
+      while (joined.size() < bytes) {
+        const auto wire = readFile(pathFor(name));
+        if (wire.empty() || wire.size() > bytes - joined.size())
+          fail("committed group size differs");
+        joined.insert(joined.end(), wire.begin(), wire.end());
+        if (joined.size() < bytes)
+          name = ndn::Name(name.getPrefix(-1)).appendSegment(name[-1].toSegment() + 1);
+      }
+      if (digestOf(joined) != digest)
+        fail("recovered group digest differs");
+    };
     return port;
   }
 
@@ -1068,6 +1085,111 @@ checkFingerprintEqual(const CatalogFingerprint& expected, const CatalogFingerpri
 } // namespace
 
 BOOST_AUTO_TEST_SUITE(Spec272DeepSeekStoredModel)
+
+BOOST_AUTO_TEST_CASE(CanonicalMultipartPublicationResumesAndReopensWithoutSource)
+{
+  const auto& fixture = sourceFixture();
+  auto catalogInput = fixture.catalog;
+  catalogInput.json["publication"]["stored_part_material_bytes"] = 2U << 20;
+  const auto control = assemblyControl();
+  const auto configuration = nativeCanonicalJson(catalogInput.json);
+  const auto loadedCatalog = loadMergedCatalog(catalogInput, control);
+  ScratchRoot scratch;
+  const auto journal = scratch.path() / "preparation";
+  const auto handlePath = scratch.path() / "sealed-handle";
+  const auto ring = scratch.path() / "keys";
+  writeFile(ring, bytesOf("fixture-key " + std::string(64, '5') + "\n"), true);
+  ndn_service_framework::test::ScopedEnvironmentValue keyRing("NDNSF_FILE_KEYRING",
+                                                               ring.c_str());
+  const auto key = nativeFileProtectionKeyFromEnvironment();
+  BOOST_REQUIRE(key);
+  const NativeStoredModelHandleOutput output{handlePath, *key};
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  const auto publish = [&](const NativeStoredModelPacketIo& io,
+                           const std::function<NativeRequestCatalog()>& load) {
+    return nativePublishStoredPreparedModel(keys, ndn::Name(PRODUCER), ndn::Name(REPOSITORY), {},
+      load, configuration, io, journal, false, &output);
+  };
+  std::size_t sourceLoads = 0;
+  const auto source = [&] {
+    ++sourceLoads;
+    return loadedCatalog;
+  };
+
+  DiskRepository first(scratch.path() / "repo");
+  auto firstIo = first.io();
+  auto commit = firstIo.commit;
+  ndn::Name firstRoot;
+  firstIo.commit = [&](auto wires, const auto& digest) {
+    if (!firstRoot.empty())
+      throw std::runtime_error("fixture interruption after the first weight root");
+    const ndn::Data packet{ndn::Block(ndn::span<const std::uint8_t>(wires.front()))};
+    commit(std::move(wires), digest);
+    if (packet.getName()[-1] == ndn::name::Component("root"))
+      firstRoot = packet.getName();
+  };
+  BOOST_CHECK_EXCEPTION(publish(firstIo, source), std::runtime_error,
+    [](const auto& error) {
+      return std::string(error.what()) == "fixture interruption after the first weight root";
+    });
+  BOOST_REQUIRE(!firstRoot.empty());
+  BOOST_CHECK(!std::filesystem::exists(handlePath));
+
+  DiskRepository restarted(scratch.path() / "repo");
+  auto secondIo = restarted.io();
+  const auto published = publish(secondIo, source);
+  BOOST_CHECK_EQUAL(sourceLoads, 2U);
+  BOOST_REQUIRE_GE(published.handle.parts.size(), 2U);
+  BOOST_CHECK(published.handle.parts.front().publication.rootName == firstRoot);
+  BOOST_CHECK(restarted.publishedWireDigests().count(
+    firstRoot.toUri(ndn::name::UriFormat::CANONICAL)) == 0);
+  const auto sealed = nativeOpenStoredModelHandle(handlePath, nativeFileKeyResolverFromKeyRing());
+  const auto meta = nativeLoadStoredModelManifest(sealed, secondIo);
+  BOOST_REQUIRE_EQUAL(meta.parts.size(), published.handle.parts.size());
+  BOOST_CHECK_EQUAL(published.objectCount, meta.coverage.objectCount + 6U);
+  auto metaOnlyIo = secondIo;
+  const auto metaPrefix = sealed.rootName.getPrefix(-1);
+  metaOnlyIo.fetch = [&](const auto& names) {
+    for (const auto& name : names)
+      BOOST_REQUIRE(metaPrefix.isPrefixOf(name));
+    return secondIo.fetch(names);
+  };
+  const auto reopened = nativeOpenStoredPreparedModel(sealed, metaOnlyIo, control);
+  const auto storedConfiguration = nativeStoredModelConfigurationIdentity(configuration);
+  checkFingerprintEqual(fingerprint(loadedCatalog, storedConfiguration),
+                        fingerprint(reopened.catalog, storedConfiguration), "multipart disk reopen");
+  BOOST_TEST_MESSAGE("canonical weight parts=" << meta.parts.size()
+                     << " bundles=" << meta.coverage.objectCount
+                     << " material bytes=" << meta.coverage.materialBytes);
+  for (const auto& part : meta.parts) {
+    const auto selected = nativeExpandSelectedModelParts(sealed, secondIo, {part.partId});
+    BOOST_REQUIRE_EQUAL(selected.size(), 1U);
+    const auto& objects = selected.front().catalog.objects();
+    BOOST_REQUIRE_EQUAL(objects.size(), part.objectCount);
+    const auto& name = objects.at(selected.front().catalog.catalogId()).object.name;
+    const auto material = nativeReadSelectedModelObject(selected, name, secondIo);
+    const auto& receipt = reopened.bundleReceipts.at(name.toUri(ndn::name::UriFormat::CANONICAL));
+    BOOST_CHECK_EQUAL(receipt.partId, part.partId);
+    BOOST_CHECK_EQUAL(material.size(), receipt.plaintextBytes);
+    BOOST_CHECK_EQUAL(digestOf(material), receipt.plaintextDigest);
+  }
+
+  DiskRepository readyRepo(scratch.path() / "repo");
+  auto readyIo = readyRepo.io();
+  std::filesystem::remove(handlePath);
+  const auto ready = publish(readyIo, []() -> NativeRequestCatalog {
+    throw std::runtime_error("READY resume loaded the model source");
+  });
+  BOOST_CHECK_EQUAL(ready.objectCount, published.objectCount);
+  BOOST_CHECK_EQUAL(readyRepo.committedPackets(), 0U);
+  BOOST_CHECK(ready.handle.rootName == sealed.rootName);
+  BOOST_REQUIRE_EQUAL(ready.handle.parts.size(), sealed.parts.size());
+  for (std::size_t i = 0; i < sealed.parts.size(); ++i) {
+    BOOST_CHECK(ready.handle.parts[i].masterKey == sealed.parts[i].masterKey);
+    BOOST_CHECK(ready.handle.parts[i].publication.rootName == sealed.parts[i].publication.rootName);
+  }
+  BOOST_CHECK(std::filesystem::is_regular_file(handlePath));
+}
 
 /** C6/P1-1: a source-backed DeepSeek catalog publishes one stored model, then a
  * fresh disk-backed Repo instance reopens it by name and reproduces the exact

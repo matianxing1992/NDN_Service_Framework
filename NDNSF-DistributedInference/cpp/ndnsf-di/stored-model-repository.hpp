@@ -25,11 +25,14 @@ class RepoCommitPipeline;
 
 namespace ndnsf::di {
 
-/** Private handle export owned by the same locked operation as its journal. */
+/** Private handle export owned by its locked journal. An empty path binds only the key. */
 struct NativeStoredModelHandleOutput
 {
   const std::filesystem::path& path;
   const NativeFileProtectionKey& protection;
+  // Bind dependent publications before the locked final export.
+  std::function<std::vector<NativeStoredModelPartReference>(const NativeStoredModelHandle&)>
+    loadParts = {};
 };
 
 inline constexpr std::uint64_t NATIVE_STORED_MODEL_MAX_PUBLICATION_BYTES = 100000000000ULL;

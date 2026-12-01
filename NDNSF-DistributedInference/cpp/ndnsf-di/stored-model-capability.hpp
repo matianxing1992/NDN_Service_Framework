@@ -81,6 +81,11 @@ struct NativeFileProtectionKey
   std::vector<std::uint8_t> key;
 };
 
+/** Check that a planned handle fits the private file format before committing any Data. */
+void
+nativePreflightSealedStoredModelHandle(const NativeStoredModelHandle& handle,
+                                     const NativeFileProtectionKey& protection);
+
 /** Resolve a recorded key ID to its key. An empty result means "unknown" and must be
  * rejected rather than falling back to a plaintext read. */
 using NativeFileKeyResolver =

@@ -1495,6 +1495,8 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
             catalog["recipe"]["max_assembled_bytes"] + profile["budgets"]["publicationMarginBytes"]}
     if "material_bundle_policy" in catalog["publication"]:
         publication["material_bundle_policy"] = catalog["publication"]["material_bundle_policy"]
+    if "stored_part_material_bytes" in catalog["publication"]:
+        publication["stored_part_material_bytes"] = catalog["publication"]["stored_part_material_bytes"]
     catalog["publication"] = publication
     # Slurm stores the frozen deployment under evidence; that tree must stay read-only.
     output_root = root / ("outputs" if placement is not None else "evidence")

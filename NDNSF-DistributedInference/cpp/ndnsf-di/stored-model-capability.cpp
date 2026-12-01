@@ -450,26 +450,31 @@ decodeHandleBody(const std::vector<std::uint8_t>& body)
   return handle;
 }
 
+std::string
+sealedHandleHeader(const NativeFileProtectionKey& protection, const Bytes& nonce)
+{
+  require(!protection.keyId.empty() && protection.keyId.size() <= 64 &&
+          protection.keyId.find_first_of("\r\n\t ") == std::string::npos);
+  require(protection.key.size() == 32);
+  return std::string(SEALED_HANDLE_MAGIC) + nativeCanonicalJson(NativeJson{
+    {"algorithm", "AES-256-GCM"},
+    {"keyId", protection.keyId},
+    {"nonce", encodeBytes(nonce)},
+    {"version", 1}});
+}
+
 void
 writeSealedStoredModelHandle(const NativeStoredModelHandle& handle,
                              const std::filesystem::path& destination,
                              const NativeFileProtectionKey& protection)
 {
   handle.validate();
-  require(!protection.keyId.empty() && protection.keyId.size() <= 64 &&
-          protection.keyId.find_first_of("\r\n\t ") == std::string::npos);
-  require(protection.key.size() == 32);
-  std::vector<std::uint8_t> nonce(12);
+  Bytes nonce(12);
   const auto first = ndn::random::generateSecureWord64();
   const auto second = ndn::random::generateSecureWord64();
   std::memcpy(nonce.data(), &first, 8);
   std::memcpy(nonce.data() + 8, &second, 4);
-  const auto header = nativeCanonicalJson(NativeJson{
-    {"algorithm", "AES-256-GCM"},
-    {"keyId", protection.keyId},
-    {"nonce", encodeBytes(nonce)},
-    {"version", 1}});
-  const auto aad = std::string(SEALED_HANDLE_MAGIC) + header;
+  const auto aad = sealedHandleHeader(protection, nonce);
   auto body = sealableHandleBody(handle);
   Cleanse guard{body};
   const auto sealed = detail::cryptSymmetric(true, protection.key, nonce, body, aad);
@@ -482,6 +487,18 @@ writeSealedStoredModelHandle(const NativeStoredModelHandle& handle,
 }
 
 } // namespace
+
+void
+nativePreflightSealedStoredModelHandle(const NativeStoredModelHandle& handle,
+                                     const NativeFileProtectionKey& protection)
+{
+  handle.validate();
+  const auto header = sealedHandleHeader(protection, Bytes(12));
+  auto body = sealableHandleBody(handle);
+  Cleanse guard{body};
+  constexpr std::size_t gcmTagBytes = 16;
+  require(header.size() + 1 + body.size() + gcmTagBytes <= 65536);
+}
 
 void
 nativeExportSealedStoredModelHandle(const NativeStoredModelHandle& handle,
@@ -897,9 +914,9 @@ public:
       S_ISREG(status.st_mode) && status.st_uid == ::geteuid() && status.st_nlink == 1 &&
       (status.st_mode & 07777) == 0600 && ::flock(m_lock.value, LOCK_EX | LOCK_NB) == 0);
     std::optional<NativeStoredModelHandle> existingHandle;
-    if (m_output != nullptr) {
+    if (m_output != nullptr && !m_output->path.empty()) {
       const auto& destination = m_output->path;
-      require(!destination.empty() && !destination.filename().empty() &&
+      require(!destination.filename().empty() &&
               destination.filename() != "." && destination.filename() != "..");
       const auto slot = canonicalSlot(destination);
       const auto lockPath = std::filesystem::path(slot.string() + ".lock");
@@ -1061,12 +1078,14 @@ public:
   bool ready() const { return m_metadata.at("ready").get<bool>(); }
   bool hasCurrent() const { return !m_metadata.at("current").is_null(); }
   void
-  exportHandle() const
+  exportHandle(NativeStoredModelHandle& handle) const
   {
-    if (m_output != nullptr) {
+    if (m_output != nullptr && !m_output->path.empty()) {
       m_io.requireCurrent();
       require(ready());
-      writeSealedStoredModelHandle(m_handle, m_output->path, m_output->protection);
+      if (m_output->loadParts) handle.parts = m_output->loadParts(handle);
+      m_io.requireCurrent();
+      writeSealedStoredModelHandle(handle, m_output->path, m_output->protection);
     }
   }
   std::size_t objectCount() const { return m_metadata.at("objects").size(); }
@@ -1740,6 +1759,7 @@ nativeStoredModelObjectName(const ndn::Name& publicationPrefix, const std::strin
     if (id == "material-receipt") return "object/receipt/assembly";
     if (id == "prepared-metadata") return "object/metadata";
     if (id == "business-root") return "object/business-manifest";
+    if (id == "publication-manifest") return "object/publication-manifest";
     if (id.rfind("material-bundle-", 0) == 0) return "object/material/bundle/" +
       id.substr(std::string("material-bundle-").size());
     if (id.rfind("catalog-", 0) == 0) return "object/catalog/source-free";
@@ -1921,7 +1941,7 @@ nativePublishStoredModel(ndn::KeyChain& keyChain, const ndn::Name& producer,
         commitProducerProof(handle, io, publication, journal.get());
       }
       requireProducerProof(handle, io);
-      journal->exportHandle();
+      journal->exportHandle(handle);
       publication.objectCount = journal->objectCount();
       io.requireCurrent();
       return publication;
@@ -2026,7 +2046,7 @@ nativePublishStoredModel(ndn::KeyChain& keyChain, const ndn::Name& producer,
   io.requireCurrent();
   if (journal) {
     journal->finish(handle.rootWireDigest, tailGroups);
-    journal->exportHandle();
+    journal->exportHandle(handle);
   }
   return publication;
 }

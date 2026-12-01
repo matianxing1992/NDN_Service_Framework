@@ -16,7 +16,6 @@
 namespace ndnsf::di {
 namespace {
 
-constexpr std::size_t MAX_MANIFEST_OBJECT_BYTES = 4 * 1024 * 1024;
 
 void
 fail(const std::string& code, const std::string& detail)
@@ -730,7 +729,7 @@ nativePublishStoredModelManifest(ndn::KeyChain& keyChain, const ndn::Name& produ
                                  const std::filesystem::path* preparationState)
 {
   const auto wire = nativeEncodeStoredModelManifest(manifest);
-  if (wire.size() > MAX_MANIFEST_OBJECT_BYTES)
+  if (wire.size() > STORED_MODEL_MANIFEST_OBJECT_MAX_BYTES)
     fail("DI_STORED_MANIFEST_OVERSIZED", "manifest object exceeds the byte limit");
 
   const std::string catalogPayload =
@@ -807,12 +806,12 @@ decodeStoredModelManifest(const NativeStoredModelHandle& handle,
   if (!manifestOnly && !nativeIsStoredPreparedModelMeta(catalog))
     fail("DI_STORED_MANIFEST_PART_SHAPE",
          "meta part has an invalid metadata object inventory");
-  if (found->second.object.plaintextBytes > MAX_MANIFEST_OBJECT_BYTES)
+  if (found->second.object.plaintextBytes > STORED_MODEL_MANIFEST_OBJECT_MAX_BYTES)
     fail("DI_STORED_MANIFEST_OVERSIZED", "manifest object exceeds the byte limit");
   const auto plaintext =
     nativeReadStoredModelObject(handle, catalog, STORED_MODEL_MANIFEST_OBJECT_ID, io);
   const std::string wire(plaintext.begin(), plaintext.end());
-  return nativeDecodeStoredModelManifest(wire, MAX_MANIFEST_OBJECT_BYTES);
+  return nativeDecodeStoredModelManifest(wire, STORED_MODEL_MANIFEST_OBJECT_MAX_BYTES);
 }
 
 /** Check a private v2 handle's parts against the authenticated meta manifest.
