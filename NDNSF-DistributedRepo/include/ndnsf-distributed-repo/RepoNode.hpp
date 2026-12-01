@@ -305,6 +305,10 @@ private:
   void enqueuePublishOperation(const std::string& operationId);
   void runPublishOperationWorker();
   bool runPublishOperationPass(const std::string& operationId);
+  /** The request loop polls this while it waits. It must throw on shutdown: the
+   *  client treats a thrown exception as the interruption and abandons the request,
+   *  so returning a flag here would never break the wait. */
+  void requirePublishWorkerRunning() const;
 
   static ndn_service_framework::ResponseMessage makeResponse(const std::vector<uint8_t>& payload);
 
@@ -393,7 +397,7 @@ private:
   std::condition_variable m_publishWorkerWake;
   std::deque<std::string> m_publishQueue;
   std::set<std::string> m_publishQueued;
-  bool m_stopPublishWorker = false;
+  std::atomic<bool> m_stopPublishWorker{false};
   int m_publishAckCollectionTimeMs = 250;
   int m_publishRequestTimeoutMs = 5000;
   std::thread m_publishWorkerThread;
