@@ -300,8 +300,10 @@ def _bind_requester_edge(config, node, run, guard):
 
     requester = next(actor['identity'] for actor in config['actors']
                      if actor['kind'] == 'requester')
+    providers = [actor['identity'] for actor in config['actors']
+                 if actor['kind'] == 'provider' and actor.get('external')]
     prefixes = {_name(prefix, 'requester_edge.prefix'): prefix
-                for prefix in (requester, config['network']['group'])}
+                for prefix in (requester, config['network']['group'], *providers)}
     for expected, prefix in prefixes.items():
         run(['route', 'add', 'prefix', prefix, 'nexthop', face['faceid']])
         for attempt in range(_ROUTE_READBACK_ATTEMPTS):

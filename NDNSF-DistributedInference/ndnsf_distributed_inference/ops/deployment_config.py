@@ -586,8 +586,15 @@ def load_deployment(path, *, prepare_only=False):
             _fail("actors", "requires exactly one " + kind)
     if 'service_window_seconds' in config and (
             not by_kind['requester'][0]['external'] or
-            any(actor['external'] and actor['kind'] != 'requester' for actor in actors.values())):
+            any(actor['external'] and actor['kind'] not in ('requester', 'provider')
+                for actor in actors.values())):
         _fail('service_window_seconds', 'requires an external Requester and owned services')
+    external_providers = [actor for actor in by_kind['provider'] if actor['external']]
+    if 'service_window_seconds' in config and external_providers:
+        if (len(external_providers) != 1 or 'requester_edge' not in config or
+                not any(not actor['external'] for actor in by_kind['provider'])):
+            _fail('service_window_seconds',
+                  'external Provider requires one workstation Provider, an edge and owned Providers')
     secret_owners = [by_kind[kind][0] for kind in ("controller", "requester")]
     if any("file_keyring" in actor for actor in secret_owners):
         controller_ring, requester_ring = (actor_file_keyring(config, actor)
@@ -687,20 +694,20 @@ def load_deployment(path, *, prepare_only=False):
                 _fail(field + '.' + key, 'expected IPv4 address')
             if address.is_unspecified or address.is_multicast:
                 _fail(field + '.' + key, 'requires a unicast address')
-        requester_name = by_kind['requester'][0]['identity']
-        requester_wire = _name(requester_name, field)
-        request_routes = [row for row in network['routes']
-                          if _name(row['prefix'], 'route.prefix') == requester_wire]
-        if any(row['to'] != node_id for row in request_routes):
-            _fail(field, 'Requester routes must lead to the edge node')
-        for sender in nodes.values():
-            if sender['id'] == node_id:
-                continue
-            if sender['nfd']['mode'] != 'managed':
-                _fail(field, 'Requester routes require managed forwarders')
-            if not any(row['from'] == sender['id'] for row in request_routes):
-                network['routes'].append({'from': sender['id'], 'to': node_id,
-                                          'prefix': requester_name})
+        for actor in [by_kind['requester'][0], *external_providers]:
+            prefix = actor['identity']
+            wire = _name(prefix, field)
+            routes = [row for row in network['routes'] if _name(row['prefix'], 'route.prefix') == wire]
+            if any(row['to'] != node_id for row in routes):
+                _fail(field, 'workstation identity routes must lead to the edge node')
+            for sender in nodes.values():
+                if sender['id'] == node_id:
+                    continue
+                if sender['nfd']['mode'] != 'managed':
+                    _fail(field, 'workstation identity routes require managed forwarders')
+                if not any(row['from'] == sender['id'] for row in routes):
+                    network['routes'].append({'from': sender['id'], 'to': node_id,
+                                              'prefix': prefix})
 
     if not local:
         if benchmark and any(node['nfd']['mode'] != 'managed' for node in nodes.values()):
@@ -783,12 +790,18 @@ def _translate_native(config, by_kind, resolve):
         _fail("requester", "external Requester cannot own native process inputs")
     if authority_external and config["artifact_authority"]:
         _fail("artifact_authority", "external Authority cannot own native process inputs")
+    split_wan_host = (config['platform']['kind'] == 'host' and
+                      by_kind['controller'][0]['external'] and authority_external and
+                      any(provider['external'] for provider in by_kind['provider']) and
+                      any(not provider['external'] and
+                          provider['parameters'].get('offer-backend') == 'onnxruntime-cpu' and
+                          not provider['resources']['gpu_devices'] for provider in by_kind['provider']))
     if not requester_external and not benchmark:
         _translate_requester(requester, network, security, controller, requester_identity,
                              authority_identity, paths, bind,
                              operation=config.get('operation', 'run'),
                              allow_test_barriers=config['platform']['kind'] == 'minindn',
-                             allow_wan_trace=config['platform']['kind'] in
+                             allow_wan_trace=split_wan_host or config['platform']['kind'] in
                              ('minindn', 'slurm-apptainer'))
         if 'wan_generation' in requester:
             if not local and requester['model_input']['mode'] != 'source-cache':
@@ -797,6 +810,8 @@ def _translate_native(config, by_kind, resolve):
         if requester.get('model_input', {}).get('mode') == 'source-cache':
             for provider in by_kind['provider']:
                 if provider['external']:
+                    if split_wan_host and 'wan_generation' in requester:
+                        continue
                     _fail('requester.model_input', 'source-cache requires managed Providers')
                 _bind(provider['parameters'], 'cache-compatibility-source-dir',
                       requester['model_input']['source_directory'],
@@ -1120,7 +1135,8 @@ def _translate_requester(requester, network, security, controller, requester_ide
         enabled = _boolean(requester['test_wan_fixture_trace'], 'requester.test_wan_fixture_trace')
         if enabled and (not allow_wan_trace or requester.get('test_only') is not True or not wan):
             _fail('requester.test_wan_fixture_trace',
-                  'requires Wan generation on MiniNDN or Slurm and test_only=true')
+                  'requires Wan generation on MiniNDN or Slurm and test_only=true, '
+                  'or a split Wan workstation with test_only=true')
     if 'test_wan_fixture_trace_max_bytes' in requester:
         field = 'requester.test_wan_fixture_trace_max_bytes'
         if requester.get('test_wan_fixture_trace') is not True:

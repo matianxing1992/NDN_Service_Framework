@@ -136,6 +136,8 @@ def main():
     parser.add_argument('--native-clip', type=Path,
                         help='condition each official stage on the actual captured inputs')
     parser.add_argument('--device', choices=('cpu', 'cuda'), default='cpu')
+    parser.add_argument('--cpu-umt5', action='store_true',
+                        help='run independent FP32 UMT5 on CPU with DiT and VAE on CUDA')
     diagnostics = parser.add_mutually_exclusive_group()
     diagnostics.add_argument('--dit-fp64-diagnostic', action='store_true',
                              help='replay CUDA DiT linear and SDPA in FP64 with FP32 outputs')
@@ -143,6 +145,8 @@ def main():
                              help='replay CUDA DiT linear as separate FP32 matmul and bias add')
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
+    if args.cpu_umt5 and args.device != 'cuda':
+        parser.error('--cpu-umt5 requires --device cuda')
     if ((args.dit_fp64_diagnostic or args.dit_unfused_linear_diagnostic) and
             (args.device != 'cuda' or args.native_clip is None)):
         parser.error('DiT arithmetic diagnostics require --device cuda and --native-clip')
@@ -256,9 +260,10 @@ def main():
     remaining = 2 << 30
     started, cpu_started = time.monotonic(), time.process_time()
 
-    def record(phase, name, tensor, expected, **binding):
+    def record(phase, name, tensor, expected, tensor_device=None, **binding):
         nonlocal remaining
-        if (tensor.device != device or tensor.dtype != torch.float32 or list(tensor.shape) != expected or
+        target = device if tensor_device is None else tensor_device
+        if (tensor.device != target or tensor.dtype != torch.float32 or list(tensor.shape) != expected or
                 not torch.isfinite(tensor).all()):
             raise ValueError('source returned incomplete or nonfinite tensor: ' + phase)
         size = tensor.numel() * tensor.element_size()
@@ -273,18 +278,19 @@ def main():
                          file=filename, digest=sha256(wire), **binding))
         print(phase, 'bytes=' + str(size), 'wall_s=' + str(time.monotonic() - started), flush=True)
         return (tensor if capture is None else
-                capture.tensor(len(rows) - 1, phase, name, expected, binding).to(device))
+                capture.tensor(len(rows) - 1, phase, name, expected, binding).to(target))
 
     branches = ('positive', 'negative')
     contexts = []
-    model = network.load_umt5_model(root, recipe, device)
+    text_device = torch.device('cpu') if args.cpu_umt5 else device
+    model = network.load_umt5_model(root, recipe, text_device)
     with torch.inference_mode():
         for branch, entry in zip(branches, inputs):
-            ids = torch.tensor([entry['ids']], dtype=torch.int64, device=device)
-            mask = torch.arange(512, device=device)[None, :] < entry['valid_tokens']
+            ids = torch.tensor([entry['ids']], dtype=torch.int64, device=text_device)
+            mask = torch.arange(512, device=text_device)[None, :] < entry['valid_tokens']
             context = model(ids, mask)[:, :entry['valid_tokens']].contiguous()
             contexts.append(record('text/' + branch, 'text-context', context,
-                                   [1, entry['valid_tokens'], 4096]))
+                                   [1, entry['valid_tokens'], 4096], tensor_device=text_device).to(device))
     del model
     gc.collect()
     model = network.load_dit_model(root, recipe, device)
@@ -332,6 +338,8 @@ def main():
                       cpu_seconds=time.process_time() - cpu_started))
     if cuda_provenance:
         result['provenance']['cuda_adaptation'] = cuda_provenance
+        if args.cpu_umt5:
+            result['provenance']['umt5_device'] = str(text_device)
         if args.dit_fp64_diagnostic:
             result['provenance']['dit_precision_diagnostic'] = DIT_FP64_DIAGNOSTIC
         elif args.dit_unfused_linear_diagnostic:

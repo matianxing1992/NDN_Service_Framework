@@ -217,10 +217,11 @@ def policy_text(identities, network, provider_roles, tp_base_role):
     def role_permission(role):
         if role.startswith('/') and re.fullmatch(r'/[A-Za-z0-9/_.-]+', role):
             return network["service"] + "/ROLE" + role
-        if re.fullmatch(r'[A-Za-z0-9_.-]+', role):
-            suffix = role if role.strip('.') else '...' + role
+        if re.fullmatch(r'[A-Za-z0-9/_.-]+', role):
+            # Relative catalog role IDs are one component, including any slashes.
+            suffix = role.replace('/', '%2F') if role.strip('.') else '...' + role
             return network["service"] + "/ROLE/" + suffix
-        raise ValueError('Controller role requires an absolute Name or a safe single label')
+        raise ValueError('Controller role requires an absolute Name or a safe relative role ID')
     providers = [rule("provider", identities["repo"], repo_services)] if repo_services else []
     providers.append(rule("provider", identities["authority"], [network["artifact_service"]]))
     for actor, roles in provider_roles.items():
@@ -890,28 +891,41 @@ def apply_slurm_placement(config, placement):
     """Place the prepared Providers on the allocation nodes.
 
     Without provider_slots each Provider gets its own node (one GPU each).
-    provider_slots maps every Provider, in order, to (node index, GPU index),
+    provider_slots maps every allocation-owned Provider, in order, to (node index, GPU index),
     which lets one node host the two ranks of a tensor-parallel segment on two
     different GPUs while the pipeline handoff still crosses physical nodes.
     """
     config.update(platform=placement["platform"], release=placement["release"], nodes=placement["nodes"])
     nodes = config["nodes"]
     providers = [actor for actor in config["actors"] if actor["kind"] == "provider"]
+    external_ids = placement.get("external_providers", [])
+    if (not isinstance(external_ids, list) or len(external_ids) > 1 or
+            any(not isinstance(actor, str) for actor in external_ids)):
+        raise ValueError("DEPLOYMENT_SLURM_EXTERNAL_PROVIDERS_INVALID")
+    external = set(external_ids)
+    if not external <= {actor["id"] for actor in providers}:
+        raise ValueError("DEPLOYMENT_SLURM_EXTERNAL_PROVIDER_UNKNOWN")
+    managed = [actor for actor in providers if actor["id"] not in external]
     slots = placement.get("provider_slots")
     if slots is not None:
-        if not providers or len(providers) != len(slots):
+        if not managed or len(managed) != len(slots):
             raise ValueError("DEPLOYMENT_SLURM_PROVIDER_SLOT_COUNT_MISMATCH")
         provider_devices = {
             actor["id"]: (nodes[slot[0]],
                           [] if slot[1] < 0 else [nodes[slot[0]]["gpu_devices"][slot[1]]])
-            for actor, slot in zip(providers, slots)}
+            for actor, slot in zip(managed, slots)}
     else:
-        if not providers or len(providers) != len(nodes):
+        if not managed or len(managed) != len(nodes):
             raise ValueError("DEPLOYMENT_SLURM_PROVIDER_NODE_COUNT_MISMATCH")
         provider_devices = {
             actor["id"]: (node, node.get("gpu_devices", []))
-            for actor, node in zip(providers, nodes)}
+            for actor, node in zip(managed, nodes)}
     for actor in config["actors"]:
+        if actor["id"] in external or actor.get("external"):
+            for field in ("node", "credential_home", "resources", "parameters", "file_keyring"):
+                actor.pop(field, None)
+            actor["external"] = True
+            continue
         if actor["kind"] == "provider":
             node, devices = provider_devices[actor["id"]]
         else:
@@ -924,7 +938,8 @@ def apply_slurm_placement(config, placement):
     config["network"]["routes"] = [
         {"from": local["id"], "to": remote["id"], "prefix": prefix}
         for local in nodes for remote in nodes if local["id"] != remote["id"]
-        for prefix in (group, *(actor["identity"] for actor in config["actors"] if actor["node"] == remote["id"]))]
+        for prefix in (group, *(actor["identity"] for actor in config["actors"]
+                                if actor.get("node") == remote["id"]))]
 
 
 def apply_slurm_single_node_projection(local_projection, placement):

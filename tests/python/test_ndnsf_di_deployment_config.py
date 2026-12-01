@@ -4403,6 +4403,38 @@ def _slurm_wan_requester(root, config):
     return requester
 
 
+def test_workstation_wan_trace_binds_only_local_cpu_provider_cache(ops, deployment):
+    parser, _ = ops
+    root, config = deployment
+    requester = _slurm_wan_requester(root, config)
+    config['nodes'][0]['nfd']['mode'] = 'external'
+    local_provider = next(actor for actor in config['actors'] if actor['kind'] == 'provider')
+    local_provider.setdefault('parameters', {})['offer-backend'] = 'onnxruntime-cpu'
+    config['actors'].append(dict(id='tiger-provider', kind='provider', identity='/test/cuda',
+                                 external=True))
+    config['security'].pop('controller_policy')
+    config['artifact_authority'] = {}
+    for key in ('denoiser_config_file', 'decoder_config_file'):
+        path = Path(requester['wan_generation'][key])
+        component = json.loads(path.read_bytes())
+        for field in ('requester_private_key_file', 'authority_public_key_file'):
+            component['grant'][field] = str(root / component['grant'][field])
+        path.write_text(json.dumps(component))
+    for actor in config['actors']:
+        if actor['kind'] in ('controller', 'artifact-authority'):
+            for field in ('node', 'credential_home', 'resources', 'parameters', 'file_keyring'):
+                actor.pop(field, None)
+            actor['external'] = True
+    frozen = parser.load_deployment(write_config(root, config))
+    provider = next(actor for actor in frozen['actors'] if actor['id'] == local_provider['id'])
+    remote = next(actor for actor in frozen['actors'] if actor['id'] == 'tiger-provider')
+    assert provider['parameters']['cache-compatibility-source-dir'] == (
+        requester['model_input']['source_directory'])
+    assert provider['resources']['gpu_devices'] == []
+    assert set(remote) == {'id', 'kind', 'identity', 'external'}
+    assert frozen['requester']['test_wan_fixture_trace'] is True
+
+
 @pytest.mark.parametrize('mutation, message', [
     (None, ''),
     ('other-key', 'must use the managed Requester private key'),
@@ -5989,7 +6021,8 @@ def test_external_requester_window_owns_services_and_closes_without_requester(al
     assert all(child.poll() is not None for child in children)
 
 
-@pytest.mark.parametrize('case', ['valid', 'owned-requester', 'missing-provider-root'])
+@pytest.mark.parametrize('case', ['valid', 'owned-requester', 'missing-provider-root',
+                                  'workstation-provider', 'provider-without-edge'])
 def test_slurm_external_window_binds_provider_source_cache(ops, deployment, case):
     parser, _ = ops
     root, config = deployment
@@ -6007,10 +6040,24 @@ def test_slurm_external_window_binds_provider_source_cache(ops, deployment, case
     if case != 'missing-provider-root':
         for actor in providers:
             actor.setdefault('parameters', {})['cache-compatibility-source-dir'] = '/remote/source-cache'
+    if case in ('workstation-provider', 'provider-without-edge'):
+        config['actors'].append(dict(id='text-provider', kind='provider', identity='/test/text',
+                                     external=True))
+    if case == 'workstation-provider':
+        peer = copy.deepcopy(config['nodes'][0])
+        peer.update(id='peer', host='allocation-node-1')
+        peer['nfd'].update(socket='/remote/peer-nfd.sock', address='192.0.2.3')
+        config['nodes'].append(peer)
+    if case == 'provider-without-edge':
+        del config['requester_edge']
     path = write_config(root, config)
-    if case != 'valid':
-        message = 'requires an external Requester' if case == 'owned-requester' else 'explicit Provider cache root'
-        with pytest.raises(parser.DeploymentConfigError, match=message):
+    invalid = {
+        'owned-requester': 'requires an external Requester',
+        'missing-provider-root': 'explicit Provider cache root',
+        'provider-without-edge': 'external Provider requires one workstation Provider',
+    }
+    if case in invalid:
+        with pytest.raises(parser.DeploymentConfigError, match=invalid[case]):
             parser.load_deployment(path)
     else:
         frozen = parser.load_deployment(path)
@@ -6019,6 +6066,13 @@ def test_slurm_external_window_binds_provider_source_cache(ops, deployment, case
         container = importlib.import_module('_spec217_ops.container')
         overlays = container._source_cache_overlays(frozen, actor['kind'], actor)
         assert overlays == {Path('/remote/source-cache/objects'): Path('/var/tmp/edge-local-objects')}
+        if case == 'workstation-provider':
+            external = next(actor for actor in frozen['actors'] if actor['id'] == 'text-provider')
+            assert set(external) == {'id', 'kind', 'identity', 'external'}
+            routes = frozen['network']['routes']
+            for identity in (requester['identity'], external['identity']):
+                assert {'from': 'peer', 'to': config['requester_edge']['node'],
+                        'prefix': identity} in routes
 
 
 def _gpu_event(config, args, role_id, visible=None, visibility='0,1'):
@@ -6629,13 +6683,17 @@ def test_inner_management_checks_native_route_readback(node_container, monkeypat
     assert result['status'] == 'STOPPED' and result['host_audit'] == 'UNKNOWN'
 
 
-@pytest.mark.parametrize('case', ['verified', 'ambiguous', 'wrong-local', 'wrong-nexthop'])
+@pytest.mark.parametrize('case', ['verified', 'workstation-provider', 'ambiguous', 'wrong-local',
+                                  'wrong-nexthop'])
 def test_requester_edge_binds_only_unique_inbound_face(ops, monkeypatch, case):
     node_module = importlib.import_module('_spec217_ops.node')
     monkeypatch.setattr(node_module.time, 'sleep', lambda seconds: None)
     config = dict(requester_edge=dict(node='edge', peer_ipv4='192.0.2.9'),
                   network=dict(group='/test/group'),
                   actors=[dict(kind='requester', identity='/test/user')])
+    if case == 'workstation-provider':
+        config['actors'].extend([dict(kind='provider', identity='/test/text', external=True),
+                                 dict(kind='provider', identity='/test/denoiser', external=False)])
     node = dict(id='edge', nfd=dict(address='192.0.2.5', port=6363))
     calls = []
 
@@ -6652,11 +6710,15 @@ def test_requester_edge_binds_only_unique_inbound_face(ops, monkeypatch, case):
         assert argv[:3] == ['route', 'show', 'prefix'] and options['allow_route_not_found']
         return 'prefix=' + argv[-1] + ' nexthop=' + ('259' if case == 'wrong-nexthop' else '258')
 
-    if case == 'verified':
+    if case in ('verified', 'workstation-provider'):
+        prefixes = ['/test/user', '/test/group']
+        if case == 'workstation-provider':
+            prefixes.append('/test/text')
         observed = node_module._bind_requester_edge(config, node, run, lambda: None)
         assert observed == dict(node='edge', face_id=258, remote='tcp4://192.0.2.9:33223',
-                                local='tcp4://192.0.2.5:6363', prefixes=['/test/user', '/test/group'])
-        assert calls.count(['route', 'show', 'prefix', '/test/user']) == 1
+                                local='tcp4://192.0.2.5:6363', prefixes=prefixes)
+        for prefix in prefixes:
+            assert calls.count(['route', 'show', 'prefix', prefix]) == 1
         assert calls.count(['route', 'show', 'prefix', '/test/group']) == 1
     else:
         expected = {'ambiguous': 'FACE_AMBIGUOUS', 'wrong-local': 'FACE_NOT_FOUND',
@@ -7617,6 +7679,17 @@ def test_apply_slurm_placement_supports_multi_gpu_provider_placement(monkeypatch
     assert ('gpu1', 'gpu0', '/spec271/p0') in route_pairs
     assert ('gpu1', 'gpu0', '/spec271/p1') in route_pairs
 
+    split = copy.deepcopy(base_config)
+    split['actors'][1]['external'] = True
+    module.apply_slurm_placement(split, dict(placement, external_providers=['provider-0'],
+                                            provider_slots=[[0, 0], [1, 0]]))
+    by_id = {actor['id']: actor for actor in split['actors']}
+    assert tuple(by_id['provider-0']) == ('id', 'kind', 'identity', 'external')
+    assert by_id['provider-0']['external'] and by_id['requester']['external']
+    assert by_id['provider-1']['node'] == 'gpu0' and by_id['provider-2']['node'] == 'gpu1'
+    assert {row['prefix'] for row in split['network']['routes']}.isdisjoint(
+        {'/spec271/p0', '/spec271/req'})
+
     # Reusing one device for two Providers must be rejected by the loader.
     dup_placement = copy.deepcopy(placement)
     dup_placement['provider_slots'] = [[0, 0], [0, 0], [1, 0]]
@@ -7632,3 +7705,15 @@ def test_apply_slurm_placement_supports_multi_gpu_provider_placement(monkeypatch
     bad_path.write_text(json.dumps(bad_node))
     with pytest.raises(ValueError, match='PROVIDER_SLOTS_INVALID'):
         module.load_slurm_placement(bad_path)
+
+
+def test_native_policy_keeps_relative_catalog_role_as_one_name_component(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / 'Experiments'))
+    helper = runpy.run_path(str(ROOT / 'Experiments/prepare-native-deployment.py'))
+    identities = dict(controller='/test/ctrl', authority='/test/grant', requester='/test/user',
+                      p0='/test/provider')
+    network = dict(service='/test/service', artifact_service='/test/artifact')
+    policy = helper['policy_text'](identities, network, {'p0': ['umt5/single', '/dit/rank-0']}, None)
+    assert '/test/service/ROLE/umt5%2Fsingle' in policy
+    assert '/test/service/ROLE/dit/rank-0' in policy
+    assert '/test/service/ROLE/umt5/single' not in policy

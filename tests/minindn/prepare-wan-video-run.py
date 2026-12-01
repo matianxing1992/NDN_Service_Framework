@@ -67,7 +67,8 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
     credentials = runpy.run_path(str(CHECKOUT / 'tests/fixtures/spec242/prepare-deployment.py'))
     digest, write_json = deployment['digest'], deployment['write_json']
     image_command = None
-    if slurm_placement is not None:
+    workstation = (slurm_placement or {}).get('workstation')
+    if slurm_placement is not None and workstation is None:
         deployment['check_slurm_image_inputs'](slurm_placement, CHECKOUT / 'Experiments', os.environ)
         prefix = Path(slurm_placement['release']['prefix'])
 
@@ -138,7 +139,7 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
         raise ValueError('Wan fixture exceeds the supported Provider count')
     if set(by_slot.values()) != set(range(count)):
         raise ValueError('Wan workload Provider slots must be contiguous from zero')
-    if slurm_placement is not None:
+    if slurm_placement is not None and workstation is None:
         if slurm_placement.get('provider_slots') is not None:
             if len(slurm_placement['provider_slots']) != count:
                 raise ValueError('Wan provider slots must cover every Provider once')
@@ -148,7 +149,16 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
     by_role = {role: providers[slot] for role, slot in by_slot.items()}
     provider_roles = {provider: [role for role, actor in by_role.items() if actor == provider]
                       for provider in providers}
-    if mixed_backend:
+    external_provider = None
+    if workstation is not None:
+        text_providers = {by_role[role] for role in roles_by_component[0]}
+        cuda_providers = {by_role[role] for group in roles_by_component[1:] for role in group}
+        if (len(roles_by_component[0]) != 1 or len(text_providers) != 1 or
+                text_providers & cuda_providers or
+                len(slurm_placement['provider_slots']) != len(cuda_providers)):
+            raise ValueError('workstation layout requires a dedicated UMT5 Provider and CUDA slots')
+        external_provider = next(iter(text_providers))
+    elif mixed_backend:
         slots = None
         if slurm_placement is not None:
             slots = slurm_placement.get('provider_slots')
@@ -288,7 +298,8 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
     if local_model_cache:
         cache = root / 'cache' / 'local-model-cache'
         payloads = cache / 'payloads'
-        node_local_payloads = (slurm_placement or {}).get('platform', {}).get('source_cache_payloads')
+        node_local_payloads = (None if workstation else
+                               (slurm_placement or {}).get('platform', {}).get('source_cache_payloads'))
         if node_local_payloads:
             node_local_payloads = Path(node_local_payloads)
             if (not node_local_payloads.is_absolute() or
@@ -439,6 +450,34 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
                  'max_bytes': 192 << 30 if checkpoint_workload else 512 << 20},
         model=dict(plan=str(plan), manifest=str(manifest), tokenizer=str(tokenizer)),
         requester=main, artifact_authority=artifact_authority)
+    if workstation is not None:
+        local = copy.deepcopy(config)
+        local['deployment_id'] += '-workstation'
+        local['platform'] = {'kind': 'host'}
+        local['nodes'] = [workstation['node']]
+        local['storage']['max_bytes'] = workstation.get('storage_max_bytes',
+                                                        local['storage']['max_bytes'])
+        for actor in local['actors']:
+            if actor['id'] in ('requester', external_provider):
+                actor['node'] = workstation['node']['id']
+                if actor['id'] == external_provider:
+                    actor['resources']['cpus'] = max(1, workstation['node']['cpus'] - 1)
+            else:
+                for field in ('node', 'credential_home', 'resources', 'parameters', 'file_keyring'):
+                    actor.pop(field, None)
+                actor['external'] = True
+        local['security'].pop('controller_policy')
+        local['artifact_authority'] = {}
+        write_json(root / 'workstation.json', local)
+
+        next(actor for actor in config['actors'] if actor['kind'] == 'requester')['external'] = True
+        config['requester'] = {}
+        config['service_window_seconds'] = workstation['service_window_seconds']
+        config['requester_edge'] = workstation['requester_edge']
+        for actor in config['actors']:
+            if actor['kind'] == 'provider' and actor['id'] != external_provider:
+                actor['parameters']['cache-compatibility-source-dir'] = local_input['source_directory']
+        slurm_placement = dict(slurm_placement, external_providers=[external_provider])
     if slurm_placement is not None:
         deployment['apply_slurm_placement'](config, slurm_placement)
     write_json(path, config)
@@ -536,7 +575,7 @@ def main():
     parser.add_argument('--mixed-backend', action='store_true',
                         help='require UMT5 roles on a CPU Provider and DiT/VAE roles on CUDA')
     parser.add_argument('--slurm-placement', type=Path,
-                        help='JSON with platform, release, and one node per Provider')
+                        help='JSON for allocation nodes, Provider slots and optional workstation')
     args = parser.parse_args()
     if args.inline_limit_bytes <= 0:
         parser.error('--inline-limit-bytes must be positive')
@@ -551,6 +590,9 @@ def main():
         parser.error('--child-timeout-ms must be in [1, 3600000]')
     if args.generation_timeout_ms is not None and not 0 < args.generation_timeout_ms <= 259200000:
         parser.error('--generation-timeout-ms must be in [1, 259200000]')
+    if args.mixed_backend and (not args.slurm_placement or
+                               args.mode not in ('tp', 'pp', 'pp-tp', 'tp-pp')):
+        parser.error('--mixed-backend requires Slurm TP, PP or HYBRID')
     if args.proportional_layout and (args.checkpoint_workload or args.tile_dit or
                                    args.mode not in ('pp', 'pp-tp')):
         parser.error('--proportional-layout requires a tiny pp or pp-tp fixture without --tile-dit')
@@ -568,7 +610,7 @@ def main():
         placement = json.loads(args.slurm_placement.read_bytes())
         if (not isinstance(placement, dict) or
                 not {'platform', 'release', 'nodes'} <= set(placement) or
-                set(placement) - {'platform', 'release', 'nodes', 'provider_slots'}):
+                set(placement) - {'platform', 'release', 'nodes', 'provider_slots', 'workstation'}):
             parser.error('Slurm placement requires platform, release, and nodes')
         if placement['platform'].get('kind') != 'slurm-apptainer':
             parser.error('Slurm placement requires platform.kind=slurm-apptainer')
@@ -594,6 +636,23 @@ def main():
             gpu_slots = [(slot[0], slot[1]) for slot in slots if slot[1] >= 0]
             if len(set(gpu_slots)) != len(gpu_slots):
                 parser.error('Tiger Wan provider slots must not reuse one node GPU')
+        if 'workstation' in placement:
+            local = placement['workstation']
+            fields = {'node', 'requester_edge', 'service_window_seconds'}
+            if (not isinstance(local, dict) or
+                    not fields <= set(local) <= fields | {'storage_max_bytes'} or
+                    not isinstance(local['node'], dict) or
+                    local['node'].get('host') != 'local' or local['node'].get('gpu_devices') != [] or
+                    type(local['node'].get('cpus')) is not int or local['node']['cpus'] < 1 or
+                    not isinstance(local['node'].get('nfd'), dict) or
+                    local['node']['nfd'].get('mode') != 'external'):
+                parser.error('workstation placement requires one local node with an external NFD')
+            limit = local.get('storage_max_bytes', 1)
+            if type(limit) is not int or limit < 1:
+                parser.error('workstation storage_max_bytes must be positive')
+            if (not args.prefix or not args.mixed_backend or not slots or
+                    any(slot[1] < 0 for slot in slots)):
+                parser.error('workstation placement requires a local --prefix, --mixed-backend and CUDA slots')
     if args.warm_from:
         if args.wire_320p or args.exact_packet_disk_mib is not None or any((
                 args.prefix, args.builder, args.output, args.mode,
