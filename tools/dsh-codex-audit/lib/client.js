@@ -49,6 +49,8 @@ window.__ModuleLoader__.load({ id: 'dsh-codex-audit', factory: require => {
     } else parts.push('历史背景未省略');
     if (value.focus.omittedEvents) {
       parts.push(`本期 focused 消息仍超限，省略较旧 ${value.focus.omittedEvents} 条`);
+    } else {
+      parts.push('本期 focused 消息未省略');
     }
     return parts.join('；') + (value.focus.omittedEvents || value.background?.omittedEvents ?
       '；省略部分内容未知。' : '。');

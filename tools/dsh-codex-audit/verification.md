@@ -8,7 +8,8 @@
 - `createSnapshot` always writes `basis.conversation.focus` and both `focus.txt`
   and the prompt use the same describer, so a correctly generated snapshot shows
   the focused event count, byte count, seq range and omission note; a non-omitted
-  focused window now states `未省略` for parity with the background section.
+  focused window now states `未省略` for parity with the background section, and
+  the panel's `conversationInput` string states it too.
 - Live activation gap: the installed 0.2.21 package could not be activated in the
   running Host; `plugin_manager set_bundle` returned
   `HMR transactions cannot be nested`, so snapshots generated before a Host

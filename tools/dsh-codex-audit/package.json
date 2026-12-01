@@ -1,6 +1,6 @@
 {
   "name": "dsh-codex-audit",
-  "version": "0.2.22",
+  "version": "0.2.23",
   "private": true,
   "type": "module",
   "main": "lib/index.js",
