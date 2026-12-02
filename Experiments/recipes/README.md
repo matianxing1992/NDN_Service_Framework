@@ -567,3 +567,11 @@ installed. No system libraries or inference dependencies were changed. If using
 this isolated layout, set `LD_LIBRARY_PATH` to its `usr/lib/x86_64-linux-gnu` only
 for the FFmpeg/ffprobe children. A successful tiny packaging check does not
 qualify a real checkpoint run.
+
+## DeepSeek V4.1 Flash 1017 GGUF (Spec 273)
+
+The explicit text-only source is
+`deepseek-v41-flash-1017-gguf.md` with the resumable downloader
+`download-deepseek-v41-flash-1017-gguf.sh`. It records the frozen HF revision,
+six `IQ2_XXS`/Engram file identities and the Tiger target path. It is not a
+default install input; full execution/staging must select this recipe explicitly.
