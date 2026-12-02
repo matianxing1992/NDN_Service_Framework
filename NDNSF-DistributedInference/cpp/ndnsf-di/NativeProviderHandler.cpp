@@ -4887,6 +4887,8 @@ makeNativeProviderCollaborationRuntime(NativeProviderHandlerConfig config)
           };
         }
         coordinatorConfig.eventSink = std::move(eventSink);
+        if (!selectionProjection->assemblyContract().ggufMaterialIndexDigest.empty())
+          coordinatorConfig.committedEpochObserver = config.ggufCommittedEpochObserver;
         std::optional<NativeProviderHandlerConfig::BoundRunnerReusePublisher>
           boundRunnerReusePublisher;
         coordinatorConfig.resultObserver =

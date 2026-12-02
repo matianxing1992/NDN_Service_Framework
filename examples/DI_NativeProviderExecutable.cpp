@@ -2676,6 +2676,16 @@ main(int argc, char** argv)
                                                        const TensorBundle& output) {
                 stateProbe->recordReduction(context, output);
               };
+              config.ggufCommittedEpochObserver = [stateProbe] (
+                const RoleSpec& role, const ProviderRoleResult& result,
+                std::optional<std::int64_t> token) {
+                try {
+                  stateProbe->recordGgufEpoch(role, result, token);
+                }
+                catch (const std::exception& error) {
+                  std::cerr << "NDNSF_DI_GGUF_CAPTURE_FAILED " << error.what() << '\n';
+                }
+              };
             }
             if (statisticsOutput) {
               config.requestStatisticsObserver = std::make_shared<

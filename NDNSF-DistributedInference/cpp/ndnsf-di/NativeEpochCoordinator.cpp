@@ -167,6 +167,20 @@ commitEpochDecodeState(const NativeEpochCoordinatorConfig& config, const RoleSpe
 }
 
 void
+observeCommittedEpoch(const NativeEpochCoordinatorConfig& config, const RoleSpec& role,
+                      const ProviderRoleResult& result, std::optional<std::int64_t> token = {})
+{
+  if (!config.committedEpochObserver)
+    return;
+  try {
+    config.committedEpochObserver(role, result, token);
+  }
+  catch (...) {
+    // Diagnostic work cannot roll back state or feedback already committed.
+  }
+}
+
+void
 traceEpoch(const std::string& phase, const std::string& role, std::size_t epoch)
 {
   const auto* enabled = std::getenv("NDNSF_DI_RUNTIME_TIMING");
@@ -1849,6 +1863,7 @@ runNativeEpochCoordinator(NativeEpochCoordinatorConfig config)
           result.finalExecutionEvidence = std::move(roleResult.executionEvidence);
           return result;
         }
+        observeCommittedEpoch(config, executable, roleResult);
         continue;
       }
       const auto samplingTiming = detail::nativePhaseStarted();
@@ -2054,6 +2069,7 @@ runNativeEpochCoordinator(NativeEpochCoordinatorConfig config)
         committedStateIdentity = executable.candidateDecodeStateIdentity;
         result.finalizedRole = executable;
       }
+      observeCommittedEpoch(config, executable, roleResult, token);
       if (terminal) {
         result.finalPayload = makeFinalPayload(generated, finishHint,
                                                config.textDecoder ? candidateText : generatedText);

@@ -118,9 +118,11 @@ Missing hop:
   Requester `stream_oracle` checks emitted tokens and
   events, while `NativeEpochCoordinator::lastLogitsView` reads the final token
   row for sampling. The GGUF stage packs the cut tensors and commits an
-  opaque state handle. The GGUF candidate still needs capture bound to its
-  committed execution lineage. The reference and candidate require real-model
-  routing and Engram comparison alongside the cut and logits comparison.
+  opaque state handle. The GGUF candidate can now observe the cut, terminal
+  logits and sampled token from the committed coordinator epoch using the
+  existing private Provider diagnostic writer. The full-model comparison
+  must join reference and candidate epochs and include the actual routing
+  and Engram observations.
 
 ## Gate 3 — all static issues closed
 

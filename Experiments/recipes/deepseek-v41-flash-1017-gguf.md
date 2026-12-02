@@ -559,6 +559,17 @@ records the exact prompt, generated IDs, context and EOS after all observed
 epochs are written. The pinned CPU scheduler fixture exercises this capture.
 Full-model, deployed-candidate, expert and Engram comparisons remain open.
 
+For a deployed GGUF candidate, enable `capture-complete-kv-state` and
+`capture-logits-output` in the existing Provider diagnostics. Use
+`h.20,pre_mix.20` on the ingress stage and `logits` on the terminal stage
+for cut 20. The existing statistics path owns the private `.kv-complete`
+directory. A GGUF observation is written after the role publishes its cut
+or token feedback and commits the epoch. The record carries the model,
+artifact, tokenizer and execution lineage. The ingress record also names
+the actual published Data object. The terminal record contains the returned
+sampled token and the final logit row. Keep capture enabled during numerical
+qualification and use a separate capture-disabled run for performance.
+
 ## Service-manifest shape for the transitional backend
 
 A service manifest artifact can select the registered backend without changing

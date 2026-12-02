@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -254,7 +255,9 @@ def prepare_actors(work, catalog, metadata, commands, env, fixture, staging):
             "--controller", BASE + "/controller", "--trust-schema", directory / "trust-schema.conf",
             "--roles", role, "--serve", "--run-for-ms", "120000", "--artifact-cache-dir",
             directory / "cache", "--selection-offer-key-file", offer_private, "--offer-backend",
-            BACKEND, "--offer-can-provision", "--offer-has-model", "--tokenizer-json", tokenizer]
+            BACKEND, "--offer-can-provision", "--offer-has-model", "--tokenizer-json", tokenizer,
+            "--statistics-file", directory / "stats.jsonl", "--capture-complete-kv-state",
+            "--capture-logits-output", "h.2,pre_mix.2" if role == "Stage0" else "logits"]
 
     policy.write_text(f"name {BASE}/controller/NDNSF/ControllerPolicy/v1\n"
                       "provider-policies\n{\n" + "".join(provider_policy) + "}\n"
@@ -428,6 +431,65 @@ def run_network(args, output, work, commands, environments, invocations, config,
             row.update(verify_handoffs(output, row["round"], len(oracle["tokenIds"])))
         if len({row["requestId"] for row in receipt["rounds"]}) != len(receipt["rounds"]):
             raise RuntimeError("request identity repeated across trials")
+        receipt["boundary"] = "committed-epoch-observations"
+        captures = {}
+        for actor, role in ROLES.items():
+            destination = output / (actor + "-epoch-capture")
+            shutil.copytree(work / actor / "stats.jsonl.kv-complete", destination)
+            files = sorted(destination.glob("*.json"))
+            if len(files) != len(receipt["rounds"]) * len(oracle["tokenIds"]):
+                raise RuntimeError(f"wrong committed-epoch capture count for {role}")
+            documents = [json.loads(path.read_bytes()) for path in files]
+            if any(doc["schema"] != "ndnsf-di-kv-complete-v1" or
+                   doc["provider"] != BASE + "/" + actor for doc in documents):
+                raise RuntimeError(f"unexpected capture identity for {role}")
+            captures[role] = [doc["record"] for doc in documents]
+        for row in receipt["rounds"]:
+            verify_epoch_capture(row, captures, oracle, receipt)
+
+
+def verify_epoch_capture(row, captures, oracle, receipt):
+    def near(actual, reference):
+        return len(actual) == len(reference) and all(
+            math.isclose(value, expected, rel_tol=0, abs_tol=1e-5)
+            for value, expected in zip(actual, reference))
+
+    executions = []
+    for role in ("Stage0", "Stage1"):
+        records = sorted((record for record in captures[role]
+                          if record["requestId"] == row["requestId"]),
+                         key=lambda record: record["inferenceEpoch"])
+        if [record["inferenceEpoch"] for record in records] != list(range(len(oracle["tokenIds"]))):
+            raise RuntimeError(f"{role} did not capture every committed inference epoch")
+        executions.append(records)
+    for epoch, (stage, terminal) in enumerate(zip(*executions)):
+        common = ("requestId", "attemptEpoch", "inferenceEpoch", "planDigest", "generationId",
+                  "streamEpoch", "positionDigest", "logicalPrefixDigest", "logicalPrefixTokenCount",
+                  "transitionKind")
+        if any(stage[field] != terminal[field] for field in common):
+            raise RuntimeError(f"capture lineage mismatch at epoch {epoch}")
+        if (stage["role"], terminal["role"], stage["transitionKind"],
+            stage["logicalPrefixTokenCount"]) != ("Stage0", "Stage1",
+                "DECODE" if epoch else "PREFILL", len(oracle["promptTokenIds"]) + epoch):
+            raise RuntimeError(f"unexpected capture phase or role at epoch {epoch}")
+        for record in (stage, terminal):
+            if (record["gguf"]["modelDigest"] != receipt["modelManifestDigest"] or
+                    record["gguf"]["tokenizerDigest"] != receipt["tokenizerDigest"]):
+                raise RuntimeError(f"capture artifact or tokenizer differs at epoch {epoch}")
+        if (stage["gguf"]["publishedDataName"] != row["activationDataNames"][epoch] or
+                terminal["gguf"]["sampledToken"] != oracle["tokenIds"][epoch]):
+            raise RuntimeError(f"capture and protected execution differ at epoch {epoch}")
+        tensors = {tensor["inputName"]: tensor for tensor in stage["logits"]}
+        terminal_tensors = {tensor["inputName"]: tensor for tensor in terminal["logits"]}
+        expected_hidden = ([1.0, 0.0] if epoch else [1.0, -1.0]) + [0.0] * 30
+        if (set(tensors) != {"h.2", "pre_mix.2"} or set(terminal_tensors) != {"logits"} or
+                tensors["h.2"]["shape"] != [1, 4, 32] or tensors["pre_mix.2"]["shape"] != [1, 4] or
+                terminal_tensors["logits"]["shape"] != [1, 1, 3] or
+                not near(tensors["h.2"]["values"], expected_hidden * 4) or
+                not near(tensors["pre_mix.2"]["values"], [0.500001] * 4) or
+                not near(terminal_tensors["logits"]["values"], oracle["logitsByEpoch"][epoch])):
+            raise RuntimeError(f"committed capture differs from the fixture oracle at epoch {epoch}")
+    row["validatedEpochCaptures"] = len(oracle["tokenIds"])
 
 
 def verify_handoffs(output, label, epochs):
@@ -469,17 +531,21 @@ def verify_handoffs(output, label, epochs):
             if key in seen or payload_bytes <= 0:
                 raise RuntimeError(f"duplicate or empty dependency in {label}")
             seen[key] = (name, payload_bytes)
+    activation_names = []
     for route in routes:
         for epoch in range(epochs):
             published = seen.pop((*route, epoch, "publish-exact-ndn"), None)
             fetched = seen.pop((*route, epoch, "fetch-exact-ndn"), None)
             if published is None or published != fetched:
                 raise RuntimeError(f"protected object mismatch in {label}: {route} epoch {epoch}")
+            if routes[route] == "PIPELINE":
+                activation_names.append(published[0])
     # The ordinary stop drain may publish one final activation marker after the sampler exits.
     if seen.keys() - {("Stage0", "Stage1", epochs, "publish-exact-ndn")}:
         raise RuntimeError(f"unexpected object after terminal feedback in {label}")
     return {"requestId": request, "requesterCpuMsThroughTerminal": int(cpu[0]) / 1000,
-            "protectedActivationObjects": epochs, "protectedFeedbackObjects": epochs}
+            "protectedActivationObjects": epochs, "protectedFeedbackObjects": epochs,
+            "activationDataNames": activation_names}
 
 
 def main():
@@ -520,6 +586,7 @@ def main():
             work = Path(directory)
             model, catalog, metadata = prepare_model(work, commands, env)
             receipt["materialDigest"] = metadata["ggufMaterialIndexDigest"]
+            receipt["modelManifestDigest"] = metadata["ggufModelManifestDigest"]
             receipt["inputDigest"] = sha((model / "input.bundle").read_bytes())
             receipt["oracleDigest"] = sha((model / "oracle.json").read_bytes())
             receipt["boundary"] = "actor-configuration"

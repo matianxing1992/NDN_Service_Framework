@@ -303,6 +303,7 @@ struct NativeProviderHandlerConfig
   std::shared_ptr<EpochCoordinatorCompletionObserver>
     epochCoordinatorCompletionObserver;
   std::shared_ptr<NativeFailureObserver> nativeFailureObserver;
+  NativeCommittedEpochObserver ggufCommittedEpochObserver;
   // Synchronous observation after handler completion/failure cleanup, including
   // conversation promotion waits. The reference is borrowed until return.
   // Exceptions are ignored; observers must not own the runtime or authorize work.

@@ -256,6 +256,12 @@ BOOST_AUTO_TEST_CASE(Spec189EpochRunnerPreparationLifetimeAndFailureIsolation)
           config.resultObserver = [&, behavior](const RoleSpec& role, const ProviderRoleResult&) {
             if (behavior == 4 && role.inferenceEpoch == 1) cancelled = true;
           };
+          std::vector<std::pair<std::uint64_t, std::optional<std::int64_t>>> committed;
+          config.committedEpochObserver = [&](const RoleSpec& role, const ProviderRoleResult&,
+                                              std::optional<std::int64_t> token) {
+            committed.emplace_back(role.inferenceEpoch, token);
+            throw std::runtime_error("fixture observation sink failure");
+          };
           std::string error;
           std::optional<NativeEpochCoordinatorResult> result;
           try { result = runNativeEpochCoordinator(std::move(config)); }
@@ -316,6 +322,11 @@ BOOST_AUTO_TEST_CASE(Spec189EpochRunnerPreparationLifetimeAndFailureIsolation)
           BOOST_CHECK_EQUAL(executions.load() - beforeRun,
                             behavior == 0 ? 3U : behavior >= 4 ? 2U : 0U);
           BOOST_CHECK_EQUAL(events - beforeEvents, behavior == 0 ? 3U : behavior >= 4 ? 1U : 0U);
+          BOOST_REQUIRE_EQUAL(committed.size(), behavior == 0 ? 3U : behavior >= 4 ? 1U : 0U);
+          for (std::size_t epoch = 0; epoch < committed.size(); ++epoch) {
+            BOOST_CHECK_EQUAL(committed[epoch].first, epoch);
+            BOOST_CHECK(committed[epoch].second == 1);
+          }
           if (behavior == 0) {
             BOOST_REQUIRE_MESSAGE(result, error);
             BOOST_REQUIRE(result->finalPayload);

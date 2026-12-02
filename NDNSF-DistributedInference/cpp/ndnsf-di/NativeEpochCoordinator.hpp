@@ -29,6 +29,9 @@ enum class NativeEpochStopReason
   Deadline,
 };
 
+using NativeCommittedEpochObserver = std::function<void(
+  const RoleSpec&, const ProviderRoleResult&, std::optional<std::int64_t>)>;
+
 /**
  * Request-scoped coordinator for a pipeline whose terminal role produces one
  * token per inference epoch.  It deliberately uses NativeModelRunner::run()
@@ -140,6 +143,9 @@ struct NativeEpochCoordinatorConfig
   std::shared_ptr<std::mutex> executionCommitMutex;
   RoleExecutionContext::StreamEventSink eventSink;
   std::function<void(const RoleSpec&, const ProviderRoleResult&)> resultObserver;
+  // Observes ordinary token epochs after publication and state commit. The
+  // terminal role supplies the exact token used for the event and feedback.
+  NativeCommittedEpochObserver committedEpochObserver;
 };
 
 struct NativeEpochCoordinatorResult
