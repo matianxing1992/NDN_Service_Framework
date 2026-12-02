@@ -879,3 +879,48 @@ if tensor_parallel and provider_count == 2 and splitter["tensor_degrees"] == [2]
 **R1/R3 属于算法能力缺口（非资源），R2 属于生成器缺口。**三轮已完成的 R0/R4/R5/R6
 覆盖了布局不变时的网络敏感性，这是 T004 最有信息量的部分；R1/R2/R3 要回答的是
 "布局变化时是否同样成立"，在没有扩生成器的情况下无法回答，**不用其他配置代填**。
+
+## R2 剩余阻力的精确位置（本轮，追到 C++ 数据面）
+
+上一轮把 R2 参数化并可证明 4 rank 切分正确，本轮继续追到真正卡住的地方。
+
+### 关键发现：`rank_artifact_digests_by_role` 是必需且无法伪造的
+
+`NativeRequestCatalog.cpp:1441-1442`：
+
+```cpp
+artifactByUnit[unit.roleId] = ranked->second.at(rank);
+...
+if (ranked == rankArtifacts.end() || ranked->second.size() != degree)
+    throw std::invalid_argument(...);
+```
+
+- 每个 rank **必须**有对应的 artifact 摘要，数量必须**恰好等于 degree**。
+- 摘要是**切分后该 rank 的模型制品哈希**，当前 catalog 里是两个真实值：
+  `rank0 sha256:f226d58f...`、`rank1 sha256:4888a163...`
+- 4 rank 需要**四个与真实 4 路切分一致的新哈希**。
+
+### 已排除的绕行
+
+| 想法 | 核实结果 |
+| --- | --- |
+| 复用 2 rank 的摘要凑 4 个 | ❌ 数量必须等于 degree，且哈希必须与切分结果一致 |
+| 只改 `tensor_degrees` 元数据 | ❌ 该字段只在生成器校验时读（`:1284`/`:1318`），部署里不含它；真正约束在 C++ |
+| 用 pipeline 路径的 `artifact_digests_by_role` | ❌ TP 路径在 `:657` 显式删除该字段，用的是按 rank 而非按 stage 的映射 |
+
+### 因此 R2 的真实成本
+
+需要先**产出 4 路切分后的模型制品**（切分 + 加密 + 摘要），再回填 catalog。
+本仓库现有工具链只做过 2 路切分，`Experiments/` 下没有 4 路切分器。
+这不是"改配置"，而是一条新的制品生产路径。
+
+### 结论
+
+| 行 | 状态 |
+| --- | --- |
+| R2 参数化 | ✅ 已完成（`00074ec59`），4 rank 切分已被测试证明正确 |
+| R2 制品 | ❌ 需要 4 路切分后的模型产物，本仓库无此工具 |
+| R2 测量 | ❌ 依赖上一步 |
+
+**R2 的阻塞从"生成器硬编码"变成了"缺少 4 路切分制品"** ——
+前者已解决，后者是制品生产能力的缺口，与 R1/R3 的算法缺口不同但同样不属于配置问题。
