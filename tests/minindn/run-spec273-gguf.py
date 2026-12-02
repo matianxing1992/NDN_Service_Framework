@@ -430,6 +430,29 @@ def run_network(args, output, work, commands, environments, invocations, config,
             row.update(verify_handoffs(output, row["round"], len(oracle["tokenIds"])))
         if len({row["requestId"] for row in receipt["rounds"]}) != len(receipt["rounds"]):
             raise RuntimeError("request identity repeated across trials")
+        receipt["boundary"] = "gguf-work-statistics"
+        for actor, role in ROLES.items():
+            stats_file = work / actor / "stats.jsonl"
+            stats = [json.loads(line) for line in stats_file.read_text().splitlines()]
+            requests = {row["requestId"]: row for row in stats if row["type"] == "request"}
+            if set(requests) != {row["requestId"] for row in receipt["rounds"]}:
+                raise RuntimeError(f"missing request work statistics for {role}")
+            for request in requests.values():
+                work_stats = request["workStatistics"]
+                counts = work_stats["counts"]
+                layers = (0, 1) if role == "Stage0" else (2,)
+                if (not work_stats["complete"] or counts["gguf.routedWeightFilePayloadBytes"] <= 0
+                        or counts["gguf.hostToDeviceBytes"] != 0
+                        or counts["gguf.deviceToHostBytes"] != 0
+                        or work_stats["phases"]["gguf-stage"]["calls"] != len(oracle["tokenIds"])):
+                    raise RuntimeError(f"wrong CPU GGUF work statistics for {role}")
+                for layer in layers:
+                    name = f"gguf.layer.{layer}"
+                    if (counts[f"{name}.hostSliceHits"] <= 0 or counts[f"{name}.hostSliceMisses"] <= 0
+                            or counts[f"{name}.deviceTripletHits"] != 0
+                            or counts[f"{name}.deviceTripletMisses"] != 0):
+                        raise RuntimeError(f"wrong expert cache statistics for {role} layer {layer}")
+            shutil.copyfile(stats_file, output / (actor + "-statistics.jsonl"))
         receipt["boundary"] = "committed-epoch-observations"
         captures = {}
         for actor, role in ROLES.items():

@@ -7,6 +7,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeModelRunner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-generation-feedback.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -225,12 +226,15 @@ public:
     evidence->validate();
 
     std::map<std::string, TensorBundle> outputs;
+    NativeWorkScope work(ctx.workStatistics, "gguf-stage", NativeWorkKind::BACKEND,
+                         ctx.inferenceEpoch);
     m_stage->run(begin, tokens, std::move(boundary), ctx.executionGuard,
       [&](const GgufCpuStageResult& result) {
         auto output = packOutput(result, ids, begin);
         const auto scope = output.name;
         outputs.emplace(scope, std::move(output));
-      }, ctx.observeBackendTensor);
+      }, ctx.observeBackendTensor, ctx.workStatistics.get());
+    work.finish();
     m_state = std::move(next);
     m_lastExecution.swap(evidence);
     return outputs;

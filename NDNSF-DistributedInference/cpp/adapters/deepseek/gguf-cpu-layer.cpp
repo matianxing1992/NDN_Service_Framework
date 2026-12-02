@@ -164,7 +164,8 @@ public:
   GgufDecoderLayerState
   run(std::uint64_t layer, const GgufDecoderLayerState& input, GgufExpertTier tier,
       const Attention& attention, const std::function<void()>& requireActive,
-      const GgufTextTokenChunk* chunk, const NativeTensorObserver& observeTensor)
+      const GgufTextTokenChunk* chunk, const NativeTensorObserver& observeTensor,
+      NativeWorkStatistics* statistics)
   {
     const auto active = [&] {
       if (requireActive)
@@ -215,7 +216,8 @@ public:
     const auto transformed = expand(layerInput, attnOutput, attnMix, active);
     auto ffnMix = mix(transformed, weights.ffn, active);
     const auto ffnInput = collapseAndNormalize(transformed, attnMix.pre, weights.ffn, active);
-    const auto ffnOutput = m_expert.runMoe(layer, ffnInput, tier, requireActive, observeTensor);
+    const auto ffnOutput = m_expert.runMoe(layer, ffnInput, tier, requireActive, observeTensor,
+                                           statistics);
     auto hidden = expand(transformed, ffnOutput.output, ffnMix, active);
     active();
     return {std::move(hidden), std::move(ffnMix.pre)};
@@ -347,9 +349,10 @@ GgufDecoderLayerState
 GgufCpuDecoderLayer::run(std::uint64_t layer, const GgufDecoderLayerState& input,
                          GgufExpertTier tier, const Attention& attention,
                          const std::function<void()>& requireActive, const GgufTextTokenChunk* chunk,
-                         const NativeTensorObserver& observeTensor)
+                         const NativeTensorObserver& observeTensor,
+                         NativeWorkStatistics* statistics)
 {
-  return m_impl->run(layer, input, tier, attention, requireActive, chunk, observeTensor);
+  return m_impl->run(layer, input, tier, attention, requireActive, chunk, observeTensor, statistics);
 }
 
 } // namespace ndnsf::di::deepseek

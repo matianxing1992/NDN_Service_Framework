@@ -52,7 +52,8 @@ public:
   GgufCpuMoeResult
   runMoe(std::uint64_t layer, const std::vector<float>& input, GgufExpertTier tier,
          const std::function<void()>& requireActive = {},
-         const NativeTensorObserver& observeTensor = {});
+         const NativeTensorObserver& observeTensor = {},
+         NativeWorkStatistics* statistics = nullptr);
 
 private:
   class Impl;

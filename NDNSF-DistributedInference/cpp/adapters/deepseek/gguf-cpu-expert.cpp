@@ -2,6 +2,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-graph.hpp"
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 
 #include <algorithm>
 #include <array>
@@ -144,6 +145,16 @@ struct ShardSupply
   GgufExpertSupply supply;
 };
 
+struct DeviceExpertWork
+{
+  std::uint64_t hits = 0;
+  std::uint64_t misses = 0;
+  std::uint64_t uploadBytes = 0;
+  std::uint64_t downloadBytes = 0;
+  std::uint64_t weightPeakBytes = 0;
+  std::uint64_t graphPeakBytes = 0;
+};
+
 } // namespace
 
 GgufExpertBackend
@@ -275,7 +286,8 @@ public:
 
   GgufCpuMoeResult
   runMoe(std::uint64_t layer, const std::vector<float>& input, GgufExpertTier tier,
-         const std::function<void()>& requireActive, const NativeTensorObserver& observeTensor)
+         const std::function<void()>& requireActive, const NativeTensorObserver& observeTensor,
+         NativeWorkStatistics* statistics)
   {
     if (requireActive)
       requireActive();
@@ -287,6 +299,9 @@ public:
       throw std::invalid_argument("GGUF_CPU_MOE_LAYER");
     }
     requireValidInput(input);
+    const auto hostBefore = statistics ? hostCacheWork() : GgufExpertCache::Stats{};
+    const auto deviceBefore = m_deviceWork;
+    std::uint64_t directPayloadBytes = 0;
     const auto idx = layer - m_firstLayer;
     const auto& weights = m_moeWeights[idx];
     const auto tokens = input.size() / m_hidden;
@@ -327,7 +342,10 @@ public:
       }
       const auto contribution = runTriplet({layer, id}, m_weights[idx], grouped, m_clamps[layer],
         workspace, tier == GgufExpertTier::NVME, requireActive, [&](const Weight& weight) {
-          return m_supply.at(weight.shard).supply.acquire(weight.tensor->name, id, tier);
+          auto data = m_supply.at(weight.shard).supply.acquire(weight.tensor->name, id, tier);
+          if (tier == GgufExpertTier::NVME)
+            directPayloadBytes += data->size();
+          return data;
         });
       for (auto row = first; row != last; ++row) {
         const auto* source = contribution.data() + (row - first) * m_hidden;
@@ -372,10 +390,41 @@ public:
     }
     if (requireActive)
       requireActive();
+    if (statistics) {
+      const auto hostAfter = hostCacheWork();
+      const auto name = "gguf.layer." + std::to_string(layer);
+      statistics->addCount(name + ".hostSliceHits", hostAfter.hits - hostBefore.hits);
+      statistics->addCount(name + ".hostSliceMisses", hostAfter.misses - hostBefore.misses);
+      statistics->addCount(name + ".deviceTripletHits", m_deviceWork.hits - deviceBefore.hits);
+      statistics->addCount(name + ".deviceTripletMisses",
+                           m_deviceWork.misses - deviceBefore.misses);
+      const auto hostPayloadBytes = hostAfter.filePayloadBytes - hostBefore.filePayloadBytes;
+      statistics->addCount("gguf.routedWeightFilePayloadBytes",
+                           directPayloadBytes + hostPayloadBytes);
+      statistics->addCount("gguf.hostToDeviceBytes",
+                           m_deviceWork.uploadBytes - deviceBefore.uploadBytes);
+      statistics->addCount("gguf.deviceToHostBytes",
+                           m_deviceWork.downloadBytes - deviceBefore.downloadBytes);
+      statistics->observeMaximum("gguf.managedDeviceWeightPeakBytes", m_deviceWork.weightPeakBytes);
+      statistics->observeMaximum("gguf.managedDeviceGraphPeakBytes", m_deviceWork.graphPeakBytes);
+    }
     return result;
   }
 
 private:
+  GgufExpertCache::Stats
+  hostCacheWork() const
+  {
+    GgufExpertCache::Stats work;
+    for (const auto& [shard, supply] : m_supply) {
+      const auto current = supply.cache.stats();
+      work.hits += current.hits;
+      work.misses += current.misses;
+      work.filePayloadBytes += current.filePayloadBytes;
+    }
+    return work;
+  }
+
   MoeWeights
   bindMoeWeights(const std::map<std::string, Weight>& tensors, const std::string& prefix,
                  const std::vector<std::uint64_t>& routedShape) const
@@ -513,6 +562,7 @@ private:
     const auto found = std::find_if(m_backendWeights.begin(), m_backendWeights.end(),
       [&](const auto& item) { return item.key == key; });
     if (found != m_backendWeights.end()) {
+      ++m_deviceWork.hits;
       m_backendWeights.splice(m_backendWeights.begin(), m_backendWeights, found);
       return m_backendWeights.front().matrices;
     }
@@ -543,10 +593,13 @@ private:
       if (lease->size() != ggml_nbytes(entry.matrices[i]))
         throw std::runtime_error("GGUF_CPU_EXPERT_WEIGHT_BYTES");
       ggml_backend_tensor_set(entry.matrices[i], lease->data(), 0, lease->size());
+      m_deviceWork.uploadBytes += lease->size();
     }
     active();
     m_backendWeights.push_front(std::move(entry));
     m_residentWeightBytes += bytes;
+    ++m_deviceWork.misses;
+    m_deviceWork.weightPeakBytes = std::max(m_deviceWork.weightPeakBytes, m_residentWeightBytes);
     return m_backendWeights.front().matrices;
   }
 
@@ -575,13 +628,14 @@ private:
     ggml_build_forward_expand(graph, output);
     const auto backend = m_backend.handle.get();
     const auto type = ggml_backend_get_default_buffer_type(backend);
-    const auto bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(context.get(), type);
+    const std::uint64_t bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(context.get(), type);
     if (!bytes || bytes > m_backend.graphBytes)
       throw std::runtime_error("GGUF_EXPERT_BACKEND_GRAPH_BUDGET");
     ExpertBuffer buffer(ggml_backend_alloc_ctx_tensors_from_buft(context.get(), type),
                         ggml_backend_buffer_free);
     if (!buffer || ggml_backend_buffer_get_size(buffer.get()) != bytes)
       throw std::runtime_error("GGUF_EXPERT_BACKEND_GRAPH_ALLOC");
+    m_deviceWork.graphPeakBytes = std::max(m_deviceWork.graphPeakBytes, bytes);
     for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
       if (!ggml_backend_supports_op(backend, ggml_graph_node(graph, i)))
         throw std::runtime_error("GGUF_EXPERT_BACKEND_OPERATOR");
@@ -591,18 +645,21 @@ private:
       std::vector<std::int32_t> ids(weight->ne[1]);
       std::iota(ids.begin(), ids.end(), 0);
       ggml_backend_tensor_set(rowIds, ids.data(), 0, ggml_nbytes(rowIds));
+      m_deviceWork.uploadBytes += ggml_nbytes(rowIds);
       const auto rounded = roundQ8kInput(input, weight->type, weight->ne[0], active);
       ggml_backend_tensor_set(source, rounded.data(), 0, ggml_nbytes(source));
     }
     else {
       ggml_backend_tensor_set(source, input.data(), 0, ggml_nbytes(source));
     }
+    m_deviceWork.uploadBytes += ggml_nbytes(source);
     // The synchronous entry drains queued work before graph and cache leases release.
     if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS)
       throw std::runtime_error("GGUF_EXPERT_BACKEND_EXECUTION");
     active();
     std::vector<float> result(ggml_nelements(output));
     ggml_backend_tensor_get(output, result.data(), 0, ggml_nbytes(output));
+    m_deviceWork.downloadBytes += ggml_nbytes(output);
     if (!std::all_of(result.begin(), result.end(), [](float x) { return std::isfinite(x); }))
       throw std::runtime_error("GGUF_EXPERT_BACKEND_EXECUTION");
     return result;
@@ -742,6 +799,7 @@ private:
   GgufExpertBackend m_backend;
   std::list<BackendWeights> m_backendWeights;
   std::uint64_t m_residentWeightBytes = 0;
+  DeviceExpertWork m_deviceWork;
   std::mutex m_compute;
 };
 
@@ -765,9 +823,9 @@ GgufCpuExpert::run(std::uint64_t layer, std::uint64_t expert, const std::vector<
 GgufCpuMoeResult
 GgufCpuExpert::runMoe(std::uint64_t layer, const std::vector<float>& input, GgufExpertTier tier,
                        const std::function<void()>& requireActive,
-                       const NativeTensorObserver& observeTensor)
+                       const NativeTensorObserver& observeTensor, NativeWorkStatistics* statistics)
 {
-  return m_impl->runMoe(layer, input, tier, requireActive, observeTensor);
+  return m_impl->runMoe(layer, input, tier, requireActive, observeTensor, statistics);
 }
 
 } // namespace ndnsf::di::deepseek

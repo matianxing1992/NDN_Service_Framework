@@ -41,6 +41,7 @@ public:
   {
     std::uint64_t hits = 0;
     std::uint64_t misses = 0;
+    std::uint64_t filePayloadBytes = 0;
     std::uint64_t evictions = 0;
     std::uint64_t bytesResident = 0;
     std::uint64_t entries = 0;

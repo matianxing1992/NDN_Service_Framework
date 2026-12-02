@@ -34,7 +34,8 @@ public:
   GgufDecoderLayerState
   run(std::uint64_t layer, const GgufDecoderLayerState& input, GgufExpertTier tier,
       const Attention& attention, const std::function<void()>& requireActive = {},
-      const GgufTextTokenChunk* chunk = nullptr, const NativeTensorObserver& observeTensor = {});
+      const GgufTextTokenChunk* chunk = nullptr, const NativeTensorObserver& observeTensor = {},
+      NativeWorkStatistics* statistics = nullptr);
 
 private:
   class Impl;

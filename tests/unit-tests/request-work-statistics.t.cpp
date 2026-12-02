@@ -20,6 +20,8 @@ namespace ndnsf::di::tests {
 
 BOOST_AUTO_TEST_SUITE(NativeRequestWorkStatistics)
 
+constexpr unsigned COUNTER_LIMIT = 320;
+
 BOOST_AUTO_TEST_CASE(EpochProfilingInheritsScopeAndPreservesExclusiveTotals)
 {
   NativeWorkClock now{1000, 100};
@@ -118,14 +120,12 @@ BOOST_AUTO_TEST_CASE(ControlInventoryMergeAndIndependentCounterBound)
   BOOST_CHECK_EQUAL(result.counts.at("grant.core.controlInventoryComplete"), 1U);
 
   NativeWorkStatistics bounded;
-  for (unsigned i = 0; i < 127; ++i)
+  for (unsigned i = 0; i < COUNTER_LIMIT; ++i)
     BOOST_REQUIRE(bounded.tryAddCount("counter-" + std::to_string(i), i));
-  BOOST_CHECK_EQUAL(bounded.snapshot().counts.size(), 127U);
-  BOOST_REQUIRE(bounded.tryAddCount("counter-127", 127));
-  BOOST_CHECK_EQUAL(bounded.snapshot().counts.size(), 128U);
-  BOOST_CHECK(!bounded.tryAddCount("counter-128", 128));
+  BOOST_CHECK_EQUAL(bounded.snapshot().counts.size(), COUNTER_LIMIT);
+  BOOST_CHECK(!bounded.tryAddCount("new-counter", 1));
   BOOST_CHECK(!bounded.snapshot().complete);
-  BOOST_CHECK_EQUAL(bounded.snapshot().counts.size(), 128U);
+  BOOST_CHECK_EQUAL(bounded.snapshot().counts.size(), COUNTER_LIMIT);
   BOOST_CHECK(!detail::mergeControlByteInventory(bounded, source.snapshot(),
     detail::ControlInventoryScope::MAIN));
   BOOST_CHECK_EQUAL(bounded.snapshot().counts.count("core.controlInventoryComplete"), 0U);
@@ -455,7 +455,7 @@ BOOST_AUTO_TEST_CASE(MaterializationHighWaterUsesTheBoundedCounterOwner)
   BOOST_CHECK_EQUAL(snapshot.counts.at("peak.slots"), 20U);
   BOOST_CHECK_EQUAL(snapshot.counts.at("peak.empty"), 0U);
   NativeWorkStatistics bounded;
-  for (std::size_t index = 0; index != 128; ++index)
+  for (std::size_t index = 0; index < COUNTER_LIMIT; ++index)
     bounded.observeMaximum("peak." + std::to_string(index), index);
   BOOST_CHECK(bounded.snapshot().complete);
   bounded.observeMaximum("peak.extra", 1);

@@ -73,6 +73,7 @@ GgufExpertCache::acquire(const std::string& tensorName, std::uint64_t expertId)
   auto bytes = std::make_shared<Bytes>(
     nativeReadGgufTensorRange(m_shard, *m_index, tensorName, expertId * slice.bytes,
                               slice.bytes));
+  m_stats.filePayloadBytes += bytes->size();
   m_lru.push_front(key);
   auto lease = Lease(bytes);
   m_entries.emplace(key, Entry{lease, m_lru.begin(), slice.bytes});

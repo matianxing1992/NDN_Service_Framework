@@ -596,6 +596,16 @@ object and contains the sampled token and final logit row. Keep capture
 enabled during numerical qualification and use a separate capture-disabled
 run for performance.
 
+Keep the Provider statistics file enabled for the performance run. With
+deployment timing enabled, the `gguf-stage` work span is reported per
+epoch. The request's work counters include each layer's host tensor-slice
+and device expert-triplet hits and misses, host-to-device and
+device-to-host payload bytes, and the managed GPU weight and graph buffer
+peaks. The routed-weight file-payload counter measures slices delivered by
+verified file reads. It excludes neighboring integrity-block bytes, page
+cache effects and non-expert weights. Record physical NVMe I/O and total
+device memory separately at the allocation.
+
 Run the installed native comparator on the exported artifacts:
 
 ```bash

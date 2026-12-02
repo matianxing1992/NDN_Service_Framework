@@ -26,6 +26,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeServiceManifest.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-generation-feedback.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 
 #include <sstream>
 #include <thread>
@@ -1147,8 +1148,22 @@ BOOST_AUTO_TEST_CASE(CpuExpertRunsThePinnedTripletFromColdAndCachedWeights)
     return [reason](const std::exception& error) { return error.what() == std::string(reason); };
   };
   GgufCpuExpert layer(material, 8 * STRIDE, 2 << 20, 2);
-  const auto whole = layer.runMoe(0, input, GgufExpertTier::NVME);
-  BOOST_CHECK(whole.output == layer.runMoe(0, input, GgufExpertTier::HOST).output);
+  NativeWorkStatistics directStatistics;
+  const auto whole = layer.runMoe(0, input, GgufExpertTier::NVME, {}, {}, &directStatistics);
+  const auto direct = directStatistics.snapshot();
+  BOOST_REQUIRE(direct.complete);
+  BOOST_CHECK_EQUAL(direct.counts.at("gguf.routedWeightFilePayloadBytes"), 6 * STRIDE);
+  BOOST_CHECK_EQUAL(direct.counts.at("gguf.layer.0.hostSliceMisses"), 0U);
+  NativeWorkStatistics hostStatistics;
+  BOOST_CHECK(whole.output == layer.runMoe(0, input, GgufExpertTier::HOST, {}, {},
+                                          &hostStatistics).output);
+  BOOST_CHECK(whole.output == layer.runMoe(0, input, GgufExpertTier::HOST, {}, {},
+                                          &hostStatistics).output);
+  const auto ram = hostStatistics.snapshot();
+  BOOST_REQUIRE(ram.complete);
+  BOOST_CHECK_EQUAL(ram.counts.at("gguf.layer.0.hostSliceHits"), 6U);
+  BOOST_CHECK_EQUAL(ram.counts.at("gguf.layer.0.hostSliceMisses"), 6U);
+  BOOST_CHECK_EQUAL(ram.counts.at("gguf.routedWeightFilePayloadBytes"), 6 * STRIDE);
   const auto makeBackend = [](std::uint64_t weightBytes, std::uint64_t graphBytes) {
     return GgufExpertBackend{
       std::shared_ptr<ggml_backend>(ggml_backend_cpu_init(), ggml_backend_free),
@@ -1156,9 +1171,23 @@ BOOST_AUTO_TEST_CASE(CpuExpertRunsThePinnedTripletFromColdAndCachedWeights)
   };
   GgufCpuExpert backendLayer(material, 8 * STRIDE, 2 << 20, 2,
                             makeBackend(16 * STRIDE, 1 << 20));
-  const auto backendMoe = backendLayer.runMoe(0, input, GgufExpertTier::NVME);
+  NativeWorkStatistics deviceStatistics;
+  const auto backendMoe = backendLayer.runMoe(0, input, GgufExpertTier::NVME, {}, {},
+                                              &deviceStatistics);
   BOOST_CHECK(backendMoe.output == whole.output);
-  BOOST_CHECK(backendLayer.runMoe(0, input, GgufExpertTier::HOST).output == whole.output);
+  BOOST_CHECK(backendLayer.runMoe(0, input, GgufExpertTier::HOST, {}, {},
+                                  &deviceStatistics).output == whole.output);
+  const auto device = deviceStatistics.snapshot();
+  BOOST_REQUIRE(device.complete);
+  BOOST_CHECK_EQUAL(device.counts.at("gguf.layer.0.deviceTripletHits"), 2U);
+  BOOST_CHECK_EQUAL(device.counts.at("gguf.layer.0.deviceTripletMisses"), 2U);
+  BOOST_CHECK_EQUAL(device.counts.at("gguf.layer.0.hostSliceMisses"), 0U);
+  BOOST_CHECK_EQUAL(device.counts.at("gguf.routedWeightFilePayloadBytes"), 6 * STRIDE);
+  const auto projectionsBytes = 12 * input.size() * sizeof(float);
+  BOOST_CHECK_EQUAL(device.counts.at("gguf.hostToDeviceBytes"), 6 * STRIDE + projectionsBytes);
+  BOOST_CHECK_EQUAL(device.counts.at("gguf.deviceToHostBytes"), projectionsBytes);
+  BOOST_CHECK_GE(device.counts.at("gguf.managedDeviceWeightPeakBytes"), 6 * STRIDE);
+  BOOST_CHECK_GT(device.counts.at("gguf.managedDeviceGraphPeakBytes"), 0U);
   BOOST_REQUIRE_EQUAL(backendMoe.routes.size(), whole.routes.size());
   for (std::size_t i = 0; i < whole.routes.size(); ++i) {
     BOOST_CHECK(backendMoe.routes[i].expertIds == whole.routes[i].expertIds);
