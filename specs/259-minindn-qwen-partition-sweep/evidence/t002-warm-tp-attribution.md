@@ -1628,3 +1628,47 @@ Python 侧 `load_explicit_profile` 仍要求两 provider、两 turn。
 **R2 仍不可完成**，且真实成本高于我此前的估计：至少 5 处 C++ 参数化（其中两处是
 fail-closed 的显式拒绝）加 Python 侧的 profile 解析限制。**本轮的两处改动不足以跑 4 rank，
 也未尝试 4 rank 部署。**
+
+## 一次操作事故与恢复（本轮，必须记录）
+
+本轮为了确认 11 个 `tp-tests` 失败是否由我的改动引起，用了
+`git stash push <两个文件>` 暂存改动、重建基线、再 `git stash pop` 恢复。
+
+**`git stash pop` 弹出的是别人先前留下的 stash，不是我的那条**：
+
+```
+stash@{0}: On Experimental: Experimental original tracked state before merging Specs 251 and 252
+```
+
+结果是 **64 个文件进入冲突状态**（UU/AA/DU），包括 `AGENTS.md`、`ProviderRoleWorker.cpp`、
+`NativeOnnxRecipeAssembler.cpp` 等与本 Spec 无关的文件。
+
+### 恢复过程
+
+| 步骤 | 处理 |
+| --- | --- |
+| 60 个 `UU`/`AA`/`UD` | `git checkout HEAD -- <file>` 逐个恢复 |
+| 4 个 `DU`（HEAD 中本就删除） | `git rm --cached` 恢复删除语义并移除工作区文件 |
+| 1 个 `UA` + 3 个未跟踪文件 | 均为 stash 带入、HEAD 中不存在，移除 |
+| `NativeRequestEnvelope.cpp` 的 5 行改动 | 经 `git stash show --name-only stash@{0}` 确认来自该 stash，已 `checkout HEAD` 还原 |
+
+**stash 本身未被丢弃**（`git stash list` 仍有 7 条），别的工作未损失。
+
+### 恢复后核对
+
+| 项 | 结果 |
+| --- | --- |
+| 冲突文件数 | **0** |
+| `AGENTS.md` 冲突标记 | **0** |
+| 工作区剩余改动 | 3 项，均为本会话之前就存在的（`docs/NDNSFDI/` 两处与 `plan.md`），**未触碰** |
+| 我的两处代码改动 | 已在 `bcd352f47` 提交中，完好 |
+| `tp-tests` 重建 | 成功 |
+| `FourRankEqualSplitProjectsACompletePlan` | **No errors detected** |
+
+### 教训
+
+`git stash pop` 不带参数时弹出**最新一条**，而最新一条未必是自己刚 push 的。
+在多 stash 的仓库里必须显式指定 `stash@{n}`，或者更稳妥地用
+`git diff <file> > patch` + `git checkout HEAD -- <file>` 这种不改动 stash 栈的方式。
+
+**本轮的时间基本花在这起事故的恢复上，没有推进 R2。**
