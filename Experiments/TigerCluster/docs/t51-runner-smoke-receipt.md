@@ -27,4 +27,12 @@ Tail:
 {"text":"\n","tokens":[201],"promptTokens":1}
 ```
 
+Raw evidence files and their hashes are under
+`Experiments/TigerCluster/evidence/t51-runner-smoke/`:
+
+- `sacct.txt` — the exact sacct output above;
+- `sbatch.sh` — the submitted script;
+- `log-summary.txt` — log sha256/size and tail;
+- `README.md` — source commands and per-file sha256.
+
 This is a standalone runner smoke, not an NDNSF Provider or T52 result.

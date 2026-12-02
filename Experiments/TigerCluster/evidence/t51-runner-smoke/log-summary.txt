@@ -1,0 +1,7 @@
+2d116077f778ea20467e5f47d3021753bdd78ac280a0eb307c4ca59cb316661a  /project/tma1/ndnsf-di/ndnsf-gguf-runner-315151.log
+548612 bytes
+sched_reserve:        CPU compute buffer size =    39.24 MiB
+sched_reserve: graph (pp bs=64, tg bs=1): nodes = 4950 / 4866, splits = 1 / 1, input objects = 5 / 5, input tensors = 20 / 20
+sched_reserve: reserve took 21.05 ms, sched copies = 1
+~llama_context:        CPU compute buffer size is  39.2414 MiB, matches expectation of  39.2414 MiB
+{"text":"\n","tokens":[201],"promptTokens":1}
