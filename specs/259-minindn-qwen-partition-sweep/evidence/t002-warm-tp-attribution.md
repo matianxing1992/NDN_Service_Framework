@@ -820,3 +820,62 @@ topology 声明与配置摘要为证。**
 ### 已恢复
 
 `two-provider.conf` 已改回 `delay=0.05ms bw=1000`，`git diff` 为空。
+
+## T004 R1/R2/R3 可行性核查（本轮，逐项到代码）
+
+对三行未完成的行，逐项查到代码层级，结论如下。
+
+### R1（2 rank 3:1 非等分）—— 算法层不支持
+
+`native-qwen-tensor-split.cpp:134-143` 的 `checkedPart` 强制等分：
+
+```cpp
+if (total % degree != 0) { ... }
+return total / degree;
+```
+
+`planQwenTensorSlices` 用 `rank * kvHeadsPerRank` 到 `(rank + 1) * kvHeadsPerRank` 划定每个
+rank 的区间，**没有任何参数能表达 3:1**。catalog 的 `splitter` 也没有 ratio/fraction 字段。
+
+**结论：R1 不是配置问题，需要改 splitter 的分区算法。**
+
+### R2（4 rank 等分）—— 数值上可行，但需新增 catalog 变体
+
+整除条件满足：
+
+| degree | kvHeads 8 | ffn 3072 |
+| ---: | --- | --- |
+| 2 | 8/2 = 4 | 3072/2 = 1536 |
+| **4** | **8/4 = 2** | **3072/4 = 768** |
+
+但生成器在 `prepare-native-deployment.py:1299` 硬编码了形状：
+
+```python
+if tensor_parallel and provider_count == 2 and splitter["tensor_degrees"] == [2] ...
+```
+
+要跑 4 rank 需要同时满足：`provider_count = 4`、`tensor_degrees = [4]`、
+`rank_artifact_digests_by_role` 覆盖 4 个 rank、4 节点 topology。
+**其中 rank artifact 摘要需按新切分重算**，这是实质性的生成器与 catalog 扩展。
+
+### R3（Hybrid：前 14 层 TP，后 14 层单 rank）—— 需 splitter 支持混合 degree
+
+`layer_ranges` 当前是 `[[0, 28]]` 单段。R3 需要 `[[0,14], [14,28]]` 且两段用不同
+`tensor_degrees`，而 splitter 的 `degree` 是每次 plan 的单一标量。
+**这需要按 stage 传 degree 的能力，当前不存在。**
+
+## 结论
+
+| 行 | 阻塞性质 | 与 T001–T003 相比的工作量 |
+| --- | --- | --- |
+| R1 | **算法**：需支持非等分分区 | 改 splitter + 重算 artifact，风险高（影响所有 TP 正确性） |
+| R2 | **生成器**：需 4 rank catalog 变体 + 4 节点 topology | 中等，但需重算 rank 摘要 |
+| R3 | **算法**：需按 stage 混合 degree | 高，同上且牵涉 stage 交接语义 |
+
+三行都不是"改个配置"能完成的。按 Spec 的许可：
+
+> 若生产入口或机器资源限制阻断某行，保留首个阻断和该行的未完成状态，不用其他 rank 数代填。
+
+**R1/R3 属于算法能力缺口（非资源），R2 属于生成器缺口。**三轮已完成的 R0/R4/R5/R6
+覆盖了布局不变时的网络敏感性，这是 T004 最有信息量的部分；R1/R2/R3 要回答的是
+"布局变化时是否同样成立"，在没有扩生成器的情况下无法回答，**不用其他配置代填**。
