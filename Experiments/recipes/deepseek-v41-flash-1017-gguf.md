@@ -196,3 +196,17 @@ The runner's `--serve` mode (stdin token lines, stdout `uint32 count + float32`
 logits) is wrapped by `GgufServeBackend`. A fake server test covers two requests
 over one child process, so the NDNSF boundary can keep the model/context alive
 instead of reloading per request. The real model serve job is still pending.
+
+## Native runner smoke (Tiger, 2026-12-02)
+
+Slurm `315151` on `itiger08` completed with exit 0 after 20:17 and
+`MaxRSS=135,345,228 KiB`:
+
+```
+{"text":"\n","tokens":[201],"promptTokens":1}
+```
+
+This is the standalone `ndnsf-di-gguf-runner` prototype against the real
+six-shard model, CPU-only (`-ngl 0`). It proves the native runner can load and
+execute the frozen GGUF; it is not yet an NDNSF Provider result, and generation
+quality/rate are not qualified by this one-token run.
