@@ -1,5 +1,6 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-expert-cache.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-expert-supply.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-logits-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeServiceManifest.hpp"
@@ -860,6 +861,50 @@ BOOST_AUTO_TEST_CASE(ConcurrentExpertAcquiresCoalesceToOneRead)
   const auto stats = cache.stats();
   BOOST_CHECK_EQUAL(stats.misses, 1u);
   BOOST_CHECK_EQUAL(stats.hits, static_cast<std::uint64_t>(leases.size() - 1));
+}
+
+BOOST_AUTO_TEST_CASE(ExpertSupplyServesNvmeHostAndDeviceTiers)
+{
+  struct FakeDevice final : GgufExpertDevice
+  {
+    std::size_t uploads = 0;
+    GgufExpertBytes upload(const std::vector<std::uint8_t>& bytes) override
+    {
+      ++uploads;
+      return std::make_shared<const std::vector<std::uint8_t>>(bytes);
+    }
+  };
+  TempDirectory directory;
+  const auto path = directory.path("supply.gguf");
+  writeFile(path, makeShard({{"blk.0.ffn_gate_exps.weight", {256, 2, 4},
+                             static_cast<std::uint32_t>(GgufTensorType::IQ2_XXS), 0}},
+                            false, 3, 1024));
+  const auto index = nativeReadGgufShardIndex(path);
+  {
+    std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+    BOOST_REQUIRE(file);
+    for (std::uint64_t expert = 0; expert < 4; ++expert) {
+      file.seekp(static_cast<std::streamoff>(index.dataOffset + expert * 132));
+      const auto fill = static_cast<char>('A' + expert);
+      file.write(&fill, 1);
+    }
+  }
+  GgufExpertCache cache(path, index, 4096);
+  auto device = std::make_shared<FakeDevice>();
+  GgufExpertSupply supply(path, index, cache, device);
+  const auto nvme = supply.acquire("blk.0.ffn_gate_exps.weight", 1,
+                                   GgufExpertTier::NVME);
+  const auto host = supply.acquire("blk.0.ffn_gate_exps.weight", 1,
+                                   GgufExpertTier::HOST);
+  const auto deviceBytes = supply.acquire("blk.0.ffn_gate_exps.weight", 1,
+                                          GgufExpertTier::DEVICE);
+  BOOST_REQUIRE(nvme && host && deviceBytes);
+  BOOST_CHECK_EQUAL((*nvme)[0], 'B');
+  BOOST_CHECK_EQUAL_COLLECTIONS(nvme->begin(), nvme->end(),
+                                host->begin(), host->end());
+  BOOST_CHECK_EQUAL_COLLECTIONS(nvme->begin(), nvme->end(),
+                                deviceBytes->begin(), deviceBytes->end());
+  BOOST_CHECK_EQUAL(device->uploads, 1u);
 }
 
 BOOST_AUTO_TEST_CASE(MaterialIndexFileReopensAndRejectsTampering)
