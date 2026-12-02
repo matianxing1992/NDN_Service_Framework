@@ -578,3 +578,40 @@ Interest 数**少于**对象数，说明同一 Interest 覆盖多个对象（分
 
 按 SC-003 括注（"未达到目标保留实测和瓶颈，持续诊断"），T003 应记录为**归因完成、
 优化目标未达成**，而非继续尝试无证据的改动。T004 的复测矩阵应以此归因为基线解释。
+
+## T004 复测矩阵的可行性核查（本轮）
+
+Spec 的 R0–R6 逐行核对了现有生成能力：
+
+| 行 | 布局 / 网络 | 生成能力 | 结论 |
+| --- | --- | --- | --- |
+| **R0** | 2 rank 1:1，常规网络 | `qwen06b-tp-cpu` + `two-provider.conf` | **已完成**（T002 的四轮运行即 R0） |
+| R1 | 2 rank **3:1** | `tensorDegree: 2` 固定、`providers: 2` 固定，无非等分入口 | **需扩生成器** |
+| R2 | **4 rank**，四个 Provider | 同上，且 `two-provider.conf` 硬编码两节点 | **需扩生成器** |
+| R3 | Hybrid（前 14 层 TP，后 14 层单 rank） | `qwen06b-pp-cpu.json` 只有 PP 与单 Provider 变体，无 Hybrid | **需新增 profile** |
+| R4 | R0 + 接入链路 10 Mbps | `two-provider.conf` 的 `bw=` 可改，但文件在 `PREPARATION_RESOURCES` 里、受哈希校验 | **需改源码并重装** |
+| R5 | R0 + 10 ms 单向 | 同上（`delay=`） | **需改源码并重装** |
+| R6 | R0 + 0.1% 丢包 | topology 语法是否支持 `loss=` 未验证 | **需先验证语法** |
+
+### 已确认的两个具体障碍
+
+1. **改安装副本会被哈希拒绝**：
+
+```
+DEPLOYMENT_INSTALLED_FILE_MISMATCH:
+  /usr/local/share/ndnsf/Experiments/fixtures/native-deployment/two-provider.conf
+```
+
+生成器对 `PREPARATION_RESOURCES` 里的每个文件做摘要校验，所以 R4–R6 必须在源码树改并重装
+（每次约 15 分钟），不能就地改。
+
+2. **`--local-profile-file` 不是替代路径**：它要求 fixture 恰好 2 轮
+（`DEPLOYMENT_LOCAL_PROFILE_REQUIRES_TWO_FROZEN_TURNS`），与本次的四轮序列冲突。
+
+### 结论
+
+T004 的 7 行里，**1 行已完成（R0）**，其余 6 行都需要生成器扩展或 profile 新增，
+工作量与 T001–T003 相当。本轮实际提交的只有这一份可行性核查，没有伪造任何一行的数据。
+
+下一轮的选择需要明确：是投入扩展生成器跑完 R1–R6，还是把 T004 范围收缩为"R0 已完成，
+其余行记录为需扩生成器的阻塞"。
