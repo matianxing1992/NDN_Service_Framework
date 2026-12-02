@@ -569,6 +569,15 @@ readPipelineGraph(const GgufShardIndex& index)
     {"deepseek41.expert_gating_func", &graph.moeRouting.gatingFunction},
     {"deepseek41.expert_group_count", &graph.moeRouting.groupCount},
     {"deepseek41.expert_group_used_count", &graph.moeRouting.usedGroupCount},
+    {"deepseek41.attention.head_count", &graph.windowAttention.heads},
+    {"deepseek41.attention.head_count_kv", &graph.windowAttention.kvHeads},
+    {"deepseek41.attention.key_length", &graph.windowAttention.keyWidth},
+    {"deepseek41.attention.value_length", &graph.windowAttention.valueWidth},
+    {"deepseek41.attention.q_lora_rank", &graph.windowAttention.queryRank},
+    {"deepseek41.attention.output_group_count", &graph.windowAttention.outputGroups},
+    {"deepseek41.attention.output_lora_rank", &graph.windowAttention.outputRank},
+    {"deepseek41.attention.sliding_window", &graph.windowAttention.window},
+    {"deepseek41.rope.dimension_count", &graph.windowAttention.rotaryWidth},
     {"deepseek41.attention.indexer.candidate_block_size", &candidateBlockSize},
     {"deepseek41.attention.indexer.candidate_top_k_blocks", &candidateTopK},
   };
@@ -580,6 +589,12 @@ readPipelineGraph(const GgufShardIndex& index)
         fail("GGUF_PIPELINE_GRAPH_MOE_PARAMETER", key);
       return value;
     };
+    if (key == "deepseek41.rope.freq_base") {
+      if (type != 6)
+        fail("GGUF_PIPELINE_GRAPH_METADATA_TYPE", key);
+      graph.windowAttention.rotaryBase = asFloat(reader.readNumber<std::uint32_t>());
+      return true;
+    }
     if (key == "deepseek41.attention.layer_norm_rms_epsilon" ||
         key == "deepseek41.hyper_connection.epsilon") {
       if (type != 6)

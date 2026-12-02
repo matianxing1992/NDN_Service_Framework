@@ -256,6 +256,20 @@ accepts FP32 hidden and little-endian uint32 token and history files.
 ndnsf-di-gguf-expert-probe --cpu-engram INDEX PIN LAYER POSITION HIDDEN TOKENS HISTORY OUT_HIDDEN
 ```
 
+`GgufCpuSwa` binds the window, head geometry, RoPE and eight attention
+tensors to the pinned role. It runs the uncompressed text attention path
+with FP16 KV storage and FP32 value accumulation. It returns the output
+and a candidate KV tail of at most `window - 1` rows. The caller owns commit
+and keeps the prior state available if the layer fails. The diagnostic
+consumes successive FP32 input chunks from position zero:
+
+```bash
+ndnsf-di-gguf-expert-probe --cpu-swa INDEX PIN LAYER OUT_ATTENTION PREFILL [DECODE ...]
+```
+
+Use layer 0 or 1 for the frozen 1017 publication. Layers with compressed KV
+require their own KV and index owners and are rejected by this entry.
+
 ## Route assessment: why not GGUF -> ONNX
 
 Checked 2026-12-02 against maintained sources:

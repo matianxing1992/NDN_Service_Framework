@@ -5,6 +5,7 @@
 #ifdef NDNSF_DI_GGUF_EXPERT_PROBE_CPU
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-expert.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-layer.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-swa.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 
@@ -124,6 +125,27 @@ runCpuEngram(char* argv[])
   writeFloats(argv[9], result);
 }
 
+void
+runCpuSwa(int argc, char* argv[])
+{
+  const auto layer = std::stoull(argv[4]);
+  GgufCpuSwa evaluator(openMaterial(argv, layer), 256U << 20, 2);
+  GgufSwaState state;
+  std::vector<float> output;
+  for (int index = 6; index < argc; ++index) {
+    const auto chunk = readValues<float>(argv[index]);
+    constexpr auto MAX_FLOATS = (4U << 20) / sizeof(float);
+    if (chunk.size() > MAX_FLOATS - output.size())
+      throw std::invalid_argument("CPU attention probe exceeds the total input budget");
+    auto result = evaluator.run(layer, state.nextPosition(), chunk, state);
+    state = std::move(result.nextState);
+    output.insert(output.end(), result.output.begin(), result.output.end());
+  }
+  writeFloats(argv[5], output);
+  std::printf("tokens %llu retained_rows %zu\n",
+              static_cast<unsigned long long>(state.nextPosition()), state.retainedRows());
+}
+
 } // namespace
 #endif
 
@@ -132,6 +154,14 @@ main(int argc, char** argv)
 {
   try {
 #ifdef NDNSF_DI_GGUF_EXPERT_PROBE_CPU
+    if (argc > 1 && std::string_view(argv[1]) == "--cpu-swa") {
+      if (argc < 7) {
+        std::fprintf(stderr, "usage: %s --cpu-swa INDEX PIN LAYER OUTPUT CHUNK [CHUNK...]\n", argv[0]);
+        return 2;
+      }
+      runCpuSwa(argc, argv);
+      return 0;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--cpu-engram") {
       if (argc != 10) {
         std::fprintf(stderr, "usage: %s --cpu-engram INDEX PIN LAYER POSITION HIDDEN "

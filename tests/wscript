@@ -1088,7 +1088,8 @@ def build(bld):
         bld.path.parent.ant_glob(
             'NDNSF-DistributedInference/cpp/adapters/qwen/*.cpp') + \
         bld.path.parent.ant_glob(
-            'NDNSF-DistributedInference/cpp/adapters/deepseek/*.cpp') + \
+            'NDNSF-DistributedInference/cpp/adapters/deepseek/*.cpp',
+            excl='**/gguf-cpu-*.cpp') + \
         bld.path.parent.ant_glob(
             'NDNSF-DistributedInference/cpp/adapters/wan/*.cpp')
 
@@ -2327,7 +2328,7 @@ def build(bld):
                             # their adapter closure; the spec235 merge added the cases after
                             # the last aggregate build.
                             'NDNSF-DistributedInference/cpp/adapters/wan/*.cpp',
-                        ]) +
+                        ], excl='**/gguf-cpu-*.cpp') +
                         [bld.path.parent.find_node('examples/DI_NetworkProbeCalibration.cpp'),
                          # The ONNX reference oracle is a library (no `main`), and one unit case
                          # calls its validator directly. Two other targets already compile it.

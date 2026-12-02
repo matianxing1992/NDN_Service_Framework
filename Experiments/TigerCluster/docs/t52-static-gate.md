@@ -38,8 +38,11 @@ Available real evidence:
 - The CPU decoder layer wrapper now uses the authenticated mHC and RMS
   weights on both sides of the attention boundary. It returns the hidden
   and FFN pre-mix required by the next layer. It applies the pinned text
-  Engram operation before mHC on layers that declare it. Native attention,
-  KV state and protected token history still need stage integration.
+  Engram operation before mHC on layers that declare it.
+- The installed CPU diagnostic checks sliding-window attention on the real
+  layer 0 tensors and compares prefill/decode with an independent reference.
+  A bounded local KV tail survives a chunk boundary. Compressed attention,
+  stage-owned KV commit and protected token history remain open.
 
 Missing hop:
 

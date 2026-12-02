@@ -262,6 +262,20 @@ struct GgufMoeRouting
   std::optional<bool> normalizeWeights;
 };
 
+struct GgufWindowAttentionFacts
+{
+  std::uint32_t heads = 0;
+  std::uint32_t kvHeads = 0;
+  std::uint32_t keyWidth = 0;
+  std::uint32_t valueWidth = 0;
+  std::uint32_t queryRank = 0;
+  std::uint32_t outputGroups = 0;
+  std::uint32_t outputRank = 0;
+  std::uint32_t window = 0;
+  std::uint32_t rotaryWidth = 0;
+  float rotaryBase = 0;
+};
+
 struct GgufPipelineGraph
 {
   std::uint32_t hiddenSize = 0;
@@ -272,6 +286,7 @@ struct GgufPipelineGraph
   std::vector<float> routedExpertClamps;
   std::vector<float> sharedExpertClamps;
   GgufMoeRouting moeRouting;
+  GgufWindowAttentionFacts windowAttention;
   float rmsEpsilon = 0;
   float hyperConnectionEpsilon = 0;
   std::uint32_t sinkhornIterations = 0;

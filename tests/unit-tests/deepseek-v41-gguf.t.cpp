@@ -6,6 +6,7 @@
 #ifdef NDNSF_TEST_GGUF_CPU_EXPERT
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-expert.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-layer.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-swa.hpp"
 #endif
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ModelPreparationCache.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
@@ -201,13 +202,14 @@ makePipelineMetadata(const std::vector<std::uint32_t>& ratios,
                      const std::vector<std::uint32_t>& indexSources,
                      std::int32_t candidate = -1,
                      std::optional<std::size_t> blockCount = {},
-                     bool expertClamp = false, bool withEngram = false)
+                     bool expertClamp = false, bool withEngram = false,
+                     bool withWindowAttention = false)
 {
   Bytes bytes;
   bytes.raw("GGUF");
   bytes.u32(3);
   bytes.u64(0);
-  bytes.u64((expertClamp ? 23 : 11) + (withEngram ? 9 : 0));
+  bytes.u64((expertClamp ? 23 : 11) + (withEngram ? 9 : 0) + (withWindowAttention ? 10 : 0));
   bytes.string("deepseek41.block_count");
   bytes.scalar(4, blockCount.value_or(ratios.size()));
   bytes.string("deepseek41.context_length");
@@ -275,6 +277,22 @@ makePipelineMetadata(const std::vector<std::uint32_t>& ratios,
       bytes.string("deepseek41." + key);
       bytes.scalar(4, value);
     }
+  }
+  if (withWindowAttention) {
+    for (const auto& [key, value] : std::map<std::string, std::uint32_t>{
+           {"attention.head_count", 2}, {"attention.head_count_kv", 1},
+           {"attention.key_length", 32}, {"attention.value_length", 32},
+           {"attention.q_lora_rank", 8}, {"attention.output_group_count", 2},
+           {"attention.output_lora_rank", 8}, {"attention.sliding_window", 3},
+           {"rope.dimension_count", 8}}) {
+      bytes.string("deepseek41." + key);
+      bytes.scalar(4, value);
+    }
+    const float base = 10000.0f;
+    std::uint32_t bits;
+    std::memcpy(&bits, &base, sizeof(bits));
+    bytes.string("deepseek41.rope.freq_base");
+    bytes.scalar(6, bits);
   }
   while (bytes.value.size() % 32 != 0)
     bytes.value.push_back(0);
@@ -1348,6 +1366,98 @@ BOOST_AUTO_TEST_CASE(CpuExpertRunsThePinnedTripletFromColdAndCachedWeights)
     [](const auto& error) { return std::string(error.what()).find("GGUF_BLOCK_DIGEST_MISMATCH") == 0; });
   BOOST_CHECK_EXCEPTION(layer.runMoe(0, input, GgufExpertTier::NVME), std::runtime_error,
     [](const auto& error) { return std::string(error.what()).find("GGUF_BLOCK_DIGEST_MISMATCH") == 0; });
+}
+
+BOOST_AUTO_TEST_CASE(CpuSlidingWindowKeepsOnlyCausalRowsAndDoesNotMutatePriorState)
+{
+  TempDirectory directory;
+  const auto metadata = directory.path("metadata.gguf");
+  const auto weights = directory.path("weights.gguf");
+  writeFile(metadata, makePipelineMetadata({0, 1}, {1}, {1}, -1, {}, true, false, true));
+  const std::vector<TensorSpec> tensors{
+    {"blk.0.attn_q_a.weight", {32, 8}, 0, 0},
+    {"blk.0.attn_q_a_norm.weight", {8}, 0, 1024},
+    {"blk.0.attn_q_b.weight", {8, 64}, 0, 1056},
+    {"blk.0.attn_kv.weight", {32, 32}, 0, 3104},
+    {"blk.0.attn_kv_a_norm.weight", {32}, 0, 7200},
+    {"blk.0.attn_sinks.weight", {2}, 0, 7328},
+    {"blk.0.attn_output_a.weight", {32, 16}, 0, 7360},
+    {"blk.0.attn_output_b.weight", {16, 32}, 0, 9408}};
+  constexpr std::size_t DATA_BYTES = 11456;
+  auto bytes = makeShard(tensors, false, 3, DATA_BYTES);
+  const auto store = [&](std::size_t tensor, std::size_t item, float value) {
+    std::memcpy(bytes.data() + bytes.size() - DATA_BYTES + tensors[tensor].offset +
+                item * sizeof(float), &value, sizeof(value));
+  };
+  for (std::size_t row = 0; row < 32; ++row) {
+    store(3, 32 * row + row, 1.0f);
+    store(4, row, 1.0f);
+  }
+  store(5, 1, std::log(2.0f));
+  store(6, 0, 1.0f);
+  store(6, 32 * 8, 1.0f);
+  store(7, 0, 1.0f);
+  store(7, 16 + 8, 1.0f);
+  writeFile(weights, bytes);
+  const auto inventory = nativeGgufMaterialIndexJson({metadata, weights});
+  const auto index = directory.path("index.json");
+  std::ofstream(index) << inventory;
+  const auto pin = nativePlanningDigest(inventory);
+  auto role = std::make_shared<NativeSelectionRoleV3>();
+  role->layerEnd = 2;
+  role->ggufMaterialIndexDigest = pin;
+  const auto material = std::make_shared<const GgufPipelineMaterials>(GgufPipelineMaterials{
+    role, nativeOpenPinnedGgufMaterialIndexFile(index, pin)});
+  GgufCpuSwa swa(material, 4U << 20, 2);
+  const std::vector<float> positive(32, 1.0f), negative(32, -1.0f);
+  auto four = positive;
+  four.insert(four.end(), positive.begin(), positive.end());
+  four.insert(four.end(), negative.begin(), negative.end());
+  four.insert(four.end(), negative.begin(), negative.end());
+  const auto all = swa.run(0, 0, four, {});
+  const auto prefill = swa.run(0, 0, std::vector<float>(four.begin(), four.begin() + 96), {});
+  BOOST_REQUIRE_EQUAL(all.output.size(), four.size());
+  BOOST_CHECK_EQUAL(prefill.nextState.nextPosition(), 3u);
+  BOOST_CHECK_EQUAL(prefill.nextState.retainedRows(), 2u);
+  const auto isError = [](const std::string& expected) {
+    return [expected](const std::exception& error) { return error.what() == expected; };
+  };
+  BOOST_CHECK_EXCEPTION(swa.run(0, 4, negative, prefill.nextState), std::invalid_argument,
+                        isError("GGUF_CPU_SWA_STATE"));
+  GgufCpuSwa differentMaterial(std::make_shared<const GgufPipelineMaterials>(*material),
+                               4U << 20, 2);
+  BOOST_CHECK_EXCEPTION(differentMaterial.run(0, 3, negative, prefill.nextState),
+                        std::invalid_argument, isError("GGUF_CPU_SWA_STATE"));
+  BOOST_CHECK_EXCEPTION(swa.run(1, 0, positive, {}), std::invalid_argument,
+                        isError("GGUF_CPU_SWA_LAYER"));
+  GgufCpuSwa undersized(material, 1024, 2);
+  BOOST_CHECK_EXCEPTION(undersized.run(0, 0, positive, {}), std::runtime_error,
+                        isError("GGUF_CPU_SWA_WORKSPACE"));
+  int calls = 0;
+  BOOST_CHECK_EXCEPTION(swa.run(0, 3, negative, prefill.nextState, [&] {
+    if (++calls == 13)
+      throw std::runtime_error("cancel attention");
+  }), std::runtime_error, isError("cancel attention"));
+  BOOST_CHECK_EQUAL(prefill.nextState.nextPosition(), 3u);
+  bytes.back() ^= 1;
+  writeFile(weights, bytes);
+  BOOST_CHECK_EXCEPTION(swa.run(0, 3, negative, prefill.nextState), std::runtime_error,
+    [](const auto& error) { return std::string(error.what()).find("GGUF_BLOCK_DIGEST_MISMATCH") == 0; });
+  bytes.back() ^= 1;
+  writeFile(weights, bytes);
+  const auto decode = swa.run(0, 3, negative, prefill.nextState);
+  BOOST_CHECK_EQUAL(decode.nextState.nextPosition(), 4u);
+  BOOST_CHECK_EQUAL(decode.nextState.retainedRows(), 2u);
+  const std::array<float, 4> sum{1.0f, 2.0f, 1.0f, -1.0f};
+  for (std::size_t token = 0; token < sum.size(); ++token) {
+    const auto rows = std::min<std::size_t>(token + 1, 3);
+    BOOST_CHECK_SMALL(all.output[32 * token] - sum[token] / (rows + 1), 1e-5f);
+    BOOST_CHECK_SMALL(all.output[32 * token + 1] - sum[token] / (rows + 2), 1e-5f);
+    for (std::size_t col = 0; col < 32; ++col) {
+      const auto part = token < 3 ? prefill.output[32 * token + col] : decode.output[col];
+      BOOST_CHECK_SMALL(all.output[32 * token + col] - part, 1e-6f);
+    }
+  }
 }
 #endif
 
