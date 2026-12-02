@@ -96,9 +96,11 @@ Missing hop:
 - **The first unqualified execution boundary is the CUDA-linked Provider
   candidate.** The maintained base and SIF builders now have a GGML CUDA path
   with locked compiler inputs, ELF closure checks, and an installed native
-  probe. The examined Tiger base seals `libcudart.so.12.9.79` and has no
-  cuBLAS or cuBLASLt SDK entries. A qualified parent with those shared libraries
-  is required by the GGML build. Device checks then have to demonstrate expert
+  probe. Job 315361 found a CUDA 13 ONNX Runtime Provider in the first inspected
+  CUDA 12 parent. The recovered base for Spec 272 has the verified NAC closure
+  and a CUDA 12 ONNX Runtime build, with `libcudart.so.12.8.90` identical to the
+  sealed toolkit's file. The GGML completion can add and seal the matching
+  cuBLAS pair in a new base. Device checks then have to demonstrate expert
   supply, execution and peak memory under the sealed resource profile.
 
 ## Gate 3 — all static issues closed

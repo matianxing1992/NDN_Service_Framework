@@ -77,9 +77,11 @@ For CUDA 12.8.1, verify the Linux x86-64 `cuda_nvcc`, `cuda_cccl`,
 assembling the toolkit. [CUDA 12.8.1 archive manifest](https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.8.1.json)
 
 The base builds GGML with CPU and CUDA backends linked into one registry.
-The parent SDK must already seal compatible `libcudart`, `libcublas`, and
-`libcublasLt` in its library directories. GGML resolves the same libraries
-at runtime. The expert configuration disables CUDA Graph capture, NCCL,
+The parent SDK must seal `libcudart`. Set `sealCublas` in the bundle lock to
+add the toolkit's missing `libcublas` and `libcublasLt` to that base. This action
+requires an exact match between the toolkit and parent `libcudart` digests.
+An existing cuBLAS pair must match the toolkit and is reused in place. The
+GGML backend resolves these sealed libraries at runtime. CUDA Graph capture, NCCL,
 CUDA FlashAttention, and virtual memory management. Build tools stay in job scratch.
 The app template enables Waf's GGML integration when the sealed base declares
 `ggmlCuda`. The installed payload must resolve `libggml-cuda` from the base

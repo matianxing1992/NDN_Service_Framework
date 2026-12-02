@@ -111,6 +111,37 @@ def test_ggml_cuda_requires_the_parents_sealed_runtime(monkeypatch, tmp_path):
         sdk.ggml_cuda_runtime(artifacts)
 
 
+def test_ggml_seals_cublas_only_for_matching_cudart(monkeypatch, tmp_path):
+    base, ort, toolkit = [tmp_path / name for name in ('base', 'ort', 'toolkit')]
+    for root, directory in [(base, 'lib'), (ort, 'lib'), (toolkit, 'lib64')]:
+        (root / directory).mkdir(parents=True)
+    monkeypatch.setattr(sdk, 'BASE', base)
+    monkeypatch.setattr(sdk, 'ORT_PREFIX', ort)
+    parent = ort / 'lib/libcudart.so.12'
+    source_runtime = toolkit / 'lib64/libcudart.so.12'
+    parent.write_bytes(b'parent runtime')
+    source_runtime.write_bytes(b'a different runtime')
+    artifacts = {str(parent): sdk.digest(parent)}
+    for soname in sdk.GGML_CUDA_SONAMES[1:]:
+        link = toolkit / 'lib64' / soname
+        library = link.with_suffix('.12.8.4.1')
+        library.write_bytes(soname.encode())
+        link.symlink_to(library.name)
+    with pytest.raises(ValueError, match='SDK_GGML_CUBLAS_RUNTIME_MISMATCH'):
+        sdk.seal_ggml_cublas(toolkit, artifacts)
+    assert not list((base / 'lib').iterdir())
+
+    source_runtime.write_bytes(parent.read_bytes())
+    links = sdk.seal_ggml_cublas(toolkit, artifacts)
+    assert set(links) == {str(base / 'lib' / name) for name in sdk.GGML_CUDA_SONAMES[1:]}
+    runtime = sdk.ggml_cuda_runtime(artifacts)
+    assert runtime['libcudart.so.12'] == parent
+    assert sdk.seal_ggml_cublas(toolkit, artifacts) == {}
+    (toolkit / 'lib64/libcublas.so.12').resolve().write_bytes(b'other cuBLAS')
+    with pytest.raises(ValueError, match='SDK_GGML_CUBLAS_EXISTING_MISMATCH:libcublas.so.12'):
+        sdk.seal_ggml_cublas(toolkit, artifacts)
+
+
 @pytest.mark.parametrize('conflict', ['repair_application_metadata', 'repair_framework_headers',
                                    'complete_nac_abe', 'complete_tokenizer_bridge',
                                    'dependency_bundle', 'wheel', 'nac_source_archive'])

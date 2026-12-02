@@ -583,6 +583,10 @@ if "ggmlCuda" in sdk_inventory:
     if links:
         verify_files({root + path: {"kind": "symlink", "target": target}
                       for path, target in links.items()}, (root,))
+    runtime_links = sdk_inventory["ggmlCuda"].get("runtimeSymlinks", {})
+    if runtime_links:
+        verify_files({path: {"kind": "symlink", "target": target}
+                      for path, target in runtime_links.items()}, ("/opt/ndn-base/lib/",))
     artifacts = {row.get("name"): row for row in metadata["artifacts"]}
     for name in ("provider", "distributedInference", "ggufExpertProbe"):
         row = artifacts.get(name, {})
