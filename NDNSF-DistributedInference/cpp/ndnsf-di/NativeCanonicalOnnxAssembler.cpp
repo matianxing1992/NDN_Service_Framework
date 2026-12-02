@@ -575,10 +575,8 @@ private:
 };
 
 std::filesystem::path
-makeStagingDirectory(const std::filesystem::path& cacheDir)
+makePrivateAssemblyDirectory(const std::filesystem::path& base)
 {
-  const auto base = cacheDir / ".staging";
-  std::filesystem::create_directories(base);
   std::string pattern = (base / "assembly-XXXXXX").string();
   std::vector<char> mutablePattern(pattern.begin(), pattern.end());
   mutablePattern.push_back('\0');
@@ -586,7 +584,15 @@ makeStagingDirectory(const std::filesystem::path& cacheDir)
   if (created == nullptr) {
     throw std::runtime_error("cannot create native assembly staging directory");
   }
-  const auto directory = std::filesystem::path(created);
+  return std::filesystem::path(created);
+}
+
+std::filesystem::path
+makeStagingDirectory(const std::filesystem::path& cacheDir)
+{
+  const auto base = cacheDir / ".staging";
+  std::filesystem::create_directories(base);
+  const auto directory = makePrivateAssemblyDirectory(base);
   markNativeArtifactStagingLease(directory);
   return directory;
 }
@@ -3523,7 +3529,31 @@ prepareNativeCanonicalOnnxRole(
       std::map<std::string, std::vector<std::string>> payloadsByObject;
       for (const auto& item : selectedObjects)
         payloadsByObject[item.second.dataName].push_back(item.first);
-      const auto spoolPath = rootPath / "material.spool";
+      std::filesystem::path spoolDirectory;
+      BOOST_SCOPE_EXIT_ALL(&spoolDirectory, &protectedRole) {
+        if (!spoolDirectory.empty()) {
+          std::error_code ignored;
+          // The protected lease owns wiping once a spool exists.
+          if (protectedRole) std::filesystem::remove(spoolDirectory, ignored);
+          else std::filesystem::remove_all(spoolDirectory, ignored);
+        }
+      };
+      auto eraseSpool = eraseProtectedSourceFile;
+      if (const char* scratch = std::getenv("NDNSF_DI_MATERIAL_SCRATCH_DIR");
+          scratch != nullptr && *scratch != '\0') {
+        const std::filesystem::path base(scratch);
+        if (!base.is_absolute() || !std::filesystem::is_directory(base) ||
+            std::filesystem::canonical(base) != base)
+          throw std::runtime_error("DI_CANONICAL_MATERIAL_SCRATCH_INVALID");
+        storeWhileAuthorized([&] { spoolDirectory = makePrivateAssemblyDirectory(base); });
+        if (protectedRole) {
+          eraseSpool = registerNativePlaintextDirectoryWithFileEraser(
+            *options.protectedRuntime, spoolDirectory,
+            "material-spool-" + spoolDirectory.filename().string());
+        }
+      }
+      const auto spoolPath = (spoolDirectory.empty() ? rootPath : spoolDirectory) /
+                             "material.spool";
       int spoolFd = -1;
       BOOST_SCOPE_EXIT_ALL(&spoolFd) {
         if (spoolFd >= 0) ::close(spoolFd);
@@ -3534,6 +3564,8 @@ prepareNativeCanonicalOnnxRole(
         if (spoolFd < 0)
           throw std::runtime_error("DI_CANONICAL_MATERIAL_SPOOL_CREATE_FAILED");
       });
+      if (!spoolDirectory.empty())
+        logAssemblyProgressLine(projection, "MATERIAL_SPOOL_CREATED", 0.25, 0, "job-scratch");
       ndn::util::Sha256 spoolHash;
       std::uint64_t spoolBytes = 0;
       std::size_t selectedMaterialIndex = 0;
@@ -3653,6 +3685,15 @@ prepareNativeCanonicalOnnxRole(
         spoolPath.string(), spoolBytes, "sha256:" + spoolDigest, spoolControl);
       for (auto& payload : canonicalSource.materialPayloads)
         payload.rangeSource = spoolOwner;
+      const auto releaseMaterialSpool = [&] {
+        // The materializer consumed these ranges. The runner owns its own sidecar.
+        std::vector<NativeCanonicalSource::MaterialPayload>{}.swap(canonicalSource.materialPayloads);
+        spoolOwner.reset();
+        storeWhileAuthorized([&] {
+          if (eraseSpool) eraseSpool(spoolPath);
+          else std::filesystem::remove(spoolPath);
+        });
+      };
       payloadsByObject.clear();
       selectedObjects.clear();
       canonicalSource.materialManifest = std::move(materialManifest);
@@ -3824,6 +3865,7 @@ prepareNativeCanonicalOnnxRole(
             0.76 + 0.12 * static_cast<double>(index + 1) / program.entries.size());
         }
 
+        releaseMaterialSpool();
         const auto inventory = encodeNativeSourceEntryFiles(entries);
         const auto modelName = root.get<std::string>("modelName", projection.plan.modelName);
         const auto modelDigest = root.get<std::string>("modelIdentityDigest", "");
@@ -4038,16 +4080,7 @@ prepareNativeCanonicalOnnxRole(
         canonicalSource.materializedInitializerDigest = derivedIdentity.initializerDigest;
         reportProgress("MODEL_TRANSFORMED", 0.8);
       }
-      // The file materializer consumed selected payloads and streamed large
-      // initializers into the independently owned sidecar. Release the input
-      // spool before deriving identity; it is not the runner's weight file.
-      std::vector<NativeCanonicalSource::MaterialPayload>{}.swap(
-        canonicalSource.materialPayloads);
-      spoolOwner.reset();
-      storeWhileAuthorized([&] {
-        if (eraseProtectedSourceFile) eraseProtectedSourceFile(spoolPath);
-        else std::filesystem::remove(spoolPath);
-      });
+      releaseMaterialSpool();
       canonicalSource.materialManifest.reset();
       // The selected sidecar supersedes any complete source initializer.
       // Keep only its range owner through parent identity admission; the

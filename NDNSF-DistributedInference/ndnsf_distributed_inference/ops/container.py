@@ -1018,6 +1018,9 @@ def execute(args):
         env.update({key: value for key, value in native_env.items()
                     if key not in ('PATH', 'LD_LIBRARY_PATH', 'PYTHONPATH')})
     env.update(PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1')
+    if large_data_mount and actor['kind'] == 'provider':
+        # The contained /tmp is backed by the actor's disk workdir below.
+        env['NDNSF_DI_MATERIAL_SCRATCH_DIR'] = '/tmp'
     if os.environ.get('SLURM_JOB_ID'):
         env['SLURM_JOB_ID'] = os.environ['SLURM_JOB_ID']
     if 'SLURM_STEP_ID' in os.environ:

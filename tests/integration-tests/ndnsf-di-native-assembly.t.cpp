@@ -2076,10 +2076,17 @@ BOOST_AUTO_TEST_CASE(Spec189MaterialConsumerFetchesOneSelectedBundle)
     }
     return result;
   };
+  const auto* scratchDirectory = std::getenv("NDNSF_DI_MATERIAL_SCRATCH_DIR");
+  const bool usesScratch = scratchDirectory != nullptr && *scratchDirectory != '\0';
+  const auto checkSpoolReleased = [&] (const std::string& cacheDir) {
+    BOOST_CHECK(spoolPaths(cacheDir).empty());
+    if (usesScratch) BOOST_CHECK(spoolPaths(scratchDirectory).empty());
+  };
   options.reportProgress = [&] (const std::string& phase, double) {
     if (phase != "MATERIAL_PAYLOAD_VERIFIED") return;
-    const auto paths = spoolPaths(options.cacheDir);
+    const auto paths = spoolPaths(usesScratch ? scratchDirectory : options.cacheDir);
     BOOST_REQUIRE_EQUAL(paths.size(), 1U);
+    if (usesScratch) BOOST_CHECK(spoolPaths(options.cacheDir).empty());
     observedSpoolBytes = std::max(observedSpoolBytes,
       static_cast<std::uint64_t>(std::filesystem::file_size(paths.front())));
   };
@@ -2091,7 +2098,7 @@ BOOST_AUTO_TEST_CASE(Spec189MaterialConsumerFetchesOneSelectedBundle)
   const auto prepared = prepareNativeCanonicalOnnxRole(fetchers, projection, options);
   BOOST_REQUIRE(std::filesystem::is_regular_file(prepared.path));
   BOOST_CHECK_EQUAL(observedSpoolBytes, selectedPayloadBytes);
-  BOOST_CHECK(spoolPaths(options.cacheDir).empty());
+  checkSpoolReleased(options.cacheDir);
   onnx::ModelProto assembledRole;
   const auto assembledBytes = readBytes(prepared.path);
   BOOST_REQUIRE(assembledRole.ParseFromArray(assembledBytes.data(),
@@ -2198,7 +2205,7 @@ BOOST_AUTO_TEST_CASE(Spec189MaterialConsumerFetchesOneSelectedBundle)
       return std::string(error.what()).find("material-bundle_DIGEST_MISMATCH") !=
              std::string::npos;
     });
-  BOOST_CHECK(spoolPaths(corruptOptions.cacheDir).empty());
+  checkSpoolReleased(corruptOptions.cacheDir);
   std::filesystem::remove_all(corruptOptions.cacheDir, cleanupError);
 
   bool cancelled = false;
@@ -2215,7 +2222,7 @@ BOOST_AUTO_TEST_CASE(Spec189MaterialConsumerFetchesOneSelectedBundle)
       return std::string(error.what()).find("DI_NATIVE_ASSEMBLY_CANCELLED") != std::string::npos;
     });
   BOOST_CHECK(cancelled);
-  BOOST_CHECK(spoolPaths(cancelledOptions.cacheDir).empty());
+  checkSpoolReleased(cancelledOptions.cacheDir);
   std::filesystem::remove_all(cancelledOptions.cacheDir, cleanupError);
   bool lateCancelled = false;
   auto lateOptions = options;
@@ -2230,7 +2237,7 @@ BOOST_AUTO_TEST_CASE(Spec189MaterialConsumerFetchesOneSelectedBundle)
       return std::string(error.what()).find("DI_NATIVE_ASSEMBLY_CANCELLED") != std::string::npos;
     });
   BOOST_CHECK(lateCancelled);
-  BOOST_CHECK(spoolPaths(lateOptions.cacheDir).empty());
+  checkSpoolReleased(lateOptions.cacheDir);
   BOOST_CHECK(spoolPaths(lateOptions.cacheDir, "model.onnx.data").empty());
   std::filesystem::remove_all(lateOptions.cacheDir, cleanupError);
   const auto expectReceiptRejected = [&](const NativeJson& receipt, std::string_view code) {
@@ -2265,7 +2272,7 @@ BOOST_AUTO_TEST_CASE(Spec189MaterialConsumerFetchesOneSelectedBundle)
       prepareNativeCanonicalOnnxRole(badFetchers, badProjection, badOptions), std::runtime_error,
       [&](const auto& error) { return std::string_view(error.what()).find(code) !=
                                       std::string_view::npos; });
-    BOOST_CHECK(spoolPaths(badOptions.cacheDir).empty());
+    checkSpoolReleased(badOptions.cacheDir);
     std::filesystem::remove_all(badOptions.cacheDir, cleanupError);
   };
   auto badReceipt = nativeParseJson(receiptText);

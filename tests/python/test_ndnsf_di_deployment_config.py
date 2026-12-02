@@ -4234,6 +4234,7 @@ def test_normalized_wrapper_scopes_actual_cpu_mounts_and_stages_exact_image(node
     assert item['host_env']['APPTAINER_TMPDIR'] == '/tmp'
     assert 'CUDA_VISIBLE_DEVICES=\n' in item['envfile']
     assert 'NDNSF_DEPLOYMENT_ACTOR_ID=p0\n' in item['envfile']
+    assert 'NDNSF_DI_MATERIAL_SCRATCH_DIR=/tmp\n' in item['envfile']
     assert Path(argv[-2]).read_bytes() == Path(config['platform']['sif']).read_bytes()
     assert any('SIF_STAGE_VERIFY_PASS' in path.read_text()
                for path in frozen.parent.glob('actors/p0/staging/*/*.log'))
@@ -4270,6 +4271,7 @@ def test_native_large_data_directory_uses_owned_budgeted_disk(node_container, ac
     assert session.parent == source.parent and session != source
     assert session.stat().st_uid == os.getuid() and session.stat().st_mode & 0o7777 == 0o700
     assert 'NDNSF_REQUEST_LARGE_DATA_DIR=' not in item['envfile']
+    assert 'NDNSF_DI_MATERIAL_SCRATCH_DIR=' not in item['envfile']
     before = container.cluster._check_budget(config)
     (source / 'publication.wire').write_bytes(b'x' * 1024)
     assert container.cluster._check_budget(config) == before + 1024
