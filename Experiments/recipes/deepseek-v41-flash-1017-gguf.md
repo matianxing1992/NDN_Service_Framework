@@ -108,3 +108,18 @@ Sources:
 - This binary is for an independent reference/oracle run on the same GGUF; it
   does not replace the NDNSF MoE runner or its role/epoch/authorization
   ownership.
+
+## Acquisition receipt (Tiger)
+
+2026-12-02. Target:
+`/project/tma1/ndnsf-di/models/deepseek-v41-flash-1017-gsq-rco-65d53bc8`.
+
+- `source/` contains the six real payload files listed above (248,834,257,920
+  bytes total).
+- `source-manifest.json` records exactly six files, their sizes and SHA-256; all
+  six hashes equal the frozen HF LFS oids in this recipe.
+- `READY` exists. The downloader verified every file's size and SHA-256 before
+  renaming it into `source/`.
+- The llama.cpp shard-6 link was created after the download:
+  `...-IQ2_XXS-00006-of-00006.gguf -> DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf`.
+- Log: `<target>/download.log`; project usage remained far below the 1 TB quota.
