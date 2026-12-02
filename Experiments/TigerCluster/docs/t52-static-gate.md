@@ -37,8 +37,9 @@ Available real evidence:
   includes only the routed ranges needed by those inputs.
 - The CPU decoder layer wrapper now uses the authenticated mHC and RMS
   weights on both sides of the attention boundary. It returns the hidden
-  and FFN pre-mix required by the next layer. Native attention, Engram and
-  KV state still need stage integration.
+  and FFN pre-mix required by the next layer. It applies the pinned text
+  Engram operation before mHC on layers that declare it. Native attention,
+  KV state and protected token history still need stage integration.
 
 Missing hop:
 

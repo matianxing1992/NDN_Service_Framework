@@ -1111,7 +1111,8 @@ def build(bld):
             di_source_groups.append((
                 'ndnsf-di-adapter-' + adapter + '-objects',
                 bld.path.ant_glob('NDNSF-DistributedInference/cpp/adapters/' + adapter + '/*.cpp',
-                                  excl=['**/gguf-cpu-expert.cpp', '**/gguf-cpu-layer.cpp'])))
+                                  excl=['**/gguf-cpu-expert.cpp', '**/gguf-cpu-layer.cpp',
+                                        '**/gguf-cpu-engram.cpp'])))
         # Instrumenting DI has to include its objects, not only the executable that links them:
         # a test binary built with -fsanitize adds no checks to code already compiled into a
         # shared library, so a defect inside the worker or the codec would stay invisible.
@@ -1129,7 +1130,8 @@ def build(bld):
             di_objects.append(bld.objects(
                 target='ndnsf-di-gguf-cpu-expert-objects',
                 source=['NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-expert.cpp',
-                        'NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-layer.cpp'],
+                        'NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-layer.cpp',
+                        'NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-engram.cpp'],
                 includes=['.', 'ndn-service-framework'],
                 use=di_compile_use + ' GGML_CPU_EXPERT',
                 cxxflags=['-fPIC'] + di_sanitize_cxxflags))

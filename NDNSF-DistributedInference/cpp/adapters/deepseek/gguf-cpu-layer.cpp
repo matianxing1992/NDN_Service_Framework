@@ -128,6 +128,12 @@ public:
     m_iterations = graph.sinkhornIterations;
     const auto& contract = *m_materials->contract;
     m_first = contract.layerBegin;
+    for (const auto layer : graph.engramLayers) {
+      if (layer >= contract.layerBegin && layer < contract.layerEnd)
+        m_engramLayers.push_back(layer);
+    }
+    if (!m_engramLayers.empty())
+      m_engram = std::make_unique<GgufCpuEngram>(m_materials, m_workspace, threads);
     std::map<std::string, Weight> tensors;
     for (const auto& shard : m_materials->shards) {
       for (const auto& tensor : shard.tensors)
@@ -155,7 +161,8 @@ public:
 
   GgufDecoderLayerState
   run(std::uint64_t layer, const GgufDecoderLayerState& input, GgufExpertTier tier,
-      const Attention& attention, const std::function<void()>& requireActive)
+      const Attention& attention, const std::function<void()>& requireActive,
+      const GgufTextTokenChunk* chunk)
   {
     const auto active = [&] {
       if (requireActive)
@@ -174,10 +181,15 @@ public:
     const auto tokens = input.hidden.size() / stride;
     if (input.preMix.size() != (layer == 0 ? 0 : tokens * STREAMS))
       throw std::invalid_argument("GGUF_CPU_LAYER_PRE_MIX");
+    const bool usesEngram = std::binary_search(m_engramLayers.begin(), m_engramLayers.end(), layer);
+    if (usesEngram && (!chunk || chunk->tokens.size() != tokens))
+      throw std::invalid_argument("GGUF_CPU_LAYER_ENGRAM_TOKENS");
     const auto& weights = m_layers[layer - m_first];
     // Two expanded hidden tensors, four collapsed tensors, two sets of mixes,
     // plus the largest verified weight read and its materialized FP32 copy.
-    const auto bytesPerToken = (2 * stride + 4 * m_hidden + 2 * MIX_COLS) * sizeof(float);
+    const auto expandedTensors = usesEngram ? 3 : 2;
+    const auto bytesPerToken = (expandedTensors * stride + 4 * m_hidden + 2 * MIX_COLS) *
+                               sizeof(float);
     const auto readBytes = (2 * MIX_COLS * stride + MIX_COLS + 3) * sizeof(float) + (1U << 20);
     if (m_workspace < readBytes || tokens > (m_workspace - readBytes) / bytesPerToken ||
         tokens > std::numeric_limits<std::size_t>::max() / bytesPerToken) {
@@ -186,15 +198,18 @@ public:
     requireFinite(input.hidden, "GGUF_CPU_LAYER_INPUT_NUMERICS");
     requireFinite(input.preMix, "GGUF_CPU_LAYER_INPUT_NUMERICS");
 
-    const auto attnMix = mix(input.hidden, weights.attention, active);
-    const auto attnInput = collapseAndNormalize(input.hidden, input.preMix, weights.attention,
+    auto augmented = usesEngram ? m_engram->run(layer, input.hidden, *chunk, requireActive)
+                                : std::vector<float>{};
+    const auto& layerInput = usesEngram ? augmented : input.hidden;
+    const auto attnMix = mix(layerInput, weights.attention, active);
+    const auto attnInput = collapseAndNormalize(layerInput, input.preMix, weights.attention,
                                                  active);
     auto attnOutput = attention(attnInput);
     active();
     if (attnOutput.size() != attnInput.size())
       throw std::invalid_argument("GGUF_CPU_LAYER_ATTENTION_SHAPE");
     requireFinite(attnOutput, "GGUF_CPU_LAYER_ATTENTION_NUMERICS");
-    const auto transformed = expand(input.hidden, attnOutput, attnMix, active);
+    const auto transformed = expand(layerInput, attnOutput, attnMix, active);
     auto ffnMix = mix(transformed, weights.ffn, active);
     const auto ffnInput = collapseAndNormalize(transformed, attnMix.pre, weights.ffn, active);
     const auto ffnOutput = m_expert.runMoe(layer, ffnInput, tier, requireActive);
@@ -308,6 +323,8 @@ private:
   float m_epsilon = 0;
   std::uint32_t m_iterations = 0;
   std::vector<Layer> m_layers;
+  std::vector<std::uint32_t> m_engramLayers;
+  std::unique_ptr<GgufCpuEngram> m_engram;
   std::mutex m_execution;
 };
 
@@ -325,9 +342,9 @@ GgufCpuDecoderLayer::~GgufCpuDecoderLayer() = default;
 GgufDecoderLayerState
 GgufCpuDecoderLayer::run(std::uint64_t layer, const GgufDecoderLayerState& input,
                          GgufExpertTier tier, const Attention& attention,
-                         const std::function<void()>& requireActive)
+                         const std::function<void()>& requireActive, const GgufTextTokenChunk* chunk)
 {
-  return m_impl->run(layer, input, tier, attention, requireActive);
+  return m_impl->run(layer, input, tier, attention, requireActive, chunk);
 }
 
 } // namespace ndnsf::di::deepseek

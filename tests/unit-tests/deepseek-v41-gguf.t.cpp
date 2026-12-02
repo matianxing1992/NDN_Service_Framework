@@ -201,13 +201,13 @@ makePipelineMetadata(const std::vector<std::uint32_t>& ratios,
                      const std::vector<std::uint32_t>& indexSources,
                      std::int32_t candidate = -1,
                      std::optional<std::size_t> blockCount = {},
-                     bool expertClamp = false)
+                     bool expertClamp = false, bool withEngram = false)
 {
   Bytes bytes;
   bytes.raw("GGUF");
   bytes.u32(3);
   bytes.u64(0);
-  bytes.u64(expertClamp ? 23 : 11);
+  bytes.u64((expertClamp ? 23 : 11) + (withEngram ? 9 : 0));
   bytes.string("deepseek41.block_count");
   bytes.scalar(4, blockCount.value_or(ratios.size()));
   bytes.string("deepseek41.context_length");
@@ -223,8 +223,12 @@ makePipelineMetadata(const std::vector<std::uint32_t>& ratios,
     bytes.u32(9);
     bytes.u32(type);
     bytes.u64(values.size());
-    for (const auto value : values)
-      bytes.u32(value);
+    for (const auto value : values) {
+      if (type == 10)
+        bytes.u64(value);
+      else
+        bytes.u32(value);
+    }
   };
   appendArray("deepseek41.attention.compress_ratios", 5, ratios);
   appendArray("deepseek41.attention.kv_source_layers", 4, kvSources);
@@ -258,6 +262,19 @@ makePipelineMetadata(const std::vector<std::uint32_t>& ratios,
     bytes.string("deepseek41.expert_weights_norm");
     bytes.u32(7);
     bytes.value.push_back(1);
+  }
+  if (withEngram) {
+    appendArray("deepseek41.ple.layers", 4, std::array{0u});
+    appendArray("deepseek41.ple.layer_multipliers", 10, std::array{3u, 5u});
+    appendArray("deepseek41.ple.head_offsets", 10, std::array{0u});
+    appendArray("deepseek41.ple.head_vocab_sizes", 10, std::array{7u});
+    appendArray("deepseek41.engram.token_map", 5, std::array{0u, 1u, 2u});
+    for (const auto& [key, value] : std::map<std::string, std::uint32_t>{
+           {"ple.ngram_size", 2}, {"ple.heads_per_ngram", 1},
+           {"embedding_length_per_layer_input", 32}, {"engram.pad_token_id", 0}}) {
+      bytes.string("deepseek41." + key);
+      bytes.scalar(4, value);
+    }
   }
   while (bytes.value.size() % 32 != 0)
     bytes.value.push_back(0);
@@ -1278,6 +1295,53 @@ BOOST_AUTO_TEST_CASE(CpuExpertRunsThePinnedTripletFromColdAndCachedWeights)
   BOOST_CHECK_EXCEPTION(decoder.run(0, initial, GgufExpertTier::HOST, [](const auto&) {
     return std::vector<float>{0.0f};
   }), std::invalid_argument, rejects("GGUF_CPU_LAYER_ATTENTION_SHAPE"));
+
+  const auto engramMetadata = directory.path("engram-metadata.gguf");
+  const auto engramWeights = directory.path("engram-weights.gguf");
+  writeFile(engramMetadata, makePipelineMetadata({0}, {}, {}, -1, 1, true, true));
+  const std::vector<TensorSpec> engramTensors{
+    {"blk.0.engram_kv.weight", {WIDTH, 5 * WIDTH}, 0, 0},
+    {"blk.0.engram_gate.weight", {WIDTH, 4}, 0, 5 * STRIDE},
+    {GGUF_ENGRAM_TABLE, {WIDTH, 7}, 20, 6 * STRIDE}};
+  constexpr std::size_t ENGRAM_DATA = 6 * STRIDE + 7 * 18;
+  auto memory = makeShard(engramTensors, false, 3, ENGRAM_DATA);
+  const auto payload = memory.size() - ENGRAM_DATA;
+  const float valueProjection = 1.0f;
+  std::memcpy(memory.data() + payload + 4 * STRIDE, &valueProjection, sizeof(valueProjection));
+  // Each row uses the same IQ4_NL scale. Row 3 decodes to 13; the rest to 1.
+  for (std::size_t row = 0; row < 7; ++row) {
+    const auto start = payload + 6 * STRIDE + row * 18;
+    memory[start + 1] = 0x3c;
+    std::fill_n(memory.begin() + start + 2, 16, row == 3 ? 0x99 : 0x88);
+  }
+  writeFile(engramWeights, memory);
+  const auto engramIndex = directory.path("engram-index.json");
+  const auto engramInventory = nativeGgufMaterialIndexJson({engramMetadata, weights, engramWeights});
+  std::ofstream(engramIndex) << engramInventory;
+  const auto engramPin = nativePlanningDigest(engramInventory);
+  auto engramRole = std::make_shared<NativeSelectionRoleV3>(*role);
+  engramRole->ggufMaterialIndexDigest = engramPin;
+  auto engramMaterial = std::make_shared<const GgufPipelineMaterials>(GgufPipelineMaterials{
+    engramRole, nativeOpenPinnedGgufMaterialIndexFile(engramIndex, engramPin)});
+  GgufCpuEngram engram(engramMaterial, 2 << 20, 2);
+  const std::vector<std::uint32_t> tokens{1}, empty, prior{2};
+  const GgufTextTokenChunk firstChunk{0, tokens, empty};
+  const auto augmented = engram.run(0, initial.hidden, firstChunk);
+  const auto afterPrior = engram.run(0, initial.hidden, {1, tokens, prior});
+  BOOST_REQUIRE_EQUAL(augmented.size(), initial.hidden.size());
+  BOOST_CHECK_NE(augmented[0], afterPrior[0]);
+  BOOST_CHECK_EQUAL(augmented[1], initial.hidden[1]);
+  BOOST_CHECK_EXCEPTION(engram.run(0, initial.hidden, {1, tokens, empty}),
+                        std::invalid_argument, rejects("GGUF_CPU_ENGRAM_TOKEN_HISTORY"));
+  GgufCpuDecoderLayer withEngram(engramMaterial, 8 * STRIDE, 2 << 20, 2 << 20, 2);
+  BOOST_CHECK_EXCEPTION(withEngram.run(0, initial, GgufExpertTier::HOST, preAttention),
+                        std::invalid_argument, rejects("GGUF_CPU_LAYER_ENGRAM_TOKENS"));
+  const auto zeroAttention = [](const auto& rows) { return std::vector<float>(rows.size()); };
+  const auto result = withEngram.run(0, initial, GgufExpertTier::HOST, zeroAttention, {},
+                                     &firstChunk);
+  const auto expected = decoder.run(0, {augmented, {}}, GgufExpertTier::HOST, zeroAttention);
+  BOOST_CHECK(result.hidden == expected.hidden);
+  BOOST_CHECK(result.preMix == expected.preMix);
   bytes.back() ^= 1;
   writeFile(weights, bytes);
   BOOST_CHECK_EXCEPTION(runner.run(0, 1, input, GgufExpertTier::NVME), std::runtime_error,

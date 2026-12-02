@@ -236,13 +236,24 @@ layer zero, the previous layer's `preMix [tokens,4]`. Its attention
 callback consumes normalized token rows. The wrapper uses the current
 attention pre-mix for the FFN, combines the residual streams on both
 sublayer exits and returns the transformed hidden plus the current FFN
-pre-mix. The stage supplies actual attention, applies local Engram before
-entry and owns KV updates and their commit. The CPU diagnostic can check
+pre-mix. The stage supplies actual attention and owns KV updates and their
+commit. The CPU diagnostic can check
 the wrapper with recorded attention rows:
 
 ```bash
 ndnsf-di-gguf-expert-probe --cpu-layer INDEX PIN LAYER HIDDEN PRE ATTENTION \
   OUT_HIDDEN OUT_PRE ATTENTION_INPUT
+```
+
+On layers with Engram, the CPU wrapper requires the current token IDs,
+their starting position, and the exact preceding n-gram tail from the stage
+owner. It applies Engram before building the attention mHC coefficients.
+The CPU Engram workspace must cover the quantized projection and all
+temporary row, projection and hidden buffers. The isolated Engram diagnostic
+accepts FP32 hidden and little-endian uint32 token and history files.
+
+```bash
+ndnsf-di-gguf-expert-probe --cpu-engram INDEX PIN LAYER POSITION HIDDEN TOKENS HISTORY OUT_HIDDEN
 ```
 
 ## Route assessment: why not GGUF -> ONNX

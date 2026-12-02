@@ -625,6 +625,11 @@ readPipelineGraph(const GgufShardIndex& index)
       graph.eosTokenId = reader.readNumber<std::uint32_t>();
       return true;
     }
+    if (key == "deepseek41.ple.layers") {
+      graph.engramLayers = readTypedMetadataArray<std::uint32_t>(
+        reader, type, 4, key, SCOPE, MAX_LAYERS, true);
+      return true;
+    }
     if (key == "deepseek41.attention.compress_ratios") {
       ratios = readTypedMetadataArray<std::int32_t>(reader, type, 5, key, SCOPE, MAX_LAYERS);
       return true;
@@ -683,6 +688,8 @@ readPipelineGraph(const GgufShardIndex& index)
   expandClamps(graph.sharedExpertClamps, uniformSharedClamp);
   if (graph.sharedExpertClamps.empty())
     graph.sharedExpertClamps = graph.routedExpertClamps;
+  if (!graph.engramLayers.empty() && !validSources(std::optional{graph.engramLayers}))
+    fail("GGUF_PIPELINE_GRAPH_ENGRAM_LAYERS", index.path);
 
   std::optional<std::uint32_t> kvSource;
   std::optional<std::uint32_t> indexSource;

@@ -20,14 +20,15 @@ namespace {
 using namespace ndnsf::di;
 using namespace ndnsf::di::deepseek;
 
-std::vector<float>
-readFloats(const char* inputPath)
+template<typename T>
+std::vector<T>
+readValues(const char* inputPath)
 {
   const auto inputBytes = std::filesystem::file_size(inputPath);
-  if (inputBytes % sizeof(float) || inputBytes > (4U << 20))
+  if (inputBytes % sizeof(T) || inputBytes > (4U << 20))
     throw std::invalid_argument("invalid CPU expert probe input size");
   std::ifstream source(inputPath, std::ios::binary);
-  std::vector<float> input(inputBytes / sizeof(float));
+  std::vector<T> input(inputBytes / sizeof(T));
   if (!source || (inputBytes != 0 &&
       !source.read(reinterpret_cast<char*>(input.data()), inputBytes)))
     throw std::runtime_error("CPU expert probe input read failed");
@@ -60,7 +61,7 @@ void
 runCpuExpert(char* argv[], bool moe)
 {
   const auto layer = std::stoull(argv[4]);
-  const auto input = readFloats(argv[moe ? 5 : 6]);
+  const auto input = readValues<float>(argv[moe ? 5 : 6]);
   GgufCpuExpert evaluator(openMaterial(argv, layer), 64U << 20, 64U << 20, 2);
   std::vector<float> result;
   if (moe) {
@@ -97,8 +98,8 @@ void
 runCpuLayer(char* argv[])
 {
   const auto layer = std::stoull(argv[4]);
-  const GgufDecoderLayerState input{readFloats(argv[5]), readFloats(argv[6])};
-  const auto attentionOutput = readFloats(argv[7]);
+  const GgufDecoderLayerState input{readValues<float>(argv[5]), readValues<float>(argv[6])};
+  const auto attentionOutput = readValues<float>(argv[7]);
   GgufCpuDecoderLayer evaluator(openMaterial(argv, layer), 64U << 20, 64U << 20, 16U << 20, 2);
   std::vector<float> attentionInput;
   const auto result = evaluator.run(layer, input, GgufExpertTier::NVME, [&](const auto& value) {
@@ -110,6 +111,19 @@ runCpuLayer(char* argv[])
   writeFloats(argv[10], attentionInput);
 }
 
+void
+runCpuEngram(char* argv[])
+{
+  const auto layer = std::stoull(argv[4]);
+  const auto begin = std::stoull(argv[5]);
+  const auto hidden = readValues<float>(argv[6]);
+  const auto tokens = readValues<std::uint32_t>(argv[7]);
+  const auto history = readValues<std::uint32_t>(argv[8]);
+  GgufCpuEngram engram(openMaterial(argv, layer), 160U << 20, 2);
+  const auto result = engram.run(layer, hidden, {begin, tokens, history});
+  writeFloats(argv[9], result);
+}
+
 } // namespace
 #endif
 
@@ -118,6 +132,15 @@ main(int argc, char** argv)
 {
   try {
 #ifdef NDNSF_DI_GGUF_EXPERT_PROBE_CPU
+    if (argc > 1 && std::string_view(argv[1]) == "--cpu-engram") {
+      if (argc != 10) {
+        std::fprintf(stderr, "usage: %s --cpu-engram INDEX PIN LAYER POSITION HIDDEN "
+                            "TOKENS HISTORY OUT_HIDDEN\n", argv[0]);
+        return 2;
+      }
+      runCpuEngram(argv);
+      return 0;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--cpu-layer") {
       if (argc != 11) {
         std::fprintf(stderr, "usage: %s --cpu-layer INDEX PIN LAYER HIDDEN PRE ATTENTION "

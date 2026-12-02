@@ -2,6 +2,7 @@
 #define NDNSF_DI_ADAPTERS_DEEPSEEK_GGUF_CPU_LAYER_HPP
 
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-expert.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-engram.hpp"
 
 namespace ndnsf::di::deepseek {
 
@@ -15,7 +16,7 @@ struct GgufDecoderLayerState
 /** CPU mHC, normalization and MoE for a GGUF decoder layer.
  *
  * The owning stage supplies attention on normalized [tokens,hidden] rows.
- * It applies any layer-local Engram before entry and owns KV mutation/commit.
+ * It supplies the token chunk for an Engram layer and owns KV mutation/commit.
  * An exception leaves the caller's input state untouched.
  */
 class GgufCpuDecoderLayer
@@ -30,7 +31,8 @@ public:
 
   GgufDecoderLayerState
   run(std::uint64_t layer, const GgufDecoderLayerState& input, GgufExpertTier tier,
-      const Attention& attention, const std::function<void()>& requireActive = {});
+      const Attention& attention, const std::function<void()>& requireActive = {},
+      const GgufTextTokenChunk* chunk = nullptr);
 
 private:
   class Impl;

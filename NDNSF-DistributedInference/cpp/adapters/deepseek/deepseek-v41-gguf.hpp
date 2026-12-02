@@ -275,6 +275,7 @@ struct GgufPipelineGraph
   float rmsEpsilon = 0;
   float hyperConnectionEpsilon = 0;
   std::uint32_t sinkhornIterations = 0;
+  std::vector<std::uint32_t> engramLayers;
 
   /** Reject a half-open stage with attention state owned by an earlier stage. */
   void
@@ -366,6 +367,10 @@ class GgufEngramIndex
 public:
   std::uint32_t rowWidth() const noexcept { return m_rowWidth; }
   std::uint32_t requiredTableRows() const noexcept { return m_requiredTableRows; }
+  std::uint32_t historyLength() const noexcept { return m_ngramSize - 1; }
+  std::uint64_t rowsPerToken() const noexcept
+  { return std::uint64_t(historyLength()) * m_headsPerOrder; }
+  const std::vector<std::uint32_t>& layers() const noexcept { return m_layers; }
 
   /** Emit rows in token, n-gram order, then head order. History is oldest first. */
   std::vector<std::uint32_t>

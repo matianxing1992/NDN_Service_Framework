@@ -1,13 +1,11 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-expert.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-graph.hpp"
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
-
-#include <ggml-cpu.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <exception>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -84,26 +82,6 @@ struct ShardSupply
 
   GgufExpertCache cache;
   GgufExpertSupply supply;
-};
-
-struct ComputeGuard
-{
-  const std::function<void()>& requireActive;
-  std::exception_ptr stopped;
-
-  static bool
-  check(void* context) noexcept
-  {
-    auto& guard = *static_cast<ComputeGuard*>(context);
-    try {
-      guard.requireActive();
-      return false;
-    }
-    catch (...) {
-      guard.stopped = std::current_exception();
-      return true;
-    }
-  }
 };
 
 } // namespace
@@ -495,16 +473,7 @@ private:
     up->data = upData.data();
     activation->data = activationData.data();
     down->data = result.data();
-    std::vector<std::uint8_t> scratch(plan.work_size);
-    plan.work_data = scratch.data();
-    ComputeGuard guard{requireActive, {}};
-    if (requireActive) {
-      plan.abort_callback = ComputeGuard::check;
-      plan.abort_callback_data = &guard;
-    }
-    const auto status = ggml_graph_compute(graph, &plan);
-    if (guard.stopped)
-      std::rethrow_exception(guard.stopped);
+    const auto status = computeGgufCpuGraph(graph, plan, requireActive);
     if (status != GGML_STATUS_SUCCESS ||
         !std::all_of(result.begin(), result.end(), [](float x) { return std::isfinite(x); })) {
       throw std::runtime_error("GGUF_CPU_EXPERT_EXECUTION");
