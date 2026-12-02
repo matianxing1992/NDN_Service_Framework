@@ -969,6 +969,22 @@ validateCheckpoint(const fs::path& operation, const fs::path& referenceFile,
     const auto path = externalReceipt.at("workstation_evidence").get<std::string>();
     readExternalCpuProvider(observed, externalRequesterFile.parent_path() / path, *cpu,
                             requester, storageLimit, statisticsLimit);
+    // The numerical comparison also covers this edge, but the workstation CPU
+    // UMT5 to Tiger CUDA DiT handoff must be visible as a real NDN transfer.
+    const auto transferred = [&](const std::string& from, const std::string& to) {
+      std::set<std::string> sent, received;
+      for (const auto& [key, names] : observed.traces.at(from).sent)
+        sent.insert(names.begin(), names.end());
+      for (const auto& [key, names] : observed.traces.at(to).received)
+        received.insert(names.begin(), names.end());
+      return std::any_of(sent.begin(), sent.end(),
+                         [&](const std::string& name) { return received.count(name) != 0; });
+    };
+    bool delivered = false;
+    for (const auto& stage : mode.at("dit").at("stages"))
+      for (const auto& role : stage)
+        delivered |= transferred(identity, placement.at(role.get<std::string>()));
+    require(delivered, "missing workstation UMT5 to CUDA DiT delivery");
   }
   const fs::path clip = options.at("output_directory").get<std::string>();
   const auto manifestWire = readFile(clip / "manifest.json");
