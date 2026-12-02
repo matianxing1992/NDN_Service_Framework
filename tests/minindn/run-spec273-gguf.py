@@ -4,7 +4,6 @@
 import argparse
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -443,53 +442,91 @@ def run_network(args, output, work, commands, environments, invocations, config,
             if any(doc["schema"] != "ndnsf-di-kv-complete-v1" or
                    doc["provider"] != BASE + "/" + actor for doc in documents):
                 raise RuntimeError(f"unexpected capture identity for {role}")
-            captures[role] = [doc["record"] for doc in documents]
+            captures[role] = destination
+            for doc in documents:
+                record = doc["record"]
+                row = next(row for row in receipt["rounds"] if row["requestId"] == record["requestId"])
+                field = "publishedDataName" if role == "Stage0" else "receivedDataName"
+                if record["gguf"][field] != row["activationDataNames"][record["inferenceEpoch"]]:
+                    raise RuntimeError("candidate record differs from the observed protected object")
+        policy, reference = prepare_oracle_comparison(output, oracle, receipt)
         for row in receipt["rounds"]:
-            verify_epoch_capture(row, captures, oracle, receipt)
+            final = output / (row["round"] + ".final.json")
+            shutil.copyfile(work / (row["round"] + ".json"), final)
+            compared = json.loads(invoke([commands["compare"], policy, reference,
+                captures["Stage0"], captures["Stage1"], final, row["requestId"]],
+                environments["user"]))
+            if not compared["matched"] or compared["matchedEpochs"] != len(oracle["tokenIds"]):
+                raise RuntimeError("native candidate comparison missed an epoch")
+            row["validatedEpochCaptures"] = compared["matchedEpochs"]
+            row["comparisonPolicyDigest"] = compared["policyDigest"]
+        first = receipt["rounds"][0]
+        verify_oracle_rejections(commands["compare"], policy, reference, captures,
+                                 output / "first.final.json", first["requestId"],
+                                 environments["user"], work)
 
 
-def verify_epoch_capture(row, captures, oracle, receipt):
-    def near(actual, reference):
-        return len(actual) == len(reference) and all(
-            math.isclose(value, expected, rel_tol=0, abs_tol=1e-5)
-            for value, expected in zip(actual, reference))
+def prepare_oracle_comparison(output, oracle, receipt):
+    policy = output / "oracle-policy.json"
+    reference = output / "fixture-reference"
+    reference.mkdir()
+    workload = {"promptTokens": oracle["promptTokenIds"], "cut": 2, "context": 8,
+                "maxNewTokens": 3, "eosToken": oracle["eosTokenIds"][0]}
+    model = receipt["modelManifestDigest"]
+    revision = receipt["oracleDigest"][7:47]
+    roles = {row["role"]: row for row in receipt["stagingPlan"]["roles"]}
+    save(policy, dict(workload, schema="ndnsf-di-gguf-pp-oracle-v1", modelDigest=model,
+        sourceRevision=revision, tokenizerDigest=receipt["tokenizerDigest"], vocabularySize=3,
+        hiddenSize=32, layerCount=3, logitsAbsoluteTolerance=1e-5, stateAbsoluteTolerance=1e-5,
+        participants=[{"provider": BASE + "/" + actor,
+                       "artifactDigest": roles[role]["artifactDigest"]} for actor, role in ROLES.items()]))
+    for epoch, token in enumerate(oracle["tokenIds"]):
+        # The fixture's zero attention and FFN projections leave the repeated embedding.
+        hidden = ([1.0, 0.0] if epoch else [1.0, -1.0]) + [0.0] * 30
+        state_ids = {name: {"role": "Stage0", "rank": 0, "epoch": epoch,
+                            "dtype": "float32", "shape": shape}
+                     for name, shape in (("h.2", [1, 4, 32]), ("pre_mix.2", [1, 4]))}
+        save(reference / f"epoch-{epoch}.json", {
+            "schema": "ndnsf-di-deepseek-v41-oracle-capture-v3", "modelDigest": model,
+            "sourceRevision": revision, "stateIdentities": state_ids,
+            "rounds": [{"tokens": [token], "logits": oracle["logitsByEpoch"][epoch],
+                        "states": {"h.2": hidden * 4, "pre_mix.2": [0.500001] * 4}}]})
+    save(reference / "complete.json", dict(workload, generatedTokens=oracle["tokenIds"]))
+    return policy, reference
 
-    executions = []
-    for role in ("Stage0", "Stage1"):
-        records = sorted((record for record in captures[role]
-                          if record["requestId"] == row["requestId"]),
-                         key=lambda record: record["inferenceEpoch"])
-        if [record["inferenceEpoch"] for record in records] != list(range(len(oracle["tokenIds"]))):
-            raise RuntimeError(f"{role} did not capture every committed inference epoch")
-        executions.append(records)
-    for epoch, (stage, terminal) in enumerate(zip(*executions)):
-        common = ("requestId", "attemptEpoch", "inferenceEpoch", "planDigest", "generationId",
-                  "streamEpoch", "positionDigest", "logicalPrefixDigest", "logicalPrefixTokenCount",
-                  "transitionKind")
-        if any(stage[field] != terminal[field] for field in common):
-            raise RuntimeError(f"capture lineage mismatch at epoch {epoch}")
-        if (stage["role"], terminal["role"], stage["transitionKind"],
-            stage["logicalPrefixTokenCount"]) != ("Stage0", "Stage1",
-                "DECODE" if epoch else "PREFILL", len(oracle["promptTokenIds"]) + epoch):
-            raise RuntimeError(f"unexpected capture phase or role at epoch {epoch}")
-        for record in (stage, terminal):
-            if (record["gguf"]["modelDigest"] != receipt["modelManifestDigest"] or
-                    record["gguf"]["tokenizerDigest"] != receipt["tokenizerDigest"]):
-                raise RuntimeError(f"capture artifact or tokenizer differs at epoch {epoch}")
-        if (stage["gguf"]["publishedDataName"] != row["activationDataNames"][epoch] or
-                terminal["gguf"]["sampledToken"] != oracle["tokenIds"][epoch]):
-            raise RuntimeError(f"capture and protected execution differ at epoch {epoch}")
-        tensors = {tensor["inputName"]: tensor for tensor in stage["logits"]}
-        terminal_tensors = {tensor["inputName"]: tensor for tensor in terminal["logits"]}
-        expected_hidden = ([1.0, 0.0] if epoch else [1.0, -1.0]) + [0.0] * 30
-        if (set(tensors) != {"h.2", "pre_mix.2"} or set(terminal_tensors) != {"logits"} or
-                tensors["h.2"]["shape"] != [1, 4, 32] or tensors["pre_mix.2"]["shape"] != [1, 4] or
-                terminal_tensors["logits"]["shape"] != [1, 1, 3] or
-                not near(tensors["h.2"]["values"], expected_hidden * 4) or
-                not near(tensors["pre_mix.2"]["values"], [0.500001] * 4) or
-                not near(terminal_tensors["logits"]["values"], oracle["logitsByEpoch"][epoch])):
-            raise RuntimeError(f"committed capture differs from the fixture oracle at epoch {epoch}")
-    row["validatedEpochCaptures"] = len(oracle["tokenIds"])
+
+def verify_oracle_rejections(compare, policy, reference, captures, final, request, env, work):
+    terminal = work / "oracle-negative-terminal"
+    shutil.copytree(captures["Stage1"], terminal)
+    for path in terminal.glob("*.json"):
+        original = json.loads(path.read_bytes())
+        record = original["record"]
+        if record["requestId"] == request and record["inferenceEpoch"] == 1:
+            break
+    else:
+        raise RuntimeError("comparison rejection fixture lacks the expected decode epoch")
+
+    def reject():
+        result = subprocess.run([compare, policy, reference, captures["Stage0"], terminal,
+                                 final, request], env=env, capture_output=True, timeout=30)
+        if result.returncode != 1:
+            raise RuntimeError("oracle accepted altered candidate evidence")
+        return result
+
+    path.unlink()
+    if b"missing committed epoch" not in reject().stderr:
+        raise RuntimeError("missing epoch did not reach the comparison coverage check")
+    saved_name = record["gguf"]["receivedDataName"]
+    record["gguf"]["receivedDataName"] = saved_name + "/foreign"
+    save(path, original)
+    if b"different published and admitted Data names" not in reject().stderr:
+        raise RuntimeError("altered Data name did not reach the cross-role binding check")
+    record["gguf"]["receivedDataName"] = saved_name
+    record["logits"][0]["values"][0] += 1
+    save(path, original)
+    result = json.loads(reject().stdout)
+    if result["matched"] or result["matchedEpochs"] != 1 or "outside tolerance" not in result["reason"]:
+        raise RuntimeError("altered logit did not fail comparison at the changed decode epoch")
 
 
 def verify_handoffs(output, label, epochs):
@@ -563,6 +600,7 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     paths = {"fixture": "libexec/ndnsf-tests/gguf-stage-fixture",
              "index": "bin/ndnsf-di-gguf-index", "provider": "bin/di-native-provider",
+             "compare": "bin/ndnsf-di-gguf-compare",
              "authority": "bin/DI_NativeArtifactAuthority", "requester": "bin/DI_NativeRequester",
              "controller": "bin/App_ServiceController"}
     commands = {name: prefix / relative for name, relative in paths.items()}

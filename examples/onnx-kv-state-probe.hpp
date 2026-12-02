@@ -174,22 +174,30 @@ public:
     NativeJson qualification{{"modelDigest", state.modelDigest},
       {"artifactDigest", state.artifactDigest}, {"tokenizerDigest", state.tokenizerDigest},
       {"layerBegin", state.layerBegin}, {"layerEnd", state.layerEnd}};
+    // Runtime scopes are group-qualified even though the tensors keep local names.
+    const auto& edges = token ? role.inputs : role.outputs;
+    const auto edge = std::find_if(edges.begin(), edges.end(),
+      [](const auto& item) { return item.operationKind == "PIPELINE"; });
+    if (edge == edges.end() || edge->plannedDataName.empty() ||
+        std::any_of(std::next(edge), edges.end(),
+          [](const auto& item) { return item.operationKind == "PIPELINE"; })) {
+      throw std::invalid_argument("GGUF qualification requires one named pipeline cut");
+    }
     if (token) {
+      const auto found = std::find_if(result.inputTimings.begin(), result.inputTimings.end(),
+        [&](const auto& timing) { return timing.scope == edge->scope; });
+      if (found == result.inputTimings.end() || found->plannedDataName != edge->plannedDataName ||
+          found->bytes == 0 || found->producerRole != edge->producerRole) {
+        throw std::invalid_argument("GGUF qualification requires admitted cut evidence");
+      }
       qualification["sampledToken"] = *token;
+      qualification["receivedDataName"] = found->plannedDataName;
     }
     else {
-      // Runtime scopes are group-qualified, while the decoded bundle keeps
-      // the model's local tensor scope. Use the admitted publication edge.
-      const auto edge = std::find_if(role.outputs.begin(), role.outputs.end(),
-        [](const auto& output) { return output.operationKind == "PIPELINE"; });
-      if (edge == role.outputs.end() || std::any_of(std::next(edge), role.outputs.end(),
-          [](const auto& output) { return output.operationKind == "PIPELINE"; })) {
-        throw std::invalid_argument("GGUF qualification requires one pipeline cut");
-      }
       const auto found = std::find_if(result.outputTimings.begin(), result.outputTimings.end(),
         [&](const auto& timing) { return timing.scope == edge->scope; });
       if (found == result.outputTimings.end() || found->publishDeferred ||
-          found->plannedDataName.empty() || found->plannedDataName != edge->plannedDataName ||
+          found->plannedDataName != edge->plannedDataName || found->bytes == 0 ||
           found->producerRole != role.role) {
         throw std::invalid_argument("GGUF qualification requires published cut evidence");
       }

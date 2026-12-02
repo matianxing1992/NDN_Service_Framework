@@ -565,10 +565,29 @@ For a deployed GGUF candidate, enable `capture-complete-kv-state` and
 for cut 20. The existing statistics path owns the private `.kv-complete`
 directory. A GGUF observation is written after the role publishes its cut
 or token feedback and commits the epoch. The record carries the model,
-artifact, tokenizer and execution lineage. The ingress record also names
-the actual published Data object. The terminal record contains the returned
-sampled token and the final logit row. Keep capture enabled during numerical
-qualification and use a separate capture-disabled run for performance.
+artifact, tokenizer and execution lineage. The ingress record names the
+published Data object. The terminal record identifies the admitted Data
+object and contains the sampled token and final logit row. Keep capture
+enabled during numerical qualification and use a separate capture-disabled
+run for performance.
+
+Run the installed native comparator on the exported artifacts:
+
+```bash
+ndnsf-di-gguf-compare "$policy" "$reference_directory" "$ingress_capture" \
+  "$terminal_capture" "$requester_final" "$request_id"
+```
+
+Freeze the `ndnsf-di-gguf-pp-oracle-v1` policy before the runs. It records
+`modelDigest`, `sourceRevision`, `tokenizerDigest`, two ordered `participants`
+with `provider` and `artifactDigest`, `layerCount`, `cut`, `hiddenSize`,
+`vocabularySize`, `promptTokens`, `context`, `eosToken`, `maxNewTokens`,
+`logitsAbsoluteTolerance`, and `stateAbsoluteTolerance`. Compare each cold or
+warm request by its exact authenticated request ID. The tool checks every
+labelled epoch, recomputes the logical prefix from the frozen token transcript,
+and matches the ingress Data name to terminal admission before comparing
+the typed tensors. The result covers cut tensors, logits, tokens and their
+bindings. The full T52 gate also requires routing, Engram and resource evidence.
 
 ## Service-manifest shape for the transitional backend
 

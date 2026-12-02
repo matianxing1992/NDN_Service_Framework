@@ -120,9 +120,12 @@ Missing hop:
   row for sampling. The GGUF stage packs the cut tensors and commits an
   opaque state handle. The GGUF candidate can now observe the cut, terminal
   logits and sampled token from the committed coordinator epoch using the
-  existing private Provider diagnostic writer. The full-model comparison
-  must join reference and candidate epochs and include the actual routing
-  and Engram observations.
+  existing private Provider diagnostic writer. `ndnsf-di-gguf-compare` joins
+  the exported epochs under the frozen policy, checks logical token prefix
+  commitments and protected cut Data identity, and compares the typed tensors
+  and Requester result. The installed small CPU MiniNDN case passed in both
+  requests and rejected missing epochs, changed Data identities and a changed
+  decode logit. The full-model routing and Engram observations remain open.
 
 ## Gate 3 — all static issues closed
 

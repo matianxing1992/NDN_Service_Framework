@@ -1410,6 +1410,12 @@ def build(bld):
                         defines=['NDNSF_DI_GGUF_EXPERT_PROBE_CPU'], cxxflags=['-std=c++17'],
                         rpath=[bld.env.LIBDIR], linkflags=['-Wl,-rpath,$ORIGIN/../lib'],
                         install_path='${BINDIR}')
+        bld.program(name='ndnsf-di-gguf-compare', target='ndnsf-di-gguf-compare',
+                    source=['NDNSF-DistributedInference/cpp/tools/ndnsf-di-gguf-compare.cpp'],
+                    includes=['.'], use='ndnsf-distributed-inference ndn-service-framework '
+                        'NDN_CXX NDN_SVS BOOST NAC-ABE NDNSD OPENSSL DL',
+                    cxxflags=['-std=c++17'], rpath=[bld.env.LIBDIR],
+                    linkflags=['-Wl,-rpath,$ORIGIN/../lib'], install_path='${BINDIR}')
 
     if bld._ndnsf_default_scope:
         # Select installable products and metadata, retaining every test target
