@@ -1,0 +1,4 @@
+7cf0cc61e27568ee356ad5d3331a1eca83ffe6d6aeb48e69098b971070f5429d  /project/tma1/ndnsf-di/ndnsf-gguf-probe-315206.log
+548681 bytes
+first count 129280 first -4.900907 -1.034671 -1.253517
+second count 129280 first -4.980574 0.617263 -2.073534

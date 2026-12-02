@@ -267,3 +267,14 @@ first real-model execution through the NDNSF GGUF backend boundary. Raw
 evidence: `Experiments/TigerCluster/evidence/t51-ndnsf-serve-probe/`; probe
 source: `NDNSF-DistributedInference/cpp/tools/ndnsf-di-gguf-serve-probe.cpp`.
 It is not a Provider role/profile run and not T52.
+
+A follow-up probe (`315206`) sent two requests through the same backend
+instance:
+
+```
+first count 129280 first -4.900907 -1.034671 -1.253517
+second count 129280 first -4.980574 0.617263 -2.073534
+```
+
+Both vectors are complete and differ with the input. Evidence:
+`Experiments/TigerCluster/evidence/t51-ndnsf-serve2-probe/`.

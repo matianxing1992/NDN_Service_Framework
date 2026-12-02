@@ -24,9 +24,12 @@ main(int argc, char** argv)
     }
     ndnsf::di::deepseek::GgufServeBackend backend(argv[1], argv[2], 16, 0, 128);
     const auto logits = backend.logits({1});
-    std::printf("count %zu first %.6f %.6f %.6f\n", logits.size(),
+    std::printf("first count %zu first %.6f %.6f %.6f\n", logits.size(),
                 logits.at(0), logits.at(1), logits.at(2));
-    return logits.size() == 129280 ? 0 : 1;
+    const auto second = backend.logits({1, 2});
+    std::printf("second count %zu first %.6f %.6f %.6f\n", second.size(),
+                second.at(0), second.at(1), second.at(2));
+    return logits.size() == 129280 && second.size() == 129280 ? 0 : 1;
   } catch (const std::exception& error) {
     std::fprintf(stderr, "%s\n", error.what());
     return 1;
