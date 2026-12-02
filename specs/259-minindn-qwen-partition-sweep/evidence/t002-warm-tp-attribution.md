@@ -94,3 +94,44 @@ T003 前置工作的一部分，本轮未解决。
 `qwen06b-tp-cpu.json` 的 `turns` 与 `rendering.inputTokens` 都只有 **3** 项，
 `prepare-native-deployment.py` 也没有补第四轮的逻辑。SC-003 与 `plan.md:54/56/62` 都按
 「四轮」验收。这需要先决定：扩到四轮，还是把 Spec 的验收口径改为三轮。
+
+## 四轮暖态运行与 oracle 核对（本轮）
+
+两项生成器缺口修复后（`ae5c8bbbf`），四轮 TP 暖态运行：
+
+```
+cluster prepare   PREPARED
+cluster up        COMPLETE，requester wall 203.51 s
+boot              05b935c5dcaf4d7ea6247400633a215c
+configuration     sha256:70a33fdb45a87609d039e1a44e9f6e8aa10af99acf5cd6fd219c0fa959c21595
+```
+
+oracle 核对通过：
+
+```
+sudo multiturn-oracle --deployment-state .../state.json --require-multi-token
+→ SPEC217_CPP_DEPLOYMENT_EXECUTION_PASS
+   platform=minindn  declaredComputeProviders=2  cleanup=ZERO_NONFORCED
+```
+
+四轮实测（来自 oracle 输出，不是日志推断）：
+
+| 轮 | contextEpoch | newInputTokens | generatedTokens | prefixTokens | finishReason |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 0 | 1 | 24 | 32 | 56 | max_tokens |
+| 1 | 2 | 24 | 32 | 112 | max_tokens |
+| 2 | 3 | 24 | 32 | 168 | max_tokens |
+| 3 | 4 | 24 | 32 | 224 | max_tokens |
+
+前缀累积与 profile 的 `expectedCommittedPrefix` 完全一致，四轮各有独立 `requestId` 与
+`planDigest`，`contextEpoch` 单调递增。统计隔离生效：该 boot 的 `requester-statistics.jsonl`
+有 4 条 request、4 个唯一 requestId。
+
+**口径限定**：`--model-reference` 与 `--require-fixed-role-conversation 32 32` 两种更强的模式
+**仍然失败**（`missing-round-file`），因为它们要求 `evidence_root/requester/` 下每轮的
+`config.json`/`options.json`/`output-N.bin`/`conversation-state.json`，而 `ndnsf-di cluster`
+产出的是 `work-root/evidence/turn-N-output.json`。这是布局约定不匹配，不是正确性失败。
+因此：
+
+- **已证明**：四轮连贯执行，前缀累积、epoch 递增、每轮完成、清理干净、双 Provider 参与。
+- **未证明**：逐 token 与独立模型参考一致（`--model-reference` 未跑通）。
