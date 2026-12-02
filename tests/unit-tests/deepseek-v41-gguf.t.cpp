@@ -564,6 +564,7 @@ BOOST_AUTO_TEST_CASE(PinnedPipelineMaterialBindsStageGeometryAndTensorContracts)
   role.role = role.selectedRole = "prefill-stage0";
   role.layerEnd = 1;
   role.backendAbi = "gguf-moe-fixture-v1";
+  role.ggufMaterialIndexDigest = identity;
   role.graphDigest = ndnsf::di::nativePlanningDigest("two-stage-text-graph");
   role.recipeDigest = ndnsf::di::nativePlanningDigest("fixture-recipe");
   role.expectedInputs = {{"input_ids", "int64", {std::int64_t{1}}}};
@@ -601,6 +602,11 @@ BOOST_AUTO_TEST_CASE(PinnedPipelineMaterialBindsStageGeometryAndTensorContracts)
   BOOST_CHECK_EXCEPTION(nativeOpenGgufPipelineRoleMaterial(indexFile, roleFile, identity,
                                                            stage, lastRole),
     std::runtime_error, errorIs("GGUF_PIPELINE_ROLE_ARTIFACT_MISMATCH"));
+  auto wrongIndexRole = lastRole;
+  wrongIndexRole.ggufMaterialIndexDigest = nativePlanningDigest("different-local-inventory");
+  BOOST_CHECK_EXCEPTION(nativeOpenGgufPipelineRoleMaterial(indexFile, roleFile, identity,
+                                                           stage, wrongIndexRole),
+    std::runtime_error, errorIs("GGUF_PIPELINE_ROLE_INDEX_MISMATCH"));
   lastRole.artifactDigest = lastPlan.artifactDigest;
   BOOST_CHECK_EXCEPTION(nativeOpenGgufPipelineRoleMaterial(indexFile, roleFile, identity,
                                                            stage, lastRole),

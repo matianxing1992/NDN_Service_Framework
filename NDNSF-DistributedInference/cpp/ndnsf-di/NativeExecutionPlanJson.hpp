@@ -99,6 +99,8 @@ struct NativeSelectionRoleV3
   // Source-prepared coordinate for the assembled role's local record.
   std::string artifactCoordinate;
   std::string automaticContractDigest;
+  /** Deployment-pinned v2 inventory for a file-backed GGUF pipeline role. */
+  std::string ggufMaterialIndexDigest;
 };
 
 struct NativeGenerationExecutionContractV1

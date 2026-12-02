@@ -1094,6 +1094,8 @@ planGgufPipelineRoleMaterial(const ndnsf::di::NativeJson& roles,
                             const NativeSelectionRoleV3& role)
 {
   const auto blockCount = roles.at("blockCount").get<std::uint64_t>();
+  if (roles.at("materialIndexDigest") != role.ggufMaterialIndexDigest)
+    fail("GGUF_PIPELINE_ROLE_INDEX_MISMATCH", role.selectedRole);
   if (role.adapterId != "deepseek-v41" || role.adapterVersion.empty() ||
       role.roleKind != "PIPELINE_RANGE" || role.role.empty() || role.selectedRole.empty() ||
       role.rank != 0 || role.tensorParallelDegree != 0 || role.tensorParallelRank != 0 ||

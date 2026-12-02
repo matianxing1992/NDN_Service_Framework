@@ -29,10 +29,12 @@ Available real evidence:
 
 Missing hop:
 
-- The Provider still has no **role/profile Selection path that selects
-  `gguf-llama-serve`**. The probes construct the spec directly; they do not
-  prove `ProviderRoleWorker` → `NativeEpochCoordinator` → requester result
-  consumption for the real model.
+- Selection can carry a GGUF material identity. The shared Provider
+  preparation dispatcher returns `DI_GGUF_PIPELINE_RUNNER_NOT_CONFIGURED`
+  for that role. The existing `gguf-llama-serve` probes construct a spec
+  directly and exercise whole-model logits. Closed PP also requires
+  a layer-range runner with the authenticated boundary tensors, per-epoch
+  state and range-verified expert supply.
 - **First unclosed boundary: Provider role/profile → GGUF runner spec.**
 
 ## Gate 3 — all static issues closed
@@ -49,7 +51,9 @@ Provider path or installed candidate.
 
 ## Next blocking work
 
-1. Wire the Provider role/profile to a `NativeModelRunnerSpec` for
-   `gguf-llama-serve` with an explicit runner/model context, reusing its lease.
+1. Generate the GGUF Selection from the requester catalog and connect the
+   Provider's pinned local materials to a stage-aware MoE runner. Reuse the
+   Provider lease and validate the actual cut's carried tensors before
+   building the T52 configuration.
 2. Build/install the T52 candidate and freeze its digest/config/oracle.
 3. Re-run the static gate; only then submit the full 40-layer closed PP job.

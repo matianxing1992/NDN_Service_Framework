@@ -51,6 +51,7 @@ bool samePreparedAssemblyMetadata(const NativeSelectionRoleV3& prepared,
     prepared.artifactProfileDigest == proposed.artifactProfileDigest &&
     prepared.graphDigest == proposed.graphDigest &&
     prepared.canonicalInitializerDigest == proposed.canonicalInitializerDigest &&
+    prepared.ggufMaterialIndexDigest == proposed.ggufMaterialIndexDigest &&
     prepared.adapterDescriptorDigest == proposed.adapterDescriptorDigest &&
     prepared.assemblerDescriptorDigest == proposed.assemblerDescriptorDigest &&
     prepared.backendAbi == proposed.backendAbi &&

@@ -7,6 +7,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanSealer.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRunnerPreparation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeGrantClient.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/NativeQwenPlanner.hpp"
 
@@ -139,6 +140,61 @@ std::string sealedEncodeBytes(const NativeSealedPlan& sealed,
 } // namespace
 
 BOOST_AUTO_TEST_SUITE(Spec182PlanSealer)
+
+BOOST_AUTO_TEST_CASE(GgufPipelineSelectionBindsTheLocalInventoryWithoutAnOnnxRecipe)
+{
+  auto plan = oneRolePlan("gguf-pipeline", digest("ack"));
+  auto& descriptor = plan.snapshot.model;
+  descriptor.adapterId = "deepseek-v41";
+  descriptor.modelFormat = "gguf";
+  descriptor = fixture::completeModel(descriptor);
+  auto& role = plan.inputs.assemblyByRole.at(plan.role);
+  role.adapterId = descriptor.adapterId;
+  role.adapterDescriptorDigest = descriptor.adapter.descriptorDigest();
+  role.backend = "deepseek-v41-gguf-cpu";
+  role.backendAbi = "gguf-moe-fixture-v1";
+  role.quantization = "IQ2_XXS";
+  role.ggufMaterialIndexDigest = digest("fixture-gguf-material");
+  role.canonicalInitializerDigest.clear();
+  role.assemblerDescriptorDigest.clear();
+  role.nodeIndices.clear();
+  role.maxNodes = role.maxAssembledBytes = 0;
+  const auto core = NativePlanSealer::sealCore(plan.snapshot, plan.proposal, plan.inputs);
+  const auto sealed = NativePlanSealer::finalizeSecurity(core,
+    {{"provider-a", plan.role, "/grant/1", digest("grant"), "provider-a"}},
+    {digest("policy"), true});
+  const auto wire = sealedEncodeBytes(sealed, "provider-a");
+  std::istringstream input(wire);
+  const auto parsed = nativeSelectionProjectionV3FromJson(input, plan.role);
+  BOOST_CHECK_EQUAL(parsed.assemblyContract().ggufMaterialIndexDigest,
+                    role.ggufMaterialIndexDigest);
+  BOOST_CHECK_EQUAL(nativeSelectionProjectionV3ToJson(parsed), wire);
+  const auto restoredRole = nativeSelectionRoleV3FromJson(nativeSelectionRoleV3ToJson(role),
+                                                         plan.role);
+  BOOST_CHECK(nativeSelectionRoleContractsEqualV3(restoredRole, role));
+
+  auto wireJson = nativeParseJson(wire);
+  wireJson["assembly"]["gguf_material_index_digest"] = digest("different-inventory");
+  std::istringstream wrongAssembly(nativeCanonicalJson(wireJson));
+  BOOST_CHECK_THROW(nativeSelectionProjectionV3FromJson(wrongAssembly, plan.role),
+                    std::invalid_argument);
+  auto mixed = role;
+  mixed.nodeIndices = {0};
+  BOOST_CHECK_THROW(validateNativeAssembly(mixed), std::invalid_argument);
+  mixed = role;
+  mixed.ggufMaterialIndexDigest.clear();
+  BOOST_CHECK_THROW(nativeSelectionRoleV3FromJson(nativeSelectionRoleV3ToJson(mixed), plan.role),
+                    std::invalid_argument);
+
+  bool onnxCalled = false;
+  BOOST_CHECK_EXCEPTION(prepareMaintainedNativeRole(parsed, [&] {
+    onnxCalled = true;
+    return NativeModelRunnerSpec{};
+  }), std::runtime_error, [](const std::runtime_error& error) {
+    return std::string(error.what()) == "DI_GGUF_PIPELINE_RUNNER_NOT_CONFIGURED";
+  });
+  BOOST_CHECK(!onnxCalled);
+}
 
 BOOST_AUTO_TEST_CASE(PlanSealerBindsSnapshotArtifactsAndGrantContext)
 {

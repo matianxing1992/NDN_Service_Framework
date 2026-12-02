@@ -37,6 +37,8 @@ prepareMaintainedNativeRole(const NativeSelectionProjectionV3& projection,
 {
   if (projection.assemblyContract().mergeKind == "NATIVE_POSTPROCESS")
     return nativeYoloMergeRunnerSpecFromProjection(projection);
+  if (!projection.assemblyContract().ggufMaterialIndexDigest.empty())
+    throw std::runtime_error("DI_GGUF_PIPELINE_RUNNER_NOT_CONFIGURED");
   return prepareOnnxRole();
 }
 
