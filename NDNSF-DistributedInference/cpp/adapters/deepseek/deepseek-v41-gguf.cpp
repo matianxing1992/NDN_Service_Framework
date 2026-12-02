@@ -548,8 +548,7 @@ readPipelineGraph(const GgufShardIndex& index)
   constexpr auto SCOPE = "GGUF_PIPELINE_GRAPH";
   GgufPipelineGraph graph;
   std::uint32_t blockCount = 0;
-  std::uint32_t candidateBlockSize = 0;
-  std::uint32_t candidateTopK = 0;
+  auto& compressed = graph.compressedAttention;
   std::int32_t candidate = -1;
   std::optional<float> uniformExpertClamp;
   std::optional<float> uniformSharedClamp;
@@ -578,8 +577,17 @@ readPipelineGraph(const GgufShardIndex& index)
     {"deepseek41.attention.output_lora_rank", &graph.windowAttention.outputRank},
     {"deepseek41.attention.sliding_window", &graph.windowAttention.window},
     {"deepseek41.rope.dimension_count", &graph.windowAttention.rotaryWidth},
-    {"deepseek41.attention.indexer.candidate_block_size", &candidateBlockSize},
-    {"deepseek41.attention.indexer.candidate_top_k_blocks", &candidateTopK},
+    {"deepseek41.attention.indexer.key_length", &compressed.indexWidth},
+    {"deepseek41.attention.indexer.candidate_block_size", &compressed.candidateBlockSize},
+    {"deepseek41.attention.indexer.candidate_top_k_blocks", &compressed.candidateTopK},
+    {"deepseek41.rope.scaling.original_context_length", &compressed.originalContextTokens},
+  };
+  const std::map<std::string_view, float*> rotaryScalars = {
+    {"deepseek41.rope.freq_base", &graph.windowAttention.rotaryBase},
+    {"deepseek41.attention.compress_rope_freq_base", &compressed.rotaryBase},
+    {"deepseek41.rope.scaling.factor", &compressed.rotaryFactor},
+    {"deepseek41.rope.scaling.yarn_beta_fast", &compressed.yarnBetaFast},
+    {"deepseek41.rope.scaling.yarn_beta_slow", &compressed.yarnBetaSlow},
   };
   visitVerifiedMetadata(index, SCOPE, [&](Reader& reader, const std::string& key, auto type) {
     const auto asFloat = [&](std::uint32_t bits) {
@@ -589,10 +597,17 @@ readPipelineGraph(const GgufShardIndex& index)
         fail("GGUF_PIPELINE_GRAPH_MOE_PARAMETER", key);
       return value;
     };
-    if (key == "deepseek41.rope.freq_base") {
+    const auto rotary = rotaryScalars.find(key);
+    if (rotary != rotaryScalars.end()) {
       if (type != 6)
         fail("GGUF_PIPELINE_GRAPH_METADATA_TYPE", key);
-      graph.windowAttention.rotaryBase = asFloat(reader.readNumber<std::uint32_t>());
+      *rotary->second = asFloat(reader.readNumber<std::uint32_t>());
+      return true;
+    }
+    if (key == "deepseek41.rope.scaling.type") {
+      if (type != 8)
+        fail("GGUF_PIPELINE_GRAPH_METADATA_TYPE", key);
+      compressed.rotaryScaling = reader.readString();
       return true;
     }
     if (key == "deepseek41.attention.layer_norm_rms_epsilon" ||
@@ -684,7 +699,7 @@ readPipelineGraph(const GgufShardIndex& index)
   if (blockCount == 0 || blockCount > ratios.size() || graph.hiddenSize == 0 ||
       graph.hiddenStreams == 0 || !validSources(kvSources) || !validSources(indexSources) ||
       candidate < -1 ||
-      (candidate >= 0 && (!candidateBlockSize || !candidateTopK ||
+      (candidate >= 0 && (!compressed.candidateBlockSize || !compressed.candidateTopK ||
         !std::binary_search(indexSources->begin(), indexSources->end(),
                             static_cast<std::uint32_t>(candidate)))))
     fail("GGUF_PIPELINE_GRAPH_LAYOUT", index.path);

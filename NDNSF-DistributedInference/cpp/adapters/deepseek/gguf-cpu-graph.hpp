@@ -1,11 +1,16 @@
 #ifndef NDNSF_DI_ADAPTERS_DEEPSEEK_GGUF_CPU_GRAPH_HPP
 #define NDNSF_DI_ADAPTERS_DEEPSEEK_GGUF_CPU_GRAPH_HPP
 
+#include <ggml-alloc.h>
+#include <ggml-backend.h>
 #include <ggml-cpu.h>
 
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <memory>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace ndnsf::di::deepseek {
@@ -41,6 +46,34 @@ computeGgufCpuGraph(ggml_cgraph* graph, ggml_cplan plan,
   if (guard.stopped)
     std::rethrow_exception(guard.stopped);
   return status;
+}
+
+using GgufCpuGraphStorage = std::unique_ptr<ggml_gallocr, decltype(&ggml_gallocr_free)>;
+
+/** Keep the returned storage alive until all graph outputs have been consumed. */
+inline GgufCpuGraphStorage
+computeGgufCpuAllocatedGraph(ggml_cgraph* graph, int threads, std::uint64_t available,
+                             const std::function<void()>& requireActive, const char* scope)
+{
+  const auto plan = ggml_graph_plan(graph, threads, nullptr);
+  if (plan.work_size > available)
+    throw std::runtime_error(std::string(scope) + "_WORKSPACE");
+  GgufCpuGraphStorage storage(ggml_gallocr_new(ggml_backend_cpu_buffer_type()), ggml_gallocr_free);
+  if (!storage)
+    throw std::runtime_error(std::string(scope) + "_GRAPH_ALLOC");
+  std::size_t graphBytes = 0;
+  ggml_gallocr_reserve_n_size(storage.get(), graph, nullptr, nullptr, &graphBytes);
+  if (graphBytes > available - plan.work_size)
+    throw std::runtime_error(std::string(scope) + "_WORKSPACE");
+  if (!ggml_gallocr_reserve(storage.get(), graph) ||
+      !ggml_gallocr_alloc_graph(storage.get(), graph)) {
+    throw std::runtime_error(std::string(scope) + "_GRAPH_ALLOC");
+  }
+  if (requireActive)
+    requireActive();
+  if (computeGgufCpuGraph(graph, plan, requireActive) != GGML_STATUS_SUCCESS)
+    throw std::runtime_error(std::string(scope) + "_COMPUTE");
+  return storage;
 }
 
 } // namespace ndnsf::di::deepseek

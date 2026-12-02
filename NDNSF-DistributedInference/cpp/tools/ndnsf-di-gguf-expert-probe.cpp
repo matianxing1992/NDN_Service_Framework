@@ -4,6 +4,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
 #ifdef NDNSF_DI_GGUF_EXPERT_PROBE_CPU
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-expert.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-kv-compressor.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-layer.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-swa.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
@@ -36,12 +37,15 @@ readValues(const char* inputPath)
   return input;
 }
 
+template<typename T>
 void
-writeFloats(const char* path, const std::vector<float>& result)
+writeValues(const char* path, const std::vector<T>& result)
 {
   std::ofstream output(path, std::ios::binary);
-  if (!output.write(reinterpret_cast<const char*>(result.data()), result.size() * sizeof(float)))
+  if (!output || (!result.empty() &&
+      !output.write(reinterpret_cast<const char*>(result.data()), result.size() * sizeof(T)))) {
     throw std::runtime_error("CPU expert probe output write failed");
+  }
 }
 
 std::shared_ptr<const GgufPipelineMaterials>
@@ -92,7 +96,7 @@ runCpuExpert(char* argv[], bool moe)
     if (result != host || host != evaluator.run(layer, expert, input, GgufExpertTier::HOST))
       throw std::runtime_error("CPU expert probe differs between cold and cached reads");
   }
-  writeFloats(argv[moe ? 6 : 7], result);
+  writeValues(argv[moe ? 6 : 7], result);
 }
 
 void
@@ -107,9 +111,9 @@ runCpuLayer(char* argv[])
     attentionInput = value;
     return attentionOutput;
   });
-  writeFloats(argv[8], result.hidden);
-  writeFloats(argv[9], result.preMix);
-  writeFloats(argv[10], attentionInput);
+  writeValues(argv[8], result.hidden);
+  writeValues(argv[9], result.preMix);
+  writeValues(argv[10], attentionInput);
 }
 
 void
@@ -122,7 +126,7 @@ runCpuEngram(char* argv[])
   const auto history = readValues<std::uint32_t>(argv[8]);
   GgufCpuEngram engram(openMaterial(argv, layer), 160U << 20, 2);
   const auto result = engram.run(layer, hidden, {begin, tokens, history});
-  writeFloats(argv[9], result);
+  writeValues(argv[9], result);
 }
 
 void
@@ -141,9 +145,35 @@ runCpuSwa(int argc, char* argv[])
     state = std::move(result.nextState);
     output.insert(output.end(), result.output.begin(), result.output.end());
   }
-  writeFloats(argv[5], output);
+  writeValues(argv[5], output);
   std::printf("tokens %llu retained_rows %zu\n",
               static_cast<unsigned long long>(state.nextPosition()), state.retainedRows());
+}
+
+void
+runCpuKvCompressor(int argc, char* argv[])
+{
+  const auto layer = std::stoull(argv[4]);
+  GgufCpuKvCompressor evaluator(openMaterial(argv, layer), 64U << 20, 2);
+  GgufKvCompressorState state;
+  std::vector<std::uint16_t> rows;
+  std::uint32_t width = 0;
+  std::size_t remainingInput = (4U << 20) / sizeof(float);
+  for (int index = 6; index < argc; ++index) {
+    const auto chunk = readValues<float>(argv[index]);
+    if (chunk.size() > remainingInput)
+      throw std::invalid_argument("CPU compressor probe exceeds the total input budget");
+    remainingInput -= chunk.size();
+    auto delta = evaluator.run(layer, state.nextPosition(), chunk, state);
+    width = delta.rowWidth;
+    if (delta.firstRow != rows.size() / width)
+      throw std::runtime_error("CPU compressor probe row offset mismatch");
+    rows.insert(rows.end(), delta.rows.begin(), delta.rows.end());
+    state = std::move(delta.nextState);
+  }
+  writeValues(argv[5], rows);
+  std::printf("tokens %llu completed_rows %zu row_width %u\n",
+              static_cast<unsigned long long>(state.nextPosition()), rows.size() / width, width);
 }
 
 } // namespace
@@ -154,6 +184,15 @@ main(int argc, char** argv)
 {
   try {
 #ifdef NDNSF_DI_GGUF_EXPERT_PROBE_CPU
+    if (argc > 1 && std::string_view(argv[1]) == "--cpu-kv-compressor") {
+      if (argc < 7) {
+        std::fprintf(stderr, "usage: %s --cpu-kv-compressor INDEX PIN LAYER ROWS CHUNK [CHUNK...]\n",
+                     argv[0]);
+        return 2;
+      }
+      runCpuKvCompressor(argc, argv);
+      return 0;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--cpu-swa") {
       if (argc < 7) {
         std::fprintf(stderr, "usage: %s --cpu-swa INDEX PIN LAYER OUTPUT CHUNK [CHUNK...]\n", argv[0]);

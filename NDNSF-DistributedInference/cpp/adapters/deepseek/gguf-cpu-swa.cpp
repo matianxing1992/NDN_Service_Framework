@@ -2,9 +2,6 @@
 #include "gguf-cpu-graph.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 
-#include <ggml-alloc.h>
-#include <ggml-backend.h>
-
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -241,22 +238,8 @@ public:
 
     auto* graph = ggml_new_graph_custom(ctx, GRAPH_NODES, false);
     ggml_build_forward_expand(graph, output);
-    auto plan = ggml_graph_plan(graph, m_threads, nullptr);
-    charge(plan.work_size);
-    std::unique_ptr<ggml_gallocr, decltype(&ggml_gallocr_free)> allocator(
-      ggml_gallocr_new(ggml_backend_cpu_buffer_type()), ggml_gallocr_free);
-    if (!allocator)
-      throw std::runtime_error("GGUF_CPU_SWA_GRAPH_ALLOC");
-    std::size_t graphBufferBytes = 0;
-    ggml_gallocr_reserve_n_size(allocator.get(), graph, nullptr, nullptr, &graphBufferBytes);
-    charge(graphBufferBytes);
-    if (!ggml_gallocr_reserve(allocator.get(), graph) ||
-        !ggml_gallocr_alloc_graph(allocator.get(), graph)) {
-      throw std::runtime_error("GGUF_CPU_SWA_GRAPH_ALLOC");
-    }
-    active();
-    if (computeGgufCpuGraph(graph, plan, requireActive) != GGML_STATUS_SUCCESS)
-      throw std::runtime_error("GGUF_CPU_SWA_COMPUTE");
+    const auto storageOwner = computeGgufCpuAllocatedGraph(graph, m_threads, workspace,
+                                                          requireActive, "GGUF_CPU_SWA");
     const auto* data = static_cast<const float*>(output->data);
     const auto* allKeys = static_cast<const ggml_fp16_t*>(kv->data);
     if (!std::all_of(data, data + input.size(), [](float x) { return std::isfinite(x); }) ||

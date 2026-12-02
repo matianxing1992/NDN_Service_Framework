@@ -276,6 +276,19 @@ struct GgufWindowAttentionFacts
   float rotaryBase = 0;
 };
 
+struct GgufCompressedAttentionFacts
+{
+  std::uint32_t indexWidth = 0;
+  std::uint32_t candidateBlockSize = 0;
+  std::uint32_t candidateTopK = 0;
+  std::uint32_t originalContextTokens = 0;
+  std::string rotaryScaling;
+  float rotaryBase = 0;
+  float rotaryFactor = 0;
+  float yarnBetaFast = 0;
+  float yarnBetaSlow = 0;
+};
+
 struct GgufPipelineGraph
 {
   std::uint32_t hiddenSize = 0;
@@ -287,6 +300,7 @@ struct GgufPipelineGraph
   std::vector<float> sharedExpertClamps;
   GgufMoeRouting moeRouting;
   GgufWindowAttentionFacts windowAttention;
+  GgufCompressedAttentionFacts compressedAttention;
   float rmsEpsilon = 0;
   float hyperConnectionEpsilon = 0;
   std::uint32_t sinkhornIterations = 0;

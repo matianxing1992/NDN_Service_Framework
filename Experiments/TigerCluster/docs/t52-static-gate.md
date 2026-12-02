@@ -41,8 +41,11 @@ Available real evidence:
   Engram operation before mHC on layers that declare it.
 - The installed CPU diagnostic checks sliding-window attention on the real
   layer 0 tensors and compares prefill/decode with an independent reference.
-  A bounded local KV tail survives a chunk boundary. Compressed attention,
-  stage-owned KV commit and protected token history remain open.
+  A bounded local KV tail survives a chunk boundary.
+- The compressed KV producer computes ratio 2 and ratio 1 latent and index
+  rows from authenticated weights. A ratio 2 fragment can cross a chunk
+  boundary without publishing an incomplete row. Index selection, compressed
+  attention consumption, stage KV commit and protected token history remain open.
 
 Missing hop:
 

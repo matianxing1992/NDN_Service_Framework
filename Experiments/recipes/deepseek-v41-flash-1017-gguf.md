@@ -270,6 +270,24 @@ ndnsf-di-gguf-expert-probe --cpu-swa INDEX PIN LAYER OUT_ATTENTION PREFILL [DECO
 Use layer 0 or 1 for the frozen 1017 publication. Layers with compressed KV
 require their own KV and index owners and are rejected by this entry.
 
+`GgufCpuKvCompressor` computes the compressed rows at their authenticated KV
+source layers. Ratio 2 combines two projected token rows with a per-channel
+softmax gate. Ratio 1 emits one row per token. The index key is projected
+from the normalized latent before RoPE. Both parts are rotated at the first
+position of the group and packed as a single FP16 row. The result includes
+the first completed row number and an uncommitted continuation. An incomplete
+group retains one FP32 projection and its gate. The stage will own completed
+rows and decide when to commit them alongside its other state.
+
+```bash
+ndnsf-di-gguf-expert-probe --cpu-kv-compressor INDEX PIN LAYER OUT_ROWS PREFILL [DECODE ...]
+```
+
+The diagnostic writes successive completed rows as little-endian FP16 from
+position zero. Use layer 2 or 20 to exercise the two ratios on the frozen
+1017 artifact. Index selection and compressed attention consumption are
+separate runtime steps.
+
 ## Route assessment: why not GGUF -> ONNX
 
 Checked 2026-12-02 against maintained sources:

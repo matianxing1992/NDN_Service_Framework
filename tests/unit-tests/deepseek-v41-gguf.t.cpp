@@ -5,6 +5,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-logits-runner.hpp"
 #ifdef NDNSF_TEST_GGUF_CPU_EXPERT
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-expert.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-kv-compressor.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-layer.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-swa.hpp"
 #endif
@@ -203,13 +204,14 @@ makePipelineMetadata(const std::vector<std::uint32_t>& ratios,
                      std::int32_t candidate = -1,
                      std::optional<std::size_t> blockCount = {},
                      bool expertClamp = false, bool withEngram = false,
-                     bool withWindowAttention = false)
+                     bool withWindowAttention = false, bool withCompressor = false)
 {
   Bytes bytes;
   bytes.raw("GGUF");
   bytes.u32(3);
   bytes.u64(0);
-  bytes.u64((expertClamp ? 23 : 11) + (withEngram ? 9 : 0) + (withWindowAttention ? 10 : 0));
+  bytes.u64((expertClamp ? 23 : 11) + (withEngram ? 9 : 0) +
+            (withWindowAttention ? 10 : 0) + (withCompressor ? 7 : 0));
   bytes.string("deepseek41.block_count");
   bytes.scalar(4, blockCount.value_or(ratios.size()));
   bytes.string("deepseek41.context_length");
@@ -293,6 +295,23 @@ makePipelineMetadata(const std::vector<std::uint32_t>& ratios,
     std::memcpy(&bits, &base, sizeof(bits));
     bytes.string("deepseek41.rope.freq_base");
     bytes.scalar(6, bits);
+  }
+  if (withCompressor) {
+    bytes.string("deepseek41.attention.indexer.key_length");
+    bytes.scalar(4, 32);
+    bytes.string("deepseek41.rope.scaling.original_context_length");
+    bytes.scalar(4, 16);
+    bytes.string("deepseek41.rope.scaling.type");
+    bytes.u32(8);
+    bytes.string("yarn");
+    for (const auto& [key, value] : std::map<std::string, float>{
+           {"attention.compress_rope_freq_base", 160000.0f}, {"rope.scaling.factor", 16.0f},
+           {"rope.scaling.yarn_beta_fast", 32.0f}, {"rope.scaling.yarn_beta_slow", 1.0f}}) {
+      std::uint32_t bits;
+      std::memcpy(&bits, &value, sizeof(bits));
+      bytes.string("deepseek41." + key);
+      bytes.scalar(6, bits);
+    }
   }
   while (bytes.value.size() % 32 != 0)
     bytes.value.push_back(0);
@@ -1458,6 +1477,98 @@ BOOST_AUTO_TEST_CASE(CpuSlidingWindowKeepsOnlyCausalRowsAndDoesNotMutatePriorSta
       BOOST_CHECK_SMALL(all.output[32 * token + col] - part, 1e-6f);
     }
   }
+}
+
+BOOST_AUTO_TEST_CASE(CpuKvCompressorPairsRowsAcrossChunksAndRejectsWrongState)
+{
+  TempDirectory directory;
+  const auto metadata = directory.path("metadata.gguf");
+  const auto weights = directory.path("weights.gguf");
+  writeFile(metadata, makePipelineMetadata({2, 2, 1}, {0, 2}, {0, 2}, -1, {},
+                                            true, false, true, true));
+  std::vector<TensorSpec> tensors;
+  constexpr std::size_t WIDTH = 32;
+  constexpr std::size_t MATRIX_BYTES = WIDTH * WIDTH * sizeof(float);
+  constexpr std::size_t VECTOR_BYTES = WIDTH * sizeof(float);
+  std::size_t dataBytes = 0;
+  const auto addTensor = [&](std::size_t layer, const char* name, bool matrix) {
+    auto shape = matrix ? std::vector<std::uint64_t>{WIDTH, WIDTH} :
+                          std::vector<std::uint64_t>{WIDTH};
+    tensors.push_back({"blk." + std::to_string(layer) + "." + name + ".weight", shape, 0,
+                       dataBytes});
+    dataBytes += matrix ? MATRIX_BYTES : VECTOR_BYTES;
+  };
+  for (const auto layer : {0, 2}) {
+    addTensor(layer, "attn_compressor_kv", true);
+    addTensor(layer, "attn_compressor_norm", false);
+    addTensor(layer, "indexer.attn_k", true);
+    addTensor(layer, "indexer.k_norm", false);
+  }
+  addTensor(0, "attn_compressor_gate", true);
+  auto raw = makeShard(tensors, false, 3, dataBytes);
+  const auto set = [&](std::size_t index, std::size_t element, float value) {
+    std::memcpy(raw.data() + raw.size() - dataBytes + tensors[index].offset +
+                element * sizeof(float), &value, sizeof(value));
+  };
+  for (std::size_t index = 0; index + 1 < tensors.size(); ++index) {
+    for (std::size_t col = 0; col < WIDTH; ++col)
+      set(index, tensors[index].shape.size() == 1 ? col : col * (WIDTH + 1), 1.0f);
+  }
+  set(tensors.size() - 1, 0, std::log(3.0f) * 0.5f);
+  writeFile(weights, raw);
+  const auto inventory = nativeGgufMaterialIndexJson({metadata, weights});
+  const auto index = directory.path("index.json");
+  std::ofstream(index) << inventory;
+  const auto pin = nativePlanningDigest(inventory);
+  auto role = std::make_shared<NativeSelectionRoleV3>();
+  role->layerEnd = 3;
+  role->ggufMaterialIndexDigest = pin;
+  const auto material = std::make_shared<const GgufPipelineMaterials>(GgufPipelineMaterials{
+    role, nativeOpenPinnedGgufMaterialIndexFile(index, pin)});
+  GgufCpuKvCompressor compressor(material, 4U << 20, 2);
+  std::vector<float> even(WIDTH), odd(WIDTH);
+  even[0] = even[1] = 1.0f;
+  odd[0] = -1.0f;
+  odd[1] = 1.0f;
+  auto pair = even;
+  pair.insert(pair.end(), odd.begin(), odd.end());
+  const auto first = compressor.run(0, 0, even, {});
+  BOOST_CHECK(first.rows.empty());
+  BOOST_CHECK_EQUAL(first.nextState.nextPosition(), 1u);
+  const auto expectedError = [](const std::string& text) {
+    return [text](const std::exception& error) { return error.what() == text; };
+  };
+  BOOST_CHECK_EXCEPTION(compressor.run(1, 0, even, {}), std::invalid_argument,
+                        expectedError("GGUF_CPU_KV_COMPRESSOR_NOT_OWNER"));
+  BOOST_CHECK_EXCEPTION(compressor.run(2, 1, odd, first.nextState), std::invalid_argument,
+                        expectedError("GGUF_CPU_KV_COMPRESSOR_STATE"));
+  BOOST_CHECK_EXCEPTION(compressor.run(0, 2, odd, first.nextState), std::invalid_argument,
+                        expectedError("GGUF_CPU_KV_COMPRESSOR_STATE"));
+  int calls = 0;
+  BOOST_CHECK_EXCEPTION(compressor.run(0, 1, odd, first.nextState, [&] {
+    if (++calls == 5)
+      throw std::runtime_error("stop compression");
+  }), std::runtime_error, expectedError("stop compression"));
+  BOOST_CHECK_EQUAL(first.nextState.nextPosition(), 1u);
+
+  const auto whole = compressor.run(0, 0, pair, {});
+  const auto continued = compressor.run(0, 1, odd, first.nextState);
+  BOOST_CHECK_EQUAL(continued.firstRow, 0u);
+  BOOST_REQUIRE_EQUAL(continued.rowWidth, 2 * WIDTH);
+  BOOST_REQUIRE_EQUAL(continued.rows.size(), 2 * WIDTH);
+  BOOST_CHECK(continued.rows == whole.rows);
+  BOOST_CHECK_EQUAL(continued.nextState.nextPosition(), 2u);
+  // The first dimension mixes [1,-1] with weights [3/4,1/4].
+  // RMS weights and the index projection are the identity in this fixture.
+  BOOST_CHECK_EQUAL(continued.rows[0], 0x410Fu); // FP16(0.5 / sqrt(1.25 / 32))
+  BOOST_CHECK_EQUAL(continued.rows[32], continued.rows[0]);
+  const auto ones = compressor.run(2, 0, pair, {});
+  BOOST_REQUIRE_EQUAL(ones.rows.size(), 4 * WIDTH);
+  BOOST_CHECK_EQUAL(ones.rows[0], 0x4400u); // FP16(1 / sqrt(2 / 32))
+  BOOST_CHECK_EQUAL(ones.rows[64], 0xC400u);
+  const auto subsequent = compressor.run(0, 2, pair, continued.nextState);
+  BOOST_CHECK_EQUAL(subsequent.firstRow, 1u);
+  BOOST_CHECK_EQUAL(subsequent.nextState.nextPosition(), 4u);
 }
 #endif
 
