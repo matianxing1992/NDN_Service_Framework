@@ -1835,3 +1835,51 @@ Spec 224 的证据里也**没有记录这两个值的生成方式**（grep `f226
 ### 本轮改动
 
 无。**没有改代码、没有新增 profile、没有生成 digest。**
+
+## 编造 digest 会在校验处失败（本轮，闭环核实）
+
+上一轮拒绝编造 4 个 digest，理由是「身份不对应真实制品」。本轮核实了它**是否会失败**，
+而不只是「是否诚实」。
+
+### 完整的身份闭环
+
+```
+catalog.rank_artifact_digests_by_role
+  → NativeRequestCatalog.cpp:1445  artifactByUnit[role] = ranked->second.at(rank)
+  → native-qwen-tensor-split.cpp:2114  candidate.artifactsByRole[role]
+  → NativePlanning.cpp:1272  artifactsByRole.at(role)
+  → NativePlanSealer.cpp:513-514  core.artifacts / core.artifactDigestByRole
+  → NativeRequestPreparation.cpp:116  validateArtifactBinding
+  → :197  artifact->second != role.artifactDigest  → 抛异常
+```
+
+关键在最后一步（`NativeRequestPreparation.cpp:196-198`）：
+
+```cpp
+const auto artifact = artifacts.artifactDigestByRole.find(role.selectedRole);
+if (... || artifact == artifacts.artifactDigestByRole.end() ||
+    artifact->second != role.artifactDigest || ...)
+  throw std::invalid_argument("native published root differs from the selected role contract");
+```
+
+**catalog 里的 digest 必须与发布制品清单里的身份完全相等。**
+
+### 这意味着
+
+| 假设 | 实际情况 |
+| --- | --- |
+| 「编造 4 个值能让部署跑起来」 | **不会。** 若这 4 个值与真实发布身份不符，`validateArtifactBinding` 会拒绝 |
+| 「至少能通过 planner 校验」 | planner（`NativeQwenPlanner.cpp:70-82`）只看互异与格式，能过；但后面 seal/preparation 会失败 |
+
+**所以编造不是「产出无意义的数字」，而是「部署直接起不来」。**我上一轮的措辞（「能跑起来但数据无意义」）
+**不够准确** —— 实际是在 preparation 阶段就失败。
+
+### 修正后的 R2 结论
+
+R2 要完成，前提是**真实存在 4 个 rank 的制品**，其身份被写进 catalog。当前仓库没有生产这些
+制品的路径（Spec 224 记录同一缺口），也没有记录现有 2 个值是如何产生的。
+
+**这不是靠改代码或改配置能绕过的**：闭环要求 catalog 值与真实发布制品身份一致，
+而两者都缺一致的真实制品。
+
+**本轮无代码改动。**
