@@ -628,18 +628,37 @@ TP 布局：
 | requester 墙钟 | **902.83 s** |
 | 失败位置 | 日志停在模型发布阶段（`model publication transport requested=segment-manifest`） |
 
-`requester.log` 最后两行是模型发布的开始凭据（`elapsedMs=576`、`manifestDigest`、
-`preparationKeyDigest`），之后 900 秒内没有新记录，进程以 1 退出。日志中没有显式的
-`timeout`/`deadline` 字样，所以**具体是传输停滞还是内部预算到期，本轮未能区分**。
+### 失败原因：超时预算到期，不是"链路不兼容"
 
-### 这个数据点说明了什么
+**修正上一版的结论。** 该版把 R4 写成「链路条件与布局不兼容」，这个判断超出了证据。
 
-- R0 在 1000 Mbps 下四轮 203.51 s 完成；把接入链路压到 10 Mbps 后，**连模型发布都没能在
-  902 s 内完成**。这与 T002 的归因一致：TP 的数据面是模型规模的函数，而 33.3 MB/轮
-  在 10 Mbps 下需要约 27 s 纯传输，模型材料（12.6 MB/epoch 的 partial 与 6.1 MB 的
-  材料交换）远超这个量。
-- 因此 R4 的结论不是"慢一点"，而是**该链路条件与这个布局不兼容**，属于 Spec 允许保留的
-  阻断（"若生产入口或机器资源限制阻断某行，保留首个阻断和该行的未完成状态"）。
+核对 profile 预算：
+
+| 预算 | 值 | 与实测 902.83 s 的关系 |
+| --- | ---: | --- |
+| `requestTimeoutMs` | **900 000 ms = 900 s** | **实测 902.83 s，差 2.83 s —— 吻合** |
+| `noProgressMs` | 600 000 ms = 600 s | 若触发应在约 600 s 退出，但进程活到 902 s |
+
+`timeout_ms` 与 `no_progress_ms` 都由 `prepare-native-deployment.py:1570` 从 profile 写进
+requester 配置。实测退出时刻精确落在 `timeout_ms` 上，而**明显晚于** `no_progress_ms`，
+因此这是 **900 s 请求超时到期**，不是传输停滞触发 no-progress。
+
+结论应改为：**R4 在 900 s 预算内未完成，失败边界为模型发布阶段；具体是带宽不足导致该阶段
+未在预算内结束，还是该阶段另有阻塞，本轮未能区分。**
+
+同时修正一处数字错误：上一版提交信息写「33.3 MB ... is minutes」，而按
+33.3 MB × 8 ÷ 10 Mbps ≈ **26.6 s** 计算，是**约 27 秒**，不是「数分钟」。evidence 里写的
+27 s 是对的，提交信息错了。
+
+### 这个数据点能支持什么
+
+- R0 在 1000 Mbps 下四轮 203.51 s 完成；10 Mbps 下**同一布局在 900 s 预算内未完成**。
+- 这**与**"带宽是主要成本"一致，但**不能据此断言链路与布局不兼容** —— 那需要把预算放大后
+  重跑，证明它最终会完成且耗时远超 R0。本轮没做这个实验。
+
+Spec 允许保留阻断的条件是「生产入口或机器资源限制阻断某行」。**带宽仿真是实验条件，
+不属于这一情形**，所以 R4 应记为「在既定预算下失败，边界已定位到模型发布阶段」，
+而不是「合规阻断」。
 
 ### 已恢复
 
@@ -652,3 +671,32 @@ R5（10 ms 单向）、R6（0.1% 丢包）本轮未跑。R6 的语法已确认�
 `minindn.py:200` 把 `loss` 按 float 解析，mininet 按百分比处理，故 0.1% 写作 `loss=0.1`）。
 按 R4 的结果推断，R5 的 10 ms 单向会使每层 partial 往返增加约 20 ms × 56 子图 × 33 epochs，
 量级上同样可能触达预算边界；但这只是推断，**未实测**。
+
+## 两条已核实的工具限制（审计指出后核对）
+
+### `--profile-file` 不能用于 TP profile
+
+`load_explicit_profile` 有两条硬要求，`qwen06b-tp-cpu.json` 都不满足：
+
+| 要求 | 位置 | TP profile 实际 |
+| --- | --- | --- |
+| 必须有 `providerRoles` | `prepare-native-deployment.py:322` | **没有** |
+| `turns` 必须恰好 2 条 | 同文件 `:328-330` | **4 条** |
+
+所以显式 profile 路径会以 `KeyError: providerRoles` 或
+`DEPLOYMENT_PROFILE_REQUIRES_TWO_TURNS` 失败。当前 R4/R5 走的是 `--profile` 名称路径
+（`:247-249`），不受影响；但这条路径对后续想用显式 profile 跑变体的人是死路。
+
+### 会话缓存下限 64 只覆盖当前最深计划
+
+`OnnxRuntimeSessionCache.cpp:224-234` 在全部 entry 活跃时抛
+`DI_ONNX_SESSION_CACHE_CAPACITY`。当前下限 64 是按本仓库最深的 58 子图计划选的
+（28 层 × 2 + INIT + HEAD）。**更深的计划会在首 token 前失败**，且 `Config` 只有条目数
+上限、没有字节上限，64 个常驻 CPU session 的内存峰值**未测量**。四轮 TP 通过不能推出
+内存可接受。
+
+### 安装前缀与源码不同步（操作风险）
+
+R4 后只恢复了源码，`/usr/local` 前缀仍是 `bw=10`，直到为 R5 重装才变。
+evidence 里「R0 基线不受影响」**只对源码成立**。今后任何 R0 复跑前必须先确认前缀里
+`two-provider.conf` 是 `delay=0.05ms bw=1000`。
