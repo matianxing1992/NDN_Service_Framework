@@ -275,6 +275,51 @@ def test_long_deadline_rejects_local_launch_before_side_effects(ops, tmp_path, m
     assert not root.exists()
 
 
+@pytest.mark.parametrize('timeout,operation,admitted', [
+    (3601, 'run', True), (86400, 'run', True),
+    (86401, 'run', False), (3601, 'prepare', False),
+])
+def test_split_wan_host_long_deadline_reaches_only_inference_admission(
+        ops, tmp_path, monkeypatch, timeout, operation, admitted):
+    from contextlib import nullcontext
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    path, root = tmp_path / 'deployment.json', tmp_path / 'state'
+    config = {
+        'operation': operation,
+        'platform': {'kind': 'host'},
+        'requester': {'wan_generation': {}},
+        'actors': [
+            {'kind': 'controller', 'external': True},
+            {'kind': 'artifact-authority', 'external': True},
+            {'kind': 'provider', 'external': True},
+            {'kind': 'provider', 'external': False,
+             'parameters': {'offer-backend': 'onnxruntime-cpu'},
+             'resources': {'gpu_devices': []}},
+        ],
+    }
+    monkeypatch.setattr(cluster, '_locator', lambda _: (path, root))
+    monkeypatch.setattr(cluster, 'load_deployment', lambda *_a, **_kw: config)
+    monkeypatch.setattr(cluster, '_read_state', lambda _: None)
+    monkeypatch.setattr(cluster, '_private_directory', lambda _: None)
+    monkeypatch.setattr(cluster, '_lock', lambda _: nullcontext())
+    received = []
+
+    def stop_before_launch(_config, budget):
+        received.append(budget)
+        raise RuntimeError('reached workstation trust admission before launch')
+
+    monkeypatch.setattr(cluster, '_inspect_trust_resources', stop_before_launch)
+    if admitted:
+        with pytest.raises(RuntimeError, match='reached workstation trust admission'):
+            cluster.run_cluster('up', path, timeout=timeout)
+        assert received == [timeout]
+    else:
+        with pytest.raises(cluster.ClusterError, match='timeout above'):
+            cluster.run_cluster('up', path, timeout=timeout)
+        assert not received
+    assert not root.exists()
+
+
 @pytest.mark.parametrize('timeout', [21600, 86400, 259200])
 def test_minindn_long_finite_deadline_reaches_admission(ops, tmp_path, monkeypatch, timeout):
     from contextlib import nullcontext

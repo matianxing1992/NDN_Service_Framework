@@ -233,6 +233,20 @@ def preparation_deployment(config):
     return result
 
 
+def is_split_wan_host(config):
+    if (config['platform']['kind'] != 'host' or
+            'wan_generation' not in config.get('requester', {})):
+        return False
+    actors = config['actors']
+    providers = [actor for actor in actors if actor['kind'] == 'provider']
+    return (any(actor['external'] for actor in actors if actor['kind'] == 'controller') and
+            all(actor['external'] for actor in actors if actor['kind'] == 'artifact-authority') and
+            any(provider['external'] for provider in providers) and
+            any(not provider['external'] and
+                provider['parameters'].get('offer-backend') == 'onnxruntime-cpu' and
+                not provider['resources']['gpu_devices'] for provider in providers))
+
+
 def load_deployment(path, *, prepare_only=False):
     """Return normalized management/native inputs; never mutate the filesystem."""
     source = Path(path).resolve(strict=True)
@@ -802,12 +816,7 @@ def _translate_native(config, by_kind, resolve):
         _fail("requester", "external Requester cannot own native process inputs")
     if authority_external and config["artifact_authority"]:
         _fail("artifact_authority", "external Authority cannot own native process inputs")
-    split_wan_host = (config['platform']['kind'] == 'host' and
-                      by_kind['controller'][0]['external'] and authority_external and
-                      any(provider['external'] for provider in by_kind['provider']) and
-                      any(not provider['external'] and
-                          provider['parameters'].get('offer-backend') == 'onnxruntime-cpu' and
-                          not provider['resources']['gpu_devices'] for provider in by_kind['provider']))
+    split_wan_host = is_split_wan_host(config)
     if not requester_external and not benchmark:
         _translate_requester(requester, network, security, controller, requester_identity,
                              authority_identity, paths, bind,
@@ -822,7 +831,7 @@ def _translate_native(config, by_kind, resolve):
         if requester.get('model_input', {}).get('mode') == 'source-cache':
             for provider in by_kind['provider']:
                 if provider['external']:
-                    if split_wan_host and 'wan_generation' in requester:
+                    if split_wan_host:
                         continue
                     _fail('requester.model_input', 'source-cache requires managed Providers')
                 _bind(provider['parameters'], 'cache-compatibility-source-dir',

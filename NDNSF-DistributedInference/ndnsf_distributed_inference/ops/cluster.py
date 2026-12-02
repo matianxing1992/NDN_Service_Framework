@@ -19,6 +19,7 @@ from .deployment_config import (REPO_BENCHMARK_AUTHENTICATION, REPO_BENCHMARK_FI
                                 REPO_MANIFEST_BENCHMARK_OPTIONS, REPO_MANIFEST_SERVER_OPTIONS,
                                 _identifier, _object, _read_json, _string, _name,
                                 actor_file_keyring, invalid_repo_manifest_benchmark_option,
+                                is_split_wan_host,
                                 load_deployment, provider_cache_path,
                                 provider_recipient_map, wan_component_files)
 from .processes import process_identity, owned_state, stop_owned, write_json
@@ -1103,8 +1104,10 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
     if config['platform']['kind'] == 'slurm-apptainer':
         from .slurm import up
         return up(config, source, root, timeout, debug, timing, repo_benchmark)
-    if timeout > 3600 and config['platform']['kind'] != 'minindn':
-        raise ClusterError('timeout above 3600 seconds requires MiniNDN or slurm-apptainer')
+    if (timeout > 3600 and config['platform']['kind'] != 'minindn' and
+            (prepare_only or not is_split_wan_host(config))):
+        raise ClusterError('timeout above 3600 seconds requires MiniNDN or slurm-apptainer '
+                           'or a split Wan workstation inference run')
     _private_directory(root)
     with _lock(root):
         old = _read_state(root)
