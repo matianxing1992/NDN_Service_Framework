@@ -79,8 +79,17 @@ identity and the production read path. Keep frozen inputs read-only and writable
 state/cache/scratch distinct. Verify actual host/container mounts, particularly
 the container's `/scratch`.
 
+Keep the normalized deployment's persistent `storage.repo_root` and
+`storage.cache_root` under the account-owned `/project/$USER/ndnsf-di/` tree.
+Keep `storage.scratch_root` on the executing job's private `/tmp` bind for
+regenerable spool and temporary files. Keep model source identities and
+cross-job evidence on the project filesystem. Use separate deployment paths
+for Repo objects and reusable Provider cache entries.
+
 Before qualifying, require terminal Slurm success, independently verified
 results and the original nodes' nonforced host audits for owned processes and
 cgroups. Keep the evidence and mark pending closeout if either original audit
 is unavailable. Review cleanup for both terminal jobs and still-pending
-consumers before retiring any shared path.
+consumers before retiring any shared path. Retire only explicitly identified,
+rebuildable caches after checking current references, ownership, mount and
+open-file state. Preserve Repo Data, model assets and qualification evidence.
