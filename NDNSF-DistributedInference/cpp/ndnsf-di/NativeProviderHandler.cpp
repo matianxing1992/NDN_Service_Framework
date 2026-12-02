@@ -2035,6 +2035,7 @@ validateNativeProviderRuntimeReadiness(
     return "DI_RUNTIME_ASSIGNMENT_INCOMPLETE";
   }
   const bool backendRequestsGgufCpu = expectedBackend == "deepseek-v41-gguf-cpu";
+  const bool backendRequestsGgufCuda = expectedBackend == "deepseek-v41-gguf-cuda";
   if (evidence.runnerKind == RunnerKind::NativeYoloPostprocess) {
     // NATIVE_POSTPROCESS is a declared CPU dependency consumer, not a CPU
     // model execution. Keep this branch explicit so a CPU ORT model-layer
@@ -2081,10 +2082,11 @@ validateNativeProviderRuntimeReadiness(
                                   expectedBackend == "onnxruntime-cpu";
   const bool backendIsGenericOnnx = expectedBackend == "onnxruntime";
   if (!backendRequestsCuda && !backendRequestsCpu && !backendRequestsGgufCpu &&
+      !backendRequestsGgufCuda &&
       !backendIsGenericOnnx) {
     return "DI_RUNTIME_BACKEND_MISMATCH";
   }
-  const bool expectsCuda = backendRequestsCuda ||
+  const bool expectsCuda = backendRequestsCuda || backendRequestsGgufCuda ||
                            (backendIsGenericOnnx && deviceRequestsCuda);
   try {
     evidence.validate();
@@ -2093,8 +2095,10 @@ validateNativeProviderRuntimeReadiness(
     return "DI_RUNTIME_EVIDENCE_INVALID";
   }
   if (expectsCuda) {
+    const auto cudaRunner = backendRequestsGgufCuda ? RunnerKind::NativeGgufCuda
+                                                   : RunnerKind::OnnxRuntimeCuda;
     if (!evidence.realCompute ||
-        evidence.runnerKind != RunnerKind::OnnxRuntimeCuda ||
+        evidence.runnerKind != cudaRunner ||
         evidence.deviceKind != "cuda" || evidence.cpuFallbackUsed) {
       return "DI_RUNTIME_CUDA_REQUIRED";
     }

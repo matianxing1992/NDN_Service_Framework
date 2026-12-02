@@ -31,11 +31,12 @@ struct GgufCpuStageResult
   std::vector<float> logits; // Row-major [tokens,vocabulary] at the final stage.
 };
 
-/** Execute a closed CPU layer range for one text sequence. */
+/** Execute a closed text layer range with optional device expert graphs. */
 class GgufCpuStage
 {
 public:
-  GgufCpuStage(std::shared_ptr<const GgufPipelineMaterials> materials, GgufCpuStageLimits limits);
+  GgufCpuStage(std::shared_ptr<const GgufPipelineMaterials> materials, GgufCpuStageLimits limits,
+               GgufExpertBackend expertBackend = {});
   ~GgufCpuStage();
 
   /** Run a consecutive chunk and prepare its output before committing local state. */

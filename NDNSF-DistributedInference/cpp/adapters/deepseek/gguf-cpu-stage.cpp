@@ -57,7 +57,8 @@ finite(float value)
 class GgufCpuStage::Impl
 {
 public:
-  Impl(std::shared_ptr<const GgufPipelineMaterials> materials, GgufCpuStageLimits limits)
+  Impl(std::shared_ptr<const GgufPipelineMaterials> materials, GgufCpuStageLimits limits,
+       GgufExpertBackend expertBackend)
     : m_materials(std::move(materials)), m_limits(limits)
   {
     if (!m_materials || !m_materials->contract || !limits.contextTokens || !limits.stateBytes ||
@@ -132,7 +133,8 @@ public:
         throw std::invalid_argument("GGUF_CPU_STAGE_VOCABULARY");
     }
     m_decoder = std::make_unique<GgufCpuDecoderLayer>(m_materials, limits.hostExpertCacheBytes,
-      limits.expertWorkspaceBytes, limits.layerWorkspaceBytes, limits.threads);
+      limits.expertWorkspaceBytes, limits.layerWorkspaceBytes, limits.threads,
+      std::move(expertBackend));
     m_attention = std::make_unique<GgufCpuSwa>(m_materials, limits.attentionWorkspaceBytes,
       limits.threads, compressed ? limits.indexWorkspaceBytes : 0);
     if (compressed) {
@@ -389,8 +391,8 @@ private:
 };
 
 GgufCpuStage::GgufCpuStage(std::shared_ptr<const GgufPipelineMaterials> materials,
-                           GgufCpuStageLimits limits)
-  : m_impl(std::make_unique<Impl>(std::move(materials), limits))
+                           GgufCpuStageLimits limits, GgufExpertBackend expertBackend)
+  : m_impl(std::make_unique<Impl>(std::move(materials), limits, std::move(expertBackend)))
 {
 }
 

@@ -111,9 +111,11 @@ class GgufCpuDecoderLayer::Impl
 {
 public:
   Impl(std::shared_ptr<const GgufPipelineMaterials> materials, std::uint64_t maxHostCacheBytes,
-       std::uint64_t maxExpertWorkspaceBytes, std::uint64_t maxBoundaryWorkspaceBytes, int threads)
+       std::uint64_t maxExpertWorkspaceBytes, std::uint64_t maxBoundaryWorkspaceBytes, int threads,
+       GgufExpertBackend expertBackend)
     : m_materials(std::move(materials))
-    , m_expert(m_materials, maxHostCacheBytes, maxExpertWorkspaceBytes, threads)
+    , m_expert(m_materials, maxHostCacheBytes, maxExpertWorkspaceBytes, threads,
+               std::move(expertBackend))
     , m_workspace(maxBoundaryWorkspaceBytes)
   {
     const auto graph = nativeReadGgufPipelineGraph(*m_materials);
@@ -331,9 +333,10 @@ private:
 GgufCpuDecoderLayer::GgufCpuDecoderLayer(std::shared_ptr<const GgufPipelineMaterials> materials,
                                        std::uint64_t maxHostCacheBytes,
                                        std::uint64_t maxExpertWorkspaceBytes,
-                                       std::uint64_t maxBoundaryWorkspaceBytes, int threads)
+                                       std::uint64_t maxBoundaryWorkspaceBytes, int threads,
+                                       GgufExpertBackend expertBackend)
   : m_impl(std::make_unique<Impl>(std::move(materials), maxHostCacheBytes, maxExpertWorkspaceBytes,
-                                  maxBoundaryWorkspaceBytes, threads))
+                                 maxBoundaryWorkspaceBytes, threads, std::move(expertBackend)))
 {
 }
 

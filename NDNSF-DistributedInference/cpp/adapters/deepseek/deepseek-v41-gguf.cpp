@@ -2073,6 +2073,11 @@ nativeBuildGgufPipelineCatalogLayout(const NativeJson& root, NativeModelDescript
   if (plan.roles.empty() || ranges.size() >= layerCount ||
       ranges.size() + 1 != plan.roles.size())
     fail("GGUF_PIPELINE_CATALOG_COVER");
+  const auto roleAbis = recipe.find("backend_abi_by_role");
+  if (roleAbis != recipe.end() && (recipe.contains("backend_abi") || !roleAbis->is_object() ||
+      roleAbis->size() != plan.roles.size())) {
+    fail("GGUF_PIPELINE_CATALOG_BACKEND_ABI");
+  }
   ranges.insert(ranges.begin(), 0);
   ranges.push_back(layerCount);
   candidate.inputIngressRole = plan.roles.front();
@@ -2135,7 +2140,15 @@ nativeBuildGgufPipelineCatalogLayout(const NativeJson& root, NativeModelDescript
     role.artifactProfileDigest = recipe.at("artifact_profile_digest").get<std::string>();
     role.graphDigest = graph.graphDigest;
     role.ggufMaterialIndexDigest = model.canonicalSourceDigest;
-    role.backendAbi = recipe.at("backend_abi").get<std::string>();
+    if (roleAbis != recipe.end()) {
+      const auto abi = roleAbis->find(name);
+      if (abi == roleAbis->end() || !abi->is_string() || abi->get_ref<const std::string&>().empty())
+        fail("GGUF_PIPELINE_CATALOG_BACKEND_ABI", name);
+      role.backendAbi = abi->get<std::string>();
+    }
+    else {
+      role.backendAbi = recipe.at("backend_abi").get<std::string>();
+    }
     role.expectedInputs = assemblyPorts(inputs);
     role.expectedOutputs = assemblyPorts(outputs);
     auto [stateInput, stateOutput] = ggufPipelineStatePorts(begin);

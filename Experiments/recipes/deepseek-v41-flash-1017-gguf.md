@@ -140,24 +140,35 @@ The artifact row has an empty `path` and these `metadata` fields:
 | `ggufMaterialIndexDigest` | Deployment-pinned inventory SHA-256 |
 | `ggufModelManifestDigest` | Deployment-pinned model manifest SHA-256 |
 | `ggufBackendAbi` | ABI of the deployed stage runner |
-| `ggufCpuLimits` | CPU runner limits as a JSON object encoded in a metadata string |
+| `ggufCpuLimits` | Host execution limits as a JSON object encoded in a metadata string |
+| `ggufCudaLimits` | GPU expert weight and graph limits for a CUDA role, encoded in a metadata string |
 
 After Selection authorization the Provider matches the pins and role ABI,
 recomputes the role digest, opens the selected shard headers, and checks the
 stage's attention dependencies against the verified metadata. The
 metadata shard is part of both stage closures and counts toward the source
 byte limit. The Provider passes typed material to the runner factory.
-With Waf's `--ggml-prefix` enabled, the factory registers the CPU range
-runner. For that backend, use `ndnsf-deepseek-v41-gguf-cpu-v1` for both
-`ggufBackendAbi` and the Requester recipe's `backend_abi`. Supply
+With Waf's `--ggml-prefix` enabled, the factory registers the CPU and hybrid
+CUDA stage runners. Use `ndnsf-deepseek-v41-gguf-cpu-v1` for the CPU backend
+and `ndnsf-deepseek-v41-gguf-cuda-experts-v1` for the CUDA backend. The Requester
+recipe's `backend_abi` supplies a common ABI for the entire layout. For a mixed
+layout, use `backend_abi_by_role` with one entry per role in place of `backend_abi`.
+The Provider's `ggufBackendAbi` must match its role. Supply
 `context_tokens`, `threads`, `state_bytes`, `host_expert_cache_bytes`,
 `expert_workspace_bytes`, `layer_workspace_bytes`, `attention_workspace_bytes`,
 `index_workspace_bytes`, `compressor_workspace_bytes`, and `edge_workspace_bytes`
 as unsigned integers in `ggufCpuLimits`. Set `expert_tier` to `host` for
 bounded host caching or `nvme` for direct reads. The Provider owns these
 limits. They constrain the authenticated role and its admitted token prefix.
+For CUDA roles, supply positive unsigned byte limits `weight_bytes` and
+`graph_bytes` in `ggufCudaLimits`. Their sum must fit the role's sealed device
+memory requirement. Reserve additional headroom in the role's resource profile
+for CUDA runtime and kernel workspace. Selection binds one `cuda:<slot>` from
+the Provider's offer. Device lookup and graph execution require that device.
+The hybrid ABI puts routed and shared expert matrix operations on CUDA and
+keeps attention, Engram, KV, routing, and reduction on the Provider's CPU.
 
-The CPU runner accepts native generation epochs and keeps its KV, compressor
+The stage runner accepts native generation epochs and keeps its KV, compressor
 fragments and token history in the Provider. It emits the four typed tensors
 for an intermediate stage or logits for a final stage. Decode requires the
 previous epoch's local state handle. The Requester seals one
@@ -191,9 +202,9 @@ are the SHA-256 of canonical JSON containing
 
 `splitter.roles` is the stage order, `splitter.cuts` is the list of internal
 layer boundaries, and `splitter.resources_by_role` gives each role's
-resource profile with exactly one concrete GGUF backend. The recipe
-includes `artifact_profile_digest`, `backend_abi`, `quantization`, and
-`protection_epoch`. Use `input_format: OPAQUE` with a positive
+resource profile with exactly one concrete GGUF backend. The recipe includes
+`artifact_profile_digest`, the [stage ABI fields](#provider-pipeline-material-configuration),
+`quantization`, and `protection_epoch`. Use `input_format: OPAQUE` with a positive
 `max_payload_bytes`. The loader derives each stage's source-byte bound
 from the physical shard closure. The wire contracts carry float32 hidden
 and previous FFN pre-mix plus int64 positions and token IDs at each boundary.
@@ -286,8 +297,10 @@ CMake build can build target `ggml` and install its `ggml` subdirectory.
 The installed runtime needs the matching `libggml`, `libggml-cpu`, and
 `libggml-base` shared libraries. The baseline Waf configuration leaves
 this dependency disabled. For an SDK with CUDA registered at startup, build the
-same pinned GGML revision with `GGML_CUDA=ON` and `GGML_BACKEND_DL=OFF` and make
-the matching CUDA backend and runtime libraries available to the executable.
+same pinned GGML revision with `GGML_CUDA=ON`, `GGML_BACKEND_DL=OFF`, and
+`GGML_CUDA_GRAPHS=OFF`. Each expert call owns short-lived graph tensors and
+buffers. The stage executes synchronous GGML graphs without CUDA graph capture.
+Make the matching CUDA backend and runtime libraries available to the executable.
 
 `GgufCpuExpert::runMoe` consumes authenticated stage materials and token
 rows after the layer's FFN normalization. The text router computes
@@ -314,9 +327,10 @@ that device. It uploads verified original-weight ranges on cache misses,
 evicts resident expert triplets in order of least recent use, and checks
 separate limits for the GGML weight and graph buffers. Those limits exclude
 the CUDA runtime and backend kernel workspace. Unavailable devices, unsupported
-operations and exceeded budgets produce explicit errors. This diagnostic
-exercises the expert boundary. CUDA deployment of the full Provider stage
-requires separate installation and runtime qualification.
+operations and exceeded budgets produce explicit errors. The Provider uses the
+same expert backend under the hybrid stage ABI. The diagnostic exercises only
+the expert boundary. Deployment still requires the matching CUDA SDK in the
+installed candidate and actual device qualification.
 
 `GgufCpuDecoderLayer` wraps the MoE with the 1017 single-pass mHC and RMS
 normalization. The entry takes `hidden [tokens,4,hidden]` and, after global

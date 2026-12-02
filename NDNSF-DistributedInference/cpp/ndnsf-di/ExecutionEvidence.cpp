@@ -22,6 +22,7 @@ bool isRealRunner(RunnerKind kind)
 {
   return kind == RunnerKind::OnnxRuntimeCpu ||
          kind == RunnerKind::NativeGgufCpu ||
+         kind == RunnerKind::NativeGgufCuda ||
          kind == RunnerKind::OnnxRuntimeCuda ||
          kind == RunnerKind::Transformers ||
          kind == RunnerKind::LlamaServer;
@@ -98,6 +99,7 @@ std::string toString(RunnerKind kind)
     case RunnerKind::OnnxRuntimeCpu: return "onnxruntime-cpu";
     case RunnerKind::OnnxRuntimeCuda: return "onnxruntime-cuda";
     case RunnerKind::NativeGgufCpu: return "deepseek-v41-gguf-cpu";
+    case RunnerKind::NativeGgufCuda: return "deepseek-v41-gguf-cuda";
     case RunnerKind::NativeYoloPostprocess: return "native-yolo-postprocess";
     case RunnerKind::Transformers: return "transformers";
     case RunnerKind::LlamaServer: return "llama-server";
@@ -113,6 +115,7 @@ RunnerKind runnerKindFromString(const std::string& value)
   if (value == "onnxruntime-cpu") return RunnerKind::OnnxRuntimeCpu;
   if (value == "onnxruntime-cuda") return RunnerKind::OnnxRuntimeCuda;
   if (value == "deepseek-v41-gguf-cpu") return RunnerKind::NativeGgufCpu;
+  if (value == "deepseek-v41-gguf-cuda") return RunnerKind::NativeGgufCuda;
   if (value == "native-yolo-postprocess") return RunnerKind::NativeYoloPostprocess;
   if (value == "transformers") return RunnerKind::Transformers;
   if (value == "llama-server") return RunnerKind::LlamaServer;
@@ -150,7 +153,8 @@ void ExecutionEvidence::validate() const
   if (runnerKind == RunnerKind::Unknown || realCompute != isRealRunner(runnerKind)) {
     throw std::invalid_argument("execution evidence real-compute classification mismatch");
   }
-  if (runnerKind == RunnerKind::OnnxRuntimeCuda && deviceId.empty()) {
+  if ((runnerKind == RunnerKind::OnnxRuntimeCuda || runnerKind == RunnerKind::NativeGgufCuda) &&
+      deviceId.empty()) {
     throw std::invalid_argument("CUDA execution evidence missing device id");
   }
   if (deviceId == "multi" && deviceIds.empty()) {

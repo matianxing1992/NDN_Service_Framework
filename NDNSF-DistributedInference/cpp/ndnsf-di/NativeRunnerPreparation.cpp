@@ -33,7 +33,7 @@ registerMaintainedNativeProviderBackends(RegistryNativeModelRunnerFactory& facto
   deepseek::registerGgufProcessBackend(factory);
   deepseek::registerGgufServeBackend(factory);
 #ifdef NDNSF_DI_HAVE_GGUF_CPU_STAGE
-  deepseek::registerGgufCpuStageBackend(factory);
+  deepseek::registerGgufStageBackends(factory);
 #endif
 }
 
@@ -43,7 +43,7 @@ nativeGgufPipelineDeployments(const std::map<std::string, NativeModelRunnerSpec>
   std::map<std::string, NativeGgufPipelineDeployment> deployments;
   for (const auto& [role, spec] : specs) {
     if (spec.backend != deepseek::GGUF_CPU_STAGE_BACKEND &&
-        spec.backend != "deepseek-v41-gguf-cuda")
+        spec.backend != deepseek::GGUF_CUDA_STAGE_BACKEND)
       continue;
     const auto field = [&](const char* key) -> const std::string& {
       const auto value = spec.metadata.find(key);
@@ -53,10 +53,15 @@ nativeGgufPipelineDeployments(const std::map<std::string, NativeModelRunnerSpec>
     };
     NativeGgufPipelineDeployment value{spec.backend, field("ggufBackendAbi"),
       field("ggufModelManifestDigest"), field("ggufMaterialIndexDigest"),
-      field("ggufMaterialIndex"), field("ggufRoleIndex"), field("ggufShardDirectory"), {}};
-    const auto limits = spec.metadata.find(deepseek::GGUF_CPU_LIMITS_METADATA);
-    if (limits != spec.metadata.end())
+      field("ggufMaterialIndex"), field("ggufRoleIndex"), field("ggufShardDirectory"), {}, {}};
+    if (spec.backend == deepseek::GGUF_CUDA_STAGE_BACKEND) {
+      value.cpuLimits = field(deepseek::GGUF_CPU_LIMITS_METADATA);
+      value.cudaLimits = field(deepseek::GGUF_CUDA_LIMITS_METADATA);
+    }
+    else if (const auto limits = spec.metadata.find(deepseek::GGUF_CPU_LIMITS_METADATA);
+             limits != spec.metadata.end()) {
       value.cpuLimits = limits->second;
+    }
     const auto isDigest = [](const std::string& value) {
       return value.size() == 71 && value.compare(0, 7, "sha256:") == 0 &&
         std::all_of(value.begin() + 7, value.end(), [](char ch) {
@@ -116,6 +121,8 @@ prepareMaintainedNativeRole(const NativeSelectionProjectionV3& projection,
   spec.backend = role.backend;
   if (!deployment.cpuLimits.empty())
     spec.metadata[deepseek::GGUF_CPU_LIMITS_METADATA] = deployment.cpuLimits;
+  if (!deployment.cudaLimits.empty())
+    spec.metadata[deepseek::GGUF_CUDA_LIMITS_METADATA] = deployment.cudaLimits;
   spec.ggufPipelineMaterials = std::make_shared<const deepseek::GgufPipelineMaterials>(
     deepseek::GgufPipelineMaterials{std::make_shared<const NativeSelectionRoleV3>(role),
                                     std::move(shards)});

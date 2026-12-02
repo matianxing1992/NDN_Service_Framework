@@ -15,7 +15,8 @@ struct GgufDecoderLayerState
 
 /** CPU mHC, normalization and MoE for a GGUF decoder layer.
  *
- * The owning stage supplies attention on normalized [tokens,hidden] rows.
+ * The owning stage supplies attention on normalized [tokens,hidden] rows and
+ * can select a device backend for the expert graphs.
  * It supplies the token chunk for an Engram layer and owns KV mutation/commit.
  * An exception leaves the caller's input state untouched.
  */
@@ -26,7 +27,8 @@ public:
 
   GgufCpuDecoderLayer(std::shared_ptr<const GgufPipelineMaterials> materials,
                       std::uint64_t maxHostCacheBytes, std::uint64_t maxExpertWorkspaceBytes,
-                      std::uint64_t maxBoundaryWorkspaceBytes, int threads);
+                      std::uint64_t maxBoundaryWorkspaceBytes, int threads,
+                      GgufExpertBackend expertBackend = {});
   ~GgufCpuDecoderLayer();
 
   GgufDecoderLayerState

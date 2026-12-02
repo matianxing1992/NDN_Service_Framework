@@ -9,11 +9,13 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-generation-feedback.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstring>
 #include <iterator>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
+#include <string_view>
 
 namespace ndnsf::di::deepseek {
 namespace {
@@ -50,6 +52,39 @@ readLimits(const NativeModelRunnerSpec& spec)
           tier == "host" ? GgufExpertTier::HOST : GgufExpertTier::NVME};
 }
 
+GgufExpertBackend
+makeCudaExpertBackend(const NativeModelRunnerSpec& spec, const NativeSelectionRoleV3& role)
+{
+  if (role.deviceSet.size() != 1 || role.deviceSet.front().rfind("cuda:", 0) != 0)
+    throw std::invalid_argument("GGUF_CUDA_RUNNER_DEVICE");
+  const auto ordinal = std::string_view(role.deviceSet.front()).substr(5);
+  std::uint32_t slot = 0;
+  const auto [end, error] = std::from_chars(ordinal.data(), ordinal.data() + ordinal.size(), slot);
+  if (error != std::errc{} || end != ordinal.data() + ordinal.size() ||
+      ordinal != std::to_string(slot)) {
+    throw std::invalid_argument("GGUF_CUDA_RUNNER_DEVICE");
+  }
+
+  const auto entry = spec.metadata.find(GGUF_CUDA_LIMITS_METADATA);
+  if (entry == spec.metadata.end() || entry->second.size() > 256)
+    throw std::invalid_argument("GGUF_CUDA_RUNNER_LIMITS");
+  const auto limits = nativeParseJson(entry->second, 2);
+  if (!limits.is_object() || limits.size() != 2 || !limits.contains("weight_bytes") ||
+      !limits.contains("graph_bytes") || !limits.at("weight_bytes").is_number_unsigned() ||
+      !limits.at("graph_bytes").is_number_unsigned()) {
+    throw std::invalid_argument("GGUF_CUDA_RUNNER_LIMITS");
+  }
+  const auto weights = limits.at("weight_bytes").get<std::uint64_t>();
+  const auto graph = limits.at("graph_bytes").get<std::uint64_t>();
+  if (!weights || !graph || weights > std::numeric_limits<std::uint64_t>::max() - graph)
+    throw std::invalid_argument("GGUF_CUDA_RUNNER_LIMITS");
+  constexpr std::uint64_t MIB = 1U << 20;
+  const auto total = weights + graph;
+  if (total / MIB + (total % MIB != 0) > role.requiredDeviceMemoryMb)
+    throw std::invalid_argument("GGUF_CUDA_RUNNER_DEVICE_BUDGET");
+  return makeGgufCudaExpertBackend(slot, weights, graph);
+}
+
 template<typename T>
 std::vector<T>
 readValues(const NamedTensorView& tensor, TensorElementType type,
@@ -71,18 +106,21 @@ view(std::string name, TensorElementType type, std::vector<std::int64_t> shape,
           {reinterpret_cast<const std::uint8_t*>(values.data()), values.size() * sizeof(T)}};
 }
 
-class GgufCpuStageRunner final : public NativeModelRunner
+class GgufStageRunner final : public NativeModelRunner
 {
 public:
   explicit
-  GgufCpuStageRunner(const NativeModelRunnerSpec& spec)
+  GgufStageRunner(const NativeModelRunnerSpec& spec, bool cuda)
     : m_role(spec.ggufPipelineMaterials->contract)
     , m_lifetime(spec.lifetime)
     , m_protectedResidentUse(spec.protectedResidentUse)
     , m_limits(readLimits(spec))
-    , m_stage(std::make_unique<GgufCpuStage>(spec.ggufPipelineMaterials, m_limits))
-    , m_evidence(executionEvidenceFromRunnerSpec(spec, RunnerKind::NativeGgufCpu,
-                                                GGUF_CPU_STAGE_ABI, "cpu", "0"))
+    , m_stage(std::make_unique<GgufCpuStage>(spec.ggufPipelineMaterials, m_limits,
+        cuda ? makeCudaExpertBackend(spec, *m_role) : GgufExpertBackend{}))
+    , m_evidence(executionEvidenceFromRunnerSpec(spec,
+        cuda ? RunnerKind::NativeGgufCuda : RunnerKind::NativeGgufCpu,
+        m_role->backendAbi, cuda ? "cuda" : "cpu",
+        cuda ? m_role->deviceSet.front().substr(5) : "0"))
     , m_statePort(ggufPipelineStatePorts(m_role->layerBegin).first.name)
     , m_final(std::any_of(m_role->expectedOutputs.begin(), m_role->expectedOutputs.end(),
                          [](const auto& port) { return port.name == "logits"; }))
@@ -327,32 +365,42 @@ private:
   mutable std::mutex m_mutex;
 };
 
+std::shared_ptr<NativeModelRunner>
+makeStageRunner(const NativeModelRunnerSpec& spec, bool cuda)
+{
+  const auto& materials = spec.ggufPipelineMaterials;
+  const auto* backend = cuda ? GGUF_CUDA_STAGE_BACKEND : GGUF_CPU_STAGE_BACKEND;
+  const auto* abi = cuda ? GGUF_CUDA_STAGE_ABI : GGUF_CPU_STAGE_ABI;
+  if (spec.kind != "gguf" || !spec.path.empty() || !materials || !materials->contract ||
+      materials->contract->selectedRole != spec.role || materials->contract->backend != backend ||
+      materials->contract->backendAbi != abi || (!cuda && !materials->contract->deviceSet.empty())) {
+    throw std::invalid_argument(cuda ? "GGUF_CUDA_RUNNER_MATERIAL" : "GGUF_CPU_RUNNER_MATERIAL");
+  }
+  const auto& role = *materials->contract;
+  const auto [input, output] = ggufPipelineStatePorts(role.layerBegin);
+  const auto hasPort = [](const auto& ports, const auto& wanted) {
+    const auto found = std::find_if(ports.begin(), ports.end(), [&](const auto& port) {
+      return port.name == wanted.name;
+    });
+    return found != ports.end() && found->dtype == wanted.dtype && found->shape == wanted.shape &&
+      std::none_of(std::next(found), ports.end(),
+                   [&](const auto& port) { return port.name == wanted.name; });
+  };
+  if (!hasPort(role.expectedInputs, input) || !hasPort(role.expectedOutputs, output))
+    throw std::invalid_argument("GGUF_CPU_RUNNER_STATE_PORTS");
+  return std::make_shared<GgufStageRunner>(spec, cuda);
+}
+
 } // namespace
 
 void
-registerGgufCpuStageBackend(RegistryNativeModelRunnerFactory& factory)
+registerGgufStageBackends(RegistryNativeModelRunnerFactory& factory)
 {
   factory.registerBackend(GGUF_CPU_STAGE_BACKEND, [](const NativeModelRunnerSpec& spec) {
-    const auto& materials = spec.ggufPipelineMaterials;
-    if (spec.kind != "gguf" || !spec.path.empty() || !materials || !materials->contract ||
-        materials->contract->selectedRole != spec.role ||
-        materials->contract->backend != GGUF_CPU_STAGE_BACKEND ||
-        materials->contract->backendAbi != GGUF_CPU_STAGE_ABI) {
-      throw std::invalid_argument("GGUF_CPU_RUNNER_MATERIAL");
-    }
-    const auto& role = *materials->contract;
-    const auto [input, output] = ggufPipelineStatePorts(role.layerBegin);
-    const auto hasPort = [](const auto& ports, const auto& wanted) {
-      const auto found = std::find_if(ports.begin(), ports.end(), [&](const auto& port) {
-        return port.name == wanted.name;
-      });
-      return found != ports.end() && found->dtype == wanted.dtype && found->shape == wanted.shape &&
-        std::none_of(std::next(found), ports.end(),
-                     [&](const auto& port) { return port.name == wanted.name; });
-    };
-    if (!hasPort(role.expectedInputs, input) || !hasPort(role.expectedOutputs, output))
-      throw std::invalid_argument("GGUF_CPU_RUNNER_STATE_PORTS");
-    return std::make_shared<GgufCpuStageRunner>(spec);
+    return makeStageRunner(spec, false);
+  });
+  factory.registerBackend(GGUF_CUDA_STAGE_BACKEND, [](const NativeModelRunnerSpec& spec) {
+    return makeStageRunner(spec, true);
   });
 }
 

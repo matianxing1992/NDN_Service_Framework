@@ -584,6 +584,35 @@ BOOST_AUTO_TEST_CASE(PinnedPipelineMaterialBindsStageGeometryAndTensorContracts)
   BOOST_CHECK(!validateNativePreparedRunnerSpec(projection, spec));
   BOOST_CHECK(validateNativePreparedRunnerSpec(projection, NativeModelRunnerSpec{}));
 
+  auto cudaProjection = projection;
+  auto& cudaRole = cudaProjection.assembly;
+  cudaRole.backend = "deepseek-v41-gguf-cuda";
+  cudaRole.backendAbi = "ndnsf-deepseek-v41-gguf-cuda-experts-v1";
+  cudaRole.deviceSet = {"cuda:3"};
+  cudaRole.requiredDeviceMemoryMb = 4;
+  cudaRole.artifactDigest = nativePlanGgufPipelineRoleMaterial(indexFile, roleFile, identity,
+                                                            cudaRole).artifactDigest;
+  auto cudaManifest = manifest;
+  auto& cudaArtifact = cudaManifest["services"][0]["artifacts"][0];
+  cudaArtifact["backend"] = cudaRole.backend;
+  cudaArtifact["metadata"]["ggufBackendAbi"] = cudaRole.backendAbi;
+  cudaArtifact["metadata"]["ggufCpuLimits"] = "fixture host budget";
+  const auto cudaDeployments = [&] {
+    std::istringstream input(nativeCanonicalJson(cudaManifest));
+    return nativeGgufPipelineDeployments(
+      nativeModelRunnerSpecsByRoleForServiceManifestFromJson(input, "/inference"));
+  };
+  BOOST_CHECK_EXCEPTION(cudaDeployments(), std::invalid_argument, [](const auto& error) {
+    return std::string(error.what()) == "DI_GGUF_DEPLOYMENT_FIELD_MISSING: ggufCudaLimits";
+  });
+  const std::string cudaCaps = R"({"weight_bytes":1048576,"graph_bytes":1048576})";
+  cudaArtifact["metadata"]["ggufCudaLimits"] = cudaCaps;
+  const auto cudaSpec = prepareMaintainedNativeRole(cudaProjection, onnx, cudaDeployments());
+  BOOST_REQUIRE(cudaSpec.ggufPipelineMaterials);
+  BOOST_CHECK(!validateNativePreparedRunnerSpec(cudaProjection, cudaSpec));
+  BOOST_CHECK_EQUAL(cudaSpec.metadata.at("ggufCudaLimits"), cudaCaps);
+  BOOST_CHECK_EQUAL(cudaSpec.ggufPipelineMaterials->contract->deviceSet.at(0), "cuda:3");
+
   auto mismatched = projection;
   mismatched.assembly.modelManifestDigest = nativePlanningDigest("wrong-model-root");
   BOOST_CHECK_EXCEPTION(prepareMaintainedNativeRole(mismatched, onnx, deployments),
@@ -771,6 +800,36 @@ BOOST_AUTO_TEST_CASE(RequestCatalogSealsGgufStagesUsingOnlyThePinnedMetadataShar
   BOOST_CHECK_EQUAL(binding.manifestDigest, manifest);
   BOOST_CHECK_EQUAL(binding.artifactNameByRole.at("Stage1"), catalog.model.canonicalSourceName);
   BOOST_CHECK_EQUAL(binding.artifactDigestByRole.at("Stage1"), prepared.roles.back().artifactDigest);
+
+  auto mixed = config;
+  auto mixedModel = model;
+  mixedModel.adapter.backends.push_back("deepseek-v41-gguf-cuda");
+  mixed["model"] = nativeParseJson(mixedModel.canonicalJson());
+  const NativeRoleResourceRequirement cudaResource{
+    {"deepseek-v41-gguf-cuda"}, 4U << 20, 2U << 20, 0, 0, 0, 1.0};
+  mixed["splitter"]["resources_by_role"]["Stage1"] =
+    nativeParseJson(cudaResource.canonicalJson());
+  mixed["recipe"].erase("backend_abi");
+  mixed["recipe"]["backend_abi_by_role"] = {
+    {"Stage0", "ndnsf-deepseek-v41-gguf-cpu-v1"},
+    {"Stage1", "ndnsf-deepseek-v41-gguf-cuda-experts-v1"}};
+  const auto loadMixed = [&] {
+    return NativeRequestCatalog::load(nativeCanonicalJson(mixed), {}, control);
+  };
+  const auto mixedCatalog = loadMixed();
+  const auto& mixedRoles = mixedCatalog.planningCache->candidates.front().roles;
+  BOOST_REQUIRE_EQUAL(mixedRoles.size(), 2u);
+  BOOST_CHECK_EQUAL(mixedRoles.front().backendAbi, "ndnsf-deepseek-v41-gguf-cpu-v1");
+  BOOST_CHECK_EQUAL(mixedRoles.back().backend, "deepseek-v41-gguf-cuda");
+  BOOST_CHECK_EQUAL(mixedRoles.back().backendAbi, "ndnsf-deepseek-v41-gguf-cuda-experts-v1");
+  BOOST_CHECK_EQUAL(mixedRoles.back().requiredDeviceMemoryMb, 6u);
+  BOOST_CHECK(mixedRoles.back().deviceSet.empty());
+  BOOST_CHECK_EQUAL(nativePlanGgufPipelineRoleMaterial(indexFile, roleFile, indexDigest,
+    mixedRoles.back()).artifactDigest, mixedRoles.back().artifactDigest);
+  mixed["recipe"]["backend_abi_by_role"].erase("Stage1");
+  BOOST_CHECK_EXCEPTION(loadMixed(), std::runtime_error, [](const auto& error) {
+    return std::string(error.what()).find("GGUF_PIPELINE_CATALOG_BACKEND_ABI") == 0;
+  });
 
   const auto ownedModel = catalog.preparation->modelRefFor(model);
   const auto owned = catalog.planningCache->validatedTemplate(*ownedModel,
@@ -1633,6 +1692,18 @@ BOOST_AUTO_TEST_CASE(CpuStageRunsClosedRangesAndRollsBackAfterOutputFailure)
   for (std::size_t i = 0; i < expected.size(); ++i)
     BOOST_CHECK_SMALL(all.logits[i] - expected[i], 1e-5f);
 
+  GgufCpuStage backendStage(whole, limits, GgufExpertBackend{
+    std::shared_ptr<ggml_backend>(ggml_backend_cpu_init(), ggml_backend_free),
+    1U << 20, 1U << 20});
+  const auto backendPrefill = backendStage.run(0, {0}, {});
+  const auto backendDecode = backendStage.run(1, {1, 2}, {});
+  BOOST_REQUIRE_EQUAL(backendPrefill.logits.size(), 3u);
+  BOOST_REQUIRE_EQUAL(backendDecode.logits.size(), 6u);
+  BOOST_CHECK(std::equal(backendPrefill.logits.begin(), backendPrefill.logits.end(),
+                         all.logits.begin()));
+  BOOST_CHECK(std::equal(backendDecode.logits.begin(), backendDecode.logits.end(),
+                         all.logits.begin() + 3));
+
   const auto prefill = retry.run(0, {0}, {});
   headBytes.back() ^= 1;
   writeFile(output, headBytes);
@@ -1708,6 +1779,43 @@ BOOST_AUTO_TEST_CASE(CpuStageRunsClosedRangesAndRollsBackAfterOutputFailure)
     BOOST_CHECK(validateNativeProviderRuntimeReadiness(evidence, roleName, "onnxruntime-cpu",
                                                         "cpu", role->artifactDigest));
     BOOST_CHECK(runnerKindFromString(toString(evidence.runnerKind)) == RunnerKind::NativeGgufCpu);
+    if (begin == 0) {
+      const auto errorIs = [](const std::string& reason) {
+        return [reason](const std::exception& error) { return error.what() == reason; };
+      };
+      auto cudaRole = std::make_shared<NativeSelectionRoleV3>(*role);
+      cudaRole->backend = spec.backend = GGUF_CUDA_STAGE_BACKEND;
+      cudaRole->backendAbi = GGUF_CUDA_STAGE_ABI;
+      spec.ggufPipelineMaterials = std::make_shared<const GgufPipelineMaterials>(
+        GgufPipelineMaterials{cudaRole, stored->shards});
+      BOOST_CHECK_EXCEPTION(factory.create(spec), std::invalid_argument,
+                            errorIs("GGUF_CUDA_RUNNER_DEVICE"));
+      cudaRole->deviceSet = {"cuda:4294967295"};
+      BOOST_CHECK_EXCEPTION(factory.create(spec), std::invalid_argument,
+                            errorIs("GGUF_CUDA_RUNNER_LIMITS"));
+      spec.metadata[GGUF_CUDA_LIMITS_METADATA] = R"({"weight_bytes":1048576,"graph_bytes":1048576})";
+      cudaRole->requiredDeviceMemoryMb = 1;
+      BOOST_CHECK_EXCEPTION(factory.create(spec), std::invalid_argument,
+                            errorIs("GGUF_CUDA_RUNNER_DEVICE_BUDGET"));
+      cudaRole->requiredDeviceMemoryMb = 2;
+      BOOST_CHECK_EXCEPTION(factory.create(spec), std::runtime_error,
+                            errorIs("GGUF_CUDA_EXPERT_DEVICE_UNAVAILABLE"));
+
+      // Exercise readiness admission separately from device execution.
+      auto cudaEvidence = evidence;
+      cudaEvidence.runnerKind = RunnerKind::NativeGgufCuda;
+      cudaEvidence.deviceKind = "cuda";
+      cudaEvidence.deviceId = "3";
+      cudaEvidence.deviceIds = {"3"};
+      cudaEvidence.runtimeVersion = GGUF_CUDA_STAGE_ABI;
+      BOOST_CHECK(runnerKindFromString(toString(cudaEvidence.runnerKind)) == RunnerKind::NativeGgufCuda);
+      BOOST_CHECK(!validateNativeProviderRuntimeReadiness(cudaEvidence, roleName,
+        GGUF_CUDA_STAGE_BACKEND, "cuda:3", role->artifactDigest));
+      BOOST_CHECK(validateNativeProviderRuntimeReadiness(cudaEvidence, roleName,
+        GGUF_CUDA_STAGE_BACKEND, "cuda:1", role->artifactDigest) == "DI_RUNTIME_DEVICE_MISMATCH");
+      BOOST_CHECK(validateNativeProviderRuntimeReadiness(cudaEvidence, roleName,
+        "onnxruntime-cuda", "cuda:3", role->artifactDigest) == "DI_RUNTIME_CUDA_REQUIRED");
+    }
     NativeProviderRunnerReuseCache reuse(1);
     reuse.publish(projection, "/provider", "boot", nullptr, runner);
     BOOST_CHECK(!reuse.lookup(projection, "/provider", "boot", nullptr));

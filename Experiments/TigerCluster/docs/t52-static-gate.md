@@ -40,6 +40,11 @@ Available real evidence:
   used the GGML CPU backend for graph execution and exercised the installed
   probe's unavailable-device error. CUDA kernel execution and its additional
   workspace still need a matching installed CUDA candidate and a device check.
+- The hybrid CUDA stage factory consumes the slot bound by authenticated
+  Selection and passes the configured weight and graph budgets to the same
+  backend. It shares the CPU stage's KV and epoch commit path. CPU retains
+  attention, Engram, routing and reduction. The Requester seals distinct
+  backend ABIs per role for mixed layouts.
 - The CPU decoder layer wrapper now uses the authenticated mHC and RMS
   weights on both sides of the attention boundary. It returns the hidden
   and FFN pre-mix required by the next layer. It applies the pinned text
@@ -80,17 +85,18 @@ Missing hop:
   right-hand ranges beginning at 24 or 37 require compressed KV owned by
   layer 20 and are rejected. The existing `gguf-llama-serve`
   probes exercise whole-model logits. The CPU stage runner now covers the
-  local computation and tensor boundary. The CUDA stage runner and full
-  quantized protected PP request remain open.
+  local computation and tensor boundary. The hybrid stage still needs a real
+  CUDA-linked install and a full quantized protected PP request.
 - The installed Requester can prepare the GGUF catalog from staged metadata
   without running an NFD transport or model Repo. This check uses a small
   local fixture and exercises preparation only. The planner checks token
   vocabulary, context and EOS against the same pinned metadata before offer
   admission. Per-role state pairs come from the selected catalog, are bound
   into Selection and validated against the generation successor map locally.
-- **The first unqualified execution boundary is Provider selection and
-  construction of the CUDA stage.** That stage still needs to call the device
-  expert path and prove supply, execution and resource use on CUDA.
+- **The first unqualified execution boundary is the CUDA-linked Provider
+  candidate.** The installed SIF pipeline still needs to provision the matching
+  GGML CUDA SDK and runtime libraries. Then the device checks must demonstrate
+  expert supply, execution and peak memory under the sealed resource profile.
 
 ## Gate 3 — all static issues closed
 
@@ -101,13 +107,14 @@ T52 real inference is authorized from this record.
 
 A 2026-12-02 snapshot showed transient free GPUs on some nodes (for example
 2×H100 on itiger01 and 5×RTX6000 on itiger02), but no launch was attempted because
-the static gate is open. GPU availability does not substitute for the missing
-Provider path or installed candidate.
+the static gate is open. The installed candidate and its device qualification
+remain prerequisites.
 
 ## Next blocking work
 
-1. Close the CUDA stage and real device expert-supply path for the mixed
-   candidate. Verify full-file material closures and complete the dense
-   regression checks.
-2. Build/install the T52 candidate and freeze its digest/config/oracle.
-3. Re-run the static gate; only then submit the full 40-layer closed PP job.
+1. Provision the CUDA GGML SDK in the sealed dependency base, then build and
+   verify the installed Provider. Qualify expert execution and memory on a
+   device with a small fixture and complete the dense regression checks.
+2. Verify full-file material closures and freeze the installed T52 candidate,
+   rendered configuration and oracle.
+3. Re-run the static gate before submitting the full 40-layer closed PP job.

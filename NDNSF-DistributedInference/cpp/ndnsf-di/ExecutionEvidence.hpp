@@ -23,6 +23,7 @@ enum class RunnerKind
   Transformers,
   LlamaServer,
   Unknown,
+  NativeGgufCuda,
 };
 
 std::string toString(RunnerKind kind);
@@ -73,7 +74,8 @@ struct ExecutionEvidence
   {
     return ((runnerKind == RunnerKind::OnnxRuntimeCpu ||
              runnerKind == RunnerKind::NativeGgufCpu) && deviceKind == "cpu") ||
-           (runnerKind == RunnerKind::OnnxRuntimeCuda && deviceKind == "cuda");
+           ((runnerKind == RunnerKind::OnnxRuntimeCuda ||
+             runnerKind == RunnerKind::NativeGgufCuda) && deviceKind == "cuda");
   }
   bool
   warmupReady() const
