@@ -886,6 +886,41 @@ BOOST_AUTO_TEST_CASE(CapabilityRequirementsFollowTheSealedStepPlan)
   BOOST_CHECK(nativePlanRequiredCapabilities(pipeline).empty());
 }
 
+// Spec 259 T004 R2: a four-rank equal split. The splitter divides kv heads and
+// FFN width by `degree`, so degree=4 is admissible for this geometry (8/4 and
+// 3072/4 both divide) while degree=3 would not be. This asserts the projection
+// itself is sound before any deployment is generated for it.
+BOOST_AUTO_TEST_CASE(FourRankEqualSplitProjectsACompletePlan)
+{
+  qwen::QwenTpShape shape;
+  shape.hidden = 1024; shape.layers = 1; shape.queryHeads = 16;
+  shape.kvHeads = 8; shape.headDim = 128; shape.ffn = 3072;
+
+  NativeExecutionPlan four;
+  qwen::projectQwenTpPlan(four, shape, 4, "entry", "S0R0");
+  BOOST_CHECK_EQUAL(four.roles.size(), 4U);
+
+  // Each rank must own a distinct fourth of the kv heads and FFN width, and the
+  // four ranges must tile the whole width without overlap or gap.
+  // Equal weights give the equal split, which is what R2 specifies.
+  const auto ranges = qwen::resolveQwenTpRankRanges(shape, {1, 1, 1, 1});
+  BOOST_CHECK_EQUAL(ranges.size(), 4U);
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> kvRanges;
+  for (const auto& range : ranges) kvRanges.emplace_back(range.kvBegin, range.kvEnd);
+  for (std::size_t index = 0; index < kvRanges.size(); ++index) {
+    BOOST_CHECK_EQUAL(kvRanges[index].second - kvRanges[index].first, 2U);
+    if (index > 0) BOOST_CHECK_EQUAL(kvRanges[index - 1].second, kvRanges[index].first);
+  }
+  BOOST_CHECK_EQUAL(kvRanges.front().first, 0U);
+  BOOST_CHECK_EQUAL(kvRanges.back().second, shape.kvHeads);
+
+  // A degree that does not divide the geometry must be refused rather than
+  // rounded: 3 would split 8 kv heads into 2.67.
+  NativeExecutionPlan three;
+  BOOST_CHECK_THROW(qwen::projectQwenTpPlan(three, shape, 3, "entry", "S0R0"),
+                    std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_CASE(ProviderWithoutCapabilityCannotExecuteStepPlan)
 {
   qwen::QwenTpShape shape;

@@ -1308,10 +1308,19 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         provider_nodes = [actor_nodes["provider-" + str(index)] for index in stage_providers]
         topology_resource = profile["topology"]
     elif layout is None:
-        roles = [base_role + "/Tensor/Rank/" + str(rank) for rank in range(2)]
-        provider_nodes = ["control", "worker"]
-        stage_providers = [0, 1]
-        topology_resource = "fixtures/native-deployment/two-provider.conf"
+        # A profile may declare its own provider set and topology; the two-rank
+        # equal split stays the default so existing profiles are unchanged.
+        # `tensor_degrees` must equal the rank count: the splitter divides each
+        # tensor into exactly `degree` equal parts, so a 4-rank plan needs a
+        # catalog whose degree is 4, not a relabelled two-rank one.
+        provider_nodes = profile.get("providerNodes", ["control", "worker"])
+        rank_count = len(provider_nodes)
+        degrees = splitter.get("tensor_degrees")
+        if degrees is not None and degrees != [rank_count]:
+            raise ValueError("DEPLOYMENT_PROFILE_TENSOR_DEGREE_MISMATCH")
+        roles = [base_role + "/Tensor/Rank/" + str(rank) for rank in range(rank_count)]
+        stage_providers = list(range(rank_count))
+        topology_resource = profile.get("topology", "fixtures/native-deployment/two-provider.conf")
     else:
         roles = apply_pipeline_layout(catalog, layout, graph_row, weight_row, generation_options)
         provider_nodes = layout["providerNodes"]
