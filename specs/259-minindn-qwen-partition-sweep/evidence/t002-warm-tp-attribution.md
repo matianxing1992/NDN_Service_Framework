@@ -188,3 +188,40 @@ fetch 对应同一数量级的独立依赖查询，每次约 9 ms。这与 Spec 
 
 **未声称**：19 页 Spec 记录的历史 454–602 s 与 99–140 s 两组样本本次未复现，所以不能把
 本次 18.3 s 与它们直接比较；样本量各为 1。
+
+## T003 前的方向修正（本轮）
+
+上一轮把「1 881 次 fetch」列为可合并的对象，本轮读实现后**否定**了这个判断。
+
+`native-qwen-tensor-split.cpp:621-622` 把 TP unit 的层范围设为完整模型：
+
+```cpp
+unit.layerBegin = 0;
+unit.layerEnd = shape.layers;
+```
+
+TP 切分的是**层内的张量**，不是层。所以每个 rank 都要跑全部 28 层，每层两个子图：
+
+```
+28 层 × 2 (ATTN + MLP) = 56 子图/token
++ INIT + HEAD          = 58 子图/token
+58 × 32 tokens         = 1856，实测 1881（差值来自首轮额外的 INIT/HEAD）
+```
+
+`fetch 次数 == ORT run 次数 == 1881` 也由此得到解释：每个子图一次输入获取，一一对应。
+**这是 TP 的必然量，不是可消除的冗余。**
+
+同时确认数据并行化已经存在：`ProviderRoleWorker.cpp:718-730` 明确「a step-carrying unit
+must not wait for every input before it starts」，prefetch 在飞，每个 step 只等自己的 slot。
+
+### 修正后的 T003 候选
+
+| 方向 | 判断 |
+| --- | --- |
+| 合并相邻 fetch | **否定** —— 次数是 plan 结构的必然结果 |
+| 减少子图数 | 需要改模型切分或 kernel 融合，超出 Spec 的「通用 TP 路径」范围 |
+| **降低单次 fetch 开销** | **保留** —— 9.1 ms/次，1881 次即 17.1 s，是唯一的杠杆 |
+| ORT 优化 | 仅 12.3% |
+
+所以 T003 的着力点应是**单次依赖获取的固定开销**（本地调度、验证、拷贝、slot 索引），
+而不是减少次数。下一步要在一次 fetch 的 9.1 ms 内部再分解，才能确定改哪一段。
