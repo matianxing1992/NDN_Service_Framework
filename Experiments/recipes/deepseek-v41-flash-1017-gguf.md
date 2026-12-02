@@ -140,13 +140,28 @@ The artifact row has an empty `path` and these `metadata` fields:
 | `ggufMaterialIndexDigest` | Deployment-pinned inventory SHA-256 |
 | `ggufModelManifestDigest` | Deployment-pinned model manifest SHA-256 |
 | `ggufBackendAbi` | ABI of the deployed stage runner |
+| `ggufCpuLimits` | CPU runner limits as a JSON object encoded in a metadata string |
 
 After Selection authorization the Provider matches the pins and role ABI,
 recomputes the role digest, opens the selected shard headers, and checks the
 stage's attention dependencies against the verified metadata. The
 metadata shard is part of both stage closures and counts toward the source
 byte limit. The Provider passes typed material to the runner factory.
-Stage-aware GGUF execution still requires a registered backend.
+With Waf's `--ggml-prefix` enabled, the factory registers the CPU range
+runner. For that backend, use `ndnsf-deepseek-v41-gguf-cpu-v1` for both
+`ggufBackendAbi` and the Requester recipe's `backend_abi`. Supply
+`context_tokens`, `threads`, `state_bytes`, `host_expert_cache_bytes`,
+`expert_workspace_bytes`, `layer_workspace_bytes`, `attention_workspace_bytes`,
+`index_workspace_bytes`, `compressor_workspace_bytes`, and `edge_workspace_bytes`
+as unsigned integers in `ggufCpuLimits`. Set `expert_tier` to `host` for
+bounded host caching or `nvme` for direct reads. The Provider owns these
+limits. They constrain the authenticated role and its admitted token prefix.
+
+The CPU runner accepts native generation epochs and keeps its KV, compressor
+fragments and token history in the Provider. It emits the four typed tensors
+for an intermediate stage or logits for a final stage. Decode requires the
+previous epoch's local state handle. The Requester still needs to seal the
+per-role state pairs for the protected coordinator.
 
 The Requester preparation contract uses the same pre-authorized manifest
 digest as the Provider configuration. The Authority must allow that exact

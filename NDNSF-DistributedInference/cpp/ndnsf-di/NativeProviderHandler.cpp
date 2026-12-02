@@ -2021,6 +2021,7 @@ validateNativeProviderRuntimeReadiness(
       expectedDevice.empty() || expectedArtifactDigest.empty()) {
     return "DI_RUNTIME_ASSIGNMENT_INCOMPLETE";
   }
+  const bool backendRequestsGgufCpu = expectedBackend == "deepseek-v41-gguf-cpu";
   if (evidence.runnerKind == RunnerKind::NativeYoloPostprocess) {
     // NATIVE_POSTPROCESS is a declared CPU dependency consumer, not a CPU
     // model execution. Keep this branch explicit so a CPU ORT model-layer
@@ -2033,7 +2034,7 @@ validateNativeProviderRuntimeReadiness(
        expectedDevice.compare(0, 4, "cpu:") == 0 &&
        std::all_of(expectedDevice.begin() + 4, expectedDevice.end(),
                    [] (unsigned char ch) { return std::isdigit(ch) != 0; }));
-    if (!nativeMergeRequestsCpu || !nativeMergeUsesCpuDevice) {
+    if (!nativeMergeRequestsCpu || !nativeMergeUsesCpuDevice || backendRequestsGgufCpu) {
       logRuntimeWarn(
         "NDNSF_DI_NATIVE_MERGE_ASSIGNMENT_DIAG expected_backend=" +
         expectedBackend + " expected_device=" + expectedDevice);
@@ -2066,7 +2067,8 @@ validateNativeProviderRuntimeReadiness(
   const bool backendRequestsCpu = expectedBackend == "cpu" ||
                                   expectedBackend == "onnxruntime-cpu";
   const bool backendIsGenericOnnx = expectedBackend == "onnxruntime";
-  if (!backendRequestsCuda && !backendRequestsCpu && !backendIsGenericOnnx) {
+  if (!backendRequestsCuda && !backendRequestsCpu && !backendRequestsGgufCpu &&
+      !backendIsGenericOnnx) {
     return "DI_RUNTIME_BACKEND_MISMATCH";
   }
   const bool expectsCuda = backendRequestsCuda ||
@@ -2085,14 +2087,13 @@ validateNativeProviderRuntimeReadiness(
     }
   }
   else {
-    // CPU/no-GPU is a first-class V3 execution mode. It must still be a real
-    // ONNX Runtime CPU execution and may not be advertised as a silent
-    // CUDA-to-CPU fallback.
     if (evidence.cpuFallbackUsed) {
       return "DI_RUNTIME_CPU_FALLBACK_USED";
     }
+    const auto cpuRunner = backendRequestsGgufCpu ? RunnerKind::NativeGgufCpu
+                                                 : RunnerKind::OnnxRuntimeCpu;
     if (!evidence.realCompute ||
-        evidence.runnerKind != RunnerKind::OnnxRuntimeCpu ||
+        evidence.runnerKind != cpuRunner ||
         evidence.deviceKind != "cpu") {
       return "DI_RUNTIME_CPU_REQUIRED";
     }

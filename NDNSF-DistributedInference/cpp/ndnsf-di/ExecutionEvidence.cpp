@@ -21,6 +21,7 @@ using boost::property_tree::ptree;
 bool isRealRunner(RunnerKind kind)
 {
   return kind == RunnerKind::OnnxRuntimeCpu ||
+         kind == RunnerKind::NativeGgufCpu ||
          kind == RunnerKind::OnnxRuntimeCuda ||
          kind == RunnerKind::Transformers ||
          kind == RunnerKind::LlamaServer;
@@ -96,6 +97,7 @@ std::string toString(RunnerKind kind)
     case RunnerKind::WiringOnly: return "wiring-only";
     case RunnerKind::OnnxRuntimeCpu: return "onnxruntime-cpu";
     case RunnerKind::OnnxRuntimeCuda: return "onnxruntime-cuda";
+    case RunnerKind::NativeGgufCpu: return "deepseek-v41-gguf-cpu";
     case RunnerKind::NativeYoloPostprocess: return "native-yolo-postprocess";
     case RunnerKind::Transformers: return "transformers";
     case RunnerKind::LlamaServer: return "llama-server";
@@ -110,6 +112,7 @@ RunnerKind runnerKindFromString(const std::string& value)
   if (value == "wiring-only") return RunnerKind::WiringOnly;
   if (value == "onnxruntime-cpu") return RunnerKind::OnnxRuntimeCpu;
   if (value == "onnxruntime-cuda") return RunnerKind::OnnxRuntimeCuda;
+  if (value == "deepseek-v41-gguf-cpu") return RunnerKind::NativeGgufCpu;
   if (value == "native-yolo-postprocess") return RunnerKind::NativeYoloPostprocess;
   if (value == "transformers") return RunnerKind::Transformers;
   if (value == "llama-server") return RunnerKind::LlamaServer;

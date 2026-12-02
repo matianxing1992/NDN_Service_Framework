@@ -1123,6 +1123,8 @@ def build(bld):
             target=name, source=sources, use=di_compile_use,
             includes=['.', 'ndn-service-framework',
                       'NDNSF-DistributedInference/cpp/adapters/onnx'],
+            defines=['NDNSF_DI_HAVE_GGUF_CPU_STAGE']
+            if name == 'ndnsf-di-core-objects' and bld.env.HAVE_GGML_CPU_EXPERT else [],
             cxxflags=['-fPIC'] + di_sanitize_cxxflags) for name, sources in di_source_groups]
         di_object_use = ' '.join(name for name, _ in di_source_groups)
         if bld.env.HAVE_GGML_CPU_EXPERT:
@@ -1134,6 +1136,7 @@ def build(bld):
                         'NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-indexer.cpp',
                         'NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-kv-compressor.cpp',
                         'NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-stage.cpp',
+                        'NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-stage-runner.cpp',
                         'NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-swa.cpp'],
                 includes=['.', 'ndn-service-framework'],
                 use=di_compile_use + ' GGML_CPU_EXPERT',

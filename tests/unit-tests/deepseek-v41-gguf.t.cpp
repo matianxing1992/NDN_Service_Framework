@@ -8,6 +8,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-indexer.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-kv-compressor.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-layer.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-stage-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-stage.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-swa.hpp"
 #endif
@@ -15,6 +16,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderHandler.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderRunnerReuseCache.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRunnerPreparation.hpp"
@@ -1872,6 +1874,132 @@ BOOST_AUTO_TEST_CASE(CpuStageRunsClosedRangesAndRollsBackAfterOutputFailure)
     const auto final = last.run(id, {id}, std::move(outgoing.boundary));
     BOOST_CHECK(std::equal(final.logits.begin(), final.logits.end(), all.logits.begin() + id * 3));
   }
+  GgufCpuStage packRetry(whole, limits);
+  BOOST_CHECK_THROW(packRetry.run(0, {0}, {}, {}, [](const auto&) {
+    throw std::runtime_error("fixture output packing failed");
+  }), std::runtime_error);
+  const auto packedRetry = packRetry.run(0, {0, 1, 2}, {});
+  BOOST_CHECK(packedRetry.logits == all.logits);
+
+  RegistryNativeModelRunnerFactory factory;
+  registerMaintainedNativeProviderBackends(factory, nullptr);
+  factory.freeze();
+  const auto plan = nativePlanningDigest("cpu-stage-plan");
+  const auto create = [&](std::uint64_t begin, std::uint64_t end, const std::string& roleName) {
+    const auto stored = material(begin, end);
+    auto role = std::make_shared<NativeSelectionRoleV3>(*stored->contract);
+    role->selectedRole = role->role = roleName;
+    role->backend = GGUF_CPU_STAGE_BACKEND;
+    role->backendAbi = GGUF_CPU_STAGE_ABI;
+    role->modelManifestDigest = nativePlanningDigest("cpu-stage-model");
+    role->artifactDigest = nativePlanningDigest("cpu-stage-" + roleName);
+    const auto width = static_cast<std::int64_t>(WIDTH);
+    if (begin != 0)
+      role->expectedInputs = {{"h.2", "float32", {std::string("tokens"), 4L, width}}};
+    role->expectedOutputs = end == 3 ? std::vector<NativeAssemblyTensorContractV3>{
+      {"logits", "float32", {1L, std::string("tokens"), 3L}}} :
+      std::vector<NativeAssemblyTensorContractV3>{
+        {"h.2", "float32", {std::string("tokens"), 4L, width}}};
+    NativeModelRunnerSpec spec;
+    spec.role = roleName;
+    spec.backend = role->backend;
+    spec.kind = "gguf";
+    spec.ggufPipelineMaterials = std::make_shared<const GgufPipelineMaterials>(
+      GgufPipelineMaterials{role, stored->shards});
+    NativeSelectionProjectionV3 projection;
+    projection.planDigest = plan;
+    projection.assembly = *role;
+    bindNativeRunnerPreparationContext(spec, projection, {"/provider", "boot", 1, "/tmp"});
+    BOOST_CHECK_THROW(factory.create(spec), std::invalid_argument);
+    spec.metadata[GGUF_CPU_LIMITS_METADATA] = nativeCanonicalJson(NativeJson{
+      {"context_tokens", 8}, {"state_bytes", 1U << 20}, {"host_expert_cache_bytes", 1U << 20},
+      {"expert_workspace_bytes", 4U << 20}, {"layer_workspace_bytes", 4U << 20},
+      {"attention_workspace_bytes", 4U << 20}, {"index_workspace_bytes", 4U << 20},
+      {"compressor_workspace_bytes", 4U << 20}, {"edge_workspace_bytes", 4U << 20},
+      {"threads", 2}, {"expert_tier", "host"}});
+    auto runner = factory.create(spec);
+    BOOST_REQUIRE(runner);
+    BOOST_REQUIRE(runner->executionEvidence());
+    const auto& evidence = *runner->executionEvidence();
+    BOOST_CHECK(!validateNativeProviderRuntimeReadiness(evidence, roleName, role->backend,
+                                                         "cpu", role->artifactDigest));
+    BOOST_CHECK(validateNativeProviderRuntimeReadiness(evidence, roleName, "onnxruntime-cpu",
+                                                        "cpu", role->artifactDigest));
+    BOOST_CHECK(runnerKindFromString(toString(evidence.runnerKind)) == RunnerKind::NativeGgufCpu);
+    NativeProviderRunnerReuseCache reuse(1);
+    reuse.publish(projection, "/provider", "boot", nullptr, runner);
+    BOOST_CHECK(!reuse.lookup(projection, "/provider", "boot", nullptr));
+    return runner;
+  };
+  const auto ingress = create(0, 2, "Ingress");
+  const auto egress = create(2, 3, "Egress");
+  const std::string stateScope = "__ndnsf_provider_decode_state";
+  const auto putMarker = [&](RoleExecutionContext& ctx, const NativeOpaqueStateHandleV1& state,
+                             std::uint32_t layer) {
+    ctx.inputsByScope[stateScope] = makeEncodedTensorBundle(stateScope, {{
+      "gguf_state_in." + std::to_string(layer), TensorElementType::UInt8,
+      {static_cast<std::int64_t>(state.token.size())}, {state.token.begin(), state.token.end()}}});
+  };
+  std::optional<NativeOpaqueStateHandleV1> ingressState;
+  std::optional<NativeOpaqueStateHandleV1> egressState;
+  for (std::int64_t id = 0; id < 3; ++id) {
+    RoleExecutionContext ctx;
+    ctx.role = "Ingress";
+    ctx.sessionId = "session";
+    ctx.providerBootId = "boot";
+    ctx.requestId = "request";
+    ctx.attemptEpoch = 1;
+    ctx.inferenceEpoch = id;
+    ctx.streamingStateExecution = true;
+    ctx.generationInputTokenCount = 1;
+    ctx.generationLineage.emplace();
+    auto& lineage = *ctx.generationLineage;
+    lineage.requestId = ctx.requestId;
+    lineage.attemptEpoch = ctx.attemptEpoch;
+    lineage.planDigest = plan;
+    lineage.generationId = "generation";
+    lineage.streamEpoch = 1;
+    lineage.inferenceEpoch = id;
+    lineage.transitionKind = id == 0 ? GenerationEpochLineageV1::PREFILL
+                                     : GenerationEpochLineageV1::DECODE;
+    lineage.logicalPrefixTokenCount = id + 1;
+    lineage.logicalPrefixDigest = nativePlanningDigest("prefix-" + std::to_string(id));
+    lineage.positionDigest = nativePlanningDigest("position-" + std::to_string(id));
+    NamedTensor token{"input_ids", TensorElementType::Int64, {1, 1},
+                      std::vector<std::uint8_t>(sizeof(id))};
+    std::memcpy(token.payload.data(), &id, sizeof(id));
+    ctx.inputsByScope["input"] = makeEncodedTensorBundle("input", {std::move(token)});
+    if (ingressState) {
+      auto wrong = *ingressState;
+      wrong.token.back() = 'X';
+      putMarker(ctx, wrong, 0);
+      BOOST_CHECK_THROW(ingress->run(ctx), std::invalid_argument);
+      putMarker(ctx, *ingressState, 0);
+    }
+    auto intermediate = ingress->run(ctx);
+    ingressState = ingress->stateHandleSnapshot(ctx.sessionId);
+    BOOST_REQUIRE(ingressState);
+    BOOST_CHECK_EQUAL(ingressState->stateInferenceEpoch, id);
+    ctx.role = "Egress";
+    ctx.inputsByScope = std::move(intermediate);
+    if (egressState)
+      putMarker(ctx, *egressState, 2);
+    auto outputs = egress->run(ctx);
+    egressState = egress->stateHandleSnapshot(ctx.sessionId);
+    BOOST_REQUIRE(egressState);
+    const auto logits = decodeTensorBundleViews(outputs.at("logits"));
+    BOOST_REQUIRE_EQUAL(logits.size(), 1u);
+    BOOST_REQUIRE_EQUAL(logits.front().payload.size(), 3 * sizeof(float));
+    BOOST_CHECK_EQUAL(std::memcmp(logits.front().payload.data(), all.logits.data() + id * 3,
+                                  3 * sizeof(float)), 0);
+    BOOST_CHECK_THROW(egress->run(ctx), std::invalid_argument);
+    BOOST_CHECK(egress->executionEvidenceSnapshot()->executionCompleted);
+  }
+  egress->releaseSessionState("wrong-session");
+  BOOST_CHECK(egress->stateHandleSnapshot("session"));
+  egress->releaseSessionState("session");
+  BOOST_CHECK(!egress->stateHandleSnapshot("session"));
+
   limits.stateBytes = 1;
   BOOST_CHECK_EXCEPTION(GgufCpuStage(whole, limits), std::runtime_error, [](const auto& error) {
     return std::string(error.what()) == "GGUF_CPU_STAGE_STATE_BUDGET";

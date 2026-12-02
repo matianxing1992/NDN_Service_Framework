@@ -143,7 +143,8 @@ public:
 
   GgufCpuStageResult
   run(std::uint64_t begin, const std::vector<std::uint32_t>& tokens, GgufDecoderLayerState hidden,
-      const std::function<void()>& requireActive)
+      const std::function<void()>& requireActive,
+      const std::function<void(const GgufCpuStageResult&)>& prepareOutput)
   {
     const auto active = [&] {
       if (requireActive)
@@ -228,6 +229,8 @@ public:
       tail.reserve(freshCount + olderCount);
       tail.insert(tail.end(), m_history.end() - olderCount, m_history.end());
       tail.insert(tail.end(), tokens.end() - freshCount, tokens.end());
+      if (prepareOutput)
+        prepareOutput(result);
       active();
       for (std::size_t i = 0; i < m_layers.size(); ++i) {
         m_layers[i].window = std::move(windows[i]);
@@ -395,9 +398,10 @@ GgufCpuStage::~GgufCpuStage() = default;
 
 GgufCpuStageResult
 GgufCpuStage::run(std::uint64_t beginPosition, const std::vector<std::uint32_t>& tokens,
-                  GgufDecoderLayerState boundary, const std::function<void()>& requireActive)
+                  GgufDecoderLayerState boundary, const std::function<void()>& requireActive,
+                  const std::function<void(const GgufCpuStageResult&)>& prepareOutput)
 {
-  return m_impl->run(beginPosition, tokens, std::move(boundary), requireActive);
+  return m_impl->run(beginPosition, tokens, std::move(boundary), requireActive, prepareOutput);
 }
 
 } // namespace ndnsf::di::deepseek

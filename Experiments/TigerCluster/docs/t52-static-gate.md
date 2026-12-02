@@ -52,7 +52,13 @@ Available real evidence:
 - `GgufCpuStage` now connects the authenticated CPU layer range. The local
   C++ fixture checks embedding through logits, closed pipeline boundaries,
   per-chunk commits and retry after a final-weight digest error.
-  Protected token transport and Provider factory registration remain open.
+- The maintained Provider factory registers the CPU stage backend in a GGML
+  build. The runner takes typed local materials and explicit deployment limits,
+  accepts a Provider-owned lineage and the predecessor handle on decode, and
+  packs the stage edge or final logits before committing local state. The
+  state owner remains scoped to one request. The installed C++ fixture
+  checked prefill and two decode epochs through that factory on a small
+  two-stage model with the lineage supplied directly to the runner.
 
 Missing hop:
 
@@ -61,15 +67,16 @@ Missing hop:
   graph admits `[0,20)` and `[20,40)` on the real metadata sample. The
   right-hand ranges beginning at 24 or 37 require compressed KV owned by
   layer 20 and are rejected. The existing `gguf-llama-serve`
-  probes construct a spec directly and exercise whole-model logits. Closed PP
-  also requires a registered layer-range runner with the authenticated boundary
-  tensors, per-epoch state and range-verified expert supply.
+  probes exercise whole-model logits. The CPU stage runner now covers the
+  local computation and tensor boundary. The CUDA stage runner and actual
+  protected PP request remain open.
 - The installed Requester can prepare the GGUF catalog from staged metadata
   without running an NFD transport or model Repo. This check uses a small
   local fixture and exercises preparation only. The planner checks token
   vocabulary, context and EOS against the same pinned metadata before offer
   admission. The protected state pairs and recurrent execution remain open.
-- **First unclosed boundaries are the GGUF stage runner and protected epoch execution.**
+- **The first unclosed request boundary is sealing the per-role state pairs
+  for the protected epoch coordinator.**
 
 ## Gate 3 — all static issues closed
 
@@ -85,9 +92,8 @@ Provider path or installed candidate.
 
 ## Next blocking work
 
-1. Connect the Provider's pinned local materials to a stage-aware MoE runner
-   and bind the sealed Requester roles to epoch execution. Reuse the
-   Provider lease and validate the actual cut's carried tensors before
-   building the T52 configuration.
+1. Bind the sealed Requester roles to epoch execution. Validate the actual
+   cut's carried tensors and state commits over the protected CPU flow. Close
+   the CUDA stage and real device expert-supply path for the mixed candidate.
 2. Build/install the T52 candidate and freeze its digest/config/oracle.
 3. Re-run the static gate; only then submit the full 40-layer closed PP job.

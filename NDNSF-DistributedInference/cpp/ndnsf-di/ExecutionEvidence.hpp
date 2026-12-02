@@ -18,6 +18,7 @@ enum class RunnerKind
   WiringOnly,
   OnnxRuntimeCpu,
   OnnxRuntimeCuda,
+  NativeGgufCpu,
   NativeYoloPostprocess,
   Transformers,
   LlamaServer,
@@ -65,12 +66,13 @@ struct ExecutionEvidence
   // consumers such as Reshape; the first real request supplies the producer's
   // tensors and is the executable evidence for this session.
   bool warmupSkippedUnrankedInput = false;
-  // A sealed ONNX entry waits for its actual producer-bound input values.
+  // A sealed entry waits for its actual producer-bound input values.
   bool warmupDeferredDependencyInput = false;
   bool
   canDeferDependencyInputWarmup() const
   {
-    return (runnerKind == RunnerKind::OnnxRuntimeCpu && deviceKind == "cpu") ||
+    return ((runnerKind == RunnerKind::OnnxRuntimeCpu ||
+             runnerKind == RunnerKind::NativeGgufCpu) && deviceKind == "cpu") ||
            (runnerKind == RunnerKind::OnnxRuntimeCuda && deviceKind == "cuda");
   }
   bool

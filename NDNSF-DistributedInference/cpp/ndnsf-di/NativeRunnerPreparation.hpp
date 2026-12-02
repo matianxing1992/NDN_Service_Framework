@@ -25,6 +25,7 @@ struct NativeGgufPipelineDeployment
   std::filesystem::path materialIndex;
   std::filesystem::path roleIndex;
   std::filesystem::path shardDirectory;
+  std::string cpuLimits;
 };
 
 std::map<std::string, NativeGgufPipelineDeployment>

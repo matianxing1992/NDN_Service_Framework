@@ -376,6 +376,9 @@ NativeProviderRunnerReuseCache::lookup(
   const std::string& providerBootId,
   const std::shared_ptr<ProtectedRuntime>& runtime)
 {
+  // GGUF stage runners own the live KV state of one admitted request.
+  if (!projection.assemblyContract().ggufMaterialIndexDigest.empty())
+    return {};
   const auto key = runnerReuseKey(projection, providerIdentity, providerBootId, runtime,
                                  m_state->outputBinding);
   std::shared_ptr<NativeModelRunner> runner;
@@ -430,6 +433,8 @@ NativeProviderRunnerReuseCache::bindPublisher(
   const std::string& providerBootId,
   const std::shared_ptr<ProtectedRuntime>& runtime)
 {
+  if (!projection.assemblyContract().ggufMaterialIndexDigest.empty())
+    return [](const std::shared_ptr<NativeModelRunner>&) {};
   const auto key = runnerReuseKey(projection, providerIdentity, providerBootId, runtime,
                                  m_state->outputBinding);
   const auto keyDigest = sha256TensorBytes(

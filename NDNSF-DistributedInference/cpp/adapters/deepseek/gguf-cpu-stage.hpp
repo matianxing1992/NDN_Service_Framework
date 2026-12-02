@@ -38,10 +38,11 @@ public:
   GgufCpuStage(std::shared_ptr<const GgufPipelineMaterials> materials, GgufCpuStageLimits limits);
   ~GgufCpuStage();
 
-  /** Run one consecutive token chunk. Layer zero takes an empty boundary and embeds tokens. */
+  /** Run a consecutive chunk and prepare its output before committing local state. */
   GgufCpuStageResult
   run(std::uint64_t beginPosition, const std::vector<std::uint32_t>& tokens,
-      GgufDecoderLayerState boundary, const std::function<void()>& requireActive = {});
+      GgufDecoderLayerState boundary, const std::function<void()>& requireActive = {},
+      const std::function<void(const GgufCpuStageResult&)>& prepareOutput = {});
 
 private:
   class Impl;
