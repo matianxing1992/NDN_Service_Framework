@@ -82,8 +82,9 @@ model/quantization 改变时同步 catalog、Authority source/initializer/profil
 
 | 数据 | 放置与复用原则 |
 | --- | --- |
-| 模型源、Repo 原包、private handle、Controller/Authority 状态 | 已核实配额和保留策略的持久目录；本用户优先 /project/$USER |
-| Provider fragment/assembled cache | 按完整 Provider Name 的规范 TLV 身份使用稳定逻辑路径；模型/recipe/保护上下文由 native cache 再区分 |
+| 模型源和 Repo 原包 | 在用户拥有的 `/project` 配额目录中分开存放。Repo 使用 `storage.repo_root` |
+| Provider fragment/assembled cache | `storage.cache_root` 指向 `/project` 下的专用路径。按完整 Provider Name 的规范 TLV 身份使用稳定逻辑路径；模型/recipe/保护上下文由 native cache 再区分 |
+| private handle、Controller/Authority 状态 | 已核实配额和保留策略的独立持久目录 |
 | ORT Session、会话 KV | 进程/授权 lease 内复用；文件命中不等于 Session 命中或 Warm |
 | spool、builder、传输副本 | allocation 内已验证的磁盘 scratch，按 actor/boot 隔离；关闭前归档必要证据 |
 | 每轮日志和结果 | 独立 operation/run/request 身份；不与可复用模型目录混用 |
@@ -108,24 +109,24 @@ Tiger 管理员确认，Slurm 把每个计算节点在本次分配中看到的 `
 保留给历史问题的只读诊断。实测 itiger01 的该路径曾与 `SlurmdSpoolDir` 共用
 tmpfs，itiger11 的该路径位于约 250 GB 的系统盘。
 
-1. 在每个实际分配节点检查挂载、容量和原子写入。构建、拉镜像、解包和运行
-   Apptainer 前，把 cache 和临时目录放到该节点的作业内 `/tmp`。随后启动的
-   工具可复用同一私有目录。
+1. 在每个实际分配节点检查挂载、容量和原子写入。运行支持外部缓存配置的
+   Apptainer 工具时，将缓存指到项目目录，临时目录放到当前作业的 `/tmp`。
+   `PROJECT_CACHE_ROOT` 由操作者设为已核对配额且本人拥有的 `/project` 子目录。
 
    ```bash
    findmnt -T /tmp -o TARGET,SOURCE,FSTYPE
    df -B1 /tmp
    job_tmp=$(mktemp -d "/tmp/ndnsf-di-${SLURM_JOB_ID}.XXXXXXXX")
-   install -d -m 700 "$job_tmp/cache" "$job_tmp/tmp"
-   export APPTAINER_CACHEDIR="$job_tmp/cache"
+   : "${PROJECT_CACHE_ROOT:?set an owned cache directory under /project}"
+   install -d -m 700 "$PROJECT_CACHE_ROOT/apptainer" "$job_tmp/tmp"
+   export APPTAINER_CACHEDIR="$PROJECT_CACHE_ROOT/apptainer"
    export APPTAINER_TMPDIR="$job_tmp/tmp"
    export TMPDIR="$job_tmp/tmp"
    ```
 
-2. `storage.scratch_root`、SIF 和模型的本轮缓存、装配 spool、Unix socket、
-   多 GB 的 trace 和成片临时目录都用当前 job 的 `/tmp`。多节点可以用相同的
-   配置路径，在各自的 job step 创建并验证目录。Apptainer 的宿主变量负责其
-   cache 和临时文件。应用的临时文件由 `--workdir`、显式 `TMPDIR` 或受管路径
+2. `storage.scratch_root`、SIF 临时副本、装配 spool、Unix socket、多 GB 的 trace 和
+   成片临时目录都用当前 job 的 `/tmp`。多节点可以用相同的配置路径，在各自的 job
+   step 创建并验证目录。应用的临时文件由 `--workdir`、显式 `TMPDIR` 或受管路径
    绑定到这块盘，仍须在实际容器内读回确认。
 3. `cluster up` 的 owner 和它提交的 Slurm child 具有不同的 `/tmp`。成片在
    Requester 所在节点的 child `/tmp` 完成原子提交。`wan_generation.output_directory`
@@ -136,9 +137,8 @@ tmpfs，itiger11 的该路径位于约 250 GB 的系统盘。
    待归档的运行须在提交前验证这个步骤。`--capture-fixture-trace` 只为确需对照的轮次开启。
 4. 两侧共享的配置、控制环境、收据以及要跨作业复用的模型或 SIF，存入独立的
    用户 HOME 或 `/project` 目录。`/project/tma1/wan271-cuda-308265` 现有 1 TB
-   项目配额，可保留当前 SIF、catalog 与证据，但每个 job 的装配 spool、Apptainer
-   cache、trace 与成片临时目录仍使用该分配自己的 `/tmp`，不要把多 GB 运行时产物
-   写到持久 `/project` 或节点 `/var/tmp`。提交前按该目的地的实际配额预算完整归档和
+   项目配额。从同一额度为缓存、当前 SIF、catalog 与证据预留空间。每个 job 的装配
+   spool、trace 与成片临时目录使用该分配自己的 `/tmp`。提交前按目标位置的实际配额预算完整归档和
    控制回执。多个目录若共用一个配额，分别命名也会相互挤占。先确认同步写入，
    并为最终状态和清理回执留空间。
    共享配额不足时，可把大 SIF 保留在工作站，并设 `platform.sif_source` 为

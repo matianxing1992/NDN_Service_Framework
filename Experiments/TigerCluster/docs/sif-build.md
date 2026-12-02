@@ -25,9 +25,11 @@ full-file hashing and all inference run inside a Slurm compute allocation.
   on roughly 15 TB of NVMe. Check its mount and available capacity from inside
   the build allocation with `findmnt -T /tmp` and `df -B1 /tmp`. Put the build
   tree, temporary rootfs, intermediate files and candidate SIF under `/tmp`.
-  Before pulling, building or running an image, set both `APPTAINER_CACHEDIR`
-  and `APPTAINER_TMPDIR` to `/tmp` or owned subdirectories there. Set `TMPDIR`
-  or an explicit path for build tools and any other writer that needs scratch.
+  Set `APPTAINER_TMPDIR` and build-tool scratch under the job's `/tmp`. The
+  project cache policy is in [`AGENTS.md`](../../../AGENTS.md). The current
+  local-SIF builder validates both Apptainer paths under `/tmp` and uses a local
+  base SIF. Its Apptainer files are scoped to the build allocation. Use an owned
+  `/project` cache for separate image pulls and other reusable downloads.
 - Before allocating build time, check the publication destination's user or
   project quota independently of `df`. Keep the source seal, installed probes,
   and partial publication in the owning job until it verifies the retained SIF
