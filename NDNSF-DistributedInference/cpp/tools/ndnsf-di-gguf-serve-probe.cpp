@@ -11,7 +11,10 @@
  */
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-logits-runner.hpp"
 
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
+
 #include <cstdio>
+#include <cstring>
 #include <exception>
 
 int
@@ -29,7 +32,31 @@ main(int argc, char** argv)
     const auto second = backend.logits({1, 2});
     std::printf("second count %zu first %.6f %.6f %.6f\n", second.size(),
                 second.at(0), second.at(1), second.at(2));
-    return logits.size() == 129280 && second.size() == 129280 ? 0 : 1;
+    auto runnerBackend = std::make_shared<ndnsf::di::deepseek::GgufServeBackend>(
+      argv[1], argv[2], 16, 0, 128);
+    ndnsf::di::deepseek::GgufLogitsRunner runner(std::move(runnerBackend));
+    ndnsf::di::NamedTensor input;
+    input.name = "input_ids";
+    input.elementType = ndnsf::di::TensorElementType::Int64;
+    input.shape = {1};
+    input.payload.resize(sizeof(std::int64_t));
+    const std::int64_t token = 1;
+    std::memcpy(input.payload.data(), &token, sizeof(token));
+    ndnsf::di::TensorBundle bundle;
+    bundle.name = "input_ids";
+    bundle.payload = ndnsf::di::encodeTensorBundle({input});
+    bundle.expectedBytes = bundle.payload.size();
+    ndnsf::di::RoleExecutionContext context;
+    context.inputsByScope["tokens"] = std::move(bundle);
+    const auto outputs = runner.run(context);
+    const auto decoded = ndnsf::di::decodeTensorBundle(outputs.at("logits").payload);
+    std::printf("runner count %ld first %.6f %.6f %.6f\n",
+                static_cast<long>(decoded.at(0).shape.at(0)),
+                reinterpret_cast<const float*>(decoded.at(0).payload.data())[0],
+                reinterpret_cast<const float*>(decoded.at(0).payload.data())[1],
+                reinterpret_cast<const float*>(decoded.at(0).payload.data())[2]);
+    return logits.size() == 129280 && second.size() == 129280 &&
+           decoded.at(0).shape.at(0) == 129280 ? 0 : 1;
   } catch (const std::exception& error) {
     std::fprintf(stderr, "%s\n", error.what());
     return 1;

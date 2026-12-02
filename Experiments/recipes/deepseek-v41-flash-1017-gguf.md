@@ -278,3 +278,18 @@ second count 129280 first -4.980574 0.617263 -2.073534
 
 Both vectors are complete and differ with the input. Evidence:
 `Experiments/TigerCluster/evidence/t51-ndnsf-serve2-probe/`.
+
+### NDNSF runner-boundary probe
+
+Job `315208` completed exit 0 in `00:00:24`. In addition to the two backend
+requests, the probe fed a real `input_ids` int64 TensorBundle through
+`GgufLogitsRunner::run` and decoded the returned `logits` bundle:
+
+```
+runner count 129280 first -4.900907 -1.034671 -1.253517
+```
+
+This validates the real-model boundary from NDNSF `RoleExecutionContext` input
+to TensorBundle logits output. Evidence:
+`Experiments/TigerCluster/evidence/t51-ndnsf-runner-boundary/`. It remains a
+probe, not Provider role/profile selection or T52.
