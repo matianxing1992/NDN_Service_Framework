@@ -40,6 +40,25 @@ The target is outside Git; the recipe and identities above are the tracked input
 authority. Local hosts may keep only headers/fixtures; full cold-start execution
 must use the Tiger copy.
 
+## Preparation entry input
+
+`prepare-deepseek-gguf-material.py` takes the six real shard files (five
+`IQ2_XXS` shards plus the real `DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf`), not the
+`...-00006-of-00006.gguf` symlink created for llama.cpp:
+
+```bash
+python3 Experiments/prepare-deepseek-gguf-material.py \
+  --native-tool /path/to/ndnsf-di-gguf-index \
+  --output /project/tma1/ndnsf-di/material/iq2-xxs \
+  --shard .../IQ2_XXS-00001-of-00006.gguf ... \
+  --shard .../IQ2_XXS-00005-of-00006.gguf \
+  --shard .../DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf \
+  --expected-manifest .../source-manifest.json
+```
+
+`--expected-manifest` accepts either the downloaded `source-manifest.json`
+(`files` array) or a `{file: {bytes, sha256}}` object. Symlink shards are rejected.
+
 ## Route assessment: why not GGUF -> ONNX
 
 Checked 2026-12-02 against maintained sources:

@@ -53,6 +53,8 @@ from pathlib import Path
 root = Path(sys.argv[1]); model = sys.argv[2]; revision = sys.argv[3]
 rows = []
 for path in sorted((root / "source").glob("*.gguf")):
+    if path.is_symlink():
+        continue
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):

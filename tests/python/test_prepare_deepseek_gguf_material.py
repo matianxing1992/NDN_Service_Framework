@@ -209,6 +209,16 @@ class GgufMaterialPreparationTest(unittest.TestCase):
         self.assertNotIn("blockCount", printed.getvalue())
         self.assertFalse(output.exists())
 
+    def test_source_manifest_format_is_accepted(self):
+        manifest = self.root / "source-manifest.json"
+        manifest.write_text(json.dumps({
+            "schema": "ndnsf-model-source-manifest-v1",
+            "files": [{"path": "source/model.gguf", "bytes": 4,
+                       "sha256": "a" * 64}]}))
+        rows = prepare.expected_shard_rows(manifest)
+        self.assertEqual(rows["model.gguf"]["bytes"], 4)
+        self.assertEqual(rows["model.gguf"]["sha256"], "a" * 64)
+
     def test_expected_manifest_basename_collision_is_rejected(self):
         manifest = self.root / "expected.json"
         manifest.write_text(json.dumps({

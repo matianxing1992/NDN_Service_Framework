@@ -84,8 +84,17 @@ def expected_shard_rows(path):
     value = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(value, dict):
         fail("GGUF_EXPECTED_MANIFEST_INVALID")
+    if isinstance(value.get("files"), list):
+        # Accept the source-manifest.json emitted by the download recipe.
+        rows = []
+        for row in value["files"]:
+            if not isinstance(row, dict) or not isinstance(row.get("path"), str):
+                fail("GGUF_EXPECTED_MANIFEST_INVALID")
+            rows.append((row["path"], row))
+    else:
+        rows = list(value.items())
     result = {}
-    for name, row in value.items():
+    for name, row in rows:
         if (not isinstance(name, str) or not isinstance(row, dict) or
                 type(row.get("bytes")) is not int or row["bytes"] < 0 or
                 not isinstance(row.get("sha256"), str) or len(row["sha256"]) != 64):
@@ -149,7 +158,8 @@ def prepare(output, shards, tool, expected=None):
                               "bytes": (staging / "role-materials.json").stat().st_size,
                               "blockCount": roles["blockCount"],
                               "roles": len(roles.get("roles", []))},
-            "fullShardDigests": "not-computed-by-this-entry",
+            "fullShardDigests": "recorded-in-material-index",
+            "expectedDigestVerification": "provided" if expected else "not-provided",
         }
         write_atomic(staging / "preparation.json",
                      json.dumps(receipt, sort_keys=True, indent=2) + "\n")
