@@ -93,6 +93,15 @@ Missing hop:
   vocabulary, context and EOS against the same pinned metadata before offer
   admission. Per-role state pairs come from the selected catalog, are bound
   into Selection and validated against the generation successor map locally.
+- The Slurm Provider owner now stages its selected role closures before
+  image inspection and native Provider launch when the deployment sets
+  `platform.gguf_shard_source`. It verifies the allocation's `/tmp` mount,
+  claims a fresh private directory, invokes the native indexer in the exact
+  image for copy and independent reopen, and checks both receipts against
+  the manifest. The Provider mounts only its verified shard directory
+  read-only. Role closeout releases the directory after owned children drain.
+  Full-size staging via this managed path in the final allocation is still
+  unqualified.
 - **The first unqualified execution boundary is CUDA expert numerical
   equivalence.** The maintained base and SIF builders now have a GGML CUDA path
   with locked compiler inputs, ELF closure checks, and an installed native
@@ -155,6 +164,11 @@ Missing hop:
   An installed CPU MiniNDN fixture passed two requests with three epochs each
   and rejected an omitted shared expert field and changed expert IDs at their
   decode epoch. The full-weight comparison remains open.
+
+- CPU reference build job 315427 linked the pinned reference and reached its
+  expected missing-model rejection through the native entry point. The job
+  then removed its private scratch. The full-weight reference captures are
+  still pending.
 
 ## Gate 3 — all static issues closed
 

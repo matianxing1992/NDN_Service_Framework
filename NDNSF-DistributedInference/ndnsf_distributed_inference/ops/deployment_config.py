@@ -226,6 +226,7 @@ def preparation_deployment(config):
             _object(actor.get('resources'), 'actor.resources')['gpu_devices'] = []
     platform = _object(result['platform'], 'platform')
     if platform.get('kind') == 'slurm-apptainer':
+        platform.pop('gguf_shard_source', None)
         slurm = _object(platform.get('slurm'), 'platform.slurm')
         _object(slurm.get('gpu'), 'platform.slurm.gpu')['count'] = 0
     request = _object(requester.setdefault('request', {}), 'requester.request')
@@ -289,7 +290,8 @@ def load_deployment(path, *, prepare_only=False):
     publish_only = config.get('operation') == 'prepare' and model_input.get('mode') == 'publish-stored'
     platform = _object(config["platform"], "platform", {
         "kind", "sif", "sif_sha256", "build_record", "apptainer", "slurm",
-        "topology", "topology_sha256", "source_cache_payloads", "source_cache_objects"}, {"kind"})
+        "topology", "topology_sha256", "source_cache_payloads", "source_cache_objects",
+        "gguf_shard_source"}, {"kind"})
     if not isinstance(platform["kind"], str) or platform["kind"] not in (
             "host", "minindn", "slurm-apptainer"):
         _fail("platform.kind", "unsupported platform")
@@ -360,6 +362,14 @@ def load_deployment(path, *, prepare_only=False):
 
     if not local:
         _object(platform, "platform", required={"sif", "sif_sha256", "build_record", "apptainer", "slurm"})
+        if 'gguf_shard_source' in platform:
+            field = 'platform.gguf_shard_source'
+            if not uses_local_gguf(requester_input) or config.get('operation', 'run') != 'run':
+                _fail(field, 'requires a GGUF inference deployment')
+            limits = _object(requester_input.get('limits'), 'requester.limits')
+            _integer(limits.get('max_source_bytes'), 'requester.limits.max_source_bytes')
+            platform['gguf_shard_source'] = resolve(platform['gguf_shard_source'], field,
+                                                    directory=True)
         for key in ("source_cache_payloads", "source_cache_objects"):
             if key not in platform:
                 continue
@@ -502,6 +512,8 @@ def load_deployment(path, *, prepare_only=False):
                 for other in roots):
             _fail("storage." + key, "storage roots must be disjoint and non-root")
         roots.append(candidate)
+    if 'gguf_shard_source' in platform and Path('/tmp') not in Path(storage['scratch_root']).parents:
+        _fail('storage.scratch_root', 'GGUF staging requires allocation-local storage under /tmp')
 
     nodes = {}
     nfd_endpoints = set()

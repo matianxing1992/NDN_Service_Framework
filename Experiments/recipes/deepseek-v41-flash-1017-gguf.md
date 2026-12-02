@@ -258,9 +258,22 @@ metadata directory absolute paths. Point `model.manifest` at the native
 service manifest with the GGUF artifact row for each stage, and set each
 Provider's `parameters.roles` to the role it serves. Its row's
 `ggufShardDirectory` points to the ready stage directory on the assigned
-node. The container wrapper mounts those inputs read-only. Put only the
-metadata shard in the Requester directory. Complete the per-stage preflight
-after staging and before running the deployment.
+node. Put only the metadata shard in the Requester directory. The container
+wrapper mounts the Provider's indexes and staged shard directory read-only.
+
+To stage inside the serving allocation, set `platform.gguf_shard_source`
+to the absolute directory of sealed original shards. Set `storage.scratch_root`
+under the allocation's `/tmp`. In each Provider manifest row use
+`<scratch_root>/<deployment_id>/gguf-material/<actor_id>/<role>` for
+`ggufShardDirectory`, and use the same two index paths as the Requester.
+The Provider step checks that `/tmp` is backed by its Slurm job disk, claims
+its own directory, and runs the installed indexer to stage and reopen each
+role before starting the Provider. Its role receipt records the physical
+mount, free bytes, duration and native verification. The source shard
+directory is mounted during staging only. The step releases its private
+copy after owned children exit. A failed copy or reopen prevents Provider
+readiness. Deployments with externally pre-staged directories retain the
+manual per-stage preflight above.
 
 ```bash
 DI_NativeRequester --config /absolute/path/to/requester.json --prepare-only

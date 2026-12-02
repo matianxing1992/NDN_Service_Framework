@@ -65,30 +65,124 @@ def _contains(parent, child):
     return parent == child or parent in child.parents
 
 
-def _mount_gguf_provider_material(config, actor, add):
-    """Mount paths referenced by this actor's native service manifest roles."""
+def _gguf_provider_roles(config, actor):
+    """Select only this actor's GGUF artifacts from the native service manifest."""
     manifest = _read_json(_canonical(config['model']['manifest']))
     service = next((row for row in manifest.get('services', [])
                     if row.get('name') == config['network']['service']), {})
     role_option = actor['parameters'].get('roles', 'all')
     roles = {name.strip() for name in role_option.split(',') if name.strip()}
-    mounted_roles = set()
+    selected = {}
     for artifact in service.get('artifacts', []):
         role = artifact.get('role')
         if role_option != 'all' and role not in roles:
             continue
         if artifact.get('kind') != 'gguf' or not isinstance(role, str) or not role or (
-                role in mounted_roles):
+                role in selected):
             raise cluster.ClusterError('CONTAINER_GGUF_ROLE_INVALID:' + actor['id'])
         metadata = artifact.get('metadata', {})
         for key in ('ggufMaterialIndex', 'ggufRoleIndex', 'ggufShardDirectory'):
             path = metadata.get(key)
             if not isinstance(path, str) or not path:
                 raise cluster.ClusterError('CONTAINER_GGUF_ROLE_PATH_MISSING:' + role + ':' + key)
-            add(path, directory=key == 'ggufShardDirectory')
-        mounted_roles.add(role)
-    if not mounted_roles or (role_option != 'all' and mounted_roles != roles):
+        selected[role] = metadata
+    if not selected or (role_option != 'all' and selected.keys() != roles):
         raise cluster.ClusterError('CONTAINER_GGUF_ROLE_MISSING:' + actor['id'])
+    return selected
+
+
+def _mount_gguf_provider_material(config, actor, add):
+    for metadata in _gguf_provider_roles(config, actor).values():
+        add(metadata['ggufMaterialIndex'])
+        add(metadata['ggufRoleIndex'])
+        add(metadata['ggufShardDirectory'], directory=True)
+
+
+def gguf_staging_inputs(config, actor):
+    source = _canonical(config['platform']['gguf_shard_source'])
+    scratch = _canonical(config['storage']['scratch_root'])
+    if Path('/tmp') not in scratch.parents:
+        raise cluster.ClusterError('CONTAINER_GGUF_SCRATCH_OUTSIDE_JOB_TMP')
+    owner = _canonical(scratch / config['deployment_id'] / 'gguf-material' / actor['id'])
+    catalog = config['requester']['catalog']['source']
+    indexes = tuple(_canonical(catalog[key]) for key in GGUF_REQUESTER_INDEX_PATHS)
+    metadata = _canonical(catalog[GGUF_REQUESTER_METADATA_DIRECTORY])
+    for path in (source, metadata, *indexes, owner):
+        _admit_runtime_mount(path, config)
+        if any(_contains(path, Path(item['credential_home'])) or
+               _contains(Path(item['credential_home']), path)
+               for item in config['actors'] if not item['external']):
+            raise cluster.ClusterError('CONTAINER_GGUF_CREDENTIAL_OVERLAP:' + str(path))
+    if (not source.is_dir() or not metadata.is_dir() or
+            not all(path.is_file() for path in indexes) or
+            any(_contains(owner, path) or _contains(path, owner)
+                for path in (source, metadata, *indexes))):
+        raise cluster.ClusterError('CONTAINER_GGUF_STAGING_INPUT_INVALID')
+    roles = _gguf_provider_roles(config, actor)
+    for role, fields in roles.items():
+        if (Path(role).name != role or role in ('.', '..') or
+                _canonical(fields['ggufShardDirectory']) != owner / role):
+            raise cluster.ClusterError('CONTAINER_GGUF_STAGING_DESTINATION:' + role)
+        if tuple(_canonical(fields[key]) for key in ('ggufMaterialIndex', 'ggufRoleIndex')) != indexes:
+            raise cluster.ClusterError('CONTAINER_GGUF_STAGING_INDEX_MISMATCH:' + role)
+    return owner, source, indexes, metadata, roles
+
+
+def gguf_job_tmp():
+    """Record the allocation's separate physical /tmp mount before large writes."""
+    try:
+        mounts = json.loads(subprocess.check_output(
+            ['findmnt', '--json', '--mountpoint', '/tmp', '--output', 'SOURCE,FSTYPE,FSROOT'],
+            timeout=5))['filesystems']
+        mount, = mounts
+        source = mount['source'].split('[', 1)[0]
+        job = os.environ['SLURM_JOB_ID']
+        if (not re.fullmatch(r'[0-9]+', job) or not source.startswith('/dev/') or
+                job not in Path(mount['fsroot']).parts):
+            raise ValueError('mount is not backed by this job disk')
+        return mount
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        raise cluster.ClusterError('CONTAINER_GGUF_JOB_TMP_REQUIRED') from error
+
+
+def stage_gguf_material(config, args, actor, evidence, home, endpoint, staging, run, require_active):
+    owner, source, indexes, metadata, roles = staging
+    platform = config['platform']
+    image = stage_image(config, args, evidence, home, actor['id'], endpoint,
+                        require_active=require_active)
+    host_env, workdir = _apptainer_host_environment(evidence)
+    # The native indexer uses only the Requester catalog and its existing source limit.
+    # Keep all other Requester configuration, inputs and credentials out of this image.
+    spec = evidence / 'gguf-staging-requester.json'
+    requester = config['requester']
+    cluster.write_json(spec, dict(schema='ndnsf-di-native-requester-v1',
+                                 catalog=requester['catalog'], limits=requester['limits']))
+    isolated_home = owner / '.home'
+    cluster._private_directory(isolated_home)
+    command = [platform['apptainer'], 'exec', '--cleanenv', '--containall', '--no-eval',
+               '--no-mount', 'cwd,hostfs,bind-paths', '--pwd', '/tmp', *workdir,
+               '--home', f'{isolated_home}:/home/ndnsf-smoke']
+    for path in (spec, *indexes, metadata):
+        command += ['--bind', f'{path}:{path}:ro']
+    tool = str(Path(config['release']['prefix']) / 'bin/ndnsf-di-gguf-index')
+    receipts = []
+    for role, fields in roles.items():
+        destination = str(owner / role)
+        copied = run([*command, '--bind', f'{source}:{source}:ro', '--bind', f'{owner}:{owner}:rw',
+                      image, tool, '--stage-pipeline-material', str(spec), role, str(source),
+                      destination], host_env)
+        reopened = run([*command, '--bind', f'{owner}:{owner}:ro', image, tool,
+                        '--pipeline-material', str(spec), role, destination], host_env)
+        receipt = json.loads(reopened)
+        if (receipt != json.loads(copied) or
+                receipt['schema'] != 'ndnsf-di-gguf-pipeline-staging-v1' or
+                receipt['materialIndexDigest'] != fields['ggufMaterialIndexDigest'] or
+                receipt['modelManifestDigest'] != fields['ggufModelManifestDigest'] or
+                receipt['stagedMaterialVerified'] is not True or
+                [row['role'] for row in receipt['roles']] != [role]):
+            raise cluster.ClusterError('CONTAINER_GGUF_STAGING_RECEIPT_MISMATCH:' + role)
+        receipts.append(receipt)
+    return receipts
 
 
 def _apptainer_host_environment(evidence):
@@ -827,7 +921,7 @@ def role_mounts(config, source, actor=None, *, node=None, management=None,
     return role_id, home, evidence, mounts, repository_locks
 
 
-def stage_image(config, args, evidence, home, role_id, endpoint):
+def stage_image(config, args, evidence, home, role_id, endpoint, *, require_active=None):
     """Own the complete staging process group, including timeout/cancel cleanup."""
     platform = config['platform']
     validator = runpy.run_path(str(SCRIPTS / 'validate-local-sif-build-record.py'))
@@ -846,10 +940,10 @@ def stage_image(config, args, evidence, home, role_id, endpoint):
                 raise cluster.ClusterError('SIF_STAGE_OPERATION_MISMATCH')
             if old['status'] != 'STOPPED' or old.get('needs_closeout'):
                 raise cluster.ClusterError('SIF_STAGE_PREVIOUS_UNCLOSED:' + str(root))
-        return _stage_owned(config, args, root, home, role_id, endpoint)
+        return _stage_owned(config, args, root, home, role_id, endpoint, require_active)
 
 
-def _stage_owned(config, args, root, home, role_id, endpoint):
+def _stage_owned(config, args, root, home, role_id, endpoint, require_active=None):
     state = {'schema': 'ndnsf-di-host-operation-v1', 'deployment_id': config['deployment_id'],
              'boot_id': args.boot_id, 'configuration_sha256': args.configuration_sha256,
              'evidence_root': str(root), 'status': 'STARTING', 'launches': []}
@@ -861,6 +955,8 @@ def _stage_owned(config, args, root, home, role_id, endpoint):
     deadline = time.monotonic() + args.timeout
 
     def guard():
+        if require_active:
+            require_active()
         if time.monotonic() >= deadline:
             raise cluster.ClusterError('SIF_STAGE_TIMEOUT')
 
@@ -871,7 +967,13 @@ def _stage_owned(config, args, root, home, role_id, endpoint):
             ['/bin/sh', str(SCRIPTS / 'stage-sif.sh'), platform['sif'],
              platform['sif_sha256'], str(record['sif']['bytes'])], env, guard)
         guard()
-        code = child.wait(timeout=max(0.001, deadline - time.monotonic()))
+        if require_active is None:
+            code = child.wait(timeout=max(0.001, deadline - time.monotonic()))
+        else:
+            while child.poll() is None:
+                guard()
+                time.sleep(0.05)
+            code = child.returncode
         state['exit_code'] = code
     except BaseException as error:
         state['failure'] = str(error) or type(error).__name__

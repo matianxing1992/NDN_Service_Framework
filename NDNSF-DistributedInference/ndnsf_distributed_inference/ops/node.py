@@ -18,8 +18,9 @@ import time
 
 from . import cluster
 from .allocation_topology import deployment_management_commands
-from .container import (gpu_slots, load_frozen, load_gpu_allocation, management_role_id,
-                        read_gpu_probe, step_visibility)
+from .container import (gguf_job_tmp, gguf_staging_inputs, gpu_slots, load_frozen,
+                        load_gpu_allocation, management_role_id, read_gpu_probe,
+                        stage_gguf_material, step_visibility)
 from .deployment_config import (REPO_MANIFEST_BENCHMARK_OPTIONS, _check_installed_files,
                                 _identifier, _name, _read_json)
 from .processes import write_json
@@ -36,7 +37,7 @@ def _receipt(state, target):
         'role_id', 'role_kind', 'node_id', 'host', 'job_id', 'step_id', 'pid_namespace',
         'status', 'readiness', 'execution', 'exit_code', 'failure', 'launches', 'cleanup',
         'started_at', 'wall_seconds', 'gpu_visibility', 'logical_devices', 'gpu_admission',
-        'runtime_timing', 'image_inspection')}
+        'runtime_timing', 'image_inspection', 'gguf_staging')}
     payload.update(schema='ndnsf-di-node-role-v1',
                    cleanup_scope=('HOST_AND_NATIVE_PROCESS_GROUPS' if state.get('host_container')
                                   else 'PID_NAMESPACE'),
@@ -223,7 +224,7 @@ def _inspect_container_install(args, config, by_kind, state, root, env, guard):
 
 
 def _finite(state, root, argv, env, guard, *, allow_route_not_found=False,
-            container_args=None):
+            container_args=None, separate_stderr=False):
     tag = 'management-' + str(len(state['launches']))
     owned_env = dict(env, NDNSF_DEPLOYMENT_ACTOR_ID=tag)
     launched = []
@@ -233,11 +234,13 @@ def _finite(state, root, argv, env, guard, *, allow_route_not_found=False,
         return child
     command = (_container_command(container_args, argv, separate_session=False)
                if container_args else argv)
+    launch_options = {'launcher': launch} if container_args else {}
+    if container_args or separate_stderr:
+        launch_options['separate_stderr'] = True
     try:
         # Apptainer's diagnostics must not enter native command readback.
         child, row = cluster._spawn(state, root, tag, 'management', command, owned_env,
-                                    guard, **({'launcher': launch, 'separate_stderr': True}
-                                              if container_args else {}))
+                                    guard, **launch_options)
         if container_args:
             row['native_argv'] = argv
         while child.poll() is None:
@@ -427,6 +430,7 @@ def run_role(args):
                  'started_at': time.time(), 'wall_seconds': 0}
         started = time.monotonic()
         container_children = []
+        gguf_owner = None
         deadline = started + args.timeout
         stopping = False
         ready = False
@@ -539,6 +543,37 @@ def run_role(args):
                 if host_container:
                     env.update({key: value for key, value in os.environ.items()
                                 if key.startswith('SLURM_')})
+                    if kind == 'provider' and 'gguf_shard_source' in config['platform']:
+                        scratch_mount = gguf_job_tmp()
+                        staging = gguf_staging_inputs(config, actor)
+                        owner = staging[0]
+                        cluster._private_directory(owner.parent)
+                        if owner.parent.stat().st_dev != Path('/tmp').stat().st_dev:
+                            raise cluster.ClusterError('CONTAINER_GGUF_SCRATCH_MOUNT_MISMATCH')
+                        # Claim a fresh directory. An existing role's data belongs
+                        # to its original owner, including on a failed retry.
+                        owner.mkdir(mode=0o700)
+                        gguf_owner = owner
+                        state['gguf_staging'] = dict(path=str(owner), scratch=scratch_mount,
+                                                     status='STAGING',
+                                                     freeBytes=shutil.disk_usage(owner).free)
+                        save()
+
+                        def run_staging(command, host_env):
+                            stage_env = dict(host_env, **bindings)
+                            # Keep the process-group owner's executable stable
+                            # while Apptainer enters its native child.
+                            launcher = ['/bin/sh', '-c', '"$@"; exit "$?"', 'gguf-staging']
+                            return _finite(state, root, launcher + command, stage_env, guard,
+                                           separate_stderr=True)
+
+                        begin = time.monotonic()
+                        material = stage_gguf_material(config, args, actor, evidence, home,
+                                                       node['nfd']['socket'], staging, run_staging,
+                                                       guard)
+                        state['gguf_staging'].update(status='VERIFIED', receipts=material,
+                                                     wallSeconds=time.monotonic() - begin)
+                        save()
                     _inspect_container_install(args, config, by_kind, state, root, env, guard)
                 if actor['resources']['gpu_devices']:
                     env.update({key: os.environ[key] for key in (
@@ -631,6 +666,8 @@ def run_role(args):
                 time.sleep(0.05)
         except (Exception, KeyboardInterrupt) as error:
             state['execution'] = 'INTERRUPTED' if stopping else 'FAILED'
+            if state.get('gguf_staging', {}).get('status') == 'STAGING':
+                state['gguf_staging']['status'] = state['execution']
             if not (stopping and ready and kind not in ('requester', 'nfdc')):
                 state['failure'] = str(error) or type(error).__name__
             else:
@@ -676,6 +713,9 @@ def run_role(args):
                     if close_error is not None:
                         raise close_error
                     raise cluster.ClusterError('NATIVE_CONTAINER_LAUNCHER_CLEANUP_FAILED')
+                if gguf_owner is not None and state['status'] == 'STOPPED':
+                    shutil.rmtree(gguf_owner)
+                    state['gguf_staging']['released'] = True
                 terminal = next((item for item in state['cleanup'] if item['id'] == role_id), {})
                 if state['exit_code'] is None:
                     state['exit_code'] = terminal.get('exitCode')

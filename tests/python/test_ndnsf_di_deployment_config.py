@@ -4050,6 +4050,27 @@ def test_slurm_gguf_requires_the_packaged_native_index(ops, deployment):
     assert parser.load_deployment(path)['platform']['kind'] == 'slurm-apptainer'
 
 
+def test_slurm_gguf_staging_configuration_is_scoped_to_inference(ops, deployment):
+    parser, _ = ops
+    root, config = deployment
+    _tiger_config(root, config)
+    config['platform']['gguf_shard_source'] = '/project/model-1017'
+    with pytest.raises(parser.DeploymentConfigError, match='requires a GGUF inference deployment'):
+        parser.load_deployment(write_config(root, config))
+    configure_gguf_paths(config, root)
+    config['requester']['limits'] = dict(max_source_bytes=1 << 20)
+    record = json.loads((root / 'build-record.json').read_text())
+    record['containerNativeBuild']['ggufMaterialIndex'] = True
+    _write_tiger_record(root, record)
+    config['storage']['scratch_root'] = '/project/shared-scratch'
+    with pytest.raises(parser.DeploymentConfigError, match='allocation-local storage under /tmp'):
+        parser.load_deployment(write_config(root, config))
+    config['storage']['scratch_root'] = '/tmp/gguf-test-scratch'
+    checked = parser.load_deployment(write_config(root, config))
+    assert checked['platform']['gguf_shard_source'] == '/project/model-1017'
+    assert 'gguf_shard_source' not in parser.preparation_deployment(config)['platform']
+
+
 @pytest.mark.parametrize("gpu_count,gpu_type", [(0, "rtx_6000"), (1, "rtx_6000"), (1, None)])
 def test_prepared_two_node_source_cache_config_enters_installed_slurm_schema(
         ops, deployment, monkeypatch, gpu_count, gpu_type):
@@ -5473,6 +5494,97 @@ def _role_environment(monkeypatch, args, role_id):
                        'NDNSF_DEPLOYMENT_CONFIG_SHA256': args.configuration_sha256,
                        'SLURM_JOB_ID': '12345', 'SLURM_STEP_ID': '3'}.items():
         monkeypatch.setenv(key, value)
+
+
+@pytest.mark.parametrize('mode', ['verified', 'mismatched-reopen', 'copy-failed', 'cancelled',
+                                 'already-owned'])
+def test_container_provider_stages_verifies_and_releases_gguf(node_container, monkeypatch, mode):
+    config, container, frozen, _, _ = node_container
+    node = importlib.import_module('_spec217_ops.node')
+    parent = frozen.parent.parent
+    index, _, _, roles = configure_gguf_paths(config, parent)
+    config['requester']['limits'] = dict(max_source_bytes=1 << 20)
+    source = parent / 'weights'
+    source.mkdir()
+    config['platform']['gguf_shard_source'] = str(source)
+    owner = Path(config['storage']['scratch_root']) / config['deployment_id'] / 'gguf-material/p0'
+    dest = owner / 'Stage0'
+    fields = roles[0]['metadata']
+    fields.update(ggufShardDirectory=str(dest), ggufMaterialIndexDigest='sha256:' + '1' * 64,
+                  ggufModelManifestDigest='sha256:' + '2' * 64)
+    Path(config['model']['manifest']).write_text(json.dumps({'services': [
+        {'name': config['network']['service'], 'artifacts': roles}]}))
+    mount = dict(source='/dev/nvme0n1[/12345/_tmp]', fsroot='/12345/_tmp', fstype='xfs')
+    monkeypatch.setattr(node, 'gguf_job_tmp', lambda: mount)
+    monkeypatch.setattr(container, 'stage_image', lambda *a, **kw: '/tmp/verified-candidate.sif')
+    container.cluster.write_json(frozen, config)
+    args = _role_args(config, frozen, actor='p0', timeout=3)
+    args.host_container = True
+    _role_environment(monkeypatch, args, 'step.p0')
+    commands = []
+    inspected = []
+    expected = dict(schema='ndnsf-di-gguf-pipeline-staging-v1',
+                    stagedMaterialVerified=True, roles=[dict(role='Stage0', sourceBytes=128)],
+                    materialIndexDigest=fields['ggufMaterialIndexDigest'],
+                    modelManifestDigest=fields['ggufModelManifestDigest'])
+
+    def finite(state, root, argv, env, guard, **kwargs):
+        guard()
+        commands.append(argv)
+        assert kwargs['separate_stderr']
+        assert env['NDNSF_DEPLOYMENT_BOOT_ID'] == args.boot_id
+        assert env['NDNSF_DEPLOYMENT_CONFIG_SHA256'] == args.configuration_sha256
+        assert '--nv' not in argv
+        assert f'{index}:{index}:ro' in argv
+        assert not any(str(actor['credential_home']) in argument
+                       for actor in config['actors'] for argument in argv)
+        if '--stage-pipeline-material' in argv:
+            assert argv[-3:] == ['Stage0', str(source), str(dest)]
+            assert f'{source}:{source}:ro' in argv
+            assert f'{owner}:{owner}:rw' in argv
+            assert set(json.loads(Path(argv[-4]).read_text())) == {'schema', 'catalog', 'limits'}
+            if mode == 'copy-failed':
+                raise container.cluster.ClusterError('copy failure from the indexer')
+            if mode == 'cancelled':
+                os.kill(os.getpid(), signal.SIGTERM)
+                guard()
+            dest.mkdir(mode=0o700)
+            return json.dumps(expected)
+        assert argv[-2:] == ['Stage0', str(dest)]
+        assert f'{owner}:{owner}:ro' in argv
+        assert not any(str(source) + ':' in argument for argument in argv)
+        return json.dumps(expected if mode != 'mismatched-reopen'
+                          else dict(expected, materialIndexDigest='wrong'))
+
+    def inspect(*args):
+        inspected.append(dest.is_dir())
+        _, _, _, mounts, _ = container.role_mounts(
+            config, frozen, next(actor for actor in config['actors'] if actor['id'] == 'p0'))
+        assert mounts[dest] == 'ro' and source not in mounts
+        raise container.cluster.ClusterError('fixture stops after the staging gate')
+
+    monkeypatch.setattr(node, '_finite', finite)
+    monkeypatch.setattr(node, '_inspect_container_install', inspect)
+    if mode == 'already-owned':
+        dest.mkdir(parents=True, mode=0o700)
+    result = node.run_role(args)
+    assert result['status'] == 'STOPPED'
+    assert result['readiness'] == 'UNVERIFIED'
+    if mode == 'verified':
+        assert len(commands) == 2 and inspected == [True], result['failure']
+        assert result['gguf_staging']['status'] == 'VERIFIED'
+        assert result['gguf_staging']['receipts'] == [expected]
+    elif mode == 'already-owned':
+        assert commands == [] and inspected == []
+        assert result['gguf_staging'] is None and dest.is_dir()
+    elif mode == 'cancelled':
+        assert len(commands) == 1 and inspected == []
+        assert result['gguf_staging']['status'] == 'INTERRUPTED'
+    else:
+        assert len(commands) == (1 if mode == 'copy-failed' else 2) and inspected == [], result['failure']
+        assert result['gguf_staging']['status'] == 'FAILED'
+    if mode != 'already-owned':
+        assert result['gguf_staging']['released'] is True and not owner.exists()
 
 
 @pytest.mark.parametrize('mode', ['complete', 'wrong-ready', 'service-exit', 'service-stop',
