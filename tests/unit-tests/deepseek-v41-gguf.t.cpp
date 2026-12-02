@@ -810,6 +810,32 @@ BOOST_AUTO_TEST_CASE(HalfResponseServeBackendIsPoisoned)
   }
 }
 
+BOOST_AUTO_TEST_CASE(ServeBackendTimesOutAndPoisons)
+{
+  TempDirectory directory;
+  const auto runner = directory.path("slow-server.py");
+  {
+    std::ofstream script(runner);
+    BOOST_REQUIRE(script);
+    script << "#!/usr/bin/env python3\n"
+              "import time\n"
+              "time.sleep(1.0)\n";
+  }
+  std::filesystem::permissions(runner, std::filesystem::perms::owner_exec |
+    std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+    std::filesystem::perm_options::add);
+  const auto model = directory.path("fake.gguf");
+  writeFile(model, makeShard({kGate}));
+  GgufServeBackend backend(runner.string(), model.string(), 1, 0, 4, 100);
+  try {
+    backend.logits({1});
+    BOOST_ERROR("timeout was not reported");
+  } catch (const std::runtime_error& error) {
+    BOOST_CHECK_EQUAL(std::string(error.what()), "GGUF_SERVE_TIMEOUT");
+  }
+  BOOST_CHECK_THROW(backend.logits({2}), std::runtime_error);
+}
+
 BOOST_AUTO_TEST_CASE(MaterialIndexFileReopensAndRejectsTampering)
 {
   TempDirectory directory;

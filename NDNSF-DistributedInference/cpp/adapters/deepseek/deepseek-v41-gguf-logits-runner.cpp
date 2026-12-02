@@ -15,6 +15,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <mutex>
+#include <poll.h>
 
 namespace ndnsf::di::deepseek {
 namespace {
@@ -50,6 +51,19 @@ readExact(int descriptor, void* data, std::size_t size)
     offset += static_cast<std::size_t>(got);
   }
   return true;
+}
+
+bool
+waitFd(int descriptor, short events, std::uint32_t timeoutMs)
+{
+  if (timeoutMs == 0)
+    return true;
+  pollfd entry{descriptor, events, 0};
+  int result = 0;
+  do {
+    result = poll(&entry, 1, static_cast<int>(timeoutMs));
+  } while (result < 0 && errno == EINTR);
+  return result > 0 && (entry.revents & events) != 0;
 }
 
 const NamedTensorView*
@@ -197,12 +211,14 @@ struct GgufServeBackend::Process
   int output = -1;
   std::uint32_t contextTokens = 0;
   bool failed = false;
+  std::uint32_t timeoutMs = 0;
   std::mutex mutex;
 };
 
 GgufServeBackend::GgufServeBackend(std::string runner, std::string model,
                                    std::uint32_t threads, std::int32_t gpuLayers,
-                                   std::uint32_t contextTokens)
+                                   std::uint32_t contextTokens,
+                                   std::uint32_t timeoutMs)
   : m_process(std::make_unique<Process>())
 {
   if (runner.empty() || model.empty() || threads == 0 || gpuLayers < 0 ||
@@ -251,6 +267,7 @@ GgufServeBackend::GgufServeBackend(std::string runner, std::string model,
   m_process->input = inputPipe[1];
   m_process->output = outputPipe[0];
   m_process->contextTokens = contextTokens;
+  m_process->timeoutMs = timeoutMs;
 }
 
 GgufServeBackend::~GgufServeBackend()
@@ -289,13 +306,19 @@ GgufServeBackend::logits(const std::vector<std::int64_t>& tokens)
     m_process->failed = true;
     throw std::runtime_error(code);
   };
+  if (!waitFd(m_process->input, POLLOUT, m_process->timeoutMs))
+    poison("GGUF_SERVE_TIMEOUT");
   if (!writeAll(m_process->input, line.data(), line.size()))
     poison("GGUF_SERVE_WRITE");
+  if (!waitFd(m_process->output, POLLIN, m_process->timeoutMs))
+    poison("GGUF_SERVE_TIMEOUT");
   std::uint32_t count = 0;
   if (!readExact(m_process->output, &count, sizeof(count)) ||
       count == 0 || count > (1u << 24))
     poison("GGUF_SERVE_COUNT");
   std::vector<float> result(count);
+  if (!waitFd(m_process->output, POLLIN, m_process->timeoutMs))
+    poison("GGUF_SERVE_TIMEOUT");
   if (!readExact(m_process->output, result.data(), result.size() * sizeof(float)))
     poison("GGUF_SERVE_READ");
   return result;
@@ -353,6 +376,10 @@ registerGgufProcessBackend(RegistryNativeModelRunnerFactory& factory)
       auto threads = std::uint32_t{8};
       auto gpuLayers = std::int32_t{0};
       auto contextTokens = std::uint32_t{2048};
+      auto timeoutMs = std::uint32_t{0};
+      if (const auto entry = spec.metadata.find("gguf_timeout_ms");
+          entry != spec.metadata.end())
+        timeoutMs = static_cast<std::uint32_t>(std::stoul(entry->second));
       if (const auto entry = spec.metadata.find("gguf_context");
           entry != spec.metadata.end())
         contextTokens = static_cast<std::uint32_t>(std::stoul(entry->second));
@@ -389,6 +416,10 @@ registerGgufServeBackend(RegistryNativeModelRunnerFactory& factory)
       auto threads = std::uint32_t{8};
       auto gpuLayers = std::int32_t{0};
       auto contextTokens = std::uint32_t{2048};
+      auto timeoutMs = std::uint32_t{0};
+      if (const auto entry = spec.metadata.find("gguf_timeout_ms");
+          entry != spec.metadata.end())
+        timeoutMs = static_cast<std::uint32_t>(std::stoul(entry->second));
       if (const auto entry = spec.metadata.find("gguf_context");
           entry != spec.metadata.end())
         contextTokens = static_cast<std::uint32_t>(std::stoul(entry->second));
@@ -407,7 +438,7 @@ registerGgufServeBackend(RegistryNativeModelRunnerFactory& factory)
           entry != spec.metadata.end())
         logitsOutput = entry->second;
       auto backend = std::make_shared<GgufServeBackend>(
-        runner->second, model->second, threads, gpuLayers, contextTokens);
+        runner->second, model->second, threads, gpuLayers, contextTokens, timeoutMs);
       return std::make_shared<GgufLogitsRunner>(std::move(backend),
                                                 tokenInput, logitsOutput);
     });

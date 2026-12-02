@@ -62,7 +62,8 @@ class GgufServeBackend final : public GgufLogitsBackend
 public:
   GgufServeBackend(std::string runner, std::string model,
                    std::uint32_t threads = 8, std::int32_t gpuLayers = 0,
-                   std::uint32_t contextTokens = 2048);
+                   std::uint32_t contextTokens = 2048,
+                   std::uint32_t timeoutMs = 0);
   ~GgufServeBackend() override;
 
   GgufServeBackend(const GgufServeBackend&) = delete;
