@@ -189,3 +189,10 @@ the assembled ONNX path:
 
 This is parsed by `nativeModelRunnerSpecsForServiceManifestFromJson`; Provider
 role/profile selection for this artifact is still open.
+
+## Persistent serve backend
+
+The runner's `--serve` mode (stdin token lines, stdout `uint32 count + float32`
+logits) is wrapped by `GgufServeBackend`. A fake server test covers two requests
+over one child process, so the NDNSF boundary can keep the model/context alive
+instead of reloading per request. The real model serve job is still pending.

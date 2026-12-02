@@ -153,6 +153,92 @@ GgufProcessBackend::logits(const std::vector<std::int64_t>& tokens)
   return result;
 }
 
+struct GgufServeBackend::Process
+{
+  int child = -1;
+  int input = -1;
+  int output = -1;
+};
+
+GgufServeBackend::GgufServeBackend(std::string runner, std::string model,
+                                   std::uint32_t threads, std::int32_t gpuLayers)
+  : m_process(std::make_unique<Process>())
+{
+  if (runner.empty() || model.empty() || threads == 0 || gpuLayers < 0)
+    throw std::invalid_argument("GGUF_SERVE_ARGUMENT");
+  if (access(runner.c_str(), X_OK) != 0)
+    throw std::invalid_argument("GGUF_SERVE_RUNNER_NOT_EXECUTABLE");
+  if (access(model.c_str(), R_OK) != 0)
+    throw std::invalid_argument("GGUF_SERVE_MODEL_NOT_READABLE");
+  int inputPipe[2];
+  int outputPipe[2];
+  if (pipe(inputPipe) != 0 || pipe(outputPipe) != 0)
+    throw std::runtime_error("GGUF_SERVE_PIPE");
+  std::vector<std::string> arguments = {
+    runner, "-m", model, "--serve", "-ngl", std::to_string(gpuLayers),
+    "-t", std::to_string(threads), "-c", "128"};
+  std::vector<char*> argv;
+  for (auto& argument : arguments) argv.push_back(argument.data());
+  argv.push_back(nullptr);
+  const auto child = fork();
+  if (child < 0)
+    throw std::runtime_error("GGUF_SERVE_FORK");
+  if (child == 0) {
+    dup2(inputPipe[0], STDIN_FILENO);
+    dup2(outputPipe[1], STDOUT_FILENO);
+    close(inputPipe[0]); close(inputPipe[1]);
+    close(outputPipe[0]); close(outputPipe[1]);
+    execv(argv[0], argv.data());
+    _exit(127);
+  }
+  close(inputPipe[0]);
+  close(outputPipe[1]);
+  m_process->child = child;
+  m_process->input = inputPipe[1];
+  m_process->output = outputPipe[0];
+}
+
+GgufServeBackend::~GgufServeBackend()
+{
+  if (!m_process || m_process->child < 0) return;
+  close(m_process->input);
+  close(m_process->output);
+  int status = 0;
+  waitpid(m_process->child, &status, 0);
+}
+
+std::vector<float>
+GgufServeBackend::logits(const std::vector<std::int64_t>& tokens)
+{
+  if (tokens.empty())
+    throw std::runtime_error("GGUF_SERVE_TOKENS_EMPTY");
+  std::string line;
+  for (const auto token : tokens) {
+    if (!line.empty()) line += ',';
+    line += std::to_string(token);
+  }
+  line += '\n';
+  if (write(m_process->input, line.data(), line.size()) !=
+      static_cast<ssize_t>(line.size()))
+    throw std::runtime_error("GGUF_SERVE_WRITE");
+  std::uint32_t count = 0;
+  if (read(m_process->output, &count, sizeof(count)) != sizeof(count) ||
+      count == 0 || count > (1u << 24))
+    throw std::runtime_error("GGUF_SERVE_COUNT");
+  std::vector<float> result(count);
+  std::size_t offset = 0;
+  while (offset < result.size()) {
+    const auto got = read(m_process->output,
+                          reinterpret_cast<char*>(result.data()) +
+                            offset * sizeof(float),
+                          (result.size() - offset) * sizeof(float));
+    if (got <= 0)
+      throw std::runtime_error("GGUF_SERVE_READ");
+    offset += static_cast<std::size_t>(got) / sizeof(float);
+  }
+  return result;
+}
+
 GgufLogitsRunner::GgufLogitsRunner(std::shared_ptr<GgufLogitsBackend> backend,
                                    std::string tokenInputName,
                                    std::string logitsOutputName)

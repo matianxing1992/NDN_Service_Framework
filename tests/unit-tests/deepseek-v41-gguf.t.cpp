@@ -653,6 +653,34 @@ BOOST_AUTO_TEST_CASE(GgufProcessBackendRejectsInvalidFactoryInputs)
   BOOST_CHECK_THROW(factory.create(invalid), std::invalid_argument);
 }
 
+BOOST_AUTO_TEST_CASE(ServeBackendKeepsOneProtocolProcess)
+{
+  TempDirectory directory;
+  const auto runner = directory.path("fake-server.py");
+  {
+    std::ofstream script(runner);
+    BOOST_REQUIRE(script);
+    script << "#!/usr/bin/env python3\n"
+              "import struct, sys\n"
+              "for line in sys.stdin:\n"
+              "    if not line.strip(): continue\n"
+              "    sys.stdout.buffer.write(struct.pack('<I', 3))\n"
+              "    sys.stdout.buffer.write(struct.pack('<3f', 1.0, 2.0, 3.0))\n"
+              "    sys.stdout.buffer.flush()\n";
+  }
+  std::filesystem::permissions(runner, std::filesystem::perms::owner_exec |
+    std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+    std::filesystem::perm_options::add);
+  const auto model = directory.path("fake.gguf");
+  writeFile(model, makeShard({kGate}));
+  GgufServeBackend backend(runner.string(), model.string(), 1, 0);
+  const auto first = backend.logits({1, 2, 3});
+  const auto second = backend.logits({4, 5});
+  BOOST_REQUIRE_EQUAL(first.size(), 3u);
+  BOOST_CHECK_CLOSE(first[2], 3.0f, 0.001f);
+  BOOST_CHECK_EQUAL(second.size(), 3u);
+}
+
 BOOST_AUTO_TEST_CASE(MaterialIndexFileReopensAndRejectsTampering)
 {
   TempDirectory directory;

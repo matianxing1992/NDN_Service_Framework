@@ -49,6 +49,29 @@ private:
   std::int32_t m_gpuLayers;
 };
 
+/** Persistent process-backed backend using the runner's `--serve` protocol.
+ *
+ * The model/context are loaded once per backend instance; each `logits()` call
+ * sends a token line and reads a uint32 count followed by float32 logits.
+ */
+class GgufServeBackend final : public GgufLogitsBackend
+{
+public:
+  GgufServeBackend(std::string runner, std::string model,
+                   std::uint32_t threads = 8, std::int32_t gpuLayers = 0);
+  ~GgufServeBackend() override;
+
+  GgufServeBackend(const GgufServeBackend&) = delete;
+  GgufServeBackend& operator=(const GgufServeBackend&) = delete;
+
+  std::vector<float>
+  logits(const std::vector<std::int64_t>& tokens) override;
+
+private:
+  struct Process;
+  std::unique_ptr<Process> m_process;
+};
+
 /** NDNSF NativeModelRunner adapter for a GGUF logits step. */
 class GgufLogitsRunner final : public NativeModelRunner
 {
