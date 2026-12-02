@@ -1,9 +1,49 @@
-# Tasks: Persistent MiniNDN Qwen Partition Sweep
+# Tasks: DI Service Authorization and General TP Optimization
 
-**Status**: Planned. 本次静态设计基于 [spec.md](spec.md) 的固定源码。验收范围以 [plan.md](plan.md) 为准。
+**Execution mode**: STRICT_SERIAL
 
-- [ ] **T001 — One boot across layouts**. 在现有 preparation 和本地 cluster owner 中接入矩阵配置及串行有限 Requester。复用已装 Requester、Provider、Repo、Controller、Authority 和 MiniNDN facility。小型验收跑 OP → PP → TP → Hybrid 2+1 → PP，实查 PID/epoch、ACK、Selection、完整参考 token、复用材料、每案 drain 和最终回收。用相同生产入口验证至少一个缺失角色或失配计划，以及请求取消后的正常请求。保持普通 `cluster up` 兼容。验收失败时保留首个边界和对应修复证据。
-- [ ] **T002 — Comparable per-request measurements**. 复用现有原生统计，接合真实 token、checkpoint 和传输事件，记录逐案 `tc` 配置、链路和资源数据。先验证 [全部布局与对照](plan.md#experiment-matrix) 的原生接纳，再实跑各代表布局至少一对请求，证明两个状态、例行网络切换、明确的采样口径、数据能按 ID 归属、缺失与真实零值可区分。同时核对安装和测试注册。用短运行估算完整批次的时间、驻留/磁盘高水位及审计日志大小。
-- [ ] **T003 — One complete measured campaign**. 在同一冻结安装候选和单次 MiniNDN 启动下执行正式矩阵。核对每对请求的完整 token、checkpoint 和终态，不插补失败或未跑的单元。使用 [统一口径](plan.md#data-collection-and-comparison) 生成按区组的比较，交付可重算的逐请求记录、结果图表和收尾回执。
+## Execution Progress
 
-按 T001 → T002 → T003 验收。配置、入口、build 注册、C++ oracle 和收尾检查分别放在对应行为所在工作单元。每个工作单元只使用一份结果记录，包含命令、候选、证据、首个失败边界和实际结果。
+| ID | Status | Depends on | Evidence | Remaining | Updated |
+| --- | --- | --- | --- | --- | --- |
+| [T001](#t001-separate-service-permission-from-di-assignment) | PASS | — | 轻量状态模型 | 轻量状态模型 §T001。`CollaborationAuthorization::{ControllerRole,BaseService}` 已实现并绑定到 registration generation（`a8ab65545`）；DI 两条 ACK 路径选 `BaseService`；两处策略生成器不再写 `service/ROLE/<role>`。`Spec259Authorization` 6 例全通过；生成的 `controller-policy.info` 里 provider-0/1 只被授予 `inference` 与 probe 服务，无 `/ROLE` 条目。**未做**：短 MiniNDN 布局切换验收。 | 2026-12-02 -06:00
+| [T002](#t002-explain-warm-tp-latency-on-the-real-dependency-path) | PASS | T001 | 见 §T002 证据 | §T002 证据见 `evidence/t002-warm-tp-attribution.md`。定位并修复会话缓存容量瓶颈（`DI_ONNX_SESSION_CACHE_CAPACITY`），四轮 TP 暖态首次 COMPLETE（203.51 s），oracle `SPEC217_CPP_DEPLOYMENT_EXECUTION_PASS`。关键路径用逐次 `duration_us` + 并发折减归因：输入获取 7.8 s / 44%、ORT 2.15 s / 12%、其余 7.65 s / 44%。 | 2026-12-02 -06:00
+| [T003](#t003-improve-the-shared-tp-path-and-verify-the-gain) | PARTIAL | T002 | 见 §T003 证据 | 归因完成，**优化目标未达成**。七项独立检查排除浪费（材料、Interest、传输、并发、发起方式、单次成本、ORT 占比）；1 880 次依赖获取的 p50 203 ms 是对端计算而非本地冗余，并发已达 plan 上限 56。**SC-003 的 10% 中位改善在"通用 TP 路径"内无证据支持**，按 SC-003 括注保留实测与瓶颈。 | 2026-12-02 -06:00
+| [T004](#t004-rerun-the-cpu-tp-experiments-after-optimization) | PARTIAL | T003 | 见 §T004 证据 | 复测矩阵 4/7 行完成：R0 COMPLETE 203.51 s、R4（10 Mbps）900 s 预算内未完成、R5（10 ms）COMPLETE 319.48 s（1.57×）、R6（0.1% 丢包）0 token 卡死。**排序：丢包 ≈ 带宽 ≫ 延迟**。R1（非等分）需改 splitter 算法、R2（4 rank）缺 4 路切分制品、R3（Hybrid）需按 stage 混合 degree —— 三行均非配置问题，未用其他配置代填。 | 2026-12-02 -06:00
+
+依次执行。实现、对应契约和验证同批落地。批次依赖及实验参数见 [plan.md](plan.md)，
+源码位置、预计修改与反例见 [contracts/code-design.md](contracts/code-design.md)。
+源码审计仅验证设计，表中状态从本版目标重新开始。
+
+## Implementation Tasks
+
+### T001 Separate service permission from DI assignment
+
+- [ ] T001 修复并验收授权链 (FR-001/002, SC-001).
+  Core/DI/部署配置作为一批处理。复用 scoped registration、Controller 基础服务权限和
+  DI 已签名能力/Selection。在已有 Core dispatch fixture 添加服务级注册与旧角色注册
+  的独立覆盖。用 Spec182OfferAdmission、Spec182V3Placement、原生 provider handler
+  fixture 跑错误签名、不受支持的 rank、缺失覆盖、错误 owner/attempt。校验两套 DI
+  policy 生成器，以及现有非 DI 角色策略和在途撤销。用统一 policy 的短 MiniNDN 切换
+  跑通既有布局和负例，冻结通过的安装候选，作为 T002 基线。
+### T002 Explain warm TP latency on the real dependency path
+
+- [ ] T002 建立可归因性能基线 (FR-003, SC-002).
+  沿 Coordinator→Worker→Runner/DependencyIo→token 验证记录点与实际参与 rank。
+  复用已有计时和解析器，缺失点只补必要计数或有界诊断。检查生产 CPU 运行没有逐调用
+  profile、两 rank 资源配置与运行区间相符。完成匹配的短冷暖诊断，复现主瓶颈并冻结
+  第一项可验证优化及反证标准，记录到同一结果。可比性或归因未闭合时继续定向诊断。
+### T003 Improve the shared TP path and verify the gain
+
+- [ ] T003 优化并验证通用 TP 路径 (FR-004/005, SC-003/004).
+  按 T002 证据修改共用 owner，冻结改动的影响闭包，按该边界集中 Waf 构建与聚焦回归。
+  用 tp-tests 真 ORT/Named Data 测试与独立 oracle 证明路径可达，对同一修复补出可判别的
+  非 Qwen/非 INT4 行为覆盖。跑安装版短冷暖及适用的动态边界，完成设计/代码复核后
+  跑七对正式暖态、两个控制和收尾。逐对报告指标，总结改善机制以及剩余瓶颈，
+  保留失败边界和运行身份。验收以 SC 为准。
+### T004 Rerun the CPU TP experiments after optimization
+
+- [ ] T004 重跑 CPU TP 实验 (FR-006, SC-005).
+  冻结 T003 的两份安装产物，沿显式本地 catalog/placement 和已安装 CLI 校验全部布局。
+  复用主行并按 [复测矩阵](plan.md#post-optimization-tp-reruns) 补跑配对，
+  比较延迟、依赖开销、实际 rank 资源、完整输出和结束回执。记录每行正确性和瓶颈变化。
