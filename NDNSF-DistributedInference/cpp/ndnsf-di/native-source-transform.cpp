@@ -435,10 +435,14 @@ NativeOnnxSourceEntryProgramV1::validateRank(const NativeExecutionPlan& plan,
       return std::find(candidate.unitRoleIds.begin(), candidate.unitRoleIds.end(), role) !=
              candidate.unitRoleIds.end();
     });
+  // The invariant is that the plan's stage degree agrees with the rank being bound and
+  // that the role at that rank is this one. It reads as a literal 2 while only two-rank
+  // shards exist; stating it against degree() keeps the same check for any shard count
+  // instead of refusing a degree the splitter is able to produce exactly.
   if (plan.stepPlanVersion != NATIVE_STEP_PLAN_VERSION_V2 ||
-      stage == plan.stageLayout.end() || stage->degree() != 2 || rank >= 2 ||
+      stage == plan.stageLayout.end() || rank >= stage->degree() ||
       stage->unitRoleIds[rank] != role)
-    throw std::invalid_argument("source entry program requires a bound degree-two V2 rank");
+    throw std::invalid_argument("source entry program requires a bound V2 rank");
   if (!tensorLayouts.empty()) {
     std::vector<std::string> expected;
     for (std::size_t ordinal = 0; ordinal < tensorLayouts.size(); ++ordinal) {

@@ -1583,3 +1583,48 @@ Qwen 侧的 shard 几何与身份都是运行时派生的，**没有离线制品
 **前者的推广是常量替换，后者只需按 degree 生成互异值。**
 
 **本轮只做代码追踪，未改代码、未运行验证。**任何改动仍须实测。
+
+## R2 范围更正：Hardcoded 2 不止两处（审计指出后核实）
+
+上一轮称 R2 的代码侧「只是两处常量」。**核实后确认这个说法不准确**，审计列出的位置成立：
+
+| 位置 | 内容 | 性质 |
+| --- | --- | --- |
+| `native-source-transform.cpp:439-446` | `validateRank` 的 rank 界检查 | **已改为 `stage->degree()`**（本轮） |
+| `NativePlanning.cpp:776` | `degree != 2` 的 shard 身份检查 | **已改为 `degree < 2`**（本轮） |
+| `native-source-transform.cpp:496` | `nativeConvInputChannelRanges(transform.extent, 2)` 后 `ranges[rank]` | **仍为 2**，degree>2 时索引越界式拒绝 |
+| `native-source-transform.cpp:579` | attention-heads 要求 `reducers.size() == 2` | 仍为 2 |
+| `NativeExecutionPlanJson.cpp:4651-4652` | `tensorParallelDegree != 2 \|\| rank >= 2` | **仍为 2**，直接拒绝 |
+| `NativePlanning.cpp:1139` | `nativeDistinctProviderPairs` 的 `degree()!=2` | 仍为 2 |
+| `NativePlanning.cpp:817-820` | `ffn-pair` 要求两路 | **设计内两路，保留** |
+
+Python 侧 `load_explicit_profile` 仍要求两 provider、两 turn。
+
+### 因此 R2 的真实范围
+
+**不是「两处常量」，而是至少 5 处需要参数化，其中 `native-source-transform.cpp:496`
+与 `NativeExecutionPlanJson.cpp:4651` 在 degree>2 时会 fail-closed。**
+
+我上一轮的结论（「R2 只需常量替换」）**低估了工作量**。审计的第 2 项判断正确。
+
+### 本轮实际做过的验证
+
+为排除我的改动引入回归，做了对比测试：
+
+| 构建 | `tp-tests` 结果 |
+| --- | --- |
+| 含本轮的 `validateRank` + `NativePlanning.cpp:776` 改动 | **11 failures** |
+| `git stash` 后重建基线 | **11 failures（相同）** |
+
+**结论：这 11 个失败是预先存在的，与我的改动无关。**我的改动未引入回归，但也**未使 4 rank
+通过**——它只是放宽了两处不影响现有路径的断言。
+
+既有失败的典型是 `TwoWorkersRunAllLayersAndSampleAToken` 的
+`worstExcess 2.54e-05 > 0` 与 `ProviderAcceptsATensorParallelPreparedSpec` 的
+`DI_PROVIDER_ASSEMBLY_STEP_CONTRACT_MISMATCH`，**属于本轮之前的状态**，未修复。
+
+### 对 R2 的结论
+
+**R2 仍不可完成**，且真实成本高于我此前的估计：至少 5 处 C++ 参数化（其中两处是
+fail-closed 的显式拒绝）加 Python 侧的 profile 解析限制。**本轮的两处改动不足以跑 4 rank，
+也未尝试 4 rank 部署。**
