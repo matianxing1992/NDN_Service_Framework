@@ -4,6 +4,8 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-logits-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderHandler.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRunnerPreparation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeServiceManifest.hpp"
 
@@ -534,10 +536,11 @@ BOOST_AUTO_TEST_CASE(PinnedPipelineMaterialBindsStageGeometryAndTensorContracts)
   const auto first = directory.path("first.gguf");
   const auto last = directory.path("last.gguf");
   const auto engram = directory.path("engram.gguf");
+  const auto metadata = directory.path("metadata.gguf");
+  writeFile(metadata, makeShard({}, false, 3, 0, false, 2));
   writeFile(first, makeShard({kGate, {"blk.0.attn_q.weight", {32}, 20, 160},
                               {"blk.0.ffn_gate_shexp.weight", {32}, 20, 192},
-                              {"token_embd.weight", {32}, 20, 224}},
-                             false, 3, 512, false, 2));
+                              {"token_embd.weight", {32}, 20, 224}}));
   writeFile(last, makeShard({{"blk.1.ffn_gate_exps.weight", {256, 2}, 16, 0},
                              {"blk.1.engram_gate.weight", {32}, 20, 160},
                              {"blk.1.attn_q.weight", {32}, 20, 192},
@@ -547,7 +550,7 @@ BOOST_AUTO_TEST_CASE(PinnedPipelineMaterialBindsStageGeometryAndTensorContracts)
   writeFile(engram, makeShard({{"per_layer_token_embd.weight", {32, 2}, 20, 0}}));
   const auto indexFile = directory.path("material-index.json");
   const auto roleFile = directory.path("role-materials.json");
-  const auto inventory = nativeGgufMaterialIndexJson({first, last, engram});
+  const auto inventory = nativeGgufMaterialIndexJson({first, last, engram, metadata});
   const auto identity = ndnsf::di::nativePlanningDigest(inventory);
   std::ofstream(indexFile) << inventory;
   std::ofstream(roleFile) << nativeGgufRoleMaterialsFromIndex(indexFile);
@@ -573,12 +576,18 @@ BOOST_AUTO_TEST_CASE(PinnedPipelineMaterialBindsStageGeometryAndTensorContracts)
   const std::vector<std::string> firstGroups = {"fixed.embedding", "layer.0.dense",
     "layer.0.routed_experts", "layer.0.shared_expert"};
   BOOST_CHECK(firstPlan.materialRoles == firstGroups);
-  BOOST_REQUIRE(firstPlan.shardBasenames == std::vector<std::string>{"first.gguf"});
+  const std::vector<std::string> firstShards = {"first.gguf", "metadata.gguf"};
+  BOOST_CHECK(firstPlan.shardBasenames == firstShards);
   role.artifactDigest = firstPlan.artifactDigest;
+  BOOST_CHECK_THROW(nativeOpenGgufPipelineRoleMaterial(indexFile, roleFile, identity, stage, role),
+                    std::runtime_error);
+  std::filesystem::rename(metadata, stage / metadata.filename());
   const auto firstOpen = nativeOpenGgufPipelineRoleMaterial(indexFile, roleFile, identity,
                                                            stage, role);
-  BOOST_REQUIRE_EQUAL(firstOpen.size(), 1u);
+  BOOST_REQUIRE_EQUAL(firstOpen.size(), 2u);
   BOOST_CHECK_EQUAL(firstOpen.front().tensors.size(), 4u);
+  BOOST_CHECK(firstOpen.back().tensors.empty());
+  BOOST_CHECK_EQUAL(firstOpen.back().path, (stage / metadata.filename()).string());
 
   auto lastRole = role;
   lastRole.role = lastRole.selectedRole = "prefill-stage1";
@@ -590,7 +599,7 @@ BOOST_AUTO_TEST_CASE(PinnedPipelineMaterialBindsStageGeometryAndTensorContracts)
   const std::vector<std::string> lastGroups = {"fixed.engram", "fixed.final_norm", "fixed.output",
     "layer.1.dense", "layer.1.engram", "layer.1.routed_experts", "layer.1.shared_expert"};
   BOOST_CHECK(lastPlan.materialRoles == lastGroups);
-  const std::vector<std::string> lastShards = {"engram.gguf", "last.gguf"};
+  const std::vector<std::string> lastShards = {"engram.gguf", "last.gguf", "metadata.gguf"};
   BOOST_CHECK(lastPlan.shardBasenames == lastShards);
   BOOST_CHECK_NE(firstPlan.artifactDigest, lastPlan.artifactDigest);
 
@@ -613,7 +622,7 @@ BOOST_AUTO_TEST_CASE(PinnedPipelineMaterialBindsStageGeometryAndTensorContracts)
     std::runtime_error, errorIs("GGUF_OPEN_FAILED"));
   std::filesystem::rename(engram, stage / engram.filename());
   BOOST_CHECK_EQUAL(nativeOpenGgufPipelineRoleMaterial(indexFile, roleFile, identity,
-                                                       stage, lastRole).size(), 2u);
+                                                       stage, lastRole).size(), 3u);
 
   lastRole.expectedInputs.front().dtype = "float16";
   BOOST_CHECK_EXCEPTION(nativeOpenGgufPipelineRoleMaterial(indexFile, roleFile, identity,
@@ -622,6 +631,45 @@ BOOST_AUTO_TEST_CASE(PinnedPipelineMaterialBindsStageGeometryAndTensorContracts)
   lastRole.rank = 1;
   BOOST_CHECK_EXCEPTION(nativePlanGgufPipelineRoleMaterial(indexFile, roleFile, identity, lastRole),
     std::runtime_error, errorIs("GGUF_PIPELINE_ROLE_CONTRACT"));
+
+  role.backend = "deepseek-v41-gguf-cpu";
+  role.artifactProfileDigest = nativePlanningDigest("fixture-profile");
+  role.adapterDescriptorDigest = nativePlanningDigest("fixture-adapter");
+  role.modelManifestDigest = nativePlanningDigest("fixture-model-root");
+  role.maxSourceBytes = 4096;
+  NativeSelectionProjectionV3 projection;
+  projection.plan.modelFormat = "gguf";
+  projection.canonicalArtifactName = "/requester/model/fixture";
+  projection.assembly = role;
+  const NativeJson artifact = {{"role", role.selectedRole}, {"kind", "gguf"},
+    {"backend", role.backend}, {"metadata", {{"ggufBackendAbi", role.backendAbi},
+      {"ggufModelManifestDigest", role.modelManifestDigest}, {"ggufMaterialIndexDigest", identity},
+      {"ggufMaterialIndex", indexFile.string()}, {"ggufRoleIndex", roleFile.string()},
+      {"ggufShardDirectory", stage.string()}}}};
+  const NativeJson manifest = {{"services", {{{"name", "/inference"}, {"artifacts", {artifact}}}}}};
+  std::istringstream manifestInput(nativeCanonicalJson(manifest));
+  const auto deployments = nativeGgufPipelineDeployments(
+    nativeModelRunnerSpecsByRoleForServiceManifestFromJson(manifestInput, "/inference"));
+  const auto onnx = [] () -> NativeModelRunnerSpec { throw std::logic_error("unexpected ONNX"); };
+  auto spec = prepareMaintainedNativeRole(projection, onnx, deployments);
+  BOOST_REQUIRE(spec.ggufPipelineMaterials);
+  BOOST_CHECK_EQUAL(spec.ggufPipelineMaterials->shards.size(), 2u);
+  bindNativeRunnerPreparationContext(spec, projection, {"/provider", "boot", 1, "/tmp"});
+  BOOST_CHECK_EQUAL(spec.metadata.at("evidence.artifactDigest"), role.artifactDigest);
+  BOOST_CHECK(!validateNativePreparedRunnerSpec(projection, spec));
+  BOOST_CHECK(validateNativePreparedRunnerSpec(projection, NativeModelRunnerSpec{}));
+
+  auto mismatched = projection;
+  mismatched.assembly.modelManifestDigest = nativePlanningDigest("wrong-model-root");
+  BOOST_CHECK_EXCEPTION(prepareMaintainedNativeRole(mismatched, onnx, deployments),
+    std::runtime_error, errorIs("DI_GGUF_DEPLOYMENT_IDENTITY_MISMATCH"));
+  auto overBudget = projection;
+  overBudget.assembly.maxSourceBytes = 1;
+  BOOST_CHECK_EXCEPTION(prepareMaintainedNativeRole(overBudget, onnx, deployments),
+    std::runtime_error, errorIs("DI_GGUF_PIPELINE_SOURCE_BUDGET"));
+  BOOST_CHECK_EXCEPTION(prepareMaintainedNativeRole(projection, onnx, deployments, [] {
+    throw std::runtime_error("fixture cancelled");
+  }), std::runtime_error, errorIs("fixture cancelled"));
 }
 
 BOOST_AUTO_TEST_CASE(RoutedExpertSlicesUseTheStackedLastDimension)

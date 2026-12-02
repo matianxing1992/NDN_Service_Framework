@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -233,6 +234,14 @@ struct GgufPipelineRoleMaterial
   std::string artifactDigest;
   std::vector<std::string> materialRoles;
   std::vector<std::string> shardBasenames;
+  std::string metadataShardBasename;
+};
+
+/** Immutable local material held for the lifetime of an admitted runner. */
+struct GgufPipelineMaterials
+{
+  std::shared_ptr<const NativeSelectionRoleV3> contract;
+  std::vector<GgufShardIndex> shards;
 };
 
 /** Derive the material closure for a single-rank text pipeline stage. The pinned

@@ -1,4 +1,6 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderHandler.hpp"
+
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV4.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-io.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-admission.hpp"
@@ -2191,6 +2193,18 @@ validateNativePreparedRunnerSpec(
   if (projection.canonicalArtifactName.empty()) {
     return "DI_PROVIDER_ASSEMBLY_ROOT_MISSING";
   }
+  if (!assembly.ggufMaterialIndexDigest.empty()) {
+    if (spec.role != assembly.selectedRole || spec.kind != "gguf" ||
+        spec.backend != assembly.backend || !spec.path.empty() || spec.entryContract ||
+        !spec.ggufPipelineMaterials || spec.ggufPipelineMaterials->shards.empty() ||
+        !spec.ggufPipelineMaterials->contract || !nativeSelectionRoleContractsEqualV3(
+          *spec.ggufPipelineMaterials->contract, assembly)) {
+      return "DI_GGUF_PIPELINE_RUNNER_MISMATCH";
+    }
+    return std::nullopt;
+  }
+  if (spec.ggufPipelineMaterials)
+    return "DI_GGUF_PIPELINE_RUNNER_MISMATCH";
   if (assembly.modelManifestDigest.empty() ||
       assembly.artifactProfileDigest.empty() || assembly.graphDigest.empty() ||
       assembly.canonicalInitializerDigest.empty() ||

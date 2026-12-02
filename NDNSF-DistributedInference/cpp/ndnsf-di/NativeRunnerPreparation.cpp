@@ -1,11 +1,13 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRunnerPreparation.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-catalog.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-logits-runner.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/OnnxRuntimeModelRunner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/yolo/NativeYoloMergeRunner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-io.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-entry-runner.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-whole-region-entry.hpp"
 
 #include <algorithm>
@@ -31,15 +33,81 @@ registerMaintainedNativeProviderBackends(RegistryNativeModelRunnerFactory& facto
   deepseek::registerGgufServeBackend(factory);
 }
 
+std::map<std::string, NativeGgufPipelineDeployment>
+nativeGgufPipelineDeployments(const std::map<std::string, NativeModelRunnerSpec>& specs)
+{
+  std::map<std::string, NativeGgufPipelineDeployment> deployments;
+  for (const auto& [role, spec] : specs) {
+    if (spec.backend != "deepseek-v41-gguf-cpu" && spec.backend != "deepseek-v41-gguf-cuda")
+      continue;
+    const auto field = [&](const char* key) -> const std::string& {
+      const auto value = spec.metadata.find(key);
+      if (value == spec.metadata.end() || value->second.empty())
+        throw std::invalid_argument(std::string("DI_GGUF_DEPLOYMENT_FIELD_MISSING: ") + key);
+      return value->second;
+    };
+    NativeGgufPipelineDeployment value{spec.backend, field("ggufBackendAbi"),
+      field("ggufModelManifestDigest"), field("ggufMaterialIndexDigest"),
+      field("ggufMaterialIndex"), field("ggufRoleIndex"), field("ggufShardDirectory")};
+    const auto isDigest = [](const std::string& value) {
+      return value.size() == 71 && value.compare(0, 7, "sha256:") == 0 &&
+        std::all_of(value.begin() + 7, value.end(), [](char ch) {
+          return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+        });
+    };
+    if (spec.kind != "gguf" || !spec.path.empty() || !isDigest(value.modelManifestDigest) ||
+        !isDigest(value.materialIndexDigest) || !value.materialIndex.is_absolute() ||
+        !value.roleIndex.is_absolute() || !value.shardDirectory.is_absolute()) {
+      throw std::invalid_argument("DI_GGUF_DEPLOYMENT_INVALID: " + role);
+    }
+    deployments.emplace(role, std::move(value));
+  }
+  return deployments;
+}
+
 NativeModelRunnerSpec
 prepareMaintainedNativeRole(const NativeSelectionProjectionV3& projection,
-  const std::function<NativeModelRunnerSpec()>& prepareOnnxRole)
+  const std::function<NativeModelRunnerSpec()>& prepareOnnxRole,
+  const std::map<std::string, NativeGgufPipelineDeployment>& ggufDeployments,
+  const std::function<void()>& requireActive)
 {
-  if (projection.assemblyContract().mergeKind == "NATIVE_POSTPROCESS")
+  const auto& role = projection.assemblyContract();
+  if (role.mergeKind == "NATIVE_POSTPROCESS")
     return nativeYoloMergeRunnerSpecFromProjection(projection);
-  if (!projection.assemblyContract().ggufMaterialIndexDigest.empty())
+  if (role.ggufMaterialIndexDigest.empty())
+    return prepareOnnxRole();
+  const auto configured = ggufDeployments.find(role.selectedRole);
+  if (configured == ggufDeployments.end())
     throw std::runtime_error("DI_GGUF_PIPELINE_RUNNER_NOT_CONFIGURED");
-  return prepareOnnxRole();
+  const auto& deployment = configured->second;
+  validateNativeAssembly(role);
+  validateNativeOnnxEntrySelection(projection.plan, role);
+  if (projection.plan.modelFormat != "gguf" || projection.canonicalArtifactName.empty() ||
+      role.backend != deployment.backend || role.backendAbi != deployment.backendAbi ||
+      role.modelManifestDigest != deployment.modelManifestDigest ||
+      role.ggufMaterialIndexDigest != deployment.materialIndexDigest) {
+    throw std::runtime_error("DI_GGUF_DEPLOYMENT_IDENTITY_MISMATCH");
+  }
+  if (requireActive)
+    requireActive();
+  auto shards = deepseek::nativeOpenGgufPipelineRoleMaterial(deployment.materialIndex,
+    deployment.roleIndex, deployment.materialIndexDigest, deployment.shardDirectory, role);
+  auto remaining = role.maxSourceBytes;
+  for (const auto& shard : shards) {
+    if (shard.fileSize > remaining)
+      throw std::runtime_error("DI_GGUF_PIPELINE_SOURCE_BUDGET");
+    remaining -= shard.fileSize;
+  }
+  if (requireActive)
+    requireActive();
+  NativeModelRunnerSpec spec;
+  spec.role = role.selectedRole;
+  spec.kind = "gguf";
+  spec.backend = role.backend;
+  spec.ggufPipelineMaterials = std::make_shared<const deepseek::GgufPipelineMaterials>(
+    deepseek::GgufPipelineMaterials{std::make_shared<const NativeSelectionRoleV3>(role),
+                                    std::move(shards)});
+  return spec;
 }
 
 std::vector<std::pair<std::string, std::string>>
@@ -99,6 +167,17 @@ bindNativeRunnerPreparationContext(NativeModelRunnerSpec& spec,
                                    const NativeSelectionProjectionV3& projection,
                                    const NativeRunnerPreparationContext& context)
 {
+  spec.metadata["evidence.providerName"] = context.providerName;
+  spec.metadata["evidence.providerBootId"] = context.providerBootId;
+  spec.metadata["evidence.epoch"] = "1";
+  spec.metadata["evidence.createdAtMs"] = std::to_string(context.providerStartedAtMs);
+  spec.metadata["evidence.planDigest"] = projection.planDigest;
+  spec.metadata["evidence.modelDigest"] = projection.assemblyContract().modelManifestDigest.empty()
+    ? projection.planDigest : projection.assemblyContract().modelManifestDigest;
+  spec.metadata["evidence.artifactDigest"] = projection.assemblyContract().artifactDigest;
+  if (spec.ggufPipelineMaterials)
+    return;
+
   // Artifact templates may be reused by another admitted step plan. Rebind the immutable
   // entry view to this invocation rather than retaining a cached entry ID or state map.
   const bool sourceProgram = detail::bindNativeSourceProgramEntries(projection, spec);
@@ -143,15 +222,6 @@ bindNativeRunnerPreparationContext(NativeModelRunnerSpec& spec,
     for (const auto& [key, value] : deepseek::deepSeekV41RunnerStateMetadata(projection))
       spec.metadata[key] = value;
   }
-  spec.metadata["evidence.providerName"] = context.providerName;
-  spec.metadata["evidence.providerBootId"] = context.providerBootId;
-  spec.metadata["evidence.epoch"] = "1";
-  spec.metadata["evidence.createdAtMs"] = std::to_string(context.providerStartedAtMs);
-  spec.metadata["evidence.planDigest"] = projection.planDigest;
-  spec.metadata["evidence.modelDigest"] = projection.assemblyContract().modelManifestDigest.empty()
-    ? projection.planDigest : projection.assemblyContract().modelManifestDigest;
-  spec.metadata["evidence.artifactDigest"] = projection.assemblyContract().artifactDigest;
-
   // A resident session owns one immutable load-time profile. A per-request
   // profile path would contaminate the load identity and disable the session
   // cache in the ORT adapter. Non-resident profiles keep the historical

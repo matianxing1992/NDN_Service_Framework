@@ -1322,7 +1322,8 @@ verifyRoleMaterials(const VerifiedMaterialIndex& material, const std::filesystem
 std::vector<GgufShardIndex>
 openStagedGgufRoleShards(VerifiedMaterialIndex material, const ndnsf::di::NativeJson& roles,
                         const std::filesystem::path& shardDirectory,
-                        const std::vector<std::string>& materialRoles)
+                        const std::vector<std::string>& materialRoles,
+                        const std::string& metadataShardBasename = {})
 {
   if (!shardDirectory.is_absolute())
     fail("GGUF_SHARD_DIRECTORY", shardDirectory.string());
@@ -1349,9 +1350,11 @@ openStagedGgufRoleShards(VerifiedMaterialIndex material, const ndnsf::di::Native
   std::vector<GgufShardIndex> admitted;
   for (auto& shard : material.shards) {
     const auto selected = selectedTensors.find(shard.path);
-    if (!materialRoles.empty() && selected == selectedTensors.end())
+    const auto basename = std::filesystem::path(shard.path).filename();
+    const bool includeMetadata = !metadataShardBasename.empty() && basename == metadataShardBasename;
+    if (!materialRoles.empty() && selected == selectedTensors.end() && !includeMetadata)
       continue;
-    const auto localPath = localDirectory / std::filesystem::path(shard.path).filename();
+    const auto localPath = localDirectory / basename;
     if (!matchesSealedGgufHeader(nativeReadGgufShardIndex(localPath), shard))
       fail("GGUF_INDEX_MISMATCH", localPath.string());
     if (selected != selectedTensors.end()) {
@@ -1360,6 +1363,9 @@ openStagedGgufRoleShards(VerifiedMaterialIndex material, const ndnsf::di::Native
         [&names](const GgufTensorInfo& tensor) { return names.count(tensor.name) == 0; }),
         shard.tensors.end());
     }
+    else if (!materialRoles.empty()) {
+      shard.tensors.clear();
+    }
     shard.path = localPath.string();
     admitted.push_back(std::move(shard));
   }
@@ -1367,7 +1373,8 @@ openStagedGgufRoleShards(VerifiedMaterialIndex material, const ndnsf::di::Native
 }
 
 GgufPipelineRoleMaterial
-planGgufPipelineRoleMaterial(const ndnsf::di::NativeJson& roles,
+planGgufPipelineRoleMaterial(const VerifiedMaterialIndex& material,
+                            const ndnsf::di::NativeJson& roles,
                             const NativeSelectionRoleV3& role)
 {
   const auto blockCount = roles.at("blockCount").get<std::uint64_t>();
@@ -1385,6 +1392,16 @@ planGgufPipelineRoleMaterial(const ndnsf::di::NativeJson& roles,
 
   GgufPipelineRoleMaterial result;
   std::set<std::string> shardNames;
+  for (const auto& shard : material.shards) {
+    if (shard.metadata.count("deepseek41.block_count") == 0)
+      continue;
+    if (!result.metadataShardBasename.empty())
+      fail("GGUF_PIPELINE_METADATA_SHARD_AMBIGUOUS");
+    result.metadataShardBasename = std::filesystem::path(shard.path).filename().string();
+  }
+  if (result.metadataShardBasename.empty())
+    fail("GGUF_PIPELINE_METADATA_SHARD_MISSING");
+  shardNames.insert(result.metadataShardBasename);
   for (const auto& group : roles.at("roles")) {
     const auto name = group.at("role").get<std::string>();
     const auto layer = group.at("layer").get<std::uint64_t>();
@@ -1414,7 +1431,7 @@ planGgufPipelineRoleMaterial(const ndnsf::di::NativeJson& roles,
   result.shardBasenames.assign(shardNames.begin(), shardNames.end());
   const auto assembly = ndnsf::di::nativeAssemblyJson(role);
   const ndnsf::di::NativeJson identity = {
-    {"schema", "ndnsf-di-gguf-pipeline-material-v1"},
+    {"schema", "ndnsf-di-gguf-pipeline-material-v2"},
     {"materialIndexDigest", roles.at("materialIndexDigest")},
     {"stage", role.role}, {"role", role.selectedRole}, {"rank", role.rank},
     {"layerBegin", role.layerBegin}, {"layerEnd", role.layerEnd},
@@ -1423,6 +1440,7 @@ planGgufPipelineRoleMaterial(const ndnsf::di::NativeJson& roles,
     {"recipeDigest", role.recipeDigest},
     {"inputs", assembly.at("expected_inputs")}, {"outputs", assembly.at("expected_outputs")},
     {"materialRoles", result.materialRoles},
+    {"metadataShard", result.metadataShardBasename},
   };
   result.artifactDigest = ndnsf::di::nativePlanningDigest(ndnsf::di::nativeCanonicalJson(identity));
   return result;
@@ -1499,7 +1517,7 @@ nativePlanGgufPipelineRoleMaterial(const std::filesystem::path& indexFile,
                                  const NativeSelectionRoleV3& role)
 {
   const auto material = readVerifiedMaterialIndex(indexFile, &expectedDigest, true);
-  return planGgufPipelineRoleMaterial(verifyRoleMaterials(material, roleFile), role);
+  return planGgufPipelineRoleMaterial(material, verifyRoleMaterials(material, roleFile), role);
 }
 
 std::vector<GgufShardIndex>
@@ -1511,10 +1529,11 @@ nativeOpenGgufPipelineRoleMaterial(const std::filesystem::path& indexFile,
 {
   auto material = readVerifiedMaterialIndex(indexFile, &expectedDigest, true);
   const auto roles = verifyRoleMaterials(material, roleFile);
-  const auto planned = planGgufPipelineRoleMaterial(roles, role);
+  const auto planned = planGgufPipelineRoleMaterial(material, roles, role);
   if (planned.artifactDigest != role.artifactDigest)
     fail("GGUF_PIPELINE_ROLE_ARTIFACT_MISMATCH", role.selectedRole);
-  return openStagedGgufRoleShards(std::move(material), roles, shardDirectory, planned.materialRoles);
+  return openStagedGgufRoleShards(std::move(material), roles, shardDirectory, planned.materialRoles,
+                                  planned.metadataShardBasename);
 }
 
 } // namespace ndnsf::di::deepseek

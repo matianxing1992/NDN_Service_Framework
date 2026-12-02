@@ -562,26 +562,16 @@ loadProviderPlan(const std::filesystem::path& planPath, const std::string& servi
   return plan;
 }
 
-std::map<std::string, bool>
-loadResidentSessionRoles(const std::filesystem::path& manifestPath,
-                         const std::string& serviceName)
+std::map<std::string, NativeModelRunnerSpec>
+loadProviderManifestSpecs(const std::filesystem::path& manifestPath,
+                          const std::string& serviceName)
 {
-  std::map<std::string, bool> result;
   if (manifestPath.empty())
-    return result;
+    return {};
   std::ifstream input(manifestPath);
   if (!input)
     invalid("manifest file cannot be opened");
-  const auto specs = nativeModelRunnerSpecsByRoleForServiceManifestFromJson(
-    input, serviceName);
-  for (const auto& item : specs) {
-    const auto found = item.second.metadata.find("residentSession");
-    if (found != item.second.metadata.end() &&
-        (found->second == "true" || found->second == "1")) {
-      result.emplace(item.first, true);
-    }
-  }
-  return result;
+  return nativeModelRunnerSpecsByRoleForServiceManifestFromJson(input, serviceName);
 }
 
 } // namespace
@@ -1625,6 +1615,7 @@ ProviderRegistration Provider::serve(const ServiceDefinition& service)
                   "Provider service does not match its validated configuration");
   NativeProviderHandlerConfig nativeConfig;
   std::map<std::string, bool> residentSessionByRole;
+  std::map<std::string, NativeGgufPipelineDeployment> ggufDeployments;
   try {
     nativeConfig.plan = loadProviderPlan(m_state->config->planPath, canonicalServiceName);
     if (nativeConfig.plan.modelName.empty())
@@ -1632,8 +1623,14 @@ ProviderRegistration Provider::serve(const ServiceDefinition& service)
     nativeConfig.executionPolicy = nativeConfig.plan.executionPolicy;
     if (!m_state->config->planPath.empty())
       nativeConfig.planDigest = fileDigest(m_state->config->planPath);
-    residentSessionByRole = loadResidentSessionRoles(
-      m_state->config->manifestPath, canonicalServiceName);
+    const auto specs = loadProviderManifestSpecs(m_state->config->manifestPath, canonicalServiceName);
+    ggufDeployments = nativeGgufPipelineDeployments(specs);
+    for (const auto& [role, spec] : specs) {
+      const auto resident = spec.metadata.find("residentSession");
+      if (resident != spec.metadata.end() &&
+          (resident->second == "true" || resident->second == "1"))
+        residentSessionByRole.emplace(role, true);
+    }
     nativeConfig.localProviderName = ndn::Name(m_state->config->providerName).toUri();
     std::shared_ptr<ndn_service_framework::ServiceProvider> serviceProvider;
     {
@@ -1743,12 +1740,13 @@ ProviderRegistration Provider::serve(const ServiceDefinition& service)
      workerLocation, providerBootId, assemblyTimeout = config->assemblyJobTimeout,
      providerCert, keyChain, expectedManifestDigest, providerStartedAtMs,
      artifactCache, protectedPlaintextCache, protectedResidentAuthority,
-     residentSessionByRole,
+     residentSessionByRole, ggufDeployments = std::move(ggufDeployments),
      metrics = m_state->metrics] (
       ndn_service_framework::ServiceProvider::CollaborationContext& ctx,
       const NativeSelectionProjectionV3& projection,
       const std::shared_ptr<ProtectedRuntime>& protectedRuntime) {
-      if (!expectedManifestDigest.empty() &&
+      if (projection.assemblyContract().ggufMaterialIndexDigest.empty() &&
+          !expectedManifestDigest.empty() &&
           projection.assemblyContract().modelManifestDigest != expectedManifestDigest) {
         throw std::runtime_error("DI_PROVIDER_MANIFEST_BINDING_MISMATCH");
       }
@@ -2018,6 +2016,11 @@ ProviderRegistration Provider::serve(const ServiceDefinition& service)
           spec.lifetime = std::move(lifetime);
         }
         return spec;
+      }, ggufDeployments, [&ctx] {
+        if (!ctx.hasCurrentWorkAuthority() ||
+            std::chrono::steady_clock::now() >= ctx.assignment().workDeadline ||
+            (ctx.isStreamed() && ctx.streamCancelled()))
+          throw std::runtime_error("DI_EXECUTION_CANCELLED_OR_EXPIRED");
       });
       if (projection.assemblyContract().mergeKind == "NATIVE_POSTPROCESS")
         metrics->assemblies.fetch_add(1, std::memory_order_relaxed);

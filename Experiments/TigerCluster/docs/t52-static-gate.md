@@ -29,13 +29,12 @@ Available real evidence:
 
 Missing hop:
 
-- Selection can carry a GGUF material identity. The shared Provider
-  preparation dispatcher returns `DI_GGUF_PIPELINE_RUNNER_NOT_CONFIGURED`
-  for that role. The existing `gguf-llama-serve` probes construct a spec
-  directly and exercise whole-model logits. Closed PP also requires
-  a layer-range runner with the authenticated boundary tensors, per-epoch
-  state and range-verified expert supply.
-- **First unclosed boundary: Provider role/profile → GGUF runner spec.**
+- The shared Provider preparation dispatcher now resolves a configured
+  GGUF Selection to typed local stage materials. The existing `gguf-llama-serve`
+  probes construct a spec directly and exercise whole-model logits. Closed PP
+  also requires a registered layer-range runner with the authenticated boundary
+  tensors, per-epoch state and range-verified expert supply.
+- **First unclosed boundaries: production Requester catalog and the GGUF stage runner.**
 
 ## Gate 3 — all static issues closed
 

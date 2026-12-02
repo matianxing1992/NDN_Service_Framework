@@ -2368,6 +2368,7 @@ main(int argc, char** argv)
                cacheCompatibilitySourceDir = options.cacheCompatibilitySourceDir,
                assemblyProviderIdentity,
                residentSessionByRole,
+               ggufDeployments = nativeGgufPipelineDeployments(specs),
                assemblyTimeoutMs = options.assemblyTimeoutMs,
                assemblyWorkerLocation,
                providerCert,
@@ -2567,6 +2568,11 @@ main(int argc, char** argv)
                   lifetime->plaintext = std::move(plaintextLease);
                   spec.lifetime = std::move(lifetime);
                   return spec;
+                }, ggufDeployments, [&ctx] {
+                  if (!ctx.hasCurrentWorkAuthority() ||
+                      std::chrono::steady_clock::now() >= ctx.assignment().workDeadline ||
+                      (ctx.isStreamed() && ctx.streamCancelled()))
+                    throw std::runtime_error("DI_EXECUTION_CANCELLED_OR_EXPIRED");
                 });
                 const auto resident = residentSessionByRole.find(spec.role);
                 const bool residentRequested =

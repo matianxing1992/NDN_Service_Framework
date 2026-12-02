@@ -112,6 +112,28 @@ ndnsf-di-gguf-index --engram-row-ids /path/metadata-index.json \
   "sha256:<pinned-material-digest>" 14 42 43 44 -- 45 46
 ```
 
+### Provider pipeline material configuration
+
+A local Provider service manifest can declare a GGUF role with `kind` set to
+`gguf` and `backend` set to `deepseek-v41-gguf-cpu` or
+`deepseek-v41-gguf-cuda`. The local Provider service plan uses `"modelFormat": "gguf"`.
+The artifact row has an empty `path` and these `metadata` fields:
+
+| Field | Value |
+| --- | --- |
+| `ggufMaterialIndex` | Absolute path to the v2 material index |
+| `ggufRoleIndex` | Absolute path to the role inventory |
+| `ggufShardDirectory` | Absolute path to the staged shards |
+| `ggufMaterialIndexDigest` | Deployment-pinned inventory SHA-256 |
+| `ggufModelManifestDigest` | Deployment-pinned model manifest SHA-256 |
+| `ggufBackendAbi` | ABI of the deployed stage runner |
+
+After Selection authorization the Provider matches the pins and role ABI,
+recomputes the role digest, and opens the selected shard headers. The
+metadata shard is part of both stage closures and counts toward the source
+byte limit. The Provider passes typed material to the runner factory.
+Stage-aware GGUF execution still requires a registered backend.
+
 ## Route assessment: why not GGUF -> ONNX
 
 Checked 2026-12-02 against maintained sources:
