@@ -97,6 +97,10 @@ private:
 void
 registerGgufProcessBackend(RegistryNativeModelRunnerFactory& factory);
 
+/** Register the persistent serve backend under `gguf-llama-serve`. */
+void
+registerGgufServeBackend(RegistryNativeModelRunnerFactory& factory);
+
 } // namespace ndnsf::di::deepseek
 
 #endif // NDNSF_DI_ADAPTERS_DEEPSEEK_DEEPSEEK_V41_GGUF_LOGITS_RUNNER_HPP

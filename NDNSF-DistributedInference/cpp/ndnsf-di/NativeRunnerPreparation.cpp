@@ -28,6 +28,7 @@ registerMaintainedNativeProviderBackends(RegistryNativeModelRunnerFactory& facto
   factory.registerBackend("native-yolo-postprocess", makeNativeYoloMergeRunner);
   qwen::registerQwenTensorBackend(factory);
   deepseek::registerGgufProcessBackend(factory);
+  deepseek::registerGgufServeBackend(factory);
 }
 
 NativeModelRunnerSpec

@@ -681,6 +681,52 @@ BOOST_AUTO_TEST_CASE(ServeBackendKeepsOneProtocolProcess)
   BOOST_CHECK_EQUAL(second.size(), 3u);
 }
 
+BOOST_AUTO_TEST_CASE(ServeBackendRegistersInTheFactory)
+{
+  TempDirectory directory;
+  const auto runnerPath = directory.path("fake-server.py");
+  {
+    std::ofstream script(runnerPath);
+    BOOST_REQUIRE(script);
+    script << "#!/usr/bin/env python3\n"
+              "import struct, sys\n"
+              "for line in sys.stdin:\n"
+              "    if not line.strip(): continue\n"
+              "    sys.stdout.buffer.write(struct.pack('<I', 3))\n"
+              "    sys.stdout.buffer.write(struct.pack('<3f', 1.0, 2.0, 3.0))\n"
+              "    sys.stdout.buffer.flush()\n";
+  }
+  std::filesystem::permissions(runnerPath, std::filesystem::perms::owner_exec |
+    std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+    std::filesystem::perm_options::add);
+  const auto modelPath = directory.path("fake.gguf");
+  writeFile(modelPath, makeShard({kGate}));
+  RegistryNativeModelRunnerFactory factory;
+  registerGgufServeBackend(factory);
+  NativeModelRunnerSpec spec;
+  spec.backend = "gguf-llama-serve";
+  spec.metadata = {{"gguf_runner", runnerPath.string()},
+                   {"gguf_model", modelPath.string()},
+                   {"gguf_threads", "1"},
+                   {"gguf_gpu_layers", "0"}};
+  const auto runner = factory.create(spec);
+  BOOST_REQUIRE(runner != nullptr);
+  NamedTensor input;
+  input.name = "input_ids";
+  input.elementType = TensorElementType::Int64;
+  input.shape = {2};
+  input.payload.resize(2 * sizeof(std::int64_t));
+  const std::int64_t tokens[] = {1, 2};
+  std::memcpy(input.payload.data(), tokens, sizeof(tokens));
+  RoleExecutionContext context;
+  TensorBundle bundle;
+  bundle.name = "input_ids";
+  bundle.payload = encodeTensorBundle({input});
+  bundle.expectedBytes = bundle.payload.size();
+  context.inputsByScope["tokens"] = bundle;
+  BOOST_CHECK_EQUAL(runner->run(context).count("logits"), 1u);
+}
+
 BOOST_AUTO_TEST_CASE(MaterialIndexFileReopensAndRejectsTampering)
 {
   TempDirectory directory;
