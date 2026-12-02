@@ -334,3 +334,15 @@ expert 383 bytes 2580480 first 5 repeat 5 misses 1 hits 1 resident 2580480
 
 The second acquisition is a real cache hit with identical bytes; evidence:
 `Experiments/TigerCluster/evidence/t51-expert-cache-hit/`.
+
+### Real three-tier expert supply
+
+Job `315225` (itiger10) exercised all three tiers on real shard 2:
+
+```
+tiers nvme 2580480 host 2580480 device 2580480 uploads 1 equal 1
+```
+
+NVME and HOST bytes are real; DEVICE is an injected fake upload returning the
+same bytes. Evidence: `Experiments/TigerCluster/evidence/t51-expert-supply/`.
+This validates the tier boundary, not a GPU kernel or T52.
