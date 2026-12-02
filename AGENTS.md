@@ -684,12 +684,20 @@ approval again or hide an exception in a special-case branch.
   Necessary isolated dependency/container builds and transport intermediates
   use an owned, reusable purpose directory under `/tmp`, not `/var/tmp`.
   On Tiger, Slurm binds each allocated node's `/tmp` to that job's
-  `/scratch/$SLURM_JOB_ID` on NVMe. Use that mount for builds, Apptainer cache
-  and temporary files, SIF staging, assembly, sockets and bulk run outputs.
-  Set `APPTAINER_CACHEDIR` and `APPTAINER_TMPDIR` to `/tmp` or owned directories
-  below it before Apptainer runs. Archive needed files from the allocation and
-  node that wrote them before it exits. Keep cross-job control and retained
-  artifacts in owned HOME or project directories with verified quota headroom.
+  `/scratch/$SLURM_JOB_ID` on NVMe. Use that mount for build scratch,
+  Apptainer temporary files, SIF staging, assembly scratch, sockets and
+  temporary bulk outputs. Set `APPTAINER_TMPDIR` to an owned directory on
+  that mount. Archive needed files from the allocation and node that wrote
+  them before it exits. Keep cross-job control files and retained artifacts
+  in owned HOME or project directories with verified quota headroom.
+  Put all TigerCluster caches under the user's owned allocation in `/project`.
+  This includes general tool and Apptainer caches, model source and prepared
+  caches, Repo storage and caches, and NDNSF-DI Provider material and assembly
+  caches. Configure `APPTAINER_CACHEDIR`, `storage.repo_root` and
+  `storage.cache_root` explicitly under that allocation. Use separate owned
+  directories for each purpose and a combined maximum of **1 TB** for these
+  caches. Check actual quota usage and headroom before large writes and honor
+  any lower available quota.
   Verify that the actual filesystem is
   disk-backed and has enough capacity; `/tmp` can be RAM-backed on other hosts
   or inside containers. Set `TMPDIR` and explicit build/staging paths accordingly;
