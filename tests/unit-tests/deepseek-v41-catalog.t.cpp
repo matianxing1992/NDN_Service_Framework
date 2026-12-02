@@ -1186,7 +1186,8 @@ BOOST_AUTO_TEST_CASE(RejectsSealedDigestDriftWithoutPartialState)
     broken["source"]["canonical_graph_digest"] = digest("drifted-graph");
     const auto message = expectRejected(
       [&] { loadCatalogText(nativeCanonicalJson(broken), fixture.bytes); });
-    BOOST_CHECK(message.find("graph or initializer digest") != std::string::npos);
+    BOOST_CHECK(message.find("deepseek source graph digest differs from the pinned catalog") !=
+                std::string::npos);
   }
   {
     // A planning graph identity that is not the verified source identity is
