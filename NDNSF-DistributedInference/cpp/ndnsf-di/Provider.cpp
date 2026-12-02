@@ -31,6 +31,7 @@
 #include <ndn-cxx/util/io.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <atomic>
 #include <cctype>
@@ -1117,7 +1118,29 @@ Provider Provider::fromConfig(const ProviderConfig& config)
     ProviderArtifactCacheConfig{config.m_impl->maxArtifactBytes,
                                 config.m_impl->maxArtifactEntries,
                                 config.m_impl->assemblyJobTimeout});
-  state->sessionCache = std::make_shared<OnnxRuntimeSessionCache>();
+  // A subgraph runner keeps its session lease for the runner's lifetime
+  // (`OnnxRuntimeModelRunner` moves the lease into its impl), and a role's plan
+  // names a *distinct artifact entry per layer*: the Qwen splitter emits
+  // `entry(unit, "ATTN", layer)` and `entry(unit, "MLP", layer)` for every layer
+  // plus one INIT and one HEAD. A 14-layer rank therefore holds 30 leases at
+  // once. With the cache's default of a single entry the second lease finds no
+  // idle victim and fails with DI_ONNX_SESSION_CACHE_CAPACITY before the first
+  // token, which is what the T002 run recorded.
+  //
+  // The bound must cover the whole plan, so it follows the artifact budget:
+  // `maxArtifactEntries` already bounds how many assembled entries a Provider
+  // may hold, and every one of them can keep a live session. A floor of 64 is
+  // also applied, because the default artifact budget (8) is far below what a
+  // layered plan needs — a 14-layer TP rank alone holds 30 sessions.
+  //
+  // This is an entry-count bound, not a byte bound: `Config` has no per-entry
+  // memory limit, and each resident CPU session retains its weights. The
+  // aggregate footprint of a large plan has not been measured, so raising this
+  // further should be done with a measured peak rather than by estimate.
+  state->sessionCache = std::make_shared<OnnxRuntimeSessionCache>(
+    OnnxRuntimeSessionCache::Config{
+      std::chrono::milliseconds{120000},
+      std::max<std::size_t>(64, config.m_impl->maxArtifactEntries)});
   state->protectedPlaintextCache = std::make_shared<NativeProtectedPlaintextCache>(
     config.m_impl->artifactCacheDir, config.m_impl->maxArtifactEntries);
   state->runnerReuseCache = std::make_shared<NativeProviderRunnerReuseCache>(
@@ -1190,7 +1213,29 @@ Provider Provider::fromServiceProviderForTest(
     ProviderArtifactCacheConfig{config.m_impl->maxArtifactBytes,
                                 config.m_impl->maxArtifactEntries,
                                 config.m_impl->assemblyJobTimeout});
-  state->sessionCache = std::make_shared<OnnxRuntimeSessionCache>();
+  // A subgraph runner keeps its session lease for the runner's lifetime
+  // (`OnnxRuntimeModelRunner` moves the lease into its impl), and a role's plan
+  // names a *distinct artifact entry per layer*: the Qwen splitter emits
+  // `entry(unit, "ATTN", layer)` and `entry(unit, "MLP", layer)` for every layer
+  // plus one INIT and one HEAD. A 14-layer rank therefore holds 30 leases at
+  // once. With the cache's default of a single entry the second lease finds no
+  // idle victim and fails with DI_ONNX_SESSION_CACHE_CAPACITY before the first
+  // token, which is what the T002 run recorded.
+  //
+  // The bound must cover the whole plan, so it follows the artifact budget:
+  // `maxArtifactEntries` already bounds how many assembled entries a Provider
+  // may hold, and every one of them can keep a live session. A floor of 64 is
+  // also applied, because the default artifact budget (8) is far below what a
+  // layered plan needs — a 14-layer TP rank alone holds 30 sessions.
+  //
+  // This is an entry-count bound, not a byte bound: `Config` has no per-entry
+  // memory limit, and each resident CPU session retains its weights. The
+  // aggregate footprint of a large plan has not been measured, so raising this
+  // further should be done with a measured peak rather than by estimate.
+  state->sessionCache = std::make_shared<OnnxRuntimeSessionCache>(
+    OnnxRuntimeSessionCache::Config{
+      std::chrono::milliseconds{120000},
+      std::max<std::size_t>(64, config.m_impl->maxArtifactEntries)});
   state->protectedPlaintextCache = std::make_shared<NativeProtectedPlaintextCache>(
     config.m_impl->artifactCacheDir, config.m_impl->maxArtifactEntries);
   state->runnerReuseCache = std::make_shared<NativeProviderRunnerReuseCache>(

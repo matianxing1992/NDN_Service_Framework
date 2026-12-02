@@ -1477,7 +1477,30 @@ main(int argc, char** argv)
     std::shared_ptr<OnnxRuntimeSessionCache> sessionCache;
     std::shared_ptr<NativeProviderRunnerReuseCache> runnerReuseCache;
     if (options.runnerCacheEntries > 0) {
-      sessionCache = std::make_shared<OnnxRuntimeSessionCache>();
+      // A role's plan names a distinct artifact entry per layer — the Qwen
+      // splitter emits ATTN and MLP for every layer plus one INIT and one HEAD —
+      // and a runner keeps its session lease for its own lifetime. The cache
+      // therefore has to cover the whole plan rather than one entry: with the
+      // default of 1 the second lease finds no idle victim and fails with
+      // DI_ONNX_SESSION_CACHE_CAPACITY before the first token, which is the
+      // boundary the T002 run recorded.
+      //
+      // The plan's layer count is not known here (it comes from the admitted
+      // catalog when the runner is built), so the bound is a floor sized for the
+      // deepest plan this repository ships: 28 layers x 2 per layer, plus INIT
+      // and HEAD, is 58. `--runner-cache-entries` raises it when a deployment
+      // sets one.
+      //
+      // This bounds entry count only. Each resident CPU session retains its
+      // weights and `Config` has no per-entry byte limit, so the aggregate
+      // footprint of a deepest-plan run has not been measured; treat a larger
+      // floor as something to justify with a measured peak.
+      constexpr std::size_t kMinimumSubgraphSessions = 64;
+      sessionCache = std::make_shared<OnnxRuntimeSessionCache>(
+        OnnxRuntimeSessionCache::Config{
+          std::chrono::milliseconds{120000},
+          std::max(kMinimumSubgraphSessions,
+                   static_cast<std::size_t>(std::max(1, options.runnerCacheEntries)))});
       runnerReuseCache = std::make_shared<NativeProviderRunnerReuseCache>(
         static_cast<std::size_t>(options.runnerCacheEntries),
         NativeProviderRunnerReuseCache::OutputBinding::RoleContract);

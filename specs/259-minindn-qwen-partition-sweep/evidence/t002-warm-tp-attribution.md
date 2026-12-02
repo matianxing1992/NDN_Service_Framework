@@ -1,61 +1,62 @@
 # T002 暖态 TP 关键路径归因
 
-**候选**: `/usr/local`（2026-12-02 安装，含 T001 `72a3cbefe` + `a8ab65545`）
+**候选**: `/usr/local`，2026-12-02 安装（含 T001 `72a3cbefe`/`a8ab65545` 与 `DI_NativeProviderExecutable`
+会话容量修复）
 **配置**: `qwen06b-tp-cpu`，2 节点，6 actor，`/spec259/t002`
 **work root**: `/var/lib/spec259-t002/run`
-**boot**: prepare `9ffc153a40204b7b9ea859d6d6dfb6c0`，up `7aebcebd7cff443c895cf571b449edfd`
 
-## 实测结果
+## 结果
 
-| 阶段 | 结果 | 耗时 |
-| --- | --- | --- |
-| `cluster prepare` | `PREPARED`，6 进程全部 `ZERO` 干净退出 | Repo prepare 69.95 s |
-| `cluster up` | `FAILED` / `REQUESTER_EXIT:1` | requester wall 61.15 s |
+| 运行 | status | requester wall | 首个失败边界 |
+| --- | --- | ---: | --- |
+| `7aebcebd`（容量默认 1） | FAILED | 61.15 s | `DI_ONNX_SESSION_CACHE_CAPACITY` |
+| `ee3816cd`（`Provider.cpp` 已改但非运行时路径） | FAILED | 13.32 s | 同上 |
+| **`bb811ea1`（`DI_NativeProviderExecutable` 已改）** | **COMPLETE** | **150.57 s** | **无** |
 
-## 第一个失败边界
+`oracle: NOT_RUN`，因此**正确性未经独立核对**，这里只报连通性与墙钟。
+
+## 已确认的边界与修复
+
+第一个失败边界（provider-0 日志）：
 
 ```
-provider-0: NSDSF_DI_ONNX_SESSION_LOAD role=/LLM/Pipeline/Stage/0/Tensor/Rank/0/INIT/0
-            provider=cpu resident=true cacheHit=false loads=1 hits=0 residentEntries=1
-provider-0: DI_ONNX_SESSION_CACHE_CAPACITY: all resident sessions are active
+NDNSF_DI_ONNX_SESSION_LOAD role=/LLM/Pipeline/Stage/0/Tensor/Rank/0/INIT/0
+  provider=cpu resident=true loads=1 hits=0 residentEntries=1
+DI_ONNX_SESSION_CACHE_CAPACITY: all resident sessions are active
 ```
 
-`OnnxRuntimeSessionCache.hpp:33` 的 `maxEntries` 默认值是 **1**，而
-`NDNSF-DistributedInference/cpp/ndnsf-di/Provider.cpp:1120,1193` 用**默认构造**实例化，
-所以每个 Provider 的常驻会话上限是 1。
+机制：`OnnxRuntimeSessionCache::Config::maxEntries` 默认 1；一个角色按**每层一个 artifact entry**
+运行（Qwen splitter 的 `entry(unit,"ATTN",layer)` 与 `entry(unit,"MLP",layer)`，加一个 INIT 和
+一个 HEAD），且 `OnnxRuntimeModelRunner` 把 lease 移入自身生命周期，所以租约不会中途释放。
+14 层 rank 需要 30 个并发会话，1 个必然在第二次 acquire 时找不到空闲 victim。
 
-TP 角色在已有一个 resident 会话（`INIT/0`）后仍需要第二个会话，容量检查遍历
-`shared->entries` 找不到 `activeLeases == 0` 的候选，于是抛出该错误
-（`OnnxRuntimeSessionCache.cpp:234`）。
+**定位过程中的一个弯路值得记录**：先改了 `Provider.cpp` 的两处 `make_shared`，但那不是运行时路径。
+MiniNDN 的 provider-0 日志首行是 `NDNSF_DI_NATIVE_PROVIDER_START mode=serve`，对应
+`examples/DI_NativeProviderExecutable.cpp:1480` 的实例化，而那里仍用默认构造。改那处后运行通过。
+同时发现 Waf 的签名缓存曾让 `Provider.cpp` 的改动未被重编（源码 02:05，目标文件 01:47），
+删除 `.wafpickle-*` 后 308 个文件重编 —— 之前的「修复无效」是构建缓存造成的假阴性。
 
-## 墙钟分解（requester 侧，实跑）
+## 墙钟分解（`bb811ea1`）
 
-| 区间 | 值 | 来源 |
-| --- | --- | --- |
-| requester 进程墙钟 | 61.15 s | `requester.wall_seconds` |
-| 首个 SELECTION 提交 | steady_us 25.65 s | `SELECTION_PUBLISHED` |
-| `RESPONSE_OBSERVED` | steady_us 25.71 s | 同上 |
-| `COMPLETED` | steady_us 25.71 s | 同上 |
-| **inflightDuration** | **58 928.75 ms** | `COMPLETED` 事件 |
-| queuedDuration | 0.073 ms | 同上 |
-| provider 侧 EXECUTION_DONE | steady_us 25.71 s | `provider-0.log` |
+| 区间 | 值 |
+| --- | ---: |
+| requester 进程墙钟（wall-clock 首末） | 150.57 s |
+| 其中进程启动到 `requestPublished`（steady 相对） | 29.81 s |
+| `finalResponseReceived` → `terminal`/`closeBegin` | 29.96→29.96 s，收尾 < 20 ms |
 
-启动与准备占 25.65 s；失败发生在 provider 侧准备阶段，`selectionLagUs=588949`
-（0.59 s），随后在 `DI_FIXED_ASSIGNMENT_WORK completed=0` 处终止。
+`steady_us` 是进程内相对时钟，wall-clock 时间戳 `1796201464.67`→`1796201615.17` 与 150.5 s 一致。
+即约 30 s 用于进程启动与准备，其余约 120 s 在协作与推理路径内。
 
 ## 与历史数据的对照
 
-历史记录（`d51f4e247:evidence/mini-ndn-0p1ms.md`）给出的暖态 TP 墙钟是
-454–602 s，且每 rank 每轮约 1,850 次 manifest 就绪等待、ORT 实际执行仅 2.3–3.7 s。
-**本次运行没有复现那个量级**，因为它在会话容量处就失败了，未进入重复的窗口循环。
-因此这次结果回答的是"第一个阻断点是什么"，不是"99–140 s 花在哪里"。
+Spec 记录的历史暖态 TP 是 454–602 s，本机旧测 247–455 s。本次 150.57 s 低于两者，但
+**样本量都是 1，且本次 `oracle: NOT_RUN`**，所以既不能声称改善，也不能声称复现了历史量级。
+SC-003 要求的七对配对样本、以及 99–140 s 那一组的归因，都还没有做。
 
-## 结论与下一步
+## 结论
 
-T002 的第一个可验证优化点已定位：**会话缓存的常驻容量对多角色 Provider 不足**。
+T002 的第一个瓶颈已定位并修复：会话缓存容量对按层展开的 plan 不足。修复后 TP 暖态首次完整
+到达 COMPLETE。**这只建立了可复测的基线，没有完成 T002 的关键路径归因**——后者需要配对样本、
+oracle 核对和各阶段计数，尚未开始。
 
-但这是否是 Spec 记录的 99–140 s 瓶颈，本次未证。下一步要么把容量配置暴露出来并复测，
-要么先确认单角色 Provider 是否需要第二个会话；后者决定这是配置缺陷还是使用缺陷。
-在拿到容量足够的运行之前，56 倍的墙钟差距仍未归因。
-
-**未声称**：没有配对样本，没有 warm turn 的 oracle 核对，没有复现历史 TP 量级。
+**未声称**：正确性、性能改善、七对配对、历史 56 倍差距的归因。
