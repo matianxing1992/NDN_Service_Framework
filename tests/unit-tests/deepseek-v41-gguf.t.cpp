@@ -2,6 +2,9 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-expert-cache.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-logits-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeServiceManifest.hpp"
+
+#include <sstream>
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 
 #include <boost/test/unit_test.hpp>
@@ -604,6 +607,35 @@ BOOST_AUTO_TEST_CASE(ProcessBackendRegistersInTheRunnerFactory)
   context.inputsByScope["tokens"] = bundle;
   const auto outputs = runner->run(context);
   BOOST_REQUIRE_EQUAL(outputs.count("logits"), 1u);
+}
+
+BOOST_AUTO_TEST_CASE(GgufBackendCanBeDescribedByAServiceManifest)
+{
+  std::istringstream manifest(R"({
+    "services": [{
+      "name": "/Spec273/Backbone",
+      "artifacts": [{
+        "role": "/Role/GGUF",
+        "kind": "PIPELINE_RANGE",
+        "backend": "gguf-llama-process",
+        "path": "/tmp/model.gguf",
+        "metadata": {
+          "gguf_runner": "/tmp/ndnsf-di-gguf-runner",
+          "gguf_model": "/tmp/model.gguf",
+          "gguf_threads": "8",
+          "token_input": "input_ids",
+          "logits_output": "logits"
+        }
+      }]
+    }]
+  })");
+  const auto specs = nativeModelRunnerSpecsForServiceManifestFromJson(
+    manifest, "/Spec273/Backbone");
+  BOOST_REQUIRE_EQUAL(specs.size(), 1u);
+  BOOST_CHECK_EQUAL(specs[0].backend, "gguf-llama-process");
+  BOOST_CHECK_EQUAL(specs[0].metadata.at("gguf_runner"), "/tmp/ndnsf-di-gguf-runner");
+  BOOST_CHECK_EQUAL(specs[0].metadata.at("gguf_model"), "/tmp/model.gguf");
+  BOOST_CHECK_EQUAL(specs[0].metadata.at("logits_output"), "logits");
 }
 
 BOOST_AUTO_TEST_CASE(MaterialIndexFileReopensAndRejectsTampering)

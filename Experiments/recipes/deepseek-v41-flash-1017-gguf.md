@@ -165,3 +165,27 @@ which lets a future NDNSF `GgufLogitsBackend` pass authenticated token ids and
 receive the final-token float logits without text tokenization in the adapter.
 It still loads the model per process; model/context reuse is a later T51 cache
 step.
+
+## Service-manifest shape for the transitional backend
+
+A service manifest artifact can select the registered backend without changing
+the assembled ONNX path:
+
+```json
+{
+  "role": "/Role/GGUF",
+  "kind": "PIPELINE_RANGE",
+  "backend": "gguf-llama-process",
+  "path": "/path/model-00001-of-00006.gguf",
+  "metadata": {
+    "gguf_runner": "/path/ndnsf-di-gguf-runner",
+    "gguf_model": "/path/model-00001-of-00006.gguf",
+    "gguf_threads": "8",
+    "token_input": "input_ids",
+    "logits_output": "logits"
+  }
+}
+```
+
+This is parsed by `nativeModelRunnerSpecsForServiceManifestFromJson`; Provider
+role/profile selection for this artifact is still open.
