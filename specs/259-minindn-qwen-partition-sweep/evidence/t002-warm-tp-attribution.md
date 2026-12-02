@@ -1711,3 +1711,54 @@ stash@{0}: On Experimental: Experimental original tracked state before merging S
 真正要做的是 catalog 给出 4 个 digest 值，并让生成器接受 4 个 provider。
 
 **本轮未做这两件事，也未尝试 4 rank 部署。**
+
+## 4 rank 的两个真正阻塞点：核实结果（本轮）
+
+上一轮定位到阻塞在 catalog 与生成器。本轮核实这两处的实际约束。
+
+### catalog 的 `rank_artifact_digests_by_role`
+
+校验规则（`NativeQwenPlanner.cpp:70-82`）：需要**恰好 degree 个、互不相同、格式合法**的值；
+`isDigest` 只检查 71 字符、`sha256:` 前缀与 hex（`:14-19`），**不检查内容对应哪个文件**。
+
+而它的消费方式（`NativeCanonicalRolePreparer.cpp:780`）：
+
+```cpp
+role.artifactDigest = digests.at(rank);
+```
+
+即**从 catalog 复制到角色身份**。全仓库 grep 未发现任何从制品内容推导 `artifactDigest` 的代码；
+组装侧的三处比对（`NativeCanonicalOnnxAssembler.cpp:1300`、`:1449`、`:2449`）都是
+**manifest 与 candidate 身份的自洽校验**，而 manifest 由同一身份写出。
+
+**结论：这 4 个值是身份标签，机制上可以按 degree 生成 4 个互异值，不需要新的制品产物。**
+
+### 但这涉及一个我不应单方面决定的问题
+
+现有 catalog 里 `rank0` 的 digest **与 stage 级 `artifact_digests_by_role` 完全相同**
+（都是 `sha256:f226d58f...`），说明这两个值是**某次真实组装产出的身份**，不是任意字符串。
+
+如果我按 degree 生成 4 个新值写进 catalog，那么：
+
+- 机制上会通过（校验只要求互异与格式）；
+- 但**这 4 个身份不再对应任何一次真实组装**，也就是 AGENTS.md 所说的
+  「不能编造 digest」那类情况。
+
+### 生成器侧
+
+`prepare-native-deployment.py:1299` 的 `provider_count == 2 and tensor_degrees == [2]`
+是明确的硬编码，改为接受 `provider_count == len(providers)` 即可；
+`load_explicit_profile` 要求两 provider、两 turn 的限制也会挡住 4 rank。
+
+**这两处是纯工程改动，风险低。**
+
+### 结论
+
+R2 现在分成两半：
+
+| 部分 | 性质 | 我的判断 |
+| --- | --- | --- |
+| 生成器接受 4 provider | 纯工程 | 可以做 |
+| catalog 4 个 digest | **身份语义** | 需要用户确认是否接受「新生成的 4 个身份」 |
+
+**本轮未改任何代码，也未生成 digest。**上一轮改的三处 C++ 保持原样。
