@@ -1,6 +1,8 @@
 #ifndef NDNSF_DI_ADAPTERS_DEEPSEEK_GGUF_CPU_GRAPH_HPP
 #define NDNSF_DI_ADAPTERS_DEEPSEEK_GGUF_CPU_GRAPH_HPP
 
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
+
 #include <ggml-alloc.h>
 #include <ggml-backend.h>
 #include <ggml-cpu.h>
@@ -11,9 +13,21 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace ndnsf::di::deepseek {
+
+template<typename T>
+void
+observeGgufTensor(const NativeTensorObserver& observer, std::string name,
+                  std::vector<std::int64_t> shape, const std::vector<T>& values)
+{
+  static_assert(std::is_same_v<T, float> || std::is_same_v<T, std::int32_t>);
+  const auto type = std::is_same_v<T, float> ? TensorElementType::Float32 : TensorElementType::Int32;
+  observer({std::move(name), type, std::move(shape),
+            {reinterpret_cast<const std::uint8_t*>(values.data()), values.size() * sizeof(T)}});
+}
 
 /** Run an already budgeted plan and propagate cancellation outside GGML's C callback. */
 inline ggml_status

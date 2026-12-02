@@ -23,6 +23,7 @@ namespace ndnsf::di {
 // to carry a borrowed view of them, so they are declared here rather than
 // including the planner from this shared value header.
 struct NativeExecutionStepSpec;
+struct NamedTensorView;
 struct RoleExecutionContext;
 class AutomaticOnnxRequestBinding;
 class LocalDependencyDelivery;
@@ -57,6 +58,9 @@ struct TensorBundle
 /** Optional synchronous observation of an actual sealed SUM output. */
 using NativeReductionObserver =
   std::function<void(const RoleExecutionContext&, const TensorBundle&)>;
+
+/** Consume a borrowed tensor synchronously during an opt-in backend observation. */
+using NativeTensorObserver = std::function<void(const NamedTensorView&)>;
 
 /** Adapter-certified tensor-layout transition at one pipeline boundary. */
 struct RedistributionSpec
@@ -312,6 +316,7 @@ struct RoleSpec
   std::string stepPlanVersion;
   // Provider-local qualification, never part of a plan or artifact cache key.
   NativeReductionObserver observeReduction;
+  bool captureBackendTensors = false;
   std::string providerBootId;
   // Process-local scheduling policy for ordinary sealed roles.
   bool stepScopedDependencyReads = false;
@@ -408,6 +413,8 @@ struct RoleExecutionContext
   // Synchronous worker-owned fence; never retained by an adapter/session.
   // It may run under the adapter execution lock and must not re-enter the runner.
   std::function<void()> executionGuard;
+  // Borrowed tensor observation; the adapter must never retain this sink.
+  NativeTensorObserver observeBackendTensor;
 };
 
 using RoleRunner = std::function<std::map<std::string, TensorBundle>(

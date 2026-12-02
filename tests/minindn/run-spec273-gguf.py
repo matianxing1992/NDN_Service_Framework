@@ -469,7 +469,8 @@ def run_network(args, output, work, commands, environments, invocations, config,
 def prepare_oracle_comparison(output, oracle, receipt):
     policy = output / "oracle-policy.json"
     reference = output / "fixture-reference"
-    reference.mkdir()
+    layer_reference = reference / "layers"
+    layer_reference.mkdir(parents=True)
     workload = {"promptTokens": oracle["promptTokenIds"], "cut": 2, "context": 8,
                 "maxNewTokens": 3, "eosToken": oracle["eosTokenIds"][0]}
     model = receipt["modelManifestDigest"]
@@ -478,8 +479,15 @@ def prepare_oracle_comparison(output, oracle, receipt):
     save(policy, dict(workload, schema="ndnsf-di-gguf-pp-oracle-v1", modelDigest=model,
         sourceRevision=revision, tokenizerDigest=receipt["tokenizerDigest"], vocabularySize=3,
         hiddenSize=32, layerCount=3, logitsAbsoluteTolerance=1e-5, stateAbsoluteTolerance=1e-5,
+        layerOracle={"expertCount": 2, "topK": 2, "engramLayers": [0], "engramHeads": 1,
+                     "engramHeadWidth": 32, "engramRowCount": 7,
+                     "routeWeightAbsoluteTolerance": 1e-6, "sharedExpertAbsoluteTolerance": 0,
+                     "engramRowsAbsoluteTolerance": 0, "engramOutputAbsoluteTolerance": 0},
         participants=[{"provider": BASE + "/" + actor,
                        "artifactDigest": roles[role]["artifactDigest"]} for actor, role in ROLES.items()]))
+    # The fixture admits one token per epoch. Its identity map, bigram multipliers
+    # and seven-row zero table make every gathered row and gated output predictable.
+    input_tokens = oracle["promptTokenIds"] + oracle["tokenIds"][:-1]
     for epoch, token in enumerate(oracle["tokenIds"]):
         # The fixture's zero attention and FFN projections leave the repeated embedding.
         hidden = ([1.0, 0.0] if epoch else [1.0, -1.0]) + [0.0] * 30
@@ -491,6 +499,23 @@ def prepare_oracle_comparison(output, oracle, receipt):
             "sourceRevision": revision, "stateIdentities": state_ids,
             "rounds": [{"tokens": [token], "logits": oracle["logitsByEpoch"][epoch],
                         "states": {"h.2": hidden * 4, "pre_mix.2": [0.500001] * 4}}]})
+        tensors = {}
+        for layer in range(3):
+            # Zero router and bias tie both experts. Ascending IDs break the tie
+            # and each expert receives half of the fixture's 1.5 route scale.
+            tensors[f"ffn_moe_topk-{layer}"] = {"dtype": "int32", "shape": [1, 2], "values": [0, 1]}
+            tensors[f"ffn_moe_weights_scaled-{layer}"] = {
+                "dtype": "float32", "shape": [1, 2], "values": [0.75, 0.75]}
+            tensors[f"ffn_shexp-{layer}"] = {"dtype": "float32", "shape": [1, 32], "values": [0] * 32}
+        newest = input_tokens[epoch]
+        previous = input_tokens[epoch - 1] if epoch else 0
+        row_id = ((3 * newest) ^ (5 * previous)) % 7
+        tensors["engram_ids-0"] = {"dtype": "int32", "shape": [1, 1], "values": [row_id]}
+        tensors["engram_rows-0"] = {"dtype": "float32", "shape": [1, 1, 32], "values": [0] * 32}
+        tensors["engram_out-0"] = {"dtype": "float32", "shape": [1, 4, 32], "values": hidden * 4}
+        save(layer_reference / f"epoch-{epoch}.json", {
+            "schema": "ndnsf-di-gguf-layer-oracle-v1", "modelDigest": model,
+            "sourceRevision": revision, "epoch": epoch, "tensors": tensors})
     save(reference / "complete.json", dict(workload, generatedTokens=oracle["tokenIds"]))
     return policy, reference
 
@@ -522,11 +547,26 @@ def verify_oracle_rejections(compare, policy, reference, captures, final, reques
     if b"different published and admitted Data names" not in reject().stderr:
         raise RuntimeError("altered Data name did not reach the cross-role binding check")
     record["gguf"]["receivedDataName"] = saved_name
-    record["logits"][0]["values"][0] += 1
+    logits = record["logits"][0]["values"]
+    saved_logit = logits[0]
+    logits[0] += 1
     save(path, original)
     result = json.loads(reject().stdout)
     if result["matched"] or result["matchedEpochs"] != 1 or "outside tolerance" not in result["reason"]:
         raise RuntimeError("altered logit did not fail comparison at the changed decode epoch")
+    logits[0] = saved_logit
+    layer_tensors = record["gguf"]["layerTensors"]
+    shared = layer_tensors.pop("ffn_shexp-2")
+    save(path, original)
+    result = json.loads(reject().stdout)
+    if result["matchedEpochs"] != 1 or "missing layer tensor: ffn_shexp-2" not in result["reason"]:
+        raise RuntimeError("missing shared expert tensor did not fail layer coverage")
+    layer_tensors["ffn_shexp-2"] = shared
+    layer_tensors["ffn_moe_topk-2"]["values"].reverse()
+    save(path, original)
+    result = json.loads(reject().stdout)
+    if result["matchedEpochs"] != 1 or "layer integer differs: ffn_moe_topk-2" not in result["reason"]:
+        raise RuntimeError("a different expert route did not fail the exact layer comparison")
 
 
 def verify_handoffs(output, label, epochs):

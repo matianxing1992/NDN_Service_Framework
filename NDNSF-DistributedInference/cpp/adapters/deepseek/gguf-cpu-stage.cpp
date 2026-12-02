@@ -146,7 +146,8 @@ public:
   GgufCpuStageResult
   run(std::uint64_t begin, const std::vector<std::uint32_t>& tokens, GgufDecoderLayerState hidden,
       const std::function<void()>& requireActive,
-      const std::function<void(const GgufCpuStageResult&)>& prepareOutput)
+      const std::function<void(const GgufCpuStageResult&)>& prepareOutput,
+      const NativeTensorObserver& observeTensor)
   {
     const auto active = [&] {
       if (requireActive)
@@ -217,7 +218,7 @@ public:
           return std::move(result.output);
         };
         hidden = m_decoder->run(layer, hidden, m_limits.expertTier, runAttention,
-                                requireActive, &chunk);
+                                requireActive, &chunk, observeTensor);
       }
       GgufCpuStageResult result;
       if (m_head)
@@ -401,9 +402,11 @@ GgufCpuStage::~GgufCpuStage() = default;
 GgufCpuStageResult
 GgufCpuStage::run(std::uint64_t beginPosition, const std::vector<std::uint32_t>& tokens,
                   GgufDecoderLayerState boundary, const std::function<void()>& requireActive,
-                  const std::function<void(const GgufCpuStageResult&)>& prepareOutput)
+                  const std::function<void(const GgufCpuStageResult&)>& prepareOutput,
+                  const NativeTensorObserver& observeTensor)
 {
-  return m_impl->run(beginPosition, tokens, std::move(boundary), requireActive, prepareOutput);
+  return m_impl->run(beginPosition, tokens, std::move(boundary), requireActive, prepareOutput,
+                     observeTensor);
 }
 
 } // namespace ndnsf::di::deepseek

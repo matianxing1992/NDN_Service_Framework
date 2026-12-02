@@ -119,7 +119,7 @@ public:
 
   std::vector<float>
   run(std::uint64_t layer, const std::vector<float>& hidden, const GgufTextTokenChunk& chunk,
-      const std::function<void()>& requireActive) const
+      const std::function<void()>& requireActive, const NativeTensorObserver& observeTensor) const
   {
     const auto active = [&] {
       if (requireActive)
@@ -222,6 +222,23 @@ public:
         }
       }
     }
+    if (observeTensor) {
+      std::vector<std::int32_t> rowIds;
+      rowIds.reserve(ids.size());
+      for (const auto id : ids) {
+        if (id > std::numeric_limits<std::int32_t>::max())
+          throw std::runtime_error("GGUF_ENGRAM_OBSERVATION_ROW_RANGE");
+        rowIds.push_back(static_cast<std::int32_t>(id));
+      }
+      const auto suffix = "-" + std::to_string(layer);
+      const auto rows = static_cast<std::int64_t>(tokens);
+      const auto heads = static_cast<std::int64_t>(m_index->rowsPerToken());
+      const auto width = static_cast<std::int64_t>(m_index->rowWidth());
+      observeGgufTensor(observeTensor, "engram_ids" + suffix, {rows, heads}, rowIds);
+      observeGgufTensor(observeTensor, "engram_rows" + suffix, {rows, heads, width}, tableRows);
+      observeGgufTensor(observeTensor, "engram_out" + suffix,
+                        {rows, STREAMS, static_cast<std::int64_t>(m_hidden)}, output);
+    }
     active();
     return output;
   }
@@ -251,9 +268,10 @@ GgufCpuEngram::~GgufCpuEngram() = default;
 std::vector<float>
 GgufCpuEngram::run(std::uint64_t layer, const std::vector<float>& hidden,
                    const GgufTextTokenChunk& chunk,
-                   const std::function<void()>& requireActive) const
+                   const std::function<void()>& requireActive,
+                   const NativeTensorObserver& observeTensor) const
 {
-  return m_impl->run(layer, hidden, chunk, requireActive);
+  return m_impl->run(layer, hidden, chunk, requireActive, observeTensor);
 }
 
 } // namespace ndnsf::di::deepseek

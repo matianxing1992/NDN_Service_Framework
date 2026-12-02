@@ -230,7 +230,7 @@ public:
         auto output = packOutput(result, ids, begin);
         const auto scope = output.name;
         outputs.emplace(scope, std::move(output));
-      });
+      }, ctx.observeBackendTensor);
     m_state = std::move(next);
     m_lastExecution.swap(evidence);
     return outputs;

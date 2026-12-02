@@ -43,7 +43,8 @@ public:
   GgufCpuStageResult
   run(std::uint64_t beginPosition, const std::vector<std::uint32_t>& tokens,
       GgufDecoderLayerState boundary, const std::function<void()>& requireActive = {},
-      const std::function<void(const GgufCpuStageResult&)>& prepareOutput = {});
+      const std::function<void(const GgufCpuStageResult&)>& prepareOutput = {},
+      const NativeTensorObserver& observeTensor = {});
 
 private:
   class Impl;

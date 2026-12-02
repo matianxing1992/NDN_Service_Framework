@@ -2,6 +2,7 @@
 #define NDNSF_DI_ADAPTERS_DEEPSEEK_GGUF_CPU_ENGRAM_HPP
 
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/dataflow-types.hpp"
 
 namespace ndnsf::di::deepseek {
 
@@ -24,7 +25,8 @@ public:
   /** Produce augmented hidden [tokens,streams,hidden] and leave the inputs intact. */
   std::vector<float>
   run(std::uint64_t layer, const std::vector<float>& hidden, const GgufTextTokenChunk& chunk,
-      const std::function<void()>& requireActive = {}) const;
+      const std::function<void()>& requireActive = {},
+      const NativeTensorObserver& observeTensor = {}) const;
 
 private:
   class Impl;

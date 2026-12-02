@@ -563,7 +563,7 @@ gather row IDs, dequantized rows and gated output. IDs retain their exact
 `int32` values and other tensors use token-major `float32` arrays. The pinned
 CPU scheduler fixture exercises strided route IDs, actual gather inputs,
 prefill and two decode epochs, and rejects an incomplete layer set.
-Full-model captures and the corresponding deployed layer comparisons remain open.
+Full-model captures and comparisons remain open.
 
 For a deployed GGUF candidate, enable `capture-complete-kv-state` and
 `capture-logits-output` in the existing Provider diagnostics. Use
@@ -571,7 +571,10 @@ For a deployed GGUF candidate, enable `capture-complete-kv-state` and
 for cut 20. The existing statistics path owns the private `.kv-complete`
 directory. A GGUF observation is written after the role publishes its cut
 or token feedback and commits the epoch. The record carries the model,
-artifact, tokenizer and execution lineage. The ingress record names the
+artifact, tokenizer and execution lineage. A bounded worker-local observation
+preserves the actual expert routes, shared output and Engram tensors before
+reuse of their buffers. They are written as `record.gguf.layerTensors` with the
+same committed epoch record. The ingress record names the
 published Data object. The terminal record identifies the admitted Data
 object and contains the sampled token and final logit row. Keep capture
 enabled during numerical qualification and use a separate capture-disabled
@@ -588,12 +591,20 @@ Freeze the `ndnsf-di-gguf-pp-oracle-v1` policy before the runs. It records
 `modelDigest`, `sourceRevision`, `tokenizerDigest`, two ordered `participants`
 with `provider` and `artifactDigest`, `layerCount`, `cut`, `hiddenSize`,
 `vocabularySize`, `promptTokens`, `context`, `eosToken`, `maxNewTokens`,
-`logitsAbsoluteTolerance`, and `stateAbsoluteTolerance`. Compare each cold or
+`logitsAbsoluteTolerance`, and `stateAbsoluteTolerance`. The 40-layer policy
+also requires `layerOracle` with `expertCount`, `topK`, `engramLayers`,
+`engramHeads`, `engramHeadWidth`, `engramRowCount`, and absolute tolerances
+`routeWeightAbsoluteTolerance`, `sharedExpertAbsoluteTolerance`,
+`engramRowsAbsoluteTolerance` and `engramOutputAbsoluteTolerance`.
+The 1017 geometry is fixed to 384 experts, 6 selected, Engram layers 1 and 14,
+24 rows of width 256 per token, and a table of 768,022,850 rows. Compare each cold or
 warm request by its exact authenticated request ID. The tool checks every
 labelled epoch, recomputes the logical prefix from the frozen token transcript,
 and matches the ingress Data name to terminal admission before comparing
-the typed tensors. The result covers cut tensors, logits, tokens and their
-bindings. The full T52 gate also requires routing, Engram and resource evidence.
+the typed tensors. With `layerOracle`, every layer must come from the role
+that owns it, with complete shapes, exact ordered IDs and all continuous
+values within the frozen tolerances. T52 still needs the full-weight captures
+and resource measurements from the installed deployment.
 
 ## Service-manifest shape for the transitional backend
 

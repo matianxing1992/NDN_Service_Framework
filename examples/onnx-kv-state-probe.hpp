@@ -174,6 +174,13 @@ public:
     NativeJson qualification{{"modelDigest", state.modelDigest},
       {"artifactDigest", state.artifactDigest}, {"tokenizerDigest", state.tokenizerDigest},
       {"layerBegin", state.layerBegin}, {"layerEnd", state.layerEnd}};
+    NativeJson layerTensors = NativeJson::object();
+    for (const auto& tensor : result.backendTensors) {
+      if (layerTensors.contains(tensor.name))
+        throw std::invalid_argument("duplicate GGUF layer tensor");
+      layerTensors[tensor.name] = captureGgufLayerTensor(tensor);
+    }
+    qualification["layerTensors"] = std::move(layerTensors);
     // Runtime scopes are group-qualified even though the tensors keep local names.
     const auto& edges = token ? role.inputs : role.outputs;
     const auto edge = std::find_if(edges.begin(), edges.end(),
@@ -234,6 +241,36 @@ public:
   }
 
 private:
+  static NativeJson
+  captureGgufLayerTensor(const NamedTensor& tensor)
+  {
+    std::size_t count = 1;
+    if (tensor.name.empty() || tensor.name.size() > 1024 ||
+        tensor.shape.size() < 2 || tensor.shape.size() > 3) {
+      throw std::invalid_argument("invalid GGUF layer tensor identity");
+    }
+    for (const auto dimension : tensor.shape) {
+      if (dimension <= 0 || static_cast<std::uint64_t>(dimension) > MAX_GGUF_CAPTURE_ELEMENTS / count)
+        throw std::invalid_argument("GGUF layer tensor exceeds the element bound");
+      count *= static_cast<std::size_t>(dimension);
+    }
+    static_assert(sizeof(float) == sizeof(std::int32_t));
+    if (tensor.payload.size() != count * sizeof(float))
+      throw std::invalid_argument("incomplete GGUF layer tensor payload");
+    if (tensor.elementType == TensorElementType::Int32) {
+      std::vector<std::int32_t> values(count);
+      std::memcpy(values.data(), tensor.payload.data(), tensor.payload.size());
+      return {{"dtype", "int32"}, {"shape", tensor.shape}, {"values", std::move(values)}};
+    }
+    if (tensor.elementType != TensorElementType::Float32)
+      throw std::invalid_argument("invalid GGUF layer tensor dtype");
+    std::vector<float> values(count);
+    std::memcpy(values.data(), tensor.payload.data(), tensor.payload.size());
+    if (!std::all_of(values.begin(), values.end(), [](float x) { return std::isfinite(x); }))
+      throw std::invalid_argument("nonfinite GGUF layer observation");
+    return {{"dtype", "float32"}, {"shape", tensor.shape}, {"values", std::move(values)}};
+  }
+
   static OnnxKvStateSample
   floatSample(NamedTensorView tensor, std::size_t maxElements)
   {

@@ -164,7 +164,7 @@ public:
   GgufDecoderLayerState
   run(std::uint64_t layer, const GgufDecoderLayerState& input, GgufExpertTier tier,
       const Attention& attention, const std::function<void()>& requireActive,
-      const GgufTextTokenChunk* chunk)
+      const GgufTextTokenChunk* chunk, const NativeTensorObserver& observeTensor)
   {
     const auto active = [&] {
       if (requireActive)
@@ -200,7 +200,8 @@ public:
     requireFinite(input.hidden, "GGUF_CPU_LAYER_INPUT_NUMERICS");
     requireFinite(input.preMix, "GGUF_CPU_LAYER_INPUT_NUMERICS");
 
-    auto augmented = usesEngram ? m_engram->run(layer, input.hidden, *chunk, requireActive)
+    auto augmented = usesEngram ? m_engram->run(layer, input.hidden, *chunk, requireActive,
+                                               observeTensor)
                                 : std::vector<float>{};
     const auto& layerInput = usesEngram ? augmented : input.hidden;
     const auto attnMix = mix(layerInput, weights.attention, active);
@@ -214,7 +215,7 @@ public:
     const auto transformed = expand(layerInput, attnOutput, attnMix, active);
     auto ffnMix = mix(transformed, weights.ffn, active);
     const auto ffnInput = collapseAndNormalize(transformed, attnMix.pre, weights.ffn, active);
-    const auto ffnOutput = m_expert.runMoe(layer, ffnInput, tier, requireActive);
+    const auto ffnOutput = m_expert.runMoe(layer, ffnInput, tier, requireActive, observeTensor);
     auto hidden = expand(transformed, ffnOutput.output, ffnMix, active);
     active();
     return {std::move(hidden), std::move(ffnMix.pre)};
@@ -345,9 +346,10 @@ GgufCpuDecoderLayer::~GgufCpuDecoderLayer() = default;
 GgufDecoderLayerState
 GgufCpuDecoderLayer::run(std::uint64_t layer, const GgufDecoderLayerState& input,
                          GgufExpertTier tier, const Attention& attention,
-                         const std::function<void()>& requireActive, const GgufTextTokenChunk* chunk)
+                         const std::function<void()>& requireActive, const GgufTextTokenChunk* chunk,
+                         const NativeTensorObserver& observeTensor)
 {
-  return m_impl->run(layer, input, tier, attention, requireActive, chunk);
+  return m_impl->run(layer, input, tier, attention, requireActive, chunk, observeTensor);
 }
 
 } // namespace ndnsf::di::deepseek

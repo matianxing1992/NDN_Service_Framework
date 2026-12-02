@@ -3,6 +3,7 @@
 
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-expert-supply.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-moe.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/dataflow-types.hpp"
 
 struct ggml_backend;
 
@@ -50,7 +51,8 @@ public:
   /** Run the text MoE block on [tokens,hidden] rows after the layer's FFN norm. */
   GgufCpuMoeResult
   runMoe(std::uint64_t layer, const std::vector<float>& input, GgufExpertTier tier,
-         const std::function<void()>& requireActive = {});
+         const std::function<void()>& requireActive = {},
+         const NativeTensorObserver& observeTensor = {});
 
 private:
   class Impl;

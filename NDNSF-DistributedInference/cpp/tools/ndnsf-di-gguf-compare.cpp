@@ -89,6 +89,91 @@ tensorShape(const NativeJson& value)
   return value.get<std::vector<std::int64_t>>();
 }
 
+void
+compareLayerTensors(const NativeJson& profile, const NativeJson& reference,
+                    const NativeJson& ingress, const NativeJson& terminal,
+                    std::size_t count, std::size_t cut, std::int64_t rows, std::int64_t width)
+{
+  const auto experts = bounded(profile, "expertCount", 4096);
+  const auto topK = static_cast<std::int64_t>(bounded(profile, "topK", experts));
+  const auto heads = static_cast<std::int64_t>(bounded(profile, "engramHeads", 64));
+  const auto headWidth = static_cast<std::int64_t>(bounded(profile, "engramHeadWidth", 1024));
+  const auto rowCount = bounded(profile, "engramRowCount", 2147483647);
+  const auto engramLayers = profile.at("engramLayers").get<std::vector<std::size_t>>();
+  require(topK > 0 && heads > 0 && headWidth > 0 && rowCount > 0 &&
+          !engramLayers.empty() && engramLayers.size() <= count &&
+          std::is_sorted(engramLayers.begin(), engramLayers.end()) &&
+          std::adjacent_find(engramLayers.begin(), engramLayers.end()) == engramLayers.end() &&
+          engramLayers.back() < count, "invalid frozen layer profile");
+  if (count == 40) {
+    require(width == 5120 && experts == 384 && topK == 6 && heads == 24 && headWidth == 256 &&
+            rowCount == 768'022'850 && engramLayers == std::vector<std::size_t>{1, 14},
+            "1017 layer profile differs from the frozen geometry");
+  }
+  const auto tolerance = [&](const char* name) {
+    const auto result = profile.at(name).get<double>();
+    require(std::isfinite(result) && result >= 0, std::string("invalid tolerance: ") + name);
+    return result;
+  };
+  const auto routeError = tolerance("routeWeightAbsoluteTolerance");
+  const auto sharedError = tolerance("sharedExpertAbsoluteTolerance");
+  const auto tableError = tolerance("engramRowsAbsoluteTolerance");
+  const auto engramError = tolerance("engramOutputAbsoluteTolerance");
+  require(reference.is_object() && ingress.is_object() && terminal.is_object(),
+          "missing epoch layer tensor set");
+  std::size_t left = 0;
+  std::size_t right = 0;
+  const auto compareTensor = [&](std::size_t layer, std::string name,
+                                 const std::vector<std::int64_t>& shape, double error,
+                                 std::size_t integerBound = 0) {
+    const auto& stage = layer < cut ? ingress : terminal;
+    ++(layer < cut ? left : right);
+    require(reference.contains(name) && stage.contains(name), "missing layer tensor: " + name);
+    const auto& expected = reference.at(name);
+    const auto& actual = stage.at(name);
+    const auto* dtype = integerBound ? "int32" : "float32";
+    require(expected.at("dtype") == dtype && actual.at("dtype") == dtype &&
+            tensorShape(expected.at("shape")) == shape && tensorShape(actual.at("shape")) == shape,
+            "layer tensor identity differs: " + name);
+    std::size_t elements = 1;
+    for (const auto dim : shape)
+      elements *= dim;
+    const auto& values = expected.at("values");
+    const auto& candidate = actual.at("values");
+    require(values.is_array() && candidate.is_array() && values.size() == elements &&
+            candidate.size() == elements, "layer tensor values are incomplete: " + name);
+    for (std::size_t i = 0; i < elements; ++i) {
+      if (integerBound) {
+        require(values[i].is_number_unsigned() && candidate[i].is_number_unsigned() &&
+                values[i].get<std::uint64_t>() < integerBound && values[i] == candidate[i],
+                "layer integer differs: " + name + " at " + std::to_string(i));
+      }
+      else {
+        require(values[i].is_number() && candidate[i].is_number(), "invalid layer value: " + name);
+        const auto ref = values[i].get<double>();
+        const auto obs = candidate[i].get<double>();
+        if (!std::isfinite(ref) || !std::isfinite(obs) || std::abs(ref - obs) > error) {
+          throw std::invalid_argument("layer value outside tolerance: " + name +
+                                      " at " + std::to_string(i));
+        }
+      }
+    }
+  };
+  for (std::size_t layer = 0; layer < count; ++layer) {
+    const auto suffix = "-" + std::to_string(layer);
+    compareTensor(layer, "ffn_moe_topk" + suffix, {rows, topK}, 0, experts);
+    compareTensor(layer, "ffn_moe_weights_scaled" + suffix, {rows, topK}, routeError);
+    compareTensor(layer, "ffn_shexp" + suffix, {rows, width}, sharedError);
+    if (std::binary_search(engramLayers.begin(), engramLayers.end(), layer)) {
+      compareTensor(layer, "engram_ids" + suffix, {rows, heads}, 0, rowCount);
+      compareTensor(layer, "engram_rows" + suffix, {rows, heads, headWidth}, tableError);
+      compareTensor(layer, "engram_out" + suffix, {rows, 4, width}, engramError);
+    }
+  }
+  require(reference.size() == left + right && ingress.size() == left && terminal.size() == right,
+          "unexpected layer tensor in capture");
+}
+
 std::map<std::size_t, NativeJson>
 readCandidate(const Path& directory, const NativeJson& participant, const std::string& request,
               const char* role, std::size_t rounds)
@@ -180,6 +265,16 @@ compare(const NativeJson& policy, const Path& reference, const Path& ingress, co
             "unexpected file in reference capture directory");
   }
   require(referenceFiles == generated.size() + 1, "reference epoch files are incomplete");
+  const auto layerProfile = policy.find("layerOracle");
+  require(layers != 40 || layerProfile != policy.end(), "1017 comparison requires a layer oracle");
+  if (layerProfile != policy.end()) {
+    std::size_t records = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(reference / "layers")) {
+      require(++records <= generated.size() && entry.path().extension() == ".json",
+              "unexpected layer oracle file");
+    }
+    require(records == generated.size(), "missing layer oracle epoch");
+  }
   const auto left = readCandidate(ingress, participants[0], request, "Stage0", generated.size());
   const auto right = readCandidate(terminal, participants[1], request, "Stage1", generated.size());
 
@@ -232,6 +327,20 @@ compare(const NativeJson& policy, const Path& reference, const Path& ingress, co
     tolerances.referenceStateIdentities = std::move(expected.stateIdentities);
     tolerances.candidateStateIdentities.clear();
     const auto rows = static_cast<std::int64_t>(epoch == 0 ? prompt.size() : 1);
+    if (layerProfile != policy.end()) {
+      try {
+        const auto layerRecord = nativeParseJson(readFile(reference / "layers" /
+          ("epoch-" + std::to_string(epoch) + ".json")), 10);
+        require(layerRecord.at("schema") == "ndnsf-di-gguf-layer-oracle-v1" &&
+                layerRecord.at("modelDigest") == model && layerRecord.at("sourceRevision") == revision &&
+                layerRecord.at("epoch") == epoch, "layer oracle epoch identity differs");
+        compareLayerTensors(*layerProfile, layerRecord.at("tensors"), src.at("layerTensors"),
+                            dst.at("layerTensors"), layers, cut, rows, width);
+      }
+      catch (const std::exception& error) {
+        return {false, epoch, error.what()};
+      }
+    }
     tolerances.requiredStateShapes = {{"h." + cutName, {rows, 4, static_cast<std::int64_t>(width)}},
                                       {"pre_mix." + cutName, {rows, 4}}};
     DeepSeekV41OracleRound actual;

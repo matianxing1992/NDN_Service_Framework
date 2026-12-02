@@ -234,7 +234,7 @@ public:
 
   GgufCpuMoeResult
   runMoe(std::uint64_t layer, const std::vector<float>& input, GgufExpertTier tier,
-         const std::function<void()>& requireActive)
+         const std::function<void()>& requireActive, const NativeTensorObserver& observeTensor)
   {
     if (requireActive)
       requireActive();
@@ -299,6 +299,22 @@ public:
     }
     result.output = runTriplet({layer, std::nullopt}, weights.shared, input, m_sharedClamps[layer],
                                workspace, true, requireActive, readFixedWeight);
+    if (observeTensor) {
+      std::vector<std::int32_t> ids;
+      std::vector<float> scaledWeights;
+      ids.reserve(tokens * topK);
+      scaledWeights.reserve(tokens * topK);
+      for (const auto& route : result.routes) {
+        // The admitted routing policy limits expert IDs to at most 4096.
+        ids.insert(ids.end(), route.expertIds.begin(), route.expertIds.end());
+        scaledWeights.insert(scaledWeights.end(), route.weights.begin(), route.weights.end());
+      }
+      const auto suffix = "-" + std::to_string(layer);
+      const auto rows = static_cast<std::int64_t>(tokens);
+      observeGgufTensor(observeTensor, "ffn_moe_topk" + suffix, {rows, topK}, ids);
+      observeGgufTensor(observeTensor, "ffn_moe_weights_scaled" + suffix, {rows, topK}, scaledWeights);
+      observeGgufTensor(observeTensor, "ffn_shexp" + suffix, {rows, m_hidden}, result.output);
+    }
     for (std::size_t token = 0; token < tokens; ++token) {
       if (requireActive)
         requireActive();
@@ -646,9 +662,10 @@ GgufCpuExpert::run(std::uint64_t layer, std::uint64_t expert, const std::vector<
 
 GgufCpuMoeResult
 GgufCpuExpert::runMoe(std::uint64_t layer, const std::vector<float>& input, GgufExpertTier tier,
-                     const std::function<void()>& requireActive)
+                       const std::function<void()>& requireActive,
+                       const NativeTensorObserver& observeTensor)
 {
-  return m_impl->runMoe(layer, input, tier, requireActive);
+  return m_impl->runMoe(layer, input, tier, requireActive, observeTensor);
 }
 
 } // namespace ndnsf::di::deepseek

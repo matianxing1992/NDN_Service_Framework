@@ -93,8 +93,8 @@ Missing hop:
   vocabulary, context and EOS against the same pinned metadata before offer
   admission. Per-role state pairs come from the selected catalog, are bound
   into Selection and validated against the generation successor map locally.
-- **The first unqualified execution boundary is the CUDA-linked Provider
-  candidate.** The maintained base and SIF builders now have a GGML CUDA path
+- **The first unqualified execution boundary is CUDA expert numerical
+  equivalence.** The maintained base and SIF builders now have a GGML CUDA path
   with locked compiler inputs, ELF closure checks, and an installed native
   probe. Job 315361 found a CUDA 13 ONNX Runtime Provider in the first inspected
   CUDA 12 parent. The recovered base for Spec 272 has the verified NAC closure
@@ -113,7 +113,12 @@ Missing hop:
   It matched the two rows' independent expert IDs and weights, and rejected
   the low weight budget without writing any outputs. The CPU path matched the
   numerical reference. The CUDA output reached 2.02% relative L2 error against
-  the frozen 0.02% limit. The CUDA expert equivalence gate remains open.
+  the frozen 0.02% limit. Job 315411 disabled GGML CUDA fusion and produced
+  byte-identical outputs. Independent replay of the original GGUF weights with
+  CUDA's `Q8_1` activation blocks and the `IQ2_XXS` integer partial truncation
+  reproduced the H100 result within `1.01e-7` relative L2. The CPU `Q8_K` replay
+  matched the existing CPU oracle within `6.06e-8`. CUDA expert equivalence
+  remains open under the original threshold.
 - The independent `b11870` reference exposes a graph-evaluation callback.
   Its DeepSeek text graph names the routed IDs and weights, shared expert
   contribution, Engram rows and output, and the post-FFN hidden stream at
@@ -137,8 +142,13 @@ Missing hop:
   decode logit. The pinned CPU reference now records routing, shared expert
   output and Engram tensors in separate typed per-epoch files. Its scheduler
   fixture checked 126 tensors per epoch, including strided route IDs and
-  exact Engram gather IDs, and rejected a missing layer. The deployed layer
-  observations and full-weight comparison remain open.
+  exact Engram gather IDs, and rejected a missing layer. The installed Provider
+  now captures the corresponding values at the actual computation and keeps
+  them in the local epoch result until commit. The comparator validates all of
+  them against the independent oracle, using each role's owned layer range.
+  An installed CPU MiniNDN fixture passed two requests with three epochs each
+  and rejected an omitted shared expert field and changed expert IDs at their
+  decode epoch. The full-weight comparison remains open.
 
 ## Gate 3 — all static issues closed
 

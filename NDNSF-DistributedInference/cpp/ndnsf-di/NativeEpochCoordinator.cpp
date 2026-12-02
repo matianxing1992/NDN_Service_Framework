@@ -264,6 +264,7 @@ executableRoleForEpoch(const NativeEpochCoordinatorConfig& config,
   executable.stateOutputNames = config.stateOutputNames;
   executable.deferStateCommit = !config.stateInputNames.empty();
   executable.streamingStateExecution = !config.stateInputNames.empty();
+  executable.captureBackendTensors = static_cast<bool>(config.committedEpochObserver);
   if (epoch == 0 && config.conversationStateBinding) {
     executable.conversationStateBinding = config.conversationStateBinding;
     executable.conversationStateLookupNowMs =
