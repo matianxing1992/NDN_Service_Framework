@@ -772,6 +772,7 @@
     "tests/standalone/native-counterexample.cpp": "core",
     "tests/standalone/native-grant-requester-process.cpp": "di",
     "tests/standalone/native-source-inspect.cpp": "di",
+    "tests/standalone/gguf-stage-fixture.cpp": "di",
     "tests/standalone/native-source-transfer-profile.cpp": "di",
     "tests/standalone/native-yolo-tp-checkpoints.cpp": "di",
     "tests/standalone/object-repo-server.cpp": "repo",

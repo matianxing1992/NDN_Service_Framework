@@ -658,9 +658,20 @@ NativePlanProjectionBuilder::buildFromValidatedSealed(
       continue;
     }
     if (newLayout) newLayout->endpoints[index];
+    const bool ggufStageBundle = dependency.operationKind == "PIPELINE" &&
+      dependency.producers.size() == 1 &&
+      !core.roleContracts().at(dependency.producers.front()).ggufMaterialIndexDigest.empty();
+    if (ggufStageBundle &&
+        (!dependency.redistributions.empty() || dependency.consumers.size() != 1)) {
+      throw std::invalid_argument("GGUF pipeline dependency must connect two whole stages");
+    }
     std::vector<RedistributionSpec> transfers = dependency.redistributions;
     if (transfers.empty()) {
-      for (const auto& tensor : dependency.tensors) {
+      // A closed GGUF boundary is one object. Its four typed members share
+      // a lineage and are admitted together at the receiving stage.
+      const auto tensorIds = ggufStageBundle ?
+        std::vector<std::string>{dependency.keyScope} : dependency.tensors;
+      for (const auto& tensor : tensorIds) {
         RedistributionSpec transfer;
         // The declared kind decides the endpoint. A tensor-parallel partial is not a
         // pipeline activation: naming it PIPELINE makes the peer fetch a name the producer
@@ -772,6 +783,12 @@ NativePlanProjectionBuilder::buildFromValidatedSealed(
         e.bundleTensorNames.erase(std::unique(e.bundleTensorNames.begin(),
                                               e.bundleTensorNames.end()),
                                   e.bundleTensorNames.end());
+        if (ggufStageBundle &&
+            (e.bundleTensorNames.size() != dependency.tensors.size() ||
+             !std::is_permutation(e.bundleTensorNames.begin(), e.bundleTensorNames.end(),
+                                  dependency.tensors.begin(), dependency.tensors.end()))) {
+          throw std::invalid_argument("GGUF pipeline dependency differs from the stage ports");
+        }
         e.segmentCount = context.maxSegments;
         applyNamingCoordinates(e, dependency);
         if (newLayout) newLayout->endpoints[index].push_back(staticEndpoint(e));

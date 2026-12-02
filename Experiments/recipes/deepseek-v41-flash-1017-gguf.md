@@ -220,6 +220,25 @@ Preparation validates the pinned catalog and builds the local model package.
 The stage runner, request-time grant and distributed execution are qualified
 separately.
 
+For a local functional acceptance run, use the installed GGML-enabled
+Requester, Provider, Controller, Authority, index tool and
+`libexec/ndnsf-tests/gguf-stage-fixture` from a Waf test build. The native
+fixture generates the three-layer model and analytical reference. The
+launcher makes its own identities and runs the two stages on separate
+MiniNDN hosts. Use a new output directory for each run.
+
+```bash
+sudo /usr/bin/python3 tests/minindn/run-spec273-gguf.py \
+  --prefix /path/to/staged/usr/local --output /path/to/new-result
+```
+
+Use `--extra-library-path` if the GGML libraries live outside the loader's
+configured roots. `--prepare-only` verifies the staged material and native
+Requester preparation without starting the network. The full run verifies
+both Providers' grants, three streamed tokens and matched protected
+activation and feedback objects on two requests. It records the first
+failure boundary and actor exit statuses in `result.json`.
+
 ### CPU routed-expert execution
 
 Configure Waf with `--ggml-prefix=/absolute/installed/ggml` to build the

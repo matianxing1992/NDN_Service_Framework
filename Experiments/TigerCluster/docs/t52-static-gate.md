@@ -61,6 +61,11 @@ Available real evidence:
   native Provider runtimes and epoch coordinators. An in-memory dependency
   transport carried the activation and feedback bundles. It checked each
   epoch's logits, sampled tokens, stop propagation and local handle release.
+- The installed small CPU candidate also ran two three-token requests on
+  MiniNDN with separate Providers (1 Gbit/s and 0.25 ms per router link).
+  Both Providers verified grants. Each request matched three protected
+  activation objects and three feedback objects by Producer name and
+  encoded length, returned the expected token events, and drained naturally.
 
 Missing hop:
 
@@ -70,16 +75,16 @@ Missing hop:
   right-hand ranges beginning at 24 or 37 require compressed KV owned by
   layer 20 and are rejected. The existing `gguf-llama-serve`
   probes exercise whole-model logits. The CPU stage runner now covers the
-  local computation and tensor boundary. The CUDA stage runner and actual
-  protected PP request remain open.
+  local computation and tensor boundary. The CUDA stage runner and full
+  quantized protected PP request remain open.
 - The installed Requester can prepare the GGUF catalog from staged metadata
   without running an NFD transport or model Repo. This check uses a small
   local fixture and exercises preparation only. The planner checks token
   vocabulary, context and EOS against the same pinned metadata before offer
   admission. Per-role state pairs come from the selected catalog, are bound
   into Selection and validated against the generation successor map locally.
-- **The first unqualified request boundary is the installed MiniNDN
-  Request, Selection and Named Data flow with these GGUF runners.**
+- **The first unqualified target boundary is the full quantized mixed
+  candidate's CUDA stage and real device expert supply.**
 
 ## Gate 3 — all static issues closed
 
@@ -95,8 +100,8 @@ Provider path or installed candidate.
 
 ## Next blocking work
 
-1. Run the installed Requester and Providers on a small GGUF candidate over
-   MiniNDN. Validate grant admission, protected tensors and request cleanup.
-   Close the CUDA stage and real device expert-supply path for the mixed candidate.
+1. Close the CUDA stage and real device expert-supply path for the mixed
+   candidate. Verify full-file material closures and complete the dense
+   regression checks.
 2. Build/install the T52 candidate and freeze its digest/config/oracle.
 3. Re-run the static gate; only then submit the full 40-layer closed PP job.

@@ -1,0 +1,479 @@
+#!/usr/bin/env python3
+"""Exercise installed GGUF Requester, Authority and Providers across MiniNDN."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import shlex
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/standalone"))
+from di_native_fixture import adapter_descriptor, canonical_bytes, digest, fixture_path, model_descriptor
+
+BACKEND = "deepseek-v41-gguf-cpu"
+ABI = "ndnsf-deepseek-v41-gguf-cpu-v1"
+MODEL_FAMILY = "DeepSeekGgufFixture"
+BASE = "/example/hello"
+GROUP = BASE + "/group"
+SERVICE = "/Inference/NativeStream"
+ACTORS = {"controller": "requester", "authority": "requester", "user": "requester",
+          "provider": "provider0", "provider2": "provider1"}
+ROLES = {"provider": "Stage0", "provider2": "Stage1"}
+TOPOLOGY = ROOT / "tests/minindn/fixtures/spec273-gguf.conf"
+
+
+def sha(data):
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def save(path, value):
+    path.write_bytes(canonical_bytes(value) + b"\n")
+
+
+def invoke(args, env, *, data=None):
+    return subprocess.run(args, input=data, env=env, check=True, capture_output=True,
+                          timeout=30).stdout
+
+
+def prepare_model(work, commands, env):
+    model = work / "model"
+    invoke([commands["fixture"], model], env)
+    inputs = [model / filename for filename in ("metadata.gguf", "weights.gguf", "output.gguf")]
+    index = model / "material-index.json"
+    index.write_bytes(invoke([commands["index"], *inputs], env))
+    roles = model / "role-materials.json"
+    roles.write_bytes(invoke([commands["index"], "--roles-from-index", index], env))
+    invoke([commands["index"], "--verify", index, roles], env)
+    pin = digest(json.loads(index.read_bytes()))
+    graph = digest({"schema": "ndnsf-di-deepseek41-gguf-text-graph-v1",
+                    "materialIndexDigest": pin})
+    manifest = digest({"fixture": "spec273-three-layer", "source": pin})
+    profile = digest("spec273-three-layer-artifact")
+    schema = digest("spec273-stage-fixture")
+    adapter = adapter_descriptor("deepseek-v41", "1", schema, ABI, ["gguf"], ["task"],
+                                 [BACKEND], ["float32"], *([schema] * 6), True, True)
+    descriptor = model_descriptor("/Model/" + MODEL_FAMILY, pin, schema, graph,
+                                  "gguf", "float32", adapter, "spec273-fixture")
+    resource = {"backends": [BACKEND], "weight_bytes": 1 << 20, "workspace_bytes": 0,
+                "kv_bytes": 0, "activation_bytes": 0, "transient_bytes": 0, "safety_margin": 1.0}
+    catalog = {"schema": "ndnsf-di-native-request-catalog-v1", "model": descriptor,
+               "source": {"data_name": BASE + "/user/model/gguf-fixture/v=1", "digest": pin,
+                          "model_manifest_digest": manifest, "canonical_graph_digest": graph,
+                          "gguf_material_index": str(index), "gguf_role_index": str(roles),
+                          "gguf_metadata_directory": str(model)},
+               "splitter": {"kind": "DEEPSEEK_V41_GGUF", "roles": list(ROLES.values()), "cuts": [2],
+                            "resources_by_role": {role: resource for role in ROLES.values()}},
+               "recipe": {"artifact_profile_digest": profile, "backend_abi": ABI,
+                          "quantization": "none", "protection_epoch": "epoch-1"},
+               "input_format": "OPAQUE", "max_payload_bytes": 4096}
+    limits = dict(context_tokens=8, state_bytes=1 << 20, host_expert_cache_bytes=1 << 20,
+                  expert_workspace_bytes=4 << 20, layer_workspace_bytes=4 << 20,
+                  attention_workspace_bytes=4 << 20, index_workspace_bytes=4 << 20,
+                  compressor_workspace_bytes=4 << 20, edge_workspace_bytes=4 << 20,
+                  threads=2, expert_tier="host")
+    return model, catalog, {"ggufBackendAbi": ABI, "ggufModelManifestDigest": manifest,
+                            "ggufMaterialIndexDigest": pin, "ggufMaterialIndex": str(index),
+                            "ggufRoleIndex": str(roles), "ggufShardDirectory": str(model),
+                            "ggufCpuLimits": canonical_bytes(limits).decode("utf-8")}
+
+
+def prepare_actors(work, catalog, metadata, commands, env, fixture):
+    from cryptography.hazmat.primitives.serialization import load_pem_public_key, Encoding, PublicFormat
+
+    (work / "shared").mkdir()
+    bootstrap = work / "bootstrap"
+    (bootstrap / "home").mkdir(parents=True)
+    boot = fixture["actor_environment"](env, bootstrap)
+    identities = [BASE + "/" + actor for actor in ACTORS]
+    root_cert = fixture["provision_actor_identities"](work, boot, identities)
+    trust = fixture["actor_trust_schema"](identities)
+    environments = {}
+    for actor, identity in zip(ACTORS, identities):
+        directory = work / actor
+        store = directory / "store"
+        shutil.copytree(bootstrap, store)
+        with sqlite3.connect(store / "pib/pib.db") as db:
+            db.execute("UPDATE tpmInfo SET tpm_locator=?", ("tpm-file:" + str(store / "tpm"),))
+        fixture["remove_private_keys_except"](store, [identity])
+        environments[actor] = fixture["actor_environment"](env, store)
+        invoke(["ndnsec", "set-default", identity], environments[actor])
+        (directory / "root.cert").write_bytes(root_cert)
+        (directory / "trust-schema.conf").write_text(trust)
+    shutil.rmtree(bootstrap)
+    controller_state = work / "controller/generation.state"
+    environments["controller"] = fixture["controller_environment"](
+        env, work / "controller/store")
+    environments["controller"]["NDNSF_CONTROLLER_GENERATION_STATE"] = str(controller_state)
+    environments["authority"]["NDNSF_CONTROLLER_GENERATION_STATE"] = str(controller_state)
+
+    def keys(directory, name):
+        private, public = (directory / f"{name}-{suffix}.pem" for suffix in ("private", "public"))
+        invoke(["openssl", "genpkey", "-algorithm", "ED25519", "-out", private], env)
+        public.write_bytes(invoke(["openssl", "pkey", "-in", private, "-pubout"], env))
+        return private, public
+
+    authority_private, authority_public = keys(work / "authority", "authority")
+    requester_private, requester_public = keys(work / "user", "requester")
+    content = work / "authority/content.key"
+    content.write_bytes(os.urandom(32))
+    profile = catalog["recipe"]["artifact_profile_digest"]
+    model_name = catalog["model"]["model_name"]
+    manifest = metadata["ggufModelManifestDigest"]
+    offer_entries, public_files, recipients = [], {}, {}
+    tokenizer = fixture_path("spec175/tiny-causal-lm-v1/standalone/tokenizer.json")
+    commands_by_actor = {}
+    policy = work / "controller/policy.conf"
+    def policy_entry(kind, identity, services):
+        return f"{kind}-policy\n{{\n  for {identity}\n  allow\n  {{\n" + (
+            "".join(f"    {service}\n" for service in services)) + "  }\n}\n"
+
+    provider_policy = [policy_entry("provider", BASE + "/authority", ["/HELLO"])]
+    for actor, role in ROLES.items():
+        directory = work / actor
+        identity = BASE + "/" + actor
+        provider_policy.append(policy_entry("provider", identity, [SERVICE, f"{SERVICE}/ROLE/{role}"]))
+        recipient_private, recipient_public = keys(directory, "recipient")
+        offer_private, offer_public = keys(directory, "offer")
+        recipients[identity] = str(recipient_public)
+        signer_key = sha(load_pem_public_key(offer_public.read_bytes()).public_bytes(
+            Encoding.Raw, PublicFormat.Raw))
+        public_files[signer_key] = str(offer_public)
+        cert = fixture["certificate_name"](environments[actor], identity)
+        offer_entries.append({"provider": identity, "service": SERVICE,
+                              "keyLocatorPrefix": fixture["certificate_key_name"](cert),
+                              "signerKeyId": signer_key, "certificateName": cert})
+        authority_hint = directory / "authority-public.pem"
+        shutil.copyfile(authority_public, authority_hint)
+        save(directory / "trust-root-registry-v1.json", {
+            "schemaVersion": 1, "status": "CONFIGURED", "artifactPolicyAuthority": {
+                "acceptedModelFamilies": [MODEL_FAMILY], "authorityId": BASE + "/authority",
+                "grantSchema": "ndnsf-di-key-grant-v1", "keyId": "fixture-gguf-key",
+                "protectionEpochs": ["epoch-1"], "publicKeyAlgorithm": "ed25519",
+                "publicKeyPath": str(authority_hint.relative_to(work)),
+                "publicKeySha256": sha(authority_hint.read_bytes()), "signatureAlgorithm": "ed25519"}})
+        recipient_map = directory / "recipient-key-map.json"
+        save(recipient_map, {identity: str(recipient_private)})
+        environments[actor].update(SPEC181_GRANT_AUTHORITY_PUBLIC_KEY=str(authority_hint),
+                                   SPEC181_PROVIDER_RECIPIENT_KEY_MAP=str(recipient_map))
+        plan = directory / "plan.json"
+        planner = {"schemaVersion": 2, "modelFamily": "deepseek-v41", "modelFormat": "gguf",
+                   "plannerKind": "deepseek-v41-gguf-pp", "runtimeBackend": BACKEND,
+                   "executionPolicy": "DATA_DRIVEN_V2"}
+        save(plan, {"version": 2, "services": [{"service": SERVICE, "model": model_name,
+             **planner, "planner": planner, "roles": list(ROLES.values()), "dependencies": []}]})
+        service_manifest = directory / "manifest.json"
+        save(service_manifest, {"services": [{"name": SERVICE, "model": model_name,
+             "roles": [role], "artifacts": [{"artifact": "/Artifact/GgufFixture/" + role,
+             "kind": "gguf", "role": role, "backend": BACKEND, "metadata": metadata}]}]})
+        commands_by_actor[actor] = [commands["provider"], "--plan", plan, "--manifest",
+            service_manifest, "--service", SERVICE, "--provider", identity, "--group", GROUP,
+            "--controller", BASE + "/controller", "--trust-schema", directory / "trust-schema.conf",
+            "--roles", role, "--serve", "--run-for-ms", "120000", "--artifact-cache-dir",
+            directory / "cache", "--selection-offer-key-file", offer_private, "--offer-backend",
+            BACKEND, "--offer-can-provision", "--offer-has-model", "--tokenizer-json", tokenizer]
+
+    policy.write_text(f"name {BASE}/controller/NDNSF/ControllerPolicy/v1\n"
+                      "provider-policies\n{\n" + "".join(provider_policy) + "}\n"
+                      "user-policies\n{\n" +
+                      policy_entry("user", BASE + "/user", [SERVICE, "/HELLO"]) + "}\n")
+    authority_config = work / "authority/authority.json"
+    save(authority_config, {"schema": "ndnsf-di-native-authority-v1", "run_for_ms": 120000,
+         "permission_bootstrap_ms": 30000, "max_grant_ttl_ms": 90000,
+         "authority": {"identity": BASE + "/authority", "service": "/HELLO", "group": GROUP,
+         "controller_identity": BASE + "/controller", "requester_identity": BASE + "/user",
+         "protection_epoch": "epoch-1", "content_key_id": "fixture-gguf-key",
+         "trust_schema_file": "trust-schema.conf", "authority_private_key_file": str(authority_private),
+         "requester_public_key_file": str(requester_public), "content_key_file": str(content),
+         "allowed_model_manifests": [manifest], "recipient_public_key_files": recipients,
+         "publication_sources": {manifest: {"model_name": model_name,
+         "model_content_digest": catalog["model"]["content_digest"],
+         "canonical_source_digest": metadata["ggufMaterialIndexDigest"],
+         "artifact_profile_digest": profile}}}})
+    commands_by_actor["controller"] = [commands["controller"], "--controller-prefix",
+        BASE + "/controller", "--policy-file", policy, "--trust-schema",
+        work / "controller/trust-schema.conf", "--ensure-identities",
+        ",".join(identities[1:]), "--no-serve-certificates", "--run-for-ms", "120000"]
+    commands_by_actor["authority"] = [commands["authority"], "--config", authority_config]
+
+    requester_config = work / "user/requester.json"
+    tokenizer_digest = sha(tokenizer.read_bytes())
+    options = work / "user/options.json"
+    save(options, {"useCache": True, "outputMode": "TOKEN_STREAMING", "maxNewTokens": 3,
+                   "eosTokenIds": [1], "tokenizerDigest": tokenizer_digest})
+    candidate = digest("spec273-test-admission")
+    save(requester_config, {"schema": "ndnsf-di-native-requester-v1", "catalog": catalog,
+         "core": {"requester_identity": BASE + "/user", "authority_identity": BASE + "/controller",
+                  "group": GROUP, "trust_schema_file": "trust-schema.conf"},
+         "grant": {"authority_identity": BASE + "/authority", "authority_service": "/HELLO",
+                   "authority_public_key_file": str(authority_public),
+                   "requester_private_key_file": str(requester_private), "protection_epoch": "epoch-1"},
+         "offer_admission": {"policy": {"schema": "spec180-provider-offer-trust-v1",
+             "candidateId": "spec273", "candidateDigest": candidate, "trustSchema": BASE + "/trust",
+             "entries": offer_entries}, "public_key_files": public_files, "candidate_digest": candidate},
+         "limits": {"bootstrap_ms": 30000, "max_source_bytes": 2 << 20, "max_assembled_bytes": 1 << 20},
+         "request": {"service": SERVICE, "task": "task", "generation_mode": "TOKEN_STREAMING",
+             "tokenizer_digest": tokenizer_digest, "options_file": str(options),
+             "adapter_composition_digest": digest(catalog["model"]["adapter"]),
+             "task_descriptor_digest": digest("task"), "input_layout_digest": digest("input-layout"),
+             "security_policy_digest": digest("security"), "max_candidates": 1, "max_policy_ms": 1000,
+             "provider_names": [BASE + "/" + actor for actor in ROLES],
+             "timeout_ms": 25000, "ack_timeout_ms": 4500, "no_progress_ms": 5000},
+         "stream_oracle": {"token_ids": [0, 0, 0]}})
+    return environments, commands_by_actor, requester_config
+
+
+def run_network(args, output, work, commands, environments, invocations, config, model,
+                fixture, receipt):
+    from minindn.apps.app_manager import AppManager
+    from minindn.apps.nfd import Nfd
+    from minindn.helpers.nfdc import Nfdc
+    from minindn.minindn import Minindn
+    from minindn.util import getPopen
+
+    with tempfile.TemporaryDirectory(prefix="gguf-nfd-", dir="/tmp") as nfd_root:
+        ndn = Minindn(parser=args, topoFile=str(TOPOLOGY), workDir=nfd_root, controller=None)
+        if Minindn.ndnSecurityDisabled:
+            raise RuntimeError("MiniNDN requires real keychains")
+        processes = {}
+        manager = None
+
+        def node_command(node, *arguments):
+            app = manager[node.name]
+            env = dict(os.environ, HOME=str(app.homeDir),
+                       NDN_CLIENT_TRANSPORT="unix://" + app.sockFile)
+            for name in ("NDN_CLIENT_PIB", "NDN_CLIENT_TPM"):
+                env.pop(name, None)
+            out, err, code = node.pexec(["timeout", "5", *arguments], env=env)
+            if code:
+                raise RuntimeError(f"{node.name}: {out}{err}")
+
+        def start(actor, label, arguments):
+            node = ndn.net[ACTORS[actor]]
+            env = dict(environments[actor], NDN_CLIENT_TRANSPORT="unix://" +
+                       manager[node.name].sockFile)
+            path = output / f"{label}.log"
+            with path.open("wb") as log:
+                process = getPopen(node, "exec " + shlex.join(map(str, arguments)),
+                                   envDict=env, shell=True, stdout=log, stderr=subprocess.STDOUT)
+            processes[label] = process
+            return process, path
+
+        def stop(label, child, timeout):
+            forced = False
+            if child.poll() is None:
+                child.send_signal(signal.SIGTERM)
+                try:
+                    child.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=5)
+                    forced = True
+            return {"actor": label, "exit": child.returncode, "forced": forced}
+
+        try:
+            receipt["boundary"] = "minindn-nfd"
+            ndn.start()
+            manager = AppManager(ndn, [], Nfd)
+            for node in ndn.net.hosts:
+                manager.startOnNode(node, csSize=0, logLevel="WARN")
+            for node in ndn.net.hosts:
+                app = manager[node.name]
+                deadline = time.monotonic() + 5
+                while not Path(app.sockFile).is_socket():
+                    if app.process.poll() is not None or time.monotonic() >= deadline:
+                        raise RuntimeError("MiniNDN NFD socket unavailable on " + node.name)
+                    time.sleep(0.025)
+                node_command(node, "nfdc", "strategy", "set", BASE,
+                             "/localhost/nfd/strategy/multicast")
+                faces = {}
+                for interface in node.intfList():
+                    if interface.link is None:
+                        continue
+                    link = interface.link
+                    peer = link.intf2 if link.intf1 is interface else link.intf1
+                    face = Nfdc.createFace(node, peer.ip, protocol="tcp")
+                    if str(face) == "-1":
+                        raise RuntimeError(f"could not connect {node.name} to {peer.node.name}")
+                    faces[peer.node.name] = str(face)
+                    node_command(node, "nfdc", "route", "add", BASE, str(face))
+                for actor, host in ACTORS.items():
+                    if host != node.name:
+                        node_command(node, "nfdc", "route", "add", BASE + "/" + actor,
+                                     faces[host] if host in faces else faces["router"])
+            for actor, marker in (("controller", "ServiceController started"),
+                                  ("authority", "NATIVE_GRANT_AUTHORITY_READY"),
+                                  ("provider", "NDNSF_DI_NATIVE_PROVIDER_READY"),
+                                  ("provider2", "NDNSF_DI_NATIVE_PROVIDER_READY")):
+                receipt["boundary"] = f"{actor}-startup"
+                process, path = start(actor, actor, invocations[actor])
+                fixture["wait_marker"](process, path, marker, timeout=30)
+            receipt["rounds"] = []
+            oracle = json.loads((model / "oracle.json").read_bytes())
+            for name in ("first", "repeat"):
+                receipt["boundary"] = name
+                result_file = work / f"{name}.json"
+                started = time.monotonic()
+                process, path = start("user", name, [commands["requester"], "--config", config,
+                                      "--input", model / "input.bundle", "--output", result_file])
+                code = process.wait(timeout=40)
+                receipt["rounds"].append({"round": name, "exit": code,
+                                          "wallSeconds": time.monotonic() - started})
+                if code:
+                    raise RuntimeError(f"requester exited {code}; see {path}")
+                final = json.loads(result_file.read_bytes())
+                if final.get("tokenIds") != oracle["tokenIds"]:
+                    raise RuntimeError(f"requester token oracle mismatch: {name}")
+                if "NATIVE_STREAM_ORACLE_PASS" not in path.read_text():
+                    raise RuntimeError(f"requester did not confirm token events: {name}")
+        finally:
+            cleanup = [stop(label, child, 15) for label, child in reversed(list(processes.items()))]
+            if manager is not None:
+                for app in manager:
+                    label = f"nfd-{app.node.name}"
+                    cleanup.append(stop(label, app.process, 5))
+                    path = Path(app.logDir) / app.logFile
+                    if path.is_file():
+                        shutil.copyfile(path, output / f"{label}.log")
+            receipt["cleanup"] = cleanup
+            ndn.stop()
+        receipt["boundary"] = "actor-cleanup"
+        if any(row["forced"] or row["exit"] != 0 for row in receipt["cleanup"]):
+            raise RuntimeError("a native actor failed to drain and exit")
+        receipt["boundary"] = "protected-handoffs"
+        for row in receipt["rounds"]:
+            row.update(verify_handoffs(output, row["round"], len(oracle["tokenIds"])))
+        if len({row["requestId"] for row in receipt["rounds"]}) != len(receipt["rounds"]):
+            raise RuntimeError("request identity repeated across trials")
+
+
+def verify_handoffs(output, label, epochs):
+    request_log = (output / f"{label}.log").read_text()
+    selected = re.findall(r"NDNSF_DI_NATIVE_SELECTION_COMMITTED requestId=(\S+)", request_log)
+    if len(selected) != 1:
+        raise RuntimeError(f"{label} did not commit one Selection")
+    request, = selected
+    cpu = re.findall(r"component=di-cli executionRole=requester phase=terminal [^\n]* "
+                     r"requestId=" + re.escape(request) + r" [^\n]* process_cpu_us=(\d+)", request_log)
+    if len(cpu) != 1:
+        raise RuntimeError(f"{label} lacks unique requester CPU timing")
+    owners = {role: actor for actor, role in ROLES.items()}
+    routes = {("Stage0", "Stage1"): "PIPELINE", ("Stage1", "Stage0"): "TOKEN_FEEDBACK"}
+    seen = {}
+    marker = "NDNSF_DI_DEPENDENCY_OBJECT "
+    for actor in ROLES:
+        provider_log = (output / f"{actor}.log").read_text().splitlines()
+        if not any(f"NDNSF_DI_GRANT_VERIFIED requestId={request} " in line for line in provider_log):
+            raise RuntimeError(f"{actor} did not verify the grant in {label}")
+        if not any("sessionsDrained=true residentsDrained=true" in line for line in provider_log):
+            raise RuntimeError(f"{actor} reported no drain receipt")
+        for line in provider_log:
+            if marker not in line or f" session={request} " not in line:
+                continue
+            fields = dict(field.split("=", 1) for field in line.split(marker, 1)[1].split())
+            direction = fields["direction"]
+            if fields["status"] != "ok" or direction not in ("publish-exact-ndn", "fetch-exact-ndn"):
+                raise RuntimeError(f"unqualified transport record in {label}")
+            producer, consumer = fields["producer"], fields["consumer"]
+            name = fields["planned_name"]
+            ordinal = re.search(r"/8=round/8=(\d+)/", name)
+            if (not ordinal or f"/8=op/8={routes.get((producer, consumer))}/" not in name or
+                    not name.startswith(f"/8=example/8=hello/8={owners[producer]}/") or
+                    actor != owners[producer if direction == "publish-exact-ndn" else consumer]):
+                raise RuntimeError(f"transport identity mismatch in {label}")
+            key = (producer, consumer, int(ordinal[1]), direction)
+            payload_bytes = int(fields["encoded_payload_bytes"])
+            if key in seen or payload_bytes <= 0:
+                raise RuntimeError(f"duplicate or empty dependency in {label}")
+            seen[key] = (name, payload_bytes)
+    for route in routes:
+        for epoch in range(epochs):
+            published = seen.pop((*route, epoch, "publish-exact-ndn"), None)
+            fetched = seen.pop((*route, epoch, "fetch-exact-ndn"), None)
+            if published is None or published != fetched:
+                raise RuntimeError(f"protected object mismatch in {label}: {route} epoch {epoch}")
+    # The ordinary stop drain may publish one final activation marker after the sampler exits.
+    if seen.keys() - {("Stage0", "Stage1", epochs, "publish-exact-ndn")}:
+        raise RuntimeError(f"unexpected object after terminal feedback in {label}")
+    return {"requestId": request, "requesterCpuMsThroughTerminal": int(cpu[0]) / 1000,
+            "protectedActivationObjects": epochs, "protectedFeedbackObjects": epochs}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--prefix", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--extra-library-path", type=Path)
+    parser.add_argument("--prepare-only", action="store_true")
+    args = parser.parse_args()
+    if not args.prepare_only and os.geteuid() != 0:
+        parser.error("MiniNDN requires root")
+    os.umask(0o077)
+    prefix = args.prefix.resolve(strict=True)
+    output = args.output.absolute()
+    output.mkdir(parents=True, exist_ok=False)
+    paths = {"fixture": "libexec/ndnsf-tests/gguf-stage-fixture",
+             "index": "bin/ndnsf-di-gguf-index", "provider": "bin/di-native-provider",
+             "authority": "bin/DI_NativeArtifactAuthority", "requester": "bin/DI_NativeRequester",
+             "controller": "bin/App_ServiceController"}
+    commands = {name: prefix / relative for name, relative in paths.items()}
+    libraries = [prefix / "lib"]
+    if args.extra_library_path:
+        libraries.append(args.extra_library_path.resolve(strict=True))
+    env = dict(os.environ, LD_LIBRARY_PATH=":".join(map(str, libraries)),
+               NDN_LOG="ndn_service_framework.*=INFO:ndnsf.di.*=DEBUG",
+               NDNSF_DI_RUNTIME_TIMING="1", NDNSF_PHASE_TIMING="1",
+               NDNSF_TEST_FIXTURE_ROOT=str(prefix / "share/ndnsf/tests/fixtures"))
+    receipt = {"status": "UNQUALIFIED", "boundary": "installed-artifacts"}
+    try:
+        receipt["artifactDigests"] = {name: sha(path.read_bytes()) for name, path in
+                                      commands.items()}
+        receipt["launcherDigest"] = sha(Path(__file__).read_bytes())
+        receipt["diLibraryDigest"] = sha((prefix / "lib/libndnsf-distributed-inference.so").read_bytes())
+        receipt["topologyDigest"] = sha(TOPOLOGY.read_bytes())
+        receipt["boundary"] = "local-materials"
+        fixture = runpy.run_path(str(ROOT / "tests/standalone/run-spec182-native-grant-process.py"))
+        with tempfile.TemporaryDirectory(prefix="gguf-spec273-") as directory:
+            work = Path(directory)
+            model, catalog, metadata = prepare_model(work, commands, env)
+            receipt["materialDigest"] = metadata["ggufMaterialIndexDigest"]
+            receipt["inputDigest"] = sha((model / "input.bundle").read_bytes())
+            receipt["oracleDigest"] = sha((model / "oracle.json").read_bytes())
+            receipt["boundary"] = "actor-configuration"
+            environments, invocations, config = prepare_actors(work, catalog, metadata,
+                                                               commands, env, fixture)
+            receipt["configurationDigest"] = sha(config.read_bytes())
+            receipt["tokenizerDigest"] = json.loads(config.read_bytes())["request"]["tokenizer_digest"]
+            receipt["boundary"] = "requester-prepare-only"
+            with (output / "prepare.log").open("wb") as log:
+                subprocess.run([commands["requester"], "--config", config, "--prepare-only"],
+                               check=True, timeout=30, env=environments["user"],
+                               stdout=log, stderr=subprocess.STDOUT)
+            if not args.prepare_only:
+                fixture["install_termination_handlers"]()
+                run_network(parser, output, work, commands, environments, invocations, config,
+                            model, fixture, receipt)
+            receipt["boundary"] = None
+            receipt["status"] = "PREPARED" if args.prepare_only else "PASS"
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        receipt["error"] = str(error)
+        if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+            receipt["failureDetail"] = error.stderr.decode("utf-8", errors="replace")[-2048:]
+        print(f"Spec 273 {receipt['boundary']}: {error}", file=sys.stderr)
+        return 1
+    finally:
+        save(output / "result.json", receipt)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
