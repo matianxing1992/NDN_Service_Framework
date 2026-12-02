@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-expert-cache.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 
 #include <boost/test/unit_test.hpp>
@@ -409,6 +410,40 @@ BOOST_AUTO_TEST_CASE(RoutedExpertSlicesUseTheStackedLastDimension)
     "blk.0.ffn_gate_exps.weight", 4), std::runtime_error);
   BOOST_CHECK_THROW(nativeGgufRoutedExpertSlice(index,
     "blk.0.attn_q.weight", 0), std::runtime_error);
+}
+
+BOOST_AUTO_TEST_CASE(ExpertCacheEvictsOnlyUnleasedSlices)
+{
+  TempDirectory directory;
+  const auto path = directory.path("cache.gguf");
+  writeFile(path, makeShard({{"blk.0.ffn_gate_exps.weight", {256, 2, 4},
+                             static_cast<std::uint32_t>(GgufTensorType::IQ2_XXS), 0}},
+                            false, 3, 1024));
+  const auto index = nativeReadGgufShardIndex(path);
+  {
+    std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+    BOOST_REQUIRE(file);
+    for (std::uint64_t expert = 0; expert < 4; ++expert) {
+      file.seekp(static_cast<std::streamoff>(index.dataOffset + expert * 132));
+      const auto fill = static_cast<char>('A' + expert);
+      file.write(&fill, 1);
+    }
+  }
+  GgufExpertCache cache(path, index, 300);
+  const auto first = cache.acquire("blk.0.ffn_gate_exps.weight", 0);
+  BOOST_CHECK_EQUAL((*first)[0], 'A');
+  auto second = cache.acquire("blk.0.ffn_gate_exps.weight", 1);
+  BOOST_CHECK_EQUAL((*second)[0], 'B');
+  BOOST_CHECK_EQUAL(cache.stats().misses, 2u);
+  const auto hit = cache.acquire("blk.0.ffn_gate_exps.weight", 0);
+  BOOST_CHECK_EQUAL(hit, first);
+  BOOST_CHECK_EQUAL(cache.stats().hits, 1u);
+  second.reset();
+  const auto third = cache.acquire("blk.0.ffn_gate_exps.weight", 2);
+  BOOST_CHECK_EQUAL((*third)[0], 'C');
+  BOOST_CHECK_EQUAL((*first)[0], 'A');
+  BOOST_CHECK(cache.stats().evictions >= 1u);
+  BOOST_CHECK_LE(cache.stats().bytesResident, 300u);
 }
 
 BOOST_AUTO_TEST_CASE(MaterialIndexFileReopensAndRejectsTampering)
