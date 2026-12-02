@@ -30,6 +30,11 @@ Available real evidence:
   gate/up/down samples from layers 7 and 17. It checked identical direct
   and cached results and an independent CPU oracle. The samples cover
   IQ1_M, IQ2_XXS and IQ2_XS. This qualifies the selected expert operation.
+- The installed CPU MoE diagnostic has also checked the original layer 7
+  text router, routed experts selected for two input rows, and shared expert.
+  It compared all selected IDs, weights and both output rows with an
+  independent oracle and checked direct and cached equivalence. The fixture
+  includes only the routed ranges needed by those inputs.
 
 Missing hop:
 

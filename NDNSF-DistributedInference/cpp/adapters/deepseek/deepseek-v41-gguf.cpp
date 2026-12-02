@@ -552,6 +552,7 @@ readPipelineGraph(const GgufShardIndex& index)
   std::uint32_t candidateTopK = 0;
   std::int32_t candidate = -1;
   std::optional<float> uniformExpertClamp;
+  std::optional<float> uniformSharedClamp;
   std::vector<std::int32_t> ratios;
   std::optional<std::vector<std::uint32_t>> kvSources;
   std::optional<std::vector<std::uint32_t>> indexSources;
@@ -560,26 +561,51 @@ readPipelineGraph(const GgufShardIndex& index)
     {"deepseek41.context_length", &graph.maxContextTokens},
     {"deepseek41.embedding_length", &graph.hiddenSize},
     {"deepseek41.hyper_connection.count", &graph.hiddenStreams},
+    {"deepseek41.expert_count", &graph.moeRouting.expertCount},
+    {"deepseek41.expert_used_count", &graph.moeRouting.topK},
+    {"deepseek41.expert_feed_forward_length", &graph.moeRouting.intermediateSize},
+    {"deepseek41.expert_shared_count", &graph.moeRouting.sharedExpertCount},
+    {"deepseek41.expert_gating_func", &graph.moeRouting.gatingFunction},
+    {"deepseek41.expert_group_count", &graph.moeRouting.groupCount},
+    {"deepseek41.expert_group_used_count", &graph.moeRouting.usedGroupCount},
     {"deepseek41.attention.indexer.candidate_block_size", &candidateBlockSize},
     {"deepseek41.attention.indexer.candidate_top_k_blocks", &candidateTopK},
   };
   visitVerifiedMetadata(index, SCOPE, [&](Reader& reader, const std::string& key, auto type) {
-    if (key == "deepseek41.swiglu_clamp_exp") {
-      const auto asFloat = [&](std::uint32_t bits) {
-        float value;
-        std::memcpy(&value, &bits, sizeof(value));
-        if (!std::isfinite(value) || value < 0.0f)
-          fail("GGUF_PIPELINE_GRAPH_EXPERT_CLAMP", key);
-        return value;
-      };
+    const auto asFloat = [&](std::uint32_t bits) {
+      float value;
+      std::memcpy(&value, &bits, sizeof(value));
+      if (!std::isfinite(value) || value < 0.0f)
+        fail("GGUF_PIPELINE_GRAPH_MOE_PARAMETER", key);
+      return value;
+    };
+    if (key == "deepseek41.expert_weights_scale") {
+      if (type != 6)
+        fail("GGUF_PIPELINE_GRAPH_METADATA_TYPE", key);
+      graph.moeRouting.weightScale = asFloat(reader.readNumber<std::uint32_t>());
+      return true;
+    }
+    if (key == "deepseek41.expert_weights_norm") {
+      if (type != 7)
+        fail("GGUF_PIPELINE_GRAPH_METADATA_TYPE", key);
+      const auto flag = reader.readNumber<std::uint8_t>();
+      if (flag > 1)
+        fail("GGUF_PIPELINE_GRAPH_MOE_PARAMETER", key);
+      graph.moeRouting.normalizeWeights = flag == 1;
+      return true;
+    }
+    if (key == "deepseek41.swiglu_clamp_exp" || key == "deepseek41.swiglu_clamp_shexp") {
+      const bool shared = key == "deepseek41.swiglu_clamp_shexp";
+      auto& uniform = shared ? uniformSharedClamp : uniformExpertClamp;
+      auto& clamps = shared ? graph.sharedExpertClamps : graph.routedExpertClamps;
       if (type == 6) {
-        uniformExpertClamp = asFloat(reader.readNumber<std::uint32_t>());
+        uniform = asFloat(reader.readNumber<std::uint32_t>());
       }
       else {
         const auto bits = readTypedMetadataArray<std::uint32_t>(
           reader, type, 6, key, SCOPE, MAX_LAYERS);
         for (const auto value : bits)
-          graph.routedExpertClamps.push_back(asFloat(value));
+          clamps.push_back(asFloat(value));
       }
       return true;
     }
@@ -633,14 +659,20 @@ readPipelineGraph(const GgufShardIndex& index)
                             static_cast<std::uint32_t>(candidate)))))
     fail("GGUF_PIPELINE_GRAPH_LAYOUT", index.path);
 
-  if (uniformExpertClamp) {
-    graph.routedExpertClamps.assign(blockCount, *uniformExpertClamp);
-  }
-  else if (!graph.routedExpertClamps.empty()) {
-    if (graph.routedExpertClamps.size() < blockCount)
-      fail("GGUF_PIPELINE_GRAPH_EXPERT_CLAMP", index.path);
-    graph.routedExpertClamps.resize(blockCount);
-  }
+  const auto expandClamps = [&](auto& clamps, const auto& uniform) {
+    if (uniform) {
+      clamps.assign(blockCount, *uniform);
+    }
+    else if (!clamps.empty()) {
+      if (clamps.size() < blockCount)
+        fail("GGUF_PIPELINE_GRAPH_EXPERT_CLAMP", index.path);
+      clamps.resize(blockCount);
+    }
+  };
+  expandClamps(graph.routedExpertClamps, uniformExpertClamp);
+  expandClamps(graph.sharedExpertClamps, uniformSharedClamp);
+  if (graph.sharedExpertClamps.empty())
+    graph.sharedExpertClamps = graph.routedExpertClamps;
 
   std::optional<std::uint32_t> kvSource;
   std::optional<std::uint32_t> indexSource;

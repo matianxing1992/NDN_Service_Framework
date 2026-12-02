@@ -248,6 +248,20 @@ struct GgufPipelineLayer
   std::optional<std::uint32_t> candidateSource;
 };
 
+/** Router policy read from the authenticated text graph's GGUF header. */
+struct GgufMoeRouting
+{
+  std::uint32_t expertCount = 0;
+  std::uint32_t topK = 0;
+  std::uint32_t intermediateSize = 0;
+  std::uint32_t sharedExpertCount = 0;
+  std::uint32_t gatingFunction = 0;
+  std::uint32_t groupCount = 0;
+  std::uint32_t usedGroupCount = 0;
+  std::optional<float> weightScale;
+  std::optional<bool> normalizeWeights;
+};
+
 struct GgufPipelineGraph
 {
   std::uint32_t hiddenSize = 0;
@@ -256,6 +270,8 @@ struct GgufPipelineGraph
   std::optional<std::uint32_t> eosTokenId;
   std::vector<GgufPipelineLayer> layers;
   std::vector<float> routedExpertClamps;
+  std::vector<float> sharedExpertClamps;
+  GgufMoeRouting moeRouting;
 
   /** Reject a half-open stage with attention state owned by an earlier stage. */
   void

@@ -2,13 +2,21 @@
 #define NDNSF_DI_ADAPTERS_DEEPSEEK_GGUF_CPU_EXPERT_HPP
 
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-expert-supply.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-moe.hpp"
 
 namespace ndnsf::di::deepseek {
 
-/** CPU implementation of a selected routed expert for an admitted GGUF stage.
+struct GgufCpuMoeResult
+{
+  std::vector<float> output;
+  std::vector<DeepSeekV41MoeRoute> routes;
+};
+
+/** CPU implementation of the text MoE block for an admitted GGUF stage.
  *
- * The caller owns routing and the weighted reduction. Rows are consecutive
- * tokens already assigned to this expert. The return shape is [tokens,hidden].
+ * The single-expert entry consumes rows already assigned to that expert.
+ * The MoE entry also runs the router, shared expert and weighted reduction.
+ * The output shape is [tokens,hidden] in both cases.
  * Instances admit one computation at a time under their shared workspace cap.
  * Available in the GGML-enabled DI build.
  */
@@ -22,6 +30,11 @@ public:
   std::vector<float>
   run(std::uint64_t layer, std::uint64_t expert, const std::vector<float>& input,
       GgufExpertTier tier, const std::function<void()>& requireActive = {});
+
+  /** Run the text MoE block on [tokens,hidden] rows after the layer's FFN norm. */
+  GgufCpuMoeResult
+  runMoe(std::uint64_t layer, const std::vector<float>& input, GgufExpertTier tier,
+         const std::function<void()>& requireActive = {});
 
 private:
   class Impl;

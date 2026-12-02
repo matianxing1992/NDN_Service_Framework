@@ -4,6 +4,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
 #ifdef NDNSF_DI_GGUF_EXPERT_PROBE_CPU
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-expert.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 
 #include <fstream>
@@ -16,18 +17,18 @@
 namespace {
 
 void
-runCpuExpert(char* argv[])
+runCpuExpert(char* argv[], bool moe)
 {
   using namespace ndnsf::di;
   using namespace ndnsf::di::deepseek;
   const auto layer = std::stoull(argv[4]);
   if (layer > 1024)
     throw std::invalid_argument("layer is outside the supported diagnostic range");
-  const auto expert = std::stoull(argv[5]);
-  const auto inputBytes = std::filesystem::file_size(argv[6]);
+  const auto inputPath = argv[moe ? 5 : 6];
+  const auto inputBytes = std::filesystem::file_size(inputPath);
   if (inputBytes == 0 || inputBytes % sizeof(float) || inputBytes > (4U << 20))
     throw std::invalid_argument("invalid CPU expert probe input size");
-  std::ifstream source(argv[6], std::ios::binary);
+  std::ifstream source(inputPath, std::ios::binary);
   std::vector<float> input(inputBytes / sizeof(float));
   if (!source.read(reinterpret_cast<char*>(input.data()), inputBytes))
     throw std::runtime_error("CPU expert probe input read failed");
@@ -39,12 +40,36 @@ runCpuExpert(char* argv[])
   auto material = std::make_shared<const GgufPipelineMaterials>(GgufPipelineMaterials{
     role, nativeOpenPinnedGgufMaterialIndexFile(argv[2], argv[3])});
   GgufCpuExpert evaluator(std::move(material), 64U << 20, 64U << 20, 2);
-  const auto cold = evaluator.run(layer, expert, input, GgufExpertTier::NVME);
-  const auto host = evaluator.run(layer, expert, input, GgufExpertTier::HOST);
-  if (cold != host || host != evaluator.run(layer, expert, input, GgufExpertTier::HOST))
-    throw std::runtime_error("CPU expert probe differs between cold and cached reads");
-  std::ofstream output(argv[7], std::ios::binary);
-  if (!output.write(reinterpret_cast<const char*>(cold.data()), cold.size() * sizeof(float)))
+  std::vector<float> result;
+  if (moe) {
+    const auto report = [](const GgufCpuMoeResult& value) {
+      auto result = NativeJson::array();
+      for (const auto& row : value.routes)
+        result.push_back({{"expertIds", row.expertIds}, {"weights", row.weights}});
+      return result;
+    };
+    auto cold = evaluator.runMoe(layer, input, GgufExpertTier::NVME);
+    const auto host = evaluator.runMoe(layer, input, GgufExpertTier::HOST);
+    const auto warm = evaluator.runMoe(layer, input, GgufExpertTier::HOST);
+    const auto routes = report(cold);
+    if (cold.output != host.output || host.output != warm.output ||
+        routes != report(host) || routes != report(warm)) {
+      throw std::runtime_error("CPU MoE probe differs between cold and cached reads");
+    }
+    std::ofstream routeOutput(argv[7]);
+    if (!(routeOutput << nativeCanonicalJson(routes) << '\n'))
+      throw std::runtime_error("CPU MoE probe routes write failed");
+    result = std::move(cold.output);
+  }
+  else {
+    const auto expert = std::stoull(argv[5]);
+    result = evaluator.run(layer, expert, input, GgufExpertTier::NVME);
+    const auto host = evaluator.run(layer, expert, input, GgufExpertTier::HOST);
+    if (result != host || host != evaluator.run(layer, expert, input, GgufExpertTier::HOST))
+      throw std::runtime_error("CPU expert probe differs between cold and cached reads");
+  }
+  std::ofstream output(argv[moe ? 6 : 7], std::ios::binary);
+  if (!output.write(reinterpret_cast<const char*>(result.data()), result.size() * sizeof(float)))
     throw std::runtime_error("CPU expert probe output write failed");
 }
 
@@ -56,12 +81,15 @@ main(int argc, char** argv)
 {
   try {
 #ifdef NDNSF_DI_GGUF_EXPERT_PROBE_CPU
-    if (argc > 1 && std::string(argv[1]) == "--cpu") {
+    if (argc > 1 && (std::string_view(argv[1]) == "--cpu" ||
+                     std::string_view(argv[1]) == "--cpu-moe")) {
       if (argc != 8) {
-        std::fprintf(stderr, "usage: %s --cpu INDEX PIN LAYER EXPERT INPUT OUTPUT\n", argv[0]);
+        std::fprintf(stderr, "usage: %s --cpu INDEX PIN LAYER EXPERT INPUT OUTPUT\n"
+                            "       %s --cpu-moe INDEX PIN LAYER INPUT OUTPUT ROUTES\n",
+                     argv[0], argv[0]);
         return 2;
       }
-      runCpuExpert(argv);
+      runCpuExpert(argv, std::string_view(argv[1]) == "--cpu-moe");
       return 0;
     }
 #endif

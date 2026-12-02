@@ -206,7 +206,7 @@ makePipelineMetadata(const std::vector<std::uint32_t>& ratios,
   bytes.raw("GGUF");
   bytes.u32(3);
   bytes.u64(0);
-  bytes.u64(expertClamp ? 12 : 11);
+  bytes.u64(expertClamp ? 20 : 11);
   bytes.string("deepseek41.block_count");
   bytes.scalar(4, blockCount.value_or(ratios.size()));
   bytes.string("deepseek41.context_length");
@@ -235,11 +235,24 @@ makePipelineMetadata(const std::vector<std::uint32_t>& ratios,
   bytes.string("deepseek41.attention.indexer.candidate_top_k_blocks");
   bytes.scalar(4, 2);
   if (expertClamp) {
-    bytes.string("deepseek41.swiglu_clamp_exp");
-    const float limit = 10.0f;
-    std::uint32_t bits;
-    std::memcpy(&bits, &limit, sizeof(bits));
-    bytes.scalar(6, bits);
+    const auto addFloat = [&](const std::string& key, float value) {
+      bytes.string("deepseek41." + key);
+      std::uint32_t bits;
+      std::memcpy(&bits, &value, sizeof(bits));
+      bytes.scalar(6, bits);
+    };
+    addFloat("swiglu_clamp_exp", 10.0f);
+    addFloat("swiglu_clamp_shexp", 4.0f);
+    addFloat("expert_weights_scale", 1.5f);
+    for (const auto& [key, value] : std::map<std::string, std::uint32_t>{
+           {"expert_count", 2}, {"expert_used_count", 2}, {"expert_feed_forward_length", 32},
+           {"expert_gating_func", 4}, {"expert_shared_count", 1}}) {
+      bytes.string("deepseek41." + key);
+      bytes.scalar(4, value);
+    }
+    bytes.string("deepseek41.expert_weights_norm");
+    bytes.u32(7);
+    bytes.value.push_back(1);
   }
   while (bytes.value.size() % 32 != 0)
     bytes.value.push_back(0);
@@ -1129,17 +1142,31 @@ BOOST_AUTO_TEST_CASE(CpuExpertRunsThePinnedTripletFromColdAndCachedWeights)
   const std::vector<TensorSpec> tensors{
     {"blk.0.ffn_gate_exps.weight", {WIDTH, WIDTH, 2}, 0, 0},
     {"blk.0.ffn_up_exps.weight", {WIDTH, WIDTH, 2}, 0, 2 * STRIDE},
-    {"blk.0.ffn_down_exps.weight", {WIDTH, WIDTH, 2}, 0, 4 * STRIDE}};
-  std::vector<std::uint8_t> bytes = makeShard(tensors, false, 3, 6 * STRIDE);
-  const auto base = bytes.size() - 6 * STRIDE;
+    {"blk.0.ffn_down_exps.weight", {WIDTH, WIDTH, 2}, 0, 4 * STRIDE},
+    {"blk.0.ffn_gate_shexp.weight", {WIDTH, WIDTH}, 0, 6 * STRIDE},
+    {"blk.0.ffn_up_shexp.weight", {WIDTH, WIDTH}, 0, 7 * STRIDE},
+    {"blk.0.ffn_down_shexp.weight", {WIDTH, WIDTH}, 0, 8 * STRIDE},
+    {"blk.0.ffn_gate_inp.weight", {WIDTH, 2}, 0, 9 * STRIDE},
+    {"blk.0.exp_probs_b.bias", {2}, 0, 9 * STRIDE + 2 * WIDTH * sizeof(float)}};
+  constexpr std::size_t DATA = 9 * STRIDE + (2 * WIDTH + 2) * sizeof(float);
+  std::vector<std::uint8_t> bytes = makeShard(tensors, false, 3, DATA);
+  const auto base = bytes.size() - DATA;
+  const auto store = [&](std::size_t offset, float value) {
+    std::memcpy(bytes.data() + base + offset, &value, sizeof(value));
+  };
   const std::array<float, 3> scaling{2.0f, -3.0f, 4.0f};
+  const std::array<float, 3> sharedScaling{1.0f, 2.0f, 3.0f};
   for (std::size_t i = 0; i < scaling.size(); ++i) {
     for (std::size_t row = 0; row < WIDTH; ++row) {
       // Only expert 1 has nonzero diagonals.
-      std::memcpy(bytes.data() + base + (2 * i + 1) * STRIDE +
-                  (row * WIDTH + row) * sizeof(float), &scaling[i], sizeof(float));
+      const auto diagonal = (row * WIDTH + row) * sizeof(float);
+      store((2 * i + 1) * STRIDE + diagonal, scaling[i]);
+      store((6 + i) * STRIDE + diagonal, sharedScaling[i]);
     }
   }
+  store(9 * STRIDE, 0.5f);
+  store(9 * STRIDE + WIDTH * sizeof(float), -0.5f);
+  store(9 * STRIDE + (2 * WIDTH + 1) * sizeof(float), 0.25f);
   writeFile(weights, bytes);
   const auto index = directory.path("index.json");
   const auto inventory = nativeGgufMaterialIndexJson({metadata, weights});
@@ -1154,6 +1181,7 @@ BOOST_AUTO_TEST_CASE(CpuExpertRunsThePinnedTripletFromColdAndCachedWeights)
   GgufCpuExpert runner(material, 4 * STRIDE, 2 << 20, 2);
   std::vector<float> input(2 * WIDTH, -2.0f);
   input[1] = 7.0f;
+  input[WIDTH] = 2.0f;
   input[WIDTH + 3] = 2.0f;
   const auto cold = runner.run(0, 1, input, GgufExpertTier::NVME);
   const auto host = runner.run(0, 1, input, GgufExpertTier::HOST);
@@ -1169,6 +1197,33 @@ BOOST_AUTO_TEST_CASE(CpuExpertRunsThePinnedTripletFromColdAndCachedWeights)
   const auto rejects = [](const char* reason) {
     return [reason](const std::exception& error) { return error.what() == std::string(reason); };
   };
+  GgufCpuExpert layer(material, 8 * STRIDE, 2 << 20, 2);
+  const auto whole = layer.runMoe(0, input, GgufExpertTier::NVME);
+  BOOST_CHECK(whole.output == layer.runMoe(0, input, GgufExpertTier::HOST).output);
+  BOOST_REQUIRE_EQUAL(whole.routes.size(), 2);
+  const std::vector<std::uint64_t> lowScore{1, 0}, highScore{0, 1};
+  BOOST_CHECK(whole.routes[0].expertIds == lowScore);
+  BOOST_CHECK(whole.routes[1].expertIds == highScore);
+  for (std::size_t token = 0; token < 2; ++token) {
+    const auto routerInput = double(input[token * WIDTH]);
+    const auto a = std::sqrt(std::log1p(std::exp(0.5 * routerInput)));
+    const auto b = std::sqrt(std::log1p(std::exp(-0.5 * routerInput)));
+    const auto routedWeight = 1.5 * b / (a + b);
+    BOOST_CHECK_SMALL(double(whole.routes[token].weights[token]) - routedWeight, 1e-6);
+    for (std::size_t col = 0; col < WIDTH; ++col) {
+      const auto index = token * WIDTH + col;
+      const auto x = double(input[index]);
+      const auto gate = std::min(4.0, x);
+      const auto shared = 3.0 * (gate / (1.0 + std::exp(-gate))) * std::clamp(2 * x, -4., 4.);
+      BOOST_CHECK_SMALL(double(whole.output[index]) - (shared + routedWeight * cold[index]), 1e-4);
+    }
+  }
+  int routeCalls = 0;
+  BOOST_CHECK_EXCEPTION(layer.runMoe(0, input, GgufExpertTier::HOST, [&] {
+    if (++routeCalls == 3)
+      throw std::runtime_error("test cancel during routing");
+  }), std::runtime_error, rejects("test cancel during routing"));
+  BOOST_CHECK(layer.runMoe(0, input, GgufExpertTier::HOST).output == whole.output);
   int guardCalls = 0;
   BOOST_CHECK_EXCEPTION(runner.run(0, 1, input, GgufExpertTier::HOST, [&] {
     if (++guardCalls == 6)
@@ -1185,6 +1240,8 @@ BOOST_AUTO_TEST_CASE(CpuExpertRunsThePinnedTripletFromColdAndCachedWeights)
   bytes.back() ^= 1;
   writeFile(weights, bytes);
   BOOST_CHECK_EXCEPTION(runner.run(0, 1, input, GgufExpertTier::NVME), std::runtime_error,
+    [](const auto& error) { return std::string(error.what()).find("GGUF_BLOCK_DIGEST_MISMATCH") == 0; });
+  BOOST_CHECK_EXCEPTION(layer.runMoe(0, input, GgufExpertTier::NVME), std::runtime_error,
     [](const auto& error) { return std::string(error.what()).find("GGUF_BLOCK_DIGEST_MISMATCH") == 0; });
 }
 #endif

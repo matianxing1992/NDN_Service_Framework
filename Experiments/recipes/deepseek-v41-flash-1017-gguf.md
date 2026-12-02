@@ -212,15 +212,23 @@ The installed runtime also needs its matching `libggml-cpu` and
 `libggml-base` shared libraries. The baseline Waf configuration leaves
 this dependency disabled.
 
-`GgufCpuExpert` consumes authenticated stage materials and token rows that
-the model router has assigned to one expert. It borrows the original
-quantized gate, up and down ranges from the existing host cache or from the
-verified direct read, then computes the GGML CPU matmuls and SwiGLU using
-the authenticated per-layer clamp. The cache budget is shared across the
-stage's expert shards. The workspace cap covers graph storage, compute
-scratch, activation buffers and the temporary direct reads. It returns an
-unweighted expert contribution. Layer routing, shared-expert computation and
-the final reduction belong to the stage runner.
+`GgufCpuExpert::runMoe` consumes authenticated stage materials and token
+rows after the layer's FFN normalization. The text router computes
+square-root softplus affinities. Bias affects expert selection. The
+router weights use the original affinities and the sealed normalization
+and scaling policy. The evaluator batches tokens that select the same
+expert, borrows its original quantized ranges from the host cache or
+verified direct read, and runs the gate/up/down GGML graph. It reduces
+contributions in each row's route order and adds the independent shared
+expert once. The routed and shared graphs use their corresponding sealed
+SwiGLU clamps. CPU temporary buffers are charged to the workspace cap and
+the routed cache budget is shared across the stage's expert shards.
+
+`ndnsf-di-gguf-expert-probe --cpu-moe INDEX PIN LAYER INPUT OUTPUT ROUTES`
+exercises the installed evaluator and writes the FP32 output and the
+per-token expert IDs and weights. It checks that direct and cached reads
+produce identical results. The attention, Engram, FFN normalization, epoch
+state and GPU work are separate stage runner responsibilities.
 
 ## Route assessment: why not GGUF -> ONNX
 
