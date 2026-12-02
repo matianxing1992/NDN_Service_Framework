@@ -2687,7 +2687,7 @@ BOOST_AUTO_TEST_CASE(RejectsForgedSameSourceAndUnsealedPipelineHandoff)
     json["source"]["canonical_graph_digest"] =
       std::string("sha256:") + std::string(64, '0');
     expectRejection(json, pipelineCatalog.source,
-                    "deepseek source graph or initializer digest differs",
+                    "deepseek source graph digest differs from the pinned catalog",
                     "forged canonical graph identity");
   }
   {
