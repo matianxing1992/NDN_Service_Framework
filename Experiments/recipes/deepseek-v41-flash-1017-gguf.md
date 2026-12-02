@@ -539,10 +539,25 @@ completed as job 315151 (see the native runner smoke section); the earlier
 ## Runner token/logits mode
 
 The standalone runner now accepts `--tokens 1,2,3` and `--logits-out FILE`,
-which lets a future NDNSF `GgufLogitsBackend` pass authenticated token ids and
-receive the final-token float logits without text tokenization in the adapter.
-It still loads the model per process; model/context reuse is a later T51 cache
-step.
+where `--logits-out` writes the final prompt token's float logits at prefill.
+The separate reference capture mode uses the pinned `b11870` CPU build and
+explicit token IDs:
+
+```bash
+ndnsf-di-gguf-runner -m "$first_shard" --tokens "$input_token_ids" -n 3 -c 64 \
+  --oracle-directory "$new_output_directory" --oracle-cut 20 \
+  --oracle-model-digest "$manifest_digest" --oracle-source-revision "$model_revision"
+```
+
+The caller verifies the shard manifest before starting the runner and passes
+its digest and frozen model revision. The runner uses greedy sampling, the
+GGUF EOS ID, and no implicit BOS. Each `epoch-N.json` uses the typed v3 oracle
+format for the full last-token logits, sampled token, `h.20`, and
+`pre_mix.20` from the preceding layer's FFN projection. Separate epoch files
+preserve the actual token dimension in prefill and decode. `complete.json`
+records the exact prompt, generated IDs, context and EOS after all observed
+epochs are written. The pinned CPU scheduler fixture exercises this capture.
+Full-model, deployed-candidate, expert and Engram comparisons remain open.
 
 ## Service-manifest shape for the transitional backend
 

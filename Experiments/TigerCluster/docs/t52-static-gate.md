@@ -102,19 +102,25 @@ Missing hop:
   sealed toolkit's file. The GGML completion can add and seal the matching
   cuBLAS pair in a new base. Device checks then have to demonstrate expert
   supply, execution and peak memory under the sealed resource profile.
+  The packed base passed its link and dependency checks in job 315365
+  (`bb6de23586a94c8ce01fcaaf488eb38c6bd01fd8bb4c86cc5caa111948b50610`).
+  Application job 315380 has reached Waf compilation using this base.
 - The independent `b11870` reference exposes a graph-evaluation callback.
   Its DeepSeek text graph names the routed IDs and weights, shared expert
   contribution, Engram rows and output, and the post-FFN hidden stream at
   each layer. At cut 20 the reference source is layer 19's `l_out` and its
   FFN pre-mix. The attention and FFN pre-mixes reuse the name `hc_pre` within
   one layer, so observation must distinguish their producer values.
-  `ndnsf-di-gguf-runner --logits-out` currently writes only the prefill
-  logits. The maintained Requester `stream_oracle` checks emitted tokens and
+  The reference runner's opt-in oracle output now records full last-token
+  logits and both cut tensors per epoch using the typed v3 schema. Its CPU
+  scheduler fixture checks prefill and two decode epochs and distinguishes
+  the FFN from an attention pre-mix with the same tensor name. The maintained
+  Requester `stream_oracle` checks emitted tokens and
   events, while `NativeEpochCoordinator::lastLogitsView` reads the final token
   row for sampling. The GGUF stage packs the cut tensors and commits an
-  opaque state handle. There is no full per-round reference and candidate
-  capture wired to the typed comparator yet. T52 requires logits, cut state
-  and lineage in addition to the token and event receipt.
+  opaque state handle. The GGUF candidate still needs capture bound to its
+  committed execution lineage. The reference and candidate require real-model
+  routing and Engram comparison alongside the cut and logits comparison.
 
 ## Gate 3 — all static issues closed
 
