@@ -969,22 +969,44 @@ validateCheckpoint(const fs::path& operation, const fs::path& referenceFile,
     const auto path = externalReceipt.at("workstation_evidence").get<std::string>();
     readExternalCpuProvider(observed, externalRequesterFile.parent_path() / path, *cpu,
                             requester, storageLimit, statisticsLimit);
-    // The numerical comparison also covers this edge, but the workstation CPU
-    // UMT5 to Tiger CUDA DiT handoff must be visible as a real NDN transfer.
-    const auto transferred = [&](const std::string& from, const std::string& to) {
-      std::set<std::string> sent, received;
-      for (const auto& [key, names] : observed.traces.at(from).sent)
-        sent.insert(names.begin(), names.end());
-      for (const auto& [key, names] : observed.traces.at(to).received)
-        received.insert(names.begin(), names.end());
-      return std::any_of(sent.begin(), sent.end(),
-                         [&](const std::string& name) { return received.count(name) != 0; });
+    // The numerical comparison also covers this edge, but both text branches
+    // must show the workstation CPU UMT5 to every CUDA DiT role transfer as a
+    // real DATA_V1 publication/reception bound to the same session and roles.
+    const auto textManifest = nativeParseJson(readFile(
+      fs::path(options.at("output_directory").get<std::string>()) / "manifest.json"));
+    const auto& textChildren = textManifest.at("children");
+    require(textChildren.size() >= 2, "missing workstation text children");
+    const auto umt5Role = mode.at("umt5").at("stages").front().front().get<std::string>();
+    const auto& ditRoles = mode.at("dit").at("stages").front();
+    const auto sessionFor = [&](const ProviderTrace& trace, const std::string& role,
+                                const std::string& request) -> std::string {
+      if (trace.calls.count({request, role})) return request;
+      const auto scoped = ExecutionAttemptKey{request, 1}.scopedSessionId();
+      require(trace.calls.count({scoped, role}) != 0, "missing text ORT session: " + role);
+      return scoped;
     };
-    bool delivered = false;
-    for (const auto& stage : mode.at("dit").at("stages"))
-      for (const auto& role : stage)
-        delivered |= transferred(identity, placement.at(role.get<std::string>()));
-    require(delivered, "missing workstation UMT5 to CUDA DiT delivery");
+    for (std::size_t branch = 0; branch < 2; ++branch) {
+      const auto& child = textChildren.at(branch);
+      require(child.at("phase") == std::string(branch == 0 ? "text/positive" : "text/negative"),
+              "unexpected workstation text child order");
+      const auto request = child.at("request_id").get<std::string>();
+      const auto& cpuTrace = observed.traces.at(identity);
+      const auto session = sessionFor(cpuTrace, umt5Role, request);
+      for (const auto& role : ditRoles) {
+        const auto ditRole = role.get<std::string>();
+        const auto& ditProvider = placement.at(ditRole).get<std::string>();
+        const auto& ditTrace = observed.traces.at(ditProvider);
+        const auto key = std::array<std::string, 3>{session, umt5Role, ditRole};
+        const auto sent = cpuTrace.sent.find(key);
+        const auto received = ditTrace.received.find(key);
+        require(sent != cpuTrace.sent.end() && received != ditTrace.received.end() &&
+                std::any_of(sent->second.begin(), sent->second.end(),
+                            [&](const std::string& name) {
+                              return received->second.count(name) != 0;
+                            }),
+                "missing workstation UMT5 to CUDA DiT delivery for " + ditRole);
+      }
+    }
   }
   const fs::path clip = options.at("output_directory").get<std::string>();
   const auto manifestWire = readFile(clip / "manifest.json");
