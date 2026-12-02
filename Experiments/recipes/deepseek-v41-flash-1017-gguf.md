@@ -293,3 +293,17 @@ This validates the real-model boundary from NDNSF `RoleExecutionContext` input
 to TensorBundle logits output. Evidence:
 `Experiments/TigerCluster/evidence/t51-ndnsf-runner-boundary/`. It remains a
 probe, not Provider role/profile selection or T52.
+
+### NDNSF provider-factory probe
+
+Job `315214` completed exit 0 in `00:00:29`. The probe registered
+`gguf-llama-serve` through `registerGgufServeBackend`, created the runner from a
+real `NativeModelRunnerSpec`, and executed a real `input_ids` bundle:
+
+```
+factory count 129280 first -4.900907 -1.034671 -1.253517
+```
+
+This matches the direct backend and `GgufLogitsRunner` values. It validates the
+maintained factory boundary, not Provider role/profile selection or T52.
+Evidence: `Experiments/TigerCluster/evidence/t51-ndnsf-factory-probe/`.

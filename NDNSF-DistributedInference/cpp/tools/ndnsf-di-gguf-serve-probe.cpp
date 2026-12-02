@@ -48,6 +48,22 @@ main(int argc, char** argv)
     bundle.expectedBytes = bundle.payload.size();
     ndnsf::di::RoleExecutionContext context;
     context.inputsByScope["tokens"] = std::move(bundle);
+    ndnsf::di::RegistryNativeModelRunnerFactory factory;
+    ndnsf::di::deepseek::registerGgufServeBackend(factory);
+    ndnsf::di::NativeModelRunnerSpec spec;
+    spec.backend = "gguf-llama-serve";
+    spec.metadata = {{"gguf_runner", argv[1]}, {"gguf_model", argv[2]},
+                     {"gguf_threads", "16"}, {"gguf_gpu_layers", "0"},
+                     {"gguf_context", "128"}};
+    const auto factoryRunner = factory.create(spec);
+    const auto factoryOutputs = factoryRunner->run(context);
+    const auto factoryDecoded = ndnsf::di::decodeTensorBundle(
+      factoryOutputs.at("logits").payload);
+    std::printf("factory count %ld first %.6f %.6f %.6f\n",
+                static_cast<long>(factoryDecoded.at(0).shape.at(0)),
+                reinterpret_cast<const float*>(factoryDecoded.at(0).payload.data())[0],
+                reinterpret_cast<const float*>(factoryDecoded.at(0).payload.data())[1],
+                reinterpret_cast<const float*>(factoryDecoded.at(0).payload.data())[2]);
     const auto outputs = runner.run(context);
     const auto decoded = ndnsf::di::decodeTensorBundle(outputs.at("logits").payload);
     std::printf("runner count %ld first %.6f %.6f %.6f\n",
@@ -56,7 +72,8 @@ main(int argc, char** argv)
                 reinterpret_cast<const float*>(decoded.at(0).payload.data())[1],
                 reinterpret_cast<const float*>(decoded.at(0).payload.data())[2]);
     return logits.size() == 129280 && second.size() == 129280 &&
-           decoded.at(0).shape.at(0) == 129280 ? 0 : 1;
+           decoded.at(0).shape.at(0) == 129280 &&
+           factoryDecoded.at(0).shape.at(0) == 129280 ? 0 : 1;
   } catch (const std::exception& error) {
     std::fprintf(stderr, "%s\n", error.what());
     return 1;
