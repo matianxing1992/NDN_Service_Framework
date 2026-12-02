@@ -72,6 +72,9 @@ public:
   std::vector<float>
   logits(const std::vector<std::int64_t>& tokens) override;
 
+  /** Kill the runner and fail any in-flight/next request. Idempotent. */
+  void cancel();
+
 private:
   struct Process;
   std::unique_ptr<Process> m_process;

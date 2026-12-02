@@ -907,6 +907,38 @@ BOOST_AUTO_TEST_CASE(ExpertSupplyServesNvmeHostAndDeviceTiers)
   BOOST_CHECK_EQUAL(device->uploads, 1u);
 }
 
+BOOST_AUTO_TEST_CASE(ServeBackendCancelUnblocksARequest)
+{
+  TempDirectory directory;
+  const auto runner = directory.path("sleep-server.py");
+  {
+    std::ofstream script(runner);
+    BOOST_REQUIRE(script);
+    script << "#!/usr/bin/env python3\n"
+              "import time\n"
+              "time.sleep(5.0)\n";
+  }
+  std::filesystem::permissions(runner, std::filesystem::perms::owner_exec |
+    std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+    std::filesystem::perm_options::add);
+  const auto model = directory.path("fake.gguf");
+  writeFile(model, makeShard({kGate}));
+  GgufServeBackend backend(runner.string(), model.string(), 1, 0, 4, 0);
+  std::exception_ptr failure;
+  std::thread request([&] {
+    try {
+      backend.logits({1});
+    } catch (...) {
+      failure = std::current_exception();
+    }
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  backend.cancel();
+  request.join();
+  BOOST_CHECK(failure != nullptr);
+  BOOST_CHECK_THROW(backend.logits({2}), std::runtime_error);
+}
+
 BOOST_AUTO_TEST_CASE(MaterialIndexFileReopensAndRejectsTampering)
 {
   TempDirectory directory;

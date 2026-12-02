@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <chrono>
 #include <thread>
+#include <atomic>
 #include <csignal>
 #include <fcntl.h>
 #include <cstdio>
@@ -211,6 +212,7 @@ struct GgufServeBackend::Process
   int output = -1;
   std::uint32_t contextTokens = 0;
   bool failed = false;
+  std::atomic<bool> cancelled{false};
   std::uint32_t timeoutMs = 0;
   std::mutex mutex;
 };
@@ -290,6 +292,8 @@ std::vector<float>
 GgufServeBackend::logits(const std::vector<std::int64_t>& tokens)
 {
   std::lock_guard<std::mutex> lock(m_process->mutex);
+  if (m_process->cancelled.load())
+    throw std::runtime_error("GGUF_SERVE_CANCELLED");
   if (m_process->failed)
     throw std::runtime_error("GGUF_SERVE_POISONED");
   if (tokens.empty())
@@ -322,6 +326,13 @@ GgufServeBackend::logits(const std::vector<std::int64_t>& tokens)
   if (!readExact(m_process->output, result.data(), result.size() * sizeof(float)))
     poison("GGUF_SERVE_READ");
   return result;
+}
+
+void
+GgufServeBackend::cancel()
+{
+  if (!m_process || m_process->cancelled.exchange(true)) return;
+  if (m_process->child > 0) kill(m_process->child, SIGKILL);
 }
 
 GgufLogitsRunner::GgufLogitsRunner(std::shared_ptr<GgufLogitsBackend> backend,
