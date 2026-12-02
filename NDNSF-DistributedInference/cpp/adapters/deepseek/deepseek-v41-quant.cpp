@@ -1,7 +1,9 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-quant.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 
 namespace ndnsf::di::deepseek {
@@ -177,9 +179,11 @@ nativeUE8M0ScaleForMaxAbs(float maxAbs)
 {
   require(std::isfinite(maxAbs) && maxAbs > 0.0f,
           "activation magnitude must be finite and positive");
-  constexpr float E4M3_MAX = 448.0f;
-  const auto exponent = std::ceil(std::log2(maxAbs / E4M3_MAX));
-  const auto biased = static_cast<int>(exponent) + 127;
+  constexpr float E4M3_MAX_INV = 1.0f / 448.0f;
+  int exponent = 0;
+  const auto fraction = std::frexp(maxAbs * E4M3_MAX_INV, &exponent);
+  require(fraction > 0.0f, "activation magnitude underflows the UE8M0 range");
+  const auto biased = exponent + 127 - (fraction == 0.5f);
   require(biased >= 1 && biased <= 254, "activation magnitude is outside the UE8M0 range");
   return static_cast<std::uint8_t>(biased);
 }
@@ -190,20 +194,19 @@ namespace {
 std::uint8_t
 encodeE4M3Nearest(float value)
 {
-  // The reference rounds by scanning the exact decode table: 255 finite codes
-  // plus signed zero. NaN (0x7F) is never produced.
-  const float clamped = std::max(-448.0f, std::min(448.0f, value));
+  // Search the positive finite codes and use the even code at a midpoint.
+  const auto clamped = std::min(448.0f, std::abs(value));
   std::uint8_t best = 0x00;
   float bestDistance = std::abs(clamped);
-  for (std::uint32_t code = 0; code <= 0xFE; ++code) {
+  for (std::uint32_t code = 1; code <= 0x7E; ++code) {
     const auto candidate = decodeE4M3Table(static_cast<std::uint8_t>(code));
     const auto distance = std::abs(candidate - clamped);
-    if (distance < bestDistance) {
+    if (distance < bestDistance || (distance == bestDistance && (code & 1) == 0)) {
       bestDistance = distance;
       best = static_cast<std::uint8_t>(code);
     }
   }
-  return best;
+  return static_cast<std::uint8_t>(best | (std::signbit(value) ? 0x80 : 0));
 }
 
 } // namespace
@@ -215,7 +218,8 @@ quantizeActivationFP8(const std::vector<float>& values, std::uint64_t rows,
   constexpr std::uint64_t block = 32;
   require(rows > 0 && columns > 0, "activation shape is empty");
   require(columns % block == 0, "activation columns must be a multiple of 32");
-  require(values.size() == rows * columns, "activation size differs from [rows, columns]");
+  require(rows <= std::numeric_limits<std::uint64_t>::max() / columns &&
+          values.size() == rows * columns, "activation size differs from [rows, columns]");
   const auto blocks = columns / block;
   DeepSeekV41QuantizedActivation result;
   result.rows = rows;
@@ -230,7 +234,7 @@ quantizeActivationFP8(const std::vector<float>& values, std::uint64_t rows,
         require(std::isfinite(value), "activation value is not finite");
         maxAbs = std::max(maxAbs, std::abs(value));
       }
-      const auto scale = nativeUE8M0ScaleForMaxAbs(maxAbs == 0.0f ? 1.0f : maxAbs);
+      const auto scale = nativeUE8M0ScaleForMaxAbs(std::max(maxAbs, 1.0e-4f));
       result.blockScales.at(row * blocks + columnBlock) = scale;
       const auto decodedScale = decodeUE8M0(scale);
       for (std::uint64_t offset = 0; offset < block; ++offset) {
@@ -248,7 +252,8 @@ dequantizeActivationFP8(const DeepSeekV41QuantizedActivation& activation)
   constexpr std::uint64_t block = 32;
   require(activation.rows > 0 && activation.columns > 0, "activation shape is empty");
   require(activation.columns % block == 0, "activation columns must be a multiple of 32");
-  require(activation.bytes.size() == activation.rows * activation.columns,
+  require(activation.rows <= std::numeric_limits<std::uint64_t>::max() / activation.columns &&
+          activation.bytes.size() == activation.rows * activation.columns,
           "activation byte count differs from the shape");
   const auto blocks = activation.columns / block;
   require(activation.blockScales.size() == activation.rows * blocks,

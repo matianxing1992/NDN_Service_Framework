@@ -247,7 +247,7 @@ BOOST_AUTO_TEST_CASE(DynamicActivationQuantizationIsBlockLocal)
 
   // A zero block still has a valid scale and round-trips exactly.
   const auto zeros = quantizeActivationFP8(std::vector<float>(32, 0.0f), 1, 32);
-  BOOST_CHECK_EQUAL(zeros.blockScales.at(0), nativeUE8M0ScaleForMaxAbs(1.0f));
+  BOOST_CHECK_EQUAL(zeros.blockScales.at(0), 105u); // ceil(log2(1e-4 / 448)) + 127
   const auto zeroDecoded = dequantizeActivationFP8(zeros);
   for (const auto value : zeroDecoded)
     BOOST_CHECK_EQUAL(value, 0.0f);
@@ -264,6 +264,21 @@ BOOST_AUTO_TEST_CASE(DynamicActivationQuantizationIsBlockLocal)
   auto broken = quantized;
   broken.blockScales.pop_back();
   BOOST_CHECK_THROW(dequantizeActivationFP8(broken), std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(DynamicActivationMatchesFrozenMagnitudeFloorAndTies)
+{
+  std::vector<float> values(64, 1.0e-5f);
+  values.at(32) = 448.0f;
+  values.at(33) = 1.1875f;
+  values.at(34) = -1.1875f;
+  const auto result = quantizeActivationFP8(values, 1, 64);
+  BOOST_REQUIRE_EQUAL(result.blockScales.size(), 2u);
+  BOOST_CHECK_EQUAL(result.blockScales.at(0), 105u);
+  BOOST_CHECK_EQUAL(result.blockScales.at(1), 127u);
+  // The midpoint between 1.125 (0x39) and 1.25 (0x3A) rounds to 0x3A.
+  BOOST_CHECK_EQUAL(result.bytes.at(33), 0x3Au);
+  BOOST_CHECK_EQUAL(result.bytes.at(34), 0xBAu);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

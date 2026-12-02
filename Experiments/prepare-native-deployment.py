@@ -1828,6 +1828,9 @@ def main(argv=None):
             explicit_inputs = (catalog, generation_options, roles)
         else:
             recipe = read_json(resources / "recipes/qwen3-0.6b-int4.json")
+        if (explicit_inputs is not None and
+                "stored_part_material_bytes" in catalog.get("publication", {})):
+            raise ValueError("DEPLOYMENT_MULTIPART_REQUIRES_PUBLISH_STORED_PREPARATION")
         assets = validate_manifest(args.asset_manifest, recipe)
         if extra:
             profile = read_json(contained_file(resources, WIRED_PROFILE))

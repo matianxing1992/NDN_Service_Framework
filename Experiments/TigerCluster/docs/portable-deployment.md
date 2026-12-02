@@ -88,7 +88,7 @@ model/quantization 改变时同步 catalog、Authority source/initializer/profil
 | spool、builder、传输副本 | allocation 内已验证的磁盘 scratch，按 actor/boot 隔离；关闭前归档必要证据 |
 | 每轮日志和结果 | 独立 operation/run/request 身份；不与可复用模型目录混用 |
 
-截至 2026-12-01，用户确认本项目在 iTiger 的 `/project/$USER` 可使用 **1 TB**。用该额度规划持久模型、SIF、Repo 和证据，部署前按当时的已用量核对剩余配额与作业峰值。其他账号或项目单独查询实际配额。作业临时空间使用下文的 `/tmp`。
+截至 2026-12-01，用户确认本项目在 iTiger 的 `/project/$USER` **当前剩余可用 1000 GB**。用该余额规划持久模型、SIF、Repo 和证据，部署前再次核对余额和同时存在的文件峰值。其他账号或项目单独查询各自配额。作业临时空间使用下文的 `/tmp`。
 
 `df` 报告文件系统容量，`cache.max_bytes` 一类配置限制应用本身的用量。账号或项目剩余配额按管理员或存储服务的报告记录。一次有界写入只验证该次写入。2024 年文档对 home 目录与 `/project` 的建议见 [Running A Model](https://github.com/itiger-cluster/itiger-cluster.github.io/wiki/Running-A-Model)。
 

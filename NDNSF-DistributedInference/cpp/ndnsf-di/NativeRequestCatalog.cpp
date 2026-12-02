@@ -677,7 +677,8 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     }
     else if (sourceConfig.contains("initializer_digest"))
       throw std::invalid_argument("pinned initializer object is missing");
-    if (model.descriptor.modelFormat == "onnx" && !canonicalSteps) {
+    if (model.descriptor.modelFormat == "onnx" && !canonicalSteps &&
+        route != CatalogRoute::DEEPSEEK_V41) {
       // Internal initializers live in the model bytes; external ones are pinned
       // above. Both need the normalized initializer identity for prepared
       // metadata and the assembly recipe.
@@ -1208,12 +1209,12 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     }
     else {
       entry.sourceGraphInspection = inspectNativeOnnxSourceGraph(source, model.descriptor, control);
-      if (entry.sourceGraphInspection->canonicalIdentity.graphDigest !=
-            model.canonicalGraphDigest ||
-          entry.sourceGraphInspection->canonicalIdentity.initializerDigest !=
-            model.canonicalInitializerDigest)
-        throw std::invalid_argument(
-          "deepseek source graph or initializer digest differs from the pinned catalog");
+      // DeepSeek always inspects the graph below. Reuse the inspection's
+      // canonical initializer identity without indexing the weights again.
+      const auto& identity = entry.sourceGraphInspection->canonicalIdentity;
+      model.canonicalInitializerDigest = identity.initializerDigest;
+      if (identity.graphDigest != model.canonicalGraphDigest)
+        throw std::invalid_argument("deepseek source graph digest differs from the pinned catalog");
       if (physicalDeepSeekRanks)
         deepseek::recordDeepSeekV41RankNodeFacts(*entry.sourceGraphInspection,
                                                 source.modelBytes, control);

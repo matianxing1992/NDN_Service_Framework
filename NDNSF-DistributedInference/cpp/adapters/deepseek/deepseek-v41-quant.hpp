@@ -100,8 +100,9 @@ struct DeepSeekV41QuantizedActivation
 };
 
 /** Reference dynamic activation quantization (C15): clamp to the E4M3 range,
- *  choose a UE8M0 scale per 32-element block, and round each element to the
- *  nearest E4M3 FN value. Columns must be a multiple of 32. */
+ *  choose a UE8M0 scale per 32-element block using the frozen model's
+ *  magnitude floor, and round to nearest-even E4M3 FN. Columns must be a
+ *  multiple of 32. */
 DeepSeekV41QuantizedActivation
 quantizeActivationFP8(const std::vector<float>& values, std::uint64_t rows,
                       std::uint64_t columns);

@@ -1179,6 +1179,11 @@ def _translate_requester(requester, network, security, controller, requester_ide
             _fail('requester.model_input.source_namespace', 'expected sha256 digest')
         if not (Path(model_input['source_directory']) / 'cache-identity.json').is_file():
             _fail('requester.model_input.source_directory', 'source cache marker is missing')
+        catalog = _object(requester.get('catalog', {}), 'requester.catalog')
+        publication = _object(catalog.get('publication', {}), 'requester.catalog.publication')
+        if 'stored_part_material_bytes' in publication:
+            _fail('requester.catalog.publication.stored_part_material_bytes',
+                  'multipart publication requires publish-stored mode')
     if mode in ('source', 'publish-stored', 'stored'):
         if requester.keys() & {'model_repository', 'encrypted_repository', 'cache_compatibility'}:
             _fail('requester.model_input', 'cannot combine model publication modes')

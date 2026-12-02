@@ -1041,7 +1041,7 @@ def test_filesystem_source_cache_uses_existing_native_requester_form(ops, deploy
     assert frozen['requester']['model_input']['mode'] == 'source-cache'
 
 
-@pytest.mark.parametrize('bad', ['prepare', 'missing-marker', 'namespace', 'publication'])
+@pytest.mark.parametrize('bad', ['prepare', 'missing-marker', 'namespace', 'publication', 'multipart'])
 def test_filesystem_source_cache_rejects_inconsistent_inputs(ops, deployment, bad):
     parser, _ = ops
     root, config = deployment
@@ -1056,7 +1056,10 @@ def test_filesystem_source_cache_rejects_inconsistent_inputs(ops, deployment, ba
         config['operation'] = 'prepare'
     if bad == 'publication':
         config['requester']['encrypted_repository'] = {'path': 'unused', 'max_bytes': 1024}
-    with pytest.raises(parser.DeploymentConfigError):
+    if bad == 'multipart':
+        config['requester']['catalog']['publication'] = {'stored_part_material_bytes': 2 << 20}
+    message = 'multipart publication requires publish-stored mode' if bad == 'multipart' else None
+    with pytest.raises(parser.DeploymentConfigError, match=message):
         parser.load_deployment(write_config(root, config))
 
 
