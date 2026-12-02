@@ -1202,6 +1202,63 @@ validateFixtureCudaBatch(const fs::path& batchFile)
 }
 
 void
+validateExternalFixture(const fs::path& allocation, const fs::path& fixtureFile,
+                        const fs::path& requesterFile)
+{
+  const auto state = oracle::readPrivateJson(allocation);
+  const auto root = allocation.parent_path();
+  const auto config = oracle::readPrivateJson(root / "configuration.json");
+  const auto external = oracle::readPrivateJson(requesterFile);
+  const auto& gpu = config.at("platform").at("slurm");
+  require(allocation.filename() == "allocation.json" &&
+          config.at("platform").at("kind") == "slurm-apptainer" &&
+          config.at("requester").empty() && config.at("nodes").size() == 1 &&
+          gpu.at("nodes") == 1 && gpu.at("gpu").at("count") == 1,
+          "external fixture requires one allocated GPU on one node");
+  for (const auto* key : {"job_id", "boot_id", "configuration_sha256", "release_sha256"})
+    require(external.at(key) == state.at(key), "unbound external fixture Requester");
+
+  const auto& requester = external.at("requester");
+  const auto& identity = requester.at("core").at("requester_identity");
+  const auto& actors = config.at("actors");
+  const auto cpu = std::find_if(actors.begin(), actors.end(), [] (const auto& actor) {
+    return actor.at("kind") == "provider" && actor.value("external", false);
+  });
+  require(cpu != actors.end() && std::count_if(actors.begin(), actors.end(), [&](const auto& actor) {
+            return actor.at("kind") == "requester" && actor.value("external", false) &&
+                   actor.at("identity") == identity;
+          }) == 1, "external fixture placement");
+  const auto& edge = state.at("service_window").at("requester_edge");
+  const std::set<std::string> reversePrefixes{config.at("network").at("group").get<std::string>(),
+    identity.get<std::string>(), cpu->at("identity").get<std::string>()};
+  require(edge.at("node") == config.at("nodes").at(0).at("id") &&
+          edge.at("face_id").get<std::uint64_t>() > 0 &&
+          edge.at("prefixes").get<std::set<std::string>>() == reversePrefixes,
+          "external fixture reverse routes");
+  auto observed = readExternalCudaDeployment(root, state, config, 64 * MIB, 64 * MIB, false, 1);
+  readExternalCpuProvider(observed,
+    fs::path(external.at("workstation_evidence").get<std::string>()), *cpu, requester,
+    64 * MIB, 64 * MIB);
+
+  const auto fixture = readJson(fixtureFile);
+  const auto& mode = fixture.at("modes").at("single");
+  const auto& placement = requester.at("fixed_placement").at("role_providers");
+  const auto& options = requester.at("wan_generation");
+  require(requester.at("test_only") == true && requester.at("test_wan_fixture_trace") == true &&
+          options.at("generation_id") == "wan-video-single" && observed.requests.size() == 9,
+          "external fixture trace profile");
+  for (const auto* key : {"latent_shape", "seed", "shift", "guidance", "text_width",
+                          "padded_video_tokens", "steps", "positive_tokens", "negative_tokens"})
+    require(options.at(key) == fixture.at(key), std::string("fixture input: ") + key);
+  validateFixtureClip(fs::path(options.at("output_directory").get<std::string>()), fixture,
+    [&](const auto& phase, const auto& receipt) {
+      verifyRoles(phase, receipt, mode, placement, observed);
+    });
+  require(observed.requests.empty(), "unmatched external fixture requests");
+  std::cout << "Wan workstation CPU and Tiger CUDA fixture verified\n";
+}
+
+void
 validate(const fs::path& operation, const fs::path& fixtureFile)
 {
   const auto state = readJson(operation);
@@ -1280,9 +1337,21 @@ main(int argc, char** argv)
       return 1;
     }
   }
+  if (argc == 7 && std::string_view(argv[1]) == "--deployment-state" &&
+      std::string_view(argv[3]) == "--fixture" && std::string_view(argv[5]) == "--external-requester") {
+    try {
+      validateExternalFixture(fs::absolute(argv[2]), fs::absolute(argv[4]), fs::absolute(argv[6]));
+      return 0;
+    }
+    catch (const std::exception& error) {
+      std::cerr << "Wan external fixture: " << error.what() << '\n';
+      return 1;
+    }
+  }
   if (argc != 5 || std::string_view(argv[1]) != "--deployment-state" ||
       std::string_view(argv[3]) != "--fixture") {
-    std::cerr << "usage: di-wan-video-oracle --deployment-state OPERATION --fixture FIXTURE\n"
+    std::cerr << "usage: di-wan-video-oracle --deployment-state OPERATION --fixture FIXTURE "
+                 "[--external-requester RECEIPT]\n"
                  "       di-wan-video-oracle --fixture-clip CLIP --fixture FIXTURE\n"
                  "       di-wan-video-oracle --fixture-cuda-batch BATCH\n"
                  "       di-wan-video-oracle --deployment-state OPERATION "
