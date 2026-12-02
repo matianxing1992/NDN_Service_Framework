@@ -90,7 +90,10 @@ def expected_shard_rows(path):
                 type(row.get("bytes")) is not int or row["bytes"] < 0 or
                 not isinstance(row.get("sha256"), str) or len(row["sha256"]) != 64):
             fail("GGUF_EXPECTED_MANIFEST_INVALID")
-        result[Path(name).name] = row
+        basename = Path(name).name
+        if basename in result:
+            fail("GGUF_EXPECTED_SHARD_AMBIGUOUS: " + basename)
+        result[basename] = row
     return result
 
 
@@ -180,8 +183,7 @@ def main(argv=None):
         if tool.is_symlink() or not tool.is_file() or not os.access(tool, os.X_OK):
             fail("GGUF_NATIVE_TOOL_INVALID: " + str(tool))
         if args.plan:
-            print(json.dumps({"shards": len(shards), "tool": str(tool),
-                              "blockCount": 40 if expected else None},
+            print(json.dumps({"shards": len(shards), "tool": str(tool)},
                              sort_keys=True))
             return 0
         receipt = prepare(args.output, shards, tool, expected)

@@ -230,6 +230,13 @@ BOOST_AUTO_TEST_CASE(IndexRejectsMalformedHeadersAndBounds)
   BOOST_CHECK_EQUAL(errorCode(write("duplicate.gguf", makeShard({kGate, kGate})))
                       .rfind("GGUF_TENSOR_DUPLICATE", 0), 0u);
 
+  auto hugeCount = makeShard({kGate});
+  const std::uint64_t huge = 1'000'000;
+  for (unsigned index = 0; index < 8; ++index)
+    hugeCount[8 + index] = static_cast<std::uint8_t>(huge >> (8 * index));
+  BOOST_CHECK_EQUAL(errorCode(write("huge-count.gguf", std::move(hugeCount)))
+                      .rfind("GGUF_TENSOR_COUNT", 0), 0u);
+
   auto truncated = makeShard({kGate});
   truncated.resize(12);
   BOOST_CHECK_EQUAL(errorCode(write("truncated.gguf", std::move(truncated)))
@@ -369,6 +376,16 @@ BOOST_AUTO_TEST_CASE(RoleClosureValidatesAllLayersAndEngram)
   BOOST_CHECK_EXCEPTION(nativeGgufRoleMaterialIndexJson({broken}),
     std::runtime_error, [](const std::runtime_error& error) {
       return std::string(error.what()).rfind("GGUF_ROLE_CLOSURE_MISSING", 0) == 0;
+    });
+
+  auto extra = tensors;
+  extra.push_back({"blk.40.attn_q.weight", {256},
+                   static_cast<std::uint32_t>(GgufTensorType::IQ2_XXS), offset});
+  const auto extraPath = directory.path("roles-extra.gguf");
+  writeFile(extraPath, makeShard(extra, false, 3, offset + 256, false, 40));
+  BOOST_CHECK_EXCEPTION(nativeGgufRoleMaterialIndexJson({extraPath}),
+    std::runtime_error, [](const std::runtime_error& error) {
+      return std::string(error.what()).rfind("GGUF_ROLE_LAYER_OUT_OF_RANGE", 0) == 0;
     });
 }
 

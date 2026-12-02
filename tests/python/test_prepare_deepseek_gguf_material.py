@@ -1,5 +1,7 @@
 """The GGUF preparation entry must seal only tool-validated local inputs."""
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -198,11 +200,22 @@ class GgufMaterialPreparationTest(unittest.TestCase):
 
     def test_plan_does_not_write(self):
         output = self.root / "material"
-        self.assertEqual(prepare.main(["--native-tool", str(self.tool),
-                                       "--output", str(output),
-                                       "--shard", str(self.shards[0]),
-                                       "--plan"]), 0)
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            self.assertEqual(prepare.main(["--native-tool", str(self.tool),
+                                           "--output", str(output),
+                                           "--shard", str(self.shards[0]),
+                                           "--plan"]), 0)
+        self.assertNotIn("blockCount", printed.getvalue())
         self.assertFalse(output.exists())
+
+    def test_expected_manifest_basename_collision_is_rejected(self):
+        manifest = self.root / "expected.json"
+        manifest.write_text(json.dumps({
+            "a/model.gguf": {"bytes": 1, "sha256": "0" * 64},
+            "b/model.gguf": {"bytes": 1, "sha256": "1" * 64}}))
+        with self.assertRaisesRegex(ValueError, "GGUF_EXPECTED_SHARD_AMBIGUOUS"):
+            prepare.expected_shard_rows(manifest)
 
 
 if __name__ == "__main__":

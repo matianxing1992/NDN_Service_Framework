@@ -31,6 +31,24 @@ fail(const std::string& code, const std::string& detail = {})
   throw std::runtime_error(detail.empty() ? code : code + ": " + detail);
 }
 
+std::uint64_t
+parseUnsigned(const std::string& text, const char* code)
+{
+  if (text.empty() || text.front() < '0' || text.front() > '9')
+    fail(code);
+  try {
+    std::size_t consumed = 0;
+    const auto value = std::stoull(text, &consumed);
+    if (consumed != text.size())
+      fail(code);
+    return value;
+  } catch (const std::runtime_error&) {
+    throw;
+  } catch (...) {
+    fail(code);
+  }
+}
+
 class Reader
 {
 public:
@@ -389,9 +407,11 @@ nativeReadGgufShardIndex(const std::filesystem::path& path)
     fail("GGUF_VERSION", std::to_string(index.version));
   const auto tensorCount = reader.readNumber<std::uint64_t>();
   const auto metadataCount = reader.readNumber<std::uint64_t>();
-  if (tensorCount > MAX_TENSORS)
+  // Bound allocation by the actual file size before reserving: a tiny file
+  // cannot honestly contain a million tensor or metadata entries.
+  if (tensorCount > MAX_TENSORS || tensorCount > reader.size() / 24 + 1)
     fail("GGUF_TENSOR_COUNT");
-  if (metadataCount > MAX_METADATA)
+  if (metadataCount > MAX_METADATA || metadataCount > reader.size() / 16 + 1)
     fail("GGUF_METADATA_COUNT");
   index.metadataCount = metadataCount;
   for (std::uint64_t entry = 0; entry < metadataCount; ++entry) {
@@ -414,17 +434,8 @@ nativeReadGgufShardIndex(const std::filesystem::path& path)
   }
   const auto alignmentEntry = index.metadata.find("general.alignment");
   if (alignmentEntry != index.metadata.end()) {
-    std::uint64_t alignment = 0;
-    try {
-      std::size_t consumed = 0;
-      alignment = std::stoull(alignmentEntry->second, &consumed);
-      if (consumed != alignmentEntry->second.size())
-        fail("GGUF_ALIGNMENT_INVALID");
-    } catch (const std::runtime_error&) {
-      throw;
-    } catch (...) {
-      fail("GGUF_ALIGNMENT_INVALID");
-    }
+    const auto alignment = parseUnsigned(alignmentEntry->second,
+                                         "GGUF_ALIGNMENT_INVALID");
     if (alignment == 0 || alignment > (std::uint64_t{1} << 31))
       fail("GGUF_ALIGNMENT_INVALID");
     index.alignment = alignment;
@@ -493,11 +504,9 @@ nativeClassifyGgufTensors(const GgufShardIndex& index)
       else {
         std::uint64_t layer = 0;
         try {
-          std::size_t consumed = 0;
-          layer = std::stoull(tensor.name.substr(layerStart, dot - layerStart), &consumed);
-          if (consumed != dot - layerStart)
-            throw std::invalid_argument("layer");
-        } catch (...) {
+          layer = parseUnsigned(tensor.name.substr(layerStart, dot - layerStart),
+                                "GGUF_LAYER_INVALID");
+        } catch (const std::exception&) {
           role.role = "unclassified." + tensor.name;
         }
         if (role.role.empty()) {
@@ -693,19 +702,12 @@ nativeGgufRoleMaterialIndexJson(const std::vector<std::filesystem::path>& shards
     const auto index = nativeReadGgufShardIndex(path);
     const auto block = index.metadata.find("deepseek41.block_count");
     if (block != index.metadata.end()) {
-      try {
-        std::size_t consumed = 0;
-        const auto value = std::stoull(block->second, &consumed);
-        if (consumed != block->second.size() || value == 0 || value > 1024)
-          fail("GGUF_ROLE_BLOCK_COUNT");
-        if (blockCount != 0 && blockCount != value)
-          fail("GGUF_ROLE_BLOCK_COUNT_MISMATCH");
-        blockCount = value;
-      } catch (const std::runtime_error&) {
-        throw;
-      } catch (...) {
+      const auto value = parseUnsigned(block->second, "GGUF_ROLE_BLOCK_COUNT");
+      if (value == 0 || value > 1024)
         fail("GGUF_ROLE_BLOCK_COUNT");
-      }
+      if (blockCount != 0 && blockCount != value)
+        fail("GGUF_ROLE_BLOCK_COUNT_MISMATCH");
+      blockCount = value;
     }
     for (const auto& role : nativeClassifyGgufTensors(index)) {
       auto& group = roles[role.role];
@@ -736,6 +738,17 @@ nativeGgufRoleMaterialIndexJson(const std::vector<std::filesystem::path>& shards
                             "fixed.engram"}) {
     if (!roles.count(fixed))
       fail("GGUF_ROLE_CLOSURE_MISSING", fixed);
+  }
+  for (const auto& [role, group] : roles) {
+    if (role.rfind("layer.", 0) != 0)
+      continue;
+    const auto dot = role.find('.', 6);
+    if (dot == std::string::npos)
+      fail("GGUF_ROLE_LAYER_INVALID", role);
+    const auto layer = parseUnsigned(role.substr(6, dot - 6),
+                                     "GGUF_ROLE_LAYER_INVALID");
+    if (layer >= blockCount)
+      fail("GGUF_ROLE_LAYER_OUT_OF_RANGE", role);
   }
   bool hasEngramLayer = false;
   for (const auto& [role, group] : roles) {
