@@ -236,3 +236,18 @@ first logits: -4.900907 -1.0346713 -1.2535169
 vector. Raw evidence:
 `Experiments/TigerCluster/evidence/t51-runner-serve-smoke/`.
 This validates the serve transport, not an NDNSF Provider execution or T52.
+
+### Two-request serve smoke
+
+Slurm `315193` on `itiger01` completed exit 0 in `00:00:15` (warm page cache).
+One process received two token lines and returned:
+
+```
+output bytes: 1034248
+count1: 129280
+count2: 129280
+```
+
+`1034248 = 2 * (4 + 129280 * 4)`, so both requests produced complete responses
+from the same loaded model. Raw evidence:
+`Experiments/TigerCluster/evidence/t51-runner-serve2-smoke/`.
