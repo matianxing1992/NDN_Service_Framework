@@ -51,7 +51,7 @@ def add_u64(buffer, value):
     buffer += struct.pack("<Q", value)
 
 
-def synthetic_full_shard(path):
+def synthetic_full_shard(path, drop_routed_layer=None):
     """One 40-layer shard with the required role closure and tiny tensors."""
     tensors = []
     offset = 0
@@ -65,7 +65,8 @@ def synthetic_full_shard(path):
     add("per_layer_token_embd.weight", 20, [32], 18)
     for layer in range(40):
         add(f"blk.{layer}.attn_q.weight", 16, [256], 66)
-        add(f"blk.{layer}.ffn_gate_exps.weight", 16, [256], 66)
+        if layer != drop_routed_layer:
+            add(f"blk.{layer}.ffn_gate_exps.weight", 16, [256], 66)
         add(f"blk.{layer}.ffn_gate_shexp.weight", 16, [256], 66)
         if layer in (1, 14):
             add(f"blk.{layer}.engram_gate.weight", 16, [256], 66)
@@ -154,6 +155,29 @@ class GgufMaterialPreparationTest(unittest.TestCase):
         expected = {self.shards[0].name: {"bytes": 999999, "sha256": "0" * 64}}
         with self.assertRaisesRegex(ValueError, "GGUF_SHARD_SIZE_MISMATCH"):
             prepare.prepare(self.root / "other", self.shards, self.tool, expected)
+
+    @unittest.skipUnless(os.environ.get("NDNSF_GGUF_TOOL"),
+                         "set NDNSF_GGUF_TOOL to an ndnsf-di-gguf-index binary")
+    def test_real_native_tool_rejects_truncated_and_wrong_role_shards(self):
+        tool = os.environ["NDNSF_GGUF_TOOL"]
+        truncated = self.root / "truncated.gguf"
+        synthetic_full_shard(truncated)
+        truncated.write_bytes(truncated.read_bytes()[:64])
+        with self.assertRaisesRegex(ValueError, "GGUF_NATIVE_TOOL_FAILED"):
+            prepare.prepare(self.root / "truncated-out", [truncated], tool)
+        self.assertFalse((self.root / "truncated-out").exists())
+
+        wrong_role = self.root / "wrong-role.gguf"
+        synthetic_full_shard(wrong_role, drop_routed_layer=7)
+        with self.assertRaisesRegex(ValueError, "GGUF_NATIVE_TOOL_FAILED"):
+            prepare.prepare(self.root / "wrong-role-out", [wrong_role], tool)
+        self.assertFalse((self.root / "wrong-role-out").exists())
+
+        corrupt = self.root / "corrupt.gguf"
+        corrupt.write_bytes(b"XXXX" + b"\0" * 128)
+        with self.assertRaisesRegex(ValueError, "GGUF_NATIVE_TOOL_FAILED"):
+            prepare.prepare(self.root / "corrupt-out", [corrupt], tool)
+        self.assertFalse((self.root / "corrupt-out").exists())
 
     @unittest.skipUnless(os.environ.get("NDNSF_GGUF_TOOL"),
                          "set NDNSF_GGUF_TOOL to an ndnsf-di-gguf-index binary")
