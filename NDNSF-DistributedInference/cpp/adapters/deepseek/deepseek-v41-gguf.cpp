@@ -727,26 +727,33 @@ nativeReadGgufMaterialIndexFile(const std::filesystem::path& indexFile)
   } catch (const std::exception&) {
     fail("GGUF_INDEX_JSON", indexFile.string());
   }
-  if (!document.is_object() ||
-      document.at("schema").get<std::string>() != "ndnsf-di-gguf-material-index-v1" ||
-      !document.at("shards").is_array())
-    fail("GGUF_INDEX_SCHEMA", indexFile.string());
-  std::vector<std::filesystem::path> shards;
-  for (const auto& entry : document.at("shards")) {
-    if (!entry.is_object() || !entry.at("path").is_string())
+  try {
+    if (!document.is_object() ||
+        document.at("schema").get<std::string>() != "ndnsf-di-gguf-material-index-v1" ||
+        !document.at("shards").is_array())
       fail("GGUF_INDEX_SCHEMA", indexFile.string());
-    shards.emplace_back(entry.at("path").get<std::string>());
-  }
-  if (shards.empty())
+    std::vector<std::filesystem::path> shards;
+    for (const auto& entry : document.at("shards")) {
+      if (!entry.is_object() || !entry.at("path").is_string())
+        fail("GGUF_INDEX_SCHEMA", indexFile.string());
+      shards.emplace_back(entry.at("path").get<std::string>());
+    }
+    if (shards.empty())
+      fail("GGUF_INDEX_SCHEMA", indexFile.string());
+    const auto regenerated = ndnsf::di::nativeParseJson(nativeGgufMaterialIndexJson(shards), 64);
+    if (!(regenerated == document))
+      fail("GGUF_INDEX_MISMATCH", indexFile.string());
+    std::vector<GgufShardIndex> result;
+    result.reserve(shards.size());
+    for (const auto& shard : shards)
+      result.push_back(nativeReadGgufShardIndex(shard));
+    return result;
+  } catch (const std::exception& error) {
+    const std::string message = error.what();
+    if (message.rfind("GGUF_", 0) == 0)
+      throw;
     fail("GGUF_INDEX_SCHEMA", indexFile.string());
-  const auto regenerated = ndnsf::di::nativeParseJson(nativeGgufMaterialIndexJson(shards), 64);
-  if (!(regenerated == document))
-    fail("GGUF_INDEX_MISMATCH", indexFile.string());
-  std::vector<GgufShardIndex> result;
-  result.reserve(shards.size());
-  for (const auto& shard : shards)
-    result.push_back(nativeReadGgufShardIndex(shard));
-  return result;
+  }
 }
 
 

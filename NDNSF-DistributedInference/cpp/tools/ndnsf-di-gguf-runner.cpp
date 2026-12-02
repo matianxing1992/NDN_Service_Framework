@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -64,8 +65,35 @@ piece(const llama_vocab* vocab, llama_token token)
   char buffer[256];
   const auto length = llama_token_to_piece(vocab, token, buffer, sizeof(buffer), 0, false);
   if (length < 0)
-    return {};
+    throw std::runtime_error("llama_token_to_piece failed");
   return std::string(buffer, static_cast<std::size_t>(length));
+}
+
+void
+appendJsonString(std::string& output, const std::string& text)
+{
+  output += '"';
+  for (const auto character : text) {
+    const auto value = static_cast<unsigned char>(character);
+    switch (character) {
+    case '"': output += "\\\""; break;
+    case '\\': output += "\\\\"; break;
+    case '\b': output += "\\b"; break;
+    case '\f': output += "\\f"; break;
+    case '\n': output += "\\n"; break;
+    case '\r': output += "\\r"; break;
+    case '\t': output += "\\t"; break;
+    default:
+      if (value < 0x20) {
+        char escaped[7];
+        std::snprintf(escaped, sizeof(escaped), "\\u%04x", value);
+        output += escaped;
+      } else {
+        output += character;
+      }
+    }
+  }
+  output += '"';
 }
 
 } // namespace
@@ -147,13 +175,15 @@ main(int argc, char** argv)
     }
     std::string text;
     for (const auto token : generated) text += piece(vocab, token);
-    std::printf("{\"text\":\"");
-    for (const auto character : text) {
-      if (character == '"' || character == '\\') std::printf("\\%c", character);
-      else if (character == '\n') std::printf("\\n");
-      else std::putchar(character);
+    std::string json = "{\"text\":";
+    appendJsonString(json, text);
+    json += ",\"tokens\":[";
+    for (std::size_t index = 0; index < generated.size(); ++index) {
+      if (index) json += ',';
+      json += std::to_string(generated[index]);
     }
-    std::printf("\",\"tokens\":[");
+    json += "],\"promptTokens\":" + std::to_string(count) + "}\n";
+    std::fwrite(json.data(), 1, json.size(), stdout);
     for (std::size_t index = 0; index < generated.size(); ++index)
       std::printf("%s%d", index ? "," : "", generated[index]);
     std::printf("],\"promptTokens\":%d}\n", count);
