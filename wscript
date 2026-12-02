@@ -1133,6 +1133,7 @@ def build(bld):
                         'NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-engram.cpp',
                         'NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-indexer.cpp',
                         'NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-kv-compressor.cpp',
+                        'NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-stage.cpp',
                         'NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-swa.cpp'],
                 includes=['.', 'ndn-service-framework'],
                 use=di_compile_use + ' GGML_CPU_EXPERT',

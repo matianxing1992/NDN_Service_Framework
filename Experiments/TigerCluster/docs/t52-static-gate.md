@@ -48,8 +48,11 @@ Available real evidence:
   per-query visibility, selects candidate blocks at 20, restricts the
   refinement at 24, and verifies the source of a shared top-k selection.
   An installed layer-2 run composes compression, index selection, and one
-  attention reduction over the window and selected rows. Pipeline-range
-  execution, stage KV commit and protected token history remain open.
+  attention reduction over the window and selected rows.
+- `GgufCpuStage` now connects the authenticated CPU layer range. The local
+  C++ fixture checks embedding through logits, closed pipeline boundaries,
+  per-chunk commits and retry after a final-weight digest error.
+  Protected token transport and Provider factory registration remain open.
 
 Missing hop:
 

@@ -8,6 +8,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-indexer.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-kv-compressor.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-layer.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-stage.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-swa.hpp"
 #endif
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ModelPreparationCache.hpp"
@@ -1755,6 +1756,126 @@ BOOST_AUTO_TEST_CASE(CpuAttentionCombinesWindowAndCompressedRowsUsingOneSoftmax)
   BOOST_CHECK_EXCEPTION(attention.run(0, 1, negative, first.nextState, {}, &compressed),
                         std::runtime_error, isError("GGUF_CPU_SWA_NUMERICS"));
   BOOST_CHECK_EQUAL(first.nextState.nextPosition(), 1u);
+}
+
+BOOST_AUTO_TEST_CASE(CpuStageRunsClosedRangesAndRollsBackAfterOutputFailure)
+{
+  TempDirectory directory;
+  const auto metadata = directory.path("metadata.gguf");
+  const auto weights = directory.path("weights.gguf");
+  const auto output = directory.path("output.gguf");
+  writeFile(metadata, makePipelineMetadata({2, 2, 0}, {0}, {0}, -1, {}, true, false, true, true));
+  constexpr std::size_t WIDTH = 32;
+  std::vector<TensorSpec> tensors;
+  std::size_t dataBytes = 0;
+  const auto add = [&](std::string name, std::vector<std::uint64_t> shape) {
+    const auto elements = std::accumulate(shape.begin(), shape.end(), std::uint64_t{1},
+                                          std::multiplies<>{});
+    tensors.push_back({std::move(name), std::move(shape), 0, dataBytes});
+    dataBytes += (elements * sizeof(float) + 31) / 32 * 32;
+  };
+  for (const auto layer : {0, 1, 2}) {
+    const auto base = "blk." + std::to_string(layer) + ".";
+    for (const auto proj : {"gate", "up", "down"}) {
+      add(base + "ffn_" + proj + "_exps.weight", {WIDTH, WIDTH, 2});
+      add(base + "ffn_" + proj + "_shexp.weight", {WIDTH, WIDTH});
+    }
+    add(base + "ffn_gate_inp.weight", {WIDTH, 2});
+    add(base + "exp_probs_b.bias", {2});
+    for (const auto side : {"attn", "ffn"}) {
+      add(base + "hc_" + side + "_fn.weight", {4 * WIDTH, 24});
+      add(base + "hc_" + side + "_scale.weight", {3});
+      add(base + "hc_" + side + "_base.weight", {24});
+      add(base + side + "_norm.weight", {WIDTH});
+    }
+    add(base + "attn_q_a.weight", {WIDTH, 8});
+    add(base + "attn_q_a_norm.weight", {8});
+    add(base + "attn_q_b.weight", {8, 2 * WIDTH});
+    add(base + "attn_kv.weight", {WIDTH, WIDTH});
+    add(base + "attn_kv_a_norm.weight", {WIDTH});
+    add(base + "attn_sinks.weight", {2});
+    add(base + "attn_output_a.weight", {WIDTH, 16});
+    add(base + "attn_output_b.weight", {16, WIDTH});
+  }
+  add("blk.0.attn_compressor_kv.weight", {WIDTH, WIDTH});
+  add("blk.0.attn_compressor_gate.weight", {WIDTH, WIDTH});
+  add("blk.0.attn_compressor_norm.weight", {WIDTH});
+  add("blk.0.indexer.attn_k.weight", {WIDTH, WIDTH});
+  add("blk.0.indexer.k_norm.weight", {WIDTH});
+  add("blk.0.indexer.attn_q_b.weight", {8, 2 * WIDTH});
+  add("blk.0.indexer.proj.weight", {WIDTH, 2});
+  add("token_embd.weight", {WIDTH, 3});
+  auto weightBytes = makeShard(tensors, false, 3, dataBytes);
+  const auto store = [](auto& bytes, std::size_t offset, float value) {
+    std::memcpy(bytes.data() + offset, &value, sizeof(value));
+  };
+  const auto embedding = weightBytes.size() - dataBytes + tensors.back().offset;
+  store(weightBytes, embedding, 1.0f);
+  store(weightBytes, embedding + (WIDTH + 1) * sizeof(float), 2.0f);
+  store(weightBytes, embedding + 2 * WIDTH * sizeof(float), 1.0f);
+  store(weightBytes, embedding + (2 * WIDTH + 1) * sizeof(float), -1.0f);
+  writeFile(weights, weightBytes);
+  constexpr std::size_t HEAD_BYTES = 4 * WIDTH * sizeof(float);
+  auto headBytes = makeShard({{"output.weight", {WIDTH, 3}, 0, 0},
+                              {"output_norm.weight", {WIDTH}, 0, 3 * WIDTH * sizeof(float)}},
+                             false, 3, HEAD_BYTES);
+  const auto headBase = headBytes.size() - HEAD_BYTES;
+  store(headBytes, headBase, 1.0f);
+  store(headBytes, headBase + (WIDTH + 1) * sizeof(float), 1.0f);
+  store(headBytes, headBase + 2 * WIDTH * sizeof(float), -1.0f);
+  store(headBytes, headBase + (2 * WIDTH + 1) * sizeof(float), 1.0f);
+  for (std::size_t i = 0; i < WIDTH; ++i)
+    store(headBytes, headBase + (3 * WIDTH + i) * sizeof(float), 1.0f);
+  writeFile(output, headBytes);
+  const auto index = directory.path("index.json");
+  const auto inventory = nativeGgufMaterialIndexJson({metadata, weights, output});
+  std::ofstream(index) << inventory;
+  const auto pin = nativePlanningDigest(inventory);
+  const auto material = [&](std::uint64_t begin, std::uint64_t end) {
+    auto role = std::make_shared<NativeSelectionRoleV3>();
+    role->adapterId = "deepseek-v41";
+    role->layerBegin = begin;
+    role->layerEnd = end;
+    role->ggufMaterialIndexDigest = pin;
+    return std::make_shared<const GgufPipelineMaterials>(GgufPipelineMaterials{
+      role, nativeOpenPinnedGgufMaterialIndexFile(index, pin)});
+  };
+  GgufCpuStageLimits limits{8, 1U << 20, 1U << 20, 4U << 20, 4U << 20,
+                            4U << 20, 4U << 20, 4U << 20, 4U << 20, 2};
+  const auto whole = material(0, 3);
+  GgufCpuStage full(whole, limits), retry(whole, limits);
+  GgufCpuStage first(material(0, 2), limits), last(material(2, 3), limits);
+  const auto all = full.run(0, {0, 1, 2}, {});
+  const auto root = std::sqrt(32.0f);
+  const std::array<float, 9> expected{root, 0, -root, 0, root, root, 4, -4, -8};
+  BOOST_REQUIRE_EQUAL(all.logits.size(), expected.size());
+  for (std::size_t i = 0; i < expected.size(); ++i)
+    BOOST_CHECK_SMALL(all.logits[i] - expected[i], 1e-5f);
+
+  const auto prefill = retry.run(0, {0}, {});
+  headBytes.back() ^= 1;
+  writeFile(output, headBytes);
+  BOOST_CHECK_EXCEPTION(retry.run(1, {1}, {}), std::runtime_error, [](const auto& error) {
+    return std::string(error.what()).find("GGUF_BLOCK_DIGEST_MISMATCH") == 0;
+  });
+  headBytes.back() ^= 1;
+  writeFile(output, headBytes);
+  const auto decoded = retry.run(1, {1, 2}, {});
+  BOOST_CHECK(std::equal(prefill.logits.begin(), prefill.logits.end(), all.logits.begin()));
+  BOOST_CHECK(std::equal(decoded.logits.begin(), decoded.logits.end(), all.logits.begin() + 3));
+  BOOST_CHECK_THROW(retry.run(1, {1, 2}, {}), std::invalid_argument);
+
+  for (std::uint32_t id = 0; id < 3; ++id) {
+    auto outgoing = first.run(id, {id}, {});
+    BOOST_CHECK_EQUAL(outgoing.boundary.hidden.size(), 4 * WIDTH);
+    BOOST_CHECK_EQUAL(outgoing.boundary.preMix.size(), 4u);
+    const auto final = last.run(id, {id}, std::move(outgoing.boundary));
+    BOOST_CHECK(std::equal(final.logits.begin(), final.logits.end(), all.logits.begin() + id * 3));
+  }
+  limits.stateBytes = 1;
+  BOOST_CHECK_EXCEPTION(GgufCpuStage(whole, limits), std::runtime_error, [](const auto& error) {
+    return std::string(error.what()) == "GGUF_CPU_STAGE_STATE_BUDGET";
+  });
 }
 #endif
 

@@ -318,6 +318,22 @@ The diagnostic can exercise a layer which owns both the compressor and index:
 ndnsf-di-gguf-expert-probe --cpu-compressed-attention INDEX PIN LAYER OUTPUT CHUNK [CHUNK...]
 ```
 
+`GgufCpuStage` owns one sequence on a closed CPU layer range. Layer zero
+reads verified embedding rows and replicates them across the four mHC
+streams. Interior stages take the previous hidden and FFN pre-mix.
+At each layer the stage supplies the Engram tail and runs the existing
+decoder with its attention callback. A verified compressor owner appends
+completed rows to its reserved prefix. Index selections stay local to the
+current chunk. The final stage collapses the last FFN pre-mix, applies
+the output RMS norm and projects logits.
+
+The stage reserves compressed prefixes against `stateBytes` for the
+configured `contextTokens`. The same bound includes both old and proposed
+window/partial states. A failed layer, final projection or cancellation
+truncates speculative appends and leaves the cursor at the previous chunk.
+The Provider factory and cross-Provider epoch transport still need to bind
+this stage to the protected execution plan.
+
 ## Route assessment: why not GGUF -> ONNX
 
 Checked 2026-12-02 against maintained sources:
