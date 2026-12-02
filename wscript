@@ -1360,6 +1360,13 @@ def build(bld):
                     cxxflags=['-std=c++17'], rpath=[bld.env.LIBDIR],
                     linkflags=['-Wl,-rpath,$ORIGIN/../lib'], install_path='${BINDIR}')
 
+        bld.program(name='ndnsf-di-gguf-index', target='ndnsf-di-gguf-index',
+                    source=['NDNSF-DistributedInference/cpp/adapters/deepseek/ndnsf-di-gguf-index.cpp'],
+                    includes=['.'], use='ndnsf-distributed-inference ndn-service-framework '
+                        'NDN_CXX NDN_SVS BOOST NAC-ABE NDNSD OPENSSL DL',
+                    cxxflags=['-std=c++17'], rpath=[bld.env.LIBDIR],
+                    linkflags=['-Wl,-rpath,$ORIGIN/../lib'], install_path='${BINDIR}')
+
     if bld._ndnsf_default_scope:
         # Select installable products and metadata, retaining every test target
         # for explicit --targets=NAME or --targets=* qualification.
