@@ -193,4 +193,36 @@ GgufLogitsRunner::run(const RoleExecutionContext& context)
   return {{m_logitsOutputName, std::move(bundle)}};
 }
 
+void
+registerGgufProcessBackend(RegistryNativeModelRunnerFactory& factory)
+{
+  factory.registerBackend("gguf-llama-process",
+    [](const NativeModelRunnerSpec& spec) -> std::shared_ptr<NativeModelRunner> {
+      const auto runner = spec.metadata.find("gguf_runner");
+      const auto model = spec.metadata.find("gguf_model");
+      if (runner == spec.metadata.end() || model == spec.metadata.end())
+        throw std::runtime_error("GGUF_PROCESS_METADATA_MISSING");
+      auto threads = std::uint32_t{8};
+      auto gpuLayers = std::int32_t{0};
+      if (const auto entry = spec.metadata.find("gguf_threads");
+          entry != spec.metadata.end())
+        threads = static_cast<std::uint32_t>(std::stoul(entry->second));
+      if (const auto entry = spec.metadata.find("gguf_gpu_layers");
+          entry != spec.metadata.end())
+        gpuLayers = static_cast<std::int32_t>(std::stol(entry->second));
+      auto tokenInput = std::string{"input_ids"};
+      auto logitsOutput = std::string{"logits"};
+      if (const auto entry = spec.metadata.find("token_input");
+          entry != spec.metadata.end())
+        tokenInput = entry->second;
+      if (const auto entry = spec.metadata.find("logits_output");
+          entry != spec.metadata.end())
+        logitsOutput = entry->second;
+      auto backend = std::make_shared<GgufProcessBackend>(
+        runner->second, model->second, threads, gpuLayers);
+      return std::make_shared<GgufLogitsRunner>(std::move(backend),
+                                                tokenInput, logitsOutput);
+    });
+}
+
 } // namespace ndnsf::di::deepseek

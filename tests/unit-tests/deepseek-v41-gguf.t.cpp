@@ -558,6 +558,54 @@ BOOST_AUTO_TEST_CASE(ProcessBackendReadsLogitsFile)
   BOOST_CHECK_CLOSE(values[2], 3.0f, 0.001f);
 }
 
+BOOST_AUTO_TEST_CASE(ProcessBackendRegistersInTheRunnerFactory)
+{
+  TempDirectory directory;
+  const auto runnerPath = directory.path("fake-runner.sh");
+  {
+    std::ofstream script(runnerPath);
+    BOOST_REQUIRE(script);
+    script << "#!/bin/sh\n"
+              "out=\"\"\n"
+              "while [ $# -gt 0 ]; do\n"
+              "  if [ \"$1\" = \"--logits-out\" ]; then out=\"$2\"; fi\n"
+              "  shift\n"
+              "done\n"
+              "[ -n \"$out\" ] || exit 3\n"
+              "printf '\\000\\000\\200?\\000\\000\\000@\\000\\000@@' > \"$out\"\n";
+  }
+  std::filesystem::permissions(runnerPath, std::filesystem::perms::owner_exec |
+    std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+    std::filesystem::perm_options::add);
+  const auto modelPath = directory.path("fake.gguf");
+  writeFile(modelPath, makeShard({kGate}));
+  RegistryNativeModelRunnerFactory factory;
+  registerGgufProcessBackend(factory);
+  NativeModelRunnerSpec spec;
+  spec.backend = "gguf-llama-process";
+  spec.metadata = {{"gguf_runner", runnerPath.string()},
+                   {"gguf_model", modelPath.string()},
+                   {"gguf_threads", "1"},
+                   {"gguf_gpu_layers", "0"}};
+  const auto runner = factory.create(spec);
+  BOOST_REQUIRE(runner != nullptr);
+  NamedTensor input;
+  input.name = "input_ids";
+  input.elementType = TensorElementType::Int64;
+  input.shape = {3};
+  input.payload.resize(3 * sizeof(std::int64_t));
+  const std::int64_t tokens[] = {1, 2, 3};
+  std::memcpy(input.payload.data(), tokens, sizeof(tokens));
+  RoleExecutionContext context;
+  TensorBundle bundle;
+  bundle.name = "input_ids";
+  bundle.payload = encodeTensorBundle({input});
+  bundle.expectedBytes = bundle.payload.size();
+  context.inputsByScope["tokens"] = bundle;
+  const auto outputs = runner->run(context);
+  BOOST_REQUIRE_EQUAL(outputs.count("logits"), 1u);
+}
+
 BOOST_AUTO_TEST_CASE(MaterialIndexFileReopensAndRejectsTampering)
 {
   TempDirectory directory;

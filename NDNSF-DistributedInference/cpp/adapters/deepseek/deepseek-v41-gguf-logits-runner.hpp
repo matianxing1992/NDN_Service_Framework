@@ -66,6 +66,14 @@ private:
   std::string m_logitsOutputName;
 };
 
+/** Register the transitional GGUF process backend under `gguf-llama-process`.
+ *
+ * Required metadata: `gguf_runner` and `gguf_model`. Optional: `gguf_threads`,
+ * `gguf_gpu_layers`, `token_input`, `logits_output`.
+ */
+void
+registerGgufProcessBackend(RegistryNativeModelRunnerFactory& factory);
+
 } // namespace ndnsf::di::deepseek
 
 #endif // NDNSF_DI_ADAPTERS_DEEPSEEK_DEEPSEEK_V41_GGUF_LOGITS_RUNNER_HPP
