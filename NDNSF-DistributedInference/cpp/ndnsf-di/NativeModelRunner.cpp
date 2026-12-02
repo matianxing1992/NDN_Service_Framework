@@ -493,7 +493,8 @@ RegistryNativeModelRunnerFactory::create(const NativeModelRunnerSpec& spec) cons
       auto child = spec;
       child.entryContract.reset();
       child.role = entry.entryId;
-      child.deferDependencyInputWarmup = (sourceProgram || canonicalEntries) &&
+      child.deferDependencyInputWarmup =
+        (canonicalEntries || (sourceProgram && spec.backend != "onnxruntime-cuda")) &&
         std::find(spec.dependencyInputWarmupEntries.begin(),
                   spec.dependencyInputWarmupEntries.end(), entry.entryId) !=
         spec.dependencyInputWarmupEntries.end();

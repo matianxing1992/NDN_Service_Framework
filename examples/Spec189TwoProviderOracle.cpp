@@ -889,6 +889,9 @@ validateGpuExecution(const NativeJson& row, const StatisticsRows& source, unsign
   const auto admittedModel = row.at("admittedModelDigest").get<std::string>();
   const auto admittedArtifact = row.at("admittedArtifactDigest").get<std::string>();
   const auto artifact = evidence.artifactDigests.find(role);
+  const auto expectedEntries = row.value("sealedComputeEntries", std::vector<std::string>{});
+  const bool warmupAccepted = evidence.warmupCompleted ||
+    (evidence.warmupDeferredDependencyInput && !expectedEntries.empty());
   if (admittedModel.empty() || admittedArtifact.empty() || evidence.modelDigest != admittedModel ||
       artifact == evidence.artifactDigests.end() || artifact->second != admittedArtifact)
     chainFailure("deployment-gpu-model-binding");
@@ -897,7 +900,7 @@ validateGpuExecution(const NativeJson& row, const StatisticsRows& source, unsign
   if (native == receipt.at("launches").end() || ordinal >= admitted.size() ||
       evidence.runnerKind != ndnsf::di::RunnerKind::OnnxRuntimeCuda || !evidence.realCompute ||
       evidence.deviceKind != "cuda" || evidence.cpuFallbackUsed || !evidence.loadCompleted ||
-      !evidence.warmupCompleted || !evidence.executionCompleted || evidence.exactForwardCacheHit ||
+      !warmupAccepted || !evidence.executionCompleted || evidence.exactForwardCacheHit ||
       evidence.gpuIdentitySource != "cuda-runtime-pci+driver-uuid" ||
       evidence.gpuUuid != admitted.at(ordinal) || evidence.gpuUuids != std::vector<std::string>{evidence.gpuUuid} ||
       evidence.cudaVisibleDevices != receipt.at("gpu_visibility").get<std::string>() ||
@@ -918,7 +921,6 @@ validateGpuExecution(const NativeJson& row, const StatisticsRows& source, unsign
     }
     return false;
   };
-  const auto expectedEntries = row.value("sealedComputeEntries", std::vector<std::string>{});
   const std::set<std::string> expected(expectedEntries.begin(), expectedEntries.end());
   if (expected.size() != expectedEntries.size() || expected.count("") != 0)
     chainFailure("deployment-gpu-entry-contract");
@@ -2529,7 +2531,7 @@ struct DeepSeekHostIntegerAggregate
 {
   std::vector<ndnsf::di::ExecutionEvidence::CpuIntegerMetadataTensor> tensors;
   std::vector<NativeJson> samples;
-  std::set<std::string> sampleKeys;
+  std::set<std::tuple<std::string, std::string, std::uint64_t, std::uint64_t>> sampleKeys;
 };
 
 void
@@ -2558,18 +2560,17 @@ accumulateDeepSeekHostIntegerObservation(
       evidence.profileCoverage.empty())
     deepSeekFailure("integer-host-profile-coverage-missing:role=" + role);
   for (const auto& coverage : evidence.profileCoverage) {
-    // A cumulative snapshot repeats earlier samples; key by their own request
-    // identity, not by the row that carried them, so each epoch is counted once.
-    const auto key = role + '\x1f' + coverage.requestId + '\x1f' +
-      std::to_string(coverage.attemptEpoch) + '\x1f' +
-      std::to_string(coverage.epoch);
-    if (!aggregate.sampleKeys.insert(key).second)
+    // Cumulative snapshots repeat samples. An epoch can also have several
+    // distinct entry profiles belonging to the same role.
+    if (!aggregate.sampleKeys.emplace(coverage.path, coverage.requestId,
+                                       coverage.attemptEpoch, coverage.epoch).second)
       continue;
     aggregate.samples.push_back(NativeJson{
       {"round", round},
       {"requestId", coverage.requestId},
       {"attemptEpoch", coverage.attemptEpoch},
       {"epoch", coverage.epoch},
+      {"profilePath", coverage.path},
       {"observedNodes", coverage.observedNodes},
       {"maxElements", coverage.maxElements}});
   }
@@ -2582,12 +2583,14 @@ buildDeepSeekIntegerHostReceipt(
   NativeJson integerByRole = NativeJson::object();
   std::map<std::string, std::uint64_t> integerCategories;
   std::uint64_t integerTensors = 0;
+  std::size_t largestRoleTensorCount = 0;
   std::uint64_t integerMaxElements = 0;
   NativeJson integerCoverage = NativeJson::array();
   std::uint64_t integerProfileSamples = 0;
   std::uint64_t integerCoveredMaxElements = 0;
   std::uint64_t integerWorstMargin = 4096;
   for (const auto& entry : hostIntegerTensors) {
+    largestRoleTensorCount = std::max(largestRoleTensorCount, entry.second.tensors.size());
     NativeJson rows = NativeJson::array();
     for (const auto& tensor : entry.second.tensors) {
       ++integerTensors;
@@ -2614,23 +2617,25 @@ buildDeepSeekIntegerHostReceipt(
   // request/epoch; a first-observation-only aggregate is rejected here.
   if (integerTensors != 0 && integerMaxElements != integerCoveredMaxElements)
     deepSeekFailure("integer-host-aggregate-under-reported");
+  if (largestRoleTensorCount > 1024)
+    deepSeekFailure("integer-host-role-tensor-count");
   NativeJson integerCategoryReceipt = NativeJson::object();
   for (const auto& entry : integerCategories)
     integerCategoryReceipt[entry.first] = entry.second;
   return NativeJson{
     {"status", "APPROVED_EXCEPTION"},
     {"contract", "bounded integer control/index/cursor/state host exception"},
-    {"limits", {{"maxElementsPerTensor", 4096}, {"maxTensors", 1024}}},
+    {"limits", {{"maxElementsPerTensor", 4096}, {"maxTensors", 1024},
+                {"tensorCountScope", "provider-role"}}},
     {"observed", {{"tensors", integerTensors},
                   {"maxElements", integerMaxElements},
                   {"categories", integerCategoryReceipt},
                   {"marginElements", 4096 - integerMaxElements},
-                  {"marginTensors", 1024 - integerTensors},
+                  {"marginTensors", 1024 - largestRoleTensorCount},
                   {"profileSamples", integerProfileSamples},
                   {"worstSampleMarginElements", integerWorstMargin}}},
     {"coverage", integerCoverage},
     {"byRole", integerByRole},
-    {"floatCompute", "CUDA_ONLY"},
     {"integerToFloatConversion", "CUDA_CAST_ONLY"}};
 }
 
@@ -2669,8 +2674,8 @@ validateIndependentDeepSeekDeployment(
       !request.at("independent_requests").is_boolean() ||
       request.at("independent_requests") != true)
     deepSeekFailure("independent-requests-marker");
-  // This branch accepts one Provider per role on one shared node (the C8
-  // single-node two-GPU layout). A caller that requires distributed GPU nodes
+  // This branch accepts one Provider per role on one shared node.
+  // A caller that requires distributed GPU nodes
   // must fail explicitly instead of treating a same-host run as qualified.
   if (requireDistributedGpu)
     deepSeekFailure("independent-distributed-gpu-unsupported");
@@ -2809,6 +2814,7 @@ validateIndependentDeepSeekDeployment(
   };
   std::vector<ProviderEvidence> providers;
   std::set<std::string> providerIdentities;
+  std::set<std::string> admittedGpuUuids;
   for (const auto& actor : config.at("actors")) {
     if (actor.at("kind") != "provider")
       continue;
@@ -2847,6 +2853,10 @@ validateIndependentDeepSeekDeployment(
           validateGpuAdmission(root, state, config, actor, receipt);
       if (evidence.admittedDevices.empty())
         deepSeekFailure("independent-provider-gpu-missing:" + id);
+      for (const auto& uuid : evidence.admittedDevices) {
+        if (!admittedGpuUuids.insert(uuid).second)
+          deepSeekFailure("independent-provider-gpu-reused:" + id);
+      }
     }
     providers.push_back(std::move(evidence));
   }
@@ -2872,12 +2882,16 @@ validateIndependentDeepSeekDeployment(
         const auto& receipt = roleReceipt(provider.actor);
         validateGpuExecution(row, provider.rows, round, receipt,
                              provider.admittedDevices);
-        const auto interval =
-          *statisticsInterval(row, "startedSteadyNs", "finishedSteadyNs");
+        const auto interval = *statisticsInterval(row, "startedSteadyNs", "finishedSteadyNs");
         const auto requesterInterval = *statisticsInterval(
           requester.requests.at(round), "startedSteadyNs", "finishedSteadyNs");
+        // The backend work produces the Requester's result. The Provider may
+        // still be draining a terminal edge or recording its completion.
+        const auto lastCall = *statisticsInterval(
+          row.at("runtimeMetrics").back().at("lastBackendExecution"),
+          "startedSteadyNs", "finishedSteadyNs");
         if (interval.first < requesterInterval.first ||
-            interval.second > requesterInterval.second)
+            lastCall.second > requesterInterval.second)
           deepSeekFailure("independent-provider-request-window:role=" + role +
                           ":turn=" + std::to_string(round));
       }
@@ -3702,7 +3716,10 @@ validateIndependentDeepSeekDeployment(
     {"sealedBoundaries", nameResolution.sealedBoundaries},
     {"stateRoleByProviderRole", stateRoleByProviderRole},
     {"sharedStates", nameResolution.sharedStates}};
-  const NativeJson integerHostReceipt = buildDeepSeekIntegerHostReceipt(hostIntegerTensors);
+  auto integerHostReceipt = buildDeepSeekIntegerHostReceipt(hostIntegerTensors);
+  integerHostReceipt["floatCompute"] = slurm ? "CUDA_ONLY" : "CPU";
+  if (slurm && !rankQualification.empty())
+    integerHostReceipt["floatCompute"] = "CUDA_ONNX_AND_HOST_SUM";
   NativeJson gpuReceipt = NativeJson::array();
   for (const auto& provider : providers) {
     for (const auto& uuid : provider.admittedDevices)
@@ -3713,6 +3730,7 @@ validateIndependentDeepSeekDeployment(
     {"scope", "deepseek-independent-tensor-reference"},
     {"platform", slurm ? "slurm-apptainer" : "single-host"},
     {"gpuAdmission", gpuReceipt},
+    {"rankReduction", rankQualification.empty() ? "NOT_APPLICABLE" : "HOST_FP32_SUM"},
     {"integerHostException", integerHostReceipt},
     {"bootId", boot}, {"configurationSha256", digest},
     {"deploymentId", config.at("deployment_id")},

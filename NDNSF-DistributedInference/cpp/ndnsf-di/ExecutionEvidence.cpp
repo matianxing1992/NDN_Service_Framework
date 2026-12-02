@@ -164,8 +164,8 @@ void ExecutionEvidence::validate() const
     throw std::invalid_argument(
       "execution evidence cannot skip warm-up before model load");
   }
-  if (warmupDeferredDependencyInput && (!loadCompleted || warmupCompleted ||
-      runnerKind != RunnerKind::OnnxRuntimeCpu || deviceKind != "cpu"))
+  if (warmupDeferredDependencyInput &&
+      (!loadCompleted || warmupCompleted || !canDeferDependencyInputWarmup()))
     throw std::invalid_argument("invalid deferred dependency warmup evidence");
   if (executionCompleted && (processId == 0 || requestId.empty() ||
                             attemptEpoch == 0 || exactForwardCacheHit)) {

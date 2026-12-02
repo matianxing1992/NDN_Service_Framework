@@ -2491,8 +2491,10 @@ expandDeepSeekV41RankCatalogLayout(
   for (const auto& stage : execution.stageLayout) {
     const auto& requirement = base.requirementsByRole.at(stage.stageId);
     require(std::all_of(requirement.backends.begin(), requirement.backends.end(),
-      [](const auto& backend) { return backend == "onnxruntime" || backend == "onnxruntime-cpu"; }),
-      "physical rank plans require the FP32 CPU backend");
+      [] (const auto& backend) {
+        return backend == "onnxruntime" || backend == "onnxruntime-cpu" ||
+               backend == "onnxruntime-cuda";
+      }), "physical rank plans require a supported ONNX Runtime backend");
     for (std::size_t rank = 0; rank < stage.unitRoleIds.size(); ++rank) {
       const auto& unit = stage.unitRoleIds.at(rank);
       stageByRole.emplace(unit, stage.stageId);

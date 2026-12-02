@@ -65,12 +65,21 @@ struct ExecutionEvidence
   // consumers such as Reshape; the first real request supplies the producer's
   // tensors and is the executable evidence for this session.
   bool warmupSkippedUnrankedInput = false;
-  // A sealed CPU entry waits for its actual producer-bound input values.
+  // A sealed ONNX entry waits for its actual producer-bound input values.
   bool warmupDeferredDependencyInput = false;
-  bool warmupReady() const
+  bool
+  canDeferDependencyInputWarmup() const
   {
-    return warmupCompleted || (runnerKind == RunnerKind::OnnxRuntimeCpu &&
-      deviceKind == "cpu" && (warmupSkippedUnrankedInput || warmupDeferredDependencyInput));
+    return (runnerKind == RunnerKind::OnnxRuntimeCpu && deviceKind == "cpu") ||
+           (runnerKind == RunnerKind::OnnxRuntimeCuda && deviceKind == "cuda");
+  }
+  bool
+  warmupReady() const
+  {
+    return warmupCompleted || (loadCompleted &&
+      ((warmupDeferredDependencyInput && canDeferDependencyInputWarmup()) ||
+       (warmupSkippedUnrankedInput && runnerKind == RunnerKind::OnnxRuntimeCpu &&
+        deviceKind == "cpu")));
   }
   std::string gpuUuid;
   std::vector<std::string> gpuUuids;

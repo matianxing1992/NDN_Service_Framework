@@ -2054,9 +2054,9 @@ OnnxRuntimeModelRunner::warmup()
   }
   Ort::AllocatorWithDefaultOptions allocator;
   const auto inputCount = m_impl->session.GetInputCount();
-  if (m_spec.deferDependencyInputWarmup && m_impl->selection.selectedProvider == "cpu") {
-    // A sealed CPU entry receives real values from its admitted producer
-    // slots. A valid static shape does not make a fabricated value admissible.
+  if (m_spec.deferDependencyInputWarmup) {
+    // A sealed entry receives values from its admitted producer slots.
+    // A valid static shape does not make a fabricated value admissible.
     m_impl->sharedSession->warmupDeferredDependencyInput = true;
     if (m_evidence) {
       m_evidence->warmupDeferredDependencyInput = true;

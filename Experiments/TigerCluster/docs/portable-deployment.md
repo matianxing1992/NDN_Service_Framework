@@ -88,11 +88,9 @@ model/quantization 改变时同步 catalog、Authority source/initializer/profil
 | spool、builder、传输副本 | allocation 内已验证的磁盘 scratch，按 actor/boot 隔离；关闭前归档必要证据 |
 | 每轮日志和结果 | 独立 operation/run/request 身份；不与可复用模型目录混用 |
 
-df 是整盘容量，配置的 cache max_bytes 是应用上限，两者都不是用户 quota。
-官方 [Running A Model](https://github.com/itiger-cluster/itiger-cluster.github.io/wiki/Running-A-Model)
-的 2024 页面提及 home 20 GB 和 /project 建议；当前额度仍需账号/项目查询。
-未查到限额就标未知；一次有界写入只验证该次写入，不证明整个模型峰值能容纳。
-没有证据表明 /project 的 200 GB 是所有用户的固定上限。
+截至 2026-12-01，用户确认本项目在 iTiger 的 `/project/$USER` 可使用 **1 TB**。用该额度规划持久模型、SIF、Repo 和证据，部署前按当时的已用量核对剩余配额与作业峰值。其他账号或项目单独查询实际配额。作业临时空间使用下文的 `/tmp`。
+
+`df` 报告文件系统容量，`cache.max_bytes` 一类配置限制应用本身的用量。账号或项目剩余配额按管理员或存储服务的报告记录。一次有界写入只验证该次写入。2024 年文档对 home 目录与 `/project` 的建议见 [Running A Model](https://github.com/itiger-cluster/itiger-cluster.github.io/wiki/Running-A-Model)。
 
 容量按原件 + Repo 包 + fragment + spool + assembled + 临时图/运行时工作区的同时峰值估计。
 来源缓存可在同文件系统使用已核验 hardlink，跨文件系统才做有界复制。

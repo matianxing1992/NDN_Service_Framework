@@ -156,14 +156,14 @@ def run(argv, env, cwd, *, binary=False):
         return value if binary else value.decode()
 
 
-def slurm_image_command(placement, home, argv, read_only=()):
+def slurm_image_command(placement, home, argv, read_only=(), *, workdir):
     platform = placement["platform"]
-    for path in (home, *read_only):
+    for path in (home, workdir, *read_only):
         if not Path(path).is_absolute() or any(char in str(path) for char in ",:\n"):
             raise ValueError("DEPLOYMENT_IMAGE_BIND_PATH_INVALID")
     command = [platform["apptainer"], "exec", "--cleanenv", "--containall",
                "--no-mount", "cwd,hostfs,bind-paths", "--pwd", "/",
-               "--home", f"{home}:{home}"]
+               "--workdir", str(workdir), "--home", f"{home}:{home}"]
     for path in read_only:
         command.extend(("--bind", f"{path}:{path}:ro"))
     return [*command, platform["sif"], *argv]
@@ -175,14 +175,14 @@ def check_slurm_image_inputs(placement, resources, env):
     prefix = Path(release["prefix"])
     receipt = Path(release["manifest"])
     validator = resources / "TigerCluster/adapters/slurm-apptainer/scripts/validate-local-sif-build-record.py"
-    with tempfile.TemporaryDirectory(prefix="ndnsf-preparation-image-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="ndnsf-preparation-image-", dir=env["TMPDIR"]) as temporary:
         home = Path(temporary)
         run([sys.executable, validator, "--record", platform["build_record"], "--sif",
              platform["sif"], "--expected-sha256", platform["sif_sha256"],
              "--purpose", "deployment"], env, home)
         expected = run(slurm_image_command(placement, home, [
             "/bin/cat", prefix / "share/ndnsf/stack-install-manifest.json"
-        ]), env, home, binary=True)
+        ], workdir=env["TMPDIR"]), env, home, binary=True)
     if receipt.stat().st_size != len(expected) or receipt.read_bytes() != expected:
         raise ValueError("DEPLOYMENT_IMAGE_INSTALL_RECEIPT_MISMATCH")
     ledger = json.loads(expected)
@@ -731,7 +731,7 @@ NVIDIA_SMI_TIMEOUT_SECONDS = 10
 
 
 def single_node_slurm_placement(placement):
-    """Return True for the one-node, one- or two-GPU-Provider Slurm projection."""
+    """Identify the single-node Slurm projection with explicit Provider bindings."""
     return isinstance(placement, dict) and "providers" in placement
 
 
@@ -940,7 +940,7 @@ def apply_slurm_single_node_projection(local_projection, placement):
     """Rebind the local profile's Providers to the one Slurm allocation node.
 
     The selected node hosts every local actor, so the control actors keep the
-    node default; only the one or two Providers keep distinct
+    node default; the Providers keep distinct
     allocation-relative devices.  The explicit local profile must declare the
     same Provider count and IDs as the placement, and the frozen turns stay
     exactly as the local profile validated them.
@@ -1032,6 +1032,10 @@ def projected_provider_memory_budgets(local_projection, roles, catalog):
     budgets = estimated_role_memory_budgets(catalog)
     if not budgets:
         return {}
+    if "rank_source" in catalog:
+        # The native rank compiler copies the stage requirement to each rank.
+        budgets = {f"{stage}/Tensor/Rank/{rank}": budget
+                   for stage, budget in budgets.items() for rank in range(2)}
     result = {}
     for index in range(len(local_projection["provider_nodes"])):
         provider = "provider-" + str(index)
@@ -1149,11 +1153,14 @@ def probe_slurm_gpu_inventory(local_gpu_probe=None):
 
 
 def select_gpu_candidates(inventory, required_mib=None,
-                          minimum_mib=GPU_PREFLIGHT_MIN_MEMORY_MIB):
-    """Select nodes with one schedulable 80 GiB device and enough free memory."""
+                          minimum_mib=GPU_PREFLIGHT_MIN_MEMORY_MIB, *,
+                          count=1, host=None, gpu_type=None):
+    """Select nodes that can satisfy the explicit allocation geometry."""
     candidates, rejected = [], []
     for row in inventory or []:
         name = row.get("node")
+        if host is not None and host not in (name, row.get("host")):
+            continue
         state = str(row.get("state") or "").upper()
         if any(marker in state for marker in GPU_PREFLIGHT_BLOCKED_STATES):
             rejected.append(dict(node=name, reason="node state " + state))
@@ -1163,6 +1170,9 @@ def select_gpu_candidates(inventory, required_mib=None,
             rejected.append(dict(node=name, reason="no GPU reservation"))
             continue
         gres_type = row.get("gresType")
+        if gpu_type is not None and gres_type != gpu_type:
+            rejected.append(dict(node=name, reason="GPU type differs from reservation"))
+            continue
         memory_total = GPU_GRES_MEMORY_MIB.get(gres_type)
         memory_source = "gres-type" if memory_total is not None else None
         if memory_total is None:
@@ -1176,8 +1186,8 @@ def select_gpu_candidates(inventory, required_mib=None,
                                  reason="device memory below " + str(minimum_mib) + " MiB"))
             continue
         gpu_free = row.get("gpuFree")
-        if type(gpu_free) is not int or gpu_free < 1:
-            rejected.append(dict(node=name, reason="no free GPU"))
+        if type(gpu_free) is not int or gpu_free < count:
+            rejected.append(dict(node=name, reason="not enough free GPUs for reservation"))
             continue
         memory_free = row.get("memoryFreeMiB")
         if type(memory_free) is not int:
@@ -1196,11 +1206,13 @@ def select_gpu_candidates(inventory, required_mib=None,
     return candidates, rejected
 
 
-def preflight_gpu_candidates(placement, required_mib, probe=None):
+def preflight_gpu_candidates(placement, required_mib, probe=None, *,
+                             minimum_mib=GPU_PREFLIGHT_MIN_MEMORY_MIB):
     """Return a read-only candidate report before any allocation is submitted."""
-    count = placement["platform"]["slurm"]["gpu"]["count"]
+    gpu = placement["platform"]["slurm"]["gpu"]
+    count = gpu["count"]
     report = dict(gpuCount=count, requiredMiB=required_mib,
-                  minimumDeviceMiB=GPU_PREFLIGHT_MIN_MEMORY_MIB,
+                  minimumDeviceMiB=minimum_mib,
                   candidates=[], rejected=[])
     try:
         inventory = (probe or probe_slurm_gpu_inventory)()
@@ -1210,7 +1222,11 @@ def preflight_gpu_candidates(placement, required_mib, probe=None):
     if inventory is None:
         report.update(status="UNAVAILABLE", reason="scontrol unavailable on this host")
         return report
-    candidates, rejected = select_gpu_candidates(inventory, required_mib)
+    host = placement["nodes"][0]["host"]
+    candidates, rejected = select_gpu_candidates(
+        inventory, required_mib, minimum_mib, count=count, host=host, gpu_type=gpu.get("type"))
+    if not candidates and not rejected:
+        rejected.append(dict(node=host, reason="requested host absent from Slurm inventory"))
     report.update(status="CANDIDATE" if candidates else "NO_CANDIDATE",
                   candidates=candidates, rejected=rejected)
     return report
@@ -1272,7 +1288,7 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
 
     def native_command(argv, home, read_only=()):
         if image_tools:
-            return slurm_image_command(placement, home, argv, read_only)
+            return slurm_image_command(placement, home, argv, read_only, workdir=env["TMPDIR"])
         return argv
 
     if explicit_inputs is None:
@@ -1666,7 +1682,7 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
     # Reuse the installed owner and native schema enumerator, not a Python
     # interpretation of trust rules or an experiment-only PIB bypass.
     trust_code = '''
-import json,sys
+import json,os,sys
 import ndnsf_di_launcher
 ndnsf_di_launcher._bind_package_root()
 from ndnsf_distributed_inference.ops.deployment_config import load_deployment
@@ -1675,8 +1691,11 @@ from ndnsf_distributed_inference.ops.trust_resources import admit_resources, ins
 config = load_deployment(sys.argv[1])
 if config['platform']['kind'] == 'slurm-apptainer':
     schema = config['security']['trust_schema']
+    env = {name: os.environ[name] for name in ('TMPDIR', 'APPTAINER_TMPDIR', 'APPTAINER_CACHEDIR')
+           if name in os.environ}
+    env.update(PATH='/usr/local/bin:/usr/bin:/bin', NDN_LOG='*=NONE')
     resources, proof = inspect_resources([*json.loads(sys.argv[2]), '--trust-resources', schema], schema,
-                                        {'PATH':'/usr/local/bin:/usr/bin:/bin','NDN_LOG':'*=NONE'}, 30)
+                                        env, 30)
     admit_resources(config, resources)
 else:
     proof = _inspect_trust_resources(config, 30)
@@ -1724,8 +1743,7 @@ def main(argv=None):
     profiles.add_argument("--profile-file", type=Path,
                           help="committed inputs for an explicit two-provider Slurm deployment")
     profiles.add_argument("--local-profile-file", type=Path,
-                          help="committed inputs for one explicit local (non-Slurm) model deployment, "
-                               "or for a single-node one- or two-Provider Slurm deployment")
+                          help="verified inputs for a local deployment or a single-node Slurm deployment")
     parser.add_argument("--provider-signing", choices=("rsa", "ecdsa"), default="rsa",
                         help="use separate ECDSA signing certificates in the wired TP profile")
     parser.add_argument("--prefix", required=True, type=Path)
@@ -1734,16 +1752,17 @@ def main(argv=None):
     parser.add_argument("--namespace", required=True)
     parser.add_argument("--slurm-placement", type=Path,
                         help="explicit Slurm placement: two nodes with one Provider each, or one node "
-                             "with one Provider on one allocation GPU or two Providers on two GPUs")
+                             "with a distinct allocation GPU per Provider")
     parser.add_argument("--slurm-image-tools", action="store_true",
                         help="run candidate native tools via Apptainer and use the host Ops prefix")
     parser.add_argument("--skip-gpu-precheck", action="store_true",
                         help="local projection validation only: report the GPU precheck as SKIPPED "
-                             "instead of requiring a schedulable 80 GiB candidate; never use for submission")
+                             "instead of requiring the requested allocation; never use for submission")
     parser.add_argument("--offline", action="store_true", help="all inputs must be local; this tool never downloads")
     parser.add_argument("--plan", action="store_true", help="validate prerequisites and print the preparation plan without writes")
     args = parser.parse_args(argv)
     owned = False
+    image_scratch = None
     root = args.work_root.absolute()
     try:
         placement = load_slurm_placement(args.slurm_placement) if args.slurm_placement else None
@@ -1785,6 +1804,11 @@ def main(argv=None):
                      WIRED_FULL_CATALOG if args.profile == WIRED_SINGLE
                      else "fixtures/native-deployment/qwen06b-pp14-catalog.json")
         if args.slurm_image_tools:
+            image_scratch = tempfile.TemporaryDirectory(prefix="ndnsf-di-prepare-", dir="/tmp")
+            cache = Path(image_scratch.name) / "apptainer-cache"
+            cache.mkdir(mode=0o700)
+            env.update(TMPDIR=image_scratch.name, APPTAINER_TMPDIR=image_scratch.name,
+                       APPTAINER_CACHEDIR=str(cache))
             resources = Path(__file__).resolve().parent
             receipt = check_slurm_image_inputs(placement, resources, env)
         else:
@@ -1849,15 +1873,26 @@ def main(argv=None):
                 local_projection, roles, catalog)
             required_mib = (max(row["peakMiB"] for row in provider_budgets.values())
                             if provider_budgets else None)
+            minimum_mib = GPU_PREFLIGHT_MIN_MEMORY_MIB
+            model = profile["model"]
+            if (model["name"], model["family"], model["precision"], model["quantization"]) == (
+                    "spec272-deepseek-v41-toy", "deepseek", "fp32", "none"):
+                if not required_mib:
+                    raise ValueError("DEPLOYMENT_SLURM_TOY_GPU_ROLE_BUDGET_REQUIRED")
+                if any(not {"onnxruntime", "onnxruntime-cuda"}.intersection(row["backends"])
+                       for row in catalog["splitter"]["resources_by_role"].values()):
+                    raise ValueError("DEPLOYMENT_SLURM_TOY_GPU_BACKEND_REQUIRED")
+                minimum_mib = required_mib
             if args.skip_gpu_precheck:
                 gpu_report = dict(
                     status="SKIPPED",
                     gpuCount=placement["platform"]["slurm"]["gpu"]["count"],
                     requiredMiB=required_mib,
-                    minimumDeviceMiB=GPU_PREFLIGHT_MIN_MEMORY_MIB,
+                    minimumDeviceMiB=minimum_mib,
                     candidates=[], rejected=[])
             else:
-                gpu_report = preflight_gpu_candidates(placement, required_mib)
+                gpu_report = preflight_gpu_candidates(
+                    placement, required_mib, minimum_mib=minimum_mib)
                 if gpu_report["status"] in ("NO_CANDIDATE", "QUERY_FAILED"):
                     raise ValueError("DEPLOYMENT_SLURM_GPU_PRECHECK_FAILED: " +
                                      json.dumps(gpu_report, sort_keys=True))
@@ -1909,6 +1944,9 @@ def main(argv=None):
             shutil.rmtree(root)
         print("DEPLOYMENT_PREPARATION_FAILED: " + str(error), file=sys.stderr)
         return 2
+    finally:
+        if image_scratch is not None:
+            image_scratch.cleanup()
 
 
 if __name__ == "__main__":
