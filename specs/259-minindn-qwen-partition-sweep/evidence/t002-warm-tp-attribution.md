@@ -225,3 +225,37 @@ must not wait for every input before it starts」，prefetch 在飞，每个 ste
 
 所以 T003 的着力点应是**单次依赖获取的固定开销**（本地调度、验证、拷贝、slot 索引），
 而不是减少次数。下一步要在一次 fetch 的 9.1 ms 内部再分解，才能确定改哪一段。
+
+## 阶段级归因（`05b935c5`，provider-0 的 `workStatistics.phases`）
+
+现有统计已包含阶段级 `exclusiveWallNs`（`request-statistics.cpp:128` 把 `workStatistics`
+写入每个 request 统计行），无需补观测即可拆解：
+
+| 阶段 | kind | 次数 | 累计墙钟 |
+| --- | --- | ---: | ---: |
+| **`tensor-manifest-readiness-wait`** | wait | 1 880 | **5 264.3 s** |
+| `role-runtime-worker-wait` | wait | 33 | 101.0 s |
+| `role-step-dependency-wait` | wait | 1 138 | 91.0 s |
+| `epoch-control` | unclassified | 33 | 43.4 s |
+| `role-adapter` | unclassified | 1 171 | 2.9 s |
+| `protected-dataflow-lock` | wait | 3 728 | 2.2 s |
+| `onnx-run-envelope` | backend | 1 881 | **2.1 s** |
+| `core-tensor-data-sign` | local | 2 632 | 1.7 s |
+
+`counterSemantics = cumulative-adapter-snapshots`，`epochsExecuted = 33`，1 880 ≈ 33 × 57，
+与每 token 58 子图的推算吻合。
+
+**等待累计 5 461.3 s，其中 `tensor-manifest-readiness-wait` 占 96.4%。**
+
+这些值是**跨 33 个 epoch 的累加、且区间互相重叠**（同一时刻多个 waiter 在等），
+所以 5 264 s 不等于墙钟 203.5 s —— 它是"总等待量"，不是关键路径时长。按
+`plan.md#attribute-the-critical-path` 的口径，重叠等待只应计一次。
+
+### 对 T003 的最终判断
+
+ORT 执行 2.1 s / 2 238 ms，占比 12.3%，与上一轮一致。而 manifest 就绪等待是
+**总量的绝对主导（96.4% 的等待时间）**，且次数 1 880 与子图数一一对应。
+
+这指向一个明确的机制问题：**每个子图在开始前都要等一次它的 tensor manifest 就绪**，
+1 880 次等待串在关键路径上。下一轮应回答：这些等待里有多少是"必要的前驱依赖尚未产出"
+（物理上限），多少是"依赖已就绪但通知迟到/重复轮询"。只有后者可优化。
