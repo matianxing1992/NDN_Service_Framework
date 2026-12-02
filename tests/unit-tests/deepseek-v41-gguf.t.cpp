@@ -5,6 +5,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeServiceManifest.hpp"
 
 #include <sstream>
+#include <thread>
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 
 #include <boost/test/unit_test.hpp>
@@ -834,6 +835,31 @@ BOOST_AUTO_TEST_CASE(ServeBackendTimesOutAndPoisons)
     BOOST_CHECK_EQUAL(std::string(error.what()), "GGUF_SERVE_TIMEOUT");
   }
   BOOST_CHECK_THROW(backend.logits({2}), std::runtime_error);
+}
+
+BOOST_AUTO_TEST_CASE(ConcurrentExpertAcquiresCoalesceToOneRead)
+{
+  TempDirectory directory;
+  const auto path = directory.path("concurrent.gguf");
+  writeFile(path, makeShard({{"blk.0.ffn_gate_exps.weight", {256, 2, 4},
+                             static_cast<std::uint32_t>(GgufTensorType::IQ2_XXS), 0}},
+                            false, 3, 1024));
+  const auto index = nativeReadGgufShardIndex(path);
+  GgufExpertCache cache(path, index, 4096);
+  std::vector<GgufExpertCache::Lease> leases(8);
+  std::vector<std::thread> threads;
+  for (std::size_t index = 0; index < leases.size(); ++index)
+    threads.emplace_back([&, index] {
+      leases[index] = cache.acquire("blk.0.ffn_gate_exps.weight", 0);
+    });
+  for (auto& thread : threads) thread.join();
+  for (const auto& lease : leases) {
+    BOOST_REQUIRE(lease != nullptr);
+    BOOST_CHECK_EQUAL(lease->size(), 132u);
+  }
+  const auto stats = cache.stats();
+  BOOST_CHECK_EQUAL(stats.misses, 1u);
+  BOOST_CHECK_EQUAL(stats.hits, static_cast<std::uint64_t>(leases.size() - 1));
 }
 
 BOOST_AUTO_TEST_CASE(MaterialIndexFileReopensAndRejectsTampering)
