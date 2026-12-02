@@ -1672,3 +1672,42 @@ stash@{0}: On Experimental: Experimental original tracked state before merging S
 `git diff <file> > patch` + `git checkout HEAD -- <file>` 这种不改动 stash 栈的方式。
 
 **本轮的时间基本花在这起事故的恢复上，没有推进 R2。**
+
+## 审计第 2 项的重新核对：多数 literal-2 不在 Qwen 路径上（本轮）
+
+上一条记录接受了审计列出的 literal-2 清单。**逐处核对后，多数不在 Qwen 的代码路径上。**
+
+| 位置 | 是否影响 Qwen | 依据 |
+| --- | --- | --- |
+| `NativeExecutionPlanJson.cpp:4651` | **不影响** | 条件是 `role.adapterId == "qwen" \|\| ...`，即 **Qwen 被显式排除**在此 `ffn-pair` 分支之外；而 grep 显示 Qwen 适配器**不产生 `ffn-pair`** |
+| `NativeExecutionPlanJson.cpp:4723` | **不限制** | Qwen 分支只做 recipe digest 校验，条件是 `degree >= 2`，**不是 `== 2`** |
+| `native-source-transform.cpp` 全文 | **不影响** | 该文件处理 `TENSOR_LAYOUT_ENTRY` 与卷积轴；而 Qwen 适配器里 `sourceTransformV1` 出现 **0 次** |
+| `native-source-transform.cpp:579` attention-heads | **不影响** | 同上，Qwen 不走该路径 |
+| `NativePlanning.cpp:1139` | 待核 | `nativeDistinctProviderPairs` 的 `degree()!=2` |
+| **`native-qwen-tensor-split.cpp:3825`** | **不限制** | `axes.size() != 2` 校验的是**两个轴**（`ffn-channel` + `kv-group`），与 rank 数无关 |
+
+### 关键结论
+
+**Qwen 的 C++ 路径里没有 rank 数等于 2 的限制。**唯一一处 `!= 2` 是轴的个数，不是分片数。
+
+这意味着我前两轮改的三处（`validateRank`、`NativePlanning.cpp:776`、extent 切分）
+**对 Qwen 的 4 rank 也没有实质影响** —— 它们服务的是卷积类模型，而 Qwen 不走那条路。
+
+### 那 Qwen 的 4 rank 卡在哪
+
+已确认的**真正**阻塞点回到生成器侧：
+
+| 位置 | 内容 |
+| --- | --- |
+| `prepare-native-deployment.py:1299` | wired 分支 `provider_count == 2 and tensor_degrees == [2]` |
+| 同文件 `load_explicit_profile` | 要求两 provider、两 turn |
+| catalog | `rank_artifact_digests_by_role` 只有 2 个值，而 `NativeQwenPlanner.cpp:70-79` 要求数量等于 degree |
+
+**这三处都是 Python 与 catalog，不是 C++ 的 Qwen 路径。**
+
+### 修正
+
+我此前把「三处 C++ 常量」当作 R2 的主线，**这是错误的路线**：改它们不影响 Qwen。
+真正要做的是 catalog 给出 4 个 digest 值，并让生成器接受 4 个 provider。
+
+**本轮未做这两件事，也未尝试 4 rank 部署。**
