@@ -6,10 +6,10 @@
 
 | ID | Status | Depends on | Evidence | Remaining | Updated |
 | --- | --- | --- | --- | --- | --- |
-| [T001](#t001-separate-service-permission-from-di-assignment) | PASS | — | 轻量状态模型 | 轻量状态模型 §T001。`CollaborationAuthorization::{ControllerRole,BaseService}` 已实现并绑定到 registration generation（`a8ab65545`）；DI 两条 ACK 路径选 `BaseService`；两处策略生成器不再写 `service/ROLE/<role>`。`Spec259Authorization` 6 例全通过；生成的 `controller-policy.info` 里 provider-0/1 只被授予 `inference` 与 probe 服务，无 `/ROLE` 条目。**未做**：短 MiniNDN 布局切换验收。 | 2026-12-02 -06:00
+| [T001](#t001-separate-service-permission-from-di-assignment) | PARTIAL | — | 轻量状态模型 | §T001 授权模型已实现并实证（`f260a07f0`、`5e3b84945`）：三处策略生成器均不写 `service/ROLE/<role>`；单 Provider、PP、TP 三种布局用同一种策略结构各自 COMPLETE 并通过 oracle（3/4 布局）。**未做**：最小 Hybrid 布局（配置不存在，与 T004 R3 同一缺口）。 | 2026-12-02 -06:00
 | [T002](#t002-explain-warm-tp-latency-on-the-real-dependency-path) | PASS | T001 | 见 §T002 证据 | §T002 证据见 `evidence/t002-warm-tp-attribution.md`。定位并修复会话缓存容量瓶颈（`DI_ONNX_SESSION_CACHE_CAPACITY`），四轮 TP 暖态首次 COMPLETE（203.51 s），oracle `SPEC217_CPP_DEPLOYMENT_EXECUTION_PASS`。关键路径用逐次 `duration_us` + 并发折减归因：输入获取 7.8 s / 44%、ORT 2.15 s / 12%、其余 7.65 s / 44%。 | 2026-12-02 -06:00
 | [T003](#t003-improve-the-shared-tp-path-and-verify-the-gain) | PARTIAL | T002 | 见 §T003 证据 | 归因完成，**优化目标未达成**。七项独立检查排除浪费（材料、Interest、传输、并发、发起方式、单次成本、ORT 占比）；1 880 次依赖获取的 p50 203 ms 是对端计算而非本地冗余，并发已达 plan 上限 56。**SC-003 的 10% 中位改善在"通用 TP 路径"内无证据支持**，按 SC-003 括注保留实测与瓶颈。 | 2026-12-02 -06:00
-| [T004](#t004-rerun-the-cpu-tp-experiments-after-optimization) | PARTIAL | T003 | 见 §T004 证据 | 复测矩阵 4/7 行完成：R0 COMPLETE 203.51 s、R4（10 Mbps）900 s 预算内未完成、R5（10 ms）COMPLETE 319.48 s（1.57×）、R6（0.1% 丢包）0 token 卡死。**排序：丢包 ≈ 带宽 ≫ 延迟**。R1（非等分）需改 splitter 算法、R2（4 rank）缺 4 路切分制品、R3（Hybrid）需按 stage 混合 degree —— 三行均非配置问题，未用其他配置代填。 | 2026-12-02 -06:00
+| [T004](#t004-rerun-the-cpu-tp-experiments-after-optimization) | PARTIAL | T003 | 见 §T004 证据 | 复测矩阵 4/7 行完成：R0 COMPLETE 203.51 s、R4 在 900 s 预算内 FAILED（边界未定位，`noProgressMs` 未先触发）、R5 COMPLETE 319.48 s（1.57×）、R6 在 900 s 预算内 FAILED 且 0 token。**网络敏感性的排序暂不成立** —— 两次失败都是预算到期，边界未定位。R1（非等分）/R2（缺 per-rank artifact 生产）/R3（混合 degree）均需改算法或制品能力，未用其他配置代填。 | 2026-12-02 -06:00
 
 依次执行。实现、对应契约和验证同批落地。批次依赖及实验参数见 [plan.md](plan.md)，
 源码位置、预计修改与反例见 [contracts/code-design.md](contracts/code-design.md)。

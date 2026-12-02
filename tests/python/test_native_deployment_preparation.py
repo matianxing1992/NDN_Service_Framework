@@ -1300,6 +1300,37 @@ class SingleProviderGpuProjectionTest(unittest.TestCase):
                          {"h100-drain", "h100-full", "h100-small-free",
                           "rtx-48gib", "unknown-type"})
 
+    def test_gpu_preflight_requires_the_placement_node_itself(self):
+        """A cluster-wide candidate must not satisfy a placement it does not cover.
+
+        Slurm allocates one node. If the preflight only asks whether *any* node is
+        eligible, an unsatisfiable placement passes and fails later at Selection.
+        """
+        inventory = [
+            dict(node="h100-idle", state="IDLE", gresType="h100_80gb",
+                 gpuTotal=8, gpuAllocated=0, gpuFree=8),
+            dict(node="h100-busy", state="MIXED", gresType="h100_80gb",
+                 gpuTotal=8, gpuAllocated=8, gpuFree=0),
+        ]
+        platform = dict(slurm=dict(gpu=dict(count=1)))
+        covering = dict(platform=platform, nodes=[dict(id="h100-idle")])
+        report = prepare.preflight_gpu_candidates(
+            covering, self.PEAK_MIB, probe=lambda: inventory)
+        self.assertEqual(report["status"], "CANDIDATE")
+        self.assertEqual(report["targetCandidates"], ["h100-idle"])
+
+        elsewhere = dict(platform=platform, nodes=[dict(id="h100-busy")])
+        report = prepare.preflight_gpu_candidates(
+            elsewhere, self.PEAK_MIB, probe=lambda: inventory)
+        self.assertEqual(report["status"], "TARGET_NODE_NOT_CANDIDATE")
+        self.assertEqual(report["targetNodes"], ["h100-busy"])
+
+        # Host names are accepted as well as ids, since both pin the same machine.
+        by_host = dict(platform=platform, nodes=[dict(id="n1", host="h100-idle")])
+        report = prepare.preflight_gpu_candidates(
+            by_host, self.PEAK_MIB, probe=lambda: inventory)
+        self.assertEqual(report["status"], "CANDIDATE")
+
     def test_scontrol_node_parser_reads_gres_state_and_allocation(self):
         text = (
             "NodeName=itiger01 Arch=x86_64\n"

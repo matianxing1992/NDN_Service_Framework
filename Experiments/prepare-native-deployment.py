@@ -1191,6 +1191,17 @@ def select_gpu_candidates(inventory, required_mib=None,
     return candidates, rejected
 
 
+def placement_node_names(placement):
+    """Every host identifier the placement pins, used to match preflight candidates."""
+    names = set()
+    for row in placement.get("nodes") or []:
+        for key in ("id", "host"):
+            value = row.get(key) if isinstance(row, dict) else None
+            if isinstance(value, str) and value:
+                names.add(value)
+    return names
+
+
 def preflight_gpu_candidates(placement, required_mib, probe=None):
     """Return a read-only candidate report before any allocation is submitted."""
     count = placement["platform"]["slurm"]["gpu"]["count"]
@@ -1206,6 +1217,19 @@ def preflight_gpu_candidates(placement, required_mib, probe=None):
         report.update(status="UNAVAILABLE", reason="scontrol unavailable on this host")
         return report
     candidates, rejected = select_gpu_candidates(inventory, required_mib)
+    # A cluster-wide candidate is not enough: Slurm hands out a specific node, so the
+    # placement's own node must be among the eligible ones. Without this check any other
+    # node satisfying the memory and device requirements would make the preflight pass,
+    # and the failure would surface at Selection time instead of before submission.
+    target = placement_node_names(placement)
+    if target:
+        # `select_gpu_candidates` returns rows, so compare on each row's node name.
+        matched = [row["node"] for row in candidates if row.get("node") in target]
+        if not matched:
+            report.update(status="TARGET_NODE_NOT_CANDIDATE", candidates=candidates,
+                          rejected=rejected, targetNodes=sorted(target))
+            return report
+        report["targetCandidates"] = matched
     report.update(status="CANDIDATE" if candidates else "NO_CANDIDATE",
                   candidates=candidates, rejected=rejected)
     return report
@@ -1863,7 +1887,9 @@ def main(argv=None):
                     candidates=[], rejected=[])
             else:
                 gpu_report = preflight_gpu_candidates(placement, required_mib)
-                if gpu_report["status"] in ("NO_CANDIDATE", "QUERY_FAILED"):
+                # Allow-list the success states: a new failure status must not
+                # silently pass the gate just because nobody added it here.
+                if gpu_report["status"] not in ("CANDIDATE", "UNAVAILABLE"):
                     raise ValueError("DEPLOYMENT_SLURM_GPU_PRECHECK_FAILED: " +
                                      json.dumps(gpu_report, sort_keys=True))
                 if gpu_report["status"] == "UNAVAILABLE" and not args.plan:
