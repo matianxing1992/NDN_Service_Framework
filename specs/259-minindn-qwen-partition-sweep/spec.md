@@ -1,62 +1,98 @@
-# Feature Specification: Persistent MiniNDN Qwen Partition Sweep
+# Feature Specification: DI Service Authorization and General Tensor-Parallel Optimization
 
-**Created**: 2026-12-01
-
-**Status**: Draft
-
-**Source baseline**: GitHub `Experimental` at `bc8d4fa1c250e7969149defc5a377ce329cfe6f2`
-
-**Input**: 在本机用 CPU、MiniNDN 和 Qwen3-0.6B INT4 补齐切分实验。一次启动网络及 Provider，由 Requester 连续提交不同切分的请求，比较延迟、流量和资源取舍。
+**Feature**: 259 | **Branch**: spec259 | **Date**: 2026-12-01 | **Status**: Partial — delivered with recorded gaps
 
 ## Motivation
 
-建议补做。现有周报的 GPU 对比和本地 Hybrid 数据使用不同的模型、拓扑、计时边界和流量定义。固定一个小模型、同一套请求和同一测量口径，可以回答按层切、按张量切和混合切分各自在哪里等待、每轮多传多少数据，以及带宽、时延、丢包或输入输出长度改变时，差异会如何变化。本地结果限定在共享 CPU 宿主上的受控 MiniNDN 条件。GPU 结果继续作为独立实验。
+同一推理服务更换执行布局时，部署方目前还要改 Controller 策略。一次本地实验复用了
+只列出 TP 角色的策略。在单 Provider 请求通过基础服务准入并进入 Selection 派发后，
+Core 因缺少 /Stage/All 的角色权限而拒绝执行。部署生成器也会把模型 stage/rank 放进
+Controller 策略。这使一项运行时分配决定变成了静态服务权限。
 
-原则上可行。Provider 的进程、身份和网络位置可以保持不变，每次请求的 native catalog、角色范围和固定放置由 Requester 指定，并通过真实 ACK 和 Selection 生效。当前部署入口在有限 Requester 退出后就结束 MiniNDN，因此需要让同一个部署 owner 顺序运行一组 Requester 配置。首轮小规模验证要证明同一组 Provider 能接纳种子矩阵中的布局，且旧请求结束后能干净地接下一条。
+目标是先解除这个耦合，再用 Qwen3-0.6B INT4 的 CPU MiniNDN 运行找出 TP 的主要
+等待和开销，在多个模型可共用的 DI 执行路径上降低暖态延迟。
 
 ## User Scenarios & Testing
 
-### User Story 1 - Run the suite from one boot (Priority: P1)
+### User Story 1 - Change a layout under the same service policy (Priority: P1)
 
-实验人员给出一份矩阵，启动一个 MiniNDN 实例和固定的三个 Provider。每个案例在同一 Requester 节点串行执行，可选择其中一个、两个或三个 Provider。
+同一 Requester 和一组已获服务授权的 Provider，在原 Controller 版本与策略下先后执行
+整模型、两段 PP、两 rank TP 和最小可行 Hybrid 分配。每次调用由 DI 从受信的 Provider
+能力生成并校验本轮分配。没有服务权限的参与者，即使提交可用能力或完整分配，也无法执行。
+有服务权限但不具备对应能力的 Provider，无法执行该 stage/rank。
 
-1. **Given** 三个 Provider 已经就绪，**When** Requester 依次提交单 Provider、PP、TP、Hybrid、再回到 PP 的短请求，**Then** 实际布局符合各自配置，Provider 的 PID、启动 epoch、身份及 NFD 保持一致。
-2. **Given** 某请求失败或达到截止时间，**When** 编排器回收该请求，**Then** 保留首个失败原因，按已验证的终态判断是否可接下一条，并在结束时回收本批资源。
+### User Story 2 - Reduce warm TP latency through the shared execution path (Priority: P1)
 
-### User Story 2 - Compare traffic and latency with matched inputs (Priority: P1)
-
-研究人员可以从相同模型和输入下的原始数据回答三类问题。切法不同造成多少流量及延迟差异，网络变差时每种切法的耗时变化多大，输入或输出变长时开销落在何处。
-
-1. **Given** 一份冻结矩阵，**When** 运行完整批次，**Then** 每个计划样本都有实际配置、请求结果、独立 token oracle、计时及流量口径，并记录有效、失败和未运行数量。
-2. **Given** 单 Provider、PP、TP、Hybrid 的实测样本，**When** 汇总比较，**Then** 可按同一网络、请求阶段和流量层级横向比较，也可评估相同 Provider 数的布局。
-
-### Edge Cases
-
-- 固定角色缺少合格 ACK、切分超出 GQA/INT4 合法边界、对错节点或错误接口施加网络整形，都必须定位到首次失败的边界。
-- 前一请求还有在途工作、检查点不匹配、权重缓存未达到预定状态时，保留证据并按真实状态判定该样本。
-- Provider、NFD 或拓扑改变即中止该 boot 的同进程批次。续跑使用新的 boot 标识并重新检查前置条件。
+工程师在两台 CPU Provider 的 MiniNDN 拓扑上，用同一 Qwen3-0.6B INT4 工作负载
+对比优化前后。可复核的请求、token 和双 rank 时间线说明时间花在计算、会话/数据准备、
+调度还是跨节点依赖上。修复复用签名计划、执行图和数据契约，不按模型名、参数量、
+INT4 或固定 rank 数选择专用快路径。
 
 ## Requirements
 
-### Functional Requirements
-
-- **FR-001 — Persistent deployment**. 一次 MiniNDN 启动覆盖计划批次。拓扑、NFD、Provider 身份、进程、CPU 配置和信任关系保持固定。Requester 串行发起请求，并逐案检查角色分配和生命周期。
-- **FR-002 — Comparable partitions**. 覆盖单 Provider、不同层切点的 PP、不同 rank 权重的 TP，以及两个 stage 顺序的 Hybrid。用相同的三 Provider 资源另比较 PP、TP、Hybrid。具体布局及原生接纳验收见 [plan.md](plan.md#experiment-matrix)。
-- **FR-003 — Comparable network and requests**. 在固定布局上分别改变带宽、单向延迟、丢包，以及固定网络下的输入长度和生成长度。每个对照带有明确基准、实际生效值和重复次数。
-- **FR-004 — Correctness and cache state**. 每个正式请求使用真实授权、放置和执行路径。每一轮的完整输出 token 与独立的原始模型参考结果一致。区分模型材料/ORT session 是否驻留和 KV 是否继承。
-- **FR-005 — Request evidence**. 逐请求记录从提交到首 token、最后 token 和业务终态的时间，记录依赖对象与 Data 字节、链路流量、CPU、内存、缓存状态、失败和清理。按相同定义汇总全部布局。
-- **FR-006 — Bounded and reproducible run**. 使用同一安装候选、可验证的模型输入和受限目录、缓存、日志及执行预算。保留矩阵顺序、失败样本和收尾证据，输出可由记录重算的表和图。
-
-### Key Entities
-
-- **Campaign**：固定的部署、安装候选、模型、布局与网络矩阵。
-- **Boot**：一次 MiniNDN 启动获得的网络及常驻进程身份。
-- **Sample**：一个布局、网络和输入配置下的一对关联请求及其证据。
-- **Layout**：精确层区间、各 stage 的 TP degree、实际 rank 切片和角色到 Provider 的映射。
+- **FR-001**：Controller 按身份与推理服务授权 Requester 和 Provider，沿用服务权限、撤销、
+  版本/租约、签名、加密与重放防护。DI 部署策略与切分方式无关。
+- **FR-002**：DI 只执行经过签名、请求与受选身份绑定的 Selection 分配。用当前能力、
+  本地注册和准备结果验证 backend、资源、stage/rank、分片覆盖和依赖所有权。
+  拒绝陈旧、缺失、失配及重放的分配。通用 Collaboration 的显式角色授权继续适用。
+- **FR-003**：复用现有计时、trace 和统计，拆出请求控制、预填充、逐 token 解码和收尾。
+  在真实执行 DAG 上归因到关键路径，独立记录重叠区间、尝试、等待、字节和 CPU 时间。
+- **FR-004**：根据已复测的主瓶颈修复共享 TP 路径。沿用端点身份、数据验证、版本化状态和
+  有界取消机制。暖态性能采样关闭逐次 ORT profile 与细粒度 trace。
+- **FR-005**：用独立模型参考和受保护的真实跨 Provider 通路验证正确性。另用既有
+  非 Qwen/非 INT4 的真实 ORT 测试覆盖相同被修改的执行边，以验证修改的适用范围。
+- **FR-006**：在主要优化通过后，重新运行 [TP 复测矩阵](plan.md#post-optimization-tp-reruns)。
+  比较不同 rank 规模、分片比例和逐项网络扰动，并检查 Hybrid 的 TP 段能否复用同一修复。
 
 ## Success Criteria
 
-- **SC-001**. 小型切换实验及正式批次均能用真实请求、选择证据和进程标识证明固定 Provider 复用。其间每个样本有唯一请求与会话标识，只有同一会话的后续轮次继承 KV。
-- **SC-002**. [矩阵](plan.md#experiment-matrix)的每个规定单元都达到计划有效重复数；缺失或失败保留在结果中，正式比较在完整性不足时标明范围。
-- **SC-003**. 同一结果可从逐请求记录重新计算，给出耗时、流量和资源的对照，区分实测、派生和缺失指标。至少可解释差异来自哪里等待或传输了什么。没有直接观测就保留为机制解释。
-- **SC-004**. 正常完成、取消和单案失败都留下结果及清理回执。批次退出后，没有本批残留的工作进程、MiniNDN 网络或挂载。
+- **SC-001**：原样复用同一服务策略和 Controller 版本进行受控切换，四种布局均能执行，
+  各自核对实际分配及输出。无服务权限、无相应能力或无效分配在应有边界拒绝，未进计算。
+- **SC-002**：同一基线能定位决定暖态 TP 墙钟的关键路径，给出相应计数、等待及未归因时间。
+  会话建立、Repo 材料获取和失败样本单列，采样开销经配对检查。
+- **SC-003**：同机同配置用配对样本验证通用修复。暖态四轮 TP 墙钟的配对中位改善至少
+  10%，且至少 6/7 对改善，模型参考、连续 KV 状态及失败/清理断言全部通过。
+  单 Provider 和 PP 控制的同口径中位时延退化各不超过 10%。按 [测量计划](plan.md)
+  判定结果，未达到目标保留实测和瓶颈，持续诊断。
+- **SC-004**：已改动的通用行为在非 Qwen/非 INT4 C++ 回归中可达。CPU MiniNDN 提供此次
+  分布式性能证据。其他模型、量化、CUDA 和 TigerCluster 的性能需要独立实测。
+- **SC-005**：复测矩阵逐行给出优化前后正确性、布局、时间和依赖成本。逐项说明收益、
+  退化或缺少可用证据的条件，不用一个 TP 配置代表所有配置。
+
+## Scope
+
+以 [调用链与类级设计](contracts/code-design.md) 为实现依据。
+用小型布局切换做授权见证。性能工作集中在匹配的 CPU TP 冷暖诊断、优化前后对比和
+有限复测。每项扰动只用一个对照水平，复用主要基线。吞吐压测、组合全扫和布局搜索另行评估。
+
+## 交付状态（2026-12-02）
+
+逐条对照需求，区分**已达成**与**未达成**。未达成项均记录了具体缺口，不用其他配置代填。
+证据集中在 [t002 归因记录](evidence/t002-warm-tp-attribution.md)，任务级状态见 [tasks.md](tasks.md)。
+
+| 需求 | 状态 | 依据 |
+| --- | --- | --- |
+| **FR-001** 按身份与服务授权，不再编码布局 | **达成** | 三处策略生成器不写 `service/ROLE/<role>`；单 Provider、PP、TP 三种布局用同一种策略结构各自 COMPLETE 且 oracle PASS（`f260a07f0`、`5e3b84945`）。未做：最小 Hybrid（无布局定义） |
+| **FR-002** 只执行签名且受选绑定的分配 | **达成** | 四轮 TP 的 `NDNSF_DI_NATIVE_SELECTION_COMMITTED` 与 `attemptEpoch` 逐轮核对；oracle 校验 selection/plan digest 一致性 |
+| **FR-003** 拆出请求控制、预填充、解码、收尾并归因 | **达成** | 用逐次 `duration_us` + 并发折减给出暖态分解：输入获取 7.8 s / 44%、ORT 2.15 s / 12%、其余 7.65 s / 44% |
+| **FR-004** 按复测的主瓶颈修复共享 TP 路径 | **部分** | 已修复会话缓存容量瓶颈（`DI_ONNX_SESSION_CACHE_CAPACITY`），使四轮 TP 首次 COMPLETE。**未达成**：10% 中位改善——七项独立检查证明「通用 TP 路径」内无可优化位置 |
+| **FR-005** 独立模型参考 + 真实跨 Provider 通路验证正确性 | **达成** | `providerLogitsMaxAbsoluteError = 0.0`，`checkpointAuthentication = VERIFIED`（`09ed3c6b4`） |
+| **FR-006** 优化后复测 TP 矩阵 | **部分** | 4/7 行：R0 COMPLETE 203.51 s、R5 COMPLETE 319.48 s、R4 与 R6 在 900 s 预算内 FAILED（边界已用时间戳定位）。**未做** R1/R2/R3 |
+
+### 未达成项与缺口
+
+| 项 | 缺口性质 | 具体位置 |
+| --- | --- | --- |
+| SC-003 的 10% 中位改善 | **无可优化位置** | 1 880 次依赖获取 p50 203 ms 是对端计算；并发已达 plan 上限 56；无 candidate 可配对 |
+| R1（3:1 非等分） | 算法 | `native-qwen-tensor-split.cpp:134-143` 的 `checkedPart` 强制等分 |
+| R2（4 rank） | 算法 + 制品 | `NativePlanning.cpp:776` 显式只接受 two-rank；另需 4 路切分产物 |
+| R3 / Hybrid | 算法 | splitter 的 degree 是每次 plan 的单一标量，无法按 stage 混合 |
+
+四者都不是配置或执行问题。R2 的制品缺口在 Spec 224 里也未解决
+（`specs/224-tensor-parallel/evidence/implementation.md` 记录同一阻塞）。
+
+### 未验证事项
+
+- 七对匹配样本（SC-003 的配对测量）未做，因为没有 candidate。
+- R5/R6 的运行期 `tc` 配置未采集；链路条件只有 topology 声明与配置摘要为证。
+- 会话缓存下限 64 只覆盖当前最深的 58 子图计划，常驻内存峰值未测量。
