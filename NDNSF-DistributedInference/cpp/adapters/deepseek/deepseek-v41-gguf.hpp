@@ -92,6 +92,32 @@ struct GgufShardIndex
 GgufShardIndex
 nativeReadGgufShardIndex(const std::filesystem::path& path);
 
+/** MoE geometry read from the frozen GGUF metadata. */
+struct GgufMoeGeometry
+{
+  std::uint64_t blockCount = 0;
+  std::uint64_t expertCount = 0;
+  std::uint64_t topK = 0;
+  std::uint64_t sharedExpertCount = 0;
+  std::uint64_t hiddenSize = 0;
+  std::uint64_t expertIntermediateSize = 0;
+};
+
+/** One contiguous expert range assigned to a rank for a given EP degree. */
+struct GgufExpertRange
+{
+  std::uint64_t begin = 0;
+  std::uint64_t end = 0;
+};
+
+/** Extract and validate the DeepSeek MoE geometry from GGUF scalar metadata. */
+GgufMoeGeometry
+nativeGgufMoeGeometry(const GgufShardIndex& index);
+
+/** Split the routed-expert space evenly across `degree` ranks. */
+std::vector<GgufExpertRange>
+nativeGgufExpertRanges(const GgufMoeGeometry& geometry, std::uint64_t degree);
+
 /** Material role family of one tensor, used only for inventory grouping. */
 enum class GgufTensorRoleKind
 {

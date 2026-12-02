@@ -514,6 +514,43 @@ nativeReadGgufShardIndex(const std::filesystem::path& path)
   return index;
 }
 
+GgufMoeGeometry
+nativeGgufMoeGeometry(const GgufShardIndex& index)
+{
+  const auto read = [&](const char* key) -> std::uint64_t {
+    const auto entry = index.metadata.find(key);
+    if (entry == index.metadata.end())
+      fail("GGUF_MOE_METADATA_MISSING", key);
+    return parseUnsigned(entry->second, "GGUF_MOE_METADATA_INVALID");
+  };
+  GgufMoeGeometry geometry;
+  geometry.blockCount = read("deepseek41.block_count");
+  geometry.expertCount = read("deepseek41.expert_count");
+  geometry.topK = read("deepseek41.expert_used_count");
+  geometry.sharedExpertCount = read("deepseek41.expert_shared_count");
+  geometry.hiddenSize = read("deepseek41.embedding_length");
+  geometry.expertIntermediateSize = read("deepseek41.expert_feed_forward_length");
+  if (geometry.blockCount == 0 || geometry.expertCount == 0 || geometry.topK == 0 ||
+      geometry.topK > geometry.expertCount ||
+      geometry.sharedExpertCount > geometry.expertCount ||
+      geometry.hiddenSize == 0 || geometry.expertIntermediateSize == 0)
+    fail("GGUF_MOE_GEOMETRY_INVALID");
+  return geometry;
+}
+
+std::vector<GgufExpertRange>
+nativeGgufExpertRanges(const GgufMoeGeometry& geometry, std::uint64_t degree)
+{
+  if (degree == 0 || geometry.expertCount % degree != 0)
+    fail("GGUF_MOE_DEGREE_INVALID");
+  std::vector<GgufExpertRange> ranges;
+  ranges.reserve(static_cast<std::size_t>(degree));
+  const auto width = geometry.expertCount / degree;
+  for (std::uint64_t rank = 0; rank < degree; ++rank)
+    ranges.push_back({rank * width, (rank + 1) * width});
+  return ranges;
+}
+
 std::vector<GgufTensorRole>
 nativeClassifyGgufTensors(const GgufShardIndex& index)
 {

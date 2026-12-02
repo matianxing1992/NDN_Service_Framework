@@ -113,13 +113,18 @@ struct TensorSpec
 std::vector<std::uint8_t>
 makeShard(const std::vector<TensorSpec>& tensors, bool arrayMetadata = false,
           std::uint32_t version = 3, std::uint64_t dataSize = 512,
-          bool duplicateMetadata = false, std::uint64_t blockCount = 0)
+          bool duplicateMetadata = false, std::uint64_t blockCount = 0,
+          std::uint64_t expertCount = 0, std::uint64_t topK = 0,
+          std::uint64_t sharedExperts = 0, std::uint64_t hiddenSize = 0,
+          std::uint64_t intermediateSize = 0)
 {
   Bytes bytes;
   bytes.raw("GGUF");
   bytes.u32(version);
   bytes.u64(tensors.size());
-  bytes.u64((arrayMetadata ? 3 : 2) + (duplicateMetadata ? 1 : 0) + (blockCount ? 1 : 0));
+  bytes.u64((arrayMetadata ? 3 : 2) + (duplicateMetadata ? 1 : 0) +
+            (blockCount ? 1 : 0) + (expertCount ? 1 : 0) + (topK ? 1 : 0) +
+            (sharedExperts ? 1 : 0) + (hiddenSize ? 1 : 0) + (intermediateSize ? 1 : 0));
   bytes.string("general.alignment");
   bytes.scalar(4, 32);
   bytes.string("split.no");
@@ -138,6 +143,18 @@ makeShard(const std::vector<TensorSpec>& tensors, bool arrayMetadata = false,
   if (blockCount) {
     bytes.string("deepseek41.block_count");
     bytes.scalar(4, static_cast<std::uint32_t>(blockCount));
+  }
+  if (expertCount) {
+    bytes.string("deepseek41.expert_count");
+    bytes.scalar(4, static_cast<std::uint32_t>(expertCount));
+    bytes.string("deepseek41.expert_used_count");
+    bytes.scalar(4, static_cast<std::uint32_t>(topK));
+    bytes.string("deepseek41.expert_shared_count");
+    bytes.scalar(4, static_cast<std::uint32_t>(sharedExperts));
+    bytes.string("deepseek41.embedding_length");
+    bytes.scalar(4, static_cast<std::uint32_t>(hiddenSize));
+    bytes.string("deepseek41.expert_feed_forward_length");
+    bytes.scalar(4, static_cast<std::uint32_t>(intermediateSize));
   }
   for (const auto& tensor : tensors) {
     bytes.string(tensor.name);
@@ -444,6 +461,30 @@ BOOST_AUTO_TEST_CASE(ExpertCacheEvictsOnlyUnleasedSlices)
   BOOST_CHECK_EQUAL((*first)[0], 'A');
   BOOST_CHECK(cache.stats().evictions >= 1u);
   BOOST_CHECK_LE(cache.stats().bytesResident, 300u);
+}
+
+BOOST_AUTO_TEST_CASE(MoeGeometryAndExpertRangesComeFromMetadata)
+{
+  TempDirectory directory;
+  const auto path = directory.path("geometry.gguf");
+  writeFile(path, makeShard({kGate}, false, 3, 512, false, 40, 384, 6, 1, 5120, 2304));
+  const auto index = nativeReadGgufShardIndex(path);
+  const auto geometry = nativeGgufMoeGeometry(index);
+  BOOST_CHECK_EQUAL(geometry.blockCount, 40u);
+  BOOST_CHECK_EQUAL(geometry.expertCount, 384u);
+  BOOST_CHECK_EQUAL(geometry.topK, 6u);
+  BOOST_CHECK_EQUAL(geometry.sharedExpertCount, 1u);
+  BOOST_CHECK_EQUAL(geometry.hiddenSize, 5120u);
+  BOOST_CHECK_EQUAL(geometry.expertIntermediateSize, 2304u);
+  for (const auto degree : {1u, 2u, 4u, 8u}) {
+    const auto ranges = nativeGgufExpertRanges(geometry, degree);
+    BOOST_REQUIRE_EQUAL(ranges.size(), degree);
+    BOOST_CHECK_EQUAL(ranges.front().begin, 0u);
+    BOOST_CHECK_EQUAL(ranges.back().end, 384u);
+    for (std::size_t rank = 1; rank < ranges.size(); ++rank)
+      BOOST_CHECK_EQUAL(ranges[rank].begin, ranges[rank - 1].end);
+  }
+  BOOST_CHECK_THROW(nativeGgufExpertRanges(geometry, 5), std::runtime_error);
 }
 
 BOOST_AUTO_TEST_CASE(MaterialIndexFileReopensAndRejectsTampering)
