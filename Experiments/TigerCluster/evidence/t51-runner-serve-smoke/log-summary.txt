@@ -1,0 +1,5 @@
+286ef14431fc3af4e9e0ad50b550069b5b7da0fee444f40692a0a4d63dbe10ff  /project/tma1/ndnsf-di/ndnsf-gguf-serve-315186.log
+583 bytes
+output bytes: 517124
+count: 129280
+first logits: -4.900907 -1.0346713 -1.2535169

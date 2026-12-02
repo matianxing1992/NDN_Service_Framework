@@ -1,0 +1,4 @@
+JobID|JobName|NodeList|AllocTRES|State|ExitCode|Elapsed
+315186|ndnsf-gguf-serve|itiger01|billing=16,cpu=16,mem=140G,node=1|COMPLETED|0:0|00:00:31
+315186.batch|batch|itiger01|cpu=16,mem=140G,node=1|COMPLETED|0:0|00:00:31
+315186.extern|extern|itiger01|billing=16,cpu=16,mem=140G,node=1|COMPLETED|0:0|00:00:31

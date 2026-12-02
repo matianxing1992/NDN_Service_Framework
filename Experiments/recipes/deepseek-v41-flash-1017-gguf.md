@@ -219,3 +219,20 @@ This is the standalone `ndnsf-di-gguf-runner` prototype against the real
 six-shard model, CPU-only (`-ngl 0`). It proves the native runner can load and
 execute the frozen GGUF; it is not yet an NDNSF Provider result, and generation
 quality/rate are not qualified by this one-token run.
+
+## Serve-mode smoke (Tiger, 2026-12-02)
+
+Slurm `315186` on `itiger01` completed exit 0 in `00:00:31` (model page cache was
+warm; MaxRSS 1,087,836 KiB). The runner loaded the real six-shard GGUF in
+`--serve` mode, accepted token line `1`, and wrote one binary logits response:
+
+```
+output bytes: 517124
+count: 129280
+first logits: -4.900907 -1.0346713 -1.2535169
+```
+
+`517124 = 4 + 129280 * 4`, so the response is a complete count plus float32
+vector. Raw evidence:
+`Experiments/TigerCluster/evidence/t51-runner-serve-smoke/`.
+This validates the serve transport, not an NDNSF Provider execution or T52.
