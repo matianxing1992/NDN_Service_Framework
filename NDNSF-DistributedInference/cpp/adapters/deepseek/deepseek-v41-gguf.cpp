@@ -330,6 +330,20 @@ nativeGgufTensorTypeName(GgufTensorType type) noexcept
   return "UNKNOWN";
 }
 
+const char*
+nativeGgufTensorRoleKindName(GgufTensorRoleKind kind) noexcept
+{
+  switch (kind) {
+  case GgufTensorRoleKind::FIXED: return "fixed";
+  case GgufTensorRoleKind::LAYER_DENSE: return "layer_dense";
+  case GgufTensorRoleKind::ROUTED_EXPERT: return "routed_expert";
+  case GgufTensorRoleKind::SHARED_EXPERT: return "shared_expert";
+  case GgufTensorRoleKind::ENGRAM: return "engram";
+  case GgufTensorRoleKind::UNCLASSIFIED: return "unclassified";
+  }
+  return "unclassified";
+}
+
 GgufShardIndex
 nativeReadGgufShardIndex(const std::filesystem::path& path)
 {
@@ -436,6 +450,82 @@ nativeReadGgufShardIndex(const std::filesystem::path& path)
   return index;
 }
 
+std::vector<GgufTensorRole>
+nativeClassifyGgufTensors(const GgufShardIndex& index)
+{
+  std::map<std::string, GgufTensorRole> roles;
+  for (const auto& tensor : index.tensors) {
+    GgufTensorRole role;
+    if (tensor.name.rfind("blk.", 0) == 0) {
+      const auto layerStart = 4;
+      const auto dot = tensor.name.find('.', layerStart);
+      if (dot == std::string::npos || dot == layerStart)
+        role.role = "unclassified." + tensor.name;
+      else {
+        std::uint64_t layer = 0;
+        try {
+          std::size_t consumed = 0;
+          layer = std::stoull(tensor.name.substr(layerStart, dot - layerStart), &consumed);
+          if (consumed != dot - layerStart)
+            throw std::invalid_argument("layer");
+        } catch (...) {
+          role.role = "unclassified." + tensor.name;
+        }
+        if (role.role.empty()) {
+          const auto suffix = tensor.name.substr(dot + 1);
+          if (suffix.find("engram") != std::string::npos) {
+            role.role = "layer." + std::to_string(layer) + ".engram";
+            role.kind = GgufTensorRoleKind::ENGRAM;
+          } else if (suffix.find("_exps") != std::string::npos ||
+                     suffix.find(".experts.") != std::string::npos) {
+            role.role = "layer." + std::to_string(layer) + ".routed_experts";
+            role.kind = GgufTensorRoleKind::ROUTED_EXPERT;
+          } else if (suffix.find("_shexp") != std::string::npos ||
+                     suffix.find("shared_expert") != std::string::npos) {
+            role.role = "layer." + std::to_string(layer) + ".shared_expert";
+            role.kind = GgufTensorRoleKind::SHARED_EXPERT;
+          } else {
+            role.role = "layer." + std::to_string(layer) + ".dense";
+            role.kind = GgufTensorRoleKind::LAYER_DENSE;
+          }
+          role.layer = layer;
+        }
+      }
+    } else if (tensor.name.find("engram") != std::string::npos) {
+      role.role = "fixed.engram";
+      role.kind = GgufTensorRoleKind::ENGRAM;
+    } else if (tensor.name.find("token_embd") != std::string::npos) {
+      role.role = "fixed.embedding";
+      role.kind = GgufTensorRoleKind::FIXED;
+    } else if (tensor.name.find("output_norm") != std::string::npos) {
+      role.role = "fixed.final_norm";
+      role.kind = GgufTensorRoleKind::FIXED;
+    } else if (tensor.name == "output.weight" || tensor.name.rfind("output.", 0) == 0) {
+      role.role = "fixed.output";
+      role.kind = GgufTensorRoleKind::FIXED;
+    } else if (tensor.name.find("vision") != std::string::npos) {
+      role.role = "fixed.vision";
+      role.kind = GgufTensorRoleKind::FIXED;
+    } else if (tensor.name.find("mtp") != std::string::npos) {
+      role.role = "fixed.mtp";
+      role.kind = GgufTensorRoleKind::FIXED;
+    } else {
+      role.role = "unclassified." + tensor.name;
+    }
+    auto& group = roles[role.role];
+    group.role = role.role;
+    group.kind = role.kind;
+    group.layer = role.layer;
+    group.tensorNames.push_back(tensor.name);
+    group.bytes += tensor.dataBytes;
+  }
+  std::vector<GgufTensorRole> result;
+  result.reserve(roles.size());
+  for (auto& entry : roles)
+    result.push_back(std::move(entry.second));
+  return result;
+}
+
 std::string
 nativeGgufShardSha256(const std::filesystem::path& path)
 {
@@ -485,6 +575,16 @@ nativeGgufMaterialIndexJson(const std::vector<std::filesystem::path>& shards)
     shard["metadataCount"] = index.metadataCount;
     shard["path"] = index.path;
     shard["sha256"] = nativeGgufShardSha256(path);
+    shard["roles"] = ndnsf::di::NativeJson::array();
+    for (const auto& role : nativeClassifyGgufTensors(index)) {
+      ndnsf::di::NativeJson entry;
+      entry["bytes"] = role.bytes;
+      entry["kind"] = nativeGgufTensorRoleKindName(role.kind);
+      entry["layer"] = role.layer;
+      entry["role"] = role.role;
+      entry["tensors"] = role.tensorNames;
+      shard["roles"].push_back(std::move(entry));
+    }
     shard["tensors"] = ndnsf::di::NativeJson::array();
     for (const auto& tensor : index.tensors) {
       ndnsf::di::NativeJson entry;

@@ -263,6 +263,42 @@ BOOST_AUTO_TEST_CASE(MaterialIndexIsCanonicalAndBindsShardDigest)
   BOOST_CHECK_THROW(nativeGgufMaterialIndexJson({path, path}), std::runtime_error);
 }
 
+BOOST_AUTO_TEST_CASE(TensorRolesAreGroupedWithoutInferringExecution)
+{
+  TempDirectory directory;
+  const auto path = directory.path("roles.gguf");
+  writeFile(path, makeShard({
+    {"token_embd.weight", {256}, static_cast<std::uint32_t>(GgufTensorType::IQ2_XXS), 0},
+    {"blk.0.attn_q.weight", {256}, static_cast<std::uint32_t>(GgufTensorType::IQ2_XXS), 256},
+    {"blk.0.ffn_gate_exps.weight", {256}, static_cast<std::uint32_t>(GgufTensorType::IQ2_XXS), 512},
+    {"blk.1.engram.weight", {32}, static_cast<std::uint32_t>(GgufTensorType::IQ4_NL), 768},
+    {"output_norm.weight", {256}, static_cast<std::uint32_t>(GgufTensorType::IQ2_XXS), 1024},
+  }, false, 3, 2048));
+  const auto index = nativeReadGgufShardIndex(path);
+  const auto roles = nativeClassifyGgufTensors(index);
+  BOOST_REQUIRE_EQUAL(roles.size(), 5u);
+  bool fixedEmbedding = false;
+  bool dense = false;
+  bool routed = false;
+  bool engram = false;
+  bool finalNorm = false;
+  for (const auto& role : roles) {
+    if (role.role == "fixed.embedding") fixedEmbedding = role.kind == GgufTensorRoleKind::FIXED;
+    if (role.role == "layer.0.dense") dense = role.kind == GgufTensorRoleKind::LAYER_DENSE;
+    if (role.role == "layer.0.routed_experts")
+      routed = role.kind == GgufTensorRoleKind::ROUTED_EXPERT;
+    if (role.role == "layer.1.engram") engram = role.kind == GgufTensorRoleKind::ENGRAM;
+    if (role.role == "fixed.final_norm") finalNorm = role.kind == GgufTensorRoleKind::FIXED;
+  }
+  BOOST_CHECK(fixedEmbedding);
+  BOOST_CHECK(dense);
+  BOOST_CHECK(routed);
+  BOOST_CHECK(engram);
+  BOOST_CHECK(finalNorm);
+  const auto document = ndnsf::di::nativeParseJson(nativeGgufMaterialIndexJson({path}));
+  BOOST_CHECK_GE(document.at("shards").at(0).at("roles").size(), 5u);
+}
+
 BOOST_AUTO_TEST_CASE(MaterialIndexFileReopensAndRejectsTampering)
 {
   TempDirectory directory;

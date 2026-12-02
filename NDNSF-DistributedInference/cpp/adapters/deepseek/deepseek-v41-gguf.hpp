@@ -92,6 +92,36 @@ struct GgufShardIndex
 GgufShardIndex
 nativeReadGgufShardIndex(const std::filesystem::path& path);
 
+/** Material role family of one tensor, used only for inventory grouping. */
+enum class GgufTensorRoleKind
+{
+  FIXED,
+  LAYER_DENSE,
+  ROUTED_EXPERT,
+  SHARED_EXPERT,
+  ENGRAM,
+  UNCLASSIFIED,
+};
+
+/** One inventory grouping derived from GGUF tensor names.
+ *
+ * The classifier is deliberately a naming inventory, not a model-fact oracle:
+ * a later T50 step must compare the resulting role set with the frozen shard
+ * inventory instead of treating this grouping as an execution decision.
+ */
+struct GgufTensorRole
+{
+  std::string role;
+  GgufTensorRoleKind kind = GgufTensorRoleKind::UNCLASSIFIED;
+  std::uint64_t layer = 0;
+  std::vector<std::string> tensorNames;
+  std::uint64_t bytes = 0;
+};
+
+/** Group one validated shard's tensors by their published GGUF names. */
+std::vector<GgufTensorRole>
+nativeClassifyGgufTensors(const GgufShardIndex& index);
+
 /** SHA-256 of the complete shard bytes, formatted as `sha256:<hex>`. */
 std::string
 nativeGgufShardSha256(const std::filesystem::path& path);
