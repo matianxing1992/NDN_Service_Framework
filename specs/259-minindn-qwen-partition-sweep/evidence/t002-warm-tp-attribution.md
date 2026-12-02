@@ -2011,3 +2011,62 @@ for (std::uint64_t rank = 0; rank < degree; ++rank) {
 （`qwen06b-pp-cpu.json` 里没有 Hybrid 变体）。这比「无机制」轻得多。**
 
 **本轮只做代码核实，未构造 Hybrid 配置，也未运行。**
+
+## R3 / Hybrid 的改动范围（本轮核实到具体行）
+
+上一轮确认 planner 支持逐 stage 的 degree。本轮核实生成器侧要改哪里。
+
+### 好消息：layerRanges 已经符合 R3
+
+`qwen06b-pp-cpu.json` 的 `qwen06b-pp-cpu-distributed` 变体：
+
+```
+layerRanges : [[0, 14], [14, 28]]      ← 正好是 R3 要的分段
+stageProviders : [0, 1]
+providerNodes : ['worker-0', 'worker-1']
+```
+
+**R3 需要的「前 14 层 + 后 14 层」分段已存在**，缺的只是让前段用 degree=2。
+
+### 需要改的三处
+
+| 位置 | 现状 | R3 需要 |
+| --- | --- | --- |
+| `prepare-native-deployment.py:652` | `tensor_degrees=[1] * len(roles)` | 从 layout 读，允许 `[2, 1]` |
+| 同文件 `:316-319` | 只接受 `[2]`（单 role）或 `[1,1]`（双 role） | 增加 `[2,1]` 分支 |
+| `:652` 的 `artifacts` 与 `del rank_artifact_digests_by_role` | 全部按 stage 身份 | degree>1 的 stage 需要 per-rank digest |
+
+### 第三处是真正的难点
+
+`:648-657` 目前：
+
+```python
+artifacts = {role: digest(json.dumps([graph, weight, profile, layer_range]))}
+split.update(..., tensor_degrees=[1] * len(roles),
+             artifact_digests_by_role=artifacts, ...)
+del split["rank_artifact_digests_by_role"]
+```
+
+它**删除**了 `rank_artifact_digests_by_role`，因为 pipeline 布局全是 degree 1。
+
+若前段改为 degree=2，则需要为那一段生成**两个互不相同的 rank digest**。而这两个值正是
+R2 里确认**无法凭空生成**的那类身份 —— 但注意：这里的 artifacts 是
+**由 `digest(json.dumps([graph, weight, profile, layer_range]))` 计算出来的派生值**，
+不是手工维护的固定值。
+
+**这是关键区别**：pipeline 路径的 artifact 身份是**可计算的**（有明确输入），
+而 TP catalog 里那两个是历史固定值。所以 R3 的 per-rank digest **可以由同一公式派生**，
+只需把 rank 纳入输入。
+
+### 因此 R3 是可做的
+
+| 项 | 判断 |
+| --- | --- |
+| 机制 | ✅ planner 已支持逐 stage degree |
+| 分段 | ✅ `[[0,14],[14,28]]` 已存在 |
+| per-rank digest | ✅ 可由现有公式加 rank 派生（非编造） |
+| 改动量 | 生成器三处，不触及 C++ |
+
+**这是本轮最重要的进展：R3 从「无机制」变为「三处生成器改动」。**
+
+**本轮未改代码，未构造 Hybrid 配置。**
