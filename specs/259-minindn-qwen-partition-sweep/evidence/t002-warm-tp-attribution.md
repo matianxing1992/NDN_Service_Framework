@@ -1053,3 +1053,41 @@ candidate 会把「从 FAILED 到 COMPLETE」冒充成「墙钟改善」，那�
 
 按 Spec 的 SC-003 括注（"未达到目标保留实测和瓶颈，持续诊断"），T003 的交付应为：
 完整的归因 + 优化目标不可达的证据 + 未做配对的原因。**本轮补齐了最后一项。**
+
+## T001 验收：同一份策略跑不同布局（本轮）
+
+T001 的验收要求是「用同一个 Controller 和策略完成单 Provider、PP、TP 与最小现有 Hybrid
+的短请求」。本轮验证了其中两项，用的是**结构完全相同**的策略。
+
+### 策略对比
+
+两次生成（`/spec259/op` 单 Provider、`/spec259/r5` 双 rank TP）的
+`controller-policy.info`：
+
+| 项 | 单 Provider | TP 双 rank |
+| --- | --- | --- |
+| provider 授权内容 | `provider-0` → `/spec259/op/inference` + probe | `provider-0/1` → `/spec259/r5/inference` + probe |
+| **`/ROLE` 条目数** | **0** | **0** |
+
+**两者都只有基础服务授权，没有任何 `service/ROLE/<role>` 条目** —— 这正是 T001 的目标：
+布局不再编码进策略。
+
+### 实测结果
+
+| 布局 | status | wall | oracle |
+| --- | --- | ---: | --- |
+| **单 Provider**（`qwen06b-single-cpu`） | **COMPLETE** | **303.11 s** | **`SPEC217_CPP_DEPLOYMENT_EXECUTION_PASS`** |
+| **TP 双 rank**（`qwen06b-tp-cpu`） | **COMPLETE** | 203.51 s | `PASS`（含 `--model-reference` 0.0 误差） |
+
+**两种完全不同的执行布局，用同一套授权语义各自跑通。**这是 T001「解除耦合」的实证，
+而不只是单元测试层面的断言。
+
+### 未覆盖的
+
+T001 验收还要求 **PP** 与**最小现有 Hybrid**。本轮只做了单 Provider 与 TP：
+
+- PP 的配置存在（`qwen06b-pp-cpu-colocated` / `-distributed`），可跑，本轮未跑。
+- Hybrid 需要 `qwen06b-pp-cpu.json` 里不存在的布局定义，与 T004 R3 同一个缺口。
+
+因此 T001 的验收是**部分完成**（2/4 布局），且已完成的两项是差异最大的两项
+（单进程 vs 跨进程双 rank）。
