@@ -577,7 +577,9 @@ readPipelineGraph(const GgufShardIndex& index)
     {"deepseek41.attention.output_lora_rank", &graph.windowAttention.outputRank},
     {"deepseek41.attention.sliding_window", &graph.windowAttention.window},
     {"deepseek41.rope.dimension_count", &graph.windowAttention.rotaryWidth},
+    {"deepseek41.attention.indexer.head_count", &compressed.indexHeads},
     {"deepseek41.attention.indexer.key_length", &compressed.indexWidth},
+    {"deepseek41.attention.indexer.top_k", &compressed.indexTopK},
     {"deepseek41.attention.indexer.candidate_block_size", &compressed.candidateBlockSize},
     {"deepseek41.attention.indexer.candidate_top_k_blocks", &compressed.candidateTopK},
     {"deepseek41.rope.scaling.original_context_length", &compressed.originalContextTokens},
@@ -703,6 +705,8 @@ readPipelineGraph(const GgufShardIndex& index)
         !std::binary_search(indexSources->begin(), indexSources->end(),
                             static_cast<std::uint32_t>(candidate)))))
     fail("GGUF_PIPELINE_GRAPH_LAYOUT", index.path);
+  if (candidate >= 0)
+    compressed.candidateLayer = static_cast<std::uint32_t>(candidate);
 
   const auto expandClamps = [&](auto& clamps, const auto& uniform) {
     if (uniform) {

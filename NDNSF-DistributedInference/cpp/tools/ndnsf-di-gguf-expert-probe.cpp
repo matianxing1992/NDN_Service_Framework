@@ -4,6 +4,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
 #ifdef NDNSF_DI_GGUF_EXPERT_PROBE_CPU
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-expert.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-indexer.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-kv-compressor.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-layer.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-swa.hpp"
@@ -11,6 +12,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 
 #include <fstream>
+#include <optional>
 #endif
 
 #include <cstdio>
@@ -24,10 +26,10 @@ using namespace ndnsf::di::deepseek;
 
 template<typename T>
 std::vector<T>
-readValues(const char* inputPath)
+readValues(const char* inputPath, std::uint64_t maxBytes = 4U << 20)
 {
   const auto inputBytes = std::filesystem::file_size(inputPath);
-  if (inputBytes % sizeof(T) || inputBytes > (4U << 20))
+  if (inputBytes % sizeof(T) || inputBytes > maxBytes)
     throw std::invalid_argument("invalid CPU expert probe input size");
   std::ifstream source(inputPath, std::ios::binary);
   std::vector<T> input(inputBytes / sizeof(T));
@@ -49,14 +51,14 @@ writeValues(const char* path, const std::vector<T>& result)
 }
 
 std::shared_ptr<const GgufPipelineMaterials>
-openMaterial(char* argv[], std::uint64_t layer)
+openMaterial(char* argv[], std::uint64_t layer, std::optional<std::uint64_t> end = {})
 {
-  if (layer > 1024)
+  if (layer >= 1024 || (end && (*end <= layer || *end > 1024)))
     throw std::invalid_argument("layer is outside the supported diagnostic range");
   auto role = std::make_shared<NativeSelectionRoleV3>();
   role->adapterId = "deepseek-v41";
   role->layerBegin = layer;
-  role->layerEnd = layer + 1;
+  role->layerEnd = end.value_or(layer + 1);
   role->ggufMaterialIndexDigest = argv[3];
   return std::make_shared<const GgufPipelineMaterials>(GgufPipelineMaterials{
     role, nativeOpenPinnedGgufMaterialIndexFile(argv[2], argv[3])});
@@ -176,6 +178,31 @@ runCpuKvCompressor(int argc, char* argv[])
               static_cast<unsigned long long>(state.nextPosition()), rows.size() / width, width);
 }
 
+void
+runCpuIndexer(int argc, char* argv[])
+{
+  const auto layer = std::stoull(argv[4]);
+  const auto begin = std::stoull(argv[5]);
+  const auto refine = argc == 13 ? std::optional<std::uint64_t>{std::stoull(argv[10])} :
+                                  std::nullopt;
+  if (refine && (*refine <= layer || *refine >= 1024))
+    throw std::invalid_argument("invalid CPU indexer refinement layer");
+  GgufCpuIndexer indexer(openMaterial(argv, layer, refine ? *refine + 1 : layer + 1),
+                         64U << 20, 2);
+  const auto rows = readValues<std::uint16_t>(argv[8], 64U << 20);
+  const auto selected = indexer.run(layer, begin, readValues<float>(argv[6]),
+                                    readValues<float>(argv[7]), layer, rows);
+  NativeJson report{{"rows", selected.rows()}, {"candidateBlocks", selected.candidateBlocks()}};
+  if (refine) {
+    const auto refined = indexer.run(*refine, begin, readValues<float>(argv[11]),
+                                     readValues<float>(argv[12]), layer, rows, &selected);
+    report["refinedRows"] = refined.rows();
+  }
+  std::ofstream output(argv[9]);
+  if (!(output << nativeCanonicalJson(report) << '\n'))
+    throw std::runtime_error("CPU indexer probe output write failed");
+}
+
 } // namespace
 #endif
 
@@ -184,6 +211,15 @@ main(int argc, char** argv)
 {
   try {
 #ifdef NDNSF_DI_GGUF_EXPERT_PROBE_CPU
+    if (argc > 1 && std::string_view(argv[1]) == "--cpu-indexer") {
+      if (argc != 10 && argc != 13) {
+        std::fprintf(stderr, "usage: %s --cpu-indexer INDEX PIN LAYER BEGIN INPUT QR KV OUTPUT "
+                            "[REFINE_LAYER REFINE_INPUT REFINE_QR]\n", argv[0]);
+        return 2;
+      }
+      runCpuIndexer(argc, argv);
+      return 0;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--cpu-kv-compressor") {
       if (argc < 7) {
         std::fprintf(stderr, "usage: %s --cpu-kv-compressor INDEX PIN LAYER ROWS CHUNK [CHUNK...]\n",

@@ -285,8 +285,26 @@ ndnsf-di-gguf-expert-probe --cpu-kv-compressor INDEX PIN LAYER OUT_ROWS PREFILL 
 
 The diagnostic writes successive completed rows as little-endian FP16 from
 position zero. Use layer 2 or 20 to exercise the two ratios on the frozen
-1017 artifact. Index selection and compressed attention consumption are
-separate runtime steps.
+1017 artifact.
+
+`GgufCpuIndexer` scores the stage's FP16 index keys using the admitted index
+writer's normalized input and query latents. Visibility is
+`floor((position + 1) / ratio)`. It returns sorted row IDs. The candidate
+writer also returns blocks ranked by their best visible row, with the newest
+block always kept. Refinement checks the original candidate owner and token
+range and selects rows only inside those blocks. Shared layers check their
+sealed index-writer identity when resolving a selection.
+
+```bash
+ndnsf-di-gguf-expert-probe --cpu-indexer INDEX PIN LAYER BEGIN INPUT QR KV OUTPUT \
+  [REFINE_LAYER REFINE_INPUT REFINE_QR]
+```
+
+`INPUT` and `QR` contain FP32 token rows. `KV` contains the completed FP16
+prefix including the current chunk. Layers 20 and 24 exercise candidate
+selection and refinement. This CPU implementation budgets scores for the
+visible prefix of the chunk. Scheduling the chunks and consuming the selected
+rows in compressed attention are stage responsibilities.
 
 ## Route assessment: why not GGUF -> ONNX
 

@@ -1,5 +1,6 @@
 #include "gguf-cpu-kv-compressor.hpp"
 #include "gguf-cpu-graph.hpp"
+#include "gguf-cpu-rope.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 
 #include <algorithm>
@@ -59,11 +60,7 @@ public:
     if (m_hidden == 0 || m_hidden > 65536 || m_context == 0 ||
         m_context > std::numeric_limits<std::int32_t>::max() ||
         m_rms <= 0 || m_keyWidth == 0 || m_keyWidth > 1024 || m_facts.indexWidth > 1024 ||
-        m_rotaryWidth == 0 || m_rotaryWidth % 2 || m_rotaryWidth > m_keyWidth ||
-        m_rotaryWidth > m_facts.indexWidth || m_facts.rotaryScaling != "yarn" ||
-        m_facts.originalContextTokens == 0 || m_facts.originalContextTokens > m_context ||
-        m_facts.rotaryBase <= 1.0f || m_facts.rotaryFactor < 1.0f ||
-        m_facts.yarnBetaFast < m_facts.yarnBetaSlow || m_facts.yarnBetaSlow <= 0.0f) {
+        !supportsGgufCompressedRotary(graph)) {
       throw std::invalid_argument("GGUF_CPU_KV_COMPRESSOR_METADATA");
     }
 
@@ -210,13 +207,8 @@ public:
       auto* pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, rowCount);
       pos->data = positions.data();
       const auto rotate = [&](ggml_tensor* value, std::uint32_t width) {
-        const auto scale = 1.0f / m_facts.rotaryFactor;
-        const auto correction = 1.0f / (1.0f + 0.1f * std::log(m_facts.rotaryFactor));
         auto* shaped = ggml_reshape_3d(ctx, value, width, 1, rowCount);
-        auto* rotated = ggml_rope_ext(ctx, shaped, pos, nullptr, m_rotaryWidth,
-          GGML_ROPE_TYPE_NORMAL, m_facts.originalContextTokens, m_facts.rotaryBase,
-          scale, 1.0f, correction, m_facts.yarnBetaFast, m_facts.yarnBetaSlow);
-        return ggml_rope_set_offset(rotated, width - m_rotaryWidth);
+        return applyGgufCompressedRotary(ctx, shaped, pos, m_rotaryWidth, m_facts);
       };
       rows = ggml_cast(ctx, ggml_concat(ctx, rotate(latent, m_keyWidth),
                                       rotate(ik, m_facts.indexWidth), 0), GGML_TYPE_F16);

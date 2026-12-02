@@ -5,6 +5,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-logits-runner.hpp"
 #ifdef NDNSF_TEST_GGUF_CPU_EXPERT
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-expert.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-indexer.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-kv-compressor.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-layer.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-swa.hpp"
@@ -211,7 +212,7 @@ makePipelineMetadata(const std::vector<std::uint32_t>& ratios,
   bytes.u32(3);
   bytes.u64(0);
   bytes.u64((expertClamp ? 23 : 11) + (withEngram ? 9 : 0) +
-            (withWindowAttention ? 10 : 0) + (withCompressor ? 7 : 0));
+            (withWindowAttention ? 10 : 0) + (withCompressor ? 9 : 0));
   bytes.string("deepseek41.block_count");
   bytes.scalar(4, blockCount.value_or(ratios.size()));
   bytes.string("deepseek41.context_length");
@@ -297,6 +298,10 @@ makePipelineMetadata(const std::vector<std::uint32_t>& ratios,
     bytes.scalar(6, bits);
   }
   if (withCompressor) {
+    bytes.string("deepseek41.attention.indexer.head_count");
+    bytes.scalar(4, 2);
+    bytes.string("deepseek41.attention.indexer.top_k");
+    bytes.scalar(4, 2);
     bytes.string("deepseek41.attention.indexer.key_length");
     bytes.scalar(4, 32);
     bytes.string("deepseek41.rope.scaling.original_context_length");
@@ -1569,6 +1574,79 @@ BOOST_AUTO_TEST_CASE(CpuKvCompressorPairsRowsAcrossChunksAndRejectsWrongState)
   const auto subsequent = compressor.run(0, 2, pair, continued.nextState);
   BOOST_CHECK_EQUAL(subsequent.firstRow, 1u);
   BOOST_CHECK_EQUAL(subsequent.nextState.nextPosition(), 4u);
+}
+
+BOOST_AUTO_TEST_CASE(CpuIndexerPinsNewestBlockAndRefinesOnlyVisibleCandidates)
+{
+  TempDirectory directory;
+  const auto metadata = directory.path("metadata.gguf");
+  const auto weights = directory.path("weights.gguf");
+  writeFile(metadata, makePipelineMetadata({1, 1, 1}, {0}, {0, 2}, 0, {},
+                                            true, false, true, true));
+  const std::vector<TensorSpec> tensors{
+    {"blk.0.indexer.attn_q_b.weight", {8, 64}, 0, 0},
+    {"blk.0.indexer.proj.weight", {32, 2}, 0, 2048},
+    {"blk.2.indexer.attn_q_b.weight", {8, 64}, 0, 2304},
+    {"blk.2.indexer.proj.weight", {32, 2}, 0, 4352}};
+  constexpr std::size_t DATA_BYTES = 4608;
+  auto data = makeShard(tensors, false, 3, DATA_BYTES);
+  for (std::size_t i = 0; i < tensors.size(); ++i) {
+    const float weight = i == 2 ? -1.0f : 1.0f;
+    std::memcpy(data.data() + data.size() - DATA_BYTES + tensors[i].offset, &weight, sizeof(weight));
+  }
+  writeFile(weights, data);
+  const auto index = directory.path("index.json");
+  const auto inventory = nativeGgufMaterialIndexJson({metadata, weights});
+  std::ofstream(index) << inventory;
+  const auto pin = nativePlanningDigest(inventory);
+  auto role = std::make_shared<NativeSelectionRoleV3>();
+  role->layerEnd = 3;
+  role->ggufMaterialIndexDigest = pin;
+  const auto material = std::make_shared<const GgufPipelineMaterials>(GgufPipelineMaterials{
+    role, nativeOpenPinnedGgufMaterialIndexFile(index, pin)});
+  GgufCpuIndexer indexer(material, 4U << 20, 2);
+  const std::vector<float> input(64, 1.0f), qr(16, 1.0f);
+  std::vector<std::uint16_t> rows(18 * 64);
+  for (std::size_t row = 0; row < 18; ++row) {
+    rows[row * 64] = 0x5640; // Latent is outside the index key view.
+    rows[row * 64 + 32] = 0x3c00;
+  }
+  for (const auto row : {0u, 1u, 2u})
+    rows[row * 64 + 32] = 0x4500; // +5, tied score at the row cutoff.
+  rows[3 * 64 + 32] = 0xc200; // -3
+  rows[8 * 64 + 32] = 0x4400; // +4
+  rows[9 * 64 + 32] = 0xcc00; // -16, attractive to refinement but excluded by the source.
+  rows[16 * 64 + 32] = 0xc400; // -4
+  rows[17 * 64 + 32] = 0xc900; // -10, invisible to the first query.
+  const auto coarse = indexer.run(0, 16, input, qr, 0, rows);
+  const GgufIndexSelection::TokenRows expectedCoarse{{0, 1}, {0, 1}};
+  const GgufIndexSelection::TokenRows expectedBlocks{{0, 2}, {0, 2}};
+  BOOST_CHECK(coarse.rows() == expectedCoarse);
+  BOOST_CHECK(coarse.candidateBlocks() == expectedBlocks);
+  BOOST_CHECK(indexer.resolve(1, 16, 2, coarse) == expectedCoarse);
+  const auto refined = indexer.run(2, 16, input, qr, 0, rows, &coarse);
+  const GgufIndexSelection::TokenRows expectedRefined{{3, 16}, {16, 17}};
+  BOOST_CHECK(refined.rows() == expectedRefined);
+  BOOST_CHECK(refined.candidateBlocks().empty());
+
+  const auto isError = [](const std::string& value) {
+    return [value](const std::exception& error) { return error.what() == value; };
+  };
+  BOOST_CHECK_EXCEPTION(indexer.run(1, 16, input, qr, 0, rows), std::invalid_argument,
+                        isError("GGUF_CPU_INDEXER_NOT_WRITER"));
+  BOOST_CHECK_EXCEPTION(indexer.run(2, 16, input, qr, 1, rows, &coarse), std::invalid_argument,
+                        isError("GGUF_CPU_INDEXER_KV_OWNER"));
+  BOOST_CHECK_EXCEPTION(indexer.run(2, 16, input, qr, 0, rows, &refined), std::invalid_argument,
+                        isError("GGUF_CPU_INDEXER_CANDIDATE"));
+  BOOST_CHECK_EXCEPTION(indexer.run(2, 16, input, qr, 0, rows), std::invalid_argument,
+                        isError("GGUF_CPU_INDEXER_CANDIDATE"));
+  BOOST_CHECK_EXCEPTION(indexer.resolve(1, 15, 2, coarse), std::invalid_argument,
+                        isError("GGUF_CPU_INDEXER_SELECTION"));
+  BOOST_CHECK_EXCEPTION(indexer.resolve(1, 16, 2, refined), std::invalid_argument,
+                        isError("GGUF_CPU_INDEXER_SELECTION"));
+  rows.pop_back();
+  BOOST_CHECK_EXCEPTION(indexer.run(0, 16, input, qr, 0, rows), std::invalid_argument,
+                        isError("GGUF_CPU_INDEXER_KV_ROWS"));
 }
 #endif
 

@@ -1131,6 +1131,7 @@ def build(bld):
                 source=['NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-expert.cpp',
                         'NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-layer.cpp',
                         'NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-engram.cpp',
+                        'NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-indexer.cpp',
                         'NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-kv-compressor.cpp',
                         'NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-swa.cpp'],
                 includes=['.', 'ndn-service-framework'],

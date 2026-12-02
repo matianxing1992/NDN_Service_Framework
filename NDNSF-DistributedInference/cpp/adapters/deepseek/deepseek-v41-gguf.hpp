@@ -278,7 +278,10 @@ struct GgufWindowAttentionFacts
 
 struct GgufCompressedAttentionFacts
 {
+  std::uint32_t indexHeads = 0;
   std::uint32_t indexWidth = 0;
+  std::uint32_t indexTopK = 0;
+  std::optional<std::uint32_t> candidateLayer;
   std::uint32_t candidateBlockSize = 0;
   std::uint32_t candidateTopK = 0;
   std::uint32_t originalContextTokens = 0;

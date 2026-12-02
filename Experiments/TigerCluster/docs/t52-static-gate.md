@@ -44,8 +44,11 @@ Available real evidence:
   A bounded local KV tail survives a chunk boundary.
 - The compressed KV producer computes ratio 2 and ratio 1 latent and index
   rows from authenticated weights. A ratio 2 fragment can cross a chunk
-  boundary without publishing an incomplete row. Index selection, compressed
-  attention consumption, stage KV commit and protected token history remain open.
+  boundary without publishing an incomplete row. The CPU indexer applies
+  per-query visibility, selects candidate blocks at 20, restricts the
+  refinement at 24, and verifies the source of a shared top-k selection.
+  Compressed attention consumption, stage KV commit and protected token
+  history remain open.
 
 Missing hop:
 
