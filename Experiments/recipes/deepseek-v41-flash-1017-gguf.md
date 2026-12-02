@@ -91,6 +91,18 @@ only the selected tensors. Run without role arguments to verify all shards.
 Material roles are storage groups. The deployment's execution role must
 bind the groups it needs for its layer range and state contract.
 
+To check the CPU lookup for selected Engram rows, use the v2 material index
+and the independently pinned digest. The diagnostic reports decoded float32
+values in the specified row order, including duplicate row IDs.
+
+```bash
+ndnsf-di-gguf-index --engram-rows /path/material-index.json \
+  "sha256:<pinned-material-digest>" 0 7278 19999
+```
+
+The diagnostic verifies the backing blocks before decoding and limits decoded
+output to 1 MiB. Use it with a bounded sample for numerical comparison.
+
 ## Route assessment: why not GGUF -> ONNX
 
 Checked 2026-12-02 against maintained sources:

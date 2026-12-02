@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -290,6 +291,18 @@ nativeReadGgufTensorRange(const std::filesystem::path& path,
                           const std::string& tensorName,
                           std::uint64_t relativeOffset,
                           std::uint64_t length);
+
+inline constexpr char GGUF_ENGRAM_TABLE[] = "per_layer_token_embd.weight";
+
+/** Gather verified IQ4_NL rows in caller order into a contiguous float32 buffer.
+ * The index must carry the sealed shard's block digests. maxOutputBytes bounds
+ * the decoded output, and requireActive may throw between rows to cancel the read.
+ */
+std::vector<float>
+nativeReadGgufEngramRows(const GgufShardIndex& index,
+                        const std::vector<std::uint32_t>& rows,
+                        std::uint64_t maxOutputBytes,
+                        const std::function<void()>& requireActive = {});
 
 /** Official type name for diagnostics and material manifests. */
 const char*

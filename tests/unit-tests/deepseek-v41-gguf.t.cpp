@@ -1237,6 +1237,71 @@ BOOST_AUTO_TEST_CASE(PinnedMaterialRejectsChangedBlocksWhenTheTensorIsRead)
     });
 }
 
+BOOST_AUTO_TEST_CASE(EngramRowsDecodeInRequestOrderAcrossAuthenticatedBlocks)
+{
+  constexpr std::size_t blockBytes = 1 << 20;
+  constexpr std::size_t rowWidth = 64;
+  constexpr std::size_t outputBudget = 3 * rowWidth * sizeof(float);
+  TempDirectory directory;
+  const auto shard = directory.path("engram.gguf");
+  const auto manifest = directory.path("index.json");
+  TensorSpec table{GGUF_ENGRAM_TABLE, {rowWidth, 2},
+                   static_cast<std::uint32_t>(GgufTensorType::IQ4_NL), 0};
+  const auto dataStart = makeShard({table}, false, 3, 0).size();
+  table.offset = blockBytes - dataStart - 32;
+  auto fixture = makeShard({table}, false, 3, blockBytes + 128);
+  const auto firstRow = dataStart + table.offset;
+  const auto block = [&](std::size_t offset, std::uint16_t scale, std::uint8_t packed) {
+    fixture[offset] = static_cast<std::uint8_t>(scale);
+    fixture[offset + 1] = static_cast<std::uint8_t>(scale >> 8);
+    std::fill_n(fixture.begin() + offset + 2, 16, packed);
+  };
+  block(firstRow, 0x3c00, 0xf0);
+  block(firstRow + 18, 0x3800, 0x89);
+  block(firstRow + 36, 0xc000, 0x80);
+  block(firstRow + 54, 0x0001, 0x1f);
+  writeFile(shard, fixture);
+  const auto seal = [&] {
+    const auto json = nativeGgufMaterialIndexJson({shard});
+    std::ofstream(manifest) << json;
+    return nativeOpenPinnedGgufMaterialIndexFile(manifest, nativePlanningDigest(json)).front();
+  };
+  const auto verified = seal();
+  const auto gathered = nativeReadGgufEngramRows(verified, {1, 0, 1}, outputBudget);
+  std::vector<float> expected;
+  for (const auto value : {254.f, -2.f, 113.f / (1 << 24), -104.f / (1 << 24),
+                           -127.f, 113.f, 6.5f, 0.5f,
+                           254.f, -2.f, 113.f / (1 << 24), -104.f / (1 << 24)})
+    expected.insert(expected.end(), 16, value);
+  BOOST_REQUIRE_EQUAL_COLLECTIONS(gathered.begin(), gathered.end(), expected.begin(), expected.end());
+
+  const auto errorIs = [](const std::string& code) {
+    return [code](const std::runtime_error& error) {
+      return std::string(error.what()).rfind(code, 0) == 0;
+    };
+  };
+  BOOST_CHECK_EXCEPTION(nativeReadGgufEngramRows(nativeReadGgufShardIndex(shard), {0}, outputBudget),
+    std::runtime_error, errorIs("GGUF_ENGRAM_UNVERIFIED_SHARD"));
+  BOOST_CHECK_EXCEPTION(nativeReadGgufEngramRows(verified, {2}, outputBudget),
+    std::runtime_error, errorIs("GGUF_ENGRAM_ROW_RANGE"));
+  BOOST_CHECK_EXCEPTION(nativeReadGgufEngramRows(verified, {0, 1, 0}, outputBudget - 1),
+    std::runtime_error, errorIs("GGUF_ENGRAM_OUTPUT_BUDGET"));
+  int checks = 0;
+  BOOST_CHECK_EXCEPTION(nativeReadGgufEngramRows(verified, {0, 1}, outputBudget, [&] {
+    if (++checks == 3) throw std::runtime_error("fixture cancelled");
+  }), std::runtime_error, errorIs("fixture cancelled"));
+
+  fixture[blockBytes] ^= 1;
+  writeFile(shard, fixture);
+  BOOST_CHECK_EXCEPTION(nativeReadGgufEngramRows(verified, {0}, outputBudget),
+    std::runtime_error, errorIs("GGUF_BLOCK_DIGEST_MISMATCH"));
+  fixture[blockBytes] ^= 1;
+  block(firstRow + 18, 0x7c00, 0x89);
+  writeFile(shard, fixture);
+  BOOST_CHECK_EXCEPTION(nativeReadGgufEngramRows(seal(), {0}, outputBudget),
+    std::runtime_error, errorIs("GGUF_ENGRAM_SCALE"));
+}
+
 BOOST_AUTO_TEST_CASE(TensorBytesRejectsNonBlockShapes)
 {
   BOOST_CHECK_THROW(nativeGgufTensorBytes(GgufTensorType::IQ2_XXS, {128}),

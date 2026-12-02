@@ -14,8 +14,10 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -368,34 +370,85 @@ isSha256(const std::string& value)
          });
 }
 
+class VerifiedBlockReader
+{
+public:
+  explicit VerifiedBlockReader(const GgufShardIndex& index)
+    : m_index(index)
+    , m_input(index.path)
+  {
+    if (m_input.size() != m_index.fileSize)
+      fail("GGUF_INTEGRITY_FILE", m_index.path);
+    if (m_index.blockDigests.empty() ||
+        m_index.blockDigests.size() != integrityBlockCount(m_index.fileSize))
+      fail("GGUF_INTEGRITY_RANGE", m_index.path);
+  }
+
+  void
+  read(std::uint64_t offset, std::uint8_t* destination, std::size_t length)
+  {
+    if (offset > m_index.fileSize || length > m_index.fileSize - offset)
+      fail("GGUF_INTEGRITY_RANGE", m_index.path);
+    const auto end = offset + length;
+    for (auto position = offset; position < end;) {
+      const auto number = position / INTEGRITY_BLOCK_BYTES;
+      const auto start = number * INTEGRITY_BLOCK_BYTES;
+      if (number != m_number) {
+        m_number.reset();
+        m_block.resize(std::min(INTEGRITY_BLOCK_BYTES, m_index.fileSize - start));
+        m_input.seek(start);
+        m_input.read(m_block.data(), m_block.size());
+        if (nativePlanningDigest(m_block.data(), m_block.size()) !=
+            m_index.blockDigests.at(number))
+          fail("GGUF_BLOCK_DIGEST_MISMATCH", m_index.path + ":" + std::to_string(number));
+        m_number = number;
+      }
+      const auto bytes = std::min(end, start + m_block.size()) - position;
+      std::copy_n(m_block.data() + (position - start), bytes, destination + (position - offset));
+      position += bytes;
+    }
+  }
+
+private:
+  const GgufShardIndex& m_index;
+  Reader m_input;
+  std::optional<std::uint64_t> m_number;
+  std::vector<std::uint8_t> m_block;
+};
+
 std::vector<std::uint8_t>
 readVerifiedRange(const std::filesystem::path& path, const GgufShardIndex& index,
                   std::uint64_t offset, std::uint64_t length)
 {
   if (path != index.path || offset > index.fileSize || length > index.fileSize - offset ||
-      index.blockDigests.size() != integrityBlockCount(index.fileSize))
+      length > std::numeric_limits<std::size_t>::max())
     fail("GGUF_INTEGRITY_RANGE", path.string());
-  Reader input(path);
-  if (input.size() != index.fileSize)
-    fail("GGUF_INTEGRITY_FILE", path.string());
-
+  VerifiedBlockReader input(index);
   std::vector<std::uint8_t> result(static_cast<std::size_t>(length));
-  std::vector<std::uint8_t> block;
-  const auto end = offset + length;
-  for (auto position = offset; position < end;) {
-    const auto blockNumber = position / INTEGRITY_BLOCK_BYTES;
-    const auto blockStart = blockNumber * INTEGRITY_BLOCK_BYTES;
-    block.resize(std::min(INTEGRITY_BLOCK_BYTES, index.fileSize - blockStart));
-    input.seek(blockStart);
-    input.read(block.data(), block.size());
-    if (ndnsf::di::nativePlanningDigest(block.data(), block.size()) !=
-        index.blockDigests.at(blockNumber))
-      fail("GGUF_BLOCK_DIGEST_MISMATCH", path.string() + ":" + std::to_string(blockNumber));
-    const auto bytes = std::min(end, blockStart + block.size()) - position;
-    std::copy_n(block.data() + (position - blockStart), bytes, result.data() + (position - offset));
-    position += bytes;
-  }
+  input.read(offset, result.data(), result.size());
   return result;
+}
+
+void
+decodeIq4NlRow(const std::vector<std::uint8_t>& encoded, float* output)
+{
+  constexpr std::array<int, 16> LEVELS = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+  for (std::size_t offset = 0; offset < encoded.size(); offset += 18, output += 32) {
+    const auto bits = std::uint16_t(encoded[offset]) | (std::uint16_t(encoded[offset + 1]) << 8);
+    const auto exponent = (bits >> 10) & 31;
+    const auto fraction = bits & 1023;
+    if (exponent == 31)
+      fail("GGUF_ENGRAM_SCALE");
+    const auto magnitude = exponent == 0 ? std::ldexp(static_cast<float>(fraction), -24)
+      : std::ldexp(static_cast<float>(1024 + fraction), exponent - 25);
+    const auto scale = (bits & 0x8000) ? -magnitude : magnitude;
+    for (std::size_t element = 0; element < 16; ++element) {
+      const auto codes = encoded[offset + 2 + element];
+      output[element] = scale * LEVELS[codes & 15];
+      output[16 + element] = scale * LEVELS[codes >> 4];
+    }
+  }
 }
 
 } // namespace
@@ -420,6 +473,59 @@ nativeReadGgufTensorRange(const std::filesystem::path& path,
   std::vector<std::uint8_t> bytes(static_cast<std::size_t>(length));
   input.read(bytes.data(), bytes.size());
   return bytes;
+}
+
+std::vector<float>
+nativeReadGgufEngramRows(const GgufShardIndex& index, const std::vector<std::uint32_t>& rows,
+                        std::uint64_t maxOutputBytes, const std::function<void()>& requireActive)
+{
+  if (index.blockDigests.empty())
+    fail("GGUF_ENGRAM_UNVERIFIED_SHARD", index.path);
+  const auto tensor = std::find_if(index.tensors.begin(), index.tensors.end(),
+    [](const GgufTensorInfo& entry) { return entry.name == GGUF_ENGRAM_TABLE; });
+  if (tensor == index.tensors.end() || tensor->type != GgufTensorType::IQ4_NL ||
+      tensor->shape.size() != 2 || tensor->shape[0] == 0 || tensor->shape[1] == 0 ||
+      tensor->shape[0] % nativeGgufTypeBlockElements(tensor->type) != 0 ||
+      tensor->absoluteOffset > index.fileSize ||
+      tensor->dataBytes > index.fileSize - tensor->absoluteOffset ||
+      tensor->dataBytes != nativeGgufTensorBytes(tensor->type, tensor->shape))
+    fail("GGUF_ENGRAM_TABLE_LAYOUT", index.path);
+  if (std::any_of(rows.begin(), rows.end(), [&](auto row) { return row >= tensor->shape[1]; }))
+    fail("GGUF_ENGRAM_ROW_RANGE");
+  if (rows.empty())
+    return {};
+  const auto width = tensor->shape[0];
+  const auto maxElements = std::min<std::uint64_t>(maxOutputBytes / sizeof(float),
+                                                   std::vector<float>{}.max_size());
+  if (width > maxElements / rows.size())
+    fail("GGUF_ENGRAM_OUTPUT_BUDGET");
+  if (requireActive)
+    requireActive();
+  VerifiedBlockReader input(index);
+  const auto rowSize = tensor->dataBytes / tensor->shape[1];
+  std::vector<float> output(static_cast<std::size_t>(rows.size() * width));
+  std::vector<std::uint8_t> encoded(static_cast<std::size_t>(rowSize));
+  std::vector<std::size_t> positions(rows.size());
+  std::iota(positions.begin(), positions.end(), 0u);
+  std::sort(positions.begin(), positions.end(), [&rows](auto a, auto b) { return rows[a] < rows[b]; });
+  std::optional<std::size_t> previous;
+  for (const auto position : positions) {
+    if (requireActive)
+      requireActive();
+    auto* destination = output.data() + position * width;
+    if (previous && rows[*previous] == rows[position]) {
+      std::copy_n(output.data() + *previous * width, width, destination);
+    }
+    else {
+      const auto offset = tensor->absoluteOffset + rows[position] * rowSize;
+      input.read(offset, encoded.data(), encoded.size());
+      decodeIq4NlRow(encoded, destination);
+    }
+    previous = position;
+  }
+  if (requireActive)
+    requireActive();
+  return output;
 }
 
 const char*

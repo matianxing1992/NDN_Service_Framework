@@ -1,10 +1,16 @@
 /** Emit the validated GGUF material inventory used by T50 preparation. */
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
 
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
+
+#include <algorithm>
+#include <charconv>
 #include <exception>
 #include <filesystem>
 #include <iostream>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 int
@@ -59,10 +65,44 @@ main(int argc, char** argv)
       return 1;
     }
   }
+  if (argc >= 5 && std::string(argv[1]) == "--engram-rows") {
+    using namespace ndnsf::di::deepseek;
+    try {
+      std::vector<std::uint32_t> rowIds;
+      for (int index = 4; index < argc; ++index) {
+        const std::string_view value(argv[index]);
+        const auto end = value.data() + value.size();
+        std::uint32_t row = 0;
+        const auto parsed = std::from_chars(value.data(), end, row);
+        if (parsed.ec != std::errc{} || parsed.ptr != end)
+          throw std::invalid_argument("GGUF_ENGRAM_ROW_ID");
+        rowIds.push_back(row);
+      }
+      const auto shards = nativeOpenPinnedGgufMaterialIndexFile(argv[2], argv[3]);
+      const auto hasTable = [](const GgufShardIndex& shard) {
+        return std::any_of(shard.tensors.begin(), shard.tensors.end(), [](const auto& tensor) {
+          return tensor.name == GGUF_ENGRAM_TABLE;
+        });
+      };
+      if (std::count_if(shards.begin(), shards.end(), hasTable) != 1)
+        throw std::runtime_error("GGUF_ENGRAM_TABLE_SHARD_COUNT");
+      const auto& shard = *std::find_if(shards.begin(), shards.end(), hasTable);
+      constexpr std::uint64_t MAX_DIAGNOSTIC_OUTPUT_BYTES = 1U << 20;
+      const auto values = nativeReadGgufEngramRows(shard, rowIds, MAX_DIAGNOSTIC_OUTPUT_BYTES);
+      ndnsf::di::NativeJson result = {{"rowIds", rowIds}, {"width", values.size() / rowIds.size()},
+                                    {"values", values}};
+      std::cout << ndnsf::di::nativeCanonicalJson(result) << '\n';
+      return 0;
+    } catch (const std::exception& error) {
+      std::cerr << error.what() << '\n';
+      return 1;
+    }
+  }
   if (argc < 2 || std::string(argv[1]).rfind("--", 0) == 0) {
     std::cerr << "usage: ndnsf-di-gguf-index SHARD... | --roles SHARD... | "
                  "--roles-from-index INDEX | --verify INDEX [ROLE_INDEX] | "
-                 "--verify-pinned INDEX ROLE_INDEX DIGEST SHARD_DIRECTORY [MATERIAL_ROLE ...]\n";
+                 "--verify-pinned INDEX ROLE_INDEX DIGEST SHARD_DIRECTORY [MATERIAL_ROLE ...] | "
+                 "--engram-rows INDEX DIGEST ROW_ID...\n";
     return 2;
   }
   std::vector<std::filesystem::path> shards;
