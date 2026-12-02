@@ -389,6 +389,28 @@ BOOST_AUTO_TEST_CASE(RoleClosureValidatesAllLayersAndEngram)
     });
 }
 
+BOOST_AUTO_TEST_CASE(RoutedExpertSlicesUseTheStackedLastDimension)
+{
+  TempDirectory directory;
+  const auto path = directory.path("experts.gguf");
+  writeFile(path, makeShard({{"blk.0.ffn_gate_exps.weight", {256, 2, 4},
+                             static_cast<std::uint32_t>(GgufTensorType::IQ2_XXS), 0}},
+                            false, 3, 1024));
+  const auto index = nativeReadGgufShardIndex(path);
+  const auto first = nativeGgufRoutedExpertSlice(index,
+    "blk.0.ffn_gate_exps.weight", 0);
+  BOOST_CHECK_EQUAL(first.expertCount, 4u);
+  BOOST_CHECK_EQUAL(first.bytes, 132u);
+  BOOST_CHECK_EQUAL(first.absoluteOffset, index.dataOffset);
+  const auto last = nativeGgufRoutedExpertSlice(index,
+    "blk.0.ffn_gate_exps.weight", 3);
+  BOOST_CHECK_EQUAL(last.absoluteOffset, index.dataOffset + 396);
+  BOOST_CHECK_THROW(nativeGgufRoutedExpertSlice(index,
+    "blk.0.ffn_gate_exps.weight", 4), std::runtime_error);
+  BOOST_CHECK_THROW(nativeGgufRoutedExpertSlice(index,
+    "blk.0.attn_q.weight", 0), std::runtime_error);
+}
+
 BOOST_AUTO_TEST_CASE(MaterialIndexFileReopensAndRejectsTampering)
 {
   TempDirectory directory;

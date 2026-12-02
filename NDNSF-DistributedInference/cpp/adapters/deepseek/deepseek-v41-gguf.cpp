@@ -311,6 +311,30 @@ nativeGgufTensorBytes(GgufTensorType type, const std::vector<std::uint64_t>& sha
                          "GGUF_TENSOR_BYTES_OVERFLOW");
 }
 
+GgufRoutedExpertSlice
+nativeGgufRoutedExpertSlice(const GgufShardIndex& index,
+                            const std::string& tensorName,
+                            std::uint64_t expertId)
+{
+  if (tensorName.find("_exps") == std::string::npos &&
+      tensorName.find(".experts.") == std::string::npos)
+    fail("GGUF_ROUTED_EXPERT_ROLE", tensorName);
+  const auto tensor = std::find_if(index.tensors.begin(), index.tensors.end(),
+    [&](const GgufTensorInfo& entry) { return entry.name == tensorName; });
+  if (tensor == index.tensors.end())
+    fail("GGUF_TENSOR_NOT_FOUND", tensorName);
+  if (tensor->shape.empty() || tensor->shape.back() == 0)
+    fail("GGUF_ROUTED_EXPERT_SHAPE", tensorName);
+  const auto expertCount = tensor->shape.back();
+  if (expertId >= expertCount)
+    fail("GGUF_ROUTED_EXPERT_RANGE", tensorName);
+  if (tensor->dataBytes % expertCount != 0)
+    fail("GGUF_ROUTED_EXPERT_STRIDE", tensorName);
+  const auto stride = tensor->dataBytes / expertCount;
+  return {tensor->name, expertId, expertCount,
+          tensor->absoluteOffset + expertId * stride, stride};
+}
+
 std::vector<std::uint8_t>
 nativeReadGgufTensorRange(const std::filesystem::path& path,
                           const GgufShardIndex& index,

@@ -156,6 +156,30 @@ nativeGgufRoleMaterialIndexJson(const std::vector<std::filesystem::path>& shards
 std::vector<GgufShardIndex>
 nativeReadGgufMaterialIndexFile(const std::filesystem::path& indexFile);
 
+/** One routed expert's byte interval inside a stacked expert tensor.
+ *
+ * GGUF stores routed experts as an extra last dimension (for example
+ * `[2304, 5120, 384]` for the 1017 experts).  This primitive maps an expert id
+ * to the exact shard interval used by the future T51 expert supply path; it does
+ * not decode or execute the expert.
+ */
+struct GgufRoutedExpertSlice
+{
+  std::string tensorName;
+  std::uint64_t expertId = 0;
+  std::uint64_t expertCount = 0;
+  std::uint64_t absoluteOffset = 0;
+  std::uint64_t bytes = 0;
+};
+
+/** Resolve one expert's slice in a tensor whose final dimension is the expert
+ *  count.  Fails unless the tensor name contains `_exps`/`.experts.`, the final
+ *  dimension is non-zero, and the tensor bytes divide evenly across experts. */
+GgufRoutedExpertSlice
+nativeGgufRoutedExpertSlice(const GgufShardIndex& index,
+                            const std::string& tensorName,
+                            std::uint64_t expertId);
+
 /** Read a bounded byte range inside one named tensor.
  *
  * The range is relative to the tensor start and must remain within its declared
