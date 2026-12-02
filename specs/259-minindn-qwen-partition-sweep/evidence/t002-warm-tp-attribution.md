@@ -1762,3 +1762,35 @@ R2 现在分成两半：
 | catalog 4 个 digest | **身份语义** | 需要用户确认是否接受「新生成的 4 个身份」 |
 
 **本轮未改任何代码，也未生成 digest。**上一轮改的三处 C++ 保持原样。
+
+## 探针实测：4 rank 的入口有两个硬限制（本轮）
+
+用 `/tmp` 下的探针 profile（4 provider、4 节点 topology）实际跑生成器，两次都停在入口：
+
+| 尝试 | 结果 |
+| --- | --- |
+| `--profile-file /tmp/tp4-probe.json` | `DEPLOYMENT_PROFILE_FILE_REQUIRES_SLURM_PLACEMENT` |
+| `--profile qwen06b-tp4-cpu-probe`（已放进 profiles 目录） | `invalid choice: 'qwen06b-tp4-cpu-probe'` |
+
+第二条是关键：`prepare-native-deployment.py:1752`
+
+```python
+profiles.add_argument("--profile", choices=(TP_PROFILE, *PIPELINE_PROFILES, *WIRED_VARIANTS))
+```
+
+**`--profile` 是一个冻结的 choices 列表。**新增布局必须同时注册常量（`:38-45`）与该常量指向的
+profile 文件，否则参数解析阶段就被拒绝，根本走不到第 26 轮参数化的那个分支。
+
+### 修正我此前的说法
+
+我在第 26 轮改的 `elif layout is None` 分支（`provider_nodes` 从 profile 读、按
+`len(provider_nodes)` 生成 roles）**是对的，但它不是入口**。4 rank 的路径是：
+
+1. `--profile` 的 choices 列表要接受新名字；
+2. profile 里要有 `providerNodes` 与 `topology`；
+3. catalog 的 `rank_artifact_digests_by_role` 要有 4 个值（**本轮未触碰**）。
+
+### 探针已清理
+
+两个探针文件均已删除，`git status` 无残留。**本轮没有新增任何 profile 或 catalog 值**，
+因为第 3 条涉及身份语义，仍在等你裁决。
