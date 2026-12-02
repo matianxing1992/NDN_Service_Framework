@@ -959,3 +959,50 @@ Spec 允许保留阻断，但条件是「生产入口或机器资源限制」。
 | R3 | **算法**：需按 stage 传不同 degree |
 
 三者都不是配置问题。**未用其他 rank 数或布局代填任何一行。**
+
+## FR-005 闭合：独立模型参考逐 logits 核对通过（本轮）
+
+此前 R0 的 oracle 只做到 `--require-multi-token`（前缀累积、epoch 递增、每轮完成），
+**没有独立模型参考**。本轮补上了。
+
+### 做法
+
+oracle 的 `--model-reference` 需要一个 `ndnsf-di-model-reference-source-v1` 描述符，
+其 `source` 段必须与 requester 配置里的 `catalog.source` 身份完全一致。该身份已在
+`configuration.json` 里，因此可以从部署产物直接构造，**不需要新制品**：
+
+```json
+{"schema":"ndnsf-di-model-reference-source-v1","source":{ ...catalog.source 原样... }}
+```
+
+即 `file`/`initializer_file`（canonical-source.onnx + model.onnx_data）加各自的摘要，
+共 9 个字段。
+
+### 结果
+
+```
+SPEC220_CPP_MODEL_REFERENCE_PASS
+  scope                     deployment-unsplit-model-reference
+  executionProvider         CPUExecutionProvider
+  checkpointAuthentication  VERIFIED
+  providerLogitsMaxAbsoluteError  0.0
+  cleanup                   ZERO_NONFORCED
+```
+
+**`providerLogitsMaxAbsoluteError = 0.0`**：TP 四路分发（2 rank × 33 epochs × 58 子图）
+的产出，与用同一 canonical 模型在单进程 CPU ORT 上执行的结果**逐 logits 完全一致**。
+
+### 这闭合了什么
+
+| 要求 | 之前 | 现在 |
+| --- | --- | --- |
+| FR-005「用独立模型参考验证正确性」 | ❌ 未做 | **✅ `0.0` 误差** |
+| SC-003 的「模型参考断言全部通过」 | ❌ 未做 | **✅** |
+
+**这是 T002/T003 里唯一一个从"未做"变成"已完成"的关键验收项**，且不依赖任何代码改动 ——
+此前缺的只是把部署产物里已有的身份信息拼成 oracle 期望的描述符。
+
+### 未覆盖的
+
+`performanceQualification: NOT_RUN`，且 `scope` 限于单次 request 的参考比对。
+SC-003 要求的**七对匹配样本**仍未做；本轮的贡献是把"正确性"从假设变成实测。
