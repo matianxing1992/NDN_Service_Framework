@@ -1,5 +1,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-expert-cache.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-logits-runner.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 
 #include <boost/test/unit_test.hpp>
@@ -485,6 +487,46 @@ BOOST_AUTO_TEST_CASE(MoeGeometryAndExpertRangesComeFromMetadata)
       BOOST_CHECK_EQUAL(ranges[rank].begin, ranges[rank - 1].end);
   }
   BOOST_CHECK_THROW(nativeGgufExpertRanges(geometry, 5), std::runtime_error);
+}
+
+BOOST_AUTO_TEST_CASE(GgufLogitsRunnerTranslatesTokenInputsAndLogits)
+{
+  struct FakeBackend final : GgufLogitsBackend
+  {
+    std::vector<std::int64_t> seen;
+    std::vector<float> logits(const std::vector<std::int64_t>& tokens) override
+    {
+      seen = tokens;
+      return {0.1f, 0.2f, 0.7f};
+    }
+  };
+  auto backend = std::make_shared<FakeBackend>();
+  GgufLogitsRunner runner(backend);
+  NamedTensor input;
+  input.name = "input_ids";
+  input.elementType = TensorElementType::Int64;
+  input.shape = {3};
+  input.payload.resize(3 * sizeof(std::int64_t));
+  const std::int64_t tokens[] = {7, 8, 9};
+  std::memcpy(input.payload.data(), tokens, sizeof(tokens));
+  RoleExecutionContext context;
+  TensorBundle bundle;
+  bundle.name = "input_ids";
+  bundle.payload = encodeTensorBundle({input});
+  bundle.expectedBytes = bundle.payload.size();
+  context.inputsByScope["tokens"] = bundle;
+  const auto outputs = runner.run(context);
+  BOOST_REQUIRE_EQUAL(outputs.count("logits"), 1u);
+  const auto decodedOutput = decodeTensorBundle(outputs.at("logits").payload);
+  BOOST_REQUIRE_EQUAL(decodedOutput.size(), 1u);
+  BOOST_CHECK_EQUAL(decodedOutput[0].shape.at(0), 3);
+  const auto* values = reinterpret_cast<const float*>(decodedOutput[0].payload.data());
+  BOOST_CHECK_CLOSE(values[2], 0.7f, 0.001f);
+  BOOST_CHECK_EQUAL(backend->seen.size(), 3u);
+  BOOST_CHECK_EQUAL(backend->seen[1], 8);
+
+  RoleExecutionContext empty;
+  BOOST_CHECK_THROW(runner.run(empty), std::runtime_error);
 }
 
 BOOST_AUTO_TEST_CASE(MaterialIndexFileReopensAndRejectsTampering)
