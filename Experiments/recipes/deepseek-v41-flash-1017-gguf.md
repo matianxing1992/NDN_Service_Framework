@@ -148,6 +148,14 @@ metadata shard is part of both stage closures and counts toward the source
 byte limit. The Provider passes typed material to the runner factory.
 Stage-aware GGUF execution still requires a registered backend.
 
+The Requester preparation contract uses the same pre-authorized manifest
+digest as the Provider configuration. The Authority must allow that exact
+digest independently. The Requester binds Selection to the pinned model
+metadata Data name and each role's GGUF artifact digest. The binding disables
+model prefetch and keeps key grant acquisition in the ordinary request flow.
+The production catalog must supply these bindings and its authenticated
+decoder ownership map.
+
 ## Route assessment: why not GGUF -> ONNX
 
 Checked 2026-12-02 against maintained sources:

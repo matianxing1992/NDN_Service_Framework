@@ -673,7 +673,7 @@ isCpuBackend(const std::string& backend)
 
 void
 validateSelectionRoleFields(const NativeSelectionRoleV3& role,
-                            double decodedConfidence)
+                            double decodedConfidence, bool allowUnplacedDevice = false)
 {
   const bool hasAssemblyIdentity =
     !role.modelManifestDigest.empty() || !role.artifactProfileDigest.empty() ||
@@ -715,7 +715,8 @@ validateSelectionRoleFields(const NativeSelectionRoleV3& role,
   if (role.role.empty() || role.selectedRole.empty() ||
       !validRoleCover || role.backend.empty() ||
       (isCpuBackend(role.backend) && !role.deviceSet.empty()) ||
-      (!isCpuBackend(role.backend) && role.deviceSet.size() != 1) ||
+      (!isCpuBackend(role.backend) && role.deviceSet.size() != 1 &&
+       !(allowUnplacedDevice && role.deviceSet.empty())) ||
       !isSha256Digest(role.artifactDigest) ||
       !isSha256Digest(role.recipeDigest) ||
       (role.roleKind != "PIPELINE_RANGE" &&
@@ -4782,6 +4783,20 @@ void validateNativeAssembly(const NativeSelectionRoleV3& role)
   const auto confidence = legacyTreeFromValue(NativeJson(role.postprocessConfidenceThreshold))
     .get_value<double>(0.0);
   validateSelectionRoleFields(role, confidence);
+}
+
+void
+validateNativePreparedGgufAssembly(const NativeSelectionRoleV3& role)
+{
+  if (role.ggufMaterialIndexDigest.empty())
+    throw std::invalid_argument("DI_GGUF_PIPELINE_SELECTION_CONTRACT");
+  validateAssemblyEncoding(role);
+  for (const auto& tensor : role.expectedInputs)
+    validateAssemblyTensorContract(tensor);
+  for (const auto& tensor : role.expectedOutputs)
+    validateAssemblyTensorContract(tensor);
+  // Physical device assignment is derived from an admitted Provider offer.
+  validateSelectionRoleFields(role, role.postprocessConfidenceThreshold, true);
 }
 
 void
