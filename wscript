@@ -1317,6 +1317,7 @@ def build(bld):
         # the source checkout; declare these after all native target generators.
         asset_tools = [
             'Experiments/prepare-model-assets.py',
+            'Experiments/prepare-deepseek-gguf-material.py',
             'Experiments/prepare-native-deployment.py',
             'Experiments/model_assets.py',
             'Experiments/native_probe_validation_links.py',
