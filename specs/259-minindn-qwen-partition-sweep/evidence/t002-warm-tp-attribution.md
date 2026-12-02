@@ -1172,3 +1172,59 @@ Spec 的 SC-003 要求的是同布局的 baseline/candidate 配对，不是跨�
 
 按 Spec 259 的许可条款，R2 记为「缺 per-rank artifact 生产能力」的未完成行，
 **不使用假 digest 或复用 2 路摘要代填** —— 后者会伪造验证。
+
+## R4 失败边界的时间归因（本轮，补齐审计第 5 项）
+
+审计指出 R4 的「链路不兼容」结论超出证据，本轮用时间戳把它归到了具体位置。
+
+### 决定性时间数据
+
+| 项 | 值 |
+| --- | --- |
+| `started_unix_seconds` | 1796205065.48 |
+| `wall_seconds` | 902.83 s |
+| **`active_wall_seconds`** | **900.98 s** |
+| profile 的 `requestTimeoutMs` | **900 000 ms = 900 s** |
+
+`active_wall` 与 `timeout_ms` 相差不到 1 秒，**确认是请求预算到期**。
+
+### 但 900 秒里发生了什么
+
+requester 日志的首末记录：
+
+| 位置 | wall 时间戳 | 进程内 steady |
+| --- | --- | ---: |
+| 首条记录（`phase=catalog`） | 1796205089 附近 | **33.41 s** |
+| 末条记录（`closeBegin`） | 1796205966.31 | **34.31 s** |
+
+**进程内单调时钟只走了 0.9 秒**（33.41 → 34.31），而 wall 走了 900.79 秒。
+中间的 **约 866 秒没有任何日志事件**。
+
+### 关键事实：provider 完成，requester 未收到
+
+| 指标 | 值 |
+| --- | ---: |
+| requester `tokenReceived` | **0** |
+| provider `EXECUTION_DONE` | **2** |
+| requester `CANCELLED_OR_DROPPED` | 1 |
+
+**Provider 侧完成了 2 次执行，而 requester 一个 token 都没收到。**这不是「带宽不够导致算得慢」，
+而是**在 10 Mbps 下响应/事件没有送达 requester**，于是它在 900 s 预算到期时以
+`terminal event timeout` 结束。
+
+### 修正后的 R4 结论
+
+| 之前 | 现在 |
+| --- | --- |
+| 「链路条件与布局不兼容」 | **预算到期；边界为「provider 完成但 requester 未收到 token」** |
+| 「传输量是硬约束」 | **未证实** —— provider 确实完成了执行 |
+
+**仍然未定位的是**：为什么 provider 完成后 requester 收不到。可能是响应在低带宽下被
+分片传输超过预算，也可能是 866 秒的空窗里某个阻塞调用挂住（`steady` 不动说明线程没有推进）。
+这需要看 NFD 侧的 face 计数或响应大小，**本轮未做**。
+
+### 这条修正的意义
+
+R4 从「布局不兼容」变成「provider 完成、requester 未收到」，**指向的是响应投递路径**，
+而不是计算或带宽本身的容量问题。这与 R6（0 token、首个 epoch 未完成）形态不同，
+两者的根因不能合并成一个「网络敏感性」结论 —— 这也是我上一轮撤回那个排序的原因。
