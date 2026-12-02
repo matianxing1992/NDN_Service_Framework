@@ -1369,3 +1369,56 @@ degree=2 的硬编码，说明**即使有 4 路制品，当前代码也拒绝 4 
 
 **风险与收益不成比例。**R2 记为「需三处代码改动 + 新制品线」的未完成行，
 不尝试以任何配置绕过。
+
+## R2 的改动范围比预想小（本轮，纠正上一轮的判断）
+
+上一轮说 R2 需要「三处代码改动 + 新制品线」，本轮逐处读实现后发现**其中两处是把 `2`
+换成 `degree()`，不是逻辑改动**。
+
+### 真正检查的是什么
+
+`native-source-transform.cpp:437`：
+
+```cpp
+if (plan.stepPlanVersion != NATIVE_STEP_PLAN_VERSION_V2 ||
+    stage == plan.stageLayout.end() || stage->degree() != 2 || rank >= 2 ||
+    stage->unitRoleIds[rank] != role)
+  throw std::invalid_argument("source entry program requires a bound degree-two V2 rank");
+```
+
+这个断言的内容是：**plan 的 stage degree 与 rank 一致，且该 rank 的角色名对得上**。
+`!= 2` 与 `>= 2` 只是「当前只有两 rank」的写法，**不是语义约束**。
+
+同理 `NativePlanning.cpp:776` 的 `identity->second.degree != 2` 也只校验身份一致性。
+
+### 与之对比：架构本身支持更高 degree
+
+同一仓库的 DeepSeek 路径 `deepseek-v41-facts.cpp:610`：
+
+```cpp
+if (degree != 1 && degree != 2 && degree != 4 && degree != 8)
+  fail("legal degree " + std::to_string(degree) + " is not one of 1/2/4/8");
+```
+
+**degree 取 4 与 8 是既有设计。**Qwen 路径只是没放开。
+
+### 一处真实的语义限制
+
+`NativePlanning.cpp:813` 的 `rank >= 2` 属于 `ffn-pair-partial` 变换：配对的两个 FFN
+半区只有两个参与者，**这一处是真正的两 rank 语义**，不能泛化。
+但它是 **source transform** 的可选分支，不是所有 TP 计划都走。
+
+### 修正后的 R2 工作量
+
+| 项 | 上一轮判断 | 本轮核实 |
+| --- | --- | --- |
+| `validateRank` | 核心校验需改动 | **改为 `stage->degree()` 与 `rank >= stage->degree()`** |
+| `NativePlanning.cpp:776` | 核心校验需改动 | 同上，改为与 identity 的 degree 比较 |
+| `NativePlanning.cpp:813` | 未区分 | **真实两 rank 语义，保持不变** |
+| 4 路制品 | 必需 | **仍然必需**，这是唯一的重活 |
+
+**所以 R2 的阻塞主要是制品生产，不是代码改动。**代码侧是两处把常量换成变量，
+加上一处保持原样。制品侧需要真正切分 `canonical-source.onnx` + `model.onnx_data`。
+
+这是对我上一轮判断的修正：我把「把 2 写成 degree()」误当成核心逻辑改动，
+因而高估了风险。**但制品缺口依然存在，R2 仍不能完成。**
