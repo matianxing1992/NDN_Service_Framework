@@ -104,7 +104,16 @@ Missing hop:
   supply, execution and peak memory under the sealed resource profile.
   The packed base passed its link and dependency checks in job 315365
   (`bb6de23586a94c8ce01fcaaf488eb38c6bd01fd8bb4c86cc5caa111948b50610`).
-  Application job 315380 has reached Waf compilation using this base.
+  Application job 315380 packed the `5589b491` candidate and checked the native
+  entry points. The application SIF digest is
+  `a09fc3cfeb823a78eeae4a60b62d4411e4e5c7bd808835bb9fbccd2fb2d87f69`.
+  The first standalone material and expert jobs reached the installed loader
+  but failed while initializing the default NDN keychain on a read-only home.
+  With an isolated job-local writable home, job 315410 ran on an H100.
+  It matched the two rows' independent expert IDs and weights, and rejected
+  the low weight budget without writing any outputs. The CPU path matched the
+  numerical reference. The CUDA output reached 2.02% relative L2 error against
+  the frozen 0.02% limit. The CUDA expert equivalence gate remains open.
 - The independent `b11870` reference exposes a graph-evaluation callback.
   Its DeepSeek text graph names the routed IDs and weights, shared expert
   contribution, Engram rows and output, and the post-FFN hidden stream at
@@ -125,7 +134,11 @@ Missing hop:
   commitments and protected cut Data identity, and compares the typed tensors
   and Requester result. The installed small CPU MiniNDN case passed in both
   requests and rejected missing epochs, changed Data identities and a changed
-  decode logit. The full-model routing and Engram observations remain open.
+  decode logit. The pinned CPU reference now records routing, shared expert
+  output and Engram tensors in separate typed per-epoch files. Its scheduler
+  fixture checked 126 tensors per epoch, including strided route IDs and
+  exact Engram gather IDs, and rejected a missing layer. The deployed layer
+  observations and full-weight comparison remain open.
 
 ## Gate 3 — all static issues closed
 

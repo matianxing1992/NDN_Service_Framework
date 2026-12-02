@@ -172,6 +172,10 @@ compare(const NativeJson& policy, const Path& reference, const Path& ingress, co
 
   std::size_t referenceFiles = 0;
   for (const auto& entry : std::filesystem::directory_iterator(reference)) {
+    if (entry.path().filename() == "layers" &&
+        std::filesystem::is_directory(entry.symlink_status())) {
+      continue;
+    }
     require(++referenceFiles <= generated.size() + 1 && entry.path().extension() == ".json",
             "unexpected file in reference capture directory");
   }

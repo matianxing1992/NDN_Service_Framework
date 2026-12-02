@@ -29,6 +29,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -148,6 +150,19 @@ public:
   {
     if (!std::filesystem::create_directory(m_options.oracleDirectory))
       throw std::runtime_error("oracle output directory already exists");
+    if (!std::filesystem::create_directory(m_options.oracleDirectory / "layers"))
+      throw std::runtime_error("cannot create oracle layer directory");
+    for (int layer = 0; layer < 40; ++layer) {
+      const auto suffix = "-" + std::to_string(layer);
+      m_layerTargets.emplace("ffn_moe_topk" + suffix, Observation::ROUTE_IDS);
+      m_layerTargets.emplace("ffn_moe_weights_scaled" + suffix, Observation::ROUTE_WEIGHTS);
+      m_layerTargets.emplace("ffn_shexp" + suffix, Observation::SHARED_EXPERT);
+    }
+    for (const auto layer : {1, 14}) {
+      const auto suffix = "-" + std::to_string(layer);
+      m_layerTargets.emplace("engram_rows" + suffix, Observation::ENGRAM_ROWS);
+      m_layerTargets.emplace("engram_out" + suffix, Observation::ENGRAM_OUTPUT);
+    }
   }
 
   void
@@ -155,6 +170,7 @@ public:
   {
     m_tokens = tokens;
     m_states.clear();
+    m_layerTensors.clear();
   }
 
   static bool
@@ -184,6 +200,7 @@ public:
         !std::all_of(logits, logits + vocabulary, [](float value) { return std::isfinite(value); })) {
       throw std::runtime_error("oracle epoch has incomplete or non-finite output");
     }
+    writeLayers(epoch);
     const auto file = m_options.oracleDirectory / ("epoch-" + std::to_string(epoch) + ".json");
     std::ofstream output(file);
     output << std::setprecision(std::numeric_limits<float>::max_digits10);
@@ -218,11 +235,136 @@ public:
   }
 
 private:
+  enum class Observation { ROUTE_IDS, ROUTE_WEIGHTS, SHARED_EXPERT, ENGRAM_ROWS, ENGRAM_OUTPUT };
+
   struct State
   {
     std::vector<std::int64_t> shape;
     std::vector<float> values;
   };
+
+  struct LayerTensor
+  {
+    std::vector<std::int64_t> shape;
+    std::variant<std::vector<std::int32_t>, std::vector<float>> values;
+  };
+
+  template<typename T>
+  void
+  recordLayerTensor(std::string name, const ggml_tensor& tensor, std::vector<std::int64_t> shape,
+                    std::size_t width, std::size_t stride)
+  {
+    constexpr auto TYPE = std::is_same_v<T, float> ? GGML_TYPE_F32 : GGML_TYPE_I32;
+    const auto rows = static_cast<std::size_t>(m_tokens);
+    const auto bytes = width * sizeof(T);
+    const auto* storage = tensor.view_src ? tensor.view_src : &tensor;
+    if (tensor.type != TYPE || !storage->buffer || !tensor.data || tensor.nb[0] != sizeof(T) ||
+        stride < bytes || ggml_nelements(&tensor) != static_cast<std::int64_t>(rows * width) ||
+        ggml_nbytes(&tensor) != (rows - 1) * stride + bytes) {
+      throw std::runtime_error("unexpected oracle layer tensor layout: " + name);
+    }
+    std::vector<T> values(rows * width);
+    for (std::size_t row = 0; row < rows; ++row)
+      ggml_backend_tensor_get(&tensor, values.data() + row * width, row * stride, bytes);
+    const auto valid = [&](T value) {
+      if constexpr (std::is_same_v<T, float>)
+        return std::isfinite(value);
+      else
+        return value >= 0 && value < (name.rfind("ffn_", 0) == 0 ? 384 : 768'022'850);
+    };
+    if (!std::all_of(values.begin(), values.end(), valid))
+      throw std::runtime_error("invalid oracle layer tensor values: " + name);
+    if (!m_layerTensors.emplace(std::move(name),
+                                LayerTensor{std::move(shape), std::move(values)}).second) {
+      throw std::runtime_error("duplicate oracle layer tensor");
+    }
+  }
+
+  void
+  observeLayer(const ggml_tensor& tensor, Observation observation)
+  {
+    // Dimensions come from the pinned 1017 text profile. GGML places the
+    // innermost dimension first; the stored shapes are token-major.
+    constexpr std::int64_t TOP_K = 6;
+    constexpr std::int64_t HIDDEN = 5120;
+    constexpr std::int64_t HEADS = 24;
+    constexpr std::int64_t HEAD_WIDTH = 256;
+    const auto dimensions = [&](std::int64_t a, std::int64_t b, std::int64_t c) {
+      if (tensor.ne[0] != a || tensor.ne[1] != b || tensor.ne[2] != c || tensor.ne[3] != 1)
+        throw std::runtime_error(std::string("unexpected oracle tensor dimensions: ") + tensor.name);
+    };
+    switch (observation) {
+    case Observation::ROUTE_IDS:
+      dimensions(TOP_K, m_tokens, 1);
+      recordLayerTensor<std::int32_t>(tensor.name, tensor, {m_tokens, TOP_K}, TOP_K, tensor.nb[1]);
+      break;
+    case Observation::ROUTE_WEIGHTS:
+      dimensions(1, TOP_K, m_tokens);
+      if (tensor.nb[1] != sizeof(float))
+        throw std::runtime_error("oracle route weights are not contiguous within a token");
+      recordLayerTensor<float>(tensor.name, tensor, {m_tokens, TOP_K}, TOP_K, tensor.nb[2]);
+      break;
+    case Observation::SHARED_EXPERT:
+      dimensions(HIDDEN, m_tokens, 1);
+      recordLayerTensor<float>(tensor.name, tensor, {m_tokens, HIDDEN}, HIDDEN, tensor.nb[1]);
+      break;
+    case Observation::ENGRAM_ROWS: {
+      dimensions(HEADS * HEAD_WIDTH, m_tokens, 1);
+      // IDs are graph inputs, so the scheduler never observes them as nodes.
+      // Read the exact input of the evaluated gather through its reshape.
+      const auto* gather = tensor.src[0];
+      const auto* ids = gather && gather->op == GGML_OP_GET_ROWS ? gather->src[1] : nullptr;
+      const auto idsName = "engram_ids" + std::string(tensor.name).substr(sizeof("engram_rows") - 1);
+      if (tensor.op != GGML_OP_RESHAPE || !ids || ids->name != idsName ||
+          ids->ne[0] != m_tokens * HEADS || !ggml_is_contiguous(ids)) {
+        throw std::runtime_error("oracle Engram gather row IDs are unavailable");
+      }
+      recordLayerTensor<std::int32_t>(idsName, *ids, {m_tokens, HEADS}, HEADS,
+                                     HEADS * sizeof(std::int32_t));
+      recordLayerTensor<float>(tensor.name, tensor, {m_tokens, HEADS, HEAD_WIDTH},
+                               HEADS * HEAD_WIDTH, tensor.nb[1]);
+      break;
+    }
+    case Observation::ENGRAM_OUTPUT:
+      dimensions(HIDDEN, 4, m_tokens);
+      if (tensor.nb[1] != HIDDEN * sizeof(float))
+        throw std::runtime_error("oracle Engram output is not contiguous within a stream");
+      recordLayerTensor<float>(tensor.name, tensor, {m_tokens, 4, HIDDEN}, 4 * HIDDEN, tensor.nb[2]);
+      break;
+    }
+  }
+
+  void
+  writeLayers(int epoch) const
+  {
+    constexpr auto EXTRA_ENGRAM_IDS = 2;
+    if (m_layerTensors.size() != m_layerTargets.size() + EXTRA_ENGRAM_IDS)
+      throw std::runtime_error("oracle epoch is missing routing or Engram tensors");
+    const auto file = m_options.oracleDirectory / "layers" /
+                      ("epoch-" + std::to_string(epoch) + ".json");
+    std::ofstream output(file);
+    output << std::setprecision(std::numeric_limits<float>::max_digits10)
+           << "{\"schema\":\"ndnsf-di-gguf-layer-oracle-v1\",\"modelDigest\":\""
+           << m_options.oracleModelDigest << "\",\"sourceRevision\":\""
+           << m_options.oracleSourceRevision << "\",\"epoch\":" << epoch << ",\"tensors\":{";
+    const char* separator = "";
+    for (const auto& [name, tensor] : m_layerTensors) {
+      output << separator << '"' << name << "\":{\"shape\":";
+      writeArray(output, tensor.shape);
+      std::visit([&](const auto& values) {
+        using Value = typename std::decay_t<decltype(values)>::value_type;
+        output << ",\"dtype\":\"" << (std::is_same_v<Value, float> ? "float32" : "int32")
+               << "\",\"values\":";
+        writeArray(output, values);
+      }, tensor.values);
+      output << '}';
+      separator = ",";
+    }
+    output << "}}\n";
+    output.close();
+    if (!output)
+      throw std::runtime_error("cannot write oracle layer epoch");
+  }
 
   bool
   isFfnPreMix(const ggml_tensor& tensor) const
@@ -243,6 +385,12 @@ private:
   {
     if (m_callbackError || m_tokens == 0)
       return false;
+    const auto layer = m_layerTargets.find(tensor.name);
+    if (layer != m_layerTargets.end()) {
+      if (!ask)
+        observeLayer(tensor, layer->second);
+      return true;
+    }
     const bool hidden = tensor.name == m_hiddenNode;
     const bool preMix = tensor.name == m_preMixNode && isFfnPreMix(tensor);
     if (ask || (!hidden && !preMix))
@@ -284,6 +432,8 @@ private:
   const std::string m_ffnWeight;
   std::int64_t m_tokens = 0;
   std::map<std::string, State> m_states;
+  std::map<std::string, Observation, std::less<>> m_layerTargets;
+  std::map<std::string, LayerTensor> m_layerTensors;
   std::exception_ptr m_callbackError;
 };
 

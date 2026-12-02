@@ -556,8 +556,14 @@ format for the full last-token logits, sampled token, `h.20`, and
 `pre_mix.20` from the preceding layer's FFN projection. Separate epoch files
 preserve the actual token dimension in prefill and decode. `complete.json`
 records the exact prompt, generated IDs, context and EOS after all observed
-epochs are written. The pinned CPU scheduler fixture exercises this capture.
-Full-model, deployed-candidate, expert and Engram comparisons remain open.
+epochs are written. The same capture writes `layers/epoch-N.json` with the
+actual top-six expert IDs, scaled route weights and shared expert contribution
+at each of the 40 layers. For Engram at layers 1 and 14 it also records the
+gather row IDs, dequantized rows and gated output. IDs retain their exact
+`int32` values and other tensors use token-major `float32` arrays. The pinned
+CPU scheduler fixture exercises strided route IDs, actual gather inputs,
+prefill and two decode epochs, and rejects an incomplete layer set.
+Full-model captures and the corresponding deployed layer comparisons remain open.
 
 For a deployed GGUF candidate, enable `capture-complete-kv-state` and
 `capture-logits-output` in the existing Provider diagnostics. Use
