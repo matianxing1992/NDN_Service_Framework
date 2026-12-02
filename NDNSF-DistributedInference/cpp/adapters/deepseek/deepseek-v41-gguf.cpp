@@ -1229,11 +1229,16 @@ buildMaterialIndex(std::vector<GgufShardIndex>& indexes, bool includeBlocks,
 }
 
 ndnsf::di::NativeJson
-readIndexDocument(const std::filesystem::path& indexFile)
+readIndexDocument(const std::filesystem::path& indexFile, std::uint64_t* remaining = nullptr)
 {
   Reader input(indexFile);
   if (input.size() > 256 * 1024 * 1024)
     fail("GGUF_INDEX_SIZE", indexFile.string());
+  if (remaining) {
+    if (input.size() > *remaining)
+      fail("GGUF_PIPELINE_CATALOG_SOURCE_BUDGET", indexFile.string());
+    *remaining -= input.size();
+  }
   std::string text(static_cast<std::size_t>(input.size()), '\0');
   input.read(text.data(), text.size());
   try {
@@ -1302,9 +1307,9 @@ matchesSealedGgufHeader(const GgufShardIndex& actual, const GgufShardIndex& seal
 VerifiedMaterialIndex
 readVerifiedMaterialIndex(const std::filesystem::path& indexFile,
                           const std::string* expectedDigest = nullptr,
-                          bool sealedMetadataOnly = false)
+                          bool sealedMetadataOnly = false, std::uint64_t* remaining = nullptr)
 {
-  const auto document = readIndexDocument(indexFile);
+  const auto document = readIndexDocument(indexFile, remaining);
   const auto canonical = ndnsf::di::nativeCanonicalJson(document);
   const auto digest = ndnsf::di::nativePlanningDigest(canonical);
   if ((expectedDigest != nullptr && digest != *expectedDigest) ||
@@ -1451,9 +1456,10 @@ buildVerifiedRoleMaterials(const VerifiedMaterialIndex& material)
 }
 
 ndnsf::di::NativeJson
-verifyRoleMaterials(const VerifiedMaterialIndex& material, const std::filesystem::path& roleFile)
+verifyRoleMaterials(const VerifiedMaterialIndex& material, const std::filesystem::path& roleFile,
+                    std::uint64_t* remaining = nullptr)
 {
-  const auto roles = ndnsf::di::nativeCanonicalJson(readIndexDocument(roleFile));
+  const auto roles = ndnsf::di::nativeCanonicalJson(readIndexDocument(roleFile, remaining));
   auto verified = buildVerifiedRoleMaterials(material);
   if (ndnsf::di::nativeCanonicalJson(verified) != roles)
     fail("GGUF_ROLE_INDEX_MISMATCH", roleFile.string());
@@ -1757,9 +1763,15 @@ nativeBuildGgufPipelineCatalogLayout(const NativeJson& root, NativeModelDescript
     sourceConfig.at("gguf_metadata_directory").get<std::string>();
   if (!indexFile.is_absolute() || !roleFile.is_absolute() || !metadataDirectory.is_absolute())
     fail("GGUF_PIPELINE_CATALOG_PATH");
-  const auto material = readVerifiedMaterialIndex(indexFile, &model.canonicalSourceDigest, true);
-  const auto inventory = verifyRoleMaterials(material, roleFile);
+  auto remaining = control.maxSourceBytes;
+  const auto material = readVerifiedMaterialIndex(indexFile, &model.canonicalSourceDigest, true,
+                                                  &remaining);
+  control.requireActive();
+  const auto inventory = verifyRoleMaterials(material, roleFile, &remaining);
   auto metadata = *findPipelineMetadataShard(material.shards);
+  if (metadata.dataOffset > remaining)
+    fail("GGUF_PIPELINE_CATALOG_SOURCE_BUDGET", metadata.path);
+  control.requireActive();
   bindStagedGgufShard(metadata, resolveStagedGgufDirectory(metadataDirectory));
   const auto facts = readPipelineGraph(metadata);
   model.canonicalSourceBytes = metadata.fileSize;

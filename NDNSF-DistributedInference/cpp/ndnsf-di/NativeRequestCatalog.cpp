@@ -30,6 +30,15 @@
 #include <string_view>
 
 namespace ndnsf::di {
+
+bool
+NativeRequestCatalog::usesLocalGguf(const NativeJson& configuration)
+{
+  const auto splitter = configuration.find("splitter");
+  return splitter != configuration.end() && splitter->is_object() &&
+    splitter->value("kind", NativeJson{}) == LOCAL_GGUF_SPLITTER;
+}
+
 namespace {
 enum class CatalogRoute { QWEN, LLAMA, ONNX_SOURCE, AUTOMATIC, DEEPSEEK_V41 };
 
@@ -617,12 +626,15 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   auto& model = entry.model;
   model.descriptor = NativeModelDescriptor::fromCanonicalJson(nativeCanonicalJson(root.at("model")));
   const auto& split = root.at("splitter");
-  if (split.at("kind") == "DEEPSEEK_V41_GGUF") {
+  if (usesLocalGguf(root)) {
+    const auto& localSource = root.at("source");
     if (layouts || !source.modelBytes.empty() || source.initializerBytes ||
         source.initializerRangeSource || source.materialManifest ||
         !source.preparedMetadataJson.empty() || root.contains("kernel_abi") ||
         root.contains("rank_source") || root.contains("node_mapping") ||
-        root.contains("request_transfer_profiles") || root.at("input_format") != "OPAQUE")
+        root.contains("request_transfer_profiles") || root.at("input_format") != "OPAQUE" ||
+        localSource.contains("file") || localSource.contains("initializer_file") ||
+        localSource.contains("initializer_digest") || localSource.contains("initializer_bytes"))
       throw std::invalid_argument("DI_GGUF_PIPELINE_CATALOG_CONFIGURATION");
     auto resources = resourceProfilesFromCatalog(split,
       split.at("roles").get<std::vector<std::string>>(), model.descriptor.adapter.backends);

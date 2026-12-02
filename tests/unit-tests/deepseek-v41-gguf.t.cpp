@@ -3,6 +3,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-expert-cache.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-expert-supply.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-logits-runner.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/ModelPreparationCache.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderHandler.hpp"
@@ -875,6 +876,68 @@ BOOST_AUTO_TEST_CASE(RequestCatalogSealsGgufStagesUsingOnlyThePinnedMetadataShar
   BOOST_CHECK_EQUAL(binding.manifestDigest, manifest);
   BOOST_CHECK_EQUAL(binding.artifactNameByRole.at("Stage1"), catalog.model.canonicalSourceName);
   BOOST_CHECK_EQUAL(binding.artifactDigestByRole.at("Stage1"), prepared.roles.back().artifactDigest);
+
+  PreparationSpec preparationSpec;
+  preparationSpec.key = "fixture";
+  preparationSpec.baseDirectory = metadataDirectory;
+  preparationSpec.taskName = "task";
+  preparationSpec.taskContractDigest = nativePlanningDigest("task");
+  preparationSpec.inputLayoutDigest = nativePlanningDigest("layout");
+  preparationSpec.maxSourceBytes = 1 << 20;
+  // The local path must be admissible even when the unused ORT budget would
+  // exceed the entire preparation cache.
+  preparationSpec.maxAssembledBytes = 1ULL << 30;
+  const auto freeze = [&] {
+    NativeJson configuration{{"schema", "ndnsf-di-native-requester-v1"}, {"catalog", config},
+      {"request", {{"service", "/inference"}, {"task", preparationSpec.taskName},
+        {"task_descriptor_digest", preparationSpec.taskContractDigest},
+        {"input_layout_digest", preparationSpec.inputLayoutDigest}}},
+      {"limits", {{"max_source_bytes", preparationSpec.maxSourceBytes},
+        {"max_assembled_bytes", preparationSpec.maxAssembledBytes}}}};
+    preparationSpec.configurationJson = nativeCanonicalJson(configuration);
+    preparationSpec.configurationDigest = nativePlanningDigest(preparationSpec.configurationJson);
+    preparationSpec.catalogConfigurationJson = nativeCanonicalJson(config);
+  };
+  freeze();
+  unsigned repoCalls = 0;
+  preparationSpec.lookupPrepared = [&](const auto&, auto)
+    -> std::optional<NativePreparedCanonicalPublication> {
+    ++repoCalls;
+    throw std::logic_error("GGUF must skip reusable publication lookup");
+  };
+  preparationSpec.loadSource = [&](const auto&, auto) -> NativeCanonicalSource {
+    ++repoCalls;
+    throw std::logic_error("GGUF must skip model loading");
+  };
+  preparationSpec.preparePublication = [&](const auto&, const auto&, const auto&)
+    -> NativePreparedCanonicalPublication {
+    ++repoCalls;
+    throw std::logic_error("GGUF must skip model publication");
+  };
+  std::vector<PreparationSpec::MemorySnapshot> samples;
+  preparationSpec.memoryObserver = [&](const auto& snapshot) { samples.push_back(snapshot); };
+  ModelPreparationCache cache(8 << 20, 4, std::chrono::seconds(10));
+  const auto cold = cache.prepare(preparationSpec, CachePolicy::UseOrFetch);
+  const auto warm = cache.prepare(preparationSpec, CachePolicy::UseOrFetch);
+  BOOST_CHECK_EQUAL(cold.receipt().manifestDigest, manifest);
+  BOOST_CHECK_EQUAL(warm.receipt().preparationKeyDigest, cold.receipt().preparationKeyDigest);
+  BOOST_CHECK_EQUAL(cache.parseCount(), 1u);
+  BOOST_REQUIRE_EQUAL(samples.size(), 1u);
+  BOOST_CHECK_EQUAL(samples.front().ortPreparationBudgetBytes, 0u);
+  BOOST_CHECK_EQUAL(samples.front().exportCount, 0u);
+  BOOST_CHECK_EQUAL(samples.front().storeCount, 0u);
+  BOOST_CHECK_EQUAL(repoCalls, 0u);
+
+  preparationSpec.maxSourceBytes = std::filesystem::file_size(indexFile) +
+    std::filesystem::file_size(roleFile) + catalog.model.canonicalSourceBytes - 1;
+  freeze();
+  BOOST_CHECK_EXCEPTION(cache.prepare(preparationSpec, CachePolicy::UseOrFetch),
+    std::runtime_error, [](const auto& error) {
+      return std::string(error.what()).find("GGUF_PIPELINE_CATALOG_SOURCE_BUDGET") !=
+             std::string::npos;
+    });
+  BOOST_CHECK_EQUAL(cache.entryCount(), 1u);
+  BOOST_CHECK_EQUAL(repoCalls, 0u);
 
   auto splitConfig = config["splitter"];
   config["splitter"]["cuts"] = NativeJson::array();

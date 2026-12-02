@@ -179,8 +179,21 @@ includes `artifact_profile_digest`, `backend_abi`, `quantization`, and
 `max_payload_bytes`. The loader derives each stage's source-byte bound
 from the physical shard closure. The wire contracts carry float32 hidden
 and previous FFN pre-mix plus int64 positions and token IDs at each boundary.
-Runtime source preparation and the stage runner are separate integration
-points still pending.
+
+Use requester source mode with the GGUF catalog. Model preparation reads
+the two inventory files and the authenticated header under
+`limits.max_source_bytes`. It skips model Repo lookup, fetch, export, and
+publication. The ONNX assembly limit does not reserve memory on this route.
+The model-specific Repo configuration and stored-model preparation modes
+are rejected at the native entry.
+
+```bash
+DI_NativeRequester --config /absolute/path/to/requester.json --prepare-only
+```
+
+Preparation validates the pinned catalog and builds the local model package.
+The stage runner, request-time grant and distributed execution are qualified
+separately.
 
 ## Route assessment: why not GGUF -> ONNX
 

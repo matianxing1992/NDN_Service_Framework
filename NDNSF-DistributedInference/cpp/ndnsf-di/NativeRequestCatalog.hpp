@@ -124,6 +124,9 @@ private:
  * does not authenticate remotely supplied metadata or perform network I/O. */
 struct NativeRequestCatalog
 {
+  static constexpr char LOCAL_GGUF_SPLITTER[] = "DEEPSEEK_V41_GGUF";
+  static bool usesLocalGguf(const NativeJson& configuration);
+
   NativeInspectedModel model;
   std::shared_ptr<const NativeCanonicalPreparationCatalog> preparation;
   std::shared_ptr<const NativeModelSplitStrategy> splitter;
