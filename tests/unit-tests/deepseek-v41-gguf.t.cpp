@@ -2,6 +2,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-expert-cache.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-expert-supply.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-logits-runner.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeServiceManifest.hpp"
 
@@ -285,7 +286,8 @@ BOOST_AUTO_TEST_CASE(MaterialIndexIsCanonicalAndBindsShardDigest)
   const auto json = nativeGgufMaterialIndexJson({path});
   const auto document = ndnsf::di::nativeParseJson(json);
   BOOST_CHECK_EQUAL(document.at("schema").get<std::string>(),
-                    "ndnsf-di-gguf-material-index-v1");
+                    "ndnsf-di-gguf-material-index-v2");
+  BOOST_CHECK_EQUAL(document.at("blockBytes").get<std::uint64_t>(), 1024u * 1024u);
   BOOST_REQUIRE_EQUAL(document.at("shards").size(), 1u);
   const auto& shard = document.at("shards").at(0);
   BOOST_CHECK_EQUAL(shard.at("path").get<std::string>(), path.string());
@@ -293,6 +295,8 @@ BOOST_AUTO_TEST_CASE(MaterialIndexIsCanonicalAndBindsShardDigest)
                     std::filesystem::file_size(path));
   BOOST_CHECK_EQUAL(shard.at("sha256").get<std::string>().rfind("sha256:", 0), 0u);
   BOOST_CHECK_EQUAL(shard.at("sha256").get<std::string>().size(), 71u);
+  BOOST_REQUIRE_EQUAL(shard.at("blockDigests").size(), 1u);
+  BOOST_CHECK(shard.at("blockDigests").at(0) == shard.at("sha256"));
   BOOST_REQUIRE_EQUAL(shard.at("tensors").size(), 2u);
   BOOST_CHECK_EQUAL(shard.at("tensors").at(0).at("type").get<std::string>(), "IQ2_XXS");
   BOOST_CHECK_EQUAL(shard.at("tensors").at(0).at("bytes").get<std::uint64_t>(), 132u);
@@ -970,6 +974,68 @@ BOOST_AUTO_TEST_CASE(MaterialIndexFileReopensAndRejectsTampering)
   std::ofstream(indexPath, std::ios::binary | std::ios::trunc) << json;
   std::ofstream(shardPath, std::ios::binary | std::ios::app) << "x";
   BOOST_CHECK_THROW(nativeReadGgufMaterialIndexFile(indexPath), std::runtime_error);
+}
+
+BOOST_AUTO_TEST_CASE(PinnedMaterialRejectsChangedBlocksWhenTheTensorIsRead)
+{
+  constexpr std::uint64_t blockBytes = 1 << 20;
+  TempDirectory directory;
+  const auto path = directory.path("weights.gguf");
+  const auto manifest = directory.path("index.json");
+  writeFile(path, makeShard({{"routed.weight", {blockBytes}, 0, 0}},
+                            false, 3, 4 * blockBytes));
+  const auto canonical = nativeGgufMaterialIndexJson({path});
+  const auto pinned = ndnsf::di::nativePlanningDigest(canonical);
+  std::ofstream(manifest) << canonical;
+
+  auto legacy = ndnsf::di::nativeParseJson(canonical);
+  legacy["schema"] = "ndnsf-di-gguf-material-index-v1";
+  legacy.erase("blockBytes");
+  legacy.at("shards").at(0).erase("blockDigests");
+  const auto legacyText = ndnsf::di::nativeCanonicalJson(legacy);
+  const auto legacyPath = directory.path("legacy.json");
+  std::ofstream(legacyPath) << legacyText;
+  BOOST_CHECK(nativeReadGgufMaterialIndexFile(legacyPath).front().blockDigests.empty());
+  BOOST_CHECK_THROW(nativeOpenPinnedGgufMaterialIndexFile(
+    legacyPath, ndnsf::di::nativePlanningDigest(legacyText)), std::runtime_error);
+
+  const auto checked = nativeOpenPinnedGgufMaterialIndexFile(manifest, pinned);
+  BOOST_REQUIRE_EQUAL(checked.size(), 1u);
+  const auto& index = checked.front();
+  BOOST_REQUIRE_GE(index.blockDigests.size(), 3u);
+  const auto atBoundary = blockBytes - index.tensors.front().absoluteOffset - 1;
+  const auto expected = nativeReadGgufTensorRange(path, nativeReadGgufShardIndex(path),
+                                                "routed.weight", atBoundary, 2);
+  const auto actual = nativeReadGgufTensorRange(path, index, "routed.weight", atBoundary, 2);
+  BOOST_CHECK_EQUAL_COLLECTIONS(actual.begin(), actual.end(), expected.begin(), expected.end());
+
+  std::fstream shard(path, std::ios::binary | std::ios::in | std::ios::out);
+  shard.seekg(blockBytes);
+  char byte = 0;
+  shard.get(byte);
+  shard.seekp(blockBytes);
+  shard.put(byte ^ 1);
+  shard.close();
+
+  const auto reopened = nativeOpenPinnedGgufMaterialIndexFile(manifest, pinned);
+  BOOST_REQUIRE_EQUAL(reopened.size(), 1u);
+  BOOST_CHECK_EQUAL(nativeReadGgufTensorRange(path, reopened.front(),
+                                             "routed.weight", atBoundary, 1).front(),
+                    expected.front());
+  BOOST_CHECK_EXCEPTION(nativeReadGgufTensorRange(path, reopened.front(),
+                                                 "routed.weight", atBoundary, 2),
+    std::runtime_error, [](const std::runtime_error& error) {
+      return std::string(error.what()).rfind("GGUF_BLOCK_DIGEST_MISMATCH", 0) == 0;
+    });
+  BOOST_CHECK_THROW(nativeReadGgufMaterialIndexFile(manifest), std::runtime_error);
+
+  auto modified = ndnsf::di::nativeParseJson(canonical);
+  modified.at("shards").at(0).at("path") = "/missing/weights.gguf";
+  std::ofstream(manifest) << ndnsf::di::nativeCanonicalJson(modified);
+  BOOST_CHECK_EXCEPTION(nativeOpenPinnedGgufMaterialIndexFile(manifest, pinned),
+    std::runtime_error, [](const std::runtime_error& error) {
+      return std::string(error.what()).rfind("GGUF_INDEX_DIGEST_MISMATCH", 0) == 0;
+    });
 }
 
 BOOST_AUTO_TEST_CASE(TensorBytesRejectsNonBlockShapes)

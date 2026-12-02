@@ -39,7 +39,7 @@ if arguments and arguments[0] == "--roles-from-index":
                       "roles": [{"role": "fixed.embedding"}]}))
 else:
     suffix = os.environ.get("FAKE_PATH_SUFFIX", "")
-    print(json.dumps({"schema": "ndnsf-di-gguf-material-index-v1",
+    print(json.dumps({"schema": "ndnsf-di-gguf-material-index-v2",
                       "shards": [{"path": shard + suffix,
                                   "bytes": os.path.getsize(shard),
                                   "sha256": "sha256:" + "0" * 64} for shard in shards]}))
@@ -127,7 +127,7 @@ class GgufMaterialPreparationTest(unittest.TestCase):
         self.assertEqual(len(receipt["shards"]), 2)
         self.assertEqual(receipt["roleMaterials"]["blockCount"], 40)
         material = json.loads((output / "material-index.json").read_text())
-        self.assertEqual(material["schema"], "ndnsf-di-gguf-material-index-v1")
+        self.assertEqual(material["schema"], "ndnsf-di-gguf-material-index-v2")
         roles = json.loads((output / "role-materials.json").read_text())
         self.assertEqual(roles["shardCount"], 2)
         self.assertTrue((output / "preparation.json").is_file())

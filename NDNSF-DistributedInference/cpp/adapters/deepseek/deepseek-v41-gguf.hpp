@@ -81,6 +81,8 @@ struct GgufShardIndex
   std::uint64_t metadataCount = 0;
   std::map<std::string, std::string> metadata;
   std::vector<GgufTensorInfo> tensors;
+  // Populated only by material-index verification. One digest per 1 MiB file block.
+  std::vector<std::string> blockDigests;
 };
 
 /** Read and validate one GGUF v3 shard header without mapping its payload.
@@ -181,6 +183,14 @@ nativeGgufRoleMaterialIndexJson(const std::vector<std::filesystem::path>& shards
  */
 std::vector<GgufShardIndex>
 nativeReadGgufMaterialIndexFile(const std::filesystem::path& indexFile);
+
+/** Reopen a v2 material index under a deployment-pinned digest.
+ * The index and shard headers are verified here. Payload blocks are verified
+ * against the pinned index when a consumer reads them.
+ */
+std::vector<GgufShardIndex>
+nativeOpenPinnedGgufMaterialIndexFile(const std::filesystem::path& indexFile,
+                                     const std::string& expectedDigest);
 
 /** Derive the role inventory and bind it to the revalidated material index. */
 std::string

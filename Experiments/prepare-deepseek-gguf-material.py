@@ -135,7 +135,7 @@ def prepare(output, shards, tool, expected=None, timeout_seconds=None):
         timeout = timeout_seconds or max(600, total_bytes // (32 * 1024 * 1024))
         material_text = run_tool(tool, shards, timeout)
         material = parse_json_output(tool, material_text,
-                                     "ndnsf-di-gguf-material-index-v1")
+                                     "ndnsf-di-gguf-material-index-v2")
         if len(material.get("shards", [])) != len(shards):
             fail("GGUF_MATERIAL_SHARD_COUNT")
         by_path = {row.get("path"): row for row in material.get("shards", [])

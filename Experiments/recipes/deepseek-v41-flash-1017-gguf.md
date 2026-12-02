@@ -60,6 +60,11 @@ python3 Experiments/prepare-deepseek-gguf-material.py \
 (`files` array) or a `{file: {bytes, sha256}}` object. Symlink shards are rejected.
 The native tool derives `role-materials.json` from the revalidated
 `material-index.json` and binds the role inventory to its canonical digest.
+The v2 material index stores the full-shard SHA-256 and a digest for each
+1 MiB file block, including the final short block. Use the canonical material
+digest recorded in the preparation receipt as an input to an independently
+pinned deployment configuration. Regenerate old v1 material for range-verified
+execution. The offline verifier still accepts the v1 inventory format.
 From a fresh process, verify both files and the referenced shards together:
 
 ```bash

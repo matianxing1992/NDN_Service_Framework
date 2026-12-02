@@ -5,11 +5,16 @@
 
 #include <openssl/sha.h>
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstring>
-#include <fstream>
 #include <limits>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -25,6 +30,7 @@ constexpr std::uint64_t MAX_DIMS = 8;
 constexpr std::uint64_t MAX_STRING = 64 * 1024 * 1024;
 constexpr std::uint64_t MAX_METADATA_VALUE = 64 * 1024 * 1024;
 constexpr unsigned MAX_ARRAY_DEPTH = 8;
+constexpr std::uint64_t INTEGRITY_BLOCK_BYTES = 1 << 20;
 
 [[noreturn]] void
 fail(const std::string& code, const std::string& detail = {})
@@ -54,18 +60,22 @@ class Reader
 {
 public:
   explicit Reader(const std::filesystem::path& path)
-    : m_path(path)
+    : m_fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK))
   {
-    m_stream.open(path, std::ios::binary);
-    if (!m_stream)
+    if (m_fd < 0)
       fail("GGUF_OPEN_FAILED", path.string());
-    m_stream.seekg(0, std::ios::end);
-    const auto end = m_stream.tellg();
-    if (end < 0)
+    struct stat info{};
+    if (::fstat(m_fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0) {
+      ::close(m_fd);
       fail("GGUF_SIZE_FAILED", path.string());
-    m_size = static_cast<std::uint64_t>(end);
-    m_stream.seekg(0, std::ios::beg);
+    }
+    m_size = static_cast<std::uint64_t>(info.st_size);
   }
+
+  Reader(const Reader&) = delete;
+  Reader& operator=(const Reader&) = delete;
+
+  ~Reader() { ::close(m_fd); }
 
   std::uint64_t
   size() const noexcept
@@ -84,9 +94,6 @@ public:
   {
     if (position > m_size)
       fail("GGUF_TRUNCATED", "seek beyond file");
-    m_stream.seekg(static_cast<std::streamoff>(position), std::ios::beg);
-    if (!m_stream)
-      fail("GGUF_TRUNCATED", "seek failed");
     m_position = position;
   }
 
@@ -95,10 +102,16 @@ public:
   {
     if (bytes > m_size - m_position)
       fail("GGUF_TRUNCATED", "read beyond file");
-    m_stream.read(static_cast<char*>(destination), static_cast<std::streamsize>(bytes));
-    if (!m_stream)
-      fail("GGUF_TRUNCATED", "read failed");
-    m_position += bytes;
+    auto* out = static_cast<char*>(destination);
+    for (std::size_t done = 0; done < bytes;) {
+      const auto count = ::pread(m_fd, out + done, bytes - done, static_cast<off_t>(m_position));
+      if (count < 0 && errno == EINTR)
+        continue;
+      if (count <= 0)
+        fail("GGUF_TRUNCATED", "read failed");
+      done += static_cast<std::size_t>(count);
+      m_position += static_cast<std::size_t>(count);
+    }
   }
 
   template<typename T>
@@ -135,8 +148,7 @@ public:
   }
 
 private:
-  std::filesystem::path m_path;
-  std::ifstream m_stream;
+  int m_fd;
   std::uint64_t m_size = 0;
   std::uint64_t m_position = 0;
 };
@@ -336,6 +348,56 @@ nativeGgufRoutedExpertSlice(const GgufShardIndex& index,
           tensor->absoluteOffset + expertId * stride, stride};
 }
 
+namespace {
+
+std::uint64_t
+integrityBlockCount(std::uint64_t bytes)
+{
+  return bytes / INTEGRITY_BLOCK_BYTES + (bytes % INTEGRITY_BLOCK_BYTES != 0);
+}
+
+bool
+isSha256(const std::string& value)
+{
+  return value.size() == 71 && value.compare(0, 7, "sha256:") == 0 &&
+         std::all_of(value.begin() + 7, value.end(), [](char character) {
+           return (character >= 'a' && character <= 'f') ||
+                  (character >= '0' && character <= '9');
+         });
+}
+
+std::vector<std::uint8_t>
+readVerifiedRange(const std::filesystem::path& path, const GgufShardIndex& index,
+                  std::uint64_t offset, std::uint64_t length)
+{
+  if (path != index.path || offset > index.fileSize || length > index.fileSize - offset ||
+      index.blockDigests.size() != integrityBlockCount(index.fileSize))
+    fail("GGUF_INTEGRITY_RANGE", path.string());
+  Reader input(path);
+  if (input.size() != index.fileSize)
+    fail("GGUF_INTEGRITY_FILE", path.string());
+
+  std::vector<std::uint8_t> result(static_cast<std::size_t>(length));
+  std::vector<std::uint8_t> block;
+  const auto end = offset + length;
+  for (auto position = offset; position < end;) {
+    const auto blockNumber = position / INTEGRITY_BLOCK_BYTES;
+    const auto blockStart = blockNumber * INTEGRITY_BLOCK_BYTES;
+    block.resize(std::min(INTEGRITY_BLOCK_BYTES, index.fileSize - blockStart));
+    input.seek(blockStart);
+    input.read(block.data(), block.size());
+    if (ndnsf::di::nativePlanningDigest(block.data(), block.size()) !=
+        index.blockDigests.at(blockNumber))
+      fail("GGUF_BLOCK_DIGEST_MISMATCH", path.string() + ":" + std::to_string(blockNumber));
+    const auto bytes = std::min(end, blockStart + block.size()) - position;
+    std::copy_n(block.data() + (position - blockStart), bytes, result.data() + (position - offset));
+    position += bytes;
+  }
+  return result;
+}
+
+} // namespace
+
 std::vector<std::uint8_t>
 nativeReadGgufTensorRange(const std::filesystem::path& path,
                           const GgufShardIndex& index,
@@ -349,19 +411,12 @@ nativeReadGgufTensorRange(const std::filesystem::path& path,
     fail("GGUF_TENSOR_NOT_FOUND", tensorName);
   if (relativeOffset > found->dataBytes || length > found->dataBytes - relativeOffset)
     fail("GGUF_TENSOR_RANGE", tensorName);
-  std::ifstream input(path, std::ios::binary);
-  if (!input)
-    fail("GGUF_OPEN_FAILED", path.string());
-  input.seekg(static_cast<std::streamoff>(found->absoluteOffset + relativeOffset),
-              std::ios::beg);
-  if (!input)
-    fail("GGUF_TENSOR_RANGE", tensorName);
+  if (!index.blockDigests.empty())
+    return readVerifiedRange(path, index, found->absoluteOffset + relativeOffset, length);
+  Reader input(path);
+  input.seek(found->absoluteOffset + relativeOffset);
   std::vector<std::uint8_t> bytes(static_cast<std::size_t>(length));
-  if (length) {
-    input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(length));
-    if (!input)
-      fail("GGUF_TENSOR_READ", tensorName);
-  }
+  input.read(bytes.data(), bytes.size());
   return bytes;
 }
 
@@ -629,31 +684,48 @@ nativeClassifyGgufTensors(const GgufShardIndex& index)
   return result;
 }
 
+namespace {
+
+struct ShardIntegrity
+{
+  std::string digest;
+  std::vector<std::string> blocks;
+};
+
+ShardIntegrity
+readShardIntegrity(const std::filesystem::path& path, bool includeBlocks,
+                   std::optional<std::uint64_t> expectedSize = std::nullopt)
+{
+  Reader input(path);
+  if (expectedSize && input.size() != *expectedSize)
+    fail("GGUF_INTEGRITY_FILE", path.string());
+  ShardIntegrity result;
+  SHA256_CTX context;
+  SHA256_Init(&context);
+  std::vector<std::uint8_t> buffer(INTEGRITY_BLOCK_BYTES);
+  while (input.position() < input.size()) {
+    const auto size = std::min(INTEGRITY_BLOCK_BYTES, input.size() - input.position());
+    input.read(buffer.data(), size);
+    SHA256_Update(&context, buffer.data(), size);
+    if (includeBlocks)
+      result.blocks.push_back(ndnsf::di::nativePlanningDigest(buffer.data(), size));
+  }
+  unsigned char digest[SHA256_DIGEST_LENGTH];
+  SHA256_Final(digest, &context);
+  result.digest = "sha256:";
+  for (const auto byte : digest) {
+    result.digest += "0123456789abcdef"[byte >> 4];
+    result.digest += "0123456789abcdef"[byte & 15];
+  }
+  return result;
+}
+
+} // namespace
+
 std::string
 nativeGgufShardSha256(const std::filesystem::path& path)
 {
-  std::ifstream input(path, std::ios::binary);
-  if (!input)
-    fail("GGUF_OPEN_FAILED", path.string());
-  SHA256_CTX context;
-  SHA256_Init(&context);
-  std::array<char, 1 << 20> buffer{};
-  while (input) {
-    input.read(buffer.data(), buffer.size());
-    const auto read = input.gcount();
-    if (read > 0)
-      SHA256_Update(&context, buffer.data(), static_cast<std::size_t>(read));
-  }
-  if (!input.eof())
-    fail("GGUF_READ_FAILED", path.string());
-  unsigned char digest[SHA256_DIGEST_LENGTH];
-  SHA256_Final(digest, &context);
-  std::string value = "sha256:";
-  for (const auto byte : digest) {
-    value += "0123456789abcdef"[byte >> 4];
-    value += "0123456789abcdef"[byte & 15];
-  }
-  return value;
+  return readShardIntegrity(path, false).digest;
 }
 
 namespace {
@@ -673,12 +745,29 @@ readShardIndexes(std::vector<std::filesystem::path> shards)
 }
 
 ndnsf::di::NativeJson
-buildMaterialIndex(const std::vector<GgufShardIndex>& indexes)
+buildMaterialIndex(std::vector<GgufShardIndex>& indexes, bool includeBlocks,
+                   const ndnsf::di::NativeJson* pinnedShards = nullptr)
 {
   ndnsf::di::NativeJson document;
-  document["schema"] = "ndnsf-di-gguf-material-index-v1";
+  document["schema"] = includeBlocks ? "ndnsf-di-gguf-material-index-v2"
+                                    : "ndnsf-di-gguf-material-index-v1";
+  if (includeBlocks)
+    document["blockBytes"] = INTEGRITY_BLOCK_BYTES;
   document["shards"] = ndnsf::di::NativeJson::array();
-  for (const auto& index : indexes) {
+  for (auto& index : indexes) {
+    ShardIntegrity integrity;
+    if (pinnedShards == nullptr) {
+      integrity = readShardIntegrity(index.path, includeBlocks, index.fileSize);
+    } else {
+      const auto& pinned = pinnedShards->at(document["shards"].size());
+      integrity.digest = pinned.at("sha256").get<std::string>();
+      integrity.blocks = pinned.at("blockDigests").get<std::vector<std::string>>();
+      if (integrity.blocks.size() != integrityBlockCount(index.fileSize))
+        fail("GGUF_INTEGRITY_BLOCK_COUNT", index.path);
+      if (!isSha256(integrity.digest) ||
+          !std::all_of(integrity.blocks.begin(), integrity.blocks.end(), isSha256))
+        fail("GGUF_INTEGRITY_DIGEST_FORMAT", index.path);
+    }
     ndnsf::di::NativeJson shard;
     shard["alignment"] = index.alignment;
     shard["bytes"] = index.fileSize;
@@ -686,7 +775,11 @@ buildMaterialIndex(const std::vector<GgufShardIndex>& indexes)
     shard["metadata"] = index.metadata;
     shard["metadataCount"] = index.metadataCount;
     shard["path"] = index.path;
-    shard["sha256"] = nativeGgufShardSha256(index.path);
+    shard["sha256"] = std::move(integrity.digest);
+    if (includeBlocks) {
+      index.blockDigests = std::move(integrity.blocks);
+      shard["blockDigests"] = index.blockDigests;
+    }
     shard["roles"] = ndnsf::di::NativeJson::array();
     for (const auto& role : nativeClassifyGgufTensors(index)) {
       ndnsf::di::NativeJson entry;
@@ -718,19 +811,11 @@ buildMaterialIndex(const std::vector<GgufShardIndex>& indexes)
 ndnsf::di::NativeJson
 readIndexDocument(const std::filesystem::path& indexFile)
 {
-  std::ifstream input(indexFile, std::ios::binary);
-  if (!input)
-    fail("GGUF_INDEX_OPEN_FAILED", indexFile.string());
-  input.seekg(0, std::ios::end);
-  const auto length = input.tellg();
-  if (length < 0 || static_cast<std::uint64_t>(length) > 256 * 1024 * 1024)
+  Reader input(indexFile);
+  if (input.size() > 256 * 1024 * 1024)
     fail("GGUF_INDEX_SIZE", indexFile.string());
-  input.seekg(0, std::ios::beg);
-  std::string text(static_cast<std::size_t>(length), '\0');
-  if (length)
-    input.read(text.data(), length);
-  if (!input)
-    fail("GGUF_INDEX_READ", indexFile.string());
+  std::string text(static_cast<std::size_t>(input.size()), '\0');
+  input.read(text.data(), text.size());
   try {
     return ndnsf::di::nativeParseJson(text, 64);
   } catch (const std::exception&) {
@@ -745,13 +830,20 @@ struct VerifiedMaterialIndex
 };
 
 VerifiedMaterialIndex
-readVerifiedMaterialIndex(const std::filesystem::path& indexFile)
+readVerifiedMaterialIndex(const std::filesystem::path& indexFile,
+                          const std::string* expectedDigest = nullptr)
 {
   const auto document = readIndexDocument(indexFile);
+  const auto canonical = ndnsf::di::nativeCanonicalJson(document);
+  const auto digest = ndnsf::di::nativePlanningDigest(canonical);
+  if (expectedDigest != nullptr && digest != *expectedDigest)
+    fail("GGUF_INDEX_DIGEST_MISMATCH", indexFile.string());
   try {
-    if (!document.is_object() ||
-        document.at("schema").get<std::string>() != "ndnsf-di-gguf-material-index-v1" ||
-        !document.at("shards").is_array())
+    if (!document.is_object() || !document.at("shards").is_array())
+      fail("GGUF_INDEX_SCHEMA", indexFile.string());
+    const auto schema = document.at("schema").get<std::string>();
+    const bool includeBlocks = schema == "ndnsf-di-gguf-material-index-v2";
+    if (!includeBlocks && (expectedDigest != nullptr || schema != "ndnsf-di-gguf-material-index-v1"))
       fail("GGUF_INDEX_SCHEMA", indexFile.string());
     std::vector<std::filesystem::path> shards;
     for (const auto& entry : document.at("shards")) {
@@ -762,10 +854,12 @@ readVerifiedMaterialIndex(const std::filesystem::path& indexFile)
     if (shards.empty())
       fail("GGUF_INDEX_SCHEMA", indexFile.string());
     auto indexes = readShardIndexes(std::move(shards));
-    const auto regenerated = ndnsf::di::nativeCanonicalJson(buildMaterialIndex(indexes));
-    if (regenerated != ndnsf::di::nativeCanonicalJson(document))
+    const auto* pinnedShards = expectedDigest != nullptr ? &document.at("shards") : nullptr;
+    const auto regenerated = ndnsf::di::nativeCanonicalJson(
+      buildMaterialIndex(indexes, includeBlocks, pinnedShards));
+    if (regenerated != canonical)
       fail("GGUF_INDEX_MISMATCH", indexFile.string());
-    return {std::move(indexes), ndnsf::di::nativePlanningDigest(regenerated)};
+    return {std::move(indexes), digest};
   } catch (const std::exception& error) {
     const std::string message = error.what();
     if (message.rfind("GGUF_", 0) == 0)
@@ -888,7 +982,8 @@ buildVerifiedRoleMaterials(const VerifiedMaterialIndex& material)
 std::string
 nativeGgufMaterialIndexJson(const std::vector<std::filesystem::path>& shards)
 {
-  return ndnsf::di::nativeCanonicalJson(buildMaterialIndex(readShardIndexes(shards)));
+  auto indexes = readShardIndexes(shards);
+  return ndnsf::di::nativeCanonicalJson(buildMaterialIndex(indexes, true));
 }
 
 std::string
@@ -901,6 +996,13 @@ std::vector<GgufShardIndex>
 nativeReadGgufMaterialIndexFile(const std::filesystem::path& indexFile)
 {
   return readVerifiedMaterialIndex(indexFile).shards;
+}
+
+std::vector<GgufShardIndex>
+nativeOpenPinnedGgufMaterialIndexFile(const std::filesystem::path& indexFile,
+                                     const std::string& expectedDigest)
+{
+  return readVerifiedMaterialIndex(indexFile, &expectedDigest).shards;
 }
 
 std::string
