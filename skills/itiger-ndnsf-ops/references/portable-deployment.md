@@ -43,6 +43,13 @@ Use `cluster prepare` only for the preparation workflow your configuration
 declares. Use `cluster down` for required closeout of that same deployment.
 One owner controls the allocation and its writers. If submit or status loses
 its response, reconcile the original job, boot and config digest before retrying.
+When queue estimates exceed the attached owner's budget and the installed CLI
+advertises `--submit-only`, add that flag to the Slurm `cluster up` command.
+Keep its project-backed submission receipt. `SUBMITTED` confirms scheduler
+admission. Use `cluster status` to verify actual execution and node cleanup.
+Bind independent acceptance to `afterok:<job-id>` and verify the returned job,
+boot, configuration digest and native closeout before opening runtime evidence.
+
 For an attached owner running as a Slurm job, size its own `--time` to cover
 its CLI wait and closeout. Check both jobs' actual time limits after submission.
 The queue delay counts against the running owner's wall time. Its SIGTERM
