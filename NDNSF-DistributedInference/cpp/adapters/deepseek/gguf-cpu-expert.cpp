@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <list>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -42,6 +43,24 @@ struct Weight
 };
 
 using Weights = std::array<Weight, 3>;
+using ExpertKey = std::pair<std::uint64_t, std::optional<std::uint64_t>>;
+using ExpertContext = std::unique_ptr<ggml_context, decltype(&ggml_free)>;
+using ExpertBuffer = std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)>;
+
+struct BackendWeights
+{
+  ExpertKey key;
+  ExpertContext context{nullptr, ggml_free};
+  ExpertBuffer buffer{nullptr, ggml_backend_buffer_free};
+  std::array<ggml_tensor*, 3> matrices{};
+};
+
+ggml_tensor*
+makeExpertMatrix(ggml_context* context, const Weight& weight)
+{
+  return ggml_new_tensor_2d(context, matrixType(weight.tensor->type),
+                           weight.tensor->shape[0], weight.tensor->shape[1]);
+}
 
 struct MoeWeights
 {
@@ -86,20 +105,45 @@ struct ShardSupply
 
 } // namespace
 
+GgufExpertBackend
+makeGgufCudaExpertBackend(std::uint32_t device, std::uint64_t weightBytes,
+                         std::uint64_t graphBytes)
+{
+  if (weightBytes == 0 || graphBytes == 0)
+    throw std::invalid_argument("GGUF_CUDA_EXPERT_BUDGET");
+  const auto registry = ggml_backend_reg_by_name("CUDA");
+  if (!registry || device >= ggml_backend_reg_dev_count(registry))
+    throw std::runtime_error("GGUF_CUDA_EXPERT_DEVICE_UNAVAILABLE");
+  const auto slot = ggml_backend_reg_dev_get(registry, device);
+  const auto name = "CUDA" + std::to_string(device);
+  if (!slot || ggml_backend_dev_type(slot) != GGML_BACKEND_DEVICE_TYPE_GPU ||
+      name != ggml_backend_dev_name(slot))
+    throw std::runtime_error("GGUF_CUDA_EXPERT_DEVICE_MISMATCH");
+  std::shared_ptr<ggml_backend> backend(ggml_backend_dev_init(slot, nullptr), ggml_backend_free);
+  if (!backend || ggml_backend_get_device(backend.get()) != slot ||
+      ggml_backend_buft_is_host(ggml_backend_get_default_buffer_type(backend.get())))
+    throw std::runtime_error("GGUF_CUDA_EXPERT_DEVICE_INIT");
+  return {std::move(backend), weightBytes, graphBytes};
+}
+
 class GgufCpuExpert::Impl
 {
 public:
   Impl(std::shared_ptr<const GgufPipelineMaterials> materials, std::uint64_t maxHostCacheBytes,
-       std::uint64_t maxWorkspaceBytes, int threads)
+       std::uint64_t maxWorkspaceBytes, int threads, GgufExpertBackend backend)
     : m_materials(std::move(materials))
     , m_workspaceLimit(maxWorkspaceBytes)
     , m_threads(threads)
+    , m_backend(std::move(backend))
   {
     if (!m_materials || !m_materials->contract || m_threads < 1 ||
         m_threads > GGML_MAX_N_THREADS || m_workspaceLimit == 0) {
       throw std::invalid_argument("GGUF_CPU_EXPERT_CONFIGURATION");
     }
     const auto& contract = *m_materials->contract;
+    if (m_backend.handle ? (m_backend.weightBytes == 0 || m_backend.graphBytes == 0) :
+                           (m_backend.weightBytes != 0 || m_backend.graphBytes != 0))
+      throw std::invalid_argument("GGUF_EXPERT_BACKEND_BUDGET");
     if (contract.ggufMaterialIndexDigest.empty() || contract.adapterId != "deepseek-v41")
       throw std::invalid_argument("GGUF_CPU_EXPERT_ROLE");
     const auto graph = nativeReadGgufPipelineGraph(*m_materials);
@@ -182,7 +226,7 @@ public:
       throw std::invalid_argument("GGUF_CPU_EXPERT_SELECTION");
     }
     requireValidInput(input);
-    return runTriplet(weights, input, m_clamps[layer], m_workspaceLimit,
+    return runTriplet({layer, expert}, weights, input, m_clamps[layer], m_workspaceLimit,
       tier == GgufExpertTier::NVME, requireActive, [&](const Weight& weight) {
         return m_supply.at(weight.shard).supply.acquire(weight.tensor->name, expert, tier);
       });
@@ -240,8 +284,8 @@ public:
         const auto* start = input.data() + row->token * m_hidden;
         grouped.insert(grouped.end(), start, start + m_hidden);
       }
-      const auto contribution = runTriplet(m_weights[idx], grouped, m_clamps[layer], workspace,
-        tier == GgufExpertTier::NVME, requireActive, [&](const Weight& weight) {
+      const auto contribution = runTriplet({layer, id}, m_weights[idx], grouped, m_clamps[layer],
+        workspace, tier == GgufExpertTier::NVME, requireActive, [&](const Weight& weight) {
           return m_supply.at(weight.shard).supply.acquire(weight.tensor->name, id, tier);
         });
       for (auto row = first; row != last; ++row) {
@@ -253,8 +297,8 @@ public:
       }
       first = last;
     }
-    result.output = runTriplet(weights.shared, input, m_sharedClamps[layer], workspace, true,
-                               requireActive, readFixedWeight);
+    result.output = runTriplet({layer, std::nullopt}, weights.shared, input, m_sharedClamps[layer],
+                               workspace, true, requireActive, readFixedWeight);
     for (std::size_t token = 0; token < tokens; ++token) {
       if (requireActive)
         requireActive();
@@ -404,11 +448,86 @@ private:
     }
   }
 
+  const std::array<ggml_tensor*, 3>&
+  backendWeights(const ExpertKey& key, const Weights& weights,
+                 const std::function<void()>& active,
+                 const std::function<GgufExpertBytes(const Weight&)>& acquire)
+  {
+    const auto found = std::find_if(m_backendWeights.begin(), m_backendWeights.end(),
+      [&](const auto& item) { return item.key == key; });
+    if (found != m_backendWeights.end()) {
+      m_backendWeights.splice(m_backendWeights.begin(), m_backendWeights, found);
+      return m_backendWeights.front().matrices;
+    }
+    BackendWeights entry;
+    entry.key = key;
+    entry.context.reset(ggml_init({weights.size() * ggml_tensor_overhead(), nullptr, true}));
+    if (!entry.context)
+      throw std::runtime_error("GGUF_EXPERT_BACKEND_WEIGHT_CONTEXT");
+    for (std::size_t i = 0; i < weights.size(); ++i)
+      entry.matrices[i] = makeExpertMatrix(entry.context.get(), weights[i]);
+    auto* backend = m_backend.handle.get();
+    const auto type = ggml_backend_get_default_buffer_type(backend);
+    const auto bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(entry.context.get(), type);
+    if (!bytes || bytes > m_backend.weightBytes)
+      throw std::runtime_error("GGUF_EXPERT_BACKEND_WEIGHT_BUDGET");
+    while (m_residentWeightBytes > m_backend.weightBytes - bytes) {
+      m_residentWeightBytes -= ggml_backend_buffer_get_size(m_backendWeights.back().buffer.get());
+      m_backendWeights.pop_back();
+    }
+    active();
+    entry.buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(entry.context.get(), type));
+    if (!entry.buffer || ggml_backend_buffer_get_size(entry.buffer.get()) != bytes)
+      throw std::runtime_error("GGUF_EXPERT_BACKEND_WEIGHT_ALLOC");
+    ggml_backend_buffer_set_usage(entry.buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    for (std::size_t i = 0; i < weights.size(); ++i) {
+      active();
+      const auto lease = acquire(weights[i]);
+      if (lease->size() != ggml_nbytes(entry.matrices[i]))
+        throw std::runtime_error("GGUF_CPU_EXPERT_WEIGHT_BYTES");
+      ggml_backend_tensor_set(entry.matrices[i], lease->data(), 0, lease->size());
+    }
+    active();
+    m_backendWeights.push_front(std::move(entry));
+    m_residentWeightBytes += bytes;
+    return m_backendWeights.front().matrices;
+  }
+
   std::vector<float>
-  runTriplet(const Weights& weights, const std::vector<float>& input, float clamp,
+  computeBackendGraph(ggml_context* context, ggml_cgraph* graph, ggml_tensor* input,
+                      ggml_tensor* output, const std::vector<float>& data,
+                      const std::function<void()>& active)
+  {
+    const auto backend = m_backend.handle.get();
+    const auto type = ggml_backend_get_default_buffer_type(backend);
+    const auto bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(context, type);
+    if (!bytes || bytes > m_backend.graphBytes)
+      throw std::runtime_error("GGUF_EXPERT_BACKEND_GRAPH_BUDGET");
+    ExpertBuffer buffer(ggml_backend_alloc_ctx_tensors_from_buft(context, type),
+                        ggml_backend_buffer_free);
+    if (!buffer || ggml_backend_buffer_get_size(buffer.get()) != bytes)
+      throw std::runtime_error("GGUF_EXPERT_BACKEND_GRAPH_ALLOC");
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+      if (!ggml_backend_supports_op(backend, ggml_graph_node(graph, i)))
+        throw std::runtime_error("GGUF_EXPERT_BACKEND_OPERATOR");
+    }
+    active();
+    ggml_backend_tensor_set(input, data.data(), 0, ggml_nbytes(input));
+    // The synchronous entry drains queued work before graph and cache leases release.
+    if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS)
+      throw std::runtime_error("GGUF_EXPERT_BACKEND_EXECUTION");
+    active();
+    std::vector<float> result(data.size());
+    ggml_backend_tensor_get(output, result.data(), 0, ggml_nbytes(output));
+    return result;
+  }
+
+  std::vector<float>
+  runTriplet(const ExpertKey& key, const Weights& weights, const std::vector<float>& input,
+             float clamp,
              std::uint64_t workspace, bool usesDirectReads,
              const std::function<void()>& requireActive,
-             const std::function<GgufExpertBytes(const Weight&)>& acquire) const
+             const std::function<GgufExpertBytes(const Weight&)>& acquire)
   {
     const auto active = [&] {
       if (requireActive)
@@ -435,14 +554,16 @@ private:
                             ggml_graph_overhead_custom(GRAPH_NODES, false);
     charge(graphBytes);
     const ggml_init_params init{graphBytes, nullptr, true};
-    std::unique_ptr<ggml_context, decltype(&ggml_free)> context(ggml_init(init), ggml_free);
+    ExpertContext context(ggml_init(init), ggml_free);
     if (!context)
       throw std::runtime_error("GGUF_CPU_EXPERT_GRAPH");
     std::array<ggml_tensor*, 3> matrices;
-    for (std::size_t i = 0; i < weights.size(); ++i) {
-      const auto& weight = *weights[i].tensor;
-      matrices[i] = ggml_new_tensor_2d(context.get(), matrixType(weight.type),
-                                       weight.shape[0], weight.shape[1]);
+    if (m_backend.handle) {
+      matrices = backendWeights(key, weights, active, acquire);
+    }
+    else {
+      for (std::size_t i = 0; i < weights.size(); ++i)
+        matrices[i] = makeExpertMatrix(context.get(), weights[i]);
     }
     auto* source = ggml_new_tensor_2d(context.get(), GGML_TYPE_F32, m_hidden, tokens);
     auto* gate = ggml_mul_mat(context.get(), matrices[GATE], source);
@@ -452,6 +573,13 @@ private:
     auto* down = ggml_mul_mat(context.get(), matrices[DOWN], activation);
     auto* graph = ggml_new_graph_custom(context.get(), GRAPH_NODES, false);
     ggml_build_forward_expand(graph, down);
+    if (m_backend.handle) {
+      auto result = computeBackendGraph(context.get(), graph, source, down, input, active);
+      if (!std::all_of(result.begin(), result.end(), [](float x) { return std::isfinite(x); }))
+        throw std::runtime_error("GGUF_EXPERT_BACKEND_EXECUTION");
+      active();
+      return result;
+    }
     auto plan = ggml_graph_plan(graph, m_threads, nullptr);
     charge(plan.work_size);
 
@@ -493,14 +621,17 @@ private:
   std::vector<Weights> m_weights;
   std::vector<MoeWeights> m_moeWeights;
   std::map<const GgufShardIndex*, ShardSupply> m_supply;
+  GgufExpertBackend m_backend;
+  std::list<BackendWeights> m_backendWeights;
+  std::uint64_t m_residentWeightBytes = 0;
   std::mutex m_compute;
 };
 
 GgufCpuExpert::GgufCpuExpert(std::shared_ptr<const GgufPipelineMaterials> materials,
                              std::uint64_t maxHostCacheBytes, std::uint64_t maxWorkspaceBytes,
-                             int threads)
+                             int threads, GgufExpertBackend backend)
   : m_impl(std::make_unique<Impl>(std::move(materials), maxHostCacheBytes, maxWorkspaceBytes,
-                                  threads))
+                                  threads, std::move(backend)))
 {
 }
 

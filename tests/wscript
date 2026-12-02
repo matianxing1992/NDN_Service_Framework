@@ -50,7 +50,8 @@ def build(bld):
                              (['../NDNSF-DistributedRepo/include'] if spec233_has_repo else []),
                     use='ndnsf-distributed-inference ndn-service-framework NDN_CXX NDN_SVS '
                         'PROTOBUF NAC-ABE NDNSD BOOST OPENSSL ZLIB DL ONNX ONNXRUNTIME' +
-                        (' ndnsf-distributed-repo sqlite3' if spec233_has_repo else ''),
+                        (' ndnsf-distributed-repo sqlite3' if spec233_has_repo else '') +
+                        (' GGML_CPU_EXPERT' if bld.env.HAVE_GGML_CPU_EXPERT else ''),
                     cxxflags=['-std=c++17', '-O0', '-g0'], defines=['HAVE_TESTS'] +
                         (['NDNSF_TEST_GGUF_CPU_EXPERT'] if bld.env.HAVE_GGML_CPU_EXPERT else []),
                     rpath=[bld.env.LIBDIR], install_path='${PREFIX}/libexec/ndnsf-tests')

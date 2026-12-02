@@ -35,6 +35,11 @@ Available real evidence:
   It compared all selected IDs, weights and both output rows with an
   independent oracle and checked direct and cached equivalence. The fixture
   includes only the routed ranges needed by those inputs.
+- The installed expert probe can select a CUDA device and execute the existing
+  expert graph with bounded resident weights and graph buffers. Local checks
+  used the GGML CPU backend for graph execution and exercised the installed
+  probe's unavailable-device error. CUDA kernel execution and its additional
+  workspace still need a matching installed CUDA candidate and a device check.
 - The CPU decoder layer wrapper now uses the authenticated mHC and RMS
   weights on both sides of the attention boundary. It returns the hidden
   and FFN pre-mix required by the next layer. It applies the pinned text
@@ -83,8 +88,9 @@ Missing hop:
   vocabulary, context and EOS against the same pinned metadata before offer
   admission. Per-role state pairs come from the selected catalog, are bound
   into Selection and validated against the generation successor map locally.
-- **The first unqualified target boundary is the full quantized mixed
-  candidate's CUDA stage and real device expert supply.**
+- **The first unqualified execution boundary is Provider selection and
+  construction of the CUDA stage.** That stage still needs to call the device
+  expert path and prove supply, execution and resource use on CUDA.
 
 ## Gate 3 — all static issues closed
 

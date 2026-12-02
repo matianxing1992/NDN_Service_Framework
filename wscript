@@ -906,10 +906,10 @@ int main() {{ return requiredApi == nullptr; }}
                          'int main() { auto * c = ggml_init({32768, nullptr, true}); '
                          'auto * t = ggml_new_tensor_1d(c, GGML_TYPE_F32, 1); '
                          'auto * a = ggml_swiglu_clamp(c, t, t, 10.f); '
-                         'ggml_cpu_init(); return a == nullptr; }',
+                         'ggml_cpu_init(); return a == nullptr || ggml_backend_reg_count() == 0; }',
                 includes=[os.path.join(ggml_prefix, 'include')],
                 libpath=[os.path.join(ggml_prefix, 'lib')],
-                lib=['ggml-cpu', 'ggml-base'], uselib_store='GGML_CPU_EXPERT', mandatory=True)
+                lib=['ggml', 'ggml-cpu', 'ggml-base'], uselib_store='GGML_CPU_EXPERT', mandatory=True)
             conf.env.HAVE_GGML_CPU_EXPERT = True
 
     conf.env.HAVE_UAV_OPENCV = False

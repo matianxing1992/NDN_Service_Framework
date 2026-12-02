@@ -277,15 +277,17 @@ both Providers' grants, three streamed tokens and matched protected
 activation and feedback objects on two requests. It records the first
 failure boundary and actor exit statuses in `result.json`.
 
-### CPU routed-expert execution
+### Routed-expert execution
 
 Configure Waf with `--ggml-prefix=/absolute/installed/ggml` to build the
 DeepSeek CPU expert evaluator and its native diagnostic. Use the pinned
 llama.cpp revision below to build the GGML CPU SDK. The llama.cpp top-level
 CMake build can build target `ggml` and install its `ggml` subdirectory.
-The installed runtime also needs its matching `libggml-cpu` and
+The installed runtime needs the matching `libggml`, `libggml-cpu`, and
 `libggml-base` shared libraries. The baseline Waf configuration leaves
-this dependency disabled.
+this dependency disabled. For an SDK with CUDA registered at startup, build the
+same pinned GGML revision with `GGML_CUDA=ON` and `GGML_BACKEND_DL=OFF` and make
+the matching CUDA backend and runtime libraries available to the executable.
 
 `GgufCpuExpert::runMoe` consumes authenticated stage materials and token
 rows after the layer's FFN normalization. The text router computes
@@ -303,7 +305,18 @@ the routed cache budget is shared across the stage's expert shards.
 exercises the installed evaluator and writes the FP32 output and the
 per-token expert IDs and weights. It checks that direct and cached reads
 produce identical results. The attention, Engram, FFN normalization, epoch
-state and GPU work are separate stage runner responsibilities at this entry.
+state are separate stage runner responsibilities at this entry.
+
+`ndnsf-di-gguf-expert-probe --cuda-moe INDEX PIN LAYER INPUT OUTPUT ROUTES CUDA_SLOT WEIGHT_BYTES GRAPH_BYTES`
+selects a CUDA device by its index in the CUDA backend registry. The evaluator
+keeps routing and reduction on CPU and runs the expert gate/up/down graph on
+that device. It uploads verified original-weight ranges on cache misses,
+evicts resident expert triplets in order of least recent use, and checks
+separate limits for the GGML weight and graph buffers. Those limits exclude
+the CUDA runtime and backend kernel workspace. Unavailable devices, unsupported
+operations and exceeded budgets produce explicit errors. This diagnostic
+exercises the expert boundary. CUDA deployment of the full Provider stage
+requires separate installation and runtime qualification.
 
 `GgufCpuDecoderLayer` wraps the MoE with the 1017 single-pass mHC and RMS
 normalization. The entry takes `hidden [tokens,4,hidden]` and, after global

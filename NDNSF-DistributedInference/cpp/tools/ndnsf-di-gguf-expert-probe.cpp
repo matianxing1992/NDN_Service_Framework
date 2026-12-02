@@ -12,6 +12,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 
 #include <fstream>
+#include <limits>
 #include <optional>
 #endif
 
@@ -65,11 +66,11 @@ openMaterial(char* argv[], std::uint64_t layer, std::optional<std::uint64_t> end
 }
 
 void
-runCpuExpert(char* argv[], bool moe)
+runExpert(char* argv[], bool moe, GgufExpertBackend backend = {})
 {
   const auto layer = std::stoull(argv[4]);
   const auto input = readValues<float>(argv[moe ? 5 : 6]);
-  GgufCpuExpert evaluator(openMaterial(argv, layer), 64U << 20, 64U << 20, 2);
+  GgufCpuExpert evaluator(openMaterial(argv, layer), 64U << 20, 64U << 20, 2, std::move(backend));
   std::vector<float> result;
   if (moe) {
     const auto report = [](const GgufCpuMoeResult& value) {
@@ -84,7 +85,7 @@ runCpuExpert(char* argv[], bool moe)
     const auto routes = report(cold);
     if (cold.output != host.output || host.output != warm.output ||
         routes != report(host) || routes != report(warm)) {
-      throw std::runtime_error("CPU MoE probe differs between cold and cached reads");
+      throw std::runtime_error("MoE probe differs between cold and cached reads");
     }
     std::ofstream routeOutput(argv[7]);
     if (!(routeOutput << nativeCanonicalJson(routes) << '\n'))
@@ -304,7 +305,20 @@ main(int argc, char** argv)
                      argv[0], argv[0]);
         return 2;
       }
-      runCpuExpert(argv, std::string_view(argv[1]) == "--cpu-moe");
+      runExpert(argv, std::string_view(argv[1]) == "--cpu-moe");
+      return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "--cuda-moe") {
+      if (argc != 11) {
+        std::fprintf(stderr, "usage: %s --cuda-moe INDEX PIN LAYER INPUT OUTPUT ROUTES "
+                            "CUDA_SLOT WEIGHT_BYTES GRAPH_BYTES\n", argv[0]);
+        return 2;
+      }
+      const auto slot = std::stoull(argv[8]);
+      if (slot > std::numeric_limits<std::uint32_t>::max())
+        throw std::invalid_argument("invalid CUDA slot");
+      runExpert(argv, true, makeGgufCudaExpertBackend(static_cast<std::uint32_t>(slot),
+        std::stoull(argv[9]), std::stoull(argv[10])));
       return 0;
     }
 #endif

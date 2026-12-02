@@ -4,7 +4,22 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-expert-supply.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-moe.hpp"
 
+struct ggml_backend;
+
 namespace ndnsf::di::deepseek {
+
+/** One explicitly selected GGML backend for the routed and shared expert graphs. */
+struct GgufExpertBackend
+{
+  std::shared_ptr<ggml_backend> handle;
+  std::uint64_t weightBytes = 0;
+  std::uint64_t graphBytes = 0;
+};
+
+/** Resolve a CUDA-local slot from the linked GGML SDK. No CPU fallback. */
+GgufExpertBackend
+makeGgufCudaExpertBackend(std::uint32_t device, std::uint64_t weightBytes,
+                         std::uint64_t graphBytes);
 
 struct GgufCpuMoeResult
 {
@@ -12,7 +27,7 @@ struct GgufCpuMoeResult
   std::vector<DeepSeekV41MoeRoute> routes;
 };
 
-/** CPU implementation of the text MoE block for an admitted GGUF stage.
+/** CPU routing and reduction with an optional device backend for expert graphs.
  *
  * The single-expert entry consumes rows already assigned to that expert.
  * The MoE entry also runs the router, shared expert and weighted reduction.
@@ -24,7 +39,8 @@ class GgufCpuExpert
 {
 public:
   GgufCpuExpert(std::shared_ptr<const GgufPipelineMaterials> materials,
-                std::uint64_t maxHostCacheBytes, std::uint64_t maxWorkspaceBytes, int threads);
+                std::uint64_t maxHostCacheBytes, std::uint64_t maxWorkspaceBytes, int threads,
+                GgufExpertBackend backend = {});
   ~GgufCpuExpert();
 
   std::vector<float>

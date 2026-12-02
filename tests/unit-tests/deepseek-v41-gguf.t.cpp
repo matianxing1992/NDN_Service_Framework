@@ -37,6 +37,10 @@
 
 #include <boost/test/unit_test.hpp>
 
+#ifdef NDNSF_TEST_GGUF_CPU_EXPERT
+#include <ggml-cpu.h>
+#endif
+
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -1086,6 +1090,31 @@ BOOST_AUTO_TEST_CASE(CpuExpertRunsThePinnedTripletFromColdAndCachedWeights)
   GgufCpuExpert layer(material, 8 * STRIDE, 2 << 20, 2);
   const auto whole = layer.runMoe(0, input, GgufExpertTier::NVME);
   BOOST_CHECK(whole.output == layer.runMoe(0, input, GgufExpertTier::HOST).output);
+  const auto makeBackend = [](std::uint64_t weightBytes, std::uint64_t graphBytes) {
+    return GgufExpertBackend{
+      std::shared_ptr<ggml_backend>(ggml_backend_cpu_init(), ggml_backend_free),
+      weightBytes, graphBytes};
+  };
+  GgufCpuExpert backendLayer(material, 8 * STRIDE, 2 << 20, 2,
+                            makeBackend(16 * STRIDE, 1 << 20));
+  const auto backendMoe = backendLayer.runMoe(0, input, GgufExpertTier::NVME);
+  BOOST_CHECK(backendMoe.output == whole.output);
+  BOOST_CHECK(backendLayer.runMoe(0, input, GgufExpertTier::HOST).output == whole.output);
+  BOOST_REQUIRE_EQUAL(backendMoe.routes.size(), whole.routes.size());
+  for (std::size_t i = 0; i < whole.routes.size(); ++i) {
+    BOOST_CHECK(backendMoe.routes[i].expertIds == whole.routes[i].expertIds);
+    BOOST_CHECK(backendMoe.routes[i].weights == whole.routes[i].weights);
+  }
+  GgufCpuExpert weightLimited(material, 4 * STRIDE, 2 << 20, 2, makeBackend(1, 1 << 20));
+  BOOST_CHECK_EXCEPTION(weightLimited.run(0, 1, input, GgufExpertTier::NVME),
+    std::runtime_error, rejects("GGUF_EXPERT_BACKEND_WEIGHT_BUDGET"));
+  GgufCpuExpert graphLimited(material, 4 * STRIDE, 2 << 20, 2, makeBackend(16 * STRIDE, 1));
+  BOOST_CHECK_EXCEPTION(graphLimited.run(0, 1, input, GgufExpertTier::NVME),
+    std::runtime_error, rejects("GGUF_EXPERT_BACKEND_GRAPH_BUDGET"));
+  GgufCpuExpert oneResident(material, 4 * STRIDE, 2 << 20, 2, makeBackend(4 * STRIDE, 1 << 20));
+  BOOST_CHECK(oneResident.run(0, 1, input, GgufExpertTier::NVME) == cold);
+  BOOST_CHECK_EXCEPTION(makeGgufCudaExpertBackend(std::numeric_limits<std::uint32_t>::max(),
+    1 << 20, 1 << 20), std::runtime_error, rejects("GGUF_CUDA_EXPERT_DEVICE_UNAVAILABLE"));
   BOOST_REQUIRE_EQUAL(whole.routes.size(), 2);
   const std::vector<std::uint64_t> lowScore{1, 0}, highScore{0, 1};
   BOOST_CHECK(whole.routes[0].expertIds == lowScore);
@@ -1192,6 +1221,17 @@ BOOST_AUTO_TEST_CASE(CpuExpertRunsThePinnedTripletFromColdAndCachedWeights)
   BOOST_CHECK(result.preMix == expected.preMix);
   bytes.back() ^= 1;
   writeFile(weights, bytes);
+  BOOST_CHECK(oneResident.run(0, 1, input, GgufExpertTier::NVME) == cold);
+  bytes.back() ^= 1;
+  writeFile(weights, bytes);
+  const auto replacement = oneResident.run(0, 0, input, GgufExpertTier::NVME);
+  BOOST_CHECK(std::all_of(replacement.begin(), replacement.end(), [](auto value) {
+    return value == 0;
+  }));
+  bytes.back() ^= 1;
+  writeFile(weights, bytes);
+  BOOST_CHECK_EXCEPTION(oneResident.run(0, 1, input, GgufExpertTier::NVME), std::runtime_error,
+    [](const auto& error) { return std::string(error.what()).find("GGUF_BLOCK_DIGEST_MISMATCH") == 0; });
   BOOST_CHECK_EXCEPTION(runner.run(0, 1, input, GgufExpertTier::NVME), std::runtime_error,
     [](const auto& error) { return std::string(error.what()).find("GGUF_BLOCK_DIGEST_MISMATCH") == 0; });
   BOOST_CHECK_EXCEPTION(layer.runMoe(0, input, GgufExpertTier::NVME), std::runtime_error,
