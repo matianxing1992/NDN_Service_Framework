@@ -493,8 +493,12 @@ NativeOnnxSourceEntryProgramV1::validateRank(const NativeExecutionPlan& plan,
     const auto& entry = entries[next++];
     const auto& transform = entry.transform;
     if (transform.kind != "attention-source-component" && transform.kind != TENSOR_LAYOUT_ENTRY) {
-      const auto ranges = nativeConvInputChannelRanges(transform.extent, 2);
-      if (ranges[rank] != std::make_pair(transform.begin, transform.end))
+      // Split the extent by the plan's own shard count rather than a literal 2, so the
+      // range compared here is the one the program was built for. The helper already
+      // accepts any degree and distributes the remainder over the leading ranks.
+      const auto ranges = nativeConvInputChannelRanges(transform.extent, stage->degree());
+      if (rank >= ranges.size() ||
+          ranges[rank] != std::make_pair(transform.begin, transform.end))
         throw std::invalid_argument("source entry program range differs from the rank");
     }
     if (step.artifactEntry != entry.entryId || !step.localStateSlots.empty() ||
