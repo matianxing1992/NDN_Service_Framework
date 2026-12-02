@@ -123,3 +123,24 @@ Sources:
 - The llama.cpp shard-6 link was created after the download:
   `...-IQ2_XXS-00006-of-00006.gguf -> DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf`.
 - Log: `<target>/download.log`; project usage remained far below the 1 TB quota.
+
+## CPU reference smoke (Tiger, 2026-12-02)
+
+Slurm job `315120`, node `itiger08`, 16 CPUs, 300G request, 21:17 elapsed,
+exit 0, MaxRSS 135,334,208 KiB (~129 GiB; the 248 GB shards are mapped/evicted,
+not all resident). Built `llama-cli` b11870 CPU, six-shard model, `-ngl 0`,
+prompt `Hello`, one generated token:
+
+```
+model      : .../DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf
+ftype      : IQ2_XXS - 2.0625 bpw
+modalities : text
+[Start thinking]
+We
+[ Prompt: 12.3 t/s | Generation: 0.0 t/s ]
+```
+
+The loader accepted the five backbone shards plus the Engram shard-6 link and
+executed prefill. This is a working independent GGUF reference, not an NDNSF
+runner and not a T51 acceptance result. Generation rate is not qualified: the
+run generated one token and the terminal reports 0.0 t/s for generation.
