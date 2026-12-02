@@ -11,6 +11,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <mutex>
 
 namespace ndnsf::di::deepseek {
 namespace {
@@ -158,13 +159,17 @@ struct GgufServeBackend::Process
   int child = -1;
   int input = -1;
   int output = -1;
+  std::uint32_t contextTokens = 0;
+  std::mutex mutex;
 };
 
 GgufServeBackend::GgufServeBackend(std::string runner, std::string model,
-                                   std::uint32_t threads, std::int32_t gpuLayers)
+                                   std::uint32_t threads, std::int32_t gpuLayers,
+                                   std::uint32_t contextTokens)
   : m_process(std::make_unique<Process>())
 {
-  if (runner.empty() || model.empty() || threads == 0 || gpuLayers < 0)
+  if (runner.empty() || model.empty() || threads == 0 || gpuLayers < 0 ||
+      contextTokens == 0)
     throw std::invalid_argument("GGUF_SERVE_ARGUMENT");
   if (access(runner.c_str(), X_OK) != 0)
     throw std::invalid_argument("GGUF_SERVE_RUNNER_NOT_EXECUTABLE");
@@ -172,11 +177,11 @@ GgufServeBackend::GgufServeBackend(std::string runner, std::string model,
     throw std::invalid_argument("GGUF_SERVE_MODEL_NOT_READABLE");
   int inputPipe[2];
   int outputPipe[2];
-  if (pipe(inputPipe) != 0 || pipe(outputPipe) != 0)
+  if (pipe2(inputPipe, O_CLOEXEC) != 0 || pipe2(outputPipe, O_CLOEXEC) != 0)
     throw std::runtime_error("GGUF_SERVE_PIPE");
   std::vector<std::string> arguments = {
     runner, "-m", model, "--serve", "-ngl", std::to_string(gpuLayers),
-    "-t", std::to_string(threads), "-c", "128"};
+    "-t", std::to_string(threads), "-c", std::to_string(contextTokens)};
   std::vector<char*> argv;
   for (auto& argument : arguments) argv.push_back(argument.data());
   argv.push_back(nullptr);
@@ -196,6 +201,7 @@ GgufServeBackend::GgufServeBackend(std::string runner, std::string model,
   m_process->child = child;
   m_process->input = inputPipe[1];
   m_process->output = outputPipe[0];
+  m_process->contextTokens = contextTokens;
 }
 
 GgufServeBackend::~GgufServeBackend()
@@ -210,8 +216,11 @@ GgufServeBackend::~GgufServeBackend()
 std::vector<float>
 GgufServeBackend::logits(const std::vector<std::int64_t>& tokens)
 {
+  std::lock_guard<std::mutex> lock(m_process->mutex);
   if (tokens.empty())
     throw std::runtime_error("GGUF_SERVE_TOKENS_EMPTY");
+  if (tokens.size() > m_process->contextTokens)
+    throw std::runtime_error("GGUF_SERVE_CONTEXT");
   std::string line;
   for (const auto token : tokens) {
     if (!line.empty()) line += ',';
@@ -290,6 +299,10 @@ registerGgufProcessBackend(RegistryNativeModelRunnerFactory& factory)
         throw std::runtime_error("GGUF_PROCESS_METADATA_MISSING");
       auto threads = std::uint32_t{8};
       auto gpuLayers = std::int32_t{0};
+      auto contextTokens = std::uint32_t{2048};
+      if (const auto entry = spec.metadata.find("gguf_context");
+          entry != spec.metadata.end())
+        contextTokens = static_cast<std::uint32_t>(std::stoul(entry->second));
       if (const auto entry = spec.metadata.find("gguf_threads");
           entry != spec.metadata.end())
         threads = static_cast<std::uint32_t>(std::stoul(entry->second));
@@ -322,6 +335,10 @@ registerGgufServeBackend(RegistryNativeModelRunnerFactory& factory)
         throw std::runtime_error("GGUF_SERVE_METADATA_MISSING");
       auto threads = std::uint32_t{8};
       auto gpuLayers = std::int32_t{0};
+      auto contextTokens = std::uint32_t{2048};
+      if (const auto entry = spec.metadata.find("gguf_context");
+          entry != spec.metadata.end())
+        contextTokens = static_cast<std::uint32_t>(std::stoul(entry->second));
       if (const auto entry = spec.metadata.find("gguf_threads");
           entry != spec.metadata.end())
         threads = static_cast<std::uint32_t>(std::stoul(entry->second));
@@ -337,7 +354,7 @@ registerGgufServeBackend(RegistryNativeModelRunnerFactory& factory)
           entry != spec.metadata.end())
         logitsOutput = entry->second;
       auto backend = std::make_shared<GgufServeBackend>(
-        runner->second, model->second, threads, gpuLayers);
+        runner->second, model->second, threads, gpuLayers, contextTokens);
       return std::make_shared<GgufLogitsRunner>(std::move(backend),
                                                 tokenInput, logitsOutput);
     });

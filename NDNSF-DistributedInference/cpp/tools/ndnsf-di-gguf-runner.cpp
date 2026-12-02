@@ -262,9 +262,6 @@ main(int argc, char** argv)
     }
     json += "],\"promptTokens\":" + std::to_string(count) + "}\n";
     std::fwrite(json.data(), 1, json.size(), stdout);
-    for (std::size_t index = 0; index < generated.size(); ++index)
-      std::printf("%s%d", index ? "," : "", generated[index]);
-    std::printf("],\"promptTokens\":%d}\n", count);
     llama_free(context);
     llama_model_free(model);
     llama_backend_free();

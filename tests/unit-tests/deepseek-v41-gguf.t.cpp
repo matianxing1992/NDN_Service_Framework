@@ -727,6 +727,33 @@ BOOST_AUTO_TEST_CASE(ServeBackendRegistersInTheFactory)
   BOOST_CHECK_EQUAL(runner->run(context).count("logits"), 1u);
 }
 
+BOOST_AUTO_TEST_CASE(ServeBackendBoundsContextAndSurvivesSiblingDestruction)
+{
+  TempDirectory directory;
+  const auto runner = directory.path("fake-server-context.py");
+  {
+    std::ofstream script(runner);
+    BOOST_REQUIRE(script);
+    script << "#!/usr/bin/env python3\n"
+              "import struct, sys\n"
+              "for line in sys.stdin:\n"
+              "    if not line.strip(): continue\n"
+              "    sys.stdout.buffer.write(struct.pack('<I', 3))\n"
+              "    sys.stdout.buffer.write(struct.pack('<3f', 1.0, 2.0, 3.0))\n"
+              "    sys.stdout.buffer.flush()\n";
+  }
+  std::filesystem::permissions(runner, std::filesystem::perms::owner_exec |
+    std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+    std::filesystem::perm_options::add);
+  const auto model = directory.path("fake.gguf");
+  writeFile(model, makeShard({kGate}));
+  GgufServeBackend first(runner.string(), model.string(), 1, 0, 2);
+  GgufServeBackend second(runner.string(), model.string(), 1, 0, 4);
+  BOOST_CHECK_THROW(first.logits({1, 2, 3}), std::runtime_error);
+  BOOST_CHECK_EQUAL(first.logits({1, 2}).size(), 3u);
+  BOOST_CHECK_EQUAL(second.logits({1, 2, 3, 4}).size(), 3u);
+}
+
 BOOST_AUTO_TEST_CASE(MaterialIndexFileReopensAndRejectsTampering)
 {
   TempDirectory directory;
