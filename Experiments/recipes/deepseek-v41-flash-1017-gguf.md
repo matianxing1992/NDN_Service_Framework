@@ -92,3 +92,19 @@ Sources:
 - <https://onnxruntime.github.io/mobius/getting-started.html>
 - <https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF>
 - <https://github.com/ggml-org/llama.cpp/releases/tag/b11870>
+
+## Reference runner (Tiger)
+
+- llama.cpp source: `https://github.com/ggml-org/llama.cpp`,
+  tag `b11870`, commit `74bca3950054eed1795f525cb9cf06bfe796492d`.
+  The tag adds native `deepseek41` support including the six-shard layout,
+  Hyper-Connections, Engram and the V4.1 graph.
+- Tiger checkout: `/project/tma1/ndnsf-di/third_party/llama.cpp-b11870`.
+- Build: CMake 3.31.6 mounted from
+  `/project/tma1/ndnsf-di/third_party/cmake`, inside the existing Ubuntu 20.04
+  candidate SIF (`sif/candidate-spec272-76dac743-seal92a80508.sif`), CPU-only,
+  UI disabled, target `llama-cli`. Binary:
+  `build-cpu/bin/llama-cli` (version `0.7.0-dev`, GNU 9.4.0, x86_64).
+- This binary is for an independent reference/oracle run on the same GGUF; it
+  does not replace the NDNSF MoE runner or its role/epoch/authorization
+  ownership.
