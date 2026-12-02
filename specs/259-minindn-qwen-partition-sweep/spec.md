@@ -74,7 +74,7 @@ INT4 或固定 rank 数选择专用快路径。
 | --- | --- | --- |
 | **FR-001** 按身份与服务授权，不再编码布局 | **达成** | 单 Provider、PP、TP、Hybrid 用字节相同的策略和同一 Controller 安装版、证书及持久身份执行，独立 oracle 通过。移除服务权限时 Provider 可用性门拒绝，未启动 Requester。 |
 | **FR-002** 只执行签名且受选绑定的分配 | **达成** | 四种布局的实际 Provider 分配与固定计划一致。两个已签名 offer 无法覆盖 rank 时，请求在 `ACK_CLOSED` 被拒绝，未进入计算。聚焦测试覆盖签名、能力、绑定、撤销与 attempt。 |
-| **FR-003** 拆出请求控制、预填充、解码、收尾并归因 | **达成** | 用逐次 `duration_us` + 并发折减给出暖态分解：输入获取 7.8 s / 44%、ORT 2.15 s / 12%、其余 7.65 s / 44% |
+| **FR-003** 拆出请求控制、预填充、解码、收尾并归因 | **达成** | [同配置校准](evidence/t002-warm-tp-attribution.md#t002-同配置计时校准与双-rank-关键路径)按两 rank 实际发布与接纳边界记录等待、计算重叠和未归因墙钟。诊断中开 trace 的暖轮中位高 14.0%，正式性能比较关闭 trace。 |
 | **FR-004** 按复测的主瓶颈修复共享 TP 路径 | **部分** | 已修复会话缓存容量瓶颈（`DI_ONNX_SESSION_CACHE_CAPACITY`），使四轮 TP 首次 COMPLETE。**未达成**：10% 中位改善——七项独立检查证明「通用 TP 路径」内无可优化位置 |
 | **FR-005** 独立模型参考 + 真实跨 Provider 通路验证正确性 | **达成** | `providerLogitsMaxAbsoluteError = 0.0`，`checkpointAuthentication = VERIFIED`（`09ed3c6b4`） |
 | **FR-006** 优化后复测 TP 矩阵 | **部分** | 4/7 行：R0 COMPLETE 203.51 s、R5 COMPLETE 319.48 s、R4 与 R6 在 900 s 预算内 FAILED（边界已用时间戳定位）。**未做** R1/R2/R3 |

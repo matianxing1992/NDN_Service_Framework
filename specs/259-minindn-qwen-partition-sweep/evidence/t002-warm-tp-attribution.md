@@ -2071,6 +2071,63 @@ R2 里确认**无法凭空生成**的那类身份 —— 但注意：这里的 a
 
 **本轮未改代码，未构造 Hybrid 配置。**
 
+## T002 同配置计时校准与双 rank 关键路径
+
+使用安装版 `prepare-native-deployment.py --profile qwen06b-tp-cpu --provider-signing rsa
+--offline` 准备 MiniNDN CPU TP，`ndnsf-di cluster up --config <deployment-timing.json>
+--timeout 1800 --timing` 启动，退出后执行 `cluster down --timeout 60`。运行根为
+`/var/lib/spec259-t002/t002-tp-timing-resumed-20261202`，boot `24657f1bb25b4fadbb65963db5899ec6`，
+配置 SHA-256 `561d06f3357e34112c4dd4721326d3697b2ff5fc99ce0c904a257df9bc40eaef`。
+以 `tp-perf-rsa-repeat-20261202`（boot `cbc08b1fb391488c8e9554427bd87026`）为无 trace 对照。
+同一安装库 SHA-256 `eb7b0f65797085a5d2c6162c145386b4c03a729789e079f3a2f4404f41864c27`。
+两侧实测 `1 Gbit/s`、`49 us`。两台逻辑节点均使用六核预算，计时轮 `/proc` 亲和掩码
+均为 `0-5`、`OMP_NUM_THREADS=1`，两轮都未启用逐调用 ORT profile。输入文件逐字节相同，
+生成选项仅请求身份 `generationId` 不同，证书和内容密钥随运行重建。两 rank 各 33 次
+epoch 执行，四轮 128 个输出 token 逐个一致，均通过 `SPEC220_CPP_MODEL_REFERENCE_PASS`，
+前缀为 56、112、168、224，checkpoint 认证通过，8 个进程与 MiniNDN 拓扑非强制退出。
+
+| 诊断样本 | 冷请求 | 三次暖请求 | 暖请求中位 | Requester 进程墙钟 | 运行总墙钟 |
+| --- | ---: | --- | ---: | ---: | ---: |
+| trace 关 | 135.332 s | 14.180 / 16.143 / 15.708 s | 15.708 s | 249.813 s | 254.801 s |
+| trace 开 | 152.441 s | 17.466 / 18.040 / 17.912 s | 17.912 s | 281.573 s | 287.010 s |
+
+该配对暖态中位差为 +14.0%，进程墙钟差为 +12.7%，包含独立运行间的波动。
+正式性能计时保持 trace 关闭。沿两侧同一 `clockDomain` 的 `provider-*-statistics.jsonl`
+以签名计划中精确的 `plannedDataName` 连接实际发送和 `worker-input` 接纳记录，再按步骤、
+层和 epoch 配对两个方向。
+每轮 3,696 对发布/接纳边，形成 1,848 个两 rank 归约边界。每轮 partial 原始张量
+25,690,112 B、Data wire 33,272,964 B。取两方向最后一个输出就绪至最后一个输入被接纳的
+区间，裁剪到相应阶段后取并集，再与 ORT 并集扣除重叠。该区间记录等待两端都具备归约
+输入的墙钟，包含生产者封装、传输与消费者接纳。没有匹配到这两个边界的时间单独保留。
+
+| 暖轮 | 提交至首 ORT | 首 ORT 至首 token | 逐 token 解码 | 解码 ORT 并集 | 解码归约等待并集 | 两者重叠 | 解码待归因 | 末 token 至请求完成 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.487 s | 2.622 s | 14.331 s | 4.236 s | 9.137 s | 1.092 s | 2.051 s | 0.025 s |
+| 2 | 0.476 s | 2.748 s | 14.789 s | 4.526 s | 9.415 s | 1.230 s | 2.078 s | 0.027 s |
+| 3 | 0.467 s | 2.596 s | 14.816 s | 4.646 s | 9.182 s | 1.159 s | 2.147 s | 0.032 s |
+
+暖轮两端各只有 attempt 1，解码接收总计 3,503–3,504 次 Interest、0–1 次重传，
+预填充总计 1,895–1,917 次 Interest、215–237 次重传。逐 token 间隔中位
+0.441–0.459 s。两 rank 暖轮进程 CPU 分别为 11.326–12.011 s、12.846–13.619 s。
+每 rank 的 Core Data 签名线程 CPU 为 1.449–1.491 s，接收端验证器为 0.643–0.675 s。
+这些 CPU 区间有并发，单列，不加到请求墙钟。
+
+冷轮单列。Requester 启动至首个提交约 76 s，含材料准备与 Repo 发布。提交到 Selection
+0.693 s，Selection 至首个 ORT 44.325 s。两 rank 分别报告 2,266 条材料 payload 获取记录，
+各自首末间隔为 27.423 s、111.442 s。第二个 rank 的准备与第一个 rank 的预填充重叠，
+首 ORT 到首 token 的 93.574 s 因此不视作纯预填充计算。之前由用户取消的 boot
+`f55dc658e1fb4084adcec81bbfe089de` 在首轮完成前退出，未纳入配对。恢复后第一次 oracle
+调用缺少 source 描述符外层，按 `reference-source-checked.json` 修正调用，未重跑推理。
+
+下一个候选检查 Core 的确切 Data 发布：构造和签名目前持有 Provider 的 IMS 缓存锁。
+保留签名、不可变名检查、授权提交及原包重用，验证缩短持锁区间能否减少
+输出就绪到接纳的等待。在关闭 trace 的同配置短跑中若暖态墙钟未下降，或接纳前等待
+没有缩短，保留结果并撤回该候选。P-256 诊断仍单独记录。
+
+两次计时运行均已收尾，无挂载、网络命名空间或进程引用后，回收取消运行的可重建 Repo
+与已完成 trace 运行的可重建 cache，共 4,881,297,408 B。保留完整运行统计、原始 trace、
+oracle 日志和已完成 trace 运行的 Repo。
+
 ## T001 同一 Controller 授权的布局切换
 
 基线为 `2cd6e6c4c` 加本分支已安装的部署准备和布局配置。Controller 二进制 SHA-256

@@ -7,7 +7,7 @@
 | ID | Status | Depends on | Evidence | Remaining | Updated |
 | --- | --- | --- | --- | --- | --- |
 | [T001](#t001-separate-service-permission-from-di-assignment) | PASS | — | [同一 Controller 授权的布局切换](evidence/t002-warm-tp-attribution.md#t001-同一-controller-授权的布局切换) | 单 Provider、PP、TP、Hybrid 原样复用同一 Controller 二进制、证书、持久身份和策略文件，四种固定布局均通过独立 oracle。移除服务权限在启动时拒绝，两个有效 offer 缺所需 rank 时在 ACK 关闭处拒绝。两条负路径均未执行计算。 | 2026-12-02 12:38 -06:00
-| [T002](#t002-explain-warm-tp-latency-on-the-real-dependency-path) | PASS | T001 | 见 §T002 证据 | §T002 证据见 `evidence/t002-warm-tp-attribution.md`。定位并修复会话缓存容量瓶颈（`DI_ONNX_SESSION_CACHE_CAPACITY`），四轮 TP 暖态首次 COMPLETE（203.51 s），oracle `SPEC217_CPP_DEPLOYMENT_EXECUTION_PASS`。关键路径用逐次 `duration_us` + 并发折减归因：输入获取 7.8 s / 44%、ORT 2.15 s / 12%、其余 7.65 s / 44%。 | 2026-12-02 -06:00
+| [T002](#t002-explain-warm-tp-latency-on-the-real-dependency-path) | PASS | T001 | [同配置计时校准](evidence/t002-warm-tp-attribution.md#t002-同配置计时校准与双-rank-关键路径) | 逐层连通两个 rank 的发布和接纳边界，扣除与 ORT 的重叠。暖态解码归约等待并集 9.137–9.415 s。校准中开 trace 的暖轮中位高 14.0%，冷态材料准备和未归因时间单列。 | 2026-12-02 15:57 -06:00 |
 | [T003](#t003-improve-the-shared-tp-path-and-verify-the-gain) | PARTIAL | T002 | 见 §T003 证据 | 归因完成，**优化目标未达成**。七项独立检查排除浪费（材料、Interest、传输、并发、发起方式、单次成本、ORT 占比）；1 880 次依赖获取的 p50 203 ms 是对端计算而非本地冗余，并发已达 plan 上限 56。**SC-003 的 10% 中位改善在"通用 TP 路径"内无证据支持**，按 SC-003 括注保留实测与瓶颈。 | 2026-12-02 -06:00
 | [T004](#t004-rerun-the-cpu-tp-experiments-after-optimization) | PARTIAL | T003 | 见 §T004 证据 | 复测矩阵 4/7 行完成，四行边界均已用时间戳定位（`565752dcb`、`504c38435`）：**R0** COMPLETE 203.51 s（oracle PASS）、**R5**（10 ms）COMPLETE 319.48 s（1.57×，oracle PASS）、**R4**（10 Mbps）FAILED——预算到期，provider 完成 2 次执行但 requester 收不到 token，指向响应投递；**R6**（0.1% 丢包）FAILED——provider 仅 29 次子图、0 次完成执行，首次 `SVS_PUBLISH_DONE` 后两侧进程内时钟同时冻结在 36.8 s。两者 `active_wall` 分别为 900.98/900.88 s，均与 `timeout_ms` 900 s 吻合。**暂不给出网络敏感性排序**（两行根因不同；`noProgressMs` 600 s 未触发属正常——该预算是依赖取回级，两行都停在等待终态事件）。R1（非等分）/R2（缺 per-rank artifact 生产）/R3（混合 degree）均需改算法或制品能力，未用其他配置代填。 | 2026-12-02 -06:00
 
@@ -28,7 +28,7 @@
   跑通既有布局和负例，冻结通过的安装候选，作为 T002 基线。
 ### T002 Explain warm TP latency on the real dependency path
 
-- [ ] T002 建立可归因性能基线 (FR-003, SC-002).
+- [X] T002 建立可归因性能基线 (FR-003, SC-002).
   沿 Coordinator→Worker→Runner/DependencyIo→token 验证记录点与实际参与 rank。
   复用已有计时和解析器，缺失点只补必要计数或有界诊断。检查生产 CPU 运行没有逐调用
   profile、两 rank 资源配置与运行区间相符。完成匹配的短冷暖诊断，复现主瓶颈并冻结
