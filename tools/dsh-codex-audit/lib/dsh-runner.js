@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open, realpath, readdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { z } from 'zod';
 import { AuditError } from './audit-manager.js';
 import { REPORT_SCHEMA, safeRelative } from './snapshot.js';
 
@@ -26,11 +25,80 @@ const tools = [
       path: { type: 'string', description: 'Optional relative path or directory prefix.' } },
       required: ['pattern'] } },
 ];
-const reportSchema = z.strictObject({ report: z.string().trim().min(1),
-  documentChanges: z.array(z.unknown()), blockedRecovery: z.strictObject({
-    decision: z.enum(REPORT_SCHEMA.properties.blockedRecovery.properties.decision.enum),
-    summary: z.string(), steps: z.array(z.string()),
-  }) });
+const REPORT_DECISIONS = Object.freeze(
+  REPORT_SCHEMA.properties.blockedRecovery.properties.decision.enum);
+
+/** Every brace-balanced JSON object in text, in order, bounded for large answers. */
+export function jsonObjectCandidates(text, limit = 24)
+{
+  const found = [];
+  for (let start = 0; start < text.length && found.length < limit; ++start) {
+    if (text[start] !== '{') continue;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let index = start; index < text.length; ++index) {
+      const character = text[index];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (character === '\\') escaped = true;
+        else if (character === '"') inString = false;
+        continue;
+      }
+      if (character === '"') inString = true;
+      else if (character === '{') depth += 1;
+      else if (character === '}' && --depth === 0) {
+        found.push(text.slice(start, index + 1));
+        start = index;
+        break;
+      }
+    }
+  }
+  return found;
+}
+
+/** Keep the contract fields and ignore formatting extras; defaults are documented. */
+export function normalizeAuditReport(value)
+{
+  if (value === null || typeof value !== 'object' || Array.isArray(value))
+    return { ok: false, reason: '顶层不是 JSON 对象' };
+  const report = typeof value.report === 'string' ? value.report.trim() : '';
+  if (report === '') return { ok: false, reason: '缺少非空 report 字段' };
+  const raw = value.blockedRecovery;
+  const blocked = raw !== null && typeof raw === 'object' ? raw : {};
+  return { ok: true, value: {
+    report,
+    documentChanges: Array.isArray(value.documentChanges) ? value.documentChanges : [],
+    blockedRecovery: {
+      decision: REPORT_DECISIONS.includes(blocked.decision) ? blocked.decision : 'not-applicable',
+      summary: typeof blocked.summary === 'string' ? blocked.summary : '',
+      steps: Array.isArray(blocked.steps) ?
+        blocked.steps.filter(step => typeof step === 'string') : [],
+    },
+  } };
+}
+
+/** Parse a final answer without trusting fences, prose or optional-field omissions. */
+export function parseAuditReport(text)
+{
+  if (typeof text !== 'string' || text.trim() === '')
+    return { ok: false, reason: '最终消息没有文本内容' };
+  const candidates = [];
+  const fences = /```(?:json|JSON)?\s*([\s\S]*?)```/g;
+  for (let match = fences.exec(text); match; match = fences.exec(text))
+    candidates.push(match[1].trim());
+  const trimmed = text.trim();
+  candidates.push(trimmed);
+  candidates.push(...jsonObjectCandidates(trimmed));
+  for (const candidate of candidates) {
+    let parsed;
+    try { parsed = JSON.parse(candidate); }
+    catch { continue; }
+    const normalized = normalizeAuditReport(parsed);
+    if (normalized.ok) return normalized;
+  }
+  return { ok: false, reason: '未找到含 report/documentChanges/blockedRecovery 的 JSON 对象' };
+}
 
 export async function readDshModels(llm) {
   if (!llm || typeof llm.listProviders !== 'function') return [];
@@ -215,6 +283,7 @@ export async function runDshAudit(llm, option, { record, settings, snapshot, sig
   let contextBytes = 0;
   let calls = 0;
   let unreadReportRetried = false;
+  let reportRetried = false;
   let finalOnly = false;
   const sourceChanges = snapshot.basis?.workingTreeChanges?.length ?? 0;
   const usage = [];
@@ -275,8 +344,9 @@ export async function runDshAudit(llm, option, { record, settings, snapshot, sig
     const reason = finish?.reason;
     if (reason?.kind === 'stop') {
       const text = content.filter(block => block.type === 'text').map(block => block.text).join('');
-      try {
-        const result = reportSchema.parse(JSON.parse(text.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1')));
+      const parsed = parseAuditReport(text);
+      if (parsed.ok) {
+        const result = parsed.value;
         // A report that never opened a source file cannot have checked the
         // working-tree changes it claims to audit. Give the model one guided
         // chance to read the evidence instead of accepting an ungrounded report.
@@ -295,8 +365,24 @@ export async function runDshAudit(llm, option, { record, settings, snapshot, sig
         return { ...result, usage: usage.length ? { calls: usage } : undefined,
           effectiveModel: call.config.model, effectiveEffort: selectedEffort,
           modelObservation: { status: 'routed', source: 'dsh-llm', provider: call.config.provider } };
-      } catch { throw new AuditError('DSH_INVALID_REPORT', 'DSH 模型未返回完整的结构化报告。',
-        '缩小本次审计范围后重试。'); }
+      }
+      // Models often answer in prose or a fence instead of the bare object.
+      // One corrective turn resolves that without treating it as a model failure.
+      if (!reportRetried && !finalOnly && round < MAX_ROUNDS - 2) {
+        reportRetried = true;
+        messages.push({ id: randomUUID(), role: 'assistant', content, source: { kind: 'model',
+          provider: call.config.provider, model: call.config.model,
+          replayState: finish.replayState } });
+        messages.push({ id: randomUUID(), role: 'user', content: [{ type: 'text', text:
+          '报告未被接受：' + parsed.reason + '。请只返回一个 JSON 对象，不要代码块标记、' +
+          '前后不要解释文字。必需字段：report（非空字符串）、documentChanges（数组）、' +
+          'blockedRecovery（对象，含 decision/summary/steps；普通审计 decision 填 not-applicable）。' }] });
+        continue;
+      }
+      const error = new AuditError('DSH_INVALID_REPORT', 'DSH 模型未返回完整的结构化报告。',
+        '缩小本次审计范围后重试，或换用其他审计引擎。');
+      error.detail = parsed.reason + '; tail=' + JSON.stringify(text.slice(-400));
+      throw error;
     }
     const requested = content.filter(block => block.type === 'tool-call');
     if (reason?.kind !== 'tool-calls' || !requested.length) break;

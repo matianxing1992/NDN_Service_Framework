@@ -175,3 +175,60 @@ test('DSH audit rejects a report that never read changed source', async t => {
   assert.equal(round, 3);
   assert.equal(result.report, report.report);
 });
+
+test('DSH report parsing accepts fenced or prose-wrapped JSON and fills optional fields', async () => {
+  const { parseAuditReport } = await import('../lib/dsh-runner.js');
+  const fenced = parseAuditReport('审计结论如下：\n```json\n{"report":"ok","blockedRecovery":null}\n```\n以上。');
+  assert.equal(fenced.ok, true);
+  assert.equal(fenced.value.report, 'ok');
+  assert.deepEqual(fenced.value.documentChanges, []);
+  assert.equal(fenced.value.blockedRecovery.decision, 'not-applicable');
+  const inline = parseAuditReport('{"report":"x","documentChanges":[],"extra":"ignored"}');
+  assert.equal(inline.ok, true);
+  assert.equal(parseAuditReport('只有文字，没有对象').ok, false);
+  assert.equal(parseAuditReport('').ok, false);
+});
+
+test('DSH audit retries once with a JSON-only instruction before failing', async t => {
+  const path = await mkdtemp(join(tmpdir(), 'dsh-audit-retry-'));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  await mkdir(join(path, '__audit_input__'));
+  const snapshot = { path, hashes: { 'a.cpp': 'h' }, prompt: 'audit', basis: { workingTreeChanges: [] } };
+  const option = { engine: 'dsh', provider: 'p', modelId: flash, efforts: [DSH_DEFAULT_EFFORT] };
+  let rounds = 0;
+  const llm = { async prepareCall(config) { return { config, async *stream(request) {
+    rounds += 1;
+    if (rounds === 1) {
+      yield block({ type: 'text', text: '我先说结论：这段代码看起来没问题。' });
+      yield finish('stop');
+      return;
+    }
+    assert.ok(request.messages.some(message => message.role === 'user' &&
+      JSON.stringify(message.content).includes('报告未被接受')));
+    yield block({ type: 'text', text: JSON.stringify({ report: 'second attempt', documentChanges: [],
+      blockedRecovery: { decision: 'not-applicable', summary: '', steps: [] } }) });
+    yield finish('stop');
+  } }; } };
+  const result = await runDshAudit(llm, option, { record: { sessionId: 's' }, snapshot,
+    settings: { effort: DSH_DEFAULT_EFFORT } });
+  assert.equal(rounds, 2);
+  assert.equal(result.report, 'second attempt');
+});
+
+test('DSH audit reports the parse reason when no retry can recover', async t => {
+  const path = await mkdtemp(join(tmpdir(), 'dsh-audit-invalid-'));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  await mkdir(join(path, '__audit_input__'));
+  const snapshot = { path, hashes: {}, prompt: 'audit', basis: { workingTreeChanges: [] } };
+  const llm = { async prepareCall(config) { return { config, async *stream() {
+    yield block({ type: 'text', text: '纯文本回答，没有 JSON。' });
+    yield finish('stop');
+  } }; } };
+  await assert.rejects(runDshAudit(llm, { engine: 'dsh', provider: 'p', modelId: flash,
+    efforts: [DSH_DEFAULT_EFFORT] }, { record: { sessionId: 's' }, snapshot,
+    settings: { effort: DSH_DEFAULT_EFFORT } }), error => {
+    assert.equal(error.code, 'DSH_INVALID_REPORT');
+    assert.match(error.detail, /最终消息没有文本内容|未找到/);
+    return true;
+  });
+});
