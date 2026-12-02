@@ -157,3 +157,11 @@ It compiled on Tiger against the local b11870 build (`ggml/include` plus
 `include`, shared libraries in `build-cpu/bin`). Its model smoke job was submitted
 but is still pending on Slurm priority at the time of this record; the earlier
 `llama-cli` run is the verified reference for the same weights.
+
+## Runner token/logits mode
+
+The standalone runner now accepts `--tokens 1,2,3` and `--logits-out FILE`,
+which lets a future NDNSF `GgufLogitsBackend` pass authenticated token ids and
+receive the final-token float logits without text tokenization in the adapter.
+It still loads the model per process; model/context reuse is a later T51 cache
+step.

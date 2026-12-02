@@ -26,6 +26,8 @@ struct Options
 {
   std::string model;
   std::string prompt = "Hello";
+  std::string tokenList;
+  std::string logitsOutput;
   int32_t maxTokens = 16;
   int32_t gpuLayers = 0;
   int32_t threads = 8;
@@ -45,6 +47,8 @@ parse(int argc, char** argv)
     };
     if (flag == "-m" || flag == "--model") options.model = value();
     else if (flag == "-p" || flag == "--prompt") options.prompt = value();
+    else if (flag == "--tokens") options.tokenList = value();
+    else if (flag == "--logits-out") options.logitsOutput = value();
     else if (flag == "-n" || flag == "--max-tokens") options.maxTokens = std::atoi(value());
     else if (flag == "-ngl" || flag == "--gpu-layers") options.gpuLayers = std::atoi(value());
     else if (flag == "-t" || flag == "--threads") options.threads = std::atoi(value());
@@ -123,15 +127,32 @@ main(int argc, char** argv)
       std::fprintf(stderr, "context init failed\n");
       return 2;
     }
-    std::vector<llama_token> tokens(static_cast<std::size_t>(options.context));
-    auto count = llama_tokenize(vocab, options.prompt.c_str(),
-      static_cast<int32_t>(options.prompt.size()), tokens.data(),
-      static_cast<int32_t>(tokens.size()), true, true);
-    if (count < 0) {
-      tokens.resize(static_cast<std::size_t>(-count));
+    std::vector<llama_token> tokens;
+    int32_t count = 0;
+    if (!options.tokenList.empty()) {
+      std::size_t begin = 0;
+      while (begin <= options.tokenList.size()) {
+        const auto end = options.tokenList.find(',', begin);
+        const auto part = options.tokenList.substr(begin,
+          end == std::string::npos ? std::string::npos : end - begin);
+        if (part.empty())
+          throw std::runtime_error("invalid --tokens list");
+        tokens.push_back(static_cast<llama_token>(std::stol(part)));
+        if (end == std::string::npos) break;
+        begin = end + 1;
+      }
+      count = static_cast<int32_t>(tokens.size());
+    } else {
+      tokens.resize(static_cast<std::size_t>(options.context));
       count = llama_tokenize(vocab, options.prompt.c_str(),
         static_cast<int32_t>(options.prompt.size()), tokens.data(),
         static_cast<int32_t>(tokens.size()), true, true);
+      if (count < 0) {
+        tokens.resize(static_cast<std::size_t>(-count));
+        count = llama_tokenize(vocab, options.prompt.c_str(),
+          static_cast<int32_t>(options.prompt.size()), tokens.data(),
+          static_cast<int32_t>(tokens.size()), true, true);
+      }
     }
     if (count <= 0 || count > options.context) {
       std::fprintf(stderr, "tokenization failed\n");
@@ -159,13 +180,20 @@ main(int argc, char** argv)
         return 2;
       }
       llama_batch_free(batch);
-      if (round == options.maxTokens)
-        break;
       const auto* logits = llama_get_logits_ith(context, -1);
       if (logits == nullptr) {
         std::fprintf(stderr, "logits missing\n");
         return 2;
       }
+      if (round == 0 && !options.logitsOutput.empty()) {
+        std::FILE* output = std::fopen(options.logitsOutput.c_str(), "wb");
+        if (output == nullptr)
+          throw std::runtime_error("cannot open --logits-out");
+        std::fwrite(logits, sizeof(float), static_cast<std::size_t>(nVocab), output);
+        std::fclose(output);
+      }
+      if (round == options.maxTokens)
+        break;
       llama_token best = 0;
       for (llama_token token = 1; token < nVocab; ++token)
         if (logits[token] > logits[best]) best = token;
