@@ -1883,3 +1883,51 @@ R2 要完成，前提是**真实存在 4 个 rank 的制品**，其身份被写�
 而两者都缺一致的真实制品。
 
 **本轮无代码改动。**
+
+## 追溯现有 digest 的制品（本轮）
+
+上一轮确认没有 4 个 digest 的先例。本轮继续追现有 2 个值的来源，找是否还能重建。
+
+### 找到制品路径，但制品已删除
+
+`results/ndnsf-integration/naming/cpu/structural-audit.json` 里记录了 rank1 的完整信息：
+
+```
+artifactDigest    sha256:4888a163cab102bab8b620a942b9593ba9549fb93680a0068b649d7233ef7ca7
+entrySetSha256    49424db435e562891abd82a41953304aab7321e2ef63cc14f1e220ac1e70cdef
+manifestPath      /var/tmp/ndnsf-di-spec220-file-pair-cache-0/provider-1/assembled/...
+```
+
+该目录**仍存在**（139 MB），但内容是：
+
+```
+/var/tmp/ndnsf-di-spec220-file-pair-cache-0/provider-0/ort-profile-*.json
+/var/tmp/ndnsf-di-spec220-file-pair-cache-0/provider-1/ort-profile-*.json
+```
+
+**只有 ORT profile 缓存，`assembled/` 子目录已被删除。**真实制品不在了。
+
+### 仓库内没有任何 4 个 digest 的先例
+
+检查了所有含 `rank_artifact_digests_by_role` 的记录：
+
+| 文件 | digest 数 |
+| --- | --- |
+| `results/ndnsf-integration/naming/cpu/deployment.json` | 2 |
+| `specs/224-tensor-parallel/evidence/cpu-acceptance/deployment.json` | 2 |
+| `specs/259/.../qwen06b-catalog.json` | 2 |
+
+**从没有一份记录出现 3 个或 4 个。**
+
+### 结论
+
+| 路径 | 可行性 |
+| --- | --- |
+| 从真实制品重建 | ❌ `assembled/` 已删除 |
+| 从 `entrySetSha256` 推导 | ❌ 该字段只存在于证据 JSON，代码里无对应实现 |
+| 换用其他模型的 4 rank 记录 | ❌ 仓库内不存在 |
+| 编造 | ❌ 会在 `NativeRequestPreparation.cpp:197` 失败 |
+
+**R2 的四条路径全部排除。**这是本轮新增的第三条证据（前两条：无制品生产线、身份闭环校验）。
+
+**本轮无代码改动。**
