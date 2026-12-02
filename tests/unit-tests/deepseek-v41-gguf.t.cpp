@@ -638,6 +638,21 @@ BOOST_AUTO_TEST_CASE(GgufBackendCanBeDescribedByAServiceManifest)
   BOOST_CHECK_EQUAL(specs[0].metadata.at("logits_output"), "logits");
 }
 
+BOOST_AUTO_TEST_CASE(GgufProcessBackendRejectsInvalidFactoryInputs)
+{
+  TempDirectory directory;
+  RegistryNativeModelRunnerFactory factory;
+  registerGgufProcessBackend(factory);
+  NativeModelRunnerSpec missing;
+  missing.backend = "gguf-llama-process";
+  BOOST_CHECK_THROW(factory.create(missing), std::runtime_error);
+  NativeModelRunnerSpec invalid;
+  invalid.backend = "gguf-llama-process";
+  invalid.metadata = {{"gguf_runner", directory.path("missing-runner").string()},
+                      {"gguf_model", directory.path("missing-model").string()}};
+  BOOST_CHECK_THROW(factory.create(invalid), std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_CASE(MaterialIndexFileReopensAndRejectsTampering)
 {
   TempDirectory directory;
