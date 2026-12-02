@@ -60,6 +60,57 @@ def test_ort_upgrade_rejects_host_before_mutation(monkeypatch, tmp_path):
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize('bad', ['revision', 'architecture', 'source', 'toolkit'])
+def test_ggml_cuda_bundle_pins_both_archives_and_target_devices(tmp_path, bad):
+    import json
+    source = tmp_path / 'ggml.tar'
+    toolkit = tmp_path / 'cuda.tar'
+    source.write_bytes(b'source')
+    toolkit.write_bytes(b'toolkit')
+    lock = tmp_path / 'ggml-cuda.lock.json'
+    inputs = {'schema': 'ndnsf-ggml-cuda-sdk-v1', 'revision': sdk.GGML_REVISION,
+              'parentSha256': 'a' * 64, 'parentSdkSha256': 'b' * 64,
+              'cudaArchitectures': ['89', '90']}
+    for key, archive in [('source', source), ('cudaToolkit', toolkit)]:
+        inputs[key] = {'filename': archive.name, 'sha256': sdk.digest(archive),
+                       'bytes': archive.stat().st_size}
+    lock.write_text(json.dumps(inputs))
+    assert sdk.verify_ggml_inputs(tmp_path) == inputs
+    if bad == 'revision':
+        inputs['revision'] = 'c' * 40
+    elif bad == 'architecture':
+        inputs['cudaArchitectures'][1] = '89'
+    elif bad == 'source':
+        source.write_bytes(b'change')
+    else:
+        toolkit.write_bytes(b'changed')
+    lock.write_text(json.dumps(inputs))
+    with pytest.raises(ValueError, match='SDK_GGML_(INPUT_IDENTITY|ARCHITECTURES|ARCHIVE_CHANGED)'):
+        sdk.verify_ggml_inputs(tmp_path)
+
+
+def test_ggml_cuda_requires_the_parents_sealed_runtime(monkeypatch, tmp_path):
+    base = tmp_path / 'base'
+    ort = tmp_path / 'ort'
+    for root in (base, ort):
+        (root / 'lib').mkdir(parents=True)
+    monkeypatch.setattr(sdk, 'BASE', base)
+    monkeypatch.setattr(sdk, 'ORT_PREFIX', ort)
+    artifacts = {}
+    with pytest.raises(ValueError, match='SDK_GGML_CUDA_RUNTIME_MISSING:libcudart.so.12'):
+        sdk.ggml_cuda_runtime(artifacts)
+    for root, name in [(ort, 'libcudart'), (base, 'libcublas'), (base, 'libcublasLt')]:
+        soname = root / 'lib' / (name + '.so.12')
+        library = soname.with_suffix('.12.8')
+        library.write_bytes(name.encode())
+        soname.symlink_to(library.name)
+        artifacts[str(library)] = sdk.digest(library)
+    assert sdk.ggml_cuda_runtime(artifacts)['libcudart.so.12'].parent == ort / 'lib'
+    (base / 'lib/libcudart.so.12').write_bytes(b'unsealed duplicate')
+    with pytest.raises(ValueError, match='SDK_GGML_CUDA_RUNTIME_UNSEALED:libcudart.so.12'):
+        sdk.ggml_cuda_runtime(artifacts)
+
+
 @pytest.mark.parametrize('conflict', ['repair_application_metadata', 'repair_framework_headers',
                                    'complete_nac_abe', 'complete_tokenizer_bridge',
                                    'dependency_bundle', 'wheel', 'nac_source_archive'])

@@ -60,6 +60,33 @@ require this capability in the image's build record. Run full-file sealing
 and role staging as separate preparation steps inside the allocation.
 [GGUF material recipe](../../recipes/deepseek-v41-flash-1017-gguf.md#provider-pipeline-material-configuration)
 
+For a GGUF CUDA candidate, extend the clean dependency base with
+`build-base-sif.py --complete-ggml-cuda BUNDLE`. The bundle's
+`ggml-cuda.lock.json` uses schema `ndnsf-ggml-cuda-sdk-v1` and binds the
+parent SIF and SDK manifest SHA-256 values, llama.cpp revision
+`74bca3950054eed1795f525cb9cf06bfe796492d`, and the candidate's explicit
+`cudaArchitectures` list. The `source` and `cudaToolkit` entries each carry
+`filename`, `bytes`, and `sha256`. Use the pinned source archive with a
+single root containing `ggml/` and `LICENSE`. The toolkit archive has one root
+containing `bin/nvcc`, compiler and CUDA headers, the CUDA linker inputs
+under `lib64`, license notices in `LICENSE`, and CMake 3.31.6 at
+`cmake/bin/cmake`. When assembling the NVIDIA redistributable archives into
+`lib`, add the internal `lib64` symlink to `lib` for the compiler's search path.
+For CUDA 12.8.1, verify the Linux x86-64 `cuda_nvcc`, `cuda_cccl`,
+`cuda_cudart` and `libcublas` archives against NVIDIA's release manifest before
+assembling the toolkit. [CUDA 12.8.1 archive manifest](https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.8.1.json)
+
+The base builds GGML with CPU and CUDA backends linked into one registry.
+The parent SDK must already seal compatible `libcudart`, `libcublas`, and
+`libcublasLt` in its library directories. GGML resolves the same libraries
+at runtime. The expert configuration disables CUDA Graph capture, NCCL,
+CUDA FlashAttention, and virtual memory management. Build tools stay in job scratch.
+The app template enables Waf's GGML integration when the sealed base declares
+`ggmlCuda`. The installed payload must resolve `libggml-cuda` from the base
+and pass the native expert probe's `--cuda-link-check` in the packed image.
+The resulting `ggufCudaSdk` capability admits Slurm GGUF CUDA configurations.
+GPU kernel and model execution require a separate device run.
+
 These checks are necessary but do not establish CUDA model execution. Verify
 the following in order, retaining their separate results:
 

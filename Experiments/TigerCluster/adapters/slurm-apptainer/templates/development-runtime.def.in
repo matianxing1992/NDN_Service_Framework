@@ -165,6 +165,13 @@ PY
     else
       set -- --with-examples --with-tests --install-experiment-fixtures
     fi
+    gguf_expert_target=
+    if /usr/bin/python3 -c 'import json, sys; sys.exit("ggmlCuda" not in json.load(open("/opt/ndn-base/manifest/dependency-sdk.json")))'; then
+      set -- "$@" --ggml-prefix=/opt/ndn-base/ggml
+      export NDNSF_RUNTIME_RPATH="$NDNSF_RUNTIME_RPATH:/opt/ndn-base/ggml/lib"
+      export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:/opt/ndn-base/ggml/lib"
+      gguf_expert_target=,ndnsf-di-gguf-expert-probe
+    fi
     ./waf configure --prefix=/opt/ndnsf-di/current --libdir=/opt/ndnsf-di/current/lib --libexecdir=/opt/ndnsf-di/current/libexec "$@" --disable-local-dependency-prefix --allow-container-runtime-rpath \
       --onnx-prefix=/opt/onnx \
       --nac-abe-prefix=/opt/ndn-base \
@@ -194,7 +201,7 @@ PY
     if [ "$NDNSF_RUNTIME_PROFILE" = di-runtime ]; then
       ./waf install -j"$(nproc)" -v --destdir=/opt/ndnsf-waf-dest
     else
-      ./waf install -j"$(nproc)" -v --destdir=/opt/ndnsf-waf-dest --targets=ndn-service-framework,ndnsf-distributed-inference,ndnsf-distributed-repo,libndn-service-framework.pc,ndnsf-distributed-inference.pc,App_ServiceController,ndnsf-identity-check,DI_NativeRequester,DI_NativeArtifactAuthority,DistributedRepoServer,NDNSF_RepoPacketServer,ndnsf-repo-file-benchmark,multiturn-oracle,di-native-provider,di-native-assembly-worker,ndnsf-di-device-query,ndnsf-di-gguf-index,di-native-fault-provider,spec187-yolo-minindn,di-prepare-wan-checkpoint,di-wan-checkpoint-oracle,di-wan-video-oracle,write-wan-video-fixture,public-trust-installer
+      ./waf install -j"$(nproc)" -v --destdir=/opt/ndnsf-waf-dest --targets=ndn-service-framework,ndnsf-distributed-inference,ndnsf-distributed-repo,libndn-service-framework.pc,ndnsf-distributed-inference.pc,App_ServiceController,ndnsf-identity-check,DI_NativeRequester,DI_NativeArtifactAuthority,DistributedRepoServer,NDNSF_RepoPacketServer,ndnsf-repo-file-benchmark,multiturn-oracle,di-native-provider,di-native-assembly-worker,ndnsf-di-device-query,ndnsf-di-gguf-index,di-native-fault-provider,spec187-yolo-minindn,di-prepare-wan-checkpoint,di-wan-checkpoint-oracle,di-wan-video-oracle,write-wan-video-fixture,public-trust-installer"$gguf_expert_target"
     fi
     test -x /opt/ndnsf-waf-dest/opt/ndnsf-di/current/libexec/ndnsf-di/DI_NativeOnnxAssemblyWorker
     test -x /opt/ndnsf-waf-dest/opt/ndnsf-di/current/libexec/ndnsf-di/ndnsf-di-device-query
@@ -394,6 +401,7 @@ for package, stem in [('ndnsf', '_ndnsf'), ('py_repoclient', '_py_repoclient')]:
     extensions[package] = paths[0]
 
 runtime = Path('/opt/ndnsf-di/current')
+sdk_inventory = json.loads(Path('/opt/ndn-base/manifest/dependency-sdk.json').read_text())
 artifacts = [('provider', base / 'bin/di-native-provider', runtime / 'bin/di-native-provider'),
              ('controller', base / 'bin/App_ServiceController', runtime / 'bin/App_ServiceController'),
              ('artifactAuthority', base / 'bin/DI_NativeArtifactAuthority', runtime / 'bin/DI_NativeArtifactAuthority'),
@@ -406,6 +414,9 @@ artifacts = [('provider', base / 'bin/di-native-provider', runtime / 'bin/di-nat
              ('repoFileBenchmark', base / 'bin/ndnsf-repo-file-benchmark', runtime / 'bin/ndnsf-repo-file-benchmark'),
              ('identity', base / 'bin/ndnsf-identity-check', runtime / 'bin/ndnsf-identity-check'),
              ('oracle', base / 'bin/multiturn-oracle', runtime / 'bin/multiturn-oracle')]
+if 'ggmlCuda' in sdk_inventory:
+    artifacts.append(('ggufExpertProbe', base / 'bin/ndnsf-di-gguf-expert-probe',
+                      runtime / 'bin/ndnsf-di-gguf-expert-probe'))
 if profile != 'di-runtime':
     artifacts += [('faultProvider', base / 'bin/di-native-fault-provider', runtime / 'bin/di-native-fault-provider'),
                   ('spec187Selector', base / 'bin/spec187-yolo-minindn', runtime / 'bin/spec187-yolo-minindn')]
@@ -458,6 +469,14 @@ def closure(path):
 rows = [{'name': name, 'builderPath': str(path), 'runtimePath': str(destination),
          'bytes': path.stat().st_size, 'sha256': digest(path), **closure(path)}
         for name, path, destination in artifacts]
+if 'ggmlCuda' in sdk_inventory:
+    for row in rows:
+        if row['name'] in ('provider', 'distributedInference', 'ggufExpertProbe'):
+            cuda = {path: sha for path, sha in row['dependencies'].items()
+                    if Path(path).name.startswith('libggml-cuda.so')}
+            assert len(cuda) == 1 and all(path.startswith('/opt/ndn-base/ggml/lib/') and
+                'sha256:' + sdk_inventory['artifacts'].get(path, '') == sha
+                for path, sha in cuda.items()), 'GGUF_CUDA_NATIVE_LINK_MISSING:' + row['name']
 if mode == 'builder':
     repository_packages = {name: importlib.metadata.version(name) for name in (
         'ndnsf', 'py-repoclient', 'ndnsf-di-core', 'ndnsf-di-sdk', 'ndnsf-di-planner',

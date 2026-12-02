@@ -68,6 +68,13 @@ def apptainer_environment(parent, prefix=''):
 
 
 def build(args):
+    if getattr(args, 'complete_ggml_cuda', None):
+        if any(getattr(args, name, None) for name in (
+                'repair_application_metadata', 'repair_framework_headers', 'complete_nac_abe',
+                'complete_tokenizer_bridge', 'upgrade_onnxruntime', 'dependency_bundle', 'wheel',
+                'nac_source_archive')):
+            raise ValueError('BASE_COMPLETION_MODE_CONFLICT')
+        return reseal_base(args, ggml_bundle=args.complete_ggml_cuda)
     if getattr(args, 'upgrade_onnxruntime', None):
         if any(getattr(args, name, None) for name in (
                 'repair_application_metadata', 'repair_framework_headers', 'complete_nac_abe',
@@ -294,7 +301,7 @@ def nac_inputs(bundle, inputs, parent_sha, source_archive=None):
     sdk.nac_contract(destination, repository, expected)
 
 
-def reseal_base(args, tokenizer_bundle=None, nac_bundle=None, ort_bundle=None,
+def reseal_base(args, tokenizer_bundle=None, nac_bundle=None, ort_bundle=None, ggml_bundle=None,
                 repair_action='repair-framework-headers'):
     """Share parent identity/resource handling across explicit base maintenance actions."""
     if args.dependency_bundle or args.wheel:
@@ -367,6 +374,26 @@ def reseal_base(args, tokenizer_bundle=None, nac_bundle=None, ort_bundle=None,
         shutil.copy2(HERE.parents[4] / 'tests/fixtures/spec220/ort-runtime-probe.cpp',
                      destination / 'probe.cpp')
         shutil.copy2(HERE / 'dependency-sdk.py', inputs / 'dependency-sdk.py')
+    if ggml_bundle:
+        mode = 'ggml-cuda-completion'
+        bundle = Path(ggml_bundle).absolute()
+        ggml_lock = regular_path(bundle / 'ggml-cuda.lock.json')
+        spec = importlib.util.spec_from_file_location('ggml_sdk_contract', HERE / 'dependency-sdk.py')
+        sdk = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sdk)
+        ggml = sdk.verify_ggml_inputs(bundle)
+        if ggml['parentSha256'] != lock['parentSha256']:
+            raise ValueError('GGML_PARENT_IDENTITY')
+        destination = inputs / 'ggml'
+        destination.mkdir()
+        shutil.copy2(ggml_lock, destination / ggml_lock.name)
+        for key in ('source', 'cudaToolkit'):
+            filename = ggml[key]['filename']
+            shutil.copy2(regular_path(bundle / filename), destination / filename)
+        sdk.verify_ggml_inputs(destination)
+        shutil.copy2(HERE.parents[4] / 'tests/fixtures/spec182/dependency-probes/ggml-cuda-sdk-probe.cpp',
+                     destination / 'verify.cpp')
+        shutil.copy2(HERE / 'dependency-sdk.py', inputs / 'dependency-sdk.py')
     template_name = 'header-repair' if mode == repair_receipt else mode
     template = HERE.parent / 'templates' / (template_name + '.def.in')
     definition = out / 'base.def'
@@ -377,6 +404,8 @@ def reseal_base(args, tokenizer_bundle=None, nac_bundle=None, ort_bundle=None,
              ('BASE_TOKENIZER_BRIDGE_COMPLETION' if tokenizer_bundle else repair_scope))
     if ort_bundle:
         scope = 'BASE_ONNXRUNTIME_UPGRADE'
+    if ggml_bundle:
+        scope = 'BASE_GGML_CUDA_COMPLETION'
     record = {'status': 'RUNNING', 'scope': scope,
               'parentSha256': lock['parentSha256'], 'parentBytes': lock['parentBytes'],
               'apptainerVersion': version, 'apptainerSha256': digest(apptainer),
@@ -403,19 +432,25 @@ def reseal_base(args, tokenizer_bundle=None, nac_bundle=None, ort_bundle=None,
                                      ('/usr/bin/python3', 'dependency-sdk.py')):
                 subprocess.run(command + [python, '/opt/ndn-base/manifest/' + verifier, 'verify'],
                                env=env, stdout=log, stderr=log, check=True)
-            cleanup = subprocess.check_output(command + [
-                '/bin/cat', '/opt/ndn-base/manifest/' + (
-                    'onnxruntime-upgrade.json' if ort_bundle else
-                    ('nac-abe-completion.json' if nac_bundle else
-                    ('tokenizer-bridge-completion.json' if tokenizer_bundle
-                     else (repair_receipt + '.json'))))],
-                env=env, stderr=log, text=True)
-            if tokenizer_bundle or nac_bundle or ort_bundle:
+            if not ggml_bundle:
+                cleanup = subprocess.check_output(command + [
+                    '/bin/cat', '/opt/ndn-base/manifest/' + (
+                        'onnxruntime-upgrade.json' if ort_bundle else
+                        ('nac-abe-completion.json' if nac_bundle else
+                         ('tokenizer-bridge-completion.json' if tokenizer_bundle
+                          else (repair_receipt + '.json'))))],
+                    env=env, stderr=log, text=True)
+            if tokenizer_bundle or nac_bundle or ort_bundle or ggml_bundle:
                 sdk = subprocess.check_output(command + [
                     '/bin/cat', '/opt/ndn-base/manifest/dependency-sdk.json'],
                     env=env, stderr=log, text=True)
                 (out / 'dependency-sdk.json').write_text(sdk)
                 record['dependencySdkSha256'] = digest(out / 'dependency-sdk.json')
+                if ggml_bundle:
+                    info = json.loads(sdk)['ggmlCuda']
+                    if info['inputs'] != ggml or info['scope'] != 'GGML_CUDA_LINK_ONLY':
+                        raise ValueError('GGML_INSTALLED_SDK_IDENTITY')
+                    cleanup = json.dumps(info)
         if (digest(parent) != lock['parentSha256'] or
                 (parent.stat().st_dev, parent.stat().st_ino) != identity or
                 digest(apptainer) != record['apptainerSha256'] or
@@ -540,6 +575,8 @@ if __name__ == '__main__':
                         help='Extend the locked existing base with all sealed external dependencies')
     parser.add_argument('--upgrade-onnxruntime', type=Path,
                         help='Replace only the isolated ORT SDK and its sealed CUDA runtime dependency')
+    parser.add_argument('--complete-ggml-cuda', type=Path,
+                        help='Build the pinned GGML CUDA SDK from a sealed source and toolkit bundle')
     parser.add_argument('--apptainer', default='apptainer')
     parser.add_argument('--expected-apptainer', required=True)
     build(parser.parse_args())

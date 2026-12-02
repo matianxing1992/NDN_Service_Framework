@@ -11,6 +11,8 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 
+#include <ggml-backend.h>
+
 #include <fstream>
 #include <limits>
 #include <optional>
@@ -244,6 +246,12 @@ main(int argc, char** argv)
 {
   try {
 #ifdef NDNSF_DI_GGUF_EXPERT_PROBE_CPU
+    if (argc == 2 && std::string_view(argv[1]) == "--cuda-link-check") {
+      if (!ggml_backend_reg_by_name("CUDA") || !ggml_backend_reg_by_name("CPU"))
+        throw std::runtime_error("GGUF_CUDA_BACKEND_NOT_LINKED");
+      std::puts("GGUF_CUDA_LINK_CHECK_PASS");
+      return 0;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--cpu-compressed-attention") {
       if (argc < 7) {
         std::fprintf(stderr, "usage: %s --cpu-compressed-attention INDEX PIN LAYER OUTPUT "

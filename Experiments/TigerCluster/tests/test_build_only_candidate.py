@@ -24,7 +24,7 @@ def module(name, path):
 @pytest.mark.parametrize('without_legacy', [False, True])
 @pytest.mark.parametrize('resume', [False, True])
 @pytest.mark.parametrize('damage', ['', 'tampered', 'missing', 'sdk-tampered',
-                                    'gguf-unlisted', 'gguf-smoke'])
+                                    'gguf-unlisted', 'gguf-smoke', 'ggml-unlinked'])
 def test_build_only_record_cannot_be_released(tmp_path, without_legacy, resume, damage):
     fixture = module('build_record_fixture', ROOT / 'tests/python/test_build_local_sif_record.py')
     source = fixture.write_source_seal(tmp_path)
@@ -55,12 +55,15 @@ def test_build_only_record_cannot_be_released(tmp_path, without_legacy, resume, 
     sdk_link.symlink_to(sdk_file.name)
     sdk_digest = hashlib.sha256(sdk_file.read_bytes()).hexdigest()
     sdk_path = '/opt/onnxruntime/lib/'
-    sdk.write_text(json.dumps({
+    sdk_inventory = {
         'schema': 'ndnsf-base-sdk-v1',
         'packages': 'fixture=1\n',
         'artifacts': {sdk_path + p.name: sdk_digest for p in (sdk_file, sdk_link)},
         'onnxRuntimeCpp': {'symlinks': {sdk_path + sdk_link.name: sdk_file.name}},
-    }))
+    }
+    if damage == 'ggml-unlinked':
+        sdk_inventory['ggmlCuda'] = {'symlinks': {}}
+    sdk.write_text(json.dumps(sdk_inventory))
     manifest = prefix / 'manifest/container-native-build.json'
     artifact = prefix / 'bin/DI_NativeRequester'
     artifact.parent.mkdir()
@@ -211,6 +214,8 @@ else: sys.exit(97)
         else:
             assert 'LOCAL_SIF_INSTALLED_PAYLOAD_INVALID' in result.stderr
             assert not (tmp_path / 'native-started').exists()
+        if damage == 'ggml-unlinked':
+            assert 'unsealed GGML CUDA linkage: provider' in result.stderr
         return
     assert result.returncode == 0, result.stdout + result.stderr
     assert (tmp_path / 'native-started').read_text().splitlines() == [

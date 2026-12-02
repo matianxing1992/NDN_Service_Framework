@@ -382,8 +382,15 @@ def load_deployment(path, *, prepare_only=False):
                                           platform['sif_sha256'], purpose='deployment')
         except (validator['BuildRecordError'], OSError) as error:
             _fail('platform.build_record', str(error))
-        if uses_local_gguf(requester_input) and not image['ggufMaterialIndex']:
-            _fail('platform.build_record', 'local GGUF requires the native index in the installed SIF')
+        if uses_local_gguf(requester_input):
+            if not image['ggufMaterialIndex']:
+                _fail('platform.build_record', 'local GGUF requires the native index in the installed SIF')
+            resources = requester_input['catalog']['splitter'].get('resources_by_role', {})
+            if isinstance(resources, dict) and any(
+                    isinstance(profile, dict) and isinstance(profile.get('backends'), list) and
+                    'deepseek-v41-gguf-cuda' in profile['backends'] for profile in resources.values()):
+                if not image['ggufCudaSdk']:
+                    _fail('platform.build_record', 'CUDA GGUF requires the linked GGML SDK in the installed SIF')
         slurm = _object(platform["slurm"], "platform.slurm", {
             "jobName", "partition", "account", "qos", "wallTime", "nodes", "tasksPerNode",
             "cpusPerTask", "memory", "gpu"},

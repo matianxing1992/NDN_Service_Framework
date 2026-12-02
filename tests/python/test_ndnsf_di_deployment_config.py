@@ -4040,6 +4040,14 @@ def test_slurm_gguf_requires_the_packaged_native_index(ops, deployment):
     assert checked['requester']['catalog']['source'] == {
         'gguf_material_index': str(index), 'gguf_role_index': str(inventory),
         'gguf_metadata_directory': str(metadata)}
+    config['requester']['catalog']['splitter']['resources_by_role'] = {
+        'Stage0': {'backends': ['deepseek-v41-gguf-cuda']}}
+    path = write_config(root, config)
+    with pytest.raises(parser.DeploymentConfigError, match='CUDA GGUF requires the linked GGML SDK'):
+        parser.load_deployment(path)
+    record['containerNativeBuild']['ggufCudaSdk'] = True
+    _write_tiger_record(root, record)
+    assert parser.load_deployment(path)['platform']['kind'] == 'slurm-apptainer'
 
 
 @pytest.mark.parametrize("gpu_count,gpu_type", [(0, "rtx_6000"), (1, "rtx_6000"), (1, None)])

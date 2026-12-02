@@ -94,9 +94,12 @@ Missing hop:
   admission. Per-role state pairs come from the selected catalog, are bound
   into Selection and validated against the generation successor map locally.
 - **The first unqualified execution boundary is the CUDA-linked Provider
-  candidate.** The installed SIF pipeline still needs to provision the matching
-  GGML CUDA SDK and runtime libraries. Then the device checks must demonstrate
-  expert supply, execution and peak memory under the sealed resource profile.
+  candidate.** The maintained base and SIF builders now have a GGML CUDA path
+  with locked compiler inputs, ELF closure checks, and an installed native
+  probe. The examined Tiger base seals `libcudart.so.12.9.79` and has no
+  cuBLAS or cuBLASLt SDK entries. A qualified parent with those shared libraries
+  is required by the GGML build. Device checks then have to demonstrate expert
+  supply, execution and peak memory under the sealed resource profile.
 
 ## Gate 3 — all static issues closed
 
@@ -112,7 +115,7 @@ remain prerequisites.
 
 ## Next blocking work
 
-1. Provision the CUDA GGML SDK in the sealed dependency base, then build and
+1. Qualify the parent CUDA and NAC SDK closures, build the CUDA GGML base and
    verify the installed Provider. Qualify expert execution and memory on a
    device with a small fixture and complete the dense regression checks.
 2. Verify full-file material closures and freeze the installed T52 candidate,
