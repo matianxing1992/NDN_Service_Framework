@@ -814,6 +814,7 @@
     "tests/unit-tests/di-native-planning.t.cpp": "di",
     "tests/unit-tests/di-native-preparation.t.cpp": "di",
     "tests/unit-tests/di-native-provider-host.t.cpp": "di",
+    "tests/unit-tests/di-service-authorization.t.cpp": "di",
     "tests/unit-tests/di-native-tensor-parallel.t.cpp": "di",
     "tests/unit-tests/di-native-tokenizer.t.cpp": "di",
     "tests/unit-tests/di-native-v3-placement.t.cpp": "di",

@@ -587,6 +587,29 @@ namespace ndn_service_framework{
                 NormalAndTargeted,
             };
 
+            /**
+             * How a scoped collaboration registration is authorized.
+             *
+             * The two modes answer different questions and must not be inferred
+             * from each other. `ControllerRole` is the historical behaviour: the
+             * Controller issues a synthetic `service/ROLE/<role>` permission, so a
+             * deployment that changes which stage or rank a Provider executes must
+             * also re-issue policy. `BaseService` authorizes on the plain service
+             * grant alone, leaving the layout decision to an application that
+             * validates the signed assignment; a Provider that lacks the service
+             * permission is still refused, and a non-empty local role list is
+             * still required to match before the handler runs.
+             *
+             * The mode is chosen in C++ at registration and bound to the same
+             * registration generation. No request field, environment variable or
+             * empty role list can switch it.
+             */
+            enum class CollaborationAuthorization
+            {
+                ControllerRole,
+                BaseService,
+            };
+
             enum class InputFetchDisposition
             {
                 NOT_SCOPED,
@@ -1660,6 +1683,39 @@ namespace ndn_service_framework{
                 CollaborationHandler handler,
                 AsyncTargetedRequestHandler targetedHandler,
                 CollaborationAdmissionLimits limits);
+            /**
+             * Register a collaboration handler with an explicit authorization
+             * mode. `ControllerRole` keeps the historical semantics; `BaseService`
+             * authorizes on the plain service grant and requires the local role
+             * list to match, so a layout change no longer needs new policy.
+             *
+             * This overload is the only way to select the mode. Existing overloads
+             * keep `ControllerRole` so no caller changes behaviour implicitly.
+             */
+            ServiceRegistration addScopedCollaborationHandler(
+                const ndn::Name& serviceName,
+                std::vector<CollaborationRole> allowedRoles,
+                AckStrategyHandler ackHandler,
+                AsyncAckStrategyHandler asyncAckHandler,
+                CollaborationHandler handler,
+                AsyncTargetedRequestHandler targetedHandler,
+                CollaborationAdmissionLimits limits,
+                CollaborationAuthorization authorization);
+            ServiceRegistration addScopedCollaborationHandler(
+                const ndn::Name& serviceName,
+                std::vector<CollaborationRole> allowedRoles,
+                AckStrategyHandler ackHandler,
+                AsyncAckStrategyHandler asyncAckHandler,
+                CollaborationHandler handler,
+                AsyncTargetedRequestHandler targetedHandler,
+                CollaborationAuthorization authorization);
+            ServiceRegistration addScopedAsyncCollaborationHandler(
+                const ndn::Name& serviceName,
+                std::vector<CollaborationRole> allowedRoles,
+                AsyncAckStrategyHandler ackHandler,
+                CollaborationHandler handler,
+                AsyncTargetedRequestHandler targetedHandler,
+                CollaborationAuthorization authorization);
 
             void OnRequest(const ndn::svs::SVSPubSub::SubscriptionData &subscription);
 
@@ -2412,6 +2468,10 @@ namespace ndn_service_framework{
                 AsyncAckStrategyHandler asyncAckHandler;
                 CollaborationHandler handler;
                 std::vector<CollaborationRole> allowedRoles;
+                // Chosen at registration; the dispatch check reads it instead of
+                // inferring the mode from `allowedRoles` being non-empty.
+                CollaborationAuthorization authorization =
+                    CollaborationAuthorization::ControllerRole;
                 // Same ownership rules as RegisteredService::registrationState.
                 std::shared_ptr<RegistrationState> registrationState;
                 std::optional<CollaborationAdmissionLimits> admissionLimits;

@@ -3885,11 +3885,13 @@ NativeInferenceProvider::serve(const NativeServiceDefinition& service,
         ? m_provider->addScopedAsyncCollaborationHandler(
             ndn::Name(service.serviceName), service.allowedRoles,
             std::move(asyncAckHandler), guardedHandler,
-            std::move(guardedTargetedHandler))
+            std::move(guardedTargetedHandler),
+            ServiceProvider::CollaborationAuthorization::BaseService)
         : m_provider->addScopedCollaborationHandler(
             ndn::Name(service.serviceName), service.allowedRoles,
             ackHandler, ServiceProvider::AsyncAckStrategyHandler{},
-            guardedHandler, std::move(guardedTargetedHandler)));
+            guardedHandler, std::move(guardedTargetedHandler),
+            ServiceProvider::CollaborationAuthorization::BaseService));
     auto target = std::make_shared<Target>();
     servedTarget = target;
     target->core = core;

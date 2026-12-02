@@ -83,7 +83,18 @@ def test_provider_role_argument_keeps_legacy_default_and_all_role_mode():
         module.provider_role_argument("/stage/0", "unknown")
 
 
-def test_controller_policy_grants_roles_consistent_with_provider_role_mode():
+def test_controller_policy_does_not_encode_the_layout():
+    """Spec 259 T001 supersedes this test's original expectation.
+
+    Spec 194 asserted that the policy granted a per-role `service/ROLE/<role>`
+    entry, and that `stage` versus `all` changed which roles a provider received.
+    That encoding is exactly what Spec 259 removes: DI now registers with
+    `CollaborationAuthorization::BaseService`, so one policy covers every layout
+    and the signed assignment decides which stage or rank a provider executes.
+
+    The layout inputs are still accepted and still drive role registration,
+    catalog and placement; they no longer change the permission set.
+    """
     module = load_module(
         "spec194_native_minindn_policy",
         ROOT / "Experiments/NDNSF_DI_Qwen06B_Native_Minindn.py")
@@ -96,14 +107,18 @@ def test_controller_policy_grants_roles_consistent_with_provider_role_mode():
     stage_policy = module.policy_text(providers, stage_roles, "stage")
     all_policy = module.policy_text(providers, stage_roles, "all")
 
-    assert "/AI/LLM/Pipeline/QwenNative/ROLE/LLM/Pipeline/Stage/0" in provider_rules(
-        stage_policy, "/provider/0")
-    assert "/AI/LLM/Pipeline/QwenNative/ROLE/LLM/Pipeline/Stage/1" not in provider_rules(
-        stage_policy, "/provider/0")
-    for provider in providers:
-        rules = provider_rules(all_policy, provider)
-        assert "/AI/LLM/Pipeline/QwenNative/ROLE/LLM/Pipeline/Stage/0" in rules
-        assert "/AI/LLM/Pipeline/QwenNative/ROLE/LLM/Pipeline/Stage/1" in rules
+    # Every provider keeps the service grant under both modes ...
+    for policy in (stage_policy, all_policy):
+        for provider in providers:
+            assert "/AI/LLM/Pipeline/QwenNative" in provider_rules(policy, provider)
+    # ... and no layout-specific role permission is written at all.
+    for policy in (stage_policy, all_policy):
+        assert "/ROLE/" not in policy
+    # The two modes therefore produce the same permission set.
+    assert stage_policy == all_policy
+    # The layout is still validated: an unknown mode stays a caller error.
+    with pytest.raises(ValueError, match="invalid provider role mode"):
+        module.policy_text(providers, stage_roles, "unknown")
 
 
 def test_flexible_provider_barrier_records_actual_swapped_roles(tmp_path: Path, monkeypatch):

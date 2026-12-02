@@ -5878,7 +5878,8 @@ namespace ndn_service_framework
         }
         m_collaborationServices[serviceName] =
             {std::move(ackHandler), nullptr, std::move(handler),
-             std::move(allowedRoles), nullptr};
+             std::move(allowedRoles), CollaborationAuthorization::ControllerRole,
+             nullptr};
         // Collaboration work is long-running by design. Registration therefore
         // enables the existing signed SELECTION-STATUS path by default.
         m_services[serviceName].selectionStatusQueryable = true;
@@ -6448,6 +6449,70 @@ namespace ndn_service_framework
             std::move(targetedHandler));
         std::lock_guard<std::mutex> lock(m_registrationControl->mutex);
         m_collaborationServices.at(serviceName).admissionLimits = limits;
+        return registration;
+    }
+
+    ServiceProvider::ServiceRegistration
+    ServiceProvider::addScopedCollaborationHandler(
+        const ndn::Name& serviceName,
+        std::vector<CollaborationRole> allowedRoles,
+        AckStrategyHandler ackHandler,
+        AsyncAckStrategyHandler asyncAckHandler,
+        CollaborationHandler handler,
+        AsyncTargetedRequestHandler targetedHandler,
+        CollaborationAdmissionLimits limits,
+        CollaborationAuthorization authorization)
+    {
+        limits.validate();
+        if (!handler) {
+            throw std::invalid_argument(
+                "strict collaboration registration requires a handler");
+        }
+        auto registration = addScopedCollaborationHandler(
+            serviceName, std::move(allowedRoles), std::move(ackHandler),
+            std::move(asyncAckHandler), std::move(handler),
+            std::move(targetedHandler), limits);
+        std::lock_guard<std::mutex> lock(m_registrationControl->mutex);
+        // Set the mode on the same record the dispatch check reads, under the
+        // registration lock, so a Selection cannot observe a half-switched
+        // authorization mode.
+        m_collaborationServices.at(serviceName).authorization = authorization;
+        return registration;
+    }
+
+    ServiceProvider::ServiceRegistration
+    ServiceProvider::addScopedCollaborationHandler(
+        const ndn::Name& serviceName,
+        std::vector<CollaborationRole> allowedRoles,
+        AckStrategyHandler ackHandler,
+        AsyncAckStrategyHandler asyncAckHandler,
+        CollaborationHandler handler,
+        AsyncTargetedRequestHandler targetedHandler,
+        CollaborationAuthorization authorization)
+    {
+        auto registration = addScopedCollaborationHandler(
+            serviceName, std::move(allowedRoles), std::move(ackHandler),
+            std::move(asyncAckHandler), std::move(handler),
+            std::move(targetedHandler));
+        std::lock_guard<std::mutex> lock(m_registrationControl->mutex);
+        m_collaborationServices.at(serviceName).authorization = authorization;
+        return registration;
+    }
+
+    ServiceProvider::ServiceRegistration
+    ServiceProvider::addScopedAsyncCollaborationHandler(
+        const ndn::Name& serviceName,
+        std::vector<CollaborationRole> allowedRoles,
+        AsyncAckStrategyHandler ackHandler,
+        CollaborationHandler handler,
+        AsyncTargetedRequestHandler targetedHandler,
+        CollaborationAuthorization authorization)
+    {
+        auto registration = addScopedAsyncCollaborationHandler(
+            serviceName, std::move(allowedRoles), std::move(ackHandler),
+            std::move(handler), std::move(targetedHandler));
+        std::lock_guard<std::mutex> lock(m_registrationControl->mutex);
+        m_collaborationServices.at(serviceName).authorization = authorization;
         return registration;
     }
 
@@ -10572,22 +10637,55 @@ namespace ndn_service_framework
                 selectionDigest);
             return true;
         }
-        if (!service->second.allowedRoles.empty() &&
-            !hasProviderCollaborationRolePermission(identity, serviceName,
-                                                    permissionRole, m_authorizations)) {
+        // Authorization mode comes from the registration, not from whether the
+        // local role list happens to be non-empty. BaseService still requires the
+        // service grant, which this branch checks next to the registration
+        // generation and work fence; it simply does not require a synthetic
+        // per-role permission, so a deployment can change which stage or rank a
+        // Provider executes without re-issuing Controller policy.
+        //
+        // The mode alone selects the branch. Keying it on `allowedRoles.empty()`
+        // as well would let an empty list fall into the ControllerRole branch,
+        // where the inner `!empty()` guard skips the role check, and the service
+        // grant would then never be consulted at all.
+        if (service->second.authorization ==
+            CollaborationAuthorization::ControllerRole) {
+            if (!service->second.allowedRoles.empty() &&
+                !hasProviderCollaborationRolePermission(
+                    identity, serviceName, permissionRole, m_authorizations)) {
+                NDN_LOG_WARN("Reject collaboration assignment for "
+                             << serviceName.toUri()
+                             << ": role " << assignment.role
+                             << " is not authorized by provider permission for "
+                             << identity.toUri());
+                publishExecutionFailureOnEventLoop(
+                    requesterName,
+                    providerName,
+                    serviceName,
+                    requestId,
+                    requestMessage,
+                    "Provider lacks controller-authorized collaboration role " +
+                        assignment.role,
+                    selectionDigest);
+                return true;
+            }
+        }
+        else if (!hasProviderPermission(identity, serviceName, m_authorizations)) {
+            // BaseService authorizes on the plain service grant alone. A Provider
+            // the Controller never authorized for this service is still refused
+            // here, before any handler is queued.
             NDN_LOG_WARN("Reject collaboration assignment for "
                          << serviceName.toUri()
-                         << ": role " << assignment.role
-                         << " is not authorized by provider permission for "
-                         << identity.toUri());
+                         << ": provider " << identity.toUri()
+                         << " lacks the base service permission");
             publishExecutionFailureOnEventLoop(
                 requesterName,
                 providerName,
                 serviceName,
                 requestId,
                 requestMessage,
-                "Provider lacks controller-authorized collaboration role " +
-                    assignment.role,
+                "Provider lacks controller-authorized service " +
+                    serviceName.toUri(),
                 selectionDigest);
             return true;
         }

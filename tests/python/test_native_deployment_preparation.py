@@ -19,20 +19,29 @@ SPEC.loader.exec_module(prepare)
 
 
 class NativePreparationBoundaryTest(unittest.TestCase):
-    def test_role_permission_handles_flat_and_absolute_roles(self):
+    def test_policy_keeps_the_layout_out_of_service_authorization(self):
+        """Spec 259 T001: DI authorizes on the service grant, not a per-role one.
+
+        The old contract wrote `service/ROLE/<role>` entries, which made a layout
+        change require a new Controller policy. Roles are still registered and
+        still validated against the signed assignment; they are simply no longer
+        part of the permission that selects a stage or rank.
+        """
         policy = prepare.policy_text(
             dict(controller='/controller', authority='/authority', requester='/user',
                  provider='/provider'),
             dict(service='/infer', artifact_service='/grant'),
             {'provider': ['umt5-single', '/dit/rank/0']}, None)
-        self.assertIn('/infer/ROLE/umt5-single\n', policy)
-        self.assertIn('/infer/ROLE/dit/rank/0\n', policy)
-        with self.assertRaisesRegex(ValueError, 'absolute Name or a safe single label'):
-            prepare.policy_text(
-                dict(controller='/controller', authority='/authority', requester='/user',
-                     provider='/provider'),
-                dict(service='/infer', artifact_service='/grant'),
-                {'provider': ['umt5/single']}, None)
+        self.assertIn('/infer', policy)
+        self.assertNotIn('/infer/ROLE', policy)
+        # Any layout, absolute or flat, produces the same permission set: that is
+        # what lets one policy cover every layout.
+        other = prepare.policy_text(
+            dict(controller='/controller', authority='/authority', requester='/user',
+                 provider='/provider'),
+            dict(service='/infer', artifact_service='/grant'),
+            {'provider': ['umt5-single']}, 'tp-base')
+        self.assertEqual(policy, other)
 
     def test_explicit_profile_binds_portable_inputs_and_native_roles(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -210,23 +210,22 @@ def ed25519_key(openssl, stem, public, env, root):
 
 
 def policy_text(identities, network, provider_roles, tp_base_role):
+    """Controller policy for one prepared native deployment.
+
+    DI registers its inference service with `CollaborationAuthorization::BaseService`,
+    so the layout (stage/rank) is no longer part of service policy: a Provider is
+    authorized by the plain service grant and the signed assignment decides what it
+    executes. `provider_roles` and `tp_base_role` stay in the signature because the
+    role registration, catalog and placement are still generated from them.
+    """
     repo_services = ([network["repo_service"] + "/" + op for op in REPO_OPERATIONS]
                      if "repo" in identities else [])
     def rule(kind, identity, services):
         return "{}-policy {{ for {} allow {{ {} }} }}".format(kind, identity, "\n".join(services))
-    def role_permission(role):
-        if role.startswith('/') and re.fullmatch(r'/[A-Za-z0-9/_.-]+', role):
-            return network["service"] + "/ROLE" + role
-        if re.fullmatch(r'[A-Za-z0-9_.-]+', role):
-            suffix = role if role.strip('.') else '...' + role
-            return network["service"] + "/ROLE/" + suffix
-        raise ValueError('Controller role requires an absolute Name or a safe single label')
     providers = [rule("provider", identities["repo"], repo_services)] if repo_services else []
     providers.append(rule("provider", identities["authority"], [network["artifact_service"]]))
     for actor, roles in provider_roles.items():
-        scoped_roles = ([tp_base_role] if tp_base_role else []) + roles
         providers.append(rule("provider", identities[actor], [network["service"]] +
-            [role_permission(role) for role in scoped_roles] +
             ["/NDNSF/Network/Probe/v1"]))
     users = [rule("user", identities["requester"], repo_services + [
         network["service"], network["artifact_service"], "/NDNSF/Network/Probe/v1"])]
