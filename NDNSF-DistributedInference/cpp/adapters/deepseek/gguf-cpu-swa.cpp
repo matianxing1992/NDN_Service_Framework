@@ -1,5 +1,6 @@
 #include "gguf-cpu-swa.hpp"
 #include "gguf-cpu-graph.hpp"
+#include "gguf-cpu-rope.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 
 #include <algorithm>
@@ -44,12 +45,13 @@ class GgufCpuSwa::Impl
 {
 public:
   Impl(std::shared_ptr<const GgufPipelineMaterials> materials, std::uint64_t workspace,
-       int threads)
+       int threads, std::uint64_t indexWorkspace)
     : m_materials(std::move(materials)), m_workspace(workspace), m_threads(threads)
   {
     if (!m_materials || !m_materials->contract || threads < 1 || workspace == 0)
       throw std::invalid_argument("GGUF_CPU_SWA_CONFIGURATION");
-    const auto graph = nativeReadGgufPipelineGraph(*m_materials);
+    m_graph = nativeReadGgufPipelineGraph(*m_materials);
+    const auto& graph = m_graph;
     m_hidden = graph.hiddenSize;
     m_context = graph.maxContextTokens;
     m_rms = graph.rmsEpsilon;
@@ -77,7 +79,7 @@ public:
     const auto headColumns = std::uint64_t{f.heads} * f.keyWidth;
     const auto groupColumns = std::uint64_t{f.outputGroups} * f.outputRank;
     for (auto layer = role.layerBegin; layer < role.layerEnd; ++layer) {
-      if (graph.layers.at(layer).compressRatio != 0)
+      if (graph.layers.at(layer).compressRatio != 0 && indexWorkspace == 0)
         continue;
       const auto prefix = "blk." + std::to_string(layer) + ".attn_";
       const auto bind = [&](const char* name, const std::vector<std::uint64_t>& shape,
@@ -104,11 +106,15 @@ public:
         bind("output_a", {headColumns / f.outputGroups, f.outputRank, f.outputGroups},
              false, true), bind("output_b", {groupColumns, m_hidden})});
     }
+    if (indexWorkspace) {
+      m_indexer = std::make_unique<GgufCpuIndexer>(m_materials, indexWorkspace, threads);
+    }
   }
 
   GgufSwaResult
   run(std::uint64_t layer, std::uint64_t beginPosition, const std::vector<float>& input,
-      const GgufSwaState& state, const std::function<void()>& requireActive)
+      const GgufSwaState& state, const std::function<void()>& requireActive,
+      const GgufCompressedAttentionChunk* compressed)
   {
     const auto active = [&] {
       if (requireActive)
@@ -121,6 +127,9 @@ public:
     const auto found = m_layers.find(layer);
     if (found == m_layers.end())
       throw std::invalid_argument("GGUF_CPU_SWA_LAYER");
+    const auto& geometry = m_graph.layers[layer];
+    if ((geometry.compressRatio != 0) != (compressed != nullptr) || (compressed && !m_indexer))
+      throw std::invalid_argument("GGUF_CPU_SWA_COMPRESSED_INPUT");
     const auto& f = m_facts;
     const auto tokens = input.size() / m_hidden;
     const auto history = std::min<std::uint64_t>(beginPosition, f.window - 1);
@@ -134,6 +143,16 @@ public:
         !std::all_of(input.begin(), input.end(), [](float x) { return std::isfinite(x); })) {
       throw std::invalid_argument("GGUF_CPU_SWA_INPUT");
     }
+    const auto& c = m_graph.compressedAttention;
+    const auto compressedWidth = f.keyWidth + c.indexWidth;
+    if (compressed && (geometry.kvSource != compressed->kvLayer ||
+        compressed->completedRows.size() % compressedWidth != 0 ||
+        compressed->completedRows.size() / compressedWidth !=
+          (beginPosition + tokens) / geometry.compressRatio)) {
+      throw std::invalid_argument("GGUF_CPU_SWA_COMPRESSED_ROWS");
+    }
+    if (compressed && geometry.indexSource != layer && !compressed->incomingIndex)
+      throw std::invalid_argument("GGUF_CPU_SWA_INDEX_REQUIRED");
 
     auto workspace = m_workspace;
     const auto charge = [&](std::uint64_t bytes) {
@@ -143,12 +162,19 @@ public:
     };
     const auto keys = history + tokens;
     const auto retained = std::min<std::uint64_t>(beginPosition + tokens, f.window - 1);
-    const auto maskStride = keys * sizeof(ggml_fp16_t);
-    if (tokens > workspace / maskStride ||
-        tokens > std::numeric_limits<std::size_t>::max() / maskStride) {
-      throw std::runtime_error("GGUF_CPU_SWA_WORKSPACE");
+    const auto chargeRows = [&](std::uint64_t rowBytes) {
+      if (tokens > workspace / rowBytes ||
+          tokens > std::numeric_limits<std::size_t>::max() / rowBytes) {
+        throw std::runtime_error("GGUF_CPU_SWA_WORKSPACE");
+      }
+      charge(tokens * rowBytes);
+    };
+    if (!compressed) {
+      chargeRows(keys * sizeof(ggml_fp16_t));
     }
-    charge(tokens * maskStride);
+    else {
+      chargeRows(std::uint64_t{f.queryRank} * sizeof(float));
+    }
     charge(tokens * sizeof(std::int32_t));
     charge(retained * f.keyWidth * sizeof(ggml_fp16_t));
     charge(input.size() * sizeof(float));
@@ -157,7 +183,7 @@ public:
       charge(weight.tensor->dataBytes);
 
     const auto graphBytes = ggml_tensor_overhead() * GRAPH_NODES +
-                            ggml_graph_overhead_custom(GRAPH_NODES, false);
+                            ggml_graph_overhead_custom(GRAPH_NODES, false) * (compressed ? 2 : 1);
     charge(graphBytes);
     std::unique_ptr<ggml_context, decltype(&ggml_free)> context(
       ggml_init({graphBytes, nullptr, true}), ggml_free);
@@ -188,31 +214,34 @@ public:
 
     std::vector<std::int32_t> positions(tokens);
     const auto masked = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
-    std::vector<ggml_fp16_t> mask(tokens * keys, masked);
+    std::vector<ggml_fp16_t> mask;
+    if (!compressed)
+      mask.assign(tokens * keys, masked);
     for (std::size_t t = 0; t < tokens; ++t) {
       active();
       positions[t] = static_cast<std::int32_t>(beginPosition + t);
-      const auto end = history + t + 1;
-      std::fill_n(mask.begin() + t * keys + end - std::min<std::uint64_t>(f.window, end),
-                  std::min<std::uint64_t>(f.window, end), ggml_fp32_to_fp16(0.0f));
+      if (!compressed) {
+        const auto end = history + t + 1;
+        const auto visible = std::min<std::uint64_t>(f.window, end);
+        std::fill_n(mask.begin() + t * keys + end - visible, visible, ggml_fp32_to_fp16(0.0f));
+      }
     }
     auto* x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m_hidden, tokens);
     x->data = const_cast<float*>(input.data());
     auto* pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, tokens);
     pos->data = positions.data();
-    auto* kqMask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, keys, tokens);
-    kqMask->data = mask.data();
     const auto projectNormalized = [&](WeightPort matrix, WeightPort norm) {
       return ggml_mul(ctx, ggml_rms_norm(ctx, ggml_mul_mat(ctx, w[matrix], x), m_rms), w[norm]);
     };
     const auto rotary = [&](ggml_tensor* value, bool inverse) {
+      if (compressed)
+        return applyGgufCompressedRotary(ctx, value, pos, f.rotaryWidth, c, inverse);
       const auto op = inverse ? ggml_rope_ext_back : ggml_rope_ext;
       return ggml_rope_set_offset(op(ctx, value, pos, nullptr, f.rotaryWidth, GGML_ROPE_TYPE_NORMAL,
                                      0, f.rotaryBase, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f),
                                   headWidth - f.rotaryWidth);
     };
-    auto* q = ggml_mul_mat(ctx, w[QUERY_B], projectNormalized(QUERY_A, QUERY_NORM));
-    q = rotary(ggml_reshape_3d(ctx, q, headWidth, f.heads, tokens), false);
+    auto* qr = projectNormalized(QUERY_A, QUERY_NORM);
     auto* kv = projectNormalized(KV, KV_NORM);
     kv = rotary(ggml_reshape_3d(ctx, kv, headWidth, 1, tokens), false);
     kv = ggml_reshape_2d(ctx, ggml_cast(ctx, kv, GGML_TYPE_F16), headWidth, tokens);
@@ -222,12 +251,95 @@ public:
       kv = ggml_concat(ctx, oldKv, kv, 1);
     }
     ggml_set_output(kv);
+
+    GgufSwaResult result;
+    const auto keepWindow = [&] {
+      const auto* allKeys = static_cast<const ggml_fp16_t*>(kv->data);
+      if (!std::all_of(allKeys + history * headWidth, allKeys + keys * headWidth,
+                       [](auto x) { return std::isfinite(ggml_fp16_to_fp32(x)); })) {
+        throw std::runtime_error("GGUF_CPU_SWA_NUMERICS");
+      }
+      result.nextState.m_rows.assign(allKeys + (keys - retained) * headWidth,
+                                     allKeys + keys * headWidth);
+    };
+    std::vector<float> queryLatents;
+    std::vector<ggml_fp16_t> gathered;
+    ggml_tensor* kqMask = nullptr;
+    auto* attnKeys = kv;
+    if (compressed) {
+      auto* pre = ggml_new_graph_custom(ctx, GRAPH_NODES, false);
+      ggml_set_output(qr);
+      ggml_build_forward_expand(pre, qr);
+      ggml_build_forward_expand(pre, kv);
+      const auto projected = computeGgufCpuAllocatedGraph(pre, m_threads, workspace,
+                                                          requireActive, "GGUF_CPU_SWA");
+      const auto* qrData = static_cast<const float*>(qr->data);
+      queryLatents.assign(qrData, qrData + tokens * f.queryRank);
+      const GgufIndexSelection* selection = compressed->incomingIndex;
+      if (geometry.indexSource == layer) {
+        result.indexSelection = m_indexer->run(layer, beginPosition, input, queryLatents,
+          compressed->kvLayer, compressed->completedRows, selection, requireActive);
+        selection = &*result.indexSelection;
+      }
+      const auto& rows = m_indexer->resolve(layer, beginPosition, tokens, *selection);
+      std::size_t maxSelected = 0;
+      for (const auto& tokenRows : rows)
+        maxSelected = std::max(maxSelected, tokenRows.size());
+      const auto stride = std::min<std::uint64_t>(f.window, keys) + maxSelected;
+      chargeRows(stride * (f.keyWidth + 1) * sizeof(ggml_fp16_t));
+      // First-pass graph storage is still live while its raw KV rows are gathered.
+      charge(ggml_gallocr_get_buffer_size(projected.get(), 0));
+      gathered.resize(tokens * stride * headWidth);
+      mask.assign(tokens * stride, masked);
+      const auto* window = static_cast<const ggml_fp16_t*>(kv->data);
+      for (std::size_t token = 0; token < tokens; ++token) {
+        active();
+        const auto windowEnd = history + token + 1;
+        const auto visible = std::min<std::uint64_t>(f.window, windowEnd);
+        auto* destination = gathered.data() + token * stride * headWidth;
+        std::copy_n(window + (windowEnd - visible) * headWidth, visible * headWidth,
+                    destination);
+        destination += visible * headWidth;
+        for (const auto row : rows[token]) {
+          if (row >= (beginPosition + token + 1) / geometry.compressRatio)
+            throw std::invalid_argument("GGUF_CPU_SWA_INDEX_VISIBILITY");
+          const auto* source = compressed->completedRows.data() +
+                               std::uint64_t{row} * compressedWidth;
+          if (!std::all_of(source, source + headWidth,
+                           [](auto x) { return std::isfinite(ggml_fp16_to_fp32(x)); })) {
+            throw std::runtime_error("GGUF_CPU_SWA_NUMERICS");
+          }
+          std::copy_n(source, headWidth, destination);
+          destination += headWidth;
+        }
+        std::fill_n(mask.begin() + token * stride, visible + rows[token].size(),
+                    ggml_fp32_to_fp16(0.0f));
+      }
+      keepWindow();
+      workspace += ggml_gallocr_get_buffer_size(projected.get(), 0);
+      attnKeys = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, headWidth, stride, 1, tokens);
+      attnKeys->data = gathered.data();
+      kqMask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, stride, 1, 1, tokens);
+      qr = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, f.queryRank, tokens);
+      qr->data = queryLatents.data();
+    }
+    else {
+      kqMask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, keys, tokens);
+    }
+    kqMask->data = mask.data();
+    auto* q = ggml_mul_mat(ctx, w[QUERY_B], qr);
+    q = rotary(ggml_reshape_3d(ctx, q, headWidth, f.heads, tokens), false);
+    if (compressed)
+      q = ggml_reshape_4d(ctx, q, headWidth, f.heads, 1, tokens);
     // K and V use the same cached rows. Float32 V accumulation keeps both prompt and
     // decode on the same GGML reduction path without rounding each partial sum to FP16.
-    auto* values = ggml_cast(ctx, kv, GGML_TYPE_F32);
-    auto* attended = ggml_flash_attn_ext(ctx, ggml_permute(ctx, q, 0, 2, 1, 3), kv, values, kqMask,
-                                         1.0f / std::sqrt(float(headWidth)), 0.0f, 0.0f);
+    auto* values = ggml_cast(ctx, attnKeys, GGML_TYPE_F32);
+    auto* attended = ggml_flash_attn_ext(ctx, ggml_permute(ctx, q, 0, 2, 1, 3),
+                                        attnKeys, values, kqMask,
+                                        1.0f / std::sqrt(float(headWidth)), 0.0f, 0.0f);
     ggml_flash_attn_ext_add_sinks(attended, w[SINKS]);
+    if (compressed)
+      attended = ggml_reshape_3d(ctx, attended, headWidth, f.heads, tokens);
     attended = rotary(attended, true);
     auto* grouped = ggml_reshape_3d(ctx, attended, groupWidth, f.outputGroups, tokens);
     auto* outA = ggml_mul_mat(ctx, w[OUTPUT_A], ggml_permute(ctx, grouped, 0, 2, 1, 3));
@@ -241,20 +353,16 @@ public:
     const auto storageOwner = computeGgufCpuAllocatedGraph(graph, m_threads, workspace,
                                                           requireActive, "GGUF_CPU_SWA");
     const auto* data = static_cast<const float*>(output->data);
-    const auto* allKeys = static_cast<const ggml_fp16_t*>(kv->data);
-    if (!std::all_of(data, data + input.size(), [](float x) { return std::isfinite(x); }) ||
-        !std::all_of(allKeys + history * headWidth, allKeys + keys * headWidth,
-                     [](auto x) { return std::isfinite(ggml_fp16_to_fp32(x)); })) {
+    if (!std::all_of(data, data + input.size(), [](float x) { return std::isfinite(x); })) {
       throw std::runtime_error("GGUF_CPU_SWA_NUMERICS");
     }
     active();
-    GgufSwaResult result;
+    if (!compressed)
+      keepWindow();
     result.output.assign(data, data + input.size());
     result.nextState.m_layer = layer;
     result.nextState.m_nextPosition = beginPosition + tokens;
     result.nextState.m_rowCount = retained;
-    result.nextState.m_rows.assign(allKeys + (keys - retained) * headWidth,
-                                   allKeys + keys * headWidth);
     result.nextState.m_materials = m_materials;
     active();
     return result;
@@ -268,13 +376,17 @@ private:
   std::uint32_t m_context = 0;
   float m_rms = 0;
   GgufWindowAttentionFacts m_facts;
+  GgufPipelineGraph m_graph;
+  std::unique_ptr<GgufCpuIndexer> m_indexer;
   std::map<std::uint64_t, std::array<Weight, WEIGHT_COUNT>> m_layers;
   std::mutex m_execution;
 };
 
 GgufCpuSwa::GgufCpuSwa(std::shared_ptr<const GgufPipelineMaterials> materials,
-                       std::uint64_t maxWorkspaceBytes, int threads)
-  : m_impl(std::make_unique<Impl>(std::move(materials), maxWorkspaceBytes, threads))
+                       std::uint64_t maxWorkspaceBytes, int threads,
+                       std::uint64_t maxIndexerWorkspaceBytes)
+  : m_impl(std::make_unique<Impl>(std::move(materials), maxWorkspaceBytes, threads,
+                                  maxIndexerWorkspaceBytes))
 {
 }
 
@@ -282,9 +394,10 @@ GgufCpuSwa::~GgufCpuSwa() = default;
 
 GgufSwaResult
 GgufCpuSwa::run(std::uint64_t layer, std::uint64_t beginPosition, const std::vector<float>& input,
-                const GgufSwaState& state, const std::function<void()>& requireActive)
+                const GgufSwaState& state, const std::function<void()>& requireActive,
+                const GgufCompressedAttentionChunk* compressed)
 {
-  return m_impl->run(layer, beginPosition, input, state, requireActive);
+  return m_impl->run(layer, beginPosition, input, state, requireActive, compressed);
 }
 
 } // namespace ndnsf::di::deepseek

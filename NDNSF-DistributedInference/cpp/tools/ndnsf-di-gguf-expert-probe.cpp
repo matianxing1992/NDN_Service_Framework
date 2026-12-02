@@ -153,6 +153,38 @@ runCpuSwa(int argc, char* argv[])
 }
 
 void
+runCpuCompressedAttention(int argc, char* argv[])
+{
+  const auto layer = std::stoull(argv[4]);
+  const auto material = openMaterial(argv, layer);
+  GgufCpuSwa attention(material, 256U << 20, 2, 64U << 20);
+  GgufCpuKvCompressor compressor(material, 64U << 20, 2);
+  GgufKvCompressorState compressedState;
+  GgufSwaState window;
+  std::vector<std::uint16_t> rows;
+  std::vector<float> output;
+  for (int index = 6; index < argc; ++index) {
+    const auto input = readValues<float>(argv[index]);
+    constexpr auto MAX_FLOATS = (4U << 20) / sizeof(float);
+    if (input.size() > MAX_FLOATS - output.size())
+      throw std::invalid_argument("CPU attention probe exceeds the total input budget");
+    const auto begin = window.nextPosition();
+    auto delta = compressor.run(layer, begin, input, compressedState);
+    if (delta.firstRow != rows.size() / delta.rowWidth)
+      throw std::runtime_error("CPU attention probe compressed row offset mismatch");
+    rows.insert(rows.end(), delta.rows.begin(), delta.rows.end());
+    const GgufCompressedAttentionChunk compressed{layer, rows};
+    auto result = attention.run(layer, begin, input, window, {}, &compressed);
+    window = std::move(result.nextState);
+    compressedState = std::move(delta.nextState);
+    output.insert(output.end(), result.output.begin(), result.output.end());
+  }
+  writeValues(argv[5], output);
+  std::printf("tokens %llu retained_rows %zu\n",
+              static_cast<unsigned long long>(window.nextPosition()), window.retainedRows());
+}
+
+void
 runCpuKvCompressor(int argc, char* argv[])
 {
   const auto layer = std::stoull(argv[4]);
@@ -211,6 +243,15 @@ main(int argc, char** argv)
 {
   try {
 #ifdef NDNSF_DI_GGUF_EXPERT_PROBE_CPU
+    if (argc > 1 && std::string_view(argv[1]) == "--cpu-compressed-attention") {
+      if (argc < 7) {
+        std::fprintf(stderr, "usage: %s --cpu-compressed-attention INDEX PIN LAYER OUTPUT "
+                            "CHUNK [CHUNK...]\n", argv[0]);
+        return 2;
+      }
+      runCpuCompressedAttention(argc, argv);
+      return 0;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--cpu-indexer") {
       if (argc != 10 && argc != 13) {
         std::fprintf(stderr, "usage: %s --cpu-indexer INDEX PIN LAYER BEGIN INPUT QR KV OUTPUT "

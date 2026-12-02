@@ -25,11 +25,13 @@ supportsGgufCompressedRotary(const GgufPipelineGraph& graph)
 /** Apply the same compressed YaRN tail to queries, latents and index keys. */
 inline ggml_tensor*
 applyGgufCompressedRotary(ggml_context* ctx, ggml_tensor* value, ggml_tensor* positions,
-                          std::uint32_t rotaryWidth, const GgufCompressedAttentionFacts& facts)
+                          std::uint32_t rotaryWidth, const GgufCompressedAttentionFacts& facts,
+                          bool inverse = false)
 {
   const auto scale = 1.0f / facts.rotaryFactor;
   const auto correction = 1.0f / (1.0f + 0.1f * std::log(facts.rotaryFactor));
-  auto* rotated = ggml_rope_ext(ctx, value, positions, nullptr, rotaryWidth, GGML_ROPE_TYPE_NORMAL,
+  const auto op = inverse ? ggml_rope_ext_back : ggml_rope_ext;
+  auto* rotated = op(ctx, value, positions, nullptr, rotaryWidth, GGML_ROPE_TYPE_NORMAL,
     facts.originalContextTokens, facts.rotaryBase, scale, 1.0f, correction,
     facts.yarnBetaFast, facts.yarnBetaSlow);
   return ggml_rope_set_offset(rotated, value->ne[0] - rotaryWidth);

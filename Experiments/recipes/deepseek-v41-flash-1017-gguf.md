@@ -303,8 +303,20 @@ ndnsf-di-gguf-expert-probe --cpu-indexer INDEX PIN LAYER BEGIN INPUT QR KV OUTPU
 `INPUT` and `QR` contain FP32 token rows. `KV` contains the completed FP16
 prefix including the current chunk. Layers 20 and 24 exercise candidate
 selection and refinement. This CPU implementation budgets scores for the
-visible prefix of the chunk. Scheduling the chunks and consuming the selected
-rows in compressed attention are stage responsibilities.
+visible prefix of the chunk.
+
+The compressed path in `GgufCpuSwa` computes query latents once, shares them
+with the index writer, and gathers the visible window followed by the
+selected compressed latents. The same sink softmax processes both sources.
+It uses compressed YaRN for raw queries, raw keys and the inverse rotation
+before the output projection. The caller supplies the KV source prefix and
+the required candidate or shared index selection for the same chunk. The
+returned window and any written index remain candidates until stage commit.
+The diagnostic can exercise a layer which owns both the compressor and index:
+
+```bash
+ndnsf-di-gguf-expert-probe --cpu-compressed-attention INDEX PIN LAYER OUTPUT CHUNK [CHUNK...]
+```
 
 ## Route assessment: why not GGUF -> ONNX
 

@@ -2,11 +2,13 @@
 #define NDNSF_DI_ADAPTERS_DEEPSEEK_GGUF_CPU_SWA_HPP
 
 #include "deepseek-v41-gguf.hpp"
+#include "gguf-cpu-indexer.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace ndnsf::di::deepseek {
@@ -31,20 +33,31 @@ struct GgufSwaResult
 {
   std::vector<float> output;
   GgufSwaState nextState;
+  std::optional<GgufIndexSelection> indexSelection;
 };
 
-/** Causal text sliding-window attention for layers with no compressed KV stream. */
+struct GgufCompressedAttentionChunk
+{
+  std::uint64_t kvLayer;
+  const std::vector<std::uint16_t>& completedRows;
+  /** A refinement writer takes its candidate source. A shared layer takes its index writer. */
+  const GgufIndexSelection* incomingIndex = nullptr;
+};
+
+/** Causal text attention over the sliding window and the layer's selected compressed rows. */
 class GgufCpuSwa
 {
 public:
   GgufCpuSwa(std::shared_ptr<const GgufPipelineMaterials> materials,
-             std::uint64_t maxWorkspaceBytes, int threads);
+             std::uint64_t maxWorkspaceBytes, int threads,
+             std::uint64_t maxIndexerWorkspaceBytes = 0);
   ~GgufCpuSwa();
 
   /** Compute a candidate state. The layer or stage owner commits it after success. */
   GgufSwaResult
   run(std::uint64_t layer, std::uint64_t beginPosition, const std::vector<float>& input,
-      const GgufSwaState& state, const std::function<void()>& requireActive = {});
+      const GgufSwaState& state, const std::function<void()>& requireActive = {},
+      const GgufCompressedAttentionChunk* compressed = nullptr);
 
 private:
   class Impl;

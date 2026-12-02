@@ -47,8 +47,9 @@ Available real evidence:
   boundary without publishing an incomplete row. The CPU indexer applies
   per-query visibility, selects candidate blocks at 20, restricts the
   refinement at 24, and verifies the source of a shared top-k selection.
-  Compressed attention consumption, stage KV commit and protected token
-  history remain open.
+  An installed layer-2 run composes compression, index selection, and one
+  attention reduction over the window and selected rows. Pipeline-range
+  execution, stage KV commit and protected token history remain open.
 
 Missing hop:
 

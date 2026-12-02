@@ -35,6 +35,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -1647,6 +1649,112 @@ BOOST_AUTO_TEST_CASE(CpuIndexerPinsNewestBlockAndRefinesOnlyVisibleCandidates)
   rows.pop_back();
   BOOST_CHECK_EXCEPTION(indexer.run(0, 16, input, qr, 0, rows), std::invalid_argument,
                         isError("GGUF_CPU_INDEXER_KV_ROWS"));
+}
+
+BOOST_AUTO_TEST_CASE(CpuAttentionCombinesWindowAndCompressedRowsUsingOneSoftmax)
+{
+  TempDirectory directory;
+  const auto metadata = directory.path("metadata.gguf");
+  const auto weights = directory.path("weights.gguf");
+  writeFile(metadata, makePipelineMetadata({2, 2}, {0}, {0}, -1, {}, true, false, true, true));
+  std::vector<TensorSpec> tensors;
+  constexpr std::size_t WIDTH = 32;
+  std::size_t dataBytes = 0;
+  const auto add = [&](const std::string& name, std::vector<std::uint64_t> shape) {
+    const auto elements = std::accumulate(shape.begin(), shape.end(), std::uint64_t{1},
+                                          std::multiplies<>{});
+    tensors.push_back({name + ".weight", std::move(shape), 0, dataBytes});
+    dataBytes += (elements * sizeof(float) + 31) / 32 * 32;
+  };
+  for (const auto layer : {0, 1}) {
+    const auto prefix = "blk." + std::to_string(layer) + ".attn_";
+    add(prefix + "q_a", {32, 8});
+    add(prefix + "q_a_norm", {8});
+    add(prefix + "q_b", {8, 64});
+    add(prefix + "kv", {32, 32});
+    add(prefix + "kv_a_norm", {32});
+    add(prefix + "sinks", {2});
+    add(prefix + "output_a", {32, 16});
+    add(prefix + "output_b", {16, 32});
+  }
+  add("blk.0.indexer.attn_q_b", {8, 64});
+  add("blk.0.indexer.proj", {32, 2});
+  auto bytes = makeShard(tensors, false, 3, dataBytes);
+  const auto store = [&](std::size_t tensor, std::size_t item, float value) {
+    std::memcpy(bytes.data() + bytes.size() - dataBytes + tensors[tensor].offset +
+                item * sizeof(float), &value, sizeof(value));
+  };
+  for (const auto offset : {0, 8}) {
+    for (std::size_t row = 0; row < WIDTH; ++row) {
+      store(offset + 3, WIDTH * row + row, 1.0f);
+      store(offset + 4, row, 1.0f);
+    }
+    store(offset + 5, 1, std::log(2.0f));
+    store(offset + 6, 0, 1.0f);
+    store(offset + 6, WIDTH * 8, 1.0f);
+    store(offset + 7, 0, 1.0f);
+    store(offset + 7, 16 + 8, 1.0f);
+  }
+  writeFile(weights, bytes);
+  const auto inventory = nativeGgufMaterialIndexJson({metadata, weights});
+  const auto index = directory.path("index.json");
+  std::ofstream(index) << inventory;
+  const auto pin = nativePlanningDigest(inventory);
+  auto role = std::make_shared<NativeSelectionRoleV3>();
+  role->layerEnd = 2;
+  role->ggufMaterialIndexDigest = pin;
+  const auto material = std::make_shared<const GgufPipelineMaterials>(GgufPipelineMaterials{
+    role, nativeOpenPinnedGgufMaterialIndexFile(index, pin)});
+  GgufCpuSwa attention(material, 4U << 20, 2, 4U << 20);
+  const std::vector<float> positive(WIDTH, 1.0f), negative(WIDTH, -1.0f);
+  auto inputs = positive;
+  inputs.insert(inputs.end(), negative.begin(), negative.end());
+  std::vector<std::uint16_t> packed(2 * WIDTH);
+  packed[0] = 0x4400; // Compressed latent gives 4. Index key is zero.
+  const GgufCompressedAttentionChunk compressed{0, packed};
+  const auto result = attention.run(0, 0, inputs, {}, {}, &compressed);
+  BOOST_REQUIRE(result.indexSelection);
+  BOOST_CHECK(result.indexSelection->rows() == (GgufIndexSelection::TokenRows{{}, {0}}));
+  BOOST_CHECK_SMALL(result.output[0] - 0.5f, 1e-5f);
+  BOOST_CHECK_SMALL(result.output[1] - 1.0f/3.0f, 1e-5f);
+  BOOST_CHECK_SMALL(result.output[WIDTH] - 1.0f, 1e-5f);
+  BOOST_CHECK_SMALL(result.output[WIDTH + 1] - 0.8f, 1e-5f);
+  BOOST_CHECK_EQUAL(result.nextState.retainedRows(), 2u);
+  const GgufCompressedAttentionChunk shared{0, packed, &*result.indexSelection};
+  const auto sharedResult = attention.run(1, 0, inputs, {}, {}, &shared);
+  BOOST_CHECK(!sharedResult.indexSelection);
+  BOOST_CHECK(sharedResult.output == result.output);
+
+  const std::vector<std::uint16_t> empty;
+  const GgufCompressedAttentionChunk incomplete{0, empty};
+  const auto first = attention.run(0, 0, positive, {}, {}, &incomplete);
+  const auto resumed = attention.run(0, 1, negative, first.nextState, {}, &compressed);
+  BOOST_CHECK_EQUAL(resumed.nextState.nextPosition(), 2u);
+  BOOST_CHECK(std::equal(first.output.begin(), first.output.end(), result.output.begin()));
+  BOOST_CHECK(std::equal(resumed.output.begin(), resumed.output.end(), result.output.begin() + WIDTH));
+
+  std::vector<std::uint16_t> threeRows(3 * 2 * WIDTH);
+  threeRows[0] = 0x4400;          // +4, selected.
+  threeRows[2 * WIDTH] = 0x4800; // +8, selected.
+  threeRows[4 * WIDTH] = 0x6400; // +1024, tied score and outside top-k.
+  const GgufCompressedAttentionChunk clipped{0, threeRows};
+  const auto six = attention.run(0, 0, std::vector<float>(6 * WIDTH, 1.f), {}, {}, &clipped);
+  BOOST_REQUIRE(six.indexSelection);
+  BOOST_CHECK(six.indexSelection->rows().back() == (std::vector<std::uint32_t>{0, 1}));
+  BOOST_CHECK_SMALL(six.output[5 * WIDTH] - 2.5f, 1e-5f);
+  BOOST_CHECK_SMALL(six.output[5 * WIDTH + 1] - 15.0f/7.0f, 1e-5f);
+
+  const auto isError = [](const std::string& value) {
+    return [value](const std::exception& error) { return error.what() == value; };
+  };
+  BOOST_CHECK_EXCEPTION(attention.run(1, 0, inputs, {}, {}, &compressed), std::invalid_argument,
+                        isError("GGUF_CPU_SWA_INDEX_REQUIRED"));
+  BOOST_CHECK_EXCEPTION(attention.run(0, 1, negative, first.nextState, {}, &incomplete),
+                        std::invalid_argument, isError("GGUF_CPU_SWA_COMPRESSED_ROWS"));
+  packed[0] = 0x7e00;
+  BOOST_CHECK_EXCEPTION(attention.run(0, 1, negative, first.nextState, {}, &compressed),
+                        std::runtime_error, isError("GGUF_CPU_SWA_NUMERICS"));
+  BOOST_CHECK_EQUAL(first.nextState.nextPosition(), 1u);
 }
 #endif
 
