@@ -1,5 +1,6 @@
 """The GGUF preparation entry must seal only tool-validated local inputs."""
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -20,18 +21,21 @@ SPEC.loader.exec_module(prepare)
 
 
 FAKE_TOOL = r'''#!/usr/bin/env python3
-import json, os, sys
+import hashlib, json, os, sys
 arguments = sys.argv[1:]
 if arguments and arguments[0] == "--verify":
     print("{}")
     sys.exit(0)
-shards = arguments[1:] if arguments and arguments[0] == "--roles" else arguments
+shards = arguments
 if os.environ.get("FAKE_FAIL") == "1":
     print("GGUF_TOOL_FAILURE", file=sys.stderr)
     sys.exit(1)
-if arguments and arguments[0] == "--roles":
+if arguments and arguments[0] == "--roles-from-index":
+    with open(arguments[1], "rb") as source:
+        material = source.read()
     print(json.dumps({"schema": "ndnsf-di-gguf-role-materials-v1",
-                      "blockCount": 40, "shardCount": len(shards),
+                      "blockCount": 40, "shardCount": len(json.loads(material)["shards"]),
+                      "materialIndexDigest": "sha256:" + hashlib.sha256(material).hexdigest(),
                       "roles": [{"role": "fixed.embedding"}]}))
 else:
     suffix = os.environ.get("FAKE_PATH_SUFFIX", "")
@@ -188,10 +192,43 @@ class GgufMaterialPreparationTest(unittest.TestCase):
         shard = self.root / "synthetic-full.gguf"
         synthetic_full_shard(shard)
         output = self.root / "material-native"
-        receipt = prepare.prepare(output, [shard], os.environ["NDNSF_GGUF_TOOL"])
+        tool = os.environ["NDNSF_GGUF_TOOL"]
+        expected = {shard.name: {"bytes": shard.stat().st_size,
+                                 "sha256": hashlib.sha256(shard.read_bytes()).hexdigest()}}
+        receipt = prepare.prepare(output, [shard], tool, expected)
         self.assertEqual(receipt["roleMaterials"]["blockCount"], 40)
         self.assertEqual(receipt["roleMaterials"]["roles"], 126)
-        self.assertTrue((output / "material-index.json").is_file())
+        self.assertEqual(receipt["expectedDigestVerification"], "verified")
+        material_path = output / "material-index.json"
+        roles_path = output / "role-materials.json"
+        digest = "sha256:" + hashlib.sha256(material_path.read_bytes().rstrip(b"\n")).hexdigest()
+        self.assertEqual(receipt["roleMaterials"]["materialIndexDigest"], digest)
+        verify = [tool, "--verify", str(material_path), str(roles_path)]
+        reopened = subprocess.run(verify, capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(reopened.stdout), {"ok": True})
+
+        role_bytes = roles_path.read_bytes()
+        changed_roles = json.loads(role_bytes)
+        changed_roles["roles"][0]["tensors"][0]["offset"] += 1
+        roles_path.write_text(json.dumps(changed_roles))
+        rejected = subprocess.run(verify, capture_output=True, text=True, check=False)
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn("GGUF_ROLE_INDEX_MISMATCH", rejected.stderr)
+
+        changed_roles = json.loads(role_bytes)
+        changed_roles["roles"][0]["tensors"][0]["offset"] = float(
+            changed_roles["roles"][0]["tensors"][0]["offset"])
+        roles_path.write_text(json.dumps(changed_roles))
+        rejected = subprocess.run(verify, capture_output=True, text=True, check=False)
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn("GGUF_ROLE_INDEX_MISMATCH", rejected.stderr)
+
+        roles_path.write_bytes(role_bytes)
+        shard_bytes = shard.read_bytes()
+        shard.write_bytes(shard_bytes[:-1] + b"\x01")
+        rejected = subprocess.run(verify, capture_output=True, text=True, check=False)
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn("GGUF_INDEX_MISMATCH", rejected.stderr)
 
     def test_expected_digest_mismatch_is_rejected(self):
         expected = {self.shards[0].name: {"bytes": self.shards[0].stat().st_size,

@@ -23,18 +23,33 @@ main(int argc, char** argv)
       return 1;
     }
   }
-  if (argc == 3 && std::string(argv[1]) == "--verify") {
+  if (argc == 3 && std::string(argv[1]) == "--roles-from-index") {
     try {
-      const auto shards = ndnsf::di::deepseek::nativeReadGgufMaterialIndexFile(argv[2]);
-      std::cout << "{\"ok\":true,\"shards\":" << shards.size() << "}\n";
+      std::cout << ndnsf::di::deepseek::nativeGgufRoleMaterialsFromIndex(argv[2]) << '\n';
       return 0;
     } catch (const std::exception& error) {
       std::cerr << error.what() << '\n';
       return 1;
     }
   }
-  if (argc < 2) {
-    std::cerr << "usage: ndnsf-di-gguf-index SHARD... | --verify INDEX" << std::endl;
+  if ((argc == 3 || argc == 4) && std::string(argv[1]) == "--verify") {
+    try {
+      if (argc == 4) {
+        ndnsf::di::deepseek::nativeVerifyGgufRoleMaterialIndexFile(argv[2], argv[3]);
+        std::cout << "{\"ok\":true}\n";
+      } else {
+        const auto shards = ndnsf::di::deepseek::nativeReadGgufMaterialIndexFile(argv[2]);
+        std::cout << "{\"ok\":true,\"shards\":" << shards.size() << "}\n";
+      }
+      return 0;
+    } catch (const std::exception& error) {
+      std::cerr << error.what() << '\n';
+      return 1;
+    }
+  }
+  if (argc < 2 || std::string(argv[1]).rfind("--", 0) == 0) {
+    std::cerr << "usage: ndnsf-di-gguf-index SHARD... | --roles SHARD... | "
+                 "--roles-from-index INDEX | --verify INDEX [ROLE_INDEX]\n";
     return 2;
   }
   std::vector<std::filesystem::path> shards;

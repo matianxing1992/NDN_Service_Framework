@@ -3,7 +3,7 @@
 
 The native parser owns header/shard validation; this entry only resolves local
 files, invokes the maintained tool, writes the sealed inventory/role descriptors
-atomically, and reopens the result in the same process. It never downloads a
+atomically, and reopens the inventory in a second native process. It never downloads a
 model, executes inference, or claims a full-shard digest it did not compute.
 """
 import argparse
@@ -151,9 +151,8 @@ def prepare(output, shards, tool, expected=None, timeout_seconds=None):
                 if entry.get("sha256") != "sha256:" + row["sha256"]:
                     fail("GGUF_SHARD_DIGEST_MISMATCH: " + shard.name)
         write_atomic(staging / "material-index.json", material_text)
-        run_tool(tool, ["--verify", staging / "material-index.json"], timeout)
-
-        roles_text = run_tool(tool, ["--roles", *shards], timeout)
+        roles_text = run_tool(tool, ["--roles-from-index", staging / "material-index.json"],
+                              timeout)
         roles = parse_json_output(tool, roles_text,
                                   "ndnsf-di-gguf-role-materials-v1")
         if roles.get("blockCount") != 40 or roles.get("shardCount") != len(shards):
@@ -170,7 +169,8 @@ def prepare(output, shards, tool, expected=None, timeout_seconds=None):
             "roleMaterials": {"file": "role-materials.json",
                               "bytes": (staging / "role-materials.json").stat().st_size,
                               "blockCount": roles["blockCount"],
-                              "roles": len(roles.get("roles", []))},
+                              "roles": len(roles.get("roles", [])),
+                              "materialIndexDigest": roles["materialIndexDigest"]},
             "fullShardDigests": "recorded-in-material-index",
             "expectedDigestVerification": "verified" if expected else "not-provided",
             "verifiedShards": len(shards),

@@ -391,6 +391,13 @@ BOOST_AUTO_TEST_CASE(RoleClosureValidatesAllLayersAndEngram)
   BOOST_CHECK_EQUAL(document.at("shardCount").get<std::uint64_t>(), 1u);
   BOOST_CHECK_GE(document.at("roles").size(), 126u);
 
+  const auto duplicate = directory.path("roles-duplicate.gguf");
+  writeFile(duplicate, makeShard({tensors.front()}, false, 3, 96));
+  BOOST_CHECK_EXCEPTION(nativeGgufRoleMaterialIndexJson({path, duplicate}),
+    std::runtime_error, [](const std::runtime_error& error) {
+      return std::string(error.what()).rfind("GGUF_ROLE_TENSOR_DUPLICATE", 0) == 0;
+    });
+
   // Drop one layer's routed-expert tensor and require closure to fail.
   std::vector<TensorSpec> incomplete;
   for (const auto& tensor : tensors)

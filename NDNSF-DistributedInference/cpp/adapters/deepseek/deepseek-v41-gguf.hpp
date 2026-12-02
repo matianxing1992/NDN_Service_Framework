@@ -182,6 +182,15 @@ nativeGgufRoleMaterialIndexJson(const std::vector<std::filesystem::path>& shards
 std::vector<GgufShardIndex>
 nativeReadGgufMaterialIndexFile(const std::filesystem::path& indexFile);
 
+/** Derive the role inventory and bind it to the revalidated material index. */
+std::string
+nativeGgufRoleMaterialsFromIndex(const std::filesystem::path& indexFile);
+
+/** Reject role inventories that differ from the revalidated material index. */
+void
+nativeVerifyGgufRoleMaterialIndexFile(const std::filesystem::path& indexFile,
+                                    const std::filesystem::path& roleFile);
+
 /** One routed expert's byte interval inside a stacked expert tensor.
  *
  * GGUF stores routed experts as an extra last dimension (for example

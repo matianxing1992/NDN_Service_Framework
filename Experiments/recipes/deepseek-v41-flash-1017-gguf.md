@@ -58,6 +58,13 @@ python3 Experiments/prepare-deepseek-gguf-material.py \
 
 `--expected-manifest` accepts either the downloaded `source-manifest.json`
 (`files` array) or a `{file: {bytes, sha256}}` object. Symlink shards are rejected.
+The native tool derives `role-materials.json` from the revalidated
+`material-index.json` and binds the role inventory to its canonical digest.
+From a fresh process, verify both files and the referenced shards together:
+
+```bash
+ndnsf-di-gguf-index --verify /path/material-index.json /path/role-materials.json
+```
 
 ## Route assessment: why not GGUF -> ONNX
 

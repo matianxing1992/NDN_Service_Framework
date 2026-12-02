@@ -1,6 +1,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 
 #include <openssl/sha.h>
 
@@ -655,20 +656,29 @@ nativeGgufShardSha256(const std::filesystem::path& path)
   return value;
 }
 
-std::string
-nativeGgufMaterialIndexJson(const std::vector<std::filesystem::path>& shards)
+namespace {
+
+std::vector<GgufShardIndex>
+readShardIndexes(std::vector<std::filesystem::path> shards)
 {
-  std::vector<std::filesystem::path> sorted = shards;
-  std::sort(sorted.begin(), sorted.end());
-  for (std::size_t index = 1; index < sorted.size(); ++index) {
-    if (sorted[index] == sorted[index - 1])
-      fail("GGUF_SHARD_DUPLICATE", sorted[index].string());
-  }
+  std::sort(shards.begin(), shards.end());
+  const auto duplicate = std::adjacent_find(shards.begin(), shards.end());
+  if (duplicate != shards.end())
+    fail("GGUF_SHARD_DUPLICATE", duplicate->string());
+  std::vector<GgufShardIndex> indexes;
+  indexes.reserve(shards.size());
+  for (const auto& path : shards)
+    indexes.push_back(nativeReadGgufShardIndex(path));
+  return indexes;
+}
+
+ndnsf::di::NativeJson
+buildMaterialIndex(const std::vector<GgufShardIndex>& indexes)
+{
   ndnsf::di::NativeJson document;
   document["schema"] = "ndnsf-di-gguf-material-index-v1";
   document["shards"] = ndnsf::di::NativeJson::array();
-  for (const auto& path : sorted) {
-    const auto index = nativeReadGgufShardIndex(path);
+  for (const auto& index : indexes) {
     ndnsf::di::NativeJson shard;
     shard["alignment"] = index.alignment;
     shard["bytes"] = index.fileSize;
@@ -676,7 +686,7 @@ nativeGgufMaterialIndexJson(const std::vector<std::filesystem::path>& shards)
     shard["metadata"] = index.metadata;
     shard["metadataCount"] = index.metadataCount;
     shard["path"] = index.path;
-    shard["sha256"] = nativeGgufShardSha256(path);
+    shard["sha256"] = nativeGgufShardSha256(index.path);
     shard["roles"] = ndnsf::di::NativeJson::array();
     for (const auto& role : nativeClassifyGgufTensors(index)) {
       ndnsf::di::NativeJson entry;
@@ -702,11 +712,11 @@ nativeGgufMaterialIndexJson(const std::vector<std::filesystem::path>& shards)
     shard["version"] = index.version;
     document["shards"].push_back(std::move(shard));
   }
-  return ndnsf::di::nativeCanonicalJson(document);
+  return document;
 }
 
-std::vector<GgufShardIndex>
-nativeReadGgufMaterialIndexFile(const std::filesystem::path& indexFile)
+ndnsf::di::NativeJson
+readIndexDocument(const std::filesystem::path& indexFile)
 {
   std::ifstream input(indexFile, std::ios::binary);
   if (!input)
@@ -721,12 +731,23 @@ nativeReadGgufMaterialIndexFile(const std::filesystem::path& indexFile)
     input.read(text.data(), length);
   if (!input)
     fail("GGUF_INDEX_READ", indexFile.string());
-  ndnsf::di::NativeJson document;
   try {
-    document = ndnsf::di::nativeParseJson(text, 64);
+    return ndnsf::di::nativeParseJson(text, 64);
   } catch (const std::exception&) {
     fail("GGUF_INDEX_JSON", indexFile.string());
   }
+}
+
+struct VerifiedMaterialIndex
+{
+  std::vector<GgufShardIndex> shards;
+  std::string digest;
+};
+
+VerifiedMaterialIndex
+readVerifiedMaterialIndex(const std::filesystem::path& indexFile)
+{
+  const auto document = readIndexDocument(indexFile);
   try {
     if (!document.is_object() ||
         document.at("schema").get<std::string>() != "ndnsf-di-gguf-material-index-v1" ||
@@ -740,14 +761,11 @@ nativeReadGgufMaterialIndexFile(const std::filesystem::path& indexFile)
     }
     if (shards.empty())
       fail("GGUF_INDEX_SCHEMA", indexFile.string());
-    const auto regenerated = ndnsf::di::nativeParseJson(nativeGgufMaterialIndexJson(shards), 64);
-    if (!(regenerated == document))
+    auto indexes = readShardIndexes(std::move(shards));
+    const auto regenerated = ndnsf::di::nativeCanonicalJson(buildMaterialIndex(indexes));
+    if (regenerated != ndnsf::di::nativeCanonicalJson(document))
       fail("GGUF_INDEX_MISMATCH", indexFile.string());
-    std::vector<GgufShardIndex> result;
-    result.reserve(shards.size());
-    for (const auto& shard : shards)
-      result.push_back(nativeReadGgufShardIndex(shard));
-    return result;
+    return {std::move(indexes), ndnsf::di::nativePlanningDigest(regenerated)};
   } catch (const std::exception& error) {
     const std::string message = error.what();
     if (message.rfind("GGUF_", 0) == 0)
@@ -756,18 +774,17 @@ nativeReadGgufMaterialIndexFile(const std::filesystem::path& indexFile)
   }
 }
 
-
-std::string
-nativeGgufRoleMaterialIndexJson(const std::vector<std::filesystem::path>& shards)
+ndnsf::di::NativeJson
+buildRoleMaterials(const std::vector<GgufShardIndex>& shards)
 {
   if (shards.empty())
     fail("GGUF_ROLE_SHARDS_EMPTY");
   std::map<std::string, GgufTensorRole> roles;
   std::map<std::string, std::vector<std::pair<std::string, GgufTensorInfo>>> entries;
   std::map<std::string, std::uint64_t> roleBytes;
+  std::set<std::string> tensorNames;
   std::uint64_t blockCount = 0;
-  for (const auto& path : shards) {
-    const auto index = nativeReadGgufShardIndex(path);
+  for (const auto& index : shards) {
     const auto block = index.metadata.find("deepseek41.block_count");
     if (block != index.metadata.end()) {
       const auto value = parseUnsigned(block->second, "GGUF_ROLE_BLOCK_COUNT");
@@ -788,7 +805,9 @@ nativeGgufRoleMaterialIndexJson(const std::vector<std::filesystem::path>& shards
           [&](const GgufTensorInfo& entry) { return entry.name == tensorName; });
         if (tensor == index.tensors.end())
           fail("GGUF_ROLE_TENSOR_MISSING", tensorName);
-        entries[role.role].emplace_back(path.string(), *tensor);
+        if (!tensorNames.insert(tensorName).second)
+          fail("GGUF_ROLE_TENSOR_DUPLICATE", tensorName);
+        entries[role.role].emplace_back(index.path, *tensor);
         roleBytes[role.role] += tensor->dataBytes;
       }
     }
@@ -853,7 +872,51 @@ nativeGgufRoleMaterialIndexJson(const std::vector<std::filesystem::path>& shards
   }
   document["schema"] = "ndnsf-di-gguf-role-materials-v1";
   document["shardCount"] = shards.size();
-  return ndnsf::di::nativeCanonicalJson(document);
+  return document;
+}
+
+ndnsf::di::NativeJson
+buildVerifiedRoleMaterials(const VerifiedMaterialIndex& material)
+{
+  auto roles = buildRoleMaterials(material.shards);
+  roles["materialIndexDigest"] = material.digest;
+  return roles;
+}
+
+} // namespace
+
+std::string
+nativeGgufMaterialIndexJson(const std::vector<std::filesystem::path>& shards)
+{
+  return ndnsf::di::nativeCanonicalJson(buildMaterialIndex(readShardIndexes(shards)));
+}
+
+std::string
+nativeGgufRoleMaterialIndexJson(const std::vector<std::filesystem::path>& shards)
+{
+  return ndnsf::di::nativeCanonicalJson(buildRoleMaterials(readShardIndexes(shards)));
+}
+
+std::vector<GgufShardIndex>
+nativeReadGgufMaterialIndexFile(const std::filesystem::path& indexFile)
+{
+  return readVerifiedMaterialIndex(indexFile).shards;
+}
+
+std::string
+nativeGgufRoleMaterialsFromIndex(const std::filesystem::path& indexFile)
+{
+  const auto material = readVerifiedMaterialIndex(indexFile);
+  return ndnsf::di::nativeCanonicalJson(buildVerifiedRoleMaterials(material));
+}
+
+void
+nativeVerifyGgufRoleMaterialIndexFile(const std::filesystem::path& indexFile,
+                                    const std::filesystem::path& roleFile)
+{
+  const auto roles = ndnsf::di::nativeCanonicalJson(readIndexDocument(roleFile));
+  if (nativeGgufRoleMaterialsFromIndex(indexFile) != roles)
+    fail("GGUF_ROLE_INDEX_MISMATCH", roleFile.string());
 }
 
 } // namespace ndnsf::di::deepseek
