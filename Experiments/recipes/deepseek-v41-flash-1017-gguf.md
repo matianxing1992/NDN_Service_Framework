@@ -322,3 +322,15 @@ Both slices match the header-derived 2,580,480-byte stride. Evidence:
 `Experiments/TigerCluster/evidence/t51-expert-cache/`; probe source:
 `NDNSF-DistributedInference/cpp/tools/ndnsf-di-gguf-expert-probe.cpp`. This is
 file/expert supply evidence, not a runner or T52.
+
+### Real expert-cache hit
+
+Job `315218` (itiger10) acquired each expert twice in one process:
+
+```
+expert 0 bytes 2580480 first 128 repeat 128 misses 1 hits 1 resident 2580480
+expert 383 bytes 2580480 first 5 repeat 5 misses 1 hits 1 resident 2580480
+```
+
+The second acquisition is a real cache hit with identical bytes; evidence:
+`Experiments/TigerCluster/evidence/t51-expert-cache-hit/`.

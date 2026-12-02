@@ -17,10 +17,12 @@ main(int argc, char** argv)
     const auto index = ndnsf::di::deepseek::nativeReadGgufShardIndex(argv[1]);
     ndnsf::di::deepseek::GgufExpertCache cache(argv[1], index, 8 * 1024 * 1024);
     const auto lease = cache.acquire(argv[2], expert);
+    const auto repeat = cache.acquire(argv[2], expert);
     const auto stats = cache.stats();
-    std::printf("expert %llu bytes %zu first %u misses %llu hits %llu resident %llu\n",
+    std::printf("expert %llu bytes %zu first %u repeat %u misses %llu hits %llu resident %llu\n",
                 static_cast<unsigned long long>(expert), lease->size(),
                 static_cast<unsigned>(lease->at(0)),
+                static_cast<unsigned>(repeat->at(0)),
                 static_cast<unsigned long long>(stats.misses),
                 static_cast<unsigned long long>(stats.hits),
                 static_cast<unsigned long long>(stats.bytesResident));
