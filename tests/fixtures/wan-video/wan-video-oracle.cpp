@@ -320,12 +320,20 @@ readProviderStatistics(DeploymentEvidence& result, const fs::path& statistics,
     if (row.at("type") != "request") continue;
     const auto request = row.at("requestId").get<std::string>();
     const auto artifact = row.at("admittedArtifactDigest").get<std::string>();
+    NativeJson completedEntries = NativeJson::array();
+    for (const auto& metrics : row.at("runtimeMetrics")) {
+      for (const auto& call : metrics.at("stepBackendExecutions")) {
+        if (call.at("operation") == "CALL_SUBGRAPH" && call.at("completed") == true)
+          completedEntries.push_back(call.at("entryId"));
+      }
+    }
     require(!request.empty() && row.at("completionAdmitted") == true &&
             row.at("failureReason").is_null() && row.at("attemptEpoch") == 1 &&
             !artifact.empty() && row.at("role").is_string() && row.at("planDigest").is_string() &&
             result.requests[request].emplace(provider, NativeJson{
               {"role", row.at("role")}, {"planDigest", row.at("planDigest")},
-              {"modelDigest", row.at("admittedModelDigest")}}).second,
+              {"modelDigest", row.at("admittedModelDigest")},
+              {"completedEntries", std::move(completedEntries)}}).second,
             "Provider completion or artifact binding");
     admittedRequests.emplace(request, artifact);
     if (cpuExpected) {
@@ -544,7 +552,8 @@ verifyRoles(const std::string& phase, const NativeJson& receipt, const NativeJso
     crossHost |= from != observed.cudaHosts.end() && to != observed.cudaHosts.end() &&
                  from->second != to->second;
   };
-  const auto& stages = mode.at(component).at("stages");
+  const auto& componentLayout = mode.at(component);
+  const auto& stages = componentLayout.at("stages");
   for (const auto& stage : stages) {
     for (const auto& role : stage) {
       const auto roleName = role.get<std::string>();
@@ -554,6 +563,14 @@ verifyRoles(const std::string& phase, const NativeJson& receipt, const NativeJso
               report.at("planDigest") == receipt.at("plan_digest"),
               "selected Provider binding: " + phase);
       (void)sessionFor(observed.traces.at(provider), roleName);
+      if (componentLayout.contains("single_gpu_layout")) {
+        const auto& expected = componentLayout.at("ordered_entries");
+        require(component == std::string_view("dit") && stages.size() == 1 &&
+                stage.size() == 1 && expected.is_array() && expected.size() >= 2,
+                "invalid local DiT layout");
+        require(report.at("completedEntries") == expected,
+                "local DiT entry order or coverage differs: " + phase);
+      }
     }
     if (stage.size() == 2) {
       for (std::size_t rank = 0; rank < 2; ++rank) {

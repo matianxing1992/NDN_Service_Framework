@@ -842,6 +842,29 @@ BOOST_AUTO_TEST_CASE(Wan21DitCheckpointBindsAllBlocksAndRunsHybridEntries)
   const auto reverse = makeVideoDenoiserStagedPlan(checkpoint.layout, 1, {tp, serial});
   const NativeStageLayout suffix{"suffix", nativePlanningDigest("fixture/dit/pp2"), {"/dit/last"}};
   const auto pp = makeVideoDenoiserStagedPlan(checkpoint.layout, 1, {serial, suffix});
+  const auto localPp = makeVideoDenoiserLocalPlan(checkpoint.layout, one, 1, {});
+  const auto localTp = makeVideoDenoiserLocalPlan(checkpoint.layout, one, std::nullopt, {0});
+  const auto localPpTp = makeVideoDenoiserLocalPlan(checkpoint.layout, one, 1, {1});
+  const auto localTpPp = makeVideoDenoiserLocalPlan(checkpoint.layout, one, 1, {0});
+  BOOST_CHECK_EQUAL(localPp.entries.size(), 2);
+  BOOST_CHECK_THROW(makeVideoDenoiserLocalPlan(checkpoint.layout, one, 0, {}),
+                    std::invalid_argument);
+  for (const auto* candidate : {&localPp, &localTp, &localPpTp, &localTpPp}) {
+    BOOST_CHECK(candidate->plan.roles == one.unitRoleIds);
+    BOOST_CHECK(candidate->plan.dependencies.empty());
+    std::set<std::string> reductions;
+    for (const auto& step : candidate->plan.steps) {
+      if (step.operation != "SUM") continue;
+      BOOST_REQUIRE_EQUAL(step.inputSlots.size(), 2);
+      const auto& first = step.inputSlots[0];
+      const auto& second = step.inputSlots[1];
+      BOOST_CHECK_EQUAL(first.source, "LOCAL_STEP");
+      BOOST_CHECK_EQUAL(second.source, "LOCAL_STEP");
+      BOOST_CHECK_NE(first.producerStepId, second.producerStepId);
+      BOOST_CHECK(reductions.insert(step.outputSlots.at(0).slotId).second);
+    }
+    BOOST_CHECK_EQUAL(reductions.empty(), candidate == &localPp);
+  }
   const auto shard = directory / "denoiser.safetensors";
   auto request = offlineCheckpointRequest("dit", shard, {serial, tp},
     {{"grid", {{"frames", 3}, {"height", 2}, {"width", 2}, {"padded_tokens", 12}}},
@@ -940,6 +963,20 @@ BOOST_AUTO_TEST_CASE(Wan21DitCheckpointBindsAllBlocksAndRunsHybridEntries)
     request.at("geometry"), baselineControl);
   BOOST_CHECK(std::filesystem::is_regular_file(prepareWanCheckpointComponent(
     baselineRequest, directory, directory / "single", baselineControl)));
+  auto localRequest = baselineRequest;
+  localRequest["single_gpu_layout"] = "pp-tp";
+  localRequest["pipeline_weights"] = {1, 2};
+  localRequest["tensor_rank_weights"] = {1, 2};
+  const auto localCatalog = prepareWanCheckpointComponent(localRequest, directory,
+                                                           directory / "local", baselineControl);
+  std::ifstream localStream(localCatalog);
+  NativeJson localConfiguration;
+  localStream >> localConfiguration;
+  const auto& localFacts = localConfiguration.at("preparation_facts");
+  BOOST_CHECK_EQUAL(localFacts.at("single_gpu_layout"), "pp-tp");
+  BOOST_CHECK(localFacts.at("pipeline_stage_units") == NativeJson::array({1, 2}));
+  BOOST_CHECK_EQUAL(localFacts.at("tensor_rank_ranges").size(), 2);
+  BOOST_CHECK_GT(localFacts.at("ordered_entries").size(), 2);
   NativeCanonicalSource source;
   const auto model = checkpoint.layout.model.SerializeAsString();
   source.modelBytes.assign(model.begin(), model.end());
@@ -975,7 +1012,8 @@ BOOST_AUTO_TEST_CASE(Wan21DitCheckpointBindsAllBlocksAndRunsHybridEntries)
     return Ort::Value::CreateTensor<Scalar>(memory, data, cells, dims.data(), dims.size());
   };
   for (const auto* candidate : {&std::as_const(checkpoint.layout.tensorParallel), &single, &pp,
-                                &hybrid, &reverse, &weightedPlan}) {
+                                &hybrid, &reverse, &weightedPlan, &localPp, &localTp,
+                                &localPpTp, &localTpPp}) {
     std::map<std::string, Ort::Value> values;
     values.emplace("latent", makeTensor(latent.data(), latent.size(), {1, 2, 3, 4, 4}));
     values.emplace("timestep", makeTensor(&timestep, 1, {1}));

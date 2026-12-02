@@ -56,7 +56,8 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
             capture_fixture_trace, tile_dit=False, tensor_segment_bytes=None, wire_320p=False,
             checkpoint_workload=None, local_model_cache=False, vae_no_progress_ms=None,
             slurm_placement=None, proportional_layout=False, chunked_vae=False,
-            child_timeout_ms=None, generation_timeout_ms=None, mixed_backend=False):
+            child_timeout_ms=None, generation_timeout_ms=None, mixed_backend=False,
+            single_gpu_layout=None):
     if exact_packet_disk_mib is None:
         exact_packet_disk_mib = 0
         if checkpoint_workload and mode != 'single':
@@ -100,6 +101,8 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
             build_command.append('--wire-320p')
         if mode == 'single':
             build_command.append('--single')
+            if single_gpu_layout is not None:
+                build_command.append(single_gpu_layout)
         if image_command is not None:
             # The native exporter commits with RENAME_NOREPLACE. Keep that
             # commit on the owner node before copying the finished fixture.
@@ -580,6 +583,8 @@ def main():
     parser.add_argument('--local-model-cache', action='store_true')
     parser.add_argument('--mixed-backend', action='store_true',
                         help='require UMT5 roles on a CPU Provider and DiT/VAE roles on CUDA')
+    parser.add_argument('--single-gpu-layout', choices=('pp', 'tp', 'pp-tp', 'tp-pp'),
+                        help='choose the local DiT cut in the tiny single-provider fixture')
     parser.add_argument('--slurm-placement', type=Path,
                         help='JSON for allocation nodes, Provider slots and optional workstation')
     args = parser.parse_args()
@@ -607,6 +612,8 @@ def main():
         parser.error('--wire-320p applies only to the generated tiny fixture')
     if args.mode == 'single' and args.tile_dit:
         parser.error('--tile-dit requires a split layout')
+    if args.single_gpu_layout and (args.checkpoint_workload or args.mode != 'single'):
+        parser.error('--single-gpu-layout requires a generated single-provider fixture')
     if args.chunked_vae and (args.checkpoint_workload or args.tile_dit or
                             args.proportional_layout or args.mode != 'pp'):
         parser.error('--chunked-vae requires a tiny pp fixture without other fixture options')
@@ -685,7 +692,7 @@ def main():
                       args.local_model_cache, args.vae_no_progress_ms, placement,
                       args.proportional_layout, args.chunked_vae,
                       args.child_timeout_ms, args.generation_timeout_ms,
-                      args.mixed_backend))
+                      args.mixed_backend, args.single_gpu_layout))
 
 
 if __name__ == '__main__':

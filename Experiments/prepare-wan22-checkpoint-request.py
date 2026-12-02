@@ -38,6 +38,8 @@ def make_request(args):
     component = args.component
     if args.vae_chunked and (component != 'vae' or args.layout != 'single'):
         raise ValueError('--vae-chunked requires --component vae --layout single')
+    if args.single_gpu_layout is not None and (component != 'dit' or args.layout != 'single'):
+        raise ValueError('--single-gpu-layout requires --component dit --layout single')
     if args.layout == 'single':
         stages = [dict(id=component, roles=['/' + component + '/single'])]
     elif args.layout == 'tp':
@@ -110,6 +112,8 @@ def make_request(args):
         preparation_input['tensor_rank_weights'] = args.tensor_rank_weights
     if args.vae_chunked:
         preparation_input['vae_chunked'] = True
+    if args.single_gpu_layout is not None:
+        preparation_input['single_gpu_layout'] = args.single_gpu_layout
     preparation = digest(preparation_input)
     adapter = dict(name='wan', version='1', abi='wan-onnx-source-v1',
                    state_digest=source_identity, model_formats=['onnx'], tasks=['video-generation'],
@@ -169,6 +173,8 @@ def make_request(args):
         request['tensor_rank_weights'] = args.tensor_rank_weights
     if args.vae_chunked:
         request['vae_chunked'] = True
+    if args.single_gpu_layout is not None:
+        request['single_gpu_layout'] = args.single_gpu_layout
     if index is not None:
         request['index'] = index
     return request
@@ -187,6 +193,8 @@ def main():
                         help='relative head and FFN weights for the two ranks in a DiT TP stage')
     parser.add_argument('--vae-chunked', action='store_true',
                         help='decode one latent chunk per entry on a single VAE Provider')
+    parser.add_argument('--single-gpu-layout', choices=('pp', 'tp', 'pp-tp', 'tp-pp'),
+                        help='execute this DiT cut locally on the single CUDA Provider')
     parser.add_argument('--frames', type=int, default=361)
     parser.add_argument('--height', type=int, required=True)
     parser.add_argument('--width', type=int, required=True)

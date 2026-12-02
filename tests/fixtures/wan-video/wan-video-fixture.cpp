@@ -647,10 +647,13 @@ NativeJson
 writeWanVideoFixture(const std::filesystem::path& destination, const ndn::Name& requester,
                      const ndn::Name& service, const std::string& protectionEpoch, bool tileDit,
                      bool alternateDecoder, bool proportionalLayout, bool chunkedVae,
-                     const WanFixtureLayout& layout, bool single)
+                     const WanFixtureLayout& layout, bool single, std::string_view localDitLayout)
 {
   if (destination.empty() || requester.empty() || service.empty() || protectionEpoch.empty())
     throw std::invalid_argument("Wan fixture requires an output and explicit deployment identities");
+  if (!localDitLayout.empty() && (!single || (localDitLayout != "pp" && localDitLayout != "tp" &&
+      localDitLayout != "pp-tp" && localDitLayout != "tp-pp")))
+    throw std::invalid_argument("invalid tiny local DiT layout");
   const auto root = std::filesystem::absolute(destination).lexically_normal();
   if (!std::filesystem::create_directory(root))
     throw std::invalid_argument("Wan fixture requires a fresh output directory");
@@ -701,12 +704,21 @@ writeWanVideoFixture(const std::filesystem::path& destination, const ndn::Name& 
     throw std::runtime_error("invalid tiny UMT5 source graph");
   const auto textFull = single ? makeWanSingleProviderPlan(textModel.graph(), textTp,
     stage("umt5", "single", false)) : OnnxParallelPlan{};
-  const auto ditFull = single ? makeWanSingleProviderPlan(dit.model.graph(), dit.tensorParallel,
-    stage("dit", "single", false)) : OnnxParallelPlan{};
+  const auto ditSingle = [&] {
+    if (!single) return OnnxParallelPlan{};
+    const auto role = stage("dit", "single", false);
+    if (localDitLayout.empty())
+      return makeWanSingleProviderPlan(dit.model.graph(), dit.tensorParallel, role);
+    std::set<std::size_t> tensors;
+    if (localDitLayout != "pp")
+      tensors.insert(localDitLayout == "pp-tp" ? 1 : 0);
+    return makeVideoDenoiserLocalPlan(dit, role, localDitLayout == "tp" ? std::nullopt :
+                                      std::optional<std::size_t>{1}, tensors);
+  }();
   const auto vaeFull = single ? makeWanSingleProviderPlan(clip.model.graph(), vaeTp,
     stage("vae", "single", false)) : OnnxParallelPlan{};
   const auto plans = single ?
-    std::vector<std::pair<const char*, const OnnxParallelPlan*>>{{"single", &ditFull}} :
+    std::vector<std::pair<const char*, const OnnxParallelPlan*>>{{"single", &ditSingle}} :
     std::vector<std::pair<const char*, const OnnxParallelPlan*>>{
       {"tp", &dit.tensorParallel}, {"pp", &ditPp}, {"pp-tp", &ppTp}, {"tp-pp", &tpPp}};
   for (const auto& [name, plan] : plans) {
@@ -725,6 +737,15 @@ writeWanVideoFixture(const std::filesystem::path& destination, const ndn::Name& 
                             protectionEpoch, control, tileDit)},
       {"vae", writeComponent(mode, "vae", clipSource, decoderPlan, layout,
                             requester, service, protectionEpoch, control)}};
+    if (!localDitLayout.empty()) {
+      auto& denoiser = modes[name]["dit"];
+      denoiser["single_gpu_layout"] = localDitLayout;
+      auto& entries = denoiser["ordered_entries"] = NativeJson::array();
+      for (const auto& step : plan->plan.steps) {
+        if (step.operation == "CALL_SUBGRAPH")
+          entries.push_back(step.artifactEntry);
+      }
+    }
   }
   NativeJson manifest{
     {"schema", "ndnsf-test-wan-video-fixture-v1"},

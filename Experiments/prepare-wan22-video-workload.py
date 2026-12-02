@@ -81,6 +81,15 @@ def main():
             raise ValueError(component + ' catalog geometry differs from the workload')
         layout[component] = dict(catalog=str(path), candidate_digest=facts['candidate_digest'],
                                 stages=stages)
+        if 'single_gpu_layout' in facts:
+            local = facts['single_gpu_layout']
+            entries = [step['artifact_entry'] for step in template['steps']
+                       if step['operation'] == 'CALL_SUBGRAPH']
+            if (component != 'dit' or args.mode != 'single' or degrees != [1] or
+                    local not in ('pp', 'tp', 'pp-tp', 'tp-pp') or len(entries) < 2 or
+                    entries != facts['ordered_entries']):
+                raise ValueError('invalid local DiT layout facts')
+            layout[component].update(single_gpu_layout=local, ordered_entries=entries)
     tokenizer = next(row for row in recipe['sources']
                      if row['file'] == 'google/umt5-xxl/tokenizer.json')
     tokenizer_file = args.asset_root.resolve(strict=True) / tokenizer['file']

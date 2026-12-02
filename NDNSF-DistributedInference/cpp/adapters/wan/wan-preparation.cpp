@@ -273,26 +273,37 @@ prepareWanCheckpointComponent(NativeJson request, const std::filesystem::path& b
     throw std::invalid_argument("unsupported Wan component stage layout");
   const auto staged = stages.size() > 1;
   const auto single = !staged && stages.front().degree() == 1;
+  const auto localLayout = request.value("single_gpu_layout", std::string{});
+  if (request.contains("single_gpu_layout") && (kind != "dit" || !single ||
+      (localLayout != "pp" && localLayout != "tp" &&
+       localLayout != "pp-tp" && localLayout != "tp-pp")))
+    throw std::invalid_argument("Wan local GPU layout requires a supported DiT cut and one role");
+  const bool localPipeline = !localLayout.empty() && localLayout != "tp";
+  const bool localTensor = !localLayout.empty() && localLayout != "pp";
   const auto vaeChunked = request.value("vae_chunked", false);
   if (vaeChunked && (kind != "vae" || !single))
     throw std::invalid_argument("Wan chunked VAE requires one VAE stage with one role");
   const auto pipeline = [&] { return std::array{stages.at(0), stages.at(1)}; };
   std::optional<std::array<std::uint64_t, 2>> pipelineWeights;
   if (const auto weights = request.find("pipeline_weights"); weights != request.end()) {
-    if (!staged || kind == "vae")
+    if ((!staged && !localPipeline) || kind == "vae")
       throw std::invalid_argument("Wan pipeline weights require two DiT or UMT5 stages");
     pipelineWeights = readTwoWayWeights(*weights);
   }
   std::optional<WanDenoiserTensorSplit> tensorSplit;
-  if (const auto weights = request.find("tensor_rank_weights"); weights != request.end()) {
+  const auto rankWeights = request.find("tensor_rank_weights");
+  if (rankWeights != request.end() || localTensor) {
     const auto parallel = std::find_if(stages.begin(), stages.end(),
       [] (const auto& stage) { return stage.degree() == 2; });
-    if (kind != "dit" || parallel == stages.end())
+    if (kind != "dit" || (parallel == stages.end() && !localTensor))
       throw std::invalid_argument("Wan tensor rank weights require a two-rank DiT stage");
-    tensorSplit.emplace(WanDenoiserTensorSplit{readTwoWayWeights(*weights),
+    const auto weights = rankWeights == request.end() ? std::array<std::uint64_t, 2>{1, 1} :
+                                                       readTwoWayWeights(*rankWeights);
+    tensorSplit.emplace(WanDenoiserTensorSplit{weights,
                                                std::nullopt, 0, pipelineWeights});
-    if (staged) {
-      tensorSplit->stageIndex = std::distance(stages.begin(), parallel);
+    if (staged || localPipeline) {
+      tensorSplit->stageIndex = localTensor ? (localLayout == "pp-tp" ? 1 : 0) :
+                                             std::distance(stages.begin(), parallel);
       if (!pipelineWeights)
         tensorSplit->prefixBlocks = bounds.at("prefix_blocks").get<std::size_t>();
     }
@@ -377,12 +388,28 @@ prepareWanCheckpointComponent(NativeJson request, const std::filesystem::path& b
       auto denoiser = lowerWan21Denoiser(checkpoint, geometry,
                                         (staged || single) ? ranked : stages[0], tensorSplit);
       resolvedRankRanges = std::move(denoiser.rankRanges);
-      auto layout = staged ? makeVideoDenoiserStagedPlan(denoiser.layout,
-                               prefixUnits("prefix_blocks", denoiser.layout.blockEnds.size()),
-                               pipeline())
-                           : std::move(denoiser.layout.tensorParallel);
-      if (single)
-        layout = makeWanSingleProviderPlan(denoiser.layout.model.graph(), layout, stages[0]);
+      auto layout = [&] {
+        if (staged)
+          return makeVideoDenoiserStagedPlan(denoiser.layout,
+            prefixUnits("prefix_blocks", denoiser.layout.blockEnds.size()), pipeline());
+        if (localLayout.empty()) {
+          return single ? makeWanSingleProviderPlan(denoiser.layout.model.graph(),
+                                                     denoiser.layout.tensorParallel, stages[0])
+                        : std::move(denoiser.layout.tensorParallel);
+        }
+        std::optional<std::size_t> prefix;
+        if (localPipeline) {
+          const auto count = denoiser.layout.blockEnds.size();
+          prefix = prefixUnits("prefix_blocks", count);
+          if (*prefix == 0 || *prefix >= count)
+            throw std::invalid_argument("Wan DiT cut must be between complete blocks");
+          resolvedStageUnits = std::array{*prefix, count - *prefix};
+        }
+        std::set<std::size_t> tensorRegions;
+        if (localTensor)
+          tensorRegions.insert(localLayout == "pp-tp" ? 1 : 0);
+        return makeVideoDenoiserLocalPlan(denoiser.layout, stages[0], prefix, tensorRegions);
+      }();
       source.initializerRangeSource = std::move(denoiser.initializerRangeSource);
       return compileWanComponent(std::move(denoiser.layout.model), std::move(layout), tileBytes,
                                  std::move(source), std::move(catalog), guarded);
@@ -425,8 +452,18 @@ prepareWanCheckpointComponent(NativeJson request, const std::filesystem::path& b
   if (vaeChunked)
     configuration["preparation_facts"]["vae_chunked"] = true;
   if (resolvedStageUnits) {
-    configuration["preparation_facts"]["pipeline_weights"] = *pipelineWeights;
+    if (pipelineWeights)
+      configuration["preparation_facts"]["pipeline_weights"] = *pipelineWeights;
     configuration["preparation_facts"]["pipeline_stage_units"] = *resolvedStageUnits;
+  }
+  if (!localLayout.empty()) {
+    auto& facts = configuration["preparation_facts"];
+    facts["single_gpu_layout"] = localLayout;
+    auto& entries = facts["ordered_entries"] = NativeJson::array();
+    for (const auto& step : loaded.planningCache->candidates.front().candidate.executionPlan.steps) {
+      if (step.operation == "CALL_SUBGRAPH")
+        entries.push_back(step.artifactEntry);
+    }
   }
   if (tensorSplit) {
     auto ranges = NativeJson::array();

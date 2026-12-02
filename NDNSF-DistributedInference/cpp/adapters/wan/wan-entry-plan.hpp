@@ -283,13 +283,15 @@ compileParallelEntries(const onnx::GraphProto& graph, const NativeStageLayout& s
 
 /** Coarsen whole regions of an admitted TP graph into ordinary one-unit CALLs.
  * A degree-two region retains its physical CALLs and SUMs. Stage membership is
- * supplied by the component at its legal boundaries.
+ * supplied by the component at its legal boundaries. A local tensor region
+ * runs those same partial CALLs on one unit and shares the canonical SUM.
  */
 inline OnnxParallelPlan
 makeStagedEntryPlan(const onnx::GraphProto& graph, const OnnxParallelPlan& tensorParallel,
                     const std::vector<NativeStageLayout>& stages,
                     const std::vector<std::size_t>& regionByNode,
-                    const std::vector<std::size_t>& stageByRegion = {})
+                    const std::vector<std::size_t>& stageByRegion = {},
+                    const std::set<std::size_t>& localTensorRegions = {})
 {
   using Port = NativeAssemblyTensorContractV3;
   const auto& base = tensorParallel.plan;
@@ -302,6 +304,8 @@ makeStagedEntryPlan(const onnx::GraphProto& graph, const OnnxParallelPlan& tenso
       std::any_of(stages.begin(), stages.end(),
         [] (const auto& stage) { return stage.degree() != 1 && stage.degree() != 2; }) ||
       ((stages.size() == 3 || localRegions) && parallelStages != 0) ||
+      (!localTensorRegions.empty() && (stages.size() != 1 || !localRegions ||
+        *localTensorRegions.rbegin() >= stageByRegion.size())) ||
       std::any_of(stageByRegion.begin(), stageByRegion.end(),
         [&] (auto stage) { return stage >= stages.size(); }))
     throw std::invalid_argument("invalid Wan PP/Hybrid stage assignment");
@@ -405,7 +409,8 @@ makeStagedEntryPlan(const onnx::GraphProto& graph, const OnnxParallelPlan& tenso
     const auto unitBase = firstUnitByStage[stage];
     if (group.inputs.empty() || group.outputs.empty() || group.steps.empty())
       throw std::invalid_argument("Wan stage needs inputs, outputs and computation");
-    if (stages[stage].degree() == 1) {
+    const bool localTensor = localTensorRegions.count(region) != 0;
+    if (stages[stage].degree() == 1 && !localTensor) {
       OnnxEntryCut combined;
       combined.nodeIndices = std::move(nodesByRegion[region]);
       for (const auto& [name, value] : group.inputs) combined.inputs.push_back(value);
@@ -414,12 +419,31 @@ makeStagedEntryPlan(const onnx::GraphProto& graph, const OnnxParallelPlan& tenso
                    unitBase, combined);
     }
     else {
+      std::map<std::string, const NativeExecutionStepSpec*> reductions;
       for (const auto* step : group.steps) {
-        const auto unit = unitBase + (step->unitId == base.roles[0] ? 0 : 1);
+        const auto unit = unitBase + (!localTensor && step->unitId != base.roles[0] ? 1 : 0);
         if (step->operation == "CALL_SUBGRAPH") {
           builder.call(step->stepId, unit, tensorParallel.entries.at(step->artifactEntry));
         }
         else {
+          if (localTensor) {
+            const auto& output = step->outputSlots[0];
+            const auto [other, inserted] = reductions.emplace(output.slotId, step);
+            if (!inserted) {
+              // The canonical Add already binds both slot names to one node.
+              const auto compatible = [] (const auto& first, const auto& second) {
+                return first.slotId == second.slotId && first.dtype == second.dtype &&
+                       first.shape == second.shape;
+              };
+              const auto& previous = *other->second;
+              if (previous.unitId == step->unitId ||
+                  !compatible(previous.inputSlots[0], step->inputSlots[0]) ||
+                  !compatible(previous.inputSlots[1], step->inputSlots[1]) ||
+                  !compatible(previous.outputSlots[0], output))
+                throw std::invalid_argument("Wan local reductions disagree");
+              continue;
+            }
+          }
           builder.sum(step->stepId, unit, port(step->inputSlots[0]), port(step->inputSlots[1]),
                       port(step->outputSlots[0]));
         }
