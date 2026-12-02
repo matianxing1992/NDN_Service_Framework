@@ -92,6 +92,20 @@ struct GgufShardIndex
 GgufShardIndex
 nativeReadGgufShardIndex(const std::filesystem::path& path);
 
+/** SHA-256 of the complete shard bytes, formatted as `sha256:<hex>`. */
+std::string
+nativeGgufShardSha256(const std::filesystem::path& path);
+
+/** Sealed, canonical material-index JSON for a set of GGUF shards.
+ *
+ * Shards are sorted by path and each entry contains its byte digest, validated
+ * header fields, scalar metadata and tensor inventory.  This is an inventory
+ * primitive for T50; role/expert closure and deployment sealing are separate
+ * steps.  Throws GGUF_* codes on any invalid shard or duplicate path.
+ */
+std::string
+nativeGgufMaterialIndexJson(const std::vector<std::filesystem::path>& shards);
+
 /** Official type name for diagnostics and material manifests. */
 const char*
 nativeGgufTensorTypeName(GgufTensorType type) noexcept;

@@ -1,5 +1,9 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
 
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
+
+#include <openssl/sha.h>
+
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -430,6 +434,73 @@ nativeReadGgufShardIndex(const std::filesystem::path& path)
       fail("GGUF_TENSOR_OVERLAP", current.name);
   }
   return index;
+}
+
+std::string
+nativeGgufShardSha256(const std::filesystem::path& path)
+{
+  std::ifstream input(path, std::ios::binary);
+  if (!input)
+    fail("GGUF_OPEN_FAILED", path.string());
+  SHA256_CTX context;
+  SHA256_Init(&context);
+  std::array<char, 1 << 20> buffer{};
+  while (input) {
+    input.read(buffer.data(), buffer.size());
+    const auto read = input.gcount();
+    if (read > 0)
+      SHA256_Update(&context, buffer.data(), static_cast<std::size_t>(read));
+  }
+  if (!input.eof())
+    fail("GGUF_READ_FAILED", path.string());
+  unsigned char digest[SHA256_DIGEST_LENGTH];
+  SHA256_Final(digest, &context);
+  std::string value = "sha256:";
+  for (const auto byte : digest) {
+    value += "0123456789abcdef"[byte >> 4];
+    value += "0123456789abcdef"[byte & 15];
+  }
+  return value;
+}
+
+std::string
+nativeGgufMaterialIndexJson(const std::vector<std::filesystem::path>& shards)
+{
+  std::vector<std::filesystem::path> sorted = shards;
+  std::sort(sorted.begin(), sorted.end());
+  for (std::size_t index = 1; index < sorted.size(); ++index) {
+    if (sorted[index] == sorted[index - 1])
+      fail("GGUF_SHARD_DUPLICATE", sorted[index].string());
+  }
+  ndnsf::di::NativeJson document;
+  document["schema"] = "ndnsf-di-gguf-material-index-v1";
+  document["shards"] = ndnsf::di::NativeJson::array();
+  for (const auto& path : sorted) {
+    const auto index = nativeReadGgufShardIndex(path);
+    ndnsf::di::NativeJson shard;
+    shard["alignment"] = index.alignment;
+    shard["bytes"] = index.fileSize;
+    shard["dataOffset"] = index.dataOffset;
+    shard["metadata"] = index.metadata;
+    shard["metadataCount"] = index.metadataCount;
+    shard["path"] = index.path;
+    shard["sha256"] = nativeGgufShardSha256(path);
+    shard["tensors"] = ndnsf::di::NativeJson::array();
+    for (const auto& tensor : index.tensors) {
+      ndnsf::di::NativeJson entry;
+      entry["absoluteOffset"] = tensor.absoluteOffset;
+      entry["bytes"] = tensor.dataBytes;
+      entry["name"] = tensor.name;
+      entry["offset"] = tensor.relativeOffset;
+      entry["shape"] = tensor.shape;
+      entry["type"] = nativeGgufTensorTypeName(tensor.type);
+      entry["typeId"] = static_cast<std::uint32_t>(tensor.type);
+      shard["tensors"].push_back(std::move(entry));
+    }
+    shard["version"] = index.version;
+    document["shards"].push_back(std::move(shard));
+  }
+  return ndnsf::di::nativeCanonicalJson(document);
 }
 
 } // namespace ndnsf::di::deepseek

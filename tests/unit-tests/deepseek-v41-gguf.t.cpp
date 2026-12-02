@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 
 #include <boost/test/unit_test.hpp>
 
@@ -238,6 +239,28 @@ BOOST_AUTO_TEST_CASE(IndexRejectsMalformedHeadersAndBounds)
                      {kGate.name, {256, 2}, static_cast<std::uint32_t>(GgufTensorType::IQ2_XXS), 0},
                      {"blk.0.other", {32}, static_cast<std::uint32_t>(GgufTensorType::IQ4_NL), 32}})))
                       .rfind("GGUF_TENSOR_OVERLAP", 0), 0u);
+}
+
+BOOST_AUTO_TEST_CASE(MaterialIndexIsCanonicalAndBindsShardDigest)
+{
+  TempDirectory directory;
+  const auto path = directory.path("model-00001-of-00006.gguf");
+  writeFile(path, makeShard({kGate, kEngram}));
+  const auto json = nativeGgufMaterialIndexJson({path});
+  const auto document = ndnsf::di::nativeParseJson(json);
+  BOOST_CHECK_EQUAL(document.at("schema").get<std::string>(),
+                    "ndnsf-di-gguf-material-index-v1");
+  BOOST_REQUIRE_EQUAL(document.at("shards").size(), 1u);
+  const auto& shard = document.at("shards").at(0);
+  BOOST_CHECK_EQUAL(shard.at("path").get<std::string>(), path.string());
+  BOOST_CHECK_EQUAL(shard.at("bytes").get<std::uint64_t>(),
+                    std::filesystem::file_size(path));
+  BOOST_CHECK_EQUAL(shard.at("sha256").get<std::string>().rfind("sha256:", 0), 0u);
+  BOOST_CHECK_EQUAL(shard.at("sha256").get<std::string>().size(), 71u);
+  BOOST_REQUIRE_EQUAL(shard.at("tensors").size(), 2u);
+  BOOST_CHECK_EQUAL(shard.at("tensors").at(0).at("type").get<std::string>(), "IQ2_XXS");
+  BOOST_CHECK_EQUAL(shard.at("tensors").at(0).at("bytes").get<std::uint64_t>(), 132u);
+  BOOST_CHECK_THROW(nativeGgufMaterialIndexJson({path, path}), std::runtime_error);
 }
 
 BOOST_AUTO_TEST_CASE(TensorBytesRejectsNonBlockShapes)
