@@ -615,3 +615,40 @@ T004 的 7 行里，**1 行已完成（R0）**，其余 6 行都需要生成器�
 
 下一轮的选择需要明确：是投入扩展生成器跑完 R1–R6，还是把 T004 范围收缩为"R0 已完成，
 其余行记录为需扩生成器的阻塞"。
+
+## T004 R4 实测：10 Mbps 接入链路（本轮）
+
+按 R4 定义把 `two-provider.conf` 的 `bw=1000` 改为 `bw=10`，重装后在 `/spec259/r4` 起同一
+TP 布局：
+
+| 项 | 结果 |
+| --- | --- |
+| `cluster prepare` | **PREPARED** |
+| `cluster up` | **FAILED / REQUESTER_EXIT:1** |
+| requester 墙钟 | **902.83 s** |
+| 失败位置 | 日志停在模型发布阶段（`model publication transport requested=segment-manifest`） |
+
+`requester.log` 最后两行是模型发布的开始凭据（`elapsedMs=576`、`manifestDigest`、
+`preparationKeyDigest`），之后 900 秒内没有新记录，进程以 1 退出。日志中没有显式的
+`timeout`/`deadline` 字样，所以**具体是传输停滞还是内部预算到期，本轮未能区分**。
+
+### 这个数据点说明了什么
+
+- R0 在 1000 Mbps 下四轮 203.51 s 完成；把接入链路压到 10 Mbps 后，**连模型发布都没能在
+  902 s 内完成**。这与 T002 的归因一致：TP 的数据面是模型规模的函数，而 33.3 MB/轮
+  在 10 Mbps 下需要约 27 s 纯传输，模型材料（12.6 MB/epoch 的 partial 与 6.1 MB 的
+  材料交换）远超这个量。
+- 因此 R4 的结论不是"慢一点"，而是**该链路条件与这个布局不兼容**，属于 Spec 允许保留的
+  阻断（"若生产入口或机器资源限制阻断某行，保留首个阻断和该行的未完成状态"）。
+
+### 已恢复
+
+`Experiments/fixtures/native-deployment/two-provider.conf` 已改回 `bw=1000`，
+`git diff` 为空，R0 基线不受影响。
+
+### 未做
+
+R5（10 ms 单向）、R6（0.1% 丢包）本轮未跑。R6 的语法已确认有效（Minindn
+`minindn.py:200` 把 `loss` 按 float 解析，mininet 按百分比处理，故 0.1% 写作 `loss=0.1`）。
+按 R4 的结果推断，R5 的 10 ms 单向会使每层 partial 往返增加约 20 ms × 56 子图 × 33 epochs，
+量级上同样可能触达预算边界；但这只是推断，**未实测**。
