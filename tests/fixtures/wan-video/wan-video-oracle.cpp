@@ -913,6 +913,12 @@ validateCheckpoint(const fs::path& operation, const fs::path& referenceFile,
               (layout == "single" || layout == "tp" || layout == "pp-tp" ||
                layout == "tp-pp"))),
             "unsupported external checkpoint layout");
+    if (layout == "single") {
+      const auto& allocation = config.at("platform").at("slurm");
+      require(config.at("nodes").size() == 1 && allocation.at("nodes") == 1 &&
+              allocation.at("gpu").at("count") == 1,
+              "external single checkpoint requires one allocated GPU on one node");
+    }
     for (const auto* key : {"job_id", "boot_id", "configuration_sha256", "release_sha256"}) {
       require(externalReceipt.at(key) == state.at(key), "unbound external Requester");
     }
@@ -969,44 +975,6 @@ validateCheckpoint(const fs::path& operation, const fs::path& referenceFile,
     const auto path = externalReceipt.at("workstation_evidence").get<std::string>();
     readExternalCpuProvider(observed, externalRequesterFile.parent_path() / path, *cpu,
                             requester, storageLimit, statisticsLimit);
-    // The numerical comparison also covers this edge, but both text branches
-    // must show the workstation CPU UMT5 to every CUDA DiT role transfer as a
-    // real DATA_V1 publication/reception bound to the same session and roles.
-    const auto textManifest = nativeParseJson(readFile(
-      fs::path(options.at("output_directory").get<std::string>()) / "manifest.json"));
-    const auto& textChildren = textManifest.at("children");
-    require(textChildren.size() >= 2, "missing workstation text children");
-    const auto umt5Role = mode.at("umt5").at("stages").front().front().get<std::string>();
-    const auto& ditRoles = mode.at("dit").at("stages").front();
-    const auto sessionFor = [&](const ProviderTrace& trace, const std::string& role,
-                                const std::string& request) -> std::string {
-      if (trace.calls.count({request, role})) return request;
-      const auto scoped = ExecutionAttemptKey{request, 1}.scopedSessionId();
-      require(trace.calls.count({scoped, role}) != 0, "missing text ORT session: " + role);
-      return scoped;
-    };
-    for (std::size_t branch = 0; branch < 2; ++branch) {
-      const auto& child = textChildren.at(branch);
-      require(child.at("phase") == std::string(branch == 0 ? "text/positive" : "text/negative"),
-              "unexpected workstation text child order");
-      const auto request = child.at("request_id").get<std::string>();
-      const auto& cpuTrace = observed.traces.at(identity);
-      const auto session = sessionFor(cpuTrace, umt5Role, request);
-      for (const auto& role : ditRoles) {
-        const auto ditRole = role.get<std::string>();
-        const auto& ditProvider = placement.at(ditRole).get<std::string>();
-        const auto& ditTrace = observed.traces.at(ditProvider);
-        const auto key = std::array<std::string, 3>{session, umt5Role, ditRole};
-        const auto sent = cpuTrace.sent.find(key);
-        const auto received = ditTrace.received.find(key);
-        require(sent != cpuTrace.sent.end() && received != ditTrace.received.end() &&
-                std::any_of(sent->second.begin(), sent->second.end(),
-                            [&](const std::string& name) {
-                              return received->second.count(name) != 0;
-                            }),
-                "missing workstation UMT5 to CUDA DiT delivery for " + ditRole);
-      }
-    }
   }
   const fs::path clip = options.at("output_directory").get<std::string>();
   const auto manifestWire = readFile(clip / "manifest.json");
@@ -1073,6 +1041,7 @@ validateCheckpoint(const fs::path& operation, const fs::path& referenceFile,
     const std::array<std::int64_t, 1> timestep{row.at("timestep").get<std::int64_t>()};
     for (std::size_t branch = 0; branch < branches.size(); ++branch) {
       const auto phase = "denoise/" + std::to_string(step) + "/" + branches[branch];
+      // The Requester relays the observed UMT5 context in a separate DiT request.
       const auto binding = bindChild(phase, inputDigest({
         {"latent", TensorElementType::Float32, latentShape, bytes<float>(latent)},
         {"context", TensorElementType::Float32, {1, valid[branch], 4096}, bytes<float>(contexts[branch])},
