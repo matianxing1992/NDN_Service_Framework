@@ -1,0 +1,225 @@
+% Weekly report derived from the original eight-page latency deck.
+% Original SHA-256: 1c8f751ad884056e5eb61454df8258a859bc4d8550c398c7ddd2e9407b21e0ce
+% Slides 1, 3, 4, and 5 draw on original pp. 5/6, 4/8, 2, and 7/8, respectively.
+\documentclass[10pt,aspectratio=169]{beamer}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,booktabs,tikz}
+
+\definecolor{Ink}{HTML}{19344C}
+\definecolor{Muted}{HTML}{41586B}
+\definecolor{Pipe}{HTML}{08766C}
+\definecolor{Tensor}{HTML}{624995}
+\definecolor{Pale}{HTML}{F0F5F8}
+\setbeamercolor{normal text}{fg=Ink,bg=white}
+\setbeamercolor{frametitle}{fg=Ink}
+\setbeamerfont{frametitle}{size=\Large,series=\bfseries}
+\setbeamercolor{block title}{fg=white,bg=Pipe}
+\setbeamercolor{block body}{fg=Ink,bg=Pale}
+\setbeamertemplate{navigation symbols}{}
+\setbeamersize{text margin left=8mm,text margin right=8mm}
+\setbeamertemplate{footline}{%
+  \begin{beamercolorbox}[wd=\paperwidth,ht=3ex,dp=1ex,leftskip=8mm,rightskip=8mm]{}%
+    \scriptsize\color{Muted}NDNSF-DI \enspace | \enspace Weekly update%
+    \hfill\insertframenumber
+  \end{beamercolorbox}}
+\title{NDNSF-DI Weekly Update - Partitioning, Traffic, and Latency}
+\author{NDNSF-DI}
+
+\newcommand{\context}[1]{{\small\color{Muted}#1\par}\smallskip}
+
+% PP and TP bars start at zero. Each metric has its own scale.
+\newcommand{\comparisonbars}[3]{%
+  \pgfmathsetmacro{\ppwidth}{4.13*(#1)/(#2)}%
+  \begin{tikzpicture}[x=1cm,y=1cm,font=\small]
+    \path[use as bounding box] (-.65,-.10) rectangle (6.02,1.43);
+    \draw[Ink!24] (0,.04) -- (0,1.37);
+    \fill[Pipe] (0,.89) rectangle (\ppwidth,1.24);
+    \fill[Tensor] (0,.19) rectangle (4.13,.54);
+    \node[anchor=east] at (-.08,1.065) {PP};
+    \node[anchor=east] at (-.08,.365) {TP};
+    \node[anchor=west,inner sep=0pt] at (\ppwidth+.12,1.065) {#1 #3};
+    \node[anchor=west,inner sep=0pt] at (4.25,.365) {#2 #3};
+  \end{tikzpicture}}
+
+\begin{document}
+
+\begin{frame}{Repeated tensor exchanges magnify network delays}
+  \context{Qwen3-0.6B INT4 on CPU in MiniNDN. Each turn used 32 input and 32 output tokens.}
+  \small
+  \setlength{\tabcolsep}{3pt}
+  \begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrrrrrr@{}}
+    \toprule
+    & & \multicolumn{3}{c}{\textbf{Comparison settings}}
+      & \multicolumn{3}{c}{\textbf{Four-turn wall time (s)}} \\
+    \cmidrule(lr){3-5}\cmidrule(l){6-8}
+    \textbf{Test} & \textbf{Setting} & \shortstack[r]{\textbf{Bandwidth}\\\textbf{group ID}}
+      & \shortstack[r]{\textbf{Delay}\\(ms, one-way)} & \shortstack[r]{\textbf{Loss}\\(\%)}
+      & \makebox[1.52cm][r]{\textbf{1 Provider}}
+      & \makebox[1.52cm][r]{\textbf{PP}}
+      & \makebox[1.52cm][r]{\textbf{TP}} \\
+    \midrule
+    Bandwidth & Baseline   & \texttt{1000bps} & 2 & 0.0 & 37 & 42 & 176 \\
+              & Comparison & 10 Mbps & 2 & 0.0 & 37 & 50 & 283 \\
+    \addlinespace[2pt]
+    Delay & Comparison & \texttt{1000bps} & 0.1 & 0.0 & 37 & 41 & 143 \\
+          & Comparison & \texttt{1000bps} & 10 & 0.0 & 39 & 47 & 448 \\
+          & Comparison & \texttt{1000bps} & 30 & 0.0 & 41 & 61 & 1,101 \\
+    \addlinespace[2pt]
+    Packet loss & Comparison & \texttt{1000bps} & 2 & 0.1 & 37 & 45 & 311 \\
+                & Comparison & \texttt{1000bps} & 2 & 1.0 & 39 & 66 & 1,072 \\
+    \bottomrule
+  \end{tabular*}
+  \par\smallskip
+  {\footnotesize The 0.1 ms row uses warm measurements from a separate host. Other rows show medians of 3--5 runs.\\
+  PP (pipeline) and TP (tensor) split the model evenly across two Providers.}
+  \par\medskip
+  \begin{block}{Where the extra wait comes from}
+    TP waits for peer results repeatedly within each token step. PP waits at the
+    stage boundary. Lower bandwidth slows transfers, and packet loss can trigger retries.
+  \end{block}
+\end{frame}
+
+\begin{frame}{How model partitioning changes traffic and latency}
+  \context{Each box represents computation on one provider. Arrows show the direction of tensor dependencies.}
+  \begin{tikzpicture}[
+      x=1cm,y=1cm,>=stealth,font=\small,
+      layer/.style={draw=Pipe,fill=Pipe!8,rounded corners=2pt,minimum width=1.55cm,
+                    minimum height=.42cm},
+      rank/.style={draw=Tensor,fill=Tensor!8,rounded corners=2pt,minimum width=1.55cm,
+                   minimum height=.36cm},
+      detail/.style={anchor=west,align=left,text width=7.1cm,inner sep=0pt},
+      dep/.style={->,line width=.85pt}]
+    \node[anchor=west,inner sep=0pt] at (0,0) {\textbf{Pipeline (PP)}};
+    \node[layer] (pa) at (3.12,0) {Early layers};
+    \node[layer] (pb) at (5.40,0) {Later layers};
+    \draw[dep,Pipe] (pa) -- (pb);
+    \node[detail] at (6.65,0) {Distribute whole layers. The later stage waits for
+       the activation at the cut. Each stage keeps its own layer weights.};
+    \draw[Ink!14] (0,-.66) -- (14.15,-.66);
+
+    \node[anchor=west,inner sep=0pt] at (0,-1.35) {\textbf{Tensor (TP)}};
+    \node[rank] (ta) at (2.95,-1.09) {Layer shard 1};
+    \node[rank] (tb) at (2.95,-1.61) {Layer shard 2};
+    \draw[<->,line width=.85pt,Tensor] (ta) -- (tb);
+    \node[anchor=west,align=left,font=\scriptsize,text=Tensor] at (3.93,-1.35)
+        {Partial results\\inside each layer};
+    \node[detail] at (6.65,-1.35) {Split the work within each layer. Ranks run in
+       parallel, then wait to combine their attention and feed-forward results.};
+    \draw[Ink!14] (0,-2.04) -- (14.15,-2.04);
+
+    \node[anchor=west,inner sep=0pt] at (0,-2.76) {\textbf{Hybrid}};
+    \node[rank] (ha) at (2.95,-2.51) {Early shard 1};
+    \node[rank] (hb) at (2.95,-3.02) {Early shard 2};
+    \node[layer] (hc) at (5.40,-2.76) {Later layers};
+    \draw[<->,line width=.85pt,Tensor] (ha) -- (hb);
+    \draw[dep,Pipe] (ha.east) -- (4.17,-2.51) |- (hc.west);
+    \node[detail] at (6.65,-2.76) {Shard selected stages. Exchanges repeat
+       within those stages. At the cut, the next stage fetches the boundary inputs.};
+  \end{tikzpicture}
+  \medskip
+  \begin{block}{Single-provider baseline}
+    One device holds the full model and computes every layer. It has no
+    inter-provider tensor transfers.
+  \end{block}
+\end{frame}
+
+\begin{frame}{4B on two GPUs \enspace|\enspace TP exchanged more data and took longer}
+  \context{Same source model graph and host pair, one RTX 6000 Ada per host.
+  Equal splits, 32 input and 32 output tokens per turn.}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{.48\textwidth}
+      \textbf{Delivered NDN Data per warm turn}\par
+      \comparisonbars{0.812}{58.15}{MB}\par
+      \textbf{71.6$\times$ the bytes}\par\smallskip
+      \small PP forwarded 33 activation objects across one stage boundary.
+      TP exchanged 4,752 partial-result objects across both directions.
+    \end{column}
+    \begin{column}{.48\textwidth}
+      \textbf{Warm request wall time}\par
+      \comparisonbars{1.16}{16.28}{s}\par
+      \textbf{14.1$\times$ the time}\par\smallskip
+      \small TP spread each layer's work across both GPUs. Each reduction had
+      to wait for the peer's contribution before dependent work could continue.
+    \end{column}
+  \end{columns}
+  \medskip
+  \small Within TP, changing the split from 1:1 to 3:1 cut first-request time by
+  \textbf{6.14 s} and added \textbf{1.07 s} to the warm request.
+  \par\medskip
+  {\footnotesize Warm turns reused a checkpoint. Times are medians of three runs
+  per layout, using different runtime images for PP and TP. Bytes cover delivered
+  dependencies in one representative warm turn per layout.}
+\end{frame}
+
+\begin{frame}{Moving the pipeline cut shifts work between devices}
+  \context{Qwen3.6-27B FP16, two RTX 6000 Ada GPUs on separate hosts.
+  Median requester wall time from three runs per split.}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{.49\textwidth}
+      \small
+      \begin{tabular}{@{}lrr@{}}
+        \toprule
+        \textbf{Layer split} & \textbf{First request} & \textbf{Warm request} \\
+        \midrule
+        1:1 & 489.3 s & 3.044 s \\
+        1:2 & 603.3 s & 3.055 s \\
+        3:1 & 562.8 s & 3.036 s \\
+        1:3 & 689.1 s & 3.056 s \\
+        \bottomrule
+      \end{tabular}
+    \end{column}
+    \begin{column}{.47\textwidth}
+      \small
+      Moving the cut shifts whole layers and their weights between GPUs.
+      These four cuts each kept one boundary between the two stages.
+      \par\smallskip
+      \textbf{First requests} varied by about 200 s and included setup and waits.
+      \par\smallskip
+      \textbf{Warm requests} reused a checkpoint and stayed within
+      20 ms across the four median times.
+    \end{column}
+  \end{columns}
+  \medskip
+  \begin{block}{Use the cut to fit device memory}
+    All four cuts gave similar warm latency on this GPU pair. The equal cut
+    had the lowest median first-request time.
+  \end{block}
+  {\footnotesize Each turn used 32 input and 32 output tokens. One equal-split
+   CPU run on a different host pair took 973.2 s first and 372.1 s warm.}
+\end{frame}
+
+\begin{frame}{Hybrid confines tensor exchanges to the sharded stages}
+  \context{Qwen3-0.6B INT4, MiniNDN CPU. The main layout splits each of the
+  first 14 layers across two ranks. One rank runs the remaining 14 layers.}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{.48\textwidth}
+      \small
+      \textbf{Change the weight split}\par\smallskip
+      A 3:1 split gives one rank more head and feed-forward work.
+      Each rank still contributes a full-width partial result.
+      \par\medskip
+      In 10 paired runs, 3:1 took \textbf{5.6\% longer} than 1:1
+      from the first to the last output token, at one network setting.
+    \end{column}
+    \begin{column}{.48\textwidth}
+      \small
+      \textbf{Add a rank to the first stage}\par\smallskip
+      More ranks share the compute and weights, and each exchange
+      adds another partial result.
+      \par\medskip
+      The 2+1 layout published \textbf{19.65 MB/turn}.
+      Using measured packet sizes, the 3+1 layouts are estimated
+      at \textbf{56.82 MB/turn} (\(\sim\)2.9$\times$).
+    \end{column}
+  \end{columns}
+  \par\medskip
+  {\footnotesize Hybrid bytes count the first publication of unique signed Data for
+  dependencies, including token feedback. The GPU comparison counts Data delivered for
+  the reported dependencies.}
+  \begin{block}{Next comparison}
+    Measure GPU hybrid against pipeline on the same model, workload, GPU
+    budget and runtime image. Use the same traffic counter for both layouts.
+  \end{block}
+\end{frame}
+
+\end{document}

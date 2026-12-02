@@ -863,6 +863,7 @@ def _translate_native(config, by_kind, resolve):
                 "statistics-file",
                 "cache-compatibility-source-dir",
                 "allow-selection-generation-options", "sample-kv-state-values",
+                "capture-ort-profiles",
                 "enable-segment-manifest",
                 "capture-complete-kv-state", "capture-logits-output",
                 "capture-max-request-bytes",
@@ -894,7 +895,7 @@ def _translate_native(config, by_kind, resolve):
                 selected = provider_recipient_map(parameters["recipient-key-map"], actor["identity"])
                 resolve(selected[actor["identity"]], "provider.recipient-private-key", exists=True)
             for key in ("offer-can-provision", "offer-has-model", "allow-selection-generation-options",
-                        "enable-segment-manifest",
+                        "enable-segment-manifest", "capture-ort-profiles",
                         "enable-admission-lease", "require-execution-lease", "sample-kv-state-values",
                         "capture-complete-kv-state"):
                 if key in parameters:

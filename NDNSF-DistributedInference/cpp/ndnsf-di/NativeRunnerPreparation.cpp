@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
+#include <filesystem>
 #include <set>
 #include <stdexcept>
 #include <sstream>
@@ -127,21 +129,20 @@ bindNativeRunnerPreparationContext(NativeModelRunnerSpec& spec,
     ? projection.planDigest : projection.assemblyContract().modelManifestDigest;
   spec.metadata["evidence.artifactDigest"] = projection.assemblyContract().artifactDigest;
 
-  // A resident session owns one immutable load-time profile. A per-request
-  // profile path would contaminate the load identity and disable the session
-  // cache in the ORT adapter. Non-resident profiles keep the historical
-  // request-observation behavior.
+  // Request profiling is an operator diagnostic. Resident sessions retain
+  // their existing load-time evidence without request-scoped captures.
   const auto resident = spec.metadata.find("residentSession");
   const bool residentSession = resident != spec.metadata.end() &&
     (resident->second == "true" || resident->second == "1");
-  if (residentSession) {
-    spec.metadata.erase("providerProfilePrefix");
-    spec.metadata.erase("profileAfterRequest");
-  }
-  else {
+  spec.metadata.erase("providerProfilePrefix");
+  spec.metadata.erase("provider_profile_prefix");
+  spec.metadata.erase("profileAfterRequest");
+  const auto* profilePrefix = std::getenv("NDNSF_DI_ORT_PROFILE_PREFIX");
+  if (!residentSession && profilePrefix != nullptr && *profilePrefix != '\0') {
     static std::atomic<std::uint64_t> profileSequence{0};
-    spec.metadata["providerProfilePrefix"] = context.cacheDirectory +
-      "/ort-profile-" + std::to_string(getpid()) + "-" +
+    const auto path = std::filesystem::path(context.cacheDirectory) / profilePrefix;
+    spec.metadata["providerProfilePrefix"] = path.string() + "-" +
+      std::to_string(getpid()) + "-" +
       std::to_string(profileSequence.fetch_add(1));
     spec.metadata["profileAfterRequest"] = "true";
   }

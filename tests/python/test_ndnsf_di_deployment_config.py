@@ -1455,6 +1455,28 @@ def test_periodic_sync_setting_reaches_native_before_role_launch(
         assert module.check_deployment(write_config(root, config))['configuration_digest'] != identity
 
 
+@pytest.mark.parametrize('requested', [None, False, True])
+def test_ort_profiles_require_explicit_provider_setting(ops, deployment, monkeypatch, requested):
+    module = importlib.import_module('_spec217_ops.deployment_config')
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    root, config = deployment
+    provider = next(row for row in config['actors'] if row['kind'] == 'provider')
+    (root / 'trust-root-registry-v1.json').write_text('{}')
+    (root / 'recipients.json').write_text(json.dumps({provider['identity']: 'key.pem'}))
+    params = provider.setdefault('parameters', {})
+    params.update({'grant-authority-public-key': 'key.pem', 'recipient-key-map': 'recipients.json'})
+    if requested is not None:
+        params['capture-ort-profiles'] = requested
+    frozen = module.load_deployment(write_config(root, config))
+    provider = next(row for row in frozen['actors'] if row['id'] == provider['id'])
+    monkeypatch.setenv('NDNSF_DI_ORT_PROFILE_PREFIX', '/outside/run')
+    state = dict(boot_id='a' * 32, configuration_sha256='b' * 64, runtime_timing=True)
+    argv, env = cluster._native_launch(frozen, provider, root, state)
+    expected = str(root / (provider['id'] + '-ort-profile')) if requested else None
+    assert env.get('NDNSF_DI_ORT_PROFILE_PREFIX') == expected
+    assert '--capture-ort-profiles' not in argv
+
+
 @pytest.mark.parametrize('value', [0, -1, True, 1.0, '1000', 3600001])
 def test_periodic_sync_setting_rejects_invalid_values(ops, deployment, value):
     module = importlib.import_module('_spec217_ops.deployment_config')

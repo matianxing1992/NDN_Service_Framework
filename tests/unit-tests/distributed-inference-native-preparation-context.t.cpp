@@ -1,4 +1,5 @@
 #include "tests/boost-test.hpp"
+#include "generic-dynamic-api-fixture.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRunnerPreparation.hpp"
 
 namespace ndnsf::di::test {
@@ -11,6 +12,8 @@ BOOST_AUTO_TEST_CASE(NativePreparationContextBindsBothModelAndPostprocessAdapter
   projection.assembly.artifactDigest = "sha256:" + std::string(64, 'c');
   const NativeRunnerPreparationContext context{
     "/provider/selected", "boot-1", 1234, "/private/cache"};
+  ndn_service_framework::test::ScopedEnvironmentValue defaultProfiles(
+    "NDNSF_DI_ORT_PROFILE_PREFIX", nullptr);
   std::string previousProfile;
   for (const auto* kind : {"onnx-model", "native-yolo-postprocess"}) {
     NativeModelRunnerSpec spec;
@@ -20,6 +23,8 @@ BOOST_AUTO_TEST_CASE(NativePreparationContextBindsBothModelAndPostprocessAdapter
     spec.metadata["stateMode"] = "adapter-owned-state-mode";
     spec.metadata["evidence.providerName"] = "/adapter-supplied-provider";
     spec.metadata["evidence.planDigest"] = "adapter-supplied-plan";
+    spec.metadata["providerProfilePrefix"] = "adapter-supplied-profile";
+    spec.metadata["provider_profile_prefix"] = "adapter-supplied-alias";
     bindNativeRunnerPreparationContext(spec, projection, context);
     BOOST_CHECK_EQUAL(spec.kind, kind);
     BOOST_CHECK_EQUAL(spec.role, "selected-role");
@@ -31,6 +36,13 @@ BOOST_AUTO_TEST_CASE(NativePreparationContextBindsBothModelAndPostprocessAdapter
     BOOST_CHECK_EQUAL(spec.metadata.at("evidence.planDigest"), projection.planDigest);
     BOOST_CHECK_EQUAL(spec.metadata.at("evidence.modelDigest"), projection.assembly.modelManifestDigest);
     BOOST_CHECK_EQUAL(spec.metadata.at("evidence.artifactDigest"), projection.assembly.artifactDigest);
+    BOOST_CHECK_EQUAL(spec.metadata.count("profileAfterRequest"), 0U);
+    BOOST_CHECK_EQUAL(spec.metadata.count("providerProfilePrefix"), 0U);
+    BOOST_CHECK_EQUAL(spec.metadata.count("provider_profile_prefix"), 0U);
+
+    ndn_service_framework::test::ScopedEnvironmentValue requestedProfiles(
+      "NDNSF_DI_ORT_PROFILE_PREFIX", "ort-profile");
+    bindNativeRunnerPreparationContext(spec, projection, context);
     BOOST_CHECK_EQUAL(spec.metadata.at("profileAfterRequest"), "true");
     const auto profile = spec.metadata.at("providerProfilePrefix");
     BOOST_CHECK_EQUAL(profile.find("/private/cache/ort-profile-"), 0);
@@ -58,6 +70,8 @@ BOOST_AUTO_TEST_CASE(NativePreparationContextLeavesResidentSessionsUnprofiled)
   spec.metadata["residentSession"] = "true";
   spec.metadata["providerProfilePrefix"] = "stale-profile";
   spec.metadata["profileAfterRequest"] = "true";
+  ndn_service_framework::test::ScopedEnvironmentValue requestedProfiles(
+    "NDNSF_DI_ORT_PROFILE_PREFIX", "ort-profile");
   bindNativeRunnerPreparationContext(spec, projection,
     {"/provider/resident", "boot-1", 1234, "/private/cache"});
   BOOST_CHECK(spec.metadata.find("providerProfilePrefix") == spec.metadata.end());
