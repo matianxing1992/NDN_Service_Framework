@@ -1,6 +1,7 @@
 #include "wan-video-fixture.hpp"
 
 #include "NDNSF-DistributedInference/cpp/adapters/wan/wan-attention-context.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/wan/wan-entry-plan.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/wan/wan-feed-forward.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/wan/wan-patch-embedding.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/wan/wan-vae.hpp"
@@ -646,7 +647,7 @@ NativeJson
 writeWanVideoFixture(const std::filesystem::path& destination, const ndn::Name& requester,
                      const ndn::Name& service, const std::string& protectionEpoch, bool tileDit,
                      bool alternateDecoder, bool proportionalLayout, bool chunkedVae,
-                     const WanFixtureLayout& layout)
+                     const WanFixtureLayout& layout, bool single)
 {
   if (destination.empty() || requester.empty() || service.empty() || protectionEpoch.empty())
     throw std::invalid_argument("Wan fixture requires an output and explicit deployment identities");
@@ -694,15 +695,29 @@ writeWanVideoFixture(const std::filesystem::path& destination, const ndn::Name& 
                                     : OnnxParallelPlan{};
 
   NativeJson modes = NativeJson::object();
-  for (const auto& [name, plan] :
-       std::array<std::pair<const char*, const OnnxParallelPlan*>, 4>{{
-         {"tp", &dit.tensorParallel}, {"pp", &ditPp}, {"pp-tp", &ppTp}, {"tp-pp", &tpPp}}}) {
+  onnx::ModelProto textModel;
+  if (single && !textModel.ParseFromArray(encoder.source.modelBytes.data(),
+                                        static_cast<int>(encoder.source.modelBytes.size())))
+    throw std::runtime_error("invalid tiny UMT5 source graph");
+  const auto textFull = single ? makeWanSingleProviderPlan(textModel.graph(), textTp,
+    stage("umt5", "single", false)) : OnnxParallelPlan{};
+  const auto ditFull = single ? makeWanSingleProviderPlan(dit.model.graph(), dit.tensorParallel,
+    stage("dit", "single", false)) : OnnxParallelPlan{};
+  const auto vaeFull = single ? makeWanSingleProviderPlan(clip.model.graph(), vaeTp,
+    stage("vae", "single", false)) : OnnxParallelPlan{};
+  const auto plans = single ?
+    std::vector<std::pair<const char*, const OnnxParallelPlan*>>{{"single", &ditFull}} :
+    std::vector<std::pair<const char*, const OnnxParallelPlan*>>{
+      {"tp", &dit.tensorParallel}, {"pp", &ditPp}, {"pp-tp", &ppTp}, {"tp-pp", &tpPp}};
+  for (const auto& [name, plan] : plans) {
     const auto mode = root / name;
     std::filesystem::create_directory(mode);
     const auto tp = plan == &dit.tensorParallel;
-    const auto& decoderPlan = chunkedVae && plan == &ditPp ? vaeChunked : tp ? vaeTp : vaePp;
+    const auto& textPlan = single ? textFull : tp ? textTp : textPp;
+    const auto& decoderPlan = single ? vaeFull :
+      chunkedVae && plan == &ditPp ? vaeChunked : tp ? vaeTp : vaePp;
     modes[name] = {
-      {"umt5", writeComponent(mode, "umt5", encoder.source, tp ? textTp : textPp, layout,
+      {"umt5", writeComponent(mode, "umt5", encoder.source, textPlan, layout,
                              requester, service, protectionEpoch, control)},
       {"dit", writeComponent(mode, "dit", proportionalLayout && plan == &ppTp ?
                               canonicalSource(proportional.model) : ditSource,

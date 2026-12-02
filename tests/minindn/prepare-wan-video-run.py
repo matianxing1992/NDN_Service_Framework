@@ -98,6 +98,8 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
             build_command.append('--chunked-vae')
         if wire_320p:
             build_command.append('--wire-320p')
+        if mode == 'single':
+            build_command.append('--single')
         if image_command is not None:
             # The native exporter commits with RENAME_NOREPLACE. Keep that
             # commit on the owner node before copying the finished fixture.
@@ -125,6 +127,10 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
     if len(set(roles)) != len(roles):
         raise ValueError('Wan workload contains duplicate component roles')
     by_slot = {role: slot for group in roles_by_component for slot, role in enumerate(group)}
+    if workstation is not None and checkpoint_workload is None and mode == 'single':
+        by_slot = {role: slot for slot, group in enumerate(
+            (roles_by_component[0], roles_by_component[1] + roles_by_component[2]))
+                   for role in group}
     if checkpoint_workload is not None and 'provider_slots' in fixture:
         by_slot = fixture['provider_slots']
         if (not isinstance(by_slot, dict) or set(by_slot) != set(roles) or
@@ -597,8 +603,10 @@ def main():
                                    args.mode not in ('pp', 'pp-tp')):
         parser.error('--proportional-layout requires a tiny pp or pp-tp fixture without --tile-dit')
     if args.wire_320p and (args.checkpoint_workload or args.proportional_layout or
-                           args.chunked_vae or args.tile_dit or not args.mode):
+                           args.chunked_vae or args.tile_dit or args.mode in (None, 'single')):
         parser.error('--wire-320p applies only to the generated tiny fixture')
+    if args.mode == 'single' and args.tile_dit:
+        parser.error('--tile-dit requires a split layout')
     if args.chunked_vae and (args.checkpoint_workload or args.tile_dit or
                             args.proportional_layout or args.mode != 'pp'):
         parser.error('--chunked-vae requires a tiny pp fixture without other fixture options')

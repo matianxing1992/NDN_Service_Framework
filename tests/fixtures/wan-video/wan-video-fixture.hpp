@@ -102,7 +102,7 @@ writeWanVideoFixture(const std::filesystem::path& root, const ndn::Name& request
                      const ndn::Name& service, const std::string& protectionEpoch,
                      bool tileDit = false, bool alternateDecoder = false,
                      bool proportionalLayout = false, bool chunkedVae = false,
-                     const WanFixtureLayout& layout = WanFixtureLayout{});
+                     const WanFixtureLayout& layout = WanFixtureLayout{}, bool single = false);
 
 } // namespace ndnsf::di::wan::fixture
 
