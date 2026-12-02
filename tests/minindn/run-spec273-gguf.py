@@ -88,7 +88,48 @@ def prepare_model(work, commands, env):
                             "ggufCpuLimits": canonical_bytes(limits).decode("utf-8")}
 
 
-def prepare_actors(work, catalog, metadata, commands, env, fixture):
+def stage_model(destination, model, catalog, config, commands, env):
+    command = [commands["index"], "--pipeline-material", config]
+    plan = json.loads(invoke(command, env))
+    expected = {
+        "Stage0": (0, 2, ["metadata.gguf", "weights.gguf"]),
+        "Stage1": (2, 3, ["metadata.gguf", "output.gguf", "weights.gguf"]),
+    }
+    if (plan["schema"] != "ndnsf-di-gguf-pipeline-staging-v1"
+            or plan["materialIndexDigest"] != catalog["source"]["digest"]
+            or plan["modelManifestDigest"] != catalog["source"]["model_manifest_digest"]
+            or plan["stagedMaterialVerified"]
+            or [row["role"] for row in plan["roles"]] != list(expected)):
+        raise RuntimeError("GGUF fixture staging plan identity mismatch")
+
+    for row in plan["roles"]:
+        role = row["role"]
+        begin, end, names = expected[role]
+        source_bytes = sum((model / name).stat().st_size for name in names)
+        if (row["layerBegin"], row["layerEnd"], row["shards"], row["sourceBytes"]) != (
+                begin, end, names, source_bytes):
+            raise RuntimeError(f"GGUF fixture staging closure mismatch for {role}")
+        directory = destination / role
+        directory.mkdir(parents=True)
+        for name in row["shards"]:
+            shutil.copyfile(model / name, directory / name)
+        result = json.loads(invoke([*command, role, directory], env))
+        if result != dict(plan, roles=[row], stagedMaterialVerified=True):
+            raise RuntimeError(f"GGUF fixture staged material mismatch for {role}")
+
+    missing = subprocess.run([*command, "Stage1", destination / "Stage0"], env=env,
+                             capture_output=True, timeout=30)
+    if missing.returncode != 1 or b"GGUF_OPEN_FAILED:" not in missing.stderr or (
+            b"output.gguf" not in missing.stderr or missing.stdout):
+        raise RuntimeError("GGUF fixture accepted the wrong stage's shard closure")
+    unknown = subprocess.run([*command, "Stage2", destination / "Stage0"], env=env,
+                             capture_output=True, timeout=30)
+    if unknown.returncode != 1 or unknown.stderr != b"GGUF_PIPELINE_ROLE_UNKNOWN\n" or unknown.stdout:
+        raise RuntimeError("GGUF fixture accepted an undeclared stage")
+    return plan
+
+
+def prepare_actors(work, catalog, metadata, commands, env, fixture, staging):
     from cryptography.hazmat.primitives.serialization import load_pem_public_key, Encoding, PublicFormat
 
     (work / "shared").mkdir()
@@ -175,7 +216,8 @@ def prepare_actors(work, catalog, metadata, commands, env, fixture):
         service_manifest = directory / "manifest.json"
         save(service_manifest, {"services": [{"name": SERVICE, "model": model_name,
              "roles": [role], "artifacts": [{"artifact": "/Artifact/GgufFixture/" + role,
-             "kind": "gguf", "role": role, "backend": BACKEND, "metadata": metadata}]}]})
+             "kind": "gguf", "role": role, "backend": BACKEND,
+             "metadata": dict(metadata, ggufShardDirectory=str(staging / role))}]}]})
         commands_by_actor[actor] = [commands["provider"], "--plan", plan, "--manifest",
             service_manifest, "--service", SERVICE, "--provider", identity, "--group", GROUP,
             "--controller", BASE + "/controller", "--trust-schema", directory / "trust-schema.conf",
@@ -450,10 +492,13 @@ def main():
             receipt["inputDigest"] = sha((model / "input.bundle").read_bytes())
             receipt["oracleDigest"] = sha((model / "oracle.json").read_bytes())
             receipt["boundary"] = "actor-configuration"
+            staging = work / "staged-shards"
             environments, invocations, config = prepare_actors(work, catalog, metadata,
-                                                               commands, env, fixture)
+                                                               commands, env, fixture, staging)
             receipt["configurationDigest"] = sha(config.read_bytes())
             receipt["tokenizerDigest"] = json.loads(config.read_bytes())["request"]["tokenizer_digest"]
+            receipt["boundary"] = "stage-materials"
+            receipt["stagingPlan"] = stage_model(staging, model, catalog, config, commands, env)
             receipt["boundary"] = "requester-prepare-only"
             with (output / "prepare.log").open("wb") as log:
                 subprocess.run([commands["requester"], "--config", config, "--prepare-only"],

@@ -2,11 +2,14 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <iterator>
 #include <stdexcept>
@@ -25,6 +28,59 @@ parseUint32(std::string_view value)
   if (parsed.ec != std::errc{} || parsed.ptr != end)
     throw std::invalid_argument("GGUF_DIAGNOSTIC_UINT32");
   return number;
+}
+
+ndnsf::di::NativeJson
+inspectPipelineMaterial(const std::filesystem::path& requesterPath, const char* selectedRole,
+                        const char* shardDirectory)
+{
+  using namespace ndnsf::di;
+  std::ifstream input(requesterPath, std::ios::binary | std::ios::ate);
+  if (!input)
+    throw std::runtime_error("GGUF_PIPELINE_REQUESTER_FILE: " + requesterPath.string());
+  const auto size = input.tellg();
+  if (size <= 0 || static_cast<std::uint64_t>(size) > NATIVE_RUNTIME_CONFIG_MAX_BYTES)
+    throw std::invalid_argument("GGUF_PIPELINE_REQUESTER_SIZE");
+  std::string configuration(static_cast<std::size_t>(size), '\0');
+  input.seekg(0);
+  if (!input.read(configuration.data(), static_cast<std::streamsize>(size)))
+    throw std::runtime_error("GGUF_PIPELINE_REQUESTER_READ");
+  const auto requester = nativeParseJson(configuration, 64);
+  if (requester.at("schema") != "ndnsf-di-native-requester-v1")
+    throw std::invalid_argument("GGUF_PIPELINE_REQUESTER_SCHEMA");
+  const auto& root = requester.at("catalog");
+  if (!NativeRequestCatalog::usesLocalGguf(root))
+    throw std::invalid_argument("GGUF_PIPELINE_CATALOG_KIND");
+  const auto& sourceBytes = requester.at("limits").at("max_source_bytes");
+  if (!sourceBytes.is_number_unsigned() || sourceBytes == 0)
+    throw std::invalid_argument("GGUF_PIPELINE_CATALOG_SOURCE_BUDGET");
+  const NativeAssemblyControl control{std::chrono::steady_clock::time_point::max(), [] {},
+                                      sourceBytes.get<std::uint64_t>(), 0};
+  const auto catalog = NativeRequestCatalog::load(nativeCanonicalJson(root), {}, control);
+  const auto& source = root.at("source");
+  const auto index = source.at("gguf_material_index").get<std::string>();
+  const auto inventory = source.at("gguf_role_index").get<std::string>();
+  const auto& pin = catalog.model.canonicalSourceDigest;
+  auto roles = NativeJson::array();
+  for (const auto& role : catalog.planningCache->candidates.at(0).roles) {
+    if (selectedRole && role.selectedRole != selectedRole)
+      continue;
+    auto material = deepseek::nativePlanGgufPipelineRoleMaterial(index, inventory, pin, role);
+    if (material.artifactDigest != role.artifactDigest || material.sourceBytes != role.maxSourceBytes)
+      throw std::runtime_error("GGUF_PIPELINE_ROLE_MATERIAL_CHANGED: " + role.selectedRole);
+    if (selectedRole) {
+      (void)deepseek::nativeOpenGgufPipelineRoleMaterial(index, inventory, pin, shardDirectory, role);
+    }
+    roles.push_back({{"role", role.selectedRole}, {"layerBegin", role.layerBegin},
+                     {"layerEnd", role.layerEnd}, {"artifactDigest", role.artifactDigest},
+                     {"sourceBytes", material.sourceBytes},
+                     {"shards", std::move(material.shardBasenames)}});
+  }
+  if (roles.empty())
+    throw std::invalid_argument("GGUF_PIPELINE_ROLE_UNKNOWN");
+  return {{"schema", "ndnsf-di-gguf-pipeline-staging-v1"},
+          {"materialIndexDigest", pin}, {"modelManifestDigest", catalog.model.modelManifestDigest},
+          {"stagedMaterialVerified", selectedRole != nullptr}, {"roles", std::move(roles)}};
 }
 
 } // namespace
@@ -77,6 +133,18 @@ main(int argc, char** argv)
       std::cout << "{\"ok\":true,\"shards\":" << shards.size() << "}\n";
       return 0;
     } catch (const std::exception& error) {
+      std::cerr << error.what() << '\n';
+      return 1;
+    }
+  }
+  if ((argc == 3 || argc == 5) && std::string_view(argv[1]) == "--pipeline-material") {
+    try {
+      const auto material = inspectPipelineMaterial(argv[2], argc == 5 ? argv[3] : nullptr,
+                                                    argc == 5 ? argv[4] : nullptr);
+      std::cout << ndnsf::di::nativeCanonicalJson(material) << '\n';
+      return 0;
+    }
+    catch (const std::exception& error) {
       std::cerr << error.what() << '\n';
       return 1;
     }
@@ -169,6 +237,7 @@ main(int argc, char** argv)
     std::cerr << "usage: ndnsf-di-gguf-index SHARD... | --roles SHARD... | "
                  "--roles-from-index INDEX | --verify INDEX [ROLE_INDEX] | "
                  "--verify-pinned INDEX ROLE_INDEX DIGEST SHARD_DIRECTORY [MATERIAL_ROLE ...] | "
+                 "--pipeline-material REQUESTER_CONFIG [ROLE STAGED_SHARD_DIRECTORY] | "
                  "--pipeline-graph INDEX DIGEST SHARD_DIRECTORY BEGIN END | "
                  "--engram-rows INDEX DIGEST ROW_ID... | "
                  "--engram-row-ids INDEX DIGEST LAYER [HISTORY_TOKEN ...] -- TOKEN...\n";

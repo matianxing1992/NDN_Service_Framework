@@ -198,6 +198,23 @@ includes `artifact_profile_digest`, `backend_abi`, `quantization`, and
 from the physical shard closure. The wire contracts carry float32 hidden
 and previous FFN pre-mix plus int64 positions and token IDs at each boundary.
 
+Get the exact per-role shard basenames and source bytes before staging.
+After copying the listed files, verify the role from a new native process:
+
+```bash
+ndnsf-di-gguf-index --pipeline-material /absolute/path/to/requester.json
+ndnsf-di-gguf-index --pipeline-material /absolute/path/to/requester.json \
+  Stage0 /absolute/path/to/staged-shards
+```
+
+Both commands use the Requester catalog and its source limit. The second
+also opens the specified role with the same native material admission used by
+Provider preparation. The output includes the material pin, stage artifact
+digest, layer range and physical shard bytes. Stage the metadata shard with
+every role. Keep the Requester catalog's pinned inventory and metadata paths
+readable during preflight. A successful check covers the role closure and
+shard heads. The runtime verifies the accessed payload blocks on use.
+
 The same authenticated header supplies `deepseek41.context_length` and
 `tokenizer.ggml.eos_token_id`. The Requester checks the vocabulary against
 the sealed embedding and output tensor shapes. The planner accepts inline
