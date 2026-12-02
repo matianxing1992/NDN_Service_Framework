@@ -119,6 +119,11 @@ main(int argc, char** argv)
       return 2;
     }
     const auto* vocab = llama_model_get_vocab(model);
+    const auto modelTrainingContext = llama_model_n_ctx_train(model);
+    if (modelTrainingContext > 0 &&
+        static_cast<std::uint64_t>(options.context) >
+          static_cast<std::uint64_t>(modelTrainingContext))
+      throw std::runtime_error("context exceeds model training context");
     auto contextParams = llama_context_default_params();
     contextParams.n_ctx = static_cast<uint32_t>(options.context);
     contextParams.n_batch = static_cast<uint32_t>(options.context);

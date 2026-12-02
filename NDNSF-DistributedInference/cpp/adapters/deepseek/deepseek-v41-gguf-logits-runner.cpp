@@ -19,6 +19,39 @@
 namespace ndnsf::di::deepseek {
 namespace {
 
+bool
+writeAll(int descriptor, const char* data, std::size_t size)
+{
+  std::size_t offset = 0;
+  while (offset < size) {
+    const auto written = write(descriptor, data + offset, size - offset);
+    if (written < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (written == 0) return false;
+    offset += static_cast<std::size_t>(written);
+  }
+  return true;
+}
+
+bool
+readExact(int descriptor, void* data, std::size_t size)
+{
+  std::size_t offset = 0;
+  auto* bytes = static_cast<char*>(data);
+  while (offset < size) {
+    const auto got = read(descriptor, bytes + offset, size - offset);
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (got == 0) return false;
+    offset += static_cast<std::size_t>(got);
+  }
+  return true;
+}
+
 const NamedTensorView*
 findInput(const RoleExecutionContext& context, const std::string& name,
           std::vector<NamedTensor>& decoded, std::vector<NamedTensorView>& views)
@@ -256,24 +289,15 @@ GgufServeBackend::logits(const std::vector<std::int64_t>& tokens)
     m_process->failed = true;
     throw std::runtime_error(code);
   };
-  if (write(m_process->input, line.data(), line.size()) !=
-      static_cast<ssize_t>(line.size()))
+  if (!writeAll(m_process->input, line.data(), line.size()))
     poison("GGUF_SERVE_WRITE");
   std::uint32_t count = 0;
-  if (read(m_process->output, &count, sizeof(count)) != sizeof(count) ||
+  if (!readExact(m_process->output, &count, sizeof(count)) ||
       count == 0 || count > (1u << 24))
     poison("GGUF_SERVE_COUNT");
   std::vector<float> result(count);
-  std::size_t offset = 0;
-  while (offset < result.size()) {
-    const auto got = read(m_process->output,
-                          reinterpret_cast<char*>(result.data()) +
-                            offset * sizeof(float),
-                          (result.size() - offset) * sizeof(float));
-    if (got <= 0)
-      poison("GGUF_SERVE_READ");
-    offset += static_cast<std::size_t>(got) / sizeof(float);
-  }
+  if (!readExact(m_process->output, result.data(), result.size() * sizeof(float)))
+    poison("GGUF_SERVE_READ");
   return result;
 }
 

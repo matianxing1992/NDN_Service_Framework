@@ -784,9 +784,10 @@ BOOST_AUTO_TEST_CASE(HalfResponseServeBackendIsPoisoned)
     std::ofstream script(runner);
     BOOST_REQUIRE(script);
     script << "#!/usr/bin/env python3\n"
-              "import sys\n"
+              "import sys, time\n"
               "sys.stdout.buffer.write(b'\\x02\\x00')\n"
               "sys.stdout.buffer.flush()\n"
+              "time.sleep(0.3)\n"
               "sys.exit(0)\n";
   }
   std::filesystem::permissions(runner, std::filesystem::perms::owner_exec |
@@ -795,8 +796,18 @@ BOOST_AUTO_TEST_CASE(HalfResponseServeBackendIsPoisoned)
   const auto model = directory.path("fake.gguf");
   writeFile(model, makeShard({kGate}));
   GgufServeBackend backend(runner.string(), model.string(), 1, 0, 4);
-  BOOST_CHECK_THROW(backend.logits({1, 2}), std::runtime_error);
-  BOOST_CHECK_THROW(backend.logits({3, 4}), std::runtime_error);
+  try {
+    backend.logits({1, 2});
+    BOOST_ERROR("half response did not fail");
+  } catch (const std::runtime_error& error) {
+    BOOST_CHECK_EQUAL(std::string(error.what()), "GGUF_SERVE_COUNT");
+  }
+  try {
+    backend.logits({3, 4});
+    BOOST_ERROR("poisoned backend did not fail");
+  } catch (const std::runtime_error& error) {
+    BOOST_CHECK_EQUAL(std::string(error.what()), "GGUF_SERVE_POISONED");
+  }
 }
 
 BOOST_AUTO_TEST_CASE(MaterialIndexFileReopensAndRejectsTampering)
