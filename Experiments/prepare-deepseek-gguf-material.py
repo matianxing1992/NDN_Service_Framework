@@ -46,6 +46,11 @@ def resolve_shards(values):
             fail("GGUF_SHARD_DUPLICATE: " + str(resolved))
         seen.add(resolved)
         shards.append(resolved)
+    basenames = {}
+    for shard in shards:
+        if shard.name in basenames:
+            fail("GGUF_SHARD_BASENAME_COLLISION: " + shard.name)
+        basenames[shard.name] = shard
     return shards
 
 
@@ -106,7 +111,7 @@ def expected_shard_rows(path):
     return result
 
 
-def prepare(output, shards, tool, expected=None):
+def prepare(output, shards, tool, expected=None, timeout_seconds=None):
     output = Path(output).absolute()
     if output.exists() or output.is_symlink():
         fail("GGUF_OUTPUT_EXISTS: " + str(output))
@@ -124,7 +129,11 @@ def prepare(output, shards, tool, expected=None):
 
     staging = Path(tempfile.mkdtemp(prefix=".gguf-material-", dir=str(parent)))
     try:
-        material_text = run_tool(tool, shards)
+        total_bytes = sum(shard.stat().st_size for shard in shards)
+        # The native tool hashes every shard at least twice (index + verify).
+        # Derive a generous timeout instead of the one-minute interactive default.
+        timeout = timeout_seconds or max(600, total_bytes // (32 * 1024 * 1024))
+        material_text = run_tool(tool, shards, timeout)
         material = parse_json_output(tool, material_text,
                                      "ndnsf-di-gguf-material-index-v1")
         if len(material.get("shards", [])) != len(shards):
@@ -132,15 +141,19 @@ def prepare(output, shards, tool, expected=None):
         by_path = {row.get("path"): row for row in material.get("shards", [])
                    if isinstance(row, dict)}
         for shard in shards:
-            row = expected.get(shard.name)
             entry = by_path.get(str(shard))
-            if row is not None and entry is not None:
+            if entry is None:
+                fail("GGUF_MATERIAL_SHARD_ENTRY_MISSING: " + shard.name)
+            if expected:
+                row = expected.get(shard.name)
+                if row is None:
+                    fail("GGUF_EXPECTED_SHARD_MISSING: " + shard.name)
                 if entry.get("sha256") != "sha256:" + row["sha256"]:
                     fail("GGUF_SHARD_DIGEST_MISMATCH: " + shard.name)
         write_atomic(staging / "material-index.json", material_text)
-        run_tool(tool, ["--verify", staging / "material-index.json"])
+        run_tool(tool, ["--verify", staging / "material-index.json"], timeout)
 
-        roles_text = run_tool(tool, ["--roles", *shards])
+        roles_text = run_tool(tool, ["--roles", *shards], timeout)
         roles = parse_json_output(tool, roles_text,
                                   "ndnsf-di-gguf-role-materials-v1")
         if roles.get("blockCount") != 40 or roles.get("shardCount") != len(shards):
@@ -159,7 +172,8 @@ def prepare(output, shards, tool, expected=None):
                               "blockCount": roles["blockCount"],
                               "roles": len(roles.get("roles", []))},
             "fullShardDigests": "recorded-in-material-index",
-            "expectedDigestVerification": "provided" if expected else "not-provided",
+            "expectedDigestVerification": "verified" if expected else "not-provided",
+            "verifiedShards": len(shards),
         }
         write_atomic(staging / "preparation.json",
                      json.dumps(receipt, sort_keys=True, indent=2) + "\n")
@@ -180,6 +194,8 @@ def main(argv=None):
                         help="local GGUF shard path; repeat for every shard")
     parser.add_argument("--expected-manifest", type=Path,
                         help="optional JSON {file: {bytes, sha256}} for size admission")
+    parser.add_argument("--timeout-seconds", type=int, default=None,
+                        help="native tool timeout; defaults to bytes/32MiB/s floor")
     parser.add_argument("--plan", action="store_true",
                         help="validate inputs and tool availability without writes")
     args = parser.parse_args(argv)
@@ -196,7 +212,7 @@ def main(argv=None):
             print(json.dumps({"shards": len(shards), "tool": str(tool)},
                              sort_keys=True))
             return 0
-        receipt = prepare(args.output, shards, tool, expected)
+        receipt = prepare(args.output, shards, tool, expected, args.timeout_seconds)
         print(json.dumps(receipt, sort_keys=True))
         return 0
     except Exception as error:

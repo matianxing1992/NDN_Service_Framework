@@ -34,10 +34,11 @@ if arguments and arguments[0] == "--roles":
                       "blockCount": 40, "shardCount": len(shards),
                       "roles": [{"role": "fixed.embedding"}]}))
 else:
+    suffix = os.environ.get("FAKE_PATH_SUFFIX", "")
     print(json.dumps({"schema": "ndnsf-di-gguf-material-index-v1",
-                      "shards": [{"path": shard,
+                      "shards": [{"path": shard + suffix,
                                   "bytes": os.path.getsize(shard),
-                                  "sha256": "0" * 64} for shard in shards]}))
+                                  "sha256": "sha256:" + "0" * 64} for shard in shards]}))
 '''
 
 
@@ -197,6 +198,34 @@ class GgufMaterialPreparationTest(unittest.TestCase):
                                           "sha256": "f" * 64}}
         with self.assertRaisesRegex(ValueError, "GGUF_SHARD_DIGEST_MISMATCH"):
             prepare.prepare(self.root / "digest", self.shards, self.tool, expected)
+
+    def test_expected_manifest_must_cover_every_shard(self):
+        expected = {self.shards[0].name: {"bytes": self.shards[0].stat().st_size,
+                                          "sha256": "0" * 64}}
+        with self.assertRaisesRegex(ValueError, "GGUF_EXPECTED_SHARD_MISSING"):
+            prepare.prepare(self.root / "partial-digest", self.shards, self.tool, expected)
+
+    def test_native_entry_must_match_each_shard_path(self):
+        expected = {shard.name: {"bytes": shard.stat().st_size, "sha256": "0" * 64}
+                    for shard in self.shards}
+        previous = os.environ.get("FAKE_PATH_SUFFIX")
+        os.environ["FAKE_PATH_SUFFIX"] = ".other"
+        try:
+            with self.assertRaisesRegex(ValueError, "GGUF_MATERIAL_SHARD_ENTRY_MISSING"):
+                prepare.prepare(self.root / "path-mismatch", self.shards, self.tool, expected)
+        finally:
+            if previous is None:
+                os.environ.pop("FAKE_PATH_SUFFIX", None)
+            else:
+                os.environ["FAKE_PATH_SUFFIX"] = previous
+
+    def test_basename_collision_is_rejected(self):
+        other = self.root / "other"
+        other.mkdir()
+        duplicate = other / self.shards[0].name
+        duplicate.write_bytes(b"x")
+        with self.assertRaisesRegex(ValueError, "GGUF_SHARD_BASENAME_COLLISION"):
+            prepare.resolve_shards([str(self.shards[0]), str(duplicate)])
 
     def test_plan_does_not_write(self):
         output = self.root / "material"
