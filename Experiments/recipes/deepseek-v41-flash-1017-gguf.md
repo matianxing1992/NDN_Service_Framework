@@ -39,3 +39,37 @@ ssh itiger '/tmp/download-deepseek-v41-flash-1017-gguf.sh /project/tma1/ndnsf-di
 The target is outside Git; the recipe and identities above are the tracked input
 authority. Local hosts may keep only headers/fixtures; full cold-start execution
 must use the Tiger copy.
+
+## Route assessment: why not GGUF -> ONNX
+
+Checked 2026-12-02 against maintained sources:
+
+- ONNX Runtime **Mobius** is the maintained ONNX GenAI exporter. Its
+  `deepseek_v4` module targets `deepseek-ai/DeepSeek-V4-Flash` (43 layers,
+  hidden 4096), not `DeepSeek-V4.1-Flash-1017` (`deepseek_v41`, 40 layers,
+  hidden 5120, Engram/Hyper-Connections/DSpark). Mobius's published V4 export
+  design has a dense sliding-window fallback and explicitly says compressed
+  history/indexer execution is still a follow-up; it also states that mixed
+  sub-4-bit/MXFP4 expert presets are not directly representable by its current
+  MatMulNBits kernels. Mobius has no `deepseek_v41` registration in the public
+  0.1.0 package.
+- The official model card for this GGUF says llama.cpp **b11870+** natively
+  supports `deepseek41`, including the six-shard layout, and that Strata runs
+  the build on one 12 GB GPU. The GGUF is therefore the maintained upstream
+  inference format, not an ONNX conversion intermediary.
+- Community ONNX artifacts that do exist are for dense DeepSeek-R1-distill
+  models; no maintained ONNX export of a 384-expert V4.1/1017 MoE was found.
+
+Decision: do not add a GGUF-to-ONNX conversion step. T51 should implement the
+GGUF MoE runner directly (using llama.cpp's GGUF/ggml model and kernel behavior
+as the reference/oracle where needed), preserving NDNSF's own role, epoch,
+authorization and MoE plan ownership. The official FP8/FP4 checkpoint remains
+the source for an independent reference only; any ONNX export of it would
+require a new Mobius V4.1 model, which is not a smaller path.
+
+Sources:
+- <https://onnxruntime.github.io/mobius/models/deepseek_v4.html>
+- <https://onnxruntime.github.io/mobius/design/deepseek-v4-flash-export.html>
+- <https://onnxruntime.github.io/mobius/getting-started.html>
+- <https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF>
+- <https://github.com/ggml-org/llama.cpp/releases/tag/b11870>

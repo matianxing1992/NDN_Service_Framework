@@ -65,6 +65,11 @@ manifest = {"schema": "ndnsf-model-source-manifest-v1", "model": model,
             "totalBytes": sum(row["bytes"] for row in rows)}
 (root / "source-manifest.json").write_text(
     json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+link = root / "source/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00006-of-00006.gguf"
+engram = root / "source/DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf"
+if link.is_symlink() or link.exists():
+    link.unlink()
+link.symlink_to(engram.name)
 (root / "READY").write_text("sealed\n", encoding="utf-8")
 print("ready", manifest["totalBytes"], len(rows))
 PY
