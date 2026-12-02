@@ -757,3 +757,66 @@ evidence 里「R0 基线不受影响」**只对源码成立**。今后任何 R0 
 
 因此本行的链路条件**只有 topology 声明（`delay=10ms bw=1000`）与配置摘要为证**，
 没有运行时读数。这是本行的一个证据缺口，明确记录而不掩饰。
+
+## T004 R6 实测：0.1% 丢包（本轮）
+
+按 R6 定义把 `two-provider.conf` 改为 `delay=0.05ms bw=1000 loss=0.1`（minindn 把 `loss`
+按 float 解析、mininet 按百分比处理，故 0.1 = 0.1%），重装后运行：
+
+| 项 | 结果 |
+| --- | --- |
+| `cluster prepare` | **PREPARED**（68.33 s，`exit 0`） |
+| `cluster up` | **FAILED / REQUESTER_EXIT:1** |
+| requester 墙钟 | **902.34 s**（`timeout_ms` = 900 s 到期） |
+| **产生的 token** | **0** |
+| 错误 | `NATIVE_REQUESTER_FAILED: NATIVE_STREAM_ORACLE_FAILED: terminal event timeout` |
+
+### 失败边界
+
+requester 日志的最后一条业务记录是：
+
+```
+NDNSF_DI_NATIVE_SELECTION_COMMITTED requestId=...-1 attemptEpoch=1
+```
+
+之后**没有任何 token 事件**（`phase=tokenReceived` 计数为 0），日志的 wall 时间戳从
+`1796207550` 走到 `1796208450`（约 900 s），而进程内 `steady_us` 只从 35.9 s 走到 36.8 s
+—— **说明进程在 36.8 s 后就停滞了约 865 秒**，直到 900 s 预算耗尽才由超时结束。
+
+provider 侧同一时段只执行了 **24 次** `roleExecutionBegin`（R0/R5 正常时是 1089 次/轮），
+随后收到 `NATIVE_PROVIDER_SHUTDOWN_REQUESTED`。
+
+### 这一行证明什么
+
+**R6 不是"变慢"，而是在第一个 epoch 就卡死。**与 R4 的形态不同：
+
+| 行 | 现象 | 边界 |
+| --- | --- | --- |
+| R4（10 Mbps） | 900 s 未完成，日志停在模型发布 | 传输量超出预算 |
+| **R6（0.1% 丢包）** | 900 s 未完成，**0 token**，停在 Selection 提交后 | **首批依赖未能完成，流水线无法启动** |
+
+0.1% 丢包在 1880 次/轮的获取量下意味着每轮约 1.9 次丢失，但**首个 epoch 就停住**说明
+问题不在概率性重传，而在**首批 partial 的丢失无法被任何重试或超时机制恢复** ——
+`noProgressMs` = 600 s 也未能在 600 s 触发（进程活到 902 s），这一点与 R4 相同，值得单独查。
+
+### 网络敏感性总结（T004 已完成的三行）
+
+| 行 | 条件 | 结果 |
+| --- | --- | --- |
+| R0 | 0.05 ms / 1000 Mbps | **COMPLETE 203.51 s**，oracle PASS |
+| R4 | 0.05 ms / 10 Mbps | **900 s 超时**，停在模型发布 |
+| R5 | 10 ms / 1000 Mbps | **COMPLETE 319.48 s**（1.57×），oracle PASS |
+| R6 | 0.05 ms / 1000 Mbps / 0.1% 丢包 | **900 s 超时，0 token**，停在 Selection 后 |
+
+**排序：丢包 ≈ 带宽 ≫ 延迟。**延迟升高 200 倍只慢 1.57 倍，而带宽降 100 倍或 0.1% 丢包
+都直接无法完成。
+
+### 未记录项（与 R5 相同的缺口）
+
+运行期的 `ip netns exec <node> tc qdisc show` 仍未采到（本次改为每 10 s 轮询 40 次，
+一共 400 s 窗口，仍为空）。`operation.json` 无运行时 qdisc 记录。**R6 的链路条件同样只有
+topology 声明与配置摘要为证。**
+
+### 已恢复
+
+`two-provider.conf` 已改回 `delay=0.05ms bw=1000`，`git diff` 为空。
