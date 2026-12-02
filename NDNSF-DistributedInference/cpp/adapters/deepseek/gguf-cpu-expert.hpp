@@ -9,7 +9,7 @@ struct ggml_backend;
 
 namespace ndnsf::di::deepseek {
 
-/** One explicitly selected GGML backend for the routed and shared expert graphs. */
+/** One explicitly selected GGML backend for the routed expert projections. */
 struct GgufExpertBackend
 {
   std::shared_ptr<ggml_backend> handle;

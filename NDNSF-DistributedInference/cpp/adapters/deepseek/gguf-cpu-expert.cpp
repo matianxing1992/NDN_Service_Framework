@@ -6,8 +6,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <list>
+#include <cstring>
 #include <limits>
+#include <list>
 #include <map>
 #include <numeric>
 #include <set>
@@ -21,6 +22,46 @@ constexpr std::size_t GATE = 0;
 constexpr std::size_t UP = 1;
 constexpr std::size_t DOWN = 2;
 constexpr std::size_t GRAPH_NODES = 16;
+
+ggml_tensor*
+makeExpertActivation(ggml_context* ctx, ggml_tensor* gate, ggml_tensor* up, float clamp)
+{
+  return clamp > 1e-6f ? ggml_swiglu_clamp(ctx, gate, up, clamp)
+                       : ggml_swiglu_split(ctx, gate, up);
+}
+
+std::vector<float>
+roundQ8kInput(const std::vector<float>& input, ggml_type weightType, std::size_t columns,
+              const std::function<void()>& active)
+{
+  // The pinned SDK exposes the CPU contraction's quantizer. Q8_K has an FP32
+  // scale, 256 signed codes, and 16 int16 block sums. Only the first two fields
+  // are needed to expand the operand for the device's F32 matrix operation.
+  constexpr std::size_t BLOCK_ELEMENTS = 256;
+  constexpr auto BLOCK_BYTES = sizeof(float) + BLOCK_ELEMENTS + 16 * sizeof(std::int16_t);
+  const auto* q8k = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K);
+  if (ggml_get_type_traits_cpu(weightType)->vec_dot_type != GGML_TYPE_Q8_K ||
+      !q8k->from_float || ggml_blck_size(GGML_TYPE_Q8_K) != BLOCK_ELEMENTS ||
+      ggml_type_size(GGML_TYPE_Q8_K) != BLOCK_BYTES || columns % BLOCK_ELEMENTS != 0) {
+    throw std::runtime_error("GGUF_EXPERT_BACKEND_ACTIVATION_ABI");
+  }
+  std::vector<std::uint8_t> encoded(ggml_row_size(GGML_TYPE_Q8_K, columns));
+  std::vector<float> rounded(input.size());
+  for (std::size_t row = 0; row < input.size(); row += columns) {
+    active();
+    q8k->from_float(input.data() + row, encoded.data(), columns);
+    for (std::size_t col = 0; col < columns; col += BLOCK_ELEMENTS) {
+      const auto* block = encoded.data() + col / BLOCK_ELEMENTS * BLOCK_BYTES;
+      float scale;
+      std::memcpy(&scale, block, sizeof(scale));
+      std::array<std::int8_t, BLOCK_ELEMENTS> codes;
+      std::memcpy(codes.data(), block + sizeof(scale), codes.size());
+      std::transform(codes.begin(), codes.end(), rounded.begin() + row + col,
+                     [scale](auto code) { return scale * code; });
+    }
+  }
+  return rounded;
+}
 
 ggml_type
 matrixType(GgufTensorType type)
@@ -510,16 +551,34 @@ private:
   }
 
   std::vector<float>
-  computeBackendGraph(ggml_context* context, ggml_cgraph* graph, ggml_tensor* input,
-                      ggml_tensor* output, const std::vector<float>& data,
-                      const std::function<void()>& active)
+  projectBackend(ggml_tensor* weight, const std::vector<float>& input, std::size_t tokens,
+                 const std::function<void()>& active)
   {
+    if (weight->ne[1] > std::numeric_limits<std::int32_t>::max())
+      throw std::runtime_error("GGUF_EXPERT_BACKEND_ROW_RANGE");
+    const auto graphBytes = ggml_tensor_overhead() * GRAPH_NODES +
+                            ggml_graph_overhead_custom(GRAPH_NODES, false);
+    ExpertContext context(ggml_init({graphBytes, nullptr, true}), ggml_free);
+    if (!context)
+      throw std::runtime_error("GGUF_EXPERT_BACKEND_GRAPH_ALLOC");
+    auto* matrix = weight;
+    ggml_tensor* rowIds = nullptr;
+    if (ggml_is_quantized(weight->type)) {
+      rowIds = ggml_new_tensor_1d(context.get(), GGML_TYPE_I32, weight->ne[1]);
+      matrix = ggml_get_rows(context.get(), weight, rowIds);
+    }
+    auto* source = ggml_new_tensor_2d(context.get(), GGML_TYPE_F32, weight->ne[0], tokens);
+    auto* output = ggml_mul_mat(context.get(), matrix, source);
+    if (!ggml_prec_set_acc(output, GGML_PREC_F32))
+      throw std::runtime_error("GGUF_EXPERT_BACKEND_ACCUMULATION");
+    auto* graph = ggml_new_graph_custom(context.get(), GRAPH_NODES, false);
+    ggml_build_forward_expand(graph, output);
     const auto backend = m_backend.handle.get();
     const auto type = ggml_backend_get_default_buffer_type(backend);
-    const auto bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(context, type);
+    const auto bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(context.get(), type);
     if (!bytes || bytes > m_backend.graphBytes)
       throw std::runtime_error("GGUF_EXPERT_BACKEND_GRAPH_BUDGET");
-    ExpertBuffer buffer(ggml_backend_alloc_ctx_tensors_from_buft(context, type),
+    ExpertBuffer buffer(ggml_backend_alloc_ctx_tensors_from_buft(context.get(), type),
                         ggml_backend_buffer_free);
     if (!buffer || ggml_backend_buffer_get_size(buffer.get()) != bytes)
       throw std::runtime_error("GGUF_EXPERT_BACKEND_GRAPH_ALLOC");
@@ -528,14 +587,64 @@ private:
         throw std::runtime_error("GGUF_EXPERT_BACKEND_OPERATOR");
     }
     active();
-    ggml_backend_tensor_set(input, data.data(), 0, ggml_nbytes(input));
+    if (rowIds) {
+      std::vector<std::int32_t> ids(weight->ne[1]);
+      std::iota(ids.begin(), ids.end(), 0);
+      ggml_backend_tensor_set(rowIds, ids.data(), 0, ggml_nbytes(rowIds));
+      const auto rounded = roundQ8kInput(input, weight->type, weight->ne[0], active);
+      ggml_backend_tensor_set(source, rounded.data(), 0, ggml_nbytes(source));
+    }
+    else {
+      ggml_backend_tensor_set(source, input.data(), 0, ggml_nbytes(source));
+    }
     // The synchronous entry drains queued work before graph and cache leases release.
     if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS)
       throw std::runtime_error("GGUF_EXPERT_BACKEND_EXECUTION");
     active();
-    std::vector<float> result(data.size());
+    std::vector<float> result(ggml_nelements(output));
     ggml_backend_tensor_get(output, result.data(), 0, ggml_nbytes(output));
+    if (!std::all_of(result.begin(), result.end(), [](float x) { return std::isfinite(x); }))
+      throw std::runtime_error("GGUF_EXPERT_BACKEND_EXECUTION");
     return result;
+  }
+
+  std::vector<float>
+  runBackendTriplet(const std::array<ggml_tensor*, 3>& weights, const std::vector<float>& input,
+                    std::size_t tokens, float clamp, std::uint64_t workspace,
+                    const std::function<void()>& active,
+                    const std::function<void()>& requireActive)
+  {
+    const auto graphBytes = ggml_tensor_overhead() * GRAPH_NODES +
+                            ggml_graph_overhead_custom(GRAPH_NODES, false);
+    // Graph phases are sequential. Host row IDs and one quantized activation
+    // row are needed in addition to the charged FP32 token-row buffers.
+    const auto maxWidth = std::max<std::uint64_t>(m_hidden, weights[GATE]->ne[1]);
+    chargeWorkspace(workspace, graphBytes + maxWidth * sizeof(std::int32_t) +
+                    ggml_row_size(GGML_TYPE_Q8_K, ((maxWidth + 255) / 256) * 256));
+    const auto width = weights[GATE]->ne[1];
+    std::vector<float> activated(tokens * width);
+    {
+      auto gate = projectBackend(weights[GATE], input, tokens, active);
+      auto up = projectBackend(weights[UP], input, tokens, active);
+      ExpertContext context(ggml_init({graphBytes, nullptr, true}), ggml_free);
+      if (!context)
+        throw std::runtime_error("GGUF_EXPERT_BACKEND_ACTIVATION_ALLOC");
+      auto* gateTensor = ggml_new_tensor_2d(context.get(), GGML_TYPE_F32, width, tokens);
+      auto* upTensor = ggml_new_tensor_2d(context.get(), GGML_TYPE_F32, width, tokens);
+      auto* output = makeExpertActivation(context.get(), gateTensor, upTensor, clamp);
+      auto* graph = ggml_new_graph_custom(context.get(), GRAPH_NODES, false);
+      ggml_build_forward_expand(graph, output);
+      auto plan = ggml_graph_plan(graph, m_threads, nullptr);
+      chargeWorkspace(workspace, plan.work_size);
+      gateTensor->data = gate.data();
+      upTensor->data = up.data();
+      output->data = activated.data();
+      if (computeGgufCpuGraph(graph, plan, requireActive) != GGML_STATUS_SUCCESS ||
+          !std::all_of(activated.begin(), activated.end(), [](float x) { return std::isfinite(x); })) {
+        throw std::runtime_error("GGUF_EXPERT_BACKEND_ACTIVATION");
+      }
+    }
+    return projectBackend(weights[DOWN], activated, tokens, active);
   }
 
   std::vector<float>
@@ -566,6 +675,12 @@ private:
       for (const auto& weight : weights)
         charge(weight.bytes);
     }
+    // Keep the shared expert's existing CPU contraction. Only routed triplets
+    // use device storage and the Q8_K-compatible projection path.
+    if (m_backend.handle && key.second) {
+      const auto& matrices = backendWeights(key, weights, active, acquire);
+      return runBackendTriplet(matrices, input, tokens, clamp, workspace, active, requireActive);
+    }
     const auto graphBytes = ggml_tensor_overhead() * GRAPH_NODES +
                             ggml_graph_overhead_custom(GRAPH_NODES, false);
     charge(graphBytes);
@@ -574,28 +689,15 @@ private:
     if (!context)
       throw std::runtime_error("GGUF_CPU_EXPERT_GRAPH");
     std::array<ggml_tensor*, 3> matrices;
-    if (m_backend.handle) {
-      matrices = backendWeights(key, weights, active, acquire);
-    }
-    else {
-      for (std::size_t i = 0; i < weights.size(); ++i)
-        matrices[i] = makeExpertMatrix(context.get(), weights[i]);
-    }
+    for (std::size_t i = 0; i < weights.size(); ++i)
+      matrices[i] = makeExpertMatrix(context.get(), weights[i]);
     auto* source = ggml_new_tensor_2d(context.get(), GGML_TYPE_F32, m_hidden, tokens);
     auto* gate = ggml_mul_mat(context.get(), matrices[GATE], source);
     auto* up = ggml_mul_mat(context.get(), matrices[UP], source);
-    auto* activation = clamp > 1e-6f ? ggml_swiglu_clamp(context.get(), gate, up, clamp)
-                                     : ggml_swiglu_split(context.get(), gate, up);
+    auto* activation = makeExpertActivation(context.get(), gate, up, clamp);
     auto* down = ggml_mul_mat(context.get(), matrices[DOWN], activation);
     auto* graph = ggml_new_graph_custom(context.get(), GRAPH_NODES, false);
     ggml_build_forward_expand(graph, down);
-    if (m_backend.handle) {
-      auto result = computeBackendGraph(context.get(), graph, source, down, input, active);
-      if (!std::all_of(result.begin(), result.end(), [](float x) { return std::isfinite(x); }))
-        throw std::runtime_error("GGUF_EXPERT_BACKEND_EXECUTION");
-      active();
-      return result;
-    }
     auto plan = ggml_graph_plan(graph, m_threads, nullptr);
     charge(plan.work_size);
 

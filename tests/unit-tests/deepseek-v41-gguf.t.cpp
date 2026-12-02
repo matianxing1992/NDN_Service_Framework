@@ -587,7 +587,7 @@ BOOST_AUTO_TEST_CASE(PinnedPipelineMaterialBindsStageGeometryAndTensorContracts)
   auto cudaProjection = projection;
   auto& cudaRole = cudaProjection.assembly;
   cudaRole.backend = "deepseek-v41-gguf-cuda";
-  cudaRole.backendAbi = "ndnsf-deepseek-v41-gguf-cuda-experts-v1";
+  cudaRole.backendAbi = "ndnsf-deepseek-v41-gguf-cuda-experts-v2";
   cudaRole.deviceSet = {"cuda:3"};
   cudaRole.requiredDeviceMemoryMb = 4;
   cudaRole.artifactDigest = nativePlanGgufPipelineRoleMaterial(indexFile, roleFile, identity,
@@ -812,7 +812,7 @@ BOOST_AUTO_TEST_CASE(RequestCatalogSealsGgufStagesUsingOnlyThePinnedMetadataShar
   mixed["recipe"].erase("backend_abi");
   mixed["recipe"]["backend_abi_by_role"] = {
     {"Stage0", "ndnsf-deepseek-v41-gguf-cpu-v1"},
-    {"Stage1", "ndnsf-deepseek-v41-gguf-cuda-experts-v1"}};
+    {"Stage1", "ndnsf-deepseek-v41-gguf-cuda-experts-v2"}};
   const auto loadMixed = [&] {
     return NativeRequestCatalog::load(nativeCanonicalJson(mixed), {}, control);
   };
@@ -821,7 +821,7 @@ BOOST_AUTO_TEST_CASE(RequestCatalogSealsGgufStagesUsingOnlyThePinnedMetadataShar
   BOOST_REQUIRE_EQUAL(mixedRoles.size(), 2u);
   BOOST_CHECK_EQUAL(mixedRoles.front().backendAbi, "ndnsf-deepseek-v41-gguf-cpu-v1");
   BOOST_CHECK_EQUAL(mixedRoles.back().backend, "deepseek-v41-gguf-cuda");
-  BOOST_CHECK_EQUAL(mixedRoles.back().backendAbi, "ndnsf-deepseek-v41-gguf-cuda-experts-v1");
+  BOOST_CHECK_EQUAL(mixedRoles.back().backendAbi, "ndnsf-deepseek-v41-gguf-cuda-experts-v2");
   BOOST_CHECK_EQUAL(mixedRoles.back().requiredDeviceMemoryMb, 6u);
   BOOST_CHECK(mixedRoles.back().deviceSet.empty());
   BOOST_CHECK_EQUAL(nativePlanGgufPipelineRoleMaterial(indexFile, roleFile, indexDigest,

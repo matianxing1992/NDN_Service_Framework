@@ -150,7 +150,7 @@ metadata shard is part of both stage closures and counts toward the source
 byte limit. The Provider passes typed material to the runner factory.
 With Waf's `--ggml-prefix` enabled, the factory registers the CPU and hybrid
 CUDA stage runners. Use `ndnsf-deepseek-v41-gguf-cpu-v1` for the CPU backend
-and `ndnsf-deepseek-v41-gguf-cuda-experts-v1` for the CUDA backend. The Requester
+and `ndnsf-deepseek-v41-gguf-cuda-experts-v2` for the CUDA backend. The Requester
 recipe's `backend_abi` supplies a common ABI for the entire layout. For a mixed
 layout, use `backend_abi_by_role` with one entry per role in place of `backend_abi`.
 The Provider's `ggufBackendAbi` must match its role. Supply
@@ -165,8 +165,9 @@ For CUDA roles, supply positive unsigned byte limits `weight_bytes` and
 memory requirement. Reserve additional headroom in the role's resource profile
 for CUDA runtime and kernel workspace. Selection binds one `cuda:<slot>` from
 the Provider's offer. Device lookup and graph execution require that device.
-The hybrid ABI puts routed and shared expert matrix operations on CUDA and
-keeps attention, Engram, KV, routing, and reduction on the Provider's CPU.
+The hybrid ABI puts routed expert projections on CUDA. It keeps the shared
+expert, attention, Engram, KV, routing, SwiGLU and weighted reduction on the
+Provider's CPU.
 
 The stage runner accepts native generation epochs and keeps its KV, compressor
 fragments and token history in the Provider. It emits the four typed tensors
@@ -322,10 +323,12 @@ state are separate stage runner responsibilities at this entry.
 
 `ndnsf-di-gguf-expert-probe --cuda-moe INDEX PIN LAYER INPUT OUTPUT ROUTES CUDA_SLOT WEIGHT_BYTES GRAPH_BYTES`
 selects a CUDA device by its index in the CUDA backend registry. The evaluator
-keeps routing and reduction on CPU and runs the expert gate/up/down graph on
-that device. It uploads verified original-weight ranges on cache misses,
-evicts resident expert triplets in order of least recent use, and checks
-separate limits for the GGML weight and graph buffers. Those limits exclude
+uploads verified quantized routed weight ranges on cache misses and evicts
+resident triplets in order of least recent use. Each CUDA projection expands
+one matrix on device and uses FP32 accumulation with activations rounded by
+the pinned CPU `Q8_K` quantizer. This avoids a second activation quantization
+in the CUDA quantized matmul. Projection buffers are released between
+gate, up and down. The weight and graph limits are checked separately and exclude
 the CUDA runtime and backend kernel workspace. Unavailable devices, unsupported
 operations and exceeded budgets produce explicit errors. The Provider uses the
 same expert backend under the hybrid stage ABI. The diagnostic exercises only

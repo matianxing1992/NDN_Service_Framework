@@ -119,6 +119,12 @@ Missing hop:
   reproduced the H100 result within `1.01e-7` relative L2. The CPU `Q8_K` replay
   matched the existing CPU oracle within `6.06e-8`. CUDA expert equivalence
   remains open under the original threshold.
+  A targeted H100 run in job 315420 rounded activations to CPU `Q8_K`, then
+  used on-device dequantization and FP32 projection for routed expert 157.
+  It matched both reference rows within `1.43e-7` relative L2 using at most
+  50,307,200 managed graph bytes. The CUDA v2 stage applies this path to routed
+  experts and retains the shared expert on CPU. A new installed candidate
+  still needs the complete MoE fixture, memory and deployment checks.
 - The independent `b11870` reference exposes a graph-evaluation callback.
   Its DeepSeek text graph names the routed IDs and weights, shared expert
   contribution, Engram rows and output, and the post-FFN hidden stream at
