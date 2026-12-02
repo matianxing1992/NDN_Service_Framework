@@ -79,7 +79,17 @@ public:
   Reader(const Reader&) = delete;
   Reader& operator=(const Reader&) = delete;
 
-  ~Reader() { ::close(m_fd); }
+  explicit Reader(const std::vector<std::uint8_t>& verifiedBytes)
+    : m_bytes(&verifiedBytes)
+    , m_size(verifiedBytes.size())
+  {
+  }
+
+  ~Reader()
+  {
+    if (m_fd >= 0)
+      ::close(m_fd);
+  }
 
   std::uint64_t
   size() const noexcept
@@ -106,6 +116,12 @@ public:
   {
     if (bytes > m_size - m_position)
       fail("GGUF_TRUNCATED", "read beyond file");
+    if (m_bytes) {
+      if (bytes != 0)
+        std::memcpy(destination, m_bytes->data() + m_position, bytes);
+      m_position += bytes;
+      return;
+    }
     auto* out = static_cast<char*>(destination);
     for (std::size_t done = 0; done < bytes;) {
       const auto count = ::pread(m_fd, out + done, bytes - done, static_cast<off_t>(m_position));
@@ -125,9 +141,11 @@ public:
     static_assert(sizeof(T) <= 8 && std::is_integral<T>::value, "integer only");
     std::array<std::uint8_t, sizeof(T)> bytes{};
     read(bytes.data(), bytes.size());
-    T value = 0;
+    std::make_unsigned_t<T> bits = 0;
     for (std::size_t index = 0; index < bytes.size(); ++index)
-      value |= static_cast<T>(bytes[index]) << (8 * index);
+      bits |= static_cast<std::make_unsigned_t<T>>(bytes[index]) << (8 * index);
+    T value;
+    std::memcpy(&value, &bits, sizeof(value));
     return value;
   }
 
@@ -152,7 +170,8 @@ public:
   }
 
 private:
-  int m_fd;
+  int m_fd = -1;
+  const std::vector<std::uint8_t>* m_bytes = nullptr;
   std::uint64_t m_size = 0;
   std::uint64_t m_position = 0;
 };
@@ -451,6 +470,30 @@ decodeIq4NlRow(const std::vector<std::uint8_t>& encoded, float* output)
   }
 }
 
+std::uint32_t
+readEngramScalar(Reader& reader, std::uint32_t type, const std::string& key)
+{
+  if (type != 4)
+    fail("GGUF_ENGRAM_METADATA_TYPE", key);
+  return reader.readNumber<std::uint32_t>();
+}
+
+template<typename T>
+std::vector<T>
+readEngramArray(Reader& reader, std::uint32_t type, std::uint32_t expectedElementType,
+                const std::string& key)
+{
+  if (type != 9 || reader.readNumber<std::uint32_t>() != expectedElementType)
+    fail("GGUF_ENGRAM_METADATA_TYPE", key);
+  const auto count = reader.readNumber<std::uint64_t>();
+  if (count == 0 || count > MAX_METADATA || count > (reader.size() - reader.position()) / sizeof(T))
+    fail("GGUF_ENGRAM_METADATA_COUNT", key);
+  std::vector<T> result(static_cast<std::size_t>(count));
+  for (auto& value : result)
+    value = reader.readNumber<T>();
+  return result;
+}
+
 } // namespace
 
 std::vector<std::uint8_t>
@@ -526,6 +569,134 @@ nativeReadGgufEngramRows(const GgufShardIndex& index, const std::vector<std::uin
   if (requireActive)
     requireActive();
   return output;
+}
+
+GgufEngramIndex
+nativeReadGgufEngramIndex(const GgufShardIndex& index)
+{
+  if (index.blockDigests.empty())
+    fail("GGUF_ENGRAM_UNVERIFIED_SHARD", index.path);
+  if (index.dataOffset < 24 || index.dataOffset > MAX_METADATA_VALUE)
+    fail("GGUF_ENGRAM_HEADER_BUDGET", index.path);
+  const auto header = readVerifiedRange(index.path, index, 0, index.dataOffset);
+  Reader reader(header);
+  char magic[4];
+  reader.read(magic, sizeof(magic));
+  if (std::memcmp(magic, "GGUF", 4) != 0 || reader.readNumber<std::uint32_t>() != 3)
+    fail("GGUF_ENGRAM_HEADER", index.path);
+  reader.skip(sizeof(std::uint64_t)); // Tensor count.
+  const auto count = reader.readNumber<std::uint64_t>();
+  if (count != index.metadataCount || count > MAX_METADATA)
+    fail("GGUF_ENGRAM_HEADER", index.path);
+
+  GgufEngramIndex result;
+  std::optional<std::uint32_t> padToken;
+  std::uint32_t blockCount = 0;
+  std::vector<std::uint64_t> offsets;
+  std::vector<std::uint64_t> bucketSizes;
+  std::set<std::string> seen;
+  for (std::uint64_t entry = 0; entry < count; ++entry) {
+    const auto key = reader.readString();
+    if (!seen.insert(key).second)
+      fail("GGUF_METADATA_DUPLICATE", key);
+    const auto type = reader.readNumber<std::uint32_t>();
+    if (key == "deepseek41.block_count")
+      blockCount = readEngramScalar(reader, type, key);
+    else if (key == "deepseek41.ple.layers")
+      result.m_layers = readEngramArray<std::uint32_t>(reader, type, 4, key);
+    else if (key == "deepseek41.ple.ngram_size")
+      result.m_ngramSize = readEngramScalar(reader, type, key);
+    else if (key == "deepseek41.ple.heads_per_ngram")
+      result.m_headsPerOrder = readEngramScalar(reader, type, key);
+    else if (key == "deepseek41.embedding_length_per_layer_input")
+      result.m_rowWidth = readEngramScalar(reader, type, key);
+    else if (key == "deepseek41.ple.layer_multipliers")
+      result.m_multipliers = readEngramArray<std::uint64_t>(reader, type, 10, key);
+    else if (key == "deepseek41.ple.head_offsets")
+      offsets = readEngramArray<std::uint64_t>(reader, type, 10, key);
+    else if (key == "deepseek41.ple.head_vocab_sizes")
+      bucketSizes = readEngramArray<std::uint64_t>(reader, type, 10, key);
+    else if (key == "deepseek41.engram.pad_token_id")
+      padToken = readEngramScalar(reader, type, key);
+    else if (key == GGUF_ENGRAM_TOKEN_MAP)
+      result.m_tokenMap = readEngramArray<std::int32_t>(reader, type, 5, key);
+    else {
+      std::uint64_t budget = MAX_METADATA * 16;
+      skipValue(reader, type, 0, budget);
+    }
+  }
+
+  const auto layerCount = result.m_layers.size();
+  if (layerCount == 0 || result.m_layers.back() >= blockCount ||
+      std::adjacent_find(result.m_layers.begin(), result.m_layers.end(),
+                         std::greater_equal<std::uint32_t>()) != result.m_layers.end() ||
+      result.m_ngramSize < 2 || result.m_headsPerOrder == 0 || result.m_rowWidth == 0 ||
+      result.m_rowWidth % nativeGgufTypeBlockElements(GgufTensorType::IQ4_NL) != 0 ||
+      !padToken || *padToken >= result.m_tokenMap.size() || result.m_tokenMap[*padToken] < 0 ||
+      std::any_of(result.m_tokenMap.begin(), result.m_tokenMap.end(), [](auto id) { return id < -1; }))
+    fail("GGUF_ENGRAM_METADATA_LAYOUT", index.path);
+  const auto columns = std::uint64_t(result.m_ngramSize - 1) * result.m_headsPerOrder;
+  if (result.m_multipliers.size() != layerCount * std::uint64_t(result.m_ngramSize) ||
+      offsets.size() != bucketSizes.size() || offsets.size() % layerCount != 0 ||
+      offsets.size() / layerCount != columns)
+    fail("GGUF_ENGRAM_METADATA_LAYOUT", index.path);
+
+  result.m_pad = static_cast<std::uint32_t>(result.m_tokenMap[*padToken]);
+  constexpr auto MAX_ROWS = std::uint64_t(std::numeric_limits<std::int32_t>::max());
+  for (std::size_t bucket = 0; bucket < offsets.size(); ++bucket) {
+    const auto offset = offsets[bucket];
+    const auto size = bucketSizes[bucket];
+    if (offset > MAX_ROWS || size < 2 || size > MAX_ROWS - offset)
+      fail("GGUF_ENGRAM_BUCKET_RANGE", index.path);
+    result.m_buckets.push_back({static_cast<std::uint32_t>(offset), static_cast<std::uint32_t>(size)});
+    result.m_requiredTableRows = std::max(result.m_requiredTableRows,
+                                          static_cast<std::uint32_t>(offset + size));
+  }
+  return result;
+}
+
+std::vector<std::uint32_t>
+GgufEngramIndex::rowIds(std::uint32_t layer, const std::vector<std::uint32_t>& tokens,
+                       const std::vector<std::uint32_t>& history) const
+{
+  const auto owner = std::lower_bound(m_layers.begin(), m_layers.end(), layer);
+  if (owner == m_layers.end() || *owner != layer)
+    fail("GGUF_ENGRAM_LAYER");
+  if (history.size() >= m_ngramSize)
+    fail("GGUF_ENGRAM_HISTORY");
+  const auto outsideVocab = [this](auto id) { return id >= m_tokenMap.size(); };
+  if (std::any_of(tokens.begin(), tokens.end(), outsideVocab) ||
+      std::any_of(history.begin(), history.end(), outsideVocab))
+    fail("GGUF_ENGRAM_TOKEN_RANGE");
+
+  const auto module = static_cast<std::size_t>(owner - m_layers.begin());
+  const auto columns = static_cast<std::size_t>(m_ngramSize - 1) * m_headsPerOrder;
+  const auto* multipliers = m_multipliers.data() + module * m_ngramSize;
+  const auto* buckets = m_buckets.data() + module * columns;
+  std::vector<std::uint32_t> result;
+  if (tokens.size() > result.max_size() / columns)
+    fail("GGUF_ENGRAM_OUTPUT_BUDGET");
+  result.reserve(tokens.size() * columns);
+  for (std::size_t pos = 0; pos < tokens.size(); ++pos) {
+    const auto current = m_tokenMap[tokens[pos]];
+    bool blocked = current < 0;
+    std::uint64_t hash = (blocked ? m_pad : static_cast<std::uint32_t>(current)) * multipliers[0];
+    for (std::size_t shift = 1, column = 0; shift < m_ngramSize; ++shift) {
+      std::int32_t previous = -1;
+      if (shift <= pos)
+        previous = m_tokenMap[tokens[pos - shift]];
+      else if (shift - pos <= history.size())
+        previous = m_tokenMap[history[history.size() - (shift - pos)]];
+      blocked = blocked || previous < 0;
+      // GGUF's reference wraps the multiplicative hash in uint64 before XOR.
+      hash ^= (blocked ? m_pad : static_cast<std::uint32_t>(previous)) * multipliers[shift];
+      for (std::uint32_t head = 0; head < m_headsPerOrder; ++head, ++column) {
+        const auto& bucket = buckets[column];
+        result.push_back(bucket.offset + static_cast<std::uint32_t>(hash % bucket.size));
+      }
+    }
+  }
+  return result;
 }
 
 const char*

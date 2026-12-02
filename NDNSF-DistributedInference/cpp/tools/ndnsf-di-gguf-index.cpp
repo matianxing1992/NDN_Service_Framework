@@ -8,10 +8,26 @@
 #include <exception>
 #include <filesystem>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace {
+
+std::uint32_t
+parseUint32(std::string_view value)
+{
+  const auto end = value.data() + value.size();
+  std::uint32_t number = 0;
+  const auto parsed = std::from_chars(value.data(), end, number);
+  if (parsed.ec != std::errc{} || parsed.ptr != end)
+    throw std::invalid_argument("GGUF_DIAGNOSTIC_UINT32");
+  return number;
+}
+
+} // namespace
 
 int
 main(int argc, char** argv)
@@ -69,15 +85,8 @@ main(int argc, char** argv)
     using namespace ndnsf::di::deepseek;
     try {
       std::vector<std::uint32_t> rowIds;
-      for (int index = 4; index < argc; ++index) {
-        const std::string_view value(argv[index]);
-        const auto end = value.data() + value.size();
-        std::uint32_t row = 0;
-        const auto parsed = std::from_chars(value.data(), end, row);
-        if (parsed.ec != std::errc{} || parsed.ptr != end)
-          throw std::invalid_argument("GGUF_ENGRAM_ROW_ID");
-        rowIds.push_back(row);
-      }
+      for (int index = 4; index < argc; ++index)
+        rowIds.push_back(parseUint32(argv[index]));
       const auto shards = nativeOpenPinnedGgufMaterialIndexFile(argv[2], argv[3]);
       const auto hasTable = [](const GgufShardIndex& shard) {
         return std::any_of(shard.tensors.begin(), shard.tensors.end(), [](const auto& tensor) {
@@ -98,11 +107,41 @@ main(int argc, char** argv)
       return 1;
     }
   }
+  if (argc >= 7 && std::string(argv[1]) == "--engram-row-ids") {
+    using namespace ndnsf::di::deepseek;
+    try {
+      const auto layer = parseUint32(argv[4]);
+      const auto separator = std::find_if(argv + 5, argv + argc, [](std::string_view argument) {
+        return argument == "--";
+      });
+      if (separator == argv + argc || separator + 1 == argv + argc)
+        throw std::invalid_argument("GGUF_ENGRAM_DIAGNOSTIC_TOKENS");
+      std::vector<std::uint32_t> history;
+      std::vector<std::uint32_t> tokens;
+      std::transform(argv + 5, separator, std::back_inserter(history), parseUint32);
+      std::transform(separator + 1, argv + argc, std::back_inserter(tokens), parseUint32);
+      const auto shards = nativeOpenPinnedGgufMaterialIndexFile(argv[2], argv[3]);
+      const auto hasMap = [](const GgufShardIndex& shard) {
+        return shard.metadata.count(GGUF_ENGRAM_TOKEN_MAP) != 0;
+      };
+      if (std::count_if(shards.begin(), shards.end(), hasMap) != 1)
+        throw std::runtime_error("GGUF_ENGRAM_METADATA_SHARD_COUNT");
+      const auto index = nativeReadGgufEngramIndex(*std::find_if(shards.begin(), shards.end(), hasMap));
+      const ndnsf::di::NativeJson result = {{"layer", layer}, {"rowWidth", index.rowWidth()},
+        {"requiredTableRows", index.requiredTableRows()}, {"rowIds", index.rowIds(layer, tokens, history)}};
+      std::cout << ndnsf::di::nativeCanonicalJson(result) << '\n';
+      return 0;
+    } catch (const std::exception& error) {
+      std::cerr << error.what() << '\n';
+      return 1;
+    }
+  }
   if (argc < 2 || std::string(argv[1]).rfind("--", 0) == 0) {
     std::cerr << "usage: ndnsf-di-gguf-index SHARD... | --roles SHARD... | "
                  "--roles-from-index INDEX | --verify INDEX [ROLE_INDEX] | "
                  "--verify-pinned INDEX ROLE_INDEX DIGEST SHARD_DIRECTORY [MATERIAL_ROLE ...] | "
-                 "--engram-rows INDEX DIGEST ROW_ID...\n";
+                 "--engram-rows INDEX DIGEST ROW_ID... | "
+                 "--engram-row-ids INDEX DIGEST LAYER [HISTORY_TOKEN ...] -- TOKEN...\n";
     return 2;
   }
   std::vector<std::filesystem::path> shards;

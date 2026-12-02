@@ -1237,6 +1237,78 @@ BOOST_AUTO_TEST_CASE(PinnedMaterialRejectsChangedBlocksWhenTheTensorIsRead)
     });
 }
 
+BOOST_AUTO_TEST_CASE(EngramIndexBindsMetadataAndResumesWithTheSameRows)
+{
+  TempDirectory directory;
+  const auto shard = directory.path("metadata.gguf");
+  const auto manifest = directory.path("index.json");
+  Bytes header;
+  header.raw("GGUF");
+  header.u32(3);
+  header.u64(0);
+  header.u64(10);
+  const auto scalar = [&](const std::string& key, std::uint32_t number) {
+    header.string(key);
+    header.scalar(4, number);
+  };
+  const auto array = [&](const std::string& key, std::uint32_t type,
+                         std::initializer_list<std::uint64_t> values) {
+    header.string(key);
+    header.u32(9);
+    header.u32(type);
+    header.u64(values.size());
+    for (const auto value : values) {
+      if (type == 10)
+        header.u64(value);
+      else
+        header.u32(static_cast<std::uint32_t>(value));
+    }
+  };
+  scalar("deepseek41.block_count", 4);
+  scalar("deepseek41.ple.ngram_size", 4);
+  scalar("deepseek41.ple.heads_per_ngram", 1);
+  scalar("deepseek41.embedding_length_per_layer_input", 32);
+  scalar("deepseek41.engram.pad_token_id", 1);
+  array("deepseek41.ple.layers", 4, {1, 3});
+  array("deepseek41.ple.layer_multipliers", 10, {3, 5, 7, 11, 0x8000000000000017ULL, 17, 19, 23});
+  array("deepseek41.ple.head_offsets", 10, {0, 11, 24, 41, 52, 65});
+  array("deepseek41.ple.head_vocab_sizes", 10, {11, 13, 17, 11, 13, 17});
+  array(GGUF_ENGRAM_TOKEN_MAP, 5, {0, 2, 7, 0xffffffff, 4});
+  const auto lastMapValue = header.value.size() - 4;
+  while (header.value.size() % 32 != 0)
+    header.value.push_back(0);
+  writeFile(shard, header.value);
+  const auto json = nativeGgufMaterialIndexJson({shard});
+  std::ofstream(manifest) << json;
+  const auto pinned = nativeOpenPinnedGgufMaterialIndexFile(manifest, nativePlanningDigest(json));
+  const auto index = nativeReadGgufEngramIndex(pinned.front());
+  BOOST_CHECK_EQUAL(index.rowWidth(), 32u);
+  BOOST_CHECK_EQUAL(index.requiredTableRows(), 82u);
+  const std::vector<std::uint32_t> tokens = {2, 3, 4, 0};
+  const std::vector<std::uint32_t> first = {9, 15, 31, 1, 13, 27, 6, 19, 37, 9, 11, 36};
+  const std::vector<std::uint32_t> second = {48, 56, 77, 42, 55, 69, 46, 62, 81, 43, 59, 73};
+  BOOST_CHECK(index.rowIds(1, tokens) == first);
+  BOOST_CHECK(index.rowIds(3, tokens) == second);
+  const std::vector<std::uint32_t> resumed(second.end() - 3, second.end());
+  BOOST_CHECK(index.rowIds(3, {0}, {2, 3, 4}) == resumed);
+
+  const auto errorIs = [](const std::string& code) {
+    return [code](const std::runtime_error& error) {
+      return std::string(error.what()).rfind(code, 0) == 0;
+    };
+  };
+  BOOST_CHECK_EXCEPTION(index.rowIds(0, {2}), std::runtime_error, errorIs("GGUF_ENGRAM_LAYER"));
+  BOOST_CHECK_EXCEPTION(index.rowIds(1, {9}), std::runtime_error,
+    errorIs("GGUF_ENGRAM_TOKEN_RANGE"));
+  BOOST_CHECK_EXCEPTION(index.rowIds(1, {2}, tokens), std::runtime_error,
+    errorIs("GGUF_ENGRAM_HISTORY"));
+
+  header.value[lastMapValue] ^= 1;
+  writeFile(shard, header.value);
+  BOOST_CHECK_EXCEPTION(nativeReadGgufEngramIndex(pinned.front()), std::runtime_error,
+    errorIs("GGUF_BLOCK_DIGEST_MISMATCH"));
+}
+
 BOOST_AUTO_TEST_CASE(EngramRowsDecodeInRequestOrderAcrossAuthenticatedBlocks)
 {
   constexpr std::size_t blockBytes = 1 << 20;

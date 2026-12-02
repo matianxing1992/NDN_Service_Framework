@@ -103,6 +103,15 @@ ndnsf-di-gguf-index --engram-rows /path/material-index.json \
 The diagnostic verifies the backing blocks before decoding and limits decoded
 output to 1 MiB. Use it with a bounded sample for numerical comparison.
 
+Check how token IDs select those rows using the pinned index of the metadata
+shard. Put any preceding tokens before `--`, in chronological order.
+The output is ordered by token, n-gram order, then head.
+
+```bash
+ndnsf-di-gguf-index --engram-row-ids /path/metadata-index.json \
+  "sha256:<pinned-material-digest>" 14 42 43 44 -- 45 46
+```
+
 ## Route assessment: why not GGUF -> ONNX
 
 Checked 2026-12-02 against maintained sources:

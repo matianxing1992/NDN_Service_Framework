@@ -293,6 +293,46 @@ nativeReadGgufTensorRange(const std::filesystem::path& path,
                           std::uint64_t length);
 
 inline constexpr char GGUF_ENGRAM_TABLE[] = "per_layer_token_embd.weight";
+inline constexpr char GGUF_ENGRAM_TOKEN_MAP[] = "deepseek41.engram.token_map";
+
+/** Authenticated Engram index for text inference. The caller owns the
+ * sequence state and supplies the contiguous tail from the preceding epoch.
+ */
+class GgufEngramIndex
+{
+public:
+  std::uint32_t rowWidth() const noexcept { return m_rowWidth; }
+  std::uint32_t requiredTableRows() const noexcept { return m_requiredTableRows; }
+
+  /** Emit rows in token, n-gram order, then head order. History is oldest first. */
+  std::vector<std::uint32_t>
+  rowIds(std::uint32_t layer, const std::vector<std::uint32_t>& tokens,
+         const std::vector<std::uint32_t>& history = {}) const;
+
+private:
+  friend GgufEngramIndex nativeReadGgufEngramIndex(const GgufShardIndex& index);
+  GgufEngramIndex() = default;
+
+  struct Bucket
+  {
+    std::uint32_t offset;
+    std::uint32_t size;
+  };
+
+  std::uint32_t m_rowWidth = 0;
+  std::uint32_t m_requiredTableRows = 0;
+  std::uint32_t m_ngramSize = 0;
+  std::uint32_t m_headsPerOrder = 0;
+  std::uint32_t m_pad = 0;
+  std::vector<std::uint32_t> m_layers;
+  std::vector<std::uint64_t> m_multipliers;
+  std::vector<Bucket> m_buckets;
+  std::vector<std::int32_t> m_tokenMap;
+};
+
+/** Parse the relevant arrays from block-verified GGUF header bytes. */
+GgufEngramIndex
+nativeReadGgufEngramIndex(const GgufShardIndex& index);
 
 /** Gather verified IQ4_NL rows in caller order into a contiguous float32 buffer.
  * The index must carry the sealed shard's block digests. maxOutputBytes bounds
