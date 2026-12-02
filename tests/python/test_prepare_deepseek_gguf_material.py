@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -36,6 +37,63 @@ else:
                                   "bytes": os.path.getsize(shard),
                                   "sha256": "0" * 64} for shard in shards]}))
 '''
+
+
+def add_string(buffer, value):
+    buffer += struct.pack("<Q", len(value)) + value.encode()
+
+
+def add_u32(buffer, value):
+    buffer += struct.pack("<I", value)
+
+
+def add_u64(buffer, value):
+    buffer += struct.pack("<Q", value)
+
+
+def synthetic_full_shard(path):
+    """One 40-layer shard with the required role closure and tiny tensors."""
+    tensors = []
+    offset = 0
+    def add(name, type_id, dims, byte_count):
+        nonlocal offset
+        tensors.append((name, type_id, dims, offset))
+        offset = (offset + byte_count + 31) // 32 * 32
+    add("token_embd.weight", 16, [256], 66)
+    add("output.weight", 16, [256], 66)
+    add("output_norm.weight", 0, [256], 1024)
+    add("per_layer_token_embd.weight", 20, [32], 18)
+    for layer in range(40):
+        add(f"blk.{layer}.attn_q.weight", 16, [256], 66)
+        add(f"blk.{layer}.ffn_gate_exps.weight", 16, [256], 66)
+        add(f"blk.{layer}.ffn_gate_shexp.weight", 16, [256], 66)
+        if layer in (1, 14):
+            add(f"blk.{layer}.engram_gate.weight", 16, [256], 66)
+    buffer = bytearray(b"GGUF")
+    add_u32(buffer, 3)
+    add_u64(buffer, len(tensors))
+    add_u64(buffer, 3)
+    add_string(buffer, "general.alignment")
+    add_u32(buffer, 4)
+    add_u32(buffer, 32)
+    add_string(buffer, "split.no")
+    add_u32(buffer, 4)
+    add_u32(buffer, 0)
+    add_string(buffer, "deepseek41.block_count")
+    add_u32(buffer, 4)
+    add_u32(buffer, 40)
+    for name, type_id, dims, tensor_offset in tensors:
+        add_string(buffer, name)
+        add_u32(buffer, len(dims))
+        for dim in dims:
+            add_u64(buffer, dim)
+        add_u32(buffer, type_id)
+        add_u64(buffer, tensor_offset)
+    while len(buffer) % 32:
+        buffer.append(0)
+    data = offset
+    buffer.extend(b"\0" * data)
+    Path(path).write_bytes(buffer)
 
 
 class GgufMaterialPreparationTest(unittest.TestCase):
@@ -96,6 +154,17 @@ class GgufMaterialPreparationTest(unittest.TestCase):
         expected = {self.shards[0].name: {"bytes": 999999, "sha256": "0" * 64}}
         with self.assertRaisesRegex(ValueError, "GGUF_SHARD_SIZE_MISMATCH"):
             prepare.prepare(self.root / "other", self.shards, self.tool, expected)
+
+    @unittest.skipUnless(os.environ.get("NDNSF_GGUF_TOOL"),
+                         "set NDNSF_GGUF_TOOL to an ndnsf-di-gguf-index binary")
+    def test_real_native_tool_accepts_synthetic_role_closure(self):
+        shard = self.root / "synthetic-full.gguf"
+        synthetic_full_shard(shard)
+        output = self.root / "material-native"
+        receipt = prepare.prepare(output, [shard], os.environ["NDNSF_GGUF_TOOL"])
+        self.assertEqual(receipt["roleMaterials"]["blockCount"], 40)
+        self.assertEqual(receipt["roleMaterials"]["roles"], 126)
+        self.assertTrue((output / "material-index.json").is_file())
 
     def test_plan_does_not_write(self):
         output = self.root / "material"
