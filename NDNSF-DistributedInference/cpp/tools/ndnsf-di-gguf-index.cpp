@@ -47,10 +47,11 @@ main(int argc, char** argv)
       return 1;
     }
   }
-  if (argc == 6 && std::string(argv[1]) == "--verify-pinned") {
+  if (argc >= 6 && std::string(argv[1]) == "--verify-pinned") {
     try {
+      const std::vector<std::string> materialRoles(argv + 6, argv + argc);
       const auto shards = ndnsf::di::deepseek::nativeOpenPinnedGgufRoleMaterialIndexFile(
-        argv[2], argv[3], argv[4], argv[5]);
+        argv[2], argv[3], argv[4], argv[5], materialRoles);
       std::cout << "{\"ok\":true,\"shards\":" << shards.size() << "}\n";
       return 0;
     } catch (const std::exception& error) {
@@ -61,7 +62,7 @@ main(int argc, char** argv)
   if (argc < 2 || std::string(argv[1]).rfind("--", 0) == 0) {
     std::cerr << "usage: ndnsf-di-gguf-index SHARD... | --roles SHARD... | "
                  "--roles-from-index INDEX | --verify INDEX [ROLE_INDEX] | "
-                 "--verify-pinned INDEX ROLE_INDEX DIGEST SHARD_DIRECTORY\n";
+                 "--verify-pinned INDEX ROLE_INDEX DIGEST SHARD_DIRECTORY [MATERIAL_ROLE ...]\n";
     return 2;
   }
   std::vector<std::filesystem::path> shards;

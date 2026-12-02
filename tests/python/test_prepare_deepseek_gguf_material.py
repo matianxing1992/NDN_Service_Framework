@@ -235,9 +235,11 @@ class GgufMaterialPreparationTest(unittest.TestCase):
     def test_pinned_launch_preflight_reads_node_local_shards(self):
         shard = self.root / "model.gguf"
         synthetic_full_shard(shard)
+        metadata_shard = self.root / "metadata.gguf"
+        metadata_shard.write_bytes(struct.pack("<4sIQQ", b"GGUF", 3, 0, 0) + b"\0" * 8)
         output = self.root / "material-local"
         tool = os.environ["NDNSF_GGUF_TOOL"]
-        prepare.prepare(output, [shard], tool)
+        prepare.prepare(output, sorted([metadata_shard, shard]), tool)
         material = output / "material-index.json"
         roles = output / "role-materials.json"
         pinned = "sha256:" + hashlib.sha256(material.read_bytes().rstrip(b"\n")).hexdigest()
@@ -250,8 +252,15 @@ class GgufMaterialPreparationTest(unittest.TestCase):
         self.assertIn("GGUF_OPEN_FAILED", missing.stderr)
 
         shard.rename(node_directory / shard.name)
-        reopened = subprocess.run(check, capture_output=True, text=True, check=True)
+        check_role = check + ["fixed.embedding"]
+        reopened = subprocess.run(check_role, capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(reopened.stdout), {"ok": True, "shards": 1})
+        missing = subprocess.run(check, capture_output=True, text=True, check=False)
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("GGUF_OPEN_FAILED", missing.stderr)
+        metadata_shard.rename(node_directory / metadata_shard.name)
+        reopened = subprocess.run(check, capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(reopened.stdout), {"ok": True, "shards": 2})
         wrong_digest = check[:-2] + ["sha256:" + "0" * 64, check[-1]]
         rejected = subprocess.run(wrong_digest, capture_output=True, text=True, check=False)
         self.assertEqual(rejected.returncode, 1)
@@ -260,7 +269,7 @@ class GgufMaterialPreparationTest(unittest.TestCase):
         changed_roles = json.loads(roles.read_text())
         changed_roles["roles"].pop()
         roles.write_text(json.dumps(changed_roles))
-        rejected = subprocess.run(check, capture_output=True, text=True, check=False)
+        rejected = subprocess.run(check_role, capture_output=True, text=True, check=False)
         self.assertEqual(rejected.returncode, 1)
         self.assertIn("GGUF_ROLE_INDEX_MISMATCH", rejected.stderr)
 

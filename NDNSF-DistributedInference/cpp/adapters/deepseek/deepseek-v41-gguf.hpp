@@ -211,6 +211,18 @@ nativeOpenPinnedGgufRoleMaterialIndexFile(const std::filesystem::path& indexFile
                                         const std::string& expectedDigest,
                                         const std::filesystem::path& shardDirectory);
 
+/** Reopen only the shards of the named material roles in the sealed inventory.
+ * The complete inventory is authenticated. Returned indexes expose only the selected
+ * tensors, even when a shard also contains tensors belonging to other roles.
+ * An empty role list verifies and returns the full staged inventory.
+ */
+std::vector<GgufShardIndex>
+nativeOpenPinnedGgufRoleMaterialIndexFile(const std::filesystem::path& indexFile,
+                                        const std::filesystem::path& roleFile,
+                                        const std::string& expectedDigest,
+                                        const std::filesystem::path& shardDirectory,
+                                        const std::vector<std::string>& materialRoles);
+
 /** One routed expert's byte interval inside a stacked expert tensor.
  *
  * GGUF stores routed experts as an extra last dimension (for example

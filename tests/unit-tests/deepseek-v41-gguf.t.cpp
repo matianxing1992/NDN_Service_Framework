@@ -466,6 +466,67 @@ BOOST_AUTO_TEST_CASE(RoleClosureValidatesAllLayersAndEngram)
     });
 }
 
+BOOST_AUTO_TEST_CASE(PinnedMaterialReopensOnlyTheRequestedRoleShards)
+{
+  TempDirectory directory;
+  const auto fixed = directory.path("fixed.gguf");
+  const auto layers = directory.path("layers.gguf");
+  writeFile(fixed, makeShard({{"token_embd.weight", {32}, 20, 0},
+                              {"output.weight", {32}, 20, 32},
+                              {"output_norm.weight", {32}, 0, 64},
+                              {"per_layer_token_embd.weight", {32}, 20, 192}}));
+  writeFile(layers, makeShard({kGate, kEngram,
+                               {"blk.0.attn_q.weight", {32}, 20, 288},
+                               {"blk.0.ffn_gate_shexp.weight", {32}, 20, 320}},
+                              false, 3, 512, false, 1));
+  const auto indexFile = directory.path("material-index.json");
+  const auto roleFile = directory.path("role-materials.json");
+  const auto inventory = nativeGgufMaterialIndexJson({fixed, layers});
+  const auto identity = ndnsf::di::nativePlanningDigest(inventory);
+  std::ofstream(indexFile) << inventory;
+  std::ofstream(roleFile) << nativeGgufRoleMaterialsFromIndex(indexFile);
+
+  const auto stage = directory.path("staged");
+  std::filesystem::create_directory(stage);
+  const auto localFixed = stage / fixed.filename();
+  std::filesystem::rename(fixed, localFixed);
+  std::filesystem::remove(layers);
+
+  const auto selected = nativeOpenPinnedGgufRoleMaterialIndexFile(
+    indexFile, roleFile, identity, stage, {"fixed.embedding"});
+  BOOST_REQUIRE_EQUAL(selected.size(), 1u);
+  BOOST_CHECK_EQUAL(selected.front().path, localFixed.string());
+  BOOST_REQUIRE_EQUAL(selected.front().tensors.size(), 1u);
+  BOOST_CHECK_EQUAL(selected.front().tensors.front().name, "token_embd.weight");
+  BOOST_CHECK_EQUAL(nativeReadGgufTensorRange(localFixed, selected.front(),
+                                             "token_embd.weight", 0, 1).front(), 0u);
+  const auto errorIs = [](const std::string& code) {
+    return [code](const std::runtime_error& error) {
+      return std::string(error.what()).rfind(code, 0) == 0;
+    };
+  };
+  BOOST_CHECK_EXCEPTION(nativeReadGgufTensorRange(localFixed, selected.front(),
+                                                 "output.weight", 0, 1),
+    std::runtime_error, errorIs("GGUF_TENSOR_NOT_FOUND"));
+  BOOST_CHECK_EXCEPTION(nativeOpenPinnedGgufRoleMaterialIndexFile(
+    indexFile, roleFile, identity, stage, {"fixed.embedding", "layer.0.routed_experts"}),
+    std::runtime_error, errorIs("GGUF_OPEN_FAILED"));
+  BOOST_CHECK_EXCEPTION(nativeOpenPinnedGgufRoleMaterialIndexFile(
+    indexFile, roleFile, identity, stage, {"fixed.unknown"}),
+    std::runtime_error, errorIs("GGUF_MATERIAL_ROLE_UNKNOWN"));
+  BOOST_CHECK_EXCEPTION(nativeOpenPinnedGgufRoleMaterialIndexFile(
+    indexFile, roleFile, identity, stage, {"fixed.embedding", "fixed.embedding"}),
+    std::runtime_error, errorIs("GGUF_MATERIAL_ROLE_DUPLICATE"));
+
+  writeFile(localFixed, makeShard({{"token_embd.weight", {32}, 20, 0},
+                                   {"output.weight", {32}, 20, 32},
+                                   {"output_norm.weight", {32}, 0, 64},
+                                   {"per_layer_token_embd.weight", {32}, 20, 224}}));
+  BOOST_CHECK_EXCEPTION(nativeOpenPinnedGgufRoleMaterialIndexFile(
+    indexFile, roleFile, identity, stage, {"fixed.embedding"}),
+    std::runtime_error, errorIs("GGUF_INDEX_MISMATCH"));
+}
+
 BOOST_AUTO_TEST_CASE(RoutedExpertSlicesUseTheStackedLastDimension)
 {
   TempDirectory directory;

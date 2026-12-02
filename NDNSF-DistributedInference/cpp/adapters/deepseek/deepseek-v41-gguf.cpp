@@ -830,38 +830,65 @@ struct VerifiedMaterialIndex
 };
 
 std::vector<GgufShardIndex>
-readStagedShardIndexes(const std::vector<std::filesystem::path>& sealedPaths,
-                       const std::filesystem::path& localDirectory)
+readSealedShardIndexes(const ndnsf::di::NativeJson& shards)
 {
   std::set<std::filesystem::path> names;
-  for (const auto& path : sealedPaths) {
-    const auto name = path.filename();
+  std::vector<GgufShardIndex> indexes;
+  indexes.reserve(shards.size());
+  for (const auto& shard : shards) {
+    GgufShardIndex index;
+    index.path = shard.at("path").get<std::string>();
+    const auto name = std::filesystem::path(index.path).filename();
     if (name.empty() || name == "." || name == "..")
-      fail("GGUF_SHARD_FILENAME", path.string());
+      fail("GGUF_SHARD_FILENAME", index.path);
     if (!names.insert(name).second)
       fail("GGUF_SHARD_FILENAME_DUPLICATE", name.string());
-  }
-  std::vector<GgufShardIndex> indexes;
-  indexes.reserve(sealedPaths.size());
-  for (const auto& path : sealedPaths) {
-    auto index = nativeReadGgufShardIndex(localDirectory / path.filename());
-    // Reconstruct the sealed documents with their original names. Only the
-    // returned consumer index is rebound after both documents are checked.
-    index.path = path.string();
+    index.version = shard.at("version").get<std::uint32_t>();
+    index.fileSize = shard.at("bytes").get<std::uint64_t>();
+    index.dataOffset = shard.at("dataOffset").get<std::uint64_t>();
+    index.alignment = shard.at("alignment").get<std::uint64_t>();
+    index.metadataCount = shard.at("metadataCount").get<std::uint64_t>();
+    shard.at("metadata").get_to(index.metadata);
+    for (const auto& entry : shard.at("tensors")) {
+      GgufTensorInfo tensor;
+      tensor.name = entry.at("name").get<std::string>();
+      tensor.type = static_cast<GgufTensorType>(entry.at("typeId").get<std::uint32_t>());
+      entry.at("shape").get_to(tensor.shape);
+      tensor.relativeOffset = entry.at("offset").get<std::uint64_t>();
+      tensor.absoluteOffset = entry.at("absoluteOffset").get<std::uint64_t>();
+      tensor.dataBytes = entry.at("bytes").get<std::uint64_t>();
+      index.tensors.push_back(std::move(tensor));
+    }
     indexes.push_back(std::move(index));
   }
   return indexes;
 }
 
+bool
+matchesSealedGgufHeader(const GgufShardIndex& actual, const GgufShardIndex& sealed)
+{
+  return actual.version == sealed.version && actual.fileSize == sealed.fileSize &&
+         actual.dataOffset == sealed.dataOffset && actual.alignment == sealed.alignment &&
+         actual.metadataCount == sealed.metadataCount && actual.metadata == sealed.metadata &&
+         std::equal(actual.tensors.begin(), actual.tensors.end(),
+                    sealed.tensors.begin(), sealed.tensors.end(),
+                    [](const GgufTensorInfo& actual, const GgufTensorInfo& sealed) {
+    return actual.name == sealed.name && actual.type == sealed.type &&
+           actual.shape == sealed.shape && actual.relativeOffset == sealed.relativeOffset &&
+           actual.absoluteOffset == sealed.absoluteOffset && actual.dataBytes == sealed.dataBytes;
+  });
+}
+
 VerifiedMaterialIndex
 readVerifiedMaterialIndex(const std::filesystem::path& indexFile,
                           const std::string* expectedDigest = nullptr,
-                          const std::filesystem::path& stagedDirectory = {})
+                          bool sealedMetadataOnly = false)
 {
   const auto document = readIndexDocument(indexFile);
   const auto canonical = ndnsf::di::nativeCanonicalJson(document);
   const auto digest = ndnsf::di::nativePlanningDigest(canonical);
-  if (expectedDigest != nullptr && digest != *expectedDigest)
+  if ((expectedDigest != nullptr && digest != *expectedDigest) ||
+      (sealedMetadataOnly && expectedDigest == nullptr))
     fail("GGUF_INDEX_DIGEST_MISMATCH", indexFile.string());
   try {
     if (!document.is_object() || !document.at("shards").is_array())
@@ -878,8 +905,8 @@ readVerifiedMaterialIndex(const std::filesystem::path& indexFile,
     }
     if (shards.empty())
       fail("GGUF_INDEX_SCHEMA", indexFile.string());
-    auto indexes = stagedDirectory.empty() ? readShardIndexes(std::move(shards))
-                                           : readStagedShardIndexes(shards, stagedDirectory);
+    auto indexes = sealedMetadataOnly ? readSealedShardIndexes(document.at("shards"))
+                                      : readShardIndexes(std::move(shards));
     const auto* pinnedShards = expectedDigest != nullptr ? &document.at("shards") : nullptr;
     const auto regenerated = ndnsf::di::nativeCanonicalJson(
       buildMaterialIndex(indexes, includeBlocks, pinnedShards));
@@ -1003,12 +1030,14 @@ buildVerifiedRoleMaterials(const VerifiedMaterialIndex& material)
   return roles;
 }
 
-void
+ndnsf::di::NativeJson
 verifyRoleMaterials(const VerifiedMaterialIndex& material, const std::filesystem::path& roleFile)
 {
   const auto roles = ndnsf::di::nativeCanonicalJson(readIndexDocument(roleFile));
-  if (ndnsf::di::nativeCanonicalJson(buildVerifiedRoleMaterials(material)) != roles)
+  auto verified = buildVerifiedRoleMaterials(material);
+  if (ndnsf::di::nativeCanonicalJson(verified) != roles)
     fail("GGUF_ROLE_INDEX_MISMATCH", roleFile.string());
+  return verified;
 }
 
 } // namespace
@@ -1059,17 +1088,59 @@ nativeOpenPinnedGgufRoleMaterialIndexFile(const std::filesystem::path& indexFile
                                         const std::string& expectedDigest,
                                         const std::filesystem::path& shardDirectory)
 {
+  return nativeOpenPinnedGgufRoleMaterialIndexFile(indexFile, roleFile, expectedDigest,
+                                                 shardDirectory, {});
+}
+
+std::vector<GgufShardIndex>
+nativeOpenPinnedGgufRoleMaterialIndexFile(const std::filesystem::path& indexFile,
+                                        const std::filesystem::path& roleFile,
+                                        const std::string& expectedDigest,
+                                        const std::filesystem::path& shardDirectory,
+                                        const std::vector<std::string>& materialRoles)
+{
   if (!shardDirectory.is_absolute())
     fail("GGUF_SHARD_DIRECTORY", shardDirectory.string());
   std::error_code error;
   const auto localDirectory = std::filesystem::canonical(shardDirectory, error);
   if (error || !std::filesystem::is_directory(localDirectory, error) || error)
     fail("GGUF_SHARD_DIRECTORY", shardDirectory.string());
-  auto material = readVerifiedMaterialIndex(indexFile, &expectedDigest, localDirectory);
-  verifyRoleMaterials(material, roleFile);
-  for (auto& shard : material.shards)
-    shard.path = (localDirectory / std::filesystem::path(shard.path).filename()).string();
-  return std::move(material.shards);
+  auto material = readVerifiedMaterialIndex(indexFile, &expectedDigest, true);
+  const auto roles = verifyRoleMaterials(material, roleFile);
+  std::set<std::string> remainingRoles(materialRoles.begin(), materialRoles.end());
+  if (remainingRoles.size() != materialRoles.size())
+    fail("GGUF_MATERIAL_ROLE_DUPLICATE");
+
+  std::map<std::string, std::set<std::string>> selectedTensors;
+  for (const auto& role : roles.at("roles")) {
+    if (remainingRoles.erase(role.at("role").get<std::string>()) == 0)
+      continue;
+    for (const auto& tensor : role.at("tensors")) {
+      selectedTensors[tensor.at("shard").get<std::string>()].insert(
+        tensor.at("name").get<std::string>());
+    }
+  }
+  if (!remainingRoles.empty())
+    fail("GGUF_MATERIAL_ROLE_UNKNOWN", *remainingRoles.begin());
+
+  std::vector<GgufShardIndex> admitted;
+  for (auto& shard : material.shards) {
+    const auto selected = selectedTensors.find(shard.path);
+    if (!materialRoles.empty() && selected == selectedTensors.end())
+      continue;
+    const auto localPath = localDirectory / std::filesystem::path(shard.path).filename();
+    if (!matchesSealedGgufHeader(nativeReadGgufShardIndex(localPath), shard))
+      fail("GGUF_INDEX_MISMATCH", localPath.string());
+    if (selected != selectedTensors.end()) {
+      const auto& names = selected->second;
+      shard.tensors.erase(std::remove_if(shard.tensors.begin(), shard.tensors.end(),
+        [&names](const GgufTensorInfo& tensor) { return names.count(tensor.name) == 0; }),
+        shard.tensors.end());
+    }
+    shard.path = localPath.string();
+    admitted.push_back(std::move(shard));
+  }
+  return admitted;
 }
 
 } // namespace ndnsf::di::deepseek

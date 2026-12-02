@@ -83,6 +83,14 @@ The node-local files use the sealed shard basenames. Preflight checks the
 index pair and the staged shard headers. The native range reader verifies
 payload blocks when they are accessed.
 
+For a partial staging directory, append the material role names declared by
+the role inventory, such as `fixed.embedding` or `layer.0.routed_experts`.
+The verifier authenticates the complete index pair and opens only the local
+shards that contain the requested material roles. Native consumers receive
+only the selected tensors. Run without role arguments to verify all shards.
+Material roles are storage groups. The deployment's execution role must
+bind the groups it needs for its layer range and state contract.
+
 ## Route assessment: why not GGUF -> ONNX
 
 Checked 2026-12-02 against maintained sources:
