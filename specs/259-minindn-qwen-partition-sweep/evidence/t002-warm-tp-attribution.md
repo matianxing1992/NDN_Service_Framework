@@ -1337,3 +1337,35 @@ NativeProjectionContext projection{epochMs(), runtime.noProgressMs, runtime.maxS
 真正的问题仍然是：**为什么 R4 的响应、R6 的发布确认都没有在 900 s 内完成**，
 以及**为什么请求级没有更短的看门狗**（`timeout_ms` 是唯一约束，所以一次停滞要耗满 15 分钟
 才结束）。后者是一个设计观察，不是本 Spec 的缺陷。
+
+## R2 的三处硬编码（本轮，比"缺制品"更具体）
+
+此前把 R2 的阻塞记为「缺 per-rank artifact 生产能力」。本轮在核心路径上又找到两处
+degree=2 的硬编码，说明**即使有 4 路制品，当前代码也拒绝 4 rank**。
+
+| 位置 | 内容 | 后果 |
+| --- | --- | --- |
+| `NativePlanning.cpp:776` | `identity->second.degree != 2` → 抛 `source entry program requires a two-rank shard identity` | **显式只接受 degree=2** |
+| `native-qwen-tensor-split.cpp:2109` | `candidate.tensorDegreesByRole[unit.roleId] = 1;`（放置 degree 固定为 1，shard 几何另存） | 与上一条配合，路径假设恰好两 rank |
+| `NativeQwenPlanner.cpp:70-79` | 每 rank 一个 artifact digest，数量须等于 degree | 需要真实的 4 个制品 |
+
+### 另外确认的事实
+
+`QwenInitializerSlice` 只描述**切分规格**（name/axis/begin/end），不产出切片后的文件；
+而 grep 显示这些规格**只在 splitter 自身与测试里出现** —— DI 层不消费它们。
+
+所以 R2 需要的不是"把规格喂给某处"，而是：
+1. 按规格真正切分 `canonical-source.onnx` + `model.onnx_data`，产出 4 个 artifact
+2. 去除 `NativePlanning.cpp:776` 与相关处的 degree=2 假设
+3. 让 source entry program 支持 rank ∈ [0,4)
+
+**这是三处独立的代码改动，加一条新的制品生产线。**不是缺少一个参数。
+
+### 对"是否继续 R2"的判断
+
+第 2 条（去掉 degree=2 假设）会触及 **source entry program 与执行计划的核心校验**，
+影响现有 degree=2 路径的正确性。而 T003 已证明当前布局接近物理下限，
+扩到 4 rank 的收益是**让 R2 这一行可测**，不是性能提升。
+
+**风险与收益不成比例。**R2 记为「需三处代码改动 + 新制品线」的未完成行，
+不尝试以任何配置绕过。
