@@ -92,6 +92,11 @@ def extract_runtime_archive(archive, destination, error_prefix='SDK_ORT'):
             if any(str(parent) in entries and not entries[str(parent)].isdir()
                    for parent in path.parents if str(parent) != '.'):
                 raise ValueError(error_prefix + '_ARCHIVE_PARENT')
+            # Root-mapped builds cannot chown to archive-host IDs. Tarfile would
+            # skip the chmod after that failure, including executable bits.
+            member.uid, member.gid = os.geteuid(), os.getegid()
+            member.uname = member.gname = ''
+            member.mode &= 0o777
         # All paths/types/links have been checked before the first extraction write.
         source.extractall(destination, members=members)
     return Path(destination) / next(iter(roots))

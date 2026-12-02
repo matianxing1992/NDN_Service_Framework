@@ -236,6 +236,24 @@ def test_ort_archive_preserves_internal_soname_links(tmp_path):
     assert (root / 'lib/runtime.so').read_bytes() == b'elf'
 
 
+def test_sdk_archive_preserves_execute_bits_without_foreign_ownership(tmp_path):
+    import io
+    import os
+    import stat
+    import tarfile
+    archive = tmp_path / 'toolkit.tar'
+    with tarfile.open(archive, 'w') as output:
+        member = tarfile.TarInfo('sdk/bin/compiler')
+        member.uid, member.gid = 12345, 23456
+        member.mode = 0o4755
+        member.size = 4
+        output.addfile(member, io.BytesIO(b'tool'))
+    root = sdk.extract_runtime_archive(archive, tmp_path / 'extracted', 'SDK_GGML')
+    observed = (root / 'bin/compiler').stat()
+    assert observed.st_uid == os.geteuid()
+    assert stat.S_IMODE(observed.st_mode) == 0o755
+
+
 @pytest.mark.parametrize('package', runtime.APP_DISTRIBUTIONS + (
     'ndnsf_di_adapter_llama', 'ndnsf_di_adapter_onnx', 'ndnsf_di_adapter_qwen',
     'NDNSF.DI.Adapter.LLAMA'))
