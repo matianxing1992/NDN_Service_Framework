@@ -14,10 +14,20 @@ Candidate runtime source: `56834a2f`. The full-model launch gate is still open.
   source shards. The deployment and independent result policy still have
   to bind this digest. See the
   [model recipe](../../recipes/deepseek-v41-flash-1017-gguf.md#tokenizer-and-reference-input).
-- The pinned independent reference builds and starts. Job 315423 produced an
-  installed application image for the CUDA v2 expert probe. Job 315437 builds
-  the runtime with per-epoch work measurements. A final launch configuration,
-  role/rank plan and oracle manifest still have to bind the installed artifacts.
+- The pinned independent reference builds and starts. Job 315437 produced the
+  installed runtime with per-epoch work measurements at
+  `sha256:d6a6c3ce1bdac6aa7367b38e881b994fb6f652961081cab068cc013957443955`.
+  Job 315448 verified that digest and ran the bounded CUDA probe. A final
+  launch configuration, role/rank plan and oracle manifest still have to bind
+  the installed artifacts.
+- Job 315450 read the actual image's installed release ledger
+  (`sha256:035b6ac72127bd83fd30682be706b02b606f86808f92015f13c61ac15e592aad`)
+  and ran its native tokenizer. The generated input bundle was byte-identical
+  to the local installed tool's bundle
+  (`sha256:2ebc221c4edf13b5be549bc048268854fe5133900084f4ede3237e7ac0eac5f1`).
+  Both used the pinned five input tokens. Job 315449 had stopped at the
+  Apptainer version check. The retry checked the exact build record's packaged
+  `1.5.3-3.el8` version and binary digest. Both jobs released their scratch.
 - **First unclosed input boundary:** the full six-shard v2 index is being sealed
   in job 315408. Job 315409 depends on it for physical role staging and reopen.
 
@@ -190,8 +200,42 @@ Missing hop:
 - The GGUF stage now emits request-owned cache, payload transfer, managed
   device buffer and stage timing observations. The installed CPU MiniNDN
   fixture verified these counters in each role and matched its three epochs
-  against the existing oracle on each of two requests. Job 315437 builds
-  the image for this observation-enabled candidate.
+  against the existing oracle on each of two requests. Job 315448 ran the real
+  two-row layer-7 probe using the observation-enabled image on an RTX 6000 Ada.
+  CPU and GPU route records match byte for byte. The GPU maximum relative L2
+  against the independent oracle was `2.10e-7`, the sampled GPU process peak
+  was 520 MiB, both budget rejections produced no output, and the job removed
+  its scratch. These measurements cover the expert probe. The installed PP
+  roles still need full-model resource and correctness records.
+
+- The original metadata shard and all six source headers cover the proposed
+  `cut20` geometry with context 64. Stage0/Stage1 each use 60 routed matrices
+  from the `IQ1_M`, `IQ2_XXS`, and `IQ2_XS` formats. The largest compressed
+  expert triplets are 9,400,320 and 10,229,760 bytes. The largest single
+  FP32 matrix expansion is 47,185,920 bytes. The largest packed attention
+  weights for one layer total 90,496,256 bytes in either role. The Stage1
+  output matrix occupies 455,065,600 bytes. The runner's state reservation
+  formula charges 2,768,920 and 2,703,360 bytes, respectively. These static
+  inputs exclude allocations by GGML, CUDA and the process. Bounds and source
+  identity are in `results/spec273-pinned-role-index.WC2Q7ieD/cut20-budget-lower-bounds.json`.
+
+- Three alternating installed MiniNDN pairs compared `Experimental@8f719e8c`
+  with the CPU `56834a2f` candidate. Qwen hybrid ran two 32-token turns in each
+  boot and passed the unsplit reference. Wan PP passed the native video oracle
+  with 18 actual ORT calls per boot, both with a cold model cache and after
+  reopening it. All 18 boots closed without forced cleanup. Provider receipts
+  used ORT CPU and contained no GGUF counters or stage spans. The respective
+  Requester wall medians were 14.57/14.41 s for Qwen, 16.08/15.86 s for Wan
+  cold and 6.13/6.23 s for Wan warm (baseline/candidate). Qwen's warm decode
+  through terminal completion was 8.72 tokens/s for both. Its warm first token
+  took 0.409/0.436 s. The added wait appears before Provider execution in these
+  samples. The object-key publication phase accounted for part of the delta,
+  and no causal regression was isolated. The first two harness attempts reached
+  a Wan evidence-field mismatch and then a candidate dynamic-loader error.
+  The successful repetition used the actual Wan ORT evidence and a private
+  loader cache for the pinned installed CPU GGML SDK. Results include startup,
+  cache counters and sample ranges in
+  `results/spec273-runtime-work.tH9xeIoN/dense-matched-summary.json`.
 
 ## Gate 3 — all static issues closed
 
@@ -207,9 +251,8 @@ remain prerequisites.
 
 ## Next blocking work
 
-1. Bind the measured runtime image to the final launch inputs, recheck the
-   installed device path on a small fixture, and complete the dense regression
-   checks.
+1. Bind the measured runtime image and the sealed indexes to a rendered launch
+   configuration with both selected roles, resource limits and an oracle policy.
 2. Verify full-file material closures. Capture per-epoch full-vocabulary
    logits and the required typed state from each side. Bind candidate epoch
    and cut tensors to the protected execution lineage as part of comparison.
