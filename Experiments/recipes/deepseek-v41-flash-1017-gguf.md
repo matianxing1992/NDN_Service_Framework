@@ -307,3 +307,18 @@ factory count 129280 first -4.900907 -1.034671 -1.253517
 This matches the direct backend and `GgufLogitsRunner` values. It validates the
 maintained factory boundary, not Provider role/profile selection or T52.
 Evidence: `Experiments/TigerCluster/evidence/t51-ndnsf-factory-probe/`.
+
+### Real expert-cache probe
+
+Job `315217` completed on itiger10. `GgufExpertCache` read expert 0 and expert 383
+from real shard 2:
+
+```
+expert 0 bytes 2580480 first 128 misses 1 hits 0 resident 2580480
+expert 383 bytes 2580480 first 5 misses 1 hits 0 resident 2580480
+```
+
+Both slices match the header-derived 2,580,480-byte stride. Evidence:
+`Experiments/TigerCluster/evidence/t51-expert-cache/`; probe source:
+`NDNSF-DistributedInference/cpp/tools/ndnsf-di-gguf-expert-probe.cpp`. This is
+file/expert supply evidence, not a runner or T52.

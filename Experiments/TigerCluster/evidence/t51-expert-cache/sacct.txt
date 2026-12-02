@@ -1,0 +1,4 @@
+JobID|JobName|NodeList|AllocTRES|State|ExitCode|Elapsed
+315217|ndnsf-gguf-expert|itiger10|billing=4,cpu=4,mem=8G,node=1|COMPLETED|0:0|00:00:02
+315217.batch|batch|itiger10|cpu=4,mem=8G,node=1|COMPLETED|0:0|00:00:02
+315217.extern|extern|itiger10|billing=4,cpu=4,mem=8G,node=1|COMPLETED|0:0|00:00:02
