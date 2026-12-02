@@ -117,6 +117,14 @@ def prepare(output, shards, tool, expected=None):
                                      "ndnsf-di-gguf-material-index-v1")
         if len(material.get("shards", [])) != len(shards):
             fail("GGUF_MATERIAL_SHARD_COUNT")
+        by_path = {row.get("path"): row for row in material.get("shards", [])
+                   if isinstance(row, dict)}
+        for shard in shards:
+            row = expected.get(shard.name)
+            entry = by_path.get(str(shard))
+            if row is not None and entry is not None:
+                if entry.get("sha256") != "sha256:" + row["sha256"]:
+                    fail("GGUF_SHARD_DIGEST_MISMATCH: " + shard.name)
         write_atomic(staging / "material-index.json", material_text)
         run_tool(tool, ["--verify", staging / "material-index.json"])
 

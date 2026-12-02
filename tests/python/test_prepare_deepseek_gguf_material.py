@@ -166,6 +166,12 @@ class GgufMaterialPreparationTest(unittest.TestCase):
         self.assertEqual(receipt["roleMaterials"]["roles"], 126)
         self.assertTrue((output / "material-index.json").is_file())
 
+    def test_expected_digest_mismatch_is_rejected(self):
+        expected = {self.shards[0].name: {"bytes": self.shards[0].stat().st_size,
+                                          "sha256": "f" * 64}}
+        with self.assertRaisesRegex(ValueError, "GGUF_SHARD_DIGEST_MISMATCH"):
+            prepare.prepare(self.root / "digest", self.shards, self.tool, expected)
+
     def test_plan_does_not_write(self):
         output = self.root / "material"
         self.assertEqual(prepare.main(["--native-tool", str(self.tool),
