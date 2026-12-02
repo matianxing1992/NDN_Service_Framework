@@ -1477,3 +1477,109 @@ INT4 打包后的实际形状：
 不支持混合 degree）不同——那两处才是真的没有对应机制。
 
 本轮只做了可行性验证，没有写切分脚本，也没有跑任何部署。
+
+## R2 的制品并不需要预生成（本轮，推翻此前所有判断）
+
+前几轮我一直认为 R2 缺「四路切分的模型制品」，并据此判定它不可行。**这个判断是错的。**
+
+### 真正的数据流
+
+`tensorShardV1` 不是文件哈希，而是**运行时生成的 JSON**。
+`NativeSourcePartitionStrategy.cpp:286-307`：
+
+```cpp
+for (std::size_t rank = 0; rank < geometry.size(); ++rank) {
+  const auto& shard = geometry[rank];
+  ranked.push_back({{"role", plan.roles.at(rank)}, {"axes", NativeJson::array({
+    {{"axis", "conv-output-channel"}, {"begin", shard.outputBegin},
+     {"end", shard.outputEnd}, {"extent", geometry.back().outputEnd}}})}});
+}
+...
+candidate.tensorIdentityByRole[role] = {2, rank, nativeCanonicalJson(NativeJson{
+  {"stage_layout_digest", stageDigest}, {"axes", ranked.at(rank).at("axes")}})};
+```
+
+链路完整是：
+
+```
+splitter 算出的 geometry（每 rank 的 axis begin/end）
+  → ranked 数组
+  → tensorShardV1（含 stage_layout_digest 与 axes 的 JSON）
+  → plan JSON 的 tensor_shard_v1
+  → NativeExecutionPlanJson.cpp:808 读回
+  → NativeCanonicalRolePreparer.cpp:817 传给 contract
+  → configureQwenTpRankSpec 使用
+```
+
+**全程没有外部制品文件，也没有预先生成的哈希。**`artifactsByRole` 用的是
+
+```cpp
+const auto fragment = nativePlanningDigest(wire);
+candidate.artifactsByRole.emplace(role, std::vector<std::string>{fragment});
+```
+
+即**对运行时生成的 wire 求摘要**，同样是派生值。
+
+### 这对 R2 意味着什么
+
+| 之前的判断 | 本轮核实 |
+| --- | --- |
+| 需要 4 路切分的模型制品文件 | **不需要**：`tensorShardV1` 与 artifact 摘要都由几何派生 |
+| 需要预生成 4 个 digest 回填 catalog | **不需要**：`fragmentsByRole`/`artifactsByRole` 在构建 candidate 时生成 |
+| 需要新的制品生产线 | **不需要** |
+
+**R2 的阻塞回到代码侧**：那两处把 `2` 写成常量的断言
+（`native-source-transform.cpp:437`、`NativePlanning.cpp:776`），
+以及 `NativeSourcePartitionStrategy.cpp:306` 里同样硬编码的 `{2, rank, ...}`。
+
+### 修正后的 R2 工作量
+
+三处常量 → `degree`，加上 `tensor_shard_v1` 的生成处使用实际 degree。**全部是现有机制
+的推广，没有新的数据产物。**
+
+### 我此前的判断错在哪
+
+我把 `rank_artifact_digests_by_role`（catalog 里那个字段）当成了「必须来自真实文件」，
+并因此推断需要切分制品。**但我没有一路追到 `NativeSourcePartitionStrategy`**——
+那里显示这些身份是**由 splitter 的几何推导出来的**，不是从文件读的。
+
+Spec 224 里「不能编造 digest」的说法，在它的语境下指的是**不要跳过切分直接填假值**；
+而当前实现是**真的按几何切分**，只是切分发生在 plan 构建期，不在离线制品阶段。
+
+### 一处必须限定的更正
+
+上面引用的 `NativeSourcePartitionStrategy.cpp` 走的是 **conv 布局**
+（`convInputAxis`、`conv-output-channel`），那是 YOLO 一类模型的路径，**Qwen 不走它**。
+
+Qwen 的对应实现在 `native-qwen-tensor-split.cpp:2532-2545`：
+
+```cpp
+rankedAxes.push_back({{"role", list[rank].roleId}, {"axes", NativeJson::array({
+  {{"axis", "ffn-channel"}, {"begin", range.ffnBegin}, {"end", range.ffnEnd},
+   {"extent", shape.ffn}},
+  {{"axis", "kv-group"}, {"begin", range.kvBegin}, {"end", range.kvEnd},
+   {"extent", shape.kvHeads}}}})});
+```
+
+`range` 来自 `planQwenTensorSlices`，**同样是运行时几何，不读文件**。
+并且这一处用的是 `stageDegree`（已是变量），不是字面量 2。
+
+### 关于 `rank_artifact_digests_by_role`
+
+它仍然来自 catalog（`artifactByUnit`），但核实其消费方式后可以确定：
+
+- `ProviderArtifactCache.cpp:65` 只检查它**非空**，并把它放进放置身份；
+- `NativeCanonicalOnnxAssembler.cpp:1300` 比对的是 `manifest.json` 里的同名值；
+- 而 `QwenGenerationSession.cpp:246` 的 `root.put("artifactDigest", spec.artifactDigest)`
+  说明 manifest 里那个值**就是从 spec 复制的**。
+
+**所以它是一个身份标签，在整条链上自洽传递，不校验制品文件内容。**
+这也解释了为何 2 rank 的 catalog 只需两个互不相同的值。
+
+### 修正后的结论
+
+Qwen 侧的 shard 几何与身份都是运行时派生的，**没有离线制品依赖**。R2 的真实阻塞是
+三处把 `2` 固定下来的断言，加上 catalog 需要提供 `degree` 个互不相同的 digest 值。
+**前者的推广是常量替换，后者只需按 degree 生成互异值。**
+
+**本轮只做代码追踪，未改代码、未运行验证。**任何改动仍须实测。
