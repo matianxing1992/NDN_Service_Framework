@@ -1,18 +1,25 @@
 # T52 iTiger pre-submit static gate (2026-12-02)
 
-Candidate baseline: `HEAD` at this record plus the tracked branches documented in
-the recipe. This is a **failed/not-passed** gate, not a launch receipt.
+Candidate runtime source: `56834a2f`. The full-model launch gate is still open.
 
 ## Gate 1 — frozen candidate and launch inputs
 
 - GGUF assets are frozen and sealed at
   `/project/tma1/ndnsf-di/models/deepseek-v41-flash-1017-gsq-rco-65d53bc8`
   (248,834,257,920 bytes, six files, manifest/SHA-256 recorded).
-- The llama.cpp reference runner and `ndnsf-di-gguf-runner` are built, but the
-  **installed NDNSF candidate** for the T52 launcher has not been built or
-  installed. No final application/SIF digest, rendered configuration, role/rank
-  plan, or oracle manifest is frozen.
-- **First unclosed boundary: no installed T52 candidate.**
+- The official 1017 tokenizer and the visible-text prompt are fixed for the
+  initial reference. Its vocabulary, ordered BPE merges and BOS/EOS match
+  the pinned GGUF. The two native tokenizers agree on the five input IDs
+  with implicit BOS disabled. The tokenizer is stored alongside the six
+  source shards. The deployment and independent result policy still have
+  to bind this digest. See the
+  [model recipe](../../recipes/deepseek-v41-flash-1017-gguf.md#tokenizer-and-reference-input).
+- The pinned independent reference builds and starts. Job 315423 produced an
+  installed application image for the CUDA v2 expert probe. Job 315437 builds
+  the runtime with per-epoch work measurements. A final launch configuration,
+  role/rank plan and oracle manifest still have to bind the installed artifacts.
+- **First unclosed input boundary:** the full six-shard v2 index is being sealed
+  in job 315408. Job 315409 depends on it for physical role staging and reopen.
 
 ## Gate 2 — execute the actual call chain
 
@@ -194,9 +201,9 @@ remain prerequisites.
 
 ## Next blocking work
 
-1. Qualify the parent CUDA and NAC SDK closures, build the CUDA GGML base and
-   verify the installed Provider. Qualify expert execution and memory on a
-   device with a small fixture and complete the dense regression checks.
+1. Bind the measured runtime image to the final launch inputs, recheck the
+   installed device path on a small fixture, and complete the dense regression
+   checks.
 2. Verify full-file material closures. Capture per-epoch full-vocabulary
    logits and the required typed state from each side. Bind candidate epoch
    and cut tensors to the protected execution lineage as part of comparison.

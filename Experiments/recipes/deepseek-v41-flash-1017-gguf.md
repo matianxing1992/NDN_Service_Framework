@@ -29,6 +29,31 @@ renaming it into `source/`, then writes `source-manifest.json` and `READY`.
 It intentionally does not download model variants other than the text-only
 `IQ2_XXS` + Engram pair.
 
+## Tokenizer and reference input
+
+For the managed text deployment, use the standalone `tokenizer.json` from
+the [official 1017 source revision](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/tree/08c8657f02291e11b6f6b63e0e16014f8e748518).
+Keep it beside the six-file GGUF source, with its own identity.
+
+| File | SHA-256 |
+| --- | --- |
+| `tokenizer.json` | `c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b` |
+| `tokenizer_config.json` | `6ac8c8dc065ed118161d02dd532749ae3f52c243deac27872134fae2f50d8547` |
+
+Set the deployment's `model.tokenizer` to that file and bind its digest in
+the Requester generation options and oracle policy. Native Provider text
+decoding admits the same digest. The original GGUF metadata and official
+JSON agree on all 129,280 vocabulary positions and 127,741 ordered BPE
+merges. The installed NDNSF tokenizer and pinned llama.cpp vocabulary-only
+entry agreed on English, Chinese, mixed whitespace/UTF-8 and arithmetic
+samples. BOS is 0, EOS is 1, and the short reference uses no implicit BOS.
+
+The initial short text reference uses `The capital of France is`, with
+the exact input IDs `[671, 6102, 294, 8760, 344]`, context 64, greedy
+sampling and at most three new tokens. Use the same IDs in the Requester
+input bundle and llama.cpp reference. Capture the actual output and stop
+condition from both runs.
+
 ## Use
 
 ```bash
