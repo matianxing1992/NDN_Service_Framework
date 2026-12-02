@@ -279,6 +279,7 @@ def test_explicit_core_directory_rejects_dependency_only_base(tmp_path):
     ('NDNSF_SKIP_DEV_PIP_INSTALL=1', 'NDNSF_SKIP_DEV_PIP_INSTALL=0', 'WAF_INSTALL_CONTRACT_MISSING'),
     ('--with-tests', '', 'WAF_INSTALL_CONTRACT_MISSING'),
     (',ndnsf-distributed-repo,', ',', 'WAF_INSTALL_CONTRACT_MISSING'),
+    (',ndnsf-di-gguf-index,', ',', 'GGUF_ARTIFACT_CONTRACT_MISSING'),
     ('%files from builder\n    /opt/ndnsf-stage /opt/ndnsf-candidate', '%files from builder', 'WAF_INSTALL_TRANSFER_MISSING'),
     ('cp -a /opt/ndnsf-candidate/. /opt/ndnsf-di/current/', ':', 'WAF_INSTALL_FINAL_COPY_MISSING'),
 ])

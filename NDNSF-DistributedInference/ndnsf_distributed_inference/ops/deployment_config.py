@@ -378,10 +378,12 @@ def load_deployment(path, *, prepare_only=False):
         validator = runpy.run_path(str(validator_path))
         _read_json(Path(platform['build_record']))
         try:
-            validator['validate'](platform['build_record'], platform['sif'],
-                                  platform['sif_sha256'], purpose='deployment')
+            image = validator['validate'](platform['build_record'], platform['sif'],
+                                          platform['sif_sha256'], purpose='deployment')
         except (validator['BuildRecordError'], OSError) as error:
             _fail('platform.build_record', str(error))
+        if uses_local_gguf(requester_input) and not image['ggufMaterialIndex']:
+            _fail('platform.build_record', 'local GGUF requires the native index in the installed SIF')
         slurm = _object(platform["slurm"], "platform.slurm", {
             "jobName", "partition", "account", "qos", "wallTime", "nodes", "tasksPerNode",
             "cpusPerTask", "memory", "gpu"},

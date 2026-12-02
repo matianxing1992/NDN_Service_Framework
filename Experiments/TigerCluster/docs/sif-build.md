@@ -53,6 +53,13 @@ image preflight before emitting the build record. Preserve the record and final
 SIF digest. Inspect the native output inventory, resolved libraries and runtime
 paths. ABI and inference compatibility require the checks below.
 
+The installed GGUF tool is recorded with its executable digest and ELF
+closure. The packer uses it in the final image to index a small GGUF file
+and reopen that index from a second process. Managed Slurm GGUF deployments
+require this capability in the image's build record. Run full-file sealing
+and role staging as separate preparation steps inside the allocation.
+[GGUF material recipe](../../recipes/deepseek-v41-flash-1017-gguf.md#provider-pipeline-material-configuration)
+
 These checks are necessary but do not establish CUDA model execution. Verify
 the following in order, retaining their separate results:
 

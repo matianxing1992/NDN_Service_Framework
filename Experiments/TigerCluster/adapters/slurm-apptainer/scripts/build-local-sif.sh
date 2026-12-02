@@ -307,6 +307,7 @@ if ! boundary_json=$(python3 "$boundary_validator" --definition "$definition"); 
   exit 4
 fi
 runtime_layout=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("runtimeLayout", ""))' "$boundary_json")
+gguf_index=$(python3 -c 'import json,sys; print(int(json.loads(sys.argv[1]).get("ggufMaterialIndex") is True))' "$boundary_json")
 if [ "$build_only" = 1 ] && [ "$runtime_layout" != installed-v1 ]; then
   echo LOCAL_SIF_BUILD_ONLY_REQUIRES_INSTALLED_LAYOUT >&2
   exit 4
@@ -476,7 +477,7 @@ fi
 # the SIF. Keep the same check for normal builds and retained-rootfs repacks.
 if [ "$runtime_layout" = installed-v1 ]; then
 runtime_exec=("$apptainer_bin" exec --cleanenv --containall --no-mount home,cwd,hostfs,bind-paths "$partial")
-python3 - "$source_seal_sha256" "$base_sif_sha256" "${runtime_exec[@]}" <<'PY'
+python3 - "$source_seal_sha256" "$base_sif_sha256" "$gguf_index" "${runtime_exec[@]}" <<'PY'
 import hashlib
 import json
 from pathlib import PurePosixPath
@@ -485,7 +486,7 @@ import sys
 import tarfile
 import tempfile
 
-source_sha, base_sha, *runtime = sys.argv[1:]
+source_sha, base_sha, gguf_index, *runtime = sys.argv[1:]
 prefix = "/opt/ndnsf-di/current"
 site = "/opt/venv/lib/python3.10/site-packages"
 
@@ -552,6 +553,14 @@ def verify_files(inventory, roots, *, follow_links=False):
 installed = {path: row["installed"] for path, row in ledger["files"].items()}
 require(installed and all(item["runtimePath"] in installed for item in metadata["artifacts"]),
         "missing installed artifacts")
+if gguf_index == "1":
+    path = prefix + "/bin/ndnsf-di-gguf-index"
+    row = installed.get(path, {})
+    receipts = [item for item in metadata["artifacts"] if item.get("runtimePath") == path]
+    require(row.get("kind") == "file" and row.get("mode", 0) & 0o111 and len(receipts) == 1
+            and receipts[0].get("name") == "ggufMaterialIndex"
+            and receipts[0].get("finalSha256") == "sha256:" + row["sha256"],
+            "missing or unsealed GGUF index executable")
 verify_files(installed, (prefix + "/", site + "/"))
 
 require(sdk_inventory["schema"] == "ndnsf-base-sdk-v1" and sdk_inventory["artifacts"],
@@ -578,6 +587,19 @@ PY
     --pwd / --home "$smoke_home:/home/ndnsf-smoke" "$partial")
   "${native_exec[@]}" /opt/ndnsf-di/current/bin/DI_NativeRequester --help
   "${native_exec[@]}" /opt/ndnsf-di/current/bin/DI_NativeArtifactAuthority --help
+  if [ "$gguf_index" = 1 ]; then
+    # One aligned GGUF v3 header with no tensors or metadata exercises the
+    # native parser, file digest and fresh-process reopen in the packed image.
+    printf 'GGUF\003\000\000\000' > "$smoke_home/material.gguf"
+    head -c 24 /dev/zero >> "$smoke_home/material.gguf"
+    index=/opt/ndnsf-di/current/bin/ndnsf-di-gguf-index
+    "${native_exec[@]}" "$index" /home/ndnsf-smoke/material.gguf > "$smoke_home/material-index.json"
+    if [ "$("${native_exec[@]}" "$index" --verify /home/ndnsf-smoke/material-index.json)" != \
+        '{"ok":true,"shards":1}' ]; then
+      echo LOCAL_SIF_GGUF_REOPEN_FAILED >&2
+      exit 4
+    fi
+  fi
 )
 fi
 

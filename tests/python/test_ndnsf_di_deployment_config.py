@@ -4025,6 +4025,23 @@ def _write_tiger_record(root, record):
     (root / 'build-record.json').write_text(json.dumps(record))
 
 
+def test_slurm_gguf_requires_the_packaged_native_index(ops, deployment):
+    parser, _ = ops
+    root, config = deployment
+    _tiger_config(root, config)
+    index, inventory, metadata, _ = configure_gguf_paths(config, root)
+    path = write_config(root, config)
+    with pytest.raises(parser.DeploymentConfigError, match='requires the native index'):
+        parser.load_deployment(path)
+    record = json.loads((root / 'build-record.json').read_text())
+    record['containerNativeBuild']['ggufMaterialIndex'] = True
+    _write_tiger_record(root, record)
+    checked = parser.load_deployment(path)
+    assert checked['requester']['catalog']['source'] == {
+        'gguf_material_index': str(index), 'gguf_role_index': str(inventory),
+        'gguf_metadata_directory': str(metadata)}
+
+
 @pytest.mark.parametrize("gpu_count,gpu_type", [(0, "rtx_6000"), (1, "rtx_6000"), (1, None)])
 def test_prepared_two_node_source_cache_config_enters_installed_slurm_schema(
         ops, deployment, monkeypatch, gpu_count, gpu_type):
