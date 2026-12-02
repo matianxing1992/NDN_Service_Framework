@@ -53,7 +53,9 @@ bool samePreparedAssemblyMetadata(const NativeSelectionRoleV3& prepared,
     prepared.canonicalInitializerDigest == proposed.canonicalInitializerDigest &&
     prepared.adapterDescriptorDigest == proposed.adapterDescriptorDigest &&
     prepared.assemblerDescriptorDigest == proposed.assemblerDescriptorDigest &&
-    prepared.backendAbi == proposed.backendAbi && prepared.nodeIndices == proposed.nodeIndices &&
+    prepared.backendAbi == proposed.backendAbi &&
+    prepared.customOpDomains == proposed.customOpDomains &&
+    prepared.nodeIndices == proposed.nodeIndices &&
     sameAssemblyTensors(prepared.expectedInputs, proposed.expectedInputs) &&
     sameAssemblyTensors(prepared.expectedOutputs, proposed.expectedOutputs) &&
     prepared.precision == proposed.precision && prepared.quantization == proposed.quantization &&

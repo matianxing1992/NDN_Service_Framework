@@ -99,17 +99,33 @@ struct EngramGatherCudaOp : Ort::CustomOpBase<EngramGatherCudaOp, CudaEngramGath
 
 } // namespace
 
+namespace ndnsf::di::deepseek {
+
+void
+addCudaEngramGather(Ort::CustomOpDomain& domain)
+{
+  static EngramGatherCudaOp cudaOp;
+  domain.Add(&cudaOp);
+}
+
+} // namespace ndnsf::di::deepseek
+
+#ifndef NDNSF_DEEPSEEK_COMBINED_CUDA_OPS
 extern "C" OrtStatus* ORT_API_CALL
 RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
 {
-  Ort::InitApi(api->GetApi(ORT_API_VERSION));
-  static EngramGatherCudaOp cudaOp;
-  static Ort::CustomOpDomain domain("ndnsf.deepseek");
-  static bool added = false;
-  if (!added) {
-    domain.Add(&cudaOp);
-    added = true;
+  const auto* ortApi = api->GetApi(ORT_API_VERSION);
+  try {
+    static const auto domain = [ortApi] {
+      Ort::InitApi(ortApi);
+      Ort::CustomOpDomain result("ndnsf.deepseek");
+      ndnsf::di::deepseek::addCudaEngramGather(result);
+      return result;
+    }();
+    return ortApi->AddCustomOpDomain(options, domain);
   }
-  Ort::ThrowOnError(Ort::GetApi().AddCustomOpDomain(options, domain));
-  return nullptr;
+  catch (const std::exception& error) {
+    return ortApi->CreateStatus(ORT_FAIL, error.what());
+  }
 }
+#endif

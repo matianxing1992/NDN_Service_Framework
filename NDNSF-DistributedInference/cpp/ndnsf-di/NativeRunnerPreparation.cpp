@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
+#include <filesystem>
 #include <set>
 #include <stdexcept>
 #include <sstream>
@@ -110,6 +112,24 @@ bindNativeRunnerPreparationContext(NativeModelRunnerSpec& spec,
     throw std::invalid_argument("whole-region runner requires its current sealed step plan");
   }
   if (projection.assemblyContract().adapterId == "deepseek-v41") {
+    const auto& role = projection.assemblyContract();
+    if (!role.quantization.empty() && role.quantization != "none") {
+      // The candidate image owns the native library. A catalog or Selection
+      // may choose the portable ABI but cannot choose local executable bytes.
+      const auto* library = std::getenv("NDNSF_DI_CUSTOM_OPS_LIBRARY");
+      const auto* digest = std::getenv("NDNSF_DI_CUSTOM_OPS_LIBRARY_SHA256");
+      if (library == nullptr || !std::filesystem::path(library).is_absolute() ||
+          digest == nullptr)
+        throw std::invalid_argument("DI_DEEPSEEK_CUDA_LIBRARY_IDENTITY_REQUIRED");
+      const std::string checksum(digest);
+      if (checksum.size() != 71 || checksum.compare(0, 7, "sha256:") != 0 ||
+          !std::all_of(checksum.begin() + 7, checksum.end(), [] (char ch) {
+            return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+          }))
+        throw std::invalid_argument("DI_DEEPSEEK_CUDA_LIBRARY_IDENTITY_INVALID");
+      spec.customOpsLibraryPath = library;
+      spec.customOpsLibraryDigest = checksum;
+    }
     // C5: materialize the facts-derived state successor contract as explicit
     // runner metadata instead of letting the ONNX adapter infer state names from
     // the legacy *_in/*_out convention.  Fixed-shape cursors and window buffers

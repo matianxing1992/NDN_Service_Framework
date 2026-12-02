@@ -10,19 +10,25 @@ ABI in `../deepseek-v41-cuda-kernels.cu`; they contain no second copy of the
 gather or quantized-GEMM math. Kernels run on ORT's CUDA compute stream with
 `CUDAExecutionProvider` and consume device pointers.
 
-The Waf tree does not configure nvcc, so these sources are built with the frozen
-CUDA devel image (glibc 2.31) and installed next to the application; the runner
-loads them through `RegisterCustomOpsLibrary` (see
-`NativeModelRunnerSpec.customOpsLibraryPath`/`customOpsLibraryDigest`).
+The Waf tree does not configure nvcc. Build the combined library in the frozen
+CUDA development image and include it in the same verified application release
+as the Provider. Freezing the target architecture list belongs to that release.
+The quantized DeepSeek Provider takes the absolute installed library path and
+its `sha256:<hex>` from the image's
+`NDNSF_DI_CUSTOM_OPS_LIBRARY` and `NDNSF_DI_CUSTOM_OPS_LIBRARY_SHA256`.
+The runner checks the library before ORT registers it.
 
 ```bash
-apptainer exec --bind <repo> --bind <ort-prefix> <cuda-devel-u20.sif> nvcc \
-  -std=c++17 -arch=sm_89 -shared -Xcompiler -fPIC -I<ort-prefix>/include \
-  -o libdeepseek-quant-cuda-ops.so \
-  deepseek-quant-cuda-custom-ops.cu ../deepseek-v41-cuda-kernels.cu \
-  -L<ort-prefix>/lib -lonnxruntime
+nvcc -std=c++17 -arch=sm_89 -DNDNSF_DEEPSEEK_COMBINED_CUDA_OPS \
+  -shared -Xcompiler -fPIC -I"$ort_prefix/include" \
+  -o libdeepseek-cuda-ops.so \
+  deepseek-quant-cuda-custom-ops.cu engram-gather-cuda-custom-op.cu \
+  ../deepseek-v41-cuda-kernels.cu -L"$ort_prefix/lib" -lonnxruntime
 ```
 
-Verified on itiger06 (RTX 6000 Ada, driver 560.28.03, candidate SIF
+The two original component libraries were verified separately on itiger06
+(RTX 6000 Ada, driver 560.28.03, candidate SIF
 `candidate-spec272-56c85533-seal34b3ec22.sif`): FP8/FP4 256 elements each with
-0 mismatches and EngramGather 24576 elements with 0 mismatches.
+0 mismatches and EngramGather 24576 elements with 0 mismatches. The combined
+source registers those three operators. A complete 1017 graph still needs its
+other operator families and a verified release build.

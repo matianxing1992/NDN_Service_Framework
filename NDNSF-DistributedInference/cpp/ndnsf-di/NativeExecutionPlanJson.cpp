@@ -4636,6 +4636,17 @@ void validateAssemblyEncoding(const NativeSelectionRoleV3& role)
 
 void validateNativeAssembly(const NativeSelectionRoleV3& role)
 {
+  if (role.adapterId == "deepseek-v41" && !role.quantization.empty() &&
+      role.quantization != "none") {
+    constexpr char marker[] = ":kernel-abi:";
+    const auto abi = role.backendAbi.rfind(marker);
+    if (role.backend != "onnxruntime-cuda" ||
+        role.customOpDomains != std::vector<std::string>{"ndnsf.deepseek"} ||
+        abi == 0 || abi == std::string::npos ||
+        !isSha256Digest(role.backendAbi.substr(abi + sizeof(marker) - 1)))
+      throw std::invalid_argument("DI_DEEPSEEK_QUANTIZED_CUDA_ABI_REQUIRED");
+  }
+
   bool ffnPair = false;
   if (!role.sourceTransformV1.empty()) {
     const auto transform = nativeParseJson(role.sourceTransformV1);

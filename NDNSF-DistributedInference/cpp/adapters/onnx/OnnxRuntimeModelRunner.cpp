@@ -746,11 +746,8 @@ makeSessionOptions(const OnnxRuntimeProviderSelection& selection,
   // C15: a plan that names custom kernel domains must have its custom-op library
   // registered before the session is created; a missing library fails here.
   const auto customOpsLibrary = nativeRunnerCustomOpsLibrary(spec);
-  if (!customOpsLibrary.empty()) {
-    void* libraryHandle = nullptr;
-    Ort::ThrowOnError(Ort::GetApi().RegisterCustomOpsLibrary(
-      static_cast<OrtSessionOptions*>(options), customOpsLibrary.c_str(), &libraryHandle));
-  }
+  if (!customOpsLibrary.empty())
+    options.RegisterCustomOpsLibrary(customOpsLibrary.c_str());
   return options;
 }
 

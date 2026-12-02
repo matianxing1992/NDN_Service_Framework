@@ -162,19 +162,32 @@ struct Fp4GemmOp : Ort::CustomOpBase<Fp4GemmOp, Fp4GemmKernel>
 
 } // namespace
 
+#ifdef NDNSF_DEEPSEEK_COMBINED_CUDA_OPS
+namespace ndnsf::di::deepseek {
+void addCudaEngramGather(Ort::CustomOpDomain& domain);
+} // namespace ndnsf::di::deepseek
+#endif
+
 extern "C" OrtStatus* ORT_API_CALL
 RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
 {
-  Ort::InitApi(api->GetApi(ORT_API_VERSION));
-  static Fp8GemmOp fp8;
-  static Fp4GemmOp fp4;
-  static Ort::CustomOpDomain domain("ndnsf.deepseek");
-  static bool added = false;
-  if (!added) {
-    domain.Add(&fp8);
-    domain.Add(&fp4);
-    added = true;
+  const auto* ortApi = api->GetApi(ORT_API_VERSION);
+  try {
+    static const auto domain = [ortApi] {
+      Ort::InitApi(ortApi);
+      static Fp8GemmOp fp8;
+      static Fp4GemmOp fp4;
+      Ort::CustomOpDomain result("ndnsf.deepseek");
+      result.Add(&fp8);
+      result.Add(&fp4);
+#ifdef NDNSF_DEEPSEEK_COMBINED_CUDA_OPS
+      ndnsf::di::deepseek::addCudaEngramGather(result);
+#endif
+      return result;
+    }();
+    return ortApi->AddCustomOpDomain(options, domain);
   }
-  Ort::ThrowOnError(Ort::GetApi().AddCustomOpDomain(options, domain));
-  return nullptr;
+  catch (const std::exception& error) {
+    return ortApi->CreateStatus(ORT_FAIL, error.what());
+  }
 }

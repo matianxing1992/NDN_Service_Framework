@@ -927,12 +927,24 @@ validateGpuExecution(const NativeJson& row, const StatisticsRows& source, unsign
   bool observedEntries = false;
   for (const auto& metrics : row.value("runtimeMetrics", NativeJson::array())) {
     std::set<std::string> observed;
+    std::set<std::string> steps;
     for (const auto& step : metrics.value("stepBackendExecutions", NativeJson::array())) {
       if (step.at("operation") != "CALL_SUBGRAPH") continue;
       observedEntries = true;
-      if (!step.at("completed").get<bool>())
+      const auto entry = step.at("entryId").get<std::string>();
+      const auto stepId = step.at("stepId").get<std::string>();
+      const auto& timing = step.at("identity");
+      if (stepId.empty() || !steps.insert(stepId).second || !observed.insert(entry).second ||
+          step.at("completed") != true || timing.is_null() ||
+          timing.at("completed") != true || timing.at("requestId") != row.at("requestId") ||
+          timing.at("attemptEpoch") != row.at("attemptEpoch") ||
+          timing.at("role") != role || timing.at("providerBootId") != source.boot ||
+          timing.at("sessionId") != metrics.at("lastBackendExecution").at("sessionId") ||
+          timing.at("inferenceEpoch") != metrics.at("inferenceEpoch") ||
+          timing.at("startedSteadyNs") != step.at("startedSteadyNs") ||
+          timing.at("finishedSteadyNs") != step.at("finishedSteadyNs"))
         chainFailure("deployment-gpu-entry-execution");
-      observed.insert(step.at("entryId").get<std::string>());
+      (void)statisticsInterval(timing, "startedSteadyNs", "finishedSteadyNs");
     }
     if (observed != expected)
       chainFailure("deployment-gpu-entry-execution");
@@ -946,7 +958,7 @@ validateGpuExecution(const NativeJson& row, const StatisticsRows& source, unsign
   else {
     std::set<std::string> profiles;
     for (const auto& profile : evidence.entryProfiles) {
-      if (!profileBound(profile.requestId, profile.attemptEpoch))
+      if (profile.requestId != evidence.requestId || profile.attemptEpoch != evidence.attemptEpoch)
         chainFailure("deployment-gpu-entry-profile-binding");
       profiles.insert(profile.entryId);
     }

@@ -677,6 +677,14 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     recipe.at("max_assembled_bytes"), recipe.at("max_nodes")};
   if (entry.recipe.quantization != model.descriptor.quantizationSubtype)
     throw std::invalid_argument("request recipe quantization differs from model identity");
+  if (kernelAbi) {
+    // The custom domain is shared by all DeepSeek kernels. Bind the table
+    // itself to the portable recipe so a different ABI cannot reuse its role.
+    if (entry.recipe.backendAbi.empty())
+      throw std::invalid_argument("DeepSeek kernel ABI requires a base backend ABI");
+    entry.recipe.backendAbi += ":kernel-abi:" +
+      nativePlanningDigest(deepseek::nativeKernelAbiTableJson(*kernelAbi));
+  }
   const auto& publication = root.at("publication");
   // Role-scoped material bundles are sealed by the routes that prepare complete
   // per-role assignments: the canonical ONNX step template and the versioned
@@ -1208,6 +1216,13 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     const auto& splitRoles = split.at("roles").get<std::vector<std::string>>();
     auto requirements = resourceProfilesFromCatalog(split, splitRoles,
                                                     model.descriptor.adapter.backends);
+    if (quantized) {
+      for (const auto& [role, requirement] : requirements) {
+        if (requirement.backends != std::vector<std::string>{"onnxruntime-cuda"})
+          throw std::invalid_argument(
+            "DI_DEEPSEEK_QUANTIZED_CUDA_REQUIRED: " + role);
+      }
+    }
     NativeStateTensorMapping mapping;
     mapping.inputs = root.value("state_inputs", NativeStateTensorMapping::Roles{});
     mapping.outputs = root.value("state_outputs", NativeStateTensorMapping::Roles{});
