@@ -6,7 +6,7 @@
 
 | ID | Status | Depends on | Evidence | Remaining | Updated |
 | --- | --- | --- | --- | --- | --- |
-| [T001](#t001-separate-service-permission-from-di-assignment) | PARTIAL | — | 轻量状态模型 | §T001 授权模型已实现并实证（`f260a07f0`、`5e3b84945`）：三处策略生成器均不写 `service/ROLE/<role>`；单 Provider、PP、TP 三种布局用同一种策略结构各自 COMPLETE 并通过 oracle（3/4 布局）。**未做**：最小 Hybrid 布局（配置不存在，与 T004 R3 同一缺口）。 | 2026-12-02 -06:00
+| [T001](#t001-separate-service-permission-from-di-assignment) | PASS | — | [同一 Controller 授权的布局切换](evidence/t002-warm-tp-attribution.md#t001-同一-controller-授权的布局切换) | 单 Provider、PP、TP、Hybrid 原样复用同一 Controller 二进制、证书、持久身份和策略文件，四种固定布局均通过独立 oracle。移除服务权限在启动时拒绝，两个有效 offer 缺所需 rank 时在 ACK 关闭处拒绝。两条负路径均未执行计算。 | 2026-12-02 12:38 -06:00
 | [T002](#t002-explain-warm-tp-latency-on-the-real-dependency-path) | PASS | T001 | 见 §T002 证据 | §T002 证据见 `evidence/t002-warm-tp-attribution.md`。定位并修复会话缓存容量瓶颈（`DI_ONNX_SESSION_CACHE_CAPACITY`），四轮 TP 暖态首次 COMPLETE（203.51 s），oracle `SPEC217_CPP_DEPLOYMENT_EXECUTION_PASS`。关键路径用逐次 `duration_us` + 并发折减归因：输入获取 7.8 s / 44%、ORT 2.15 s / 12%、其余 7.65 s / 44%。 | 2026-12-02 -06:00
 | [T003](#t003-improve-the-shared-tp-path-and-verify-the-gain) | PARTIAL | T002 | 见 §T003 证据 | 归因完成，**优化目标未达成**。七项独立检查排除浪费（材料、Interest、传输、并发、发起方式、单次成本、ORT 占比）；1 880 次依赖获取的 p50 203 ms 是对端计算而非本地冗余，并发已达 plan 上限 56。**SC-003 的 10% 中位改善在"通用 TP 路径"内无证据支持**，按 SC-003 括注保留实测与瓶颈。 | 2026-12-02 -06:00
 | [T004](#t004-rerun-the-cpu-tp-experiments-after-optimization) | PARTIAL | T003 | 见 §T004 证据 | 复测矩阵 4/7 行完成，四行边界均已用时间戳定位（`565752dcb`、`504c38435`）：**R0** COMPLETE 203.51 s（oracle PASS）、**R5**（10 ms）COMPLETE 319.48 s（1.57×，oracle PASS）、**R4**（10 Mbps）FAILED——预算到期，provider 完成 2 次执行但 requester 收不到 token，指向响应投递；**R6**（0.1% 丢包）FAILED——provider 仅 29 次子图、0 次完成执行，首次 `SVS_PUBLISH_DONE` 后两侧进程内时钟同时冻结在 36.8 s。两者 `active_wall` 分别为 900.98/900.88 s，均与 `timeout_ms` 900 s 吻合。**暂不给出网络敏感性排序**（两行根因不同；`noProgressMs` 600 s 未触发属正常——该预算是依赖取回级，两行都停在等待终态事件）。R1（非等分）/R2（缺 per-rank artifact 生产）/R3（混合 degree）均需改算法或制品能力，未用其他配置代填。 | 2026-12-02 -06:00
@@ -19,7 +19,7 @@
 
 ### T001 Separate service permission from DI assignment
 
-- [ ] T001 修复并验收授权链 (FR-001/002, SC-001).
+- [X] T001 修复并验收授权链 (FR-001/002, SC-001).
   Core/DI/部署配置作为一批处理。复用 scoped registration、Controller 基础服务权限和
   DI 已签名能力/Selection。在已有 Core dispatch fixture 添加服务级注册与旧角色注册
   的独立覆盖。用 Spec182OfferAdmission、Spec182V3Placement、原生 provider handler

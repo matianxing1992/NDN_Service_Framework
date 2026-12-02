@@ -164,6 +164,34 @@ class NativePreparationBoundaryTest(unittest.TestCase):
                             split_catalogs[2]['model']['graph_digest'])
         self.assertEqual(placements, [[0, 0], [0, 1], [0]])
 
+    def test_hybrid_profile_assigns_every_native_rank_and_preserves_workload(self):
+        resources = ROOT / 'Experiments'
+        profile, layout = prepare.load_profile(resources, prepare.HYBRID_PROFILE)
+        baseline, _ = prepare.load_profile(resources, prepare.TP_PROFILE)
+        self.assertEqual(profile['turns'], baseline['turns'])
+        self.assertEqual(profile['rendering'], baseline['rendering'])
+        self.assertEqual(profile['budgets'], baseline['budgets'])
+        recipe = prepare.read_json(resources / 'recipes/qwen3-0.6b-int4.json')['files']
+        options = prepare.read_json(resources / profile['generationOptions'])
+        catalog = prepare.read_json(resources / profile['catalog'])
+        roles = prepare.apply_pipeline_layout(catalog, layout, recipe['canonicalGraph'],
+                                              recipe['canonicalWeights'], options)
+        split = catalog['splitter']
+        first, second = split['roles']
+        self.assertEqual(split['tensor_degrees'], [2, 1])
+        self.assertEqual(dict(zip(roles, layout['stageProviders'])),
+                         {first + '/Tensor/Rank/0': 0, first + '/Tensor/Rank/1': 1,
+                          second + '/Tensor/Rank/0': 2})
+        self.assertEqual(set(split['rank_artifact_digests_by_role']), {first})
+        rank_digests = split['rank_artifact_digests_by_role'][first]
+        self.assertEqual(len(rank_digests), 2)
+        self.assertEqual(len(set(rank_digests + list(split['artifact_digests_by_role'].values()))), 4)
+        self.assertEqual(set(catalog['state_inputs']), {first, second})
+        with self.assertRaisesRegex(ValueError, 'DEPLOYMENT_PROFILE_TENSOR_DEGREES_INVALID'):
+            prepare.apply_pipeline_layout(catalog, dict(layout, tensorDegrees=[True, 1]),
+                                          recipe['canonicalGraph'], recipe['canonicalWeights'],
+                                          options)
+
     def fixture_prefix(self, root):
         prefix = root / 'prefix'
         ledger = dict(schema=1, files={})

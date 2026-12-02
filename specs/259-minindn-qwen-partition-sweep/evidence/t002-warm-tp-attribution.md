@@ -2070,3 +2070,84 @@ R2 里确认**无法凭空生成**的那类身份 —— 但注意：这里的 a
 **这是本轮最重要的进展：R3 从「无机制」变为「三处生成器改动」。**
 
 **本轮未改代码，未构造 Hybrid 配置。**
+
+## T001 同一 Controller 授权的布局切换
+
+基线为 `2cd6e6c4c` 加本分支已安装的部署准备和布局配置。Controller 二进制 SHA-256
+`2eaf57024da566970ad913a040b458af7b0c45525596171bbd26fb693445c60f`，授权域
+`/spec259/authorization`。使用首次 Hybrid 准备产生的同一 `controller-policy.info`，SHA-256
+`c528d93d55bb6bdc9c84962e3837e4cd56f6a69207d5f6aa29a13e74755fdcdf`。后续布局配置引用
+同一个 Controller 凭据目录、密钥环及策略，并在各自信任输入中保留同一 Controller 公开
+证书。每次 MiniNDN 正常停止后才启动下一布局，Requester 和 Provider 的工作根隔离。
+单 Provider、PP、TP 三份派生配置均通过安装版 `cluster check`。
+
+以 `LD_LIBRARY_PATH=/usr/local/lib` 运行现有 C++ 选择器，在隔离 HOME 中通过 34 项。
+包括 `Spec182OfferAdmission`、`ExplicitShardPlacementRequiresAnAdmittedCapability`、
+`RejectForeignSnapshotAndIncompleteRankCover`、`Spec231ValidSignatureDoesNotReplaceServicePermission`、
+`Spec259Authorization`、`RealTargetedProviderRejectsRevokedExecution`、
+`NativeV3ProjectionRejectsWrongPlanOrAttempt`、`ExecutionAttemptAuthorityRejectsOldCancelledAndDuplicateTerminal`
+及 `MissingAndForgedCapabilitiesFailBeforeSelection`。另通过伪造分配、缺失端点 owner、
+运行控制取消与替换选择器。准备器测试 36 项通过。历史 Qwen runner 的 `policy_text` 实际
+调用在固定身份下以单角色和分段角色生成逐字节相同的策略，均无 `/ROLE/` 权限。
+旧独立 `di-core-assignment` 与当前安装 ABI 有未解析符号，未计入通过。
+
+Hybrid 正向运行由安装的 `prepare-native-deployment.py --profile qwen06b-hybrid-cpu-distributed`
+和 `ndnsf-di cluster up` 启动。存储上限 8 GiB，四条接口均观察到 `49us` netem。
+boot `cdbe16663f5243178c1c12e961ba522c`，配置
+`c727ea32c153c61fde33a6c637a488e7ae6e682db6855dbff2c804a162ed6810`。
+所有四轮中三 Provider 分别执行 `Stage/0/Tensor/Rank/0`、`Stage/0/Tensor/Rank/1`、
+`Stage/1/Tensor/Rank/0`。四轮请求墙钟 143.472、9.980、10.196、10.408 s，Requester
+进程 246.714 s，端到端 252.680 s，11 个 actor 及四个 MiniNDN namespace 正常退出。
+四轮 128 个 token 与独立未切分模型一致，前缀 56、112、168、224，checkpoint 认证通过。
+`--require-exact-conversation 32 3 --model-reference` 在完整 KV 私有目录缺失处拒绝。
+该额外数值门未通过。`--require-multi-token --model-reference` 已检查 T001 的固定角色
+分配、实际输出及正常清理。原始回执在 `/var/lib/spec259-t002/t001-auth-hybrid-20261202`。
+
+正向切换的 Controller 公开证书 SHA-256 为
+`493d9b33d4891799a191753b332d8f96c5ffa6de66d85a59e11811f8f0f934d2`，四份配置均引用同一
+证书内容和 Hybrid 创建的 Controller 私有目录。§T001 后续各布局固定为相同的前两轮输入。
+
+| 布局 | boot | 配置 SHA-256 | 两轮 Requester 请求墙钟（进程 CPU） | Requester 进程 / 部署墙钟 | 独立 oracle / 清理 |
+| --- | --- | --- | --- | --- | --- |
+| 单 Provider | `15956a8991dc443da1e0e4d409cba324` | `60f84140390508656311ec42768e2e11d520badc68b51891e22bf07153637` | 102.096 / 4.583 s（0.443 / 0.146 s） | 176.741 / 181.460 s | 两轮 64 token、前缀 56/112，7 个 actor 正常退出 |
+| 分布式 PP | `a297997b5f374d3fa35fc68d404803a5` | `2ba3a105d8c02298a003613dd00315c58550e53bfd254cd82e8d938bc687fb99` | 99.860 / 5.496 s（0.538 / 0.200 s） | 175.087 / 180.155 s | 两轮 64 token、前缀 56/112，9 个 actor 正常退出 |
+| 双 Provider TP | `82cd9502a4ac4c4f95916b810fe3fc5f` | `cabadb1e8b4df4983192aab657d0088205dfce8ebf7adbb9306ed4024ddef303` | 147.398 / 17.265 s（1.085 / 0.450 s） | 233.407 / 238.289 s | 两轮 64 token、前缀 56/112，8 个 actor 正常退出 |
+
+单 Provider 两轮均执行 `Stage/0`。PP 的两个 Provider 分别执行 `Stage/0`、`Stage/1`。
+Hybrid、单 Provider、PP 安全停止后分别回收可重建的 4.5、1.8、3.0 GiB `cache/`，
+保留原始配置、统计、oracle、Repo 和共用 Controller 凭据。
+
+TP 的两个 Provider 分别执行 `Stage/0/Tensor/Rank/0`、`Stage/0/Tensor/Rank/1`。四份
+实际启动配置的策略摘要、Controller 证书摘要和凭据路径相同，前两轮的 64 个 token ID
+逐个相同。每次正常重启由 `ServiceController` 在共用持久状态上创建新的运行代际。
+验证安全停止后，回收 TP 的可重建 `cache/` 和已由后续运行替代的单 Provider/PP Repo。
+原始配置、统计和 oracle 保留，旧 Repo 可从相同模型清单经安装版准备和发布入口重新生成。
+
+### T001 拒绝路径
+
+无服务权限的真实部署保留 Provider 的 Probe 权限，只去掉推理服务授权。安装版配置预检通过，
+boot `55e71a8242ad4aa0bb0031d05b01fbcd`，配置
+`835a588e975b05c7bb2e2b843633f73258a4e3ff951da2b10a511e5d4587dff8`。Provider 只收到
+Probe 权限，120 s 内未获推理权限，原生可用性门返回 `provider permission or request decryption
+not ready`，流程在 `CHILD_EXIT:provider-0:2` 停止。端到端 124.732 s，Requester 未启动，
+没有请求、Selection 或 ORT 调用统计，已启 actor/namespace 均无强制清理。
+这条边界是部署可用性。真实签名 ACK 已有 `Spec231ValidSignatureDoesNotReplaceServicePermission`
+回归验证，撤销后没有入选或执行副作用。
+
+有权限但无所需 rank 的部署复用同一 Controller。只把 Provider-1 的本地角色注册从 rank 1
+改为 rank 0，Requester 仍要求每个 Provider 各执行一个固定 rank。boot
+`912a787b12d84fe69db3ae2bed817fa1`，配置
+`16b95ba18f2301d0114c2e52dc96fc71778112ca54a55a60abde4d7495d44761`。两个 Provider
+均产生 offer，Requester 在 `ACK_CLOSED` 时已收到两个候选，原生 planner 返回
+`DI_NATIVE_NO_FEASIBLE_CANDIDATE`。Requester 70.412 s（部署 74.168 s）退出，统计显示
+`completed=false` 且无 plan digest。没有 Selection、Provider 请求统计或 ORT 执行。
+8 个进程与两个 namespace 已退出，无强制清理。Ops 首次保留 `needs_closeout`，已用同一
+配置执行 `ndnsf-di cluster down --timeout 60`，确认 `STOPPED` 且 `needs_closeout=false`。
+
+| T001 静态复核范围 | 覆盖 |
+| --- | --- |
+| 生产入口与调用方 | 安装准备脚本、Ops `cluster`、Controller 按身份授权、DI Selector 固定角色分配。 |
+| 实现和 wire | `policy_text` 只写服务授权，`NativeQwenLayerSplit` 的逐段 degree/展开 rank 在实际 Provider 回执验证，使用既有签名 wire。 |
+| 测试与 oracle | 34 项 C++、36 项准备器测试、历史策略入口等值检查、四种布局的独立输出 oracle 和两条安装版拒绝路径。 |
+| 构建/安装闭包 | Waf 安装 Hybrid profile 和拓扑，安装脚本公开入口，已装准备器验证文件摘要并启动。 |
+| 迁移与证据 | 旧 PP/单角色默认行为、显式 rank 分配以及旧角色权限边界均已覆盖，损坏的旧测试二进制不计入结果。 |

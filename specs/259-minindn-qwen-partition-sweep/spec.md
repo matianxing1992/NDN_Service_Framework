@@ -1,6 +1,6 @@
 # Feature Specification: DI Service Authorization and General Tensor-Parallel Optimization
 
-**Feature**: 259 | **Branch**: spec259 | **Date**: 2026-12-01 | **Status**: Partial — delivered with recorded gaps
+**Feature**: 259 | **Branch**: spec259 | **Date**: 2026-12-01 | **Status**: In progress
 
 ## Motivation
 
@@ -72,8 +72,8 @@ INT4 或固定 rank 数选择专用快路径。
 
 | 需求 | 状态 | 依据 |
 | --- | --- | --- |
-| **FR-001** 按身份与服务授权，不再编码布局 | **达成** | 三处策略生成器不写 `service/ROLE/<role>`；单 Provider、PP、TP 三种布局用同一种策略结构各自 COMPLETE 且 oracle PASS（`f260a07f0`、`5e3b84945`）。未做：最小 Hybrid（无布局定义） |
-| **FR-002** 只执行签名且受选绑定的分配 | **达成** | 四轮 TP 的 `NDNSF_DI_NATIVE_SELECTION_COMMITTED` 与 `attemptEpoch` 逐轮核对；oracle 校验 selection/plan digest 一致性 |
+| **FR-001** 按身份与服务授权，不再编码布局 | **达成** | 单 Provider、PP、TP、Hybrid 用字节相同的策略和同一 Controller 安装版、证书及持久身份执行，独立 oracle 通过。移除服务权限时 Provider 可用性门拒绝，未启动 Requester。 |
+| **FR-002** 只执行签名且受选绑定的分配 | **达成** | 四种布局的实际 Provider 分配与固定计划一致。两个已签名 offer 无法覆盖 rank 时，请求在 `ACK_CLOSED` 被拒绝，未进入计算。聚焦测试覆盖签名、能力、绑定、撤销与 attempt。 |
 | **FR-003** 拆出请求控制、预填充、解码、收尾并归因 | **达成** | 用逐次 `duration_us` + 并发折减给出暖态分解：输入获取 7.8 s / 44%、ORT 2.15 s / 12%、其余 7.65 s / 44% |
 | **FR-004** 按复测的主瓶颈修复共享 TP 路径 | **部分** | 已修复会话缓存容量瓶颈（`DI_ONNX_SESSION_CACHE_CAPACITY`），使四轮 TP 首次 COMPLETE。**未达成**：10% 中位改善——七项独立检查证明「通用 TP 路径」内无可优化位置 |
 | **FR-005** 独立模型参考 + 真实跨 Provider 通路验证正确性 | **达成** | `providerLogitsMaxAbsoluteError = 0.0`，`checkpointAuthentication = VERIFIED`（`09ed3c6b4`） |
@@ -86,7 +86,7 @@ INT4 或固定 rank 数选择专用快路径。
 | SC-003 的 10% 中位改善 | **无可优化位置** | 1 880 次依赖获取 p50 203 ms 是对端计算；并发已达 plan 上限 56；无 candidate 可配对 |
 | R1（3:1 非等分） | 算法 | `native-qwen-tensor-split.cpp:134-143` 的 `checkedPart` 强制等分 |
 | R2（4 rank） | 算法 + 制品 | `NativePlanning.cpp:776` 显式只接受 two-rank；另需 4 路切分产物 |
-| R3 / Hybrid | 算法 | splitter 的 degree 是每次 plan 的单一标量，无法按 stage 混合 |
+| R3 / Hybrid | 性能配对 | 已验证 `[2, 1]` 布局的三个执行角色、跨段交接和四轮输出。T004 仍需优化前后配对。 |
 
 四者都不是配置或执行问题。R2 的制品缺口在 Spec 224 里也未解决
 （`specs/224-tensor-parallel/evidence/implementation.md` 记录同一阻塞）。

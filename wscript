@@ -1339,6 +1339,7 @@ def build(bld):
             'Experiments/fixtures/native-deployment/qwen06b-generation-options.json',
             'Experiments/fixtures/native-deployment/two-provider.conf',
             'Experiments/fixtures/native-deployment/three-node-pipeline.conf',
+            'Experiments/fixtures/native-deployment/four-provider.conf',
             'Experiments/recipes/qwen3-0.6b-int4.json',
             'Experiments/recipes/qwen3-4b-q4f16.json',
             'Experiments/recipes/qwen36-27b-fp16-text.json',

@@ -36,6 +36,7 @@ NATIVE_PROGRAMS = ("App_ServiceController", "DI_NativeArtifactAuthority", "DI_Na
                    "di-native-provider", "DistributedRepoServer", "ndnsf-identity-check",
                    "ndnsf-di-tokenize-input", "ndnsf-di")
 TP_PROFILE = "qwen06b-tp-cpu"
+HYBRID_PROFILE = "qwen06b-hybrid-cpu-distributed"
 PIPELINE_PROFILES = ("qwen06b-pp-cpu-colocated", "qwen06b-pp-cpu-distributed",
                      "qwen06b-single-cpu")
 PIPELINE_PROFILE_FILE = "profiles/qwen06b-pp-cpu.json"
@@ -255,9 +256,10 @@ def load_profile(resources, name):
     layout = variants["profiles"][name]
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", layout.get("planningGraphDigest", "")):
         raise ValueError("DEPLOYMENT_PIPELINE_GRAPH_DIGEST_INVALID")
-    turns = variants["turnCount"]
+    turns = layout.get("turnCount", variants["turnCount"])
     profile["id"] = name
-    profile["budgets"]["storageBytes"] = variants["storageBytes"]
+    if name != HYBRID_PROFILE:
+        profile["budgets"]["storageBytes"] = variants["storageBytes"]
     profile["turns"] = profile["turns"][:turns]
     for field in ("inputTokens", "maxNewTokens", "expectedCommittedPrefix"):
         profile["rendering"][field] = profile["rendering"][field][:turns]
@@ -645,16 +647,31 @@ def apply_pipeline_layout(catalog, layout, graph_row, weight_row, generation_opt
     resource_ceiling = split["resources_by_role"][base_role]
     # These identities name a source-bound role, not the assembled ONNX bytes.
     # The native preparer admits the graph and actual initializer digests.
-    artifacts = {role: digest(json.dumps([
-        graph_row["sha256"], weight_row["sha256"], catalog["recipe"]["artifact_profile_digest"],
-        layer_range], separators=(",", ":")).encode())
-        for role, layer_range in zip(roles, ranges)}
-    split.update(roles=roles, layer_ranges=ranges, tensor_degrees=[1] * len(roles),
+    # A layout may raise individual stages above degree one. Absent the field every stage
+    # stays single-rank, so the existing pipeline profiles are unchanged.
+    degrees = layout.get("tensorDegrees")
+    if degrees is None:
+        degrees = [1] * len(roles)
+    if (not isinstance(degrees, list) or len(degrees) != len(roles) or
+            any(type(degree) is not int or not 1 <= degree <= 1024 for degree in degrees)):
+        raise ValueError("DEPLOYMENT_PROFILE_TENSOR_DEGREES_INVALID")
+    stage_inputs = [[graph_row["sha256"], weight_row["sha256"],
+                     catalog["recipe"]["artifact_profile_digest"], layer_range]
+                    for layer_range in ranges]
+    artifacts = {role: digest(json.dumps(parts, separators=(",", ":")).encode())
+                 for role, parts in zip(roles, stage_inputs)}
+    split.update(roles=roles, layer_ranges=ranges, tensor_degrees=degrees,
                  artifact_digests_by_role=artifacts,
                  weight_bytes_by_role=dict.fromkeys(roles, weight_row["bytes"]),
                  resources_by_role=dict.fromkeys(roles, resource_ceiling),
                  input_ingress_role=roles[0], result_egress_role=roles[-1])
-    del split["rank_artifact_digests_by_role"]
+    split.pop("rank_artifact_digests_by_role", None)
+    if any(degree > 1 for degree in degrees):
+        # The degree changes which slice a given rank owns.
+        split["rank_artifact_digests_by_role"] = {
+            role: [digest(json.dumps(parts + [degree, rank], separators=(",", ":")).encode())
+                   for rank in range(degree)]
+            for role, parts, degree in zip(roles, stage_inputs, degrees) if degree > 1}
     # The TP fixture's stage map describes the rank boundary. The generation
     # options carry the frozen source tensor names for all 28 layers.
     for field, source, semantic in (("state_inputs", "stateInputNames", "past"),
@@ -672,6 +689,9 @@ def apply_pipeline_layout(catalog, layout, graph_row, weight_row, generation_opt
                     bindings["{}_{}.{}".format(semantic, kind, layer)] = [name]
             role_map[role] = bindings
         catalog[field] = role_map
+    if any(degree > 1 for degree in degrees):
+        return [f"{role}/Tensor/Rank/{rank}" for role, degree in zip(roles, degrees)
+                for rank in range(degree)]
     return roles
 
 
@@ -1499,6 +1519,8 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
                    runtimeBackend="onnxruntime",
                    plannerKind=local_projection["plannerKind"] if local_projection is not None
                        else "native-qwen-tensor-parallel" if tensor_parallel
+                       else "native-qwen-hybrid" if layout is not None and
+                           any(degree > 1 for degree in splitter["tensor_degrees"])
                        else "native-qwen-layer",
                    roles=roles, dependencies=[])
     plan_path, service_manifest = inputs / "plan.json", inputs / "service-manifest.json"
@@ -1749,7 +1771,8 @@ def interrupted(signum, frame):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     profiles = parser.add_mutually_exclusive_group(required=True)
-    profiles.add_argument("--profile", choices=(TP_PROFILE, *PIPELINE_PROFILES, *WIRED_VARIANTS))
+    profiles.add_argument("--profile", choices=(TP_PROFILE, *PIPELINE_PROFILES,
+                                               HYBRID_PROFILE, *WIRED_VARIANTS))
     profiles.add_argument("--profile-file", type=Path,
                           help="committed inputs for an explicit two-provider Slurm deployment")
     profiles.add_argument("--local-profile-file", type=Path,
@@ -1813,6 +1836,8 @@ def main(argv=None):
             extra = (WIRED_PROFILE, "Topology/spec270-wired-star.conf",
                      WIRED_FULL_CATALOG if args.profile == WIRED_SINGLE
                      else "fixtures/native-deployment/qwen06b-pp14-catalog.json")
+        elif args.profile == HYBRID_PROFILE:
+            extra = ("fixtures/native-deployment/four-provider.conf",)
         if args.slurm_image_tools:
             resources = Path(__file__).resolve().parent
             receipt = check_slurm_image_inputs(placement, resources, env)
@@ -1834,7 +1859,7 @@ def main(argv=None):
         else:
             recipe = read_json(resources / "recipes/qwen3-0.6b-int4.json")
         assets = validate_manifest(args.asset_manifest, recipe)
-        if extra:
+        if args.profile in WIRED_VARIANTS:
             profile = read_json(contained_file(resources, WIRED_PROFILE))
             layout = None
             profile.update(id=args.profile, catalog=profile.pop("catalogs")[args.profile])
