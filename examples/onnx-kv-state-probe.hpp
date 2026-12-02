@@ -115,6 +115,7 @@ public:
   {
     if (!wantsOutput(context, sample.inputName) ||
         (sample.elementType != "float32" && sample.elementType != "float16" &&
+         sample.elementType != "bfloat16" &&
          sample.elementType != "int64" && sample.elementType != "int32" &&
          sample.elementType != "bool"))
       throw std::invalid_argument("invalid qualification output");
@@ -182,6 +183,7 @@ private:
           sample.indices.size() != sample.values.size())
         throw std::invalid_argument("qualification KV sample bound exceeded");
       if (sample.elementType != "float32" && sample.elementType != "float16" &&
+          sample.elementType != "bfloat16" &&
           sample.elementType != "int64" && sample.elementType != "int32" &&
           !(logits && sample.elementType == "bool"))
         throw std::invalid_argument("unsupported qualification KV sample type");

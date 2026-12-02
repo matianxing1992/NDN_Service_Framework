@@ -126,9 +126,33 @@ fp4GemmKernel(const unsigned char* a, const unsigned char* b,
   out[row * n + column] = sum;
 }
 
-// C12: BF16 rank reduction without a host floating-point fallback. Each output
-// element is the exact float sum of the ranks' bf16 contributions, emitted as
-// bf16; the partial count is bounded so the pointer table stays bounded too.
+// Official expert linear: FP8 [M,K] activations times FP4 [N,K] weights.
+__global__ void
+fp8Fp4LinearKernel(const unsigned char* activations, const unsigned char* weights,
+                   const unsigned char* activationScales, const unsigned char* weightScales,
+                   __nv_bfloat16* output, std::uint64_t rows, std::uint64_t columns,
+                   std::uint64_t inner)
+{
+  const auto row = static_cast<std::uint64_t>(blockIdx.y);
+  const auto column = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (row >= rows || column >= columns)
+    return;
+  const auto blocks = inner / 32;
+  float sum = 0.0f;
+  for (std::uint64_t block = 0; block < blocks; ++block) {
+    float partial = 0.0f;
+    for (std::uint64_t offset = 0; offset < 32; ++offset) {
+      const auto k = block * 32 + offset;
+      partial += decodeE4M3(activations[row * inner + k]) *
+                 decodeE2M1(nibbleAt(weights, column * inner + k));
+    }
+    sum += partial * decodeUE8M0(activationScales[row * blocks + block]) *
+           decodeUE8M0(weightScales[column * blocks + block]);
+  }
+  output[row * columns + column] = __float2bfloat16(sum);
+}
+
+// C12: BF16 rank reduction without a host floating-point fallback.
 __global__ void
 bf16RankSumKernel(const __nv_bfloat16* const* partials, __nv_bfloat16* output,
                   std::uint64_t elements, std::uint32_t ranks)
@@ -234,6 +258,28 @@ ndnsf_deepseek_fp8_gemm_cuda(const unsigned char* a, const unsigned char* b,
     return cudaErrorInvalidValue;
   const auto grid = dim3(static_cast<unsigned>((n + 31) / 32), static_cast<unsigned>(m));
   fp8GemmKernel<<<grid, 32, 0, stream>>>(a, b, aScales, bScales, out, m, n, k);
+  return cudaGetLastError();
+}
+
+cudaError_t
+ndnsf_deepseek_fp8_fp4_linear_cuda(const unsigned char* activations, const unsigned char* weights,
+                                  const unsigned char* activationScales,
+                                  const unsigned char* weightScales, void* output,
+                                  std::uint64_t rows, std::uint64_t columns,
+                                  std::uint64_t inner, cudaStream_t stream)
+{
+  constexpr unsigned THREADS = 32;
+  const auto columnBlocks = columns / THREADS + (columns % THREADS != 0);
+  if (activations == nullptr || weights == nullptr || activationScales == nullptr ||
+      weightScales == nullptr || output == nullptr || rows == 0 || rows > 65535 ||
+      columnBlocks == 0 || columnBlocks > INT32_MAX || inner == 0 || inner % 32 != 0 ||
+      inner > UINT64_MAX / rows || inner > UINT64_MAX / columns ||
+      columns > UINT64_MAX / rows)
+    return cudaErrorInvalidValue;
+  const dim3 grid(static_cast<unsigned>(columnBlocks), static_cast<unsigned>(rows));
+  fp8Fp4LinearKernel<<<grid, THREADS, 0, stream>>>(
+    activations, weights, activationScales, weightScales,
+    static_cast<__nv_bfloat16*>(output), rows, columns, inner);
   return cudaGetLastError();
 }
 

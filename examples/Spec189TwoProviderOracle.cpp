@@ -26,12 +26,14 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <optional>
 #include <regex>
@@ -1115,7 +1117,7 @@ std::uint64_t
 deepSeekElementWidth(const std::string& dtype)
 {
   if (dtype == "float32") return 4;
-  if (dtype == "float16") return 2;
+  if (dtype == "float16" || dtype == "bfloat16") return 2;
   if (dtype == "int64") return 8;
   if (dtype == "int32") return 4;
   if (dtype == "bool") return 1;
@@ -1575,6 +1577,35 @@ deepSeekErrorText(double value)
   return text.str();
 }
 
+float
+deepSeekReferenceFloat(const std::uint8_t* data, const std::string& dtype)
+{
+  const auto raw = static_cast<std::uint32_t>(data[0]) |
+                   (static_cast<std::uint32_t>(data[1]) << 8);
+  std::uint32_t bits = 0;
+  if (dtype == "float32") {
+    bits = raw | (static_cast<std::uint32_t>(data[2]) << 16) |
+           (static_cast<std::uint32_t>(data[3]) << 24);
+  }
+  else if (dtype == "bfloat16") {
+    bits = raw << 16;
+  }
+  else {
+    const auto exponent = (raw >> 10) & 0x1f;
+    const auto fraction = raw & 0x3ff;
+    if (exponent == 0x1f)
+      return std::numeric_limits<float>::quiet_NaN();
+    const auto magnitude = exponent == 0
+      ? std::ldexp(static_cast<float>(fraction), -24)
+      : std::ldexp(static_cast<float>(1024 + fraction), static_cast<int>(exponent) - 25);
+    return (raw & 0x8000) != 0 ? -magnitude : magnitude;
+  }
+  float value;
+  static_assert(sizeof(value) == sizeof(bits));
+  std::memcpy(&value, &bits, sizeof(value));
+  return value;
+}
+
 void
 deepSeekCompareTensor(const std::string& context, const DeepSeekReferenceTensor& expected,
                       const std::uint8_t* data, const DeepSeekCapturedTensor& observed,
@@ -1613,21 +1644,23 @@ deepSeekCompareTensor(const std::string& context, const DeepSeekReferenceTensor&
     return;
   }
   comparison.uncomparedStateElements += expected.elements - compareElements;
-  if (expected.dtype != "float32" && expected.dtype != "int64" &&
+  const bool floating = expected.dtype == "float32" || expected.dtype == "float16" ||
+                        expected.dtype == "bfloat16";
+  if (!floating && expected.dtype != "int64" &&
       expected.dtype != "int32" && expected.dtype != "bool") {
     structural("reference-dtype:" + context);
     return;
   }
+  const auto width = deepSeekElementWidth(expected.dtype);
   for (std::size_t index = 0; index < compareElements; ++index) {
     const auto actual = observed.values[index];
     if (!std::isfinite(actual)) {
       elementFailure("nonfinite-observation:" + context);
       continue;
     }
-    if (expected.dtype == "float32") {
-      float stored = 0;
-      std::memcpy(&stored, data + index * sizeof(stored), sizeof(stored));
-      const auto reference = static_cast<double>(stored);
+    if (floating) {
+      const auto reference = static_cast<double>(
+        deepSeekReferenceFloat(data + index * width, expected.dtype));
       if (!std::isfinite(reference)) {
         elementFailure("nonfinite-reference:" + context);
         continue;
@@ -3195,7 +3228,7 @@ validateIndependentDeepSeekDeployment(
             deepSeekShapeElements(parsed.shape, parsed.rawName) !=
               tensor.at("values").size())
           deepSeekFailure("independent-capture-shape:" + parsed.rawName);
-        if (parsed.dtype != "float32" && parsed.dtype != "float16" &&
+        if (parsed.dtype != "float32" && parsed.dtype != "float16" && parsed.dtype != "bfloat16" &&
             parsed.dtype != "int64" && parsed.dtype != "int32" &&
             !(parsed.dtype == "bool" && !stateChannel))
           deepSeekFailure("independent-capture-dtype:" + parsed.rawName);

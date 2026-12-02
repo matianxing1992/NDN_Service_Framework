@@ -23,6 +23,9 @@ cudaError_t ndnsf_deepseek_fp4_gemm_cuda(const unsigned char*, const unsigned ch
                                          const unsigned char*, const unsigned char*, float*,
                                          std::uint64_t, std::uint64_t, std::uint64_t,
                                          cudaStream_t);
+cudaError_t ndnsf_deepseek_fp8_fp4_linear_cuda(
+  const unsigned char*, const unsigned char*, const unsigned char*, const unsigned char*,
+  void*, std::uint64_t, std::uint64_t, std::uint64_t, cudaStream_t);
 }
 
 namespace {
@@ -160,6 +163,61 @@ struct Fp4GemmOp : Ort::CustomOpBase<Fp4GemmOp, Fp4GemmKernel>
   }
 };
 
+struct Fp8Fp4LinearKernel
+{
+  Fp8Fp4LinearKernel(const OrtApi&, const OrtKernelInfo*) {}
+
+  void
+  Compute(OrtKernelContext* context) const
+  {
+    Ort::KernelContext ctx(context);
+    const auto activations = ctx.GetInput(0);
+    const auto weights = ctx.GetInput(1);
+    const auto activationScales = ctx.GetInput(2);
+    const auto weightScales = ctx.GetInput(3);
+    const auto a = activations.GetTensorTypeAndShapeInfo().GetShape();
+    const auto w = weights.GetTensorTypeAndShapeInfo().GetShape();
+    requireShape(a.size() == 2 && w.size() == 2 && a[0] > 0 && a[0] <= 65535 &&
+                 a[1] > 0 && a[1] % 32 == 0 && w[0] > 0 && w[1] == a[1] / 2,
+                 "FP8/FP4 linear expects A [M,K] and weights [N,K/2]");
+    const auto blocks = a[1] / 32;
+    requireShape(activationScales.GetTensorTypeAndShapeInfo().GetShape() ==
+                   std::vector<std::int64_t>{a[0], blocks} &&
+                 weightScales.GetTensorTypeAndShapeInfo().GetShape() ==
+                   std::vector<std::int64_t>{w[0], blocks},
+                 "FP8/FP4 linear requires one UE8M0 scale per row and 32 K elements");
+    auto output = ctx.GetOutput(0, std::vector<std::int64_t>{a[0], w[0]});
+    const auto status = ndnsf_deepseek_fp8_fp4_linear_cuda(
+      activations.GetTensorData<std::uint8_t>(), weights.GetTensorData<std::uint8_t>(),
+      activationScales.GetTensorData<std::uint8_t>(), weightScales.GetTensorData<std::uint8_t>(),
+      output.GetTensorMutableData<Ort::BFloat16_t>(), a[0], w[0], a[1],
+      static_cast<cudaStream_t>(ctx.GetGPUComputeStream()));
+    if (status != cudaSuccess)
+      throw std::runtime_error(std::string("FP8/FP4 linear launch failed: ") +
+                               cudaGetErrorString(status));
+  }
+};
+
+struct Fp8Fp4LinearOp : Ort::CustomOpBase<Fp8Fp4LinearOp, Fp8Fp4LinearKernel>
+{
+  void* CreateKernel(const OrtApi& api, const OrtKernelInfo* info) const
+  {
+    return new Fp8Fp4LinearKernel(api, info);
+  }
+  const char* GetName() const { return "FP8FP4Linear"; }
+  const char* GetExecutionProviderType() const { return "CUDAExecutionProvider"; }
+  size_t GetInputTypeCount() const { return 4; }
+  ONNXTensorElementDataType GetInputType(size_t) const
+  {
+    return ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+  }
+  size_t GetOutputTypeCount() const { return 1; }
+  ONNXTensorElementDataType GetOutputType(size_t) const
+  {
+    return ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
+  }
+};
+
 } // namespace
 
 #ifdef NDNSF_DEEPSEEK_COMBINED_CUDA_OPS
@@ -177,9 +235,11 @@ RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
       Ort::InitApi(ortApi);
       static Fp8GemmOp fp8;
       static Fp4GemmOp fp4;
+      static Fp8Fp4LinearOp mixed;
       Ort::CustomOpDomain result("ndnsf.deepseek");
       result.Add(&fp8);
       result.Add(&fp4);
+      result.Add(&mixed);
 #ifdef NDNSF_DEEPSEEK_COMBINED_CUDA_OPS
       ndnsf::di::deepseek::addCudaEngramGather(result);
 #endif

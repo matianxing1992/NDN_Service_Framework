@@ -894,6 +894,7 @@ sampleKvState(const Ort::Value& value, const std::string& inputName, bool comple
   switch (info.GetElementType()) {
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT: sample.elementType = "float32"; width = 4; break;
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16: sample.elementType = "float16"; width = 2; break;
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16: sample.elementType = "bfloat16"; width = 2; break;
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64: sample.elementType = "int64"; width = 8; break;
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32: sample.elementType = "int32"; width = 4; break;
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL: sample.elementType = "bool"; width = 1; break;
@@ -915,6 +916,13 @@ sampleKvState(const Ort::Value& value, const std::string& inputName, bool comple
     throw std::runtime_error("missing qualification KV allocation");
   if (completeSmallState && count > MAX_COMPLETE_ONNX_KV_ELEMENTS)
     throw std::runtime_error("complete qualification tensor exceeds element bound");
+  std::vector<std::uint8_t> hostCopy;
+  if (cuda && completeSmallState) {
+    hostCopy.resize(count * width);
+    if (cuda->memcpy(hostCopy.data(), source, hostCopy.size(), cudaMemcpyDeviceToHost) != 0)
+      throw std::runtime_error("qualification KV tensor CUDA copy failed");
+    source = hostCopy.data();
+  }
   const auto points = completeSmallState ? count : std::min<std::size_t>(16, count);
   sample.indices.reserve(points);
   sample.values.reserve(points);
@@ -922,7 +930,7 @@ sampleKvState(const Ort::Value& value, const std::string& inputName, bool comple
     const auto index = points == 1 ? 0 :
       ((count - 1) / (points - 1)) * i + ((count - 1) % (points - 1)) * i / (points - 1);
     std::array<std::uint8_t, 8> bytes{};
-    if (cuda) {
+    if (cuda && !completeSmallState) {
       if (cuda->memcpy(bytes.data(), source + index * width, width, cudaMemcpyDeviceToHost) != 0)
         throw std::runtime_error("qualification KV scalar CUDA copy failed");
     }
@@ -936,6 +944,11 @@ sampleKvState(const Ort::Value& value, const std::string& inputName, bool comple
     }
     else if (sample.elementType == "float16") {
       Ort::Float16_t scalar;
+      std::memcpy(&scalar, bytes.data(), sizeof(scalar));
+      number = scalar.ToFloat();
+    }
+    else if (sample.elementType == "bfloat16") {
+      Ort::BFloat16_t scalar;
       std::memcpy(&scalar, bytes.data(), sizeof(scalar));
       number = scalar.ToFloat();
     }

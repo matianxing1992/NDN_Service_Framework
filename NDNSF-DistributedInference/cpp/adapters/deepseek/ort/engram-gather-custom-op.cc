@@ -7,9 +7,12 @@
 #define ORT_API_MANUAL_INIT
 #include <onnxruntime_cxx_api.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -47,39 +50,39 @@ struct EngramGatherKernel
     const auto indicesInfo = indices.GetTensorTypeAndShapeInfo();
     const auto tableInfo = table.GetTensorTypeAndShapeInfo();
     const auto shape = indicesInfo.GetShape();
-    if (shape.size() < 2 || shape.back() != 24)
+    if (shape.size() < 2 || shape.back() != 24 ||
+        std::any_of(shape.begin(), shape.end(), [] (auto extent) { return extent <= 0; }))
       throw std::runtime_error("EngramGather expects indices [...,24]");
     if (tableInfo.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8)
       throw std::runtime_error("EngramGather expects a uint8 encoded table");
-    std::size_t tokens = 1;
-    for (std::size_t index = 0; index + 1 < shape.size(); ++index) {
-      if (shape[index] <= 0)
-        throw std::runtime_error("EngramGather token dimension is unknown");
-      tokens *= static_cast<std::size_t>(shape[index]);
-    }
+    const auto count = indicesInfo.GetElementCount();
+    if (count == 0 || count % 24 != 0 ||
+        count > std::numeric_limits<std::size_t>::max() / (256 * sizeof(Ort::BFloat16_t)))
+      throw std::runtime_error("EngramGather output extent is invalid");
     const auto* indicesData = indices.GetTensorData<std::int64_t>();
     const auto* tableData = table.GetTensorData<std::uint8_t>();
     const auto tableBytes = tableInfo.GetElementCount();
+    if (tableBytes == 0 || tableBytes % 264 != 0)
+      throw std::runtime_error("EngramGather table is not a multiple of 264 bytes");
+    const auto tableRows = tableBytes / 264;
     std::vector<std::int64_t> outputShape(shape.begin(), shape.end());
     outputShape.push_back(256);
     auto output = ctx.GetOutput(0, outputShape);
     auto* outputData = output.GetTensorMutableData<Ort::BFloat16_t>();
-    for (std::size_t token = 0; token < tokens; ++token) {
-      for (std::size_t row = 0; row < 24; ++row) {
-        const auto tableRow = indicesData[token * 24 + row];
-        if (tableRow < 0 || static_cast<std::size_t>(tableRow) * 264 + 264 > tableBytes)
-          throw std::runtime_error("EngramGather row is outside the encoded table");
-        const auto* encoded = tableData + static_cast<std::size_t>(tableRow) * 264;
-        auto* out = outputData + (token * 24 + row) * 256;
-        for (std::size_t block = 0; block < 8; ++block) {
-          const float scale = decodeUE8M0(encoded[256 + block]);
-          for (std::size_t offset = 0; offset < 32; ++offset) {
-            const auto value = block * 32 + offset;
-            const float decoded = decodeE4M3(encoded[value]) * scale;
-            Ort::BFloat16_t bf16;
-            bf16.val = toBFloat16Bits(decoded);
-            out[value] = bf16;
-          }
+    for (std::size_t row = 0; row < count; ++row) {
+      const auto tableRow = indicesData[row];
+      if (tableRow < 0 || static_cast<std::uint64_t>(tableRow) >= tableRows)
+        throw std::runtime_error("EngramGather row is outside the encoded table");
+      const auto* encoded = tableData + static_cast<std::size_t>(tableRow) * 264;
+      auto* out = outputData + row * 256;
+      for (std::size_t block = 0; block < 8; ++block) {
+        const float scale = decodeUE8M0(encoded[256 + block]);
+        for (std::size_t offset = 0; offset < 32; ++offset) {
+          const auto value = block * 32 + offset;
+          const float decoded = decodeE4M3(encoded[value]) * scale;
+          Ort::BFloat16_t bf16;
+          bf16.val = toBFloat16Bits(decoded);
+          out[value] = bf16;
         }
       }
     }
@@ -122,30 +125,21 @@ private:
 
 } // namespace
 
-namespace {
-
-Ort::CustomOpDomain&
-customDomain()
-{
-  static EngramGatherOp cpuOp("CPUExecutionProvider");
-  static Ort::CustomOpDomain domain("ndnsf.deepseek");
-  static bool added = false;
-  if (!added) {
-    domain.Add(&cpuOp);
-    added = true;
-  }
-  return domain;
-}
-
-} // namespace
-
 extern "C" OrtStatus* ORT_API_CALL
 RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
 {
-  Ort::InitApi(api->GetApi(ORT_API_VERSION));
-  // Use the C API directly: wrapping the host's OrtSessionOptions in the owning
-  // C++ wrapper would release it when RegisterCustomOps returns and ORT would
-  // later use freed memory.
-  Ort::ThrowOnError(Ort::GetApi().AddCustomOpDomain(options, customDomain()));
-  return nullptr;
+  const auto* ortApi = api->GetApi(ORT_API_VERSION);
+  try {
+    static const auto domain = [ortApi] {
+      Ort::InitApi(ortApi);
+      static EngramGatherOp cpuOp("CPUExecutionProvider");
+      Ort::CustomOpDomain result("ndnsf.deepseek");
+      result.Add(&cpuOp);
+      return result;
+    }();
+    return ortApi->AddCustomOpDomain(options, domain);
+  }
+  catch (const std::exception& error) {
+    return ortApi->CreateStatus(ORT_FAIL, error.what());
+  }
 }

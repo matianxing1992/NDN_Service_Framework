@@ -622,6 +622,21 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     ? resourceProfilesFromCatalog(split, split.at("roles").get<std::vector<std::string>>(),
                                   model.descriptor.adapter.backends)
     : std::map<std::string, NativeRoleResourceRequirement>{};
+  std::vector<std::string> deepseekRoles;
+  std::map<std::string, NativeRoleResourceRequirement> deepseekResources;
+  if (route == CatalogRoute::DEEPSEEK_V41) {
+    deepseekRoles = split.at("roles").get<std::vector<std::string>>();
+    deepseekResources = resourceProfilesFromCatalog(split, deepseekRoles,
+                                                   model.descriptor.adapter.backends);
+    if (quantized) {
+      // Check placement before hashing large initializer ranges or restoring
+      // a prepared graph from its stored manifest.
+      for (const auto& [role, requirement] : deepseekResources) {
+        if (requirement.backends != std::vector<std::string>{"onnxruntime-cuda"})
+          throw std::invalid_argument("DI_DEEPSEEK_QUANTIZED_CUDA_REQUIRED: " + role);
+      }
+    }
+  }
   const auto& sourceConfig = root.at("source");
   std::shared_ptr<const AutomaticOnnxContract> automaticContract;
   std::shared_ptr<const AutomaticOnnxModel> automaticModel;
@@ -1213,16 +1228,6 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     if (factsSection == root.end() || !factsSection->is_object())
       throw std::invalid_argument(
         "DEEPSEEK_V41 catalog requires a versioned deepseek_v41 facts section");
-    const auto& splitRoles = split.at("roles").get<std::vector<std::string>>();
-    auto requirements = resourceProfilesFromCatalog(split, splitRoles,
-                                                    model.descriptor.adapter.backends);
-    if (quantized) {
-      for (const auto& [role, requirement] : requirements) {
-        if (requirement.backends != std::vector<std::string>{"onnxruntime-cuda"})
-          throw std::invalid_argument(
-            "DI_DEEPSEEK_QUANTIZED_CUDA_REQUIRED: " + role);
-      }
-    }
     NativeStateTensorMapping mapping;
     mapping.inputs = root.value("state_inputs", NativeStateTensorMapping::Roles{});
     mapping.outputs = root.value("state_outputs", NativeStateTensorMapping::Roles{});
@@ -1234,12 +1239,12 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     deepseekLayout = deepseek::buildDeepSeekV41CatalogLayout(
       model.descriptor, entry.sourceGraphInspection->graph,
       entry.sourceGraphInspection->graphMetadataJson, split, *factsSection, entry.nodes,
-      std::move(requirements), mapping, layoutControl);
+      std::move(deepseekResources), mapping, layoutControl);
     if (physicalDeepSeekRanks) {
       std::vector<std::pair<std::string, std::uint64_t>> ends;
-      if (splitRoles.size() == 2)
-        ends.emplace_back(splitRoles.front(), split.at("layer_cut").get<std::uint64_t>());
-      ends.emplace_back(splitRoles.back(), deepseekLayout->facts.layerCount);
+      if (deepseekRoles.size() == 2)
+        ends.emplace_back(deepseekRoles.front(), split.at("layer_cut").get<std::uint64_t>());
+      ends.emplace_back(deepseekRoles.back(), deepseekLayout->facts.layerCount);
       deepseek::expandDeepSeekV41RankCatalogLayout(*deepseekLayout, model.canonicalSourceDigest,
         *entry.sourceGraphInspection, root.at("rank_source"), ends, layoutControl);
     }

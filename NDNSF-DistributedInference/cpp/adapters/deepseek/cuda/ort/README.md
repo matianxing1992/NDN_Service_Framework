@@ -3,7 +3,7 @@
 Product sources:
 
 - `engram-gather-cuda-custom-op.cu`: C13 `EngramGather`.
-- `deepseek-quant-cuda-custom-ops.cu`: C15 `FP8Gemm` and `FP4Gemm`.
+- `deepseek-quant-cuda-custom-ops.cu` registers `FP8Gemm`, `FP4Gemm` and `FP8FP4Linear`.
 
 Both are thin `Ort::CustomOpBase` wrappers that launch the product CUDA kernel
 ABI in `../deepseek-v41-cuda-kernels.cu`; they contain no second copy of the
@@ -30,5 +30,10 @@ The two original component libraries were verified separately on itiger06
 (RTX 6000 Ada, driver 560.28.03, candidate SIF
 `candidate-spec272-56c85533-seal34b3ec22.sif`): FP8/FP4 256 elements each with
 0 mismatches and EngramGather 24576 elements with 0 mismatches. The combined
-source registers those three operators. A complete 1017 graph still needs its
-other operator families and a verified release build.
+source registers the original operators and `FP8FP4Linear`. The latter
+implements the frozen 1017 expert linear layout with FP8 `[M,K]` activations,
+FP4 `[N,K/2]` packed weights and BF16 `[M,N]` output. Both scale tensors use
+UE8M0 per row and 32 K elements. Higher-rank activations must be flattened and
+restored by the ONNX graph. The mixed operator needs its own numerical
+qualification. A complete 1017 graph also needs the companion activation
+quantization operator, the remaining kernel families and a verified release.
