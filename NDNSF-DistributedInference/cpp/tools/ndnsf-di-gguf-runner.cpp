@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iostream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -28,6 +29,7 @@ struct Options
   std::string prompt = "Hello";
   std::string tokenList;
   std::string logitsOutput;
+  bool serve = false;
   int32_t maxTokens = 16;
   int32_t gpuLayers = 0;
   int32_t threads = 8;
@@ -49,6 +51,7 @@ parse(int argc, char** argv)
     else if (flag == "-p" || flag == "--prompt") options.prompt = value();
     else if (flag == "--tokens") options.tokenList = value();
     else if (flag == "--logits-out") options.logitsOutput = value();
+    else if (flag == "--serve") options.serve = true;
     else if (flag == "-n" || flag == "--max-tokens") options.maxTokens = std::atoi(value());
     else if (flag == "-ngl" || flag == "--gpu-layers") options.gpuLayers = std::atoi(value());
     else if (flag == "-t" || flag == "--threads") options.threads = std::atoi(value());
@@ -126,6 +129,53 @@ main(int argc, char** argv)
       llama_model_free(model);
       std::fprintf(stderr, "context init failed\n");
       return 2;
+    }
+    if (options.serve) {
+      const auto* vocabForServe = llama_model_get_vocab(model);
+      const auto nVocabForServe = llama_vocab_n_tokens(vocabForServe);
+      std::string line;
+      while (std::getline(std::cin, line)) {
+        if (line.empty()) continue;
+        std::vector<llama_token> requestTokens;
+        std::size_t begin = 0;
+        while (begin <= line.size()) {
+          const auto end = line.find(',', begin);
+          const auto part = line.substr(begin,
+            end == std::string::npos ? std::string::npos : end - begin);
+          if (part.empty())
+            throw std::runtime_error("invalid serve token list");
+          requestTokens.push_back(static_cast<llama_token>(std::stol(part)));
+          if (end == std::string::npos) break;
+          begin = end + 1;
+        }
+        if (requestTokens.empty())
+          throw std::runtime_error("empty serve token list");
+        llama_memory_clear(llama_get_memory(context), true);
+        auto batch = llama_batch_init(static_cast<int32_t>(requestTokens.size()), 0, 1);
+        for (std::size_t index = 0; index < requestTokens.size(); ++index) {
+          batch.token[index] = requestTokens[index];
+          batch.pos[index] = static_cast<llama_pos>(index);
+          batch.n_seq_id[index] = 1;
+          batch.seq_id[index][0] = 0;
+          batch.logits[index] = index + 1 == requestTokens.size();
+        }
+        batch.n_tokens = static_cast<int32_t>(requestTokens.size());
+        const auto status = llama_decode(context, batch);
+        llama_batch_free(batch);
+        if (status != 0)
+          throw std::runtime_error("serve decode failed");
+        const auto* logits = llama_get_logits_ith(context, -1);
+        if (logits == nullptr)
+          throw std::runtime_error("serve logits missing");
+        const auto count = static_cast<std::uint32_t>(nVocabForServe);
+        std::fwrite(&count, sizeof(count), 1, stdout);
+        std::fwrite(logits, sizeof(float), nVocabForServe, stdout);
+        std::fflush(stdout);
+      }
+      llama_free(context);
+      llama_model_free(model);
+      llama_backend_free();
+      return 0;
     }
     std::vector<llama_token> tokens;
     int32_t count = 0;
