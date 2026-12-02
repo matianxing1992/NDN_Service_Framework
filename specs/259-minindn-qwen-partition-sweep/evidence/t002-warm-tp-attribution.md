@@ -1954,3 +1954,60 @@ manifestPath      /var/tmp/ndnsf-di-spec220-file-pair-cache-0/provider-1/assembl
 **R2 的四条路径全部排除。**这是本轮新增的第三条证据（前两条：无制品生产线、身份闭环校验）。
 
 **本轮无代码改动。**
+
+## 纠正：Hybrid 与「混合 degree」的机制已经存在（本轮）
+
+此前多处记录称「splitter 的 degree 是每次 plan 的单一标量，无法按 stage 混合」，
+并据此把 R3 与 T001 的 Hybrid 判为「无对应机制」。**这个判断是错的。**
+
+### 证据
+
+`NativeQwenPlanner.hpp:34-46` 的构造函数接受**逐 stage 的 degree 向量**：
+
+```cpp
+NativeQwenLayerSplit(
+  std::vector<LayerRange> layerRanges,
+  std::map<std::string, std::string> artifactDigestsByRole,
+  std::map<std::string, std::uint64_t> weightBytesByRole,
+  std::vector<std::string> roles = {"...Stage/0", "...Stage/1", "...Stage/2"},
+  std::vector<std::uint64_t> tensorDegrees = {1, 1, 1},
+  ...
+```
+
+而 `NativeQwenPlanner.cpp:131-137` 按 stage 取用：
+
+```cpp
+const auto degree = m_tensorDegrees[stage];
+...
+for (std::uint64_t rank = 0; rank < degree; ++rank) {
+  const auto unit = hybridRankRole(role, rank);
+  artifacts.emplace(unit, degree == 1 ? m_artifactDigestsByRole.at(role)
+                                      : m_rankArtifactDigestsByRole.at(role).at(rank));
+```
+
+**每个 stage 有独立的 `layerRanges` 与 `tensorDegrees`**，这正好是 R3 需要的
+「前 14 层 TP + 后 14 层单 rank」。
+
+### 还存在专用的 Hybrid 构建路径
+
+| 位置 | 内容 |
+| --- | --- |
+| `NativeQwenPlanner.cpp:186` | `buildQwenHybridCandidate(graph, shape, windows, stageUnits, ...)` |
+| `:388` | `NativeHybridPlan hybrid;` |
+| `native-qwen-tensor-split.cpp:2250` | `bindHybridSourcePorts(...)` |
+| `NativeQwenPlanner.cpp:23` | `hybridRankRole(stage, rank)` |
+
+**Hybrid 不是缺失能力，而是已实现的候选构建路径。**
+
+### 我此前的错误
+
+我把「splitter 的两参数形式 `planQwenTensorSlices(shape, degree, rank)` 只吃一个 degree」
+当成了整个机制的结论。但实际上：
+
+- 单 stage 的切分函数确实只吃一个 degree；
+- **而 planner 层是按 stage 组织 degree 向量的**，Hybrid 走的是 planner，不是那个两参数函数。
+
+**结论：R3 与 T001 的 Hybrid 阻塞不是「无机制」，而是「缺少对应的 profile 配置」
+（`qwen06b-pp-cpu.json` 里没有 Hybrid 变体）。这比「无机制」轻得多。**
+
+**本轮只做代码核实，未构造 Hybrid 配置，也未运行。**
