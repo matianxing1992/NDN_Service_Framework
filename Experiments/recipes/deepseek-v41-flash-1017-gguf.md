@@ -251,3 +251,19 @@ count2: 129280
 `1034248 = 2 * (4 + 129280 * 4)`, so both requests produced complete responses
 from the same loaded model. Raw evidence:
 `Experiments/TigerCluster/evidence/t51-runner-serve2-smoke/`.
+
+### NDNSF serve-backend probe
+
+Slurm `315205` on `itiger01` completed exit 0 in `00:00:16`. The probe constructs
+`GgufServeBackend`, which spawns the runner in `--serve` mode and sends token
+`1`; it printed:
+
+```
+count 129280 first -4.900907 -1.034671 -1.253517
+```
+
+The values match the direct serve smoke within printed precision. This is the
+first real-model execution through the NDNSF GGUF backend boundary. Raw
+evidence: `Experiments/TigerCluster/evidence/t51-ndnsf-serve-probe/`; probe
+source: `NDNSF-DistributedInference/cpp/tools/ndnsf-di-gguf-serve-probe.cpp`.
+It is not a Provider role/profile run and not T52.
