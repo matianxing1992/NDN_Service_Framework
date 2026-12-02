@@ -102,8 +102,8 @@ Missing hop:
   read-only. Role closeout releases the directory after owned children drain.
   Full-size staging via this managed path in the final allocation is still
   unqualified.
-- **The first unqualified execution boundary is CUDA expert numerical
-  equivalence.** The maintained base and SIF builders now have a GGML CUDA path
+- CUDA expert numerical equivalence was the earliest unqualified device
+  boundary. The maintained base and SIF builders now have a GGML CUDA path
   with locked compiler inputs, ELF closure checks, and an installed native
   probe. Job 315361 found a CUDA 13 ONNX Runtime Provider in the first inspected
   CUDA 12 parent. The recovered base for Spec 272 has the verified NAC closure
@@ -126,14 +126,19 @@ Missing hop:
   byte-identical outputs. Independent replay of the original GGUF weights with
   CUDA's `Q8_1` activation blocks and the `IQ2_XXS` integer partial truncation
   reproduced the H100 result within `1.01e-7` relative L2. The CPU `Q8_K` replay
-  matched the existing CPU oracle within `6.06e-8`. CUDA expert equivalence
-  remains open under the original threshold.
+  matched the existing CPU oracle within `6.06e-8`.
   A targeted H100 run in job 315420 rounded activations to CPU `Q8_K`, then
   used on-device dequantization and FP32 projection for routed expert 157.
   It matched both reference rows within `1.43e-7` relative L2 using at most
   50,307,200 managed graph bytes. The CUDA v2 stage applies this path to routed
-  experts and retains the shared expert on CPU. A new installed candidate
-  still needs the complete MoE fixture, memory and deployment checks.
+  experts and retains the shared expert on CPU. The installed v2 image from
+  job 315423 (`sha256:4f5338f7cdd713825d7d50aa195a949a946b8bc23094d462d83461cca0b6121f`)
+  passed the original layer-7 two-row MoE oracle on an H100 in job 315424.
+  The CPU and GPU route records agree byte-for-byte. CUDA relative L2 is at
+  most `2.10e-7`. Weight and graph budget failures left no output, and the
+  job released its scratch. The CUDA process peaked at 584 MiB in the GPU
+  sampler for this fixture. The full stage deployment and resource bounds
+  remain open.
 - The independent `b11870` reference exposes a graph-evaluation callback.
   Its DeepSeek text graph names the routed IDs and weights, shared expert
   contribution, Engram rows and output, and the post-FFN hidden stream at
@@ -169,6 +174,11 @@ Missing hop:
   expected missing-model rejection through the native entry point. The job
   then removed its private scratch. The full-weight reference captures are
   still pending.
+- The GGUF stage now emits request-owned cache, payload transfer, managed
+  device buffer and stage timing observations. The installed CPU MiniNDN
+  fixture verified these counters in each role and matched its three epochs
+  against the existing oracle on each of two requests. Job 315437 builds
+  the image for this observation-enabled candidate.
 
 ## Gate 3 — all static issues closed
 
