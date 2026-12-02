@@ -102,6 +102,19 @@ Missing hop:
   sealed toolkit's file. The GGML completion can add and seal the matching
   cuBLAS pair in a new base. Device checks then have to demonstrate expert
   supply, execution and peak memory under the sealed resource profile.
+- The independent `b11870` reference exposes a graph-evaluation callback.
+  Its DeepSeek text graph names the routed IDs and weights, shared expert
+  contribution, Engram rows and output, and the post-FFN hidden stream at
+  each layer. At cut 20 the reference source is layer 19's `l_out` and its
+  FFN pre-mix. The attention and FFN pre-mixes reuse the name `hc_pre` within
+  one layer, so observation must distinguish their producer values.
+  `ndnsf-di-gguf-runner --logits-out` currently writes only the prefill
+  logits. The maintained Requester `stream_oracle` checks emitted tokens and
+  events, while `NativeEpochCoordinator::lastLogitsView` reads the final token
+  row for sampling. The GGUF stage packs the cut tensors and commits an
+  opaque state handle. There is no full per-round reference and candidate
+  capture wired to the typed comparator yet. T52 requires logits, cut state
+  and lineage in addition to the token and event receipt.
 
 ## Gate 3 — all static issues closed
 
@@ -120,6 +133,8 @@ remain prerequisites.
 1. Qualify the parent CUDA and NAC SDK closures, build the CUDA GGML base and
    verify the installed Provider. Qualify expert execution and memory on a
    device with a small fixture and complete the dense regression checks.
-2. Verify full-file material closures and freeze the installed T52 candidate,
-   rendered configuration and oracle.
+2. Verify full-file material closures. Capture per-epoch full-vocabulary
+   logits and the required typed state from each side. Bind candidate epoch
+   and cut tensors to the protected execution lineage as part of comparison.
+   Freeze the installed T52 candidate, rendered configuration and oracle.
 3. Re-run the static gate before submitting the full 40-layer closed PP job.
