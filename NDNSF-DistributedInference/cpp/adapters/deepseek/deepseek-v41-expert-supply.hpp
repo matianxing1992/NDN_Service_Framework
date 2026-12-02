@@ -33,6 +33,9 @@ public:
   GgufExpertSupply(std::filesystem::path shard, GgufShardIndex index,
                    GgufExpertCache& hostCache,
                    std::shared_ptr<GgufExpertDevice> device = nullptr);
+  GgufExpertSupply(std::filesystem::path shard, std::shared_ptr<const GgufShardIndex> index,
+                   GgufExpertCache& hostCache,
+                   std::shared_ptr<GgufExpertDevice> device = nullptr);
 
   GgufExpertBytes
   acquire(const std::string& tensorName, std::uint64_t expertId,
@@ -40,7 +43,7 @@ public:
 
 private:
   std::filesystem::path m_shard;
-  GgufShardIndex m_index;
+  std::shared_ptr<const GgufShardIndex> m_index;
   GgufExpertCache& m_hostCache;
   std::shared_ptr<GgufExpertDevice> m_device;
 };

@@ -202,6 +202,26 @@ Preparation validates the pinned catalog and builds the local model package.
 The stage runner, request-time grant and distributed execution are qualified
 separately.
 
+### CPU routed-expert execution
+
+Configure Waf with `--ggml-prefix=/absolute/installed/ggml` to build the
+DeepSeek CPU expert evaluator and its native diagnostic. Use the pinned
+llama.cpp revision below to build the GGML CPU SDK. The llama.cpp top-level
+CMake build can build target `ggml` and install its `ggml` subdirectory.
+The installed runtime also needs its matching `libggml-cpu` and
+`libggml-base` shared libraries. The baseline Waf configuration leaves
+this dependency disabled.
+
+`GgufCpuExpert` consumes authenticated stage materials and token rows that
+the model router has assigned to one expert. It borrows the original
+quantized gate, up and down ranges from the existing host cache or from the
+verified direct read, then computes the GGML CPU matmuls and SwiGLU using
+the authenticated per-layer clamp. The cache budget is shared across the
+stage's expert shards. The workspace cap covers graph storage, compute
+scratch, activation buffers and the temporary direct reads. It returns an
+unweighted expert contribution. Layer routing, shared-expert computation and
+the final reduction belong to the stage runner.
+
 ## Route assessment: why not GGUF -> ONNX
 
 Checked 2026-12-02 against maintained sources:

@@ -551,6 +551,7 @@ readPipelineGraph(const GgufShardIndex& index)
   std::uint32_t candidateBlockSize = 0;
   std::uint32_t candidateTopK = 0;
   std::int32_t candidate = -1;
+  std::optional<float> uniformExpertClamp;
   std::vector<std::int32_t> ratios;
   std::optional<std::vector<std::uint32_t>> kvSources;
   std::optional<std::vector<std::uint32_t>> indexSources;
@@ -563,6 +564,25 @@ readPipelineGraph(const GgufShardIndex& index)
     {"deepseek41.attention.indexer.candidate_top_k_blocks", &candidateTopK},
   };
   visitVerifiedMetadata(index, SCOPE, [&](Reader& reader, const std::string& key, auto type) {
+    if (key == "deepseek41.swiglu_clamp_exp") {
+      const auto asFloat = [&](std::uint32_t bits) {
+        float value;
+        std::memcpy(&value, &bits, sizeof(value));
+        if (!std::isfinite(value) || value < 0.0f)
+          fail("GGUF_PIPELINE_GRAPH_EXPERT_CLAMP", key);
+        return value;
+      };
+      if (type == 6) {
+        uniformExpertClamp = asFloat(reader.readNumber<std::uint32_t>());
+      }
+      else {
+        const auto bits = readTypedMetadataArray<std::uint32_t>(
+          reader, type, 6, key, SCOPE, MAX_LAYERS);
+        for (const auto value : bits)
+          graph.routedExpertClamps.push_back(asFloat(value));
+      }
+      return true;
+    }
     if (key == "tokenizer.ggml.eos_token_id") {
       if (type != 4)
         fail("GGUF_PIPELINE_GRAPH_METADATA_TYPE", key);
@@ -612,6 +632,15 @@ readPipelineGraph(const GgufShardIndex& index)
         !std::binary_search(indexSources->begin(), indexSources->end(),
                             static_cast<std::uint32_t>(candidate)))))
     fail("GGUF_PIPELINE_GRAPH_LAYOUT", index.path);
+
+  if (uniformExpertClamp) {
+    graph.routedExpertClamps.assign(blockCount, *uniformExpertClamp);
+  }
+  else if (!graph.routedExpertClamps.empty()) {
+    if (graph.routedExpertClamps.size() < blockCount)
+      fail("GGUF_PIPELINE_GRAPH_EXPERT_CLAMP", index.path);
+    graph.routedExpertClamps.resize(blockCount);
+  }
 
   std::optional<std::uint32_t> kvSource;
   std::optional<std::uint32_t> indexSource;
@@ -1713,6 +1742,16 @@ nativeReadPinnedGgufPipelineGraph(const std::filesystem::path& indexFile,
   auto shard = *findPipelineMetadataShard(material.shards);
   bindStagedGgufShard(shard, resolveStagedGgufDirectory(shardDirectory));
   return readPipelineGraph(shard);
+}
+
+GgufPipelineGraph
+nativeReadGgufPipelineGraph(const GgufPipelineMaterials& materials)
+{
+  if (!materials.contract)
+    fail("GGUF_PIPELINE_GRAPH_ROLE");
+  auto result = readPipelineGraph(*findPipelineMetadataShard(materials.shards));
+  result.requireClosedRange(materials.contract->layerBegin, materials.contract->layerEnd);
+  return result;
 }
 
 std::vector<GgufShardIndex>

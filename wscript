@@ -390,6 +390,8 @@ def options(opt):
                       help='Installed ONNX 1.17 full-protobuf root (host default: /usr/local)')
     optgrp.add_option('--ort-probe-sdk-prefix', default='',
                       help='Isolated SDK for ort-required-operators only; does not change applications')
+    optgrp.add_option('--ggml-prefix', default='',
+                      help='Installed GGML CPU SDK for the DeepSeek GGUF expert backend')
     optgrp.add_option('--allow-container-runtime-rpath', action='store_true',
                       default=False,
                       help='Allow $ORIGIN runtime RPATH for an explicit container SDK build')
@@ -885,6 +887,7 @@ int main() {{ return requiredApi == nullptr; }}
                 args=['--cflags', '--libs'], pkg_config_path=pkg_config_path)
 
     conf.env.HAVE_ONNXRUNTIME_CPP = False
+    conf.env.HAVE_GGML_CPU_EXPERT = False
     if 'di' in selected_components:
         conf.check_cfg(package='onnxruntime',
                        args=['onnxruntime >= 1.20.0', '--cflags', '--libs'],
@@ -895,6 +898,19 @@ int main() {{ return requiredApi == nullptr; }}
             conf.env.INCLUDES_ONNXRUNTIME or
             conf.env.LIB_ONNXRUNTIME or
             conf.env.LIBPATH_ONNXRUNTIME)
+        if conf.options.ggml_prefix:
+            ggml_prefix = os.path.abspath(conf.options.ggml_prefix)
+            conf.check_cxx(
+                msg='Checking the GGML CPU expert SDK',
+                fragment='#include <ggml-cpu.h>\n'
+                         'int main() { auto * c = ggml_init({32768, nullptr, true}); '
+                         'auto * t = ggml_new_tensor_1d(c, GGML_TYPE_F32, 1); '
+                         'auto * a = ggml_swiglu_clamp(c, t, t, 10.f); '
+                         'ggml_cpu_init(); return a == nullptr; }',
+                includes=[os.path.join(ggml_prefix, 'include')],
+                libpath=[os.path.join(ggml_prefix, 'lib')],
+                lib=['ggml-cpu', 'ggml-base'], uselib_store='GGML_CPU_EXPERT', mandatory=True)
+            conf.env.HAVE_GGML_CPU_EXPERT = True
 
     conf.env.HAVE_UAV_OPENCV = False
     if 'uav' in selected_components:
@@ -1094,7 +1110,8 @@ def build(bld):
         for adapter in ('onnx', 'yolo', 'qwen', 'deepseek', 'wan'):
             di_source_groups.append((
                 'ndnsf-di-adapter-' + adapter + '-objects',
-                bld.path.ant_glob('NDNSF-DistributedInference/cpp/adapters/' + adapter + '/*.cpp')))
+                bld.path.ant_glob('NDNSF-DistributedInference/cpp/adapters/' + adapter + '/*.cpp',
+                                  excl=['**/gguf-cpu-expert.cpp'])))
         # Instrumenting DI has to include its objects, not only the executable that links them:
         # a test binary built with -fsanitize adds no checks to code already compiled into a
         # shared library, so a defect inside the worker or the codec would stay invisible.
@@ -1108,6 +1125,15 @@ def build(bld):
                       'NDNSF-DistributedInference/cpp/adapters/onnx'],
             cxxflags=['-fPIC'] + di_sanitize_cxxflags) for name, sources in di_source_groups]
         di_object_use = ' '.join(name for name, _ in di_source_groups)
+        if bld.env.HAVE_GGML_CPU_EXPERT:
+            di_objects.append(bld.objects(
+                target='ndnsf-di-gguf-cpu-expert-objects',
+                source=['NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-expert.cpp'],
+                includes=['.', 'ndn-service-framework'],
+                use=di_compile_use + ' GGML_CPU_EXPERT',
+                cxxflags=['-fPIC'] + di_sanitize_cxxflags))
+            di_object_use += ' ndnsf-di-gguf-cpu-expert-objects'
+            di_library_use += ' GGML_CPU_EXPERT'
         di_compile_owner = None
         if bld.env.enable_shared:
             # The pinned Rust tokenizer engine links into the installed DI shared
@@ -1367,6 +1393,14 @@ def build(bld):
                         'NDN_CXX NDN_SVS BOOST NAC-ABE NDNSD OPENSSL DL',
                     cxxflags=['-std=c++17'], rpath=[bld.env.LIBDIR],
                     linkflags=['-Wl,-rpath,$ORIGIN/../lib'], install_path='${BINDIR}')
+        if bld.env.HAVE_GGML_CPU_EXPERT:
+            bld.program(name='ndnsf-di-gguf-expert-probe', target='ndnsf-di-gguf-expert-probe',
+                        source=['NDNSF-DistributedInference/cpp/tools/ndnsf-di-gguf-expert-probe.cpp'],
+                        includes=['.'], use='ndnsf-distributed-inference ndn-service-framework '
+                            'NDN_CXX NDN_SVS BOOST NAC-ABE NDNSD OPENSSL DL GGML_CPU_EXPERT',
+                        defines=['NDNSF_DI_GGUF_EXPERT_PROBE_CPU'], cxxflags=['-std=c++17'],
+                        rpath=[bld.env.LIBDIR], linkflags=['-Wl,-rpath,$ORIGIN/../lib'],
+                        install_path='${BINDIR}')
 
     if bld._ndnsf_default_scope:
         # Select installable products and metadata, retaining every test target

@@ -255,6 +255,7 @@ struct GgufPipelineGraph
   std::uint32_t maxContextTokens = 0;
   std::optional<std::uint32_t> eosTokenId;
   std::vector<GgufPipelineLayer> layers;
+  std::vector<float> routedExpertClamps;
 
   /** Reject a half-open stage with attention state owned by an earlier stage. */
   void
@@ -273,6 +274,10 @@ struct GgufPipelineMaterials
   std::shared_ptr<const NativeSelectionRoleV3> contract;
   std::vector<GgufShardIndex> shards;
 };
+
+/** Read the authenticated graph for an admitted stage's local material. */
+GgufPipelineGraph
+nativeReadGgufPipelineGraph(const GgufPipelineMaterials& materials);
 
 /** Derive the material closure for a single-rank text pipeline stage. The pinned
  * inventory is enough to prepare the role and plan staging without opening shards.

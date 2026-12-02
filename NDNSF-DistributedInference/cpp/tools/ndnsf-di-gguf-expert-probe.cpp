@@ -2,14 +2,69 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-expert-cache.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-expert-supply.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
+#ifdef NDNSF_DI_GGUF_EXPERT_PROBE_CPU
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-expert.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
+
+#include <fstream>
+#endif
 
 #include <cstdio>
 #include <exception>
+
+#ifdef NDNSF_DI_GGUF_EXPERT_PROBE_CPU
+namespace {
+
+void
+runCpuExpert(char* argv[])
+{
+  using namespace ndnsf::di;
+  using namespace ndnsf::di::deepseek;
+  const auto layer = std::stoull(argv[4]);
+  if (layer > 1024)
+    throw std::invalid_argument("layer is outside the supported diagnostic range");
+  const auto expert = std::stoull(argv[5]);
+  const auto inputBytes = std::filesystem::file_size(argv[6]);
+  if (inputBytes == 0 || inputBytes % sizeof(float) || inputBytes > (4U << 20))
+    throw std::invalid_argument("invalid CPU expert probe input size");
+  std::ifstream source(argv[6], std::ios::binary);
+  std::vector<float> input(inputBytes / sizeof(float));
+  if (!source.read(reinterpret_cast<char*>(input.data()), inputBytes))
+    throw std::runtime_error("CPU expert probe input read failed");
+  auto role = std::make_shared<NativeSelectionRoleV3>();
+  role->adapterId = "deepseek-v41";
+  role->layerBegin = layer;
+  role->layerEnd = layer + 1;
+  role->ggufMaterialIndexDigest = argv[3];
+  auto material = std::make_shared<const GgufPipelineMaterials>(GgufPipelineMaterials{
+    role, nativeOpenPinnedGgufMaterialIndexFile(argv[2], argv[3])});
+  GgufCpuExpert evaluator(std::move(material), 64U << 20, 64U << 20, 2);
+  const auto cold = evaluator.run(layer, expert, input, GgufExpertTier::NVME);
+  const auto host = evaluator.run(layer, expert, input, GgufExpertTier::HOST);
+  if (cold != host || host != evaluator.run(layer, expert, input, GgufExpertTier::HOST))
+    throw std::runtime_error("CPU expert probe differs between cold and cached reads");
+  std::ofstream output(argv[7], std::ios::binary);
+  if (!output.write(reinterpret_cast<const char*>(cold.data()), cold.size() * sizeof(float)))
+    throw std::runtime_error("CPU expert probe output write failed");
+}
+
+} // namespace
+#endif
 
 int
 main(int argc, char** argv)
 {
   try {
+#ifdef NDNSF_DI_GGUF_EXPERT_PROBE_CPU
+    if (argc > 1 && std::string(argv[1]) == "--cpu") {
+      if (argc != 8) {
+        std::fprintf(stderr, "usage: %s --cpu INDEX PIN LAYER EXPERT INPUT OUTPUT\n", argv[0]);
+        return 2;
+      }
+      runCpuExpert(argv);
+      return 0;
+    }
+#endif
     if (argc < 3) {
       std::fprintf(stderr, "usage: %s EXPERT_SHARD TENSOR [EXPERT_ID]\n", argv[0]);
       return 2;

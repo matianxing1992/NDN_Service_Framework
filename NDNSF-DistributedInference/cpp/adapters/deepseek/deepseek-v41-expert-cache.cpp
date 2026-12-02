@@ -17,11 +17,19 @@ keyFor(const std::string& tensorName, std::uint64_t expertId)
 GgufExpertCache::GgufExpertCache(std::filesystem::path shard,
                                  GgufShardIndex index,
                                  std::uint64_t capacityBytes)
+  : GgufExpertCache(std::move(shard), std::make_shared<const GgufShardIndex>(std::move(index)),
+                    capacityBytes)
+{
+}
+
+GgufExpertCache::GgufExpertCache(std::filesystem::path shard,
+                                 std::shared_ptr<const GgufShardIndex> index,
+                                 std::uint64_t capacityBytes)
   : m_shard(std::move(shard))
   , m_index(std::move(index))
   , m_capacity(capacityBytes)
 {
-  if (m_capacity == 0)
+  if (!m_index || m_capacity == 0)
     throw std::invalid_argument("GGUF_EXPERT_CACHE_CAPACITY");
   m_stats.capacityBytes = m_capacity;
 }
@@ -58,12 +66,12 @@ GgufExpertCache::acquire(const std::string& tensorName, std::uint64_t expertId)
     return found->second.bytes;
   }
   ++m_stats.misses;
-  const auto slice = nativeGgufRoutedExpertSlice(m_index, tensorName, expertId);
+  const auto slice = nativeGgufRoutedExpertSlice(*m_index, tensorName, expertId);
   if (slice.bytes > m_capacity)
     throw std::runtime_error("GGUF_EXPERT_CACHE_ENTRY_TOO_LARGE");
   evictFor(slice.bytes);
   auto bytes = std::make_shared<Bytes>(
-    nativeReadGgufTensorRange(m_shard, m_index, tensorName, expertId * slice.bytes,
+    nativeReadGgufTensorRange(m_shard, *m_index, tensorName, expertId * slice.bytes,
                               slice.bytes));
   m_lru.push_front(key);
   auto lease = Lease(bytes);

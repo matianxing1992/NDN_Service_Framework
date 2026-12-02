@@ -30,6 +30,8 @@ public:
   GgufExpertCache(std::filesystem::path shard,
                   GgufShardIndex index,
                   std::uint64_t capacityBytes);
+  GgufExpertCache(std::filesystem::path shard, std::shared_ptr<const GgufShardIndex> index,
+                  std::uint64_t capacityBytes);
 
   /** Acquire one expert slice, reading it from the shard on a miss. */
   Lease
@@ -60,7 +62,7 @@ private:
   evictFor(std::uint64_t required);
 
   std::filesystem::path m_shard;
-  GgufShardIndex m_index;
+  std::shared_ptr<const GgufShardIndex> m_index;
   std::uint64_t m_capacity;
   mutable std::mutex m_mutex;
   std::map<std::string, Entry> m_entries;

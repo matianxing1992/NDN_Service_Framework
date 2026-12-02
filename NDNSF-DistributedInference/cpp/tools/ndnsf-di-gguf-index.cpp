@@ -100,6 +100,7 @@ main(int argc, char** argv)
                                  {"hiddenStreams", graph.hiddenStreams},
                                  {"maxContextTokens", graph.maxContextTokens},
                                  {"eosTokenId", source(graph.eosTokenId)},
+                                 {"routedExpertClamps", graph.routedExpertClamps},
                                  {"layers", std::move(layers)}};
       std::cout << nativeCanonicalJson(result) << '\n';
       return 0;

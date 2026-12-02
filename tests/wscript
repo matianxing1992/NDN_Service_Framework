@@ -51,7 +51,8 @@ def build(bld):
                     use='ndnsf-distributed-inference ndn-service-framework NDN_CXX NDN_SVS '
                         'PROTOBUF NAC-ABE NDNSD BOOST OPENSSL ZLIB DL ONNX ONNXRUNTIME' +
                         (' ndnsf-distributed-repo sqlite3' if spec233_has_repo else ''),
-                    cxxflags=['-std=c++17', '-O0', '-g0'], defines=['HAVE_TESTS'],
+                    cxxflags=['-std=c++17', '-O0', '-g0'], defines=['HAVE_TESTS'] +
+                        (['NDNSF_TEST_GGUF_CPU_EXPERT'] if bld.env.HAVE_GGML_CPU_EXPERT else []),
                     rpath=[bld.env.LIBDIR], install_path='${PREFIX}/libexec/ndnsf-tests')
         bld.program(target='../onnx-source-asan', name='onnx-source-asan',
                     source=['main.cpp', 'unit-tests/onnx-source.t.cpp',

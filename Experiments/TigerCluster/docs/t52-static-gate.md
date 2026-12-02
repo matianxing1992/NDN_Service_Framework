@@ -26,6 +26,10 @@ Available real evidence:
   (jobs 315205, 315206, 315208, 315214).
 - Real expert slices and three-tier supply were read from shard 2
   (jobs 315217, 315218, 315219, 315225).
+- The installed CPU expert diagnostic has evaluated complete routed-expert
+  gate/up/down samples from layers 7 and 17. It checked identical direct
+  and cached results and an independent CPU oracle. The samples cover
+  IQ1_M, IQ2_XXS and IQ2_XS. This qualifies the selected expert operation.
 
 Missing hop:
 
