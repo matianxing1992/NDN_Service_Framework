@@ -55,6 +55,16 @@ class DeploymentConfigError(ValueError):
     pass
 
 
+GGUF_REQUESTER_INDEX_PATHS = ('gguf_material_index', 'gguf_role_index')
+GGUF_REQUESTER_METADATA_DIRECTORY = 'gguf_metadata_directory'
+
+
+def uses_local_gguf(requester):
+    catalog = requester.get('catalog')
+    splitter = catalog.get('splitter') if isinstance(catalog, dict) else None
+    return isinstance(splitter, dict) and splitter.get('kind') == 'DEEPSEEK_V41_GGUF'
+
+
 # A controller accepts a run-scoped revocation, which is how a qualification run turns a rollover
 # from a unit-test scenario into something a deployment actually performs.
 ROLLOVER_PARAMETERS = ('revoke-trigger-file', 'revoke-kind', 'revoke-identity',
@@ -1103,6 +1113,7 @@ def _translate_requester(requester, network, security, controller, requester_ide
                          allow_test_barriers=False, allow_wan_trace=False):
     model_input = _object(requester.get('model_input', {'mode': 'source'}), 'requester.model_input')
     mode = model_input.get('mode')
+    local_gguf = uses_local_gguf(requester)
     if mode not in ('source', 'publish-stored', 'stored', 'source-cache'):
         _fail('requester.model_input.mode', 'expected source, publish-stored, stored or source-cache')
     limits = _object(requester.get('limits', {}), 'requester.limits')
@@ -1159,7 +1170,27 @@ def _translate_requester(requester, network, security, controller, requester_ide
             barrier_paths.add(path)
     _bind(requester, "schema", "ndnsf-di-native-requester-v1", "requester.schema")
     fields = {'mode', 'repo_target', 'private_handle_file'}
-    if mode == 'source-cache':
+    if local_gguf:
+        location = 'requester.model_input'
+        _object(model_input, location, {'mode'}, {'mode'})
+        if mode != 'source' or requester.keys() & {
+                'wan_generation', 'model_repository', 'repository',
+                'encrypted_repository', 'cache_compatibility'}:
+            _fail(location, 'local GGUF requires source mode without model Repo or legacy cache')
+        # Native local GGUF defaults to source. Do not render the legacy source
+        # publication block or create its private model handles.
+        requester.pop('model_input', None)
+        catalog = requester['catalog']
+        if 'publication' in catalog:
+            _fail('requester.catalog.publication', 'local GGUF uses pinned staged material')
+        location = 'requester.catalog.source'
+        source = _object(catalog.get('source'), location,
+                         required={*GGUF_REQUESTER_INDEX_PATHS, GGUF_REQUESTER_METADATA_DIRECTORY})
+        if source.keys() & {'file', 'initializer_file'}:
+            _fail(location, 'local GGUF uses a material index and metadata shard')
+        paths(source, GGUF_REQUESTER_INDEX_PATHS, location)
+        paths(source, (GGUF_REQUESTER_METADATA_DIRECTORY,), location, directory=True)
+    elif mode == 'source-cache':
         fields = {'mode', 'source_directory', 'source_namespace'}
         if operation != 'run':
             _fail('requester.model_input', 'source-cache is inference only')
@@ -1171,7 +1202,8 @@ def _translate_requester(requester, network, security, controller, requester_ide
             _fail('requester.model_input.mode', 'publish-stored requires prepare operation')
     if mode == 'stored' and operation == 'prepare':
         _fail('requester.model_input.mode', 'stored mode cannot prepare or republish')
-    _object(model_input, 'requester.model_input', fields, fields)
+    if not local_gguf:
+        _object(model_input, 'requester.model_input', fields, fields)
     if mode == 'source-cache':
         paths(model_input, ('source_directory',), 'requester.model_input', directory=True)
         if not DIGEST.fullmatch(_string(model_input['source_namespace'],
@@ -1184,7 +1216,7 @@ def _translate_requester(requester, network, security, controller, requester_ide
         if 'stored_part_material_bytes' in publication:
             _fail('requester.catalog.publication.stored_part_material_bytes',
                   'multipart publication requires publish-stored mode')
-    if mode in ('source', 'publish-stored', 'stored'):
+    if not local_gguf and mode in ('source', 'publish-stored', 'stored'):
         if requester.keys() & {'model_repository', 'encrypted_repository', 'cache_compatibility'}:
             _fail('requester.model_input', 'cannot combine model publication modes')
         target = _object(model_input['repo_target'], 'requester.model_input.repo_target',

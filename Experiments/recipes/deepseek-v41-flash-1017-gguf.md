@@ -229,6 +229,20 @@ publication. The ONNX assembly limit does not reserve memory on this route.
 The model-specific Repo configuration and stored-model preparation modes
 are rejected at the native entry.
 
+In an `ndnsf-di-deployment-v1` configuration, put this catalog in
+`requester.catalog` and omit `requester.model_input` or set only
+`{"mode":"source"}`. Keep the Controller, Authority, Requester and Providers
+in the managed deployment, with the existing grant and namespace bindings.
+The deployment launcher renders the native local-GGUF form and does not
+allocate model Repo handles. For Slurm, give both inventories and the
+metadata directory absolute paths. Point `model.manifest` at the native
+service manifest with the GGUF artifact row for each stage, and set each
+Provider's `parameters.roles` to the role it serves. Its row's
+`ggufShardDirectory` points to the ready stage directory on the assigned
+node. The container wrapper mounts those inputs read-only. Put only the
+metadata shard in the Requester directory. Complete the per-stage preflight
+after staging and before running the deployment.
+
 ```bash
 DI_NativeRequester --config /absolute/path/to/requester.json --prepare-only
 ```

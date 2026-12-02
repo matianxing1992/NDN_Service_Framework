@@ -18,8 +18,10 @@ import time
 from types import SimpleNamespace
 
 from . import cluster
-from .deployment_config import (_digest_file, _name, _read_json, actor_file_keyring, provider_cache_path,
-                                provider_recipient_map, track_wan_component_paths)
+from .deployment_config import (GGUF_REQUESTER_INDEX_PATHS, GGUF_REQUESTER_METADATA_DIRECTORY,
+                                _digest_file, _name, _read_json, actor_file_keyring,
+                                provider_cache_path, provider_recipient_map, track_wan_component_paths,
+                                uses_local_gguf)
 from .trust_resources import TrustResourceError, describe_failure
 
 
@@ -61,6 +63,32 @@ def _canonical(path):
 
 def _contains(parent, child):
     return parent == child or parent in child.parents
+
+
+def _mount_gguf_provider_material(config, actor, add):
+    """Mount paths referenced by this actor's native service manifest roles."""
+    manifest = _read_json(_canonical(config['model']['manifest']))
+    service = next((row for row in manifest.get('services', [])
+                    if row.get('name') == config['network']['service']), {})
+    role_option = actor['parameters'].get('roles', 'all')
+    roles = {name.strip() for name in role_option.split(',') if name.strip()}
+    mounted_roles = set()
+    for artifact in service.get('artifacts', []):
+        role = artifact.get('role')
+        if role_option != 'all' and role not in roles:
+            continue
+        if artifact.get('kind') != 'gguf' or not isinstance(role, str) or not role or (
+                role in mounted_roles):
+            raise cluster.ClusterError('CONTAINER_GGUF_ROLE_INVALID:' + actor['id'])
+        metadata = artifact.get('metadata', {})
+        for key in ('ggufMaterialIndex', 'ggufRoleIndex', 'ggufShardDirectory'):
+            path = metadata.get(key)
+            if not isinstance(path, str) or not path:
+                raise cluster.ClusterError('CONTAINER_GGUF_ROLE_PATH_MISSING:' + role + ':' + key)
+            add(path, directory=key == 'ggufShardDirectory')
+        mounted_roles.add(role)
+    if not mounted_roles or (role_option != 'all' and mounted_roles != roles):
+        raise cluster.ClusterError('CONTAINER_GGUF_ROLE_MISSING:' + actor['id'])
 
 
 def _apptainer_host_environment(evidence):
@@ -634,6 +662,8 @@ def role_mounts(config, source, actor=None, *, node=None, management=None,
     elif kind == 'provider':
         for path in config['model'].values():
             add(path)
+        if uses_local_gguf(requester):
+            _mount_gguf_provider_material(config, actor, add)
         params = actor['parameters']
         add(params['grant-authority-public-key'])
         # NativeProtectedGrantCredentials reads the registry beside this hint,
@@ -725,6 +755,10 @@ def role_mounts(config, source, actor=None, *, node=None, management=None,
                 add(config['repo_benchmark']['source'])
             return role_id, home, evidence, mounts, repository_locks
         catalog = requester['catalog']
+        if uses_local_gguf(requester):
+            for key in GGUF_REQUESTER_INDEX_PATHS:
+                add(catalog['source'][key])
+            add(catalog['source'][GGUF_REQUESTER_METADATA_DIRECTORY], directory=True)
         for obj in (catalog, catalog.get('source', {})):
             for key in ('file', 'initializer_file'):
                 if key in obj:

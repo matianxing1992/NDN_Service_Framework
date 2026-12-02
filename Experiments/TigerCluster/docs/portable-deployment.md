@@ -73,6 +73,9 @@ oracle 和清理；准备时间按材料量与实测速率估计，用真实就�
 | source | 请求中准备源模型；以实际 native 分支和提交回执判断是否完成发布，不能从 journal 字段推断 |
 | source-cache | 已支持的显式推理模式，以摘要核验的文件缓存替代模型网络获取；不证明 Repo 分发通过 |
 
+GGUF 预置权重使用 `DEEPSEEK_V41_GGUF` catalog 的原生 source 路径。按模型配方封存物料，
+将各 Provider 的角色和预置分片目录写入部署配置，逐段检查后运行。[1017 GGUF 部署配方](../../recipes/deepseek-v41-flash-1017-gguf.md#provider-pipeline-material-configuration)
+
 prepare 不运行 Provider 推理。journal ready、文件存在或对象总数，都不能证明
 当前 handle 对应的精确版本已在本次 Repo 中提交。存储修改先用生产读 API 做跨实例/重启读回。
 model/quantization 改变时同步 catalog、Authority source/initializer/profile 和权限范围；

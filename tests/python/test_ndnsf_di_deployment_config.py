@@ -1063,6 +1063,87 @@ def test_filesystem_source_cache_rejects_inconsistent_inputs(ops, deployment, ba
         parser.load_deployment(write_config(root, config))
 
 
+def configure_gguf_paths(config, root):
+    config['actors'] = [row for row in config['actors'] if row['kind'] != 'repo']
+    config['network'].pop('repo_service')
+    requester = config['requester']
+    requester.pop('model_input')
+    index = root / 'material-index.json'
+    inventory = root / 'role-materials.json'
+    metadata = root / 'metadata-only'
+    metadata.mkdir()
+    for path in (index, inventory):
+        path.write_text('{}')
+    requester['catalog'] = {
+        'splitter': {'kind': 'DEEPSEEK_V41_GGUF'},
+        'source': {'gguf_material_index': str(index), 'gguf_role_index': str(inventory),
+                   'gguf_metadata_directory': str(metadata)},
+    }
+    roles = []
+    for actor in config['actors']:
+        if actor['kind'] != 'provider':
+            continue
+        role = 'Stage' + actor['id'][-1]
+        actor.setdefault('parameters', {})['roles'] = role
+        stage = root / ('shards-' + role)
+        stage.mkdir()
+        roles.append(dict(role=role, kind='gguf', backend='deepseek-v41-gguf-cpu',
+                          metadata=dict(ggufMaterialIndex=str(index), ggufRoleIndex=str(inventory),
+                                        ggufShardDirectory=str(stage))))
+    (root / 'manifest.json').write_text(json.dumps({'services': [
+        {'name': config['network']['service'], 'artifacts': roles}]}))
+    return index, inventory, metadata, roles
+
+
+@pytest.mark.parametrize('explicit_source', [False, True])
+def test_local_gguf_uses_native_requester_without_repo(ops, deployment, explicit_source):
+    parser, _ = ops
+    root, config = deployment
+    index, inventory, metadata, _ = configure_gguf_paths(config, root)
+    requester = config['requester']
+    if explicit_source:
+        requester['model_input'] = {'mode': 'source'}
+    requester['catalog']['source'] = dict(gguf_material_index=index.name, gguf_role_index=inventory.name,
+                                         gguf_metadata_directory=metadata.name)
+    frozen = parser.load_deployment(write_config(root, config))
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    actor = next(a for a in frozen['actors'] if a['kind'] == 'requester')
+    argv, _ = cluster._native_launch(frozen, actor, root,
+        {'boot_id': 'gguf-test', 'configuration_sha256': 'a' * 64})
+    assert argv == [str(root / 'release/bin/DI_NativeRequester'), '--config',
+                    str(root / 'requester.json')]
+    native = json.loads((root / 'requester.json').read_text())
+    assert native['catalog']['source'] == dict(gguf_material_index=str(index),
+        gguf_role_index=str(inventory), gguf_metadata_directory=str(metadata))
+    assert {'model_input', 'cache_compatibility', 'model_repository'}.isdisjoint(native)
+    assert all('cache-compatibility-source-dir' not in actor.get('parameters', {})
+               for actor in frozen['actors'])
+    assert not (root / 'private-model').exists()
+
+
+@pytest.mark.parametrize(('change', 'message'), [
+    ('repo', 'local GGUF requires source mode'),
+    ('stored', 'local GGUF requires source mode'),
+    ('onnx', 'local GGUF uses a material index'),
+    ('missing-index', 'gguf_role_index:required input is unavailable'),
+])
+def test_local_gguf_rejects_conflicting_model_inputs(ops, deployment, change, message):
+    parser, _ = ops
+    root, config = deployment
+    _, inventory, _, _ = configure_gguf_paths(config, root)
+    requester = config['requester']
+    if change == 'repo':
+        requester['model_repository'] = {}
+    elif change == 'stored':
+        requester['model_input'] = {'mode': 'stored'}
+    elif change == 'onnx':
+        requester['catalog']['source']['file'] = 'plan.json'
+    else:
+        inventory.unlink()
+    with pytest.raises(parser.DeploymentConfigError, match=message):
+        parser.load_deployment(write_config(root, config))
+
+
 def test_filesystem_source_cache_only_objects_are_writable_in_requester_container(node_container):
     config, _, _, capture, run = node_container
     cache = Path(config['model']['plan']).parent / 'shared-source'
@@ -1130,6 +1211,35 @@ def test_filesystem_source_cache_is_read_only_in_provider_container(node_contain
     assert result.returncode == 0, result.stderr
     argv = json.loads(capture.read_text())['argv']
     assert str(cache) + ':' + str(cache) + ':ro' in argv
+
+
+@pytest.mark.parametrize('actor_id', ['requester', 'p0', 'p1'])
+def test_local_gguf_mounts_each_native_roles_staged_inputs(node_container, actor_id):
+    config, _, _, capture, run = node_container
+    root = Path(config['model']['plan']).parent
+    index, inventory, metadata, roles = configure_gguf_paths(config, root)
+    result = run('--actor', actor_id)
+    assert result.returncode == 0, result.stderr
+    argv = json.loads(capture.read_text())['argv']
+    directories = [metadata, *(Path(row['metadata']['ggufShardDirectory']) for row in roles)]
+    selected = directories[['requester', 'p0', 'p1'].index(actor_id)]
+    for path in [index, inventory, selected]:
+        assert f'{path}:{path}:ro' in argv
+        assert f'{path}:{path}:rw' not in argv
+    for path in set(directories) - {selected}:
+        assert not any(token.startswith(str(path) + ':') for token in argv)
+
+
+def test_local_gguf_rejects_missing_staged_role_directory(node_container):
+    config, _, _, capture, run = node_container
+    root = Path(config['model']['plan']).parent
+    _, _, _, roles = configure_gguf_paths(config, root)
+    missing = Path(roles[1]['metadata']['ggufShardDirectory'])
+    missing.rmdir()
+    result = run('--actor', 'p1')
+    assert result.returncode != 0
+    assert 'CONTAINER_INPUT_DIRECTORY_MISSING:' + str(missing) in result.stderr
+    assert not capture.exists()
 
 
 @pytest.mark.parametrize('actor', ['requester', 'p0'])
