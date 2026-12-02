@@ -209,14 +209,22 @@ def ed25519_key(openssl, stem, public, env, root):
     return private, public, digest(der[12:])
 
 
-def policy_text(identities, network, provider_roles, tp_base_role):
+def policy_text(identities, network, provider_roles):
     """Controller policy for one prepared native deployment.
 
     DI registers its inference service with `CollaborationAuthorization::BaseService`,
     so the layout (stage/rank) is no longer part of service policy: a Provider is
     authorized by the plain service grant and the signed assignment decides what it
-    executes. `provider_roles` and `tp_base_role` stay in the signature because the
-    role registration, catalog and placement are still generated from them.
+    executes. `provider_roles` stays because the role registration, catalog and
+    placement are still generated from it; the base-role argument existed only to
+    write the synthetic role grant and is gone with it.
+
+    Deployment order matters when rolling this out: a Provider still built against
+    the previous registration semantics keeps `ControllerRole`, and it refuses a
+    DI assignment with "lacks controller-authorized collaboration role" once this
+    policy stops carrying the synthetic grants. Upgrade the Provider binaries
+    first, then issue the new policy. The reverse direction is safe: a new
+    Provider only needs the service grant, which the old policy still contains.
     """
     repo_services = ([network["repo_service"] + "/" + op for op in REPO_OPERATIONS]
                      if "repo" in identities else [])
@@ -1448,8 +1456,7 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         platform = dict(kind="minindn", topology=str(topology),
                         topology_sha256="sha256:" + file_digest(topology))
     policy = inputs / "controller-policy.info"
-    policy.write_text(policy_text(identities, network, provider_roles,
-                                  base_role if tensor_parallel else None))
+    policy.write_text(policy_text(identities, network, provider_roles))
     model = profile["model"]
     service = dict(model=model["name"], modelFamily=model["family"], modelFormat="onnx",
                    modelRepository=model["repository"], modelRevision=model["revision"],
@@ -1482,17 +1489,27 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
             initializer_file=str(assets["canonicalWeights"]),
             initializer_bytes=weight_row["bytes"],
             initializer_digest="sha256:" + weight_row["sha256"])
-    # Keep the sealed catalog's material bundling policy: with
-    # `prepared-role-v1` the stored model publishes one object per prepared
-    # role (plus its metadata), while dropping the field falls back to one
-    # object per graph node, which exceeds the bounded object count on a
-    # whole-region layout.
+    # Material bundling policy, when the catalog declares one.
+    #
+    # The intent was to carry `prepared-role-v1` through: it publishes one object
+    # per prepared role (plus metadata), while the fallback publishes one object
+    # per graph node, which can exceed the bounded object count on a whole-region
+    # layout. Measured against the inputs this repository actually ships, that
+    # branch has never executed: `fixtures/native-deployment/qwen06b-catalog.json`
+    # has no `publication` key, and neither did it at `bc8d4fa1c`. So every Qwen
+    # deployment — including the TP one — takes the per-graph-node fallback.
+    #
+    # This is recorded rather than silently "fixed": an earlier form indexed
+    # `catalog["publication"]` directly and raised KeyError for every deployment
+    # using the checked-in catalog, which means the intended policy was never in
+    # effect and no run has validated it. If a future catalog sets the field it is
+    # carried through unchanged; until then the comment states what happens.
     publication = {
         "artifact_root": identities["requester"] + "/model-artifacts/" + graph_row["sha256"],
         "package_manifest_digest": package_digest,
         "max_publication_bytes": catalog["recipe"]["max_source_bytes"] +
             catalog["recipe"]["max_assembled_bytes"] + profile["budgets"]["publicationMarginBytes"]}
-    if "material_bundle_policy" in catalog["publication"]:
+    if "material_bundle_policy" in catalog.get("publication", {}):
         publication["material_bundle_policy"] = catalog["publication"]["material_bundle_policy"]
     catalog["publication"] = publication
     # Slurm stores the frozen deployment under evidence; that tree must stay read-only.

@@ -10648,6 +10648,15 @@ namespace ndn_service_framework
         // as well would let an empty list fall into the ControllerRole branch,
         // where the inner `!empty()` guard skips the role check, and the service
         // grant would then never be consulted at all.
+        //
+        // Known limitation, unchanged from before this mode existed: under
+        // ControllerRole with an empty role list neither check runs, because the
+        // historical branch only ever consulted the synthetic role permission and
+        // skips it when the list is empty. That combination is an unusual
+        // registration — the DI path always names its roles — so this change keeps
+        // the behaviour rather than altering a contract other collaborations rely
+        // on. It is recorded here so the asymmetry with BaseService is not mistaken
+        // for a deliberate grant.
         if (service->second.authorization ==
             CollaborationAuthorization::ControllerRole) {
             if (!service->second.allowedRoles.empty() &&

@@ -259,10 +259,12 @@ BOOST_AUTO_TEST_CASE(Spec259BaseServiceWithEmptyRolesStillRequiresTheServiceGran
   BOOST_CHECK(waitForCount(allowedCalls, 1));
 }
 
-// The same shape under the historical mode keeps its old behaviour: an empty
-// role list means no synthetic role permission is consulted, so the service
-// grant decides.
-BOOST_AUTO_TEST_CASE(Spec259ControllerRoleWithEmptyRolesKeepsHistoricalBehaviour)
+// ControllerRole with an empty role list keeps its pre-existing behaviour, which
+// is *not* "the service grant decides": the historical branch only ever consulted
+// the synthetic role permission and skips it when the list is empty, so neither
+// check runs. Both directions are asserted so the asymmetry with BaseService is
+// pinned rather than left to be rediscovered.
+BOOST_AUTO_TEST_CASE(Spec259ControllerRoleWithEmptyRolesSkipsBothChecks)
 {
   Probe granted("controller-role-empty-granted");
   granted.grantServicePermission();
@@ -273,6 +275,18 @@ BOOST_AUTO_TEST_CASE(Spec259ControllerRoleWithEmptyRolesKeepsHistoricalBehaviour
   granted.provider->dispatchForTest(granted.requesterName, ndn::Name("/request/h1"),
                                     granted.serviceName, "All", "sel-h1");
   BOOST_CHECK(waitForCount(grantedCalls, 1));
+
+  // The limitation: without the service grant this combination is still admitted.
+  // Asserting it keeps the recorded behaviour honest; BaseService is the mode a
+  // deployment that wants the service check should register with.
+  Probe denied("controller-role-empty-denied");
+  std::atomic<int> deniedCalls{0};
+  auto deniedRegistration = registerWith(
+    *denied.provider, denied.serviceName,
+    ServiceProvider::CollaborationAuthorization::ControllerRole, deniedCalls, {});
+  denied.provider->dispatchForTest(denied.requesterName, ndn::Name("/request/h2"),
+                                   denied.serviceName, "All", "sel-h2");
+  BOOST_CHECK(waitForCount(deniedCalls, 1));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

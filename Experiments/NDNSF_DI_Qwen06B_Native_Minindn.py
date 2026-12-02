@@ -1041,6 +1041,13 @@ def policy_text(provider_names: list[str], stage_roles: list[str],
     stage or rank it executes. `stage_roles` and `provider_role_mode` are kept in
     the signature because the role registration, catalog and placement still need
     them; only the synthetic `/ROLE/...` grants are gone.
+
+    Deployment order matters when rolling this out: a Provider still built against
+    the previous registration semantics keeps `ControllerRole` and refuses a DI
+    assignment once this policy stops carrying the synthetic grants. Upgrade the
+    Provider binaries first, then issue the new policy. The reverse direction is
+    safe, because a new Provider only needs the service grant that the old policy
+    already contains.
     """
     if provider_role_mode not in {"stage", "all"}:
         raise ValueError("invalid provider role mode")

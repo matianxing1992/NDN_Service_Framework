@@ -31,7 +31,7 @@ class NativePreparationBoundaryTest(unittest.TestCase):
             dict(controller='/controller', authority='/authority', requester='/user',
                  provider='/provider'),
             dict(service='/infer', artifact_service='/grant'),
-            {'provider': ['umt5-single', '/dit/rank/0']}, None)
+            {'provider': ['umt5-single', '/dit/rank/0']})
         self.assertIn('/infer', policy)
         self.assertNotIn('/infer/ROLE', policy)
         # Any layout, absolute or flat, produces the same permission set: that is
@@ -40,7 +40,7 @@ class NativePreparationBoundaryTest(unittest.TestCase):
             dict(controller='/controller', authority='/authority', requester='/user',
                  provider='/provider'),
             dict(service='/infer', artifact_service='/grant'),
-            {'provider': ['umt5-single']}, 'tp-base')
+            {'provider': ['umt5-single']})
         self.assertEqual(policy, other)
 
     def test_explicit_profile_binds_portable_inputs_and_native_roles(self):
