@@ -215,7 +215,9 @@ compare(const NativeJson& policy, const Path& reference, const Path& ingress, co
   const auto cut = bounded(policy, "cut", layers);
   const auto eos = bounded(policy, "eosToken", vocabulary);
   const auto maximum = bounded(policy, "maxNewTokens", MAX_ROUNDS);
-  require(width && cut && cut < layers && eos < vocabulary && maximum,
+  const auto minimum = policy.contains("minNewTokens")
+    ? bounded(policy, "minNewTokens", maximum) : 1;
+  require(width && cut && cut < layers && eos < vocabulary && minimum && maximum,
           "invalid frozen model dimensions or generation limits");
   const auto model = policy.at("modelDigest").get<std::string>();
   const auto revision = policy.at("sourceRevision").get<std::string>();
@@ -245,6 +247,7 @@ compare(const NativeJson& policy, const Path& reference, const Path& ingress, co
           complete.at("eosToken") == eos && complete.at("maxNewTokens") == maximum,
           "reference completion does not match the frozen workload");
   const auto generated = tokens(complete.at("generatedTokens"), vocabulary);
+  require(generated.size() >= minimum, "reference did not cover the required decode epochs");
   const bool endedByEos = static_cast<std::size_t>(generated.back()) == eos;
   require(generated.size() <= maximum && (endedByEos || generated.size() == maximum) &&
           std::none_of(generated.begin(), std::prev(generated.end()),

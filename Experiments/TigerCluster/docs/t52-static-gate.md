@@ -176,6 +176,12 @@ Missing hop:
   An installed CPU MiniNDN fixture passed two requests with three epochs each
   and rejected an omitted shared expert field and changed expert IDs at their
   decode epoch. The full-weight comparison remains open.
+- The T52 policy requires exactly three generated tokens to exercise prefill
+  and two decode epochs. The Waf-installed comparator accepted the two
+  previously captured native MiniNDN requests with this bound and with the
+  legacy policy. It rejected a matching one-token EOS result at the coverage
+  check, and rejected invalid minimums. The receipt is in
+  `results/spec273-minimum-epochs.hpc8eHNj/coverage.json`.
 
 - CPU reference build job 315427 linked the pinned reference and reached its
   expected missing-model rejection through the native entry point. The job

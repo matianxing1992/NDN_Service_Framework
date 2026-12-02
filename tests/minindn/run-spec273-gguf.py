@@ -501,7 +501,8 @@ def prepare_oracle_comparison(output, oracle, receipt):
     roles = {row["role"]: row for row in receipt["stagingPlan"]["roles"]}
     save(policy, dict(workload, schema="ndnsf-di-gguf-pp-oracle-v1", modelDigest=model,
         sourceRevision=revision, tokenizerDigest=receipt["tokenizerDigest"], vocabularySize=3,
-        hiddenSize=32, layerCount=3, logitsAbsoluteTolerance=1e-5, stateAbsoluteTolerance=1e-5,
+        hiddenSize=32, layerCount=3, minNewTokens=3,
+        logitsAbsoluteTolerance=1e-5, stateAbsoluteTolerance=1e-5,
         layerOracle={"expertCount": 2, "topK": 2, "engramLayers": [0], "engramHeads": 1,
                      "engramHeadWidth": 32, "engramRowCount": 7,
                      "routeWeightAbsoluteTolerance": 1e-6, "sharedExpertAbsoluteTolerance": 0,
@@ -544,6 +545,19 @@ def prepare_oracle_comparison(output, oracle, receipt):
 
 
 def verify_oracle_rejections(compare, policy, reference, captures, final, request, env, work):
+    early = work / "oracle-early-eos"
+    early.mkdir()
+    complete = json.loads((reference / "complete.json").read_bytes())
+    save(early / "complete.json", dict(complete, generatedTokens=[complete["eosToken"]]))
+    stopped = json.loads(final.read_bytes())
+    early_final = work / "oracle-early-eos-final.json"
+    save(early_final, dict(stopped, tokenIds=[complete["eosToken"]], finishReason="eos"))
+    result = subprocess.run([compare, policy, early, captures["Stage0"], captures["Stage1"],
+                             early_final, request], env=env, capture_output=True, timeout=30)
+    if (result.returncode != 1 or
+            b"reference did not cover the required decode epochs" not in result.stderr):
+        raise RuntimeError("EOS before the required decode epochs did not fail the coverage check")
+
     terminal = work / "oracle-negative-terminal"
     shutil.copytree(captures["Stage1"], terminal)
     for path in terminal.glob("*.json"):

@@ -642,7 +642,9 @@ Freeze the `ndnsf-di-gguf-pp-oracle-v1` policy before the runs. It records
 `modelDigest`, `sourceRevision`, `tokenizerDigest`, two ordered `participants`
 with `provider` and `artifactDigest`, `layerCount`, `cut`, `hiddenSize`,
 `vocabularySize`, `promptTokens`, `context`, `eosToken`, `maxNewTokens`,
-`logitsAbsoluteTolerance`, and `stateAbsoluteTolerance`. The 40-layer policy
+`logitsAbsoluteTolerance`, and `stateAbsoluteTolerance`. Set `minNewTokens`
+and `maxNewTokens` to 3 for T52 to require one prefill and two decode epochs.
+An earlier EOS fails this workload's coverage. The 40-layer policy
 also requires `layerOracle` with `expertCount`, `topK`, `engramLayers`,
 `engramHeads`, `engramHeadWidth`, `engramRowCount`, and absolute tolerances
 `routeWeightAbsoluteTolerance`, `sharedExpertAbsoluteTolerance`,
