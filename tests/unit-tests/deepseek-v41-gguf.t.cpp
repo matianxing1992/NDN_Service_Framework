@@ -529,6 +529,35 @@ BOOST_AUTO_TEST_CASE(GgufLogitsRunnerTranslatesTokenInputsAndLogits)
   BOOST_CHECK_THROW(runner.run(empty), std::runtime_error);
 }
 
+BOOST_AUTO_TEST_CASE(ProcessBackendReadsLogitsFile)
+{
+  TempDirectory directory;
+  const auto runner = directory.path("fake-runner.sh");
+  {
+    std::ofstream script(runner);
+    BOOST_REQUIRE(script);
+    script << "#!/bin/sh\n"
+              "out=\"\"\n"
+              "while [ $# -gt 0 ]; do\n"
+              "  if [ \"$1\" = \"--logits-out\" ]; then out=\"$2\"; fi\n"
+              "  shift\n"
+              "done\n"
+              "[ -n \"$out\" ] || exit 3\n"
+              "printf '\\000\\000\\200?\\000\\000\\000@\\000\\000@@' > \"$out\"\n";
+  }
+  std::filesystem::permissions(runner, std::filesystem::perms::owner_exec |
+    std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+    std::filesystem::perm_options::add);
+  const auto model = directory.path("fake.gguf");
+  writeFile(model, makeShard({kGate}));
+  GgufProcessBackend backend(runner.string(), model.string(), 1, 0);
+  const auto values = backend.logits({1, 2, 3});
+  BOOST_REQUIRE_EQUAL(values.size(), 3u);
+  BOOST_CHECK_CLOSE(values[0], 1.0f, 0.001f);
+  BOOST_CHECK_CLOSE(values[1], 2.0f, 0.001f);
+  BOOST_CHECK_CLOSE(values[2], 3.0f, 0.001f);
+}
+
 BOOST_AUTO_TEST_CASE(MaterialIndexFileReopensAndRejectsTampering)
 {
   TempDirectory directory;

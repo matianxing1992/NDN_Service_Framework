@@ -26,6 +26,29 @@ public:
   logits(const std::vector<std::int64_t>& tokens) = 0;
 };
 
+/** Process-backed GGUF backend for the native runner prototype.
+ *
+ * It invokes the maintained `ndnsf-di-gguf-runner` with authenticated token ids
+ * and reads its `--logits-out` file.  The runner path/model are explicit; this
+ * class does not search PATH or download anything.  It is a transitional backend
+ * until llama.cpp/ggml is linked into the Provider process.
+ */
+class GgufProcessBackend final : public GgufLogitsBackend
+{
+public:
+  GgufProcessBackend(std::string runner, std::string model,
+                     std::uint32_t threads = 8, std::int32_t gpuLayers = 0);
+
+  std::vector<float>
+  logits(const std::vector<std::int64_t>& tokens) override;
+
+private:
+  std::string m_runner;
+  std::string m_model;
+  std::uint32_t m_threads;
+  std::int32_t m_gpuLayers;
+};
+
 /** NDNSF NativeModelRunner adapter for a GGUF logits step. */
 class GgufLogitsRunner final : public NativeModelRunner
 {

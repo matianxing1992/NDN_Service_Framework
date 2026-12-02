@@ -2,8 +2,15 @@
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 
+#include <cerrno>
+#include <fcntl.h>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <string>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 namespace ndnsf::di::deepseek {
 namespace {
@@ -56,6 +63,95 @@ tokenIds(const NamedTensorView& input)
 }
 
 } // namespace
+
+GgufProcessBackend::GgufProcessBackend(std::string runner, std::string model,
+                                       std::uint32_t threads,
+                                       std::int32_t gpuLayers)
+  : m_runner(std::move(runner))
+  , m_model(std::move(model))
+  , m_threads(threads)
+  , m_gpuLayers(gpuLayers)
+{
+  if (m_runner.empty() || m_model.empty() || m_threads == 0 || m_gpuLayers < 0)
+    throw std::invalid_argument("GGUF_PROCESS_BACKEND_ARGUMENT");
+  if (access(m_runner.c_str(), X_OK) != 0)
+    throw std::invalid_argument("GGUF_PROCESS_RUNNER_NOT_EXECUTABLE");
+  if (access(m_model.c_str(), R_OK) != 0)
+    throw std::invalid_argument("GGUF_PROCESS_MODEL_NOT_READABLE");
+}
+
+std::vector<float>
+GgufProcessBackend::logits(const std::vector<std::int64_t>& tokens)
+{
+  if (tokens.empty())
+    throw std::runtime_error("GGUF_PROCESS_TOKENS_EMPTY");
+  std::string tokenText;
+  for (const auto token : tokens) {
+    if (!tokenText.empty()) tokenText += ',';
+    tokenText += std::to_string(token);
+  }
+  char pathTemplate[] = "/tmp/ndnsf-gguf-logits-XXXXXX";
+  const int descriptor = mkstemp(pathTemplate);
+  if (descriptor < 0)
+    throw std::runtime_error("GGUF_PROCESS_TEMP_FILE");
+  close(descriptor);
+  const std::string logitsPath(pathTemplate);
+  std::vector<std::string> arguments = {
+    m_runner, "-m", m_model, "--tokens", tokenText, "-n", "0",
+    "-ngl", std::to_string(m_gpuLayers), "-t", std::to_string(m_threads),
+    "-c", std::to_string(tokens.size() + 1), "--logits-out", logitsPath};
+  std::vector<char*> argv;
+  argv.reserve(arguments.size() + 1);
+  for (auto& argument : arguments)
+    argv.push_back(argument.data());
+  argv.push_back(nullptr);
+  const auto child = fork();
+  if (child < 0) {
+    unlink(logitsPath.c_str());
+    throw std::runtime_error("GGUF_PROCESS_FORK");
+  }
+  if (child == 0) {
+    const auto null = open("/dev/null", O_WRONLY);
+    if (null >= 0) {
+      dup2(null, STDOUT_FILENO);
+      dup2(null, STDERR_FILENO);
+      close(null);
+    }
+    execv(argv[0], argv.data());
+    _exit(127);
+  }
+  int status = 0;
+  if (waitpid(child, &status, 0) < 0) {
+    unlink(logitsPath.c_str());
+    throw std::runtime_error("GGUF_PROCESS_WAIT");
+  }
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    unlink(logitsPath.c_str());
+    throw std::runtime_error("GGUF_PROCESS_RUNNER_FAILED");
+  }
+  std::FILE* input = std::fopen(logitsPath.c_str(), "rb");
+  if (input == nullptr) {
+    unlink(logitsPath.c_str());
+    throw std::runtime_error("GGUF_PROCESS_LOGITS_OPEN");
+  }
+  std::fseek(input, 0, SEEK_END);
+  const auto bytes = std::ftell(input);
+  std::fseek(input, 0, SEEK_SET);
+  if (bytes <= 0 || bytes % static_cast<long>(sizeof(float)) != 0) {
+    std::fclose(input);
+    unlink(logitsPath.c_str());
+    throw std::runtime_error("GGUF_PROCESS_LOGITS_SIZE");
+  }
+  std::vector<float> result(static_cast<std::size_t>(bytes) / sizeof(float));
+  if (std::fread(result.data(), sizeof(float), result.size(), input) != result.size()) {
+    std::fclose(input);
+    unlink(logitsPath.c_str());
+    throw std::runtime_error("GGUF_PROCESS_LOGITS_READ");
+  }
+  std::fclose(input);
+  unlink(logitsPath.c_str());
+  return result;
+}
 
 GgufLogitsRunner::GgufLogitsRunner(std::shared_ptr<GgufLogitsBackend> backend,
                                    std::string tokenInputName,
