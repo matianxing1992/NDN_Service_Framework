@@ -263,6 +263,32 @@ BOOST_AUTO_TEST_CASE(MaterialIndexIsCanonicalAndBindsShardDigest)
   BOOST_CHECK_THROW(nativeGgufMaterialIndexJson({path, path}), std::runtime_error);
 }
 
+BOOST_AUTO_TEST_CASE(MaterialIndexFileReopensAndRejectsTampering)
+{
+  TempDirectory directory;
+  const auto shardPath = directory.path("model-00001-of-00006.gguf");
+  writeFile(shardPath, makeShard({kGate, kEngram}));
+  const auto indexPath = directory.path("material-index.json");
+  const auto json = nativeGgufMaterialIndexJson({shardPath});
+  std::ofstream(indexPath, std::ios::binary) << json;
+
+  const auto reopened = nativeReadGgufMaterialIndexFile(indexPath);
+  BOOST_REQUIRE_EQUAL(reopened.size(), 1u);
+  BOOST_CHECK_EQUAL(reopened[0].tensors.size(), 2u);
+
+  auto tampered = json;
+  const auto bytePosition = tampered.find("\"bytes\":132");
+  BOOST_REQUIRE(bytePosition != std::string::npos);
+  tampered.replace(bytePosition, std::string("\"bytes\":132").size(), "\"bytes\":131");
+  std::ofstream(indexPath, std::ios::binary | std::ios::trunc) << tampered;
+  BOOST_CHECK_THROW(nativeReadGgufMaterialIndexFile(indexPath), std::runtime_error);
+
+  // Restore a valid index, then change the shard bytes; its digest must fail.
+  std::ofstream(indexPath, std::ios::binary | std::ios::trunc) << json;
+  std::ofstream(shardPath, std::ios::binary | std::ios::app) << "x";
+  BOOST_CHECK_THROW(nativeReadGgufMaterialIndexFile(indexPath), std::runtime_error);
+}
+
 BOOST_AUTO_TEST_CASE(TensorBytesRejectsNonBlockShapes)
 {
   BOOST_CHECK_THROW(nativeGgufTensorBytes(GgufTensorType::IQ2_XXS, {128}),

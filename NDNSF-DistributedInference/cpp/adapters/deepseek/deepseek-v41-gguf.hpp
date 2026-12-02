@@ -106,6 +106,16 @@ nativeGgufShardSha256(const std::filesystem::path& path);
 std::string
 nativeGgufMaterialIndexJson(const std::vector<std::filesystem::path>& shards);
 
+/** Reopen and fully revalidate a sealed material-index file.
+ *
+ * Parses the canonical index, rereads every referenced shard from disk, and
+ * requires the regenerated inventory to be byte-equivalent (ignoring JSON
+ * formatting).  This is the fresh-process/reopen and tamper-detection boundary
+ * for T50 preparation.
+ */
+std::vector<GgufShardIndex>
+nativeReadGgufMaterialIndexFile(const std::filesystem::path& indexFile);
+
 /** Official type name for diagnostics and material manifests. */
 const char*
 nativeGgufTensorTypeName(GgufTensorType type) noexcept;

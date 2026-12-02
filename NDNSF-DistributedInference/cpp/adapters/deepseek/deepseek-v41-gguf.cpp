@@ -503,4 +503,48 @@ nativeGgufMaterialIndexJson(const std::vector<std::filesystem::path>& shards)
   return ndnsf::di::nativeCanonicalJson(document);
 }
 
+std::vector<GgufShardIndex>
+nativeReadGgufMaterialIndexFile(const std::filesystem::path& indexFile)
+{
+  std::ifstream input(indexFile, std::ios::binary);
+  if (!input)
+    fail("GGUF_INDEX_OPEN_FAILED", indexFile.string());
+  input.seekg(0, std::ios::end);
+  const auto length = input.tellg();
+  if (length < 0 || static_cast<std::uint64_t>(length) > 256 * 1024 * 1024)
+    fail("GGUF_INDEX_SIZE", indexFile.string());
+  input.seekg(0, std::ios::beg);
+  std::string text(static_cast<std::size_t>(length), '\0');
+  if (length)
+    input.read(text.data(), length);
+  if (!input)
+    fail("GGUF_INDEX_READ", indexFile.string());
+  ndnsf::di::NativeJson document;
+  try {
+    document = ndnsf::di::nativeParseJson(text, 64);
+  } catch (const std::exception&) {
+    fail("GGUF_INDEX_JSON", indexFile.string());
+  }
+  if (!document.is_object() ||
+      document.at("schema").get<std::string>() != "ndnsf-di-gguf-material-index-v1" ||
+      !document.at("shards").is_array())
+    fail("GGUF_INDEX_SCHEMA", indexFile.string());
+  std::vector<std::filesystem::path> shards;
+  for (const auto& entry : document.at("shards")) {
+    if (!entry.is_object() || !entry.at("path").is_string())
+      fail("GGUF_INDEX_SCHEMA", indexFile.string());
+    shards.emplace_back(entry.at("path").get<std::string>());
+  }
+  if (shards.empty())
+    fail("GGUF_INDEX_SCHEMA", indexFile.string());
+  const auto regenerated = ndnsf::di::nativeParseJson(nativeGgufMaterialIndexJson(shards), 64);
+  if (!(regenerated == document))
+    fail("GGUF_INDEX_MISMATCH", indexFile.string());
+  std::vector<GgufShardIndex> result;
+  result.reserve(shards.size());
+  for (const auto& shard : shards)
+    result.push_back(nativeReadGgufShardIndex(shard));
+  return result;
+}
+
 } // namespace ndnsf::di::deepseek

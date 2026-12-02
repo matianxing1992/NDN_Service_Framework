@@ -10,8 +10,18 @@
 int
 main(int argc, char** argv)
 {
+  if (argc == 3 && std::string(argv[1]) == "--verify") {
+    try {
+      const auto shards = ndnsf::di::deepseek::nativeReadGgufMaterialIndexFile(argv[2]);
+      std::cout << "{\"ok\":true,\"shards\":" << shards.size() << "}\n";
+      return 0;
+    } catch (const std::exception& error) {
+      std::cerr << error.what() << '\n';
+      return 1;
+    }
+  }
   if (argc < 2) {
-    std::cerr << "usage: ndnsf-di-gguf-index SHARD..." << std::endl;
+    std::cerr << "usage: ndnsf-di-gguf-index SHARD... | --verify INDEX" << std::endl;
     return 2;
   }
   std::vector<std::filesystem::path> shards;
