@@ -201,6 +201,16 @@ void
 nativeVerifyGgufRoleMaterialIndexFile(const std::filesystem::path& indexFile,
                                     const std::filesystem::path& roleFile);
 
+/** Admit the pinned index pair against a node-local copy of its shards.
+ * Keep the material identity independent of staging. Returned indexes use the
+ * actual local paths and verify each payload block on read.
+ */
+std::vector<GgufShardIndex>
+nativeOpenPinnedGgufRoleMaterialIndexFile(const std::filesystem::path& indexFile,
+                                        const std::filesystem::path& roleFile,
+                                        const std::string& expectedDigest,
+                                        const std::filesystem::path& shardDirectory);
+
 /** One routed expert's byte interval inside a stacked expert tensor.
  *
  * GGUF stores routed experts as an extra last dimension (for example

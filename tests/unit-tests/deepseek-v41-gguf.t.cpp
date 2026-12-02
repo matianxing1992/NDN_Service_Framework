@@ -423,6 +423,47 @@ BOOST_AUTO_TEST_CASE(RoleClosureValidatesAllLayersAndEngram)
     std::runtime_error, [](const std::runtime_error& error) {
       return std::string(error.what()).rfind("GGUF_ROLE_LAYER_OUT_OF_RANGE", 0) == 0;
     });
+
+  const auto indexFile = directory.path("material-index.json");
+  const auto roleFile = directory.path("role-materials.json");
+  const auto inventory = nativeGgufMaterialIndexJson({path});
+  const auto identity = ndnsf::di::nativePlanningDigest(inventory);
+  std::ofstream(indexFile) << inventory;
+  std::ofstream(roleFile) << nativeGgufRoleMaterialsFromIndex(indexFile);
+  const auto stage = directory.path("staged");
+  std::filesystem::create_directory(stage);
+  const auto stagedShard = stage / path.filename();
+  std::filesystem::rename(path, stagedShard);
+  const auto reopened = nativeOpenPinnedGgufRoleMaterialIndexFile(indexFile, roleFile,
+                                                                 identity, stage);
+  BOOST_REQUIRE_EQUAL(reopened.size(), 1u);
+  BOOST_CHECK_EQUAL(reopened.front().path, stagedShard.string());
+  const auto bytes = nativeReadGgufTensorRange(stagedShard, reopened.front(),
+                                              tensors.front().name, 0, 1);
+  BOOST_REQUIRE_EQUAL(bytes.size(), 1u);
+  BOOST_CHECK_EQUAL(bytes[0], 0u);
+
+  const auto replaced = directory.path("outside-stage.gguf");
+  std::filesystem::rename(stagedShard, replaced);
+  std::filesystem::create_symlink(replaced, stagedShard);
+  BOOST_CHECK_EXCEPTION(nativeOpenPinnedGgufRoleMaterialIndexFile(indexFile, roleFile,
+                                                                  identity, stage),
+    std::runtime_error, [](const std::runtime_error& error) {
+      return std::string(error.what()).rfind("GGUF_OPEN_FAILED", 0) == 0;
+    });
+
+  const auto duplicateDirectory = directory.path("duplicate");
+  std::filesystem::create_directory(duplicateDirectory);
+  const auto sameName = duplicateDirectory / path.filename();
+  writeFile(path, makeShard(tensors, false, 3, offset, false, 40));
+  writeFile(sameName, makeShard({kGate}));
+  const auto ambiguous = nativeGgufMaterialIndexJson({path, sameName});
+  std::ofstream(indexFile) << ambiguous;
+  BOOST_CHECK_EXCEPTION(nativeOpenPinnedGgufRoleMaterialIndexFile(
+    indexFile, roleFile, ndnsf::di::nativePlanningDigest(ambiguous), stage),
+    std::runtime_error, [](const std::runtime_error& error) {
+      return std::string(error.what()).rfind("GGUF_SHARD_FILENAME_DUPLICATE", 0) == 0;
+    });
 }
 
 BOOST_AUTO_TEST_CASE(RoutedExpertSlicesUseTheStackedLastDimension)

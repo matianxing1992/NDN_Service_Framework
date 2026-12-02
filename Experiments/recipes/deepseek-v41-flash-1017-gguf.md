@@ -71,6 +71,18 @@ From a fresh process, verify both files and the referenced shards together:
 ndnsf-di-gguf-index --verify /path/material-index.json /path/role-materials.json
 ```
 
+For files already staged on a node's NVMe, reuse the original indexes and test
+the node-local copy with the digest pinned in deployment configuration:
+
+```bash
+ndnsf-di-gguf-index --verify-pinned /path/material-index.json /path/role-materials.json \
+  "sha256:<pinned-material-digest>" /absolute/path/to/node-local-shards
+```
+
+The node-local files use the sealed shard basenames. Preflight checks the
+index pair and the staged shard headers. The native range reader verifies
+payload blocks when they are accessed.
+
 ## Route assessment: why not GGUF -> ONNX
 
 Checked 2026-12-02 against maintained sources:

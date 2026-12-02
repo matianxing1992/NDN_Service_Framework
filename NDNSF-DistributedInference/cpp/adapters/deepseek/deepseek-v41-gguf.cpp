@@ -829,9 +829,34 @@ struct VerifiedMaterialIndex
   std::string digest;
 };
 
+std::vector<GgufShardIndex>
+readStagedShardIndexes(const std::vector<std::filesystem::path>& sealedPaths,
+                       const std::filesystem::path& localDirectory)
+{
+  std::set<std::filesystem::path> names;
+  for (const auto& path : sealedPaths) {
+    const auto name = path.filename();
+    if (name.empty() || name == "." || name == "..")
+      fail("GGUF_SHARD_FILENAME", path.string());
+    if (!names.insert(name).second)
+      fail("GGUF_SHARD_FILENAME_DUPLICATE", name.string());
+  }
+  std::vector<GgufShardIndex> indexes;
+  indexes.reserve(sealedPaths.size());
+  for (const auto& path : sealedPaths) {
+    auto index = nativeReadGgufShardIndex(localDirectory / path.filename());
+    // Reconstruct the sealed documents with their original names. Only the
+    // returned consumer index is rebound after both documents are checked.
+    index.path = path.string();
+    indexes.push_back(std::move(index));
+  }
+  return indexes;
+}
+
 VerifiedMaterialIndex
 readVerifiedMaterialIndex(const std::filesystem::path& indexFile,
-                          const std::string* expectedDigest = nullptr)
+                          const std::string* expectedDigest = nullptr,
+                          const std::filesystem::path& stagedDirectory = {})
 {
   const auto document = readIndexDocument(indexFile);
   const auto canonical = ndnsf::di::nativeCanonicalJson(document);
@@ -853,7 +878,8 @@ readVerifiedMaterialIndex(const std::filesystem::path& indexFile,
     }
     if (shards.empty())
       fail("GGUF_INDEX_SCHEMA", indexFile.string());
-    auto indexes = readShardIndexes(std::move(shards));
+    auto indexes = stagedDirectory.empty() ? readShardIndexes(std::move(shards))
+                                           : readStagedShardIndexes(shards, stagedDirectory);
     const auto* pinnedShards = expectedDigest != nullptr ? &document.at("shards") : nullptr;
     const auto regenerated = ndnsf::di::nativeCanonicalJson(
       buildMaterialIndex(indexes, includeBlocks, pinnedShards));
@@ -977,6 +1003,14 @@ buildVerifiedRoleMaterials(const VerifiedMaterialIndex& material)
   return roles;
 }
 
+void
+verifyRoleMaterials(const VerifiedMaterialIndex& material, const std::filesystem::path& roleFile)
+{
+  const auto roles = ndnsf::di::nativeCanonicalJson(readIndexDocument(roleFile));
+  if (ndnsf::di::nativeCanonicalJson(buildVerifiedRoleMaterials(material)) != roles)
+    fail("GGUF_ROLE_INDEX_MISMATCH", roleFile.string());
+}
+
 } // namespace
 
 std::string
@@ -1016,9 +1050,26 @@ void
 nativeVerifyGgufRoleMaterialIndexFile(const std::filesystem::path& indexFile,
                                     const std::filesystem::path& roleFile)
 {
-  const auto roles = ndnsf::di::nativeCanonicalJson(readIndexDocument(roleFile));
-  if (nativeGgufRoleMaterialsFromIndex(indexFile) != roles)
-    fail("GGUF_ROLE_INDEX_MISMATCH", roleFile.string());
+  verifyRoleMaterials(readVerifiedMaterialIndex(indexFile), roleFile);
+}
+
+std::vector<GgufShardIndex>
+nativeOpenPinnedGgufRoleMaterialIndexFile(const std::filesystem::path& indexFile,
+                                        const std::filesystem::path& roleFile,
+                                        const std::string& expectedDigest,
+                                        const std::filesystem::path& shardDirectory)
+{
+  if (!shardDirectory.is_absolute())
+    fail("GGUF_SHARD_DIRECTORY", shardDirectory.string());
+  std::error_code error;
+  const auto localDirectory = std::filesystem::canonical(shardDirectory, error);
+  if (error || !std::filesystem::is_directory(localDirectory, error) || error)
+    fail("GGUF_SHARD_DIRECTORY", shardDirectory.string());
+  auto material = readVerifiedMaterialIndex(indexFile, &expectedDigest, localDirectory);
+  verifyRoleMaterials(material, roleFile);
+  for (auto& shard : material.shards)
+    shard.path = (localDirectory / std::filesystem::path(shard.path).filename()).string();
+  return std::move(material.shards);
 }
 
 } // namespace ndnsf::di::deepseek

@@ -47,9 +47,21 @@ main(int argc, char** argv)
       return 1;
     }
   }
+  if (argc == 6 && std::string(argv[1]) == "--verify-pinned") {
+    try {
+      const auto shards = ndnsf::di::deepseek::nativeOpenPinnedGgufRoleMaterialIndexFile(
+        argv[2], argv[3], argv[4], argv[5]);
+      std::cout << "{\"ok\":true,\"shards\":" << shards.size() << "}\n";
+      return 0;
+    } catch (const std::exception& error) {
+      std::cerr << error.what() << '\n';
+      return 1;
+    }
+  }
   if (argc < 2 || std::string(argv[1]).rfind("--", 0) == 0) {
     std::cerr << "usage: ndnsf-di-gguf-index SHARD... | --roles SHARD... | "
-                 "--roles-from-index INDEX | --verify INDEX [ROLE_INDEX]\n";
+                 "--roles-from-index INDEX | --verify INDEX [ROLE_INDEX] | "
+                 "--verify-pinned INDEX ROLE_INDEX DIGEST SHARD_DIRECTORY\n";
     return 2;
   }
   std::vector<std::filesystem::path> shards;

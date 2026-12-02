@@ -230,6 +230,40 @@ class GgufMaterialPreparationTest(unittest.TestCase):
         self.assertEqual(rejected.returncode, 1)
         self.assertIn("GGUF_INDEX_MISMATCH", rejected.stderr)
 
+    @unittest.skipUnless(os.environ.get("NDNSF_GGUF_TOOL"),
+                         "set NDNSF_GGUF_TOOL to an ndnsf-di-gguf-index binary")
+    def test_pinned_launch_preflight_reads_node_local_shards(self):
+        shard = self.root / "model.gguf"
+        synthetic_full_shard(shard)
+        output = self.root / "material-local"
+        tool = os.environ["NDNSF_GGUF_TOOL"]
+        prepare.prepare(output, [shard], tool)
+        material = output / "material-index.json"
+        roles = output / "role-materials.json"
+        pinned = "sha256:" + hashlib.sha256(material.read_bytes().rstrip(b"\n")).hexdigest()
+
+        node_directory = self.root / "node-cache"
+        node_directory.mkdir()
+        check = [tool, "--verify-pinned", str(material), str(roles), pinned, str(node_directory)]
+        missing = subprocess.run(check, capture_output=True, text=True, check=False)
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("GGUF_OPEN_FAILED", missing.stderr)
+
+        shard.rename(node_directory / shard.name)
+        reopened = subprocess.run(check, capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(reopened.stdout), {"ok": True, "shards": 1})
+        wrong_digest = check[:-2] + ["sha256:" + "0" * 64, check[-1]]
+        rejected = subprocess.run(wrong_digest, capture_output=True, text=True, check=False)
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn("GGUF_INDEX_DIGEST_MISMATCH", rejected.stderr)
+
+        changed_roles = json.loads(roles.read_text())
+        changed_roles["roles"].pop()
+        roles.write_text(json.dumps(changed_roles))
+        rejected = subprocess.run(check, capture_output=True, text=True, check=False)
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn("GGUF_ROLE_INDEX_MISMATCH", rejected.stderr)
+
     def test_expected_digest_mismatch_is_rejected(self):
         expected = {self.shards[0].name: {"bytes": self.shards[0].stat().st_size,
                                           "sha256": "f" * 64}}
