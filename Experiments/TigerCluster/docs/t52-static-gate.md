@@ -35,6 +35,10 @@ Available real evidence:
   It compared all selected IDs, weights and both output rows with an
   independent oracle and checked direct and cached equivalence. The fixture
   includes only the routed ranges needed by those inputs.
+- The CPU decoder layer wrapper now uses the authenticated mHC and RMS
+  weights on both sides of the attention boundary. It returns the hidden
+  and FFN pre-mix required by the next layer. Native attention, Engram and
+  KV state still need stage integration.
 
 Missing hop:
 

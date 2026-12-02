@@ -1,0 +1,333 @@
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-layer.hpp"
+
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <stdexcept>
+
+namespace ndnsf::di::deepseek {
+namespace {
+
+constexpr std::size_t STREAMS = 4;
+constexpr std::size_t MIX_COLS = STREAMS * (STREAMS + 2);
+
+struct Weight
+{
+  const GgufShardIndex* shard;
+  const GgufTensorInfo* tensor;
+};
+
+struct Sublayer
+{
+  Weight projection;
+  Weight scale;
+  Weight base;
+  Weight norm;
+};
+
+struct Layer
+{
+  Sublayer attention;
+  Sublayer ffn;
+};
+
+struct Mix
+{
+  std::vector<float> pre;
+  std::vector<float> post;
+  std::vector<float> comb;
+};
+
+std::vector<float>
+readWeight(const Weight& weight)
+{
+  const auto bytes = nativeReadGgufTensorRange(weight.shard->path, *weight.shard,
+                                              weight.tensor->name, 0, weight.tensor->dataBytes);
+  std::vector<float> output(bytes.size() / sizeof(float));
+  std::memcpy(output.data(), bytes.data(), bytes.size());
+  if (!std::all_of(output.begin(), output.end(), [](float x) { return std::isfinite(x); }))
+    throw std::runtime_error("GGUF_CPU_LAYER_WEIGHT_NUMERICS");
+  return output;
+}
+
+float
+inverseRms(const float* row, std::size_t cols, float epsilon)
+{
+  double sum = 0;
+  for (std::size_t i = 0; i < cols; ++i)
+    sum += double(row[i]) * row[i];
+  return static_cast<float>(1.0 / std::sqrt(sum / cols + epsilon));
+}
+
+void
+requireFinite(const std::vector<float>& input, const char* error)
+{
+  if (!std::all_of(input.begin(), input.end(), [](float x) { return std::isfinite(x); }))
+    throw std::runtime_error(error);
+}
+
+void
+sinkhorn(float* matrix, float epsilon, std::size_t iterations)
+{
+  for (std::size_t src = 0; src < STREAMS; ++src) {
+    auto* row = matrix + src * STREAMS;
+    const auto maximum = *std::max_element(row, row + STREAMS);
+    float sum = 0;
+    for (std::size_t dst = 0; dst < STREAMS; ++dst) {
+      row[dst] = std::exp(row[dst] - maximum);
+      sum += row[dst];
+    }
+    for (std::size_t dst = 0; dst < STREAMS; ++dst)
+      row[dst] = row[dst] / sum + epsilon;
+  }
+  for (std::size_t iteration = 0; iteration < iterations; ++iteration) {
+    if (iteration > 0) {
+      for (std::size_t src = 0; src < STREAMS; ++src) {
+        auto* row = matrix + src * STREAMS;
+        float sum = 0;
+        for (std::size_t dst = 0; dst < STREAMS; ++dst)
+          sum += row[dst];
+        for (std::size_t dst = 0; dst < STREAMS; ++dst)
+          row[dst] /= sum + epsilon;
+      }
+    }
+    for (std::size_t dst = 0; dst < STREAMS; ++dst) {
+      float sum = 0;
+      for (std::size_t src = 0; src < STREAMS; ++src)
+        sum += matrix[src * STREAMS + dst];
+      for (std::size_t src = 0; src < STREAMS; ++src)
+        matrix[src * STREAMS + dst] /= sum + epsilon;
+    }
+  }
+}
+
+} // namespace
+
+class GgufCpuDecoderLayer::Impl
+{
+public:
+  Impl(std::shared_ptr<const GgufPipelineMaterials> materials, std::uint64_t maxHostCacheBytes,
+       std::uint64_t maxExpertWorkspaceBytes, std::uint64_t maxBoundaryWorkspaceBytes, int threads)
+    : m_materials(std::move(materials))
+    , m_expert(m_materials, maxHostCacheBytes, maxExpertWorkspaceBytes, threads)
+    , m_workspace(maxBoundaryWorkspaceBytes)
+  {
+    const auto graph = nativeReadGgufPipelineGraph(*m_materials);
+    if (graph.hiddenStreams != STREAMS || graph.rmsEpsilon <= 0 ||
+        graph.hyperConnectionEpsilon <= 0 || graph.sinkhornIterations == 0 ||
+        graph.sinkhornIterations > 1024) {
+      throw std::invalid_argument("GGUF_CPU_LAYER_MHC_CONTRACT");
+    }
+    m_hidden = graph.hiddenSize;
+    m_rms = graph.rmsEpsilon;
+    m_epsilon = graph.hyperConnectionEpsilon;
+    m_iterations = graph.sinkhornIterations;
+    const auto& contract = *m_materials->contract;
+    m_first = contract.layerBegin;
+    std::map<std::string, Weight> tensors;
+    for (const auto& shard : m_materials->shards) {
+      for (const auto& tensor : shard.tensors)
+        tensors.emplace(tensor.name, Weight{&shard, &tensor});
+    }
+    const auto get = [&](const std::string& key, const std::vector<std::uint64_t>& shape) {
+      const auto found = tensors.find(key);
+      if (found == tensors.end() || found->second.tensor->type != GgufTensorType::F32 ||
+          found->second.tensor->shape != shape) {
+        throw std::invalid_argument("GGUF_CPU_LAYER_WEIGHT_CONTRACT: " + key);
+      }
+      return found->second;
+    };
+    for (auto layer = m_first; layer < contract.layerEnd; ++layer) {
+      const auto prefix = "blk." + std::to_string(layer) + ".";
+      const auto bind = [&](const std::string& side) {
+        const auto sub = prefix + "hc_" + side + "_";
+        return Sublayer{get(sub + "fn.weight", {STREAMS * m_hidden, MIX_COLS}),
+                        get(sub + "scale.weight", {3}), get(sub + "base.weight", {MIX_COLS}),
+                        get(prefix + side + "_norm.weight", {m_hidden})};
+      };
+      m_layers.push_back({bind("attn"), bind("ffn")});
+    }
+  }
+
+  GgufDecoderLayerState
+  run(std::uint64_t layer, const GgufDecoderLayerState& input, GgufExpertTier tier,
+      const Attention& attention, const std::function<void()>& requireActive)
+  {
+    const auto active = [&] {
+      if (requireActive)
+        requireActive();
+    };
+    active();
+    std::unique_lock<std::mutex> lock(m_execution, std::try_to_lock);
+    if (!lock.owns_lock())
+      throw std::runtime_error("GGUF_CPU_LAYER_BUSY");
+    const auto stride = m_hidden * STREAMS;
+    if (layer < m_first || layer - m_first >= m_layers.size() || !attention ||
+        input.hidden.empty() || input.hidden.size() % stride != 0 ||
+        (tier != GgufExpertTier::HOST && tier != GgufExpertTier::NVME)) {
+      throw std::invalid_argument("GGUF_CPU_LAYER_INPUT");
+    }
+    const auto tokens = input.hidden.size() / stride;
+    if (input.preMix.size() != (layer == 0 ? 0 : tokens * STREAMS))
+      throw std::invalid_argument("GGUF_CPU_LAYER_PRE_MIX");
+    const auto& weights = m_layers[layer - m_first];
+    // Two expanded hidden tensors, four collapsed tensors, two sets of mixes,
+    // plus the largest verified weight read and its materialized FP32 copy.
+    const auto bytesPerToken = (2 * stride + 4 * m_hidden + 2 * MIX_COLS) * sizeof(float);
+    const auto readBytes = (2 * MIX_COLS * stride + MIX_COLS + 3) * sizeof(float) + (1U << 20);
+    if (m_workspace < readBytes || tokens > (m_workspace - readBytes) / bytesPerToken ||
+        tokens > std::numeric_limits<std::size_t>::max() / bytesPerToken) {
+      throw std::runtime_error("GGUF_CPU_LAYER_WORKSPACE");
+    }
+    requireFinite(input.hidden, "GGUF_CPU_LAYER_INPUT_NUMERICS");
+    requireFinite(input.preMix, "GGUF_CPU_LAYER_INPUT_NUMERICS");
+
+    const auto attnMix = mix(input.hidden, weights.attention, active);
+    const auto attnInput = collapseAndNormalize(input.hidden, input.preMix, weights.attention,
+                                                 active);
+    auto attnOutput = attention(attnInput);
+    active();
+    if (attnOutput.size() != attnInput.size())
+      throw std::invalid_argument("GGUF_CPU_LAYER_ATTENTION_SHAPE");
+    requireFinite(attnOutput, "GGUF_CPU_LAYER_ATTENTION_NUMERICS");
+    const auto transformed = expand(input.hidden, attnOutput, attnMix, active);
+    auto ffnMix = mix(transformed, weights.ffn, active);
+    const auto ffnInput = collapseAndNormalize(transformed, attnMix.pre, weights.ffn, active);
+    const auto ffnOutput = m_expert.runMoe(layer, ffnInput, tier, requireActive);
+    auto hidden = expand(transformed, ffnOutput.output, ffnMix, active);
+    active();
+    return {std::move(hidden), std::move(ffnMix.pre)};
+  }
+
+private:
+  Mix
+  mix(const std::vector<float>& hidden, const Sublayer& weights,
+      const std::function<void()>& active) const
+  {
+    active();
+    const auto projection = readWeight(weights.projection);
+    const auto scale = readWeight(weights.scale);
+    const auto base = readWeight(weights.base);
+    const auto stride = m_hidden * STREAMS;
+    const auto tokens = hidden.size() / stride;
+    Mix result{std::vector<float>(tokens * STREAMS), std::vector<float>(tokens * STREAMS),
+               std::vector<float>(tokens * STREAMS * STREAMS)};
+    const auto sigmoid = [](float value) {
+      return 1.0f / (1.0f + std::exp(-value));
+    };
+    for (std::size_t token = 0; token < tokens; ++token) {
+      active();
+      const auto* row = hidden.data() + token * stride;
+      const auto inv = inverseRms(row, stride, m_rms);
+      auto* comb = result.comb.data() + token * STREAMS * STREAMS;
+      for (std::size_t col = 0; col < MIX_COLS; ++col) {
+        const auto* coefficients = projection.data() + col * stride;
+        double dot = 0;
+        for (std::size_t i = 0; i < stride; ++i)
+          dot += double(row[i] * inv) * coefficients[i];
+        const auto group = std::min(col / STREAMS, std::size_t{2});
+        const auto value = static_cast<float>(dot) * scale[group] + base[col];
+        if (!std::isfinite(value))
+          throw std::runtime_error("GGUF_CPU_LAYER_MHC_NUMERICS");
+        if (col < STREAMS)
+          result.pre[token * STREAMS + col] = sigmoid(value) + m_epsilon;
+        else if (col < 2 * STREAMS)
+          result.post[token * STREAMS + col - STREAMS] = 2.0f * sigmoid(value);
+        else
+          comb[col - 2 * STREAMS] = value;
+      }
+      sinkhorn(comb, m_epsilon, m_iterations);
+    }
+    return result;
+  }
+
+  std::vector<float>
+  collapseAndNormalize(const std::vector<float>& hidden, const std::vector<float>& pre,
+                       const Sublayer& weights, const std::function<void()>& active) const
+  {
+    active();
+    const auto norm = readWeight(weights.norm);
+    const auto tokens = hidden.size() / (m_hidden * STREAMS);
+    std::vector<float> output(tokens * m_hidden);
+    for (std::size_t token = 0; token < tokens; ++token) {
+      active();
+      auto* row = output.data() + token * m_hidden;
+      const auto* source = hidden.data() + token * STREAMS * m_hidden;
+      if (pre.empty()) {
+        std::copy_n(source, m_hidden, row);
+      }
+      else {
+        for (std::size_t col = 0; col < m_hidden; ++col) {
+          row[col] = source[col] * pre[token * STREAMS];
+          for (std::size_t stream = 1; stream < STREAMS; ++stream)
+            row[col] += source[stream * m_hidden + col] * pre[token * STREAMS + stream];
+        }
+      }
+      const auto inv = inverseRms(row, m_hidden, m_rms);
+      for (std::size_t col = 0; col < m_hidden; ++col)
+        row[col] = row[col] * inv * norm[col];
+    }
+    requireFinite(output, "GGUF_CPU_LAYER_NORM_NUMERICS");
+    return output;
+  }
+
+  std::vector<float>
+  expand(const std::vector<float>& residual, const std::vector<float>& output,
+         const Mix& mix, const std::function<void()>& active) const
+  {
+    std::vector<float> hidden(residual.size());
+    for (std::size_t token = 0; token < output.size() / m_hidden; ++token) {
+      active();
+      const auto* comb = mix.comb.data() + token * STREAMS * STREAMS;
+      const auto* source = residual.data() + token * STREAMS * m_hidden;
+      auto* target = hidden.data() + token * STREAMS * m_hidden;
+      for (std::size_t dst = 0; dst < STREAMS; ++dst) {
+        const auto post = mix.post[token * STREAMS + dst];
+        for (std::size_t col = 0; col < m_hidden; ++col) {
+          auto value = output[token * m_hidden + col] * post;
+          for (std::size_t src = 0; src < STREAMS; ++src)
+            value += source[src * m_hidden + col] * comb[src * STREAMS + dst];
+          target[dst * m_hidden + col] = value;
+        }
+      }
+    }
+    requireFinite(hidden, "GGUF_CPU_LAYER_EXPAND_NUMERICS");
+    return hidden;
+  }
+
+  std::shared_ptr<const GgufPipelineMaterials> m_materials;
+  GgufCpuExpert m_expert;
+  std::uint64_t m_workspace;
+  std::size_t m_hidden = 0;
+  std::uint64_t m_first = 0;
+  float m_rms = 0;
+  float m_epsilon = 0;
+  std::uint32_t m_iterations = 0;
+  std::vector<Layer> m_layers;
+  std::mutex m_execution;
+};
+
+GgufCpuDecoderLayer::GgufCpuDecoderLayer(std::shared_ptr<const GgufPipelineMaterials> materials,
+                                       std::uint64_t maxHostCacheBytes,
+                                       std::uint64_t maxExpertWorkspaceBytes,
+                                       std::uint64_t maxBoundaryWorkspaceBytes, int threads)
+  : m_impl(std::make_unique<Impl>(std::move(materials), maxHostCacheBytes, maxExpertWorkspaceBytes,
+                                  maxBoundaryWorkspaceBytes, threads))
+{
+}
+
+GgufCpuDecoderLayer::~GgufCpuDecoderLayer() = default;
+
+GgufDecoderLayerState
+GgufCpuDecoderLayer::run(std::uint64_t layer, const GgufDecoderLayerState& input,
+                         GgufExpertTier tier, const Attention& attention,
+                         const std::function<void()>& requireActive)
+{
+  return m_impl->run(layer, input, tier, attention, requireActive);
+}
+
+} // namespace ndnsf::di::deepseek

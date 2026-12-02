@@ -228,7 +228,22 @@ the routed cache budget is shared across the stage's expert shards.
 exercises the installed evaluator and writes the FP32 output and the
 per-token expert IDs and weights. It checks that direct and cached reads
 produce identical results. The attention, Engram, FFN normalization, epoch
-state and GPU work are separate stage runner responsibilities.
+state and GPU work are separate stage runner responsibilities at this entry.
+
+`GgufCpuDecoderLayer` wraps the MoE with the 1017 single-pass mHC and RMS
+normalization. The entry takes `hidden [tokens,4,hidden]` and, after global
+layer zero, the previous layer's `preMix [tokens,4]`. Its attention
+callback consumes normalized token rows. The wrapper uses the current
+attention pre-mix for the FFN, combines the residual streams on both
+sublayer exits and returns the transformed hidden plus the current FFN
+pre-mix. The stage supplies actual attention, applies local Engram before
+entry and owns KV updates and their commit. The CPU diagnostic can check
+the wrapper with recorded attention rows:
+
+```bash
+ndnsf-di-gguf-expert-probe --cpu-layer INDEX PIN LAYER HIDDEN PRE ATTENTION \
+  OUT_HIDDEN OUT_PRE ATTENTION_INPUT
+```
 
 ## Route assessment: why not GGUF -> ONNX
 

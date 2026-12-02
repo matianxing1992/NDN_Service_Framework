@@ -561,6 +561,7 @@ readPipelineGraph(const GgufShardIndex& index)
     {"deepseek41.context_length", &graph.maxContextTokens},
     {"deepseek41.embedding_length", &graph.hiddenSize},
     {"deepseek41.hyper_connection.count", &graph.hiddenStreams},
+    {"deepseek41.hyper_connection.sinkhorn_iterations", &graph.sinkhornIterations},
     {"deepseek41.expert_count", &graph.moeRouting.expertCount},
     {"deepseek41.expert_used_count", &graph.moeRouting.topK},
     {"deepseek41.expert_feed_forward_length", &graph.moeRouting.intermediateSize},
@@ -579,6 +580,15 @@ readPipelineGraph(const GgufShardIndex& index)
         fail("GGUF_PIPELINE_GRAPH_MOE_PARAMETER", key);
       return value;
     };
+    if (key == "deepseek41.attention.layer_norm_rms_epsilon" ||
+        key == "deepseek41.hyper_connection.epsilon") {
+      if (type != 6)
+        fail("GGUF_PIPELINE_GRAPH_METADATA_TYPE", key);
+      auto& epsilon = key == "deepseek41.hyper_connection.epsilon" ?
+        graph.hyperConnectionEpsilon : graph.rmsEpsilon;
+      epsilon = asFloat(reader.readNumber<std::uint32_t>());
+      return true;
+    }
     if (key == "deepseek41.expert_weights_scale") {
       if (type != 6)
         fail("GGUF_PIPELINE_GRAPH_METADATA_TYPE", key);

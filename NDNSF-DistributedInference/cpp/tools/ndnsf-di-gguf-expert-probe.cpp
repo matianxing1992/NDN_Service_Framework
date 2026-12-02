@@ -4,6 +4,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
 #ifdef NDNSF_DI_GGUF_EXPERT_PROBE_CPU
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-expert.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-layer.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 
@@ -16,30 +17,51 @@
 #ifdef NDNSF_DI_GGUF_EXPERT_PROBE_CPU
 namespace {
 
-void
-runCpuExpert(char* argv[], bool moe)
+using namespace ndnsf::di;
+using namespace ndnsf::di::deepseek;
+
+std::vector<float>
+readFloats(const char* inputPath)
 {
-  using namespace ndnsf::di;
-  using namespace ndnsf::di::deepseek;
-  const auto layer = std::stoull(argv[4]);
-  if (layer > 1024)
-    throw std::invalid_argument("layer is outside the supported diagnostic range");
-  const auto inputPath = argv[moe ? 5 : 6];
   const auto inputBytes = std::filesystem::file_size(inputPath);
-  if (inputBytes == 0 || inputBytes % sizeof(float) || inputBytes > (4U << 20))
+  if (inputBytes % sizeof(float) || inputBytes > (4U << 20))
     throw std::invalid_argument("invalid CPU expert probe input size");
   std::ifstream source(inputPath, std::ios::binary);
   std::vector<float> input(inputBytes / sizeof(float));
-  if (!source.read(reinterpret_cast<char*>(input.data()), inputBytes))
+  if (!source || (inputBytes != 0 &&
+      !source.read(reinterpret_cast<char*>(input.data()), inputBytes)))
     throw std::runtime_error("CPU expert probe input read failed");
+  return input;
+}
+
+void
+writeFloats(const char* path, const std::vector<float>& result)
+{
+  std::ofstream output(path, std::ios::binary);
+  if (!output.write(reinterpret_cast<const char*>(result.data()), result.size() * sizeof(float)))
+    throw std::runtime_error("CPU expert probe output write failed");
+}
+
+std::shared_ptr<const GgufPipelineMaterials>
+openMaterial(char* argv[], std::uint64_t layer)
+{
+  if (layer > 1024)
+    throw std::invalid_argument("layer is outside the supported diagnostic range");
   auto role = std::make_shared<NativeSelectionRoleV3>();
   role->adapterId = "deepseek-v41";
   role->layerBegin = layer;
   role->layerEnd = layer + 1;
   role->ggufMaterialIndexDigest = argv[3];
-  auto material = std::make_shared<const GgufPipelineMaterials>(GgufPipelineMaterials{
+  return std::make_shared<const GgufPipelineMaterials>(GgufPipelineMaterials{
     role, nativeOpenPinnedGgufMaterialIndexFile(argv[2], argv[3])});
-  GgufCpuExpert evaluator(std::move(material), 64U << 20, 64U << 20, 2);
+}
+
+void
+runCpuExpert(char* argv[], bool moe)
+{
+  const auto layer = std::stoull(argv[4]);
+  const auto input = readFloats(argv[moe ? 5 : 6]);
+  GgufCpuExpert evaluator(openMaterial(argv, layer), 64U << 20, 64U << 20, 2);
   std::vector<float> result;
   if (moe) {
     const auto report = [](const GgufCpuMoeResult& value) {
@@ -68,9 +90,24 @@ runCpuExpert(char* argv[], bool moe)
     if (result != host || host != evaluator.run(layer, expert, input, GgufExpertTier::HOST))
       throw std::runtime_error("CPU expert probe differs between cold and cached reads");
   }
-  std::ofstream output(argv[moe ? 6 : 7], std::ios::binary);
-  if (!output.write(reinterpret_cast<const char*>(result.data()), result.size() * sizeof(float)))
-    throw std::runtime_error("CPU expert probe output write failed");
+  writeFloats(argv[moe ? 6 : 7], result);
+}
+
+void
+runCpuLayer(char* argv[])
+{
+  const auto layer = std::stoull(argv[4]);
+  const GgufDecoderLayerState input{readFloats(argv[5]), readFloats(argv[6])};
+  const auto attentionOutput = readFloats(argv[7]);
+  GgufCpuDecoderLayer evaluator(openMaterial(argv, layer), 64U << 20, 64U << 20, 16U << 20, 2);
+  std::vector<float> attentionInput;
+  const auto result = evaluator.run(layer, input, GgufExpertTier::NVME, [&](const auto& value) {
+    attentionInput = value;
+    return attentionOutput;
+  });
+  writeFloats(argv[8], result.hidden);
+  writeFloats(argv[9], result.preMix);
+  writeFloats(argv[10], attentionInput);
 }
 
 } // namespace
@@ -81,6 +118,15 @@ main(int argc, char** argv)
 {
   try {
 #ifdef NDNSF_DI_GGUF_EXPERT_PROBE_CPU
+    if (argc > 1 && std::string_view(argv[1]) == "--cpu-layer") {
+      if (argc != 11) {
+        std::fprintf(stderr, "usage: %s --cpu-layer INDEX PIN LAYER HIDDEN PRE ATTENTION "
+                            "OUT_HIDDEN OUT_PRE ATTENTION_INPUT\n", argv[0]);
+        return 2;
+      }
+      runCpuLayer(argv);
+      return 0;
+    }
     if (argc > 1 && (std::string_view(argv[1]) == "--cpu" ||
                      std::string_view(argv[1]) == "--cpu-moe")) {
       if (argc != 8) {

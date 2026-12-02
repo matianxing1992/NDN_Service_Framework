@@ -5,6 +5,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-logits-runner.hpp"
 #ifdef NDNSF_TEST_GGUF_CPU_EXPERT
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-expert.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-layer.hpp"
 #endif
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ModelPreparationCache.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
@@ -206,7 +207,7 @@ makePipelineMetadata(const std::vector<std::uint32_t>& ratios,
   bytes.raw("GGUF");
   bytes.u32(3);
   bytes.u64(0);
-  bytes.u64(expertClamp ? 20 : 11);
+  bytes.u64(expertClamp ? 23 : 11);
   bytes.string("deepseek41.block_count");
   bytes.scalar(4, blockCount.value_or(ratios.size()));
   bytes.string("deepseek41.context_length");
@@ -216,7 +217,7 @@ makePipelineMetadata(const std::vector<std::uint32_t>& ratios,
   bytes.string("deepseek41.embedding_length");
   bytes.scalar(4, 32);
   bytes.string("deepseek41.hyper_connection.count");
-  bytes.scalar(4, 2);
+  bytes.scalar(4, expertClamp ? 4 : 2);
   const auto appendArray = [&](const std::string& key, std::uint32_t type, const auto& values) {
     bytes.string(key);
     bytes.u32(9);
@@ -244,6 +245,10 @@ makePipelineMetadata(const std::vector<std::uint32_t>& ratios,
     addFloat("swiglu_clamp_exp", 10.0f);
     addFloat("swiglu_clamp_shexp", 4.0f);
     addFloat("expert_weights_scale", 1.5f);
+    addFloat("attention.layer_norm_rms_epsilon", 1e-20f);
+    addFloat("hyper_connection.epsilon", 1e-6f);
+    bytes.string("deepseek41.hyper_connection.sinkhorn_iterations");
+    bytes.scalar(4, 20);
     for (const auto& [key, value] : std::map<std::string, std::uint32_t>{
            {"expert_count", 2}, {"expert_used_count", 2}, {"expert_feed_forward_length", 32},
            {"expert_gating_func", 4}, {"expert_shared_count", 1}}) {
@@ -1139,7 +1144,7 @@ BOOST_AUTO_TEST_CASE(CpuExpertRunsThePinnedTripletFromColdAndCachedWeights)
   writeFile(metadata, makePipelineMetadata({0}, {}, {}, -1, 1, true));
   constexpr std::size_t WIDTH = 32;
   constexpr std::size_t STRIDE = WIDTH * WIDTH * sizeof(float);
-  const std::vector<TensorSpec> tensors{
+  std::vector<TensorSpec> tensors{
     {"blk.0.ffn_gate_exps.weight", {WIDTH, WIDTH, 2}, 0, 0},
     {"blk.0.ffn_up_exps.weight", {WIDTH, WIDTH, 2}, 0, 2 * STRIDE},
     {"blk.0.ffn_down_exps.weight", {WIDTH, WIDTH, 2}, 0, 4 * STRIDE},
@@ -1148,7 +1153,17 @@ BOOST_AUTO_TEST_CASE(CpuExpertRunsThePinnedTripletFromColdAndCachedWeights)
     {"blk.0.ffn_down_shexp.weight", {WIDTH, WIDTH}, 0, 8 * STRIDE},
     {"blk.0.ffn_gate_inp.weight", {WIDTH, 2}, 0, 9 * STRIDE},
     {"blk.0.exp_probs_b.bias", {2}, 0, 9 * STRIDE + 2 * WIDTH * sizeof(float)}};
-  constexpr std::size_t DATA = 9 * STRIDE + (2 * WIDTH + 2) * sizeof(float);
+  const std::array<std::size_t, 2> mixOffset{10 * STRIDE, 14 * STRIDE};
+  for (std::size_t i = 0; i < mixOffset.size(); ++i) {
+    const std::string side = i == 0 ? "attn" : "ffn";
+    const std::string prefix = "blk.0.hc_" + side;
+    const auto fn = mixOffset[i];
+    tensors.push_back({prefix + "_fn.weight", {4 * WIDTH, 24}, 0, fn});
+    tensors.push_back({prefix + "_scale.weight", {3}, 0, fn + 3 * STRIDE});
+    tensors.push_back({prefix + "_base.weight", {24}, 0, fn + 3 * STRIDE + 32});
+    tensors.push_back({"blk.0." + side + "_norm.weight", {WIDTH}, 0, fn + 3 * STRIDE + 128});
+  }
+  constexpr std::size_t DATA = 18 * STRIDE;
   std::vector<std::uint8_t> bytes = makeShard(tensors, false, 3, DATA);
   const auto base = bytes.size() - DATA;
   const auto store = [&](std::size_t offset, float value) {
@@ -1167,6 +1182,12 @@ BOOST_AUTO_TEST_CASE(CpuExpertRunsThePinnedTripletFromColdAndCachedWeights)
   store(9 * STRIDE, 0.5f);
   store(9 * STRIDE + WIDTH * sizeof(float), -0.5f);
   store(9 * STRIDE + (2 * WIDTH + 1) * sizeof(float), 0.25f);
+  for (const auto fn : mixOffset) {
+    for (std::size_t col = 0; col < WIDTH; ++col)
+      store(fn + 3 * STRIDE + 128 + col * sizeof(float), 1.0f);
+  }
+  for (std::size_t stream = 0; stream < 4; ++stream)
+    store(mixOffset.back() + 3 * STRIDE + 32 + stream * sizeof(float), 1.0f);
   writeFile(weights, bytes);
   const auto index = directory.path("index.json");
   const auto inventory = nativeGgufMaterialIndexJson({metadata, weights});
@@ -1237,6 +1258,26 @@ BOOST_AUTO_TEST_CASE(CpuExpertRunsThePinnedTripletFromColdAndCachedWeights)
   GgufCpuExpert limited(material, 4 * STRIDE, 1 << 20, 1);
   BOOST_CHECK_EXCEPTION(limited.run(0, 1, input, GgufExpertTier::NVME), std::runtime_error,
                         rejects("GGUF_CPU_EXPERT_WORKSPACE"));
+  GgufCpuDecoderLayer decoder(material, 8 * STRIDE, 2 << 20, 2 << 20, 2);
+  GgufDecoderLayerState initial{std::vector<float>(4 * WIDTH, -2.0f), {}};
+  std::fill_n(initial.hidden.begin(), WIDTH, 2.0f);
+  const auto preAttention = [&](const auto& rows) {
+    BOOST_REQUIRE_EQUAL(rows.size(), WIDTH);
+    for (const auto value : rows)
+      BOOST_CHECK_EQUAL(value, 1.0f); // Global layer zero collapses stream zero.
+    return std::vector<float>(WIDTH, 0.0f);
+  };
+  const auto next = decoder.run(0, initial, GgufExpertTier::HOST, preAttention);
+  BOOST_REQUIRE_EQUAL(next.hidden.size(), initial.hidden.size());
+  BOOST_REQUIRE_EQUAL(next.preMix.size(), 4u);
+  // The next layer receives FFN pre-mix. The attention half has zero pre logits.
+  for (const auto value : next.preMix)
+    BOOST_CHECK_SMALL(double(value) - (1.0 / (1.0 + std::exp(-1.0)) + 1e-6), 1e-7);
+  BOOST_CHECK_EXCEPTION(decoder.run(0, next, GgufExpertTier::HOST, preAttention),
+                        std::invalid_argument, rejects("GGUF_CPU_LAYER_PRE_MIX"));
+  BOOST_CHECK_EXCEPTION(decoder.run(0, initial, GgufExpertTier::HOST, [](const auto&) {
+    return std::vector<float>{0.0f};
+  }), std::invalid_argument, rejects("GGUF_CPU_LAYER_ATTENTION_SHAPE"));
   bytes.back() ^= 1;
   writeFile(weights, bytes);
   BOOST_CHECK_EXCEPTION(runner.run(0, 1, input, GgufExpertTier::NVME), std::runtime_error,

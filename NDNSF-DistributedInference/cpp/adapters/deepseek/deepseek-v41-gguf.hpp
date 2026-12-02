@@ -272,6 +272,9 @@ struct GgufPipelineGraph
   std::vector<float> routedExpertClamps;
   std::vector<float> sharedExpertClamps;
   GgufMoeRouting moeRouting;
+  float rmsEpsilon = 0;
+  float hyperConnectionEpsilon = 0;
+  std::uint32_t sinkhornIterations = 0;
 
   /** Reject a half-open stage with attention state owned by an earlier stage. */
   void
