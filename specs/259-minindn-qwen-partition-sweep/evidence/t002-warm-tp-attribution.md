@@ -1299,3 +1299,41 @@ SVS_PUBLISH_DONE  steady_us=36798824015
 
 R6 不能记为「0.1% 丢包使首批依赖无法完成」（那是之前的说法），准确描述是：
 **provider 首次发布后流水线停住，两侧进程内时钟冻结在 36.8 s，900 s 预算到期。**
+
+## `noProgressMs` 未触发的原因（本轮，澄清一处此前的错误归因）
+
+此前几轮把「`noProgressMs` 600 s 未先于 `timeout_ms` 900 s 触发」当作一个待查异常。
+本轮查清了：**它不触发是正常的，因为它管辖的不是这个阶段。**
+
+### 证据链
+
+`NativeRequestPlanner.cpp:1428-1433` 从请求配置读 `no_progress_ms`，写入
+`runtime.noProgressMs`，然后只在
+
+```cpp
+NativeProjectionContext projection{epochMs(), runtime.noProgressMs, runtime.maxSegments};
+```
+
+（`:2242`）传给**投影期间的依赖取回**。
+
+也就是说 `no_progress_ms` 是**单次依赖取回的无进展预算**，不是整个请求的看门狗。
+`NdnsfCollaborationDependencyIo.cpp`、`TensorBundleCodec.cpp`、`CollectiveRuntime.cpp`
+里的同名预算也都是取回/传输级。
+
+### 为什么它不该在 R4/R6 触发
+
+| 行 | 停滞位置 | 是否在依赖取回阶段 |
+| --- | --- | --- |
+| R4 | provider 执行完成后，等响应 | ❌ 不在 |
+| R6 | `SVS_PUBLISH_DONE` 之后，等确认 | ❌ 不在 |
+
+两条都停在**等待终态事件**，而不是某一次 `fetchSignedExactData`。
+请求级只有一个预算：`timeout_ms` 900 s，它确实到期了。
+
+### 这意味着什么
+
+**此前把它列为「未追查的异常」是我判断错了。**它不是缺陷，是预算的作用域不同。
+
+真正的问题仍然是：**为什么 R4 的响应、R6 的发布确认都没有在 900 s 内完成**，
+以及**为什么请求级没有更短的看门狗**（`timeout_ms` 是唯一约束，所以一次停滞要耗满 15 分钟
+才结束）。后者是一个设计观察，不是本 Spec 的缺陷。
