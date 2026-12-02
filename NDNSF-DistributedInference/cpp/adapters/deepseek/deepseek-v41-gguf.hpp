@@ -7,6 +7,10 @@
 #include <string>
 #include <vector>
 
+namespace ndnsf::di {
+struct NativeSelectionRoleV3;
+}
+
 namespace ndnsf::di::deepseek {
 
 /** GGML tensor types used by the frozen DeepSeek V4.1 IQ2_XXS artifact.
@@ -222,6 +226,33 @@ nativeOpenPinnedGgufRoleMaterialIndexFile(const std::filesystem::path& indexFile
                                         const std::string& expectedDigest,
                                         const std::filesystem::path& shardDirectory,
                                         const std::vector<std::string>& materialRoles);
+
+struct GgufPipelineRoleMaterial
+{
+  std::string artifactDigest;
+  std::vector<std::string> materialRoles;
+  std::vector<std::string> shardBasenames;
+};
+
+/** Derive the material closure for a single-rank text pipeline stage. The pinned
+ * inventory is enough to prepare the role and plan staging without opening shards.
+ * The returned digest supplies the Selection role's artifactDigest.
+ */
+GgufPipelineRoleMaterial
+nativePlanGgufPipelineRoleMaterial(const std::filesystem::path& indexFile,
+                                 const std::filesystem::path& roleFile,
+                                 const std::string& expectedDigest,
+                                 const NativeSelectionRoleV3& role);
+
+/** Open the stage materials after the caller admits the Selection. Recompute
+ * its artifact identity against the deployment pin before accessing local shards.
+ */
+std::vector<GgufShardIndex>
+nativeOpenGgufPipelineRoleMaterial(const std::filesystem::path& indexFile,
+                                 const std::filesystem::path& roleFile,
+                                 const std::string& expectedDigest,
+                                 const std::filesystem::path& shardDirectory,
+                                 const NativeSelectionRoleV3& role);
 
 /** One routed expert's byte interval inside a stacked expert tensor.
  *

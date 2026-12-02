@@ -2,6 +2,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-expert-cache.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-expert-supply.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-logits-runner.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeServiceManifest.hpp"
@@ -525,6 +526,96 @@ BOOST_AUTO_TEST_CASE(PinnedMaterialReopensOnlyTheRequestedRoleShards)
   BOOST_CHECK_EXCEPTION(nativeOpenPinnedGgufRoleMaterialIndexFile(
     indexFile, roleFile, identity, stage, {"fixed.embedding"}),
     std::runtime_error, errorIs("GGUF_INDEX_MISMATCH"));
+}
+
+BOOST_AUTO_TEST_CASE(PinnedPipelineMaterialBindsStageGeometryAndTensorContracts)
+{
+  TempDirectory directory;
+  const auto first = directory.path("first.gguf");
+  const auto last = directory.path("last.gguf");
+  const auto engram = directory.path("engram.gguf");
+  writeFile(first, makeShard({kGate, {"blk.0.attn_q.weight", {32}, 20, 160},
+                              {"blk.0.ffn_gate_shexp.weight", {32}, 20, 192},
+                              {"token_embd.weight", {32}, 20, 224}},
+                             false, 3, 512, false, 2));
+  writeFile(last, makeShard({{"blk.1.ffn_gate_exps.weight", {256, 2}, 16, 0},
+                             {"blk.1.engram_gate.weight", {32}, 20, 160},
+                             {"blk.1.attn_q.weight", {32}, 20, 192},
+                             {"blk.1.ffn_gate_shexp.weight", {32}, 20, 224},
+                             {"output_norm.weight", {32}, 0, 256},
+                             {"output.weight", {32}, 20, 384}}));
+  writeFile(engram, makeShard({{"per_layer_token_embd.weight", {32, 2}, 20, 0}}));
+  const auto indexFile = directory.path("material-index.json");
+  const auto roleFile = directory.path("role-materials.json");
+  const auto inventory = nativeGgufMaterialIndexJson({first, last, engram});
+  const auto identity = ndnsf::di::nativePlanningDigest(inventory);
+  std::ofstream(indexFile) << inventory;
+  std::ofstream(roleFile) << nativeGgufRoleMaterialsFromIndex(indexFile);
+
+  const auto stage = directory.path("staged");
+  std::filesystem::create_directory(stage);
+  std::filesystem::rename(first, stage / first.filename());
+  std::filesystem::rename(last, stage / last.filename());
+
+  NativeSelectionRoleV3 role;
+  role.adapterId = "deepseek-v41";
+  role.adapterVersion = "1";
+  role.roleKind = "PIPELINE_RANGE";
+  role.role = role.selectedRole = "prefill-stage0";
+  role.layerEnd = 1;
+  role.backendAbi = "gguf-moe-fixture-v1";
+  role.graphDigest = ndnsf::di::nativePlanningDigest("two-stage-text-graph");
+  role.recipeDigest = ndnsf::di::nativePlanningDigest("fixture-recipe");
+  role.expectedInputs = {{"input_ids", "int64", {std::int64_t{1}}}};
+  role.expectedOutputs = {{"hidden", "float32", {std::int64_t{32}}}};
+  const auto firstPlan = nativePlanGgufPipelineRoleMaterial(indexFile, roleFile, identity, role);
+  const std::vector<std::string> firstGroups = {"fixed.embedding", "layer.0.dense",
+    "layer.0.routed_experts", "layer.0.shared_expert"};
+  BOOST_CHECK(firstPlan.materialRoles == firstGroups);
+  BOOST_REQUIRE(firstPlan.shardBasenames == std::vector<std::string>{"first.gguf"});
+  role.artifactDigest = firstPlan.artifactDigest;
+  const auto firstOpen = nativeOpenGgufPipelineRoleMaterial(indexFile, roleFile, identity,
+                                                           stage, role);
+  BOOST_REQUIRE_EQUAL(firstOpen.size(), 1u);
+  BOOST_CHECK_EQUAL(firstOpen.front().tensors.size(), 4u);
+
+  auto lastRole = role;
+  lastRole.role = lastRole.selectedRole = "prefill-stage1";
+  lastRole.layerBegin = 1;
+  lastRole.layerEnd = 2;
+  lastRole.expectedInputs = role.expectedOutputs;
+  lastRole.expectedOutputs = {{"logits", "float32", {std::int64_t{32}}}};
+  const auto lastPlan = nativePlanGgufPipelineRoleMaterial(indexFile, roleFile, identity, lastRole);
+  const std::vector<std::string> lastGroups = {"fixed.engram", "fixed.final_norm", "fixed.output",
+    "layer.1.dense", "layer.1.engram", "layer.1.routed_experts", "layer.1.shared_expert"};
+  BOOST_CHECK(lastPlan.materialRoles == lastGroups);
+  const std::vector<std::string> lastShards = {"engram.gguf", "last.gguf"};
+  BOOST_CHECK(lastPlan.shardBasenames == lastShards);
+  BOOST_CHECK_NE(firstPlan.artifactDigest, lastPlan.artifactDigest);
+
+  const auto errorIs = [](const std::string& code) {
+    return [code](const std::runtime_error& error) {
+      return std::string(error.what()).rfind(code, 0) == 0;
+    };
+  };
+  BOOST_CHECK_EXCEPTION(nativeOpenGgufPipelineRoleMaterial(indexFile, roleFile, identity,
+                                                           stage, lastRole),
+    std::runtime_error, errorIs("GGUF_PIPELINE_ROLE_ARTIFACT_MISMATCH"));
+  lastRole.artifactDigest = lastPlan.artifactDigest;
+  BOOST_CHECK_EXCEPTION(nativeOpenGgufPipelineRoleMaterial(indexFile, roleFile, identity,
+                                                           stage, lastRole),
+    std::runtime_error, errorIs("GGUF_OPEN_FAILED"));
+  std::filesystem::rename(engram, stage / engram.filename());
+  BOOST_CHECK_EQUAL(nativeOpenGgufPipelineRoleMaterial(indexFile, roleFile, identity,
+                                                       stage, lastRole).size(), 2u);
+
+  lastRole.expectedInputs.front().dtype = "float16";
+  BOOST_CHECK_EXCEPTION(nativeOpenGgufPipelineRoleMaterial(indexFile, roleFile, identity,
+                                                           stage, lastRole),
+    std::runtime_error, errorIs("GGUF_PIPELINE_ROLE_ARTIFACT_MISMATCH"));
+  lastRole.rank = 1;
+  BOOST_CHECK_EXCEPTION(nativePlanGgufPipelineRoleMaterial(indexFile, roleFile, identity, lastRole),
+    std::runtime_error, errorIs("GGUF_PIPELINE_ROLE_CONTRACT"));
 }
 
 BOOST_AUTO_TEST_CASE(RoutedExpertSlicesUseTheStackedLastDimension)
