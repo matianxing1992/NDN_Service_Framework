@@ -1411,7 +1411,10 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
                 "assembly-timeout-ms": profile["budgets"]["requestTimeoutMs"],
                 "repo-fetch-timeout-ms": profile["budgets"]["requestTimeoutMs"],
                 "conversation-retention-ms": profile["budgets"]["conversationRetentionMs"],
-                "statistics-file": str(root / "statistics" / (actor + ".jsonl")),
+                # No statistics path: `cluster` sets it under this boot's
+                # evidence directory. Writing it here pinned every run to one
+                # shared file, so a later run's rows accumulated on top of an
+                # earlier one and the oracle read a mixture.
                 "roles": ",".join(actor_roles)}
             # A qualification local profile declares the bounded capture the
             # independent tensor oracle reads; the deployment config owner still
@@ -1427,7 +1430,6 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
             "assembly-timeout-ms": profile["budgets"]["requestTimeoutMs"],
             "repo-fetch-timeout-ms": profile["budgets"]["requestTimeoutMs"],
             "conversation-retention-ms": profile["budgets"]["conversationRetentionMs"],
-            "statistics-file": str(root / "statistics" / (actor + ".jsonl")),
             "roles": ",".join(actor_roles)}
         if explicit_inputs is not None and "artifactCacheMaxMiB" in profile["budgets"]:
             parameters[actor]["artifact-cache-max-mib"] = profile["budgets"]["artifactCacheMaxMiB"]
@@ -1617,7 +1619,7 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
             max_prepared_bytes=profile["budgets"].get("maxPreparedBytes", 6417469728),
             max_assembled_bytes=catalog["recipe"]["max_assembled_bytes"],
             max_source_bytes=catalog["recipe"]["max_source_bytes"]),
-        statistics_file=str(root / "statistics/requester.jsonl"),
+        # Same reason as the Providers: `cluster` binds this per boot.
         offer_admission=dict(candidate_digest=candidate_digest, public_key_files={key[2]: str(key[1]) for key in offers.values()},
             policy=dict(schema="spec180-provider-offer-trust-v1", candidateId=candidate_digest[7:],
                 candidateDigest=candidate_digest, trustSchema=namespace + "/trust", entries=admission_entries)))
