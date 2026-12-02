@@ -81,6 +81,32 @@ main(int argc, char** argv)
       return 1;
     }
   }
+  if (argc == 7 && std::string(argv[1]) == "--pipeline-graph") {
+    using namespace ndnsf::di;
+    try {
+      const auto graph = deepseek::nativeReadPinnedGgufPipelineGraph(argv[2], argv[3], argv[4]);
+      graph.requireClosedRange(parseUint32(argv[5]), parseUint32(argv[6]));
+      auto layers = NativeJson::array();
+      const auto source = [](const auto& value) -> NativeJson {
+        return value ? NativeJson(*value) : NativeJson(nullptr);
+      };
+      for (const auto& layer : graph.layers) {
+        layers.push_back({{"compressRatio", layer.compressRatio},
+                          {"kvSource", source(layer.kvSource)},
+                          {"indexSource", source(layer.indexSource)},
+                          {"candidateSource", source(layer.candidateSource)}});
+      }
+      const NativeJson result = {{"hiddenSize", graph.hiddenSize},
+                                 {"hiddenStreams", graph.hiddenStreams},
+                                 {"layers", std::move(layers)}};
+      std::cout << nativeCanonicalJson(result) << '\n';
+      return 0;
+    }
+    catch (const std::exception& error) {
+      std::cerr << error.what() << '\n';
+      return 1;
+    }
+  }
   if (argc >= 5 && std::string(argv[1]) == "--engram-rows") {
     using namespace ndnsf::di::deepseek;
     try {
@@ -140,6 +166,7 @@ main(int argc, char** argv)
     std::cerr << "usage: ndnsf-di-gguf-index SHARD... | --roles SHARD... | "
                  "--roles-from-index INDEX | --verify INDEX [ROLE_INDEX] | "
                  "--verify-pinned INDEX ROLE_INDEX DIGEST SHARD_DIRECTORY [MATERIAL_ROLE ...] | "
+                 "--pipeline-graph INDEX DIGEST SHARD_DIRECTORY BEGIN END | "
                  "--engram-rows INDEX DIGEST ROW_ID... | "
                  "--engram-row-ids INDEX DIGEST LAYER [HISTORY_TOKEN ...] -- TOKEN...\n";
     return 2;

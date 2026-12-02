@@ -16,12 +16,14 @@
 #include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -480,21 +482,179 @@ readEngramScalar(Reader& reader, std::uint32_t type, const std::string& key)
 
 template<typename T>
 std::vector<T>
-readEngramArray(Reader& reader, std::uint32_t type, std::uint32_t expectedElementType,
-                const std::string& key)
+readTypedMetadataArray(Reader& reader, std::uint32_t type, std::uint32_t expectedElementType,
+                       const std::string& key, const char* scope, std::uint64_t maxCount,
+                       bool allowEmpty = false)
 {
   if (type != 9 || reader.readNumber<std::uint32_t>() != expectedElementType)
-    fail("GGUF_ENGRAM_METADATA_TYPE", key);
+    fail(std::string(scope) + "_METADATA_TYPE", key);
   const auto count = reader.readNumber<std::uint64_t>();
-  if (count == 0 || count > MAX_METADATA || count > (reader.size() - reader.position()) / sizeof(T))
-    fail("GGUF_ENGRAM_METADATA_COUNT", key);
+  if ((!allowEmpty && count == 0) || count > maxCount ||
+      count > (reader.size() - reader.position()) / sizeof(T))
+    fail(std::string(scope) + "_METADATA_COUNT", key);
   std::vector<T> result(static_cast<std::size_t>(count));
   for (auto& value : result)
     value = reader.readNumber<T>();
   return result;
 }
 
+template<typename T>
+std::vector<T>
+readEngramArray(Reader& reader, std::uint32_t type, std::uint32_t expectedElementType,
+                const std::string& key)
+{
+  return readTypedMetadataArray<T>(reader, type, expectedElementType, key,
+                                   "GGUF_ENGRAM", MAX_METADATA);
+}
+
+template<typename Visitor>
+void
+visitVerifiedMetadata(const GgufShardIndex& index, const char* scope, Visitor&& visit)
+{
+  if (index.blockDigests.empty())
+    fail(std::string(scope) + "_UNVERIFIED_SHARD", index.path);
+  if (index.dataOffset < 24 || index.dataOffset > MAX_METADATA_VALUE)
+    fail(std::string(scope) + "_HEADER_BUDGET", index.path);
+  const auto header = readVerifiedRange(index.path, index, 0, index.dataOffset);
+  Reader reader(header);
+  char magic[4];
+  reader.read(magic, sizeof(magic));
+  if (std::memcmp(magic, "GGUF", 4) != 0 || reader.readNumber<std::uint32_t>() != 3)
+    fail(std::string(scope) + "_HEADER", index.path);
+  reader.skip(sizeof(std::uint64_t)); // Tensor count.
+  const auto count = reader.readNumber<std::uint64_t>();
+  if (count != index.metadataCount || count > MAX_METADATA)
+    fail(std::string(scope) + "_HEADER", index.path);
+
+  std::set<std::string> seen;
+  for (std::uint64_t entry = 0; entry < count; ++entry) {
+    const auto key = reader.readString();
+    if (!seen.insert(key).second)
+      fail("GGUF_METADATA_DUPLICATE", key);
+    const auto type = reader.readNumber<std::uint32_t>();
+    if (!visit(reader, key, type)) {
+      std::uint64_t budget = MAX_METADATA * 16;
+      skipValue(reader, type, 0, budget);
+    }
+  }
+}
+
+GgufPipelineGraph
+readPipelineGraph(const GgufShardIndex& index)
+{
+  constexpr std::uint32_t MAX_LAYERS = 1024;
+  constexpr auto SCOPE = "GGUF_PIPELINE_GRAPH";
+  GgufPipelineGraph graph;
+  std::uint32_t blockCount = 0;
+  std::uint32_t candidateBlockSize = 0;
+  std::uint32_t candidateTopK = 0;
+  std::int32_t candidate = -1;
+  std::vector<std::int32_t> ratios;
+  std::optional<std::vector<std::uint32_t>> kvSources;
+  std::optional<std::vector<std::uint32_t>> indexSources;
+  const std::map<std::string_view, std::uint32_t*> scalars = {
+    {"deepseek41.block_count", &blockCount},
+    {"deepseek41.embedding_length", &graph.hiddenSize},
+    {"deepseek41.hyper_connection.count", &graph.hiddenStreams},
+    {"deepseek41.attention.indexer.candidate_block_size", &candidateBlockSize},
+    {"deepseek41.attention.indexer.candidate_top_k_blocks", &candidateTopK},
+  };
+  visitVerifiedMetadata(index, SCOPE, [&](Reader& reader, const std::string& key, auto type) {
+    if (key == "deepseek41.attention.compress_ratios") {
+      ratios = readTypedMetadataArray<std::int32_t>(reader, type, 5, key, SCOPE, MAX_LAYERS);
+      return true;
+    }
+    if (key == "deepseek41.attention.kv_source_layers") {
+      kvSources = readTypedMetadataArray<std::uint32_t>(
+        reader, type, 4, key, SCOPE, MAX_LAYERS, true);
+      return true;
+    }
+    if (key == "deepseek41.attention.indexer.source_layers") {
+      indexSources = readTypedMetadataArray<std::uint32_t>(
+        reader, type, 4, key, SCOPE, MAX_LAYERS, true);
+      return true;
+    }
+    if (key == "deepseek41.attention.indexer.candidate_source_layer") {
+      if (type != 5)
+        fail("GGUF_PIPELINE_GRAPH_METADATA_TYPE", key);
+      candidate = reader.readNumber<std::int32_t>();
+      return true;
+    }
+    const auto field = scalars.find(key);
+    if (field == scalars.end())
+      return false;
+    if (type != 4)
+      fail("GGUF_PIPELINE_GRAPH_METADATA_TYPE", key);
+    *field->second = reader.readNumber<std::uint32_t>();
+    return true;
+  });
+
+  const auto validSources = [&](const auto& sources) {
+    return sources && std::all_of(sources->begin(), sources->end(), [blockCount](auto layer) {
+      return layer < blockCount;
+    }) && std::adjacent_find(sources->begin(), sources->end(),
+                            std::greater_equal<std::uint32_t>()) == sources->end();
+  };
+  // The GGUF may include extra compression ratios beyond the executed text layers.
+  if (blockCount == 0 || blockCount > ratios.size() || graph.hiddenSize == 0 ||
+      graph.hiddenStreams == 0 || !validSources(kvSources) || !validSources(indexSources) ||
+      candidate < -1 ||
+      (candidate >= 0 && (!candidateBlockSize || !candidateTopK ||
+        !std::binary_search(indexSources->begin(), indexSources->end(),
+                            static_cast<std::uint32_t>(candidate)))))
+    fail("GGUF_PIPELINE_GRAPH_LAYOUT", index.path);
+
+  std::optional<std::uint32_t> kvSource;
+  std::optional<std::uint32_t> indexSource;
+  graph.layers.reserve(blockCount);
+  for (std::uint32_t layer = 0; layer < blockCount; ++layer) {
+    const auto ratio = ratios[layer];
+    const bool writesKv = std::binary_search(kvSources->begin(), kvSources->end(), layer);
+    const bool writesIndex = std::binary_search(indexSources->begin(), indexSources->end(), layer);
+    if (ratio < 0 || ratio > 2 || (ratio == 0 && (writesKv || writesIndex)))
+      fail("GGUF_PIPELINE_GRAPH_RATIO", std::to_string(layer));
+    if (ratio == 0) {
+      graph.layers.emplace_back();
+      continue;
+    }
+    if (writesKv)
+      kvSource = layer;
+    if (writesIndex)
+      indexSource = layer;
+    if (!kvSource || !indexSource || *indexSource < *kvSource ||
+        ratios[*kvSource] != ratio || ratios[*indexSource] != ratio)
+      fail("GGUF_PIPELINE_GRAPH_SOURCE", std::to_string(layer));
+    GgufPipelineLayer facts{static_cast<std::uint32_t>(ratio), kvSource, indexSource, {}};
+    // Later index writers refine their scores using the candidate layer's selection.
+    if (writesIndex && candidate >= 0 && layer > static_cast<std::uint32_t>(candidate)) {
+      if (ratios[candidate] != ratio)
+        fail("GGUF_PIPELINE_GRAPH_CANDIDATE", std::to_string(layer));
+      facts.candidateSource = static_cast<std::uint32_t>(candidate);
+    }
+    graph.layers.push_back(facts);
+  }
+  return graph;
+}
+
 } // namespace
+
+void
+GgufPipelineGraph::requireClosedRange(std::uint64_t begin, std::uint64_t end) const
+{
+  if (begin >= end || end > layers.size())
+    fail("GGUF_PIPELINE_GRAPH_RANGE");
+  for (auto layer = begin; layer < end; ++layer) {
+    const auto& facts = layers[layer];
+    const auto requireLocal = [&](const auto& source, const char* state) {
+      if (source && *source < begin)
+        fail("GGUF_PIPELINE_GRAPH_OPEN_RANGE", std::string(state) + " " +
+             std::to_string(*source) + " -> " + std::to_string(layer));
+    };
+    requireLocal(facts.kvSource, "compressed KV");
+    requireLocal(facts.indexSource, "index top-k");
+    requireLocal(facts.candidateSource, "candidate selection");
+  }
+}
 
 std::vector<std::uint8_t>
 nativeReadGgufTensorRange(const std::filesystem::path& path,
@@ -574,32 +734,12 @@ nativeReadGgufEngramRows(const GgufShardIndex& index, const std::vector<std::uin
 GgufEngramIndex
 nativeReadGgufEngramIndex(const GgufShardIndex& index)
 {
-  if (index.blockDigests.empty())
-    fail("GGUF_ENGRAM_UNVERIFIED_SHARD", index.path);
-  if (index.dataOffset < 24 || index.dataOffset > MAX_METADATA_VALUE)
-    fail("GGUF_ENGRAM_HEADER_BUDGET", index.path);
-  const auto header = readVerifiedRange(index.path, index, 0, index.dataOffset);
-  Reader reader(header);
-  char magic[4];
-  reader.read(magic, sizeof(magic));
-  if (std::memcmp(magic, "GGUF", 4) != 0 || reader.readNumber<std::uint32_t>() != 3)
-    fail("GGUF_ENGRAM_HEADER", index.path);
-  reader.skip(sizeof(std::uint64_t)); // Tensor count.
-  const auto count = reader.readNumber<std::uint64_t>();
-  if (count != index.metadataCount || count > MAX_METADATA)
-    fail("GGUF_ENGRAM_HEADER", index.path);
-
   GgufEngramIndex result;
   std::optional<std::uint32_t> padToken;
   std::uint32_t blockCount = 0;
   std::vector<std::uint64_t> offsets;
   std::vector<std::uint64_t> bucketSizes;
-  std::set<std::string> seen;
-  for (std::uint64_t entry = 0; entry < count; ++entry) {
-    const auto key = reader.readString();
-    if (!seen.insert(key).second)
-      fail("GGUF_METADATA_DUPLICATE", key);
-    const auto type = reader.readNumber<std::uint32_t>();
+  visitVerifiedMetadata(index, "GGUF_ENGRAM", [&](Reader& reader, const std::string& key, auto type) {
     if (key == "deepseek41.block_count")
       blockCount = readEngramScalar(reader, type, key);
     else if (key == "deepseek41.ple.layers")
@@ -620,11 +760,10 @@ nativeReadGgufEngramIndex(const GgufShardIndex& index)
       padToken = readEngramScalar(reader, type, key);
     else if (key == GGUF_ENGRAM_TOKEN_MAP)
       result.m_tokenMap = readEngramArray<std::int32_t>(reader, type, 5, key);
-    else {
-      std::uint64_t budget = MAX_METADATA * 16;
-      skipValue(reader, type, 0, budget);
-    }
-  }
+    else
+      return false;
+    return true;
+  });
 
   const auto layerCount = result.m_layers.size();
   if (layerCount == 0 || result.m_layers.back() >= blockCount ||
@@ -1319,11 +1458,8 @@ verifyRoleMaterials(const VerifiedMaterialIndex& material, const std::filesystem
   return verified;
 }
 
-std::vector<GgufShardIndex>
-openStagedGgufRoleShards(VerifiedMaterialIndex material, const ndnsf::di::NativeJson& roles,
-                        const std::filesystem::path& shardDirectory,
-                        const std::vector<std::string>& materialRoles,
-                        const std::string& metadataShardBasename = {})
+std::filesystem::path
+resolveStagedGgufDirectory(const std::filesystem::path& shardDirectory)
 {
   if (!shardDirectory.is_absolute())
     fail("GGUF_SHARD_DIRECTORY", shardDirectory.string());
@@ -1331,6 +1467,42 @@ openStagedGgufRoleShards(VerifiedMaterialIndex material, const ndnsf::di::Native
   const auto localDirectory = std::filesystem::canonical(shardDirectory, error);
   if (error || !std::filesystem::is_directory(localDirectory, error) || error)
     fail("GGUF_SHARD_DIRECTORY", shardDirectory.string());
+  return localDirectory;
+}
+
+void
+bindStagedGgufShard(GgufShardIndex& shard, const std::filesystem::path& directory)
+{
+  const auto localPath = directory / std::filesystem::path(shard.path).filename();
+  if (!matchesSealedGgufHeader(nativeReadGgufShardIndex(localPath), shard))
+    fail("GGUF_INDEX_MISMATCH", localPath.string());
+  shard.path = localPath.string();
+}
+
+bool
+isPipelineMetadataShard(const GgufShardIndex& shard)
+{
+  return shard.metadata.count("deepseek41.block_count") != 0;
+}
+
+auto
+findPipelineMetadataShard(const std::vector<GgufShardIndex>& shards)
+{
+  const auto owner = std::find_if(shards.begin(), shards.end(), isPipelineMetadataShard);
+  if (owner == shards.end())
+    fail("GGUF_PIPELINE_METADATA_SHARD_MISSING");
+  if (std::find_if(std::next(owner), shards.end(), isPipelineMetadataShard) != shards.end())
+    fail("GGUF_PIPELINE_METADATA_SHARD_AMBIGUOUS");
+  return owner;
+}
+
+std::vector<GgufShardIndex>
+openStagedGgufRoleShards(VerifiedMaterialIndex material, const ndnsf::di::NativeJson& roles,
+                        const std::filesystem::path& shardDirectory,
+                        const std::vector<std::string>& materialRoles,
+                        const std::string& metadataShardBasename = {})
+{
+  const auto localDirectory = resolveStagedGgufDirectory(shardDirectory);
   std::set<std::string> remainingRoles(materialRoles.begin(), materialRoles.end());
   if (remainingRoles.size() != materialRoles.size())
     fail("GGUF_MATERIAL_ROLE_DUPLICATE");
@@ -1354,9 +1526,7 @@ openStagedGgufRoleShards(VerifiedMaterialIndex material, const ndnsf::di::Native
     const bool includeMetadata = !metadataShardBasename.empty() && basename == metadataShardBasename;
     if (!materialRoles.empty() && selected == selectedTensors.end() && !includeMetadata)
       continue;
-    const auto localPath = localDirectory / basename;
-    if (!matchesSealedGgufHeader(nativeReadGgufShardIndex(localPath), shard))
-      fail("GGUF_INDEX_MISMATCH", localPath.string());
+    bindStagedGgufShard(shard, localDirectory);
     if (selected != selectedTensors.end()) {
       const auto& names = selected->second;
       shard.tensors.erase(std::remove_if(shard.tensors.begin(), shard.tensors.end(),
@@ -1366,7 +1536,6 @@ openStagedGgufRoleShards(VerifiedMaterialIndex material, const ndnsf::di::Native
     else if (!materialRoles.empty()) {
       shard.tensors.clear();
     }
-    shard.path = localPath.string();
     admitted.push_back(std::move(shard));
   }
   return admitted;
@@ -1392,15 +1561,8 @@ planGgufPipelineRoleMaterial(const VerifiedMaterialIndex& material,
 
   GgufPipelineRoleMaterial result;
   std::set<std::string> shardNames;
-  for (const auto& shard : material.shards) {
-    if (shard.metadata.count("deepseek41.block_count") == 0)
-      continue;
-    if (!result.metadataShardBasename.empty())
-      fail("GGUF_PIPELINE_METADATA_SHARD_AMBIGUOUS");
-    result.metadataShardBasename = std::filesystem::path(shard.path).filename().string();
-  }
-  if (result.metadataShardBasename.empty())
-    fail("GGUF_PIPELINE_METADATA_SHARD_MISSING");
+  const auto metadata = findPipelineMetadataShard(material.shards);
+  result.metadataShardBasename = std::filesystem::path(metadata->path).filename().string();
   shardNames.insert(result.metadataShardBasename);
   for (const auto& group : roles.at("roles")) {
     const auto name = group.at("role").get<std::string>();
@@ -1520,6 +1682,17 @@ nativePlanGgufPipelineRoleMaterial(const std::filesystem::path& indexFile,
   return planGgufPipelineRoleMaterial(material, verifyRoleMaterials(material, roleFile), role);
 }
 
+GgufPipelineGraph
+nativeReadPinnedGgufPipelineGraph(const std::filesystem::path& indexFile,
+                                 const std::string& expectedDigest,
+                                 const std::filesystem::path& shardDirectory)
+{
+  const auto material = readVerifiedMaterialIndex(indexFile, &expectedDigest, true);
+  auto shard = *findPipelineMetadataShard(material.shards);
+  bindStagedGgufShard(shard, resolveStagedGgufDirectory(shardDirectory));
+  return readPipelineGraph(shard);
+}
+
 std::vector<GgufShardIndex>
 nativeOpenGgufPipelineRoleMaterial(const std::filesystem::path& indexFile,
                                  const std::filesystem::path& roleFile,
@@ -1532,8 +1705,11 @@ nativeOpenGgufPipelineRoleMaterial(const std::filesystem::path& indexFile,
   const auto planned = planGgufPipelineRoleMaterial(material, roles, role);
   if (planned.artifactDigest != role.artifactDigest)
     fail("GGUF_PIPELINE_ROLE_ARTIFACT_MISMATCH", role.selectedRole);
-  return openStagedGgufRoleShards(std::move(material), roles, shardDirectory, planned.materialRoles,
-                                  planned.metadataShardBasename);
+  auto shards = openStagedGgufRoleShards(std::move(material), roles, shardDirectory,
+                                         planned.materialRoles, planned.metadataShardBasename);
+  const auto metadata = findPipelineMetadataShard(shards);
+  readPipelineGraph(*metadata).requireClosedRange(role.layerBegin, role.layerEnd);
+  return shards;
 }
 
 } // namespace ndnsf::di::deepseek

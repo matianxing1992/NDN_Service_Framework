@@ -91,6 +91,19 @@ only the selected tensors. Run without role arguments to verify all shards.
 Material roles are storage groups. The deployment's execution role must
 bind the groups it needs for its layer range and state contract.
 
+Check a proposed half-open layer range against the authenticated attention
+dependencies using the staged metadata shard:
+
+```bash
+ndnsf-di-gguf-index --pipeline-graph /path/material-index.json \
+  "sha256:<pinned-material-digest>" /absolute/path/to/staged-shards 20 40
+```
+
+This reads the unique metadata shard and matches its header and block digests
+to the pinned inventory. It reports the text graph and rejects ranges that
+would need compressed KV, index top-k or candidate selections from an earlier
+stage. Activation and epoch-state transport are separate runner contracts.
+
 To check the CPU lookup for selected Engram rows, use the v2 material index
 and the independently pinned digest. The diagnostic reports decoded float32
 values in the specified row order, including duplicate row IDs.
@@ -129,7 +142,8 @@ The artifact row has an empty `path` and these `metadata` fields:
 | `ggufBackendAbi` | ABI of the deployed stage runner |
 
 After Selection authorization the Provider matches the pins and role ABI,
-recomputes the role digest, and opens the selected shard headers. The
+recomputes the role digest, opens the selected shard headers, and checks the
+stage's attention dependencies against the verified metadata. The
 metadata shard is part of both stage closures and counts toward the source
 byte limit. The Provider passes typed material to the runner factory.
 Stage-aware GGUF execution still requires a registered backend.

@@ -6,6 +6,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -236,6 +237,32 @@ struct GgufPipelineRoleMaterial
   std::vector<std::string> shardBasenames;
   std::string metadataShardBasename;
 };
+
+/** Attention state dependencies of a single layer in the pinned text graph. */
+struct GgufPipelineLayer
+{
+  std::uint32_t compressRatio = 0;
+  std::optional<std::uint32_t> kvSource;
+  std::optional<std::uint32_t> indexSource;
+  std::optional<std::uint32_t> candidateSource;
+};
+
+struct GgufPipelineGraph
+{
+  std::uint32_t hiddenSize = 0;
+  std::uint32_t hiddenStreams = 0;
+  std::vector<GgufPipelineLayer> layers;
+
+  /** Reject a half-open stage with attention state owned by an earlier stage. */
+  void
+  requireClosedRange(std::uint64_t begin, std::uint64_t end) const;
+};
+
+/** Authenticate and read the text graph from only the staged metadata shard. */
+GgufPipelineGraph
+nativeReadPinnedGgufPipelineGraph(const std::filesystem::path& indexFile,
+                                 const std::string& expectedDigest,
+                                 const std::filesystem::path& shardDirectory);
 
 /** Immutable local material held for the lifetime of an admitted runner. */
 struct GgufPipelineMaterials

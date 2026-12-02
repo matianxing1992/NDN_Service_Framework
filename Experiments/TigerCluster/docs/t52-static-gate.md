@@ -30,7 +30,10 @@ Available real evidence:
 Missing hop:
 
 - The shared Provider preparation dispatcher now resolves a configured
-  GGUF Selection to typed local stage materials. The existing `gguf-llama-serve`
+  GGUF Selection to typed local stage materials. Its authenticated attention
+  graph admits `[0,20)` and `[20,40)` on the real metadata sample. The
+  right-hand ranges beginning at 24 or 37 require compressed KV owned by
+  layer 20 and are rejected. The existing `gguf-llama-serve`
   probes construct a spec directly and exercise whole-model logits. Closed PP
   also requires a registered layer-range runner with the authenticated boundary
   tensors, per-epoch state and range-verified expert supply.

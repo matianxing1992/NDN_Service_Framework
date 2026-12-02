@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -178,6 +179,46 @@ makeShard(const std::vector<TensorSpec>& tensors, bool arrayMetadata = false,
   while (bytes.value.size() % 32 != 0)
     bytes.value.push_back(0);
   bytes.value.resize(bytes.value.size() + dataSize, 0);
+  return bytes.value;
+}
+
+std::vector<std::uint8_t>
+makePipelineMetadata(const std::vector<std::uint32_t>& ratios,
+                     const std::vector<std::uint32_t>& kvSources,
+                     const std::vector<std::uint32_t>& indexSources,
+                     std::int32_t candidate = -1,
+                     std::optional<std::size_t> blockCount = {})
+{
+  Bytes bytes;
+  bytes.raw("GGUF");
+  bytes.u32(3);
+  bytes.u64(0);
+  bytes.u64(9);
+  bytes.string("deepseek41.block_count");
+  bytes.scalar(4, blockCount.value_or(ratios.size()));
+  bytes.string("deepseek41.embedding_length");
+  bytes.scalar(4, 32);
+  bytes.string("deepseek41.hyper_connection.count");
+  bytes.scalar(4, 2);
+  const auto appendArray = [&](const std::string& key, std::uint32_t type, const auto& values) {
+    bytes.string(key);
+    bytes.u32(9);
+    bytes.u32(type);
+    bytes.u64(values.size());
+    for (const auto value : values)
+      bytes.u32(value);
+  };
+  appendArray("deepseek41.attention.compress_ratios", 5, ratios);
+  appendArray("deepseek41.attention.kv_source_layers", 4, kvSources);
+  appendArray("deepseek41.attention.indexer.source_layers", 4, indexSources);
+  bytes.string("deepseek41.attention.indexer.candidate_source_layer");
+  bytes.scalar(5, static_cast<std::uint32_t>(candidate));
+  bytes.string("deepseek41.attention.indexer.candidate_block_size");
+  bytes.scalar(4, 8);
+  bytes.string("deepseek41.attention.indexer.candidate_top_k_blocks");
+  bytes.scalar(4, 2);
+  while (bytes.value.size() % 32 != 0)
+    bytes.value.push_back(0);
   return bytes.value;
 }
 
@@ -537,7 +578,7 @@ BOOST_AUTO_TEST_CASE(PinnedPipelineMaterialBindsStageGeometryAndTensorContracts)
   const auto last = directory.path("last.gguf");
   const auto engram = directory.path("engram.gguf");
   const auto metadata = directory.path("metadata.gguf");
-  writeFile(metadata, makeShard({}, false, 3, 0, false, 2));
+  writeFile(metadata, makePipelineMetadata({1, 1}, {0, 1}, {0, 1}));
   writeFile(first, makeShard({kGate, {"blk.0.attn_q.weight", {32}, 20, 160},
                               {"blk.0.ffn_gate_shexp.weight", {32}, 20, 192},
                               {"token_embd.weight", {32}, 20, 224}}));
@@ -670,6 +711,68 @@ BOOST_AUTO_TEST_CASE(PinnedPipelineMaterialBindsStageGeometryAndTensorContracts)
   BOOST_CHECK_EXCEPTION(prepareMaintainedNativeRole(projection, onnx, deployments, [] {
     throw std::runtime_error("fixture cancelled");
   }), std::runtime_error, errorIs("fixture cancelled"));
+
+  // Re-seal a different graph where stage 1 depends on compressed KV owned by stage 0.
+  const auto stagedMetadata = stage / metadata.filename();
+  writeFile(stagedMetadata, makePipelineMetadata({1, 1}, {0}, {0, 1}));
+  const auto openRangeInventory = nativeGgufMaterialIndexJson(
+    {stage / first.filename(), stage / last.filename(), stage / engram.filename(), stagedMetadata});
+  const auto openRangeIdentity = nativePlanningDigest(openRangeInventory);
+  std::ofstream(indexFile) << openRangeInventory;
+  std::ofstream(roleFile) << nativeGgufRoleMaterialsFromIndex(indexFile);
+  auto openRange = projection;
+  openRange.assembly.layerBegin = 1;
+  openRange.assembly.layerEnd = 2;
+  openRange.assembly.ggufMaterialIndexDigest = openRangeIdentity;
+  openRange.assembly.artifactDigest = nativePlanGgufPipelineRoleMaterial(
+    indexFile, roleFile, openRangeIdentity, openRange.assembly).artifactDigest;
+  auto openRangeDeployments = deployments;
+  openRangeDeployments.at(role.selectedRole).materialIndexDigest = openRangeIdentity;
+  BOOST_CHECK_EXCEPTION(prepareMaintainedNativeRole(openRange, onnx, openRangeDeployments),
+    std::runtime_error, errorIs("GGUF_PIPELINE_GRAPH_OPEN_RANGE: compressed KV 0 -> 1"));
+}
+
+BOOST_AUTO_TEST_CASE(PinnedPipelineGraphRejectsCarriedStateAndModifiedArrayBytes)
+{
+  TempDirectory directory;
+  const auto metadata = directory.path("metadata.gguf");
+  const auto indexFile = directory.path("material-index.json");
+  const auto bytes = makePipelineMetadata({2, 2, 1, 1, 1, 0, 0, 0}, {0, 2, 4}, {0, 2, 4}, 2, 5);
+  writeFile(metadata, bytes);
+  const auto inventory = nativeGgufMaterialIndexJson({metadata});
+  const auto identity = nativePlanningDigest(inventory);
+  std::ofstream(indexFile) << inventory;
+
+  const auto graph = nativeReadPinnedGgufPipelineGraph(indexFile, identity, metadata.parent_path());
+  BOOST_REQUIRE_EQUAL(graph.layers.size(), 5u);
+  BOOST_CHECK_EQUAL(graph.hiddenSize, 32u);
+  BOOST_CHECK_EQUAL(graph.hiddenStreams, 2u);
+  BOOST_CHECK_EQUAL(graph.layers.at(4).kvSource.value(), 4u);
+  BOOST_CHECK_EQUAL(graph.layers.at(4).candidateSource.value(), 2u);
+  BOOST_CHECK_NO_THROW(graph.requireClosedRange(0, 2));
+  BOOST_CHECK_NO_THROW(graph.requireClosedRange(2, 5));
+
+  const auto errorIs = [](const std::string& code) {
+    return [code](const std::runtime_error& error) {
+      return std::string(error.what()).rfind(code, 0) == 0;
+    };
+  };
+  BOOST_CHECK_EXCEPTION(graph.requireClosedRange(1, 5), std::runtime_error,
+    errorIs("GGUF_PIPELINE_GRAPH_OPEN_RANGE: compressed KV 0 -> 1"));
+  BOOST_CHECK_EXCEPTION(graph.requireClosedRange(4, 5), std::runtime_error,
+    errorIs("GGUF_PIPELINE_GRAPH_OPEN_RANGE: candidate selection 2 -> 4"));
+
+  // The scalar inventory and array lengths are unchanged. Only the sealed block can
+  // detect the edit to the array payload.
+  writeFile(metadata, makePipelineMetadata({2, 1, 1, 1, 1, 0, 0, 0}, {0, 2, 4}, {0, 2, 4}, 2, 5));
+  BOOST_CHECK_EXCEPTION(
+    nativeReadPinnedGgufPipelineGraph(indexFile, identity, metadata.parent_path()),
+    std::runtime_error, errorIs("GGUF_BLOCK_DIGEST_MISMATCH"));
+  const auto invalidInventory = nativeGgufMaterialIndexJson({metadata});
+  std::ofstream(indexFile) << invalidInventory;
+  BOOST_CHECK_EXCEPTION(nativeReadPinnedGgufPipelineGraph(
+    indexFile, nativePlanningDigest(invalidInventory), metadata.parent_path()),
+    std::runtime_error, errorIs("GGUF_PIPELINE_GRAPH_SOURCE: 1"));
 }
 
 BOOST_AUTO_TEST_CASE(RoutedExpertSlicesUseTheStackedLastDimension)
