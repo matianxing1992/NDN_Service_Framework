@@ -85,6 +85,12 @@ python3 Experiments/prepare-deepseek-gguf-material.py \
 (`files` array) or a `{file: {bytes, sha256}}` object. Symlink shards are rejected.
 The native tool derives `role-materials.json` from the revalidated
 `material-index.json` and binds the role inventory to its canonical digest.
+With a trusted expected manifest, the preparer verifies each computed full-file
+digest against that manifest and passes the resulting canonical v2 digest to the
+second native process. This process derives the roles from the sealed inventory
+without rereading the shard payloads. Without a manifest, role derivation still
+rereads and verifies the source files. Node staging and Provider admission
+verify the required headers and payload blocks in both cases.
 The v2 material index stores the full-shard SHA-256 and a digest for each
 1 MiB file block, including the final short block. Use the canonical material
 digest recorded in the preparation receipt as an input to an independently

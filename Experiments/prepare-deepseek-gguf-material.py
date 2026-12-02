@@ -7,6 +7,7 @@ atomically, and reopens the inventory in a second native process. It never downl
 model, executes inference, or claims a full-shard digest it did not compute.
 """
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -130,8 +131,7 @@ def prepare(output, shards, tool, expected=None, timeout_seconds=None):
     staging = Path(tempfile.mkdtemp(prefix=".gguf-material-", dir=str(parent)))
     try:
         total_bytes = sum(shard.stat().st_size for shard in shards)
-        # The native tool hashes every shard at least twice (index + verify).
-        # Derive a generous timeout instead of the one-minute interactive default.
+        # Large payload reads need a separate bound from header-only admission.
         timeout = timeout_seconds or max(600, total_bytes // (32 * 1024 * 1024))
         material_text = run_tool(tool, shards, timeout)
         material = parse_json_output(tool, material_text,
@@ -151,12 +151,19 @@ def prepare(output, shards, tool, expected=None, timeout_seconds=None):
                 if entry.get("sha256") != "sha256:" + row["sha256"]:
                     fail("GGUF_SHARD_DIGEST_MISMATCH: " + shard.name)
         write_atomic(staging / "material-index.json", material_text)
-        roles_text = run_tool(tool, ["--roles-from-index", staging / "material-index.json"],
-                              timeout)
+        role_args = ["--roles-from-index", staging / "material-index.json"]
+        if expected:
+            # The native writer emits canonical UTF-8 followed by one newline.
+            # The trusted source manifest already verified every actual shard digest.
+            pin = "sha256:" + hashlib.sha256(material_text.rstrip("\n").encode("utf-8")).hexdigest()
+            role_args.append(pin)
+        roles_text = run_tool(tool, role_args, timeout)
         roles = parse_json_output(tool, roles_text,
                                   "ndnsf-di-gguf-role-materials-v1")
         if roles.get("blockCount") != 40 or roles.get("shardCount") != len(shards):
             fail("GGUF_ROLE_INDEX_SHAPE")
+        if expected and roles.get("materialIndexDigest") != pin:
+            fail("GGUF_ROLE_INDEX_DIGEST_MISMATCH")
         write_atomic(staging / "role-materials.json", roles_text)
 
         receipt = {

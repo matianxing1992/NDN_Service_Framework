@@ -138,9 +138,11 @@ main(int argc, char** argv)
       return 1;
     }
   }
-  if (argc == 3 && std::string(argv[1]) == "--roles-from-index") {
+  if ((argc == 3 || argc == 4) && std::string(argv[1]) == "--roles-from-index") {
     try {
-      std::cout << ndnsf::di::deepseek::nativeGgufRoleMaterialsFromIndex(argv[2]) << '\n';
+      using ndnsf::di::deepseek::nativeGgufRoleMaterialsFromIndex;
+      std::cout << (argc == 4 ? nativeGgufRoleMaterialsFromIndex(argv[2], argv[3])
+                             : nativeGgufRoleMaterialsFromIndex(argv[2])) << '\n';
       return 0;
     } catch (const std::exception& error) {
       std::cerr << error.what() << '\n';
@@ -286,7 +288,7 @@ main(int argc, char** argv)
   }
   if (argc < 2 || std::string(argv[1]).rfind("--", 0) == 0) {
     std::cerr << "usage: ndnsf-di-gguf-index SHARD... | --roles SHARD... | "
-                 "--roles-from-index INDEX | --verify INDEX [ROLE_INDEX] | "
+                 "--roles-from-index INDEX [PIN] | --verify INDEX [ROLE_INDEX] | "
                  "--verify-pinned INDEX ROLE_INDEX DIGEST SHARD_DIRECTORY [MATERIAL_ROLE ...] | "
                  "--pipeline-material REQUESTER_CONFIG [ROLE STAGED_SHARD_DIRECTORY] | "
                  "--stage-pipeline-material REQUESTER_CONFIG ROLE SOURCE_DIRECTORY DESTINATION | "

@@ -33,9 +33,13 @@ if os.environ.get("FAKE_FAIL") == "1":
 if arguments and arguments[0] == "--roles-from-index":
     with open(arguments[1], "rb") as source:
         material = source.read()
+    digest = "sha256:" + hashlib.sha256(material.rstrip(b"\n")).hexdigest()
+    if len(arguments) == 3 and arguments[2] != digest:
+        print("GGUF_INDEX_DIGEST_MISMATCH", file=sys.stderr)
+        sys.exit(1)
     print(json.dumps({"schema": "ndnsf-di-gguf-role-materials-v1",
                       "blockCount": 40, "shardCount": len(json.loads(material)["shards"]),
-                      "materialIndexDigest": "sha256:" + hashlib.sha256(material).hexdigest(),
+                      "materialIndexDigest": digest,
                       "roles": [{"role": "fixed.embedding"}]}))
 else:
     suffix = os.environ.get("FAKE_PATH_SUFFIX", "")
@@ -203,6 +207,21 @@ class GgufMaterialPreparationTest(unittest.TestCase):
         roles_path = output / "role-materials.json"
         digest = "sha256:" + hashlib.sha256(material_path.read_bytes().rstrip(b"\n")).hexdigest()
         self.assertEqual(receipt["roleMaterials"]["materialIndexDigest"], digest)
+        reopened = subprocess.check_output([tool, "--roles-from-index", material_path])
+        self.assertEqual(reopened, roles_path.read_bytes())
+        # A pinned catalog can be derived before the source shard is mounted.
+        unmounted = shard.rename(self.root / "temporarily-unmounted.gguf")
+        try:
+            pinned = subprocess.check_output([tool, "--roles-from-index", material_path, digest])
+        finally:
+            unmounted.rename(shard)
+        self.assertEqual(pinned, reopened)
+        wrong = "sha256:" + "0" * 64
+        rejected = subprocess.run([tool, "--roles-from-index", material_path, wrong],
+                                  capture_output=True)
+        self.assertEqual(rejected.returncode, 1)
+        self.assertEqual(rejected.stdout, b"")
+        self.assertIn(b"GGUF_INDEX_DIGEST_MISMATCH", rejected.stderr)
         verify = [tool, "--verify", str(material_path), str(roles_path)]
         reopened = subprocess.run(verify, capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(reopened.stdout), {"ok": True})

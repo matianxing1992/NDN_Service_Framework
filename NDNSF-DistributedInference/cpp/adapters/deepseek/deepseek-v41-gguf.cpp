@@ -1781,6 +1781,14 @@ nativeGgufRoleMaterialsFromIndex(const std::filesystem::path& indexFile)
   return ndnsf::di::nativeCanonicalJson(buildVerifiedRoleMaterials(material));
 }
 
+std::string
+nativeGgufRoleMaterialsFromIndex(const std::filesystem::path& indexFile,
+                                const std::string& expectedDigest)
+{
+  const auto material = readVerifiedMaterialIndex(indexFile, &expectedDigest, true);
+  return ndnsf::di::nativeCanonicalJson(buildVerifiedRoleMaterials(material));
+}
+
 void
 nativeVerifyGgufRoleMaterialIndexFile(const std::filesystem::path& indexFile,
                                     const std::filesystem::path& roleFile)

@@ -203,6 +203,11 @@ nativeOpenPinnedGgufMaterialIndexFile(const std::filesystem::path& indexFile,
 std::string
 nativeGgufRoleMaterialsFromIndex(const std::filesystem::path& indexFile);
 
+/** Derive roles from an independently pinned v2 index without reading shard payloads. */
+std::string
+nativeGgufRoleMaterialsFromIndex(const std::filesystem::path& indexFile,
+                                const std::string& expectedDigest);
+
 /** Reject role inventories that differ from the revalidated material index. */
 void
 nativeVerifyGgufRoleMaterialIndexFile(const std::filesystem::path& indexFile,
