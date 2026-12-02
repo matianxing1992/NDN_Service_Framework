@@ -351,6 +351,20 @@ nativeOpenGgufPipelineRoleMaterial(const std::filesystem::path& indexFile,
                                  const std::filesystem::path& shardDirectory,
                                  const NativeSelectionRoleV3& role);
 
+/** Copy the sealed role's physical shards to a fresh destination directory.
+ * All source blocks are authenticated before writing and the directory is
+ * published atomically after reopening it with the Provider's admission path.
+ */
+void
+nativeStageGgufPipelineRoleMaterial(const std::filesystem::path& indexFile,
+                                  const std::filesystem::path& roleFile,
+                                  const std::string& expectedDigest,
+                                  const std::filesystem::path& sourceDirectory,
+                                  const std::filesystem::path& destination,
+                                  const NativeSelectionRoleV3& role,
+                                  std::uint64_t diskReserveBytes,
+                                  const std::function<void()>& requireActive);
+
 /** One routed expert's byte interval inside a stacked expert tensor.
  *
  * GGUF stores routed experts as an extra last dimension (for example

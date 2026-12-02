@@ -517,6 +517,19 @@ BOOST_AUTO_TEST_CASE(PinnedPipelineMaterialBindsStageGeometryAndTensorContracts)
       return std::string(error.what()).rfind(code, 0) == 0;
     };
   };
+  role.maxSourceBytes = firstPlan.sourceBytes;
+  const auto cancelledDestination = directory.path("cancelled-stage");
+  unsigned checks = 0;
+  BOOST_CHECK_EXCEPTION(nativeStageGgufPipelineRoleMaterial(indexFile, roleFile, identity, stage,
+    cancelledDestination, role, 0, [&] {
+      if (++checks == 4)
+        throw std::runtime_error("fixture staging cancelled");
+    }), std::runtime_error, errorIs("fixture staging cancelled"));
+  BOOST_CHECK(!std::filesystem::exists(cancelledDestination));
+  BOOST_CHECK(std::none_of(std::filesystem::directory_iterator(cancelledDestination.parent_path()),
+    std::filesystem::directory_iterator{}, [](const auto& entry) {
+      return entry.path().filename().string().rfind(".gguf-stage-", 0) == 0;
+    }));
   BOOST_CHECK_EXCEPTION(nativeOpenGgufPipelineRoleMaterial(indexFile, roleFile, identity,
                                                            stage, lastRole),
     std::runtime_error, errorIs("GGUF_PIPELINE_ROLE_ARTIFACT_MISMATCH"));

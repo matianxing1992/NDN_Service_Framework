@@ -49,6 +49,9 @@ def invoke(args, env, *, data=None):
 def prepare_model(work, commands, env):
     model = work / "model"
     invoke([commands["fixture"], model], env)
+    # Exercise a full block and a short final block without changing model weights.
+    with (model / "weights.gguf").open("ab") as stream:
+        stream.write(bytes(range(256)) * 4096)
     inputs = [model / filename for filename in ("metadata.gguf", "weights.gguf", "output.gguf")]
     index = model / "material-index.json"
     index.write_bytes(invoke([commands["index"], *inputs], env))
@@ -90,6 +93,7 @@ def prepare_model(work, commands, env):
 
 def stage_model(destination, model, catalog, config, commands, env):
     command = [commands["index"], "--pipeline-material", config]
+    stage = [commands["index"], "--stage-pipeline-material", config]
     plan = json.loads(invoke(command, env))
     expected = {
         "Stage0": (0, 2, ["metadata.gguf", "weights.gguf"]),
@@ -102,6 +106,7 @@ def stage_model(destination, model, catalog, config, commands, env):
             or [row["role"] for row in plan["roles"]] != list(expected)):
         raise RuntimeError("GGUF fixture staging plan identity mismatch")
 
+    destination.mkdir()
     for row in plan["roles"]:
         role = row["role"]
         begin, end, names = expected[role]
@@ -110,12 +115,38 @@ def stage_model(destination, model, catalog, config, commands, env):
                 begin, end, names, source_bytes):
             raise RuntimeError(f"GGUF fixture staging closure mismatch for {role}")
         directory = destination / role
-        directory.mkdir(parents=True)
-        for name in row["shards"]:
-            shutil.copyfile(model / name, directory / name)
+        published = json.loads(invoke([*stage, role, model, directory], env))
         result = json.loads(invoke([*command, role, directory], env))
-        if result != dict(plan, roles=[row], stagedMaterialVerified=True):
+        if published != result or result != dict(plan, roles=[row], stagedMaterialVerified=True):
             raise RuntimeError(f"GGUF fixture staged material mismatch for {role}")
+        if sorted(path.name for path in directory.iterdir()) != names or any(
+                sha((directory / name).read_bytes()) != sha((model / name).read_bytes())
+                for name in names):
+            raise RuntimeError(f"GGUF fixture staged bytes mismatch for {role}")
+
+    def expect_stage_failure(args, error, stage_env=env):
+        rejected = subprocess.run([*stage, *args], env=stage_env,
+                                  capture_output=True, timeout=30)
+        if (rejected.returncode != 1 or rejected.stdout or
+                not rejected.stderr.startswith(error)):
+            raise RuntimeError(f"GGUF staging did not report {error!r}: {rejected.stderr!r}")
+
+    expect_stage_failure(["Stage0", model, destination / "Stage0"],
+                         b"GGUF_STAGE_DESTINATION_EXISTS:")
+    expect_stage_failure(["Stage0", model, destination / "over-budget"],
+                         b"GGUF_STAGE_DISK_BUDGET:",
+                         dict(env, NDNSF_DISK_RESERVE_BYTES=str((1 << 64) - 1)))
+    damaged = destination.parent / "damaged-source"
+    shutil.copytree(model, damaged)
+    with (damaged / "weights.gguf").open("r+b") as stream:
+        stream.seek(-1, os.SEEK_END)
+        last = stream.read(1)
+        stream.seek(-1, os.SEEK_END)
+        stream.write(bytes([last[0] ^ 1]))
+    expect_stage_failure(["Stage0", damaged, destination / "damaged"],
+                         b"GGUF_BLOCK_DIGEST_MISMATCH:")
+    if sorted(path.name for path in destination.iterdir()) != sorted(expected):
+        raise RuntimeError("GGUF failed staging left partial material")
 
     missing = subprocess.run([*command, "Stage1", destination / "Stage0"], env=env,
                              capture_output=True, timeout=30)

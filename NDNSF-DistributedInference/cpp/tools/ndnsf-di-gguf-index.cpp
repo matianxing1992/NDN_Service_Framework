@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <csignal>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -18,6 +20,36 @@
 #include <vector>
 
 namespace {
+
+volatile std::sig_atomic_t interrupted = 0;
+
+void
+interruptStaging(int)
+{
+  interrupted = 1;
+}
+
+void
+requireStagingActive()
+{
+  if (interrupted)
+    throw std::runtime_error("GGUF_STAGE_CANCELLED");
+}
+
+std::uint64_t
+stagingDiskReserve()
+{
+  const auto* configured = std::getenv("NDNSF_DISK_RESERVE_BYTES");
+  if (!configured)
+    return std::uint64_t{2} << 30;
+  const std::string_view value(configured);
+  std::uint64_t bytes = 0;
+  const auto end = value.data() + value.size();
+  const auto parsed = std::from_chars(value.data(), end, bytes);
+  if (parsed.ec != std::errc{} || parsed.ptr != end)
+    throw std::invalid_argument("GGUF_STAGE_DISK_RESERVE_INVALID");
+  return bytes;
+}
 
 std::uint32_t
 parseUint32(std::string_view value)
@@ -32,7 +64,7 @@ parseUint32(std::string_view value)
 
 ndnsf::di::NativeJson
 inspectPipelineMaterial(const std::filesystem::path& requesterPath, const char* selectedRole,
-                        const char* shardDirectory)
+                        const char* shardDirectory, const char* stageSource = nullptr)
 {
   using namespace ndnsf::di;
   std::ifstream input(requesterPath, std::ios::binary | std::ios::ate);
@@ -54,7 +86,8 @@ inspectPipelineMaterial(const std::filesystem::path& requesterPath, const char* 
   const auto& sourceBytes = requester.at("limits").at("max_source_bytes");
   if (!sourceBytes.is_number_unsigned() || sourceBytes == 0)
     throw std::invalid_argument("GGUF_PIPELINE_CATALOG_SOURCE_BUDGET");
-  const NativeAssemblyControl control{std::chrono::steady_clock::time_point::max(), [] {},
+  const NativeAssemblyControl control{std::chrono::steady_clock::time_point::max(),
+                                      requireStagingActive,
                                       sourceBytes.get<std::uint64_t>(), 0};
   const auto catalog = NativeRequestCatalog::load(nativeCanonicalJson(root), {}, control);
   const auto& source = root.at("source");
@@ -68,7 +101,11 @@ inspectPipelineMaterial(const std::filesystem::path& requesterPath, const char* 
     auto material = deepseek::nativePlanGgufPipelineRoleMaterial(index, inventory, pin, role);
     if (material.artifactDigest != role.artifactDigest || material.sourceBytes != role.maxSourceBytes)
       throw std::runtime_error("GGUF_PIPELINE_ROLE_MATERIAL_CHANGED: " + role.selectedRole);
-    if (selectedRole) {
+    if (stageSource) {
+      deepseek::nativeStageGgufPipelineRoleMaterial(index, inventory, pin, stageSource,
+        shardDirectory, role, stagingDiskReserve(), control.requireActive);
+    }
+    else if (selectedRole) {
       (void)deepseek::nativeOpenGgufPipelineRoleMaterial(index, inventory, pin, shardDirectory, role);
     }
     roles.push_back({{"role", role.selectedRole}, {"layerBegin", role.layerBegin},
@@ -141,6 +178,20 @@ main(int argc, char** argv)
     try {
       const auto material = inspectPipelineMaterial(argv[2], argc == 5 ? argv[3] : nullptr,
                                                     argc == 5 ? argv[4] : nullptr);
+      std::cout << ndnsf::di::nativeCanonicalJson(material) << '\n';
+      return 0;
+    }
+    catch (const std::exception& error) {
+      std::cerr << error.what() << '\n';
+      return 1;
+    }
+  }
+  if (argc == 6 && std::string_view(argv[1]) == "--stage-pipeline-material") {
+    try {
+      if (std::signal(SIGINT, interruptStaging) == SIG_ERR ||
+          std::signal(SIGTERM, interruptStaging) == SIG_ERR)
+        throw std::runtime_error("GGUF_STAGE_SIGNAL_HANDLER");
+      const auto material = inspectPipelineMaterial(argv[2], argv[3], argv[5], argv[4]);
       std::cout << ndnsf::di::nativeCanonicalJson(material) << '\n';
       return 0;
     }
@@ -238,6 +289,7 @@ main(int argc, char** argv)
                  "--roles-from-index INDEX | --verify INDEX [ROLE_INDEX] | "
                  "--verify-pinned INDEX ROLE_INDEX DIGEST SHARD_DIRECTORY [MATERIAL_ROLE ...] | "
                  "--pipeline-material REQUESTER_CONFIG [ROLE STAGED_SHARD_DIRECTORY] | "
+                 "--stage-pipeline-material REQUESTER_CONFIG ROLE SOURCE_DIRECTORY DESTINATION | "
                  "--pipeline-graph INDEX DIGEST SHARD_DIRECTORY BEGIN END | "
                  "--engram-rows INDEX DIGEST ROW_ID... | "
                  "--engram-row-ids INDEX DIGEST LAYER [HISTORY_TOKEN ...] -- TOKEN...\n";

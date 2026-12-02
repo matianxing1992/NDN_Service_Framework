@@ -199,21 +199,28 @@ from the physical shard closure. The wire contracts carry float32 hidden
 and previous FFN pre-mix plus int64 positions and token IDs at each boundary.
 
 Get the exact per-role shard basenames and source bytes before staging.
-After copying the listed files, verify the role from a new native process:
+On the assigned node, stage the role into a fresh directory under the
+job's private `/tmp`, then reopen it from a new native process:
 
 ```bash
 ndnsf-di-gguf-index --pipeline-material /absolute/path/to/requester.json
+ndnsf-di-gguf-index --stage-pipeline-material /absolute/path/to/requester.json \
+  Stage0 /project/path/to/sealed-source /tmp/job-private/Stage0
 ndnsf-di-gguf-index --pipeline-material /absolute/path/to/requester.json \
-  Stage0 /absolute/path/to/staged-shards
+  Stage0 /tmp/job-private/Stage0
 ```
 
-Both commands use the Requester catalog and its source limit. The second
-also opens the specified role with the same native material admission used by
-Provider preparation. The output includes the material pin, stage artifact
-digest, layer range and physical shard bytes. Stage the metadata shard with
-every role. Keep the Requester catalog's pinned inventory and metadata paths
-readable during preflight. A successful check covers the role closure and
-shard heads. The runtime verifies the accessed payload blocks on use.
+The commands use the Requester catalog and its source limit. Staging verifies
+every copied block, includes the metadata shard and limits the write to
+the role's sealed physical bytes. It checks the destination filesystem's
+reserve (2 GiB by default, overridable by `NDNSF_DISK_RESERVE_BYTES`), reopens
+the private copy, then publishes the complete directory atomically.
+The destination's canonical parent must already exist. Both staging and
+reopen use the same role admission as Provider preparation. The receipt
+includes the material pin, stage artifact digest, layer range and physical
+shard bytes. Keep the Requester catalog's pinned inventory and metadata
+paths readable. At runtime the Provider authenticates the payload blocks
+it consumes.
 
 The same authenticated header supplies `deepseek41.context_length` and
 `tokenizer.ggml.eos_token_id`. The Requester checks the vocabulary against

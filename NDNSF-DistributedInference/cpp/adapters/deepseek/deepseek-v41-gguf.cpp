@@ -7,9 +7,11 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
 
+#include <boost/scope_exit.hpp>
 #include <openssl/sha.h>
 
 #include <fcntl.h>
+#include <stdio.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -17,7 +19,9 @@
 #include <array>
 #include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iterator>
 #include <limits>
 #include <numeric>
@@ -1854,6 +1858,90 @@ nativeOpenGgufPipelineRoleMaterial(const std::filesystem::path& indexFile,
   const auto metadata = findPipelineMetadataShard(shards);
   readPipelineGraph(*metadata).requireClosedRange(role.layerBegin, role.layerEnd);
   return shards;
+}
+
+void
+nativeStageGgufPipelineRoleMaterial(const std::filesystem::path& indexFile,
+                                  const std::filesystem::path& roleFile,
+                                  const std::string& expectedDigest,
+                                  const std::filesystem::path& sourceDirectory,
+                                  const std::filesystem::path& destination,
+                                  const NativeSelectionRoleV3& role,
+                                  std::uint64_t diskReserveBytes,
+                                  const std::function<void()>& requireActive)
+{
+  requireActive();
+  const auto parent = resolveStagedGgufDirectory(destination.parent_path());
+  if (parent != destination.parent_path() || destination.filename().empty() ||
+      destination.filename() == "." || destination.filename() == "..")
+    fail("GGUF_STAGE_DESTINATION", destination.string());
+  if (std::filesystem::exists(std::filesystem::symlink_status(destination)))
+    fail("GGUF_STAGE_DESTINATION_EXISTS", destination.string());
+  if (resolveStagedGgufDirectory(sourceDirectory) != sourceDirectory)
+    fail("GGUF_STAGE_SOURCE_DIRECTORY", sourceDirectory.string());
+
+  const auto shards = nativeOpenGgufPipelineRoleMaterial(indexFile, roleFile, expectedDigest,
+                                                       sourceDirectory, role);
+  auto remaining = role.maxSourceBytes;
+  for (const auto& shard : shards) {
+    if (shard.fileSize > remaining)
+      fail("GGUF_PIPELINE_SOURCE_BUDGET", role.selectedRole);
+    remaining -= shard.fileSize;
+  }
+  if (remaining != 0)
+    fail("GGUF_PIPELINE_SOURCE_BUDGET", role.selectedRole);
+  remaining = role.maxSourceBytes;
+  const auto checkSpace = [&] {
+    const auto available = std::filesystem::space(parent).available;
+    if (available < diskReserveBytes || remaining > available - diskReserveBytes)
+      fail("GGUF_STAGE_DISK_BUDGET", destination.string());
+  };
+  checkSpace();
+
+  auto pattern = (parent / ".gguf-stage-XXXXXX").string();
+  if (!::mkdtemp(pattern.data()))
+    fail("GGUF_STAGE_CREATE", parent.string());
+  const std::filesystem::path staging(pattern);
+  bool committed = false;
+  BOOST_SCOPE_EXIT_ALL(&) {
+    if (!committed) {
+      std::error_code cleanup;
+      std::filesystem::remove_all(staging, cleanup);
+    }
+  };
+
+  std::vector<std::uint8_t> buffer(INTEGRITY_BLOCK_BYTES);
+  constexpr std::uint64_t DISK_CHECK_INTERVAL = 64 * INTEGRITY_BLOCK_BYTES;
+  for (const auto& shard : shards) {
+    requireActive();
+    VerifiedBlockReader source(shard);
+    const auto outputPath = staging / std::filesystem::path(shard.path).filename();
+    std::ofstream output(outputPath, std::ios::binary);
+    if (!output)
+      fail("GGUF_STAGE_WRITE", outputPath.string());
+    for (std::uint64_t offset = 0; offset < shard.fileSize;) {
+      requireActive();
+      if (offset % DISK_CHECK_INTERVAL == 0)
+        checkSpace();
+      const auto size = std::min<std::uint64_t>(buffer.size(), shard.fileSize - offset);
+      source.read(offset, buffer.data(), size);
+      output.write(reinterpret_cast<const char*>(buffer.data()), size);
+      if (!output)
+        fail("GGUF_STAGE_WRITE", outputPath.string());
+      remaining -= size;
+      offset += size;
+    }
+    output.close();
+    if (!output)
+      fail("GGUF_STAGE_WRITE", outputPath.string());
+  }
+  requireActive();
+  checkSpace();
+  (void)nativeOpenGgufPipelineRoleMaterial(indexFile, roleFile, expectedDigest, staging, role);
+  requireActive();
+  if (::renameat2(AT_FDCWD, staging.c_str(), AT_FDCWD, destination.c_str(), RENAME_NOREPLACE) != 0)
+    fail("GGUF_STAGE_PUBLISH", destination.string() + ": " + std::strerror(errno));
+  committed = true;
 }
 
 std::string
