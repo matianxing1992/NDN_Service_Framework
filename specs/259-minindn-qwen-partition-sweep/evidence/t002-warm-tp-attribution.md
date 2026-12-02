@@ -60,3 +60,37 @@ T002 的第一个瓶颈已定位并修复：会话缓存容量对按层展开的
 oracle 核对和各阶段计数，尚未开始。
 
 **未声称**：正确性、性能改善、七对配对、历史 56 倍差距的归因。
+
+## 正确性核对的阻塞（本轮实测）
+
+`cluster up` 完成后集群停止，而 `multiturn-oracle` 需要**运行中的部署**才能核对：
+
+```
+multiturn-oracle --deployment-state .../state.json --require-multi-token --model-reference \
+  --require-fixed-role-conversation 32 32
+→ SPEC189_CPP_ORACLE_FAIL boundary=CONVERSATION reason=statistics-request-count
+```
+
+原因不在 `platform.kind`（`configuration.json` 里是 `minindn`），也不在轮数（3 ≥ 2 满足
+`--require-fixed-role-conversation` 的下限），而在 statistics：
+
+| 事实 | 值 |
+| --- | --- |
+| `state.json` 的 `requester.oracle` | `NOT_RUN` |
+| `statistics/requester.jsonl` 行数 | 7，全部 `type=request` |
+| oracle 期望 | `rounds × rolesPerRound` = 3 × 2 = 6 |
+| 多出的 1 行 | 来自此前失败运行的累积 |
+
+`requester.jsonl` 是**跨运行累积**的，没有按 boot 隔离，所以直接拿它核对会读到别的运行的记录。
+本次 3 轮里有 1 轮的 `requestId` 重复三次（`af5b11`），也说明统计不是一次干净运行的结果。
+
+因此：**oracle 核对必须在新的、statistics 被清空的运行里做**，且要么让 `cluster up` 支持
+在运行期调用 oracle，要么在 requester 退出前保留拓扑。当前两者都没有，这是 T002 之后
+T003 前置工作的一部分，本轮未解决。
+
+## Spec 内部的轮数不一致
+
+`plan.md:52` 写「该模板有三轮，生成并提交四轮的输入/参考配方」，而
+`qwen06b-tp-cpu.json` 的 `turns` 与 `rendering.inputTokens` 都只有 **3** 项，
+`prepare-native-deployment.py` 也没有补第四轮的逻辑。SC-003 与 `plan.md:54/56/62` 都按
+「四轮」验收。这需要先决定：扩到四轮，还是把 Spec 的验收口径改为三轮。
