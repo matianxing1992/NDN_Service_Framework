@@ -53,6 +53,9 @@ private:
  *
  * The model/context are loaded once per backend instance; each `logits()` call
  * sends a token line and reads a uint32 count followed by float32 logits.
+ * The constructor installs the Provider-global SIGPIPE ignore so a dead runner
+ * is reported as EPIPE; that convention is documented here because it affects
+ * every pipe/socket write in the provider process while the backend exists.
  */
 class GgufServeBackend final : public GgufLogitsBackend
 {

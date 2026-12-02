@@ -3,6 +3,8 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 
 #include <cerrno>
+#include <chrono>
+#include <thread>
 #include <csignal>
 #include <fcntl.h>
 #include <cstdio>
@@ -179,10 +181,15 @@ GgufServeBackend::GgufServeBackend(std::string runner, std::string model,
     throw std::invalid_argument("GGUF_SERVE_MODEL_NOT_READABLE");
   // A write to a dead runner must become EPIPE, not terminate the Provider.
   std::signal(SIGPIPE, SIG_IGN);
-  int inputPipe[2];
-  int outputPipe[2];
-  if (pipe2(inputPipe, O_CLOEXEC) != 0 || pipe2(outputPipe, O_CLOEXEC) != 0)
+  int inputPipe[2] = {-1, -1};
+  int outputPipe[2] = {-1, -1};
+  if (pipe2(inputPipe, O_CLOEXEC) != 0)
     throw std::runtime_error("GGUF_SERVE_PIPE");
+  if (pipe2(outputPipe, O_CLOEXEC) != 0) {
+    close(inputPipe[0]);
+    close(inputPipe[1]);
+    throw std::runtime_error("GGUF_SERVE_PIPE");
+  }
   std::vector<std::string> arguments = {
     runner, "-m", model, "--serve", "-ngl", std::to_string(gpuLayers),
     "-t", std::to_string(threads), "-c", std::to_string(contextTokens)};
@@ -190,8 +197,13 @@ GgufServeBackend::GgufServeBackend(std::string runner, std::string model,
   for (auto& argument : arguments) argv.push_back(argument.data());
   argv.push_back(nullptr);
   const auto child = fork();
-  if (child < 0)
+  if (child < 0) {
+    close(inputPipe[0]);
+    close(inputPipe[1]);
+    close(outputPipe[0]);
+    close(outputPipe[1]);
     throw std::runtime_error("GGUF_SERVE_FORK");
+  }
   if (child == 0) {
     dup2(inputPipe[0], STDIN_FILENO);
     dup2(outputPipe[1], STDOUT_FILENO);
@@ -214,6 +226,13 @@ GgufServeBackend::~GgufServeBackend()
   close(m_process->input);
   close(m_process->output);
   int status = 0;
+  for (int attempt = 0; attempt < 50; ++attempt) {
+    const auto waited = waitpid(m_process->child, &status, WNOHANG);
+    if (waited == m_process->child || waited < 0)
+      return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  kill(m_process->child, SIGKILL);
   waitpid(m_process->child, &status, 0);
 }
 
