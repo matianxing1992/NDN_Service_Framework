@@ -153,8 +153,34 @@ digest as the Provider configuration. The Authority must allow that exact
 digest independently. The Requester binds Selection to the pinned model
 metadata Data name and each role's GGUF artifact digest. The binding disables
 model prefetch and keeps key grant acquisition in the ordinary request flow.
-The production catalog must supply these bindings and its authenticated
-decoder ownership map.
+The native Requester catalog loader accepts `splitter.kind: DEEPSEEK_V41_GGUF`.
+It derives each role from the authenticated attention graph and the staged
+shard inventory. Its source schema adds three absolute paths:
+
+| Catalog field | Input |
+| --- | --- |
+| `source.gguf_material_index` | v2 material index |
+| `source.gguf_role_index` | Derived role inventory |
+| `source.gguf_metadata_directory` | Directory containing the original metadata shard basename |
+
+Set `source.digest` to the pinned v2 inventory digest and
+`source.model_manifest_digest` to the digest admitted by the Authority and
+configured on the Providers. `source.data_name` is the original stable model
+metadata Data name. `source.canonical_graph_digest` and `model.graph_digest`
+are the SHA-256 of canonical JSON containing
+`schema: ndnsf-di-deepseek41-gguf-text-graph-v1` and
+`materialIndexDigest: <source.digest>`.
+
+`splitter.roles` is the stage order, `splitter.cuts` is the list of internal
+layer boundaries, and `splitter.resources_by_role` gives each role's
+resource profile with exactly one concrete GGUF backend. The recipe
+includes `artifact_profile_digest`, `backend_abi`, `quantization`, and
+`protection_epoch`. Use `input_format: OPAQUE` with a positive
+`max_payload_bytes`. The loader derives each stage's source-byte bound
+from the physical shard closure. The wire contracts carry float32 hidden
+and previous FFN pre-mix plus int64 positions and token IDs at each boundary.
+Runtime source preparation and the stage runner are separate integration
+points still pending.
 
 ## Route assessment: why not GGUF -> ONNX
 

@@ -1,17 +1,21 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-catalog.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-expert-cache.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-expert-supply.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-logits-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderHandler.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRunnerPreparation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeServiceManifest.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
 
 #include <sstream>
 #include <thread>
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
+#include "tests/fixtures/spec182/native-model-fixture.hpp"
 
 #include <boost/test/unit_test.hpp>
 
@@ -773,6 +777,119 @@ BOOST_AUTO_TEST_CASE(PinnedPipelineGraphRejectsCarriedStateAndModifiedArrayBytes
   BOOST_CHECK_EXCEPTION(nativeReadPinnedGgufPipelineGraph(
     indexFile, nativePlanningDigest(invalidInventory), metadata.parent_path()),
     std::runtime_error, errorIs("GGUF_PIPELINE_GRAPH_SOURCE: 1"));
+}
+
+BOOST_AUTO_TEST_CASE(RequestCatalogSealsGgufStagesUsingOnlyThePinnedMetadataShard)
+{
+  using namespace ndnsf::di;
+  TempDirectory directory;
+  const auto metadata = directory.path("metadata.gguf");
+  const auto weights = directory.path("weights.gguf");
+  writeFile(metadata, makePipelineMetadata({2, 2, 1, 0}, {0, 2}, {0, 2}, -1, 3));
+  std::vector<TensorSpec> tensors;
+  std::uint64_t offset = 0;
+  for (unsigned layer = 0; layer < 3; ++layer) {
+    const auto prefix = "blk." + std::to_string(layer) + ".";
+    for (const auto* name : {"attn_q.weight", "ffn_gate_exps.weight", "ffn_gate_shexp.weight"}) {
+      tensors.push_back({prefix + name, {32}, 20, offset});
+      offset += 32;
+    }
+  }
+  tensors.insert(tensors.end(), {
+    {"token_embd.weight", {32, 16}, 20, offset},
+    {"output.weight", {32, 16}, 20, offset + 288},
+    {"output_norm.weight", {32}, 0, offset + 576},
+    {"per_layer_token_embd.weight", {32, 2}, 20, offset + 704},
+    {"blk.0.engram_gate.weight", {32}, 20, offset + 768}});
+  writeFile(weights, makeShard(tensors, false, 3, offset + 800));
+  const auto indexFile = directory.path("material-index.json");
+  const auto roleFile = directory.path("role-materials.json");
+  const auto sealed = nativeGgufMaterialIndexJson({metadata, weights});
+  std::ofstream(indexFile) << sealed;
+  std::ofstream(roleFile) << nativeGgufRoleMaterialsFromIndex(indexFile);
+  const auto indexDigest = nativePlanningDigest(sealed);
+  const auto metadataDirectory = directory.path("metadata-only");
+  std::filesystem::create_directory(metadataDirectory);
+  std::filesystem::rename(metadata, metadataDirectory / metadata.filename());
+  const auto weightBytes = std::filesystem::file_size(weights);
+  std::filesystem::rename(weights, directory.path("unstaged-weights.gguf"));
+
+  const auto graphDigest = nativeGgufPipelineGraphDigest(indexDigest);
+  const auto manifest = nativePlanningDigest("fixture-authority-manifest");
+  auto model = fixture::completeModel({"fixture-gguf", indexDigest,
+    nativePlanningDigest("fixture-semantics"), graphDigest, "gguf", "float32", "deepseek-v41", "1"});
+  model.adapter.backends = {"deepseek-v41-gguf-cpu"};
+  const NativeRoleResourceRequirement resource{{"deepseek-v41-gguf-cpu"}, 1, 0, 0, 0, 0, 1.0};
+  NativeJson config = {{"schema", "ndnsf-di-native-request-catalog-v1"},
+    {"model", nativeParseJson(model.canonicalJson())},
+    {"source", {{"digest", indexDigest}, {"data_name", "/fixture/model/metadata/v=1"},
+      {"model_manifest_digest", manifest}, {"canonical_graph_digest", graphDigest},
+      {"gguf_material_index", indexFile.string()}, {"gguf_role_index", roleFile.string()},
+      {"gguf_metadata_directory", metadataDirectory.string()}}},
+    {"splitter", {{"kind", "DEEPSEEK_V41_GGUF"}, {"roles", {"Stage0", "Stage1"}},
+      {"cuts", {2}}, {"resources_by_role", {{"Stage0", nativeParseJson(resource.canonicalJson())},
+        {"Stage1", nativeParseJson(resource.canonicalJson())}}}}},
+    {"recipe", {{"artifact_profile_digest", nativePlanningDigest("fixture-profile")},
+      {"backend_abi", "gguf-fixture-v1"}, {"quantization", "IQ2_XXS"},
+      {"protection_epoch", "protected-v1"}}},
+    {"input_format", "OPAQUE"}, {"max_payload_bytes", 4096}};
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  const NativeAssemblyControl control{deadline, [] {}, 1 << 20, 1 << 20};
+  const auto load = [&] { return NativeRequestCatalog::load(nativeCanonicalJson(config), {}, control); };
+  const auto catalog = load();
+  BOOST_REQUIRE(catalog.planningCache);
+  BOOST_REQUIRE_EQUAL(catalog.planningCache->candidates.size(), 1u);
+  const auto& prepared = catalog.planningCache->candidates.front();
+  BOOST_REQUIRE_EQUAL(prepared.roles.size(), 2u);
+  BOOST_CHECK_EQUAL(prepared.roles.front().layerEnd, 2u);
+  BOOST_CHECK_EQUAL(prepared.roles.back().layerBegin, 2u);
+  BOOST_CHECK_EQUAL(prepared.roles.back().layerEnd, 3u);
+  BOOST_CHECK_EQUAL(prepared.roles.back().maxSourceBytes,
+                    weightBytes + catalog.model.canonicalSourceBytes);
+  const std::vector<std::string> frontier = {"h.2", "pre_mix.2", "position_ids.2", "input_ids.2"};
+  BOOST_CHECK(prepared.candidate.executionPlan.dependencies.front().tensors == frontier);
+  const NativeProviderAssignment assignment{{{"Stage0", "/provider/a"}, {"Stage1", "/provider/b"}}};
+  const auto consumer = roleSpecFor(prepared.candidate.executionPlan, "Stage1", "fixture-session",
+                                   assignment, "/provider/b", 4);
+  BOOST_REQUIRE_EQUAL(consumer.inputs.size(), 1u);
+  BOOST_CHECK_EQUAL(consumer.inputs.front().plannedDataName,
+    "/provider/a/NDNSF/DI/DeepSeekV41/Pipeline/fixture-session/Stage0/gguf-stage-2/4");
+  BOOST_CHECK_EQUAL(std::get<std::int64_t>(prepared.roles.back().expectedOutputs.front().shape.back()),
+                    16);
+  BOOST_CHECK_EQUAL(nativePlanGgufPipelineRoleMaterial(indexFile, roleFile, indexDigest,
+    prepared.roles.front()).artifactDigest, prepared.roles.front().artifactDigest);
+  const auto preparation = catalog.preparation->makePreparation({}, "/inference");
+  const NativeRequestControl request{"/fixture/request", 1, deadline, {}};
+  NativeRolePlacementProposalV3 proposal;
+  proposal.context = {request.requestId, request.attempt, "/inference",
+    model.intentDigest(), graphDigest, 2000000000000ULL};
+  proposal.ackClosedDigest = nativePlanningDigest("fixture-ack");
+  proposal.strategy = prepared.candidate.splitter;
+  proposal.roles = preparation->prepareRoles(catalog.model, prepared.candidate, request);
+  proposal.providerByRole = {{"Stage0", "/provider/a"}, {"Stage1", "/provider/b"}};
+  proposal.offerDigestByProvider = {{"/provider/a", nativePlanningDigest("offer-a")},
+                                   {"/provider/b", nativePlanningDigest("offer-b")}};
+  const auto binding = preparation->ensureArtifacts(catalog.model, prepared.candidate, proposal,
+                                                    request);
+  BOOST_CHECK(!binding.artifactPrefetchRequired);
+  BOOST_CHECK_EQUAL(binding.manifestDigest, manifest);
+  BOOST_CHECK_EQUAL(binding.artifactNameByRole.at("Stage1"), catalog.model.canonicalSourceName);
+  BOOST_CHECK_EQUAL(binding.artifactDigestByRole.at("Stage1"), prepared.roles.back().artifactDigest);
+
+  auto splitConfig = config["splitter"];
+  config["splitter"]["cuts"] = NativeJson::array();
+  config["splitter"]["roles"] = {"Full"};
+  config["splitter"]["resources_by_role"] = {{"Full", nativeParseJson(resource.canonicalJson())}};
+  const auto full = load();
+  BOOST_CHECK_EQUAL(full.model.graph.graphDigest, catalog.model.graph.graphDigest);
+  BOOST_CHECK(full.model.graph.legalCutEdges == catalog.model.graph.legalCutEdges);
+  BOOST_CHECK_EQUAL(full.model.graph.edges.size(), 8u);
+
+  config["splitter"] = std::move(splitConfig);
+  config["splitter"]["cuts"] = {1};
+  BOOST_CHECK_EXCEPTION(load(), std::runtime_error, [](const auto& error) {
+    return std::string(error.what()).find("GGUF_PIPELINE_GRAPH_OPEN_RANGE") == 0;
+  });
 }
 
 BOOST_AUTO_TEST_CASE(RoutedExpertSlicesUseTheStackedLastDimension)

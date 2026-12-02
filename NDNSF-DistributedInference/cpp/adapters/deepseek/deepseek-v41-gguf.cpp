@@ -1,5 +1,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
 
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-catalog.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxRecipeAssembler.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
@@ -1591,6 +1593,13 @@ planGgufPipelineRoleMaterial(const VerifiedMaterialIndex& material,
     }
   }
   result.shardBasenames.assign(shardNames.begin(), shardNames.end());
+  for (const auto& shard : material.shards) {
+    if (shardNames.count(std::filesystem::path(shard.path).filename().string()) == 0)
+      continue;
+    if (shard.fileSize > std::numeric_limits<std::uint64_t>::max() - result.sourceBytes)
+      fail("GGUF_PIPELINE_SOURCE_SIZE_OVERFLOW", role.selectedRole);
+    result.sourceBytes += shard.fileSize;
+  }
   const auto assembly = ndnsf::di::nativeAssemblyJson(role);
   const ndnsf::di::NativeJson identity = {
     {"schema", "ndnsf-di-gguf-pipeline-material-v2"},
@@ -1710,6 +1719,207 @@ nativeOpenGgufPipelineRoleMaterial(const std::filesystem::path& indexFile,
   const auto metadata = findPipelineMetadataShard(shards);
   readPipelineGraph(*metadata).requireClosedRange(role.layerBegin, role.layerEnd);
   return shards;
+}
+
+std::string
+nativeGgufPipelineGraphDigest(const std::string& materialIndexDigest)
+{
+  if (!isSha256(materialIndexDigest))
+    fail("GGUF_PIPELINE_GRAPH_INDEX_DIGEST");
+  return nativePlanningDigest(nativeCanonicalJson(NativeJson{
+    {"schema", "ndnsf-di-deepseek41-gguf-text-graph-v1"},
+    {"materialIndexDigest", materialIndexDigest}}));
+}
+
+GgufPipelineCatalogLayout
+nativeBuildGgufPipelineCatalogLayout(const NativeJson& root, NativeModelDescriptor descriptor,
+  std::map<std::string, NativeRoleResourceRequirement> resources,
+  const NativeAssemblyControl& control)
+{
+  control.requireActive();
+  const auto& sourceConfig = root.at("source");
+  const auto& split = root.at("splitter");
+  const auto& recipe = root.at("recipe");
+  GgufPipelineCatalogLayout result;
+  auto& model = result.model;
+  model.descriptor = std::move(descriptor);
+  model.canonicalSourceName = sourceConfig.at("data_name").get<std::string>();
+  model.canonicalSourceDigest = sourceConfig.at("digest").get<std::string>();
+  model.modelManifestDigest = sourceConfig.at("model_manifest_digest").get<std::string>();
+  model.canonicalGraphDigest = nativeGgufPipelineGraphDigest(model.canonicalSourceDigest);
+  if (model.descriptor.adapterId != "deepseek-v41" || model.descriptor.modelFormat != "gguf" ||
+      model.descriptor.graphDigest != model.canonicalGraphDigest ||
+      sourceConfig.at("canonical_graph_digest") != model.canonicalGraphDigest)
+    fail("GGUF_PIPELINE_CATALOG_MODEL_IDENTITY");
+  const std::filesystem::path indexFile = sourceConfig.at("gguf_material_index").get<std::string>();
+  const std::filesystem::path roleFile = sourceConfig.at("gguf_role_index").get<std::string>();
+  const std::filesystem::path metadataDirectory =
+    sourceConfig.at("gguf_metadata_directory").get<std::string>();
+  if (!indexFile.is_absolute() || !roleFile.is_absolute() || !metadataDirectory.is_absolute())
+    fail("GGUF_PIPELINE_CATALOG_PATH");
+  const auto material = readVerifiedMaterialIndex(indexFile, &model.canonicalSourceDigest, true);
+  const auto inventory = verifyRoleMaterials(material, roleFile);
+  auto metadata = *findPipelineMetadataShard(material.shards);
+  bindStagedGgufShard(metadata, resolveStagedGgufDirectory(metadataDirectory));
+  const auto facts = readPipelineGraph(metadata);
+  model.canonicalSourceBytes = metadata.fileSize;
+  const auto layerCount = facts.layers.size();
+  if (inventory.at("blockCount") != layerCount)
+    fail("GGUF_PIPELINE_CATALOG_LAYER_COUNT");
+
+  const auto vocabSize = [&](const std::string& name) {
+    for (const auto& shard : material.shards) {
+      const auto tensor = std::find_if(shard.tensors.begin(), shard.tensors.end(),
+        [&](const auto& value) { return value.name == name; });
+      if (tensor == shard.tensors.end())
+        continue;
+      if (tensor->shape.size() != 2 || tensor->shape.front() != facts.hiddenSize ||
+          tensor->shape.back() > std::numeric_limits<std::int32_t>::max())
+        fail("GGUF_PIPELINE_CATALOG_VOCABULARY", name);
+      return static_cast<std::int64_t>(tensor->shape.back());
+    }
+    fail("GGUF_PIPELINE_CATALOG_VOCABULARY", name);
+  };
+  const auto vocab = vocabSize("output.weight");
+  if (vocabSize("token_embd.weight") != vocab)
+    fail("GGUF_PIPELINE_CATALOG_VOCABULARY");
+
+  auto& graph = model.graph;
+  graph.graphDigest = model.canonicalGraphDigest;
+  const auto tokens = std::string("tokens");
+  graph.modelInputs = {{"input_ids", "int64", {std::int64_t{1}, tokens}, {}}};
+  graph.modelOutputs = {{"logits", "float32", {std::int64_t{1}, tokens, vocab}, {}}};
+  const auto boundaryPorts = [&](std::uint64_t cut) {
+    const auto label = std::to_string(cut);
+    const auto width = static_cast<std::int64_t>(facts.hiddenSize);
+    const auto streams = static_cast<std::int64_t>(facts.hiddenStreams);
+    return std::vector<NativeTensorContract>{
+      {"h." + label, "float32", {tokens, streams, width}, {}},
+      {"pre_mix." + label, "float32", {tokens, streams}, {}},
+      {"position_ids." + label, "int64", {tokens}, {}},
+      {"input_ids." + label, "int64", {std::int64_t{1}, tokens}, {}}};
+  };
+  std::vector<bool> canCut(layerCount, true);
+  for (std::size_t layer = 0; layer < layerCount; ++layer) {
+    const auto name = "layer." + std::to_string(layer);
+    graph.nodes.push_back({name, "DeepSeekV41DecoderLayer", layer});
+    graph.topologicalOrder.push_back(name);
+    const auto& fact = facts.layers[layer];
+    for (const auto& source : {fact.kvSource, fact.indexSource, fact.candidateSource}) {
+      if (!source)
+        continue;
+      for (auto cut = static_cast<std::size_t>(*source) + 1; cut <= layer; ++cut)
+        canCut[cut] = false;
+    }
+  }
+  // The planning graph's identity does not change when a different closed
+  // subset of the physical boundaries is chosen for this candidate.
+  for (std::size_t cut = 1; cut < layerCount; ++cut) {
+    for (auto port : boundaryPorts(cut)) {
+      if (canCut[cut])
+        graph.legalCutEdges.push_back(port.name);
+      const auto id = port.name;
+      graph.edges.push_back({id, graph.topologicalOrder[cut - 1],
+                             {graph.topologicalOrder[cut]}, std::move(port)});
+    }
+  }
+
+  auto& candidate = result.candidate;
+  candidate.model = model.descriptor;
+  candidate.graphDigest = graph.graphDigest;
+  candidate.source = "PRE_SPLIT";
+  auto& plan = candidate.executionPlan;
+  plan.modelName = model.descriptor.modelName;
+  plan.modelFamily = "deepseek-v41";
+  plan.modelFormat = "gguf";
+  plan.plannerKind = "deepseek-v41-gguf-pp";
+  plan.roles = split.at("roles").get<std::vector<std::string>>();
+  auto ranges = split.at("cuts").get<std::vector<std::uint64_t>>();
+  if (plan.roles.empty() || ranges.size() >= layerCount ||
+      ranges.size() + 1 != plan.roles.size())
+    fail("GGUF_PIPELINE_CATALOG_COVER");
+  ranges.insert(ranges.begin(), 0);
+  ranges.push_back(layerCount);
+  candidate.inputIngressRole = plan.roles.front();
+  candidate.resultEgressRole = plan.roles.back();
+  candidate.requirementsByRole = std::move(resources);
+  result.recipeDigest = nativePlanningDigest(nativeCanonicalJson(recipe));
+  candidate.splitter = {plan.plannerKind, "1", nativePlanningDigest(nativeCanonicalJson(
+    NativeJson{{"graph", graph.graphDigest}, {"split", split}, {"recipe", result.recipeDigest}}))};
+
+  const auto assemblyPorts = [](const std::vector<NativeTensorContract>& ports) {
+    std::vector<NativeAssemblyTensorContractV3> result;
+    for (const auto& port : ports)
+      result.push_back({port.name, port.dtype, port.shape});
+    return result;
+  };
+  auto inputs = graph.modelInputs;
+  for (std::size_t stage = 0; stage < plan.roles.size(); ++stage) {
+    control.requireActive();
+    const auto begin = ranges[stage];
+    const auto end = ranges[stage + 1];
+    facts.requireClosedRange(begin, end);
+    const auto& name = plan.roles[stage];
+    for (auto layer = begin; layer < end; ++layer)
+      candidate.nodeRoles.emplace(graph.topologicalOrder[layer], name);
+    auto outputs = graph.modelOutputs;
+    if (stage + 1 < plan.roles.size()) {
+      outputs = boundaryPorts(end);
+      std::vector<std::string> names;
+      for (const auto& port : outputs) {
+        candidate.crossPartitionTensors.push_back(port.name);
+        names.push_back(port.name);
+      }
+      const auto keyScope = "gguf-stage-" + std::to_string(end);
+      plan.dependencies.emplace_back(std::vector<std::string>{name},
+        std::vector<std::string>{plan.roles[stage + 1]}, keyScope,
+        "/NDNSF/DI/DeepSeekV41/Pipeline",
+        "{producerProvider}/NDNSF/DI/DeepSeekV41/Pipeline/"
+        "{sessionId}/{producerRole}/{keyScope}/{sequence}",
+        0, 0, std::move(names));
+      plan.dependencies.back().dependencyId = keyScope;
+    }
+    const auto& budget = candidate.requirementsByRole.at(name);
+    const auto peak = budget.estimatedPeakGpuMemoryBytes();
+    if (budget.backends.size() != 1 || !peak)
+      fail("GGUF_PIPELINE_CATALOG_RESOURCE_PROFILE", name);
+    constexpr std::uint64_t MIB = 1 << 20;
+    NativeSelectionRoleV3 role;
+    role.role = role.selectedRole = name;
+    role.roleKind = "PIPELINE_RANGE";
+    role.layerBegin = begin;
+    role.layerEnd = end;
+    role.backend = budget.backends.front();
+    role.requiredDeviceMemoryMb = *peak / MIB + (*peak % MIB != 0);
+    role.recipeDigest = result.recipeDigest;
+    role.adapterId = model.descriptor.adapterId;
+    role.adapterVersion = model.descriptor.adapterVersion;
+    role.adapterDescriptorDigest = model.descriptor.adapter.descriptorDigest();
+    role.modelManifestDigest = model.modelManifestDigest;
+    role.artifactProfileDigest = recipe.at("artifact_profile_digest").get<std::string>();
+    role.graphDigest = graph.graphDigest;
+    role.ggufMaterialIndexDigest = model.canonicalSourceDigest;
+    role.backendAbi = recipe.at("backend_abi").get<std::string>();
+    role.expectedInputs = assemblyPorts(inputs);
+    role.expectedOutputs = assemblyPorts(outputs);
+    role.precision = model.descriptor.precision;
+    role.quantization = recipe.at("quantization").get<std::string>();
+    role.layout = "native";
+    role.padding = "none";
+    role.protectionEpoch = recipe.at("protection_epoch").get<std::string>();
+    const auto planned = planGgufPipelineRoleMaterial(material, inventory, role);
+    role.artifactDigest = planned.artifactDigest;
+    role.maxSourceBytes = planned.sourceBytes;
+    candidate.fragmentsByRole.emplace(name, nativePlanningDigest(nativeCanonicalJson(
+      NativeJson{{"graph", graph.graphDigest}, {"begin", begin}, {"end", end}})));
+    candidate.artifactsByRole.emplace(name, std::vector<std::string>{role.artifactDigest});
+    result.roles.push_back(std::move(role));
+    inputs = std::move(outputs);
+  }
+  candidate.candidateDigest = candidate.computedDigest();
+  NativeRequestPreparation::validateRoles(model, candidate, result.roles);
+  control.requireActive();
+  return result;
 }
 
 } // namespace ndnsf::di::deepseek

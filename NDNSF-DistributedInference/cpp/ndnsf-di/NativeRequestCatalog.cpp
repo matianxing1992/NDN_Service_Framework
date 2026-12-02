@@ -7,6 +7,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-catalog.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-catalog.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-kernel-admission.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/NativeQwenPlanner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-split.hpp"
@@ -31,6 +32,43 @@
 namespace ndnsf::di {
 namespace {
 enum class CatalogRoute { QWEN, LLAMA, ONNX_SOURCE, AUTOMATIC, DEEPSEEK_V41 };
+
+class PreparedGgufPipelineSplit final : public NativeModelSplitStrategy,
+                                        public CooperativeModelSplitStrategy
+{
+public:
+  explicit PreparedGgufPipelineSplit(NativeSplitCandidate candidate)
+    : m_candidate(std::move(candidate))
+  {
+  }
+
+  NativeStrategyIdentity identity() const override { return m_candidate.splitter; }
+
+  std::vector<NativeSplitCandidate>
+  enumerate(const NativeModelDescriptor& model, const NativeGraphSnapshot& graph,
+            const NativeCandidateBudget& budget) const override
+  {
+    budget.validate();
+    if (model.canonicalJson() != m_candidate.model.canonicalJson() ||
+        graph.graphDigest != m_candidate.graphDigest)
+      throw std::invalid_argument("DI_GGUF_PIPELINE_CATALOG_CANDIDATE_MISMATCH");
+    m_candidate.validate(graph);
+    return {m_candidate};
+  }
+
+  std::vector<NativeSplitCandidate>
+  enumerate(const NativeModelDescriptor& model, const NativeGraphSnapshot& graph,
+            const NativeCandidateBudget& budget, const ExtensionControl& control) const override
+  {
+    control.requireActive();
+    auto result = enumerate(model, graph, budget);
+    control.requireActive();
+    return result;
+  }
+
+private:
+  NativeSplitCandidate m_candidate;
+};
 
 CatalogRoute
 parseCatalogRoute(std::string_view kind)
@@ -579,6 +617,37 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   auto& model = entry.model;
   model.descriptor = NativeModelDescriptor::fromCanonicalJson(nativeCanonicalJson(root.at("model")));
   const auto& split = root.at("splitter");
+  if (split.at("kind") == "DEEPSEEK_V41_GGUF") {
+    if (layouts || !source.modelBytes.empty() || source.initializerBytes ||
+        source.initializerRangeSource || source.materialManifest ||
+        !source.preparedMetadataJson.empty() || root.contains("kernel_abi") ||
+        root.contains("rank_source") || root.contains("node_mapping") ||
+        root.contains("request_transfer_profiles") || root.at("input_format") != "OPAQUE")
+      throw std::invalid_argument("DI_GGUF_PIPELINE_CATALOG_CONFIGURATION");
+    auto resources = resourceProfilesFromCatalog(split,
+      split.at("roles").get<std::vector<std::string>>(), model.descriptor.adapter.backends);
+    auto layout = deepseek::nativeBuildGgufPipelineCatalogLayout(
+      root, std::move(model.descriptor), std::move(resources), control);
+    NativeRequestCatalog result;
+    result.model = std::move(layout.model);
+    result.preparation = std::shared_ptr<const NativeCanonicalPreparationCatalog>(
+      new const NativeCanonicalPreparationCatalog(result.model, layout.candidate.candidateDigest,
+        layout.roles, std::move(layout.recipeDigest),
+        root.at("max_payload_bytes").get<std::size_t>()));
+    const auto splitter = std::make_shared<PreparedGgufPipelineSplit>(layout.candidate);
+    result.splitter = splitter;
+    result.cooperativeSplitter = splitter;
+    std::vector<NativePreparedPlanningCandidate> candidates;
+    candidates.push_back({std::move(layout.candidate), std::move(layout.roles)});
+    auto owned = std::shared_ptr<const NativePreparedPlanningTemplate>(
+      new const NativePreparedPlanningTemplate(result.preparation->modelRefFor(
+        result.model.descriptor), result.cooperativeSplitter, candidates));
+    result.planningCache = std::shared_ptr<const NativePreparedPlanningCache>(
+      new const NativePreparedPlanningCache(splitter->identity(), std::move(candidates),
+        NativeJson::array(), std::move(owned)));
+    control.requireActive();
+    return result;
+  }
   const auto route = parseCatalogRoute(split.at("kind").get<std::string>());
   // The DeepSeek route is versioned on both sides: only adapterId=deepseek-v41
   // may use splitter.kind=DEEPSEEK_V41, and the adapter may not fall back to a

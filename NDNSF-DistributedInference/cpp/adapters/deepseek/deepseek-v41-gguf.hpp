@@ -236,6 +236,7 @@ struct GgufPipelineRoleMaterial
   std::vector<std::string> materialRoles;
   std::vector<std::string> shardBasenames;
   std::string metadataShardBasename;
+  std::uint64_t sourceBytes = 0;
 };
 
 /** Attention state dependencies of a single layer in the pinned text graph. */

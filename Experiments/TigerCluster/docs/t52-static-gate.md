@@ -37,7 +37,9 @@ Missing hop:
   probes construct a spec directly and exercise whole-model logits. Closed PP
   also requires a registered layer-range runner with the authenticated boundary
   tensors, per-epoch state and range-verified expert supply.
-- **First unclosed boundaries: production Requester catalog and the GGUF stage runner.**
+- The native Requester catalog can derive the planned GGUF roles. The Runtime
+  model preparation entry still needs the local-file route to that catalog.
+- **First unclosed boundaries are Runtime model preparation and the GGUF stage runner.**
 
 ## Gate 3 — all static issues closed
 
@@ -53,7 +55,7 @@ Provider path or installed candidate.
 
 ## Next blocking work
 
-1. Generate the GGUF Selection from the requester catalog and connect the
+1. Load the GGUF catalog through the installed Requester flow and connect the
    Provider's pinned local materials to a stage-aware MoE runner. Reuse the
    Provider lease and validate the actual cut's carried tensors before
    building the T52 configuration.
