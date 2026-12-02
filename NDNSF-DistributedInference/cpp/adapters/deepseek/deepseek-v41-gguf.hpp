@@ -1,0 +1,114 @@
+#ifndef NDNSF_DI_ADAPTERS_DEEPSEEK_DEEPSEEK_V41_GGUF_HPP
+#define NDNSF_DI_ADAPTERS_DEEPSEEK_DEEPSEEK_V41_GGUF_HPP
+
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace ndnsf::di::deepseek {
+
+/** GGML tensor types used by the frozen DeepSeek V4.1 IQ2_XXS artifact.
+ *
+ * The enum keeps the official numeric ids; the parser rejects an id it does
+ * not know instead of inventing a block layout.  Only types with a maintained
+ * element/block mapping may enter a material index.
+ */
+enum class GgufTensorType : std::uint32_t
+{
+  F32 = 0,
+  F16 = 1,
+  Q4_0 = 2,
+  Q4_1 = 3,
+  Q5_0 = 6,
+  Q5_1 = 7,
+  Q8_0 = 8,
+  Q8_1 = 9,
+  Q2_K = 10,
+  Q3_K = 11,
+  Q4_K = 12,
+  Q5_K = 13,
+  Q6_K = 14,
+  Q8_K = 15,
+  IQ2_XXS = 16,
+  IQ2_XS = 17,
+  IQ3_XXS = 18,
+  IQ1_S = 19,
+  IQ4_NL = 20,
+  IQ3_S = 21,
+  IQ2_S = 22,
+  IQ4_XS = 23,
+  I8 = 24,
+  I16 = 25,
+  I32 = 26,
+  I64 = 27,
+  F64 = 28,
+  IQ1_M = 29,
+  BF16 = 30,
+};
+
+/** One tensor entry from a GGUF shard header.
+ *
+ * `relativeOffset` is the offset stored in the shard (relative to the tensor
+ * data section); `absoluteOffset` is validated against the actual file.
+ * `dataBytes` is derived from the declared type and shape, not copied from the
+ * file, so a truncated or misaligned tensor cannot be admitted.
+ */
+struct GgufTensorInfo
+{
+  std::string name;
+  GgufTensorType type = GgufTensorType::F32;
+  std::vector<std::uint64_t> shape;
+  std::uint64_t relativeOffset = 0;
+  std::uint64_t absoluteOffset = 0;
+  std::uint64_t dataBytes = 0;
+};
+
+/** Validated metadata subset plus the complete tensor inventory of one shard.
+ *
+ * Metadata arrays are deliberately not materialized: their count is recorded
+ * as `<array>` so a tokenizer array cannot consume the preparation budget.
+ * Scalar values are kept as canonical strings for the material manifest.
+ */
+struct GgufShardIndex
+{
+  std::string path;
+  std::uint32_t version = 0;
+  std::uint64_t fileSize = 0;
+  std::uint64_t dataOffset = 0;
+  std::uint64_t alignment = 32;
+  std::uint64_t metadataCount = 0;
+  std::map<std::string, std::string> metadata;
+  std::vector<GgufTensorInfo> tensors;
+};
+
+/** Read and validate one GGUF v3 shard header without mapping its payload.
+ *
+ * Throws `std::runtime_error` with stable GGUF_* codes on malformed input:
+ * bad magic/version, duplicate names, unsupported tensor type, overflow,
+ * misaligned/out-of-bounds tensor data, or truncated metadata/strings.
+ */
+GgufShardIndex
+nativeReadGgufShardIndex(const std::filesystem::path& path);
+
+/** Official type name for diagnostics and material manifests. */
+const char*
+nativeGgufTensorTypeName(GgufTensorType type) noexcept;
+
+/** Elements per block (1 for scalar types) for a supported tensor type. */
+std::uint64_t
+nativeGgufTypeBlockElements(GgufTensorType type);
+
+/** Bytes per block (element size for scalar types) for a supported type. */
+std::uint64_t
+nativeGgufTypeBlockBytes(GgufTensorType type);
+
+/** Exact byte length of a tensor with the given shape; throws on overflow or
+ *  a shape that is not a whole number of quantized blocks. */
+std::uint64_t
+nativeGgufTensorBytes(GgufTensorType type, const std::vector<std::uint64_t>& shape);
+
+} // namespace ndnsf::di::deepseek
+
+#endif // NDNSF_DI_ADAPTERS_DEEPSEEK_DEEPSEEK_V41_GGUF_HPP

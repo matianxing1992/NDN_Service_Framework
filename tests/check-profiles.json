@@ -803,6 +803,7 @@
     "tests/unit-tests/core.t.cpp": "core",
     "tests/unit-tests/deepseek-v41-catalog.t.cpp": "di",
     "tests/unit-tests/deepseek-v41-execution.t.cpp": "di",
+    "tests/unit-tests/deepseek-v41-gguf.t.cpp": "di",
     "tests/unit-tests/deepseek-v41-split.t.cpp": "di",
     "tests/unit-tests/deepseek-v41-stored-model.t.cpp": "di",
     "tests/unit-tests/dependency-recovery.t.cpp": "core",

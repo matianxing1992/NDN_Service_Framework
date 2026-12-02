@@ -1,0 +1,435 @@
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+namespace ndnsf::di::deepseek {
+namespace {
+
+constexpr std::uint64_t MAX_TENSORS = 1'000'000;
+constexpr std::uint64_t MAX_METADATA = 1'000'000;
+constexpr std::uint64_t MAX_DIMS = 8;
+constexpr std::uint64_t MAX_STRING = 64 * 1024 * 1024;
+constexpr std::uint64_t MAX_METADATA_VALUE = 64 * 1024 * 1024;
+constexpr unsigned MAX_ARRAY_DEPTH = 8;
+
+[[noreturn]] void
+fail(const std::string& code, const std::string& detail = {})
+{
+  throw std::runtime_error(detail.empty() ? code : code + ": " + detail);
+}
+
+class Reader
+{
+public:
+  explicit Reader(const std::filesystem::path& path)
+    : m_path(path)
+  {
+    m_stream.open(path, std::ios::binary);
+    if (!m_stream)
+      fail("GGUF_OPEN_FAILED", path.string());
+    m_stream.seekg(0, std::ios::end);
+    const auto end = m_stream.tellg();
+    if (end < 0)
+      fail("GGUF_SIZE_FAILED", path.string());
+    m_size = static_cast<std::uint64_t>(end);
+    m_stream.seekg(0, std::ios::beg);
+  }
+
+  std::uint64_t
+  size() const noexcept
+  {
+    return m_size;
+  }
+
+  std::uint64_t
+  position() const noexcept
+  {
+    return m_position;
+  }
+
+  void
+  seek(std::uint64_t position)
+  {
+    if (position > m_size)
+      fail("GGUF_TRUNCATED", "seek beyond file");
+    m_stream.seekg(static_cast<std::streamoff>(position), std::ios::beg);
+    if (!m_stream)
+      fail("GGUF_TRUNCATED", "seek failed");
+    m_position = position;
+  }
+
+  void
+  read(void* destination, std::size_t bytes)
+  {
+    if (bytes > m_size - m_position)
+      fail("GGUF_TRUNCATED", "read beyond file");
+    m_stream.read(static_cast<char*>(destination), static_cast<std::streamsize>(bytes));
+    if (!m_stream)
+      fail("GGUF_TRUNCATED", "read failed");
+    m_position += bytes;
+  }
+
+  template<typename T>
+  T
+  readNumber()
+  {
+    static_assert(sizeof(T) <= 8 && std::is_integral<T>::value, "integer only");
+    std::array<std::uint8_t, sizeof(T)> bytes{};
+    read(bytes.data(), bytes.size());
+    T value = 0;
+    for (std::size_t index = 0; index < bytes.size(); ++index)
+      value |= static_cast<T>(bytes[index]) << (8 * index);
+    return value;
+  }
+
+  std::string
+  readString()
+  {
+    const auto length = readNumber<std::uint64_t>();
+    if (length > MAX_STRING || length > m_size - m_position)
+      fail("GGUF_STRING_LENGTH", std::to_string(length));
+    std::string value(length, '\0');
+    if (length)
+      read(value.data(), static_cast<std::size_t>(length));
+    return value;
+  }
+
+  void
+  skip(std::uint64_t bytes)
+  {
+    if (bytes > m_size - m_position)
+      fail("GGUF_TRUNCATED", "skip beyond file");
+    seek(m_position + bytes);
+  }
+
+private:
+  std::filesystem::path m_path;
+  std::ifstream m_stream;
+  std::uint64_t m_size = 0;
+  std::uint64_t m_position = 0;
+};
+
+struct BlockLayout
+{
+  std::uint64_t elements;
+  std::uint64_t bytes;
+};
+
+BlockLayout
+layoutOf(GgufTensorType type)
+{
+  switch (type) {
+  case GgufTensorType::F32: return {1, 4};
+  case GgufTensorType::F16: return {1, 2};
+  case GgufTensorType::BF16: return {1, 2};
+  case GgufTensorType::I8: return {1, 1};
+  case GgufTensorType::I16: return {1, 2};
+  case GgufTensorType::I32: return {1, 4};
+  case GgufTensorType::I64: return {1, 8};
+  case GgufTensorType::F64: return {1, 8};
+  case GgufTensorType::Q4_0: return {32, 18};
+  case GgufTensorType::Q4_1: return {32, 20};
+  case GgufTensorType::Q5_0: return {32, 22};
+  case GgufTensorType::Q5_1: return {32, 24};
+  case GgufTensorType::Q8_0: return {32, 34};
+  case GgufTensorType::Q8_1: return {32, 36};
+  case GgufTensorType::Q2_K: return {256, 84};
+  case GgufTensorType::Q3_K: return {256, 110};
+  case GgufTensorType::Q4_K: return {256, 144};
+  case GgufTensorType::Q5_K: return {256, 176};
+  case GgufTensorType::Q6_K: return {256, 210};
+  case GgufTensorType::Q8_K: return {256, 292};
+  case GgufTensorType::IQ2_XXS: return {256, 66};
+  case GgufTensorType::IQ2_XS: return {256, 74};
+  case GgufTensorType::IQ3_XXS: return {256, 98};
+  case GgufTensorType::IQ1_S: return {256, 50};
+  case GgufTensorType::IQ4_NL: return {32, 18};
+  case GgufTensorType::IQ3_S: return {256, 110};
+  case GgufTensorType::IQ2_S: return {256, 82};
+  case GgufTensorType::IQ4_XS: return {256, 136};
+  case GgufTensorType::IQ1_M: return {256, 56};
+  }
+  fail("GGUF_TENSOR_TYPE_UNSUPPORTED", std::to_string(static_cast<std::uint32_t>(type)));
+}
+
+std::uint64_t
+checkedMultiply(std::uint64_t left, std::uint64_t right, const char* code)
+{
+  if (left != 0 && right > std::numeric_limits<std::uint64_t>::max() / left)
+    fail(code);
+  return left * right;
+}
+
+std::uint64_t
+alignUp(std::uint64_t value, std::uint64_t alignment)
+{
+  if (alignment == 0 || alignment > (std::uint64_t{1} << 31))
+    fail("GGUF_ALIGNMENT_INVALID");
+  const auto remainder = value % alignment;
+  return remainder == 0 ? value : checkedMultiply(value / alignment + 1, alignment,
+                                                  "GGUF_ALIGNMENT_OVERFLOW");
+}
+
+void
+skipValues(Reader& reader, std::uint32_t type, std::uint64_t count,
+           unsigned depth, std::uint64_t& budget);
+
+void
+skipValue(Reader& reader, std::uint32_t type, unsigned depth, std::uint64_t& budget)
+{
+  if (budget == 0)
+    fail("GGUF_METADATA_BUDGET");
+  --budget;
+  switch (type) {
+  case 0: case 1: case 7: reader.skip(1); return;
+  case 2: case 3: reader.skip(2); return;
+  case 4: case 5: case 6: reader.skip(4); return;
+  case 10: case 11: case 12: reader.skip(8); return;
+  case 8: {
+    const auto length = reader.readNumber<std::uint64_t>();
+    if (length > MAX_STRING || length > reader.size() - reader.position())
+      fail("GGUF_STRING_LENGTH", std::to_string(length));
+    reader.skip(length);
+    return;
+  }
+  case 9: {
+    if (depth >= MAX_ARRAY_DEPTH)
+      fail("GGUF_METADATA_DEPTH");
+    const auto elementType = reader.readNumber<std::uint32_t>();
+    const auto count = reader.readNumber<std::uint64_t>();
+    skipValues(reader, elementType, count, depth + 1, budget);
+    return;
+  }
+  default:
+    fail("GGUF_METADATA_TYPE", std::to_string(type));
+  }
+}
+
+void
+skipValues(Reader& reader, std::uint32_t type, std::uint64_t count,
+           unsigned depth, std::uint64_t& budget)
+{
+  if (count > MAX_METADATA || count > reader.size() - reader.position())
+    fail("GGUF_ARRAY_COUNT", std::to_string(count));
+  for (std::uint64_t index = 0; index < count; ++index)
+    skipValue(reader, type, depth, budget);
+}
+
+std::string
+scalarValue(Reader& reader, std::uint32_t type)
+{
+  switch (type) {
+  case 0: return std::to_string(reader.readNumber<std::uint8_t>());
+  case 1: return std::to_string(reader.readNumber<std::int8_t>());
+  case 2: return std::to_string(reader.readNumber<std::uint16_t>());
+  case 3: return std::to_string(reader.readNumber<std::int16_t>());
+  case 4: return std::to_string(reader.readNumber<std::uint32_t>());
+  case 5: return std::to_string(reader.readNumber<std::int32_t>());
+  case 6: {
+    std::uint32_t raw = reader.readNumber<std::uint32_t>();
+    float value;
+    std::memcpy(&value, &raw, sizeof(value));
+    return std::to_string(value);
+  }
+  case 7: return reader.readNumber<std::uint8_t>() ? "true" : "false";
+  case 8: {
+    auto value = reader.readString();
+    if (value.size() > 65536)
+      value = value.substr(0, 65536) + "...";
+    return value;
+  }
+  case 10: return std::to_string(reader.readNumber<std::uint64_t>());
+  case 11: return std::to_string(reader.readNumber<std::int64_t>());
+  case 12: {
+    std::uint64_t raw = reader.readNumber<std::uint64_t>();
+    double value;
+    std::memcpy(&value, &raw, sizeof(value));
+    return std::to_string(value);
+  }
+  default: fail("GGUF_METADATA_TYPE", std::to_string(type));
+  }
+}
+
+} // namespace
+
+std::uint64_t
+nativeGgufTypeBlockElements(GgufTensorType type)
+{
+  return layoutOf(type).elements;
+}
+
+std::uint64_t
+nativeGgufTypeBlockBytes(GgufTensorType type)
+{
+  return layoutOf(type).bytes;
+}
+
+std::uint64_t
+nativeGgufTensorBytes(GgufTensorType type, const std::vector<std::uint64_t>& shape)
+{
+  const auto layout = layoutOf(type);
+  std::uint64_t elements = 1;
+  for (const auto dimension : shape) {
+    if (dimension == 0)
+      fail("GGUF_TENSOR_SHAPE_EMPTY");
+    elements = checkedMultiply(elements, dimension, "GGUF_TENSOR_SHAPE_OVERFLOW");
+  }
+  if (elements % layout.elements != 0)
+    fail("GGUF_TENSOR_SHAPE_BLOCK_MISMATCH");
+  return checkedMultiply(elements / layout.elements, layout.bytes,
+                         "GGUF_TENSOR_BYTES_OVERFLOW");
+}
+
+const char*
+nativeGgufTensorTypeName(GgufTensorType type) noexcept
+{
+  switch (type) {
+  case GgufTensorType::F32: return "F32";
+  case GgufTensorType::F16: return "F16";
+  case GgufTensorType::Q4_0: return "Q4_0";
+  case GgufTensorType::Q4_1: return "Q4_1";
+  case GgufTensorType::Q5_0: return "Q5_0";
+  case GgufTensorType::Q5_1: return "Q5_1";
+  case GgufTensorType::Q8_0: return "Q8_0";
+  case GgufTensorType::Q8_1: return "Q8_1";
+  case GgufTensorType::Q2_K: return "Q2_K";
+  case GgufTensorType::Q3_K: return "Q3_K";
+  case GgufTensorType::Q4_K: return "Q4_K";
+  case GgufTensorType::Q5_K: return "Q5_K";
+  case GgufTensorType::Q6_K: return "Q6_K";
+  case GgufTensorType::Q8_K: return "Q8_K";
+  case GgufTensorType::IQ2_XXS: return "IQ2_XXS";
+  case GgufTensorType::IQ2_XS: return "IQ2_XS";
+  case GgufTensorType::IQ3_XXS: return "IQ3_XXS";
+  case GgufTensorType::IQ1_S: return "IQ1_S";
+  case GgufTensorType::IQ4_NL: return "IQ4_NL";
+  case GgufTensorType::IQ3_S: return "IQ3_S";
+  case GgufTensorType::IQ2_S: return "IQ2_S";
+  case GgufTensorType::IQ4_XS: return "IQ4_XS";
+  case GgufTensorType::I8: return "I8";
+  case GgufTensorType::I16: return "I16";
+  case GgufTensorType::I32: return "I32";
+  case GgufTensorType::I64: return "I64";
+  case GgufTensorType::F64: return "F64";
+  case GgufTensorType::IQ1_M: return "IQ1_M";
+  case GgufTensorType::BF16: return "BF16";
+  }
+  return "UNKNOWN";
+}
+
+GgufShardIndex
+nativeReadGgufShardIndex(const std::filesystem::path& path)
+{
+  Reader reader(path);
+  char magic[4];
+  reader.read(magic, sizeof(magic));
+  if (std::memcmp(magic, "GGUF", 4) != 0)
+    fail("GGUF_MAGIC");
+  GgufShardIndex index;
+  index.path = path.string();
+  index.fileSize = reader.size();
+  index.version = reader.readNumber<std::uint32_t>();
+  if (index.version != 3)
+    fail("GGUF_VERSION", std::to_string(index.version));
+  const auto tensorCount = reader.readNumber<std::uint64_t>();
+  const auto metadataCount = reader.readNumber<std::uint64_t>();
+  if (tensorCount > MAX_TENSORS)
+    fail("GGUF_TENSOR_COUNT");
+  if (metadataCount > MAX_METADATA)
+    fail("GGUF_METADATA_COUNT");
+  index.metadataCount = metadataCount;
+  for (std::uint64_t entry = 0; entry < metadataCount; ++entry) {
+    const auto key = reader.readString();
+    if (key.empty())
+      fail("GGUF_METADATA_KEY_EMPTY");
+    const auto type = reader.readNumber<std::uint32_t>();
+    if (type == 9) {
+      std::uint64_t budget = MAX_METADATA * 16;
+      skipValue(reader, type, 0, budget);
+      if (!index.metadata.emplace(key, "<array>").second)
+        fail("GGUF_METADATA_DUPLICATE", key);
+    } else {
+      auto value = scalarValue(reader, type);
+      if (value.size() > MAX_METADATA_VALUE)
+        fail("GGUF_METADATA_VALUE");
+      if (!index.metadata.emplace(key, std::move(value)).second)
+        fail("GGUF_METADATA_DUPLICATE", key);
+    }
+  }
+  const auto alignmentEntry = index.metadata.find("general.alignment");
+  if (alignmentEntry != index.metadata.end()) {
+    std::uint64_t alignment = 0;
+    try {
+      std::size_t consumed = 0;
+      alignment = std::stoull(alignmentEntry->second, &consumed);
+      if (consumed != alignmentEntry->second.size())
+        fail("GGUF_ALIGNMENT_INVALID");
+    } catch (const std::runtime_error&) {
+      throw;
+    } catch (...) {
+      fail("GGUF_ALIGNMENT_INVALID");
+    }
+    if (alignment == 0 || alignment > (std::uint64_t{1} << 31))
+      fail("GGUF_ALIGNMENT_INVALID");
+    index.alignment = alignment;
+  }
+  std::set<std::string> names;
+  index.tensors.reserve(static_cast<std::size_t>(tensorCount));
+  for (std::uint64_t ordinal = 0; ordinal < tensorCount; ++ordinal) {
+    GgufTensorInfo tensor;
+    tensor.name = reader.readString();
+    if (tensor.name.empty())
+      fail("GGUF_TENSOR_NAME_EMPTY");
+    if (!names.insert(tensor.name).second)
+      fail("GGUF_TENSOR_DUPLICATE", tensor.name);
+    const auto dimensions = reader.readNumber<std::uint32_t>();
+    if (dimensions > MAX_DIMS)
+      fail("GGUF_TENSOR_DIMS", tensor.name);
+    tensor.shape.reserve(dimensions);
+    for (std::uint32_t dimension = 0; dimension < dimensions; ++dimension)
+      tensor.shape.push_back(reader.readNumber<std::uint64_t>());
+    const auto rawType = reader.readNumber<std::uint32_t>();
+    tensor.type = static_cast<GgufTensorType>(rawType);
+    layoutOf(tensor.type);
+    tensor.relativeOffset = reader.readNumber<std::uint64_t>();
+    if (tensor.relativeOffset % index.alignment != 0)
+      fail("GGUF_TENSOR_ALIGNMENT", tensor.name);
+    tensor.dataBytes = nativeGgufTensorBytes(tensor.type, tensor.shape);
+    index.tensors.push_back(std::move(tensor));
+  }
+  // The tensor-info table itself is part of the metadata region; the tensor
+  // payload starts only after the aligned end of all tensor headers.
+  index.dataOffset = alignUp(reader.position(), index.alignment);
+  if (index.dataOffset > reader.size())
+    fail("GGUF_DATA_OFFSET");
+  const auto dataBytes = reader.size() - index.dataOffset;
+  for (auto& tensor : index.tensors) {
+    if (tensor.relativeOffset > dataBytes ||
+        tensor.dataBytes > dataBytes - tensor.relativeOffset)
+      fail("GGUF_TENSOR_BOUNDS", tensor.name);
+    tensor.absoluteOffset = index.dataOffset + tensor.relativeOffset;
+  }
+  auto byOffset = index.tensors;
+  std::sort(byOffset.begin(), byOffset.end(),
+            [](const GgufTensorInfo& left, const GgufTensorInfo& right) {
+              return left.absoluteOffset < right.absoluteOffset;
+            });
+  for (std::size_t indexPosition = 1; indexPosition < byOffset.size(); ++indexPosition) {
+    const auto& previous = byOffset[indexPosition - 1];
+    const auto& current = byOffset[indexPosition];
+    if (previous.absoluteOffset + previous.dataBytes > current.absoluteOffset)
+      fail("GGUF_TENSOR_OVERLAP", current.name);
+  }
+  return index;
+}
+
+} // namespace ndnsf::di::deepseek

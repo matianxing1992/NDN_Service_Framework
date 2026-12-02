@@ -1,0 +1,255 @@
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
+
+#include <boost/test/unit_test.hpp>
+
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace ndnsf::di::deepseek {
+namespace {
+
+class TempDirectory
+{
+public:
+  TempDirectory()
+    : m_path(std::filesystem::temp_directory_path() /
+             ("ndnsf-gguf-" + std::to_string(std::chrono::steady_clock::now()
+               .time_since_epoch().count())))
+  {
+    std::filesystem::create_directories(m_path);
+  }
+
+  ~TempDirectory()
+  {
+    std::error_code error;
+    std::filesystem::remove_all(m_path, error);
+  }
+
+  TempDirectory(const TempDirectory&) = delete;
+  TempDirectory& operator=(const TempDirectory&) = delete;
+
+  std::filesystem::path
+  path(const std::string& name) const
+  {
+    return m_path / name;
+  }
+
+private:
+  std::filesystem::path m_path;
+};
+
+struct Bytes
+{
+  std::vector<std::uint8_t> value;
+
+  void
+  raw(const std::string& text)
+  {
+    value.insert(value.end(), text.begin(), text.end());
+  }
+
+  void
+  u32(std::uint32_t number)
+  {
+    for (unsigned index = 0; index < 4; ++index)
+      value.push_back(static_cast<std::uint8_t>(number >> (8 * index)));
+  }
+
+  void
+  u64(std::uint64_t number)
+  {
+    for (unsigned index = 0; index < 8; ++index)
+      value.push_back(static_cast<std::uint8_t>(number >> (8 * index)));
+  }
+
+  void
+  string(const std::string& text)
+  {
+    u64(text.size());
+    raw(text);
+  }
+
+  void
+  scalar(std::uint32_t type, std::uint64_t number)
+  {
+    u32(type);
+    if (type == 0 || type == 1)
+      value.push_back(static_cast<std::uint8_t>(number));
+    else if (type == 2 || type == 3)
+      for (unsigned index = 0; index < 2; ++index)
+        value.push_back(static_cast<std::uint8_t>(number >> (8 * index)));
+    else if (type == 4 || type == 5 || type == 6)
+      u32(static_cast<std::uint32_t>(number));
+    else
+      u64(number);
+  }
+};
+
+void
+writeFile(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes)
+{
+  std::ofstream output(path, std::ios::binary);
+  BOOST_REQUIRE(output);
+  output.write(reinterpret_cast<const char*>(bytes.data()),
+               static_cast<std::streamsize>(bytes.size()));
+  BOOST_REQUIRE(output);
+}
+
+struct TensorSpec
+{
+  std::string name;
+  std::vector<std::uint64_t> shape;
+  std::uint32_t type;
+  std::uint64_t offset;
+};
+
+std::vector<std::uint8_t>
+makeShard(const std::vector<TensorSpec>& tensors, bool arrayMetadata = false,
+          std::uint32_t version = 3, std::uint64_t dataSize = 512,
+          bool duplicateMetadata = false)
+{
+  Bytes bytes;
+  bytes.raw("GGUF");
+  bytes.u32(version);
+  bytes.u64(tensors.size());
+  bytes.u64((arrayMetadata ? 3 : 2) + (duplicateMetadata ? 1 : 0));
+  bytes.string("general.alignment");
+  bytes.scalar(4, 32);
+  bytes.string("split.no");
+  bytes.scalar(4, 0);
+  if (arrayMetadata) {
+    bytes.string("tokenizer.ggml.tokens");
+    bytes.u32(9);
+    bytes.u32(8);
+    bytes.u64(1);
+    bytes.string("x");
+  }
+  if (duplicateMetadata) {
+    bytes.string("split.no");
+    bytes.scalar(4, 0);
+  }
+  for (const auto& tensor : tensors) {
+    bytes.string(tensor.name);
+    bytes.u32(static_cast<std::uint32_t>(tensor.shape.size()));
+    for (const auto dimension : tensor.shape)
+      bytes.u64(dimension);
+    bytes.u32(tensor.type);
+    bytes.u64(tensor.offset);
+  }
+  while (bytes.value.size() % 32 != 0)
+    bytes.value.push_back(0);
+  bytes.value.resize(bytes.value.size() + dataSize, 0);
+  return bytes.value;
+}
+
+const TensorSpec kGate{"blk.0.ffn_gate_exps.weight", {256, 2},
+                       static_cast<std::uint32_t>(GgufTensorType::IQ2_XXS), 0};
+const TensorSpec kEngram{"blk.0.engram.weight", {32},
+                         static_cast<std::uint32_t>(GgufTensorType::IQ4_NL), 256};
+
+std::string
+errorCode(const std::filesystem::path& path)
+{
+  try {
+    nativeReadGgufShardIndex(path);
+  } catch (const std::runtime_error& error) {
+    return error.what();
+  }
+  return {};
+}
+
+BOOST_AUTO_TEST_SUITE(Spec273DeepSeekGguf)
+
+BOOST_AUTO_TEST_CASE(IndexValidatesTypesShapesOffsetsAndMetadata)
+{
+  TempDirectory directory;
+  const auto path = directory.path("model-00001-of-00006.gguf");
+  writeFile(path, makeShard({kGate, kEngram}, true));
+
+  const auto index = nativeReadGgufShardIndex(path);
+  BOOST_CHECK_EQUAL(index.version, 3u);
+  BOOST_CHECK_EQUAL(index.alignment, 32u);
+  BOOST_CHECK_EQUAL(index.tensors.size(), 2u);
+  BOOST_CHECK_EQUAL(index.metadata.at("general.alignment"), "32");
+  BOOST_CHECK_EQUAL(index.metadata.at("split.no"), "0");
+  BOOST_CHECK_EQUAL(index.metadata.at("tokenizer.ggml.tokens"), "<array>");
+  BOOST_CHECK_GT(index.dataOffset, 0u);
+  BOOST_CHECK_EQUAL(index.dataOffset, index.fileSize - 512);
+  BOOST_CHECK_EQUAL(index.tensors[0].name, kGate.name);
+  BOOST_CHECK_EQUAL(static_cast<std::uint32_t>(index.tensors[0].type),
+                    static_cast<std::uint32_t>(GgufTensorType::IQ2_XXS));
+  BOOST_CHECK_EQUAL(index.tensors[0].dataBytes, 132u);
+  BOOST_CHECK_EQUAL(index.tensors[0].absoluteOffset, index.dataOffset);
+  BOOST_CHECK_EQUAL(index.tensors[1].name, kEngram.name);
+  BOOST_CHECK_EQUAL(static_cast<std::uint32_t>(index.tensors[1].type),
+                    static_cast<std::uint32_t>(GgufTensorType::IQ4_NL));
+  BOOST_CHECK_EQUAL(index.tensors[1].dataBytes, 18u);
+  BOOST_CHECK_EQUAL(index.tensors[1].absoluteOffset, index.dataOffset + 256);
+  BOOST_CHECK_EQUAL(index.fileSize, std::filesystem::file_size(path));
+  BOOST_CHECK_EQUAL(nativeGgufTensorBytes(GgufTensorType::IQ2_XXS, {256, 2}), 132u);
+  BOOST_CHECK_EQUAL(nativeGgufTensorBytes(GgufTensorType::IQ4_NL, {32}), 18u);
+}
+
+BOOST_AUTO_TEST_CASE(IndexRejectsMalformedHeadersAndBounds)
+{
+  TempDirectory directory;
+  const auto write = [&](const std::string& name, std::vector<std::uint8_t> bytes) {
+    const auto path = directory.path(name);
+    writeFile(path, std::move(bytes));
+    return path;
+  };
+
+  auto badMagic = makeShard({kGate});
+  badMagic[0] = 'X';
+  BOOST_CHECK_EQUAL(errorCode(write("magic.gguf", badMagic)).rfind("GGUF_MAGIC", 0), 0u);
+
+  BOOST_CHECK_EQUAL(errorCode(write("version.gguf", makeShard({kGate}, false, 2)))
+                      .rfind("GGUF_VERSION", 0), 0u);
+
+  BOOST_CHECK_EQUAL(errorCode(write("type.gguf", makeShard({{kGate.name, {256},
+                     999, 0}}))).rfind("GGUF_TENSOR_TYPE_UNSUPPORTED", 0), 0u);
+
+  BOOST_CHECK_EQUAL(errorCode(write("bounds.gguf", makeShard({{kGate.name, {256, 2},
+                     static_cast<std::uint32_t>(GgufTensorType::IQ2_XXS), 1024}})))
+                      .rfind("GGUF_TENSOR_BOUNDS", 0), 0u);
+
+  BOOST_CHECK_EQUAL(errorCode(write("align.gguf", makeShard({{kGate.name, {256, 2},
+                     static_cast<std::uint32_t>(GgufTensorType::IQ2_XXS), 1}})))
+                      .rfind("GGUF_TENSOR_ALIGNMENT", 0), 0u);
+
+  BOOST_CHECK_EQUAL(errorCode(write("duplicate.gguf", makeShard({kGate, kGate})))
+                      .rfind("GGUF_TENSOR_DUPLICATE", 0), 0u);
+
+  auto truncated = makeShard({kGate});
+  truncated.resize(12);
+  BOOST_CHECK_EQUAL(errorCode(write("truncated.gguf", std::move(truncated)))
+                      .rfind("GGUF_TRUNCATED", 0), 0u);
+
+  BOOST_CHECK_EQUAL(errorCode(write("duplicate-metadata.gguf",
+                     makeShard({kGate}, false, 3, 512, true)))
+                      .rfind("GGUF_METADATA_DUPLICATE", 0), 0u);
+
+  BOOST_CHECK_EQUAL(errorCode(write("overlap.gguf", makeShard({
+                     {kGate.name, {256, 2}, static_cast<std::uint32_t>(GgufTensorType::IQ2_XXS), 0},
+                     {"blk.0.other", {32}, static_cast<std::uint32_t>(GgufTensorType::IQ4_NL), 32}})))
+                      .rfind("GGUF_TENSOR_OVERLAP", 0), 0u);
+}
+
+BOOST_AUTO_TEST_CASE(TensorBytesRejectsNonBlockShapes)
+{
+  BOOST_CHECK_THROW(nativeGgufTensorBytes(GgufTensorType::IQ2_XXS, {128}),
+                    std::runtime_error);
+  BOOST_CHECK_THROW(nativeGgufTensorBytes(GgufTensorType::IQ4_NL, {31}),
+                    std::runtime_error);
+  BOOST_CHECK_EQUAL(nativeGgufTensorBytes(GgufTensorType::F32, {2, 3}), 24u);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+} // namespace
+} // namespace ndnsf::di::deepseek
