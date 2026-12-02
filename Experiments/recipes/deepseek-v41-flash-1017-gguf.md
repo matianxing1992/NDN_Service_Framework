@@ -155,7 +155,8 @@ authorization, result publication and expert lease ownership remain NDNSF work.
 
 It compiled on Tiger against the local b11870 build (`ggml/include` plus
 `include`, shared libraries in `build-cpu/bin`). Its model smoke job was submitted
-but is still pending on Slurm priority at the time of this record; the earlier
+but was still pending on Slurm priority when that paragraph was written; it later
+completed as job 315151 (see the native runner smoke section); the earlier
 `llama-cli` run is the verified reference for the same weights.
 
 ## Runner token/logits mode
@@ -195,12 +196,18 @@ role/profile selection for this artifact is still open.
 The runner's `--serve` mode (stdin token lines, stdout `uint32 count + float32`
 logits) is wrapped by `GgufServeBackend`. A fake server test covers two requests
 over one child process, so the NDNSF boundary can keep the model/context alive
-instead of reloading per request. The real model serve job is still pending.
+instead of reloading per request. The real model serve job has not been run;
+only the standalone one-token runner job 315151 has completed.
 
 ## Native runner smoke (Tiger, 2026-12-02)
 
-Slurm `315151` on `itiger08` completed with exit 0 after 20:17 and
-`MaxRSS=135,345,228 KiB`:
+Slurm `315151` on **`itiger01`** completed with exit 0 after 20:17 and
+`MaxRSS=135,345,228 KiB`. Verified from Tiger with
+`sacct -j 315151 --format=JobID,NodeList,AllocTRES,State,ExitCode,Elapsed`:
+`NodeList=itiger01`, `AllocTRES=cpu=16,mem=140G,node=1`; the submitted
+`ndnsf-gguf-runner-smoke.sbatch` invokes the standalone binary with
+`-ngl 0 -t 16 -c 64`. Log:
+`/project/tma1/ndnsf-di/ndnsf-gguf-runner-315151.log`. Output:
 
 ```
 {"text":"\n","tokens":[201],"promptTokens":1}
