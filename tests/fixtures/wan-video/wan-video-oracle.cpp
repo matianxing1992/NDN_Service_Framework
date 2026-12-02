@@ -903,11 +903,15 @@ validateCheckpoint(const fs::path& operation, const fs::path& referenceFile,
     return actor.at("kind") == "provider" && actor.value("external", false);
   });
   const bool mixedExternal = external && cpu != actors.end();
-  const auto gpuProviders = (layout == "pp-tp" || layout == "tp-pp") ? 3 : 2;
+  const auto gpuProviders = (layout == "pp-tp" || layout == "tp-pp") ? 3 :
+                            layout == "single" ? 1 : 2;
   if (external) {
+    // A single-card mixed run has one workstation CPU UMT5 Provider and one
+    // Tiger CUDA Provider; the other accepted layouts keep their old counts.
     require(slurm && config.at("requester").empty() &&
             (layout == "pp" || (mixedExternal &&
-              (layout == "tp" || layout == "pp-tp" || layout == "tp-pp"))),
+              (layout == "single" || layout == "tp" || layout == "pp-tp" ||
+               layout == "tp-pp"))),
             "unsupported external checkpoint layout");
     for (const auto* key : {"job_id", "boot_id", "configuration_sha256", "release_sha256"}) {
       require(externalReceipt.at(key) == state.at(key), "unbound external Requester");
@@ -943,8 +947,8 @@ validateCheckpoint(const fs::path& operation, const fs::path& referenceFile,
   const auto statisticsLimit = std::min(storageLimit,
     (4 + 2 * steps) * (MAX_EVIDENCE_ROW_BYTES + 1));
   auto observed = external ?
-    readExternalCudaDeployment(root, state, config, storageLimit, statisticsLimit, true,
-                               gpuProviders) :
+    readExternalCudaDeployment(root, state, config, storageLimit, statisticsLimit,
+                               layout != "single", gpuProviders) :
     readDeployment(state, config, root, storageLimit, statisticsLimit);
   const auto& mode = workload.at("modes").at(layout);
   const auto& placement = requester.at("fixed_placement").at("role_providers");

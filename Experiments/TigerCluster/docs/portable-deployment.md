@@ -90,9 +90,11 @@ model/quantization 改变时同步 catalog、Authority source/initializer/profil
 
 df 是整盘容量，配置的 cache max_bytes 是应用上限，两者都不是用户 quota。
 官方 [Running A Model](https://github.com/itiger-cluster/itiger-cluster.github.io/wiki/Running-A-Model)
-的 2024 页面提及 home 20 GB 和 /project 建议；当前额度仍需账号/项目查询。
-未查到限额就标未知；一次有界写入只验证该次写入，不证明整个模型峰值能容纳。
-没有证据表明 /project 的 200 GB 是所有用户的固定上限。
+的 2024 页面提及 home 20 GB 和 /project 建议。2026-12-01 项目所有者确认
+`/project/tma1/wan271-cuda-308265` 已有 **1 TB** 项目配额（用户提供；`df` 只显示
+900 TB 文件系统，`quota -s` 在该挂载上无输出，因此仍需在每次大写入前用实际写入/
+配额核对确认）。未核对到限额就标未知；一次有界写入只验证该次写入，不证明整个
+模型峰值能容纳。
 
 容量按原件 + Repo 包 + fragment + spool + assembled + 临时图/运行时工作区的同时峰值估计。
 来源缓存可在同文件系统使用已核验 hardlink，跨文件系统才做有界复制。
@@ -133,7 +135,10 @@ tmpfs，itiger11 的该路径位于约 250 GB 的系统盘。
    需要保留时须在它退出前收集。普通 host owner 在 child 退出后无法读它的 `/tmp`。
    待归档的运行须在提交前验证这个步骤。`--capture-fixture-trace` 只为确需对照的轮次开启。
 4. 两侧共享的配置、控制环境、收据以及要跨作业复用的模型或 SIF，存入独立的
-   用户 HOME 或 `/project` 目录。提交前按该目的地的实际配额预算完整归档和
+   用户 HOME 或 `/project` 目录。`/project/tma1/wan271-cuda-308265` 现有 1 TB
+   项目配额，可保留当前 SIF、catalog 与证据，但每个 job 的装配 spool、Apptainer
+   cache、trace 与成片临时目录仍使用该分配自己的 `/tmp`，不要把多 GB 运行时产物
+   写到持久 `/project` 或节点 `/var/tmp`。提交前按该目的地的实际配额预算完整归档和
    控制回执。多个目录若共用一个配额，分别命名也会相互挤占。先确认同步写入，
    并为最终状态和清理回执留空间。
    共享配额不足时，可把大 SIF 保留在工作站，并设 `platform.sif_source` 为
