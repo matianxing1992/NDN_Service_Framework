@@ -1,5 +1,6 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRunnerPreparation.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-catalog.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-logits-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/OnnxRuntimeModelRunner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/yolo/NativeYoloMergeRunner.hpp"
@@ -26,6 +27,7 @@ registerMaintainedNativeProviderBackends(RegistryNativeModelRunnerFactory& facto
   registerOnnxRuntimeBackend(factory, std::move(sessionCache), std::move(stateObserver));
   factory.registerBackend("native-yolo-postprocess", makeNativeYoloMergeRunner);
   qwen::registerQwenTensorBackend(factory);
+  deepseek::registerGgufProcessBackend(factory);
 }
 
 NativeModelRunnerSpec
