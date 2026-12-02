@@ -193,7 +193,7 @@ def main(argv=None):
     parser.add_argument("--shard", required=True, action="append", type=Path,
                         help="local GGUF shard path; repeat for every shard")
     parser.add_argument("--expected-manifest", type=Path,
-                        help="optional JSON {file: {bytes, sha256}} for size admission")
+                        help="optional {file: {bytes, sha256}} mapping or source-manifest files array")
     parser.add_argument("--timeout-seconds", type=int, default=None,
                         help="native tool timeout; defaults to bytes/32MiB/s floor")
     parser.add_argument("--plan", action="store_true",

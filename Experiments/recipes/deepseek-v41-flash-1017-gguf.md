@@ -126,7 +126,7 @@ Sources:
 
 ## CPU reference smoke (Tiger, 2026-12-02)
 
-Slurm job `315120`, node `itiger08`, 16 CPUs, 300G request, 21:17 elapsed,
+Slurm job `315120`, node `itiger08`, 16 CPUs, 300G request, 00:21:17 elapsed,
 exit 0, MaxRSS 135,334,208 KiB (~129 GiB; the 248 GB shards are mapped/evicted,
 not all resident). Built `llama-cli` b11870 CPU, six-shard model, `-ngl 0`,
 prompt `Hello`, one generated token:
@@ -201,13 +201,15 @@ only the standalone one-token runner job 315151 has completed.
 
 ## Native runner smoke (Tiger, 2026-12-02)
 
-Slurm `315151` on **`itiger01`** completed with exit 0 after 20:17 and
+Slurm `315151` on **`itiger01`** completed with exit 0 after 00:20:17 and
 `MaxRSS=135,345,228 KiB`. Verified from Tiger with
 `sacct -j 315151 --format=JobID,NodeList,AllocTRES,State,ExitCode,Elapsed`:
 `NodeList=itiger01`, `AllocTRES=cpu=16,mem=140G,node=1`; the submitted
 `ndnsf-gguf-runner-smoke.sbatch` invokes the standalone binary with
 `-ngl 0 -t 16 -c 64`. Log:
-`/project/tma1/ndnsf-di/ndnsf-gguf-runner-315151.log`. Output:
+`/project/tma1/ndnsf-di/ndnsf-gguf-runner-315151.log`; a reproducible receipt with
+the sacct lines, sbatch command and log SHA-256 is in
+`Experiments/TigerCluster/docs/t51-runner-smoke-receipt.md`. Output:
 
 ```
 {"text":"\n","tokens":[201],"promptTokens":1}
