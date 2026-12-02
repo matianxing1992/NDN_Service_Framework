@@ -556,12 +556,19 @@ readPipelineGraph(const GgufShardIndex& index)
   std::optional<std::vector<std::uint32_t>> indexSources;
   const std::map<std::string_view, std::uint32_t*> scalars = {
     {"deepseek41.block_count", &blockCount},
+    {"deepseek41.context_length", &graph.maxContextTokens},
     {"deepseek41.embedding_length", &graph.hiddenSize},
     {"deepseek41.hyper_connection.count", &graph.hiddenStreams},
     {"deepseek41.attention.indexer.candidate_block_size", &candidateBlockSize},
     {"deepseek41.attention.indexer.candidate_top_k_blocks", &candidateTopK},
   };
   visitVerifiedMetadata(index, SCOPE, [&](Reader& reader, const std::string& key, auto type) {
+    if (key == "tokenizer.ggml.eos_token_id") {
+      if (type != 4)
+        fail("GGUF_PIPELINE_GRAPH_METADATA_TYPE", key);
+      graph.eosTokenId = reader.readNumber<std::uint32_t>();
+      return true;
+    }
     if (key == "deepseek41.attention.compress_ratios") {
       ratios = readTypedMetadataArray<std::int32_t>(reader, type, 5, key, SCOPE, MAX_LAYERS);
       return true;
@@ -1795,11 +1802,17 @@ nativeBuildGgufPipelineCatalogLayout(const NativeJson& root, NativeModelDescript
   const auto vocab = vocabSize("output.weight");
   if (vocabSize("token_embd.weight") != vocab)
     fail("GGUF_PIPELINE_CATALOG_VOCABULARY");
+  if (facts.maxContextTokens == 0 ||
+      facts.maxContextTokens > std::numeric_limits<std::int32_t>::max() ||
+      !facts.eosTokenId || *facts.eosTokenId >= vocab)
+    fail("GGUF_PIPELINE_CATALOG_GENERATION_FACTS");
+  result.generation = {"input_ids", static_cast<std::uint64_t>(vocab), {*facts.eosTokenId},
+                       {}, facts.maxContextTokens};
 
   auto& graph = model.graph;
   graph.graphDigest = model.canonicalGraphDigest;
   const auto tokens = std::string("tokens");
-  graph.modelInputs = {{"input_ids", "int64", {std::int64_t{1}, tokens}, {}}};
+  graph.modelInputs = {{result.generation.tokenInputName, "int64", {std::int64_t{1}, tokens}, {}}};
   graph.modelOutputs = {{"logits", "float32", {std::int64_t{1}, tokens, vocab}, {}}};
   const auto boundaryPorts = [&](std::uint64_t cut) {
     const auto label = std::to_string(cut);

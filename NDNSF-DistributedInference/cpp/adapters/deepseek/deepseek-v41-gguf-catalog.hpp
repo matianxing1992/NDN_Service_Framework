@@ -1,6 +1,7 @@
 #ifndef NDNSF_DI_ADAPTERS_DEEPSEEK_DEEPSEEK_V41_GGUF_CATALOG_HPP
 #define NDNSF_DI_ADAPTERS_DEEPSEEK_DEEPSEEK_V41_GGUF_CATALOG_HPP
 
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-facts.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPreparation.hpp"
 
 namespace ndnsf::di {
@@ -16,6 +17,7 @@ struct GgufPipelineCatalogLayout
   NativeSplitCandidate candidate;
   std::vector<NativeSelectionRoleV3> roles;
   std::string recipeDigest;
+  DeepSeekV41GenerationFacts generation;
 };
 
 /** Identity of the versioned text graph derived from the pinned inventory. */

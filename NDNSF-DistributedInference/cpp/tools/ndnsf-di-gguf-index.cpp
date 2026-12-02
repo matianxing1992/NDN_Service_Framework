@@ -98,6 +98,8 @@ main(int argc, char** argv)
       }
       const NativeJson result = {{"hiddenSize", graph.hiddenSize},
                                  {"hiddenStreams", graph.hiddenStreams},
+                                 {"maxContextTokens", graph.maxContextTokens},
+                                 {"eosTokenId", source(graph.eosTokenId)},
                                  {"layers", std::move(layers)}};
       std::cout << nativeCanonicalJson(result) << '\n';
       return 0;

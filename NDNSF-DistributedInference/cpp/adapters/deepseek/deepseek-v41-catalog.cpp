@@ -1865,7 +1865,7 @@ decodeInlineBase64(const std::string& value, const std::string& what)
 
 /** Read the request's inline prefill tokens from its authenticated payload. */
 std::vector<std::int64_t>
-requestPrefillTokens(const DeepSeekV41Facts& facts, const NativeEncodedRequest& request,
+requestPrefillTokens(const DeepSeekV41GenerationFacts& facts, const NativeEncodedRequest& request,
                      const NativeRequestControl& control)
 {
   const auto envelope = parseNativeRequestEnvelope(
@@ -1881,10 +1881,10 @@ requestPrefillTokens(const DeepSeekV41Facts& facts, const NativeEncodedRequest& 
     failGeneration("request input is not an encoded token tensor bundle");
   const auto tensors = decodeTensorBundle(payload, control.workStatistics);
   const auto token = std::find_if(tensors.begin(), tensors.end(),
-    [&facts] (const auto& tensor) { return tensor.name == facts.generation.tokenInputName; });
+    [&facts] (const auto& tensor) { return tensor.name == facts.tokenInputName; });
   if (token == tensors.end())
     failGeneration("request input has no token tensor '" +
-                   facts.generation.tokenInputName + "'");
+                   facts.tokenInputName + "'");
   if (token->elementType != TensorElementType::Int64 ||
       token->shape.size() != 2 || token->shape.front() != 1 ||
       token->shape.back() <= 0 ||
@@ -1898,27 +1898,26 @@ requestPrefillTokens(const DeepSeekV41Facts& facts, const NativeEncodedRequest& 
 }
 
 void
-validateTokenRange(const DeepSeekV41Facts& facts, std::int64_t token, const char* what)
+validateTokenRange(const DeepSeekV41GenerationFacts& facts, std::int64_t token, const char* what)
 {
-  if (token < 0 || static_cast<std::uint64_t>(token) >= facts.generation.vocabularySize)
+  if (token < 0 || static_cast<std::uint64_t>(token) >= facts.vocabularySize)
     failGeneration(std::string(what) + " token id " + std::to_string(token) +
                    " is outside the frozen vocabulary bound " +
-                   std::to_string(facts.generation.vocabularySize));
+                   std::to_string(facts.vocabularySize));
 }
 
 } // namespace
 
 DeepSeekV41GenerationAdmission
-validateDeepSeekV41GenerationRequest(const DeepSeekV41Facts& facts,
+validateDeepSeekV41GenerationRequest(const DeepSeekV41GenerationFacts& facts,
                                      const NativeGenerationExecutionContractV1& generation,
                                      const NativeEncodedRequest& request,
                                      const NativeRequestControl& control)
 {
-  facts.validate();
   control.requireActive();
-  if (generation.tokenInputName != facts.generation.tokenInputName)
+  if (generation.tokenInputName != facts.tokenInputName)
     failGeneration("request token input '" + generation.tokenInputName +
-                   "' differs from the frozen '" + facts.generation.tokenInputName + "'");
+                   "' differs from the frozen '" + facts.tokenInputName + "'");
   if (!generation.positionInputPolicy.empty())
     failGeneration("request position policy '" + generation.positionInputPolicy +
                    "' rewrites the frozen graph-internal cursor convention");
@@ -1940,7 +1939,7 @@ validateDeepSeekV41GenerationRequest(const DeepSeekV41Facts& facts,
   std::vector<std::int64_t> requestedEos = generation.eosTokenIds;
   std::sort(requestedEos.begin(), requestedEos.end());
   requestedEos.erase(std::unique(requestedEos.begin(), requestedEos.end()), requestedEos.end());
-  if (requestedEos.empty() || requestedEos != facts.generation.eosTokenIds)
+  if (requestedEos.empty() || requestedEos != facts.eosTokenIds)
     failGeneration("request EOS list differs from the frozen stop contract");
   const auto tokens = requestPrefillTokens(facts, request, control);
   control.requireActive();
@@ -1950,22 +1949,32 @@ validateDeepSeekV41GenerationRequest(const DeepSeekV41Facts& facts,
     validateTokenRange(facts, token, "prefill");
   for (const auto token : generation.committedPrefixTokenIds) {
     validateTokenRange(facts, token, "committed prefix");
-    if (std::binary_search(facts.generation.eosTokenIds.begin(),
-                           facts.generation.eosTokenIds.end(), token))
+    if (std::binary_search(facts.eosTokenIds.begin(),
+                           facts.eosTokenIds.end(), token))
       failGeneration("committed prefix contains a frozen EOS token");
   }
-  if (tokens.size() > facts.generation.maxContextTokens)
+  if (tokens.size() > facts.maxContextTokens)
     failGeneration("prefill length " + std::to_string(tokens.size()) +
                    " exceeds the frozen context limit " +
-                   std::to_string(facts.generation.maxContextTokens));
-  const auto remaining = facts.generation.maxContextTokens -
+                   std::to_string(facts.maxContextTokens));
+  const auto remaining = facts.maxContextTokens -
     static_cast<std::uint64_t>(tokens.size());
   if (generation.maxGeneratedTokens > remaining)
     failGeneration("prefill plus generation budget exceeds the frozen context limit " +
-                   std::to_string(facts.generation.maxContextTokens));
+                   std::to_string(facts.maxContextTokens));
   DeepSeekV41GenerationAdmission result;
   result.prefillTokenCount = static_cast<std::uint64_t>(tokens.size());
   return result;
+}
+
+DeepSeekV41GenerationAdmission
+validateDeepSeekV41GenerationRequest(const DeepSeekV41Facts& facts,
+                                     const NativeGenerationExecutionContractV1& generation,
+                                     const NativeEncodedRequest& request,
+                                     const NativeRequestControl& control)
+{
+  facts.validate();
+  return validateDeepSeekV41GenerationRequest(facts.generation, generation, request, control);
 }
 
 void

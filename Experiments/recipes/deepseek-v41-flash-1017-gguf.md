@@ -180,6 +180,13 @@ includes `artifact_profile_digest`, `backend_abi`, `quantization`, and
 from the physical shard closure. The wire contracts carry float32 hidden
 and previous FFN pre-mix plus int64 positions and token IDs at each boundary.
 
+The same authenticated header supplies `deepseek41.context_length` and
+`tokenizer.ggml.eos_token_id`. The Requester checks the vocabulary against
+the sealed embedding and output tensor shapes. The planner accepts inline
+`input_ids` as an int64 `[1,tokens]` tensor, requires the pinned EOS token,
+and checks token IDs and total requested context against those facts.
+The role owns the position cursor.
+
 Use requester source mode with the GGUF catalog. Model preparation reads
 the two inventory files and the authenticated header under
 `limits.max_source_bytes`. It skips model Repo lookup, fetch, export, and

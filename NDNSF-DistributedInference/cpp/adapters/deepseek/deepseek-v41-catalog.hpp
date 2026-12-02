@@ -342,6 +342,13 @@ validateDeepSeekV41GenerationRequest(const DeepSeekV41Facts& facts,
                                      const NativeEncodedRequest& request,
                                      const NativeRequestControl& control);
 
+/** Common token admission using generation facts from an authenticated model. */
+DeepSeekV41GenerationAdmission
+validateDeepSeekV41GenerationRequest(const DeepSeekV41GenerationFacts& facts,
+                                     const NativeGenerationExecutionContractV1& generation,
+                                     const NativeEncodedRequest& request,
+                                     const NativeRequestControl& control);
+
 /** Request-time consumer of the sealed non-model input caps.
  *
  * Charges each role's fixed-shape state inputs, every symbolic cross-role

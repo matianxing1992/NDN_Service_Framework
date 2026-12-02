@@ -39,7 +39,9 @@ Missing hop:
   tensors, per-epoch state and range-verified expert supply.
 - The installed Requester can prepare the GGUF catalog from staged metadata
   without running an NFD transport or model Repo. This check uses a small
-  local fixture and exercises preparation only.
+  local fixture and exercises preparation only. The planner checks token
+  vocabulary, context and EOS against the same pinned metadata before offer
+  admission. The protected state pairs and recurrent execution remain open.
 - **First unclosed boundaries are the GGUF stage runner and protected epoch execution.**
 
 ## Gate 3 — all static issues closed

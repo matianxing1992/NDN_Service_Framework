@@ -252,6 +252,8 @@ struct GgufPipelineGraph
 {
   std::uint32_t hiddenSize = 0;
   std::uint32_t hiddenStreams = 0;
+  std::uint32_t maxContextTokens = 0;
+  std::optional<std::uint32_t> eosTokenId;
   std::vector<GgufPipelineLayer> layers;
 
   /** Reject a half-open stage with attention state owned by an earlier stage. */

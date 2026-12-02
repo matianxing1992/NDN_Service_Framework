@@ -364,9 +364,11 @@ detail::remapNativeStateRoles(const NativeStateTensorMapping& source,
 NativePreparedPlanningTemplate::NativePreparedPlanningTemplate(
   std::shared_ptr<const NativeInspectedModel> model,
   std::shared_ptr<const CooperativeModelSplitStrategy> splitter,
-  std::vector<NativePreparedPlanningCandidate> candidates)
+  std::vector<NativePreparedPlanningCandidate> candidates,
+  std::shared_ptr<const deepseek::DeepSeekV41GenerationFacts> ggufGeneration)
   : m_model(std::move(model)), m_splitter(std::move(splitter)),
-    m_candidates(std::move(candidates)), m_retainedBytes(sizeof(*this))
+    m_candidates(std::move(candidates)), m_ggufGeneration(std::move(ggufGeneration)),
+    m_retainedBytes(sizeof(*this))
 {
   if (!m_model || !m_splitter || m_candidates.empty())
     throw std::invalid_argument("prepared planning template is incomplete");
@@ -377,6 +379,10 @@ NativePreparedPlanningTemplate::NativePreparedPlanningTemplate(
       throw std::runtime_error("DI_NATIVE_PREPARATION_SIZE_OVERFLOW");
     m_retainedBytes += bytes * 8;
   };
+  if (m_ggufGeneration) {
+    charge(sizeof(*m_ggufGeneration) + m_ggufGeneration->tokenInputName.size() +
+           m_ggufGeneration->eosTokenIds.size() * sizeof(std::int64_t));
+  }
   m_execution.reserve(m_candidates.size());
   m_roleJson.reserve(m_candidates.size());
   m_snapshotFixedCanonical.reserve(m_candidates.size());
@@ -653,7 +659,9 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     candidates.push_back({std::move(layout.candidate), std::move(layout.roles)});
     auto owned = std::shared_ptr<const NativePreparedPlanningTemplate>(
       new const NativePreparedPlanningTemplate(result.preparation->modelRefFor(
-        result.model.descriptor), result.cooperativeSplitter, candidates));
+        result.model.descriptor), result.cooperativeSplitter, candidates,
+        std::make_shared<const deepseek::DeepSeekV41GenerationFacts>(
+          std::move(layout.generation))));
     result.planningCache = std::shared_ptr<const NativePreparedPlanningCache>(
       new const NativePreparedPlanningCache(splitter->identity(), std::move(candidates),
         NativeJson::array(), std::move(owned)));

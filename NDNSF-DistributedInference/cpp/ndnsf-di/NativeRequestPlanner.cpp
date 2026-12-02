@@ -1501,31 +1501,38 @@ NativePlannedRequest planNativeRequestImpl(
   ports.placementIdentity.validate();
   if (!ports.enumerate || !ports.proposeRoles)
     throw std::invalid_argument("native strategy ports are incomplete");
-  // DeepSeek-V4.1 seals its generation contract and non-model input caps with
-  // the model facts at preparation.  A request may be checked against those
-  // facts but can never rewrite the token name, vocabulary bound, EOS list,
-  // graph-internal position convention, context limit or byte cap.  The check
-  // runs before any ACK/offer admission, so a rejected request proceeds no
-  // further than this gate.
+  // The prepared model owns the token, position and context contract. Check
+  // it before the Planner admits any offers or allocates a grant.
   if (model.descriptor.adapterId == "deepseek-v41" && options.generation &&
       options.generation->enabled) {
-    const auto* sealed =
-      dynamic_cast<const deepseek::DeepSeekV41SplitStrategy*>(preparedSplitter);
-    if (sealed == nullptr)
-      throw std::invalid_argument(
-        "deepseek generation requires the prepared DeepSeek facts owner");
-    (void)deepseek::validateDeepSeekV41GenerationRequest(
-      sealed->frozenFacts(), *options.generation, encoded, control);
-    control.requireActive();
-    if (!runtime.planningCache ||
-        !sameStrategyIdentity(runtime.planningCache->splitter, ports.splitterIdentity))
-      throw std::invalid_argument(
-        "deepseek generation requires the prepared planning cache");
-    for (const auto& prepared : runtime.planningCache->candidates) {
-      if (prepared.candidate.model.adapterId != "deepseek-v41")
-        continue;
-      deepseek::validateDeepSeekV41RequestInputBytes(
-        sealed->frozenFacts(), prepared.candidate, prepared.roles);
+    if (model.descriptor.modelFormat == "gguf") {
+      const auto prepared = runtime.planningCache ?
+        runtime.planningCache->validatedTemplate(model, preparedSplitter) : nullptr;
+      if (!prepared || !prepared->ggufGeneration()) {
+        throw std::invalid_argument("DI_GGUF_GENERATION_REQUIRES_PREPARED_MODEL");
+      }
+      (void)deepseek::validateDeepSeekV41GenerationRequest(
+        *prepared->ggufGeneration(), *options.generation, encoded, control);
+    }
+    else {
+      const auto* sealed =
+        dynamic_cast<const deepseek::DeepSeekV41SplitStrategy*>(preparedSplitter);
+      if (sealed == nullptr)
+        throw std::invalid_argument(
+          "deepseek generation requires the prepared DeepSeek facts owner");
+      (void)deepseek::validateDeepSeekV41GenerationRequest(
+        sealed->frozenFacts(), *options.generation, encoded, control);
+      control.requireActive();
+      if (!runtime.planningCache ||
+          !sameStrategyIdentity(runtime.planningCache->splitter, ports.splitterIdentity))
+        throw std::invalid_argument(
+          "deepseek generation requires the prepared planning cache");
+      for (const auto& prepared : runtime.planningCache->candidates) {
+        if (prepared.candidate.model.adapterId != "deepseek-v41")
+          continue;
+        deepseek::validateDeepSeekV41RequestInputBytes(
+          sealed->frozenFacts(), prepared.candidate, prepared.roles);
+      }
     }
   }
   if (closure.requestId != ndn::Name(control.requestId) || closure.digest.empty() ||

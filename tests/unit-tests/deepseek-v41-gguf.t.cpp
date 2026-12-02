@@ -8,6 +8,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderHandler.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRunnerPreparation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeServiceManifest.hpp"
@@ -17,11 +18,13 @@
 #include <thread>
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "tests/fixtures/spec182/native-model-fixture.hpp"
+#include "tests/fixtures/test-resource-paths.hpp"
 
 #include <boost/test/unit_test.hpp>
 
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <optional>
@@ -198,9 +201,13 @@ makePipelineMetadata(const std::vector<std::uint32_t>& ratios,
   bytes.raw("GGUF");
   bytes.u32(3);
   bytes.u64(0);
-  bytes.u64(9);
+  bytes.u64(11);
   bytes.string("deepseek41.block_count");
   bytes.scalar(4, blockCount.value_or(ratios.size()));
+  bytes.string("deepseek41.context_length");
+  bytes.scalar(4, 32);
+  bytes.string("tokenizer.ggml.eos_token_id");
+  bytes.scalar(4, 1);
   bytes.string("deepseek41.embedding_length");
   bytes.scalar(4, 32);
   bytes.string("deepseek41.hyper_connection.count");
@@ -876,6 +883,69 @@ BOOST_AUTO_TEST_CASE(RequestCatalogSealsGgufStagesUsingOnlyThePinnedMetadataShar
   BOOST_CHECK_EQUAL(binding.manifestDigest, manifest);
   BOOST_CHECK_EQUAL(binding.artifactNameByRole.at("Stage1"), catalog.model.canonicalSourceName);
   BOOST_CHECK_EQUAL(binding.artifactDigestByRole.at("Stage1"), prepared.roles.back().artifactDigest);
+
+  const auto ownedModel = catalog.preparation->modelRefFor(model);
+  const auto owned = catalog.planningCache->validatedTemplate(*ownedModel,
+                                                               catalog.cooperativeSplitter.get());
+  BOOST_REQUIRE(owned && owned->ggufGeneration());
+  BOOST_CHECK_EQUAL(owned->ggufGeneration()->maxContextTokens, 32u);
+  BOOST_CHECK_EQUAL(owned->ggufGeneration()->vocabularySize, 16u);
+
+  std::ifstream offerFile(ndnsf::test::testFixturePath("spec182/signed-offer-oracle.json"));
+  BOOST_REQUIRE(offerFile);
+  const auto offer = NativeJson::parse(offerFile);
+  NativeOfferAdmission admission(offer.at("policy").dump(),
+    {{offer.at("key_id").get<std::string>(), offer.at("public_pem").get<std::string>()}},
+    offer.at("candidate").get<std::string>());
+  NativeRequestRuntime runtime;
+  runtime.contract = {"/inference", model.adapter.tasks.front(), model.adapterId,
+    model.adapter.descriptorDigest(), nativePlanningDigest("composition"),
+    nativePlanningDigest("task"), "TOKEN_STREAMING", nativePlanningDigest("tokenizer")};
+  runtime.planningCache = catalog.planningCache;
+  NativePreSplitFirstPlacement placement;
+  ndn_service_framework::CollaborationAckClosure closure;
+  closure.requestId = ndn::Name(request.requestId);
+  closure.digest = nativePlanningDigest("fixture-ack");
+  NativeGenerationExecutionContractV1 generation;
+  generation.enabled = true;
+  generation.mode = "TOKEN_STREAMING";
+  generation.tokenInputName = "input_ids";
+  generation.maxGeneratedTokens = 2;
+  generation.eosTokenIds = {1};
+  const auto plan = [&](const NativeGenerationExecutionContractV1& contract,
+                        const std::vector<std::int64_t>& ids, const std::string& expected) {
+    NamedTensor input;
+    input.name = "input_ids";
+    input.elementType = TensorElementType::Int64;
+    input.shape = {1, static_cast<std::int64_t>(ids.size())};
+    input.payload.resize(ids.size() * sizeof(std::int64_t));
+    std::memcpy(input.payload.data(), ids.data(), input.payload.size());
+    NativeApplicationInput application;
+    application.taskName = runtime.contract.taskName;
+    application.inputSchemaDigest = model.adapter.inputSchemaDigest;
+    application.optionsSchemaDigest = model.adapter.optionsSchemaDigest;
+    application.payload = encodeTensorBundle({std::move(input)});
+    constexpr std::uint64_t WIRE_DEADLINE_MS = 2000000000000ULL;
+    const auto encoded = encodeNativeRequestEnvelope(model, application, runtime.contract,
+      request.requestId, request.attempt, WIRE_DEADLINE_MS);
+    NativeRequestOptions options;
+    options.generation = contract;
+    BOOST_CHECK_EXCEPTION(planNativeRequest(runtime, options, *ownedModel, encoded,
+      *catalog.splitter, placement, *preparation, admission, closure, request, WIRE_DEADLINE_MS,
+      nullptr, nullptr, nullptr), std::invalid_argument,
+      [&](const auto& error) { return std::string_view(error.what()).find(expected) !=
+                                    std::string_view::npos; });
+  };
+  // The valid request reaches the next gate. This fixture has no grant client.
+  plan(generation, {0, 15}, "native request runtime/ACK binding is incomplete");
+  auto altered = generation;
+  altered.eosTokenIds = {2};
+  plan(altered, {0, 15}, "request EOS list differs from the frozen stop contract");
+  plan(generation, {16}, "outside the frozen vocabulary bound 16");
+  plan(generation, std::vector<std::int64_t>(31, 2),
+       "prefill plus generation budget exceeds the frozen context limit 32");
+  runtime.planningCache = std::make_shared<NativePreparedPlanningCache>(*catalog.planningCache);
+  plan(generation, {0, 15}, "DI_GGUF_GENERATION_REQUIRES_PREPARED_MODEL");
 
   PreparationSpec preparationSpec;
   preparationSpec.key = "fixture";
