@@ -1,0 +1,55 @@
+# T52 iTiger pre-submit static gate (2026-12-02)
+
+Candidate baseline: `HEAD` at this record plus the tracked branches documented in
+the recipe. This is a **failed/not-passed** gate, not a launch receipt.
+
+## Gate 1 — frozen candidate and launch inputs
+
+- GGUF assets are frozen and sealed at
+  `/project/tma1/ndnsf-di/models/deepseek-v41-flash-1017-gsq-rco-65d53bc8`
+  (248,834,257,920 bytes, six files, manifest/SHA-256 recorded).
+- The llama.cpp reference runner and `ndnsf-di-gguf-runner` are built, but the
+  **installed NDNSF candidate** for the T52 launcher has not been built or
+  installed. No final application/SIF digest, rendered configuration, role/rank
+  plan, or oracle manifest is frozen.
+- **First unclosed boundary: no installed T52 candidate.**
+
+## Gate 2 — execute the actual call chain
+
+Available real evidence:
+
+- `llama-cli` loaded the six-shard model and executed prefill (job 315120).
+- `ndnsf-di-gguf-runner` standard and `--serve` modes executed the real model
+  (jobs 315151, 315186, 315193).
+- NDNSF `GgufServeBackend`, `GgufLogitsRunner` and the registered factory created
+  and executed a real model request through `input_ids`/`logits` bundles
+  (jobs 315205, 315206, 315208, 315214).
+- Real expert slices and three-tier supply were read from shard 2
+  (jobs 315217, 315218, 315219, 315225).
+
+Missing hop:
+
+- The Provider still has no **role/profile Selection path that selects
+  `gguf-llama-serve`**. The probes construct the spec directly; they do not
+  prove `ProviderRoleWorker` → `NativeEpochCoordinator` → requester result
+  consumption for the real model.
+- **First unclosed boundary: Provider role/profile → GGUF runner spec.**
+
+## Gate 3 — all static issues closed
+
+Not satisfied: Gate 1 and Gate 2 have open boundaries. No `sbatch`/`srun` for
+T52 real inference is authorized from this record.
+
+## Resource note
+
+A 2026-12-02 snapshot showed transient free GPUs on some nodes (for example
+2×H100 on itiger01 and 5×RTX6000 on itiger02), but no launch was attempted because
+the static gate is open. GPU availability does not substitute for the missing
+Provider path or installed candidate.
+
+## Next blocking work
+
+1. Wire the Provider role/profile to a `NativeModelRunnerSpec` for
+   `gguf-llama-serve` with an explicit runner/model context, reusing its lease.
+2. Build/install the T52 candidate and freeze its digest/config/oracle.
+3. Re-run the static gate; only then submit the full 40-layer closed PP job.
