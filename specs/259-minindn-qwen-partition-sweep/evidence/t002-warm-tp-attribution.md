@@ -1137,3 +1137,37 @@ Spec 的 SC-003 要求的是同布局的 baseline/candidate 配对，不是跨�
 
 **已完成的三种覆盖了三种根本不同的执行拓扑**（单进程 / 两段流水 / 层内切分），
 缺的 Hybrid 是前两者的组合，不是新的授权形态。
+
+## R2 缺口的独立佐证：Spec 224 遇到过同一问题（本轮）
+
+在 `specs/224-tensor-parallel/evidence/implementation.md` 里找到了同一问题的记录，
+它把结论写得很直接：
+
+> **我不是缺一个配置字段，我是缺两个真实切分出来的 shard 文件。**
+> `artifact_digests_by_role` 是 stage 级产物（一个完整模型）；
+> `rank_artifact_digests_by_role` 是每个 rank 各自的 shard；
+> degree=2 的 TP 必须有后者，且两者内容不同。而这些 digest 必须是真实文件的 digest，不能编造。
+
+以及它的下一步：
+
+> **找到或建立 TP shard 的生产生成入口** —— 不是测试假 digest，而是真实切分
+> `canonical-source.onnx` + `model.onnx_data` 得到两个 rank 的 artifact。
+> 这会用到 `NativeCanonicalOnnxAssembler` 的 TP 分支（已在 `5719a938` 之后验证过产出
+> 58/57 个 entry 文件、64951949 字节）。
+
+### 本轮的核实结果
+
+| 检查 | 结果 |
+| --- | --- |
+| `rank_artifact_digests_by_role` 是否为必需 | ✅ `NativeQwenPlanner.cpp:70-79` 强制 `size() == degree` 且互异 |
+| 是否存在 4 路切分工具 | ❌ `Experiments/` 下无，只有 2 路的既有产物 |
+| `NativeCanonicalOnnxAssembler` 是否含 TP 分支 | ❌ 头文件无 rank/tensor 参数；它按 entry 组装而非按 rank 切分 |
+| Spec 224 是否已解决此问题 | ❌ 它的证据停在同一处：`TP shard 产物 ❌ 缺 per-rank artifact` |
+
+### 结论
+
+**R2 的阻塞与 Spec 224 当年遇到的完全同源，且 Spec 224 也未解决。**这不是本 Spec 的执行
+问题，而是一条尚未建立的能力：把 canonical 模型真实切分成 per-rank artifact 并计算其摘要。
+
+按 Spec 259 的许可条款，R2 记为「缺 per-rank artifact 生产能力」的未完成行，
+**不使用假 digest 或复用 2 路摘要代填** —— 后者会伪造验证。
