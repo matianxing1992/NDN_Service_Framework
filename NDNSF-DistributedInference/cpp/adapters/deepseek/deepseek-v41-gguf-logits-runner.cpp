@@ -3,6 +3,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 
 #include <cerrno>
+#include <csignal>
 #include <fcntl.h>
 #include <cstdio>
 #include <cstring>
@@ -160,6 +161,7 @@ struct GgufServeBackend::Process
   int input = -1;
   int output = -1;
   std::uint32_t contextTokens = 0;
+  bool failed = false;
   std::mutex mutex;
 };
 
@@ -175,6 +177,8 @@ GgufServeBackend::GgufServeBackend(std::string runner, std::string model,
     throw std::invalid_argument("GGUF_SERVE_RUNNER_NOT_EXECUTABLE");
   if (access(model.c_str(), R_OK) != 0)
     throw std::invalid_argument("GGUF_SERVE_MODEL_NOT_READABLE");
+  // A write to a dead runner must become EPIPE, not terminate the Provider.
+  std::signal(SIGPIPE, SIG_IGN);
   int inputPipe[2];
   int outputPipe[2];
   if (pipe2(inputPipe, O_CLOEXEC) != 0 || pipe2(outputPipe, O_CLOEXEC) != 0)
@@ -217,6 +221,8 @@ std::vector<float>
 GgufServeBackend::logits(const std::vector<std::int64_t>& tokens)
 {
   std::lock_guard<std::mutex> lock(m_process->mutex);
+  if (m_process->failed)
+    throw std::runtime_error("GGUF_SERVE_POISONED");
   if (tokens.empty())
     throw std::runtime_error("GGUF_SERVE_TOKENS_EMPTY");
   if (tokens.size() > m_process->contextTokens)
@@ -227,13 +233,17 @@ GgufServeBackend::logits(const std::vector<std::int64_t>& tokens)
     line += std::to_string(token);
   }
   line += '\n';
+  const auto poison = [&] (const char* code) -> void {
+    m_process->failed = true;
+    throw std::runtime_error(code);
+  };
   if (write(m_process->input, line.data(), line.size()) !=
       static_cast<ssize_t>(line.size()))
-    throw std::runtime_error("GGUF_SERVE_WRITE");
+    poison("GGUF_SERVE_WRITE");
   std::uint32_t count = 0;
   if (read(m_process->output, &count, sizeof(count)) != sizeof(count) ||
       count == 0 || count > (1u << 24))
-    throw std::runtime_error("GGUF_SERVE_COUNT");
+    poison("GGUF_SERVE_COUNT");
   std::vector<float> result(count);
   std::size_t offset = 0;
   while (offset < result.size()) {
@@ -242,7 +252,7 @@ GgufServeBackend::logits(const std::vector<std::int64_t>& tokens)
                             offset * sizeof(float),
                           (result.size() - offset) * sizeof(float));
     if (got <= 0)
-      throw std::runtime_error("GGUF_SERVE_READ");
+      poison("GGUF_SERVE_READ");
     offset += static_cast<std::size_t>(got) / sizeof(float);
   }
   return result;

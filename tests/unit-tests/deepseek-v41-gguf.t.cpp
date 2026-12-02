@@ -747,11 +747,33 @@ BOOST_AUTO_TEST_CASE(ServeBackendBoundsContextAndSurvivesSiblingDestruction)
     std::filesystem::perm_options::add);
   const auto model = directory.path("fake.gguf");
   writeFile(model, makeShard({kGate}));
-  GgufServeBackend first(runner.string(), model.string(), 1, 0, 2);
-  GgufServeBackend second(runner.string(), model.string(), 1, 0, 4);
-  BOOST_CHECK_THROW(first.logits({1, 2, 3}), std::runtime_error);
-  BOOST_CHECK_EQUAL(first.logits({1, 2}).size(), 3u);
-  BOOST_CHECK_EQUAL(second.logits({1, 2, 3, 4}).size(), 3u);
+  auto first = std::make_unique<GgufServeBackend>(runner.string(), model.string(), 1, 0, 2);
+  auto second = std::make_unique<GgufServeBackend>(runner.string(), model.string(), 1, 0, 4);
+  BOOST_CHECK_THROW(first->logits({1, 2, 3}), std::runtime_error);
+  BOOST_CHECK_EQUAL(first->logits({1, 2}).size(), 3u);
+  first.reset();
+  BOOST_CHECK_EQUAL(second->logits({1, 2, 3, 4}).size(), 3u);
+}
+
+BOOST_AUTO_TEST_CASE(BrokenServeBackendIsPoisonedAfterFirstFailure)
+{
+  TempDirectory directory;
+  const auto runner = directory.path("dead-server.py");
+  {
+    std::ofstream script(runner);
+    BOOST_REQUIRE(script);
+    script << "#!/usr/bin/env python3\n"
+              "import sys\n"
+              "sys.exit(0)\n";
+  }
+  std::filesystem::permissions(runner, std::filesystem::perms::owner_exec |
+    std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+    std::filesystem::perm_options::add);
+  const auto model = directory.path("fake.gguf");
+  writeFile(model, makeShard({kGate}));
+  GgufServeBackend backend(runner.string(), model.string(), 1, 0, 4);
+  BOOST_CHECK_THROW(backend.logits({1, 2}), std::runtime_error);
+  BOOST_CHECK_THROW(backend.logits({3, 4}), std::runtime_error);
 }
 
 BOOST_AUTO_TEST_CASE(MaterialIndexFileReopensAndRejectsTampering)
