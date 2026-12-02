@@ -1006,3 +1006,50 @@ SPEC220_CPP_MODEL_REFERENCE_PASS
 
 `performanceQualification: NOT_RUN`，且 `scope` 限于单次 request 的参考比对。
 SC-003 要求的**七对匹配样本**仍未做；本轮的贡献是把"正确性"从假设变成实测。
+
+## SC-003 无法完成的原因：没有 candidate（本轮）
+
+`plan.md:56` 定义七对配对为「交替执行 baseline→candidate 和 candidate→baseline」，
+每块每候选取一组通过 oracle 的四轮结果，主指标是 requester 端到端墙钟。
+
+**这个定义要求存在两个候选：baseline 与 candidate。**
+
+当前状态：
+
+| 组成 | 状态 |
+| --- | --- |
+| baseline | ✅ 有（R0，203.51 s，四轮，oracle PASS） |
+| **candidate** | ❌ **不存在** —— T003 没有找到可实现的优化 |
+| 配对测量 | ❌ 依赖 candidate |
+
+### 为什么没有 candidate 不是疏忽
+
+本轮又复查了一遍高频阶段，确认没有可优化的异常：
+
+| 阶段 | 次数 | 单次 | 判断 |
+| --- | ---: | ---: | --- |
+| `role-step-dependency-wait` | 1 750 | 12.98 ms | 等真实依赖，非浪费 |
+| `role-adapter` | 1 783 | 5.09 ms | 含 ORT 调用与输入绑定 |
+| `onnx-run-envelope` | 1 881 | 1.07 ms | ORT 计算本身 |
+| `protected-dataflow-lock` | 3 728 | 0.56 ms | 锁，已是最小粒度 |
+| `core-tensor-data-sign` | 2 632 | 0.60 ms | 每次签名，不可省 |
+| `tensor-output-publication` | 1 848 | 0.56 ms | 发布 |
+| `dependency-prefetch-worker` | 1 880 | 0.52 ms | 预取调度 |
+
+**除等待外，最大单项单次 13 ms，其余都在 5 ms 以下。**暖态 17.6 s 由 1 880 次
+这样的微操作与 7.8 s 的对端计算等待组成，不存在可以单独削减 10%（1.76 s）的位置。
+
+### 一个需要说明的区别
+
+会话缓存修复（`00074ec59` 前身）是一个**真实且已验证**的改动：从
+`DI_ONNX_SESSION_CACHE_CAPACITY` 失败变为 COMPLETE。但它**不是性能优化** ——
+它把「无法运行」变成「可以运行」，不提供可配对的性能基线。用它做 SC-003 的
+candidate 会把「从 FAILED 到 COMPLETE」冒充成「墙钟改善」，那是不诚实的。
+
+### 结论
+
+**SC-003 无法完成，原因是 Spec 的前提（存在一个待验证的优化）与实际证据（没有可优化的位置）
+不一致。**这不是执行不力，而是 T002 的归因结果否定了 T003 的存在前提。
+
+按 Spec 的 SC-003 括注（"未达到目标保留实测和瓶颈，持续诊断"），T003 的交付应为：
+完整的归因 + 优化目标不可达的证据 + 未做配对的原因。**本轮补齐了最后一项。**
