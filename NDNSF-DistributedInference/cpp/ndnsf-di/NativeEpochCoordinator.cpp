@@ -5,6 +5,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/RuntimeTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativePhaseTiming.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-generation-feedback.hpp"
 
 #include <algorithm>
 #include <array>
@@ -26,7 +27,6 @@
 namespace ndnsf::di {
 namespace {
 
-constexpr const char* FEEDBACK_TENSOR = "__ndnsf_token_feedback_terminal";
 constexpr const char* EPOCH_TERMINAL_TENSOR = "__ndnsf_epoch_terminal";
 
 
@@ -317,7 +317,7 @@ isTerminalFeedback(
   const TensorBundle& bundle,
   const std::shared_ptr<NativeWorkStatistics>& workStatistics)
 {
-  return hasTerminalMarker(bundle, FEEDBACK_TENSOR, true, workStatistics);
+  return hasTerminalMarker(bundle, NATIVE_TOKEN_FEEDBACK_TERMINAL, true, workStatistics);
 }
 
 bool
@@ -357,7 +357,7 @@ makeTokenFeedback(std::int64_t token, bool terminal,
   }
   return makeEncodedTensorBundle("token-feedback", {
     NamedTensor{std::move(name), type, {1, 1}, std::move(tokenBytes)},
-    NamedTensor{FEEDBACK_TENSOR, TensorElementType::Bool, {1},
+    NamedTensor{NATIVE_TOKEN_FEEDBACK_TERMINAL, TensorElementType::Bool, {1},
                 {static_cast<std::uint8_t>(terminal ? 1 : 0)}},
   });
 }

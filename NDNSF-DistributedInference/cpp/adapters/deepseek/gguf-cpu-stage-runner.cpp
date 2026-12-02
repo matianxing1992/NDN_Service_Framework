@@ -1,13 +1,16 @@
 #include "gguf-cpu-stage-runner.hpp"
 
+#include "deepseek-v41-gguf-catalog.hpp"
 #include "deepseek-v41-gguf.hpp"
 #include "gguf-cpu-stage.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeModelRunner.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-generation-feedback.hpp"
 
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -80,6 +83,7 @@ public:
     , m_stage(std::make_unique<GgufCpuStage>(spec.ggufPipelineMaterials, m_limits))
     , m_evidence(executionEvidenceFromRunnerSpec(spec, RunnerKind::NativeGgufCpu,
                                                 GGUF_CPU_STAGE_ABI, "cpu", "0"))
+    , m_statePort(ggufPipelineStatePorts(m_role->layerBegin).first.name)
     , m_final(std::any_of(m_role->expectedOutputs.begin(), m_role->expectedOutputs.end(),
                          [](const auto& port) { return port.name == "logits"; }))
   {
@@ -121,6 +125,17 @@ public:
       if (scope == STATE_SCOPE)
         continue;
       for (auto tensor : decodeTensorBundleViews(bundle, ctx.workStatistics)) {
+        if (tensor.name == NATIVE_TOKEN_FEEDBACK_TERMINAL) {
+          const auto edge = ctx.inputEdgesByScope.find(scope);
+          if (m_role->layerBegin != 0 || ctx.inferenceEpoch == 0 ||
+              edge == ctx.inputEdgesByScope.end() || edge->second.operationKind != "TOKEN_FEEDBACK" ||
+              tensor.elementType != TensorElementType::Bool ||
+              tensor.shape != std::vector<std::int64_t>{1} || tensor.payload.size() != 1 ||
+              tensor.payload.front() != 0) {
+            throw std::invalid_argument("GGUF_CPU_RUNNER_FEEDBACK_CONTROL");
+          }
+          continue;
+        }
         const auto name = tensor.name;
         if (!inputs.emplace(name, std::move(tensor)).second)
           throw std::invalid_argument("GGUF_CPU_RUNNER_DUPLICATE_INPUT: " + name);
@@ -162,8 +177,9 @@ public:
     auto next = std::make_unique<GenerationState>();
     next->lineage = lineage;
     next->handle = {m_evidence->providerName, ctx.providerBootId, ctx.sessionId, ctx.role,
-      "ndnsf-resident-state-v1:" + std::to_string(cacheIdentity()) + ":" +
-        std::to_string(ctx.inferenceEpoch), ctx.inferenceEpoch};
+      std::string(GGUF_STATE_HANDLE_PREFIX) + nativePlanningDigest(
+        std::to_string(cacheIdentity()) + ":" + std::to_string(ctx.inferenceEpoch)).substr(7),
+      ctx.inferenceEpoch};
     auto evidence = m_evidence;
     evidence->requestId = ctx.requestId;
     evidence->attemptEpoch = ctx.attemptEpoch;
@@ -253,7 +269,7 @@ private:
     const auto tensors = decodeTensorBundleViews(previous->second, ctx.workStatistics);
     const auto& token = m_state->handle.token;
     if (tensors.size() != 1 ||
-        tensors.front().name != "gguf_state_in." + std::to_string(m_role->layerBegin) ||
+        tensors.front().name != m_statePort ||
         tensors.front().elementType != TensorElementType::UInt8 ||
         tensors.front().shape != std::vector<std::int64_t>{static_cast<std::int64_t>(token.size())} ||
         !std::equal(token.begin(), token.end(), tensors.front().payload.begin(),
@@ -304,6 +320,7 @@ private:
   GgufCpuStageLimits m_limits;
   std::unique_ptr<GgufCpuStage> m_stage;
   std::optional<ExecutionEvidence> m_evidence;
+  std::string m_statePort;
   bool m_final;
   std::unique_ptr<GenerationState> m_state;
   std::optional<ExecutionEvidence> m_lastExecution;
@@ -323,6 +340,18 @@ registerGgufCpuStageBackend(RegistryNativeModelRunnerFactory& factory)
         materials->contract->backendAbi != GGUF_CPU_STAGE_ABI) {
       throw std::invalid_argument("GGUF_CPU_RUNNER_MATERIAL");
     }
+    const auto& role = *materials->contract;
+    const auto [input, output] = ggufPipelineStatePorts(role.layerBegin);
+    const auto hasPort = [](const auto& ports, const auto& wanted) {
+      const auto found = std::find_if(ports.begin(), ports.end(), [&](const auto& port) {
+        return port.name == wanted.name;
+      });
+      return found != ports.end() && found->dtype == wanted.dtype && found->shape == wanted.shape &&
+        std::none_of(std::next(found), ports.end(),
+                     [&](const auto& port) { return port.name == wanted.name; });
+    };
+    if (!hasPort(role.expectedInputs, input) || !hasPort(role.expectedOutputs, output))
+      throw std::invalid_argument("GGUF_CPU_RUNNER_STATE_PORTS");
     return std::make_shared<GgufCpuStageRunner>(spec);
   });
 }

@@ -160,8 +160,11 @@ limits. They constrain the authenticated role and its admitted token prefix.
 The CPU runner accepts native generation epochs and keeps its KV, compressor
 fragments and token history in the Provider. It emits the four typed tensors
 for an intermediate stage or logits for a final stage. Decode requires the
-previous epoch's local state handle. The Requester still needs to seal the
-per-role state pairs for the protected coordinator.
+previous epoch's local state handle. The Requester seals one
+`gguf_state_in.<layer-begin>` and `gguf_state_out.<layer-begin>` pair per role.
+The wire contract declares fixed-size `uint8` ports for these handles. Actual
+handles stay inside the Provider and are absent from inter-stage dependencies.
+Use cached `TOKEN_STREAMING` application options and omit state-port overrides.
 
 The Requester preparation contract uses the same pre-authorized manifest
 digest as the Provider configuration. The Authority must allow that exact

@@ -4131,7 +4131,10 @@ NativeInferenceHandle NativeInferenceClient::requestImpl(
       stream.streamEpoch = 1;
       stream.deadlineEpochMs = operation->wireDeadlineMs;
       if (generationRequested) {
-        auto derived = nativeGenerationFromOptions(input.options, operation->generationId);
+        const bool preparedStatePorts = model.adapterId == "deepseek-v41" &&
+                                        model.modelFormat == "gguf";
+        auto derived = nativeGenerationFromOptions(input.options, operation->generationId,
+                                                   preparedStatePorts);
         if (operation->runtime &&
             !operation->runtime->contract.tokenizerDigest.empty() &&
             derived.tokenizerDigest != operation->runtime->contract.tokenizerDigest)

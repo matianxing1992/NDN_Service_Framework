@@ -1501,11 +1501,21 @@ NativePlannedRequest planNativeRequestImpl(
   ports.placementIdentity.validate();
   if (!ports.enumerate || !ports.proposeRoles)
     throw std::invalid_argument("native strategy ports are incomplete");
+  const bool ggufGeneration = model.descriptor.adapterId == "deepseek-v41" &&
+                              model.descriptor.modelFormat == "gguf";
+  if (ggufGeneration && (!options.generation || !options.generation->enabled || !options.stream)) {
+    throw std::invalid_argument("DI_GGUF_REQUIRES_STREAMING_GENERATION");
+  }
   // The prepared model owns the token, position and context contract. Check
   // it before the Planner admits any offers or allocates a grant.
   if (model.descriptor.adapterId == "deepseek-v41" && options.generation &&
       options.generation->enabled) {
-    if (model.descriptor.modelFormat == "gguf") {
+    if (ggufGeneration) {
+      const auto& generation = *options.generation;
+      if (!generation.stateInputNames.empty() || !generation.stateOutputNames.empty() ||
+          !generation.stateSuccessorMap.empty()) {
+        throw std::invalid_argument("DI_GGUF_GENERATION_STATE_FROM_CATALOG");
+      }
       const auto prepared = runtime.planningCache ?
         runtime.planningCache->validatedTemplate(model, preparedSplitter) : nullptr;
       if (!prepared || !prepared->ggufGeneration()) {
@@ -1954,7 +1964,8 @@ NativePlannedRequest planNativeRequestImpl(
         dependency.consumers = expand(dependency.consumers);
       }
     }
-    if (options.generation) {
+    auto generationContract = options.generation;
+    if (generationContract) {
       if (!options.stream || !options.generation->enabled ||
           options.generation->mode != "TOKEN_STREAMING")
         throw std::invalid_argument("generation requires the authenticated streaming request path");
@@ -1982,7 +1993,13 @@ NativePlannedRequest planNativeRequestImpl(
       // generated per receiving unit instead, with the terminal owner taken from
       // the sealed projection. Refusing that plan here would mean tensor
       // parallelism cannot generate at all, which is the case this records.
-      const auto& generation = *options.generation;
+      auto& generation = *generationContract;
+      if (ggufGeneration) {
+        auto state = deepseek::deepSeekV41PreparedStateContract(candidate, proposal.roles);
+        generation.stateInputNames = std::move(state.stateInputNames);
+        generation.stateOutputNames = std::move(state.stateOutputNames);
+        generation.stateSuccessorMap = std::move(state.stateSuccessorMap);
+      }
       const bool stepPlanV2 = execution.stepPlanVersion == NATIVE_STEP_PLAN_VERSION_V2;
       const bool tensorParallel = !stepPlanV2 && execution.tensorDegree > 1;
       NativeGenerationFeedbackTopology stepFeedback;
@@ -2117,8 +2134,8 @@ NativePlannedRequest planNativeRequestImpl(
     sealing.automaticShapeSeed = encoded.automaticShapeSeed;
     sealing.placementObservationSnapshotDigest =
       context.placementObservationSnapshotDigest;
-    if (options.generation) {
-      sealing.generationContract = *options.generation;
+    if (generationContract) {
+      sealing.generationContract = std::move(*generationContract);
       sealing.generationContract.streamingOperationStride = execution.streamingOperationStride;
     }
     // The sealer consumes this isolated vector synchronously; it never stores

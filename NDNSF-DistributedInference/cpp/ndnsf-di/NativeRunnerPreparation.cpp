@@ -90,7 +90,9 @@ prepareMaintainedNativeRole(const NativeSelectionProjectionV3& projection,
   const auto& deployment = configured->second;
   validateNativeAssembly(role);
   validateNativeOnnxEntrySelection(projection.plan, role);
-  if (projection.plan.modelFormat != "gguf" || projection.canonicalArtifactName.empty() ||
+  // Selection carries the format through the sealed assembly, not the service
+  // plan's descriptive modelFormat field.
+  if (projection.canonicalArtifactName.empty() ||
       role.backend != deployment.backend || role.backendAbi != deployment.backendAbi ||
       role.modelManifestDigest != deployment.modelManifestDigest ||
       role.ggufMaterialIndexDigest != deployment.materialIndexDigest) {

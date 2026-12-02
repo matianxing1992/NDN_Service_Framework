@@ -10,6 +10,8 @@ namespace ndnsf::di {
 
 struct NativeExecutionPlan;
 
+inline constexpr const char* NATIVE_TOKEN_FEEDBACK_TERMINAL = "__ndnsf_token_feedback_terminal";
+
 /** Requester-owned feedback topology derived from admitted v2 step ports. */
 struct NativeGenerationFeedbackTopology
 {

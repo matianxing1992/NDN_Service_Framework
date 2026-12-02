@@ -57,8 +57,10 @@ Available real evidence:
   accepts a Provider-owned lineage and the predecessor handle on decode, and
   packs the stage edge or final logits before committing local state. The
   state owner remains scoped to one request. The installed C++ fixture
-  checked prefill and two decode epochs through that factory on a small
-  two-stage model with the lineage supplied directly to the runner.
+  ran prefill and two decode epochs on a small two-stage model through two
+  native Provider runtimes and epoch coordinators. An in-memory dependency
+  transport carried the activation and feedback bundles. It checked each
+  epoch's logits, sampled tokens, stop propagation and local handle release.
 
 Missing hop:
 
@@ -74,9 +76,10 @@ Missing hop:
   without running an NFD transport or model Repo. This check uses a small
   local fixture and exercises preparation only. The planner checks token
   vocabulary, context and EOS against the same pinned metadata before offer
-  admission. The protected state pairs and recurrent execution remain open.
-- **The first unclosed request boundary is sealing the per-role state pairs
-  for the protected epoch coordinator.**
+  admission. Per-role state pairs come from the selected catalog, are bound
+  into Selection and validated against the generation successor map locally.
+- **The first unqualified request boundary is the installed MiniNDN
+  Request, Selection and Named Data flow with these GGUF runners.**
 
 ## Gate 3 — all static issues closed
 
@@ -92,8 +95,8 @@ Provider path or installed candidate.
 
 ## Next blocking work
 
-1. Bind the sealed Requester roles to epoch execution. Validate the actual
-   cut's carried tensors and state commits over the protected CPU flow. Close
-   the CUDA stage and real device expert-supply path for the mixed candidate.
+1. Run the installed Requester and Providers on a small GGUF candidate over
+   MiniNDN. Validate grant admission, protected tensors and request cleanup.
+   Close the CUDA stage and real device expert-supply path for the mixed candidate.
 2. Build/install the T52 candidate and freeze its digest/config/oracle.
 3. Re-run the static gate; only then submit the full 40-layer closed PP job.

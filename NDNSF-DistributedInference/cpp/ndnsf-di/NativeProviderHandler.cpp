@@ -1,6 +1,8 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderHandler.hpp"
 
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-catalog.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRunnerPreparation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV4.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-io.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-admission.hpp"
@@ -655,15 +657,26 @@ localGenerationStateNames(const NativeSelectionProjectionV3& projection)
                          return tensor.name == name;
                        });
   };
+  const auto& assembly = projection.assemblyContract();
   LocalGenerationStateNames result;
   for (const auto& name : projection.generationContract.stateInputNames) {
-    if (contains(projection.assemblyContract().expectedInputs, name)) {
+    if (contains(assembly.expectedInputs, name)) {
       result.inputs.push_back(name);
     }
   }
   for (const auto& name : projection.generationContract.stateOutputNames) {
-    if (contains(projection.assemblyContract().expectedOutputs, name)) {
+    if (contains(assembly.expectedOutputs, name)) {
       result.outputs.push_back(name);
+    }
+  }
+  if (!assembly.ggufMaterialIndexDigest.empty()) {
+    const auto [input, output] = deepseek::ggufPipelineStatePorts(assembly.layerBegin);
+    const auto pairs = parseNativeStateSuccessorMap(projection.generationContract.stateSuccessorMap);
+    if (result.inputs != std::vector<std::string>{input.name} ||
+        result.outputs != std::vector<std::string>{output.name} ||
+        std::find(pairs.begin(), pairs.end(), std::make_pair(input.name, output.name)) ==
+          pairs.end()) {
+      throw std::invalid_argument("DI_GGUF_GENERATION_STATE_BINDING");
     }
   }
   if (result.inputs.size() != result.outputs.size() ||

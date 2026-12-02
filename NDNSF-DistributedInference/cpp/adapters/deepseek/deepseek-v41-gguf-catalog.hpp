@@ -4,6 +4,9 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-facts.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPreparation.hpp"
 
+#include <string_view>
+#include <utility>
+
 namespace ndnsf::di {
 
 struct NativeAssemblyControl;
@@ -19,6 +22,13 @@ struct GgufPipelineCatalogLayout
   std::string recipeDigest;
   DeepSeekV41GenerationFacts generation;
 };
+
+inline constexpr std::string_view GGUF_STATE_HANDLE_PREFIX = "ndnsf-resident-state-v1:";
+inline constexpr std::int64_t GGUF_STATE_HANDLE_BYTES = GGUF_STATE_HANDLE_PREFIX.size() + 64;
+
+/** The predecessor and successor are opaque Provider-local state references. */
+std::pair<NativeTensorContract, NativeTensorContract>
+ggufPipelineStatePorts(std::uint64_t layerBegin);
 
 /** Identity of the versioned text graph derived from the pinned inventory. */
 std::string

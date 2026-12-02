@@ -2025,6 +2025,7 @@ nativeBuildGgufPipelineCatalogLayout(const NativeJson& root, NativeModelDescript
         "{sessionId}/{producerRole}/{keyScope}/{sequence}",
         0, 0, std::move(names));
       plan.dependencies.back().dependencyId = keyScope;
+      plan.dependencies.back().operationKind = "PIPELINE";
     }
     const auto& budget = candidate.requirementsByRole.at(name);
     const auto peak = budget.estimatedPeakGpuMemoryBytes();
@@ -2049,6 +2050,13 @@ nativeBuildGgufPipelineCatalogLayout(const NativeJson& root, NativeModelDescript
     role.backendAbi = recipe.at("backend_abi").get<std::string>();
     role.expectedInputs = assemblyPorts(inputs);
     role.expectedOutputs = assemblyPorts(outputs);
+    auto [stateInput, stateOutput] = ggufPipelineStatePorts(begin);
+    role.expectedInputs.push_back({stateInput.name, stateInput.dtype, stateInput.shape});
+    role.expectedOutputs.push_back({stateOutput.name, stateOutput.dtype, stateOutput.shape});
+    candidate.roleStateInputsByRole.emplace(name,
+      std::vector<NativeTensorContract>{std::move(stateInput)});
+    candidate.roleStateOutputsByRole.emplace(name,
+      std::vector<NativeTensorContract>{std::move(stateOutput)});
     role.precision = model.descriptor.precision;
     role.quantization = recipe.at("quantization").get<std::string>();
     role.layout = "native";
@@ -2067,6 +2075,14 @@ nativeBuildGgufPipelineCatalogLayout(const NativeJson& root, NativeModelDescript
   NativeRequestPreparation::validateRoles(model, candidate, result.roles);
   control.requireActive();
   return result;
+}
+
+std::pair<NativeTensorContract, NativeTensorContract>
+ggufPipelineStatePorts(std::uint64_t layerBegin)
+{
+  const auto suffix = "." + std::to_string(layerBegin);
+  return {{"gguf_state_in" + suffix, "uint8", {GGUF_STATE_HANDLE_BYTES}, {}},
+          {"gguf_state_out" + suffix, "uint8", {GGUF_STATE_HANDLE_BYTES}, {}}};
 }
 
 } // namespace ndnsf::di::deepseek

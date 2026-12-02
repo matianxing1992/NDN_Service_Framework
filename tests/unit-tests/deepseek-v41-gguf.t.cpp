@@ -1,5 +1,6 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-catalog.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-catalog.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-expert-cache.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-expert-supply.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-logits-runner.hpp"
@@ -13,6 +14,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-swa.hpp"
 #endif
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ModelPreparationCache.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeEpochCoordinator.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderHandler.hpp"
@@ -23,11 +25,13 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeServiceManifest.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-generation-feedback.hpp"
 
 #include <sstream>
 #include <thread>
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "tests/fixtures/spec182/native-model-fixture.hpp"
+#include "tests/fixtures/native-dependency-bus.hpp"
 #include "tests/fixtures/test-resource-paths.hpp"
 
 #include <boost/test/unit_test.hpp>
@@ -39,6 +43,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
@@ -785,7 +790,6 @@ BOOST_AUTO_TEST_CASE(PinnedPipelineMaterialBindsStageGeometryAndTensorContracts)
   role.modelManifestDigest = nativePlanningDigest("fixture-model-root");
   role.maxSourceBytes = 4096;
   NativeSelectionProjectionV3 projection;
-  projection.plan.modelFormat = "gguf";
   projection.canonicalArtifactName = "/requester/model/fixture";
   projection.assembly = role;
   const NativeJson artifact = {{"role", role.selectedRole}, {"kind", "gguf"},
@@ -950,6 +954,22 @@ BOOST_AUTO_TEST_CASE(RequestCatalogSealsGgufStagesUsingOnlyThePinnedMetadataShar
                     weightBytes + catalog.model.canonicalSourceBytes);
   const std::vector<std::string> frontier = {"h.2", "pre_mix.2", "position_ids.2", "input_ids.2"};
   BOOST_CHECK(prepared.candidate.executionPlan.dependencies.front().tensors == frontier);
+  BOOST_CHECK_EQUAL(prepared.candidate.executionPlan.dependencies.front().operationKind, "PIPELINE");
+  const auto state = deepSeekV41PreparedStateContract(prepared.candidate, prepared.roles);
+  const std::vector<std::string> stateInputs{"gguf_state_in.0", "gguf_state_in.2"};
+  const std::vector<std::string> stateOutputs{"gguf_state_out.0", "gguf_state_out.2"};
+  BOOST_CHECK(state.stateInputNames == stateInputs);
+  BOOST_CHECK(state.stateOutputNames == stateOutputs);
+  BOOST_CHECK_EQUAL(state.stateSuccessorMap,
+                    "gguf_state_in.0=gguf_state_out.0,gguf_state_in.2=gguf_state_out.2");
+  for (const auto& role : prepared.roles) {
+    BOOST_CHECK_EQUAL(role.expectedInputs.back().dtype, "uint8");
+    BOOST_CHECK_EQUAL(std::get<std::int64_t>(role.expectedOutputs.back().shape.at(0)),
+                      GGUF_STATE_HANDLE_BYTES);
+    const auto restored = nativeSelectionRoleV3FromJson(nativeSelectionRoleV3ToJson(role),
+                                                        role.selectedRole);
+    BOOST_CHECK(nativeSelectionRoleContractsEqualV3(restored, role));
+  }
   const NativeProviderAssignment assignment{{{"Stage0", "/provider/a"}, {"Stage1", "/provider/b"}}};
   const auto consumer = roleSpecFor(prepared.candidate.executionPlan, "Stage1", "fixture-session",
                                    assignment, "/provider/b", 4);
@@ -1000,12 +1020,19 @@ BOOST_AUTO_TEST_CASE(RequestCatalogSealsGgufStagesUsingOnlyThePinnedMetadataShar
   ndn_service_framework::CollaborationAckClosure closure;
   closure.requestId = ndn::Name(request.requestId);
   closure.digest = nativePlanningDigest("fixture-ack");
-  NativeGenerationExecutionContractV1 generation;
-  generation.enabled = true;
-  generation.mode = "TOKEN_STREAMING";
-  generation.tokenInputName = "input_ids";
-  generation.maxGeneratedTokens = 2;
-  generation.eosTokenIds = {1};
+  const std::string generationId(32, '1');
+  auto applicationOptions = NativeJson{{"useCache", true}, {"outputMode", "TOKEN_STREAMING"},
+    {"maxNewTokens", 2}, {"eosTokenIds", {1}}, {"tokenizerDigest", runtime.contract.tokenizerDigest}};
+  const auto decodeGeneration = [&] {
+    const auto json = nativeCanonicalJson(applicationOptions);
+    return nativeGenerationFromOptions({json.begin(), json.end()}, generationId, true);
+  };
+  const auto generation = decodeGeneration();
+  BOOST_CHECK(generation.stateInputNames.empty());
+  BOOST_CHECK(generation.stateOutputNames.empty());
+  applicationOptions["stateSuccessorMap"] = state.stateSuccessorMap;
+  BOOST_CHECK_THROW(decodeGeneration(), std::invalid_argument);
+  applicationOptions.erase("stateSuccessorMap");
   const auto plan = [&](const NativeGenerationExecutionContractV1& contract,
                         const std::vector<std::int64_t>& ids, const std::string& expected) {
     NamedTensor input;
@@ -1023,6 +1050,7 @@ BOOST_AUTO_TEST_CASE(RequestCatalogSealsGgufStagesUsingOnlyThePinnedMetadataShar
     const auto encoded = encodeNativeRequestEnvelope(model, application, runtime.contract,
       request.requestId, request.attempt, WIRE_DEADLINE_MS);
     NativeRequestOptions options;
+    options.stream.emplace();
     options.generation = contract;
     BOOST_CHECK_EXCEPTION(planNativeRequest(runtime, options, *ownedModel, encoded,
       *catalog.splitter, placement, *preparation, admission, closure, request, WIRE_DEADLINE_MS,
@@ -1033,6 +1061,9 @@ BOOST_AUTO_TEST_CASE(RequestCatalogSealsGgufStagesUsingOnlyThePinnedMetadataShar
   // The valid request reaches the next gate. This fixture has no grant client.
   plan(generation, {0, 15}, "native request runtime/ACK binding is incomplete");
   auto altered = generation;
+  altered.stateInputNames = stateInputs;
+  plan(altered, {0, 15}, "DI_GGUF_GENERATION_STATE_FROM_CATALOG");
+  altered = generation;
   altered.eosTokenIds = {2};
   plan(altered, {0, 15}, "request EOS list differs from the frozen stop contract");
   plan(generation, {16}, "outside the frozen vocabulary bound 16");
@@ -1900,6 +1931,9 @@ BOOST_AUTO_TEST_CASE(CpuStageRunsClosedRangesAndRollsBackAfterOutputFailure)
       {"logits", "float32", {1L, std::string("tokens"), 3L}}} :
       std::vector<NativeAssemblyTensorContractV3>{
         {"h.2", "float32", {std::string("tokens"), 4L, width}}};
+    const auto [stateIn, stateOut] = ggufPipelineStatePorts(begin);
+    role->expectedInputs.push_back({stateIn.name, stateIn.dtype, stateIn.shape});
+    role->expectedOutputs.push_back({stateOut.name, stateOut.dtype, stateOut.shape});
     NativeModelRunnerSpec spec;
     spec.role = roleName;
     spec.backend = role->backend;
@@ -1980,6 +2014,7 @@ BOOST_AUTO_TEST_CASE(CpuStageRunsClosedRangesAndRollsBackAfterOutputFailure)
     ingressState = ingress->stateHandleSnapshot(ctx.sessionId);
     BOOST_REQUIRE(ingressState);
     BOOST_CHECK_EQUAL(ingressState->stateInferenceEpoch, id);
+    BOOST_CHECK_EQUAL(ingressState->token.size(), GGUF_STATE_HANDLE_BYTES);
     ctx.role = "Egress";
     ctx.inputsByScope = std::move(intermediate);
     if (egressState)
@@ -1999,6 +2034,124 @@ BOOST_AUTO_TEST_CASE(CpuStageRunsClosedRangesAndRollsBackAfterOutputFailure)
   BOOST_CHECK(egress->stateHandleSnapshot("session"));
   egress->releaseSessionState("session");
   BOOST_CHECK(!egress->stateHandleSnapshot("session"));
+
+  auto bus = std::make_shared<tests::PartialBus>();
+  auto io = std::make_shared<tests::CancellableBusDependencyIo>(bus);
+  NativeProviderRuntime ingressRuntime(1);
+  NativeProviderRuntime egressRuntime(1);
+  NativeExecutionPlan pipeline;
+  pipeline.roles = {"Ingress", "Egress"};
+  pipeline.dependencies.emplace_back(std::vector<std::string>{"Ingress"},
+    std::vector<std::string>{"Egress"}, "gguf-stage-2", "/ndnsf-di",
+    "{producerProvider}/Stage/{sessionId}/{sequence}", 0, 0,
+    std::vector<std::string>{"h.2", "pre_mix.2", "position_ids.2", "input_ids.2"});
+  pipeline.dependencies.back().operationKind = "PIPELINE";
+  NativeProviderAssignment assignment{{{"Ingress", "/provider"}, {"Egress", "/provider"}}};
+  bindNativeGenerationFeedback(pipeline, {"Egress", {"Ingress"}}, "input_ids",
+                               "/gguf/epoch-request", 1, assignment.providerByRole);
+  const auto configure = [&](NativeProviderRuntime& runtime, std::string role,
+                             std::uint32_t begin, std::uint32_t end) {
+    NativeEpochCoordinatorConfig config{runtime, pipeline, assignment, io};
+    config.sessionId = "gguf-epoch-session";
+    config.requestId = "/gguf/epoch-request";
+    config.lineagePlanDigest = plan;
+    config.role = role;
+    config.localProvider = "/provider";
+    config.maxEpochs = 3;
+    config.eosTokenIds = {1};
+    config.executionDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    config.positionPolicyDigest = nativePlanningDigest("position");
+    config.samplingDigest = nativePlanningDigest("greedy");
+    const auto [stateIn, stateOut] = ggufPipelineStatePorts(begin);
+    config.stateInputNames = {stateIn.name};
+    config.stateOutputNames = {stateOut.name};
+    DecodeStateIdentityV1 binding;
+    binding.modelDigest = nativePlanningDigest("model");
+    binding.graphSemanticDigest = nativePlanningDigest("graph");
+    binding.artifactDigest = nativePlanningDigest("artifact");
+    binding.adapterDigest = nativePlanningDigest("adapter");
+    binding.tokenizerDigest = nativePlanningDigest("tokenizer");
+    binding.runnerDigest = nativePlanningDigest("runner");
+    binding.roleName = role;
+    binding.roleSplitDigest = nativePlanningDigest(role);
+    binding.layerBegin = begin;
+    binding.layerEnd = end;
+    binding.prefixDigest = nativePlanningDigest("prefix");
+    binding.prefixTokenCount = 1;
+    binding.positionDigest = config.positionPolicyDigest;
+    binding.precision = "fp32";
+    binding.layoutDigest = nativePlanningDigest("layout");
+    binding.stateSchemaDigest = nativePlanningDigest("state");
+    binding.stateComponentDigests = {nativePlanningDigest(stateIn.name)};
+    binding.runtimeAbiDigest = nativePlanningDigest(GGUF_CPU_STAGE_ABI);
+    binding.securityDomainDigest = nativePlanningDigest("domain");
+    binding.providerIdentity = config.localProvider;
+    binding.providerBootId = "boot";
+    binding.cacheEpoch = 1;
+    binding.requestId = config.requestId;
+    binding.attemptEpoch = config.attemptEpoch;
+    binding.generationId = "gguf-generation";
+    binding.validate();
+    config.stateIdentityTemplate = std::move(binding);
+    return config;
+  };
+  auto left = configure(ingressRuntime, "Ingress", 0, 2);
+  auto right = configure(egressRuntime, "Egress", 2, 3);
+  const auto leftRunner = create(0, 2, "Ingress");
+  const auto rightRunner = create(2, 3, "Egress");
+  left.prepareRunner = [leftRunner] { return leftRunner; };
+  right.prepareRunner = [rightRunner] { return rightRunner; };
+  const std::int64_t prompt = 2;
+  NamedTensor initial{"input_ids", TensorElementType::Int64, {1, 1},
+                      std::vector<std::uint8_t>(sizeof(prompt))};
+  std::memcpy(initial.payload.data(), &prompt, sizeof(prompt));
+  left.initialInputs["prompt"] = makeEncodedTensorBundle("prompt", {std::move(initial)});
+  std::vector<NativeJson> events;
+  right.eventSink = [&](const auto& payload) {
+    events.push_back(nativeParseJson(std::string(payload.begin(), payload.end())));
+    return true;
+  };
+  std::vector<std::vector<std::uint8_t>> epochLogits;
+  right.resultObserver = [&](const auto&, const ProviderRoleResult& result) {
+    const auto logits = decodeTensorBundleViews(result.outputsByScope.at("logits"));
+    epochLogits.emplace_back(logits.at(0).payload.begin(), logits.at(0).payload.end());
+  };
+  const auto run = [bus](NativeEpochCoordinatorConfig config) {
+    try {
+      return runNativeEpochCoordinator(std::move(config));
+    }
+    catch (...) {
+      bus->cancel(std::current_exception());
+      throw;
+    }
+  };
+  auto leftFuture = std::async(std::launch::async, [&, left = std::move(left)]() mutable {
+    return run(std::move(left));
+  });
+  const auto rightResult = run(std::move(right));
+  const auto leftResult = leftFuture.get();
+  BOOST_CHECK(leftResult.stoppedByUpstream);
+  BOOST_CHECK(!leftResult.finalPayload);
+  BOOST_REQUIRE(rightResult.finalPayload);
+  BOOST_CHECK_EQUAL(leftResult.epochsExecuted, 3u);
+  BOOST_CHECK_EQUAL(rightResult.epochsExecuted, 3u);
+  BOOST_REQUIRE_EQUAL(events.size(), 3u);
+  for (std::size_t epoch = 0; epoch < events.size(); ++epoch) {
+    BOOST_CHECK_EQUAL(events[epoch].at("tokenId").get<std::int64_t>(), 0);
+    BOOST_CHECK_EQUAL(events[epoch].at("tokenEpoch").get<std::size_t>(), epoch + 1);
+  }
+  const auto final = nativeParseJson(
+    std::string(rightResult.finalPayload->begin(), rightResult.finalPayload->end()));
+  BOOST_CHECK(final.at("tokenIds") == NativeJson::array({0, 0, 0}));
+  BOOST_REQUIRE_EQUAL(epochLogits.size(), 3u);
+  for (std::size_t epoch = 0; epoch < epochLogits.size(); ++epoch) {
+    BOOST_REQUIRE_EQUAL(epochLogits[epoch].size(), 3 * sizeof(float));
+    const auto id = epoch == 0 ? 2 : 0;
+    BOOST_CHECK_EQUAL(std::memcmp(epochLogits[epoch].data(), all.logits.data() + id * 3,
+                                  3 * sizeof(float)), 0);
+  }
+  BOOST_CHECK(!leftRunner->stateHandleSnapshot("gguf-epoch-session"));
+  BOOST_CHECK(!rightRunner->stateHandleSnapshot("gguf-epoch-session"));
 
   limits.stateBytes = 1;
   BOOST_CHECK_EXCEPTION(GgufCpuStage(whole, limits), std::runtime_error, [](const auto& error) {
