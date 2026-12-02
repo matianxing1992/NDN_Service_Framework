@@ -158,7 +158,7 @@ tmpfs，itiger11 的该路径位于约 250 GB 的系统盘。
 
 6. **角色预算重绑入口**：`Experiments/TigerCluster/jobs/wan/rebind-role-budget.sbatch`
    `LAYOUT FROZEN_DIR CACHE_ROOT IMAGE OUT_DIR [WEIGHT_GIB]`。它在计算节点上用冻结
-   `pipelines` 的 catalog 与 node-local payload cache 调
+   `pipelines` 的 catalog 与 `/project` 下的 payload 缓存调
    `di-prepare-wan-checkpoint --absolute-roles` 重新生成 `umt5-pp.json`/`dit-pp.json`
    与 `pp-1/pp-50.json`，输出目录可直接作为 `prepare-wan-video-run.py
    --checkpoint-workload` 的候选。用于把按整组件 `initializer_bytes` 虚高的预算

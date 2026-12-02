@@ -4275,7 +4275,8 @@ def test_normalized_wrapper_scopes_actual_cpu_mounts_and_stages_exact_image(node
             assert not any(other['credential_home'] in bind for bind in binds)
     assert not any(config['release']['prefix'] in bind for bind in binds)
     assert not any(key.startswith(('APPTAINERENV_', 'SINGULARITYENV_')) for key in item['host_env'])
-    assert item['host_env']['APPTAINER_CACHEDIR'] == '/tmp'
+    assert item['host_env']['APPTAINER_DISABLE_CACHE'] == 'true'
+    assert 'APPTAINER_CACHEDIR' not in item['host_env']
     assert item['host_env']['APPTAINER_TMPDIR'] == '/tmp'
     assert 'CUDA_VISIBLE_DEVICES=\n' in item['envfile']
     assert 'NDNSF_DEPLOYMENT_ACTOR_ID=p0\n' in item['envfile']

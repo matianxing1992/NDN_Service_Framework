@@ -693,11 +693,12 @@ approval again or hide an exception in a special-case branch.
   Put all TigerCluster caches under the user's owned allocation in `/project`.
   This includes general tool and Apptainer caches, model source and prepared
   caches, Repo storage and caches, and NDNSF-DI Provider material and assembly
-  caches. Configure `APPTAINER_CACHEDIR`, `storage.repo_root` and
-  `storage.cache_root` explicitly under that allocation. Use separate owned
-  directories for each purpose and a combined maximum of **1 TB** for these
-  caches. Check actual quota usage and headroom before large writes and honor
-  any lower available quota.
+  caches. Configure `storage.repo_root`, `storage.cache_root` and, when
+  enabled, `APPTAINER_CACHEDIR` explicitly under that allocation. Disable
+  Apptainer caching for commands that only execute an existing local SIF.
+  Use separate owned directories for each purpose. Limit their combined
+  usage to **1 TB**. Check actual quota usage and headroom before large
+  writes and honor any lower available quota.
   Verify that the actual filesystem is
   disk-backed and has enough capacity; `/tmp` can be RAM-backed on other hosts
   or inside containers. Set `TMPDIR` and explicit build/staging paths accordingly;

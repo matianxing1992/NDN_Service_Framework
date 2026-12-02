@@ -128,7 +128,8 @@ if [ "$gpu_count" -gt 0 ]; then
 fi
 mkdir -p "$scratch/home"
 home_target="/home/$(id -un)"
-export APPTAINER_CACHEDIR=/tmp APPTAINER_TMPDIR=/tmp
+export APPTAINER_DISABLE_CACHE=true APPTAINER_TMPDIR=/tmp
+unset APPTAINER_CACHEDIR
 
 # shellcheck disable=SC2086
 # Do not let host APPTAINERENV_* variables override the isolated HOME/PWD

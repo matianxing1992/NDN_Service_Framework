@@ -30,7 +30,7 @@ def _apptainer_host_environment():
     env = {key: value for key, value in os.environ.items()
            if key in ('PATH', 'LANG', 'LC_ALL', 'TZ') or key.startswith('SLURM_')}
     if env.get('SLURM_JOB_ID'):
-        env.update(APPTAINER_CACHEDIR='/tmp', APPTAINER_TMPDIR='/tmp')
+        env.update(APPTAINER_DISABLE_CACHE='true', APPTAINER_TMPDIR='/tmp')
     return env
 
 
