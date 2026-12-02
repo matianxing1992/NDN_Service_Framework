@@ -144,3 +144,16 @@ The loader accepted the five backbone shards plus the Engram shard-6 link and
 executed prefill. This is a working independent GGUF reference, not an NDNSF
 runner and not a T51 acceptance result. Generation rate is not qualified: the
 run generated one token and the terminal reports 0.0 t/s for generation.
+
+## Native runner prototype (T51 start)
+
+`NDNSF-DistributedInference/cpp/tools/ndnsf-di-gguf-runner.cpp` is a standalone
+native GGUF runner using llama.cpp's C API: load the six-shard model, tokenize a
+prompt, decode greedily through the real `deepseek41` graph and emit generated
+tokens/text. It is deliberately not yet a Provider adapter; role, epoch,
+authorization, result publication and expert lease ownership remain NDNSF work.
+
+It compiled on Tiger against the local b11870 build (`ggml/include` plus
+`include`, shared libraries in `build-cpu/bin`). Its model smoke job was submitted
+but is still pending on Slurm priority at the time of this record; the earlier
+`llama-cli` run is the verified reference for the same weights.
