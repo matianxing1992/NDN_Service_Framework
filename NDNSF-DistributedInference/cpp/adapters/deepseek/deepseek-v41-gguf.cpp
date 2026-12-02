@@ -293,6 +293,35 @@ nativeGgufTensorBytes(GgufTensorType type, const std::vector<std::uint64_t>& sha
                          "GGUF_TENSOR_BYTES_OVERFLOW");
 }
 
+std::vector<std::uint8_t>
+nativeReadGgufTensorRange(const std::filesystem::path& path,
+                          const GgufShardIndex& index,
+                          const std::string& tensorName,
+                          std::uint64_t relativeOffset,
+                          std::uint64_t length)
+{
+  const auto found = std::find_if(index.tensors.begin(), index.tensors.end(),
+    [&](const GgufTensorInfo& tensor) { return tensor.name == tensorName; });
+  if (found == index.tensors.end())
+    fail("GGUF_TENSOR_NOT_FOUND", tensorName);
+  if (relativeOffset > found->dataBytes || length > found->dataBytes - relativeOffset)
+    fail("GGUF_TENSOR_RANGE", tensorName);
+  std::ifstream input(path, std::ios::binary);
+  if (!input)
+    fail("GGUF_OPEN_FAILED", path.string());
+  input.seekg(static_cast<std::streamoff>(found->absoluteOffset + relativeOffset),
+              std::ios::beg);
+  if (!input)
+    fail("GGUF_TENSOR_RANGE", tensorName);
+  std::vector<std::uint8_t> bytes(static_cast<std::size_t>(length));
+  if (length) {
+    input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(length));
+    if (!input)
+      fail("GGUF_TENSOR_READ", tensorName);
+  }
+  return bytes;
+}
+
 const char*
 nativeGgufTensorTypeName(GgufTensorType type) noexcept
 {

@@ -146,6 +146,19 @@ nativeGgufMaterialIndexJson(const std::vector<std::filesystem::path>& shards);
 std::vector<GgufShardIndex>
 nativeReadGgufMaterialIndexFile(const std::filesystem::path& indexFile);
 
+/** Read a bounded byte range inside one named tensor.
+ *
+ * The range is relative to the tensor start and must remain within its declared
+ * `dataBytes`.  This is the read primitive for later selected-expert staging and
+ * block verification; the parser itself never interprets the quantized payload.
+ */
+std::vector<std::uint8_t>
+nativeReadGgufTensorRange(const std::filesystem::path& path,
+                          const GgufShardIndex& index,
+                          const std::string& tensorName,
+                          std::uint64_t relativeOffset,
+                          std::uint64_t length);
+
 /** Official type name for diagnostics and material manifests. */
 const char*
 nativeGgufTensorTypeName(GgufTensorType type) noexcept;

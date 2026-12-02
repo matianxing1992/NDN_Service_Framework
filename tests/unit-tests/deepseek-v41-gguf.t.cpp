@@ -299,6 +299,28 @@ BOOST_AUTO_TEST_CASE(TensorRolesAreGroupedWithoutInferringExecution)
   BOOST_CHECK_GE(document.at("shards").at(0).at("roles").size(), 5u);
 }
 
+BOOST_AUTO_TEST_CASE(TensorRangeReaderIsBounded)
+{
+  TempDirectory directory;
+  const auto path = directory.path("range.gguf");
+  writeFile(path, makeShard({kGate, kEngram}));
+  const auto index = nativeReadGgufShardIndex(path);
+  const auto first = index.tensors[0];
+  {
+    std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+    BOOST_REQUIRE(file);
+    file.seekp(static_cast<std::streamoff>(first.absoluteOffset));
+    const std::string payload = "range-payload";
+    file.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+  }
+  const auto bytes = nativeReadGgufTensorRange(path, index, first.name, 0, 13);
+  BOOST_CHECK_EQUAL(std::string(bytes.begin(), bytes.end()), "range-payload");
+  BOOST_CHECK_THROW(nativeReadGgufTensorRange(path, index, first.name,
+                     first.dataBytes - 1, 2), std::runtime_error);
+  BOOST_CHECK_THROW(nativeReadGgufTensorRange(path, index, "missing", 0, 1),
+                    std::runtime_error);
+}
+
 BOOST_AUTO_TEST_CASE(MaterialIndexFileReopensAndRejectsTampering)
 {
   TempDirectory directory;
