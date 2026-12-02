@@ -136,6 +136,16 @@ nativeGgufShardSha256(const std::filesystem::path& path);
 std::string
 nativeGgufMaterialIndexJson(const std::vector<std::filesystem::path>& shards);
 
+/** Build and validate the cross-shard role material inventory.
+ *
+ * Verifies the frozen DeepSeek metadata (`block_count`) and that every declared
+ * decoder layer has dense, routed-expert and shared-expert tensors, plus the
+ * fixed embedding/output/final-norm/Engram material.  The output is a canonical
+ * role descriptor for T50 preparation; it does not execute a role.
+ */
+std::string
+nativeGgufRoleMaterialIndexJson(const std::vector<std::filesystem::path>& shards);
+
 /** Reopen and fully revalidate a sealed material-index file.
  *
  * Parses the canonical index, rereads every referenced shard from disk, and

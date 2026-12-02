@@ -112,13 +112,13 @@ struct TensorSpec
 std::vector<std::uint8_t>
 makeShard(const std::vector<TensorSpec>& tensors, bool arrayMetadata = false,
           std::uint32_t version = 3, std::uint64_t dataSize = 512,
-          bool duplicateMetadata = false)
+          bool duplicateMetadata = false, std::uint64_t blockCount = 0)
 {
   Bytes bytes;
   bytes.raw("GGUF");
   bytes.u32(version);
   bytes.u64(tensors.size());
-  bytes.u64((arrayMetadata ? 3 : 2) + (duplicateMetadata ? 1 : 0));
+  bytes.u64((arrayMetadata ? 3 : 2) + (duplicateMetadata ? 1 : 0) + (blockCount ? 1 : 0));
   bytes.string("general.alignment");
   bytes.scalar(4, 32);
   bytes.string("split.no");
@@ -133,6 +133,10 @@ makeShard(const std::vector<TensorSpec>& tensors, bool arrayMetadata = false,
   if (duplicateMetadata) {
     bytes.string("split.no");
     bytes.scalar(4, 0);
+  }
+  if (blockCount) {
+    bytes.string("deepseek41.block_count");
+    bytes.scalar(4, static_cast<std::uint32_t>(blockCount));
   }
   for (const auto& tensor : tensors) {
     bytes.string(tensor.name);
@@ -319,6 +323,53 @@ BOOST_AUTO_TEST_CASE(TensorRangeReaderIsBounded)
                      first.dataBytes - 1, 2), std::runtime_error);
   BOOST_CHECK_THROW(nativeReadGgufTensorRange(path, index, "missing", 0, 1),
                     std::runtime_error);
+}
+
+BOOST_AUTO_TEST_CASE(RoleClosureValidatesAllLayersAndEngram)
+{
+  TempDirectory directory;
+  std::vector<TensorSpec> tensors;
+  std::uint64_t offset = 0;
+  const auto add = [&](const std::string& name, GgufTensorType type,
+                       std::vector<std::uint64_t> shape) {
+    tensors.push_back({name, std::move(shape), static_cast<std::uint32_t>(type), offset});
+    offset += nativeGgufTensorBytes(type, tensors.back().shape);
+    offset = (offset + 31) / 32 * 32;
+  };
+  add("token_embd.weight", GgufTensorType::IQ2_XXS, {256});
+  add("output.weight", GgufTensorType::IQ2_XXS, {256});
+  add("output_norm.weight", GgufTensorType::F32, {256});
+  add("per_layer_token_embd.weight", GgufTensorType::IQ4_NL, {32});
+  for (std::uint64_t layer = 0; layer < 40; ++layer) {
+    add("blk." + std::to_string(layer) + ".attn_q.weight",
+        GgufTensorType::IQ2_XXS, {256});
+    add("blk." + std::to_string(layer) + ".ffn_gate_exps.weight",
+        GgufTensorType::IQ2_XXS, {256});
+    add("blk." + std::to_string(layer) + ".ffn_gate_shexp.weight",
+        GgufTensorType::IQ2_XXS, {256});
+    if (layer == 1 || layer == 14)
+      add("blk." + std::to_string(layer) + ".engram_gate.weight",
+          GgufTensorType::IQ2_XXS, {256});
+  }
+  const auto path = directory.path("roles-full.gguf");
+  writeFile(path, makeShard(tensors, false, 3, offset, false, 40));
+  const auto document = ndnsf::di::nativeParseJson(
+    nativeGgufRoleMaterialIndexJson({path}));
+  BOOST_CHECK_EQUAL(document.at("blockCount").get<std::uint64_t>(), 40u);
+  BOOST_CHECK_EQUAL(document.at("shardCount").get<std::uint64_t>(), 1u);
+  BOOST_CHECK_GE(document.at("roles").size(), 126u);
+
+  // Drop one layer's routed-expert tensor and require closure to fail.
+  std::vector<TensorSpec> incomplete;
+  for (const auto& tensor : tensors)
+    if (tensor.name != "blk.7.ffn_gate_exps.weight")
+      incomplete.push_back(tensor);
+  const auto broken = directory.path("roles-broken.gguf");
+  writeFile(broken, makeShard(incomplete, false, 3, offset, false, 40));
+  BOOST_CHECK_EXCEPTION(nativeGgufRoleMaterialIndexJson({broken}),
+    std::runtime_error, [](const std::runtime_error& error) {
+      return std::string(error.what()).rfind("GGUF_ROLE_CLOSURE_MISSING", 0) == 0;
+    });
 }
 
 BOOST_AUTO_TEST_CASE(MaterialIndexFileReopensAndRejectsTampering)

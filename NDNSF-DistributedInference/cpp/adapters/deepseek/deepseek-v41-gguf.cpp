@@ -523,6 +523,9 @@ nativeClassifyGgufTensors(const GgufShardIndex& index)
     } else if (tensor.name.find("engram") != std::string::npos) {
       role.role = "fixed.engram";
       role.kind = GgufTensorRoleKind::ENGRAM;
+    } else if (tensor.name.find("per_layer_token_embd") != std::string::npos) {
+      role.role = "fixed.engram";
+      role.kind = GgufTensorRoleKind::ENGRAM;
     } else if (tensor.name.find("token_embd") != std::string::npos) {
       role.role = "fixed.embedding";
       role.kind = GgufTensorRoleKind::FIXED;
@@ -674,6 +677,102 @@ nativeReadGgufMaterialIndexFile(const std::filesystem::path& indexFile)
   for (const auto& shard : shards)
     result.push_back(nativeReadGgufShardIndex(shard));
   return result;
+}
+
+
+std::string
+nativeGgufRoleMaterialIndexJson(const std::vector<std::filesystem::path>& shards)
+{
+  if (shards.empty())
+    fail("GGUF_ROLE_SHARDS_EMPTY");
+  std::map<std::string, GgufTensorRole> roles;
+  std::map<std::string, std::vector<std::pair<std::string, GgufTensorInfo>>> entries;
+  std::map<std::string, std::uint64_t> roleBytes;
+  std::uint64_t blockCount = 0;
+  for (const auto& path : shards) {
+    const auto index = nativeReadGgufShardIndex(path);
+    const auto block = index.metadata.find("deepseek41.block_count");
+    if (block != index.metadata.end()) {
+      try {
+        std::size_t consumed = 0;
+        const auto value = std::stoull(block->second, &consumed);
+        if (consumed != block->second.size() || value == 0 || value > 1024)
+          fail("GGUF_ROLE_BLOCK_COUNT");
+        if (blockCount != 0 && blockCount != value)
+          fail("GGUF_ROLE_BLOCK_COUNT_MISMATCH");
+        blockCount = value;
+      } catch (const std::runtime_error&) {
+        throw;
+      } catch (...) {
+        fail("GGUF_ROLE_BLOCK_COUNT");
+      }
+    }
+    for (const auto& role : nativeClassifyGgufTensors(index)) {
+      auto& group = roles[role.role];
+      group.role = role.role;
+      group.kind = role.kind;
+      group.layer = role.layer;
+      group.bytes += role.bytes;
+      for (const auto& tensorName : role.tensorNames) {
+        const auto tensor = std::find_if(index.tensors.begin(), index.tensors.end(),
+          [&](const GgufTensorInfo& entry) { return entry.name == tensorName; });
+        if (tensor == index.tensors.end())
+          fail("GGUF_ROLE_TENSOR_MISSING", tensorName);
+        entries[role.role].emplace_back(path.string(), *tensor);
+        roleBytes[role.role] += tensor->dataBytes;
+      }
+    }
+  }
+  if (blockCount == 0)
+    fail("GGUF_ROLE_BLOCK_COUNT_MISSING");
+  for (std::uint64_t layer = 0; layer < blockCount; ++layer) {
+    for (const auto* family : {"dense", "routed_experts", "shared_expert"}) {
+      const auto role = "layer." + std::to_string(layer) + "." + family;
+      if (!roles.count(role))
+        fail("GGUF_ROLE_CLOSURE_MISSING", role);
+    }
+  }
+  for (const auto* fixed : {"fixed.embedding", "fixed.output", "fixed.final_norm",
+                            "fixed.engram"}) {
+    if (!roles.count(fixed))
+      fail("GGUF_ROLE_CLOSURE_MISSING", fixed);
+  }
+  bool hasEngramLayer = false;
+  for (const auto& [role, group] : roles) {
+    if (group.kind == GgufTensorRoleKind::ENGRAM && role.rfind("layer.", 0) == 0)
+      hasEngramLayer = true;
+    if (role.rfind("unclassified.", 0) == 0)
+      fail("GGUF_ROLE_UNCLASSIFIED", role);
+  }
+  if (!hasEngramLayer)
+    fail("GGUF_ROLE_ENGRAM_LAYER_MISSING");
+
+  ndnsf::di::NativeJson document;
+  document["blockCount"] = blockCount;
+  document["roles"] = ndnsf::di::NativeJson::array();
+  for (const auto& [name, group] : roles) {
+    ndnsf::di::NativeJson role;
+    role["bytes"] = roleBytes[name];
+    role["kind"] = nativeGgufTensorRoleKindName(group.kind);
+    role["layer"] = group.layer;
+    role["role"] = group.role;
+    role["tensors"] = ndnsf::di::NativeJson::array();
+    for (const auto& [shard, tensor] : entries[name]) {
+      ndnsf::di::NativeJson entry;
+      entry["bytes"] = tensor.dataBytes;
+      entry["name"] = tensor.name;
+      entry["offset"] = tensor.relativeOffset;
+      entry["shard"] = shard;
+      entry["shape"] = tensor.shape;
+      entry["type"] = nativeGgufTensorTypeName(tensor.type);
+      entry["typeId"] = static_cast<std::uint32_t>(tensor.type);
+      role["tensors"].push_back(std::move(entry));
+    }
+    document["roles"].push_back(std::move(role));
+  }
+  document["schema"] = "ndnsf-di-gguf-role-materials-v1";
+  document["shardCount"] = shards.size();
+  return ndnsf::di::nativeCanonicalJson(document);
 }
 
 } // namespace ndnsf::di::deepseek

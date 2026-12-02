@@ -10,6 +10,19 @@
 int
 main(int argc, char** argv)
 {
+  if (argc >= 3 && std::string(argv[1]) == "--roles") {
+    std::vector<std::filesystem::path> shards;
+    shards.reserve(static_cast<std::size_t>(argc - 2));
+    for (int index = 2; index < argc; ++index)
+      shards.emplace_back(argv[index]);
+    try {
+      std::cout << ndnsf::di::deepseek::nativeGgufRoleMaterialIndexJson(shards) << '\n';
+      return 0;
+    } catch (const std::exception& error) {
+      std::cerr << error.what() << '\n';
+      return 1;
+    }
+  }
   if (argc == 3 && std::string(argv[1]) == "--verify") {
     try {
       const auto shards = ndnsf::di::deepseek::nativeReadGgufMaterialIndexFile(argv[2]);
