@@ -591,8 +591,8 @@ def main():
     if args.generation_timeout_ms is not None and not 0 < args.generation_timeout_ms <= 259200000:
         parser.error('--generation-timeout-ms must be in [1, 259200000]')
     if args.mixed_backend and (not args.slurm_placement or
-                               args.mode not in ('tp', 'pp', 'pp-tp', 'tp-pp')):
-        parser.error('--mixed-backend requires Slurm TP, PP or HYBRID')
+                               args.mode not in ('single', 'tp', 'pp', 'pp-tp', 'tp-pp')):
+        parser.error('--mixed-backend requires Slurm single, TP, PP or HYBRID')
     if args.proportional_layout and (args.checkpoint_workload or args.tile_dit or
                                    args.mode not in ('pp', 'pp-tp')):
         parser.error('--proportional-layout requires a tiny pp or pp-tp fixture without --tile-dit')

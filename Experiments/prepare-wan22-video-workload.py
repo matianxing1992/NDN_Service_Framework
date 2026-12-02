@@ -28,8 +28,6 @@ def main():
                         help='Override the frozen engineering fixture prompt for a new workload')
     parser.add_argument('--negative-prompt', default='blurry')
     args = parser.parse_args()
-    if args.mixed_backend and args.mode == 'single':
-        parser.error('--mixed-backend requires TP, PP or HYBRID')
     if (args.frames <= 0 or args.frames % 4 != 1 or args.steps <= 0 or
             min(args.width, args.height) <= 0 or args.width % 32 or args.height % 32):
         parser.error('require frames=4n+1, positive steps and spatial multiples of 32')
