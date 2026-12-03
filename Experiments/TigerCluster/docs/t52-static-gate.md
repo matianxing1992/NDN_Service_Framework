@@ -30,6 +30,27 @@ Candidate runtime source: `56834a2f`. The full-model launch gate is still open.
   `1.5.3-3.el8` version and binary digest. Both jobs released their scratch.
 - **First unclosed input boundary:** the full six-shard v2 index is being sealed
   in job 315408. Job 315409 depends on it for physical role staging and reopen.
+- The two-stage Slurm renderer passed with the three-layer fixture and the
+  same installed SIF in job 315453. It checked the independently pinned model
+  manifest, tokenizer and input, and obtained both role digests from the
+  native indexer before validating the rendered config with the installed Ops
+  CLI. Job 315452 got through native role planning and stopped at a missing
+  `python-ndn` dependency in its host virtual environment. The retry installed
+  the repository-pinned host requirements from an offline wheelhouse and both
+  preparation jobs released their scratch. The full-weight configuration
+  still needs the completed v2 material index and role inventory.
+- Fixture job 315455 started the Controller, Authority and both Providers. The
+  two original shard closures were staged, reopened and verified. The first
+  Requester Selection reached the Provider, where the renderer's full
+  `/Model/DeepSeekGgufFixture` registry entry was rejected. The native grant
+  loader uses `DeepSeekGgufFixture` for a single-component `/Model/<family>`
+  identity. The renderer now emits that family and retains the Model name in
+  the catalog, service plan and Authority publication source. The failed job
+  reported zero surviving actors and released the role copies.
+- Render job 315456 and its managed deployment job 315458 passed the retry
+  with the same image, three-layer fixture and oracle limits. The deployed
+  configuration SHA-256 was
+  `f97bac398628dea8411b3f45eb65f5820d1eb6a83c173299fee4adc241ee77e1`.
 
 ## Gate 2 — execute the actual call chain
 
@@ -208,6 +229,25 @@ Missing hop:
   its scratch. These measurements cover the expert probe. The installed PP
   roles still need full-model resource and correctness records.
 
+- Job 315458 ran the installed native three-layer PP fixture on `itiger05`
+  with Stage0 on RTX 6000 Ada and Stage1 on CPU with direct reads from the
+  staged files. Both independent requests admitted the grant and committed
+  three epochs. The analytical reference matched every epoch's tokens, logits,
+  cut state, routes and Engram data. The comparison rejected an early EOS,
+  missing epochs, changed protected Data identity, changed logits, missing
+  shared expert data and reordered route IDs. Both requests delivered 6,746
+  Data wire bytes of activations and 4,476 of feedback across the two Providers,
+  excluding the ingress role's final drain marker. Each request recorded
+  53,760 host-to-device bytes and 4,608 device-to-host bytes on Stage0, and
+  73,728 bytes of routed file payload on Stage1. There was no model Repo actor
+  and both Provider receipts recorded zero artifact retrievals. Requester wall
+  times were 0.746 and 0.250 s, with first tokens at 0.611 and 0.110 s from
+  submission. The role copies were 265,440 and 266,144 bytes and took 7.93 and
+  7.61 s including reread. Both role owners released their copies and the final
+  node audit found zero survivors. The receipt is
+  `results/spec273-slurm-pipeline.sexYPdnC/qualification/result.json`.
+  This qualifies the single-node mixed native deployment on the fixture.
+
 - The original metadata shard and all six source headers cover the proposed
   `cut20` geometry with context 64. Stage0/Stage1 each use 60 routed matrices
   from the `IQ1_M`, `IQ2_XXS`, and `IQ2_XS` formats. The largest compressed
@@ -218,6 +258,22 @@ Missing hop:
   formula charges 2,768,920 and 2,703,360 bytes, respectively. These static
   inputs exclude allocations by GGML, CUDA and the process. Bounds and source
   identity are in `results/spec273-pinned-role-index.WC2Q7ieD/cut20-budget-lower-bounds.json`.
+  Summing the routed expert tensor groups in that inventory gives 63,205,539,840
+  and 68,867,850,240 bytes for Stage0 and Stage1. Either expert set alone exceeds
+  one 48 GB RTX 6000 Ada. An 8 GiB encoded-weight limit on each role would bound
+  this part of device residency to 13.6% and 12.5% of the respective routed
+  expert sets. The allocation still needs separate limits for compute buffers
+  and measured host and device peaks.
+
+- The five-token request sends 409,760 tensor bytes at cut 20 in prefill and
+  81,952 bytes on each of two decode epochs before bundle encoding and NDN
+  protection. The calculation includes four 5120-wide float32 hidden streams,
+  four float32 FFN pre-mix values, an int64 position and an int64 token ID for
+  each row. The last Provider samples its local logits and publishes feedback
+  for the next epoch. The 129,280-wide vocab projection, KV, expert weights
+  and Engram rows stay with their owners. The current allocation supervisor
+  starts and verifies Providers in order, so the serving deadline must cover
+  both complete role copies and reopens as well as the requests and closeout.
 
 - Three alternating installed MiniNDN pairs compared `Experimental@8f719e8c`
   with the CPU `56834a2f` candidate. Qwen hybrid ran two 32-token turns in each

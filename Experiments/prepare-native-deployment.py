@@ -137,12 +137,12 @@ print(json.dumps(dict(python=sys.version.split()[0],modules=rows,rootRequiredFor
                               dict(env, HOME=str(root)), root))
 
 
-def run(argv, env, cwd, *, binary=False):
+def run(argv, env, cwd, *, binary=False, seconds=60):
     cleanup = []
     with tempfile.TemporaryFile(dir=str(cwd)) as output, tempfile.TemporaryFile(dir=str(cwd)) as errors:
         try:
             run_finite_application(Path(argv[0]).name, [str(item) for item in argv], errors,
-                cleanup, seconds=60, env=env, stdout=output, cwd=str(cwd))
+                cleanup, seconds=seconds, env=env, stdout=output, cwd=str(cwd))
         except Exception as error:
             errors.seek(max(0, errors.seek(0, os.SEEK_END) - 4000))
             raise ValueError("DEPLOYMENT_INPUT_COMMAND_FAILED {}: {}: {}".format(
@@ -169,7 +169,7 @@ def slurm_image_command(placement, home, argv, read_only=(), *, workdir):
     return [*command, platform["sif"], *argv]
 
 
-def check_slurm_image_inputs(placement, resources, env):
+def check_slurm_image_inputs(placement, resources, env, *, seconds=60):
     """Authenticate the image and its preparation resources before creating keys."""
     platform, release = placement["platform"], placement["release"]
     prefix = Path(release["prefix"])
@@ -179,7 +179,7 @@ def check_slurm_image_inputs(placement, resources, env):
         home = Path(temporary)
         run([sys.executable, validator, "--record", platform["build_record"], "--sif",
              platform["sif"], "--expected-sha256", platform["sif_sha256"],
-             "--purpose", "deployment"], env, home)
+             "--purpose", "deployment"], env, home, seconds=seconds)
         expected = run(slurm_image_command(placement, home, [
             "/bin/cat", prefix / "share/ndnsf/stack-install-manifest.json"
         ], workdir=env["TMPDIR"]), env, home, binary=True)

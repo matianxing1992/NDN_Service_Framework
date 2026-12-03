@@ -306,6 +306,34 @@ copy after owned children exit. A failed copy or reopen prevents Provider
 readiness. Deployments with externally pre-staged directories retain the
 manual per-stage preflight above.
 
+For a two-stage Slurm qualification, render the configuration inside a CPU
+allocation with the installed host Ops CLI and the pinned SIF. Set
+`TMPDIR`, `APPTAINER_TMPDIR` and `APPTAINER_CACHEDIR` to private directories on
+the job's `/tmp` mount. Install the Ops wheel with the pinned host requirements
+in `Experiments/profiles/requirements-cpu-ops-py38.txt`.
+
+```bash
+python3 Experiments/TigerCluster/jobs/spec273/prepare-gguf-pipeline.py \
+  --profile /project/path/to/frozen-profile.json \
+  --output /project/path/to/fresh-deployment \
+  --operator /project/path/to/operator/bin/ndnsf-di
+```
+
+The profile supplies `platform`, `release` and `nodes` from the deployment
+contract, `id`, `model_name`, `source_revision`, `quantization`, `cut`,
+`layer_count`, `request_timeout_ms`, `no_progress_ms` and `storage_budget_bytes`.
+List `Stage0` and `Stage1` in order under `stages`, each with `node`, `budget`,
+and `cpu_limits`. A CUDA stage also declares its allocation `device` and
+`cuda_limits`. In `material`, supply `index`, `inventory`, `metadata`, `pin`,
+`manifest`, `manifest_digest` and `metadata_budget_bytes`. In `workload`,
+supply `tokenizer`, `tokenizer_digest`, `input`, `input_digest` and
+`prompt_tokens`. The `oracle` block supplies geometry and numerical tolerances
+from the independent qualification policy. The renderer binds those checks to
+the actual model, role digests and three required epochs. It writes the
+deployment, native stage plan, oracle policy and `cluster check` receipt in
+the same private output. Apply the [T52 launch gate](../TigerCluster/docs/t52-static-gate.md)
+before submitting a full-model configuration.
+
 ```bash
 DI_NativeRequester --config /absolute/path/to/requester.json --prepare-only
 ```
