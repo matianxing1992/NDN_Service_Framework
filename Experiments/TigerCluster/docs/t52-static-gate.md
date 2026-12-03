@@ -538,3 +538,23 @@ installed application source, published the fixed assignments under that
 component, matched all six fixture epochs and released all ten processes
 without forced cleanup. The failed deployment evidence is saved under
 `results/spec273-rtx5000-two-node.O4SK352q/full-runtime/`.
+
+The retry review admits render 315533 with application SIF
+`f285defc1c546aeb162ff67a41239a23c9bf4fa1c2bc5a82f8530843f3c43d8d`
+and the same installed Ops wheel. Its configuration seal is
+`sha256:ef64ded805b1481d3a56b67e0888023692b8fbf84ecf480c109c7e8d8a723913`.
+The render passed the native catalog and cluster checks and released its
+scratch. It selects one RTX 6000 Ada on each of `itiger03` and `itiger06`,
+with the identical per-node and per-role budgets. The profile delta is
+the deployment identity, node addresses, GPU type and path-safe label.
+The physical role ranges, six-source material pin, shard names and byte
+closures match the original gate. The role artifacts and Producer names
+are resealed and matched to the new comparison policy.
+
+The comparison policy for that deployment is
+`sha256:634187e93d61fd74c10963994fbf112c49876e73c88994c05bccfebe508407ab`.
+Only its candidate `participants` differ from the pinned CPU reference
+policy. The independent runner uses the same model digest, revision,
+tokens, context, cut and exact three epochs. The native comparator binds
+the independent capture to the same model and checks the new candidate
+participant identities separately, with the original numerical tolerances.
