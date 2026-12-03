@@ -305,6 +305,23 @@ Missing hop:
   starts and verifies Providers in order, so the serving deadline must cover
   both complete role copies and reopens as well as the requests and closeout.
 
+- Timed managed GGUF deployments sample Linux `read_bytes` and `VmHWM` from
+  each admitted native Provider. The role receipt identifies the process and
+  clock domain. Match that domain to the role's native request statistics and
+  bracket each request with adjacent samples. Report bounds on block reads per
+  generated token when the sampling intervals overlap request boundaries.
+  The counters include block I/O from the whole Provider process, so use the
+  routed weight payload and cache counters to explain the weight path. Keep the
+  initial staging reads separate. Slurm step `MaxDiskRead` includes bootstrap
+  and image activity. Use the same role's Slurm `MaxRSS` and `gres/gpumem` as
+  step high-water observations, alongside the runner's managed buffer peaks.
+  The host deployment suite passed 969 tests, including real process ownership
+  sampling and stale PID proof rejection. The Ops wheel
+  `sha256:ae70c89f95fba9e0a8d5d5c636809f0bedfbbe93d6426305e070d25f34c04e5e`
+  ran from isolated installed environments locally and on iTiger. Fixture
+  jobs 315467 and 315468 depend on the new application image's installed entry
+  check and will exercise sampling on the managed CUDA and CPU roles.
+
 - Three alternating installed MiniNDN pairs compared `Experimental@8f719e8c`
   with the CPU `56834a2f` candidate. Qwen hybrid ran two 32-token turns in each
   boot and passed the unsplit reference. Wan PP passed the native video oracle

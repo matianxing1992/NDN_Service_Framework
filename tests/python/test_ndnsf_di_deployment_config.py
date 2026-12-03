@@ -5496,6 +5496,35 @@ def _role_environment(monkeypatch, args, role_id):
         monkeypatch.setenv(key, value)
 
 
+def test_gguf_process_samples_exclude_unowned_pid(ops, tmp_path):
+    node = importlib.import_module('_spec217_ops.node')
+    processes = importlib.import_module('_spec217_ops.processes')
+    env = dict(os.environ, NDNSF_DEPLOYMENT_ACTOR_ID='stage0',
+               NDNSF_DEPLOYMENT_BOOT_ID='sampling-test', NDNSF_DEPLOYMENT_CONFIG_SHA256='1' * 64)
+    with subprocess.Popen(['/bin/sleep', '30'], env=env, start_new_session=True) as child:
+        try:
+            proof = processes.process_identity(child.pid)
+            path = tmp_path / 'provider.jsonl'
+            series = dict(file=str(path), count=0, error=None)
+            state = {'gguf_process_samples': series}
+            node._append_gguf_process_sample(state, proof)
+            node._append_gguf_process_sample(state, proof)
+            first, second = [json.loads(line) for line in path.read_text().splitlines()]
+            assert series['count'] == 2 and series['error'] is None
+            boot_id = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+            assert series['clockDomain'].startswith(f'linux-monotonic:{boot_id}:')
+            assert 0 < first['steadyNs'] < second['steadyNs']
+            assert 0 <= first['readBytes'] <= second['readBytes']
+            assert 0 < first['peakRssBytes'] <= second['peakRssBytes']
+
+            node._append_gguf_process_sample(state, dict(proof, start_ticks=proof['start_ticks'] + 1))
+            assert series['count'] == 2
+            assert series['error'] == 'Provider process ownership could not be verified'
+        finally:
+            child.terminate()
+            child.wait(timeout=5)
+
+
 @pytest.mark.parametrize('mode', ['verified', 'mismatched-reopen', 'copy-failed', 'cancelled',
                                  'already-owned'])
 def test_container_provider_stages_verifies_and_releases_gguf(node_container, monkeypatch, mode):

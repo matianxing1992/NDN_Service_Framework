@@ -23,12 +23,13 @@ from .container import (gguf_job_tmp, gguf_staging_inputs, gpu_slots, load_froze
                         stage_gguf_material, step_visibility)
 from .deployment_config import (REPO_MANIFEST_BENCHMARK_OPTIONS, _check_installed_files,
                                 _identifier, _name, _read_json)
-from .processes import write_json
+from .processes import owned_state, write_json
 
 
 _CANCEL_CHECK_INTERVAL = 1.0
 _ROUTE_READBACK_ATTEMPTS = 20
 _ROUTE_READBACK_INTERVAL = 0.1
+_GGUF_SAMPLE_INTERVAL = 0.25
 
 
 def _receipt(state, target):
@@ -44,6 +45,8 @@ def _receipt(state, target):
                    host_audit='UNKNOWN')
     if 'requester_edge' in state:
         payload['requester_edge'] = state['requester_edge']
+    if 'gguf_process_samples' in state:
+        payload['gguf_process_samples'] = state['gguf_process_samples']
     write_json(target, payload)
     return payload
 
@@ -138,6 +141,45 @@ class _ContainerChild:
 
     def wait(self, timeout=None):
         return self.child.wait(timeout=timeout)
+
+
+def _append_gguf_process_sample(state, proof):
+    """Sample the admitted native Provider rather than its staging or image helpers."""
+    series = state['gguf_process_samples']
+    if series['error']:
+        return
+    ownership = owned_state(proof)
+    if ownership == 'UNKNOWN':
+        series['error'] = 'Provider process ownership could not be verified'
+    if ownership != 'RUNNING':
+        return
+    proc = Path('/proc') / str(proof['pid'])
+    try:
+        if series['count'] == 0:
+            # Match NativeWorkStatistics' Linux clock domain so the samples can
+            # bound native request windows on this node.
+            boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+            offsets = Path('/proc/self/timens_offsets').read_text().splitlines()
+            seconds, nanos = next(line.split()[1:] for line in offsets
+                                  if line.split()[:1] == ['monotonic'])
+            series['clockDomain'] = f'linux-monotonic:{boot}:{int(seconds)}:{int(nanos)}'
+        io = dict(line.split(':', 1) for line in (proc / 'io').read_text().splitlines())
+        time_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+        rss = next(line.split()[1] for line in (proc / 'status').read_text().splitlines()
+                   if line.startswith('VmHWM:'))
+        if owned_state(proof) != 'RUNNING':
+            return
+        sample = dict(steadyNs=time_ns, readBytes=int(io['read_bytes']),
+                      peakRssBytes=int(rss) * 1024)
+        mode = 'a' if series['count'] else 'x'
+        with Path(series['file']).open(mode) as out:
+            out.write(json.dumps(sample, sort_keys=True) + '\n')
+        series['count'] += 1
+    except FileNotFoundError:
+        if owned_state(proof) == 'RUNNING':
+            series['error'] = 'Provider process accounting is unavailable'
+    except (OSError, ValueError, KeyError, StopIteration) as error:
+        series['error'] = str(error) or type(error).__name__
 
 
 def _inspect_container_install(args, config, by_kind, state, root, env, guard):
@@ -431,6 +473,8 @@ def run_role(args):
         started = time.monotonic()
         container_children = []
         gguf_owner = None
+        sample_proof = None
+        next_sample = started
         deadline = started + args.timeout
         stopping = False
         ready = False
@@ -624,6 +668,12 @@ def run_role(args):
                     launch_options['log_root'] = log_root
                 child, row = cluster._spawn(state, root, role_id, kind, argv, env, guard,
                                             **launch_options)
+                if gguf_owner is not None and state['runtime_timing']:
+                    sample_proof = row['proof']
+                    state['gguf_process_samples'] = dict(
+                        file=str(root / 'gguf-provider-resources.jsonl'),
+                        pid=sample_proof['pid'], startTicks=sample_proof['start_ticks'],
+                        intervalSeconds=_GGUF_SAMPLE_INTERVAL, count=0, error=None)
             if kind == 'requester':
                 state['requester'] = {'completion': 'RUNNING', 'exit_code': None}
                 # Requester is a finite command, not a serving actor. Its native
@@ -633,6 +683,10 @@ def run_role(args):
             while kind != 'nfdc':
                 guard()
                 code = child.poll()
+                now = time.monotonic()
+                if sample_proof and code is None and now >= next_sample:
+                    _append_gguf_process_sample(state, sample_proof)
+                    next_sample = now + _GGUF_SAMPLE_INTERVAL
                 if kind == 'nfd' and not ready:
                     try:
                         info = Path(node['nfd']['socket']).lstat()
@@ -676,6 +730,8 @@ def run_role(args):
         finally:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
             try:
+                if sample_proof:
+                    _append_gguf_process_sample(state, sample_proof)
                 close_error = None
                 cleanup_errors = []
                 try:
