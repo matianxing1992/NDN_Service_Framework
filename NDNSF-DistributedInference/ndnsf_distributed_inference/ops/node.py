@@ -781,6 +781,12 @@ def run_role(args):
         except (Exception, KeyboardInterrupt) as error:
             state['execution'] = 'INTERRUPTED' if stopping else 'FAILED'
             if state.get('gguf_staging', {}).get('status') == 'STAGING':
+                # Preserve the fact that the terminal state was reached while
+                # material transfer/reopen was still in progress.  The status
+                # follows the run outcome for compatibility, but the boundary
+                # and failure must remain visible to the next diagnostic.
+                state['gguf_staging']['phase'] = 'STAGING'
+                state['gguf_staging']['outcome'] = state['execution']
                 state['gguf_staging']['status'] = state['execution']
             if not (stopping and ready and kind not in ('requester', 'nfdc')):
                 state['failure'] = str(error) or type(error).__name__
