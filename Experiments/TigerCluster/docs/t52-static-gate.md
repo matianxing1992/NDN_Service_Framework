@@ -28,8 +28,24 @@ Candidate runtime source: `56834a2f`. The full-model launch gate is still open.
   Both used the pinned five input tokens. Job 315449 had stopped at the
   Apptainer version check. The retry checked the exact build record's packaged
   `1.5.3-3.el8` version and binary digest. Both jobs released their scratch.
-- **First unclosed input boundary:** the full six-shard v2 index is being sealed
-  in job 315408. Job 315409 depends on it for physical role staging and reopen.
+- Job 315408 produced a complete first-pass v2 index. The installed indexer
+  reopened it after matching all six file lengths and SHA-256 sums to the fixed
+  source manifest. It derived 126 inventory groups covering all 40 layers.
+  The canonical index pin is
+  `sha256:cbf782436715d072fcb12752ab55662848fd0053db7a840c1d3dcd0ac8a13071`.
+  The index and inventory were published together and their file digests were
+  verified on iTiger. Job 315408 then ended by signal during the redundant
+  second scan and logged scratch removal. Its dependent job 315409 was
+  cancelled. The first unclosed material boundary is full-size staging and
+  fresh native reopen with the new SIF. Jobs 315469 and 315470 cover the
+  `[0,20)` and `[20,40)` role closures respectively.
+  The local installed indexer read the real metadata and both sealed indexes
+  with the proposed 64 MiB metadata budget. It planned 189,873,564,704 bytes
+  for Stage0 and 138,238,967,104 bytes for Stage1. The Stage0 closure includes
+  Engram. Both closures include the metadata shard and two intersecting weight
+  shards. Cut 24 failed at compressed KV dependency `20 -> 24`, and a 16 MiB
+  metadata budget failed at the material index. The local receipts are in
+  `results/spec273-pinned-role-index.WC2Q7ieD/`.
 - The two-stage Slurm renderer passed with the three-layer fixture and the
   same installed SIF in job 315453. It checked the independently pinned model
   manifest, tokenizer and input, and obtained both role digests from the
