@@ -688,3 +688,23 @@ the alternative path without reproducing the failed placement. The new
 Ops wheel `sha256:3304cf72d5fc71822a1809c9309d40ee14642aeb7700891944b51d184d0b52c6`
 changes only the allocation module and its wheel record. Keep the
 installed, two-node fixture as the next check for this wheel.
+
+All 971 host deployment tests passed. The installed wheel rendered
+the two-node fixture in job 315585. Before its allocation started,
+`itiger07` assigned all its GPUs to other jobs and Slurm forecast a
+start beyond the fixture owner's time limit. The operator cancelled
+pending job 315588 and verified that no allocation had started. To
+exercise the wheel in that scheduler window, render 315589 placed
+the original small workload on two distinct RTX 5000 Ada GPUs on
+`itiger08`, with an eight-CPU allocation. It kept the same application
+SIF, model, prompt and independent oracle.
+
+Job 315591 completed in 2 min 16 s. Both installed CUDA Providers
+used CPUs from the same allocated pool as the CPU-bound services
+and each received a disjoint two-CPU subset. The GPU UUIDs were distinct.
+The independent comparator matched all six epochs over two requests
+taking 0.890 s and 0.253 s. The Providers released their staged
+material and the final host audit reported ZERO. See
+`results/spec273-rtx5000-two-node.O4SK352q/ops-cpu-pool.GRji8t95/single-node.9vri61fp/fixture-315589/`.
+This evidence covers the installed step binding and small workload on
+one node. The full-model two-node qualification remains open.
