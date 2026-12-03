@@ -218,6 +218,14 @@ Missing hop:
   expected missing-model rejection through the native entry point. The job
   then removed its private scratch. The full-weight reference captures are
   still pending.
+- The reference launcher now binds that build receipt to the exact T52 oracle
+  policy. Its source preflight admitted the six expected real filenames and
+  248,834,257,920 bytes on iTiger. A local six-file fixture exercised copying
+  and hashing in one pass, the private Engram shard link, the revision check
+  and same-length corruption rejection. The launcher verifies the recorded
+  reference executable, SIF and libraries before starting the C++ entry point.
+  It exports the raw capture and qualifies the receipt only after three epochs.
+  The invocation is in the [model recipe](../../recipes/deepseek-v41-flash-1017-gguf.md#runner-tokenlogits-mode).
 - The GGUF stage now emits request-owned cache, payload transfer, managed
   device buffer and stage timing observations. The installed CPU MiniNDN
   fixture verified these counters in each role and matched its three epochs

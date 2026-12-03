@@ -640,6 +640,27 @@ CPU scheduler fixture exercises strided route IDs, actual gather inputs,
 prefill and two decode epochs, and rejects an incomplete layer set.
 Full-model captures and comparisons remain open.
 
+After the T52 gate, use the managed reference launcher inside a CPU Slurm
+allocation. Pass the same `oracle-policy.json` as the comparator and the build
+receipt from the pinned CPU reference. Allocate RAM for the 248.84 GB model
+and its work buffers, and time for staging before inference.
+
+```bash
+python3 Experiments/TigerCluster/jobs/spec273/run-gguf-reference.py \
+  --policy "$deployment/oracle-policy.json" --model "$model_root" \
+  --reference-build "$reference_build_receipt" --apptainer "$apptainer" \
+  --output "$fresh_reference_output"
+```
+
+The launcher verifies the native executable and its recorded SIF and libraries.
+It checks the independent model manifest against the policy and streams each
+original file once from project storage into the job's private NVMe, hashing
+the bytes it copies. It creates the sixth-shard link inside the owned staging
+directory and mounts the staged model read-only for the C++ process. The
+exported `oracle/` is the comparator input. `reference.json` binds the model,
+policy and binary identities, separates staging from execution time and records
+scratch cleanup. A short or failed capture cannot yield this success receipt.
+
 For a deployed GGUF candidate, enable `capture-complete-kv-state` and
 `capture-logits-output` in the existing Provider diagnostics. Use
 `h.20,pre_mix.20` on the ingress stage and `logits` on the terminal stage
