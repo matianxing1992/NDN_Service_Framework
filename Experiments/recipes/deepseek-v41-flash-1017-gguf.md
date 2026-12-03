@@ -329,7 +329,10 @@ and equals signs. Tensor encodings still come from the authenticated GGUF
 inventory.
 List `Stage0` and `Stage1` in order under `stages`, each with `node`, `budget`,
 and `cpu_limits`. A CUDA stage also declares its allocation `device` and
-`cuda_limits`. In `material`, supply `index`, `inventory`, `metadata`, `pin`,
+`cuda_limits`. In the 1017 cut-20 profile set Stage0's
+`layer_workspace_bytes` to 167,772,160 (160 MiB). This limit covers the
+full Q5_K projection, selected Engram rows and the CPU graph plan on
+layers 1 and 14. In `material`, supply `index`, `inventory`, `metadata`, `pin`,
 `manifest`, `manifest_digest` and `metadata_budget_bytes`. In `workload`,
 supply `tokenizer`, `tokenizer_digest`, `input`, `input_digest` and
 `prompt_tokens`. The `oracle` block supplies geometry and numerical tolerances

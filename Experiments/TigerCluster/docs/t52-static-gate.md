@@ -558,3 +558,44 @@ policy. The independent runner uses the same model digest, revision,
 tokens, context, cut and exact three epochs. The native comparator binds
 the independent capture to the same model and checks the new candidate
 participant identities separately, with the original numerical tolerances.
+
+Deployment 315535 verified both full role closures and published the
+fixed role assignments using the corrected label. Stage0 entered the
+prefill computation and failed at `GGUF_CPU_ENGRAM_WORKSPACE`. Neither
+role committed an epoch. The setup recorded 2,364.87 s and 2,501.97 s
+for the two role copies and independent reopens. Both final node audits
+reported zero actors and both role copies were released.
+
+The sealed index has a 108,134,400 B Q5_K projection and an 81,920 B
+F32 gate at each of Engram layers 1 and 14. The 64 MiB Stage0
+`layer_workspace_bytes` limit could never admit even the projection.
+A local sizing probe replayed the production ggml graph and workspace
+calculation with eight threads. Including the block scratch, token
+buffers, graph metadata and plan workspace, it measured 113,680,448 B
+for one row, 114,545,216 B for five, and 127,300,512 B for all 64.
+An installed native five-row probe with the compact authenticated
+Engram fixture and original projection passed at 160 MiB. The four
+rows with an independent reference remained within 1.50e-6 absolute
+error. The five-row probe exercised the operator capacity, and the
+eight-thread sizing used the actual full-model tensor geometry.
+
+The next profile admits a 160 MiB Stage0 layer workspace within the
+64 GiB host allocation. The static scan of other fixed allocations
+found at most 90,496,256 B of attention weights, 10,813,440 B of
+indexer weights, 10,619,392 B of compressor weights, and 24,330,240 B
+of shared expert weights per layer. The terminal projection is
+455,065,600 B. These counts exclude the graph and live activation
+overhead, which remains subject to the existing per-operator bounds.
+Raw accounting, logs, and the exact Engram sizing receipt are under
+`results/spec273-rtx5000-two-node.O4SK352q/full-runtime-315533/`.
+
+The retry review admits render 315566 with Ops configuration
+`sha256:4673ee27448c538fe16d0e713066739d318daaf73cacad4846a5a91d1a35d7ee`
+and candidate oracle
+`sha256:816ecfd1f116289032c86c6a5706a9555e50338b46762b1b1930d6bd7f4b9d0a`.
+The native plan recomputed both role artifact identities. The service
+manifest carries the verified per-role CPU limits, the six-file material
+pin and the same authorized source-file mode. The CPU reference policy
+still matches all fields other than candidate participants. The released
+render keeps the verified SIF and Ops wheel, with one RTX 6000 Ada and
+64 GiB of RAM requested per node on `itiger03` and `itiger06`.
