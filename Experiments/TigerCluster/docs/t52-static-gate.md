@@ -667,3 +667,24 @@ budget. A read of 64 MiB from the same offset on `itiger02` finished
 in 0.118 s. The staging counters and read probes locate the stall before
 the model runner. The underlying storage or network cause remains
 unresolved and neither GPU deployment has passed qualification.
+
+Both SIF copies eventually completed in deployment 315581. After NFD,
+Controller and Authority reached readiness, Slurm rejected GPU step
+`315581.16` with `Unable to layout tasks on given cpus` under
+`--cpu-bind=threads`. Stage0 had no Provider receipt or committed
+material. Both node audits reported ZERO and the owned services exited
+without forced cleanup. Deployment 315568 remains active on its frozen
+Ops wheel.
+
+The corresponding scheduler-launch code and tests are absent on
+`origin/KVCache@8027f6c6b5e9c339e809da24a85661c183cbb421`.
+The NDNSF allocation owner now delegates the GPU step's CPU pool to its
+Slurm cgroup. The container launcher applies the existing role partition
+to that pool. Job 315583 observed the same 16 CPUs for a CPU step using
+thread binding and a GPU step using `--cpu-bind=none`. The role could
+restrict its mask to the same eight CPUs and the GPU remained visible.
+The old GPU layout also passed in that allocation, so the probe verifies
+the alternative path without reproducing the failed placement. The new
+Ops wheel `sha256:3304cf72d5fc71822a1809c9309d40ee14642aeb7700891944b51d184d0b52c6`
+changes only the allocation module and its wheel record. Keep the
+installed, two-node fixture as the next check for this wheel.

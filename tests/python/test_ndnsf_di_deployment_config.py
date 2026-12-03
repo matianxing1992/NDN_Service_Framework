@@ -6223,6 +6223,7 @@ def test_resident_cpu_partition_uses_observed_ids_and_preserves_gpu_overlap(node
         assert container.role_cpu_affinity(config, node, actor, None, {32}) == {32}
         step = allocation.step_arguments(config, actor, {'devices': [{'uuid': 'GPU-aaaa-bbbb'}]})
         assert '--overlap' in step and '--gpus-per-node=1' in step
+        assert [arg for arg in step if arg.startswith('--cpu-bind=')] == ['--cpu-bind=none']
 
 
 def test_slurm_cpu_budget_reserves_managed_forwarder(ops, deployment):
