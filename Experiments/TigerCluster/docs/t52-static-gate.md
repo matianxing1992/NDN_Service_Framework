@@ -623,3 +623,31 @@ covering all 40 layers and both Engram layers. The logical context is
 The job released its private NVMe copy. The reference and its receipt
 are in `results/spec273-rtx5000-two-node.O4SK352q/full-runtime-315566/`.
 The slow reference job 315503 was cancelled after this verification.
+
+Deployment 315568 reached Stage0 staging on `itiger03` at 22:40 CST.
+Between roughly 22:48 and 22:53 its Slurm step advanced from 3.66 GB to
+3.85 GB written. At that rate the remaining Stage0 copy alone exceeds
+the 02:58 job deadline, before the separately started Stage1 copy.
+A scoped sample of the native index process recorded blocked file I/O
+and 3.64 GB of writes on the allocation's NVMe mount. The step had used
+only 14 seconds of CPU. This boundary is material transfer before
+Provider readiness. The sample does not identify which storage service
+caused the wait. A follow-up render on the same host also stalled during
+startup. The original deployment remains active during recovery.
+
+Render 315579 completed on `itiger02` in 29 seconds and released its
+scratch. It admits one RTX 5000 Ada per node on `itiger07` and
+`itiger08`, where deployment 315505 previously copied and independently
+reopened the same role closures. That run took 4,013.48 s and 369.65 s
+for Stage0 and Stage1, respectively. The new Ops seal is
+`sha256:18ee719f5f2b932be76a9e991b1ff33b016dc9edc6eec4a37dfdfea7d83ba2d7`
+and the candidate oracle is
+`sha256:2ca660133efabf5a9ec3fa6303be902f0962bad6593146ba4a13e41cb1966662`.
+The profile comparison found only the deployment identity, node
+endpoints and requested GPU model changed. The same application SIF,
+Ops wheel, path-safe label, role artifact digests and 160 MiB Stage0
+layer workspace remain pinned. The participant identities were rebound
+to the new deployment and the remaining policy fields still match reference
+315512. The native plan recomputed the same cut and byte closures, and
+the catalog, manifest and artifact names agree. Keep every acceptance
+check, including the two real requests and the nonforced cleanup.
