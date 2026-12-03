@@ -56,6 +56,19 @@ class DeploymentSchedulerTest(unittest.TestCase):
                      if submitted is None else submitted)
         return f'{job}|{uid}|{comment}|{state}|0:0|node-a|{name}|{submitted}\n'
 
+    def test_live_queue_row_survives_accounting_outage(self):
+        self.queue = self.queue_row()
+        def runner(command, **options):
+            if command[0] == 'sacct':
+                return subprocess.CompletedProcess(command, 1, stdout='',
+                                                   stderr='sacct unavailable')
+            return self.runner(command, **options)
+        self.adapter.runner = runner
+        status = self.adapter.deployment_status(self.reference, timeout=1)
+        self.assertEqual(status['status'], 'ACTIVE')
+        self.assertTrue(status['live_verified'])
+        self.assertEqual(status['job_id'], '42')
+
     def test_submit_uses_verified_snapshot_even_if_original_file_changes(self):
         original = self.script.read_text()
         def runner(command, **options):
