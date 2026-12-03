@@ -492,7 +492,9 @@ role preflight establish the actual resources used.
 
 ## Next blocking work
 
-Run the full independent reference and both requests through the 40-layer
-closed PP path. Compare every epoch and record the actual allocation,
-protected transfer counts, device and host resource observations, and
-natural cleanup.
+Slurm accepted independent CPU reference job 315503 and deployment owner job
+315504 after the gate closed. The owner submits the render 315485 child
+allocation through the qualified Ops entry point. Qualification compares
+every epoch from both 40-layer PP requests against the full CPU reference
+and records the actual allocation, protected transfer counts, device and
+host resource observations, and natural cleanup.
