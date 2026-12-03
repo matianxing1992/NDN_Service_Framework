@@ -102,6 +102,23 @@ fixture results are retained below. The full-model launch gate is still open.
   digests. An allocation query on `itiger07` observed an RTX 5000 Ada with
   32,760 MiB and driver `560.28.03` in job 315495. This is the resource
   alternative for the first full candidate.
+- The local and iTiger copies of the full deployment, oracle policy and
+  installed Ops wheel match their recorded SHA-256 values. The reference
+  runner from job 315427 is pinned at
+  `sha256:c6307e16d00b0dc008f71eef389fa5c90dea5980221e16f8bfcbc4e312d74799`.
+  Before staging, its launcher checks the exact runner, image and four
+  `llama.cpp` CPU libraries against their build receipts.
+- The frozen sequence has five prefill rows and one row in each of the two
+  decode epochs. `OnnxKvStateProbe` records the ingress cut tensors and the
+  terminal last-token logits, alongside each role's committed layer tensors.
+  With 26 encoded bytes per Provider scalar and 128 KiB of metadata allowance
+  per record, the upper bounds are 32,501,656 B per Stage0 request and
+  29,157,536 B per Stage1 request. Both fit the native 32 MiB per-request
+  capture limit. The largest reference layer record is bounded by 23,402,912 B
+  using the independent runner's nine-significant-digit float output. The
+  comparator's per-file limit is 32 MiB. The prefill cut carries 409,760 B
+  before segmentation and protection. The calculation is in
+  `results/spec273-rtx5000-two-node.O4SK352q/full-review-315485/capture-budget-preflight.json`.
 
 ## Gate 2 — execute the actual call chain
 
