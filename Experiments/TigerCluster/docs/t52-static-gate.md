@@ -409,8 +409,12 @@ Missing hop:
   samples complement the native exact peaks for managed weights and graph
   buffers. Deployment tests passed all 971 cases. The installed host wheel
   digest is `sha256:5a90ef060b85186313acad2552ff288d0da44939ce43b67bd5d93eb99f760f46`.
-  Managed two-node fixture 315499 is checking positive driver readings on the
-  adopted RTX 5000 layout before the full run.
+  Managed two-node fixture 315499 matched all six reference epochs and
+  released both nodes and role copies. The host driver samples observed
+  312 MiB per native CUDA Provider, across 180 Stage0 samples and 77 Stage1
+  samples. Both role cgroups admitted 64 GiB. Activation and feedback byte
+  counts again reconciled across both peers. See
+  `results/spec273-rtx5000-two-node.O4SK352q/fixture-315499/`.
 
 - Three alternating installed MiniNDN pairs compared `Experimental@8f719e8c`
   with the CPU `56834a2f` candidate. Qwen hybrid ran two 32-token turns in each
@@ -456,10 +460,13 @@ remain prerequisites.
 
 ## Next blocking work
 
-1. Bind the measured runtime image and the sealed indexes to a rendered launch
-   configuration with both selected roles, resource limits and an oracle policy.
-2. Verify full-file material closures. Capture per-epoch full-vocabulary
-   logits and the required typed state from each side. Bind candidate epoch
-   and cut tensors to the protected execution lineage as part of comparison.
-   Freeze the installed T52 candidate, rendered configuration and oracle.
-3. Re-run the static gate before submitting the full 40-layer closed PP job.
+1. Complete the Stage0 full-file material closure and independent native
+   reopen in job 315469. The Stage1 closure and alternate two-node launch
+   checks have passed.
+2. Close the static gate for render 315485, the verified application image
+   and the host wheel qualified in job 315499. The full reference and
+   deployment launchers already bind the policy, config and wheel digests.
+3. Run the full independent reference and both requests through the 40-layer
+   closed PP path. Compare every epoch and record the actual allocation,
+   protected transfer counts, device and host resource observations, and
+   natural cleanup.
