@@ -823,3 +823,16 @@ The frozen SIF was rebuilt from a source seal derived from the earlier
 This is a proper source-sealed candidate, unlike the earlier overlay. It still
 must run the two requests, pass `ndnsf-di-gguf-compare` against the frozen
 reference, and pass resource/cleanup reconciliation.
+
+### Router-fix RTX 5000 candidate attempt (315914)
+
+Render `315908` bound the router-fix SIF to `itiger08` and `itiger11` with one
+RTX 5000 each. Deployment `315914` reached both native staging steps, but after
+about 1 h 55 m the Stage0 and Stage1 staging steps (`315914.2/.4/.6`) still had
+`TotalCPU=00:00:00` and no role receipts. The job was left running only within
+its deadline; this is the same shared-storage staging stall seen on the earlier
+RTX 6000 attempt, not a model result. No T52 qualification is claimed.
+
+The self-contained iTiger skill and the portable-deployment guide now record
+this failure mode and the requirement to choose the execution site from measured
+memory/disk capacity.
