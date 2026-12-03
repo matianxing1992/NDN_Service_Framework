@@ -754,3 +754,38 @@ Render 315643 sealed the updated candidate
 (`render-315643/deployment.json`). A full retry now requires two free RTX 6000
 nodes; at the time of this record itiger02/03 had all GPUs allocated and
 itiger06 had only one free.
+
+### Full-model request completion and oracle rejection (job 315644)
+
+The re-rendered candidate with the 5 s x 8 stream gap budget ran as job
+`315644` on `itiger[03,06]`. Stage0 and Stage1 staged and verified their
+closures, both Providers reached ready, and the Requester completed **two
+requests** with natural exit, no forced cleanup, and node audits `ZERO` on both
+nodes. Both turns returned:
+
+```
+{"schema":"NDNSF-DI-FINAL-V1","finishHint":"MAX_TOKENS",
+ "finishReason":"max_tokens","text":" Paris. The",
+ "tokenIds":[11111,16,455]}
+```
+
+The frozen reference `315512` instead generated `[11111,16,1]` (EOS on the third
+token). Running the installed comparator against the new captures and the
+frozen oracle policy rejected the candidate at the first layer oracle tensor:
+
+```
+{"matched":false,"matchedEpochs":0,
+ "reason":"layer value outside tolerance: ffn_moe_weights_scaled-0 at 0"}
+```
+
+The layer-0 routed weights differ by up to about `3.2e-4`, while the frozen
+`routeWeightAbsoluteTolerance` is `1e-6`. The failure is therefore a real
+numerical/reference mismatch, not a stream or lifecycle failure. The first two
+tokens agree, then the final decode diverges to token 455 instead of EOS.
+
+The upstream `llama.cpp` BF16 gate path multiplies BF16 weights by a
+BF16-rounded activation in `ggml_vec_dot_bf16` with float accumulation. The
+candidate router previously used FP32 activations and a double-precision dot.
+That was corrected in `90bf5673` to round the activation to BF16 and accumulate
+in float when the router tensor is BF16. The fix needs a new candidate SIF and a
+new full run before the comparator can be re-evaluated.
