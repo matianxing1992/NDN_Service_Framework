@@ -397,6 +397,18 @@ Missing hop:
   cache counters and sample ranges in
   `results/spec273-runtime-work.tH9xeIoN/dense-matched-summary.json`.
 
+- The Waf-installed `9607c19a` Requester repeated the same local Qwen hybrid
+  and Wan PP cases. The first preparation attempts stopped at missing
+  installed tools or an incompatible preparation interpreter. The recovery
+  installed the required Waf targets and reused the ONNX 1.17 fixture tool
+  environment. Qwen matched both 32-token turns against the unsplit oracle
+  (15.25 s in the Requester, with a 0.433 s warm first token). Wan passed the
+  cold and reopened-cache video oracle (15.16 and 6.32 s). Its two boots each
+  made 18 actual ONNX Runtime CPU calls. All three boots drained naturally
+  and exercised the existing dense runner. This is one repeat on the new
+  Requester alongside the earlier matched performance samples. See
+  `results/spec273-dense-current.IW3Q7MTc/dense-runs-final/`.
+
 ## Gate 3 — all static issues closed
 
 Not satisfied: Gate 1 and Gate 2 have open boundaries. No `sbatch`/`srun` for
