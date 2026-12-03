@@ -1,7 +1,8 @@
 # T52 iTiger pre-submit static gate (2026-12-02)
 
 Candidate application source: `9607c19a`. The prior `56834a2f` device and
-fixture results are retained below. The full-model launch gate is still open.
+fixture results are retained below. The static gate admits render 315485 and
+its pinned CPU reference.
 
 ## Gate 1 — frozen candidate and launch inputs
 
@@ -12,15 +13,15 @@ fixture results are retained below. The full-model launch gate is still open.
   initial reference. Its vocabulary, ordered BPE merges and BOS/EOS match
   the pinned GGUF. The two native tokenizers agree on the five input IDs
   with implicit BOS disabled. The tokenizer is stored alongside the six
-  source shards. The deployment and independent result policy still have
-  to bind this digest. See the
+  source shards. The frozen deployment and oracle policy bind this digest.
+  See the
   [model recipe](../../recipes/deepseek-v41-flash-1017-gguf.md#tokenizer-and-reference-input).
 - The pinned independent reference builds and starts. Job 315437 produced the
   installed runtime with per-epoch work measurements at
   `sha256:d6a6c3ce1bdac6aa7367b38e881b994fb6f652961081cab068cc013957443955`.
-  Job 315448 verified that digest and ran the bounded CUDA probe. A final
-  launch configuration, role/rank plan and oracle manifest still have to bind
-  the installed artifacts.
+  Job 315448 verified that digest and ran the bounded CUDA probe. The final
+  deployment and policy below bind the rebuilt application image and the
+  approved role/rank layout.
 - Job 315450 read the actual image's installed release ledger
   (`sha256:035b6ac72127bd83fd30682be706b02b606f86808f92015f13c61ac15e592aad`)
   and ran its native tokenizer. The generated input bundle was byte-identical
@@ -37,12 +38,16 @@ fixture results are retained below. The full-model launch gate is still open.
   The index and inventory were published together and their file digests were
   verified on iTiger. Job 315408 then ended by signal during the redundant
   second scan and logged scratch removal. Its dependent job 315409 was
-  cancelled. The first unclosed material boundary is full-size staging and
-  fresh native reopen with the new SIF. Jobs 315469 and 315470 cover the
-  `[0,20)` and `[20,40)` role closures respectively.
-  Job 315470 finished Stage1, with a 169.26 s copy and a 2.10 s independent
-  reopen. The receipts are byte-identical and the job released its `/tmp`
-  copy. Stage0 is still staging.
+  cancelled. Jobs 315469 and 315470 verified the `[0,20)` and `[20,40)`
+  physical closures with the rebuilt SIF. Stage0 copied 189,873,564,704 B in
+  2,989.63 s and independently reopened the copy in 2.66 s. Stage1 copied
+  138,238,967,104 B in 169.26 s and independently reopened it in 2.10 s.
+  Each role's copy and reopen receipts are byte-identical. Both released
+  their job-local scratch and exited cleanly. Render 315485 uses the same
+  model manifest, material index, shard lists and layer ranges. Each role's
+  exact runtime artifact identity remains bound by the rendered budgets,
+  grant and Selection. See `physical-closure-preflight.json` in the render
+  review directory.
   The local installed indexer read the real metadata and both sealed indexes
   with the proposed 64 MiB metadata budget. It planned 189,873,564,704 bytes
   for Stage0 and 138,238,967,104 bytes for Stage1. The Stage0 closure includes
@@ -57,8 +62,8 @@ fixture results are retained below. The full-model launch gate is still open.
   CLI. Job 315452 got through native role planning and stopped at a missing
   `python-ndn` dependency in its host virtual environment. The retry installed
   the repository-pinned host requirements from an offline wheelhouse and both
-  preparation jobs released their scratch. The full-weight configuration
-  still needs the completed v2 material index and role inventory.
+  preparation jobs released their scratch. Render 315485 uses the completed
+  v2 material index and role inventory.
 - Fixture job 315455 started the Controller, Authority and both Providers. The
   two original shard closures were staged, reopened and verified. The first
   Requester Selection reached the Provider, where the renderer's full
@@ -183,7 +188,7 @@ Available real evidence:
   activation objects and three feedback objects by Producer name and
   encoded length, returned the expected token events, and drained naturally.
 
-Missing hop:
+Call-chain and runtime qualification boundaries:
 
 - The shared Provider preparation dispatcher now resolves a configured
   GGUF Selection to typed local stage materials. Its authenticated attention
@@ -465,25 +470,29 @@ Missing hop:
 
 ## Gate 3 — all static issues closed
 
-Not satisfied: Gate 1 and Gate 2 have open boundaries. No `sbatch`/`srun` for
-T52 real inference is authorized from this record.
+Static review passed on 2026-12-02 for the render 315485 two-node deployment,
+application SIF `f285defc1c546aeb162ff67a41239a23c9bf4fa1c2bc5a82f8530843f3c43d8d`,
+and Ops wheel `5a90ef060b85186313acad2552ff288d0da44939ce43b67bd5d93eb99f760f46`.
+The physical closures, material and runtime artifact pins, frozen input,
+oracle capture limits, actor entry points and protected epoch edges have
+been reviewed against this candidate. The installed two-node fixture passed
+the same CPU/CUDA runtime, resource capture and cleanup paths. The CPU
+reference launch is bound to the pinned runner, policy and model manifest.
+Its recorded library names match the loader's actual SONAME targets.
+The pre-submit gate admits these launches. Runtime qualification still
+requires the actual allocation, all six full candidate epochs and the
+independent reference, resource observations and final cleanup.
 
 ## Resource note
 
-A 2026-12-02 snapshot showed transient free GPUs on some nodes (for example
-2×H100 on itiger01 and 5×RTX6000 on itiger02), but no launch was attempted because
-the static gate is open. The installed candidate and its device qualification
-remain prerequisites.
+At gate close, `itiger07` was idle and `itiger08` had 40 free CPU cores and
+four RTX 5000 Ada GPUs outside running allocations. The candidate requests
+one GPU, 16 CPU cores and 64 GiB per node. Slurm admission and the native
+role preflight establish the actual resources used.
 
 ## Next blocking work
 
-1. Complete the Stage0 full-file material closure and independent native
-   reopen in job 315469. The Stage1 closure and alternate two-node launch
-   checks have passed.
-2. Close the static gate for render 315485, the verified application image
-   and the host wheel qualified in job 315499. The full reference and
-   deployment launchers already bind the policy, config and wheel digests.
-3. Run the full independent reference and both requests through the 40-layer
-   closed PP path. Compare every epoch and record the actual allocation,
-   protected transfer counts, device and host resource observations, and
-   natural cleanup.
+Run the full independent reference and both requests through the 40-layer
+closed PP path. Compare every epoch and record the actual allocation,
+protected transfer counts, device and host resource observations, and
+natural cleanup.
