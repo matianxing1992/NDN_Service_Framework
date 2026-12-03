@@ -505,3 +505,18 @@ free on the job-private XFS NVMe mount. Stage1 admission follows Stage0
 readiness. The full workload remains open until both 40-layer PP requests
 match the independent CPU reference in all six epochs and the transfer,
 resource and natural cleanup checks pass.
+
+Reference job 315503 staged the first two shards (39,541,561,888 B) before
+its owner paused in NFS `openat`. Read-only host probes 315503.0 and
+315503.1 found the same blocked process. The latter recorded zero cgroup
+OOM events. Slurm marked `itiger10` as draining after a node health check
+failed. Slurm accepted CPU-only fallback
+315512 with dependency `afternotok:315503` and cancellation if that
+dependency becomes impossible. The fallback excludes the two deployment
+nodes and the unhealthy nodes `itiger10` and `itiger11`. The batch script,
+reference launcher, model manifest, oracle policy and runner pin match the
+original reference. It requests the same 16 CPUs, 140 GiB and five hours.
+The reference still verifies its dependencies and all six shard hashes
+on the allocated host before launching the native runner.
+Job 315503 resumed writing the third shard while the node was still
+draining. Job 315512 remains pending on the failure dependency.
