@@ -103,3 +103,42 @@ The support scripts in this package provide bounded discovery and artifact check
   margin) let three 32 GiB cards complete both hybrid directions in one step and
   match the 3xH100 and pure-PP clips at max_abs=1. Declare budgets from measured
   peaks with at least a 4 GiB margin, never below the peak.
+
+## Choose local vs Tiger by measured capacity
+
+- Decide the execution site from actual RAM, disk and device capacity before
+  choosing an experiment shape. A model path on `/project` does not make the
+  local host able to run the full model.
+- Use the local host for toy/small-model checks, metadata, rendering and
+  deterministic CPU logic when the measured working set fits. Move full staging,
+  CUDA numerical checks and cross-node PP to Tiger.
+- For the 1017 T52 case, the six files total 248,834,257,920 B; the CPU reference
+  observed about 135 GiB peak RSS, and per-node staging was 189.9 GiB and
+  138.2 GiB. A two-node GPU layout needs two non-DRAIN nodes with the required
+  free GPU and 64 GiB host memory each.
+- Treat local render/small-model success and Tiger full-model success as
+  separate facts. Do not infer one from the other.
+
+## Failure-boundary rules learned from T52
+
+- `ReqNodeNotAvail`/`UnavailableNodes` means check `sinfo`, `scontrol show node`
+  and DRAIN state; do not resubmit identical pending resources.
+- Large SIFs (about 4.7 GB here) can exceed the historical 30–60 s exec budget.
+  Use bounded but larger timeouts for image-manifest, `ndnsec` and qualification
+  commands; do not globally disable timeouts.
+- Preserve symlink-target duplicate paths in sealed source archives (for example
+  `packaging/ndnsf-di-container/jobs/...` and
+  `Experiments/TigerCluster/jobs/...`). A plain `git archive` can be rejected.
+- The GGML CUDA base record lives under
+  `.../retry-ownership/base/build-record.json`; the recovery base record is not a
+  substitute.
+- Close an active/unknown deployment with `cluster down` and verify its terminal
+  state before `cluster up` for a new boot.
+- A `sacct` persistent-connection timeout is a monitoring failure, not proof of
+  inference failure. Check the actual Slurm job and node audit, preserve the first
+  real boundary, and do not count the scheduler error as the numerical result.
+- Overlay libraries, hot-swapped libraries and wrapper launchers are diagnostic
+  only and must not enter T52 candidate evidence. Use a source-sealed SIF, newly
+  generated installed input and a new render.
+- The first full-model oracle rejection was layer-0 routed weights at about
+  3.2e-4; a router-precision fix requires a new SIF and a new full run.
