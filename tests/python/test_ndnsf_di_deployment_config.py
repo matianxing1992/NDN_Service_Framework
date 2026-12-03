@@ -5525,6 +5525,24 @@ def test_gguf_process_samples_exclude_unowned_pid(ops, tmp_path):
             child.wait(timeout=5)
 
 
+def test_gguf_slurm_memory_uses_tightest_ancestor(ops, monkeypatch):
+    node = importlib.import_module('_spec217_ops.node')
+    monkeypatch.setenv('SLURM_JOB_ID', '123')
+    monkeypatch.setenv('SLURM_MEM_PER_NODE', '65536')
+    job = '/sys/fs/cgroup/system.slice/slurmstepd.scope/job_123'
+    group = '/system.slice/slurmstepd.scope/job_123/step_4/user/task_0'
+    values = {'/proc/self/cgroup': '0::' + group, job + '/memory.max': str(64 << 30),
+              job + '/step_4/user/memory.max': str(48 << 30),
+              '/sys/fs/cgroup' + group + '/memory.max': 'max'}
+    monkeypatch.setattr(Path, 'is_file', lambda path: str(path) in values)
+    monkeypatch.setattr(Path, 'read_text', lambda path: values[str(path)])
+    assert node._gguf_slurm_memory() == dict(slurmAllocatedBytes=64 << 30,
+                                             cgroupLimitBytes=48 << 30, cgroup=group)
+    monkeypatch.setenv('SLURM_JOB_ID', '124')
+    with pytest.raises(node.cluster.ClusterError, match='CONTAINER_GGUF_MEMORY_BINDING'):
+        node._gguf_slurm_memory()
+
+
 @pytest.mark.parametrize('mode', ['verified', 'mismatched-reopen', 'copy-failed', 'cancelled',
                                  'already-owned'])
 def test_container_provider_stages_verifies_and_releases_gguf(node_container, monkeypatch, mode):

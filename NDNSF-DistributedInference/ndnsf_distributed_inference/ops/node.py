@@ -182,6 +182,37 @@ def _append_gguf_process_sample(state, proof):
         series['error'] = str(error) or type(error).__name__
 
 
+def _gguf_slurm_memory():
+    """Record the memory binding of this role before staging its shards."""
+    from .allocation import _job_cgroup
+
+    try:
+        allocation = int(os.environ['SLURM_MEM_PER_NODE']) << 20
+        if allocation <= 0:
+            raise ValueError('missing per-node memory allocation')
+        groups = Path('/proc/self/cgroup').read_text().splitlines()
+        group = next((line[3:] for line in groups if line.startswith('0::')), None)
+        if group is None:
+            return dict(slurmAllocatedBytes=allocation, cgroupLimitBytes=None)
+        if not _job_cgroup(group, os.environ['SLURM_JOB_ID']):
+            raise ValueError('role is outside its Slurm job cgroup')
+        root = Path('/sys/fs/cgroup')
+        scope = root / group.lstrip('/')
+        limits = []
+        for directory in (scope, *scope.parents):
+            if directory == root:
+                break
+            bound = directory / 'memory.max'
+            if bound.is_file():
+                value = bound.read_text().strip()
+                if value != 'max':
+                    limits.append(int(value))
+        limit = min(limits, default=None)
+        return dict(slurmAllocatedBytes=allocation, cgroupLimitBytes=limit, cgroup=group)
+    except (OSError, ValueError, KeyError) as error:
+        raise cluster.ClusterError('CONTAINER_GGUF_MEMORY_BINDING:' + str(error)) from error
+
+
 def _inspect_container_install(args, config, by_kind, state, root, env, guard):
     # This existing C++ worker waits for a complete input frame before doing
     # any assembly. Keep its pipe empty and open while inspecting the image.
@@ -601,6 +632,12 @@ def run_role(args):
                         state['gguf_staging'] = dict(path=str(owner), scratch=scratch_mount,
                                                      status='STAGING',
                                                      freeBytes=shutil.disk_usage(owner).free)
+                        if state['runtime_timing']:
+                            memory = _gguf_slurm_memory()
+                            state['gguf_staging']['memory'] = memory
+                            limit = memory['cgroupLimitBytes']
+                            if limit is not None and limit < memory['slurmAllocatedBytes']:
+                                raise cluster.ClusterError('CONTAINER_GGUF_CGROUP_MEMORY_LIMIT')
                         save()
 
                         def run_staging(command, host_env):

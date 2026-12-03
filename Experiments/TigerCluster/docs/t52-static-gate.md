@@ -1,6 +1,7 @@
 # T52 iTiger pre-submit static gate (2026-12-02)
 
-Candidate runtime source: `56834a2f`. The full-model launch gate is still open.
+Candidate application source: `9607c19a`. The prior `56834a2f` device and
+fixture results are retained below. The full-model launch gate is still open.
 
 ## Gate 1 — frozen candidate and launch inputs
 
@@ -39,6 +40,9 @@ Candidate runtime source: `56834a2f`. The full-model launch gate is still open.
   cancelled. The first unclosed material boundary is full-size staging and
   fresh native reopen with the new SIF. Jobs 315469 and 315470 cover the
   `[0,20)` and `[20,40)` role closures respectively.
+  Job 315470 finished Stage1, with a 169.26 s copy and a 2.10 s independent
+  reopen. The receipts are byte-identical and the job released its `/tmp`
+  copy. Stage0 is still staging.
   The local installed indexer read the real metadata and both sealed indexes
   with the proposed 64 MiB metadata budget. It planned 189,873,564,704 bytes
   for Stage0 and 138,238,967,104 bytes for Stage1. The Stage0 closure includes
@@ -67,6 +71,25 @@ Candidate runtime source: `56834a2f`. The full-model launch gate is still open.
   with the same image, three-layer fixture and oracle limits. The deployed
   configuration SHA-256 was
   `f97bac398628dea8411b3f45eb65f5820d1eb6a83c173299fee4adc241ee77e1`.
+- Rebuild job 315461 produced the `9607c19a` application image
+  `sha256:f285defc1c546aeb162ff67a41239a23c9bf4fa1c2bc5a82f8530843f3c43d8d`.
+  Installed check 315462 verified the image and reproduced the same 97-byte
+  input bundle, with release ledger
+  `sha256:eda80daca0e98c93414f1881fee5380169eb60993f6d3372967f47ceb6fbf817`.
+  Both jobs released their private scratch. The installed check ran on CPU.
+- Configuration job 315471 bound that image and the sealed material to the
+  exact 40-layer `cut20` review deployment. The Ops configuration seal is
+  `sha256:9b877509fc3c238dc40b233655984a4361aad6fc5b1a2e8ad18f38aeee36cebe`.
+  The oracle policy binds the two role artifact digests and the proposed
+  prompt, context and exactly three generated tokens. Its file hash is
+  `sha256:5c8eaa752e25bcef34cb2979f3338379ca090fa785d7b2eb9d942ab014f06740`.
+  The reviewed Slurm request names `itiger05` and `itiger06`, with one Ada GPU,
+  16 CPUs and 64 GiB of RAM requested on each node. The check validated the
+  configured identities, bidirectional routes, grants, capture fields and
+  per-role limits. It released scratch without launching inference actors.
+  Actual node and device availability remains subject to allocation. The
+  rendered inputs and check outputs are under
+  `results/spec273-pinned-role-index.WC2Q7ieD/cut20-review-315471/`.
 
 ## Gate 2 — execute the actual call chain
 
@@ -334,9 +357,27 @@ Missing hop:
   The host deployment suite passed 969 tests, including real process ownership
   sampling and stale PID proof rejection. The Ops wheel
   `sha256:ae70c89f95fba9e0a8d5d5c636809f0bedfbbe93d6426305e070d25f34c04e5e`
-  ran from isolated installed environments locally and on iTiger. Fixture
-  jobs 315467 and 315468 depend on the new application image's installed entry
-  check and will exercise sampling on the managed CUDA and CPU roles.
+  ran from isolated installed environments locally and on iTiger. Jobs
+  315467/315468 launched fixture allocation 315472 on the new SIF. An
+  independent oracle matched all three epochs in both requests (0.820 s and
+  0.255 s from Requester start to completion). The CUDA and CPU Providers
+  yielded 202 and 90 samples with matching native clock domains and both
+  drained without forced cleanup. Their first request had read bounds of
+  0–12,288 B per Provider. The CUDA role's Slurm `gres/gpumem` sample was zero
+  in this short run, so the trial did not establish a device-memory peak.
+  See `results/spec273-ops-resources.U1UzSmkn/fixture-315472/`.
+
+- Before staging, the timed GGUF owner checks the Slurm per-node memory
+  request against the smallest observed cgroup v2 `memory.max` in its
+  ancestor chain. A smaller observed cap rejects admission. CUDA placement
+  still verifies the actual GPU UUID in the role step, and the Provider's
+  resource observer supplies CUDA free memory to Selection. Job 315476
+  imported the exact rebuilt Ops wheel in a real `srun` step and measured a
+  4 GiB allocation and a matching 4 GiB cap. The local deployment suite
+  passed all 970 tests, including a tighter ancestor and job-identity check.
+  The final host wheel digest is
+  `sha256:fd3c151525104b5cf461a431ad1dc651f0a9a7ca642d1e1baf575ef023f8507d`.
+  The full deployment still needs the memory receipt from each selected role.
 
 - Three alternating installed MiniNDN pairs compared `Experimental@8f719e8c`
   with the CPU `56834a2f` candidate. Qwen hybrid ran two 32-token turns in each
