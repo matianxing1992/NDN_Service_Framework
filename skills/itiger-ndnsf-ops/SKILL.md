@@ -59,11 +59,31 @@ Do not launch historical jobs merely because a guide records them.
 | Resource choice, native physical NFD deployment and closeout | [Portable deployment](references/portable-deployment.md) |
 | SIF construction, staged publication and storage failures | [SIF build and delivery](references/rootless-container-build.md) |
 | Qwen cold/warm, strict CPU oracle and failure lessons | [Qwen experiments](references/qwen-scale-experiments.md) |
+| Local CPU UMT5 + one Tiger CUDA GPU (split Wan) | [Split Wan](references/split-wan-cpu-tiger.md) |
 | Choosing the smallest check after a failure | [Retry checks](references/pre-tiger-no-repeat-checklist.md) |
 
 Use the installed owner and the application's maintained Waf packer. Inspect
 the actual CLI/schema and the failing caller or consumer before choosing options.
 The support scripts in this package provide bounded discovery and artifact checks.
+
+### Split Wan prerequisite
+
+For a local CPU UMT5 + Tiger CUDA Wan run, apply the bundled
+[Split Wan](references/split-wan-cpu-tiger.md) note directly. In particular:
+
+- confirm the workstation has roughly 60 GiB free host memory for CPU UMT5
+  before submitting; Tiger host memory does not hold UMT5 in this mode;
+- keep durable caches under `/project` and transient spool under the allocation
+  `/tmp`; never write task data to `/var/tmp` on Tiger;
+- verify the local NFD socket path in the workstation config equals the socket
+  the runner actually starts. A mismatch stalls `nfdc status show` until
+  `DEPLOYMENT_TIMEOUT:STARTING`;
+- use request timeout >= 3,600 s and a service window/cap large enough for
+  50-step layouts (tested: 20 h service, 30 h wall, 24 h cluster-up timeout,
+  service strictly below cluster-up timeout);
+- generate the independent reference on the same GPU type when possible;
+- a single-card Hybrid is not a multi-GPU TP run; do not change only the GPU
+  node without re-planning provider placement.
 
 ## Apply the operational boundaries
 

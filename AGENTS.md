@@ -690,7 +690,11 @@ approval again or hide an exception in a special-case branch.
   that mount. Archive needed files from the allocation and node that wrote
   them before it exits. Keep cross-job control files and retained artifacts
   in owned HOME or project directories with verified quota headroom.
-  Put all TigerCluster caches under the user's owned allocation in `/project`.
+  **Never write task data to `/var/tmp` on any Tiger node.** `/var/tmp` is a
+  read-only historical diagnostic area, not a cache, staging directory or
+  input source. Do not copy models, catalogs, SIFs, spools or run outputs there,
+  and do not point maintained tools at copies already there. Put durable
+  TigerCluster caches under the user's owned allocation in `/project`.
   This includes general tool and Apptainer caches, model source and prepared
   caches, Repo storage and caches, and NDNSF-DI Provider material and assembly
   caches. Configure `storage.repo_root`, `storage.cache_root` and, when
@@ -713,8 +717,10 @@ approval again or hide an exception in a special-case branch.
   compact model, configuration and measurement evidence when retiring a run.
   Historical timing or qualification receipts alone do not require its bulk
   payloads, former install prefixes or regenerated Provider caches.
-  Preserve `/var/tmp` itself and existing required contents; do not migrate or
-  delete them merely to adopt this convention. Close each task by inventorying
+  Preserve `/var/tmp` itself and unrelated existing contents; do not migrate or
+  delete other users' files. Remove only this work's own historical `/var/tmp`
+  copies, through an explicit allowlist, after checking active jobs. Close each
+  task by inventorying
   every output it owns, including failed retries, linked worktrees, private and
   staged prefixes, wheels, model/Repo copies and test environments. Verify the
   promoted artifact and its consumers before retiring the superseded stage and

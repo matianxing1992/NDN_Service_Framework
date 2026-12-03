@@ -272,3 +272,45 @@ down/recovery 绑定原job/node/boot及进程身份；拿不到原节点审计�
 关闭且证据已归档后，按精确路径 allowlist 回收旧SIF、闲置构建/传输副本和过期缓存。
 保留最新合格且仍被引用的模型、Repo、私有状态、运行目录与调查子集；检查进程、mount、锁、
 symlink和文件身份。不得 blanket rm /var/tmp，也不得修改系统swap来让实验通过。
+
+## 8. 分置工作站经验（本机 CPU UMT5 + Tiger 单卡）
+
+本节记录 2026-12 的 360p 5B 单卡分置实测。分置模式下 Tiger 只承载 CUDA
+DiT/VAE Provider；本机承载 Requester 和 CPU UMT5 Provider。
+
+- **启动前**：先核对本机 CPU 内存。真实 360p CPU UMT5 曾测到约 54.7 GiB
+  MaxRSS，至少需要约 60 GiB 余量；Tiger 主机内存不是 UMT5 的预算条件。
+  本机存储使用 112 GiB 检查额度，UMT5 material、spool 和 sidecar 可能同时
+  存在，实测约 90 GiB；必须通过配置的容量检查，不能只看全局 `df`。
+- **存储**：持久 cache/Repo/model 放 `/project`；SIF staging、spool、socket
+  和临时输出放 job 私有 `/tmp`；Tiger 的 `/var/tmp` 只读，不得写入任务数据。
+- **NFD 边**：本机 NFD 经私有 TCP face/SSH 转发连接 Tiger 管理 NFD；工作站
+  配置 `nfd.mode=external` 的 socket 必须与本地 runner 实际启动的 socket
+  完全一致。路径写错时 `cluster up` 会在 `_start_forwarder` 持续调用
+  `nfdc status show`，直到 `DEPLOYMENT_TIMEOUT:STARTING`，且没有 Requester
+  进程或明确错误。启动前用 `nfdc status show` 和实际 socket 路径核对。
+- **时间与窗口**：本机 UMT5/DiT/VAE material 约 225–248/207–211/24–25 s；
+  Requester 启动到首个请求约 950–990 s；冷 DiT 装配可到 1,250–2,200 s。
+  子请求超时至少 3,600 s；50 步布局不要使用 90 分钟服务窗，实测安全组合为
+  `service_window_seconds=72000`、`wallTime=30:00:00`、`cluster up
+  --timeout=86400`，并保持 service < cluster-up timeout。CLI 拒绝超过
+  86,400 s 的 timeout。
+- **物料**：Slurm Provider 的 material spool 在
+  `NDNSF_DI_MATERIAL_SCRATCH_DIR=/tmp`，发布 sidecar 留在 `/project` 同一
+  文件系统；一个 PP 角色可同时有约 20 GB spool 和 20 GB sidecar。SIF 通过
+  job 私有 `/tmp` 注入并关闭镜像缓存，核对 size/SHA。
+- **独立参考**：优先同型号 GPU。H100 参考对 RTX 6000 Ada 原生轮曾出现
+  2 个 conditioned 超差；同型号 RTX 参考为 0。记录 native/reference 型号及
+  是否同型。参考容器需要 stdin SIF、可写容器 HOME（`--home`，不能用
+  `--env HOME`）以及 seed/build-record 和 evidence 的只读 bind；`missing-round-file`
+  通常是缺少 bind，不是数值缺张量。
+- **显存与布局**：实测 360p TP 一步 H100 峰值约 18.6 GiB，PP 正式轮约
+  38.2 GiB；声明的 70 GiB 不等于实际占用，但更换显卡前必须重新规划
+  placement。单卡 Hybrid 不是多 GPU TP；测试配置为 CPU UMT5 在 provider-0、
+  DiT/VAE 在 provider-1，仅把节点换成 RTX 会得到
+  `NATIVE_REQUESTER_FAILED: Wan component placements must share the same
+  Provider identities`，不能只换 GPU 类型。
+- **验收**：正式判据是 conditioned 轨迹（50 步为 153 检查点），容差
+  `2e-4 + 2e-4|ref|`；closed 轨迹失败单独保留。同一 job/boot 绑定两站收据，
+  两侧清理均须非强制 `ZERO`。失败按 socket、服务窗、物料装配、请求超时、
+  provider 身份、数值阶段记录首个边界。
