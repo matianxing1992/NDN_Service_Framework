@@ -611,3 +611,15 @@ The fallback passed its startup hash checks and Slurm observed 22.25 GB
 of writes after 79 seconds. The collector accepts a completed reference
 only after validating its workload, six-shard byte count, policy digest,
 three epochs and scratch release.
+
+Job 315512 completed on `itiger02` with exit 0 after 15 min 31 s.
+It staged and checked 248,834,257,920 B in 811.10 s and ran the pinned
+independent CPU reference in 87.87 s. The observed child peak was
+135,097,208 KiB. The independently verified capture contains tokens
+`[11111,16,1]` and all three epochs. Each epoch has 129,280 finite
+logits, both declared cut tensors and 126 typed per-layer tensors
+covering all 40 layers and both Engram layers. The logical context is
+64 and the upstream CPU runner reports a 256-position allocation.
+The job released its private NVMe copy. The reference and its receipt
+are in `results/spec273-rtx5000-two-node.O4SK352q/full-runtime-315566/`.
+The slow reference job 315503 was cancelled after this verification.
