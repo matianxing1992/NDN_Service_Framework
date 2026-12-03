@@ -878,3 +878,29 @@ first boundary.
 both role receipts at `gguf_staging.status=VERIFIED` with independent reopen
 receipts equal to the copy receipt, followed by two request/six-epoch oracle
 comparison.
+
+### Router-fix full run 315986: two requests completed, oracle still rejects
+
+Deployment `315986` (render `315980`, `itiger08`/`itiger10`) completed after
+1:27:50. Both Providers reached `SERVICE_STOPPED` with zero surviving actors;
+the Requester exited 0 after **two requests**. Both outputs were:
+
+```json
+{"schema":"NDNSF-DI-FINAL-V1","finishHint":"MAX_TOKENS",
+ "finishReason":"max_tokens","text":" Paris. ","tokenIds":[11111,16,223]}
+```
+
+The frozen reference `315512` produced `[11111,16,1]` (EOS). The comparator
+again rejected the candidate. The first layer-0 routed-weight difference is now
+about `4.3e-4` (`ffn_moe_weights_scaled-0`), still far above the frozen
+`1e-6` route tolerance; top-K IDs match the reference for the inspected tokens.
+The third token changed from the pre-fix candidate's 455 to 223, so the BF16
+router change affected the result but did not close the oracle boundary.
+
+Evidence:
+`runs/spec273-router-fix/render-rtx5000b/render-315980/evidence/cut20-1017-rtx5000-315980/9e4c07e34e594b24bfc7224ce0774a85/`.
+
+This is the strongest current T52 result: a source-sealed SIF, two completed
+requests, zero actor cleanup, and a reproducible oracle mismatch at layer 0.
+T52 is still IN_PROGRESS; the remaining work is numerical agreement, not
+lifecycle or staging.
