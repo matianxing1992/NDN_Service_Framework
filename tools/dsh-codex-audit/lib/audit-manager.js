@@ -6,7 +6,9 @@ import { DEFAULT_CROSS_SESSION, normalizeCrossSession } from './cross-session.js
 export { AUDIT_EFFORT, AUDIT_EFFORTS, AUDIT_MODEL, AGY_DEFAULT_EFFORT, AGY_EFFORTS, AGY_MODEL };
 
 export const LEGACY_PROMPT = '阅读 DSH 对话和当前 Spec 文档以及代码，沿着调用链条审计，修正文档并给出建议，不动代码。';
-export const DEFAULT_PROMPT = '重点审计插件指定窗口内 DSH 围绕用户目标完成和尝试的工作。' +
+/** Default prompt issued before the blocker-prevention clause existed. */
+export const PREVIOUS_DEFAULT_PROMPT =
+  '重点审计插件指定窗口内 DSH 围绕用户目标完成和尝试的工作。' +
   '先理解当前目标和必要历史，再核对本期对话、工具结果、代码及文档变化；相关设计或 Spec 存在时按其契约检查。' +
   '沿真实调用链检查输入输出、状态、所有权、错误处理与部署兼容性，优先指出影响目标的缺陷、无效重复和遗漏前置。' +
   '复用可靠证据，建议重复验证须说明原因；区分运行、候选和工作负载。' +
@@ -14,6 +16,12 @@ export const DEFAULT_PROMPT = '重点审计插件指定窗口内 DSH 围绕用�
   '允许回溯窗口外决定和证据，但区分本期新增、原有内容和来源不明变化，不声称全面审计历史。' +
   '输出本期进展、按影响排序的问题及证据、最小下一步与验证方法；无实质问题直接说明，不扩大目标。' +
   '只提出有据文档修正，不修改产品代码、不构建或实验；目标、范围和验收条件变更仅作建议。';
+
+export const DEFAULT_PROMPT = PREVIOUS_DEFAULT_PROMPT +
+  '重点找出下一阶段最可能把目标 block 住的问题：依赖或构建失败、资源与配额、权限/信任/凭据、' +
+  '调度与时限、接口或契约不一致、外部服务不可用、验收判据无法满足。' +
+  '对每项给出可在阻塞发生前执行的最小动作、验证方式和停止条件；已出现阻塞迹象时，' +
+  '直接给出解阻顺序、最小复验和是否值得继续；不要把等待外部资源当作默认答案。';
 export const DEFAULT_MODELS = Object.freeze([
   Object.freeze({ id: AUDIT_MODEL, engine: 'codex', label: AUDIT_MODEL,
     efforts: AUDIT_EFFORTS, defaultEffort: AUDIT_EFFORT }),
@@ -67,7 +75,8 @@ export class AuditManager {
       this.state = stored;
     }
     for (const settings of Object.values(this.state.sessions)) {
-      if (settings.prompt === LEGACY_PROMPT) settings.prompt = DEFAULT_PROMPT;
+      if (settings.prompt === LEGACY_PROMPT || settings.prompt === PREVIOUS_DEFAULT_PROMPT)
+        settings.prompt = DEFAULT_PROMPT;
       const legacyModelMissing = typeof settings.model !== 'string' || !settings.model;
       settings.model = legacyModelMissing ? AUDIT_MODEL : settings.model;
       const option = this.models.find(model => model.id === settings.model);

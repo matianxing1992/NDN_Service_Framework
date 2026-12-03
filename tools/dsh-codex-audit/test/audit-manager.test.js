@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { AuditManager, AuditError, DEFAULT_PROMPT, LEGACY_PROMPT, AUDIT_MODEL, AUDIT_EFFORT } from '../lib/audit-manager.js';
+import { AuditManager, AuditError, DEFAULT_PROMPT, LEGACY_PROMPT, PREVIOUS_DEFAULT_PROMPT,
+  AUDIT_MODEL, AUDIT_EFFORT } from '../lib/audit-manager.js';
 import { auditScope } from '../lib/audit-scope.js';
 
 async function fixture(overrides = {}) {
@@ -302,13 +303,18 @@ test('newer disable wins against a delayed activation baseline', async () => {
   assert.equal(f.manager.settings('s').enabled, false);
 });
 
-test('upgrade updates only the exact legacy default and never rewrites historical requests', async () => {
+test('upgrade updates only the exact legacy defaults and never rewrites historical requests', async () => {
   const f = await fixture({ load: async () => ({ version: 1, sessions: {
-    old: { prompt: LEGACY_PROMPT }, custom: { prompt: 'custom instruction' },
+    old: { prompt: LEGACY_PROMPT }, previous: { prompt: PREVIOUS_DEFAULT_PROMPT },
+    custom: { prompt: 'custom instruction' },
   }, records: [{ id: 'old', status: 'completed', prompt: LEGACY_PROMPT }] }) });
   assert.equal(f.manager.settings('old').prompt, DEFAULT_PROMPT);
+  assert.equal(f.manager.settings('previous').prompt, DEFAULT_PROMPT);
   assert.equal(f.manager.settings('custom').prompt, 'custom instruction');
   assert.equal(f.manager.state.records[0].prompt, LEGACY_PROMPT);
+  // The new default asks the auditor to pre-empt goal blockers.
+  assert.match(DEFAULT_PROMPT, /block 住的问题/);
+  assert.match(DEFAULT_PROMPT, /最小动作/);
 });
 
 test('opening old settings preserves the selected audit model without rewriting history', async () => {
