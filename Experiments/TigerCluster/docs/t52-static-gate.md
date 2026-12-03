@@ -708,3 +708,15 @@ material and the final host audit reported ZERO. See
 `results/spec273-rtx5000-two-node.O4SK352q/ops-cpu-pool.GRji8t95/single-node.9vri61fp/fixture-315589/`.
 This evidence covers the installed step binding and small workload on
 one node. The full-model two-node qualification remains open.
+
+### Latest live observation (2026-12-03 00:29 CST)
+
+Full deployment `315568` is still `RUNNING` on `itiger[03,06]` after
+`2:01`. Slurm reports Stage0 step `315568.2` running for `1:53:40` with
+`TotalCPU=00:00:00`, i.e. no CPU progress; the stage0 staging receipt remains
+`STAGING` with no committed material. `315568.13` exited 1 and `315568.15`
+timed out with exit 124. The job deadline is still ahead, so it is left running;
+no inference epoch has started and no T52 result is claimed.
+
+A full retry requires a new render with the CPU-pool Ops fix and free GPU
+capacity on two nodes. The current job continues to use its frozen old wheel.
