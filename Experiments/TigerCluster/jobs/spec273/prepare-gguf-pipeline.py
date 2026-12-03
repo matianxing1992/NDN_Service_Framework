@@ -49,6 +49,10 @@ def render(profile, root, operator):
     deployment_id = profile["id"]
     if not re.fullmatch(r"[a-z][a-z0-9-]{0,47}", deployment_id):
         raise ValueError("invalid GGUF deployment ID")
+    gpu_type = profile.get("platform", {}).get("slurm", {}).get("gpu", {}).get("type")
+    gpu_token = {"rtx_6000": "rtx6000", "rtx_5000": "rtx5000"}.get(gpu_type)
+    if gpu_token is not None and "-" + gpu_token not in deployment_id:
+        raise ValueError("GGUF deployment ID does not match requested GPU type")
     namespace = "/ndnsf-di/spec273/" + deployment_id
     network = dict(group=namespace + "/group", service=namespace + "/infer",
                    artifact_service=namespace + "/grants")
