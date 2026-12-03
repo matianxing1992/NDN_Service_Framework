@@ -490,11 +490,18 @@ four RTX 5000 Ada GPUs outside running allocations. The candidate requests
 one GPU, 16 CPU cores and 64 GiB per node. Slurm admission and the native
 role preflight establish the actual resources used.
 
-## Next blocking work
+## Full-model qualification
 
 Slurm accepted independent CPU reference job 315503 and deployment owner job
-315504 after the gate closed. The owner submits the render 315485 child
-allocation through the qualified Ops entry point. Qualification compares
-every epoch from both 40-layer PP requests against the full CPU reference
-and records the actual allocation, protected transfer counts, device and
-host resource observations, and natural cleanup.
+315504 after the gate closed. The qualified Ops entry point started child
+allocation 315505 for render 315485. Slurm allocated 16 CPUs and 64 GiB of
+RAM on each of `itiger07` and `itiger08`, with two RTX 5000 Ada GPUs total.
+The independent reference received 16 CPUs and 140 GiB on `itiger10`.
+
+The Stage0 owner receipt binds boot `8a556454b0b3425093f34b660d48993e`,
+step `315505.12`, and the sealed Ops configuration to `itiger07`.
+It shows a 64 GiB cgroup limit and starts staging with 15,246,680,080,384 B
+free on the job-private XFS NVMe mount. Stage1 admission follows Stage0
+readiness. The full workload remains open until both 40-layer PP requests
+match the independent CPU reference in all six epochs and the transfer,
+resource and natural cleanup checks pass.
