@@ -789,3 +789,18 @@ candidate router previously used FP32 activations and a double-precision dot.
 That was corrected in `90bf5673` to round the activation to BF16 and accumulate
 in float when the router tensor is BF16. The fix needs a new candidate SIF and a
 new full run before the comparator can be re-evaluated.
+
+### Diagnostic overlay (not a candidate)
+
+To test the router-precision fix without rebuilding the frozen SIF, a 300 MiB
+Apptainer overlay was created with the locally built
+`libndnsf-distributed-inference.so` at `/opt/ndnsf-di/current/lib/` inside the
+old `app.sif`. The local library hash and the overlay-visible hash are both
+`sha256:943a6ffb3c7bbac584894da53f6b50f3a3e614ac708dca39416176e8781d65aa`.
+
+This overlay is **diagnostic only**: it is not a rebuilt candidate, not covered
+by the SIF source seal/build record, and its results cannot be used as T52
+qualification. A diagnostic deployment using the wrapper
+`/project/tma1/ndnsf-di/apptainer-overlay` was submitted but is pending on
+`itiger06` availability; no result is claimed. The proper candidate path remains
+a source-sealed SIF rebuild followed by a new render and oracle comparison.
