@@ -90,6 +90,18 @@ fixture results are retained below. The full-model launch gate is still open.
   Actual node and device availability remains subject to allocation. The
   rendered inputs and check outputs are under
   `results/spec273-pinned-role-index.WC2Q7ieD/cut20-review-315471/`.
+- The RTX 6000 pair could not satisfy the two-node resource request in the
+  current allocation snapshot. Render 315485 bound the same SIF, prompt,
+  tokenizer, all 40 layers, cut 20, role artifact digests and 64 GiB CPU budget
+  to `itiger07` and `itiger08`. It retained both CUDA roles and the 8 GiB
+  encoded-weight and 512 MiB graph budgets per role. Its Ops configuration
+  seal is `sha256:f2b3bd68e574d756ca9099c5e692833cb73ec862f2298b8dbc4e0a54424c1db8`
+  and oracle policy SHA-256 is
+  `sha256:c2e8f9f1a020065904a6818d732009443e8929422a102c76137449efba52bcbb`.
+  The policy binds the two new Provider names to the original role artifact
+  digests. An allocation query on `itiger07` observed an RTX 5000 Ada with
+  32,760 MiB and driver `560.28.03` in job 315495. This is the resource
+  alternative for the first full candidate.
 
 ## Gate 2 — execute the actual call chain
 
@@ -366,6 +378,17 @@ Missing hop:
   0–12,288 B per Provider. The CUDA role's Slurm `gres/gpumem` sample was zero
   in this short run, so the trial did not establish a device-memory peak.
   See `results/spec273-ops-resources.U1UzSmkn/fixture-315472/`.
+- Fixture allocation 315484 exercised two CUDA roles on `itiger07` and
+  `itiger08` with the same SIF. It validated both actual 64 GiB role cgroup
+  limits, the bidirectional protected edges and natural cleanup on both
+  nodes. Two requests matched six oracle epochs in total. Their Requester
+  wall times were 0.828 s and 0.196 s. Each request carried 6,740 activation
+  Data wire bytes and 4,470 feedback Data wire bytes. Feedback received by
+  the ingress at epoch `n + 1` was reconciled with publication by the terminal
+  at epoch `n`, including the terminal stop feedback. The stage-to-stage
+  statistics exclude the ingress's separate final drain marker. Slurm again
+  reported zero GPU memory for these short role steps. Results are in
+  `results/spec273-rtx5000-two-node.O4SK352q/fixture-315484/`.
 
 - Before staging, the timed GGUF owner checks the Slurm per-node memory
   request against the smallest observed cgroup v2 `memory.max` in its
@@ -375,9 +398,19 @@ Missing hop:
   imported the exact rebuilt Ops wheel in a real `srun` step and measured a
   4 GiB allocation and a matching 4 GiB cap. The local deployment suite
   passed all 970 tests, including a tighter ancestor and job-identity check.
-  The final host wheel digest is
+  The host wheel used for the cgroup qualification is
   `sha256:fd3c151525104b5cf461a431ad1dc651f0a9a7ca642d1e1baf575ef023f8507d`.
   The full deployment still needs the memory receipt from each selected role.
+
+- The timed GGUF Provider observer now also queries the host GPU driver for
+  process memory. It matches the native child PID and the UUIDs already
+  admitted by the role step, timestamps GPU readings separately, and bounds
+  each query to the existing 250 ms interval. The observed process high-water
+  samples complement the native exact peaks for managed weights and graph
+  buffers. Deployment tests passed all 971 cases. The installed host wheel
+  digest is `sha256:5a90ef060b85186313acad2552ff288d0da44939ce43b67bd5d93eb99f760f46`.
+  Managed two-node fixture 315499 is checking positive driver readings on the
+  adopted RTX 5000 layout before the full run.
 
 - Three alternating installed MiniNDN pairs compared `Experimental@8f719e8c`
   with the CPU `56834a2f` candidate. Qwen hybrid ran two 32-token turns in each

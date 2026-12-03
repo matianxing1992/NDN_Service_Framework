@@ -5496,7 +5496,8 @@ def _role_environment(monkeypatch, args, role_id):
         monkeypatch.setenv(key, value)
 
 
-def test_gguf_process_samples_exclude_unowned_pid(ops, tmp_path):
+@pytest.mark.parametrize('cuda', [False, True])
+def test_gguf_process_samples_exclude_unowned_pid(ops, tmp_path, monkeypatch, cuda):
     node = importlib.import_module('_spec217_ops.node')
     processes = importlib.import_module('_spec217_ops.processes')
     env = dict(os.environ, NDNSF_DEPLOYMENT_ACTOR_ID='stage0',
@@ -5506,6 +5507,10 @@ def test_gguf_process_samples_exclude_unowned_pid(ops, tmp_path):
             proof = processes.process_identity(child.pid)
             path = tmp_path / 'provider.jsonl'
             series = dict(file=str(path), count=0, error=None)
+            if cuda:
+                series.update(gpuUuids=['GPU-a'], gpuError=None)
+                rows = f'GPU-a, {child.pid}, 252\nGPU-a, 1, 160\nGPU-b, {child.pid}, 640\n'
+                monkeypatch.setattr(node.subprocess, 'check_output', lambda *args, **kw: rows)
             state = {'gguf_process_samples': series}
             node._append_gguf_process_sample(state, proof)
             node._append_gguf_process_sample(state, proof)
@@ -5516,6 +5521,11 @@ def test_gguf_process_samples_exclude_unowned_pid(ops, tmp_path):
             assert 0 < first['steadyNs'] < second['steadyNs']
             assert 0 <= first['readBytes'] <= second['readBytes']
             assert 0 < first['peakRssBytes'] <= second['peakRssBytes']
+            if cuda:
+                assert first['gpuMemoryBytes'] == second['gpuMemoryBytes'] == {'GPU-a': 252 << 20}
+                assert first['steadyNs'] <= first['gpuSteadyNs'] <= second['steadyNs']
+            else:
+                assert 'gpuMemoryBytes' not in first
 
             node._append_gguf_process_sample(state, dict(proof, start_ticks=proof['start_ticks'] + 1))
             assert series['count'] == 2

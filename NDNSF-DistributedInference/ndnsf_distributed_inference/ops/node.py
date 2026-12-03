@@ -143,6 +143,20 @@ class _ContainerChild:
         return self.child.wait(timeout=timeout)
 
 
+def _gguf_gpu_memory(pid, devices):
+    """Read this Provider's device memory from the host driver."""
+    output = subprocess.check_output([
+        'nvidia-smi', '--query-compute-apps=gpu_uuid,pid,used_gpu_memory',
+        '--format=csv,noheader,nounits'], text=True, stderr=subprocess.DEVNULL,
+        timeout=_GGUF_SAMPLE_INTERVAL)
+    memory = dict.fromkeys(devices, 0)
+    for line in output.splitlines():
+        uuid, owner, amount = (field.strip() for field in line.split(','))
+        if uuid in memory and owner == str(pid):
+            memory[uuid] = int(amount) * (1 << 20)
+    return memory
+
+
 def _append_gguf_process_sample(state, proof):
     """Sample the admitted native Provider rather than its staging or image helpers."""
     series = state['gguf_process_samples']
@@ -167,10 +181,16 @@ def _append_gguf_process_sample(state, proof):
         time_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
         rss = next(line.split()[1] for line in (proc / 'status').read_text().splitlines()
                    if line.startswith('VmHWM:'))
-        if owned_state(proof) != 'RUNNING':
-            return
         sample = dict(steadyNs=time_ns, readBytes=int(io['read_bytes']),
                       peakRssBytes=int(rss) * 1024)
+        if series.get('gpuUuids') and not series['gpuError']:
+            try:
+                sample['gpuMemoryBytes'] = _gguf_gpu_memory(proof['pid'], series['gpuUuids'])
+                sample['gpuSteadyNs'] = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                series['gpuError'] = str(error) or type(error).__name__
+        if owned_state(proof) != 'RUNNING':
+            return
         mode = 'a' if series['count'] else 'x'
         with Path(series['file']).open(mode) as out:
             out.write(json.dumps(sample, sort_keys=True) + '\n')
@@ -711,6 +731,9 @@ def run_role(args):
                         file=str(root / 'gguf-provider-resources.jsonl'),
                         pid=sample_proof['pid'], startTicks=sample_proof['start_ticks'],
                         intervalSeconds=_GGUF_SAMPLE_INTERVAL, count=0, error=None)
+                    if actor['resources']['gpu_devices']:
+                        state['gguf_process_samples'].update(
+                            gpuUuids=state['gpu_visibility'].split(','), gpuError=None)
             if kind == 'requester':
                 state['requester'] = {'completion': 'RUNNING', 'exit_code': None}
                 # Requester is a finite command, not a serving actor. Its native
