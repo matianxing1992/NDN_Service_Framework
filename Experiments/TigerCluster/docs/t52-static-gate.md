@@ -599,3 +599,15 @@ pin and the same authorized source-file mode. The CPU reference policy
 still matches all fields other than candidate participants. The released
 render keeps the verified SIF and Ops wheel, with one RTX 6000 Ada and
 64 GiB of RAM requested per node on `itiger03` and `itiger06`.
+
+At 22:29 CST, the original reference on draining `itiger10` had written
+101.08 GB and needed an average of about 21 MB/s for the remaining copy
+within its job limit. Its observed post-stall rate was about 7 MB/s.
+The operator released fallback 315512 from its failure dependency and
+excluded `itiger03`, `itiger06`, `itiger10`, and `itiger11`. Slurm
+started it on `itiger02` with the original 16 CPUs, 140 GiB and five-hour
+request. The original reference continued running during the handover.
+The fallback passed its startup hash checks and Slurm observed 22.25 GB
+of writes after 79 seconds. The collector accepts a completed reference
+only after validating its workload, six-shard byte count, policy digest,
+three epochs and scratch release.
