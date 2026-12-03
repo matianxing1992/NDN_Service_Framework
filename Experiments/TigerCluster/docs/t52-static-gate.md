@@ -836,3 +836,21 @@ RTX 6000 attempt, not a model result. No T52 qualification is claimed.
 The self-contained iTiger skill and the portable-deployment guide now record
 this failure mode and the requirement to choose the execution site from measured
 memory/disk capacity.
+
+### Scheduling-monitor and identity corrections (2026-12-03)
+
+- Job `315909` was terminated by the owner after `sacct` could not reach the
+  accounting database even though `squeue` still had the live allocation. The
+  adapter now treats a live queue row as authoritative when accounting fails;
+  the owner must not cancel a healthy allocation on an accounting-only error.
+  Covered by `tests/container/unit/test_slurm_deployment.py`.
+- The render identity string `cut20-1017-rtx6000-315908` still says `rtx6000`
+  while the actual allocation is `rtx_5000` on `itiger08`/`itiger11`. This is a
+  naming/identity mismatch in the renderer profile; the device itself was
+  verified by Slurm. A later render must derive the device token from the
+  profile or explicitly document the legacy label.
+- Polling must use `find "$root" -name receipt.json` without a shallow
+  `-maxdepth`; previous shallow probes could not distinguish a missing receipt
+  from a deep one.
+- Current candidate remains render `315908` / job `315914`; no T52 result is
+  claimed while its staging steps are still running.
