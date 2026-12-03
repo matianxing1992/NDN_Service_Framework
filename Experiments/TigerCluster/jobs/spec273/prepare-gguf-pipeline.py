@@ -218,11 +218,20 @@ def render(profile, root, operator):
     grant = dict(authority_identity=authority, authority_service=network["artifact_service"],
                  authority_public_key_file=str(issuer_public),
                  requester_private_key_file=str(requester_private), protection_epoch=EPOCH)
+    interest_lifetime_ms = profile.get("interest_lifetime_ms", 5000)
+    max_event_retries = profile.get("max_event_retries", 8)
+    if (not isinstance(interest_lifetime_ms, int) or interest_lifetime_ms < 100 or
+            interest_lifetime_ms > 5000):
+        raise ValueError("request interest_lifetime_ms is outside the stream contract")
+    if (not isinstance(max_event_retries, int) or max_event_retries < 0 or
+            max_event_retries > 8):
+        raise ValueError("request max_event_retries is outside the stream contract")
     request = dict(service=network["service"], task="task", generation_mode="TOKEN_STREAMING",
                    tokenizer_digest=tokenizer_digest, options_file=str(options), max_candidates=1,
                    max_policy_ms=5000, provider_names=list(placements.values()),
                    timeout_ms=profile["request_timeout_ms"], ack_timeout_ms=5000,
                    no_progress_ms=profile["no_progress_ms"], independent_requests=True,
+                   interest_lifetime_ms=interest_lifetime_ms, max_event_retries=max_event_retries,
                    adapter_composition_digest=identity(adapter), task_descriptor_digest=schema,
                    input_layout_digest=schema, security_policy_digest=digest(policy.read_bytes()))
     turns = [dict(input_file=workload["input"], options_file=str(options),
