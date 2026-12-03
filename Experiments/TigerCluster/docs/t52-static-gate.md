@@ -854,3 +854,27 @@ memory/disk capacity.
   from a deep one.
 - Current candidate remains render `315908` / job `315914`; no T52 result is
   claimed while its staging steps are still running.
+
+### Shared-storage staging stalls (consolidated)
+
+| Attempt | Render / job | Nodes | Observation | Outcome |
+| --- | --- | --- | --- | --- |
+| 315568 | 315566 | itiger03,06 | Stage0 `STAGING`, `TotalCPU=00:00:00` for >1 h | cancelled after no committed material |
+| 315914 | 315908 | itiger08,11 | Stage0 `STAGING` ≥56 min, stage1 no receipt | left until deadline; no inference |
+| 315986 | 315980 | itiger08,10 | Stage0 `STAGING` ≥56 min with `TotalCPU` non-zero (about 2:17 at 10:37), stage1 waiting for Stage0 readiness | still running at this record |
+
+All three share the same **material transfer/reopen boundary**, not a model
+failure. Stage1 admission correctly waits for Stage0 readiness, so a Stage0
+stall occupies both nodes. The next attempt must first change or pre-stage the
+transfer path rather than repeat a whole-file copy from `/project` NFS.
+
+The render identity for 315980 is `cut20-1017-rtx5000-315980` and the job is
+`315986` on `itiger08`/`itiger10`; the earlier "current candidate 315908"
+statement is superseded. The node-side staging exception now records
+`gguf_staging.phase=STAGING` and `outcome` before mapping status, preserving the
+first boundary.
+
+`315986` must not be treated as PASS. The only staging success criterion is
+both role receipts at `gguf_staging.status=VERIFIED` with independent reopen
+receipts equal to the copy receipt, followed by two request/six-epoch oracle
+comparison.
