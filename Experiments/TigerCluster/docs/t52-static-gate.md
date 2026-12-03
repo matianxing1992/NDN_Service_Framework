@@ -651,3 +651,19 @@ to the new deployment and the remaining policy fields still match reference
 315512. The native plan recomputed the same cut and byte closures, and
 the catalog, manifest and artifact names agree. Keep every acceptance
 check, including the two real requests and the nonforced cleanup.
+
+Owner 315580 started deployment 315581 on the two RTX 5000 Ada nodes at
+22:54 CST. The superseded renderer 315577 was stopped after the
+verified render completed. In deployment 315581 the first SIF copy
+on `itiger07` completed in 37 s. The second copy on `itiger08` had
+written about 1.08 GB by 23:08 and had not reached native admission.
+The original deployment had written 5.48 GB of the Stage0 closure by
+the same time. Both allocations remained active.
+
+The affected nodes and `itiger02` mount `/project` as NFSv4. Bounded
+direct reads of the second GGUF shard from the allocated `itiger06`,
+`itiger07` and `itiger08` tasks did not finish within the diagnostic
+budget. A read of 64 MiB from the same offset on `itiger02` finished
+in 0.118 s. The staging counters and read probes locate the stall before
+the model runner. The underlying storage or network cause remains
+unresolved and neither GPU deployment has passed qualification.
