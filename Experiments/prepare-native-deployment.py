@@ -182,7 +182,7 @@ def check_slurm_image_inputs(placement, resources, env, *, seconds=60):
              "--purpose", "deployment"], env, home, seconds=seconds)
         expected = run(slurm_image_command(placement, home, [
             "/bin/cat", prefix / "share/ndnsf/stack-install-manifest.json"
-        ], workdir=env["TMPDIR"]), env, home, binary=True)
+        ], workdir=env["TMPDIR"]), env, home, binary=True, seconds=seconds)
     if receipt.stat().st_size != len(expected) or receipt.read_bytes() != expected:
         raise ValueError("DEPLOYMENT_IMAGE_INSTALL_RECEIPT_MISMATCH")
     ledger = json.loads(expected)
