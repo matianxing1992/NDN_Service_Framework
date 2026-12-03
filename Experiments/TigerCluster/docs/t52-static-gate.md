@@ -720,3 +720,37 @@ no inference epoch has started and no T52 result is claimed.
 
 A full retry requires a new render with the CPU-pool Ops fix and free GPU
 capacity on two nodes. The current job continues to use its frozen old wheel.
+
+### New-wheel full retry (job 315617)
+
+The stalled 315568 was cancelled and replaced by allocation 315617 on the same
+two RTX 6000 nodes using the CPU-pool Ops wheel
+(`sha256:3304cf72d5fc71822a1809c9309d40ee14642aeb7700891944b51d184d0b52c6`).
+The retry reused configuration seal
+`sha256:4673ee27448c538fe16d0e713066739d318daaf73cacad4846a5a91d1a35d7ee`,
+with a fresh boot id. Stage0 and Stage1 both staged and independently reopened
+their role closures; both installed CUDA Providers reached boot-ready. The
+Requester acquired Selection/ACK and began the first request.
+
+The first real full-model token was produced (` Paris`), after which the
+Requester failed with:
+
+```
+NATIVE_REQUEST_STAGE_FAILED code=NATIVE_STREAM_FAILED boundary=stream
+NATIVE_STREAM_FAILED domain=provider boundary=stream
+message=Core stream failed: stream event gap exceeded retry budget
+```
+
+Both Providers then observed cancellation and stopped naturally; the run
+reached a real inference step but did not complete the two-request/six-epoch
+acceptance. The staged material was released; no forced cleanup.
+
+The request renderer did not emit `interest_lifetime_ms`/`max_event_retries`, so
+the Requester used the generic 3x500 ms gap budget. Stage0's first full-model
+continuation took about 6.3 s, which exceeds that budget. The renderer now emits
+the protocol's maximum bounded values (`interest_lifetime_ms=5000`,
+`max_event_retries=8`) and validates them against `StreamRequestOptions`.
+Render 315643 sealed the updated candidate
+(`render-315643/deployment.json`). A full retry now requires two free RTX 6000
+nodes; at the time of this record itiger02/03 had all GPUs allocated and
+itiger06 had only one free.
