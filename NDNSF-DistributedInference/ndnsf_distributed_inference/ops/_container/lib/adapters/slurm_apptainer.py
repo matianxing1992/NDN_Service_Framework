@@ -265,10 +265,18 @@ class SlurmApptainerAdapter(Adapter):
                           timeout=deadline - time.monotonic())
         since = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(reference['submitted_after']))
         account_format = 'JobIDRaw,UID,Comment%256,State%40,ExitCode,NodeList%1024,JobName%128,Submit%32'
-        account = self._run(['sacct', '-n', '-P', '--user=' + str(reference['owner_uid']),
-                             '--name=' + reference['job_name'], '--starttime=' + since,
-                             '-o', account_format] + cluster,
-                            timeout=deadline - time.monotonic())
+        try:
+            account = self._run(['sacct', '-n', '-P', '--user=' + str(reference['owner_uid']),
+                                 '--name=' + reference['job_name'], '--starttime=' + since,
+                                 '-o', account_format] + cluster,
+                                timeout=deadline - time.monotonic())
+        except SlurmAdapterError:
+            # Accounting can be briefly unavailable while squeue is still
+            # authoritative. A live queue row must not be turned into a job
+            # failure (and cancelled) because sacct failed.
+            if not queue.stdout.strip():
+                raise
+            account = type('AccountQuery', (), {'stdout': ''})()
         if reference['job_id'] is not None and not queue.stdout.strip() and not account.stdout.strip():
             # A cancelled held job may have no Eligible time for the name/window query.
             # Validate the exact-ID record with the same boot and ownership checks below.
