@@ -804,3 +804,22 @@ qualification. A diagnostic deployment using the wrapper
 `/project/tma1/ndnsf-di/apptainer-overlay` was submitted but is pending on
 `itiger06` availability; no result is claimed. The proper candidate path remains
 a source-sealed SIF rebuild followed by a new render and oracle comparison.
+
+### Router-fix SIF and candidate (2026-12-03)
+
+The frozen SIF was rebuilt from a source seal derived from the earlier
+`9607c19a` workspace set with the current router file substituted:
+
+- build job `315845` completed `BUILT_UNQUALIFIED`;
+- new SIF: `runs/spec273-router-fix/app.sif`
+  `sha256:2b76d40543491f146796dbe8f01bc7f4cce6e0ad26efef564eb4ca7ab70d21b7`;
+- installed-input verification `315901` passed and reproduced the same
+  97-byte input bundle hash `sha256:2ebc221c...`;
+- render `315902` sealed deployment
+  `cut20-1017-rtx6000-315902` with the new SIF and router fix;
+- deployment owner job `315903` is pending because `itiger06` is still in
+  DRAIN; no result is claimed.
+
+This is a proper source-sealed candidate, unlike the earlier overlay. It still
+must run the two requests, pass `ndnsf-di-gguf-compare` against the frozen
+reference, and pass resource/cleanup reconciliation.
