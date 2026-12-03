@@ -893,7 +893,7 @@ the Requester exited 0 after **two requests**. Both outputs were:
 The frozen reference `315512` produced `[11111,16,1]` (EOS). The comparator
 again rejected the candidate. The first layer-0 routed-weight difference is now
 about `4.3e-4` (`ffn_moe_weights_scaled-0`), still far above the frozen
-`1e-6` route tolerance; top-K IDs match the reference for the inspected tokens.
+`1e-6` route tolerance; layer-0 top-K rows were sampled and matched the reference on the inspected values; this is not a claim for all 40 layers.
 The third token changed from the pre-fix candidate's 455 to 223, so the BF16
 router change affected the result but did not close the oracle boundary.
 
