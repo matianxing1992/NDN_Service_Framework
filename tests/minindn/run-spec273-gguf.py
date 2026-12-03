@@ -79,7 +79,7 @@ def prepare_model(work, commands, env):
                "splitter": {"kind": "DEEPSEEK_V41_GGUF", "roles": list(ROLES.values()), "cuts": [2],
                             "resources_by_role": {role: resource for role in ROLES.values()}},
                "recipe": {"artifact_profile_digest": profile, "backend_abi": ABI,
-                          "quantization": "none", "protection_epoch": "epoch-1"},
+                          "quantization": "iq2-xxs-iq4-nl", "protection_epoch": "epoch-1"},
                "input_format": "OPAQUE", "max_payload_bytes": 4096}
     limits = dict(context_tokens=8, state_bytes=1 << 20, host_expert_cache_bytes=1 << 20,
                   expert_workspace_bytes=4 << 20, layer_workspace_bytes=4 << 20,

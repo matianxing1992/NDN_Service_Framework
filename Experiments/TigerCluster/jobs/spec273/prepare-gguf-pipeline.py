@@ -39,6 +39,9 @@ def read(path):
 
 
 def render(profile, root, operator):
+    quantization = profile["quantization"]
+    if not isinstance(quantization, str) or not re.fullmatch(r"[A-Za-z0-9.=-]+", quantization):
+        raise ValueError("GGUF quantization must be an NDN model path atom")
     sys.path.insert(0, str(CHECKOUT / "Experiments"))
     base = runpy.run_path(str(CHECKOUT / "Experiments/prepare-native-deployment.py"))
     credentials = runpy.run_path(str(CHECKOUT / "tests/fixtures/spec242/prepare-deployment.py"))
@@ -135,7 +138,7 @@ def render(profile, root, operator):
                           backends=[backends[stage["role"]]]) for stage in stages}),
         recipe=dict(artifact_profile_digest=artifact_profile, protection_epoch=EPOCH,
                     backend_abi_by_role={role: ABIS[backend] for role, backend in backends.items()},
-                    quantization=profile["quantization"]), input_format="OPAQUE",
+                    quantization=quantization), input_format="OPAQUE",
         max_payload_bytes=4096)
     limits = dict(bootstrap_ms=120000, max_source_bytes=material["metadata_budget_bytes"],
                   max_assembled_bytes=1 << 20)

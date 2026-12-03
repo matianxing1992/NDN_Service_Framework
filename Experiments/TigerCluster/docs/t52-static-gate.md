@@ -520,3 +520,21 @@ The reference still verifies its dependencies and all six shard hashes
 on the allocated host before launching the native runner.
 Job 315503 resumed writing the third shard while the node was still
 draining. Job 315512 remains pending on the failure dependency.
+
+Full deployment 315505 reached both native Providers after processing
+189,873,564,704 B for Stage0 in 4,013.48 s and 138,238,967,104 B for Stage1
+in 369.65 s, including independent reopens. Both Providers accepted the
+Request, and the Requester acquired both grants. Its first failure was at
+`ACK_CLOSED`, when fixed assignment publication passed the full profile
+label `IQ2_XXS+IQ4_NL` to `nativeModelPathFacts`. The underscore and plus
+sign are outside the NDN model path atom grammar. No inference epoch
+completed. Both Providers exited naturally and released their private copies.
+
+The renderer rejects malformed quantization labels before any filesystem
+or Slurm preparation. The corrected profile uses `iq2-xxs-iq4-nl`. This
+changes the sealed recipe and corresponding role artifact identities.
+The native MiniNDN fixture used the corrected label with the same
+installed application source, published the fixed assignments under that
+component, matched all six fixture epochs and released all ten processes
+without forced cleanup. The failed deployment evidence is saved under
+`results/spec273-rtx5000-two-node.O4SK352q/full-runtime/`.

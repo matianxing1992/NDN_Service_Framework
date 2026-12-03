@@ -322,6 +322,11 @@ python3 Experiments/TigerCluster/jobs/spec273/prepare-gguf-pipeline.py \
 The profile supplies `platform`, `release` and `nodes` from the deployment
 contract, `id`, `model_name`, `source_revision`, `quantization`, `cut`,
 `layer_count`, `request_timeout_ms`, `no_progress_ms` and `storage_budget_bytes`.
+Set `quantization` to `iq2-xxs-iq4-nl` for the 1017 text candidate. The
+Requester uses this label as the quantization component of the fixed
+assignment Data name. It accepts ASCII letters, digits, periods, hyphens
+and equals signs. Tensor encodings still come from the authenticated GGUF
+inventory.
 List `Stage0` and `Stage1` in order under `stages`, each with `node`, `budget`,
 and `cpu_limits`. A CUDA stage also declares its allocation `device` and
 `cuda_limits`. In `material`, supply `index`, `inventory`, `metadata`, `pin`,
