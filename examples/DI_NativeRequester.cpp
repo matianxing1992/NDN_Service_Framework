@@ -1929,6 +1929,14 @@ run(int argc, char** argv, bool& drainFailed)
       std::cout << "NATIVE_CONVERSATION_TURN_START index=" << turnIndex
                 << " request=" << handle.id() << std::endl;
 
+    const auto cancelAndDrain = [&] {
+      handle.cancel();
+      if (!runtimeGuard.close(std::chrono::seconds(6)))
+        throw std::runtime_error("NATIVE_REQUEST_CANCEL_DRAIN_TIMEOUT");
+      std::cout << "NATIVE_REQUEST_CANCEL_DRAINED request=" << handle.id() << std::endl;
+      throw std::runtime_error("NATIVE_REQUEST_INTERRUPTED");
+    };
+
     if (streaming) {
       auto reader = handle.events();
       bool livePendingReported = false;
@@ -1937,8 +1945,8 @@ run(int argc, char** argv, bool& drainFailed)
                   << " request=" << handle.id() << std::endl;
       while (!terminalSeen) {
         if (interrupted) {
-          handle.cancel();
-          throw std::runtime_error("NATIVE_REQUEST_INTERRUPTED");
+          reader.close();
+          cancelAndDrain();
         }
         const auto remaining = reader.remainingTimeout();
         if (remaining.count() <= 0) {
@@ -2038,13 +2046,8 @@ run(int argc, char** argv, bool& drainFailed)
     }
     else {
       while (true) {
-        if (interrupted) {
-          handle.cancel();
-          if (!runtimeGuard.close(std::chrono::seconds(6)))
-            throw std::runtime_error("NATIVE_REQUEST_CANCEL_DRAIN_TIMEOUT");
-          std::cout << "NATIVE_REQUEST_CANCEL_DRAINED request=" << handle.id() << std::endl;
-          throw std::runtime_error("NATIVE_REQUEST_INTERRUPTED");
-        }
+        if (interrupted)
+          cancelAndDrain();
         try {
           result = handle.result(std::chrono::milliseconds(100));
           break;

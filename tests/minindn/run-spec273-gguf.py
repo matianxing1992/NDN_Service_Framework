@@ -2,6 +2,7 @@
 """Exercise installed GGUF Requester, Authority and Providers across MiniNDN."""
 
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -308,8 +309,43 @@ def prepare_actors(work, catalog, metadata, commands, env, fixture, staging):
     return environments, commands_by_actor, requester_config
 
 
+def check_live_cancellation(ndn, start, commands, config, model, output, work, receipt):
+    result = work / "cancelled.json"
+    link, = ndn.net.linksBetween(ndn.net["provider0"], ndn.net["router"])
+    with ExitStack() as restore:
+        # Give the test a bounded interval between role admission and completion.
+        for interface in (link.intf1, link.intf2):
+            restore.callback(interface.config, bw=1000, delay="0.25ms")
+            if any(interface.config(bw=1000, delay="90ms")["tcoutputs"]):
+                raise RuntimeError("could not delay the fixture's Stage0 link")
+        process, log = start("user", "cancelled", [commands["requester"], "--config", config,
+                             "--input", model / "input.bundle", "--output", result])
+        deadline = time.monotonic() + 20
+        while process.poll() is None and time.monotonic() < deadline:
+            seen = [re.findall(r"EPOCH_COORDINATOR_BEGIN[^\n]*requestId=(\S+)",
+                              (output / (actor + ".log")).read_text()) for actor in ROLES]
+            if all(seen) and seen[0][0] == seen[1][0]:
+                request = seen[0][0]
+                break
+            time.sleep(0.005)
+        else:
+            raise RuntimeError("request did not enter both native Provider coordinators")
+        process.send_signal(signal.SIGTERM)
+        status = process.wait(timeout=12)
+        text = log.read_text()
+        marker = f"NDNSF_DI_NATIVE_CANCELLATION_RECEIPT requestId={request} "
+        records = [line.split(marker, 1)[1] for line in text.splitlines() if marker in line]
+        receipt["cancellation"] = dict(requestId=request, exit=status, receipt=records,
+                                       outputExists=result.exists())
+        if (status != 1 or result.exists() or records != ["expected=2 fenced=2 drained=2"] or
+                f"NATIVE_REQUEST_CANCEL_DRAINED request={request}" not in text or
+                "NATIVE_REQUEST_INTERRUPTED" not in text):
+            raise RuntimeError("stream cancellation did not fence and drain the selected roles")
+    return request
+
+
 def run_network(args, output, work, commands, environments, invocations, config, model,
-                fixture, receipt):
+                fixture, receipt, *, check_cancellation=False):
     from minindn.apps.app_manager import AppManager
     from minindn.apps.nfd import Nfd
     from minindn.helpers.nfdc import Nfdc
@@ -393,6 +429,12 @@ def run_network(args, output, work, commands, environments, invocations, config,
                 receipt["boundary"] = f"{actor}-startup"
                 process, path = start(actor, actor, invocations[actor])
                 fixture["wait_marker"](process, path, marker, timeout=30)
+            cancelled_request = None
+            if check_cancellation:
+                receipt["boundary"] = "native-cancel"
+                cancelled_request = check_live_cancellation(
+                    ndn, start, commands, config, model, output, work, receipt)
+                del processes["cancelled"]
             receipt["rounds"] = []
             oracle = json.loads((model / "oracle.json").read_bytes())
             for name in ("first", "repeat"):
@@ -435,6 +477,11 @@ def run_network(args, output, work, commands, environments, invocations, config,
             stats_file = work / actor / "stats.jsonl"
             stats = [json.loads(line) for line in stats_file.read_text().splitlines()]
             requests = {row["requestId"]: row for row in stats if row["type"] == "request"}
+            if cancelled_request is not None:
+                cancelled = requests.pop(cancelled_request, None)
+                if (not cancelled or cancelled["completionAdmitted"] or
+                        "CANCELLED_OR_EXPIRED" not in (cancelled.get("failureReason") or "")):
+                    raise RuntimeError(f"cancelled request reached completion or lacks a fence for {role}")
             if set(requests) != {row["requestId"] for row in receipt["rounds"]}:
                 raise RuntimeError(f"missing request work statistics for {role}")
             for request in requests.values():
@@ -458,6 +505,13 @@ def run_network(args, output, work, commands, environments, invocations, config,
         for actor, role in ROLES.items():
             destination = output / (actor + "-epoch-capture")
             shutil.copytree(work / actor / "stats.jsonl.kv-complete", destination)
+            if cancelled_request is not None:
+                for path in destination.glob("*.json"):
+                    record = json.loads(path.read_bytes())["record"]
+                    if record["requestId"] == cancelled_request:
+                        if record["inferenceEpoch"] != 0:
+                            raise RuntimeError(f"cancelled request committed a decode epoch for {role}")
+                        path.unlink()
             files = sorted(destination.glob("*.json"))
             if len(files) != len(receipt["rounds"]) * len(oracle["tokenIds"]):
                 raise RuntimeError(f"wrong committed-epoch capture count for {role}")
@@ -668,7 +722,11 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--extra-library-path", type=Path)
     parser.add_argument("--prepare-only", action="store_true")
+    parser.add_argument("--check-cancellation", action="store_true",
+                        help="cancel a live request before running the ordinary requests")
     args = parser.parse_args()
+    if args.prepare_only and args.check_cancellation:
+        parser.error("--check-cancellation requires running the network fixture")
     if not args.prepare_only and os.geteuid() != 0:
         parser.error("MiniNDN requires root")
     os.umask(0o077)
@@ -720,7 +778,7 @@ def main():
             if not args.prepare_only:
                 fixture["install_termination_handlers"]()
                 run_network(parser, output, work, commands, environments, invocations, config,
-                            model, fixture, receipt)
+                            model, fixture, receipt, check_cancellation=args.check_cancellation)
             receipt["boundary"] = None
             receipt["status"] = "PREPARED" if args.prepare_only else "PASS"
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:

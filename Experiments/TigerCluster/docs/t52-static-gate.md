@@ -76,8 +76,8 @@ Available real evidence:
 - The installed expert probe can select a CUDA device and execute the existing
   expert graph with bounded resident weights and graph buffers. Local checks
   used the GGML CPU backend for graph execution and exercised the installed
-  probe's unavailable-device error. CUDA kernel execution and its additional
-  workspace still need a matching installed CUDA candidate and a device check.
+  probe's unavailable-device error. The later H100 and Ada runs below checked
+  actual CUDA execution and sampled device memory for the MoE probe.
 - The hybrid CUDA stage factory consumes the slot bound by authenticated
   Selection and passes the configured weight and graph budgets to the same
   backend. It shares the CPU stage's KV and epoch commit path. CPU retains
@@ -123,8 +123,8 @@ Missing hop:
   right-hand ranges beginning at 24 or 37 require compressed KV owned by
   layer 20 and are rejected. The existing `gguf-llama-serve`
   probes exercise whole-model logits. The CPU stage runner now covers the
-  local computation and tensor boundary. The hybrid stage still needs a real
-  CUDA-linked install and a full quantized protected PP request.
+  local computation and tensor boundary. The mixed Slurm fixture covers
+  managed CPU/CUDA placement. A full quantized protected PP request remains open.
 - The installed Requester can prepare the GGUF catalog from staged metadata
   without running an NFD transport or model Repo. This check uses a small
   local fixture and exercises preparation only. The planner checks token
@@ -247,6 +247,28 @@ Missing hop:
   node audit found zero survivors. The receipt is
   `results/spec273-slurm-pipeline.sexYPdnC/qualification/result.json`.
   This qualifies the single-node mixed native deployment on the fixture.
+
+- The subsequent installed CPU MiniNDN cancellation probe waited until both
+  Provider coordinators were active before sending SIGTERM to the Requester.
+  The Requester exited with `NATIVE_REQUEST_INTERRUPTED` and created no
+  result file. It returned no native cancellation receipt, and both Providers
+  reached normal coordinator completion about 1.4 seconds after the Requester
+  recorded its terminal transition. The first attempt interrupted before
+  Stage0's coordinator had started and only observed cancellation at Stage1.
+  The first two attempts are retained under
+  `results/spec273-slurm-pipeline.sexYPdnC/local-cancel` and `local-cancel-retry`.
+  The CLI now closes the stream reader and explicitly drains the Runtime while
+  its RequestHandle still owns the native client. Keeping the client alone
+  allowed both remote drain acknowledgments, but still timed out locally
+  because the open reader held the terminal channel's work ticket. The full
+  fix passed `tests/minindn/run-spec273-gguf.py --check-cancellation` with the
+  Waf-installed binaries. Both roles fenced and drained. Neither admitted
+  completion or committed a decode epoch for the cancelled request. Fresh
+  requests on the same boot each matched all three oracle epochs. The final
+  repetition took 2.535 and 2.533 s, and all ten processes exited without forced
+  cleanup. See `results/spec273-slurm-pipeline.sexYPdnC/local-cancel-maintained-final/result.json`.
+  The Slurm application SIF above predates this Requester change. Repeat the
+  installed entry check on the rebuilt image before freezing T52.
 
 - The original metadata shard and all six source headers cover the proposed
   `cut20` geometry with context 64. Stage0/Stage1 each use 60 routed matrices
