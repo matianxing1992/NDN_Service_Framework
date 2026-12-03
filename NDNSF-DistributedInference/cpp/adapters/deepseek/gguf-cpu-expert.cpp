@@ -488,27 +488,16 @@ private:
     const auto* correction = reinterpret_cast<const float*>(bias->data());
     std::vector<float> affinities(tokens * count);
     std::vector<float> decoded(m_hidden);
-    // llama.cpp's BF16 gate input multiplies BF16 weights by a BF16-rounded
-    // activation and accumulates in float.  Keep the same operand precision so
-    // the routed weights match the independent reference rather than only being
-    // mathematically close in double precision.
-    std::vector<float> routerInput;
-    const bool bf16Router = weights.router.tensor->type == GgufTensorType::BF16;
-    if (bf16Router) {
-      std::vector<ggml_bf16_t> rounded(m_hidden);
-      routerInput.resize(input.size());
-      for (std::size_t token = 0; token < tokens; ++token) {
-        ggml_cpu_fp32_to_bf16(input.data() + token * m_hidden, rounded.data(), m_hidden);
-        ggml_cpu_bf16_to_fp32(rounded.data(), routerInput.data() + token * m_hidden, m_hidden);
-      }
-    }
-    const auto& routerActivations = bf16Router ? routerInput : input;
+    // The upstream BF16 gate path requests F32 source precision for a
+    // non-quantized gate weight and accumulates in F32.  Convert the BF16
+    // weight rows to F32 and keep the activation in F32; use float (not double)
+    // accumulation to match the reference kernel.
     for (std::size_t id = 0; id < count; ++id) {
       if (requireActive)
         requireActive();
       const auto offset = id * m_hidden;
       const float* row;
-      if (bf16Router) {
+      if (weights.router.tensor->type == GgufTensorType::BF16) {
         ggml_cpu_bf16_to_fp32(reinterpret_cast<const ggml_bf16_t*>(router->data()) + offset,
                               decoded.data(), m_hidden);
         row = decoded.data();
@@ -517,7 +506,7 @@ private:
         row = reinterpret_cast<const float*>(router->data()) + offset;
       }
       for (std::size_t token = 0; token < tokens; ++token) {
-        const auto* source = routerActivations.data() + token * m_hidden;
+        const auto* source = input.data() + token * m_hidden;
         float dot = 0.0f;
         for (std::size_t col = 0; col < m_hidden; ++col)
           dot += row[col] * source[col];
