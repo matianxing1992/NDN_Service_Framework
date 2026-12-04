@@ -369,3 +369,16 @@ post HcExpand，与 FULL 图逐层一致。零权重 toy 最终 full=1、tp=1。
   外部 SUM 后 post；40 层循环得到 full=0.877258、tp=0.877258。
 这不是独立参考（FULL 与 rank 图使用同一组 custom op 和相同 seed 权重），但证明
 非零权重下 PP cut20 与 TP partial/SUM 的结构路径自洽。
+
+## Qwen4 tiny PyTorch reference（2026-12-04）
+
+在 Tiger 的独立 Python 3.11 环境（`torch 2.6.0+cpu`、`transformers 5.26.0.dev0`、
+onnx/onnxruntime）上，用官方 config 缩小为 4 层、hidden 64、8 experts/top2、
+vocab 256 的 Qwen4 模型，CPU 前向得到：
+
+- 参数 2,751,820；
+- logits `[1,3,256]`，全部有限。
+
+注意：该 transformers 提交的 QSA indexer 有一个 `scatter` index dtype 问题，需要
+`scatter_indices.long()`；这是参考环境补丁，不进入产品代码。该 tiny 模型可作为
+toy 的独立参考，之后需要把同一权重与 custom-op 图对齐。
