@@ -406,3 +406,17 @@ T00 的 toy custom-op 图是同一类边界。另试了 `dynamo=True` 导出，�
   FAILED，已修正为 `seq 0..n-1` 后全部通过。
 
 这是 T01 的模型源物料，尚不是 ONNX 工件。
+
+## 全量 Qwen4 BF16 PyTorch 参考前向（2026-12-04）
+
+在 Tiger `itiger01`（Slurm 316597，16 CPU、256 GB 申请）上加载完整 33 个
+BF16 shard，CPU 前向 `input_ids=[1,2,3]`：
+
+- logits shape `[1,3,248320]`；
+- logits SHA-256：
+  `sha256:bc42da5adb8c28f010930c95aa3180c8a5250c4a1945e203213e5e218278946f`；
+- 前 8 个 logits：`[4.59375,6.3125,5.84375,1.5,1.65625,1.3671875,1.28125,4.65625]`；
+- 进程峰值 RSS 约 **80.6 GB**。
+
+这是全量模型的独立 PyTorch 参考，不是 ONNX/NDNSF 候选结果；可用于后续
+T01/T02/T03 的参考侧，但尚未与 custom-op 图对齐。
