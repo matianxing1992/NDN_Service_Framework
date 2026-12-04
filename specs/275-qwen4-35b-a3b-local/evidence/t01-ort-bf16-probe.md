@@ -304,3 +304,14 @@ ORT 1.26 CPU toy 图（1 head/2D、8 keys、block 4、top1）得到 `[0,1,2,3]`�
 库实际执行，输出 `[0.5,0.5]`（零权重 HC gate 的默认 sigmoid 0.5），图完整跑通。
 这不是独立数值参考，也没有独立参考/两轮会话；下一步需要给 toy 注入可区分权重
 和参考，并切 PP2/TP2。
+
+## PP2 cut20 toy handoff（2026-12-04）
+
+生成器支持 `START END` 参数。分别生成 layers 0–19 和 20–39 两张 toy 图：
+
+- PP0 输出 hcut `[1,4,64]`；
+- PP1 以该 hcut 为输入，输出 final `0.5`；
+- 与完整 40 层 toy 图输出一致（零权重下 HC gate 默认值）。
+
+这是结构/接口连通性证据，不是独立数值参考；尚未接入 NDNSF DI 的角色计划和
+MiniNDN。
