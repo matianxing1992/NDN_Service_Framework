@@ -10,6 +10,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-moe.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-delta.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-delta-conv.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-gated-norm.hpp"
 
 #include <boost/process.hpp>
 #include <onnx/onnx_pb.h>
@@ -1233,6 +1234,12 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
   BOOST_CHECK_CLOSE(deltaConv.output.at(0), 0.0322262447F, 0.0001);
   BOOST_CHECK_CLOSE(deltaConv.output.at(1), 0.1405441252F, 0.0001);
   BOOST_CHECK((deltaConv.state == std::vector<float>({0, 1, 2})));
+  const auto gatedNorm = qwen4::qwen4RmsNormGated({3.0F, 4.0F}, {1.0F, 1.0F},
+                                                  1, 2, 0.0F, {1.0F, 1.0F});
+  BOOST_CHECK_CLOSE(gatedNorm.at(0), 0.6203237770F, 0.0001);
+  BOOST_CHECK_CLOSE(gatedNorm.at(1), 0.8270984293F, 0.0001);
+  BOOST_CHECK_THROW(qwen4::qwen4RmsNormGated({3.0F}, {3.0F}, 1, 2, 0.0F, {1, 1}),
+                    std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_CASE(ExternalBf16RowsRequireCastBeforeCpuMatMul)

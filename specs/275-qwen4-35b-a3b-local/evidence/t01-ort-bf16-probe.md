@@ -163,3 +163,10 @@ Native test 用 1 channel/2 tokens 验证输出 `[0.0322262447,0.1405441252]` �
 计算应为 `x * rsqrt(mean(x^2)+eps) * (1+weight)`，不是直接乘 `weight`。
 `qwen4PleRmsNorm` 已修正；native test 用 weight=0 保持原期望，并新增 weight=1
 的 `1.6970562748` 断言。该修正同样影响 HC/PLE 层的 1+weight 语义。
+
+## RMSNormGated（2026-12-04）
+
+新增 `qwen4RmsNormGated`：按 head_dim 做 RMSNorm，乘 checkpoint weight，
+再乘 SiLU(gate)。Native test 用 `[3,4]`、全 1 gate/weight 验证
+`[0.6203237770,0.8270984293]` 和尺寸拒绝；测试通过。该语义为
+`Qwen4MoeTextRMSNormGated` 的 weight（ones），与 PLE 的零中心 `1+weight` 不同。
