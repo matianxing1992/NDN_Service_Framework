@@ -200,6 +200,27 @@ qwen4PleShortConv(const std::vector<float>& input, std::int64_t tokens,
 }
 
 std::vector<float>
+qwen4PleLinear(const std::vector<float>& input, std::int64_t tokens,
+               std::int64_t inputSize, std::int64_t outputSize,
+               const std::vector<float>& weight)
+{
+  if (tokens <= 0 || inputSize <= 0 || outputSize <= 0 ||
+      input.size() != static_cast<std::size_t>(tokens * inputSize) ||
+      weight.size() != static_cast<std::size_t>(inputSize * outputSize))
+    throw std::invalid_argument("QWEN4_PLE_LINEAR");
+  std::vector<float> output(static_cast<std::size_t>(tokens * outputSize));
+  for (std::int64_t token = 0; token < tokens; ++token)
+    for (std::int64_t out = 0; out < outputSize; ++out) {
+      double value = 0;
+      for (std::int64_t in = 0; in < inputSize; ++in)
+        value += static_cast<double>(input[static_cast<std::size_t>(token * inputSize + in)]) *
+                 weight[static_cast<std::size_t>(out * inputSize + in)];
+      output[static_cast<std::size_t>(token * outputSize + out)] = static_cast<float>(value);
+    }
+  return output;
+}
+
+std::vector<float>
 qwen4PleRmsNorm(const std::vector<float>& input, std::int64_t tokens,
                 std::int64_t groups, std::int64_t groupSize, float epsilon,
                 const std::vector<float>& weight)

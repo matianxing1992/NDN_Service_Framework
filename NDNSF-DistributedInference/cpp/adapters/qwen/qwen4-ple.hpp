@@ -62,6 +62,12 @@ qwen4PleShortConv(const std::vector<float>& input, std::int64_t tokens,
                   std::int64_t channels, const std::vector<float>& weight,
                   const std::vector<float>& state);
 
+/** Row-major F32 linear projection used by the PLE key/value projections. */
+std::vector<float>
+qwen4PleLinear(const std::vector<float>& input, std::int64_t tokens,
+               std::int64_t inputSize, std::int64_t outputSize,
+               const std::vector<float>& weight);
+
 /** Grouped RMSNorm used by the PLE key/query/conv projections. */
 std::vector<float>
 qwen4PleRmsNorm(const std::vector<float>& input, std::int64_t tokens,

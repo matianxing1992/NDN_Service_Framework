@@ -97,3 +97,9 @@ native test 同时覆盖正常 gather（3 行 × 4 列）和非法行/空表；�
 - 尺寸不符被拒绝。
 
 测试通过。尚未接入真实投影权重和 PLE 表。
+
+## PLE F32 linear（2026-12-04）
+
+新增 `qwen4PleLinear`（row-major F32 权重 `[out, in]`），用于 PLE key/value
+投影的测试替身。Native test 验证 2×2 恒等投影和尺寸拒绝；测试通过。真实投影权重
+仍来自 Qwen4 checkpoint，尚未接入。
