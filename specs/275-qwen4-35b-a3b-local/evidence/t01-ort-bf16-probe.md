@@ -941,3 +941,14 @@ state-root/OpenSSL 问题未执行。profile 标记 `DRAFT_NOT_RUNNABLE`，不�
   一致，测试通过。
 
 这把 EP2 从文档设计落到可用算子；仍缺 EP2 role plan、SUM/rank 校验和 MiniNDN。
+
+## GDN prefill T>1（2026-12-04）
+
+`GatedDeltaKernel` 改为按 hidden 元素数推断 tokens，顺序执行单 token decode 并传递
+conv/recurrent state；输出 `[T,hidden]`。
+
+tiny Qwen4 GDN T=2 prefill 与 PyTorch 对比：
+
+- maxabs `7.45e-9`，通过。
+
+Attention 的 T>1 prefill 和逐 token M-RoPE 尚未改；D1 仅 GDN 部分完成。

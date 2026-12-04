@@ -382,19 +382,29 @@ struct GatedDeltaKernel
     state.conv = copy(ctx.GetInput(10), convDim * 3);
     state.recurrent = copy(ctx.GetInput(11), valueHeads * keyDim * valueDim);
     const auto* hiddenData = hidden.GetTensorData<float>();
-    const auto result = ndnsf::di::qwen4::qwen4GatedDeltaDecode(
-      std::vector<float>(hiddenData, hiddenData + hiddenSize), weights, state, hiddenSize,
-      keyHeads, valueHeads, keyDim, valueDim, 1e-6F);
-    std::vector<std::int64_t> outputShape{hiddenSize};
+    const auto elementCount = hidden.GetTensorTypeAndShapeInfo().GetElementCount();
+    if (hiddenSize <= 0 || elementCount == 0 || elementCount % hiddenSize != 0)
+      throw std::runtime_error("Qwen4GatedDelta hidden size");
+    const auto tokens = static_cast<std::int64_t>(elementCount / hiddenSize);
+    std::vector<float> allOutputs(static_cast<std::size_t>(tokens * hiddenSize));
+    for (std::int64_t token = 0; token < tokens; ++token) {
+      const auto* offset = hiddenData + token * hiddenSize;
+      const auto result = ndnsf::di::qwen4::qwen4GatedDeltaDecode(
+        std::vector<float>(offset, offset + hiddenSize), weights, state, hiddenSize,
+        keyHeads, valueHeads, keyDim, valueDim, 1e-6F);
+      std::copy(result.output.begin(), result.output.end(),
+                allOutputs.begin() + token * hiddenSize);
+      state = result.state;
+    }
+    std::vector<std::int64_t> outputShape{tokens, hiddenSize};
     auto output = ctx.GetOutput(0, outputShape);
-    std::copy(result.output.begin(), result.output.end(), output.GetTensorMutableData<float>());
+    std::copy(allOutputs.begin(), allOutputs.end(), output.GetTensorMutableData<float>());
     std::vector<std::int64_t> convShape{convDim * 3};
     auto convState = ctx.GetOutput(1, convShape);
-    std::copy(result.state.conv.begin(), result.state.conv.end(),
-              convState.GetTensorMutableData<float>());
+    std::copy(state.conv.begin(), state.conv.end(), convState.GetTensorMutableData<float>());
     std::vector<std::int64_t> recurrentShape{valueHeads * keyDim * valueDim};
     auto recurrent = ctx.GetOutput(2, recurrentShape);
-    std::copy(result.state.recurrent.begin(), result.state.recurrent.end(),
+    std::copy(state.recurrent.begin(), state.recurrent.end(),
               recurrent.GetTensorMutableData<float>());
   }
 };
