@@ -932,3 +932,17 @@ The observation gap is now closed on the reference side: reference job
 `83667189` runner. The candidate observer and layer-0 captures are committed
 but are not yet in the deployed SIF; an overlay diagnostic is pending on free
 RTX 5000 nodes. No T52 result is claimed.
+
+### Reference hidden capture and candidate-capture attempt
+
+Reference job `316183` completed with the extended runner and wrote
+`hc_attn_pre-0`, `hc_ffn_pre-0` and `ffn_norm-0` under
+`/project/tma1/ndnsf-di/ref-hidden-316183/layers/epoch-0.json`. The runner
+change is commit `83667189`.
+
+The matching candidate capture was attempted as an overlay diagnostic because
+the deployed SIF predates the observer. The first attempt (`316187`) was killed
+by the same `sacct` accounting outage; the installed operator adapter was then
+patched with the live-queue fallback (`15e6d275`), but the retry could not start
+because another operation still owned the deployment (`DEPLOYMENT_BUSY`).
+No candidate hidden tensors or T52 pass exist yet.
