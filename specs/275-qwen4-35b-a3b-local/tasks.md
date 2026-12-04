@@ -203,3 +203,8 @@ GatedDelta T=2 maxabs 7.45e-9；Attention T=2 maxabs 5.59e-9（恒等 RoPE）；
 ### 2026-12-04 EP2 SUM 校验
 
 新增 qwen4MoeSumChecked，合法/重复 rank/错 epoch native 测试通过；待接入 DI 与 NDN。
+
+
+### 2026-12-04 EP2 BF16 partial
+
+新增 MoeExpertPartialBf16，按专家/通道读取 BF16，native 与 full routed 一致。

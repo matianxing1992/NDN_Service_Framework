@@ -1364,6 +1364,25 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
     {expert0, expert1}, 2, {0, 0}, 1, 2, 3, 1, 2, 3), std::invalid_argument);
   BOOST_CHECK_THROW(qwen4::qwen4MoeSumChecked(
     {expert0, expert1}, 2, {0, 1}, 2, 2, 3, 1, 2, 3), std::invalid_argument);
+  const auto toBf16 = [] (const std::vector<float>& values) {
+    std::vector<std::uint16_t> bits;
+    bits.reserve(values.size());
+    for (const auto value : values) {
+      std::uint32_t wide = 0;
+      std::memcpy(&wide, &value, sizeof(wide));
+      bits.push_back(static_cast<std::uint16_t>(((wide + 0x8000U) & 0xffff0000U) >> 16));
+    }
+    return bits;
+  };
+  const auto bfGateUp = toBf16(expertWeights.gateUp);
+  const auto bfDown = toBf16(expertWeights.down);
+  const auto bf0 = qwen4::qwen4MoeExpertPartialBf16(
+    {1.0F, 0.0F}, splitRouting, 1, 2, 2, 1, bfGateUp, bfDown, 0, 1);
+  const auto bf1 = qwen4::qwen4MoeExpertPartialBf16(
+    {1.0F, 0.0F}, splitRouting, 1, 2, 2, 1, bfGateUp, bfDown, 1, 2);
+  const auto bfSum = qwen4::qwen4MoeSum({bf0, bf1}, 2);
+  BOOST_CHECK_CLOSE(fullExpert.at(0), bfSum.at(0), 0.0001);
+  BOOST_CHECK_CLOSE(fullExpert.at(1), bfSum.at(1), 0.0001);
 }
 
 BOOST_AUTO_TEST_CASE(ExternalBf16RowsRequireCastBeforeCpuMatMul)

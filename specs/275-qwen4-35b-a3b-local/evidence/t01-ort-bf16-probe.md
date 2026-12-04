@@ -1003,3 +1003,12 @@ native test 覆盖：
 - 错 epoch：抛错。
 
 这补上了 SUM 的 rank/edge 校验入口；尚未接入 custom op/DI role plan。
+
+## EP2 BF16 专家 partial（2026-12-04）
+
+新增 `qwen4MoeExpertPartialBf16` / `MoeExpertPartialBf16`：
+
+- gateUp/down 以 BF16 输入，按选中专家/通道逐值转 F32，不再整表复制为 F32；
+- native test 用可精确表示的 0/1 权重，BF16 partial 求和与 full routed 一致。
+
+这降低了 D1 的整表 F32 拷贝风险；仍需在 35B 形状测峰值，并接入 role plan。

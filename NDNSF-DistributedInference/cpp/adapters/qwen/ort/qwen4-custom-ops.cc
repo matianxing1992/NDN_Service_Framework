@@ -923,6 +923,62 @@ struct MoeExpertPartialOp : Ort::CustomOpBase<MoeExpertPartialOp, MoeExpertParti
 private:
   const char* m_provider;
 };
+
+struct MoeExpertPartialBf16Kernel
+{
+  MoeExpertPartialBf16Kernel(const OrtApi&, const OrtKernelInfo*) {}
+  void Compute(OrtKernelContext* context) const
+  {
+    Ort::KernelContext ctx(context);
+    const auto config = ctx.GetInput(4);
+    const auto* c = config.GetTensorData<std::int64_t>();
+    if (c[0] != 8) throw std::runtime_error("Qwen4MoeExpertPartialBf16 config");
+    const auto tokens = c[1], hiddenSize = c[2], intermediate = c[3], experts = c[4],
+               topK = c[5], begin = c[6], end = c[7];
+    auto copyF = [](const Ort::ConstValue& v, std::size_t n) {
+      if (v.GetTensorTypeAndShapeInfo().GetElementCount() != n)
+        throw std::runtime_error("Qwen4 tensor size mismatch");
+      const auto* p = v.GetTensorData<float>();
+      return std::vector<float>(p, p + n);
+    };
+    auto copyBf = [](const Ort::ConstValue& v, std::size_t n) {
+      if (v.GetTensorTypeAndShapeInfo().GetElementCount() != n)
+        throw std::runtime_error("Qwen4 tensor size mismatch");
+      const auto* p = v.GetTensorData<std::uint16_t>();
+      return std::vector<std::uint16_t>(p, p + n);
+    };
+    const auto hidden = copyF(ctx.GetInput(0), tokens * hiddenSize);
+    const auto router = copyF(ctx.GetInput(1), experts * hiddenSize);
+    const auto gateUp = copyBf(ctx.GetInput(2), experts * 2 * intermediate * hiddenSize);
+    const auto down = copyBf(ctx.GetInput(3), experts * hiddenSize * intermediate);
+    const auto routing = ndnsf::di::qwen4::qwen4MoeRoute(hidden, tokens, hiddenSize, experts,
+                                                         topK, router);
+    const auto result = ndnsf::di::qwen4::qwen4MoeExpertPartialBf16(
+      hidden, routing, tokens, hiddenSize, intermediate, topK, gateUp, down, begin, end);
+    std::vector<std::int64_t> shape{tokens, hiddenSize};
+    auto output = ctx.GetOutput(0, shape);
+    std::copy(result.begin(), result.end(), output.GetTensorMutableData<float>());
+  }
+};
+struct MoeExpertPartialBf16Op : Ort::CustomOpBase<MoeExpertPartialBf16Op, MoeExpertPartialBf16Kernel>
+{
+  explicit MoeExpertPartialBf16Op(const char* p) : m_provider(p) {}
+  void* CreateKernel(const OrtApi& api, const OrtKernelInfo* info) const
+  { return new MoeExpertPartialBf16Kernel(api, info); }
+  const char* GetName() const { return "MoeExpertPartialBf16"; }
+  const char* GetExecutionProviderType() const { return m_provider; }
+  size_t GetInputTypeCount() const { return 5; }
+  ONNXTensorElementDataType GetInputType(size_t index) const
+  {
+    if (index == 2 || index == 3) return ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
+    if (index == 4) return ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+    return ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  }
+  size_t GetOutputTypeCount() const { return 1; }
+  ONNXTensorElementDataType GetOutputType(size_t) const { return ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT; }
+private:
+  const char* m_provider;
+};
 } // namespace
 
 extern "C" OrtStatus* ORT_API_CALL
@@ -946,6 +1002,7 @@ RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
       static QsaProjectOp qsaProject("CPUExecutionProvider");
       static MoePartialOp moePartial("CPUExecutionProvider");
       static MoeExpertPartialOp moeExpertPartial("CPUExecutionProvider");
+      static MoeExpertPartialBf16Op moeExpertPartialBf16("CPUExecutionProvider");
       static MoeSharedOp moeShared("CPUExecutionProvider");
       Ort::CustomOpDomain result("ndnsf.qwen4");
       result.Add(&ngram);
@@ -962,6 +1019,7 @@ RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
       result.Add(&qsaProject);
       result.Add(&moePartial);
       result.Add(&moeExpertPartial);
+      result.Add(&moeExpertPartialBf16);
       result.Add(&moeShared);
       return result;
     }();
