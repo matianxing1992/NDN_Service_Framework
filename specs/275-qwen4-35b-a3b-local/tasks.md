@@ -14,12 +14,14 @@
   residual、Gated DeltaNet、QSA 和两份 MoE 部分量。先验证 BF16 initializer + `Gather`/`Cast`
   的实际 CPU kernel 和峰值，并确认外部文件合并后不超过 `NATIVE_ONNX_MAX_EXTERNAL_FILES=64`；
   PP 的切点载荷必须含 `ple_input_ids` 与 `position_ids[4,T]`。
-  **已完成首个探针**：BF16 external `Gather` + `Cast` 可用；BF16 `MatMul` 在 ORT 1.26 CPU
-  无 kernel，故必须在专家/行选择后再 Cast。记录见
+  **已完成首个探针并登记 native test**：`ExternalBf16RowsRequireCastBeforeCpuMatMul`
+  证明 external BF16 `Gather`+`Cast` 可用，BF16 `MatMul` 在 ORT 1.26 CPU 无 kernel；
+  必须在专家/行选择后再 Cast。记录见
   [T01 ORT BF16 探针](evidence/t01-ort-bf16-probe.md)。完整 CPU 小图、QSA/DeltaNet 和峰值
   仍待验证。
-  **已完成首个探针**：BF16 external `Gather` + `Cast` 可用；BF16 `MatMul` 在 ORT 1.26 CPU
-  无 kernel，故必须在专家/行选择后再 Cast。记录见
+  **已完成首个探针并登记 native test**：`ExternalBf16RowsRequireCastBeforeCpuMatMul`
+  证明 external BF16 `Gather`+`Cast` 可用，BF16 `MatMul` 在 ORT 1.26 CPU 无 kernel；
+  必须在专家/行选择后再 Cast。记录见
   [T01 ORT BF16 探针](evidence/t01-ort-bf16-probe.md)。完整 CPU 小图、QSA/DeltaNet 和峰值
   仍待验证。用独立计算式校验 gate/up/down、路由、
   共享专家与前后缀状态。缩小 QSA 预算以触发稀疏选择，并检查算子执行计划与内存快照。

@@ -34,5 +34,7 @@
 3. 仍需用同一 ORT 1.26 C++ 接口验证 Qwen4 的 QSA、Gated DeltaNet 自定义算子、
    Qwen4 PLE 的 128 shard 合并和外部文件数限制；本探针不覆盖这些。
 
-探针源码和生成模型是临时验证材料，不提交为产品输入；命令和结果在本记录中保留，
-下一轮应把相同断言移入维护中的 native test target。
+相同断言已移入维护中的 native test target：
+`tests/unit-tests/onnx-source.t.cpp::ExternalBf16RowsRequireCastBeforeCpuMatMul`，
+由 `build/onnx-source --run_test='*/ExternalBf16RowsRequireCastBeforeCpuMatMul'` 覆盖。
+临时探针模型不提交为产品输入。

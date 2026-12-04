@@ -1082,6 +1082,114 @@ BOOST_AUTO_TEST_CASE(FloatingScalarFactsPreserveIndependentIeeeBitPatterns)
   BOOST_CHECK_NE(noScalars.digest(control()), model.contract.digest(control()));
 }
 
+#ifdef NDNSF_DI_ENABLE_ONNXRUNTIME_CPP
+BOOST_AUTO_TEST_CASE(ExternalBf16RowsRequireCastBeforeCpuMatMul)
+{
+  FilesFixture files;
+  const std::array<std::uint16_t, 8> words{0x3f80, 0x4000, 0x4040, 0x4080,
+                                           0x40a0, 0x40c0, 0x40e0, 0x4100};
+  std::vector<std::uint8_t> raw;
+  for (const auto word : words) {
+    raw.push_back(static_cast<std::uint8_t>(word & 0xff));
+    raw.push_back(static_cast<std::uint8_t>(word >> 8));
+  }
+  FilesFixture::write(files.root / "bf16.data", raw);
+
+  const auto build = [&](bool matmul) {
+    onnx::ModelProto source;
+    source.set_ir_version(8);
+    source.add_opset_import()->set_version(17);
+    auto* graph = source.mutable_graph();
+    graph->set_name("bf16-cpu-contract");
+    auto* weight = graph->add_initializer();
+    weight->set_name("weight");
+    weight->set_data_type(onnx::TensorProto::BFLOAT16);
+    weight->set_data_location(onnx::TensorProto::EXTERNAL);
+    weight->add_dims(2); weight->add_dims(4);
+    for (const auto& pair : std::vector<std::pair<std::string, std::string>>{
+           {"location", "bf16.data"}, {"offset", "0"}, {"length", "16"}}) {
+      auto* field = weight->add_external_data();
+      field->set_key(pair.first); field->set_value(pair.second);
+    }
+    auto output = [&](onnx::ValueInfoProto* value, const char* name) {
+      value->set_name(name);
+      auto* type = value->mutable_type()->mutable_tensor_type();
+      type->set_elem_type(onnx::TensorProto::FLOAT);
+      type->mutable_shape()->add_dim()->set_dim_value(1);
+      type->mutable_shape()->add_dim()->set_dim_value(4);
+    };
+    if (!matmul) {
+      auto* index = graph->add_input();
+      index->set_name("index");
+      auto* indexType = index->mutable_type()->mutable_tensor_type();
+      indexType->set_elem_type(onnx::TensorProto::INT64);
+      indexType->mutable_shape()->add_dim()->set_dim_value(1);
+      auto* gather = graph->add_node();
+      gather->set_op_type("Gather"); gather->add_input("weight"); gather->add_input("index");
+      gather->add_output("row");
+      auto* axis = gather->add_attribute();
+      axis->set_name("axis"); axis->set_type(onnx::AttributeProto::INT); axis->set_i(0);
+      auto* cast = graph->add_node();
+      cast->set_op_type("Cast"); cast->add_input("row"); cast->add_output("float-row");
+      auto* to = cast->add_attribute();
+      to->set_name("to"); to->set_type(onnx::AttributeProto::INT);
+      to->set_i(onnx::TensorProto::FLOAT);
+      auto* out = graph->add_output(); output(out, "float-row");
+    }
+    else {
+      auto* input = graph->add_input();
+      input->set_name("x");
+      auto* inputType = input->mutable_type()->mutable_tensor_type();
+      inputType->set_elem_type(onnx::TensorProto::BFLOAT16);
+      inputType->mutable_shape()->add_dim()->set_dim_value(1);
+      inputType->mutable_shape()->add_dim()->set_dim_value(2);
+      auto* matmulNode = graph->add_node();
+      matmulNode->set_op_type("MatMul"); matmulNode->add_input("x");
+      matmulNode->add_input("weight"); matmulNode->add_output("y");
+      auto* out = graph->add_output();
+      out->set_name("y");
+      auto* type = out->mutable_type()->mutable_tensor_type();
+      type->set_elem_type(onnx::TensorProto::BFLOAT16);
+      type->mutable_shape()->add_dim()->set_dim_value(1);
+      type->mutable_shape()->add_dim()->set_dim_value(4);
+    }
+    writeModel(files.root / (matmul ? "bf16-matmul.onnx" : "bf16-gather.onnx"), source);
+  };
+
+  build(false);
+  Ort::Env environment(ORT_LOGGING_LEVEL_FATAL, "bf16-gather");
+  Ort::SessionOptions options;
+  options.SetIntraOpNumThreads(1);
+  Ort::Session session(environment, (files.root / "bf16-gather.onnx").string().c_str(), options);
+  auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+  std::array<std::int64_t, 1> indexValue{1}, indexShape{1};
+  auto index = Ort::Value::CreateTensor<std::int64_t>(memory, indexValue.data(), 1,
+                                                      indexShape.data(), 1);
+  const char* inputs[] = {"index"}; const char* outputs[] = {"float-row"};
+  auto result = session.Run(Ort::RunOptions{nullptr}, inputs, &index, 1, outputs, 1);
+  const auto* values = result.at(0).GetTensorData<float>();
+  BOOST_CHECK_EQUAL(values[0], 5.0F); BOOST_CHECK_EQUAL(values[1], 6.0F);
+  BOOST_CHECK_EQUAL(values[2], 7.0F); BOOST_CHECK_EQUAL(values[3], 8.0F);
+
+  build(true);
+  bool rejected = false;
+  try {
+    Ort::Session matmulSession(environment, (files.root / "bf16-matmul.onnx").string().c_str(),
+                               options);
+    std::array<Ort::BFloat16_t, 2> data{Ort::BFloat16_t(1.0F), Ort::BFloat16_t(2.0F)};
+    std::array<std::int64_t, 2> shape{1, 2};
+    auto input = Ort::Value::CreateTensor<Ort::BFloat16_t>(memory, data.data(), data.size(),
+                                                           shape.data(), shape.size());
+    const char* matmulInputs[] = {"x"}; const char* matmulOutputs[] = {"y"};
+    matmulSession.Run(Ort::RunOptions{nullptr}, matmulInputs, &input, 1, matmulOutputs, 1);
+  }
+  catch (const Ort::Exception& error) {
+    rejected = std::string(error.what()).find("MatMul") != std::string::npos;
+  }
+  BOOST_CHECK(rejected);
+}
+#endif
+
 BOOST_AUTO_TEST_CASE(FloatingScalarCollectorReadsExactSmallExternalRangesAndSkipsNonScalars)
 {
   FilesFixture files;
