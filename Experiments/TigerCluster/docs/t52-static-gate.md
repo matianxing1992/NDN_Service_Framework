@@ -917,3 +917,18 @@ not a router/numerical result. No inference or oracle comparison ran.
 The F32-source-precision router change (`5db10c3b`) therefore remains untested
 end to end. A retry needs either a node allocation with at least the configured
 CPU pool visible or a profile with a smaller node CPU requirement.
+
+### F32 router retry 316153 and first layer-0 observation
+
+Job `316153` (render `316124`, SIF `f7988d01…`) completed two requests in
+0:48:12 with both Providers `SERVICE_STOPPED`, Requester `COMPLETE` and zero
+surviving actors. Outputs were again `[11111,16,223]`, and the layer-0 route
+weight maximum difference improved only from about `4.3e-4` to `3.2e-4`; the
+oracle still rejects. F32 source precision alone does not explain the gap.
+
+The observation gap is now closed on the reference side: reference job
+`316183` captured `hc_attn_pre-0`, `hc_ffn_pre-0` and `ffn_norm-0` in
+`/project/tma1/ndnsf-di/ref-hidden-316183/layers/epoch-0.json` using the
+`83667189` runner. The candidate observer and layer-0 captures are committed
+but are not yet in the deployed SIF; an overlay diagnostic is pending on free
+RTX 5000 nodes. No T52 result is claimed.
