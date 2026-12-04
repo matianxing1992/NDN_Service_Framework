@@ -459,3 +459,16 @@ T01/T02/T03 的参考侧，但尚未与 custom-op 图对齐。
   PLE 通过；
 - native `Qwen4PleNgramIdsMatchFrozenLayerOneFacts` 仍通过（现有 fixture 未覆盖
   该 signed-wrap 边界，需补 fixture）。
+
+## PLE 交叉验证完成（2026-12-04）
+
+继续定位后确认：
+
+- `PleNgram` id 的 signed remainder 修复后与 PyTorch 完全一致；
+- PLE 输出残差来自测试构造的 **BF16 table 编码**（`onnx.helper` 用 int 列表构造
+  BF16 会写错位），不是 `PleLayer` 数学；
+- 改用 raw little-endian BF16 后，`PleLayer` 输出与 PyTorch maxabs
+  `1.284e-5`（BF16 舍入范围），`PleGather` 嵌入 maxabs `1.22e-4`。
+
+因此 HcMix 与 PLE 两个组件已有独立 PyTorch 对齐；临时 `PleGatherF32` 调试 op
+已移除。

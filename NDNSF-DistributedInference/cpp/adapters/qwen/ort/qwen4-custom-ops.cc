@@ -738,6 +738,7 @@ struct MoeSharedOp : Ort::CustomOpBase<MoeSharedOp,MoeSharedKernel>{
   ONNXTensorElementDataType GetOutputType(size_t)const{return ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;}
 private: const char* m_provider;
 };
+
 } // namespace
 
 extern "C" OrtStatus* ORT_API_CALL
