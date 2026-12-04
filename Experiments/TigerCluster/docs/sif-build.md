@@ -27,9 +27,10 @@ full-file hashing and all inference run inside a Slurm compute allocation.
   `/var/tmp` is not evidence of disk capacity or cross-node persistence.
   On Tiger, Slurm binds `/tmp` to the compute node's job-specific
   `/scratch/$SLURM_JOB_ID` NVMe directory. Use a private subdirectory for
-  `TMPDIR`, `APPTAINER_TMPDIR`, `APPTAINER_CACHEDIR` and contained temporary
-  mounts before pulling, packing or checking an image. The application and
-  base builders select these paths inside allocations. Keep sealed bases, final
+  `TMPDIR`, `APPTAINER_TMPDIR`, disposable build caches and contained temporary
+  mounts. Keep reusable caches within the owned project quota and disable
+  Apptainer caching when executing an existing local SIF. Check the mount and
+  available bytes in the actual build or inspection step. Keep sealed bases, final
   SIFs and retained records in the owned project directory. Treat the host's
   `/var/tmp` as a read-only diagnostic location. For a manual contained run,
   pass `--workdir` pointing to a private directory under the allocation's `/tmp`
@@ -117,6 +118,12 @@ Use the first failed boundary to select the repair and the next check:
 | Final image import, loader or native verifier | Run the exact failing consumer in the candidate's clean default environment; inspect hashes, RPATH and dependencies | Application, or base only if the failure is in its closure |
 | Mount, path, credentials or host launcher | Verify effective configuration and the actual file/permission/readiness boundary | Configuration or host tool; reuse the unchanged image |
 | CUDA/model session or inference | Test the exact candidate on a GPU, then 0.6B cold/warm before 27B | Only the component identified by the first failure |
+
+Treat the SIF and its matching validated build record as one delivery. The
+current local packer can create the final SIF pathname before runtime preflight
+and record publication complete. If a later step fails, keep the first error and
+inspect both files before reuse. Use a distinct output path for a retry and retain
+only verified checkpoints. Concurrent builders need separate output paths.
 
 Every retry must retain the previous failure and show which input or check has
 changed. An unchanged retry is appropriate only for an identified transient

@@ -628,6 +628,23 @@ approval again or hide an exception in a special-case branch.
   duplicate submissions. Reuse unchanged qualified SIFs, models and matching
   persistent Controller state; verify actual container mounts and account quota
   separately from global disk space and application cache limits.
+- Plan each experiment from its accepted role layout and measured host RAM,
+  CPU, GPU memory and scratch peaks. Reserve resources for NFD, launch, control
+  and cleanup as well as Provider steps. Count both the owner and its child
+  against the Slurm association limit. Reschedule a pending run only after
+  checking the original operation and closing the superseded allocation.
+  Keep a running candidate under its original owner. A changed device, layout
+  or workload must carry its own configuration and evidence.
+- Use the installed deployment owner for Tiger NFD launch, route management and
+  cleanup. Verify short job-local socket paths in the actual child step and
+  reserve free TCP and UDP listener ports on each physical host. Give NFD a
+  private socket directory separate from actor credentials and writable data.
+  Verify the exact socket with `nfdc status show`, read back the group strategy
+  and required routes, then check application traffic in both directions where
+  needed. For a workstation Requester or Provider, validate both configurations,
+  match the external NFD socket to the live local process, and bind the private
+  TCP face and route readback to the current job, boot, configuration and release.
+  Start requests only after services are ready and leave time for normal drain.
 - Current Qwen3-0.6B MiniNDN execution uses the same installed native Controller,
   ArtifactAuthority, Repo, Provider and Requester applications and deployment
   configuration schema as host/Tiger execution. Use `ndnsf-di cluster up --config
@@ -710,13 +727,11 @@ approval again or hide an exception in a special-case branch.
   disk-backed and has enough capacity; `/tmp` can be RAM-backed on other hosts
   or inside containers. Set `TMPDIR` and explicit build/staging paths accordingly;
   do not assume that `TMPDIR` overrides a tool's configured output directory.
-  On TigerCluster, use the allocated job's `/tmp` backed by
-  `/scratch/$SLURM_JOB_ID` for disposable storage. Pin `TMPDIR`,
-  `APPTAINER_TMPDIR`, `APPTAINER_CACHEDIR` and contained temporary mounts to
-  private paths there before pull, build or exec. Probe each participating
-  node from inside the allocation. Keep cross-job inputs and retained results
-  in the owned project directory. Treat Tiger `/var/tmp` as read-only for
-  diagnosis and leave any remediation of pre-existing data to a separate task.
+  Verify the job-specific mount and free bytes on each participating node
+  from inside the executing child step. Put disposable Apptainer build caches
+  on that job's disk. Verify the backing mount of the container's temporary
+  directories when using `--workdir`. Keep any retained reuse cache in
+  the project budget above.
   Keep model caches, original Repo Data, retained experiment workspaces,
   credentials and durable evidence outside automatically cleaned scratch.
   For routine local model work, retain one verified reusable prepared cache

@@ -16,9 +16,9 @@ need any project document outside this package to apply these rules.
   storage budget. UMT5 material, material spool and the published sidecar can
   coexist; measured runs used about 90 GiB. Require the configured budget check
   to pass before launch, not merely global free space.
-- Inspect `sinfo`, `scontrol show node`, reservations and own jobs before an
-  allocation. H100 is normally only itiger01; RTX 6000 Ada nodes are separate.
-  A scheduler `--start` estimate is not a reservation.
+- Inspect the eligible GPU types, nodes, reservations and own jobs before
+  allocating. Use the measured role and per-node budgets to choose a placement.
+  Treat `--start` as a scheduler estimate and check the actual child assignment.
 - Never put task data under `/var/tmp` on Tiger. Keep durable caches, Repo and
   model material under `/project/$USER/...`; use the job's private `/tmp`
   (`/scratch/$SLURM_JOB_ID`) for spool, SIF staging, sockets and transient
@@ -26,8 +26,10 @@ need any project document outside this package to apply these rules.
 
 ## Topology and NFD edge
 
-- Tiger allocation: one node, one GPU, one managed NFD. The CUDA Provider runs
-  inside the SIF; the workstation runs its own NFD, Requester and CPU Provider.
+- In the one-GPU layout, Tiger uses one managed NFD and one CUDA Provider in the
+  SIF. The workstation runs its own NFD, Requester and CPU Provider. A
+  multi-Provider layout needs a corresponding role/slot map and managed
+  internal NFD routes as well as the same cross-site edge.
 - Connect the two NFD instances with a private TCP face (historical runs used
   an SSH `-L` forward such as `127.0.0.1:<local> -> <node-ip>:<nfd-port>`).
   Verify the face, `/spec271/wan22/group` and both directions before treating
@@ -58,15 +60,15 @@ These are planning numbers, not guarantees:
 
 Consequences:
 
-- Use a per-child request timeout of at least 3,600 s; the old 900 s and 1,800 s
-  values fail cold DiT material assembly.
-- Do not use a 90-minute service window for a 50-step layout. The tested safe
-  combination was `service_window_seconds=72000`, `wallTime=30:00:00`, and
-  `cluster up --timeout=86400`; `service_window_seconds` must be strictly less
-  than the `cluster up --timeout`, and the wall time must cover service plus
-  cleanup. The CLI rejects timeouts above 86,400 s.
-- For long split runs, set `wan_generation.timeout_ms` to 86,400,000 (24 h) and
-  keep the per-request timeout at 3,600,000 ms.
+- The 360p cold DiT exceeded 900 s and 1,800 s request budgets. The measured run
+  used 3,600 s per request. Adjust the budget from the selected layout's cold
+  short run and retain its failure or completion evidence.
+- The tested 50-step window used a 20 h service window, 30 h Slurm wall time
+  and 24 h owner timeout. Size each window from the actual cold work, remaining
+  requests and drain. The service window must fit the remaining owner budget
+  after startup, and the child wall time must cover its full lifecycle.
+  Check the installed CLI and schema caps for both the overall and per-request
+  timeouts before submitting.
 
 ## Material spool and sidecars
 

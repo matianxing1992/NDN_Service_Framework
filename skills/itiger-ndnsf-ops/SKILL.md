@@ -33,24 +33,20 @@ Use the host's `/var/tmp` only for read-only diagnosis.
 - Create private directories within the executing job's `/tmp` on every
   participating node. Put Apptainer pull/build intermediates, SIF staging,
   large temporary files, per-node spool and sockets there.
-- Before pull, build or exec, set `APPTAINER_CACHEDIR` and `APPTAINER_TMPDIR`
-  to private subdirectories and set host `TMPDIR` to the same temporary root.
-  Set Apptainer `--workdir` for contained execution so container `/tmp` and
-  `/var/tmp` resolve to the job-owned backing store. Treat inherited temporary
-  settings from login or owner jobs as untrusted on the compute node.
+- Set `TMPDIR`, `APPTAINER_TMPDIR`, contained `--workdir` and disposable build
+  caches to private directories on the executing job's disk. Put reusable
+  caches under the owned `/project` quota and cap the combined cache usage at
+  1 TB or the lower available quota. Disable Apptainer caching when executing
+  an existing local SIF. Verify the contained temporary directories resolve to
+  the job-owned backing store.
 - Verify the `/tmp` mount with `findmnt`, check available bytes with `df -B1`,
   and perform a bounded write on each participating node in the allocation.
   The GPU probe also checks both contained temporary mounts against its
   job-local workdir before running the NVIDIA diagnostics. Retain the receipt.
-- Keep sealed images, inputs, credentials, reusable caches and cross-job
-  control/evidence in the owned `/project/$USER/ndnsf-di/` directory. Export
-  required job-local results inside the child allocation before it exits.
-- Keep the archive, SIF, model, tokenizer and reusable caches under
-  `/project/$USER/ndnsf-di/` (or the explicit task-owned prefix). Verify the
-  archive mount source and free bytes with `findmnt -T` and `df -B1`; put
-  per-job staging under the allocation's `/tmp`. Audit prior `/var/tmp` usage
-  separately and preserve active jobs and their data. These rules are
-  self-contained; do not require a separate project document.
+- Keep sealed inputs, retained outputs and cross-job control in the owned
+  project directory. Verify quota for the destination and read back the archive
+  before the producing child exits. Keep credentials in private owner paths
+  outside socket directories and shared writable mounts.
 
 ## Locate the task and its owner
 
@@ -80,32 +76,43 @@ application's maintained Waf packer. Inspect the actual CLI/schema and the
 failing caller or consumer before choosing options. The support scripts in this
 package provide bounded discovery and artifact checks.
 
+### NFD and workstation services
+
+Use the installed control owner. Verify each actual child host has free TCP and
+UDP listener ports and a short, separate socket in its private job directory.
+Point `NDN_CLIENT_TRANSPORT` at that socket for `nfdc status show`. Read back the
+group strategy and exact prefix nexthops before treating the network as ready.
+For external workstation roles, verify the live workstation socket, bind the
+private TCP tunnel and numeric face IDs to the current child job, boot,
+configuration and release, and check bidirectional Named Data before inference.
+Keep the tunnel through the service window. Check external roles with the
+workstation owner during closeout.
+
 ### Split Wan prerequisite
 
 For a local CPU UMT5 + Tiger CUDA Wan run, apply the bundled
 [Split Wan](references/split-wan-cpu-tiger.md) note directly. In particular:
 
-- confirm the workstation has roughly 60 GiB free host memory for CPU UMT5
-  before submitting; Tiger host memory does not hold UMT5 in this mode;
-- keep durable caches under `/project` and transient spool under the allocation
-  `/tmp`; never write task data to `/var/tmp` on Tiger;
-- verify the local NFD socket path in the workstation config equals the socket
-  the runner actually starts. A mismatch stalls `nfdc status show` until
-  `DEPLOYMENT_TIMEOUT:STARTING`;
-- use request timeout >= 3,600 s and a service window/cap large enough for
-  50-step layouts (tested: 20 h service, 30 h wall, 24 h cluster-up timeout,
-  service strictly below cluster-up timeout);
-- generate the independent reference on the same GPU type when possible;
-- a single-card Hybrid is not a multi-GPU TP run; do not change only the GPU
-  node without re-planning provider placement.
+- budget CPU UMT5, Requester, model material and spool on the workstation.
+  A historical 360p case required roughly 60 GiB of free workstation RAM.
+- set request and service budgets from the selected layout's short run.
+  Account for setup and normal drain inside the allocation wall time.
+- generate the independent reference on the same GPU type when possible.
+- record whether a hybrid layout runs on one GPU or uses multiple GPUs and
+  update role placement when moving the workload.
 
 ## Apply the operational boundaries
 
 - Login nodes handle light editing, control-input transfer, submission and status.
   Builds, model processing, bulk hashing and inference run through Slurm.
 - Before every allocation, inspect global nodes, reservations and own jobs.
-  Choose any eligible node; CPU work does not wait for free GPUs. Poll within the
+  Choose any eligible node. Run CPU-only work independently of GPU availability.
+  Check the measured host RAM, CPU and per-role GPU budget before binding slots.
+  Count owner and child jobs against the association limit. Poll within the
   authorized window, normally every 600 seconds, under one operation owner.
+  Change a queued plan after closing its superseded allocation and freezing the
+  replacement placement. Keep scheduler status, native output and node cleanup
+  as distinct evidence.
 - Runtime applications, diagnostics and acceptance probes inside containers are
   C++ only. Python stays on the host for orchestration or offline preparation.
 - Reuse the model, complete persistent security state and an unchanged qualified
@@ -113,9 +120,9 @@ For a local CPU UMT5 + Tiger CUDA Wan run, apply the bundled
   container mounts and quota; df and application cache limits are not quota.
 - SIF builds use Apptainer 1.5.3 and `--expected-apptainer 1.5.3`; do not weaken
   that check. Build and inspect the actual candidate's native SDK/ELF closure.
-- Shared changes pass applicable focused native and CPU cold/warm gates. If the
-  task selects physical Tiger only, run those checks on Tiger. Connect the two
-  managed NFD instances directly and verify their face, routes and forwarding.
+- Apply the project's focused native and installed CPU cold/warm gates to shared
+  code before GPU deployment. For a physical multi-node run, verify the forwarder
+  face, route and forwarding behavior on the allocated nodes.
   Before 27B GPU, pass same-candidate Tiger 0.6B GPU cold/warm with independent
   output/state checks, actual CUDA evidence and normal cleanup.
 - Separate build, PREPARED, inference, oracle and cleanup results. Keep the first
@@ -123,13 +130,9 @@ For a local CPU UMT5 + Tiger CUDA Wan run, apply the bundled
 - Archive bounded reports/statistics and the required audit data. Reclaim only
   explicit idle paths after checking active jobs, mounts and references; preserve
   models, original Repo Data and private state needed for reuse or recovery.
-- Keep `--capture-fixture-trace` off in diagnostics unless the trace is the
-  measurement. Measure role budgets from actual execution. A 320p PP one-step
-  step peaked at 12.7-15.8 GiB per RTX 5000 Ada card, and rebinding the hybrid
-  DiT roles to 10 GiB of weights (22 GiB per role, above the measured peak with
-  margin) let three 32 GiB cards complete both hybrid directions in one step and
-  match the 3xH100 and pure-PP clips at max_abs=1. Declare budgets from measured
-  peaks with at least a 4 GiB margin, never below the peak.
+- Enable `--capture-fixture-trace` for the run that needs trace evidence and
+  budget its output separately. Measure peak memory under the intended layout
+  and add headroom for the target workload before revising role budgets.
 
 ## Choose local vs Tiger by measured capacity
 

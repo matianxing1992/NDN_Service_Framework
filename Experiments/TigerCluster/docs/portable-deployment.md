@@ -50,6 +50,65 @@ CPU 准备和 CPU 推理不因全群 GPU 繁忙而等待。
 squeue --start / sbatch --test-only 是预测，后者要带真实资源和时长参数。
 不杀他人作业、不绕过预约，也不并发运行两份会写同一 Repo/cache 的部署。
 
+### 按角色安排资源与轮询
+
+先定实验要回答的问题、角色切分和验收范围，再安排资源。先做无需 GPU 的配置、物料封存和
+微型 CPU 检查。进入 GPU 分配后先验证设备、短轮数值和收尾，再按实测安排正式轮。
+
+| 资源 | 用实际配置与观测对账 |
+| --- | --- |
+| CPU | `nodes[].cpus` 覆盖同时运行的 `actor.resources.cpus`。受管 Slurm NFD 每节点另占 1 CPU，给重叠的控制步骤和正常收尾留出余量。ORT 等后端的线程数单独记录。 |
+| 主机内存 | `platform.slurm.memory` 是每节点请求。按同一时间窗口核算多个进程、冷加载、解包及 spool 驻留的总压力。用作业内峰值取样和调度收据复核，单个 step 的 MaxRSS 不能代表节点峰值。工作站的 RAM 与磁盘单独预算。 |
+| GPU | Slurm 的 `platform.slurm.gpu` 声明每节点所需设备类型和数量。节点声明 `allocated:N` 槽，Provider 只认领其节点上的槽。以实际 step 的 UUID、可用显存、原生 offer 和角色权重、临时区、运行峰值决定是否可行。单卡运行多个本地切分角色与跨 GPU 布局分别记录。 |
+| 分工 | CPU 准备或参考单独提交 CPU 作业。同节点 CPU Provider 留空设备集合。Wan 生成器的显式 `provider_slots` 可表达节点和 GPU 槽位，`-1` 表示该节点上的 CPU Provider。工作站分置配置使用外部角色，Tiger 配置只列需要由分配管理的 CUDA 槽位。 |
+
+每次轮询保留时间、owner 与 child 作业号、PENDING 原因、节点状态和预约。可对已知 child
+查 `sacct -j "$CHILD_JOB_ID" --format=JobID,State,ExitCode,Elapsed,MaxRSS,AllocTRES`。
+排队时把 owner 和 child 一起计入 association 作业配额。目标节点忙而同类节点可用时，
+确认旧 child 尚未启动并按原 owner 关闭，再提交等价配置。遇到 `AssocMaxJobsLimit`，
+先对账已被替代的自有 owner/child。全群暂缺适合的 GPU 时，可先完成已授权的 CPU 准备，
+或用已验证能放进现有设备的短轮回答另一个已明确的问题。
+更换 GPU 型号、分工、切分或输入规模时重新生成配置，重新核对准入与 oracle，
+并单独记录候选。已有运行保持原 owner。暂时缺少 accounting 时按授权窗口有界补查，
+同时保存已收到的原生与节点收尾回执。
+
+### NFD 就绪、路由与跨站协作
+
+1. 在实际 child job 的每个节点核对冻结配置中的节点、可供同伴访问的非回环 IPv4、
+   端口和短 Unix socket。替换节点后重新冻结主机、地址、路由和角色映射。
+   NFD 目录使用 job-local 私有盘，与凭据、Repo 和业务输出分开。Schema 能检查重复的声明，
+   实际监听冲突仍要在目标 host 用 `ss -ltnp` 和 `ss -lunp` 核对。当前受管 NFD 在同端口
+   启用 IPv4 TCP 和 UDP，`nodes[].nfd.address` 用于对端路由和边缘匹配。两个作业即使各有
+   私有 `/tmp`，同一物理 host 的监听端口仍可能冲突。优先选站点允许、当前空闲且避开
+   实际临时端口范围的端口。确立所有权后才处理旧 socket。
+2. `SOCKET_BOUND` 只证明受管进程已创建 socket。把 `NFD_SOCKET` 设为该节点的绝对路径，
+   用同一发行版执行 `NDN_CLIENT_TRANSPORT="unix://$NFD_SOCKET" nfdc status show`。受管节点的 Ops
+   按配置安装内部 UDP face 和路由，再读回 group multicast、face ID 与确切 prefix 的
+   nexthop，得到 `MANAGEMENT_VERIFIED` 后才启动服务。工作站 external NFD 先用其
+   实际配置单独准备并检查。Ops 对 external forwarder 只读管理状态。
+3. 分置时冻结工作站和 Tiger 两份配置，统一模型及角色契约、服务名称、组前缀和信任输入。
+   工作站用原生 Requester，也可放本地 CPU Provider。Tiger 管理其 Controller、
+   Authority、NFD 与指定 Provider；两端各持自身私钥。用本次 EDGE 的 job、boot、
+   配置与 release 摘要核对分配地址和端口，再保持授权的私有 TCP 隧道到整轮结束。
+   SSH 本地转发绑定工作站回环地址。`requester_edge.peer_ipv4` 对应 Tiger NFD
+   观察到的 TCP 源地址，例如经登录节点转发时对应实际转发端的地址。
+   读取实际建立的数字 face ID，用有界等待核对 RIB。验证 group、双方实际角色和
+   证书取件需要的前缀及双向小流量，等归属本次 child 的服务窗口就绪后才发正式请求。
+   EDGE 初始收据只描述连接端点，服务窗口描述已通过路由检查并启动的服务。
+4. 提交前把排队、初始化、服务窗口和正常排空计入 owner 超时。child wall time 覆盖
+   分配内准备、服务和清理。顺序复用窗口时先核对各组所需的 Provider 能力、准入范围和
+   可隔离的状态，上一组完全收尾后才提交下一组。连接、角色范围或剩余预算不满足时，
+   结束该窗口并保留收据，按新配置另开分配。
+
+维护入口是安装版 `cluster`，`configure-allocation-routes.sh --deployment` 也走同一
+Ops owner。旧 `--process-map`、集成基线和网络探针的通过仅限其历史路径，不能覆盖当前
+回读与应用交付。当前 `resolve-requester-edge.py` 与 `allocation.py` 的原始
+`requester-edge.json` 有契约差异。脚本期待 `schema` 和顶层配置摘要，而实际 EDGE
+无该 schema，公开 `cluster up/status` 的配置摘要在 `job_reference`。出现该拒绝时保留
+原始收据和冻结配置，按上述 job/boot/摘要与端点核对。缺少 RIB 或原生收据仍停在该边界。
+排查没有 NFD 日志的节点时核对实际进程的日志级别。登录 shell 设置
+`NDNSF_NFD_DEBUG` 不会自动经过 Slurm 的隔离环境传给计算步骤。
+
 ## 3. 分离模型准备和模型使用
 
 默认使用当前安装的维护入口，从仓库外也能解析其 native 程序和库：
@@ -301,6 +360,8 @@ VPN Connected 不证明 SSH可达；TCP22超时不证明账号封禁。
 区分调度、quota/mount、源码、ABI、模型、网络、oracle和清理；不靠扩大timeout掩盖确定性错误。
 Response、leader退出、Slurm COMPLETED 与进程组清理不是同一事实。
 down/recovery 绑定原job/node/boot及进程身份；拿不到原节点审计就保持 needs_closeout。
+从实际节点收集终态。后续恢复取得 `ZERO` 时保留原业务结果。工作站的 external 角色
+仍由工作站 owner 检查和停止。
 
 关闭且证据已归档后，按精确路径 allowlist 回收旧SIF、闲置构建/传输副本和过期缓存。
 保留最新合格且仍被引用的模型、Repo、私有状态、运行目录与调查子集；检查进程、mount、锁、

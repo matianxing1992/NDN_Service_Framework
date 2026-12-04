@@ -1,6 +1,7 @@
 # Tiger实验经验与证据快照
 
-这是从Codex历史、现有skill及本地实验汇总提炼的可交付记录，核对到2026-11-13。
+这是从 Codex 历史、现有 skill 及本地实验汇总提炼的可交付记录。原基线核对到
+2026-11-13，后续向本页补录已核对的 Tiger 作业。
 记录的是历史候选的范围，不是当前分支或新SIF的PASS。推荐路径见[portable guide](portable-deployment.md)。
 
 ## 已核实的结果与限制
@@ -11,6 +12,9 @@
 | Qwen3-0.6B 两物理节点GPU | Spec217 b217-11-gpu48-qualified-replay：32/32输出、实际两节点 | 与旧CPU动态INT8是纯backend对照 |
 | Qwen3-4B CPU r34 | assembled-cache命中、32token、exit0及checkpoint；当时独立oracle仍PENDING | GPU资格、oracle PASS、冷组装路径都已通过 |
 | Qwen3.6-27B INT4 CPU | Spec222 int4-cold-warm-r3：同节点双Provider，一次allocation四会话八请求，独立逐token参考、checkpoint推进及自然清理 | GPU、多主机、Repo网络模型分发、原始KV数值比对或TP资格 |
+| 跨站 Wan 微型 CPU TP `311560` | 归档有绑定收据及 9 帧。集群侧业务 `COMPLETE`，外部角色仍记为 `EXTERNAL_UNVERIFIED` | 工作站已由集群 owner 直接审计，或真实 GPU 推理通过 |
+| 跨站 Wan 微型 CUDA `311589` | 同一个 540 秒服务窗口完成首个模型 TP、PP 和第二模型 PP。三组各 12 个阶段通过独立对照 | 正式长轮也适合共用同样长度的服务窗口 |
+| 跨站 Wan 720p PP `312050/312052` | 归档含 25 帧正式成片，原生角色和终态收据按该候选检查 | 能把相同资源预算直接套到 TP 或 Hybrid |
 
 27B CPU采用已准备文件cache，保留原生调用、规划、授权及activation的NDN路径。
 build记录本身仍为BUILT_UNQUALIFIED；其后实际运行报告才建立上述资格。
@@ -53,6 +57,22 @@ Provider step独立MaxRSS约22.236/17.505 GiB，不能相加当同时峰值，
 | 推理有32token但独立oracle排队 | 标INFERENCE_COMPLETE / ORACLE_PENDING，不写全通过 |
 | Slurm COMPLETED或leader退出被当清理完成 | 检查角色进程组/cgroup，保留needs_closeout与原节点身份 |
 
+### 计算节点网络与部署
+
+| 首个边界 | 有原件的复核结论 |
+| --- | --- |
+| `311945` 首个 NFD 报 `bind: Address already in use` | 原始 NFD 日志确认监听失败。失败端口在该节点观察到的临时端口范围内，具体占用进程未知。GPU 探针已经通过，推理尚未开始。 |
+| `308010` 报 `CONTAINER_FOREIGN_CREDENTIAL_EXPOSURE` | socket 与 actor 凭据共用祖先目录。调整为独立 socket 目录后，原 SIF 的双 GPU 微型冷暖 `308015/308020` 均通过。 |
+| `314636/314637` 的 `route-config` 最终报 `Face not found` | 工作站的 face 参数及异步 RIB 读回有误，临时连接提前结束。改用本轮数字 face ID 和有界读回后，`314638/314639` 的两节点路由均通过。随后失败发生在信任输入，实际镜像缺少 schema 引用的公开证书。 |
+| 12 月 3 日工作站正式轮 `DEPLOYMENT_TIMEOUT:STARTING` | 配置仍指向一步轮的 socket，与实际 NFD 启动路径不同。修正后 Requester 启动，才暴露出另一处布局准入问题。 |
+| `310808` 解包 OOM、`310164` 共享路径 EDQUOT | 前者未发布物料，后者缺正式终态。两种失败分别检查实际挂载与配额。后续节点审计取得 `ZERO` 只确认清理，保留 `310164` 的原失败。 |
+| GPU child 受 association 限额阻塞 | 当时六个作业额度被 CPU owner 大量占用。状态记录把尚未启动的旧 child 与其原 owner 对账后才关闭，避免替代候选继续等待旧链。 |
+
+2026-12-04 CST 在 `b47be713` 做了静态复查。用 `311589` 的原始
+`requester-edge.json` 与公开 `up.json` 离线复现解析器的两处字段错配。
+通用 staging 的路径语法检查也不能证明挂载属于当前 job，构建脚本可能先写出最终
+SIF 名称，再在预检或回执阶段终止。以上是现有脚本检查边界，本次没有新的 Tiger 运行证据。
+
 ## 来源与迁移说明
 
 本次读取Codex主会话01a15c90-8992-7b22-aca2-c65911a46211的Tiger相关消息。
@@ -71,6 +91,9 @@ Provider step独立MaxRSS约22.236/17.505 GiB，不能相加当同时峰值，
   prepared-index-root-r1.md。
 - specs/217-portable-di-deployment/evidence/b217-11-gpu48-qualified-replay.md。
 - results/ndnsf-di-paper-cpu/及ndnsf-di-dispatch-20261027/的本地汇总，用于计量边界复核。
+- `specs/271-wan-video-parallel/tasks.md` 对应行及 `results/spec271/` 下的
+  `hybrid-311945-nfd-first-failure.log`、`edge-cpu-tp-311560`、`edge-gpu-v3-311589`、
+  `edge-cat720-312050` 与 `recovery-310164`。各目录中的结果保持原始作业边界。
 
 现行说明已收敛：portable-deployment、sif-build、local-validation、
 local-development、installation。旧Spec170/175镜像号、Qwen2.5规模阶梯、

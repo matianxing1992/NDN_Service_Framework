@@ -7,7 +7,7 @@
 
 | 任务 | 唯一说明 |
 | --- | --- |
-| 资源选择、模型准备/复用、存储、批量实验、SSH和收尾 | [推荐实验路径](docs/portable-deployment.md) |
+| 资源选择和轮询、NFD 和跨站 Provider、批量实验、存储及收尾 | [推荐实验路径](docs/portable-deployment.md) |
 | base复用、容器内构建、最终SIF检查与失败重试 | [SIF构建](docs/sif-build.md) |
 | 已验证结果、资源基线和反复失败的教训 | [经验与证据](docs/lessons-and-evidence.md) |
 | 共享机制修改后的本地前置验证 | [MiniNDN CPU验证](../guides/local-validation.md) |
