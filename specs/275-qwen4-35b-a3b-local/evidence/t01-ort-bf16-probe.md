@@ -1101,3 +1101,12 @@ catalog 通过 `NativeRequestCatalog::load`，state mapping 为 `state_in -> sta
 - `partial_norm=0.002917`（非零）。
 
 修复 `MoeSum` 输出形状为 `[1,T*H]`，避免 1D ReduceSum 广播成标量。
+
+## EP2 错 rank 运行拒绝（2026-12-04）
+
+新增 `qwen4-ep2-layer-inputs.onnx`，rank ids 和 sum config 作为图输入。本机 ORT 1.26 运行：
+
+- `{r0=0,r1=1}`、epoch/layer/edge 匹配：`OK`；
+- `{r0=0,r1=0}`：`MoeSum` 以 `QWEN4_MOE_SUM_IDENTITY` 拒绝。
+
+这覆盖了重复 rank 的运行负例；错 epoch/缺 rank 仍待补。
