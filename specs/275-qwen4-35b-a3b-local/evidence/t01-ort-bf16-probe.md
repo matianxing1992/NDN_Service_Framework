@@ -495,3 +495,14 @@ T01/T02/T03 的参考侧，但尚未与 custom-op 图对齐。
 - 保留失败边界，不把 GDN 标为通过。
 
 当前独立对齐：HcMix、PLE、MoE 通过；GDN、Attention/QSA 未通过或未测。
+
+## GatedDelta stage comparison（2026-12-04）
+
+强制 PyTorch 走 recurrent decode 分支（`DynamicCache` 零 recurrent + conv state、
+`has_previous_state=True`）后，捕获 `torch_recurrent_gated_delta_rule` 的
+q/k/v/g/beta：
+
+- 按当前 C++ 公式复算 core attention：与 PyTorch 的 `core_attn_out` 差
+  `5.65e-4`（参考幅值 `3.50e-4`），recurrent state 差 `1.39e-3`；
+- 说明差异不是 prefill 路径，公式/状态布局仍有问题；下一步需对比 conv、
+  q/k 规范化、beta/g 和 state 更新。
