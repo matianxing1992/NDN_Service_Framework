@@ -28,9 +28,11 @@
 #include <future>
 #include <exception>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <list>
 #include <map>
 
 #include <memory>
@@ -2088,11 +2090,11 @@ namespace ndn_service_framework{
                 bool grantOnlyDkeyRefresh);
 
 
-            bool replyFromIMS(const ndn::Interest &interest);
+            bool replyFromImsOrRemember(const ndn::Interest& interest);
             bool replyFromRetainedPackets(const ndn::Interest& interest);
             std::pair<std::shared_ptr<RetainedPackets>, std::uint64_t>
             findRetainedExactPacket(const ndn::Name& name);
-            void rememberPendingImsInterest(const ndn::Interest& interest);
+            void rememberPendingImsInterestLocked(const ndn::Interest& interest);
             void insertDataIntoIMS(const ndn::Data& data);
             void insertDataIntoIMS(const ndn::Data& data,
                                    const ndn::time::milliseconds& freshness);
@@ -2100,11 +2102,11 @@ namespace ndn_service_framework{
                 const ndn::Data& insertedData,
                 bool ownedStreamEvent,
                 bool matchFullName,
-                std::vector<std::shared_ptr<const ndn::Data>>& toSend);
+                std::vector<std::shared_ptr<const ndn::Data>>& toSend,
+                const std::shared_ptr<const ndn::Data>& original = {});
             void satisfyPendingImsInterestsLocked(const ndn::Data& insertedData,
                                                      bool ownedStreamEvent = false,
                                                      bool matchFullName = false);
-            void satisfyPendingImsInterestsLocked();
             void pruneExpiredPendingImsInterestsLocked();
 
             void onPrefixRegisterFailure(const ndn::Name& prefix, const std::string& reason);
@@ -3624,10 +3626,14 @@ namespace ndn_service_framework{
                 ndn::time::steady_clock::time_point requestedAt;
                 ndn::time::steady_clock::time_point expiresAt;
             };
-            std::map<ndn::Name, std::deque<PendingImsInterest>> m_pendingImsInterestsByName;
+            using PendingImsOrder = std::list<PendingImsInterest>;
+            using PendingImsSlots = std::array<std::optional<PendingImsOrder::iterator>, 2>;
+            void erasePendingExactImsInterest(PendingImsOrder::iterator item);
+            size_t countPendingImsInterests() const noexcept;
+
+            PendingImsOrder m_pendingImsExactOrder;
+            std::map<ndn::Name, PendingImsSlots> m_pendingImsInterestsByName;
             std::vector<PendingImsInterest> m_pendingPrefixImsInterests;
-            std::deque<ndn::Name> m_pendingImsInsertionOrder;
-            size_t m_pendingImsInterestCount = 0;
 
             OptionalServiceDiscovery m_ServiceDiscovery;
             std::map<std::string, std::string> m_ndnsdMeta;

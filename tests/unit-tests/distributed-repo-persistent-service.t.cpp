@@ -2170,6 +2170,30 @@ BOOST_AUTO_TEST_CASE(CurrentRecipientConsumerUsesOwnerThreadAndExactCryptoBindin
   BOOST_CHECK_EQUAL(calls, 2U);
 }
 
+BOOST_AUTO_TEST_CASE(CurrentRecipientConsumerSurvivesFacePumpRestart)
+{
+  RecipientConsumerFixture fixture;
+  auto& io = fixture.face.getIoContext();
+  io.stop();
+  ndn::Buffer recovered;
+  auto result = std::async(std::launch::async, [&] {
+    return fixture.consume(fixture.capsule, fixture.recipient.getName(), fixture.publicDigest,
+      fixture.aad, [&](const ndn::Buffer& secret) { recovered = secret; });
+  });
+  BOOST_CHECK(result.wait_for(std::chrono::milliseconds(50)) == std::future_status::timeout);
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  while (result.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready &&
+         std::chrono::steady_clock::now() < deadline) {
+    io.restart();
+    io.poll();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  BOOST_REQUIRE(result.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready);
+  BOOST_CHECK(result.get());
+  BOOST_CHECK(recovered == fixture.secret);
+}
+
 BOOST_AUTO_TEST_CASE(CurrentRecipientConsumerKeepsSlotsUntilCancelledCallbacksDrain)
 {
   RecipientConsumerFixture fixture;

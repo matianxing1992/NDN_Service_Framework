@@ -2142,7 +2142,8 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
   return {std::move(result), std::move(firstReadStarted),
           [readiness] (std::function<void()> observer) {
             readiness->result.subscribe(std::move(observer));
-          }, std::move(neededByStep), std::move(notifyFirstRead)};
+          }, std::move(neededByStep), std::move(notifyFirstRead),
+          {readiness, &readiness->result}};
 }
 
 bool

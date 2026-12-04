@@ -375,9 +375,15 @@ namespace ndn_service_framework{
 
         struct AttachedSource
         {
+            explicit AttachedSource(WorkSource run)
+                : run(std::move(run))
+            {
+            }
+
             WorkSource run;
             WorkDeadline deadline = WorkDeadline::max();
             bool notified = false;
+            std::atomic_bool polling{false};
         };
 
         /** Attach one bounded application queue to a running serial executor.
@@ -388,7 +394,7 @@ namespace ndn_service_framework{
             if (!run || !isCurrentThread()) {
                 throw std::logic_error("work source requires its serial executor");
             }
-            auto source = std::make_shared<AttachedSource>(AttachedSource{std::move(run)});
+            auto source = std::make_shared<AttachedSource>(std::move(run));
             std::lock_guard lock(m_mutex);
             if (m_stopping || m_threadCount != 1 || !m_source.expired()) {
                 throw std::logic_error("worker pool cannot attach another work source");
@@ -403,6 +409,7 @@ namespace ndn_service_framework{
             {
                 std::lock_guard lock(m_mutex);
                 source->notified = true;
+                source->polling.store(false, std::memory_order_relaxed);
             }
             m_cv.notify_one();
         }
@@ -438,6 +445,7 @@ namespace ndn_service_framework{
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 m_tasks.splice(m_tasks.end(), task);
+                interruptSourcePoll();
                 --m_reservedContinuations;
                 finishingShutdown = m_stopping && m_reservedContinuations == 0;
             }
@@ -454,6 +462,14 @@ namespace ndn_service_framework{
 
     private:
         void
+        interruptSourcePoll()
+        {
+            if (auto source = m_source.lock()) {
+                source->polling.store(false, std::memory_order_relaxed);
+            }
+        }
+
+        void
         stopWorkers()
         {
             {
@@ -462,6 +478,7 @@ namespace ndn_service_framework{
                     return;
                 }
                 m_stopping = true;
+                interruptSourcePoll();
             }
             m_cv.notify_all();
             for (auto& worker : m_workers) {
@@ -485,6 +502,7 @@ namespace ndn_service_framework{
                 std::shared_ptr<AttachedSource> source;
                 {
                     std::unique_lock<std::mutex> lock(m_mutex);
+                    bool mayPoll = true;
                     for (;;) {
                         if (m_stopping && m_tasks.empty() && m_reservedContinuations == 0) return;
                         source = m_source.lock();
@@ -494,6 +512,25 @@ namespace ndn_service_framework{
                             break;
                         }
                         const auto deadline = source ? source->deadline : WorkDeadline::max();
+                        if (mayPoll && source && deadline != WorkDeadline::max() &&
+                            deadline > std::chrono::steady_clock::now() && m_tasks.empty() &&
+                            !m_stopping) {
+                            // Give a pending source one short chance to receive its I/O
+                            // completion before parking the existing serial worker.
+                            mayPoll = false;
+                            const auto until = std::min(
+                                deadline, std::chrono::steady_clock::now() +
+                                std::chrono::microseconds(250));
+                            source->polling.store(true, std::memory_order_relaxed);
+                            lock.unlock();
+                            while (source->polling.load(std::memory_order_relaxed) &&
+                                   std::chrono::steady_clock::now() < until) {
+                            }
+                            lock.lock();
+                            source->polling.store(false, std::memory_order_relaxed);
+                            source.reset();
+                            continue;
+                        }
                         source.reset();
                         if (!m_tasks.empty()) {
                             task = std::move(m_tasks.front());
@@ -574,6 +611,7 @@ namespace ndn_service_framework{
                 }
             }
             m_tasks.emplace_back(std::move(task));
+            interruptSourcePoll();
         }
         m_cv.notify_one();
         return true;

@@ -3,6 +3,7 @@
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/RuntimeTiming.hpp"
 
+#include <atomic>
 #include <functional>
 #include <mutex>
 #include <stdexcept>
@@ -14,6 +15,12 @@ namespace ndnsf::di::detail {
 class WorkReadyNotification
 {
 public:
+  bool
+  isReady() const noexcept
+  {
+    return m_ready.load(std::memory_order_acquire);
+  }
+
   void
   subscribe(std::function<void()> observer)
   {
@@ -22,7 +29,7 @@ public:
       std::lock_guard lock(m_mutex);
       if (m_registered) throw std::logic_error("work result observer already registered");
       m_registered = true;
-      if (!m_ready) {
+      if (!m_ready.load(std::memory_order_relaxed)) {
         m_observer = std::move(observer);
         return;
       }
@@ -37,7 +44,7 @@ public:
     std::function<void()> abandoned;
     {
       std::lock_guard lock(m_mutex);
-      if (!m_ready) {
+      if (!m_ready.load(std::memory_order_relaxed)) {
         abandoned = std::exchange(m_observer, std::move(observer));
         m_registered = true;
         return;
@@ -52,7 +59,7 @@ public:
     std::function<void()> observer;
     {
       std::lock_guard lock(m_mutex);
-      m_ready = true;
+      m_ready.store(true, std::memory_order_release);
       observer = std::move(m_observer);
     }
     if (observer) {
@@ -65,7 +72,7 @@ private:
   std::mutex m_mutex;
   std::function<void()> m_observer;
   bool m_registered = false;
-  bool m_ready = false;
+  std::atomic_bool m_ready{false};
 };
 
 } // namespace ndnsf::di::detail

@@ -4,12 +4,14 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/DiTimelineTrace.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/pipeline-activation.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/work-ready-notification.hpp"
 #include "request-work-statistics.hpp"
 #ifdef NDNSF_DI_EXPERIMENT_FAULTS
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeFaultInjection.hpp"
 #endif
 
 #include <ndn-cxx/name.hpp>
+#include <ndn-cxx/util/scope.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -894,6 +896,7 @@ ProviderRoleWorker::executeAsyncImpl(
         std::move(timing),
         std::move(operation.notifyWhenReady),
         std::move(operation.neededByStep),
+        std::move(operation.resultReadiness),
       });
     }
   }
@@ -910,7 +913,7 @@ ProviderRoleWorker::executeAsyncImpl(
     for (auto& pending : pendingInputs) {
       item.pendingInputsByScope.emplace(pending.edge.scope, PendingStepInput{
         std::move(pending.future).share(), std::move(pending.notifyWhenReady),
-        std::move(pending.neededByStep)});
+        std::move(pending.neededByStep), std::move(pending.resultReadiness)});
       if (collectDiagnostics) item.inputTimings.push_back(std::move(pending.timing));
     }
     enqueueReady(std::move(item));
@@ -964,6 +967,13 @@ ProviderRoleWorker::executeAsyncImpl(
   return future;
 }
 
+bool
+ProviderRoleWorker::PendingStepInput::isReady() const
+{
+  if (resultReadiness) return resultReadiness->isReady();
+  return result.wait_for(std::chrono::seconds::zero()) == std::future_status::ready;
+}
+
 /** Register one bounded wait for a step's remote contribution and leave the compute thread.
  *
  * The wait owns the future and the edge; when it completes, the item is re-enqueued and the step
@@ -977,17 +987,18 @@ ProviderRoleWorker::borrowAndSuspendOnEdge(WorkItem& item, const DependencyEdge&
   const auto scope = edge.scope;
   item.pendingInputsByScope.erase(scope);
   const auto now = std::chrono::steady_clock::now();
-  auto state = std::make_shared<SuspendedStepWait>(SuspendedStepWait{
-    std::move(item), edge, std::move(pending.result), now, now,
-  });
+  auto state = std::make_shared<SuspendedStepWait>(
+    std::move(item), edge, std::move(pending.result), now);
   item = {};
 
   if (pending.notifyWhenReady && !state->item.collective) {
     try {
-      pending.notifyWhenReady([weak = std::weak_ptr<QueueWakeup>(m_wakeup)] {
-        if (auto wakeup = weak.lock()) {
-          wakeup->notify();
-        }
+      pending.notifyWhenReady([weakWakeup = std::weak_ptr<QueueWakeup>(m_wakeup),
+                               weakWait = std::weak_ptr<SuspendedStepWait>(state)] {
+        const auto suspended = weakWait.lock();
+        if (!suspended) return;
+        suspended->resultReady.store(true, std::memory_order_release);
+        if (const auto wakeup = weakWakeup.lock()) wakeup->notify();
       });
       {
         std::lock_guard<std::mutex> lock(m_wakeup->mutex);
@@ -1558,7 +1569,7 @@ ProviderRoleWorker::takeReadyTurn(bool preferDependency,
     if (m_wakeup->stopping) status = DependencyWaitStatus::Cancelled;
     else if (now >= inputDeadline) status = DependencyWaitStatus::DeadlineExpired;
     if (status != DependencyWaitStatus::Completed ||
-        waiting.pending.wait_for(Clock::duration::zero()) == std::future_status::ready) {
+        waiting.resultReady.load(std::memory_order_acquire)) {
       auto selected = std::move(*it);
       m_eventWaits.erase(it);
       ++m_activeWorkers;
@@ -1770,7 +1781,7 @@ ProviderRoleWorker::execute(WorkItem& item)
 }
 
 std::optional<ProviderRoleResult>
-ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& item)
+ProviderRoleWorker::runSealedSteps(RoleExecutionContext& ctx, WorkItem& item)
 {
   if (!item.role.steps || item.role.steps->empty()) {
     throw std::invalid_argument("runSealedSteps requires a sealed step template");
@@ -1865,7 +1876,7 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
       auto operation = startRoleInput(*item.io, item.sessionId, edge, true);
       const auto inserted = item.pendingInputsByScope.emplace(edge.scope, PendingStepInput{
         std::move(operation.result).share(), std::move(operation.notifyWhenReady),
-        std::move(operation.neededByStep)});
+        std::move(operation.neededByStep), std::move(operation.resultReadiness)});
       if (!inserted.second)
         throw std::runtime_error("sealed step remote input started twice: " + edge.scope);
     }
@@ -1986,8 +1997,7 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
             item.role.workStatistics->addCount("sumArrival.preSatisfied", 1);
           }
           else if (pending != item.pendingInputsByScope.end() && pending->second.result.valid()) {
-            const auto ready = pending->second.result.wait_for(std::chrono::seconds(0)) ==
-              std::future_status::ready;
+            const auto ready = pending->second.isReady();
             state = ready ? "future-ready" : "pending";
             item.role.workStatistics->addCount(
               ready ? "sumArrival.futureReady" : "sumArrival.pending", 1);
@@ -2046,7 +2056,7 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
           throw std::runtime_error(
             "sealed step remote input was never started: " + edge.scope);
         }
-        if (pending->second.result.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+        if (!pending->second.isReady()) {
           // Keep the compute lane available to the unit that can produce this input.
           borrowAndSuspendOnEdge(item, edge, std::move(pending->second));
           return std::nullopt;
@@ -2198,24 +2208,34 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
       throw std::invalid_argument("sealed step has an unsupported operation");
     }
 
-    // One runner call for exactly this step. The context names the step and its
-    // slot values, so the adapter resolves its entry from the sealed table rather
-    // than deciding anything about ordering.
-    RoleExecutionContext stepContext = ctx;
-    stepContext.activeStep =
-      std::shared_ptr<const NativeExecutionStepSpec>(item.role.steps, &step);
-    stepContext.roleSteps = item.role.steps;
-    stepContext.stepInputsBySlot = std::move(inputs);
-    stepContext.streamEventSink = {};
-    if (item.executionGuard) item.executionGuard();
-    const auto outputs = item.runner->run(stepContext);
-    const auto stepOutputReadyAt = collectDiagnostics ? std::chrono::steady_clock::now() :
-      std::chrono::steady_clock::time_point{};
+    std::chrono::steady_clock::time_point stepOutputReadyAt;
+    const auto outputs = [&] {
+      auto guard = ctx.executionGuard;
+      auto observer = ctx.observeBackendTensor;
+      auto streamSink = std::exchange(ctx.streamEventSink, {});
+      const auto restore = ndn::make_scope_exit([&] {
+        ctx.activeStep.reset();
+        ctx.roleSteps.reset();
+        ctx.stepInputsBySlot.clear();
+        ctx.streamEventSink = std::move(streamSink);
+        ctx.executionGuard = std::move(guard);
+        ctx.observeBackendTensor = std::move(observer);
+      });
+      // The synchronous adapter uses the already admitted role inputs and the
+      // slots for this step. Restore the role context before continuing.
+      ctx.activeStep = std::shared_ptr<const NativeExecutionStepSpec>(item.role.steps, &step);
+      ctx.roleSteps = item.role.steps;
+      ctx.stepInputsBySlot = std::move(inputs);
+      if (item.executionGuard) item.executionGuard();
+      auto stepOutputs = item.runner->run(ctx);
+      if (collectDiagnostics) stepOutputReadyAt = std::chrono::steady_clock::now();
+      return stepOutputs;
+    }();
     // Carry this step's own backend call forward. Reading the runner's latest snapshot at the end
     // of the unit only ever yields the last entry's timing, so a 28-layer unit reported one layer's
     // ORT as its cost; the consumer needs each step.
     if (auto lastExecution = collectDiagnostics ? item.runner->lastBackendExecution() :
-        std::nullopt; lastExecution && lastExecution->matches(stepContext)) {
+        std::nullopt; lastExecution && lastExecution->matches(ctx)) {
       StepBackendTiming recorded;
       recorded.stepId = step.stepId;
       recorded.entryId = step.artifactEntry;
