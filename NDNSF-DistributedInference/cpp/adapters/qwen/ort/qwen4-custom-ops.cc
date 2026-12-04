@@ -10,12 +10,30 @@
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-qsa.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-qsa-project.hpp"
 
+#include <ndn-cxx/util/logger.hpp>
+
 #include <cstdint>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <vector>
 
 namespace {
+
+NDN_LOG_INIT(ndnsf.di.Qwen4Experts);
+
+std::string
+formatExpertRouting(const std::vector<std::int64_t>& selected, std::int64_t begin, std::int64_t end)
+{
+  std::ostringstream global, executed;
+  const char* separator = "";
+  for (const auto expert : selected) {
+    global << separator << expert;
+    executed << separator << (expert >= begin && expert < end ? expert : -1);
+    separator = ",";
+  }
+  return " global=" + global.str() + " executed=" + executed.str();
+}
 
 struct PleNgramKernel
 {
@@ -1099,7 +1117,11 @@ private:
 
 struct MoeExpertPartialBf16LocalKernel
 {
-  MoeExpertPartialBf16LocalKernel(const OrtApi&, const OrtKernelInfo*) {}
+  MoeExpertPartialBf16LocalKernel(const OrtApi&, const OrtKernelInfo* info)
+    : outputName(Ort::ConstKernelInfo{info}.GetOutputName(0))
+  {
+  }
+
   void Compute(OrtKernelContext* context) const
   {
     Ort::KernelContext ctx(context);
@@ -1146,7 +1168,12 @@ struct MoeExpertPartialBf16LocalKernel
     std::vector<std::int64_t> shape{tokens, hiddenSize};
     auto output = ctx.GetOutput(0, shape);
     std::copy(result.begin(), result.end(), output.GetTensorMutableData<float>());
+    NDN_LOG_DEBUG("QWEN4_EXPERT_ROUTE output=" << outputName << " tokens=" << tokens
+                  << " top_k=" << topK << " begin=" << begin << " end=" << end
+                  << formatExpertRouting(routing.indices, begin, end));
   }
+
+  std::string outputName;
 };
 struct MoeExpertPartialBf16LocalOp
   : Ort::CustomOpBase<MoeExpertPartialBf16LocalOp, MoeExpertPartialBf16LocalKernel>

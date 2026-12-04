@@ -198,6 +198,9 @@ fixture 按官方模板显式记录协议标记的 ID，兼容 tokenizer 用于 
 的专家范围取权重。每层每 rank 生成一份部分量并经 `TENSOR_PARTIAL` 交给对端；原生 V2 `SUM`
 绑定这两份部分量。两 rank 各有 92 个状态输入，rank0 负责最终词表投影。
 `--capture partials` 与 `--capture sums` 分别保留中间张量与状态，使用同一输入独立运行。
+专家轨迹使用 `cluster up --debug` 和 `NDNSF_DI_DIAGNOSTIC_LOG_FILTER='*=NONE:ndnsf.di.Qwen4Experts=DEBUG'`。
+BF16 kernel 完成后按输出端口记录每 token 的全局 top-k 和已执行的全局专家 ID；非本 rank 的位置记 `-1`。
+用 `tests/minindn/check_qwen4_expert_routing.py` 核对两份 Provider 轨迹的逐层、逐 epoch 选中集合和 rank 范围。
 
 安装工具 `ndnsf-di-qwen4-catalog ASSET-MANIFEST.json GRAPH-RECEIPT.json REQUESTER-PREFIX`
 从与资产 manifest 同目录的 graph、外置权重、layout 和 tokenizer 生成 FULL 目录。

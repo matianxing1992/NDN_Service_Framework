@@ -1192,6 +1192,7 @@ def build(bld):
                               'NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-qsa-project.cpp'],
                       includes=['.'] + list(bld.env.INCLUDES_ONNXRUNTIME) +
                                list(bld.env.INCLUDES_NDN_CXX),
+                      use='NDN_CXX BOOST',
                       cxxflags=['-fPIC', '-std=c++17'],
                       install_path='${LIBDIR}')
 
