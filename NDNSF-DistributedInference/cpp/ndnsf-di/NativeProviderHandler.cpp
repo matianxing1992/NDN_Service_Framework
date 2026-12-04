@@ -1,4 +1,8 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderHandler.hpp"
+
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-catalog.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRunnerPreparation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV4.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-io.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-admission.hpp"
@@ -653,15 +657,26 @@ localGenerationStateNames(const NativeSelectionProjectionV3& projection)
                          return tensor.name == name;
                        });
   };
+  const auto& assembly = projection.assemblyContract();
   LocalGenerationStateNames result;
   for (const auto& name : projection.generationContract.stateInputNames) {
-    if (contains(projection.assemblyContract().expectedInputs, name)) {
+    if (contains(assembly.expectedInputs, name)) {
       result.inputs.push_back(name);
     }
   }
   for (const auto& name : projection.generationContract.stateOutputNames) {
-    if (contains(projection.assemblyContract().expectedOutputs, name)) {
+    if (contains(assembly.expectedOutputs, name)) {
       result.outputs.push_back(name);
+    }
+  }
+  if (!assembly.ggufMaterialIndexDigest.empty()) {
+    const auto [input, output] = deepseek::ggufPipelineStatePorts(assembly.layerBegin);
+    const auto pairs = parseNativeStateSuccessorMap(projection.generationContract.stateSuccessorMap);
+    if (result.inputs != std::vector<std::string>{input.name} ||
+        result.outputs != std::vector<std::string>{output.name} ||
+        std::find(pairs.begin(), pairs.end(), std::make_pair(input.name, output.name)) ==
+          pairs.end()) {
+      throw std::invalid_argument("DI_GGUF_GENERATION_STATE_BINDING");
     }
   }
   if (result.inputs.size() != result.outputs.size() ||
@@ -2019,6 +2034,8 @@ validateNativeProviderRuntimeReadiness(
       expectedDevice.empty() || expectedArtifactDigest.empty()) {
     return "DI_RUNTIME_ASSIGNMENT_INCOMPLETE";
   }
+  const bool backendRequestsGgufCpu = expectedBackend == "deepseek-v41-gguf-cpu";
+  const bool backendRequestsGgufCuda = expectedBackend == "deepseek-v41-gguf-cuda";
   if (evidence.runnerKind == RunnerKind::NativeYoloPostprocess) {
     // NATIVE_POSTPROCESS is a declared CPU dependency consumer, not a CPU
     // model execution. Keep this branch explicit so a CPU ORT model-layer
@@ -2031,7 +2048,7 @@ validateNativeProviderRuntimeReadiness(
        expectedDevice.compare(0, 4, "cpu:") == 0 &&
        std::all_of(expectedDevice.begin() + 4, expectedDevice.end(),
                    [] (unsigned char ch) { return std::isdigit(ch) != 0; }));
-    if (!nativeMergeRequestsCpu || !nativeMergeUsesCpuDevice) {
+    if (!nativeMergeRequestsCpu || !nativeMergeUsesCpuDevice || backendRequestsGgufCpu) {
       logRuntimeWarn(
         "NDNSF_DI_NATIVE_MERGE_ASSIGNMENT_DIAG expected_backend=" +
         expectedBackend + " expected_device=" + expectedDevice);
@@ -2064,10 +2081,12 @@ validateNativeProviderRuntimeReadiness(
   const bool backendRequestsCpu = expectedBackend == "cpu" ||
                                   expectedBackend == "onnxruntime-cpu";
   const bool backendIsGenericOnnx = expectedBackend == "onnxruntime";
-  if (!backendRequestsCuda && !backendRequestsCpu && !backendIsGenericOnnx) {
+  if (!backendRequestsCuda && !backendRequestsCpu && !backendRequestsGgufCpu &&
+      !backendRequestsGgufCuda &&
+      !backendIsGenericOnnx) {
     return "DI_RUNTIME_BACKEND_MISMATCH";
   }
-  const bool expectsCuda = backendRequestsCuda ||
+  const bool expectsCuda = backendRequestsCuda || backendRequestsGgufCuda ||
                            (backendIsGenericOnnx && deviceRequestsCuda);
   try {
     evidence.validate();
@@ -2076,21 +2095,22 @@ validateNativeProviderRuntimeReadiness(
     return "DI_RUNTIME_EVIDENCE_INVALID";
   }
   if (expectsCuda) {
+    const auto cudaRunner = backendRequestsGgufCuda ? RunnerKind::NativeGgufCuda
+                                                   : RunnerKind::OnnxRuntimeCuda;
     if (!evidence.realCompute ||
-        evidence.runnerKind != RunnerKind::OnnxRuntimeCuda ||
+        evidence.runnerKind != cudaRunner ||
         evidence.deviceKind != "cuda" || evidence.cpuFallbackUsed) {
       return "DI_RUNTIME_CUDA_REQUIRED";
     }
   }
   else {
-    // CPU/no-GPU is a first-class V3 execution mode. It must still be a real
-    // ONNX Runtime CPU execution and may not be advertised as a silent
-    // CUDA-to-CPU fallback.
     if (evidence.cpuFallbackUsed) {
       return "DI_RUNTIME_CPU_FALLBACK_USED";
     }
+    const auto cpuRunner = backendRequestsGgufCpu ? RunnerKind::NativeGgufCpu
+                                                 : RunnerKind::OnnxRuntimeCpu;
     if (!evidence.realCompute ||
-        evidence.runnerKind != RunnerKind::OnnxRuntimeCpu ||
+        evidence.runnerKind != cpuRunner ||
         evidence.deviceKind != "cpu") {
       return "DI_RUNTIME_CPU_REQUIRED";
     }
@@ -2191,6 +2211,18 @@ validateNativePreparedRunnerSpec(
   if (projection.canonicalArtifactName.empty()) {
     return "DI_PROVIDER_ASSEMBLY_ROOT_MISSING";
   }
+  if (!assembly.ggufMaterialIndexDigest.empty()) {
+    if (spec.role != assembly.selectedRole || spec.kind != "gguf" ||
+        spec.backend != assembly.backend || !spec.path.empty() || spec.entryContract ||
+        !spec.ggufPipelineMaterials || spec.ggufPipelineMaterials->shards.empty() ||
+        !spec.ggufPipelineMaterials->contract || !nativeSelectionRoleContractsEqualV3(
+          *spec.ggufPipelineMaterials->contract, assembly)) {
+      return "DI_GGUF_PIPELINE_RUNNER_MISMATCH";
+    }
+    return std::nullopt;
+  }
+  if (spec.ggufPipelineMaterials)
+    return "DI_GGUF_PIPELINE_RUNNER_MISMATCH";
   if (assembly.modelManifestDigest.empty() ||
       assembly.artifactProfileDigest.empty() || assembly.graphDigest.empty() ||
       assembly.canonicalInitializerDigest.empty() ||
@@ -4855,6 +4887,8 @@ makeNativeProviderCollaborationRuntime(NativeProviderHandlerConfig config)
           };
         }
         coordinatorConfig.eventSink = std::move(eventSink);
+        if (!selectionProjection->assemblyContract().ggufMaterialIndexDigest.empty())
+          coordinatorConfig.committedEpochObserver = config.ggufCommittedEpochObserver;
         std::optional<NativeProviderHandlerConfig::BoundRunnerReusePublisher>
           boundRunnerReusePublisher;
         coordinatorConfig.resultObserver =

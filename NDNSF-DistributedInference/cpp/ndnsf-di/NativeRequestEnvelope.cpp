@@ -348,6 +348,13 @@ isSupportedNativeGenerationMode(const std::string& mode) noexcept
 NativeGenerationExecutionContractV1 nativeGenerationFromOptions(
   const std::vector<std::uint8_t>& options, const std::string& generationId)
 {
+  return nativeGenerationFromOptions(options, generationId, false);
+}
+
+NativeGenerationExecutionContractV1 nativeGenerationFromOptions(
+  const std::vector<std::uint8_t>& options, const std::string& generationId,
+  bool preparedStatePorts)
+{
   if (options.size() > MAX_WIRE || generationId.size() != 32 ||
       generationId.find_first_not_of("0123456789abcdef") != std::string::npos)
     throw std::invalid_argument("invalid generation options size or identity");
@@ -407,10 +414,21 @@ NativeGenerationExecutionContractV1 nativeGenerationFromOptions(
   result.samplingSeed = integer(get({"seed"}, 1'750'001));
   result.stopStrings = get({"stopStrings", "stop_strings"}, NativeJson::array()).get<std::vector<std::string>>();
   result.tokenInputName = values.value("tokenInputName", std::string("input_ids"));
-  result.stateInputNames = values.value("stateInputNames", std::vector<std::string>{"attention_kv_in", "recurrent_state_in", "convolution_state_in"});
-  result.stateOutputNames = values.value("stateOutputNames", std::vector<std::string>{"attention_kv_out", "recurrent_state_out", "convolution_state_out"});
-  result.stateSuccessorMap = values.value("stateSuccessorMap",
-    values.value("state_successor_map", values.value("kvTensorMap", std::string{})));
+  if (preparedStatePorts) {
+    for (const auto* field : {"stateInputNames", "stateOutputNames", "stateSuccessorMap",
+                             "state_successor_map", "kvTensorMap"}) {
+      if (values.contains(field))
+        throw std::invalid_argument("generation state ports are owned by the prepared model");
+    }
+  }
+  else {
+    result.stateInputNames = values.value("stateInputNames",
+      std::vector<std::string>{"attention_kv_in", "recurrent_state_in", "convolution_state_in"});
+    result.stateOutputNames = values.value("stateOutputNames",
+      std::vector<std::string>{"attention_kv_out", "recurrent_state_out", "convolution_state_out"});
+    result.stateSuccessorMap = values.value("stateSuccessorMap",
+      values.value("state_successor_map", values.value("kvTensorMap", std::string{})));
+  }
   result.positionInputPolicy = values.value("positionInputPolicy",
     values.value("position_input_policy", std::string{}));
   result.attentionMaskInputName = values.value("attentionMaskInputName",

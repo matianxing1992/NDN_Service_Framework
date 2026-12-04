@@ -1993,6 +1993,18 @@ ProviderRoleWorker::runReadyRole(WorkItem& item)
 
   NativeWorkScope inputWork(item.role.workStatistics, "role-input-bind", NativeWorkKind::LOCAL);
   RoleExecutionContext ctx;
+  if (item.role.captureBackendTensors) {
+    ctx.observeBackendTensor = [&, remaining = std::size_t{32U * 1024U * 1024U}]
+      (const NamedTensorView& tensor) mutable {
+      if (result.backendTensors.size() == 256 || tensor.payload.empty() ||
+          tensor.payload.size() > remaining) {
+        throw std::runtime_error("native backend diagnostics exceed the epoch budget");
+      }
+      result.backendTensors.push_back({tensor.name, tensor.elementType, tensor.shape,
+                                      {tensor.payload.begin(), tensor.payload.end()}});
+      remaining -= tensor.payload.size();
+    };
+  }
   ctx.automaticBinding = std::move(automaticBinding);
   result.automaticBinding = ctx.automaticBinding;
   ctx.executionGuard = item.executionGuard;

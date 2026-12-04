@@ -119,6 +119,10 @@ def validate(record_path: Path | str, sif_path: Path | str,
         "containerNativeBuild": True,
         "purpose": purpose,
         "recordStatus": record['status'],
+        "ggufMaterialIndex": (boundary.get("runtimeLayout") == "installed-v1"
+                              and boundary.get("ggufMaterialIndex") is True),
+        "ggufCudaSdk": (boundary.get("runtimeLayout") == "installed-v1"
+                       and boundary.get("ggufCudaSdk") is True),
     }
 
 

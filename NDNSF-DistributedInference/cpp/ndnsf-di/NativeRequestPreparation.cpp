@@ -94,6 +94,11 @@ bool sameModel(const NativeModelDescriptor& a, const NativeModelDescriptor& b)
   return a.canonicalJson() == b.canonicalJson();
 }
 
+bool isGgufPipelineModel(const NativeModelDescriptor& model)
+{
+  return model.adapterId == "deepseek-v41" && model.modelFormat == "gguf";
+}
+
 NativeJson publicationRoot(const NativeArtifactBinding& artifacts)
 {
   const auto& wire = artifacts.canonicalManifestJson;
@@ -149,6 +154,27 @@ void validatePublishedRoleBinding(
   const NativeInspectedModel& model, const std::vector<NativeSelectionRoleV3>& roles,
   const NativeArtifactBinding& artifacts, const std::optional<NativeJson>& validatedRoot)
 {
+  if (isGgufPipelineModel(model.descriptor)) {
+    // A pre-authorized, independently pinned manifest is the authority for
+    // local shards. The named metadata identity still belongs in Selection.
+    if (validatedRoot || artifacts.artifactPrefetchRequired ||
+        artifacts.manifestDigest != model.modelManifestDigest ||
+        artifacts.modelObjectKeyIndex || artifacts.ownerRecoverableObjects ||
+        artifacts.sourceByRole.size() != roles.size() ||
+        artifacts.artifactNameByRole.size() != roles.size()) {
+      throw std::runtime_error("DI_GGUF_PIPELINE_ARTIFACT_BINDING_MISMATCH");
+    }
+    for (const auto& role : roles) {
+      const auto source = artifacts.sourceByRole.find(role.selectedRole);
+      const auto artifact = artifacts.artifactDigestByRole.find(role.selectedRole);
+      const auto stable = artifacts.artifactNameByRole.find(role.selectedRole);
+      if (source == artifacts.sourceByRole.end() || source->second != model.canonicalSourceName ||
+          stable == artifacts.artifactNameByRole.end() || stable->second != source->second ||
+          artifact == artifacts.artifactDigestByRole.end() || artifact->second != role.artifactDigest)
+        throw std::runtime_error("DI_GGUF_PIPELINE_ARTIFACT_BINDING_MISMATCH");
+    }
+    return;
+  }
   if (!validatedRoot) {
     if (artifacts.manifestDigest != model.modelManifestDigest)
       throw std::runtime_error("DI_NATIVE_ARTIFACT_BINDING_MISMATCH");
@@ -412,6 +438,12 @@ void NativeRequestPreparation::validateRoleBindingsForCheckedCandidate(
   const NativeInspectedModel& model, const NativeSplitCandidate& candidate,
   const std::vector<NativeSelectionRoleV3>& roles)
 {
+  const bool gguf = isGgufPipelineModel(model.descriptor);
+  if (gguf && (candidate.executionPlan.modelFormat != "gguf" ||
+               model.canonicalGraphDigest != model.graph.graphDigest)) {
+    throw std::runtime_error("DI_GGUF_PIPELINE_ROLE_BINDING_MISMATCH");
+  }
+  const auto adapterDigest = gguf ? model.descriptor.adapter.descriptorDigest() : std::string{};
   std::set<std::pair<std::string, std::uint64_t>> expected;
   for (const auto& role : candidate.executionPlan.roles) {
     const auto degree = candidate.tensorDegreesByRole.find(role);
@@ -438,11 +470,30 @@ void NativeRequestPreparation::validateRoleBindingsForCheckedCandidate(
         role.modelManifestDigest != model.modelManifestDigest ||
         role.adapterId != model.descriptor.adapterId || role.adapterVersion != model.descriptor.adapterVersion ||
         !digest(role.recipeDigest) || !digest(role.artifactProfileDigest) ||
-        !digest(role.adapterDescriptorDigest) || role.protectionEpoch.empty() || role.nodeIndices.empty() ||
-        (!nativeMerge && (!digest(role.canonicalInitializerDigest) ||
-          !digest(role.assemblerDescriptorDigest) || role.backendAbi.empty() || role.precision.empty() ||
-          !role.maxSourceBytes || !role.maxAssembledBytes || !role.maxNodes)))
+        !digest(role.adapterDescriptorDigest) || role.protectionEpoch.empty())
       throw std::runtime_error("DI_NATIVE_ROLE_BINDING_MISMATCH");
+    if (gguf) {
+      if (role.ggufMaterialIndexDigest != model.canonicalSourceDigest ||
+          role.adapterDescriptorDigest != adapterDigest || role.role != role.selectedRole ||
+          role.protectionEpoch == "plaintext-v1" || role.materializedRole ||
+          role.layerEnd > model.graph.nodes.size())
+        throw std::runtime_error("DI_GGUF_PIPELINE_ROLE_BINDING_MISMATCH");
+      validateNativePreparedGgufAssembly(role);
+      // The GGUF planning graph has one node per decoder layer. Check both
+      // sides of the interval so it cannot omit or include another stage's layer.
+      for (const auto& node : model.graph.nodes) {
+        const bool inRange = role.layerBegin <= node.ordinal && node.ordinal < role.layerEnd;
+        if ((candidate.nodeRoles.at(node.id) == role.role) != inRange)
+          throw std::runtime_error("DI_GGUF_PIPELINE_ROLE_RANGE_MISMATCH");
+      }
+    }
+    else if (!role.ggufMaterialIndexDigest.empty() || role.nodeIndices.empty() ||
+             (!nativeMerge && (!digest(role.canonicalInitializerDigest) ||
+               !digest(role.assemblerDescriptorDigest) || role.backendAbi.empty() ||
+               role.precision.empty() || !role.maxSourceBytes || !role.maxAssembledBytes ||
+               !role.maxNodes))) {
+      throw std::runtime_error("DI_NATIVE_ROLE_BINDING_MISMATCH");
+    }
     const auto specific = candidate.rankArtifactDigestsByRole.find(role.role);
     const auto& artifacts = specific == candidate.rankArtifactDigestsByRole.end()
       ? candidate.artifactsByRole.at(role.role) : specific->second;

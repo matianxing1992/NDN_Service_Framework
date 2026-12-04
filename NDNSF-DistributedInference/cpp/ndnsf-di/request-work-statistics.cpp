@@ -18,7 +18,8 @@ constexpr std::size_t MAX_PHASES = 128;
 // Exact tensor transport can record many packet spans for the same phase.
 // Keep a separate work budget for repeated observations.
 constexpr std::size_t MAX_SPANS = (MAX_NATIVE_GENERATED_TOKENS + 1) * 256;
-constexpr std::size_t MAX_COUNTERS = 128;
+// Preserve the original allowance along with four cache counters per 1017 layer.
+constexpr std::size_t MAX_COUNTERS = 320;
 // Qwen TP alone uses a prefetch lane per input edge (56 partials per rank).
 // Request, Face and compute threads can hold observation frames concurrently.
 constexpr std::size_t MAX_THREADS = 128;

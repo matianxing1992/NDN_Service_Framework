@@ -1,0 +1,2730 @@
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-catalog.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-catalog.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-expert-cache.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-expert-supply.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-logits-runner.hpp"
+#ifdef NDNSF_TEST_GGUF_CPU_EXPERT
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-expert.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-indexer.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-kv-compressor.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-layer.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-stage-runner.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-stage.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-swa.hpp"
+#endif
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/ModelPreparationCache.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeEpochCoordinator.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderHandler.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderRunnerReuseCache.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRunnerPreparation.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeServiceManifest.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-generation-feedback.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
+
+#include <sstream>
+#include <thread>
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
+#include "tests/fixtures/spec182/native-model-fixture.hpp"
+#include "tests/fixtures/spec273/gguf-fixture.hpp"
+#include "tests/fixtures/native-dependency-bus.hpp"
+#include "tests/fixtures/test-resource-paths.hpp"
+
+#include <boost/test/unit_test.hpp>
+
+#ifdef NDNSF_TEST_GGUF_CPU_EXPERT
+#include <ggml-cpu.h>
+#endif
+
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <future>
+#include <numeric>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace ndnsf::di::deepseek {
+namespace {
+
+class TempDirectory
+{
+public:
+  TempDirectory()
+    : m_path(std::filesystem::temp_directory_path() /
+             ("ndnsf-gguf-" + std::to_string(std::chrono::steady_clock::now()
+               .time_since_epoch().count())))
+  {
+    std::filesystem::create_directories(m_path);
+  }
+
+  ~TempDirectory()
+  {
+    std::error_code error;
+    std::filesystem::remove_all(m_path, error);
+  }
+
+  TempDirectory(const TempDirectory&) = delete;
+  TempDirectory& operator=(const TempDirectory&) = delete;
+
+  std::filesystem::path
+  path(const std::string& name) const
+  {
+    return m_path / name;
+  }
+
+private:
+  std::filesystem::path m_path;
+};
+
+using ndnsf::test::deepseek::Bytes;
+using ndnsf::test::deepseek::TensorSpec;
+using ndnsf::test::deepseek::makePipelineMetadata;
+using ndnsf::test::deepseek::makeShard;
+using ndnsf::test::deepseek::writeFile;
+
+const TensorSpec kGate{"blk.0.ffn_gate_exps.weight", {256, 2},
+                       static_cast<std::uint32_t>(GgufTensorType::IQ2_XXS), 0};
+const TensorSpec kEngram{"blk.0.engram.weight", {32},
+                         static_cast<std::uint32_t>(GgufTensorType::IQ4_NL), 256};
+
+std::string
+errorCode(const std::filesystem::path& path)
+{
+  try {
+    nativeReadGgufShardIndex(path);
+  } catch (const std::runtime_error& error) {
+    return error.what();
+  }
+  return {};
+}
+
+BOOST_AUTO_TEST_SUITE(Spec273DeepSeekGguf)
+
+BOOST_AUTO_TEST_CASE(IndexValidatesTypesShapesOffsetsAndMetadata)
+{
+  TempDirectory directory;
+  const auto path = directory.path("model-00001-of-00006.gguf");
+  writeFile(path, makeShard({kGate, kEngram}, true));
+
+  const auto index = nativeReadGgufShardIndex(path);
+  BOOST_CHECK_EQUAL(index.version, 3u);
+  BOOST_CHECK_EQUAL(index.alignment, 32u);
+  BOOST_CHECK_EQUAL(index.tensors.size(), 2u);
+  BOOST_CHECK_EQUAL(index.metadata.at("general.alignment"), "32");
+  BOOST_CHECK_EQUAL(index.metadata.at("split.no"), "0");
+  BOOST_CHECK_EQUAL(index.metadata.at("tokenizer.ggml.tokens"), "<array>");
+  BOOST_CHECK_GT(index.dataOffset, 0u);
+  BOOST_CHECK_EQUAL(index.dataOffset, index.fileSize - 512);
+  BOOST_CHECK_EQUAL(index.tensors[0].name, kGate.name);
+  BOOST_CHECK_EQUAL(static_cast<std::uint32_t>(index.tensors[0].type),
+                    static_cast<std::uint32_t>(GgufTensorType::IQ2_XXS));
+  BOOST_CHECK_EQUAL(index.tensors[0].dataBytes, 132u);
+  BOOST_CHECK_EQUAL(index.tensors[0].absoluteOffset, index.dataOffset);
+  BOOST_CHECK_EQUAL(index.tensors[1].name, kEngram.name);
+  BOOST_CHECK_EQUAL(static_cast<std::uint32_t>(index.tensors[1].type),
+                    static_cast<std::uint32_t>(GgufTensorType::IQ4_NL));
+  BOOST_CHECK_EQUAL(index.tensors[1].dataBytes, 18u);
+  BOOST_CHECK_EQUAL(index.tensors[1].absoluteOffset, index.dataOffset + 256);
+  BOOST_CHECK_EQUAL(index.fileSize, std::filesystem::file_size(path));
+  BOOST_CHECK_EQUAL(nativeGgufTensorBytes(GgufTensorType::IQ2_XXS, {256, 2}), 132u);
+  BOOST_CHECK_EQUAL(nativeGgufTensorBytes(GgufTensorType::IQ4_NL, {32}), 18u);
+}
+
+BOOST_AUTO_TEST_CASE(IndexRejectsMalformedHeadersAndBounds)
+{
+  TempDirectory directory;
+  const auto write = [&](const std::string& name, std::vector<std::uint8_t> bytes) {
+    const auto path = directory.path(name);
+    writeFile(path, std::move(bytes));
+    return path;
+  };
+
+  auto badMagic = makeShard({kGate});
+  badMagic[0] = 'X';
+  BOOST_CHECK_EQUAL(errorCode(write("magic.gguf", badMagic)).rfind("GGUF_MAGIC", 0), 0u);
+
+  BOOST_CHECK_EQUAL(errorCode(write("version.gguf", makeShard({kGate}, false, 2)))
+                      .rfind("GGUF_VERSION", 0), 0u);
+
+  BOOST_CHECK_EQUAL(errorCode(write("type.gguf", makeShard({{kGate.name, {256},
+                     999, 0}}))).rfind("GGUF_TENSOR_TYPE_UNSUPPORTED", 0), 0u);
+
+  BOOST_CHECK_EQUAL(errorCode(write("bounds.gguf", makeShard({{kGate.name, {256, 2},
+                     static_cast<std::uint32_t>(GgufTensorType::IQ2_XXS), 1024}})))
+                      .rfind("GGUF_TENSOR_BOUNDS", 0), 0u);
+
+  BOOST_CHECK_EQUAL(errorCode(write("align.gguf", makeShard({{kGate.name, {256, 2},
+                     static_cast<std::uint32_t>(GgufTensorType::IQ2_XXS), 1}})))
+                      .rfind("GGUF_TENSOR_ALIGNMENT", 0), 0u);
+
+  BOOST_CHECK_EQUAL(errorCode(write("duplicate.gguf", makeShard({kGate, kGate})))
+                      .rfind("GGUF_TENSOR_DUPLICATE", 0), 0u);
+
+  auto hugeCount = makeShard({kGate});
+  const std::uint64_t huge = 1'000'000;
+  for (unsigned index = 0; index < 8; ++index)
+    hugeCount[8 + index] = static_cast<std::uint8_t>(huge >> (8 * index));
+  BOOST_CHECK_EQUAL(errorCode(write("huge-count.gguf", std::move(hugeCount)))
+                      .rfind("GGUF_TENSOR_COUNT", 0), 0u);
+
+  auto truncated = makeShard({kGate});
+  truncated.resize(12);
+  BOOST_CHECK_EQUAL(errorCode(write("truncated.gguf", std::move(truncated)))
+                      .rfind("GGUF_TRUNCATED", 0), 0u);
+
+  BOOST_CHECK_EQUAL(errorCode(write("duplicate-metadata.gguf",
+                     makeShard({kGate}, false, 3, 512, true)))
+                      .rfind("GGUF_METADATA_DUPLICATE", 0), 0u);
+
+  BOOST_CHECK_EQUAL(errorCode(write("overlap.gguf", makeShard({
+                     {kGate.name, {256, 2}, static_cast<std::uint32_t>(GgufTensorType::IQ2_XXS), 0},
+                     {"blk.0.other", {32}, static_cast<std::uint32_t>(GgufTensorType::IQ4_NL), 32}})))
+                      .rfind("GGUF_TENSOR_OVERLAP", 0), 0u);
+}
+
+BOOST_AUTO_TEST_CASE(MaterialIndexIsCanonicalAndBindsShardDigest)
+{
+  TempDirectory directory;
+  const auto path = directory.path("model-00001-of-00006.gguf");
+  writeFile(path, makeShard({kGate, kEngram}));
+  const auto json = nativeGgufMaterialIndexJson({path});
+  const auto document = ndnsf::di::nativeParseJson(json);
+  BOOST_CHECK_EQUAL(document.at("schema").get<std::string>(),
+                    "ndnsf-di-gguf-material-index-v2");
+  BOOST_CHECK_EQUAL(document.at("blockBytes").get<std::uint64_t>(), 1024u * 1024u);
+  BOOST_REQUIRE_EQUAL(document.at("shards").size(), 1u);
+  const auto& shard = document.at("shards").at(0);
+  BOOST_CHECK_EQUAL(shard.at("path").get<std::string>(), path.string());
+  BOOST_CHECK_EQUAL(shard.at("bytes").get<std::uint64_t>(),
+                    std::filesystem::file_size(path));
+  BOOST_CHECK_EQUAL(shard.at("sha256").get<std::string>().rfind("sha256:", 0), 0u);
+  BOOST_CHECK_EQUAL(shard.at("sha256").get<std::string>().size(), 71u);
+  BOOST_REQUIRE_EQUAL(shard.at("blockDigests").size(), 1u);
+  BOOST_CHECK(shard.at("blockDigests").at(0) == shard.at("sha256"));
+  BOOST_REQUIRE_EQUAL(shard.at("tensors").size(), 2u);
+  BOOST_CHECK_EQUAL(shard.at("tensors").at(0).at("type").get<std::string>(), "IQ2_XXS");
+  BOOST_CHECK_EQUAL(shard.at("tensors").at(0).at("bytes").get<std::uint64_t>(), 132u);
+  BOOST_CHECK_THROW(nativeGgufMaterialIndexJson({path, path}), std::runtime_error);
+}
+
+BOOST_AUTO_TEST_CASE(TensorRolesAreGroupedWithoutInferringExecution)
+{
+  TempDirectory directory;
+  const auto path = directory.path("roles.gguf");
+  writeFile(path, makeShard({
+    {"token_embd.weight", {256}, static_cast<std::uint32_t>(GgufTensorType::IQ2_XXS), 0},
+    {"blk.0.attn_q.weight", {256}, static_cast<std::uint32_t>(GgufTensorType::IQ2_XXS), 256},
+    {"blk.0.ffn_gate_exps.weight", {256}, static_cast<std::uint32_t>(GgufTensorType::IQ2_XXS), 512},
+    {"blk.1.engram.weight", {32}, static_cast<std::uint32_t>(GgufTensorType::IQ4_NL), 768},
+    {"output_norm.weight", {256}, static_cast<std::uint32_t>(GgufTensorType::IQ2_XXS), 1024},
+  }, false, 3, 2048));
+  const auto index = nativeReadGgufShardIndex(path);
+  const auto roles = nativeClassifyGgufTensors(index);
+  BOOST_REQUIRE_EQUAL(roles.size(), 5u);
+  bool fixedEmbedding = false;
+  bool dense = false;
+  bool routed = false;
+  bool engram = false;
+  bool finalNorm = false;
+  for (const auto& role : roles) {
+    if (role.role == "fixed.embedding") fixedEmbedding = role.kind == GgufTensorRoleKind::FIXED;
+    if (role.role == "layer.0.dense") dense = role.kind == GgufTensorRoleKind::LAYER_DENSE;
+    if (role.role == "layer.0.routed_experts")
+      routed = role.kind == GgufTensorRoleKind::ROUTED_EXPERT;
+    if (role.role == "layer.1.engram") engram = role.kind == GgufTensorRoleKind::ENGRAM;
+    if (role.role == "fixed.final_norm") finalNorm = role.kind == GgufTensorRoleKind::FIXED;
+  }
+  BOOST_CHECK(fixedEmbedding);
+  BOOST_CHECK(dense);
+  BOOST_CHECK(routed);
+  BOOST_CHECK(engram);
+  BOOST_CHECK(finalNorm);
+  const auto document = ndnsf::di::nativeParseJson(nativeGgufMaterialIndexJson({path}));
+  BOOST_CHECK_GE(document.at("shards").at(0).at("roles").size(), 5u);
+}
+
+BOOST_AUTO_TEST_CASE(TensorRangeReaderIsBounded)
+{
+  TempDirectory directory;
+  const auto path = directory.path("range.gguf");
+  writeFile(path, makeShard({kGate, kEngram}));
+  const auto index = nativeReadGgufShardIndex(path);
+  const auto first = index.tensors[0];
+  {
+    std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+    BOOST_REQUIRE(file);
+    file.seekp(static_cast<std::streamoff>(first.absoluteOffset));
+    const std::string payload = "range-payload";
+    file.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+  }
+  const auto bytes = nativeReadGgufTensorRange(path, index, first.name, 0, 13);
+  BOOST_CHECK_EQUAL(std::string(bytes.begin(), bytes.end()), "range-payload");
+  BOOST_CHECK_THROW(nativeReadGgufTensorRange(path, index, first.name,
+                     first.dataBytes - 1, 2), std::runtime_error);
+  BOOST_CHECK_THROW(nativeReadGgufTensorRange(path, index, "missing", 0, 1),
+                    std::runtime_error);
+}
+
+BOOST_AUTO_TEST_CASE(RoleClosureValidatesAllLayersAndEngram)
+{
+  TempDirectory directory;
+  std::vector<TensorSpec> tensors;
+  std::uint64_t offset = 0;
+  const auto add = [&](const std::string& name, GgufTensorType type,
+                       std::vector<std::uint64_t> shape) {
+    tensors.push_back({name, std::move(shape), static_cast<std::uint32_t>(type), offset});
+    offset += nativeGgufTensorBytes(type, tensors.back().shape);
+    offset = (offset + 31) / 32 * 32;
+  };
+  add("token_embd.weight", GgufTensorType::IQ2_XXS, {256});
+  add("output.weight", GgufTensorType::IQ2_XXS, {256});
+  add("output_norm.weight", GgufTensorType::F32, {256});
+  add("per_layer_token_embd.weight", GgufTensorType::IQ4_NL, {32});
+  for (std::uint64_t layer = 0; layer < 40; ++layer) {
+    add("blk." + std::to_string(layer) + ".attn_q.weight",
+        GgufTensorType::IQ2_XXS, {256});
+    add("blk." + std::to_string(layer) + ".ffn_gate_exps.weight",
+        GgufTensorType::IQ2_XXS, {256});
+    add("blk." + std::to_string(layer) + ".ffn_gate_shexp.weight",
+        GgufTensorType::IQ2_XXS, {256});
+    if (layer == 1 || layer == 14)
+      add("blk." + std::to_string(layer) + ".engram_gate.weight",
+          GgufTensorType::IQ2_XXS, {256});
+  }
+  const auto path = directory.path("roles-full.gguf");
+  writeFile(path, makeShard(tensors, false, 3, offset, false, 40));
+  const auto document = ndnsf::di::nativeParseJson(
+    nativeGgufRoleMaterialIndexJson({path}));
+  BOOST_CHECK_EQUAL(document.at("blockCount").get<std::uint64_t>(), 40u);
+  BOOST_CHECK_EQUAL(document.at("shardCount").get<std::uint64_t>(), 1u);
+  BOOST_CHECK_GE(document.at("roles").size(), 126u);
+
+  const auto duplicate = directory.path("roles-duplicate.gguf");
+  writeFile(duplicate, makeShard({tensors.front()}, false, 3, 96));
+  BOOST_CHECK_EXCEPTION(nativeGgufRoleMaterialIndexJson({path, duplicate}),
+    std::runtime_error, [](const std::runtime_error& error) {
+      return std::string(error.what()).rfind("GGUF_ROLE_TENSOR_DUPLICATE", 0) == 0;
+    });
+
+  // Drop one layer's routed-expert tensor and require closure to fail.
+  std::vector<TensorSpec> incomplete;
+  for (const auto& tensor : tensors)
+    if (tensor.name != "blk.7.ffn_gate_exps.weight")
+      incomplete.push_back(tensor);
+  const auto broken = directory.path("roles-broken.gguf");
+  writeFile(broken, makeShard(incomplete, false, 3, offset, false, 40));
+  BOOST_CHECK_EXCEPTION(nativeGgufRoleMaterialIndexJson({broken}),
+    std::runtime_error, [](const std::runtime_error& error) {
+      return std::string(error.what()).rfind("GGUF_ROLE_CLOSURE_MISSING", 0) == 0;
+    });
+
+  auto extra = tensors;
+  extra.push_back({"blk.40.attn_q.weight", {256},
+                   static_cast<std::uint32_t>(GgufTensorType::IQ2_XXS), offset});
+  const auto extraPath = directory.path("roles-extra.gguf");
+  writeFile(extraPath, makeShard(extra, false, 3, offset + 256, false, 40));
+  BOOST_CHECK_EXCEPTION(nativeGgufRoleMaterialIndexJson({extraPath}),
+    std::runtime_error, [](const std::runtime_error& error) {
+      return std::string(error.what()).rfind("GGUF_ROLE_LAYER_OUT_OF_RANGE", 0) == 0;
+    });
+
+  const auto indexFile = directory.path("material-index.json");
+  const auto roleFile = directory.path("role-materials.json");
+  const auto inventory = nativeGgufMaterialIndexJson({path});
+  const auto identity = ndnsf::di::nativePlanningDigest(inventory);
+  std::ofstream(indexFile) << inventory;
+  std::ofstream(roleFile) << nativeGgufRoleMaterialsFromIndex(indexFile);
+  const auto stage = directory.path("staged");
+  std::filesystem::create_directory(stage);
+  const auto stagedShard = stage / path.filename();
+  std::filesystem::rename(path, stagedShard);
+  const auto reopened = nativeOpenPinnedGgufRoleMaterialIndexFile(indexFile, roleFile,
+                                                                 identity, stage);
+  BOOST_REQUIRE_EQUAL(reopened.size(), 1u);
+  BOOST_CHECK_EQUAL(reopened.front().path, stagedShard.string());
+  const auto bytes = nativeReadGgufTensorRange(stagedShard, reopened.front(),
+                                              tensors.front().name, 0, 1);
+  BOOST_REQUIRE_EQUAL(bytes.size(), 1u);
+  BOOST_CHECK_EQUAL(bytes[0], 0u);
+
+  const auto replaced = directory.path("outside-stage.gguf");
+  std::filesystem::rename(stagedShard, replaced);
+  std::filesystem::create_symlink(replaced, stagedShard);
+  BOOST_CHECK_EXCEPTION(nativeOpenPinnedGgufRoleMaterialIndexFile(indexFile, roleFile,
+                                                                  identity, stage),
+    std::runtime_error, [](const std::runtime_error& error) {
+      return std::string(error.what()).rfind("GGUF_OPEN_FAILED", 0) == 0;
+    });
+
+  const auto duplicateDirectory = directory.path("duplicate");
+  std::filesystem::create_directory(duplicateDirectory);
+  const auto sameName = duplicateDirectory / path.filename();
+  writeFile(path, makeShard(tensors, false, 3, offset, false, 40));
+  writeFile(sameName, makeShard({kGate}));
+  const auto ambiguous = nativeGgufMaterialIndexJson({path, sameName});
+  std::ofstream(indexFile) << ambiguous;
+  BOOST_CHECK_EXCEPTION(nativeOpenPinnedGgufRoleMaterialIndexFile(
+    indexFile, roleFile, ndnsf::di::nativePlanningDigest(ambiguous), stage),
+    std::runtime_error, [](const std::runtime_error& error) {
+      return std::string(error.what()).rfind("GGUF_SHARD_FILENAME_DUPLICATE", 0) == 0;
+    });
+}
+
+BOOST_AUTO_TEST_CASE(PinnedMaterialReopensOnlyTheRequestedRoleShards)
+{
+  TempDirectory directory;
+  const auto fixed = directory.path("fixed.gguf");
+  const auto layers = directory.path("layers.gguf");
+  writeFile(fixed, makeShard({{"token_embd.weight", {32}, 20, 0},
+                              {"output.weight", {32}, 20, 32},
+                              {"output_norm.weight", {32}, 0, 64},
+                              {"per_layer_token_embd.weight", {32}, 20, 192}}));
+  writeFile(layers, makeShard({kGate, kEngram,
+                               {"blk.0.attn_q.weight", {32}, 20, 288},
+                               {"blk.0.ffn_gate_shexp.weight", {32}, 20, 320}},
+                              false, 3, 512, false, 1));
+  const auto indexFile = directory.path("material-index.json");
+  const auto roleFile = directory.path("role-materials.json");
+  const auto inventory = nativeGgufMaterialIndexJson({fixed, layers});
+  const auto identity = ndnsf::di::nativePlanningDigest(inventory);
+  std::ofstream(indexFile) << inventory;
+  std::ofstream(roleFile) << nativeGgufRoleMaterialsFromIndex(indexFile);
+
+  const auto stage = directory.path("staged");
+  std::filesystem::create_directory(stage);
+  const auto localFixed = stage / fixed.filename();
+  std::filesystem::rename(fixed, localFixed);
+  std::filesystem::remove(layers);
+
+  const auto selected = nativeOpenPinnedGgufRoleMaterialIndexFile(
+    indexFile, roleFile, identity, stage, {"fixed.embedding"});
+  BOOST_REQUIRE_EQUAL(selected.size(), 1u);
+  BOOST_CHECK_EQUAL(selected.front().path, localFixed.string());
+  BOOST_REQUIRE_EQUAL(selected.front().tensors.size(), 1u);
+  BOOST_CHECK_EQUAL(selected.front().tensors.front().name, "token_embd.weight");
+  BOOST_CHECK_EQUAL(nativeReadGgufTensorRange(localFixed, selected.front(),
+                                             "token_embd.weight", 0, 1).front(), 0u);
+  const auto errorIs = [](const std::string& code) {
+    return [code](const std::runtime_error& error) {
+      return std::string(error.what()).rfind(code, 0) == 0;
+    };
+  };
+  BOOST_CHECK_EXCEPTION(nativeReadGgufTensorRange(localFixed, selected.front(),
+                                                 "output.weight", 0, 1),
+    std::runtime_error, errorIs("GGUF_TENSOR_NOT_FOUND"));
+  BOOST_CHECK_EXCEPTION(nativeOpenPinnedGgufRoleMaterialIndexFile(
+    indexFile, roleFile, identity, stage, {"fixed.embedding", "layer.0.routed_experts"}),
+    std::runtime_error, errorIs("GGUF_OPEN_FAILED"));
+  BOOST_CHECK_EXCEPTION(nativeOpenPinnedGgufRoleMaterialIndexFile(
+    indexFile, roleFile, identity, stage, {"fixed.unknown"}),
+    std::runtime_error, errorIs("GGUF_MATERIAL_ROLE_UNKNOWN"));
+  BOOST_CHECK_EXCEPTION(nativeOpenPinnedGgufRoleMaterialIndexFile(
+    indexFile, roleFile, identity, stage, {"fixed.embedding", "fixed.embedding"}),
+    std::runtime_error, errorIs("GGUF_MATERIAL_ROLE_DUPLICATE"));
+
+  writeFile(localFixed, makeShard({{"token_embd.weight", {32}, 20, 0},
+                                   {"output.weight", {32}, 20, 32},
+                                   {"output_norm.weight", {32}, 0, 64},
+                                   {"per_layer_token_embd.weight", {32}, 20, 224}}));
+  BOOST_CHECK_EXCEPTION(nativeOpenPinnedGgufRoleMaterialIndexFile(
+    indexFile, roleFile, identity, stage, {"fixed.embedding"}),
+    std::runtime_error, errorIs("GGUF_INDEX_MISMATCH"));
+}
+
+BOOST_AUTO_TEST_CASE(PinnedPipelineMaterialBindsStageGeometryAndTensorContracts)
+{
+  TempDirectory directory;
+  const auto first = directory.path("first.gguf");
+  const auto last = directory.path("last.gguf");
+  const auto engram = directory.path("engram.gguf");
+  const auto metadata = directory.path("metadata.gguf");
+  writeFile(metadata, makePipelineMetadata({1, 1}, {0, 1}, {0, 1}));
+  writeFile(first, makeShard({kGate, {"blk.0.attn_q.weight", {32}, 20, 160},
+                              {"blk.0.ffn_gate_shexp.weight", {32}, 20, 192},
+                              {"token_embd.weight", {32}, 20, 224}}));
+  writeFile(last, makeShard({{"blk.1.ffn_gate_exps.weight", {256, 2}, 16, 0},
+                             {"blk.1.engram_gate.weight", {32}, 20, 160},
+                             {"blk.1.attn_q.weight", {32}, 20, 192},
+                             {"blk.1.ffn_gate_shexp.weight", {32}, 20, 224},
+                             {"output_norm.weight", {32}, 0, 256},
+                             {"output.weight", {32}, 20, 384}}));
+  writeFile(engram, makeShard({{"per_layer_token_embd.weight", {32, 2}, 20, 0}}));
+  const auto indexFile = directory.path("material-index.json");
+  const auto roleFile = directory.path("role-materials.json");
+  const auto inventory = nativeGgufMaterialIndexJson({first, last, engram, metadata});
+  const auto identity = ndnsf::di::nativePlanningDigest(inventory);
+  std::ofstream(indexFile) << inventory;
+  std::ofstream(roleFile) << nativeGgufRoleMaterialsFromIndex(indexFile);
+
+  const auto stage = directory.path("staged");
+  std::filesystem::create_directory(stage);
+  std::filesystem::rename(first, stage / first.filename());
+  std::filesystem::rename(last, stage / last.filename());
+
+  NativeSelectionRoleV3 role;
+  role.adapterId = "deepseek-v41";
+  role.adapterVersion = "1";
+  role.roleKind = "PIPELINE_RANGE";
+  role.role = role.selectedRole = "prefill-stage0";
+  role.layerEnd = 1;
+  role.backendAbi = "gguf-moe-fixture-v1";
+  role.ggufMaterialIndexDigest = identity;
+  role.graphDigest = ndnsf::di::nativePlanningDigest("two-stage-text-graph");
+  role.recipeDigest = ndnsf::di::nativePlanningDigest("fixture-recipe");
+  role.expectedInputs = {{"input_ids", "int64", {std::int64_t{1}}}};
+  role.expectedOutputs = {{"hidden", "float32", {std::int64_t{32}}}};
+  const auto firstPlan = nativePlanGgufPipelineRoleMaterial(indexFile, roleFile, identity, role);
+  const std::vector<std::string> firstGroups = {"fixed.embedding", "layer.0.dense",
+    "layer.0.routed_experts", "layer.0.shared_expert"};
+  BOOST_CHECK(firstPlan.materialRoles == firstGroups);
+  const std::vector<std::string> firstShards = {"first.gguf", "metadata.gguf"};
+  BOOST_CHECK(firstPlan.shardBasenames == firstShards);
+  role.artifactDigest = firstPlan.artifactDigest;
+  BOOST_CHECK_THROW(nativeOpenGgufPipelineRoleMaterial(indexFile, roleFile, identity, stage, role),
+                    std::runtime_error);
+  std::filesystem::rename(metadata, stage / metadata.filename());
+  const auto firstOpen = nativeOpenGgufPipelineRoleMaterial(indexFile, roleFile, identity,
+                                                           stage, role);
+  BOOST_REQUIRE_EQUAL(firstOpen.size(), 2u);
+  BOOST_CHECK_EQUAL(firstOpen.front().tensors.size(), 4u);
+  BOOST_CHECK(firstOpen.back().tensors.empty());
+  BOOST_CHECK_EQUAL(firstOpen.back().path, (stage / metadata.filename()).string());
+
+  auto lastRole = role;
+  lastRole.role = lastRole.selectedRole = "prefill-stage1";
+  lastRole.layerBegin = 1;
+  lastRole.layerEnd = 2;
+  lastRole.expectedInputs = role.expectedOutputs;
+  lastRole.expectedOutputs = {{"logits", "float32", {std::int64_t{32}}}};
+  const auto lastPlan = nativePlanGgufPipelineRoleMaterial(indexFile, roleFile, identity, lastRole);
+  const std::vector<std::string> lastGroups = {"fixed.engram", "fixed.final_norm", "fixed.output",
+    "layer.1.dense", "layer.1.engram", "layer.1.routed_experts", "layer.1.shared_expert"};
+  BOOST_CHECK(lastPlan.materialRoles == lastGroups);
+  const std::vector<std::string> lastShards = {"engram.gguf", "last.gguf", "metadata.gguf"};
+  BOOST_CHECK(lastPlan.shardBasenames == lastShards);
+  BOOST_CHECK_NE(firstPlan.artifactDigest, lastPlan.artifactDigest);
+
+  const auto errorIs = [](const std::string& code) {
+    return [code](const std::runtime_error& error) {
+      return std::string(error.what()).rfind(code, 0) == 0;
+    };
+  };
+  role.maxSourceBytes = firstPlan.sourceBytes;
+  const auto cancelledDestination = directory.path("cancelled-stage");
+  unsigned checks = 0;
+  BOOST_CHECK_EXCEPTION(nativeStageGgufPipelineRoleMaterial(indexFile, roleFile, identity, stage,
+    cancelledDestination, role, 0, [&] {
+      if (++checks == 4)
+        throw std::runtime_error("fixture staging cancelled");
+    }), std::runtime_error, errorIs("fixture staging cancelled"));
+  BOOST_CHECK(!std::filesystem::exists(cancelledDestination));
+  BOOST_CHECK(std::none_of(std::filesystem::directory_iterator(cancelledDestination.parent_path()),
+    std::filesystem::directory_iterator{}, [](const auto& entry) {
+      return entry.path().filename().string().rfind(".gguf-stage-", 0) == 0;
+    }));
+  BOOST_CHECK_EXCEPTION(nativeOpenGgufPipelineRoleMaterial(indexFile, roleFile, identity,
+                                                           stage, lastRole),
+    std::runtime_error, errorIs("GGUF_PIPELINE_ROLE_ARTIFACT_MISMATCH"));
+  auto wrongIndexRole = lastRole;
+  wrongIndexRole.ggufMaterialIndexDigest = nativePlanningDigest("different-local-inventory");
+  BOOST_CHECK_EXCEPTION(nativeOpenGgufPipelineRoleMaterial(indexFile, roleFile, identity,
+                                                           stage, wrongIndexRole),
+    std::runtime_error, errorIs("GGUF_PIPELINE_ROLE_INDEX_MISMATCH"));
+  lastRole.artifactDigest = lastPlan.artifactDigest;
+  BOOST_CHECK_EXCEPTION(nativeOpenGgufPipelineRoleMaterial(indexFile, roleFile, identity,
+                                                           stage, lastRole),
+    std::runtime_error, errorIs("GGUF_OPEN_FAILED"));
+  std::filesystem::rename(engram, stage / engram.filename());
+  BOOST_CHECK_EQUAL(nativeOpenGgufPipelineRoleMaterial(indexFile, roleFile, identity,
+                                                       stage, lastRole).size(), 3u);
+
+  lastRole.expectedInputs.front().dtype = "float16";
+  BOOST_CHECK_EXCEPTION(nativeOpenGgufPipelineRoleMaterial(indexFile, roleFile, identity,
+                                                           stage, lastRole),
+    std::runtime_error, errorIs("GGUF_PIPELINE_ROLE_ARTIFACT_MISMATCH"));
+  lastRole.rank = 1;
+  BOOST_CHECK_EXCEPTION(nativePlanGgufPipelineRoleMaterial(indexFile, roleFile, identity, lastRole),
+    std::runtime_error, errorIs("GGUF_PIPELINE_ROLE_CONTRACT"));
+
+  role.backend = "deepseek-v41-gguf-cpu";
+  role.artifactProfileDigest = nativePlanningDigest("fixture-profile");
+  role.adapterDescriptorDigest = nativePlanningDigest("fixture-adapter");
+  role.modelManifestDigest = nativePlanningDigest("fixture-model-root");
+  role.maxSourceBytes = 4096;
+  NativeSelectionProjectionV3 projection;
+  projection.canonicalArtifactName = "/requester/model/fixture";
+  projection.assembly = role;
+  const NativeJson artifact = {{"role", role.selectedRole}, {"kind", "gguf"},
+    {"backend", role.backend}, {"metadata", {{"ggufBackendAbi", role.backendAbi},
+      {"ggufModelManifestDigest", role.modelManifestDigest}, {"ggufMaterialIndexDigest", identity},
+      {"ggufMaterialIndex", indexFile.string()}, {"ggufRoleIndex", roleFile.string()},
+      {"ggufShardDirectory", stage.string()}}}};
+  const NativeJson manifest = {{"services", {{{"name", "/inference"}, {"artifacts", {artifact}}}}}};
+  std::istringstream manifestInput(nativeCanonicalJson(manifest));
+  const auto deployments = nativeGgufPipelineDeployments(
+    nativeModelRunnerSpecsByRoleForServiceManifestFromJson(manifestInput, "/inference"));
+  const auto onnx = [] () -> NativeModelRunnerSpec { throw std::logic_error("unexpected ONNX"); };
+  auto spec = prepareMaintainedNativeRole(projection, onnx, deployments);
+  BOOST_REQUIRE(spec.ggufPipelineMaterials);
+  BOOST_CHECK_EQUAL(spec.ggufPipelineMaterials->shards.size(), 2u);
+  bindNativeRunnerPreparationContext(spec, projection, {"/provider", "boot", 1, "/tmp"});
+  BOOST_CHECK_EQUAL(spec.metadata.at("evidence.artifactDigest"), role.artifactDigest);
+  BOOST_CHECK(!validateNativePreparedRunnerSpec(projection, spec));
+  BOOST_CHECK(validateNativePreparedRunnerSpec(projection, NativeModelRunnerSpec{}));
+
+  auto cudaProjection = projection;
+  auto& cudaRole = cudaProjection.assembly;
+  cudaRole.backend = "deepseek-v41-gguf-cuda";
+  cudaRole.backendAbi = "ndnsf-deepseek-v41-gguf-cuda-experts-v2";
+  cudaRole.deviceSet = {"cuda:3"};
+  cudaRole.requiredDeviceMemoryMb = 4;
+  cudaRole.artifactDigest = nativePlanGgufPipelineRoleMaterial(indexFile, roleFile, identity,
+                                                            cudaRole).artifactDigest;
+  auto cudaManifest = manifest;
+  auto& cudaArtifact = cudaManifest["services"][0]["artifacts"][0];
+  cudaArtifact["backend"] = cudaRole.backend;
+  cudaArtifact["metadata"]["ggufBackendAbi"] = cudaRole.backendAbi;
+  cudaArtifact["metadata"]["ggufCpuLimits"] = "fixture host budget";
+  const auto cudaDeployments = [&] {
+    std::istringstream input(nativeCanonicalJson(cudaManifest));
+    return nativeGgufPipelineDeployments(
+      nativeModelRunnerSpecsByRoleForServiceManifestFromJson(input, "/inference"));
+  };
+  BOOST_CHECK_EXCEPTION(cudaDeployments(), std::invalid_argument, [](const auto& error) {
+    return std::string(error.what()) == "DI_GGUF_DEPLOYMENT_FIELD_MISSING: ggufCudaLimits";
+  });
+  const std::string cudaCaps = R"({"weight_bytes":1048576,"graph_bytes":1048576})";
+  cudaArtifact["metadata"]["ggufCudaLimits"] = cudaCaps;
+  const auto cudaSpec = prepareMaintainedNativeRole(cudaProjection, onnx, cudaDeployments());
+  BOOST_REQUIRE(cudaSpec.ggufPipelineMaterials);
+  BOOST_CHECK(!validateNativePreparedRunnerSpec(cudaProjection, cudaSpec));
+  BOOST_CHECK_EQUAL(cudaSpec.metadata.at("ggufCudaLimits"), cudaCaps);
+  BOOST_CHECK_EQUAL(cudaSpec.ggufPipelineMaterials->contract->deviceSet.at(0), "cuda:3");
+
+  auto mismatched = projection;
+  mismatched.assembly.modelManifestDigest = nativePlanningDigest("wrong-model-root");
+  BOOST_CHECK_EXCEPTION(prepareMaintainedNativeRole(mismatched, onnx, deployments),
+    std::runtime_error, errorIs("DI_GGUF_DEPLOYMENT_IDENTITY_MISMATCH"));
+  auto overBudget = projection;
+  overBudget.assembly.maxSourceBytes = 1;
+  BOOST_CHECK_EXCEPTION(prepareMaintainedNativeRole(overBudget, onnx, deployments),
+    std::runtime_error, errorIs("DI_GGUF_PIPELINE_SOURCE_BUDGET"));
+  BOOST_CHECK_EXCEPTION(prepareMaintainedNativeRole(projection, onnx, deployments, [] {
+    throw std::runtime_error("fixture cancelled");
+  }), std::runtime_error, errorIs("fixture cancelled"));
+
+  // Re-seal a different graph where stage 1 depends on compressed KV owned by stage 0.
+  const auto stagedMetadata = stage / metadata.filename();
+  writeFile(stagedMetadata, makePipelineMetadata({1, 1}, {0}, {0, 1}));
+  const auto openRangeInventory = nativeGgufMaterialIndexJson(
+    {stage / first.filename(), stage / last.filename(), stage / engram.filename(), stagedMetadata});
+  const auto openRangeIdentity = nativePlanningDigest(openRangeInventory);
+  std::ofstream(indexFile) << openRangeInventory;
+  std::ofstream(roleFile) << nativeGgufRoleMaterialsFromIndex(indexFile);
+  auto openRange = projection;
+  openRange.assembly.layerBegin = 1;
+  openRange.assembly.layerEnd = 2;
+  openRange.assembly.ggufMaterialIndexDigest = openRangeIdentity;
+  openRange.assembly.artifactDigest = nativePlanGgufPipelineRoleMaterial(
+    indexFile, roleFile, openRangeIdentity, openRange.assembly).artifactDigest;
+  auto openRangeDeployments = deployments;
+  openRangeDeployments.at(role.selectedRole).materialIndexDigest = openRangeIdentity;
+  BOOST_CHECK_EXCEPTION(prepareMaintainedNativeRole(openRange, onnx, openRangeDeployments),
+    std::runtime_error, errorIs("GGUF_PIPELINE_GRAPH_OPEN_RANGE: compressed KV 0 -> 1"));
+}
+
+BOOST_AUTO_TEST_CASE(PinnedPipelineGraphRejectsCarriedStateAndModifiedArrayBytes)
+{
+  TempDirectory directory;
+  const auto metadata = directory.path("metadata.gguf");
+  const auto indexFile = directory.path("material-index.json");
+  const auto bytes = makePipelineMetadata({2, 2, 1, 1, 1, 0, 0, 0}, {0, 2, 4}, {0, 2, 4}, 2, 5);
+  writeFile(metadata, bytes);
+  const auto inventory = nativeGgufMaterialIndexJson({metadata});
+  const auto identity = nativePlanningDigest(inventory);
+  std::ofstream(indexFile) << inventory;
+
+  const auto graph = nativeReadPinnedGgufPipelineGraph(indexFile, identity, metadata.parent_path());
+  BOOST_REQUIRE_EQUAL(graph.layers.size(), 5u);
+  BOOST_CHECK_EQUAL(graph.hiddenSize, 32u);
+  BOOST_CHECK_EQUAL(graph.hiddenStreams, 2u);
+  BOOST_CHECK_EQUAL(graph.layers.at(4).kvSource.value(), 4u);
+  BOOST_CHECK_EQUAL(graph.layers.at(4).candidateSource.value(), 2u);
+  BOOST_CHECK_NO_THROW(graph.requireClosedRange(0, 2));
+  BOOST_CHECK_NO_THROW(graph.requireClosedRange(2, 5));
+
+  const auto errorIs = [](const std::string& code) {
+    return [code](const std::runtime_error& error) {
+      return std::string(error.what()).rfind(code, 0) == 0;
+    };
+  };
+  BOOST_CHECK_EXCEPTION(graph.requireClosedRange(1, 5), std::runtime_error,
+    errorIs("GGUF_PIPELINE_GRAPH_OPEN_RANGE: compressed KV 0 -> 1"));
+  BOOST_CHECK_EXCEPTION(graph.requireClosedRange(4, 5), std::runtime_error,
+    errorIs("GGUF_PIPELINE_GRAPH_OPEN_RANGE: candidate selection 2 -> 4"));
+
+  // The scalar inventory and array lengths are unchanged. Only the sealed block can
+  // detect the edit to the array payload.
+  writeFile(metadata, makePipelineMetadata({2, 1, 1, 1, 1, 0, 0, 0}, {0, 2, 4}, {0, 2, 4}, 2, 5));
+  BOOST_CHECK_EXCEPTION(
+    nativeReadPinnedGgufPipelineGraph(indexFile, identity, metadata.parent_path()),
+    std::runtime_error, errorIs("GGUF_BLOCK_DIGEST_MISMATCH"));
+  const auto invalidInventory = nativeGgufMaterialIndexJson({metadata});
+  std::ofstream(indexFile) << invalidInventory;
+  BOOST_CHECK_EXCEPTION(nativeReadPinnedGgufPipelineGraph(
+    indexFile, nativePlanningDigest(invalidInventory), metadata.parent_path()),
+    std::runtime_error, errorIs("GGUF_PIPELINE_GRAPH_SOURCE: 1"));
+}
+
+BOOST_AUTO_TEST_CASE(RequestCatalogSealsGgufStagesUsingOnlyThePinnedMetadataShard)
+{
+  using namespace ndnsf::di;
+  TempDirectory directory;
+  const auto metadata = directory.path("metadata.gguf");
+  const auto weights = directory.path("weights.gguf");
+  writeFile(metadata, makePipelineMetadata({2, 2, 1, 0}, {0, 2}, {0, 2}, -1, 3));
+  std::vector<TensorSpec> tensors;
+  std::uint64_t offset = 0;
+  for (unsigned layer = 0; layer < 3; ++layer) {
+    const auto prefix = "blk." + std::to_string(layer) + ".";
+    for (const auto* name : {"attn_q.weight", "ffn_gate_exps.weight", "ffn_gate_shexp.weight"}) {
+      tensors.push_back({prefix + name, {32}, 20, offset});
+      offset += 32;
+    }
+  }
+  tensors.insert(tensors.end(), {
+    {"token_embd.weight", {32, 16}, 20, offset},
+    {"output.weight", {32, 16}, 20, offset + 288},
+    {"output_norm.weight", {32}, 0, offset + 576},
+    {"per_layer_token_embd.weight", {32, 2}, 20, offset + 704},
+    {"blk.0.engram_gate.weight", {32}, 20, offset + 768}});
+  writeFile(weights, makeShard(tensors, false, 3, offset + 800));
+  const auto indexFile = directory.path("material-index.json");
+  const auto roleFile = directory.path("role-materials.json");
+  const auto sealed = nativeGgufMaterialIndexJson({metadata, weights});
+  std::ofstream(indexFile) << sealed;
+  std::ofstream(roleFile) << nativeGgufRoleMaterialsFromIndex(indexFile);
+  const auto indexDigest = nativePlanningDigest(sealed);
+  const auto metadataDirectory = directory.path("metadata-only");
+  std::filesystem::create_directory(metadataDirectory);
+  std::filesystem::rename(metadata, metadataDirectory / metadata.filename());
+  const auto weightBytes = std::filesystem::file_size(weights);
+  std::filesystem::rename(weights, directory.path("unstaged-weights.gguf"));
+
+  const auto graphDigest = nativeGgufPipelineGraphDigest(indexDigest);
+  const auto manifest = nativePlanningDigest("fixture-authority-manifest");
+  auto model = fixture::completeModel({"fixture-gguf", indexDigest,
+    nativePlanningDigest("fixture-semantics"), graphDigest, "gguf", "float32", "deepseek-v41", "1"});
+  model.adapter.backends = {"deepseek-v41-gguf-cpu"};
+  const NativeRoleResourceRequirement resource{{"deepseek-v41-gguf-cpu"}, 1, 0, 0, 0, 0, 1.0};
+  NativeJson config = {{"schema", "ndnsf-di-native-request-catalog-v1"},
+    {"model", nativeParseJson(model.canonicalJson())},
+    {"source", {{"digest", indexDigest}, {"data_name", "/fixture/model/metadata/v=1"},
+      {"model_manifest_digest", manifest}, {"canonical_graph_digest", graphDigest},
+      {"gguf_material_index", indexFile.string()}, {"gguf_role_index", roleFile.string()},
+      {"gguf_metadata_directory", metadataDirectory.string()}}},
+    {"splitter", {{"kind", "DEEPSEEK_V41_GGUF"}, {"roles", {"Stage0", "Stage1"}},
+      {"cuts", {2}}, {"resources_by_role", {{"Stage0", nativeParseJson(resource.canonicalJson())},
+        {"Stage1", nativeParseJson(resource.canonicalJson())}}}}},
+    {"recipe", {{"artifact_profile_digest", nativePlanningDigest("fixture-profile")},
+      {"backend_abi", "gguf-fixture-v1"}, {"quantization", "IQ2_XXS"},
+      {"protection_epoch", "protected-v1"}}},
+    {"input_format", "OPAQUE"}, {"max_payload_bytes", 4096}};
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  const NativeAssemblyControl control{deadline, [] {}, 1 << 20, 1 << 20};
+  const auto load = [&] { return NativeRequestCatalog::load(nativeCanonicalJson(config), {}, control); };
+  const auto catalog = load();
+  BOOST_REQUIRE(catalog.planningCache);
+  BOOST_REQUIRE_EQUAL(catalog.planningCache->candidates.size(), 1u);
+  const auto& prepared = catalog.planningCache->candidates.front();
+  BOOST_REQUIRE_EQUAL(prepared.roles.size(), 2u);
+  BOOST_CHECK_EQUAL(prepared.roles.front().layerEnd, 2u);
+  BOOST_CHECK_EQUAL(prepared.roles.back().layerBegin, 2u);
+  BOOST_CHECK_EQUAL(prepared.roles.back().layerEnd, 3u);
+  BOOST_CHECK_EQUAL(prepared.roles.back().maxSourceBytes,
+                    weightBytes + catalog.model.canonicalSourceBytes);
+  const std::vector<std::string> frontier = {"h.2", "pre_mix.2", "position_ids.2", "input_ids.2"};
+  BOOST_CHECK(prepared.candidate.executionPlan.dependencies.front().tensors == frontier);
+  BOOST_CHECK_EQUAL(prepared.candidate.executionPlan.dependencies.front().operationKind, "PIPELINE");
+  const auto state = deepSeekV41PreparedStateContract(prepared.candidate, prepared.roles);
+  const std::vector<std::string> stateInputs{"gguf_state_in.0", "gguf_state_in.2"};
+  const std::vector<std::string> stateOutputs{"gguf_state_out.0", "gguf_state_out.2"};
+  BOOST_CHECK(state.stateInputNames == stateInputs);
+  BOOST_CHECK(state.stateOutputNames == stateOutputs);
+  BOOST_CHECK_EQUAL(state.stateSuccessorMap,
+                    "gguf_state_in.0=gguf_state_out.0,gguf_state_in.2=gguf_state_out.2");
+  for (const auto& role : prepared.roles) {
+    BOOST_CHECK_EQUAL(role.expectedInputs.back().dtype, "uint8");
+    BOOST_CHECK_EQUAL(std::get<std::int64_t>(role.expectedOutputs.back().shape.at(0)),
+                      GGUF_STATE_HANDLE_BYTES);
+    const auto restored = nativeSelectionRoleV3FromJson(nativeSelectionRoleV3ToJson(role),
+                                                        role.selectedRole);
+    BOOST_CHECK(nativeSelectionRoleContractsEqualV3(restored, role));
+  }
+  const NativeProviderAssignment assignment{{{"Stage0", "/provider/a"}, {"Stage1", "/provider/b"}}};
+  const auto consumer = roleSpecFor(prepared.candidate.executionPlan, "Stage1", "fixture-session",
+                                   assignment, "/provider/b", 4);
+  BOOST_REQUIRE_EQUAL(consumer.inputs.size(), 1u);
+  BOOST_CHECK_EQUAL(consumer.inputs.front().plannedDataName,
+    "/provider/a/NDNSF/DI/DeepSeekV41/Pipeline/fixture-session/Stage0/gguf-stage-2/4");
+  BOOST_CHECK_EQUAL(std::get<std::int64_t>(prepared.roles.back().expectedOutputs.front().shape.back()),
+                    16);
+  BOOST_CHECK_EQUAL(nativePlanGgufPipelineRoleMaterial(indexFile, roleFile, indexDigest,
+    prepared.roles.front()).artifactDigest, prepared.roles.front().artifactDigest);
+  const auto preparation = catalog.preparation->makePreparation({}, "/inference");
+  const NativeRequestControl request{"/fixture/request", 1, deadline, {}};
+  NativeRolePlacementProposalV3 proposal;
+  proposal.context = {request.requestId, request.attempt, "/inference",
+    model.intentDigest(), graphDigest, 2000000000000ULL};
+  proposal.ackClosedDigest = nativePlanningDigest("fixture-ack");
+  proposal.strategy = prepared.candidate.splitter;
+  proposal.roles = preparation->prepareRoles(catalog.model, prepared.candidate, request);
+  proposal.providerByRole = {{"Stage0", "/provider/a"}, {"Stage1", "/provider/b"}};
+  proposal.offerDigestByProvider = {{"/provider/a", nativePlanningDigest("offer-a")},
+                                   {"/provider/b", nativePlanningDigest("offer-b")}};
+  const auto binding = preparation->ensureArtifacts(catalog.model, prepared.candidate, proposal,
+                                                    request);
+  BOOST_CHECK(!binding.artifactPrefetchRequired);
+  BOOST_CHECK_EQUAL(binding.manifestDigest, manifest);
+  BOOST_CHECK_EQUAL(binding.artifactNameByRole.at("Stage1"), catalog.model.canonicalSourceName);
+  BOOST_CHECK_EQUAL(binding.artifactDigestByRole.at("Stage1"), prepared.roles.back().artifactDigest);
+
+  auto mixed = config;
+  auto mixedModel = model;
+  mixedModel.adapter.backends.push_back("deepseek-v41-gguf-cuda");
+  mixed["model"] = nativeParseJson(mixedModel.canonicalJson());
+  const NativeRoleResourceRequirement cudaResource{
+    {"deepseek-v41-gguf-cuda"}, 4U << 20, 2U << 20, 0, 0, 0, 1.0};
+  mixed["splitter"]["resources_by_role"]["Stage1"] =
+    nativeParseJson(cudaResource.canonicalJson());
+  mixed["recipe"].erase("backend_abi");
+  mixed["recipe"]["backend_abi_by_role"] = {
+    {"Stage0", "ndnsf-deepseek-v41-gguf-cpu-v1"},
+    {"Stage1", "ndnsf-deepseek-v41-gguf-cuda-experts-v2"}};
+  const auto loadMixed = [&] {
+    return NativeRequestCatalog::load(nativeCanonicalJson(mixed), {}, control);
+  };
+  const auto mixedCatalog = loadMixed();
+  const auto& mixedRoles = mixedCatalog.planningCache->candidates.front().roles;
+  BOOST_REQUIRE_EQUAL(mixedRoles.size(), 2u);
+  BOOST_CHECK_EQUAL(mixedRoles.front().backendAbi, "ndnsf-deepseek-v41-gguf-cpu-v1");
+  BOOST_CHECK_EQUAL(mixedRoles.back().backend, "deepseek-v41-gguf-cuda");
+  BOOST_CHECK_EQUAL(mixedRoles.back().backendAbi, "ndnsf-deepseek-v41-gguf-cuda-experts-v2");
+  BOOST_CHECK_EQUAL(mixedRoles.back().requiredDeviceMemoryMb, 6u);
+  BOOST_CHECK(mixedRoles.back().deviceSet.empty());
+  BOOST_CHECK_EQUAL(nativePlanGgufPipelineRoleMaterial(indexFile, roleFile, indexDigest,
+    mixedRoles.back()).artifactDigest, mixedRoles.back().artifactDigest);
+  mixed["recipe"]["backend_abi_by_role"].erase("Stage1");
+  BOOST_CHECK_EXCEPTION(loadMixed(), std::runtime_error, [](const auto& error) {
+    return std::string(error.what()).find("GGUF_PIPELINE_CATALOG_BACKEND_ABI") == 0;
+  });
+
+  const auto ownedModel = catalog.preparation->modelRefFor(model);
+  const auto owned = catalog.planningCache->validatedTemplate(*ownedModel,
+                                                               catalog.cooperativeSplitter.get());
+  BOOST_REQUIRE(owned && owned->ggufGeneration());
+  BOOST_CHECK_EQUAL(owned->ggufGeneration()->maxContextTokens, 32u);
+  BOOST_CHECK_EQUAL(owned->ggufGeneration()->vocabularySize, 16u);
+
+  std::ifstream offerFile(ndnsf::test::testFixturePath("spec182/signed-offer-oracle.json"));
+  BOOST_REQUIRE(offerFile);
+  const auto offer = NativeJson::parse(offerFile);
+  NativeOfferAdmission admission(offer.at("policy").dump(),
+    {{offer.at("key_id").get<std::string>(), offer.at("public_pem").get<std::string>()}},
+    offer.at("candidate").get<std::string>());
+  NativeRequestRuntime runtime;
+  runtime.contract = {"/inference", model.adapter.tasks.front(), model.adapterId,
+    model.adapter.descriptorDigest(), nativePlanningDigest("composition"),
+    nativePlanningDigest("task"), "TOKEN_STREAMING", nativePlanningDigest("tokenizer")};
+  runtime.planningCache = catalog.planningCache;
+  NativePreSplitFirstPlacement placement;
+  ndn_service_framework::CollaborationAckClosure closure;
+  closure.requestId = ndn::Name(request.requestId);
+  closure.digest = nativePlanningDigest("fixture-ack");
+  const std::string generationId(32, '1');
+  auto applicationOptions = NativeJson{{"useCache", true}, {"outputMode", "TOKEN_STREAMING"},
+    {"maxNewTokens", 2}, {"eosTokenIds", {1}}, {"tokenizerDigest", runtime.contract.tokenizerDigest}};
+  const auto decodeGeneration = [&] {
+    const auto json = nativeCanonicalJson(applicationOptions);
+    return nativeGenerationFromOptions({json.begin(), json.end()}, generationId, true);
+  };
+  const auto generation = decodeGeneration();
+  BOOST_CHECK(generation.stateInputNames.empty());
+  BOOST_CHECK(generation.stateOutputNames.empty());
+  applicationOptions["stateSuccessorMap"] = state.stateSuccessorMap;
+  BOOST_CHECK_THROW(decodeGeneration(), std::invalid_argument);
+  applicationOptions.erase("stateSuccessorMap");
+  const auto plan = [&](const NativeGenerationExecutionContractV1& contract,
+                        const std::vector<std::int64_t>& ids, const std::string& expected) {
+    NamedTensor input;
+    input.name = "input_ids";
+    input.elementType = TensorElementType::Int64;
+    input.shape = {1, static_cast<std::int64_t>(ids.size())};
+    input.payload.resize(ids.size() * sizeof(std::int64_t));
+    std::memcpy(input.payload.data(), ids.data(), input.payload.size());
+    NativeApplicationInput application;
+    application.taskName = runtime.contract.taskName;
+    application.inputSchemaDigest = model.adapter.inputSchemaDigest;
+    application.optionsSchemaDigest = model.adapter.optionsSchemaDigest;
+    application.payload = encodeTensorBundle({std::move(input)});
+    constexpr std::uint64_t WIRE_DEADLINE_MS = 2000000000000ULL;
+    const auto encoded = encodeNativeRequestEnvelope(model, application, runtime.contract,
+      request.requestId, request.attempt, WIRE_DEADLINE_MS);
+    NativeRequestOptions options;
+    options.stream.emplace();
+    options.generation = contract;
+    BOOST_CHECK_EXCEPTION(planNativeRequest(runtime, options, *ownedModel, encoded,
+      *catalog.splitter, placement, *preparation, admission, closure, request, WIRE_DEADLINE_MS,
+      nullptr, nullptr, nullptr), std::invalid_argument,
+      [&](const auto& error) { return std::string_view(error.what()).find(expected) !=
+                                    std::string_view::npos; });
+  };
+  // The valid request reaches the next gate. This fixture has no grant client.
+  plan(generation, {0, 15}, "native request runtime/ACK binding is incomplete");
+  auto altered = generation;
+  altered.stateInputNames = stateInputs;
+  plan(altered, {0, 15}, "DI_GGUF_GENERATION_STATE_FROM_CATALOG");
+  altered = generation;
+  altered.eosTokenIds = {2};
+  plan(altered, {0, 15}, "request EOS list differs from the frozen stop contract");
+  plan(generation, {16}, "outside the frozen vocabulary bound 16");
+  plan(generation, std::vector<std::int64_t>(31, 2),
+       "prefill plus generation budget exceeds the frozen context limit 32");
+  runtime.planningCache = std::make_shared<NativePreparedPlanningCache>(*catalog.planningCache);
+  plan(generation, {0, 15}, "DI_GGUF_GENERATION_REQUIRES_PREPARED_MODEL");
+
+  PreparationSpec preparationSpec;
+  preparationSpec.key = "fixture";
+  preparationSpec.baseDirectory = metadataDirectory;
+  preparationSpec.taskName = "task";
+  preparationSpec.taskContractDigest = nativePlanningDigest("task");
+  preparationSpec.inputLayoutDigest = nativePlanningDigest("layout");
+  preparationSpec.maxSourceBytes = 1 << 20;
+  // The local path must be admissible even when the unused ORT budget would
+  // exceed the entire preparation cache.
+  preparationSpec.maxAssembledBytes = 1ULL << 30;
+  const auto freeze = [&] {
+    NativeJson configuration{{"schema", "ndnsf-di-native-requester-v1"}, {"catalog", config},
+      {"request", {{"service", "/inference"}, {"task", preparationSpec.taskName},
+        {"task_descriptor_digest", preparationSpec.taskContractDigest},
+        {"input_layout_digest", preparationSpec.inputLayoutDigest}}},
+      {"limits", {{"max_source_bytes", preparationSpec.maxSourceBytes},
+        {"max_assembled_bytes", preparationSpec.maxAssembledBytes}}}};
+    preparationSpec.configurationJson = nativeCanonicalJson(configuration);
+    preparationSpec.configurationDigest = nativePlanningDigest(preparationSpec.configurationJson);
+    preparationSpec.catalogConfigurationJson = nativeCanonicalJson(config);
+  };
+  freeze();
+  unsigned repoCalls = 0;
+  preparationSpec.lookupPrepared = [&](const auto&, auto)
+    -> std::optional<NativePreparedCanonicalPublication> {
+    ++repoCalls;
+    throw std::logic_error("GGUF must skip reusable publication lookup");
+  };
+  preparationSpec.loadSource = [&](const auto&, auto) -> NativeCanonicalSource {
+    ++repoCalls;
+    throw std::logic_error("GGUF must skip model loading");
+  };
+  preparationSpec.preparePublication = [&](const auto&, const auto&, const auto&)
+    -> NativePreparedCanonicalPublication {
+    ++repoCalls;
+    throw std::logic_error("GGUF must skip model publication");
+  };
+  std::vector<PreparationSpec::MemorySnapshot> samples;
+  preparationSpec.memoryObserver = [&](const auto& snapshot) { samples.push_back(snapshot); };
+  ModelPreparationCache cache(8 << 20, 4, std::chrono::seconds(10));
+  const auto cold = cache.prepare(preparationSpec, CachePolicy::UseOrFetch);
+  const auto warm = cache.prepare(preparationSpec, CachePolicy::UseOrFetch);
+  BOOST_CHECK_EQUAL(cold.receipt().manifestDigest, manifest);
+  BOOST_CHECK_EQUAL(warm.receipt().preparationKeyDigest, cold.receipt().preparationKeyDigest);
+  BOOST_CHECK_EQUAL(cache.parseCount(), 1u);
+  BOOST_REQUIRE_EQUAL(samples.size(), 1u);
+  BOOST_CHECK_EQUAL(samples.front().ortPreparationBudgetBytes, 0u);
+  BOOST_CHECK_EQUAL(samples.front().exportCount, 0u);
+  BOOST_CHECK_EQUAL(samples.front().storeCount, 0u);
+  BOOST_CHECK_EQUAL(repoCalls, 0u);
+
+  preparationSpec.maxSourceBytes = std::filesystem::file_size(indexFile) +
+    std::filesystem::file_size(roleFile) + catalog.model.canonicalSourceBytes - 1;
+  freeze();
+  BOOST_CHECK_EXCEPTION(cache.prepare(preparationSpec, CachePolicy::UseOrFetch),
+    std::runtime_error, [](const auto& error) {
+      return std::string(error.what()).find("GGUF_PIPELINE_CATALOG_SOURCE_BUDGET") !=
+             std::string::npos;
+    });
+  BOOST_CHECK_EQUAL(cache.entryCount(), 1u);
+  BOOST_CHECK_EQUAL(repoCalls, 0u);
+
+  auto splitConfig = config["splitter"];
+  config["splitter"]["cuts"] = NativeJson::array();
+  config["splitter"]["roles"] = {"Full"};
+  config["splitter"]["resources_by_role"] = {{"Full", nativeParseJson(resource.canonicalJson())}};
+  const auto full = load();
+  BOOST_CHECK_EQUAL(full.model.graph.graphDigest, catalog.model.graph.graphDigest);
+  BOOST_CHECK(full.model.graph.legalCutEdges == catalog.model.graph.legalCutEdges);
+  BOOST_CHECK_EQUAL(full.model.graph.edges.size(), 8u);
+
+  config["splitter"] = std::move(splitConfig);
+  config["splitter"]["cuts"] = {1};
+  BOOST_CHECK_EXCEPTION(load(), std::runtime_error, [](const auto& error) {
+    return std::string(error.what()).find("GGUF_PIPELINE_GRAPH_OPEN_RANGE") == 0;
+  });
+}
+
+BOOST_AUTO_TEST_CASE(RoutedExpertSlicesUseTheStackedLastDimension)
+{
+  TempDirectory directory;
+  const auto path = directory.path("experts.gguf");
+  writeFile(path, makeShard({{"blk.0.ffn_gate_exps.weight", {256, 2, 4},
+                             static_cast<std::uint32_t>(GgufTensorType::IQ2_XXS), 0}},
+                            false, 3, 1024));
+  const auto index = nativeReadGgufShardIndex(path);
+  const auto first = nativeGgufRoutedExpertSlice(index,
+    "blk.0.ffn_gate_exps.weight", 0);
+  BOOST_CHECK_EQUAL(first.expertCount, 4u);
+  BOOST_CHECK_EQUAL(first.bytes, 132u);
+  BOOST_CHECK_EQUAL(first.absoluteOffset, index.dataOffset);
+  const auto last = nativeGgufRoutedExpertSlice(index,
+    "blk.0.ffn_gate_exps.weight", 3);
+  BOOST_CHECK_EQUAL(last.absoluteOffset, index.dataOffset + 396);
+  BOOST_CHECK_THROW(nativeGgufRoutedExpertSlice(index,
+    "blk.0.ffn_gate_exps.weight", 4), std::runtime_error);
+  BOOST_CHECK_THROW(nativeGgufRoutedExpertSlice(index,
+    "blk.0.attn_q.weight", 0), std::runtime_error);
+}
+
+BOOST_AUTO_TEST_CASE(ExpertCacheEvictsOnlyUnleasedSlices)
+{
+  TempDirectory directory;
+  const auto path = directory.path("cache.gguf");
+  writeFile(path, makeShard({{"blk.0.ffn_gate_exps.weight", {256, 2, 4},
+                             static_cast<std::uint32_t>(GgufTensorType::IQ2_XXS), 0}},
+                            false, 3, 1024));
+  const auto index = nativeReadGgufShardIndex(path);
+  {
+    std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+    BOOST_REQUIRE(file);
+    for (std::uint64_t expert = 0; expert < 4; ++expert) {
+      file.seekp(static_cast<std::streamoff>(index.dataOffset + expert * 132));
+      const auto fill = static_cast<char>('A' + expert);
+      file.write(&fill, 1);
+    }
+  }
+  GgufExpertCache cache(path, index, 300);
+  const auto first = cache.acquire("blk.0.ffn_gate_exps.weight", 0);
+  BOOST_CHECK_EQUAL((*first)[0], 'A');
+  auto second = cache.acquire("blk.0.ffn_gate_exps.weight", 1);
+  BOOST_CHECK_EQUAL((*second)[0], 'B');
+  BOOST_CHECK_EQUAL(cache.stats().misses, 2u);
+  const auto hit = cache.acquire("blk.0.ffn_gate_exps.weight", 0);
+  BOOST_CHECK_EQUAL(hit, first);
+  BOOST_CHECK_EQUAL(cache.stats().hits, 1u);
+  second.reset();
+  const auto third = cache.acquire("blk.0.ffn_gate_exps.weight", 2);
+  BOOST_CHECK_EQUAL((*third)[0], 'C');
+  BOOST_CHECK_EQUAL((*first)[0], 'A');
+  BOOST_CHECK(cache.stats().evictions >= 1u);
+  BOOST_CHECK_LE(cache.stats().bytesResident, 300u);
+}
+
+BOOST_AUTO_TEST_CASE(MoeGeometryAndExpertRangesComeFromMetadata)
+{
+  TempDirectory directory;
+  const auto path = directory.path("geometry.gguf");
+  writeFile(path, makeShard({kGate}, false, 3, 512, false, 40, 384, 6, 1, 5120, 2304));
+  const auto index = nativeReadGgufShardIndex(path);
+  const auto geometry = nativeGgufMoeGeometry(index);
+  BOOST_CHECK_EQUAL(geometry.blockCount, 40u);
+  BOOST_CHECK_EQUAL(geometry.expertCount, 384u);
+  BOOST_CHECK_EQUAL(geometry.topK, 6u);
+  BOOST_CHECK_EQUAL(geometry.sharedExpertCount, 1u);
+  BOOST_CHECK_EQUAL(geometry.hiddenSize, 5120u);
+  BOOST_CHECK_EQUAL(geometry.expertIntermediateSize, 2304u);
+  for (const auto degree : {1u, 2u, 4u, 8u}) {
+    const auto ranges = nativeGgufExpertRanges(geometry, degree);
+    BOOST_REQUIRE_EQUAL(ranges.size(), degree);
+    BOOST_CHECK_EQUAL(ranges.front().begin, 0u);
+    BOOST_CHECK_EQUAL(ranges.back().end, 384u);
+    for (std::size_t rank = 1; rank < ranges.size(); ++rank)
+      BOOST_CHECK_EQUAL(ranges[rank].begin, ranges[rank - 1].end);
+  }
+  BOOST_CHECK_THROW(nativeGgufExpertRanges(geometry, 5), std::runtime_error);
+}
+
+#ifdef NDNSF_TEST_GGUF_CPU_EXPERT
+BOOST_AUTO_TEST_CASE(CpuExpertRunsThePinnedTripletFromColdAndCachedWeights)
+{
+  TempDirectory directory;
+  const auto metadata = directory.path("metadata.gguf");
+  const auto weights = directory.path("weights.gguf");
+  writeFile(metadata, makePipelineMetadata({0}, {}, {}, -1, 1, true));
+  constexpr std::size_t WIDTH = 32;
+  constexpr std::size_t STRIDE = WIDTH * WIDTH * sizeof(float);
+  std::vector<TensorSpec> tensors{
+    {"blk.0.ffn_gate_exps.weight", {WIDTH, WIDTH, 2}, 0, 0},
+    {"blk.0.ffn_up_exps.weight", {WIDTH, WIDTH, 2}, 0, 2 * STRIDE},
+    {"blk.0.ffn_down_exps.weight", {WIDTH, WIDTH, 2}, 0, 4 * STRIDE},
+    {"blk.0.ffn_gate_shexp.weight", {WIDTH, WIDTH}, 0, 6 * STRIDE},
+    {"blk.0.ffn_up_shexp.weight", {WIDTH, WIDTH}, 0, 7 * STRIDE},
+    {"blk.0.ffn_down_shexp.weight", {WIDTH, WIDTH}, 0, 8 * STRIDE},
+    {"blk.0.ffn_gate_inp.weight", {WIDTH, 2}, 0, 9 * STRIDE},
+    {"blk.0.exp_probs_b.bias", {2}, 0, 9 * STRIDE + 2 * WIDTH * sizeof(float)}};
+  const std::array<std::size_t, 2> mixOffset{10 * STRIDE, 14 * STRIDE};
+  for (std::size_t i = 0; i < mixOffset.size(); ++i) {
+    const std::string side = i == 0 ? "attn" : "ffn";
+    const std::string prefix = "blk.0.hc_" + side;
+    const auto fn = mixOffset[i];
+    tensors.push_back({prefix + "_fn.weight", {4 * WIDTH, 24}, 0, fn});
+    tensors.push_back({prefix + "_scale.weight", {3}, 0, fn + 3 * STRIDE});
+    tensors.push_back({prefix + "_base.weight", {24}, 0, fn + 3 * STRIDE + 32});
+    tensors.push_back({"blk.0." + side + "_norm.weight", {WIDTH}, 0, fn + 3 * STRIDE + 128});
+  }
+  constexpr std::size_t DATA = 18 * STRIDE;
+  std::vector<std::uint8_t> bytes = makeShard(tensors, false, 3, DATA);
+  const auto base = bytes.size() - DATA;
+  const auto store = [&](std::size_t offset, float value) {
+    std::memcpy(bytes.data() + base + offset, &value, sizeof(value));
+  };
+  const std::array<float, 3> scaling{2.0f, -3.0f, 4.0f};
+  const std::array<float, 3> sharedScaling{1.0f, 2.0f, 3.0f};
+  for (std::size_t i = 0; i < scaling.size(); ++i) {
+    for (std::size_t row = 0; row < WIDTH; ++row) {
+      // Only expert 1 has nonzero diagonals.
+      const auto diagonal = (row * WIDTH + row) * sizeof(float);
+      store((2 * i + 1) * STRIDE + diagonal, scaling[i]);
+      store((6 + i) * STRIDE + diagonal, sharedScaling[i]);
+    }
+  }
+  store(9 * STRIDE, 0.5f);
+  store(9 * STRIDE + WIDTH * sizeof(float), -0.5f);
+  store(9 * STRIDE + (2 * WIDTH + 1) * sizeof(float), 0.25f);
+  for (const auto fn : mixOffset) {
+    for (std::size_t col = 0; col < WIDTH; ++col)
+      store(fn + 3 * STRIDE + 128 + col * sizeof(float), 1.0f);
+  }
+  for (std::size_t stream = 0; stream < 4; ++stream)
+    store(mixOffset.back() + 3 * STRIDE + 32 + stream * sizeof(float), 1.0f);
+  writeFile(weights, bytes);
+  const auto index = directory.path("index.json");
+  const auto inventory = nativeGgufMaterialIndexJson({metadata, weights});
+  std::ofstream(index) << inventory;
+  const auto pin = nativePlanningDigest(inventory);
+  auto role = std::make_shared<NativeSelectionRoleV3>();
+  role->layerEnd = 1;
+  role->adapterId = "deepseek-v41";
+  role->ggufMaterialIndexDigest = pin;
+  auto material = std::make_shared<const GgufPipelineMaterials>(GgufPipelineMaterials{
+    role, nativeOpenPinnedGgufMaterialIndexFile(index, pin)});
+  GgufCpuExpert runner(material, 4 * STRIDE, 2 << 20, 2);
+  std::vector<float> input(2 * WIDTH, -2.0f);
+  input[1] = 7.0f;
+  input[WIDTH] = 2.0f;
+  input[WIDTH + 3] = 2.0f;
+  const auto cold = runner.run(0, 1, input, GgufExpertTier::NVME);
+  const auto host = runner.run(0, 1, input, GgufExpertTier::HOST);
+  BOOST_REQUIRE_EQUAL(cold.size(), input.size());
+  BOOST_CHECK(cold == host);
+  for (std::size_t i = 0; i < input.size(); ++i) {
+    const auto value = static_cast<double>(input[i]);
+    const auto gate = std::min(10.0, 2.0 * value);
+    const auto up = std::clamp(-3.0 * value, -10.0, 10.0);
+    BOOST_CHECK_SMALL(static_cast<double>(cold[i]) - 4.0 * gate / (1 + std::exp(-gate)) * up,
+                      1e-4);
+  }
+  const auto rejects = [](const char* reason) {
+    return [reason](const std::exception& error) { return error.what() == std::string(reason); };
+  };
+  GgufCpuExpert layer(material, 8 * STRIDE, 2 << 20, 2);
+  NativeWorkStatistics directStatistics;
+  const auto whole = layer.runMoe(0, input, GgufExpertTier::NVME, {}, {}, &directStatistics);
+  const auto direct = directStatistics.snapshot();
+  BOOST_REQUIRE(direct.complete);
+  BOOST_CHECK_EQUAL(direct.counts.at("gguf.routedWeightFilePayloadBytes"), 6 * STRIDE);
+  BOOST_CHECK_EQUAL(direct.counts.at("gguf.layer.0.hostSliceMisses"), 0U);
+  NativeWorkStatistics hostStatistics;
+  BOOST_CHECK(whole.output == layer.runMoe(0, input, GgufExpertTier::HOST, {}, {},
+                                          &hostStatistics).output);
+  BOOST_CHECK(whole.output == layer.runMoe(0, input, GgufExpertTier::HOST, {}, {},
+                                          &hostStatistics).output);
+  const auto ram = hostStatistics.snapshot();
+  BOOST_REQUIRE(ram.complete);
+  BOOST_CHECK_EQUAL(ram.counts.at("gguf.layer.0.hostSliceHits"), 6U);
+  BOOST_CHECK_EQUAL(ram.counts.at("gguf.layer.0.hostSliceMisses"), 6U);
+  BOOST_CHECK_EQUAL(ram.counts.at("gguf.routedWeightFilePayloadBytes"), 6 * STRIDE);
+  const auto makeBackend = [](std::uint64_t weightBytes, std::uint64_t graphBytes) {
+    return GgufExpertBackend{
+      std::shared_ptr<ggml_backend>(ggml_backend_cpu_init(), ggml_backend_free),
+      weightBytes, graphBytes};
+  };
+  GgufCpuExpert backendLayer(material, 8 * STRIDE, 2 << 20, 2,
+                            makeBackend(16 * STRIDE, 1 << 20));
+  NativeWorkStatistics deviceStatistics;
+  const auto backendMoe = backendLayer.runMoe(0, input, GgufExpertTier::NVME, {}, {},
+                                              &deviceStatistics);
+  BOOST_CHECK(backendMoe.output == whole.output);
+  BOOST_CHECK(backendLayer.runMoe(0, input, GgufExpertTier::HOST, {}, {},
+                                  &deviceStatistics).output == whole.output);
+  const auto device = deviceStatistics.snapshot();
+  BOOST_REQUIRE(device.complete);
+  BOOST_CHECK_EQUAL(device.counts.at("gguf.layer.0.deviceTripletHits"), 2U);
+  BOOST_CHECK_EQUAL(device.counts.at("gguf.layer.0.deviceTripletMisses"), 2U);
+  BOOST_CHECK_EQUAL(device.counts.at("gguf.layer.0.hostSliceMisses"), 0U);
+  BOOST_CHECK_EQUAL(device.counts.at("gguf.routedWeightFilePayloadBytes"), 6 * STRIDE);
+  const auto projectionsBytes = 12 * input.size() * sizeof(float);
+  BOOST_CHECK_EQUAL(device.counts.at("gguf.hostToDeviceBytes"), 6 * STRIDE + projectionsBytes);
+  BOOST_CHECK_EQUAL(device.counts.at("gguf.deviceToHostBytes"), projectionsBytes);
+  BOOST_CHECK_GE(device.counts.at("gguf.managedDeviceWeightPeakBytes"), 6 * STRIDE);
+  BOOST_CHECK_GT(device.counts.at("gguf.managedDeviceGraphPeakBytes"), 0U);
+  BOOST_REQUIRE_EQUAL(backendMoe.routes.size(), whole.routes.size());
+  for (std::size_t i = 0; i < whole.routes.size(); ++i) {
+    BOOST_CHECK(backendMoe.routes[i].expertIds == whole.routes[i].expertIds);
+    BOOST_CHECK(backendMoe.routes[i].weights == whole.routes[i].weights);
+  }
+  GgufCpuExpert weightLimited(material, 4 * STRIDE, 2 << 20, 2, makeBackend(1, 1 << 20));
+  BOOST_CHECK_EXCEPTION(weightLimited.run(0, 1, input, GgufExpertTier::NVME),
+    std::runtime_error, rejects("GGUF_EXPERT_BACKEND_WEIGHT_BUDGET"));
+  GgufCpuExpert graphLimited(material, 4 * STRIDE, 2 << 20, 2, makeBackend(16 * STRIDE, 1));
+  BOOST_CHECK_EXCEPTION(graphLimited.run(0, 1, input, GgufExpertTier::NVME),
+    std::runtime_error, rejects("GGUF_EXPERT_BACKEND_GRAPH_BUDGET"));
+  GgufCpuExpert oneResident(material, 4 * STRIDE, 2 << 20, 2, makeBackend(4 * STRIDE, 1 << 20));
+  BOOST_CHECK(oneResident.run(0, 1, input, GgufExpertTier::NVME) == cold);
+  BOOST_CHECK_EXCEPTION(makeGgufCudaExpertBackend(std::numeric_limits<std::uint32_t>::max(),
+    1 << 20, 1 << 20), std::runtime_error, rejects("GGUF_CUDA_EXPERT_DEVICE_UNAVAILABLE"));
+  BOOST_REQUIRE_EQUAL(whole.routes.size(), 2);
+  const std::vector<std::uint64_t> lowScore{1, 0}, highScore{0, 1};
+  BOOST_CHECK(whole.routes[0].expertIds == lowScore);
+  BOOST_CHECK(whole.routes[1].expertIds == highScore);
+  for (std::size_t token = 0; token < 2; ++token) {
+    const auto routerInput = double(input[token * WIDTH]);
+    const auto a = std::sqrt(std::log1p(std::exp(0.5 * routerInput)));
+    const auto b = std::sqrt(std::log1p(std::exp(-0.5 * routerInput)));
+    const auto routedWeight = 1.5 * b / (a + b);
+    BOOST_CHECK_SMALL(double(whole.routes[token].weights[token]) - routedWeight, 1e-6);
+    for (std::size_t col = 0; col < WIDTH; ++col) {
+      const auto index = token * WIDTH + col;
+      const auto x = double(input[index]);
+      const auto gate = std::min(4.0, x);
+      const auto shared = 3.0 * (gate / (1.0 + std::exp(-gate))) * std::clamp(2 * x, -4., 4.);
+      BOOST_CHECK_SMALL(double(whole.output[index]) - (shared + routedWeight * cold[index]), 1e-4);
+    }
+  }
+  int routeCalls = 0;
+  BOOST_CHECK_EXCEPTION(layer.runMoe(0, input, GgufExpertTier::HOST, [&] {
+    if (++routeCalls == 3)
+      throw std::runtime_error("test cancel during routing");
+  }), std::runtime_error, rejects("test cancel during routing"));
+  BOOST_CHECK(layer.runMoe(0, input, GgufExpertTier::HOST).output == whole.output);
+  int guardCalls = 0;
+  BOOST_CHECK_EXCEPTION(runner.run(0, 1, input, GgufExpertTier::HOST, [&] {
+    if (++guardCalls == 6)
+      throw std::runtime_error("test cancel during compute");
+  }), std::runtime_error, rejects("test cancel during compute"));
+  BOOST_CHECK(runner.run(0, 1, input, GgufExpertTier::HOST) == host);
+  BOOST_CHECK_EXCEPTION(runner.run(1, 1, input, GgufExpertTier::HOST), std::invalid_argument,
+                        rejects("GGUF_CPU_EXPERT_LAYER"));
+  BOOST_CHECK_EXCEPTION(runner.run(0, 2, input, GgufExpertTier::HOST), std::invalid_argument,
+                        rejects("GGUF_CPU_EXPERT_SELECTION"));
+  GgufCpuExpert limited(material, 4 * STRIDE, 1 << 20, 1);
+  BOOST_CHECK_EXCEPTION(limited.run(0, 1, input, GgufExpertTier::NVME), std::runtime_error,
+                        rejects("GGUF_CPU_EXPERT_WORKSPACE"));
+  GgufCpuDecoderLayer decoder(material, 8 * STRIDE, 2 << 20, 2 << 20, 2);
+  GgufDecoderLayerState initial{std::vector<float>(4 * WIDTH, -2.0f), {}};
+  std::fill_n(initial.hidden.begin(), WIDTH, 2.0f);
+  const auto preAttention = [&](const auto& rows) {
+    BOOST_REQUIRE_EQUAL(rows.size(), WIDTH);
+    for (const auto value : rows)
+      BOOST_CHECK_EQUAL(value, 1.0f); // Global layer zero collapses stream zero.
+    return std::vector<float>(WIDTH, 0.0f);
+  };
+  const auto next = decoder.run(0, initial, GgufExpertTier::HOST, preAttention);
+  BOOST_REQUIRE_EQUAL(next.hidden.size(), initial.hidden.size());
+  BOOST_REQUIRE_EQUAL(next.preMix.size(), 4u);
+  // The next layer receives FFN pre-mix. The attention half has zero pre logits.
+  for (const auto value : next.preMix)
+    BOOST_CHECK_SMALL(double(value) - (1.0 / (1.0 + std::exp(-1.0)) + 1e-6), 1e-7);
+  BOOST_CHECK_EXCEPTION(decoder.run(0, next, GgufExpertTier::HOST, preAttention),
+                        std::invalid_argument, rejects("GGUF_CPU_LAYER_PRE_MIX"));
+  BOOST_CHECK_EXCEPTION(decoder.run(0, initial, GgufExpertTier::HOST, [](const auto&) {
+    return std::vector<float>{0.0f};
+  }), std::invalid_argument, rejects("GGUF_CPU_LAYER_ATTENTION_SHAPE"));
+
+  const auto engramMetadata = directory.path("engram-metadata.gguf");
+  const auto engramWeights = directory.path("engram-weights.gguf");
+  writeFile(engramMetadata, makePipelineMetadata({0}, {}, {}, -1, 1, true, true));
+  const std::vector<TensorSpec> engramTensors{
+    {"blk.0.engram_kv.weight", {WIDTH, 5 * WIDTH}, 0, 0},
+    {"blk.0.engram_gate.weight", {WIDTH, 4}, 0, 5 * STRIDE},
+    {GGUF_ENGRAM_TABLE, {WIDTH, 7}, 20, 6 * STRIDE}};
+  constexpr std::size_t ENGRAM_DATA = 6 * STRIDE + 7 * 18;
+  auto memory = makeShard(engramTensors, false, 3, ENGRAM_DATA);
+  const auto payload = memory.size() - ENGRAM_DATA;
+  const float valueProjection = 1.0f;
+  std::memcpy(memory.data() + payload + 4 * STRIDE, &valueProjection, sizeof(valueProjection));
+  // Each row uses the same IQ4_NL scale. Row 3 decodes to 13; the rest to 1.
+  for (std::size_t row = 0; row < 7; ++row) {
+    const auto start = payload + 6 * STRIDE + row * 18;
+    memory[start + 1] = 0x3c;
+    std::fill_n(memory.begin() + start + 2, 16, row == 3 ? 0x99 : 0x88);
+  }
+  writeFile(engramWeights, memory);
+  const auto engramIndex = directory.path("engram-index.json");
+  const auto engramInventory = nativeGgufMaterialIndexJson({engramMetadata, weights, engramWeights});
+  std::ofstream(engramIndex) << engramInventory;
+  const auto engramPin = nativePlanningDigest(engramInventory);
+  auto engramRole = std::make_shared<NativeSelectionRoleV3>(*role);
+  engramRole->ggufMaterialIndexDigest = engramPin;
+  auto engramMaterial = std::make_shared<const GgufPipelineMaterials>(GgufPipelineMaterials{
+    engramRole, nativeOpenPinnedGgufMaterialIndexFile(engramIndex, engramPin)});
+  GgufCpuEngram engram(engramMaterial, 2 << 20, 2);
+  const std::vector<std::uint32_t> tokens{1}, empty, prior{2};
+  const GgufTextTokenChunk firstChunk{0, tokens, empty};
+  const auto augmented = engram.run(0, initial.hidden, firstChunk);
+  const auto afterPrior = engram.run(0, initial.hidden, {1, tokens, prior});
+  BOOST_REQUIRE_EQUAL(augmented.size(), initial.hidden.size());
+  BOOST_CHECK_NE(augmented[0], afterPrior[0]);
+  BOOST_CHECK_EQUAL(augmented[1], initial.hidden[1]);
+  BOOST_CHECK_EXCEPTION(engram.run(0, initial.hidden, {1, tokens, empty}),
+                        std::invalid_argument, rejects("GGUF_CPU_ENGRAM_TOKEN_HISTORY"));
+  GgufCpuDecoderLayer withEngram(engramMaterial, 8 * STRIDE, 2 << 20, 2 << 20, 2);
+  BOOST_CHECK_EXCEPTION(withEngram.run(0, initial, GgufExpertTier::HOST, preAttention),
+                        std::invalid_argument, rejects("GGUF_CPU_LAYER_ENGRAM_TOKENS"));
+  const auto zeroAttention = [](const auto& rows) { return std::vector<float>(rows.size()); };
+  const auto result = withEngram.run(0, initial, GgufExpertTier::HOST, zeroAttention, {},
+                                     &firstChunk);
+  const auto expected = decoder.run(0, {augmented, {}}, GgufExpertTier::HOST, zeroAttention);
+  BOOST_CHECK(result.hidden == expected.hidden);
+  BOOST_CHECK(result.preMix == expected.preMix);
+  bytes.back() ^= 1;
+  writeFile(weights, bytes);
+  BOOST_CHECK(oneResident.run(0, 1, input, GgufExpertTier::NVME) == cold);
+  bytes.back() ^= 1;
+  writeFile(weights, bytes);
+  const auto replacement = oneResident.run(0, 0, input, GgufExpertTier::NVME);
+  BOOST_CHECK(std::all_of(replacement.begin(), replacement.end(), [](auto value) {
+    return value == 0;
+  }));
+  bytes.back() ^= 1;
+  writeFile(weights, bytes);
+  BOOST_CHECK_EXCEPTION(oneResident.run(0, 1, input, GgufExpertTier::NVME), std::runtime_error,
+    [](const auto& error) { return std::string(error.what()).find("GGUF_BLOCK_DIGEST_MISMATCH") == 0; });
+  BOOST_CHECK_EXCEPTION(runner.run(0, 1, input, GgufExpertTier::NVME), std::runtime_error,
+    [](const auto& error) { return std::string(error.what()).find("GGUF_BLOCK_DIGEST_MISMATCH") == 0; });
+  BOOST_CHECK_EXCEPTION(layer.runMoe(0, input, GgufExpertTier::NVME), std::runtime_error,
+    [](const auto& error) { return std::string(error.what()).find("GGUF_BLOCK_DIGEST_MISMATCH") == 0; });
+}
+
+BOOST_AUTO_TEST_CASE(CpuSlidingWindowKeepsOnlyCausalRowsAndDoesNotMutatePriorState)
+{
+  TempDirectory directory;
+  const auto metadata = directory.path("metadata.gguf");
+  const auto weights = directory.path("weights.gguf");
+  writeFile(metadata, makePipelineMetadata({0, 1}, {1}, {1}, -1, {}, true, false, true));
+  const std::vector<TensorSpec> tensors{
+    {"blk.0.attn_q_a.weight", {32, 8}, 0, 0},
+    {"blk.0.attn_q_a_norm.weight", {8}, 0, 1024},
+    {"blk.0.attn_q_b.weight", {8, 64}, 0, 1056},
+    {"blk.0.attn_kv.weight", {32, 32}, 0, 3104},
+    {"blk.0.attn_kv_a_norm.weight", {32}, 0, 7200},
+    {"blk.0.attn_sinks.weight", {2}, 0, 7328},
+    {"blk.0.attn_output_a.weight", {32, 16}, 0, 7360},
+    {"blk.0.attn_output_b.weight", {16, 32}, 0, 9408}};
+  constexpr std::size_t DATA_BYTES = 11456;
+  auto bytes = makeShard(tensors, false, 3, DATA_BYTES);
+  const auto store = [&](std::size_t tensor, std::size_t item, float value) {
+    std::memcpy(bytes.data() + bytes.size() - DATA_BYTES + tensors[tensor].offset +
+                item * sizeof(float), &value, sizeof(value));
+  };
+  for (std::size_t row = 0; row < 32; ++row) {
+    store(3, 32 * row + row, 1.0f);
+    store(4, row, 1.0f);
+  }
+  store(5, 1, std::log(2.0f));
+  store(6, 0, 1.0f);
+  store(6, 32 * 8, 1.0f);
+  store(7, 0, 1.0f);
+  store(7, 16 + 8, 1.0f);
+  writeFile(weights, bytes);
+  const auto inventory = nativeGgufMaterialIndexJson({metadata, weights});
+  const auto index = directory.path("index.json");
+  std::ofstream(index) << inventory;
+  const auto pin = nativePlanningDigest(inventory);
+  auto role = std::make_shared<NativeSelectionRoleV3>();
+  role->layerEnd = 2;
+  role->ggufMaterialIndexDigest = pin;
+  const auto material = std::make_shared<const GgufPipelineMaterials>(GgufPipelineMaterials{
+    role, nativeOpenPinnedGgufMaterialIndexFile(index, pin)});
+  GgufCpuSwa swa(material, 4U << 20, 2);
+  const std::vector<float> positive(32, 1.0f), negative(32, -1.0f);
+  auto four = positive;
+  four.insert(four.end(), positive.begin(), positive.end());
+  four.insert(four.end(), negative.begin(), negative.end());
+  four.insert(four.end(), negative.begin(), negative.end());
+  const auto all = swa.run(0, 0, four, {});
+  const auto prefill = swa.run(0, 0, std::vector<float>(four.begin(), four.begin() + 96), {});
+  BOOST_REQUIRE_EQUAL(all.output.size(), four.size());
+  BOOST_CHECK_EQUAL(prefill.nextState.nextPosition(), 3u);
+  BOOST_CHECK_EQUAL(prefill.nextState.retainedRows(), 2u);
+  const auto isError = [](const std::string& expected) {
+    return [expected](const std::exception& error) { return error.what() == expected; };
+  };
+  BOOST_CHECK_EXCEPTION(swa.run(0, 4, negative, prefill.nextState), std::invalid_argument,
+                        isError("GGUF_CPU_SWA_STATE"));
+  GgufCpuSwa differentMaterial(std::make_shared<const GgufPipelineMaterials>(*material),
+                               4U << 20, 2);
+  BOOST_CHECK_EXCEPTION(differentMaterial.run(0, 3, negative, prefill.nextState),
+                        std::invalid_argument, isError("GGUF_CPU_SWA_STATE"));
+  BOOST_CHECK_EXCEPTION(swa.run(1, 0, positive, {}), std::invalid_argument,
+                        isError("GGUF_CPU_SWA_LAYER"));
+  GgufCpuSwa undersized(material, 1024, 2);
+  BOOST_CHECK_EXCEPTION(undersized.run(0, 0, positive, {}), std::runtime_error,
+                        isError("GGUF_CPU_SWA_WORKSPACE"));
+  int calls = 0;
+  BOOST_CHECK_EXCEPTION(swa.run(0, 3, negative, prefill.nextState, [&] {
+    if (++calls == 13)
+      throw std::runtime_error("cancel attention");
+  }), std::runtime_error, isError("cancel attention"));
+  BOOST_CHECK_EQUAL(prefill.nextState.nextPosition(), 3u);
+  bytes.back() ^= 1;
+  writeFile(weights, bytes);
+  BOOST_CHECK_EXCEPTION(swa.run(0, 3, negative, prefill.nextState), std::runtime_error,
+    [](const auto& error) { return std::string(error.what()).find("GGUF_BLOCK_DIGEST_MISMATCH") == 0; });
+  bytes.back() ^= 1;
+  writeFile(weights, bytes);
+  const auto decode = swa.run(0, 3, negative, prefill.nextState);
+  BOOST_CHECK_EQUAL(decode.nextState.nextPosition(), 4u);
+  BOOST_CHECK_EQUAL(decode.nextState.retainedRows(), 2u);
+  const std::array<float, 4> sum{1.0f, 2.0f, 1.0f, -1.0f};
+  for (std::size_t token = 0; token < sum.size(); ++token) {
+    const auto rows = std::min<std::size_t>(token + 1, 3);
+    BOOST_CHECK_SMALL(all.output[32 * token] - sum[token] / (rows + 1), 1e-5f);
+    BOOST_CHECK_SMALL(all.output[32 * token + 1] - sum[token] / (rows + 2), 1e-5f);
+    for (std::size_t col = 0; col < 32; ++col) {
+      const auto part = token < 3 ? prefill.output[32 * token + col] : decode.output[col];
+      BOOST_CHECK_SMALL(all.output[32 * token + col] - part, 1e-6f);
+    }
+  }
+}
+
+BOOST_AUTO_TEST_CASE(CpuKvCompressorPairsRowsAcrossChunksAndRejectsWrongState)
+{
+  TempDirectory directory;
+  const auto metadata = directory.path("metadata.gguf");
+  const auto weights = directory.path("weights.gguf");
+  writeFile(metadata, makePipelineMetadata({2, 2, 1}, {0, 2}, {0, 2}, -1, {},
+                                            true, false, true, true));
+  std::vector<TensorSpec> tensors;
+  constexpr std::size_t WIDTH = 32;
+  constexpr std::size_t MATRIX_BYTES = WIDTH * WIDTH * sizeof(float);
+  constexpr std::size_t VECTOR_BYTES = WIDTH * sizeof(float);
+  std::size_t dataBytes = 0;
+  const auto addTensor = [&](std::size_t layer, const char* name, bool matrix) {
+    auto shape = matrix ? std::vector<std::uint64_t>{WIDTH, WIDTH} :
+                          std::vector<std::uint64_t>{WIDTH};
+    tensors.push_back({"blk." + std::to_string(layer) + "." + name + ".weight", shape, 0,
+                       dataBytes});
+    dataBytes += matrix ? MATRIX_BYTES : VECTOR_BYTES;
+  };
+  for (const auto layer : {0, 2}) {
+    addTensor(layer, "attn_compressor_kv", true);
+    addTensor(layer, "attn_compressor_norm", false);
+    addTensor(layer, "indexer.attn_k", true);
+    addTensor(layer, "indexer.k_norm", false);
+  }
+  addTensor(0, "attn_compressor_gate", true);
+  auto raw = makeShard(tensors, false, 3, dataBytes);
+  const auto set = [&](std::size_t index, std::size_t element, float value) {
+    std::memcpy(raw.data() + raw.size() - dataBytes + tensors[index].offset +
+                element * sizeof(float), &value, sizeof(value));
+  };
+  for (std::size_t index = 0; index + 1 < tensors.size(); ++index) {
+    for (std::size_t col = 0; col < WIDTH; ++col)
+      set(index, tensors[index].shape.size() == 1 ? col : col * (WIDTH + 1), 1.0f);
+  }
+  set(tensors.size() - 1, 0, std::log(3.0f) * 0.5f);
+  writeFile(weights, raw);
+  const auto inventory = nativeGgufMaterialIndexJson({metadata, weights});
+  const auto index = directory.path("index.json");
+  std::ofstream(index) << inventory;
+  const auto pin = nativePlanningDigest(inventory);
+  auto role = std::make_shared<NativeSelectionRoleV3>();
+  role->layerEnd = 3;
+  role->ggufMaterialIndexDigest = pin;
+  const auto material = std::make_shared<const GgufPipelineMaterials>(GgufPipelineMaterials{
+    role, nativeOpenPinnedGgufMaterialIndexFile(index, pin)});
+  GgufCpuKvCompressor compressor(material, 4U << 20, 2);
+  std::vector<float> even(WIDTH), odd(WIDTH);
+  even[0] = even[1] = 1.0f;
+  odd[0] = -1.0f;
+  odd[1] = 1.0f;
+  auto pair = even;
+  pair.insert(pair.end(), odd.begin(), odd.end());
+  const auto first = compressor.run(0, 0, even, {});
+  BOOST_CHECK(first.rows.empty());
+  BOOST_CHECK_EQUAL(first.nextState.nextPosition(), 1u);
+  const auto expectedError = [](const std::string& text) {
+    return [text](const std::exception& error) { return error.what() == text; };
+  };
+  BOOST_CHECK_EXCEPTION(compressor.run(1, 0, even, {}), std::invalid_argument,
+                        expectedError("GGUF_CPU_KV_COMPRESSOR_NOT_OWNER"));
+  BOOST_CHECK_EXCEPTION(compressor.run(2, 1, odd, first.nextState), std::invalid_argument,
+                        expectedError("GGUF_CPU_KV_COMPRESSOR_STATE"));
+  BOOST_CHECK_EXCEPTION(compressor.run(0, 2, odd, first.nextState), std::invalid_argument,
+                        expectedError("GGUF_CPU_KV_COMPRESSOR_STATE"));
+  int calls = 0;
+  BOOST_CHECK_EXCEPTION(compressor.run(0, 1, odd, first.nextState, [&] {
+    if (++calls == 5)
+      throw std::runtime_error("stop compression");
+  }), std::runtime_error, expectedError("stop compression"));
+  BOOST_CHECK_EQUAL(first.nextState.nextPosition(), 1u);
+
+  const auto whole = compressor.run(0, 0, pair, {});
+  const auto continued = compressor.run(0, 1, odd, first.nextState);
+  BOOST_CHECK_EQUAL(continued.firstRow, 0u);
+  BOOST_REQUIRE_EQUAL(continued.rowWidth, 2 * WIDTH);
+  BOOST_REQUIRE_EQUAL(continued.rows.size(), 2 * WIDTH);
+  BOOST_CHECK(continued.rows == whole.rows);
+  BOOST_CHECK_EQUAL(continued.nextState.nextPosition(), 2u);
+  // The first dimension mixes [1,-1] with weights [3/4,1/4].
+  // RMS weights and the index projection are the identity in this fixture.
+  BOOST_CHECK_EQUAL(continued.rows[0], 0x410Fu); // FP16(0.5 / sqrt(1.25 / 32))
+  BOOST_CHECK_EQUAL(continued.rows[32], continued.rows[0]);
+  const auto ones = compressor.run(2, 0, pair, {});
+  BOOST_REQUIRE_EQUAL(ones.rows.size(), 4 * WIDTH);
+  BOOST_CHECK_EQUAL(ones.rows[0], 0x4400u); // FP16(1 / sqrt(2 / 32))
+  BOOST_CHECK_EQUAL(ones.rows[64], 0xC400u);
+  const auto subsequent = compressor.run(0, 2, pair, continued.nextState);
+  BOOST_CHECK_EQUAL(subsequent.firstRow, 1u);
+  BOOST_CHECK_EQUAL(subsequent.nextState.nextPosition(), 4u);
+}
+
+BOOST_AUTO_TEST_CASE(CpuIndexerPinsNewestBlockAndRefinesOnlyVisibleCandidates)
+{
+  TempDirectory directory;
+  const auto metadata = directory.path("metadata.gguf");
+  const auto weights = directory.path("weights.gguf");
+  writeFile(metadata, makePipelineMetadata({1, 1, 1}, {0}, {0, 2}, 0, {},
+                                            true, false, true, true));
+  const std::vector<TensorSpec> tensors{
+    {"blk.0.indexer.attn_q_b.weight", {8, 64}, 0, 0},
+    {"blk.0.indexer.proj.weight", {32, 2}, 0, 2048},
+    {"blk.2.indexer.attn_q_b.weight", {8, 64}, 0, 2304},
+    {"blk.2.indexer.proj.weight", {32, 2}, 0, 4352}};
+  constexpr std::size_t DATA_BYTES = 4608;
+  auto data = makeShard(tensors, false, 3, DATA_BYTES);
+  for (std::size_t i = 0; i < tensors.size(); ++i) {
+    const float weight = i == 2 ? -1.0f : 1.0f;
+    std::memcpy(data.data() + data.size() - DATA_BYTES + tensors[i].offset, &weight, sizeof(weight));
+  }
+  writeFile(weights, data);
+  const auto index = directory.path("index.json");
+  const auto inventory = nativeGgufMaterialIndexJson({metadata, weights});
+  std::ofstream(index) << inventory;
+  const auto pin = nativePlanningDigest(inventory);
+  auto role = std::make_shared<NativeSelectionRoleV3>();
+  role->layerEnd = 3;
+  role->ggufMaterialIndexDigest = pin;
+  const auto material = std::make_shared<const GgufPipelineMaterials>(GgufPipelineMaterials{
+    role, nativeOpenPinnedGgufMaterialIndexFile(index, pin)});
+  GgufCpuIndexer indexer(material, 4U << 20, 2);
+  const std::vector<float> input(64, 1.0f), qr(16, 1.0f);
+  std::vector<std::uint16_t> rows(18 * 64);
+  for (std::size_t row = 0; row < 18; ++row) {
+    rows[row * 64] = 0x5640; // Latent is outside the index key view.
+    rows[row * 64 + 32] = 0x3c00;
+  }
+  for (const auto row : {0u, 1u, 2u})
+    rows[row * 64 + 32] = 0x4500; // +5, tied score at the row cutoff.
+  rows[3 * 64 + 32] = 0xc200; // -3
+  rows[8 * 64 + 32] = 0x4400; // +4
+  rows[9 * 64 + 32] = 0xcc00; // -16, attractive to refinement but excluded by the source.
+  rows[16 * 64 + 32] = 0xc400; // -4
+  rows[17 * 64 + 32] = 0xc900; // -10, invisible to the first query.
+  const auto coarse = indexer.run(0, 16, input, qr, 0, rows);
+  const GgufIndexSelection::TokenRows expectedCoarse{{0, 1}, {0, 1}};
+  const GgufIndexSelection::TokenRows expectedBlocks{{0, 2}, {0, 2}};
+  BOOST_CHECK(coarse.rows() == expectedCoarse);
+  BOOST_CHECK(coarse.candidateBlocks() == expectedBlocks);
+  BOOST_CHECK(indexer.resolve(1, 16, 2, coarse) == expectedCoarse);
+  const auto refined = indexer.run(2, 16, input, qr, 0, rows, &coarse);
+  const GgufIndexSelection::TokenRows expectedRefined{{3, 16}, {16, 17}};
+  BOOST_CHECK(refined.rows() == expectedRefined);
+  BOOST_CHECK(refined.candidateBlocks().empty());
+
+  const auto isError = [](const std::string& value) {
+    return [value](const std::exception& error) { return error.what() == value; };
+  };
+  BOOST_CHECK_EXCEPTION(indexer.run(1, 16, input, qr, 0, rows), std::invalid_argument,
+                        isError("GGUF_CPU_INDEXER_NOT_WRITER"));
+  BOOST_CHECK_EXCEPTION(indexer.run(2, 16, input, qr, 1, rows, &coarse), std::invalid_argument,
+                        isError("GGUF_CPU_INDEXER_KV_OWNER"));
+  BOOST_CHECK_EXCEPTION(indexer.run(2, 16, input, qr, 0, rows, &refined), std::invalid_argument,
+                        isError("GGUF_CPU_INDEXER_CANDIDATE"));
+  BOOST_CHECK_EXCEPTION(indexer.run(2, 16, input, qr, 0, rows), std::invalid_argument,
+                        isError("GGUF_CPU_INDEXER_CANDIDATE"));
+  BOOST_CHECK_EXCEPTION(indexer.resolve(1, 15, 2, coarse), std::invalid_argument,
+                        isError("GGUF_CPU_INDEXER_SELECTION"));
+  BOOST_CHECK_EXCEPTION(indexer.resolve(1, 16, 2, refined), std::invalid_argument,
+                        isError("GGUF_CPU_INDEXER_SELECTION"));
+  rows.pop_back();
+  BOOST_CHECK_EXCEPTION(indexer.run(0, 16, input, qr, 0, rows), std::invalid_argument,
+                        isError("GGUF_CPU_INDEXER_KV_ROWS"));
+}
+
+BOOST_AUTO_TEST_CASE(CpuAttentionCombinesWindowAndCompressedRowsUsingOneSoftmax)
+{
+  TempDirectory directory;
+  const auto metadata = directory.path("metadata.gguf");
+  const auto weights = directory.path("weights.gguf");
+  writeFile(metadata, makePipelineMetadata({2, 2}, {0}, {0}, -1, {}, true, false, true, true));
+  std::vector<TensorSpec> tensors;
+  constexpr std::size_t WIDTH = 32;
+  std::size_t dataBytes = 0;
+  const auto add = [&](const std::string& name, std::vector<std::uint64_t> shape) {
+    const auto elements = std::accumulate(shape.begin(), shape.end(), std::uint64_t{1},
+                                          std::multiplies<>{});
+    tensors.push_back({name + ".weight", std::move(shape), 0, dataBytes});
+    dataBytes += (elements * sizeof(float) + 31) / 32 * 32;
+  };
+  for (const auto layer : {0, 1}) {
+    const auto prefix = "blk." + std::to_string(layer) + ".attn_";
+    add(prefix + "q_a", {32, 8});
+    add(prefix + "q_a_norm", {8});
+    add(prefix + "q_b", {8, 64});
+    add(prefix + "kv", {32, 32});
+    add(prefix + "kv_a_norm", {32});
+    add(prefix + "sinks", {2});
+    add(prefix + "output_a", {32, 16});
+    add(prefix + "output_b", {16, 32});
+  }
+  add("blk.0.indexer.attn_q_b", {8, 64});
+  add("blk.0.indexer.proj", {32, 2});
+  auto bytes = makeShard(tensors, false, 3, dataBytes);
+  const auto store = [&](std::size_t tensor, std::size_t item, float value) {
+    std::memcpy(bytes.data() + bytes.size() - dataBytes + tensors[tensor].offset +
+                item * sizeof(float), &value, sizeof(value));
+  };
+  for (const auto offset : {0, 8}) {
+    for (std::size_t row = 0; row < WIDTH; ++row) {
+      store(offset + 3, WIDTH * row + row, 1.0f);
+      store(offset + 4, row, 1.0f);
+    }
+    store(offset + 5, 1, std::log(2.0f));
+    store(offset + 6, 0, 1.0f);
+    store(offset + 6, WIDTH * 8, 1.0f);
+    store(offset + 7, 0, 1.0f);
+    store(offset + 7, 16 + 8, 1.0f);
+  }
+  writeFile(weights, bytes);
+  const auto inventory = nativeGgufMaterialIndexJson({metadata, weights});
+  const auto index = directory.path("index.json");
+  std::ofstream(index) << inventory;
+  const auto pin = nativePlanningDigest(inventory);
+  auto role = std::make_shared<NativeSelectionRoleV3>();
+  role->layerEnd = 2;
+  role->ggufMaterialIndexDigest = pin;
+  const auto material = std::make_shared<const GgufPipelineMaterials>(GgufPipelineMaterials{
+    role, nativeOpenPinnedGgufMaterialIndexFile(index, pin)});
+  GgufCpuSwa attention(material, 4U << 20, 2, 4U << 20);
+  const std::vector<float> positive(WIDTH, 1.0f), negative(WIDTH, -1.0f);
+  auto inputs = positive;
+  inputs.insert(inputs.end(), negative.begin(), negative.end());
+  std::vector<std::uint16_t> packed(2 * WIDTH);
+  packed[0] = 0x4400; // Compressed latent gives 4. Index key is zero.
+  const GgufCompressedAttentionChunk compressed{0, packed};
+  const auto result = attention.run(0, 0, inputs, {}, {}, &compressed);
+  BOOST_REQUIRE(result.indexSelection);
+  BOOST_CHECK(result.indexSelection->rows() == (GgufIndexSelection::TokenRows{{}, {0}}));
+  BOOST_CHECK_SMALL(result.output[0] - 0.5f, 1e-5f);
+  BOOST_CHECK_SMALL(result.output[1] - 1.0f/3.0f, 1e-5f);
+  BOOST_CHECK_SMALL(result.output[WIDTH] - 1.0f, 1e-5f);
+  BOOST_CHECK_SMALL(result.output[WIDTH + 1] - 0.8f, 1e-5f);
+  BOOST_CHECK_EQUAL(result.nextState.retainedRows(), 2u);
+  const GgufCompressedAttentionChunk shared{0, packed, &*result.indexSelection};
+  const auto sharedResult = attention.run(1, 0, inputs, {}, {}, &shared);
+  BOOST_CHECK(!sharedResult.indexSelection);
+  BOOST_CHECK(sharedResult.output == result.output);
+
+  const std::vector<std::uint16_t> empty;
+  const GgufCompressedAttentionChunk incomplete{0, empty};
+  const auto first = attention.run(0, 0, positive, {}, {}, &incomplete);
+  const auto resumed = attention.run(0, 1, negative, first.nextState, {}, &compressed);
+  BOOST_CHECK_EQUAL(resumed.nextState.nextPosition(), 2u);
+  BOOST_CHECK(std::equal(first.output.begin(), first.output.end(), result.output.begin()));
+  BOOST_CHECK(std::equal(resumed.output.begin(), resumed.output.end(), result.output.begin() + WIDTH));
+
+  std::vector<std::uint16_t> threeRows(3 * 2 * WIDTH);
+  threeRows[0] = 0x4400;          // +4, selected.
+  threeRows[2 * WIDTH] = 0x4800; // +8, selected.
+  threeRows[4 * WIDTH] = 0x6400; // +1024, tied score and outside top-k.
+  const GgufCompressedAttentionChunk clipped{0, threeRows};
+  const auto six = attention.run(0, 0, std::vector<float>(6 * WIDTH, 1.f), {}, {}, &clipped);
+  BOOST_REQUIRE(six.indexSelection);
+  BOOST_CHECK(six.indexSelection->rows().back() == (std::vector<std::uint32_t>{0, 1}));
+  BOOST_CHECK_SMALL(six.output[5 * WIDTH] - 2.5f, 1e-5f);
+  BOOST_CHECK_SMALL(six.output[5 * WIDTH + 1] - 15.0f/7.0f, 1e-5f);
+
+  const auto isError = [](const std::string& value) {
+    return [value](const std::exception& error) { return error.what() == value; };
+  };
+  BOOST_CHECK_EXCEPTION(attention.run(1, 0, inputs, {}, {}, &compressed), std::invalid_argument,
+                        isError("GGUF_CPU_SWA_INDEX_REQUIRED"));
+  BOOST_CHECK_EXCEPTION(attention.run(0, 1, negative, first.nextState, {}, &incomplete),
+                        std::invalid_argument, isError("GGUF_CPU_SWA_COMPRESSED_ROWS"));
+  packed[0] = 0x7e00;
+  BOOST_CHECK_EXCEPTION(attention.run(0, 1, negative, first.nextState, {}, &compressed),
+                        std::runtime_error, isError("GGUF_CPU_SWA_NUMERICS"));
+  BOOST_CHECK_EQUAL(first.nextState.nextPosition(), 1u);
+}
+
+BOOST_AUTO_TEST_CASE(CpuStageRunsClosedRangesAndRollsBackAfterOutputFailure)
+{
+  TempDirectory directory;
+  const auto metadata = directory.path("metadata.gguf");
+  const auto weights = directory.path("weights.gguf");
+  const auto output = directory.path("output.gguf");
+  auto headBytes = ndnsf::test::deepseek::writeGgufStageFixture(metadata, weights, output);
+  constexpr auto WIDTH = ndnsf::test::deepseek::GGUF_STAGE_FIXTURE_WIDTH;
+  const auto index = directory.path("index.json");
+  const auto inventory = nativeGgufMaterialIndexJson({metadata, weights, output});
+  std::ofstream(index) << inventory;
+  const auto pin = nativePlanningDigest(inventory);
+  const auto material = [&](std::uint64_t begin, std::uint64_t end) {
+    auto role = std::make_shared<NativeSelectionRoleV3>();
+    role->adapterId = "deepseek-v41";
+    role->layerBegin = begin;
+    role->layerEnd = end;
+    role->ggufMaterialIndexDigest = pin;
+    return std::make_shared<const GgufPipelineMaterials>(GgufPipelineMaterials{
+      role, nativeOpenPinnedGgufMaterialIndexFile(index, pin)});
+  };
+  GgufCpuStageLimits limits{8, 1U << 20, 1U << 20, 4U << 20, 4U << 20,
+                            4U << 20, 4U << 20, 4U << 20, 4U << 20, 2};
+  const auto whole = material(0, 3);
+  GgufCpuStage full(whole, limits), retry(whole, limits);
+  GgufCpuStage first(material(0, 2), limits), last(material(2, 3), limits);
+  const auto all = full.run(0, {0, 1, 2}, {});
+  const auto expected = ndnsf::test::deepseek::ggufStageFixtureLogits();
+  BOOST_REQUIRE_EQUAL(all.logits.size(), expected.size());
+  for (std::size_t i = 0; i < expected.size(); ++i)
+    BOOST_CHECK_SMALL(all.logits[i] - expected[i], 1e-5f);
+
+  GgufCpuStage backendStage(whole, limits, GgufExpertBackend{
+    std::shared_ptr<ggml_backend>(ggml_backend_cpu_init(), ggml_backend_free),
+    1U << 20, 1U << 20});
+  const auto backendPrefill = backendStage.run(0, {0}, {});
+  const auto backendDecode = backendStage.run(1, {1, 2}, {});
+  BOOST_REQUIRE_EQUAL(backendPrefill.logits.size(), 3u);
+  BOOST_REQUIRE_EQUAL(backendDecode.logits.size(), 6u);
+  BOOST_CHECK(std::equal(backendPrefill.logits.begin(), backendPrefill.logits.end(),
+                         all.logits.begin()));
+  BOOST_CHECK(std::equal(backendDecode.logits.begin(), backendDecode.logits.end(),
+                         all.logits.begin() + 3));
+
+  const auto prefill = retry.run(0, {0}, {});
+  headBytes.back() ^= 1;
+  writeFile(output, headBytes);
+  BOOST_CHECK_EXCEPTION(retry.run(1, {1}, {}), std::runtime_error, [](const auto& error) {
+    return std::string(error.what()).find("GGUF_BLOCK_DIGEST_MISMATCH") == 0;
+  });
+  headBytes.back() ^= 1;
+  writeFile(output, headBytes);
+  const auto decoded = retry.run(1, {1, 2}, {});
+  BOOST_CHECK(std::equal(prefill.logits.begin(), prefill.logits.end(), all.logits.begin()));
+  BOOST_CHECK(std::equal(decoded.logits.begin(), decoded.logits.end(), all.logits.begin() + 3));
+  BOOST_CHECK_THROW(retry.run(1, {1, 2}, {}), std::invalid_argument);
+
+  for (std::uint32_t id = 0; id < 3; ++id) {
+    auto outgoing = first.run(id, {id}, {});
+    BOOST_CHECK_EQUAL(outgoing.boundary.hidden.size(), 4 * WIDTH);
+    BOOST_CHECK_EQUAL(outgoing.boundary.preMix.size(), 4u);
+    const auto final = last.run(id, {id}, std::move(outgoing.boundary));
+    BOOST_CHECK(std::equal(final.logits.begin(), final.logits.end(), all.logits.begin() + id * 3));
+  }
+  GgufCpuStage packRetry(whole, limits);
+  BOOST_CHECK_THROW(packRetry.run(0, {0}, {}, {}, [](const auto&) {
+    throw std::runtime_error("fixture output packing failed");
+  }), std::runtime_error);
+  const auto packedRetry = packRetry.run(0, {0, 1, 2}, {});
+  BOOST_CHECK(packedRetry.logits == all.logits);
+
+  RegistryNativeModelRunnerFactory factory;
+  registerMaintainedNativeProviderBackends(factory, nullptr);
+  factory.freeze();
+  const auto plan = nativePlanningDigest("cpu-stage-plan");
+  const auto create = [&](std::uint64_t begin, std::uint64_t end, const std::string& roleName) {
+    const auto stored = material(begin, end);
+    auto role = std::make_shared<NativeSelectionRoleV3>(*stored->contract);
+    role->selectedRole = role->role = roleName;
+    role->backend = GGUF_CPU_STAGE_BACKEND;
+    role->backendAbi = GGUF_CPU_STAGE_ABI;
+    role->modelManifestDigest = nativePlanningDigest("cpu-stage-model");
+    role->artifactDigest = nativePlanningDigest("cpu-stage-" + roleName);
+    const auto width = static_cast<std::int64_t>(WIDTH);
+    if (begin != 0)
+      role->expectedInputs = {{"h.2", "float32", {std::string("tokens"), 4L, width}}};
+    role->expectedOutputs = end == 3 ? std::vector<NativeAssemblyTensorContractV3>{
+      {"logits", "float32", {1L, std::string("tokens"), 3L}}} :
+      std::vector<NativeAssemblyTensorContractV3>{
+        {"h.2", "float32", {std::string("tokens"), 4L, width}}};
+    const auto [stateIn, stateOut] = ggufPipelineStatePorts(begin);
+    role->expectedInputs.push_back({stateIn.name, stateIn.dtype, stateIn.shape});
+    role->expectedOutputs.push_back({stateOut.name, stateOut.dtype, stateOut.shape});
+    NativeModelRunnerSpec spec;
+    spec.role = roleName;
+    spec.backend = role->backend;
+    spec.kind = "gguf";
+    spec.ggufPipelineMaterials = std::make_shared<const GgufPipelineMaterials>(
+      GgufPipelineMaterials{role, stored->shards});
+    NativeSelectionProjectionV3 projection;
+    projection.planDigest = plan;
+    projection.assembly = *role;
+    bindNativeRunnerPreparationContext(spec, projection, {"/provider", "boot", 1, "/tmp"});
+    BOOST_CHECK_THROW(factory.create(spec), std::invalid_argument);
+    spec.metadata[GGUF_CPU_LIMITS_METADATA] = nativeCanonicalJson(NativeJson{
+      {"context_tokens", 8}, {"state_bytes", 1U << 20}, {"host_expert_cache_bytes", 1U << 20},
+      {"expert_workspace_bytes", 4U << 20}, {"layer_workspace_bytes", 4U << 20},
+      {"attention_workspace_bytes", 4U << 20}, {"index_workspace_bytes", 4U << 20},
+      {"compressor_workspace_bytes", 4U << 20}, {"edge_workspace_bytes", 4U << 20},
+      {"threads", 2}, {"expert_tier", "host"}});
+    auto runner = factory.create(spec);
+    BOOST_REQUIRE(runner);
+    BOOST_REQUIRE(runner->executionEvidence());
+    const auto& evidence = *runner->executionEvidence();
+    BOOST_CHECK(!validateNativeProviderRuntimeReadiness(evidence, roleName, role->backend,
+                                                         "cpu", role->artifactDigest));
+    BOOST_CHECK(validateNativeProviderRuntimeReadiness(evidence, roleName, "onnxruntime-cpu",
+                                                        "cpu", role->artifactDigest));
+    BOOST_CHECK(runnerKindFromString(toString(evidence.runnerKind)) == RunnerKind::NativeGgufCpu);
+    if (begin == 0) {
+      const auto errorIs = [](const std::string& reason) {
+        return [reason](const std::exception& error) { return error.what() == reason; };
+      };
+      auto cudaRole = std::make_shared<NativeSelectionRoleV3>(*role);
+      cudaRole->backend = spec.backend = GGUF_CUDA_STAGE_BACKEND;
+      cudaRole->backendAbi = GGUF_CUDA_STAGE_ABI;
+      spec.ggufPipelineMaterials = std::make_shared<const GgufPipelineMaterials>(
+        GgufPipelineMaterials{cudaRole, stored->shards});
+      BOOST_CHECK_EXCEPTION(factory.create(spec), std::invalid_argument,
+                            errorIs("GGUF_CUDA_RUNNER_DEVICE"));
+      cudaRole->deviceSet = {"cuda:4294967295"};
+      BOOST_CHECK_EXCEPTION(factory.create(spec), std::invalid_argument,
+                            errorIs("GGUF_CUDA_RUNNER_LIMITS"));
+      spec.metadata[GGUF_CUDA_LIMITS_METADATA] = R"({"weight_bytes":1048576,"graph_bytes":1048576})";
+      cudaRole->requiredDeviceMemoryMb = 1;
+      BOOST_CHECK_EXCEPTION(factory.create(spec), std::invalid_argument,
+                            errorIs("GGUF_CUDA_RUNNER_DEVICE_BUDGET"));
+      cudaRole->requiredDeviceMemoryMb = 2;
+      BOOST_CHECK_EXCEPTION(factory.create(spec), std::runtime_error,
+                            errorIs("GGUF_CUDA_EXPERT_DEVICE_UNAVAILABLE"));
+
+      // Exercise readiness admission separately from device execution.
+      auto cudaEvidence = evidence;
+      cudaEvidence.runnerKind = RunnerKind::NativeGgufCuda;
+      cudaEvidence.deviceKind = "cuda";
+      cudaEvidence.deviceId = "3";
+      cudaEvidence.deviceIds = {"3"};
+      cudaEvidence.runtimeVersion = GGUF_CUDA_STAGE_ABI;
+      BOOST_CHECK(runnerKindFromString(toString(cudaEvidence.runnerKind)) == RunnerKind::NativeGgufCuda);
+      BOOST_CHECK(!validateNativeProviderRuntimeReadiness(cudaEvidence, roleName,
+        GGUF_CUDA_STAGE_BACKEND, "cuda:3", role->artifactDigest));
+      BOOST_CHECK(validateNativeProviderRuntimeReadiness(cudaEvidence, roleName,
+        GGUF_CUDA_STAGE_BACKEND, "cuda:1", role->artifactDigest) == "DI_RUNTIME_DEVICE_MISMATCH");
+      BOOST_CHECK(validateNativeProviderRuntimeReadiness(cudaEvidence, roleName,
+        "onnxruntime-cuda", "cuda:3", role->artifactDigest) == "DI_RUNTIME_CUDA_REQUIRED");
+    }
+    NativeProviderRunnerReuseCache reuse(1);
+    reuse.publish(projection, "/provider", "boot", nullptr, runner);
+    BOOST_CHECK(!reuse.lookup(projection, "/provider", "boot", nullptr));
+    return runner;
+  };
+  const auto ingress = create(0, 2, "Ingress");
+  const auto egress = create(2, 3, "Egress");
+  const std::string stateScope = "__ndnsf_provider_decode_state";
+  const auto putMarker = [&](RoleExecutionContext& ctx, const NativeOpaqueStateHandleV1& state,
+                             std::uint32_t layer) {
+    ctx.inputsByScope[stateScope] = makeEncodedTensorBundle(stateScope, {{
+      "gguf_state_in." + std::to_string(layer), TensorElementType::UInt8,
+      {static_cast<std::int64_t>(state.token.size())}, {state.token.begin(), state.token.end()}}});
+  };
+  std::optional<NativeOpaqueStateHandleV1> ingressState;
+  std::optional<NativeOpaqueStateHandleV1> egressState;
+  for (std::int64_t id = 0; id < 3; ++id) {
+    RoleExecutionContext ctx;
+    ctx.role = "Ingress";
+    ctx.sessionId = "session";
+    ctx.providerBootId = "boot";
+    ctx.requestId = "request";
+    ctx.attemptEpoch = 1;
+    ctx.inferenceEpoch = id;
+    ctx.streamingStateExecution = true;
+    ctx.generationInputTokenCount = 1;
+    ctx.generationLineage.emplace();
+    auto& lineage = *ctx.generationLineage;
+    lineage.requestId = ctx.requestId;
+    lineage.attemptEpoch = ctx.attemptEpoch;
+    lineage.planDigest = plan;
+    lineage.generationId = "generation";
+    lineage.streamEpoch = 1;
+    lineage.inferenceEpoch = id;
+    lineage.transitionKind = id == 0 ? GenerationEpochLineageV1::PREFILL
+                                     : GenerationEpochLineageV1::DECODE;
+    lineage.logicalPrefixTokenCount = id + 1;
+    lineage.logicalPrefixDigest = nativePlanningDigest("prefix-" + std::to_string(id));
+    lineage.positionDigest = nativePlanningDigest("position-" + std::to_string(id));
+    NamedTensor token{"input_ids", TensorElementType::Int64, {1, 1},
+                      std::vector<std::uint8_t>(sizeof(id))};
+    std::memcpy(token.payload.data(), &id, sizeof(id));
+    ctx.inputsByScope["input"] = makeEncodedTensorBundle("input", {std::move(token)});
+    if (ingressState) {
+      auto wrong = *ingressState;
+      wrong.token.back() = 'X';
+      putMarker(ctx, wrong, 0);
+      BOOST_CHECK_THROW(ingress->run(ctx), std::invalid_argument);
+      putMarker(ctx, *ingressState, 0);
+    }
+    auto intermediate = ingress->run(ctx);
+    ingressState = ingress->stateHandleSnapshot(ctx.sessionId);
+    BOOST_REQUIRE(ingressState);
+    BOOST_CHECK_EQUAL(ingressState->stateInferenceEpoch, id);
+    BOOST_CHECK_EQUAL(ingressState->token.size(), GGUF_STATE_HANDLE_BYTES);
+    ctx.role = "Egress";
+    ctx.inputsByScope = std::move(intermediate);
+    if (egressState)
+      putMarker(ctx, *egressState, 2);
+    auto outputs = egress->run(ctx);
+    egressState = egress->stateHandleSnapshot(ctx.sessionId);
+    BOOST_REQUIRE(egressState);
+    const auto logits = decodeTensorBundleViews(outputs.at("logits"));
+    BOOST_REQUIRE_EQUAL(logits.size(), 1u);
+    BOOST_REQUIRE_EQUAL(logits.front().payload.size(), 3 * sizeof(float));
+    BOOST_CHECK_EQUAL(std::memcmp(logits.front().payload.data(), all.logits.data() + id * 3,
+                                  3 * sizeof(float)), 0);
+    BOOST_CHECK_THROW(egress->run(ctx), std::invalid_argument);
+    BOOST_CHECK(egress->executionEvidenceSnapshot()->executionCompleted);
+  }
+  egress->releaseSessionState("wrong-session");
+  BOOST_CHECK(egress->stateHandleSnapshot("session"));
+  egress->releaseSessionState("session");
+  BOOST_CHECK(!egress->stateHandleSnapshot("session"));
+
+  auto bus = std::make_shared<tests::PartialBus>();
+  auto io = std::make_shared<tests::CancellableBusDependencyIo>(bus);
+  NativeProviderRuntime ingressRuntime(1);
+  NativeProviderRuntime egressRuntime(1);
+  NativeExecutionPlan pipeline;
+  pipeline.roles = {"Ingress", "Egress"};
+  pipeline.dependencies.emplace_back(std::vector<std::string>{"Ingress"},
+    std::vector<std::string>{"Egress"}, "gguf-stage-2", "/ndnsf-di",
+    "{producerProvider}/Stage/{sessionId}/{sequence}", 0, 0,
+    std::vector<std::string>{"h.2", "pre_mix.2", "position_ids.2", "input_ids.2"});
+  pipeline.dependencies.back().operationKind = "PIPELINE";
+  NativeProviderAssignment assignment{{{"Ingress", "/provider"}, {"Egress", "/provider"}}};
+  bindNativeGenerationFeedback(pipeline, {"Egress", {"Ingress"}}, "input_ids",
+                               "/gguf/epoch-request", 1, assignment.providerByRole);
+  const auto configure = [&](NativeProviderRuntime& runtime, std::string role,
+                             std::uint32_t begin, std::uint32_t end) {
+    NativeEpochCoordinatorConfig config{runtime, pipeline, assignment, io};
+    config.sessionId = "gguf-epoch-session";
+    config.requestId = "/gguf/epoch-request";
+    config.lineagePlanDigest = plan;
+    config.role = role;
+    config.localProvider = "/provider";
+    config.maxEpochs = 3;
+    config.eosTokenIds = {1};
+    config.executionDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    config.positionPolicyDigest = nativePlanningDigest("position");
+    config.samplingDigest = nativePlanningDigest("greedy");
+    const auto [stateIn, stateOut] = ggufPipelineStatePorts(begin);
+    config.stateInputNames = {stateIn.name};
+    config.stateOutputNames = {stateOut.name};
+    DecodeStateIdentityV1 binding;
+    binding.modelDigest = nativePlanningDigest("model");
+    binding.graphSemanticDigest = nativePlanningDigest("graph");
+    binding.artifactDigest = nativePlanningDigest("artifact");
+    binding.adapterDigest = nativePlanningDigest("adapter");
+    binding.tokenizerDigest = nativePlanningDigest("tokenizer");
+    binding.runnerDigest = nativePlanningDigest("runner");
+    binding.roleName = role;
+    binding.roleSplitDigest = nativePlanningDigest(role);
+    binding.layerBegin = begin;
+    binding.layerEnd = end;
+    binding.prefixDigest = nativePlanningDigest("prefix");
+    binding.prefixTokenCount = 1;
+    binding.positionDigest = config.positionPolicyDigest;
+    binding.precision = "fp32";
+    binding.layoutDigest = nativePlanningDigest("layout");
+    binding.stateSchemaDigest = nativePlanningDigest("state");
+    binding.stateComponentDigests = {nativePlanningDigest(stateIn.name)};
+    binding.runtimeAbiDigest = nativePlanningDigest(GGUF_CPU_STAGE_ABI);
+    binding.securityDomainDigest = nativePlanningDigest("domain");
+    binding.providerIdentity = config.localProvider;
+    binding.providerBootId = "boot";
+    binding.cacheEpoch = 1;
+    binding.requestId = config.requestId;
+    binding.attemptEpoch = config.attemptEpoch;
+    binding.generationId = "gguf-generation";
+    binding.validate();
+    config.stateIdentityTemplate = std::move(binding);
+    return config;
+  };
+  auto left = configure(ingressRuntime, "Ingress", 0, 2);
+  auto right = configure(egressRuntime, "Egress", 2, 3);
+  const auto leftRunner = create(0, 2, "Ingress");
+  const auto rightRunner = create(2, 3, "Egress");
+  left.prepareRunner = [leftRunner] { return leftRunner; };
+  right.prepareRunner = [rightRunner] { return rightRunner; };
+  const std::int64_t prompt = 2;
+  NamedTensor initial{"input_ids", TensorElementType::Int64, {1, 1},
+                      std::vector<std::uint8_t>(sizeof(prompt))};
+  std::memcpy(initial.payload.data(), &prompt, sizeof(prompt));
+  left.initialInputs["prompt"] = makeEncodedTensorBundle("prompt", {std::move(initial)});
+  std::vector<NativeJson> events;
+  right.eventSink = [&](const auto& payload) {
+    events.push_back(nativeParseJson(std::string(payload.begin(), payload.end())));
+    return true;
+  };
+  std::vector<std::vector<std::uint8_t>> epochLogits;
+  right.resultObserver = [&](const auto&, const ProviderRoleResult& result) {
+    const auto logits = decodeTensorBundleViews(result.outputsByScope.at("logits"));
+    epochLogits.emplace_back(logits.at(0).payload.begin(), logits.at(0).payload.end());
+  };
+  const auto run = [bus](NativeEpochCoordinatorConfig config) {
+    try {
+      return runNativeEpochCoordinator(std::move(config));
+    }
+    catch (...) {
+      bus->cancel(std::current_exception());
+      throw;
+    }
+  };
+  auto leftFuture = std::async(std::launch::async, [&, left = std::move(left)]() mutable {
+    return run(std::move(left));
+  });
+  const auto rightResult = run(std::move(right));
+  const auto leftResult = leftFuture.get();
+  BOOST_CHECK(leftResult.stoppedByUpstream);
+  BOOST_CHECK(!leftResult.finalPayload);
+  BOOST_REQUIRE(rightResult.finalPayload);
+  BOOST_CHECK_EQUAL(leftResult.epochsExecuted, 3u);
+  BOOST_CHECK_EQUAL(rightResult.epochsExecuted, 3u);
+  BOOST_REQUIRE_EQUAL(events.size(), 3u);
+  for (std::size_t epoch = 0; epoch < events.size(); ++epoch) {
+    BOOST_CHECK_EQUAL(events[epoch].at("tokenId").get<std::int64_t>(), 0);
+    BOOST_CHECK_EQUAL(events[epoch].at("tokenEpoch").get<std::size_t>(), epoch + 1);
+  }
+  const auto final = nativeParseJson(
+    std::string(rightResult.finalPayload->begin(), rightResult.finalPayload->end()));
+  BOOST_CHECK(final.at("tokenIds") == NativeJson::array({0, 0, 0}));
+  BOOST_REQUIRE_EQUAL(epochLogits.size(), 3u);
+  for (std::size_t epoch = 0; epoch < epochLogits.size(); ++epoch) {
+    BOOST_REQUIRE_EQUAL(epochLogits[epoch].size(), 3 * sizeof(float));
+    const auto id = epoch == 0 ? 2 : 0;
+    BOOST_CHECK_EQUAL(std::memcmp(epochLogits[epoch].data(), all.logits.data() + id * 3,
+                                  3 * sizeof(float)), 0);
+  }
+  BOOST_CHECK(!leftRunner->stateHandleSnapshot("gguf-epoch-session"));
+  BOOST_CHECK(!rightRunner->stateHandleSnapshot("gguf-epoch-session"));
+
+  limits.stateBytes = 1;
+  BOOST_CHECK_EXCEPTION(GgufCpuStage(whole, limits), std::runtime_error, [](const auto& error) {
+    return std::string(error.what()) == "GGUF_CPU_STAGE_STATE_BUDGET";
+  });
+}
+#endif
+
+BOOST_AUTO_TEST_CASE(GgufLogitsRunnerTranslatesTokenInputsAndLogits)
+{
+  struct FakeBackend final : GgufLogitsBackend
+  {
+    std::vector<std::int64_t> seen;
+    std::vector<float> logits(const std::vector<std::int64_t>& tokens) override
+    {
+      seen = tokens;
+      return {0.1f, 0.2f, 0.7f};
+    }
+  };
+  auto backend = std::make_shared<FakeBackend>();
+  GgufLogitsRunner runner(backend);
+  NamedTensor input;
+  input.name = "input_ids";
+  input.elementType = TensorElementType::Int64;
+  input.shape = {3};
+  input.payload.resize(3 * sizeof(std::int64_t));
+  const std::int64_t tokens[] = {7, 8, 9};
+  std::memcpy(input.payload.data(), tokens, sizeof(tokens));
+  RoleExecutionContext context;
+  TensorBundle bundle;
+  bundle.name = "input_ids";
+  bundle.payload = encodeTensorBundle({input});
+  bundle.expectedBytes = bundle.payload.size();
+  context.inputsByScope["tokens"] = bundle;
+  const auto outputs = runner.run(context);
+  BOOST_REQUIRE_EQUAL(outputs.count("logits"), 1u);
+  const auto decodedOutput = decodeTensorBundle(outputs.at("logits").payload);
+  BOOST_REQUIRE_EQUAL(decodedOutput.size(), 1u);
+  BOOST_CHECK_EQUAL(decodedOutput[0].shape.at(0), 3);
+  const auto* values = reinterpret_cast<const float*>(decodedOutput[0].payload.data());
+  BOOST_CHECK_CLOSE(values[2], 0.7f, 0.001f);
+  BOOST_CHECK_EQUAL(backend->seen.size(), 3u);
+  BOOST_CHECK_EQUAL(backend->seen[1], 8);
+
+  RoleExecutionContext empty;
+  BOOST_CHECK_THROW(runner.run(empty), std::runtime_error);
+}
+
+BOOST_AUTO_TEST_CASE(ProcessBackendReadsLogitsFile)
+{
+  TempDirectory directory;
+  const auto runner = directory.path("fake-runner.sh");
+  {
+    std::ofstream script(runner);
+    BOOST_REQUIRE(script);
+    script << "#!/bin/sh\n"
+              "out=\"\"\n"
+              "while [ $# -gt 0 ]; do\n"
+              "  if [ \"$1\" = \"--logits-out\" ]; then out=\"$2\"; fi\n"
+              "  shift\n"
+              "done\n"
+              "[ -n \"$out\" ] || exit 3\n"
+              "printf '\\000\\000\\200?\\000\\000\\000@\\000\\000@@' > \"$out\"\n";
+  }
+  std::filesystem::permissions(runner, std::filesystem::perms::owner_exec |
+    std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+    std::filesystem::perm_options::add);
+  const auto model = directory.path("fake.gguf");
+  writeFile(model, makeShard({kGate}));
+  GgufProcessBackend backend(runner.string(), model.string(), 1, 0);
+  const auto values = backend.logits({1, 2, 3});
+  BOOST_REQUIRE_EQUAL(values.size(), 3u);
+  BOOST_CHECK_CLOSE(values[0], 1.0f, 0.001f);
+  BOOST_CHECK_CLOSE(values[1], 2.0f, 0.001f);
+  BOOST_CHECK_CLOSE(values[2], 3.0f, 0.001f);
+}
+
+BOOST_AUTO_TEST_CASE(ProcessBackendRegistersInTheRunnerFactory)
+{
+  TempDirectory directory;
+  const auto runnerPath = directory.path("fake-runner.sh");
+  {
+    std::ofstream script(runnerPath);
+    BOOST_REQUIRE(script);
+    script << "#!/bin/sh\n"
+              "out=\"\"\n"
+              "while [ $# -gt 0 ]; do\n"
+              "  if [ \"$1\" = \"--logits-out\" ]; then out=\"$2\"; fi\n"
+              "  shift\n"
+              "done\n"
+              "[ -n \"$out\" ] || exit 3\n"
+              "printf '\\000\\000\\200?\\000\\000\\000@\\000\\000@@' > \"$out\"\n";
+  }
+  std::filesystem::permissions(runnerPath, std::filesystem::perms::owner_exec |
+    std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+    std::filesystem::perm_options::add);
+  const auto modelPath = directory.path("fake.gguf");
+  writeFile(modelPath, makeShard({kGate}));
+  RegistryNativeModelRunnerFactory factory;
+  registerGgufProcessBackend(factory);
+  NativeModelRunnerSpec spec;
+  spec.backend = "gguf-llama-process";
+  spec.metadata = {{"gguf_runner", runnerPath.string()},
+                   {"gguf_model", modelPath.string()},
+                   {"gguf_threads", "1"},
+                   {"gguf_gpu_layers", "0"}};
+  const auto runner = factory.create(spec);
+  BOOST_REQUIRE(runner != nullptr);
+  NamedTensor input;
+  input.name = "input_ids";
+  input.elementType = TensorElementType::Int64;
+  input.shape = {3};
+  input.payload.resize(3 * sizeof(std::int64_t));
+  const std::int64_t tokens[] = {1, 2, 3};
+  std::memcpy(input.payload.data(), tokens, sizeof(tokens));
+  RoleExecutionContext context;
+  TensorBundle bundle;
+  bundle.name = "input_ids";
+  bundle.payload = encodeTensorBundle({input});
+  bundle.expectedBytes = bundle.payload.size();
+  context.inputsByScope["tokens"] = bundle;
+  const auto outputs = runner->run(context);
+  BOOST_REQUIRE_EQUAL(outputs.count("logits"), 1u);
+}
+
+BOOST_AUTO_TEST_CASE(GgufBackendCanBeDescribedByAServiceManifest)
+{
+  std::istringstream manifest(R"({
+    "services": [{
+      "name": "/Spec273/Backbone",
+      "artifacts": [{
+        "role": "/Role/GGUF",
+        "kind": "PIPELINE_RANGE",
+        "backend": "gguf-llama-process",
+        "path": "/tmp/model.gguf",
+        "metadata": {
+          "gguf_runner": "/tmp/ndnsf-di-gguf-runner",
+          "gguf_model": "/tmp/model.gguf",
+          "gguf_threads": "8",
+          "token_input": "input_ids",
+          "logits_output": "logits"
+        }
+      }]
+    }]
+  })");
+  const auto specs = nativeModelRunnerSpecsForServiceManifestFromJson(
+    manifest, "/Spec273/Backbone");
+  BOOST_REQUIRE_EQUAL(specs.size(), 1u);
+  BOOST_CHECK_EQUAL(specs[0].backend, "gguf-llama-process");
+  BOOST_CHECK_EQUAL(specs[0].metadata.at("gguf_runner"), "/tmp/ndnsf-di-gguf-runner");
+  BOOST_CHECK_EQUAL(specs[0].metadata.at("gguf_model"), "/tmp/model.gguf");
+  BOOST_CHECK_EQUAL(specs[0].metadata.at("logits_output"), "logits");
+}
+
+BOOST_AUTO_TEST_CASE(GgufProcessBackendRejectsInvalidFactoryInputs)
+{
+  TempDirectory directory;
+  RegistryNativeModelRunnerFactory factory;
+  registerGgufProcessBackend(factory);
+  NativeModelRunnerSpec missing;
+  missing.backend = "gguf-llama-process";
+  BOOST_CHECK_THROW(factory.create(missing), std::runtime_error);
+  NativeModelRunnerSpec invalid;
+  invalid.backend = "gguf-llama-process";
+  invalid.metadata = {{"gguf_runner", directory.path("missing-runner").string()},
+                      {"gguf_model", directory.path("missing-model").string()}};
+  BOOST_CHECK_THROW(factory.create(invalid), std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(ServeBackendKeepsOneProtocolProcess)
+{
+  TempDirectory directory;
+  const auto runner = directory.path("fake-server.py");
+  {
+    std::ofstream script(runner);
+    BOOST_REQUIRE(script);
+    script << "#!/usr/bin/env python3\n"
+              "import struct, sys\n"
+              "for line in sys.stdin:\n"
+              "    if not line.strip(): continue\n"
+              "    sys.stdout.buffer.write(struct.pack('<I', 3))\n"
+              "    sys.stdout.buffer.write(struct.pack('<3f', 1.0, 2.0, 3.0))\n"
+              "    sys.stdout.buffer.flush()\n";
+  }
+  std::filesystem::permissions(runner, std::filesystem::perms::owner_exec |
+    std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+    std::filesystem::perm_options::add);
+  const auto model = directory.path("fake.gguf");
+  writeFile(model, makeShard({kGate}));
+  GgufServeBackend backend(runner.string(), model.string(), 1, 0);
+  const auto first = backend.logits({1, 2, 3});
+  const auto second = backend.logits({4, 5});
+  BOOST_REQUIRE_EQUAL(first.size(), 3u);
+  BOOST_CHECK_CLOSE(first[2], 3.0f, 0.001f);
+  BOOST_CHECK_EQUAL(second.size(), 3u);
+}
+
+BOOST_AUTO_TEST_CASE(ServeBackendRegistersInTheFactory)
+{
+  TempDirectory directory;
+  const auto runnerPath = directory.path("fake-server.py");
+  {
+    std::ofstream script(runnerPath);
+    BOOST_REQUIRE(script);
+    script << "#!/usr/bin/env python3\n"
+              "import struct, sys\n"
+              "for line in sys.stdin:\n"
+              "    if not line.strip(): continue\n"
+              "    sys.stdout.buffer.write(struct.pack('<I', 3))\n"
+              "    sys.stdout.buffer.write(struct.pack('<3f', 1.0, 2.0, 3.0))\n"
+              "    sys.stdout.buffer.flush()\n";
+  }
+  std::filesystem::permissions(runnerPath, std::filesystem::perms::owner_exec |
+    std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+    std::filesystem::perm_options::add);
+  const auto modelPath = directory.path("fake.gguf");
+  writeFile(modelPath, makeShard({kGate}));
+  RegistryNativeModelRunnerFactory factory;
+  registerGgufServeBackend(factory);
+  NativeModelRunnerSpec spec;
+  spec.backend = "gguf-llama-serve";
+  spec.metadata = {{"gguf_runner", runnerPath.string()},
+                   {"gguf_model", modelPath.string()},
+                   {"gguf_threads", "1"},
+                   {"gguf_gpu_layers", "0"}};
+  const auto runner = factory.create(spec);
+  BOOST_REQUIRE(runner != nullptr);
+  NamedTensor input;
+  input.name = "input_ids";
+  input.elementType = TensorElementType::Int64;
+  input.shape = {2};
+  input.payload.resize(2 * sizeof(std::int64_t));
+  const std::int64_t tokens[] = {1, 2};
+  std::memcpy(input.payload.data(), tokens, sizeof(tokens));
+  RoleExecutionContext context;
+  TensorBundle bundle;
+  bundle.name = "input_ids";
+  bundle.payload = encodeTensorBundle({input});
+  bundle.expectedBytes = bundle.payload.size();
+  context.inputsByScope["tokens"] = bundle;
+  BOOST_CHECK_EQUAL(runner->run(context).count("logits"), 1u);
+}
+
+BOOST_AUTO_TEST_CASE(ServeBackendBoundsContextAndSurvivesSiblingDestruction)
+{
+  TempDirectory directory;
+  const auto runner = directory.path("fake-server-context.py");
+  {
+    std::ofstream script(runner);
+    BOOST_REQUIRE(script);
+    script << "#!/usr/bin/env python3\n"
+              "import struct, sys\n"
+              "for line in sys.stdin:\n"
+              "    if not line.strip(): continue\n"
+              "    sys.stdout.buffer.write(struct.pack('<I', 3))\n"
+              "    sys.stdout.buffer.write(struct.pack('<3f', 1.0, 2.0, 3.0))\n"
+              "    sys.stdout.buffer.flush()\n";
+  }
+  std::filesystem::permissions(runner, std::filesystem::perms::owner_exec |
+    std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+    std::filesystem::perm_options::add);
+  const auto model = directory.path("fake.gguf");
+  writeFile(model, makeShard({kGate}));
+  auto first = std::make_unique<GgufServeBackend>(runner.string(), model.string(), 1, 0, 2);
+  auto second = std::make_unique<GgufServeBackend>(runner.string(), model.string(), 1, 0, 4);
+  BOOST_CHECK_THROW(first->logits({1, 2, 3}), std::runtime_error);
+  BOOST_CHECK_EQUAL(first->logits({1, 2}).size(), 3u);
+  first.reset();
+  BOOST_CHECK_EQUAL(second->logits({1, 2, 3, 4}).size(), 3u);
+}
+
+BOOST_AUTO_TEST_CASE(BrokenServeBackendIsPoisonedAfterFirstFailure)
+{
+  TempDirectory directory;
+  const auto runner = directory.path("dead-server.py");
+  {
+    std::ofstream script(runner);
+    BOOST_REQUIRE(script);
+    script << "#!/usr/bin/env python3\n"
+              "import sys\n"
+              "sys.exit(0)\n";
+  }
+  std::filesystem::permissions(runner, std::filesystem::perms::owner_exec |
+    std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+    std::filesystem::perm_options::add);
+  const auto model = directory.path("fake.gguf");
+  writeFile(model, makeShard({kGate}));
+  GgufServeBackend backend(runner.string(), model.string(), 1, 0, 4);
+  BOOST_CHECK_THROW(backend.logits({1, 2}), std::runtime_error);
+  BOOST_CHECK_THROW(backend.logits({3, 4}), std::runtime_error);
+}
+
+BOOST_AUTO_TEST_CASE(HalfResponseServeBackendIsPoisoned)
+{
+  TempDirectory directory;
+  const auto runner = directory.path("half-server.py");
+  {
+    std::ofstream script(runner);
+    BOOST_REQUIRE(script);
+    script << "#!/usr/bin/env python3\n"
+              "import sys, time\n"
+              "sys.stdout.buffer.write(b'\\x02\\x00')\n"
+              "sys.stdout.buffer.flush()\n"
+              "time.sleep(0.3)\n"
+              "sys.exit(0)\n";
+  }
+  std::filesystem::permissions(runner, std::filesystem::perms::owner_exec |
+    std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+    std::filesystem::perm_options::add);
+  const auto model = directory.path("fake.gguf");
+  writeFile(model, makeShard({kGate}));
+  GgufServeBackend backend(runner.string(), model.string(), 1, 0, 4);
+  try {
+    backend.logits({1, 2});
+    BOOST_ERROR("half response did not fail");
+  } catch (const std::runtime_error& error) {
+    BOOST_CHECK_EQUAL(std::string(error.what()), "GGUF_SERVE_COUNT");
+  }
+  try {
+    backend.logits({3, 4});
+    BOOST_ERROR("poisoned backend did not fail");
+  } catch (const std::runtime_error& error) {
+    BOOST_CHECK_EQUAL(std::string(error.what()), "GGUF_SERVE_POISONED");
+  }
+}
+
+BOOST_AUTO_TEST_CASE(ServeBackendTimesOutAndPoisons)
+{
+  TempDirectory directory;
+  const auto runner = directory.path("slow-server.py");
+  {
+    std::ofstream script(runner);
+    BOOST_REQUIRE(script);
+    script << "#!/usr/bin/env python3\n"
+              "import time\n"
+              "time.sleep(1.0)\n";
+  }
+  std::filesystem::permissions(runner, std::filesystem::perms::owner_exec |
+    std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+    std::filesystem::perm_options::add);
+  const auto model = directory.path("fake.gguf");
+  writeFile(model, makeShard({kGate}));
+  GgufServeBackend backend(runner.string(), model.string(), 1, 0, 4, 100);
+  try {
+    backend.logits({1});
+    BOOST_ERROR("timeout was not reported");
+  } catch (const std::runtime_error& error) {
+    BOOST_CHECK_EQUAL(std::string(error.what()), "GGUF_SERVE_TIMEOUT");
+  }
+  BOOST_CHECK_THROW(backend.logits({2}), std::runtime_error);
+}
+
+BOOST_AUTO_TEST_CASE(ConcurrentExpertAcquiresCoalesceToOneRead)
+{
+  TempDirectory directory;
+  const auto path = directory.path("concurrent.gguf");
+  writeFile(path, makeShard({{"blk.0.ffn_gate_exps.weight", {256, 2, 4},
+                             static_cast<std::uint32_t>(GgufTensorType::IQ2_XXS), 0}},
+                            false, 3, 1024));
+  const auto index = nativeReadGgufShardIndex(path);
+  GgufExpertCache cache(path, index, 4096);
+  std::vector<GgufExpertCache::Lease> leases(8);
+  std::vector<std::thread> threads;
+  for (std::size_t index = 0; index < leases.size(); ++index)
+    threads.emplace_back([&, index] {
+      leases[index] = cache.acquire("blk.0.ffn_gate_exps.weight", 0);
+    });
+  for (auto& thread : threads) thread.join();
+  for (const auto& lease : leases) {
+    BOOST_REQUIRE(lease != nullptr);
+    BOOST_CHECK_EQUAL(lease->size(), 132u);
+  }
+  const auto stats = cache.stats();
+  BOOST_CHECK_EQUAL(stats.misses, 1u);
+  BOOST_CHECK_EQUAL(stats.hits, static_cast<std::uint64_t>(leases.size() - 1));
+}
+
+BOOST_AUTO_TEST_CASE(ExpertSupplyServesNvmeHostAndDeviceTiers)
+{
+  struct FakeDevice final : GgufExpertDevice
+  {
+    std::size_t uploads = 0;
+    GgufExpertBytes upload(const std::vector<std::uint8_t>& bytes) override
+    {
+      ++uploads;
+      return std::make_shared<const std::vector<std::uint8_t>>(bytes);
+    }
+  };
+  TempDirectory directory;
+  const auto path = directory.path("supply.gguf");
+  writeFile(path, makeShard({{"blk.0.ffn_gate_exps.weight", {256, 2, 4},
+                             static_cast<std::uint32_t>(GgufTensorType::IQ2_XXS), 0}},
+                            false, 3, 1024));
+  const auto index = nativeReadGgufShardIndex(path);
+  {
+    std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+    BOOST_REQUIRE(file);
+    for (std::uint64_t expert = 0; expert < 4; ++expert) {
+      file.seekp(static_cast<std::streamoff>(index.dataOffset + expert * 132));
+      const auto fill = static_cast<char>('A' + expert);
+      file.write(&fill, 1);
+    }
+  }
+  GgufExpertCache cache(path, index, 4096);
+  auto device = std::make_shared<FakeDevice>();
+  GgufExpertSupply supply(path, index, cache, device);
+  const auto nvme = supply.acquire("blk.0.ffn_gate_exps.weight", 1,
+                                   GgufExpertTier::NVME);
+  const auto host = supply.acquire("blk.0.ffn_gate_exps.weight", 1,
+                                   GgufExpertTier::HOST);
+  const auto deviceBytes = supply.acquire("blk.0.ffn_gate_exps.weight", 1,
+                                          GgufExpertTier::DEVICE);
+  BOOST_REQUIRE(nvme && host && deviceBytes);
+  BOOST_CHECK_EQUAL((*nvme)[0], 'B');
+  BOOST_CHECK_EQUAL_COLLECTIONS(nvme->begin(), nvme->end(),
+                                host->begin(), host->end());
+  BOOST_CHECK_EQUAL_COLLECTIONS(nvme->begin(), nvme->end(),
+                                deviceBytes->begin(), deviceBytes->end());
+  BOOST_CHECK_EQUAL(device->uploads, 1u);
+}
+
+BOOST_AUTO_TEST_CASE(ServeBackendCancelUnblocksARequest)
+{
+  TempDirectory directory;
+  const auto runner = directory.path("sleep-server.py");
+  {
+    std::ofstream script(runner);
+    BOOST_REQUIRE(script);
+    script << "#!/usr/bin/env python3\n"
+              "import time\n"
+              "time.sleep(5.0)\n";
+  }
+  std::filesystem::permissions(runner, std::filesystem::perms::owner_exec |
+    std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+    std::filesystem::perm_options::add);
+  const auto model = directory.path("fake.gguf");
+  writeFile(model, makeShard({kGate}));
+  GgufServeBackend backend(runner.string(), model.string(), 1, 0, 4, 0);
+  std::exception_ptr failure;
+  std::thread request([&] {
+    try {
+      backend.logits({1});
+    } catch (...) {
+      failure = std::current_exception();
+    }
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  backend.cancel();
+  request.join();
+  BOOST_CHECK(failure != nullptr);
+  BOOST_CHECK_THROW(backend.logits({2}), std::runtime_error);
+}
+
+BOOST_AUTO_TEST_CASE(MaterialIndexFileReopensAndRejectsTampering)
+{
+  TempDirectory directory;
+  const auto shardPath = directory.path("model-00001-of-00006.gguf");
+  writeFile(shardPath, makeShard({kGate, kEngram}));
+  const auto indexPath = directory.path("material-index.json");
+  const auto json = nativeGgufMaterialIndexJson({shardPath});
+  std::ofstream(indexPath, std::ios::binary) << json;
+
+  const auto reopened = nativeReadGgufMaterialIndexFile(indexPath);
+  BOOST_REQUIRE_EQUAL(reopened.size(), 1u);
+  BOOST_CHECK_EQUAL(reopened[0].tensors.size(), 2u);
+
+  auto tampered = json;
+  const auto bytePosition = tampered.find("\"bytes\":132");
+  BOOST_REQUIRE(bytePosition != std::string::npos);
+  tampered.replace(bytePosition, std::string("\"bytes\":132").size(), "\"bytes\":131");
+  std::ofstream(indexPath, std::ios::binary | std::ios::trunc) << tampered;
+  BOOST_CHECK_THROW(nativeReadGgufMaterialIndexFile(indexPath), std::runtime_error);
+
+  // Restore a valid index, then change the shard bytes; its digest must fail.
+  std::ofstream(indexPath, std::ios::binary | std::ios::trunc) << json;
+  std::ofstream(shardPath, std::ios::binary | std::ios::app) << "x";
+  BOOST_CHECK_THROW(nativeReadGgufMaterialIndexFile(indexPath), std::runtime_error);
+}
+
+BOOST_AUTO_TEST_CASE(PinnedMaterialRejectsChangedBlocksWhenTheTensorIsRead)
+{
+  constexpr std::uint64_t blockBytes = 1 << 20;
+  TempDirectory directory;
+  const auto path = directory.path("weights.gguf");
+  const auto manifest = directory.path("index.json");
+  writeFile(path, makeShard({{"routed.weight", {blockBytes}, 0, 0}},
+                            false, 3, 4 * blockBytes));
+  const auto canonical = nativeGgufMaterialIndexJson({path});
+  const auto pinned = ndnsf::di::nativePlanningDigest(canonical);
+  std::ofstream(manifest) << canonical;
+
+  auto legacy = ndnsf::di::nativeParseJson(canonical);
+  legacy["schema"] = "ndnsf-di-gguf-material-index-v1";
+  legacy.erase("blockBytes");
+  legacy.at("shards").at(0).erase("blockDigests");
+  const auto legacyText = ndnsf::di::nativeCanonicalJson(legacy);
+  const auto legacyPath = directory.path("legacy.json");
+  std::ofstream(legacyPath) << legacyText;
+  BOOST_CHECK(nativeReadGgufMaterialIndexFile(legacyPath).front().blockDigests.empty());
+  BOOST_CHECK_THROW(nativeOpenPinnedGgufMaterialIndexFile(
+    legacyPath, ndnsf::di::nativePlanningDigest(legacyText)), std::runtime_error);
+
+  const auto checked = nativeOpenPinnedGgufMaterialIndexFile(manifest, pinned);
+  BOOST_REQUIRE_EQUAL(checked.size(), 1u);
+  const auto& index = checked.front();
+  BOOST_REQUIRE_GE(index.blockDigests.size(), 3u);
+  const auto atBoundary = blockBytes - index.tensors.front().absoluteOffset - 1;
+  const auto expected = nativeReadGgufTensorRange(path, nativeReadGgufShardIndex(path),
+                                                "routed.weight", atBoundary, 2);
+  const auto actual = nativeReadGgufTensorRange(path, index, "routed.weight", atBoundary, 2);
+  BOOST_CHECK_EQUAL_COLLECTIONS(actual.begin(), actual.end(), expected.begin(), expected.end());
+
+  std::fstream shard(path, std::ios::binary | std::ios::in | std::ios::out);
+  shard.seekg(blockBytes);
+  char byte = 0;
+  shard.get(byte);
+  shard.seekp(blockBytes);
+  shard.put(byte ^ 1);
+  shard.close();
+
+  const auto reopened = nativeOpenPinnedGgufMaterialIndexFile(manifest, pinned);
+  BOOST_REQUIRE_EQUAL(reopened.size(), 1u);
+  BOOST_CHECK_EQUAL(nativeReadGgufTensorRange(path, reopened.front(),
+                                             "routed.weight", atBoundary, 1).front(),
+                    expected.front());
+  BOOST_CHECK_EXCEPTION(nativeReadGgufTensorRange(path, reopened.front(),
+                                                 "routed.weight", atBoundary, 2),
+    std::runtime_error, [](const std::runtime_error& error) {
+      return std::string(error.what()).rfind("GGUF_BLOCK_DIGEST_MISMATCH", 0) == 0;
+    });
+  BOOST_CHECK_THROW(nativeReadGgufMaterialIndexFile(manifest), std::runtime_error);
+
+  auto modified = ndnsf::di::nativeParseJson(canonical);
+  modified.at("shards").at(0).at("path") = "/missing/weights.gguf";
+  std::ofstream(manifest) << ndnsf::di::nativeCanonicalJson(modified);
+  BOOST_CHECK_EXCEPTION(nativeOpenPinnedGgufMaterialIndexFile(manifest, pinned),
+    std::runtime_error, [](const std::runtime_error& error) {
+      return std::string(error.what()).rfind("GGUF_INDEX_DIGEST_MISMATCH", 0) == 0;
+    });
+}
+
+BOOST_AUTO_TEST_CASE(EngramIndexBindsMetadataAndResumesWithTheSameRows)
+{
+  TempDirectory directory;
+  const auto shard = directory.path("metadata.gguf");
+  const auto manifest = directory.path("index.json");
+  Bytes header;
+  header.raw("GGUF");
+  header.u32(3);
+  header.u64(0);
+  header.u64(10);
+  const auto scalar = [&](const std::string& key, std::uint32_t number) {
+    header.string(key);
+    header.scalar(4, number);
+  };
+  const auto array = [&](const std::string& key, std::uint32_t type,
+                         std::initializer_list<std::uint64_t> values) {
+    header.string(key);
+    header.u32(9);
+    header.u32(type);
+    header.u64(values.size());
+    for (const auto value : values) {
+      if (type == 10)
+        header.u64(value);
+      else
+        header.u32(static_cast<std::uint32_t>(value));
+    }
+  };
+  scalar("deepseek41.block_count", 4);
+  scalar("deepseek41.ple.ngram_size", 4);
+  scalar("deepseek41.ple.heads_per_ngram", 1);
+  scalar("deepseek41.embedding_length_per_layer_input", 32);
+  scalar("deepseek41.engram.pad_token_id", 1);
+  array("deepseek41.ple.layers", 4, {1, 3});
+  array("deepseek41.ple.layer_multipliers", 10, {3, 5, 7, 11, 0x8000000000000017ULL, 17, 19, 23});
+  array("deepseek41.ple.head_offsets", 10, {0, 11, 24, 41, 52, 65});
+  array("deepseek41.ple.head_vocab_sizes", 10, {11, 13, 17, 11, 13, 17});
+  array(GGUF_ENGRAM_TOKEN_MAP, 5, {0, 2, 7, 0xffffffff, 4});
+  const auto lastMapValue = header.value.size() - 4;
+  while (header.value.size() % 32 != 0)
+    header.value.push_back(0);
+  writeFile(shard, header.value);
+  const auto json = nativeGgufMaterialIndexJson({shard});
+  std::ofstream(manifest) << json;
+  const auto pinned = nativeOpenPinnedGgufMaterialIndexFile(manifest, nativePlanningDigest(json));
+  const auto index = nativeReadGgufEngramIndex(pinned.front());
+  BOOST_CHECK_EQUAL(index.rowWidth(), 32u);
+  BOOST_CHECK_EQUAL(index.requiredTableRows(), 82u);
+  const std::vector<std::uint32_t> tokens = {2, 3, 4, 0};
+  const std::vector<std::uint32_t> first = {9, 15, 31, 1, 13, 27, 6, 19, 37, 9, 11, 36};
+  const std::vector<std::uint32_t> second = {48, 56, 77, 42, 55, 69, 46, 62, 81, 43, 59, 73};
+  BOOST_CHECK(index.rowIds(1, tokens) == first);
+  BOOST_CHECK(index.rowIds(3, tokens) == second);
+  const std::vector<std::uint32_t> resumed(second.end() - 3, second.end());
+  BOOST_CHECK(index.rowIds(3, {0}, {2, 3, 4}) == resumed);
+
+  const auto errorIs = [](const std::string& code) {
+    return [code](const std::runtime_error& error) {
+      return std::string(error.what()).rfind(code, 0) == 0;
+    };
+  };
+  BOOST_CHECK_EXCEPTION(index.rowIds(0, {2}), std::runtime_error, errorIs("GGUF_ENGRAM_LAYER"));
+  BOOST_CHECK_EXCEPTION(index.rowIds(1, {9}), std::runtime_error,
+    errorIs("GGUF_ENGRAM_TOKEN_RANGE"));
+  BOOST_CHECK_EXCEPTION(index.rowIds(1, {2}, tokens), std::runtime_error,
+    errorIs("GGUF_ENGRAM_HISTORY"));
+
+  header.value[lastMapValue] ^= 1;
+  writeFile(shard, header.value);
+  BOOST_CHECK_EXCEPTION(nativeReadGgufEngramIndex(pinned.front()), std::runtime_error,
+    errorIs("GGUF_BLOCK_DIGEST_MISMATCH"));
+}
+
+BOOST_AUTO_TEST_CASE(EngramRowsDecodeInRequestOrderAcrossAuthenticatedBlocks)
+{
+  constexpr std::size_t blockBytes = 1 << 20;
+  constexpr std::size_t rowWidth = 64;
+  constexpr std::size_t outputBudget = 3 * rowWidth * sizeof(float);
+  TempDirectory directory;
+  const auto shard = directory.path("engram.gguf");
+  const auto manifest = directory.path("index.json");
+  TensorSpec table{GGUF_ENGRAM_TABLE, {rowWidth, 2},
+                   static_cast<std::uint32_t>(GgufTensorType::IQ4_NL), 0};
+  const auto dataStart = makeShard({table}, false, 3, 0).size();
+  table.offset = blockBytes - dataStart - 32;
+  auto fixture = makeShard({table}, false, 3, blockBytes + 128);
+  const auto firstRow = dataStart + table.offset;
+  const auto block = [&](std::size_t offset, std::uint16_t scale, std::uint8_t packed) {
+    fixture[offset] = static_cast<std::uint8_t>(scale);
+    fixture[offset + 1] = static_cast<std::uint8_t>(scale >> 8);
+    std::fill_n(fixture.begin() + offset + 2, 16, packed);
+  };
+  block(firstRow, 0x3c00, 0xf0);
+  block(firstRow + 18, 0x3800, 0x89);
+  block(firstRow + 36, 0xc000, 0x80);
+  block(firstRow + 54, 0x0001, 0x1f);
+  writeFile(shard, fixture);
+  const auto seal = [&] {
+    const auto json = nativeGgufMaterialIndexJson({shard});
+    std::ofstream(manifest) << json;
+    return nativeOpenPinnedGgufMaterialIndexFile(manifest, nativePlanningDigest(json)).front();
+  };
+  const auto verified = seal();
+  const auto gathered = nativeReadGgufEngramRows(verified, {1, 0, 1}, outputBudget);
+  std::vector<float> expected;
+  for (const auto value : {254.f, -2.f, 113.f / (1 << 24), -104.f / (1 << 24),
+                           -127.f, 113.f, 6.5f, 0.5f,
+                           254.f, -2.f, 113.f / (1 << 24), -104.f / (1 << 24)})
+    expected.insert(expected.end(), 16, value);
+  BOOST_REQUIRE_EQUAL_COLLECTIONS(gathered.begin(), gathered.end(), expected.begin(), expected.end());
+
+  const auto errorIs = [](const std::string& code) {
+    return [code](const std::runtime_error& error) {
+      return std::string(error.what()).rfind(code, 0) == 0;
+    };
+  };
+  BOOST_CHECK_EXCEPTION(nativeReadGgufEngramRows(nativeReadGgufShardIndex(shard), {0}, outputBudget),
+    std::runtime_error, errorIs("GGUF_ENGRAM_UNVERIFIED_SHARD"));
+  BOOST_CHECK_EXCEPTION(nativeReadGgufEngramRows(verified, {2}, outputBudget),
+    std::runtime_error, errorIs("GGUF_ENGRAM_ROW_RANGE"));
+  BOOST_CHECK_EXCEPTION(nativeReadGgufEngramRows(verified, {0, 1, 0}, outputBudget - 1),
+    std::runtime_error, errorIs("GGUF_ENGRAM_OUTPUT_BUDGET"));
+  int checks = 0;
+  BOOST_CHECK_EXCEPTION(nativeReadGgufEngramRows(verified, {0, 1}, outputBudget, [&] {
+    if (++checks == 3) throw std::runtime_error("fixture cancelled");
+  }), std::runtime_error, errorIs("fixture cancelled"));
+
+  fixture[blockBytes] ^= 1;
+  writeFile(shard, fixture);
+  BOOST_CHECK_EXCEPTION(nativeReadGgufEngramRows(verified, {0}, outputBudget),
+    std::runtime_error, errorIs("GGUF_BLOCK_DIGEST_MISMATCH"));
+  fixture[blockBytes] ^= 1;
+  block(firstRow + 18, 0x7c00, 0x89);
+  writeFile(shard, fixture);
+  BOOST_CHECK_EXCEPTION(nativeReadGgufEngramRows(seal(), {0}, outputBudget),
+    std::runtime_error, errorIs("GGUF_ENGRAM_SCALE"));
+}
+
+BOOST_AUTO_TEST_CASE(TensorBytesRejectsNonBlockShapes)
+{
+  BOOST_CHECK_THROW(nativeGgufTensorBytes(GgufTensorType::IQ2_XXS, {128}),
+                    std::runtime_error);
+  BOOST_CHECK_THROW(nativeGgufTensorBytes(GgufTensorType::IQ4_NL, {31}),
+                    std::runtime_error);
+  BOOST_CHECK_EQUAL(nativeGgufTensorBytes(GgufTensorType::F32, {2, 3}), 24u);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+} // namespace
+} // namespace ndnsf::di::deepseek

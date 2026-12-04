@@ -307,6 +307,7 @@ if ! boundary_json=$(python3 "$boundary_validator" --definition "$definition"); 
   exit 4
 fi
 runtime_layout=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("runtimeLayout", ""))' "$boundary_json")
+gguf_index=$(python3 -c 'import json,sys; print(int(json.loads(sys.argv[1]).get("ggufMaterialIndex") is True))' "$boundary_json")
 if [ "$build_only" = 1 ] && [ "$runtime_layout" != installed-v1 ]; then
   echo LOCAL_SIF_BUILD_ONLY_REQUIRES_INSTALLED_LAYOUT >&2
   exit 4
@@ -474,9 +475,10 @@ fi
 # Read the installed receipts and payload from the packed image. The host
 # verifies the bytes without extracting them or starting a Python runtime in
 # the SIF. Keep the same check for normal builds and retained-rootfs repacks.
+gguf_cuda=0
 if [ "$runtime_layout" = installed-v1 ]; then
 runtime_exec=("$apptainer_bin" exec --cleanenv --containall --no-mount home,cwd,hostfs,bind-paths "$partial")
-python3 - "$source_seal_sha256" "$base_sif_sha256" "${runtime_exec[@]}" <<'PY'
+gguf_cuda=$(python3 - "$source_seal_sha256" "$base_sif_sha256" "$gguf_index" "${runtime_exec[@]}" <<'PY'
 import hashlib
 import json
 from pathlib import PurePosixPath
@@ -485,7 +487,7 @@ import sys
 import tarfile
 import tempfile
 
-source_sha, base_sha, *runtime = sys.argv[1:]
+source_sha, base_sha, gguf_index, *runtime = sys.argv[1:]
 prefix = "/opt/ndnsf-di/current"
 site = "/opt/venv/lib/python3.10/site-packages"
 
@@ -552,6 +554,14 @@ def verify_files(inventory, roots, *, follow_links=False):
 installed = {path: row["installed"] for path, row in ledger["files"].items()}
 require(installed and all(item["runtimePath"] in installed for item in metadata["artifacts"]),
         "missing installed artifacts")
+if gguf_index == "1":
+    path = prefix + "/bin/ndnsf-di-gguf-index"
+    row = installed.get(path, {})
+    receipts = [item for item in metadata["artifacts"] if item.get("runtimePath") == path]
+    require(row.get("kind") == "file" and row.get("mode", 0) & 0o111 and len(receipts) == 1
+            and receipts[0].get("name") == "ggufMaterialIndex"
+            and receipts[0].get("finalSha256") == "sha256:" + row["sha256"],
+            "missing or unsealed GGUF index executable")
 verify_files(installed, (prefix + "/", site + "/"))
 
 require(sdk_inventory["schema"] == "ndnsf-base-sdk-v1" and sdk_inventory["artifacts"],
@@ -567,7 +577,35 @@ ort_links = sdk_inventory.get("onnxRuntimeCpp", {}).get("symlinks", {})
 if ort_links:
     verify_files({path: {"kind": "symlink", "target": target}
                   for path, target in ort_links.items()}, ("/opt/onnxruntime/",))
+if "ggmlCuda" in sdk_inventory:
+    root = "/opt/ndn-base/ggml/"
+    links = sdk_inventory["ggmlCuda"]["symlinks"]
+    if links:
+        verify_files({root + path: {"kind": "symlink", "target": target}
+                      for path, target in links.items()}, (root,))
+    runtime_links = sdk_inventory["ggmlCuda"].get("runtimeSymlinks", {})
+    if runtime_links:
+        verify_files({path: {"kind": "symlink", "target": target}
+                      for path, target in runtime_links.items()}, ("/opt/ndn-base/lib/",))
+    artifacts = {row.get("name"): row for row in metadata["artifacts"]}
+    for name in ("provider", "distributedInference", "ggufExpertProbe"):
+        row = artifacts.get(name, {})
+        libraries = {path: sha for path, sha in row.get("dependencies", {}).items()
+                     if PurePosixPath(path).name.startswith("libggml-cuda.so")}
+        require(len(libraries) == 1 and all(path.startswith(root + "lib/") and
+                "sha256:" + sdk_inventory["artifacts"].get(path, "") == sha
+                for path, sha in libraries.items()), "unsealed GGML CUDA linkage: " + name)
+    probe = prefix + "/bin/ndnsf-di-gguf-expert-probe"
+    row = installed.get(probe, {})
+    require(row.get("kind") == "file" and row.get("mode", 0) & 0o111
+            and artifacts["ggufExpertProbe"]["runtimePath"] == probe
+            and artifacts["ggufExpertProbe"]["finalSha256"] == "sha256:" + row["sha256"],
+            "missing or unsealed GGUF expert probe")
+    print("1")
+else:
+    print("0")
 PY
+)
 
 # Start installed C++ entry points with the actual packed environment. These
 # commands exercise loader and CLI startup; inference qualification is separate.
@@ -578,6 +616,22 @@ PY
     --pwd / --home "$smoke_home:/home/ndnsf-smoke" "$partial")
   "${native_exec[@]}" /opt/ndnsf-di/current/bin/DI_NativeRequester --help
   "${native_exec[@]}" /opt/ndnsf-di/current/bin/DI_NativeArtifactAuthority --help
+  if [ "$gguf_cuda" = 1 ]; then
+    "${native_exec[@]}" /opt/ndnsf-di/current/bin/ndnsf-di-gguf-expert-probe --cuda-link-check
+  fi
+  if [ "$gguf_index" = 1 ]; then
+    # One aligned GGUF v3 header with no tensors or metadata exercises the
+    # native parser, file digest and fresh-process reopen in the packed image.
+    printf 'GGUF\003\000\000\000' > "$smoke_home/material.gguf"
+    head -c 24 /dev/zero >> "$smoke_home/material.gguf"
+    index=/opt/ndnsf-di/current/bin/ndnsf-di-gguf-index
+    "${native_exec[@]}" "$index" /home/ndnsf-smoke/material.gguf > "$smoke_home/material-index.json"
+    if [ "$("${native_exec[@]}" "$index" --verify /home/ndnsf-smoke/material-index.json)" != \
+        '{"ok":true,"shards":1}' ]; then
+      echo LOCAL_SIF_GGUF_REOPEN_FAILED >&2
+      exit 4
+    fi
+  fi
 )
 fi
 
@@ -605,7 +659,7 @@ python3 - "$record_partial" "$definition" "$definition_sha256" "$source_seal" \
   "$apptainer_bin" "$apptainer_sha256" "$boundary_json" \
   "$source_validation_json" "$host_gate_json" "$spec175_input_preflight_json" \
   "$spec175_preflight_json" "$build_only" "$resume_final_rootfs" "$mksquashfs_args" \
-  "$checkpoint_record" "$checkpoint_record_sha256" "$original_definition" <<'PY'
+  "$checkpoint_record" "$checkpoint_record_sha256" "$original_definition" "$gguf_cuda" <<'PY'
 import hashlib
 import json
 import os
@@ -617,7 +671,7 @@ import sys
  apptainer_bin, apptainer_sha, boundary_json, source_validation_json,
  host_gate_json, spec175_input_preflight_json,
  spec175_preflight_json, build_only, resume_final_rootfs, mksquashfs_args,
- checkpoint_record, checkpoint_record_sha256, original_definition) = sys.argv[1:]
+ checkpoint_record, checkpoint_record_sha256, original_definition, gguf_cuda) = sys.argv[1:]
 build_input = {
     "definition": {"path": definition, "sha256": "sha256:" + definition_sha},
     "method": "local-apptainer-definition",
@@ -662,6 +716,8 @@ body = {
     "containerNativeBuild": json.loads(boundary_json),
     "tigerAction": "NOT_AUTHORIZED" if build_only == '1' else "verify-hash-and-execute-only",
 }
+if gguf_cuda == '1':
+    body['containerNativeBuild']['ggufCudaSdk'] = True
 body["recordDigest"] = "sha256:" + hashlib.sha256(
     json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 with open(path, "x", encoding="utf-8") as stream:

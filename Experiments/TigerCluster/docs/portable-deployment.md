@@ -73,6 +73,9 @@ oracle 和清理；准备时间按材料量与实测速率估计，用真实就�
 | source | 请求中准备源模型；以实际 native 分支和提交回执判断是否完成发布，不能从 journal 字段推断 |
 | source-cache | 已支持的显式推理模式，以摘要核验的文件缓存替代模型网络获取；不证明 Repo 分发通过 |
 
+GGUF 预置权重使用 `DEEPSEEK_V41_GGUF` catalog 的原生 source 路径。按模型配方封存物料，
+将各 Provider 的角色和预置分片目录写入部署配置，逐段检查后运行。[1017 GGUF 部署配方](../../recipes/deepseek-v41-flash-1017-gguf.md#provider-pipeline-material-configuration)
+
 prepare 不运行 Provider 推理。journal ready、文件存在或对象总数，都不能证明
 当前 handle 对应的精确版本已在本次 Repo 中提交。存储修改先用生产读 API 做跨实例/重启读回。
 model/quantization 改变时同步 catalog、Authority source/initializer/profile 和权限范围；
@@ -282,3 +285,41 @@ down/recovery 绑定原job/node/boot及进程身份；拿不到原节点审计�
 关闭且证据已归档后，按精确路径 allowlist 回收旧SIF、闲置构建/传输副本和过期缓存。
 保留最新合格且仍被引用的模型、Repo、私有状态、运行目录与调查子集；检查进程、mount、锁、
 symlink和文件身份。不得 blanket rm /var/tmp，也不得修改系统swap来让实验通过。
+
+## 8. 本地与 Tiger 的方案选择（T52 经验）
+
+先按真实资源选择执行位置，再谈实验方案：
+
+- 本地 CPU/MiniNDN 适合 toy、0.6B/4B、索引/渲染/小夹具；**只有在本地
+  RAM/磁盘能容纳完整工作集时才在本机跑对应规模**。不能因为模型放在
+  `/project` 就默认本机能跑全量。
+- 本次 1017 全量的输入是 248,834,257,920 B；T52 独立 CPU 参考实测峰值
+  RSS 约 135 GB，单节点 staging 分别为 189.9 GB 和 138.2 GB。双 RTX 6000 /
+  RTX 5000 全量布局要求两个非 DRAIN 节点各一张 GPU、每节点 64 GiB 主机内存。
+- 本地优先做确定性、无 GPU 的检查；全量 staging、CUDA 数值和跨节点 PP 放到
+  Tiger。不要为省 Tiger 时间把全量工作塞进本机内存。
+- 本机能跑通 render、索引、小模型或 CPU 逻辑，不等于全量候选通过；反之，
+  Tiger 的真实 allocation 也不能替代本地快速失败检查。
+
+T52 重试时确认的工程边界：
+
+- `ReqNodeNotAvail`/`UnavailableNodes` 先查 `sinfo`、`scontrol show node`
+  和目标节点是否 DRAIN；换 pending 节点或等维护状态解除，不要重复提交同一资源请求。
+- 大 SIF（本次约 4.7 GB）首次 `apptainer exec` 可能超过 30–60 秒；镜像 manifest
+  读取、`ndnsec` 初始化和资格检查必须使用显式较大、但仍有界的超时。不要用
+  放宽全部 timeout 掩盖确定性错误。
+- 源码 seal 的 workspace 归档必须保留原布局中的 **symlink 目标重复路径**
+  （例如 `packaging/ndnsf-di-container/jobs/...` 与
+  `Experiments/TigerCluster/jobs/...` 同时存在），不能只打 `git archive`
+  的普通文件。
+- GGML CUDA base 的构建记录在
+  `.../retry-ownership/base/build-record.json`，不是
+  `base-recovery-record.json`；用错目录会在构建前直接失败。
+- 同一个 deployment 处于 active/unknown 时不能直接 `cluster up`；先按原
+  deployment 执行 `cluster down` 并确认终态，再启动新 boot。
+- `sacct` 的持久连接超时会把作业标成失败/UNKNOWN；这是监控边界，不一定是
+  推理失败。保留首个实际失败点，同时用 `squeue`/节点审计确认真实终态。
+- overlay、热替换库、包装 `apptainer` 只可作为诊断，不能作为 T52 候选；
+  正式结果必须来自 source-sealed SIF、重建的 installed input 和新 render。
+- 全量首轮已观测到 layer-0 routed weights 约 3.2e-4 的差异；修复后仍需
+  重建 SIF 并重新运行 oracle，不能复用旧 SIF 的结果。

@@ -80,6 +80,10 @@ public:
     const NativeModelDescriptor& model, const NativeRequestControl& control) const;
 
 private:
+  friend struct NativeRequestCatalog;
+  NativeCanonicalPreparationCatalog(NativeInspectedModel model,
+    std::string candidateDigest, std::vector<NativeSelectionRoleV3> roles,
+    std::string recipeDigest, std::size_t maxPayloadBytes);
   friend class ModelPreparationCache;
   friend class NativeCanonicalCatalogTestAccess;
   friend struct DiPreparedModelTestAccess;

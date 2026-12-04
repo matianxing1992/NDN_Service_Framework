@@ -1063,6 +1063,87 @@ def test_filesystem_source_cache_rejects_inconsistent_inputs(ops, deployment, ba
         parser.load_deployment(write_config(root, config))
 
 
+def configure_gguf_paths(config, root):
+    config['actors'] = [row for row in config['actors'] if row['kind'] != 'repo']
+    config['network'].pop('repo_service')
+    requester = config['requester']
+    requester.pop('model_input')
+    index = root / 'material-index.json'
+    inventory = root / 'role-materials.json'
+    metadata = root / 'metadata-only'
+    metadata.mkdir()
+    for path in (index, inventory):
+        path.write_text('{}')
+    requester['catalog'] = {
+        'splitter': {'kind': 'DEEPSEEK_V41_GGUF'},
+        'source': {'gguf_material_index': str(index), 'gguf_role_index': str(inventory),
+                   'gguf_metadata_directory': str(metadata)},
+    }
+    roles = []
+    for actor in config['actors']:
+        if actor['kind'] != 'provider':
+            continue
+        role = 'Stage' + actor['id'][-1]
+        actor.setdefault('parameters', {})['roles'] = role
+        stage = root / ('shards-' + role)
+        stage.mkdir()
+        roles.append(dict(role=role, kind='gguf', backend='deepseek-v41-gguf-cpu',
+                          metadata=dict(ggufMaterialIndex=str(index), ggufRoleIndex=str(inventory),
+                                        ggufShardDirectory=str(stage))))
+    (root / 'manifest.json').write_text(json.dumps({'services': [
+        {'name': config['network']['service'], 'artifacts': roles}]}))
+    return index, inventory, metadata, roles
+
+
+@pytest.mark.parametrize('explicit_source', [False, True])
+def test_local_gguf_uses_native_requester_without_repo(ops, deployment, explicit_source):
+    parser, _ = ops
+    root, config = deployment
+    index, inventory, metadata, _ = configure_gguf_paths(config, root)
+    requester = config['requester']
+    if explicit_source:
+        requester['model_input'] = {'mode': 'source'}
+    requester['catalog']['source'] = dict(gguf_material_index=index.name, gguf_role_index=inventory.name,
+                                         gguf_metadata_directory=metadata.name)
+    frozen = parser.load_deployment(write_config(root, config))
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    actor = next(a for a in frozen['actors'] if a['kind'] == 'requester')
+    argv, _ = cluster._native_launch(frozen, actor, root,
+        {'boot_id': 'gguf-test', 'configuration_sha256': 'a' * 64})
+    assert argv == [str(root / 'release/bin/DI_NativeRequester'), '--config',
+                    str(root / 'requester.json')]
+    native = json.loads((root / 'requester.json').read_text())
+    assert native['catalog']['source'] == dict(gguf_material_index=str(index),
+        gguf_role_index=str(inventory), gguf_metadata_directory=str(metadata))
+    assert {'model_input', 'cache_compatibility', 'model_repository'}.isdisjoint(native)
+    assert all('cache-compatibility-source-dir' not in actor.get('parameters', {})
+               for actor in frozen['actors'])
+    assert not (root / 'private-model').exists()
+
+
+@pytest.mark.parametrize(('change', 'message'), [
+    ('repo', 'local GGUF requires source mode'),
+    ('stored', 'local GGUF requires source mode'),
+    ('onnx', 'local GGUF uses a material index'),
+    ('missing-index', 'gguf_role_index:required input is unavailable'),
+])
+def test_local_gguf_rejects_conflicting_model_inputs(ops, deployment, change, message):
+    parser, _ = ops
+    root, config = deployment
+    _, inventory, _, _ = configure_gguf_paths(config, root)
+    requester = config['requester']
+    if change == 'repo':
+        requester['model_repository'] = {}
+    elif change == 'stored':
+        requester['model_input'] = {'mode': 'stored'}
+    elif change == 'onnx':
+        requester['catalog']['source']['file'] = 'plan.json'
+    else:
+        inventory.unlink()
+    with pytest.raises(parser.DeploymentConfigError, match=message):
+        parser.load_deployment(write_config(root, config))
+
+
 def test_filesystem_source_cache_only_objects_are_writable_in_requester_container(node_container):
     config, _, _, capture, run = node_container
     cache = Path(config['model']['plan']).parent / 'shared-source'
@@ -1130,6 +1211,35 @@ def test_filesystem_source_cache_is_read_only_in_provider_container(node_contain
     assert result.returncode == 0, result.stderr
     argv = json.loads(capture.read_text())['argv']
     assert str(cache) + ':' + str(cache) + ':ro' in argv
+
+
+@pytest.mark.parametrize('actor_id', ['requester', 'p0', 'p1'])
+def test_local_gguf_mounts_each_native_roles_staged_inputs(node_container, actor_id):
+    config, _, _, capture, run = node_container
+    root = Path(config['model']['plan']).parent
+    index, inventory, metadata, roles = configure_gguf_paths(config, root)
+    result = run('--actor', actor_id)
+    assert result.returncode == 0, result.stderr
+    argv = json.loads(capture.read_text())['argv']
+    directories = [metadata, *(Path(row['metadata']['ggufShardDirectory']) for row in roles)]
+    selected = directories[['requester', 'p0', 'p1'].index(actor_id)]
+    for path in [index, inventory, selected]:
+        assert f'{path}:{path}:ro' in argv
+        assert f'{path}:{path}:rw' not in argv
+    for path in set(directories) - {selected}:
+        assert not any(token.startswith(str(path) + ':') for token in argv)
+
+
+def test_local_gguf_rejects_missing_staged_role_directory(node_container):
+    config, _, _, capture, run = node_container
+    root = Path(config['model']['plan']).parent
+    _, _, _, roles = configure_gguf_paths(config, root)
+    missing = Path(roles[1]['metadata']['ggufShardDirectory'])
+    missing.rmdir()
+    result = run('--actor', 'p1')
+    assert result.returncode != 0
+    assert 'CONTAINER_INPUT_DIRECTORY_MISSING:' + str(missing) in result.stderr
+    assert not capture.exists()
 
 
 @pytest.mark.parametrize('actor', ['requester', 'p0'])
@@ -3915,6 +4025,52 @@ def _write_tiger_record(root, record):
     (root / 'build-record.json').write_text(json.dumps(record))
 
 
+def test_slurm_gguf_requires_the_packaged_native_index(ops, deployment):
+    parser, _ = ops
+    root, config = deployment
+    _tiger_config(root, config)
+    index, inventory, metadata, _ = configure_gguf_paths(config, root)
+    path = write_config(root, config)
+    with pytest.raises(parser.DeploymentConfigError, match='requires the native index'):
+        parser.load_deployment(path)
+    record = json.loads((root / 'build-record.json').read_text())
+    record['containerNativeBuild']['ggufMaterialIndex'] = True
+    _write_tiger_record(root, record)
+    checked = parser.load_deployment(path)
+    assert checked['requester']['catalog']['source'] == {
+        'gguf_material_index': str(index), 'gguf_role_index': str(inventory),
+        'gguf_metadata_directory': str(metadata)}
+    config['requester']['catalog']['splitter']['resources_by_role'] = {
+        'Stage0': {'backends': ['deepseek-v41-gguf-cuda']}}
+    path = write_config(root, config)
+    with pytest.raises(parser.DeploymentConfigError, match='CUDA GGUF requires the linked GGML SDK'):
+        parser.load_deployment(path)
+    record['containerNativeBuild']['ggufCudaSdk'] = True
+    _write_tiger_record(root, record)
+    assert parser.load_deployment(path)['platform']['kind'] == 'slurm-apptainer'
+
+
+def test_slurm_gguf_staging_configuration_is_scoped_to_inference(ops, deployment):
+    parser, _ = ops
+    root, config = deployment
+    _tiger_config(root, config)
+    config['platform']['gguf_shard_source'] = '/project/model-1017'
+    with pytest.raises(parser.DeploymentConfigError, match='requires a GGUF inference deployment'):
+        parser.load_deployment(write_config(root, config))
+    configure_gguf_paths(config, root)
+    config['requester']['limits'] = dict(max_source_bytes=1 << 20)
+    record = json.loads((root / 'build-record.json').read_text())
+    record['containerNativeBuild']['ggufMaterialIndex'] = True
+    _write_tiger_record(root, record)
+    config['storage']['scratch_root'] = '/project/shared-scratch'
+    with pytest.raises(parser.DeploymentConfigError, match='allocation-local storage under /tmp'):
+        parser.load_deployment(write_config(root, config))
+    config['storage']['scratch_root'] = '/tmp/gguf-test-scratch'
+    checked = parser.load_deployment(write_config(root, config))
+    assert checked['platform']['gguf_shard_source'] == '/project/model-1017'
+    assert 'gguf_shard_source' not in parser.preparation_deployment(config)['platform']
+
+
 @pytest.mark.parametrize("gpu_count,gpu_type", [(0, "rtx_6000"), (1, "rtx_6000"), (1, None)])
 def test_prepared_two_node_source_cache_config_enters_installed_slurm_schema(
         ops, deployment, monkeypatch, gpu_count, gpu_type):
@@ -5340,6 +5496,154 @@ def _role_environment(monkeypatch, args, role_id):
         monkeypatch.setenv(key, value)
 
 
+@pytest.mark.parametrize('cuda', [False, True])
+def test_gguf_process_samples_exclude_unowned_pid(ops, tmp_path, monkeypatch, cuda):
+    node = importlib.import_module('_spec217_ops.node')
+    processes = importlib.import_module('_spec217_ops.processes')
+    env = dict(os.environ, NDNSF_DEPLOYMENT_ACTOR_ID='stage0',
+               NDNSF_DEPLOYMENT_BOOT_ID='sampling-test', NDNSF_DEPLOYMENT_CONFIG_SHA256='1' * 64)
+    with subprocess.Popen(['/bin/sleep', '30'], env=env, start_new_session=True) as child:
+        try:
+            proof = processes.process_identity(child.pid)
+            path = tmp_path / 'provider.jsonl'
+            series = dict(file=str(path), count=0, error=None)
+            if cuda:
+                series.update(gpuUuids=['GPU-a'], gpuError=None)
+                rows = f'GPU-a, {child.pid}, 252\nGPU-a, 1, 160\nGPU-b, {child.pid}, 640\n'
+                monkeypatch.setattr(node.subprocess, 'check_output', lambda *args, **kw: rows)
+            state = {'gguf_process_samples': series}
+            node._append_gguf_process_sample(state, proof)
+            node._append_gguf_process_sample(state, proof)
+            first, second = [json.loads(line) for line in path.read_text().splitlines()]
+            assert series['count'] == 2 and series['error'] is None
+            boot_id = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+            assert series['clockDomain'].startswith(f'linux-monotonic:{boot_id}:')
+            assert 0 < first['steadyNs'] < second['steadyNs']
+            assert 0 <= first['readBytes'] <= second['readBytes']
+            assert 0 < first['peakRssBytes'] <= second['peakRssBytes']
+            if cuda:
+                assert first['gpuMemoryBytes'] == second['gpuMemoryBytes'] == {'GPU-a': 252 << 20}
+                assert first['steadyNs'] <= first['gpuSteadyNs'] <= second['steadyNs']
+            else:
+                assert 'gpuMemoryBytes' not in first
+
+            node._append_gguf_process_sample(state, dict(proof, start_ticks=proof['start_ticks'] + 1))
+            assert series['count'] == 2
+            assert series['error'] == 'Provider process ownership could not be verified'
+        finally:
+            child.terminate()
+            child.wait(timeout=5)
+
+
+def test_gguf_slurm_memory_uses_tightest_ancestor(ops, monkeypatch):
+    node = importlib.import_module('_spec217_ops.node')
+    monkeypatch.setenv('SLURM_JOB_ID', '123')
+    monkeypatch.setenv('SLURM_MEM_PER_NODE', '65536')
+    job = '/sys/fs/cgroup/system.slice/slurmstepd.scope/job_123'
+    group = '/system.slice/slurmstepd.scope/job_123/step_4/user/task_0'
+    values = {'/proc/self/cgroup': '0::' + group, job + '/memory.max': str(64 << 30),
+              job + '/step_4/user/memory.max': str(48 << 30),
+              '/sys/fs/cgroup' + group + '/memory.max': 'max'}
+    monkeypatch.setattr(Path, 'is_file', lambda path: str(path) in values)
+    monkeypatch.setattr(Path, 'read_text', lambda path: values[str(path)])
+    assert node._gguf_slurm_memory() == dict(slurmAllocatedBytes=64 << 30,
+                                             cgroupLimitBytes=48 << 30, cgroup=group)
+    monkeypatch.setenv('SLURM_JOB_ID', '124')
+    with pytest.raises(node.cluster.ClusterError, match='CONTAINER_GGUF_MEMORY_BINDING'):
+        node._gguf_slurm_memory()
+
+
+@pytest.mark.parametrize('mode', ['verified', 'mismatched-reopen', 'copy-failed', 'cancelled',
+                                 'already-owned'])
+def test_container_provider_stages_verifies_and_releases_gguf(node_container, monkeypatch, mode):
+    config, container, frozen, _, _ = node_container
+    node = importlib.import_module('_spec217_ops.node')
+    parent = frozen.parent.parent
+    index, _, _, roles = configure_gguf_paths(config, parent)
+    config['requester']['limits'] = dict(max_source_bytes=1 << 20)
+    source = parent / 'weights'
+    source.mkdir()
+    config['platform']['gguf_shard_source'] = str(source)
+    owner = Path(config['storage']['scratch_root']) / config['deployment_id'] / 'gguf-material/p0'
+    dest = owner / 'Stage0'
+    fields = roles[0]['metadata']
+    fields.update(ggufShardDirectory=str(dest), ggufMaterialIndexDigest='sha256:' + '1' * 64,
+                  ggufModelManifestDigest='sha256:' + '2' * 64)
+    Path(config['model']['manifest']).write_text(json.dumps({'services': [
+        {'name': config['network']['service'], 'artifacts': roles}]}))
+    mount = dict(source='/dev/nvme0n1[/12345/_tmp]', fsroot='/12345/_tmp', fstype='xfs')
+    monkeypatch.setattr(node, 'gguf_job_tmp', lambda: mount)
+    monkeypatch.setattr(container, 'stage_image', lambda *a, **kw: '/tmp/verified-candidate.sif')
+    container.cluster.write_json(frozen, config)
+    args = _role_args(config, frozen, actor='p0', timeout=3)
+    args.host_container = True
+    _role_environment(monkeypatch, args, 'step.p0')
+    commands = []
+    inspected = []
+    expected = dict(schema='ndnsf-di-gguf-pipeline-staging-v1',
+                    stagedMaterialVerified=True, roles=[dict(role='Stage0', sourceBytes=128)],
+                    materialIndexDigest=fields['ggufMaterialIndexDigest'],
+                    modelManifestDigest=fields['ggufModelManifestDigest'])
+
+    def finite(state, root, argv, env, guard, **kwargs):
+        guard()
+        commands.append(argv)
+        assert kwargs['separate_stderr']
+        assert env['NDNSF_DEPLOYMENT_BOOT_ID'] == args.boot_id
+        assert env['NDNSF_DEPLOYMENT_CONFIG_SHA256'] == args.configuration_sha256
+        assert '--nv' not in argv
+        assert f'{index}:{index}:ro' in argv
+        assert not any(str(actor['credential_home']) in argument
+                       for actor in config['actors'] for argument in argv)
+        if '--stage-pipeline-material' in argv:
+            assert argv[-3:] == ['Stage0', str(source), str(dest)]
+            assert f'{source}:{source}:ro' in argv
+            assert f'{owner}:{owner}:rw' in argv
+            assert set(json.loads(Path(argv[-4]).read_text())) == {'schema', 'catalog', 'limits'}
+            if mode == 'copy-failed':
+                raise container.cluster.ClusterError('copy failure from the indexer')
+            if mode == 'cancelled':
+                os.kill(os.getpid(), signal.SIGTERM)
+                guard()
+            dest.mkdir(mode=0o700)
+            return json.dumps(expected)
+        assert argv[-2:] == ['Stage0', str(dest)]
+        assert f'{owner}:{owner}:ro' in argv
+        assert not any(str(source) + ':' in argument for argument in argv)
+        return json.dumps(expected if mode != 'mismatched-reopen'
+                          else dict(expected, materialIndexDigest='wrong'))
+
+    def inspect(*args):
+        inspected.append(dest.is_dir())
+        _, _, _, mounts, _ = container.role_mounts(
+            config, frozen, next(actor for actor in config['actors'] if actor['id'] == 'p0'))
+        assert mounts[dest] == 'ro' and source not in mounts
+        raise container.cluster.ClusterError('fixture stops after the staging gate')
+
+    monkeypatch.setattr(node, '_finite', finite)
+    monkeypatch.setattr(node, '_inspect_container_install', inspect)
+    if mode == 'already-owned':
+        dest.mkdir(parents=True, mode=0o700)
+    result = node.run_role(args)
+    assert result['status'] == 'STOPPED'
+    assert result['readiness'] == 'UNVERIFIED'
+    if mode == 'verified':
+        assert len(commands) == 2 and inspected == [True], result['failure']
+        assert result['gguf_staging']['status'] == 'VERIFIED'
+        assert result['gguf_staging']['receipts'] == [expected]
+    elif mode == 'already-owned':
+        assert commands == [] and inspected == []
+        assert result['gguf_staging'] is None and dest.is_dir()
+    elif mode == 'cancelled':
+        assert len(commands) == 1 and inspected == []
+        assert result['gguf_staging']['status'] == 'INTERRUPTED'
+    else:
+        assert len(commands) == (1 if mode == 'copy-failed' else 2) and inspected == [], result['failure']
+        assert result['gguf_staging']['status'] == 'FAILED'
+    if mode != 'already-owned':
+        assert result['gguf_staging']['released'] is True and not owner.exists()
+
+
 @pytest.mark.parametrize('mode', ['complete', 'wrong-ready', 'service-exit', 'service-stop',
                                  'timeout', 'identity-fail', 'residual-worker', 'cancel-ready',
                                  'cancel-pre-ready', 'cancel-requester', 'stale-cancel',
@@ -5919,6 +6223,7 @@ def test_resident_cpu_partition_uses_observed_ids_and_preserves_gpu_overlap(node
         assert container.role_cpu_affinity(config, node, actor, None, {32}) == {32}
         step = allocation.step_arguments(config, actor, {'devices': [{'uuid': 'GPU-aaaa-bbbb'}]})
         assert '--overlap' in step and '--gpus-per-node=1' in step
+        assert [arg for arg in step if arg.startswith('--cpu-bind=')] == ['--cpu-bind=none']
 
 
 def test_slurm_cpu_budget_reserves_managed_forwarder(ops, deployment):

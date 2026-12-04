@@ -3,15 +3,19 @@
 
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/OnnxRuntimeModelRunner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCheckpointExport.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/ProviderRoleWorker.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-private-checkpoint-file.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <iterator>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -133,15 +137,150 @@ public:
     if (tensors.size() != 1 || tensors.front().name != bundle.name ||
         tensors.front().elementType != TensorElementType::Float32)
       throw std::invalid_argument("qualification reduction requires a named FP32 tensor");
-    const auto& tensor = tensors.front();
+    recordOutput(context, floatSample(tensors.front(), MAX_COMPLETE_ONNX_KV_ELEMENTS));
+  }
+
+  void
+  recordGgufEpoch(const RoleSpec& role, const ProviderRoleResult& result,
+                  std::optional<std::int64_t> token)
+  {
+    if (!m_captureComplete || !role.generationLineage || !role.candidateDecodeStateIdentity ||
+        !role.deferStateCommit || !result.executionEvidence || !result.stateHandle) {
+      throw std::invalid_argument("incomplete committed GGUF observation");
+    }
+    const auto& evidence = *result.executionEvidence;
+    const auto& state = *role.candidateDecodeStateIdentity;
+    const auto& handle = *result.stateHandle;
+    const auto& lineage = *role.generationLineage;
+    if ((evidence.runnerKind != RunnerKind::NativeGgufCpu &&
+         evidence.runnerKind != RunnerKind::NativeGgufCuda) || !evidence.executionCompleted ||
+        evidence.requestId != lineage.requestId || evidence.attemptEpoch != lineage.attemptEpoch ||
+        evidence.planDigest != lineage.planDigest || evidence.modelDigest != state.modelDigest ||
+        evidence.artifactDigests.at(role.role) != state.artifactDigest ||
+        evidence.providerBootId != handle.providerBootId || handle.role != role.role ||
+        handle.stateInferenceEpoch != lineage.inferenceEpoch ||
+        state.prefixDigest != lineage.logicalPrefixDigest ||
+        state.prefixTokenCount != lineage.logicalPrefixTokenCount ||
+        state.positionDigest != lineage.positionDigest || state.generationId != lineage.generationId) {
+      throw std::invalid_argument("committed GGUF observation identity mismatch");
+    }
+
+    const auto cut = std::to_string(state.layerEnd);
+    const auto bundleName = token ? std::string("logits") : "gguf-stage-" + cut;
+    const auto expected = token ? std::set<std::string>{"logits"}
+                                : std::set<std::string>{"h." + cut, "pre_mix." + cut};
+    if (m_outputNames != expected)
+      throw std::invalid_argument("GGUF qualification must select all stage outputs");
+    NativeJson qualification{{"modelDigest", state.modelDigest},
+      {"artifactDigest", state.artifactDigest}, {"tokenizerDigest", state.tokenizerDigest},
+      {"layerBegin", state.layerBegin}, {"layerEnd", state.layerEnd}};
+    NativeJson layerTensors = NativeJson::object();
+    for (const auto& tensor : result.backendTensors) {
+      if (layerTensors.contains(tensor.name))
+        throw std::invalid_argument("duplicate GGUF layer tensor");
+      layerTensors[tensor.name] = captureGgufLayerTensor(tensor);
+    }
+    qualification["layerTensors"] = std::move(layerTensors);
+    // Runtime scopes are group-qualified even though the tensors keep local names.
+    const auto& edges = token ? role.inputs : role.outputs;
+    const auto edge = std::find_if(edges.begin(), edges.end(),
+      [](const auto& item) { return item.operationKind == "PIPELINE"; });
+    if (edge == edges.end() || edge->plannedDataName.empty() ||
+        std::any_of(std::next(edge), edges.end(),
+          [](const auto& item) { return item.operationKind == "PIPELINE"; })) {
+      throw std::invalid_argument("GGUF qualification requires one named pipeline cut");
+    }
+    if (token) {
+      const auto found = std::find_if(result.inputTimings.begin(), result.inputTimings.end(),
+        [&](const auto& timing) { return timing.scope == edge->scope; });
+      if (found == result.inputTimings.end() || found->plannedDataName != edge->plannedDataName ||
+          found->bytes == 0 || found->producerRole != edge->producerRole) {
+        throw std::invalid_argument("GGUF qualification requires admitted cut evidence");
+      }
+      qualification["sampledToken"] = *token;
+      qualification["receivedDataName"] = found->plannedDataName;
+    }
+    else {
+      const auto found = std::find_if(result.outputTimings.begin(), result.outputTimings.end(),
+        [&](const auto& timing) { return timing.scope == edge->scope; });
+      if (found == result.outputTimings.end() || found->publishDeferred ||
+          found->plannedDataName != edge->plannedDataName || found->bytes == 0 ||
+          found->producerRole != role.role) {
+        throw std::invalid_argument("GGUF qualification requires published cut evidence");
+      }
+      qualification["publishedDataName"] = found->plannedDataName;
+    }
+
+    std::vector<OnnxKvStateSample> samples;
+    for (auto tensor : decodeTensorBundleViews(result.outputsByScope.at(bundleName))) {
+      if (expected.count(tensor.name) == 0)
+        continue;
+      if (tensor.elementType != TensorElementType::Float32)
+        throw std::invalid_argument("GGUF qualification requires float32 tensors");
+      if (token) {
+        if (tensor.shape.size() != 3 || tensor.shape.front() != 1 || tensor.shape[1] <= 0 ||
+            tensor.shape.back() <= *token || *token < 0)
+          throw std::invalid_argument("GGUF qualification logits shape mismatch");
+        const auto rowBytes = tensor.payload.size() / tensor.shape[1];
+        tensor.payload = tensor.payload.subspan(tensor.payload.size() - rowBytes);
+        tensor.shape[1] = 1;
+      }
+      samples.push_back(floatSample(std::move(tensor), MAX_GGUF_CAPTURE_ELEMENTS));
+    }
+    if (samples.size() != expected.size())
+      throw std::invalid_argument("GGUF qualification output tensor missing");
+    RoleExecutionContext context;
+    context.requestId = role.requestId;
+    context.sessionId = handle.sessionId;
+    context.role = role.role;
+    context.providerBootId = handle.providerBootId;
+    context.attemptEpoch = role.attemptEpoch;
+    context.inferenceEpoch = role.inferenceEpoch;
+    context.generationLineage = lineage;
+    recordTensors(context, std::move(samples), true, std::move(qualification));
+  }
+
+private:
+  static NativeJson
+  captureGgufLayerTensor(const NamedTensor& tensor)
+  {
+    std::size_t count = 1;
+    if (tensor.name.empty() || tensor.name.size() > 1024 ||
+        tensor.shape.size() < 2 || tensor.shape.size() > 3) {
+      throw std::invalid_argument("invalid GGUF layer tensor identity");
+    }
+    for (const auto dimension : tensor.shape) {
+      if (dimension <= 0 || static_cast<std::uint64_t>(dimension) > MAX_GGUF_CAPTURE_ELEMENTS / count)
+        throw std::invalid_argument("GGUF layer tensor exceeds the element bound");
+      count *= static_cast<std::size_t>(dimension);
+    }
+    static_assert(sizeof(float) == sizeof(std::int32_t));
+    if (tensor.payload.size() != count * sizeof(float))
+      throw std::invalid_argument("incomplete GGUF layer tensor payload");
+    if (tensor.elementType == TensorElementType::Int32) {
+      std::vector<std::int32_t> values(count);
+      std::memcpy(values.data(), tensor.payload.data(), tensor.payload.size());
+      return {{"dtype", "int32"}, {"shape", tensor.shape}, {"values", std::move(values)}};
+    }
+    if (tensor.elementType != TensorElementType::Float32)
+      throw std::invalid_argument("invalid GGUF layer tensor dtype");
+    std::vector<float> values(count);
+    std::memcpy(values.data(), tensor.payload.data(), tensor.payload.size());
+    if (!std::all_of(values.begin(), values.end(), [](float x) { return std::isfinite(x); }))
+      throw std::invalid_argument("nonfinite GGUF layer observation");
+    return {{"dtype", "float32"}, {"shape", tensor.shape}, {"values", std::move(values)}};
+  }
+
+  static OnnxKvStateSample
+  floatSample(NamedTensorView tensor, std::size_t maxElements)
+  {
     const auto count = tensor.payload.size() / sizeof(float);
-    if (count == 0 || count > MAX_COMPLETE_ONNX_KV_ELEMENTS ||
-        count * sizeof(float) != tensor.payload.size())
-      throw std::invalid_argument("qualification reduction exceeds the tensor bound");
+    if (count == 0 || count > maxElements || count * sizeof(float) != tensor.payload.size())
+      throw std::invalid_argument("FP32 qualification tensor exceeds the element bound");
     OnnxKvStateSample sample;
-    sample.inputName = tensor.name;
+    sample.inputName = std::move(tensor.name);
     sample.elementType = "float32";
-    sample.shape = tensor.shape;
+    sample.shape = std::move(tensor.shape);
     sample.indices.reserve(count);
     sample.values.reserve(count);
     for (std::size_t index = 0; index < count; ++index) {
@@ -150,13 +289,12 @@ public:
       sample.indices.push_back(index);
       sample.values.push_back(value);
     }
-    recordOutput(context, std::move(sample));
+    return sample;
   }
 
-private:
   void
   recordTensors(const RoleExecutionContext& context, std::vector<OnnxKvStateSample> samples,
-                bool logits)
+                bool logits, NativeJson ggufQualification = nullptr)
   {
     if (!wants(context) || samples.empty() || samples.size() > 256 ||
         context.requestId.empty() || context.providerBootId.empty() || context.attemptEpoch == 0)
@@ -174,12 +312,14 @@ private:
     std::vector<NativeJson> batches;
     std::set<std::string> names;
     std::size_t elements = 0;
+    const auto maxElements = ggufQualification.is_null()
+      ? MAX_COMPLETE_ONNX_KV_ELEMENTS : MAX_GGUF_CAPTURE_ELEMENTS;
     for (const auto& sample : samples) {
       if (sample.inputName.empty() || sample.inputName.size() > 1024 ||
           !names.insert(sample.inputName).second || sample.shape.empty() ||
           sample.shape.size() > 8 ||
           sample.indices.empty() ||
-          sample.indices.size() > (m_captureComplete ? MAX_COMPLETE_ONNX_KV_ELEMENTS : 16) ||
+          sample.indices.size() > (m_captureComplete ? maxElements : 16) ||
           sample.indices.size() != sample.values.size())
         throw std::invalid_argument("qualification KV sample bound exceeded");
       if (sample.elementType != "float32" && sample.elementType != "float16" &&
@@ -196,7 +336,7 @@ private:
         std::size_t extent = 1;
         for (auto dimension : sample.shape) {
           if (dimension <= 0 ||
-              static_cast<std::uint64_t>(dimension) > MAX_COMPLETE_ONNX_KV_ELEMENTS / extent)
+              static_cast<std::uint64_t>(dimension) > maxElements / extent)
             throw std::runtime_error("complete qualification KV tensor exceeds element bound");
           extent *= static_cast<std::size_t>(dimension);
         }
@@ -206,7 +346,7 @@ private:
           if (sample.indices[index] != index)
             throw std::runtime_error("complete qualification KV coverage is not contiguous");
         }
-        if (extent > MAX_COMPLETE_RECORD_ELEMENTS - elements) {
+        if (extent > 2 * maxElements - elements) {
           batches.push_back(std::move(tensors));
           tensors = NativeJson::array();
           elements = 0;
@@ -227,6 +367,8 @@ private:
       {"generationId", lineage.generationId},
       {"logicalPrefixDigest", lineage.logicalPrefixDigest},
       {"logicalPrefixTokenCount", lineage.logicalPrefixTokenCount}};
+    if (!ggufQualification.is_null())
+      observation["gguf"] = std::move(ggufQualification);
     std::lock_guard<std::mutex> lock(m_mutex);
     const EpochKey key{context.requestId, context.attemptEpoch, context.role,
                        context.inferenceEpoch, logits};
@@ -279,7 +421,7 @@ private:
     nativeExportPrivateCheckpoint(m_destination, document);
   }
 
-  static constexpr std::size_t MAX_COMPLETE_RECORD_ELEMENTS = 2 * MAX_COMPLETE_ONNX_KV_ELEMENTS;
+  static constexpr std::size_t MAX_GGUF_CAPTURE_ELEMENTS = 1U << 20;
   using EpochKey = std::tuple<std::string, std::uint64_t, std::string, std::uint64_t, bool>;
 
   const std::filesystem::path m_destination;

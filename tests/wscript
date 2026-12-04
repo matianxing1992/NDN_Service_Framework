@@ -43,14 +43,17 @@ def build(bld):
                             'unit-tests/stream-owner-lease.t.cpp',
                             'unit-tests/di-native-planning.t.cpp',
                             'unit-tests/di-native-canonical-publisher.t.cpp',
-                            'unit-tests/di-native-assembly.t.cpp'] +
+                            'unit-tests/di-native-assembly.t.cpp',
+                            'unit-tests/deepseek-v41-gguf.t.cpp'] +
                            (['unit-tests/repo-lookup-reuse.t.cpp'] if spec233_has_repo else []),
                     includes=['..', '../ndn-service-framework'] +
                              (['../NDNSF-DistributedRepo/include'] if spec233_has_repo else []),
                     use='ndnsf-distributed-inference ndn-service-framework NDN_CXX NDN_SVS '
                         'PROTOBUF NAC-ABE NDNSD BOOST OPENSSL ZLIB DL ONNX ONNXRUNTIME' +
-                        (' ndnsf-distributed-repo sqlite3' if spec233_has_repo else ''),
-                    cxxflags=['-std=c++17', '-O0', '-g0'], defines=['HAVE_TESTS'],
+                        (' ndnsf-distributed-repo sqlite3' if spec233_has_repo else '') +
+                        (' GGML_CPU_EXPERT' if bld.env.HAVE_GGML_CPU_EXPERT else ''),
+                    cxxflags=['-std=c++17', '-O0', '-g0'], defines=['HAVE_TESTS'] +
+                        (['NDNSF_TEST_GGUF_CPU_EXPERT'] if bld.env.HAVE_GGML_CPU_EXPERT else []),
                     rpath=[bld.env.LIBDIR], install_path='${PREFIX}/libexec/ndnsf-tests')
         bld.program(target='../onnx-source-asan', name='onnx-source-asan',
                     source=['main.cpp', 'unit-tests/onnx-source.t.cpp',
@@ -70,6 +73,7 @@ def build(bld):
                             'unit-tests/di-native-canonical-publisher.t.cpp',
                             'unit-tests/di-native-assembly.t.cpp',
                             'unit-tests/tensor-types.t.cpp',
+                            'unit-tests/deepseek-v41-gguf.t.cpp',
                             '../NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.cpp',
                             '../NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.cpp',
                             '../NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanSealer.cpp',
@@ -104,7 +108,8 @@ def build(bld):
                             '../NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-generation.cpp',
                             '../NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-inference.cpp',
                             '../NDNSF-DistributedInference/cpp/adapters/onnx/onnx-tensor-type.cpp',
-                            '../NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxRecipeAssembler.cpp'] +
+                            '../NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxRecipeAssembler.cpp',
+                            '../NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.cpp'] +
                            (['unit-tests/repo-lookup-reuse.t.cpp'] if spec233_has_repo else []),
                     includes=['..', '../ndn-service-framework'] +
                              (['../NDNSF-DistributedRepo/include'] if spec233_has_repo else []),
@@ -1084,7 +1089,8 @@ def build(bld):
         bld.path.parent.ant_glob(
             'NDNSF-DistributedInference/cpp/adapters/qwen/*.cpp') + \
         bld.path.parent.ant_glob(
-            'NDNSF-DistributedInference/cpp/adapters/deepseek/*.cpp') + \
+            'NDNSF-DistributedInference/cpp/adapters/deepseek/*.cpp',
+            excl='**/gguf-cpu-*.cpp') + \
         bld.path.parent.ant_glob(
             'NDNSF-DistributedInference/cpp/adapters/wan/*.cpp')
 
@@ -2323,7 +2329,7 @@ def build(bld):
                             # their adapter closure; the spec235 merge added the cases after
                             # the last aggregate build.
                             'NDNSF-DistributedInference/cpp/adapters/wan/*.cpp',
-                        ]) +
+                        ], excl='**/gguf-cpu-*.cpp') +
                         [bld.path.parent.find_node('examples/DI_NetworkProbeCalibration.cpp'),
                          # The ONNX reference oracle is a library (no `main`), and one unit case
                          # calls its validator directly. Two other targets already compile it.
@@ -2710,6 +2716,13 @@ def build(bld):
                            '-Wl,-rpath,$ORIGIN/../../lib'],
                 install_path='${PREFIX}/libexec/ndnsf-tests'
                     if bld.env.INSTALL_EXPERIMENT_FIXTURES else None)
+
+    if bld.env.HAVE_GGML_CPU_EXPERT:
+        bld.program(target='../gguf-stage-fixture', name='gguf-stage-fixture',
+                    source='standalone/gguf-stage-fixture.cpp',
+                    includes=framework_includes,
+                    use='ndnsf-distributed-inference ' + di_integration_use,
+                    install_path='${PREFIX}/libexec/ndnsf-tests')
 
     tests_share = '${PREFIX}/share/ndnsf/tests'
     bld.install_files(tests_share, 'run-checks.py', chmod=0o755)

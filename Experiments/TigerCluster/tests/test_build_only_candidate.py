@@ -23,7 +23,8 @@ def module(name, path):
 
 @pytest.mark.parametrize('without_legacy', [False, True])
 @pytest.mark.parametrize('resume', [False, True])
-@pytest.mark.parametrize('damage', ['', 'tampered', 'missing', 'sdk-tampered'])
+@pytest.mark.parametrize('damage', ['', 'tampered', 'missing', 'sdk-tampered',
+                                    'gguf-unlisted', 'gguf-smoke', 'ggml-unlinked'])
 def test_build_only_record_cannot_be_released(tmp_path, without_legacy, resume, damage):
     fixture = module('build_record_fixture', ROOT / 'tests/python/test_build_local_sif_record.py')
     source = fixture.write_source_seal(tmp_path)
@@ -54,33 +55,48 @@ def test_build_only_record_cannot_be_released(tmp_path, without_legacy, resume, 
     sdk_link.symlink_to(sdk_file.name)
     sdk_digest = hashlib.sha256(sdk_file.read_bytes()).hexdigest()
     sdk_path = '/opt/onnxruntime/lib/'
-    sdk.write_text(json.dumps({
+    sdk_inventory = {
         'schema': 'ndnsf-base-sdk-v1',
         'packages': 'fixture=1\n',
         'artifacts': {sdk_path + p.name: sdk_digest for p in (sdk_file, sdk_link)},
         'onnxRuntimeCpp': {'symlinks': {sdk_path + sdk_link.name: sdk_file.name}},
-    }))
+    }
+    if damage == 'ggml-unlinked':
+        sdk_inventory['ggmlCuda'] = {'symlinks': {}}
+    sdk.write_text(json.dumps(sdk_inventory))
     manifest = prefix / 'manifest/container-native-build.json'
     artifact = prefix / 'bin/DI_NativeRequester'
     artifact.parent.mkdir()
     artifact.write_bytes(b'fixture')
+    index = artifact.with_name('ndnsf-di-gguf-index')
+    index.write_bytes(b'GGUF index fixture')
+    index.chmod(0o755)
     bindings = {
         key: 'sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()
         for key, path in [('sourceSealSha256', source), ('baseSifSha256', base),
                           ('baseSdkSha256', sdk)]
     }
     runtime_path = '/opt/ndnsf-di/current/bin/DI_NativeRequester'
+    index_path = '/opt/ndnsf-di/current/bin/ndnsf-di-gguf-index'
+    files = {path: {'installed': {
+        'kind': 'file', 'mode': payload.stat().st_mode & 0o777,
+        'sha256': hashlib.sha256(payload.read_bytes()).hexdigest(),
+    }} for path, payload in [(runtime_path, artifact), (index_path, index)]}
+    artifacts = [{'runtimePath': runtime_path}]
+    if damage == 'gguf-unlisted':
+        del files[index_path]
+        index.unlink()
+    else:
+        artifacts.append({'name': 'ggufMaterialIndex', 'runtimePath': index_path,
+                          'finalSha256': 'sha256:' + files[index_path]['installed']['sha256']})
     manifest.write_text(json.dumps({
         **bindings, 'finalVerification': 'PASS',
-        'artifacts': [{'runtimePath': runtime_path}],
+        'artifacts': artifacts,
     }))
     ledger_path.write_text(json.dumps({
         **bindings, 'schema': 1,
         'containerNativeBuildSha256': 'sha256:' + hashlib.sha256(manifest.read_bytes()).hexdigest(),
-        'files': {runtime_path: {'installed': {
-            'kind': 'file', 'mode': artifact.stat().st_mode & 0o777,
-            'sha256': hashlib.sha256(artifact.read_bytes()).hexdigest(),
-        }}},
+        'files': files,
     }))
     if damage == 'tampered':
         artifact.write_bytes(b'tampered fixture')
@@ -88,6 +104,8 @@ def test_build_only_record_cannot_be_released(tmp_path, without_legacy, resume, 
         artifact.unlink()
     elif damage == 'sdk-tampered':
         sdk_file.write_bytes(b'tampered SDK library')
+    elif damage == 'gguf-smoke':
+        (tmp_path / 'bad-gguf-smoke').touch()
     apptainer = tmp_path / 'apptainer'
     apptainer.write_text('''#!/usr/bin/python3
 import json, os, pathlib, shutil, sys
@@ -113,6 +131,20 @@ elif sys.argv[1] == 'exec':
     elif command == '/bin/tar':
         args[1] = str(payload)
         os.execvp('tar', ['tar', *args])
+    elif command == '/opt/ndnsf-di/current/bin/ndnsf-di-gguf-index':
+        assert '--home' in sys.argv
+        assert (pathlib.Path(host_home) / 'material.gguf').read_bytes() == b'GGUF\\x03' + bytes(27)
+        with (payload.parent / 'native-started').open('a') as log:
+            print(pathlib.Path(command).name, file=log)
+        if args == ['/home/ndnsf-smoke/material.gguf']:
+            print('{"schema":"fixture-material-index"}')
+        else:
+            assert args == ['--verify', '/home/ndnsf-smoke/material-index.json']
+            assert (pathlib.Path(host_home) / 'material-index.json').is_file()
+            if (payload.parent / 'bad-gguf-smoke').exists():
+                print('{"ok":false}')
+            else:
+                print('{"ok":true,"shards":1}')
     else:
         assert '--home' in sys.argv
         assert command in ('/opt/ndnsf-di/current/bin/DI_NativeRequester',
@@ -175,12 +207,20 @@ else: sys.exit(97)
     result = subprocess.run(args + ['--build-only'], text=True, capture_output=True)
     if damage:
         assert result.returncode != 0 and not sif.exists() and not record.exists()
-        assert 'LOCAL_SIF_INSTALLED_PAYLOAD_INVALID' in result.stderr
-        assert not (tmp_path / 'native-started').exists()
+        if damage == 'gguf-smoke':
+            assert 'LOCAL_SIF_GGUF_REOPEN_FAILED' in result.stderr
+            assert (tmp_path / 'native-started').read_text().splitlines()[-2:] == [
+                'ndnsf-di-gguf-index', 'ndnsf-di-gguf-index']
+        else:
+            assert 'LOCAL_SIF_INSTALLED_PAYLOAD_INVALID' in result.stderr
+            assert not (tmp_path / 'native-started').exists()
+        if damage == 'ggml-unlinked':
+            assert 'unsealed GGML CUDA linkage: provider' in result.stderr
         return
     assert result.returncode == 0, result.stdout + result.stderr
     assert (tmp_path / 'native-started').read_text().splitlines() == [
         'DI_NativeRequester', 'DI_NativeArtifactAuthority',
+        'ndnsf-di-gguf-index', 'ndnsf-di-gguf-index',
     ]
     value = json.loads(record.read_text())
     assert value['status'] == 'BUILT_UNQUALIFIED'
@@ -191,6 +231,7 @@ else: sys.exit(97)
     for field in ['hostGate', 'spec175InputPreflight', 'spec175Preflight']:
         assert value[field]['status'] == 'NOT_RUN'
     assert value['containerNativeBuild']['status'] == 'PASS'
+    assert value['containerNativeBuild']['ggufMaterialIndex'] is True
     validator = module('unqualified_build_record', SCRIPTS / 'validate-local-sif-build-record.py')
     with pytest.raises(validator.BuildRecordError, match='BUILD_RECORD_NOT_PASS'):
         validator.validate(record, sif, value['sif']['sha256'])

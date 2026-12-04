@@ -131,6 +131,8 @@ void visitRoleFields(const NativeSelectionRoleV3& value, Sink&& sink)
   sink("artifact_profile_digest", value.artifactProfileDigest);
   sink("graph_digest", value.graphDigest);
   sink("canonical_initializer_digest", value.canonicalInitializerDigest);
+  if (!value.ggufMaterialIndexDigest.empty())
+    sink("gguf_material_index_digest", value.ggufMaterialIndexDigest);
   sink("adapter_descriptor_digest", value.adapterDescriptorDigest);
   sink("assembler_descriptor_digest", value.assemblerDescriptorDigest);
   sink("backend_abi", value.backendAbi);
@@ -671,7 +673,7 @@ isCpuBackend(const std::string& backend)
 
 void
 validateSelectionRoleFields(const NativeSelectionRoleV3& role,
-                            double decodedConfidence)
+                            double decodedConfidence, bool allowUnplacedDevice = false)
 {
   const bool hasAssemblyIdentity =
     !role.modelManifestDigest.empty() || !role.artifactProfileDigest.empty() ||
@@ -713,7 +715,8 @@ validateSelectionRoleFields(const NativeSelectionRoleV3& role,
   if (role.role.empty() || role.selectedRole.empty() ||
       !validRoleCover || role.backend.empty() ||
       (isCpuBackend(role.backend) && !role.deviceSet.empty()) ||
-      (!isCpuBackend(role.backend) && role.deviceSet.size() != 1) ||
+      (!isCpuBackend(role.backend) && role.deviceSet.size() != 1 &&
+       !(allowUnplacedDevice && role.deviceSet.empty())) ||
       !isSha256Digest(role.artifactDigest) ||
       !isSha256Digest(role.recipeDigest) ||
       (role.roleKind != "PIPELINE_RANGE" &&
@@ -731,6 +734,24 @@ validateSelectionRoleFields(const NativeSelectionRoleV3& role,
   const bool completeNativeIdentity = isSha256Digest(role.modelManifestDigest) &&
     isSha256Digest(role.artifactProfileDigest) && isSha256Digest(role.graphDigest) &&
     isSha256Digest(role.adapterDescriptorDigest);
+  const bool ggufBackend = role.backend == "deepseek-v41-gguf-cpu" ||
+                           role.backend == "deepseek-v41-gguf-cuda";
+  if (ggufBackend || !role.ggufMaterialIndexDigest.empty()) {
+    if (!isSha256Digest(role.ggufMaterialIndexDigest) || !completeNativeIdentity ||
+        role.adapterId != "deepseek-v41" || role.roleKind != "PIPELINE_RANGE" ||
+        role.rank != 0 || role.tensorParallelDegree != 0 || role.tensorParallelRank != 0 ||
+        !ggufBackend ||
+        role.backendAbi.empty() || role.expectedInputs.empty() || role.expectedOutputs.empty() ||
+        role.maxSourceBytes == 0 || role.maxAssembledBytes != 0 || role.maxNodes != 0 ||
+        !role.nodeIndices.empty() || !role.canonicalInitializerDigest.empty() ||
+        !role.assemblerDescriptorDigest.empty() || !role.customOpDomains.empty() ||
+        !role.sourceTransformV1.empty() || !role.tensorShardV1.empty() ||
+        !role.automaticContractDigest.empty() || !role.artifactCoordinate.empty() ||
+        !role.mergeKind.empty()) {
+      throw std::invalid_argument("DI_GGUF_PIPELINE_SELECTION_CONTRACT");
+    }
+    return;
+  }
   if (!role.automaticContractDigest.empty() &&
       (!isSha256Digest(role.automaticContractDigest) || validNativePostprocess ||
        !completeAssemblyIdentity || !completeAssemblyRecipe))
@@ -786,6 +807,11 @@ selectionRoleFromV3Json(const boost::property_tree::ptree& node,
   role.graphDigest = node.get<std::string>("graph_digest", "");
   role.canonicalInitializerDigest = node.get<std::string>(
     "canonical_initializer_digest", "");
+  if (const auto digest = node.get_optional<std::string>("gguf_material_index_digest")) {
+    if (!isSha256Digest(*digest))
+      throw std::invalid_argument("DI_GGUF_PIPELINE_SELECTION_CONTRACT");
+    role.ggufMaterialIndexDigest = *digest;
+  }
   role.adapterDescriptorDigest = node.get<std::string>(
     "adapter_descriptor_digest", "");
   role.assemblerDescriptorDigest = node.get<std::string>(
@@ -849,6 +875,7 @@ sameAssembly(const NativeSelectionRoleV3& left,
          left.artifactProfileDigest == right.artifactProfileDigest &&
          left.graphDigest == right.graphDigest &&
          left.canonicalInitializerDigest == right.canonicalInitializerDigest &&
+         left.ggufMaterialIndexDigest == right.ggufMaterialIndexDigest &&
          left.adapterDescriptorDigest == right.adapterDescriptorDigest &&
          left.assemblerDescriptorDigest == right.assemblerDescriptorDigest &&
          left.backendAbi == right.backendAbi &&
@@ -4623,7 +4650,8 @@ void validateAssemblyEncoding(const NativeSelectionRoleV3& role)
   // allocating fixed node/interface arrays merely to validate their values.
   strings({&role.adapterDescriptorDigest, &role.adapterId, &role.adapterVersion,
     &role.artifactDigest, &role.artifactProfileDigest, &role.assemblerDescriptorDigest,
-    &role.automaticContractDigest, &role.backend, &role.backendAbi, &role.canonicalInitializerDigest});
+    &role.automaticContractDigest, &role.backend, &role.backendAbi, &role.canonicalInitializerDigest,
+    &role.ggufMaterialIndexDigest});
   for (const auto& device : role.deviceSet) validateAssemblyStringEncoding(device);
   tensors(role.expectedInputs);
   tensors(role.expectedOutputs);
@@ -4636,7 +4664,8 @@ void validateAssemblyEncoding(const NativeSelectionRoleV3& role)
 
 void validateNativeAssembly(const NativeSelectionRoleV3& role)
 {
-  if (role.adapterId == "deepseek-v41" && !role.quantization.empty() &&
+  if (role.ggufMaterialIndexDigest.empty() && role.adapterId == "deepseek-v41" &&
+      !role.quantization.empty() &&
       role.quantization != "none") {
     constexpr char marker[] = ":kernel-abi:";
     const auto abi = role.backendAbi.rfind(marker);
@@ -4757,6 +4786,20 @@ void validateNativeAssembly(const NativeSelectionRoleV3& role)
 }
 
 void
+validateNativePreparedGgufAssembly(const NativeSelectionRoleV3& role)
+{
+  if (role.ggufMaterialIndexDigest.empty())
+    throw std::invalid_argument("DI_GGUF_PIPELINE_SELECTION_CONTRACT");
+  validateAssemblyEncoding(role);
+  for (const auto& tensor : role.expectedInputs)
+    validateAssemblyTensorContract(tensor);
+  for (const auto& tensor : role.expectedOutputs)
+    validateAssemblyTensorContract(tensor);
+  // Physical device assignment is derived from an admitted Provider offer.
+  validateSelectionRoleFields(role, role.postprocessConfidenceThreshold, true);
+}
+
+void
 validateNativeOnnxEntrySelection(const NativeExecutionPlan& plan,
                                  const NativeSelectionRoleV3& role)
 {
@@ -4764,6 +4807,7 @@ validateNativeOnnxEntrySelection(const NativeExecutionPlan& plan,
                    [](const auto& step) { return !step.onnxNodeIndices.empty(); }))
     return;
   if (!role.sourceTransformV1.empty() || !role.tensorShardV1.empty() ||
+      !role.ggufMaterialIndexDigest.empty() ||
       !role.automaticContractDigest.empty() || !role.mergeKind.empty()) {
     throw std::invalid_argument("canonical ONNX CALL cuts require an ordinary source recipe");
   }
@@ -5409,6 +5453,7 @@ nativeSelectionRoleV3FromJson(const std::string& wire, const std::string& select
 {
   const auto value = nativeParseJson(wire, 64);
   auto role = selectionRoleFromV3Json(legacyTreeFromValue(value), selectedRole);
+  restoreSelectionRoleShapes(role, value);
   if (std::set<std::string>(role.customOpDomains.begin(), role.customOpDomains.end())
         .size() != role.customOpDomains.size() ||
       std::any_of(role.customOpDomains.begin(), role.customOpDomains.end(),

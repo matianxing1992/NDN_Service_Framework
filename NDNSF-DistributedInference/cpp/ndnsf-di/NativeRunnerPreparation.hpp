@@ -4,6 +4,8 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeModelRunner.hpp"
 
+#include <filesystem>
+
 namespace ndnsf::di {
 
 class OnnxKvStateObserver;
@@ -13,9 +15,28 @@ void registerMaintainedNativeProviderBackends(RegistryNativeModelRunnerFactory& 
   std::shared_ptr<OnnxRuntimeSessionCache> sessionCache,
   std::shared_ptr<OnnxKvStateObserver> stateObserver = {});
 
-/** Choose the admitted native postprocessing or synchronous assembled-model path. */
+/** Local manifest entries for file-backed GGUF roles, independent of Selection. */
+struct NativeGgufPipelineDeployment
+{
+  std::string backend;
+  std::string backendAbi;
+  std::string modelManifestDigest;
+  std::string materialIndexDigest;
+  std::filesystem::path materialIndex;
+  std::filesystem::path roleIndex;
+  std::filesystem::path shardDirectory;
+  std::string cpuLimits;
+  std::string cudaLimits;
+};
+
+std::map<std::string, NativeGgufPipelineDeployment>
+nativeGgufPipelineDeployments(const std::map<std::string, NativeModelRunnerSpec>& specs);
+
+/** Dispatch after authorization. The Provider owns local paths and pins. */
 NativeModelRunnerSpec prepareMaintainedNativeRole(const NativeSelectionProjectionV3& projection,
-  const std::function<NativeModelRunnerSpec()>& prepareOnnxRole);
+  const std::function<NativeModelRunnerSpec()>& prepareOnnxRole,
+  const std::map<std::string, NativeGgufPipelineDeployment>& ggufDeployments = {},
+  const std::function<void()>& requireActive = {});
 
 /** Decode the explicit input=successor map, rejecting malformed or duplicate bindings. */
 std::vector<std::pair<std::string, std::string>>

@@ -165,6 +165,10 @@ def _allocation_result(state, result):
         if value['execution'] == 'COMPLETE' and (
                 receipt['failure'] or receipt['execution'] != expected_execution):
             raise cluster.ClusterError('SLURM_RESULT_ROLE_EXECUTION:' + role['id'])
+        if finished and role['kind'] == 'provider' and 'gguf_shard_source' in config['platform']:
+            staging = receipt.get('gguf_staging') or {}
+            if staging.get('status') != 'VERIFIED' or staging.get('released') is not True:
+                raise cluster.ClusterError('SLURM_RESULT_GGUF_STAGING:' + role['id'])
         observation_path = root / 'nodes' / role['node'] / ('host-audit-' + role['id'] + '.json')
         if role['kind'] != 'nfdc' and (finished or observation_path.exists()):
             observed = _private_json(observation_path)

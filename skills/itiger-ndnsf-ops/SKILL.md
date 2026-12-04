@@ -45,8 +45,12 @@ Use the host's `/var/tmp` only for read-only diagnosis.
 - Keep sealed images, inputs, credentials, reusable caches and cross-job
   control/evidence in the owned `/project/$USER/ndnsf-di/` directory. Export
   required job-local results inside the child allocation before it exits.
-- Use the project deployment guide for the archive path and NFS checks. Audit
-  prior `/var/tmp` usage separately and preserve active jobs and their data.
+- Keep the archive, SIF, model, tokenizer and reusable caches under
+  `/project/$USER/ndnsf-di/` (or the explicit task-owned prefix). Verify the
+  archive mount source and free bytes with `findmnt -T` and `df -B1`; put
+  per-job staging under the allocation's `/tmp`. Audit prior `/var/tmp` usage
+  separately and preserve active jobs and their data. These rules are
+  self-contained; do not require a separate project document.
 
 ## Locate the task and its owner
 
@@ -68,9 +72,12 @@ Do not launch historical jobs merely because a guide records them.
 | Qwen cold/warm, strict CPU oracle and failure lessons | [Qwen experiments](references/qwen-scale-experiments.md) |
 | Choosing the smallest check after a failure | [Retry checks](references/pre-tiger-no-repeat-checklist.md) |
 
-Use the installed owner and the application's maintained Waf packer. Inspect
-the actual CLI/schema and the failing caller or consumer before choosing options.
-The support scripts in this package provide bounded discovery and artifact checks.
+The bundled references in the table are optional summaries. This `SKILL.md`
+contains the required operational rules; do not make a run depend on reading a
+repository document outside the skill package. Use the installed owner and the
+application's maintained Waf packer. Inspect the actual CLI/schema and the
+failing caller or consumer before choosing options. The support scripts in this
+package provide bounded discovery and artifact checks.
 
 ## Apply the operational boundaries
 
@@ -103,3 +110,71 @@ The support scripts in this package provide bounded discovery and artifact check
   margin) let three 32 GiB cards complete both hybrid directions in one step and
   match the 3xH100 and pure-PP clips at max_abs=1. Declare budgets from measured
   peaks with at least a 4 GiB margin, never below the peak.
+
+## Choose local vs Tiger by measured capacity
+
+- Decide the execution site from actual RAM, disk and device capacity before
+  choosing an experiment shape. A model path on `/project` does not make the
+  local host able to run the full model.
+- Use the local host for toy/small-model checks, metadata, rendering and
+  deterministic CPU logic when the measured working set fits. Move full staging,
+  CUDA numerical checks and cross-node PP to Tiger.
+- For the 1017 T52 case, the six files total 248,834,257,920 B; the CPU reference
+  observed about 135 GiB peak RSS, and per-node staging was 189.9 GiB and
+  138.2 GiB. A two-node GPU layout needs two non-DRAIN nodes with the required
+  free GPU and 64 GiB host memory each.
+- Treat local render/small-model success and Tiger full-model success as
+  separate facts. Do not infer one from the other.
+
+## Failure-boundary rules learned from T52
+
+- `ReqNodeNotAvail`/`UnavailableNodes` means check `sinfo`, `scontrol show node`
+  and DRAIN state; do not resubmit identical pending resources.
+- Large SIFs (about 4.7 GB here) can exceed the historical 30–60 s exec budget.
+  Use bounded but larger timeouts for image-manifest, `ndnsec` and qualification
+  commands; do not globally disable timeouts.
+- Preserve symlink-target duplicate paths in sealed source archives (for example
+  `packaging/ndnsf-di-container/jobs/...` and
+  `Experiments/TigerCluster/jobs/...`). A plain `git archive` can be rejected.
+- The GGML CUDA base record lives under
+  `.../retry-ownership/base/build-record.json`; the recovery base record is not a
+  substitute.
+- Close an active/unknown deployment with `cluster down` and verify its terminal
+  state before `cluster up` for a new boot.
+- A `sacct` persistent-connection timeout is a monitoring failure, not proof of
+  inference failure. Check the actual Slurm job and node audit, preserve the first
+  real boundary, and do not count the scheduler error as the numerical result.
+- Overlay libraries, hot-swapped libraries and wrapper launchers are diagnostic
+  only and must not enter T52 candidate evidence. Use a source-sealed SIF, newly
+  generated installed input and a new render.
+- The first full-model oracle rejection was layer-0 routed weights at about
+  3.2e-4; a router-precision fix requires a new SIF and a new full run.
+
+## Self-contained command spine
+
+Use the commands actually installed for the current owner; do not infer them
+from a historical document.
+
+```bash
+# SSH and resource snapshot
+ssh tma1@itiger 'id -un; hostname'
+ssh tma1@itiger 'sinfo -N -o "%N %t %c %m %G"; scontrol show node; squeue -u "$USER"'
+
+# Installed lifecycle
+/opt/ndnsf-di/current/bin/ndnsf-di cluster check --config deployment.json
+/opt/ndnsf-di/current/bin/ndnsf-di cluster up --config deployment.json --timeout 21600
+/opt/ndnsf-di/current/bin/ndnsf-di cluster status --config deployment.json
+/opt/ndnsf-di/current/bin/ndnsf-di cluster down --config deployment.json --timeout 600
+```
+
+For a source-sealed SIF rebuild, the exact inputs are: a file-only
+`workspace.tar`, its `source-seal.json`, `app-tooling.tar`, a base SIF plus
+`base/build-record.json` and `base/dependency-sdk.json`. The build record must
+have `status=PASS` and `scope=BASE_GGML_CUDA_COMPLETION`; the recovery base
+record is not a substitute. Preserve symlink-target duplicate paths in the
+workspace archive. Build with Apptainer 1.5.3 and `--expected-apptainer 1.5.3`.
+
+Before a deployment, verify the exact SIF hash, installed input bundle and
+render; close any active/unknown deployment before `cluster up`. Large SIFs
+need a bounded image-manifest/credential timeout above the historical 60 s.
+A `sacct` connection timeout is a monitoring boundary, not numerical evidence.

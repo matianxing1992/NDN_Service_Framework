@@ -18,6 +18,8 @@ void
 validateNativeRoleDataflowContractV3(const NativeRoleDataflowContractV3& dataflow);
 NativeJson nativeDeviceBindingJson(const NativeDeviceBindingV3& binding);
 void validateNativeAssembly(const NativeSelectionRoleV3& role);
+/** Validate a GGUF role before placement binds its physical device. */
+void validateNativePreparedGgufAssembly(const NativeSelectionRoleV3& role);
 /** Verify that the selected recipe authorizes exactly the canonical CALL cuts. */
 void validateNativeOnnxEntrySelection(const NativeExecutionPlan& plan,
                                       const NativeSelectionRoleV3& role);

@@ -75,6 +75,8 @@ struct OutputPublishTiming
 struct ProviderRoleResult
 {
   std::map<std::string, TensorBundle> outputsByScope;
+  // Local qualification only. These tensors never enter an output bundle.
+  std::vector<NamedTensor> backendTensors;
   // Keep the successfully executed live runner available to the Provider
   // reuse cache.  It is never serialized or exposed to another Provider.
   std::shared_ptr<NativeModelRunner> runner;

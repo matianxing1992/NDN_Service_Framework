@@ -25,6 +25,7 @@ struct NativeRequestControl;
 struct NativeSubgraphEntryContract;
 struct NativeSelectionProjectionV3;
 class AutomaticOnnxRequestBinding;
+namespace deepseek { struct GgufPipelineMaterials; }
 
 struct NativeModelRunnerSpec
 {
@@ -62,6 +63,7 @@ struct NativeModelRunnerSpec
   std::vector<std::string> requiredCustomOpDomains;
   /** Custom op type names the sealed kernel ABI binds; recorded for admission. */
   std::vector<std::string> requiredCustomOpTypes;
+  std::shared_ptr<const deepseek::GgufPipelineMaterials> ggufPipelineMaterials;
 };
 
 /** Resolve the custom-op library for one runner and fail closed when a required

@@ -5,6 +5,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/RuntimeTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativePhaseTiming.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-generation-feedback.hpp"
 
 #include <algorithm>
 #include <array>
@@ -26,7 +27,6 @@
 namespace ndnsf::di {
 namespace {
 
-constexpr const char* FEEDBACK_TENSOR = "__ndnsf_token_feedback_terminal";
 constexpr const char* EPOCH_TERMINAL_TENSOR = "__ndnsf_epoch_terminal";
 
 
@@ -167,6 +167,20 @@ commitEpochDecodeState(const NativeEpochCoordinatorConfig& config, const RoleSpe
 }
 
 void
+observeCommittedEpoch(const NativeEpochCoordinatorConfig& config, const RoleSpec& role,
+                      const ProviderRoleResult& result, std::optional<std::int64_t> token = {})
+{
+  if (!config.committedEpochObserver)
+    return;
+  try {
+    config.committedEpochObserver(role, result, token);
+  }
+  catch (...) {
+    // Diagnostic work cannot roll back state or feedback already committed.
+  }
+}
+
+void
 traceEpoch(const std::string& phase, const std::string& role, std::size_t epoch)
 {
   const auto* enabled = std::getenv("NDNSF_DI_RUNTIME_TIMING");
@@ -250,6 +264,7 @@ executableRoleForEpoch(const NativeEpochCoordinatorConfig& config,
   executable.stateOutputNames = config.stateOutputNames;
   executable.deferStateCommit = !config.stateInputNames.empty();
   executable.streamingStateExecution = !config.stateInputNames.empty();
+  executable.captureBackendTensors = static_cast<bool>(config.committedEpochObserver);
   if (epoch == 0 && config.conversationStateBinding) {
     executable.conversationStateBinding = config.conversationStateBinding;
     executable.conversationStateLookupNowMs =
@@ -317,7 +332,7 @@ isTerminalFeedback(
   const TensorBundle& bundle,
   const std::shared_ptr<NativeWorkStatistics>& workStatistics)
 {
-  return hasTerminalMarker(bundle, FEEDBACK_TENSOR, true, workStatistics);
+  return hasTerminalMarker(bundle, NATIVE_TOKEN_FEEDBACK_TERMINAL, true, workStatistics);
 }
 
 bool
@@ -357,7 +372,7 @@ makeTokenFeedback(std::int64_t token, bool terminal,
   }
   return makeEncodedTensorBundle("token-feedback", {
     NamedTensor{std::move(name), type, {1, 1}, std::move(tokenBytes)},
-    NamedTensor{FEEDBACK_TENSOR, TensorElementType::Bool, {1},
+    NamedTensor{NATIVE_TOKEN_FEEDBACK_TERMINAL, TensorElementType::Bool, {1},
                 {static_cast<std::uint8_t>(terminal ? 1 : 0)}},
   });
 }
@@ -1849,6 +1864,7 @@ runNativeEpochCoordinator(NativeEpochCoordinatorConfig config)
           result.finalExecutionEvidence = std::move(roleResult.executionEvidence);
           return result;
         }
+        observeCommittedEpoch(config, executable, roleResult);
         continue;
       }
       const auto samplingTiming = detail::nativePhaseStarted();
@@ -2054,6 +2070,7 @@ runNativeEpochCoordinator(NativeEpochCoordinatorConfig config)
         committedStateIdentity = executable.candidateDecodeStateIdentity;
         result.finalizedRole = executable;
       }
+      observeCommittedEpoch(config, executable, roleResult, token);
       if (terminal) {
         result.finalPayload = makeFinalPayload(generated, finishHint,
                                                config.textDecoder ? candidateText : generatedText);

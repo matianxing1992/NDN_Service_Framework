@@ -126,6 +126,11 @@ isSupportedNativeGenerationMode(const std::string& mode) noexcept;
 NativeGenerationExecutionContractV1 nativeGenerationFromOptions(
   const std::vector<std::uint8_t>& options, const std::string& generationId);
 
+/** Prepared state ports reject application overrides and are bound during placement. */
+NativeGenerationExecutionContractV1 nativeGenerationFromOptions(
+  const std::vector<std::uint8_t>& options, const std::string& generationId,
+  bool preparedStatePorts);
+
 /** Exact DIRequestEnvelopeV2 compatibility wire, shared by native requester
  * and offline SDK parity tests. Payload is already encoded by its adapter. */
 NativeEncodedRequest encodeNativeRequestEnvelope(

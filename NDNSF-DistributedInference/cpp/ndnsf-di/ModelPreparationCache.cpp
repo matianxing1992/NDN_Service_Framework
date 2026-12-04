@@ -80,6 +80,8 @@ void validateSpecIdentity(const PreparationSpec& spec)
   if (nativePlanningDigest(spec.configurationJson) != spec.configurationDigest)
     throw std::invalid_argument("preparation configuration digest differs from pinned identity");
   if (spec.sourceFreeStoredModel) {
+    if (NativeRequestCatalog::usesLocalGguf(catalog))
+      throw std::invalid_argument("DI_GGUF_PIPELINE_MODEL_PUBLICATION");
     // Request-time source preparation opens the same stored package; its frozen mode stays source.
     const auto mode = runtime.value("model_input", NativeJson::object()).value(
       "mode", std::string{"source"});
@@ -500,9 +502,11 @@ ModelPreparationCache::reserveMemory(const PreparationSpec& spec,
   }
   else {
     addSize(reservation, static_cast<std::size_t>(spec.maxSourceBytes));
-    // A separate initializer can be as large as the bounded model source.
+    // Reserve a second source allowance for the initializer or local GGUF
+    // metadata parsing copies.
     addSize(reservation, static_cast<std::size_t>(spec.maxSourceBytes));
-    addSize(reservation, static_cast<std::size_t>(spec.maxAssembledBytes));
+    if (!NativeRequestCatalog::usesLocalGguf(nativeParseJson(spec.catalogConfigurationJson)))
+      addSize(reservation, static_cast<std::size_t>(spec.maxAssembledBytes));
   }
   addSize(reservation, spec.configurationJson.size());
   addSize(reservation, spec.catalogConfigurationJson.size());
@@ -587,8 +591,11 @@ std::shared_ptr<const PreparedModelPackage> ModelPreparationCache::buildPackage(
     throw std::invalid_argument("preparation source/configuration is incomplete");
   validateSpecIdentity(spec);
 
+  const auto catalogRoot = nativeParseJson(spec.catalogConfigurationJson);
+  const bool localGguf = NativeRequestCatalog::usesLocalGguf(catalogRoot);
   auto& memory = *memorySnapshot;
-  memory.ortPreparationBudgetBytes = spec.sourceFreeStoredModel ? 0 : spec.maxAssembledBytes;
+  memory.ortPreparationBudgetBytes =
+    spec.sourceFreeStoredModel || localGguf ? 0 : spec.maxAssembledBytes;
   const auto updatePeak = [&] {
     std::size_t total = 0;
     const auto addSaturating = [&] (std::size_t value) {
@@ -614,7 +621,7 @@ std::shared_ptr<const PreparedModelPackage> ModelPreparationCache::buildPackage(
     preparedPublication = std::move(storedModel->publication);
     logSpec220PreparationStage("stored-open.complete");
   }
-  else if (spec.lookupPrepared) {
+  else if (!localGguf && spec.lookupPrepared) {
     logSpec220PreparationStage("prepared-lookup.begin");
     preparedPublication = spec.lookupPrepared(spec, deadline);
     if (preparedPublication)
@@ -633,7 +640,15 @@ std::shared_ptr<const PreparedModelPackage> ModelPreparationCache::buildPackage(
      !preparedPublication->preparedMetadataJson.empty());
   NativeCanonicalSource source;
   NativeRequestCatalog catalog;
-  if (completePreparedHit) {
+  if (localGguf) {
+    logSpec220PreparationStage("gguf-catalog-load.begin");
+    catalog = NativeRequestCatalog::load(spec.catalogConfigurationJson, {}, control);
+    logSpec220PreparationStage("gguf-catalog-load.complete");
+    memory.sourceBytes = catalog.model.canonicalSourceBytes;
+    memory.splitCount = 1;
+    updatePeak();
+  }
+  else if (completePreparedHit) {
     // A complete hit restores only bounded graph facts from the authenticated
     // root. Canonical model and initializer bytes are not reread.
     source.materialManifest = preparedPublication->materialManifest;
@@ -692,7 +707,7 @@ std::shared_ptr<const PreparedModelPackage> ModelPreparationCache::buildPackage(
   // Keep the owning source view only for the pre-publication identity check.
   // Its scope must end before preparePublication() so the old full source is
   // not kept alive by a local shared_ptr while material bundles are published.
-  {
+  if (!localGguf) {
     const auto preparedSource = catalog.preparation->sourceRefFor(descriptor);
     if (preparedSource->materialManifest && !spec.sourceFreeStoredModel) {
       for (const auto& payload : preparedSource->materialManifest->payloads)
@@ -723,27 +738,26 @@ std::shared_ptr<const PreparedModelPackage> ModelPreparationCache::buildPackage(
     throw std::runtime_error("DI_NATIVE_PREPARATION_UNSUPPORTED_CAPABILITY");
 
   const auto catalogDigest = nativePlanningDigest(spec.catalogConfigurationJson);
-  const NativeJson catalogRoot = nativeParseJson(spec.catalogConfigurationJson);
-  const NativeJson runtimeRoot = nativeParseJson(spec.configurationJson);
-  const auto& catalogRecipe = catalogRoot.at("recipe");
-  const auto artifactRoot = catalogRoot.at("publication").at("artifact_root").get<std::string>();
-  auto serviceName = runtimeRoot.at("request").value("service", std::string{});
-  if (serviceName.empty()) {
-    const auto separator = artifactRoot.find('/', 1);
-    serviceName = artifactRoot.substr(0, separator == std::string::npos ? artifactRoot.size() : separator);
+  std::optional<NativeModelArtifactReference> modelReference;
+  if (!localGguf) {
+    const auto& catalogRecipe = catalogRoot.at("recipe");
+    const auto artifactRoot = catalogRoot.at("publication").at("artifact_root").get<std::string>();
+    auto serviceName = request.value("service", std::string{});
+    if (serviceName.empty())
+      serviceName = artifactRoot.substr(0, artifactRoot.find('/', 1));
+    modelReference = NativeModelArtifactReference{
+      artifactRoot,
+      catalog.model.canonicalSourceName,
+      catalog.model.modelManifestDigest,
+      catalog.model.canonicalSourceDigest,
+      catalog.model.canonicalSourceBytes,
+      catalog.model.canonicalGraphDigest,
+      catalogRecipe.at("protection_epoch").get<std::string>(),
+      "/SERVICE" + serviceName,
+      nativePlanningDigest(nativeCanonicalJson(catalogRecipe)),
+      1};
+    modelReference->validate();
   }
-  NativeModelArtifactReference modelReference{
-    artifactRoot,
-    catalog.model.canonicalSourceName,
-    catalog.model.modelManifestDigest,
-    catalog.model.canonicalSourceDigest,
-    catalog.model.canonicalSourceBytes,
-    catalog.model.canonicalGraphDigest,
-    catalogRecipe.at("protection_epoch").get<std::string>(),
-    "/SERVICE" + serviceName,
-    nativePlanningDigest(nativeCanonicalJson(catalogRecipe)),
-    1};
-  modelReference.validate();
   const NativeJson capabilityInput{{"schema", "native-input-v1"},
                                    {"digest", descriptor.adapter.inputSchemaDigest}};
   const NativeJson capabilityOutput{{"schema", "native-result-v1"},
@@ -818,7 +832,7 @@ std::shared_ptr<const PreparedModelPackage> ModelPreparationCache::buildPackage(
   // fit before invoking the publisher, so a budget failure cannot leave
   // source/root objects orphaned after an otherwise successful commit.
   auto projectedRetained = retained;
-  if (!spec.sourceFreeStoredModel) {
+  if (!spec.sourceFreeStoredModel && !localGguf) {
     addSize(projectedRetained, static_cast<std::size_t>(spec.maxSourceBytes));
     addSize(projectedRetained, static_cast<std::size_t>(spec.maxAssembledBytes));
   }
@@ -843,7 +857,8 @@ std::shared_ptr<const PreparedModelPackage> ModelPreparationCache::buildPackage(
   } publicationGuard{rollbackPublication};
   if (publicationRepairRequired && !spec.preparePublication)
     throw std::runtime_error("DI_NATIVE_PREPARATION_PARTIAL_PUBLICATION_OWNER_MISSING");
-  if ((!preparedPublication || publicationRepairRequired) && spec.preparePublication) {
+  if (!localGguf && (!preparedPublication || publicationRepairRequired) &&
+      spec.preparePublication) {
     // The publication owner performs the export/material packaging work before
     // committing the root.  Keep the attempted export separate from the
     // successful STORE handoff so failure evidence remains unambiguous.
@@ -866,7 +881,7 @@ std::shared_ptr<const PreparedModelPackage> ModelPreparationCache::buildPackage(
       publicationControl.requireActive();
     }
   }
-  if (!spec.sourceFreeStoredModel) {
+  if (!spec.sourceFreeStoredModel && !localGguf) {
     addSize(retained, static_cast<std::size_t>(spec.maxSourceBytes));
     addSize(retained, static_cast<std::size_t>(spec.maxAssembledBytes));
   }

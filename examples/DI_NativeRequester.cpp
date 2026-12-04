@@ -1191,11 +1191,22 @@ run(int argc, char** argv, bool& drainFailed)
   const bool localWanCache = wanConfig && !modelInput &&
     config.get<bool>("cache_compatibility.enabled", false) &&
     !config.get<std::string>("cache_compatibility.source_directory", "").empty();
+  const bool localGguf = config.get<std::string>("catalog.splitter.kind", "") ==
+    NativeRequestCatalog::LOCAL_GGUF_SPLITTER;
   const auto modelInputMode = modelInput
     ? modelInput->get<std::string>("mode", "") : std::string("source");
   if (modelInputMode != "source" && modelInputMode != "publish-stored" &&
       modelInputMode != "stored")
     throw std::invalid_argument("model_input.mode is unsupported");
+  if (localGguf && (modelInputMode != "source" || wanConfig ||
+                    config.get_child_optional("repository") ||
+                    config.get_child_optional("model_repository") ||
+                    config.get_child_optional("encrypted_repository") ||
+                    config.get_child_optional("cache_compatibility") ||
+                    config.get_child_optional("model_input.repo_target") ||
+                    config.get_child_optional("model_input.preparation_state_file") ||
+                    config.get_child_optional("model_input.private_handle_file")))
+    throw std::invalid_argument("local GGUF catalog cannot use model Repo configuration");
   std::optional<std::chrono::milliseconds> publicationTimeout;
   if (const auto value = config.get_optional<std::uint64_t>("limits.publication_ms")) {
     if (*value == 0 || *value > 86400000)
@@ -1227,7 +1238,7 @@ run(int argc, char** argv, bool& drainFailed)
   std::filesystem::path storedPreparationState;
   std::filesystem::path storedPrivateHandle;
   if (modelInputMode == "publish-stored" ||
-      (modelInputMode == "source" && !legacyArgs && !localWanCache)) {
+      (modelInputMode == "source" && !legacyArgs && !localWanCache && !localGguf)) {
     if ((modelInputMode == "publish-stored" && !prepareOnly) || modelRepository ||
         config.get_child_optional("encrypted_repository") ||
         config.get_child_optional("cache_compatibility"))
@@ -1561,7 +1572,7 @@ run(int argc, char** argv, bool& drainFailed)
       return user.openStoredModel("default", storedPrivateHandle,
         *storedModelRepository, prepareOptions.timeout);
     }
-    if (!legacyArgs && !localWanCache) {
+    if (!legacyArgs && !localWanCache && !localGguf) {
       if (!storedModelRepository)
         throw std::logic_error("source model Repo target was not configured");
       return user.prepareStoredModel("default", *storedModelRepository,
@@ -1918,6 +1929,14 @@ run(int argc, char** argv, bool& drainFailed)
       std::cout << "NATIVE_CONVERSATION_TURN_START index=" << turnIndex
                 << " request=" << handle.id() << std::endl;
 
+    const auto cancelAndDrain = [&] {
+      handle.cancel();
+      if (!runtimeGuard.close(std::chrono::seconds(6)))
+        throw std::runtime_error("NATIVE_REQUEST_CANCEL_DRAIN_TIMEOUT");
+      std::cout << "NATIVE_REQUEST_CANCEL_DRAINED request=" << handle.id() << std::endl;
+      throw std::runtime_error("NATIVE_REQUEST_INTERRUPTED");
+    };
+
     if (streaming) {
       auto reader = handle.events();
       bool livePendingReported = false;
@@ -1926,8 +1945,8 @@ run(int argc, char** argv, bool& drainFailed)
                   << " request=" << handle.id() << std::endl;
       while (!terminalSeen) {
         if (interrupted) {
-          handle.cancel();
-          throw std::runtime_error("NATIVE_REQUEST_INTERRUPTED");
+          reader.close();
+          cancelAndDrain();
         }
         const auto remaining = reader.remainingTimeout();
         if (remaining.count() <= 0) {
@@ -2027,13 +2046,8 @@ run(int argc, char** argv, bool& drainFailed)
     }
     else {
       while (true) {
-        if (interrupted) {
-          handle.cancel();
-          if (!runtimeGuard.close(std::chrono::seconds(6)))
-            throw std::runtime_error("NATIVE_REQUEST_CANCEL_DRAIN_TIMEOUT");
-          std::cout << "NATIVE_REQUEST_CANCEL_DRAINED request=" << handle.id() << std::endl;
-          throw std::runtime_error("NATIVE_REQUEST_INTERRUPTED");
-        }
+        if (interrupted)
+          cancelAndDrain();
         try {
           result = handle.result(std::chrono::milliseconds(100));
           break;

@@ -20,6 +20,9 @@ TOKENIZER_PROVENANCE = BASE / 'manifest/tokenizer-bridge'
 NAC_PROVENANCE = BASE / 'manifest/nac-abe'
 ORT_PREFIX = Path('/opt/onnxruntime')
 ORT_PROVENANCE = BASE / 'manifest/onnxruntime'
+GGML_PREFIX = BASE / 'ggml'
+GGML_REVISION = '74bca3950054eed1795f525cb9cf06bfe796492d'
+GGML_CUDA_SONAMES = ('libcudart.so.12', 'libcublas.so.12', 'libcublasLt.so.12')
 NAC_SUITES = ('TestProducerBoundCk', 'TestConsumerRevocation', 'TestConsumer', 'TestProducer')
 TOKENIZER_SYMBOLS = frozenset('ndi_token_create ndi_token_encode ndi_token_decode '
                               'ndi_token_decode_stable ndi_token_free ndi_token_destroy'.split())
@@ -67,31 +70,233 @@ def verify_onnxruntime_inputs(inputs):
     return body
 
 
-def extract_runtime_archive(archive, destination):
+def extract_runtime_archive(archive, destination, error_prefix='SDK_ORT'):
     """Extract a digest-verified vendor archive with one root and internal library links."""
     with tarfile.open(archive) as source:
         members = source.getmembers()
         if not members or len(members) > 10000 or sum(m.size for m in members) > 4 * 1024**3:
-            raise ValueError('SDK_ORT_ARCHIVE_BOUNDS')
+            raise ValueError(error_prefix + '_ARCHIVE_BOUNDS')
         names = {m.name.rstrip('/') for m in members}
         entries = {m.name.rstrip('/'): m for m in members}
         roots = {Path(name).parts[0] for name in names if Path(name).parts}
         if len(roots) != 1 or len(names) != len(members):
-            raise ValueError('SDK_ORT_ARCHIVE_LAYOUT')
+            raise ValueError(error_prefix + '_ARCHIVE_LAYOUT')
         for member in members:
             path = Path(member.name)
             if (path.is_absolute() or '..' in path.parts or
                     not (member.isdir() or member.isfile() or member.issym())):
-                raise ValueError('SDK_ORT_ARCHIVE_MEMBER')
+                raise ValueError(error_prefix + '_ARCHIVE_MEMBER')
             if member.issym() and (Path(member.linkname).name != member.linkname or
                                   str(path.parent / member.linkname) not in names):
-                raise ValueError('SDK_ORT_ARCHIVE_LINK')
+                raise ValueError(error_prefix + '_ARCHIVE_LINK')
             if any(str(parent) in entries and not entries[str(parent)].isdir()
                    for parent in path.parents if str(parent) != '.'):
-                raise ValueError('SDK_ORT_ARCHIVE_PARENT')
+                raise ValueError(error_prefix + '_ARCHIVE_PARENT')
+            # Root-mapped builds cannot chown to archive-host IDs. Tarfile would
+            # skip the chmod after that failure, including executable bits.
+            member.uid, member.gid = os.geteuid(), os.getegid()
+            member.uname = member.gname = ''
+            member.mode &= 0o777
         # All paths/types/links have been checked before the first extraction write.
         source.extractall(destination, members=members)
     return Path(destination) / next(iter(roots))
+
+
+def verify_ggml_inputs(inputs):
+    inputs = Path(inputs)
+    body = json.loads((inputs / 'ggml-cuda.lock.json').read_text())
+    if body.get('schema') != 'ndnsf-ggml-cuda-sdk-v1' or body.get('revision') != GGML_REVISION:
+        raise ValueError('SDK_GGML_INPUT_IDENTITY')
+    if type(body.get('sealCublas', False)) is not bool:
+        raise ValueError('SDK_GGML_INPUT_IDENTITY:sealCublas')
+    for key in ('parentSha256', 'parentSdkSha256'):
+        if not re.fullmatch('[0-9a-f]{64}', body.get(key, '')):
+            raise ValueError('SDK_GGML_PARENT_IDENTITY')
+    architectures = body.get('cudaArchitectures')
+    if (not isinstance(architectures, list) or not 1 <= len(architectures) <= 8 or
+            any(not isinstance(arch, str) or not re.fullmatch('[0-9]{2,3}', arch)
+                for arch in architectures) or len(set(architectures)) != len(architectures)):
+        raise ValueError('SDK_GGML_ARCHITECTURES')
+    names = set()
+    for key, maximum in (('source', 256 * 1024**2), ('cudaToolkit', 4 * 1024**3)):
+        row = body[key]
+        name = row['filename']
+        if (not re.fullmatch('[A-Za-z0-9_][A-Za-z0-9_.-]*', name) or name in names or
+                not re.fullmatch('[0-9a-f]{64}', row['sha256']) or
+                type(row['bytes']) is not int or not 0 < row['bytes'] <= maximum):
+            raise ValueError('SDK_GGML_ARCHIVE_IDENTITY:' + key)
+        names.add(name)
+        archive = inputs / name
+        if (archive.is_symlink() or not archive.is_file() or
+                archive.stat().st_size != row['bytes'] or digest(archive) != row['sha256']):
+            raise ValueError('SDK_GGML_ARCHIVE_CHANGED:' + key)
+    return body
+
+
+def find_ggml_cuda_runtime(soname, artifacts):
+    roots = (BASE / 'lib', ORT_PREFIX / 'lib')
+    for directory in roots:
+        file = directory / soname
+        if file.exists() or file.is_symlink():
+            actual = file.resolve()
+            if (not actual.is_file() or actual.parent not in roots or
+                    artifacts.get(str(actual)) != digest(actual)):
+                raise ValueError('SDK_GGML_CUDA_RUNTIME_UNSEALED:' + soname)
+            return actual
+    return None
+
+
+def ggml_cuda_runtime(artifacts):
+    runtime = {}
+    for soname in GGML_CUDA_SONAMES:
+        actual = find_ggml_cuda_runtime(soname, artifacts)
+        if actual is None:
+            raise ValueError('SDK_GGML_CUDA_RUNTIME_MISSING:' + soname)
+        runtime[soname] = actual
+    return runtime
+
+
+def seal_ggml_cublas(toolkit, artifacts):
+    """Add the verified toolkit's missing cuBLAS pair to the isolated base."""
+    lib = (toolkit / 'lib64').resolve(strict=True)
+    parent_cudart = find_ggml_cuda_runtime(GGML_CUDA_SONAMES[0], artifacts)
+    if parent_cudart is None or digest(lib / GGML_CUDA_SONAMES[0]) != artifacts[str(parent_cudart)]:
+        raise ValueError('SDK_GGML_CUBLAS_RUNTIME_MISMATCH')
+    pending = []
+    for soname in GGML_CUDA_SONAMES[1:]:
+        source = (lib / soname).resolve(strict=True)
+        if source.parent != lib or not re.fullmatch(re.escape(soname) + r'\.[0-9.]+', source.name):
+            raise ValueError('SDK_GGML_CUBLAS_SOURCE:' + soname)
+        expected = digest(source)
+        existing = find_ggml_cuda_runtime(soname, artifacts)
+        if existing is not None:
+            if artifacts[str(existing)] != expected:
+                raise ValueError('SDK_GGML_CUBLAS_EXISTING_MISMATCH:' + soname)
+            continue
+        target = BASE / 'lib' / source.name
+        if target.exists() or target.is_symlink():
+            raise ValueError('SDK_GGML_CUBLAS_TARGET_EXISTS:' + source.name)
+        pending.append((source, target, BASE / 'lib' / soname, expected))
+    links = {}
+    for source, target, link, expected in pending:
+        with source.open('rb') as reader, target.open('xb') as writer:
+            shutil.copyfileobj(reader, writer, 1024 * 1024)
+        if digest(target) != expected:
+            raise ValueError('SDK_GGML_CUBLAS_COPY_CHANGED:' + target.name)
+        link.symlink_to(target.name)
+        artifacts[str(target)] = artifacts[str(link)] = expected
+        links[str(link)] = target.name
+    return links
+
+
+def verify_ggml_sdk(info, artifacts):
+    if info.get('revision') != GGML_REVISION or info.get('scope') != 'GGML_CUDA_LINK_ONLY':
+        raise ValueError('SDK_GGML_RECEIPT')
+    libdir = GGML_PREFIX / 'lib'
+    for name, target in info['symlinks'].items():
+        link = GGML_PREFIX / name
+        if not link.is_symlink() or os.readlink(link) != target or GGML_PREFIX not in link.resolve().parents:
+            raise ValueError('SDK_GGML_SYMLINK_CHANGED:' + name)
+    for name, target in info.get('runtimeSymlinks', {}).items():
+        link = Path(name)
+        if (link.parent != BASE / 'lib' or link.name not in GGML_CUDA_SONAMES[1:] or
+                not link.is_symlink() or os.readlink(link) != target or
+                artifacts.get(name) != artifacts.get(str(link.resolve()))):
+            raise ValueError('SDK_GGML_SYMLINK_CHANGED:' + name)
+    clean = {key: value for key, value in os.environ.items() if not key.startswith('LD_')}
+    dependencies = run('/usr/bin/ldd', '-r', str(libdir / 'libggml.so'), env=clean)
+    if 'not found' in dependencies or 'undefined symbol:' in dependencies:
+        raise ValueError('SDK_GGML_LINK_CLOSURE:' + dependencies)
+    linked = [Path(value).resolve() for value in re.findall(r'(?:=>\s+)?(/[^\s]+)', dependencies)]
+    if ((libdir / 'libggml-cuda.so').resolve() not in linked or
+            any(not (libdir in path.parents or BASE / 'lib' in path.parents or
+                     ORT_PREFIX / 'lib' in path.parents or Path('/usr/lib') in path.parents or
+                     Path('/lib') in path.parents or Path('/lib64') in path.parents)
+                for path in linked)):
+        raise ValueError('SDK_GGML_LIBRARY_ORIGIN:' + dependencies)
+    for soname, actual in ggml_cuda_runtime(artifacts).items():
+        if actual not in linked:
+            raise ValueError('SDK_GGML_CUDA_RUNTIME_LINK_MISMATCH:' + soname)
+    # Without a GPU the linked CUDA backend can register with zero devices.
+    with tempfile.TemporaryDirectory(prefix='ggml-sdk-probe-') as temporary:
+        exe = Path(temporary) / 'probe'
+        check('/usr/bin/g++', '-std=c++17', str(GGML_PREFIX / 'share/verify.cpp'),
+              '-I' + str(GGML_PREFIX / 'include'), '-L' + str(libdir),
+              '-Wl,-rpath,' + str(libdir), '-lggml', '-lggml-cpu', '-lggml-base',
+              '-o', str(exe), env=clean)
+        check(str(exe), env=clean)
+
+
+def build_ggml_cuda(source, toolkit, build, prefix, architectures):
+    nvcc = toolkit / 'bin/nvcc'
+    cmake = toolkit / 'cmake/bin/cmake'
+    required = (source / 'ggml/CMakeLists.txt', nvcc, cmake, toolkit / 'LICENSE',
+                toolkit / 'lib64/libcudadevrt.a', toolkit / 'lib64/libcudart_static.a',
+                toolkit / 'lib64/libcublas.so', toolkit / 'lib64/libcublasLt.so')
+    for path in required:
+        if not path.is_file():
+            raise ValueError('SDK_GGML_INPUT_LAYOUT:' + str(path))
+    tools = {'cmake': run(str(cmake), '--version').splitlines()[0],
+             'nvcc': run(str(nvcc), '--version')}
+    if tools['cmake'] != 'cmake version 3.31.6':
+        raise ValueError('SDK_GGML_CMAKE_VERSION')
+    options = ['-DCMAKE_BUILD_TYPE=Release', '-DBUILD_SHARED_LIBS=ON',
+               '-DCMAKE_INSTALL_LIBDIR=lib', '-DCMAKE_INSTALL_PREFIX=' + str(prefix),
+               '-DCMAKE_INSTALL_RPATH=$ORIGIN;' + str(BASE / 'lib') + ';' + str(ORT_PREFIX / 'lib'),
+               '-DGGML_NATIVE=OFF', '-DGGML_CUDA=ON',
+               '-DGGML_BACKEND_DL=OFF', '-DGGML_CUDA_GRAPHS=OFF', '-DGGML_CUDA_NCCL=OFF',
+               '-DGGML_CUDA_NO_VMM=ON', '-DGGML_CUDA_FA=OFF', '-DGGML_STATIC=OFF',
+               '-DGGML_BUILD_TESTS=OFF', '-DLLAMA_BUILD_COMMON=OFF',
+               '-DCMAKE_DISABLE_FIND_PACKAGE_Git=ON', '-DGIT_EXECUTABLE=OFF', '-DGIT_EXE=OFF',
+               '-DLLAMA_BUILD_COMMIT=' + GGML_REVISION,
+               '-DGGML_BUILD_EXAMPLES=OFF', '-DCUDAToolkit_ROOT=' + str(toolkit),
+               '-DCMAKE_CUDA_COMPILER=' + str(nvcc), '-DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++',
+               '-DCMAKE_CUDA_ARCHITECTURES=' + ';'.join(architectures)]
+    check(str(cmake), '--fresh', '-S', str(source), '-B', str(build), *options)
+    check(str(cmake), '--build', str(build), '--target', 'ggml',
+          '--parallel', str(len(os.sched_getaffinity(0))))
+    check(str(cmake), '--install', str(build / 'ggml'))
+    return tools
+
+
+def complete_ggml_cuda(inputs=Path('/build-input/ggml')):
+    if os.geteuid() != 0 or not Path('/.singularity.d').is_dir():
+        raise ValueError('SDK_CONTAINER_REQUIRED')
+    frozen = verify_ggml_inputs(inputs)
+    original = MANIFEST.read_bytes()
+    body = json.loads(original)
+    if hashlib.sha256(original).hexdigest() != frozen['parentSdkSha256']:
+        raise ValueError('SDK_GGML_PARENT_MANIFEST')
+    if GGML_PREFIX.exists() or GGML_PREFIX.is_symlink() or 'ggmlCuda' in body:
+        raise ValueError('SDK_GGML_OUTPUT_EXISTS')
+    if not frozen.get('sealCublas'):
+        ggml_cuda_runtime(body['artifacts'])
+    verify()
+    with tempfile.TemporaryDirectory(prefix='ggml-sdk-build-') as temporary:
+        root = Path(temporary)
+        source = extract_runtime_archive(inputs / frozen['source']['filename'], root / 'source', 'SDK_GGML')
+        toolkit = extract_runtime_archive(inputs / frozen['cudaToolkit']['filename'], root / 'toolkit', 'SDK_GGML')
+        runtime_links = seal_ggml_cublas(toolkit, body['artifacts']) if frozen.get('sealCublas') else {}
+        tools = build_ggml_cuda(source, toolkit, root / 'build', GGML_PREFIX,
+                                frozen['cudaArchitectures'])
+        (GGML_PREFIX / 'share').mkdir(exist_ok=True)
+        shutil.copy2(source / 'LICENSE', GGML_PREFIX / 'share/LICENSE')
+        shutil.copy2(toolkit / 'LICENSE', GGML_PREFIX / 'share/CUDA-LICENSE')
+        shutil.copy2(inputs / 'verify.cpp', GGML_PREFIX / 'share/verify.cpp')
+        shutil.copy2(inputs / 'ggml-cuda.lock.json', GGML_PREFIX / 'share/inputs.json')
+    info = {'revision': GGML_REVISION, 'scope': 'GGML_CUDA_LINK_ONLY', 'inputs': frozen,
+            'buildTools': tools, 'runtimeSymlinks': runtime_links,
+            'symlinks': {str(p.relative_to(GGML_PREFIX)): os.readlink(p)
+                         for p in GGML_PREFIX.rglob('*') if p.is_symlink()}}
+    verify_ggml_sdk(info, body['artifacts'])
+    installed_verifier = BASE / 'manifest/dependency-sdk.py'
+    shutil.copy2(__file__, installed_verifier)
+    for path in (installed_verifier, *GGML_PREFIX.rglob('*')):
+        if path.is_file():
+            body['artifacts'][str(path)] = digest(path)
+    body['ggmlCuda'] = info
+    MANIFEST.write_text(json.dumps(body, indent=2) + '\n')
+    verify()
 
 
 def verify_onnxruntime(info):
@@ -601,6 +806,8 @@ def verify():
         assert digest(name) == value, 'SDK_ARTIFACT_CHANGED:' + name
     if 'onnxRuntimeCpp' in body:
         verify_onnxruntime(body['onnxRuntimeCpp'])
+    if 'ggmlCuda' in body:
+        verify_ggml_sdk(body['ggmlCuda'], body['artifacts'])
     if 'tokenizerBridge' in body:
         assert digest(TOKENIZER_ARCHIVE) == body['tokenizerBridge']['archiveSha256'], 'SDK_TOKENIZER_CHANGED'
         verify_tokenizer(TOKENIZER_ARCHIVE, TOKENIZER_PROVENANCE)
@@ -708,5 +915,8 @@ if __name__ == '__main__':
         complete_nac()
     elif sys.argv[1:] == ['upgrade-onnxruntime']:
         upgrade_onnxruntime()
+    elif sys.argv[1:] == ['complete-ggml-cuda']:
+        complete_ggml_cuda()
     else:
-        raise SystemExit('usage: dependency-sdk.py prepare|verify|complete-tokenizer|complete-nac|upgrade-onnxruntime')
+        raise SystemExit('usage: dependency-sdk.py prepare|verify|complete-tokenizer|complete-nac|'
+                         'upgrade-onnxruntime|complete-ggml-cuda')

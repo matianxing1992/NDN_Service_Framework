@@ -17,6 +17,7 @@ inline constexpr std::size_t NATIVE_RUNTIME_CONFIG_MAX_BYTES =
 class NativePreparedPlanningTemplate;
 struct AutomaticOnnxContract;
 struct NativeOnnxNodeLayout;
+namespace deepseek { struct DeepSeekV41GenerationFacts; }
 /** Exact legacy snapshot bytes, with verified immutable subtree reuse. */
 std::string nativePlacementObservationCanonicalJson(const NativeJson& snapshot,
   const NativePreparedPlanningTemplate* prepared = nullptr);
@@ -39,6 +40,8 @@ public:
   { return m_execution.at(index); }
   const NativeJson& roleJson(std::size_t index) const
   { return m_roleJson.at(index); }
+  const deepseek::DeepSeekV41GenerationFacts* ggufGeneration() const noexcept
+  { return m_ggufGeneration.get(); }
   bool matches(const NativeInspectedModel& model,
                const CooperativeModelSplitStrategy* splitter) const noexcept
   { return m_model.get() == &model && m_splitter.get() == splitter; }
@@ -50,10 +53,12 @@ private:
     const NativeJson&, const NativePreparedPlanningTemplate*);
   NativePreparedPlanningTemplate(std::shared_ptr<const NativeInspectedModel> model,
     std::shared_ptr<const CooperativeModelSplitStrategy> splitter,
-    std::vector<NativePreparedPlanningCandidate> candidates);
+    std::vector<NativePreparedPlanningCandidate> candidates,
+    std::shared_ptr<const deepseek::DeepSeekV41GenerationFacts> ggufGeneration = {});
   std::shared_ptr<const NativeInspectedModel> m_model;
   std::shared_ptr<const CooperativeModelSplitStrategy> m_splitter;
   std::vector<NativePreparedPlanningCandidate> m_candidates;
+  std::shared_ptr<const deepseek::DeepSeekV41GenerationFacts> m_ggufGeneration;
   std::vector<NativeExecutionPlan> m_execution;
   std::vector<NativeJson> m_roleJson;
   std::vector<std::map<std::string, std::string>> m_snapshotFixedCanonical;
@@ -124,6 +129,9 @@ private:
  * does not authenticate remotely supplied metadata or perform network I/O. */
 struct NativeRequestCatalog
 {
+  static constexpr char LOCAL_GGUF_SPLITTER[] = "DEEPSEEK_V41_GGUF";
+  static bool usesLocalGguf(const NativeJson& configuration);
+
   NativeInspectedModel model;
   std::shared_ptr<const NativeCanonicalPreparationCatalog> preparation;
   std::shared_ptr<const NativeModelSplitStrategy> splitter;

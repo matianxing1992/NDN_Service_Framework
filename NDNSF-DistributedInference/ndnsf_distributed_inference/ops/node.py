@@ -18,16 +18,18 @@ import time
 
 from . import cluster
 from .allocation_topology import deployment_management_commands
-from .container import (gpu_slots, load_frozen, load_gpu_allocation, management_role_id,
-                        read_gpu_probe, step_visibility)
+from .container import (gguf_job_tmp, gguf_staging_inputs, gpu_slots, load_frozen,
+                        load_gpu_allocation, management_role_id, read_gpu_probe,
+                        stage_gguf_material, step_visibility)
 from .deployment_config import (REPO_MANIFEST_BENCHMARK_OPTIONS, _check_installed_files,
                                 _identifier, _name, _read_json)
-from .processes import write_json
+from .processes import owned_state, write_json
 
 
 _CANCEL_CHECK_INTERVAL = 1.0
 _ROUTE_READBACK_ATTEMPTS = 20
 _ROUTE_READBACK_INTERVAL = 0.1
+_GGUF_SAMPLE_INTERVAL = 0.25
 
 
 def _receipt(state, target):
@@ -36,13 +38,15 @@ def _receipt(state, target):
         'role_id', 'role_kind', 'node_id', 'host', 'job_id', 'step_id', 'pid_namespace',
         'status', 'readiness', 'execution', 'exit_code', 'failure', 'launches', 'cleanup',
         'started_at', 'wall_seconds', 'gpu_visibility', 'logical_devices', 'gpu_admission',
-        'runtime_timing', 'image_inspection')}
+        'runtime_timing', 'image_inspection', 'gguf_staging')}
     payload.update(schema='ndnsf-di-node-role-v1',
                    cleanup_scope=('HOST_AND_NATIVE_PROCESS_GROUPS' if state.get('host_container')
                                   else 'PID_NAMESPACE'),
                    host_audit='UNKNOWN')
     if 'requester_edge' in state:
         payload['requester_edge'] = state['requester_edge']
+    if 'gguf_process_samples' in state:
+        payload['gguf_process_samples'] = state['gguf_process_samples']
     write_json(target, payload)
     return payload
 
@@ -139,6 +143,96 @@ class _ContainerChild:
         return self.child.wait(timeout=timeout)
 
 
+def _gguf_gpu_memory(pid, devices):
+    """Read this Provider's device memory from the host driver."""
+    output = subprocess.check_output([
+        'nvidia-smi', '--query-compute-apps=gpu_uuid,pid,used_gpu_memory',
+        '--format=csv,noheader,nounits'], text=True, stderr=subprocess.DEVNULL,
+        timeout=_GGUF_SAMPLE_INTERVAL)
+    memory = dict.fromkeys(devices, 0)
+    for line in output.splitlines():
+        uuid, owner, amount = (field.strip() for field in line.split(','))
+        if uuid in memory and owner == str(pid):
+            memory[uuid] = int(amount) * (1 << 20)
+    return memory
+
+
+def _append_gguf_process_sample(state, proof):
+    """Sample the admitted native Provider rather than its staging or image helpers."""
+    series = state['gguf_process_samples']
+    if series['error']:
+        return
+    ownership = owned_state(proof)
+    if ownership == 'UNKNOWN':
+        series['error'] = 'Provider process ownership could not be verified'
+    if ownership != 'RUNNING':
+        return
+    proc = Path('/proc') / str(proof['pid'])
+    try:
+        if series['count'] == 0:
+            # Match NativeWorkStatistics' Linux clock domain so the samples can
+            # bound native request windows on this node.
+            boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+            offsets = Path('/proc/self/timens_offsets').read_text().splitlines()
+            seconds, nanos = next(line.split()[1:] for line in offsets
+                                  if line.split()[:1] == ['monotonic'])
+            series['clockDomain'] = f'linux-monotonic:{boot}:{int(seconds)}:{int(nanos)}'
+        io = dict(line.split(':', 1) for line in (proc / 'io').read_text().splitlines())
+        time_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+        rss = next(line.split()[1] for line in (proc / 'status').read_text().splitlines()
+                   if line.startswith('VmHWM:'))
+        sample = dict(steadyNs=time_ns, readBytes=int(io['read_bytes']),
+                      peakRssBytes=int(rss) * 1024)
+        if series.get('gpuUuids') and not series['gpuError']:
+            try:
+                sample['gpuMemoryBytes'] = _gguf_gpu_memory(proof['pid'], series['gpuUuids'])
+                sample['gpuSteadyNs'] = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                series['gpuError'] = str(error) or type(error).__name__
+        if owned_state(proof) != 'RUNNING':
+            return
+        mode = 'a' if series['count'] else 'x'
+        with Path(series['file']).open(mode) as out:
+            out.write(json.dumps(sample, sort_keys=True) + '\n')
+        series['count'] += 1
+    except FileNotFoundError:
+        if owned_state(proof) == 'RUNNING':
+            series['error'] = 'Provider process accounting is unavailable'
+    except (OSError, ValueError, KeyError, StopIteration) as error:
+        series['error'] = str(error) or type(error).__name__
+
+
+def _gguf_slurm_memory():
+    """Record the memory binding of this role before staging its shards."""
+    from .allocation import _job_cgroup
+
+    try:
+        allocation = int(os.environ['SLURM_MEM_PER_NODE']) << 20
+        if allocation <= 0:
+            raise ValueError('missing per-node memory allocation')
+        groups = Path('/proc/self/cgroup').read_text().splitlines()
+        group = next((line[3:] for line in groups if line.startswith('0::')), None)
+        if group is None:
+            return dict(slurmAllocatedBytes=allocation, cgroupLimitBytes=None)
+        if not _job_cgroup(group, os.environ['SLURM_JOB_ID']):
+            raise ValueError('role is outside its Slurm job cgroup')
+        root = Path('/sys/fs/cgroup')
+        scope = root / group.lstrip('/')
+        limits = []
+        for directory in (scope, *scope.parents):
+            if directory == root:
+                break
+            bound = directory / 'memory.max'
+            if bound.is_file():
+                value = bound.read_text().strip()
+                if value != 'max':
+                    limits.append(int(value))
+        limit = min(limits, default=None)
+        return dict(slurmAllocatedBytes=allocation, cgroupLimitBytes=limit, cgroup=group)
+    except (OSError, ValueError, KeyError) as error:
+        raise cluster.ClusterError('CONTAINER_GGUF_MEMORY_BINDING:' + str(error)) from error
+
+
 def _inspect_container_install(args, config, by_kind, state, root, env, guard):
     # This existing C++ worker waits for a complete input frame before doing
     # any assembly. Keep its pipe empty and open while inspecting the image.
@@ -223,7 +317,7 @@ def _inspect_container_install(args, config, by_kind, state, root, env, guard):
 
 
 def _finite(state, root, argv, env, guard, *, allow_route_not_found=False,
-            container_args=None):
+            container_args=None, separate_stderr=False):
     tag = 'management-' + str(len(state['launches']))
     owned_env = dict(env, NDNSF_DEPLOYMENT_ACTOR_ID=tag)
     launched = []
@@ -233,11 +327,13 @@ def _finite(state, root, argv, env, guard, *, allow_route_not_found=False,
         return child
     command = (_container_command(container_args, argv, separate_session=False)
                if container_args else argv)
+    launch_options = {'launcher': launch} if container_args else {}
+    if container_args or separate_stderr:
+        launch_options['separate_stderr'] = True
     try:
         # Apptainer's diagnostics must not enter native command readback.
         child, row = cluster._spawn(state, root, tag, 'management', command, owned_env,
-                                    guard, **({'launcher': launch, 'separate_stderr': True}
-                                              if container_args else {}))
+                                    guard, **launch_options)
         if container_args:
             row['native_argv'] = argv
         while child.poll() is None:
@@ -427,6 +523,9 @@ def run_role(args):
                  'started_at': time.time(), 'wall_seconds': 0}
         started = time.monotonic()
         container_children = []
+        gguf_owner = None
+        sample_proof = None
+        next_sample = started
         deadline = started + args.timeout
         stopping = False
         ready = False
@@ -539,6 +638,43 @@ def run_role(args):
                 if host_container:
                     env.update({key: value for key, value in os.environ.items()
                                 if key.startswith('SLURM_')})
+                    if kind == 'provider' and 'gguf_shard_source' in config['platform']:
+                        scratch_mount = gguf_job_tmp()
+                        staging = gguf_staging_inputs(config, actor)
+                        owner = staging[0]
+                        cluster._private_directory(owner.parent)
+                        if owner.parent.stat().st_dev != Path('/tmp').stat().st_dev:
+                            raise cluster.ClusterError('CONTAINER_GGUF_SCRATCH_MOUNT_MISMATCH')
+                        # Claim a fresh directory. An existing role's data belongs
+                        # to its original owner, including on a failed retry.
+                        owner.mkdir(mode=0o700)
+                        gguf_owner = owner
+                        state['gguf_staging'] = dict(path=str(owner), scratch=scratch_mount,
+                                                     status='STAGING',
+                                                     freeBytes=shutil.disk_usage(owner).free)
+                        if state['runtime_timing']:
+                            memory = _gguf_slurm_memory()
+                            state['gguf_staging']['memory'] = memory
+                            limit = memory['cgroupLimitBytes']
+                            if limit is not None and limit < memory['slurmAllocatedBytes']:
+                                raise cluster.ClusterError('CONTAINER_GGUF_CGROUP_MEMORY_LIMIT')
+                        save()
+
+                        def run_staging(command, host_env):
+                            stage_env = dict(host_env, **bindings)
+                            # Keep the process-group owner's executable stable
+                            # while Apptainer enters its native child.
+                            launcher = ['/bin/sh', '-c', '"$@"; exit "$?"', 'gguf-staging']
+                            return _finite(state, root, launcher + command, stage_env, guard,
+                                           separate_stderr=True)
+
+                        begin = time.monotonic()
+                        material = stage_gguf_material(config, args, actor, evidence, home,
+                                                       node['nfd']['socket'], staging, run_staging,
+                                                       guard)
+                        state['gguf_staging'].update(status='VERIFIED', receipts=material,
+                                                     wallSeconds=time.monotonic() - begin)
+                        save()
                     _inspect_container_install(args, config, by_kind, state, root, env, guard)
                 if actor['resources']['gpu_devices']:
                     env.update({key: os.environ[key] for key in (
@@ -589,6 +725,15 @@ def run_role(args):
                     launch_options['log_root'] = log_root
                 child, row = cluster._spawn(state, root, role_id, kind, argv, env, guard,
                                             **launch_options)
+                if gguf_owner is not None and state['runtime_timing']:
+                    sample_proof = row['proof']
+                    state['gguf_process_samples'] = dict(
+                        file=str(root / 'gguf-provider-resources.jsonl'),
+                        pid=sample_proof['pid'], startTicks=sample_proof['start_ticks'],
+                        intervalSeconds=_GGUF_SAMPLE_INTERVAL, count=0, error=None)
+                    if actor['resources']['gpu_devices']:
+                        state['gguf_process_samples'].update(
+                            gpuUuids=state['gpu_visibility'].split(','), gpuError=None)
             if kind == 'requester':
                 state['requester'] = {'completion': 'RUNNING', 'exit_code': None}
                 # Requester is a finite command, not a serving actor. Its native
@@ -598,6 +743,10 @@ def run_role(args):
             while kind != 'nfdc':
                 guard()
                 code = child.poll()
+                now = time.monotonic()
+                if sample_proof and code is None and now >= next_sample:
+                    _append_gguf_process_sample(state, sample_proof)
+                    next_sample = now + _GGUF_SAMPLE_INTERVAL
                 if kind == 'nfd' and not ready:
                     try:
                         info = Path(node['nfd']['socket']).lstat()
@@ -631,6 +780,14 @@ def run_role(args):
                 time.sleep(0.05)
         except (Exception, KeyboardInterrupt) as error:
             state['execution'] = 'INTERRUPTED' if stopping else 'FAILED'
+            if state.get('gguf_staging', {}).get('status') == 'STAGING':
+                # Preserve the fact that the terminal state was reached while
+                # material transfer/reopen was still in progress.  The status
+                # follows the run outcome for compatibility, but the boundary
+                # and failure must remain visible to the next diagnostic.
+                state['gguf_staging']['phase'] = 'STAGING'
+                state['gguf_staging']['outcome'] = state['execution']
+                state['gguf_staging']['status'] = state['execution']
             if not (stopping and ready and kind not in ('requester', 'nfdc')):
                 state['failure'] = str(error) or type(error).__name__
             else:
@@ -639,6 +796,8 @@ def run_role(args):
         finally:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
             try:
+                if sample_proof:
+                    _append_gguf_process_sample(state, sample_proof)
                 close_error = None
                 cleanup_errors = []
                 try:
@@ -676,6 +835,9 @@ def run_role(args):
                     if close_error is not None:
                         raise close_error
                     raise cluster.ClusterError('NATIVE_CONTAINER_LAUNCHER_CLEANUP_FAILED')
+                if gguf_owner is not None and state['status'] == 'STOPPED':
+                    shutil.rmtree(gguf_owner)
+                    state['gguf_staging']['released'] = True
                 terminal = next((item for item in state['cleanup'] if item['id'] == role_id), {})
                 if state['exit_code'] is None:
                     state['exit_code'] = terminal.get('exitCode')

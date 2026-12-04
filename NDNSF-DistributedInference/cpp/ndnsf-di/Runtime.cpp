@@ -323,6 +323,8 @@ PreparationSpec preparationSpec(const FrozenConfig& frozen, const std::string& k
   };
   spec.maxSourceBytes = positiveLimit("max_source_bytes");
   spec.maxAssembledBytes = positiveLimit("max_assembled_bytes");
+  if (NativeRequestCatalog::usesLocalGguf(catalog))
+    return spec;
   spec.loadSource = [repositorySourceLoader = std::move(repositorySourceLoader),
                      repositorySourceProvider = std::move(repositorySourceProvider)] (
                       const PreparationSpec& current,
@@ -455,7 +457,28 @@ FrozenConfig freezeConfig(const std::filesystem::path& path,
   };
   const auto& catalog = requiredObject(root, "catalog");
   const auto& source = requiredObject(catalog, "source");
-  if (modelInputMode == "stored") {
+  if (NativeRequestCatalog::usesLocalGguf(catalog)) {
+    const auto modelInput = root.value("model_input", NativeJson::object());
+    if (modelInputMode != "source" || modelInput.contains("repo_target") ||
+        modelInput.contains("private_handle_file") || modelInput.contains("preparation_state_file") ||
+        root.contains("repository") || root.contains("model_repository") ||
+        root.contains("encrypted_repository") || root.contains("cache_compatibility") ||
+        source.contains("file") || source.contains("initializer_file"))
+      throw DiError("INVALID_RUNTIME_CONFIGURATION", "local", "catalog",
+                    "local GGUF requires source mode and the pinned metadata paths");
+    for (const auto* field : {"gguf_material_index", "gguf_role_index", "gguf_metadata_directory"}) {
+      if (!std::filesystem::path(requiredString(source, field)).is_absolute())
+        throw DiError("INVALID_RUNTIME_CONFIGURATION", "local", "catalog",
+                      std::string("local GGUF path must be absolute: ") + field);
+    }
+    (void)requiredString(source, "data_name");
+    for (const auto* field : {"digest", "model_manifest_digest", "canonical_graph_digest"}) {
+      if (!isDigest(requiredString(source, field)))
+        throw DiError("INVALID_RUNTIME_CONFIGURATION", "local", "catalog",
+                      std::string("local GGUF catalog digest is invalid: ") + field);
+    }
+  }
+  else if (modelInputMode == "stored") {
     if (source.contains("file") || source.contains("initializer_file"))
       throw DiError("INVALID_RUNTIME_CONFIGURATION", "local", "model-input",
                     "stored model registration must not contain source file locators");
@@ -1925,6 +1948,10 @@ struct StoredModelPreparationOperation
       if (frozen.modelInputMode != mode)
         throw DiError("MODEL_INPUT_MODE_MISMATCH", "local", boundary,
                       std::string("operation requires model_input.mode=") + mode);
+      const auto configuration = nativeParseJson(frozen.canonicalJson);
+      if (NativeRequestCatalog::usesLocalGguf(configuration.at("catalog")))
+        throw DiError("MODEL_INPUT_MODE_MISMATCH", "local", boundary,
+                      "local GGUF model preparation uses User::prepare");
       owner = state->coreOwner;
       cache = state->preparationCache;
       if (!owner || !owner->operationRuntime || !cache)

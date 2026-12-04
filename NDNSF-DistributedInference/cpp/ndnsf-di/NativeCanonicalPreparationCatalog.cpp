@@ -13,17 +13,42 @@ namespace ndnsf::di {
 
 struct NativeCanonicalPreparationCatalog::State
 {
+  struct LocalPipeline {
+    std::string candidateDigest;
+    std::vector<NativeSelectionRoleV3> roles;
+    std::string recipeDigest;
+  };
+
   struct Record {
     std::shared_ptr<const NativeInspectedModel> model;
     // This pointer is replaced atomically when the full source is no longer
     // needed.  A caller receives an owning immutable snapshot, so releasing
     // the catalog's transient owner cannot invalidate a concurrent reader.
     mutable std::shared_ptr<const NativeCanonicalSource> source;
-    NativeCanonicalRolePreparer roles;
+    std::optional<NativeCanonicalRolePreparer> roles;
     NativeCanonicalPublicationOptions publication;
     std::shared_ptr<const AutomaticOnnxContract> automaticContract;
     std::size_t maxPayloadBytes;
     NativeStateContractBinding stateBinding;
+    std::optional<LocalPipeline> localPipeline;
+
+    const NativeCanonicalRolePreparer& requireOnnx() const
+    {
+      if (!roles)
+        throw std::invalid_argument("DI_GGUF_PIPELINE_ONNX_OPERATION");
+      return *roles;
+    }
+
+    std::vector<NativeSelectionRoleV3> prepareRoles(const NativeInspectedModel& model,
+      const NativeSplitCandidate& candidate, const NativeRequestControl& control) const
+    {
+      control.requireActive();
+      if (!localPipeline)
+        return requireOnnx().prepare(model, candidate, control);
+      if (candidate.candidateDigest != localPipeline->candidateDigest)
+        throw std::invalid_argument("DI_GGUF_PIPELINE_CATALOG_CANDIDATE_MISMATCH");
+      return localPipeline->roles;
+    }
   };
   mutable std::map<std::string, Record> records;
   std::shared_ptr<const NativeAdapterRegistry> adapters;
@@ -199,7 +224,7 @@ NativeCanonicalPreparationCatalog::NativeCanonicalPreparationCatalog(
     State::Record record{std::move(immutableModel),
       std::make_shared<const NativeCanonicalSource>(std::move(entry.source)),
       std::move(roles), std::move(entry.publication), std::move(entry.automaticContract),
-      entry.maxPayloadBytes, stateBinding};
+      entry.maxPayloadBytes, stateBinding, {}};
     if (!state->records.emplace(key, std::move(record)).second)
       throw std::invalid_argument("native preparation catalog repeats a model identity");
   }
@@ -211,6 +236,26 @@ NativeCanonicalPreparationCatalog::NativeCanonicalPreparationCatalog(
   registry->freeze();
   state->adapters = std::move(registry);
   control.requireActive();
+  m_state = std::move(state);
+}
+
+NativeCanonicalPreparationCatalog::NativeCanonicalPreparationCatalog(
+  NativeInspectedModel model, std::string candidateDigest,
+  std::vector<NativeSelectionRoleV3> roles, std::string recipeDigest, std::size_t maxPayloadBytes)
+{
+  model.validate();
+  auto state = std::make_shared<State>();
+  auto registry = std::make_shared<NativeAdapterRegistry>();
+  registry->registerAdapter(std::make_shared<NativeCatalogModelAdapter>(
+    std::vector<NativeModelDescriptor>{model.descriptor},
+    NativeCatalogModelAdapter::Format::OpaqueBytes, maxPayloadBytes));
+  registry->freeze();
+  state->adapters = std::move(registry);
+  const auto key = model.descriptor.canonicalJson();
+  state->records.emplace(key, State::Record{
+    std::make_shared<const NativeInspectedModel>(std::move(model)), {}, {}, {}, {},
+    maxPayloadBytes, NativeStateContractBinding::DECLARED,
+    State::LocalPipeline{std::move(candidateDigest), std::move(roles), std::move(recipeDigest)}});
   m_state = std::move(state);
 }
 
@@ -315,7 +360,8 @@ NativeCanonicalPreparationCatalog::bindCatalogStateContracts(const NativeInspect
 {
   control.requireActive();
   const auto& record = m_state->find(model);
-  return record.roles.bindStateContracts(model, candidate, mapping, control, record.stateBinding);
+  return record.requireOnnx().bindStateContracts(model, candidate, mapping, control,
+                                                record.stateBinding);
 }
 
 NativeSourceRegionBoundary
@@ -324,7 +370,7 @@ NativeCanonicalPreparationCatalog::sourceRegion(const NativeInspectedModel& mode
   const NativeRequestControl& control) const
 {
   control.requireActive();
-  return m_state->find(model).roles.sourceRegion(nodeIds, additionalOutputs, control);
+  return m_state->find(model).requireOnnx().sourceRegion(nodeIds, additionalOutputs, control);
 }
 
 NativeSplitCandidate NativeCanonicalPreparationCatalog::bindStateContracts(const NativeInspectedModel& model,
@@ -332,7 +378,8 @@ NativeSplitCandidate NativeCanonicalPreparationCatalog::bindStateContracts(const
   const NativeRequestControl& control, NativeStateContractBinding binding) const
 {
   control.requireActive();
-  return m_state->find(model).roles.bindStateContracts(model, candidate, mapping, control, binding);
+  return m_state->find(model).requireOnnx().bindStateContracts(model, candidate, mapping,
+                                                            control, binding);
 }
 
 std::vector<NativeSelectionRoleV3>
@@ -340,7 +387,7 @@ NativeCanonicalPreparationCatalog::prepareRoles(const NativeInspectedModel& mode
   const NativeSplitCandidate& candidate, const NativeRequestControl& control) const
 {
   control.requireActive();
-  auto roles = m_state->find(model).roles.prepare(model, candidate, control);
+  auto roles = m_state->find(model).prepareRoles(model, candidate, control);
   // Automatic roles must carry the contract identity that the shape seed and
   // the sealed assembly compare. The contract is owned by this catalog entry.
   if (const auto automatic = automaticContractFor(model.descriptor)) {
@@ -405,6 +452,8 @@ NativeCanonicalPreparationCatalog::preparePublication(
   const NativeModelDescriptor& model, const NativeRequestControl& control) const
 {
   const auto& record = m_state->find(model);
+  if (record.localPipeline)
+    throw std::invalid_argument("DI_GGUF_PIPELINE_MODEL_PUBLICATION");
   // Material-backed publication has already authenticated and indexed the
   // complete source during catalog construction.  Release the duplicate
   // source/initializer buffers before the publisher starts encrypting the
@@ -436,6 +485,11 @@ NativeCanonicalPreparationCatalog::makePreparation(
   const auto state = m_state;
   auto publishers = std::make_shared<std::map<std::string, NativeCanonicalArtifactPublisher>>();
   for (const auto& item : state->records) {
+    if (item.second.localPipeline) {
+      if (preparedPublication || modelObjectKeyIndex)
+        throw std::invalid_argument("DI_GGUF_PIPELINE_MODEL_PUBLICATION");
+      continue;
+    }
     const auto source = [state](const NativeInspectedModel& model, const NativeRequestControl& control) {
       control.requireActive();
       const auto& record = state->find(model);
@@ -466,7 +520,21 @@ NativeCanonicalPreparationCatalog::makePreparation(
      modelObjectKeyIndex = std::move(modelObjectKeyIndex)](
       const auto& model, const auto& candidate, const auto& roles, const auto& control) {
       control.requireActive();
-      state->find(model);
+      const auto& record = state->find(model);
+      if (record.localPipeline) {
+        if (candidate.candidateDigest != record.localPipeline->candidateDigest)
+          throw std::invalid_argument("DI_GGUF_PIPELINE_CATALOG_CANDIDATE_MISMATCH");
+        NativeArtifactBinding binding;
+        binding.manifestDigest = record.model->modelManifestDigest;
+        binding.recipeDigest = record.localPipeline->recipeDigest;
+        binding.artifactPrefetchRequired = false;
+        for (const auto& role : roles) {
+          binding.sourceByRole.emplace(role.selectedRole, record.model->canonicalSourceName);
+          binding.artifactNameByRole.emplace(role.selectedRole, record.model->canonicalSourceName);
+          binding.artifactDigestByRole.emplace(role.selectedRole, role.artifactDigest);
+        }
+        return binding;
+      }
       auto& publisher = publishers->at(model.descriptor.canonicalJson());
       NativeArtifactBinding binding;
       if (preparedPublication)
@@ -497,7 +565,7 @@ NativeCanonicalPreparationCatalog::makePreparation(
       return binding;
     },
     [state](const auto& model, const auto& candidate, const auto& control) {
-      return state->find(model).roles.prepare(model, candidate, control);
+      return state->find(model).prepareRoles(model, candidate, control);
     }, NativeRequestPreparation::OwnedInspectionTag{}));
 }
 
