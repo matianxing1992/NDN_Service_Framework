@@ -339,7 +339,7 @@ supply `tokenizer`, `tokenizer_digest`, `input`, `input_digest` and
 from the independent qualification policy. The renderer binds those checks to
 the actual model, role digests and three required epochs. It writes the
 deployment, native stage plan, oracle policy and `cluster check` receipt in
-the same private output. Apply the [T52 launch gate](../TigerCluster/docs/t52-static-gate.md)
+the same private output. Apply the [T52 launch gate](https://github.com/matianxing1992/NDN_Service_Framework/blob/4be4d502c67f4e35306d14c87e4193c306b56d03/Experiments/TigerCluster/docs/t52-static-gate.md)
 before submitting a full-model configuration.
 
 ```bash
@@ -764,7 +764,7 @@ Slurm `315151` on **`itiger01`** completed with exit 0 after 00:20:17 and
 `-ngl 0 -t 16 -c 64`. Log:
 `/project/tma1/ndnsf-di/ndnsf-gguf-runner-315151.log`; a reproducible receipt with
 the sacct lines, sbatch command and log SHA-256 is in
-`Experiments/TigerCluster/docs/t51-runner-smoke-receipt.md`. Output:
+[the source branch receipt](https://github.com/matianxing1992/NDN_Service_Framework/blob/4be4d502c67f4e35306d14c87e4193c306b56d03/Experiments/TigerCluster/docs/t51-runner-smoke-receipt.md). Output:
 
 ```
 {"text":"\n","tokens":[201],"promptTokens":1}
@@ -789,7 +789,7 @@ first logits: -4.900907 -1.0346713 -1.2535169
 
 `517124 = 4 + 129280 * 4`, so the response is a complete count plus float32
 vector. Raw evidence:
-`Experiments/TigerCluster/evidence/t51-runner-serve-smoke/`.
+[t51-runner-serve-smoke](https://github.com/matianxing1992/NDN_Service_Framework/tree/4be4d502c67f4e35306d14c87e4193c306b56d03/Experiments/TigerCluster/evidence/t51-runner-serve-smoke).
 This validates the serve transport, not an NDNSF Provider execution or T52.
 
 ### Two-request serve smoke
@@ -805,7 +805,7 @@ count2: 129280
 
 `1034248 = 2 * (4 + 129280 * 4)`, so both requests produced complete responses
 from the same loaded model. Raw evidence:
-`Experiments/TigerCluster/evidence/t51-runner-serve2-smoke/`.
+[t51-runner-serve2-smoke](https://github.com/matianxing1992/NDN_Service_Framework/tree/4be4d502c67f4e35306d14c87e4193c306b56d03/Experiments/TigerCluster/evidence/t51-runner-serve2-smoke).
 
 ### NDNSF serve-backend probe
 
@@ -819,7 +819,7 @@ count 129280 first -4.900907 -1.034671 -1.253517
 
 The values match the direct serve smoke within printed precision. This is the
 first real-model execution through the NDNSF GGUF backend boundary. Raw
-evidence: `Experiments/TigerCluster/evidence/t51-ndnsf-serve-probe/`; probe
+evidence: [t51-ndnsf-serve-probe](https://github.com/matianxing1992/NDN_Service_Framework/tree/4be4d502c67f4e35306d14c87e4193c306b56d03/Experiments/TigerCluster/evidence/t51-ndnsf-serve-probe); probe
 source: `NDNSF-DistributedInference/cpp/tools/ndnsf-di-gguf-serve-probe.cpp`.
 It is not a Provider role/profile run and not T52.
 
@@ -832,7 +832,7 @@ second count 129280 first -4.980574 0.617263 -2.073534
 ```
 
 Both vectors are complete and differ with the input. Evidence:
-`Experiments/TigerCluster/evidence/t51-ndnsf-serve2-probe/`.
+[t51-ndnsf-serve2-probe](https://github.com/matianxing1992/NDN_Service_Framework/tree/4be4d502c67f4e35306d14c87e4193c306b56d03/Experiments/TigerCluster/evidence/t51-ndnsf-serve2-probe).
 
 ### NDNSF runner-boundary probe
 
@@ -846,7 +846,7 @@ runner count 129280 first -4.900907 -1.034671 -1.253517
 
 This validates the real-model boundary from NDNSF `RoleExecutionContext` input
 to TensorBundle logits output. Evidence:
-`Experiments/TigerCluster/evidence/t51-ndnsf-runner-boundary/`. It remains a
+[t51-ndnsf-runner-boundary](https://github.com/matianxing1992/NDN_Service_Framework/tree/4be4d502c67f4e35306d14c87e4193c306b56d03/Experiments/TigerCluster/evidence/t51-ndnsf-runner-boundary). It remains a
 probe, not Provider role/profile selection or T52.
 
 ### NDNSF provider-factory probe
@@ -861,7 +861,7 @@ factory count 129280 first -4.900907 -1.034671 -1.253517
 
 This matches the direct backend and `GgufLogitsRunner` values. It validates the
 maintained factory boundary, not Provider role/profile selection or T52.
-Evidence: `Experiments/TigerCluster/evidence/t51-ndnsf-factory-probe/`.
+Evidence: [t51-ndnsf-factory-probe](https://github.com/matianxing1992/NDN_Service_Framework/tree/4be4d502c67f4e35306d14c87e4193c306b56d03/Experiments/TigerCluster/evidence/t51-ndnsf-factory-probe).
 
 ### Real expert-cache probe
 
@@ -874,7 +874,7 @@ expert 383 bytes 2580480 first 5 misses 1 hits 0 resident 2580480
 ```
 
 Both slices match the header-derived 2,580,480-byte stride. Evidence:
-`Experiments/TigerCluster/evidence/t51-expert-cache/`; probe source:
+[t51-expert-cache](https://github.com/matianxing1992/NDN_Service_Framework/tree/4be4d502c67f4e35306d14c87e4193c306b56d03/Experiments/TigerCluster/evidence/t51-expert-cache); probe source:
 `NDNSF-DistributedInference/cpp/tools/ndnsf-di-gguf-expert-probe.cpp`. This is
 file/expert supply evidence, not a runner or T52.
 
@@ -888,7 +888,7 @@ expert 383 bytes 2580480 first 5 repeat 5 misses 1 hits 1 resident 2580480
 ```
 
 The second acquisition is a real cache hit with identical bytes; evidence:
-`Experiments/TigerCluster/evidence/t51-expert-cache-hit/`.
+[t51-expert-cache-hit](https://github.com/matianxing1992/NDN_Service_Framework/tree/4be4d502c67f4e35306d14c87e4193c306b56d03/Experiments/TigerCluster/evidence/t51-expert-cache-hit).
 
 ### Real three-tier expert supply
 
@@ -899,5 +899,5 @@ tiers nvme 2580480 host 2580480 device 2580480 uploads 1 equal 1
 ```
 
 NVME and HOST bytes are real; DEVICE is an injected fake upload returning the
-same bytes. Evidence: `Experiments/TigerCluster/evidence/t51-expert-supply/`.
+same bytes. Evidence: [t51-expert-supply](https://github.com/matianxing1992/NDN_Service_Framework/tree/4be4d502c67f4e35306d14c87e4193c306b56d03/Experiments/TigerCluster/evidence/t51-expert-supply).
 This validates the tier boundary, not a GPU kernel or T52.
