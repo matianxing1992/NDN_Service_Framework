@@ -549,6 +549,7 @@ struct AttentionKernel
     if (hiddenSize <= 0 || elementCount == 0 || elementCount % hiddenSize != 0)
       throw std::runtime_error("Qwen4Attention hidden size");
     const auto tokens = static_cast<std::int64_t>(elementCount / hiddenSize);
+    const bool maskMode = selected.size() == static_cast<std::size_t>(tokens * tokens);
     std::vector<float> allOutputs(static_cast<std::size_t>(tokens * hiddenSize));
     for (std::int64_t token = 0; token < tokens; ++token) {
       const auto* offset = hiddenData + token * hiddenSize;
@@ -558,9 +559,18 @@ struct AttentionKernel
                                         cos.begin() + ropeOffset + headDim);
       const std::vector<float> tokenSin(sin.begin() + ropeOffset,
                                         sin.begin() + ropeOffset + headDim);
+      std::vector<std::int64_t> tokenSelected;
+      if (maskMode) {
+        for (std::int64_t index = 0; index < tokens; ++index)
+          if (selected[static_cast<std::size_t>(token * tokens + index)] != 0)
+            tokenSelected.push_back(index);
+      }
+      else {
+        tokenSelected = selected;
+      }
       const auto result = ndnsf::di::qwen4::qwen4AttentionStep(
         std::vector<float>(offset, offset + hiddenSize), weights, state, hiddenSize,
-        heads, kvHeads, headDim, tokenCos, tokenSin, selected);
+        heads, kvHeads, headDim, tokenCos, tokenSin, tokenSelected);
       std::copy(result.output.begin(), result.output.end(),
                 allOutputs.begin() + token * hiddenSize);
       state = result.state;
@@ -1038,6 +1048,48 @@ struct MoeExpertPartialBf16LocalOp
 private:
   const char* m_provider;
 };
+
+struct QsaSelectRopeMaskKernel
+{
+  QsaSelectRopeMaskKernel(const OrtApi&, const OrtKernelInfo*) {}
+  void Compute(OrtKernelContext* context) const
+  {
+    Ort::KernelContext ctx(context);
+    const auto config = ctx.GetInput(5);
+    const auto* c = config.GetTensorData<std::int64_t>();
+    const auto qh = c[0], hd = c[1], tokens = c[2], block = c[3], topk = c[4];
+    auto copy = [](const Ort::ConstValue& v, std::size_t n) {
+      if (v.GetTensorTypeAndShapeInfo().GetElementCount() != n)
+        throw std::runtime_error("Qwen4 tensor size mismatch");
+      const auto* p = v.GetTensorData<float>();
+      return std::vector<float>(p, p + n);
+    };
+    const auto mask = ndnsf::di::qwen4::qwen4QsaSelectRopeMask(
+      copy(ctx.GetInput(0), tokens * qh * hd), qh, hd,
+      copy(ctx.GetInput(1), tokens * hd), tokens,
+      copy(ctx.GetInput(2), hd), copy(ctx.GetInput(3), tokens * hd),
+      copy(ctx.GetInput(4), tokens * hd), block, topk);
+    std::vector<std::int64_t> shape{tokens, tokens};
+    auto output = ctx.GetOutput(0, shape);
+    std::copy(mask.begin(), mask.end(), output.GetTensorMutableData<std::int64_t>());
+  }
+};
+struct QsaSelectRopeMaskOp
+  : Ort::CustomOpBase<QsaSelectRopeMaskOp, QsaSelectRopeMaskKernel>
+{
+  explicit QsaSelectRopeMaskOp(const char* p) : m_provider(p) {}
+  void* CreateKernel(const OrtApi& api, const OrtKernelInfo* info) const
+  { return new QsaSelectRopeMaskKernel(api, info); }
+  const char* GetName() const { return "QsaSelectRopeMask"; }
+  const char* GetExecutionProviderType() const { return m_provider; }
+  size_t GetInputTypeCount() const { return 6; }
+  ONNXTensorElementDataType GetInputType(size_t i) const
+  { return i == 5 ? ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 : ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT; }
+  size_t GetOutputTypeCount() const { return 1; }
+  ONNXTensorElementDataType GetOutputType(size_t) const { return ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64; }
+private:
+  const char* m_provider;
+};
 } // namespace
 
 extern "C" OrtStatus* ORT_API_CALL
@@ -1058,6 +1110,7 @@ RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
       static AttentionOp attention("CPUExecutionProvider");
       static QsaSelectOp qsa("CPUExecutionProvider");
       static QsaSelectRopeOp qsaRope("CPUExecutionProvider");
+      static QsaSelectRopeMaskOp qsaRopeMask("CPUExecutionProvider");
       static QsaProjectOp qsaProject("CPUExecutionProvider");
       static MoePartialOp moePartial("CPUExecutionProvider");
       static MoeExpertPartialOp moeExpertPartial("CPUExecutionProvider");
@@ -1076,6 +1129,7 @@ RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
       result.Add(&attention);
       result.Add(&qsa);
       result.Add(&qsaRope);
+      result.Add(&qsaRopeMask);
       result.Add(&qsaProject);
       result.Add(&moePartial);
       result.Add(&moeExpertPartial);

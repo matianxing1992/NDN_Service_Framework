@@ -120,4 +120,41 @@ qwen4QsaSelectRope(const std::vector<float>& query, std::int64_t queryHeads,
   return selected;
 }
 
+
+std::vector<std::int64_t>
+qwen4QsaSelectRopeMask(const std::vector<float>& query, std::int64_t queryHeads,
+                       std::int64_t headDim, const std::vector<float>& rawKeys,
+                       std::int64_t tokens, const std::vector<float>& keyNorm,
+                       const std::vector<float>& cos, const std::vector<float>& sin,
+                       std::int64_t blockSize, std::int64_t blockTopK)
+{
+  if (tokens <= 0 || queryHeads <= 0 || headDim <= 0 || blockSize <= 0 ||
+      blockTopK <= 0 ||
+      query.size() != static_cast<std::size_t>(tokens * queryHeads * headDim) ||
+      rawKeys.size() != static_cast<std::size_t>(tokens * headDim) ||
+      keyNorm.size() != static_cast<std::size_t>(headDim) ||
+      cos.size() != static_cast<std::size_t>(tokens * headDim) ||
+      sin.size() != static_cast<std::size_t>(tokens * headDim))
+    throw std::invalid_argument("QWEN4_QSA_SELECT_ROPE_MASK");
+  std::vector<std::int64_t> mask(static_cast<std::size_t>(tokens * tokens), 0);
+  for (std::int64_t queryIndex = 0; queryIndex < tokens; ++queryIndex) {
+    const auto visible = queryIndex + 1;
+    std::vector<float> querySlice(
+      query.begin() + queryIndex * queryHeads * headDim,
+      query.begin() + (queryIndex + 1) * queryHeads * headDim);
+    std::vector<float> keySlice(rawKeys.begin(), rawKeys.begin() + visible * headDim);
+    std::vector<float> cosSlice(cos.begin(), cos.begin() + visible * headDim);
+    std::vector<float> sinSlice(sin.begin(), sin.begin() + visible * headDim);
+    const auto selected = qwen4QsaSelectRope(
+      querySlice, queryHeads, headDim, keySlice, visible, keyNorm, cosSlice, sinSlice,
+      blockSize, blockTopK);
+    for (const auto token : selected) {
+      if (token < 0 || token >= visible)
+        throw std::invalid_argument("QWEN4_QSA_SELECT_ROPE_MASK");
+      mask[static_cast<std::size_t>(queryIndex * tokens + token)] = 1;
+    }
+  }
+  return mask;
+}
+
 } // namespace ndnsf::di::qwen4

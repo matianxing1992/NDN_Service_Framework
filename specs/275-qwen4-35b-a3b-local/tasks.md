@@ -221,3 +221,8 @@ GatedDelta T=2 maxabs 7.45e-9；Attention T=2 maxabs 5.59e-9（恒等 RoPE）；
 ### 2026-12-04 EP2 local BF16
 
 新增 MoeExpertPartialBf16Local，按 rank 本地专家供数；native partial 和 full 一致。
+
+
+### 2026-12-04 QSA prefill mask
+
+新增 QsaSelectRopeMask；T=4 一致，T=16 有 32 个 mask 差异，未通过。

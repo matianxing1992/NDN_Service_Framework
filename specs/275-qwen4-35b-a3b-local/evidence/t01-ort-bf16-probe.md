@@ -1025,3 +1025,15 @@ native test 覆盖：
 - native test：两个 rank 各 1 个 local expert 的 partial 求和与 full routed 一致。
 
 这把 D1 的“整表复制后过滤”改为“只读本地专家片段”。仍需 35B 峰值实测和 role plan 接入。
+
+## QSA prefill mask 尝试（未通过长序列）
+
+新增 `qwen4QsaSelectRopeMask` / `QsaSelectRopeMask`，并让 Attention 接受
+`[T,T]` 选择 mask。
+
+对比 PyTorch indexer：
+
+- T=4、block4：mask 完全一致；
+- T=16、block4、topk1：mask 有 32 个元素不一致，说明块池化/RoPE/选块语义仍有差异。
+
+因此该实现不能作为 QSA prefill 通过证据；长序列选择仍需修正。
