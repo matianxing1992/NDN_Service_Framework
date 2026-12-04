@@ -4,18 +4,24 @@
   "schema": "ndnsf-di-native-request-catalog-v1",
   "model_name": "qwen4-35b-a3b-toy",
   "graph": {
-    "artifact_sha256": "sha256:5e03204569229ba590d34f7e4aa76c0766e5a689c273d51dc7b1f869079ef472",
-    "canonical_graph_digest": "sha256:6dd6db4bca2c596d560dd41b2d2ed56e7e3e065227f08f88e23ba10d197aced8",
+    "artifact_sha256": "sha256:b642e3a49577513399460cbab1d5a4c8ec7f6f22bb551d0ed924fb32a1a73091",
+    "canonical_graph_digest": "sha256:283e033d73a3bfb7f1bfc74e6feaa2c32ba597b021ee0ee576bf9970c7857593",
     "initializer_digest": "sha256:c191ea3ef20087d2c7b7ae9f4b0107101eb7043f3cd3294672626173e32d2353",
-    "planning_graph_digest": "sha256:6c6ce8447c1092f226e33b8ef079ba2883c48f94b8ac519e4b5d8a2fae00cc9d"
+    "planning_graph_digest": "sha256:e41697fcc01b81a21e4854e2fc462bf42437f9329ae74b8f210bb8e314ac952d"
   },
   "splitter": {
     "kind": "ONNX_SOURCE",
     "selection_mode": "full",
-    "roles": ["FullModel"],
+    "roles": [
+      "FullModel"
+    ],
     "input_ingress_role": "FullModel",
     "result_egress_role": "FullModel",
-    "planned_variants": ["FULL", "PP2-cut20", "TP2-8+8"]
+    "planned_variants": [
+      "FULL",
+      "PP2-cut20",
+      "TP2-8+8"
+    ]
   },
   "missing": [
     "model descriptor with adapter identity",
