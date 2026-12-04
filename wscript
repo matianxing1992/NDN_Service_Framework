@@ -1185,7 +1185,9 @@ def build(bld):
                               'NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-delta.cpp',
                               'NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-delta-conv.cpp',
                               'NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-gated-norm.cpp',
-                              'NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-delta-decode.cpp'],
+                              'NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-delta-decode.cpp',
+                              'NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-mrope.cpp',
+                              'NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-attention.cpp'],
                       includes=['.'] + list(bld.env.INCLUDES_ONNXRUNTIME),
                       cxxflags=['-fPIC', '-std=c++17'],
                       install_path='${LIBDIR}')

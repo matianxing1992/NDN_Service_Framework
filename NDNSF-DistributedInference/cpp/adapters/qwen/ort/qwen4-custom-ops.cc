@@ -6,6 +6,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-hc.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-moe.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-delta-decode.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-attention.hpp"
 
 #include <cstdint>
 #include <limits>
@@ -474,6 +475,88 @@ struct HcExpandOp : Ort::CustomOpBase<HcExpandOp, HcExpandKernel>
 private:
   const char* m_provider;
 };
+
+struct AttentionKernel
+{
+  AttentionKernel(const OrtApi&, const OrtKernelInfo*) {}
+
+  void Compute(OrtKernelContext* context) const
+  {
+    Ort::KernelContext ctx(context);
+    const auto config = ctx.GetInput(12);
+    const auto* configData = config.GetTensorData<std::int64_t>();
+    if (configData[0] != 5)
+      throw std::runtime_error("Qwen4Attention config must contain five integers");
+    const auto hiddenSize = configData[1];
+    const auto heads = configData[2];
+    const auto kvHeads = configData[3];
+    const auto headDim = configData[4];
+    auto copy = [](const Ort::ConstValue& value, std::size_t count) {
+      const auto* data = value.GetTensorData<float>();
+      return std::vector<float>(data, data + count);
+    };
+    const auto queryWidth = heads * headDim;
+    const auto kvWidth = kvHeads * headDim;
+    ndnsf::di::qwen4::AttentionWeights weights;
+    weights.qProj = copy(ctx.GetInput(1), 2 * queryWidth * hiddenSize);
+    weights.kProj = copy(ctx.GetInput(2), kvWidth * hiddenSize);
+    weights.vProj = copy(ctx.GetInput(3), kvWidth * hiddenSize);
+    weights.oProj = copy(ctx.GetInput(4), hiddenSize * queryWidth);
+    weights.qNorm = copy(ctx.GetInput(5), headDim);
+    weights.kNorm = copy(ctx.GetInput(6), headDim);
+    const auto cos = copy(ctx.GetInput(7), headDim);
+    const auto sin = copy(ctx.GetInput(8), headDim);
+    ndnsf::di::qwen4::AttentionState state;
+    state.keys = copy(ctx.GetInput(9), ctx.GetInput(9).GetTensorTypeAndShapeInfo().GetElementCount());
+    state.values = copy(ctx.GetInput(10), ctx.GetInput(10).GetTensorTypeAndShapeInfo().GetElementCount());
+    const auto selectedCount = ctx.GetInput(11).GetTensorTypeAndShapeInfo().GetElementCount();
+    std::vector<std::int64_t> selected;
+    if (selectedCount != 0) {
+      const auto* data = ctx.GetInput(11).GetTensorData<std::int64_t>();
+      selected.assign(data, data + selectedCount);
+    }
+    const auto* hiddenData = ctx.GetInput(0).GetTensorData<float>();
+    const auto result = ndnsf::di::qwen4::qwen4AttentionStep(
+      std::vector<float>(hiddenData, hiddenData + hiddenSize), weights, state, hiddenSize,
+      heads, kvHeads, headDim, cos, sin, selected);
+    std::vector<std::int64_t> outputShape{hiddenSize};
+    auto output = ctx.GetOutput(0, outputShape);
+    std::copy(result.output.begin(), result.output.end(), output.GetTensorMutableData<float>());
+    const auto tokens = static_cast<std::int64_t>(result.state.keys.size() / kvWidth);
+    std::vector<std::int64_t> keyShape{tokens, kvWidth};
+    auto keys = ctx.GetOutput(1, keyShape);
+    std::copy(result.state.keys.begin(), result.state.keys.end(),
+              keys.GetTensorMutableData<float>());
+    auto values = ctx.GetOutput(2, keyShape);
+    std::copy(result.state.values.begin(), result.state.values.end(),
+              values.GetTensorMutableData<float>());
+  }
+};
+
+struct AttentionOp : Ort::CustomOpBase<AttentionOp, AttentionKernel>
+{
+  explicit AttentionOp(const char* provider) : m_provider(provider) {}
+  void* CreateKernel(const OrtApi& api, const OrtKernelInfo* info) const
+  {
+    return new AttentionKernel(api, info);
+  }
+  const char* GetName() const { return "Attention"; }
+  const char* GetExecutionProviderType() const { return m_provider; }
+  size_t GetInputTypeCount() const { return 13; }
+  ONNXTensorElementDataType GetInputType(size_t index) const
+  {
+    if (index == 11 || index == 12) return ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+    return ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  }
+  size_t GetOutputTypeCount() const { return 3; }
+  ONNXTensorElementDataType GetOutputType(size_t) const
+  {
+    return ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  }
+
+private:
+  const char* m_provider;
+};
 } // namespace
 
 extern "C" OrtStatus* ORT_API_CALL
@@ -490,6 +573,7 @@ RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
       static MoeForwardOp moe("CPUExecutionProvider");
       static GatedDeltaOp delta("CPUExecutionProvider");
       static HcExpandOp expand("CPUExecutionProvider");
+      static AttentionOp attention("CPUExecutionProvider");
       Ort::CustomOpDomain result("ndnsf.qwen4");
       result.Add(&ngram);
       result.Add(&gather);
@@ -498,6 +582,7 @@ RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
       result.Add(&moe);
       result.Add(&delta);
       result.Add(&expand);
+      result.Add(&attention);
       return result;
     }();
     return ortApi->AddCustomOpDomain(options, domain);
