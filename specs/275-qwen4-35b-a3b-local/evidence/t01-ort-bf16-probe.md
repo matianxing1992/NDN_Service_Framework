@@ -38,3 +38,12 @@
 `tests/unit-tests/onnx-source.t.cpp::ExternalBf16RowsRequireCastBeforeCpuMatMul`，
 由 `build/onnx-source --run_test='*/ExternalBf16RowsRequireCastBeforeCpuMatMul'` 覆盖。
 临时探针模型不提交为产品输入。
+
+## 资产准备状态（2026-12-04 02:45）
+
+- 本机缓存目录：`/home/tma1/.cache/ndnsf/qwen4-35b-a3b/source`
+- 已取得 config、README、tokenizer 说明等小文件，约 320 MB 后下载停滞。
+- 对 HF LFS 的 range 测试约 **1 MB/s**；33 个 safetensors 共 113,646,523,896 B，
+  按该速率约 30 小时，不能作为本轮可完成的 T01 物料步骤。
+- `torch` CPU 工具链的下载同样停滞；本机没有可用的 Qwen4 ONNX 导出环境。
+- 已停止后台下载进程，未把不完整缓存标记为 READY。T01 仍缺 Qwen4 权重和导出工具链。
