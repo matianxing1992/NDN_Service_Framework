@@ -6,11 +6,14 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <set>
 #include <stdexcept>
@@ -26,6 +29,54 @@ struct CapturedTensor {
   Json tensor;
 };
 using Capture = std::map<std::size_t, std::map<std::string, CapturedTensor>>;
+
+class ReplayGraphFile
+{
+public:
+  ReplayGraphFile(const std::filesystem::path& source, const onnx::ModelProto& graph)
+  {
+    const auto parent = std::filesystem::absolute(source).parent_path();
+    auto pattern = (parent / ".qwen4-replay.XXXXXX").string();
+    const auto directory = ::mkdtemp(pattern.data());
+    if (directory == nullptr)
+      throw std::runtime_error("cannot create a private replay graph directory");
+    m_directory = directory;
+    m_path = m_directory / source.filename();
+    try {
+      std::filesystem::create_hard_link(parent / "model.onnx.data", m_directory / "model.onnx.data");
+      std::ofstream stream(m_path, std::ios::binary);
+      if (!graph.SerializeToOstream(&stream))
+        throw std::runtime_error("cannot write the replay graph with capture outputs");
+      stream.close();
+      if (!stream)
+        throw std::runtime_error("cannot finish writing the replay graph");
+    }
+    catch (...) {
+      remove();
+      throw;
+    }
+  }
+
+  ~ReplayGraphFile()
+  {
+    remove();
+  }
+
+  ReplayGraphFile(const ReplayGraphFile&) = delete;
+  ReplayGraphFile& operator=(const ReplayGraphFile&) = delete;
+
+  const std::filesystem::path& path() const { return m_path; }
+
+private:
+  void remove() const noexcept
+  {
+    std::error_code ignored;
+    std::filesystem::remove_all(m_directory, ignored);
+  }
+
+  std::filesystem::path m_directory;
+  std::filesystem::path m_path;
+};
 
 std::vector<float>
 readCompiledHead(const onnx::GraphProto& graph, const std::vector<char>& sidecar)
@@ -146,15 +197,16 @@ compareCapture(const std::string& name, const Json& actual, const Ort::Value& ex
 int
 main(int argc, char** argv)
 {
-  if (argc < 3 || argc > 6) return 2;
+  if (argc < 3 || argc > 8) return 2;
   try {
     const bool frozenInputs = argc >= 4 && std::string_view(argv[3]) == "--fixture";
     if (frozenInputs && argc < 5)
       throw std::invalid_argument("--fixture requires a token fixture file");
-    const bool ppCapture = !frozenInputs && argc == 5;
-    const bool epCapture = !frozenInputs && argc == 6;
+    if (!frozenInputs && argc > 6) return 2;
+    const bool ppCapture = argc == (frozenInputs ? 7 : 5);
+    const bool epCapture = argc == (frozenInputs ? 8 : 6);
     const auto firstCapture = frozenInputs ? 5 : 3;
-    const auto captureEnd = epCapture ? 5 : argc;
+    const auto captureEnd = epCapture ? argc - 1 : argc;
     const bool haveCaptures = captureEnd > firstCapture;
     onnx::ModelProto model;
     std::ifstream graphFile(argv[1], std::ios::binary);
@@ -222,9 +274,33 @@ main(int argc, char** argv)
       for (const auto& value : graph.value_info()) {
         if (observedNames.count(value.name()) != 0) *graph.add_output() = value;
       }
+      if (frozenInputs) {
+        const auto head = std::find_if(graph.initializer().begin(), graph.initializer().end(),
+          [] (const auto& value) { return value.name() == "lm_head.weight"; });
+        if (head == graph.initializer().end() || head->dims_size() != 2 || head->dims(1) <= 0)
+          throw std::runtime_error("compiled source does not declare the PP2 hidden width");
+        const auto add = [&] (const std::string& name, int elementType,
+                              std::initializer_list<std::int64_t> shape) {
+          if (std::any_of(graph.output().begin(), graph.output().end(),
+              [&] (const auto& value) { return value.name() == name; }))
+            return;
+          auto& value = *graph.add_output();
+          value.set_name(name);
+          auto& tensor = *value.mutable_type()->mutable_tensor_type();
+          tensor.set_elem_type(elementType);
+          for (const auto extent : shape) {
+            auto* dimension = tensor.mutable_shape()->add_dim();
+            if (extent == -1) dimension->set_dim_param("seq");
+            else dimension->set_dim_value(extent);
+          }
+        };
+        add("layer19.hidden0", onnx::TensorProto::FLOAT, {-1, 4, head->dims(1)});
+        add("ple_input_ids", onnx::TensorProto::INT64, {-1});
+        add("position_ids", onnx::TensorProto::INT64, {4, -1});
+      }
     }
     if (epCapture) {
-      const std::string_view kind(argv[5]);
+      const std::string_view kind(argv[argc - 1]);
       if (ep || (kind != "partials" && kind != "sums"))
         throw std::invalid_argument("EP2 capture requires a FULL reference and partials or sums");
       const auto name = kind == "partials" ? ".partial" : ".routed";
@@ -232,6 +308,14 @@ main(int argc, char** argv)
         const auto port = "layer" + std::to_string(layer) + name;
         observedNames.emplace(port + '0', port + '0');
         observedNames.emplace(port + '1', port + (kind == "partials" ? '1' : '0'));
+      }
+      if (frozenInputs) {
+        std::set<std::string> exports;
+        for (const auto& [_, source] : observedNames) exports.insert(source);
+        for (const auto& value : graph.value_info()) {
+          if (exports.erase(value.name()) != 0) *graph.add_output() = value;
+        }
+        if (!exports.empty()) throw std::invalid_argument("missing expert reference output ports");
       }
     }
     const auto replayOutputCount = originalOutputCount + comparisonCount;
@@ -260,12 +344,18 @@ main(int argc, char** argv)
       options.AddExternalInitializersFromFilesInMemory(
         {ORT_TSTR("model.onnx.data")}, {initializer.data()}, {initializer.size()});
     }
+    std::unique_ptr<ReplayGraphFile> replayGraph;
     Ort::Session session{nullptr};
     if (frozenInputs) {
       // The full checkpoint is file-backed. ORT locates external ranges relative to the source.
       options.SetGraphOptimizationLevel(ORT_ENABLE_BASIC).DisableMemPattern().DisableCpuMemArena();
       options.AddConfigEntry("session.disable_prepacking", "1");
-      session = Ort::Session(environment, argv[1], options);
+      auto source = std::filesystem::path(argv[1]);
+      if (ppCapture || epCapture) {
+        replayGraph = std::make_unique<ReplayGraphFile>(source, model);
+        source = replayGraph->path();
+      }
+      session = Ort::Session(environment, source.c_str(), options);
     }
     else {
       const auto modelBytes = model.SerializeAsString();
@@ -440,6 +530,8 @@ main(int argc, char** argv)
       };
       for (std::size_t i = 1; i < inputNames.size(); ++i) {
         std::string name(inputNames[i]);
+        if (epCapture && compiled && (name.size() < 3 || name.compare(name.size() - 3, 3, ".r0") != 0))
+          name += ".r0";
         compare(name, successor[i], true);
         if (epCapture) {
           if (name.size() < 3 || name.compare(name.size() - 3, 3, ".r0") != 0)

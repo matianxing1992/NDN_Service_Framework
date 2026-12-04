@@ -166,18 +166,18 @@ class FullGraph:
                 [output, conv_next, recurrent_next], custom=True)
         return output
 
-    def position_frequencies(self, first_qsa, *, downstream=False):
-        prefix = "downstream." if downstream else ""
+    def position_frequencies(self, first_qsa, *, prefix="", received_positions=False,
+                             include_parameters=True):
         raw_past = f"layer{first_qsa}.qsa.raw"
         self.op("Shape", [raw_past], prefix + "prefix_shape")
         self.op("Shape", ["ple_input_ids"], prefix + "turn_shape")
         self.op("Gather", [prefix + "prefix_shape", "zero"], prefix + "prefix_extent")
         self.op("Gather", [prefix + "turn_shape", "zero"], prefix + "turn_extent")
         self.op("Add", [prefix + "prefix_extent", prefix + "turn_extent"], prefix + "position_end")
-        if not downstream:
-            self.op("Range", ["prefix_extent", "position_end", "one"], "text_positions")
+        if not received_positions:
+            self.op("Range", [prefix + "prefix_extent", prefix + "position_end", "one"], prefix + "text_positions")
         self.op("Range", ["zero", prefix + "position_end", "one"], prefix + "all_text_positions")
-        if not downstream:
+        if include_parameters:
             rope = self.config["rope_parameters"]
             rot_dim = int(self.config["head_dim"] * rope["partial_rotary_factor"])
             half = rot_dim // 2
@@ -189,11 +189,11 @@ class FullGraph:
             self.constant("rope_inverse", [rope["rope_theta"] ** (-2 * i / rot_dim) for i in range(half)],
                           T.FLOAT)
         for source, position, kind in (
-            ("text_positions", "position_ids", "query"),
+            (prefix + "text_positions", "position_ids" if received_positions else prefix + "position_ids", "query"),
             (prefix + "all_text_positions", prefix + "history_position_ids", "history"),
         ):
             target = prefix + kind
-            if not downstream or kind == "history":
+            if not received_positions or kind == "history":
                 self.op("Unsqueeze", [source, "axis_0"], target + ".row")
                 self.op("Tile", [target + ".row", "position_repeats"], position)
             self.op("Gather", [position, "rope_axes"], target + ".axes")
@@ -304,7 +304,7 @@ class FullGraph:
         self.op("Reshape", ["head.ordered", out_shape], "logits")
         self.outputs.append(helper.make_tensor_value_info("logits", T.FLOAT, [SEQUENCE, self.vocab]))
 
-    def compile(self, *, cut=None):
+    def compile(self, *, cut=None, experts_split=False):
         c = self.config
         kinds = c["layer_types"]
         block = c["indexer_compress_ratio"]
@@ -334,7 +334,9 @@ class FullGraph:
         self.constant("zero", [0], scalar=True)
         self.constant("one", [1], scalar=True)
         hidden = self.embed()
-        self.position_frequencies(kinds.index("full_attention"))
+        first_qsa = kinds.index("full_attention")
+        if not experts_split:
+            self.position_frequencies(first_qsa)
         downstream = ""
         for index, kind in enumerate(kinds):
             if index == cut:
@@ -346,13 +348,17 @@ class FullGraph:
                     ("position_ids", T.INT64, [4, SEQUENCE]),
                 ):
                     self.values.append(helper.make_tensor_value_info(name, dtype, shape))
-                self.position_frequencies(kinds.index("full_attention", index), downstream=True)
+                self.position_frequencies(kinds.index("full_attention", index), prefix="downstream.",
+                                          received_positions=True, include_parameters=False)
                 downstream = "downstream."
             source = TEXT + f"layers.{index}"
             layer = f"layer{index}"
             if index == 1:
                 hidden = self.ple(hidden, source, layer, 0)
             mixed, injection = self.mix(hidden, source + ".attn_hyper_connection", layer + ".attn")
+            if experts_split and kind == "full_attention":
+                downstream = layer + ".rotary."
+                self.position_frequencies(index, prefix=downstream, include_parameters=index == first_qsa)
             intermediate = (self.gated_delta(mixed, source, layer) if kind == "linear_attention"
                             else self.qsa_attention(mixed, source, layer, downstream))
             hidden = self.op("HcExpand", [hidden, intermediate, injection, "hc_expand"],
@@ -387,6 +393,99 @@ def write_json(path, value):
 
 def file_row(path):
     return {"path": path.name, "bytes": path.stat().st_size, "sha256": file_digest(path)}
+
+
+def compile_expert_layout(model, layout, hidden, streams):
+    full = model.graph
+    states = layout["state_pairs"][0]
+    successors = {successor: state for state, successor in states.items()}
+    initializers = {tensor.name for tensor in full.initializer}
+    producers = {name: index for index, node in enumerate(full.node) for name in node.output}
+    nodes, groups, values = [], [], []
+    state_pairs = [{}, {}]
+    inputs, outputs = [full.input[0]], []
+    layers = layout["layers"]
+
+    def name_for_rank(name, rank):
+        if (not name or name in ("input_ids", "hcut") or name in initializers or
+                name.endswith((".partial0", ".partial1"))):
+            return name
+        if name.endswith(".routed0"):
+            return name[:-1] + str(rank)
+        if name in successors:
+            return name_for_rank(successors[name], rank) + ".next"
+        if name in states:
+            stem = name[:-3] if name.endswith(".r0") else name
+            return stem + f".r{rank}"
+        return name if rank == 0 else name + ".r1"
+
+    def port(rank, original):
+        result = onnx.ValueInfoProto()
+        result.CopyFrom(original)
+        result.name = name_for_rank(result.name, rank)
+        return result
+
+    def group(stage, rank, layer, section, state):
+        first = len(nodes)
+        if stage == "expert" and rank == 1 and layer == 0:
+            # Retain the admitted token slice for later local PLE and QSA calls.
+            nodes.append(helper.make_node("Identity", ["ple_input_ids"], ["ple_input_ids.r1"]))
+        for original in section:
+            node = onnx.NodeProto()
+            node.CopyFrom(original)
+            for bindings in (node.input, node.output):
+                bindings[:] = [name_for_rank(name, rank) for name in bindings]
+            nodes.append(node)
+        groups.append(dict(id=f"layer{layer}.{stage}{rank}", rank=rank, layer=layer,
+                           nodes=list(range(first, len(nodes))), state=state))
+
+    input_ports = {value.name: value for value in full.input}
+    output_ports = {value.name: value for value in full.output}
+    begin = producers["hcut"] + 1
+    group("ingress", 0, 0, full.node[:begin], [])
+    values.append(helper.make_tensor_value_info("ple_input_ids", T.INT64, [SEQUENCE]))
+    values.append(helper.make_tensor_value_info("ple_input_ids.r1", T.INT64, [SEQUENCE]))
+    values.append(helper.make_tensor_value_info("hcut", T.FLOAT, [SEQUENCE, streams, hidden]))
+    for layer in range(layers):
+        prefix = f"layer{layer}."
+        end = producers[prefix + "hidden0"] + 1
+        partial0 = producers[prefix + "partial0"]
+        partial1 = producers[prefix + "partial1"]
+        reduction = producers[prefix + "routed0"]
+        if not (begin <= partial0 and partial1 == partial0 + 1 and reduction == partial1 + 1 < end):
+            raise ValueError("QWEN4_GRAPH_EP2_LAYER_ORDER")
+        for rank, expert in enumerate((partial0, partial1)):
+            local_ports = []
+            for state, successor in states.items():
+                if not state.startswith(prefix):
+                    continue
+                local_input = port(rank, input_ports[state])
+                local_output = port(rank, output_ports[successor])
+                inputs.append(local_input)
+                outputs.append(local_output)
+                state_pairs[rank][local_input.name] = local_output.name
+                local_ports.append(local_input.name)
+            # Each rank uses its already disjoint BF16 expert initializer views.
+            group("expert", rank, layer, [*full.node[begin:partial0], full.node[expert]], local_ports)
+            values.append(helper.make_tensor_value_info(prefix + f"partial{rank}", T.FLOAT, [SEQUENCE, hidden]))
+        for rank in range(2):
+            group("sum", rank, layer, [full.node[reduction]], [])
+            values.append(helper.make_tensor_value_info(prefix + f"routed{rank}", T.FLOAT, [SEQUENCE, hidden]))
+        for rank in range(2):
+            if rank == 1 and layer == layers - 1:
+                continue
+            stop = len(full.node) if layer == layers - 1 else end
+            group("output", rank, layer, full.node[reduction + 1:stop], [])
+            for suffix, shape in (("after_attention", [SEQUENCE, streams, hidden]),
+                                  ("ffn.injection", [SEQUENCE, streams]),
+                                  ("ffn.mixed", [SEQUENCE, hidden]),
+                                  ("hidden0", [SEQUENCE, streams, hidden])):
+                values.append(helper.make_tensor_value_info(name_for_rank(prefix + suffix, rank), T.FLOAT, shape))
+        begin = end
+    outputs.append(output_ports["logits"])
+    graph = helper.make_graph(nodes, "Qwen4 text EP2", inputs, outputs, full.initializer, value_info=values)
+    model.graph.CopyFrom(graph)
+    return dict(groups=groups, state_pairs=state_pairs, layers=layers, mode="ep2")
 
 
 def write_official_package(source, output, config, result, mode):
@@ -430,7 +529,9 @@ def export(config, weights, receipt, output, *, ple_rows=FULL_PLE_ROWS, source=N
         verify_file(weights, weight_row)
     table = onnx.GraphProto.FromString(table_file.read_bytes())
     model, layout = FullGraph(config, table.initializer, weight_row["bytes"], ple_rows).compile(
-        cut=20 if mode == "pp2" else None)
+        cut=20 if mode == "pp2" else None, experts_split=mode == "ep2")
+    if mode == "ep2":
+        layout = compile_expert_layout(model, layout, config["hidden_size"], config["hc_count"])
     output.mkdir(mode=0o700)
     try:
         os.link(sidecar, output / SIDE_CAR)
@@ -457,7 +558,7 @@ def main():
     input_group.add_argument("--source", type=Path, help="seal deployment assets from the local frozen snapshot")
     parser.add_argument("--weights", type=Path, required=True, help="packed weights directory")
     parser.add_argument("--weights-receipt", type=Path, required=True, help="receipt from the weight packer")
-    parser.add_argument("--mode", choices=("full", "pp2"), default="full")
+    parser.add_argument("--mode", choices=("full", "pp2", "ep2"), default="full")
     parser.add_argument("--output", type=Path, required=True, help="new directory on the weight filesystem")
     args = parser.parse_args()
     try:

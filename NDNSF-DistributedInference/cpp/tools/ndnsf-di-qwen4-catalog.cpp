@@ -134,9 +134,18 @@ makeDescriptor(const NativeJson& manifest, const FileCommitment& graph,
 }
 
 void
-validateLayout(const qwen4::Qwen4OnnxLayout& physical, bool pipeline, std::int64_t hiddenSize)
+validateLayout(const qwen4::Qwen4OnnxLayout& physical, const std::string& mode,
+               std::int64_t hiddenSize)
 {
   const auto& plan = physical.plan;
+  if (mode == "ep2") {
+    if (plan.roles.size() != 2 || plan.steps.size() != 240 || plan.dependencies.size() != 82 ||
+        physical.state.inputs.at(plan.roles.front()).size() != 92 ||
+        physical.state.inputs.at(plan.roles.back()).size() != 92)
+      throw std::invalid_argument("QWEN4_CATALOG_EP2_CLOSURE");
+    return;
+  }
+  const bool pipeline = mode == "pp2";
   const auto& first = plan.steps.front();
   const auto& last = plan.steps.back();
   using Shape = std::vector<std::variant<std::int64_t, std::string>>;
@@ -188,7 +197,7 @@ sealCatalog(const fs::path& manifestPath, const fs::path& receiptPath, const ndn
     readFile<std::string>(receiptPath, fileSize(receiptPath, MAX_METADATA_BYTES)), 32);
   if (producer.empty() || manifest.at("schema") != "ndnsf-model-assets-v1" ||
       manifest.at("state") != "SEALED" || manifest.at("revision") != receipt.at("revision") ||
-      receipt.at("layers") != 40 || receipt.at("states") != 92)
+      receipt.at("layers") != 40)
     throw std::invalid_argument("QWEN4_CATALOG_SOURCE_IDENTITY");
   const auto& files = manifest.at("files");
   if (files.at("canonicalGraph") != receipt.at("graph") ||
@@ -200,9 +209,12 @@ sealCatalog(const fs::path& manifestPath, const fs::path& receiptPath, const ndn
   const auto tokenizer = commitment(parent, files.at("tokenizer"), 32U << 20);
   const auto layoutFile = commitment(parent, receipt.at("layout"), MAX_METADATA_BYTES);
   const auto layout = nativeParseJson(readCommittedFile<std::string>(layoutFile), 32);
-  const bool pipeline = layout.at("mode") == "pp2";
-  if ((!pipeline && layout.at("mode") != "full") || layout.at("layers") != 40 ||
-      layout.at("groups").size() != (pipeline ? 2U : 1U))
+  const auto mode = layout.at("mode").get<std::string>();
+  const bool expert = mode == "ep2";
+  const bool pipeline = mode == "pp2";
+  const auto stateCount = expert ? 184U : 92U;
+  if ((!expert && !pipeline && mode != "full") || layout.at("layers") != 40 ||
+      receipt.at("states") != stateCount || layout.at("groups").size() != (expert ? 240U : pipeline ? 2U : 1U))
     throw std::invalid_argument("QWEN4_CATALOG_LAYOUT");
   const qwen::NativeTokenizer tokenizerCheck(tokenizer.path.string(), tokenizer.digest);
 
@@ -230,16 +242,18 @@ sealCatalog(const fs::path& manifestPath, const fs::path& receiptPath, const ndn
     throw std::invalid_argument("QWEN4_CATALOG_LOGITS_CONTRACT");
   auto physical = qwen4::buildQwen4OnnxLayout(inspection, source.modelBytes, layout,
                                               control.requireActive);
-  if (inspection.graph.modelInputs.size() != 93 ||
-      inspection.graph.modelOutputs.size() != 93)
-    throw std::invalid_argument(pipeline ? "QWEN4_CATALOG_PP2_CLOSURE" : "QWEN4_CATALOG_FULL_CLOSURE");
-  validateLayout(physical, pipeline, manifest.at("modelContract").value("hiddenSize", 0));
+  if (inspection.graph.modelInputs.size() != stateCount + 1 ||
+      inspection.graph.modelOutputs.size() != stateCount + 1)
+    throw std::invalid_argument("QWEN4_CATALOG_MODEL_PORT_CLOSURE");
+  validateLayout(physical, mode, manifest.at("modelContract").value("hiddenSize", 0));
   std::map<std::uint64_t, std::string> roleByNode;
   std::map<std::string, std::uint64_t> bytesByRole;
   for (const auto& step : physical.plan.steps) {
     bytesByRole.try_emplace(step.unitId, 0);
     for (const auto ordinal : step.onnxNodeIndices) roleByNode.emplace(ordinal, step.unitId);
-    for (const auto& [state, successor] : physical.state.outputs.at(step.unitId)) {
+  }
+  for (const auto& role : physical.plan.roles) {
+    for (const auto& [state, successor] : physical.state.outputs.at(role)) {
       if (successor.size() != 1 || successor.front() != state + ".next")
         throw std::invalid_argument("QWEN4_CATALOG_STATE_SUCCESSOR: " + state);
     }
@@ -306,10 +320,16 @@ sealCatalog(const fs::path& manifestPath, const fs::path& receiptPath, const ndn
     throw std::runtime_error("QWEN4_CATALOG_PLANNING_SEAL");
   const auto& candidate = loaded.planningCache->candidates.at(0);
   const auto& initial = candidate.candidate.executionPlan.stateInitialValues;
-  if (candidate.roles.size() != bytesByRole.size() ||
-      initial.size() != 1 ||
-      physical.state.inputs.at(physical.plan.roles.front()).count(initial.begin()->first) != 1)
+  if (candidate.roles.size() != bytesByRole.size() || initial.size() != (expert ? 2U : 1U))
     throw std::runtime_error("QWEN4_CATALOG_STATE_SEAL");
+  for (const auto& role : physical.plan.roles) {
+    const auto& inputs = physical.state.inputs.at(role);
+    const auto count = std::count_if(initial.begin(), initial.end(), [&] (const auto& entry) {
+      return inputs.count(entry.first) != 0;
+    });
+    if (count != (expert || role == physical.plan.roles.front() ? 1 : 0))
+      throw std::runtime_error("QWEN4_CATALOG_STATE_SEAL");
+  }
   const auto prepared = loaded.preparation->sourceRefFor(loaded.model.descriptor);
   if (!prepared || !prepared->materialManifest || prepared->materialManifest->payloads.size() >
       NATIVE_FILESYSTEM_MATERIAL_RECEIPT_MAX_OBJECTS)

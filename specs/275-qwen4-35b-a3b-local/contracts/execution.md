@@ -193,6 +193,12 @@ fixture 按官方模板显式记录协议标记的 ID，兼容 tokenizer 用于 
 的前缀长度构造历史 RoPE，位置和张量的类型、shape、生产者及接续关系由原生 catalog 封存。
 目录按各范围实际使用的 initializer 对角色计费，共用 initializer 在每个使用角色计入，剩余内存由两个角色平分。
 
+`--mode ep2` 复用同一 BF16 sidecar。rank0 负责输入 embedding，并通过现有 `ACTIVATION` 边交付
+`hcut` 和 `ple_input_ids`。每个 rank 用自己的 QSA 历史和 PLE 状态恢复本地算子输入，按本 rank
+的专家范围取权重。每层每 rank 生成一份部分量并经 `TENSOR_PARTIAL` 交给对端；原生 V2 `SUM`
+绑定这两份部分量。两 rank 各有 92 个状态输入，rank0 负责最终词表投影。
+`--capture partials` 与 `--capture sums` 分别保留中间张量与状态，使用同一输入独立运行。
+
 安装工具 `ndnsf-di-qwen4-catalog ASSET-MANIFEST.json GRAPH-RECEIPT.json REQUESTER-PREFIX`
 从与资产 manifest 同目录的 graph、外置权重、layout 和 tokenizer 生成 FULL 目录。
 图制备回执承诺 layout 的文件名、字节数和摘要。原生入口用范围读取器验证外置权重，

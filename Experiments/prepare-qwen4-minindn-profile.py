@@ -39,6 +39,8 @@ def prepare(assets, fixture_path, output, timeout, capture):
     if tuple(map(len, stages)) not in ((1,), (1, 1), (2,)):
         raise ValueError("QWEN4_PROFILE_ROLE_LAYOUT")
     roles = [role for stage in stages for role in stage]
+    if capture in ("partials", "sums") and len(stages[0]) != 2:
+        raise ValueError("QWEN4_PROFILE_EXPERT_CAPTURE_REQUIRES_EP2")
     pairs = [(value[0], catalog["state_outputs"][role][key][0])
              for role in roles for key, value in sorted(catalog["state_inputs"][role].items())]
     max_new = fixture["maxNewTokens"]
@@ -96,6 +98,11 @@ def prepare(assets, fixture_path, output, timeout, capture):
                 profile["providerCapture"]["provider-0"]["capture-logits-output"] = [
                     "layer19.hidden0", "ple_input_ids", "position_ids",
                 ]
+            if capture in ("partials", "sums"):
+                kind = "partial" if capture == "partials" else "routed"
+                for rank in range(len(roles)):
+                    names = profile["providerCapture"][f"provider-{rank}"].setdefault("capture-logits-output", [])
+                    names.extend(f"layer{layer}.{kind}{rank}" for layer in range(contract["layers"]))
         path = output / "profile.json"
         write_json(path, profile)
         return path
@@ -110,7 +117,8 @@ def main():
     parser.add_argument("--fixture", type=Path, required=True, help="two frozen token turns and maxNewTokens")
     parser.add_argument("--output", type=Path, required=True, help="new directory for the local profile")
     parser.add_argument("--request-timeout-ms", type=int, required=True)
-    parser.add_argument("--capture", action="store_true", help="capture Provider logits and complete state")
+    parser.add_argument("--capture", nargs="?", const="state", choices=("state", "partials", "sums"),
+                        help="capture state and logits, optionally with EP2 partials or sums")
     args = parser.parse_args()
     try:
         print(prepare(args.assets, args.fixture, args.output, args.request_timeout_ms, args.capture))
