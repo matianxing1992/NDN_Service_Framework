@@ -766,3 +766,14 @@ mapping；这属于 graph/catalog 的新增工作，尚未实现。
 
 Attention 的 KV cache 输入/输出可用于两轮接续。仍需把 40 层 toy 图的全部
 GDN/Attention/PLE 状态暴露给 catalog 和 NDN。
+
+## PLE 两轮状态缺口（2026-12-04）
+
+检查 PLE 的两步路径后发现两个缺失的状态：
+
+- `PleLayer` 的 conv state 已作为 op 输出，可以显式接续；
+- 但 `PleNgram` 的 n-gram 历史/前一轮 token context 没有作为图输入暴露；当前
+  调用每次从 EOS 前导重新开始，第二步的 n-gram id 会与 PyTorch 的 cache 历史不一致。
+
+因此 PLE 的两轮接续不能只靠 conv state；需要把 n-gram context（或等价 token
+window）暴露为图输入/state，并更新 catalog state mapping。该实现尚未完成。
