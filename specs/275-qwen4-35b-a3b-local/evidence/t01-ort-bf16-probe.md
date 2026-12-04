@@ -119,3 +119,10 @@ RMSNorm、key/query gate、short conv 和残差组合为 `[tokens, streams, hidd
 1 token/1 stream/1 hidden 全 1 权重验证 `mixed=0.6750375274`、
 `injection=1.4621171573`，并验证 no-injection 路径；测试通过。真实 hc 权重
 尚未接入。
+
+## Qwen4 MoE router（2026-12-04）
+
+新增 `qwen4MoeRoute`：F32 router logits 上做 softmax，按概率取 top-k，
+在选中集合内归一化，返回 expert indices/weights。Native test 用 2 experts
+验证 top-1、top-2 归一化和尺寸拒绝；测试通过。实际 256-expert 权重、专家
+partial 和 SUM 尚未接入。

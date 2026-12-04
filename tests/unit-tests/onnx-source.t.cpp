@@ -7,6 +7,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/onnx-tensor-type.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-ple.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-hc.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-moe.hpp"
 
 #include <boost/process.hpp>
 #include <onnx/onnx_pb.h>
@@ -1186,6 +1187,14 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
   const auto hcNoInject = qwen4::qwen4HcMix(pleHidden, 1, 1, 1, 1, hcWeights, 1e-6F, false);
   BOOST_CHECK(hcNoInject.mixed == hc.mixed);
   BOOST_CHECK(hcNoInject.injection.empty());
+  const auto routing = qwen4::qwen4MoeRoute({1.0F, 0.0F}, 1, 2, 2, 1, {1.0F, 0.0F, 0.0F, 0.0F});
+  BOOST_CHECK_EQUAL(routing.indices.at(0), 0);
+  BOOST_CHECK_CLOSE(routing.weights.at(0), 1.0F, 0.0001);
+  const auto split = qwen4::qwen4MoeRoute({1.0F, 0.0F}, 1, 2, 2, 2, {1.0F, 0.0F, 0.0F, 0.0F});
+  BOOST_CHECK_EQUAL(split.indices.at(0), 0); BOOST_CHECK_EQUAL(split.indices.at(1), 1);
+  BOOST_CHECK_CLOSE(split.weights.at(0) + split.weights.at(1), 1.0F, 0.0001);
+  BOOST_CHECK_THROW(qwen4::qwen4MoeRoute({1.0F}, 1, 2, 2, 1, {1, 0, 0, 0}),
+                    std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_CASE(ExternalBf16RowsRequireCastBeforeCpuMatMul)
