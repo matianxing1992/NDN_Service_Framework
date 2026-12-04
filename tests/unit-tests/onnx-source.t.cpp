@@ -1196,6 +1196,10 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
   const auto hcNoInject = qwen4::qwen4HcMix(pleHidden, 1, 1, 1, 1, hcWeights, 1e-6F, false);
   BOOST_CHECK(hcNoInject.mixed == hc.mixed);
   BOOST_CHECK(hcNoInject.injection.empty());
+  const auto expanded = qwen4::qwen4HcExpand({1, 2, 3, 2}, {10, 10}, {0.5F, 0.5F}, 1, 2, 2);
+  BOOST_CHECK(expanded == std::vector<float>({6, 7, 8, 7}));
+  BOOST_CHECK_THROW(qwen4::qwen4HcExpand({1, 2}, {10}, {0.5F}, 1, 2, 2),
+                    std::invalid_argument);
   const auto routing = qwen4::qwen4MoeRoute({1.0F, 0.0F}, 1, 2, 2, 1, {1.0F, 0.0F, 0.0F, 0.0F});
   BOOST_CHECK_EQUAL(routing.indices.at(0), 0);
   BOOST_CHECK_CLOSE(routing.weights.at(0), 1.0F, 0.0001);

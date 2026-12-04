@@ -206,3 +206,10 @@ Q/K per-head RMSNorm（1+weight）、M-RoPE、GQA repeat、causal/selected mask�
 softmax、sigmoid gate、o_proj，并维护 K/V cache。Native test 用 1 head/2D
 identity 权重验证输出 `[0.5,0]`；测试通过。QSA selected mask 的 cache/tail
 和真实权重仍待接入。
+
+## HC expand（2026-12-04）
+
+新增 `qwen4HcExpand`：把单个 sublayer 的 `[tokens,hidden]` 输出按每个 stream 的
+injection 加回 `[tokens,streams,hidden]` 残差。Native test 验证
+`hyper {1,2,3,2}` + `sublayer {10,10}×0.5` 得到 `{6,7,8,7}` 和尺寸拒绝；
+测试通过。C++ toy layer 仍待组合。

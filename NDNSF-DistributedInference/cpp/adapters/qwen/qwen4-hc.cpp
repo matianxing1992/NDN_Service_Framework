@@ -53,4 +53,26 @@ qwen4HcMix(const std::vector<float>& hidden, std::int64_t tokens,
   return result;
 }
 
+std::vector<float>
+qwen4HcExpand(const std::vector<float>& hyper, const std::vector<float>& sublayer,
+              const std::vector<float>& injection, std::int64_t tokens,
+              std::int64_t streams, std::int64_t hiddenSize)
+{
+  if (tokens <= 0 || streams <= 0 || hiddenSize <= 0 ||
+      hyper.size() != static_cast<std::size_t>(tokens * streams * hiddenSize) ||
+      sublayer.size() != static_cast<std::size_t>(tokens * hiddenSize) ||
+      injection.size() != static_cast<std::size_t>(tokens * streams))
+    throw std::invalid_argument("QWEN4_HC_EXPAND");
+  std::vector<float> output(hyper.size());
+  for (std::int64_t token = 0; token < tokens; ++token)
+    for (std::int64_t stream = 0; stream < streams; ++stream)
+      for (std::int64_t column = 0; column < hiddenSize; ++column) {
+        const auto index = static_cast<std::size_t>((token * streams + stream) * hiddenSize + column);
+        output[index] = hyper[index] +
+          sublayer[static_cast<std::size_t>(token * hiddenSize + column)] *
+          injection[static_cast<std::size_t>(token * streams + stream)];
+      }
+  return output;
+}
+
 } // namespace ndnsf::di::qwen4
