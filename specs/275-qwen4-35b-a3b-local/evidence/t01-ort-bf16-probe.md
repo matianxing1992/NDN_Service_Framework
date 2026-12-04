@@ -615,3 +615,14 @@ HcExpand` 组装 custom-op 图；PLE 使用 `PleNgram`+`PleLayer`。
 - **maxabs = 2.50e-5**，通过（BF16 PLE/舍入范围）。
 
 40 层同构 toy 现在同时具备：结构跑通（ORT）和独立 PyTorch 数值参考。
+
+## Toy ONNX 图身份（2026-12-04）
+
+用维护的 `generate-qwen4-toy40.py` 重新生成 40 层图：
+
+- 244 nodes、48 initializers；
+- 3.4 MB；
+- SHA-256 `sha256:5e03204569229ba590d34f7e4aa76c0766e5a689c273d51dc7b1f869079ef472`；
+- 已写入 `tests/fixtures/spec275/qwen4-toy-manifest.json`。
+
+这是后续 toy `ONNX_SOURCE` catalog 可引用的图身份；尚不是 catalog 或运行证据。
