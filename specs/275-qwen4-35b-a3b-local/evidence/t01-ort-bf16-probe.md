@@ -1076,3 +1076,16 @@ Attention custom op 接受 `[T,T]` 选择 mask 后，T=2、逐 query 不同可�
 
 测试 `RequestCatalogLoadsQwen4Ep2RankStateful` 通过。尚未把两个 rank 放进同一个
 候选、执行 SUM 或 MiniNDN。
+
+## 一层 EP2 合并候选（2026-12-04）
+
+新增 `qwen4-ep2-layer.onnx`：同一图内包含两个 rank 分支
+
+- rank0 `[0,128)`、rank1 `[128,256)` 的 `MoeExpertPartialBf16Local`；
+- `MoeSum` 使用 rank ids `{0,1}` 和 epoch/layer/edge 校验；
+- `state_in/state_out` 状态端口。
+
+catalog 通过 `NativeRequestCatalog::load`，state mapping 为 `state_in -> state_out`。
+测试 `RequestCatalogLoadsQwen4Ep2Layer` 通过。
+
+未执行：本地 ORT 1.16 与 custom-op 库的 ABI 26 不匹配，数值运行仍需匹配的 ORT 1.26/1.32。

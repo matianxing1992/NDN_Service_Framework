@@ -250,3 +250,8 @@ Attention [T,T] mask 与 PyTorch 对比 5.59e-9；QSA mask 尚未自动接入 la
 ### 2026-12-04 一层 EP2 rank catalog
 
 两个 rank 的 1 层 stateful catalog 均加载；待合并两 rank、SUM 与 MiniNDN。
+
+
+### 2026-12-04 合并 EP2 层
+
+一层图含两个 rank 分支 + MoeSum，catalog 加载通过；数值运行受本地 ORT ABI 限制。
