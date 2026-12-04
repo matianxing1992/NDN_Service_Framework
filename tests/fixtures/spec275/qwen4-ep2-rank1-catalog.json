@@ -1,0 +1,86 @@
+{
+  "input_format": "JSON",
+  "max_payload_bytes": 32,
+  "model": {
+    "adapter": {
+      "abi": "qwen-native-onnxruntime-cpu-v1",
+      "backends": [
+        "onnxruntime"
+      ],
+      "deterministic_analysis": true,
+      "graph_inspectable": true,
+      "graph_schema_digest": "sha256:7409e114f09edefedd55363b1eec0192cf9abc04fe9b32e3a893ae15e5221c4a",
+      "input_schema_digest": "sha256:e7b1879a1223f4351d680aea54ce63f97b73d85946583b676925a4962f6d0b7b",
+      "model_formats": [
+        "onnx"
+      ],
+      "name": "qwen",
+      "options_schema_digest": "sha256:0e4a7697ea036c97a78d903d04916ccfc2e827ff1696684c90d9fc7b194c0b31",
+      "precisions": [
+        "float32"
+      ],
+      "result_schema_digest": "sha256:e59a6a3ffa2987f23a8237d377a056d869a8bfef6d7de517c93adb658c51e4df",
+      "split_schema_digest": "sha256:a9c85698b3e9910797580edd576cb657ee0ea7d80f6a628579b105ad359713de",
+      "splittable": true,
+      "state_digest": "sha256:6e7b3c963a0d3921b2ad79b0659bc0180afcd061de1931885c5dc46f549f4f00",
+      "state_schema_digest": "sha256:85be7319532a80fbac1c5e3e8d8e92d4252b4713234260bb329dbfc101d263e5",
+      "tasks": [
+        "text-generation"
+      ],
+      "version": "1"
+    },
+    "content_digest": "sha256:6f3a2062c1c4939390704f9a48880d802a8c5592cec4d271e88525f725cb6a3f",
+    "graph_digest": "sha256:b809001556f797e26e5f68fde923ac39712cf0b7430af500b750d8cc997ba80c",
+    "model_format": "onnx",
+    "model_name": "qwen4-ep2-rank1",
+    "precision": "float32",
+    "semantics_digest": "sha256:45e47f88bf9813af4da5ff07deafd7398d78f28ca5ea994501e5a6d2864d4924",
+    "source_revision": "toy"
+  },
+  "recipe": {
+    "artifact_profile_digest": "sha256:148de9c5a7a44d19e56cd9ae1a554bf67847afb0c58f6e12fa29ac7ddfca9940",
+    "assembler_descriptor_digest": "sha256:ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
+    "backend_abi": "fixture-abi",
+    "precision": "float32",
+    "quantization": "none",
+    "layout": "NCHW",
+    "padding": "none",
+    "protection_epoch": "e",
+    "max_source_bytes": 8388608,
+    "max_assembled_bytes": 8388608,
+    "max_nodes": 32
+  },
+  "schema": "ndnsf-di-native-request-catalog-v1",
+  "splitter": {
+    "kind": "ONNX_SOURCE",
+    "selection_mode": "full",
+    "roles": [
+      "FullModel"
+    ],
+    "input_ingress_role": "FullModel",
+    "result_egress_role": "FullModel"
+  },
+  "state_inputs": {
+    "FullModel": {
+      "state_in": [
+        "state_in"
+      ]
+    }
+  },
+  "state_outputs": {
+    "FullModel": {
+      "state_out": [
+        "state_out"
+      ]
+    }
+  },
+  "source": {
+    "data_name": "/fixture/qwen4-ep2-rank1",
+    "digest": "sha256:6f3a2062c1c4939390704f9a48880d802a8c5592cec4d271e88525f725cb6a3f",
+    "model_manifest_digest": "sha256:891809c735ff5e4e047caeba0599a3213ebf6cdb7f519b68237a5ca09a5b1812",
+    "canonical_graph_digest": "sha256:ff211930990be12967862edcaedb6c7cb350189ff854b605e8eec733fc4a85c6"
+  },
+  "publication": {
+    "artifact_root": "/fixture/artifacts"
+  }
+}

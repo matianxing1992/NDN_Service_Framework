@@ -1063,3 +1063,16 @@ Attention custom op 接受 `[T,T]` 选择 mask 后，T=2、逐 query 不同可�
 
 结合 QSA mask T=16 0 mismatch，QSA prefill 的 mask 选择与 attention 消费路径已通；
 还缺把 QSA 输出 mask 自动接入 Qwen4 layer 图。
+
+## 一层 stateful EP2 rank catalog（2026-12-04）
+
+新增两个 1 层 EP2 rank fixture：
+
+- rank0：`MoeExpertPartialBf16Local`，local experts `[0,128)`，offset 0；
+- rank1：local experts `[128,256)`，offset 128；
+- 图包含 `state_in/state_out` 状态端口和 `partial` 输出；
+- 两个 catalog 均通过 `NativeRequestCatalog::load`，state mapping 为
+  `state_in -> state_out`。
+
+测试 `RequestCatalogLoadsQwen4Ep2RankStateful` 通过。尚未把两个 rank 放进同一个
+候选、执行 SUM 或 MiniNDN。

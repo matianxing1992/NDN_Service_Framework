@@ -4,23 +4,27 @@
 
 | 任务／详情 | 状态 | 依赖 | 证据与剩余验收 | Updated |
 | --- | --- | --- | --- | --- |
-| [T00 · Toy 合同与两轮会话](#t00--toy-合同与两轮会话) | IN_PROGRESS | — | 已有 40 层组件/状态对照和 FULL／PP catalog 证据。下一批闭合 BF16 rank-local、QSA prefill、有状态 EP 计划与安装版 MiniNDN。 | 2026-12-04 11:06 -06:00 |
-| [T01 · 冻结物料和 CPU FULL](#t01--冻结物料和-cpu-full) | BLOCKED | T00 | 历史 Tiger 源物料 33/33 SHA-256 与 PyTorch CPU 前向有记录。待核对本机源缓存、构建完整 ONNX 工件并完成本机 FULL。 | 2026-12-04 11:06 -06:00 |
-| [T02 · PP 与会话](#t02--pp-与会话) | BLOCKED | T01 | 已核算 cut20 权重并定位会话接续。待以 T00 的同一流程验证 35B 双段。 | 2026-12-04 11:06 -06:00 |
-| [T03 · EP 与全量对照](#t03--ep-与全量对照) | BLOCKED | T02 | 已核对 BF16 专家轴和 SUM 端口。待用 T00 的同一契约完成 35B 双 rank 资格和峰值复核。 | 2026-12-04 11:06 -06:00 |
+| [T00 · Toy 合同与两轮会话](#t00--toy-合同与两轮会话) | IN_PROGRESS | — | rank-local BF16 和 QSA mask 已有局部验证。当前动作是让原生 catalog 生成一层有状态 EP2 候选，并核对两 rank 物料与 SUM slots。 | 2026-12-04 11:38 -06:00 |
+| [T01 · 冻结物料和 CPU FULL](#t01--冻结物料和-cpu-full) | NOT_STARTED | T00 | 等 Toy 通过。核对本机 BF16 缓存并制备完整 ONNX，再做本机 FULL；历史 Tiger 结果仅供参考。 | 2026-12-04 11:38 -06:00 |
+| [T02 · PP 与会话](#t02--pp-与会话) | NOT_STARTED | T01 | 已核算 cut20 权重并定位会话接续。待以 T00 的同一流程验证 35B 双段。 | 2026-12-04 11:38 -06:00 |
+| [T03 · EP 与全量对照](#t03--ep-与全量对照) | NOT_STARTED | T02 | 已核对 BF16 专家轴和 SUM 端口。待用 T00 的同一契约完成 35B 双 rank 资格和峰值复核。 | 2026-12-04 11:38 -06:00 |
 
 ### T00 · Toy 合同与两轮会话
 
-- [ ] 补 [BF16 专家与部分量](contracts/ep2-qwen4-toy.md)和
-  [逐 query QSA、状态端口](contracts/execution.md#onnx-子图物料与状态端口)。
-  用 40 层同构 fixture 的 rank-local BF16 材料、非退化路由和因果 QSA。先用 C++ 独立判据
-  验证 `T=1` 与 `T>1`、全局 ID 到局部索引、有效零部分量、config 长度、归约后两 rank 一致。
-- [ ] 在现有 [catalog 到会话调用链](contracts/execution.md#当前调用链与改动)接入有状态 EP2。
-  实际走图/物料校验、ACK/Selection、两个 rank 写出部分量、生产链准入后 SUM、下一层和状态提交。
-  绑定安装版 custom-op 库及摘要，验证错库、重复／错误／缺 rank、错层／epoch／lineage、取消和清理。
+- [ ] **当前动作。** 从 `NativeRequestCatalog::load` 的真实入口开始，用一层 stateful GDN/MoE
+  小夹具表达两个 EP rank。新增最小候选生成和原生断言，验证本地专家范围、每 rank 状态映射、
+  两个不同来源的 SUM slots 和错范围拒绝。复用现有 V3 step/edge 格式，在 Waf 的
+  `unit-tests` 目标下运行 `Spec233OnnxSource` 的新增原生用例。
+  [catalog 到会话调用链](contracts/execution.md#当前调用链与改动)
+- [ ] 把该候选沿同一链接到 `MoeExpertPartialBf16Local`，接通
+  `QsaSelectRopeMask` 到 attention 和历史位置状态。沿 40 层图核对全局 ID 到局部索引、有效零部分量、
+  非退化路由、多 token prefill／append 和逐步状态。走真实 ACK/Selection、两个 rank 的 Data 准入、
+  SUM 和会话提交。绑定安装版 custom-op 库及摘要。验证错库、重复／错误／缺 rank、错层／epoch／lineage、
+  取消和清理。 [专家契约](contracts/ep2-qwen4-toy.md) · [状态端口](contracts/execution.md#onnx-子图物料与状态端口)
 - [ ] 从 [Toy 形状](contracts/execution.md#qwen4-toy-形状)生成一套可复现非退化资产，
   通过维护的宿主 renderer 形成 `ndnsf-di-deployment-v1`。准备 source-cache、catalog、tokenizer、
-  generation options、Provider/Authority/Requester 和测试证书。同步校验 40 层、合法 toy EOS、
+  generation options、Provider/Authority/Requester 和测试证书。所有输入和证书均在本机生成。
+  同步校验 40 层、合法 toy EOS、
   足以容纳两轮的上下文和真实存在的 ONNX 文件。EP fixture 按张量用一次 RNG 生成不同元素，
   并断言路由覆盖两个 rank，解决当前逐元素重复设置同一随机种子的问题。用安装版 `ndnsf-di cluster check`
   后 `cluster up` 启动实际 MiniNDN。用同一 native 入口完成 FULL、PP2 cut20、EP2 的两轮请求，
@@ -37,7 +41,8 @@
   `Qwen4PleNgramIdsMatchFrozenLayerOneFacts`（PLE/HC/MoE/GDN/QSA/mRoPE 组件样例）。
   完整 CPU 小图、真实权重、ONNX entry 和峰值仍待验证；详见
   [T01 探针](evidence/t01-ort-bf16-probe.md)。
-- [ ] 核对本机只读源缓存的 33 个 shard（若复用已校验的历史源物料，仍按锁定摘要复核位置和权限）。
+- [ ] 核对本机只读源缓存的 33 个 shard 和官方固定摘要。源文件若尚未准备，记录到 T01 的资产状态，
+  T00 的本机实现和验证继续。正式制备和运行从本机缓存开始。
   按 T00 的同一角色和状态契约制备 ONNX 外置物料，验证文件上限、按需 BF16 供数和真实 session
   初始化。在 200 GB 预算内，以安装版单 Provider 跑两轮和全历史重放。历史 Tiger PyTorch 前向仅为参考。
 
@@ -69,11 +74,16 @@
 `0e83dee470bca51ebfd44394ac57cd7136e3ce497660af7c47c171348242e947`。
 用 `free -b`、`df -h .`、`lscpu` 和安装头文件复核预算输入。
 
-DSH 对话 `session-047f8afc-adba-4d87-a7a2-42f0ebc74fb7` 中的两轮审计和最后一次任务报告，
-已用 `spec275@882e9503` 源码复核。`MoeExpertPartialBf16` 仍会复制全局专家输入；
-`qwen4MoeSumChecked` 当前只覆盖数学夹具；`step_template_v2` 现只支持无状态 Wan；
-`QsaSelectRope` 暂只接受单 query。实际部署仍缺通过 `cluster check` 的本机配置和两轮执行证据。
-本轮只作静态核对和文档修订。
+DSH 会话 `session-047f8afc-adba-4d87-a7a2-42f0ebc74fb7` 的同一目标记录了 18 次
+`block`、17 次 `resume`。最后一次为 seq 42073、revision 36、217/256 轮，原因码
+`model-reported`。旧报告反复将计划内代码、草案配置和下游任务前置条件列为目标阻塞。
+续跑从 T00 当前动作开始，以上输入均可在本地处理。
+
+复查 `spec275@0f3fb544`，BF16 已有 rank-local 算子，QSA mask 生成与 attention 消费已有各自的
+组件记录。仍须接进生产层图、状态和真实 NDN 规约。`/usr/local/bin/ndnsf-di cluster check --config tests/fixtures/spec275/local-profile-full-minindn.json`
+实测进入配置校验，返回 `DEPLOYMENT_CONFIG_INVALID` 和 `assetRecipe` 等未知字段。该文件是草案，
+需由现有宿主生成器产生正式配置。同机 MiniNDN/Mininet 导入成功，仓库构建区存在 Qwen4 custom-op
+库，已安装 Provider 仍待同一候选的库及 SHA 绑定验证。此次只验证到这些边界。
 
 本轮审计修正：
 
@@ -87,8 +97,7 @@ DSH 对话 `session-047f8afc-adba-4d87-a7a2-42f0ebc74fb7` 中的两轮审计和�
   本机 CPU 参考或 oracle。参考其 Q8/PLE/3×32GB 社区证据，但不复用其 kernel/GGUF/MTP。
 - `T01` 的首个验收仍是单 Provider FULL 两轮；`T02`/`T03` 不得在 FULL 数值和状态通过前
   以性能或“能出 token”替代。
-本机 `.agents/skills/speckit-audit` 入口缺失，本设计直接使用仓库随包技能。
-Context Mode CLI 和项目索引亦缺失。本地活动入口已切到 275，Context Mode 健康检查仍待它自身的安装和索引。
+本地活动入口为 275。原生用例和本机 MiniNDN 走仓库现有工具链。
 DSV4.1017 已暂停。作业 315986 已退出，最后两次请求的数值差异仍记录在
 `spec273@4be4d502`，未发现运行中的 DSV4.1017 作业。
 
@@ -236,3 +245,8 @@ QsaSelectRopeMask 与 PyTorch mask 0 mismatch（修正测试 key_norm 权重后�
 ### 2026-12-04 attention mask
 
 Attention [T,T] mask 与 PyTorch 对比 5.59e-9；QSA mask 尚未自动接入 layer 图。
+
+
+### 2026-12-04 一层 EP2 rank catalog
+
+两个 rank 的 1 层 stateful catalog 均加载；待合并两 rank、SUM 与 MiniNDN。
