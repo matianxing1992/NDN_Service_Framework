@@ -121,3 +121,9 @@ layer3（HC+Attention+MoE）整层 custom-op 图 vs PyTorch maxabs=1.19e-7；
 ### 2026-12-04 40 层 toy 整栈
 
 40 层（30 GDN+10 full、PLE、HC、MoE）custom-op 图 vs PyTorch maxabs=2.50e-5。
+
+
+### 2026-12-04 toy catalog 加载失败边界
+
+NativeRequestCatalog::load 对 40 层 toy 图先报 source limit，改 8MiB 后报
+initializer payload invalid；需处理空/BF16 initializer。

@@ -636,3 +636,16 @@ HcExpand` 组装 custom-op 图；PLE 使用 `PleNgram`+`PleLayer`。
 - planning graph digest：`sha256:6c6ce8447c1092f226e33b8ef079ba2883c48f94b8ac519e4b5d8a2fae00cc9d`
 
 已写入 toy manifest；这是 catalog 身份输入，不是 catalog 本身。
+
+## Toy catalog 加载尝试（失败边界，2026-12-04）
+
+在 `tests/unit-tests/di-native-planning.t.cpp` 临时加入 toy ONNX 的
+`NativeRequestCatalog::load` 用例：
+
+- 首次 `DI_NATIVE_ONNX_SOURCE_LIMIT`：`NativeAssemblyControl` 的 source 上限仍
+  是 1 MiB，改为 8 MiB 后通过；
+- 随后失败：`native canonical material initializer payload is invalid`。
+
+因此 40 层 toy 图目前还不能直接作为 catalog source；需要检查空 tensor/BF16
+initializer（attention 空 cache、PleLayer BF16 table）能否被 canonical material
+接受。临时测试已回退，未把失败测试留在树中。
