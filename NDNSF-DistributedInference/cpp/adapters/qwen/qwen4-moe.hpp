@@ -51,7 +51,10 @@ qwen4MoeExpertPartialBf16(const std::vector<float>& hidden, const MoeRouting& ro
                           const std::vector<std::uint16_t>& down,
                           std::int64_t expertBegin, std::int64_t expertEnd);
 
-/** Expert-range partial over borrowed, native-endian BF16 weight bytes. */
+/**
+ * Compute the expert-range partial over borrowed, native-endian BF16 weights.
+ * A supplied diagnostic span records the expert completed at each routing slot, or -1.
+ */
 std::vector<float>
 qwen4MoeExpertPartialBf16Local(const std::vector<float>& hidden,
                                const MoeRouting& routing, std::int64_t tokens,
@@ -60,7 +63,8 @@ qwen4MoeExpertPartialBf16Local(const std::vector<float>& hidden,
                                ndn::span<const std::uint8_t> gateUp,
                                ndn::span<const std::uint8_t> down,
                                std::int64_t localExperts, std::int64_t globalOffset,
-                               std::int64_t globalBegin, std::int64_t globalEnd);
+                               std::int64_t globalBegin, std::int64_t globalEnd,
+                               ndn::span<std::int64_t> executed = {});
 
 /** Split 512 intermediate channels evenly across ranks. */
 MoeChannelRange

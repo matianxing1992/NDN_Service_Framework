@@ -1417,12 +1417,15 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
     return ndn::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(weights.data()),
                                          weights.size() * sizeof(std::uint16_t));
   };
+  std::array<std::int64_t, 1> rank0Executed{999}, rank1Executed{999};
   const auto local0 = qwen4::qwen4MoeExpertPartialBf16Local(
     {1.0F, 0.0F}, splitRouting, 1, 2, 2, 1, weightBytes(local0Gate), weightBytes(local0Down),
-    1, 0, 0, 1);
+    1, 0, 0, 1, rank0Executed);
   const auto local1 = qwen4::qwen4MoeExpertPartialBf16Local(
     {1.0F, 0.0F}, splitRouting, 1, 2, 2, 1, weightBytes(local1Gate), weightBytes(local1Down),
-    1, 1, 1, 2);
+    1, 1, 1, 2, rank1Executed);
+  BOOST_CHECK_EQUAL(rank0Executed[0], 0);
+  BOOST_CHECK_EQUAL(rank1Executed[0], -1);
   BOOST_CHECK_EXCEPTION(qwen4::qwen4MoeExpertPartialBf16Local(
     {1.0F, 0.0F}, splitRouting, 1, 2, 2, 1, weightBytes(local1Gate).first(15),
     weightBytes(local1Down), 1, 1, 1, 2), std::invalid_argument, [] (const auto& error) {

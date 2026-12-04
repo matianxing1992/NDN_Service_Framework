@@ -23,16 +23,17 @@ namespace {
 NDN_LOG_INIT(ndnsf.di.Qwen4Experts);
 
 std::string
-formatExpertRouting(const std::vector<std::int64_t>& selected, std::int64_t begin, std::int64_t end)
+formatExpertRouting(const std::vector<std::int64_t>& selected,
+                    const std::vector<std::int64_t>& executed)
 {
-  std::ostringstream global, executed;
+  std::ostringstream global, completed;
   const char* separator = "";
-  for (const auto expert : selected) {
-    global << separator << expert;
-    executed << separator << (expert >= begin && expert < end ? expert : -1);
+  for (std::size_t slot = 0; slot < selected.size(); ++slot) {
+    global << separator << selected[slot];
+    completed << separator << executed[slot];
     separator = ",";
   }
-  return " global=" + global.str() + " executed=" + executed.str();
+  return " global=" + global.str() + " executed=" + completed.str();
 }
 
 struct PleNgramKernel
@@ -1162,15 +1163,19 @@ struct MoeExpertPartialBf16LocalKernel
     const auto down = bf16Bytes(ctx.GetInput(3));
     const auto routing = ndnsf::di::qwen4::qwen4MoeRoute(hidden, tokens, hiddenSize, experts,
                                                          topK, router);
+    const bool trace = ndn_cxx_getLogger().isLevelEnabled(ndn::util::LogLevel::DEBUG);
+    std::vector<std::int64_t> executed(trace ? routing.indices.size() : 0);
     const auto result = ndnsf::di::qwen4::qwen4MoeExpertPartialBf16Local(
       hidden, routing, tokens, hiddenSize, intermediate, topK, gateUp, down,
-      localExperts, offset, begin, end);
+      localExperts, offset, begin, end, executed);
     std::vector<std::int64_t> shape{tokens, hiddenSize};
     auto output = ctx.GetOutput(0, shape);
     std::copy(result.begin(), result.end(), output.GetTensorMutableData<float>());
-    NDN_LOG_DEBUG("QWEN4_EXPERT_ROUTE output=" << outputName << " tokens=" << tokens
-                  << " top_k=" << topK << " begin=" << begin << " end=" << end
-                  << formatExpertRouting(routing.indices, begin, end));
+    if (trace) {
+      NDN_LOG_DEBUG("QWEN4_EXPERT_ROUTE output=" << outputName << " tokens=" << tokens
+                    << " top_k=" << topK << " begin=" << begin << " end=" << end
+                    << formatExpertRouting(routing.indices, executed));
+    }
   }
 
   std::string outputName;

@@ -350,7 +350,8 @@ qwen4MoeExpertPartialBf16Local(const std::vector<float>& hidden,
                                ndn::span<const std::uint8_t> gateUp,
                                ndn::span<const std::uint8_t> down,
                                std::int64_t localExperts, std::int64_t globalOffset,
-                               std::int64_t globalBegin, std::int64_t globalEnd)
+                               std::int64_t globalBegin, std::int64_t globalEnd,
+                               ndn::span<std::int64_t> executed)
 {
   constexpr auto maxExtent = std::numeric_limits<std::int64_t>::max();
   if (tokens <= 0 || hiddenSize <= 0 || intermediate <= 0 || topK <= 0 ||
@@ -362,6 +363,7 @@ qwen4MoeExpertPartialBf16Local(const std::vector<float>& hidden,
       hidden.size() != static_cast<std::size_t>(tokens * hiddenSize) ||
       routing.indices.size() != static_cast<std::size_t>(tokens * topK) ||
       routing.weights.size() != routing.indices.size() ||
+      (!executed.empty() && executed.size() != routing.indices.size()) ||
       gateUp.size() != static_cast<std::size_t>(localExperts * 4 * intermediate * hiddenSize) ||
       down.size() != gateUp.size() / 2)
     throw std::invalid_argument("QWEN4_MOE_EXPERT_PARTIAL_BF16_LOCAL");
@@ -373,11 +375,13 @@ qwen4MoeExpertPartialBf16Local(const std::vector<float>& hidden,
     std::memcpy(&value, &wide, sizeof(value));
     return value;
   };
+  std::fill(executed.begin(), executed.end(), -1);
   std::vector<float> output(static_cast<std::size_t>(tokens * hiddenSize), 0.0F);
   for (std::int64_t token = 0; token < tokens; ++token)
     for (std::int64_t choice = 0; choice < topK; ++choice) {
-      const auto globalExpert = routing.indices[static_cast<std::size_t>(token * topK + choice)];
-      const auto weight = routing.weights[static_cast<std::size_t>(token * topK + choice)];
+      const auto slot = static_cast<std::size_t>(token * topK + choice);
+      const auto globalExpert = routing.indices[slot];
+      const auto weight = routing.weights[slot];
       if (globalExpert < 0 || !std::isfinite(weight))
         throw std::invalid_argument("QWEN4_MOE_ROUTING");
       if (globalExpert < globalBegin || globalExpert >= globalEnd) continue;
@@ -403,6 +407,8 @@ qwen4MoeExpertPartialBf16Local(const std::vector<float>& hidden,
             weight * activated * toFloat(down, downIndex);
         }
       }
+      if (!executed.empty())
+        executed[slot] = globalExpert;
     }
   return output;
 }
