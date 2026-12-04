@@ -111,3 +111,8 @@ layer0（HC+GDN+MoE）整层 custom-op 图 vs PyTorch maxabs=3.49e-10。
 
 layer3（HC+Attention+MoE）整层 custom-op 图 vs PyTorch maxabs=1.19e-7；
 两种层型均已整层对齐。
+
+
+### 2026-12-04 4 层 toy 整栈
+
+4 层（含 PLE、GDN、full attention、MoE）custom-op 图 vs PyTorch maxabs=1.29e-5。

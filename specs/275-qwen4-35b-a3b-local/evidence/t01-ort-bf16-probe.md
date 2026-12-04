@@ -591,3 +591,16 @@ PyTorch 侧临时置全选，组装 custom-op 图：
 - **maxabs = 1.19e-7**，通过。
 
 结合 layer0 的 3.49e-10，两种 decoder 层（GDN 与 full attention）均已整层对齐。
+
+## 4 层 toy 整栈独立对比（2026-12-04）
+
+用 tiny Qwen4 的 4 层权重（layer0/1/2 GDN + layer1 PLE + layer3 full attention，
+indexer 临时全选），按 `HcMix → GDN/Attention → HcExpand → HcMix → MoE →
+HcExpand` 组装 custom-op 图；PLE 使用 `PleNgram`+`PleLayer`。
+
+对比 PyTorch 逐层输出：
+
+- **maxabs = 1.29e-5**（BF16 PLE table 范围），通过。
+
+这覆盖了 4 层、两种 decoder 层型、PLE 和层间 hcut 接续，是 toy 整栈的首个独立
+数值结果。
