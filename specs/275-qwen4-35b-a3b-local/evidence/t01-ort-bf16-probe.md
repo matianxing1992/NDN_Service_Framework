@@ -721,3 +721,17 @@ TP2 的 `tensor_parallel` 仍报 `unsupported two-rank ONNX operator: HcMix`，�
 
 该 catalog 使用 fixture adapter 身份，只证明结构/身份加载；不是生产 Qwen4 adapter 或
 MiniNDN 部署证据。
+
+## MiniNDN 两轮会话的 state 缺口（2026-12-04）
+
+检查 toy catalog/graph 后确认：当前 40 层 toy 图是**无状态**图，没有显式
+KV/recurrent/conv state 的输入输出；catalog 也没有 state mapping。
+
+因此即使 catalog 能加载：
+
+- 单次 FULL 前向可以表示；
+- 但 MiniNDN 两轮会话无法正确接续（第二轮会从零状态重新开始），不能作为
+  两轮 lineage 证据。
+
+要完成 T00 的两轮请求，toy 图必须先暴露每层状态并接入 catalog/role state
+mapping；这属于 graph/catalog 的新增工作，尚未实现。
