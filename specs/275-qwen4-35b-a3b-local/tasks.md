@@ -145,3 +145,8 @@ initializer payload invalid；需处理空/BF16 initializer。
 
 qwen4-toy-catalog.json 通过 NativeRequestCatalog::load（284节点/FullModel），
 测试 RequestCatalogLoadsQwen4ToyCatalogFile 通过；fixture adapter，非生产部署。
+
+
+### 2026-12-04 GDN 两轮状态
+
+custom op state 两步接续与 PyTorch 一致（输出 ~4e-9，最终 recurrent 2.33e-10）。

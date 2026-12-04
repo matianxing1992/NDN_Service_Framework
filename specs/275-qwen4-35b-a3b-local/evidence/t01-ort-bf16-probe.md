@@ -735,3 +735,19 @@ KV/recurrent/conv state 的输入输出；catalog 也没有 state mapping。
 
 要完成 T00 的两轮请求，toy 图必须先暴露每层状态并接入 catalog/role state
 mapping；这属于 graph/catalog 的新增工作，尚未实现。
+
+## GatedDelta 两轮状态接续（2026-12-04）
+
+用 tiny Qwen4 `Qwen4MoeTextGatedDeltaNet` 的 `DynamicCache` 连续两步：
+
+- 第 1 步零 conv/recurrent 状态；
+- 把 custom op 输出的 conv/recurrent state 喂给第 2 步。
+
+对比 PyTorch：
+
+- 第 1 步输出 maxabs `4.66e-9`；
+- 第 2 步输出 maxabs `3.73e-9`；
+- 最终 recurrent state maxabs `2.33e-10`。
+
+说明 `GatedDelta` custom op 的 state 输入/输出可用于两轮接续；仍需把 40 层 toy
+图的各层状态暴露给 catalog/NDN，才能做 MiniNDN 两轮。
