@@ -260,3 +260,9 @@ DI `ONNX_SOURCE` catalog 和角色计划。
 `ndnsf.qwen4::HcMix` 已加入 custom-op 库：hidden/norm/down/up/block/injection/config
 输入，mixed/injection 两输出。ORT 1.26 CPU toy 图得到
 `mixed=0.675037`、`injection=1.46212`，与 native test 一致。尚未接入 DI catalog。
+
+## MoeForward custom op（2026-12-04）
+
+`ndnsf.qwen4::MoeForward` 已加入 custom-op 库：hidden/router/gateUp/down/shared
+四权重/config，输出 `[tokens,hidden]`。ORT 零权重 toy 图（1×2、2 experts/top1）
+得到 `[0,0]`，与 native MoE forward 一致。尚未接入 DI catalog。

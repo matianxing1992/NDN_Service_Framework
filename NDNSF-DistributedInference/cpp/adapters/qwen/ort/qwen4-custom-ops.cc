@@ -4,6 +4,7 @@
 
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-ple.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-hc.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-moe.hpp"
 
 #include <cstdint>
 #include <limits>
@@ -273,6 +274,72 @@ struct HcMixOp : Ort::CustomOpBase<HcMixOp, HcMixKernel>
 private:
   const char* m_provider;
 };
+
+struct MoeForwardKernel
+{
+  MoeForwardKernel(const OrtApi&, const OrtKernelInfo*) {}
+
+  void Compute(OrtKernelContext* context) const
+  {
+    Ort::KernelContext ctx(context);
+    const auto hidden = ctx.GetInput(0);
+    const auto config = ctx.GetInput(6);
+    const auto* configData = config.GetTensorData<std::int64_t>();
+    if (configData[0] != 8)
+      throw std::runtime_error("Qwen4MoeForward config must contain eight integers");
+    const auto tokens = configData[1];
+    const auto hiddenSize = configData[2];
+    const auto intermediate = configData[3];
+    const auto experts = configData[4];
+    const auto topK = configData[5];
+    const auto lo = configData[6];
+    const auto hi = configData[7];
+    auto copy = [](const Ort::ConstValue& value, std::size_t count) {
+      const auto* data = value.GetTensorData<float>();
+      return std::vector<float>(data, data + count);
+    };
+    ndnsf::di::qwen4::MoeWeights weights;
+    weights.router = copy(ctx.GetInput(1), experts * hiddenSize);
+    weights.gateUp = copy(ctx.GetInput(2), experts * 2 * intermediate * hiddenSize);
+    weights.down = copy(ctx.GetInput(3), experts * hiddenSize * intermediate);
+    weights.sharedGateProj = copy(ctx.GetInput(4), intermediate * hiddenSize);
+    weights.sharedUpProj = copy(ctx.GetInput(5), intermediate * hiddenSize);
+    weights.sharedDownProj = copy(ctx.GetInput(7), hiddenSize * intermediate);
+    weights.sharedGate = copy(ctx.GetInput(8), hiddenSize);
+    const auto* hiddenData = hidden.GetTensorData<float>();
+    const auto result = ndnsf::di::qwen4::qwen4MoeForward(
+      std::vector<float>(hiddenData, hiddenData + tokens * hiddenSize), tokens, hiddenSize,
+      intermediate, experts, topK, weights, lo, hi);
+    std::vector<std::int64_t> shape{tokens, hiddenSize};
+    auto output = ctx.GetOutput(0, shape);
+    std::copy(result.begin(), result.end(), output.GetTensorMutableData<float>());
+  }
+};
+
+struct MoeForwardOp : Ort::CustomOpBase<MoeForwardOp, MoeForwardKernel>
+{
+  explicit MoeForwardOp(const char* provider) : m_provider(provider) {}
+  void* CreateKernel(const OrtApi& api, const OrtKernelInfo* info) const
+  {
+    return new MoeForwardKernel(api, info);
+  }
+  const char* GetName() const { return "MoeForward"; }
+  const char* GetExecutionProviderType() const { return m_provider; }
+  size_t GetInputTypeCount() const { return 9; }
+  ONNXTensorElementDataType GetInputType(size_t index) const
+  {
+    return index == 6 ? ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 :
+                        ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  }
+  size_t GetOutputTypeCount() const { return 1; }
+  ONNXTensorElementDataType GetOutputType(size_t) const
+  {
+    return ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  }
+
+private:
+  const char* m_provider;
+};
 } // namespace
 
 extern "C" OrtStatus* ORT_API_CALL
@@ -286,11 +353,13 @@ RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
       static PleGatherOp gather("CPUExecutionProvider");
       static PleLayerOp layer("CPUExecutionProvider");
       static HcMixOp hc("CPUExecutionProvider");
+      static MoeForwardOp moe("CPUExecutionProvider");
       Ort::CustomOpDomain result("ndnsf.qwen4");
       result.Add(&ngram);
       result.Add(&gather);
       result.Add(&layer);
       result.Add(&hc);
+      result.Add(&moe);
       return result;
     }();
     return ortApi->AddCustomOpDomain(options, domain);
