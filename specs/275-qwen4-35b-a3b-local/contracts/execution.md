@@ -152,7 +152,7 @@ request/attempt/epoch/prefix 谱系绑定；状态的 dtype 和 shape 在角色�
 | --- | --- | --- | --- |
 | `NativeRequestCatalog::load` | 解析声明式 catalog、cuts、steps、rank、物料身份 | 增加 Qwen4 `ONNX_SOURCE` 条目和六个 entry 的角色闭包；声明 `ndnsf.qwen4` custom op domain | catalog/图/物料身份不一致、超出 external file 上界 |
 | `NativeOnnxRecipeAssembler` | 抽取角色子图、外置范围和摘要 | 合并/重排 PLE 128 shard 与 33 主干 shard；保留逐张量 offset；生成每 rank 的 TP 通道范围 | 外部文件数、offset/digest、rank 范围错误 |
-| `OnnxRuntimeModelRunner` / `makeSessionOptions` | session、initializer、threads、stateful I/O | 注册 Qwen4 C++ CPU 自定义算子；把每层状态暴露为显式 I/O；确保 BF16 cast 只在局部窗口发生。自定义算子库由 Waf/安装生成 `libndnsf-qwen4-cpu-ops.so`，通过 `NDNSF_DI_CUSTOM_OPS_LIBRARY` 与 SHA-256 注入，plan 声明 `ndnsf.qwen4` domain；不新增后端 | ORT 无 kernel、session 内存超预算、状态 shape/dtype 不符、库/SHA 不匹配 |
+| `OnnxRuntimeModelRunner` / `makeSessionOptions` | session、initializer、threads、stateful I/O | 注册 Qwen4 C++ CPU 自定义算子；把每层状态暴露为显式 I/O；确保 BF16 cast 只在局部窗口发生。自定义算子库由 Waf/安装生成 `libndnsf-qwen4-custom-ops.so`，通过 `NDNSF_DI_CUSTOM_OPS_LIBRARY` 与 SHA-256 注入，plan 声明 `ndnsf.qwen4` domain；不新增后端 | ORT 无 kernel、session 内存超预算、状态 shape/dtype 不符、库/SHA 不匹配 |
 | `NativeCanonicalOnnxAssembler` | 角色投影、cut/rank 绑定 | 为 PP cut20 发布 M-RoPE 位置和两个 token 向量；为 TP 发布 `TENSOR_PARTIAL` 的 40 个 layer 身份 | 缺输入、cut 不连续、rank 权重范围越界 |
 | `NativeV3Placement` / `NativePlanProjectionBuilder` | 选择角色、端口、依赖 | 复用 `PIPELINE`、`TENSOR_PARTIAL`、`SUM`；不新增 placement 类型 | 未授权角色、不匹配的依赖/端口 |
 | `NativeSourcePartitionStrategy` / `NativeRequestPreparation` | 源目录、层/rank/物料切分 | 仅增加 Qwen4 ONNX_SOURCE 的 profile/role/cut 描述；不改变通用切分策略 | 层范围、rank 覆盖、物料身份不一致 |
