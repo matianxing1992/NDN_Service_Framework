@@ -559,3 +559,9 @@ native Qwen4 用例重新构建并运行通过；Attention 布局问题仍需补
 
 因此 QSA selection 的 block/pool/norm/rope/tail 路径已对齐；`QsaProject` 的 raw
 key 归一化接口仍需按 PyTorch 分工调整。
+
+## QsaProject raw-key 分工修正（2026-12-04）
+
+PyTorch indexer 只对 query 做 q norm + RoPE；raw key 不 norm、不 RoPE，k norm 和
+block 起点 RoPE 放到 selection。`qwen4QsaProject` 已改为只处理 query，raw key
+直接输出；native 期望 key 从 1.4142 改为 1.0。`onnx-source` 重新构建并通过。

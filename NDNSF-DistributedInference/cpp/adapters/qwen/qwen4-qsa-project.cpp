@@ -50,11 +50,9 @@ qwen4QsaProject(const std::vector<float>& hidden, std::int64_t hiddenSize,
   result.key.assign(projected.begin() + queryHeads * headDim, projected.end());
   for (std::int64_t head = 0; head < queryHeads; ++head)
     normHead(result.query, head * headDim, headDim, qNorm);
-  for (std::int64_t head = 0; head < kvHeads; ++head)
-    normHead(result.key, head * headDim, headDim, kNorm);
   MropeFrequencies frequencies{cos, sin};
   result.query = qwen4ApplyMrope(result.query, queryHeads, headDim, frequencies);
-  result.key = qwen4ApplyMrope(result.key, kvHeads, headDim, frequencies);
+  (void)kNorm;
   return result;
 }
 

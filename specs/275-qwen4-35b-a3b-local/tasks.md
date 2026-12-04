@@ -95,3 +95,8 @@ HcMix/PLE/MoE/GatedDelta/Attention 均已独立对齐。
 
 新增 QsaSelectRope，8/9 token 两个 PyTorch 选择用例一致；QsaProject 的 raw key
 归一化仍需调整。
+
+
+### 2026-12-04 QsaProject
+
+QsaProject 已改为只 norm/rope query，raw key 直接输出；native 测试通过。

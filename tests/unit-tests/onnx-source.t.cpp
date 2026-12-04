@@ -1311,7 +1311,7 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
   const auto qsa = qwen4::qwen4QsaProject({1.0F, 0.0F}, 2,
     {1, 0, 0, 0, 1, 0, 0, 0}, {0, 0}, {0, 0}, 1, 1, 2, {1, 1}, {0, 0});
   BOOST_CHECK_CLOSE(qsa.query.at(0), 1.41421211F, 0.0001);
-  BOOST_CHECK_CLOSE(qsa.key.at(0), 1.41421211F, 0.0001);
+  BOOST_CHECK_CLOSE(qsa.key.at(0), 1.0F, 0.0001);
   qwen4::MoeWeights moeWeights;
   moeWeights.router.assign(4, 0.0F);
   moeWeights.gateUp.assign(16, 0.0F);
