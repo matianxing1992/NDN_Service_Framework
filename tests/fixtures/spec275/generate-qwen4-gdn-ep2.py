@@ -231,7 +231,7 @@ def make_graph(trunk_path, expert_path, *, use_qsa=False, use_ple=False):
 
 
 def write_deployment_inputs(model, output, *, layer, layer_count=1, catalog_path=None,
-                            capture_outputs=()):
+                            capture_outputs=(), source_directory=None):
     # The host prepares files. The native catalog checks every declared role and port.
     sys.path.insert(0, str(EXPERIMENTS))
     from model_assets import file_digest, sealed_manifest
@@ -252,9 +252,14 @@ def write_deployment_inputs(model, output, *, layer, layer_count=1, catalog_path
     if Path(graph_file).name != graph_file:
         raise ValueError("toy catalog graph must have a relative filename")
     external_file = catalog["source"].get("initializer_file")
-    if external_file:
-        if Path(external_file).name != external_file:
-            raise ValueError("toy catalog initializer must have a relative filename")
+    if external_file and Path(external_file).name != external_file:
+        raise ValueError("toy catalog initializer must have a relative filename")
+    if source_directory is not None:
+        if model is not None or external_file is None:
+            raise ValueError("compiled fixture requires a graph and sidecar directory")
+        for filename in (graph_file, external_file):
+            shutil.copyfile(source_directory / filename, output / filename)
+    elif external_file:
         onnx.save_model(model, output / graph_file, save_as_external_data=True,
                         all_tensors_to_one_file=True, location=external_file, size_threshold=1024)
     else:
@@ -280,11 +285,12 @@ def write_deployment_inputs(model, output, *, layer, layer_count=1, catalog_path
     })
     descriptor = catalog["model"]
     name, revision = descriptor["model_name"], descriptor["source_revision"]
+    generator = "prepare-qwen4-onnx-graph.py" if source_directory is not None else "generate-qwen4-gdn-ep2.py"
     recipe = dict(assetId=name, recipeVersion=2, repository="spec275/local-toy", revision=revision,
         license=dict(identifier="test-only", repository="spec275/local-toy", revision=revision,
                      fileRole="tokenizer"),
         toolVersions=dict(onnx=onnx.__version__, onnxruntime="1.26.0"),
-        transforms=[dict(tool="generate-qwen4-gdn-ep2.py", step=graph["path"], sha256=graph["sha256"])],
+        transforms=[dict(tool=generator, step=graph["path"], sha256=graph["sha256"])],
         modelContract=dict(layers=layer_count, hiddenSize=HIDDEN, vocabularySize=VOCABULARY, eosTokenIds=[255],
                            maxContextTokens=32, inputIds="input_ids", outputs="logits"),
         files=dict(canonicalGraph=graph, canonicalWeights=weight_row, tokenizer=tokenizer))

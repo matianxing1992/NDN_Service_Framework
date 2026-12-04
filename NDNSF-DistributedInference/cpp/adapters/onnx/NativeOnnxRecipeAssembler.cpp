@@ -2379,6 +2379,8 @@ void materializeShapeInferenceInitializers(
   for (const auto& [op, config] : QWEN4_CONFIG_INPUTS) {
     policies[{"ndnsf.qwen4", std::string(op), 1}] = {config};
   }
+  // The gather output extent uses the ID count and the BF16 table dimensions.
+  policies[{"ndnsf.qwen4", "PleGather", 1}] = {};
   std::unordered_set<std::string> externalInitializers;
   for (const auto& initializer : sourceModel.graph().initializer())
     if (initializer.data_location() == onnx::TensorProto::EXTERNAL)

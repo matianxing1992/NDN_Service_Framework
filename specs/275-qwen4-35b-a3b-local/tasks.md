@@ -5,7 +5,7 @@
 | 任务／详情 | 状态 | 依赖 | 证据与剩余验收 | Updated |
 | --- | --- | --- | --- | --- |
 | [T00 · Toy 合同与两轮会话](#t00--toy-合同与两轮会话) | DONE | — | 40 层 FULL、PP2 cut20、EP2 两轮和逐 epoch 张量对照通过。原生宽测 729 项、定向故障测试 8 项和宿主部署 1,047 项通过。 | 2026-12-04 |
-| [T01 · 冻结物料和 CPU FULL](#t01--冻结物料和-cpu-full) | IN_PROGRESS | T00 | 本机快照到 ONNX 外置权重的流式制备已通过安装版和 ORT 复读。完整 BF16 shard 为 0/33，完整模型图制备和真实 CPU FULL 待验收。 | 2026-12-04 15:14 -06:00 |
+| [T01 · 冻结物料和 CPU FULL](#t01--冻结物料和-cpu-full) | IN_PROGRESS | T00 | 正式 FULL 编译器已生成实尺结构，并以缩小权重通过安装版 MiniNDN 两轮及全历史对照。完整 BF16 shard 为 0/33，待绑定真实索引、正式目录和实权重验收。 | 2026-12-04 15:30 -06:00 |
 | [T02 · PP 与会话](#t02--pp-与会话) | NOT_STARTED | T01 | 已核算 cut20 权重并定位会话接续。待以 T00 的同一流程验证 35B 双段。 | 2026-12-04 11:38 -06:00 |
 | [T03 · EP 与全量对照](#t03--ep-与全量对照) | NOT_STARTED | T02 | 已核对 BF16 专家轴和 SUM 端口。待用 T00 的同一契约完成 35B 双 rank 资格和峰值复核。 | 2026-12-04 11:38 -06:00 |
 
@@ -53,6 +53,9 @@
   安装版制备覆盖 128 片 PLE 拼接和 4 GiB 以上源偏移，输出由 C++ ORT 复读。
   [权重制备契约](contracts/execution.md#onnx-子图物料与状态端口) ·
   [验证记录](evidence/t01-ort-bf16-probe.md#t01-本机权重制备)
+- [x] 用正式 FULL 编译器生成 40 层图、92 组状态及 BF16 专家视图。实尺合成物料检查
+  外置范围，缩小权重走安装版 MiniNDN 两轮，修复 PLE 对 EOS 当前 token 与下一 token 的
+  分段时机。[验证记录](evidence/t01-ort-bf16-probe.md#t01-full-图编译与装配)
 - [ ] 用本机 ORT 1.26.0 的 CPU runner 检查 BF16 外置权重、按需 FP32 展开、PLE gather/EOS、四流
   residual、Gated DeltaNet、QSA 和两份 MoE 部分量；PP 切点载荷必须含 `ple_input_ids`
   与 `position_ids[4,T]`。
@@ -63,8 +66,9 @@
   [T01 探针](evidence/t01-ort-bf16-probe.md)。
 - [ ] 核对本机只读源缓存的 33 个 shard 和官方固定摘要。源文件若尚未准备，记录到 T01 的资产状态，
   T00 的本机实现和验证继续。正式制备和运行从本机缓存开始。
-  按 T00 的同一角色和状态契约制备 ONNX 外置物料，验证文件上限、按需 BF16 供数和真实 session
-  初始化。在 200 GB 预算内，以安装版单 Provider 跑两轮和全历史重放。历史 Tiger PyTorch 前向仅为参考。
+  按 T00 的同一角色和状态契约封存正式目录、配置和 tokenizer，验证文件上限、按需 BF16
+  供数和真实 session 初始化。在 200 GB 预算内，以安装版单 Provider 跑两轮和全历史重放。
+  历史 Tiger PyTorch 前向仅为参考。
 
 ### T02 · PP 与会话
 

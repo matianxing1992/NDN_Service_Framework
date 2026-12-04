@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+"""Compile the Qwen4-35B-A3B text checkpoint to a stateful CPU ONNX source graph."""
+
+import argparse
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+
+import onnx
+from onnx import TensorProto as T, helper
+
+from model_assets import contained_file, file_digest, read_json, verify_file
+
+
+REVISION = "849378c8db0d4537b7c6731738147378729d8920"
+CONFIG_SHA256 = "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba"
+DOMAIN = "ndnsf.qwen4"
+TEXT = "model.language_model."
+PLE_TABLE = TEXT + "layers.1.ple.ple_embedding.ngram_embedding.weight"
+FULL_PLE_ROWS = 160003584
+SIDE_CAR = "model.onnx.data"
+SEQUENCE = "seq"
+
+
+class FullGraph:
+    def __init__(self, config, initializers, sidecar_bytes, ple_rows):
+        self.config = config
+        self.hidden = config["hidden_size"]
+        self.streams = config["hc_count"]
+        self.channels = self.hidden * self.streams
+        self.lowrank = config["hc_lowrank"]
+        self.vocab = config["vocab_size"]
+        self.weights = {tensor.name: tensor for tensor in initializers}
+        if len(self.weights) != len(initializers):
+            raise ValueError("QWEN4_GRAPH_DUPLICATE_WEIGHT")
+        self.sidecar_bytes = sidecar_bytes
+        self.ple_rows = ple_rows
+        self.initializers = []
+        self.inputs = [helper.make_tensor_value_info("input_ids", T.INT64, [1, SEQUENCE])]
+        self.outputs = []
+        self.values = []
+        self.nodes = []
+        self.states = {}
+
+    def op(self, kind, inputs, output, *, custom=False, **attrs):
+        outputs = [output] if isinstance(output, str) else output
+        self.nodes.append(helper.make_node(kind, inputs, outputs,
+                                           domain=DOMAIN if custom else "", **attrs))
+        return output
+
+    def constant(self, name, values, dtype=T.INT64, scalar=False):
+        self.initializers.append(helper.make_tensor(name, dtype, [] if scalar else [len(values)], values))
+        return name
+
+    def state(self, name, shape, dtype=T.FLOAT, next_shape=None):
+        successor = name + ".next"
+        self.inputs.append(helper.make_tensor_value_info(name, dtype, shape))
+        self.outputs.append(helper.make_tensor_value_info(successor, dtype,
+                                                         next_shape if next_shape is not None else shape))
+        self.states[name] = successor
+        return name, successor
+
+    def weight(self, name, shape, *, bf16=False, rows=None):
+        original = self.weights.get(name)
+        if original is None:
+            raise ValueError(f"QWEN4_GRAPH_MISSING_WEIGHT: {name}")
+        tensor = T()
+        tensor.CopyFrom(original)
+        fields = {item.key: item.value for item in tensor.external_data}
+        width_by_type = {T.BFLOAT16: 2} if bf16 else {T.BFLOAT16: 2, T.FLOAT: 4}
+        if (tensor.data_type not in width_by_type or tuple(tensor.dims) != tuple(shape) or
+                tensor.data_location != T.EXTERNAL or tensor.raw_data or
+                len(tensor.external_data) != 3 or set(fields) != {"location", "offset", "length"} or
+                fields["location"] != SIDE_CAR):
+            raise ValueError(f"QWEN4_GRAPH_WEIGHT_CONTRACT: {name}, expected {shape}")
+        offset, length = (int(fields[key]) for key in ("offset", "length"))
+        size = math.prod(shape) * width_by_type[tensor.data_type]
+        if offset < 0 or length != size or offset + length > self.sidecar_bytes:
+            raise ValueError(f"QWEN4_GRAPH_WEIGHT_RANGE: {name}")
+        if rows is not None:
+            begin, end = rows
+            if not 0 <= begin < end <= shape[0]:
+                raise ValueError(f"QWEN4_GRAPH_EXPERT_RANGE: {name}")
+            row_bytes = size // shape[0]
+            tensor.name += f".{begin}-{end}"
+            tensor.dims[0] = end - begin
+            for item in tensor.external_data:
+                if item.key == "offset":
+                    item.value = str(offset + begin * row_bytes)
+                elif item.key == "length":
+                    item.value = str((end - begin) * row_bytes)
+        self.initializers.append(tensor)
+        if not bf16 and tensor.data_type == T.BFLOAT16:
+            return self.op("Cast", [tensor.name], tensor.name + ".fp32", to=T.FLOAT)
+        return tensor.name
+
+    def mix(self, activation, source, name, with_injection=True):
+        weights = [
+            self.weight(source + ".hc_norm.weight", (self.channels,)),
+            self.weight(source + ".input_mix_weight_down.weight", (self.lowrank, self.channels)),
+            self.weight(source + ".input_mix_weight_up.weight", (self.channels, self.lowrank)),
+        ]
+        if with_injection:
+            weights.append(self.weight(source + ".block_inject_weight.weight", (self.streams, self.channels)))
+            weights.append("enable_injection")
+            outputs = [name + ".mixed", name + ".injection"]
+        else:
+            weights.extend(("no_injection", "no_injection"))
+            outputs = [name + ".mixed"]
+        return self.op("HcMix", [activation, *weights, "hc_mix"], outputs, custom=True)
+
+    def embed(self):
+        embedding = self.weight(TEXT + "embed_tokens.weight", (self.vocab, self.hidden), bf16=True)
+        self.op("Squeeze", ["input_ids", "axis_0"], "ple_input_ids")
+        self.op("PleGather", ["ple_input_ids", embedding], "embedding.bf16", custom=True)
+        self.op("Cast", ["embedding.bf16"], "embedding", to=T.FLOAT)
+        self.op("Unsqueeze", ["embedding", "axis_1"], "embedding.stream")
+        return self.op("Tile", ["embedding.stream", "stream_repeats"], "hcut")
+
+    def ple(self, activation, source, layer, ple_index):
+        config = self.config
+        prefix = layer + ".ple"
+        recent, recent_next = self.state(prefix + ".recent.r0", [2], T.INT64)
+        conv, conv_next = self.state(prefix + ".conv", [self.channels * 9])
+        eos = config["eos_token_id"]
+        if isinstance(eos, list):
+            eos = eos[0]
+        ngram = self.constant(prefix + ".ngram", [
+            self.vocab, eos, config["ngram_vocab_size_base"], 3, 8, ple_index, config.get("seed", 1234), 0,
+        ])
+        embed = config["ple_embed_dim"]
+        table = self.weight(PLE_TABLE, (self.ple_rows, embed // 16), bf16=True)
+        params = [
+            ("key_proj.weight", (self.channels, embed)), ("value_proj.weight", (self.hidden, embed)),
+            ("norm_key.weight", (self.channels,)), ("norm_query.weight", (self.channels,)),
+            ("norm_conv.weight", (self.channels,)), ("conv1d.weight", (self.channels, 1, 4)),
+        ]
+        weight = [self.weight(source + ".ple." + name, shape) for name, shape in params]
+        self.op("PleNgramContext", ["ple_input_ids", recent, ngram], prefix + ".ids", custom=True)
+        self.op("PleLayer", [activation, prefix + ".ids", table, *weight, conv, "ple_layer"],
+                [prefix + ".output", conv_next], custom=True)
+        self.op("Concat", [recent, "ple_input_ids"], prefix + ".history", axis=0)
+        self.op("Slice", [prefix + ".history", "last_two", "through_end"], recent_next)
+        return self.op("Add", [activation, prefix + ".output"], prefix + ".hidden")
+
+    def gated_delta(self, activation, source, layer):
+        config = self.config
+        kh, vh = config["linear_num_key_heads"], config["linear_num_value_heads"]
+        kd, vd = config["linear_key_head_dim"], config["linear_value_head_dim"]
+        qkv = 2 * kh * kd + vh * vd
+        conv, conv_next = self.state(layer + ".gdn.conv", [qkv * 3])
+        recurrent, recurrent_next = self.state(layer + ".gdn.recurrent", [vh * kd * vd])
+        params = [
+            ("in_proj_qkv.weight", (qkv, self.hidden)), ("in_proj_z.weight", (vh * vd, self.hidden)),
+            ("in_proj_b.weight", (vh, self.hidden)), ("in_proj_a.weight", (vh, self.hidden)),
+            ("conv1d.weight", (qkv, 1, 4)), ("out_proj.weight", (self.hidden, vh * vd)),
+            ("norm.weight", (vd,)), ("A_log", (vh,)), ("dt_bias", (vh,)),
+        ]
+        weight = [self.weight(source + ".linear_attn." + name, shape) for name, shape in params]
+        output = layer + ".attention"
+        self.op("GatedDelta", [activation, *weight, conv, recurrent, "gdn"],
+                [output, conv_next, recurrent_next], custom=True)
+        return output
+
+    def position_frequencies(self, first_qsa):
+        raw_past = f"layer{first_qsa}.qsa.raw"
+        self.op("Shape", [raw_past], "prefix_shape")
+        self.op("Shape", ["ple_input_ids"], "turn_shape")
+        self.op("Gather", ["prefix_shape", "zero"], "prefix_extent")
+        self.op("Gather", ["turn_shape", "zero"], "turn_extent")
+        self.op("Add", ["prefix_extent", "turn_extent"], "position_end")
+        self.op("Range", ["prefix_extent", "position_end", "one"], "text_positions")
+        self.op("Range", ["zero", "position_end", "one"], "all_text_positions")
+        rope = self.config["rope_parameters"]
+        rot_dim = int(self.config["head_dim"] * rope["partial_rotary_factor"])
+        half = rot_dim // 2
+        axes = [1] * half
+        for axis in (1, 2):
+            for index in range(axis, min(half, 3 * rope["mrope_section"][axis]), 3):
+                axes[index] = axis + 1
+        self.constant("rope_axes", axes)
+        self.constant("rope_inverse", [rope["rope_theta"] ** (-2 * i / rot_dim) for i in range(half)],
+                      T.FLOAT)
+        for source, position, prefix in (
+            ("text_positions", "position_ids", "query"),
+            ("all_text_positions", "history_position_ids", "history"),
+        ):
+            self.op("Unsqueeze", [source, "axis_0"], prefix + ".row")
+            self.op("Tile", [prefix + ".row", "position_repeats"], position)
+            self.op("Gather", [position, "rope_axes"], prefix + ".axes")
+            self.op("Transpose", [prefix + ".axes"], prefix + ".positions", perm=[1, 0])
+            self.op("Cast", [prefix + ".positions"], prefix + ".fp32", to=T.FLOAT)
+            self.op("Mul", [prefix + ".fp32", "rope_inverse"], prefix + ".phase")
+            for node in ("Cos", "Sin"):
+                name = prefix + "." + node.lower()
+                self.op(node, [prefix + ".phase"], name + ".half")
+                self.op("Concat", [name + ".half", name + ".half"], name, axis=1)
+
+    def qsa_attention(self, activation, source, layer):
+        config = self.config
+        attention = source + ".self_attn."
+        qh, kh, dim = config["num_attention_heads"], config["num_key_value_heads"], config["head_dim"]
+        iqh, ikh, idim = config["indexer_n_heads"], config["indexer_kv_heads"], config["indexer_head_dim"]
+        prefix = layer + ".qsa"
+        raw, raw_next = self.state(prefix + ".raw", ["past", ikh * idim], next_shape=["total", ikh * idim])
+        qk_params = [
+            ("index_qk_proj.weight", ((iqh + ikh) * idim, self.hidden)),
+            ("q_layernorm.weight", (idim,)), ("k_layernorm.weight", (idim,)),
+        ]
+        project, norm_q, norm_k = [self.weight(attention + "indexer." + name, shape)
+                                   for name, shape in qk_params]
+        self.op("QsaProject", [activation, project, norm_q, norm_k, "query.cos", "query.sin", "qsa_project"],
+                [prefix + ".query", prefix + ".raw_new"], custom=True)
+        self.op("Concat", [raw, prefix + ".raw_new"], raw_next, axis=0)
+        self.op("QsaSelectRopeMask", [prefix + ".query", raw_next, norm_k, "history.cos", "history.sin",
+                                      "qsa_select"], prefix + ".mask", custom=True)
+        keys, keys_next = self.state(prefix + ".key", ["past", kh * dim], next_shape=["total", kh * dim])
+        vals, vals_next = self.state(prefix + ".value", ["past", kh * dim], next_shape=["total", kh * dim])
+        params = [
+            ("q_proj.weight", (2 * qh * dim, self.hidden)), ("k_proj.weight", (kh * dim, self.hidden)),
+            ("v_proj.weight", (kh * dim, self.hidden)), ("o_proj.weight", (self.hidden, qh * dim)),
+            ("q_norm.weight", (dim,)), ("k_norm.weight", (dim,)),
+        ]
+        weight = [self.weight(attention + name, shape) for name, shape in params]
+        output = layer + ".attention"
+        self.op("Attention", [activation, *weight, "query.cos", "query.sin", keys, vals,
+                              prefix + ".mask", "attention"], [output, keys_next, vals_next], custom=True)
+        return output
+
+    def moe(self, activation, source, layer):
+        config = self.config
+        expert_count, topk = config["num_experts"], config["num_experts_per_tok"]
+        ffn = config["moe_intermediate_size"]
+        shared = config["shared_expert_intermediate_size"]
+        source += ".mlp."
+        router = self.weight(source + "gate.weight", (expert_count, self.hidden))
+        partials = []
+        for rank in range(2):
+            begin, end = rank * (expert_count // 2), (rank + 1) * (expert_count // 2)
+            partial_config = self.constant(f"{layer}.expert{rank}", [
+                10, 0, self.hidden, ffn, end - begin, topk, begin, begin, end, expert_count,
+            ])
+            gate = self.weight(source + "experts.gate_up_proj", (expert_count, 2 * ffn, self.hidden),
+                               bf16=True, rows=(begin, end))
+            down = self.weight(source + "experts.down_proj", (expert_count, self.hidden, ffn),
+                               bf16=True, rows=(begin, end))
+            partials.append(self.op("MoeExpertPartialBf16Local", [activation, router, gate, down, partial_config],
+                                    f"{layer}.partial{rank}", custom=True))
+        routed = self.op("Add", partials, layer + ".routed0")
+        for value in (*partials, routed):
+            self.values.append(helper.make_tensor_value_info(value, T.FLOAT, [SEQUENCE, self.hidden]))
+        params = [
+            ("shared_expert.gate_proj.weight", (shared, self.hidden)),
+            ("shared_expert.up_proj.weight", (shared, self.hidden)),
+            ("shared_expert.down_proj.weight", (self.hidden, shared)),
+            ("shared_expert_gate.weight", (1, self.hidden)),
+        ]
+        weights = [self.weight(source + name, shape) for name, shape in params]
+        shared_out = self.op("MoeShared", [activation, *weights, "shared_expert"],
+                             layer + ".shared", custom=True)
+        return self.op("Add", [routed, shared_out], layer + ".moe")
+
+    def vocabulary_head(self, activation):
+        mixed, = self.mix(activation, TEXT + "hyper_connection_mixer", "final", False)
+        weight = self.weight("lm_head.weight", (self.vocab, self.hidden), bf16=True)
+        # The full checkpoint's 248,320 rows divide exactly into 512-row tiles.
+        tile = math.gcd(self.vocab, 512)
+        if tile == self.vocab and tile > 1:
+            tile //= 2
+        iterations = self.constant("head.iterations", [self.vocab // tile], scalar=True)
+        start = self.constant("head.start", [True], T.BOOL, scalar=True)
+        out_shape = self.constant("head.output_shape", [-1, self.vocab])
+        body = helper.make_graph([
+            helper.make_node("Unsqueeze", ["iteration", "head.axis"], ["i"]),
+            helper.make_node("Mul", ["i", "head.tile"], ["begin"]),
+            helper.make_node("Add", ["begin", "head.tile"], ["end"]),
+            helper.make_node("Slice", [weight, "begin", "end", "head.axis"], ["weights_bf16"]),
+            helper.make_node("Cast", ["weights_bf16"], ["weights_fp32"], to=T.FLOAT),
+            helper.make_node("Gemm", [mixed, "weights_fp32"], ["scores"], transB=1),
+            helper.make_node("Identity", ["condition"], ["continue"]),
+        ], "tiled-vocabulary", [
+            helper.make_tensor_value_info("iteration", T.INT64, []),
+            helper.make_tensor_value_info("condition", T.BOOL, []),
+        ], [
+            helper.make_tensor_value_info("continue", T.BOOL, []),
+            helper.make_tensor_value_info("scores", T.FLOAT, [SEQUENCE, tile]),
+        ], [
+            helper.make_tensor("head.axis", T.INT64, [1], [0]),
+            helper.make_tensor("head.tile", T.INT64, [1], [tile]),
+        ])
+        self.op("Loop", [iterations, start], "head.tiles", body=body)
+        self.op("Transpose", ["head.tiles"], "head.ordered", perm=[1, 0, 2])
+        self.op("Reshape", ["head.ordered", out_shape], "logits")
+        self.outputs.append(helper.make_tensor_value_info("logits", T.FLOAT, [SEQUENCE, self.vocab]))
+
+    def compile(self):
+        c = self.config
+        kinds = c["layer_types"]
+        block = c["indexer_compress_ratio"]
+        if (c["num_hidden_layers"] != len(kinds) or set(kinds) != {"linear_attention", "full_attention"} or
+                c["ple_layer_ids"] != [2] or kinds[1] != "linear_attention" or
+                c["ngram_size"] != 3 or c["heads_per_ngram"] != 8 or c["ple_embed_dim"] % 16 or
+                c["linear_conv_kernel_dim"] != 4 or c["ple_conv_kernel_size"] != 4 or
+                c["indexer_kv_heads"] != 1 or c["num_experts"] % 2 or block <= 0 or
+                c["indexer_budget"] < block or c["indexer_budget"] % block):
+            raise ValueError("QWEN4_GRAPH_CONFIG")
+        for name, values in {
+            "axis_0": [0], "axis_1": [1], "stream_repeats": [1, self.streams, 1],
+            "position_repeats": [4, 1], "last_two": [-2], "through_end": [2**63 - 1],
+            "hc_mix": [5, 0, self.streams, self.hidden, self.lowrank],
+            "hc_expand": [4, 0, self.streams, self.hidden],
+            "ple_layer": [0, self.streams, self.hidden],
+            "gdn": [5, self.hidden, c["linear_num_key_heads"], c["linear_num_value_heads"],
+                    c["linear_key_head_dim"], c["linear_value_head_dim"]],
+            "attention": [5, self.hidden, c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"]],
+            "qsa_project": [5, self.hidden, c["indexer_n_heads"], c["indexer_kv_heads"], c["indexer_head_dim"]],
+            "qsa_select": [c["indexer_n_heads"], c["indexer_head_dim"], 0, block, c["indexer_budget"] // block],
+            "shared_expert": [5, 0, self.hidden, c["shared_expert_intermediate_size"]],
+        }.items():
+            self.constant(name, values)
+        self.constant("enable_injection", [1], T.FLOAT)
+        self.constant("no_injection", [], T.FLOAT)
+        self.constant("zero", [0], scalar=True)
+        self.constant("one", [1], scalar=True)
+        hidden = self.embed()
+        self.position_frequencies(kinds.index("full_attention"))
+        for index, kind in enumerate(kinds):
+            source = TEXT + f"layers.{index}"
+            layer = f"layer{index}"
+            if index == 1:
+                hidden = self.ple(hidden, source, layer, 0)
+            mixed, injection = self.mix(hidden, source + ".attn_hyper_connection", layer + ".attn")
+            intermediate = (self.gated_delta(mixed, source, layer) if kind == "linear_attention"
+                            else self.qsa_attention(mixed, source, layer))
+            hidden = self.op("HcExpand", [hidden, intermediate, injection, "hc_expand"],
+                             layer + ".after_attention", custom=True)
+            mixed, injection = self.mix(hidden, source + ".mlp_hyper_connection", layer + ".ffn")
+            moe = self.moe(mixed, source, layer)
+            hidden = self.op("HcExpand", [hidden, moe, injection, "hc_expand"],
+                             layer + ".hidden0", custom=True)
+        self.vocabulary_head(hidden)
+        graph = helper.make_graph(self.nodes, "Qwen4 text FULL", self.inputs, self.outputs,
+                                  self.initializers, value_info=self.values)
+        model = helper.make_model(graph, ir_version=8, opset_imports=[
+            helper.make_opsetid("", 18), helper.make_opsetid(DOMAIN, 1),
+        ])
+        group = dict(id="full", rank=0, layer=0, end=len(kinds),
+                     state=list(self.states), nodes=list(range(len(self.nodes))))
+        return model, dict(groups=[group], state_pairs=[self.states], layers=len(kinds), mode="full")
+
+
+def export(config, weights, receipt, output, *, ple_rows=FULL_PLE_ROWS):
+    # The compiler uses the sealed initializer table and only links the payload.
+    # The native source loader authenticates the actual aggregate bytes before use.
+    table_file = verify_file(weights, receipt["files"]["initializerTable"])
+    weight_row = receipt["files"]["canonicalWeights"]
+    if weight_row["path"] != SIDE_CAR:
+        raise ValueError("QWEN4_GRAPH_WEIGHT_FILE")
+    sidecar = contained_file(weights, SIDE_CAR)
+    if sidecar.stat().st_size != weight_row["bytes"]:
+        raise ValueError("QWEN4_GRAPH_WEIGHT_FILE_LENGTH")
+    table = onnx.GraphProto.FromString(table_file.read_bytes())
+    model, layout = FullGraph(config, table.initializer, weight_row["bytes"], ple_rows).compile()
+    output.mkdir(mode=0o700)
+    try:
+        os.link(sidecar, output / SIDE_CAR)
+        graph = output / "stack-full.onnx"
+        onnx.save_model(model, graph)
+        onnx.checker.check_model(graph)
+        (output / "stack-full.layout.json").write_text(json.dumps(layout, indent=2) + "\n")
+        return {"graph": {"path": graph.name, "bytes": graph.stat().st_size, "sha256": file_digest(graph)},
+                "layers": layout["layers"], "states": len(layout["state_pairs"][0]),
+                "weights": weight_row}
+    except BaseException:
+        shutil.rmtree(output)
+        raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, required=True, help="config.json of the frozen checkpoint")
+    parser.add_argument("--weights", type=Path, required=True, help="packed weights directory")
+    parser.add_argument("--weights-receipt", type=Path, required=True, help="receipt from the weight packer")
+    parser.add_argument("--output", type=Path, required=True, help="new directory on the weight filesystem")
+    args = parser.parse_args()
+    try:
+        config = args.config.read_bytes()
+        if hashlib.sha256(config).hexdigest() != CONFIG_SHA256:
+            raise ValueError("QWEN4_GRAPH_CONFIG_DIGEST")
+        receipt = read_json(args.weights_receipt)
+        if receipt["revision"] != REVISION:
+            raise ValueError("QWEN4_GRAPH_SOURCE_REVISION")
+        result = export(json.loads(config)["text_config"], args.weights, receipt, args.output)
+    except (KeyError, OSError, TypeError, ValueError) as error:
+        parser.exit(1, f"{error}\n")
+    print(json.dumps(result, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

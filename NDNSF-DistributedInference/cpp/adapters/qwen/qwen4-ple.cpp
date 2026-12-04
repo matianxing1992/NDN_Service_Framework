@@ -96,7 +96,8 @@ qwen4PleNgramIds(const std::vector<std::int64_t>& inputIds, const PleConfig& con
   for (std::size_t token = 0; token < inputIds.size(); ++token) {
     const auto position = static_cast<std::int64_t>(token + contextLength);
     std::int64_t segmentStart = 0;
-    for (auto index = position; index >= 0; --index)
+    // An EOS closes its own segment. Only the following token starts a new segment.
+    for (auto index = position - 1; index >= 0; --index)
       if (history[static_cast<std::size_t>(index)] == config.eosTokenId) {
         segmentStart = index + 1;
         break;

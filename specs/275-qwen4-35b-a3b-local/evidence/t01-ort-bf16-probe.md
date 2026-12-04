@@ -1514,3 +1514,37 @@ Waf `qwen4-ep2-oracle` 的独立 FP64 手算对照覆盖同一 ORT session 中�
 摘要、生成脚本、原生对照及清理回执保存在 `results/spec275-onnx-weights.Od5tWJ70/`，
 大探针输入与输出按本次路径清理，释放约 640 MB。源残片仍为 335,173,575 B。
 上述结果验证权重制备阶段。真实的 33 个源分片、正式快照清单和完整 ONNX graph 仍待接入 T01。
+
+### T01 FULL 图编译与装配
+
+安装版 `prepare-qwen4-onnx-graph.py` 读取 SHA-256 为
+`14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba` 的官方配置，并依
+权重表引用外置范围。用 111,036,131,584 B 逻辑长度的稀疏合成权重验证 40 层、
+92 组状态、160 个专家视图、BF16 PLE 表和 485 个词表投影块。安装版在 checkout 外
+生成相同图摘要 `df8cb0b12d03595c206114e8533da8427e7103974c2ce90590fb3d1efd51571a`，
+最终编译器 SHA-256 为 `061c2a640395884f4a6f50cb7d548ec9bbf2a1040a2b25289b0baf552a13561e`。
+编译 wall 0.27 s、峰值 RSS 51,788 KiB，sidecar 为同 inode 的链接。修改配置时返回
+`QWEN4_GRAPH_CONFIG_DIGEST`。审查后补测截短的 PLE 表，输出目录创建前即得到
+`QWEN4_GRAPH_WEIGHT_CONTRACT`。该探针检查形状与 64 位范围，未读取真实权重或创建全尺寸运行时 session。
+
+缩小权重的同构图首次经原生目录检查返回 `DI_NATIVE_ONNX_SHAPE_INPUT_UNSUPPORTED`。
+按 `PleGather` 实现补 v1 shape 分析声明后，`qwen4-toy-catalog` 封存并装配出
+23,369,497 B 的 FULL 角色闭包。另从官方 PLE 源码确认，当前 EOS 在哈希时应使用它
+之前同段的历史，随后才重置。复核 `KVCache@8027f6c6` 同区域，已有 shape policy
+但无此 Qwen4 算子和 n-gram 路径。Waf `onnx-source` 的 PLE/EOS/BF16 定向回归通过
+3 项、108 个断言。原生 40 层重放另校验了 92 组状态及 120 个部分量和本地求和张量。
+小夹具使用两个词表分块，C++ 直接从 sidecar 读取 BF16，并以独立 FP64 点积逐项核对
+两个块拼回的 logits，最大绝对误差 `2.12293e-07`。
+
+安装版 MiniNDN 通过 `cluster check`、`cluster up` 和 `multiturn-oracle`。最终配置
+SHA-256 为 `a2c7e1361fc60f1dd351bf014485a8d75734318c79bd576f53efdfdaffc5328d`，
+custom-op 库为 `f271fbffd1cfb95fb77965ce13b46829107321734427b78bac9d8d19b5e6c98e`。
+两轮 token 为 `[238,236,60]`／`[156,241,236]`，次轮命中已提交状态，旧前缀重算为零。
+全历史重放核对 744 个实际采集张量，最大绝对误差 `9.08971e-07`。Requester wall 为
+7511.195／425.241 ms，CPU 为 386.978／146.671 ms。三次运行各 12 项自然退出。
+图、配置收据和运行时序在 `results/spec275-compiled-full.nfqw4LCL/`，清理三个受管运行目录
+及大形状探针的空稀疏链接。最终的编译器和安装入口验证记录位于其中的 `final-static/`。
+
+合成物料由编译器要求的张量名称和维度生成，用于核查图结构和执行链。正式目录仍需由官方
+索引、tokenizer 和真实 sidecar 封存。合成 sidecar 比账面文本权重少 280 B，待以真实索引
+检查这些剩余字段与 PLE 配置推导是否一致。本机完整官方 shard 仍为 `0/33`。

@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -24,6 +25,52 @@ struct CapturedTensor {
   Json tensor;
 };
 using Capture = std::map<std::size_t, std::map<std::string, CapturedTensor>>;
+
+std::vector<float>
+readCompiledHead(const onnx::GraphProto& graph, const std::vector<char>& sidecar)
+{
+  const auto head = std::find_if(graph.initializer().begin(), graph.initializer().end(),
+    [] (const auto& tensor) { return tensor.name() == "lm_head.weight"; });
+  if (head == graph.initializer().end() || head->data_type() != onnx::TensorProto::BFLOAT16 ||
+      head->dims_size() != 2 || head->dims(0) != 256 || head->dims(1) != 64)
+    throw std::runtime_error("compiled toy head must be BF16 [256,64]");
+  std::map<std::string, std::string> external;
+  for (const auto& entry : head->external_data()) external.emplace(entry.key(), entry.value());
+  const auto offset = std::stoull(external.at("offset"));
+  const auto length = std::stoull(external.at("length"));
+  if (external.at("location") != "model.onnx.data" || length != 256 * 64 * 2 ||
+      offset > sidecar.size() || length > sidecar.size() - offset)
+    throw std::runtime_error("compiled toy head range is invalid");
+  std::vector<float> weights(length / 2);
+  for (std::size_t index = 0; index < weights.size(); ++index) {
+    const auto lo = static_cast<std::uint8_t>(sidecar[offset + 2 * index]);
+    const auto hi = static_cast<std::uint8_t>(sidecar[offset + 2 * index + 1]);
+    const std::uint32_t bits = (std::uint32_t{hi} << 24) | (std::uint32_t{lo} << 16);
+    std::memcpy(&weights[index], &bits, sizeof(bits));
+  }
+  return weights;
+}
+
+void
+checkCompiledHead(const std::vector<float>& weights, const Ort::Value& mixed,
+                  const Ort::Value& logits, std::int64_t tokens, double& maxAbs)
+{
+  if (mixed.GetTensorTypeAndShapeInfo().GetShape() != std::vector<std::int64_t>{tokens, 64})
+    throw std::runtime_error("compiled toy head input shape differs");
+  const auto* h = mixed.GetTensorData<float>();
+  const auto* scores = logits.GetTensorData<float>();
+  for (std::int64_t token = 0; token < tokens; ++token) {
+    for (std::int64_t row = 0; row < 256; ++row) {
+      double expected = 0;
+      for (std::size_t col = 0; col < 64; ++col)
+        expected += static_cast<double>(h[token * 64 + col]) * weights[row * 64 + col];
+      const auto error = std::abs(scores[token * 256 + row] - expected);
+      if (!std::isfinite(error) || error > 2e-7 + 2e-5 * std::abs(expected))
+        throw std::runtime_error("compiled toy head differs at vocabulary row " + std::to_string(row));
+      maxAbs = std::max(maxAbs, error);
+    }
+  }
+}
 
 Capture
 readCaptures(int argc, char** argv)
@@ -107,6 +154,7 @@ main(int argc, char** argv)
     auto& graph = *model.mutable_graph();
     const auto stateCount = graph.input_size() - 1;
     const bool ep = graph.name() == "Qwen4 EP2 toy stack";
+    const bool compiled = graph.name() == "Qwen4 text FULL";
     const auto fourLayerStates = ep ? 22 : 11;
     const auto fortyLayerStates = ep ? 184 : 92;
     if (graph.output_size() != stateCount + 1 ||
@@ -145,6 +193,14 @@ main(int argc, char** argv)
       }
     }
     const auto replayOutputCount = originalOutputCount + comparisonCount;
+    if (compiled) {
+      auto& mixed = *graph.add_output();
+      mixed.set_name("final.mixed");
+      auto& tensor = *mixed.mutable_type()->mutable_tensor_type();
+      tensor.set_elem_type(onnx::TensorProto::FLOAT);
+      tensor.mutable_shape()->add_dim()->set_dim_param("seq");
+      tensor.mutable_shape()->add_dim()->set_dim_value(64);
+    }
     const auto initializerPath = std::filesystem::absolute(argv[1]).parent_path() / "model.onnx.data";
     std::vector<char> initializer;
     if (std::filesystem::exists(initializerPath)) {
@@ -152,6 +208,8 @@ main(int argc, char** argv)
       initializer.assign(std::istreambuf_iterator<char>(file), {});
       if (initializer.empty()) throw std::invalid_argument("toy initializer file is empty");
     }
+    const auto head = compiled ? readCompiledHead(graph, initializer) : std::vector<float>{};
+    double maxHeadError = 0;
     Ort::Env environment(ORT_LOGGING_LEVEL_ERROR, "qwen4-stack-reference");
     Ort::SessionOptions options;
     options.SetIntraOpNumThreads(1).RegisterCustomOpsLibrary(argv[2]);
@@ -237,6 +295,10 @@ main(int argc, char** argv)
                              inputs.size(), outputNames.data(), outputNames.size());
       if (out[logitsIndex].GetTensorTypeAndShapeInfo().GetShape() !=
           std::vector<std::int64_t>{tokenShape[1], 256}) throw std::runtime_error("wrong toy logits shape");
+      if (compiled) {
+        checkCompiledHead(head, out[outputIndex.at("final.mixed")], out[logitsIndex],
+                          tokenShape[1], maxHeadError);
+      }
       return out;
     };
     const auto check = [&] (const Values& actual, const Values& expected, bool afterAppend) {
@@ -290,7 +352,9 @@ main(int argc, char** argv)
       {{98, 135, 206}, {187, 81, 163}}};
     constexpr std::array<std::array<std::int64_t, 3>, 2> TOKENS_FORTY{
       {{207, 114, 39}, {96, 113, 33}}};
-    const auto& expected = layerCount == 4 ? TOKENS_FOUR : TOKENS_FORTY;
+    constexpr std::array<std::array<std::int64_t, 3>, 2> TOKENS_COMPILED{
+      {{238, 236, 60}, {156, 241, 236}}};
+    const auto& expected = compiled ? TOKENS_COMPILED : layerCount == 4 ? TOKENS_FOUR : TOKENS_FORTY;
     const std::array<std::vector<std::int64_t>, 2> prompts{{{5, 7}, {8, 9}}};
     auto capture = readCaptures(std::min(argc, 5), argv);
     std::size_t captureTensors = 0;
@@ -348,6 +412,8 @@ main(int argc, char** argv)
       std::cout << '\n';
     }
     if (!capture.empty()) throw std::runtime_error("unexpected capture epochs");
+    if (compiled)
+      std::cout << "compiled vocabulary head FP64 reference maxabs " << maxHeadError << '\n';
     if (argc != 3)
       std::cout << "Provider capture tensors checked " << captureTensors
                 << ", maxabs " << captureError << '\n';

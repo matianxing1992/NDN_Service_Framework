@@ -1094,6 +1094,21 @@ BOOST_AUTO_TEST_CASE(FloatingScalarFactsPreserveIndependentIeeeBitPatterns)
 }
 
 #ifdef NDNSF_DI_ENABLE_ONNXRUNTIME_CPP
+BOOST_AUTO_TEST_CASE(Qwen4PleEosUsesPreviousTokensBeforeReset)
+{
+  qwen4::PleConfig config;
+  config.vocabSize = 256;
+  config.eosTokenId = 255;
+  config.ngramVocabSizeBase = 17;
+  config.headsPerNgram = 1;
+  // The EOS hashes with {6, 5}, while the next token hashes with {EOS, EOS}.
+  const std::vector<std::int64_t> expected{11, 33, 11, 17, 4, 22};
+  BOOST_CHECK(qwen4::qwen4PleNgramIdsWithContext({255, 7, 8}, {5, 6}, config) == expected);
+  const auto all = qwen4::qwen4PleNgramIds({5, 6, 255, 7, 8}, config);
+  BOOST_REQUIRE_EQUAL(all.size(), 10);
+  BOOST_CHECK(std::equal(expected.begin(), expected.end(), all.begin() + 4));
+}
+
 BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
 {
   qwen4::PleConfig config;

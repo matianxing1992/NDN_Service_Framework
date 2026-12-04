@@ -128,11 +128,11 @@ Qwen4 不能可靠地直接导出为一个带 Python 循环的 ONNX 图。最小
 
 | entry | 输入 | 输出 / 状态 | 复用或新增 |
 | --- | --- | --- | --- |
-| `qwen4_embed` | `input_ids[T]`、`position_ids[4,T]` | `hcut[T,4,2048]` | 复用 embedding + 四流 repeat。 |
+| `qwen4_embed` | `input_ids[1,T]` | `ple_input_ids[T]`、`hcut[T,4,2048]` | 从外置 BF16 embedding 取当前 token 行，转换为 FP32，再复制到四路状态。文本位置由当前 token 数及首个 QSA 的已提交 key 长度构造。 |
 | `qwen4_layer_linear_<n>` | 该层 `hcut`、PLE 输入、conv/recurrent 状态 | 下一层 `hcut`、更新后的 conv/recurrent 状态 | 标准算子优先；Gated DeltaNet 的 chunk/recurrent 扫描若无法由标准图表达，注册最小 CPU 自定义算子 `ndnsf.qwen4::GatedDelta`。 |
 | `qwen4_layer_full_<n>` | 该层 `hcut`、`position_ids`、QSA KV/indexer 状态 | 下一层 `hcut`、更新后的 QSA KV/indexer 状态 | `QsaProject` 按新增 token 投影 query 和原始 key。追加原始 key 后，`QsaSelectRopeMask` 按 `[新 token 数, 总 key 数]` 生成因果选择并交给 `Attention`。从完整位置历史取 key 的 RoPE 行，从新位置取 query 的 RoPE 行。两者都只旋转冻结配置指定的通道前缀。 |
-| `qwen4_ple_1` | `ple_input_ids`、PLE 卷积状态 | PLE 输出 `[T,4,2048]`、更新后的卷积/最近 token 状态 | ngram 哈希、128 个 shard 的 gather 和 dilation conv；不得把 40.96 GB 表整体 Cast 成 FP32。 |
-| `qwen4_moe_<n>` | FFN 输入、全局 router、已封存的 BF16 专家视图 | `TENSOR_PARTIAL[T,2048]` 或本地完整 MoE 输出 | 复用 `qwen4MoeRoute` 和局部专家核。由实际张量 shape 得到 T。FULL／PP 走全专家范围，EP 只绑定本地 128 个专家及其全局 ID 区间。 |
+| `qwen4_ple_1` | `ple_input_ids`、PLE 卷积状态 | PLE 输出 `[T,4,2048]`、更新后的卷积/最近 token 状态 | ngram 哈希、128 片拼接表按行 gather、dilation conv。EOS 使用当前段的历史进行哈希，下一 token 从新段开始。 |
+| `qwen4_moe_<n>` | FFN 输入、全局 router、已封存的 BF16 专家视图 | `TENSOR_PARTIAL[T,2048]` 或本地完整 MoE 输出 | 复用 `qwen4MoeRoute` 和局部专家核，由输入 shape 得到 T。FULL 在本地消费两个互不重叠的专家范围。EP 只绑定本地 128 个专家及其全局 ID 区间。 |
 | `qwen4_final` | 最后一层 `hcut` | `last_hidden[T,2048]`、`logits[T,248320]` | 加载 `hyper_connection_mixer` 的分组 RMSNorm 与两份低秩权重。`HcMix` 使用空注入标记和一个输出，随后调用 `lm_head`；仅 egress rank0 采样。 |
 
 CPU 词表头使用原始行序的 BF16 `lm_head.weight[vocab,hidden]`。在图内按 512 行做
@@ -165,17 +165,27 @@ CPU 词表头使用原始行序的 BF16 `lm_head.weight[vocab,hidden]`。在图�
 失败时清理本次输出，原快照及既有输出继续可用。摘要清单的权威性来自冻结的官方修订，
 安装版加载和推理资格由实际 ONNX graph 与对应角色证明。
 
+`Experiments/prepare-qwen4-onnx-graph.py --config FILE --weights DIR --weights-receipt FILE --output DIR`
+接收固定版本的配置和权重制备回执。`FullGraph` 核对各权重的 dtype、维度和文件范围，
+按 `layer_types`、PLE 层号和 attention 配置生成 FULL 图。每层按专家轴把 gate/up 和 down
+分别绑定为两个无重叠的外置视图，保留共用的 BF16 sidecar。它输出 `stack-full.onnx`、
+`stack-full.layout.json`，并在同一文件系统链接已制备的 sidecar。布局声明 92 组状态输入及
+后继端口，供后续目录封存读取。`NativeOnnxRecipeAssembler` 将 `PleGather` 的权重视为
+shape-independent，shape 分析只读取表的维度。正式资产身份仍由原生 source loader 验证。
+正式 PLE 表固定为 `[160003584,128]`，短表在图制备时拒绝。PLE 分段使用 `248044`，
+正式生成配置从冻结的 `generation_config.json` 绑定停止 token `[248046,248044]`。
+
 `NativeFilesystemArtifactPublisher::publish` 在生成本机物料回执前校验记录总数。
 `prepareNativeCanonicalOnnxRole` 通过已选角色的物料名和 Provider 配置选择文件缓存读取器，
 核对回执的名称、内容摘要及模型身份后，以 `FILESYSTEM` 调用 `parseNativeCanonicalMaterialReceipt`。
 该路径支持至多 131,072 条记录，单对象仍上限 64 MiB，同时保留解析内存预算。远端回执、内联记录
 和 owner 恢复沿用 65,536 条记录的上限；回执字段与逐块校验规则相同。
 
-**状态端口。** 每个 `qwen4_layer_*` 必须显式暴露本层状态，不能依赖 ORT stateful session 隐式
-保存：linear 层为 `conv_state[conv_dim,3]` 与 `recurrent_state[32,128,128]`；full 层为
-K/V cache、indexer raw-key cache、`indexer_position_ids` 和未完成 block；PLE 为
-`ple_conv_state[8192,9]` 与最近 2 个 token。所有状态与模型/布局/Provider boot/会话/角色/rank/
-request/attempt/epoch/prefix 谱系绑定；状态的 dtype 和 shape 在角色准入时校验。
+**状态端口。** 每个 `qwen4_layer_*` 显式暴露本层状态。Linear 层为展开的
+`conv_state[conv_dim*3]` 和 `recurrent_state[32*128*128]`。QSA 层保存 K/V 和 indexer
+raw-key 行，连续文本的历史位置和未完成 block 由已提交的 raw-key 长度确定。PLE 保存展开的
+`ple_conv_state[8192*9]` 和最近 2 个 token。所有状态与模型/布局/Provider boot/会话/角色/rank/
+request/attempt/epoch/prefix 谱系绑定，dtype 和 shape 在角色准入时校验。
 
 ## 兼容实现的最小修改集
 
