@@ -17,6 +17,17 @@
 额外量化、EP 及 PP＋TP 混合部署留在本次范围之外。跨 Provider 消息使用现有的 NDNSF 验证、授权与保护。
 用户暂停 DSV4.1017，实施队列切到本 Spec。DSV4 的历史资格和失败边界保留在 `spec273@4be4d502`。
 
+## Toy 先行验证
+
+全量 35B 之前先建立 **Qwen4-toy**：保持同一批算子和端口，只缩小层数、hidden、
+expert 数、词表和 PLE 表。Toy 用于验证 PLE/HC/GDN/QSA/MoE 的 CPU 实现、ONNX
+custom op、FULL/PP2/TP2 计划和两轮会话状态；它不替代 SC-1/SC-2/SC-3 的全量
+验收，也不产生 113 GB 权重依赖。
+
+Toy 的固定形状见[执行契约](contracts/execution.md#qwen4-toy-形状)。Toy 通过前，
+不启动 35B 的导出、全量 staging 或长时 CPU 推理；Toy 通过后才能用同一实现切换到
+冻结的 35B 配置。
+
 ## 需求
 
 - **FR-1 · 冻结真实模型并复用本机物料。** 固定源修订、工件摘要、tokenizer／模板、graph 和

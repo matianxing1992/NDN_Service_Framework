@@ -23,6 +23,28 @@ PLE 按哈希读取需要的行，再在受限工作区转为 FP32。FULL、PP �
 源语义与索引依据。[官方配置](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/849378c8db0d4537b7c6731738147378729d8920/config.json) ·
 [Transformers 参考实现](https://github.com/huggingface/transformers/blob/e5f7ee364564d7ab48ae13507bbbb7bd4326fbda/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py)
 
+## Qwen4-toy 形状
+
+Toy 保留真实模型的算子结构和状态语义，只缩小参数：
+
+| 参数 | Toy 值 |
+| --- | ---: |
+| layers | 4（0/1/2 linear，3 full） |
+| hidden | 64 |
+| hc_count | 4 |
+| PLE layer | 1（0-based） |
+| ngram_size / heads_per_ngram / head_dim | 3 / 8 / 8 |
+| PLE table | 1,024 rows × 8（单 shard 测试；另用布局单测覆盖 128 shard） |
+| MoE experts / topK / intermediate / shared | 4 / 2 / 16 / 16 |
+| GDN key/value heads, key/value dim | 2 / 4, 4 / 4 |
+| QSA heads/KV/index dim/block/budget | 4 / 1 / 8 / 4 / 16 |
+| vocab | 256 |
+
+Toy 的 FULL 捕获必须是 PP2 和 TP2 的唯一参考；MC（merge/commit）和两轮 lineage
+与 35B 相同。Toy 的 custom op domain、entry 名称、状态字段和错误码与 35B 完全
+一致，只改变 shape/config。Toy 通过的标准是独立计算式或 tiny PyTorch 小张量
+逐步一致、FULL/PP2/TP2 的 token/logits/状态一致、两轮重放一致和自然退出。
+
 ## 当前调用链与改动
 
 面向 `CPUExecutionProvider`，沿用现有 ONNX 后端注册。现有符号来自 `57bb4f1f`。
@@ -136,6 +158,15 @@ request/attempt/epoch/prefix 谱系绑定；状态的 dtype 和 shape 在角色�
 | `ProviderRoleWorker` / `NativeProviderSession` / `NativeEpochCoordinator` | 角色执行、跨请求 state handle、step/SUM 调度 | 复用既有 session/handle 和 step 语义；Qwen4 state 端口由 runner 暴露，接入 TP barrier，不把模型状态放进 Provider 全局 | 状态缺失、lineage/boot 不符、重复/迟到 partial、rank 失败 |
 | `Conversation` / `NativeProviderSession` | 跨请求会话和状态句柄 | 在两轮请求后 promote/restore 全部角色状态；FULL 重放全历史作为独立 oracle | 状态缺少、lineage/boot 不符、提交前取消 |
 | `NativeProviderHandler` | Provider epoch 编排 | 复用现有 handler；只增加 Qwen4 runner 注册和 Qwen4 错误映射 | 错误被当成通用推理失败而丢边界 |
+
+## Toy 必测负例
+
+- 错 ngram 行/越界 PLE shard；
+- 缺一个 TP partial、重复 rank、错 rank/edge；
+- 缺 GDN conv/recurrent 状态、错 session lineage；
+- QSA index 为空块/尾部不足 block；
+- PP cut 位置错、缺 `ple_input_ids` 或 M-RoPE 轴；
+- Toy 通过后才允许把同一 entry/config 切到 35B 形状。
 
 ## 外部实现审计（Strata/Qwen4）
 

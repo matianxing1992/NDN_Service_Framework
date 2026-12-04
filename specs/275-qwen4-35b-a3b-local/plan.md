@@ -72,6 +72,10 @@ q4_lite 不进入本 Spec。
 
 ## 执行顺序与批次
 
+0. **T00 · Toy 合同与两轮会话。** 先建立缩小但同构的 Qwen4-toy（4 层、hidden 64、
+   4 experts、top-2、词表 256、PLE 表 1,024 行）；用同一组 C++ 算子验证 FULL、
+   PP2 cut2、TP2 和两轮 lineage。Toy 用独立的随机/构造权重和参考计算，不写进
+   35B 物料，不用性能数据代替全量验收。Toy 通过后才进入 T01 的全量权重/ONNX。
 1. **T01 · 物料与 CPU FULL。** 先验证 ONNX CPU 的 PLE、QSA、recurrent 状态与两个专家部分量的端口。
    按探针结果冻结所选 BF16 权重的 ONNX 工件、算子版本与 token。用独立小夹具核对局部语义，再让单 Provider 运行 40 层
    两轮会话，保留 logits、状态、切点和内存高水位。转换与运行分时执行，完整权重保留一份只读基准。
@@ -89,6 +93,22 @@ q4_lite 不进入本 Spec。
 以 1 Gbit/s、每条接入链路 0.25 ms 为配置目标，实测两角色 RTT 并保留参数与拓扑。给 NFD 及宿主
 留核，三种布局固定同一 Provider 线程总预算，首选 FULL 8 线程、PP2/TP2 各角色 4 线程。
 先用短文本和小上下文冻结一个可覆盖两条注意力分支的序列，小夹具另用缩小的 QSA 预算触发稀疏筛选。
+
+## Toy 里程碑
+
+| 项 | Toy 设置 | 验证 |
+| --- | --- | --- |
+| 层 | 4 层（3 linear + 1 full） | 两种注意力路径、状态端口。 |
+| hidden / streams | 64 / 4 | HC mix、四流输出。 |
+| experts / topK | 4 / 2 | router、partial、shared、SUM。 |
+| PLE | 第 1 层，ngram3、8 heads/order、head_dim 8、1,024 行 | ngram id、gather、norm/gate/conv。 |
+| GDN | key heads 2、value heads 4、key/value dim 4 | conv、beta/g、delta step、chunked prefill。 |
+| QSA | 4 index heads、1 KV head、head_dim 8、block 4 | block selection、RoPE、mask。 |
+| 词表 | 256 | 输出/采样和 lineage。 |
+| 布局 | FULL；PP2 cut2；TP2 16→8+8 | 同一 toy 权重、两轮请求。 |
+
+Toy 参考由独立小张量计算式生成；允许的误差在进入 35B 前冻结。Toy 的 FULL 输出是
+PP2/TP2 的唯一参考，不能拿历史 full 35B 数据替代。
 
 ## 验证顺序
 

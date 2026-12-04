@@ -4,54 +4,35 @@
 
 | 任务／详情 | 状态 | 依赖 | 证据与剩余验收 | Updated |
 | --- | --- | --- | --- | --- |
-| [T01 · 冻结物料和 CPU FULL](#t01--冻结物料和-cpu-full) | READY | — | 已选定官方 BF16 文本权重并核对全部分片头。待 ORT CPU 小图、BF16/外部文件、完整工件复核和单 Provider FULL 验收。 | 2026-12-04 02:28 -06:00 |
-| [T02 · PP 与会话](#t02--pp-与会话) | NOT_STARTED | T01 | 已核算 cut20 两段权重并定位现有会话接续；切点载荷已补 M-RoPE 与 `ple_input_ids`。待从 T01 工件派生角色并做安装版双段验证。 | 2026-12-04 02:28 -06:00 |
-| [T03 · TP 与全量对照](#t03--tp-与全量对照) | NOT_STARTED | T02 | 已核对 BF16 专家切片轴、同机权重规模和 SUM 端口。待验证实际双 rank 贡献、状态和峰值。 | 2026-12-04 02:28 -06:00 |
+| [T00 · Toy 合同与两轮会话](#t00--toy-合同与两轮会话) | READY | — | 已定义 toy 形状和独立参考；待实现 custom op/entry 与 FULL/PP2/TP2 两轮 MiniNDN。 | 2026-12-04 03:09 -06:00 |
+| [T01 · 冻结物料和 CPU FULL](#t01--冻结物料和-cpu-full) | BLOCKED | T00 | 已选定官方 BF16 文本权重并核对全部分片头；待 Toy 合同、ORT CPU 小图、完整工件和 FULL 验收。 | 2026-12-04 03:09 -06:00 |
+| [T02 · PP 与会话](#t02--pp-与会话) | BLOCKED | T01 | 已核算 cut20 两段权重并定位现有会话接续；待 T01 工件和安装版双段验证。 | 2026-12-04 03:09 -06:00 |
+| [T03 · TP 与全量对照](#t03--tp-与全量对照) | BLOCKED | T02 | 已核对 BF16 专家切片轴和 SUM 端口；待实际双 rank 贡献、状态和峰值。 | 2026-12-04 03:09 -06:00 |
+
+### T00 · Toy 合同与两轮会话
+
+- [ ] 按 [toy 形状](contracts/execution.md#qwen4-toy-形状)建立 4 层、hidden 64、
+  4 experts/top-2、词表 256、PLE 1,024 行的构造权重和 tiny 独立参考；只复用
+  `qwen4` C++ helper，不引入第二个推理后端。
+- [ ] 用同一 entry/custom-op domain 跑 FULL、PP2 cut2、TP2 16→8+8；每布局两轮
+  用户请求，每轮 prefill + 2 decode；FULL 全历史重放作为唯一参考。
+- [ ] 覆盖负例：错 PLE 行/shard、缺/重复 TP rank partial、缺 GDN conv/recurrent
+  状态、QSA 空 block/尾部、错 PP cut/M-RoPE 轴、两轮 lineage 错误。
+- 通过标准：FULL/PP2/TP2 的 token/logits/状态一致，两轮重放一致，自然退出；
+  toy 通过才允许进入 T01 的 35B 物料。Toy 结果不作为 SC-1/2/3 全量证据。
 
 ### T01 · 冻结物料和 CPU FULL
 
 - [ ] 用本机 ORT 1.26.0 的 CPU runner 检查 BF16 外置权重、按需 FP32 展开、PLE gather/EOS、四流
-  residual、Gated DeltaNet、QSA 和两份 MoE 部分量。先验证 BF16 initializer + `Gather`/`Cast`
-  的实际 CPU kernel 和峰值，并确认外部文件合并后不超过 `NATIVE_ONNX_MAX_EXTERNAL_FILES=64`；
-  PP 的切点载荷必须含 `ple_input_ids` 与 `position_ids[4,T]`。
-  **已完成首个探针并登记 native test**：`ExternalBf16RowsRequireCastBeforeCpuMatMul`
-  证明 external BF16 `Gather`+`Cast` 可用，BF16 `MatMul` 在 ORT 1.26 CPU 无 kernel；
-  必须在专家/行选择后再 Cast。记录见
-  [T01 ORT BF16 探针](evidence/t01-ort-bf16-probe.md)。完整 CPU 小图、QSA/DeltaNet 和峰值
-  仍待验证。
-  **PLE n-gram 索引、BF16 行 gather、128 shard 布局、短卷积、grouped RMSNorm、
-  key/query gated value、F32 linear、完整 PLE 层组合已实现并过 native test**：
-  `Qwen4PleNgramIdsMatchFrozenLayerOneFacts` 覆盖 3 token/48 索引、非法配置、空输入、
-  3×4 BF16 表 gather、`1250028×128` shard 边界/越界映射、kernel4/dilation3/SiLU
-  卷积与状态更新、PLE norm/gate、2×2 linear，以及 1 token/1 stream/1 hidden 的完整
-  PLE 层样例（`11.6969366`，状态 `[0,...,0,1]`）。真实 PLE 表、投影权重和 ONNX entry
-  仍待完成。
-  **资产前置未满足**：Qwen4 33 个 safetensors 共 113,646,523,896 B，当前网络约 1 MB/s，
-  本轮无法完成下载；torch/ONNX 导出工具链也未就绪。已停止不完整下载，T01 未标记完成。
-  **已完成首个探针并登记 native test**：`ExternalBf16RowsRequireCastBeforeCpuMatMul`
-  证明 external BF16 `Gather`+`Cast` 可用，BF16 `MatMul` 在 ORT 1.26 CPU 无 kernel；
-  必须在专家/行选择后再 Cast。记录见
-  [T01 ORT BF16 探针](evidence/t01-ort-bf16-probe.md)。完整 CPU 小图、QSA/DeltaNet 和峰值
-  仍待验证。
-  **PLE n-gram 索引、BF16 行 gather、128 shard 布局、短卷积、grouped RMSNorm、
-  key/query gated value、F32 linear、完整 PLE 层组合已实现并过 native test**：
-  `Qwen4PleNgramIdsMatchFrozenLayerOneFacts` 覆盖 3 token/48 索引、非法配置、空输入、
-  3×4 BF16 表 gather、`1250028×128` shard 边界/越界映射、kernel4/dilation3/SiLU
-  卷积与状态更新、PLE norm/gate、2×2 linear，以及 1 token/1 stream/1 hidden 的完整
-  PLE 层样例（`11.6969366`，状态 `[0,...,0,1]`）。真实 PLE 表、投影权重和 ONNX entry
-  仍待完成。
-  **资产前置未满足**：Qwen4 33 个 safetensors 共 113,646,523,896 B，当前网络约 1 MB/s，
-  本轮无法完成下载；torch/ONNX 导出工具链也未就绪。已停止不完整下载，T01 未标记完成。用独立计算式校验 gate/up/down、路由、
-  共享专家与前后缀状态。缩小 QSA 预算以触发稀疏选择，并检查算子执行计划与内存快照。
-  以首个失败边界决定是否补 NDNSF C++ CPU 自定义算子。随后冻结 ONNX 工件、tokenizer、模板和短输入。
-- [ ] 接通 source-only catalog、C++ provider factory 与 FULL runner，先实现本模型的请求内 state
-  handle 及同 Provider 的 conversation promote、restore 和 release。测试坏块、错误模型、超预算
-  和取消。用已安装的 `DI_NativeRequester`、`di-native-provider` 和原生比较器取得单 Provider
-  FULL 的两轮逐步输出和全历史重放结果。分开记录制备和运行的内存峰值并按
-  [主机内存预算](plan.md#主机内存预算)验收。
-- 设计绑定见[文件、放置、物料和 runner](contracts/execution.md#当前调用链与改动)和
-  [类级职责](contracts/execution.md#类与数据所有权)。构建、安装、测试同一候选。物料范围和
-  张量/尺寸检查使用现有 native unit target 并登记实际 selector。
+  residual、Gated DeltaNet、QSA 和两份 MoE 部分量；PP 切点载荷必须含 `ple_input_ids`
+  与 `position_ids[4,T]`。
+- [ ] 已完成的 native 契约：`ExternalBf16RowsRequireCastBeforeCpuMatMul`（BF16
+  external Gather/Cast 可用，BF16 MatMul 无 CPU kernel）和
+  `Qwen4PleNgramIdsMatchFrozenLayerOneFacts`（PLE/HC/MoE/GDN/QSA/mRoPE 组件样例）。
+  完整 CPU 小图、真实权重、ONNX entry 和峰值仍待验证；详见
+  [T01 探针](evidence/t01-ort-bf16-probe.md)。
+- [ ] 资产前置未满足：Qwen4 33 个 safetensors 共 113,646,523,896 B，当前网络约
+  1 MB/s；torch/ONNX 导出工具链未就绪。已停止不完整下载，T01 不得标记完成。
 
 ### T02 · PP 与会话
 
