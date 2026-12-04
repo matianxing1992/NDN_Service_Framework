@@ -1342,6 +1342,20 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
   const auto splitMoe = qwen4::qwen4MoeSum({part0, part1}, 2);
   BOOST_CHECK_CLOSE(fullMoe.at(0), splitMoe.at(0), 0.0001);
   BOOST_CHECK_CLOSE(fullMoe.at(1), splitMoe.at(1), 0.0001);
+  auto expertWeights = splitWeights;
+  expertWeights.gateUp.insert(expertWeights.gateUp.end(), splitWeights.gateUp.begin(),
+                              splitWeights.gateUp.end());
+  expertWeights.down.insert(expertWeights.down.end(), splitWeights.down.begin(),
+                            splitWeights.down.end());
+  const auto fullExpert = qwen4::qwen4MoeForward(
+    {1.0F, 0.0F}, 1, 2, 2, 2, 1, expertWeights, 0, 2);
+  const auto expert0 = qwen4::qwen4MoeExpertPartial(
+    {1.0F, 0.0F}, splitRouting, 1, 2, 2, 1, expertWeights.gateUp, expertWeights.down, 0, 1);
+  const auto expert1 = qwen4::qwen4MoeExpertPartial(
+    {1.0F, 0.0F}, splitRouting, 1, 2, 2, 1, expertWeights.gateUp, expertWeights.down, 1, 2);
+  const auto expertSum = qwen4::qwen4MoeSum({expert0, expert1}, 2);
+  BOOST_CHECK_CLOSE(fullExpert.at(0), expertSum.at(0), 0.0001);
+  BOOST_CHECK_CLOSE(fullExpert.at(1), expertSum.at(1), 0.0001);
 }
 
 BOOST_AUTO_TEST_CASE(ExternalBf16RowsRequireCastBeforeCpuMatMul)

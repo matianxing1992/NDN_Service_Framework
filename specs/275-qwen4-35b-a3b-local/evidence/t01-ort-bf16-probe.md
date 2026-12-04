@@ -930,3 +930,14 @@ state-root/OpenSSL 问题未执行。profile 标记 `DRAFT_NOT_RUNNABLE`，不�
 这不是放宽验收：SC-3 仍要求 40 层、两轮、FULL 同权重逐步匹配；只是把布局从
 错误的 TP 改为与模型和 DSV4.1F 一致的 EP。实现层仍需新增 expert-range partial
 （现有 `MoePartial` 是 intermediate channel 范围，不能直接当 EP 用）。
+
+## EP2 expert-range partial 实现（2026-12-04）
+
+新增 `qwen4MoeExpertPartial` / `ndnsf.qwen4::MoeExpertPartial`：
+
+- 输入 hidden/router/gateUp/down，按 expert range `[e0,e1)` 只计算本 rank 专家；
+- 不在范围内的 top-k 专家跳过，输出 `[T,hidden]` partial；
+- native test 用 2 experts、expert0/expert1 两个 partial 求和，与 full routed MoE
+  一致，测试通过。
+
+这把 EP2 从文档设计落到可用算子；仍缺 EP2 role plan、SUM/rank 校验和 MiniNDN。

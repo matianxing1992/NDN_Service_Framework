@@ -182,3 +182,8 @@ catalog 加载测试通过。
 
 TP2 改为 EP2（expert parallel），rank 专家范围 [0,128)/[128,256)；不再要求
 tensor_parallel ONNX 布局。实现仍需 expert-range partial/role plan。
+
+
+### 2026-12-04 EP2 expert partial
+
+新增 MoeExpertPartial，按 expert range 输出 partial；native 与 full routed 一致。

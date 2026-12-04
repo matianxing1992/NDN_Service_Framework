@@ -31,6 +31,15 @@ struct MoeChannelRange
   std::int64_t hi = 0;
 };
 
+/** Compute the routed contribution of experts [expertBegin, expertEnd). */
+std::vector<float>
+qwen4MoeExpertPartial(const std::vector<float>& hidden, const MoeRouting& routing,
+                      std::int64_t tokens, std::int64_t hiddenSize,
+                      std::int64_t intermediate, std::int64_t topK,
+                      const std::vector<float>& gateUp,
+                      const std::vector<float>& down,
+                      std::int64_t expertBegin, std::int64_t expertEnd);
+
 /** Split 512 intermediate channels evenly across ranks. */
 MoeChannelRange
 qwen4MoeChannelRange(std::int64_t rank, std::int64_t ranks, std::int64_t intermediate);
