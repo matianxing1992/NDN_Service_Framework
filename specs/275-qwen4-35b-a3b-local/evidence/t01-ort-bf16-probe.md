@@ -531,3 +531,17 @@ native test 增加了一个 gate=2 的用例，区分 sigmoid（0.7473811/0.9965
 与 SiLU，防止回归。
 
 当前独立对齐：HcMix、PLE、MoE、GatedDelta 通过；Attention/QSA/DI 未完成。
+
+## Attention 通过（2026-12-04）
+
+残差定位到 `q_proj` 输出布局：PyTorch 先把投影 reshape 为
+`[..., heads, 2*head_dim]` 再 `chunk(2)`，即 **每个 head 的 q 和 gate 交错**；
+原实现误把前 `queryWidth` 当 q、后段当 gate。
+
+改为按 head 拆分后，用 tiny Qwen4 `Qwen4MoeTextAttention` 权重、全选 mask、
+空 cache、恒等 RoPE 对比：
+
+- maxabs = `3.73e-9`，通过。
+
+native Qwen4 用例重新构建并运行通过；Attention 布局问题仍需补一个 heads>1
+的差异化回归用例。

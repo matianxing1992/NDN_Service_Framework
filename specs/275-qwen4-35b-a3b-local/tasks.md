@@ -83,3 +83,9 @@ MiniNDN 运行待验收。
 Context Mode CLI 和项目索引亦缺失。本地活动入口已切到 275，Context Mode 健康检查仍待它自身的安装和索引。
 DSV4.1017 已暂停。作业 315986 已退出，最后两次请求的数值差异仍记录在
 `spec273@4be4d502`，未发现运行中的 DSV4.1017 作业。
+
+
+### 2026-12-04 Attention 独立验证
+
+q_proj 输出按 head 拆 q/gate 后，Attention vs PyTorch maxabs=3.73e-9；
+HcMix/PLE/MoE/GatedDelta/Attention 均已独立对齐。

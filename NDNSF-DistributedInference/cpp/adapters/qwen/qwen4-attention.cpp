@@ -49,8 +49,15 @@ qwen4AttentionStep(const std::vector<float>& hidden, const AttentionWeights& wei
     throw std::invalid_argument("QWEN4_ATTENTION");
   const auto projected = qwen4PleLinear(hidden, 1, hiddenSize, 2 * queryWidth,
                                         weights.qProj);
-  std::vector<float> query(projected.begin(), projected.begin() + queryWidth);
-  std::vector<float> gate(projected.begin() + queryWidth, projected.end());
+  std::vector<float> query(static_cast<std::size_t>(queryWidth));
+  std::vector<float> gate(static_cast<std::size_t>(queryWidth));
+  for (std::int64_t head = 0; head < heads; ++head) {
+    const auto source = static_cast<std::size_t>(head * 2 * headDim);
+    std::copy_n(projected.begin() + source, headDim,
+                query.begin() + head * headDim);
+    std::copy_n(projected.begin() + source + headDim, headDim,
+                gate.begin() + head * headDim);
+  }
   auto key = qwen4PleLinear(hidden, 1, hiddenSize, kvWidth, weights.kProj);
   const auto value = qwen4PleLinear(hidden, 1, hiddenSize, kvWidth, weights.vProj);
   for (std::int64_t head = 0; head < heads; ++head) {
