@@ -128,12 +128,11 @@ if [ "$gpu_count" -gt 0 ]; then
 fi
 mkdir -p "$scratch/home"
 apptainer_work=$(mktemp -d "$scratch/apptainer.XXXXXXXX")
-(umask 077; mkdir "$apptainer_work/tmp" "$apptainer_work/cache" "$apptainer_work/session")
+(umask 077; mkdir "$apptainer_work/tmp" "$apptainer_work/session")
 export TMPDIR="$apptainer_work/tmp" APPTAINER_TMPDIR="$apptainer_work/tmp"
-export APPTAINER_CACHEDIR="$apptainer_work/cache"
-home_target="/home/$(id -un)"
-export APPTAINER_DISABLE_CACHE=true APPTAINER_TMPDIR=/tmp
+export APPTAINER_DISABLE_CACHE=true
 unset APPTAINER_CACHEDIR
+home_target="/home/$(id -un)"
 
 # shellcheck disable=SC2086
 # Do not let host APPTAINERENV_* variables override the isolated HOME/PWD

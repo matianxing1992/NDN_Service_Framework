@@ -43,6 +43,11 @@ Use `cluster prepare` only for the preparation workflow your configuration
 declares. Use `cluster down` for required closeout of that same deployment.
 One owner controls the allocation and its writers. If submit or status loses
 its response, reconcile the original job, boot and config digest before retrying.
+If the installed CLI advertises `--submit-only` and the queue exceeds the
+attached owner's budget, use it and retain the project-backed receipt.
+`SUBMITTED` confirms scheduling only. Check runtime and cleanup through
+`cluster status`. Bind an independent job to `afterok:<job-id>` and check
+the exact boot, configuration digest and native closeout before reading results.
 For an attached owner running as a Slurm job, size its own `--time` to cover
 its CLI wait and closeout. Check both jobs' actual time limits after submission.
 The queue delay counts against the running owner's wall time. Its SIGTERM
@@ -78,6 +83,10 @@ separately from publishing to and retrieving exact Data from a Repo. For
 identity and the production read path. Keep frozen inputs read-only and writable
 state/cache/scratch distinct. Verify actual host/container mounts, particularly
 the container's `/scratch`.
+
+Keep reusable Repo and Provider material in distinct directories in the user's
+project allocation, as specified in `AGENTS.md`. Put regenerable staging and
+spool on the executing job's private disk.
 
 Before qualifying, require terminal Slurm success, independently verified
 results and the original nodes' nonforced host audits for owned processes and

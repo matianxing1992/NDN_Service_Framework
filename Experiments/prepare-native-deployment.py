@@ -1958,10 +1958,8 @@ def main(argv=None):
             extra = ("fixtures/native-deployment/four-provider.conf",)
         if args.slurm_image_tools:
             image_scratch = tempfile.TemporaryDirectory(prefix="ndnsf-di-prepare-", dir="/tmp")
-            cache = Path(image_scratch.name) / "apptainer-cache"
-            cache.mkdir(mode=0o700)
             env.update(TMPDIR=image_scratch.name, APPTAINER_TMPDIR=image_scratch.name,
-                       APPTAINER_CACHEDIR=str(cache))
+                       APPTAINER_DISABLE_CACHE="true")
             resources = Path(__file__).resolve().parent
             receipt = check_slurm_image_inputs(placement, resources, env)
         else:

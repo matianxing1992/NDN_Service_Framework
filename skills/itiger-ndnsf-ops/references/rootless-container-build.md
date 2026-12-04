@@ -48,6 +48,9 @@ verified toolchain contract.
   delivery or the recovered shared source. Keep the maintained stage lock,
   exact hash check and native launch path. Use a cache location override
   only when the invoked launcher explicitly supports it.
+  When using allocation-local broadcast, the two-node test succeeded with
+  256 MiB chunks and `sbcast --size=1048576`. Reassemble on each consuming node
+  and verify the sealed byte count and SHA-256 before launching.
 - For a corrected mount, host reference or supported model/layout config,
   reuse the exact candidate when its native bits have not changed. A
   code/runtime change requires a new sealed application and requalification
