@@ -150,3 +150,8 @@ qwen4-toy-catalog.json 通过 NativeRequestCatalog::load（284节点/FullModel�
 ### 2026-12-04 GDN 两轮状态
 
 custom op state 两步接续与 PyTorch 一致（输出 ~4e-9，最终 recurrent 2.33e-10）。
+
+
+### 2026-12-04 Attention 两轮 KV
+
+custom op KV 两步接续与 PyTorch 一致（y1 3.73e-9，y2 2.10e-9）。

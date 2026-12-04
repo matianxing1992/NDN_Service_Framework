@@ -751,3 +751,18 @@ mapping；这属于 graph/catalog 的新增工作，尚未实现。
 
 说明 `GatedDelta` custom op 的 state 输入/输出可用于两轮接续；仍需把 40 层 toy
 图的各层状态暴露给 catalog/NDN，才能做 MiniNDN 两轮。
+
+## Attention 两轮 KV 状态接续（2026-12-04）
+
+用 tiny Qwen4 layer3 attention（indexer 全选）、DynamicCache 连续两步：
+
+- 第 1 步空 KV cache，selected=[0]；
+- 第 2 步使用 custom op 输出的 keys/values，selected=[0,1]。
+
+对比 PyTorch：
+
+- 第 1 步输出 maxabs `3.73e-9`；
+- 第 2 步输出 maxabs `2.10e-9`。
+
+Attention 的 KV cache 输入/输出可用于两轮接续。仍需把 40 层 toy 图的全部
+GDN/Attention/PLE 状态暴露给 catalog 和 NDN。
