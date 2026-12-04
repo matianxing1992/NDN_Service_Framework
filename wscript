@@ -1174,6 +1174,15 @@ def build(bld):
                       includes=list(bld.env.INCLUDES_ONNXRUNTIME),
                       cxxflags=['-fPIC', '-std=c++17'],
                       install_path='${LIBDIR}')
+        if bld.env.HAVE_ONNXRUNTIME_CPP:
+            bld.shlib(features='cxx cxxshlib',
+                      name='ndnsf-qwen4-custom-ops',
+                      target='ndnsf-qwen4-custom-ops',
+                      source=['NDNSF-DistributedInference/cpp/adapters/qwen/ort/qwen4-custom-ops.cc',
+                              'NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-ple.cpp'],
+                      includes=['.'] + list(bld.env.INCLUDES_ONNXRUNTIME),
+                      cxxflags=['-fPIC', '-std=c++17'],
+                      install_path='${LIBDIR}')
 
         if bld.env.enable_static:
             di_static = bld.stlib(features='cxx cxxstlib',

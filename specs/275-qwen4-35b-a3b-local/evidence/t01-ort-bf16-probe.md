@@ -232,3 +232,17 @@ cache/tail mask 仍未接入。
 新增 `qwen4MoeForward`：router → routed partial `[lo,hi)` → shared expert →
 block 合并。Native test 用 2 experts/top1、零权重验证 2 hidden 输出为零；
 测试通过。真实权重仍待接入。
+
+## Qwen4 custom ONNX op library（2026-12-04）
+
+新增 `ndnsf-qwen4-custom-ops`（domain `ndnsf.qwen4`）：
+
+- `PleNgram`：int64 ids + 8-int config → int64 `[T,16]` ngram ids；
+- `PleGather`：int64 ids + BF16 table → BF16 `[T,columns]` rows。
+
+用 ORT 1.26 CPU `RegisterCustomOpsLibrary` 直接建图验证：
+
+- `PleNgram` 输出首值 `8241`、末值 `151350`，与 native 样例一致；
+- `PleGather` ids `{2,0,1}` 得到 BF16 行 `40a0 40c0 / 3f80 4000 / 4040 4080`。
+
+该库目前只覆盖这两个 op；还缺 GDN/QSA/attention/HC/PLE 复合 op 的 ONNX 化。
