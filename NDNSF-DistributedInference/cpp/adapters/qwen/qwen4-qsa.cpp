@@ -85,13 +85,16 @@ qwen4QsaSelectRope(const std::vector<float>& query, std::int64_t queryHeads,
     for (std::int64_t column = 0; column < headDim; ++column)
       pooled[column] *= scale * (1.0F + keyNorm[column]);
     const auto base = static_cast<std::size_t>(blockIndex * blockSize * headDim);
-    for (std::int64_t column = 0; column + 1 < headDim; column += 2) {
-      const auto c = cos[base + column];
-      const auto s = sin[base + column];
+    const auto half = headDim / 2;
+    for (std::int64_t column = 0; column < half; ++column) {
       const auto first = pooled[column];
-      const auto second = pooled[column + 1];
-      pooled[column] = first * c - second * s;
-      pooled[column + 1] = first * s + second * c;
+      const auto second = pooled[column + half];
+      const auto cosFirst = cos[base + column];
+      const auto sinFirst = sin[base + column];
+      const auto cosSecond = cos[base + column + half];
+      const auto sinSecond = sin[base + column + half];
+      pooled[column] = first * cosFirst - second * sinFirst;
+      pooled[column + half] = second * cosSecond + first * sinSecond;
     }
     for (std::int64_t head = 0; head < queryHeads; ++head) {
       double dot = 0;

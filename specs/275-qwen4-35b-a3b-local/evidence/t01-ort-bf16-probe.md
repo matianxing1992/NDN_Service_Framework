@@ -1037,3 +1037,8 @@ native test 覆盖：
 - T=16、block4、topk1：mask 有 32 个元素不一致，说明块池化/RoPE/选块语义仍有差异。
 
 因此该实现不能作为 QSA prefill 通过证据；长序列选择仍需修正。
+
+## QSA RoPE rotate-half 修正尝试（2026-12-04）
+
+把 `qwen4QsaSelectRope` 的池化 key 旋转从相邻成对改为 rotate-half，T=4 mask 仍一致；
+T=16 仍有差异（tail/selected block 行不一致），QSA prefill 仍未通过。
