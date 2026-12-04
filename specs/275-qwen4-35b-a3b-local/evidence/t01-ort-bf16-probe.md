@@ -393,4 +393,5 @@ toy 的独立参考，之后需要把同一权重与 custom-op 图对齐。
 
 因此 tiny PyTorch 参考可运行，但**尚未导出为 ONNX**；QSA indexer 的
 `scatter`/动态 mask 需要改为 ONNX 可表达的 `index_put` 或自定义 op。该问题与
-T00 的 toy custom-op 图是同一类边界。
+T00 的 toy custom-op 图是同一类边界。另试了 `dynamo=True` 导出，仍在
+`_select_tokens` 失败。
