@@ -1134,6 +1134,15 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
   BOOST_CHECK_EQUAL(last.row, layout.rowsPerShard - 1);
   BOOST_CHECK_THROW(qwen4::qwen4PleLocateRow(layout.rowsPerShard * layout.shardCount, layout),
                     std::invalid_argument);
+  const qwen4::PleShortConvResult conv = qwen4::qwen4PleShortConv(
+    {1.0F, 2.0F}, 2, 1, {0.5F, 0.25F, 0.125F, 0.0625F},
+    std::vector<float>(9, 0.0F));
+  BOOST_CHECK_CLOSE(conv.output.at(0), 0.0322262447F, 0.0001);
+  BOOST_CHECK_CLOSE(conv.output.at(1), 0.0664011717F, 0.0001);
+  const std::vector<float> expectedState{0, 0, 0, 0, 0, 0, 0, 1, 2};
+  BOOST_CHECK(conv.state == expectedState);
+  BOOST_CHECK_THROW(qwen4::qwen4PleShortConv({1.0F}, 2, 1, {1, 1, 1, 1},
+                                              std::vector<float>(9, 0)), std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_CASE(ExternalBf16RowsRequireCastBeforeCpuMatMul)

@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-ple.hpp"
+#include <cmath>
 
 #include <algorithm>
 #include <array>
@@ -151,6 +152,51 @@ qwen4PleLocateRow(std::int64_t id, const PleShardLayout& layout)
   const auto totalRows = layout.rowsPerShard * layout.shardCount;
   if (id >= totalRows) throw std::invalid_argument("QWEN4_PLE_SHARD_ROW");
   return {id / layout.rowsPerShard, id % layout.rowsPerShard};
+}
+
+PleShortConvResult
+qwen4PleShortConv(const std::vector<float>& input, std::int64_t tokens,
+                  std::int64_t channels, const std::vector<float>& weight,
+                  const std::vector<float>& state)
+{
+  constexpr std::int64_t KERNEL = 4;
+  constexpr std::int64_t DILATION = 3;
+  constexpr std::int64_t STATE = 9;
+  if (tokens <= 0 || channels <= 0 || input.size() != static_cast<std::size_t>(tokens * channels) ||
+      weight.size() != static_cast<std::size_t>(channels * KERNEL) ||
+      state.size() != static_cast<std::size_t>(channels * STATE))
+    throw std::invalid_argument("QWEN4_PLE_CONV");
+  PleShortConvResult result;
+  result.output.resize(static_cast<std::size_t>(tokens * channels));
+  for (std::int64_t channel = 0; channel < channels; ++channel) {
+    for (std::int64_t token = 0; token < tokens; ++token) {
+      float value = 0;
+      for (std::int64_t tap = 0; tap < KERNEL; ++tap) {
+        const auto position = token + DILATION * tap;
+        const auto sample = position < STATE ?
+          state[static_cast<std::size_t>(channel * STATE + position)] :
+          input[static_cast<std::size_t>((position - STATE) * channels + channel)];
+        value += sample * weight[static_cast<std::size_t>(channel * KERNEL + tap)];
+      }
+      const auto sigmoid = 1.0F / (1.0F + std::exp(-value));
+      result.output[static_cast<std::size_t>(token * channels + channel)] = value * sigmoid;
+    }
+  }
+  result.state.assign(static_cast<std::size_t>(channels * STATE), 0.0F);
+  for (std::int64_t channel = 0; channel < channels; ++channel) {
+    auto* target = result.state.data() + channel * STATE;
+    const auto shift = std::max<std::int64_t>(0, STATE - tokens);
+    std::copy_n(state.data() + channel * STATE + (STATE - shift), shift, target);
+    if (tokens < STATE)
+      std::copy_n(input.data() + channel, tokens, target + shift);
+    else
+      for (std::int64_t index = 0; index < STATE; ++index)
+        target[index] = input[static_cast<std::size_t>((tokens - STATE + index) * channels + channel)];
+    if (tokens < STATE)
+      for (std::int64_t index = 0; index < tokens; ++index)
+        target[shift + index] = input[static_cast<std::size_t>(index * channels + channel)];
+  }
+  return result;
 }
 
 } // namespace ndnsf::di::qwen4

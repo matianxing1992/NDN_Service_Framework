@@ -78,3 +78,10 @@ native test 同时覆盖正常 gather（3 行 × 4 列）和非法行/空表；�
 
 `qwen4PleLocateRow` 已实现并加入 native test：0、边界、最后一行和越界都被覆盖；
 测试通过。真实 PLE 表仍不在本机，表偏移/投影/卷积仍待连接。
+
+## PLE 短卷积（2026-12-04）
+
+`qwen4PleShortConv` 已实现：kernel 4、dilation 3、groups=channels、SiLU，
+状态长度 9，输出按 token-major。Native test 用一个 1 通道/2 token 的精确例子验证
+输出 `[0.0322262447, 0.0664011717]` 和状态 `[0,...,1,2]`，并拒绝输入大小不符；
+测试通过。尚未接入 key/value/norm 投影、真实权重或 ONNX custom op。

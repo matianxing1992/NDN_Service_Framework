@@ -50,6 +50,18 @@ qwen4PleGatherBf16(const PleTable& table, const std::vector<std::int64_t>& ids);
 PleRowLocation
 qwen4PleLocateRow(std::int64_t id, const PleShardLayout& layout);
 
+struct PleShortConvResult
+{
+  std::vector<float> output;
+  std::vector<float> state;
+};
+
+/** Qwen4 PLE short convolution: kernel 4, dilation 3, groups=channels, SiLU. */
+PleShortConvResult
+qwen4PleShortConv(const std::vector<float>& input, std::int64_t tokens,
+                  std::int64_t channels, const std::vector<float>& weight,
+                  const std::vector<float>& state);
+
 } // namespace ndnsf::di::qwen4
 
 #endif
