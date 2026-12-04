@@ -7,6 +7,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-moe.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-delta-decode.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-attention.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-qsa.hpp"
 
 #include <cstdint>
 #include <limits>
@@ -557,6 +558,59 @@ struct AttentionOp : Ort::CustomOpBase<AttentionOp, AttentionKernel>
 private:
   const char* m_provider;
 };
+
+struct QsaSelectKernel
+{
+  QsaSelectKernel(const OrtApi&, const OrtKernelInfo*) {}
+
+  void Compute(OrtKernelContext* context) const
+  {
+    Ort::KernelContext ctx(context);
+    const auto config = ctx.GetInput(2);
+    const auto* configData = config.GetTensorData<std::int64_t>();
+    if (configData[0] != 6)
+      throw std::runtime_error("Qwen4QsaSelect config must contain six integers");
+    const auto queryHeads = configData[1];
+    const auto headDim = configData[2];
+    const auto tokens = configData[3];
+    const auto blockSize = configData[4];
+    const auto blockTopK = configData[5];
+    const auto* queryData = ctx.GetInput(0).GetTensorData<float>();
+    const auto* keyData = ctx.GetInput(1).GetTensorData<float>();
+    const std::vector<float> query(queryData, queryData + queryHeads * headDim);
+    const std::vector<float> keys(keyData, keyData + tokens * headDim);
+    const auto selected = ndnsf::di::qwen4::qwen4QsaSelect(
+      query, queryHeads, headDim, keys, tokens, blockSize, blockTopK);
+    std::vector<std::int64_t> shape{static_cast<std::int64_t>(selected.size())};
+    auto output = ctx.GetOutput(0, shape);
+    std::copy(selected.begin(), selected.end(), output.GetTensorMutableData<std::int64_t>());
+  }
+};
+
+struct QsaSelectOp : Ort::CustomOpBase<QsaSelectOp, QsaSelectKernel>
+{
+  explicit QsaSelectOp(const char* provider) : m_provider(provider) {}
+  void* CreateKernel(const OrtApi& api, const OrtKernelInfo* info) const
+  {
+    return new QsaSelectKernel(api, info);
+  }
+  const char* GetName() const { return "QsaSelect"; }
+  const char* GetExecutionProviderType() const { return m_provider; }
+  size_t GetInputTypeCount() const { return 3; }
+  ONNXTensorElementDataType GetInputType(size_t index) const
+  {
+    return index == 2 ? ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 :
+                        ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  }
+  size_t GetOutputTypeCount() const { return 1; }
+  ONNXTensorElementDataType GetOutputType(size_t) const
+  {
+    return ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+  }
+
+private:
+  const char* m_provider;
+};
 } // namespace
 
 extern "C" OrtStatus* ORT_API_CALL
@@ -574,6 +628,7 @@ RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
       static GatedDeltaOp delta("CPUExecutionProvider");
       static HcExpandOp expand("CPUExecutionProvider");
       static AttentionOp attention("CPUExecutionProvider");
+      static QsaSelectOp qsa("CPUExecutionProvider");
       Ort::CustomOpDomain result("ndnsf.qwen4");
       result.Add(&ngram);
       result.Add(&gather);
@@ -583,6 +638,7 @@ RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
       result.Add(&delta);
       result.Add(&expand);
       result.Add(&attention);
+      result.Add(&qsa);
       return result;
     }();
     return ortApi->AddCustomOpDomain(options, domain);

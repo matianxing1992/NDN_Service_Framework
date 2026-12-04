@@ -283,3 +283,9 @@ hidden。ORT toy 图得到 `{6,7,8,7}`，与 native test 一致。
 `ndnsf.qwen4::Attention` 已加入库：hidden、四组投影、q/k norm、cos/sin、
 K/V cache、selected indices、config；输出 attention、更新后的 K/V。ORT toy 图
 （1 head/2D，identity 权重）得到 `[0.5,0]`，与 native attention 一致。
+
+## QsaSelect custom op（2026-12-04）
+
+`ndnsf.qwen4::QsaSelect` 已加入库：query/rawKeys/config → 选中 token 索引。
+ORT 1.26 CPU toy 图（1 head/2D、8 keys、block 4、top1）得到 `[0,1,2,3]`，
+与 native QSA selection 一致。
