@@ -270,6 +270,9 @@ struct HcMixKernel
     if (lowrank <= 0 || std::max(lowrank, streams) >
         std::numeric_limits<std::int64_t>::max() / channels)
       throw std::runtime_error("Qwen4HcMix config geometry");
+    const bool withInjection = ctx.GetInput(5).GetTensorTypeAndShapeInfo().GetElementCount() != 0;
+    if (ctx.GetOutputCount() != (withInjection ? 2U : 1U))
+      throw std::runtime_error("Qwen4HcMix output count differs from the injection mode");
     auto copy = [](const Ort::ConstValue& value, std::size_t count) {
       if (value.GetTensorTypeAndShapeInfo().GetElementCount() != count)
         throw std::runtime_error("Qwen4 tensor size mismatch");
@@ -280,20 +283,20 @@ struct HcMixKernel
     weights.norm = copy(ctx.GetInput(1), channels);
     weights.down = copy(ctx.GetInput(2), lowrank * channels);
     weights.up = copy(ctx.GetInput(3), channels * lowrank);
-    weights.block = copy(ctx.GetInput(4), streams * channels);
+    if (withInjection) weights.block = copy(ctx.GetInput(4), streams * channels);
     const auto* hiddenData = hidden.GetTensorData<float>();
     const auto result = ndnsf::di::qwen4::qwen4HcMix(
       std::vector<float>(hiddenData, hiddenData + tokens * channels), tokens, streams,
-      hiddenSize, lowrank, weights, 1e-6F, ctx.GetInput(5).GetTensorTypeAndShapeInfo()
-                                              .GetElementCount() != 0);
+      hiddenSize, lowrank, weights, 1e-6F, withInjection);
     for (const auto& value : result.mixed)
       if (!std::isfinite(value)) throw std::runtime_error("Qwen4HcMix non-finite");
     std::vector<std::int64_t> mixedShape{tokens, hiddenSize};
     auto mixed = ctx.GetOutput(0, mixedShape);
     std::copy(result.mixed.begin(), result.mixed.end(), mixed.GetTensorMutableData<float>());
+    if (!withInjection) return;
     std::vector<std::int64_t> injectionShape{tokens, streams};
     auto injection = ctx.GetOutput(1, injectionShape);
-    if (result.injection.size() != static_cast<std::size_t>(tokens * streams))
+    if (injection == nullptr || result.injection.size() != static_cast<std::size_t>(tokens * streams))
       throw std::runtime_error("Qwen4HcMix injection");
     std::copy(result.injection.begin(), result.injection.end(),
               injection.GetTensorMutableData<float>());
@@ -316,6 +319,10 @@ struct HcMixOp : Ort::CustomOpBase<HcMixOp, HcMixKernel>
                         ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
   }
   size_t GetOutputTypeCount() const { return 2; }
+  OrtCustomOpInputOutputCharacteristic GetOutputCharacteristic(size_t index) const
+  {
+    return index == 1 ? INPUT_OUTPUT_OPTIONAL : INPUT_OUTPUT_REQUIRED;
+  }
   ONNXTensorElementDataType GetOutputType(size_t) const
   {
     return ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;

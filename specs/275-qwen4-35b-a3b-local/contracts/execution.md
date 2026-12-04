@@ -133,7 +133,16 @@ Qwen4 不能可靠地直接导出为一个带 Python 循环的 ONNX 图。最小
 | `qwen4_layer_full_<n>` | 该层 `hcut`、`position_ids`、QSA KV/indexer 状态 | 下一层 `hcut`、更新后的 QSA KV/indexer 状态 | `QsaProject` 按新增 token 投影 query 和原始 key。追加原始 key 后，`QsaSelectRopeMask` 按 `[新 token 数, 总 key 数]` 生成因果选择并交给 `Attention`。从完整位置历史取 key 的 RoPE 行，从新位置取 query 的 RoPE 行。两者都只旋转冻结配置指定的通道前缀。 |
 | `qwen4_ple_1` | `ple_input_ids`、PLE 卷积状态 | PLE 输出 `[T,4,2048]`、更新后的卷积/最近 token 状态 | ngram 哈希、128 个 shard 的 gather 和 dilation conv；不得把 40.96 GB 表整体 Cast 成 FP32。 |
 | `qwen4_moe_<n>` | FFN 输入、全局 router、已封存的 BF16 专家视图 | `TENSOR_PARTIAL[T,2048]` 或本地完整 MoE 输出 | 复用 `qwen4MoeRoute` 和局部专家核。由实际张量 shape 得到 T。FULL／PP 走全专家范围，EP 只绑定本地 128 个专家及其全局 ID 区间。 |
-| `qwen4_final` | 最后一层 `hcut` | `last_hidden[T,2048]`、`logits[T,248320]` | 复用 hyper-connection mixer、final norm、lm_head；仅 egress rank0 采样。 |
+| `qwen4_final` | 最后一层 `hcut` | `last_hidden[T,2048]`、`logits[T,248320]` | 加载 `hyper_connection_mixer` 的分组 RMSNorm 与两份低秩权重。`HcMix` 使用空注入标记和一个输出，随后调用 `lm_head`；仅 egress rank0 采样。 |
+
+CPU 词表头使用原始行序的 BF16 `lm_head.weight[vocab,hidden]`。在图内按 512 行做
+`Loop → Slice → Cast → Gemm(transB=1)`，按词表顺序拼回 `[T,vocab]`。切片索引取自
+循环迭代，ORT 可在单次迭代内释放 FP32 权重工作区。直接把整张常量矩阵 Cast 为 FP32
+会在部署采用的 ORT BASIC 优化下保留整张转换结果。两条路径的实尺探针见
+[T01 输出头验证](../evidence/t01-ort-bf16-probe.md#t01-输出头验证)。
+
+前 40 层的 `HcMix` 保持启用注入，产生 mixed 与 injection 两个输出，后者由 `HcExpand` 消费。
+输出头没有 block-inject 权重，也没有单独的 final norm。`HcMix` 在实际 ONNX 输出数量与注入模式不一致时拒绝。
 
 **物料约束。** 冻结索引有 1466 个张量、33 个 safetensors；现有 assembler 的
 `NATIVE_ONNX_MAX_EXTERNAL_FILES=64`，因此 128 个 PLE 逻辑 shard 和 33 个源分片不能各自作为

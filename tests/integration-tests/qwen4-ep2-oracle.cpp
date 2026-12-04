@@ -443,6 +443,110 @@ verifyToyReplay(const char* modelPath, Ort::Env& env, const Ort::SessionOptions&
 }
 
 void
+verifyFinalMixer(Ort::Env& env, const Ort::SessionOptions& options)
+{
+  onnx::ModelProto model;
+  model.set_ir_version(8);
+  model.add_opset_import()->set_version(17);
+  auto& custom = *model.add_opset_import();
+  custom.set_domain("ndnsf.qwen4");
+  custom.set_version(1);
+  auto& graph = *model.mutable_graph();
+  graph.set_name("qwen4-final-mixer-and-vocabulary");
+  const auto addFloat = [&](const char* name, std::initializer_list<std::int64_t> dims,
+                            std::initializer_list<float> values) {
+    auto& tensor = *graph.add_initializer();
+    tensor.set_name(name);
+    tensor.set_data_type(onnx::TensorProto::FLOAT);
+    for (auto dim : dims) tensor.add_dims(dim);
+    for (auto value : values) tensor.add_float_data(value);
+  };
+  addFloat("norm", {8}, {0.25F, 0, 0, -0.25F, 0, 0, 0, 0});
+  addFloat("down", {1, 8}, {1, 0, 0, 0, 0, 0, 0, 0});
+  addFloat("up", {8, 1}, {1, -1, 2, -2, 1, -1, 2, -2});
+  addFloat("unused-injection", {0}, {});
+  addFloat("lm-head", {2, 3}, {1, 2, 0, 0, -1, 3});
+  auto& config = *graph.add_initializer();
+  config.set_name("config");
+  config.set_data_type(onnx::TensorProto::INT64);
+  config.add_dims(5);
+  for (int setting : {5, 0, 4, 2, 1}) config.add_int64_data(setting);
+  const auto setPort = [](onnx::ValueInfoProto& port, const char* name,
+                          std::initializer_list<std::int64_t> dims) {
+    port.set_name(name);
+    auto& type = *port.mutable_type()->mutable_tensor_type();
+    type.set_elem_type(onnx::TensorProto::FLOAT);
+    type.mutable_shape()->add_dim()->set_dim_param("tokens");
+    for (auto dim : dims) type.mutable_shape()->add_dim()->set_dim_value(dim);
+  };
+  setPort(*graph.add_input(), "hidden", {4, 2});
+  setPort(*graph.add_output(), "logits", {3});
+  auto& mix = *graph.add_node();
+  mix.set_domain("ndnsf.qwen4");
+  mix.set_op_type("HcMix");
+  for (const auto* name : {"hidden", "norm", "down", "up", "unused-injection",
+                           "unused-injection", "config"}) mix.add_input(name);
+  mix.add_output("mixed");
+  auto& project = *graph.add_node();
+  project.set_op_type("MatMul");
+  project.add_input("mixed");
+  project.add_input("lm-head");
+  project.add_output("logits");
+
+  const auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+  const char* inputNames[]{"hidden"};
+  const char* outputNames[]{"logits"};
+  std::array<float, 16> hidden{1, 2, -4, 1, 2, -1, 1, 4, 2, 1, 3, -2, 2, 5, -2, 1};
+  constexpr std::array<double, 8> NORM{1.25, 1, 1, 0.75, 1, 1, 1, 1};
+  constexpr std::array<double, 8> UP{1, -1, 2, -2, 1, -1, 2, -2};
+  const auto sigmoid = [](double x) { return 1 / (1 + std::exp(-x)); };
+  std::array<double, 6> expected{};
+  for (std::size_t token = 0; token < 2; ++token) {
+    std::array<double, 8> normed{};
+    for (std::size_t i = 0; i < 8; i += 2) {
+      const double x = hidden[token * 8 + i];
+      const double y = hidden[token * 8 + i + 1];
+      const auto rms = std::sqrt((x * x + y * y) / 2 + 1e-6);
+      normed[i] = NORM[i] * x / rms;
+      normed[i + 1] = NORM[i + 1] * y / rms;
+    }
+    std::array<double, 2> mixed{};
+    const auto down = normed[0] / 4;
+    for (std::size_t i = 0; i < 8; ++i) {
+      mixed[i % 2] += normed[i] * sigmoid(down * sigmoid(down) * UP[i]) / 4;
+    }
+    expected[token * 3] = mixed[0];
+    expected[token * 3 + 1] = 2 * mixed[0] - mixed[1];
+    expected[token * 3 + 2] = 3 * mixed[1];
+  }
+  const auto run = [&](Ort::Session& session, std::int64_t tokens, std::size_t offset) {
+    const std::int64_t shape[]{tokens, 4, 2};
+    auto feed = Ort::Value::CreateTensor<float>(memory, hidden.data() + offset, tokens * 8,
+                                                shape, std::size(shape));
+    return session.Run(Ort::RunOptions{nullptr}, inputNames, &feed, 1, outputNames, 1);
+  };
+  const auto serial = model.SerializeAsString();
+  Ort::Session session(env, serial.data(), serial.size(), options);
+  double maxError = 0;
+  checkTensor(run(session, 2, 0).front(), {2, 3}, expected.data(), "final logits", maxError);
+  checkTensor(run(session, 1, 8).front(), {1, 3}, expected.data() + 3, "final logits", maxError);
+
+  graph.mutable_node(0)->add_output("injection");
+  setPort(*graph.add_output(), "injection", {4});
+  const auto invalid = model.SerializeAsString();
+  Ort::Session invalidSession(env, invalid.data(), invalid.size(), options);
+  try {
+    (void)run(invalidSession, 2, 0);
+    throw std::runtime_error("final mixer admitted an unexpected injection output");
+  }
+  catch (const Ort::Exception& error) {
+    if (std::string(error.what()).find("output count differs from the injection mode") ==
+        std::string::npos) throw;
+  }
+  std::cout << "one-output final mixer, two token lengths, max logits error " << maxError << '\n';
+}
+
+void
 verifyQsaAppend(Ort::Env& env, const Ort::SessionOptions& options)
 {
   onnx::ModelProto model;
@@ -630,6 +734,7 @@ verify(const char* modelPath, const char* libraryPath, const char* gdnPath, cons
   std::cout << "2 steps, 40 layers per step, 324 tensors, max partial error " << maxPartialError
             << ", max state error " << maxStateError << '\n';
   verifyExpertPrefill(model, env, options);
+  verifyFinalMixer(env, options);
   verifyQsaAppend(env, options);
   if (gdnPath != nullptr) verifyToyReplay(gdnPath, env, options, ToyLayer::GDN);
   if (qsaPath != nullptr) verifyToyReplay(qsaPath, env, options, ToyLayer::QSA);
