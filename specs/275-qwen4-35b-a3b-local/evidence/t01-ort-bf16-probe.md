@@ -687,3 +687,11 @@ FULL catalog 已加载；继续尝试两角色计划：
 
 因此现有 ONNX_SOURCE partition 不支持 toy 的自定义算子图（至少 HcMix），
 PP2/TP2 需要标准算子图、或给 partition 增加自定义算子布局支持。临时测试已回退。
+
+## Identity 边界仍无法 PP 切分（2026-12-04）
+
+在 toy 图每层末尾加 Identity cut，选择 layer20 后的 Identity 作为 component
+boundary；`NativeRequestCatalog::load` 仍报 `key 'h20c' not found`。
+
+说明限制不是缺少边界节点，而是 partition 没有登记自定义算子输出张量（如
+`h20c`），因此不能在自定义层之后切分。临时图/测试已回退。
