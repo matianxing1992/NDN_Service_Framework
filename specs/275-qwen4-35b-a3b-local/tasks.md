@@ -160,3 +160,8 @@ custom op KV 两步接续与 PyTorch 一致（y1 3.73e-9，y2 2.10e-9）。
 ### 2026-12-04 PLE context
 
 新增 PleNgramContext，两步 ids 与 PyTorch 完全一致；仍需接入整图 state。
+
+
+### 2026-12-04 4层 stateful 两轮
+
+4 层图暴露全部 GDN/Attention/PLE 状态，两步输出 1.29e-5 / 1.09e-5。

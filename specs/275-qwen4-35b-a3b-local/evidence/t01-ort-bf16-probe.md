@@ -790,3 +790,15 @@ tiny Qwen4 PLE + DynamicCache 两步：
 
 因此 PLE 的 n-gram context 可以做成显式 state；还需把它和 conv state 一起接入
 40 层 toy 图和 catalog state mapping。
+
+## 4 层 stateful toy 两轮对比（2026-12-04）
+
+把 4 层 toy 图的所有 GDN conv/recurrent、Attention KV、PLE conv 和 n-gram context
+暴露为图输入/输出，用 zero 初始状态跑第 1 步，再用第 1 步输出跑第 2 步：
+
+- 第 1 步 hidden maxabs `1.29e-5`；
+- 第 2 步 hidden maxabs `1.09e-5`；
+- selected token 按步从 `[0,0]` 更新为 `[0,1]`。
+
+这是完整的 4 层 toy 两轮状态接续证据（含 PLE context/conv 和 Attention KV）。仍需
+把同一机制扩到 40 层并写入 catalog/MiniNDN。
