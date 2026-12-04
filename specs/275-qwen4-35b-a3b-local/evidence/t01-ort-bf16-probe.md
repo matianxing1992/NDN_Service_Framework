@@ -1600,3 +1600,15 @@ LFS tokenizer SHA-256 为 `acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a1539
 SHA-256 核对后进入本机缓存。同时启动了等待完整快照的封存流程，依次执行安装版 packer、正式 FULL 图编译和
 原生 catalog。结构探针和资产交接仍未执行真实 35B 推理。原始输入与日志见
 `results/spec275-official-source.y6v4Serv/`，其中稀疏结构 sidecar 不作为运行输入。
+
+正式分片 33 中独立读出的 PLE 280 B 元数据与算子构造一致，覆盖 3 个乘数、16 个桶偏移和 16 个桶大小。
+该范围的 SHA-256 为 `30e297278d41eea21176007a145341867bce6a3aa41087e2eaeef905a58d406b`。
+
+安装版 `prepare-qwen4-minindn-profile.py` 冻结两轮输入。正式模板中的用户文本已经安装版 tokenizer
+核对。用相同 profile 生成器、官方 tokenizer 和缩小权重走 `prepare-native-deployment.py --offline`、
+安装版 `cluster check`、`cluster up --timing`，配置摘要为
+`d4a9fdeeca0b97b5cd08e438fa314e1f78d8e5fb948917b2e10bf0741739334f`。
+两轮各生成 3 token，第二轮命中原角色状态并复用 5 个前缀 token。按 C++ 全历史重放检查 744 个
+Provider 张量，最大绝对误差 `9.08971e-07`。Requester 从提交至完成为 5,842.368／426.203 ms，
+进程 CPU 为 344.689／157.271 ms。错 tokenizer 与超词表 token 在配置生成前被拒绝。
+8 个受管进程自然退出，删除本次独占的 83,882,446 B 工作目录。命令及清理收据与结构探针同目录。

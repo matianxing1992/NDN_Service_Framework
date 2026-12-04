@@ -179,7 +179,14 @@ shape-independent，shape 分析只读取表的维度。正式资产身份仍由
 正式 PLE 表固定为 `[160003584,128]`，短表在图制备时拒绝。PLE 分段使用 `248044`，
 正式生成配置从冻结的 `generation_config.json` 绑定停止 token `[248046,248044]`。
 正式两轮 profile 直接传入冻结 token ID。用户文本中形似控制标记的字符串按官方聊天编码转成普通 token，
-生成器在构造模板时显式写入协议标记的 ID，兼容 tokenizer 用于 C++ 解码。
+fixture 按官方模板显式记录协议标记的 ID，兼容 tokenizer 用于 C++ 解码。
+
+安装版 `prepare-qwen4-minindn-profile.py --assets DIR --fixture FILE --output DIR --request-timeout-ms N`
+从同目录的资产清单、recipe 和已封存目录生成通用本机 profile。它使用已安装的有线拓扑和目录声明的角色、
+状态端口及物料字节预算，核对 fixture 的 tokenizer 身份，并限制两轮输入加生成至 256 token。
+`--capture` 用于正确性运行。固定输入见 `Experiments/profiles/qwen4-35b-a3b-minindn-turns.json`。
+`prepare-native-deployment.py --local-profile-file PROFILE --asset-manifest MANIFEST --offline`
+继续负责生成实际部署配置与角色凭据。
 
 安装工具 `ndnsf-di-qwen4-catalog ASSET-MANIFEST.json GRAPH-RECEIPT.json REQUESTER-PREFIX`
 从与资产 manifest 同目录的 graph、外置权重、layout 和 tokenizer 生成 FULL 目录。

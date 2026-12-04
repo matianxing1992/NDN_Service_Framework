@@ -62,6 +62,8 @@
 - [x] 固定官方索引、全部分片摘要和部署元数据。按真实文件头验证 FULL 图的外置权重结构，
   用官方 tokenizer 和缩小权重验证 `--source` 产物与安装版原生目录入口的交接。
   [验证记录](evidence/t01-ort-bf16-probe.md#t01-官方快照与资产封存)
+- [x] 按封存目录生成正式两轮输入的本机 profile。用同一生成入口在缩小权重上验证安装版
+  部署、拒绝错 tokenizer／超词表 token 和 744 个两轮状态／logits 张量。
 - [ ] 用本机 ORT 1.26.0 的 CPU runner 检查 BF16 外置权重、按需 FP32 展开、PLE gather/EOS、四流
   residual、Gated DeltaNet、QSA 和两份 MoE 部分量；PP 切点载荷必须含 `ple_input_ids`
   与 `position_ids[4,T]`。
