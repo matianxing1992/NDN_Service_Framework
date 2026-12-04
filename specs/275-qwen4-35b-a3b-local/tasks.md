@@ -105,3 +105,9 @@ QsaProject 已改为只 norm/rope query，raw key 直接输出；native 测试�
 ### 2026-12-04 整层 GDN 对比
 
 layer0（HC+GDN+MoE）整层 custom-op 图 vs PyTorch maxabs=3.49e-10。
+
+
+### 2026-12-04 整层 full-attention 对比
+
+layer3（HC+Attention+MoE）整层 custom-op 图 vs PyTorch maxabs=1.19e-7；
+两种层型均已整层对齐。

@@ -578,3 +578,16 @@ block 起点 RoPE 放到 selection。`qwen4QsaProject` 已改为只处理 query�
 - **maxabs = 3.49e-10**，通过。
 
 这是首个“整层（HC+GDN+MoE）独立对齐”的结果，不再只是单 op 对比。
+
+## 整层 full-attention decoder 对比（2026-12-04）
+
+用 tiny Qwen4 layer3（full attention + HC + MoE）真实权重，indexer 在
+PyTorch 侧临时置全选，组装 custom-op 图：
+
+`HcMix → Attention → HcExpand → HcMix → MoeForward → HcExpand`
+
+对比 PyTorch 整层输出：
+
+- **maxabs = 1.19e-7**，通过。
+
+结合 layer0 的 3.49e-10，两种 decoder 层（GDN 与 full attention）均已整层对齐。
