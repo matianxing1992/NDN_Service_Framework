@@ -226,3 +226,8 @@ GatedDelta T=2 maxabs 7.45e-9；Attention T=2 maxabs 5.59e-9（恒等 RoPE）；
 ### 2026-12-04 QSA prefill mask
 
 新增 QsaSelectRopeMask；T=4 一致，T=16 有 32 个 mask 差异，未通过。
+
+
+### 2026-12-04 QSA mask T=16
+
+QsaSelectRopeMask 与 PyTorch mask 0 mismatch（修正测试 key_norm 权重后）。

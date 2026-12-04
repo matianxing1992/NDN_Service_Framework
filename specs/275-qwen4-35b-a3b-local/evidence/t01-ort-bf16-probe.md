@@ -1042,3 +1042,15 @@ native test 覆盖：
 
 把 `qwen4QsaSelectRope` 的池化 key 旋转从相邻成对改为 rotate-half，T=4 mask 仍一致；
 T=16 仍有差异（tail/selected block 行不一致），QSA prefill 仍未通过。
+
+## QSA prefill mask T=16 通过（2026-12-04）
+
+上次 T=16 的 32 个差异来自测试把随机 key_norm 传给 op，而 PyTorch 使用
+`indexer.k_layernorm.weight`。改用参考权重后：
+
+- T=16、block4、topk2：`QsaSelectRopeMask` 与 PyTorch `_select_tokens` mask
+  **0 mismatch**；
+- T=4 也一致。
+
+因此 QSA prefill 的逐 query 因果选择已通过；Attention 侧还需接上该 mask 做完整
+QSA prefill 数值对比。
