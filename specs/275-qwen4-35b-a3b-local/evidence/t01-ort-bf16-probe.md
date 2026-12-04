@@ -170,3 +170,11 @@ Native test 用 1 channel/2 tokens 验证输出 `[0.0322262447,0.1405441252]` �
 再乘 SiLU(gate)。Native test 用 `[3,4]`、全 1 gate/weight 验证
 `[0.6203237770,0.8270984293]` 和尺寸拒绝；测试通过。该语义为
 `Qwen4MoeTextRMSNormGated` 的 weight（ones），与 PLE 的零中心 `1+weight` 不同。
+
+## Gated DeltaNet 完整 decode block（2026-12-04）
+
+新增 `qwen4GatedDeltaDecode`：in_qkv/in_z/in_b/in_a projection、causal conv、
+Q/K/V split、beta/g（A_log/dt_bias + softplus）、单 token delta rule、
+RMSNormGated、out projection。Native test 用 1 key/1 value head、2×2 状态和
+构造权重得到 `[1.03387022,0]`（理论 1.0338729568，浮点差约 2.7e-6）；
+测试通过。真实权重、chunked prefill 和完整 layer 组合仍待接入。

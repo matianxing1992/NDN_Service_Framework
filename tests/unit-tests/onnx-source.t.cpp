@@ -11,6 +11,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-delta.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-delta-conv.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-gated-norm.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-delta-decode.hpp"
 
 #include <boost/process.hpp>
 #include <onnx/onnx_pb.h>
@@ -1240,6 +1241,24 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
   BOOST_CHECK_CLOSE(gatedNorm.at(1), 0.8270984293F, 0.0001);
   BOOST_CHECK_THROW(qwen4::qwen4RmsNormGated({3.0F}, {3.0F}, 1, 2, 0.0F, {1, 1}),
                     std::invalid_argument);
+  qwen4::GatedDeltaWeights deltaWeights;
+  deltaWeights.inQkv = {1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0};
+  deltaWeights.inZ = {1, 0, 0, 1};
+  deltaWeights.inB = {0, 0};
+  deltaWeights.inA = {0, 0};
+  deltaWeights.conv.assign(24, 0.0F);
+  for (int channel = 0; channel < 6; ++channel) deltaWeights.conv.at(channel * 4 + 3) = 1.0F;
+  deltaWeights.out = {1, 0, 0, 1};
+  deltaWeights.normGated = {1, 1};
+  deltaWeights.aLog = {-10.0F};
+  deltaWeights.dtBias = {0.0F};
+  qwen4::GatedDeltaState deltaState;
+  deltaState.conv.assign(18, 0.0F);
+  deltaState.recurrent.assign(4, 0.0F);
+  const auto decoded = qwen4::qwen4GatedDeltaDecode(
+    {1.0F, 0.0F}, deltaWeights, deltaState, 2, 1, 1, 2, 2, 1e-6F);
+  BOOST_CHECK_CLOSE(decoded.output.at(0), 1.0338729568F, 0.001);
+  BOOST_CHECK_CLOSE(decoded.output.at(1), 0.0F, 0.0001);
 }
 
 BOOST_AUTO_TEST_CASE(ExternalBf16RowsRequireCastBeforeCpuMatMul)
