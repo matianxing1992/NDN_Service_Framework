@@ -133,3 +133,9 @@ initializer payload invalid；需处理空/BF16 initializer。
 
 40 层 toy ONNX 通过 NativeRequestCatalog::load，FullModel 覆盖 244 节点；
 根因是大 F32 initializer 使用 float_data，改为 raw_data。
+
+
+### 2026-12-04 toy PP2 计划
+
+加入 cut Identity + value_info 后，ONNX_SOURCE component 模式成功加载 Prefix/Suffix
+两角色；TP2 仍被自定义算子 two-rank 布局阻塞。

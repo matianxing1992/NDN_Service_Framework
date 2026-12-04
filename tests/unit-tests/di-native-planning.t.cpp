@@ -1956,7 +1956,7 @@ BOOST_AUTO_TEST_CASE(RequestCatalogLoadsPinnedSourceAndRejectsConfigurationDrift
   BOOST_CHECK_THROW(NativeRequestCatalog::load(nativeCanonicalJson(configuration), source, cancelled), std::runtime_error);
 }
 
-BOOST_AUTO_TEST_CASE(RequestCatalogLoadsLinearQwen4ToyFull)
+BOOST_AUTO_TEST_CASE(RequestCatalogLoadsLinearQwen4ToyFullAndComponent)
 {
   std::ifstream file(ndnsf::test::testFixturePath("spec275/qwen4-toy40.onnx").string(), std::ios::binary);
   BOOST_REQUIRE(file.good());
@@ -1989,7 +1989,21 @@ BOOST_AUTO_TEST_CASE(RequestCatalogLoadsLinearQwen4ToyFull)
   const auto loaded = NativeRequestCatalog::load(nativeCanonicalJson(configuration), source, control);
   BOOST_REQUIRE(loaded.planningCache);
   BOOST_REQUIRE_EQUAL(loaded.planningCache->candidates.size(), 1U);
-  BOOST_CHECK_EQUAL(loaded.planningCache->candidates.front().roles.front().nodeIndices.size(), 244U);
+  BOOST_CHECK_EQUAL(loaded.planningCache->candidates.front().roles.front().nodeIndices.size(), 284U);
+  std::vector<std::string> cuts;
+  for (const auto& node : loaded.model.graph.nodes)
+    if (node.opType == "Identity") cuts.push_back(node.id);
+  BOOST_REQUIRE_GT(cuts.size(), 20U);
+  auto component = configuration;
+  component["splitter"]["selection_mode"] = "component";
+  component["splitter"]["roles"] = NativeJson::array({"Prefix", "Suffix"});
+  component["splitter"]["boundary_node"] = cuts.at(20);
+  component["splitter"]["input_ingress_role"] = "Prefix";
+  component["splitter"]["result_egress_role"] = "Suffix";
+  const auto split = NativeRequestCatalog::load(nativeCanonicalJson(component), source, control);
+  BOOST_REQUIRE(split.planningCache);
+  BOOST_REQUIRE_EQUAL(split.planningCache->candidates.size(), 1U);
+  BOOST_CHECK_EQUAL(split.planningCache->candidates.front().roles.size(), 2U);
 }
 
 BOOST_AUTO_TEST_CASE(NativeRequestRuntimeLoadsPinnedPolicyAndRejectsDrift)

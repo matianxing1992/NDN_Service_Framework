@@ -48,7 +48,8 @@ for layer in range(START, END):
     nodes.append(helper.make_node('HcMix',[f'h{layer}b','hn','hd','hu','hb','hinj','cfgH'],[f'mix2_{layer}',f'inj2_{layer}'],domain='ndnsf.qwen4'))
     nodes.append(helper.make_node('MoeForward',[f'mix2_{layer}','mr','mgu','md','msg','msu','cfgM','msd','mg'],[f'moe_{layer}'],domain='ndnsf.qwen4'))
     nodes.append(helper.make_node('HcExpand',[f'h{layer}b',f'moe_{layer}',f'inj2_{layer}','cfgE'],[f'h{layer}c'],domain='ndnsf.qwen4'))
-    cur=f'h{layer}c'
+    nodes.append(helper.make_node('Identity',[f'h{layer}c'],[f'cut_{layer}']))
+    cur=f'cut_{layer}'
 if END == 40:
     nodes.append(helper.make_node('HcMix',[cur,'hn','hd','hu','hb','hinj','cfgH'],[f'final',f'finalinj'],domain='ndnsf.qwen4'))
     nodes.append(helper.make_node('Identity',['final'],['out']))
@@ -56,6 +57,10 @@ if END == 40:
 else:
     nodes.append(helper.make_node('Identity',[cur],['out']))
     out=helper.make_tensor_value_info('out',TensorProto.FLOAT,[1,S,H])
-g=helper.make_graph(nodes,'toy40',inp,[out],inits)
+values=[]
+for layer in range(40):
+    values.append(helper.make_tensor_value_info(f'h{layer}c',TensorProto.FLOAT,[1,S,H]))
+    values.append(helper.make_tensor_value_info(f'cut_{layer}',TensorProto.FLOAT,[1,S,H]))
+g=helper.make_graph(nodes,'toy40',inp,[out],inits,value_info=values)
 m=helper.make_model(g,opset_imports=[helper.make_opsetid('',17),helper.make_opsetid('ndnsf.qwen4',1)])
 onnx.save(m,sys.argv[1] if len(sys.argv)>1 else 'qwen4_toy40.onnx'); print('saved nodes',len(nodes),'inits',len(inits))

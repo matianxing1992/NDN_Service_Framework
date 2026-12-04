@@ -695,3 +695,17 @@ boundary；`NativeRequestCatalog::load` 仍报 `key 'h20c' not found`。
 
 说明限制不是缺少边界节点，而是 partition 没有登记自定义算子输出张量（如
 `h20c`），因此不能在自定义层之后切分。临时图/测试已回退。
+
+## Toy PP2 component 计划通过（2026-12-04）
+
+修复前一阶段缺少自定义算子输出张量的映射：
+
+- 在每层末尾增加 Identity cut；
+- 为 `h{layer}c` 与 `cut_{layer}` 声明 ONNX `value_info`；
+- 选择 layer20 后的 Identity 作为 component boundary。
+
+`NativeRequestCatalog::load` 的 `component` 模式现在成功返回两个角色
+（Prefix/Suffix）；FULL 角色仍覆盖 284 节点（包含 40 个 cut Identity）。
+新图 SHA：`sha256:b642e3a49577513399460cbab1d5a4c8ec7f6f22bb551d0ed924fb32a1a73091`。
+
+TP2 的 `tensor_parallel` 仍报 `unsupported two-rank ONNX operator: HcMix`，尚未实现。
