@@ -89,3 +89,9 @@ DSV4.1017 已暂停。作业 315986 已退出，最后两次请求的数值差�
 
 q_proj 输出按 head 拆 q/gate 后，Attention vs PyTorch maxabs=3.73e-9；
 HcMix/PLE/MoE/GatedDelta/Attention 均已独立对齐。
+
+
+### 2026-12-04 QSA selection
+
+新增 QsaSelectRope，8/9 token 两个 PyTorch 选择用例一致；QsaProject 的 raw key
+归一化仍需调整。

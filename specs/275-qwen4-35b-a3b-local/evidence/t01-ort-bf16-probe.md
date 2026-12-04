@@ -545,3 +545,17 @@ native test 增加了一个 gate=2 的用例，区分 sigmoid（0.7473811/0.9965
 
 native Qwen4 用例重新构建并运行通过；Attention 布局问题仍需补一个 heads>1
 的差异化回归用例。
+
+## QsaSelectRope 独立验证（2026-12-04）
+
+新增 `qwen4QsaSelectRope` / `QsaSelectRope`：按 block 池化 raw key，做
+`k_layernorm` 的 `(1+weight)` 归一化，按 block 起点 cos/sin 旋转，score 后
+选整块并拼 tail。
+
+用 PyTorch tiny Qwen4 indexer 的 `_select_tokens` 对比：
+
+- 8 tokens、block 4、top-1：ref=`[0,1,2,3]`，got 相同；
+- 9 tokens（含 tail）、随机 cos/sin：ref=`[4,5,6,7,8]`，got 相同。
+
+因此 QSA selection 的 block/pool/norm/rope/tail 路径已对齐；`QsaProject` 的 raw
+key 归一化接口仍需按 PyTorch 分工调整。

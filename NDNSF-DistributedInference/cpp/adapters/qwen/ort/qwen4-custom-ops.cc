@@ -740,6 +740,50 @@ private: const char* m_provider;
 };
 
 
+
+struct QsaSelectRopeKernel
+{
+  QsaSelectRopeKernel(const OrtApi&, const OrtKernelInfo*) {}
+  void Compute(OrtKernelContext* context) const
+  {
+    Ort::KernelContext ctx(context);
+    const auto config = ctx.GetInput(5);
+    const auto* c = config.GetTensorData<std::int64_t>();
+    const auto queryHeads = c[0], headDim = c[1], tokens = c[2],
+               blockSize = c[3], blockTopK = c[4];
+    auto copy = [](const Ort::ConstValue& v, std::size_t n) {
+      const auto* p = v.GetTensorData<float>();
+      return std::vector<float>(p, p + n);
+    };
+    const auto selected = ndnsf::di::qwen4::qwen4QsaSelectRope(
+      copy(ctx.GetInput(0), queryHeads * headDim),
+      queryHeads, headDim,
+      copy(ctx.GetInput(1), tokens * headDim), tokens,
+      copy(ctx.GetInput(2), headDim),
+      copy(ctx.GetInput(3), tokens * headDim),
+      copy(ctx.GetInput(4), tokens * headDim), blockSize, blockTopK);
+    std::vector<std::int64_t> shape{static_cast<std::int64_t>(selected.size())};
+    auto output = ctx.GetOutput(0, shape);
+    std::copy(selected.begin(), selected.end(), output.GetTensorMutableData<std::int64_t>());
+  }
+};
+struct QsaSelectRopeOp : Ort::CustomOpBase<QsaSelectRopeOp, QsaSelectRopeKernel>
+{
+  explicit QsaSelectRopeOp(const char* p) : m_provider(p) {}
+  void* CreateKernel(const OrtApi& api, const OrtKernelInfo* info) const
+  { return new QsaSelectRopeKernel(api, info); }
+  const char* GetName() const { return "QsaSelectRope"; }
+  const char* GetExecutionProviderType() const { return m_provider; }
+  size_t GetInputTypeCount() const { return 6; }
+  ONNXTensorElementDataType GetInputType(size_t index) const
+  { return index == 5 ? ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 :
+                        ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT; }
+  size_t GetOutputTypeCount() const { return 1; }
+  ONNXTensorElementDataType GetOutputType(size_t) const
+  { return ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64; }
+private:
+  const char* m_provider;
+};
 } // namespace
 
 extern "C" OrtStatus* ORT_API_CALL
@@ -758,6 +802,7 @@ RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
       static HcExpandOp expand("CPUExecutionProvider");
       static AttentionOp attention("CPUExecutionProvider");
       static QsaSelectOp qsa("CPUExecutionProvider");
+      static QsaSelectRopeOp qsaRope("CPUExecutionProvider");
       static QsaProjectOp qsaProject("CPUExecutionProvider");
       static MoePartialOp moePartial("CPUExecutionProvider");
       static MoeSharedOp moeShared("CPUExecutionProvider");
@@ -771,6 +816,7 @@ RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
       result.Add(&expand);
       result.Add(&attention);
       result.Add(&qsa);
+      result.Add(&qsaRope);
       result.Add(&qsaProject);
       result.Add(&moePartial);
       result.Add(&moeShared);
