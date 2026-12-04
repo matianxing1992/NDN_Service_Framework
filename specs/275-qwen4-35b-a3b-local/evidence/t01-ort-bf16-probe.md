@@ -420,3 +420,15 @@ BF16 shard，CPU 前向 `input_ids=[1,2,3]`：
 
 这是全量模型的独立 PyTorch 参考，不是 ONNX/NDNSF 候选结果；可用于后续
 T01/T02/T03 的参考侧，但尚未与 custom-op 图对齐。
+
+## HcMix 独立 PyTorch 交叉验证（2026-12-04）
+
+用 tiny Qwen4 的 `attn_hyper_connection` 权重和随机输入 `[2,4,64]`：
+
+- PyTorch module 输出 `mixed`/`injection` 存为参考；
+- 用同一组权重构造 `ndnsf.qwen4::HcMix` ONNX 图，在 ORT 1.26 CPU +
+  `libndnsf-qwen4-custom-ops.so` 上执行；
+- maxabs `mixed = 5.96e-8`，`injection = 1.19e-7`。
+
+这是首个 **custom op 与独立 PyTorch 权重/输出** 的直接对齐，不再只是同一
+实现的 PP/TP 自洽。下一步按同样方式覆盖 PLE/GDN/Attention/MoE。
