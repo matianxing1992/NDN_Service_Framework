@@ -344,3 +344,12 @@ post 四张 toy 图。rank0 输出 `[0,8)` partial + shared + h1/injection，ran
 `[8,16)` partial；外部相加后由 post 图做 HcExpand。ORT 1.26 CPU 零权重图：
 full=1、post=1，结构上证明了 TP partial/SUM 与 FULL 的接续路径。
 仍不是独立数值参考，也没有 40 层 TP 双 rank 会话。
+
+## 40 层 TP toy 双 rank 结构（2026-12-04）
+
+`tests/fixtures/spec275/generate-qwen4-toy-tp40.py` 接受 layer index，按
+`layer%4==3` 生成 Attention 层、其余生成 GatedDelta 层；每层生成 FULL、rank0、
+rank1、post 四张图。C++ 循环 40 层：rank0/rank1 各自 partial，外部相加后
+post HcExpand，与 FULL 图逐层一致。零权重 toy 最终 full=1、tp=1。
+
+这仍是结构/接口证据：没有独立数值参考、没有真实 DI 角色计划/NDN 会话/两轮。
