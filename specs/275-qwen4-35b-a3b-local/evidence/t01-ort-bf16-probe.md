@@ -1135,3 +1135,15 @@ catalog 通过 `NativeRequestCatalog::load`，state mapping 为 `state_in -> sta
 
 这证明 40 层图的两 rank/SUM/状态传递结构可运行；数值幅度小是重复权重/输入尺度造成，
 仍需用逐层独立权重和独立参考做正式数值验收。
+
+## Qwen4 CPU 回归（2026-12-04）
+
+`onnx-source` 重建后逐用例运行：
+
+- Qwen4PleNgramIds...
+- RequestCatalogLoadsLinearQwen4ToyFullAndComponent
+- RequestCatalogLoadsQwen4ToyCatalogFile
+- RequestCatalogLoadsQwen4StatefulContracts
+- RequestCatalogLoadsQwen4Ep2Layer
+
+全部 `No errors detected`。完整 suite 仍有 11 个非 Qwen4 失败。
