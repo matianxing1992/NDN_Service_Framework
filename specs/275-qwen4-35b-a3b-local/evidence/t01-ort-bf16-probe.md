@@ -660,3 +660,18 @@ initializer（attention 空 cache、PleLayer BF16 table）能否被 canonical ma
 因此 `native canonical material initializer payload is invalid` 不是空 tensor 或
 BF16 单独导致；临时改动已回退，仍需逐个 initializer 对比 canonical material
 payload。
+
+## Toy ONNX catalog FULL 加载通过（2026-12-04）
+
+根因是 toy 生成器把大 F32 initializer 写成了 `float_data`；canonical material
+的大张量 chunk 路径按 `raw_data` 处理，导致 payload 不匹配。改为 raw little-endian
+F32 后：
+
+- `NativeRequestCatalog::load` 成功加载 40 层 toy ONNX；
+- FULL/`ONNX_SOURCE` 得到一个 `FullModel` 角色；
+- 角色覆盖 **244 个节点**；
+- 新图 SHA-256：
+  `sha256:34828a66f92f7044787ba07127e99c9befaadfd3de991220bdadb2c6376f7661`。
+
+对应测试：`di-native-planning.t.cpp` 的 `RequestCatalogLoadsLinearQwen4ToyFull`。
+这说明 toy 的 FULL catalog 路径已打通；PP2/TP2 角色计划和 MiniNDN 仍未完成。

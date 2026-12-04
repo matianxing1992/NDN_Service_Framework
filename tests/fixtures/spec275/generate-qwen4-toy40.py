@@ -11,7 +11,8 @@ nodes=[]; inits=[]
 def f(name, shape):
     n=1
     for d in shape: n*=d
-    inits.append(helper.make_tensor(name,TensorProto.FLOAT,shape,[0.0]*n)); return name
+    t=onnx.TensorProto(); t.name=name; t.data_type=TensorProto.FLOAT; t.dims.extend(shape)
+    t.raw_data=b"\0"*(4*n); inits.append(t); return name
 def i(name, vals):
     inits.append(helper.make_tensor(name,TensorProto.INT64,[len(vals)],vals)); return name
 def bf(name, shape, words):

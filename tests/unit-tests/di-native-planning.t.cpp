@@ -1956,6 +1956,42 @@ BOOST_AUTO_TEST_CASE(RequestCatalogLoadsPinnedSourceAndRejectsConfigurationDrift
   BOOST_CHECK_THROW(NativeRequestCatalog::load(nativeCanonicalJson(configuration), source, cancelled), std::runtime_error);
 }
 
+BOOST_AUTO_TEST_CASE(RequestCatalogLoadsLinearQwen4ToyFull)
+{
+  std::ifstream file(ndnsf::test::testFixturePath("spec275/qwen4-toy40.onnx").string(), std::ios::binary);
+  BOOST_REQUIRE(file.good());
+  std::vector<std::uint8_t> bytes{std::istreambuf_iterator<char>(file), {}};
+  NativeCanonicalSource source; source.modelBytes = std::move(bytes);
+  auto descriptor = model("minimal", "MinimalFixture", digest("minimal-graph"));
+  NativeAssemblyControl control{std::chrono::steady_clock::now() + std::chrono::seconds(30),
+    [] {}, 8U * 1024 * 1024, 8U * 1024 * 1024};
+  const auto identity = canonicalOnnxSourceIdentity(source, control);
+  descriptor.graphDigest = inspectNativeOnnxSourceGraph(source, descriptor, control).graph.graphDigest;
+  const NativeJson configuration{
+    {"schema", "ndnsf-di-native-request-catalog-v1"},
+    {"model", nativeParseJson(descriptor.canonicalJson())},
+    {"source", {{"data_name", "/fixture/minimal"},
+      {"digest", nativePlanningDigest(source.modelBytes.data(), source.modelBytes.size())},
+      {"model_manifest_digest", digest("minimal-manifest")},
+      {"canonical_graph_digest", identity.graphDigest}}},
+    {"recipe", {{"artifact_profile_digest", digest("minimal-profile")},
+      {"assembler_descriptor_digest", digest("minimal-assembler")},
+      {"backend_abi", "fixture-abi"}, {"precision", descriptor.precision},
+      {"quantization", "none"}, {"layout", "NCHW"}, {"padding", "none"},
+      {"protection_epoch", "fixture-epoch"}, {"max_source_bytes", 8U * 1024 * 1024},
+      {"max_assembled_bytes", 8U * 1024 * 1024}, {"max_nodes", 512}}},
+    {"publication", {{"artifact_root", "/fixture/artifacts"}}},
+    {"input_format", "JSON"}, {"max_payload_bytes", 32},
+    {"splitter", {{"kind", "ONNX_SOURCE"}, {"selection_mode", "full"},
+      {"roles", {"FullModel"}}, {"input_ingress_role", "FullModel"},
+      {"result_egress_role", "FullModel"}}}
+  };
+  const auto loaded = NativeRequestCatalog::load(nativeCanonicalJson(configuration), source, control);
+  BOOST_REQUIRE(loaded.planningCache);
+  BOOST_REQUIRE_EQUAL(loaded.planningCache->candidates.size(), 1U);
+  BOOST_CHECK_EQUAL(loaded.planningCache->candidates.front().roles.front().nodeIndices.size(), 244U);
+}
+
 BOOST_AUTO_TEST_CASE(NativeRequestRuntimeLoadsPinnedPolicyAndRejectsDrift)
 {
   std::ifstream file(ndnsf::test::testFixturePath("spec182/yolo-semantic-oracle.json").string());

@@ -127,3 +127,9 @@ layer3（HC+Attention+MoE）整层 custom-op 图 vs PyTorch maxabs=1.19e-7；
 
 NativeRequestCatalog::load 对 40 层 toy 图先报 source limit，改 8MiB 后报
 initializer payload invalid；需处理空/BF16 initializer。
+
+
+### 2026-12-04 toy catalog FULL
+
+40 层 toy ONNX 通过 NativeRequestCatalog::load，FullModel 覆盖 244 节点；
+根因是大 F32 initializer 使用 float_data，改为 raw_data。
