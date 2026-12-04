@@ -9,19 +9,14 @@ source_sif_bytes=$3
 case "$source_sif_bytes" in
   ''|*[!0-9]*) echo SIF_SIZE_INVALID >&2; exit 4 ;;
 esac
-# Stage one verified copy per digest and reuse it for steps in this allocation.
-# On Tiger the next allocation sees its own /tmp and stages from the retained SIF.
+# Hashing a multi-gigabyte SIF directly on project storage can exceed a short
+# Slurm preflight window. Reuse one verified copy per digest within the job's
+# node-local /tmp. A later allocation stages the durable source again.
 sif_cache_key=${sif_sha#sha256:}
 case "$sif_cache_key" in
   ''|*[!0-9a-fA-F]*) echo SIF_DIGEST_INVALID >&2; exit 4 ;;
 esac
 sif_cache_root="${NDNSF_SIF_CACHE_DIR:-/tmp/ndnsf-di-sif-cache-$(id -u)}"
-if [ -n "${SLURM_JOB_ID:-}" ]; then
-  case "$sif_cache_root" in
-    /tmp|/tmp/*) ;;
-    *) echo SIF_STAGE_CACHE_REQUIRES_JOB_TMP >&2; exit 4 ;;
-  esac
-fi
 # The digest is immutable, but a shared cache parent is still writable by
 # other cluster users on many /tmp configurations. Scope the cache below the
 # numeric uid and make that directory private before opening the lock; this
@@ -40,6 +35,8 @@ for value in sys.argv[1:]:
         raise SystemExit('SIF_CACHE_PATH_ALIAS_FORBIDDEN')
     if Path('/var/tmp') in path.parents:
         raise SystemExit('SIF_CACHE_SYSTEM_TMP_FORBIDDEN')
+    if os.environ.get('SLURM_JOB_ID') and Path('/tmp') not in path.parents:
+        raise SystemExit('SIF_STAGE_CACHE_REQUIRES_JOB_TMP')
     path.mkdir(parents=True, mode=0o700, exist_ok=True)
     info = path.lstat()
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or

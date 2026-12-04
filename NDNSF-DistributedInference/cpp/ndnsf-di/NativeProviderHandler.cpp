@@ -5770,7 +5770,8 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
           std::move(*selectionProjection));
         coordinatorConfig.resultObserver =
           [this, projection, role, submittedSteady, submittedEpoch,
-           protectedRuntime, stageRequestId, boundRunnerReusePublisher =
+           protectedRuntime = protectedRuntime, stageRequestId = stageRequestId,
+           boundRunnerReusePublisher =
              std::optional<NativeProviderHandlerConfig::BoundRunnerReusePublisher>{}]
           (const RoleSpec& executedRole, const ProviderRoleResult& result) mutable {
             const auto& config = *this->config;
