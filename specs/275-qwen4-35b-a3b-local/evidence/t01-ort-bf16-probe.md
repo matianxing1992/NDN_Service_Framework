@@ -1121,3 +1121,17 @@ catalog 通过 `NativeRequestCatalog::load`，state mapping 为 `state_in -> sta
 - 非 `{0,1}` rank（rank1=3）：`QWEN4_MOE_SUM_IDENTITY`。
 
 三种错误均在 `MoeSum` 节点被 typed 拒绝。
+
+## 40 层 EP2 结构数值复核（2026-12-04）
+
+此前把 `state_out` 与"state_in + 最后一层 partial"比较，是多层图的错误检查；40 层状态是
+所有层 partial 的累计。
+
+用本机 ORT 1.26 重新运行 40 层 EP2 图：
+
+- 最后一层 `partial_norm=5.546e-9`，**非零**（之前 printf 四舍五入显示 0）；
+- `state_out` 两行完全一致（row_diff=0），说明逐层 `Add` 广播一致；
+- 第 0 层 partial 非零。
+
+这证明 40 层图的两 rank/SUM/状态传递结构可运行；数值幅度小是重复权重/输入尺度造成，
+仍需用逐层独立权重和独立参考做正式数值验收。
