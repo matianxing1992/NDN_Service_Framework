@@ -382,3 +382,15 @@ vocab 256 的 Qwen4 模型，CPU 前向得到：
 注意：该 transformers 提交的 QSA indexer 有一个 `scatter` index dtype 问题，需要
 `scatter_indices.long()`；这是参考环境补丁，不进入产品代码。该 tiny 模型可作为
 toy 的独立参考，之后需要把同一权重与 custom-op 图对齐。
+
+## Tiny Qwen4 ONNX 导出尝试（2026-12-04）
+
+在 Tiger Python3.11/torch2.6/transformers 上尝试 `torch.onnx.export` tiny Qwen4：
+
+- 首次失败：causal_conv1d 参考实现的 `padding` 在追踪时为 `[]`；
+- 关闭 hub kernel 并固定 padding=3 后，继续失败在 QSA
+  `selected_token_mask.scatter(...)` 的 symbolic export。
+
+因此 tiny PyTorch 参考可运行，但**尚未导出为 ONNX**；QSA indexer 的
+`scatter`/动态 mask 需要改为 ONNX 可表达的 `index_put` 或自定义 op。该问题与
+T00 的 toy custom-op 图是同一类边界。
