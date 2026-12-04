@@ -1147,9 +1147,11 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
   BOOST_CHECK(conv.state == expectedState);
   BOOST_CHECK_THROW(qwen4::qwen4PleShortConv({1.0F}, 2, 1, {1, 1, 1, 1},
                                               std::vector<float>(9, 0)), std::invalid_argument);
-  const auto normed = qwen4::qwen4PleRmsNorm({3.0F, 4.0F}, 1, 1, 2, 0.0F, {1.0F, 1.0F});
+  const auto normed = qwen4::qwen4PleRmsNorm({3.0F, 4.0F}, 1, 1, 2, 0.0F, {0.0F, 0.0F});
   BOOST_CHECK_CLOSE(normed.at(0), 0.8485281374F, 0.0001);
   BOOST_CHECK_CLOSE(normed.at(1), 1.1313708499F, 0.0001);
+  const auto normedPlusOne = qwen4::qwen4PleRmsNorm({3.0F, 4.0F}, 1, 1, 2, 0.0F, {1.0F, 1.0F});
+  BOOST_CHECK_CLOSE(normedPlusOne.at(0), 1.6970562748F, 0.0001);
   const auto gated = qwen4::qwen4PleGateValue({3.0F, 4.0F}, {3.0F, 4.0F}, {10.0F, 10.0F},
                                                1, 1, 2);
   BOOST_CHECK_CLOSE(gated.at(0), 9.8529106665F, 0.0001);
@@ -1165,9 +1167,9 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
   qwen4::PleLayerWeights pleWeights;
   pleWeights.key.assign(16, 1.0F);
   pleWeights.value.assign(16, 1.0F);
-  pleWeights.normKey.assign(1, 1.0F);
-  pleWeights.normQuery.assign(1, 1.0F);
-  pleWeights.normConv.assign(1, 1.0F);
+  pleWeights.normKey.assign(1, 0.0F);
+  pleWeights.normQuery.assign(1, 0.0F);
+  pleWeights.normConv.assign(1, 0.0F);
   const std::vector<float> pleHidden{1.0F};
   const std::vector<std::int64_t> pleIds(16, 0);
   std::vector<float> nextState;
@@ -1179,7 +1181,7 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
   expectedPleState.back() = 1.0F;
   BOOST_CHECK(nextState == expectedPleState);
   qwen4::HcWeights hcWeights;
-  hcWeights.norm = {1.0F};
+  hcWeights.norm = {0.0F};
   hcWeights.down = {1.0F};
   hcWeights.up = {1.0F};
   hcWeights.block = {1.0F};

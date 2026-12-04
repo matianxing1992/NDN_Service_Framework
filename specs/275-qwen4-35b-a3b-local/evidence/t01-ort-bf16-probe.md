@@ -156,3 +156,10 @@ chunked prefill、conv1d、A_log/dt_bias 和真实权重仍未接入。
 Native test 用 1 channel/2 tokens 验证输出 `[0.0322262447,0.1405441252]` 和
 状态 `[0,1,2]`；测试通过。真实 qkv projection、conv 权重和 chunked prefill
 仍未接入。
+
+## RMSNorm 权重语义修正（2026-12-04）
+
+对照 `Qwen4MoeTextRMSNorm.forward`，P求 norm 的 checkpoint 权重是零中心增量，
+计算应为 `x * rsqrt(mean(x^2)+eps) * (1+weight)`，不是直接乘 `weight`。
+`qwen4PleRmsNorm` 已修正；native test 用 weight=0 保持原期望，并新增 weight=1
+的 `1.6970562748` 断言。该修正同样影响 HC/PLE 层的 1+weight 语义。

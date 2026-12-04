@@ -289,7 +289,7 @@ qwen4PleRmsNorm(const std::vector<float>& input, std::int64_t tokens,
       const auto scale = static_cast<float>(1.0 / std::sqrt(sum / groupSize + epsilon));
       for (std::int64_t index = 0; index < groupSize; ++index)
         output[base + index] = input[base + index] * scale *
-                               weight[static_cast<std::size_t>(group * groupSize + index)];
+                               (1.0F + weight[static_cast<std::size_t>(group * groupSize + index)]);
     }
   }
   return output;
