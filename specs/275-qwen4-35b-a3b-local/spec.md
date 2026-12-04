@@ -19,10 +19,12 @@
 
 ## Toy 先行验证
 
-全量 35B 之前先建立 **Qwen4-toy**：保持同一批算子和端口，只缩小层数、hidden、
-expert 数、词表和 PLE 表。Toy 用于验证 PLE/HC/GDN/QSA/MoE 的 CPU 实现、ONNX
-custom op、FULL/PP2/TP2 计划和两轮会话状态；它不替代 SC-1/SC-2/SC-3 的全量
-验收，也不产生 113 GB 权重依赖。
+全量 35B 之前先建立 **Qwen4-toy**：**层数保持 40 层**，并保持与 35B 相同的
+layer-type 序列（每 4 层一个 QSA、其余 Gated DeltaNet）、第 1 层 PLE、四流
+hyper-connection、256 experts/top-8 路由结构和 cut20。只缩小 hidden、head/head_dim、
+intermediate、词表和 PLE 表规模。Toy 用于验证 PLE/HC/GDN/QSA/MoE 的 CPU 实现、
+ONNX custom op、FULL/PP2/TP2 计划和两轮会话状态；它不替代 SC-1/SC-2/SC-3
+的全量验收，也不产生 113 GB 权重依赖。
 
 Toy 的固定形状见[执行契约](contracts/execution.md#qwen4-toy-形状)。Toy 通过前，
 不启动 35B 的导出、全量 staging 或长时 CPU 推理；Toy 通过后才能用同一实现切换到

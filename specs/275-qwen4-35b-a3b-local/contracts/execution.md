@@ -29,15 +29,16 @@ Toy 保留真实模型的算子结构和状态语义，只缩小参数：
 
 | 参数 | Toy 值 |
 | --- | ---: |
-| layers | 4（0/1/2 linear，3 full） |
+| layers | **40**，保持 35B 的 layer_types 序列：10 full + 30 linear，full 在 3,7,…,39 |
 | hidden | 64 |
 | hc_count | 4 |
 | PLE layer | 1（0-based） |
 | ngram_size / heads_per_ngram / head_dim | 3 / 8 / 8 |
 | PLE table | 1,024 rows × 8（单 shard 测试；另用布局单测覆盖 128 shard） |
-| MoE experts / topK / intermediate / shared | 4 / 2 / 16 / 16 |
-| GDN key/value heads, key/value dim | 2 / 4, 4 / 4 |
-| QSA heads/KV/index dim/block/budget | 4 / 1 / 8 / 4 / 16 |
+| MoE experts / topK / intermediate / shared | 256 / 8 / 16 / 16 |
+| GDN key/value heads, key/value dim | 4 / 8, 4 / 4 |
+| QSA heads/KV/index dim/block/budget | 8 / 1 / 8 / 4 / 16 |
+| PP cut / TP width | 20 / 16→8+8 |
 | vocab | 256 |
 
 Toy 的 FULL 捕获必须是 PP2 和 TP2 的唯一参考；MC（merge/commit）和两轮 lineage

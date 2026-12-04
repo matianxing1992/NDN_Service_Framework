@@ -11,10 +11,11 @@
 
 ### T00 · Toy 合同与两轮会话
 
-- [ ] 按 [toy 形状](contracts/execution.md#qwen4-toy-形状)建立 4 层、hidden 64、
-  4 experts/top-2、词表 256、PLE 1,024 行的构造权重和 tiny 独立参考；只复用
+- [ ] 按 [toy 形状](contracts/execution.md#qwen4-toy-形状)建立 **40 层同构**、
+  hidden 64、256 experts/top-8、词表 256、PLE 1,024 行的构造权重和 tiny 独立参考；
+  层类型、PLE 层、四流 HC、PP cut20 和 TP 8+8 与 35B 相同，只缩小规模；只复用
   `qwen4` C++ helper，不引入第二个推理后端。
-- [ ] 用同一 entry/custom-op domain 跑 FULL、PP2 cut2、TP2 16→8+8；每布局两轮
+- [ ] 用同一 entry/custom-op domain 跑 FULL、PP2 cut20、TP2 16→8+8；每布局两轮
   用户请求，每轮 prefill + 2 decode；FULL 全历史重放作为唯一参考。
 - [ ] 覆盖负例：错 PLE 行/shard、缺/重复 TP rank partial、缺 GDN conv/recurrent
   状态、QSA 空 block/尾部、错 PP cut/M-RoPE 轴、两轮 lineage 错误。
