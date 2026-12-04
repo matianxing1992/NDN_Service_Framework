@@ -835,3 +835,13 @@ DECLARED binding；此时 `declared` 来自候选的 `roleStateInputsByRole`，F
 结论：ONNX_SOURCE 不能仅靠 catalog `state_inputs` 附加状态；必须先让 splitter/候选
 从图或 catalog 构造 `roleStateInputsByRole/roleStateOutputsByRole`，或让
 ONNX_SOURCE 支持 SOURCE binding。这是新的 DI 接口工作，尚未实现。
+
+## ONNX_SOURCE SOURCE binding 尝试失败（2026-12-04）
+
+尝试把带 `state_inputs` 的 ONNX_SOURCE catalog 视为 source-defined 状态绑定：
+
+- 修改后 `split candidate role cover is incomplete`，因为 source-defined 路径会走
+  Qwen/Llama 的 fragment/artifact role 覆盖假设，而 ONNX_SOURCE 候选不是该结构；
+- 该修改已回退，不能通过简单改绑定标志解决。
+
+因此 stateful ONNX_SOURCE 需要专门的 state 契约推导/角色映射实现。
