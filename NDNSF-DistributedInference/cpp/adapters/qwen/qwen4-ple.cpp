@@ -328,4 +328,21 @@ qwen4PleGateValue(const std::vector<float>& key, const std::vector<float>& query
   return output;
 }
 
+
+std::vector<std::int64_t>
+qwen4PleNgramIdsWithContext(const std::vector<std::int64_t>& inputIds,
+                            const std::vector<std::int64_t>& context,
+                            const PleConfig& config)
+{
+  if (context.size() != static_cast<std::size_t>(config.ngramSize - 1))
+    throw std::invalid_argument("QWEN4_PLE_CONTEXT");
+  auto extended = context;
+  extended.insert(extended.end(), inputIds.begin(), inputIds.end());
+  const auto all = qwen4PleNgramIds(extended, config);
+  const auto widths = static_cast<std::size_t>(config.ngramSize - 1) *
+                      static_cast<std::size_t>(config.headsPerNgram);
+  const auto offset = context.size() * widths;
+  return std::vector<std::int64_t>(all.begin() + offset, all.end());
+}
+
 } // namespace ndnsf::di::qwen4

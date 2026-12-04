@@ -42,6 +42,12 @@ struct PleConfig
 std::vector<std::int64_t>
 qwen4PleNgramIds(const std::vector<std::int64_t>& inputIds, const PleConfig& config);
 
+/** Same as qwen4PleNgramIds but with an explicit previous-token context. */
+std::vector<std::int64_t>
+qwen4PleNgramIdsWithContext(const std::vector<std::int64_t>& inputIds,
+                            const std::vector<std::int64_t>& context,
+                            const PleConfig& config);
+
 /** Gather BF16 rows for n-gram ids; output is row-major [ids.size(), columns]. */
 std::vector<std::uint16_t>
 qwen4PleGatherBf16(const PleTable& table, const std::vector<std::int64_t>& ids);

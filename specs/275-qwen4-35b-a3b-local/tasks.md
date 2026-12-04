@@ -155,3 +155,8 @@ custom op state 两步接续与 PyTorch 一致（输出 ~4e-9，最终 recurrent
 ### 2026-12-04 Attention 两轮 KV
 
 custom op KV 两步接续与 PyTorch 一致（y1 3.73e-9，y2 2.10e-9）。
+
+
+### 2026-12-04 PLE context
+
+新增 PleNgramContext，两步 ids 与 PyTorch 完全一致；仍需接入整图 state。

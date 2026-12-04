@@ -777,3 +777,16 @@ GDN/Attention/PLE 状态暴露给 catalog 和 NDN。
 
 因此 PLE 的两轮接续不能只靠 conv state；需要把 n-gram context（或等价 token
 window）暴露为图输入/state，并更新 catalog state mapping。该实现尚未完成。
+
+## PLE n-gram context 两轮验证（2026-12-04）
+
+新增 `qwen4PleNgramIdsWithContext` / `PleNgramContext`，把前一轮 token window 作为
+显式输入，而不是每次从 EOS 重开。
+
+tiny Qwen4 PLE + DynamicCache 两步：
+
+- 第 1 步 context `[EOS,EOS]`、id `[5]`：custom op 与 PyTorch ids 完全一致；
+- 第 2 步 context `[EOS,5]`、id `[6]`：同样完全一致。
+
+因此 PLE 的 n-gram context 可以做成显式 state；还需把它和 conv state 一起接入
+40 层 toy 图和 catalog state mapping。

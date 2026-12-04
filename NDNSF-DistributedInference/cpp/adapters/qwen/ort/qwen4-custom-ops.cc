@@ -784,6 +784,52 @@ struct QsaSelectRopeOp : Ort::CustomOpBase<QsaSelectRopeOp, QsaSelectRopeKernel>
 private:
   const char* m_provider;
 };
+
+struct PleNgramContextKernel
+{
+  PleNgramContextKernel(const OrtApi&, const OrtKernelInfo*) {}
+  void Compute(OrtKernelContext* context) const
+  {
+    Ort::KernelContext ctx(context);
+    const auto ids = ctx.GetInput(0);
+    const auto previous = ctx.GetInput(1);
+    const auto config = ctx.GetInput(2);
+    if (config.GetTensorTypeAndShapeInfo().GetElementCount() != 8)
+      throw std::runtime_error("Qwen4PleNgramContext config must contain eight integers");
+    const auto* c = config.GetTensorData<std::int64_t>();
+    ndnsf::di::qwen4::PleConfig options;
+    options.vocabSize = c[0]; options.eosTokenId = c[1];
+    options.ngramVocabSizeBase = c[2]; options.ngramSize = c[3];
+    options.headsPerNgram = c[4]; options.pleLayerIndex = c[5]; options.seed = c[6];
+    const auto* idData = ids.GetTensorData<std::int64_t>();
+    const auto* contextData = previous.GetTensorData<std::int64_t>();
+    std::vector<std::int64_t> tokens(idData, idData + ids.GetTensorTypeAndShapeInfo().GetElementCount());
+    std::vector<std::int64_t> previousTokens(contextData,
+      contextData + previous.GetTensorTypeAndShapeInfo().GetElementCount());
+    const auto values = ndnsf::di::qwen4::qwen4PleNgramIdsWithContext(tokens, previousTokens,
+                                                                      options);
+    std::vector<std::int64_t> shape{static_cast<std::int64_t>(tokens.size()),
+      options.headsPerNgram * (options.ngramSize - 1)};
+    auto output = ctx.GetOutput(0, shape);
+    std::copy(values.begin(), values.end(), output.GetTensorMutableData<std::int64_t>());
+  }
+};
+struct PleNgramContextOp : Ort::CustomOpBase<PleNgramContextOp, PleNgramContextKernel>
+{
+  explicit PleNgramContextOp(const char* p) : m_provider(p) {}
+  void* CreateKernel(const OrtApi& api, const OrtKernelInfo* info) const
+  { return new PleNgramContextKernel(api, info); }
+  const char* GetName() const { return "PleNgramContext"; }
+  const char* GetExecutionProviderType() const { return m_provider; }
+  size_t GetInputTypeCount() const { return 3; }
+  ONNXTensorElementDataType GetInputType(size_t) const
+  { return ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64; }
+  size_t GetOutputTypeCount() const { return 1; }
+  ONNXTensorElementDataType GetOutputType(size_t) const
+  { return ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64; }
+private:
+  const char* m_provider;
+};
 } // namespace
 
 extern "C" OrtStatus* ORT_API_CALL
@@ -795,6 +841,7 @@ RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
       Ort::InitApi(ortApi);
       static PleNgramOp ngram("CPUExecutionProvider");
       static PleGatherOp gather("CPUExecutionProvider");
+      static PleNgramContextOp ngramContext("CPUExecutionProvider");
       static PleLayerOp layer("CPUExecutionProvider");
       static HcMixOp hc("CPUExecutionProvider");
       static MoeForwardOp moe("CPUExecutionProvider");
@@ -809,6 +856,7 @@ RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
       Ort::CustomOpDomain result("ndnsf.qwen4");
       result.Add(&ngram);
       result.Add(&gather);
+      result.Add(&ngramContext);
       result.Add(&layer);
       result.Add(&hc);
       result.Add(&moe);
