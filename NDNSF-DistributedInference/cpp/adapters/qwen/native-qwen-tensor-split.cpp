@@ -18,6 +18,8 @@
 #include <filesystem>
 #include <cctype>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <iterator>
 #include <limits>
 #include <numeric>
@@ -1901,10 +1903,34 @@ assembleQwenTpEntryTable(const std::filesystem::path& root, const std::string& u
   // The source is parsed once per stack. Extraction consumes the model, and
   // re-parsing the frozen export for every entry would be ~59 full protobuf
   // builds of a 918 MB initializer set.
-  onnx::ModelProto probe;
-  if (!probe.ParseFromString(std::string(graphBytes.begin(), graphBytes.end()))) {
-    throw std::runtime_error("tensor-parallel entry assembly could not parse the source graph");
-  }
+  // The canonical graph is immutable within a Provider process, so parsing it once per
+  // distinct graph rather than once per request removes a full byte copy plus a protobuf
+  // build from every preparation. The cache is keyed by the graph's own digest and holds a
+  // single entry: a Provider serves one model, and keeping more would pin several copies of
+  // a model-sized protobuf.
+  const auto probe = [&] () -> const onnx::ModelProto& {
+    static std::mutex cacheMutex;
+    static std::string cacheKey;
+    static std::shared_ptr<const onnx::ModelProto> cacheValue;
+    const auto key = nativePlanningDigest(
+      std::string(reinterpret_cast<const char*>(graphBytes.data()), graphBytes.size()));
+    {
+      std::lock_guard<std::mutex> lock(cacheMutex);
+      if (cacheKey == key && cacheValue) {
+        return *cacheValue;
+      }
+    }
+    auto parsed = std::make_shared<onnx::ModelProto>();
+    if (!parsed->ParseFromString(std::string(graphBytes.begin(), graphBytes.end()))) {
+      throw std::runtime_error("tensor-parallel entry assembly could not parse the source graph");
+    }
+    {
+      std::lock_guard<std::mutex> lock(cacheMutex);
+      cacheKey = key;
+      cacheValue = parsed;
+    }
+    return *parsed;
+  }();
   // Graph-aware classification, so a constant-derived node follows its consumer
   // instead of being filed under INIT by name.
   const bool fullK = !shards.fullKRankRanges.empty();

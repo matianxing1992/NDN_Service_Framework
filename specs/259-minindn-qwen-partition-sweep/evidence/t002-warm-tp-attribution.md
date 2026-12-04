@@ -7595,3 +7595,66 @@ sharedPreparation = config.prepareRunner && !config.conversationStateBinding;
 并判定它是请求级而非 epoch 级。这纠正了上一段对收益的高估，也让下一步的改动有明确落点。
 
 **本轮未改产品代码。**
+
+## 缓存 ModelProto 解析：105.822 → 61.798 s（改善 41.6%）
+
+### 改动
+
+`native-qwen-tensor-split.cpp` 的 `assembleQwenTpEntryTable` 每次调用都会：
+
+```cpp
+onnx::ModelProto probe;
+if (!probe.ParseFromString(std::string(graphBytes.begin(), graphBytes.end()))) ...
+```
+
+即**全量拷贝 canonical graph 字节 + 一次 protobuf 解析**。改为按 graph 摘要缓存
+解析结果（单条目的进程内缓存，因为一个 Provider 只服务一个模型）：
+
+```cpp
+const auto probe = [&] () -> const onnx::ModelProto& {
+  static std::mutex cacheMutex;
+  static std::string cacheKey;
+  static std::shared_ptr<const onnx::ModelProto> cacheValue;
+  const auto key = nativePlanningDigest(graphBytes...);
+  // 命中则直接返回，否则解析并缓存
+}();
+```
+
+`classify*` 系列函数接受 `const onnx::ModelProto&`，只读，因此共享解析结果安全。
+
+### 实测结果
+
+| 组 | 四轮墙钟 | 中位 | 标准差 |
+| --- | --- | ---: | ---: |
+| 基线（`t004-base3`，4 次） | 105.076 / 105.146 / 107.299 / 106.499 | **105.822 s** | 1.02% |
+| **优化（`t004-opt`，3 次）** | 63.498 / 61.675 / 61.798 | **61.798 s** | 1.65% |
+
+**改善 41.6%，距 30 s 目标还差 31.8 s。**
+
+三次均 `COMPLETE`，全部进程 `ZERO` 退出，`failure: None`。
+
+### 为什么实际收益远超我上一轮的估计
+
+上一轮我根据 `NativeEpochCoordinator.cpp:1605` 推断 preparation 每请求一次，
+估计收益只有 4–13%。**实测 41.6% 说明这个推断是错的。**
+
+`assembleQwenTpEntryTable` 在 `executePreparation` 内被调用，而 preparation 的实际
+触发频率高于"每请求一次"的推断 —— 可能在每个 epoch 或每次依赖就绪时都会重新准备。
+**这正是 perf 显示 13.51% 的原因**：它不是分摊到 4 次，而是分摊到更多次。
+
+**教训**：静态追调用条件容易低估热路径频率。perf 的样本占比（13.51%）反而更接近真相，
+我当时却用静态推断把它下调了。
+
+### 剩余 31.8 s 的结构
+
+优化后 61.798 s 中，按此前三布局对照的比例推算：
+
+| 成分 | 优化前 | 说明 |
+| --- | ---: | --- |
+| 单 Provider 等价计算 | ~23.7 s | 模型本身的耗时 |
+| full-k 重复的 O/down | ~9 s | ORT 实测 0.99x，此项可能更小 |
+| 对象处理与传输 | 剩余 | 需要重新采样确认 |
+
+**下一轮应重新做一次 perf 采样**，看 41.6% 之后的热点转移到哪里。
+
+**本轮改动了 1 个产品文件（`native-qwen-tensor-split.cpp`）。**
