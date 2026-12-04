@@ -60,3 +60,10 @@ native test：
 
 覆盖 3 个 token 的 48 个索引、非法 `ngram_size` 和空输入；测试通过。该实现尚未与
 PLE gather/卷积、ONNX entry 或真实 40.96 GB 表连接；这些仍属于 T01 剩余工作。
+
+## PLE BF16 行 gather（2026-12-04）
+
+`qwen4PleGatherBf16` 已加入同一实现：接受 BF16 表 `[rows, columns]` 和 n-gram
+索引，返回行主序 BF16 行；越界索引、空表、空输入和无效列数均在入口拒绝。
+native test 同时覆盖正常 gather（3 行 × 4 列）和非法行/空表；测试通过。
+尚未与真实 128 个 PLE shard 的表偏移、key/value 投影和 dilation 卷积连接。

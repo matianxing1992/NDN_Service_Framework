@@ -125,4 +125,21 @@ qwen4PleNgramIds(const std::vector<std::int64_t>& inputIds, const PleConfig& con
   return output;
 }
 
+std::vector<std::uint16_t>
+qwen4PleGatherBf16(const PleTable& table, const std::vector<std::int64_t>& ids)
+{
+  if (table.data == nullptr || table.rows <= 0 || table.columns <= 0 ||
+      ids.empty() || table.rows > std::numeric_limits<std::size_t>::max() / table.columns ||
+      ids.size() > std::numeric_limits<std::size_t>::max() / table.columns)
+    throw std::invalid_argument("QWEN4_PLE_TABLE");
+  std::vector<std::uint16_t> output(ids.size() * static_cast<std::size_t>(table.columns));
+  for (std::size_t index = 0; index < ids.size(); ++index) {
+    if (ids[index] < 0 || ids[index] >= table.rows)
+      throw std::invalid_argument("QWEN4_PLE_ROW");
+    const auto* source = table.data + static_cast<std::size_t>(ids[index]) * table.columns;
+    std::copy_n(source, table.columns, output.data() + index * table.columns);
+  }
+  return output;
+}
+
 } // namespace ndnsf::di::qwen4

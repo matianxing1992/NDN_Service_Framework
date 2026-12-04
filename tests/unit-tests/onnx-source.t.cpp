@@ -1107,6 +1107,22 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
   bad.ngramSize = 1;
   BOOST_CHECK_THROW(qwen4::qwen4PleNgramIds(ids, bad), std::invalid_argument);
   BOOST_CHECK_THROW(qwen4::qwen4PleNgramIds({}, config), std::invalid_argument);
+
+  const std::vector<std::uint16_t> table{
+    0x3f80, 0x4000, 0x4040, 0x4080,
+    0x40a0, 0x40c0, 0x40e0, 0x4100,
+    0x4120, 0x4140, 0x4160, 0x4180};
+  const std::vector<std::int64_t> rows{2, 0, 1};
+  const auto gathered = qwen4::qwen4PleGatherBf16({table.data(), 3, 4}, rows);
+  const std::vector<std::uint16_t> expectedGather{
+    0x4120, 0x4140, 0x4160, 0x4180,
+    0x3f80, 0x4000, 0x4040, 0x4080,
+    0x40a0, 0x40c0, 0x40e0, 0x4100};
+  BOOST_CHECK(gathered == expectedGather);
+  BOOST_CHECK_THROW(qwen4::qwen4PleGatherBf16({table.data(), 3, 4}, {3}),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(qwen4::qwen4PleGatherBf16({nullptr, 3, 4}, rows),
+                    std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_CASE(ExternalBf16RowsRequireCastBeforeCpuMatMul)

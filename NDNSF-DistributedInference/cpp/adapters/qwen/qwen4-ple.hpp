@@ -7,6 +7,13 @@
 namespace ndnsf::di::qwen4 {
 
 /** Immutable facts needed to derive Qwen4 PLE n-gram row indices. */
+struct PleTable
+{
+  const std::uint16_t* data = nullptr;
+  std::int64_t rows = 0;
+  std::int64_t columns = 0;
+};
+
 struct PleConfig
 {
   std::int64_t vocabSize = 248320;
@@ -21,6 +28,10 @@ struct PleConfig
 /** Return [tokens, headsPerNgram * (ngramSize - 1)] row indices in table order. */
 std::vector<std::int64_t>
 qwen4PleNgramIds(const std::vector<std::int64_t>& inputIds, const PleConfig& config);
+
+/** Gather BF16 rows for n-gram ids; output is row-major [ids.size(), columns]. */
+std::vector<std::uint16_t>
+qwen4PleGatherBf16(const PleTable& table, const std::vector<std::int64_t>& ids);
 
 } // namespace ndnsf::di::qwen4
 
