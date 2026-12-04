@@ -191,3 +191,10 @@ Native test 用 1 hidden/1 intermediate 全 1 权重得到 `0.3655292893`，
 relu 点积/√head_dim 打分，选 top block 的 token 加尾部未满块，返回升序 token
 索引。Native test 用 2D query/8 keys 验证选择 `[0,1,2,3]` 和非法 blockSize；
 测试通过。Indexer 的 layernorm/RoPE、4 query heads 和真实 attention mask 仍待接入。
+
+## M-RoPE（2026-12-04）
+
+新增 `qwen4MropeFrequencies`/`qwen4ApplyMrope`：partial rotary 64/256、
+sections 11/11/10、三维 text/height/width 重排、rotate-half。Native test 用
+position (1,2,3)、全 1 head 验证 `[-0.30116868, 1.38177329, …, 1]` 和非法
+headDim 拒绝；测试通过。QSA attention 的 mask/cache 仍未接入。

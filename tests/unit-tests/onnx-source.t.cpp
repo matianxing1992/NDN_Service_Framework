@@ -13,6 +13,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-gated-norm.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-delta-decode.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-qsa.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-mrope.hpp"
 
 #include <boost/process.hpp>
 #include <onnx/onnx_pb.h>
@@ -1271,6 +1272,14 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
   const auto selected = qwen4::qwen4QsaSelect(qsaQuery, 1, 2, qsaKeys, 8, 4, 1);
   BOOST_CHECK(selected == std::vector<std::int64_t>({0, 1, 2, 3}));
   BOOST_CHECK_THROW(qwen4::qwen4QsaSelect({1, 0}, 1, 2, qsaKeys, 8, 0, 1),
+                    std::invalid_argument);
+  const auto mrope = qwen4::qwen4MropeFrequencies(1, 2, 3, 256, 64, 1e7, 11, 11, 10);
+  std::vector<float> ropeInput(256, 1.0F);
+  const auto rotated = qwen4::qwen4ApplyMrope(ropeInput, 1, 256, mrope);
+  BOOST_CHECK_CLOSE(rotated.at(0), -0.30116868F, 0.001);
+  BOOST_CHECK_CLOSE(rotated.at(32), 1.38177329F, 0.001);
+  BOOST_CHECK_CLOSE(rotated.at(64), 1.0F, 0.0001);
+  BOOST_CHECK_THROW(qwen4::qwen4MropeFrequencies(1, 2, 3, 0, 64, 1e7, 11, 11, 10),
                     std::invalid_argument);
 }
 
