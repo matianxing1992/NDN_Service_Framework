@@ -315,3 +315,9 @@ ORT 1.26 CPU toy 图（1 head/2D、8 keys、block 4、top1）得到 `[0,1,2,3]`�
 
 这是结构/接口连通性证据，不是独立数值参考；尚未接入 NDNSF DI 的角色计划和
 MiniNDN。
+
+## MoePartial / MoeShared custom op（2026-12-04）
+
+新增 `MoePartial`（router/routed partial 的 `[lo,hi)`）和 `MoeShared`（shared
+expert）两个 custom op。ORT 1.26 CPU 零权重 MoePartial toy 图输出 `0`；两者
+尚未组合成 TP 双 rank 图。

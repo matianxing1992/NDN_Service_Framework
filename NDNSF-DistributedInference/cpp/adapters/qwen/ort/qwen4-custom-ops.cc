@@ -674,6 +674,70 @@ struct QsaProjectOp : Ort::CustomOpBase<QsaProjectOp, QsaProjectKernel>
 private:
   const char* m_provider;
 };
+
+struct MoePartialKernel
+{
+  MoePartialKernel(const OrtApi&, const OrtKernelInfo*) {}
+  void Compute(OrtKernelContext* context) const
+  {
+    Ort::KernelContext ctx(context);
+    const auto config = ctx.GetInput(4);
+    const auto* c = config.GetTensorData<std::int64_t>();
+    if (c[0] != 8) throw std::runtime_error("Qwen4MoePartial config must contain eight integers");
+    const auto tokens=c[1], hiddenSize=c[2], intermediate=c[3], experts=c[4],
+               topK=c[5], lo=c[6], hi=c[7];
+    auto copy=[](const Ort::ConstValue& v,std::size_t n){const auto*p=v.GetTensorData<float>();return std::vector<float>(p,p+n);};
+    const auto hidden=copy(ctx.GetInput(0),tokens*hiddenSize);
+    const auto router=copy(ctx.GetInput(1),experts*hiddenSize);
+    const auto gateUp=copy(ctx.GetInput(2),experts*2*intermediate*hiddenSize);
+    const auto down=copy(ctx.GetInput(3),experts*hiddenSize*intermediate);
+    const auto routing=ndnsf::di::qwen4::qwen4MoeRoute(hidden,tokens,hiddenSize,experts,topK,router);
+    const auto result=ndnsf::di::qwen4::qwen4MoePartial(hidden,routing,tokens,hiddenSize,
+      intermediate,topK,gateUp,down,lo,hi);
+    std::vector<std::int64_t> shape{tokens,hiddenSize};
+    auto out=ctx.GetOutput(0,shape);std::copy(result.begin(),result.end(),out.GetTensorMutableData<float>());
+  }
+};
+struct MoePartialOp : Ort::CustomOpBase<MoePartialOp,MoePartialKernel>{
+  explicit MoePartialOp(const char* p):m_provider(p){}
+  void* CreateKernel(const OrtApi& api,const OrtKernelInfo* info)const{return new MoePartialKernel(api,info);}
+  const char* GetName()const{return "MoePartial";}
+  const char* GetExecutionProviderType()const{return m_provider;}
+  size_t GetInputTypeCount()const{return 5;}
+  ONNXTensorElementDataType GetInputType(size_t i)const{return i==4?ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64:ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;}
+  size_t GetOutputTypeCount()const{return 1;}
+  ONNXTensorElementDataType GetOutputType(size_t)const{return ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;}
+private: const char* m_provider;
+};
+struct MoeSharedKernel
+{
+  MoeSharedKernel(const OrtApi&, const OrtKernelInfo*) {}
+  void Compute(OrtKernelContext* context) const
+  {
+    Ort::KernelContext ctx(context);
+    const auto config=ctx.GetInput(5); const auto*c=config.GetTensorData<std::int64_t>();
+    if(c[0]!=5) throw std::runtime_error("Qwen4MoeShared config must contain five integers");
+    const auto tokens=c[1],hiddenSize=c[2],intermediate=c[3];
+    auto copy=[](const Ort::ConstValue& v,std::size_t n){const auto*p=v.GetTensorData<float>();return std::vector<float>(p,p+n);};
+    const auto hidden=copy(ctx.GetInput(0),tokens*hiddenSize);
+    const auto output=ndnsf::di::qwen4::qwen4MoeShared(hidden,tokens,hiddenSize,intermediate,
+      copy(ctx.GetInput(1),intermediate*hiddenSize),copy(ctx.GetInput(2),intermediate*hiddenSize),
+      copy(ctx.GetInput(3),hiddenSize*intermediate),copy(ctx.GetInput(4),hiddenSize));
+    std::vector<std::int64_t> shape{tokens,hiddenSize};
+    auto out=ctx.GetOutput(0,shape);std::copy(output.begin(),output.end(),out.GetTensorMutableData<float>());
+  }
+};
+struct MoeSharedOp : Ort::CustomOpBase<MoeSharedOp,MoeSharedKernel>{
+  explicit MoeSharedOp(const char* p):m_provider(p){}
+  void* CreateKernel(const OrtApi& api,const OrtKernelInfo* info)const{return new MoeSharedKernel(api,info);}
+  const char* GetName()const{return "MoeShared";}
+  const char* GetExecutionProviderType()const{return m_provider;}
+  size_t GetInputTypeCount()const{return 6;}
+  ONNXTensorElementDataType GetInputType(size_t i)const{return i==5?ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64:ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;}
+  size_t GetOutputTypeCount()const{return 1;}
+  ONNXTensorElementDataType GetOutputType(size_t)const{return ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;}
+private: const char* m_provider;
+};
 } // namespace
 
 extern "C" OrtStatus* ORT_API_CALL
@@ -693,6 +757,8 @@ RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
       static AttentionOp attention("CPUExecutionProvider");
       static QsaSelectOp qsa("CPUExecutionProvider");
       static QsaProjectOp qsaProject("CPUExecutionProvider");
+      static MoePartialOp moePartial("CPUExecutionProvider");
+      static MoeSharedOp moeShared("CPUExecutionProvider");
       Ort::CustomOpDomain result("ndnsf.qwen4");
       result.Add(&ngram);
       result.Add(&gather);
@@ -704,6 +770,8 @@ RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
       result.Add(&attention);
       result.Add(&qsa);
       result.Add(&qsaProject);
+      result.Add(&moePartial);
+      result.Add(&moeShared);
       return result;
     }();
     return ortApi->AddCustomOpDomain(options, domain);
