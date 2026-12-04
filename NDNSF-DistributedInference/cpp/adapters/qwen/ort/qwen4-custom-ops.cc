@@ -516,8 +516,13 @@ struct AttentionKernel
     weights.oProj = copy(ctx.GetInput(4), hiddenSize * queryWidth);
     weights.qNorm = copy(ctx.GetInput(5), headDim);
     weights.kNorm = copy(ctx.GetInput(6), headDim);
-    const auto cos = copy(ctx.GetInput(7), headDim);
-    const auto sin = copy(ctx.GetInput(8), headDim);
+    const auto cosCount = ctx.GetInput(7).GetTensorTypeAndShapeInfo().GetElementCount();
+    const auto sinCount = ctx.GetInput(8).GetTensorTypeAndShapeInfo().GetElementCount();
+    if (cosCount != sinCount || (cosCount != static_cast<std::size_t>(headDim) &&
+        cosCount % static_cast<std::size_t>(headDim) != 0))
+      throw std::runtime_error("Qwen4Attention rope shape");
+    const auto cos = copy(ctx.GetInput(7), cosCount);
+    const auto sin = copy(ctx.GetInput(8), sinCount);
     ndnsf::di::qwen4::AttentionState state;
     state.keys = copy(ctx.GetInput(9), ctx.GetInput(9).GetTensorTypeAndShapeInfo().GetElementCount());
     state.values = copy(ctx.GetInput(10), ctx.GetInput(10).GetTensorTypeAndShapeInfo().GetElementCount());
@@ -535,9 +540,15 @@ struct AttentionKernel
     std::vector<float> allOutputs(static_cast<std::size_t>(tokens * hiddenSize));
     for (std::int64_t token = 0; token < tokens; ++token) {
       const auto* offset = hiddenData + token * hiddenSize;
+      const auto ropeOffset = cosCount == static_cast<std::size_t>(headDim)
+        ? std::size_t{0} : static_cast<std::size_t>(token * headDim);
+      const std::vector<float> tokenCos(cos.begin() + ropeOffset,
+                                        cos.begin() + ropeOffset + headDim);
+      const std::vector<float> tokenSin(sin.begin() + ropeOffset,
+                                        sin.begin() + ropeOffset + headDim);
       const auto result = ndnsf::di::qwen4::qwen4AttentionStep(
         std::vector<float>(offset, offset + hiddenSize), weights, state, hiddenSize,
-        heads, kvHeads, headDim, cos, sin, selected);
+        heads, kvHeads, headDim, tokenCos, tokenSin, selected);
       std::copy(result.output.begin(), result.output.end(),
                 allOutputs.begin() + token * hiddenSize);
       state = result.state;

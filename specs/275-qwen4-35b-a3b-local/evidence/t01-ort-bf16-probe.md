@@ -963,3 +963,12 @@ tiny Qwen4 layer3 attention、T=2 prefill、因果 mask、恒等 RoPE：
 - PyTorch vs custom op maxabs `5.59e-9`，通过。
 
 逐 token M-RoPE（每个位置不同 cos/sin）仍未在图输入中表达；当前测试用恒等 RoPE。
+
+## prefill 逐 token M-RoPE（2026-12-04）
+
+`AttentionKernel` 现在接受 `[T,head_dim]` 的 cos/sin，并在逐 token 循环中按 token
+位置切片；T=1 仍接受 `[head_dim]`。
+
+tiny Qwen4 T=2 prefill、随机逐 token cos/sin 对比 PyTorch：
+
+- maxabs `5.59e-9`，通过。
