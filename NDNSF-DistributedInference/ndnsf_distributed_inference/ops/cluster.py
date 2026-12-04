@@ -406,6 +406,10 @@ def _native_launch(config, actor, directory, state, *, visible_devices=None, rep
     else:
         if 'core-work-timeout-ms' in params:
             env['NDNSF_REQUEST_LARGE_FETCH_TIMEOUT_MS'] = str(params.pop('core-work-timeout-ms'))
+        custom = params.pop('custom-ops', None)
+        if custom is not None:
+            env['NDNSF_DI_CUSTOM_OPS_LIBRARY'] = custom['library']
+            env['NDNSF_DI_CUSTOM_OPS_LIBRARY_SHA256'] = custom['sha256']
         if not {'grant-authority-public-key', 'recipient-key-map'} <= params.keys():
             raise ClusterError('Provider requires grant-authority-public-key and recipient-key-map')
         env['SPEC181_GRANT_AUTHORITY_PUBLIC_KEY'] = params.pop('grant-authority-public-key')

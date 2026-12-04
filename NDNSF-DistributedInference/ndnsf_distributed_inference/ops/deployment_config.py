@@ -941,7 +941,18 @@ def _translate_native(config, by_kind, resolve):
                 "enable-admission-lease", "require-execution-lease", "execution-policy", "admission-lease-ttl-ms",
                 "grant-authority-public-key", "recipient-key-map", "repo-fetch-timeout-ms",
                 "assembly-timeout-ms", "core-work-timeout-ms", "core-svs-periodic-sync-ms",
-                "conversation-retention-ms", "kv-handoff-config"})
+                "conversation-retention-ms", "kv-handoff-config", "custom-ops"})
+            if "custom-ops" in parameters:
+                field = "provider.parameters.custom-ops"
+                if not local:
+                    _fail(field, "requires an installed local Provider")
+                custom = _object(parameters["custom-ops"], field,
+                                 {"library", "sha256"}, {"library", "sha256"})
+                library = resolve(custom["library"], field + ".library", exists=True)
+                expected = _string(custom["sha256"], field + ".sha256")
+                if not DIGEST.fullmatch(expected):
+                    _fail(field + ".sha256", "expected sha256 digest")
+                custom["library"] = library
             if "core-work-timeout-ms" in parameters:
                 field = "provider.parameters.core-work-timeout-ms"
                 work_timeout = _integer(parameters["core-work-timeout-ms"], field, minimum=100)
@@ -1518,6 +1529,19 @@ def _check_installed_files(release, ledger, by_kind, *, image_root=None, extra_p
                 not os.access(path, os.R_OK) or
                 stat.S_IMODE(path.stat().st_mode) != installed.get("mode")):
             _fail("release.manifest", "installed library identity mismatch: " + library)
+    for provider in by_kind["provider"]:
+        custom = provider.get("parameters", {}).get("custom-ops")
+        if custom is None:
+            continue
+        library = Path(custom["library"])
+        installed = ledger["files"].get(str(library), {}).get("installed", {})
+        field = "provider.parameters.custom-ops"
+        if (installed.get("kind") != "file" or prefix not in library.parents or
+                not library.is_file() or stat.S_IMODE(library.stat().st_mode) != installed.get("mode")):
+            _fail(field + ".library", "custom operator library is outside the installed release")
+        if (installed.get("sha256") != custom["sha256"][7:] or
+                _digest_file(library) != custom["sha256"][7:]):
+            _fail(field + ".sha256", "custom operator library digest mismatch")
 
 
 def check_deployment(path):

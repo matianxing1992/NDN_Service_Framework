@@ -5740,7 +5740,23 @@ BOOST_AUTO_TEST_CASE(NativeEpochCoordinatorKeepsDecodeStateProviderLocal)
   BOOST_CHECK_EQUAL(state.pinnedEntries, 0);
   BOOST_CHECK_EQUAL(state.candidates, 0);
   BOOST_CHECK_EQUAL(state.cleanups, 1);
-  BOOST_REQUIRE_EQUAL(io->publishedNames.size(), 4);
+  BOOST_REQUIRE_EQUAL(io->publishedNames.size(), 5);
+  const auto terminalRole = roleSpecFor(
+    plan, runnerSpec.role, "session-a", assignment, "/provider/A", 2);
+  const auto terminalEdge = std::find_if(
+    terminalRole.outputs.begin(), terminalRole.outputs.end(), [] (const auto& edge) {
+      return edge.operationKind == "ACTIVATION";
+    });
+  BOOST_REQUIRE(terminalEdge != terminalRole.outputs.end());
+  BOOST_CHECK_EQUAL(io->publishedNames.back(), terminalEdge->plannedDataName);
+  const auto terminal = io->available.find("session-a|" + terminalEdge->plannedDataName);
+  BOOST_REQUIRE(terminal != io->available.end());
+  const auto marker = decodeTensorBundle(terminal->second.payload);
+  BOOST_REQUIRE_EQUAL(marker.size(), 1);
+  BOOST_CHECK_EQUAL(marker.front().name, "__ndnsf_epoch_terminal");
+  BOOST_CHECK(marker.front().elementType == TensorElementType::Bool);
+  BOOST_CHECK(marker.front().shape == std::vector<std::int64_t>{1});
+  BOOST_CHECK(marker.front().payload == std::vector<std::uint8_t>{1});
   for (const auto& name : io->publishedNames) {
     BOOST_CHECK(name.find("attention_kv") == std::string::npos);
     BOOST_CHECK(name.find("provider_decode_state") == std::string::npos);

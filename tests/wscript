@@ -2735,6 +2735,21 @@ def build(bld):
                     use='ndnsf-distributed-inference ' + di_integration_use,
                     install_path='${PREFIX}/libexec/ndnsf-tests')
 
+    if 'di' in bld.env.NDNSF_COMPONENTS and bld.env.HAVE_ONNXRUNTIME_CPP:
+        bld.program(target='../qwen4-ep2-oracle', name='qwen4-ep2-oracle',
+                    source=['integration-tests/qwen4-ep2-oracle.cpp'],
+                    use='ONNX ONNXRUNTIME PROTOBUF',
+                    cxxflags=['-std=c++17'],
+                    install_path=None)
+        bld.program(target='../qwen4-toy-catalog', name='qwen4-toy-catalog',
+                    source=['integration-tests/qwen4-toy-catalog.cpp'],
+                    includes=framework_includes, use='ndnsf-distributed-inference ONNX PROTOBUF',
+                    cxxflags=['-std=c++17'], install_path=None)
+        bld.program(target='../qwen4-toy-stack-oracle', name='qwen4-toy-stack-oracle',
+                    source=['integration-tests/qwen4-toy-stack-oracle.cpp'],
+                    includes=framework_includes, use='ONNX ONNXRUNTIME PROTOBUF',
+                    cxxflags=['-std=c++17'], install_path=None)
+
     tests_share = '${PREFIX}/share/ndnsf/tests'
     bld.install_files(tests_share, 'run-checks.py', chmod=0o755)
     driver_names = (['run-spec182-native-grant-process.py',

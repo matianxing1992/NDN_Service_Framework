@@ -1,5 +1,7 @@
 import onnx, struct, sys, random
+from pathlib import Path
 LAYER=int(sys.argv[1]) if len(sys.argv)>1 else 0
+OUTPUT_DIR = Path(sys.argv[2]) if len(sys.argv) > 2 else Path("/tmp")
 from onnx import helper, TensorProto
 H=64;S=4;C=H*S;LOW=16
 GDN_KH=4;GDN_VH=8;GDN_KD=4;GDN_VD=4;GDN_CONV=GP=2*GDN_KH*GDN_KD+GDN_VH*GDN_VD
@@ -8,7 +10,10 @@ nodes=[];inits=[]
 def f(n,shape):
  k=1
  for d in shape:k*=d
- inits.append(helper.make_tensor(n,TensorProto.FLOAT,shape,[random.Random(1234+k).uniform(-0.01,0.01) for _ in range(k)]));return n
+ rng = random.Random("spec275/qwen4-toy/" + n)
+ inits.append(helper.make_tensor(n, TensorProto.FLOAT, shape,
+                                  [rng.uniform(-0.01, 0.01) for _ in range(k)]))
+ return n
 def i(n,v):inits.append(helper.make_tensor(n,TensorProto.INT64,[len(v)],v));return n
 def bf(n,shape,words):
  t=onnx.TensorProto();t.name=n;t.data_type=TensorProto.BFLOAT16;t.dims.extend(shape);t.raw_data=b''.join(struct.pack('<H',w) for w in words);inits.append(t);return n
@@ -39,7 +44,10 @@ nr=pre('r_'); nr += [helper.make_node('MoeExpertPartial',['r_mix2','mr','mgu','m
 # post graph separately: takes h1, inj2, moe
 # build models helper
 def build(nodes, inputs, outputs, name):
- g=helper.make_graph(nodes,name,inputs,outputs,inits);m=helper.make_model(g,opset_imports=[helper.make_opsetid('',17),helper.make_opsetid('ndnsf.qwen4',1)]);onnx.save(m,f'/tmp/{name}_{LAYER}.onnx');print(name,len(nodes))
+ g=helper.make_graph(nodes,name,inputs,outputs,inits)
+ m=helper.make_model(g,opset_imports=[helper.make_opsetid('',17),helper.make_opsetid('ndnsf.qwen4',1)])
+ onnx.save(m, OUTPUT_DIR / f"{name}_{LAYER}.onnx")
+ print(name,len(nodes))
 hidden=helper.make_tensor_value_info('hidden',TensorProto.FLOAT,[1,S,H]); ids=helper.make_tensor_value_info('ids',TensorProto.INT64,[16])
 build(nf,[hidden,ids],[helper.make_tensor_value_info('f_out',TensorProto.FLOAT,[1,S,H])],'toy_tp_full')
 build(nr,[hidden,ids],[helper.make_tensor_value_info('r_part',TensorProto.FLOAT,[1,H]),helper.make_tensor_value_info('r_shared',TensorProto.FLOAT,[1,H]),helper.make_tensor_value_info('r_h1',TensorProto.FLOAT,[1,S,H]),helper.make_tensor_value_info('r_inj2',TensorProto.FLOAT,[1,S])],'toy_tp_rank0')

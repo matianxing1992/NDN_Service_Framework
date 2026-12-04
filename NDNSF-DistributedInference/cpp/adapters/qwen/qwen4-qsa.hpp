@@ -12,11 +12,12 @@ qwen4QsaSelect(const std::vector<float>& query, std::int64_t queryHeads,
                std::int64_t headDim, const std::vector<float>& rawKeys,
                std::int64_t tokens, std::int64_t blockSize, std::int64_t blockTopK);
 
-/** Per-query causal QSA mask [tokens,tokens] as int64 0/1. */
+/** Per-query causal mask [queryTokens,keyTokens], with cached keys before new keys. */
 std::vector<std::int64_t>
 qwen4QsaSelectRopeMask(const std::vector<float>& query, std::int64_t queryHeads,
                        std::int64_t headDim, const std::vector<float>& rawKeys,
-                       std::int64_t tokens, const std::vector<float>& keyNorm,
+                       std::int64_t queryTokens, std::int64_t keyTokens,
+                       const std::vector<float>& keyNorm,
                        const std::vector<float>& cos, const std::vector<float>& sin,
                        std::int64_t blockSize, std::int64_t blockTopK);
 

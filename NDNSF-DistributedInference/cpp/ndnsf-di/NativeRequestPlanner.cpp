@@ -1,6 +1,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-catalog.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-model.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-expert-plan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-cancellation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-generation-feedback.hpp"
@@ -2134,6 +2135,10 @@ NativePlannedRequest planNativeRequestImpl(
           throw std::invalid_argument(std::string("deepseek generation state contract: ") +
                                       error.what());
         }
+      }
+      else if (execution.plannerKind == "native-qwen4-expert" ||
+               execution.plannerKind == "native-qwen4-pipeline") {
+        qwen4::validateQwen4ExpertGenerationState(candidate, generation);
       }
       // C6: one feedback edge per receiving unit, each bound to its own consumer
       // and its own operation index. Reusing the owner's bundle for the peer would

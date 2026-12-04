@@ -13,6 +13,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativePhaseTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/RuntimeTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-entry-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 
 #include <stdexcept>
@@ -1682,13 +1683,15 @@ public:
     }
     const auto positionPolicy = metadataValue(
       spec, {"positionInputPolicy", "position_input_policy"});
-    const bool graphDeclaresCausalPositions = std::any_of(
+    // Explicit CALL inputs are supplied by admitted step slots. A tensor named
+    // position_ids can be a pipeline value that must reach ORT unchanged.
+    const bool needsCausalPositions = std::any_of(
       contract.inputNames.begin(), contract.inputNames.end(),
-      [] (const std::string& name) {
-        return name == "attention_mask" || name == "position_ids" ||
-               name == "cache_position";
+      [&spec] (const std::string& name) {
+        return (name == "attention_mask" || name == "position_ids" || name == "cache_position") &&
+               (!spec.entryContract || spec.entryContract->inputSlotByGraphName.count(name) == 0);
       });
-    if (graphDeclaresCausalPositions && positionPolicy.empty()) {
+    if (needsCausalPositions && positionPolicy.empty()) {
       throw std::invalid_argument(
         "stateful ONNX graph requires an adapter-certified position input policy");
     }

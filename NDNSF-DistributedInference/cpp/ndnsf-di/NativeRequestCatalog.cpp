@@ -11,6 +11,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-kernel-admission.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/NativeQwenPlanner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-split.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-expert-plan.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/wan/wan-preparation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/FixedAssignmentWork.hpp"
@@ -42,12 +43,12 @@ NativeRequestCatalog::usesLocalGguf(const NativeJson& configuration)
 namespace {
 enum class CatalogRoute { QWEN, LLAMA, ONNX_SOURCE, AUTOMATIC, DEEPSEEK_V41 };
 
-class PreparedGgufPipelineSplit final : public NativeModelSplitStrategy,
-                                        public CooperativeModelSplitStrategy
+class PreparedCatalogSplit final : public NativeModelSplitStrategy,
+                                   public CooperativeModelSplitStrategy
 {
 public:
-  explicit PreparedGgufPipelineSplit(NativeSplitCandidate candidate)
-    : m_candidate(std::move(candidate))
+  PreparedCatalogSplit(NativeSplitCandidate candidate, const char* mismatch)
+    : m_candidate(std::move(candidate)), m_mismatch(mismatch)
   {
   }
 
@@ -60,7 +61,7 @@ public:
     budget.validate();
     if (model.canonicalJson() != m_candidate.model.canonicalJson() ||
         graph.graphDigest != m_candidate.graphDigest)
-      throw std::invalid_argument("DI_GGUF_PIPELINE_CATALOG_CANDIDATE_MISMATCH");
+      throw std::invalid_argument(m_mismatch);
     m_candidate.validate(graph);
     return {m_candidate};
   }
@@ -77,6 +78,7 @@ public:
 
 private:
   NativeSplitCandidate m_candidate;
+  const char* m_mismatch;
 };
 
 CatalogRoute
@@ -652,7 +654,8 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       new const NativeCanonicalPreparationCatalog(result.model, layout.candidate.candidateDigest,
         layout.roles, std::move(layout.recipeDigest),
         root.at("max_payload_bytes").get<std::size_t>()));
-    const auto splitter = std::make_shared<PreparedGgufPipelineSplit>(layout.candidate);
+    const auto splitter = std::make_shared<PreparedCatalogSplit>(
+      layout.candidate, "DI_GGUF_PIPELINE_CATALOG_CANDIDATE_MISMATCH");
     result.splitter = splitter;
     result.cooperativeSplitter = splitter;
     std::vector<NativePreparedPlanningCandidate> candidates;
@@ -699,6 +702,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     throw std::invalid_argument("tensor layout preflight requires ONNX_SOURCE");
   const bool canonicalSteps = route == CatalogRoute::ONNX_SOURCE &&
     split.contains("step_template_v2");
+  const bool qwen4ExpertSteps = canonicalSteps && model.descriptor.adapterId == "qwen4";
   const bool physicalDeepSeekRanks = root.contains("rank_source");
   if (physicalDeepSeekRanks &&
       (route != CatalogRoute::DEEPSEEK_V41 || quantized || model.descriptor.precision != "fp32"))
@@ -892,6 +896,40 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       model.descriptor, model.descriptor.sourceRevision, entry.recipe.maxNodes);
     result.cooperativeSplitter = transformerStrategy;
     result.splitter = transformerStrategy;
+  }
+  else if (qwen4ExpertSteps) {
+    if (referenceOnly || model.descriptor.modelFormat != "onnx")
+      throw std::invalid_argument("QWEN4_EP_PLAN: canonical ONNX source is required");
+    const auto graphWork = detail::nativePhaseStarted();
+    entry.sourceGraphInspection = inspectNativeOnnxPlanningGraph(source, model.descriptor, control);
+    const auto& inspection = *entry.sourceGraphInspection;
+    model.graph = inspection.graph;
+    model.canonicalInitializerDigest = inspection.canonicalIdentity.initializerDigest;
+    NativeCanonicalRolePreparer::NodeMap mapping;
+    for (const auto& [name, index] : inspection.canonicalNodeIndices)
+      mapping.emplace(name, std::vector<std::uint64_t>{index});
+    if (!entry.nodes.empty() && entry.nodes != mapping)
+      throw std::invalid_argument("QWEN4_EP_PLAN: canonical node mapping differs from the source");
+    entry.nodes = std::move(mapping);
+    const auto preparationId = "/NDNSF/DI/PREPARE/" + model.canonicalSourceDigest.substr(7);
+    detail::logNativeWorkPhase(preparationId, "catalog-graph-inspection", graphWork);
+    const NativeRequestControl planningControl{
+      preparationId, 1, control.deadline,
+      [&control] { control.requireActive(); return false; }};
+    auto plan = nativeCanonicalOnnxStepPlanFromJson(split.at("step_template_v2"),
+                                                    split.at("dependencies"));
+    plan.serviceName = split.at("service_name").get<std::string>();
+    auto resources = resourceProfilesFromCatalog(split, plan.roles, model.descriptor.adapter.backends);
+    const NativeStateTensorMapping states{root.at("state_inputs").get<NativeStateTensorMapping::Roles>(),
+                                         root.at("state_outputs").get<NativeStateTensorMapping::Roles>()};
+    const auto candidateWork = detail::nativePhaseStarted();
+    auto candidate = qwen4::bindQwen4ExpertPlan(model, inspection, source, std::move(plan), states,
+                                              std::move(resources), planningControl);
+    detail::logNativeWorkPhase(preparationId, "catalog-split-candidate", candidateWork);
+    auto strategy = std::make_shared<PreparedCatalogSplit>(
+      std::move(candidate), "QWEN4_EP_PLAN: candidate model or graph mismatch");
+    result.cooperativeSplitter = strategy;
+    result.splitter = std::move(strategy);
   }
   else if (canonicalSteps) {
     if (model.descriptor.modelFormat != "onnx" || model.descriptor.adapterId != "wan" ||
@@ -1397,7 +1435,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     // C6: the DeepSeek route publishes the same prepared graph facts as the
     // source-defined and canonical-step routes so a source-free reopen can
     // rebuild its layout/candidate without the original ONNX bytes.
-    if (sourceDefined || canonicalSteps || route == CatalogRoute::DEEPSEEK_V41)
+    if (sourceDefined || (canonicalSteps && !qwen4ExpertSteps) || route == CatalogRoute::DEEPSEEK_V41)
       source.preparedMetadataJson = encodeNativePreparedOnnxMetadata(
         model, *entry.sourceGraphInspection, nullptr, control);
     else if (route == CatalogRoute::AUTOMATIC) {
@@ -1472,7 +1510,8 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   const auto materialWork = detail::nativePhaseStarted();
   result.preparation = std::make_shared<const NativeCanonicalPreparationCatalog>(
     std::move(entries), control,
-    sourceDefined ? NativeStateContractBinding::SOURCE : NativeStateContractBinding::DECLARED);
+    sourceDefined || qwen4ExpertSteps ? NativeStateContractBinding::SOURCE :
+                                      NativeStateContractBinding::DECLARED);
   if (deepseekLayout) {
     // C15: carry the sealed kernel ABI's custom domains into the candidate so
     // every expanded role and Provider session knows which library it needs.
@@ -1660,7 +1699,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   std::vector<NativeSplitCandidate> selectedCandidates =
     route == CatalogRoute::AUTOMATIC && enumerated.size() > 1 ?
       std::vector<NativeSplitCandidate>{enumerated.front()} : enumerated;
-  if (route == CatalogRoute::ONNX_SOURCE &&
+  if (route == CatalogRoute::ONNX_SOURCE && !qwen4ExpertSteps &&
       (!result.stateMapping.inputs.empty() || !result.stateMapping.outputs.empty())) {
     const auto findContract = [](const std::vector<NativeTensorContract>& contracts,
                                  const std::string& name) -> const NativeTensorContract* {
@@ -1725,6 +1764,8 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
           result.model, candidate, result.stateMapping, planningControl)
       : std::move(candidate);
     auto roles = result.preparation->prepareRoles(result.model, bound, planningControl);
+    if (qwen4ExpertSteps)
+      NativeRequestPreparation::validateRoles(result.model, bound, roles);
     if (route == CatalogRoute::DEEPSEEK_V41 && !physicalDeepSeekRanks) {
       // C4/C5: seal the facts-derived state contract and the V2 per-role step
       // plan into the prepared receipt.  The plan is part of the candidate

@@ -15,9 +15,10 @@ qwen4MoeRoute(const std::vector<float>& hidden, std::int64_t tokens,
               const std::vector<float>& weight)
 {
   if (tokens <= 0 || hiddenSize <= 0 || experts <= 0 || topK <= 0 || topK > experts ||
+      std::max(tokens, experts) > std::numeric_limits<std::int64_t>::max() / hiddenSize ||
+      tokens > std::numeric_limits<std::int64_t>::max() / topK ||
       hidden.size() != static_cast<std::size_t>(tokens * hiddenSize) ||
-      weight.size() != static_cast<std::size_t>(experts * hiddenSize) ||
-      experts > std::numeric_limits<std::int64_t>::max() / hiddenSize)
+      weight.size() != static_cast<std::size_t>(experts * hiddenSize))
     throw std::invalid_argument("QWEN4_MOE_ROUTER");
   MoeRouting result;
   result.indices.resize(static_cast<std::size_t>(tokens * topK));
@@ -346,24 +347,27 @@ qwen4MoeExpertPartialBf16Local(const std::vector<float>& hidden,
                                const MoeRouting& routing, std::int64_t tokens,
                                std::int64_t hiddenSize, std::int64_t intermediate,
                                std::int64_t topK,
-                               const std::vector<std::uint16_t>& gateUp,
-                               const std::vector<std::uint16_t>& down,
+                               ndn::span<const std::uint8_t> gateUp,
+                               ndn::span<const std::uint8_t> down,
                                std::int64_t localExperts, std::int64_t globalOffset,
                                std::int64_t globalBegin, std::int64_t globalEnd)
 {
+  constexpr auto maxExtent = std::numeric_limits<std::int64_t>::max();
   if (tokens <= 0 || hiddenSize <= 0 || intermediate <= 0 || topK <= 0 ||
       localExperts <= 0 || globalOffset < 0 || globalBegin < globalOffset ||
-      globalEnd <= globalBegin || globalBegin < globalOffset ||
-      globalEnd > globalOffset + localExperts ||
+      globalEnd <= globalBegin || globalEnd - globalOffset > localExperts ||
+      tokens > maxExtent / hiddenSize || tokens > maxExtent / topK ||
+      hiddenSize > maxExtent / intermediate ||
+      localExperts > maxExtent / (hiddenSize * intermediate) / 4 ||
       hidden.size() != static_cast<std::size_t>(tokens * hiddenSize) ||
       routing.indices.size() != static_cast<std::size_t>(tokens * topK) ||
       routing.weights.size() != routing.indices.size() ||
-      gateUp.size() != static_cast<std::size_t>(localExperts * 2 * intermediate * hiddenSize) ||
-      down.size() != static_cast<std::size_t>(localExperts * hiddenSize * intermediate))
+      gateUp.size() != static_cast<std::size_t>(localExperts * 4 * intermediate * hiddenSize) ||
+      down.size() != gateUp.size() / 2)
     throw std::invalid_argument("QWEN4_MOE_EXPERT_PARTIAL_BF16_LOCAL");
-  const auto experts = routing.indices.empty() ? 0 : routing.indices.size() / topK;
-  (void)experts;
-  const auto toFloat = [] (std::uint16_t bits) {
+  const auto toFloat = [] (ndn::span<const std::uint8_t> weights, std::size_t index) {
+    std::uint16_t bits;
+    std::memcpy(&bits, weights.data() + sizeof(bits) * index, sizeof(bits));
     const auto wide = static_cast<std::uint32_t>(bits) << 16;
     float value = 0;
     std::memcpy(&value, &wide, sizeof(value));
@@ -387,8 +391,8 @@ qwen4MoeExpertPartialBf16Local(const std::vector<float>& hidden,
             (expert * 2 * intermediate + channel) * hiddenSize + column);
           const auto upIndex = static_cast<std::size_t>(
             (expert * 2 * intermediate + intermediate + channel) * hiddenSize + column);
-          gate += static_cast<double>(input) * toFloat(gateUp[gateIndex]);
-          up += static_cast<double>(input) * toFloat(gateUp[upIndex]);
+          gate += static_cast<double>(input) * toFloat(gateUp, gateIndex);
+          up += static_cast<double>(input) * toFloat(gateUp, upIndex);
         }
         const auto activated = static_cast<float>(gate) /
           (1.0F + std::exp(-static_cast<float>(gate))) * static_cast<float>(up);
@@ -396,7 +400,7 @@ qwen4MoeExpertPartialBf16Local(const std::vector<float>& hidden,
           const auto downIndex = static_cast<std::size_t>(
             (expert * hiddenSize + column) * intermediate + channel);
           output[static_cast<std::size_t>(token * hiddenSize + column)] +=
-            weight * activated * toFloat(down[downIndex]);
+            weight * activated * toFloat(down, downIndex);
         }
       }
     }

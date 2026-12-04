@@ -141,18 +141,36 @@ struct PleLayerKernel
     const auto ids = ctx.GetInput(1);
     const auto table = ctx.GetInput(2);
     const auto config = ctx.GetInput(10);
-    if (hidden.GetTensorTypeAndShapeInfo().GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+    const auto hiddenInfo = hidden.GetTensorTypeAndShapeInfo();
+    const auto configInfo = config.GetTensorTypeAndShapeInfo();
+    if (hiddenInfo.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
         ids.GetTensorTypeAndShapeInfo().GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 ||
-        table.GetTensorTypeAndShapeInfo().GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 ||
-        config.GetTensorTypeAndShapeInfo().GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)
+        table.GetTensorTypeAndShapeInfo().GetElementType() !=
+          ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 ||
+        configInfo.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 ||
+        configInfo.GetElementCount() != 3)
       throw std::runtime_error("Qwen4PleLayer input types");
     const auto* configData = config.GetTensorData<std::int64_t>();
-    const auto tokens = configData[0];
     const auto streams = configData[1];
     const auto hiddenSize = configData[2];
-    const auto columns = table.GetTensorTypeAndShapeInfo().GetShape()[1];
+    const auto hiddenShape = hiddenInfo.GetShape();
+    const auto tableShape = table.GetTensorTypeAndShapeInfo().GetShape();
+    const auto limit = std::numeric_limits<std::int64_t>::max();
+    if (streams <= 0 || hiddenSize <= 0 || streams > limit / hiddenSize ||
+        tableShape.size() != 2 || tableShape[0] <= 0 || tableShape[1] <= 0 ||
+        tableShape[1] > limit / 16)
+      throw std::runtime_error("Qwen4PleLayer geometry");
+    const auto columns = tableShape[1];
     const auto channels = streams * hiddenSize;
     const auto embed = 16 * columns;
+    const auto tokens = configData[0] == 0 && !hiddenShape.empty() ? hiddenShape[0] : configData[0];
+    if (tokens <= 0 || tokens > limit / channels || tokens > limit / embed ||
+        channels > limit / embed || channels > limit / 9 ||
+        (configData[0] == 0 &&
+         hiddenShape != std::vector<std::int64_t>{tokens, streams, hiddenSize}) ||
+        hiddenInfo.GetElementCount() != static_cast<std::size_t>(tokens * channels) ||
+        ids.GetTensorTypeAndShapeInfo().GetElementCount() != static_cast<std::size_t>(tokens * 16))
+      throw std::runtime_error("Qwen4PleLayer tensor shape");
     const auto* hiddenData = hidden.GetTensorData<float>();
     const auto* idData = ids.GetTensorData<std::int64_t>();
     const auto* tableData = table.GetTensorData<std::uint16_t>();
@@ -174,7 +192,7 @@ struct PleLayerKernel
     std::vector<float> nextState;
     const auto result = ndnsf::di::qwen4::qwen4PleLayer(
       std::vector<float>(hiddenData, hiddenData + tokens * channels), tokenIds,
-      {tableData, table.GetTensorTypeAndShapeInfo().GetShape()[0], columns}, tokens,
+      {tableData, tableShape[0], columns}, tokens,
       streams, hiddenSize, weights, 1e-6F, convState, convWeight, &nextState);
     std::vector<std::int64_t> outputShape{tokens, streams, hiddenSize};
     auto output = ctx.GetOutput(0, outputShape);
@@ -211,6 +229,25 @@ private:
   const char* m_provider;
 };
 
+std::int64_t
+readHcTokenCount(const Ort::ConstValue& hidden, std::int64_t configuredTokens,
+                 std::int64_t streams, std::int64_t hiddenSize)
+{
+  constexpr auto maxExtent = std::numeric_limits<std::int64_t>::max();
+  if (configuredTokens < 0 || streams <= 0 || hiddenSize <= 0 || streams > maxExtent / hiddenSize)
+    throw std::runtime_error("Qwen4 hyper-connection config geometry");
+  const auto info = hidden.GetTensorTypeAndShapeInfo();
+  const auto channels = streams * hiddenSize;
+  const auto count = info.GetElementCount();
+  if (count == 0 || count % channels != 0 || count > static_cast<std::size_t>(maxExtent))
+    throw std::runtime_error("Qwen4 hyper-connection input size");
+  const auto tokens = static_cast<std::int64_t>(count / channels);
+  if (configuredTokens != 0 ? configuredTokens != tokens :
+      info.GetShape() != std::vector<std::int64_t>{tokens, streams, hiddenSize})
+    throw std::runtime_error("Qwen4 hyper-connection input shape");
+  return tokens;
+}
+
 struct HcMixKernel
 {
   HcMixKernel(const OrtApi&, const OrtKernelInfo*) {}
@@ -220,14 +257,19 @@ struct HcMixKernel
     Ort::KernelContext ctx(context);
     const auto hidden = ctx.GetInput(0);
     const auto config = ctx.GetInput(6);
+    if (config.GetTensorTypeAndShapeInfo().GetElementCount() != 5)
+      throw std::runtime_error("Qwen4HcMix config length");
     const auto* configData = config.GetTensorData<std::int64_t>();
     if (configData[0] != 5)
       throw std::runtime_error("Qwen4HcMix config must contain five integers");
-    const auto tokens = configData[1];
     const auto streams = configData[2];
     const auto hiddenSize = configData[3];
     const auto lowrank = configData[4];
+    const auto tokens = readHcTokenCount(hidden, configData[1], streams, hiddenSize);
     const auto channels = streams * hiddenSize;
+    if (lowrank <= 0 || std::max(lowrank, streams) >
+        std::numeric_limits<std::int64_t>::max() / channels)
+      throw std::runtime_error("Qwen4HcMix config geometry");
     auto copy = [](const Ort::ConstValue& value, std::size_t count) {
       if (value.GetTensorTypeAndShapeInfo().GetElementCount() != count)
         throw std::runtime_error("Qwen4 tensor size mismatch");
@@ -449,20 +491,23 @@ struct HcExpandKernel
   void Compute(OrtKernelContext* context) const
   {
     Ort::KernelContext ctx(context);
+    const auto hidden = ctx.GetInput(0);
     const auto config = ctx.GetInput(3);
+    if (config.GetTensorTypeAndShapeInfo().GetElementCount() != 4)
+      throw std::runtime_error("Qwen4HcExpand config length");
     const auto* configData = config.GetTensorData<std::int64_t>();
     if (configData[0] != 4)
       throw std::runtime_error("Qwen4HcExpand config must contain four integers");
-    const auto tokens = configData[1];
     const auto streams = configData[2];
     const auto hiddenSize = configData[3];
+    const auto tokens = readHcTokenCount(hidden, configData[1], streams, hiddenSize);
     auto copy = [](const Ort::ConstValue& value, std::size_t count) {
       if (value.GetTensorTypeAndShapeInfo().GetElementCount() != count)
         throw std::runtime_error("Qwen4 tensor size mismatch");
       const auto* data = value.GetTensorData<float>();
       return std::vector<float>(data, data + count);
     };
-    const auto hyper = copy(ctx.GetInput(0), tokens * streams * hiddenSize);
+    const auto hyper = copy(hidden, tokens * streams * hiddenSize);
     const auto sublayer = copy(ctx.GetInput(1), tokens * hiddenSize);
     const auto injection = copy(ctx.GetInput(2), tokens * streams);
     const auto output = ndnsf::di::qwen4::qwen4HcExpand(hyper, sublayer, injection,
@@ -506,16 +551,25 @@ struct AttentionKernel
   {
     Ort::KernelContext ctx(context);
     const auto config = ctx.GetInput(12);
-    const auto* configData = config.GetTensorData<std::int64_t>();
-    if (configData[0] != 5)
+    if (config.GetTensorTypeAndShapeInfo().GetElementCount() != 5)
       throw std::runtime_error("Qwen4Attention config must contain five integers");
+    const auto* configData = config.GetTensorData<std::int64_t>();
     const auto hiddenSize = configData[1];
     const auto heads = configData[2];
     const auto kvHeads = configData[3];
     const auto headDim = configData[4];
+    if (configData[0] != 5 || hiddenSize <= 0 || heads <= 0 || kvHeads <= 0 ||
+        headDim <= 0 || heads % kvHeads != 0)
+      throw std::runtime_error("Qwen4Attention config geometry");
+    const auto* hiddenData = ctx.GetInput(0).GetTensorData<float>();
+    const auto elementCount = ctx.GetInput(0).GetTensorTypeAndShapeInfo().GetElementCount();
+    if (elementCount == 0 || elementCount % hiddenSize != 0)
+      throw std::runtime_error("Qwen4Attention hidden size");
+    const auto tokens = static_cast<std::int64_t>(elementCount / hiddenSize);
     auto copy = [](const Ort::ConstValue& value, std::size_t count) {
       if (value.GetTensorTypeAndShapeInfo().GetElementCount() != count)
         throw std::runtime_error("Qwen4 tensor size mismatch");
+      if (count == 0) return std::vector<float>{};
       const auto* data = value.GetTensorData<float>();
       return std::vector<float>(data, data + count);
     };
@@ -528,42 +582,59 @@ struct AttentionKernel
     weights.oProj = copy(ctx.GetInput(4), hiddenSize * queryWidth);
     weights.qNorm = copy(ctx.GetInput(5), headDim);
     weights.kNorm = copy(ctx.GetInput(6), headDim);
-    const auto cosCount = ctx.GetInput(7).GetTensorTypeAndShapeInfo().GetElementCount();
-    const auto sinCount = ctx.GetInput(8).GetTensorTypeAndShapeInfo().GetElementCount();
-    if (cosCount != sinCount || (cosCount != static_cast<std::size_t>(headDim) &&
-        cosCount % static_cast<std::size_t>(headDim) != 0))
+    const auto cosInfo = ctx.GetInput(7).GetTensorTypeAndShapeInfo();
+    const auto sinInfo = ctx.GetInput(8).GetTensorTypeAndShapeInfo();
+    const auto cosCount = cosInfo.GetElementCount();
+    const auto cosShape = cosInfo.GetShape();
+    const bool perToken = cosShape.size() == 2 || cosCount > static_cast<std::size_t>(headDim);
+    const auto rotaryDim = perToken ? cosCount / tokens : cosCount;
+    if (cosShape != sinInfo.GetShape() || rotaryDim == 0 || rotaryDim % 2 != 0 ||
+        rotaryDim > static_cast<std::size_t>(headDim) ||
+        (perToken && cosCount != tokens * rotaryDim) ||
+        (cosShape.size() == 2 && cosShape[0] != tokens))
       throw std::runtime_error("Qwen4Attention rope shape");
     const auto cos = copy(ctx.GetInput(7), cosCount);
-    const auto sin = copy(ctx.GetInput(8), sinCount);
+    const auto sin = copy(ctx.GetInput(8), cosCount);
     ndnsf::di::qwen4::AttentionState state;
     state.keys = copy(ctx.GetInput(9), ctx.GetInput(9).GetTensorTypeAndShapeInfo().GetElementCount());
     state.values = copy(ctx.GetInput(10), ctx.GetInput(10).GetTensorTypeAndShapeInfo().GetElementCount());
-    const auto selectedCount = ctx.GetInput(11).GetTensorTypeAndShapeInfo().GetElementCount();
+    if (state.keys.size() != state.values.size() || state.keys.size() % kvWidth != 0)
+      throw std::runtime_error("Qwen4Attention cached key/value size");
+    const auto cachedTokens = static_cast<std::int64_t>(state.keys.size() / kvWidth);
+    const auto keyTokens = cachedTokens + tokens;
+    const auto selectedInput = ctx.GetInput(11);
+    const auto selectedInfo = selectedInput.GetTensorTypeAndShapeInfo();
+    const auto selectedShape = selectedInfo.GetShape();
+    const bool maskMode = selectedShape.size() == 2;
+    if ((maskMode && selectedShape != std::vector<std::int64_t>{tokens, keyTokens}) ||
+        (!maskMode && selectedShape.size() != 1))
+      throw std::runtime_error("Qwen4Attention selection shape");
+    const auto selectedCount = selectedInfo.GetElementCount();
     std::vector<std::int64_t> selected;
     if (selectedCount != 0) {
-      const auto* data = ctx.GetInput(11).GetTensorData<std::int64_t>();
+      const auto* data = selectedInput.GetTensorData<std::int64_t>();
       selected.assign(data, data + selectedCount);
     }
-    const auto* hiddenData = ctx.GetInput(0).GetTensorData<float>();
-    const auto elementCount = ctx.GetInput(0).GetTensorTypeAndShapeInfo().GetElementCount();
-    if (hiddenSize <= 0 || elementCount == 0 || elementCount % hiddenSize != 0)
-      throw std::runtime_error("Qwen4Attention hidden size");
-    const auto tokens = static_cast<std::int64_t>(elementCount / hiddenSize);
-    const bool maskMode = selected.size() == static_cast<std::size_t>(tokens * tokens);
     std::vector<float> allOutputs(static_cast<std::size_t>(tokens * hiddenSize));
     for (std::int64_t token = 0; token < tokens; ++token) {
       const auto* offset = hiddenData + token * hiddenSize;
-      const auto ropeOffset = cosCount == static_cast<std::size_t>(headDim)
-        ? std::size_t{0} : static_cast<std::size_t>(token * headDim);
+      const auto ropeOffset = perToken ? token * rotaryDim : std::size_t{0};
       const std::vector<float> tokenCos(cos.begin() + ropeOffset,
-                                        cos.begin() + ropeOffset + headDim);
+                                        cos.begin() + ropeOffset + rotaryDim);
       const std::vector<float> tokenSin(sin.begin() + ropeOffset,
-                                        sin.begin() + ropeOffset + headDim);
+                                        sin.begin() + ropeOffset + rotaryDim);
       std::vector<std::int64_t> tokenSelected;
       if (maskMode) {
-        for (std::int64_t index = 0; index < tokens; ++index)
-          if (selected[static_cast<std::size_t>(token * tokens + index)] != 0)
+        const auto visible = cachedTokens + token + 1;
+        for (std::int64_t index = 0; index < keyTokens; ++index) {
+          const auto bit = selected[static_cast<std::size_t>(token * keyTokens + index)];
+          if (bit != 0 && (bit != 1 || index >= visible))
+            throw std::runtime_error("Qwen4Attention non-causal or non-binary mask");
+          if (bit == 1)
             tokenSelected.push_back(index);
+        }
+        if (tokenSelected.empty())
+          throw std::runtime_error("Qwen4Attention empty causal mask row");
       }
       else {
         tokenSelected = selected;
@@ -578,8 +649,7 @@ struct AttentionKernel
     std::vector<std::int64_t> outputShape{tokens, hiddenSize};
     auto output = ctx.GetOutput(0, outputShape);
     std::copy(allOutputs.begin(), allOutputs.end(), output.GetTensorMutableData<float>());
-    const auto cachedTokens = static_cast<std::int64_t>(state.keys.size() / kvWidth);
-    std::vector<std::int64_t> keyShape{cachedTokens, kvWidth};
+    std::vector<std::int64_t> keyShape{keyTokens, kvWidth};
     auto keys = ctx.GetOutput(1, keyShape);
     std::copy(state.keys.begin(), state.keys.end(), keys.GetTensorMutableData<float>());
     auto values = ctx.GetOutput(2, keyShape);
@@ -673,6 +743,8 @@ struct QsaProjectKernel
   {
     Ort::KernelContext ctx(context);
     const auto config = ctx.GetInput(6);
+    if (config.GetTensorTypeAndShapeInfo().GetElementCount() != 5)
+      throw std::runtime_error("Qwen4QsaProject config must contain five integers");
     const auto* configData = config.GetTensorData<std::int64_t>();
     if (configData[0] != 5)
       throw std::runtime_error("Qwen4QsaProject config must contain five integers");
@@ -680,25 +752,31 @@ struct QsaProjectKernel
     const auto queryHeads = configData[2];
     const auto kvHeads = configData[3];
     const auto headDim = configData[4];
-    auto copy = [](const Ort::ConstValue& value, std::size_t count) {
-      if (value.GetTensorTypeAndShapeInfo().GetElementCount() != count)
-        throw std::runtime_error("Qwen4 tensor size mismatch");
+    const auto hiddenShape = ctx.GetInput(0).GetTensorTypeAndShapeInfo().GetShape();
+    const auto cosShape = ctx.GetInput(4).GetTensorTypeAndShapeInfo().GetShape();
+    const auto sinShape = ctx.GetInput(5).GetTensorTypeAndShapeInfo().GetShape();
+    const bool batched = hiddenShape.size() == 2 && cosShape.size() == 2;
+    const auto tokens = batched ? hiddenShape[0] : 1;
+    if (batched && (hiddenShape[1] != hiddenSize || cosShape[0] != tokens ||
+                    sinShape != cosShape))
+      throw std::runtime_error("Qwen4QsaProject input shape");
+    auto copy = [](const Ort::ConstValue& value) {
+      const auto count = value.GetTensorTypeAndShapeInfo().GetElementCount();
       const auto* data = value.GetTensorData<float>();
-      return std::vector<float>(data, data + count);
+      return count == 0 ? std::vector<float>{} : std::vector<float>(data, data + count);
     };
-    const auto hidden = copy(ctx.GetInput(0), hiddenSize);
-    const auto qkWeight = copy(ctx.GetInput(1),
-                               (queryHeads + kvHeads) * headDim * hiddenSize);
-    const auto qNorm = copy(ctx.GetInput(2), headDim);
-    const auto kNorm = copy(ctx.GetInput(3), headDim);
-    const auto cos = copy(ctx.GetInput(4), headDim);
-    const auto sin = copy(ctx.GetInput(5), headDim);
     const auto result = ndnsf::di::qwen4::qwen4QsaProject(
-      hidden, hiddenSize, qkWeight, qNorm, kNorm, queryHeads, kvHeads, headDim, cos, sin);
+      copy(ctx.GetInput(0)), hiddenSize, copy(ctx.GetInput(1)), copy(ctx.GetInput(2)),
+      copy(ctx.GetInput(3)), queryHeads, kvHeads, headDim, copy(ctx.GetInput(4)),
+      copy(ctx.GetInput(5)), tokens);
     std::vector<std::int64_t> qShape{queryHeads, headDim};
+    std::vector<std::int64_t> kShape{kvHeads, headDim};
+    if (batched) {
+      qShape.insert(qShape.begin(), tokens);
+      kShape = {tokens, kvHeads * headDim};
+    }
     auto query = ctx.GetOutput(0, qShape);
     std::copy(result.query.begin(), result.query.end(), query.GetTensorMutableData<float>());
-    std::vector<std::int64_t> kShape{kvHeads, headDim};
     auto key = ctx.GetOutput(1, kShape);
     std::copy(result.key.begin(), result.key.end(), key.GetTensorMutableData<float>());
   }
@@ -769,16 +847,38 @@ struct MoeSharedKernel
   void Compute(OrtKernelContext* context) const
   {
     Ort::KernelContext ctx(context);
-    const auto config=ctx.GetInput(5); const auto*c=config.GetTensorData<std::int64_t>();
-    if(c[0]!=5) throw std::runtime_error("Qwen4MoeShared config must contain five integers");
-    const auto tokens=c[1],hiddenSize=c[2],intermediate=c[3];
-    auto copy=[](const Ort::ConstValue& v,std::size_t n){const auto*p=v.GetTensorData<float>();return std::vector<float>(p,p+n);};
-    const auto hidden=copy(ctx.GetInput(0),tokens*hiddenSize);
-    const auto output=ndnsf::di::qwen4::qwen4MoeShared(hidden,tokens,hiddenSize,intermediate,
-      copy(ctx.GetInput(1),intermediate*hiddenSize),copy(ctx.GetInput(2),intermediate*hiddenSize),
-      copy(ctx.GetInput(3),hiddenSize*intermediate),copy(ctx.GetInput(4),hiddenSize));
-    std::vector<std::int64_t> shape{tokens,hiddenSize};
-    auto out=ctx.GetOutput(0,shape);std::copy(output.begin(),output.end(),out.GetTensorMutableData<float>());
+    const auto config = ctx.GetInput(5);
+    // Earlier toy graphs encode four elements and keep the original leading tag, 5.
+    const auto length = config.GetTensorTypeAndShapeInfo().GetElementCount();
+    if (length != 4 && length != 5)
+      throw std::runtime_error("Qwen4MoeShared config length");
+    const auto* c = config.GetTensorData<std::int64_t>();
+    const auto hiddenSize = c[2], intermediate = c[3];
+    const auto hiddenValue = ctx.GetInput(0);
+    const auto info = hiddenValue.GetTensorTypeAndShapeInfo();
+    const auto count = info.GetElementCount();
+    if (c[0] != 5 || c[1] < 0 || hiddenSize <= 0 || intermediate <= 0 ||
+        intermediate > std::numeric_limits<std::int64_t>::max() / hiddenSize ||
+        count == 0 || count % hiddenSize != 0 ||
+        count > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))
+      throw std::runtime_error("Qwen4MoeShared config geometry");
+    const auto tokens = static_cast<std::int64_t>(count / hiddenSize);
+    if (c[1] != 0 ? c[1] != tokens : info.GetShape() != std::vector<std::int64_t>{tokens, hiddenSize})
+      throw std::runtime_error("Qwen4MoeShared input shape");
+    const auto copy = [] (const Ort::ConstValue& value, std::size_t size) {
+      if (value.GetTensorTypeAndShapeInfo().GetElementCount() != size)
+        throw std::runtime_error("Qwen4MoeShared tensor size mismatch");
+      const auto* data = value.GetTensorData<float>();
+      return std::vector<float>(data, data + size);
+    };
+    const auto hidden = copy(hiddenValue, count);
+    const auto width = intermediate * hiddenSize;
+    const auto output = ndnsf::di::qwen4::qwen4MoeShared(hidden, tokens, hiddenSize, intermediate,
+      copy(ctx.GetInput(1), width), copy(ctx.GetInput(2), width),
+      copy(ctx.GetInput(3), width), copy(ctx.GetInput(4), hiddenSize));
+    std::vector<std::int64_t> shape{tokens, hiddenSize};
+    auto out = ctx.GetOutput(0, shape);
+    std::copy(output.begin(), output.end(), out.GetTensorMutableData<float>());
   }
 };
 struct MoeSharedOp : Ort::CustomOpBase<MoeSharedOp,MoeSharedKernel>{
@@ -997,28 +1097,41 @@ struct MoeExpertPartialBf16LocalKernel
   {
     Ort::KernelContext ctx(context);
     const auto config = ctx.GetInput(4);
+    if (config.GetTensorTypeAndShapeInfo().GetElementCount() != 10)
+      throw std::runtime_error("Qwen4MoeExpertPartialBf16Local config length");
     const auto* c = config.GetTensorData<std::int64_t>();
-    if (c[0] != 10) throw std::runtime_error("Qwen4MoeExpertPartialBf16Local config");
-    const auto tokens = c[1], hiddenSize = c[2], intermediate = c[3],
-               localExperts = c[4], topK = c[5], offset = c[6],
-               begin = c[7], end = c[8];
+    const auto hiddenSize = c[2], intermediate = c[3], localExperts = c[4];
+    const auto topK = c[5], offset = c[6], begin = c[7], end = c[8], experts = c[9];
+    const auto hiddenValue = ctx.GetInput(0);
+    const auto hiddenShape = hiddenValue.GetTensorTypeAndShapeInfo().GetShape();
+    if (c[0] != 10 || hiddenShape.size() != 2 || hiddenShape[0] <= 0 ||
+        hiddenSize <= 0 || hiddenShape[1] != hiddenSize ||
+        (c[1] != 0 && c[1] != hiddenShape[0]) || topK <= 0 || topK > experts ||
+        offset < 0 || offset >= experts || localExperts <= 0 || localExperts > experts - offset ||
+        begin < offset || end <= begin || end - offset > localExperts ||
+        experts > std::numeric_limits<std::int64_t>::max() / hiddenSize)
+      throw std::runtime_error("Qwen4MoeExpertPartialBf16Local config geometry");
+    const auto tokens = hiddenShape[0];
     auto copyF = [](const Ort::ConstValue& v, std::size_t n) {
       if (v.GetTensorTypeAndShapeInfo().GetElementCount() != n)
         throw std::runtime_error("Qwen4 tensor size mismatch");
       const auto* p = v.GetTensorData<float>();
       return std::vector<float>(p, p + n);
     };
-    auto copyBf = [](const Ort::ConstValue& v, std::size_t n) {
-      if (v.GetTensorTypeAndShapeInfo().GetElementCount() != n)
-        throw std::runtime_error("Qwen4 tensor size mismatch");
-      const auto* p = v.GetTensorData<std::uint16_t>();
-      return std::vector<std::uint16_t>(p, p + n);
+    const auto bf16Bytes = [] (const Ort::ConstValue& value) {
+      const auto elements = value.GetTensorTypeAndShapeInfo().GetElementCount();
+      if (elements > std::numeric_limits<std::size_t>::max() / sizeof(std::uint16_t))
+        throw std::runtime_error("Qwen4MoeExpertPartialBf16Local weight size");
+      return ndn::span<const std::uint8_t>(
+        static_cast<const std::uint8_t*>(value.GetTensorRawData()),
+        elements * sizeof(std::uint16_t));
     };
-    const auto hidden = copyF(ctx.GetInput(0), tokens * hiddenSize);
-    const auto router = copyF(ctx.GetInput(1), c[9] * hiddenSize);
-    const auto gateUp = copyBf(ctx.GetInput(2), localExperts * 2 * intermediate * hiddenSize);
-    const auto down = copyBf(ctx.GetInput(3), localExperts * hiddenSize * intermediate);
-    const auto routing = ndnsf::di::qwen4::qwen4MoeRoute(hidden, tokens, hiddenSize, c[9],
+    const auto hiddenCount = hiddenValue.GetTensorTypeAndShapeInfo().GetElementCount();
+    const auto hidden = copyF(hiddenValue, hiddenCount);
+    const auto router = copyF(ctx.GetInput(1), experts * hiddenSize);
+    const auto gateUp = bf16Bytes(ctx.GetInput(2));
+    const auto down = bf16Bytes(ctx.GetInput(3));
+    const auto routing = ndnsf::di::qwen4::qwen4MoeRoute(hidden, tokens, hiddenSize, experts,
                                                          topK, router);
     const auto result = ndnsf::di::qwen4::qwen4MoeExpertPartialBf16Local(
       hidden, routing, tokens, hiddenSize, intermediate, topK, gateUp, down,
@@ -1056,20 +1169,41 @@ struct QsaSelectRopeMaskKernel
   {
     Ort::KernelContext ctx(context);
     const auto config = ctx.GetInput(5);
+    if (config.GetTensorTypeAndShapeInfo().GetElementCount() != 5)
+      throw std::runtime_error("Qwen4QsaSelectRopeMask config length");
     const auto* c = config.GetTensorData<std::int64_t>();
-    const auto qh = c[0], hd = c[1], tokens = c[2], block = c[3], topk = c[4];
+    const auto qh = c[0], hd = c[1], block = c[3], topk = c[4];
+    const auto queryShape = ctx.GetInput(0).GetTensorTypeAndShapeInfo().GetShape();
+    const auto keyShape = ctx.GetInput(1).GetTensorTypeAndShapeInfo().GetShape();
+    if (qh <= 0 || hd <= 0 || qh > std::numeric_limits<std::int64_t>::max() / hd ||
+        queryShape.empty() || keyShape.size() != 2 || keyShape[1] != hd ||
+        queryShape[0] <= 0 || keyShape[0] < queryShape[0] ||
+        (c[2] != 0 && c[2] != queryShape[0]))
+      throw std::runtime_error("Qwen4QsaSelectRopeMask input shape");
+    const auto queryTokens = queryShape[0];
+    const auto keyTokens = keyShape[0];
+    if (queryShape != std::vector<std::int64_t>{queryTokens, qh, hd} &&
+        queryShape != std::vector<std::int64_t>{queryTokens, qh * hd})
+      throw std::runtime_error("Qwen4QsaSelectRopeMask query shape");
     auto copy = [](const Ort::ConstValue& v, std::size_t n) {
       if (v.GetTensorTypeAndShapeInfo().GetElementCount() != n)
         throw std::runtime_error("Qwen4 tensor size mismatch");
       const auto* p = v.GetTensorData<float>();
       return std::vector<float>(p, p + n);
     };
+    const auto cosInfo = ctx.GetInput(3).GetTensorTypeAndShapeInfo();
+    const auto sinInfo = ctx.GetInput(4).GetTensorTypeAndShapeInfo();
+    const auto cosShape = cosInfo.GetShape();
+    if (cosShape != sinInfo.GetShape() ||
+        (cosShape.size() == 2 && cosShape[0] != keyTokens))
+      throw std::runtime_error("Qwen4QsaSelectRopeMask rope shape");
+    const auto ropeCount = cosInfo.GetElementCount();
     const auto mask = ndnsf::di::qwen4::qwen4QsaSelectRopeMask(
-      copy(ctx.GetInput(0), tokens * qh * hd), qh, hd,
-      copy(ctx.GetInput(1), tokens * hd), tokens,
-      copy(ctx.GetInput(2), hd), copy(ctx.GetInput(3), tokens * hd),
-      copy(ctx.GetInput(4), tokens * hd), block, topk);
-    std::vector<std::int64_t> shape{tokens, tokens};
+      copy(ctx.GetInput(0), queryTokens * qh * hd), qh, hd,
+      copy(ctx.GetInput(1), keyTokens * hd), queryTokens, keyTokens,
+      copy(ctx.GetInput(2), hd), copy(ctx.GetInput(3), ropeCount),
+      copy(ctx.GetInput(4), ropeCount), block, topk);
+    std::vector<std::int64_t> shape{queryTokens, keyTokens};
     auto output = ctx.GetOutput(0, shape);
     std::copy(mask.begin(), mask.end(), output.GetTensorMutableData<std::int64_t>());
   }

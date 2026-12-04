@@ -1,0 +1,678 @@
+{
+  "input_format": "OPAQUE",
+  "max_payload_bytes": 32768,
+  "model": {
+    "adapter": {
+      "abi": "fixture-abi-v1",
+      "backends": [
+        "onnxruntime"
+      ],
+      "deterministic_analysis": true,
+      "graph_inspectable": true,
+      "graph_schema_digest": "sha256:1e20c7dd694f6e793a9bb08049c67f266580472837940b45e5afa0443699931c",
+      "input_schema_digest": "sha256:48ead40f3b571b24200aa70ed78cb2cc270fc39350348405fc1fa8b5949b5442",
+      "model_formats": [
+        "onnx"
+      ],
+      "name": "qwen4",
+      "options_schema_digest": "sha256:42b86994847bdf859b467a0efe3d3669735a8613f283be361681429849d647fe",
+      "precisions": [
+        "float32"
+      ],
+      "result_schema_digest": "sha256:1b00cb6a7161fd1841dfeded937a734927d0ea37daecfe79eee96f4d5cb9bb45",
+      "split_schema_digest": "sha256:d7da0e471a903882466a7be7b420d9cf652dbeadee4b351ee7d298d5583977c5",
+      "splittable": true,
+      "state_digest": "sha256:4f9510f10cfed8b796f0d6067766165a92241de68fc9e1944322272fe6f9bd93",
+      "state_schema_digest": "sha256:7ecd71aa2742542271a9f2e6d86c272a694c95d45a0049fe638af7c6511774e0",
+      "tasks": [
+        "text-generation"
+      ],
+      "version": "1"
+    },
+    "content_digest": "sha256:551cdb4ce466effa39f541d35c0cf4abc9360f6e2c9f6a14347e072371ede971",
+    "graph_digest": "sha256:531990d81d17d474464245094f0b5fb615224be6a54d0410bce94beb53477f8e",
+    "model_format": "onnx",
+    "model_name": "qwen4-ple-ep2-toy",
+    "precision": "float32",
+    "semantics_digest": "sha256:dff56586dfbe835524bb272c147fc5ad8766b07452c776714b66eb4939e311cc",
+    "source_revision": ""
+  },
+  "publication": {
+    "artifact_root": "/fixture/qwen4/artifacts",
+    "material_bundle_policy": "prepared-role-v1"
+  },
+  "recipe": {
+    "artifact_profile_digest": "sha256:4d5fd5739bc8977b9004af4061c14de70b37399e611c5515fa2d3b35a57e6364",
+    "assembler_descriptor_digest": "sha256:a47cd8fca0a8044afb7d408b758874573a49fc71eaafc13c868fa0cc98fa043e",
+    "backend_abi": "qwen4-onnxruntime-cpu-v1",
+    "layout": "NCHW",
+    "max_assembled_bytes": 16777216,
+    "max_nodes": 64,
+    "max_source_bytes": 8388608,
+    "padding": "none",
+    "precision": "float32",
+    "protection_epoch": "epoch-1",
+    "quantization": "none"
+  },
+  "schema": "ndnsf-di-native-request-catalog-v1",
+  "source": {
+    "canonical_graph_digest": "sha256:46dcfa8a6f870a806eb3637e1c4119d662f3c333b59f0f85515ad7a6ccfaf021",
+    "data_name": "/fixture/qwen4/ple-toy",
+    "digest": "sha256:551cdb4ce466effa39f541d35c0cf4abc9360f6e2c9f6a14347e072371ede971",
+    "file": "ple-ep2.onnx",
+    "model_manifest_digest": "sha256:fce5a5798fe986b94795706a1f10e8cd5f0d7fd90c699dcb99e7fd7f7bb9a3c8"
+  },
+  "splitter": {
+    "dependencies": [
+      {
+        "collectiveOperationIndex": 0,
+        "collectiveProducerRank": "",
+        "collectiveSourceLayoutDigest": "",
+        "collectiveTargetLayoutDigest": "",
+        "collectiveTensorDigest": "",
+        "consumer_slot_id": "hcut",
+        "consumer_step_id": "expert1",
+        "consumers": [
+          "/Layer/Tensor/Rank/1"
+        ],
+        "dependency_id": "edge-0",
+        "expected_bytes": 0,
+        "expected_segments": 0,
+        "key_scope": "edge-0",
+        "object_name_template": "{producerProvider}/NDNSF/DI/Qwen4/{sessionId}/{producerRole}/{keyScope}/{sequence}",
+        "operationKind": "ACTIVATION",
+        "producer_slot_id": "hcut",
+        "producer_step_id": "ingress",
+        "producers": [
+          "/Layer/Tensor/Rank/0"
+        ],
+        "redistributions": [],
+        "tensors": [
+          "hcut"
+        ],
+        "topic_prefix": "/NDNSF/DI/Qwen4",
+        "transportProfile": "NDNSF_DATA_V1"
+      },
+      {
+        "collectiveOperationIndex": 0,
+        "collectiveProducerRank": "",
+        "collectiveSourceLayoutDigest": "",
+        "collectiveTargetLayoutDigest": "",
+        "collectiveTensorDigest": "",
+        "consumer_slot_id": "tokens",
+        "consumer_step_id": "expert1",
+        "consumers": [
+          "/Layer/Tensor/Rank/1"
+        ],
+        "dependency_id": "edge-1",
+        "expected_bytes": 0,
+        "expected_segments": 0,
+        "key_scope": "edge-1",
+        "object_name_template": "{producerProvider}/NDNSF/DI/Qwen4/{sessionId}/{producerRole}/{keyScope}/{sequence}",
+        "operationKind": "ACTIVATION",
+        "producer_slot_id": "tokens",
+        "producer_step_id": "ingress",
+        "producers": [
+          "/Layer/Tensor/Rank/0"
+        ],
+        "redistributions": [],
+        "tensors": [
+          "tokens"
+        ],
+        "topic_prefix": "/NDNSF/DI/Qwen4",
+        "transportProfile": "NDNSF_DATA_V1"
+      },
+      {
+        "collectiveOperationIndex": 0,
+        "collectiveProducerRank": "",
+        "collectiveSourceLayoutDigest": "",
+        "collectiveTargetLayoutDigest": "",
+        "collectiveTensorDigest": "",
+        "consumer_slot_id": "partial1",
+        "consumer_step_id": "sum0",
+        "consumers": [
+          "/Layer/Tensor/Rank/0"
+        ],
+        "dependency_id": "edge-2",
+        "expected_bytes": 0,
+        "expected_segments": 0,
+        "key_scope": "edge-2",
+        "object_name_template": "{producerProvider}/NDNSF/DI/Qwen4/{sessionId}/{producerRole}/{keyScope}/{sequence}",
+        "operationKind": "TENSOR_PARTIAL",
+        "producer_slot_id": "partial1",
+        "producer_step_id": "expert1",
+        "producers": [
+          "/Layer/Tensor/Rank/1"
+        ],
+        "redistributions": [],
+        "tensors": [
+          "partial1"
+        ],
+        "topic_prefix": "/NDNSF/DI/Qwen4",
+        "transportProfile": "NDNSF_DATA_V1"
+      },
+      {
+        "collectiveOperationIndex": 0,
+        "collectiveProducerRank": "",
+        "collectiveSourceLayoutDigest": "",
+        "collectiveTargetLayoutDigest": "",
+        "collectiveTensorDigest": "",
+        "consumer_slot_id": "partial0",
+        "consumer_step_id": "sum1",
+        "consumers": [
+          "/Layer/Tensor/Rank/1"
+        ],
+        "dependency_id": "edge-3",
+        "expected_bytes": 0,
+        "expected_segments": 0,
+        "key_scope": "edge-3",
+        "object_name_template": "{producerProvider}/NDNSF/DI/Qwen4/{sessionId}/{producerRole}/{keyScope}/{sequence}",
+        "operationKind": "TENSOR_PARTIAL",
+        "producer_slot_id": "partial0",
+        "producer_step_id": "expert0",
+        "producers": [
+          "/Layer/Tensor/Rank/0"
+        ],
+        "redistributions": [],
+        "tensors": [
+          "partial0"
+        ],
+        "topic_prefix": "/NDNSF/DI/Qwen4",
+        "transportProfile": "NDNSF_DATA_V1"
+      }
+    ],
+    "kind": "ONNX_SOURCE",
+    "resources_by_role": {
+      "/Layer/Tensor/Rank/0": {
+        "activation_bytes": 8388608,
+        "backends": [
+          "onnxruntime"
+        ],
+        "kv_bytes": 0,
+        "safety_margin": 1.0,
+        "transient_bytes": 33554432,
+        "weight_bytes": 8388608,
+        "workspace_bytes": 16777216
+      },
+      "/Layer/Tensor/Rank/1": {
+        "activation_bytes": 8388608,
+        "backends": [
+          "onnxruntime"
+        ],
+        "kv_bytes": 0,
+        "safety_margin": 1.0,
+        "transient_bytes": 33554432,
+        "weight_bytes": 8388608,
+        "workspace_bytes": 16777216
+      }
+    },
+    "service_name": "/fixture/qwen4",
+    "step_template_v2": {
+      "stage_layout": [
+        {
+          "source_region_digest": "sha256:13600032572db0eb85b6cf9b3244c0538695adab4cb3cd563c2cff4e3ec15e28",
+          "stage_id": "/Layer",
+          "unit_role_ids": [
+            "/Layer/Tensor/Rank/0",
+            "/Layer/Tensor/Rank/1"
+          ]
+        }
+      ],
+      "step_plan_version": "step-plan-v2",
+      "steps": [
+        {
+          "artifact_entry": "ingress-graph",
+          "input_slots": [
+            {
+              "dtype": "int64",
+              "layout_digest": "sha256:e03232b9053935be86f06da5710c9bd4dca67fae0a38759a254e9e67ba3a792c",
+              "shape": [
+                1,
+                "seq"
+              ],
+              "slot_id": "input_ids",
+              "source": "EPOCH_INPUT"
+            }
+          ],
+          "local_state_slots": [],
+          "onnx_node_indices": [
+            0,
+            1,
+            2,
+            3
+          ],
+          "operation": "CALL_SUBGRAPH",
+          "output_slots": [
+            {
+              "dtype": "float32",
+              "layout_digest": "sha256:a2293d14639f8ac322b7ecd957273e94e4cf4167015a12321465ef50b8aab932",
+              "shape": [
+                "seq",
+                4,
+                64
+              ],
+              "slot_id": "hcut",
+              "source": "LOCAL_STEP"
+            },
+            {
+              "dtype": "int64",
+              "layout_digest": "sha256:cd5576e8c362c37f43f33bb4d2d6943711de0575f9c545e47b8d74a7b6c31bdb",
+              "shape": [
+                "seq"
+              ],
+              "slot_id": "tokens",
+              "source": "LOCAL_STEP"
+            }
+          ],
+          "source_layers": [
+            0,
+            1
+          ],
+          "step_id": "ingress",
+          "unit_id": "/Layer/Tensor/Rank/0"
+        },
+        {
+          "artifact_entry": "expert0-graph",
+          "input_slots": [
+            {
+              "dtype": "float32",
+              "layout_digest": "sha256:a2293d14639f8ac322b7ecd957273e94e4cf4167015a12321465ef50b8aab932",
+              "producer_slot_id": "hcut",
+              "producer_step_id": "ingress",
+              "shape": [
+                "seq",
+                4,
+                64
+              ],
+              "slot_id": "hcut",
+              "source": "LOCAL_STEP"
+            },
+            {
+              "dtype": "int64",
+              "layout_digest": "sha256:cd5576e8c362c37f43f33bb4d2d6943711de0575f9c545e47b8d74a7b6c31bdb",
+              "producer_slot_id": "tokens",
+              "producer_step_id": "ingress",
+              "shape": [
+                "seq"
+              ],
+              "slot_id": "tokens",
+              "source": "LOCAL_STEP"
+            }
+          ],
+          "local_state_slots": [
+            "ple.recent.r0",
+            "ple.conv.r0",
+            "l0_gcs.r0",
+            "l0_grs.r0"
+          ],
+          "onnx_node_indices": [
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14
+          ],
+          "operation": "CALL_SUBGRAPH",
+          "output_slots": [
+            {
+              "dtype": "float32",
+              "layout_digest": "sha256:138ec2a1319f1352c76da2d3cf1eb98e1d6aa290474b904d8f58db0243e91f9e",
+              "shape": [
+                "seq",
+                64
+              ],
+              "slot_id": "partial0",
+              "source": "LOCAL_STEP"
+            },
+            {
+              "dtype": "float32",
+              "layout_digest": "sha256:138ec2a1319f1352c76da2d3cf1eb98e1d6aa290474b904d8f58db0243e91f9e",
+              "shape": [
+                "seq",
+                64
+              ],
+              "slot_id": "shared0",
+              "source": "LOCAL_STEP"
+            },
+            {
+              "dtype": "float32",
+              "layout_digest": "sha256:a2293d14639f8ac322b7ecd957273e94e4cf4167015a12321465ef50b8aab932",
+              "shape": [
+                "seq",
+                4,
+                64
+              ],
+              "slot_id": "l0_h1.r0",
+              "source": "LOCAL_STEP"
+            },
+            {
+              "dtype": "float32",
+              "layout_digest": "sha256:db4a53cf0a9c92fac9c511c496484161b63f189eb4c035a744a581c79b01c58d",
+              "shape": [
+                "seq",
+                4
+              ],
+              "slot_id": "l0_m_injout.r0",
+              "source": "LOCAL_STEP"
+            }
+          ],
+          "source_layers": [
+            0,
+            1
+          ],
+          "step_id": "expert0",
+          "unit_id": "/Layer/Tensor/Rank/0"
+        },
+        {
+          "artifact_entry": "expert1-graph",
+          "input_slots": [
+            {
+              "dtype": "float32",
+              "layout_digest": "sha256:a2293d14639f8ac322b7ecd957273e94e4cf4167015a12321465ef50b8aab932",
+              "producer_slot_id": "hcut",
+              "producer_step_id": "ingress",
+              "shape": [
+                "seq",
+                4,
+                64
+              ],
+              "slot_id": "hcut",
+              "source": "REMOTE_STEP"
+            },
+            {
+              "dtype": "int64",
+              "layout_digest": "sha256:cd5576e8c362c37f43f33bb4d2d6943711de0575f9c545e47b8d74a7b6c31bdb",
+              "producer_slot_id": "tokens",
+              "producer_step_id": "ingress",
+              "shape": [
+                "seq"
+              ],
+              "slot_id": "tokens",
+              "source": "REMOTE_STEP"
+            }
+          ],
+          "local_state_slots": [
+            "ple.recent.r1",
+            "ple.conv.r1",
+            "l0_gcs.r1",
+            "l0_grs.r1"
+          ],
+          "onnx_node_indices": [
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24
+          ],
+          "operation": "CALL_SUBGRAPH",
+          "output_slots": [
+            {
+              "dtype": "float32",
+              "layout_digest": "sha256:138ec2a1319f1352c76da2d3cf1eb98e1d6aa290474b904d8f58db0243e91f9e",
+              "shape": [
+                "seq",
+                64
+              ],
+              "slot_id": "partial1",
+              "source": "LOCAL_STEP"
+            }
+          ],
+          "source_layers": [
+            0,
+            1
+          ],
+          "step_id": "expert1",
+          "unit_id": "/Layer/Tensor/Rank/1"
+        },
+        {
+          "input_slots": [
+            {
+              "dtype": "float32",
+              "layout_digest": "sha256:138ec2a1319f1352c76da2d3cf1eb98e1d6aa290474b904d8f58db0243e91f9e",
+              "producer_slot_id": "partial0",
+              "producer_step_id": "expert0",
+              "shape": [
+                "seq",
+                64
+              ],
+              "slot_id": "partial0",
+              "source": "LOCAL_STEP"
+            },
+            {
+              "dtype": "float32",
+              "layout_digest": "sha256:138ec2a1319f1352c76da2d3cf1eb98e1d6aa290474b904d8f58db0243e91f9e",
+              "producer_slot_id": "partial1",
+              "producer_step_id": "expert1",
+              "shape": [
+                "seq",
+                64
+              ],
+              "slot_id": "partial1",
+              "source": "REMOTE_STEP"
+            }
+          ],
+          "local_state_slots": [],
+          "operation": "SUM",
+          "output_slots": [
+            {
+              "dtype": "float32",
+              "layout_digest": "sha256:138ec2a1319f1352c76da2d3cf1eb98e1d6aa290474b904d8f58db0243e91f9e",
+              "shape": [
+                "seq",
+                64
+              ],
+              "slot_id": "routed0",
+              "source": "LOCAL_STEP"
+            }
+          ],
+          "source_layers": [
+            0,
+            1
+          ],
+          "step_id": "sum0",
+          "unit_id": "/Layer/Tensor/Rank/0"
+        },
+        {
+          "input_slots": [
+            {
+              "dtype": "float32",
+              "layout_digest": "sha256:138ec2a1319f1352c76da2d3cf1eb98e1d6aa290474b904d8f58db0243e91f9e",
+              "producer_slot_id": "partial0",
+              "producer_step_id": "expert0",
+              "shape": [
+                "seq",
+                64
+              ],
+              "slot_id": "partial0",
+              "source": "REMOTE_STEP"
+            },
+            {
+              "dtype": "float32",
+              "layout_digest": "sha256:138ec2a1319f1352c76da2d3cf1eb98e1d6aa290474b904d8f58db0243e91f9e",
+              "producer_slot_id": "partial1",
+              "producer_step_id": "expert1",
+              "shape": [
+                "seq",
+                64
+              ],
+              "slot_id": "partial1",
+              "source": "LOCAL_STEP"
+            }
+          ],
+          "local_state_slots": [],
+          "operation": "SUM",
+          "output_slots": [
+            {
+              "dtype": "float32",
+              "layout_digest": "sha256:138ec2a1319f1352c76da2d3cf1eb98e1d6aa290474b904d8f58db0243e91f9e",
+              "shape": [
+                "seq",
+                64
+              ],
+              "slot_id": "routed1",
+              "source": "LOCAL_STEP"
+            }
+          ],
+          "source_layers": [
+            0,
+            1
+          ],
+          "step_id": "sum1",
+          "unit_id": "/Layer/Tensor/Rank/1"
+        },
+        {
+          "artifact_entry": "logits-graph",
+          "input_slots": [
+            {
+              "dtype": "float32",
+              "layout_digest": "sha256:138ec2a1319f1352c76da2d3cf1eb98e1d6aa290474b904d8f58db0243e91f9e",
+              "producer_slot_id": "routed0",
+              "producer_step_id": "sum0",
+              "shape": [
+                "seq",
+                64
+              ],
+              "slot_id": "routed0",
+              "source": "LOCAL_STEP"
+            },
+            {
+              "dtype": "float32",
+              "layout_digest": "sha256:138ec2a1319f1352c76da2d3cf1eb98e1d6aa290474b904d8f58db0243e91f9e",
+              "producer_slot_id": "shared0",
+              "producer_step_id": "expert0",
+              "shape": [
+                "seq",
+                64
+              ],
+              "slot_id": "shared0",
+              "source": "LOCAL_STEP"
+            },
+            {
+              "dtype": "float32",
+              "layout_digest": "sha256:a2293d14639f8ac322b7ecd957273e94e4cf4167015a12321465ef50b8aab932",
+              "producer_slot_id": "l0_h1.r0",
+              "producer_step_id": "expert0",
+              "shape": [
+                "seq",
+                4,
+                64
+              ],
+              "slot_id": "l0_h1.r0",
+              "source": "LOCAL_STEP"
+            },
+            {
+              "dtype": "float32",
+              "layout_digest": "sha256:db4a53cf0a9c92fac9c511c496484161b63f189eb4c035a744a581c79b01c58d",
+              "producer_slot_id": "l0_m_injout.r0",
+              "producer_step_id": "expert0",
+              "shape": [
+                "seq",
+                4
+              ],
+              "slot_id": "l0_m_injout.r0",
+              "source": "LOCAL_STEP"
+            }
+          ],
+          "local_state_slots": [],
+          "onnx_node_indices": [
+            27,
+            28,
+            29,
+            30
+          ],
+          "operation": "CALL_SUBGRAPH",
+          "output_slots": [
+            {
+              "dtype": "float32",
+              "layout_digest": "sha256:505f307a9ea298169daf3a911f75da7dc74f1e08ee40ac0f39ca589031a8284a",
+              "shape": [
+                "seq",
+                256
+              ],
+              "slot_id": "logits",
+              "source": "LOCAL_STEP"
+            }
+          ],
+          "source_layers": [
+            0,
+            1
+          ],
+          "step_id": "logits",
+          "unit_id": "/Layer/Tensor/Rank/0"
+        }
+      ],
+      "tensor_degree": 2
+    }
+  },
+  "state_inputs": {
+    "/Layer/Tensor/Rank/0": {
+      "l0_gcs": [
+        "l0_gcs.r0"
+      ],
+      "l0_grs": [
+        "l0_grs.r0"
+      ],
+      "ple.conv": [
+        "ple.conv.r0"
+      ],
+      "ple.recent": [
+        "ple.recent.r0"
+      ]
+    },
+    "/Layer/Tensor/Rank/1": {
+      "l0_gcs": [
+        "l0_gcs.r1"
+      ],
+      "l0_grs": [
+        "l0_grs.r1"
+      ],
+      "ple.conv": [
+        "ple.conv.r1"
+      ],
+      "ple.recent": [
+        "ple.recent.r1"
+      ]
+    }
+  },
+  "state_outputs": {
+    "/Layer/Tensor/Rank/0": {
+      "l0_gcs": [
+        "l0_gcs.r0.next"
+      ],
+      "l0_grs": [
+        "l0_grs.r0.next"
+      ],
+      "ple.conv": [
+        "ple.conv.r0.next"
+      ],
+      "ple.recent": [
+        "ple.recent.r0.next"
+      ]
+    },
+    "/Layer/Tensor/Rank/1": {
+      "l0_gcs": [
+        "l0_gcs.r1.next"
+      ],
+      "l0_grs": [
+        "l0_grs.r1.next"
+      ],
+      "ple.conv": [
+        "ple.conv.r1.next"
+      ],
+      "ple.recent": [
+        "ple.recent.r1.next"
+      ]
+    }
+  }
+}

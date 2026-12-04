@@ -48,13 +48,15 @@ Toy 的 FULL 捕获必须是 PP2 和 EP2 的唯一参考；MC（merge/commit）�
 
 ## 当前调用链与改动
 
-面向 `CPUExecutionProvider`，沿用现有 ONNX 后端注册。现有符号来自 `57bb4f1f`。
+面向 `CPUExecutionProvider`，沿用现有 ONNX 后端注册。实现复查基线为
+`spec275@0f3fb544`。
+Qwen4 adapter 从模型事实生成专家归属和图入口；通用 DI 层负责闭包认证、选择、传输、规约和提交。
 
 | 入口与责任 | Qwen4 接入与待验证点 |
 | --- | --- |
-| `DI_NativeRequester` → `User::prepareWithSpec` → `ModelPreparationCache` → `NativeRequestCatalog::load` | 复用 `ONNX_SOURCE` catalog 和声明式 cuts/steps。离线制备冻结的一组外置权重及 FULL、PP、EP 图入口。用实际子图声明 PLE、QSA、recurrent state 及两份 MoE 部分量端口。现有 dense Qwen 模板的层与状态假设无法描述这些端口。 |
-| `NativeRequestPreparation` → `NativeRequestPlanner` → `NativeV3Placement` → `NativePlanProjectionBuilder` | 根据计划和 ACK 绑定已获授权的 CPU 角色，沿用张量布局、端口、rank、步骤、依赖和物料身份检查。PP 投影一条带多个张量的依赖。EP 投影带 rank 和 op index 的 `TENSOR_PARTIAL`，各 rank 绑定自己的权重范围。 |
-| `Provider.cpp` → `prepareMaintainedNativeRole` → `prepareNativeCanonicalOnnxRole` → `OnnxRuntimeModelRunner` | 在实际角色准备阶段核对图入口和本地外置物料。用已安装 CPU SDK 通过同一 runner 执行四类子图。记录角色物料、实际装载字节和会话初始化峰值。 |
+| `DI_NativeRequester` → `User::prepareWithSpec` → `ModelPreparationCache` → `NativeRequestCatalog::load` | Qwen4 的 `ONNX_SOURCE` V2 路径从封存图核对 CALL、状态和专家范围。FULL／PP2 的两份专家部分量来自同一输入和 router，在同一 CALL 内归约。EP2 的两份部分量由不同角色产生，使用双向 SUM。Wan 的准入仍由其原路径处理。 |
+| `NativeRequestPreparation` → `NativeRequestPlanner` → `NativeV3Placement` → `NativePlanProjectionBuilder` | 根据计划和 ACK 绑定已获授权的 CPU 角色，沿用张量布局、端口、rank、步骤、依赖和物料身份检查。PP 为每个跨阶段输入端口绑定一条受保护的依赖。EP 投影带 rank 和 op index 的 `TENSOR_PARTIAL`，各 rank 绑定自己的权重范围。 |
+| `Provider.cpp` → `prepareMaintainedNativeRole` → `bindNativeRunnerPreparationContext` → `prepareNativeCanonicalOnnxRole` → `OnnxRuntimeModelRunner` | 角色封存 `ndnsf.qwen4` 时，绑定本机安装库的绝对路径 `NDNSF_DI_CUSTOM_OPS_LIBRARY` 和 `NDNSF_DI_CUSTOM_OPS_LIBRARY_SHA256`。两者进入 `NativeModelRunnerSpec`，校验库字节后由 `makeSessionOptions` 注册；缺摘要、错误格式及内容不符已由原生测试覆盖。显式绑定到 CALL slot 的位置张量由其已准入依赖供给，直接传入 ORT。隐式合成位置的 runner 仍需 adapter 的因果位置策略。 |
 | `NativeProviderHandler` → `runNativeEpochCoordinator` → `ProviderRoleWorker` → `Conversation` | 复用 PP Data、EP `CALL_SUBGRAPH` 和 `SUM`、终端 rank 的 token feedback、受保护依赖与有界预取。核对已有 ONNX runner 的会话句柄能承载本模型的全部状态，使用同一 FULL Provider 的新会话全历史重放检查 append。 |
 
 ## 类与数据所有权
@@ -78,9 +80,14 @@ Toy 的 FULL 捕获必须是 PP2 和 EP2 的唯一参考；MC（merge/commit）�
 2. Stage0 做 embedding，再执行第 0 至 19 层。第 1 层（0-based）用本地已验证 PLE 块算 hash、行和
    卷积。各层完成 gated residual 后以 FP32 统一封装 `hcut[T,4,2048]`、`input_ids[T]`、
   `ple_input_ids[T]` 和 M-RoPE 位置 `position_ids[4,T]`（int64，首行为文本位置；进入下层
-  rotary 时按上游切为 3 行），按一个计划的 PIPELINE edge 发布。该端点的候选布局须核实没有交叉层
-  recurrent/QSA 依赖，张量排列按上游实际四流顺序冻结。Stage1 的 QSA 需要完整位置历史，
-  不能只传当前位置。
+  rotary 时按上游切为 3 行），按计划中的 PIPELINE 端口发布。该端点的候选布局须核实没有交叉层
+   recurrent/QSA 依赖，张量排列按上游实际四流顺序冻结。Stage1 在自己的 QSA state 中保留完整
+   位置历史，以本轮新位置继续更新。
+
+   40 层 Toy 的 cut20 发送 `hcut[T,4,64]`、`ple_input_ids[T]` 和 `position_ids[4,T]`。
+   Toy 使用连续文本位置和四个同值位置行，从第一层 QSA 的本地历史长度恢复偏移。Stage1 用
+   `ple_input_ids` 的序列维检查切点形状并消费文本位置行。全尺寸位置历史、M-RoPE 三轴和独立
+   `input_ids` 载荷在 T01／T02 验证。
 3. Stage1 核对生产者、请求、epoch、tensor schema 和连续位置，运行第 20 至 39 层、最终 gated mixer
    和词表头。Coordinator 返回 prefill logits 和第一个 token，同时用受认证 feedback 驱动 Stage0
    下一 epoch。prefill 后两轮各只推进一枚新 token，同样经过切点。
@@ -100,14 +107,12 @@ Toy 的 FULL 捕获必须是 PP2 和 EP2 的唯一参考；MC（merge/commit）�
    attention/PLE/router，并独立产生相同的 FFN 输入、全局 top-8 和归一化权重。PLE 由同一套只读
    权重提供、各 rank 的局部状态独立。每 rank 只计算本 rank 拥有的专家；未拥有的 top-k 专家贡献
    为零。每层候选在 sealed 表中声明 CALL `MOE_EXPERT_PARTIAL`、SUM 和 CALL `APPLY`。
-2. rank0 对 experts `[0,128)`、rank1 对 `[128,256)` 计算对应 expert FFN 的 FP32 输出贡献，
-   按同一路由权重归约成 `[T,2048]`。两端先算并发布自己的部分量，再进入本地 SUM。这是第一个
-   能推动双方的动作；双方都未持有对端贡献的计算 worker。worker 可挂起等 Data 并复用有界预取。
-   每个 SUM 按 rank 0、1 顺序消费，检查 shape/dtype、edge、作用域、lineage、rank 和发送者。
-3. 两 rank 各自用已规约结果计算 shared contribution、sigmoid gate 及 gated residual，确保在每个
-   逻辑输出中仅加入一次。共享专家和非专家并行模块复制执行，这是首版内存/时间代价。下一层从已
-   提交的本地母张量消费。40 层各有一个逻辑 SUM，两个 rank 各执行一份。只由 egress rank0 计算
-   词表头并采样，已认证 token feedback 扇出到两个 rank。不得把 rank1 当成第二采样者。
+2. 按[专家与部分量契约](ep2-qwen4-toy.md#层内协议)划分本地专家、汇总全局 top-8 的局部贡献。
+   每 rank 发布一份 `[T,2048]`，包括没有本地专家命中时的零部分量。两个 rank 各完成一份本地
+   SUM，校验 shape/dtype、edge、作用域、lineage、rank 和发送者，等待期间复用现有有界预取。
+3. 各 rank 从自己的 FFN 输入计算 shared expert 和 sigmoid gate，在 routed SUM 结果上加一次，
+   再应用各自的 HC 残差。下一层消费这份完整本地结果。40 层各有一个逻辑 SUM，两个 rank 各
+   执行一份。仅 egress rank0 计算词表头和采样，已认证 token feedback 扇出到两个 rank。
 4. 每个 epoch 的理论部分量 payload 为 `40×2×T×2048×4`，decode 中 T=1 为 655,360 B，保护、
    分段与重试另计。检查两个 rank 的正向及反向实际发布/入站字节与具体 40 层的身份。已验证相同
    rank/shard 不得重复计入 SUM，缺贡献停在该 op，失败后不提交该 rank 的当前步态到会话。
@@ -125,13 +130,13 @@ Qwen4 不能可靠地直接导出为一个带 Python 循环的 ONNX 图。最小
 | --- | --- | --- | --- |
 | `qwen4_embed` | `input_ids[T]`、`position_ids[4,T]` | `hcut[T,4,2048]` | 复用 embedding + 四流 repeat。 |
 | `qwen4_layer_linear_<n>` | 该层 `hcut`、PLE 输入、conv/recurrent 状态 | 下一层 `hcut`、更新后的 conv/recurrent 状态 | 标准算子优先；Gated DeltaNet 的 chunk/recurrent 扫描若无法由标准图表达，注册最小 CPU 自定义算子 `ndnsf.qwen4::GatedDelta`。 |
-| `qwen4_layer_full_<n>` | 该层 `hcut`、`position_ids`、QSA KV/indexer 状态 | 下一层 `hcut`、更新后的 QSA KV/indexer 状态 | QSA 的 block pooling/top-k 是逐 query 循环；不能展开为巨大的静态图，使用 `ndnsf.qwen4::QsaIndexer` 与标准 attention 组合。 |
+| `qwen4_layer_full_<n>` | 该层 `hcut`、`position_ids`、QSA KV/indexer 状态 | 下一层 `hcut`、更新后的 QSA KV/indexer 状态 | `QsaProject` 按新增 token 投影 query 和原始 key。追加原始 key 后，`QsaSelectRopeMask` 按 `[新 token 数, 总 key 数]` 生成因果选择并交给 `Attention`。从完整位置历史取 key 的 RoPE 行，从新位置取 query 的 RoPE 行。两者都只旋转冻结配置指定的通道前缀。 |
 | `qwen4_ple_1` | `ple_input_ids`、PLE 卷积状态 | PLE 输出 `[T,4,2048]`、更新后的卷积/最近 token 状态 | ngram 哈希、128 个 shard 的 gather 和 dilation conv；不得把 40.96 GB 表整体 Cast 成 FP32。 |
-| `qwen4_moe_<n>` | FFN 输入、专家范围 | `TENSOR_PARTIAL[T,2048]` 或完整 MoE 输出 | 复用 `build_moe_ffn` 语义；EP 只输出本 rank 拥有的 128 个专家的贡献。 |
+| `qwen4_moe_<n>` | FFN 输入、全局 router、已封存的 BF16 专家视图 | `TENSOR_PARTIAL[T,2048]` 或本地完整 MoE 输出 | 复用 `qwen4MoeRoute` 和局部专家核。由实际张量 shape 得到 T。FULL／PP 走全专家范围，EP 只绑定本地 128 个专家及其全局 ID 区间。 |
 | `qwen4_final` | 最后一层 `hcut` | `last_hidden[T,2048]`、`logits[T,248320]` | 复用 hyper-connection mixer、final norm、lm_head；仅 egress rank0 采样。 |
 
 **物料约束。** 冻结索引有 1466 个张量、33 个 safetensors；现有 assembler 的
-`NATIVE_ONNX_MAX_EXTERNAL_FILES=64`，因此 128 个 PLE shard 和 33 个主干 shard 不能各自作为
+`NATIVE_ONNX_MAX_EXTERNAL_FILES=64`，因此 128 个 PLE 逻辑 shard 和 33 个源分片不能各自作为
 一个 external file。制备时必须把同一 graph/role 的外置范围合并或按层打包到不超过 64 个外部
 文件，同时保留每个张量的 offset/length/digest。角色抽取必须继续使用
 `NativeCanonicalByteRangeSource`/范围视图，不得把 initializer 内联进 protobuf 或复制成
@@ -150,22 +155,21 @@ request/attempt/epoch/prefix 谱系绑定；状态的 dtype 和 shape 在角色�
 
 | 类/符号 | 当前责任 | Qwen4 的最小修改 | 首个拒绝边界 |
 | --- | --- | --- | --- |
-| `NativeRequestCatalog::load` | 解析声明式 catalog、cuts、steps、rank、物料身份 | 增加 Qwen4 `ONNX_SOURCE` 条目和六个 entry 的角色闭包；声明 `ndnsf.qwen4` custom op domain | catalog/图/物料身份不一致、超出 external file 上界 |
-| `NativeOnnxRecipeAssembler` | 抽取角色子图、外置范围和摘要 | 合并/重排 PLE 128 shard 与 33 主干 shard；保留逐张量 offset；生成每 rank 的 EP 通道范围 | 外部文件数、offset/digest、rank 范围错误 |
-| `OnnxRuntimeModelRunner` / `makeSessionOptions` | session、initializer、threads、stateful I/O | 注册 Qwen4 C++ CPU 自定义算子；把每层状态暴露为显式 I/O；确保 BF16 cast 只在局部窗口发生。自定义算子库由 Waf/安装生成 `libndnsf-qwen4-custom-ops.so`，通过 `NDNSF_DI_CUSTOM_OPS_LIBRARY` 与 SHA-256 注入，plan 声明 `ndnsf.qwen4` domain；不新增后端 | ORT 无 kernel、session 内存超预算、状态 shape/dtype 不符、库/SHA 不匹配 |
-| `NativeCanonicalOnnxAssembler` | 角色投影、cut/rank 绑定 | 为 PP cut20 发布 M-RoPE 位置和两个 token 向量；为 EP 发布 `TENSOR_PARTIAL` 的 40 个 layer 身份 | 缺输入、cut 不连续、rank 权重范围越界 |
-| `NativeV3Placement` / `NativePlanProjectionBuilder` | 选择角色、端口、依赖 | 复用 `PIPELINE`、`TENSOR_PARTIAL`、`SUM`；不新增 placement 类型 | 未授权角色、不匹配的依赖/端口 |
-| `NativeSourcePartitionStrategy` / `NativeRequestPreparation` | 源目录、层/rank/物料切分 | 仅增加 Qwen4 ONNX_SOURCE 的 profile/role/cut 描述；不改变通用切分策略 | 层范围、rank 覆盖、物料身份不一致 |
-| `ProviderRoleWorker` / `NativeProviderSession` / `NativeEpochCoordinator` | 角色执行、跨请求 state handle、step/SUM 调度 | 复用既有 session/handle 和 step 语义；Qwen4 state 端口由 runner 暴露，接入 EP barrier，不把模型状态放进 Provider 全局 | 状态缺失、lineage/boot 不符、重复/迟到 partial、rank 失败 |
-| `Conversation` / `NativeProviderSession` | 跨请求会话和状态句柄 | 在两轮请求后 promote/restore 全部角色状态；FULL 重放全历史作为独立 oracle | 状态缺少、lineage/boot 不符、提交前取消 |
-| `NativeProviderHandler` | Provider epoch 编排 | 复用现有 handler；只增加 Qwen4 runner 注册和 Qwen4 错误映射 | 错误被当成通用推理失败而丢边界 |
+| `NativeRequestCatalog::load`／`qwen4::bindQwen4ExpertPlan`／`NativeRequestPreparation` | 解析源图、角色、步骤和状态绑定 | `ONNX_SOURCE`、`adapter=qwen4` 和显式 V2 step/edge 模板进入 Qwen4 EP 准入。核对源图 CALL 边界、每层双向 SUM、局部专家轴和状态归属，再由通用角色准备和 entry 抽取使用封存的图坐标。当前以实际 ONNX 源图验证专家配置字节。 | 重叠/漏专家、错端口、状态或身份 |
+| `NativeOnnxRecipeAssembler`／`NativeCanonicalOnnxAssembler` | 生成角色子图和认证材料 | 按 rank 绑定 BF16 专家轴字节区间及每层 initializer。仅保留本地范围的外置数据，PLE 按大文件合并逻辑 shard，逐段维护摘要。 | 外部文件数、offset、digest、非本地专家范围 |
+| `MoeExpertPartialBf16LocalKernel`／`qwen4MoeExpertPartialBf16Local` | 从真实 `[T,H]` 读 T，以 ORT 张量视图直接读取命中专家的 BF16 | 保留全局 router 的 256 个输出，按全局 ID 过滤后索引本地专家。当前覆盖双 token prefill 和零贡献，后续以正式图验证 FULL／PP 的全专家调用及多 token 聚合。 | config 长度、越界 ID、形状/范围/预算错 |
+| `OnnxRuntimeModelRunner`／`makeSessionOptions` | session、custom op、显式海量 initializer 和状态 I/O | 校验已安装库和摘要，验证 EP 每角色只打开本地专家范围，测量 BF16 载入/预打包与工作区。保持 GDN、QSA 和 PLE 的逐层 I/O。 | ORT 无核、库/SHA 不匹配、状态 shape/dtype、会话预算 |
+| `NativeV3Placement`／`NativePlanProjectionBuilder` | 选择角色并绑定计划 | 沿用角色 ACK/Selection。把专家范围的物料承诺与 rank 绑定，投影两份同层 SUM slot，保持现有 `TENSOR_PARTIAL` wire。 | 未授权角色、错 rank 或消费者端口 |
+| `ProviderRoleWorker::admitFetchedStepInput`／`sumTensorBundleViews`／`NativeEpochCoordinator` | 验证对端 Data、计算 SUM 并推进 epoch | 用现有 Data/lineage 校验和经过封存的两个 slot，生产验证放在归约前，覆盖本地及远端值。归约后调用本地 APPLY。复用 `sumTensorBundleViews`，数学夹具 helper 不承担协议 admission。 | 重复/错误/迟到部分量、期限、非法输出 shape |
+| `Conversation`／`NativeProviderSession` | 跨请求会话和状态句柄 | 每轮成功后提交所有已选角色的本地状态，第二轮复原后执行后缀。失败或取消后释放本轮候选状态。 | 缺状态、错 lineage/boot、取消后到达 |
 
 ## Toy 必测负例
 
 - 错 ngram 行/越界 PLE shard；
-- 缺一个 EP partial、重复 rank、错 rank/edge；
+- EP 计划专家范围有重叠或空洞、错全局到本地索引、缺 partial、重复 rank、错 layer/edge/epoch；
+- 正例单独覆盖一个 rank 无本地命中时的有效零部分量，和两 rank 下一层输入包含相同的 shared expert；
 - 缺 GDN conv/recurrent 状态、错 session lineage；
-- QSA index 为空块/尾部不足 block；
+- QSA index 的空块、尾部不足 block，以及两条 query 的选择不同且不能看到未来位置；
 - PP cut 位置错、缺 `ple_input_ids` 或 M-RoPE 轴；
 - Toy 通过后才允许把同一 entry/config 切到 35B 形状。
 
@@ -194,6 +198,6 @@ gather、conversation cache 和 prompt chunk 的边界**。完整依据：
 
 ## 复审边界
 
-复查了 catalog／source-cache 准入、角色投影及 SUM、真实 runner 注册、会话 transfer、C++ fixture
-登记及 MiniNDN 入口。现有证据为官方 BF16 索引及全部分片文件头、ORT 头文件和源码调用链。
-CPU 小图、完整 ONNX 工件、内存实测、QSA 稀疏执行与 EP 状态接续均待验证。
+一层 EP 规划夹具已经从 catalog 准入到双 rank 角色、局部物料和有状态 ONNX entry。已有局部专家与
+QSA mask 的 ORT 组件结果。完整 Toy 层图的生成和分布式状态、35B ONNX 工件和安装版 MiniNDN
+均待验收。历史结果见[现有证据](../evidence/t01-ort-bf16-probe.md)。

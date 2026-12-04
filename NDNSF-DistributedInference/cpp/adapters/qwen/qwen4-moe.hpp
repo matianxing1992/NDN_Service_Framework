@@ -1,6 +1,8 @@
 #ifndef NDNSF_DI_ADAPTERS_QWEN_QWEN4_MOE_HPP
 #define NDNSF_DI_ADAPTERS_QWEN_QWEN4_MOE_HPP
 
+#include <ndn-cxx/util/span.hpp>
+
 #include <cstdint>
 #include <vector>
 
@@ -49,14 +51,14 @@ qwen4MoeExpertPartialBf16(const std::vector<float>& hidden, const MoeRouting& ro
                           const std::vector<std::uint16_t>& down,
                           std::int64_t expertBegin, std::int64_t expertEnd);
 
-/** Expert-range partial over a rank-local BF16 expert slice. */
+/** Expert-range partial over borrowed, native-endian BF16 weight bytes. */
 std::vector<float>
 qwen4MoeExpertPartialBf16Local(const std::vector<float>& hidden,
                                const MoeRouting& routing, std::int64_t tokens,
                                std::int64_t hiddenSize, std::int64_t intermediate,
                                std::int64_t topK,
-                               const std::vector<std::uint16_t>& gateUp,
-                               const std::vector<std::uint16_t>& down,
+                               ndn::span<const std::uint8_t> gateUp,
+                               ndn::span<const std::uint8_t> down,
                                std::int64_t localExperts, std::int64_t globalOffset,
                                std::int64_t globalBegin, std::int64_t globalEnd);
 

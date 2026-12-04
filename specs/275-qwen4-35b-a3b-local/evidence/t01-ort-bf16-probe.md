@@ -1158,3 +1158,265 @@ catalog 通过 `NativeRequestCatalog::load`，state mapping 为 `state_in -> sta
 - 测试 `RequestCatalogLoadsQwen4Ep2Forty` 通过。
 
 未完成：40 层逐步数值参考、MiniNDN 两轮。
+
+## 40 层局部 MoE 独立参考
+
+基于 `spec275@69dddbe9` 的 fixture，新增 Waf 原生目标 `qwen4-ep2-oracle`。
+以 FP64 独立计算各专家前向、全局 top-8 权重、部分量和状态；在测试视图中将图内 top-1
+改成固定的 top-8，并导出每层两个 rank 的部分量、SUM 和状态。第一步两个 rank 命中，
+第二步仅 rank0 命中，续用第一步的 ORT 状态。共比较 324 个张量，包含每一步的两个公开输出。
+
+- `./waf build --targets=qwen4-ep2-oracle,ndnsf-qwen4-custom-ops -j2` 通过。首次 Waf
+  停在测试源文件归属登记，加入 `sourceComponents` 后重跑通过。
+- `./build/qwen4-ep2-oracle tests/fixtures/spec275/qwen4-ep2-40.onnx "$PWD/build/libndnsf-qwen4-custom-ops.so"`
+  使用本机 ORT 1.26.0 通过。部分量及 SUM 最大绝对误差 `3.48219e-10`，状态最大绝对误差
+  `5.21786e-7`，采用 `2e-7 + 2e-5 × |reference|` 逐元素比较。第二步 rank1 逐层为零。
+  临时副本中，交换首层两路输出在 `p0_0` 被拒绝，差 `1.01e-4`；把公共状态输出改接旧状态在
+  `state_out` 被拒绝，差 `0.008625`；改写 rank1 专家起点在 `cfg1` 几何检查被拒绝。
+- 原图 SHA-256 `5d8e05d49a6c5433d88e2357dcca121392e64751d1b0f699216c9187cacbd202`，
+  oracle SHA-256 `371fd591b9fc58df2dda8c3bfc3150a6993f0b26b02065fcc914ba8e84e333c1`，
+  custom-op 库 SHA-256 `13b2ea0c52557a010418e169987574f796a3d979b2a40258427927b3ca77de75`。
+- 现有 `onnx-source --run_test='Spec182NativePlanning/RequestCatalogLoadsQwen4Ep2*'`
+  命中 3 个用例、19 个断言，全部通过。其中 40 层仍为单一 `FullModel`。
+
+本结果覆盖单 ORT 图的 routed MoE 和测试累计状态。该 fixture 没有完整 Qwen4 的 logits、
+GDN/QSA/PLE 状态和 NDNSF 双 Provider 通信。两个分量须再由两份真实角色计划发布和取回。
+
+## 本机算子和 C++ 回归
+
+- `spec242-hybrid-cut-tests --run_test='NativePreparationContext*'` 通过 7 项、77 个断言。
+  Qwen4 角色按封存的 custom-op domain 绑定本地绝对库路径和 SHA-256。缺摘要、摘要格式
+  错误和库内容不符均在使用前拒绝。
+- `QsaSelectRopeMask` 入口按 `[新 query 数, 历史和新增 key 数]` 生成选择。直接在 ORT 1.26
+  中串接 mask 和 `Attention`，以 4 个历史 KV 和 2 个新 query 对照手算，输出 `2.0`、`1.75`，
+  两份新增 KV 状态按序保留。旧的一维索引 `[0]` 仍选择第一个历史位置。二维 mask 的未来位置、
+  空行和形状错误均在 `Attention` 入口拒绝。图内持久化 indexer 状态待接线。
+- `MoeExpertPartialBf16Local` 从 ORT 已持有的 BF16 张量按字节视图访问命中行，每次 CALL
+  省去 rank 的 gate/up 和 down 全量复制。保留固定 T 配置，采用 `0` 表示按真实 `[T,H]` 读 T。
+  同一原生 oracle 复跑 40 层的 324 个张量并追加 `{T=2, H=64}` 两份局部分量。后者与 FP64
+  最大误差 `1.28174e-10`。这组用例不测 35B 页驻留或内存峰值。对应探针 SHA-256
+  `b79c4528fc820763ce9d77dcbdb3a7e9b2569ce6f7b6aa1dc46e7dc4bcc92df2`，库 SHA-256
+  `a0f1a7dbe2c4c213c8d02c1936ae36209f2bcf20a391ca719e2b63a567b397f8`。
+- 历史 11 条失败来自 4 个用例。复核 `origin/KVCache@8027f6c6` 及 `6eb7a851`、
+  `c22104ff`，现有行为要求复用 runner 在当前请求重绑证据，最后一个 epoch 还须通知
+  activation-only peer 自然退出。测试改为检查实际复用、证据身份及终端控制包，保留状态隔离。
+  两条 Qwen3 模型用例使用 `tests/run-checks.py` 校验过的本机 `Q06-I4` 封存资产。全量
+  `onnx-source` 在中间构建候选上通过 733/734 项，唯一失败是并行 Waf 重链接让当时运行的
+  `/proc/self/exe` 无法重新打开。当前候选稳定后单独复跑该用例，通过 7 个断言。
+  固定构建候选 SHA-256 `32747be524f4956339e67aaf645bea780f4a575a9084204ba96ac6b83305331a`
+  完整重跑通过 **735/735** 项、`11,829,852` 个断言，耗时 `730.34 s`，CPU 时间
+  `698.59 s user`／`23.29 s system`。该结果覆盖后续审查补丁前的原生候选。
+
+## 一层 Gated DeltaNet 生成图及本地部署接线
+
+- `generate-qwen4-gdn-ep2.py` 生成的图 SHA-256 为
+  `d1fa984938c13fbf2f30b2ca36c2b2045b746e590157ee7369ff676fb87ae4db`。两次生成逐字节一致。
+  `qwen4-ep2-oracle` 的第三个参数可运行该图，比较 `[5,7]` prefill 后 `[8,9]` append 与
+  `[5,7,8,9]` 的完整重放。两份 conv/recurrent、两路 BF16 partial 和 logits 最大差 `0`，
+  重置前缀状态则 logits 改变。该图带真实的 GDN 状态和 Toy 词表头，运行在单个 ORT session。
+- 该图由实际 `NativeRequestCatalog::load` 封存后，rank0 选择 14 个节点、3 个 CALL，rank1
+  选择 5 个节点、1 个 CALL。原生夹具还走通 material closure 和 entry 抽取，两个 rank 的
+  权重和状态各归其 owner。最终一层准入用例通过 31 个断言，覆盖错范围、串 rank 状态、错边类型、
+  错边角色和同一 CALL 中交换同形 successor。该用例未启动 NDN 端点。
+- 复查发现本机 renderer 原先只用两次独立请求，Provider 的受限环境也不接收 shell 的库变量。
+  Qwen4 渲染现在以 V2 stage roles 输出本机配置，绑定安装回执中的 custom-op 摘要，按封存的
+  本地 source-cache 生成模型输入，并让原生 `Conversation` 持有会话 journal。静态审查固定在
+  `69dddbe9` 加当前差异。MiniNDN 的 ACK/Selection、双向部分量和 checkpoint 仍需安装版实测。
+- 本机依赖探针通过 ONNX Runtime 1.26.0、ndn-cxx 和 NAC-ABE；旧 Waf 配置的安装预检因引用
+  Spec 273 临时 GGML SDK 拒绝。用维护安装器重建标准 DI 配置，继续保留该首个安装失败边界。
+- 安装版部署的首次 `--offline --plan` 在 `DEPLOYMENT_INSTALLED_FILE_MISMATCH` 退出，当时全局
+  安装还没有 `/usr/local/lib/libndnsf-qwen4-custom-ops.so`。两次安装调度因旧 Waf 配置包含
+  `--with-tests` 而启动整套测试目标编译，在全局物料更新前停止。显式 `--configure` 关闭测试
+  构建，沿维护的安装器刷新同一全局前缀。旧系统 pip 初始化失败，安装器的私有引导使用本机
+  wheelhouse，通过 `PIP_CONFIG_FILE` 禁用索引；离线解析探针找到完整依赖。
+- 全局安装核对 339 个原生文件，Provider 装载全局 DI 和 ORT 1.26.0，部署 `--offline --plan`
+  已通过。改用已安装的 custom-op 库复跑 Waf 原生 oracle，GDN replay 误差仍为 `0`。同一个
+  oracle 接通 `QsaProject → Concat → QsaSelectRopeMask → Attention`，用四个历史 token 加两个
+  新 token 检查选择矩阵、部分 RoPE、历史 raw key、KV 和 Attention，mask 全匹配，其余
+  最大绝对误差 `6.86963e-8`。逐 token 从零重放完整前缀，冻结 GDN 两轮结果
+  `[247,234,108]` 和 `[56,169,114]`。oracle 与安装版 custom-op 库 SHA-256 分别为
+  `354531ad68f3c862b48b802df4c5320c4dc10223a3420878233a09fade5eb16a` 和
+  `ee21b262f788a54dae3e96bd1bc66ad33a57bf0d4579258a88183e4798cf23aa`。
+
+### 安装版 MiniNDN 一层 GDN EP2
+
+同机 4 个 MiniNDN namespace，wired-star 的每条链路 1 Gbit/s、0.25 ms；安装版 Provider
+各占一个节点，以本机 source-cache 装载相同 ONNX 封存源。用安装版 renderer `--offline`、
+`ndnsf-di cluster check`、`cluster up --timeout 140 --timing` 及 C++ `multiturn-oracle
+--require-multi-token --require-fixed-role-conversation 2 3`。
+
+| 尝试 | 配置摘要／前缀 | 结果 | 清理 |
+| --- | --- | --- | --- |
+| v1 | `7406640d23998a15` | root 操作目录存在非 root 所有的祖先，拓扑创建前拒绝。 | 未启动 |
+| v2 | `d8c18a356e7ca8b7` | 私有 `/var/lib` 路径通过；catalog adapter 声明 `task`，请求为 `text-generation`，Requester preparation 拒绝。 | 13 项零残留、无强制退出 |
+| v3 | `ab498ce562612616` | 任务修正后旧 planning graph digest 被拒绝。原生 SDK 重封描述符；ONNX 源摘要不变。 | 13 项零残留、无强制退出 |
+| v4 | `e7a6ea289f36ac282` | 两轮完成并通过安装版 C++ 会话／固定角色检查。六个 token 独立对比全匹配。 | 13 项零残留、无强制退出 |
+
+v4 boot `0b67db6c90634e9587a9bf7beae3935b`，catalog SHA-256
+`7b4a2ec1460380b5b826f9738bd2d53f25560e8a602c2b4f7422884a5850928e`。源目录封存
+manifest SHA-256 `c405f34331de61a862fdbf22dc87bb80d9fa41c8d1529acf3e5ead3e44faf674`。
+本机结构化摘要 `results/spec275-local-gdn.XchYaZ/minindn-one-layer.json`。
+
+| 轮次 | Requester wall／CPU ms | Rank0／1 CPU ms | token | 已提交前缀 | 两 rank 会话状态命中／重算 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 958.344／236.431 | 361.054／280.959 | `247,234,108` | 5 | 否／0 |
+| 2 | 238.299／96.353 | 83.519／68.684 | `56,169,114` | 10 | 是／0 |
+
+Requester wall 从提交前到该轮终态；每个 rank 每轮实际运行四个 epoch 和四次 SUM，双向每轮
+各发布四份部分量，保护后发布计量为每方向 3,446 B。两轮各有两份角色 receipt，前缀摘要与
+全 token transcript 一致。模型物料取自本机缓存，无 Repo actor。C++ 会话 oracle 未执行专项
+checkpoint 认证审计。完整 40 层、PP2、FULL 及全尺寸模型仍待验收。
+
+### 安装版 MiniNDN 一层 QSA EP2
+
+`generate-qwen4-gdn-ep2.py --qsa-layer --deployment` 生成 49 个节点，包含两路 raw-key/KV
+状态。用 raw-key 前缀长度提供连续文本位置，用每 token 的部分 RoPE 构造 QSA mask。全图的
+两路 partial、两 rank 的六份 state 和词表 logits 与完整前缀重放误差为 `0`。重置前缀
+会改变 logits。图 SHA-256 `a0e98c88e1886490ddcf94ff480686d83c6b7cc4f55a12b2c69eeb5c31b3941f`。
+
+同一安装版和 MiniNDN 拓扑首次运行通过。配置 SHA-256
+`a5937d6aac8c5d0a56186a6ffd5327736f689a9146b1529d3171bb0d928e1585`，
+boot `7ca5bd4b32ed409aadeb503e56a0f89e`。Requester wall 为 `1113.616 / 397.567 ms`，
+CPU 为 `362.708 / 156.554 ms`；分别得到 `247,234,108` 与 `56,239,11`，与从零重放一致。
+安装版 C++ 会话 oracle 通过，每个 rank 每轮完成四次 SUM，两个方向各发布四份部分量。
+首轮、次轮前缀为 5、10，第二轮两 rank 命中前一轮状态，旧前缀重算为零。
+本机 source-cache 装载模型，13 项零残留、无强制退出。该结果覆盖单层 QSA 和连续文本位置。
+
+### 安装版 MiniNDN PLE 与 GDN EP2
+
+`generate-qwen4-gdn-ep2.py --ple-layer --deployment` 增加 PLE ngram、卷积及最近两个 token
+的本地状态。ONNX `PleLayer` 从实际 `[T,streams,H]` 接收动态 T；两份最近 token 状态的
+EOS 初值取自封存的 `PleNgramContext` 配置。ORT 直接比较两 token prefill、两 token append
+与整段重放，logits、部分量、卷积及 GDN 状态最大误差 `0`，最近 token 精确一致。
+图 SHA-256 `551cdb4ce466effa39f541d35c0cf4abc9360f6e2c9f6a14347e072371ede971`。
+
+| 尝试 | 配置摘要／前缀 | 结果 |
+| --- | --- | --- |
+| v1 | `12b794522ab91872` | C++ 会话结构通过，首轮第二个 token 与重放不同。Provider runner 未接收计划里的 EOS，按零初始化。 |
+| v2 | `7f77c09f9f9277a9` | 修正 runner 绑定后六个 token 与重放一致。C++ 会话检查通过，13 项零残留、无强制退出。 |
+
+v2 boot `ac76ceca14fd4d5c974e3864e4e385dc`。Requester 两轮 wall `1154.4 / 303.296 ms`，
+CPU `379.696 / 125.153 ms`，token 为 `98,250,92`／`177,44,191`。各 rank 每轮四次 SUM，
+次轮命中会话状态并且无旧前缀重算。
+
+### 四层和 40 层的跨层入口
+
+`generate-qwen4-toy-stack.py` 组合 GDN、PLE 和 QSA，在 PLE 所在层保留两个 rank 的 token
+依赖。原生 catalog 从源图实际 CALL 边界生成并校验计划。四层有 24 个步骤、10 条跨 rank
+边，40 层有 240 个步骤、82 条跨 rank 边。Toy 在同类型层间复用固定的测试权重，router
+系数按层缩放；FULL、PP2 和 EP2 使用相同的 Toy 权重与输入。
+`qwen4-toy-stack-oracle` 从零重放完整历史。对比四层的 22 份状态和 16 份每层部分量/SUM，
+40 层的 184 份状态和 160 份每层部分量/SUM，最大误差均为 `0`。四层 MiniNDN 六 token
+`98,135,206`／`187,81,163` 与重放相同。
+
+| 40 层尝试 | 首个失败边界 | 处置 |
+| --- | --- | --- |
+| v1 | `DI_NATIVE_ONNX_ENTRY_BUDGET` | 内联权重被多个 CALL 图重复复制。Requester 的 lease 报错出现在装配取消之后。 |
+| v2 | `DI_NATIVE_ONNX_ENTRY_BUDGET` | 外置源通过 catalog，但角色物料将小于 1 MiB 的权重重新内联。 |
+| v3 | `DI_ONNX_SESSION_CACHE_CAPACITY` | Qwen4 data-only 权重保留在角色共享外置文件后通过装配。两 rank 各需要 81／79 个会话，超过 Provider 默认 64。 |
+| v4 | 通过 | 现有 `runner-cache-entries` 由宿主按每角色封存的 CALL 数配置。两轮 token、rank 状态接续和非强制清理均通过。 |
+
+v4 保持同一 40 层输入、组网、请求时限和 64 MiB 角色装配预算。配置 SHA-256
+`dd1f28430de05f3209a514b8fab94cc54cd6942c2711c24844e0dfd053afa5bb`，
+boot `b33a1e2882a54900acf291664177af75`。ONNX、外置权重和 catalog 的 SHA-256 依次为
+`dbad48a82a3fa94d71e3560bdfcd87646b08db0bbc1aeaed6b63bcca6d71573e`、
+`e927b3eab52de923e51d45478844ce4a3a713e4997510e37937f6f249bf4f705`、
+`42f39a932f594b56954e216c0a2d12f308c76fa0f1bb63e24d0569fd55a8bed6`。
+本机摘要为 `results/spec275-toy-stack.Mm7K6mDM/minindn-toy40-ep2.json`。
+
+| 轮次 | Requester wall／CPU ms | Rank0／1 CPU ms | token | 已提交前缀 | 双 rank 状态命中／旧前缀重算 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 4379.287／839.648 | 2859.465／2764.236 | `207,114,39` | 5 | 否／0 |
+| 2 | 2123.114／397.738 | 1652.881／1609.076 | `96,113,33` | 10 | 是／0 |
+
+沿安装版 renderer `--offline`、`cluster check`、`cluster up --timeout 140 --timing`
+和 C++ `multiturn-oracle --require-multi-token --require-fixed-role-conversation 2 3` 执行。
+两个前缀分别以 `[5,7]`、`[8,9]` 提交，每轮四个 epoch，每个 rank 每轮 160 次 SUM，
+每个 epoch 两个方向各有 40 个独立部分量边。每方向每轮保护后部分量发布计量为 139,080 B，
+口径为应用发布数据。六个 token 与从零重放逐项一致，两个 rank 的会话 lineage 检查通过。
+模型由本机 source-cache 装载，13 个受管进程或 namespace 项自然退出。checkpoint 专项认证审计待验证。
+
+原生 ONNX 回归候选包含 PLE state 绑定，通过 729 个用例和 11,829,315 个断言，
+总 wall 741.04 s。该次回归的二进制早于 40 层装配的 Qwen4 外置物料策略，后者由 v4
+安装版本机运行覆盖。完整模型 33 个 BF16 shard 在本机已检查的模型缓存、结果目录和 `/opt` 中未找到。
+
+### 40 层 FULL 与 PP2 cut20
+
+`generate-qwen4-toy-stack.py --mode full|pp2` 生成字节一致的 40 层 ONNX 与 BF16 权重。
+图 SHA-256 `54f9ec0ddae132dbeb1accafd658520b9e9bfdf51a9586b5d2b5798715c4e82c`，权重摘要同
+EP2 v4。每层执行一次 trunk、shared 和 residual，两个专家分片在同一 CALL 内相加。
+`qwen4-toy-catalog` 由真实 ONNX 边界验证 FULL 的一个 CALL 和 PP2 的两个 CALL。FULL 角色的图和 entry
+闭包为 14,695,667 B，PP2 的两个角色为 13,158,411 B／9,175,279 B，均保留共享外置权重。
+
+| 布局与尝试 | 首个失败边界或结果 | 处置 |
+| --- | --- | --- |
+| FULL／PP2 catalog 初次 | `native role tensor identity is out of range` | 普通阶段沿用度为一的默认角色形状。只为真实 EP rank 封存张量分片身份。 |
+| PP2 部署 v1 | `DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID` | renderer 校验单角色 FULL、两阶段 PP2 或同阶段双 rank EP2，按 stage 顺序读取角色。 |
+| FULL 首轮实测 | 两轮完成，非强制清理 | 配置 `f0891648df274dce67c94c6dc26de7831a04d09ae23b6c6684e336c706687d13`，boot `d9f995e7c98941c2b4bd3eefd9f9efe5`。 |
+| FULL 诊断采集 | 八个 epoch 的 744 份状态和 logits 逐项匹配，最大误差 `0` | 对比以完整历史从零执行的 40 层 FULL；两轮采样 token 与 EP2 v4 一致。 |
+| PP2 部署 v2 | 三份受保护切点数据到齐。Stage1 把 `position_ids` 误判为需要自动合成的位置输入。 | 核对 `KVCache@8027f6c6` 后，沿 CALL 的显式 slot 绑定保留收到的位置张量，保留旧路径的位置策略检查。 |
+| PP2 部署 v3 | 同一位置策略拒绝 | `NativeModelRunner` 新建 leaf 时清空了已核验的 entry 绑定。canonical leaf 直接调用后端工厂时保留该绑定。 |
+| PP2 部署 v4 | 两轮完成，逐 epoch 验收通过。 | 配置 `3c3ca77245d08d7ac870155349ad3e58b8454f89180a08f34918bc6801114324`，boot `6f0663dcf3034ee39c347d26b4233d8d`。 |
+
+| 布局／采集 | 配置 SHA-256 | 八个 epoch 的采集张量 | 对完整历史 FULL 重放最大绝对误差 |
+| --- | --- | ---: | ---: |
+| FULL | `2afe6d2124d447e97a5c5202d0176cae6053fa96895ada833504b9064de4a573` | 744 | 0 |
+| PP2 | `3dc76548683e613dfdd7d441f8708e2516c3c8c661caa32a03e34eb89a8487c3` | 768 | 0 |
+| EP2 部分量 | `3bccb8bafe603baf496581e4675c144af11894978438629353303ec1034bcbee` | 2,120 | 0 |
+| EP2 两 rank SUM | `2f3297eedcbaa053153984b0c7950df9d84e5f12438e1dfd6a9dbd25a5bb6873` | 2,120 | 0 |
+
+四次诊断采集使用同一全局 DI 候选，库 SHA-256 `28325921317e9fe9423828baf1f01452c6fddd9d11fa0e3272626ac377f6b03a`。
+每次采集覆盖两轮的 prefill、两次 decode 和末尾状态提交。C++ oracle 逐 epoch 核对值、shape、dtype、
+所属角色和完整的状态端口集合。PP2 的三个切点张量分别以原生产者名工作，每份在 Stage1 实际验证 8 次。
+第二轮所有角色命中各自的 conversation 状态，旧前缀重算为零。各布局生成 `207,114,39`／`96,113,33`，
+提交前缀为 5／10。单 Provider 有 12 项自然退出，两 Provider 有 13 项自然退出，无遗留 namespace 或接口。
+诊断摘要 `results/spec275-toy-serial.BTkMMlo7/minindn-verified.json`。
+
+| 布局，关闭张量采集 | Requester 两轮 wall ms | Requester 两轮 CPU ms | 分布式数据观察 |
+| --- | --- | --- | --- |
+| FULL | 2271.428／400.210 | 314.403／137.101 | 单 Provider。 |
+| PP2 | 2129.810／600.726 | 399.124／177.645 | 每轮 12 份切点发布，保护后的应用发布计量为 11,738 B。 |
+| EP2 v4 | 4379.287／2123.114 | 839.648／397.738 | 每个 rank 每轮 160 次 SUM。 |
+
+三个记录来自本机 1 Gbit/s、每链路 0.25 ms 的正确性运行。Requester wall 从本轮提交到终态。
+这些单次数据用于解释 Toy 路径，正式性能资格仍需匹配候选、资源和重复轮次。
+
+复现时由 Waf 构建 `qwen4-toy-catalog` 和 `qwen4-toy-stack-oracle`。在独立输出目录先执行
+`generate-qwen4-toy-stack.py stack.onnx --mode MODE`，再执行
+`qwen4-toy-catalog stack.onnx stack.layout.json stack.catalog.json`。用
+`generate-qwen4-toy-stack.py INPUTS --mode MODE --catalog stack.catalog.json` 制备 renderer 的输入。
+诊断采集另建一组 inputs，FULL 或 PP2 加 `--capture outputs`，EP2 分别加
+`--capture partials` 和 `--capture sums`。部署沿前述安装版命令运行。比较器的首两个参数是 FULL
+图和安装的 custom-op 库，随后在 FULL 下传入一个、PP2 或 EP2 下传入两个 Provider 的
+`.kv-complete` 目录。EP2 最后附加 `partials` 或 `sums`，用于校验完整的预期端口集合。
+
+配置负例仅修改同一部署的自定义库 SHA。安装版 `cluster check` 返回
+`DEPLOYMENT_CONFIG_INVALID:provider.parameters.custom-ops.sha256:custom operator library digest mismatch`。
+源图负例改动 SUM 层号时，原生 catalog 拒绝跨层规约且无 catalog 输出。删除一个专家组时，生成工具
+在图覆盖校验处拒绝，缺失 rank 的运行时边界由原生 SUM 缺 contribution 用例覆盖。
+最终候选的 `tp-tests` 通过 8 个定向用例、208 个断言，包含
+`GenerationBoundPeerAdmissionIsStrictOnEveryDeliveryPath`、`SealedSumRequiresEveryDeclaredContribution`、
+`SealedStepRejectsDuplicateContributionsForOneSlot`、`LatePartialFailsTheUnitInsteadOfReducingASubset`
+和 `CancellationTerminatesTheUnitExactlyOnce`。这些用例覆盖生产 worker 侧的依赖准入与终态，
+独立于 MiniNDN 的正向两轮数值测量。
+最终宿主部署回归在要求的 venv 中通过 1,047 个用例，wall 162.26 s。
+最终原生 `onnx-source` 通过 729 项和 11,829,311 个断言，wall 742.16 s。
+Waf 测试二进制 SHA-256 `ae1ade23a1a9a9eeaf7eea4a7da875bcb8bad2ff251a3d955df810b9841b001d`。
+该候选包含 canonical leaf 的位置输入绑定，并使用由测试资产准入校验的本机 Q06-I4 夹具和真实装配 worker。
+
+归档 `results/spec275-toy-serial.BTkMMlo7/minindn-closeout.json` 保存成功和失败尝试的请求时序、
+首个失败点及清理统计。核对归档可读、受管进程已退出且目录无挂载后，按 18 个本轮运行目录的清单
+移除临时凭据、Provider 物料和原始采集，文件系统实测释放约 1.48 GB。保留固定配置摘要、
+每轮统计、张量对照结果和可复现夹具。逐元素采集可从本机夹具重跑。清理回执见同目录
+`minindn-cleanup.json`。
+
+### T01 本机物料复核
+
+`~/.cache/ndnsf/qwen4-35b-a3b/source` 有配置和元数据，完整 safetensors 数为 `0/33`。
+唯一下载残片长 335,173,575 B，读取本地 safetensors header 中 12 个张量的末尾偏移后，
+其完整长度应至少为 3,840,087,952 B。T01 仍需完整本机源权重和冻结的实际 ONNX 导出。
+Toy 的已验证安装链由 `DI_NativeRequester` 创建 `NativeFilesystemSourceProvider` 和
+`NativeFilesystemArtifactPublisher`。Provider 从认证的角色闭包获取选中的文件范围，逐块校验
+摘要后生成角色 sidecar。按 111 GB 文本物料，原生块上限为 1 MiB，单个 manifest 或 receipt
+对象上限为 64 MiB。T01 先核对真实导出后两种索引的编码大小、角色闭包和制备峰值，随后执行
+单 Provider 两轮实测。该核对使用现有本地缓存机制和角色认证条件。

@@ -11,7 +11,10 @@ nodes=[]; inits=[]
 def f(name, shape):
     n=1
     for d in shape: n*=d
-    inits.append(helper.make_tensor(name,TensorProto.FLOAT,shape,[random.Random(1234+n).uniform(-0.01,0.01) for _ in range(n)])); return name
+    rng = random.Random("spec275/qwen4-toy/" + name)
+    inits.append(helper.make_tensor(name, TensorProto.FLOAT, shape,
+                                    [rng.uniform(-0.01, 0.01) for _ in range(n)]))
+    return name
 def i(name, vals):
     inits.append(helper.make_tensor(name,TensorProto.INT64,[len(vals)],vals)); return name
 def bf(name, shape, words):

@@ -62,10 +62,11 @@ qwen4QsaSelectRope(const std::vector<float>& query, std::int64_t queryHeads,
                    const std::vector<float>& cos, const std::vector<float>& sin,
                    std::int64_t blockSize, std::int64_t blockTopK)
 {
+  const auto rotaryDim = tokens > 0 ? cos.size() / tokens : 0;
   if (queryHeads <= 0 || headDim <= 0 || tokens <= 0 || blockSize <= 0 ||
       blockTopK <= 0 || keyNorm.size() != static_cast<std::size_t>(headDim) ||
-      cos.size() != static_cast<std::size_t>(tokens * headDim) ||
-      sin.size() != static_cast<std::size_t>(tokens * headDim) ||
+      rotaryDim == 0 || rotaryDim > static_cast<std::size_t>(headDim) || rotaryDim % 2 != 0 ||
+      cos.size() != tokens * rotaryDim || sin.size() != cos.size() ||
       query.size() != static_cast<std::size_t>(queryHeads * headDim) ||
       rawKeys.size() != static_cast<std::size_t>(tokens * headDim))
     throw std::invalid_argument("QWEN4_QSA_SELECT_ROPE");
@@ -84,9 +85,9 @@ qwen4QsaSelectRope(const std::vector<float>& query, std::int64_t queryHeads,
     const auto scale = static_cast<float>(1.0 / std::sqrt(sum / headDim + 1e-6));
     for (std::int64_t column = 0; column < headDim; ++column)
       pooled[column] *= scale * (1.0F + keyNorm[column]);
-    const auto base = static_cast<std::size_t>(blockIndex * blockSize * headDim);
-    const auto half = headDim / 2;
-    for (std::int64_t column = 0; column < half; ++column) {
+    const auto base = blockIndex * blockSize * rotaryDim;
+    const auto half = rotaryDim / 2;
+    for (std::size_t column = 0; column < half; ++column) {
       const auto first = pooled[column];
       const auto second = pooled[column + half];
       const auto cosFirst = cos[base + column];
@@ -127,34 +128,38 @@ qwen4QsaSelectRope(const std::vector<float>& query, std::int64_t queryHeads,
 std::vector<std::int64_t>
 qwen4QsaSelectRopeMask(const std::vector<float>& query, std::int64_t queryHeads,
                        std::int64_t headDim, const std::vector<float>& rawKeys,
-                       std::int64_t tokens, const std::vector<float>& keyNorm,
+                       std::int64_t queryTokens, std::int64_t keyTokens,
+                       const std::vector<float>& keyNorm,
                        const std::vector<float>& cos, const std::vector<float>& sin,
                        std::int64_t blockSize, std::int64_t blockTopK)
 {
-  if (tokens <= 0 || queryHeads <= 0 || headDim <= 0 || blockSize <= 0 ||
+  const auto rotaryDim = keyTokens > 0 ? cos.size() / keyTokens : 0;
+  if (queryTokens <= 0 || keyTokens < queryTokens || queryHeads <= 0 ||
+      headDim <= 0 || blockSize <= 0 ||
       blockTopK <= 0 ||
-      query.size() != static_cast<std::size_t>(tokens * queryHeads * headDim) ||
-      rawKeys.size() != static_cast<std::size_t>(tokens * headDim) ||
+      query.size() != static_cast<std::size_t>(queryTokens * queryHeads * headDim) ||
+      rawKeys.size() != static_cast<std::size_t>(keyTokens * headDim) ||
       keyNorm.size() != static_cast<std::size_t>(headDim) ||
-      cos.size() != static_cast<std::size_t>(tokens * headDim) ||
-      sin.size() != static_cast<std::size_t>(tokens * headDim))
+      rotaryDim == 0 || rotaryDim > static_cast<std::size_t>(headDim) || rotaryDim % 2 != 0 ||
+      cos.size() != keyTokens * rotaryDim || sin.size() != cos.size())
     throw std::invalid_argument("QWEN4_QSA_SELECT_ROPE_MASK");
-  std::vector<std::int64_t> mask(static_cast<std::size_t>(tokens * tokens), 0);
-  for (std::int64_t queryIndex = 0; queryIndex < tokens; ++queryIndex) {
-    const auto visible = queryIndex + 1;
+  const auto cachedTokens = keyTokens - queryTokens;
+  std::vector<std::int64_t> mask(static_cast<std::size_t>(queryTokens * keyTokens), 0);
+  for (std::int64_t queryIndex = 0; queryIndex < queryTokens; ++queryIndex) {
+    const auto visible = cachedTokens + queryIndex + 1;
     std::vector<float> querySlice(
       query.begin() + queryIndex * queryHeads * headDim,
       query.begin() + (queryIndex + 1) * queryHeads * headDim);
     std::vector<float> keySlice(rawKeys.begin(), rawKeys.begin() + visible * headDim);
-    std::vector<float> cosSlice(cos.begin(), cos.begin() + visible * headDim);
-    std::vector<float> sinSlice(sin.begin(), sin.begin() + visible * headDim);
+    std::vector<float> cosSlice(cos.begin(), cos.begin() + visible * rotaryDim);
+    std::vector<float> sinSlice(sin.begin(), sin.begin() + visible * rotaryDim);
     const auto selected = qwen4QsaSelectRope(
       querySlice, queryHeads, headDim, keySlice, visible, keyNorm, cosSlice, sinSlice,
       blockSize, blockTopK);
     for (const auto token : selected) {
       if (token < 0 || token >= visible)
         throw std::invalid_argument("QWEN4_QSA_SELECT_ROPE_MASK");
-      mask[static_cast<std::size_t>(queryIndex * tokens + token)] = 1;
+      mask[static_cast<std::size_t>(queryIndex * keyTokens + token)] = 1;
     }
   }
   return mask;

@@ -4,42 +4,53 @@
 
 | 任务／详情 | 状态 | 依赖 | 证据与剩余验收 | Updated |
 | --- | --- | --- | --- | --- |
-| [T00 · Toy 合同与两轮会话](#t00--toy-合同与两轮会话) | IN_PROGRESS | — | rank-local BF16 和 QSA mask 已有局部验证。当前动作是让原生 catalog 生成一层有状态 EP2 候选，并核对两 rank 物料与 SUM slots。 | 2026-12-04 11:38 -06:00 |
-| [T01 · 冻结物料和 CPU FULL](#t01--冻结物料和-cpu-full) | NOT_STARTED | T00 | 等 Toy 通过。核对本机 BF16 缓存并制备完整 ONNX，再做本机 FULL；历史 Tiger 结果仅供参考。 | 2026-12-04 11:38 -06:00 |
+| [T00 · Toy 合同与两轮会话](#t00--toy-合同与两轮会话) | DONE | — | 40 层 FULL、PP2 cut20、EP2 两轮和逐 epoch 张量对照通过。原生宽测 729 项、定向故障测试 8 项和宿主部署 1,047 项通过。 | 2026-12-04 |
+| [T01 · 冻结物料和 CPU FULL](#t01--冻结物料和-cpu-full) | IN_PROGRESS | T00 | 本机已有配置和元数据，完整 BF16 shard 为 0/33。待完整本机源物料、正式 ONNX 制备和真实模型的 CPU FULL。 | 2026-12-04 |
 | [T02 · PP 与会话](#t02--pp-与会话) | NOT_STARTED | T01 | 已核算 cut20 权重并定位会话接续。待以 T00 的同一流程验证 35B 双段。 | 2026-12-04 11:38 -06:00 |
 | [T03 · EP 与全量对照](#t03--ep-与全量对照) | NOT_STARTED | T02 | 已核对 BF16 专家轴和 SUM 端口。待用 T00 的同一契约完成 35B 双 rank 资格和峰值复核。 | 2026-12-04 11:38 -06:00 |
 
 ### T00 · Toy 合同与两轮会话
 
-- [ ] **当前动作。** 从 `NativeRequestCatalog::load` 的真实入口开始，用一层 stateful GDN/MoE
-  小夹具表达两个 EP rank。新增最小候选生成和原生断言，验证本地专家范围、每 rank 状态映射、
-  两个不同来源的 SUM slots 和错范围拒绝。复用现有 V3 step/edge 格式，在 Waf 的
-  `unit-tests` 目标下运行 `Spec233OnnxSource` 的新增原生用例。
-  [catalog 到会话调用链](contracts/execution.md#当前调用链与改动)
-- [ ] 把该候选沿同一链接到 `MoeExpertPartialBf16Local`，接通
-  `QsaSelectRopeMask` 到 attention 和历史位置状态。沿 40 层图核对全局 ID 到局部索引、有效零部分量、
-  非退化路由、多 token prefill／append 和逐步状态。走真实 ACK/Selection、两个 rank 的 Data 准入、
-  SUM 和会话提交。绑定安装版 custom-op 库及摘要。验证错库、重复／错误／缺 rank、错层／epoch／lineage、
-  取消和清理。 [专家契约](contracts/ep2-qwen4-toy.md) · [状态端口](contracts/execution.md#onnx-子图物料与状态端口)
-- [ ] 从 [Toy 形状](contracts/execution.md#qwen4-toy-形状)生成一套可复现非退化资产，
-  通过维护的宿主 renderer 形成 `ndnsf-di-deployment-v1`。准备 source-cache、catalog、tokenizer、
-  generation options、Provider/Authority/Requester 和测试证书。所有输入和证书均在本机生成。
-  同步校验 40 层、合法 toy EOS、
-  足以容纳两轮的上下文和真实存在的 ONNX 文件。EP fixture 按张量用一次 RNG 生成不同元素，
-  并断言路由覆盖两个 rank，解决当前逐元素重复设置同一随机种子的问题。用安装版 `ndnsf-di cluster check`
-  后 `cluster up` 启动实际 MiniNDN。用同一 native 入口完成 FULL、PP2 cut20、EP2 的两轮请求，
-  各轮有多 token prefill 和至少两次 decode。校验逐步 token/logits、GDN/QSA/PLE 状态、FULL 的全历史
-  重放、模型 Repo 零读写和自然退出。已存在的四层 profile 或 Python 逐层求和只能定位问题。
+- [x] 验证现有一层／40 层单进程 EP2 夹具。新增原生逐层独立数值参考，覆盖两 rank 命中、
+  有效零贡献、两步 state 传递和 rank 交换错误。详见[运行记录](evidence/t01-ort-bf16-probe.md)。
+- [x] 由 `NativeRequestCatalog::load` 封存一层双 rank 的 V2 计划，用原生 C++ 夹具验证
+  `[0,128)`／`[128,256)`、双向 SUM、每 rank 的独立状态端口和 material/entry 闭包。
+  `Spec182NativePlanning/RequestCatalogBindsQwen4ExpertRanksToSourceAndLocalState` 通过 31 个断言，
+  含错专家范围、串 rank 状态、错依赖类型／发送角色和交换同形状态。规划夹具状态是最小累计张量。
+- [x] `generate-qwen4-gdn-ep2.py --deployment` 制备一层实际生成图、原生 catalog 和本机 profile。
+  本机 C++ ORT 对照两步 prefill／append 与整段重放。保留每个 rank 的 GDN conv/recurrent，
+  并以从零重跑的 FULL 图冻结两轮逐 token 贪婪输出。
+- [x] 安装版 Qwen4 custom-op 库通过 QSA 组合算子对照。投影接收每个新增 token 的部分 RoPE，
+  原始 key 接到旧前缀后生成因果 mask，Attention 使用同一位置切片。两个新 token 的 mask、
+  新旧 KV、原始 key 和输出均与独立手算一致。完整 Toy 图仍须绑定各层的状态端口。
+- [x] 安装版 `ndnsf-di cluster check` 和本机 MiniNDN 用一层 GDN 验证实际 ACK/Selection、
+  两向部分量、两轮 token、前缀接续和非强制退出。第二轮两 rank 均命中会话状态，旧前缀重算为零。
+- [x] 一层 QSA EP2 以实际 raw-key 长度恢复连续文本位置，绑定两个 rank 的 KV／raw key。
+  本机 ORT 逐步状态与整段重放一致，安装版 MiniNDN 的六个 token、角色接续及清理符合验收。
+- [x] 含 PLE 的 GDN 层验证动态 prefill、卷积状态和最近两个 token。C++ 规划从源算子封存
+  初始 EOS 值，Provider 把当前角色的值传给各自的 ONNX entry。两轮 MiniNDN token 与独立重放一致。
+- [x] 将 GDN、QSA 和 PLE 接入同一条 40 层 EP2 图及角色计划。本机生成 source-cache、catalog、
+  tokenizer、generation options 和测试证书，经维护的 renderer 生成 `ndnsf-di-deployment-v1`。
+  安装版 `cluster check`、`cluster up` 通过，覆盖双 rank Data、SUM、两轮 token、状态接续和自然退出。
+  [运行记录](evidence/t01-ort-bf16-probe.md#四层和-40-层的跨层入口)
+- [x] 复核 EP2 准入、错库、重复／错误／缺 rank、错层和 epoch／lineage 比对。原生通用
+  worker 的实际准入用例拒绝缺失或错误的 lineage、缺失及重复的贡献和超时后到达的数据，
+  并检查失败和取消后的清理与无后继执行。错库由安装部署入口拒绝，错层由 Qwen4 catalog 拒绝。
+  [专家契约](contracts/ep2-qwen4-toy.md) · [状态端口](contracts/execution.md#onnx-子图物料与状态端口)
+- [x] FULL 和 PP2 复用 Qwen4 V2 源图角色准备、custom-op 和本地状态绑定。安装版 MiniNDN
+  三种布局均完成两轮，每轮一次双 token prefill、两次 decode 和末尾状态提交。由 FULL 全历史
+  重放核对六个 token、八个 epoch 的 logits、GDN/QSA/PLE 状态及 PP2 切点，另分两次核对
+  EP2 的 80 份每 epoch 专家部分量和 80 份每 epoch SUM。所有模型输入来自本机缓存，全部受管进程自然退出。
 
 ### T01 · 冻结物料和 CPU FULL
 
 - [ ] 用本机 ORT 1.26.0 的 CPU runner 检查 BF16 外置权重、按需 FP32 展开、PLE gather/EOS、四流
   residual、Gated DeltaNet、QSA 和两份 MoE 部分量；PP 切点载荷必须含 `ple_input_ids`
   与 `position_ids[4,T]`。
-- [ ] 已完成的 native 契约：`ExternalBf16RowsRequireCastBeforeCpuMatMul`（BF16
+- [x] 原生组件契约 `ExternalBf16RowsRequireCastBeforeCpuMatMul`（BF16
   external Gather/Cast 可用，BF16 MatMul 无 CPU kernel）和
   `Qwen4PleNgramIdsMatchFrozenLayerOneFacts`（PLE/HC/MoE/GDN/QSA/mRoPE 组件样例）。
-  完整 CPU 小图、真实权重、ONNX entry 和峰值仍待验证；详见
+  真实权重、完整模型 ONNX entry 和峰值仍待验证；详见
   [T01 探针](evidence/t01-ort-bf16-probe.md)。
 - [ ] 核对本机只读源缓存的 33 个 shard 和官方固定摘要。源文件若尚未准备，记录到 T01 的资产状态，
   T00 的本机实现和验证继续。正式制备和运行从本机缓存开始。
@@ -77,7 +88,7 @@
 DSH 会话 `session-047f8afc-adba-4d87-a7a2-42f0ebc74fb7` 的同一目标记录了 18 次
 `block`、17 次 `resume`。最后一次为 seq 42073、revision 36、217/256 轮，原因码
 `model-reported`。旧报告反复将计划内代码、草案配置和下游任务前置条件列为目标阻塞。
-续跑从 T00 当前动作开始，以上输入均可在本地处理。
+续跑完成了 T00 的三布局正向验收。T01 的全尺寸模型权重仍需出现在本机源缓存中。
 
 复查 `spec275@0f3fb544`，BF16 已有 rank-local 算子，QSA mask 生成与 attention 消费已有各自的
 组件记录。仍须接进生产层图、状态和真实 NDN 规约。`/usr/local/bin/ndnsf-di cluster check --config tests/fixtures/spec275/local-profile-full-minindn.json`
@@ -274,4 +285,4 @@ final partial_norm=5.546e-9 非零；state 两行一致；此前与最后一层 
 
 ### 2026-12-04 40 层 EP2 catalog
 
-40 层图加载通过；final partial 非零、state 两行一致；待逐步参考和 MiniNDN。
+早期 40 层 catalog 通过结构检查。含 GDN、QSA、PLE 的后续候选见[两轮实测](evidence/t01-ort-bf16-probe.md#四层和-40-层的跨层入口)。

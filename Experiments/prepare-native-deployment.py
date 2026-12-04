@@ -68,6 +68,21 @@ def write_json(path, value):
         stream.write("\n")
 
 
+def installed_file(prefix, path, ledger):
+    row = ledger["files"].get(str(path), {}).get("installed", {})
+    if path.is_symlink():
+        if row.get("kind") != "symlink" or os.readlink(str(path)) != row.get("target"):
+            raise ValueError("DEPLOYMENT_INSTALLED_LINK_MISMATCH: " + str(path))
+        path = path.resolve(strict=True)
+        path.relative_to(prefix)
+        row = ledger["files"].get(str(path), {}).get("installed", {})
+    if (row.get("kind") != "file" or not path.is_file() or
+            stat.S_IMODE(path.stat().st_mode) != row.get("mode") or
+            file_digest(path) != row.get("sha256")):
+        raise ValueError("DEPLOYMENT_INSTALLED_FILE_MISMATCH: " + str(path))
+    return path, row["sha256"]
+
+
 def installed_inputs(prefix, profile_resources=()):
     """Early delivery check against the installer's existing receipt, before key creation."""
     receipt = prefix / "share/ndnsf/stack-install-manifest.json"
@@ -82,17 +97,7 @@ def installed_inputs(prefix, profile_resources=()):
     if (prefix / 'libexec/ndnsf-python') in (prefix / 'bin/ndnsf-di').resolve().parents:
         paths.append(prefix / 'libexec/ndnsf-python/pyvenv.cfg')
     for path in paths:
-        row = ledger["files"].get(str(path), {}).get("installed", {})
-        if path.is_symlink():
-            if row.get("kind") != "symlink" or os.readlink(str(path)) != row.get("target"):
-                raise ValueError("DEPLOYMENT_INSTALLED_LINK_MISMATCH: " + str(path))
-            path = path.resolve(strict=True)
-            path.relative_to(prefix)
-            row = ledger["files"].get(str(path), {}).get("installed", {})
-        if (row.get("kind") != "file" or not path.is_file() or
-                stat.S_IMODE(path.stat().st_mode) != row.get("mode") or
-                file_digest(path) != row.get("sha256")):
-            raise ValueError("DEPLOYMENT_INSTALLED_FILE_MISMATCH: " + str(path))
+        path, _ = installed_file(prefix, path, ledger)
         if path.parent.name in ("bin", "ndnsf-di") and not os.access(str(path), os.X_OK):
             raise ValueError("DEPLOYMENT_INSTALLED_EXECUTABLE_REQUIRED: " + str(path))
     return receipt
@@ -421,6 +426,22 @@ def load_local_profile(path):
     if not isinstance(split, dict):
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID")
     roles = split.get("roles")
+    if catalog["model"].get("adapter", {}).get("name") == "qwen4":
+        template = split.get("step_template_v2", {})
+        stages = template.get("stage_layout") if isinstance(template, dict) else None
+        if (not isinstance(stages, list) or not 1 <= len(stages) <= 2 or
+                any(not isinstance(stage, dict) or not isinstance(stage.get("unit_role_ids"), list)
+                    for stage in stages)):
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: Qwen4 stage layout")
+        widths = tuple(len(stage["unit_role_ids"]) for stage in stages)
+        if (widths not in ((1,), (1, 1), (2,)) or
+                type(template.get("tensor_degree")) is not int or
+                template["tensor_degree"] != max(widths)):
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: Qwen4 stage layout")
+        planned_roles = [role for stage in stages for role in stage["unit_role_ids"]]
+        if roles is not None and roles != planned_roles:
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: Qwen4 role cover")
+        roles = planned_roles
     if (not isinstance(roles, list) or not 1 <= len(roles) <= 2 or
             any(not isinstance(role, str) or not role for role in roles) or
             len(set(roles)) != len(roles)):
@@ -1383,7 +1404,7 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         catalog, generation_options, explicit_roles = explicit_inputs
     graph_row, weight_row = recipe["files"]["canonicalGraph"], recipe["files"]["canonicalWeights"]
     splitter = catalog["splitter"]
-    base_role = splitter["roles"][0]
+    base_role = splitter["roles"][0] if "roles" in splitter else explicit_roles[0]
     if profile.get("tensorProjection"):
         splitter["tensor_projection"] = profile["tensorProjection"]
     if "tensorRankWeights" in profile:
@@ -1450,7 +1471,9 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
     for role, index in zip(roles, stage_providers):
         provider_roles["provider-" + str(index)].append(role)
     names = ["controller", "authority", "requester", *provider_roles]
-    if placement is None:
+    local_source_cache = local_projection is not None and local_projection.get("source_cache")
+    use_conversation = local_projection is None or local_source_cache
+    if placement is None and not local_source_cache:
         names.insert(3, "repo")
     identities = {name: namespace + "/" + name for name in names}
     if local_projection is not None:
@@ -1467,6 +1490,8 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         raise ValueError("DEPLOYMENT_PROFILE_ACTOR_NODES_INVALID")
     network = dict(group=namespace + "/group", service=namespace + "/inference",
                    artifact_service=namespace + "/artifact-grants")
+    if local_source_cache:
+        splitter["service_name"] = network["service"]
     if "repo" in identities:
         network["repo_service"] = namespace + "/repo-service"
     certificates, metadata, homes, offer_signers = {}, {}, {}, {}
@@ -1497,7 +1522,7 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
     content_key = homes["authority"] / "content-key.bin"
     content_key.write_bytes(secrets.token_bytes(32))
     journal_key = homes["requester"] / "conversation.key"
-    if local_projection is None:
+    if use_conversation:
         journal_key.write_bytes(secrets.token_bytes(32))
     content_key_id = "content-" + secrets.token_hex(16)
     recipients, offers, parameters = {}, {}, {}
@@ -1547,6 +1572,15 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
             # validates every value above.
             parameters[actor].update(
                 local_projection.get("providerCapture", {}).get(actor, {}))
+            if "custom_ops" in local_projection:
+                parameters[actor]["custom-ops"] = local_projection["custom_ops"]
+                # Provider sessions are leased for the lifetime of a role runner.
+                # Size the existing cache for every CALL that this actor owns.
+                calls = sum(step.get("operation") == "CALL_SUBGRAPH" and
+                            step.get("unit_id") in actor_roles
+                            for step in splitter.get("step_template_v2", {}).get("steps", []))
+                if calls:
+                    parameters[actor]["runner-cache-entries"] = max(8, calls)
         else:
             parameters[actor] = {
                 "grant-authority-public-key": str(hint), "recipient-key-map": str(key_map),
@@ -1666,6 +1700,9 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
             write_json(options_path, options)
             turns.append(dict(input_file=str(input_path), options_file=str(options_path),
                               output_file=str(output_root / ("turn-" + str(index) + "-output.json"))))
+            if use_conversation:
+                turns[-1]["checkpoint_output_file"] = str(
+                    output_root / ("turn-" + str(index) + "-checkpoint.json"))
             frozen.append(dict(token_ids=fixture["input_tokens"],
                                input_sha256=file_digest(input_path),
                                options_sha256=file_digest(options_path)))
@@ -1707,7 +1744,7 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         adapter_composition_digest=profile["requestIdentities"]["adapterComposition"],
         input_layout_digest=profile["requestIdentities"]["inputLayout"], security_policy_digest=security_digest,
         tokenizer_digest="sha256:" + recipe["files"]["tokenizer"]["sha256"])
-    if local_projection is not None:
+    if not use_conversation:
         # One Runtime/PreparedModel, two sequential independent requests.
         request["independent_requests"] = True
     actors = []
@@ -1744,9 +1781,17 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         keyLocatorPrefix=offer_signers[actor]["keyName"],
         certificateName=offer_signers[actor]["certificateName"])
         for actor in provider_roles]
-    model_input = placement["model_input"] if placement is not None else dict(
-        mode="source", repo_target=dict(repo_node=identities["repo"], provider_identity=identities["repo"],
-            service_prefix=network["repo_service"]), preparation_state_file=str(root / "private-model/preparation.json"),
+    if local_source_cache:
+        source_cache = root / "source-cache"
+        source_cache.mkdir(mode=0o700)
+        model_input = prepare_source_cache(source_cache, asset_manifest, recipe, assets)
+    elif placement is not None:
+        model_input = placement["model_input"]
+    else:
+        model_input = dict(mode="source",
+            repo_target=dict(repo_node=identities["repo"], provider_identity=identities["repo"],
+                             service_prefix=network["repo_service"]),
+            preparation_state_file=str(root / "private-model/preparation.json"),
             private_handle_file=str(root / "private-model/handle.json"))
     requester = dict(schema="ndnsf-di-native-requester-v1", catalog=catalog, request=request, turns=turns,
         model_input=model_input,
@@ -1761,10 +1806,7 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         offer_admission=dict(candidate_digest=candidate_digest, public_key_files={key[2]: str(key[1]) for key in offers.values()},
             policy=dict(schema="spec180-provider-offer-trust-v1", candidateId=candidate_digest[7:],
                 candidateDigest=candidate_digest, trustSchema=namespace + "/trust", entries=admission_entries)))
-    if local_projection is not None:
-        # Independent requests own no conversation journal or checkpoint.
-        pass
-    else:
+    if use_conversation:
         requester["conversation"] = dict(schema="ndnsf-di-native-conversation-v1",
             owner=dict(requester_identity=identities["requester"], service_name=network["service"], security_domain_digest=security_digest),
             journal=dict(identity=profile["id"] if explicit_inputs is not None
@@ -1989,6 +2031,25 @@ def main(argv=None):
                 "stored_part_material_bytes" in catalog.get("publication", {})):
             raise ValueError("DEPLOYMENT_MULTIPART_REQUIRES_PUBLISH_STORED_PREPARATION")
         assets = validate_manifest(args.asset_manifest, recipe)
+        if (local_projection is not None and
+                catalog["model"].get("adapter", {}).get("name") == "qwen4"):
+            library = prefix / "lib/libndnsf-qwen4-custom-ops.so"
+            if placement is not None:
+                raise ValueError("DEPLOYMENT_QWEN4_CUSTOM_OPS_REQUIRED: " + str(library))
+            library, library_digest = installed_file(prefix, library,
+                read_json(receipt, max_bytes=64 * 1024 * 1024))
+            reject_ephemeral_work_root(root, needs_persistent=True)
+            journal_bytes = profile["budgets"].get("journalBytes")
+            if type(journal_bytes) is not int or journal_bytes <= 0:
+                raise ValueError("DEPLOYMENT_LOCAL_PROFILE_BUDGET_INVALID: journalBytes")
+            conversation_input = {"kind": "TENSOR_BUNDLE_TOKEN_IDS", "tensor_name": "input_ids"}
+            if (catalog.get("conversation_input", conversation_input) != conversation_input or
+                    generation_options.get("tokenInputName", "input_ids") != "input_ids"):
+                raise ValueError("DEPLOYMENT_QWEN4_CONVERSATION_INPUT_INVALID")
+            catalog["conversation_input"] = conversation_input
+            local_projection["custom_ops"] = {
+                "library": str(library), "sha256": "sha256:" + library_digest}
+            local_projection["source_cache"] = True
         if args.profile in WIRED_VARIANTS:
             profile = read_json(contained_file(resources, WIRED_PROFILE))
             layout = None

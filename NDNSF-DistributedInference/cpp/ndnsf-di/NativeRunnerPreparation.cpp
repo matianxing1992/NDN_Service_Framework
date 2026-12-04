@@ -214,25 +214,45 @@ bindNativeRunnerPreparationContext(NativeModelRunnerSpec& spec,
   else if (spec.entryContract) {
     throw std::invalid_argument("whole-region runner requires its current sealed step plan");
   }
-  if (projection.assemblyContract().adapterId == "deepseek-v41") {
-    const auto& role = projection.assemblyContract();
-    if (!role.quantization.empty() && role.quantization != "none") {
-      // The candidate image owns the native library. A catalog or Selection
-      // may choose the portable ABI but cannot choose local executable bytes.
-      const auto* library = std::getenv("NDNSF_DI_CUSTOM_OPS_LIBRARY");
-      const auto* digest = std::getenv("NDNSF_DI_CUSTOM_OPS_LIBRARY_SHA256");
-      if (library == nullptr || !std::filesystem::path(library).is_absolute() ||
-          digest == nullptr)
-        throw std::invalid_argument("DI_DEEPSEEK_CUDA_LIBRARY_IDENTITY_REQUIRED");
-      const std::string checksum(digest);
-      if (checksum.size() != 71 || checksum.compare(0, 7, "sha256:") != 0 ||
-          !std::all_of(checksum.begin() + 7, checksum.end(), [] (char ch) {
-            return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
-          }))
-        throw std::invalid_argument("DI_DEEPSEEK_CUDA_LIBRARY_IDENTITY_INVALID");
-      spec.customOpsLibraryPath = library;
-      spec.customOpsLibraryDigest = checksum;
+  const auto& role = projection.assemblyContract();
+  const bool deepSeek = role.adapterId == "deepseek-v41";
+  const bool quantizedDeepSeek = deepSeek && !role.quantization.empty() &&
+                                role.quantization != "none";
+  const bool qwen4Ops = containsName(role.customOpDomains, "ndnsf.qwen4");
+  if (quantizedDeepSeek || qwen4Ops) {
+    // The deployed Provider owns the library. Selection binds a portable
+    // domain and ABI, while the local deployment binds the executable bytes.
+    const auto* library = std::getenv("NDNSF_DI_CUSTOM_OPS_LIBRARY");
+    const auto* digest = std::getenv("NDNSF_DI_CUSTOM_OPS_LIBRARY_SHA256");
+    if (library == nullptr || !std::filesystem::path(library).is_absolute() ||
+        digest == nullptr)
+      throw std::invalid_argument(quantizedDeepSeek ? "DI_DEEPSEEK_CUDA_LIBRARY_IDENTITY_REQUIRED"
+                                                  : "DI_QWEN4_CPU_LIBRARY_IDENTITY_REQUIRED");
+    const std::string checksum(digest);
+    if (checksum.size() != 71 || checksum.compare(0, 7, "sha256:") != 0 ||
+        !std::all_of(checksum.begin() + 7, checksum.end(), [] (char ch) {
+          return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+        }))
+      throw std::invalid_argument(quantizedDeepSeek ? "DI_DEEPSEEK_CUDA_LIBRARY_IDENTITY_INVALID"
+                                                  : "DI_QWEN4_CPU_LIBRARY_IDENTITY_INVALID");
+    spec.customOpsLibraryPath = library;
+    spec.customOpsLibraryDigest = checksum;
+  }
+  if (qwen4Ops) {
+    for (auto it = spec.metadata.begin(); it != spec.metadata.end();) {
+      if (it->first.rfind("initialState.", 0) == 0) it = spec.metadata.erase(it);
+      else ++it;
     }
+    for (const auto& [name, initial] : projection.plan.stateInitialValues) {
+      if (!containsName(projection.generationContract.stateInputNames, name))
+        throw std::invalid_argument("Qwen4 initial value targets an undeclared state input");
+      if (std::any_of(role.expectedInputs.begin(), role.expectedInputs.end(),
+                      [&] (const auto& input) { return input.name == name; })) {
+        spec.metadata.emplace("initialState." + name, nativeStateInitialValueSpelling(initial));
+      }
+    }
+  }
+  if (deepSeek) {
     // C5: materialize the facts-derived state successor contract as explicit
     // runner metadata instead of letting the ONNX adapter infer state names from
     // the legacy *_in/*_out convention.  Fixed-shape cursors and window buffers

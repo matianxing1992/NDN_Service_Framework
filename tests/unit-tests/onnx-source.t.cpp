@@ -1312,6 +1312,17 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
     {1, 0, 0, 0, 1, 0, 0, 0}, {0, 0}, {0, 0}, 1, 1, 2, {1, 1}, {0, 0});
   BOOST_CHECK_CLOSE(qsa.query.at(0), 1.41421211F, 0.0001);
   BOOST_CHECK_CLOSE(qsa.key.at(0), 1.0F, 0.0001);
+  const std::vector<float> indexerWeights{1, 0, 0, 1, 3, 0, 0, -2};
+  const auto projected = qwen4::qwen4QsaProject({1, 0, 0, 2}, 2, indexerWeights,
+    {0, 0}, {0, 0}, 1, 1, 2, {1, 1, 0, 0}, {0, 0, 1, 1}, 2);
+  BOOST_REQUIRE_EQUAL(projected.query.size(), 4);
+  BOOST_CHECK_CLOSE(projected.query[0], 1.41421211F, 0.0001);
+  BOOST_CHECK_EQUAL(projected.query[1], 0.0F);
+  BOOST_CHECK_CLOSE(projected.query[2], -1.41421321F, 0.0001);
+  BOOST_CHECK_EQUAL(projected.query[3], 0.0F);
+  BOOST_CHECK(projected.key == std::vector<float>({3, 0, 0, -4}));
+  BOOST_CHECK_THROW(qwen4::qwen4QsaProject({1, 0, 0, 2}, 2, indexerWeights,
+    {0, 0}, {0, 0}, 1, 1, 2, {1, 1}, {0, 0}, 2), std::invalid_argument);
   qwen4::MoeWeights moeWeights;
   moeWeights.router.assign(4, 0.0F);
   moeWeights.gateUp.assign(16, 0.0F);
@@ -1387,13 +1398,43 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
   const std::vector<std::uint16_t> local1Gate(bfGateUp.begin() + 8, bfGateUp.end());
   const std::vector<std::uint16_t> local0Down(bfDown.begin(), bfDown.begin() + 4);
   const std::vector<std::uint16_t> local1Down(bfDown.begin() + 4, bfDown.end());
+  const auto weightBytes = [] (const std::vector<std::uint16_t>& weights) {
+    return ndn::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(weights.data()),
+                                         weights.size() * sizeof(std::uint16_t));
+  };
   const auto local0 = qwen4::qwen4MoeExpertPartialBf16Local(
-    {1.0F, 0.0F}, splitRouting, 1, 2, 2, 1, local0Gate, local0Down, 1, 0, 0, 1);
+    {1.0F, 0.0F}, splitRouting, 1, 2, 2, 1, weightBytes(local0Gate), weightBytes(local0Down),
+    1, 0, 0, 1);
   const auto local1 = qwen4::qwen4MoeExpertPartialBf16Local(
-    {1.0F, 0.0F}, splitRouting, 1, 2, 2, 1, local1Gate, local1Down, 1, 1, 1, 2);
+    {1.0F, 0.0F}, splitRouting, 1, 2, 2, 1, weightBytes(local1Gate), weightBytes(local1Down),
+    1, 1, 1, 2);
+  BOOST_CHECK_EXCEPTION(qwen4::qwen4MoeExpertPartialBf16Local(
+    {1.0F, 0.0F}, splitRouting, 1, 2, 2, 1, weightBytes(local1Gate).first(15),
+    weightBytes(local1Down), 1, 1, 1, 2), std::invalid_argument, [] (const auto& error) {
+      return std::string(error.what()) == "QWEN4_MOE_EXPERT_PARTIAL_BF16_LOCAL";
+    });
   const auto localSum = qwen4::qwen4MoeSum({local0, local1}, 2);
   BOOST_CHECK_CLOSE(fullExpert.at(0), localSum.at(0), 0.0001);
   BOOST_CHECK_CLOSE(fullExpert.at(1), localSum.at(1), 0.0001);
+}
+
+BOOST_AUTO_TEST_CASE(Qwen4QsaAppendUsesCachedKeysAndMasksFutureKeys)
+{
+  const std::vector<float> queries{1, 0, 0, 1};
+  const std::vector<float> keys{1, 0, 1, 0, 0, 1, 0, 1, 0, -1, 0, -1};
+  const std::vector<float> cos(keys.size(), 1);
+  const std::vector<float> sin(keys.size(), 0);
+  // Four cached keys in two blocks. Query 0 selects block 0 plus the incomplete tail.
+  // Query 1 selects block 1 and excludes the now-complete third block.
+  const auto selected = qwen4::qwen4QsaSelectRopeMask(
+    queries, 1, 2, keys, 2, 6, {0, 0}, cos, sin, 2, 1);
+  BOOST_CHECK((selected == std::vector<std::int64_t>{1, 1, 0, 0, 1, 0,
+                                                    0, 0, 1, 1, 0, 0}));
+  BOOST_CHECK_EXCEPTION(qwen4::qwen4QsaSelectRopeMask(
+    queries, 1, 2, keys, 2, 1, {0, 0}, cos, sin, 2, 1), std::invalid_argument,
+    [] (const auto& error) {
+      return std::string(error.what()) == "QWEN4_QSA_SELECT_ROPE_MASK";
+    });
 }
 
 BOOST_AUTO_TEST_CASE(ExternalBf16RowsRequireCastBeforeCpuMatMul)

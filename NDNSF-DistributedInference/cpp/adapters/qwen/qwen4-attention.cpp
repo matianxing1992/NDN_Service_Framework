@@ -44,8 +44,8 @@ qwen4AttentionStep(const std::vector<float>& hidden, const AttentionWeights& wei
       weights.kNorm.size() != static_cast<std::size_t>(headDim) ||
       state.keys.size() != state.values.size() ||
       state.keys.size() % static_cast<std::size_t>(kvWidth) != 0 ||
-      cos.size() != static_cast<std::size_t>(headDim) ||
-      sin.size() != static_cast<std::size_t>(headDim))
+      cos.empty() || cos.size() > static_cast<std::size_t>(headDim) ||
+      cos.size() % 2 != 0 || sin.size() != cos.size())
     throw std::invalid_argument("QWEN4_ATTENTION");
   const auto projected = qwen4PleLinear(hidden, 1, hiddenSize, 2 * queryWidth,
                                         weights.qProj);

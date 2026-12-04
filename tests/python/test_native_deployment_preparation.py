@@ -11,6 +11,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "Experiments"))
 SPEC = importlib.util.spec_from_file_location("native_deployment_preparation", ROOT / "Experiments/prepare-native-deployment.py")
@@ -611,6 +613,37 @@ class LocalProfilePlanEntryTest(unittest.TestCase):
             self.assertEqual(plan["profile"], "deepseek-toy-plan")
             self.assertFalse(plan["actors_launched"])
             self.assertFalse(work.exists())
+
+
+@pytest.mark.parametrize('expert_parallel', (True, False))
+def test_qwen4_local_profile_uses_the_source_bound_v2_role_cover(tmp_path, expert_parallel):
+    target, _ = LocalProfilePlanEntryTest().build(tmp_path)
+    profile = json.loads(target.read_text())
+    catalog_path = tmp_path / profile['catalog']['path']
+    catalog = json.loads(catalog_path.read_text())
+    catalog['model']['adapter'] = {'name': 'qwen4'}
+    roles = catalog['splitter'].pop('roles')
+    catalog['splitter'].update(kind='ONNX_SOURCE', step_template_v2={
+        'tensor_degree': 2 if expert_parallel else 1,
+        'stage_layout': ([{'unit_role_ids': roles}] if expert_parallel else
+                         [{'unit_role_ids': [role]} for role in roles])})
+
+    def update_profile():
+        payload = json.dumps(catalog).encode()
+        catalog_path.write_bytes(payload)
+        profile['catalog'].update(bytes=len(payload), sha256=hashlib.sha256(payload).hexdigest())
+        target.write_text(json.dumps(profile))
+
+    update_profile()
+    assert prepare.load_local_profile(target)[4] == roles
+    catalog['splitter']['roles'] = roles[::-1]
+    update_profile()
+    with pytest.raises(ValueError, match='Qwen4 role cover'):
+        prepare.load_local_profile(target)
+    catalog['splitter']['step_template_v2']['tensor_degree'] = 1 if expert_parallel else 2
+    update_profile()
+    with pytest.raises(ValueError, match='Qwen4 stage layout'):
+        prepare.load_local_profile(target)
 
 
 class SingleNodeSlurmProjectionTest(LocalProfilePlanEntryTest):

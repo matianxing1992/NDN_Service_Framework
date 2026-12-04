@@ -44,31 +44,19 @@
 本机 14 核 CPU ONNX 的时延、BF16 kernel 支持或 oracle 等价。Strata 的 MTP/DFlash2 和
 q4_lite 不进入本 Spec。
 
-## 分布式后端对照
+## MoE 框架对照
 
-- llama.cpp RPC 把远程节点注册为 GGML 设备。主进程调度图，后端负责张量拷贝和远端图执行。
-  公共头文件能导出选定层的输入，并提供 NextN 专用状态缓冲；通用 decoder 主干的层段入口仍需
-  在后端或模型图内定义。直接使用 RPC 会把节点间的图执行和张量搬运交给 GGML。
-  [RPC 文档](https://github.com/ggml-org/llama.cpp/blob/master/tools/rpc/README.md) ·
-  [公开接口](https://github.com/ggml-org/llama.cpp/blob/74e7f44650e264c311e777cd894e24f9847dc050/include/llama.h)
-- prima.cpp 在 llama.cpp 的内部执行循环中接收张量、设置子图输入并执行本地层段。其环形 PP
-  还让权重预读与计算交叠，适用于 SSD 等待占比高的配置。vLLM 的 PP 同样让阶段直接消费中间状态，
-  其 Llama 实现通过 `IntermediateTensors` 交接 `hidden_states` 与 `residual`。
-  [prima.cpp 执行循环](https://github.com/OpenCPIL/prima.cpp/blob/main/src/llama.cpp#L18501-L18525) ·
-  [prima.cpp 论文](https://arxiv.org/abs/2504.08791) ·
-  [vLLM 模型实现](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/models/llama.py#L413-L445)
-- Spec 275 沿用显式 ONNX 子图 I/O。PP 由下游 Provider 获取上游激活，EP 由 Provider 交换部分量，
-  按现有 `SUM` 准入和规约。先分开测量物料读等待、部分量在 `SUM` 入口的就绪情况及后端计算，
-  以决定有界权重预读和现有张量预取的优化优先级。
-- **Strata/Qwen4 外部审计**：Strata 的 Qwen4 路径把 trunk 与 PLE 分开打包，Q8 trunk
-  约 38.8 GiB，支持 3×32 GB GPU、16 GB IQ3 以及 Q4_lite 的 GPU 运行；这验证了
-  “专家/PLE 分物料、会话缓存和按请求预取”的方向，但它的 GGUF/CUDA engine 不能在本机
-  CPU ONNX 路径复用。Strata 的专家聚合、PLE 分行和 prompt chunk 只作为设计参照；本 Spec
-  的数值参考仍由同源 BF16 权重的 FULL ONNX CPU 生成，不能拿 Strata 的 GPU 输出当 oracle。
-  [Strata QWEN36 文档](https://github.com/Niko1221/Strata/blob/781d7d55abe30e99eb9394a8601f68536cf99f6c/docs/QWEN36.md) ·
-  [Qwen4 支持 PR #7798](https://github.com/Niko1221/Strata/pull/7798) ·
-  [Qwen4 3×32 GB 社区基准 #7799](https://github.com/Niko1221/Strata/pull/7799) ·
-  [16 GB Radeon VII 社区基准 #7800](https://github.com/Niko1221/Strata/pull/7800)
+| 框架 | MoE 路径 | 本 Spec 的取舍 |
+| --- | --- | --- |
+| [vLLM](https://docs.vllm.ai/en/stable/serving/expert_parallel_deployment/) | 完整专家分布在 EP ranks。常规后端用 all-gather/reduce-scatter，另有针对 prefill 和 decode 的 DeepEP 后端。EPLB 根据路由负载迁移或复制专家。 | 借鉴专家范围与执行/收发解耦。我们两个 rank 消费同一批 token，已有部分量 SUM 足够。先固定专家归属，记录每层各 rank 的 token-expert 命中和空 rank 次数。 |
+| [SGLang](https://github.com/sgl-project/sglang/blob/main/docs/docs/advanced_features/expert_parallelism.mdx) · [DeepEP](https://github.com/deepseek-ai/DeepEP) | 按路由分发 token，按专家分组算 GEMM，再把结果合回 token。Prefill 偏吞吐，decode 偏延迟；共享专家计算可与通信重叠。SGLang 也有基于归约的 EP 路径。 | 用同一逻辑路由，先在本地按专家聚合 prefill token，decode 只供给命中权重。真实测量 `SUM` 等待后，再决定是否用现有调度重叠可独立的 shared expert。 |
+| [DeepSpeed-MoE](https://www.deepspeed.ai/tutorials/mixture-of-experts-inference/) | 专家按 EP 分配，专家内切片和非专家层的 TP 可按部署需要另行组合。 | 为 Qwen4 选择完整专家的静态 EP2。专家内 TP、动态 all-to-all 和 EP＋PP 留待本次资格之后按实测收益决定。 |
+| [Strata](https://github.com/Niko1221/Strata/blob/781d7d55abe30e99eb9394a8601f68536cf99f6c/docs/QWEN36.md) · [Qwen4 社区实现](https://github.com/Niko1221/Strata/pull/7798) | 借助按专家聚合、RAM/设备分级驻留、trunk/PLE 分离供数降低大权重搬运。 | 在 ONNX CPU 同样按已选专家和 PLE 行供数。保留原 BF16 权重和全部 top-8，使用同权重 CPU FULL 比较。 |
+
+EP2 是本地 MoE 分布式功能的验收路径。它节省每个 rank 的专家权重，占用重复 trunk 和逐层归约。
+按当前协议，每个 decode token 的两个方向合计有 640 KiB 部分量和 40 次逻辑 SUM。分别测量
+专家读量及计算、SUM 数据就绪/等待、状态驻留和实际 wire bytes，再与 PP2、FULL 比较。
+将动态重放置、专家复制和新通信协议留给有失衡或通信瓶颈证据的后续工作。
 
 ## 执行顺序与批次
 
@@ -76,22 +64,28 @@ q4_lite 不进入本 Spec。
    （每 4 层一个 QSA、其余 GDN；第 1 层 PLE）、四流 HC、256 experts/top-8、
    hidden 64、head_dim 8、词表 256、PLE 表 1,024 行；PP 仍用 cut20，EP 仍把
    256 experts 分为 128+128。用同一组 C++ 算子验证 FULL、PP2、EP2 和两轮 lineage。
-   Toy 用独立构造权重和参考计算，不写进 35B 物料，不用性能数据代替全量验收。
-   Toy 通过后才进入 T01 的全量权重/ONNX。
-1. **T01 · 物料与 CPU FULL。** 先验证 ONNX CPU 的 PLE、QSA、recurrent 状态与两个专家部分量的端口。
+   从 [T00 当前入口](tasks.md#t00--toy-合同与两轮会话)开始。用已有局部 BF16 和 QSA mask
+   推进有状态角色计划、连线和本机配置。在同一个候选上由实际 Provider
+   跑出三种布局的两轮结果、状态和错误拒绝。Toy 通过后才做 T01 的完整 ONNX 制备及资格运行。
+1. **T01 · 物料与 CPU FULL。** 核对本机 BF16 源缓存的完整性，验证 PLE、QSA、recurrent
+   状态与两个专家部分量的端口。
    按探针结果冻结所选 BF16 权重的 ONNX 工件、算子版本与 token。用独立小夹具核对局部语义，再让单 Provider 运行 40 层
    两轮会话，保留 logits、状态、切点和内存高水位。转换与运行分时执行，完整权重保留一份只读基准。
    采用外置权重及分块制备，检查 ORT 装载或预打包是否形成模型级副本。
 2. **T02 · PP 和会话。** 从 T01 已验收的工件生成角色闭包，建立 cut20 的激活与终端反馈。
    在已安装入口证实第二用户轮接续各自状态。再进行 PP2 短会话资格，拿到先失败边界和正常关闭证据。
-3. **T03 · EP 和会话。** 沿已有 V3 step path 实施 rank 切片、部分量发布和规约，按 rank 核对事务。
-   小模型强制覆盖缺失和错误贡献、重复消费与重试。最后真模型 EP2 测两轮，并完成 Dense 回归和
-   FULL/PP2/EP2 对照。EP 多出 rank 部分量和逐层 SUM 两项验收。
+3. **T03 · EP 和会话。** 按 T00 的同一角色契约，从 T01 的完整工件派生 35B 两个 rank 的实际
+   权重视图，测两轮 EP2、真实有数据的层及零贡献的语义。完成 dense 回归和 FULL／PP2／EP2
+   对照。记录每 rank 峰值、整个进程组峰值和专家负载偏斜。
 
 每批把同一行为的 C++ 代码、登记、回归和宿主配置改动合并验证。具体符号和断点见
 [执行契约](contracts/execution.md)。Waf 使用维护中的配置与安装目标。产品检查运行安装版的
 `ndnsf-di cluster up --config` 及其实际角色。MiniNDN 走 `MiniNdnFacility`，用仓库
 `Experiments/Topology/spec270-wired-star.conf` 为拓扑参考，为参与者配置独立身份、Face、进程和工作区。
+用现有宿主配置生成入口制备 `ndnsf-di-deployment-v1` 和各角色本机配置，`cluster check`
+先检查该产物。Toy 的 ONNX、物料、tokenizer、参考数据和信任材料都由仓库输入本机生成；
+测试信任锚、Authority 和 source-cache 也在同一工作区。35B 使用已准备的本机缓存，历史
+Tiger／PyTorch 结果只作为归档参考。
 以 1 Gbit/s、每条接入链路 0.25 ms 为配置目标，实测两角色 RTT 并保留参数与拓扑。给 NFD 及宿主
 留核，三种布局固定同一 Provider 线程总预算，首选 FULL 8 线程、PP2/EP2 各角色 4 线程。
 先用短文本和小上下文冻结一个可覆盖两条注意力分支的序列，小夹具另用缩小的 QSA 预算触发稀疏筛选。
@@ -126,7 +120,6 @@ PP2/EP2 的唯一参考，不能拿历史 full 35B 数据替代。
 
 ## 设计复审结果
 
-三种布局共享一份权重与一套 CPU 算子。APPEND、EP SUM 和端口/物料身份都落在现有控制链。
-现有 dense ONNX TP 模板不能表达 Qwen4 的端口和状态，复用通用角色计划、文件验证、执行与会话。
-主要待证实的是 CPU 小图、按需 FP32 展开和 ORT 会话的组合峰值，以及 Qwen4 状态接续。
-当前证据覆盖选定权重的容量核算、安装头文件和静态调用链。
+三种布局共享一份权重语义和一套 CPU 算子。BF16 本地专家和逐 query QSA mask 已有局部证据。
+下一步是让有状态 EP 角色计划消费本地专家视图，并接通层图与本机部署。
+最重布局的 157.65 GB 权重估算以实际的 rank-local 闭包为前提。T03 对实际装载字节和 200 GB 峰值复核。

@@ -2283,6 +2283,12 @@ void inlineDeepExternals(onnx::ModelProto& model,
   }
 }
 
+constexpr std::pair<std::string_view, int> QWEN4_CONFIG_INPUTS[]{
+  {"HcMix", 6}, {"HcExpand", 3}, {"GatedDelta", 12}, {"Attention", 12},
+  {"QsaProject", 6}, {"QsaSelectRopeMask", 5}, {"MoeExpertPartialBf16Local", 4},
+  {"MoeShared", 5}, {"PleNgramContext", 2}, {"PleLayer", 10},
+};
+
 // Shape inference needs values only for a bounded set of operator parameters
 // (for example Reshape shape, Slice bounds, and TopK K).  Keep the large
 // weight initializers external and materialize only those named inputs in the
@@ -2368,6 +2374,11 @@ void materializeShapeInferenceInitializers(
   // gate/norm weights and rotary cache values do not determine output extents.
   for (const char* op : {"LinearAttentionGate", "GatedRMSNorm", "MRotaryEmbedding"})
     policies[{"com.microsoft", op, 1}] = {};
+  // Qwen4 v1 custom operators use the dimensions of their weights and the
+  // values of their small configuration tensors to determine the port extents.
+  for (const auto& [op, config] : QWEN4_CONFIG_INPUTS) {
+    policies[{"ndnsf.qwen4", std::string(op), 1}] = {config};
+  }
   std::unordered_set<std::string> externalInitializers;
   for (const auto& initializer : sourceModel.graph().initializer())
     if (initializer.data_location() == onnx::TensorProto::EXTERNAL)
@@ -3725,6 +3736,23 @@ materializeCanonicalModel(NativeCanonicalSource& source,
     }
   };
   ndn::util::Sha256 sidecarHash;
+  std::set<std::string> qwen4SidecarInputs, otherInputs;
+  if (files != nullptr && std::any_of(model.opset_import().begin(), model.opset_import().end(),
+      [] (const auto& entry) { return entry.domain() == "ndnsf.qwen4" && entry.version() == 1; })) {
+    for (const auto& node : model.graph().node()) {
+      const auto config = std::find_if(std::begin(QWEN4_CONFIG_INPUTS),
+        std::end(QWEN4_CONFIG_INPUTS), [&] (const auto& entry) {
+          return node.domain() == "ndnsf.qwen4" && entry.first == node.op_type();
+        });
+      for (int index = 0; index < node.input_size(); ++index) {
+        const auto& name = node.input(index);
+        if (dependencies.count(name) == 0) continue;
+        auto& owner = config != std::end(QWEN4_CONFIG_INPUTS) && index != config->second
+          ? qwen4SidecarInputs : otherInputs;
+        owner.insert(name);
+      }
+    }
+  }
   const auto finishHash = [] (ndn::util::Sha256& hash) {
     auto value = hash.toString();
     std::transform(value.begin(), value.end(), value.begin(), [] (unsigned char ch) {
@@ -3771,7 +3799,12 @@ materializeCanonicalModel(NativeCanonicalSource& source,
     // the material-sized weights stay in the external sidecar.  The raw byte
     // accounting and payload authentication are identical to the sidecar path.
     constexpr std::uint64_t inlineInitializerLimit = 1ULL << 20;
+    // Reused Qwen4 weights already carried as chunks can be shared across
+    // CALL entry graphs. Inline configuration and any mixed-use tensors.
+    const bool sharedQwen4Weight = qwen4SidecarInputs.count(reference.logicalName) != 0 &&
+                                  otherInputs.count(reference.logicalName) == 0;
     if (files != nullptr && rawBytes != 0 && rawBytes <= inlineInitializerLimit &&
+        !sharedQwen4Weight &&
         initializer.data_type() != onnx::TensorProto::INT4 &&
         initializer.data_type() != onnx::TensorProto::UINT4 &&
         initializer.data_type() != onnx::TensorProto::STRING) {

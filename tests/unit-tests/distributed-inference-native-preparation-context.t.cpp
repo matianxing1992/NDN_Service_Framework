@@ -1,6 +1,10 @@
 #include "tests/boost-test.hpp"
 #include "generic-dynamic-api-fixture.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRunnerPreparation.hpp"
+#include "tests/fixtures/test-resource-paths.hpp"
+
+#include <fstream>
+#include <iterator>
 
 namespace ndnsf::di::test {
 
@@ -60,6 +64,70 @@ BOOST_AUTO_TEST_CASE(NativePreparationContextPreservesPlanFallbackForPathlessRol
     {"/provider/merge", "boot-1", 1234, "/private/cache"});
   BOOST_CHECK_EQUAL(spec.metadata.at("evidence.modelDigest"), projection.planDigest);
   BOOST_CHECK(spec.path.empty());
+}
+
+BOOST_AUTO_TEST_CASE(NativePreparationContextPinsQwen4CustomOpsForSelectedRole)
+{
+  using ndn_service_framework::test::ScopedEnvironmentValue;
+  NativeSelectionProjectionV3 projection;
+  projection.assembly.customOpDomains = {"ndnsf.qwen4"};
+  NativeModelRunnerSpec spec;
+  const NativeRunnerPreparationContext context{"/provider", "boot", 1, "/tmp"};
+  const auto bind = [&] { bindNativeRunnerPreparationContext(spec, projection, context); };
+
+  {
+    ScopedEnvironmentValue path("NDNSF_DI_CUSTOM_OPS_LIBRARY", nullptr);
+    ScopedEnvironmentValue digest("NDNSF_DI_CUSTOM_OPS_LIBRARY_SHA256", nullptr);
+    BOOST_CHECK_EXCEPTION(bind(), std::invalid_argument, [] (const auto& error) {
+      return std::string(error.what()) == "DI_QWEN4_CPU_LIBRARY_IDENTITY_REQUIRED";
+    });
+  }
+  const auto localPath = ndnsf::test::testFixturePath("spec275/qwen4-toy-manifest.json").string();
+  std::ifstream file(localPath, std::ios::binary);
+  BOOST_REQUIRE(file.good());
+  const std::string bytes{std::istreambuf_iterator<char>(file), {}};
+  ScopedEnvironmentValue path("NDNSF_DI_CUSTOM_OPS_LIBRARY", localPath.c_str());
+  {
+    ScopedEnvironmentValue digest("NDNSF_DI_CUSTOM_OPS_LIBRARY_SHA256", "sha256:invalid");
+    BOOST_CHECK_EXCEPTION(bind(), std::invalid_argument, [] (const auto& error) {
+      return std::string(error.what()) == "DI_QWEN4_CPU_LIBRARY_IDENTITY_INVALID";
+    });
+  }
+  {
+    const auto different = nativePlanningDigest("other bytes");
+    ScopedEnvironmentValue digest("NDNSF_DI_CUSTOM_OPS_LIBRARY_SHA256", different.c_str());
+    bind();
+    BOOST_CHECK_EXCEPTION(nativeRunnerCustomOpsLibrary(spec), std::invalid_argument,
+      [] (const auto& error) {
+        return std::string(error.what()).find("DI_RUNNER_CUSTOM_OP_LIBRARY_DIGEST") == 0;
+      });
+  }
+  const auto checksum = nativePlanningDigest(bytes);
+  ScopedEnvironmentValue digest("NDNSF_DI_CUSTOM_OPS_LIBRARY_SHA256", checksum.c_str());
+  bind();
+  BOOST_CHECK_EQUAL(spec.customOpsLibraryPath, localPath);
+  BOOST_CHECK_EQUAL(spec.customOpsLibraryDigest, checksum);
+  BOOST_CHECK_EQUAL(nativeRunnerCustomOpsLibrary(spec), localPath);
+
+  projection.generationContract.enabled = true;
+  projection.generationContract.stateInputNames = {"recent0", "recent1"};
+  projection.generationContract.stateOutputNames = {"nextRecent0", "nextRecent1"};
+  projection.generationContract.stateSuccessorMap = "recent0=nextRecent0,recent1=nextRecent1";
+  projection.assembly.expectedInputs = {{"recent0", "int64", {2}}};
+  projection.assembly.expectedOutputs = {{"nextRecent0", "int64", {2}}};
+  projection.plan.stateInitialValues = {{"recent0", {NativeStateInitialValue::Kind::Value, 255}},
+                                        {"recent1", {NativeStateInitialValue::Kind::Value, 255}}};
+  spec.metadata["initialState.recent1"] = "value:19";
+  bind();
+  BOOST_CHECK_EQUAL(spec.metadata.at("initialState.recent0"), "value:255");
+  BOOST_CHECK_EQUAL(spec.metadata.count("initialState.recent1"), 0U);
+  projection.plan.stateInitialValues.erase("recent0");
+  bind();
+  BOOST_CHECK_EQUAL(spec.metadata.count("initialState.recent0"), 0U);
+  projection.plan.stateInitialValues.emplace("foreign", NativeStateInitialValue{});
+  BOOST_CHECK_EXCEPTION(bind(), std::invalid_argument, [] (const auto& error) {
+    return std::string(error.what()) == "Qwen4 initial value targets an undeclared state input";
+  });
 }
 
 BOOST_AUTO_TEST_CASE(NativePreparationContextLeavesResidentSessionsUnprofiled)

@@ -1736,6 +1736,43 @@ def test_periodic_sync_setting_rejects_invalid_values(ops, deployment, value):
         module.load_deployment(write_config(root, config))
 
 
+def test_provider_custom_ops_are_pinned_in_the_isolated_launch(ops, deployment, monkeypatch):
+    module = importlib.import_module('_spec217_ops.deployment_config')
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    root, config = deployment
+    provider = next(row for row in config['actors'] if row['kind'] == 'provider')
+    (root / 'trust-root-registry-v1.json').write_text('{}')
+    (root / 'recipients.json').write_text(json.dumps({provider['identity']: 'key.pem'}))
+    library = root / 'release/lib/libndnsf-qwen4-custom-ops.so'
+    library.write_bytes(b'simulated installed library identity')
+    library.chmod(0o644)
+    digest = 'sha256:' + hashlib.sha256(library.read_bytes()).hexdigest()
+    provider.setdefault('parameters', {}).update({'grant-authority-public-key': 'key.pem',
+                                                  'recipient-key-map': 'recipients.json',
+                                                  'custom-ops': {'library': str(library.relative_to(root)),
+                                                                 'sha256': digest}})
+    path = write_config(root, config)
+    with pytest.raises(ValueError, match='custom-ops.library:.*outside the installed release'):
+        module.load_deployment(path)
+    manifest_path = root / config['release']['manifest']
+    ledger = json.loads(manifest_path.read_text())
+    ledger['files'][str(library)] = {'installed': {'kind': 'file', 'mode': 0o644,
+                                                   'sha256': digest[7:]}}
+    manifest_path.write_text(json.dumps(ledger))
+    frozen = module.load_deployment(path)
+    normalized = next(row for row in frozen['actors'] if row['id'] == provider['id'])
+    monkeypatch.setenv('NDNSF_DI_CUSTOM_OPS_LIBRARY', '/untrusted/environment/library.so')
+    monkeypatch.setenv('NDNSF_DI_CUSTOM_OPS_LIBRARY_SHA256', 'sha256:' + '0' * 64)
+    state = dict(boot_id='a' * 32, configuration_sha256='b' * 64)
+    argv, env = cluster._native_launch(frozen, normalized, root, state)
+    assert env['NDNSF_DI_CUSTOM_OPS_LIBRARY'] == str(library)
+    assert env['NDNSF_DI_CUSTOM_OPS_LIBRARY_SHA256'] == digest
+    assert '--custom-ops' not in argv
+    library.write_bytes(b'different library bytes')
+    with pytest.raises(ValueError, match='custom-ops.sha256:custom operator library digest mismatch'):
+        module.load_deployment(path)
+
+
 @pytest.mark.parametrize('external', [False, True])
 def test_periodic_sync_setting_rejects_nonconsumer_actors(ops, deployment, external):
     module = importlib.import_module('_spec217_ops.deployment_config')

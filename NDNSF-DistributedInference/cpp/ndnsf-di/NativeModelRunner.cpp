@@ -501,6 +501,10 @@ RegistryNativeModelRunnerFactory::create(const NativeModelRunnerSpec& spec) cons
     const auto makeChild = [&] (const NativeSubgraphEntryContract& entry) {
       auto child = spec;
       child.entryContract.reset();
+      // The backend creator below is invoked directly. Keep the canonical leaf's
+      // admitted input bindings visible to the backend without re-dispatching it.
+      if (canonicalEntries)
+        child.entryContract = std::make_shared<const NativeSubgraphEntryContract>(entry);
       child.role = entry.entryId;
       child.deferDependencyInputWarmup =
         (canonicalEntries || (sourceProgram && spec.backend != "onnxruntime-cuda")) &&

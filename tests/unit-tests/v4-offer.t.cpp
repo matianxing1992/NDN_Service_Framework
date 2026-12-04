@@ -1677,8 +1677,27 @@ BOOST_AUTO_TEST_CASE(RunnerReuseRequiresMatchingOutputBinding)
     std::map<std::string, TensorBundle>
     run(const RoleExecutionContext&) override
     {
+      ++m_invocations;
       return {};
     }
+
+    std::optional<ExecutionEvidence>
+    executionEvidenceSnapshot() const override
+    {
+      ExecutionEvidence original;
+      original.planDigest = "original-plan";
+      original.modelDigest = "original-model";
+      return original;
+    }
+
+    std::size_t
+    invocations() const
+    {
+      return m_invocations;
+    }
+
+  private:
+    std::size_t m_invocations = 0;
   };
 
   const auto sealEndpoint = [] (NativeTensorEndpointV3& endpoint) {
@@ -1745,12 +1764,23 @@ BOOST_AUTO_TEST_CASE(RunnerReuseRequiresMatchingOutputBinding)
     "/NDNSF/DI/REQUEST/runner-cache-1", "sha256:" + std::string(64, '1'), "group-a");
   auto runner = std::make_shared<TestRunner>();
   cache.publish(first, "/provider/a", "boot-a", {}, runner);
+  const auto expectReuse = [&] (auto& candidate, const auto& projection) {
+    auto reused = candidate.lookup(projection, "/provider/a", "boot-a", {});
+    BOOST_REQUIRE(reused);
+    const auto before = runner->invocations();
+    reused->run({});
+    BOOST_CHECK_EQUAL(runner->invocations(), before + 1);
+    const auto evidence = reused->executionEvidenceSnapshot();
+    BOOST_REQUIRE(evidence);
+    BOOST_CHECK_EQUAL(evidence->planDigest, projection.planDigest);
+    BOOST_CHECK_EQUAL(evidence->modelDigest, projection.assembly.modelManifestDigest);
+  };
 
   // New request and plan identities may still reuse the complete runner when
   // the authenticated output mapping embedded in its spec is identical.
   const auto sameOutput = makeProjection(
     "/NDNSF/DI/REQUEST/runner-cache-2", "sha256:" + std::string(64, '2'), "group-a");
-  BOOST_CHECK(cache.lookup(sameOutput, "/provider/a", "boot-a", {}) == runner);
+  expectReuse(cache, sameOutput);
 
   const auto changedOutput = makeProjection(
     "/NDNSF/DI/REQUEST/runner-cache-3", "sha256:" + std::string(64, '3'), "group-b");
@@ -1759,7 +1789,7 @@ BOOST_AUTO_TEST_CASE(RunnerReuseRequiresMatchingOutputBinding)
   NativeProviderRunnerReuseCache genericCache(
     2, NativeProviderRunnerReuseCache::OutputBinding::RoleContract);
   genericCache.publish(first, "/provider/a", "boot-a", {}, runner);
-  BOOST_CHECK(genericCache.lookup(changedOutput, "/provider/a", "boot-a", {}) == runner);
+  expectReuse(genericCache, changedOutput);
   auto differentContract = changedOutput;
   differentContract.dataflow.mayPublish.front().bundleTensorNames = {"other"};
   sealEndpoint(differentContract.dataflow.mayPublish.front());
@@ -1779,8 +1809,7 @@ BOOST_AUTO_TEST_CASE(RunnerReuseRequiresMatchingOutputBinding)
   auto storedModelProjection = first;
   storedModelProjection.storedModelCacheIdentity = "sha256:" + std::string(64, 'a');
   storedModelCache.publish(storedModelProjection, "/provider/a", "boot-a", {}, runner);
-  BOOST_CHECK(storedModelCache.lookup(storedModelProjection,
-    "/provider/a", "boot-a", {}) == runner);
+  expectReuse(storedModelCache, storedModelProjection);
   auto differentObjectKey = storedModelProjection;
   differentObjectKey.storedModelCacheIdentity = "sha256:" + std::string(64, 'b');
   BOOST_CHECK(!storedModelCache.lookup(differentObjectKey,
@@ -1792,15 +1821,15 @@ BOOST_AUTO_TEST_CASE(RunnerReuseRequiresMatchingOutputBinding)
   mutableProjection.dataflow.mayPublish.front().groupId = "mutated-after-bind";
   sealEndpoint(mutableProjection.dataflow.mayPublish.front());
   bound(runner);
-  BOOST_CHECK(boundCache.lookup(first, "/provider/a", "boot-a", {}) == runner);
+  expectReuse(boundCache, first);
   BOOST_CHECK(!boundCache.lookup(mutableProjection, "/provider/a", "boot-a", {}));
   boundCache.publish(changedOutput, "/provider/a", "boot-a", {}, runner);
   BOOST_CHECK(!boundCache.lookup(first, "/provider/a", "boot-a", {}));
   bound(runner);
-  BOOST_CHECK(boundCache.lookup(first, "/provider/a", "boot-a", {}) == runner);
+  expectReuse(boundCache, first);
   boundCache.clear();
   bound(runner);
-  BOOST_CHECK(boundCache.lookup(first, "/provider/a", "boot-a", {}) == runner);
+  expectReuse(boundCache, first);
   auto invalid = first;
   invalid.dataflow.requestId = "/wrong/request";
   BOOST_CHECK_THROW(boundCache.bindPublisher(invalid, "/provider/a", "boot-a", {}),
@@ -1829,8 +1858,8 @@ BOOST_AUTO_TEST_CASE(RunnerReuseRequiresMatchingOutputBinding)
   for (std::size_t epoch = 0; epoch < 128; ++epoch)
     oneShotCache.publish(streaming, "/provider/a", "boot-a", {}, runner);
   const auto directDone = std::chrono::steady_clock::now();
-  BOOST_CHECK(repeatedCache.lookup(streaming, "/provider/a", "boot-a", {}) == runner);
-  BOOST_CHECK(oneShotCache.lookup(streaming, "/provider/a", "boot-a", {}) == runner);
+  expectReuse(repeatedCache, streaming);
+  expectReuse(oneShotCache, streaming);
   const auto micros = [] (const auto& elapsed) {
     return std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
   };

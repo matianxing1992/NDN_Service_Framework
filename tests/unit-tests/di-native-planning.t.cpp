@@ -6,6 +6,7 @@
 #include "tests/fixtures/spec182/native-candidate-json-fixture.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxRecipeAssembler.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxAssemblyWorker.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/onnx/native-onnx-entry-extraction.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include <fstream>
 #include <cstdio>
@@ -18,9 +19,12 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeAuthenticatedGrantClient.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/NativeQwenPlanner.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-expert-plan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeSourcePartitionStrategy.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-source-transform.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-step-template-json.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-entry-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/PreparedModel.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/native-onnx-source-transform.hpp"
@@ -2036,6 +2040,271 @@ BOOST_AUTO_TEST_CASE(RequestCatalogLoadsQwen4StatefulContracts)
                                                  source, control);
   BOOST_REQUIRE(loaded.planningCache);
   BOOST_CHECK(!loaded.stateMapping.inputs.empty());
+}
+
+BOOST_AUTO_TEST_CASE(RequestCatalogBindsQwen4ExpertRanksToSourceAndLocalState)
+{
+  const std::vector<std::string> roles{"/Layer/Tensor/Rank/0", "/Layer/Tensor/Rank/1"};
+  const auto slot = [] (std::string name, std::string source = "LOCAL_STEP",
+                        std::string producer = {}) {
+    return NativeStepSlotSpec{name, "float32", {1, 2}, digest("qwen4-toy-layout"),
+                              source, producer, producer.empty() ? std::string{} : name};
+  };
+  NativeExecutionPlan plan;
+  plan.stepPlanVersion = NATIVE_STEP_PLAN_VERSION_V2;
+  plan.tensorDegree = 2;
+  plan.roles = roles;
+  plan.stageLayout = {{"/Layer", digest("qwen4-toy-stage"), roles}};
+  plan.steps = {
+    {"ingress", roles[0], "CALL_SUBGRAPH", "ingress-graph",
+      {slot("hidden", "EPOCH_INPUT")}, {slot("shared")}, {}, {0, 1}, {0}},
+    {"expert0", roles[0], "CALL_SUBGRAPH", "expert0-graph",
+      {slot("shared", "LOCAL_STEP", "ingress")}, {slot("partial0")},
+      {"state0", "cursor0"}, {0, 1}, {1, 2, 3}},
+    {"expert1", roles[1], "CALL_SUBGRAPH", "expert1-graph",
+      {slot("shared", "REMOTE_STEP", "ingress")}, {slot("partial1")},
+      {"state1", "cursor1"}, {0, 1}, {4, 5, 6}},
+    {"sum0", roles[0], "SUM", "",
+      {slot("partial0", "LOCAL_STEP", "expert0"), slot("partial1", "REMOTE_STEP", "expert1")},
+      {slot("total0")}, {}, {0, 1}, {}},
+    {"sum1", roles[1], "SUM", "",
+      {slot("partial0", "REMOTE_STEP", "expert0"), slot("partial1", "LOCAL_STEP", "expert1")},
+      {slot("total1")}, {}, {0, 1}, {}},
+    {"result", roles[0], "CALL_SUBGRAPH", "result-graph",
+      {slot("total0", "LOCAL_STEP", "sum0")}, {slot("out")}, {}, {0, 1}, {9}}
+  };
+  const auto addEdge = [&] (std::size_t from, std::size_t to, std::string port,
+                            std::string operation) {
+    NativeDependencySpec edge;
+    edge.producers = {plan.steps.at(from).unitId};
+    edge.consumers = {plan.steps.at(to).unitId};
+    edge.dependencyId = "edge-" + std::to_string(plan.dependencies.size());
+    edge.keyScope = edge.dependencyId;
+    edge.topicPrefix = "/NDNSF/DI/Qwen4";
+    edge.objectNameTemplate = "{producerProvider}/NDNSF/DI/Qwen4/"
+                              "{sessionId}/{producerRole}/{keyScope}/{sequence}";
+    edge.tensors = {port};
+    edge.operationKind = std::move(operation);
+    edge.useNdnsfDataV1 = true;
+    edge.producerStepId = plan.steps.at(from).stepId;
+    edge.producerSlotId = port;
+    edge.consumerStepId = plan.steps.at(to).stepId;
+    edge.consumerSlotId = std::move(port);
+    plan.dependencies.push_back(std::move(edge));
+  };
+  addEdge(0, 2, "shared", "ACTIVATION");
+  addEdge(2, 3, "partial1", "TENSOR_PARTIAL");
+  addEdge(1, 4, "partial0", "TENSOR_PARTIAL");
+
+  onnx::ModelProto proto;
+  proto.set_ir_version(8);
+  proto.add_opset_import()->set_version(17);
+  auto* customOpset = proto.add_opset_import();
+  customOpset->set_domain("ndnsf.qwen4");
+  customOpset->set_version(1);
+  auto* sourceGraph = proto.mutable_graph();
+  sourceGraph->set_name("qwen4-source-bound-ranks");
+  const auto port = [] (onnx::ValueInfoProto* value, const std::string& name) {
+    value->set_name(name);
+    auto* tensor = value->mutable_type()->mutable_tensor_type();
+    tensor->set_elem_type(onnx::TensorProto::FLOAT);
+    tensor->mutable_shape()->add_dim()->set_dim_value(1);
+    tensor->mutable_shape()->add_dim()->set_dim_value(2);
+  };
+  const auto addNode = [&] (const std::string& op, const std::vector<std::string>& inputs,
+                            const std::string& output) {
+    auto* node = sourceGraph->add_node();
+    node->set_op_type(op);
+    for (const auto& input : inputs) node->add_input(input);
+    node->add_output(output);
+    return node;
+  };
+  port(sourceGraph->add_input(), "hidden");
+  port(sourceGraph->add_value_info(), "shared");
+  addNode("Identity", {"hidden"}, "shared");
+  auto* router = sourceGraph->add_initializer();
+  router->set_name("router");
+  router->set_data_type(onnx::TensorProto::FLOAT);
+  router->add_dims(256);
+  router->add_dims(2);
+  for (int row = 0; row < 512; ++row) router->add_float_data(0.01F * row);
+  constexpr auto localExperts = 128;
+  const auto bf16 = [&] (const std::string& name, std::int64_t rows,
+                         std::int64_t columns, char bits) {
+    auto* value = sourceGraph->add_initializer();
+    value->set_name(name);
+    value->set_data_type(onnx::TensorProto::BFLOAT16);
+    value->add_dims(localExperts);
+    value->add_dims(rows);
+    value->add_dims(columns);
+    value->set_raw_data(std::string(localExperts * rows * columns * 2, bits));
+  };
+  NativeJson statesIn = NativeJson::object(), statesOut = NativeJson::object();
+  for (std::size_t rank = 0; rank < 2; ++rank) {
+    const auto suffix = std::to_string(rank);
+    const auto begin = static_cast<std::int64_t>(rank) * localExperts;
+    auto* config = sourceGraph->add_initializer();
+    config->set_name("cfg" + suffix);
+    config->set_data_type(onnx::TensorProto::INT64);
+    const std::array<std::int64_t, 10> fields{10, 1, 2, 1, localExperts, 8,
+                                               begin, begin, begin + localExperts, 256};
+    config->add_dims(fields.size());
+    for (const auto value : fields) config->add_int64_data(value);
+    bf16("gate" + suffix, 2, 2, 0x3d + rank);
+    bf16("down" + suffix, 2, 1, 0x3e + rank);
+    port(sourceGraph->add_input(), "state" + suffix);
+    port(sourceGraph->add_output(), "next" + suffix);
+    port(sourceGraph->add_input(), "cursor" + suffix);
+    port(sourceGraph->add_output(), "nextCursor" + suffix);
+    port(sourceGraph->add_value_info(), "partial" + suffix);
+    addNode("Add", {"state" + suffix, "shared"}, "next" + suffix);
+    addNode("Add", {"cursor" + suffix, "shared"}, "nextCursor" + suffix);
+    addNode("MoeExpertPartialBf16Local",
+      {"next" + suffix, "router", "gate" + suffix, "down" + suffix, "cfg" + suffix},
+      "partial" + suffix)->set_domain("ndnsf.qwen4");
+    statesIn[roles[rank]]["cache"] = {"state" + suffix};
+    statesOut[roles[rank]]["cache"] = {"next" + suffix};
+    statesIn[roles[rank]]["cursor"] = {"cursor" + suffix};
+    statesOut[roles[rank]]["cursor"] = {"nextCursor" + suffix};
+  }
+  for (const std::string total : {"total0", "total1"}) {
+    port(sourceGraph->add_value_info(), total);
+    addNode("Add", {"partial0", "partial1"}, total);
+  }
+  port(sourceGraph->add_output(), "out");
+  addNode("Identity", {"total0"}, "out");
+
+  const NativeAssemblyControl control{std::chrono::steady_clock::now() + std::chrono::seconds(30),
+    [] {}, 1U << 20, 1U << 20};
+  const auto load = [&] (const onnx::ModelProto& testModel, const NativeExecutionPlan& testPlan,
+                          const NativeJson& stateOutputs) {
+    NativeCanonicalSource source;
+    const auto graphBytes = testModel.SerializeAsString();
+    source.modelBytes.assign(graphBytes.begin(), graphBytes.end());
+    auto descriptor = model("qwen4", "qwen4-expert-fixture", digest("graph placeholder"));
+    const auto inspection = inspectNativeOnnxSourceGraph(source, descriptor, control);
+    descriptor.graphDigest = inspection.graph.graphDigest;
+    const auto resource = nativeParseJson(NativeRoleResourceRequirement{
+      {"onnxruntime"}, 1U << 20, 0, 0, 0, 0, 1.0}.canonicalJson());
+    const NativeJson catalog{
+      {"schema", "ndnsf-di-native-request-catalog-v1"},
+      {"model", nativeParseJson(descriptor.canonicalJson())},
+      {"source", {{"data_name", "/fixture/qwen4-expert-source"},
+        {"digest", digest(graphBytes)}, {"model_manifest_digest", digest("qwen4-model-manifest")},
+        {"canonical_graph_digest", inspection.canonicalIdentity.graphDigest}}},
+      {"recipe", {{"artifact_profile_digest", digest("fixture-profile")},
+        {"assembler_descriptor_digest", digest("fixture-assembler-v1")}, {"backend_abi", "fixture-abi"},
+        {"precision", "float32"}, {"quantization", "none"}, {"layout", "NCHW"}, {"padding", "none"},
+        {"protection_epoch", "fixture-epoch"}, {"max_source_bytes", 1U << 20},
+        {"max_assembled_bytes", 1U << 20}, {"max_nodes", 16}}},
+      {"publication", {{"artifact_root", "/fixture/artifacts"}}},
+      {"input_format", "JSON"}, {"max_payload_bytes", 32},
+      {"state_inputs", statesIn}, {"state_outputs", stateOutputs},
+      {"splitter", {{"kind", "ONNX_SOURCE"}, {"service_name", "/fixture/qwen4"},
+        {"resources_by_role", {{roles[0], resource}, {roles[1], resource}}},
+        {"step_template_v2", nativeV2StepTemplateJson(testPlan)},
+        {"dependencies", nativeDependenciesJson(testPlan.dependencies)}}}
+    };
+    return NativeRequestCatalog::load(nativeCanonicalJson(catalog), source, control);
+  };
+  const auto loaded = load(proto, plan, statesOut);
+  BOOST_REQUIRE(loaded.planningCache);
+  BOOST_REQUIRE_EQUAL(loaded.planningCache->candidates.size(), 1U);
+  const auto& prepared = loaded.planningCache->candidates.front();
+  BOOST_REQUIRE_EQUAL(prepared.roles.size(), 2U);
+  const auto source = loaded.preparation->sourceRefFor(loaded.model.descriptor);
+  BOOST_REQUIRE(source && source->materialManifest);
+  const auto manifest = source->materialManifest->canonicalJson();
+  NativeSelectionProjectionV3 projection;
+  projection.plan = prepared.candidate.executionPlan;
+  projection.generationContract.enabled = true;
+  projection.generationContract.stateInputNames = {"state0", "cursor0", "state1", "cursor1"};
+  projection.generationContract.stateOutputNames = {"next0", "nextCursor0", "next1", "nextCursor1"};
+  projection.generationContract.stateSuccessorMap =
+    "state0=next0,cursor0=nextCursor0,state1=next1,cursor1=nextCursor1";
+  BOOST_CHECK_NO_THROW(qwen4::validateQwen4ExpertGenerationState(prepared.candidate,
+                                                              projection.generationContract));
+  auto swappedGeneration = projection.generationContract;
+  swappedGeneration.stateSuccessorMap =
+    "state0=nextCursor0,cursor0=next0,state1=next1,cursor1=nextCursor1";
+  BOOST_CHECK_EXCEPTION(qwen4::validateQwen4ExpertGenerationState(prepared.candidate,
+                                                                swappedGeneration),
+    std::invalid_argument, [] (const auto& error) {
+      return std::string(error.what()).find("state pairs differ from the catalog") !=
+        std::string::npos;
+    });
+  for (std::size_t rank = 0; rank < 2; ++rank) {
+    const auto& role = prepared.roles[rank];
+    BOOST_CHECK_EQUAL(role.tensorParallelRank, rank);
+    BOOST_CHECK_EQUAL(role.tensorParallelDegree, 2U);
+    BOOST_CHECK((role.customOpDomains == std::vector<std::string>{"ndnsf.qwen4"}));
+    const auto& state = prepared.candidate.roleStateOutputsByRole.at(roles[rank]);
+    BOOST_REQUIRE_EQUAL(state.size(), 2U);
+    const auto suffix = std::to_string(rank);
+    BOOST_CHECK_EQUAL(state.front().name, "next" + suffix);
+
+    NativeCanonicalSource selected;
+    selected.materialManifest = parseNativeCanonicalMaterialManifest({manifest.begin(),
+                                                                        manifest.end()});
+    const auto closure = selectNativeCanonicalMaterialPayloads(*selected.materialManifest,
+      role.nodeIndices, {}, control.requireActive);
+    for (const auto& payload : source->materialManifest->payloads) {
+      if (closure.count(payload.payloadId) != 0) selected.materialPayloads.push_back(payload);
+    }
+    const auto roleBytes = materializeNativeCanonicalModel(selected, role.nodeIndices,
+      role.expectedInputs, role.expectedOutputs, control);
+    projection.assembly = role;
+    projection.dataflow.terminalResponseOwner = rank == 0;
+    const auto entries = nativeCanonicalOnnxEntryContracts(projection);
+    const auto& expert = entries.at("expert" + suffix);
+    BOOST_CHECK_EQUAL(expert.stateSuccessorByInputGraphName.at("state" + suffix), "next" + suffix);
+    BOOST_CHECK_EQUAL(expert.stateSuccessorByInputGraphName.at("cursor" + suffix),
+                      "nextCursor" + suffix);
+    std::size_t extracted = 0;
+    extractNativeOnnxEntryGraphs(projection, roleBytes, 0, control,
+      [&] (const auto& call, const auto& bytes) {
+        ++extracted;
+        if (call.stepId != "expert" + suffix) return;
+        onnx::ModelProto child;
+        BOOST_REQUIRE(child.ParseFromArray(bytes.data(), static_cast<int>(bytes.size())));
+        std::set<std::string> initializers;
+        for (const auto& tensor : child.graph().initializer()) initializers.insert(tensor.name());
+        BOOST_CHECK((initializers == std::set<std::string>{"router", "gate" + suffix,
+                                                           "down" + suffix, "cfg" + suffix}));
+      });
+    BOOST_CHECK_EQUAL(extracted, entries.size());
+  }
+  BOOST_CHECK_EQUAL(prepared.candidate.executionPlan.dependencies.size(), 3U);
+
+  auto wrongRange = proto;
+  for (auto& weight : *wrongRange.mutable_graph()->mutable_initializer()) {
+    if (weight.name() == "cfg1") weight.set_int64_data(6, 0);
+  }
+  const auto rejected = [] (std::string reason) {
+    return [reason = std::move(reason)] (const std::invalid_argument& error) {
+      return std::string(error.what()).find(reason) != std::string::npos;
+    };
+  };
+  BOOST_CHECK_EXCEPTION(load(wrongRange, plan, statesOut), std::invalid_argument,
+                        rejected("expert range does not match"));
+  auto swapped = statesOut;
+  std::swap(swapped[roles[0]]["cache"], swapped[roles[1]]["cache"]);
+  BOOST_CHECK_EXCEPTION(load(proto, plan, swapped), std::invalid_argument,
+                        rejected("state output is not produced by its source role"));
+  auto wrongDelivery = plan;
+  wrongDelivery.dependencies.back().operationKind = "PIPELINE_TRANSFER";
+  BOOST_CHECK_EXCEPTION(load(proto, wrongDelivery, statesOut), std::invalid_argument,
+                        rejected("remote SUM input is not a Named Data partial"));
+  auto wrongOwner = plan;
+  wrongOwner.dependencies.back().producers = {roles[1]};
+  BOOST_CHECK_EXCEPTION(load(proto, wrongOwner, statesOut), std::invalid_argument,
+                        rejected("dependency endpoints differ"));
+  auto escapingState = proto;
+  auto* result = escapingState.mutable_graph()->mutable_node(9);
+  result->set_op_type("Add");
+  result->add_input("next0");
+  BOOST_CHECK_EXCEPTION(load(escapingState, plan, statesOut), std::invalid_argument,
+                        rejected("state output escapes the local lifecycle"));
 }
 
 BOOST_AUTO_TEST_CASE(RequestCatalogLoadsQwen4Ep2RankStateful)
