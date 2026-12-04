@@ -1147,3 +1147,14 @@ catalog 通过 `NativeRequestCatalog::load`，state mapping 为 `state_in -> sta
 - RequestCatalogLoadsQwen4Ep2Layer
 
 全部 `No errors detected`。完整 suite 仍有 11 个非 Qwen4 失败。
+
+## 40 层 EP2 catalog 加载（2026-12-04）
+
+修正 40 层图的重复 `axesL`、拓扑排序和 `max_nodes` 后：
+
+- 图 242 节点、1.6 MB；
+- 本机 ORT 1.26 运行：final `partial_norm=5.546e-9` 非零，`state_out` 两行一致；
+- `NativeRequestCatalog::load` 通过；
+- 测试 `RequestCatalogLoadsQwen4Ep2Forty` 通过。
+
+未完成：40 层逐步数值参考、MiniNDN 两轮。

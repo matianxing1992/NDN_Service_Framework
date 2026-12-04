@@ -270,3 +270,8 @@ rank-input 图运行：合法 {0,1} OK；重复 {0,0} 被 MoeSum identity 拒绝
 ### 2026-12-04 40 层 EP2 复核
 
 final partial_norm=5.546e-9 非零；state 两行一致；此前与最后一层 partial 比较是错误检查。
+
+
+### 2026-12-04 40 层 EP2 catalog
+
+40 层图加载通过；final partial 非零、state 两行一致；待逐步参考和 MiniNDN。
