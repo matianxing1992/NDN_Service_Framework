@@ -1689,3 +1689,10 @@ PP2 `76,015,350,912 + 35,020,780,672 B`、EP2 `78,823,876,864 + 76,774,938,880 B
 物料选项。安装版 Qwen3 PP 已通过配置和演员准入。当前候选的 Qwen3 真权重 FULL 重放通过
 11,600,029 次断言，真实双 Provider TP 用例通过 122 次断言，PP 两段独立图对照通过 1,357 次断言，
 安装版 Wan CPU 独立精确及数值失败用例通过 6 次断言。最终宿主部署套件 1,007 项通过。
+
+Qwen3 0.6B INT4 PP 在安装版 MiniNDN 上完成两轮，各提交 32 个输入 token 并生成 3 个 token，
+同角色接续后前缀长度为 35／70。用 `multiturn-oracle --require-fixed-role-conversation 32 3 --model-reference`
+核对真实 PP 生成和未切分 CPU ORT 参考，两轮 token 一致，checkpoint 认证通过。首次调用误用了 Toy 的
+两 token 输入预算，纠正验收命令后复用同次运行证据。Requester 进程 wall 320.176 s，10 个进程自然退出，
+清理 4,135,509,415 B。证据在 `results/spec275-official-source.y6v4Serv/dense-qwen-pp-final/`。
+真实 Qwen4 的固定 fixture 两轮各有 14 个输入 token，生成上限为 3，按该范围执行验收。
