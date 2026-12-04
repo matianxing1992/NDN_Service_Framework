@@ -149,3 +149,10 @@ rank0 `[0,256)`、rank1 `[256,512)`、越界 rank 拒绝，以及 `{1,2,3}+{4,5,
 分组、decay、delta-rule 状态更新和输出读取。Native test 用 1 key head/2 value
 heads、2×2 状态验证输出 `1.4142135624` 和状态 `2.0`；尺寸错误拒绝。测试通过。
 chunked prefill、conv1d、A_log/dt_bias 和真实权重仍未接入。
+
+## Gated DeltaNet causal conv（2026-12-04）
+
+新增 `qwen4GatedDeltaConv`：kernel 4、state 3、groups=channels、SiLU。
+Native test 用 1 channel/2 tokens 验证输出 `[0.0322262447,0.1405441252]` 和
+状态 `[0,1,2]`；测试通过。真实 qkv projection、conv 权重和 chunked prefill
+仍未接入。

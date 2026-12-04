@@ -9,6 +9,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-hc.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-moe.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-delta.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-delta-conv.hpp"
 
 #include <boost/process.hpp>
 #include <onnx/onnx_pb.h>
@@ -1225,6 +1226,11 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
   BOOST_CHECK_THROW(qwen4::qwen4GatedDeltaStep({1, 0}, {1, 0}, {2, 0}, {1}, {0},
                                                std::vector<float>(8, 0), 1, 1, 2, 2),
                     std::invalid_argument);
+  const auto deltaConv = qwen4::qwen4GatedDeltaConv(
+    {1, 2}, 2, 1, {0.5F, 0.25F, 0.125F, 0.0625F}, std::vector<float>(3, 0.0F));
+  BOOST_CHECK_CLOSE(deltaConv.output.at(0), 0.0322262447F, 0.0001);
+  BOOST_CHECK_CLOSE(deltaConv.output.at(1), 0.1405441252F, 0.0001);
+  BOOST_CHECK((deltaConv.state == std::vector<float>({0, 1, 2})));
 }
 
 BOOST_AUTO_TEST_CASE(ExternalBf16RowsRequireCastBeforeCpuMatMul)
