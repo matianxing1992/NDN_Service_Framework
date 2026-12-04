@@ -49,6 +49,17 @@ qwen4MoeExpertPartialBf16(const std::vector<float>& hidden, const MoeRouting& ro
                           const std::vector<std::uint16_t>& down,
                           std::int64_t expertBegin, std::int64_t expertEnd);
 
+/** Expert-range partial over a rank-local BF16 expert slice. */
+std::vector<float>
+qwen4MoeExpertPartialBf16Local(const std::vector<float>& hidden,
+                               const MoeRouting& routing, std::int64_t tokens,
+                               std::int64_t hiddenSize, std::int64_t intermediate,
+                               std::int64_t topK,
+                               const std::vector<std::uint16_t>& gateUp,
+                               const std::vector<std::uint16_t>& down,
+                               std::int64_t localExperts, std::int64_t globalOffset,
+                               std::int64_t globalBegin, std::int64_t globalEnd);
+
 /** Split 512 intermediate channels evenly across ranks. */
 MoeChannelRange
 qwen4MoeChannelRange(std::int64_t rank, std::int64_t ranks, std::int64_t intermediate);

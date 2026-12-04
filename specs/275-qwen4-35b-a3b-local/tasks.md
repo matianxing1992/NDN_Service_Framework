@@ -4,23 +4,28 @@
 
 | 任务／详情 | 状态 | 依赖 | 证据与剩余验收 | Updated |
 | --- | --- | --- | --- | --- |
-| [T00 · Toy 合同与两轮会话](#t00--toy-合同与两轮会话) | IN_PROGRESS | — | 40 层同构 toy 图、PP cut20、EP 单层/40 层结构循环已跑通；待独立参考、NDNSF-DI 角色计划和 MiniNDN。 | 2026-12-04 05:48 -06:00 |
-| [T01 · 冻结物料和 CPU FULL](#t01--冻结物料和-cpu-full) | BLOCKED | T00 | 33 个 BF16 shard 已下载并通过 SHA256 校验；完整 PyTorch 前向已取得 logits/80.6 GB RSS；待 Toy 合同、ONNX 工件和 FULL 候选验收。 | 2026-12-04 06:02 -06:00 |
-| [T02 · PP 与会话](#t02--pp-与会话) | BLOCKED | T01 | 已核算 cut20 两段权重并定位现有会话接续；待 T01 工件和安装版双段验证。 | 2026-12-04 03:09 -06:00 |
-| [T03 · EP 与全量对照](#t03--ep-与全量对照) | BLOCKED | T02 | 已核对 BF16 专家切片轴和 SUM 端口；待实际双 rank 贡献、状态和峰值。 | 2026-12-04 03:09 -06:00 |
+| [T00 · Toy 合同与两轮会话](#t00--toy-合同与两轮会话) | IN_PROGRESS | — | 已有 40 层组件/状态对照和 FULL／PP catalog 证据。下一批闭合 BF16 rank-local、QSA prefill、有状态 EP 计划与安装版 MiniNDN。 | 2026-12-04 11:06 -06:00 |
+| [T01 · 冻结物料和 CPU FULL](#t01--冻结物料和-cpu-full) | BLOCKED | T00 | 历史 Tiger 源物料 33/33 SHA-256 与 PyTorch CPU 前向有记录。待核对本机源缓存、构建完整 ONNX 工件并完成本机 FULL。 | 2026-12-04 11:06 -06:00 |
+| [T02 · PP 与会话](#t02--pp-与会话) | BLOCKED | T01 | 已核算 cut20 权重并定位会话接续。待以 T00 的同一流程验证 35B 双段。 | 2026-12-04 11:06 -06:00 |
+| [T03 · EP 与全量对照](#t03--ep-与全量对照) | BLOCKED | T02 | 已核对 BF16 专家轴和 SUM 端口。待用 T00 的同一契约完成 35B 双 rank 资格和峰值复核。 | 2026-12-04 11:06 -06:00 |
 
 ### T00 · Toy 合同与两轮会话
 
-- [ ] 按 [toy 形状](contracts/execution.md#qwen4-toy-形状)建立 **40 层同构**、
-  hidden 64、256 experts/top-8、词表 256、PLE 1,024 行的构造权重和 tiny 独立参考；
-  层类型、PLE 层、四流 HC、PP cut20 和 EP 128+128 与 35B 相同，只缩小规模；只复用
-  `qwen4` C++ helper，不引入第二个推理后端。
-- [ ] 用同一 entry/custom-op domain 跑 FULL、PP2 cut20、EP2 256→128+128；每布局两轮
-  用户请求，每轮 prefill + 2 decode；FULL 全历史重放作为唯一参考。
-- [ ] 覆盖负例：错 PLE 行/shard、缺/重复 EP rank partial、缺 GDN conv/recurrent
-  状态、QSA 空 block/尾部、错 PP cut/M-RoPE 轴、两轮 lineage 错误。
-- 通过标准：FULL/PP2/EP2 的 token/logits/状态一致，两轮重放一致，自然退出；
-  toy 通过才允许进入 T01 的 35B 物料。Toy 结果不作为 SC-1/2/3 全量证据。
+- [ ] 补 [BF16 专家与部分量](contracts/ep2-qwen4-toy.md)和
+  [逐 query QSA、状态端口](contracts/execution.md#onnx-子图物料与状态端口)。
+  用 40 层同构 fixture 的 rank-local BF16 材料、非退化路由和因果 QSA。先用 C++ 独立判据
+  验证 `T=1` 与 `T>1`、全局 ID 到局部索引、有效零部分量、config 长度、归约后两 rank 一致。
+- [ ] 在现有 [catalog 到会话调用链](contracts/execution.md#当前调用链与改动)接入有状态 EP2。
+  实际走图/物料校验、ACK/Selection、两个 rank 写出部分量、生产链准入后 SUM、下一层和状态提交。
+  绑定安装版 custom-op 库及摘要，验证错库、重复／错误／缺 rank、错层／epoch／lineage、取消和清理。
+- [ ] 从 [Toy 形状](contracts/execution.md#qwen4-toy-形状)生成一套可复现非退化资产，
+  通过维护的宿主 renderer 形成 `ndnsf-di-deployment-v1`。准备 source-cache、catalog、tokenizer、
+  generation options、Provider/Authority/Requester 和测试证书。同步校验 40 层、合法 toy EOS、
+  足以容纳两轮的上下文和真实存在的 ONNX 文件。EP fixture 按张量用一次 RNG 生成不同元素，
+  并断言路由覆盖两个 rank，解决当前逐元素重复设置同一随机种子的问题。用安装版 `ndnsf-di cluster check`
+  后 `cluster up` 启动实际 MiniNDN。用同一 native 入口完成 FULL、PP2 cut20、EP2 的两轮请求，
+  各轮有多 token prefill 和至少两次 decode。校验逐步 token/logits、GDN/QSA/PLE 状态、FULL 的全历史
+  重放、模型 Repo 零读写和自然退出。已存在的四层 profile 或 Python 逐层求和只能定位问题。
 
 ### T01 · 冻结物料和 CPU FULL
 
@@ -32,8 +37,9 @@
   `Qwen4PleNgramIdsMatchFrozenLayerOneFacts`（PLE/HC/MoE/GDN/QSA/mRoPE 组件样例）。
   完整 CPU 小图、真实权重、ONNX entry 和峰值仍待验证；详见
   [T01 探针](evidence/t01-ort-bf16-probe.md)。
-- [ ] 资产前置未满足：Qwen4 33 个 safetensors 共 113,646,523,896 B，当前网络约
-  1 MB/s；torch/ONNX 导出工具链未就绪。已停止不完整下载，T01 不得标记完成。
+- [ ] 核对本机只读源缓存的 33 个 shard（若复用已校验的历史源物料，仍按锁定摘要复核位置和权限）。
+  按 T00 的同一角色和状态契约制备 ONNX 外置物料，验证文件上限、按需 BF16 供数和真实 session
+  初始化。在 200 GB 预算内，以安装版单 Provider 跑两轮和全历史重放。历史 Tiger PyTorch 前向仅为参考。
 
 ### T02 · PP 与会话
 
@@ -48,9 +54,8 @@
 
 ### T03 · EP 与全量对照
 
-- [ ] 在一个维护中的 CPU 计划里绑定 EP2 的 40 层 rank 范围、物料和细粒度依赖。鉴别每轮每层每 rank
-  的 typed partial 与目标 SUM。用原生夹具证明共享专家和残差单次相加、cache lease 回收，以及错 rank、
-  缺贡献、BF16 权重范围错位、状态错 lineage 等错误具体失败。
+- [ ] 沿 T00 的实现从 35B 源工件生成和校验 40 层的 rank-local BF16 物料。记录两个 rank 的执行专家
+  ID、局部命中数、实际加载/复制字节、逐层部分量及 SUM。检查 shared 与残差加一次、峰值和清理。
 - [ ] 本机 MiniNDN 按冻结的两轮前缀和同一总线程预算跑真实 EP2，与 T01／T02 同口径比较。
   在相同安装候选回归 Qwen3 dense 的 PP／TP 及 Wan。按整组内存预算验收，记录耗时、NVMe、wait 和
   网络字节。分开保存正确性和正式计时，检查正常退出及无缓存越界。
@@ -59,13 +64,16 @@
 
 ## 本轮审查记录
 
-以 `Experimental@57bb4f1f` 的 `NativeRequestCatalog`、`NativeExecutionPlanJson`、
-`NativeRunnerPreparation`、`ProviderRoleWorker`、`NativeEpochCoordinator`、
-`Conversation` 和 Waf 登记为准。只读核对官方索引及冻结修订的 33 个 HTTP Range 文件头，
+初始审查基线为 `Experimental@57bb4f1f`。只读核对官方索引及冻结修订的 33 个 HTTP Range 文件头，
 匹配 1,466 个原始张量。索引 SHA-256 为
 `0e83dee470bca51ebfd44394ac57cd7136e3ce497660af7c47c171348242e947`。
-用 `free -b`、`df -h .`、`lscpu` 和安装头文件复核预算输入。完整权重、CPU 小图、产品构建和
-MiniNDN 运行待验收。
+用 `free -b`、`df -h .`、`lscpu` 和安装头文件复核预算输入。
+
+DSH 对话 `session-047f8afc-adba-4d87-a7a2-42f0ebc74fb7` 中的两轮审计和最后一次任务报告，
+已用 `spec275@882e9503` 源码复核。`MoeExpertPartialBf16` 仍会复制全局专家输入；
+`qwen4MoeSumChecked` 当前只覆盖数学夹具；`step_template_v2` 现只支持无状态 Wan；
+`QsaSelectRope` 暂只接受单 query。实际部署仍缺通过 `cluster check` 的本机配置和两轮执行证据。
+本轮只作静态核对和文档修订。
 
 本轮审计修正：
 
@@ -208,3 +216,8 @@ GatedDelta T=2 maxabs 7.45e-9；Attention T=2 maxabs 5.59e-9（恒等 RoPE）；
 ### 2026-12-04 EP2 BF16 partial
 
 新增 MoeExpertPartialBf16，按专家/通道读取 BF16，native 与 full routed 一致。
+
+
+### 2026-12-04 EP2 local BF16
+
+新增 MoeExpertPartialBf16Local，按 rank 本地专家供数；native partial 和 full 一致。

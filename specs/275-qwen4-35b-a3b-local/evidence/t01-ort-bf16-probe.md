@@ -1011,4 +1011,17 @@ native test 覆盖：
 - gateUp/down 以 BF16 输入，按选中专家/通道逐值转 F32，不再整表复制为 F32；
 - native test 用可精确表示的 0/1 权重，BF16 partial 求和与 full routed 一致。
 
-这降低了 D1 的整表 F32 拷贝风险；仍需在 35B 形状测峰值，并接入 role plan。
+这条证据证明 helper 可在计算中逐值转 FP32。`MoeExpertPartialBf16Kernel` 仍会先用
+`copyBf` 复制 ORT 的全局 gate/up 与 down BF16 张量。新的 T00 将局部供数、生产归约和可运行
+部署合入同一批。Shared expert 的最终语义见 [EP2 层内协议](../contracts/ep2-qwen4-toy.md#层内协议)。
+
+## EP2 rank-local BF16 专家供数（2026-12-04）
+
+新增 `qwen4MoeExpertPartialBf16Local` / `MoeExpertPartialBf16Local`：
+
+- 每个 rank 只绑定本地 128 个专家的 gateUp/down；
+- router 仍用全局 top-8；不在本 rank 全局范围的专家直接跳过；
+- 不再复制整层 256 专家的 F32 权重；
+- native test：两个 rank 各 1 个 local expert 的 partial 求和与 full routed 一致。
+
+这把 D1 的“整表复制后过滤”改为“只读本地专家片段”。仍需 35B 峰值实测和 role plan 接入。

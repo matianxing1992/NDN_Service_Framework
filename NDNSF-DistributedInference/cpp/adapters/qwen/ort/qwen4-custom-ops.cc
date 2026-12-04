@@ -979,6 +979,65 @@ struct MoeExpertPartialBf16Op : Ort::CustomOpBase<MoeExpertPartialBf16Op, MoeExp
 private:
   const char* m_provider;
 };
+
+struct MoeExpertPartialBf16LocalKernel
+{
+  MoeExpertPartialBf16LocalKernel(const OrtApi&, const OrtKernelInfo*) {}
+  void Compute(OrtKernelContext* context) const
+  {
+    Ort::KernelContext ctx(context);
+    const auto config = ctx.GetInput(4);
+    const auto* c = config.GetTensorData<std::int64_t>();
+    if (c[0] != 10) throw std::runtime_error("Qwen4MoeExpertPartialBf16Local config");
+    const auto tokens = c[1], hiddenSize = c[2], intermediate = c[3],
+               localExperts = c[4], topK = c[5], offset = c[6],
+               begin = c[7], end = c[8];
+    auto copyF = [](const Ort::ConstValue& v, std::size_t n) {
+      if (v.GetTensorTypeAndShapeInfo().GetElementCount() != n)
+        throw std::runtime_error("Qwen4 tensor size mismatch");
+      const auto* p = v.GetTensorData<float>();
+      return std::vector<float>(p, p + n);
+    };
+    auto copyBf = [](const Ort::ConstValue& v, std::size_t n) {
+      if (v.GetTensorTypeAndShapeInfo().GetElementCount() != n)
+        throw std::runtime_error("Qwen4 tensor size mismatch");
+      const auto* p = v.GetTensorData<std::uint16_t>();
+      return std::vector<std::uint16_t>(p, p + n);
+    };
+    const auto hidden = copyF(ctx.GetInput(0), tokens * hiddenSize);
+    const auto router = copyF(ctx.GetInput(1), c[9] * hiddenSize);
+    const auto gateUp = copyBf(ctx.GetInput(2), localExperts * 2 * intermediate * hiddenSize);
+    const auto down = copyBf(ctx.GetInput(3), localExperts * hiddenSize * intermediate);
+    const auto routing = ndnsf::di::qwen4::qwen4MoeRoute(hidden, tokens, hiddenSize, c[9],
+                                                         topK, router);
+    const auto result = ndnsf::di::qwen4::qwen4MoeExpertPartialBf16Local(
+      hidden, routing, tokens, hiddenSize, intermediate, topK, gateUp, down,
+      localExperts, offset, begin, end);
+    std::vector<std::int64_t> shape{tokens, hiddenSize};
+    auto output = ctx.GetOutput(0, shape);
+    std::copy(result.begin(), result.end(), output.GetTensorMutableData<float>());
+  }
+};
+struct MoeExpertPartialBf16LocalOp
+  : Ort::CustomOpBase<MoeExpertPartialBf16LocalOp, MoeExpertPartialBf16LocalKernel>
+{
+  explicit MoeExpertPartialBf16LocalOp(const char* p) : m_provider(p) {}
+  void* CreateKernel(const OrtApi& api, const OrtKernelInfo* info) const
+  { return new MoeExpertPartialBf16LocalKernel(api, info); }
+  const char* GetName() const { return "MoeExpertPartialBf16Local"; }
+  const char* GetExecutionProviderType() const { return m_provider; }
+  size_t GetInputTypeCount() const { return 5; }
+  ONNXTensorElementDataType GetInputType(size_t index) const
+  {
+    if (index == 2 || index == 3) return ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
+    if (index == 4) return ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+    return ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  }
+  size_t GetOutputTypeCount() const { return 1; }
+  ONNXTensorElementDataType GetOutputType(size_t) const { return ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT; }
+private:
+  const char* m_provider;
+};
 } // namespace
 
 extern "C" OrtStatus* ORT_API_CALL
@@ -1003,6 +1062,7 @@ RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
       static MoePartialOp moePartial("CPUExecutionProvider");
       static MoeExpertPartialOp moeExpertPartial("CPUExecutionProvider");
       static MoeExpertPartialBf16Op moeExpertPartialBf16("CPUExecutionProvider");
+      static MoeExpertPartialBf16LocalOp moeExpertPartialBf16Local("CPUExecutionProvider");
       static MoeSharedOp moeShared("CPUExecutionProvider");
       Ort::CustomOpDomain result("ndnsf.qwen4");
       result.Add(&ngram);
@@ -1020,6 +1080,7 @@ RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
       result.Add(&moePartial);
       result.Add(&moeExpertPartial);
       result.Add(&moeExpertPartialBf16);
+      result.Add(&moeExpertPartialBf16Local);
       result.Add(&moeShared);
       return result;
     }();
