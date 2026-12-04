@@ -67,3 +67,14 @@ PLE gather/卷积、ONNX entry 或真实 40.96 GB 表连接；这些仍属于 T0
 索引，返回行主序 BF16 行；越界索引、空表、空输入和无效列数均在入口拒绝。
 native test 同时覆盖正常 gather（3 行 × 4 列）和非法行/空表；测试通过。
 尚未与真实 128 个 PLE shard 的表偏移、key/value 投影和 dilation 卷积连接。
+
+## PLE 128 shard 布局核对（2026-12-04）
+
+通过 HF `safetensors` 头读取 PLE 的 128 个 shard 元数据：
+
+- 每个 shard：`[1250028, 128]` BF16，320,007,168 B；
+- 128 个 shard 合计 40,960,917,504 B，与 plan 的 PLE 预算一致；
+- 全局 id → shard/id 映射为 `shard = id / 1250028`、`row = id % 1250028`。
+
+`qwen4PleLocateRow` 已实现并加入 native test：0、边界、最后一行和越界都被覆盖；
+测试通过。真实 PLE 表仍不在本机，表偏移/投影/卷积仍待连接。

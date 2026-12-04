@@ -142,4 +142,15 @@ qwen4PleGatherBf16(const PleTable& table, const std::vector<std::int64_t>& ids)
   return output;
 }
 
+PleRowLocation
+qwen4PleLocateRow(std::int64_t id, const PleShardLayout& layout)
+{
+  if (layout.rowsPerShard <= 0 || layout.shardCount <= 0 || layout.columns <= 0 || id < 0 ||
+      layout.rowsPerShard > std::numeric_limits<std::int64_t>::max() / layout.shardCount)
+    throw std::invalid_argument("QWEN4_PLE_SHARD_LAYOUT");
+  const auto totalRows = layout.rowsPerShard * layout.shardCount;
+  if (id >= totalRows) throw std::invalid_argument("QWEN4_PLE_SHARD_ROW");
+  return {id / layout.rowsPerShard, id % layout.rowsPerShard};
+}
+
 } // namespace ndnsf::di::qwen4

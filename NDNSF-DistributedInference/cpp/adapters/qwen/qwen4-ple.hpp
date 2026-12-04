@@ -14,6 +14,19 @@ struct PleTable
   std::int64_t columns = 0;
 };
 
+struct PleShardLayout
+{
+  std::int64_t rowsPerShard = 1250028;
+  std::int64_t shardCount = 128;
+  std::int64_t columns = 128;
+};
+
+struct PleRowLocation
+{
+  std::int64_t shard = 0;
+  std::int64_t row = 0;
+};
+
 struct PleConfig
 {
   std::int64_t vocabSize = 248320;
@@ -32,6 +45,10 @@ qwen4PleNgramIds(const std::vector<std::int64_t>& inputIds, const PleConfig& con
 /** Gather BF16 rows for n-gram ids; output is row-major [ids.size(), columns]. */
 std::vector<std::uint16_t>
 qwen4PleGatherBf16(const PleTable& table, const std::vector<std::int64_t>& ids);
+
+/** Map a global PLE row id to the 128-shard layout. */
+PleRowLocation
+qwen4PleLocateRow(std::int64_t id, const PleShardLayout& layout);
 
 } // namespace ndnsf::di::qwen4
 

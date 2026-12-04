@@ -1123,6 +1123,17 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
                     std::invalid_argument);
   BOOST_CHECK_THROW(qwen4::qwen4PleGatherBf16({nullptr, 3, 4}, rows),
                     std::invalid_argument);
+  const qwen4::PleShardLayout layout;
+  const auto first = qwen4::qwen4PleLocateRow(0, layout);
+  BOOST_CHECK_EQUAL(first.shard, 0); BOOST_CHECK_EQUAL(first.row, 0);
+  const auto boundary = qwen4::qwen4PleLocateRow(layout.rowsPerShard, layout);
+  BOOST_CHECK_EQUAL(boundary.shard, 1); BOOST_CHECK_EQUAL(boundary.row, 0);
+  const auto last = qwen4::qwen4PleLocateRow(layout.rowsPerShard * layout.shardCount - 1,
+                                             layout);
+  BOOST_CHECK_EQUAL(last.shard, layout.shardCount - 1);
+  BOOST_CHECK_EQUAL(last.row, layout.rowsPerShard - 1);
+  BOOST_CHECK_THROW(qwen4::qwen4PleLocateRow(layout.rowsPerShard * layout.shardCount, layout),
+                    std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_CASE(ExternalBf16RowsRequireCastBeforeCpuMatMul)
