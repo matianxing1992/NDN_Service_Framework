@@ -1,0 +1,19 @@
+{
+  "schema": "ndnsf-di-benchmark-turns-v1",
+  "turns": [
+    "Explain in detail why the sky appears blue during daylight. Include one everyday example in your answer.",
+    "Explain carefully why a metal spoon feels cold. Include one everyday example in your answer.",
+    "Explain carefully how a rainbow forms after rain. Include one everyday example in your answer.",
+    "Explain carefully why ice floats on liquid water. Include one everyday example in your answer."
+  ],
+  "rendering": {
+    "priorTurnSuffix": "<|im_end|>\n",
+    "userPrefix": "<|im_start|>user\n",
+    "assistantSuffix": "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+    "addSpecialTokens": false,
+    "bos": "none",
+    "inputTokens": [32, 32, 32, 32],
+    "maxNewTokens": [32, 32, 32, 32],
+    "sampling": "Greedy"
+  }
+}

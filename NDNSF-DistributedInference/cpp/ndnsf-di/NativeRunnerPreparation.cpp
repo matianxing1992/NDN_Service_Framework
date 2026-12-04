@@ -248,14 +248,15 @@ bindNativeRunnerPreparationContext(NativeModelRunnerSpec& spec,
   const auto resident = spec.metadata.find("residentSession");
   const bool residentSession = resident != spec.metadata.end() &&
     (resident->second == "true" || resident->second == "1");
-  if (residentSession) {
-    spec.metadata.erase("providerProfilePrefix");
-    spec.metadata.erase("profileAfterRequest");
-  }
-  else {
+  spec.metadata.erase("providerProfilePrefix");
+  spec.metadata.erase("provider_profile_prefix");
+  spec.metadata.erase("profileAfterRequest");
+  const auto* profilePrefix = std::getenv("NDNSF_DI_ORT_PROFILE_PREFIX");
+  if (!residentSession && profilePrefix != nullptr && *profilePrefix != '\0') {
     static std::atomic<std::uint64_t> profileSequence{0};
-    spec.metadata["providerProfilePrefix"] = context.cacheDirectory +
-      "/ort-profile-" + std::to_string(getpid()) + "-" +
+    const auto path = std::filesystem::path(context.cacheDirectory) / profilePrefix;
+    spec.metadata["providerProfilePrefix"] = path.string() + "-" +
+      std::to_string(getpid()) + "-" +
       std::to_string(profileSequence.fetch_add(1));
     spec.metadata["profileAfterRequest"] = "true";
   }

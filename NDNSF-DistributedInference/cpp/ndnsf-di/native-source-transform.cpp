@@ -435,10 +435,14 @@ NativeOnnxSourceEntryProgramV1::validateRank(const NativeExecutionPlan& plan,
       return std::find(candidate.unitRoleIds.begin(), candidate.unitRoleIds.end(), role) !=
              candidate.unitRoleIds.end();
     });
+  // The invariant is that the plan's stage degree agrees with the rank being bound and
+  // that the role at that rank is this one. It reads as a literal 2 while only two-rank
+  // shards exist; stating it against degree() keeps the same check for any shard count
+  // instead of refusing a degree the splitter is able to produce exactly.
   if (plan.stepPlanVersion != NATIVE_STEP_PLAN_VERSION_V2 ||
-      stage == plan.stageLayout.end() || stage->degree() != 2 || rank >= 2 ||
+      stage == plan.stageLayout.end() || rank >= stage->degree() ||
       stage->unitRoleIds[rank] != role)
-    throw std::invalid_argument("source entry program requires a bound degree-two V2 rank");
+    throw std::invalid_argument("source entry program requires a bound V2 rank");
   if (!tensorLayouts.empty()) {
     std::vector<std::string> expected;
     for (std::size_t ordinal = 0; ordinal < tensorLayouts.size(); ++ordinal) {
@@ -489,8 +493,12 @@ NativeOnnxSourceEntryProgramV1::validateRank(const NativeExecutionPlan& plan,
     const auto& entry = entries[next++];
     const auto& transform = entry.transform;
     if (transform.kind != "attention-source-component" && transform.kind != TENSOR_LAYOUT_ENTRY) {
-      const auto ranges = nativeConvInputChannelRanges(transform.extent, 2);
-      if (ranges[rank] != std::make_pair(transform.begin, transform.end))
+      // Split the extent by the plan's own shard count rather than a literal 2, so the
+      // range compared here is the one the program was built for. The helper already
+      // accepts any degree and distributes the remainder over the leading ranks.
+      const auto ranges = nativeConvInputChannelRanges(transform.extent, stage->degree());
+      if (rank >= ranges.size() ||
+          ranges[rank] != std::make_pair(transform.begin, transform.end))
         throw std::invalid_argument("source entry program range differs from the rank");
     }
     if (step.artifactEntry != entry.entryId || !step.localStateSlots.empty() ||

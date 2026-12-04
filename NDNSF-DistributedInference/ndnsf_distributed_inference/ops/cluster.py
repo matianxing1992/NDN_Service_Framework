@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 from collections import deque
+from copy import deepcopy
 import fcntl
 import hashlib
 import json
@@ -12,6 +13,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import time
 import uuid
 
@@ -25,6 +27,7 @@ from .processes import process_identity, owned_state, stop_owned, write_json
 
 
 _PROCESS_IDENTITY_CAPTURE_SECONDS = 2
+_WARMUP_REQUESTER_ID = 'requester-warmup'
 
 
 class ClusterError(RuntimeError):
@@ -151,7 +154,7 @@ def _snapshot(state, root=None):
             status = 'COMPLETE'
     if status == 'STOPPED' and not state.get('failure') and state.get('execution') == 'PREPARED':
         status = 'PREPARED'
-    return {'schema': state['schema'], 'deployment_id': state['deployment_id'],
+    result = {'schema': state['schema'], 'deployment_id': state['deployment_id'],
             'boot_id': state['boot_id'], 'status': status, 'processes': rows,
             'operation_stage': state['status'],
             'execution': state.get('execution'), 'facility': state.get('facility'),
@@ -161,6 +164,11 @@ def _snapshot(state, root=None):
             'runtime_timing': state.get('runtime_timing', False),
             'failure': state.get('failure'), 'failure_boundary': state.get('failure_boundary'),
             'cleanup': state.get('cleanup')}
+    if state.get('performance_only'):
+        result['performance_only'] = True
+    if 'warmup' in state:
+        result['warmup'] = state['warmup']
+    return result
 
 
 @contextlib.contextmanager
@@ -207,7 +215,9 @@ def _environment(home, socket, actor_id, state):
             env['NDN_LOG'] = mask
     if 'release_sha256' in state:
         env['NDNSF_DEPLOYMENT_RELEASE_SHA256'] = state['release_sha256']
-    if os.environ.get('NDNSF_BENCHMARK_UNDER_GDB') == '1':
+    if state.get('performance_only'):
+        env['NDNSF_DI_PERFORMANCE_ONLY'] = '1'
+    elif os.environ.get('NDNSF_BENCHMARK_UNDER_GDB') == '1':
         # Diagnostic-only: the benchmark request wrapper runs the native
         # binary under gdb so a crash yields a printable backtrace.
         env['NDNSF_BENCHMARK_UNDER_GDB'] = '1'
@@ -319,7 +329,15 @@ def _native_launch(config, actor, directory, state, *, visible_devices=None, rep
                 _private_directory(Path(native['model_input'][key]).parent)
         if (kind == 'requester' and config.get('operation') not in
                 ('prepare', 'repo-benchmark')):
-            native.setdefault('statistics_file', str(directory / (actor['id'] + '-statistics.jsonl')))
+            if state.get('performance_only'):
+                native = deepcopy(native)
+                native.pop('statistics_file', None)
+                native.pop('oracle', None)
+                for turn in native.get('turns', []):
+                    turn.pop('checkpoint_output_file', None)
+                native.get('conversation', {}).pop('checkpoint_output_file', None)
+            else:
+                native.setdefault('statistics_file', str(directory / (actor['id'] + '-statistics.jsonl')))
             # Native output and checkpoint parents are private request state, so
             # they are created with the same 0700 contract the readiness checks
             # enforce instead of the caller's umask.
@@ -381,7 +399,12 @@ def _native_launch(config, actor, directory, state, *, visible_devices=None, rep
         env['SPEC181_PROVIDER_RECIPIENT_KEY_MAP'] = str(path)
         params.setdefault('artifact-cache-dir', provider_cache_path(
             config['storage']['cache_root'], actor['identity']))
-        params.setdefault('statistics-file', str(directory / (actor['id'] + '-statistics.jsonl')))
+        if state.get('performance_only'):
+            params.pop('statistics-file', None)
+        else:
+            params.setdefault('statistics-file', str(directory / (actor['id'] + '-statistics.jsonl')))
+        if params.pop('capture-ort-profiles', False):
+            env['NDNSF_DI_ORT_PROFILE_PREFIX'] = str(directory / (actor['id'] + '-ort-profile'))
         argv = [str(prefix / 'di-native-provider'), '--serve', '--provider', actor['identity'],
                 '--group', network['group'], '--controller', controller,
                 '--service', network['service'], '--trust-schema', security['trust_schema'],
@@ -438,6 +461,30 @@ def _native_launch(config, actor, directory, state, *, visible_devices=None, rep
     return argv, env
 
 
+def _warmup_requester_launch(config, actor, directory, state):
+    requester = config['requester']
+    warmup = directory / 'warmup'
+    _private_directory(warmup)
+    first = requester['turns'][0]
+    options = _object(_read_json(Path(first['options_file'])), 'warmup options')
+    options.pop('generation_id', None)
+    options['generationId'] = uuid.uuid4().hex
+    options_path = warmup / 'options.json'
+    write_json(options_path, options)
+    turn = dict(first, options_file=str(options_path),
+                output_file=str(warmup / 'output.json'),
+                checkpoint_output_file=str(warmup / 'checkpoint.json'))
+    conversation = dict(requester['conversation'])
+    conversation['journal'] = dict(conversation['journal'], state_root=str(warmup / 'journal'))
+    conversation['turn'] = dict(conversation['turn'], conversation_id=uuid.uuid4().hex)
+    conversation.pop('checkpoint_output_file', None)
+    warm_requester = dict(requester, turns=[turn], conversation=conversation,
+                          statistics_file=str(warmup / 'requester-statistics.jsonl'))
+    argv, env = _native_launch(dict(config, requester=warm_requester), actor, warmup, state)
+    env['NDNSF_DEPLOYMENT_ACTOR_ID'] = _WARMUP_REQUESTER_ID
+    return dict(actor, id=_WARMUP_REQUESTER_ID), argv, env
+
+
 def _spawn(state, root, actor_id, kind, argv, env, guard, *, launcher=None,
            network_namespace=None, cpu_affinity=None, separate_stderr=False, log_root=None):
     log_directory = Path(state['evidence_root']) if log_root is None else log_root
@@ -469,6 +516,8 @@ def _spawn(state, root, actor_id, kind, argv, env, guard, *, launcher=None,
         try:
             command = argv if cpu_affinity is None else [
                 '/usr/bin/taskset', '-c', ','.join(map(str, cpu_affinity)), *argv]
+            if state.get('performance_only') and kind == 'requester':
+                row['started_steady_ns'] = time.monotonic_ns()
             child = (launcher or subprocess.Popen)(command, stdin=subprocess.DEVNULL, stdout=log,
                                      stderr=stderr, env=env, start_new_session=True)
         except OSError:
@@ -585,7 +634,8 @@ def _close(state, root, facility=None):
         for key in ('exitCode', 'reaped'):
             if key not in result and key in old:
                 result[key] = old[key]
-        requester = state.get('requester') or {}
+        request_key = 'warmup' if (actor_id == _WARMUP_REQUESTER_ID and 'warmup' in state) else 'requester'
+        requester = state.get(request_key) or {}
         if (row.get('kind') == 'requester' and result['status'] == 'ZERO' and
                 result.get('exitCode') is None and type(requester.get('exit_code')) is int and
                 row.get('proof') and requester.get('pid') == row['proof']['pid']):
@@ -595,7 +645,7 @@ def _close(state, root, facility=None):
         record = dict(result, id=actor_id)
         cleanup_by_id[actor_id] = record
         state['cleanup'] = [cleanup_by_id[key] for key in actor_ids if key in cleanup_by_id]
-        requester = state.get('requester')
+        requester = state.get(request_key)
         if (row.get('kind') == 'requester' and isinstance(requester, dict) and
                 requester.get('completion') == 'RUNNING'):
             requester.update(completion='INTERRUPTED', cleanup=dict(record),
@@ -777,13 +827,13 @@ def _cancelled(root, state):
         raise ClusterError('DEPLOYMENT_CANCELLED')
 
 
-def _nfd_config(socket, port):
+def _nfd_config(socket, port, *, performance_only=False):
     if any(char in str(socket) for char in ('"', '\\', '\n', '\r')):
         raise ClusterError('NFD socket contains unsupported configuration characters')
     # Diagnostic only: the generated configuration logs nothing, which makes "the forwarder never saw it"
     # indistinguishable from "the forwarder does not log". Set NDNSF_NFD_DEBUG=1 to record Interests.
     import os as _os
-    level = 'DEBUG' if _os.environ.get('NDNSF_NFD_DEBUG') == '1' else 'NONE'
+    level = 'DEBUG' if not performance_only and _os.environ.get('NDNSF_NFD_DEBUG') == '1' else 'NONE'
     return (f'general {{}}\nlog {{ default_level {level} }}\n'
             f'tables {{ cs_max_packets 0 }}\n'
             f'face_system {{ unix {{ path "{socket}" }} '
@@ -919,15 +969,21 @@ def _host_preflight(config):
         devices = {value.strip() for line in probe.stdout.splitlines() for value in line.split(',')}
         if not configured_devices <= devices:
             raise ClusterError('configured host GPU device is unavailable')
-    used = _check_budget(config)
+    remaining = config['storage']['max_bytes'] - _check_budget(config)
     for key, value in config['storage'].items():
         if key == 'max_bytes':
             continue
         parent = Path(value)
         while not parent.exists():
             parent = parent.parent
-        if shutil.disk_usage(parent).free < config['storage']['max_bytes'] - used:
-            raise ClusterError('insufficient free capacity for the declared storage budget')
+        available = shutil.disk_usage(parent).free
+        if available < remaining:
+            if config['platform']['kind'] != 'minindn':
+                raise ClusterError('insufficient free capacity for the declared storage budget')
+            print(f'MiniNDN storage warning: {available} bytes free at {parent}, '
+                  f'{remaining} bytes remaining in the configured storage budget. '
+                  'Consider cleaning idle files if more space is needed.', file=sys.stderr)
+            break
 
 
 def _start_forwarder(config, node, state, root, directory, children, deadline, guard, spawn,
@@ -945,7 +1001,8 @@ def _start_forwarder(config, node, state, root, directory, children, deadline, g
             raise ClusterError('managed NFD socket already exists; refusing to replace it')
         Path(nfd['socket']).parent.mkdir(parents=True, exist_ok=True)
         path = directory / 'nfd.conf'
-        path.write_text(_nfd_config(nfd['socket'], nfd['port']))
+        path.write_text(_nfd_config(nfd['socket'], nfd['port'],
+                                    performance_only=state.get('performance_only', False)))
         child, row = spawn('nfd.' + node['id'], 'nfd',
                            [shutil.which('nfd'), '--config', str(path)], env, node['id'])
         children.append(({'id': row['id'], 'kind': 'nfd'}, child, row))
@@ -1038,28 +1095,88 @@ def _sample_repo_benchmark(directory, children, boundary):
 def _benchmark_cpu_placement(config, placement):
     if not isinstance(placement, dict) or not placement:
         raise ClusterError('benchmark CPU placement requires an actor-to-CPU mapping')
-    known = {a['id'] for a in config['actors'] if not a['external']}
+    actors = {a['id']: a for a in config['actors'] if not a['external']}
+    if config.get('operation', 'run') == 'run':
+        missing = sorted(actor for actor, spec in actors.items()
+                         if spec['kind'] == 'provider' and actor not in placement)
+        if missing:
+            raise ClusterError('CPU placement is missing Providers: ' + ', '.join(missing))
+    known = set(actors)
     known.update('nfd.' + n['id'] for n in config['nodes'] if n['nfd']['mode'] == 'managed')
     available = os.sched_getaffinity(0)
+    provider_by_cpu = {}
     for actor, cpus in placement.items():
         if (actor not in known or not isinstance(cpus, list) or not cpus or
                 any(type(cpu) != int or cpu not in available for cpu in cpus) or
                 len(set(cpus)) != len(cpus)):
             raise ClusterError('invalid benchmark CPU placement for ' + str(actor))
+        config_actor = actors.get(actor)
+        if config_actor is not None and config_actor['kind'] == 'provider':
+            budget = config_actor['resources']['cpus']
+            if len(cpus) != budget:
+                raise ClusterError(f'Provider {actor} declares {budget} CPUs but its CPU list '
+                                   f'contains {len(cpus)}')
+            for cpu in cpus:
+                owner = provider_by_cpu.setdefault(cpu, actor)
+                if owner != actor:
+                    raise ClusterError(f'Providers {owner} and {actor} share CPU {cpu}')
     return {actor: sorted(cpus) for actor, cpus in placement.items()}
 
 
-def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, repo_benchmark=None):
+def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, repo_benchmark=None,
+        warmup_first_turn=False, cpu_placement=None, performance_only=False):
     # The repo benchmark loads its own frozen operation; the inference prepare
     # projection would rewrite it to operation=prepare and drop its fields.
     config = (load_deployment(source) if repo_benchmark is not None else
               load_deployment(source, prepare_only=True) if prepare_only
               else load_deployment(source))
-    cpu_placement = {}
-    if repo_benchmark is not None and 'cpu_placement' in repo_benchmark:
+    if performance_only:
+        requester = config.get('requester', {})
+        if (config['platform']['kind'] != 'minindn' or not requester.get('fixed_placement') or
+                not requester.get('conversation', {}).get('journal') or requester.get('kv_handoff') or
+                requester.get('model_input', {}).get('mode') not in ('source', 'stored') or
+                requester.get('request', {}).get('generation_mode') != 'TOKEN_STREAMING' or
+                requester.get('request', {}).get('independent_requests') or
+                any('conversation_id' in t for t in requester.get('turns', [])) or
+                any(a['external'] or a.get('resources', {}).get('gpu_devices')
+                    for a in config['actors'])):
+            raise ClusterError('performance-only requires managed MiniNDN CPU conversation inference')
+        captures = ('sample-kv-state-values', 'capture-complete-kv-state',
+                    'capture-logits-output', 'capture-ort-profiles')
+        if any(a.get('parameters', {}).get(flag) for a in config['actors'] for flag in captures):
+            raise ClusterError('performance-only cannot run with KV, logits, or ORT profile capture')
+        config['performance_only'] = True
+    if warmup_first_turn:
+        requester = config['requester']
+        request = requester.get('request', {})
+        conversation = requester.get('conversation', {})
+        initial = conversation.get('turn', {})
+        turns = requester.get('turns', [])
+        if (config['platform']['kind'] != 'minindn' or 'fixed_placement' not in requester or
+                request.get('generation_mode') != 'TOKEN_STREAMING' or
+                request.get('independent_requests') or request.get('application_request_id') or
+                requester.get('model_input', {}).get('mode') not in ('source', 'stored') or
+                not conversation.get('journal') or initial.get('mode') != 'FULL_CONTEXT' or
+                'parent_state_file' in initial or 'parent_checkpoint_digest' in initial or
+                'kv_handoff' in requester or not turns or
+                any('conversation_id' in turn for turn in turns) or
+                any(a['external'] or a['id'] == _WARMUP_REQUESTER_ID for a in config['actors'])):
+            raise ClusterError('warmup requires a fresh fixed-placement MiniNDN conversation')
+        config['warmup_first_turn'] = True
+    if repo_benchmark is not None:
+        cpu_placement = repo_benchmark.get('cpu_placement')
+    if cpu_placement is not None or (repo_benchmark is not None and 'cpu_placement' in repo_benchmark):
         if config['platform']['kind'] != 'minindn':
             raise ClusterError('benchmark CPU placement requires local MiniNDN')
-        cpu_placement = _benchmark_cpu_placement(config, repo_benchmark['cpu_placement'])
+        cpu_placement = _benchmark_cpu_placement(config, cpu_placement)
+        if warmup_first_turn:
+            requester_id = next(a['id'] for a in config['actors'] if a['kind'] == 'requester')
+            if requester_id in cpu_placement:
+                cpu_placement[_WARMUP_REQUESTER_ID] = cpu_placement[requester_id]
+        if repo_benchmark is None:
+            config['cpu_placement'] = cpu_placement
+    else:
+        cpu_placement = {}
     prepare_only = config.get('operation') == 'prepare'
     if timeout > 86400 and (config['platform']['kind'] != 'minindn' or
                             prepare_only or repo_benchmark is not None):
@@ -1114,6 +1231,8 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
                  'runtime_timing': timing,
                  'operation': 'prepare' if prepare_only else 'run',
                  'status': 'STARTING', 'launches': [], 'source': str(source)}
+        if performance_only:
+            state['performance_only'] = True
         if repo_benchmark is not None:
             state['operation'] = 'repo-benchmark'
             state['repo_benchmark'] = dict(repo_benchmark)
@@ -1178,6 +1297,8 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
                 if checked.returncode:
                     raise ClusterError('IDENTITY_PREFLIGHT_FAILED:' + actor['id'])
                 guard()
+                if warmup_first_turn and actor['kind'] == 'requester':
+                    launches.append(_warmup_requester_launch(config, actor, directory, state))
                 launches.append((actor, argv, env))
             for node in config['nodes']:
                 node_directory = directory if facility is None else directory / ('nfd-' + node['id'])
@@ -1225,11 +1346,18 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
                 last_sample = time.monotonic()
                 request_start = time.monotonic()
                 request_actor = actor['id']
-                state['requester'] = {'exit_code': None, 'completion': 'RUNNING',
-                                      'started_unix_seconds': time.time(), 'oracle': 'NOT_RUN'}
+                request_child = None
+                warming = warmup_first_turn and request_actor == _WARMUP_REQUESTER_ID
+                request_receipt = {'exit_code': None, 'completion': 'RUNNING',
+                                   'started_unix_seconds': time.time(), 'oracle': 'NOT_RUN'}
+                if warmup_first_turn:
+                    request_receipt['started_steady_ns'] = time.monotonic_ns()
+                state['warmup' if warming else 'requester'] = request_receipt
                 child, row = spawn(actor['id'], actor['kind'], argv, env, actor['node'])
+                if performance_only:
+                    request_receipt['started_steady_ns'] = row['started_steady_ns']
                 request_child = child
-                state['requester']['pid'] = child.pid
+                request_receipt['pid'] = child.pid
                 children.append((actor, child, row))
                 state['status'] = 'PREPARING' if prepare_only else 'REQUEST_RUNNING'
                 write_json(root / 'state.json', state)
@@ -1244,14 +1372,22 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
                     time.sleep(0.1)
                 if repo_benchmark is not None:
                     _sample_repo_benchmark(directory, children, 'after-requester')
-                state['requester'].update(exit_code=child.returncode, completion='EXITED',
-                                          wall_seconds=time.monotonic() - request_start)
+                elapsed = ((time.monotonic_ns() - row['started_steady_ns']) / 1e9
+                           if performance_only else time.monotonic() - request_start)
+                request_receipt.update(exit_code=child.returncode, completion='EXITED',
+                                       wall_seconds=elapsed)
                 if child.returncode:
-                    raise ClusterError('REQUESTER_EXIT:' + str(child.returncode))
-                state['requester']['cleanup'] = stop_owned(row['proof'])
-                terminal = state['requester']['cleanup']
+                    raise ClusterError(('WARMUP_EXIT:' if warming else 'REQUESTER_EXIT:') +
+                                       str(child.returncode))
+                terminal = request_receipt['cleanup'] = stop_owned(row['proof'])
                 if terminal['status'] != 'ZERO' or terminal['forced']:
-                    raise ClusterError('REQUESTER_GROUP_CLEANUP:' + terminal['status'])
+                    boundary = 'WARMUP_GROUP_CLEANUP:' if warming else 'REQUESTER_GROUP_CLEANUP:'
+                    raise ClusterError(boundary + terminal['status'])
+                if warming:
+                    request_start = None
+                    if not Path(config['requester']['model_input']['private_handle_file']).is_file():
+                        raise ClusterError('WARMUP_MODEL_HANDLE_MISSING')
+                    write_json(root / 'state.json', state)
             state['status'] = ('EXTERNAL_UNVERIFIED' if any(
                 r['verification'] == 'NOT_PROBED' for r in state['external_references']) else
                 'REPO_BENCHMARK_COMPLETE' if repo_benchmark is not None else
@@ -1282,7 +1418,7 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
                                          for row in state['launches'])
             state['wall_seconds'] = time.monotonic() - started
             if request_start is not None:
-                state['requester'].update(completion='INTERRUPTED',
+                request_receipt.update(completion='INTERRUPTED',
                     active_wall_seconds=time.monotonic() - request_start,
                     exit_code=request_child.poll() if request_child else None)
             handler = signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -1292,9 +1428,9 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
                 signal.signal(signal.SIGTERM, handler)
             if request_start is not None:
                 terminal = next((r for r in state['cleanup'] if r['id'] == request_actor), {})
-                if state['requester']['exit_code'] is None:
-                    state['requester']['exit_code'] = terminal.get('exitCode')
-                state['requester']['wall_seconds'] = time.monotonic() - request_start
+                if request_receipt['exit_code'] is None:
+                    request_receipt['exit_code'] = terminal.get('exitCode')
+                request_receipt['wall_seconds'] = time.monotonic() - request_start
                 write_json(root / 'state.json', state)
                 result = _snapshot(state, root)
             write_json(directory / 'operation.json', state)
@@ -1347,7 +1483,8 @@ def _stop_provider(root, state, actor_id, timeout):
 
 
 def run_cluster(action, path, timeout=1800, *, debug=False, timing=False, actor_id=None,
-                repo_benchmark=None):
+                repo_benchmark=None, warmup_first_turn=False, cpu_placement=None,
+                performance_only=False):
     """Run the host operation or inspect/close its persisted owned processes."""
     maximum = (259200 if action == 'up' else
                86400 if action in ('prepare', 'benchmark-repo') else 3600)
@@ -1357,6 +1494,8 @@ def run_cluster(action, path, timeout=1800, *, debug=False, timing=False, actor_
         raise ClusterError('debug must be a boolean and only applies to up')
     if type(timing) is not bool or (timing and action not in ('up', 'prepare', 'benchmark-repo')):
         raise ClusterError('timing must be a boolean and only applies to up')
+    if type(performance_only) is not bool or (performance_only and (action != 'up' or debug or timing)):
+        raise ClusterError('performance-only requires up without debug or timing')
     if actor_id is not None and action != 'down':
         raise ClusterError('actor selection only applies to down')
     if action == 'benchmark-repo':
@@ -1406,6 +1545,10 @@ def run_cluster(action, path, timeout=1800, *, debug=False, timing=False, actor_
                 raise ClusterError('Repo benchmark write needs a new reference file')
     elif repo_benchmark is not None:
         raise ClusterError('Repo benchmark inputs apply only to benchmark-repo')
+    if warmup_first_turn and action != 'up':
+        raise ClusterError('requester warmup applies only to cluster up')
+    if cpu_placement is not None and action != 'up':
+        raise ClusterError('CPU placement applies only to cluster up or a MiniNDN Repo benchmark')
     source, root = _locator(path)
     if action in ('up', 'prepare', 'benchmark-repo'):
         def terminate(signum, frame):
@@ -1417,6 +1560,10 @@ def run_cluster(action, path, timeout=1800, *, debug=False, timing=False, actor_
                            repo_benchmark=repo_benchmark)
             if action == 'prepare':
                 return _up(source, root, timeout, debug, timing, prepare_only=True)
+            if warmup_first_turn or cpu_placement is not None or performance_only:
+                return _up(source, root, timeout, debug, timing,
+                           warmup_first_turn=warmup_first_turn, cpu_placement=cpu_placement,
+                           performance_only=performance_only)
             return _up(source, root, timeout, debug, timing)
         finally:
             signal.signal(signal.SIGTERM, handler)

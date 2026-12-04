@@ -1033,13 +1033,27 @@ def stage_plan_and_manifest(output: Path, model_manifest: dict, stages: list[dic
 
 def policy_text(provider_names: list[str], stage_roles: list[str],
                 provider_role_mode: str) -> str:
+    """Controller policy for one deployment.
+
+    DI no longer encodes its layout into service policy: the inference service is
+    registered with `CollaborationAuthorization::BaseService`, so a Provider is
+    authorized by the plain service grant and the signed assignment decides which
+    stage or rank it executes. `stage_roles` and `provider_role_mode` are kept in
+    the signature because the role registration, catalog and placement still need
+    them; only the synthetic `/ROLE/...` grants are gone.
+
+    Deployment order matters when rolling this out: a Provider still built against
+    the previous registration semantics keeps `ControllerRole` and refuses a DI
+    assignment once this policy stops carrying the synthetic grants. Upgrade the
+    Provider binaries first, then issue the new policy. The reverse direction is
+    safe, because a new Provider only needs the service grant that the old policy
+    already contains.
+    """
     if provider_role_mode not in {"stage", "all"}:
         raise ValueError("invalid provider role mode")
     entries = []
-    for index, name in enumerate(provider_names):
-        roles = stage_roles if provider_role_mode == "all" else [stage_roles[index]]
-        grants = [SERVICE, "/NDNSF/Network/Probe/v1",
-                  *(SERVICE + "/ROLE" + role for role in roles)]
+    for name in provider_names:
+        grants = [SERVICE, "/NDNSF/Network/Probe/v1"]
         entries.append(
             " provider-policy\n {\n  for %s\n  allow { %s }\n }\n"
             % (name, "\n  ".join(grants)))

@@ -94,6 +94,8 @@ public:
   bool supportsPromptPrefetchCancellation(const DependencyEdge& edge) const noexcept final;
   PrefetchOperation prefetchInputWithFirstReadBarrier(const std::string& sessionId,
                                                       const DependencyEdge& edge) final;
+  PrefetchOperation prefetchInputWithCompletion(const std::string& sessionId,
+                                                const DependencyEdge& edge) final;
   void cancelPendingPrefetches() noexcept final;
   void drainPendingPrefetches() noexcept final;
 

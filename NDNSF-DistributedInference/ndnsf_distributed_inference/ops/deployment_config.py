@@ -898,6 +898,7 @@ def _translate_native(config, by_kind, resolve):
                 "statistics-file",
                 "cache-compatibility-source-dir",
                 "allow-selection-generation-options", "sample-kv-state-values",
+                "capture-ort-profiles",
                 "enable-segment-manifest",
                 "capture-complete-kv-state", "capture-logits-output",
                 "capture-max-request-bytes",
@@ -929,7 +930,7 @@ def _translate_native(config, by_kind, resolve):
                 selected = provider_recipient_map(parameters["recipient-key-map"], actor["identity"])
                 resolve(selected[actor["identity"]], "provider.recipient-private-key", exists=True)
             for key in ("offer-can-provision", "offer-has-model", "allow-selection-generation-options",
-                        "enable-segment-manifest",
+                        "enable-segment-manifest", "capture-ort-profiles",
                         "enable-admission-lease", "require-execution-lease", "sample-kv-state-values",
                         "capture-complete-kv-state"):
                 if key in parameters:
@@ -959,7 +960,9 @@ def _translate_native(config, by_kind, resolve):
                     _fail(field, "requires complete KV mode")
                 if _integer(parameters["capture-max-request-bytes"], field) > 4 * 1024 * 1024 * 1024:
                     _fail(field, "exceeds qualification capture ceiling")
-            for key in ("permission-wait-ms", "workers", "handler-threads", "ack-threads",
+            if "ack-threads" in parameters:
+                _integer(parameters["ack-threads"], "provider.parameters.ack-threads", minimum=0)
+            for key in ("permission-wait-ms", "workers", "handler-threads",
                         "admission-lease-ttl-ms", "repo-fetch-timeout-ms", "conversation-retention-ms",
                         "assembly-timeout-ms", "artifact-cache-entries", "artifact-cache-max-mib",
                         "exact-packet-disk-mib", "tensor-segment-bytes"):

@@ -25,7 +25,8 @@
   "turns": [
     "Explain in detail why the sky appears blue during daylight.",
     "Explain carefully why a metal spoon feels cold.",
-    "Explain carefully how a rainbow forms after rain."
+    "Explain carefully how a rainbow forms after rain.",
+    "Explain carefully why ice floats on liquid water."
   ],
   "rendering": {
     "priorTurnSuffix": "<|im_end|>\n",
@@ -33,9 +34,24 @@
     "assistantSuffix": "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
     "addSpecialTokens": false,
     "bos": "none",
-    "inputTokens": [24, 24, 24],
-    "maxNewTokens": [32, 32, 32],
-    "expectedCommittedPrefix": [56, 112, 168],
+    "inputTokens": [
+      24,
+      24,
+      24,
+      24
+    ],
+    "maxNewTokens": [
+      32,
+      32,
+      32,
+      32
+    ],
+    "expectedCommittedPrefix": [
+      56,
+      112,
+      168,
+      224
+    ],
     "sampling": "Greedy"
   },
   "budgets": {

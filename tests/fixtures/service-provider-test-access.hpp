@@ -75,6 +75,12 @@ struct ServiceProviderTestAccess
     provider.setStreamRetentionInterceptorForTest(std::move(interceptor));
   }
 
+  static bool hasRetainedStreamEvent(ServiceProvider& provider, const ndn::Name& name)
+  {
+    std::lock_guard<std::mutex> lock(provider._cache_mutex);
+    return static_cast<bool>(provider.m_IMS.find(ndn::Interest(name)));
+  }
+
   static void setCollaborationPublicationInterceptor(ServiceProvider& provider,
     std::function<bool(const ndn::Name&)> interceptor)
   {

@@ -275,6 +275,7 @@ struct RoleSpec
   std::optional<std::chrono::steady_clock::time_point> executionDeadline;
   // Observation owner only; never serialized or included in execution/cache identity.
   std::shared_ptr<class NativeWorkStatistics> workStatistics;
+  bool collectWorkerDiagnostics = true;
   // Canonical model-token lineage shared by every role in this inference
   // epoch. The worker binds edge-local producer/consumer fields before
   // publishing it inside the encrypted dependency payload.

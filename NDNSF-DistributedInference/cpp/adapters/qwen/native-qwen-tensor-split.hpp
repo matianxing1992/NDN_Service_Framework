@@ -1,6 +1,7 @@
 #ifndef NDNSF_DI_QWEN_TENSOR_SPLIT_HPP
 #define NDNSF_DI_QWEN_TENSOR_SPLIT_HPP
 
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/NativeQwenPlanner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeModelRunner.hpp"
@@ -251,10 +252,12 @@ struct QwenTpUnit
  */
 struct QwenTpEntryNodes
 {
-  std::string kind;      // "INIT" | "ATTN" | "MLP" | "HEAD"
+  std::string kind; // INIT, ATTN, ATTN_PROJECTION, MLP, MLP_PROJECTION, HEAD
   std::uint64_t layer = 0;
   // Source-graph node indices, ascending so the entry keeps the source order.
   std::vector<std::uint64_t> nodeIndices;
+  // Output of a prefix whose terminal projection was isolated.
+  std::string fullKActivation = {};
 };
 
 /** Classify one source graph's nodes into the per-entry subgraphs.
@@ -290,6 +293,15 @@ classifyQwenTpEntryNodes(const std::vector<std::string>& nodeNames,
  */
 std::vector<QwenTpEntryNodes>
 classifyQwenTpEntryNodes(const onnx::ModelProto& model, std::uint64_t layers);
+
+/** Isolate the terminal O/down projection of every decoder entry.
+ *
+ * The preceding entry continues to own the attention state or residual. The
+ * projection entry receives the original activation crossing that boundary.
+ * Reject a cut that would move any other operator or carry an incomplete layer.
+ */
+std::vector<QwenTpEntryNodes>
+classifyQwenTpFullKEntries(const onnx::ModelProto& model, std::uint64_t layers);
 
 /** Extract one entry's subgraph out of a parsed source model.
  *
@@ -368,6 +380,7 @@ struct QwenTpEntryContract
   // residual in its hidden input rather than returning it, so that value is passed
   // through rather than asked for.
   std::map<std::string, std::string> inputSlotByGraphName;
+  std::map<std::string, std::string> inputTensorByGraphName;
   std::map<std::string, std::string> outputSlotByGraphName;
   std::map<std::string, std::string> passthroughSlotByInputGraphName;
   // Graph outputs that are decode state. They travel under their declared state names and
@@ -543,6 +556,10 @@ struct QwenTpAssemblyShards
   // Geometry for the operator rewrite. Empty degree means "weights only", which
   // is only correct when every sharded width already equals the source value.
   QwenTpRankGeometry geometry;
+
+  // The ordered set of activation owners for full-K projection entries.
+  std::vector<QwenTpRankRange> fullKRankRanges;
+  bool localProjectionOutput = false;
 
   bool enabled() const { return !slicesByLayer.empty(); }
 };
@@ -984,7 +1001,22 @@ struct QwenTpStageWindow
   std::string upstreamMlpStepId;
   std::string upstreamMlpSlotId;
   std::vector<QwenTpRankRange> rankRanges;
+  QwenTpProjection projection = QwenTpProjection::PARTIAL_SUM;
 };
+
+/** Recognize a full-K projection entry in the sealed steps owned by this role. */
+bool
+usesQwenFullKProjection(const std::vector<NativeExecutionStepSpec>& steps,
+                        const std::string& role);
+
+bool
+usesQwenLocalProjectionOutput(const std::vector<NativeExecutionStepSpec>& steps,
+                              const std::string& role);
+
+/** Check each full-K gather against the rank order in the sealed stage. */
+void
+validateQwenFullKRankPorts(const NativeExecutionPlan& plan, const std::string& role,
+                          std::uint64_t layers);
 
 /** Build one candidate from several projected stages.
  *

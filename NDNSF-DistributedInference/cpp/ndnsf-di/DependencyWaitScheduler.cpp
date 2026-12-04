@@ -68,6 +68,7 @@ DependencyWaitControl::deadlineExpired() const noexcept
 DependencyWaitScheduler::DependencyWaitScheduler(std::size_t workerCount,
                                                  std::size_t queueCapacity)
   : m_queueCapacity(queueCapacity)
+  , m_workerLimit(workerCount)
 {
   if (workerCount == 0) {
     throw std::invalid_argument("dependency wait scheduler requires workers");
@@ -76,9 +77,6 @@ DependencyWaitScheduler::DependencyWaitScheduler(std::size_t workerCount,
     throw std::invalid_argument("dependency wait scheduler requires queue capacity");
   }
   m_workers.reserve(workerCount);
-  for (std::size_t i = 0; i < workerCount; ++i) {
-    m_workers.emplace_back([this] { workerLoop(); });
-  }
 }
 
 DependencyWaitScheduler::~DependencyWaitScheduler()
@@ -124,8 +122,20 @@ DependencyWaitScheduler::submit(std::string waitId,
       logRuntimeWarn(record.str());
       return DependencyWaitSubmitResult::QueueFull;
     }
+    // A suspended role occupies one waiter. Keep idle capacity unstarted,
+    // while allowing independently suspended roles to wait concurrently.
+    if (m_workers.size() < m_workerLimit &&
+        m_activeCount + m_queue.size() >= m_workers.size()) {
+      m_workers.emplace_back([this] { workerLoop(); });
+    }
     m_jobs.emplace(job->waitId, job);
-    m_queue.push_back(job);
+    try {
+      m_queue.push_back(job);
+    }
+    catch (...) {
+      m_jobs.erase(job->waitId);
+      throw;
+    }
   }
   m_cv.notify_one();
   return DependencyWaitSubmitResult::Accepted;
@@ -246,6 +256,9 @@ DependencyWaitScheduler::finish(const std::shared_ptr<Job>& job,
   }
   {
     std::lock_guard<std::mutex> lock(m_mutex);
+    // The completion can hand the role back to compute and trigger its next wait.
+    // Release this wait's capacity first, but keep the job until the callback drains.
+    --m_activeCount;
     switch (status) {
     case DependencyWaitStatus::Completed: ++m_completed; break;
     case DependencyWaitStatus::Cancelled: ++m_cancelled; break;
@@ -261,9 +274,6 @@ DependencyWaitScheduler::finish(const std::shared_ptr<Job>& job,
   }
   {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_activeCount > 0) {
-      --m_activeCount;
-    }
     m_jobs.erase(job->waitId);
     if (m_queue.empty() && m_activeCount == 0 && m_jobs.empty()) {
       m_idleCv.notify_all();

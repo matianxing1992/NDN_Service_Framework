@@ -27,6 +27,7 @@
 #include "tests/unit-tests/generic-dynamic-api-fixture.hpp"
 #include "tests/integration-tests/isolated-test-trust.hpp"
 
+#include <boost/asio/post.hpp>
 #include <ndn-cxx/util/signal/scoped-connection.hpp>
 
 #include <atomic>
@@ -36,6 +37,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <tuple>
 
 namespace ndn_service_framework::test {
 
@@ -160,19 +162,35 @@ public:
     return m_handlerPool.post(std::move(task));
   }
 
+  void setProviderLifecycleForTest(const ndn::Name& requestId, const ndn::Name& serviceName,
+                                  ProviderRequestLifecycleState state)
+  {
+    updateProviderRequestLifecycleState(requestId, serviceName, state);
+  }
+
+  void armCollaborationDeadline(const ndn::Name& requesterName, const ndn::Name& serviceName,
+                                const ndn::Name& requestId)
+  {
+    setPendingRequestTimeoutGrace(ndn::time::milliseconds::zero());
+    schedulePendingRequestCleanup(ndn::Name(requesterName).append(serviceName).append(requestId),
+                                  ndn::time::milliseconds(500), true);
+  }
+
   void dispatchCollabForTest(const ndn::Name& requesterName,
                              const ndn::Name& requestId,
                              const ndn::Name& serviceName,
                              const ndn::Name& requestPayload,
                              const std::string& role,
                              const std::string& selectionDigest,
-                             const ndn::Buffer& assignmentPayload = {})
+                             const ndn::Buffer& assignmentPayload = {},
+                             std::map<KeyScope, ndn::Name> scopeKeyDataNames = {})
   {
     auto request = makeRequestMessageWithUserToken(requestPayload.toUri());
     ServiceProvider::CollaborationAssignment assignment;
     assignment.role = role;
     assignment.service = serviceName;
     assignment.assignmentPayload = assignmentPayload;
+    assignment.scopeKeyDataNames = std::move(scopeKeyDataNames);
     BOOST_REQUIRE(dispatchCollaborationExecutionAsync(
       requesterName, identity, serviceName, requestId,
       request, std::move(assignment), selectionDigest));
@@ -274,9 +292,17 @@ BOOST_AUTO_TEST_CASE(Spec194AsyncAckCarriesOuterIdentityAndCancelsOnRegistration
   provider.applyPermissionResponse(
     makePermissionResponse(providerName, tlv::ProviderPermission,
                            providerName, serviceName));
-  provider.setAckThreads(1);
+  provider.setAckThreads(0);
+  provider.setHandlerThreads(1);
+  auto handlerThread = std::make_shared<std::promise<std::thread::id>>();
+  auto expectedThread = handlerThread->get_future();
+  BOOST_REQUIRE(provider.postHandlerForTest([handlerThread] {
+    handlerThread->set_value(std::this_thread::get_id());
+  }));
+  BOOST_REQUIRE(expectedThread.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
 
   std::mutex completionMutex;
+  std::thread::id ackThread;
   std::optional<ServiceProvider::AckRequestContext> observedContext;
   ServiceProvider::AsyncAckCompletion retainedCompletion;
   auto handle = provider.addScopedAsyncCollaborationHandler(
@@ -285,6 +311,7 @@ BOOST_AUTO_TEST_CASE(Spec194AsyncAckCarriesOuterIdentityAndCancelsOnRegistration
       [&] (const ServiceProvider::AckRequestContext& context,
            const RequestMessage&, ServiceProvider::AsyncAckCompletion complete) {
         std::lock_guard<std::mutex> lock(completionMutex);
+        ackThread = std::this_thread::get_id();
         observedContext = context;
         retainedCompletion = std::move(complete);
       }),
@@ -305,6 +332,7 @@ BOOST_AUTO_TEST_CASE(Spec194AsyncAckCarriesOuterIdentityAndCancelsOnRegistration
     std::lock_guard<std::mutex> lock(completionMutex);
     context = *observedContext;
     complete = retainedCompletion;
+    BOOST_CHECK(ackThread == expectedThread.get());
   }
   BOOST_CHECK(context.requesterIdentity == requesterName);
   BOOST_CHECK(context.serviceName == serviceName);
@@ -1826,7 +1854,7 @@ struct Spec231ScopedFixture
       return !waitForHandlers || waitForHandlers(std::chrono::milliseconds::zero());
     }, std::chrono::seconds(35));
     BOOST_CHECK_MESSAGE(drained, "scoped fixture could not drain owned handler work");
-    provider->setHandlerThreads(0);
+    if (provider) provider->setHandlerThreads(0);
     pumpFace(face, ndn::time::milliseconds(1));
   }
 
@@ -1857,13 +1885,14 @@ struct Spec231ScopedFixture
     closeRegistration = [this] { registration.close(); };
   }
 
-  void dispatch(const ndn::Buffer& assignment = {}, const std::string& role = "reader")
+  void dispatch(const ndn::Buffer& assignment = {}, const std::string& role = "reader",
+                const ndn::Name& requestId = ndn::Name("/spec231/scoped/request"),
+                std::map<KeyScope, ndn::Name> scopeKeyDataNames = {})
   {
-    const ndn::Name requestId("/spec231/scoped/request");
     const auto digest = selectionDigestFor(makeSelectionBuffer(requestId, "spec231-token"));
     BOOST_REQUIRE(!digest.empty());
     provider->dispatchCollabForTest(requesterName, requestId, serviceName,
-      ndn::Name("/spec231/scoped/payload"), role, digest, assignment);
+      ndn::Name("/spec231/scoped/payload"), role, digest, assignment, std::move(scopeKeyDataNames));
   }
 
   ndn::security::KeyChain keyChain;
@@ -1886,6 +1915,391 @@ struct Spec231ScopedFixture
   bool released = false;
   bool cleaned = false;
 };
+
+BOOST_AUTO_TEST_CASE(CollaborationDeferredResumesOnOwnedWorkerAndSettlesOnce)
+{
+  using Context = ServiceProvider::CollaborationContext;
+  using State = ServiceProvider::ProviderRequestLifecycleState;
+  const ndn::Name requestId("/spec231/scoped/request");
+  const auto ready = std::make_shared<std::promise<Context::Resume>>();
+  const auto otherRan = std::make_shared<std::promise<void>>();
+  auto resumeReady = ready->get_future();
+  auto otherReady = otherRan->get_future();
+  Spec231ScopedFixture fixture("deferred-worker");
+  fixture.install([ready, otherRan](Context& ctx, const RequestMessage&) {
+    if (ctx.role() == "other") {
+      otherRan->set_value();
+      return;
+    }
+    ready->set_value(ctx.defer());
+  });
+  fixture.provider->setProviderLifecycleForTest(requestId, fixture.serviceName, State::EXECUTION_STARTED);
+  fixture.dispatch();
+  BOOST_REQUIRE(fixture.pumpUntil([&] {
+    return resumeReady.wait_for(std::chrono::milliseconds::zero()) == std::future_status::ready;
+  }));
+  const auto resume = resumeReady.get();
+  BOOST_CHECK(!fixture.waitForHandlers(std::chrono::milliseconds::zero()));
+  fixture.dispatch({}, "other", ndn::Name("/spec231/scoped/other"));
+  BOOST_REQUIRE(fixture.pumpUntil([&] {
+    return otherReady.wait_for(std::chrono::milliseconds::zero()) == std::future_status::ready;
+  }));
+  BOOST_REQUIRE(fixture.provider->getProviderRequestStatus(requestId));
+  BOOST_CHECK_EQUAL(fixture.provider->getProviderRequestStatus(requestId)->executionDoneTimestampUs, 0U);
+
+  const auto observed = std::make_shared<std::promise<std::string>>();
+  auto observation = observed->get_future();
+  BOOST_REQUIRE(resume([observed](Context& ctx) {
+    const auto continueAgain = ctx.defer();
+    BOOST_CHECK(continueAgain([observed](Context& next) { observed->set_value(next.role()); }));
+  }));
+  BOOST_CHECK(!resume([](Context&) {}));
+  BOOST_REQUIRE(fixture.pumpUntil([&] {
+    const auto status = fixture.provider->getProviderRequestStatus(requestId);
+    return status && status->state == State::EXECUTION_DONE;
+  }));
+  BOOST_REQUIRE(observation.wait_for(std::chrono::milliseconds::zero()) == std::future_status::ready);
+  BOOST_CHECK_EQUAL(observation.get(), "reader");
+  BOOST_CHECK(fixture.waitForHandlers(std::chrono::seconds(1)));
+}
+
+BOOST_AUTO_TEST_CASE(CollaborationDeferredCloseOrDeadlineDrainsWithoutResume)
+{
+  using Context = ServiceProvider::CollaborationContext;
+  using State = ServiceProvider::ProviderRequestLifecycleState;
+  const ndn::Name requestId("/spec231/scoped/request");
+  for (const bool expire : {false, true}) {
+    const auto ready = std::make_shared<std::promise<Context::Resume>>();
+    auto resumeReady = ready->get_future();
+    Spec231ScopedFixture fixture(expire ? "deferred-deadline" : "deferred-close");
+    fixture.install([ready](Context& ctx, const RequestMessage&) {
+      ready->set_value(ctx.defer());
+    });
+    fixture.provider->setProviderLifecycleForTest(requestId, fixture.serviceName,
+                                               State::EXECUTION_STARTED);
+    if (expire) {
+      fixture.provider->armCollaborationDeadline(fixture.requesterName, fixture.serviceName, requestId);
+    }
+    fixture.dispatch();
+    BOOST_REQUIRE(fixture.pumpUntil([&] {
+      return resumeReady.wait_for(std::chrono::milliseconds::zero()) == std::future_status::ready;
+    }));
+    const auto resume = resumeReady.get();
+    BOOST_CHECK(!fixture.waitForHandlers(std::chrono::milliseconds::zero()));
+    if (expire) {
+      BOOST_REQUIRE(fixture.pumpUntil([&] {
+        const auto status = fixture.provider->getProviderRequestStatus(requestId);
+        return fixture.waitForHandlers(std::chrono::milliseconds::zero()) &&
+               status && status->state == State::PROVIDER_REQUEST_EXPIRED;
+      }));
+    }
+    else {
+      fixture.registration.close();
+      BOOST_CHECK(fixture.waitForHandlers(std::chrono::seconds(1)));
+      fixture.install([](Context&, const RequestMessage&) {});
+      BOOST_REQUIRE(fixture.provider->getProviderRequestStatus(requestId));
+      BOOST_CHECK_EQUAL(fixture.provider->getProviderRequestStatus(requestId)
+                          ->executionDoneTimestampUs, 0U);
+    }
+    BOOST_CHECK(!resume([](Context&) { BOOST_FAIL("retired continuation ran"); }));
+  }
+}
+
+BOOST_AUTO_TEST_CASE(CollaborationDeferredDeadlineSettlesQueuedAndRunningSteps)
+{
+  using Context = ServiceProvider::CollaborationContext;
+  using State = ServiceProvider::ProviderRequestLifecycleState;
+  const ndn::Name requestId("/spec231/scoped/request");
+  for (const bool stepRunsBeforeExpiry : {false, true}) {
+    const auto ready = std::make_shared<std::promise<Context::Resume>>();
+    const auto started = std::make_shared<std::promise<void>>();
+    auto resumeReady = ready->get_future();
+    auto stepStarted = started->get_future();
+    Spec231ScopedFixture fixture(stepRunsBeforeExpiry ? "deferred-running" : "deferred-queued");
+    fixture.install([ready](Context& ctx, const RequestMessage&) {
+      ready->set_value(ctx.defer());
+    });
+    fixture.provider->armCollaborationDeadline(fixture.requesterName, fixture.serviceName, requestId);
+    const auto afterExpiry = std::chrono::steady_clock::now() + std::chrono::milliseconds(650);
+    fixture.dispatch();
+    BOOST_REQUIRE(fixture.pumpUntil([&] {
+      return resumeReady.wait_for(std::chrono::milliseconds::zero()) == std::future_status::ready;
+    }));
+    if (!stepRunsBeforeExpiry) {
+      BOOST_REQUIRE(fixture.provider->postHandlerForTest(
+        [release = fixture.releaseFuture] { release.wait(); }));
+    }
+    BOOST_REQUIRE(resumeReady.get()([started, release = fixture.releaseFuture](Context&) {
+      started->set_value();
+      release.wait();
+    }));
+    if (stepRunsBeforeExpiry) {
+      BOOST_REQUIRE(fixture.pumpUntil([&] {
+        return stepStarted.wait_for(std::chrono::milliseconds::zero()) == std::future_status::ready;
+      }));
+      BOOST_REQUIRE(fixture.pumpUntil([&] { return std::chrono::steady_clock::now() >= afterExpiry; }));
+      BOOST_CHECK(!fixture.waitForHandlers(std::chrono::milliseconds::zero()));
+      fixture.release();
+    }
+    else {
+      // The worker sees the deadline before the Face is allowed to run its timer.
+      std::this_thread::sleep_until(afterExpiry);
+      fixture.release();
+      fixture.provider->drainHandlerWorker();
+      BOOST_CHECK(stepStarted.wait_for(std::chrono::milliseconds::zero()) != std::future_status::ready);
+    }
+    BOOST_REQUIRE(fixture.pumpUntil([&] {
+      const auto status = fixture.provider->getProviderRequestStatus(requestId);
+      return fixture.waitForHandlers(std::chrono::milliseconds::zero()) &&
+             status && status->state == State::PROVIDER_REQUEST_EXPIRED;
+    }));
+  }
+}
+
+BOOST_AUTO_TEST_CASE(CollaborationDeferredWorkRetainsRegistrationUntilDrained)
+{
+  using Context = ServiceProvider::CollaborationContext;
+  using State = ServiceProvider::ProviderRequestLifecycleState;
+  using DeferredWork = std::pair<Context::Resume, std::shared_ptr<void>>;
+  const ndn::Name requestId("/spec231/scoped/request");
+  enum class Stop { CLOSE, DEADLINE, COMPLETE };
+  for (const auto stop : {Stop::CLOSE, Stop::DEADLINE, Stop::COMPLETE}) {
+    Spec231ScopedFixture fixture("retained-" + std::to_string(static_cast<int>(stop)));
+    const auto ready = std::make_shared<std::promise<DeferredWork>>();
+    auto workReady = ready->get_future();
+    fixture.install([ready](Context& ctx, const RequestMessage&) {
+      BOOST_CHECK_THROW(ctx.retainDeferredWork(), std::logic_error);
+      auto resume = ctx.defer();
+      auto lease = ctx.retainDeferredWork();
+      BOOST_CHECK_THROW(ctx.retainDeferredWork(), std::logic_error);
+      ready->set_value({std::move(resume), std::move(lease)});
+    });
+    fixture.provider->setProviderLifecycleForTest(requestId, fixture.serviceName,
+                                                State::EXECUTION_STARTED);
+    if (stop == Stop::DEADLINE) {
+      fixture.provider->armCollaborationDeadline(fixture.requesterName, fixture.serviceName,
+                                                requestId);
+    }
+    const auto afterExpiry = std::chrono::steady_clock::now() + std::chrono::milliseconds(650);
+    fixture.dispatch();
+    BOOST_REQUIRE(fixture.pumpUntil([&] {
+      return workReady.wait_for(std::chrono::milliseconds::zero()) == std::future_status::ready;
+    }));
+    auto [resume, lease] = workReady.get();
+    if (stop == Stop::DEADLINE) {
+      BOOST_REQUIRE(fixture.pumpUntil([&] { return std::chrono::steady_clock::now() >= afterExpiry; }));
+    }
+    else if (stop == Stop::CLOSE) {
+      fixture.registration.close();
+    }
+    else {
+      BOOST_REQUIRE(resume([](Context&) {}));
+      fixture.provider->drainHandlerWorker();
+      pumpFace(fixture.face, ndn::time::milliseconds(10));
+    }
+    BOOST_CHECK(!resume([](Context&) { BOOST_FAIL("retired collaboration ran"); }));
+    BOOST_CHECK(!fixture.waitForHandlers(std::chrono::milliseconds::zero()));
+    const auto status = fixture.provider->getProviderRequestStatus(requestId);
+    BOOST_REQUIRE(status);
+    BOOST_CHECK(status->state == State::EXECUTION_STARTED);
+    lease.reset();
+    BOOST_CHECK(fixture.waitForHandlers(std::chrono::seconds(1)));
+    if (stop != Stop::CLOSE) {
+      const auto expected = stop == Stop::DEADLINE ? State::PROVIDER_REQUEST_EXPIRED
+                                                  : State::EXECUTION_DONE;
+      BOOST_CHECK(fixture.pumpUntil([&] {
+        const auto final = fixture.provider->getProviderRequestStatus(requestId);
+        return final && final->state == expected;
+      }));
+    }
+  }
+}
+
+BOOST_AUTO_TEST_CASE(CollaborationOwnedCompletionDrainsOnHandlerWhenClosedAndQueueFull)
+{
+  using Context = ServiceProvider::CollaborationContext;
+  using Work = std::tuple<Context::Resume, std::shared_ptr<void>, std::thread::id>;
+  Spec231ScopedFixture fixture("owned-completion-close");
+  const auto ready = std::make_shared<std::promise<Work>>();
+  auto readyResult = ready->get_future();
+  fixture.install([ready](Context& ctx, const RequestMessage&) {
+    auto resume = ctx.deferOwnedWork();
+    ready->set_value({std::move(resume), ctx.retainDeferredWork(), std::this_thread::get_id()});
+  });
+  fixture.dispatch();
+  BOOST_REQUIRE(fixture.pumpUntil([&] {
+    return readyResult.wait_for(std::chrono::milliseconds::zero()) == std::future_status::ready;
+  }));
+  auto [resume, lease, worker] = readyResult.get();
+
+  BOOST_REQUIRE(fixture.provider->postHandlerForTest(
+    [release = fixture.releaseFuture] { release.wait(); }));
+  while (fixture.provider->postHandlerForTest([] {})) {
+    // Fill the unreserved queue while the worker is held.
+  }
+  fixture.registration.close();
+  BOOST_CHECK(!fixture.waitForHandlers(std::chrono::milliseconds::zero()));
+
+  const auto drained = std::make_shared<std::promise<std::thread::id>>();
+  auto drainResult = drained->get_future();
+  auto work = std::shared_ptr<void>(nullptr, [lease = std::move(lease), drained](void*) mutable {
+    lease.reset();
+    drained->set_value(std::this_thread::get_id());
+  });
+  BOOST_REQUIRE(resume([work = std::move(work)](Context&) {
+    BOOST_FAIL("closed owned continuation ran");
+  }));
+  BOOST_CHECK(drainResult.wait_for(std::chrono::milliseconds::zero()) != std::future_status::ready);
+  fixture.release();
+  BOOST_REQUIRE(drainResult.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+  BOOST_CHECK(drainResult.get() == worker);
+  BOOST_CHECK(fixture.waitForHandlers(std::chrono::seconds(1)));
+}
+
+BOOST_AUTO_TEST_CASE(CollaborationOwnedCompletionDrainsBeforeInputNotifiesOnClose)
+{
+  using Context = ServiceProvider::CollaborationContext;
+  using Notification = std::pair<std::function<void()>, std::thread::id>;
+  Spec231ScopedFixture fixture("owned-input-close");
+  const auto ready = std::make_shared<std::promise<Notification>>();
+  auto readyResult = ready->get_future();
+  const auto discarded = std::make_shared<std::promise<std::thread::id>>();
+  auto discardResult = discarded->get_future();
+  fixture.install([ready, discarded](Context& ctx, const RequestMessage&) {
+    auto lease = std::make_shared<std::shared_ptr<void>>();
+    auto work = std::shared_ptr<void>(nullptr, [lease, discarded](void*) {
+      lease->reset();
+      discarded->set_value(std::this_thread::get_id());
+    });
+    auto notify = ctx.deferOwnedWork([work = std::move(work)](Context&) {
+      BOOST_FAIL("closed input continuation ran");
+    });
+    *lease = ctx.retainDeferredWork();
+    ready->set_value({std::move(notify), std::this_thread::get_id()});
+  });
+  fixture.dispatch();
+  BOOST_REQUIRE(fixture.pumpUntil([&] {
+    return readyResult.wait_for(std::chrono::milliseconds::zero()) == std::future_status::ready;
+  }));
+  auto [notify, worker] = readyResult.get();
+  fixture.registration.close();
+  BOOST_REQUIRE(fixture.pumpUntil([&] {
+    return discardResult.wait_for(std::chrono::milliseconds::zero()) == std::future_status::ready;
+  }));
+  BOOST_CHECK(discardResult.get() == worker);
+  BOOST_CHECK(fixture.waitForHandlers(std::chrono::seconds(1)));
+  BOOST_CHECK_NO_THROW(notify());
+}
+
+BOOST_AUTO_TEST_CASE(CollaborationRetirementTurnRetainsClosedRegistration)
+{
+  using Context = ServiceProvider::CollaborationContext;
+  using Work = std::pair<Context::WorkRetirement, std::thread::id>;
+  Spec231ScopedFixture fixture("reserved-retirement-close");
+  const auto ready = std::make_shared<std::promise<Work>>();
+  auto work = ready->get_future();
+  fixture.install([ready] (Context& ctx, const RequestMessage&) {
+    ready->set_value({ctx.reserveOwnedWork(), std::this_thread::get_id()});
+  });
+  fixture.dispatch();
+  BOOST_REQUIRE(fixture.pumpUntil([&] {
+    return work.wait_for(std::chrono::seconds::zero()) == std::future_status::ready;
+  }));
+  auto [post, handler] = work.get();
+  BOOST_REQUIRE(fixture.provider->postHandlerForTest(
+    [release = fixture.releaseFuture] { release.wait(); }));
+  while (fixture.provider->postHandlerForTest([] {})) {
+    // Fill normal admission; retirement already owns its slot.
+  }
+  fixture.registration.close();
+  BOOST_CHECK(!fixture.waitForHandlers(std::chrono::milliseconds::zero()));
+  const auto drained = std::make_shared<std::promise<std::thread::id>>();
+  auto result = drained->get_future();
+  post([drained] { drained->set_value(std::this_thread::get_id()); });
+  BOOST_CHECK_THROW(post([] {}), std::logic_error);
+  post = {};
+  BOOST_CHECK(result.wait_for(std::chrono::seconds::zero()) == std::future_status::timeout);
+  fixture.release();
+  BOOST_REQUIRE(result.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+  BOOST_CHECK(result.get() == handler);
+  BOOST_CHECK(fixture.waitForHandlers(std::chrono::seconds(1)));
+}
+
+BOOST_AUTO_TEST_CASE(CollaborationCompletionRespectsRegistrationAndTerminalState)
+{
+  using State = ServiceProvider::ProviderRequestLifecycleState;
+  for (const auto initial : {State::SELECTION_RECEIVED, State::RESPONSE_PUBLISHED,
+                             State::PROVIDER_REQUEST_EXPIRED, State::EXECUTION_STARTED}) {
+    Spec231ScopedFixture fixture("completion-" + std::to_string(static_cast<int>(initial)));
+    const ndn::Name requestId("/spec231/scoped/request");
+    fixture.install([] (ServiceProvider::CollaborationContext&, const RequestMessage&) {});
+    fixture.dispatch();
+    // The worker posts completion before this sentinel, while Face remains paused.
+    fixture.provider->drainHandlerWorker();
+    if (initial == State::EXECUTION_STARTED) {
+      const auto previous = fixture.registration.generation();
+      fixture.registration.close();
+      fixture.install([] (ServiceProvider::CollaborationContext&, const RequestMessage&) {});
+      BOOST_REQUIRE_GT(fixture.registration.generation(), previous);
+    }
+    fixture.provider->setProviderLifecycleForTest(requestId, fixture.serviceName, initial);
+    pumpFace(fixture.face, ndn::time::milliseconds(10));
+    const auto status = fixture.provider->getProviderRequestStatus(requestId);
+    BOOST_REQUIRE(status);
+    const auto expected = initial == State::SELECTION_RECEIVED ? State::EXECUTION_DONE : initial;
+    BOOST_CHECK(status->state == expected);
+    if (initial == State::EXECUTION_STARTED) {
+      BOOST_CHECK_EQUAL(status->executionDoneTimestampUs, 0U);
+    }
+    else {
+      BOOST_CHECK_GT(status->executionDoneTimestampUs, 0U);
+    }
+  }
+}
+
+BOOST_AUTO_TEST_CASE(CollaborationCompletionNotifiesBeforeFollowingFaceTransition)
+{
+  using State = ServiceProvider::ProviderRequestLifecycleState;
+  const ndn::Name requestId("/spec231/scoped/request");
+  std::vector<State> observed;
+  Spec231ScopedFixture fixture("completion-order");
+  fixture.provider->setProviderRequestLifecycleCallback(
+    [&] (const ServiceProvider::ProviderRequestLifecycleStatus& status) {
+      if (status.requestId == requestId) observed.push_back(status.state);
+    });
+  fixture.install([] (ServiceProvider::CollaborationContext&, const RequestMessage&) {});
+  fixture.dispatch();
+  fixture.provider->drainHandlerWorker();
+  boost::asio::post(fixture.face.getIoContext(), [&] {
+    fixture.provider->setProviderLifecycleForTest(
+      requestId, fixture.serviceName, State::RESPONSE_PUBLISHED);
+  });
+  pumpFace(fixture.face, ndn::time::milliseconds(10));
+  BOOST_REQUIRE_EQUAL(observed.size(), 2U);
+  BOOST_CHECK(observed[0] == State::EXECUTION_DONE);
+  BOOST_CHECK(observed[1] == State::RESPONSE_PUBLISHED);
+}
+
+BOOST_AUTO_TEST_CASE(CollaborationCompletionObserverCanDestroyProvider)
+{
+  using State = ServiceProvider::ProviderRequestLifecycleState;
+  bool notified = false;
+  Spec231ScopedFixture fixture("completion-observer-close");
+  fixture.provider->setProviderRequestLifecycleCallback(
+    [&] (const ServiceProvider::ProviderRequestLifecycleStatus& status) {
+      if (status.state == State::EXECUTION_DONE) {
+        fixture.registration.close();
+        fixture.provider.reset();
+        notified = true;
+      }
+    });
+  fixture.install([] (ServiceProvider::CollaborationContext&, const RequestMessage&) {});
+  fixture.dispatch();
+  fixture.provider->drainHandlerWorker();
+  pumpFace(fixture.face, ndn::time::milliseconds(10));
+  BOOST_CHECK(notified);
+  BOOST_CHECK(!fixture.provider);
+}
 
 /** Declared after callback inputs so cleanup precedes their destruction. */
 struct Spec231ScopedCleanup
@@ -2002,36 +2416,128 @@ BOOST_AUTO_TEST_CASE(RegistrationCloseCancelsPendingExactRead)
   BOOST_CHECK(!accepted.load());
 }
 
-BOOST_AUTO_TEST_CASE(CloseDuringExternalAssignmentPreparationDrainsWithoutHandler)
+static void
+checkPreparationReadProgressAndDrain(bool holdMessageKey, bool shareCoreHandler = false)
 {
-  Spec231ScopedFixture fixture("preparation");
-  std::atomic<size_t> handlers{0};
-  fixture.install([&] (ServiceProvider::CollaborationContext&, const RequestMessage&) {
-    ++handlers;
-  });
-  LargeDataReference reference;
-  reference.dataName = makeProducerDataPrefix(fixture.requesterName, "NDNSF", "blob");
-  reference.dataName.append(makeNamingLabelComponent("spec231-assignment"))
-    .append(makeNamingDigestComponent(std::string(64, 'a')))
-    .append(makeNamingDigestComponent(std::string(64, 'b'))).append("PROTECTED")
-    .append(makeNamingDigestComponent(std::string(64, 'c'))).append("DATA");
-  reference.digest = "sha256:" + std::string(64, 'b');
-  reference.objectType = "application/vnd.ndnsf.collaboration-assignment-v1";
-  reference.plaintextSize = 16;
-  bool fetchIssued = false;
+  Spec231ScopedFixture fixture(holdMessageKey ? "mixed-key-fetch" : "mixed-body-fetch");
+  if (shareCoreHandler) {
+    fixture.provider->enableHandlerForCollaborationCompletions();
+  }
+  std::promise<std::function<bool(std::function<void()>)>> submitterPromise;
+  auto submitterFuture = submitterPromise.get_future();
+  std::atomic_bool readyRan{false};
+  std::atomic_size_t unexpectedHandlers{0};
+  const auto initialRequest = ndn::Name("/spec231/scoped/initial");
+  const auto firstWaiter = ndn::Name("/spec231/scoped/missing-assignment-0");
+  const auto secondWaiter = ndn::Name("/spec231/scoped/missing-scope-key");
+  const auto queuedWaiter = ndn::Name("/spec231/scoped/missing-assignment-1");
+  const auto makeReference = [&] (const std::string& label) {
+    LargeDataReference reference;
+    reference.dataName = makeProducerDataPrefix(fixture.requesterName, "NDNSF", "blob");
+    reference.dataName.append(makeNamingLabelComponent(label))
+      .append(makeNamingDigestComponent(std::string(64, 'a')))
+      .append(makeNamingDigestComponent(std::string(64, 'b'))).append("PROTECTED")
+      .append(makeNamingDigestComponent(std::string(64, 'c'))).append("DATA");
+    reference.digest = "sha256:" + std::string(64, 'b');
+    reference.objectType = "application/vnd.ndnsf.collaboration-assignment-v1";
+    reference.plaintextSize = 16;
+    return reference;
+  };
+  const auto first = makeReference("missing-assignment-0");
+  const auto second = makeReference("missing-scope-key");
+  const auto queued = makeReference("missing-assignment-1");
+  const auto attribute = makeAbeServiceAttribute(fixture.serviceName, "SERVICE");
+  const auto firstEpoch = "0000000000000001";
+  const auto secondEpoch = "0000000000000002";
+  const auto keyPrefix = [&](const std::string& epoch) {
+    return makeHybridMessageKeyDataName(fixture.serviceName, fixture.requesterName, attribute, epoch);
+  };
+  const auto firstKey = keyPrefix(firstEpoch);
+  const auto secondKey = keyPrefix(secondEpoch);
+  const auto makeBody = [&](const ndn::Name& name, const std::string& epoch) {
+    HybridMessageEnvelope envelope;
+    envelope.setKeyId(makeHybridMessageKeyName(fixture.serviceName, fixture.requesterName,
+      attribute, epoch).toUri(ndn::name::UriFormat::CANONICAL));
+    envelope.setEpochId(epoch);
+    envelope.setMessageType("REQUEST-LARGE");
+    // This fixture withholds the MessageKey after the signed body is received.
+    envelope.setNonce(ndn::Buffer(HybridMessageCrypto::NONCE_SIZE));
+    envelope.setCipherText(ndn::Buffer(16));
+    envelope.setAuthTag(ndn::Buffer(HybridMessageCrypto::TAG_SIZE));
+    const auto wire = envelope.WireEncode();
+    auto data = std::make_shared<ndn::Data>(ndn::Name(name).appendSegment(0));
+    data->setContent(ndn::span<const uint8_t>(wire.data(), wire.size()));
+    data->setFinalBlock(ndn::name::Component::fromSegment(0));
+    fixture.keyChain.sign(*data, ndn::security::signingByCertificate(fixture.requesterCert));
+    return data;
+  };
+  const auto firstBody = holdMessageKey ? makeBody(first.dataName, firstEpoch) : nullptr;
+  const auto secondBody = holdMessageKey ? makeBody(second.dataName, secondEpoch) : nullptr;
+  bool firstInterest = false;
+  bool secondInterest = false;
+  bool queuedInterest = false;
   ndn::signal::ScopedConnection observe = fixture.face.onSendInterest.connect(
     [&] (const ndn::Interest& interest) {
-      if (reference.dataName.isPrefixOf(interest.getName())) fetchIssued = true;
+      const auto& name = interest.getName();
+      if (holdMessageKey) {
+        for (const auto& body : {firstBody, secondBody}) {
+          if (name.isPrefixOf(body->getName())) {
+            boost::asio::post(fixture.face.getIoContext(), [&, body] { fixture.face.receive(*body); });
+          }
+        }
+        firstInterest |= firstKey.isPrefixOf(name);
+        secondInterest |= secondKey.isPrefixOf(name);
+      }
+      else {
+        firstInterest |= first.dataName.isPrefixOf(name);
+        secondInterest |= second.dataName.isPrefixOf(name);
+      }
+      queuedInterest |= queued.dataName.isPrefixOf(name);
     });
   Spec231ScopedCleanup cleanup(fixture);
-  fixture.dispatch(encodeLargeDataReferencePayload(reference));
-  BOOST_REQUIRE(fixture.pumpUntil([&] { return fetchIssued; }));
+  fixture.install([&] (ServiceProvider::CollaborationContext& ctx, const RequestMessage&) {
+    if (ctx.role() == "initial") {
+      submitterPromise.set_value(ctx.makeDependencyCompletionSubmitter(shareCoreHandler));
+    }
+    else {
+      ++unexpectedHandlers;
+    }
+  });
+  fixture.dispatch({}, "initial", initialRequest);
+  BOOST_REQUIRE(fixture.pumpUntil([&] {
+    return submitterFuture.wait_for(std::chrono::milliseconds::zero()) == std::future_status::ready;
+  }));
+  const auto submit = submitterFuture.get();
+  fixture.dispatch(encodeLargeDataReferencePayload(first), "reader", firstWaiter);
+  fixture.dispatch({}, "reader", secondWaiter, {{"input-scope", second.dataName}});
+  BOOST_REQUIRE(fixture.pumpUntil([&] { return firstInterest && secondInterest; }));
   BOOST_CHECK(!fixture.waitForHandlers(std::chrono::milliseconds::zero()));
+  fixture.dispatch(encodeLargeDataReferencePayload(queued), "reader", queuedWaiter);
+  BOOST_REQUIRE(submit([&] { readyRan.store(true); }));
+  BOOST_REQUIRE(fixture.pumpUntil([&] { return readyRan.load(); }));
+  BOOST_CHECK(!fixture.waitForHandlers(std::chrono::milliseconds::zero()));
+  BOOST_CHECK(!queuedInterest);
   fixture.registration.close();
   BOOST_REQUIRE(fixture.pumpUntil([&] {
-    return fixture.waitForHandlers(std::chrono::milliseconds::zero());
+    return readyRan.load() && fixture.waitForHandlers(std::chrono::milliseconds::zero());
   }));
-  BOOST_CHECK_EQUAL(handlers.load(), 0U);
+  BOOST_CHECK(!queuedInterest);
+  BOOST_CHECK_EQUAL(unexpectedHandlers.load(), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(CloseDuringExternalAssignmentPreparationDrainsWithoutHandler)
+{
+  checkPreparationReadProgressAndDrain(false);
+}
+
+BOOST_AUTO_TEST_CASE(ColdPreparationKeysDoNotBlockReadyDependencies)
+{
+  checkPreparationReadProgressAndDrain(true);
+}
+
+BOOST_AUTO_TEST_CASE(ColdPreparationKeysReleaseTheCoreHandler)
+{
+  checkPreparationReadProgressAndDrain(true, true);
 }
 
 BOOST_AUTO_TEST_CASE(ClosedQueuedHandlerReleasesItsLeaseWithoutExecution)

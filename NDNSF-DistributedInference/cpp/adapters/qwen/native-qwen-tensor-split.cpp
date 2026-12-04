@@ -1,5 +1,6 @@
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-split.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxRecipeAssembler.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/onnx/native-onnx-source-transform.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/onnx-tensor-type.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalRolePreparer.hpp"
 
@@ -33,6 +34,12 @@ isQwenFloatingType(int scalar)
   return scalar == onnx::TensorProto::FLOAT || scalar == onnx::TensorProto::FLOAT16;
 }
 
+bool
+isFullKProjection(const std::string& kind)
+{
+  return kind == "ATTN_PROJECTION" || kind == "MLP_PROJECTION";
+}
+
 QwenTpShape
 deriveQwenTpRegionShape(const std::vector<std::uint8_t>& modelBytes,
                         std::uint64_t layerBegin, std::uint64_t layerEnd);
@@ -52,7 +59,7 @@ bool
 ownsRegionEntry(const QwenTpEntryNodes& entry, std::uint64_t layers,
                 std::uint64_t layerBegin, std::uint64_t layerEnd)
 {
-  if (entry.kind == "ATTN" || entry.kind == "MLP")
+  if (entry.kind == "ATTN" || entry.kind == "MLP" || isFullKProjection(entry.kind))
     return entry.layer >= layerBegin && entry.layer < layerEnd;
   if (entry.kind == "HEAD") return layerEnd == layers;
   return layerBegin == 0;
@@ -715,6 +722,12 @@ mlpStep(const std::string& unit, std::uint64_t layer)
 }
 
 std::string
+fullKProjectionStep(const std::string& unit, std::uint64_t layer, bool attention)
+{
+  return unit + (attention ? "/ATTN_PROJECTION/" : "/MLP_PROJECTION/") + std::to_string(layer);
+}
+
+std::string
 sumMlpStep(const std::string& unit, std::uint64_t layer)
 {
   return unit + "/SUM_MLP/" + std::to_string(layer);
@@ -1328,10 +1341,165 @@ projectTemplate(ndnsf::di::NativeExecutionPlan& plan, const QwenTpShape& shape,
 
 } // namespace
 
+bool
+usesQwenFullKProjection(const std::vector<NativeExecutionStepSpec>& steps, const std::string& role)
+{
+  const auto attention = role + "/ATTN_PROJECTION/";
+  const auto mlp = role + "/MLP_PROJECTION/";
+  return std::any_of(steps.begin(), steps.end(), [&](const auto& step) {
+    return step.unitId == role && step.operation == "CALL_SUBGRAPH" &&
+      (step.artifactEntry.compare(0, attention.size(), attention) == 0 ||
+       step.artifactEntry.compare(0, mlp.size(), mlp) == 0);
+  });
+}
+
+bool
+usesQwenLocalProjectionOutput(const std::vector<NativeExecutionStepSpec>& steps,
+                              const std::string& role)
+{
+  const auto firstConsumer = mlpStep(role, 0);
+  const auto firstProjection = fullKProjectionStep(role, 0, true);
+  const auto step = std::find_if(steps.begin(), steps.end(), [&](const auto& entry) {
+    return entry.unitId == role && entry.stepId == firstConsumer;
+  });
+  return step != steps.end() &&
+    std::any_of(step->inputSlots.begin(), step->inputSlots.end(), [&](const auto& slot) {
+      return slot.slotId == "merged" && slot.producerStepId == firstProjection;
+    });
+}
+
+void
+validateQwenFullKRankPorts(const NativeExecutionPlan& plan, const std::string& role,
+                          std::uint64_t layers)
+{
+  if (!usesQwenFullKProjection(plan.steps, role)) return;
+  if (layers == 0 || plan.stageLayout.size() != 1 || plan.stageLayout.front().degree() < 2)
+    throw std::invalid_argument("full-K projection requires one sealed tensor stage");
+  const auto& ranks = plan.stageLayout.front().unitRoleIds;
+  if (std::find(ranks.begin(), ranks.end(), role) == ranks.end())
+    throw std::invalid_argument("full-K projection role is outside the sealed tensor stage");
+
+  std::map<std::string, const NativeExecutionStepSpec*> steps;
+  for (const auto& step : plan.steps) {
+    if (step.unitId == role) steps.emplace(step.stepId, &step);
+  }
+  const auto requireStep = [&](const std::string& id) -> const NativeExecutionStepSpec& {
+    const auto found = steps.find(id);
+    if (found == steps.end() || found->second->operation != "CALL_SUBGRAPH")
+      throw std::invalid_argument("full-K projection is missing a sealed call: " + id);
+    return *found->second;
+  };
+  const auto requireGather = [&](const NativeExecutionStepSpec& call, const std::string& alias,
+                                 std::uint64_t layer, bool attention, bool projected) {
+    const auto prefix = alias + ".";
+    const auto ports = std::count_if(call.inputSlots.begin(), call.inputSlots.end(),
+      [&](const auto& slot) { return slot.slotId.compare(0, prefix.size(), prefix) == 0; });
+    if (static_cast<std::size_t>(ports) != ranks.size())
+      throw std::invalid_argument("full-K projection gather has the wrong rank cover: " +
+                                  call.stepId);
+    for (std::size_t rank = 0; rank < ranks.size(); ++rank) {
+      const auto& owner = ranks[rank];
+      const auto port = prefix + std::to_string(rank);
+      const auto slot = std::find_if(call.inputSlots.begin(), call.inputSlots.end(),
+        [&](const auto& value) { return value.slotId == port; });
+      const auto producer = projected ? fullKProjectionStep(owner, layer, attention) :
+        (attention ? attnStep(owner, layer) : mlpStep(owner, layer));
+      if (slot == call.inputSlots.end() || slot->producerStepId != producer ||
+          slot->producerSlotId != (projected ? "projected" : "partial") ||
+          slot->source != (owner == role ? "LOCAL_STEP" : "REMOTE_STEP")) {
+        throw std::invalid_argument("full-K projection gather rank binding mismatch: " +
+                                    call.stepId + "/" + port);
+      }
+    }
+  };
+  const bool localOutput = usesQwenLocalProjectionOutput(plan.steps, role);
+  const auto requireProjection = [&](const NativeExecutionStepSpec& call,
+                                     const std::string& alias, std::uint64_t layer,
+                                     bool attention) {
+    if (!localOutput) {
+      requireGather(call, alias, layer, attention, true);
+      return;
+    }
+    const auto& producer = requireStep(fullKProjectionStep(role, layer, attention));
+    const auto slot = std::find_if(call.inputSlots.begin(), call.inputSlots.end(),
+      [&](const auto& input) { return input.slotId == alias; });
+    if (slot == call.inputSlots.end() || slot->source != "LOCAL_STEP" ||
+        slot->producerStepId != producer.stepId || slot->producerSlotId != "projected" ||
+        producer.outputSlots.size() != 1 || producer.outputSlots.front().slotId != "projected" ||
+        slot->shape != producer.outputSlots.front().shape ||
+        slot->dtype != producer.outputSlots.front().dtype ||
+        std::any_of(call.inputSlots.begin(), call.inputSlots.end(), [&](const auto& input) {
+          return input.slotId.compare(0, alias.size() + 1, alias + ".") == 0;
+        }))
+      throw std::invalid_argument("full-K local projection binding mismatch: " + call.stepId);
+  };
+  for (std::uint64_t layer = 0; layer < layers; ++layer) {
+    for (const bool attention : {true, false}) {
+      const auto id = fullKProjectionStep(role, layer, attention);
+      const auto& projection = requireStep(id);
+      if (projection.artifactEntry != id)
+        throw std::invalid_argument("full-K projection call differs from its sealed entry: " + id);
+      requireGather(projection, "activation", layer, attention, false);
+    }
+    requireProjection(requireStep(mlpStep(role, layer)), "merged", layer, true);
+    if (layer != 0)
+      requireProjection(requireStep(attnStep(role, layer)), "previous_mlp", layer - 1, false);
+  }
+  const auto head = steps.find(role + "/HEAD");
+  if (head != steps.end())
+    requireProjection(*head->second, "merged", layers - 1, false);
+}
+
 std::vector<QwenTpEntryNodes>
 classifyQwenTpEntryNodes(const onnx::ModelProto& model, std::uint64_t layers)
 {
   return classifyQwenRegionNodes(model, layers, 0, layers);
+}
+
+std::vector<QwenTpEntryNodes>
+classifyQwenTpFullKEntries(const onnx::ModelProto& model, std::uint64_t layers)
+{
+  auto original = classifyQwenTpEntryNodes(model, layers);
+  std::vector<QwenTpEntryNodes> entries;
+  entries.reserve(original.size() + 2 * layers);
+  const auto& graph = model.graph();
+  for (auto& entry : original) {
+    if (entry.kind != "ATTN" && entry.kind != "MLP") {
+      entries.push_back(std::move(entry));
+      continue;
+    }
+    if (entry.nodeIndices.size() < 2)
+      throw std::invalid_argument("full-K tensor entry has no projection prefix");
+
+    const auto index = entry.nodeIndices.back();
+    const auto& projection = graph.node(static_cast<int>(index));
+    const std::string path = entry.kind == "ATTN" ? "/attn/o_proj/" : "/mlp/down_proj/";
+    const auto matches = [&](std::uint64_t nodeIndex) {
+      return graph.node(static_cast<int>(nodeIndex)).name().find(path) != std::string::npos;
+    };
+    if (!matches(index) || std::count_if(entry.nodeIndices.begin(), entry.nodeIndices.end(),
+                                        matches) != 1 ||
+        projection.op_type() != "MatMulNBits" ||
+        projection.input_size() < 2 || projection.input(0).empty() ||
+        projection.output_size() != 1 || projection.output(0).empty()) {
+      throw std::invalid_argument("full-K tensor entry needs one terminal linear projection");
+    }
+    const auto& activation = projection.input(0);
+    const bool localActivation = std::any_of(entry.nodeIndices.begin(),
+      std::prev(entry.nodeIndices.end()), [&](std::uint64_t producer) {
+        const auto& outputs = graph.node(static_cast<int>(producer)).output();
+        return std::find(outputs.begin(), outputs.end(), activation) != outputs.end();
+      });
+    if (!localActivation)
+      throw std::invalid_argument("full-K projection has no activation from its prefix entry");
+
+    QwenTpEntryNodes output{entry.kind + "_PROJECTION", entry.layer, {index}};
+    entry.fullKActivation = activation;
+    entry.nodeIndices.pop_back();
+    entries.push_back(std::move(entry));
+    entries.push_back(std::move(output));
+  }
+  return entries;
 }
 
 namespace {
@@ -1739,7 +1907,11 @@ assembleQwenTpEntryTable(const std::filesystem::path& root, const std::string& u
   }
   // Graph-aware classification, so a constant-derived node follows its consumer
   // instead of being filed under INIT by name.
-  auto classified = classifyQwenRegionNodes(probe, layers, layerBegin, layerEnd);
+  const bool fullK = !shards.fullKRankRanges.empty();
+  if (fullK && (layerBegin != 0 || layerEnd != layers))
+    throw std::invalid_argument("full-K Qwen assembly requires a whole-model tensor stage");
+  auto classified = fullK ? classifyQwenTpFullKEntries(probe, layers)
+                          : classifyQwenRegionNodes(probe, layers, layerBegin, layerEnd);
   // Select before writing or charging the budget. A complete source is accepted too,
   // but a window never emits files or consumes another stage's assembly allowance.
   classified.erase(std::remove_if(classified.begin(), classified.end(),
@@ -2454,6 +2626,152 @@ validateWeightedQwenRegion(const NativeOnnxGraphInspection& source, const Native
   }
 }
 
+void
+projectFullKSteps(NativeExecutionPlan& plan, const QwenTpShape& shape,
+                  const std::vector<QwenTpUnit>& units,
+                  const std::vector<QwenTpRankRange>& ranges,
+                  const std::vector<QwenTpEntryContract>& table, const NativeJson& metadata,
+                  bool localOutput)
+{
+  if (ranges.size() != units.size() || shape.hidden % shape.kvHeads != 0)
+    throw std::invalid_argument("invalid full-K projection layout");
+  std::map<std::string, NativeExecutionStepSpec*> steps;
+  for (auto& step : plan.steps) steps.emplace(step.stepId, &step);
+  std::map<std::string, std::vector<NativeExecutionStepSpec*>> gathers;
+  std::map<std::string, std::string> producerGraphNames;
+  const auto rankInput = [](const NativeExecutionStepSpec& consumer,
+                            const NativeExecutionStepSpec& producer,
+                            const NativeStepSlotSpec& output, std::string alias) {
+    auto slot = output;
+    slot.slotId = std::move(alias);
+    slot.source = consumer.unitId == producer.unitId ? "LOCAL_STEP" : "REMOTE_STEP";
+    slot.producerStepId = producer.stepId;
+    slot.producerSlotId = output.slotId;
+    return slot;
+  };
+  const auto partialOutput = [](NativeExecutionStepSpec& step) -> NativeStepSlotSpec& {
+    const auto found = std::find_if(step.outputSlots.begin(), step.outputSlots.end(),
+      [](const auto& output) { return output.slotId == "partial"; });
+    if (found == step.outputSlots.end())
+      throw std::invalid_argument("full-K prefix has no partial output");
+    return *found;
+  };
+  const auto narrow = [](NativeStepSlotSpec& value, std::uint64_t original, std::uint64_t width) {
+    if (value.shape.size() != 3 || !std::holds_alternative<std::int64_t>(value.shape[2]) ||
+        std::get<std::int64_t>(value.shape[2]) != static_cast<std::int64_t>(original))
+      throw std::invalid_argument("full-K source slot has an unexpected channel width");
+    using Dimension = decltype(value.shape)::value_type;
+    if ((value.shape[0] != Dimension{std::int64_t{1}} &&
+         value.shape[0] != Dimension{std::string("batch_size")}) ||
+        (value.shape[1] != Dimension{std::string("sequence")} &&
+         value.shape[1] != Dimension{std::string("sequence_length")}))
+      throw std::invalid_argument("full-K source slot lacks its token-streaming axes");
+    // Each request runs one conversation, so these ports carry exactly the current token block.
+    value.shape[0] = std::int64_t{1};
+    value.shape[1] = std::string("sequence");
+    value.shape[2] = static_cast<std::int64_t>(width);
+  };
+  for (std::uint64_t layer = 0; layer < shape.layers; ++layer) {
+    for (const bool attention : {true, false}) {
+      std::vector<NativeExecutionStepSpec*> prefixes, projections;
+      for (const auto& unit : units) {
+        auto& prefix = *steps.at(attention ? attnStep(unit.roleId, layer)
+                                           : mlpStep(unit.roleId, layer));
+        auto& projection = *steps.at(attention ? sumAttnStep(unit.roleId, layer)
+                                               : sumMlpStep(unit.roleId, layer));
+        const auto entry = std::find_if(table.begin(), table.end(), [&](const auto& value) {
+          return value.entryId == prefix.artifactEntry;
+        });
+        if (entry == table.end())
+          throw std::invalid_argument("full-K prefix has no source entry");
+        const auto projected = std::find_if(entry->outputSlotByGraphName.begin(),
+          entry->outputSlotByGraphName.end(), [](const auto& value) {
+            return value.second == "partial";
+          });
+        if (projected == entry->outputSlotByGraphName.end() ||
+            projection.operation != "SUM" || projection.outputSlots.size() != 1)
+          throw std::invalid_argument("full-K projection has no verified source boundary");
+        const auto index = metadata.at("tensorProducers").at(projected->first).get<std::uint64_t>();
+        const auto& node = metadata.at("nodes").at(index);
+        const auto path = attention ? "/attn/o_proj/" : "/mlp/down_proj/";
+        if (node.at("opType") != "MatMulNBits" ||
+            node.at("name").get<std::string>().find(path) == std::string::npos)
+          throw std::invalid_argument("full-K projection does not end in an INT4 linear operator");
+        const auto activation = node.at("inputs").at(0).get<std::string>();
+        auto& partial = partialOutput(prefix);
+        partial = sourceStepSlot(metadata, activation, "partial", "LOCAL_STEP");
+        const auto& range = ranges.at(unit.rank);
+        const auto groups = range.kvEnd - range.kvBegin;
+        narrow(partial, attention ? shape.queryWidth() : shape.ffn,
+               attention ? groups * (shape.queryWidth() / shape.kvHeads)
+                         : range.ffnEnd - range.ffnBegin);
+        producerGraphNames.emplace(prefix.stepId, activation);
+        projection.stepId = projection.artifactEntry =
+          fullKProjectionStep(unit.roleId, layer, attention);
+        projection.operation = "CALL_SUBGRAPH";
+        projection.outputSlots.front().slotId = "projected";
+        narrow(projection.outputSlots.front(), shape.hidden,
+               localOutput ? shape.hidden : groups * (shape.hidden / shape.kvHeads));
+        producerGraphNames.emplace(projection.stepId, projected->first);
+        prefixes.push_back(&prefix);
+        projections.push_back(&projection);
+      }
+      for (auto* projection : projections) {
+        projection->inputSlots.clear();
+        for (std::size_t rank = 0; rank < prefixes.size(); ++rank) {
+          auto& prefix = *prefixes[rank];
+          projection->inputSlots.push_back(rankInput(*projection, prefix, partialOutput(prefix),
+                                                      "activation." + std::to_string(rank)));
+        }
+        gathers.emplace(attention ? sumAttnStep(projection->unitId, layer)
+                                  : sumMlpStep(projection->unitId, layer), projections);
+      }
+    }
+  }
+  plan.dependencies.clear();
+  steps.clear();
+  for (auto& step : plan.steps) steps.emplace(step.stepId, &step);
+  for (auto& step : plan.steps) {
+    std::vector<NativeStepSlotSpec> expanded;
+    for (const auto& input : step.inputSlots) {
+      const auto gather = gathers.find(input.producerStepId);
+      if (gather == gathers.end()) {
+        expanded.push_back(input);
+        continue;
+      }
+      if (input.slotId != "merged" && input.slotId != "previous_mlp")
+        throw std::invalid_argument("unknown full-K projection consumer port");
+      for (std::size_t rank = 0; rank < gather->second.size(); ++rank) {
+        const auto& producer = *gather->second[rank];
+        if (localOutput && producer.unitId != step.unitId) continue;
+        expanded.push_back(rankInput(step, producer, producer.outputSlots.front(),
+          localOutput ? input.slotId : input.slotId + "." + std::to_string(rank)));
+      }
+    }
+    step.inputSlots = std::move(expanded);
+    for (const auto& input : step.inputSlots) {
+      if (input.source != "REMOTE_STEP") continue;
+      NativeDependencySpec edge;
+      edge.producers = {steps.at(input.producerStepId)->unitId};
+      edge.consumers = {step.unitId};
+      edge.keyScope = "full-k-" + std::to_string(plan.dependencies.size());
+      edge.dependencyId = edge.keyScope;
+      edge.topicPrefix = "/NDNSF/DI/QWEN";
+      edge.objectNameTemplate =
+        "{producerProvider}/NDNSF/DI/QWEN/{sessionId}/{producerRole}/{keyScope}/{sequence}";
+      edge.tensors = {producerGraphNames.at(input.producerStepId)};
+      edge.operationKind = "TENSOR_PARTIAL";
+      edge.useNdnsfDataV1 = true;
+      edge.producerStepId = input.producerStepId;
+      edge.producerSlotId = input.producerSlotId;
+      edge.consumerStepId = step.stepId;
+      edge.consumerSlotId = input.slotId;
+      plan.dependencies.push_back(std::move(edge));
+    }
+  }
+  plan.validateSteps();
+}
+
 } // namespace
 
 static ndnsf::di::NativeSplitCandidate
@@ -2517,8 +2835,10 @@ buildQwenHybridCandidateImpl(const NativeGraphSnapshot& graph, const QwenTpShape
       boundaries[index] = (*regionPort)(semanticNodes[index], additional);
       if (boundaries[index].identityDigest.empty())
         throw std::invalid_argument("source hybrid region is missing its checked identity");
-      window.sourceRegionDigest =
-        nativePlanningDigest("qwen-hybrid-source-v2|" + boundaries[index].identityDigest);
+      const auto sourceKind = window.projection == QwenTpProjection::FULL_K_LOCAL_OUTPUT
+        ? "qwen-full-k-local-output-v1|" : window.projection == QwenTpProjection::FULL_K
+        ? "qwen-full-k-source-v1|" : "qwen-hybrid-source-v2|";
+      window.sourceRegionDigest = nativePlanningDigest(sourceKind + boundaries[index].identityDigest);
     }
     if (!window.rankRanges.empty()) {
       if (regionPort == nullptr || list.size() < 2 || window.rankRanges.size() != list.size())
@@ -2622,6 +2942,13 @@ buildQwenHybridCandidateImpl(const NativeGraphSnapshot& graph, const QwenTpShape
                                 egressRole);
   if (regionPort != nullptr)
     bindHybridSourcePorts(plans, stageUnits, tables, boundaries, *source, *stateMapping);
+  if (windows.front().projection != QwenTpProjection::PARTIAL_SUM) {
+    if (windows.size() != 1 || regionPort == nullptr)
+      throw std::invalid_argument("full-K projection requires one source-backed tensor stage");
+    projectFullKSteps(plans.front(), shape, stageUnits.front(), windows.front().rankRanges,
+                      tables.front(), sourceMetadata,
+                      windows.front().projection == QwenTpProjection::FULL_K_LOCAL_OUTPUT);
+  }
   auto merged = mergeQwenStagePlans(plans);
 
   ndnsf::di::NativeSplitCandidate candidate;
@@ -3356,7 +3683,7 @@ requireShardOpAttribute(const onnx::NodeProto& node, const char* name, std::uint
 void
 verifyExplicitShardEntry(const std::filesystem::path& root, const onnx::GraphProto& graph,
                          const QwenRankLayerSlices& owned, const QwenTpRankGeometry& geometry,
-                         bool attention, bool narrowed)
+                         bool attention, bool narrowed, bool fullKPrefix)
 {
   std::map<std::string, const onnx::TensorProto*> tensors;
   for (const auto& tensor : graph.initializer()) {
@@ -3423,10 +3750,12 @@ verifyExplicitShardEntry(const std::filesystem::path& root, const onnx::GraphPro
                     [] (const std::string& input) { return !input.empty(); }))
       throw std::invalid_argument("unsupported tensor shard projection: " + node.name());
   }
-  if (gqaCount != (attention ? 1U : 0U) || projections.size() != (attention ? 4U : 3U))
+  const auto expectedProjections = (attention ? 4U : 3U) - (fullKPrefix ? 1U : 0U);
+  if (gqaCount != (attention ? 1U : 0U) || projections.size() != expectedProjections)
     throw std::invalid_argument("tensor shard entry has the wrong operators");
   for (const auto& slice : owned.initializers) {
     if ((slice.name.find(".attn.") != std::string::npos) != attention) continue;
+    if (fullKPrefix && slice.axis == QwenSliceAxis::InputChannels) continue;
     const auto weightName = slice.name + "_Q4";
     const auto scaleName = slice.name + "_scales";
     if (!projections.count(weightName) || !tensors.count(weightName) || !tensors.count(scaleName) ||
@@ -3662,7 +3991,7 @@ verifyQwenTpRankEntries(const std::filesystem::path& root, const std::string& un
     const auto entry = std::find_if(table.begin(), table.end(),
       [&](const auto& value) { return value.entryId == step.artifactEntry; });
     if (entry != table.end() && step.sourceLayers.second != 0 &&
-        ((entry->kind != "ATTN" && entry->kind != "MLP") ||
+        ((entry->kind != "ATTN" && entry->kind != "MLP" && !isFullKProjection(entry->kind)) ||
          step.sourceLayers != std::make_pair(entry->layer, entry->layer + 1)))
       return "step " + step.stepId + " layers differ from its source entry";
     referenced.insert(step.artifactEntry);
@@ -3797,6 +4126,9 @@ configureQwenTpRankSpec(NativeModelRunnerSpec& spec, std::uint64_t layers,
       "tensor-parallel rank spec names an unreadable model: " + spec.path);
   }
   const auto graphBytes = readEntryFile(modelPath);
+  const bool fullK = usesQwenFullKProjection(steps, spec.role);
+  if (fullK && (layerBegin != 0 || tensorShardV1.empty()))
+    throw std::invalid_argument("full-K assembly requires a whole-model sealed tensor shard");
 
   // A tensor-parallel rank narrows every entry to its own shard. The shape comes
   // from the graph rather than from a caller constant, so the slice cannot
@@ -3831,6 +4163,48 @@ configureQwenTpRankSpec(NativeModelRunnerSpec& spec, std::uint64_t layers,
         axes[0].at("begin").get<std::uint64_t>(), axes[0].at("end").get<std::uint64_t>()};
       shards.geometry.validate();
       shards.slicesByLayer = planQwenTensorSlices(shape, *shards.geometry.range, layerBegin, layers);
+      if (fullK) {
+        shards.localProjectionOutput = usesQwenLocalProjectionOutput(steps, spec.role);
+        const auto projectionInputs = [&](const std::string& kind)
+          -> const std::vector<NativeStepSlotSpec>& {
+          const auto id = spec.role + "/" + kind + "/0";
+          const auto step = std::find_if(steps.begin(), steps.end(), [&](const auto& value) {
+            return value.operation == "CALL_SUBGRAPH" && value.artifactEntry == id;
+          });
+          if (step == steps.end() || step->inputSlots.size() != tensorDegree)
+            throw std::invalid_argument("full-K projection has an incomplete sealed input set");
+          return step->inputSlots;
+        };
+        const auto& queryInputs = projectionInputs("ATTN_PROJECTION");
+        const auto& ffnInputs = projectionInputs("MLP_PROJECTION");
+        const auto channelWidth = [](const NativeStepSlotSpec& slot, std::size_t rank) {
+          if (slot.slotId != "activation." + std::to_string(rank) || slot.shape.size() != 3 ||
+              !std::holds_alternative<std::int64_t>(slot.shape[2]) ||
+              std::get<std::int64_t>(slot.shape[2]) <= 0)
+            throw std::invalid_argument("full-K projection has an invalid sealed channel port");
+          return static_cast<std::uint64_t>(std::get<std::int64_t>(slot.shape[2]));
+        };
+        const auto queryPerGroup = shape.queryWidth() / shape.kvHeads;
+        std::uint64_t kvEnd = 0;
+        std::uint64_t ffnEnd = 0;
+        for (std::size_t rank = 0; rank < tensorDegree; ++rank) {
+          const auto query = channelWidth(queryInputs[rank], rank);
+          const auto ffn = channelWidth(ffnInputs[rank], rank);
+          const auto kv = query / queryPerGroup;
+          if (query % queryPerGroup != 0 || kv > shape.kvHeads - kvEnd ||
+              ffn > shape.ffn - ffnEnd)
+            throw std::invalid_argument("full-K projection shards do not follow source channels");
+          shards.fullKRankRanges.push_back({kvEnd, kvEnd + kv, ffnEnd, ffnEnd + ffn});
+          kvEnd += kv;
+          ffnEnd += ffn;
+        }
+        const auto& current = shards.fullKRankRanges.at(tensorRank);
+        const auto& admitted = *shards.geometry.range;
+        if (kvEnd != shape.kvHeads || ffnEnd != shape.ffn || current.kvBegin != admitted.kvBegin ||
+            current.kvEnd != admitted.kvEnd || current.ffnBegin != admitted.ffnBegin ||
+            current.ffnEnd != admitted.ffnEnd)
+          throw std::invalid_argument("full-K projection disagrees with the admitted range");
+      }
     }
     else {
       shards.slicesByLayer = planQwenTensorSlices(shape, tensorDegree, tensorRank, layerBegin, layers);
@@ -3915,15 +4289,19 @@ configureQwenTpRankSpec(NativeModelRunnerSpec& spec, std::uint64_t layers,
     const ndn::Name region(coordinate->second);
     const auto stem = region.getPrefix(-4).append("entry");
     for (const auto& entry : table) {
-      const bool layerEntry = entry.kind == "ATTN" || entry.kind == "MLP";
+      const bool layerEntry = entry.kind == "ATTN" || entry.kind == "MLP" ||
+                              isFullKProjection(entry.kind);
       if (layerEntry && (entry.layer < layerBegin || entry.layer >= layers))
         throw std::invalid_argument("tensor-parallel entry lies outside its artifact region");
       const auto label = entry.kind == "ATTN" ? "attn-" + std::to_string(entry.layer) :
                          entry.kind == "MLP" ? "mlp-" + std::to_string(entry.layer) :
+                         entry.kind == "ATTN_PROJECTION" ? "o-projection-" + std::to_string(entry.layer) :
+                         entry.kind == "MLP_PROJECTION" ? "down-projection-" + std::to_string(entry.layer) :
                          entry.kind == "INIT" ? "init" : "head";
       auto name = stem;
       name.append(label).append("profile");
-      name.append(layerEntry ? region.at(-1) : ndn::name::Component("whole"));
+      name.append(layerEntry || (fullK && entry.kind == "HEAD") ?
+                    region.at(-1) : ndn::name::Component("whole"));
       spec.metadata["artifactCoordinate." + entry.entryId] =
         name.toUri(ndn::name::UriFormat::ALTERNATE);
     }
@@ -3968,6 +4346,8 @@ qwenTpEntryTableJson(const std::vector<QwenTpEntryContract>& entries)
     item["outputNames"] = NativeJson(entry.outputNames);
     // The binding travels with the table so a Provider reads it rather than deriving it.
     item["inputSlotByGraphName"] = entry.inputSlotByGraphName;
+    if (!entry.inputTensorByGraphName.empty())
+      item["inputTensorByGraphName"] = entry.inputTensorByGraphName;
     item["outputSlotByGraphName"] = entry.outputSlotByGraphName;
     item["passthroughSlotByInputGraphName"] = entry.passthroughSlotByInputGraphName;
     item["stateOutputGraphNames"] = NativeJson(entry.stateOutputGraphNames);
@@ -4010,6 +4390,9 @@ parseQwenTpEntryTable(const std::string& json)
     if (item.contains("inputSlotByGraphName"))
       entry.inputSlotByGraphName =
         item.at("inputSlotByGraphName").get<std::map<std::string, std::string>>();
+    if (item.contains("inputTensorByGraphName"))
+      entry.inputTensorByGraphName =
+        item.at("inputTensorByGraphName").get<std::map<std::string, std::string>>();
     if (item.contains("outputSlotByGraphName"))
       entry.outputSlotByGraphName =
         item.at("outputSlotByGraphName").get<std::map<std::string, std::string>>();
@@ -4080,6 +4463,18 @@ void
 bindQwenTpEntrySlots(const onnx::ModelProto& model, QwenTpEntryContract& contract)
 {
   const auto& graph = model.graph();
+  if (isFullKProjection(contract.kind)) {
+    const auto& gather = graph.node(0);
+    for (int rank = 0; rank < graph.input_size(); ++rank) {
+      const auto& name = graph.input(rank).name();
+      contract.inputSlotByGraphName.emplace(name, "activation." + std::to_string(rank));
+      contract.inputTensorByGraphName.emplace(name, gather.output(0));
+    }
+    if (graph.output_size() != 1)
+      throw std::invalid_argument("full-K projection must export one output slice");
+    contract.outputSlotByGraphName.emplace(graph.output(0).name(), "projected");
+    return;
+  }
   // Hidden inputs, in graph declaration order, are the float tensors with rank 3.
   std::vector<std::string> hiddenInputs;
   for (const auto& input : graph.input()) {
@@ -4478,6 +4873,193 @@ writeQwenTpEntry(const std::filesystem::path& root, const std::string& unitId,
                              graphName, shards);
 }
 
+namespace {
+
+void
+setFullKPortWidth(onnx::ValueInfoProto& port, std::uint64_t original, std::uint64_t shard)
+{
+  auto* type = port.mutable_type()->mutable_tensor_type();
+  if (!isQwenFloatingType(type->elem_type()) || type->shape().dim_size() != 3 ||
+      !type->shape().dim(2).has_dim_value() || original == 0 || shard == 0 ||
+      shard > original || original > std::numeric_limits<std::int64_t>::max() ||
+      type->shape().dim(2).dim_value() != static_cast<std::int64_t>(original))
+    throw std::invalid_argument("full-K projection port width differs from its source");
+  type->mutable_shape()->mutable_dim(2)->set_dim_value(static_cast<std::int64_t>(shard));
+}
+
+std::vector<std::string>
+gatherFullKInput(onnx::GraphProto& graph, const std::string& name, std::uint64_t fullWidth,
+                 const std::vector<std::uint64_t>& widths)
+{
+  const auto found = std::find_if(graph.input().begin(), graph.input().end(),
+    [&](const auto& input) { return input.name() == name; });
+  if (found == graph.input().end() ||
+      std::accumulate(widths.begin(), widths.end(), std::uint64_t{0}) != fullWidth)
+    throw std::invalid_argument("full-K gather has no complete input cover");
+  const auto original = *found;
+  graph.mutable_input()->DeleteSubrange(static_cast<int>(found - graph.input().begin()), 1);
+
+  auto* gather = graph.add_node();
+  gather->set_op_type("Concat");
+  gather->add_output(name);
+  auto* axis = gather->add_attribute();
+  axis->set_name("axis");
+  axis->set_type(onnx::AttributeProto::INT);
+  axis->set_i(2);
+  std::vector<std::string> names;
+  for (std::size_t rank = 0; rank < widths.size(); ++rank) {
+    const auto shard = name + ".rank." + std::to_string(rank);
+    const auto hasPort = [&](const auto& ports) {
+      return std::any_of(ports.begin(), ports.end(),
+        [&](const auto& port) { return port.name() == shard; });
+    };
+    if (hasPort(graph.input()) || hasPort(graph.output()) || hasPort(graph.initializer()) ||
+        hasPort(graph.value_info()))
+      throw std::invalid_argument("full-K gather shard name collides with the source");
+    auto* input = graph.add_input();
+    *input = original;
+    input->set_name(shard);
+    setFullKPortWidth(*input, fullWidth, widths[rank]);
+    gather->add_input(shard);
+    names.push_back(shard);
+  }
+  for (int index = graph.node_size() - 1; index > 0; --index)
+    graph.mutable_node()->SwapElements(index, index - 1);
+  return names;
+}
+
+void
+assembleFullKProjection(const std::filesystem::path& root, onnx::ModelProto& model,
+                        const QwenTpEntryNodes& entry,
+                        const QwenTpAssemblyShards& shards)
+{
+  const auto& geometry = shards.geometry;
+  geometry.validate();
+  const auto& ranges = shards.fullKRankRanges;
+  if (!geometry.range || ranges.size() != geometry.degree)
+    throw std::invalid_argument("full-K projection requires an ordered range for every rank");
+  const auto& own = ranges.at(geometry.rank);
+  if (own.kvBegin != geometry.range->kvBegin || own.kvEnd != geometry.range->kvEnd ||
+      own.ffnBegin != geometry.range->ffnBegin || own.ffnEnd != geometry.range->ffnEnd)
+    throw std::invalid_argument("full-K projection ranges differ from the admitted rank");
+  const auto kvHeads = geometry.kvWidth / geometry.headDim;
+  if (geometry.hidden % kvHeads != 0 || geometry.queryWidth % kvHeads != 0)
+    throw std::invalid_argument("full-K projection channels cannot follow the KV groups");
+  const auto hiddenPerGroup = geometry.hidden / kvHeads;
+  const auto queryPerGroup = geometry.queryWidth / kvHeads;
+  const bool attention = entry.kind == "ATTN_PROJECTION";
+  const auto fullK = attention ? geometry.queryWidth : geometry.ffn;
+  std::uint64_t kvEnd = 0;
+  std::uint64_t ffnEnd = 0;
+  for (const auto& range : ranges) {
+    if (range.kvBegin != kvEnd || range.ffnBegin != ffnEnd ||
+        range.kvEnd <= kvEnd || range.ffnEnd <= ffnEnd ||
+        range.kvEnd > kvHeads || range.ffnEnd > geometry.ffn)
+      throw std::invalid_argument("full-K projection ranges are not a contiguous cover");
+    kvEnd = range.kvEnd;
+    ffnEnd = range.ffnEnd;
+  }
+  if (kvEnd != kvHeads || ffnEnd != geometry.ffn)
+    throw std::invalid_argument("full-K projection ranges do not cover the full source");
+
+  auto& graph = *model.mutable_graph();
+  if (graph.node_size() != 1 || graph.input_size() != 1 || graph.output_size() != 1)
+    throw std::invalid_argument("full-K projection has an invalid graph boundary");
+  auto& projection = *graph.mutable_node(0);
+  const auto activation = graph.input(0);
+  if (projection.input_size() < 2 || projection.output_size() != 1 ||
+      projection.input(0) != activation.name() ||
+      projection.output(0) != graph.output(0).name())
+    throw std::invalid_argument("full-K projection ports do not match the operator");
+  const auto linear = inspectNativeOnnxLinearProjection(model, projection);
+  if (!linear.packed || linear.k != static_cast<std::int64_t>(fullK) ||
+      linear.n != static_cast<std::int64_t>(geometry.hidden))
+    throw std::invalid_argument("full-K projection operator differs from the admitted geometry");
+  const auto& weight = projection.input(1);
+  if (weight.size() <= 3 || weight.compare(weight.size() - 3, 3, "_Q4") != 0)
+    throw std::invalid_argument("full-K projection contains an unexpected weight operand");
+  const auto base = weight.substr(0, weight.size() - 3);
+  if (projection.input(2) != base + "_scales" || graph.initializer_size() != 2)
+    throw std::invalid_argument("full-K projection contains unexpected weight operands");
+  const auto packedBytes = packedInt4Bytes(geometry.hidden, fullK);
+  for (const auto& tensor : graph.initializer()) {
+    const auto bytes = tensor.name() == weight ? packedBytes :
+      packedBytes / QWEN_INT4_BLOB_BYTES * sizeof(float);
+    validateShardTensorStorage(root, tensor, bytes);
+  }
+  if (!shards.readExternal &&
+      std::any_of(graph.initializer().begin(), graph.initializer().end(), [](const auto& tensor) {
+        return tensor.data_location() == onnx::TensorProto::EXTERNAL;
+      }))
+    throw std::invalid_argument("full-K projection has no external initializer reader");
+  const auto begin = shards.localProjectionOutput ? 0 : own.kvBegin * hiddenPerGroup;
+  const auto end = shards.localProjectionOutput ? geometry.hidden : own.kvEnd * hiddenPerGroup;
+  const QwenRankLayerSlices slices{entry.layer,
+    {{base, QwenSliceAxis::OutputChannels, begin, end, fullK, end - begin}}};
+  (void)applyQwenTpRankSlices(model, &slices, shards.readExternal);
+  for (auto& attr : *projection.mutable_attribute())
+    if (attr.name() == "N") attr.set_i(static_cast<std::int64_t>(end - begin));
+  setFullKPortWidth(*graph.mutable_output(0), geometry.hidden, end - begin);
+  for (auto& value : *graph.mutable_value_info()) {
+    if (value.name() == projection.output(0))
+      setFullKPortWidth(value, geometry.hidden, end - begin);
+  }
+
+  std::vector<std::uint64_t> widths;
+  for (const auto& range : ranges)
+    widths.push_back(attention ? (range.kvEnd - range.kvBegin) * queryPerGroup
+                               : range.ffnEnd - range.ffnBegin);
+  gatherFullKInput(graph, activation.name(), fullK, widths);
+}
+
+void
+bindFullKConsumer(onnx::GraphProto& graph, const QwenTpEntryNodes& entry,
+                  const QwenTpAssemblyShards& shards, QwenTpEntryContract& contract)
+{
+  const auto& geometry = shards.geometry;
+  if (!geometry.range || shards.fullKRankRanges.size() != geometry.degree)
+    throw std::invalid_argument("full-K consumer is missing admitted rank geometry");
+  const bool attention = entry.kind == "ATTN";
+  if (!entry.fullKActivation.empty()) {
+    const auto& own = *geometry.range;
+    const auto original = attention ? geometry.queryWidth : geometry.ffn;
+    const auto width = attention
+      ? (own.kvEnd - own.kvBegin) * geometry.headDim * (geometry.queryWidth / geometry.kvWidth)
+      : own.ffnEnd - own.ffnBegin;
+    const auto& name = entry.fullKActivation;
+    auto output = std::find_if(graph.mutable_output()->begin(), graph.mutable_output()->end(),
+      [&](const auto& port) { return port.name() == name; });
+    if (output == graph.mutable_output()->end() || contract.outputSlotByGraphName.count(name) == 0)
+      throw std::invalid_argument("full-K prefix is missing its activation export");
+    setFullKPortWidth(*output, original, width);
+    contract.outputSlotByGraphName.at(name) = "partial";
+  }
+  if (shards.localProjectionOutput || entry.kind == "INIT" || (attention && entry.layer == 0))
+    return;
+
+  const std::string alias = attention ? "previous_mlp" : "merged";
+  auto& bindings = contract.inputSlotByGraphName;
+  const auto binding = std::find_if(bindings.begin(), bindings.end(),
+    [&](const auto& item) { return item.second == alias; });
+  if (binding == bindings.end())
+    throw std::invalid_argument("full-K consumer has no projected input: " + contract.entryId);
+  const auto name = binding->first;
+  bindings.erase(binding);
+  const auto kvHeads = geometry.kvWidth / geometry.headDim;
+  if (geometry.hidden % kvHeads != 0)
+    throw std::invalid_argument("full-K consumer hidden width does not follow its KV groups");
+  std::vector<std::uint64_t> widths;
+  for (const auto& range : shards.fullKRankRanges)
+    widths.push_back((range.kvEnd - range.kvBegin) * (geometry.hidden / kvHeads));
+  const auto names = gatherFullKInput(graph, name, geometry.hidden, widths);
+  for (std::size_t rank = 0; rank < names.size(); ++rank) {
+    bindings.emplace(names[rank], alias + "." + std::to_string(rank));
+    contract.inputTensorByGraphName.emplace(names[rank], name);
+  }
+}
+
+} // namespace
+
 QwenTpEntryContract
 finalizeQwenTpEntry(const std::filesystem::path& root, const std::string& unitId,
                      const QwenTpEntryNodes& entry, onnx::ModelProto model,
@@ -4499,11 +5081,18 @@ finalizeQwenTpEntry(const std::filesystem::path& root, const std::string& unitId
       "tensor-parallel entry file name must be a plain name: " + graphName);
   }
   const auto entryId = unitId + "/" + entry.kind + "/" + std::to_string(entry.layer);
+  const bool fullK = shards != nullptr && !shards->fullKRankRanges.empty();
+  const bool fullKPrefix = fullK && !entry.fullKActivation.empty();
 
   // Narrow this entry's weights to the rank's own shard before the file is
   // written, so the digest covers what the rank will actually load. INIT and HEAD
   // own no sharded projection, so they pass no slices.
-  if (shards != nullptr && shards->enabled()) {
+  if (isFullKProjection(entry.kind)) {
+    if (shards == nullptr)
+      throw std::invalid_argument("full-K projection is missing its rank geometry");
+    assembleFullKProjection(root, model, entry, *shards);
+  }
+  else if (shards != nullptr && shards->enabled()) {
     const QwenRankLayerSlices* owned = nullptr;
     for (const auto& candidate : shards->slicesByLayer) {
       if (candidate.layer == entry.layer) {
@@ -4518,7 +5107,8 @@ finalizeQwenTpEntry(const std::filesystem::path& root, const std::string& unitId
       throw std::invalid_argument("tensor shard has no ranges for an owned entry");
     if (owned != nullptr && tracedEntry) {
       if (explicitShard)
-        verifyExplicitShardEntry(root, model.graph(), *owned, shards->geometry, attention, false);
+        verifyExplicitShardEntry(root, model.graph(), *owned, shards->geometry,
+                                 attention, false, fullKPrefix);
       // Matching nothing is legal: an entry can hold only normalizations, and a
       // layer may have no sharded projection in a small fixture. The caller that
       // needs to know a real shard was narrowed asserts the resulting sizes, which
@@ -4533,7 +5123,8 @@ finalizeQwenTpEntry(const std::filesystem::path& root, const std::string& unitId
         (void)adaptQwenTpEntryParameters(model, shards->geometry);
       }
       if (explicitShard)
-        verifyExplicitShardEntry(root, model.graph(), *owned, shards->geometry, attention, true);
+        verifyExplicitShardEntry(root, model.graph(), *owned, shards->geometry,
+                                 attention, true, fullKPrefix);
     }
   }
 
@@ -4544,9 +5135,11 @@ finalizeQwenTpEntry(const std::filesystem::path& root, const std::string& unitId
   contract.unitId = unitId;
   contract.kind = entry.kind;
   contract.layer = entry.layer;
+  bindQwenTpEntrySlots(model, contract);
+  if (fullK && !isFullKProjection(entry.kind))
+    bindFullKConsumer(*model.mutable_graph(), entry, *shards, contract);
   for (const auto& input : model.graph().input()) contract.inputNames.push_back(input.name());
   for (const auto& output : model.graph().output()) contract.outputNames.push_back(output.name());
-  bindQwenTpEntrySlots(model, contract);
   bindIdentitySlots(contract);
 
   std::string wire;
@@ -4729,7 +5322,8 @@ QwenTpEntryContract::validate() const
       outputNames.empty() || kind.empty()) {
     throw std::invalid_argument("tensor-parallel entry contract is incomplete");
   }
-  if (kind != "INIT" && kind != "HEAD" && kind != "ATTN" && kind != "MLP") {
+  if (kind != "INIT" && kind != "HEAD" && kind != "ATTN" && kind != "MLP" &&
+      !isFullKProjection(kind)) {
     throw std::invalid_argument(
       "tensor-parallel entry contract has an unknown kind: " + kind);
   }

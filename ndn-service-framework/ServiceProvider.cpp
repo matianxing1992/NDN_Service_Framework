@@ -48,6 +48,7 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <ndn-cxx/security/validation-error.hpp>
@@ -1449,9 +1450,29 @@ namespace ndn_service_framework
             const auto queuedAt = timingEnabled ? std::chrono::steady_clock::now() :
                 std::chrono::steady_clock::time_point{};
             try {
-                for (const auto& packet : packets) {
-                    putMeasuredDataOnFace(face, *packet, "native-enqueue", timingEnabled, queuedAt);
+                if (packets.size() == 1) {
+                    putMeasuredDataOnFace(face, *packets.front(), "native-enqueue",
+                                          timingEnabled, queuedAt);
+                    return;
                 }
+                // Coalesce multi-packet publication onto one Face io_context wakeup
+                // instead of triggering one epoll_ctl interrupt per Data packet.
+                boost::asio::post(face.getIoContext(),
+                    [&face, batch = packets, timingEnabled, queuedAt] {
+                        try {
+                            for (const auto& packet : batch) {
+                                putMeasuredDataOnFace(face, *packet, "native-batch-enqueue",
+                                                      timingEnabled, queuedAt);
+                            }
+                        }
+                        catch (const std::exception& error) {
+                            NDN_LOG_ERROR("Batched Data publication failed on Provider Face: "
+                                          << error.what());
+                        }
+                        catch (...) {
+                            NDN_LOG_ERROR("Batched Data publication failed on Provider Face: unknown error");
+                        }
+                    });
             }
             catch (const std::exception& error) {
                 NDN_LOG_ERROR("Data publication could not be queued on Provider Face event loop: "
@@ -4807,6 +4828,11 @@ namespace ndn_service_framework
                 });
         }
         m_fetchStopping->store(true);
+        {
+            std::deque<std::function<void()>> pending;
+            std::lock_guard lock(m_registrationControl->preparationReadMutex);
+            pending.swap(m_registrationControl->preparationReads);
+        }
         m_fetchPool.shutdown();
         m_retainedPacketReadPool.shutdown();
         if (m_svsps != nullptr) {
@@ -4838,7 +4864,6 @@ namespace ndn_service_framework
                          << " vectorDecode=" << rejection.vectorDecode
                          << " fetchStatsAbi=unavailable");
 	        }
-        m_cryptoProduceQueue.shutdown();
         m_ackPool.shutdown();
         m_registrationControl->reservedUnaryPool.shutdown();
         m_handlerPool.shutdown();
@@ -5878,7 +5903,8 @@ namespace ndn_service_framework
         }
         m_collaborationServices[serviceName] =
             {std::move(ackHandler), nullptr, std::move(handler),
-             std::move(allowedRoles), nullptr};
+             std::move(allowedRoles), CollaborationAuthorization::ControllerRole,
+             nullptr};
         // Collaboration work is long-running by design. Registration therefore
         // enables the existing signed SELECTION-STATUS path by default.
         m_services[serviceName].selectionStatusQueryable = true;
@@ -6348,6 +6374,29 @@ namespace ndn_service_framework
         CollaborationHandler handler,
         AsyncTargetedRequestHandler targetedHandler)
     {
+        return registerScopedCollaboration(
+            serviceName, std::move(allowedRoles), std::move(ackHandler),
+            std::move(asyncAckHandler), std::move(handler), std::move(targetedHandler),
+            std::nullopt, CollaborationAuthorization::ControllerRole);
+    }
+
+    ServiceProvider::ServiceRegistration
+    ServiceProvider::registerScopedCollaboration(
+        const ndn::Name& serviceName,
+        std::vector<CollaborationRole> allowedRoles,
+        AckStrategyHandler ackHandler,
+        AsyncAckStrategyHandler asyncAckHandler,
+        CollaborationHandler handler,
+        AsyncTargetedRequestHandler targetedHandler,
+        std::optional<CollaborationAdmissionLimits> limits,
+        CollaborationAuthorization authorization)
+    {
+        if (limits) {
+            limits->validate();
+            if (!handler) {
+                throw std::invalid_argument("strict collaboration registration requires a handler");
+            }
+        }
         if (m_registrationControl == nullptr) {
             throw std::logic_error(
                 "scoped collaboration registration requires a constructed "
@@ -6375,6 +6424,8 @@ namespace ndn_service_framework
             record.handler = std::move(handler);
             record.allowedRoles = std::move(allowedRoles);
             record.registrationState = state;
+            record.admissionLimits = limits;
+            record.authorization = authorization;
             m_collaborationServices[serviceName] = std::move(record);
             // The collaboration record shares its name with the m_services
             // shell used by the Selection path; the shell mirrors the state
@@ -6403,13 +6454,10 @@ namespace ndn_service_framework
         AckStrategyHandler ackHandler, CollaborationHandler handler,
         CollaborationAdmissionLimits limits)
     {
-        limits.validate();
-        if (!handler) throw std::invalid_argument("strict collaboration registration requires a handler");
-        auto registration = addScopedCollaborationHandler(serviceName,
-            std::move(allowedRoles), std::move(ackHandler), std::move(handler));
-        std::lock_guard<std::mutex> lock(m_registrationControl->mutex);
-        m_collaborationServices.at(serviceName).admissionLimits = limits;
-        return registration;
+        return registerScopedCollaboration(
+            serviceName, std::move(allowedRoles), std::move(ackHandler), AsyncAckStrategyHandler{},
+            std::move(handler), AsyncTargetedRequestHandler{},
+            limits, CollaborationAuthorization::ControllerRole);
     }
 
     ServiceProvider::ServiceRegistration
@@ -6418,13 +6466,10 @@ namespace ndn_service_framework
         AsyncAckStrategyHandler ackHandler, CollaborationHandler handler,
         CollaborationAdmissionLimits limits)
     {
-        limits.validate();
-        if (!handler) throw std::invalid_argument("strict collaboration registration requires a handler");
-        auto registration = addScopedAsyncCollaborationHandler(serviceName,
-            std::move(allowedRoles), std::move(ackHandler), std::move(handler));
-        std::lock_guard<std::mutex> lock(m_registrationControl->mutex);
-        m_collaborationServices.at(serviceName).admissionLimits = limits;
-        return registration;
+        return registerScopedCollaboration(
+            serviceName, std::move(allowedRoles), AckStrategyHandler{}, std::move(ackHandler),
+            std::move(handler), AsyncTargetedRequestHandler{},
+            limits, CollaborationAuthorization::ControllerRole);
     }
 
     ServiceProvider::ServiceRegistration
@@ -6437,18 +6482,58 @@ namespace ndn_service_framework
         AsyncTargetedRequestHandler targetedHandler,
         CollaborationAdmissionLimits limits)
     {
-        limits.validate();
-        if (!handler) {
-            throw std::invalid_argument(
-                "strict collaboration registration requires a handler");
-        }
-        auto registration = addScopedCollaborationHandler(
-            serviceName, std::move(allowedRoles), std::move(ackHandler),
-            std::move(asyncAckHandler), std::move(handler),
-            std::move(targetedHandler));
-        std::lock_guard<std::mutex> lock(m_registrationControl->mutex);
-        m_collaborationServices.at(serviceName).admissionLimits = limits;
-        return registration;
+        return registerScopedCollaboration(
+            serviceName, std::move(allowedRoles), std::move(ackHandler), std::move(asyncAckHandler),
+            std::move(handler), std::move(targetedHandler),
+            limits, CollaborationAuthorization::ControllerRole);
+    }
+
+    ServiceProvider::ServiceRegistration
+    ServiceProvider::addScopedCollaborationHandler(
+        const ndn::Name& serviceName,
+        std::vector<CollaborationRole> allowedRoles,
+        AckStrategyHandler ackHandler,
+        AsyncAckStrategyHandler asyncAckHandler,
+        CollaborationHandler handler,
+        AsyncTargetedRequestHandler targetedHandler,
+        CollaborationAdmissionLimits limits,
+        CollaborationAuthorization authorization)
+    {
+        return registerScopedCollaboration(
+            serviceName, std::move(allowedRoles), std::move(ackHandler), std::move(asyncAckHandler),
+            std::move(handler), std::move(targetedHandler),
+            limits, authorization);
+    }
+
+    ServiceProvider::ServiceRegistration
+    ServiceProvider::addScopedCollaborationHandler(
+        const ndn::Name& serviceName,
+        std::vector<CollaborationRole> allowedRoles,
+        AckStrategyHandler ackHandler,
+        AsyncAckStrategyHandler asyncAckHandler,
+        CollaborationHandler handler,
+        AsyncTargetedRequestHandler targetedHandler,
+        CollaborationAuthorization authorization)
+    {
+        return registerScopedCollaboration(
+            serviceName, std::move(allowedRoles), std::move(ackHandler), std::move(asyncAckHandler),
+            std::move(handler), std::move(targetedHandler),
+            std::nullopt, authorization);
+    }
+
+    ServiceProvider::ServiceRegistration
+    ServiceProvider::addScopedAsyncCollaborationHandler(
+        const ndn::Name& serviceName,
+        std::vector<CollaborationRole> allowedRoles,
+        AsyncAckStrategyHandler ackHandler,
+        CollaborationHandler handler,
+        AsyncTargetedRequestHandler targetedHandler,
+        CollaborationAuthorization authorization)
+    {
+        return registerScopedCollaboration(
+            serviceName, std::move(allowedRoles), AckStrategyHandler{}, std::move(ackHandler),
+            std::move(handler), std::move(targetedHandler),
+            std::nullopt, authorization);
     }
 
     ServiceProvider::CollaborationContext::CollaborationContext(
@@ -7691,7 +7776,7 @@ namespace ndn_service_framework
         std::function<bool()> shouldCancel,
         std::function<void(std::exception_ptr)> onFirstReadStarted,
         std::function<bool()> onValidatedData, std::size_t maxOutstanding,
-        CollaborationLocalWorkObserver observer)
+        CollaborationLocalWorkObserver observer, std::function<void()> onComplete)
     {
         const auto count = limits.expectedSourceSegments.value_or(0);
         if (m_assignment.dependencyTransport.redundancy != DependencyRedundancy::None ||
@@ -7720,7 +7805,8 @@ namespace ndn_service_framework
             scope.producer, timeout, cancelWhenWorkNotCurrent(std::move(shouldCancel)),
             std::move(onFirstReadStarted), ExactDataFetchPhase::AwaitPublication,
             std::move(onValidatedData), std::move(observer), maxOutstanding, false, 0,
-            {}, {}, {}, {}, false, {}, {}, ExactManifestRead{scope, limits, deadline, pages});
+            std::move(onComplete), {}, {}, {}, false, {}, {},
+            ExactManifestRead{scope, limits, deadline, pages});
     }
 
     bool
@@ -7819,9 +7905,12 @@ namespace ndn_service_framework
             }
         }
         authorityLock.unlock();
+        std::vector<std::shared_ptr<const ndn::Data>> toSend;
+        toSend.reserve(publication.m_packets.size());
         for (const auto& packet : publication.m_packets) {
-            m_provider.satisfyPendingImsInterestsLocked(*packet, false, true);
+            m_provider.collectPendingImsInterestsLocked(*packet, false, true, toSend);
         }
+        enqueueDataOnFace(m_provider.m_face, toSend);
         if (metrics) {
             metrics->actualDataName = root.getName().toUri();
             metrics->transportPayloadBytes = contentBytes;
@@ -8328,6 +8417,21 @@ namespace ndn_service_framework
     }
 
     void
+    ServiceProvider::enableHandlerForCollaborationCompletions()
+    {
+        if (m_handlerPool.getThreadCount() == 0) {
+            throw std::logic_error("collaboration completions require an application worker");
+        }
+        m_registrationControl->collaborationCompletionsOnHandler = true;
+    }
+
+    BoundedWorkerPool&
+    ServiceProvider::collaborationCompletionPool() noexcept
+    {
+        return m_registrationControl->collaborationCompletionsOnHandler ? m_handlerPool : m_fetchPool;
+    }
+
+    void
     ServiceProvider::reserveUnaryHandler(const ndn::Name& serviceName)
     {
         const auto service = m_services.find(serviceName);
@@ -8779,13 +8883,13 @@ namespace ndn_service_framework
         return m_providerAdmissionCounters;
     }
 
-    void ServiceProvider::updateProviderRequestLifecycleState(
+    ServiceProvider::ProviderRequestLifecycleStatus&
+    ServiceProvider::recordProviderRequestLifecycleState(
         const ndn::Name& requestId,
         const ndn::Name& serviceName,
         ProviderRequestLifecycleState state,
         const std::string& suppressionReason,
-        const std::string& finalStatus,
-        bool deferExternalCallback)
+        const std::string& finalStatus)
     {
         const auto nowUs = nowMicroseconds();
         auto& status = m_providerRequestLifecycleStatuses[requestId];
@@ -8849,6 +8953,29 @@ namespace ndn_service_framework
                   << " selectionLagUs=" << status.selectionLagUs
                   << " finalStatus="
                   << (status.finalStatus.empty() ? "-" : status.finalStatus));
+        logControlTiming("provider",
+                         providerRequestLifecycleStateToString(state),
+                         requestId,
+                         {{"serviceName", status.serviceName.empty() ? "-" : status.serviceName.toUri()},
+                          {"providerName", identity.toUri()},
+                          {"suppressionReason", status.suppressionReason.empty() ? "-" : status.suppressionReason},
+                          {"pendingAtDecision", std::to_string(status.providerPendingCountAtDecision)},
+                          {"selectionLagUs", std::to_string(status.selectionLagUs)},
+                          {"eventLoopLagUs", std::to_string(status.eventLoopLagUs)},
+                          {"finalStatus", status.finalStatus.empty() ? "-" : status.finalStatus}});
+        return status;
+    }
+
+    void ServiceProvider::updateProviderRequestLifecycleState(
+        const ndn::Name& requestId,
+        const ndn::Name& serviceName,
+        ProviderRequestLifecycleState state,
+        const std::string& suppressionReason,
+        const std::string& finalStatus,
+        bool deferExternalCallback)
+    {
+        const auto& status = recordProviderRequestLifecycleState(
+            requestId, serviceName, state, suppressionReason, finalStatus);
         if (m_providerRequestLifecycleCallback) {
             if (deferExternalCallback) {
                 auto callback = m_providerRequestLifecycleCallback;
@@ -8876,16 +9003,6 @@ namespace ndn_service_framework
                 m_providerRequestLifecycleCallback(status);
             }
         }
-        logControlTiming("provider",
-                         providerRequestLifecycleStateToString(state),
-                         requestId,
-                         {{"serviceName", status.serviceName.empty() ? "-" : status.serviceName.toUri()},
-                          {"providerName", identity.toUri()},
-                          {"suppressionReason", status.suppressionReason.empty() ? "-" : status.suppressionReason},
-                          {"pendingAtDecision", std::to_string(status.providerPendingCountAtDecision)},
-                          {"selectionLagUs", std::to_string(status.selectionLagUs)},
-                          {"eventLoopLagUs", std::to_string(status.eventLoopLagUs)},
-                          {"finalStatus", status.finalStatus.empty() ? "-" : status.finalStatus}});
     }
 
     std::shared_ptr<StreamInvocationLifecycle>
@@ -8935,21 +9052,38 @@ namespace ndn_service_framework
 
     void
     ServiceProvider::publishStreamEventOnFaceEventLoop(
+        const std::weak_ptr<RegistrationControl>& registrationControl,
         PublishedStreamEvent event,
-        uint64_t retentionMs)
+        uint64_t retentionMs,
+        const ndn::Name& pendingKey,
+        const std::shared_ptr<StreamInvocationLifecycle>& lifecycle,
+        uint64_t deadlineEpochMs)
     {
-        if (!m_svsps) {
+        const auto control = registrationControl.lock();
+        auto* const owner = control ? control->acquireOwner() : nullptr;
+        if (!owner) {
+            throw std::runtime_error("stream event Provider has closed");
+        }
+        const auto releaseOwner = [](RegistrationControl* c) { c->releaseOwner(); };
+        std::unique_ptr<RegistrationControl, decltype(releaseOwner)>
+            dispatchLease(control.get(), releaseOwner);
+        if (!owner->m_svsps) {
             throw std::runtime_error("SVS is not attached");
         }
 
-        // Stream handlers run in the Provider worker pool. Face, Scheduler,
-        // IMS satisfaction, and SVSPubSub sequence/mapping state are all owned
-        // by the Face io_context. Keep the synchronous writer contract while
-        // transferring the complete network-side commit to that owner. Asio
-        // dispatch executes inline when this method is already called by the
-        // Face loop and queues otherwise, so neither path races SVS state.
-        auto completion = std::make_shared<std::promise<void>>();
-        auto future = completion->get_future();
+        using Clock = std::chrono::steady_clock;
+        const auto terminal = event.terminal;
+        const auto nowEpochMs = nowMilliseconds();
+        const auto remainingMs = deadlineEpochMs > nowEpochMs ? deadlineEpochMs - nowEpochMs : 0;
+        const auto deadline = Clock::now() + std::chrono::milliseconds(
+            terminal ? 5000 : std::min<uint64_t>(5000, remainingMs));
+        struct Submission
+        {
+          std::promise<void> completion;
+          std::atomic_bool pending{true};
+        };
+        const auto submission = std::make_shared<Submission>();
+        auto future = submission->completion.get_future();
         struct CommitTiming
         {
           std::array<uint64_t, 6> points{};
@@ -8959,9 +9093,24 @@ namespace ndn_service_framework
         const auto timing = phaseTimingEnvEnabled() ? std::make_shared<CommitTiming>() : nullptr;
         const auto cursor = event.cursor;
         if (timing) timing->points[0] = timelineSteadyMicroseconds();
-        m_face.getIoContext().dispatch(
-            [this, completion, timing, event = std::move(event), retentionMs] () mutable {
+        owner->m_face.getIoContext().dispatch(
+            [registrationControl, submission, timing, event = std::move(event), retentionMs,
+             pendingKey, lifecycle, deadline, releaseOwner] {
                 try {
+                    if (!event.terminal &&
+                        (!submission->pending.load() || Clock::now() >= deadline)) {
+                        throw std::runtime_error("stream event no longer eligible to commit");
+                    }
+                    const auto control = registrationControl.lock();
+                    auto* const owner = control ? control->acquireOwner() : nullptr;
+                    if (!owner) {
+                        throw std::runtime_error("stream event Provider has closed");
+                    }
+                    std::unique_ptr<RegistrationControl, decltype(releaseOwner)>
+                        commitLease(control.get(), releaseOwner);
+                    if (!owner->m_svsps) {
+                        throw std::runtime_error("SVS is not attached");
+                    }
                     if (timing) timing->points[1] = timelineSteadyMicroseconds();
                     // ndn-cxx's IMS retains Data through enable_shared_from_this;
                     // keep the decoded packet heap-owned while inserting it.
@@ -8976,10 +9125,10 @@ namespace ndn_service_framework
                     // another event on the wire.  Throwing here propagates
                     // through StreamEventPublisher::publish/finish and fences
                     // the stream instead of reporting a false publication.
-                    const auto parsedEvent = parseOwnedStreamEventName(data->getName());
+                    const auto parsedEvent = owner->parseOwnedStreamEventName(data->getName());
                     if (!parsedEvent ||
-                        !authorizeControllerTransition(parsedEvent->serviceName,
-                                                       ProtectedTransition::STREAM_EVENT)) {
+                        !owner->authorizeControllerTransition(parsedEvent->serviceName,
+                                                              ProtectedTransition::STREAM_EVENT)) {
                         throw std::runtime_error(
                             "stream event rejected by Controller revocation state");
                     }
@@ -8992,36 +9141,58 @@ namespace ndn_service_framework
                     StreamRetentionInterceptorForTest retentionInterceptor;
                     {
                         std::lock_guard<std::mutex> lock(
-                            m_streamPublicationInterceptorMutex);
-                        retentionInterceptor = m_streamRetentionInterceptorForTest;
+                            owner->m_streamPublicationInterceptorMutex);
+                        retentionInterceptor = owner->m_streamRetentionInterceptorForTest;
                     }
-                    if (retentionInterceptor && !retentionInterceptor(*data)) {
+                    const bool retain = !retentionInterceptor || retentionInterceptor(*data);
+                    if (!event.terminal) {
+                        const auto authority = lifecycle->terminalAuthority();
+                        const auto terminalState = authority->state();
+                        // End can already include this admitted event in its transcript.
+                        const bool aborted = terminalState == StreamTerminalState::Failed ||
+                                             terminalState == StreamTerminalState::Cancelled;
+                        // A timeout can give up the slot before IMS or SVS makes
+                        // the event visible. After this claim the caller observes
+                        // the result of the actual commit.
+                        if (owner->getStreamLifecycle(pendingKey) != lifecycle ||
+                            aborted || authority->isFenced() ||
+                            !submission->pending.exchange(false) || Clock::now() >= deadline) {
+                            throw std::runtime_error("stream event no longer eligible to commit");
+                        }
+                    }
+                    if (!retain) {
                         NDN_LOG_INFO("NDNSF_STREAM_TEST_RETENTION_SUPPRESSED name="
                                      << data->getName());
-                        completion->set_value();
+                        submission->completion.set_value();
                         return;
                     }
 
                     // Keep the exact signed Data in the Provider IMS for bounded
                     // retransmission. The IMS is the only source permitted to
                     // satisfy an exact retry and never re-encrypts or re-signs.
-                    insertDataIntoIMS(
+                    owner->insertDataIntoIMS(
                         *data,
                         ndn::time::milliseconds(retentionMs));
                     const auto retainedEventName = data->getName();
-                    m_scheduler.schedule(
+                    owner->m_scheduler.schedule(
                         ndn::time::milliseconds(retentionMs),
-                        [this, retainedEventName] {
+                        [registrationControl, releaseOwner, retainedEventName] {
+                            const auto control = registrationControl.lock();
+                            auto* const owner = control ? control->acquireOwner() : nullptr;
+                            if (!owner) return;
+                            std::unique_ptr<RegistrationControl, decltype(releaseOwner)>
+                                expiryLease(control.get(), releaseOwner);
                             {
-                                std::lock_guard<std::mutex> lock(_cache_mutex);
-                                m_IMS.erase(retainedEventName);
+                                std::lock_guard<std::mutex> lock(owner->_cache_mutex);
+                                owner->m_IMS.erase(retainedEventName);
                             }
                             StreamRetentionExpiryObserverForTest observer;
                             {
                                 std::lock_guard<std::mutex> lock(
-                                    m_streamPublicationInterceptorMutex);
-                                observer = m_streamRetentionExpiryObserverForTest;
+                                    owner->m_streamPublicationInterceptorMutex);
+                                observer = owner->m_streamRetentionExpiryObserverForTest;
                             }
+                            expiryLease.reset();
                             if (observer) {
                                 observer(retainedEventName);
                             }
@@ -9033,16 +9204,16 @@ namespace ndn_service_framework
                     StreamPublicationInterceptorForTest interceptor;
                     {
                         std::lock_guard<std::mutex> lock(
-                            m_streamPublicationInterceptorMutex);
-                        interceptor = m_streamPublicationInterceptorForTest;
+                            owner->m_streamPublicationInterceptorMutex);
+                        interceptor = owner->m_streamPublicationInterceptorForTest;
                     }
                     if (interceptor && !interceptor(*data)) {
                         NDN_LOG_INFO("NDNSF_STREAM_TEST_PUBLICATION_SUPPRESSED name="
                                      << data->getName());
-                        completion->set_value();
+                        submission->completion.set_value();
                         return;
                     }
-                    const auto seqNo = m_svsps->publishPacket(*data);
+                    const auto seqNo = owner->m_svsps->publishPacket(*data);
                     if (seqNo == 0) {
                         throw std::runtime_error("SVS rejected streamed event publication");
                     }
@@ -9054,19 +9225,22 @@ namespace ndn_service_framework
                                      << " wireBytes=" << event.signedWire.size()
                                      << " svsSeq=" << seqNo);
                     }
-                    completion->set_value();
+                    submission->completion.set_value();
                 }
                 catch (...) {
                     try {
-                        completion->set_exception(std::current_exception());
+                        submission->completion.set_exception(std::current_exception());
                     }
                     catch (...) {
                     }
                 }
             });
+        dispatchLease.reset();
 
-        if (future.wait_for(std::chrono::seconds(5)) !=
-            std::future_status::ready) {
+        // The terminal End is already committed by the publisher. Preserve
+        // its original delayed transport and exact retry behavior.
+        if (future.wait_until(deadline) != std::future_status::ready &&
+            (terminal || submission->pending.exchange(false))) {
             throw std::runtime_error(
                 "stream event publication timed out on Provider Face event loop");
         }
@@ -9233,8 +9407,11 @@ namespace ndn_service_framework
         }
         auto publisher = std::make_shared<StreamEventPublisher>(
             binding, options, eventKey, lifecycle, activeKeyChain, m_signingInfo,
-            [this, retentionMs = options.retentionMs](const PublishedStreamEvent& event) {
-                publishStreamEventOnFaceEventLoop(event, retentionMs);
+            [registrationControl = std::weak_ptr<RegistrationControl>(m_registrationControl),
+             retentionMs = options.retentionMs, pendingKey, lifecycle,
+             deadlineEpochMs = options.deadlineEpochMs](const PublishedStreamEvent& event) {
+                publishStreamEventOnFaceEventLoop(registrationControl, event, retentionMs,
+                                                  pendingKey, lifecycle, deadlineEpochMs);
             });
         publisher->start();
         {
@@ -9491,7 +9668,10 @@ namespace ndn_service_framework
                 complete(std::move(expired));
             });
 
-        const bool queued = m_ackPool.post(
+        // An explicit zero dedicated ACK budget shares the application worker.
+        // The async decision still uses the same cancellation and deadline.
+        auto& executor = m_ackPool.getThreadCount() == 0 ? m_handlerPool : m_ackPool;
+        const bool queued = executor.post(
             [ackHandler = std::move(ackHandler), context,
              requestMessage = std::move(requestMessage), complete,
              registrationState]() mutable {
@@ -10468,6 +10648,603 @@ namespace ndn_service_framework
         return true;
     }
 
+    std::function<void()>
+    ServiceProvider::finishCollaborationHandlerOnEventLoop(
+        const ndn::Name& requestId,
+        const ndn::Name& serviceName,
+        const std::shared_ptr<RegistrationState>& registration)
+    {
+        if (registration) {
+            std::lock_guard<std::mutex> lock(m_registrationControl->mutex);
+            const auto service = m_collaborationServices.find(serviceName);
+            if (registration->closed || service == m_collaborationServices.end() ||
+                service->second.registrationState != registration) {
+                return {};
+            }
+        }
+        const auto found = m_providerRequestLifecycleStatuses.find(requestId);
+        if (found != m_providerRequestLifecycleStatuses.end()) {
+            auto& status = found->second;
+            if (status.state == ProviderRequestLifecycleState::RESPONSE_PUBLISHED ||
+                status.state == ProviderRequestLifecycleState::PROVIDER_REQUEST_EXPIRED) {
+                if (status.executionDoneTimestampUs == 0) {
+                    status.executionDoneTimestampUs = nowMicroseconds();
+                    ++m_providerAdmissionCounters["EXECUTION_DONE"];
+                }
+                return {};
+            }
+        }
+        const auto& status = recordProviderRequestLifecycleState(requestId, serviceName,
+            ProviderRequestLifecycleState::EXECUTION_DONE, "", "");
+        if (!m_providerRequestLifecycleCallback) return {};
+        return [callback = m_providerRequestLifecycleCallback, status] { callback(status); };
+    }
+
+    struct ServiceProvider::CollaborationInvocation
+        : std::enable_shared_from_this<CollaborationInvocation>
+    {
+        using Clock = std::chrono::steady_clock;
+        using Step = CollaborationContext::Continuation;
+        using Completion = std::function<void(std::string, bool)>;
+
+        struct Outcome
+        {
+            std::string error;
+            bool expired = false;
+        };
+
+        struct Retirement
+        {
+            std::shared_ptr<void> lease;
+            std::optional<Outcome> outcome;
+        };
+
+        struct ContinuationReservation
+        {
+            struct Work
+            {
+                std::shared_ptr<CollaborationInvocation> invocation;
+                Step next;
+            };
+
+            explicit ContinuationReservation(BoundedWorkerPool& pool)
+                : pool(pool)
+                , work(std::make_shared<Work>())
+            {
+                task.emplace_back([work = work] {
+                    auto invocation = std::move(work->invocation);
+                    auto next = std::move(work->next);
+                    invocation->run(next);
+                });
+            }
+
+            ~ContinuationReservation()
+            {
+                if (held) pool.releaseContinuation();
+            }
+
+            void
+            post(std::shared_ptr<CollaborationInvocation> invocation, Step next)
+            {
+                work->invocation = std::move(invocation);
+                work->next = std::move(next);
+                held = false;
+                pool.postContinuation(task);
+            }
+
+            BoundedWorkerPool& pool;
+            std::shared_ptr<Work> work;
+            BoundedWorkerPool::ContinuationTask task;
+            bool held = false;
+        };
+
+        struct OwnedWakeup
+        {
+            bool
+            attach(std::size_t generation, std::function<void()> ready)
+            {
+                std::lock_guard lock(mutex);
+                if (retired) return false;
+                turn = generation;
+                step = std::move(ready);
+                return true;
+            }
+
+            void
+            deliver(std::optional<std::size_t> generation)
+            {
+                std::function<void()> next;
+                {
+                    std::lock_guard lock(mutex);
+                    if (generation && *generation != turn) return;
+                    if (!generation) retired = true;
+                    next.swap(step);
+                }
+                if (next) next();
+            }
+
+            std::mutex mutex;
+            std::function<void()> step;
+            std::size_t turn = 0;
+            bool retired = false;
+        };
+
+        struct RetirementReservation
+        {
+            struct Cleanup
+            {
+                std::shared_ptr<void> lease;
+                std::function<void()> release;
+            };
+
+            RetirementReservation(BoundedWorkerPool& worker, std::shared_ptr<void> lease)
+                : pool(worker)
+                , cleanup(std::make_shared<Cleanup>(Cleanup{std::move(lease), {}}))
+            {
+                task.emplace_back([cleanup = cleanup] {
+                    auto release = std::move(cleanup->release);
+                    release();
+                });
+                if (!pool.reserveContinuation()) {
+                    throw std::runtime_error("collaboration retirement queue full");
+                }
+            }
+
+            ~RetirementReservation()
+            {
+                if (!task.empty()) pool.releaseContinuation();
+            }
+
+            void post(std::function<void()> release)
+            {
+                if (!release || posted.exchange(true)) {
+                    throw std::logic_error("invalid collaboration retirement turn");
+                }
+                cleanup->release = std::move(release);
+                pool.postContinuation(task);
+            }
+
+            BoundedWorkerPool& pool;
+            std::shared_ptr<Cleanup> cleanup;
+            BoundedWorkerPool::ContinuationTask task;
+            std::atomic_bool posted{false};
+        };
+
+        struct DeferredStep
+        {
+            CollaborationContext::Resume resume;
+            std::shared_ptr<OwnedWakeup> anchor;
+            std::size_t turn;
+        };
+
+        CollaborationInvocation(std::shared_ptr<CollaborationContext> context,
+                                std::weak_ptr<RegistrationControl> control,
+                                std::weak_ptr<RegistrationState> registration,
+                                std::shared_ptr<void> lease,
+                                Clock::time_point deadline,
+                                std::function<bool()> current,
+                                Completion finished)
+            : context(std::move(context))
+            , control(std::move(control))
+            , registration(std::move(registration))
+            , lease(std::move(lease))
+            , deadline(deadline)
+            , current(std::move(current))
+            , finished(std::move(finished))
+        {
+        }
+
+        DeferredStep
+        prepareDeferral(bool owned = false)
+        {
+            std::lock_guard lock(mutex);
+            if (stopped || !executing || waiting || pending) {
+                throw std::logic_error("collaboration step cannot defer twice");
+            }
+            if (context->m_provider.m_handlerPool.getThreadCount() == 0) {
+                throw std::logic_error("deferred collaboration requires a handler worker");
+            }
+            auto anchor = wakeup.lock();
+            if (timer.expired()) {
+                const auto owner = registration.lock();
+                auto self = shared_from_this();
+                if (!owner || !owner->trackDeferredCollaboration(self)) {
+                    throw std::runtime_error("deferred collaboration admission closed or full");
+                }
+                auto expiry = std::make_shared<boost::asio::steady_timer>(
+                    context->m_provider.m_face.getIoContext());
+                anchor = std::make_shared<OwnedWakeup>();
+                expiry->expires_at(deadline);
+                expiry->async_wait([self, expiry, anchor](const boost::system::error_code& error) {
+                    if (!error) self->expire();
+                    anchor->deliver(std::nullopt);
+                });
+                timer = expiry;
+                wakeup = anchor;
+            }
+            std::shared_ptr<ContinuationReservation> reservation;
+            if (owned) {
+                auto& pool = context->m_provider.m_handlerPool;
+                if (!pool.isCurrentThread()) {
+                    throw std::logic_error("owned collaboration work requires a handler worker");
+                }
+                reservation = std::make_shared<ContinuationReservation>(pool);
+                if (!pool.reserveContinuation()) {
+                    throw std::runtime_error("deferred collaboration handler queue full");
+                }
+                reservation->held = true;
+            }
+            waiting = true;
+            const auto turn = ++generation;
+            return {[weak = weak_from_this(), turn, reservation](Step next) {
+                const auto inv = weak.lock();
+                return inv && inv->resume(turn, std::move(next), reservation);
+            }, std::move(anchor), turn};
+        }
+
+        bool
+        resume(std::size_t turn, Step next, std::shared_ptr<ContinuationReservation> reservation)
+        {
+            if (!next) return false;
+            {
+                std::lock_guard lock(mutex);
+                const auto owner = registration.lock();
+                if (!waiting || generation != turn ||
+                    (!reservation && (stopped || Clock::now() >= deadline ||
+                                     !owner || owner->closed))) {
+                    return false;
+                }
+                waiting = false;
+                if (executing) {
+                    pending = std::move(next);
+                    pendingReservation = std::move(reservation);
+                    return true;
+                }
+            }
+            return schedule(std::move(next), std::move(reservation));
+        }
+
+        std::shared_ptr<void>
+        retainWork(bool requireDeferral = true)
+        {
+            auto self = shared_from_this();
+            {
+                std::lock_guard lock(mutex);
+                if (stopped || !executing || (requireDeferral && !waiting) || workRetained) {
+                    throw std::logic_error("expected one work lease for a deferred collaboration");
+                }
+                workRetained = true;
+            }
+            // The deleter also releases the lease if allocation fails.
+            return std::shared_ptr<void>(this, [self = std::move(self)](void*) noexcept {
+                self->releaseWork();
+            });
+        }
+
+        void
+        releaseWork() noexcept
+        {
+            Retirement retirement;
+            {
+                std::lock_guard lock(mutex);
+                workRetained = false;
+                retirement = takeRetirement();
+            }
+            finishRetirement(std::move(retirement));
+        }
+
+        bool
+        schedule(Step next, std::shared_ptr<ContinuationReservation> reservation = {})
+        {
+            if (reservation) {
+                reservation->post(shared_from_this(), std::move(next));
+                return true;
+            }
+            const auto state = control.lock();
+            auto* owner = state ? state->acquireOwner() : nullptr;
+            if (!owner) {
+                stop();
+                return false;
+            }
+            const auto release = [](RegistrationControl* c) { c->releaseOwner(); };
+            std::unique_ptr<RegistrationControl, decltype(release)> borrow(state.get(), release);
+            try {
+                auto task = [self = shared_from_this(), next = std::move(next)] {
+                    self->run(next);
+                };
+                if (owner->m_handlerPool.post(std::move(task))) {
+                    return true;
+                }
+            }
+            catch (const std::exception& error) {
+                borrow.reset();
+                stop(Outcome{std::string("Cannot enqueue deferred collaboration: ") +
+                             error.what()});
+                return false;
+            }
+            borrow.reset();
+            stop(Outcome{"deferred collaboration handler queue full"});
+            return false;
+        }
+
+        void
+        run(const Step& step)
+        {
+            bool resumed;
+            {
+                std::lock_guard lock(mutex);
+                if (stopped) return;
+                executing = true;
+                resumed = generation != 0;
+            }
+            const auto state = control.lock();
+            auto* owner = state ? state->acquireOwner() : nullptr;
+            const auto release = [](RegistrationControl* c) { c->releaseOwner(); };
+            std::unique_ptr<RegistrationControl, decltype(release)>
+                borrow(owner ? state.get() : nullptr, release);
+            std::string error;
+            if (owner) {
+                try {
+                    const bool admitted = current();
+                    // The owned handler pool drains an admitted running step.
+                    // A Provider borrow must not delay its shutdown signal.
+                    borrow.reset();
+                    if (resumed && Clock::now() >= deadline) {
+                        expire();
+                    }
+                    else if (!admitted) {
+                        error = "collaboration execution authority or deadline expired";
+                    }
+                    else {
+                        context->m_invocation = weak_from_this();
+                        step(*context);
+                    }
+                }
+                catch (const std::exception& e) {
+                    error = std::string("Collaboration handler failed: ") + e.what();
+                }
+                catch (...) {
+                    error = "Collaboration handler failed";
+                }
+            }
+            borrow.reset();
+
+            Step next;
+            std::shared_ptr<ContinuationReservation> reservation;
+            bool retired = false;
+            Retirement retirement;
+            {
+                std::lock_guard lock(mutex);
+                executing = false;
+                next = std::move(pending);
+                reservation = std::move(pendingReservation);
+                if (stopped) {
+                    retired = true;
+                    retirement = takeRetirement();
+                }
+                else if (owner && error.empty() && waiting) return;
+            }
+            if (retired) {
+                finishRetirement(std::move(retirement));
+                // Inline work completion may already own the captured resources.
+                // Dropping it here is safe on the handler worker itself.
+            }
+            else if (owner && error.empty() && next) {
+                (void)schedule(std::move(next), std::move(reservation));
+            }
+            else if (owner) {
+                stop(Outcome{std::move(error)});
+            }
+            else {
+                stop();
+            }
+        }
+
+        void
+        expire()
+        {
+            stop(Outcome{"REQUEST_DEADLINE: deferred collaboration expired", true});
+        }
+
+        Retirement
+        takeRetirement()
+        {
+            // The caller holds mutex. Consume the outcome and the drain lease together.
+            if (!stopped || executing || workRetained) return {};
+            return {std::move(lease), std::exchange(outcome, std::nullopt)};
+        }
+
+        void
+        finishRetirement(Retirement retirement) noexcept
+        {
+            if (!retirement.outcome) return;
+            try {
+                finished(std::move(retirement.outcome->error), retirement.outcome->expired);
+            }
+            catch (const std::exception& error) {
+                NDN_LOG_WARN("Cannot report collaboration completion: " << error.what());
+            }
+            catch (...) {
+                NDN_LOG_WARN("Cannot report collaboration completion");
+            }
+        }
+
+        void
+        stop(std::optional<Outcome> completion = std::nullopt) noexcept
+        {
+            Retirement retirement;
+            std::shared_ptr<boost::asio::steady_timer> expiry;
+            {
+                std::lock_guard lock(mutex);
+                if (stopped) return;
+                stopped = true;
+                if (!completion || !completion->expired) expiry = timer.lock();
+                outcome = std::move(completion);
+                retirement = takeRetirement();
+            }
+            if (expiry) {
+                try {
+                    boost::asio::post(expiry->get_executor(), [expiry] {
+                        boost::system::error_code error;
+                        expiry->cancel(error);
+                    });
+                }
+                catch (...) {
+                    // The original deadline still releases the timer callback.
+                }
+            }
+            finishRetirement(std::move(retirement));
+        }
+
+        std::shared_ptr<CollaborationContext> context;
+        std::weak_ptr<RegistrationControl> control;
+        std::weak_ptr<RegistrationState> registration;
+        std::shared_ptr<void> lease;
+        Clock::time_point deadline;
+        std::function<bool()> current;
+        Completion finished;
+        std::mutex mutex;
+        std::weak_ptr<boost::asio::steady_timer> timer;
+        std::weak_ptr<OwnedWakeup> wakeup;
+        Step pending;
+        std::shared_ptr<ContinuationReservation> pendingReservation;
+        std::optional<Outcome> outcome;
+        std::size_t generation = 0;
+        bool waiting = false;
+        bool executing = false;
+        bool workRetained = false;
+        bool stopped = false;
+    };
+
+    ServiceProvider::CollaborationContext::Resume
+    ServiceProvider::CollaborationContext::defer()
+    {
+        const auto invocation = m_invocation.lock();
+        if (!invocation) throw std::logic_error("collaboration context has no invocation owner");
+        return invocation->prepareDeferral().resume;
+    }
+
+    ServiceProvider::CollaborationContext::Resume
+    ServiceProvider::CollaborationContext::deferOwnedWork()
+    {
+        const auto invocation = m_invocation.lock();
+        if (!invocation) throw std::logic_error("collaboration context has no invocation owner");
+        return invocation->prepareDeferral(true).resume;
+    }
+
+    std::function<void()>
+    ServiceProvider::CollaborationContext::deferOwnedWork(Continuation next)
+    {
+        const auto invocation = m_invocation.lock();
+        if (!invocation) throw std::logic_error("collaboration context has no invocation owner");
+        auto [resume, anchor, turn] = invocation->prepareDeferral(true);
+        if (!anchor || !anchor->attach(turn,
+                [resume = std::move(resume), next = std::move(next)]() mutable {
+                    (void)resume(std::move(next));
+                })) {
+            throw std::runtime_error("deferred collaboration retired during setup");
+        }
+        return [weak = std::weak_ptr<CollaborationInvocation::OwnedWakeup>(anchor), turn] {
+            if (const auto state = weak.lock()) state->deliver(turn);
+        };
+    }
+
+    std::shared_ptr<void>
+    ServiceProvider::CollaborationContext::retainDeferredWork()
+    {
+        const auto invocation = m_invocation.lock();
+        if (!invocation) throw std::logic_error("collaboration context has no invocation owner");
+        return invocation->retainWork();
+    }
+
+    ServiceProvider::CollaborationContext::WorkRetirement
+    ServiceProvider::CollaborationContext::reserveOwnedWork()
+    {
+        const auto invocation = m_invocation.lock();
+        auto& pool = m_provider.m_handlerPool;
+        if (!invocation || !pool.isCurrentThread()) {
+            throw std::logic_error("collaboration retirement requires its handler worker");
+        }
+        auto reservation = std::make_shared<CollaborationInvocation::RetirementReservation>(
+            pool, invocation->retainWork(false));
+        return [reservation = std::move(reservation)](std::function<void()> release) {
+                reservation->post(std::move(release));
+            };
+    }
+
+    std::function<bool(std::function<void()>)>
+    ServiceProvider::CollaborationContext::makeDependencyCompletionSubmitter()
+    {
+        return makeDependencyCompletionSubmitter(false);
+    }
+
+    bool
+    ServiceProvider::CollaborationContext::usesHandlerForCollaborationCompletions() const noexcept
+    {
+        return m_provider.m_registrationControl->collaborationCompletionsOnHandler;
+    }
+
+    std::function<void()>
+    ServiceProvider::CollaborationContext::attachHandlerWorkSource(BoundedWorkerPool::WorkSource run)
+    {
+        auto source = m_provider.m_handlerPool.attachSource(std::move(run));
+        return [weak = std::weak_ptr<RegistrationControl>(m_provider.m_registrationControl),
+                source = std::move(source)] {
+            const auto control = weak.lock();
+            auto* owner = control ? control->acquireOwner() : nullptr;
+            if (!owner) return;
+            const auto release = [](RegistrationControl* c) { c->releaseOwner(); };
+            std::unique_ptr<RegistrationControl, decltype(release)> borrow(control.get(), release);
+            owner->m_handlerPool.notifySource(source);
+        };
+    }
+
+    std::function<bool(std::function<void()>)>
+    ServiceProvider::CollaborationContext::makeDependencyCompletionSubmitter(bool allowHandler)
+    {
+        return [weak = std::weak_ptr<RegistrationControl>(m_provider.m_registrationControl),
+                allowHandler](
+                std::function<void()> task) {
+            const auto control = weak.lock();
+            auto* const owner = control ? control->acquireOwner() : nullptr;
+            if (!owner) return false;
+            const auto releaseOwner = [](RegistrationControl* c) { c->releaseOwner(); };
+            std::unique_ptr<RegistrationControl, decltype(releaseOwner)>
+                dispatchLease(control.get(), releaseOwner);
+            auto& pool = allowHandler ? owner->collaborationCompletionPool() : owner->m_fetchPool;
+            return pool.post(std::move(task), false);
+        };
+    }
+
+    void
+    ServiceProvider::RegistrationState::markClosed() noexcept
+    {
+        std::vector<std::weak_ptr<CollaborationInvocation>> deferred;
+        {
+            std::lock_guard lock(targetedHandlerMutex);
+            closed.store(true, std::memory_order_release);
+            deferred.swap(deferredCollaborations);
+        }
+        for (const auto& entry : deferred) {
+            if (auto invocation = entry.lock()) invocation->stop();
+        }
+    }
+
+    bool
+    ServiceProvider::RegistrationState::trackDeferredCollaboration(
+        const std::shared_ptr<CollaborationInvocation>& invocation)
+    {
+        std::lock_guard lock(targetedHandlerMutex);
+        constexpr std::size_t MAX_DEFERRED_COLLABORATIONS = 1024;
+        if (closed.load(std::memory_order_relaxed)) return false;
+        deferredCollaborations.erase(std::remove_if(deferredCollaborations.begin(),
+                                                  deferredCollaborations.end(),
+            [](const auto& entry) { return entry.expired(); }), deferredCollaborations.end());
+        if (deferredCollaborations.size() >= MAX_DEFERRED_COLLABORATIONS) return false;
+        deferredCollaborations.emplace_back(invocation);
+        return true;
+    }
+
     bool ServiceProvider::dispatchCollaborationExecutionAsync(
         const ndn::Name& requesterName,
         const ndn::Name& providerName,
@@ -10572,22 +11349,64 @@ namespace ndn_service_framework
                 selectionDigest);
             return true;
         }
-        if (!service->second.allowedRoles.empty() &&
-            !hasProviderCollaborationRolePermission(identity, serviceName,
-                                                    permissionRole, m_authorizations)) {
+        // Authorization mode comes from the registration, not from whether the
+        // local role list happens to be non-empty. BaseService still requires the
+        // service grant, which this branch checks next to the registration
+        // generation and work fence; it simply does not require a synthetic
+        // per-role permission, so a deployment can change which stage or rank a
+        // Provider executes without re-issuing Controller policy.
+        //
+        // The mode alone selects the branch. Keying it on `allowedRoles.empty()`
+        // as well would let an empty list fall into the ControllerRole branch,
+        // where the inner `!empty()` guard skips the role check, and the service
+        // grant would then never be consulted at all.
+        //
+        // Known limitation, unchanged from before this mode existed: under
+        // ControllerRole with an empty role list neither check runs, because the
+        // historical branch only ever consulted the synthetic role permission and
+        // skips it when the list is empty. That combination is an unusual
+        // registration — the DI path always names its roles — so this change keeps
+        // the behaviour rather than altering a contract other collaborations rely
+        // on. It is recorded here so the asymmetry with BaseService is not mistaken
+        // for a deliberate grant.
+        if (service->second.authorization ==
+            CollaborationAuthorization::ControllerRole) {
+            if (!service->second.allowedRoles.empty() &&
+                !hasProviderCollaborationRolePermission(
+                    identity, serviceName, permissionRole, m_authorizations)) {
+                NDN_LOG_WARN("Reject collaboration assignment for "
+                             << serviceName.toUri()
+                             << ": role " << assignment.role
+                             << " is not authorized by provider permission for "
+                             << identity.toUri());
+                publishExecutionFailureOnEventLoop(
+                    requesterName,
+                    providerName,
+                    serviceName,
+                    requestId,
+                    requestMessage,
+                    "Provider lacks controller-authorized collaboration role " +
+                        assignment.role,
+                    selectionDigest);
+                return true;
+            }
+        }
+        else if (!hasProviderPermission(identity, serviceName, m_authorizations)) {
+            // BaseService authorizes on the plain service grant alone. A Provider
+            // the Controller never authorized for this service is still refused
+            // here, before any handler is queued.
             NDN_LOG_WARN("Reject collaboration assignment for "
                          << serviceName.toUri()
-                         << ": role " << assignment.role
-                         << " is not authorized by provider permission for "
-                         << identity.toUri());
+                         << ": provider " << identity.toUri()
+                         << " lacks the base service permission");
             publishExecutionFailureOnEventLoop(
                 requesterName,
                 providerName,
                 serviceName,
                 requestId,
                 requestMessage,
-                "Provider lacks controller-authorized collaboration role " +
-                    assignment.role,
+                "Provider lacks controller-authorized service " +
+                    serviceName.toUri(),
                 selectionDigest);
             return true;
         }
@@ -10683,6 +11502,7 @@ namespace ndn_service_framework
              requestMessage,
              selectionDigest,
              current,
+             registrationState,
              handler,
              callLease = std::move(callLease)](bool ready, std::string error,
                       CollaborationAssignment assignment) mutable {
@@ -10735,6 +11555,7 @@ namespace ndn_service_framework
                      requestMessage,
                      selectionDigest,
                      current,
+                     registrationState,
                      stopping = m_fetchStopping,
                      assignment = std::move(assignment),
                      handler,
@@ -10783,51 +11604,99 @@ namespace ndn_service_framework
                                                        serviceName,
                                                        requestId,
                                                        "collaboration handler running");
+                        const std::weak_ptr<RegistrationControl> registrationControl =
+                            m_registrationControl;
+                        auto finish = [registrationControl, registrationState, stopping, requesterName,
+                                       requestId, serviceName, selectionDigest,
+                                       traceAssignmentFetch](std::string error, bool expired) {
+                            if (stopping->load()) return;
+                            const auto control = registrationControl.lock();
+                            auto* owner = control ? control->acquireOwner() : nullptr;
+                            if (!owner) return;
+                            const auto releaseOwner = [](RegistrationControl* c) {
+                                c->releaseOwner();
+                            };
+                            std::unique_ptr<RegistrationControl, decltype(releaseOwner)>
+                                posting(control.get(), releaseOwner);
+                            boost::asio::post(owner->m_face.getIoContext(),
+                              [registrationControl, registrationState, stopping,
+                               requesterName, requestId, serviceName, selectionDigest,
+                               traceAssignmentFetch, error = std::move(error), expired, releaseOwner] {
+                                if (stopping->load() ||
+                                    (registrationState && registrationState->closed)) return;
+                                const auto control = registrationControl.lock();
+                                auto* owner = control ? control->acquireOwner() : nullptr;
+                                if (!owner) return;
+                                std::unique_ptr<RegistrationControl, decltype(releaseOwner)>
+                                    lease(control.get(), releaseOwner);
+                                if (!error.empty()) {
+                                    const auto status =
+                                        owner->m_providerRequestLifecycleStatuses.find(requestId);
+                                    const bool terminal =
+                                        status != owner->m_providerRequestLifecycleStatuses.end() &&
+                                        (status->second.state ==
+                                            ProviderRequestLifecycleState::RESPONSE_PUBLISHED ||
+                                         status->second.state ==
+                                            ProviderRequestLifecycleState::PROVIDER_REQUEST_EXPIRED);
+                                    const auto lifecycle = owner->getStreamLifecycle(
+                                        ndn::Name(requesterName).append(serviceName).append(requestId));
+                                    const auto selected =
+                                        owner->getSelectionExecutionStatus(selectionDigest);
+                                    if (!terminal &&
+                                        (!selected || selected->state != SelectionExecutionState::Completed) &&
+                                        (!lifecycle || !lifecycle->terminalAuthority()->isTerminal())) {
+                                        NDN_LOG_ERROR(error << " service=" << serviceName.toUri());
+                                        owner->updateSelectionExecutionStatus(
+                                            selectionDigest, expired ? SelectionExecutionState::Expired
+                                                                    : SelectionExecutionState::Failed,
+                                            owner->identity, serviceName, requestId, error);
+                                        if (expired) {
+                                            owner->updateProviderRequestLifecycleState(
+                                                requestId, serviceName,
+                                                ProviderRequestLifecycleState::PROVIDER_REQUEST_EXPIRED,
+                                                "", error, true);
+                                        }
+                                    }
+                                }
+                                else if (traceAssignmentFetch) {
+                                    NDN_LOG_WARN("NDNSF_COLLAB_HANDLER"
+                                                 << " event=run_done"
+                                                 << " requestId=" << requestId.toUri()
+                                                 << " service=" << serviceName.toUri());
+                                }
+                                auto notify = owner->finishCollaborationHandlerOnEventLoop(
+                                    requestId, serviceName, registrationState);
+                                // Call observers in this Face turn after releasing the Provider.
+                                lease.reset();
+                                if (notify) notify();
+                              });
+                        };
                         try {
-                            CollaborationContext ctx(*this,
-                                                     requesterName,
-                                                     requestId,
-                                                     requestMessage,
-                                                     std::move(assignment));
-                            handler(ctx, requestMessage);
-                            if (traceAssignmentFetch) {
-                                NDN_LOG_WARN("NDNSF_COLLAB_HANDLER"
-                                             << " event=run_done"
-                                             << " requestId=" << requestId.toUri()
-                                             << " service=" << serviceName.toUri());
+                            auto deadline = assignment.workDeadline;
+                            auto context = std::make_shared<CollaborationContext>(
+                                *this, requesterName, requestId, requestMessage,
+                                std::move(assignment));
+                            if (requestMessage.hasStreamRequestOptions()) {
+                                const auto now = std::chrono::steady_clock::now();
+                                const auto remaining = context->streamRemainingDeadline();
+                                if (remaining < std::chrono::duration_cast<
+                                        std::chrono::milliseconds>(deadline - now)) {
+                                    deadline = now + remaining;
+                                }
                             }
+                            auto invocation = std::make_shared<CollaborationInvocation>(
+                                std::move(context), registrationControl, registrationState,
+                                std::move(callLease), deadline, current, finish);
+                            invocation->run([&](CollaborationContext& ctx) {
+                                handler(ctx, requestMessage);
+                            });
                         }
                         catch (const std::exception& e) {
-                            NDN_LOG_ERROR("Collaboration handler failed for "
-                                          << serviceName.toUri() << ": " << e.what());
-                            updateSelectionExecutionStatus(
-                                selectionDigest,
-                                SelectionExecutionState::Failed,
-                                identity,
-                                serviceName,
-                                requestId,
-                                std::string("Collaboration handler failed: ") +
-                                    e.what());
+                            finish(std::string("Collaboration handler failed: ") + e.what(), false);
                         }
                         catch (...) {
-                            NDN_LOG_ERROR("Collaboration handler failed for "
-                                          << serviceName.toUri());
-                            updateSelectionExecutionStatus(
-                                selectionDigest,
-                                SelectionExecutionState::Failed,
-                                identity,
-                                serviceName,
-                                requestId,
-                                "Collaboration handler failed");
+                            finish("Collaboration handler failed", false);
                         }
-                        if (stopping->load()) return;
-                        boost::asio::post(m_face.getIoContext(),
-                            [this, stopping, requestId, serviceName] {
-                                if (stopping->load()) return;
-                                updateProviderRequestLifecycleState(
-                                    requestId, serviceName,
-                                    ProviderRequestLifecycleState::EXECUTION_DONE);
-                            });
                     };
 
                 if (handlerThreads == 0) {
@@ -13840,9 +14709,11 @@ namespace ndn_service_framework
         }
         if (authorityLock.owns_lock()) authorityLock.unlock();
         // Face dispatch must not run under the Context authority mutex.
+        std::vector<std::shared_ptr<const ndn::Data>> toSend;
+        toSend.reserve(prepared.size());
         for (const auto& item : prepared) {
             runWithLocalWorkObserver(workObserver, "core-tensor-pending-satisfy", [&] {
-                satisfyPendingImsInterestsLocked(*item.data);
+                collectPendingImsInterestsLocked(*item.data, false, false, toSend);
             });
             NDN_LOG_DEBUG("NDNSF_DI_EXACT_DATA_PUBLISHED"
                           << " requestId=" << requestId.toUri()
@@ -13850,6 +14721,11 @@ namespace ndn_service_framework
                           << " dataName=" << item.data->getName().toUri()
                           << " bytes=" << item.data->getContent().value_size()
                           << " wireBytes=" << item.wireSize);
+        }
+        if (!toSend.empty()) {
+            runWithLocalWorkObserver(workObserver, "core-tensor-pending-satisfy", [&] {
+                enqueueDataOnFace(m_face, toSend);
+            });
         }
         if (metrics != nullptr) {
             if (!prepared.empty()) {
@@ -13924,7 +14800,12 @@ namespace ndn_service_framework
             if (!retain && !findRetainedExactPacket(packet->getName()).first)
                 m_IMS.insert(*packet);
         if (authorityLock.owns_lock()) authorityLock.unlock();
-        for (const auto& packet : originals) satisfyPendingImsInterestsLocked(*packet);
+        std::vector<std::shared_ptr<const ndn::Data>> toSend;
+        toSend.reserve(originals.size());
+        for (const auto& packet : originals) {
+            collectPendingImsInterestsLocked(*packet, false, false, toSend);
+        }
+        enqueueDataOnFace(m_face, toSend);
         if (metrics) {
             metrics->actualDataName = originals.front()->getName().toUri();
             metrics->transportPayloadBytes = payloadBytes;
@@ -13956,7 +14837,47 @@ namespace ndn_service_framework
         std::shared_ptr<std::function<void()>> recovery;
         std::function<void(const char*)> abort;
         std::chrono::steady_clock::time_point deadline;
+        std::mutex readableMutex;
+        bool readable = false;
+        bool readableObserverRegistered = false;
+        std::function<void()> readableObserver;
+
+        void
+        markReadable() noexcept
+        {
+            std::function<void()> observer;
+            {
+                std::lock_guard<std::mutex> lock(readableMutex);
+                readable = true;
+                observer = std::move(readableObserver);
+            }
+            if (observer) {
+                try { observer(); }
+                catch (...) { NDN_LOG_ERROR("exact read readiness notification failed"); }
+            }
+        }
     };
+
+    void
+    ServiceProvider::ExactDataFetchOperation::notifyWhenReadable(
+        std::function<void()> continuation)
+    {
+        if (!m_impl || !continuation) {
+            throw std::invalid_argument("invalid exact read continuation");
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_impl->readableMutex);
+            if (m_impl->readableObserverRegistered) {
+                throw std::logic_error("exact read continuation already registered");
+            }
+            m_impl->readableObserverRegistered = true;
+            if (!m_impl->readable) {
+                m_impl->readableObserver = std::move(continuation);
+                return;
+            }
+        }
+        continuation();
+    }
 
     ServiceProvider::ExactDataFetchOperation::~ExactDataFetchOperation()
     {
@@ -14182,6 +15103,7 @@ namespace ndn_service_framework
             std::promise<std::optional<ExactDataBatchResult>> result;
             operation->result = result.get_future();
             result.set_value(std::nullopt);
+            operation->markReadable();
             if (onReady) {
                 try { onReady(); }
                 catch (...) { NDN_LOG_ERROR("exact read completion notification failed"); }
@@ -14303,6 +15225,7 @@ namespace ndn_service_framework
             std::atomic<bool> publicationConfirmed{false};
             std::atomic<std::size_t> wireBytes{0};
             std::atomic<std::size_t> issuedBarriers{0};
+            std::atomic<std::uint64_t> readinessRenewals{0};
             std::atomic<std::size_t> retainedWireBytes{0};
             std::atomic<std::size_t> peakRetainedWireBytes{0};
             std::size_t maxRetainedWireBytes = 0;
@@ -14431,22 +15354,22 @@ namespace ndn_service_framework
             };
         }
 
-        auto firstReadReported = std::make_shared<std::atomic<bool>>(false);
+        const auto firstReadReported = onFirstReadStarted
+            ? std::make_shared<std::atomic<bool>>(false) : nullptr;
         auto reportFirstRead = [firstReadReported, onFirstReadStarted]
                                (std::exception_ptr error) noexcept {
+            if (!firstReadReported) return;
             bool expected = false;
             if (!firstReadReported->compare_exchange_strong(
                     expected, true, std::memory_order_acq_rel)) {
                 return;
             }
-            if (onFirstReadStarted) {
-                try {
-                    onFirstReadStarted(std::move(error));
-                }
-                catch (...) {
-                    // The callback is a one-shot promise handoff. Its owner
-                    // reports its own failures through that promise.
-                }
+            try {
+                onFirstReadStarted(std::move(error));
+            }
+            catch (...) {
+                // The callback is a one-shot promise handoff. Its owner
+                // reports its own failures through that promise.
             }
         };
         auto cancelPending = [this](ndn::ScopedPendingInterestHandle pending) {
@@ -14492,7 +15415,7 @@ namespace ndn_service_framework
             }
             if (ready.empty()) return;
             try {
-                boost::asio::post(m_face.getIoContext(), [weakOperation, ready] {
+                boost::asio::dispatch(m_face.getIoContext(), [weakOperation, ready] {
                     if (const auto owner = weakOperation.lock()) {
                         for (const auto index : ready) (*owner->expressions[index])();
                     }
@@ -14548,6 +15471,7 @@ namespace ndn_service_framework
             std::vector<ndn::ScopedPendingInterestHandle> pending;
             std::optional<ExactDataBatchResult> result;
             bool completed = false;
+            bool rootReadable = false;
             bool startRecovery = false;
             std::function<void()> retryRecovery;
             const auto recoveryRecord = [&]() -> CollaborationRecoveryMetric* {
@@ -14683,6 +15607,7 @@ namespace ndn_service_framework
                         if (index == 0) {
                             manifest->rootSettled = true;
                             manifest->root.set_value(std::move(content));
+                            rootReadable = true;
                             if (!manifest->read.deferSourceAdmission) {
                                 manifest->resumed = true;
                                 if (manifest->read.pageCount == 0) {
@@ -14910,9 +15835,11 @@ namespace ndn_service_framework
             if (completed && localWorkObserver.owner && localWorkObserver.addCount) {
                 try {
                     for (const auto& [name, value] :
-                         std::array<std::pair<std::string_view, std::uint64_t>, 6>{{
+                         std::array<std::pair<std::string_view, std::uint64_t>, 7>{{
                            {"core.exact-data.batches", 1},
                            {"core.exact-data.peak-inflight.total", state->peakInFlight},
+                           {"core.exact-data.readiness-renewals",
+                            state->readinessRenewals.load(std::memory_order_relaxed)},
                            {"core.exact-data.congestion.losses", state->congestion.losses()},
                            {"core.exact-data.congestion.marks", state->congestion.marks()},
                            {"core.exact-data.congestion.decreases",
@@ -14931,6 +15858,9 @@ namespace ndn_service_framework
                     try { onReady(); }
                     catch (...) { NDN_LOG_ERROR("exact read completion notification failed"); }
                 }
+            }
+            if (completed || rootReadable) {
+                if (const auto owner = weakOperation.lock()) owner->markReadable();
             }
         };
         *advanceRecovery = [this, state, ownedDataNames, recoverMissing,
@@ -15420,8 +16350,13 @@ namespace ndn_service_framework
                                         state->retryQueue.push_back(index);
                                     }
                                 }
-                                if (refresh) (*next)();
-                                else (*refill)();
+                                if (refresh) {
+                                    state->readinessRenewals.fetch_add(1, std::memory_order_relaxed);
+                                    (*next)();
+                                }
+                                else {
+                                    (*refill)();
+                                }
                             }
                         });
                 }
@@ -15429,7 +16364,8 @@ namespace ndn_service_framework
             *express = [this, state, slot, finish, retry, dataName, expectedProducer,
                         requestId, keyScope, interestLifetimeMs, backsOffReadiness,
                         maximumRtoMs, shouldCancel,
-                        reportFirstRead, cancelPending, slotPhase, weakRetry, onValidatedData,
+                        reportFirstRead, observeFirstRead = static_cast<bool>(onFirstReadStarted),
+                        cancelPending, slotPhase, weakRetry, onValidatedData,
                         localWorkObserver, retainOriginalWire, signatureRejected,
                         recoverMissing, hybridKeyBootstrap, inBandRecovery, index] {
                 if (state->completed.load() || slot->completed.load()) {
@@ -15923,17 +16859,22 @@ namespace ndn_service_framework
                     return;
                 }
                 ndn::ScopedPendingInterestHandle previous;
+                bool shouldCancelPrevious = false;
                 {
                     std::lock_guard<std::mutex> lock(state->mutex);
                     if (state->completed.load() || slot->completed.load()) {
                         previous = std::move(pending);
+                        shouldCancelPrevious = true;
                     }
                     else {
                         previous = std::move(slot->pendingInterest);
                         slot->pendingInterest = std::move(pending);
+                        shouldCancelPrevious = attempt > 1;
                     }
                 }
-                cancelPending(std::move(previous));
+                if (shouldCancelPrevious) {
+                    cancelPending(std::move(previous));
+                }
 
                 try {
                     if (awaitsPublication &&
@@ -15980,14 +16921,19 @@ namespace ndn_service_framework
                     // thread. Face::expressInterest() queues its send handler;
                     // this later handler is therefore the dispatch barrier, not
                     // merely evidence that queueing returned successfully.
+                    const bool reportBarrier = observeFirstRead && attempt == 1;
+                    if (!reportBarrier &&
+                        !ndn_cxx_getLogger().isLevelEnabled(ndn::util::LogLevel::TRACE)) {
+                        return;
+                    }
                     boost::asio::post(m_face.getIoContext(),
                         [state, dataName, requestId, keyScope, attempt,
-                         issuedLifetimeMs, reportFirstRead] {
-                            const auto issuedUs = std::chrono::duration_cast<
-                                std::chrono::microseconds>(
-                                std::chrono::system_clock::now().time_since_epoch()).count();
+                         issuedLifetimeMs, reportFirstRead, reportBarrier] {
                             NDN_LOG_TRACE("[NDNSF_TRACE] role=provider event=COLLAB_DATA_INTEREST_ISSUED"
-                                          << " timestamp_us=" << issuedUs
+                                          << " timestamp_us=" << std::chrono::duration_cast<
+                                              std::chrono::microseconds>(
+                                                std::chrono::system_clock::now()
+                                                  .time_since_epoch()).count()
                                           << " steady_ns=" << std::chrono::duration_cast<
                                               std::chrono::nanoseconds>(
                                                 std::chrono::steady_clock::now()
@@ -15997,7 +16943,7 @@ namespace ndn_service_framework
                                           << " dataName=" << dataName.toUri()
                                           << " attempt=" << attempt
                                           << " lifetimeMs=" << issuedLifetimeMs);
-                            if (attempt == 1 && state->issuedBarriers.fetch_add(
+                            if (reportBarrier && state->issuedBarriers.fetch_add(
                                     1, std::memory_order_relaxed) + 1 == state->initialWindowSize) {
                                 reportFirstRead(nullptr);
                             }
@@ -17761,17 +18707,44 @@ namespace ndn_service_framework
             const bool traceAssignmentFetch =
                 isTruthyEnv("NDNSF_COLLAB_ASSIGNMENT_FETCH_TRACE");
             const auto stopping = m_fetchStopping;
-            const bool queued = m_fetchPool.post(
-                [this,
-                 stopping,
-                 state,
-                 finishIfReady,
-                 serviceName,
-                 dataName,
-                 readMode,
-                 traceAssignmentFetch,
-                 onPlaintext = std::move(onPlaintext)]() mutable {
+            const bool queued = startCollaborationPreparationRead(
+                dataName, serviceName, state->fence, readMode,
+                [state, stopping, finishIfReady, dataName, traceAssignmentFetch,
+                 onPlaintext = std::move(onPlaintext)](LargeDataFetchResult result) mutable {
                     if (stopping->load()) return;
+                    if (result.success && !state->fence.current()) {
+                        result.success = false;
+                        result.plaintext.clear();
+                        result.errorMessage = "collaboration completion authority or deadline expired";
+                    }
+                    if (result.success) {
+                        if (traceAssignmentFetch) {
+                            NDN_LOG_WARN("NDNSF_COLLAB_ASSIGNMENT_FETCH"
+                                         << " event=done"
+                                         << " requestId=" << state->requestId.toUri()
+                                         << " role=" << state->assignment.role
+                                         << " dataName=" << dataName.toUri()
+                                         << " bytes=" << result.plaintext.size());
+                        }
+                        onPlaintext(std::move(result.plaintext));
+                    }
+                    else {
+                        state->failed = true;
+                        if (!state->error.empty()) state->error += "; ";
+                        state->error += dataName.toUri() + ": " + result.errorMessage;
+                        if (traceAssignmentFetch) {
+                            NDN_LOG_WARN("NDNSF_COLLAB_ASSIGNMENT_FETCH"
+                                         << " event=error"
+                                         << " requestId=" << state->requestId.toUri()
+                                         << " role=" << state->assignment.role
+                                         << " dataName=" << dataName.toUri()
+                                         << " error=\"" << result.errorMessage << "\"");
+                        }
+                    }
+                    if (state->pending > 0) --state->pending;
+                    finishIfReady();
+                },
+                [state, dataName, serviceName, traceAssignmentFetch] {
                     if (traceAssignmentFetch) {
                         NDN_LOG_WARN("NDNSF_COLLAB_ASSIGNMENT_FETCH"
                                      << " event=start"
@@ -17780,71 +18753,6 @@ namespace ndn_service_framework
                                      << " service=" << serviceName
                                      << " dataName=" << dataName.toUri());
                     }
-                    LargeDataFetchResult result;
-                    try {
-                        if (state->fence.current()) {
-                            result = fetchAndDecryptLargeDataUntil(
-                                dataName, serviceName, state->fence.deadline,
-                                state->fence.current, readMode);
-                        }
-                        else {
-                            result.errorMessage = "collaboration fetch authority or deadline expired";
-                        }
-                    }
-                    catch (const std::exception& error) {
-                        result.errorMessage = error.what();
-                    }
-                    catch (...) {
-                        result.errorMessage = "unknown collaboration assignment fetch error";
-                    }
-                    boost::asio::post(m_face.getIoContext(),
-                        [state, stopping,
-                         finishIfReady,
-                         dataName,
-                         traceAssignmentFetch,
-                         onPlaintext = std::move(onPlaintext),
-                         result = std::move(result)]() mutable {
-                            if (stopping->load()) return;
-                            if (result.success && !state->fence.current()) {
-                                result.success = false;
-                                result.plaintext.clear();
-                                result.errorMessage = "collaboration completion authority or deadline expired";
-                            }
-                            if (result.success) {
-                                if (traceAssignmentFetch) {
-                                    NDN_LOG_WARN("NDNSF_COLLAB_ASSIGNMENT_FETCH"
-                                                 << " event=done"
-                                                 << " requestId=" << state->requestId.toUri()
-                                                 << " role=" << state->assignment.role
-                                                 << " dataName=" << dataName.toUri()
-                                                 << " bytes=" << result.plaintext.size());
-                                }
-                                onPlaintext(std::move(result.plaintext));
-                                if (state->pending > 0) {
-                                    --state->pending;
-                                }
-                                finishIfReady();
-                                return;
-                            }
-                            state->failed = true;
-                    if (!state->error.empty()) {
-                                state->error += "; ";
-                            }
-                            state->error += dataName.toUri() + ": " +
-                                            result.errorMessage;
-                            if (traceAssignmentFetch) {
-                                NDN_LOG_WARN("NDNSF_COLLAB_ASSIGNMENT_FETCH"
-                                             << " event=error"
-                                             << " requestId=" << state->requestId.toUri()
-                                             << " role=" << state->assignment.role
-                                             << " dataName=" << dataName.toUri()
-                                             << " error=\"" << result.errorMessage << "\"");
-                            }
-                            if (state->pending > 0) {
-                                --state->pending;
-                            }
-                            finishIfReady();
-                        });
                 });
             if (!queued) {
                 state->failed = true;
@@ -18047,73 +18955,45 @@ namespace ndn_service_framework
         // Fetching them through NAC-ABE Consumer::consume races the assignment
         // prefetch and attempts to decode HybridMessageEnvelope (TLV 172) as
         // NAC encrypted content (TLV 602), which can terminate the Face loop.
-        // Use the same hybrid large-data path as assignment prefetch, off the
-        // event-loop thread because that path waits for asynchronous fetches.
         const auto stopping = m_fetchStopping;
         const auto fence = makeCollaborationWorkFence(
             ndn::Name(), requestId, serviceName, getControllerVersion(serviceName));
-        const bool queued = m_fetchPool.post([this, stopping, fence, keyDataName, serviceName, requestId, keyScope,
-                     fetchKey]() mutable {
-            if (stopping->load()) return;
-            LargeDataFetchResult result;
-            try {
-                if (fence.current()) {
-                    result = fetchAndDecryptLargeDataUntil(
-                        keyDataName, serviceName.toUri(), fence.deadline, fence.current);
-                }
-                else {
-                    result.errorMessage = "collaboration scope key authority or deadline expired";
-                }
-            }
-            catch (const std::exception& e) {
-                result.success = false;
-                result.errorMessage = e.what();
-            }
-            catch (...) {
-                result.success = false;
-                result.errorMessage = "unknown collaboration scope key fetch error";
-            }
-
-            boost::asio::post(m_face.getIoContext(),
-                [this, stopping, fence, requestId, keyScope, fetchKey,
-                 result = std::move(result)]() mutable {
-                    if (stopping->load()) return;
-                    const bool current = fence.current();
-                    std::vector<PendingEncryptedCollaborationData> pending;
-                    {
-                        std::lock_guard<std::mutex> lock(m_collaborationMutex);
-                        m_collaborationScopeKeyFetchesInFlight.erase(fetchKey);
-                        if (!result.success || !current) {
-                            NDN_LOG_ERROR("Failed to fetch collaboration scope key for "
-                                          << requestId.toUri()
-                                          << " scope=" << keyScope
-                                          << ": " << result.errorMessage);
-                            return;
-                        }
-                        if (result.plaintext.size() !=
-                            HybridMessageCrypto::MESSAGE_KEY_SIZE) {
-                            NDN_LOG_ERROR("Fetched invalid collaboration scope key for "
-                                          << requestId.toUri()
-                                          << " scope=" << keyScope);
-                            return;
-                        }
-                        m_collaborationScopeKeysByRequest[requestId][keyScope] =
-                            std::move(result.plaintext);
-                        auto pendingIt =
-                            m_pendingEncryptedCollaborationData.find(requestId);
-                        if (pendingIt != m_pendingEncryptedCollaborationData.end()) {
-                            pending = std::move(pendingIt->second);
-                            m_pendingEncryptedCollaborationData.erase(pendingIt);
-                        }
+        const bool queued = startCollaborationPreparationRead(
+            keyDataName, serviceName.toUri(), fence, DataNameReadMode::StrictCanonical,
+            [this, stopping, fence, requestId, keyScope, fetchKey](LargeDataFetchResult result) {
+                if (stopping->load()) return;
+                const bool current = fence.current();
+                std::vector<PendingEncryptedCollaborationData> pending;
+                {
+                    std::lock_guard<std::mutex> lock(m_collaborationMutex);
+                    m_collaborationScopeKeyFetchesInFlight.erase(fetchKey);
+                    if (!result.success || !current) {
+                        NDN_LOG_ERROR("Failed to fetch collaboration scope key for "
+                                      << requestId.toUri()
+                                      << " scope=" << keyScope
+                                      << ": " << result.errorMessage);
+                        return;
                     }
-                    for (const auto& item : pending) {
-                        decryptCollaborationDataOrQueue(item.dataName,
-                                                        item.requestId,
-                                                        item.producer,
-                                                        item.message);
+                    if (result.plaintext.size() != HybridMessageCrypto::MESSAGE_KEY_SIZE) {
+                        NDN_LOG_ERROR("Fetched invalid collaboration scope key for "
+                                      << requestId.toUri() << " scope=" << keyScope);
+                        return;
                     }
-                });
-        });
+                    m_collaborationScopeKeysByRequest[requestId][keyScope] =
+                        std::move(result.plaintext);
+                    auto pendingIt = m_pendingEncryptedCollaborationData.find(requestId);
+                    if (pendingIt != m_pendingEncryptedCollaborationData.end()) {
+                        pending = std::move(pendingIt->second);
+                        m_pendingEncryptedCollaborationData.erase(pendingIt);
+                    }
+                }
+                for (const auto& item : pending) {
+                    decryptCollaborationDataOrQueue(item.dataName,
+                                                    item.requestId,
+                                                    item.producer,
+                                                    item.message);
+                }
+            });
         if (!queued) {
             std::lock_guard<std::mutex> lock(m_collaborationMutex);
             m_collaborationScopeKeyFetchesInFlight.erase(fetchKey);
@@ -21206,11 +22086,13 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                       << " pending=" << m_pendingImsInterestCount);
     }
 
-    void ServiceProvider::satisfyPendingImsInterestsLocked(const ndn::Data& insertedData,
-                                                              bool ownedStreamEvent,
-                                                              bool matchFullName)
+    void ServiceProvider::collectPendingImsInterestsLocked(
+        const ndn::Data& insertedData,
+        bool ownedStreamEvent,
+        bool matchFullName,
+        std::vector<std::shared_ptr<const ndn::Data>>& toSend)
     {
-        std::vector<std::shared_ptr<const ndn::Data>> toSend;
+        bool matchedThisData = false;
         const auto now = ndn::time::steady_clock::now();
         const bool timingEnabled = isTruthyEnv("NDNSF_PENDING_IMS_TIMING");
 
@@ -21242,7 +22124,8 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
             // One Data on this Face satisfies all matching NFD PIT entries.
             // Readiness renewals must not turn one publication into a burst
             // of identical packets; still retire every matching waiter below.
-            if (toSend.empty()) {
+            if (!matchedThisData) {
+                matchedThisData = true;
                 toSend.emplace_back(std::make_shared<const ndn::Data>(insertedData));
             }
             return true;
@@ -21295,6 +22178,14 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
         if (m_pendingImsInterestCount == 0) {
             m_pendingImsInsertionOrder.clear();
         }
+    }
+
+    void ServiceProvider::satisfyPendingImsInterestsLocked(const ndn::Data& insertedData,
+                                                              bool ownedStreamEvent,
+                                                              bool matchFullName)
+    {
+        std::vector<std::shared_ptr<const ndn::Data>> toSend;
+        collectPendingImsInterestsLocked(insertedData, ownedStreamEvent, matchFullName, toSend);
         enqueueDataOnFace(m_face, toSend);
     }
 
@@ -21519,6 +22410,585 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
             std::move(current), readMode, {});
     }
 
+    namespace
+    {
+    // Owns the two existing protected body transports and their Face cleanup.
+    // A caller may await the callback or resume on an application executor.
+    class ProtectedBlobBodyRead : public std::enable_shared_from_this<ProtectedBlobBodyRead>
+    {
+    public:
+      using Clock = std::chrono::steady_clock;
+      using Completion = std::function<void(std::string, ndn::ConstBufferPtr)>;
+
+      struct Input
+      {
+        ndn::Name encryptedDataName;
+        ndn::Name producer;
+        std::shared_ptr<MessageValidator> validator;
+        std::optional<ProtectedBlobManifest> manifest;
+        std::shared_ptr<std::atomic<bool>> stopping;
+        std::function<bool()> current;
+        Clock::time_point deadline;
+        int interestLifetimeMs;
+        int fetchTimeoutMs;
+        bool explicitProducerBound;
+        bool requireInputManifests;
+      };
+
+      static void
+      start(ndn::Face& face, Input input, Completion completion)
+      {
+        auto read = std::shared_ptr<ProtectedBlobBodyRead>(
+          new ProtectedBlobBodyRead(face, std::move(input), std::move(completion)));
+        boost::asio::post(face.getIoContext(), [read] { read->begin(); });
+      }
+
+    private:
+      ProtectedBlobBodyRead(ndn::Face& face, Input input, Completion completion)
+        : m_face(face)
+        , m_timer(face.getIoContext())
+        , m_input(std::move(input))
+        , m_completion(std::move(completion))
+      {
+      }
+
+      bool
+      isCurrent() const
+      {
+        return !m_input.stopping->load() && Clock::now() < m_input.deadline &&
+               (!m_input.current || m_input.current());
+      }
+
+      void
+      watch()
+      {
+        m_timer.expires_at(std::min(m_input.deadline, Clock::now() + std::chrono::milliseconds(20)));
+        m_timer.async_wait([self = shared_from_this()] (const boost::system::error_code& error) {
+          if (error || !self->m_completion) return;
+          if (self->isCurrent()) {
+            self->watch();
+          }
+          else {
+            self->finish("canonical body fetch timed out");
+          }
+        });
+      }
+
+      void
+      finish(std::string error, ndn::ConstBufferPtr body = {})
+      {
+        if (!m_completion) return;
+        if (error.empty() && !isCurrent()) {
+          error = "canonical body fetch timed out";
+          body.reset();
+        }
+        auto completion = std::move(m_completion);
+        boost::system::error_code timerError;
+        m_timer.cancel(timerError);
+        boost::asio::post(m_face.getIoContext(),
+          [self = shared_from_this(), completion = std::move(completion),
+           error = std::move(error), body = std::move(body)] () mutable {
+            if (self->m_fetcher) self->m_fetcher->stop();
+            if (self->m_manifestFetcher) self->m_manifestFetcher->stop();
+            self->m_fetcher.reset();
+            self->m_manifestFetcher.reset();
+            // SegmentFetcher::stop posts release of its self ownership.
+            boost::asio::post(self->m_face.getIoContext(),
+              [completion = std::move(completion), error = std::move(error),
+               body = std::move(body)] () mutable {
+                completion(std::move(error), std::move(body));
+              });
+          });
+      }
+
+      void
+      begin()
+      {
+        if (!isCurrent()) {
+          finish("canonical body fetch timed out");
+          return;
+        }
+        const auto& encryptedDataName = m_input.encryptedDataName;
+        const auto& producer = m_input.producer;
+        const auto& dataValidator = m_input.validator;
+        const auto& expectedManifest = m_input.manifest;
+        const auto& stopping = m_input.stopping;
+        const auto& current = m_input.current;
+        const auto overallDeadline = m_input.deadline;
+        const auto interestLifetimeMs = m_input.interestLifetimeMs;
+        const auto fetchTimeoutMs = m_input.fetchTimeoutMs;
+        const auto requireInputManifests = m_input.requireInputManifests;
+        const auto explicitProducerBound = m_input.explicitProducerBound;
+        const auto finish = [weak = weak_from_this()] (std::string error,
+                                                     ndn::ConstBufferPtr body = {}) {
+          if (const auto read = weak.lock()) read->finish(std::move(error), std::move(body));
+        };
+        watch();
+        ndn::Interest interest(encryptedDataName);
+        interest.setCanBePrefix(true);
+        interest.setMustBeFresh(true);
+        interest.setInterestLifetime(ndn::time::milliseconds(interestLifetimeMs));
+        try {
+            if (requireInputManifests && expectedManifest && expectedManifest->segmentCount > 1) {
+                const auto descriptor = *expectedManifest;
+                if (descriptor.envelopeBytes > (1ULL << 30))
+                    throw std::length_error("signed input envelope exceeds receive bound");
+                const auto groupAt = [descriptor](uint32_t index)
+                    -> std::optional<detail::SegmentManifestFetch::Group> {
+                    const auto group = descriptor.segmentManifestGroup(index);
+                    if (!group) return std::nullopt;
+                    return detail::SegmentManifestFetch::Group{group->scope,
+                        {group->sourceCount,
+                         uint64_t(group->sourceCount + 33) * ndn::MAX_NDN_PACKET_SIZE,
+                         group->sourceCount}};
+                };
+                const auto bytes = std::make_shared<ndn::Buffer>();
+                bytes->reserve(descriptor.envelopeBytes);
+                const auto consume = [bytes, descriptor, stopping, current, overallDeadline](
+                    const ndn::Block& content) {
+                    if (stopping->load() || (current && !current()) ||
+                        std::chrono::steady_clock::now() >= overallDeadline)
+                        throw std::runtime_error("signed input authority or deadline expired");
+                    if (content.value_size() == 0 ||
+                        content.value_size() > descriptor.envelopeBytes - bytes->size())
+                        throw std::length_error("signed input exceeds declared envelope");
+                    bytes->insert(bytes->end(), content.value(), content.value() + content.value_size());
+                };
+                const auto finishManifest = [finish, bytes, descriptor](
+                    std::string error, uint32_t roots, uint64_t members) {
+                    if (error.empty() && bytes->size() != descriptor.envelopeBytes)
+                        error = "signed input envelope is incomplete";
+                    if (error.empty()) {
+                        NDN_LOG_INFO("NDNSF_PROTECTED_INPUT_MANIFEST_VERIFIED name="
+                            << descriptor.dataPrefix << " certificate_validations=" << roots
+                            << " hash_verified_members=" << members);
+                    }
+                    finish(std::move(error), bytes);
+                };
+                m_manifestFetcher = std::make_shared<detail::SegmentManifestFetch>(
+                    m_face, dataValidator, ndn::time::milliseconds(interestLifetimeMs),
+                    8, groupAt, consume, finishManifest);
+                const auto active = m_manifestFetcher;
+                active->start();
+                return;
+            }
+            ndn::SegmentFetcher::Options options;
+            options.probeLatestVersion = false;
+            options.useConstantCwnd = true;
+            options.initCwnd = static_cast<double>(
+                std::max(1, intEnvOrDefault("NDNSF_REQUEST_LARGE_FETCH_INIT_CWND", 8)));
+            options.maxTimeout = ndn::time::milliseconds(std::max<int64_t>(1,
+                std::min<int64_t>(std::min(10000, fetchTimeoutMs),
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        overallDeadline - std::chrono::steady_clock::now()).count())));
+            options.interestLifetime = ndn::time::milliseconds(interestLifetimeMs);
+            auto transportValidator = dataValidator;
+            auto fetcher = ndn::SegmentFetcher::start(m_face, interest,
+                transportValidator->getConfiguredValidatorForSegmentFetcher(), options);
+            m_fetcher = fetcher;
+            const auto weakFetcher = std::weak_ptr<ndn::SegmentFetcher>(fetcher);
+            const auto expectedProducer = producer;
+            fetcher->afterSegmentValidated.connect(
+                [expectedManifest, expectedProducer, transportValidator, weakFetcher, finish,
+                 encryptedDataName, explicitProducerBound](const ndn::Data& data) {
+                bool valid = !expectedProducer.empty() &&
+                    transportValidator->isProducerSignerAuthorized(data, expectedProducer);
+                if (valid && explicitProducerBound) {
+                    valid = encryptedDataName.isPrefixOf(data.getName()) &&
+                        data.getName().size() == encryptedDataName.size() + 1 &&
+                        data.getName().at(-1).isSegment();
+                }
+                if (valid && expectedManifest) {
+                    const auto& manifest = *expectedManifest;
+                    try {
+                        manifest.validateSigner(data);
+                        valid = data.getName().size() == manifest.dataPrefix.size() + 1 &&
+                            manifest.dataPrefix.isPrefixOf(data.getName()) && data.getName().get(-1).isSegment();
+                    }
+                    catch (const std::exception&) { valid = false; }
+                    if (valid) {
+                        const auto segment = data.getName().get(-1).toSegment();
+                        valid = segment < manifest.segmentCount && data.getFinalBlock() &&
+                            *data.getFinalBlock() == ndn::name::Component::fromSegment(manifest.segmentCount - 1);
+                        if (valid) {
+                            const auto length = std::min<std::uint64_t>(manifest.segmentBytes,
+                                manifest.envelopeBytes - segment * manifest.segmentBytes);
+                            valid = data.getContent().value_size() == length;
+                        }
+                    }
+                }
+                if (!valid) {
+                    finish("segment Producer signature or manifest geometry mismatch");
+                    if (const auto active = weakFetcher.lock()) active->stop();
+                }
+            });
+            fetcher->onComplete.connect(
+                [finish, transportValidator, expectedManifest](ndn::ConstBufferPtr buffer) {
+                if (expectedManifest && (!buffer || buffer->size() != expectedManifest->envelopeBytes))
+                    finish("manifest encrypted envelope size mismatch");
+                else finish({}, std::move(buffer));
+            });
+            fetcher->onError.connect(
+                [finish, transportValidator](uint32_t code, const std::string& reason) {
+                finish("SegmentFetcher error " + std::to_string(code) + ": " + reason);
+            });
+        }
+        catch (const std::exception& error) {
+            finish(std::string("large-data fetch/decrypt failed: ") + error.what());
+        }
+      }
+
+      ndn::Face& m_face;
+      boost::asio::steady_timer m_timer;
+      Input m_input;
+      Completion m_completion;
+      std::shared_ptr<ndn::SegmentFetcher> m_fetcher;
+      std::shared_ptr<detail::SegmentManifestFetch> m_manifestFetcher;
+    };
+
+    struct ProtectedBodyKey
+    {
+      explicit ProtectedBodyKey(const ndn::Buffer& key)
+        : bytes(key)
+      {
+      }
+
+      ~ProtectedBodyKey()
+      {
+        if (!bytes.empty()) OPENSSL_cleanse(bytes.data(), bytes.size());
+      }
+
+      ndn::Buffer bytes;
+    };
+
+    class DeferredProtectedBodyKey : public std::enable_shared_from_this<DeferredProtectedBodyKey>
+    {
+    public:
+      using Key = std::shared_ptr<const ProtectedBodyKey>;
+      using Completion = std::function<void(Key, std::string)>;
+
+      DeferredProtectedBodyKey(boost::asio::io_context& io,
+                               std::chrono::steady_clock::time_point deadline,
+                               std::function<bool()> current, std::string timeoutError,
+                               Completion completion)
+        : m_timer(io)
+        , m_deadline(deadline)
+        , m_current(std::move(current))
+        , m_timeoutError(std::move(timeoutError))
+        , m_completion(std::move(completion))
+      {
+      }
+
+      void
+      start()
+      {
+        boost::asio::post(m_timer.get_executor(), [self = shared_from_this()] { self->watch(); });
+      }
+
+      void
+      complete(Key key, std::string error)
+      {
+        boost::asio::post(m_timer.get_executor(),
+          [self = shared_from_this(), key = std::move(key), error = std::move(error)]() mutable {
+            self->settle(std::move(key), std::move(error));
+          });
+      }
+
+    private:
+      void
+      watch()
+      {
+        if (!m_completion) return;
+        if (!m_current()) {
+          settle({}, m_timeoutError);
+          return;
+        }
+        m_timer.expires_at(std::min(m_deadline, std::chrono::steady_clock::now() +
+                                                std::chrono::milliseconds(20)));
+        m_timer.async_wait([self = shared_from_this()](const boost::system::error_code& error) {
+          if (!error) self->watch();
+        });
+      }
+
+      void
+      settle(Key key, std::string error)
+      {
+        if (!m_completion) return;
+        auto completion = std::move(m_completion);
+        boost::system::error_code timerError;
+        m_timer.cancel(timerError);
+        if (!m_current()) {
+          key.reset();
+          error = m_timeoutError;
+        }
+        completion(std::move(key), std::move(error));
+      }
+
+      boost::asio::steady_timer m_timer;
+      std::chrono::steady_clock::time_point m_deadline;
+      std::function<bool()> m_current;
+      std::string m_timeoutError;
+      Completion m_completion;
+    };
+    } // namespace
+
+    std::function<bool()>
+    ServiceProvider::retainPreparationReadAuthority(std::function<bool()> current)
+    {
+        return [control = m_registrationControl, current = std::move(current)] {
+            if (!control->acquireOwner()) return false;
+            const auto lease = ndn::make_scope_exit([&] { control->releaseOwner(); });
+            return !current || current();
+        };
+    }
+
+    void
+    ServiceProvider::startLargeDataMessageKeyRead(
+        const ndn::Name& producer, const std::string& serviceName,
+        std::shared_ptr<const HybridMessageEnvelope> envelope, bool explicitProducerBound,
+        std::shared_ptr<const HybridMessageKeyOriginals> authenticatedKeys,
+        std::function<bool()> current, std::function<void(const ndn::Buffer&)> onKey,
+        std::function<void(std::string)> onError, std::function<void()> onUnwrap)
+    {
+        boost::asio::post(m_face.getIoContext(),
+            [control = m_registrationControl, producer, serviceName, envelope = std::move(envelope),
+             explicitProducerBound, authenticatedKeys = std::move(authenticatedKeys),
+             current = std::move(current), onKey = std::move(onKey),
+             onError = std::move(onError), onUnwrap = std::move(onUnwrap)]() mutable {
+                if (!current()) {
+                    onError("hybrid MessageKey read canceled");
+                    return;
+                }
+                auto* owner = control->acquireOwner();
+                if (!owner) {
+                    onError("hybrid MessageKey read canceled");
+                    return;
+                }
+                const auto lease = ndn::make_scope_exit([&] { control->releaseOwner(); });
+                const auto keyDataName = makeHybridMessageKeyDataName(ndn::Name(serviceName), producer,
+                    makeAbeServiceAttribute(ndn::Name(serviceName), "SERVICE"), envelope->getEpochId());
+                const auto validator = owner->validator;
+                const auto authorize = [validator, producer](const ndn::Data& data) {
+                    return validator->isProducerSignerAuthorized(data, producer);
+                };
+                auto acceptKey = [control, current, serviceName, envelope, onKey](
+                    const ndn::Buffer& unwrappedKey) {
+                    if (!current()) return;
+                    auto* owner = control->acquireOwner();
+                    if (!owner) return;
+                    const auto lease = ndn::make_scope_exit([&] { control->releaseOwner(); });
+                    owner->m_hybridMessageCrypto.cacheReceiveKey(serviceName, envelope->getKeyId(),
+                        envelope->getEpochId(), unwrappedKey);
+                    onKey(unwrappedKey);
+                };
+                const auto reject = [onError, keyDataName](const std::string& reason) {
+                    onError("hybrid MessageKey fetch failed " + keyDataName.toUri() + ": " + reason);
+                };
+                try {
+                    if (envelope->hasWrappedMessageKey() && !explicitProducerBound) {
+                        if (onUnwrap) onUnwrap();
+                        owner->activeNacConsumer().consume(
+                            keyDataName, makeNacInlineContentBlock(envelope->getWrappedMessageKey()),
+                            acceptKey, [onError](const std::string& error) {
+                                onError("hybrid MessageKey unwrap failed: " + error);
+                            });
+                        return;
+                    }
+                    if (authenticatedKeys) {
+                        for (const auto& packet : authenticatedKeys->wrappedPackets) {
+                            if (!packet || !authorize(*packet))
+                                throw std::runtime_error("Core wrapper Producer authority rejected");
+                        }
+                        auto decoded = decodeVerifiedHybridMessageKeyPackets(
+                            keyDataName, authenticatedKeys->wrappedPackets);
+                        decoded.second.parse();
+                        const ndn::Name ckRoot(decoded.second.get(ndn::tlv::Name));
+                        const auto& keys = authenticatedKeys->ckPackets;
+                        if (!detail::isNacCkLocator(ckRoot, producer) ||
+                            keys.empty() || !keys.front() || keys.front()->getName().empty() ||
+                            keys.front()->getName().getPrefix(-1) != ckRoot)
+                            throw std::runtime_error("Core original CK locator mismatch");
+                        auto inputLease = owner->m_nacConsumerTransport->provide(keys, current);
+                        if (onUnwrap) onUnwrap();
+                        owner->activeNacConsumer().consumeWithCkAuthorization(
+                            decoded.first, decoded.second, producer, authorize, current,
+                            [acceptKey, inputLease, authenticatedKeys](const ndn::Buffer& key) {
+                                acceptKey(key);
+                            },
+                            [reject, inputLease, authenticatedKeys](const std::string& error) {
+                                reject(error);
+                            });
+                        return;
+                    }
+                    // The wrapper can still be canceling Interests as the Provider retires.
+                    fetchHybridMessageKeyWrapper(owner->m_face,
+                        validator->getConfiguredValidatorForSegmentFetcher(),
+                        keyDataName, authorize,
+                        [control, current, producer, authorize, acceptKey, reject, onUnwrap,
+                         explicitProducerBound](
+                            const ndn::Name& object, const ndn::Block& cipher) {
+                            if (!current()) {
+                                reject("hybrid MessageKey read canceled");
+                                return;
+                            }
+                            auto* owner = control->acquireOwner();
+                            if (!owner) {
+                                reject("hybrid MessageKey read canceled");
+                                return;
+                            }
+                            const auto lease = ndn::make_scope_exit([&] { control->releaseOwner(); });
+                            try {
+                                if (onUnwrap) onUnwrap();
+                                if (explicitProducerBound) {
+                                    owner->activeNacConsumer().consumeWithCkAuthorization(
+                                        object, cipher, producer, authorize, current, acceptKey, reject);
+                                }
+                                else {
+                                    owner->activeNacConsumer().consume(object, cipher, acceptKey, reject);
+                                }
+                            }
+                            catch (const std::exception& error) { reject(error.what()); }
+                        }, reject, current);
+                }
+                catch (const std::exception& error) { reject(error.what()); }
+            });
+    }
+
+    bool
+    ServiceProvider::startCollaborationPreparationRead(
+        ndn::Name dataName, std::string serviceName, CollaborationWorkFence fence,
+        DataNameReadMode readMode, PreparationReadCompletion complete, std::function<void()> started)
+    {
+        auto control = m_registrationControl;
+        auto* faceIo = &m_face.getIoContext();
+        auto finish = [weak = std::weak_ptr<RegistrationControl>(control), faceIo,
+                       complete = std::move(complete)](LargeDataFetchResult result) {
+            boost::asio::post(*faceIo, [weak, complete, result = std::move(result)]() mutable {
+                const auto control = weak.lock();
+                auto* owner = control ? control->acquireOwner() : nullptr;
+                if (!owner) return;
+                {
+                    const auto lease = ndn::make_scope_exit([&] { control->releaseOwner(); });
+                    {
+                        std::lock_guard lock(control->preparationReadMutex);
+                        --control->activePreparationReads;
+                    }
+                    owner->startQueuedCollaborationPreparationReads();
+                }
+                complete(std::move(result));
+            });
+        };
+        {
+            std::lock_guard lock(control->preparationReadMutex);
+            if (m_fetchStopping->load() || m_fetchPool.getThreadCount() == 0 ||
+                control->preparationReads.size() >= COLLABORATION_FETCH_CAPACITY) {
+                return false;
+            }
+            control->preparationReads.emplace_back(
+              [this, dataName = std::move(dataName), serviceName = std::move(serviceName),
+               fence = std::move(fence), readMode, finish, started = std::move(started)]() mutable {
+                const auto fetchTimeoutMs = std::max(
+                    100, intEnvOrDefault("NDNSF_REQUEST_LARGE_FETCH_TIMEOUT_MS", 30000));
+                fence.deadline = std::min(fence.deadline, std::chrono::steady_clock::now() +
+                                          std::chrono::milliseconds(fetchTimeoutMs));
+                auto dispatch = [dataName, serviceName, fence, readMode, finish](
+                    ServiceProvider& owner, ndn::ConstBufferPtr body = {}) {
+                    auto& pool = body ? owner.collaborationCompletionPool() : owner.m_fetchPool;
+                    if (pool.post(
+                        [owner = &owner, dataName, serviceName, fence, readMode, finish,
+                         body = std::move(body)]() mutable {
+                            LargeDataFetchResult result;
+                            try {
+                                if (fence.current()) {
+                                    auto onReady = body ? PreparationReadCompletion(finish) :
+                                                         PreparationReadCompletion{};
+                                    auto read = owner->readLargeDataUntil(
+                                        dataName, serviceName, fence.deadline, fence.current,
+                                        readMode, ndn::Name(), nullptr, {}, nullptr, {}, nullptr,
+                                        std::move(body), std::move(onReady));
+                                    if (!read) return;
+                                    result = std::move(*read);
+                                }
+                                else {
+                                    result.errorMessage = "collaboration fetch authority or deadline expired";
+                                }
+                            }
+                            catch (const std::exception& error) {
+                                result.errorMessage = error.what();
+                            }
+                            catch (...) {
+                                result.errorMessage = "unknown collaboration preparation fetch error";
+                            }
+                            finish(std::move(result));
+                        })) return;
+                    LargeDataFetchResult result;
+                    result.errorMessage = "collaboration fetch queue is full";
+                    finish(std::move(result));
+                };
+                try {
+                    if (started) started();
+                    const auto producer = ProtectedBlobManifest::inferDataProducer(dataName, readMode);
+                    const bool manifestBody = dataName.size() >= 3 &&
+                        dataName[-3] == ndn::name::Component("rep");
+                    if (!producer || manifestBody || !validator ||
+                        ProtectedBlobManifest::inferProducer(dataName, readMode) ||
+                        readMode != DataNameReadMode::StrictCanonical) {
+                        dispatch(*this);
+                        return;
+                    }
+                    const int interestLifetimeMs = std::max(50, std::min(4000, fetchTimeoutMs));
+                    ProtectedBlobBodyRead::start(m_face,
+                        {dataName, *producer, validator, std::nullopt, m_fetchStopping,
+                         retainPreparationReadAuthority(fence.current), fence.deadline,
+                         interestLifetimeMs, fetchTimeoutMs, false, false},
+                        [weak = std::weak_ptr<RegistrationControl>(m_registrationControl),
+                         dispatch = std::move(dispatch), finish](
+                            std::string error, ndn::ConstBufferPtr body) mutable {
+                            const auto control = weak.lock();
+                            auto* owner = control ? control->acquireOwner() : nullptr;
+                            if (!owner) return;
+                            const auto lease = ndn::make_scope_exit([&] { control->releaseOwner(); });
+                            if (!error.empty() || !body) {
+                                LargeDataFetchResult result;
+                                result.errorMessage = error.empty() ? "canonical body has no envelope" :
+                                                     std::move(error);
+                                finish(std::move(result));
+                            }
+                            else {
+                                dispatch(*owner, std::move(body));
+                            }
+                        });
+                }
+                catch (const std::exception& error) {
+                    LargeDataFetchResult result;
+                    result.errorMessage = error.what();
+                    finish(std::move(result));
+                }
+              });
+        }
+        startQueuedCollaborationPreparationReads();
+        return true;
+    }
+
+    void
+    ServiceProvider::startQueuedCollaborationPreparationReads()
+    {
+        const auto limit = m_fetchPool.getThreadCount();
+        while (!m_fetchStopping->load()) {
+            std::function<void()> next;
+            {
+                std::lock_guard lock(m_registrationControl->preparationReadMutex);
+                auto& queue = m_registrationControl->preparationReads;
+                auto& active = m_registrationControl->activePreparationReads;
+                if (queue.empty() || active >= limit) return;
+                next = std::move(queue.front());
+                queue.pop_front();
+                ++active;
+            }
+            next();
+        }
+    }
+
     LargeDataFetchResult ServiceProvider::fetchAndDecryptLargeDataUntil(
         const ndn::Name& referenceName, const std::string& serviceName,
         std::chrono::steady_clock::time_point admittedDeadline,
@@ -21528,6 +22998,23 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
         const ProtectedBlobManifest* authenticatedManifest,
         std::shared_ptr<const HybridMessageKeyOriginals> authenticatedKeys,
         const ProtectedRequestInputReference* requestInput)
+    {
+        return readLargeDataUntil(referenceName, serviceName, admittedDeadline, std::move(current),
+            readMode, explicitProducer, objectKeys, std::move(authenticatedEnvelope),
+            authenticatedManifest, std::move(authenticatedKeys), requestInput, {}, {}).value();
+    }
+
+    std::optional<LargeDataFetchResult>
+    ServiceProvider::readLargeDataUntil(
+        const ndn::Name& referenceName, const std::string& serviceName,
+        std::chrono::steady_clock::time_point admittedDeadline,
+        std::function<bool()> current, DataNameReadMode readMode,
+        const ndn::Name& explicitProducer, const ScopedProtectedObjectKeys* objectKeys,
+        ndn::ConstBufferPtr authenticatedEnvelope,
+        const ProtectedBlobManifest* authenticatedManifest,
+        std::shared_ptr<const HybridMessageKeyOriginals> authenticatedKeys,
+        const ProtectedRequestInputReference* requestInput,
+        ndn::ConstBufferPtr verifiedPreparationBody, PreparationReadCompletion onPreparationReady)
     {
         ndn::Name encryptedDataName = referenceName;
         std::optional<ProtectedBlobManifest> expectedManifest;
@@ -21564,6 +23051,13 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
         const auto manifestProducer = semanticData ? canonicalProducer :
             ProtectedBlobManifest::inferProducer(manifestName, readMode);
         const bool explicitProducerBound = !explicitProducer.empty();
+        if ((onPreparationReady && !verifiedPreparationBody) ||
+            (verifiedPreparationBody &&
+             (!canonicalData || semanticData || manifestProducer || explicitProducerBound ||
+              readMode != DataNameReadMode::StrictCanonical || authenticatedEnvelope))) {
+            result.errorMessage = "incompatible verified preparation body";
+            return result;
+        }
         const bool requestManifestBound = requestInput && manifestProducer && explicitProducerBound &&
             *manifestProducer == explicitProducer && readMode == DataNameReadMode::StrictCanonical;
         if (requestInput && !requestManifestBound) {
@@ -21825,225 +23319,69 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
             return legacyResult;
         };
 
-        auto completed = std::make_shared<std::atomic<bool>>(false);
-        auto mutex = std::make_shared<std::mutex>();
-        auto cv = std::make_shared<std::condition_variable>();
-        auto error = std::make_shared<std::string>();
         auto encodedEnvelope = std::make_shared<ndn::ConstBufferPtr>();
-        struct BodyFetchOwner {
-            // Access to admission and this handle is serialized by mutex;
-            // only the Face executor starts or stops the fetcher.
-            std::shared_ptr<ndn::SegmentFetcher> fetcher;
-            std::shared_ptr<detail::SegmentManifestFetch> manifestFetcher;
-            bool terminalRequested = false;
-            bool cleanupDone = false;
-        };
-        const auto owner = std::make_shared<BodyFetchOwner>();
-        const auto finish = [owner, completed, mutex, cv, error, encodedEnvelope]
-            (std::string reason, ndn::ConstBufferPtr buffer = {}) {
-            {
-                std::lock_guard<std::mutex> lock(*mutex);
-                if (owner->terminalRequested || completed->load()) return;
-                *error = std::move(reason);
-                *encodedEnvelope = std::move(buffer);
-                completed->store(true);
-            }
-            cv->notify_one();
-        };
-
-        if (authenticatedEnvelope) {
+        if (verifiedPreparationBody) {
+            *encodedEnvelope = std::move(verifiedPreparationBody);
+        }
+        else if (authenticatedEnvelope) {
             *encodedEnvelope = std::move(authenticatedEnvelope);
-            completed->store(true);
         }
         else {
-        const bool requireInputManifests =
-            (requestInput && requestInput->requireSegmentManifests) ||
-            (expectedManifest && expectedManifest->usesSegmentManifests());
-        boost::asio::post(m_face.getIoContext(), [this, stopping, current, overallDeadline, dataValidator, encryptedDataName,
-                                                  mutex, owner, finish,
-                                                  interestLifetimeMs, fetchTimeoutMs, expectedManifest,
-                                                  producer, explicitProducerBound, requireInputManifests] {
-            std::unique_lock<std::mutex> admission(*mutex);
-            if (owner->terminalRequested || stopping->load() ||
-                std::chrono::steady_clock::now() >= overallDeadline || (current && !current())) return;
-            ndn::Interest interest(encryptedDataName);
-            interest.setCanBePrefix(true);
-            interest.setMustBeFresh(true);
-            interest.setInterestLifetime(ndn::time::milliseconds(interestLifetimeMs));
-            try {
-                if (requireInputManifests && expectedManifest && expectedManifest->segmentCount > 1) {
-                    const auto descriptor = *expectedManifest;
-                    if (descriptor.envelopeBytes > (1ULL << 30))
-                        throw std::length_error("signed input envelope exceeds receive bound");
-                    const auto groupAt = [descriptor](uint32_t index)
-                        -> std::optional<detail::SegmentManifestFetch::Group> {
-                        const auto group = descriptor.segmentManifestGroup(index);
-                        if (!group) return std::nullopt;
-                        return detail::SegmentManifestFetch::Group{group->scope,
-                            {group->sourceCount,
-                             uint64_t(group->sourceCount + 33) * ndn::MAX_NDN_PACKET_SIZE,
-                             group->sourceCount}};
-                    };
-                    const auto bytes = std::make_shared<ndn::Buffer>();
-                    bytes->reserve(descriptor.envelopeBytes);
-                    const auto consume = [bytes, descriptor, stopping, current, overallDeadline](
-                        const ndn::Block& content) {
-                        if (stopping->load() || (current && !current()) ||
-                            std::chrono::steady_clock::now() >= overallDeadline)
-                            throw std::runtime_error("signed input authority or deadline expired");
-                        if (content.value_size() == 0 ||
-                            content.value_size() > descriptor.envelopeBytes - bytes->size())
-                            throw std::length_error("signed input exceeds declared envelope");
-                        bytes->insert(bytes->end(), content.value(), content.value() + content.value_size());
-                    };
-                    const auto finishManifest = [finish, bytes, descriptor](
-                        std::string error, uint32_t roots, uint64_t members) {
-                        if (error.empty() && bytes->size() != descriptor.envelopeBytes)
-                            error = "signed input envelope is incomplete";
-                        if (error.empty()) {
-                            NDN_LOG_INFO("NDNSF_PROTECTED_INPUT_MANIFEST_VERIFIED name="
-                                << descriptor.dataPrefix << " certificate_validations=" << roots
-                                << " hash_verified_members=" << members);
-                        }
-                        finish(std::move(error), bytes);
-                    };
-                    owner->manifestFetcher = std::make_shared<detail::SegmentManifestFetch>(
-                        m_face, dataValidator, ndn::time::milliseconds(interestLifetimeMs),
-                        8, groupAt, consume, finishManifest);
-                    const auto active = owner->manifestFetcher;
-                    admission.unlock();
-                    active->start();
-                    return;
-                }
-                ndn::SegmentFetcher::Options options;
-                options.probeLatestVersion = false;
-                options.useConstantCwnd = true;
-                options.initCwnd = static_cast<double>(
-                    std::max(1, intEnvOrDefault("NDNSF_REQUEST_LARGE_FETCH_INIT_CWND", 8)));
-                options.maxTimeout = ndn::time::milliseconds(std::max<int64_t>(1,
-                    std::min<int64_t>(std::min(10000, fetchTimeoutMs),
-                        std::chrono::duration_cast<std::chrono::milliseconds>(
-                            overallDeadline - std::chrono::steady_clock::now()).count())));
-                options.interestLifetime = ndn::time::milliseconds(interestLifetimeMs);
-                auto transportValidator = dataValidator;
-                auto fetcher = ndn::SegmentFetcher::start(m_face, interest,
-                    transportValidator->getConfiguredValidatorForSegmentFetcher(), options);
-                owner->fetcher = fetcher;
-                admission.unlock();
-                const auto weakFetcher = std::weak_ptr<ndn::SegmentFetcher>(fetcher);
-                const auto expectedProducer = producer;
-                fetcher->afterSegmentValidated.connect(
-                    [expectedManifest, expectedProducer, transportValidator, weakFetcher, finish,
-                     encryptedDataName, explicitProducerBound](const ndn::Data& data) {
-                    bool valid = !expectedProducer.empty() &&
-                        transportValidator->isProducerSignerAuthorized(data, expectedProducer);
-                    if (valid && explicitProducerBound) {
-                        valid = encryptedDataName.isPrefixOf(data.getName()) &&
-                            data.getName().size() == encryptedDataName.size() + 1 &&
-                            data.getName().at(-1).isSegment();
-                    }
-                    if (valid && expectedManifest) {
-                        const auto& manifest = *expectedManifest;
-                        try {
-                            manifest.validateSigner(data);
-                            valid = data.getName().size() == manifest.dataPrefix.size() + 1 &&
-                                manifest.dataPrefix.isPrefixOf(data.getName()) && data.getName().get(-1).isSegment();
-                        }
-                        catch (const std::exception&) { valid = false; }
-                        if (valid) {
-                            const auto segment = data.getName().get(-1).toSegment();
-                            valid = segment < manifest.segmentCount && data.getFinalBlock() &&
-                                *data.getFinalBlock() == ndn::name::Component::fromSegment(manifest.segmentCount - 1);
-                            if (valid) {
-                                const auto length = std::min<std::uint64_t>(manifest.segmentBytes,
-                                    manifest.envelopeBytes - segment * manifest.segmentBytes);
-                                valid = data.getContent().value_size() == length;
-                            }
-                        }
-                    }
-                    if (!valid) {
-                        finish("segment Producer signature or manifest geometry mismatch");
-                        if (const auto active = weakFetcher.lock()) active->stop();
-                    }
-                });
-                fetcher->onComplete.connect(
-                    [finish, transportValidator, expectedManifest](ndn::ConstBufferPtr buffer) {
-                    if (expectedManifest && (!buffer || buffer->size() != expectedManifest->envelopeBytes))
-                        finish("manifest encrypted envelope size mismatch");
-                    else finish({}, std::move(buffer));
-                });
-                fetcher->onError.connect(
-                    [finish, transportValidator](uint32_t code, const std::string& reason) {
-                    finish("SegmentFetcher error " + std::to_string(code) + ": " + reason);
-                });
-            }
-            catch (const std::exception& e) {
-                if (admission.owns_lock()) admission.unlock();
-                finish(std::string("large-data fetch/decrypt failed: ") + e.what());
-            }
-        });
-
-        std::unique_lock<std::mutex> lock(*mutex);
-        while (!completed->load() && !stopping->load() &&
-               (!current || current()) && std::chrono::steady_clock::now() < overallDeadline) {
-            cv->wait_until(lock, std::min(overallDeadline,
-                std::chrono::steady_clock::now() + std::chrono::milliseconds(20)));
-        }
-        owner->terminalRequested = true;
-        lock.unlock();
-        auto* faceIo = &m_face.getIoContext();
-        boost::asio::post(*faceIo, [owner, mutex, cv, faceIo] {
-            std::shared_ptr<ndn::SegmentFetcher> active;
-            std::shared_ptr<detail::SegmentManifestFetch> manifest;
+            struct BodyResult
             {
-                std::lock_guard<std::mutex> lock(*mutex);
-                active = std::move(owner->fetcher);
-                manifest = std::move(owner->manifestFetcher);
-            }
-            if (active) active->stop();
-            if (manifest) manifest->stop();
-            active.reset();
-            manifest.reset();
-            // stop() itself posts release of the library's self ownership.
-            // A second Face post acknowledges cleanup after that release.
-            boost::asio::post(*faceIo, [owner, mutex, cv] {
-                {
-                    std::lock_guard<std::mutex> lock(*mutex);
-                    owner->cleanupDone = true;
+                std::mutex mutex;
+                std::condition_variable ready;
+                bool completed = false;
+                std::string error;
+            };
+            auto bodyResult = std::make_shared<BodyResult>();
+            const bool requireInputManifests =
+                (requestInput && requestInput->requireSegmentManifests) ||
+                (expectedManifest && expectedManifest->usesSegmentManifests());
+            ProtectedBlobBodyRead::start(m_face,
+                {encryptedDataName, producer, dataValidator, expectedManifest, stopping,
+                 retainPreparationReadAuthority(current),
+                 overallDeadline, interestLifetimeMs, fetchTimeoutMs, explicitProducerBound,
+                 requireInputManifests},
+                [bodyResult, encodedEnvelope](std::string error, ndn::ConstBufferPtr body) {
+                    {
+                        std::lock_guard<std::mutex> lock(bodyResult->mutex);
+                        bodyResult->completed = true;
+                        bodyResult->error = std::move(error);
+                        *encodedEnvelope = std::move(body);
+                    }
+                    bodyResult->ready.notify_one();
+                });
+            std::unique_lock<std::mutex> lock(bodyResult->mutex);
+            const auto grace = std::chrono::milliseconds(std::min(interestLifetimeMs, 1000));
+            auto cleanupDeadline = overallDeadline + grace;
+            while (!bodyResult->completed && !stopping->load() &&
+                   std::chrono::steady_clock::now() < cleanupDeadline) {
+                if (current && !current()) {
+                    cleanupDeadline = std::min(cleanupDeadline,
+                        std::chrono::steady_clock::now() + grace);
                 }
-                cv->notify_one();
-            });
-        });
-        lock.lock();
-        const auto cleanupDeadline = std::chrono::steady_clock::now() +
-            std::chrono::milliseconds(std::min(interestLifetimeMs, 1000));
-        while (!owner->cleanupDone && !stopping->load() &&
-               std::chrono::steady_clock::now() < cleanupDeadline) {
-            cv->wait_until(lock, std::min(cleanupDeadline,
-                std::chrono::steady_clock::now() + std::chrono::milliseconds(20)));
-        }
-        const bool cleaned = owner->cleanupDone;
-        lock.unlock();
-        // Destruction joins this worker on the Face thread. Its already-posted cleanup owns
-        // only shared fetch state, so cancellation must not wait for that same thread to run it.
-        if (stopping->load()) {
-            result.errorMessage = "provider is stopping";
-            return result;
-        }
-        if (!cleaned) {
-            result.errorMessage = "large-data Face cleanup acknowledgment timed out";
-            return result;
-        }
-        if (!completed->load()) {
-            if (expectedManifest || canonicalData) { result.errorMessage = "canonical body fetch timed out"; return result; }
-            return fetchLegacyNacAbe();
-        }
-        if (!error->empty()) {
-            if (expectedManifest || canonicalData) { result.errorMessage = *error; return result; }
-            return fetchLegacyNacAbe();
+                bodyResult->ready.wait_until(lock, std::min(cleanupDeadline,
+                    std::chrono::steady_clock::now() + std::chrono::milliseconds(20)));
+            }
+            if (stopping->load()) {
+                result.errorMessage = "provider is stopping";
+                return result;
+            }
+            if (!bodyResult->completed) {
+                result.errorMessage = "large-data Face cleanup acknowledgment timed out";
+                return result;
+            }
+            if (!bodyResult->error.empty()) {
+                if (expectedManifest || canonicalData) {
+                    result.errorMessage = std::move(bodyResult->error);
+                    return result;
+                }
+                lock.unlock();
+                return fetchLegacyNacAbe();
+            }
         }
 
-        }
         auto envelope = std::make_shared<HybridMessageEnvelope>();
         try {
             if (!*encodedEnvelope) {
@@ -22094,57 +23432,43 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
             }
         }
 
-        auto decryptCompleted = std::make_shared<std::atomic<bool>>(false);
-        auto decryptMutex = std::make_shared<std::mutex>();
-        auto decryptCv = std::make_shared<std::condition_variable>();
-        auto decryptError = std::make_shared<std::string>();
-        auto plaintext = std::make_shared<ndn::Buffer>();
-
-        auto finishDecrypt = [encryptedDataName,
-                              serviceName,
-                              expectedManifest,
-                              envelope,
-                              plaintext,
-                              decryptCompleted,
-                              decryptMutex,
-                              decryptCv,
-                              decryptError, readMode](const ndn::Buffer& key) mutable {
-            const bool canonicalBlob = ProtectedBlobManifest::inferDataProducer(encryptedDataName, readMode).has_value();
-            ndn::Buffer decrypted;
+        const auto failurePrefix = "large-data hybrid decrypt failure for " + serviceName + ": ";
+        const bool canonicalBlob =
+            ProtectedBlobManifest::inferDataProducer(encryptedDataName, readMode).has_value();
+        auto decrypt = [encryptedDataName, serviceName, expectedManifest, envelope, readMode,
+                        canonicalBlob, failurePrefix](const ndn::Buffer& key) {
+            LargeDataFetchResult result;
             bool contentMismatch = false;
-            bool ok = false;
             if (canonicalBlob && expectedManifest) {
-                ok = decryptProtectedBlobPayload(encryptedDataName, ndn::Name(serviceName),
-                    *envelope, key, decrypted, contentMismatch, *expectedManifest);
+                result.success = decryptProtectedBlobPayload(encryptedDataName, ndn::Name(serviceName),
+                    *envelope, key, result.plaintext, contentMismatch, *expectedManifest);
             }
             else if (canonicalBlob) {
-                ok = decryptProtectedBlobPayload(encryptedDataName, ndn::Name(serviceName),
-                    *envelope, key, decrypted, contentMismatch);
+                result.success = decryptProtectedBlobPayload(encryptedDataName, ndn::Name(serviceName),
+                    *envelope, key, result.plaintext, contentMismatch);
             }
             else {
                 const auto text = encryptedDataName.toUri() + "|" +
                     envelope->getMessageType() + "|" + serviceName;
                 const ndn::Buffer aad(text.begin(), text.end());
-                ok = hybridAesGcmDecrypt(key, *envelope, aad, decrypted);
-                if (ok && expectedManifest && decrypted.size() != expectedManifest->plaintextBytes) {
-                    if (!decrypted.empty()) OPENSSL_cleanse(decrypted.data(), decrypted.size());
-                    decrypted.clear();
+                result.success = hybridAesGcmDecrypt(key, *envelope, aad, result.plaintext);
+                if (result.success && expectedManifest &&
+                    result.plaintext.size() != expectedManifest->plaintextBytes) {
+                    if (!result.plaintext.empty())
+                        OPENSSL_cleanse(result.plaintext.data(), result.plaintext.size());
+                    result.plaintext.clear();
                     contentMismatch = true;
-                    ok = false;
+                    result.success = false;
                 }
             }
-            {
-                std::lock_guard<std::mutex> lock(*decryptMutex);
-                if (!ok) {
-                    *decryptError = contentMismatch ? "protected BLOB plaintext digest mismatch" :
-                        "hybrid AES-GCM authentication failed";
-                }
-                else {
-                    *plaintext = std::move(decrypted);
-                }
-                decryptCompleted->store(true);
+            if (!result.success) {
+                if (!result.plaintext.empty())
+                    OPENSSL_cleanse(result.plaintext.data(), result.plaintext.size());
+                result.plaintext.clear();
+                result.errorMessage = failurePrefix + (contentMismatch ?
+                    "protected BLOB plaintext digest mismatch" : "hybrid AES-GCM authentication failed");
             }
-            decryptCv->notify_one();
+            return result;
         };
 
         ndn::Buffer key;
@@ -22157,179 +23481,114 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
             result.errorMessage = "scoped protected object reference mismatch";
             return result;
         }
-        // Explicit producer-bound readers must authorize CK packets on this
-        // operation; the shared receive cache carries no signer provenance.
-        if (objectKey == ScopedProtectedObjectKeys::Lookup::MATCH) {
-            finishDecrypt(key);
-        }
-        else if (!explicitProducerBound && m_hybridMessageCrypto.findReceiveKey(envelope->getKeyId(),
-                                                 key,
-                                                 m_hybridCryptoCounters)) {
-            finishDecrypt(key);
-        }
-        else if (envelope->hasWrappedMessageKey() && !explicitProducerBound) {
-            boost::asio::post(m_face.getIoContext(),
-                [this, stopping, current, overallDeadline, envelope, serviceName, encryptedDataName, finishDecrypt, decryptCompleted,
-                 decryptMutex, decryptCv, decryptError]() mutable {
-                    if (stopping->load() || std::chrono::steady_clock::now() >= overallDeadline ||
-                        (current && !current())) return;
-                    const auto keyDataName = makeHybridMessageKeyDataName(
-                        ndn::Name(serviceName), extractLargeDataProducerPrefix(encryptedDataName),
-                        makeAbeServiceAttribute(ndn::Name(serviceName), "SERVICE"),
-                        envelope->getEpochId());
-                    activeNacConsumer().consume(
-                        keyDataName,
-                        makeNacInlineContentBlock(envelope->getWrappedMessageKey()),
-                        [this, stopping, current, overallDeadline, serviceName, envelope, finishDecrypt](const ndn::Buffer& unwrappedKey) mutable {
-                            if (stopping->load() || std::chrono::steady_clock::now() >= overallDeadline ||
-                                (current && !current())) return;
-                            m_hybridMessageCrypto.cacheReceiveKey(serviceName,
-                                                                  envelope->getKeyId(),
-                                                                  envelope->getEpochId(),
-                                                                  unwrappedKey);
-                            finishDecrypt(unwrappedKey);
-                        },
-                        [decryptCompleted, decryptMutex, decryptCv, decryptError](
-                            const std::string& reason) {
-                            {
-                                std::lock_guard<std::mutex> lock(*decryptMutex);
-                                *decryptError = "hybrid MessageKey unwrap failed: " + reason;
-                                decryptCompleted->store(true);
-                            }
-                            decryptCv->notify_one();
-                        });
-                });
-        }
-        else {
-            boost::asio::post(m_face.getIoContext(),
-                [control = m_registrationControl, stopping, current, overallDeadline,
-                 serviceName, envelope, finishDecrypt, decryptCompleted, producer, explicitProducerBound,
-                 decryptMutex, decryptCv, decryptError, authenticatedKeys]() mutable {
-                    if (stopping->load() || std::chrono::steady_clock::now() >= overallDeadline ||
-                        (current && !current())) return;
-                    auto* owner = control->acquireOwner();
-                    if (!owner) return;
-                    const auto lease = std::shared_ptr<void>(owner,
-                        [control](void*) { control->releaseOwner(); });
-                    const auto keyDataName = makeHybridMessageKeyDataName(
-                        ndn::Name(serviceName), producer,
-                        makeAbeServiceAttribute(ndn::Name(serviceName), "SERVICE"),
-                        envelope->getEpochId());
-                    const auto authorize = [dataValidator = owner->validator, producer](
-                        const ndn::Data& packet) {
-                        return dataValidator->isProducerSignerAuthorized(packet, producer);
-                    };
-                    auto onKey = [control, stopping, current, overallDeadline,
-                                        serviceName, envelope, finishDecrypt](const ndn::Buffer& unwrappedKey) mutable {
-                            if (stopping->load() || std::chrono::steady_clock::now() >= overallDeadline ||
-                                (current && !current())) return;
-                            auto* liveOwner = control->acquireOwner();
-                            if (!liveOwner) return;
-                            const auto liveLease = std::shared_ptr<void>(liveOwner,
-                                [control](void*) { control->releaseOwner(); });
-                            liveOwner->m_hybridMessageCrypto.cacheReceiveKey(serviceName,
-                                                                  envelope->getKeyId(),
-                                                                  envelope->getEpochId(),
-                                                                  unwrappedKey);
-                            finishDecrypt(unwrappedKey);
-                        };
-                    const auto onError = [decryptCompleted, decryptMutex, decryptCv, decryptError, keyDataName](
-                            const std::string& reason) {
-                            {
-                                std::lock_guard<std::mutex> lock(*decryptMutex);
-                                *decryptError = "hybrid MessageKey fetch failed " +
-                                                keyDataName.toUri() + ": " + reason;
-                                decryptCompleted->store(true);
-                            }
-                            decryptCv->notify_one();
-                        };
-                    if (authenticatedKeys) {
-                        try {
-                            for (const auto& packet : authenticatedKeys->wrappedPackets) {
-                                if (!packet || !authorize(*packet))
-                                    throw std::runtime_error("Core wrapper Producer authority rejected");
-                            }
-                            auto decoded = decodeVerifiedHybridMessageKeyPackets(
-                                keyDataName, authenticatedKeys->wrappedPackets);
-                            decoded.second.parse();
-                            const ndn::Name ckRoot(decoded.second.get(ndn::tlv::Name));
-                            const auto& keys = authenticatedKeys->ckPackets;
-                            if (!detail::isNacCkLocator(ckRoot, producer) ||
-                                keys.empty() || !keys.front() || keys.front()->getName().empty() ||
-                                keys.front()->getName().getPrefix(-1) != ckRoot)
-                                throw std::runtime_error("Core original CK locator mismatch");
-                            const auto valid = [stopping, current, overallDeadline] {
-                                return !stopping->load() &&
-                                    std::chrono::steady_clock::now() < overallDeadline &&
-                                    (!current || current());
-                            };
-                            auto inputLease = owner->m_nacConsumerTransport->provide(keys, valid);
-                            owner->activeNacConsumer().consumeWithCkAuthorization(
-                                decoded.first, decoded.second, producer, authorize, valid,
-                                [onKey, inputLease, authenticatedKeys](const ndn::Buffer& key) mutable {
-                                    onKey(key);
-                                },
-                                [onError, inputLease, authenticatedKeys](const std::string& error) {
-                                    onError(error);
-                                });
-                        }
-                        catch (const std::exception& error) { onError(error.what()); }
-                        return;
-                    }
-                    if (!explicitProducerBound) {
-                        consumeHybridMessageKeyWrapper(owner->m_face, owner->nac_validator,
-                            owner->activeNacConsumer(), keyDataName, authorize, onKey, onError);
-                        return;
-                    }
-                    fetchHybridMessageKeyWrapper(owner->m_face, owner->nac_validator,
-                        keyDataName, authorize,
-                        [control, stopping, current, overallDeadline, producer, authorize, onKey, onError](
-                            const ndn::Name& object, const ndn::Block& cipher) {
-                            if (stopping->load() || std::chrono::steady_clock::now() >= overallDeadline ||
-                                (current && !current())) return;
-                            auto* liveOwner = control->acquireOwner();
-                            if (!liveOwner) return;
-                            const auto liveLease = std::shared_ptr<void>(liveOwner,
-                                [control](void*) { control->releaseOwner(); });
-                            try {
-                                liveOwner->activeNacConsumer().consumeWithCkAuthorization(
-                                    object, cipher, producer, authorize,
-                                    [stopping, current, overallDeadline] {
-                                        return !stopping->load() &&
-                                            std::chrono::steady_clock::now() < overallDeadline &&
-                                            (!current || current());
-                                    }, onKey, onError);
-                            }
-                            catch (const std::exception& error) { onError(error.what()); }
-                        }, onError, [stopping, current, overallDeadline] {
-                            return !stopping->load() &&
-                                std::chrono::steady_clock::now() < overallDeadline &&
-                                (!current || current());
-                        });
-                });
+        // The shared cache carries no CK signer provenance.
+        if (objectKey == ScopedProtectedObjectKeys::Lookup::MATCH ||
+            (!explicitProducerBound && m_hybridMessageCrypto.findReceiveKey(
+                envelope->getKeyId(), key, m_hybridCryptoCounters))) {
+            return decrypt(key);
         }
 
-        std::unique_lock<std::mutex> decryptLock(*decryptMutex);
-        while (!decryptCompleted->load() && !stopping->load() &&
-               (!current || current()) &&
+        const auto keyProducer = envelope->hasWrappedMessageKey() && !explicitProducerBound ?
+            extractLargeDataProducerPrefix(encryptedDataName) : producer;
+        const auto timeoutError = "large-data hybrid decrypt timed out for " + encryptedDataName.toUri();
+        auto keyCurrent = retainPreparationReadAuthority([stopping, current, overallDeadline] {
+            return !stopping->load() && std::chrono::steady_clock::now() < overallDeadline &&
+                   (!current || current());
+        });
+
+        if (onPreparationReady) {
+            auto deferred = std::make_shared<DeferredProtectedBodyKey>(
+                m_face.getIoContext(), overallDeadline, keyCurrent, timeoutError,
+                [weak = std::weak_ptr<RegistrationControl>(m_registrationControl), keyCurrent,
+                 onReady = std::move(onPreparationReady), decrypt, timeoutError](
+                    DeferredProtectedBodyKey::Key key, std::string error) {
+                    if (!key) {
+                        onReady({false, {}, std::move(error)});
+                        return;
+                    }
+                    const auto control = weak.lock();
+                    auto* owner = control ? control->acquireOwner() : nullptr;
+                    if (!owner) return;
+                    const auto lease = ndn::make_scope_exit([&] { control->releaseOwner(); });
+                    if (owner->collaborationCompletionPool().post(
+                        [key = std::move(key), keyCurrent, onReady, decrypt, timeoutError] {
+                            LargeDataFetchResult result;
+                            try {
+                                if (keyCurrent()) result = decrypt(key->bytes);
+                                if (!keyCurrent()) {
+                                    if (!result.plaintext.empty())
+                                        OPENSSL_cleanse(result.plaintext.data(), result.plaintext.size());
+                                    result = {false, {}, timeoutError};
+                                }
+                            }
+                            catch (const std::exception& error) {
+                                result = {false, {}, error.what()};
+                            }
+                            onReady(std::move(result));
+                        }, false)) return;
+                    onReady({false, {}, "collaboration decrypt queue is full"});
+                });
+            try {
+                startLargeDataMessageKeyRead(keyProducer, serviceName, envelope, explicitProducerBound,
+                    std::move(authenticatedKeys), keyCurrent,
+                    [deferred](const ndn::Buffer& unwrappedKey) {
+                        deferred->complete(std::make_shared<ProtectedBodyKey>(unwrappedKey), {});
+                    },
+                    [deferred, failurePrefix](std::string error) {
+                        deferred->complete({}, failurePrefix + error);
+                    },
+                    // Wrapper retrieval reports cancellation after releasing its Interests.
+                    // Once NAC owns the unwrap, fence request completion independently.
+                    [deferred] { deferred->start(); });
+            }
+            catch (const std::exception& error) {
+                deferred->complete({}, failurePrefix + error.what());
+            }
+            return std::nullopt;
+        }
+
+        struct BlockingKeyResult
+        {
+            std::mutex mutex;
+            std::condition_variable ready;
+            bool completed = false;
+            std::shared_ptr<const ProtectedBodyKey> key;
+            std::string error;
+        };
+        const auto keyResult = std::make_shared<BlockingKeyResult>();
+        const auto settle = [keyResult](std::shared_ptr<const ProtectedBodyKey> key, std::string error) {
+            {
+                std::lock_guard lock(keyResult->mutex);
+                if (keyResult->completed) return;
+                keyResult->completed = true;
+                keyResult->key = std::move(key);
+                keyResult->error = std::move(error);
+            }
+            keyResult->ready.notify_one();
+        };
+        startLargeDataMessageKeyRead(keyProducer, serviceName, envelope, explicitProducerBound,
+            std::move(authenticatedKeys), keyCurrent,
+            [settle](const ndn::Buffer& unwrappedKey) {
+                settle(std::make_shared<ProtectedBodyKey>(unwrappedKey), {});
+            },
+            [settle, failurePrefix](std::string error) { settle({}, failurePrefix + error); });
+        std::unique_lock lock(keyResult->mutex);
+        while (!keyResult->completed && !stopping->load() && (!current || current()) &&
                std::chrono::steady_clock::now() < overallDeadline) {
-            decryptCv->wait_until(decryptLock, std::min(overallDeadline,
+            keyResult->ready.wait_until(lock, std::min(overallDeadline,
                 std::chrono::steady_clock::now() + std::chrono::milliseconds(20)));
         }
-        if (!decryptCompleted->load()) {
-            result.errorMessage = "large-data hybrid decrypt timed out for " +
-                                  encryptedDataName.toUri();
+        if (!keyResult->completed) {
+            result.errorMessage = timeoutError;
             return result;
         }
-        if (!decryptError->empty()) {
-            result.errorMessage = "large-data hybrid decrypt failure for " +
-                                  serviceName + ": " + *decryptError;
+        if (!keyResult->key) {
+            result.errorMessage = std::move(keyResult->error);
             return result;
         }
-
-        result.plaintext = std::move(*plaintext);
-        result.success = true;
-        return result;
+        auto secret = std::move(keyResult->key);
+        lock.unlock();
+        return decrypt(secret->bytes);
     }
 
     LargeDataFetchResult ServiceProvider::resolveLargeDataReferencePayload(

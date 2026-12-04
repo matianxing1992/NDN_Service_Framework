@@ -38,6 +38,7 @@
 #include <future>
 #include <functional>
 #include <ndn-cxx/name.hpp>
+#include <ndn-cxx/util/scope.hpp>
 #include <ndn-cxx/util/sha256.hpp>
 #include <sstream>
 #include <map>
@@ -451,6 +452,15 @@ public:
     const std::string& sessionId, const DependencyEdge& edge) override
   {
     auto result = prefetchInput(sessionId, edge);
+    if (failSecondFirstRead) {
+      if (prefetchCalls.load() == 2) {
+        std::promise<void> rejected;
+        rejected.set_exception(std::make_exception_ptr(std::runtime_error("second first read failed")));
+        return {std::move(result), rejected.get_future().share(), {}, {},
+                [](std::function<void()> observer) { observer(); }};
+      }
+      return {std::move(result), firstReadPromise.get_future().share()};
+    }
     if (firstReadImmediately) {
       firstReadPromise.set_value();
     }
@@ -490,6 +500,7 @@ public:
   std::atomic<std::size_t> completedPrefetches{0};
   std::atomic<std::size_t> publicationCalls{0};
   bool firstReadImmediately = true;
+  bool failSecondFirstRead = false;
 
 private:
   std::promise<void> firstReadPromise;
@@ -503,6 +514,7 @@ enum class NativeEpochPublicationFault
   EventAdmission,
   PrefetchCancellation,
   PrefetchBeforeFirstReadCancellation,
+  SecondFirstReadFailure,
   FeedbackPublication,
   ActivationPublication,
 };
@@ -586,6 +598,12 @@ runNativeEpochPublicationFailure(NativeEpochPublicationFault fault)
     output.consumers = {runnerSpec.role};
   }
   plan.dependencies = {output};
+  if (fault == NativeEpochPublicationFault::SecondFirstReadFailure) {
+    output.keyScope = "second-feedback";
+    output.objectNameTemplate = "{producerProvider}/NDNSF/DI/FEEDBACK/"
+      "{sessionId}/{producerRole}/second-bundle/{sequence}";
+    plan.dependencies.push_back(std::move(output));
+  }
 
   NativeProviderAssignment assignment;
   assignment.providerByRole[runnerSpec.role] = "/provider/A";
@@ -594,10 +612,14 @@ runNativeEpochPublicationFailure(NativeEpochPublicationFault fault)
   }
   const auto cancellationIo =
     (fault == NativeEpochPublicationFault::PrefetchCancellation ||
-     fault == NativeEpochPublicationFault::PrefetchBeforeFirstReadCancellation)
+     fault == NativeEpochPublicationFault::PrefetchBeforeFirstReadCancellation ||
+     fault == NativeEpochPublicationFault::SecondFirstReadFailure)
     ? std::make_shared<CancellationBlockingDependencyIo>() : nullptr;
   if (fault == NativeEpochPublicationFault::PrefetchBeforeFirstReadCancellation) {
     cancellationIo->firstReadImmediately = false;
+  }
+  if (fault == NativeEpochPublicationFault::SecondFirstReadFailure) {
+    cancellationIo->failSecondFirstRead = true;
   }
   std::shared_ptr<DependencyIo> io = cancellationIo
     ? std::static_pointer_cast<DependencyIo>(cancellationIo)
@@ -623,6 +645,9 @@ runNativeEpochPublicationFailure(NativeEpochPublicationFault fault)
                     rawTensorPayload<std::int64_t>({11, 12, 13})}})},
   };
   config.maxEpochs = cancellationIo ? 2 : 1;
+  if (fault == NativeEpochPublicationFault::SecondFirstReadFailure) {
+    config.executionDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  }
   if (fault == NativeEpochPublicationFault::PrefetchBeforeFirstReadCancellation) {
     config.stopCheck = [cancellationIo] () -> std::optional<NativeEpochStopReason> {
       if (cancellationIo->prefetchCalls.load() > 0) {
@@ -1266,6 +1291,229 @@ BOOST_AUTO_TEST_CASE(ProviderRoleWorkerPublishesReadyManifestBeforeSiblingOutput
   BOOST_CHECK_EQUAL(io->publishedByScope.size(), 3);
 }
 
+BOOST_AUTO_TEST_CASE(ProviderRoleWorkerBoundsAndDrainsReadyDependencies)
+{
+  ProviderRoleWorker::DependencyReadySubmitter submit;
+  std::promise<void> releaseTask;
+  auto release = releaseTask.get_future();
+  std::promise<void> taskStarted;
+  auto started = taskStarted.get_future();
+  std::atomic<bool> drained{false};
+  {
+    ProviderRoleWorker worker(1, 1, 1, std::chrono::seconds(2), 1);
+    submit = worker.dependencyReadySubmitter();
+    BOOST_CHECK(submit({[&] {
+      taskStarted.set_value();
+      release.wait();
+    }}));
+    BOOST_CHECK(started.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    BOOST_CHECK(submit({[&] { drained.store(true); }}));
+    BOOST_CHECK(!submit({[] {}}));
+    releaseTask.set_value();
+  }
+  BOOST_CHECK(drained.load());
+  BOOST_CHECK(!submit({[] {}}));
+}
+
+BOOST_AUTO_TEST_CASE(ProviderRoleWorkerServesCurrentStepThenOlderPrefetch)
+{
+  std::vector<int> executionOrder;
+  std::promise<void> releaseTask;
+  auto release = releaseTask.get_future();
+  std::promise<void> taskStarted;
+  auto started = taskStarted.get_future();
+  std::promise<void> lastTaskDone;
+  auto finished = lastTaskDone.get_future();
+  auto secondNeeded = std::make_shared<std::atomic_bool>(false);
+  auto thirdNeeded = std::make_shared<std::atomic_bool>(true);
+  {
+    ProviderRoleWorker worker(1, 1, 1, std::chrono::seconds(2), 4);
+    const auto submit = worker.dependencyReadySubmitter();
+    {
+      const auto unblock = ndn::make_scope_exit([&] { releaseTask.set_value(); });
+      BOOST_REQUIRE(submit({[&] {
+        taskStarted.set_value();
+        release.wait();
+      }}));
+      BOOST_REQUIRE(started.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+      BOOST_REQUIRE(submit({[&] { executionOrder.push_back(1); }}));
+      BOOST_REQUIRE(submit({[&] { executionOrder.push_back(2); }, secondNeeded}));
+      BOOST_REQUIRE(submit({[&] { executionOrder.push_back(3); }, thirdNeeded}));
+      BOOST_REQUIRE(submit({[&] {
+        executionOrder.push_back(4);
+        lastTaskDone.set_value();
+      }}));
+      // The read was queued as lookahead before its consumer step became current.
+      secondNeeded->store(true, std::memory_order_relaxed);
+    }
+    BOOST_CHECK(finished.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+  }
+  const std::vector<int> expected{2, 1, 3, 4};
+  BOOST_CHECK_EQUAL_COLLECTIONS(executionOrder.begin(), executionOrder.end(),
+                                expected.begin(), expected.end());
+}
+
+BOOST_AUTO_TEST_CASE(ProviderRoleWorkerRefillsPartialPrefetchAfterAdmission)
+{
+  RoleSpec role;
+  role.role = "/receiver";
+  role.requestId = "/prefetch-fixture";
+  role.attemptEpoch = 1;
+  role.stepPlanVersion = NATIVE_STEP_PLAN_VERSION_V1;
+  role.tensorDegree = 3;
+  GenerationEpochLineageV1 lineage;
+  lineage.requestId = role.requestId;
+  lineage.generationId = "prefetch-fixture";
+  lineage.attemptEpoch = role.attemptEpoch;
+  lineage.streamEpoch = 1;
+  lineage.transitionKind = GenerationEpochLineageV1::PREFILL;
+  lineage.logicalPrefixTokenCount = 1;
+  lineage.planDigest = stateDigest('1');
+  lineage.logicalPrefixDigest = stateDigest('2');
+  lineage.positionDigest = stateDigest('3');
+  role.generationLineage = lineage;
+
+  auto steps = std::make_shared<std::vector<NativeExecutionStepSpec>>();
+  auto& first = steps->emplace_back();
+  first.stepId = "start";
+  first.unitId = role.role;
+  first.operation = "CALL_SUBGRAPH";
+  for (const auto& producers : {std::vector<std::string>{"/producer/a", "/producer/b"},
+                                 std::vector<std::string>{"/producer/a"},
+                                 std::vector<std::string>{"/producer/a"},
+                                 std::vector<std::string>{"/producer/a"}}) {
+    auto& step = steps->emplace_back();
+    step.stepId = "sum-" + std::to_string(steps->size());
+    step.unitId = role.role;
+    step.operation = "SUM";
+    for (const auto& producer : producers) {
+      const auto scope = "partial-" + std::to_string(role.inputs.size());
+      auto& edge = role.inputs.emplace_back(scope, producer, role.role, producer + "/" + scope, 1);
+      edge.producerProvider = producer;
+      edge.consumerStepId = step.stepId;
+      edge.consumerSlotId = scope;
+      edge.operationKind = "TENSOR_PARTIAL";
+      edge.collectiveOperationIndex = role.inputs.size();
+      edge.useNdnsfDataV1 = edge.declaredByV3 = true;
+      edge.manifestDataName = edge.plannedDataName + "/manifest";
+      edge.maxSegments = 1;
+      auto& slot = step.inputSlots.emplace_back();
+      slot.slotId = scope;
+      slot.source = "REMOTE_STEP";
+    }
+    step.outputSlots.emplace_back().slotId = "partial";
+  }
+  role.steps = std::move(steps);
+
+  for (const bool validFirst : {true, false}) {
+    auto io = std::make_shared<BlockingDependencyIo>();
+    std::condition_variable readStarted;
+    io->prefetchObserver = [&] (const std::string&) { readStarted.notify_all(); };
+    const auto reads = [&](std::size_t count) {
+      std::unique_lock<std::mutex> lock(io->mutex);
+      readStarted.wait_for(lock, std::chrono::seconds(2),
+                          [&] { return io->prefetchedNames.size() >= count; });
+      return io->prefetchedNames;
+    };
+    const std::string session = validFirst ? "accepted-partial" : "rejected-partial";
+    const auto deliver = [&](std::size_t index, bool valid = true) {
+      const auto& edge = role.inputs.at(index);
+      const float one = 1.0f;
+      NamedTensor tensor{"partial", TensorElementType::Float32, {1}, {}};
+      tensor.payload.resize(sizeof(one));
+      std::memcpy(tensor.payload.data(), &one, sizeof(one));
+      auto bundle = makeEncodedTensorBundle("partial", {tensor});
+      if (valid) {
+        auto binding = lineage;
+        binding.producerRole = edge.producerRole;
+        binding.consumerRole = edge.consumerRole;
+        binding.operationIndex = edge.collectiveOperationIndex;
+        bundle = attachGenerationEpochLineage(bundle, binding);
+      }
+      bundle.expectedSegments = 1;
+      io->publishOutput(session, edge, bundle);
+    };
+    std::promise<void> started;
+    auto start = started.get_future();
+    ProviderRoleWorker worker(1, 1, 8, std::chrono::seconds(5));
+    auto result = worker.executeAsync(session, role, io, [&] (const RoleExecutionContext&) {
+      started.set_value();
+      return std::map<std::string, TensorBundle>{};
+    });
+
+    BOOST_REQUIRE(start.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    const auto initial = reads(3);
+    BOOST_REQUIRE_EQUAL(initial.size(), 3U);
+    BOOST_CHECK_EQUAL(initial.back(), role.inputs[2].plannedDataName);
+    deliver(0, validFirst);
+    if (!validFirst) {
+      BOOST_CHECK_EXCEPTION(result.get(), std::runtime_error, [] (const auto& error) {
+        return std::string_view(error.what()) == "GENERATION_EPOCH_LINEAGE_MISSING";
+      });
+      BOOST_CHECK_EQUAL(reads(3).size(), 3U);
+      continue;
+    }
+    const auto firstRefill = reads(4);
+    BOOST_REQUIRE_EQUAL(firstRefill.size(), 4U);
+    BOOST_CHECK_EQUAL(firstRefill.back(), role.inputs[3].plannedDataName);
+    // B still blocks the first SUM. The early reply for a later SUM holds
+    // its slot and leaves one more read to launch after A's next admission.
+    deliver(3);
+    BOOST_CHECK_EQUAL(reads(4).size(), 4U);
+    deliver(1);
+    deliver(2);
+    const auto secondRefill = reads(5);
+    BOOST_REQUIRE_EQUAL(secondRefill.size(), 5U);
+    BOOST_CHECK_EQUAL(secondRefill.back(), role.inputs[4].plannedDataName);
+    deliver(4);
+    BOOST_CHECK_NO_THROW(result.get());
+  }
+}
+
+BOOST_AUTO_TEST_CASE(ProviderRoleWorkerFinalizesRoleResultOnTheExistingWorker)
+{
+  for (bool fail : {false, true}) {
+    auto io = std::make_shared<BlockingDependencyIo>();
+    std::thread::id runnerThread;
+    std::thread::id finalizerThread;
+    unsigned finalizations = 0;
+    std::promise<unsigned> notification;
+    auto notified = notification.get_future();
+    ProviderRoleWorker worker(1);
+    RoleSpec role;
+    role.role = "/finalized-role";
+    auto runner = makeNativeModelRunner([&] (const RoleExecutionContext&) {
+      runnerThread = std::this_thread::get_id();
+      if (fail) throw std::runtime_error("fixture runner failed");
+      return std::map<std::string, TensorBundle>{};
+    });
+    auto result = worker.executeAndFinalizeAsync(
+      "finalization-fixture", role, io, std::move(runner), {}, {}, {}, {},
+      [&] (ProviderRoleWorker::RoleOutcome outcome) {
+        finalizerThread = std::this_thread::get_id();
+        ++finalizations;
+        if (const auto* error = std::get_if<std::exception_ptr>(&outcome)) {
+          std::rethrow_exception(*error);
+        }
+        return std::get<ProviderRoleResult>(std::move(outcome));
+      }, [&] { notification.set_value(finalizations); });
+    BOOST_REQUIRE(notified.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    BOOST_CHECK_EQUAL(notified.get(), 1U);
+    BOOST_CHECK(result.wait_for(std::chrono::seconds::zero()) == std::future_status::ready);
+    if (fail) {
+      BOOST_CHECK_EXCEPTION(result.get(), std::runtime_error, [] (const auto& error) {
+        return std::string_view(error.what()) == "fixture runner failed";
+      });
+    }
+    else {
+      BOOST_CHECK_NO_THROW(result.get());
+    }
+    BOOST_CHECK_EQUAL(finalizations, 1U);
+    BOOST_CHECK(runnerThread != std::thread::id{});
+    BOOST_CHECK(finalizerThread == runnerThread);
+  }
+}
+
 BOOST_AUTO_TEST_CASE(ProviderRoleWorkerDoesNotOccupyComputeWorkerWhileWaitingForInputs)
 {
   RoleSpec consumer{
@@ -1772,6 +2020,7 @@ BOOST_AUTO_TEST_CASE(ProviderRoleWorkerPreparesRunnerOnlyAfterBoundedQueueAdmiss
   auto io = std::make_shared<FakeDependencyIo>();
   std::promise<void> started;
   std::atomic<std::size_t> preparationCalls{0};
+  std::atomic<std::size_t> rejectedNotifications{0};
   ProviderRoleWorker worker(
     1, 4, 1024, std::chrono::seconds(120), 1);
   std::promise<void> releasePromise;
@@ -1800,7 +2049,15 @@ BOOST_AUTO_TEST_CASE(ProviderRoleWorkerPreparesRunnerOnlyAfterBoundedQueueAdmiss
   BOOST_CHECK_EQUAL(preparationCalls.load(), 0);
   BOOST_CHECK_EQUAL(worker.snapshot().readyQueueDepth, 1);
 
+  auto rejected = worker.prepareRunnerAsync([] { return NativePreparedRunner{}; }, {},
+                                             [&] { ++rejectedNotifications; });
+  BOOST_CHECK_EQUAL(rejectedNotifications.load(), 1U);
+  BOOST_CHECK(rejected.wait_for(std::chrono::milliseconds::zero()) == std::future_status::ready);
+
   releasePromise.set_value();
+  BOOST_CHECK_EXCEPTION(rejected.get(), std::runtime_error, [] (const auto& error) {
+    return std::string_view(error.what()) == "ProviderRoleWorker preparation queue is full";
+  });
   BOOST_CHECK_NO_THROW(blocking.get());
   const auto result = prepared.get();
   BOOST_CHECK_EQUAL(preparationCalls.load(), 1);
@@ -3213,6 +3470,7 @@ BOOST_AUTO_TEST_CASE(ProviderRoleWorkerUsesProviderLocalExactForwardCache)
 BOOST_AUTO_TEST_CASE(DependencyWaitSchedulerBoundsOneThousandWaitsAndCompletesOnce)
 {
   DependencyWaitScheduler scheduler(4, 1000);
+  BOOST_CHECK_EQUAL(scheduler.snapshot().workerCount, 0U);
   std::atomic<bool> release{false};
   std::atomic<std::size_t> terminalCount{0};
   std::atomic<std::size_t> unexpectedTerminals{0};
@@ -3244,6 +3502,9 @@ BOOST_AUTO_TEST_CASE(DependencyWaitSchedulerBoundsOneThousandWaitsAndCompletesOn
         ++terminalCount;
       });
     BOOST_REQUIRE_EQUAL(admitted, DependencyWaitSubmitResult::Accepted);
+    if (i < 4) {
+      BOOST_CHECK_EQUAL(scheduler.snapshot().workerCount, i + 1);
+    }
   }
 
   const auto loaded = scheduler.snapshot();
@@ -3259,6 +3520,41 @@ BOOST_AUTO_TEST_CASE(DependencyWaitSchedulerBoundsOneThousandWaitsAndCompletesOn
   BOOST_CHECK_EQUAL(terminalCount.load(), 1000);
   BOOST_CHECK_EQUAL(unexpectedTerminals.load(), 0);
   BOOST_CHECK_EQUAL(duplicateTerminals.load(), 0);
+}
+
+BOOST_AUTO_TEST_CASE(DependencyWaitSchedulerReusesWaiterAcrossCompletionHandoff)
+{
+  std::promise<void> completionEntered;
+  auto entered = completionEntered.get_future();
+  std::promise<void> releaseCompletion;
+  auto release = releaseCompletion.get_future();
+  std::promise<DependencyWaitStatus> nextCompleted;
+  auto next = nextCompleted.get_future();
+  DependencyWaitScheduler scheduler(2, 4);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  auto ready = [] (const DependencyWaitControl&) { return DependencyWaitStatus::Completed; };
+
+  BOOST_REQUIRE_EQUAL(scheduler.submit("first", deadline, ready,
+    [&] (const DependencyWaitResult&) {
+      completionEntered.set_value();
+      release.wait_for(std::chrono::seconds(3));
+    }), DependencyWaitSubmitResult::Accepted);
+  BOOST_REQUIRE(entered.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+
+  auto ignore = [] (const DependencyWaitResult&) {};
+  BOOST_CHECK_EQUAL(scheduler.submit("first", deadline, ready, ignore),
+                    DependencyWaitSubmitResult::Duplicate);
+  BOOST_CHECK_EQUAL(scheduler.submit("next", deadline, ready,
+    [&] (const DependencyWaitResult& result) { nextCompleted.set_value(result.status); }),
+    DependencyWaitSubmitResult::Accepted);
+  BOOST_CHECK_EQUAL(scheduler.snapshot().workerCount, 1U);
+  BOOST_CHECK(!scheduler.waitForIdle(std::chrono::milliseconds(0)));
+  releaseCompletion.set_value();
+
+  BOOST_REQUIRE(next.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+  BOOST_CHECK_EQUAL(next.get(), DependencyWaitStatus::Completed);
+  BOOST_REQUIRE(scheduler.waitForIdle(std::chrono::seconds(2)));
+  BOOST_CHECK_EQUAL(scheduler.snapshot().completed, 2U);
 }
 
 BOOST_AUTO_TEST_CASE(DependencyWaitSchedulerRejectsOverflowExpiresAndCancels)
@@ -5389,7 +5685,17 @@ BOOST_AUTO_TEST_CASE(NativeEpochCoordinatorKeepsDecodeStateProviderLocal)
       observedIdentities.push_back(*role.candidateDecodeStateIdentity);
     };
 
-  const auto result = runNativeEpochCoordinator(std::move(config));
+  NativeEpochCoordinator coordinator(std::move(config));
+  std::size_t readyRoles = 0;
+  while (true) {
+    const auto ready = std::make_shared<std::promise<void>>();
+    auto settled = ready->get_future();
+    if (coordinator.advance([ready] { ready->set_value(); })) break;
+    BOOST_REQUIRE(settled.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    ++readyRoles;
+  }
+  const auto result = coordinator.takeResult();
+  BOOST_CHECK_EQUAL(readyRoles, 2U);
   BOOST_CHECK_EQUAL(result.epochsExecuted, 2);
   BOOST_CHECK_EQUAL(result.eventsPublished, 2);
   BOOST_CHECK(result.finalPayload.has_value());
@@ -5630,9 +5936,14 @@ BOOST_AUTO_TEST_CASE(NativeEpochCoordinatorRollsBackWhenDeadlineExpiresAfterRunn
   };
 
   std::atomic<std::size_t> calls{0};
+  const auto release = std::make_shared<std::promise<void>>();
+  auto runnerCanFinish = release->get_future().share();
   auto runner = makeNativeModelRunner(
-    [&calls] (const RoleExecutionContext&) {
+    [&calls, runnerCanFinish] (const RoleExecutionContext&) {
       calls.fetch_add(1);
+      if (runnerCanFinish.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+        throw std::runtime_error("coordinator blocked instead of yielding");
+      }
       NamedTensor logits;
       logits.name = "logits";
       logits.elementType = TensorElementType::Float32;
@@ -5702,12 +6013,30 @@ BOOST_AUTO_TEST_CASE(NativeEpochCoordinatorRollsBackWhenDeadlineExpiresAfterRunn
     return true;
   };
 
-  try {
-    runNativeEpochCoordinator(std::move(config));
-    BOOST_FAIL("expired coordinator should roll back before event publication");
-  }
-  catch (const std::runtime_error& error) {
-    BOOST_CHECK_EQUAL(error.what(), "REQUEST_DEADLINE");
+  {
+    NativeEpochCoordinator coordinator(std::move(config));
+    bool runnerReleased = false;
+    const auto unblock = ndn::make_scope_exit([&] {
+      if (!runnerReleased) release->set_value();
+    });
+    const auto notified = std::make_shared<std::promise<void>>();
+    auto ready = notified->get_future();
+    BOOST_REQUIRE(!coordinator.advance([notified] { notified->set_value(); }));
+    BOOST_CHECK(!coordinator.advance());
+    BOOST_CHECK_THROW(coordinator.takeResult(), std::logic_error);
+    BOOST_CHECK_EQUAL(events.load(), 0);
+    runnerReleased = true;
+    release->set_value();
+    BOOST_REQUIRE(ready.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    BOOST_CHECK_EQUAL(runtime.decodeStateSnapshot().candidates, 1U);
+    try {
+      coordinator.advance();
+      BOOST_FAIL("expired coordinator should roll back before event publication");
+    }
+    catch (const std::runtime_error& error) {
+      BOOST_CHECK_EQUAL(error.what(), "REQUEST_DEADLINE");
+    }
+    BOOST_CHECK_THROW(coordinator.advance(), std::logic_error);
   }
 
   BOOST_CHECK_EQUAL(calls.load(), 1);
@@ -5769,6 +6098,355 @@ BOOST_AUTO_TEST_CASE(NativeEpochCoordinatorCancelsPrefetchBeforeFirstRead)
   BOOST_CHECK_EQUAL(result.state.entries, 0U);
   BOOST_CHECK_EQUAL(result.state.pinnedEntries, 0U);
   BOOST_CHECK_EQUAL(result.state.candidates, 0U);
+}
+
+BOOST_AUTO_TEST_CASE(NativeEpochCoordinatorReportsLaterFirstReadFailureBeforePublishing)
+{
+  const auto result = runNativeEpochPublicationFailure(
+    NativeEpochPublicationFault::SecondFirstReadFailure);
+  BOOST_CHECK_EQUAL(result.error, "second first read failed");
+  BOOST_CHECK_EQUAL(result.prefetchCalls, 2U);
+  BOOST_CHECK_EQUAL(result.cancelCalls, 1U);
+  BOOST_CHECK_EQUAL(result.drainCalls, 1U);
+  BOOST_CHECK_EQUAL(result.completedPrefetches, 2U);
+  BOOST_CHECK_EQUAL(result.eventCalls, 0U);
+  BOOST_CHECK_EQUAL(result.publicationCalls, 0U);
+  BOOST_CHECK_EQUAL(result.state.commits, 0U);
+  BOOST_CHECK_EQUAL(result.state.rollbacks, 1U);
+  BOOST_CHECK_EQUAL(result.state.candidates, 0U);
+}
+
+namespace {
+
+void
+checkPreparationAfterInputFailure(bool deferFailure)
+{
+  NativeProviderRuntime runtime(1);
+  const auto identity = exactStateIdentity();
+  NativeExecutionPlan plan;
+  plan.roles = {"/Upstream", identity.roleName};
+  NativeDependencySpec input;
+  input.producers = {"/Upstream"};
+  input.consumers = {identity.roleName};
+  input.keyScope = "activation";
+  input.topicPrefix = "/ndnsf-di";
+  input.operationKind = "ACTIVATION";
+  input.objectNameTemplate =
+    "{producerProvider}/NDNSF/DI/ACTIVATION/{sessionId}/{producerRole}/bundle/{sequence}";
+  plan.dependencies = {input};
+  NativeProviderAssignment assignment;
+  assignment.providerByRole = {{"/Upstream", "/provider/B"}, {identity.roleName, "/provider/A"}};
+  auto io = std::make_shared<BlockingDependencyIo>();
+
+  const auto runner = makeNativeModelRunner([] (const RoleExecutionContext&) {
+    return std::map<std::string, TensorBundle>{};
+  });
+  std::promise<void> preparationStarted;
+  auto started = preparationStarted.get_future();
+  std::promise<void> releasePreparation;
+  auto release = releasePreparation.get_future();
+  std::promise<void> inputRejected;
+  auto rejected = inputRejected.get_future();
+  io->prefetchObserver = [&] (const std::string&) {
+    if (started.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+      throw std::runtime_error("preparation did not start before first read");
+    }
+    inputRejected.set_value();
+    throw std::runtime_error("injected first read failure");
+  };
+
+  NativeEpochCoordinatorConfig config{runtime, plan, assignment, io};
+  config.sessionId = "session-input-failure";
+  config.requestId = "request-a";
+  config.lineagePlanDigest = stateDigest('0');
+  config.localProvider = "/provider/A";
+  config.role = identity.roleName;
+  config.maxEpochs = 1;
+  config.terminalRole = false;
+  config.stateIdentityTemplate = identity;
+  config.positionPolicyDigest = identity.positionDigest;
+  config.samplingDigest = "sha256:sampling";
+  config.prepareRunner = [&] {
+    preparationStarted.set_value();
+    release.wait();
+    return runner;
+  };
+
+  std::promise<void> preparationNotified;
+  auto notified = preparationNotified.get_future();
+  std::optional<NativeEpochCoordinator> deferred;
+  const NativeEpochCoordinator::ReadyFactory makeReady = [&] {
+    return [&] { preparationNotified.set_value(); };
+  };
+  auto coordinator = std::async(std::launch::async, [&] {
+    if (deferFailure) {
+      deferred.emplace(std::move(config));
+      return deferred->advanceWithWorkReady(makeReady);
+    }
+    runNativeEpochCoordinator(std::move(config));
+    return true;
+  });
+  const auto reachedRead = rejected.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
+  const auto handlerStatus = coordinator.wait_for(deferFailure ? std::chrono::seconds(2)
+                                                               : std::chrono::milliseconds(100));
+  const auto notifiedBeforeRelease = notified.wait_for(std::chrono::seconds::zero());
+  releasePreparation.set_value();
+  BOOST_CHECK(reachedRead);
+  const auto isOriginalError = [] (const auto& error) {
+    return std::string_view(error.what()) == "injected first read failure";
+  };
+  if (deferFailure) {
+    BOOST_REQUIRE(handlerStatus == std::future_status::ready);
+    BOOST_CHECK(!coordinator.get());
+    BOOST_CHECK(notifiedBeforeRelease == std::future_status::timeout);
+    BOOST_REQUIRE(notified.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    BOOST_CHECK_EXCEPTION(deferred->advanceWithWorkReady(makeReady), std::runtime_error,
+                          isOriginalError);
+  }
+  else {
+    BOOST_CHECK(handlerStatus == std::future_status::timeout);
+    BOOST_CHECK_EXCEPTION(coordinator.get(), std::runtime_error, isOriginalError);
+  }
+  BOOST_CHECK(runtime.prepareRunnerAsync([runner] { return runner; }).get().runner == runner);
+}
+
+} // namespace
+
+BOOST_AUTO_TEST_CASE(NativeEpochCoordinatorDrainsPreparationAfterInputFailure)
+{
+  checkPreparationAfterInputFailure(false);
+}
+
+BOOST_AUTO_TEST_CASE(NativeEpochCoordinatorYieldsAfterInputFailureDuringPreparation)
+{
+  checkPreparationAfterInputFailure(true);
+}
+
+BOOST_AUTO_TEST_CASE(NativeEpochCoordinatorRetiresOwnedPreparationOrRoleAfterSettlement)
+{
+  for (const bool prepare : {true, false}) {
+    BOOST_TEST_CONTEXT("blocked model preparation=" << prepare) {
+      NativeProviderRuntime runtime(1);
+      const auto identity = exactStateIdentity();
+      auto io = std::make_shared<BlockingDependencyIo>();
+      NativeExecutionPlan plan;
+      plan.roles = {identity.roleName};
+      NativeProviderAssignment assignment;
+      assignment.providerByRole = {{identity.roleName, "/provider/A"}};
+      NativeEpochCoordinatorConfig config{runtime, plan, assignment, io};
+      config.sessionId = "session-abandon-owned-work";
+      config.requestId = "request-a";
+      config.lineagePlanDigest = stateDigest('0');
+      config.localProvider = "/provider/A";
+      config.role = identity.roleName;
+      config.maxEpochs = 1;
+      config.terminalRole = false;
+      config.stateIdentityTemplate = identity;
+      config.positionPolicyDigest = identity.positionDigest;
+      config.samplingDigest = "sha256:sampling";
+      config.initialInputs = {{"input_ids", makeEncodedTensorBundle("prompt",
+        {NamedTensor{"input_ids", TensorElementType::Int64, {1, 1},
+                     rawTensorPayload<std::int64_t>({11})}})}};
+
+      std::promise<void> entered;
+      std::promise<void> release;
+      auto released = release.get_future();
+      auto gate = [&] {
+        entered.set_value();
+        released.wait_for(std::chrono::seconds(3));
+      };
+      auto runner = makeNativeModelRunner([&] (const RoleExecutionContext&) {
+        if (!prepare) gate();
+        return std::map<std::string, TensorBundle>{};
+      });
+      if (prepare) {
+        config.prepareRunner = [&] {
+          gate();
+          return runner;
+        };
+      }
+      else {
+        NativeModelRunnerSpec spec;
+        spec.role = identity.roleName;
+        spec.kind = "onnx-model";
+        spec.path = "/tmp/stage-0.onnx";
+        runtime.registerRunner(std::move(spec), runner);
+      }
+
+      std::atomic_uint normalNotifications{0};
+      std::promise<void> settled;
+      auto completion = settled.get_future();
+      NativeEpochCoordinator coordinator(std::move(config));
+      BOOST_CHECK(!coordinator.advanceWithOwnedWork([&] {
+        return [&] { ++normalNotifications; };
+      }));
+      const auto began = entered.get_future().wait_for(std::chrono::seconds(2));
+      const auto deferred = coordinator.retireOwnedWork([&] { settled.set_value(); });
+      const auto beforeRelease = completion.wait_for(std::chrono::seconds::zero());
+      release.set_value();
+      BOOST_REQUIRE(began == std::future_status::ready);
+      BOOST_REQUIRE(deferred);
+      BOOST_CHECK(beforeRelease == std::future_status::timeout);
+      BOOST_CHECK(completion.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+      BOOST_CHECK(runtime.prepareRunnerAsync([runner] { return runner; }).get().runner == runner);
+      BOOST_CHECK_EQUAL(normalNotifications.load(), 0U);
+    }
+  }
+}
+
+BOOST_AUTO_TEST_CASE(ProviderRoleWorkerUsesSerialHandlerWithFullApplicationQueue)
+{
+  ndn_service_framework::BoundedWorkerPool handler("serial role fixture", 1);
+  handler.setThreadCount(1);
+  auto worker = std::make_shared<ProviderRoleWorker>(1, 1, 8, std::chrono::seconds(2), 8, true);
+  std::promise<void> attached;
+  BOOST_REQUIRE(handler.post([&] {
+    auto source = handler.attachSource([weak = std::weak_ptr<ProviderRoleWorker>(worker)] {
+      if (auto owner = weak.lock()) return owner->runApplicationTurn();
+      return std::chrono::steady_clock::time_point::max();
+    });
+    worker->attachApplicationExecutor([&handler, source = std::move(source)] {
+      handler.notifySource(source);
+    });
+    attached.set_value();
+  }));
+  BOOST_REQUIRE(attached.get_future().wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+
+  std::promise<void> blocked;
+  std::promise<void> release;
+  auto released = release.get_future();
+  BOOST_REQUIRE(handler.post([&] {
+    blocked.set_value();
+    released.wait_for(std::chrono::seconds(3));
+  }));
+  const auto occupied = blocked.get_future().wait_for(std::chrono::seconds(2));
+  const bool filled = handler.post([] {});
+  BOOST_CHECK(!handler.post([] {}));
+
+  std::promise<bool> dependencyThread;
+  auto dependency = dependencyThread.get_future();
+  const auto accepted = worker->dependencyReadySubmitter()({
+    [&] { dependencyThread.set_value(handler.isCurrentThread()); }, {}});
+  auto preparation = worker->prepareRunnerAsync([&] {
+    if (!handler.isCurrentThread()) throw std::runtime_error("preparation left the handler");
+    return makeNativeModelRunner([] (const RoleExecutionContext&) {
+      return std::map<std::string, TensorBundle>{};
+    });
+  });
+  BOOST_CHECK(preparation.wait_for(std::chrono::steady_clock::duration::zero()) ==
+              std::future_status::timeout);
+  release.set_value();
+  BOOST_REQUIRE(occupied == std::future_status::ready);
+  BOOST_REQUIRE(filled);
+  BOOST_CHECK(accepted);
+  BOOST_REQUIRE(dependency.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+  BOOST_CHECK(dependency.get());
+  BOOST_REQUIRE(preparation.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+  BOOST_CHECK(preparation.get().runner);
+  BOOST_CHECK_EQUAL(handler.getStartedThreadCount(), 1U);
+  handler.shutdown();
+}
+
+BOOST_AUTO_TEST_CASE(ProviderApplicationExecutorWakesAtSourceDeadline)
+{
+  using Clock = std::chrono::steady_clock;
+  using Pool = ndn_service_framework::BoundedWorkerPool;
+  Pool handler("serial deadline fixture");
+  handler.setThreadCount(1);
+  std::promise<std::shared_ptr<Pool::AttachedSource>> attached;
+  std::promise<bool> deadlineReached;
+  std::optional<Clock::time_point> deadline;
+  BOOST_REQUIRE(handler.post([&] {
+    attached.set_value(handler.attachSource([&] {
+      const auto now = Clock::now();
+      if (!deadline) deadline = now + std::chrono::milliseconds(40);
+      if (now < *deadline) return *deadline;
+      deadlineReached.set_value(handler.isCurrentThread());
+      return Clock::time_point::max();
+    }));
+  }));
+  auto source = attached.get_future().get();
+  auto fired = deadlineReached.get_future();
+  handler.notifySource(source);
+  BOOST_REQUIRE(fired.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+  BOOST_CHECK(fired.get());
+  handler.shutdown();
+}
+
+BOOST_AUTO_TEST_CASE(NativeEpochCoordinatorSuspendsOnInitialInputBeforeRunningRole)
+{
+  struct GatedInputIo : BlockingDependencyIo
+  {
+    std::future<TensorBundle>
+    prefetchInput(const std::string&, const DependencyEdge&) override
+    {
+      ++reads;
+      return input.get_future();
+    }
+
+    PrefetchOperation
+    prefetchInputWithFirstReadBarrier(const std::string& sessionId,
+                                      const DependencyEdge& edge) override
+    {
+      auto operation = BlockingDependencyIo::prefetchInputWithFirstReadBarrier(sessionId, edge);
+      operation.notifyWhenReady = [this] (std::function<void()> observer) {
+        notify = std::move(observer);
+      };
+      return operation;
+    }
+
+    std::size_t reads = 0;
+    std::promise<TensorBundle> input;
+    std::function<void()> notify;
+  };
+  NativeProviderRuntime runtime(1);
+  const auto identity = exactStateIdentity();
+  NativeExecutionPlan plan;
+  plan.roles = {"/Upstream", identity.roleName};
+  NativeDependencySpec input;
+  input.producers = {"/Upstream"};
+  input.consumers = {identity.roleName};
+  input.keyScope = "activation";
+  input.topicPrefix = "/ndnsf-di";
+  input.operationKind = "ACTIVATION";
+  input.objectNameTemplate =
+    "{producerProvider}/NDNSF/DI/ACTIVATION/{sessionId}/{producerRole}/bundle/{sequence}";
+  plan.dependencies = {input};
+  NativeProviderAssignment assignment;
+  assignment.providerByRole = {{"/Upstream", "/provider/B"}, {identity.roleName, "/provider/A"}};
+  const auto io = std::make_shared<GatedInputIo>();
+  NativeEpochCoordinatorConfig config{runtime, plan, assignment, io};
+  config.sessionId = "session-initial-input";
+  config.requestId = "request-a";
+  config.lineagePlanDigest = stateDigest('0');
+  config.localProvider = "/provider/A";
+  config.role = identity.roleName;
+  config.maxEpochs = 1;
+  config.terminalRole = false;
+  config.stateIdentityTemplate = identity;
+  config.positionPolicyDigest = identity.positionDigest;
+  config.samplingDigest = "sha256:sampling";
+
+  NativeEpochCoordinator coordinator(std::move(config));
+  std::promise<void> resumed;
+  auto ready = resumed.get_future();
+  const NativeEpochCoordinator::ReadyFactory makeReady = [&] {
+    return [&] { resumed.set_value(); };
+  };
+  auto first = std::async(std::launch::async, [&] {
+    return coordinator.advanceWithWorkReady(makeReady);
+  });
+  const bool suspended = first.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+  io->input.set_exception(std::make_exception_ptr(std::runtime_error("initial read rejected")));
+  BOOST_REQUIRE(suspended);
+  BOOST_CHECK(!first.get());
+  BOOST_REQUIRE(io->notify);
+  BOOST_CHECK(ready.wait_for(std::chrono::milliseconds::zero()) == std::future_status::timeout);
+  std::exchange(io->notify, {})();
+  BOOST_CHECK_NO_THROW(ready.get());
+  BOOST_CHECK_EXCEPTION(coordinator.advanceWithWorkReady(makeReady), std::runtime_error,
+    [] (const auto& error) { return std::string_view(error.what()) == "initial read rejected"; });
+  BOOST_CHECK_EQUAL(io->reads, 1U);
 }
 
 BOOST_AUTO_TEST_CASE(NativeEpochCoordinatorRollsBackFailedFeedbackPublication)
@@ -7319,8 +7997,11 @@ BOOST_AUTO_TEST_CASE(NativeProviderTelemetryCollectorCachesMergedFactsAndEwma)
   public:
     void start() override { ++starts; }
     void stop() noexcept override { ++stops; }
-    ProviderResourceSnapshot sample(std::chrono::milliseconds) override
+    ProviderResourceSnapshot sample(std::chrono::milliseconds timeout) override
     {
+      ++samples;
+      sampleThread = std::this_thread::get_id();
+      sampleTimeout = timeout;
       return latest();
     }
     ProviderResourceSnapshot latest() const override
@@ -7341,6 +8022,9 @@ BOOST_AUTO_TEST_CASE(NativeProviderTelemetryCollectorCachesMergedFactsAndEwma)
 
     int starts = 0;
     int stops = 0;
+    int samples = 0;
+    std::thread::id sampleThread;
+    std::chrono::milliseconds sampleTimeout{};
     mutable int reads = 0;
   };
 
@@ -7421,6 +8105,63 @@ BOOST_AUTO_TEST_CASE(NativeProviderTelemetryCollectorCachesMergedFactsAndEwma)
   BOOST_CHECK(lastJson.find(
     "\"dependencyWaitOverloadReason\":\"DEPENDENCY_WAIT_SCHEDULER_OVERLOAD\"") !=
               std::string::npos);
+
+  collector.start();
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (collector.snapshot().sequence == snapshot.sequence &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  collector.stop();
+  BOOST_CHECK_GT(collector.snapshot().sequence, snapshot.sequence);
+  BOOST_CHECK_GT(probe->samples, 0);
+  BOOST_CHECK(probe->sampleThread != std::this_thread::get_id());
+  BOOST_CHECK_EQUAL(probe->starts, 0);
+  BOOST_CHECK_EQUAL(probe->stops, 0);
+
+  NativeProviderTelemetryCollector onDemand(
+    probe, [] { return ProviderRoleWorkerSnapshot{}; });
+  const auto samples = probe->samples;
+  onDemand.refreshBeforeAck(std::chrono::steady_clock::now());
+  BOOST_CHECK_EQUAL(probe->samples, samples);
+  const auto timeout = ProviderResourceProbeConfig{}.readTimeout;
+  onDemand.refreshBeforeAck(std::chrono::steady_clock::now() + timeout / 2);
+  BOOST_CHECK_EQUAL(probe->samples, samples);
+  onDemand.refreshBeforeAck(std::chrono::steady_clock::time_point::max());
+  BOOST_REQUIRE_EQUAL(probe->samples, samples + 1);
+  BOOST_CHECK(probe->sampleThread == std::this_thread::get_id());
+  BOOST_CHECK(probe->sampleTimeout == timeout);
+  BOOST_CHECK(onDemand.snapshot().resources.isMeasured());
+  const auto sampledSequence = onDemand.snapshot().sequence;
+  onDemand.refreshBeforeAck(std::chrono::steady_clock::time_point::max());
+  BOOST_CHECK_EQUAL(probe->samples, samples + 1);
+  BOOST_CHECK_EQUAL(onDemand.snapshot().sequence, sampledSequence + 1);
+
+  std::atomic<unsigned> capacityVersion{0};
+  std::promise<void> firstCapacityCaptured;
+  auto firstCapacityReady = firstCapacityCaptured.get_future();
+  std::promise<void> releaseFirstCapacity;
+  auto firstCapacityReleased = releaseFirstCapacity.get_future();
+  NativeProviderTelemetryCollector concurrent(
+    probe, [&] {
+      ProviderRoleWorkerSnapshot capacity;
+      capacity.readyQueueDepth = ++capacityVersion;
+      if (capacity.readyQueueDepth == 1) {
+        firstCapacityCaptured.set_value();
+        firstCapacityReleased.wait();
+      }
+      return capacity;
+    });
+  auto firstRefresh = std::async(std::launch::async, [&] { concurrent.refresh(); });
+  {
+    const auto unblock = ndn::make_scope_exit([&] { releaseFirstCapacity.set_value(); });
+    BOOST_REQUIRE(firstCapacityReady.wait_for(std::chrono::seconds(2)) ==
+                  std::future_status::ready);
+    concurrent.refresh();
+  }
+  firstRefresh.get();
+  BOOST_CHECK_EQUAL(concurrent.snapshot().capacity.readyQueueDepth, 2U);
+  BOOST_CHECK_EQUAL(concurrent.snapshot().sequence, 2U);
 }
 
 BOOST_AUTO_TEST_CASE(ExecutionEvidenceRoundTripsAndExcludesSecrets)
@@ -7738,6 +8479,33 @@ BOOST_AUTO_TEST_CASE(NativeEpochCoordinatorProducesTextAndTerminalFeedback)
     std::atomic<bool> eventAdmitted{false};
   };
   std::shared_ptr<FirstReadGate> firstReadGate;
+  struct GatedFeedbackIo : BlockingDependencyIo
+  {
+    PrefetchOperation
+    prefetchInputWithFirstReadBarrier(const std::string& sessionId,
+                                      const DependencyEdge& edge) override
+    {
+      auto operation = BlockingDependencyIo::prefetchInputWithFirstReadBarrier(sessionId, edge);
+      feedback = std::move(operation.result);
+      operation.result = admitted.get_future();
+      operation.notifyWhenReady = [this](std::function<void()> observer) {
+        notify = std::move(observer);
+      };
+      return operation;
+    }
+
+    void
+    releaseFeedback()
+    {
+      admitted.set_value(feedback.get());
+      std::exchange(notify, {})();
+    }
+
+    std::future<TensorBundle> feedback;
+    std::promise<TensorBundle> admitted;
+    std::function<void()> notify;
+  };
+  std::shared_ptr<GatedFeedbackIo> gatedIo;
   bool captureRunError = false;
   bool failNextCompatibilityPrefetch = false;
   bool failCompatibilityFeedbackPublication = false;
@@ -7826,7 +8594,8 @@ BOOST_AUTO_TEST_CASE(NativeEpochCoordinatorProducesTextAndTerminalFeedback)
 
     NativeProviderAssignment assignment;
     assignment.providerByRole[runnerSpec.role] = identity.providerIdentity;
-    auto io = std::make_shared<BlockingDependencyIo>();
+    std::shared_ptr<BlockingDependencyIo> io = gatedIo;
+    if (!io) io = std::make_shared<BlockingDependencyIo>();
     io->promptCancellationSupported = promptCancellationSupported;
     if (firstReadGate) {
       const auto gate = firstReadGate;
@@ -7932,7 +8701,62 @@ BOOST_AUTO_TEST_CASE(NativeEpochCoordinatorProducesTextAndTerminalFeedback)
     NativeEpochCoordinatorResult result;
     std::string error;
     try {
-      result = runNativeEpochCoordinator(std::move(config));
+      if (gatedIo) {
+        std::promise<void> releasePreparation;
+        auto prepared = releasePreparation.get_future().share();
+        config.prepareRunner = [runner, prepared] {
+          prepared.wait();
+          return runner;
+        };
+        NativeEpochCoordinator coordinator(std::move(config));
+        bool preparationReleased = false;
+        const auto unblockPreparation = ndn::make_scope_exit([&] {
+          if (!preparationReleased) releasePreparation.set_value();
+        });
+        const auto advance = [&coordinator] {
+          auto ready = std::make_shared<std::promise<void>>();
+          auto observed = ready->get_future();
+          const bool done = coordinator.advanceWithWorkReady([ready] {
+            return [ready] { ready->set_value(); };
+          });
+          return std::make_pair(done, std::move(observed));
+        };
+        auto firstAdvance = std::async(std::launch::async, advance);
+        const bool suspended = firstAdvance.wait_for(std::chrono::seconds(2)) ==
+          std::future_status::ready;
+        if (!suspended) {
+          preparationReleased = true;
+          releasePreparation.set_value();
+        }
+        BOOST_REQUIRE(suspended);
+        auto [prepDone, prepReady] = firstAdvance.get();
+        BOOST_REQUIRE(!prepDone);
+        BOOST_CHECK(prepReady.wait_for(std::chrono::milliseconds::zero()) ==
+                    std::future_status::timeout);
+        BOOST_CHECK(tokenInputs->empty());
+        preparationReleased = true;
+        releasePreparation.set_value();
+        BOOST_REQUIRE(prepReady.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+        auto [firstDone, firstRole] = advance();
+        BOOST_REQUIRE(!firstDone);
+        BOOST_REQUIRE(firstRole.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+        auto [inputDone, inputReady] = advance();
+        BOOST_REQUIRE(!inputDone);
+        BOOST_REQUIRE(gatedIo->notify);
+        BOOST_CHECK(inputReady.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
+        BOOST_CHECK_EQUAL(events.size(), 1U);
+        BOOST_CHECK_EQUAL(tokenInputs->size(), 1U);
+        gatedIo->releaseFeedback();
+        BOOST_REQUIRE(inputReady.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+        auto [secondDone, secondRole] = advance();
+        BOOST_REQUIRE(!secondDone);
+        BOOST_REQUIRE(secondRole.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+        BOOST_REQUIRE(advance().first);
+        result = coordinator.takeResult();
+      }
+      else {
+        result = runNativeEpochCoordinator(std::move(config));
+      }
     }
     catch (const std::exception& caught) {
       if (!captureRunError) {
@@ -7944,6 +8768,12 @@ BOOST_AUTO_TEST_CASE(NativeEpochCoordinatorProducesTextAndTerminalFeedback)
                          std::move(ioEvents), std::move(timeline), std::move(io),
                          std::move(error), runtime.decodeStateSnapshot(), std::move(*tokenInputs)};
   };
+
+  gatedIo = std::make_shared<GatedFeedbackIo>();
+  const auto suspended = run({{0.0F, 5.0F, 0.0F, 0.0F}, {0.0F, 0.0F, 5.0F, 0.0F}}, {});
+  BOOST_CHECK_EQUAL(suspended.events.size(), 2U);
+  BOOST_CHECK_EQUAL(suspended.result.epochsExecuted, 2U);
+  gatedIo.reset();
 
   const auto maxTokens = run({
     {0.0F, 5.0F, 0.0F, 0.0F},

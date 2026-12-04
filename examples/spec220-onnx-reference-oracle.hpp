@@ -4,6 +4,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -16,6 +17,7 @@ struct CompleteKvCapture
   std::string boot;
   const std::vector<ndnsf::di::NativeJson>& requests;
   bool captureLogits = true;
+  const std::vector<ndnsf::di::NativeJson>* warmupRequests = nullptr;
 };
 
 /** Independently replay pinned greedy cold/warm inputs through the unsplit CPU model.
@@ -24,7 +26,7 @@ struct CompleteKvCapture
  */
 ndnsf::di::NativeJson
 validateOnnxReference(const ndnsf::di::NativeJson& requester,
-                      const std::string& expectedRuntimeVersion,
+                      const std::optional<std::string>& expectedRuntimeVersion,
                       const std::vector<CompleteKvCapture>& captures = {});
 
 } // namespace spec220::oracle

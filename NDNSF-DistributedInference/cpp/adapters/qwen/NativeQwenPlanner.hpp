@@ -20,6 +20,13 @@ namespace ndnsf::di::qwen {
 
 struct QwenTpShape;
 
+enum class QwenTpProjection
+{
+  PARTIAL_SUM,
+  FULL_K,
+  FULL_K_LOCAL_OUTPUT,
+};
+
 /** Native counterpart of the maintained three-stage Qwen splitter.
  *
  * The adapter consumes an already inspected, digest-bound graph.  It does not
@@ -60,7 +67,8 @@ public:
     const std::function<NativeSourceRegionBoundary(
       const std::vector<std::string>&, const std::vector<std::string>&)>& region,
     const NativeStateTensorMapping& stateMapping, const ExtensionControl& control,
-    const std::map<std::string, std::vector<std::uint64_t>>& rankWeights = {}) const;
+    const std::map<std::string, std::vector<std::uint64_t>>& rankWeights = {},
+    QwenTpProjection projection = QwenTpProjection::PARTIAL_SUM) const;
   /** Build the maintained semantic graph from pinned model metadata. This is
    * not a mapping from decoder layers to canonical ONNX node indices. */
   NativeGraphSnapshot inspectGraph(const NativeModelDescriptor& model,

@@ -754,6 +754,7 @@ validateMultiTokenOutput(const std::filesystem::path& root, unsigned round,
 struct StatisticsRows
 {
   std::vector<NativeJson> requests;
+  std::vector<NativeJson> warmupRequests;
   std::string provider;
   std::string boot;
   std::string actor;
@@ -1025,6 +1026,9 @@ validateMiniNdn(const NativeJson& state, const NativeJson& config,
   for (const auto& actor : config.at("actors")) {
     expected.emplace(actor.at("id").get<std::string>(),
                      namespaces.at(actor.at("node").get<std::string>()));
+    if (config.value("warmup_first_turn", false) && actor.at("kind") == "requester") {
+      expected.emplace("requester-warmup", namespaces.at(actor.at("node").get<std::string>()));
+    }
   }
   for (const auto& [id, value] : namespaces)
     expected.emplace("nfd." + id, value);
@@ -3974,6 +3978,57 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
   const auto requesterConfig = readJson(requesterRoot / (requesterId + ".json"));
   const auto& turns = requesterConfig.at("turns");
   const auto& request = requesterConfig.at("request");
+  if (config.value("performance_only", false)) {
+    if (!state.value("performance_only", false) || !minindn || !modelReference || exact ||
+        requireDistributedGpu || !referenceSourcePath.empty() ||
+        state.value("diagnostic_logging", false) || state.value("runtime_timing", false) ||
+        requesterConfig.contains("statistics_file") || requesterConfig.contains("oracle") ||
+        requesterConfig.at("conversation").contains("checkpoint_output_file"))
+      chainFailure("deployment-performance-only-configuration");
+    auto expected = config.at("requester");
+    if (!expected.contains("schema")) expected["schema"] = "ndnsf-di-native-requester-v1";
+    expected.erase("statistics_file");
+    expected.erase("oracle");
+    expected.at("conversation").erase("checkpoint_output_file");
+    for (auto& turn : expected.at("turns")) turn.erase("checkpoint_output_file");
+    if (expected != requesterConfig || (fixed && turns.size() < 2))
+      chainFailure("deployment-performance-requester-binding");
+    if (config.value("warmup_first_turn", false)) {
+      const auto& warmup = state.at("warmup");
+      if (launched.count("requester-warmup") != 1 || warmup.at("completion") != "EXITED" ||
+          nonnegativeInteger(warmup.at("exit_code")) != 0 ||
+          warmup.at("cleanup").at("status") != "ZERO" || warmup.at("cleanup").at("forced") != false)
+        chainFailure("deployment-performance-warmup");
+    }
+    for (const auto& row : state.at("launches")) {
+      const auto& argv = row.at("argv");
+      for (const auto* option : {"--statistics-file", "--sample-kv-state-values",
+                                  "--capture-complete-kv-state", "--capture-logits-output",
+                                  "--capture-ort-profiles"}) {
+        if (std::find(argv.begin(), argv.end(), option) != argv.end())
+          chainFailure("deployment-performance-only-capture");
+      }
+    }
+    for (const auto& turn : turns) {
+      if (turn.contains("checkpoint_output_file"))
+        chainFailure("deployment-performance-only-capture");
+    }
+    auto reference = spec220::oracle::validateOnnxReference(requesterConfig, std::nullopt);
+    NativeJson results = NativeJson::array();
+    for (const auto& round : reference.at("rounds")) {
+      const auto generated = round.at("tokenIds").size();
+      const auto input = nonnegativeInteger(round.at("inputTokens"));
+      if ((requireMultiToken && generated < 2) ||
+          (fixed && (input != fixed->inputTokens || generated != fixed->outputTokens)))
+        chainFailure("deployment-performance-token-budget");
+      results.push_back({{"newInputTokens", input}, {"generatedTokens", generated},
+                         {"prefixTokens", round.at("prefixTokens")}});
+    }
+    return {{"scope", "deployment-production-timing-reference"}, {"bootId", boot},
+      {"configurationSha256", digest}, {"rounds", std::move(results)},
+      {"modelReference", std::move(reference)}, {"checkpointAuthentication", "VERIFIED"},
+      {"providerRuntimeVersionMatch", "NOT_EVALUATED"}, {"cleanup", "ZERO_NONFORCED"}};
+  }
   // Spec 272 C8: an independent-request deployment has no conversation; the
   // DeepSeek tensor branch must run before the conversation configuration is
   // required, and it fails explicitly when its independent reference is absent.
@@ -4143,6 +4198,63 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
   const auto rounds = static_cast<unsigned>(turns.size());
   const auto requester = readStatistics(requesterStatisticsPath,
     "ndnsf-di-native-requester-statistics-v1", rounds, false);
+  std::optional<NativeJson> warmup;
+  if (config.value("warmup_first_turn", false)) {
+    if (!minindn || automaticPlacement || !launched.count("requester-warmup"))
+      chainFailure("deployment-warmup-configuration");
+    const auto& terminal = state.at("warmup");
+    const auto& measured = requester.requests.front();
+    const auto warmupRoot = root / "warmup";
+    const auto warmupConfigPath = warmupRoot / (requesterId + ".json");
+    const auto& launches = state.at("launches");
+    const auto launch = std::find_if(launches.begin(), launches.end(), [] (const auto& item) {
+      return item.at("id") == "requester-warmup";
+    });
+    if (launch == launches.end() || launch->at("kind") != "requester" ||
+        launch->at("proof").at("pid") != terminal.at("pid") ||
+        launch->at("argv") != NativeJson::array({
+          (std::filesystem::path(config.at("release").at("prefix").get<std::string>()) /
+            "bin/DI_NativeRequester").string(), "--config", warmupConfigPath.string()}))
+      chainFailure("deployment-warmup-launch");
+    auto warmConfig = readJson(warmupConfigPath);
+    const auto warmTurn = warmConfig.at("turns").at(0);
+    const auto warmConversation = warmConfig.at("conversation");
+    const auto warmStats = warmupRoot / "requester-statistics.jsonl";
+    const auto warmCheckpoint = warmupRoot / "checkpoint.json";
+    if (warmConfig.at("turns").size() != 1 ||
+        warmTurn.at("input_file") != turns.at(0).at("input_file") ||
+        warmTurn.at("options_file") != (warmupRoot / "options.json").string() ||
+        warmTurn.at("output_file") != (warmupRoot / "output.json").string() ||
+        warmTurn.at("checkpoint_output_file") != warmCheckpoint.string() ||
+        warmConfig.at("statistics_file") != warmStats.string() ||
+        warmConversation.at("owner") != owner ||
+        warmConversation.at("journal").at("state_root") != (warmupRoot / "journal").string() ||
+        readPrivateJson(warmCheckpoint).at("conversationId") ==
+          readPrivateJson(turns.at(0).at("checkpoint_output_file").get<std::string>())
+            .at("conversationId"))
+      chainFailure("deployment-warmup-configuration");
+    auto measuredConfig = requesterConfig;
+    for (const auto* key : {"turns", "conversation", "statistics_file"}) {
+      warmConfig.erase(key);
+      measuredConfig.erase(key);
+    }
+    if (warmConfig != measuredConfig)
+      chainFailure("deployment-warmup-model-or-placement");
+    warmup = readStatistics(warmStats,
+      "ndnsf-di-native-requester-statistics-v1", 1, false).requests.front();
+    if (terminal.at("completion") != "EXITED" || terminal.at("exit_code") != 0 ||
+        terminal.at("pid") == state.at("requester").at("pid") ||
+        warmup->at("turn") != 0 || warmup->at("completed") != true ||
+        warmup->at("checkpointWritten") != true || warmup->at("planDigest") == "" ||
+        warmup->at("requestId") == "" || warmup->at("clockDomain") != measured.at("clockDomain") ||
+        nonnegativeInteger(warmup->at("finishedSteadyNs")) >
+          nonnegativeInteger(measured.at("startedSteadyNs")))
+      chainFailure("deployment-warmup-request");
+    for (const auto& round : requester.requests) {
+      if (round.at("requestId") == warmup->at("requestId"))
+        chainFailure("deployment-warmup-request-reused");
+    }
+  }
   std::vector<StatisticsRows> providers;
   std::vector<std::pair<std::filesystem::path, bool>> providerKvCaptures;
   std::map<std::string, std::vector<std::string>> gpuUuids;
@@ -4167,9 +4279,27 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
     const auto statisticsPath = actor.contains("parameters")
       ? actor.at("parameters").value("statistics-file", (actorRoot(id) / (id + "-statistics.jsonl")).string())
       : (actorRoot(id) / (id + "-statistics.jsonl")).string();
+    const auto rolesPerRound = roleCount == roleCounts.end() ? 1 : roleCount->second;
     providers.push_back(readStatistics(statisticsPath,
-      "ndnsf-di-native-request-statistics-v1", rounds, true, automaticPlacement,
-      roleCount == roleCounts.end() ? 1 : roleCount->second));
+      "ndnsf-di-native-request-statistics-v1", rounds + (warmup ? 1U : 0U), true,
+      automaticPlacement, rolesPerRound));
+    if (warmup) {
+      auto& provider = providers.back();
+      std::set<std::string> warmedRoles;
+      auto end = provider.requests.begin() + static_cast<std::ptrdiff_t>(rolesPerRound);
+      for (auto row = provider.requests.begin(); row != end; ++row) {
+        const auto role = row->at("role").get<std::string>();
+        if (!placement.contains(role) || placement.at(role) != identity ||
+            !warmedRoles.insert(role).second || row->at("clockDomain") != warmup->at("clockDomain") ||
+            nonnegativeInteger(row->at("finishedSteadyNs")) >
+              nonnegativeInteger(requester.requests.front().at("startedSteadyNs")))
+          chainFailure("deployment-warmup-role");
+        validateProviderStatistics(provider, *row, warmup->at("requestId").get<std::string>(),
+                                   warmup->at("planDigest").get<std::string>(), identity);
+      }
+      provider.warmupRequests.assign(provider.requests.begin(), end);
+      provider.requests.erase(provider.requests.begin(), end);
+    }
     if (exact) {
       const bool captureLogits = actor.contains("parameters") &&
         actor.at("parameters").contains("capture-logits-output");
@@ -4522,6 +4652,9 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
     {"materialFetch", "NOT_EVALUATED"}, {"grantAudit", "NOT_EVALUATED"},
     {"placementAudit", "NOT_EVALUATED"}, {"restoreAudit", "NOT_EVALUATED"},
     {"checkpointAuthentication", "NOT_EVALUATED"}, {"fullPathQualification", "NOT_RUN"}};
+  if (warmup) {
+    receipt["warmupRequestId"] = warmup->at("requestId");
+  }
   if (modelReference) {
     std::set<std::string> versions;
     for (const auto& provider : providers)
@@ -4584,7 +4717,7 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
         const auto& provider = providers[i];
         const auto& [directory, captureLogits] = providerKvCaptures.at(i);
         captures.push_back({directory, provider.provider, provider.boot, provider.requests,
-                            captureLogits});
+                            captureLogits, &provider.warmupRequests});
       }
     }
     receipt["modelReference"] = spec220::oracle::validateOnnxReference(
@@ -5055,7 +5188,7 @@ main(int argc, char** argv)
       if (parseCount(tokens, counts.tokensPerTurn) &&
           counts.tokensPerTurn >= 2 &&
           counts.tokensPerTurn <= ndnsf::di::MAX_NATIVE_GENERATED_TOKENS &&
-          parseCount(providers, counts.providers) && counts.providers >= 2)
+          parseCount(providers, counts.providers) && counts.providers >= 1)
         exact = counts;
       else
         invalidOptions = true;

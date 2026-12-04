@@ -615,6 +615,13 @@ BOOST_AUTO_TEST_CASE(ExplicitMemberReferencesRejectMissingForeignAndRankAliasesB
                     {"/foreign/crypto-fixture/seg=0"}), std::invalid_argument);
   BOOST_CHECK_THROW(producer.sealOperation(operation, "/provider/P0", "src", "dst", "tensor", plaintext, 100,
                     names), std::invalid_argument);
+  const auto alias = ndn::Name(names.front()).toUri(ndn::name::UriFormat::CANONICAL);
+  BOOST_CHECK_NE(alias, names.front());
+  BOOST_CHECK_EXCEPTION(producer.sealOperation(operation, "0", "src", "dst", "tensor",
+                    {{'x'}, {'y'}}, 100, {names.front(), alias}), std::invalid_argument,
+    [](const auto& error) {
+      return std::string(error.what()).find("repeat a segment") != std::string::npos;
+    });
   BOOST_CHECK_THROW(ProviderGroupCoordinator::makeDataName(capability, CollectiveOperationManifestV1{}, 0),
                     std::invalid_argument);
   const auto sealed = producer.sealOperation(operation, "0", "src", "dst", "tensor", plaintext, 100, names);
@@ -627,7 +634,7 @@ BOOST_AUTO_TEST_CASE(ExplicitMemberReferencesRejectMissingForeignAndRankAliasesB
   BOOST_CHECK(!consumer.terminal());
   BOOST_CHECK(consumer.acceptSegment(sealed.manifest, sealed.segments.front(), names.front()) ==
               DataSegmentReplayWindow::Result::Accepted);
-  BOOST_CHECK(consumer.acceptSegment(sealed.manifest, sealed.segments.front(), names.front()) ==
+  BOOST_CHECK(consumer.acceptSegment(sealed.manifest, sealed.segments.front(), alias) ==
               DataSegmentReplayWindow::Result::Duplicate);
 }
 

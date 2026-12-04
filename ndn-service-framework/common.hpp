@@ -13,10 +13,12 @@
 #include <thread>
 #include <utility>
 #include <stdexcept>
+#include <system_error>
 #include <atomic>
 #include <condition_variable>
 #include <chrono>
 #include <deque>
+#include <list>
 #include <vector>
 #include <ndn-cxx/face.hpp>
 #include <ndn-svs/svspubsub.hpp>
@@ -324,19 +326,18 @@ namespace ndn_service_framework{
         void
         setThreadCount(size_t threadCount)
         {
-            shutdown();
+            std::lock_guard<std::mutex> lifecycleLock(m_lifecycleMutex);
             {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                m_stopping = false;
-                m_threadCount = threadCount;
+                std::lock_guard lock(m_mutex);
+                if (!m_source.expired()) {
+                    throw std::logic_error("cannot resize an executor with an attached work source");
+                }
             }
-            if (threadCount == 0) {
-                return;
-            }
+            stopWorkers();
+            std::lock_guard<std::mutex> lock(m_mutex);
             m_workers.reserve(threadCount);
-            for (size_t i = 0; i < threadCount; ++i) {
-                m_workers.emplace_back([this] { run(); });
-            }
+            m_threadCount = threadCount;
+            m_stopping = false;
         }
 
         size_t
@@ -344,6 +345,13 @@ namespace ndn_service_framework{
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             return m_threadCount;
+        }
+
+        size_t
+        getStartedThreadCount() const
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            return m_workers.size();
         }
 
         size_t
@@ -360,28 +368,93 @@ namespace ndn_service_framework{
         }
 
         bool
-        post(std::function<void()> task)
-        {
-            if (!task) {
-                return false;
-            }
+        post(std::function<void()> task, bool allowGrowth = true);
 
+        using WorkDeadline = std::chrono::steady_clock::time_point;
+        using WorkSource = std::function<WorkDeadline()>;
+
+        struct AttachedSource
+        {
+            WorkSource run;
+            WorkDeadline deadline = WorkDeadline::max();
+            bool notified = false;
+        };
+
+        /** Attach one bounded application queue to a running serial executor.
+         * The source supplies its next wake time and owns all its work items. */
+        std::shared_ptr<AttachedSource>
+        attachSource(WorkSource run)
+        {
+            if (!run || !isCurrentThread()) {
+                throw std::logic_error("work source requires its serial executor");
+            }
+            auto source = std::make_shared<AttachedSource>(AttachedSource{std::move(run)});
+            std::lock_guard lock(m_mutex);
+            if (m_stopping || m_threadCount != 1 || !m_source.expired()) {
+                throw std::logic_error("worker pool cannot attach another work source");
+            }
+            m_source = source;
+            return source;
+        }
+
+        void
+        notifySource(const std::shared_ptr<AttachedSource>& source)
+        {
             {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                if (m_threadCount == 0) {
-                    return false;
-                }
-                if (m_stopping || m_tasks.size() >= m_maxQueueSize) {
-                    return false;
-                }
-                m_tasks.emplace_back(std::move(task));
+                std::lock_guard lock(m_mutex);
+                source->notified = true;
             }
             m_cv.notify_one();
+        }
+
+        bool
+        reserveContinuation()
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_stopping || m_threadCount == 0 ||
+                m_tasks.size() + m_reservedContinuations >= m_maxQueueSize) {
+                return false;
+            }
+            ++m_reservedContinuations;
             return true;
         }
 
         void
+        releaseContinuation()
+        {
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                --m_reservedContinuations;
+            }
+            m_cv.notify_all();
+        }
+
+        using ContinuationTask = std::list<std::function<void()>>;
+
+        void
+        postContinuation(ContinuationTask& task)
+        {
+            bool finishingShutdown;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_tasks.splice(m_tasks.end(), task);
+                --m_reservedContinuations;
+                finishingShutdown = m_stopping && m_reservedContinuations == 0;
+            }
+            if (finishingShutdown) m_cv.notify_all();
+            else m_cv.notify_one();
+        }
+
+        void
         shutdown()
+        {
+            std::lock_guard<std::mutex> lifecycleLock(m_lifecycleMutex);
+            stopWorkers();
+        }
+
+    private:
+        void
+        stopWorkers()
         {
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
@@ -396,35 +469,49 @@ namespace ndn_service_framework{
                     worker.join();
                 }
             }
-            m_workers.clear();
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
+                m_workers.clear();
                 m_threadCount = 0;
             }
         }
 
-    private:
         void
         run()
         {
+            bool preferSource = false;
             while (true) {
                 std::function<void()> task;
+                std::shared_ptr<AttachedSource> source;
                 {
                     std::unique_lock<std::mutex> lock(m_mutex);
-                    m_cv.wait(lock, [this] {
-                        return m_stopping || !m_tasks.empty();
-                    });
-                    if (m_stopping && m_tasks.empty()) {
-                        return;
+                    for (;;) {
+                        if (m_stopping && m_tasks.empty() && m_reservedContinuations == 0) return;
+                        source = m_source.lock();
+                        if (source && (source->notified || source->deadline <= std::chrono::steady_clock::now()) &&
+                            (preferSource || m_tasks.empty())) {
+                            source->notified = false;
+                            break;
+                        }
+                        const auto deadline = source ? source->deadline : WorkDeadline::max();
+                        source.reset();
+                        if (!m_tasks.empty()) {
+                            task = std::move(m_tasks.front());
+                            m_tasks.pop_front();
+                            break;
+                        }
+                        if (deadline == WorkDeadline::max()) m_cv.wait(lock);
+                        else m_cv.wait_until(lock, deadline);
                     }
-                    task = std::move(m_tasks.front());
-                    m_tasks.pop_front();
+                    ++m_activeCount;
                 }
 
                 const auto previousPool = currentPool();
                 currentPool() = this;
+                auto deadline = WorkDeadline::max();
                 try {
-                    task();
+                    if (source) deadline = source->run();
+                    else task();
                 }
                 catch (const std::exception& e) {
                     NDN_LOG_ERROR(m_name << " task failed: " << e.what());
@@ -433,6 +520,12 @@ namespace ndn_service_framework{
                     NDN_LOG_ERROR(m_name << " task failed with unknown exception");
                 }
                 currentPool() = previousPool;
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    if (source) source->deadline = deadline;
+                    --m_activeCount;
+                }
+                preferSource = !source;
             }
         }
 
@@ -447,13 +540,44 @@ namespace ndn_service_framework{
         NDN_LOG_MEMBER_DECL();
         std::string m_name;
         size_t m_maxQueueSize;
+        std::mutex m_lifecycleMutex;
         mutable std::mutex m_mutex;
         std::condition_variable m_cv;
-        std::deque<std::function<void()>> m_tasks;
+        ContinuationTask m_tasks;
+        std::weak_ptr<AttachedSource> m_source;
         std::vector<std::thread> m_workers;
         size_t m_threadCount = 0;
+        size_t m_activeCount = 0;
+        size_t m_reservedContinuations = 0;
         bool m_stopping = true;
     };
+
+    inline bool
+    BoundedWorkerPool::post(std::function<void()> task, bool allowGrowth)
+    {
+        if (!task) return false;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_stopping || m_threadCount == 0 ||
+                m_tasks.size() + m_reservedContinuations >= m_maxQueueSize) {
+                return false;
+            }
+            // Bootstrap an empty pool even when this caller requests reuse only.
+            if ((allowGrowth || m_workers.empty()) && m_workers.size() < m_threadCount &&
+                m_activeCount + m_tasks.size() >= m_workers.size()) {
+                try {
+                    m_workers.emplace_back([this] { run(); });
+                }
+                catch (const std::system_error& e) {
+                    NDN_LOG_ERROR(m_name << " could not start a worker: " << e.what());
+                    return false;
+                }
+            }
+            m_tasks.emplace_back(std::move(task));
+        }
+        m_cv.notify_one();
+        return true;
+    }
 
     class OptionalServiceDiscovery
     {

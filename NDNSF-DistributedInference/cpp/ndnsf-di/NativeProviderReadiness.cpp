@@ -4,6 +4,7 @@
 #include "ndn-service-framework/NegativeAckReason.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -523,17 +524,53 @@ public:
   }
 
   void
+  sampleIfDue(std::chrono::steady_clock::time_point deadline)
+  {
+    using Clock = std::chrono::steady_clock;
+    const std::unique_lock lock(sampleMutex, std::try_to_lock);
+    if (!lock) {
+      return;
+    }
+    const auto now = Clock::now();
+    const auto timeout = ProviderResourceProbeConfig{}.readTimeout;
+    if (now < nextSampleAt || deadline <= now || deadline - now < timeout) {
+      return;
+    }
+    sampleResources(timeout);
+  }
+
+  void
+  sampleResources(std::chrono::milliseconds timeout)
+  {
+    resourceProbe->sample(timeout);
+    nextSampleAt = std::chrono::steady_clock::now() + sampleInterval;
+  }
+
+  void
+  refreshBeforeAck(std::chrono::steady_clock::time_point deadline)
+  {
+    sampleIfDue(deadline);
+    if (std::chrono::steady_clock::now() < deadline) {
+      refresh();
+    }
+  }
+
+  void
   refresh()
   {
-    const auto resources = resourceProbe->latest();
+    const auto ticket = refreshSequence.fetch_add(1, std::memory_order_relaxed) + 1;
     const auto capacity = capacityProvider();
+    const auto resources = resourceProbe->latest();
     const auto sampledAtMs = std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::system_clock::now().time_since_epoch()).count();
     std::lock_guard<std::mutex> lock(mutex);
+    if (ticket <= current.sequence || resources.sequence < current.resources.sequence) {
+      return;
+    }
     current.resources = resources;
     current.capacity = capacity;
     current.sampledAtMs = sampledAtMs;
-    ++current.sequence;
+    current.sequence = ticket;
   }
 
   void
@@ -574,17 +611,18 @@ public:
       return;
     }
     stopping = false;
-    resourceProbe->start();
     worker = std::thread([this] {
-      refresh();
       while (true) {
+        {
+          std::lock_guard lock(sampleMutex);
+          sampleResources(ProviderResourceProbeConfig{}.readTimeout);
+        }
+        refresh();
         std::unique_lock<std::mutex> lock(mutex);
         if (condition.wait_for(lock, sampleInterval,
                                [this] { return stopping; })) {
           break;
         }
-        lock.unlock();
-        refresh();
       }
     });
   }
@@ -600,7 +638,6 @@ public:
     if (worker.joinable()) {
       worker.join();
     }
-    resourceProbe->stop();
   }
 
 public:
@@ -608,6 +645,9 @@ public:
   CapacitySnapshotProvider capacityProvider;
   std::chrono::milliseconds sampleInterval;
   double ewmaAlpha;
+  std::atomic<std::uint64_t> refreshSequence{0};
+  std::mutex sampleMutex;
+  std::chrono::steady_clock::time_point nextSampleAt{};
   mutable std::mutex mutex;
   std::condition_variable condition;
   NativeProviderTelemetrySnapshot current;
@@ -639,6 +679,12 @@ void
 NativeProviderTelemetryCollector::stop() noexcept
 {
   m_impl->stop();
+}
+
+void
+NativeProviderTelemetryCollector::refreshBeforeAck(std::chrono::steady_clock::time_point deadline)
+{
+  m_impl->refreshBeforeAck(deadline);
 }
 
 void

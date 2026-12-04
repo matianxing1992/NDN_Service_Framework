@@ -773,9 +773,13 @@ void NativeSplitCandidate::validateImpl(const NativeGraphSnapshot& graph,
         transform.value("schema", std::string{}) == NATIVE_SOURCE_ENTRY_PROGRAM_V1) {
       const auto program = NativeOnnxSourceEntryProgramV1::parse(wire);
       const auto identity = tensorIdentityByRole.find(role);
-      if (identity == tensorIdentityByRole.end() || identity->second.degree != 2 ||
+      // A source entry program belongs to a sharded role, so it needs a rank identity and
+      // its shard description. The exact degree is checked against the plan by
+      // validateRank, which compares the rank to the stage's own degree; repeating "2"
+      // here would reject a shard count the splitter produced exactly.
+      if (identity == tensorIdentityByRole.end() || identity->second.degree < 2 ||
           identity->second.tensorShardV1.empty())
-        throw std::invalid_argument("source entry program requires a two-rank shard identity");
+        throw std::invalid_argument("source entry program requires a sharded rank identity");
       program.validateRank(executionPlan, role, identity->second.rank);
       const auto covered = program.sourceNodeCover();
       const auto region = roleNodeIdsByRole.find(role);

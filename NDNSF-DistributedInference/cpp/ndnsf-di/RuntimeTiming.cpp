@@ -47,7 +47,7 @@ std::string singleLine(std::string record)
 
 void writeRuntimeEvidence(const std::string& record, bool measureMutex)
 {
-  if (!ndn_cxx_getLogger().isLevelEnabled(ndn::util::LogLevel::WARN)) return;
+  if (!isRuntimeEvidenceEnabled()) return;
   const auto before = measureMutex ? std::chrono::steady_clock::now() :
                                    std::chrono::steady_clock::time_point{};
   std::lock_guard<std::mutex> lock(runtimeTimingOutputMutex());
@@ -62,6 +62,12 @@ void writeRuntimeEvidence(const std::string& record, bool measureMutex)
   NDN_LOG_WARN(line);
 }
 } // namespace
+
+bool
+isRuntimeEvidenceEnabled()
+{
+  return ndn_cxx_getLogger().isLevelEnabled(ndn::util::LogLevel::WARN);
+}
 
 void
 logRuntimeEvidence(const std::string& record)

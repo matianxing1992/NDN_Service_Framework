@@ -8,6 +8,7 @@ import argparse
 import configparser
 from datetime import datetime, timezone
 import hashlib
+from itertools import accumulate
 import json
 import math
 import os
@@ -36,6 +37,7 @@ NATIVE_PROGRAMS = ("App_ServiceController", "DI_NativeArtifactAuthority", "DI_Na
                    "di-native-provider", "DistributedRepoServer", "ndnsf-identity-check",
                    "ndnsf-di-tokenize-input", "ndnsf-di")
 TP_PROFILE = "qwen06b-tp-cpu"
+HYBRID_PROFILE = "qwen06b-hybrid-cpu-distributed"
 PIPELINE_PROFILES = ("qwen06b-pp-cpu-colocated", "qwen06b-pp-cpu-distributed",
                      "qwen06b-single-cpu")
 PIPELINE_PROFILE_FILE = "profiles/qwen06b-pp-cpu.json"
@@ -209,24 +211,31 @@ def ed25519_key(openssl, stem, public, env, root):
     return private, public, digest(der[12:])
 
 
-def policy_text(identities, network, provider_roles, tp_base_role):
+def policy_text(identities, network, provider_roles):
+    """Controller policy for one prepared native deployment.
+
+    DI registers its inference service with `CollaborationAuthorization::BaseService`,
+    so the layout (stage/rank) is no longer part of service policy: a Provider is
+    authorized by the plain service grant and the signed assignment decides what it
+    executes. `provider_roles` stays because the role registration, catalog and
+    placement are still generated from it; the base-role argument existed only to
+    write the synthetic role grant and is gone with it.
+
+    Deployment order matters when rolling this out: a Provider still built against
+    the previous registration semantics keeps `ControllerRole`, and it refuses a
+    DI assignment with "lacks controller-authorized collaboration role" once this
+    policy stops carrying the synthetic grants. Upgrade the Provider binaries
+    first, then issue the new policy. The reverse direction is safe: a new
+    Provider only needs the service grant, which the old policy still contains.
+    """
     repo_services = ([network["repo_service"] + "/" + op for op in REPO_OPERATIONS]
                      if "repo" in identities else [])
     def rule(kind, identity, services):
         return "{}-policy {{ for {} allow {{ {} }} }}".format(kind, identity, "\n".join(services))
-    def role_permission(role):
-        if role.startswith('/') and re.fullmatch(r'/[A-Za-z0-9/_.-]+', role):
-            return network["service"] + "/ROLE" + role
-        if re.fullmatch(r'[A-Za-z0-9_.-]+', role):
-            suffix = role if role.strip('.') else '...' + role
-            return network["service"] + "/ROLE/" + suffix
-        raise ValueError('Controller role requires an absolute Name or a safe single label')
     providers = [rule("provider", identities["repo"], repo_services)] if repo_services else []
     providers.append(rule("provider", identities["authority"], [network["artifact_service"]]))
     for actor, roles in provider_roles.items():
-        scoped_roles = ([tp_base_role] if tp_base_role else []) + roles
         providers.append(rule("provider", identities[actor], [network["service"]] +
-            [role_permission(role) for role in scoped_roles] +
             ["/NDNSF/Network/Probe/v1"]))
     users = [rule("user", identities["requester"], repo_services + [
         network["service"], network["artifact_service"], "/NDNSF/Network/Probe/v1"])]
@@ -248,13 +257,43 @@ def load_profile(resources, name):
     layout = variants["profiles"][name]
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", layout.get("planningGraphDigest", "")):
         raise ValueError("DEPLOYMENT_PIPELINE_GRAPH_DIGEST_INVALID")
-    turns = variants["turnCount"]
+    turns = layout.get("turnCount", variants["turnCount"])
     profile["id"] = name
-    profile["budgets"]["storageBytes"] = variants["storageBytes"]
+    if name != HYBRID_PROFILE:
+        profile["budgets"]["storageBytes"] = variants["storageBytes"]
     profile["turns"] = profile["turns"][:turns]
     for field in ("inputTokens", "maxNewTokens", "expectedCommittedPrefix"):
         profile["rendering"][field] = profile["rendering"][field][:turns]
     return profile, layout
+
+
+def apply_benchmark_turns(profile, path):
+    workload = read_json(path)
+    if (not isinstance(workload, dict) or
+            workload.get("schema") != "ndnsf-di-benchmark-turns-v1" or
+            set(workload) != {"schema", "turns", "rendering"}):
+        raise ValueError("DEPLOYMENT_BENCHMARK_TURNS_INVALID")
+    turns = workload["turns"]
+    rendering = workload["rendering"]
+    format_fields = ("userPrefix", "priorTurnSuffix", "assistantSuffix")
+    if (not isinstance(rendering, dict) or
+            set(rendering) != {*format_fields, "inputTokens", "maxNewTokens", "addSpecialTokens",
+                               "bos", "sampling"} or
+            any(not isinstance(rendering[field], str) for field in format_fields) or
+            rendering["addSpecialTokens"] is not False or rendering["bos"] != "none" or
+            rendering["sampling"] != "Greedy"):
+        raise ValueError("DEPLOYMENT_BENCHMARK_RENDERING_INVALID")
+    inputs = rendering["inputTokens"]
+    limits = rendering["maxNewTokens"]
+    if (not isinstance(turns, list) or not 1 <= len(turns) <= 8 or
+            any(not isinstance(turn, str) or not turn for turn in turns) or
+            any(not isinstance(counts, list) or len(counts) != len(turns) or
+                any(type(count) is not int or count <= 0 for count in counts)
+                for counts in (inputs, limits))):
+        raise ValueError("DEPLOYMENT_BENCHMARK_TURNS_INVALID")
+    profile["turns"] = turns
+    turn_totals = (input_count + limit for input_count, limit in zip(inputs, limits))
+    profile["rendering"] = dict(rendering, expectedCommittedPrefix=list(accumulate(turn_totals)))
 
 
 def load_explicit_inputs(path, schema):
@@ -650,16 +689,31 @@ def apply_pipeline_layout(catalog, layout, graph_row, weight_row, generation_opt
     resource_ceiling = split["resources_by_role"][base_role]
     # These identities name a source-bound role, not the assembled ONNX bytes.
     # The native preparer admits the graph and actual initializer digests.
-    artifacts = {role: digest(json.dumps([
-        graph_row["sha256"], weight_row["sha256"], catalog["recipe"]["artifact_profile_digest"],
-        layer_range], separators=(",", ":")).encode())
-        for role, layer_range in zip(roles, ranges)}
-    split.update(roles=roles, layer_ranges=ranges, tensor_degrees=[1] * len(roles),
+    # A layout may raise individual stages above degree one. Absent the field every stage
+    # stays single-rank, so the existing pipeline profiles are unchanged.
+    degrees = layout.get("tensorDegrees")
+    if degrees is None:
+        degrees = [1] * len(roles)
+    if (not isinstance(degrees, list) or len(degrees) != len(roles) or
+            any(type(degree) is not int or not 1 <= degree <= 1024 for degree in degrees)):
+        raise ValueError("DEPLOYMENT_PROFILE_TENSOR_DEGREES_INVALID")
+    stage_inputs = [[graph_row["sha256"], weight_row["sha256"],
+                     catalog["recipe"]["artifact_profile_digest"], layer_range]
+                    for layer_range in ranges]
+    artifacts = {role: digest(json.dumps(parts, separators=(",", ":")).encode())
+                 for role, parts in zip(roles, stage_inputs)}
+    split.update(roles=roles, layer_ranges=ranges, tensor_degrees=degrees,
                  artifact_digests_by_role=artifacts,
                  weight_bytes_by_role=dict.fromkeys(roles, weight_row["bytes"]),
                  resources_by_role=dict.fromkeys(roles, resource_ceiling),
                  input_ingress_role=roles[0], result_egress_role=roles[-1])
-    del split["rank_artifact_digests_by_role"]
+    split.pop("rank_artifact_digests_by_role", None)
+    if any(degree > 1 for degree in degrees):
+        # The degree changes which slice a given rank owns.
+        split["rank_artifact_digests_by_role"] = {
+            role: [digest(json.dumps(parts + [degree, rank], separators=(",", ":")).encode())
+                   for rank in range(degree)]
+            for role, parts, degree in zip(roles, stage_inputs, degrees) if degree > 1}
     # The TP fixture's stage map describes the rank boundary. The generation
     # options carry the frozen source tensor names for all 28 layers.
     for field, source, semantic in (("state_inputs", "stateInputNames", "past"),
@@ -677,6 +731,9 @@ def apply_pipeline_layout(catalog, layout, graph_row, weight_row, generation_opt
                     bindings["{}_{}.{}".format(semantic, kind, layer)] = [name]
             role_map[role] = bindings
         catalog[field] = role_map
+    if any(degree > 1 for degree in degrees):
+        return [f"{role}/Tensor/Rank/{rank}" for role, degree in zip(roles, degrees)
+                for rank in range(degree)]
     return roles
 
 
@@ -1222,11 +1279,16 @@ def preflight_gpu_candidates(placement, required_mib, probe=None, *,
     if inventory is None:
         report.update(status="UNAVAILABLE", reason="scontrol unavailable on this host")
         return report
-    host = placement["nodes"][0]["host"]
+    node = placement["nodes"][0]
+    host = node.get("host") or node["id"]
     candidates, rejected = select_gpu_candidates(
         inventory, required_mib, minimum_mib, count=count, host=host, gpu_type=gpu.get("type"))
-    if not candidates and not rejected:
-        rejected.append(dict(node=host, reason="requested host absent from Slurm inventory"))
+    if not candidates:
+        if not rejected:
+            rejected.append(dict(node=host, reason="requested host absent from Slurm inventory"))
+        report.update(status="TARGET_NODE_NOT_CANDIDATE", targetNodes=[host], rejected=rejected)
+        return report
+    report["targetCandidates"] = [row["node"] for row in candidates]
     report.update(status="CANDIDATE" if candidates else "NO_CANDIDATE",
                   candidates=candidates, rejected=rejected)
     return report
@@ -1258,7 +1320,7 @@ def slurm_single_node_projection_summary(profile, local_projection, placement, r
 
 def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, namespace,
             install_receipt, ndnsec, openssl, env, resources, interpreter, facilities, placement=None,
-            explicit_inputs=None, image_tools=False, local_projection=None):
+            explicit_inputs=None, image_tools=False, local_projection=None, *, provider_cpus=None):
     inputs = root / "inputs"
     inputs.mkdir(mode=0o700)
     credentials = root / "credentials"
@@ -1299,6 +1361,17 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
     graph_row, weight_row = recipe["files"]["canonicalGraph"], recipe["files"]["canonicalWeights"]
     splitter = catalog["splitter"]
     base_role = splitter["roles"][0]
+    if profile.get("tensorProjection"):
+        splitter["tensor_projection"] = profile["tensorProjection"]
+    if "tensorRankWeights" in profile:
+        weights = profile["tensorRankWeights"]
+        if splitter["roles"] != [base_role] or splitter["tensor_degrees"] != [len(weights)]:
+            raise ValueError("DEPLOYMENT_TENSOR_RANK_WEIGHTS_DEGREE_MISMATCH")
+        ranks = splitter["rank_artifact_digests_by_role"][base_role]
+        splitter["tensor_rank_weights_by_role"] = {base_role: weights}
+        splitter["rank_artifact_digests_by_role"][base_role] = [
+            digest(json.dumps([artifact, weights], separators=(",", ":")).encode())
+            for artifact in ranks]
     wired = explicit_inputs is None and profile["id"] in WIRED_VARIANTS
     tensor_parallel = layout is None and (not wired or profile["id"] == WIRED_TP)
     if explicit_inputs is not None:
@@ -1329,10 +1402,19 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         provider_nodes = [actor_nodes["provider-" + str(index)] for index in stage_providers]
         topology_resource = profile["topology"]
     elif layout is None:
-        roles = [base_role + "/Tensor/Rank/" + str(rank) for rank in range(2)]
-        provider_nodes = ["control", "worker"]
-        stage_providers = [0, 1]
-        topology_resource = "fixtures/native-deployment/two-provider.conf"
+        # A profile may declare its own provider set and topology; the two-rank
+        # equal split stays the default so existing profiles are unchanged.
+        # `tensor_degrees` must equal the rank count: the splitter divides each
+        # tensor into exactly `degree` equal parts, so a 4-rank plan needs a
+        # catalog whose degree is 4, not a relabelled two-rank one.
+        provider_nodes = profile.get("providerNodes", ["control", "worker"])
+        rank_count = len(provider_nodes)
+        degrees = splitter.get("tensor_degrees")
+        if degrees is not None and degrees != [rank_count]:
+            raise ValueError("DEPLOYMENT_PROFILE_TENSOR_DEGREE_MISMATCH")
+        roles = [base_role + "/Tensor/Rank/" + str(rank) for rank in range(rank_count)]
+        stage_providers = list(range(rank_count))
+        topology_resource = profile.get("topology", "fixtures/native-deployment/two-provider.conf")
     else:
         roles = apply_pipeline_layout(catalog, layout, graph_row, weight_row, generation_options)
         provider_nodes = layout["providerNodes"]
@@ -1432,7 +1514,10 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
                 "assembly-timeout-ms": profile["budgets"]["requestTimeoutMs"],
                 "repo-fetch-timeout-ms": profile["budgets"]["requestTimeoutMs"],
                 "conversation-retention-ms": profile["budgets"]["conversationRetentionMs"],
-                "statistics-file": str(root / "statistics" / (actor + ".jsonl")),
+                # No statistics path: `cluster` sets it under this boot's
+                # evidence directory. Writing it here pinned every run to one
+                # shared file, so a later run's rows accumulated on top of an
+                # earlier one and the oracle read a mixture.
                 "roles": ",".join(actor_roles)}
             # A qualification local profile declares the bounded capture the
             # independent tensor oracle reads; the deployment config owner still
@@ -1448,10 +1533,14 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
             "assembly-timeout-ms": profile["budgets"]["requestTimeoutMs"],
             "repo-fetch-timeout-ms": profile["budgets"]["requestTimeoutMs"],
             "conversation-retention-ms": profile["budgets"]["conversationRetentionMs"],
-            "statistics-file": str(root / "statistics" / (actor + ".jsonl")),
             "roles": ",".join(actor_roles)}
         if explicit_inputs is not None and "artifactCacheMaxMiB" in profile["budgets"]:
             parameters[actor]["artifact-cache-max-mib"] = profile["budgets"]["artifactCacheMaxMiB"]
+        if profile.get("tensorProjection"):
+            layer_begin, layer_end = splitter["layer_ranges"][0]
+            parameters[actor]["runner-cache-entries"] = 4 * (layer_end - layer_begin) + 2
+            if provider_cpus == 3:
+                parameters[actor].update({"handler-threads": 1, "ack-threads": 0})
         if wired:
             parameters[actor]["capture-complete-kv-state"] = False
     trust = inputs / "trust-schema.conf"
@@ -1477,8 +1566,7 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         platform = dict(kind="minindn", topology=str(topology),
                         topology_sha256="sha256:" + file_digest(topology))
     policy = inputs / "controller-policy.info"
-    policy.write_text(policy_text(identities, network, provider_roles,
-                                  base_role if tensor_parallel else None))
+    policy.write_text(policy_text(identities, network, provider_roles))
     model = profile["model"]
     service = dict(model=model["name"], modelFamily=model["family"], modelFormat="onnx",
                    modelRepository=model["repository"], modelRevision=model["revision"],
@@ -1486,6 +1574,8 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
                    runtimeBackend="onnxruntime",
                    plannerKind=local_projection["plannerKind"] if local_projection is not None
                        else "native-qwen-tensor-parallel" if tensor_parallel
+                       else "native-qwen-hybrid" if layout is not None and
+                           any(degree > 1 for degree in splitter["tensor_degrees"])
                        else "native-qwen-layer",
                    roles=roles, dependencies=[])
     plan_path, service_manifest = inputs / "plan.json", inputs / "service-manifest.json"
@@ -1511,17 +1601,27 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
             initializer_file=str(assets["canonicalWeights"]),
             initializer_bytes=weight_row["bytes"],
             initializer_digest="sha256:" + weight_row["sha256"])
-    # Keep the sealed catalog's material bundling policy: with
-    # `prepared-role-v1` the stored model publishes one object per prepared
-    # role (plus its metadata), while dropping the field falls back to one
-    # object per graph node, which exceeds the bounded object count on a
-    # whole-region layout.
+    # Material bundling policy, when the catalog declares one.
+    #
+    # The intent was to carry `prepared-role-v1` through: it publishes one object
+    # per prepared role (plus metadata), while the fallback publishes one object
+    # per graph node, which can exceed the bounded object count on a whole-region
+    # layout. Measured against the inputs this repository actually ships, that
+    # branch has never executed: `fixtures/native-deployment/qwen06b-catalog.json`
+    # has no `publication` key, and neither did it at `bc8d4fa1c`. So every Qwen
+    # deployment — including the TP one — takes the per-graph-node fallback.
+    #
+    # This is recorded rather than silently "fixed": an earlier form indexed
+    # `catalog["publication"]` directly and raised KeyError for every deployment
+    # using the checked-in catalog, which means the intended policy was never in
+    # effect and no run has validated it. If a future catalog sets the field it is
+    # carried through unchanged; until then the comment states what happens.
     publication = {
         "artifact_root": identities["requester"] + "/model-artifacts/" + graph_row["sha256"],
         "package_manifest_digest": package_digest,
         "max_publication_bytes": catalog["recipe"]["max_source_bytes"] +
             catalog["recipe"]["max_assembled_bytes"] + profile["budgets"]["publicationMarginBytes"]}
-    if "material_bundle_policy" in catalog["publication"]:
+    if "material_bundle_policy" in catalog.get("publication", {}):
         publication["material_bundle_policy"] = catalog["publication"]["material_bundle_policy"]
     if "stored_part_material_bytes" in catalog["publication"]:
         publication["stored_part_material_bytes"] = catalog["publication"]["stored_part_material_bytes"]
@@ -1592,9 +1692,12 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         kind = "provider" if actor in provider_roles else "artifact-authority" if actor == "authority" else actor
         local_devices = (local_projection["provider_devices"].get(actor, [])
                          if local_projection is not None else [])
+        cpus = len(provider_roles.get(actor, ())) or 1
+        if kind == "provider" and provider_cpus is not None:
+            cpus = provider_cpus
         actors.append(dict(id=actor, kind=kind, identity=identity, node=actor_nodes[actor],
             credential_home=str(homes[actor]), external=False,
-            resources=dict(cpus=len(provider_roles.get(actor, ())) or 1,
+            resources=dict(cpus=cpus,
                            gpu_devices=local_devices,
                            allow_sharing=not (local_projection is not None and actor in provider_roles)),
             parameters=parameters.get(actor, {})))
@@ -1631,7 +1734,7 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
             max_prepared_bytes=profile["budgets"].get("maxPreparedBytes", 6417469728),
             max_assembled_bytes=catalog["recipe"]["max_assembled_bytes"],
             max_source_bytes=catalog["recipe"]["max_source_bytes"]),
-        statistics_file=str(root / "statistics/requester.jsonl"),
+        # Same reason as the Providers: `cluster` binds this per boot.
         offer_admission=dict(candidate_digest=candidate_digest, public_key_files={key[2]: str(key[1]) for key in offers.values()},
             policy=dict(schema="spec180-provider-offer-trust-v1", candidateId=candidate_digest[7:],
                 candidateDigest=candidate_digest, trustSchema=namespace + "/trust", entries=admission_entries)))
@@ -1739,13 +1842,27 @@ def interrupted(signum, frame):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     profiles = parser.add_mutually_exclusive_group(required=True)
-    profiles.add_argument("--profile", choices=(TP_PROFILE, *PIPELINE_PROFILES, *WIRED_VARIANTS))
+    profiles.add_argument("--profile", choices=(TP_PROFILE, *PIPELINE_PROFILES,
+                                               HYBRID_PROFILE, *WIRED_VARIANTS))
     profiles.add_argument("--profile-file", type=Path,
                           help="committed inputs for an explicit two-provider Slurm deployment")
     profiles.add_argument("--local-profile-file", type=Path,
                           help="verified inputs for a local deployment or a single-node Slurm deployment")
     parser.add_argument("--provider-signing", choices=("rsa", "ecdsa"), default="rsa",
-                        help="use separate ECDSA signing certificates in the wired TP profile")
+                        help="use separate ECDSA signing certificates for Providers")
+    parser.add_argument("--benchmark-turns", type=Path,
+                        help="use a pinned workload with a built-in local model profile")
+    parser.add_argument("--provider-cpus", type=int,
+                        help="CPU count per Provider for a built-in local MiniNDN profile")
+    parser.add_argument("--tensor-rank-weights", type=int, nargs=2, metavar=("RANK0", "RANK1"),
+                        help="relative shard sizes for the two-rank local Qwen TP profile")
+    tensor_projection = parser.add_mutually_exclusive_group()
+    tensor_projection.add_argument("--tensor-full-k", dest="tensor_projection", action="store_const",
+                                   const="full-k",
+                                   help="preserve the accumulation axis and shard output channels")
+    tensor_projection.add_argument("--tensor-full-k-local-output", dest="tensor_projection",
+                                   action="store_const", const="full-k-local-output",
+                                   help="gather projected inputs and compute the full O/down output per rank")
     parser.add_argument("--prefix", required=True, type=Path)
     parser.add_argument("--asset-manifest", required=True, type=Path)
     parser.add_argument("--work-root", required=True, type=Path)
@@ -1777,8 +1894,25 @@ def main(argv=None):
             raise ValueError("DEPLOYMENT_LOCAL_PROFILE_REQUIRES_SINGLE_NODE_SLURM_PLACEMENT")
         if single_node and args.local_profile_file is None:
             raise ValueError("DEPLOYMENT_SINGLE_NODE_SLURM_PLACEMENT_REQUIRES_LOCAL_PROFILE")
-        if args.provider_signing == "ecdsa" and args.profile != WIRED_TP:
-            raise ValueError("DEPLOYMENT_ECDSA_REQUIRES_WIRED_TP_PROFILE")
+        if args.provider_signing == "ecdsa" and placement is not None and args.profile not in (
+                TP_PROFILE, WIRED_TP):
+            raise ValueError("DEPLOYMENT_ECDSA_SLURM_PROFILE_UNSUPPORTED")
+        if args.benchmark_turns is not None and (args.profile is None or placement is not None):
+            raise ValueError("DEPLOYMENT_BENCHMARK_TURNS_REQUIRES_LOCAL_BUILTIN_PROFILE")
+        if args.provider_cpus is not None:
+            if args.profile is None or placement is not None:
+                raise ValueError("DEPLOYMENT_PROVIDER_CPUS_REQUIRES_LOCAL_BUILTIN_PROFILE")
+            if args.provider_cpus <= 0:
+                raise ValueError("DEPLOYMENT_PROVIDER_CPUS_MUST_BE_POSITIVE")
+        if args.tensor_rank_weights is not None:
+            if args.profile not in (TP_PROFILE, WIRED_TP) or placement is not None:
+                raise ValueError("DEPLOYMENT_TENSOR_RANK_WEIGHTS_REQUIRES_LOCAL_TP_PROFILE")
+            if any(not 0 < weight <= 2**31 - 1 for weight in args.tensor_rank_weights):
+                raise ValueError("DEPLOYMENT_TENSOR_RANK_WEIGHTS_INVALID")
+            divisor = math.gcd(*args.tensor_rank_weights)
+            args.tensor_rank_weights = [weight // divisor for weight in args.tensor_rank_weights]
+        if args.tensor_projection and (args.profile not in (TP_PROFILE, WIRED_TP) or placement is not None):
+            raise ValueError("DEPLOYMENT_TENSOR_FULL_K_REQUIRES_LOCAL_TP_PROFILE")
         if re.fullmatch(r"/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+", args.namespace) is None:
             raise ValueError("DEPLOYMENT_NAMESPACE_INVALID")
         if not args.prefix.is_absolute() or not args.asset_manifest.is_absolute() or not args.work_root.is_absolute():
@@ -1803,6 +1937,8 @@ def main(argv=None):
             extra = (WIRED_PROFILE, "Topology/spec270-wired-star.conf",
                      WIRED_FULL_CATALOG if args.profile == WIRED_SINGLE
                      else "fixtures/native-deployment/qwen06b-pp14-catalog.json")
+        elif args.profile == HYBRID_PROFILE:
+            extra = ("fixtures/native-deployment/four-provider.conf",)
         if args.slurm_image_tools:
             image_scratch = tempfile.TemporaryDirectory(prefix="ndnsf-di-prepare-", dir="/tmp")
             cache = Path(image_scratch.name) / "apptainer-cache"
@@ -1832,7 +1968,7 @@ def main(argv=None):
                 "stored_part_material_bytes" in catalog.get("publication", {})):
             raise ValueError("DEPLOYMENT_MULTIPART_REQUIRES_PUBLISH_STORED_PREPARATION")
         assets = validate_manifest(args.asset_manifest, recipe)
-        if extra:
+        if args.profile in WIRED_VARIANTS:
             profile = read_json(contained_file(resources, WIRED_PROFILE))
             layout = None
             profile.update(id=args.profile, catalog=profile.pop("catalogs")[args.profile])
@@ -1845,6 +1981,12 @@ def main(argv=None):
                 raise ValueError("DEPLOYMENT_PROFILE_RESOURCE_UNVERIFIED")
         elif explicit_inputs is None:
             profile, layout = load_profile(resources, args.profile)
+        if args.tensor_rank_weights is not None:
+            profile["tensorRankWeights"] = args.tensor_rank_weights
+        if args.tensor_projection:
+            profile["tensorProjection"] = args.tensor_projection
+        if args.benchmark_turns is not None:
+            apply_benchmark_turns(profile, args.benchmark_turns)
         if placement is not None and local_projection is None:
             if explicit_inputs is not None:
                 turns = placement.get("turns", profile["turns"])
@@ -1896,7 +2038,7 @@ def main(argv=None):
             else:
                 gpu_report = preflight_gpu_candidates(
                     placement, required_mib, minimum_mib=minimum_mib)
-                if gpu_report["status"] in ("NO_CANDIDATE", "QUERY_FAILED"):
+                if gpu_report["status"] not in ("CANDIDATE", "UNAVAILABLE"):
                     raise ValueError("DEPLOYMENT_SLURM_GPU_PRECHECK_FAILED: " +
                                      json.dumps(gpu_report, sort_keys=True))
                 if gpu_report["status"] == "UNAVAILABLE" and not args.plan:
@@ -1913,6 +2055,12 @@ def main(argv=None):
                 provider_signing=args.provider_signing,
                 namespace=args.namespace, asset_manifest=str(args.asset_manifest),
                 steps=steps, actors_launched=False)
+            if args.provider_cpus is not None:
+                plan["provider_cpus"] = args.provider_cpus
+            if args.tensor_rank_weights is not None:
+                plan["tensor_rank_weights"] = args.tensor_rank_weights
+            if args.tensor_projection:
+                plan["tensor_projection"] = args.tensor_projection
             if slurm_projection is not None:
                 steps.insert(0, "read-only Slurm GPU candidate precheck")
                 plan["slurm_projection"] = slurm_projection
@@ -1936,7 +2084,8 @@ def main(argv=None):
             output = prepare(profile, layout, recipe, assets, args.asset_manifest, prefix, root,
                              args.namespace, receipt, ndnsec, openssl, env, resources,
                              interpreter, facilities, placement, explicit_inputs,
-                             args.slurm_image_tools, local_projection)
+                             args.slurm_image_tools, local_projection,
+                             provider_cpus=args.provider_cpus)
         finally:
             signal.signal(signal.SIGTERM, previous)
             os.umask(mask)

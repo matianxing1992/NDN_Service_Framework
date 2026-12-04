@@ -2004,13 +2004,20 @@ BOOST_AUTO_TEST_CASE(BackendExecutionStatisticsWorkWithDiagnosticsDisabled)
   const char* previous = std::getenv("NDNSF_DI_RUNTIME_TIMING");
   const bool hadRuntimeTiming = previous != nullptr;
   const std::string previousRuntimeTiming = previous ? previous : "";
-  BOOST_SCOPE_EXIT(&hadRuntimeTiming, &previousRuntimeTiming) {
+  const char* performanceOnly = std::getenv("NDNSF_DI_PERFORMANCE_ONLY");
+  const std::optional<std::string> previousPerformanceOnly = performanceOnly ?
+    std::optional<std::string>(performanceOnly) : std::nullopt;
+  BOOST_SCOPE_EXIT(&hadRuntimeTiming, &previousRuntimeTiming, &previousPerformanceOnly) {
     if (hadRuntimeTiming) ::setenv("NDNSF_DI_RUNTIME_TIMING", previousRuntimeTiming.c_str(), 1);
     else ::unsetenv("NDNSF_DI_RUNTIME_TIMING");
+    if (previousPerformanceOnly)
+      ::setenv("NDNSF_DI_PERFORMANCE_ONLY", previousPerformanceOnly->c_str(), 1);
+    else ::unsetenv("NDNSF_DI_PERFORMANCE_ONLY");
     ndn::util::Logging::setLevel("*=WARN");
   } BOOST_SCOPE_EXIT_END
   BOOST_REQUIRE_EQUAL(::setenv("NDNSF_PHASE_TIMING", "0", 1), 0);
   BOOST_REQUIRE_EQUAL(::setenv("NDNSF_DI_RUNTIME_TIMING", "0", 1), 0);
+  BOOST_REQUIRE_EQUAL(::unsetenv("NDNSF_DI_PERFORMANCE_ONLY"), 0);
   ndn::util::Logging::setLevel("*=NONE");
   const auto fixture = findSpec175Fixture();
   BOOST_REQUIRE(!fixture.empty());
@@ -2104,13 +2111,20 @@ BOOST_AUTO_TEST_CASE(BackendExecutionStatisticsWorkWithDiagnosticsDisabled)
   BOOST_CHECK_GE(failedMetrics->lastBackendExecution->finishedSteadyNs,
                  failedMetrics->lastBackendExecution->startedSteadyNs);
   setToken(4);
-  BOOST_REQUIRE_NO_THROW(runner.run(context));
+  const auto recoveredOutputs = decodeOutput(runner.run(context));
   const auto recovered = runner.runtimeMetricsSnapshot();
   BOOST_REQUIRE(recovered && recovered->lastBackendExecution);
   BOOST_CHECK(recovered->lastBackendExecution->completed);
   BOOST_CHECK(recovered->lastBackendExecution->matches(context));
   BOOST_CHECK(recovered->lastBackendExecution->identity ==
               secondMetrics->lastBackendExecution->identity);
+  BOOST_REQUIRE_EQUAL(::setenv("NDNSF_DI_PERFORMANCE_ONLY", "1", 1), 0);
+  const auto performanceOutputs = decodeOutput(runner.run(context));
+  const auto performanceMetrics = runner.runtimeMetricsSnapshot();
+  BOOST_REQUIRE(performanceMetrics);
+  BOOST_CHECK(!performanceMetrics->lastBackendExecution);
+  BOOST_CHECK(findTensor(performanceOutputs, "logits").payload ==
+              findTensor(recoveredOutputs, "logits").payload);
   ndn::util::Logging::flush();
   BOOST_CHECK(capture.output.str().empty());
 }

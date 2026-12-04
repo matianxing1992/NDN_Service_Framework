@@ -143,6 +143,7 @@ Options:
                           Prepare inputs using an already installed prefix; no build or actor launch.
                           Profiles: qwen06b-tp-cpu, qwen06b-pp-cpu-colocated,
                           qwen06b-pp-cpu-distributed, qwen06b-single-cpu,
+                          qwen06b-hybrid-cpu-distributed,
                           qwen06b-wired-star-tp-cpu, qwen06b-wired-star-pp-cpu,
                           qwen06b-wired-star-full-cpu.
   --asset-manifest FILE   SEALED model manifest for --prepare-experiment.
@@ -387,6 +388,7 @@ done
 if [[ -n "$PREPARE_EXPERIMENT" ]]; then
   case "$PREPARE_EXPERIMENT" in
     qwen06b-tp-cpu|qwen06b-pp-cpu-colocated|qwen06b-pp-cpu-distributed|qwen06b-single-cpu|\
+    qwen06b-hybrid-cpu-distributed|\
     qwen06b-wired-star-tp-cpu|qwen06b-wired-star-pp-cpu|qwen06b-wired-star-full-cpu) ;;
     *) echo "Unsupported experiment profile: $PREPARE_EXPERIMENT" >&2; exit 2 ;;
   esac

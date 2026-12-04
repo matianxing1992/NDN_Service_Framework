@@ -210,6 +210,10 @@ public:
   virtual std::optional<NativeRuntimeMetrics>
   runtimeMetricsSnapshot() const;
 
+  /** Return only the most recent backend execution timing when available. */
+  virtual std::optional<NativeBackendExecutionTiming>
+  lastBackendExecution() const;
+
   /** Whether this adapter owns streamed state behind an opaque handle. */
   virtual bool
   supportsOpaqueStateHandles() const;

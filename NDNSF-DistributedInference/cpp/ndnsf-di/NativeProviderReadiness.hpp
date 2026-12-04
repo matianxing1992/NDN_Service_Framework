@@ -44,6 +44,8 @@ public:
 
   void start();
   void stop() noexcept;
+  /** Publish current capacity and refresh due resource samples on the ACK worker. */
+  void refreshBeforeAck(std::chrono::steady_clock::time_point deadline);
   void refresh();
   void recordStageServiceTime(std::chrono::milliseconds duration);
   NativeProviderTelemetrySnapshot snapshot() const;

@@ -19,20 +19,56 @@ SPEC.loader.exec_module(prepare)
 
 
 class NativePreparationBoundaryTest(unittest.TestCase):
-    def test_role_permission_handles_flat_and_absolute_roles(self):
+    def test_benchmark_turns_are_shared_without_changing_layout(self):
+        experiments = ROOT / "Experiments"
+        workload = experiments / "profiles/qwen06b-tp-benchmark-turns.json"
+        for name in (prepare.TP_PROFILE, "qwen06b-pp-cpu-distributed", "qwen06b-single-cpu"):
+            with self.subTest(profile=name):
+                profile, layout = prepare.load_profile(experiments, name)
+                prepare.apply_benchmark_turns(profile, workload)
+                self.assertEqual(profile["id"], name)
+                self.assertEqual(layout, prepare.load_profile(experiments, name)[1])
+                self.assertEqual(len(profile["turns"]), 4)
+                self.assertEqual(profile["rendering"]["inputTokens"], [32] * 4)
+                self.assertEqual(profile["rendering"]["expectedCommittedPrefix"], [64, 128, 192, 256])
+        wired = json.loads((experiments / "profiles/qwen06b-wired-star-cpu.json").read_text())
+        prepare.apply_benchmark_turns(wired, workload)
+        self.assertEqual(wired["rendering"]["priorTurnSuffix"], "<|im_end|>\n")
+
+    def test_benchmark_turns_reject_mismatched_counts_before_rendering(self):
+        profile, _ = prepare.load_profile(ROOT / "Experiments", prepare.TP_PROFILE)
+        workload = ROOT / "Experiments/profiles/qwen06b-tp-benchmark-turns.json"
+        broken = json.loads(workload.read_text())
+        broken["rendering"]["inputTokens"] = [32]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "turns.json"
+            path.write_text(json.dumps(broken))
+            with self.assertRaisesRegex(ValueError, "DEPLOYMENT_BENCHMARK_TURNS_INVALID"):
+                prepare.apply_benchmark_turns(profile, path)
+
+    def test_policy_keeps_the_layout_out_of_service_authorization(self):
+        """Spec 259 T001: DI authorizes on the service grant, not a per-role one.
+
+        The old contract wrote `service/ROLE/<role>` entries, which made a layout
+        change require a new Controller policy. Roles are still registered and
+        still validated against the signed assignment; they are simply no longer
+        part of the permission that selects a stage or rank.
+        """
         policy = prepare.policy_text(
             dict(controller='/controller', authority='/authority', requester='/user',
                  provider='/provider'),
             dict(service='/infer', artifact_service='/grant'),
-            {'provider': ['umt5-single', '/dit/rank/0']}, None)
-        self.assertIn('/infer/ROLE/umt5-single\n', policy)
-        self.assertIn('/infer/ROLE/dit/rank/0\n', policy)
-        with self.assertRaisesRegex(ValueError, 'absolute Name or a safe single label'):
-            prepare.policy_text(
-                dict(controller='/controller', authority='/authority', requester='/user',
-                     provider='/provider'),
-                dict(service='/infer', artifact_service='/grant'),
-                {'provider': ['umt5/single']}, None)
+            {'provider': ['umt5-single', '/dit/rank/0']})
+        self.assertIn('/infer', policy)
+        self.assertNotIn('/infer/ROLE', policy)
+        # Any layout, absolute or flat, produces the same permission set: that is
+        # what lets one policy cover every layout.
+        other = prepare.policy_text(
+            dict(controller='/controller', authority='/authority', requester='/user',
+                 provider='/provider'),
+            dict(service='/infer', artifact_service='/grant'),
+            {'provider': ['umt5-single']})
+        self.assertEqual(policy, other)
 
     def test_explicit_profile_binds_portable_inputs_and_native_roles(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -154,6 +190,34 @@ class NativePreparationBoundaryTest(unittest.TestCase):
         self.assertNotEqual(split_catalogs[0]['model']['graph_digest'],
                             split_catalogs[2]['model']['graph_digest'])
         self.assertEqual(placements, [[0, 0], [0, 1], [0]])
+
+    def test_hybrid_profile_assigns_every_native_rank_and_preserves_workload(self):
+        resources = ROOT / 'Experiments'
+        profile, layout = prepare.load_profile(resources, prepare.HYBRID_PROFILE)
+        baseline, _ = prepare.load_profile(resources, prepare.TP_PROFILE)
+        self.assertEqual(profile['turns'], baseline['turns'])
+        self.assertEqual(profile['rendering'], baseline['rendering'])
+        self.assertEqual(profile['budgets'], baseline['budgets'])
+        recipe = prepare.read_json(resources / 'recipes/qwen3-0.6b-int4.json')['files']
+        options = prepare.read_json(resources / profile['generationOptions'])
+        catalog = prepare.read_json(resources / profile['catalog'])
+        roles = prepare.apply_pipeline_layout(catalog, layout, recipe['canonicalGraph'],
+                                              recipe['canonicalWeights'], options)
+        split = catalog['splitter']
+        first, second = split['roles']
+        self.assertEqual(split['tensor_degrees'], [2, 1])
+        self.assertEqual(dict(zip(roles, layout['stageProviders'])),
+                         {first + '/Tensor/Rank/0': 0, first + '/Tensor/Rank/1': 1,
+                          second + '/Tensor/Rank/0': 2})
+        self.assertEqual(set(split['rank_artifact_digests_by_role']), {first})
+        rank_digests = split['rank_artifact_digests_by_role'][first]
+        self.assertEqual(len(rank_digests), 2)
+        self.assertEqual(len(set(rank_digests + list(split['artifact_digests_by_role'].values()))), 4)
+        self.assertEqual(set(catalog['state_inputs']), {first, second})
+        with self.assertRaisesRegex(ValueError, 'DEPLOYMENT_PROFILE_TENSOR_DEGREES_INVALID'):
+            prepare.apply_pipeline_layout(catalog, dict(layout, tensorDegrees=[True, 1]),
+                                          recipe['canonicalGraph'], recipe['canonicalWeights'],
+                                          options)
 
     def fixture_prefix(self, root):
         prefix = root / 'prefix'
@@ -1290,6 +1354,37 @@ class SingleProviderGpuProjectionTest(unittest.TestCase):
         self.assertEqual({row["node"] for row in rejected},
                          {"h100-drain", "h100-full", "h100-small-free",
                           "rtx-48gib", "unknown-type"})
+
+    def test_gpu_preflight_requires_the_placement_node_itself(self):
+        """A cluster-wide candidate must not satisfy a placement it does not cover.
+
+        Slurm allocates one node. If the preflight only asks whether *any* node is
+        eligible, an unsatisfiable placement passes and fails later at Selection.
+        """
+        inventory = [
+            dict(node="h100-idle", state="IDLE", gresType="h100_80gb",
+                 gpuTotal=8, gpuAllocated=0, gpuFree=8),
+            dict(node="h100-busy", state="MIXED", gresType="h100_80gb",
+                 gpuTotal=8, gpuAllocated=8, gpuFree=0),
+        ]
+        platform = dict(slurm=dict(gpu=dict(count=1)))
+        covering = dict(platform=platform, nodes=[dict(id="h100-idle")])
+        report = prepare.preflight_gpu_candidates(
+            covering, self.PEAK_MIB, probe=lambda: inventory)
+        self.assertEqual(report["status"], "CANDIDATE")
+        self.assertEqual(report["targetCandidates"], ["h100-idle"])
+
+        elsewhere = dict(platform=platform, nodes=[dict(id="h100-busy")])
+        report = prepare.preflight_gpu_candidates(
+            elsewhere, self.PEAK_MIB, probe=lambda: inventory)
+        self.assertEqual(report["status"], "TARGET_NODE_NOT_CANDIDATE")
+        self.assertEqual(report["targetNodes"], ["h100-busy"])
+
+        # Host names are accepted as well as ids, since both pin the same machine.
+        by_host = dict(platform=platform, nodes=[dict(id="n1", host="h100-idle")])
+        report = prepare.preflight_gpu_candidates(
+            by_host, self.PEAK_MIB, probe=lambda: inventory)
+        self.assertEqual(report["status"], "CANDIDATE")
 
     def test_scontrol_node_parser_reads_gres_state_and_allocation(self):
         text = (

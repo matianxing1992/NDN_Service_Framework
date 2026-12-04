@@ -345,6 +345,10 @@ NativeSubgraphEntryContract::validate() const
     }
   };
   bindings(inputSlotByGraphName, inputs);
+  bindings(inputTensorByGraphName, inputs);
+  for (const auto& item : inputTensorByGraphName)
+    if (inputSlotByGraphName.count(item.first) == 0)
+      throw std::invalid_argument("entry tensor alias has no input slot binding");
   bindings(outputSlotByGraphName, outputs);
   bindings(passthroughSlotByInputGraphName, inputs);
   for (const auto& item : passthroughSlotByInputGraphName) {
@@ -380,11 +384,11 @@ NativeSubgraphEntryContract::operator==(const NativeSubgraphEntryContract& other
 {
   return std::tie(entryId, unitId, inputNames, outputNames, relativeGraphPath, graphDigest,
                   inputSlotByGraphName, outputSlotByGraphName, passthroughSlotByInputGraphName,
-                  stateSuccessorByInputGraphName) ==
+                  stateSuccessorByInputGraphName, inputTensorByGraphName) ==
          std::tie(other.entryId, other.unitId, other.inputNames, other.outputNames,
                   other.relativeGraphPath, other.graphDigest, other.inputSlotByGraphName,
                   other.outputSlotByGraphName, other.passthroughSlotByInputGraphName,
-                  other.stateSuccessorByInputGraphName);
+                  other.stateSuccessorByInputGraphName, other.inputTensorByGraphName);
 }
 
 NativeEntryRunner::NativeEntryRunner(
@@ -952,12 +956,20 @@ NativeEntryRunner::run(const RoleExecutionContext& ctx)
   // Map the step's slot values onto the child's graph names. The entry contract
   // is the authority on which graph input each slot feeds, so a missing slot is
   // reported here instead of being guessed from tensor names.
-  RoleExecutionContext child = ctx;
-  child.inputsByScope.clear();
-  child.inputEdgesByScope.clear();
-  child.activeStep.reset();
-  child.roleSteps.reset();
-  child.stepInputsBySlot.clear();
+  RoleExecutionContext child;
+  child.workStatistics = ctx.workStatistics;
+  child.sessionId = ctx.sessionId;
+  child.role = ctx.role;
+  child.requestId = ctx.requestId;
+  child.providerBootId = ctx.providerBootId;
+  child.attemptEpoch = ctx.attemptEpoch;
+  child.inferenceEpoch = ctx.inferenceEpoch;
+  child.streamingStateExecution = ctx.streamingStateExecution;
+  child.generationLineage = ctx.generationLineage;
+  child.generationInputTokenCount = ctx.generationInputTokenCount;
+  child.streamEventSink = ctx.streamEventSink;
+  child.automaticBinding = ctx.automaticBinding;
+  child.executionGuard = ctx.executionGuard;
   // The contract owns the binding, so the parent translates rather than guesses. A slot
   // whose id happens to equal the graph name still works, because the binding for such an
   // entry says so; what the parent must not do is assume it.
@@ -975,6 +987,19 @@ NativeEntryRunner::run(const RoleExecutionContext& ctx)
     }
     const auto value = ctx.stepInputsBySlot.find(bound->second);
     if (value == ctx.stepInputsBySlot.end()) continue;
+    const auto producer = entry->inputTensorByGraphName.find(graphInput);
+    const auto select = [&](auto& tensors) {
+      const auto byName = [&](const std::string& name) {
+        return std::find_if(tensors.begin(), tensors.end(), [&](const auto& tensor) {
+          return tensor.name == name;
+        });
+      };
+      auto selected = byName(graphInput);
+      if (selected == tensors.end()) selected = byName(bound->second);
+      if (selected == tensors.end() && producer != entry->inputTensorByGraphName.end())
+        selected = byName(producer->second);
+      return selected;
+    };
     // A slot may carry several named tensors, and the child resolves its graph inputs by
     // name inside each bundle. Handing it a bundle that holds only another tensor would
     // make the child report that input as missing even though the step supplied it, so the
@@ -982,13 +1007,7 @@ NativeEntryRunner::run(const RoleExecutionContext& ctx)
     // already names the tensor, or a raw payload, is passed through untouched.
     if (value->second.localTensors) {
       const auto views = decodeTensorBundleViews(value->second);
-      const auto byName = [&views] (const std::string& name) {
-        return std::find_if(views.begin(), views.end(), [&name] (const auto& tensor) {
-          return tensor.name == name;
-        });
-      };
-      auto selected = byName(graphInput);
-      if (selected == views.end()) selected = byName(bound->second);
+      const auto selected = select(views);
       if (selected != views.end() && (views.size() != 1 || selected->name != graphInput)) {
         auto local = std::make_shared<LocalTensorBundle>();
         local->owner = value->second.localTensors->owner;
@@ -1008,26 +1027,18 @@ NativeEntryRunner::run(const RoleExecutionContext& ctx)
       // value; a vector-valued slot names each member. So both the graph input name and the
       // slot id are legitimate keys, and the graph input name is preferred because that is
       // what a multi-member bundle uses.
-      for (const auto& key : {graphInput, bound->second}) {
-        auto tensors = decodeTensorBundle(value->second.payload);
-        try {
-          auto tensor = findTensor(std::move(tensors), key);
-          // The child resolves a bundle member by the *inner* tensor name, so renaming
-          // only the envelope would rename nothing the lookup reads. Both names become the
-          // graph input this entry declares -- an alias the entry contract owns, not a
-          // guess: the slot was bound to this graph input above.
-          tensor.name = graphInput;
-          TensorBundle narrowed;
-          narrowed.name = graphInput;
-          narrowed.payload = encodeTensorBundle({std::move(tensor)});
-          narrowed.expectedBytes = narrowed.payload.size();
-          child.inputsByScope.emplace(graphInput, std::move(narrowed));
-          break;
-        }
-        catch (const std::out_of_range&) {
-        }
+      auto tensors = decodeTensorBundleViews(value->second.payload, child.workStatistics);
+      const auto selected = select(tensors);
+      if (selected != tensors.end()) {
+        auto tensor = std::move(*selected);
+        tensor.name = graphInput;
+        TensorBundle narrowed;
+        narrowed.name = graphInput;
+        narrowed.payload = encodeTensorBundleViews({std::move(tensor)}, child.workStatistics);
+        narrowed.expectedBytes = narrowed.payload.size();
+        child.inputsByScope.emplace(graphInput, std::move(narrowed));
+        continue;
       }
-      if (child.inputsByScope.count(graphInput) != 0) continue;
     }
     child.inputsByScope.emplace(graphInput, value->second);
   }
@@ -1180,8 +1191,9 @@ NativeEntryRunner::run(const RoleExecutionContext& ctx)
          evidence->profileAttemptEpoch != ctx.attemptEpoch))
       throw std::runtime_error("entry profile differs from current request");
     m_callEvidence[entry->entryId] = std::move(evidence);
-    if (auto metrics = runner->runtimeMetricsSnapshot())
+    if (auto metrics = runner->runtimeMetricsSnapshot()) {
       m_callMetrics.insert_or_assign(entry->entryId, std::move(*metrics));
+    }
   }
   return outputs;
 }

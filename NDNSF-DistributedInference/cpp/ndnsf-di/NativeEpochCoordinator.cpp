@@ -6,10 +6,13 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativePhaseTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-generation-feedback.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/work-ready-notification.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <limits>
 #include <numeric>
@@ -217,6 +220,7 @@ roleSpecForEpoch(const NativeEpochCoordinatorConfig& config, std::size_t sequenc
     role.automaticBinding = config.automaticBinding;
   }
   role.workStatistics = config.workStatistics;
+  role.collectWorkerDiagnostics = config.collectWorkerDiagnostics;
   if (config.executionDeadline) {
     role.executionDeadline = role.executionDeadline
       ? std::min(*role.executionDeadline, *config.executionDeadline) : *config.executionDeadline;
@@ -393,9 +397,9 @@ transferTimeNs(std::chrono::steady_clock::time_point value) noexcept
 }
 
 std::int64_t
-transferNowNs() noexcept
+transferNowNs(const NativeEpochCoordinatorConfig& config) noexcept
 {
-  return transferTimeNs(std::chrono::steady_clock::now());
+  return config.workStatistics ? transferTimeNs(std::chrono::steady_clock::now()) : 0;
 }
 
 void
@@ -430,10 +434,10 @@ publishTerminalActivation(const NativeEpochCoordinatorConfig& config,
         marker = attachGenerationEpochLineage(
           marker, lineageForEdge(*lineage, edge));
       }
-      const auto started = transferNowNs();
+      const auto started = transferNowNs(config);
       config.io->publishOutput(config.sessionId, edge, marker);
       observeCoordinatorTransfer(config, role, marker, NativeTransferPoint::OUTPUT_PUBLICATION,
-                                 started, transferNowNs(), started);
+                                 started, transferNowNs(config), started);
     }
   }
 }
@@ -506,7 +510,7 @@ fetchInputs(const NativeEpochCoordinatorConfig& config,
       // the unit begin computing.
       continue;
     }
-    const auto started = transferNowNs();
+    const auto started = transferNowNs(config);
     const auto canCancel = cancellation && cancellation->supportsPromptPrefetchCancellation(edge);
     std::future<TensorBundle> future;
     NativeWorkScope wait(config.workStatistics, "epoch-input-wait", NativeWorkKind::WAIT);
@@ -525,11 +529,11 @@ fetchInputs(const NativeEpochCoordinatorConfig& config,
       }
       throw;
     }
-    const auto finished = transferNowNs();
+    const auto finished = transferNowNs(config);
     wait.finish();
     NativeWorkScope admission(config.workStatistics, "epoch-input-admit", NativeWorkKind::LOCAL);
     validateAdmittedTensorBundleForEdge(edge, bundle);
-    const auto observed = observeLocalDependencyInput(edge, bundle);
+    const auto observed = config.collectWorkerDiagnostics && observeLocalDependencyInput(edge, bundle);
     admission.finish();
     if (observed)
       observeCoordinatorTransfer(config, role, bundle, NativeTransferPoint::COORDINATOR_FETCH,
@@ -546,6 +550,12 @@ struct PendingInputPrefetch
     DependencyEdge edge;
     std::future<TensorBundle> result;
     std::int64_t startedNs = 0;
+    PromptCancellableDependencyIo::PrefetchOperation::ReadyRegistration notify;
+  };
+  struct FirstRead
+  {
+    std::shared_future<void> started;
+    PromptCancellableDependencyIo::PrefetchOperation::ReadyRegistration notify;
   };
   // Both owners outlive `pending` futures during destruction.
   std::shared_ptr<DependencyIo> io;
@@ -555,7 +565,9 @@ struct PendingInputPrefetch
   RoleSpec role;
   std::map<std::string, TensorBundle> inputs;
   std::vector<Fetch> pending;
-  std::vector<std::shared_future<void>> firstReadStarted;
+  std::vector<FirstRead> firstReads;
+  std::size_t nextInput = 0;
+  bool awaitingInput = false;
 
   PendingInputPrefetch(std::shared_ptr<DependencyIo> owner,
                        RoleSpec nextRole,
@@ -589,7 +601,7 @@ beginInputPrefetch(const NativeEpochCoordinatorConfig& config,
   // publication. If the request then fails, cancellation runs before future
   // destruction. Successful futures are consumed once.
   result.pending.reserve(result.role.inputs.size());
-  result.firstReadStarted.reserve(result.role.inputs.size());
+  result.firstReads.reserve(result.role.inputs.size());
   for (const auto& edge : result.role.inputs) {
     if (result.inputs.find(edge.scope) != result.inputs.end()) {
       continue;
@@ -605,12 +617,13 @@ beginInputPrefetch(const NativeEpochCoordinatorConfig& config,
     }
     // Allocate/copy the edge slot before starting async work. If setup throws,
     // no unowned future can block its destructor ahead of the cancel hook.
-    result.pending.push_back({edge, {}, 0});
+    result.pending.push_back({edge, {}, 0, {}});
     result.cancelOnAbandon = true;
-    result.pending.back().startedNs = transferNowNs();
+    result.pending.back().startedNs = transferNowNs(config);
     auto operation = result.cancellation->prefetchInputWithFirstReadBarrier(
       config.sessionId, edge);
     result.pending.back().result = std::move(operation.result);
+    result.pending.back().notify = std::move(operation.notifyWhenReady);
     if (!result.pending.back().result.valid()) {
       throw std::runtime_error(
         "prompt prefetch returned an invalid result future");
@@ -619,8 +632,8 @@ beginInputPrefetch(const NativeEpochCoordinatorConfig& config,
       throw std::runtime_error(
         "prompt prefetch did not provide a first-read-start barrier");
     }
-    result.firstReadStarted.push_back(
-      std::move(operation.firstReadStarted));
+    result.firstReads.push_back({std::move(operation.firstReadStarted),
+                                 std::move(operation.notifyWhenFirstReadSettles)});
   }
 }
 
@@ -628,9 +641,84 @@ void
 waitForFirstReadStart(const NativeEpochCoordinatorConfig& config,
                       const PendingInputPrefetch& pending)
 {
-  for (const auto& started : pending.firstReadStarted) {
-    waitForCancellableDependency(config, pending.role, started);
-    started.get();
+  const auto& reads = pending.firstReads;
+  if (reads.size() < 2) {
+    for (const auto& read : reads) {
+      waitForCancellableDependency(config, pending.role, read.started);
+      read.started.get();
+    }
+    return;
+  }
+
+  struct Wakeup
+  {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::size_t notifications = 0;
+  };
+  struct Group
+  {
+    const std::vector<PendingInputPrefetch::FirstRead>& reads;
+    std::shared_ptr<Wakeup> wakeup;
+    std::exception_ptr failure;
+
+    std::future_status
+    wait_until(std::chrono::steady_clock::time_point deadline)
+    {
+      std::unique_lock lock(wakeup->mutex);
+      do {
+        const auto observed = wakeup->notifications;
+        lock.unlock();
+        bool allReady = true;
+        for (const auto& read : reads) {
+          const auto status = read.started.wait_for(std::chrono::seconds(0));
+          if (status == std::future_status::deferred) {
+            return status;
+          }
+          if (status != std::future_status::ready) {
+            allReady = false;
+            continue;
+          }
+          try {
+            read.started.get();
+          }
+          catch (...) {
+            failure = std::current_exception();
+            return std::future_status::ready;
+          }
+        }
+        if (allReady) {
+          return std::future_status::ready;
+        }
+        lock.lock();
+        if (!wakeup->changed.wait_until(lock, deadline, [&] {
+              return wakeup->notifications != observed;
+            })) {
+          return std::future_status::timeout;
+        }
+      } while (std::chrono::steady_clock::now() < deadline);
+      return std::future_status::timeout;
+    }
+  };
+
+  Group group{reads, std::make_shared<Wakeup>(), {}};
+  for (const auto& read : reads) {
+    if (!read.notify) {
+      continue; // The cancellation/deadline tick also covers legacy readers.
+    }
+    read.notify([weak = std::weak_ptr<Wakeup>(group.wakeup)] {
+      if (const auto wakeup = weak.lock()) {
+        {
+          std::lock_guard lock(wakeup->mutex);
+          ++wakeup->notifications;
+        }
+        wakeup->changed.notify_one();
+      }
+    });
+  }
+  waitForCancellableDependency(config, pending.role, group);
+  if (group.failure) {
+    std::rethrow_exception(group.failure);
   }
 }
 
@@ -660,7 +748,7 @@ startRemainingInputPrefetch(const NativeEpochCoordinatorConfig& config,
       continue;
     }
     try {
-      pending.pending.push_back({edge, {}, 0});
+      pending.pending.push_back({edge, {}, 0, {}});
     }
     catch (...) {
       if (!deferStartFailure) {
@@ -675,7 +763,7 @@ startRemainingInputPrefetch(const NativeEpochCoordinatorConfig& config,
       (pending.cancellation &&
        pending.cancellation->supportsPromptPrefetchCancellation(edge));
     try {
-      pending.pending.back().startedNs = transferNowNs();
+      pending.pending.back().startedNs = transferNowNs(config);
       auto future = config.io->prefetchInput(config.sessionId, edge);
       if (!future.valid()) {
         throw std::runtime_error(
@@ -702,25 +790,41 @@ startRemainingInputPrefetch(const NativeEpochCoordinatorConfig& config,
   }
 }
 
-std::map<std::string, TensorBundle>
-completeInputPrefetch(const NativeEpochCoordinatorConfig& config, PendingInputPrefetch& pending)
+bool
+completeInputPrefetch(const NativeEpochCoordinatorConfig& config,
+                      PendingInputPrefetch& pending,
+                      const NativeEpochCoordinator::ReadyFactory* makeReady)
 {
   if (pending.deferredStartFailure) {
     std::rethrow_exception(pending.deferredStartFailure);
   }
-  for (auto& item : pending.pending) {
-    if (workerFetchesPerStep(pending.role, item.edge)) continue;
+  for (; pending.nextInput < pending.pending.size(); ++pending.nextInput) {
+    auto& item = pending.pending[pending.nextInput];
+    const bool canSuspend = pending.awaitingInput || (makeReady && *makeReady && item.notify);
+    if (canSuspend &&
+        item.result.wait_for(std::chrono::seconds::zero()) == std::future_status::timeout) {
+      if (!pending.awaitingInput) {
+        auto notify = std::move(item.notify);
+        auto resume = (*makeReady)();
+        pending.awaitingInput = true;
+        if (config.workStatistics) config.workStatistics->addCount("epoch-input-suspensions", 1);
+        notify(std::move(resume));
+      }
+      return false;
+    }
+    pending.awaitingInput = false;
     NativeWorkScope wait(config.workStatistics, "epoch-input-wait", NativeWorkKind::WAIT);
     if (pending.cancellation &&
         pending.cancellation->supportsPromptPrefetchCancellation(item.edge)) {
       waitForCancellableDependency(config, pending.role, item.result);
     }
     auto bundle = item.result.get();
-    const auto finished = transferNowNs();
+    const auto finished = transferNowNs(config);
     wait.finish();
     NativeWorkScope admission(config.workStatistics, "epoch-input-admit", NativeWorkKind::LOCAL);
     validateAdmittedTensorBundleForEdge(item.edge, bundle);
-    const auto observed = observeLocalDependencyInput(item.edge, bundle);
+    const auto observed = config.collectWorkerDiagnostics &&
+                          observeLocalDependencyInput(item.edge, bundle);
     admission.finish();
     // get() observes consumption; an already-ready future may have finished earlier.
     if (observed)
@@ -730,7 +834,7 @@ completeInputPrefetch(const NativeEpochCoordinatorConfig& config, PendingInputPr
     pending.inputs.emplace(item.edge.scope, std::move(bundle));
   }
   pending.cancelOnAbandon = false;
-  return std::move(pending.inputs);
+  return true;
 }
 
 std::string
@@ -1024,7 +1128,8 @@ extractAndVerifyInputLineage(const RoleSpec& role,
     accepted->producerRole.clear();
     accepted->consumerRole.clear();
     accepted->operationIndex = 0;
-    if (!found->second.localDelivery || !found->second.transferObservation) {
+    if (role.collectWorkerDiagnostics &&
+        (!found->second.localDelivery || !found->second.transferObservation)) {
       completeStageTransferObservation(edge, found->second, "receive");
     }
     // A per-step input is checked again when its exact slot is consumed by the worker.
@@ -1434,134 +1539,277 @@ nativeRoleHasOnlyInternalFeedbackOutputs(const RoleSpec& role)
     });
 }
 
-/** Whether the worker already sent this scope from its own step.
- *
- * A `publishDeferred` timing means the worker deliberately held the output back for the checkpoint
- * commit, so the coordinator must send it. A timing record with `publishDeferred` false means the
- * worker sent it itself -- the early-partial path records one per send. No record at all means the
- * older whole-role path, which never publishes from the worker, so the coordinator still sends.
- */
-bool
-alreadyPublishedByWorker(const ProviderRoleResult& result, const std::string& scope)
+class NativeEpochCoordinator::Impl
 {
-  for (const auto& timing : result.outputTimings) {
-    if (timing.scope != scope) continue;
-    return !timing.publishDeferred;
-  }
-  return false;
-}
-
-NativeEpochCoordinatorResult
-runNativeEpochCoordinator(NativeEpochCoordinatorConfig config)
-{
-  if (!config.io || config.sessionId.empty() || config.localProvider.empty() ||
-      config.role.empty() || config.maxEpochs == 0 || config.streamEpoch == 0 ||
-      config.lineagePlanDigest.empty() || config.positionPolicyDigest.empty() ||
-      !config.stateIdentityTemplate) {
-    throw std::invalid_argument("native epoch coordinator configuration is incomplete");
-  }
-  if ((!config.stopStrings.empty() || config.requireTextOutput) &&
-      !config.textDecoder) {
-    throw std::invalid_argument("NATIVE_TEXT_DECODER_REQUIRED");
-  }
-  if (config.textDecoder && !config.stableTextDecoder) {
-    throw std::invalid_argument("NATIVE_STABLE_TEXT_DECODER_REQUIRED");
-  }
-  if (config.attemptEpoch < 1 || config.attemptEpoch > 2 ||
-      (config.attemptEpoch == 1 && !config.committedPrefixTokenIds.empty()) ||
-      config.committedPrefixTokenIds.size() >= config.maxEpochs ||
-      std::any_of(config.committedPrefixTokenIds.begin(),
-                  config.committedPrefixTokenIds.end(),
-                  [&] (std::int64_t token) {
-                    return token < 0 || config.eosTokenIds.count(token) != 0;
-                  })) {
-    throw std::invalid_argument(
-      "native epoch coordinator recovery prefix is invalid");
-  }
-  if (config.conversationStateBinding) {
-    config.conversationStateBinding->validate();
-    if (config.conversationStateLookupNowMs == 0 ||
-        config.stateInputNames.empty() ||
-        config.conversationStateBinding->identity.roleName != config.role ||
-        !config.stateIdentityTemplate ||
-        !nativeConversationStateAllowsContinuation(
-          *config.conversationStateBinding, *config.stateIdentityTemplate)) {
+public:
+  explicit Impl(NativeEpochCoordinatorConfig value)
+    : config(std::move(value))
+  {
+    if (!config.io || config.sessionId.empty() || config.localProvider.empty() ||
+        config.role.empty() || config.maxEpochs == 0 || config.streamEpoch == 0 ||
+        config.lineagePlanDigest.empty() || config.positionPolicyDigest.empty() ||
+        !config.stateIdentityTemplate) {
+      throw std::invalid_argument("native epoch coordinator configuration is incomplete");
+    }
+    if ((!config.stopStrings.empty() || config.requireTextOutput) &&
+        !config.textDecoder) {
+      throw std::invalid_argument("NATIVE_TEXT_DECODER_REQUIRED");
+    }
+    if (config.textDecoder && !config.stableTextDecoder) {
+      throw std::invalid_argument("NATIVE_STABLE_TEXT_DECODER_REQUIRED");
+    }
+    if (config.attemptEpoch < 1 || config.attemptEpoch > 2 ||
+        (config.attemptEpoch == 1 && !config.committedPrefixTokenIds.empty()) ||
+        config.committedPrefixTokenIds.size() >= config.maxEpochs ||
+        std::any_of(config.committedPrefixTokenIds.begin(),
+                    config.committedPrefixTokenIds.end(),
+                    [&] (std::int64_t token) {
+                      return token < 0 || config.eosTokenIds.count(token) != 0;
+                    })) {
       throw std::invalid_argument(
-        "native conversation continuation requires a fresh stateful request");
+        "native epoch coordinator recovery prefix is invalid");
+    }
+    if (config.conversationStateBinding) {
+      config.conversationStateBinding->validate();
+      if (config.conversationStateLookupNowMs == 0 ||
+          config.stateInputNames.empty() ||
+          config.conversationStateBinding->identity.roleName != config.role ||
+          !config.stateIdentityTemplate ||
+          !nativeConversationStateAllowsContinuation(
+            *config.conversationStateBinding, *config.stateIdentityTemplate)) {
+        throw std::invalid_argument(
+          "native conversation continuation requires a fresh stateful request");
+      }
+    }
+    if (config.firstEpochConversationUse &&
+        (!config.conversationStateBinding || config.prepareRunner)) {
+      throw std::invalid_argument("READY use requires a resolved conversation without preparation");
+    }
+    if (config.maxCheckpointFinalizeTokens == 0 ||
+        config.maxCheckpointFinalizeTokens > 32) {
+      throw std::invalid_argument(
+        "native checkpoint finalization bound is out of range");
+    }
+    if (config.terminalRole) {
+      terminalRole = *config.terminalRole;
+    }
+    else {
+      terminalRole = feedbackScopeFor(
+        roleSpecForEpoch(config, 0)).has_value();
+    }
+    if (!terminalRole && config.eventSink) {
+      throw std::invalid_argument("only the terminal role may publish token events");
+    }
+    stateRelease.emplace(config.runtime, config.sessionId, config.role);
+    generated.reserve(config.maxEpochs);
+    sharedPreparation = config.prepareRunner && !config.conversationStateBinding;
+    if (sharedPreparation) {
+      // Selection/grant/runtime validation is complete before this point. Queue
+      // exactly one preparation on the bounded Provider worker while epoch-zero
+      // dependency fetches wait. Every epoch consumes the same shared future;
+      // no second assembly or session is created by callback copies.
+      throwIfStopped(config);
+      const auto preparationGuard =
+        [&cancelled = preparation.cancelled, stopCheck = config.stopCheck,
+         executionGuard = config.executionGuard] {
+          if (cancelled.load(std::memory_order_acquire)) {
+            throw std::runtime_error("ATTEMPT_CANCELLED");
+          }
+          throwIfStopped(stopCheck, executionGuard);
+        };
+      auto ready = std::make_shared<detail::WorkReadyNotification>();
+      auto preparedRunner = std::make_shared<std::shared_future<NativePreparedRunner>>();
+      ProviderRoleWorker::NativeRunnerPreparation readResult = [preparedRunner] {
+        return preparedRunner->get();
+      };
+      preparation.ready = ready;
+      preparation.result = config.runtime.prepareRunnerAsync(
+        std::move(config.prepareRunner), preparationGuard,
+        [ready = std::move(ready)] { ready->complete(); }).share();
+      *preparedRunner = preparation.result;
+      config.prepareRunner = std::move(readResult);
     }
   }
-  if (config.firstEpochConversationUse &&
-      (!config.conversationStateBinding || config.prepareRunner)) {
-    throw std::invalid_argument("READY use requires a resolved conversation without preparation");
-  }
-  if (config.maxCheckpointFinalizeTokens == 0 ||
-      config.maxCheckpointFinalizeTokens > 32) {
-    throw std::invalid_argument(
-      "native checkpoint finalization bound is out of range");
-  }
-  bool terminalRole = false;
-  if (config.terminalRole) {
-    terminalRole = *config.terminalRole;
-  }
-  else {
-    terminalRole = feedbackScopeFor(
-      roleSpecForEpoch(config, 0)).has_value();
-  }
-  if (!terminalRole && config.eventSink) {
-    throw std::invalid_argument("only the terminal role may publish token events");
+
+  ~Impl()
+  {
+    if (!roleFuture.valid()) return;
+    cancelWork();
+    auto* io = dynamic_cast<PromptCancellableDependencyIo*>(config.io.get());
+    // An outstanding slot still borrows the runtime and its IO. The owner
+    // must destroy an active operation where it is safe to drain that role.
+    roleFuture.wait();
+    if (io) io->drainPendingPrefetches();
   }
 
-  const bool sharedPreparation = config.prepareRunner && !config.conversationStateBinding;
-  if (sharedPreparation) {
-    // Selection/grant/runtime validation is complete before this point. Queue
-    // exactly one preparation on the bounded Provider worker while epoch-zero
-    // dependency fetches wait. Every epoch consumes the same shared future;
-    // no second assembly or session is created by callback copies.
-    throwIfStopped(config);
-    const auto preparationGuard =
-      [stopCheck = config.stopCheck, executionGuard = config.executionGuard] {
-        throwIfStopped(stopCheck, executionGuard);
-      };
-    auto preparedRunner = config.runtime.prepareRunnerAsync(
-      std::move(config.prepareRunner), preparationGuard).share();
-    config.prepareRunner = [preparedRunner] {
-      return preparedRunner.get();
-    };
+  bool
+  advance(const NativeEpochCoordinator::ReadyFactory& makeReady, bool suspendForInputs)
+  {
+    if (deferredFailure) {
+      if (preparation.result.wait_for(std::chrono::seconds::zero()) != std::future_status::ready) {
+        return false;
+      }
+      std::rethrow_exception(deferredFailure);
+    }
+    if (roleFuture.valid()) {
+      if (roleFuture.wait_for(std::chrono::seconds::zero()) != std::future_status::ready) {
+        return false;
+      }
+      NativeWorkScope control(config.workStatistics, "epoch-control", NativeWorkKind::UNCLASSIFIED,
+                              epoch);
+      completeEpoch(roleFuture.get());
+      ++epoch;
+    }
+    if (!finished) {
+      // Upstream roles have one bounded drain iteration after the last token.
+      if (epoch > config.maxEpochs) {
+        throw std::runtime_error("native epoch coordinator exhausted without terminal response");
+      }
+      NativeWorkScope control(config.workStatistics, "epoch-control", NativeWorkKind::UNCLASSIFIED,
+                              epoch);
+      submitEpoch(makeReady, suspendForInputs);
+    }
+    return finished;
   }
+
+  bool
+  deferFailureUntilPreparationSettles(const NativeEpochCoordinator::ReadyFactory& makeReady,
+                                      std::exception_ptr failure)
+  {
+    if (!makeReady || !preparation.result.valid() ||
+        preparation.result.wait_for(std::chrono::seconds::zero()) == std::future_status::ready ||
+        (nextInputPrefetch && nextInputPrefetch->awaitingInput)) {
+      return false;
+    }
+    cancelWork();
+    deferredFailure = std::move(failure);
+    if (!awaitingPreparation) {
+      subscribeToPreparation(makeReady());
+    }
+    return true;
+  }
+
+  bool
+  retireOwnedWork(std::function<void()> onSettled)
+  {
+    cancelWork();
+    // The owned async entry only submits a role after preparation settles.
+    if (roleFuture.valid() &&
+        roleFuture.wait_for(std::chrono::seconds::zero()) != std::future_status::ready) {
+      if (auto ready = roleReady.lock()) {
+        ready->retire(std::move(onSettled));
+        return true;
+      }
+    }
+    if (preparation.result.valid() &&
+        preparation.result.wait_for(std::chrono::seconds::zero()) != std::future_status::ready) {
+      if (auto ready = preparation.ready.lock()) {
+        ready->retire(std::move(onSettled));
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void
+  waitForRole()
+  {
+    NativeWorkScope roleWait(inFlight->role.workStatistics, "role-runtime-worker-wait",
+                             NativeWorkKind::WAIT);
+    roleFuture.wait();
+  }
+
+  bool isFinished() const noexcept { return finished; }
 
   NativeEpochCoordinatorResult result;
-  DecodeStateReleaseGuard stateRelease(config.runtime,
-                                       config.sessionId,
-                                       config.role);
-  std::vector<std::int64_t> generated;
-  generated.reserve(config.maxEpochs);
-  std::string generatedText;
-  std::optional<DecodeStateIdentityV1> committedStateIdentity;
-  std::optional<PendingInputPrefetch> nextInputPrefetch;
-  std::string finishHint = "MAX_TOKENS";
-  // The terminal-role paths expose the evidence of the execution that
-  // completed the request. A non-terminal role instead ends its loop by
-  // observing its upstream's terminal marker in the next drain epoch, before
-  // any ONNX Runtime call. That drain has no execution to observe, so retain
-  // this role's own last completed execution instead of inventing a commit:
-  // the returned `stoppedByUpstream` flag says why the loop ended, exactly as
-  // it does in the request statistics row.
-  std::optional<ExecutionEvidence> lastRoleExecutionEvidence;
-  // A non-terminal upstream role needs one bounded drain epoch after the
-  // terminal role emits its final feedback.  That epoch only observes the
-  // terminal marker and returns before invoking ONNX Runtime; it is not an
-  // additional token/model step.  The terminal role itself returns at
-  // maxGeneratedTokens, so this does not extend generation.
-  for (std::size_t epoch = 0; epoch <= config.maxEpochs; ++epoch) {
-    NativeWorkScope epochWork(config.workStatistics, "epoch-control",
-                              NativeWorkKind::UNCLASSIFIED, epoch);
+
+private:
+  struct SharedPreparation
+  {
+    std::atomic_bool cancelled{false};
+    std::shared_future<NativePreparedRunner> result;
+    std::weak_ptr<detail::WorkReadyNotification> ready;
+
+    ~SharedPreparation()
+    {
+      if (!result.valid()) return;
+      cancelled.store(true, std::memory_order_release);
+      // Preparation can still borrow the Core invocation after an input fails.
+      result.wait();
+    }
+  };
+
+  void
+  cancelWork() noexcept
+  {
+    cancellationRequested.store(true, std::memory_order_release);
+    preparation.cancelled.store(true, std::memory_order_release);
+    if (auto* io = dynamic_cast<PromptCancellableDependencyIo*>(config.io.get())) {
+      io->cancelPendingPrefetches();
+    }
+  }
+
+  void
+  subscribeToPreparation(std::function<void()> resume)
+  {
+    if (auto ready = preparation.ready.lock()) ready->subscribe(std::move(resume));
+    else resume();
+  }
+
+  struct PreparedEpoch
+  {
+    RoleSpec role;
+    GenerationEpochLineageV1 lineage;
+    NativeEpochCoordinatorResult::CacheObservation cache;
+    bool checkpointFinalization;
+  };
+
+  void
+  submitEpoch(const NativeEpochCoordinator::ReadyFactory& makeReady, bool suspendForInputs)
+  {
     throwIfStopped(config);
-    traceEpoch("epoch_start", config.role, epoch);
+    if (!awaitingPreparation && (!nextInputPrefetch || !nextInputPrefetch->awaitingInput)) {
+      traceEpoch("epoch_start", config.role, epoch);
+    }
+    if (epoch == 0 && suspendForInputs && makeReady && !nextInputPrefetch) {
+      // Keep the first role and its admitted inputs while preparation or a read settles.
+      nextInputPrefetch.emplace(config.io, executableRoleForEpoch(config, epoch),
+                                config.initialInputs);
+      auto& pending = *nextInputPrefetch;
+      const bool canPrefetch = std::all_of(pending.role.inputs.begin(), pending.role.inputs.end(),
+        [&pending] (const auto& edge) {
+          return pending.inputs.count(edge.scope) != 0 || workerFetchesPerStep(pending.role, edge) ||
+            (pending.cancellation && pending.cancellation->supportsPromptPrefetchCancellation(edge));
+        });
+      if (canPrefetch) {
+        beginInputPrefetch(config, pending);
+      }
+      else {
+        pending.inputs = fetchInputs(config, pending.role, std::move(pending.inputs));
+      }
+    }
     RoleSpec executable;
     std::map<std::string, TensorBundle> inputs;
     if (nextInputPrefetch) {
+      if (!completeInputPrefetch(config, *nextInputPrefetch,
+                                 suspendForInputs ? &makeReady : nullptr)) {
+        return;
+      }
+      if (epoch == 0 && sharedPreparation && suspendForInputs && makeReady &&
+          preparation.result.wait_for(std::chrono::seconds::zero()) == std::future_status::timeout) {
+        if (!awaitingPreparation) {
+          auto resume = makeReady();
+          awaitingPreparation = true;
+          if (config.workStatistics) {
+            config.workStatistics->addCount("epoch-preparation-suspensions", 1);
+          }
+          subscribeToPreparation(std::move(resume));
+        }
+        return;
+      }
+      awaitingPreparation = false;
       executable = std::move(nextInputPrefetch->role);
-      inputs = completeInputPrefetch(config, *nextInputPrefetch);
+      inputs = std::move(nextInputPrefetch->inputs);
       nextInputPrefetch.reset();
     }
     else {
@@ -1597,7 +1845,8 @@ runNativeEpochCoordinator(NativeEpochCoordinatorConfig config)
           publishTerminalActivation(config, executable);
           result.stoppedByUpstream = true;
           result.finalExecutionEvidence = std::move(lastRoleExecutionEvidence);
-          return result;
+          finished = true;
+          return;
         }
       }
     }
@@ -1617,7 +1866,8 @@ runNativeEpochCoordinator(NativeEpochCoordinatorConfig config)
               publishTerminalActivation(config, executable);
               result.stoppedByUpstream = true;
               result.finalExecutionEvidence = std::move(lastRoleExecutionEvidence);
-              return result;
+              finished = true;
+          return;
             }
           }
         }
@@ -1711,28 +1961,45 @@ runNativeEpochCoordinator(NativeEpochCoordinatorConfig config)
       // the coordinator publishes only after the local state commit below.
     }
     throwIfStopped(config);
-    // DATA_DRIVEN_V2 normally supplies a post-Selection preparation callback.
-    // The explicitly supported preassembled compatibility path has already
-    // loaded and validated its runner at Provider startup, so it must use the
-    // ordinary runtime entry instead of passing an empty callback to the
-    // prepared-only entry point.
     const auto stopGuard =
-      [stopCheck = config.stopCheck, executionGuard = config.executionGuard] {
+      [&cancelled = cancellationRequested, stopCheck = config.stopCheck,
+       executionGuard = config.executionGuard] {
+        if (cancelled.load(std::memory_order_acquire)) {
+          throw std::runtime_error("ATTEMPT_CANCELLED");
+        }
         throwIfStopped(stopCheck, executionGuard);
       };
     traceEpoch("role_submit_begin", config.role, epoch);
-    ProviderRoleResult roleResult;
+    auto prepareRunner = config.prepareRunner;
+    std::optional<ConversationStateUseLeaseV1> use;
     if (epoch == 0 && config.firstEpochConversationUse) {
-      auto use = std::move(*config.firstEpochConversationUse);
+      use = std::move(config.firstEpochConversationUse);
       config.firstEpochConversationUse.reset();
-      roleResult = config.runtime.executeRoleWithConversationUse(
-        config.sessionId, executable, config.io, std::move(use), std::move(inputs), {}, stopGuard);
+      prepareRunner = {};
     }
-    else {
-      roleResult = config.runtime.executeRole(
-        config.sessionId, executable, config.io, config.prepareRunner,
-        std::move(inputs), {}, stopGuard);
+    inFlight.emplace(PreparedEpoch{std::move(executable), std::move(*epochLineage),
+                                  cacheObservation, checkpointFinalization});
+    std::function<void()> onRoleReady;
+    if (makeReady) {
+      auto ready = std::make_shared<detail::WorkReadyNotification>();
+      ready->subscribe(makeReady());
+      roleReady = ready;
+      onRoleReady = [ready = std::move(ready)] { ready->complete(); };
     }
+    roleFuture = config.runtime.submitRole(
+      config.sessionId, inFlight->role, config.io, std::move(prepareRunner),
+      std::move(inputs), {}, stopGuard, std::move(use), std::move(onRoleReady));
+  }
+
+  void
+  completeEpoch(ProviderRoleResult roleResult)
+  {
+    auto current = std::move(*inFlight);
+    inFlight.reset();
+    auto& executable = current.role;
+    const auto& epochLineage = current.lineage;
+    const auto checkpointFinalization = current.checkpointFinalization;
+    const auto& cacheObservation = current.cache;
     traceEpoch("role_done", config.role, epoch);
     if (roleResult.executionEvidence && roleResult.executionEvidence->executionCompleted)
       lastRoleExecutionEvidence = roleResult.executionEvidence;
@@ -1768,7 +2035,7 @@ runNativeEpochCoordinator(NativeEpochCoordinatorConfig config)
         if (executable.candidateDecodeStateIdentity) {
           committedStateIdentity = executable.candidateDecodeStateIdentity;
           result.finalizedRole = executable;
-          stateRelease.retain();
+          stateRelease->retain();
         }
         for (const auto& edge : executable.outputs) {
           throwIfStopped(config);
@@ -1776,7 +2043,7 @@ runNativeEpochCoordinator(NativeEpochCoordinatorConfig config)
           if (output == roleResult.outputsByScope.end()) {
             throw std::runtime_error("CHECKPOINT_FINALIZE activation output is missing");
           }
-          if (alreadyPublishedByWorker(roleResult, edge.scope)) {
+          if (roleResult.earlyPublishedScopes.count(edge.scope) != 0) {
             // The worker sent this partial from its step, so publishing again would put the same
             // name and content on the transport twice -- an idempotent replay at best and an
             // immutable conflict if the bytes moved. The finalize pass publishes only what the
@@ -1806,7 +2073,8 @@ runNativeEpochCoordinator(NativeEpochCoordinatorConfig config)
         }
         recordRuntimeMetrics();
         result.finalExecutionEvidence = std::move(roleResult.executionEvidence);
-        return result;
+        finished = true;
+        return;
       }
 
       if (!terminalRole) {
@@ -1834,7 +2102,7 @@ runNativeEpochCoordinator(NativeEpochCoordinatorConfig config)
             const auto output = roleResult.outputsByScope.find(edge.scope);
             if (output == roleResult.outputsByScope.end())
               throw std::runtime_error("CHECKPOINT_FINALIZE activation output is missing");
-            if (alreadyPublishedByWorker(roleResult, edge.scope)) continue;
+            if (roleResult.earlyPublishedScopes.count(edge.scope) != 0) continue;
             const auto publicationStarted = std::chrono::steady_clock::now();
             config.io->publishOutput(config.sessionId, edge, output->second);
             const auto publicationFinished = std::chrono::steady_clock::now();
@@ -1857,15 +2125,16 @@ runNativeEpochCoordinator(NativeEpochCoordinatorConfig config)
             config.resultObserver(executable, roleResult);
           }
           recordRuntimeMetrics();
-          if (executable.candidateDecodeStateIdentity) stateRelease.retain();
+          if (executable.candidateDecodeStateIdentity) stateRelease->retain();
           // A committed state-only finalization is successful completion,
           // not an upstream STOP. The ordinary terminal-control branches
           // retain their stoppedByUpstream result.
           result.finalExecutionEvidence = std::move(roleResult.executionEvidence);
-          return result;
+          finished = true;
+          return;
         }
         observeCommittedEpoch(config, executable, roleResult);
-        continue;
+        return;
       }
       const auto samplingTiming = detail::nativePhaseStarted();
       NativeWorkScope sampleWork(config.workStatistics, "epoch-sample", NativeWorkKind::LOCAL);
@@ -1973,14 +2242,14 @@ runNativeEpochCoordinator(NativeEpochCoordinatorConfig config)
           bundle = attachGenerationEpochLineage(
             bundle,
             lineageForEdge(
-              nextGenerationLineage(config, *epochLineage, token), edge));
+              nextGenerationLineage(config, epochLineage, token), edge));
         }
         else if (config.checkpointFinalize) {
           // Preserve the final-token lineage for the bounded state-only pass
           // through non-terminal roles. Ordinary streams retain the historical
           // marker-only drain semantics.
           auto finalizationLineage = nextGenerationLineage(
-            config, *epochLineage, token);
+            config, epochLineage, token);
           finalizationLineage.transitionKind =
             GenerationEpochLineageV1::CHECKPOINT_FINALIZE;
           bundle = attachGenerationEpochLineage(
@@ -1989,7 +2258,7 @@ runNativeEpochCoordinator(NativeEpochCoordinatorConfig config)
         feedbackBundles.emplace_back(edge, std::move(bundle));
       }
 
-      const auto feedbackReadyNs = transferNowNs();
+      const auto feedbackReadyNs = transferNowNs(config);
       std::vector<std::uint8_t> event;
       if (!replayingCommittedPrefix) {
         const auto eventWire = makeTokenEvent(
@@ -2042,11 +2311,11 @@ runNativeEpochCoordinator(NativeEpochCoordinatorConfig config)
       // while each unit receives its own bound feedback.
       for (const auto& item : feedbackBundles) {
         logFeedbackBoundary(config, epoch, item.first, "publish_begin");
-        const auto feedbackPublicationStarted = transferNowNs();
+        const auto feedbackPublicationStarted = transferNowNs(config);
         config.io->publishOutput(config.sessionId, item.first, item.second);
         observeCoordinatorTransfer(config, nextRole, item.second,
           NativeTransferPoint::OUTPUT_PUBLICATION, feedbackPublicationStarted,
-          transferNowNs(), feedbackReadyNs);
+          transferNowNs(config), feedbackReadyNs);
         logFeedbackBoundary(config, epoch, item.first, "publish_done");
       }
       publishWork.finish();
@@ -2078,13 +2347,14 @@ runNativeEpochCoordinator(NativeEpochCoordinatorConfig config)
           // The final token feedback carries CHECKPOINT_FINALIZE and is
           // consumed by the next bounded loop iteration above.  Do not return
           // before that state-only pass has committed the receipt state.
-          continue;
+          return;
         }
         // A terminal rank can also feed an activation-only peer. Feedback only
         // reaches token consumers, so drain its activation edges explicitly.
         publishTerminalActivation(config, nextRole);
         result.finalExecutionEvidence = std::move(roleResult.executionEvidence);
-        return result;
+        finished = true;
+        return;
       }
     }
     catch (...) {
@@ -2095,7 +2365,99 @@ runNativeEpochCoordinator(NativeEpochCoordinatorConfig config)
       throw;
     }
   }
-  throw std::runtime_error("native epoch coordinator exhausted without terminal response");
+
+  NativeEpochCoordinatorConfig config;
+  SharedPreparation preparation;
+  std::optional<DecodeStateReleaseGuard> stateRelease;
+  std::vector<std::int64_t> generated;
+  std::string generatedText;
+  std::optional<DecodeStateIdentityV1> committedStateIdentity;
+  std::optional<PendingInputPrefetch> nextInputPrefetch;
+  std::string finishHint = "MAX_TOKENS";
+  std::optional<ExecutionEvidence> lastRoleExecutionEvidence;
+  std::optional<PreparedEpoch> inFlight;
+  std::future<ProviderRoleResult> roleFuture;
+  std::weak_ptr<detail::WorkReadyNotification> roleReady;
+  std::exception_ptr deferredFailure;
+  std::atomic_bool cancellationRequested{false};
+  std::size_t epoch = 0;
+  bool terminalRole = false;
+  bool sharedPreparation = false;
+  bool awaitingPreparation = false;
+  bool finished = false;
+};
+
+NativeEpochCoordinator::NativeEpochCoordinator(NativeEpochCoordinatorConfig config)
+  : m_impl(std::make_unique<Impl>(std::move(config)))
+{
+}
+
+NativeEpochCoordinator::~NativeEpochCoordinator() = default;
+
+bool
+NativeEpochCoordinator::advance(std::function<void()> onRoleReady)
+{
+  if (!onRoleReady) return advanceImpl({}, false, false);
+  return advanceImpl([&onRoleReady] { return std::move(onRoleReady); }, false, false);
+}
+
+bool
+NativeEpochCoordinator::advanceWithWorkReady(const ReadyFactory& makeReady)
+{
+  return advanceImpl(makeReady, true, false);
+}
+
+bool
+NativeEpochCoordinator::advanceWithOwnedWork(const ReadyFactory& makeReady)
+{
+  return advanceImpl(makeReady, true, true);
+}
+
+bool
+NativeEpochCoordinator::retireOwnedWork(std::function<void()> onSettled)
+{
+  return m_impl && m_impl->retireOwnedWork(std::move(onSettled));
+}
+
+bool
+NativeEpochCoordinator::advanceImpl(const ReadyFactory& makeReady, bool suspendForInputs,
+                                    bool preserveOnError)
+{
+  if (!m_impl) throw std::logic_error("native epoch coordinator is no longer active");
+  try {
+    return m_impl->advance(makeReady, suspendForInputs);
+  }
+  catch (...) {
+    const auto failure = std::current_exception();
+    if (suspendForInputs) {
+      try {
+        if (m_impl->deferFailureUntilPreparationSettles(makeReady, failure)) return false;
+      }
+      catch (...) {
+        // If the owner cannot reserve another turn, drain here and report the original error.
+      }
+    }
+    if (!preserveOnError) m_impl.reset();
+    std::rethrow_exception(failure);
+  }
+}
+
+NativeEpochCoordinatorResult
+NativeEpochCoordinator::takeResult()
+{
+  if (!m_impl || !m_impl->isFinished()) {
+    throw std::logic_error("native epoch coordinator has not completed");
+  }
+  auto completed = std::move(m_impl);
+  return std::move(completed->result);
+}
+
+NativeEpochCoordinatorResult
+runNativeEpochCoordinator(NativeEpochCoordinatorConfig config)
+{
+  NativeEpochCoordinator coordinator(std::move(config));
+  while (!coordinator.advance()) coordinator.m_impl->waitForRole();
+  return coordinator.takeResult();
 }
 
 } // namespace ndnsf::di

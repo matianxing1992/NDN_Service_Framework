@@ -56,6 +56,7 @@ struct NativeEpochCoordinatorConfig
   NativeProviderAssignment assignment;
   std::shared_ptr<DependencyIo> io;
   std::shared_ptr<class NativeWorkStatistics> workStatistics;
+  bool collectWorkerDiagnostics = true;
   std::string sessionId;
   std::string requestId;
   std::uint64_t attemptEpoch = 1;
@@ -197,6 +198,39 @@ struct NativeEpochCoordinatorResult
   // execution it made; `stoppedByUpstream` remains the reason for the stop and
   // the evidence is never promoted to a commit.
   std::optional<ExecutionEvidence> finalExecutionEvidence;
+};
+
+/** Owns the coordinator state between role submissions and their settlement. */
+class NativeEpochCoordinator
+{
+public:
+  explicit NativeEpochCoordinator(NativeEpochCoordinatorConfig config);
+  /** An abandoned operation drains its active role. Destroy it off Face and
+   *  off the Provider role worker. */
+  ~NativeEpochCoordinator();
+
+  /** Run until completion or an outstanding role. The caller serializes calls.
+   *  onRoleReady only schedules the next call. It can run inline or after
+   *  abandonment, so it needs its own lifetime or a weak continuation.
+   *  Input preparation and publication still run on the caller. A failure
+   *  retires this operation before propagating the error. */
+  bool advance(std::function<void()> onRoleReady = {});
+  using ReadyFactory = std::function<std::function<void()>()>;
+  /** Suspend for notified input results as well as submitted roles.
+   * If a read fails while preparation is active, cancel preparation and
+   * propagate the original failure after its completion notification. */
+  bool advanceWithWorkReady(const ReadyFactory& makeReady);
+  /** Use a retained invocation to settle outstanding work after an abandoned turn. */
+  bool advanceWithOwnedWork(const ReadyFactory& makeReady);
+  /** Cancel the outstanding owned turn. If it is still running, notify after it settles. */
+  bool retireOwnedWork(std::function<void()> onSettled);
+  NativeEpochCoordinatorResult takeResult();
+
+private:
+  bool advanceImpl(const ReadyFactory& makeReady, bool suspendForInputs, bool preserveOnError);
+  friend NativeEpochCoordinatorResult runNativeEpochCoordinator(NativeEpochCoordinatorConfig);
+  class Impl;
+  std::unique_ptr<Impl> m_impl;
 };
 
 NativeEpochCoordinatorResult

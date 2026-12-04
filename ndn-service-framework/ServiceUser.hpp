@@ -2327,7 +2327,6 @@ namespace ndn_service_framework{
             HybridMessageCrypto m_hybridMessageCrypto;
             HybridCryptoCounters m_hybridCryptoCounters;
             NonceRegistry m_requestScopedNonceRegistry;
-            SerializedWorkerQueue m_cryptoProduceQueue{"ServiceUser NAC-ABE produce"};
             BoundedWorkerPool m_handlerPool{"ServiceUser response callbacks"};
             BoundedWorkerPool m_ackProcessingPool{"ServiceUser ACK processing"};
 

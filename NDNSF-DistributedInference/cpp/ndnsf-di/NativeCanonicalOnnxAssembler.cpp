@@ -58,7 +58,6 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <signal.h>
-#include <thread>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -493,86 +492,6 @@ requireActiveAssembly(const NativeAssemblyControl& control)
   if (std::chrono::steady_clock::now() >= control.deadline)
     throw std::runtime_error("DI_NATIVE_ASSEMBLY_TIMEOUT: assembly deadline expired");
 }
-
-/**
- * Keep the authenticated Selection-status view alive while the native OA02
- * worker performs a long synchronous assembly.  This is deliberately scoped
- * to the worker call: the reporter is request-owned, the thread has an
- * explicit join barrier, and a reporter failure is rethrown only after the
- * worker returns so the worker's first exception remains authoritative.
- */
-class NativeAssemblyProgressHeartbeat
-{
-public:
-  NativeAssemblyProgressHeartbeat(
-    std::function<void(const std::string&, double)> reporter,
-    double progress)
-    : reporter_(std::move(reporter))
-    , progress_(progress)
-  {
-    if (!reporter_)
-      return;
-    thread_ = std::thread([this] {
-      std::unique_lock<std::mutex> lock(mutex_);
-      while (!stopped_) {
-        if (condition_.wait_for(lock, std::chrono::seconds(1),
-                                [this] { return stopped_; })) {
-          break;
-        }
-        lock.unlock();
-        try {
-          reporter_("ASSEMBLY_HEARTBEAT", progress_);
-        }
-        catch (...) {
-          lock.lock();
-          if (!error_)
-            error_ = std::current_exception();
-          stopped_ = true;
-          lock.unlock();
-          condition_.notify_all();
-          break;
-        }
-        lock.lock();
-      }
-    });
-  }
-
-  ~NativeAssemblyProgressHeartbeat()
-  {
-    stop();
-  }
-
-  void stop()
-  {
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      stopped_ = true;
-    }
-    condition_.notify_all();
-    if (thread_.joinable())
-      thread_.join();
-  }
-
-  void rethrowIfFailed()
-  {
-    std::exception_ptr error;
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      error = error_;
-    }
-    if (error)
-      std::rethrow_exception(error);
-  }
-
-private:
-  std::function<void(const std::string&, double)> reporter_;
-  double progress_ = 0.0;
-  std::mutex mutex_;
-  std::condition_variable condition_;
-  bool stopped_ = false;
-  std::exception_ptr error_;
-  std::thread thread_;
-};
 
 std::filesystem::path
 makeStagingDirectory(const std::filesystem::path& cacheDir)
@@ -2220,6 +2139,8 @@ tryLoadNativeCanonicalOnnxRoleFromCache(
   if (!isSha256Digest(projection.assemblyContract().recipeDigest))
     return std::nullopt;
   validateNativeQwenTensorAssembly(projection.assemblyContract(), projection.plan.stageLayout);
+  qwen::validateQwenFullKRankPorts(projection.plan, projection.assemblyContract().selectedRole,
+                                 projection.assemblyContract().layerEnd);
 
   if (options.assemblyTimeoutMs == 0 || options.assemblyTimeoutMs > 3600000)
     throw std::runtime_error("DI_NATIVE_ASSEMBLY_LIMITS_INVALID");
@@ -2891,6 +2812,8 @@ prepareNativeCanonicalOnnxRole(
   requireActiveAssembly(options, projection.deadlineMs);
   validateNativeAutomaticSelectionBinding(projection);
   validateNativeQwenTensorAssembly(projection.assemblyContract(), projection.plan.stageLayout);
+  qwen::validateQwenFullKRankPorts(projection.plan, projection.assemblyContract().selectedRole,
+                                 projection.assemblyContract().layerEnd);
   if (projection.automaticShapeSeed)
     (void)automaticOnnxIoContractForProjection(projection);
   if (options.providerIdentity.empty() || !options.signManifest) {
@@ -4175,7 +4098,26 @@ prepareNativeCanonicalOnnxRole(
     // the pipe, and the child's PASS claim is accepted only after the parent
     // revalidated the model bytes against the certified digest below.
     NativeCertifiedAssembly assembled;
-    NativeAssemblyProgressHeartbeat assemblyHeartbeat(options.reportProgress, 0.55);
+    std::exception_ptr heartbeatError;
+    auto workerControl = assemblyControl;
+    if (options.reportProgress && assemblyControl.requireActive) {
+      // Reuse the parent pipe loop's active checks to publish bounded progress.
+      // Keep the worker's first failure authoritative if the reporter also fails.
+      workerControl.requireActive = [&assemblyControl, &options, &heartbeatError,
+        nextHeartbeat = std::chrono::steady_clock::now() + std::chrono::seconds(1)] () mutable {
+        requireActiveAssembly(assemblyControl);
+        const auto now = std::chrono::steady_clock::now();
+        if (heartbeatError || now < nextHeartbeat)
+          return;
+        nextHeartbeat = now + std::chrono::seconds(1);
+        try {
+          options.reportProgress("ASSEMBLY_HEARTBEAT", 0.55);
+        }
+        catch (...) {
+          heartbeatError = std::current_exception();
+        }
+      };
+    }
     try {
       std::filesystem::path workerModelFile;
       const auto workerModelBytes =
@@ -4188,7 +4130,7 @@ prepareNativeCanonicalOnnxRole(
         if (canonicalSource.materializedNodeIndices != projection.assemblyContract().nodeIndices ||
             canonicalSource.materializedSourceDigest != sourceDigest)
           throw std::runtime_error("DI_CANONICAL_MATERIAL_PROVENANCE_MISMATCH");
-        const auto roleIdentity = canonicalOnnxSourceIdentity(canonicalSource, assemblyControl);
+        const auto roleIdentity = canonicalOnnxSourceIdentity(canonicalSource, workerControl);
         // A transformed role is authenticated against the derived identity it
         // actually executes; an ordinary role must still match the admitted
         // source graph and initializer identity exactly.
@@ -4248,16 +4190,15 @@ prepareNativeCanonicalOnnxRole(
       }
       assembled = runNativeOnnxAssemblyWorkerAt(
         options.workerLocation, canonicalSource, workerRecipe,
-        assemblyControl, &canonicalSource, workerModelFile);
-      assemblyHeartbeat.stop();
-      assemblyHeartbeat.rethrowIfFailed();
+        workerControl, &canonicalSource, workerModelFile);
+      if (heartbeatError)
+        std::rethrow_exception(heartbeatError);
       logAssemblyProgressLine(projection, "WORKER_DONE", 0.90,
                               static_cast<std::uint64_t>(assembled.modelBytes.size()),
                               "assembly-worker");
       reportProgress("WORKER_ASSEMBLY_VERIFIED", 0.90);
     }
     catch (...) {
-      assemblyHeartbeat.stop();
       sourceScrubber.scrub();
       logAssemblyProgressLine(projection, "WORKER_FAILED", 0.90, 0,
                               "assembly-worker");

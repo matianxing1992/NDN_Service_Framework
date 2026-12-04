@@ -32,6 +32,7 @@
 #include <optional>
 #include <random>
 #include <set>
+#include <thread>
 #include <zlib.h>
 
 namespace ndnsf::di {
@@ -47,7 +48,14 @@ struct PrefetchWorkerOracle
   static bool
   post(NdnsfCollaborationDependencyIo& io, std::function<void()> task)
   {
-    return io.m_prefetchWorkers && io.m_prefetchWorkers->post(std::move(task));
+    return io.m_prefetchQueue && io.m_prefetchQueue->ready->post(std::move(task));
+  }
+
+  static bool
+  hasCompatibilityWorkers(NdnsfCollaborationDependencyIo& io)
+  {
+    std::lock_guard<std::mutex> lock(io.m_prefetchQueue->mutex);
+    return io.m_prefetchQueue->blocking != nullptr;
   }
 };
 } // namespace ndnsf::di
@@ -55,6 +63,12 @@ struct PrefetchWorkerOracle
 namespace ndn_service_framework::test {
 struct TensorOriginalOracle
 {
+  static std::size_t
+  startedFetchWorkers(const ServiceProvider& provider)
+  {
+    return provider.m_fetchPool.getStartedThreadCount();
+  }
+
   static void remember(ServiceProvider& provider, const ndn::Interest& interest)
   {
     provider.rememberPendingImsInterest(interest);
@@ -292,12 +306,27 @@ probeCancelledSourcePending(ndn::DummyClientFace& face, ndn::KeyChain& keyChain,
   }
 }
 
+enum class ReadyExecutor { DEFAULT, APPLICATION, CORE_FETCH, CORE_HANDLER };
+
 void
 runTransfer(const std::string& mode, bool enableSpeculation = true,
             std::size_t repeatedFetches = 0, std::size_t prefetchWorkerCount = 0,
-            bool checkpointFinalize = false)
+            bool checkpointFinalize = false, ReadyExecutor readyExecutor = ReadyExecutor::DEFAULT)
 {
-  const bool manifestAuthenticated = mode == "manifest-authenticated";
+  const bool collectTransferObservations = mode != "inline-quiet";
+  const bool shareApplicationWorker = readyExecutor == ReadyExecutor::APPLICATION;
+  const bool shareCoreHandler = readyExecutor == ReadyExecutor::CORE_HANDLER;
+  const bool holdQueuedReadyTask = mode == "inline-pool-cancel-queued";
+  const bool cancelManifestMembers = mode == "manifest-authenticated-cancel";
+  const bool manifestAuthenticated = mode == "manifest-authenticated" || cancelManifestMembers;
+  const bool cancelInlineOverflow = mode == "inline-oversize-cancel";
+  const bool inlineOversize = mode == "inline-oversize" || cancelInlineOverflow;
+  const bool cancelRollingMembers = mode == "inline-multi-window-cancel";
+  const bool rollingMembers = mode == "inline-multi-window" || cancelRollingMembers;
+  const bool inlineWithMembers = mode == "inline-members" || rollingMembers;
+  bool holdManifestMember = (manifestAuthenticated || inlineOversize || inlineWithMembers) &&
+    prefetchWorkerCount != 0;
+  std::optional<ndn::Data> heldManifestMember;
   constexpr uint32_t manifestSourceSegments = 129;
   const bool largerDiskSegments = mode == "large-disk-publication-7600";
   const bool largeDiskPublication = mode == "large-disk-publication" || largerDiskSegments;
@@ -330,6 +359,10 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   auto& consumerFace = environment.providerFace(1);
   auto& producer = environment.provider(0);
   auto& consumer = environment.provider(1);
+  if (shareCoreHandler) {
+    consumer.setHandlerThreads(1);
+    consumer.enableHandlerForCollaborationCompletions();
+  }
   ndn::Scheduler deliveryScheduler(consumerFace.getIoContext());
   std::set<ndn::Name> unansweredSegments;
   std::size_t maximumUnansweredSegments = 0;
@@ -457,6 +490,12 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     if (root && segmentNamesBeforeManifest == 0)
       segmentNamesBeforeManifest = requestedSegments.size();
     const bool segment = (data.getName().size() >= 2 && data.getName().get(-2) == ndn::name::Component("DATA") && data.getName().get(-1).isSegment());
+    const auto heldIndex = rollingMembers ? 3U : inlineWithMembers ? 1U : 0U;
+    if (holdManifestMember && segment &&
+        data.getName().at(-1).toSegment() == heldIndex) {
+      heldManifestMember = data;
+      return;
+    }
     if (mutations == 0 && ((root && (mode == "signature" || mode == "bounds" ||
                                    mode == "inline-corrupt" || mode == "inline-observed-corrupt" ||
                                    mode == "inline-compressed-binding")) ||
@@ -599,6 +638,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     largeDiskPublication ? operation.maxBytes :
     (mode == "packed-operation-bounds" || mode == "inline-packed-publish-bounds") ?
       4U << 20 : mode == "prefetch-budget" ? 100000 :
+      rollingMembers ? 29000 :
       enableSpeculation ? 2U << 20 : ndn::MAX_NDN_PACKET_SIZE;
   std::vector<GroupOperationV1> permittedOperations{operation};
   if (observedSizing) {
@@ -749,11 +789,13 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   // inline limit by 66; the actual wire assertions below verify the boundary.
   std::size_t chunkSize = 7000;
   if (legacy) chunkSize = 7;
-  if (mode == "inline-oversize") chunkSize = 7850;
+  if (inlineOversize) chunkSize = 7850;
+  if (rollingMembers) chunkSize = 3000;
   if (largerDiskSegments) chunkSize = 7600;
   TensorBundle original;
   original.name = endpoint.tensorId;
-  original.payload.resize(mode == "inline-oversize" ? chunkSize + 17 :
+  original.payload.resize(inlineOversize ? chunkSize + 17 :
+    rollingMembers ? 6 * chunkSize + 17 :
     mode == "inline-single" ? 5994 :
     manifestAuthenticated ? (manifestSourceSegments - 1) * chunkSize + 17 :
     adaptiveWindow ? 64 * 7000 + 17 :
@@ -798,15 +840,69 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   }
   const auto producerWork = (mode == "prefetch" || sharedFanout || largeDiskPublication)
     ? makeNativeWorkStatistics() : nullptr;
-  const auto consumerWork = (mode == "prefetch" || mode == "prefetch-renewals" || adaptiveWindow)
+  const auto consumerWork = (mode == "prefetch" || mode == "prefetch-renewals" || adaptiveWindow ||
+                             manifestAuthenticated || shareApplicationWorker ||
+                             holdManifestMember)
     ? makeNativeWorkStatistics() : nullptr;
   NdnsfCollaborationDependencyIo producerIo(
       producerContext, 5000, chunkSize, 60000, producerCoordinator, nullptr, 0, producerWork,
-      largeDiskPublication ? 64U << 20 : mode == "disk" ? 1U << 20 : 0U);
+      largeDiskPublication ? 64U << 20 : mode == "disk" ? 1U << 20 : 0U,
+      nullptr, {}, collectTransferObservations);
+  std::shared_ptr<BoundedWorkerPool> sharedReadyWorkers;
+  if (mode == "inline-pool-multi") {
+    sharedReadyWorkers = std::make_shared<BoundedWorkerPool>("fixture shared DI readiness", 2);
+    sharedReadyWorkers->setThreadCount(1);
+    BOOST_CHECK_EQUAL(sharedReadyWorkers->getThreadCount(), 1U);
+    BOOST_CHECK_EQUAL(sharedReadyWorkers->getStartedThreadCount(), 0U);
+  }
+  auto applicationWorker = shareApplicationWorker ? std::make_unique<ProviderRoleWorker>(1)
+                                                 : nullptr;
+  const auto submitCore = shareCoreHandler || readyExecutor == ReadyExecutor::CORE_FETCH
+    ? consumerContext.makeDependencyCompletionSubmitter(shareCoreHandler)
+    : std::function<bool(std::function<void()>)>{};
+  if (submitCore && !cancelManifestMembers) {
+    std::promise<void> releaseWorker;
+    auto release = releaseWorker.get_future().share();
+    auto started = std::make_shared<std::promise<void>>();
+    auto startedFuture = started->get_future();
+    BOOST_REQUIRE(submitCore([release, started] {
+      started->set_value();
+      release.wait();
+    }));
+    BOOST_REQUIRE(startedFuture.wait_for(1s) == std::future_status::ready);
+
+    constexpr std::size_t MAX_SUBMISSIONS = 4096;
+    auto completed = std::make_shared<std::atomic_size_t>(0);
+    std::size_t accepted = 0;
+    while (accepted < MAX_SUBMISSIONS && submitCore([completed] { ++*completed; })) {
+      ++accepted;
+    }
+    BOOST_CHECK_NE(accepted, 0U);
+    BOOST_CHECK_LT(accepted, MAX_SUBMISSIONS);
+    BOOST_CHECK_EQUAL(ndn_service_framework::test::TensorOriginalOracle::startedFetchWorkers(
+                        consumer), shareCoreHandler ? 0U : 1U);
+    BOOST_CHECK_EQUAL(completed->load(), 0U);
+    releaseWorker.set_value();
+    environment.pumpUntil([&] { return completed->load() == accepted; });
+    BOOST_CHECK_EQUAL(completed->load(), accepted);
+  }
+  auto submitReady = applicationWorker ? applicationWorker->dependencyReadySubmitter()
+                                       : ProviderRoleWorker::DependencyReadySubmitter{};
+  std::promise<std::function<void()>> queuedReadyTask;
+  if (holdQueuedReadyTask) {
+    submitReady = [&queuedReadyTask](auto task) {
+      queuedReadyTask.set_value(std::move(task.run));
+      return true;
+    };
+  }
+  if (submitCore) {
+    submitReady = [submitCore](auto task) { return submitCore(std::move(task.run)); };
+  }
   NdnsfCollaborationDependencyIo consumerIo(
       consumerContext, shortDeadline && !segmentTimeout ? 250 : 5000,
       chunkSize, 60000, consumerCoordinator,
-      nullptr, prefetchWorkerCount, consumerWork);
+      nullptr, prefetchWorkerCount, consumerWork, 0, sharedReadyWorkers,
+      std::move(submitReady), collectTransferObservations);
   cancelWindowFetch = [&consumerIo] { consumerIo.cancelPendingPrefetches(); };
   if (mode == "inline-packed-publish-bounds" || mode == "inline-packed-publish-inflight") {
     const auto rawBudget = mode == "inline-packed-publish-bounds" ?
@@ -1194,6 +1290,15 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     auto rejectedEdge = edge;
     rejectedEdge.tensorDigest = sha('9');
     auto operation = consumerIo.prefetchInputWithFirstReadBarrier("session-v3", rejectedEdge);
+    unsigned notifications = 0;
+    BOOST_REQUIRE(operation.notifyWhenReady);
+    operation.notifyWhenReady([&] { ++notifications; });
+    BOOST_CHECK_EQUAL(notifications, 1U);
+    BOOST_CHECK_THROW(operation.notifyWhenReady([] {}), std::logic_error);
+    unsigned firstReads = 0;
+    BOOST_REQUIRE(operation.notifyWhenFirstReadSettles);
+    operation.notifyWhenFirstReadSettles([&] { ++firstReads; });
+    BOOST_CHECK_EQUAL(firstReads, 1U);
     environment.pumpUntil([&] {
       return operation.result.wait_for(0ms) == std::future_status::ready &&
         operation.firstReadStarted.wait_for(0ms) == std::future_status::ready;
@@ -1207,7 +1312,14 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
 
   if (mode == "inline-pool-multi" || mode == "inline-pool-cancel") {
     holdManifestInterests = true;
+    std::unique_ptr<NdnsfCollaborationDependencyIo> peerIo;
+    if (sharedReadyWorkers) {
+      peerIo = std::make_unique<NdnsfCollaborationDependencyIo>(consumerContext,
+        5000, chunkSize, 60000, consumerCoordinator, nullptr, prefetchWorkerCount,
+        consumerWork, 0, sharedReadyWorkers);
+    }
     std::vector<PromptCancellableDependencyIo::PrefetchOperation> pending;
+    auto notifications = std::make_shared<std::atomic<unsigned>>(0);
     const auto allReady = [&] {
       return std::all_of(pending.begin(), pending.end(), [] (const auto& operation) {
         return operation.result.wait_for(0ms) == std::future_status::ready;
@@ -1216,7 +1328,10 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     try {
       // Both blocked reads must register before any producer reply is released.
       pending.push_back(consumerIo.prefetchInputWithFirstReadBarrier("session-v3", edge));
-      pending.push_back(consumerIo.prefetchInputWithFirstReadBarrier("session-v3", edge));
+      auto& secondReader = peerIo ? *peerIo : consumerIo;
+      pending.push_back(secondReader.prefetchInputWithFirstReadBarrier("session-v3", edge));
+      BOOST_REQUIRE(pending[0].notifyWhenReady);
+      pending[0].notifyWhenReady([notifications] { ++*notifications; });
       environment.pumpUntil([&] {
         return !heldManifestInterests.empty() &&
           pending[0].firstReadStarted.wait_for(0ms) == std::future_status::ready &&
@@ -1226,8 +1341,9 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
       pending[1].firstReadStarted.get();
       BOOST_REQUIRE(pending[0].result.wait_for(0ms) != std::future_status::ready);
       BOOST_REQUIRE(pending[1].result.wait_for(0ms) != std::future_status::ready);
+      BOOST_CHECK_EQUAL(notifications->load(), 0U);
       if (mode == "inline-pool-cancel") {
-        // Two running tasks plus two queued tasks fill the invocation bound.
+        // The two unsettled root reads already occupy this invocation's budget.
         pending.push_back(consumerIo.prefetchInputWithFirstReadBarrier("session-v3", edge));
         pending.push_back(consumerIo.prefetchInputWithFirstReadBarrier("session-v3", edge));
         auto rejected = consumerIo.prefetchInputWithFirstReadBarrier("session-v3", edge);
@@ -1238,6 +1354,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
         consumerIo.cancelPendingPrefetches();
         environment.pumpUntil(allReady);
         consumerIo.drainPendingPrefetches();
+        BOOST_CHECK_EQUAL(notifications->load(), 1U);
         for (auto& operation : pending) {
           BOOST_CHECK_THROW(operation.result.get(), std::runtime_error);
         }
@@ -1267,10 +1384,23 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
           producerFace.receive(interest);
         }
         heldManifestInterests.clear();
-        environment.pumpUntil(allReady);
+        environment.pumpUntil([&] { return allReady() && notifications->load() == 1; });
+        BOOST_REQUIRE(pending[1].notifyWhenReady);
+        pending[1].notifyWhenReady([notifications] { ++*notifications; });
+        environment.pumpUntil([&] { return notifications->load() == 2; });
+        BOOST_CHECK_EQUAL(notifications->load(), 2U);
         for (auto& operation : pending) {
           BOOST_REQUIRE(operation.result.get().payload == original.payload);
         }
+        consumerIo.cancelPendingPrefetches();
+        consumerIo.drainPendingPrefetches();
+        BOOST_REQUIRE_EQUAL(sharedReadyWorkers->getThreadCount(), 1U);
+        BOOST_REQUIRE_EQUAL(sharedReadyWorkers->getStartedThreadCount(), 1U);
+        auto remainingReader = peerIo->prefetchInput("session-v3", edge);
+        environment.pumpUntil([&] {
+          return remainingReader.wait_for(0ms) == std::future_status::ready;
+        });
+        BOOST_REQUIRE(remainingReader.get().payload == original.payload);
       }
     }
     catch (...) {
@@ -1429,7 +1559,132 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   }
 
   const auto fetchStarted = std::chrono::steady_clock::now();
-  auto fetched = consumerIo.prefetchInput("session-v3", edge);
+  auto fetchOperation = collectTransferObservations
+    ? consumerIo.prefetchInputWithFirstReadBarrier("session-v3", edge)
+    : consumerIo.prefetchInputWithCompletion("session-v3", edge);
+  std::shared_ptr<std::atomic<unsigned>> quietCompletions;
+  if (!collectTransferObservations) {
+    BOOST_CHECK(!fetchOperation.firstReadStarted.valid());
+    BOOST_CHECK(!fetchOperation.notifyWhenFirstReadSettles);
+    BOOST_REQUIRE(fetchOperation.notifyWhenReady);
+    quietCompletions = std::make_shared<std::atomic<unsigned>>(0);
+    fetchOperation.notifyWhenReady([quietCompletions] { ++*quietCompletions; });
+  }
+  auto fetched = std::move(fetchOperation.result);
+  if (holdQueuedReadyTask) {
+    auto pending = queuedReadyTask.get_future();
+    environment.pumpUntil([&] { return pending.wait_for(0ms) == std::future_status::ready; });
+    BOOST_REQUIRE(pending.wait_for(0ms) == std::future_status::ready);
+    auto ready = pending.get();
+    BOOST_CHECK(fetched.wait_for(0ms) == std::future_status::timeout);
+    std::promise<void> enteredDrain;
+    auto startedDrain = enteredDrain.get_future();
+    auto drained = std::async(std::launch::async, [&] {
+      consumerIo.cancelPendingPrefetches();
+      enteredDrain.set_value();
+      consumerIo.drainPendingPrefetches();
+    });
+    startedDrain.wait();
+    const auto drainedWhileHeld = drained.wait_for(250ms) == std::future_status::ready;
+    const auto settledWhileHeld = fetched.wait_for(0ms) == std::future_status::ready;
+    ready();
+    drained.get();
+    BOOST_CHECK(drainedWhileHeld);
+    BOOST_CHECK(settledWhileHeld);
+    BOOST_REQUIRE(fetched.wait_for(0ms) == std::future_status::ready);
+    BOOST_CHECK_THROW(fetched.get(), std::runtime_error);
+    return;
+  }
+  if (holdManifestMember) {
+    auto completions = std::make_shared<std::atomic<unsigned>>(0);
+    auto firstReads = std::make_shared<std::atomic<unsigned>>(0);
+    BOOST_REQUIRE(fetchOperation.notifyWhenReady);
+    fetchOperation.notifyWhenReady([completions] { ++*completions; });
+    BOOST_REQUIRE(fetchOperation.notifyWhenFirstReadSettles);
+    fetchOperation.notifyWhenFirstReadSettles([firstReads] { ++*firstReads; });
+    if (manifestAuthenticated) {
+      BOOST_REQUIRE(fetchOperation.neededByStep);
+      fetchOperation.neededByStep->store(true, std::memory_order_relaxed);
+    }
+    environment.pumpUntil([&] { return heldManifestMember.has_value(); });
+    BOOST_REQUIRE(heldManifestMember);
+    if (rollingMembers) {
+      BOOST_REQUIRE(consumerWork);
+      BOOST_CHECK_EQUAL(consumerWork->snapshot().counts.at("tensor.ready.members.tasks"), 1U);
+      BOOST_CHECK_EQUAL(requestedSegments.size(), 4U);
+      BOOST_CHECK(!ndnsf::di::PrefetchWorkerOracle::hasCompatibilityWorkers(consumerIo));
+    }
+    BOOST_CHECK_EQUAL(firstReads->load(), 1U);
+    BOOST_REQUIRE(fetchOperation.firstReadStarted.wait_for(0ms) == std::future_status::ready);
+    BOOST_CHECK_NO_THROW(fetchOperation.firstReadStarted.get());
+    // The solo worker must complete other work while this member is held.
+    if (applicationWorker) {
+      auto independent = applicationWorker->prepareRunnerAsync([] {
+        return makeNativeModelRunner([] (const RoleExecutionContext&) {
+          return std::map<std::string, TensorBundle>{};
+        });
+      });
+      const auto completed = independent.wait_for(500ms) == std::future_status::ready;
+      BOOST_CHECK(completed);
+      if (completed) BOOST_CHECK(independent.get().runner != nullptr);
+      BOOST_CHECK_GE(consumerWork->snapshot().counts.at("tensor.applicationReadyTasks"), 1U);
+    }
+    else {
+      auto sentinel = std::make_shared<std::promise<void>>();
+      auto sentinelReady = sentinel->get_future();
+      auto notify = [sentinel] { sentinel->set_value(); };
+      BOOST_REQUIRE(submitCore ? submitCore(notify)
+                                : ndnsf::di::PrefetchWorkerOracle::post(consumerIo, notify));
+      BOOST_CHECK(sentinelReady.wait_for(500ms) == std::future_status::ready);
+    }
+    BOOST_CHECK(fetched.wait_for(0ms) != std::future_status::ready);
+    BOOST_CHECK_EQUAL(completions->load(), 0U);
+    auto overflow = consumerIo.prefetchInputWithFirstReadBarrier("session-v3", edge);
+    BOOST_REQUIRE(overflow.result.wait_for(0ms) == std::future_status::ready);
+    BOOST_CHECK_EXCEPTION(overflow.result.get(), std::runtime_error,
+      [] (const std::runtime_error& error) {
+        return std::string_view(error.what()) == "dependency root prefetch limit reached or stopped";
+      });
+    holdManifestMember = false;
+    if (cancelManifestMembers || cancelInlineOverflow || cancelRollingMembers) {
+      consumerIo.cancelPendingPrefetches();
+      consumerIo.drainPendingPrefetches();
+      BOOST_REQUIRE(fetched.wait_for(0ms) == std::future_status::ready);
+      BOOST_CHECK_THROW(fetched.get(), std::runtime_error);
+      BOOST_CHECK(!ndnsf::di::PrefetchWorkerOracle::hasCompatibilityWorkers(consumerIo));
+      consumerFace.receive(*heldManifestMember);
+      const auto executor = consumerFace.getIoContext().get_executor();
+      auto fence = std::make_shared<std::promise<void>>();
+      auto fenced = fence->get_future();
+      boost::asio::post(executor, [executor, fence] {
+        boost::asio::post(executor, [fence] { fence->set_value(); });
+      });
+      environment.pumpUntil([&] { return fenced.wait_for(0ms) == std::future_status::ready; });
+      BOOST_REQUIRE(fenced.wait_for(0ms) == std::future_status::ready);
+      BOOST_CHECK_EQUAL(completions->load(), 1U);
+      return;
+    }
+    consumerFace.receive(*heldManifestMember);
+    environment.pumpUntil([&] { return completions->load() != 0; });
+    BOOST_CHECK_EQUAL(completions->load(), 1U);
+    if (manifestAuthenticated || inlineOversize || inlineWithMembers) {
+      BOOST_REQUIRE(consumerWork);
+      const auto counts = consumerWork->snapshot().counts;
+      for (const auto* phase : {"tensor.ready.root", "tensor.ready.members"}) {
+        const std::string key = phase;
+        const bool multiple = rollingMembers && key == "tensor.ready.members";
+        if (multiple) BOOST_CHECK_GT(counts.at(key + ".tasks"), 1U);
+        else BOOST_CHECK_EQUAL(counts.at(key + ".tasks"), 1U);
+        BOOST_CHECK_EQUAL(counts.count(key + ".dispatchNs"), 1U);
+        BOOST_CHECK_GE(counts.at(key + ".queueNs"), counts.at(key + ".queueMaxNs"));
+      }
+      if (manifestAuthenticated) {
+        BOOST_CHECK_EQUAL(counts.at("tensor.ready.members.neededTasks"), 1U);
+      }
+      BOOST_CHECK(!ndnsf::di::PrefetchWorkerOracle::hasCompatibilityWorkers(consumerIo));
+    }
+    if (inlineOversize) BOOST_CHECK_EQUAL(manifestInterests.load(), 1U);
+  }
   if (manifestLate) {
     environment.pumpUntil([&] { return manifestInterests.load() != 0; });
     BOOST_REQUIRE_NE(manifestInterests.load(), 0U);
@@ -1606,6 +1861,12 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
       << " largest_wire=" << largestPacket);
   }
   BOOST_REQUIRE(reconstructed);
+  if (!collectTransferObservations) {
+    environment.pumpUntil([&] { return quietCompletions->load() != 0; });
+    BOOST_CHECK_EQUAL(quietCompletions->load(), 1U);
+    BOOST_CHECK(!original.transferObservation);
+    BOOST_CHECK(!reconstructed->transferObservation);
+  }
   if (mode == "prefetch") {
     BOOST_REQUIRE(reconstructed->transferObservation);
     BOOST_CHECK(reconstructed->transferObservation->readySteadyNs.has_value());
@@ -1822,7 +2083,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     BOOST_CHECK_THROW(producerContext.publishSignedExactData(groupId, originalObjects, 60000), std::invalid_argument);
     BOOST_CHECK_EQUAL(packets, beforeRejectedReplay);
   }
-  const bool expectInline = inlineDelivery && mode != "inline-oversize";
+  const bool expectInline = inlineDelivery && !inlineOversize;
   const auto indexPages = manifestAuthenticated
     ? SegmentManifestVerifier::pageCountFor(manifestSourceSegments) : 0;
   BOOST_CHECK_EQUAL(uniquePackets.size(), expectedSegments + indexPages + (expectInline ? 0U : 1U));
@@ -1850,7 +2111,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     BOOST_CHECK(uniquePackets == originals);
     BOOST_CHECK_GT(packets, before);
   }
-  if (mode == "inline-oversize") {
+  if (inlineOversize) {
     BOOST_CHECK_EQUAL(requestedSegments.count(ndn::Name(tensorObjectSegmentName(endpoint, 0))), 1U);
     const ndn::Data rawManifest(ndn::Block(std::make_shared<const ndn::Buffer>(
       uniquePackets.at(ndn::Name(edge.manifestDataName)))));
@@ -1928,9 +2189,34 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
 }
 
 BOOST_AUTO_TEST_CASE(LargeTensorUsesBoundedSignedPackets) { runTransfer(""); }
+BOOST_AUTO_TEST_CASE(TransfersVerifiedTensorWithoutDiagnosticReceipts)
+{
+  runTransfer("inline-quiet", true, 0, 1);
+}
 BOOST_AUTO_TEST_CASE(ManifestTensorUsesProvenDigestNamesAndReplaysOriginals)
 {
-  runTransfer("manifest-authenticated");
+  runTransfer("manifest-authenticated", true, 0, 1);
+}
+
+BOOST_AUTO_TEST_CASE(CancellingParkedManifestMembersCompletesOnce)
+{
+  runTransfer("manifest-authenticated-cancel", true, 0, 1);
+}
+BOOST_AUTO_TEST_CASE(ManifestMembersReleaseTheSharedApplicationWorker)
+{
+  runTransfer("manifest-authenticated", true, 0, 1, false, ReadyExecutor::APPLICATION);
+}
+
+BOOST_AUTO_TEST_CASE(ManifestMembersReleaseTheCoreFetchWorker)
+{
+  runTransfer("manifest-authenticated", true, 0, 1, false, ReadyExecutor::CORE_FETCH);
+  runTransfer("manifest-authenticated-cancel", true, 0, 1, false, ReadyExecutor::CORE_FETCH);
+}
+
+BOOST_AUTO_TEST_CASE(ManifestMembersReleaseTheCoreHandlerWorker)
+{
+  runTransfer("manifest-authenticated", true, 0, 1, false, ReadyExecutor::CORE_HANDLER);
+  runTransfer("manifest-authenticated-cancel", true, 0, 1, false, ReadyExecutor::CORE_HANDLER);
 }
 
 BOOST_AUTO_TEST_CASE(FileBackedTensorRereadsTheSameAuthenticatedPackets) { runTransfer("disk"); }
@@ -1978,6 +2264,11 @@ BOOST_AUTO_TEST_CASE(PooledDrainWaitsForTaskExitAfterResultReady)
 {
   runTransfer("inline-pool-drain", true, 0, 1);
 }
+
+BOOST_AUTO_TEST_CASE(PooledDrainCancelsQueuedReadyWorkWithoutRunningIt)
+{
+  runTransfer("inline-pool-cancel-queued", true, 0, 1);
+}
 BOOST_AUTO_TEST_CASE(PooledDestructionWaitsForTaskExitAfterResultReady)
 {
   runTransfer("inline-pool-destroy", true, 0, 1);
@@ -2000,7 +2291,10 @@ BOOST_AUTO_TEST_CASE(CancellingOneSharedTpPartialReaderKeepsTheOriginalAvailable
   runTransfer("shared-tp-cancel", false);
 }
 BOOST_AUTO_TEST_CASE(TensorOriginalQuotaRejectsBeforePacketsAndLeavesEndpointReusable) { runTransfer("quota"); }
-BOOST_AUTO_TEST_CASE(InlineManifestDeliversSingleSegmentWithoutSegmentInterest) { runTransfer("inline-single"); }
+BOOST_AUTO_TEST_CASE(InlineManifestDeliversSingleSegmentWithoutSegmentInterest)
+{
+  runTransfer("inline-single", true, 0, 1);
+}
 BOOST_AUTO_TEST_CASE(CompressibleTensorUsesRawSegmentsAndPreservesOriginalSignedPackets)
 {
   runTransfer("inline-compressed");
@@ -2175,6 +2469,23 @@ BOOST_AUTO_TEST_CASE(PublishedSegmentWindowRecoversDroppedData)
 }
 BOOST_AUTO_TEST_CASE(InlineManifestRejectsMismatchedFraming) { runTransfer("inline-fallback"); }
 BOOST_AUTO_TEST_CASE(InlineManifestFallsBackOnActualSignedPacketBound) { runTransfer("inline-oversize"); }
+BOOST_AUTO_TEST_CASE(InlineManifestFallbackDoesNotOccupyReadyWorker)
+{
+  runTransfer("inline-oversize", true, 0, 1, false, ReadyExecutor::CORE_FETCH);
+}
+BOOST_AUTO_TEST_CASE(InlineManifestWithEmbeddedFirstMemberReleasesReadyWorker)
+{
+  runTransfer("inline-members", true, 0, 1, false, ReadyExecutor::CORE_FETCH);
+}
+BOOST_AUTO_TEST_CASE(InlineManifestRollsAcrossByteBoundedBatchesOnOneReadyWorker)
+{
+  runTransfer("inline-multi-window", true, 0, 1, false, ReadyExecutor::CORE_FETCH);
+  runTransfer("inline-multi-window-cancel", true, 0, 1, false, ReadyExecutor::CORE_FETCH);
+}
+BOOST_AUTO_TEST_CASE(CancellingInlineManifestFallbackCompletesOnce)
+{
+  runTransfer("inline-oversize-cancel", true, 0, 1, false, ReadyExecutor::APPLICATION);
+}
 BOOST_AUTO_TEST_CASE(InlineManifestCancellationStopsRemainingPrefetch) { runTransfer("inline-cancel"); }
 BOOST_AUTO_TEST_CASE(InlineManifestRejectsResignedEmbeddedCiphertextChange) { runTransfer("inline-corrupt"); }
 BOOST_AUTO_TEST_CASE(InlineManifestFramingRejectsTruncationAndBounds)
@@ -2324,44 +2635,26 @@ BOOST_AUTO_TEST_CASE(CurrentLargeFetchRejectsMissingExpiredOrCancelledFenceBefor
   BOOST_CHECK(!fetch.get());
   BOOST_CHECK_GT(interests, 0U);
 
-  struct LateAdmission {
-    std::atomic<unsigned> checks{0};
-    std::mutex mutex;
-    std::condition_variable ready;
-    bool posted = false;
+  const auto lateRevoked = std::make_shared<std::atomic<bool>>(false);
+  const auto faceThread = std::this_thread::get_id();
+  assignment.workCurrent = [lateRevoked, faceThread] {
+    // Admit the worker and revoke at the queued Face read's authority check.
+    if (std::this_thread::get_id() == faceThread)
+      lateRevoked->store(true);
+    return !lateRevoked->load();
   };
-  const auto late = std::make_shared<LateAdmission>();
-  assignment.workCurrent = [late] {
-    // Context admission is the first call. Without pumping the Face, the
-    // second call is the worker wait after it has posted the start closure.
-    if (++late->checks == 2) {
-      {
-        std::lock_guard<std::mutex> lock(late->mutex);
-        late->posted = true;
-      }
-      late->ready.notify_one();
-      return false;
-    }
-    return true;
-  };
-  assignment.workDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+  assignment.workDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
   ServiceProvider::CollaborationContext lateStart(
     provider, profile.userIdentity, requestId, streamedRequest, assignment);
   const auto beforeLate = interests;
   auto lateFetch = std::async(std::launch::async, [&] {
     return lateStart.fetchEncryptedLargeDataCurrent(source, assignment.workDeadline);
   });
-  bool observedPosted = false;
-  {
-    std::unique_lock<std::mutex> lock(late->mutex);
-    observedPosted = late->ready.wait_for(lock, std::chrono::seconds(1), [late] { return late->posted; });
-  }
   environment.pumpUntil([&] {
     return lateFetch.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
   });
   BOOST_CHECK(!lateFetch.get());
-  BOOST_REQUIRE(observedPosted);
-  BOOST_CHECK_EQUAL(late->checks.load(), 2U);
+  BOOST_REQUIRE(lateRevoked->load());
   BOOST_CHECK_EQUAL(interests, beforeLate);
   probeCancelledSourcePending(environment.providerFace(0), environment.keyChain(),
                               profile.userIdentity, issuedSourceInterests);

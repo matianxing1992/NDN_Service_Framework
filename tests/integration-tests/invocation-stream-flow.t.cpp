@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <future>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -1240,6 +1241,74 @@ BOOST_AUTO_TEST_CASE(NormalStreamContainsCallbackException)
   BOOST_CHECK_EQUAL(delivered, 3);
   BOOST_REQUIRE_EQUAL(errors.size(), 1);
   BOOST_CHECK(handle->status() == StreamedInvocationStatus::Failed);
+}
+
+BOOST_AUTO_TEST_CASE(NormalStreamDoesNotPublishApplicationEventAfterFaceTimeout)
+{
+  BootstrapProfile profile;
+  profile.serviceName = ndn::Name("/Spec175/Stream/FaceTimeout");
+  NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+
+  const auto serviceName = environment.profile().serviceName;
+  prepareStreamCrypto(environment, serviceName);
+  auto& provider = environment.provider();
+  provider.setHandlerThreads(1);
+  const auto publication = std::make_shared<std::promise<bool>>();
+  auto published = publication->get_future();
+  provider.addStreamingHandler<ndn::Buffer, ndn::Buffer, ndn::Buffer>(
+      serviceName,
+      [publication] (const ndn::Buffer& payload,
+                      StreamedResponseWriter<ndn::Buffer, ndn::Buffer>& writer) {
+        const bool accepted = writer.publish(payload);
+        publication->set_value(accepted);
+        if (accepted) {
+          writer.finish(payload, StreamFinishReason::Eos);
+        }
+        else {
+          writer.fail(StreamedInvocationErrorCode::ProviderFailure, "Face commit timed out");
+        }
+      });
+  environment.enableProductionIngressForTest();
+  installEncryptedRequestPublisher(environment, serviceName);
+
+  ndn::Name expiredEvent;
+  size_t emitted = 0;
+  ServiceProviderTestAccess::setStreamRetentionInterceptor(provider,
+      [&] (const ndn::Data& data) {
+        if (expiredEvent.empty()) {
+          expiredEvent = data.getName();
+          BOOST_CHECK(published.wait_for(std::chrono::seconds(7)) == std::future_status::ready);
+        }
+        return true;
+      });
+  ServiceProviderTestAccess::setStreamPublicationInterceptor(provider,
+      [&] (const ndn::Data&) {
+        ++emitted;
+        return true;
+      });
+  const auto clearInterceptors = ndn::make_scope_exit([&] {
+    ServiceProviderTestAccess::setStreamRetentionInterceptor(provider, {});
+    ServiceProviderTestAccess::setStreamPublicationInterceptor(provider, {});
+  });
+
+  size_t delivered = 0;
+  std::vector<StreamedInvocationError> errors;
+  auto handle = environment.user().RequestServiceStreaming<ndn::Buffer, ndn::Buffer, ndn::Buffer>(
+      serviceName, ndn::Buffer{'h', 'i'}, testStreamOptions(),
+      [&] (const ndn::Buffer&) { ++delivered; },
+      [] (const ndn::Buffer&) {},
+      [&] (const StreamedInvocationError& error) { errors.push_back(error); });
+  BOOST_REQUIRE(handle);
+  environment.pumpUntil([&] { return handle->status() == StreamedInvocationStatus::Failed; });
+  BOOST_REQUIRE(!expiredEvent.empty());
+  BOOST_REQUIRE(published.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
+  BOOST_CHECK(!published.get());
+  BOOST_CHECK(!ServiceProviderTestAccess::hasRetainedStreamEvent(provider, expiredEvent));
+  BOOST_CHECK_EQUAL(emitted, 0U);
+  BOOST_CHECK_EQUAL(delivered, 0U);
+  BOOST_REQUIRE_EQUAL(errors.size(), 1U);
+  BOOST_CHECK_EQUAL(errors.front().message, "Face commit timed out");
 }
 
 BOOST_AUTO_TEST_CASE(NormalStreamFailsWhenMissingEventWasNeverRetained)

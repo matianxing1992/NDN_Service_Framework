@@ -262,6 +262,44 @@ bool isDigestValue(const std::string& value)
     });
 }
 
+std::optional<std::vector<std::uint8_t>>
+inlineRequestPayload(const NativeJson& envelope, const std::string& digest)
+{
+  if (envelope.value("input_transport", std::string{}) != "INLINE") return std::nullopt;
+  const auto& base64 = envelope.at("input_payload_b64").get_ref<const std::string&>();
+  if (base64.empty() || base64.size() % 4 || base64.size() > 4 * (((16ULL << 20) + 2) / 3))
+    return std::nullopt;
+  std::vector<std::uint8_t> payload(3 * (base64.size() / 4));
+  const auto decoded = EVP_DecodeBlock(payload.data(),
+    reinterpret_cast<const unsigned char*>(base64.data()), static_cast<int>(base64.size()));
+  const auto padding = (base64.back() == '=') + (base64[base64.size() - 2] == '=');
+  if (decoded < padding) return std::nullopt;
+  payload.resize(static_cast<std::size_t>(decoded - padding));
+  if (payload.size() > (16ULL << 20) ||
+      nativePlanningDigest(payload.data(), payload.size()) != digest)
+    return std::nullopt;
+  return payload;
+}
+
+std::size_t
+prefillTokenCount(const NativeEncodedRequest& request, const std::string& tokenInputName)
+{
+  if (request.recovery || tokenInputName.empty() || request.wire.size() > (32ULL << 20)) return 0;
+  const auto envelope = parseNativeRequestEnvelope(
+    std::string(request.wire.begin(), request.wire.end()));
+  if (!envelope) return 0;
+  const auto payload = inlineRequestPayload(*envelope, request.logicalInputDigest);
+  if (!payload || !isEncodedTensorBundle(*payload)) return 0;
+  const auto tensors = decodeTensorBundleViews(*payload);
+  const auto token = std::find_if(tensors.begin(), tensors.end(), [&](const auto& tensor) {
+    return tensor.name == tokenInputName;
+  });
+  if (token == tensors.end() || token->elementType != TensorElementType::Int64 ||
+      token->shape.size() != 2 || token->shape.front() != 1 || token->shape.back() <= 0)
+    return 0;
+  return static_cast<std::size_t>(token->shape.back());
+}
+
 std::pair<NativeJson, std::string> dependencyByteEstimate(
   const NativeDependencySpec& dependency, const NativeGraphSnapshot* modelGraph)
 {
@@ -1609,20 +1647,21 @@ NativePlannedRequest planNativeRequestImpl(
                   NATIVE_STORED_MODEL_PARTS_CAPABILITY) == capabilities.end())
       continue;
     offers.push_back(std::move(admitted));
-    // Stateless requests have no decode history. The admitted ACK also authenticates
-    // the transport capability used to size speculative exact reads for fixed source ports.
-    if ((reusePinnedConversationPlacement || stateless) && ack.ack.hasProviderCapabilityOffer()) {
+    // The enclosing admitted ACK authenticates the transport declaration. Older
+    // Providers may advertise chunks without supporting generation manifest bindings.
+    if (ack.ack.hasProviderCapabilityOffer()) {
       const auto& fields = ack.ack.getProviderCapabilityOffer();
       if (fields.hasField(NATIVE_PROVIDER_TENSOR_TRANSPORT_V1_FIELD)) {
         const auto bytes = detail::nativeTensorTransportSegmentBytesV1(
-          fields.getField(NATIVE_PROVIDER_TENSOR_TRANSPORT_V1_FIELD), ndn::MAX_NDN_PACKET_SIZE);
+          fields.getField(NATIVE_PROVIDER_TENSOR_TRANSPORT_V1_FIELD), ndn::MAX_NDN_PACKET_SIZE,
+          stateless ? std::string{} : offers.back().observation().bootEpoch);
         if (bytes != 0) {
           const auto& provider = offers.back().observation().provider;
           authenticatedTransportByProvider.emplace(provider, bytes);
-          if (stateless &&
-              fields.hasField(NATIVE_PROVIDER_SEGMENT_MANIFEST_V1_FIELD) &&
+          if (fields.hasField(NATIVE_PROVIDER_SEGMENT_MANIFEST_V1_FIELD) &&
               fields.getField(NATIVE_PROVIDER_SEGMENT_MANIFEST_V1_FIELD) ==
-                NATIVE_PROVIDER_SEGMENT_MANIFEST_V1_VALUE) {
+                (stateless ? NATIVE_PROVIDER_SEGMENT_MANIFEST_V1_VALUE :
+                             NATIVE_GENERATION_SEGMENT_MANIFEST_CAPABILITY)) {
             authenticatedManifestByProvider.emplace(provider, bytes);
           }
         }
@@ -2318,6 +2357,10 @@ NativePlannedRequest planNativeRequestImpl(
     std::map<std::string, NativeRoleProjectionInputs> projections;
     const bool restoring = conversationTurn && conversationTurn->protectedKvReferences;
     projection.compactGenerationEndpoints = static_cast<bool>(runtime.fixedRoleSourcePublisher);
+    if (!stateless && projection.compactGenerationEndpoints && !restoring &&
+        !projection.manifestSegmentBytesByProvider.empty()) {
+      projection.prefillTokenCount = prefillTokenCount(encoded, options.generation->tokenInputName);
+    }
     projection.workStatistics = control.workStatistics;
     NativeWorkScope projectionWork(control.workStatistics, "projection-build", NativeWorkKind::LOCAL);
     phaseStarted = planPhaseStarted();
@@ -2651,20 +2694,9 @@ std::optional<NativeJson> bindNativeRequestTransferProfileV1(
           nativePlanningDigest(request.wire.data(), request.wire.size()) != request.requestContractDigest)
         return std::nullopt;
     }
-    if (envelope.value("input_transport", std::string{}) != "INLINE") return std::nullopt;
-    const auto base64 = envelope.at("input_payload_b64").get<std::string>();
-    if (base64.empty() || base64.size() % 4 || base64.size() > 4 * (((16ULL << 20) + 2) / 3))
-      return std::nullopt;
-    std::vector<std::uint8_t> payload(3 * (base64.size() / 4));
-    const auto decoded = EVP_DecodeBlock(payload.data(),
-      reinterpret_cast<const unsigned char*>(base64.data()), static_cast<int>(base64.size()));
-    const auto padding = (base64.back() == '=') + (base64[base64.size() - 2] == '=');
-    if (decoded < padding) return std::nullopt;
-    payload.resize(static_cast<std::size_t>(decoded - padding));
-    if (payload.size() > (16ULL << 20) ||
-        nativePlanningDigest(payload.data(), payload.size()) != request.logicalInputDigest)
-      return std::nullopt;
-    const auto tensors = decodeTensorBundle(payload, workStatistics);
+    const auto payload = inlineRequestPayload(envelope, request.logicalInputDigest);
+    if (!payload) return std::nullopt;
+    const auto tensors = decodeTensorBundle(*payload, workStatistics);
     std::map<std::string, std::int64_t> values;
     for (auto it = constants.begin(); it != constants.end(); ++it) {
       if (it.key().empty() || it.key().size() > 128 || !it.value().is_number_integer())

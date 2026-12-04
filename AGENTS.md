@@ -648,10 +648,13 @@ approval again or hide an exception in a special-case branch.
 
 - Keep diagnostic logging disabled in normal execution; enable it explicitly
   for debugging or a qualification check that requires diagnostic evidence.
-  Do not enable verbose or per-token logs implicitly for performance runs.
-  Preserve the minimum structured measurements needed for the timing analysis
-  separately from diagnostic logging. Report unavailable measurements explicitly;
-  disabling logs must not bypass functional, security or lifecycle checks.
+  In formal performance runs, time only the production workload and the
+  operations it requires to deliver its normal output. Measure elapsed time
+  externally. Run reference comparisons, KV capture and export, tracing,
+  profiling, and diagnostic statistics separately. Reuse normal outputs and
+  state for offline verification. Keep authorization, data validation,
+  execution state, cancellation and cleanup on their supported paths. Report
+  diagnostic measurements and formal timing results with their own run identity.
 - Reuse a stable disk workspace per purpose rather than creating a fresh
   model-sized build/staging directory for every retry. When available, prefer
   `python3 scripts/ndnsf-di-workspace.py --root /tmp/ndnsf-di-workspaces-$(id -u) PURPOSE -- COMMAND {workspace}`;

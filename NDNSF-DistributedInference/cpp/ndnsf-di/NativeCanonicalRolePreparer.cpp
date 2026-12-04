@@ -113,9 +113,17 @@ assembledArtifactCoordinate(const NativeSplitCandidate& candidate,
       axes[1].at("begin").get<std::uint64_t>(), axes[1].at("end").get<std::uint64_t>(),
       axes[0].at("begin").get<std::uint64_t>(), axes[0].at("end").get<std::uint64_t>()};
   }
-  const auto profile = slice ? "kv-" + decimal(slice->kvBegin) + "-" + decimal(slice->kvEnd) +
+  auto profile = slice ? "kv-" + decimal(slice->kvBegin) + "-" + decimal(slice->kvEnd) +
     "-ffn-" + decimal(slice->ffnBegin) + "-" + decimal(slice->ffnEnd) :
     role.tensorParallelDegree > 1 ? "uniform" : "whole";
+  if (role.adapterId == "qwen" && qwen::usesQwenFullKProjection(plan.steps, role.role)) {
+    if (role.tensorShardV1.empty())
+      throw std::invalid_argument("full-K artifact requires a sealed tensor layout");
+    const auto shard = parseNativeTensorShardV1(role.tensorShardV1);
+    profile += qwen::usesQwenLocalProjectionOutput(plan.steps, role.role)
+      ? "-full-k-local-" : "-full-k-";
+    profile += shard.at("stage_layout_digest").get<std::string>().substr(7);
+  }
   coordinate.append("entry").append("region").append("profile").append(profile);
   return coordinate.toUri(ndn::name::UriFormat::ALTERNATE);
 }

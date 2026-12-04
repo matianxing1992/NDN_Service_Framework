@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <future>
 #include <map>
 #include <memory>
@@ -20,8 +21,10 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 namespace ndnsf::di {
@@ -77,6 +80,8 @@ struct ProviderRoleResult
   std::map<std::string, TensorBundle> outputsByScope;
   // Local qualification only. These tensors never enter an output bundle.
   std::vector<NamedTensor> backendTensors;
+  // The coordinator skips step outputs already sent before checkpoint finalization.
+  std::set<std::string> earlyPublishedScopes;
   // Keep the successfully executed live runner available to the Provider
   // reuse cache.  It is never serialized or exposed to another Provider.
   std::shared_ptr<NativeModelRunner> runner;
@@ -108,6 +113,7 @@ struct ProviderRoleResult
 
 struct ProviderRoleWorkerSnapshot
 {
+  // Logical role execution slots, including a slot shared with the application executor.
   std::size_t workerCount = 0;
   std::size_t readyQueueDepth = 0;
   // Roles accepted for preparation (runner preparation) but not yet admitted
@@ -183,15 +189,32 @@ public:
 
   struct PrefetchOperation
   {
+    using ReadyRegistration = std::function<void(std::function<void()>)>;
+
     std::future<TensorBundle> result;
     // Ready only once the first real read is issued or a local waiter/cache
     // path is registered. Task creation or queueing is not sufficient.
     std::shared_future<void> firstReadStarted;
+    // Optional one-shot notification after the result is settled, including an error.
+    // Registration may notify inline. The observer may only wake its executor.
+    ReadyRegistration notifyWhenReady = {};
+    // Local scheduling hint for a read that has reached its consumer step.
+    std::shared_ptr<std::atomic_bool> neededByStep = {};
+    // Optional one-shot notification when firstReadStarted settles. Registration
+    // may notify inline. The observer may only wake its executor.
+    ReadyRegistration notifyWhenFirstReadSettles = {};
   };
 
   virtual PrefetchOperation
   prefetchInputWithFirstReadBarrier(const std::string& sessionId,
                                     const DependencyEdge& edge) = 0;
+
+  /** Start a cancellable read when the caller only awaits the tensor result. */
+  virtual PrefetchOperation
+  prefetchInputWithCompletion(const std::string& sessionId, const DependencyEdge& edge)
+  {
+    return prefetchInputWithFirstReadBarrier(sessionId, edge);
+  }
 
   virtual void
   cancelPendingPrefetches() noexcept = 0;
@@ -228,8 +251,22 @@ public:
     std::size_t dependencyWaitWorkers = 4,
     std::size_t dependencyWaitQueueCapacity = 1024,
     std::chrono::milliseconds dependencyWaitTimeout = std::chrono::seconds(120),
-    std::size_t readyQueueCapacity = 1024);
+    std::size_t readyQueueCapacity = 1024,
+    bool useApplicationExecutor = false);
   ~ProviderRoleWorker();
+
+  /** Install the application executor wakeup before accepting any work. */
+  void attachApplicationExecutor(std::function<void()> wake);
+
+  /** Run at most one turn. Return the earliest time the application executor
+   * should check this queue again in the absence of a wakeup. */
+  std::chrono::steady_clock::time_point runApplicationTurn();
+
+  void requireDedicatedExecutor();
+
+  /** Bound concurrent generation reads from the admitted role before epoch pruning. */
+  static std::size_t
+  generationReadWidth(const RoleSpec& role);
 
   std::future<ProviderRoleResult>
   executeAsync(std::string sessionId,
@@ -263,6 +300,27 @@ public:
     RoleExecutionContext::StreamEventSink eventSink = {},
     std::function<void()> executionGuard = {});
 
+  using RoleOutcome = std::variant<ProviderRoleResult, std::exception_ptr>;
+  using RoleResultTransform = std::function<ProviderRoleResult(RoleOutcome)>;
+
+  /** Finalize a role's outcome before making its result observable.
+   *
+   * Successful results are finalized on the worker that produced them.
+   * Admission and dependency failures finalize on their existing rejection
+   * path. The transform must never wait for another role or a network input.
+   */
+  std::future<ProviderRoleResult>
+  executeAndFinalizeAsync(std::string sessionId,
+                          RoleSpec role,
+                          std::shared_ptr<DependencyIo> io,
+                          std::shared_ptr<NativeModelRunner> runner,
+                          NativeRunnerPreparation prepareRunner,
+                          std::map<std::string, TensorBundle> initialInputsByScope,
+                          RoleExecutionContext::StreamEventSink eventSink,
+                          std::function<void()> executionGuard,
+                          RoleResultTransform finalize,
+                          std::function<void()> onReady = {});
+
   /**
    * Queue post-Selection runner preparation on the bounded Provider worker.
    * The returned future carries the runner and current binding; it does not execute
@@ -272,6 +330,12 @@ public:
   std::future<NativePreparedRunner>
   prepareRunnerAsync(NativeRunnerPreparation prepareRunner,
                      std::function<void()> executionGuard = {});
+
+  /** Notify after the preparation future settles, including queue rejection. */
+  std::future<NativePreparedRunner>
+  prepareRunnerAsync(NativeRunnerPreparation prepareRunner,
+                     std::function<void()> executionGuard,
+                     std::function<void()> onReady);
 
   std::future<ProviderRoleResult>
   executeCollectiveAsync(std::string sessionId,
@@ -294,7 +358,44 @@ public:
   ProviderRoleWorkerSnapshot
   snapshot() const;
 
+  struct DependencyReadyTask
+  {
+    std::function<void()> run;
+    std::shared_ptr<const std::atomic_bool> neededByStep = {};
+  };
+
+  using DependencyReadySubmitter = std::function<bool(DependencyReadyTask)>;
+
+  /** Admit application work whose network prerequisite has already settled. */
+  DependencyReadySubmitter
+  dependencyReadySubmitter() const;
+
 private:
+  class RolePromise
+  {
+  public:
+    RolePromise(RoleResultTransform finalize, std::function<void()> onReady);
+
+    std::future<ProviderRoleResult>
+    getFuture();
+
+    void
+    settle(RoleOutcome outcome);
+
+  private:
+    std::promise<ProviderRoleResult> m_promise;
+    RoleResultTransform m_finalize;
+    std::function<void()> m_onReady;
+    std::atomic_bool m_settled{false};
+  };
+
+  struct PendingStepInput
+  {
+    std::shared_future<TensorBundle> result;
+    PromptCancellableDependencyIo::PrefetchOperation::ReadyRegistration notifyWhenReady;
+    std::shared_ptr<std::atomic_bool> neededByStep = {};
+  };
+
   struct WorkItem
   {
     std::string sessionId;
@@ -305,7 +406,7 @@ private:
     std::map<std::string, TensorBundle> initialInputsByScope;
     RoleExecutionContext::StreamEventSink eventSink;
     std::vector<InputFetchTiming> inputTimings;
-    std::shared_ptr<std::promise<ProviderRoleResult>> promise;
+    std::shared_ptr<RolePromise> promise;
     std::chrono::steady_clock::time_point queuedAt;
     // The first time this work entered the ready queue, kept across suspensions. `queuedAt` is
     // refreshed on every resume because it anchors queue-wait accounting, but using the refreshed
@@ -322,7 +423,7 @@ private:
     // other forever.
     // Shared so a const work item can await them: std::future::get is non-const,
     // and the item travels through the queue by value but is read as const.
-    std::map<std::string, std::shared_future<TensorBundle>> pendingInputsByScope;
+    std::map<std::string, PendingStepInput> pendingInputsByScope;
     // Step-bound edges whose fetch has not been signed yet. The step that consumes one
     // starts it, so no Interest is issued before the producing rank has run.
     std::map<std::string, DependencyEdge> deferredInputsByScope;
@@ -333,7 +434,9 @@ private:
     {
       std::map<std::string, std::size_t> lastUseOf;
       std::set<std::string> edgeKeys;
+      std::map<std::string, std::vector<std::size_t>> inputsByStep;
       std::map<std::string, std::vector<std::size_t>> outputsByStep;
+      std::unordered_map<std::string, std::size_t> inputTimingIndexByScope;
     };
     // Built from the admitted role once, then moved with it across waits.
     std::optional<SealedStepIndex> sealedStepIndex;
@@ -372,6 +475,9 @@ private:
     WorkItem item;
     DependencyEdge edge;
     std::shared_future<TensorBundle> pending;
+    std::chrono::steady_clock::time_point suspendedAt;
+    std::chrono::steady_clock::time_point nextGuardCheck;
+    bool checkingGuard = false;
   };
 
   struct PendingInput
@@ -379,6 +485,8 @@ private:
     DependencyEdge edge;
     std::future<TensorBundle> future;
     InputFetchTiming timing;
+    PromptCancellableDependencyIo::PrefetchOperation::ReadyRegistration notifyWhenReady;
+    std::shared_ptr<std::atomic_bool> neededByStep = {};
   };
 
   struct PreparationItem
@@ -386,7 +494,17 @@ private:
     NativeRunnerPreparation prepareRunner;
     std::shared_ptr<std::promise<NativePreparedRunner>> promise;
     std::function<void()> executionGuard;
+    std::function<void()> onReady;
   };
+
+  struct StepInputCompletion
+  {
+    std::shared_ptr<SuspendedStepWait> wait;
+    DependencyWaitStatus status;
+  };
+
+  using ReadyTurn = std::variant<DependencyReadyTask, std::shared_ptr<SuspendedStepWait>,
+                                 StepInputCompletion, PreparationItem, WorkItem>;
 
   std::future<ProviderRoleResult>
   executeAsyncImpl(std::string sessionId,
@@ -397,10 +515,19 @@ private:
                    std::map<std::string, TensorBundle> initialInputsByScope,
                    std::optional<CollectiveExecutionBinding> collective,
                    RoleExecutionContext::StreamEventSink eventSink,
-                   std::function<void()> executionGuard = {});
+                   std::function<void()> executionGuard = {},
+                   RoleResultTransform finalize = {},
+                   std::function<void()> onReady = {});
 
   void
   workerLoop();
+
+  // The caller holds the queue mutex. A missing turn leaves the next wake time in deadline.
+  std::optional<ReadyTurn>
+  takeReadyTurn(bool preferDependency, std::chrono::steady_clock::time_point& deadline);
+
+  void
+  runReadyTurn(ReadyTurn& turn);
 
   void
   execute(WorkItem& item);
@@ -410,7 +537,16 @@ private:
 
   void
   borrowAndSuspendOnEdge(WorkItem& item, const DependencyEdge& edge,
-                         std::shared_future<TensorBundle> pending);
+                         PendingStepInput pending);
+
+  bool
+  admitStepWait(SuspendedStepWait& wait, DependencyWaitStatus status,
+                std::string_view reason = {});
+
+  DependencyWaitSubmitResult
+  submitDependencyWait(std::string waitId, std::chrono::steady_clock::time_point deadline,
+                       DependencyWaitScheduler::WaitTask task,
+                       DependencyWaitScheduler::Completion completion);
 
   std::chrono::steady_clock::time_point
   stepInputDeadline(const WorkItem& item) const;
@@ -434,7 +570,7 @@ private:
   collectiveNowMs();
 
   static void
-  failPromise(const std::shared_ptr<std::promise<ProviderRoleResult>>& promise,
+  failPromise(const std::shared_ptr<RolePromise>& promise,
               std::exception_ptr failure);
 
   /** Run the role to completion, or return nothing when it yielded to wait for a peer.
@@ -487,21 +623,37 @@ private:
                 const DependencyEdge& edge);
 
 private:
-  mutable std::mutex m_mutex;
-  std::condition_variable m_cv;
+  struct QueueWakeup
+  {
+    // Called without holding mutex, including by dependency completion callbacks.
+    void notify(bool all = false);
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::shared_ptr<const std::function<void()>> wakeApplication;
+    std::deque<DependencyReadyTask> readyDependencies;
+    bool mayBypassReadyDependency = true;
+    bool stopping = false;
+  };
+
+  // Completion observers hold only a weak wakeup. Work items belong to this worker.
+  const std::shared_ptr<QueueWakeup> m_wakeup = std::make_shared<QueueWakeup>();
   std::deque<WorkItem> m_queue;
   std::deque<PreparationItem> m_preparationQueue;
+  std::vector<std::shared_ptr<SuspendedStepWait>> m_eventWaits;
   std::vector<std::thread> m_workers;
+  const bool m_useApplicationExecutor;
+  bool m_applicationPrefersDependency = true;
   std::unique_ptr<DependencyWaitScheduler> m_dependencyWaitScheduler;
   std::mutex m_exactForwardCacheMutex;
   std::unordered_map<std::string, std::map<std::string, TensorBundle>> m_exactForwardCache;
   std::vector<std::string> m_exactForwardCacheOrder;
   std::size_t m_exactForwardCacheMaxEntries = 128;
   std::chrono::milliseconds m_dependencyWaitTimeout;
+  const std::size_t m_dependencyWaitQueueCapacity;
   std::size_t m_readyQueueCapacity = 1024;
   std::atomic<std::uint64_t> m_nextDependencyWaitId{1};
   std::size_t m_activeWorkers = 0;
-  bool m_stopping = false;
   std::map<CollectiveRuntime*, std::vector<WorkItem>> m_collectivePending;
   mutable std::mutex m_collectiveMutex;
 };

@@ -16,6 +16,7 @@
 #include <exception>
 #include <future>
 #include <iomanip>
+#include <iterator>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -45,6 +46,39 @@ RoleSpec::dependencyReadWidth() const
 }
 
 namespace {
+
+constexpr auto DEPENDENCY_GUARD_INTERVAL = std::chrono::milliseconds(2);
+
+void
+notifyWorkerCompletion(const std::function<void()>& onReady) noexcept
+{
+  if (!onReady) return;
+  try { onReady(); }
+  catch (...) { logRuntimeWarn("Provider worker completion notification failed"); }
+}
+
+PromptCancellableDependencyIo::PrefetchOperation
+startRoleInput(DependencyIo& io, const std::string& sessionId, const DependencyEdge& edge,
+               bool stepInput)
+{
+  if (stepInput) {
+    auto* cancellable = dynamic_cast<PromptCancellableDependencyIo*>(&io);
+    if (cancellable && cancellable->supportsPromptPrefetchCancellation(edge)) {
+      return cancellable->prefetchInputWithCompletion(sessionId, edge);
+    }
+  }
+  return {io.prefetchInput(sessionId, edge), {}};
+}
+
+constexpr std::size_t GENERATION_PREFETCH_STEP_LIMIT = 8;
+constexpr std::size_t GENERATION_PREFETCH_PER_PRODUCER = 2;
+
+bool
+isWindowedPartial(const DependencyEdge& edge)
+{
+  return !edge.consumerStepId.empty() && edge.operationKind == "TENSOR_PARTIAL" &&
+         edge.useNdnsfDataV1 && edge.declaredByV3 && !edge.manifestDataName.empty();
+}
 
 std::string_view
 partialLineageConsumer(const DependencyEdge& edge)
@@ -391,6 +425,26 @@ requireConsistentStepTemplate(const RoleSpec& role)
 
 } // namespace
 
+std::size_t
+ProviderRoleWorker::generationReadWidth(const RoleSpec& role)
+{
+  if (!role.steps || role.steps->empty() || role.stepScopedDependencyReads)
+    return role.inputs.size();
+
+  std::map<std::string_view, std::size_t> partialsByStep;
+  std::size_t widestStep = 0;
+  std::size_t independentReads = 0;
+  for (const auto& edge : role.inputs) {
+    if (isWindowedPartial(edge))
+      widestStep = std::max(widestStep, ++partialsByStep[edge.consumerStepId]);
+    else
+      ++independentReads;
+  }
+  // Coordinator inputs such as activations and feedback can start outside the step window.
+  return std::min(role.inputs.size(),
+                  independentReads + GENERATION_PREFETCH_STEP_LIMIT * widestStep);
+}
+
 void
 completeStageTransferObservation(const DependencyEdge& edge,
                                  TensorBundle& bundle,
@@ -416,10 +470,13 @@ ProviderRoleWorker::ProviderRoleWorker(std::size_t workerCount,
                                        std::size_t dependencyWaitWorkers,
                                        std::size_t dependencyWaitQueueCapacity,
                                        std::chrono::milliseconds dependencyWaitTimeout,
-                                       std::size_t readyQueueCapacity)
-  : m_dependencyWaitScheduler(std::make_unique<DependencyWaitScheduler>(
+                                       std::size_t readyQueueCapacity,
+                                       bool useApplicationExecutor)
+  : m_useApplicationExecutor(useApplicationExecutor)
+  , m_dependencyWaitScheduler(std::make_unique<DependencyWaitScheduler>(
       dependencyWaitWorkers, dependencyWaitQueueCapacity))
   , m_dependencyWaitTimeout(dependencyWaitTimeout)
+  , m_dependencyWaitQueueCapacity(dependencyWaitQueueCapacity)
   , m_readyQueueCapacity(readyQueueCapacity)
 {
   if (workerCount == 0) {
@@ -429,6 +486,7 @@ ProviderRoleWorker::ProviderRoleWorker(std::size_t workerCount,
     throw std::invalid_argument(
       "ProviderRoleWorker ready queue capacity must be positive");
   }
+  if (m_useApplicationExecutor) return;
   m_workers.reserve(workerCount);
   for (std::size_t i = 0; i < workerCount; ++i) {
     m_workers.emplace_back([this] { workerLoop(); });
@@ -438,16 +496,100 @@ ProviderRoleWorker::ProviderRoleWorker(std::size_t workerCount,
 ProviderRoleWorker::~ProviderRoleWorker()
 {
   {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_stopping = true;
+    std::lock_guard<std::mutex> lock(m_wakeup->mutex);
+    m_wakeup->stopping = true;
+    m_wakeup->wakeApplication.reset();
   }
-  m_cv.notify_all();
+  m_wakeup->notify(true);
   m_dependencyWaitScheduler->shutdown();
   for (auto& worker : m_workers) {
     if (worker.joinable()) {
       worker.join();
     }
   }
+  if (m_workers.empty()) {
+    const auto failure = std::make_exception_ptr(std::runtime_error("ProviderRoleWorker stopped"));
+    for (auto& item : m_preparationQueue) {
+      item.promise->set_exception(failure);
+      notifyWorkerCompletion(item.onReady);
+    }
+    for (auto& item : m_queue) failPromise(item.promise, failure);
+    for (auto& item : m_eventWaits) failPromise(item->item.promise, failure);
+    for (auto& entry : m_collectivePending) {
+      for (auto& item : entry.second) failPromise(item.promise, failure);
+    }
+  }
+}
+
+void
+ProviderRoleWorker::QueueWakeup::notify(bool all)
+{
+  std::shared_ptr<const std::function<void()>> wake;
+  {
+    std::lock_guard lock(mutex);
+    wake = wakeApplication;
+  }
+  if (wake) (*wake)();
+  if (all) cv.notify_all();
+  else cv.notify_one();
+}
+
+void
+ProviderRoleWorker::attachApplicationExecutor(std::function<void()> wake)
+{
+  if (!wake) throw std::invalid_argument("Provider role executor requires a wakeup");
+  auto signal = std::make_shared<const std::function<void()>>(std::move(wake));
+  std::lock_guard lock(m_wakeup->mutex);
+  if (!m_useApplicationExecutor || !m_workers.empty() || m_wakeup->wakeApplication ||
+      m_wakeup->stopping) {
+    throw std::logic_error("Provider application executor is already set or closed");
+  }
+  m_wakeup->wakeApplication = std::move(signal);
+}
+
+void
+ProviderRoleWorker::requireDedicatedExecutor()
+{
+  std::lock_guard lock(m_wakeup->mutex);
+  if (m_workers.empty() && !m_wakeup->stopping) {
+    // Legacy callers block the application handler while waiting for a role.
+    m_workers.emplace_back([this] { workerLoop(); });
+    m_wakeup->wakeApplication.reset();
+  }
+}
+
+std::chrono::steady_clock::time_point
+ProviderRoleWorker::runApplicationTurn()
+{
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point deadline;
+  std::optional<ReadyTurn> turn;
+  {
+    std::lock_guard lock(m_wakeup->mutex);
+    if (!m_wakeup->wakeApplication || m_wakeup->stopping) return Clock::time_point::max();
+    turn = takeReadyTurn(m_applicationPrefersDependency, deadline);
+  }
+  if (!turn) return deadline;
+  m_applicationPrefersDependency = !std::holds_alternative<DependencyReadyTask>(*turn);
+  runReadyTurn(*turn);
+  return Clock::now();
+}
+
+ProviderRoleWorker::DependencyReadySubmitter
+ProviderRoleWorker::dependencyReadySubmitter() const
+{
+  return [weak = std::weak_ptr<QueueWakeup>(m_wakeup), capacity = m_readyQueueCapacity] (
+             DependencyReadyTask task) {
+    auto wakeup = weak.lock();
+    if (!wakeup || !task.run) return false;
+    {
+      std::lock_guard<std::mutex> lock(wakeup->mutex);
+      if (wakeup->stopping || wakeup->readyDependencies.size() >= capacity) return false;
+      wakeup->readyDependencies.push_back(std::move(task));
+    }
+    wakeup->notify();
+    return true;
+  };
 }
 
 std::future<ProviderRoleResult>
@@ -516,6 +658,14 @@ ProviderRoleWorker::prepareRunnerAsync(
   NativeRunnerPreparation prepareRunner,
   std::function<void()> executionGuard)
 {
+  return prepareRunnerAsync(std::move(prepareRunner), std::move(executionGuard), {});
+}
+
+std::future<NativePreparedRunner>
+ProviderRoleWorker::prepareRunnerAsync(NativeRunnerPreparation prepareRunner,
+                                       std::function<void()> executionGuard,
+                                       std::function<void()> onReady)
+{
   if (!prepareRunner) {
     throw std::invalid_argument(
       "ProviderRoleWorker requires a runner preparation callback");
@@ -523,23 +673,49 @@ ProviderRoleWorker::prepareRunnerAsync(
   auto promise = std::make_shared<
     std::promise<NativePreparedRunner>>();
   auto future = promise->get_future();
+  std::exception_ptr rejection;
   {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_stopping) {
-      promise->set_exception(std::make_exception_ptr(std::logic_error(
-        "ProviderRoleWorker is stopping")));
-      return future;
+    std::lock_guard<std::mutex> lock(m_wakeup->mutex);
+    if (m_wakeup->stopping) {
+      rejection = std::make_exception_ptr(std::logic_error("ProviderRoleWorker is stopping"));
     }
-    if (m_queue.size() + m_preparationQueue.size() >= m_readyQueueCapacity) {
-      promise->set_exception(std::make_exception_ptr(std::runtime_error(
-        "ProviderRoleWorker preparation queue is full")));
-      return future;
+    else if (m_queue.size() + m_preparationQueue.size() >= m_readyQueueCapacity) {
+      rejection = std::make_exception_ptr(
+        std::runtime_error("ProviderRoleWorker preparation queue is full"));
     }
-    m_preparationQueue.push_back(PreparationItem{
-      std::move(prepareRunner), std::move(promise), std::move(executionGuard)});
+    else {
+      m_preparationQueue.push_back(PreparationItem{
+        std::move(prepareRunner), promise, std::move(executionGuard), std::move(onReady)});
+    }
   }
-  m_cv.notify_one();
+  if (rejection) {
+    promise->set_exception(std::move(rejection));
+    notifyWorkerCompletion(onReady);
+  }
+  else {
+    m_wakeup->notify();
+  }
   return future;
+}
+
+std::future<ProviderRoleResult>
+ProviderRoleWorker::executeAndFinalizeAsync(
+  std::string sessionId,
+  RoleSpec role,
+  std::shared_ptr<DependencyIo> io,
+  std::shared_ptr<NativeModelRunner> runner,
+  NativeRunnerPreparation prepareRunner,
+  std::map<std::string, TensorBundle> initialInputsByScope,
+  RoleExecutionContext::StreamEventSink eventSink,
+  std::function<void()> executionGuard,
+  RoleResultTransform finalize,
+  std::function<void()> onReady)
+{
+  return executeAsyncImpl(std::move(sessionId), std::move(role), std::move(io),
+                          std::move(runner), std::move(prepareRunner),
+                          std::move(initialInputsByScope), std::nullopt,
+                          std::move(eventSink), std::move(executionGuard), std::move(finalize),
+                          std::move(onReady));
 }
 
 std::future<ProviderRoleResult>
@@ -592,7 +768,9 @@ ProviderRoleWorker::executeAsyncImpl(
   std::map<std::string, TensorBundle> initialInputsByScope,
   std::optional<CollectiveExecutionBinding> collective,
   RoleExecutionContext::StreamEventSink eventSink,
-  std::function<void()> executionGuard)
+  std::function<void()> executionGuard,
+  RoleResultTransform finalize,
+  std::function<void()> onReady)
 {
   if (role.role.empty()) {
     throw std::invalid_argument("ProviderRoleWorker requires a non-empty role");
@@ -628,8 +806,8 @@ ProviderRoleWorker::executeAsyncImpl(
     }
   }
 
-  auto promise = std::make_shared<std::promise<ProviderRoleResult>>();
-  auto future = promise->get_future();
+  auto promise = std::make_shared<RolePromise>(std::move(finalize), std::move(onReady));
+  auto future = promise->getFuture();
   WorkItem item{
     std::move(sessionId),
     std::move(role),
@@ -653,15 +831,18 @@ ProviderRoleWorker::executeAsyncImpl(
   const auto* cancellable = dynamic_cast<const PromptCancellableDependencyIo*>(item.io.get());
   const bool finiteStepProgram = item.role.stepPlanVersion == NATIVE_STEP_PLAN_VERSION_V2 &&
                                  !item.role.generationLineage;
+  const bool collectDiagnostics = item.role.collectWorkerDiagnostics;
   try {
     for (const auto& edge : item.role.inputs) {
       InputFetchTiming timing;
-      timing.producerRole = edge.producerRole;
-      timing.scope = edge.scope;
-      timing.plannedDataName = edge.plannedDataName;
-      timing.plannedSegmentNames = plannedSegmentNamesForEdge(edge);
-      timing.expectedSegments = edge.expectedSegments;
-      timing.expectedBytes = edge.expectedBytes;
+      if (collectDiagnostics) {
+        timing.producerRole = edge.producerRole;
+        timing.scope = edge.scope;
+        timing.plannedDataName = edge.plannedDataName;
+        timing.plannedSegmentNames = plannedSegmentNamesForEdge(edge);
+        timing.expectedSegments = edge.expectedSegments;
+        timing.expectedBytes = edge.expectedBytes;
+      }
       // A request-scoped epoch coordinator may have fetched and validated an
       // exact dependency before submitting this role.  Do not express a
       // second Interest for that same epoch; retaining the edge in the role
@@ -669,9 +850,10 @@ ProviderRoleWorker::executeAsyncImpl(
       // bundle is consumed directly.
       const auto existing = item.initialInputsByScope.find(edge.scope);
       if (existing != item.initialInputsByScope.end()) {
+        validateAdmittedTensorBundleForEdge(edge, existing->second);
+        if (!collectDiagnostics) continue;
         startInputFetchTiming(item.role, item.sessionId, timing);
         timing.preSatisfied = true;
-        validateAdmittedTensorBundleForEdge(edge, existing->second);
         timing.fetchCompletedAt = std::chrono::steady_clock::now();
         timing.bytes = stagedWireBytes(existing->second);
         if (!existing->second.localDelivery || !existing->second.transferObservation) {
@@ -691,28 +873,31 @@ ProviderRoleWorker::executeAsyncImpl(
            {"attemptEpoch", std::to_string(item.role.attemptEpoch)}});
         continue;
       }
-      // Generation epochs overlap exact peer reads with compute. A finite V2 program can
-      // span many blocks, so only its consuming step starts a step-bound read.
-      const bool prefetchPeer = !finiteStepProgram && !item.role.stepScopedDependencyReads &&
-        edge.operationKind == "TENSOR_PARTIAL" &&
-        edge.useNdnsfDataV1 && edge.declaredByV3 && !edge.manifestDataName.empty() &&
-        cancellable && cancellable->supportsPromptPrefetchCancellation(edge);
+      // Sealed generation overlaps the next reads with compute inside the step runner.
+      // Finite V2 programs start step-bound reads at the consumer.
+      const bool prefetchPeer = !finiteStepProgram && !item.role.generationLineage &&
+        !item.role.stepScopedDependencyReads && isWindowedPartial(edge) && cancellable &&
+        cancellable->supportsPromptPrefetchCancellation(edge);
       if (item.role.steps && !item.role.steps->empty() && !edge.consumerStepId.empty() &&
           !prefetchPeer) {
         item.deferredInputsByScope.emplace(edge.scope, edge);
-        item.inputTimings.push_back(std::move(timing));
+        if (collectDiagnostics) item.inputTimings.push_back(std::move(timing));
         continue;
       }
-      startInputFetchTiming(item.role, item.sessionId, timing);
+      if (collectDiagnostics) startInputFetchTiming(item.role, item.sessionId, timing);
+      auto operation = startRoleInput(*item.io, item.sessionId, edge,
+                                     item.role.steps && !item.role.steps->empty());
       pendingInputs.push_back(PendingInput{
         edge,
-        item.io->prefetchInput(item.sessionId, edge),
+        std::move(operation.result),
         std::move(timing),
+        std::move(operation.notifyWhenReady),
+        std::move(operation.neededByStep),
       });
     }
   }
   catch (...) {
-    promise->set_exception(std::current_exception());
+    failPromise(promise, std::current_exception());
     return future;
   }
 
@@ -722,10 +907,10 @@ ProviderRoleWorker::executeAsyncImpl(
   // The prefetches stay in flight and each step awaits only its own slots.
   if (!pendingInputs.empty() && item.role.steps && !item.role.steps->empty()) {
     for (auto& pending : pendingInputs) {
-      item.pendingInputsByScope.emplace(
-        pending.edge.scope,
-        std::shared_future<TensorBundle>(std::move(pending.future)));
-      item.inputTimings.push_back(std::move(pending.timing));
+      item.pendingInputsByScope.emplace(pending.edge.scope, PendingStepInput{
+        std::move(pending.future).share(), std::move(pending.notifyWhenReady),
+        std::move(pending.neededByStep)});
+      if (collectDiagnostics) item.inputTimings.push_back(std::move(pending.timing));
     }
     enqueueReady(std::move(item));
     return future;
@@ -746,12 +931,15 @@ ProviderRoleWorker::executeAsyncImpl(
         NativeFaultInjection::instance().checkpoint(
           NativeFaultPoint::DependencyFetched, item.role.role, item.sessionId);
 #endif
-        pending.timing.fetchCompletedAt = std::chrono::steady_clock::now();
-        pending.timing.bytes = stagedWireBytes(bundle);
-        completeStageTransferObservation(pending.edge, bundle, "receive");
-        pending.timing.transferObservation = bundle.transferObservation;
+        if (collectDiagnostics) {
+          pending.timing.fetchCompletedAt = std::chrono::steady_clock::now();
+          pending.timing.bytes = stagedWireBytes(bundle);
+          completeStageTransferObservation(pending.edge, bundle, "receive");
+          pending.timing.transferObservation = bundle.transferObservation;
+          item.inputTimings.push_back(std::move(pending.timing));
+        }
         item.initialInputsByScope[pending.edge.scope] = std::move(bundle);
-        item.inputTimings.push_back(std::move(pending.timing));
+        if (!collectDiagnostics) continue;
         logDiTimelineTrace(
           "di-provider", "dependency_fetch_done",
           timelineRequestId(item.role.requestId, item.sessionId),
@@ -766,7 +954,7 @@ ProviderRoleWorker::executeAsyncImpl(
       enqueueReady(std::move(item));
     }
     catch (...) {
-      promise->set_exception(std::current_exception());
+      failPromise(promise, std::current_exception());
     }
   }
   else {
@@ -783,18 +971,43 @@ ProviderRoleWorker::executeAsyncImpl(
  */
 void
 ProviderRoleWorker::borrowAndSuspendOnEdge(WorkItem& item, const DependencyEdge& edge,
-                                           std::shared_future<TensorBundle> pending)
+                                          PendingStepInput pending)
 {
   const auto scope = edge.scope;
   item.pendingInputsByScope.erase(scope);
+  const auto now = std::chrono::steady_clock::now();
   auto state = std::make_shared<SuspendedStepWait>(SuspendedStepWait{
-    std::move(item), edge, std::move(pending),
+    std::move(item), edge, std::move(pending.result), now, now,
   });
   item = {};
 
+  if (pending.notifyWhenReady && !state->item.collective) {
+    try {
+      pending.notifyWhenReady([weak = std::weak_ptr<QueueWakeup>(m_wakeup)] {
+        if (auto wakeup = weak.lock()) {
+          wakeup->notify();
+        }
+      });
+      {
+        std::lock_guard<std::mutex> lock(m_wakeup->mutex);
+        if (m_wakeup->stopping || m_eventWaits.size() + m_dependencyWaitScheduler->snapshot().queuedCount
+                            >= m_dependencyWaitQueueCapacity) {
+          throw std::runtime_error("dependency event wait queue is full or stopped");
+        }
+        m_eventWaits.push_back(state);
+      }
+      // Recheck even if the observer ran before the wait was inserted.
+      m_wakeup->notify();
+    }
+    catch (...) {
+      failPromise(state->item.promise, std::current_exception());
+    }
+    return;
+  }
+
   const auto waitId = state->item.sessionId + "|" + state->item.role.role + "|step|" +
                       std::to_string(m_nextDependencyWaitId.fetch_add(1));
-  const auto submitted = m_dependencyWaitScheduler->submit(
+  const auto submitted = submitDependencyWait(
     waitId,
     stepInputDeadline(state->item),
     [state] (const DependencyWaitControl& control) {
@@ -804,7 +1017,7 @@ ProviderRoleWorker::borrowAndSuspendOnEdge(WorkItem& item, const DependencyEdge&
         if (control.isCancelled()) return DependencyWaitStatus::Cancelled;
         if (control.deadlineExpired()) return DependencyWaitStatus::DeadlineExpired;
         if (state->item.executionGuard) state->item.executionGuard();
-        if (state->pending.wait_for(std::chrono::milliseconds(2)) == std::future_status::ready) {
+        if (state->pending.wait_for(DEPENDENCY_GUARD_INTERVAL) == std::future_status::ready) {
           if (control.isCancelled()) return DependencyWaitStatus::Cancelled;
           if (control.deadlineExpired()) return DependencyWaitStatus::DeadlineExpired;
           return DependencyWaitStatus::Completed;
@@ -812,34 +1025,11 @@ ProviderRoleWorker::borrowAndSuspendOnEdge(WorkItem& item, const DependencyEdge&
       }
     },
     [this, state] (const DependencyWaitResult& result) mutable {
-      if (result.status != DependencyWaitStatus::Completed) {
-        const auto reason = result.reason.empty() ? toString(result.status) : result.reason;
-        std::ostringstream record;
-        record << "NDNSF_DI_PROVIDER_WAIT_TERMINAL"
-               << " session=" << state->item.sessionId
-               << " role=" << state->item.role.role
-               << " status=" << toString(result.status)
-               << " reason=" << reason
-               << " scope=" << state->edge.scope;
-        logRuntimeWarn(record.str());
-        failPromise(state->item.promise,
-                    std::make_exception_ptr(std::runtime_error(
-                      std::string("dependency wait failed: ") + toString(result.status) +
-                      " for " + state->edge.scope)));
-        return;
+      if (admitStepWait(*state, result.status, result.reason)) {
+        const auto promise = state->item.promise;
+        try { enqueueReady(std::move(state->item)); }
+        catch (...) { failPromise(promise, std::current_exception()); }
       }
-      try {
-        checkStepInputCurrent(state->item, state->edge);
-        auto bundle = admitFetchedStepInput(state->item, state->edge, state->pending.get());
-        if (!state->item.stepRemoteInputs.emplace(state->edge.scope, std::move(bundle)).second) {
-          throw std::runtime_error("sealed step fetched the same input twice: " + state->edge.scope);
-        }
-      }
-      catch (...) {
-        failPromise(state->item.promise, std::current_exception());
-        return;
-      }
-      enqueueReady(std::move(state->item));
     });
   if (submitted != DependencyWaitSubmitResult::Accepted) {
     failPromise(state->item.promise,
@@ -847,6 +1037,54 @@ ProviderRoleWorker::borrowAndSuspendOnEdge(WorkItem& item, const DependencyEdge&
                   std::string("dependency wait admission failed: ") +
                   toString(submitted))));
   }
+}
+
+bool
+ProviderRoleWorker::admitStepWait(SuspendedStepWait& wait, DependencyWaitStatus status,
+                                  std::string_view reason)
+{
+  const auto promise = wait.item.promise;
+  try {
+    if (status != DependencyWaitStatus::Completed) {
+      std::ostringstream record;
+      record << "NDNSF_DI_PROVIDER_WAIT_TERMINAL"
+             << " session=" << wait.item.sessionId
+             << " role=" << wait.item.role.role
+             << " status=" << toString(status)
+             << " reason=" << (reason.empty() ? toString(status) : reason)
+             << " scope=" << wait.edge.scope;
+      logRuntimeWarn(record.str());
+      throw std::runtime_error(
+        std::string("dependency wait failed: ") + toString(status) + " for " + wait.edge.scope);
+    }
+    checkStepInputCurrent(wait.item, wait.edge);
+    auto bundle = admitFetchedStepInput(wait.item, wait.edge, wait.pending.get());
+    if (!wait.item.stepRemoteInputs.emplace(wait.edge.scope, std::move(bundle)).second) {
+      throw std::runtime_error("sealed step fetched the same input twice: " + wait.edge.scope);
+    }
+    return true;
+  }
+  catch (...) {
+    failPromise(promise, std::current_exception());
+    return false;
+  }
+}
+
+DependencyWaitSubmitResult
+ProviderRoleWorker::submitDependencyWait(std::string waitId,
+                                          std::chrono::steady_clock::time_point deadline,
+                                          DependencyWaitScheduler::WaitTask task,
+                                          DependencyWaitScheduler::Completion completion)
+{
+  std::lock_guard<std::mutex> lock(m_wakeup->mutex);
+  if (m_wakeup->stopping) return DependencyWaitSubmitResult::ShuttingDown;
+  if (!m_eventWaits.empty() &&
+      m_eventWaits.size() + m_dependencyWaitScheduler->snapshot().queuedCount
+         >= m_dependencyWaitQueueCapacity) {
+    return DependencyWaitSubmitResult::QueueFull;
+  }
+  return m_dependencyWaitScheduler->submit(
+    std::move(waitId), deadline, std::move(task), std::move(completion));
 }
 
 std::chrono::steady_clock::time_point
@@ -870,6 +1108,8 @@ ProviderRoleWorker::admitFetchedStepInput(WorkItem& item, const DependencyEdge& 
                                          TensorBundle bundle)
 {
   validateAdmittedTensorBundleForEdge(edge, bundle);
+  if (!item.role.collectWorkerDiagnostics)
+    return admitPeerContribution(item.role, edge, std::move(bundle));
   completeStageTransferObservation(edge, bundle, "receive");
   const auto observation = bundle.transferObservation;
   const auto bytes = stagedWireBytes(bundle);
@@ -903,7 +1143,7 @@ ProviderRoleWorker::scheduleWhenInputsReady(WorkItem item,
                       std::to_string(m_nextDependencyWaitId.fetch_add(1));
   const auto deadline = state->item.role.executionDeadline.value_or(
     std::chrono::steady_clock::now() + m_dependencyWaitTimeout);
-  const auto submitted = m_dependencyWaitScheduler->submit(
+  const auto submitted = submitDependencyWait(
     waitId,
     deadline,
     [state] (const DependencyWaitControl& control) {
@@ -935,12 +1175,15 @@ ProviderRoleWorker::scheduleWhenInputsReady(WorkItem item,
             NativeFaultPoint::DependencyFetched,
             state->item.role.role, state->item.sessionId);
 #endif
-          pending.timing.fetchCompletedAt = std::chrono::steady_clock::now();
-          pending.timing.bytes = stagedWireBytes(bundle);
-          completeStageTransferObservation(pending.edge, bundle, "receive");
-          pending.timing.transferObservation = bundle.transferObservation;
+          if (state->item.role.collectWorkerDiagnostics) {
+            pending.timing.fetchCompletedAt = std::chrono::steady_clock::now();
+            pending.timing.bytes = stagedWireBytes(bundle);
+            completeStageTransferObservation(pending.edge, bundle, "receive");
+            pending.timing.transferObservation = bundle.transferObservation;
+            state->item.inputTimings.push_back(std::move(pending.timing));
+          }
           state->item.initialInputsByScope[pending.edge.scope] = std::move(bundle);
-          state->item.inputTimings.push_back(std::move(pending.timing));
+          if (!state->item.role.collectWorkerDiagnostics) continue;
           logDiTimelineTrace(
             "di-provider", "dependency_fetch_done",
             timelineRequestId(state->item.role.requestId,
@@ -1006,27 +1249,28 @@ ProviderRoleWorker::enqueueReady(WorkItem item)
     {{"sessionId", item.sessionId},
      {"role", item.role.role},
      {"attemptEpoch", std::to_string(item.role.attemptEpoch)}});
+  std::exception_ptr rejected;
   {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_stopping) {
-      failPromise(item.promise,
-                  std::make_exception_ptr(std::logic_error(
-                    "ProviderRoleWorker is stopping")));
-      return;
+    std::lock_guard<std::mutex> lock(m_wakeup->mutex);
+    if (m_wakeup->stopping) {
+      rejected = std::make_exception_ptr(std::logic_error("ProviderRoleWorker is stopping"));
     }
-    if (m_queue.size() >= m_readyQueueCapacity) {
-      failPromise(item.promise,
-                  std::make_exception_ptr(std::runtime_error(
-                    "ProviderRoleWorker ready queue is full")));
-      return;
+    else if (m_queue.size() >= m_readyQueueCapacity) {
+      rejected = std::make_exception_ptr(std::runtime_error("ProviderRoleWorker ready queue is full"));
     }
-    m_queue.push_back(std::move(item));
+    else {
+      m_queue.push_back(std::move(item));
+    }
+  }
+  if (rejected) {
+    failPromise(item.promise, rejected);
+    return;
   }
   if (const auto* timing = std::getenv("NDNSF_DI_RUNTIME_TIMING");
       timing != nullptr && *timing != '\0' && *timing != '0') {
     logRuntimeTrace("NDNSF_DI_WORKER event=enqueue_ready");
   }
-  m_cv.notify_one();
+  m_wakeup->notify();
 }
 
 std::uint64_t
@@ -1068,8 +1312,8 @@ ProviderRoleWorker::enqueueCollectiveReady(WorkItem item)
 
     std::vector<WorkItem> ready;
     {
-      std::lock_guard<std::mutex> lock(m_mutex);
-      if (m_stopping) {
+      std::lock_guard<std::mutex> lock(m_wakeup->mutex);
+      if (m_wakeup->stopping) {
         failPromise(item.promise,
                     std::make_exception_ptr(std::logic_error(
                       "ProviderRoleWorker is stopping")));
@@ -1109,7 +1353,7 @@ ProviderRoleWorker::enqueueCollectiveReady(WorkItem item)
       }
     }
     if (!ready.empty()) {
-      m_cv.notify_all();
+      m_wakeup->notify(true);
     }
   }
 }
@@ -1117,19 +1361,20 @@ ProviderRoleWorker::enqueueCollectiveReady(WorkItem item)
 ProviderRoleWorkerSnapshot
 ProviderRoleWorker::snapshot() const
 {
-  std::lock_guard<std::mutex> lock(m_mutex);
+  std::lock_guard<std::mutex> lock(m_wakeup->mutex);
   ProviderRoleWorkerSnapshot snapshot;
-  snapshot.workerCount = m_workers.size();
+  snapshot.workerCount = m_workers.empty() && m_useApplicationExecutor ? 1 : m_workers.size();
   // Preserve the public meaning of readyQueueDepth: preparation work is
   // bounded by the same capacity but is not a role admitted to execution.
   snapshot.readyQueueDepth = m_queue.size();
   snapshot.preparationQueueDepth = m_preparationQueue.size();
   snapshot.readyQueueCapacity = m_readyQueueCapacity;
   const auto waitSnapshot = m_dependencyWaitScheduler->snapshot();
-  snapshot.waitingForInputCount = waitSnapshot.queuedCount + waitSnapshot.activeCount;
+  snapshot.waitingForInputCount =
+    m_eventWaits.size() + waitSnapshot.queuedCount + waitSnapshot.activeCount;
   snapshot.dependencyWaitWorkerCount = waitSnapshot.workerCount;
   snapshot.dependencyWaitQueueCapacity = waitSnapshot.queueCapacity;
-  snapshot.dependencyWaitQueuedCount = waitSnapshot.queuedCount;
+  snapshot.dependencyWaitQueuedCount = m_eventWaits.size() + waitSnapshot.queuedCount;
   snapshot.dependencyWaitActiveCount = waitSnapshot.activeCount;
   snapshot.dependencyWaitCompleted = waitSnapshot.completed;
   snapshot.dependencyWaitCancelled = waitSnapshot.cancelled;
@@ -1137,19 +1382,50 @@ ProviderRoleWorker::snapshot() const
   snapshot.dependencyWaitFailed = waitSnapshot.failed;
   snapshot.dependencyWaitRejected = waitSnapshot.rejected;
   snapshot.activeWorkerCount = m_activeWorkers;
-  snapshot.stopping = m_stopping;
+  snapshot.stopping = m_wakeup->stopping;
   return snapshot;
 }
 
+ProviderRoleWorker::RolePromise::RolePromise(RoleResultTransform finalize,
+                                             std::function<void()> onReady)
+  : m_finalize(std::move(finalize))
+  , m_onReady(std::move(onReady))
+{
+}
+
+std::future<ProviderRoleResult>
+ProviderRoleWorker::RolePromise::getFuture()
+{
+  return m_promise.get_future();
+}
+
 void
-ProviderRoleWorker::failPromise(const std::shared_ptr<std::promise<ProviderRoleResult>>& promise,
+ProviderRoleWorker::RolePromise::settle(RoleOutcome outcome)
+{
+  if (m_settled.exchange(true, std::memory_order_relaxed)) return;
+  try {
+    if (auto finalize = std::move(m_finalize)) {
+      m_promise.set_value(finalize(std::move(outcome)));
+    }
+    else if (auto* failure = std::get_if<std::exception_ptr>(&outcome)) {
+      m_promise.set_exception(*failure);
+    }
+    else {
+      m_promise.set_value(std::get<ProviderRoleResult>(std::move(outcome)));
+    }
+  }
+  catch (...) {
+    m_promise.set_exception(std::current_exception());
+  }
+  auto notify = std::move(m_onReady);
+  notifyWorkerCompletion(notify);
+}
+
+void
+ProviderRoleWorker::failPromise(const std::shared_ptr<RolePromise>& promise,
                                 std::exception_ptr failure)
 {
-  try {
-    promise->set_exception(failure);
-  }
-  catch (const std::future_error&) {
-  }
+  promise->settle(failure);
 }
 
 std::string
@@ -1241,38 +1517,149 @@ ProviderRoleWorker::putCachedOutputs(std::string key,
 void
 ProviderRoleWorker::workerLoop()
 {
+  using Clock = std::chrono::steady_clock;
+  bool preferDependency = true;
   while (true) {
-    std::optional<WorkItem> item;
-    std::optional<PreparationItem> preparation;
+    std::optional<ReadyTurn> turn;
     {
-      std::unique_lock<std::mutex> lock(m_mutex);
-      m_cv.wait(lock, [&] {
-        return m_stopping || !m_queue.empty() || !m_preparationQueue.empty();
+      std::unique_lock<std::mutex> lock(m_wakeup->mutex);
+      while (!turn) {
+        Clock::time_point deadline;
+        turn = takeReadyTurn(preferDependency, deadline);
+        if (turn) break;
+        if (m_wakeup->stopping) return;
+        if (deadline == Clock::time_point::max()) {
+          m_wakeup->cv.wait(lock);
+        }
+        else {
+          m_wakeup->cv.wait_until(lock, deadline);
+        }
+      }
+    }
+    preferDependency = !std::holds_alternative<DependencyReadyTask>(*turn);
+    runReadyTurn(*turn);
+  }
+}
+
+std::optional<ProviderRoleWorker::ReadyTurn>
+ProviderRoleWorker::takeReadyTurn(bool preferDependency,
+                                  std::chrono::steady_clock::time_point& deadline)
+{
+  using Clock = std::chrono::steady_clock;
+  deadline = Clock::time_point::max();
+  const auto now = Clock::now();
+  std::shared_ptr<SuspendedStepWait> guardCheck;
+  for (auto it = m_eventWaits.begin(); it != m_eventWaits.end(); ++it) {
+    auto& waiting = **it;
+    if (waiting.checkingGuard) continue;
+    const auto inputDeadline = stepInputDeadline(waiting.item);
+    auto status = DependencyWaitStatus::Completed;
+    if (m_wakeup->stopping) status = DependencyWaitStatus::Cancelled;
+    else if (now >= inputDeadline) status = DependencyWaitStatus::DeadlineExpired;
+    if (status != DependencyWaitStatus::Completed ||
+        waiting.pending.wait_for(Clock::duration::zero()) == std::future_status::ready) {
+      auto selected = std::move(*it);
+      m_eventWaits.erase(it);
+      ++m_activeWorkers;
+      return StepInputCompletion{std::move(selected), status};
+    }
+    deadline = std::min(deadline, inputDeadline);
+    if (waiting.item.executionGuard) {
+      if (!guardCheck && now >= waiting.nextGuardCheck) guardCheck = *it;
+      deadline = std::min(deadline, waiting.nextGuardCheck);
+    }
+  }
+  if (guardCheck) {
+    guardCheck->checkingGuard = true;
+    return guardCheck;
+  }
+  if (!m_wakeup->readyDependencies.empty() &&
+      (preferDependency || (m_preparationQueue.empty() && m_queue.empty()))) {
+    auto& queue = m_wakeup->readyDependencies;
+    auto next = queue.begin();
+    if (m_wakeup->mayBypassReadyDependency) {
+      const auto needed = std::find_if(queue.begin(), queue.end(), [] (const auto& task) {
+        return task.neededByStep && task.neededByStep->load(std::memory_order_relaxed);
       });
-      if (m_stopping && m_queue.empty() && m_preparationQueue.empty()) {
-        return;
-      }
-      if (!m_preparationQueue.empty()) {
-        preparation.emplace(std::move(m_preparationQueue.front()));
-        m_preparationQueue.pop_front();
-      }
-      else {
-        item.emplace(std::move(m_queue.front()));
-        m_queue.pop_front();
-        ++m_activeWorkers;
-      }
+      if (needed != queue.end()) next = needed;
     }
-    if (preparation) {
-      executePreparation(*preparation);
-      continue;
+    // Every bypass reserves the next selection for the oldest task across workers.
+    m_wakeup->mayBypassReadyDependency = next == queue.begin();
+    auto selected = std::move(*next);
+    queue.erase(next);
+    return selected;
+  }
+  if (!m_preparationQueue.empty()) {
+    auto selected = std::move(m_preparationQueue.front());
+    m_preparationQueue.pop_front();
+    return selected;
+  }
+  if (!m_queue.empty()) {
+    auto selected = std::move(m_queue.front());
+    m_queue.pop_front();
+    ++m_activeWorkers;
+    return selected;
+  }
+  return std::nullopt;
+}
+
+void
+ProviderRoleWorker::runReadyTurn(ReadyTurn& turn)
+{
+  using Clock = std::chrono::steady_clock;
+  if (auto* dependency = std::get_if<DependencyReadyTask>(&turn)) {
+    try {
+      dependency->run();
     }
-    execute(*item);
+    catch (...) {
+      logRuntimeWarn("Provider dependency completion task failed");
+    }
+    return;
+  }
+  if (auto* guard = std::get_if<std::shared_ptr<SuspendedStepWait>>(&turn)) {
+    auto& waiting = **guard;
+    // Some invocation guards observe cancellation before the transport does.
+    // Run that check on the application worker without holding the queue lock.
+    std::exception_ptr failure;
+    try { waiting.item.executionGuard(); }
+    catch (...) { failure = std::current_exception(); }
     {
-      std::lock_guard<std::mutex> lock(m_mutex);
-      if (m_activeWorkers > 0) {
-        --m_activeWorkers;
+      std::lock_guard<std::mutex> lock(m_wakeup->mutex);
+      waiting.checkingGuard = false;
+      waiting.nextGuardCheck = Clock::now() + DEPENDENCY_GUARD_INTERVAL;
+      if (failure) {
+        auto it = std::find(m_eventWaits.begin(), m_eventWaits.end(), *guard);
+        m_eventWaits.erase(it);
       }
     }
+    if (failure) failPromise(waiting.item.promise, failure);
+    m_wakeup->notify();
+    return;
+  }
+  if (auto* preparation = std::get_if<PreparationItem>(&turn)) {
+    executePreparation(*preparation);
+    return;
+  }
+  if (auto* completed = std::get_if<StepInputCompletion>(&turn)) {
+    auto& waiting = *completed->wait;
+    if (const auto& stats = waiting.item.role.workStatistics) {
+      const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        Clock::now() - waiting.suspendedAt).count();
+      stats->addCount("roleStepDependency.eventSuspensions", 1);
+      stats->addCount("roleStepDependency.eventSuspendedNs", elapsed);
+    }
+    if (admitStepWait(waiting, completed->status)) {
+      // Resume an already admitted role without competing for ready queue admission.
+      waiting.item.queuedAt = Clock::now();
+      execute(waiting.item);
+    }
+  }
+  else {
+    execute(std::get<WorkItem>(turn));
+  }
+  std::lock_guard<std::mutex> lock(m_wakeup->mutex);
+  if (m_activeWorkers > 0) {
+    --m_activeWorkers;
   }
 }
 
@@ -1300,6 +1687,7 @@ ProviderRoleWorker::executePreparation(const PreparationItem& item)
     catch (const std::future_error&) {
     }
   }
+  notifyWorkerCompletion(item.onReady);
 }
 
 void
@@ -1358,7 +1746,7 @@ ProviderRoleWorker::execute(WorkItem& item)
       // wait completion re-enqueues it.
       return;
     }
-    item.promise->set_value(std::move(*result));
+    item.promise->settle(std::move(*result));
   }
   catch (...) {
     watchdogDone.store(true, std::memory_order_release);
@@ -1376,7 +1764,7 @@ ProviderRoleWorker::execute(WorkItem& item)
         "NDNSF_COLLECTIVE_RANK_FAILURE:" + binding.rank,
         collectiveNowMs());
     }
-    item.promise->set_exception(std::current_exception());
+    failPromise(item.promise, std::current_exception());
   }
 }
 
@@ -1401,11 +1789,12 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
   result.runner = item.runner;
 
   const auto& steps = *item.role.steps;
-  const auto requestEdge = std::find_if(item.role.inputs.begin(), item.role.inputs.end(),
-    [&] (const auto& edge) {
-      return item.role.stepPlanVersion == NATIVE_STEP_PLAN_VERSION_V2 &&
-             !item.role.generationLineage && edge.operationKind == "APPLICATION_INPUT";
-    });
+  const auto requestEdge = item.role.stepPlanVersion == NATIVE_STEP_PLAN_VERSION_V2 &&
+                           !item.role.generationLineage
+    ? std::find_if(item.role.inputs.begin(), item.role.inputs.end(), [] (const auto& edge) {
+        return edge.operationKind == "APPLICATION_INPUT";
+      })
+    : item.role.inputs.end();
   const auto& responseScope = item.role.publishedStepResponseScope;
   const bool releaseAfterPublish = responseScope &&
     item.role.stepPlanVersion == NATIVE_STEP_PLAN_VERSION_V2 &&
@@ -1430,6 +1819,12 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
         stepIndex.lastUseOf[slot.producerStepId + "\n" + slot.producerSlotId] = index;
       }
     }
+    for (std::size_t index = 0; index < item.role.inputs.size(); ++index) {
+      const auto& edge = item.role.inputs[index];
+      if (!edge.consumerStepId.empty()) {
+        stepIndex.inputsByStep[edge.consumerStepId].push_back(index);
+      }
+    }
     for (std::size_t index = 0; index < item.role.outputs.size(); ++index) {
       const auto& edge = item.role.outputs[index];
       if (edge.producerStepId.empty()) continue;
@@ -1445,9 +1840,79 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
         return item.role.outputs[index].segmentManifest.has_value();
       });
     }
+    stepIndex.inputTimingIndexByScope.reserve(item.inputTimings.size());
+    for (std::size_t index = 0; index < item.inputTimings.size(); ++index) {
+      stepIndex.inputTimingIndexByScope.emplace(item.inputTimings[index].scope, index);
+    }
   }
-  const auto& [lastUseOf, edgeKeys, outputsByStep] = *item.sealedStepIndex;
-  const std::vector<std::size_t> noOutputEdges;
+  const auto& [lastUseOf, edgeKeys, inputsByStep, outputsByStep, inputTimingIndexByScope] =
+    *item.sealedStepIndex;
+  const bool collectDiagnostics = item.role.collectWorkerDiagnostics;
+  const bool runtimeTimingEnabled = std::getenv("NDNSF_DI_RUNTIME_TIMING") != nullptr;
+  const std::vector<std::size_t> noEdges;
+  const auto* cancellable = !item.role.stepScopedDependencyReads && item.role.generationLineage
+    ? dynamic_cast<const PromptCancellableDependencyIo*>(item.io.get()) : nullptr;
+  const auto startDeferred = [&](const auto& edge, bool neededByStep = false) {
+    if (item.deferredInputsByScope.erase(edge.scope) != 0) {
+      if (collectDiagnostics) {
+        const auto timingIdx = inputTimingIndexByScope.find(edge.scope);
+        if (timingIdx == inputTimingIndexByScope.end() ||
+            timingIdx->second >= item.inputTimings.size())
+          throw std::logic_error("sealed step remote input has no timing record: " + edge.scope);
+        startInputFetchTiming(item.role, item.sessionId, item.inputTimings[timingIdx->second]);
+      }
+      auto operation = startRoleInput(*item.io, item.sessionId, edge, true);
+      const auto inserted = item.pendingInputsByScope.emplace(edge.scope, PendingStepInput{
+        std::move(operation.result).share(), std::move(operation.notifyWhenReady),
+        std::move(operation.neededByStep)});
+      if (!inserted.second)
+        throw std::runtime_error("sealed step remote input started twice: " + edge.scope);
+    }
+    if (neededByStep) {
+      const auto pending = item.pendingInputsByScope.find(edge.scope);
+      if (pending != item.pendingInputsByScope.end() && pending->second.neededByStep) {
+        pending->second.neededByStep->store(true, std::memory_order_relaxed);
+      }
+    }
+  };
+  const auto prefetchPartial = [&](auto first, std::size_t stepLimit,
+                                   const DependencyEdge* admitted = nullptr) {
+    if (!cancellable) return;
+    std::map<std::string_view, std::size_t> bootstrapReads;
+    std::size_t admittedReads = 0;
+    std::size_t partialSteps = 0;
+    for (auto next = first; next != steps.end() && partialSteps < stepLimit; ++next) {
+      const auto nextInputs = inputsByStep.find(next->stepId);
+      if (nextInputs == inputsByStep.end()) continue;
+      bool hasPartial = false;
+      for (const auto index : nextInputs->second) {
+        const auto& edge = item.role.inputs[index];
+        if (!isWindowedPartial(edge) || !cancellable->supportsPromptPrefetchCancellation(edge))
+          continue;
+        hasPartial = true;
+        if (edge.producerProvider.empty() ||
+            (admitted && edge.producerProvider != admitted->producerProvider) ||
+            ctx.inputsByScope.count(edge.scope) != 0) {
+          continue;
+        }
+        auto& reads = admitted ? admittedReads : bootstrapReads[edge.producerProvider];
+        if (reads == GENERATION_PREFETCH_PER_PRODUCER) {
+          if (admitted) return;
+          continue;
+        }
+        // A started read holds its slot until the step admits its contribution.
+        ++reads;
+        if (item.deferredInputsByScope.count(edge.scope) == 0) continue;
+        startDeferred(edge);
+        if (item.role.workStatistics) {
+          item.role.workStatistics->addCount(admitted ? "tensor.prefetch.afterAdmission"
+                                                     : "tensor.prefetch.bootstrap", 1);
+        }
+        if (admitted) return;
+      }
+      if (hasPartial) ++partialSteps;
+    }
+  };
   const auto releaseStepInputs = [&](const NativeExecutionStepSpec& step, std::size_t stepIndex) {
     item.stepCollectedInputs.erase(step.stepId);
     for (const auto& slot : step.inputSlots) {
@@ -1465,6 +1930,8 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
       throw std::invalid_argument(
         "sealed step belongs to another unit than the executing role");
     }
+    const auto inputsForStep = inputsByStep.find(step.stepId);
+    const auto& inputEdges = inputsForStep == inputsByStep.end() ? noEdges : inputsForStep->second;
 
     // Resolve this step's inputs from the values already produced in this unit.
     // Every remote slot arrives here through the admitted role inputs, which the
@@ -1489,8 +1956,8 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
       }
       // The coordinator may already have delivered a lineage carrier for this CALL.
       // Admit it once, before any step-scoped read can release the compute lane.
-      for (const auto& edge : item.role.inputs) {
-        if (edge.consumerStepId != step.stepId) continue;
+      for (const auto index : inputEdges) {
+        const auto& edge = item.role.inputs[index];
         const auto preSatisfied = ctx.inputsByScope.find(edge.scope);
         if (preSatisfied == ctx.inputsByScope.end()) continue;
         if (!inputs.emplace(edge.consumerSlotId,
@@ -1503,35 +1970,22 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
     // its own slots are present, which is what lets the peer produce later
     // partials. Awaiting the whole role's inputs first is the deadlock this path
     // exists to remove.
-    const auto startDeferred = [&](const auto& edge) {
-      if (item.deferredInputsByScope.erase(edge.scope) == 0) return;
-      const auto timing = std::find_if(item.inputTimings.begin(), item.inputTimings.end(),
-        [&edge] (const auto& entry) { return entry.scope == edge.scope; });
-      if (timing == item.inputTimings.end())
-        throw std::logic_error("sealed step remote input has no timing record: " + edge.scope);
-      startInputFetchTiming(item.role, item.sessionId, *timing);
-      auto started = item.io->prefetchInput(item.sessionId, edge);
-      const auto inserted = item.pendingInputsByScope.emplace(
-        edge.scope, std::shared_future<TensorBundle>(std::move(started)));
-      if (!inserted.second)
-        throw std::runtime_error("sealed step remote input started twice: " + edge.scope);
-    };
     if (step.operation == "SUM") {
       if (item.role.workStatistics && item.role.workStatistics->epochProfilingEnabled() &&
           item.lastSampledSumStep != item.resumeStepIndex) {
         item.lastSampledSumStep = item.resumeStepIndex;
         const auto arrivedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
           std::chrono::steady_clock::now().time_since_epoch()).count();
-        for (const auto& edge : item.role.inputs) {
-          if (edge.consumerStepId != step.stepId) continue;
+        for (const auto index : inputEdges) {
+          const auto& edge = item.role.inputs[index];
           const auto pending = item.pendingInputsByScope.find(edge.scope);
           const char* state = "not-started";
           if (ctx.inputsByScope.count(edge.scope) != 0) {
             state = "pre-satisfied";
             item.role.workStatistics->addCount("sumArrival.preSatisfied", 1);
           }
-          else if (pending != item.pendingInputsByScope.end() && pending->second.valid()) {
-            const auto ready = pending->second.wait_for(std::chrono::seconds(0)) ==
+          else if (pending != item.pendingInputsByScope.end() && pending->second.result.valid()) {
+            const auto ready = pending->second.result.wait_for(std::chrono::seconds(0)) ==
               std::future_status::ready;
             state = ready ? "future-ready" : "pending";
             item.role.workStatistics->addCount(
@@ -1554,19 +2008,25 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
         }
       }
     }
-    if (step.operation == "SUM" || item.role.stepScopedDependencyReads) {
+    const bool firstStep = stepIt == steps.begin();
+    if (step.operation == "SUM" || item.role.stepScopedDependencyReads ||
+        (firstStep && cancellable)) {
       // Start this step's reads together before waiting for any result.
       // The fetch owner still bounds concurrency and validates each slot.
-      for (const auto& edge : item.role.inputs) {
-        if (edge.consumerStepId == step.stepId &&
-            ctx.inputsByScope.count(edge.scope) == 0 &&
+      for (const auto index : inputEdges) {
+        const auto& edge = item.role.inputs[index];
+        if (ctx.inputsByScope.count(edge.scope) == 0 &&
             item.stepRemoteInputs.count(edge.scope) == 0) {
-          startDeferred(edge);
+          startDeferred(edge, true);
         }
       }
     }
-    for (const auto& edge : item.role.inputs) {
-      if (edge.consumerStepId != step.stepId || ctx.inputsByScope.count(edge.scope) != 0)
+    if (firstStep) {
+      prefetchPartial(std::next(stepIt), GENERATION_PREFETCH_STEP_LIMIT - 1);
+    }
+    for (const auto index : inputEdges) {
+      const auto& edge = item.role.inputs[index];
+      if (ctx.inputsByScope.count(edge.scope) != 0)
         continue;
 
       TensorBundle bundle;
@@ -1577,7 +2037,7 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
         item.stepRemoteInputs.erase(resumed);
       }
       else {
-        startDeferred(edge);
+        startDeferred(edge, true);
         const auto pending = item.pendingInputsByScope.find(edge.scope);
         if (pending == item.pendingInputsByScope.end()) {
           // A contribution collected by an earlier turn is still in this step's inputs.
@@ -1585,13 +2045,13 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
           throw std::runtime_error(
             "sealed step remote input was never started: " + edge.scope);
         }
-        if (pending->second.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+        if (pending->second.result.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
           // Keep the compute lane available to the unit that can produce this input.
-          borrowAndSuspendOnEdge(item, edge, pending->second);
+          borrowAndSuspendOnEdge(item, edge, std::move(pending->second));
           return std::nullopt;
         }
         checkStepInputCurrent(item, edge);
-        bundle = admitFetchedStepInput(item, edge, pending->second.get());
+        bundle = admitFetchedStepInput(item, edge, pending->second.result.get());
         item.pendingInputsByScope.erase(pending);
       }
       checkStepInputCurrent(item, edge);
@@ -1599,17 +2059,22 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
         throw std::runtime_error(
           "sealed step has duplicate contributions for one slot: " + edge.consumerSlotId);
       }
-      const auto timing = std::find_if(item.inputTimings.begin(), item.inputTimings.end(),
-        [&edge] (const InputFetchTiming& row) { return row.scope == edge.scope; });
-      if (item.role.workStatistics && timing != item.inputTimings.end() &&
-          timing->transferObservation) {
+      if (cancellable && isWindowedPartial(edge) &&
+          cancellable->supportsPromptPrefetchCancellation(edge)) {
+        prefetchPartial(std::next(stepIt), GENERATION_PREFETCH_STEP_LIMIT - 1, &edge);
+      }
+      const auto timingIdx = inputTimingIndexByScope.find(edge.scope);
+      if (item.role.workStatistics && timingIdx != inputTimingIndexByScope.end() &&
+          timingIdx->second < item.inputTimings.size() &&
+          item.inputTimings[timingIdx->second].transferObservation) {
+        const auto& timing = item.inputTimings[timingIdx->second];
         const auto toNs = [] (std::chrono::steady_clock::time_point time) {
           return std::chrono::duration_cast<std::chrono::nanoseconds>(
             time.time_since_epoch()).count();
         };
-        item.role.workStatistics->observeTransfer(*timing->transferObservation,
-          item.role.inferenceEpoch, toNs(timing->prefetchStartedAt),
-          toNs(timing->fetchCompletedAt), toNs(std::chrono::steady_clock::now()),
+        item.role.workStatistics->observeTransfer(*timing.transferObservation,
+          item.role.inferenceEpoch, toNs(timing.prefetchStartedAt),
+          toNs(timing.fetchCompletedAt), toNs(std::chrono::steady_clock::now()),
           NativeTransferPoint::WORKER_INPUT);
       }
     }
@@ -1737,23 +2202,24 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
     // than deciding anything about ordering.
     RoleExecutionContext stepContext = ctx;
     stepContext.activeStep =
-      std::make_shared<const NativeExecutionStepSpec>(step);
+      std::shared_ptr<const NativeExecutionStepSpec>(item.role.steps, &step);
     stepContext.roleSteps = item.role.steps;
-    stepContext.stepInputsBySlot = inputs;
+    stepContext.stepInputsBySlot = std::move(inputs);
     stepContext.streamEventSink = {};
     if (item.executionGuard) item.executionGuard();
     const auto outputs = item.runner->run(stepContext);
-    const auto stepOutputReadyAt = std::chrono::steady_clock::now();
+    const auto stepOutputReadyAt = collectDiagnostics ? std::chrono::steady_clock::now() :
+      std::chrono::steady_clock::time_point{};
     // Carry this step's own backend call forward. Reading the runner's latest snapshot at the end
     // of the unit only ever yields the last entry's timing, so a 28-layer unit reported one layer's
     // ORT as its cost; the consumer needs each step.
-    if (const auto stepMetrics = item.runner->runtimeMetricsSnapshot();
-        stepMetrics && stepMetrics->lastBackendExecution) {
+    if (auto lastExecution = collectDiagnostics ? item.runner->lastBackendExecution() :
+        std::nullopt; lastExecution && lastExecution->matches(stepContext)) {
       StepBackendTiming recorded;
       recorded.stepId = step.stepId;
       recorded.entryId = step.artifactEntry;
       recorded.operation = step.operation;
-      recorded.execution = *stepMetrics->lastBackendExecution;
+      recorded.execution = std::move(*lastExecution);
       item.stepBackendTimings.push_back(std::move(recorded));
     }
     if (item.executionGuard) item.executionGuard();
@@ -1793,7 +2259,7 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
     // waits on the peer. The scope is recorded so the final pass does not publish
     // the same object twice.
     const auto stepEdges = outputsByStep.find(step.stepId);
-    const auto& outputEdges = stepEdges != outputsByStep.end() ? stepEdges->second : noOutputEdges;
+    const auto& outputEdges = stepEdges != outputsByStep.end() ? stepEdges->second : noEdges;
     for (const auto edgeIndex : outputEdges) {
       const auto& edge = item.role.outputs[edgeIndex];
       const auto key = step.stepId + "\n" + edge.producerSlotId;
@@ -1835,17 +2301,14 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
       // Charge the transfer where it actually happens. The final pass skips this
       // edge, so leaving it out here would make the timing ledger claim the partial
       // was never sent.
-      completeStageTransferObservation(edge, stripped, "send");
+      if (collectDiagnostics) completeStageTransferObservation(edge, stripped, "send");
       if (item.executionGuard) item.executionGuard();
-      const auto partialPublishStartedAt = std::chrono::steady_clock::now();
+      const auto partialPublishStartedAt = collectDiagnostics ? std::chrono::steady_clock::now() :
+        std::chrono::steady_clock::time_point{};
       item.io->publishOutput(item.sessionId, edge, stripped);
-      const auto partialPublishDoneAt = std::chrono::steady_clock::now();
       item.publishedScopes.insert(edge.scope);
-      // The final pass skips a scope that already went out, so an early partial that is not
-      // recorded here is absent from the timing ledger entirely -- the transport did the work and
-      // the receipt claimed nothing was sent. One record per early partial, with its own measured
-      // window rather than the unit's.
-      {
+      if (collectDiagnostics) {
+        const auto partialPublishDoneAt = std::chrono::steady_clock::now();
         OutputPublishTiming partialTiming;
         partialTiming.producerRole = edge.producerRole;
         partialTiming.scope = edge.scope;
@@ -1863,7 +2326,7 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
         partialTiming.publishDoneAt = partialPublishDoneAt;
         item.outputTimings.push_back(std::move(partialTiming));
       }
-      if (std::getenv("NDNSF_DI_RUNTIME_TIMING") != nullptr) {
+      if (runtimeTimingEnabled) {
         logRuntimeTrace("NDNSF_DI_WORKER event=step_partial_published role=" +
                         item.role.role + " scope=" + edge.scope);
       }
@@ -1931,7 +2394,9 @@ ProviderRoleWorker::runReadyRole(WorkItem& item)
         "collective role released outside RUNNING state: " + state.lastError);
     }
   }
-  const auto workerStartedAt = std::chrono::steady_clock::now();
+  const bool collectDiagnostics = item.role.collectWorkerDiagnostics;
+  const auto workerStartedAt = collectDiagnostics ? std::chrono::steady_clock::now() :
+    std::chrono::steady_clock::time_point{};
   const auto requestId = timelineRequestId(item.role.requestId, item.sessionId);
   logDiTimelineTrace(
     "di-provider", "role_queue_exit", requestId,
@@ -1984,10 +2449,12 @@ ProviderRoleWorker::runReadyRole(WorkItem& item)
     item.role.requestId + "|" + std::to_string(item.role.inferenceEpoch) +
     "|" + std::to_string(item.role.attemptEpoch);
   result.runnerSupportsOpaqueStateHandles = runner->supportsOpaqueStateHandles();
-  result.timing.role = item.role.role;
-  result.timing.queuedAt = item.queuedAt;
-  result.timing.workerStartedAt = workerStartedAt;
-  result.timing.startedAt = std::chrono::steady_clock::now();
+  if (collectDiagnostics) {
+    result.timing.role = item.role.role;
+    result.timing.queuedAt = item.queuedAt;
+    result.timing.workerStartedAt = workerStartedAt;
+    result.timing.startedAt = std::chrono::steady_clock::now();
+  }
   const bool firstTurn = !item.inputsBound;
   item.inputsBound = true;
 
@@ -2163,8 +2630,8 @@ ProviderRoleWorker::runReadyRole(WorkItem& item)
       // builds a fresh local result on every resumed invocation, so a record kept there survives
       // only if that invocation happens to be the last one -- which is why an earlier version of
       // this change reported zero early partials.
-      result.outputTimings = item.outputTimings;
-      result.stepBackendTimings = item.stepBackendTimings;
+      result.outputTimings = std::move(item.outputTimings);
+      result.stepBackendTimings = std::move(item.stepBackendTimings);
       if (std::getenv("NDNSF_DI_RUNTIME_TIMING") != nullptr) {
         logRuntimeTrace("NDNSF_DI_WORKER event=runner_steps role=" + item.role.role);
       }
@@ -2212,7 +2679,7 @@ ProviderRoleWorker::runReadyRole(WorkItem& item)
                              item.role.requestId, item.role.attemptEpoch,
                              result.exactForwardCacheHit);
   }
-  result.runtimeMetrics = runner->runtimeMetricsSnapshot();
+  if (collectDiagnostics) result.runtimeMetrics = runner->runtimeMetricsSnapshot();
   if (result.runtimeMetrics && result.runtimeMetrics->lastBackendExecution &&
       (result.exactForwardCacheHit || !result.runtimeMetrics->lastBackendExecution->matches(ctx))) {
     // Another serialized caller may have advanced a shared runner's snapshot.
@@ -2241,7 +2708,8 @@ ProviderRoleWorker::runReadyRole(WorkItem& item)
     }
   }
 
-  const auto outputReadyAt = std::chrono::steady_clock::now();
+  const auto outputReadyAt = collectDiagnostics ? std::chrono::steady_clock::now() :
+    std::chrono::steady_clock::time_point{};
   NativeWorkScope outputWork(item.role.workStatistics, "role-output-pack", NativeWorkKind::LOCAL);
   std::vector<std::pair<DependencyEdge, TensorBundle>> stagedOutputs;
   stagedOutputs.reserve(item.role.outputs.size());
@@ -2323,7 +2791,7 @@ ProviderRoleWorker::runReadyRole(WorkItem& item)
   std::stable_partition(stagedOutputs.begin(), stagedOutputs.end(), [](const auto& staged) {
     return staged.first.segmentManifest.has_value();
   });
-  result.outputTimings.reserve(item.role.outputs.size());
+  if (collectDiagnostics) result.outputTimings.reserve(item.role.outputs.size());
   for (auto& staged : stagedOutputs) {
     const auto& edge = staged.first;
 #ifdef NDNSF_DI_EXPERIMENT_FAULTS
@@ -2333,14 +2801,17 @@ ProviderRoleWorker::runReadyRole(WorkItem& item)
     NativeWorkScope stageWork(item.role.workStatistics, "role-output-stage", NativeWorkKind::LOCAL);
     auto& bundle = staged.second;
     result.outputsByScope[edge.scope] = bundle;
-    completeStageTransferObservation(edge, bundle, "send");
-    result.outputsByScope[edge.scope].transferObservation = bundle.transferObservation;
+    if (collectDiagnostics) {
+      completeStageTransferObservation(edge, bundle, "send");
+      result.outputsByScope[edge.scope].transferObservation = bundle.transferObservation;
+    }
     // A final-token state-only pass must carry the real activation to the
     // next role, but only after the coordinator commits this role's state.
     // The already validated, lineage-bound bundle is returned for that step.
     if (item.role.generationLineage &&
         item.role.generationLineage->transitionKind ==
           GenerationEpochLineageV1::CHECKPOINT_FINALIZE) {
+      if (!collectDiagnostics) continue;
       OutputPublishTiming timing;
       timing.producerRole = edge.producerRole;
       timing.scope = edge.scope;
@@ -2357,18 +2828,22 @@ ProviderRoleWorker::runReadyRole(WorkItem& item)
       continue;
     }
     stageWork.finish();
-    logDiTimelineTrace(
-      "di-provider", "dependency_publish_start", requestId,
-      {{"sessionId", item.sessionId},
-       {"role", item.role.role},
-       {"scope", edge.scope},
-       {"inferenceEpoch", std::to_string(item.role.inferenceEpoch)},
-       {"providerBootId", item.role.candidateDecodeStateIdentity ?
-                            item.role.candidateDecodeStateIdentity->providerBootId : "none"},
-       {"attemptEpoch", std::to_string(item.role.attemptEpoch)}});
+    if (collectDiagnostics) {
+      logDiTimelineTrace(
+        "di-provider", "dependency_publish_start", requestId,
+        {{"sessionId", item.sessionId},
+         {"role", item.role.role},
+         {"scope", edge.scope},
+         {"inferenceEpoch", std::to_string(item.role.inferenceEpoch)},
+         {"providerBootId", item.role.candidateDecodeStateIdentity ?
+                              item.role.candidateDecodeStateIdentity->providerBootId : "none"},
+         {"attemptEpoch", std::to_string(item.role.attemptEpoch)}});
+    }
     if (item.executionGuard) item.executionGuard();
-    const auto publishStartedAt = std::chrono::steady_clock::now();
+    const auto publishStartedAt = collectDiagnostics ? std::chrono::steady_clock::now() :
+      std::chrono::steady_clock::time_point{};
     item.io->publishOutput(item.sessionId, edge, bundle);
+    if (!collectDiagnostics) continue;
     const auto publishDoneAt = std::chrono::steady_clock::now();
     logDiTimelineTrace(
       "di-provider", "dependency_publish_done", requestId,
@@ -2395,7 +2870,8 @@ ProviderRoleWorker::runReadyRole(WorkItem& item)
     result.outputTimings.push_back(std::move(timing));
   }
 
-  result.timing.finishedAt = std::chrono::steady_clock::now();
+  if (collectDiagnostics) result.timing.finishedAt = std::chrono::steady_clock::now();
+  result.earlyPublishedScopes = std::move(item.publishedScopes);
   if (item.collective.has_value()) {
     const auto& binding = *item.collective;
     std::lock_guard<std::mutex> collectiveLock(m_collectiveMutex);

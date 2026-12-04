@@ -260,6 +260,64 @@ std::uint64_t fixedBundleBytes(const NativeSelectionRoleV3& producer,
   }
   catch (const std::exception&) { return 0; }
 }
+
+std::uint64_t
+generationPartialBytes(const NativeStepSlotSpec& output, const NativeTensorEndpointV3& endpoint,
+                       const NativeGenerationExecutionContractV1& generation,
+                       std::size_t newTokens, const char* transition)
+{
+  if (newTokens == 0 || newTokens > std::numeric_limits<std::uint32_t>::max() ||
+      generation.generationId.empty() || endpoint.bundleTensorNames.size() > 1) return 0;
+  std::vector<std::int64_t> shape;
+  for (const auto& extent : output.shape) {
+    if (const auto* dimension = std::get_if<std::int64_t>(&extent)) {
+      if (*dimension <= 0) return 0;
+      shape.push_back(*dimension);
+    }
+    else if (std::get<std::string>(extent) == "sequence") {
+      shape.push_back(static_cast<std::int64_t>(newTokens));
+    }
+    else {
+      return 0;
+    }
+  }
+
+  // All counters are fixed width and the two runtime digests have the same
+  // encoded length as the sealed plan digest. Only field lengths are used here.
+  GenerationEpochLineageV1 layout;
+  layout.requestId = endpoint.requestId;
+  layout.attemptEpoch = endpoint.attempt;
+  layout.planDigest = endpoint.planDigest;
+  layout.generationId = generation.generationId;
+  layout.streamEpoch = 1;
+  layout.inferenceEpoch = transition == std::string_view(GenerationEpochLineageV1::PREFILL) ? 0 : 1;
+  layout.transitionKind = transition;
+  layout.logicalPrefixDigest = endpoint.planDigest;
+  layout.logicalPrefixTokenCount = static_cast<std::uint32_t>(newTokens);
+  layout.positionDigest = endpoint.planDigest;
+  layout.producerRole = endpoint.producerRole;
+  layout.consumerRole = endpoint.consumerRoles.front();
+  try {
+    const auto bytes = tensorStorageByteSize(tensorElementTypeFromName(output.dtype), shape);
+    const auto lineageBytes = generationEpochLineageWireSize(layout);
+    const auto& name = endpoint.bundleTensorNames.empty()
+      ? output.slotId : endpoint.bundleTensorNames.front();
+    return tensorBundleEncodedSize({{name.size(), shape.size(), bytes},
+      {generationEpochLineageTensorName().size(), 1, lineageBytes}});
+  }
+  catch (const std::invalid_argument&) { return 0; }
+  catch (const std::length_error&) { return 0; }
+}
+
+std::optional<TensorSegmentManifestGeometry>
+manifestGeometry(std::uint64_t count, std::uint64_t limit, std::uint64_t chunk)
+{
+  if (count < 2 || count > limit ||
+      count > ndn_service_framework::SegmentManifestVerifier::MAX_SOURCE_PACKETS) return std::nullopt;
+  return TensorSegmentManifestGeometry{static_cast<std::uint32_t>(count),
+                                       static_cast<std::uint32_t>(chunk)};
+}
+
 std::string hash(const NativeJson& value) { return nativePlanningDigest(nativeCanonicalJson(value)); }
 bool digest(const std::string& value)
 {
@@ -320,6 +378,11 @@ NativePlanProjectionBuilder::deriveGenerationEndpoint(
     if (sequence != 0) {
       endpoint.prefetchBundleBytes = 0;
       endpoint.prefetchSegmentBytes = 0;
+      if (base.segmentManifest || base.continuationSegmentManifest) {
+        endpoint.segmentManifest = base.continuationSegmentManifest;
+        endpoint.continuationSegmentManifest.reset();
+        endpoint.inlineFirstSegment = !endpoint.segmentManifest;
+      }
     }
   }
   certifyEndpoint(endpoint);
@@ -562,8 +625,35 @@ NativePlanProjectionBuilder::buildFromValidatedSealed(
       e.segmentCount = context.maxSegments; e.inlineFirstSegment = context.inlineFirstSegment;
       e.prefetchBundleBytes = e.prefetchSegmentBytes = 0;
       const auto chunk = context.tensorSegmentBytesByProvider.find(provider);
+      const auto manifestChunk = context.manifestSegmentBytesByProvider.find(provider);
+      const bool allowManifest = !feedback && manifestChunk != context.manifestSegmentBytesByProvider.end() &&
+        chunk != context.tensorSegmentBytesByProvider.end() && chunk->second != 0 &&
+        chunk->second <= ndn::MAX_NDN_PACKET_SIZE && manifestChunk->second == chunk->second &&
+        (context.segmentManifestDependencyId.empty() || context.segmentManifestDependencyId == e.dependencyId) &&
+        std::all_of(e.consumerRoles.begin(), e.consumerRoles.end(), [&](const auto& role) {
+          const auto& owner = core.assignment.providerByRole.at(role);
+          return ndn::Name(owner) != ndn::Name(provider) &&
+                 context.manifestSegmentBytesByProvider.count(owner) != 0;
+        });
       bool authenticatedSingleSegment = false;
-      if (!e.bundleTensorNames.empty() && dependency.redistributions.empty() && dependency.producers.size() == 1 &&
+      if (allowManifest && context.compactGenerationEndpoints && core.generationContract.enabled &&
+          dependency.operationKind == "TENSOR_PARTIAL" &&
+          dependency.redistributions.empty() && dependency.producers.size() == 1 &&
+          !dependency.producerStepId.empty()) {
+        const auto* output = exactStepPorts(core.executionPlan, dependency).first;
+        const auto count = [&](std::size_t tokenCount, const char* kind) {
+          const auto bytes = generationPartialBytes(*output, e, core.generationContract, tokenCount, kind);
+          return bytes == 0 ? 0 : 1 + (bytes - 1) / chunk->second;
+        };
+        const auto prefill = count(context.prefillTokenCount, GenerationEpochLineageV1::PREFILL);
+        const auto decode = count(1, GenerationEpochLineageV1::DECODE);
+        const auto finalize = count(1, GenerationEpochLineageV1::CHECKPOINT_FINALIZE);
+        e.segmentManifest = manifestGeometry(prefill, e.segmentCount, chunk->second);
+        if (decode == finalize)
+          e.continuationSegmentManifest = manifestGeometry(decode, e.segmentCount, chunk->second);
+        if (e.segmentManifest) e.inlineFirstSegment = false;
+      }
+      else if (!e.bundleTensorNames.empty() && dependency.redistributions.empty() && dependency.producers.size() == 1 &&
           dependency.consumers.size() == 1 &&
           (dependency.operationKind == "ACTIVATION" || dependency.operationKind == "PIPELINE" ||
            (dependency.operationKind == "TENSOR_PARTIAL" && !core.generationContract.enabled)) &&
@@ -577,28 +667,14 @@ NativePlanProjectionBuilder::buildFromValidatedSealed(
         auto bytes = fixedBundleBytes(core.roleContracts().at(e.producerRole), e.bundleTensorNames);
         // Proof geometry is frozen from the source contract and this request's ACKs.
         // Runtime or placement estimates only feed the legacy prefetch hint.
-        if (bytes != 0 && (context.segmentManifestDependencyId.empty() ||
-             context.segmentManifestDependencyId == e.dependencyId) &&
-            e.sourceKind == "ROLE" && !core.generationContract.enabled && !feedback &&
-            e.consumerRoles.size() == 1) {
-          const auto& consumer = core.assignment.providerByRole.at(e.consumerRoles.front());
-          const auto producerManifest = context.manifestSegmentBytesByProvider.find(provider);
-          const auto consumerManifest = context.manifestSegmentBytesByProvider.find(consumer);
-          if (ndn::Name(consumer) != ndn::Name(provider) &&
-              producerManifest != context.manifestSegmentBytesByProvider.end() &&
-              consumerManifest != context.manifestSegmentBytesByProvider.end() &&
-              producerManifest->second == chunk->second) {
-            const auto count = 1 + (bytes - 1) / producerManifest->second;
-            authenticatedSingleSegment = count == 1;
-            if (context.requireTensorSegmentManifests && authenticatedSingleSegment)
-              e.segmentCount = 1;
-            if (count >= 2 && count <= e.segmentCount &&
-                count <= ndn_service_framework::SegmentManifestVerifier::MAX_SOURCE_PACKETS) {
-              e.segmentManifest = TensorSegmentManifestGeometry{
-                static_cast<uint32_t>(count), static_cast<uint32_t>(producerManifest->second)};
-              e.inlineFirstSegment = false;
-            }
-          }
+        if (bytes != 0 && allowManifest && e.sourceKind == "ROLE" &&
+            !core.generationContract.enabled && e.consumerRoles.size() == 1) {
+          const auto count = 1 + (bytes - 1) / chunk->second;
+          authenticatedSingleSegment = count == 1;
+          if (context.requireTensorSegmentManifests && authenticatedSingleSegment)
+            e.segmentCount = 1;
+          e.segmentManifest = manifestGeometry(count, e.segmentCount, chunk->second);
+          if (e.segmentManifest) e.inlineFirstSegment = false;
         }
         if (bytes == 0) {
           const auto estimate = context.tensorPrefetchByDependency.find(index);
