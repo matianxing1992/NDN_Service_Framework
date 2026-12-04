@@ -604,3 +604,14 @@ HcExpand` 组装 custom-op 图；PLE 使用 `PleNgram`+`PleLayer`。
 
 这覆盖了 4 层、两种 decoder 层型、PLE 和层间 hcut 接续，是 toy 整栈的首个独立
 数值结果。
+
+## 40 层 toy 整栈独立对比（2026-12-04）
+
+同一 custom-op 图生成器扩到 **40 层**（30 GDN + 10 full attention、第 1 层 PLE、
+四流 HC、8 experts/top2），使用 tiny Qwen4 40 层真实权重，indexer 临时全选。
+
+对比 PyTorch 40 层逐层输出：
+
+- **maxabs = 2.50e-5**，通过（BF16 PLE/舍入范围）。
+
+40 层同构 toy 现在同时具备：结构跑通（ORT）和独立 PyTorch 数值参考。
