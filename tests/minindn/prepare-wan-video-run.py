@@ -210,7 +210,7 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
         native_command=image_command, **identity_options)
     credentials['prepare_file_keyrings'](root, actors, 'wan-fixture-protection')
     policy = root / 'controller-policy.info'
-    policy.write_text(deployment['policy_text'](identities, network, provider_roles, None))
+    policy.write_text(deployment['policy_text'](identities, network, provider_roles))
 
     key_root = root / 'artifact-keys'
     key_root.mkdir(mode=0o700)

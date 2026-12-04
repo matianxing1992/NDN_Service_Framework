@@ -153,7 +153,7 @@ def render(profile, root, operator):
     credentials["prepare_file_keyrings"](root, actors, "gguf-model")
     provider_roles = {role.lower(): [role] for role in ROLES}
     policy = root / "controller-policy.info"
-    policy.write_text(base["policy_text"](identities, network, provider_roles, None),
+    policy.write_text(base["policy_text"](identities, network, provider_roles),
                       encoding="utf-8")
     key_root = root / "artifact-keys"
     key_root.mkdir(mode=0o700)
