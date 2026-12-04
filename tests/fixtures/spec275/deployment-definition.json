@@ -1,0 +1,22 @@
+{
+  "deploymentId": "qwen4-toy4-stateful",
+  "modelId": "qwen4-toy4-stateful",
+  "artifacts": [
+    {
+      "uri": "/fixture/catalog",
+      "digest": "sha256:1df22b8d758925b949e2af0e0fad75c05939893f7cb4954752c4f9d66889b813",
+      "size_bytes": 3933,
+      "mount_path": ""
+    },
+    {
+      "uri": "/fixture/graph",
+      "digest": "sha256:26ca225e7fac82e639c23ddc6b742e6ea2c2fa1587689dd573e29512f957425c",
+      "size_bytes": 7611728,
+      "mount_path": ""
+    }
+  ],
+  "roles": [
+    "FullModel"
+  ],
+  "configuration": {}
+}

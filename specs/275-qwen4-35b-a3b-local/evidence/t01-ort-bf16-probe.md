@@ -880,3 +880,15 @@ ONNX_SOURCE 支持 SOURCE binding。这是新的 DI 接口工作，尚未实现�
 
 未验证：`ndnsf-di cluster check` 不接受 local profile 字段；`validate` 因运行环境
 state-root/OpenSSL 问题未执行。profile 标记 `DRAFT_NOT_RUNNABLE`，不是部署证据。
+
+## Toy deployment definition 验证（2026-12-04）
+
+用 `/tmp/qwen4lab` Python + `PYTHONPATH` 绕过系统 OpenSSL 导入问题，调用
+`ndnsf_distributed_inference.ops.cli validate`：
+
+- DeploymentDefinition（deploymentId/modelId/artifacts/roles）通过；
+- 返回 digest：
+  `sha256:93e5de420a27e53b534c18a94cfeb935c3478c1e117074de89d511a7a468557f`。
+
+这是 **deployment definition 层**的验证，不是 `cluster check`、不是 MiniNDN 启动，
+也不是两轮执行；catalog/graph 仍是 4 层 stateful fixture。
