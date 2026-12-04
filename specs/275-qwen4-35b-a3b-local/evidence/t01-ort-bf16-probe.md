@@ -1692,9 +1692,17 @@ wire bytes，以及双向各 160 个部分量对象、各 304,964 wire bytes。�
 graph、catalog、部署、推理和回放均加入同一 200 GB 预算的阶段收据。缩小权重运行退出后清理
 86,140,801 B，证据保存在同一结果根目录。
 
+用同一个安装版 `MiniNdnFacility` 和拓扑核对两跳延迟。`tc` 显示 `netem 249us`，两方向各 12 个
+ICMP 往返均返回，平均 1.277／1.195 ms，最小 1.079／1.109 ms。仅在本次隔离的路由器网络空间启用
+IP 转发，4 个空间均自然退出。原始命令与结果见 `probe-two-provider-topology-rtt.py` 和
+`two-provider-topology-rtt-qualified.log`。此前探针停在临时目录归属和 Mininet 命令参数检查，均未测得 RTT。
+
 官方文件头提供的权重范围按编译后实际消费者复核。各角色的外置权重为 FULL `111,036,131,584 B`、
 PP2 `76,015,350,912 + 35,020,780,672 B`、EP2 `78,823,876,864 + 76,774,938,880 B`。
 这些数不含图内常量、session、激活及其他进程，用于复核正式运行前的物料预算。
+实尺稀疏 EP2 的原生 catalog 校验在 25 分钟诊断时限结束，峰值 304,564 KiB RSS，无块设备读入，
+退出码 124。保留 `real-extent-ep2-catalog.time`，使用安装版目录自身的两小时校验时限在同机 200 GB
+cgroup 内复查。固定时限、退出码和资源边界均只描述稀疏结构探针。
 
 兼容性检查发现旧 Qwen3 PP 目录省略 `publication` 时，renderer 对 `stored_part_material_bytes` 的读取
 会提前失败。对照 `origin/KVCache@8027f6c6`，该分支没有对应的部署入口。当前实现只沿用目录实际声明的

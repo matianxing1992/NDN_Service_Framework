@@ -45,7 +45,7 @@ Toy 的固定形状见[执行契约](contracts/execution.md#qwen4-toy-形状)。
 - **FR-3 · 可区分的 PP 和 EP。** PP 切点暂定 20，两个 Provider 负责不相交的 20 层。
   EP2 把 256 个 routed experts 分为 `[0,128)` 和 `[128,256)` 两半；两 rank 对同一 top-8
   路由只计算本 rank 拥有的专家，使用既有 `CALL_SUBGRAPH`、`TENSOR_PARTIAL` 和 `SUM`。
-  计算按本地专家聚合同批 token，路由系数在全局选中集合上归一化。没有本地命中的 rank 发出有效零部分量。
+  每个 token 的路由系数在全局选中集合上归一化。没有本地命中的 rank 发出有效零部分量。
   PLE、HC、attention 与 router 各 rank 独立执行。shared expert 和残差在每份本地完整结果中各加一次。
   跨层状态与跨节点消息的配对见 [EP2](contracts/execution.md#ep2)。
 - **FR-4 · 使用既有会话。** 用现有 Request／ACK／Selection、placement、generation lineage、
@@ -60,6 +60,6 @@ Toy 的固定形状见[执行契约](contracts/execution.md#qwen4-toy-形状)。
 | SC-2 · PP2 | MiniNDN 两个 Provider 实际计算各自的层和状态。逐轮校验 20 层切点的四流激活、token／位置和实际 Named Data 生产消费，匹配同权重参考。 |
 | SC-3 · EP2 | 每个执行 epoch 的 40 个逻辑 MoE SUM 都消费两个经验证的 rank 部分量。逐层核对全局 top-8、实际执行的本地专家 ID、各 rank 部分量及规约结果。验收输入覆盖两 rank 都实际计算的路径；Toy 有独立用例覆盖某一 rank 无本地命中的有效零贡献。rank0 为唯一词表输出者，逐步输出匹配同权重 FULL。 |
 | SC-4 · 第二轮、失败与退出 | 每个布局两轮用户请求与各轮 decode 全部匹配，第二轮能证明同角色 lineage 接续。覆盖取消后迟到片段、缺失或错 rank 的部分量、状态接续失败和关闭后的零残留。模型 Repo 读写为零。 |
-| SC-5 · 测量和隔离 | 用同机、同精度、同线程总预算的 FULL 作为基线，分别报告准备、TTFT、decode 和数据交付。制备及各布局的同机进程组峰值均按内存预算验收，NVMe 读量和跨角色 wire bytes 可对账。Qwen3 dense 的 PP／TP 及 Wan 代表性生产入口维持原输出与后端。 |
+| SC-5 · 测量和隔离 | 用同机、同精度、同线程总预算的 FULL 作为基线，分别报告准备、TTFT、decode 和数据交付。制备及各布局的同机进程组峰值均按内存预算验收，记录实际块设备读量与设备标识，核对跨角色 wire bytes。Qwen3 dense 的 PP／TP 及 Wan 代表性生产入口维持原输出与后端。 |
 
 [实施计划](plan.md) · [执行契约](contracts/execution.md) · [任务状态](tasks.md)

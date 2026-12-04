@@ -236,7 +236,7 @@ request/attempt/epoch/prefix 谱系绑定，dtype 和 shape 在角色准入时�
 | --- | --- | --- | --- |
 | `NativeRequestCatalog::load`／`qwen4::bindQwen4ExpertPlan`／`NativeRequestPreparation` | 解析源图、角色、步骤和状态绑定 | `ONNX_SOURCE`、`adapter=qwen4` 和显式 V2 step/edge 模板进入 Qwen4 EP 准入。核对源图 CALL 边界、每层双向 SUM、局部专家轴和状态归属，再由通用角色准备和 entry 抽取使用封存的图坐标。当前以实际 ONNX 源图验证专家配置字节。 | 重叠/漏专家、错端口、状态或身份 |
 | `NativeOnnxRecipeAssembler`／`NativeCanonicalOnnxAssembler` | 生成角色子图和认证材料 | 按 rank 绑定 BF16 专家轴字节区间及每层 initializer。仅保留本地范围的外置数据，PLE 按大文件合并逻辑 shard，逐段维护摘要。 | 外部文件数、offset、digest、非本地专家范围 |
-| `MoeExpertPartialBf16LocalKernel`／`qwen4MoeExpertPartialBf16Local` | 从真实 `[T,H]` 读 T，以 ORT 张量视图直接读取命中专家的 BF16 | 保留全局 router 的 256 个输出，按全局 ID 过滤后索引本地专家。当前覆盖双 token prefill 和零贡献，后续以正式图验证 FULL／PP 的全专家调用及多 token 聚合。 | config 长度、越界 ID、形状/范围/预算错 |
+| `MoeExpertPartialBf16LocalKernel`／`qwen4MoeExpertPartialBf16Local` | 从真实 `[T,H]` 读 T，以 ORT 张量视图直接读取命中专家的 BF16 | 保留全局 router 的 256 个输出，逐 token 按全局 ID 过滤后索引本地专家。缩小权重覆盖多 token prefill 和零贡献，正式候选仍需验证三种布局。 | config 长度、越界 ID、形状/范围/预算错 |
 | `OnnxRuntimeModelRunner`／`makeSessionOptions` | session、custom op、显式海量 initializer 和状态 I/O | 校验已安装库和摘要，验证 EP 每角色只打开本地专家范围，测量 BF16 载入/预打包与工作区。保持 GDN、QSA 和 PLE 的逐层 I/O。 | ORT 无核、库/SHA 不匹配、状态 shape/dtype、会话预算 |
 | `NativeV3Placement`／`NativePlanProjectionBuilder` | 选择角色并绑定计划 | 沿用角色 ACK/Selection。把专家范围的物料承诺与 rank 绑定，投影两份同层 SUM slot，保持现有 `TENSOR_PARTIAL` wire。 | 未授权角色、错 rank 或消费者端口 |
 | `ProviderRoleWorker::admitFetchedStepInput`／`sumTensorBundleViews`／`NativeEpochCoordinator` | 验证对端 Data、计算 SUM 并推进 epoch | 用现有 Data/lineage 校验和经过封存的两个 slot，生产验证放在归约前，覆盖本地及远端值。归约后调用本地 APPLY。复用 `sumTensorBundleViews`，数学夹具 helper 不承担协议 admission。 | 重复/错误/迟到部分量、期限、非法输出 shape |

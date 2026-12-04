@@ -49,7 +49,7 @@ q4_lite 不进入本 Spec。
 | 框架 | MoE 路径 | 本 Spec 的取舍 |
 | --- | --- | --- |
 | [vLLM](https://docs.vllm.ai/en/stable/serving/expert_parallel_deployment/) | 完整专家分布在 EP ranks。常规后端用 all-gather/reduce-scatter，另有针对 prefill 和 decode 的 DeepEP 后端。EPLB 根据路由负载迁移或复制专家。 | 借鉴专家范围与执行/收发解耦。我们两个 rank 消费同一批 token，已有部分量 SUM 足够。先固定专家归属，记录每层各 rank 的 token-expert 命中和空 rank 次数。 |
-| [SGLang](https://github.com/sgl-project/sglang/blob/main/docs/docs/advanced_features/expert_parallelism.mdx) · [DeepEP](https://github.com/deepseek-ai/DeepEP) | 按路由分发 token，按专家分组算 GEMM，再把结果合回 token。Prefill 偏吞吐，decode 偏延迟；共享专家计算可与通信重叠。SGLang 也有基于归约的 EP 路径。 | 用同一逻辑路由，先在本地按专家聚合 prefill token，decode 只供给命中权重。真实测量 `SUM` 等待后，再决定是否用现有调度重叠可独立的 shared expert。 |
+| [SGLang](https://github.com/sgl-project/sglang/blob/main/docs/docs/advanced_features/expert_parallelism.mdx) · [DeepEP](https://github.com/deepseek-ai/DeepEP) | 按路由分发 token，按专家分组算 GEMM，再把结果合回 token。Prefill 偏吞吐，decode 偏延迟；共享专家计算可与通信重叠。SGLang 也有基于归约的 EP 路径。 | 当前 CPU 算子对每个 token 只读取本 rank 命中的权重。按专家聚合 prefill token 与重叠 shared expert 都留待真实计算和 `SUM` 等待数据支持后再评估。 |
 | [DeepSpeed-MoE](https://www.deepspeed.ai/tutorials/mixture-of-experts-inference/) | 专家按 EP 分配，专家内切片和非专家层的 TP 可按部署需要另行组合。 | 为 Qwen4 选择完整专家的静态 EP2。专家内 TP、动态 all-to-all 和 EP＋PP 留待本次资格之后按实测收益决定。 |
 | [Strata](https://github.com/Niko1221/Strata/blob/781d7d55abe30e99eb9394a8601f68536cf99f6c/docs/QWEN36.md) · [Qwen4 社区实现](https://github.com/Niko1221/Strata/pull/7798) | 借助按专家聚合、RAM/设备分级驻留、trunk/PLE 分离供数降低大权重搬运。 | 在 ONNX CPU 同样按已选专家和 PLE 行供数。保留原 BF16 权重和全部 top-8，使用同权重 CPU FULL 比较。 |
 
@@ -90,7 +90,8 @@ EP2 是本地 MoE 分布式功能的验收路径。它节省每个 rank 的专�
 先检查该产物。Toy 的 ONNX、物料、tokenizer、参考数据和信任材料都由仓库输入本机生成；
 测试信任锚、Authority 和 source-cache 也在同一工作区。35B 使用已准备的本机缓存，历史
 Tiger／PyTorch 结果只作为归档参考。
-以 1 Gbit/s、每条接入链路 0.25 ms 为配置目标，实测两角色 RTT 并保留参数与拓扑。给 NFD 及宿主
+以 1 Gbit/s、每条接入链路 0.25 ms 为配置目标，记录双向两跳 ICMP RTT 和生效的 qdisc 参数。
+实际推理的数据交付时延从原生的请求和准入统计读取。给 NFD 及宿主
 留核，三种布局固定同一 Provider 核心配额。正式计时采用两个独立物理核对应的逻辑 CPU，FULL
 使用两核配额，PP2/EP2 各 Provider 固定一核，Requester 共用同一第三核配置。每个 ORT CALL
 当前维持单线程，记录配置配额与实际进程 CPU，避免把 CPU affinity 的核数当作算子并行度。
@@ -129,6 +130,6 @@ PP2/EP2 的唯一参考，不能拿历史 full 35B 数据替代。
 
 ## 设计复审结果
 
-三种布局共享一份权重语义和一套 CPU 算子。BF16 本地专家和逐 query QSA mask 已有局部证据。
-下一步是让有状态 EP 角色计划消费本地专家视图，并接通层图与本机部署。
-最重布局的 157.65 GB 权重估算以实际的 rank-local 闭包为前提。T03 对实际装载字节和 200 GB 峰值复核。
+三种布局共享一份权重语义和一套 CPU 算子。有状态 EP 角色计划消费各自的本地专家视图，已用缩小权重
+验证逐层路由、规约及两轮接续。最重布局的 157.65 GB 权重估算以 rank-local 闭包为前提。T03 对实际
+装载字节和 200 GB 峰值复核。
