@@ -231,3 +231,8 @@ GatedDelta T=2 maxabs 7.45e-9；Attention T=2 maxabs 5.59e-9（恒等 RoPE）；
 ### 2026-12-04 QSA mask T=16
 
 QsaSelectRopeMask 与 PyTorch mask 0 mismatch（修正测试 key_norm 权重后）。
+
+
+### 2026-12-04 attention mask
+
+Attention [T,T] mask 与 PyTorch 对比 5.59e-9；QSA mask 尚未自动接入 layer 图。

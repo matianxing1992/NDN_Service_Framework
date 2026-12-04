@@ -1054,3 +1054,12 @@ T=16 仍有差异（tail/selected block 行不一致），QSA prefill 仍未通�
 
 因此 QSA prefill 的逐 query 因果选择已通过；Attention 侧还需接上该 mask 做完整
 QSA prefill 数值对比。
+
+## Attention 选择 mask 数值通过（2026-12-04）
+
+Attention custom op 接受 `[T,T]` 选择 mask 后，T=2、逐 query 不同可见集合：
+
+- 与 PyTorch 同 mask attention 对比 maxabs `5.59e-9`，通过。
+
+结合 QSA mask T=16 0 mismatch，QSA prefill 的 mask 选择与 attention 消费路径已通；
+还缺把 QSA 输出 mask 自动接入 Qwen4 layer 图。
