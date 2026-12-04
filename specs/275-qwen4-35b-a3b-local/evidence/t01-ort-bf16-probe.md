@@ -952,3 +952,14 @@ tiny Qwen4 GDN T=2 prefill 与 PyTorch 对比：
 - maxabs `7.45e-9`，通过。
 
 Attention 的 T>1 prefill 和逐 token M-RoPE 尚未改；D1 仅 GDN 部分完成。
+
+## Attention prefill T>1（2026-12-04）
+
+`AttentionKernel` 改为按 hidden 元素数推断 tokens，逐 token decode 并接续 KV state；
+输出 `[T,hidden]`。
+
+tiny Qwen4 layer3 attention、T=2 prefill、因果 mask、恒等 RoPE：
+
+- PyTorch vs custom op maxabs `5.59e-9`，通过。
+
+逐 token M-RoPE（每个位置不同 cos/sin）仍未在图输入中表达；当前测试用恒等 RoPE。

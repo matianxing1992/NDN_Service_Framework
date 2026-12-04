@@ -187,3 +187,9 @@ tensor_parallel ONNX 布局。实现仍需 expert-range partial/role plan。
 ### 2026-12-04 EP2 expert partial
 
 新增 MoeExpertPartial，按 expert range 输出 partial；native 与 full routed 一致。
+
+
+### 2026-12-04 prefill T>1
+
+GatedDelta T=2 maxabs 7.45e-9；Attention T=2 maxabs 5.59e-9（恒等 RoPE）；
+逐 token M-RoPE 仍待接入。

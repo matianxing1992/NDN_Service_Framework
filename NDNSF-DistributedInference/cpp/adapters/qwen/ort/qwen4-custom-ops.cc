@@ -528,20 +528,29 @@ struct AttentionKernel
       selected.assign(data, data + selectedCount);
     }
     const auto* hiddenData = ctx.GetInput(0).GetTensorData<float>();
-    const auto result = ndnsf::di::qwen4::qwen4AttentionStep(
-      std::vector<float>(hiddenData, hiddenData + hiddenSize), weights, state, hiddenSize,
-      heads, kvHeads, headDim, cos, sin, selected);
-    std::vector<std::int64_t> outputShape{hiddenSize};
+    const auto elementCount = ctx.GetInput(0).GetTensorTypeAndShapeInfo().GetElementCount();
+    if (hiddenSize <= 0 || elementCount == 0 || elementCount % hiddenSize != 0)
+      throw std::runtime_error("Qwen4Attention hidden size");
+    const auto tokens = static_cast<std::int64_t>(elementCount / hiddenSize);
+    std::vector<float> allOutputs(static_cast<std::size_t>(tokens * hiddenSize));
+    for (std::int64_t token = 0; token < tokens; ++token) {
+      const auto* offset = hiddenData + token * hiddenSize;
+      const auto result = ndnsf::di::qwen4::qwen4AttentionStep(
+        std::vector<float>(offset, offset + hiddenSize), weights, state, hiddenSize,
+        heads, kvHeads, headDim, cos, sin, selected);
+      std::copy(result.output.begin(), result.output.end(),
+                allOutputs.begin() + token * hiddenSize);
+      state = result.state;
+    }
+    std::vector<std::int64_t> outputShape{tokens, hiddenSize};
     auto output = ctx.GetOutput(0, outputShape);
-    std::copy(result.output.begin(), result.output.end(), output.GetTensorMutableData<float>());
-    const auto tokens = static_cast<std::int64_t>(result.state.keys.size() / kvWidth);
-    std::vector<std::int64_t> keyShape{tokens, kvWidth};
+    std::copy(allOutputs.begin(), allOutputs.end(), output.GetTensorMutableData<float>());
+    const auto cachedTokens = static_cast<std::int64_t>(state.keys.size() / kvWidth);
+    std::vector<std::int64_t> keyShape{cachedTokens, kvWidth};
     auto keys = ctx.GetOutput(1, keyShape);
-    std::copy(result.state.keys.begin(), result.state.keys.end(),
-              keys.GetTensorMutableData<float>());
+    std::copy(state.keys.begin(), state.keys.end(), keys.GetTensorMutableData<float>());
     auto values = ctx.GetOutput(2, keyShape);
-    std::copy(result.state.values.begin(), result.state.values.end(),
-              values.GetTensorMutableData<float>());
+    std::copy(state.values.begin(), state.values.end(), values.GetTensorMutableData<float>());
   }
 };
 
