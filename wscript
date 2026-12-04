@@ -1431,6 +1431,13 @@ def build(bld):
                         'NDN_CXX NDN_SVS BOOST NAC-ABE NDNSD OPENSSL DL',
                     cxxflags=['-std=c++17'], rpath=[bld.env.LIBDIR],
                     linkflags=['-Wl,-rpath,$ORIGIN/../lib'], install_path='${BINDIR}')
+        if bld.env.HAVE_ONNXRUNTIME_CPP:
+            bld.program(name='ndnsf-di-qwen4-catalog', target='ndnsf-di-qwen4-catalog',
+                        source=['NDNSF-DistributedInference/cpp/tools/ndnsf-di-qwen4-catalog.cpp'],
+                        includes=['.'], use='ndnsf-distributed-inference ndn-service-framework '
+                            'NDN_CXX NDN_SVS BOOST NAC-ABE NDNSD OPENSSL DL ONNX PROTOBUF',
+                        cxxflags=['-std=c++17'], rpath=[bld.env.LIBDIR],
+                        linkflags=['-Wl,-rpath,$ORIGIN/../lib'], install_path='${BINDIR}')
         if bld.env.HAVE_GGML_CPU_EXPERT:
             bld.program(name='ndnsf-di-gguf-expert-probe', target='ndnsf-di-gguf-expert-probe',
                         source=['NDNSF-DistributedInference/cpp/tools/ndnsf-di-gguf-expert-probe.cpp'],

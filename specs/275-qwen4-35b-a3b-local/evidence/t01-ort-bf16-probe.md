@@ -1548,3 +1548,35 @@ custom-op 库为 `f271fbffd1cfb95fb77965ce13b46829107321734427b78bac9d8d19b5e6c9
 合成物料由编译器要求的张量名称和维度生成，用于核查图结构和执行链。正式目录仍需由官方
 索引、tokenizer 和真实 sidecar 封存。合成 sidecar 比账面文本权重少 280 B，待以真实索引
 检查这些剩余字段与 PLE 配置推导是否一致。本机完整官方 shard 仍为 `0/33`。
+
+### T01 FULL 目录封存
+
+Waf 安装的 `ndnsf-di-qwen4-catalog` 从 checkout 外读取实际编译图回执和已封存资产清单。
+新入口与原测试工具共用 `buildQwen4OnnxLayout`。原有 FULL、PP2、EP2 的测试目录逐字节
+一致，后两者仍为两段三条边、240 步 82 条边。最终安装工具 SHA-256 为
+`2888760573ff9b09a3f3b36a85ccbfaa354fc2736c4c8ab537f91fddc83662d3`，缩小权重
+FULL 目录 SHA-256 为 `e37c72b2062e70773eca55412fef73dbbe4cbb612b0dff53915d4dd4a28121b2`。
+
+初次检查按外置文件大小估算角色权重，原生封存拒绝了遗漏的小型内联 initializer。改用
+实际角色消费的 initializer 字节数后，两种偏移的探针均得到 19,190,309 B：
+
+| 外置权重 | 逻辑字节 | 首个范围偏移 B | 封存 wall s | 峰值 RSS KiB |
+| --- | ---: | ---: | ---: | ---: |
+| 缩小权重 | 19,183,408 | 0 | 1.10 | 77,876 |
+| 同权重加稀疏前缀 | 4,314,154,800 | 4,294,971,392 | 18.51 | 77,136 |
+
+后者与前者的 canonical graph 摘要、状态端口和角色消费字节一致。原生入口拒绝了
+同样长度的改值 sidecar、已重新摘要的同形状态交换和附加非状态端口。部署生成器在
+`--plan` 阶段拒绝了替换 tokenizer 后重新封存的资产清单，错误为
+`DEPLOYMENT_CATALOG_ASSET_IDENTITY_MISMATCH: model_manifest_digest`，未生成工作目录。
+专用 venv 的部署准备及配置回归共 1,048 项通过，耗时 165.17 s。
+
+原生目录通过已安装的部署生成器和 MiniNDN 同一 Provider 两轮测试。最终配置 SHA-256 为
+`254eae662cdeb517900211f62430ff3b5c9b61ed0f592e5d9f6383c46bc435e1`，source-cache
+提供模型。两轮各生成 3 个 token，第二轮状态命中，旧前缀重算为零。Requester wall 为
+6938.495／426.459 ms，CPU 为 317.480／166.565 ms。744 个 Provider 采集张量通过全历史
+重放，最大绝对误差 `9.08971e-07`。两次本机运行各 12 项自然退出。清理受管运行目录及
+拒绝和偏移探针中的大文件。命令日志、配置收据和清理记录在 `results/spec275-native-catalog.SkbfbvuL/`。
+
+封存与部署验证使用缩小权重。本机完整官方 shard 仍为 `0/33`，正式 tokenizer、资产清单、
+以及真实 35B CPU 的 FULL、PP2、EP2 推理仍待验收。

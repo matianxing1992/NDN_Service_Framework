@@ -74,7 +74,8 @@ def write_weights(compiler, config, directory, small):
     else:
         # The full-size sparse test supplies geometry only. Leave its source digest unqualified.
         digest = "0" * 64
-    receipt = dict(revision=api["REVISION"], files={
+    revision = "spec275-compiled-fixture-v1" if small else api["REVISION"]
+    receipt = dict(revision=revision, files={
         "canonicalWeights": dict(path=destination.name, bytes=extent, sha256=digest),
         "initializerTable": dict(path="initializers.pb", bytes=len(table_bytes),
                                  sha256=hashlib.sha256(table_bytes).hexdigest()),

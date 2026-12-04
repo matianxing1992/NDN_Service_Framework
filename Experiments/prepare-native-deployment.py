@@ -349,6 +349,21 @@ def load_explicit_inputs(path, schema):
     return path, profile, recipe, catalog, options
 
 
+def verify_sealed_catalog_assets(catalog, recipe, profile, asset_manifest):
+    if catalog.get("model", {}).get("adapter", {}).get("abi") != "qwen4-onnxruntime-cpu-v1":
+        return
+    graph, weights = recipe["files"]["canonicalGraph"], recipe["files"]["canonicalWeights"]
+    pinned = {
+        "model_manifest_digest": "sha256:" + file_digest(asset_manifest),
+        "digest": "sha256:" + graph["sha256"], "bytes": graph["bytes"],
+        "initializer_digest": "sha256:" + weights["sha256"], "initializer_bytes": weights["bytes"],
+        "canonical_graph_digest": profile["canonicalGraphIdentity"],
+    }
+    for field, value in pinned.items():
+        if catalog["source"].get(field) != value:
+            raise ValueError("DEPLOYMENT_CATALOG_ASSET_IDENTITY_MISMATCH: " + field)
+
+
 def load_explicit_profile(path):
     """Load committed host inputs; native code owns plan and tensor admission."""
     path, profile, recipe, catalog, options = load_explicit_inputs(
@@ -2031,6 +2046,8 @@ def main(argv=None):
                 "stored_part_material_bytes" in catalog.get("publication", {})):
             raise ValueError("DEPLOYMENT_MULTIPART_REQUIRES_PUBLISH_STORED_PREPARATION")
         assets = validate_manifest(args.asset_manifest, recipe)
+        if explicit_inputs is not None:
+            verify_sealed_catalog_assets(catalog, recipe, profile, args.asset_manifest)
         if (local_projection is not None and
                 catalog["model"].get("adapter", {}).get("name") == "qwen4"):
             library = prefix / "lib/libndnsf-qwen4-custom-ops.so"

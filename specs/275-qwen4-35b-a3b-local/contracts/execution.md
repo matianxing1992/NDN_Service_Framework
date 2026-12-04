@@ -175,6 +175,22 @@ shape-independent，shape 分析只读取表的维度。正式资产身份仍由
 正式 PLE 表固定为 `[160003584,128]`，短表在图制备时拒绝。PLE 分段使用 `248044`，
 正式生成配置从冻结的 `generation_config.json` 绑定停止 token `[248046,248044]`。
 
+安装工具 `ndnsf-di-qwen4-catalog ASSET-MANIFEST.json GRAPH-RECEIPT.json REQUESTER-PREFIX`
+从与资产 manifest 同目录的 graph、外置权重、layout 和 tokenizer 生成 FULL 目录。
+图制备回执承诺 layout 的文件名、字节数和摘要。原生入口用范围读取器验证外置权重，
+根据实际图节点及端口建立一个 V2 `CALL_SUBGRAPH`。它验证 40 层覆盖、92 组原名
+与 `.next` 对应的状态，以及唯一的非状态输入 `input_ids:int64[1,seq]` 和输出
+`logits:float32[seq,vocab]`，再由 `NativeRequestCatalog::load` 验证并封存。
+`model_name` 使用 manifest 的 `repository`，部署 profile 的 `model.repository` 使用同一值，
+`model.name` 可用本机资产名。部署制备在写入前核对 catalog 与已验资产的 manifest 摘要、
+图与权重摘要及字节数和 canonical graph 摘要，随后绑定本次部署的实际 Producer 名称和路径。
+
+目录按图和外置文件长度计算 `max_source_bytes=S`，并为装配元数据留出
+`max_assembled_bytes=A=S+128 MiB`。正式 profile 的 `artifactCacheMaxMiB` 至少覆盖
+`ceil((S+A+65536)/2^20)`。Requester 的 `maxPreparedBytes` 至少覆盖
+`2S+A`、两份配置及 256 KiB。111 GB 权重下两项分别约为 222 GB 和 333 GB。
+这些是缓存准入计数，200 GB 运行内存预算由进程组峰值另行验收。
+
 `NativeFilesystemArtifactPublisher::publish` 在生成本机物料回执前校验记录总数。
 `prepareNativeCanonicalOnnxRole` 通过已选角色的物料名和 Provider 配置选择文件缓存读取器，
 核对回执的名称、内容摘要及模型身份后，以 `FILESYSTEM` 调用 `parseNativeCanonicalMaterialReceipt`。

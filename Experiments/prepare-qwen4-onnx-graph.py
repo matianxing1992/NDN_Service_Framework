@@ -370,10 +370,15 @@ def export(config, weights, receipt, output, *, ple_rows=FULL_PLE_ROWS):
         graph = output / "stack-full.onnx"
         onnx.save_model(model, graph)
         onnx.checker.check_model(graph)
-        (output / "stack-full.layout.json").write_text(json.dumps(layout, indent=2) + "\n")
-        return {"graph": {"path": graph.name, "bytes": graph.stat().st_size, "sha256": file_digest(graph)},
+        layout_path = output / "stack-full.layout.json"
+        layout_path.write_text(json.dumps(layout, indent=2) + "\n")
+
+        def file_row(path):
+            return {"path": path.name, "bytes": path.stat().st_size, "sha256": file_digest(path)}
+
+        return {"graph": file_row(graph), "layout": file_row(layout_path),
                 "layers": layout["layers"], "states": len(layout["state_pairs"][0]),
-                "weights": weight_row}
+                "revision": receipt["revision"], "weights": weight_row}
     except BaseException:
         shutil.rmtree(output)
         raise

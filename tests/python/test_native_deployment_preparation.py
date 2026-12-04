@@ -646,6 +646,38 @@ def test_qwen4_local_profile_uses_the_source_bound_v2_role_cover(tmp_path, exper
         prepare.load_local_profile(target)
 
 
+def test_sealed_qwen4_catalog_rejects_a_reissued_tokenizer_manifest(tmp_path):
+    from model_assets import file_digest, sealed_manifest
+
+    def row(name, value):
+        path = tmp_path / name
+        path.write_bytes(value)
+        return dict(path=name, bytes=len(value), sha256=file_digest(path))
+
+    graph = row("model.onnx", b"graph")
+    weights = row("weights.data", b"weights")
+    tokenizer = row("tokenizer.json", b"frozen vocabulary")
+    recipe = dict(assetId="local-qwen4", repository="Qwen/frozen", revision="frozen",
+                  recipeVersion=1, license={}, toolVersions={}, transforms=[],
+                  modelContract={},
+                  files=dict(canonicalGraph=graph, canonicalWeights=weights, tokenizer=tokenizer))
+    manifest = tmp_path / "asset-manifest.json"
+    manifest.write_text(json.dumps(sealed_manifest(recipe)))
+    profile = dict(canonicalGraphIdentity="sha256:" + "1" * 64)
+    catalog = dict(model=dict(adapter=dict(abi="qwen4-onnxruntime-cpu-v1")), source=dict(
+        model_manifest_digest="sha256:" + file_digest(manifest),
+        digest="sha256:" + graph["sha256"], bytes=graph["bytes"],
+        initializer_digest="sha256:" + weights["sha256"], initializer_bytes=weights["bytes"],
+        canonical_graph_digest=profile["canonicalGraphIdentity"]))
+    prepare.validate_manifest(manifest, recipe)
+    prepare.verify_sealed_catalog_assets(catalog, recipe, profile, manifest)
+    recipe["files"]["tokenizer"] = row("tokenizer.json", b"another vocabulary")
+    manifest.write_text(json.dumps(sealed_manifest(recipe)))
+    prepare.validate_manifest(manifest, recipe)
+    with pytest.raises(ValueError, match="DEPLOYMENT_CATALOG_ASSET_IDENTITY_MISMATCH: model_manifest_digest"):
+        prepare.verify_sealed_catalog_assets(catalog, recipe, profile, manifest)
+
+
 class SingleNodeSlurmProjectionTest(LocalProfilePlanEntryTest):
     """One allocation node, two Providers on distinct allocation GPUs."""
 
