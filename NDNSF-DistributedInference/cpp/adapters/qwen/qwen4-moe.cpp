@@ -109,4 +109,27 @@ qwen4MoePartial(const std::vector<float>& hidden, const MoeRouting& routing,
   return output;
 }
 
+MoeChannelRange
+qwen4MoeChannelRange(std::int64_t rank, std::int64_t ranks, std::int64_t intermediate)
+{
+  if (rank < 0 || ranks <= 0 || rank >= ranks || intermediate <= 0 ||
+      intermediate % ranks != 0)
+    throw std::invalid_argument("QWEN4_MOE_CHANNEL_RANGE");
+  const auto width = intermediate / ranks;
+  return {rank * width, (rank + 1) * width};
+}
+
+std::vector<float>
+qwen4MoeSum(const std::vector<std::vector<float>>& partials, std::size_t elements)
+{
+  if (partials.empty() || elements == 0)
+    throw std::invalid_argument("QWEN4_MOE_SUM");
+  std::vector<float> output(elements, 0.0F);
+  for (const auto& partial : partials) {
+    if (partial.size() != elements) throw std::invalid_argument("QWEN4_MOE_SUM_SHAPE");
+    for (std::size_t index = 0; index < elements; ++index) output[index] += partial[index];
+  }
+  return output;
+}
+
 } // namespace ndnsf::di::qwen4

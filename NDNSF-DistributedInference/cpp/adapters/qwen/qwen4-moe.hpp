@@ -25,6 +25,20 @@ qwen4MoePartial(const std::vector<float>& hidden, const MoeRouting& routing,
                 std::int64_t topK, const std::vector<float>& gateUp,
                 const std::vector<float>& down, std::int64_t lo, std::int64_t hi);
 
+struct MoeChannelRange
+{
+  std::int64_t lo = 0;
+  std::int64_t hi = 0;
+};
+
+/** Split 512 intermediate channels evenly across ranks. */
+MoeChannelRange
+qwen4MoeChannelRange(std::int64_t rank, std::int64_t ranks, std::int64_t intermediate);
+
+/** Sum the rank partials in rank order with a fixed element count. */
+std::vector<float>
+qwen4MoeSum(const std::vector<std::vector<float>>& partials, std::size_t elements);
+
 } // namespace ndnsf::di::qwen4
 
 #endif

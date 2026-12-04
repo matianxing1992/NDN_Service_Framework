@@ -1205,6 +1205,14 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
   BOOST_CHECK_THROW(qwen4::qwen4MoePartial({1.0F, 0.0F}, partialRouting,
                                            1, 2, 2, 1, gateUp, down, 1, 1),
                     std::invalid_argument);
+  const auto range0 = qwen4::qwen4MoeChannelRange(0, 2, 512);
+  BOOST_CHECK_EQUAL(range0.lo, 0); BOOST_CHECK_EQUAL(range0.hi, 256);
+  const auto range1 = qwen4::qwen4MoeChannelRange(1, 2, 512);
+  BOOST_CHECK_EQUAL(range1.lo, 256); BOOST_CHECK_EQUAL(range1.hi, 512);
+  BOOST_CHECK_THROW(qwen4::qwen4MoeChannelRange(2, 2, 512), std::invalid_argument);
+  const auto summed = qwen4::qwen4MoeSum({{1, 2, 3}, {4, 5, 6}}, 3);
+  BOOST_CHECK(summed == std::vector<float>({5, 7, 9}));
+  BOOST_CHECK_THROW(qwen4::qwen4MoeSum({{1, 2}}, 3), std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_CASE(ExternalBf16RowsRequireCastBeforeCpuMatMul)

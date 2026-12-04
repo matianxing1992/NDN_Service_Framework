@@ -134,3 +134,11 @@ partial 和 SUM 尚未接入。
 `down[:,lo:hi] · (SiLU(gate)·up)`，乘 routing weight 后累加到 `[tokens,hidden]`。
 Native test 用 1 expert/2 hidden/2 intermediate 验证 `[0.7310586,0.7310586]`
 和空范围拒绝；测试通过。TP rank 的 256 通道分片、真实 256 experts 和 SUM 仍待接入。
+
+## TP 通道范围与 partial SUM（2026-12-04）
+
+新增 `qwen4MoeChannelRange`（512 intermediate 均分给 rank）和
+`qwen4MoeSum`（按 rank 顺序逐元素相加，固定元素数）。Native test 验证
+rank0 `[0,256)`、rank1 `[256,512)`、越界 rank 拒绝，以及 `{1,2,3}+{4,5,6}`
+得到 `{5,7,9}` 和 shape 拒绝；测试通过。真实 TP SUM 的 NDN 依赖/序号检查
+仍待接入。
