@@ -1692,6 +1692,12 @@ wire bytes，以及双向各 160 个部分量对象、各 304,964 wire bytes。�
 graph、catalog、部署、推理和回放均加入同一 200 GB 预算的阶段收据。缩小权重运行退出后清理
 86,140,801 B，证据保存在同一结果根目录。
 
+同一 EP2 夹具以 `--cold-weights` 复查部署阶段的页缓存归属。权重 sidecar 原有 19,185,664 B 驻留；
+按文件清理后 `fincore` 确认为 0，随后在本轮 cgroup 的部署阶段实际读取 19,185,664 B。两轮推理和
+传输对账通过，整组峰值 756,973,568 B，限额失败为 0，回收本次运行的 86,140,901 B。
+首次调用选择了缺结束 token 的旧夹具，停在 profile 准入；使用上一轮实际夹具后通过。
+收据见 `cold-metrics-integration-ep2-final/`。
+
 用同一个安装版 `MiniNdnFacility` 和拓扑核对两跳延迟。`tc` 显示 `netem 249us`，两方向各 12 个
 ICMP 往返均返回，平均 1.277／1.195 ms，最小 1.079／1.109 ms。仅在本次隔离的路由器网络空间启用
 IP 转发，4 个空间均自然退出。原始命令与结果见 `probe-two-provider-topology-rtt.py` 和

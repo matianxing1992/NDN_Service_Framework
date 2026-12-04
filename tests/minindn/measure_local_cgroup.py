@@ -3,7 +3,9 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
+import stat
 import subprocess
 import time
 
@@ -35,11 +37,14 @@ def snapshot(group):
     stats = dict(row.split() for row in (memory / "memory.stat").read_text().splitlines())
     host = Path("/proc/meminfo").read_text().splitlines()
     available = next(row.split()[1] for row in host if row.startswith("MemAvailable:"))
-    return dict(steadyNs=time.monotonic_ns(), memoryLimitBytes=int((memory / "memory.limit_in_bytes").read_text()),
-                peakBytes=int((memory / "memory.max_usage_in_bytes").read_text()),
-                rssBytes=int(stats["total_rss"]), fileCacheBytes=int(stats["total_cache"]),
-                memoryLimitEvents=int((memory / "memory.failcnt").read_text()),
-                hostAvailableBytes=int(available) * 1024, blockIoBytes=by_device)
+    return dict(
+        steadyNs=time.monotonic_ns(),
+        memoryLimitBytes=int((memory / "memory.limit_in_bytes").read_text()),
+        peakBytes=int((memory / "memory.max_usage_in_bytes").read_text()),
+        rssBytes=int(stats["total_rss"]), fileCacheBytes=int(stats["total_cache"]),
+        memoryLimitEvents=int((memory / "memory.failcnt").read_text()),
+        hostAvailableBytes=int(available) * 1024, blockIoBytes=by_device,
+    )
 
 
 def delta(before, after):
@@ -54,10 +59,36 @@ def delta(before, after):
     return result
 
 
+def resident_bytes(fd):
+    target = f"/proc/self/fd/{fd}"
+    result = subprocess.run(["fincore", "--json", "--bytes", "-o", "RES", target],
+                            pass_fds=(fd,), capture_output=True, text=True, check=True, timeout=30)
+    return json.loads(result.stdout)["fincore"][0]["res"]
+
+
+def prepare_cold_weights(path):
+    started = time.monotonic()
+    with path.open("rb") as stream:
+        fd = stream.fileno()
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
+            raise ValueError("cold weights require a nonempty regular file")
+        before = resident_bytes(fd)
+        os.fdatasync(fd)
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        after = resident_bytes(fd)
+        if after:
+            raise ValueError(f"could not clear {after} resident bytes from {path}")
+        return dict(path=str(path), sizeBytes=info.st_size,
+                    residentBeforeBytes=before, residentAfterBytes=after,
+                    seconds=time.monotonic() - started)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--memory-limit", type=int, required=True)
+    parser.add_argument("--cold-weights", type=Path)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
@@ -69,14 +100,18 @@ def main():
         if before["memoryLimitBytes"] != args.memory_limit or args.memory_limit <= 0:
             raise ValueError("local phase is outside the requested memory limit")
         with args.output.open("x", encoding="utf-8") as receipt:
+            cold_weights = prepare_cold_weights(args.cold_weights) if args.cold_weights else None
+            if cold_weights is not None:
+                before = snapshot(group)
             return_code = subprocess.run(command, check=False).returncode
             after = snapshot(group)
             json.dump(dict(scope="local-cgroup-v1", returnCode=return_code,
                            seconds=(after["steadyNs"] - before["steadyNs"]) / 1e9,
                            before=before, after=after,
+                           coldWeights=cold_weights,
                            blockIoBytes=delta(before["blockIoBytes"], after["blockIoBytes"])), receipt)
             receipt.write("\n")
-    except (OSError, ValueError) as error:
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
         parser.exit(1, f"{error}\n")
     return return_code if return_code >= 0 else 128 - return_code
 
