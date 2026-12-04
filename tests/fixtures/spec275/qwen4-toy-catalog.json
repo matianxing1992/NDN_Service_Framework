@@ -1,0 +1,72 @@
+{
+  "input_format": "JSON",
+  "max_payload_bytes": 32,
+  "model": {
+    "adapter": {
+      "abi": "qwen-native-onnxruntime-cpu-v1",
+      "backends": [
+        "onnxruntime"
+      ],
+      "deterministic_analysis": true,
+      "graph_inspectable": true,
+      "graph_schema_digest": "sha256:7409e114f09edefedd55363b1eec0192cf9abc04fe9b32e3a893ae15e5221c4a",
+      "input_schema_digest": "sha256:e7b1879a1223f4351d680aea54ce63f97b73d85946583b676925a4962f6d0b7b",
+      "model_formats": [
+        "onnx"
+      ],
+      "name": "qwen",
+      "options_schema_digest": "sha256:0e4a7697ea036c97a78d903d04916ccfc2e827ff1696684c90d9fc7b194c0b31",
+      "precisions": [
+        "float32"
+      ],
+      "result_schema_digest": "sha256:e59a6a3ffa2987f23a8237d377a056d869a8bfef6d7de517c93adb658c51e4df",
+      "split_schema_digest": "sha256:a9c85698b3e9910797580edd576cb657ee0ea7d80f6a628579b105ad359713de",
+      "splittable": true,
+      "state_digest": "sha256:6e7b3c963a0d3921b2ad79b0659bc0180afcd061de1931885c5dc46f549f4f00",
+      "state_schema_digest": "sha256:85be7319532a80fbac1c5e3e8d8e92d4252b4713234260bb329dbfc101d263e5",
+      "tasks": [
+        "text-generation"
+      ],
+      "version": "1"
+    },
+    "content_digest": "sha256:b642e3a49577513399460cbab1d5a4c8ec7f6f22bb551d0ed924fb32a1a73091",
+    "graph_digest": "sha256:e41697fcc01b81a21e4854e2fc462bf42437f9329ae74b8f210bb8e314ac952d",
+    "model_format": "onnx",
+    "model_name": "qwen4-toy",
+    "precision": "float32",
+    "semantics_digest": "sha256:60400c6ddea413570110c8ad3ade876c0040232b3db86646a72e11ee145e8a8e",
+    "source_revision": "toy"
+  },
+  "recipe": {
+    "artifact_profile_digest": "sha256:d0e7fa1df7758fe04b3cdda6836082ef278fe7e247a550b4c4e798070e993478",
+    "assembler_descriptor_digest": "sha256:4fe5b1e60550f7cfa05aff847214d8cfcf1f90ecaaa9c6147fa5ce615a74a57d",
+    "backend_abi": "fixture-abi",
+    "precision": "float32",
+    "quantization": "none",
+    "layout": "NCHW",
+    "padding": "none",
+    "protection_epoch": "fixture-epoch",
+    "max_source_bytes": 8388608,
+    "max_assembled_bytes": 8388608,
+    "max_nodes": 512
+  },
+  "schema": "ndnsf-di-native-request-catalog-v1",
+  "splitter": {
+    "kind": "ONNX_SOURCE",
+    "selection_mode": "full",
+    "roles": [
+      "FullModel"
+    ],
+    "input_ingress_role": "FullModel",
+    "result_egress_role": "FullModel"
+  },
+  "source": {
+    "data_name": "/fixture/qwen4-toy",
+    "digest": "sha256:b642e3a49577513399460cbab1d5a4c8ec7f6f22bb551d0ed924fb32a1a73091",
+    "model_manifest_digest": "sha256:159bbef8f7c7d75629cb13ca955d9d55049fe5fe79fe8636aa932f75c2a2577e",
+    "canonical_graph_digest": "sha256:283e033d73a3bfb7f1bfc74e6feaa2c32ba597b021ee0ee576bf9970c7857593"
+  },
+  "publication": {
+    "artifact_root": "/fixture/artifacts"
+  }
+}

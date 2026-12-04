@@ -139,3 +139,9 @@ initializer payload invalid；需处理空/BF16 initializer。
 
 加入 cut Identity + value_info 后，ONNX_SOURCE component 模式成功加载 Prefix/Suffix
 两角色；TP2 仍被自定义算子 two-rank 布局阻塞。
+
+
+### 2026-12-04 toy catalog 文件
+
+qwen4-toy-catalog.json 通过 NativeRequestCatalog::load（284节点/FullModel），
+测试 RequestCatalogLoadsQwen4ToyCatalogFile 通过；fixture adapter，非生产部署。

@@ -709,3 +709,15 @@ boundary；`NativeRequestCatalog::load` 仍报 `key 'h20c' not found`。
 新图 SHA：`sha256:b642e3a49577513399460cbab1d5a4c8ec7f6f22bb551d0ed924fb32a1a73091`。
 
 TP2 的 `tensor_parallel` 仍报 `unsupported two-rank ONNX operator: HcMix`，尚未实现。
+
+## Qwen4 toy catalog 文件加载通过（2026-12-04）
+
+将 toy catalog 落为文件并通过 `NativeRequestCatalog::load`：
+
+- 284 节点、`FullModel` 角色；
+- 测试 `RequestCatalogLoadsQwen4ToyCatalogFile` 通过；
+- 需要去掉 Qwen3 遗留的 state mapping/quantization 字段，模型 graph digest 使用
+  planning digest `e41697fc…`，source canonical 使用 `283e033d…`。
+
+该 catalog 使用 fixture adapter 身份，只证明结构/身份加载；不是生产 Qwen4 adapter 或
+MiniNDN 部署证据。
