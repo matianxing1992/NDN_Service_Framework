@@ -860,3 +860,12 @@ ONNX_SOURCE 支持 SOURCE binding。这是新的 DI 接口工作，尚未实现�
 
 该改动让 catalog state mapping 对 ONNX_SOURCE 生效；40 层 stateful catalog 仍需用
 同一机制验证，MiniNDN 尚未部署。
+
+## 40 层 stateful catalog 加载（2026-12-04）
+
+用 40 层 stateful 图（49 MB，临时）与从 4 层 catalog 派生的 state mapping：
+
+- `NativeRequestCatalog::load` 成功；
+- 说明新的 ONNX_SOURCE state contract 推导对 40 层状态签名同样有效。
+
+临时测试/49 MB 图未入库；4 层 stateful fixture 保留为可复现回归。
