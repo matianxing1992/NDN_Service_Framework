@@ -578,7 +578,10 @@ RegistryNativeModelRunnerFactory::create(const NativeModelRunnerSpec& spec) cons
       return child;
     };
     const auto resident = spec.metadata.find("residentSession");
-    const bool boundedCudaEntries = canonicalEntries && spec.backend == "onnxruntime-cuda" &&
+    // Stateless roles acquire one child at a time. Keeping every child alive
+    // would pin a cache lease for each entry, even after it produced its output.
+    const bool boundedOnnxEntries = canonicalEntries &&
+      (spec.backend == "onnxruntime-cpu" || spec.backend == "onnxruntime-cuda") &&
       entries.size() > 1 && !spec.protectedResidentUse &&
       (resident == spec.metadata.end() || (resident->second != "1" && resident->second != "true")) &&
       std::all_of(entries.begin(), entries.end(), [] (const auto& entry) {
@@ -592,7 +595,7 @@ RegistryNativeModelRunnerFactory::create(const NativeModelRunnerSpec& spec) cons
           throw std::logic_error("NativeModelRunner backend returned null: " + childSpec.backend);
         return childRunner;
       },
-      makeChild, boundedCudaEntries);
+      makeChild, boundedOnnxEntries);
   }
   else {
     runner = found->second(spec);
