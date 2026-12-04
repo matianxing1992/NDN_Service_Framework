@@ -1179,7 +1179,8 @@ def build(bld):
                       name='ndnsf-qwen4-custom-ops',
                       target='ndnsf-qwen4-custom-ops',
                       source=['NDNSF-DistributedInference/cpp/adapters/qwen/ort/qwen4-custom-ops.cc',
-                              'NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-ple.cpp'],
+                              'NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-ple.cpp',
+                              'NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-hc.cpp'],
                       includes=['.'] + list(bld.env.INCLUDES_ONNXRUNTIME),
                       cxxflags=['-fPIC', '-std=c++17'],
                       install_path='${LIBDIR}')

@@ -3,6 +3,7 @@
 #include <onnxruntime_cxx_api.h>
 
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-ple.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-hc.hpp"
 
 #include <cstdint>
 #include <limits>
@@ -202,6 +203,76 @@ struct PleLayerOp : Ort::CustomOpBase<PleLayerOp, PleLayerKernel>
 private:
   const char* m_provider;
 };
+
+struct HcMixKernel
+{
+  HcMixKernel(const OrtApi&, const OrtKernelInfo*) {}
+
+  void Compute(OrtKernelContext* context) const
+  {
+    Ort::KernelContext ctx(context);
+    const auto hidden = ctx.GetInput(0);
+    const auto config = ctx.GetInput(6);
+    const auto* configData = config.GetTensorData<std::int64_t>();
+    if (configData[0] != 5)
+      throw std::runtime_error("Qwen4HcMix config must contain five integers");
+    const auto tokens = configData[1];
+    const auto streams = configData[2];
+    const auto hiddenSize = configData[3];
+    const auto lowrank = configData[4];
+    const auto channels = streams * hiddenSize;
+    auto copy = [](const Ort::ConstValue& value, std::size_t count) {
+      const auto* data = value.GetTensorData<float>();
+      return std::vector<float>(data, data + count);
+    };
+    ndnsf::di::qwen4::HcWeights weights;
+    weights.norm = copy(ctx.GetInput(1), channels);
+    weights.down = copy(ctx.GetInput(2), lowrank * channels);
+    weights.up = copy(ctx.GetInput(3), channels * lowrank);
+    weights.block = copy(ctx.GetInput(4), streams * channels);
+    const auto* hiddenData = hidden.GetTensorData<float>();
+    const auto result = ndnsf::di::qwen4::qwen4HcMix(
+      std::vector<float>(hiddenData, hiddenData + tokens * channels), tokens, streams,
+      hiddenSize, lowrank, weights, 1e-6F, ctx.GetInput(5).GetTensorTypeAndShapeInfo()
+                                              .GetElementCount() != 0);
+    for (const auto& value : result.mixed)
+      if (!std::isfinite(value)) throw std::runtime_error("Qwen4HcMix non-finite");
+    std::vector<std::int64_t> mixedShape{tokens, hiddenSize};
+    auto mixed = ctx.GetOutput(0, mixedShape);
+    std::copy(result.mixed.begin(), result.mixed.end(), mixed.GetTensorMutableData<float>());
+    std::vector<std::int64_t> injectionShape{tokens, streams};
+    auto injection = ctx.GetOutput(1, injectionShape);
+    if (result.injection.size() != static_cast<std::size_t>(tokens * streams))
+      throw std::runtime_error("Qwen4HcMix injection");
+    std::copy(result.injection.begin(), result.injection.end(),
+              injection.GetTensorMutableData<float>());
+  }
+};
+
+struct HcMixOp : Ort::CustomOpBase<HcMixOp, HcMixKernel>
+{
+  explicit HcMixOp(const char* provider) : m_provider(provider) {}
+  void* CreateKernel(const OrtApi& api, const OrtKernelInfo* info) const
+  {
+    return new HcMixKernel(api, info);
+  }
+  const char* GetName() const { return "HcMix"; }
+  const char* GetExecutionProviderType() const { return m_provider; }
+  size_t GetInputTypeCount() const { return 7; }
+  ONNXTensorElementDataType GetInputType(size_t index) const
+  {
+    return index == 6 ? ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 :
+                        ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  }
+  size_t GetOutputTypeCount() const { return 2; }
+  ONNXTensorElementDataType GetOutputType(size_t) const
+  {
+    return ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  }
+
+private:
+  const char* m_provider;
+};
 } // namespace
 
 extern "C" OrtStatus* ORT_API_CALL
@@ -214,10 +285,12 @@ RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
       static PleNgramOp ngram("CPUExecutionProvider");
       static PleGatherOp gather("CPUExecutionProvider");
       static PleLayerOp layer("CPUExecutionProvider");
+      static HcMixOp hc("CPUExecutionProvider");
       Ort::CustomOpDomain result("ndnsf.qwen4");
       result.Add(&ngram);
       result.Add(&gather);
       result.Add(&layer);
+      result.Add(&hc);
       return result;
     }();
     return ortApi->AddCustomOpDomain(options, domain);

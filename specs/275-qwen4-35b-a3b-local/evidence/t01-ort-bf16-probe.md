@@ -254,3 +254,9 @@ block 合并。Native test 用 2 experts/top1、零权重验证 2 hidden 输出�
 用 ORT 1.26 CPU 的 toy 1 token/1 stream/1 hidden 图实际运行，得到
 `y=11.6969`、`state[8]=1`，与 native test 一致；测试通过。该 op 尚未接入
 DI `ONNX_SOURCE` catalog 和角色计划。
+
+## HcMix custom op（2026-12-04）
+
+`ndnsf.qwen4::HcMix` 已加入 custom-op 库：hidden/norm/down/up/block/injection/config
+输入，mixed/injection 两输出。ORT 1.26 CPU toy 图得到
+`mixed=0.675037`、`injection=1.46212`，与 native test 一致。尚未接入 DI catalog。
