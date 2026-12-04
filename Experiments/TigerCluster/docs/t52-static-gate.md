@@ -904,3 +904,16 @@ This is the strongest current T52 result: a source-sealed SIF, two completed
 requests, zero actor cleanup, and a reproducible oracle mismatch at layer 0.
 T52 is still IN_PROGRESS; the remaining work is numerical agreement, not
 lifecycle or staging.
+
+### F32-router candidate 316126: staging verified, image inspection CPU pool failure
+
+Render `316124` (SIF `f7988d01…`) reached Stage0/Stage1 `gguf_staging=VERIFIED`
+but Stage1 failed before service start with
+`IMAGE_INSPECTION_HOLDER_EXIT:1` and output
+`CONTAINER_ALLOCATED_CPU_POOL_TOO_SMALL`. The node's observed CPU pool was
+smaller than the configured `node.cpus=16`; this is a resource-binding failure,
+not a router/numerical result. No inference or oracle comparison ran.
+
+The F32-source-precision router change (`5db10c3b`) therefore remains untested
+end to end. A retry needs either a node allocation with at least the configured
+CPU pool visible or a profile with a smaller node CPU requirement.
