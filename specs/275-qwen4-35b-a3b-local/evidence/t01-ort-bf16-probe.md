@@ -814,3 +814,13 @@ Attention KV、PLE conv 和 n-gram context 暴露为图输入/输出：
 
 这是 40 层 toy 两轮状态接续的独立 PyTorch 对比；下一步是把同一状态签名写入
 catalog/role state mapping，并用于 MiniNDN。
+
+## Stateful generator 可复现运行（2026-12-04）
+
+用仓库内生成器重新生成 40 层 stateful 图并执行两步：
+
+```
+generate-qwen4-stateful-stack.py <config.json> stateful.onnx <libndnsf-qwen4-custom-ops.so>
+```
+
+结果与之前一致：step1 `2.503e-5`，step2 `1.432e-5`。说明该验证不依赖临时脚本。
