@@ -123,6 +123,85 @@ private:
   const char* m_provider;
 };
 
+
+struct PleLayerKernel
+{
+  PleLayerKernel(const OrtApi&, const OrtKernelInfo*) {}
+
+  void Compute(OrtKernelContext* context) const
+  {
+    Ort::KernelContext ctx(context);
+    const auto hidden = ctx.GetInput(0);
+    const auto ids = ctx.GetInput(1);
+    const auto table = ctx.GetInput(2);
+    const auto config = ctx.GetInput(10);
+    if (hidden.GetTensorTypeAndShapeInfo().GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+        ids.GetTensorTypeAndShapeInfo().GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 ||
+        table.GetTensorTypeAndShapeInfo().GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 ||
+        config.GetTensorTypeAndShapeInfo().GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)
+      throw std::runtime_error("Qwen4PleLayer input types");
+    const auto* configData = config.GetTensorData<std::int64_t>();
+    const auto tokens = configData[0];
+    const auto streams = configData[1];
+    const auto hiddenSize = configData[2];
+    const auto columns = table.GetTensorTypeAndShapeInfo().GetShape()[1];
+    const auto channels = streams * hiddenSize;
+    const auto embed = 16 * columns;
+    const auto* hiddenData = hidden.GetTensorData<float>();
+    const auto* idData = ids.GetTensorData<std::int64_t>();
+    const auto* tableData = table.GetTensorData<std::uint16_t>();
+    ndnsf::di::qwen4::PleLayerWeights weights;
+    auto copy = [](const Ort::ConstValue& value, std::size_t count) {
+      const auto* data = value.GetTensorData<float>();
+      return std::vector<float>(data, data + count);
+    };
+    weights.key = copy(ctx.GetInput(3), embed * channels);
+    weights.value = copy(ctx.GetInput(4), embed * hiddenSize);
+    weights.normKey = copy(ctx.GetInput(5), channels);
+    weights.normQuery = copy(ctx.GetInput(6), channels);
+    weights.normConv = copy(ctx.GetInput(7), channels);
+    const auto convWeight = copy(ctx.GetInput(8), channels * 4);
+    const auto convState = copy(ctx.GetInput(9), channels * 9);
+    std::vector<std::int64_t> tokenIds(idData, idData + tokens * 16);
+    std::vector<float> nextState;
+    const auto result = ndnsf::di::qwen4::qwen4PleLayer(
+      std::vector<float>(hiddenData, hiddenData + tokens * channels), tokenIds,
+      {tableData, table.GetTensorTypeAndShapeInfo().GetShape()[0], columns}, tokens,
+      streams, hiddenSize, weights, 1e-6F, convState, convWeight, &nextState);
+    std::vector<std::int64_t> outputShape{tokens, streams, hiddenSize};
+    auto output = ctx.GetOutput(0, outputShape);
+    std::copy(result.begin(), result.end(), output.GetTensorMutableData<float>());
+    std::vector<std::int64_t> stateShape{channels * 9};
+    auto state = ctx.GetOutput(1, stateShape);
+    std::copy(nextState.begin(), nextState.end(), state.GetTensorMutableData<float>());
+  }
+};
+
+struct PleLayerOp : Ort::CustomOpBase<PleLayerOp, PleLayerKernel>
+{
+  explicit PleLayerOp(const char* provider) : m_provider(provider) {}
+  void* CreateKernel(const OrtApi& api, const OrtKernelInfo* info) const
+  {
+    return new PleLayerKernel(api, info);
+  }
+  const char* GetName() const { return "PleLayer"; }
+  const char* GetExecutionProviderType() const { return m_provider; }
+  size_t GetInputTypeCount() const { return 11; }
+  ONNXTensorElementDataType GetInputType(size_t index) const
+  {
+    if (index == 1 || index == 10) return ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+    if (index == 2) return ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
+    return ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  }
+  size_t GetOutputTypeCount() const { return 2; }
+  ONNXTensorElementDataType GetOutputType(size_t) const
+  {
+    return ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  }
+
+private:
+  const char* m_provider;
+};
 } // namespace
 
 extern "C" OrtStatus* ORT_API_CALL
@@ -134,9 +213,11 @@ RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
       Ort::InitApi(ortApi);
       static PleNgramOp ngram("CPUExecutionProvider");
       static PleGatherOp gather("CPUExecutionProvider");
+      static PleLayerOp layer("CPUExecutionProvider");
       Ort::CustomOpDomain result("ndnsf.qwen4");
       result.Add(&ngram);
       result.Add(&gather);
+      result.Add(&layer);
       return result;
     }();
     return ortApi->AddCustomOpDomain(options, domain);

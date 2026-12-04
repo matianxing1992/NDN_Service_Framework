@@ -246,3 +246,11 @@ block 合并。Native test 用 2 experts/top1、零权重验证 2 hidden 输出�
 - `PleGather` ids `{2,0,1}` 得到 BF16 行 `40a0 40c0 / 3f80 4000 / 4040 4080`。
 
 该库目前只覆盖这两个 op；还缺 GDN/QSA/attention/HC/PLE 复合 op 的 ONNX 化。
+
+## PleLayer custom op（2026-12-04）
+
+`ndnsf.qwen4::PleLayer` 已实现并加入 `ndnsf-qwen4-custom-ops`：11 个输入
+（hidden/ids/table/6 组 PLE 权重/convState/config），两个输出（PLE 输出/N 状态）。
+用 ORT 1.26 CPU 的 toy 1 token/1 stream/1 hidden 图实际运行，得到
+`y=11.6969`、`state[8]=1`，与 native test 一致；测试通过。该 op 尚未接入
+DI `ONNX_SOURCE` catalog 和角色计划。
