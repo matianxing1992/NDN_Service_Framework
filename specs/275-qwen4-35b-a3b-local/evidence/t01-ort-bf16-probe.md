@@ -1727,6 +1727,18 @@ graph、catalog、部署、推理和回放均加入同一 200 GB 预算的阶段
 同一个收尾入口清理，共 288,868,839 B。日志与便携的 `artifact-footprint.json` 在
 `runtime-files-probe-{full,pp2,ep2}/`。正式运行在同一位置采集。
 
+同卷 source-cache 与 Provider 角色缓存实测会重复写入物料片段。对照 `origin/KVCache@8027f6c6` 的
+Provider 装配与物料缓存路径，该分支没有同一片段缓存实现。`prepareNativeCanonicalOnnxRole` 仅在源与
+角色缓存 `st_dev` 相同时跳过片段副本，逐范围、逐物料摘要及最终权重认证走原生路径。Waf 的四个相关用例
+通过 73 项断言，覆盖文件范围、摘要错误和现有片段缓存。
+
+缩小权重 EP2 使用相同工件和两轮输入对照。同卷副本从 23,323,732 B 降至 0，两 rank 权重和 entry 的
+摘要与长度一致，均通过续轮与非强制退出检查。推理阶段设备写入从 119,738,368 B 降至 59,293,696 B，
+墙钟 26.412／22.473 s，各自为一次运行。容量估算在 `same-volume-disk-estimate.json`，实测收据在
+`same-volume-comparison-before/`、`same-volume-comparison-after/`。正式 35B 各阶段仍须实测。
+同一生产库候选上复查了 Qwen3 FULL／PP 和真实双 Provider TP，以及 Wan CPU 的正确和数值失败用例。
+本机旧 FULL／PP 与 Wan 测试二进制停在 ABI 动态链接检查；用 Waf 对同一候选重新链接后通过。
+
 用同一个安装版 `MiniNdnFacility` 和拓扑核对两跳延迟。`tc` 显示 `netem 249us`，两方向各 12 个
 ICMP 往返均返回，平均 1.277／1.195 ms，最小 1.079／1.109 ms。仅在本次隔离的路由器网络空间启用
 IP 转发，4 个空间均自然退出。原始命令与结果见 `probe-two-provider-topology-rtt.py` 和

@@ -74,11 +74,14 @@ def check_artifact(cache, identity, rows):
         entries[digest] = graph_bytes(path, digest)
     if len(entries) != len(expected_entries):
         raise ValueError(f"assembled graph entry count differs for {role}")
+    fragment_bytes = sum(regular_file(path).st_size
+                         for path in (cache / "material" / "sha256").glob("*/*"))
     return dict(role=role, provider=identity, artifactDigest=artifact, modelManifestDigest=model,
                 fileSetDigest=manifest["assembledFileSetDigest"], roleGraphBytes=graph,
                 initializerBytes=weight.st_size, initializerAllocatedBytes=weight.st_blocks * 512,
                 initializerDigest=manifest["externalInitializerDigest"],
-                entryGraphBytes=sum(entries.values()), entryGraphs=entries)
+                entryGraphBytes=sum(entries.values()), entryGraphs=entries,
+                materialFragmentBytes=fragment_bytes)
 
 
 def main():

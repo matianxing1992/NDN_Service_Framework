@@ -3544,10 +3544,15 @@ prepareNativeCanonicalOnnxRole(
       ndn::util::Sha256 spoolHash;
       std::uint64_t spoolBytes = 0;
       std::size_t selectedMaterialIndex = 0;
-      // Content-addressed material payload cache.  It is role/recipe neutral:
-      // any authenticated payload digest selected by this role can be reused.
+      // The same-volume filesystem source already retains authenticated ranges.
+      // Avoid writing another copy beside the spool and the assembled weights.
+      struct stat sourceStat{}, cacheStat{};
+      const bool sameVolumeSource = filesystemMaterials &&
+        ::stat(options.cacheCompatibilitySourceDir.c_str(), &sourceStat) == 0 &&
+        ::stat(options.cacheDir.c_str(), &cacheStat) == 0 &&
+        sourceStat.st_dev == cacheStat.st_dev;
       std::optional<NativeMaterialFragmentCache> fragmentCache;
-      if (!options.cacheDir.empty())
+      if (!options.cacheDir.empty() && !sameVolumeSource)
         fragmentCache.emplace(std::filesystem::path(options.cacheDir) / "material");
       const auto appendMaterialPayload = [&] (const std::string& payloadId,
                                               const MaterialObjectReceipt& item,
