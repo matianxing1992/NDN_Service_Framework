@@ -167,7 +167,7 @@ Native test 用 1 channel/2 tokens 验证输出 `[0.0322262447,0.1405441252]` �
 ## RMSNormGated（2026-12-04）
 
 新增 `qwen4RmsNormGated`：按 head_dim 做 RMSNorm，乘 checkpoint weight，
-再乘 SiLU(gate)。Native test 用 `[3,4]`、全 1 gate/weight 验证
+再乘 `output_gate_type` 激活；当前 Qwen4 config 为 sigmoid。Native test 用 `[3,4]`、全 1 gate/weight 验证
 `[0.6203237770,0.8270984293]` 和尺寸拒绝；测试通过。该语义为
 `Qwen4MoeTextRMSNormGated` 的 weight（ones），与 PLE 的零中心 `1+weight` 不同。
 
@@ -892,3 +892,17 @@ state-root/OpenSSL 问题未执行。profile 标记 `DRAFT_NOT_RUNNABLE`，不�
 
 这是 **deployment definition 层**的验证，不是 `cluster check`、不是 MiniNDN 启动，
 也不是两轮执行；catalog/graph 仍是 4 层 stateful fixture。
+
+
+## 审计回应 AUD-9229a0a5（2026-12-04）
+
+- D1（单 token custom op vs prefill T）：接受。GatedDelta/Attention kernel 当前只处理
+  1 token；在所有层 R 前需补 T 循环并做 T=2 对照。
+- D2（RMSNormGated 用 sigmoid 而非 SiLU）：**不同意**。tiny Qwen4 config 的
+  `output_gate_type` 为 `sigmoid`，`Qwen4MoeTextRMSNormGated` 使用该激活；修复后用
+  GDN 两步对比得到 4.66e-9/3.73e-9。已把 evidence 中旧 “SiLU” 描述改为
+  “按 output_gate_type（当前 sigmoid）”。
+- D3（copy 前未校验元素数）：接受，需加 count 校验与缺元素负例。
+- D4（QSA RoPE 约定）：接受为待验证；需读 mrope 并与参考对照。
+- D5（全掩码 softmax 除零）：接受，需显式报错。
+- D7（external file 64 与 PLE 128 shard）：接受为制备前待解决。
