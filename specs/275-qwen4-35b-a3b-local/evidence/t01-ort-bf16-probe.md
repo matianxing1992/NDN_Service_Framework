@@ -1110,3 +1110,14 @@ catalog 通过 `NativeRequestCatalog::load`，state mapping 为 `state_in -> sta
 - `{r0=0,r1=0}`：`MoeSum` 以 `QWEN4_MOE_SUM_IDENTITY` 拒绝。
 
 这覆盖了重复 rank 的运行负例；错 epoch/缺 rank 仍待补。
+
+## EP2 SUM 负例补齐（2026-12-04）
+
+本机 ORT 1.26 对 `qwen4-ep2-layer-inputs.onnx`：
+
+- 合法 `{0,1}`、epoch1/layer0/edge1：`OK`；
+- 重复 rank `{0,0}`：`QWEN4_MOE_SUM_IDENTITY`；
+- 错 epoch（输入 epoch2，期望1）：`QWEN4_MOE_SUM_IDENTITY`；
+- 非 `{0,1}` rank（rank1=3）：`QWEN4_MOE_SUM_IDENTITY`。
+
+三种错误均在 `MoeSum` 节点被 typed 拒绝。

@@ -260,3 +260,8 @@ Attention [T,T] mask 与 PyTorch 对比 5.59e-9；QSA mask 尚未自动接入 la
 ### 2026-12-04 EP2 错 rank
 
 rank-input 图运行：合法 {0,1} OK；重复 {0,0} 被 MoeSum identity 拒绝。
+
+
+### 2026-12-04 EP2 SUM 负例
+
+合法 OK；重复 rank、错 epoch、非 {0,1} rank 均在 MoeSum 被拒绝。
