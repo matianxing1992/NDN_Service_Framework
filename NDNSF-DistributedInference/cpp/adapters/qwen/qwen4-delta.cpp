@@ -13,7 +13,7 @@ l2norm(const float* values, std::int64_t size)
   double sum = 0;
   for (std::int64_t index = 0; index < size; ++index)
     sum += static_cast<double>(values[index]) * values[index];
-  return static_cast<float>(1.0 / std::sqrt(sum + 1e-12));
+  return static_cast<float>(1.0 / std::sqrt(sum + 1e-6));
 }
 
 } // namespace

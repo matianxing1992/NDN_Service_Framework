@@ -506,3 +506,15 @@ q/k/v/g/beta：
   `5.65e-4`（参考幅值 `3.50e-4`），recurrent state 差 `1.39e-3`；
 - 说明差异不是 prefill 路径，公式/状态布局仍有问题；下一步需对比 conv、
   q/k 规范化、beta/g 和 state 更新。
+
+## GatedDelta 中间层定位（2026-12-04）
+
+临时 debug op 输出 qkv/conv/q/k/v/beta/g/core：
+
+- qkv、conv、beta、alpha 与 PyTorch 差在 `1e-10` 内；
+- 将 `qwen4GatedDeltaStep` 的 L2 norm eps 从 `1e-12` 改为 PyTorch 的
+  `1e-6` 后，core attention 差从 `1.6e-4` 降到 `1.16e-10`；
+- 但 GatedDelta **最终输出**仍差 `2.37e-2`，说明残差在 `normGated` 或
+  `out_proj` 一侧，尚未定位。
+
+已修复 `qwen4-delta.cpp` 的 eps，并移除临时 debug op；GDN 仍不标记通过。
