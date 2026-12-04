@@ -4,8 +4,8 @@
 
 | 任务／详情 | 状态 | 依赖 | 证据与剩余验收 | Updated |
 | --- | --- | --- | --- | --- |
-| [T00 · Toy 合同与两轮会话](#t00--toy-合同与两轮会话) | IN_PROGRESS | — | 40 层同构 toy 图、PP cut20、TP 单层 partial/SUM 已跑通；待独立参考、40 层双轮 TP/PP 会话和 MiniNDN。 | 2026-12-04 03:25 -06:00 |
-| [T01 · 冻结物料和 CPU FULL](#t01--冻结物料和-cpu-full) | BLOCKED | T00 | 已选定官方 BF16 文本权重并核对全部分片头；待 Toy 合同、ORT CPU 小图、完整工件和 FULL 验收。 | 2026-12-04 03:09 -06:00 |
+| [T00 · Toy 合同与两轮会话](#t00--toy-合同与两轮会话) | IN_PROGRESS | — | 40 层同构 toy 图、PP cut20、TP 单层/40 层结构循环已跑通；待独立参考、NDNSF-DI 角色计划和 MiniNDN。 | 2026-12-04 05:48 -06:00 |
+| [T01 · 冻结物料和 CPU FULL](#t01--冻结物料和-cpu-full) | BLOCKED | T00 | 33 个 BF16 shard 已下载并通过 SHA256 校验；待 Toy 合同、ONNX 工件和 FULL 验收。 | 2026-12-04 05:48 -06:00 |
 | [T02 · PP 与会话](#t02--pp-与会话) | BLOCKED | T01 | 已核算 cut20 两段权重并定位现有会话接续；待 T01 工件和安装版双段验证。 | 2026-12-04 03:09 -06:00 |
 | [T03 · TP 与全量对照](#t03--tp-与全量对照) | BLOCKED | T02 | 已核对 BF16 专家切片轴和 SUM 端口；待实际双 rank 贡献、状态和峰值。 | 2026-12-04 03:09 -06:00 |
 
@@ -72,7 +72,7 @@ MiniNDN 运行待验收。
 - PP2 的激活 payload 已从错误的 `position_ids[T]` 改为 Qwen4 的 M-RoPE
   `position_ids[4,T]` 并显式携带 `ple_input_ids[T]`；Stage1 的 QSA 需要完整位置历史。
 - Qwen4 的 Gated DeltaNet/QSA indexer 不能整体静态导出；T01 先以小图验证，必要时按
-  `com.ndnsf.qwen4` 注册最小 CPU 自定义算子，并显式暴露每层状态。
+  `ndnsf.qwen4` 注册最小 CPU 自定义算子，并显式暴露每层状态。
 - PLE 的 128 个 ngram shard 与 `NATIVE_ONNX_MAX_EXTERNAL_FILES=64` 冲突；T01 的物料
   制备必须合并/重排到不超过 64 个外部文件，同时保留逐张量范围。
 - Strata 的 Qwen4 支持是 GPU/GGUF 路径，只作为 trunk/PLE 分离和专家聚合的参考；不作

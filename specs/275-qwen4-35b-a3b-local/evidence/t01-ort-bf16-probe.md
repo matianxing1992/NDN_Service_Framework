@@ -395,3 +395,14 @@ toy 的独立参考，之后需要把同一权重与 custom-op 图对齐。
 `scatter`/动态 mask 需要改为 ONNX 可表达的 `index_put` 或自定义 op。该问题与
 T00 的 toy custom-op 图是同一类边界。另试了 `dynamo=True` 导出，仍在
 `_select_tokens` 失败。
+
+## Qwen4 全量源权重下载完成（2026-12-04）
+
+- 33 个 `model-*.safetensors` 全部下载；
+- 文件大小合计 113,646,722,552 B（文件头开销使总大小高于 tensor 元数据
+  113,646,523,896 B）；
+- `sha256sum -c` 对照 HF LFS oid：**33/33 OK**；
+- 登录节点下载 + 正确数值顺序拼接；此前并行分片按字典序 `cat` 导致 31 个
+  FAILED，已修正为 `seq 0..n-1` 后全部通过。
+
+这是 T01 的模型源物料，尚不是 ONNX 工件。
