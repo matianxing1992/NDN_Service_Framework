@@ -336,3 +336,11 @@ Native test 用 1 token/2 hidden/2 intermediate、expert0 的构造 gate/up/down
 - `qwen4MoeSum` 结果与 full 在 0.0001% 内一致。
 
 这是 TP MoE 数学的 native 等价性证据；尚未进入 ONNX 双 rank 图或 NDN。
+
+## TP2 toy 单层 partial/SUM（2026-12-04）
+
+新增 `tests/fixtures/spec275/generate-qwen4-toy-tp.py`，生成 FULL、rank0、rank1、
+post 四张 toy 图。rank0 输出 `[0,8)` partial + shared + h1/injection，rank1 输出
+`[8,16)` partial；外部相加后由 post 图做 HcExpand。ORT 1.26 CPU 零权重图：
+full=1、post=1，结构上证明了 TP partial/SUM 与 FULL 的接续路径。
+仍不是独立数值参考，也没有 40 层 TP 双 rank 会话。
