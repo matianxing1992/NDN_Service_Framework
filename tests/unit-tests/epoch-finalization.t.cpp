@@ -588,6 +588,10 @@ BOOST_AUTO_TEST_CASE(Spec189TwoRoleMultiTokenStopsAndPromotesFinalKv)
       try { left = firstRun.get(); } catch (const std::exception& e) { errors[0] = e.what(); }
       try { right = lastRun.get(); } catch (const std::exception& e) { errors[1] = e.what(); }
       BOOST_REQUIRE_MESSAGE(left, errors[0]); BOOST_REQUIRE_MESSAGE(right, errors[1]);
+      for (const auto& edge : io->fetchedEdges) {
+        BOOST_CHECK_MESSAGE(io->objects.count(edge.plannedDataName) == 1U,
+                            "prefetch has no producer: " << edge.plannedDataName);
+      }
       BOOST_CHECK_EQUAL_COLLECTIONS(observedInputs.begin(), observedInputs.end(),
                                     expectedInputs.begin(), expectedInputs.end());
       BOOST_CHECK(!left->stoppedByUpstream); BOOST_CHECK(!right->stoppedByUpstream);

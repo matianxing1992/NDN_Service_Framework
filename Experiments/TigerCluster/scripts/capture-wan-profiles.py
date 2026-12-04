@@ -38,7 +38,7 @@ def locations(root, output_root, actor=None):
     host = socket.gethostname().split('.')[0]
     node, = [n for n in config['nodes'] if n['host'].split('.')[0] == host]
     candidates = [a for a in config['actors']
-                  if a['kind'] == 'provider' and a['node'] == node['id']]
+                  if a['kind'] == 'provider' and not a.get('external') and a['node'] == node['id']]
     if actor is not None:
         provider, = [a for a in candidates if a['id'] == actor] if any(
             a['id'] == actor for a in candidates) else ()
@@ -47,10 +47,15 @@ def locations(root, output_root, actor=None):
     else:
         raise ValueError('profile observer must select one Provider with --actor; candidates: ' +
                          ','.join(a['id'] for a in candidates))
-    clip = Path(config['requester']['wan_generation']['output_directory'])
-    output = ((Path(output_root) if output_root is not None else clip.parents[1]) /
-              'profiles' / provider['id'])
-    return root, config, node, provider, output
+    requester, = [a for a in config['actors'] if a['kind'] == 'requester']
+    clip = None
+    if requester.get('external'):
+        if output_root is None:
+            raise ValueError('a workstation Requester requires --output-root on the Provider host')
+    else:
+        clip = Path(config['requester']['wan_generation']['output_directory'])
+    output = Path(output_root) if output_root is not None else clip.parents[1]
+    return root, config, node, provider, output / 'profiles' / provider['id'], clip
 
 
 def providerDevice(provider, observed):
@@ -75,11 +80,10 @@ def providerDevice(provider, observed):
 
 def capture(root, timeout=9000, max_bytes=2 << 30, max_profiles=8192, output_root=None,
             compress=False, max_stored_bytes=None, actor=None):
-    root, config, node, provider, output = locations(root, output_root, actor)
+    root, config, node, provider, output, clip = locations(root, output_root, actor)
     deployment = config['deployment_id']
     host = socket.gethostname().split('.')[0]
     actor = provider['id']
-    clip = Path(config['requester']['wan_generation']['output_directory'])
     output.mkdir(parents=True, mode=0o700)
     operation = read_json(root / 'd/state' / deployment / 'state.json')
     job = os.environ['SLURM_JOB_ID']
@@ -87,9 +91,10 @@ def capture(root, timeout=9000, max_bytes=2 << 30, max_profiles=8192, output_roo
         raise ValueError('profile observer job does not match the operation')
     evidence = root / 'd/evidence' / deployment / operation['boot_id']
     source_root = evidence / 'actors' / actor / 'runtime' / deployment
-    requester, = [a for a in config['actors'] if a['kind'] == 'requester']
-    requester_state = (evidence / 'actors' / requester['id'] / 'runtime' /
-                       deployment / 'state.json')
+    terminal_actor = provider if clip is None else next(
+        a for a in config['actors'] if a['kind'] == 'requester')
+    terminal_state = (evidence / 'actors' / terminal_actor['id'] / 'runtime' /
+                      deployment / 'state.json')
     gpu_receipt = evidence / 'nodes' / node['id'] / 'gpu-allocation.json'
     started = time.monotonic()
     seen = set()
@@ -102,11 +107,10 @@ def capture(root, timeout=9000, max_bytes=2 << 30, max_profiles=8192, output_roo
             (root / (actor + '-gpu-memory.jsonl')).open('x') as memory_log:
         while time.monotonic() - started < timeout:
             cancelled = (root / 'capture-drain').is_file()
-            done = cancelled or (clip / 'manifest.json').is_file()
-            # Every observer reads the Requester's terminal state directly.
-            # A peer busy copying its last file must not delay our retirement.
-            if not done and requester_state.is_file():
-                done = read_json(requester_state).get('status') == 'STOPPED'
+            done = cancelled or (clip is not None and (clip / 'manifest.json').is_file())
+            # A workstation Requester has no local receipt. Drain when this Provider stops.
+            if not done and terminal_state.is_file():
+                done = read_json(terminal_state).get('status') == 'STOPPED'
             if gpu is None and gpu_receipt.is_file():
                 observed = read_json(gpu_receipt)
                 if (str(observed['job_id']) != job or
@@ -226,7 +230,7 @@ def capture(root, timeout=9000, max_bytes=2 << 30, max_profiles=8192, output_roo
 
 def verify(root, max_bytes=2 << 30, max_profiles=8192, output_root=None,
            compress=False, max_stored_bytes=None, actor=None):
-    root, config, node, provider, output = locations(root, output_root, actor)
+    root, config, node, provider, output, _ = locations(root, output_root, actor)
     actor = provider['id']
     operation = read_json(root / 'd/state' / config['deployment_id'] / 'state.json')
     evidence = root / 'd/evidence' / config['deployment_id'] / operation['boot_id']

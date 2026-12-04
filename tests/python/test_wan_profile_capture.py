@@ -90,6 +90,39 @@ def test_observer_waits_for_closed_file_then_retires_on_requester_state(observer
     assert (output / profile.name).read_bytes() == b'[]'
 
 
+def test_workstation_requester_observer_drains_on_local_provider_state(observer, monkeypatch):
+    module, root, source, output, requester_state = observer
+    requester_state.unlink()
+    deployment = root / 'd/deployment-real.json'
+    config = json.loads(deployment.read_bytes())
+    config['actors'] = [
+        dict(id='provider-0', kind='provider', external=True),
+        config['actors'][0],
+        dict(id='requester', kind='requester', external=True),
+    ]
+    config['requester'] = {}
+    deployment.write_text(json.dumps(config))
+    profile = source / 'provider-1-ort-profile-workstation.json'
+    profile.write_bytes(b'[')
+    state = source / 'state.json'
+    state.write_text(json.dumps(dict(status='SERVICES_READY')))
+    monkeypatch.setattr(module.subprocess, 'check_output', lambda *a, **k: '32760, 32212')
+
+    def stop_provider(_):
+        profile.write_bytes(b'[]')
+        state.write_text(json.dumps(dict(status='STOPPED')))
+
+    monkeypatch.setattr(module.time, 'sleep', stop_provider)
+    with pytest.raises(ValueError, match='requires --output-root'):
+        module.capture(root, timeout=1)
+    output_root = output.parents[1]
+    result = module.capture(root, timeout=1, output_root=output_root)
+    assert result['profiles'] == 1 and not result['cancelled']
+    assert (output / profile.name).read_bytes() == b'[]'
+    verified = module.verify(root, output_root=output_root)
+    assert verified['profiles'] == 1 and verified['profile_json_validated']
+
+
 def test_observer_rejects_capacity_before_copying(observer):
     module, root, source, output, _ = observer
     (source / 'provider-1-ort-profile-large.json').write_bytes(b'[0]')

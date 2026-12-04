@@ -75,18 +75,21 @@ def test_shared_image_stage_creates_private_ancestors_with_group_umask(tmp_path)
     assert staged.parent.stat().st_mode & 0o777 == 0o700
 
 
-def test_slurm_image_stage_rejects_system_tmp_cache(tmp_path):
+@pytest.mark.parametrize('cache, reason', [
+    ('/var/tmp', 'SIF_CACHE_SYSTEM_TMP_FORBIDDEN'),
+    ('/var/lib/ndnsf-test-cache', 'SIF_STAGE_CACHE_REQUIRES_JOB_TMP'),
+])
+def test_slurm_image_stage_requires_job_local_cache(tmp_path, cache, reason):
     image = tmp_path / 'source.sif'
     image.write_bytes(b'job-local stage fixture')
     helper = SCRIPT.resolve().parent / 'stage-sif.sh'
     result = subprocess.run(['sh', str(helper), str(image), _digest(image),
                              str(image.stat().st_size)],
-                            env=dict(os.environ, SLURM_JOB_ID='12345',
-                                     NDNSF_SIF_CACHE_DIR='/var/tmp'),
+                            env=dict(os.environ, SLURM_JOB_ID='12345', NDNSF_SIF_CACHE_DIR=cache),
                             capture_output=True, text=True, timeout=10)
     assert result.returncode == 4
     assert result.stdout == ''
-    assert 'SIF_STAGE_CACHE_REQUIRES_JOB_TMP' in result.stderr
+    assert result.stderr.strip() == reason
 
 
 def test_shared_image_stage_default_cache_root_is_uid_scoped(tmp_path):

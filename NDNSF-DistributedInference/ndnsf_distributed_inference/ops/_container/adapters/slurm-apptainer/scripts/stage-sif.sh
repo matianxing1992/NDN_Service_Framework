@@ -33,10 +33,12 @@ for value in sys.argv[1:]:
     path = Path(value)
     if not path.is_absolute() or path.resolve() != path:
         raise SystemExit('SIF_CACHE_PATH_ALIAS_FORBIDDEN')
-    if Path('/var/tmp') in path.parents:
-        raise SystemExit('SIF_CACHE_SYSTEM_TMP_FORBIDDEN')
-    if os.environ.get('SLURM_JOB_ID') and Path('/tmp') not in path.parents:
-        raise SystemExit('SIF_STAGE_CACHE_REQUIRES_JOB_TMP')
+    system_tmp = Path('/var/tmp') in path.parents
+    needs_job_tmp = os.environ.get('SLURM_JOB_ID') and Path('/tmp') not in path.parents
+    if system_tmp or needs_job_tmp:
+        print('SIF_CACHE_SYSTEM_TMP_FORBIDDEN' if system_tmp else 'SIF_STAGE_CACHE_REQUIRES_JOB_TMP',
+              file=sys.stderr)
+        sys.exit(4)
     path.mkdir(parents=True, mode=0o700, exist_ok=True)
     info = path.lstat()
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or

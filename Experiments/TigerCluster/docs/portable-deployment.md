@@ -224,6 +224,8 @@ probe 设置这些路径，SIF staging 继续校验原始 digest。同一节点�
    对 312647 镜像该 sha256 为 `bfa93450…`，而旧 311117 为 `becfe3e8…`，不能互换。
    该开关同时为 Slurm CUDA Provider 开启逐请求 ORT profiling。归档器从本轮 boot 下的
    `actors/<provider>/runtime/<deployment>/` 读取该 Provider 的 profile。
+   Requester 在工作站时，归档需指定 Provider 节点可写的 `--output-root`，复验使用同一路径。
+   本地 Provider 停止后，归档器会收尾。
 10. 节点因 `SlurmdSpoolDir is full` 被 root 自动 `MIXED+DRAIN` 后，`pam_slurm_adopt`
    会拒绝无活动作业的 ssh，也不能提交新作业；需按官方优先级（UofM Wiki → 
    bigblue-FAQ Issues → `hpc-admins@memphis.edu` / TopDesk `https://umhelpdesk.memphis.edu`）

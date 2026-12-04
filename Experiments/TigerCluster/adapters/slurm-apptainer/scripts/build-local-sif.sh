@@ -555,13 +555,16 @@ installed = {path: row["installed"] for path, row in ledger["files"].items()}
 require(installed and all(item["runtimePath"] in installed for item in metadata["artifacts"]),
         "missing installed artifacts")
 if gguf_index == "1":
-    path = prefix + "/bin/ndnsf-di-gguf-index"
-    row = installed.get(path, {})
-    receipts = [item for item in metadata["artifacts"] if item.get("runtimePath") == path]
-    require(row.get("kind") == "file" and row.get("mode", 0) & 0o111 and len(receipts) == 1
-            and receipts[0].get("name") == "ggufMaterialIndex"
-            and receipts[0].get("finalSha256") == "sha256:" + row["sha256"],
-            "missing or unsealed GGUF index executable")
+    for binary, name, purpose in (
+            ("ndnsf-di-gguf-index", "ggufMaterialIndex", "index"),
+            ("ndnsf-di-gguf-compare", "ggufCompare", "comparator")):
+        path = prefix + "/bin/" + binary
+        row = installed.get(path, {})
+        receipts = [item for item in metadata["artifacts"] if item.get("runtimePath") == path]
+        require(row.get("kind") == "file" and row.get("mode", 0) & 0o111 and len(receipts) == 1
+                and receipts[0].get("name") == name
+                and receipts[0].get("finalSha256") == "sha256:" + row["sha256"],
+                f"missing or unsealed GGUF {purpose} executable")
 verify_files(installed, (prefix + "/", site + "/"))
 
 require(sdk_inventory["schema"] == "ndnsf-base-sdk-v1" and sdk_inventory["artifacts"],
@@ -629,6 +632,13 @@ PY
     if [ "$("${native_exec[@]}" "$index" --verify /home/ndnsf-smoke/material-index.json)" != \
         '{"ok":true,"shards":1}' ]; then
       echo LOCAL_SIF_GGUF_REOPEN_FAILED >&2
+      exit 4
+    fi
+    compare_status=0
+    compare_output=$("${native_exec[@]}" /opt/ndnsf-di/current/bin/ndnsf-di-gguf-compare 2>&1) ||
+      compare_status=$?
+    if [ "$compare_status" -ne 2 ] || [[ "$compare_output" != "usage: ndnsf-di-gguf-compare "* ]]; then
+      printf 'LOCAL_SIF_GGUF_COMPARE_START_FAILED: exit=%s\n%s\n' "$compare_status" "$compare_output" >&2
       exit 4
     fi
   fi

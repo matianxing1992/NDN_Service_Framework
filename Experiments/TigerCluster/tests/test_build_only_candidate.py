@@ -24,7 +24,8 @@ def module(name, path):
 @pytest.mark.parametrize('without_legacy', [False, True])
 @pytest.mark.parametrize('resume', [False, True])
 @pytest.mark.parametrize('damage', ['', 'tampered', 'missing', 'sdk-tampered',
-                                    'gguf-unlisted', 'gguf-smoke', 'ggml-unlinked'])
+                                    'gguf-unlisted', 'gguf-compare-unlisted',
+                                    'gguf-smoke', 'ggml-unlinked'])
 def test_build_only_record_cannot_be_released(tmp_path, without_legacy, resume, damage):
     fixture = module('build_record_fixture', ROOT / 'tests/python/test_build_local_sif_record.py')
     source = fixture.write_source_seal(tmp_path)
@@ -68,27 +69,29 @@ def test_build_only_record_cannot_be_released(tmp_path, without_legacy, resume, 
     artifact = prefix / 'bin/DI_NativeRequester'
     artifact.parent.mkdir()
     artifact.write_bytes(b'fixture')
-    index = artifact.with_name('ndnsf-di-gguf-index')
-    index.write_bytes(b'GGUF index fixture')
-    index.chmod(0o755)
     bindings = {
         key: 'sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()
         for key, path in [('sourceSealSha256', source), ('baseSifSha256', base),
                           ('baseSdkSha256', sdk)]
     }
     runtime_path = '/opt/ndnsf-di/current/bin/DI_NativeRequester'
-    index_path = '/opt/ndnsf-di/current/bin/ndnsf-di-gguf-index'
-    files = {path: {'installed': {
-        'kind': 'file', 'mode': payload.stat().st_mode & 0o777,
-        'sha256': hashlib.sha256(payload.read_bytes()).hexdigest(),
-    }} for path, payload in [(runtime_path, artifact), (index_path, index)]}
+    files = {runtime_path: {'installed': {
+        'kind': 'file', 'mode': artifact.stat().st_mode & 0o777,
+        'sha256': hashlib.sha256(artifact.read_bytes()).hexdigest(),
+    }}}
     artifacts = [{'runtimePath': runtime_path}]
-    if damage == 'gguf-unlisted':
-        del files[index_path]
-        index.unlink()
-    else:
-        artifacts.append({'name': 'ggufMaterialIndex', 'runtimePath': index_path,
-                          'finalSha256': 'sha256:' + files[index_path]['installed']['sha256']})
+    for command, receipt, omitted in (
+            ('ndnsf-di-gguf-index', 'ggufMaterialIndex', 'gguf-unlisted'),
+            ('ndnsf-di-gguf-compare', 'ggufCompare', 'gguf-compare-unlisted')):
+        if damage == omitted:
+            continue
+        fixture = artifact.with_name(command)
+        fixture.write_text(command + ' fixture')
+        fixture.chmod(0o755)
+        path = str(Path(runtime_path).with_name(command))
+        sha = hashlib.sha256(fixture.read_bytes()).hexdigest()
+        files[path] = {'installed': {'kind': 'file', 'mode': 0o755, 'sha256': sha}}
+        artifacts.append({'name': receipt, 'runtimePath': path, 'finalSha256': 'sha256:' + sha})
     manifest.write_text(json.dumps({
         **bindings, 'finalVerification': 'PASS',
         'artifacts': artifacts,
@@ -145,6 +148,13 @@ elif sys.argv[1] == 'exec':
                 print('{"ok":false}')
             else:
                 print('{"ok":true,"shards":1}')
+    elif command == '/opt/ndnsf-di/current/bin/ndnsf-di-gguf-compare':
+        assert '--home' in sys.argv and not args
+        with (payload.parent / 'native-started').open('a') as log:
+            print(pathlib.Path(command).name, file=log)
+        print('usage: ndnsf-di-gguf-compare POLICY REFERENCE_DIR INGRESS_DIR TERMINAL_DIR '
+              'REQUESTER_FINAL REQUEST_ID', file=sys.stderr)
+        raise SystemExit(2)
     else:
         assert '--home' in sys.argv
         assert command in ('/opt/ndnsf-di/current/bin/DI_NativeRequester',
@@ -216,11 +226,13 @@ else: sys.exit(97)
             assert not (tmp_path / 'native-started').exists()
         if damage == 'ggml-unlinked':
             assert 'unsealed GGML CUDA linkage: provider' in result.stderr
+        if damage == 'gguf-compare-unlisted':
+            assert 'missing or unsealed GGUF comparator executable' in result.stderr
         return
     assert result.returncode == 0, result.stdout + result.stderr
     assert (tmp_path / 'native-started').read_text().splitlines() == [
         'DI_NativeRequester', 'DI_NativeArtifactAuthority',
-        'ndnsf-di-gguf-index', 'ndnsf-di-gguf-index',
+        'ndnsf-di-gguf-index', 'ndnsf-di-gguf-index', 'ndnsf-di-gguf-compare',
     ]
     value = json.loads(record.read_text())
     assert value['status'] == 'BUILT_UNQUALIFIED'

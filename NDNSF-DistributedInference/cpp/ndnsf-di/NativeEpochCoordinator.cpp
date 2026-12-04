@@ -2079,12 +2079,9 @@ private:
 
       if (!terminalRole) {
         throwIfStopped(config);
-        if (epoch < config.maxEpochs) {
-          // The output publication above has completed before roleFuture is
-          // made ready.  Start the next epoch's exact Interest now, while the
-          // current epoch still performs state bookkeeping and any later
-          // stages consume the result.  The next loop consumes this future as
-          // pre-satisfied input, so the dependency is never fetched twice.
+        if (epoch < config.maxEpochs && !checkpointFinalization) {
+          // The role has published its output. Start the next exact reads during
+          // state bookkeeping. A finalization pass has no next token to prefetch.
           nextInputPrefetch.emplace(
             config.io, executableRoleForEpoch(config, epoch + 1),
             std::map<std::string, TensorBundle>{});
