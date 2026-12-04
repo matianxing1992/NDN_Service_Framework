@@ -15,6 +15,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-qsa.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-mrope.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-attention.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-qsa-project.hpp"
 
 #include <boost/process.hpp>
 #include <onnx/onnx_pb.h>
@@ -1303,6 +1304,10 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
     identityRope, zeroRope, {});
   BOOST_CHECK_CLOSE(attention.output.at(0), 0.5F, 0.0001);
   BOOST_CHECK_CLOSE(attention.output.at(1), 0.0F, 0.0001);
+  const auto qsa = qwen4::qwen4QsaProject({1.0F, 0.0F}, 2,
+    {1, 0, 0, 0, 1, 0, 0, 0}, {0, 0}, {0, 0}, 1, 1, 2, {1, 1}, {0, 0});
+  BOOST_CHECK_CLOSE(qsa.query.at(0), 1.41421211F, 0.0001);
+  BOOST_CHECK_CLOSE(qsa.key.at(0), 1.41421211F, 0.0001);
 }
 
 BOOST_AUTO_TEST_CASE(ExternalBf16RowsRequireCastBeforeCpuMatMul)

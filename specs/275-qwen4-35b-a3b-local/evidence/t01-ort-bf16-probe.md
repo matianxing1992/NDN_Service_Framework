@@ -219,3 +219,10 @@ injection 加回 `[tokens,streams,hidden]` 残差。Native test 验证
 新增 `qwen4MoeBlock`：按 rank 顺序求和 routed partial，再与 shared expert
 逐元素相加；Native test 验证 `{1,2}+{3,4}+shared{5,6} = {9,12}` 和 shape
 拒绝；测试通过。真实 routed/shared 权重和 NDN 依赖仍待接入。
+
+## QSA projection（2026-12-04）
+
+新增 `qwen4QsaProject`：index qk projection、per-head RMSNorm（1+weight）、
+M-RoPE，输出 query/key。Native test 用 1 query/1 KV head、2D 构造权重验证
+`query[0]=key[0]=1.41421211`（head RMS 的 √2），测试通过。真实 QSA 权重、
+cache/tail mask 仍未接入。
