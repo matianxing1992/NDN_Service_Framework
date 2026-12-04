@@ -154,6 +154,17 @@ CPU 词表头使用原始行序的 BF16 `lm_head.weight[vocab,hidden]`。在图�
 预算。ORT CPU 不支持某 dtype/op 时，失败必须停在该 entry 的 session 初始化或首算子，不得
 静默回退到另一后端。
 
+宿主制备入口 `Experiments/prepare-qwen4-onnx-weights.py --source DIR --lock FILE --output DIR`
+接受本机 safetensors 目录和独立可信的快照摘要清单。清单用 `revision` 绑定源提交，用
+`files` 逐文件绑定 `path`、`bytes` 和 SHA-256，覆盖官方索引及索引列出的全部分片。
+`pack_checkpoint` 先校验大小、摘要、索引与 safetensors 区间，再以最多 1 MiB 的读取块写
+`model.onnx.data`。它保留全部文本权重的原 dtype，将 PLE 逻辑分片按 0 至 127 的数字
+顺序拼成单个二维表，输出 `initializers.pb`（仅含外置 initializer 的 ONNX `GraphProto`）。
+图制备器从该表取需要的张量、shape 和 64 位文件偏移，封存实际 graph 后交给
+`NativeRequestCatalog::load`。命令返回源清单和两份产物的摘要。权重目录由本次命令独占，
+失败时清理本次输出，原快照及既有输出继续可用。摘要清单的权威性来自冻结的官方修订，
+安装版加载和推理资格由实际 ONNX graph 与对应角色证明。
+
 `NativeFilesystemArtifactPublisher::publish` 在生成本机物料回执前校验记录总数。
 `prepareNativeCanonicalOnnxRole` 通过已选角色的物料名和 Provider 配置选择文件缓存读取器，
 核对回执的名称、内容摘要及模型身份后，以 `FILESYSTEM` 调用 `parseNativeCanonicalMaterialReceipt`。

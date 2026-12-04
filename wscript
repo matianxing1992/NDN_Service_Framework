@@ -1377,6 +1377,7 @@ def build(bld):
         asset_tools = [
             'Experiments/prepare-model-assets.py',
             'Experiments/prepare-deepseek-gguf-material.py',
+            'Experiments/prepare-qwen4-onnx-weights.py',
             'Experiments/prepare-native-deployment.py',
             'Experiments/model_assets.py',
             'Experiments/native_probe_validation_links.py',
