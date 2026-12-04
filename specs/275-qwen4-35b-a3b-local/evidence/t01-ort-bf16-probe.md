@@ -649,3 +649,14 @@ HcExpand` 组装 custom-op 图；PLE 使用 `PleNgram`+`PleLayer`。
 因此 40 层 toy 图目前还不能直接作为 catalog source；需要检查空 tensor/BF16
 initializer（attention 空 cache、PleLayer BF16 table）能否被 canonical material
 接受。临时测试已回退，未把失败测试留在树中。
+
+## Toy catalog initializer 失败边界更新（2026-12-04）
+
+继续排除：
+
+- 把空 cache initializer 改为 `[1,KVH*HD]` 后仍失败；
+- 把 PLE table 从 BF16 改为 F32 后仍失败。
+
+因此 `native canonical material initializer payload is invalid` 不是空 tensor 或
+BF16 单独导致；临时改动已回退，仍需逐个 initializer 对比 canonical material
+payload。
