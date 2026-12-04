@@ -25,7 +25,7 @@ qwen4RmsNormGated(const std::vector<float>& input, const std::vector<float>& gat
     for (std::int64_t index = 0; index < headDim; ++index) {
       const auto normalized = input[base + index] * scale * weight[static_cast<std::size_t>(index)];
       const auto gated = gate[base + index];
-      output[base + index] = normalized * (gated / (1.0F + std::exp(-gated)));
+      output[base + index] = normalized * (1.0F / (1.0F + std::exp(-gated)));
     }
   }
   return output;

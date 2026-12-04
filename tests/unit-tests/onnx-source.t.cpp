@@ -1250,6 +1250,10 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
                                                   1, 2, 0.0F, {1.0F, 1.0F});
   BOOST_CHECK_CLOSE(gatedNorm.at(0), 0.6203237770F, 0.0001);
   BOOST_CHECK_CLOSE(gatedNorm.at(1), 0.8270984293F, 0.0001);
+  const auto gatedNormSigmoid = qwen4::qwen4RmsNormGated(
+    {3.0F, 4.0F}, {2.0F, 2.0F}, 1, 2, 0.0F, {1.0F, 1.0F});
+  BOOST_CHECK_CLOSE(gatedNormSigmoid.at(0), 0.7473811040F, 0.0001);
+  BOOST_CHECK_CLOSE(gatedNormSigmoid.at(1), 0.9965081387F, 0.0001);
   BOOST_CHECK_THROW(qwen4::qwen4RmsNormGated({3.0F}, {3.0F}, 1, 2, 0.0F, {1, 1}),
                     std::invalid_argument);
   qwen4::GatedDeltaWeights deltaWeights;

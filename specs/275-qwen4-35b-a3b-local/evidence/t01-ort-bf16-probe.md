@@ -518,3 +518,16 @@ q/k/v/g/beta：
   `out_proj` 一侧，尚未定位。
 
 已修复 `qwen4-delta.cpp` 的 eps，并移除临时 debug op；GDN 仍不标记通过。
+
+## GatedDelta 通过（2026-12-04）
+
+第二处残差定位到 `output_gate_type`：Qwen4 config 为 `sigmoid`，而
+`qwen4RmsNormGated` 原实现使用 SiLU。改为 sigmoid 后，用 tiny Qwen4 的
+`Qwen4MoeTextGatedDeltaNet` 权重、单 token、零状态对比：
+
+- maxabs = `4.66e-9`，通过。
+
+native test 增加了一个 gate=2 的用例，区分 sigmoid（0.7473811/0.9965081）
+与 SiLU，防止回归。
+
+当前独立对齐：HcMix、PLE、MoE、GatedDelta 通过；Attention/QSA/DI 未完成。
