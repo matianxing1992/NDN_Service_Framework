@@ -3669,14 +3669,16 @@ BOOST_AUTO_TEST_CASE(ExactPublicationReleasesAdapterOutputsAtLastLocalUse)
     result.producerSlotId = slot;
     result.plannedDataName = "/fixture/publisher/activation/" + result.scope;
     result.useNdnsfDataV1 = result.declaredByV3 = true;
-    result.operationKind = "ACTIVATION";
     return result;
   };
   role.outputs = {edge("peer-1", "peer"), edge("peer-2", "peer"),
                   edge("local-copy", "local"), edge("reply", "response")};
 
-  const auto execute = [&](bool release, bool fail) {
+  const auto execute = [&](const std::string& operation, bool release, bool fail) {
     auto selected = role;
+    for (auto& edge : selected.outputs) {
+      edge.operationKind = operation;
+    }
     if (!release) selected.publishedStepResponseScope.reset();
     std::weak_ptr<float> peer, local, response;
     auto make = [](const std::string& name, float value, std::weak_ptr<float>* watch = nullptr) {
@@ -3732,9 +3734,13 @@ BOOST_AUTO_TEST_CASE(ExactPublicationReleasesAdapterOutputsAtLastLocalUse)
     BOOST_CHECK_EQUAL(result.outputsByScope.count("terminal"), 1U);
     BOOST_CHECK_EQUAL(result.outputsByScope.size(), release ? 2U : 5U);
   };
-  execute(true, false);
-  execute(false, false);
-  execute(true, true);
+  for (const auto* operation : {"ACTIVATION", "PIPELINE", "PIPELINE_TRANSFER"}) {
+    BOOST_TEST_CONTEXT("remote activation operation=" << operation) {
+      execute(operation, true, false);
+      execute(operation, false, false);
+      execute(operation, true, true);
+    }
+  }
 }
 
 BOOST_AUTO_TEST_CASE(WorkerRejectsAnUnknownStepPlanVersionSynchronously)

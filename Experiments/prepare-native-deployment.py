@@ -158,12 +158,18 @@ def run(argv, env, cwd, *, binary=False, seconds=60):
         return value if binary else value.decode()
 
 
-def slurm_image_command(placement, home, argv, read_only=(), *, workdir):
+def slurm_image_command(placement, home, argv, read_only=(), *, env):
     platform = placement["platform"]
+    workdir = env["TMPDIR"]
     for path in (home, workdir, *read_only):
         if not Path(path).is_absolute() or any(char in str(path) for char in ",:\n"):
             raise ValueError("DEPLOYMENT_IMAGE_BIND_PATH_INVALID")
-    command = [platform["apptainer"], "exec", "--cleanenv", "--containall",
+    # Forward the Apptainer scratch settings explicitly for isolated credential subprocesses.
+    scratch = dict(TMPDIR=workdir, APPTAINER_TMPDIR=env.get("APPTAINER_TMPDIR", workdir))
+    scratch.update((key, env[key]) for key in ("APPTAINER_CACHEDIR", "APPTAINER_DISABLE_CACHE")
+                   if key in env)
+    command = ["/usr/bin/env", *(f"{key}={value}" for key, value in scratch.items()),
+               platform["apptainer"], "exec", "--cleanenv", "--containall",
                "--no-mount", "cwd,hostfs,bind-paths", "--pwd", "/",
                "--workdir", str(workdir), "--home", f"{home}:{home}"]
     for path in read_only:
@@ -184,7 +190,7 @@ def check_slurm_image_inputs(placement, resources, env, *, seconds=60):
              "--purpose", "deployment"], env, home, seconds=seconds)
         expected = run(slurm_image_command(placement, home, [
             "/bin/cat", prefix / "share/ndnsf/stack-install-manifest.json"
-        ], workdir=env["TMPDIR"]), env, home, binary=True, seconds=seconds)
+        ], env=env), env, home, binary=True, seconds=seconds)
     if receipt.stat().st_size != len(expected) or receipt.read_bytes() != expected:
         raise ValueError("DEPLOYMENT_IMAGE_INSTALL_RECEIPT_MISMATCH")
     ledger = json.loads(expected)
@@ -1367,7 +1373,7 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
 
     def native_command(argv, home, read_only=()):
         if image_tools:
-            return slurm_image_command(placement, home, argv, read_only, workdir=env["TMPDIR"])
+            return slurm_image_command(placement, home, argv, read_only, env=env)
         return argv
 
     if explicit_inputs is None:

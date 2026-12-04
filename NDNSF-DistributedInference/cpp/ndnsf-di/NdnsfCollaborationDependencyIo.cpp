@@ -6,6 +6,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativePhaseTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/collaboration-work-observer.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/pipeline-activation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/work-ready-notification.hpp"
 #include "ndn-service-framework/ProducerDataNaming.hpp"
 
@@ -1202,8 +1203,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         const bool decodeSizingEligible = edge.namingOperationStride != 0 &&
           edge.round / edge.namingOperationStride != 0 &&
           operation.producerRanks.size() == 1 && operation.consumerRanks.size() == 1 &&
-          (operation.kind == "PIPELINE" || operation.kind == "ACTIVATION" ||
-           operation.kind == "PIPELINE_TRANSFER");
+          detail::isPipelineActivationTransfer(operation.kind);
         const auto sizingKey = decodeSizingEligible ? nativeCanonicalJson(NativeJson{
           {"capability", capability.capabilityDigest}, {"session", sessionId},
           {"scope", edge.scope}, {"transportScope", edge.transportScope},
@@ -2072,8 +2072,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
   // path. The ready queue can begin with only the signed root for other reads.
   const bool mayLearnSizes = edge.namingOperationStride != 0 &&
     edge.round / edge.namingOperationStride != 0 &&
-    (edge.operationKind == "PIPELINE" || edge.operationKind == "ACTIVATION" ||
-     edge.operationKind == "PIPELINE_TRANSFER") &&
+    detail::isPipelineActivationTransfer(edge.operationKind) &&
     edge.prefetchBundleBytes == 0 && edge.prefetchSegmentBytes == 0;
   const bool inlineRoot = edge.inlineFirstSegment &&
     !mayLearnSizes &&

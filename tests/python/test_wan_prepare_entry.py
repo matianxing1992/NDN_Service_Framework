@@ -1,14 +1,9 @@
-"""Guard the Wan preparation entry against argument-order regressions.
-
-The owner scripts call ``prepare`` positionally from ``main``.  A new keyword
-parameter must be appended after the existing positional ones, otherwise every
-real cold preparation raises ``TypeError: got multiple values`` before touching
-any input.  This test binds the call exactly like ``main`` and checks only that
-the binding succeeds; the body is expected to fail on missing fixture paths.
-"""
+"""Check Wan preparation at its local and Slurm entry points."""
 
 import importlib.util
 from pathlib import Path
+
+import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 MODULE = REPO / "tests/minindn/prepare-wan-video-run.py"
@@ -44,9 +39,58 @@ def test_prepare_call_binding_matches_main():
     ]
     try:
         module.prepare(*positional, child_timeout_ms=3600000, generation_timeout_ms=86400000)
-    except TypeError as error:
-        message = str(error)
-        assert "multiple values" not in message, message
-        assert "positional argument follows" not in message, message
     except (OSError, ValueError, KeyError, RuntimeError):
         pass
+
+
+@pytest.mark.parametrize('separate_image_tmp', [False, True])
+def test_slurm_wan_preparation_uses_shared_image_launcher(
+        tmp_path, monkeypatch, separate_image_tmp):
+    module = load_module()
+    placement = {
+        'platform': {'apptainer': '/usr/bin/apptainer', 'sif': '/fixture/runtime.sif'},
+        'release': {'prefix': '/opt/ndnsf-di/current'},
+    }
+    image_workdir = tmp_path / 'image-work'
+    image_workdir.mkdir()
+    monkeypatch.setenv('TMPDIR', str(image_workdir))
+    apptainer_tmp = image_workdir
+    monkeypatch.delenv('APPTAINER_TMPDIR', raising=False)
+    if separate_image_tmp:
+        apptainer_tmp = tmp_path / 'apptainer-tmp'
+        apptainer_tmp.mkdir()
+        monkeypatch.setenv('APPTAINER_TMPDIR', str(apptainer_tmp))
+    monkeypatch.setenv('APPTAINER_DISABLE_CACHE', 'true')
+    native_app = '/opt/ndnsf-di/current/bin/write-wan-video-fixture'
+    checked = []
+    run_path = module.runpy.run_path
+
+    def fake_preflight(actual_placement, resources, env):
+        assert actual_placement == placement
+        assert env['TMPDIR'] == str(image_workdir)
+        checked.append(resources)
+
+    def load(path):
+        resources = run_path(path)
+        if Path(path).name == 'prepare-native-deployment.py':
+            resources['check_slurm_image_inputs'] = fake_preflight
+        return resources
+
+    class FixtureCommandReached(Exception):
+        pass
+
+    def run(command, *, check, timeout):
+        assert checked == [REPO / 'Experiments']
+        assert check and timeout == 120
+        assert command[command.index('--workdir') + 1] == str(image_workdir)
+        assert 'TMPDIR=' + str(image_workdir) in command
+        assert 'APPTAINER_TMPDIR=' + str(apptainer_tmp) in command
+        assert 'APPTAINER_DISABLE_CACHE=true' in command
+        assert command[command.index('/fixture/runtime.sif') + 1] == native_app
+        raise FixtureCommandReached
+
+    monkeypatch.setattr(module.runpy, 'run_path', load)
+    monkeypatch.setattr(module.subprocess, 'run', run)
+    with pytest.raises(FixtureCommandReached):
+        module.prepare(tmp_path / 'output', None, None, 'single', '/spec271/wan22',
+                       4096, 0, False, local_model_cache=True, slurm_placement=placement)

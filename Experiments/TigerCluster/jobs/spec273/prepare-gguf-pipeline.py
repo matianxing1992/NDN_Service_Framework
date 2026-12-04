@@ -69,10 +69,7 @@ def render(profile, root, operator):
         node["nfd"]["socket"] = str(scratch / "sockets" / (node["id"] + ".sock"))
 
     def native_command(home, argv, inputs=()):
-        command = base["slurm_image_command"](profile, home, argv, inputs,
-                                             workdir=os.environ["TMPDIR"])
-        return ["/usr/bin/env", *(key + "=" + os.environ[key] for key in
-                ("TMPDIR", "APPTAINER_CACHEDIR", "APPTAINER_TMPDIR")), *command]
+        return base["slurm_image_command"](profile, home, argv, inputs, env=os.environ)
 
     stages = profile["stages"]
     if tuple(stage["role"] for stage in stages) != ROLES:

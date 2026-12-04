@@ -74,7 +74,8 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
         prefix = Path(slurm_placement['release']['prefix'])
 
         def image_command(home, argv, inputs=()):
-            return deployment['slurm_image_command'](slurm_placement, home, argv, inputs)
+            return deployment['slurm_image_command'](slurm_placement, home, argv, inputs,
+                                                     env=os.environ)
 
     ledger = (installed_ledger(prefix, deployment['file_digest'], capture_fixture_trace,
                                local_model_cache) if image_command is None else None)

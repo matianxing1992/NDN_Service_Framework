@@ -3,6 +3,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/RuntimeTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/DiTimelineTrace.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/pipeline-activation.hpp"
 #include "request-work-statistics.hpp"
 #ifdef NDNSF_DI_EXPERIMENT_FAULTS
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeFaultInjection.hpp"
@@ -1803,8 +1804,8 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
   const auto keepPublishedOutput = [&](const DependencyEdge& edge) {
     return !releaseAfterPublish ||
       !edge.declaredByV3 || !edge.useNdnsfDataV1 || edge.scope == *responseScope ||
-      (edge.operationKind != "TENSOR_PARTIAL" && edge.operationKind != "ACTIVATION" &&
-       edge.operationKind != "PIPELINE_TRANSFER");
+      (edge.operationKind != "TENSOR_PARTIAL" &&
+       !detail::isPipelineActivationTransfer(edge.operationKind));
   };
   // Exact publication owns the wire originals. Keep the adapter allocation
   // until its last local read, or until the caller takes its result.
