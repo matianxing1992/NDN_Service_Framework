@@ -321,3 +321,8 @@ MiniNDN。
 新增 `MoePartial`（router/routed partial 的 `[lo,hi)`）和 `MoeShared`（shared
 expert）两个 custom op。ORT 1.26 CPU 零权重 MoePartial toy 图输出 `0`；两者
 尚未组合成 TP 双 rank 图。
+
+## MoeShared ORT 验证（2026-12-04）
+
+`ndnsf.qwen4::MoeShared` 已用 ORT 1.26 CPU 零权重 toy 图验证，输出 `0`。
+MoePartial/MoeShared 均已实际可调用；TP 双 rank 图仍待组合。
