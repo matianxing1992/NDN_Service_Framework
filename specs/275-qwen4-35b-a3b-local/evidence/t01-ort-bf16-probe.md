@@ -272,3 +272,8 @@ DI `ONNX_SOURCE` catalog 和角色计划。
 `ndnsf.qwen4::GatedDelta` 已加入 custom-op 库：13 输入（hidden/9 组权重/
 convState/recurrent/config），3 输出（output/convState/recurrent）。ORT 1.26 CPU
 toy 图验证输出 `[1.03387,0]`，与 native decode 一致。尚未接入 DI catalog。
+
+## HcExpand custom op（2026-12-04）
+
+`ndnsf.qwen4::HcExpand` 已加入库：hyper/sublayer/injection/config → expanded
+hidden。ORT toy 图得到 `{6,7,8,7}`，与 native test 一致。

@@ -420,6 +420,60 @@ struct GatedDeltaOp : Ort::CustomOpBase<GatedDeltaOp, GatedDeltaKernel>
 private:
   const char* m_provider;
 };
+
+struct HcExpandKernel
+{
+  HcExpandKernel(const OrtApi&, const OrtKernelInfo*) {}
+
+  void Compute(OrtKernelContext* context) const
+  {
+    Ort::KernelContext ctx(context);
+    const auto config = ctx.GetInput(3);
+    const auto* configData = config.GetTensorData<std::int64_t>();
+    if (configData[0] != 4)
+      throw std::runtime_error("Qwen4HcExpand config must contain four integers");
+    const auto tokens = configData[1];
+    const auto streams = configData[2];
+    const auto hiddenSize = configData[3];
+    auto copy = [](const Ort::ConstValue& value, std::size_t count) {
+      const auto* data = value.GetTensorData<float>();
+      return std::vector<float>(data, data + count);
+    };
+    const auto hyper = copy(ctx.GetInput(0), tokens * streams * hiddenSize);
+    const auto sublayer = copy(ctx.GetInput(1), tokens * hiddenSize);
+    const auto injection = copy(ctx.GetInput(2), tokens * streams);
+    const auto output = ndnsf::di::qwen4::qwen4HcExpand(hyper, sublayer, injection,
+                                                        tokens, streams, hiddenSize);
+    std::vector<std::int64_t> shape{tokens, streams, hiddenSize};
+    auto result = ctx.GetOutput(0, shape);
+    std::copy(output.begin(), output.end(), result.GetTensorMutableData<float>());
+  }
+};
+
+struct HcExpandOp : Ort::CustomOpBase<HcExpandOp, HcExpandKernel>
+{
+  explicit HcExpandOp(const char* provider) : m_provider(provider) {}
+  void* CreateKernel(const OrtApi& api, const OrtKernelInfo* info) const
+  {
+    return new HcExpandKernel(api, info);
+  }
+  const char* GetName() const { return "HcExpand"; }
+  const char* GetExecutionProviderType() const { return m_provider; }
+  size_t GetInputTypeCount() const { return 4; }
+  ONNXTensorElementDataType GetInputType(size_t index) const
+  {
+    return index == 3 ? ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 :
+                        ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  }
+  size_t GetOutputTypeCount() const { return 1; }
+  ONNXTensorElementDataType GetOutputType(size_t) const
+  {
+    return ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  }
+
+private:
+  const char* m_provider;
+};
 } // namespace
 
 extern "C" OrtStatus* ORT_API_CALL
@@ -435,6 +489,7 @@ RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
       static HcMixOp hc("CPUExecutionProvider");
       static MoeForwardOp moe("CPUExecutionProvider");
       static GatedDeltaOp delta("CPUExecutionProvider");
+      static HcExpandOp expand("CPUExecutionProvider");
       Ort::CustomOpDomain result("ndnsf.qwen4");
       result.Add(&ngram);
       result.Add(&gather);
@@ -442,6 +497,7 @@ RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
       result.Add(&hc);
       result.Add(&moe);
       result.Add(&delta);
+      result.Add(&expand);
       return result;
     }();
     return ortApi->AddCustomOpDomain(options, domain);
