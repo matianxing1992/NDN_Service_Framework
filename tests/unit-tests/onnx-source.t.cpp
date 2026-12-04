@@ -1195,6 +1195,16 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
   BOOST_CHECK_CLOSE(split.weights.at(0) + split.weights.at(1), 1.0F, 0.0001);
   BOOST_CHECK_THROW(qwen4::qwen4MoeRoute({1.0F}, 1, 2, 2, 1, {1, 0, 0, 0}),
                     std::invalid_argument);
+  const qwen4::MoeRouting partialRouting{{0}, {1.0F}};
+  const std::vector<float> gateUp{1, 0, 0, 1, 1, 0, 0, 0};
+  const std::vector<float> down{1, 0, 1, 0};
+  const auto partial = qwen4::qwen4MoePartial({1.0F, 0.0F}, partialRouting,
+                                               1, 2, 2, 1, gateUp, down, 0, 1);
+  BOOST_CHECK_CLOSE(partial.at(0), 0.7310585786F, 0.0001);
+  BOOST_CHECK_CLOSE(partial.at(1), 0.7310585786F, 0.0001);
+  BOOST_CHECK_THROW(qwen4::qwen4MoePartial({1.0F, 0.0F}, partialRouting,
+                                           1, 2, 2, 1, gateUp, down, 1, 1),
+                    std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_CASE(ExternalBf16RowsRequireCastBeforeCpuMatMul)

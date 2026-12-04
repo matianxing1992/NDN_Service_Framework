@@ -126,3 +126,11 @@ RMSNorm、key/query gate、short conv 和残差组合为 `[tokens, streams, hidd
 在选中集合内归一化，返回 expert indices/weights。Native test 用 2 experts
 验证 top-1、top-2 归一化和尺寸拒绝；测试通过。实际 256-expert 权重、专家
 partial 和 SUM 尚未接入。
+
+## MoE 专家 partial（2026-12-04）
+
+新增 `qwen4MoePartial`：按路由 top-k 选专家，读取 gate/up 合并权重和 down
+权重，对 `[lo,hi)` 的 intermediate 通道计算
+`down[:,lo:hi] · (SiLU(gate)·up)`，乘 routing weight 后累加到 `[tokens,hidden]`。
+Native test 用 1 expert/2 hidden/2 intermediate 验证 `[0.7310586,0.7310586]`
+和空范围拒绝；测试通过。TP rank 的 256 通道分片、真实 256 experts 和 SUM 仍待接入。

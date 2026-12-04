@@ -61,4 +61,52 @@ qwen4MoeRoute(const std::vector<float>& hidden, std::int64_t tokens,
   return result;
 }
 
+std::vector<float>
+qwen4MoePartial(const std::vector<float>& hidden, const MoeRouting& routing,
+                std::int64_t tokens, std::int64_t hiddenSize, std::int64_t intermediate,
+                std::int64_t topK, const std::vector<float>& gateUp,
+                const std::vector<float>& down, std::int64_t lo, std::int64_t hi)
+{
+  if (tokens <= 0 || hiddenSize <= 0 || intermediate <= 0 || topK <= 0 || lo < 0 ||
+      hi <= lo || hi > intermediate ||
+      hidden.size() != static_cast<std::size_t>(tokens * hiddenSize) ||
+      routing.indices.size() != static_cast<std::size_t>(tokens * topK) ||
+      routing.weights.size() != routing.indices.size() ||
+      gateUp.size() % static_cast<std::size_t>(2 * intermediate * hiddenSize) != 0 ||
+      down.size() % static_cast<std::size_t>(hiddenSize * intermediate) != 0)
+    throw std::invalid_argument("QWEN4_MOE_PARTIAL");
+  const auto experts = gateUp.size() / static_cast<std::size_t>(2 * intermediate * hiddenSize);
+  if (down.size() / static_cast<std::size_t>(hiddenSize * intermediate) != experts)
+    throw std::invalid_argument("QWEN4_MOE_PARTIAL");
+  std::vector<float> output(static_cast<std::size_t>(tokens * hiddenSize), 0.0F);
+  for (std::int64_t token = 0; token < tokens; ++token)
+    for (std::int64_t choice = 0; choice < topK; ++choice) {
+      const auto expert = routing.indices[static_cast<std::size_t>(token * topK + choice)];
+      const auto weight = routing.weights[static_cast<std::size_t>(token * topK + choice)];
+      if (expert < 0 || expert >= experts || !std::isfinite(weight))
+        throw std::invalid_argument("QWEN4_MOE_ROUTING");
+      for (std::int64_t channel = lo; channel < hi; ++channel) {
+        double gate = 0;
+        double up = 0;
+        for (std::int64_t column = 0; column < hiddenSize; ++column) {
+          const auto input = hidden[static_cast<std::size_t>(token * hiddenSize + column)];
+          gate += static_cast<double>(input) *
+            gateUp[static_cast<std::size_t>((expert * 2 * intermediate + channel) * hiddenSize +
+                                            column)];
+          up += static_cast<double>(input) *
+            gateUp[static_cast<std::size_t>((expert * 2 * intermediate + intermediate + channel) *
+                                            hiddenSize + column)];
+        }
+        const auto activated = static_cast<float>(gate) /
+          (1.0F + std::exp(-static_cast<float>(gate))) * static_cast<float>(up);
+        for (std::int64_t column = 0; column < hiddenSize; ++column)
+          output[static_cast<std::size_t>(token * hiddenSize + column)] +=
+            weight * activated *
+            down[static_cast<std::size_t>((expert * hiddenSize + column) * intermediate +
+                                          channel)];
+      }
+    }
+  return output;
+}
+
 } // namespace ndnsf::di::qwen4
