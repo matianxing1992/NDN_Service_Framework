@@ -142,3 +142,10 @@ Native test 用 1 expert/2 hidden/2 intermediate 验证 `[0.7310586,0.7310586]`
 rank0 `[0,256)`、rank1 `[256,512)`、越界 rank 拒绝，以及 `{1,2,3}+{4,5,6}`
 得到 `{5,7,9}` 和 shape 拒绝；测试通过。真实 TP SUM 的 NDN 依赖/序号检查
 仍待接入。
+
+## Gated DeltaNet 单 token 步（2026-12-04）
+
+新增 `qwen4GatedDeltaStep`：Q/K L2 norm、Q 再除 sqrt(head_dim)、按 value head
+分组、decay、delta-rule 状态更新和输出读取。Native test 用 1 key head/2 value
+heads、2×2 状态验证输出 `1.4142135624` 和状态 `2.0`；尺寸错误拒绝。测试通过。
+chunked prefill、conv1d、A_log/dt_bias 和真实权重仍未接入。
