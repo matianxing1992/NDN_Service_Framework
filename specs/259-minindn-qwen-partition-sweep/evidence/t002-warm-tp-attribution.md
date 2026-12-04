@@ -7414,3 +7414,75 @@ ProviderRoleWorker::publishOutput
 这是从 `std::vector<uint8_t>` 构造 `std::string` 的拷贝，典型发生在对象编码/解码路径。
 
 **下一轮定位这个拷贝的具体位置。**本轮未改产品代码。
+
+## 定位 `_M_construct` 拷贝：三个候选逐一排查（本轮）
+
+上一轮把 14.56% 的 `basic_string::_M_construct<unsigned char*>` 定为下一步目标。
+本轮逐一排查候选，**三个都不是主因**。
+
+### 排除了什么
+
+| 候选 | 位置 | 结论 |
+| --- | --- | --- |
+| `readString`（manifest 字符串） | `TensorBundleCodec.cpp:159-168` | 只处理元数据，每 bundle 约 16 个短字符串；即使 13,888 对象 × 16 也只有 22 万次小拷贝，不足以占 14.56% |
+| `decodeTensorBundle` 的 payload 拷贝 | `TensorBundleCodec.cpp:1066` | **确实每张量全量拷贝**，但调用它的是 YOLO 的 `isCanonicalYoloMergeInput` 分支（`NdnsfCollaborationDependencyIo.cpp:79`）与终态检查（`NativeEpochCoordinator.cpp:318/858`），不在 Qwen TP 的依赖热路径上 |
+| `hasTerminalMarker` 为读 1 字节 bool 而解码整个 bundle | `NativeEpochCoordinator.cpp:318` | 是明确的浪费，但只在终态检查时调用，频率低 |
+
+### 一个值得记录的发现
+
+`TensorBundleCodec.cpp:1060-1072` 的两个模板分支：
+
+```cpp
+if constexpr (std::is_same_v<Tensor, NamedTensor>) {
+  tensor.payload = readBytes(payload, offset, payloadSize);   // 全量拷贝
+}
+else {
+  tensor.payload = ndn::span<const std::uint8_t>(...);        // 零拷贝视图
+}
+```
+
+**零拷贝的 `decodeTensorBundleViews` 已经存在**，且 `NativeEpochCoordinator.cpp:923/1214` 已在用它。
+但 `:318`/`:858` 仍用拷贝版本。**这说明同一份数据在同一组件内存在两条路径，
+其中一条是零拷贝的。**
+
+### 为什么本轮没有定位到主因
+
+perf 的调用图被内联打平 —— `_M_construct` 的上层只剩它自己和一个无法解析的地址
+（`0x2d656d69746e7572`，实为 ASCII `"runtime-"` 的字节逆序，是字符串常量被误当作返回地址）。
+**要定位真正的调用者，需要在启用 `--host-debug-info=full` 的构建上重采**，
+否则只能靠代码搜索推断，而本轮的三次推断都指向了非热路径。
+
+### 下一步
+
+**用 `--host-debug-info=full` 重建并重采 perf**，让调用栈可解析。
+这是继续这条路的前置条件；在拿到可解析的栈之前，继续按代码猜只会重复本轮的误判。
+
+**本轮未改产品代码。**
+
+### 补充：调用链虽被内联，但页错误揭示了分配模式
+
+`perf report -g graph,0.5,caller` 显示 `_M_construct` 的上层确实被内联打平，
+但同一调用链下挂着：
+
+```
+7.07%  __memmove_avx_unaligned_erms
+3.98%  [k] clear_page_rep
+         asm_exc_page_fault → do_user_addr_fault → handle_mm_fault
+         → do_anonymous_page → alloc_pages_vma → get_page_from_freelist
+```
+
+**`clear_page_rep` 加页错误链说明每次都分配新页** —— 即这不是"拷贝到已有缓冲"，
+而是**每次构造都申请新的大块内存**，内核需要清零整页。
+
+加起来：14.56%（string 构造）+ 7.07%（memmove）+ 3.98%（清零新页）= **25.61%**。
+
+**所以真正的问题不是"拷贝了一次"，而是"每次拷贝都重新分配大缓冲"。**
+
+这给出一个比"消除拷贝"更容易实施的优化方向：**复用缓冲**。
+若 `_M_construct` 的目标字符串可以复用已分配的容量，`clear_page_rep` 的 3.98%
+会消失，`memmove` 也可能减少。
+
+**这仍需先定位到具体调用点**，而内联栈无法提供。下一步应改用
+`perf record --call-graph dwarf` 或 `-m8`, 以获取未被内联截断的调用者信息。
+
+**本轮未改产品代码。**
