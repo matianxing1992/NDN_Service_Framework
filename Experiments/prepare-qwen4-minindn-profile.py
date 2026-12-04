@@ -32,6 +32,8 @@ def prepare(assets, fixture_path, output, timeout, capture):
         raise ValueError("QWEN4_PROFILE_SOURCE_IDENTITY")
     if fixture["tokenizerSha256"] != recipe["files"]["tokenizer"]["sha256"]:
         raise ValueError("QWEN4_PROFILE_TOKENIZER_IDENTITY")
+    if fixture["eosTokenIds"] != contract["eosTokenIds"]:
+        raise ValueError("QWEN4_PROFILE_STOP_TOKEN_IDENTITY")
     plan = catalog["splitter"]["step_template_v2"]
     stages = [stage["unit_role_ids"] for stage in plan["stage_layout"]]
     if tuple(map(len, stages)) not in ((1,), (1, 1), (2,)):

@@ -1,6 +1,7 @@
 {
   "tokenizerSha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
   "userText": ["Write a Python function.", "Use recursion."],
+  "eosTokenIds": [248046, 248044],
   "maxNewTokens": 3,
   "turns": [
     [248045, 846, 198, 7734, 264, 12654, 709, 13, 248046, 198, 248045, 74455, 198, 248068],
