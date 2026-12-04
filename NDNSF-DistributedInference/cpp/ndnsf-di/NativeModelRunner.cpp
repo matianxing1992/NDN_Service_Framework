@@ -243,6 +243,15 @@ NativeModelRunner::runtimeMetricsSnapshot() const
   return std::nullopt;
 }
 
+std::optional<NativeBackendExecutionTiming>
+NativeModelRunner::lastBackendExecution() const
+{
+  if (auto metrics = runtimeMetricsSnapshot(); metrics && metrics->lastBackendExecution) {
+    return std::move(metrics->lastBackendExecution);
+  }
+  return std::nullopt;
+}
+
 bool
 NativeModelRunner::supportsOpaqueStateHandles() const
 {

@@ -498,6 +498,8 @@ void runAdmissionCase(AdmissionCase mode, bool inBandXor = false, bool advertise
   if (mode == AdmissionCase::OverlappingIndexBudget) limits.maxRetainedBytes = 256 * 1024;
   limits.maxInputAcquisitionMs = mode == AdmissionCase::ImmutableGeneric ||
       mode == AdmissionCase::ReusableLarge || mode == AdmissionCase::CanonicalManifest ? 5000 : 300;
+  // Keep the missing operations pending while this fixture checks shared-pool progress.
+  if (mode == AdmissionCase::ConcurrentIndependentObject) limits.maxInputAcquisitionMs = 2000;
   auto sourceRegistration = source.addScopedCollaborationHandler(profile.serviceName, {"/source"}, ack,
     [root, a, b, mode, inBandXor, observed, immutablePayload, &environment,
      advertiseLarge](ServiceProvider::CollaborationContext& context, const RequestMessage&) {
@@ -871,12 +873,22 @@ void runAdmissionCase(AdmissionCase mode, bool inBandXor = false, bool advertise
             throw std::runtime_error("independent input mismatch");
         };
         auto third = context.startInputAdmission({independent}, independentValidator, independentResolver);
+        auto ready = std::make_shared<std::promise<void>>();
+        auto readyFuture = ready->get_future();
+        const auto submitReady = context.makeDependencyCompletionSubmitter();
+        const bool queued = submitReady([ready] { ready->set_value(); });
         auto result = third.get();
+        const bool readyCompleted = queued &&
+          readyFuture.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+        const bool missingReadsStillPending =
+          first.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready &&
+          second.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready;
         first.cancel();
         second.cancel();
         const auto firstResult = first.get();
         const auto secondResult = second.get();
-        observed->lifetimeChecks = result.status == InputAdmissionStatus::Ready &&
+        observed->lifetimeChecks = readyCompleted && missingReadsStillPending &&
+          result.status == InputAdmissionStatus::Ready &&
           firstResult.status == InputAdmissionStatus::Cancelled && secondResult.status == InputAdmissionStatus::Cancelled &&
           result.inputs && result.inputs->isCurrent();
         if (result.status == InputAdmissionStatus::Ready) {

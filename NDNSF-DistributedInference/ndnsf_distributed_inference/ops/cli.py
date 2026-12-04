@@ -47,6 +47,15 @@ def build_parser():
                                  help='enable NDN diagnostic logs for this boot')
             command.add_argument('--timing', action='store_true',
                                  help='enable native phase measurements for this boot')
+        if name == 'up':
+            command.add_argument('--performance-only', action='store_true',
+                                 help='measure normal inference with diagnostic collection disabled')
+            command.add_argument('--warmup-first-turn', action='store_true',
+                                 help='warm fixed MiniNDN Providers before launching the measured Requester')
+        if name in ('up', 'benchmark-repo'):
+            command.add_argument('--cpu-placement', type=Path,
+                                 help='MiniNDN actor-to-CPU JSON (include all managed Providers '
+                                      'for inference)')
         if name == 'benchmark-repo':
             command.add_argument('--source', help='regular file of the selected size for publication')
             command.add_argument('--file-bytes', type=int, choices=REPO_BENCHMARK_FILE_SIZES,
@@ -58,8 +67,6 @@ def build_parser():
             command.add_argument('--authentication', choices=(REPO_BENCHMARK_AUTHENTICATION,),
                                  help='packet authentication (manifest is used by default)')
             command.add_argument('--signing-certificate', help='data signing certificate NDN name')
-            command.add_argument('--cpu-placement', type=Path,
-                                 help='local benchmark JSON with actor IDs and CPU lists')
             for flag, (choices, _) in REPO_MANIFEST_BENCHMARK_OPTIONS.items():
                 command.add_argument('--' + flag, choices=choices)
         if name == 'down':
@@ -123,11 +130,18 @@ def main(argv=None, *, deployment_factory=None, client_factory=None):
                         value = getattr(args, flag.replace('-', '_'))
                         if value is not None:
                             options['repo_benchmark'][flag] = value
-                    if args.cpu_placement is not None:
-                        from .deployment_config import _read_json
-                        options['repo_benchmark']['cpu_placement'] = _read_json(args.cpu_placement)
+                if getattr(args, 'cpu_placement', None) is not None:
+                    from .deployment_config import _read_json
+                    placement = _read_json(args.cpu_placement)
+                    if not isinstance(placement, dict):
+                        parser.error('--cpu-placement requires an actor-to-CPU mapping')
+                    options.get('repo_benchmark', options)['cpu_placement'] = placement
                 if getattr(args, 'actor', None) is not None:
                     options['actor_id'] = args.actor
+                if getattr(args, 'warmup_first_turn', False):
+                    options['warmup_first_turn'] = True
+                if getattr(args, 'performance_only', False):
+                    options['performance_only'] = True
                 result = run_cluster(args.cluster_command, args.config, args.timeout,
                                      debug=getattr(args, 'debug', False),
                                      timing=getattr(args, 'timing', False), **options)

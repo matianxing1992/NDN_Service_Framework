@@ -41,6 +41,8 @@ struct NativeProjectionContext
   bool requireTensorSegmentManifests = false;
   // Both fields originate from the same authenticated ACK for this request.
   std::map<std::string, std::uint64_t> manifestSegmentBytesByProvider;
+  // Resolved from the current authenticated token input, excluding any retained prefix.
+  std::size_t prefillTokenCount = 0;
 };
 
 class NativePlanProjectionBuilder final

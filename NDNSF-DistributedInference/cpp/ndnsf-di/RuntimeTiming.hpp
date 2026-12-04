@@ -210,6 +210,9 @@ runtimeTimingOutputMutex()
 // backend.  Callers must assemble the whole record before invoking this
 // function; mixing multi-insertion stdout records with NDN_LOG output can
 // corrupt a line when stdout and stderr are redirected to the same file.
+bool
+isRuntimeEvidenceEnabled();
+
 void
 logRuntimeEvidence(const std::string& record);
 

@@ -116,10 +116,14 @@ NativeQwenLayerSplit::lowerSourceHybrid(const NativeModelDescriptor& model,
   const std::map<std::string, NativeRoleResourceRequirement>& resources,
   const NativeOnnxGraphInspection& source, const QwenTpSourceRegionPort& region,
   const NativeStateTensorMapping& stateMapping, const ExtensionControl& control,
-  const std::map<std::string, std::vector<std::uint64_t>>& rankWeights) const
+  const std::map<std::string, std::vector<std::uint64_t>>& rankWeights,
+  QwenTpProjection projection) const
 {
   if (m_modelFamily != "qwen" || m_roles.empty() || !region)
     throw std::invalid_argument("Qwen SOURCE tensor plan requires stages and a source region");
+  const bool fullK = projection != QwenTpProjection::PARTIAL_SUM;
+  if (fullK && (m_roles.size() != 1 || m_tensorDegrees.front() < 2))
+    throw std::invalid_argument("full-K Qwen projection requires one multi-rank stage");
   std::vector<QwenTpStageWindow> windows;
   std::vector<std::vector<QwenTpUnit>> stageUnits;
   std::map<std::string, std::string> artifacts;
@@ -149,6 +153,7 @@ NativeQwenLayerSplit::lowerSourceHybrid(const NativeModelDescriptor& model,
     window.stageId = role;
     window.layerBegin = begin;
     window.layerEnd = end;
+    window.projection = projection;
     if (const auto weights = rankWeights.find(role); weights != rankWeights.end()) {
       if (degree < 2 || weights->second.size() != degree)
         throw std::invalid_argument("tensor rank weights disagree with stage degree");
@@ -157,9 +162,12 @@ NativeQwenLayerSplit::lowerSourceHybrid(const NativeModelDescriptor& model,
         return range.kvEnd - range.kvBegin == ranges.front().kvEnd &&
                range.ffnEnd - range.ffnBegin == ranges.front().ffnEnd;
       });
-      if (!equal)
+      if (fullK || !equal)
         window.rankRanges = std::move(ranges);
       ++resolvedStages;
+    }
+    else if (fullK) {
+      window.rankRanges = resolveQwenTpRankRanges(shape, std::vector<std::uint64_t>(degree, 1));
     }
     if (stage > 0) {
       window.upstreamUnit = stageUnits[stage - 1].front().roleId;

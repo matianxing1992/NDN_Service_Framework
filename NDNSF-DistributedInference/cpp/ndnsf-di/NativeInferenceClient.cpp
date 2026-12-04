@@ -3097,10 +3097,10 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
         capabilities.setField(
           ndn_service_framework::RequestCapabilities::RESPONSE_MANIFEST_V1_FIELD, "required");
       }
-      if (!operation->options.generation || !operation->options.generation->enabled) {
-        capabilities.setField(NATIVE_PROVIDER_TENSOR_TRANSPORT_V1_FIELD, "optional");
-        capabilities.setField(NATIVE_PROVIDER_SEGMENT_MANIFEST_V1_FIELD, "optional");
-      }
+      const bool generation = operation->options.generation && operation->options.generation->enabled;
+      capabilities.setField(NATIVE_PROVIDER_TENSOR_TRANSPORT_V1_FIELD, "optional");
+      capabilities.setField(NATIVE_PROVIDER_SEGMENT_MANIFEST_V1_FIELD,
+                            generation ? NATIVE_GENERATION_SEGMENT_MANIFEST_REQUEST : "optional");
       capabilities.setField(ndn_service_framework::RequestCapabilities::PUBLIC_REQUEST_ID_FIELD,
                             operation->publicRequestId);
       const bool supplyDiscovery = operation->encodedRequest && operation->encodedRequest->discoveryPayload &&

@@ -225,6 +225,7 @@ namespace ndn_service_framework{
         friend struct test::InvocationNamesOracle;
         friend struct test::TensorOriginalOracle;
         private:
+            struct CollaborationInvocation;
             /** Internal Core adapter hook. Applications cannot provide
              * recovery policy or network fetch callbacks. */
             using ExactDataWireRecovery = std::function<std::optional<ndn::Buffer>(
@@ -262,6 +263,10 @@ namespace ndn_service_framework{
                 std::future_status wait_for(std::chrono::milliseconds duration) const;
                 std::optional<ExactDataBatchResult> get();
                 CollaborationTransferMetrics metricsSnapshot() const;
+                /** Notify once when a batch settles, or when a manifest read
+                 * settles its root. Invoke inline if already ready. The
+                 * continuation must only schedule work, never wait for Face. */
+                void notifyWhenReadable(std::function<void()> continuation);
                 /** Switch a content batch to published-Data retries after manifest admission. */
                 void confirmPublication();
                 /** Await the authenticated application's root Content on the handler worker. */
@@ -1163,7 +1168,54 @@ namespace ndn_service_framework{
                 bool streamCancelled() const;
                 std::chrono::milliseconds streamRemainingDeadline() const;
 
+                using Continuation = std::function<void(CollaborationContext&)>;
+                using Resume = std::function<bool(Continuation)>;
+                /** Yield this scoped handler. The one-shot resume callback
+                 *  queues a continuation on the Provider handler executor.
+                 *  Retain the callback, not a reference to this context. */
+                Resume defer();
+
+                /** Reserve one handler queue slot for an owned work completion.
+                 *  If admission closes, the continuation is discarded on the
+                 *  handler executor so its captures can safely drain there.
+                 *  The caller holds retainDeferredWork() until its work drains.
+                 */
+                Resume deferOwnedWork();
+                /** Anchor the step to the invocation timer. The returned
+                 *  notification can be held by an input borrowed by the step
+                 *  without retaining the step. Retirement queues its cleanup.
+                 */
+                std::function<void()> deferOwnedWork(Continuation next);
+
+                /**
+                 * Retain the context and registration drain lease for submitted work.
+                 * Acquire once after defer(), and release when that work and its
+                 * callbacks stop borrowing the context. The registration owner must
+                 * drain before destroying its Provider. This lease cannot resume or
+                 * authorize an invocation and must stay outside the invocation.
+                 */
+                std::shared_ptr<void> retainDeferredWork();
+
+                using WorkRetirement = std::function<void(std::function<void()>)>;
+                /** Retain the registration before submission and reserve one handler
+                 *  turn for cleanup after a closed invocation's work settles. The
+                 *  reserved turn grants no work authority. */
+                WorkRetirement reserveOwnedWork();
+
+                /** Submit a dependency completion whose data is already available.
+                 *  Tasks must finish without waiting for another fetch worker.
+                 */
+                std::function<bool(std::function<void()>)> makeDependencyCompletionSubmitter();
+                std::function<bool(std::function<void()>)> makeDependencyCompletionSubmitter(
+                    bool allowHandler);
+                bool usesHandlerForCollaborationCompletions() const noexcept;
+                /** Attach a service's ready queue to this serial handler. Keep the
+                 * returned notification while the service owns the source. */
+                std::function<void()> attachHandlerWorkSource(BoundedWorkerPool::WorkSource run);
+
             private:
+                friend struct CollaborationInvocation;
+                std::weak_ptr<CollaborationInvocation> m_invocation;
                 friend class ndnsf::di::NdnsfCollaborationDependencyIo;
                 friend struct test::ExactPublicationOracle;
                 friend struct test::Spec226RecoveryOracle;
@@ -1251,7 +1303,8 @@ namespace ndn_service_framework{
                     std::function<bool()> shouldCancel,
                     std::function<void(std::exception_ptr)> onFirstReadStarted,
                     std::function<bool()> onValidatedData, std::size_t maxOutstanding,
-                    CollaborationLocalWorkObserver observer = {});
+                    CollaborationLocalWorkObserver observer = {},
+                    std::function<void()> onComplete = {});
 
                 bool
                 replayManifestAuthenticatedExactData(
@@ -1527,6 +1580,9 @@ namespace ndn_service_framework{
             void setPendingRequestTimeoutGrace(ndn::time::milliseconds grace);
             void setPerformanceMode(bool enabled);
             void setHandlerThreads(size_t n);
+            /** Reuse the application pool for nonblocking collaboration completions.
+             * Configure before processing events. Synchronous reads retain the fetch pool. */
+            void enableHandlerForCollaborationCompletions();
             /** Give one registered synchronous unary service an independent bounded worker.
              * Configure on the Face thread or before the Provider starts processing events. */
             void reserveUnaryHandler(const ndn::Name& serviceName);
@@ -2040,6 +2096,11 @@ namespace ndn_service_framework{
             void insertDataIntoIMS(const ndn::Data& data);
             void insertDataIntoIMS(const ndn::Data& data,
                                    const ndn::time::milliseconds& freshness);
+            void collectPendingImsInterestsLocked(
+                const ndn::Data& insertedData,
+                bool ownedStreamEvent,
+                bool matchFullName,
+                std::vector<std::shared_ptr<const ndn::Data>>& toSend);
             void satisfyPendingImsInterestsLocked(const ndn::Data& insertedData,
                                                      bool ownedStreamEvent = false,
                                                      bool matchFullName = false);
@@ -2306,6 +2367,7 @@ namespace ndn_service_framework{
                 std::condition_variable targetedHandlersDrained;
                 std::size_t activeTargetedHandlers = 0;
                 std::size_t activeCollaborationHandlers = 0;
+                std::vector<std::weak_ptr<CollaborationInvocation>> deferredCollaborations;
                 std::mutex ackCancellationMutex;
                 std::vector<std::weak_ptr<std::atomic<bool>>> ackCancellations;
 
@@ -2344,11 +2406,9 @@ namespace ndn_service_framework{
                     }
                 }
 
-                void markClosed() noexcept
-                {
-                    std::lock_guard<std::mutex> lock(targetedHandlerMutex);
-                    closed.store(true, std::memory_order_release);
-                }
+                void markClosed() noexcept;
+                bool trackDeferredCollaboration(
+                    const std::shared_ptr<CollaborationInvocation>& invocation);
 
                 void trackAckCancellation(
                     const std::shared_ptr<std::atomic<bool>>& cancellation)
@@ -2386,6 +2446,11 @@ namespace ndn_service_framework{
                 std::size_t activeOwnerCalls = 0;
                 std::optional<ndn::Name> reservedUnaryService;
                 BoundedWorkerPool reservedUnaryPool{"ServiceProvider reserved unary handler", 32};
+                bool collaborationCompletionsOnHandler = false;
+                // Admission and retirement use Face. The mutex also covers owner destruction.
+                std::mutex preparationReadMutex;
+                std::deque<std::function<void()>> preparationReads;
+                std::size_t activePreparationReads = 0;
 
                 ServiceProvider* acquireOwner() noexcept
                 {
@@ -2580,6 +2645,14 @@ namespace ndn_service_framework{
                 const ndn::Name& serviceName,
                 std::optional<ControllerVersion> version,
                 std::shared_ptr<RegistrationState> registrationState = nullptr);
+            using PreparationReadCompletion = std::function<void(LargeDataFetchResult)>;
+            bool startCollaborationPreparationRead(
+                ndn::Name dataName, std::string serviceName, CollaborationWorkFence fence,
+                DataNameReadMode readMode, PreparationReadCompletion complete,
+                std::function<void()> started = {});
+            BoundedWorkerPool& collaborationCompletionPool() noexcept;
+            void startQueuedCollaborationPreparationReads();
+            std::function<bool()> retainPreparationReadAuthority(std::function<bool()> current);
             LargeDataFetchResult fetchAndDecryptLargeDataUntil(
                 const ndn::Name& encryptedDataName, const std::string& serviceName,
                 std::chrono::steady_clock::time_point deadline,
@@ -2598,6 +2671,27 @@ namespace ndn_service_framework{
                 const ProtectedBlobManifest* authenticatedManifest = nullptr,
                 std::shared_ptr<const HybridMessageKeyOriginals> authenticatedKeys = {},
                 const ProtectedRequestInputReference* requestInput = nullptr);
+            // An empty result transfers completion to onPreparationReady.
+            std::optional<LargeDataFetchResult> readLargeDataUntil(
+                const ndn::Name& encryptedDataName, const std::string& serviceName,
+                std::chrono::steady_clock::time_point deadline,
+                std::function<bool()> current, DataNameReadMode readMode,
+                const ndn::Name& expectedProducer,
+                const ScopedProtectedObjectKeys* objectKeys,
+                ndn::ConstBufferPtr authenticatedEnvelope,
+                const ProtectedBlobManifest* authenticatedManifest,
+                std::shared_ptr<const HybridMessageKeyOriginals> authenticatedKeys,
+                const ProtectedRequestInputReference* requestInput,
+                ndn::ConstBufferPtr verifiedPreparationBody,
+                PreparationReadCompletion onPreparationReady);
+            void startLargeDataMessageKeyRead(
+                const ndn::Name& producer, const std::string& serviceName,
+                std::shared_ptr<const HybridMessageEnvelope> envelope, bool explicitProducerBound,
+                std::shared_ptr<const HybridMessageKeyOriginals> authenticatedKeys,
+                std::function<bool()> current,
+                std::function<void(const ndn::Buffer&)> onKey,
+                std::function<void(std::string)> onError,
+                std::function<void()> onUnwrap = {});
             struct ImmutablePublicationOperation
             {
                 std::shared_ptr<std::mutex> authorityMutex;
@@ -2654,6 +2748,18 @@ namespace ndn_service_framework{
                 const std::string& suppressionReason = "",
                 const std::string& finalStatus = "",
                 bool deferExternalCallback = false);
+
+            ProviderRequestLifecycleStatus& recordProviderRequestLifecycleState(
+                const ndn::Name& requestId,
+                const ndn::Name& serviceName,
+                ProviderRequestLifecycleState state,
+                const std::string& suppressionReason,
+                const std::string& finalStatus);
+
+            std::function<void()> finishCollaborationHandlerOnEventLoop(
+                const ndn::Name& requestId,
+                const ndn::Name& serviceName,
+                const std::shared_ptr<RegistrationState>& registration);
 
             /** Attach streamed provider state to an existing pending request. */
             std::shared_ptr<StreamInvocationLifecycle>
@@ -2762,9 +2868,13 @@ namespace ndn_service_framework{
                 const RequestMessage& requestMessage,
                 const ServiceSelectionMessage& selectionMessage,
                 const std::string& selectionDigest);
-            void publishStreamEventOnFaceEventLoop(
+            static void publishStreamEventOnFaceEventLoop(
+                const std::weak_ptr<RegistrationControl>& registrationControl,
                 PublishedStreamEvent event,
-                uint64_t retentionMs);
+                uint64_t retentionMs,
+                const ndn::Name& pendingKey,
+                const std::shared_ptr<StreamInvocationLifecycle>& lifecycle,
+                uint64_t deadlineEpochMs);
             void onStreamEvent(const ndn::svs::SVSPubSub::SubscriptionData& subscription);
             bool dispatchCollaborationExecutionAsync(
                 const ndn::Name& requesterName,
@@ -3327,13 +3437,14 @@ namespace ndn_service_framework{
             uint64_t m_policyGracePeriodMs = 0;
             HybridMessageCrypto m_hybridMessageCrypto;
             HybridCryptoCounters m_hybridCryptoCounters;
-            SerializedWorkerQueue m_cryptoProduceQueue{"ServiceProvider NAC-ABE produce"};
             BoundedWorkerPool m_handlerPool{"ServiceProvider application handlers"};
             BoundedWorkerPool m_ackPool{"ServiceProvider ACK handlers"};
             // Shared with queued Face callbacks; inspect before dereferencing this.
             std::shared_ptr<std::atomic<bool>> m_fetchStopping =
                 std::make_shared<std::atomic<bool>>(false);
-            BoundedWorkerPool m_fetchPool{"ServiceProvider collaboration fetches"};
+            static constexpr std::size_t COLLABORATION_FETCH_CAPACITY = 1024;
+            BoundedWorkerPool m_fetchPool{
+                "ServiceProvider collaboration fetches", COLLABORATION_FETCH_CAPACITY};
             BoundedWorkerPool m_retainedPacketReadPool{"ServiceProvider exact packet reads", 256};
             std::shared_ptr<std::atomic_size_t> m_retainedPacketReads =
                 std::make_shared<std::atomic_size_t>(0);

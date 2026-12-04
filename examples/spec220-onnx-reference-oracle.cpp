@@ -2,6 +2,7 @@
 #include "onnx-kv-state-probe.hpp"
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeGenerationLimits.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeConversationJournal.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeConversationWire.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
@@ -270,6 +271,8 @@ public:
       const auto& scalars = tensor.values;
       if (tensor.shape != shape || tensor.elementType != elementType || scalars.size() != extent)
         reject("complete-kv-shape-or-type" + context);
+      std::size_t overTolerance = 0;
+      double shardMaxError = 0;
       for (std::size_t i = 0; i < extent; ++i) {
         const auto index = rank * extent + i;
         const double actual = scalars[i];
@@ -294,12 +297,35 @@ public:
         const auto error = std::abs(reference - actual);
         const double tolerance = type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
           type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 ? 1e-5 + 1e-4 * std::abs(reference) : 0;
-        if (!std::isfinite(error) || error > tolerance)
-          reject("complete-kv-value" + context + ":index=" + std::to_string(index));
+        if (!std::isfinite(error) || error > tolerance) {
+          if (m_firstKvMismatch.empty()) {
+            const NativeJson values{{"observed", actual}, {"reference", reference},
+                                    {"absoluteError", error}, {"tolerance", tolerance}};
+            m_firstKvMismatch = "complete-kv-value" + context + ":index=" +
+              std::to_string(index) + ":values=" + values.dump();
+          }
+          ++overTolerance;
+          shardMaxError = std::max(shardMaxError, std::isfinite(error) ? error :
+                                   std::numeric_limits<double>::infinity());
+        }
         maxError = std::max(maxError, error);
         ++valuesCompared;
       }
+      if (overTolerance != 0) {
+        m_kvMismatchShards.push_back({{"tensor", input}, {"role", owner->second[rank]},
+                                     {"values", extent}, {"overTolerance", overTolerance},
+                                     {"maxAbsoluteError", shardMaxError}});
+      }
       m_tensors.erase(found);
+    }
+  }
+
+  void
+  requireKvEpochMatch() const
+  {
+    if (!m_firstKvMismatch.empty()) {
+      reject(m_firstKvMismatch + ":comparedValues=" + std::to_string(valuesCompared) +
+             ":mismatchingShards=" + m_kvMismatchShards.dump());
     }
   }
 
@@ -352,6 +378,9 @@ public:
   double maxLogitsError = 0;
 
 private:
+  std::string m_firstKvMismatch;
+  NativeJson m_kvMismatchShards = NativeJson::array();
+
   struct ObservedState
   {
     std::vector<std::int64_t> shape;
@@ -366,9 +395,20 @@ private:
         document.at("provider") != capture.provider)
       reject("complete-kv-provider");
     const auto& record = document.at("record");
-    const auto request = std::find_if(capture.requests.begin(), capture.requests.end(),
-      [&] (const auto& item) { return item.at("requestId") == record.at("requestId"); });
-    if (request == capture.requests.end() || record.at("providerBootId") != capture.boot ||
+    const auto matchesRequest = [&] (const auto& item) {
+      return item.at("requestId") == record.at("requestId");
+    };
+    const auto measured = std::find_if(capture.requests.begin(), capture.requests.end(),
+                                       matchesRequest);
+    const NativeJson* request = measured == capture.requests.end() ? nullptr : &*measured;
+    if (request == nullptr && capture.warmupRequests != nullptr) {
+      const auto& warmups = *capture.warmupRequests;
+      const auto warmup = std::find_if(warmups.begin(), warmups.end(), matchesRequest);
+      if (warmup != warmups.end()) {
+        request = &*warmup;
+      }
+    }
+    if (request == nullptr || record.at("providerBootId") != capture.boot ||
         record.at("role") != request->at("role") ||
         record.at("attemptEpoch") != request->at("attemptEpoch") ||
         record.at("planDigest") != request->at("planDigest"))
@@ -382,7 +422,10 @@ private:
         record.at("transitionKind") !=
           (epoch == 0 ? "PREFILL" : epoch + 1 == count ? "CHECKPOINT_FINALIZE" : "DECODE"))
       reject("complete-kv-epoch-binding");
-    const auto round = static_cast<std::size_t>(request - capture.requests.begin());
+    if (measured == capture.requests.end()) {
+      return;
+    }
+    const auto round = static_cast<std::size_t>(measured - capture.requests.begin());
     const auto role = record.at("role").get<std::string>();
     if (record.contains("logits")) {
       const auto& logits = record.at("logits");
@@ -435,11 +478,13 @@ private:
 } // namespace
 
 NativeJson
-validateOnnxReference(const NativeJson& requester, const std::string& expectedRuntimeVersion,
+validateOnnxReference(const NativeJson& requester,
+                      const std::optional<std::string>& expectedRuntimeVersion,
                       const std::vector<CompleteKvCapture>& captures)
 {
-  if (expectedRuntimeVersion.empty() || expectedRuntimeVersion != Ort::GetVersionString())
+  if (expectedRuntimeVersion && *expectedRuntimeVersion != Ort::GetVersionString())
     reject("runtime-version");
+  std::vector<std::int64_t> logicalPrefix;
   const auto& turns = requester.at("turns");
   if (turns.empty() || turns.size() > 8) reject("turn-bound");
   const bool grouped = turns.at(0).contains("conversation_id");
@@ -504,14 +549,38 @@ validateOnnxReference(const NativeJson& requester, const std::string& expectedRu
     journal.at("identity").get<std::string>(), journalKeys);
   const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
     std::chrono::system_clock::now().time_since_epoch()).count();
+  std::vector<NativeJson> journalRecords;
+  NativeJson placement;
+  std::string roleDigest;
+  if (!expectedRuntimeVersion) {
+    NativeConversationJournalConfig config;
+    config.stateRoot = journal.at("state_root").get<std::string>();
+    config.identity = journal.at("identity").get<std::string>();
+    config.keys = std::move(journalKeys);
+    config.quotaBytes = journal.value("quota_bytes", config.quotaBytes);
+    config.testOnlyAllowEphemeralRoot = journal.value("test_only_allow_ephemeral_state_root", false);
+    if (!std::filesystem::is_regular_file(config.stateRoot / config.identity / "journal.jsonl"))
+      reject("production-journal-missing");
+    NativeConversationJournal productionJournal(std::move(config));
+    journalRecords = productionJournal.readConversations(static_cast<std::uint64_t>(now));
+    if (journalRecords.size() != turns.size()) reject("production-journal-turn-count");
+    placement = requester.at("fixed_placement").at("role_providers");
+    if (!placement.is_object() || placement.empty()) reject("production-role-map");
+    auto roleMap = NativeJson::array();
+    for (auto role = placement.begin(); role != placement.end(); ++role)
+      roleMap.push_back(NativeJson::array({role.key(), role.value()}));
+    roleDigest = nativePlanningDigest(nativeCanonicalJson(roleMap));
+  }
   std::vector<NativeJson> admittedCheckpoints;
   admittedCheckpoints.reserve(turns.size());
   for (const auto& turn : turns) {
     NativeJson checkpoint;
     try {
-      checkpoint = nativeReadConversationCheckpoint(
-        readSmall(turn.at("checkpoint_output_file").get<std::string>()), authenticationKeys,
-        static_cast<std::uint64_t>(now));
+      const auto wire = expectedRuntimeVersion ?
+        readSmall(turn.at("checkpoint_output_file").get<std::string>()) :
+        journalRecords.at(admittedCheckpoints.size()).at("checkpointWire").get<std::string>();
+      checkpoint = nativeReadConversationCheckpoint(wire, authenticationKeys,
+                                                     static_cast<std::uint64_t>(now));
     }
     catch (const std::exception&) {
       reject("checkpoint-authentication");
@@ -521,6 +590,17 @@ validateOnnxReference(const NativeJson& requester, const std::string& expectedRu
         checkpoint.at("serviceName") != owner.at("service_name") ||
         checkpoint.at("securityDomainDigest") != owner.at("security_domain_digest"))
       reject("checkpoint-owner-binding");
+    if (!expectedRuntimeVersion) {
+      const auto& receipts = checkpoint.at("roleReceiptDigests");
+      if (checkpoint.at("planRoleMapDigest") != roleDigest ||
+          !receipts.is_object() || receipts.size() != placement.size())
+        reject("production-checkpoint-roles");
+      for (auto role = placement.begin(); role != placement.end(); ++role) {
+        const auto& receipt = receipts.at(role.key());
+        if (!receipt.is_string() || receipt.get_ref<const std::string&>().empty())
+          reject("production-checkpoint-roles");
+      }
+    }
     admittedCheckpoints.push_back(std::move(checkpoint));
   }
   const auto& catalog = requester.at("catalog");
@@ -585,6 +665,7 @@ validateOnnxReference(const NativeJson& requester, const std::string& expectedRu
       states.clear();
       initialStorage.clear();
       prefix = 0;
+      logicalPrefix.clear();
       previousConversation.clear();
     }
     std::array<double, 3> backendSeconds{};
@@ -648,6 +729,8 @@ validateOnnxReference(const NativeJson& requester, const std::string& expectedRu
       reject("token-input");
     const auto initialStateTokens = prefix;
     const auto inputTokens = tokens.size();
+    if (!expectedRuntimeVersion)
+      logicalPrefix.insert(logicalPrefix.end(), tokens.begin(), tokens.end());
     const auto observed = nativeParseJson(readSmall(turn.at("output_file").get<std::string>()));
     const auto expected = observed.at("tokenIds").get<std::vector<std::int64_t>>();
     if (expected.empty() || expected.size() > maximum) reject("output-count");
@@ -755,9 +838,16 @@ validateOnnxReference(const NativeJson& requester, const std::string& expectedRu
         }
         nextStates.emplace(entry.first, std::move(value));
       }
+      completeKv.requireKvEpochMatch();
       states.swap(nextStates);
     }
     const auto& checkpoint = admittedCheckpoints.at(round);
+    if (!expectedRuntimeVersion) {
+      logicalPrefix.insert(logicalPrefix.end(), generated.begin(), generated.end());
+      if (checkpoint.at("logicalPrefixDigest") != nativeConversationPrefixDigest(logicalPrefix) ||
+          checkpoint.at("parentContextEpoch").get<std::uint64_t>() != groupRound)
+        reject("checkpoint-logical-prefix");
+    }
     const auto conversation = checkpoint.at("conversationId").get<std::string>();
     if ((groupRound && conversation != previousConversation) ||
         (grouped && (turn.at("conversation_id") != conversation ||

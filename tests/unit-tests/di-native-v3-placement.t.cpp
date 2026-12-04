@@ -2398,10 +2398,12 @@ BOOST_AUTO_TEST_CASE(ProjectionBuilderDerivesApplicationInputAndDependencyReadin
                 BOOST_CHECK_NO_THROW(nativeSelectionInvocationV3ToJson(compact, *localeFixed));
               }
               NativeSelectionProjectionRoleFactory factory(decoded, decoded.provider);
+              const auto prefillSteps = factory(0).steps;
               for (const auto epoch : {std::uint64_t{0}, std::uint64_t{1},
                                       std::uint64_t(budget / 2), std::uint64_t(budget)}) {
                 const auto expected = roleSpecFromSelectionProjectionV3(reference, reference.provider, epoch);
                 const auto actual = factory(epoch);
+                BOOST_CHECK(actual.steps == prefillSteps);
                 BOOST_REQUIRE_EQUAL(actual.inputs.size(), expected.inputs.size());
                 BOOST_REQUIRE_EQUAL(actual.outputs.size(), expected.outputs.size());
                 for (std::size_t side = 0; side != 2; ++side) {
@@ -3281,7 +3283,8 @@ BOOST_AUTO_TEST_CASE(SharedTpPlanningUsesSignedAckAndReopensFixedSelections)
       std::vector<std::uint8_t>(wire.begin(), wire.end()), "spec252-fixed-" + fixed.digest().substr(7),
       ndn::DEFAULT_FRESHNESS_PERIOD, true, publicationOptions);
     if (!publication.success || !publication.servingLease)
-      throw std::runtime_error("Spec252 could not publish the encrypted fixed role");
+      throw std::runtime_error("Spec252 could not publish the encrypted fixed role: " +
+                               publication.errorMessage);
     return NativeFixedRoleSourceV1{publication.encryptedDataName.toUri(
       ndn::name::UriFormat::CANONICAL), nativePlanningDigest(wire), wire.size(),
       publication.servingLease};
@@ -3684,6 +3687,74 @@ BOOST_AUTO_TEST_CASE(SharedTpPlanningUsesSignedAckAndReopensFixedSelections)
   const auto& baselineDeps = baseline.sealed.core.executionPlan.dependencies;
   BOOST_CHECK_EQUAL(std::count_if(baselineDeps.begin(), baselineDeps.end(),
     [](const auto& edge) { return edge.operationKind == "TENSOR_PARTIAL"; }), 12U);
+
+  // Replan from a real token bundle. A 2,048-wide float32 partial is already
+  // larger than a source segment at one token, and the prefill has two tokens.
+  NamedTensor tokenInput;
+  tokenInput.name = "input_ids";
+  tokenInput.elementType = TensorElementType::Int64;
+  tokenInput.shape = {1, 2};
+  tokenInput.payload.resize(2 * sizeof(std::int64_t));
+  application.payload = encodeTensorBundle({tokenInput});
+  const auto withTokens = encodeNativeRequestEnvelope(input.inspected.descriptor, application,
+    runtime.contract, input.context.requestId, 1, input.context.deadlineMs);
+  for (auto& ack : closure.candidates) {
+    const auto offer = std::find_if(input.offers.begin(), input.offers.end(), [&](const auto& item) {
+      return ndn::Name(item.observation().provider) == ack.providerName;
+    });
+    BOOST_REQUIRE(offer != input.offers.end());
+    ndn_service_framework::ProviderCapabilityOffer fields;
+    fields.setField(NATIVE_PROVIDER_TENSOR_TRANSPORT_V1_FIELD, nativeCanonicalJson(NativeJson{
+      {"schema", "ndnsf-di-tensor-transport-v1"}, {"boot_epoch", offer->observation().bootEpoch},
+      {"segment_payload_bytes", std::uint64_t{7000}}}));
+    fields.setField(NATIVE_PROVIDER_SEGMENT_MANIFEST_V1_FIELD,
+      &ack == &closure.candidates.back() ? NATIVE_PROVIDER_SEGMENT_MANIFEST_V1_VALUE :
+                                           NATIVE_GENERATION_SEGMENT_MANIFEST_CAPABILITY);
+    ack.ack.setProviderCapabilityOffer(fields);
+  }
+  const auto manifestPlan = planNativeRequest(runtime, requestOptions, input.inspected, withTokens,
+    splitter, NativePreSplitFirstPlacement(), preparation, admission, closure, control,
+    input.context.deadlineMs, cancelled);
+  const auto manifestSelection = manifestPlan.corePlan.participantSelector->select(
+    closure.candidates, manifestPlan.corePlan.roles);
+  BOOST_REQUIRE_EQUAL(manifestSelection.size(), rankRoles.size());
+  std::size_t manifests = 0;
+  std::size_t legacy = 0;
+  const auto& legacyProvider = closure.candidates.back().providerName;
+  for (const auto& selected : manifestSelection) {
+    const auto fixed = std::find_if(manifestPlan.fixedAssignments.begin(),
+      manifestPlan.fixedAssignments.end(), [&](const auto& value) {
+        return ndn::Name(value->provider()) == selected.provider;
+      });
+    BOOST_REQUIRE(fixed != manifestPlan.fixedAssignments.end());
+    std::istringstream invocation(std::string(selected.assignmentPayload.begin(),
+                                              selected.assignmentPayload.end()));
+    const auto projection = nativeSelectionInvocationV1FromJson(
+      invocation, (*fixed)->roleOwner()->selectedRole, **fixed);
+    BOOST_REQUIRE(projection.dataflow.endpointRange);
+    const auto prefill = roleSpecFromSelectionProjectionV3(projection, projection.provider, 0);
+    const auto decode = roleSpecFromSelectionProjectionV3(projection, projection.provider, 1);
+    for (const auto& edge : prefill.inputs) {
+      if (edge.operationKind != "TENSOR_PARTIAL") continue;
+      const auto next = std::find_if(decode.inputs.begin(), decode.inputs.end(), [&](const auto& input) {
+        return input.producerStepId == edge.producerStepId && input.producerRole == edge.producerRole;
+      });
+      BOOST_REQUIRE(next != decode.inputs.end());
+      if (selected.provider == legacyProvider || ndn::Name(edge.producerProvider) == legacyProvider) {
+        BOOST_CHECK(!edge.segmentManifest && !next->segmentManifest);
+        ++legacy;
+      }
+      else {
+        BOOST_REQUIRE(edge.segmentManifest && next->segmentManifest);
+        BOOST_CHECK_EQUAL(edge.segmentManifest->sourceSegments, 3U);
+        BOOST_CHECK_EQUAL(next->segmentManifest->sourceSegments, 2U);
+        BOOST_CHECK_NE(edge.plannedDataName, next->plannedDataName);
+        ++manifests;
+      }
+    }
+  }
+  BOOST_CHECK_EQUAL(manifests, 4U);
+  BOOST_CHECK_EQUAL(legacy, 8U);
 }
 
 BOOST_AUTO_TEST_CASE(RequestPlannerAcquiresIndependentRoleGrantsConcurrently)

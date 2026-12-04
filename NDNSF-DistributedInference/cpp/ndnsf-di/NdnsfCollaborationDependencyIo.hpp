@@ -7,12 +7,15 @@
 #include "ndn-service-framework/ServiceProvider.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <future>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -39,6 +42,26 @@ public:
     std::shared_ptr<NativeWorkStatistics> workStatistics = {},
     std::uint64_t exactPacketDiskBudget = 0);
 
+  NdnsfCollaborationDependencyIo(
+    ndn_service_framework::ServiceProvider::CollaborationContext& ctx,
+    int fetchTimeoutMs, std::size_t maxSegmentSize, int freshnessMs,
+    std::shared_ptr<ProviderGroupCoordinator> groupCoordinator,
+    std::shared_ptr<ProtectedRuntime> protectedRuntime,
+    std::size_t prefetchWorkerCount, std::shared_ptr<NativeWorkStatistics> workStatistics,
+    std::uint64_t exactPacketDiskBudget,
+    std::shared_ptr<ndn_service_framework::BoundedWorkerPool> sharedReadyWorkers);
+
+  NdnsfCollaborationDependencyIo(
+    ndn_service_framework::ServiceProvider::CollaborationContext& ctx,
+    int fetchTimeoutMs, std::size_t maxSegmentSize, int freshnessMs,
+    std::shared_ptr<ProviderGroupCoordinator> groupCoordinator,
+    std::shared_ptr<ProtectedRuntime> protectedRuntime,
+    std::size_t prefetchWorkerCount, std::shared_ptr<NativeWorkStatistics> workStatistics,
+    std::uint64_t exactPacketDiskBudget,
+    std::shared_ptr<ndn_service_framework::BoundedWorkerPool> sharedReadyWorkers,
+    ProviderRoleWorker::DependencyReadySubmitter applicationReady,
+    bool collectTransferObservations = true);
+
   ~NdnsfCollaborationDependencyIo() override;
 
   std::future<TensorBundle>
@@ -47,6 +70,9 @@ public:
   PromptCancellableDependencyIo::PrefetchOperation
   prefetchInputWithFirstReadBarrier(
     const std::string& sessionId, const DependencyEdge& edge) override;
+
+  PrefetchOperation
+  prefetchInputWithCompletion(const std::string& sessionId, const DependencyEdge& edge) override;
 
   bool
   supportsPromptPrefetchCancellation(
@@ -72,6 +98,9 @@ public:
 private:
   friend struct PrefetchWorkerOracle;
 
+  PrefetchOperation
+  startPrefetch(const std::string& sessionId, const DependencyEdge& edge, bool observeFirstRead);
+
   ndn_service_framework::ServiceProvider::CollaborationContext& m_ctx;
   int m_fetchTimeoutMs = 30000;
   std::size_t m_maxSegmentSize = 7000;
@@ -79,7 +108,9 @@ private:
   std::shared_ptr<ProviderGroupCoordinator> m_groupCoordinator;
   std::shared_ptr<ProtectedRuntime> m_protectedRuntime;
   std::shared_ptr<NativeWorkStatistics> m_workStatistics;
+  const bool m_collectTransferObservations;
   const std::uint64_t m_exactPacketDiskBudget;
+  const std::size_t m_prefetchReadLimit;
   // Invocation-owned immutable originals. A live entry is never evicted or
   // re-encrypted; changed plaintext or protection bindings fail explicitly.
   struct CachedTensorPublication {
@@ -105,8 +136,32 @@ private:
   std::optional<DecodedTensorSizing> m_decodedSizing;
   std::shared_ptr<std::atomic<bool>> m_pendingPrefetchCancelled =
     std::make_shared<std::atomic<bool>>(false);
-  // Dedicated invocation workers must drain before the state above is released.
-  std::unique_ptr<ndn_service_framework::BoundedWorkerPool> m_prefetchWorkers;
+  // Own exact operations through both notifications and drain any application work.
+  struct PendingRoot;
+  struct PrefetchQueue : std::enable_shared_from_this<PrefetchQueue>
+  {
+    PrefetchQueue(std::size_t limit,
+                  std::shared_ptr<ndn_service_framework::BoundedWorkerPool> sharedReadyWorkers,
+                  ProviderRoleWorker::DependencyReadySubmitter applicationReady);
+    void watch(const std::shared_ptr<PendingRoot>& request, bool members);
+    void dispatch(std::shared_ptr<PendingRoot> request);
+    // The caller holds mutex and has checked that the invocation is open.
+    bool postCompatibility(std::function<void()> task);
+    void run(std::shared_ptr<PendingRoot> request,
+             std::chrono::steady_clock::time_point notified,
+             std::chrono::steady_clock::time_point submitted);
+    std::mutex mutex;
+    std::condition_variable drained;
+    bool stopped = false;
+    std::size_t activeReadyTasks = 0;
+    std::set<std::shared_ptr<PendingRoot>> pendingRoots;
+    const std::size_t readLimit;
+    const bool ownsReady;
+    std::shared_ptr<ndn_service_framework::BoundedWorkerPool> ready;
+    const ProviderRoleWorker::DependencyReadySubmitter applicationReady;
+    std::unique_ptr<ndn_service_framework::BoundedWorkerPool> blocking;
+  };
+  std::shared_ptr<PrefetchQueue> m_prefetchQueue;
 };
 
 } // namespace ndnsf::di

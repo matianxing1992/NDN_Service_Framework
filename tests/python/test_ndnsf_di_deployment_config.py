@@ -193,8 +193,8 @@ def test_repo_file_benchmark_rejects_invalid_independent_read(ops, tmp_path, opt
 def test_repo_benchmark_placement_checks_available_cpu_and_owned_process(ops, monkeypatch):
     cluster = importlib.import_module('_spec217_ops.cluster')
     monkeypatch.setattr(cluster.os, 'sched_getaffinity', lambda pid: {0, 4, 5, 12})
-    config = {'actors': [{'id': 'repo', 'external': False},
-                         {'id': 'external-repo', 'external': True}],
+    config = {'actors': [{'id': 'repo', 'kind': 'repo', 'external': False},
+                         {'id': 'external-repo', 'kind': 'repo', 'external': True}],
               'nodes': [{'id': 'router', 'nfd': {'mode': 'managed'}}]}
     assert cluster._benchmark_cpu_placement(config, {'repo': [5, 4], 'nfd.router': [12]}) == {
         'repo': [4, 5], 'nfd.router': [12]}
@@ -202,6 +202,65 @@ def test_repo_benchmark_placement_checks_available_cpu_and_owned_process(ops, mo
                       {'unknown': [0]}, {'external-repo': [0]}):
         with pytest.raises(cluster.ClusterError, match='invalid benchmark CPU placement'):
             cluster._benchmark_cpu_placement(config, placement)
+
+
+def test_cluster_cpu_placement_requires_provider_budget_to_match_affinity(ops, monkeypatch):
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    monkeypatch.setattr(cluster.os, 'sched_getaffinity', lambda pid: set(range(6)))
+    providers = [{'id': f'provider-{i}', 'kind': 'provider', 'external': False,
+                  'resources': {'cpus': 3}} for i in range(2)]
+    first = {'provider-0': [0, 1, 2]}
+    both = {**first, 'provider-1': [3, 4, 5]}
+    assert cluster._benchmark_cpu_placement({'actors': providers[:1], 'nodes': []}, first) == first
+    config = {'actors': providers, 'nodes': [{'id': 'router', 'nfd': {'mode': 'managed'}}]}
+    with_router = {**both, 'nfd.router': [2]}
+    assert cluster._benchmark_cpu_placement(config, with_router) == with_router
+    with pytest.raises(cluster.ClusterError, match='CPU placement is missing Providers: provider-1'):
+        cluster._benchmark_cpu_placement(config, first)
+    assert cluster._benchmark_cpu_placement({**config, 'operation': 'prepare'}, first) == first
+    with pytest.raises(cluster.ClusterError, match='Provider provider-1 declares 3 CPUs'):
+        cluster._benchmark_cpu_placement(config, {**first, 'provider-1': [3, 4]})
+    with pytest.raises(cluster.ClusterError, match='Providers provider-0 and provider-1 share CPU 2'):
+        cluster._benchmark_cpu_placement(config, {**first, 'provider-1': [2, 3, 4]})
+
+
+def test_cluster_up_cli_passes_cpu_placement_and_warmup(ops, monkeypatch, tmp_path):
+    cli = importlib.import_module('_spec217_ops.cli')
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    received = []
+
+    def run_cluster(action, path, timeout, **options):
+        received.append((action, options))
+        return {'status': 'COMPLETE'}
+
+    monkeypatch.setattr(cluster, 'run_cluster', run_cluster)
+    placement = tmp_path / 'placement.json'
+    placement.write_text('{"provider-0": [1, 2], "nfd.router": [5]}')
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert cli.main(['cluster', 'up', '--config', str(tmp_path / 'config.json'),
+                         '--warmup-first-turn', '--cpu-placement', str(placement)]) == 0
+    assert received == [('up', {'debug': False, 'timing': False, 'warmup_first_turn': True,
+                               'cpu_placement': {'provider-0': [1, 2], 'nfd.router': [5]}})]
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert cli.main(['cluster', 'up', '--config', str(tmp_path / 'config.json'),
+                         '--performance-only']) == 0
+    assert received[-1] == ('up', {'debug': False, 'timing': False, 'performance_only': True})
+
+
+def test_minindn_warns_on_unreserved_space_and_enforces_actual_usage(ops, monkeypatch,
+                                                                  tmp_path, capsys):
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    monkeypatch.setattr(cluster.shutil, 'which', lambda name: '/bin/' + name)
+    monkeypatch.setattr(cluster.shutil, 'disk_usage', lambda _: SimpleNamespace(free=40))
+    config = {'nodes': [], 'actors': [], 'platform': {'kind': 'minindn'},
+              'storage': {'evidence_root': str(tmp_path), 'max_bytes': 100}}
+
+    cluster._host_preflight(config)
+    assert 'MiniNDN storage warning: 40 bytes free' in capsys.readouterr().err
+
+    (tmp_path / 'log').write_bytes(b'x' * 101)
+    with pytest.raises(cluster.ClusterError, match='STORAGE_BUDGET_EXCEEDED:101'):
+        cluster._check_budget(config)
 
 
 @pytest.mark.parametrize('cleanup', [[], [dict(status='ZERO', forced=True)],
@@ -2344,6 +2403,88 @@ def test_minindn_uses_shared_native_translation(ops, minindn_deployment):
         assert 'PYTHONPATH' not in env
 
 
+def test_minindn_warmup_uses_new_request_state_and_the_same_model(ops, minindn_deployment):
+    parser, _ = ops
+    base, raw = minindn_deployment
+    config = parser.load_deployment(write_config(base, raw))
+    actor = next(actor for actor in config['actors'] if actor['kind'] == 'requester')
+    requester = config['requester']
+    requester['conversation'] = {
+        'journal': {'state_root': str(base / 'measured-journal')},
+        'turn': {'mode': 'FULL_CONTEXT', 'conversation_id': 'measured-conversation'},
+    }
+    first = requester['turns'][0]
+    options = {'generation_id': 'measured-generation', 'maxNewTokens': 32}
+    Path(first['options_file']).write_text(json.dumps(options), encoding='utf-8')
+    measured = copy.deepcopy(requester)
+    state = dict(boot_id='a' * 32, configuration_sha256='b' * 64)
+    module = importlib.import_module('_spec217_ops.cluster')
+
+    warm_actor, argv, env = module._warmup_requester_launch(config, actor, base / 'evidence', state)
+    warm = json.loads(Path(argv[2]).read_text(encoding='utf-8'))
+    warm_turn = warm['turns'][0]
+    warm_options = json.loads(Path(warm_turn['options_file']).read_text(encoding='utf-8'))
+
+    assert requester == measured
+    assert warm_actor['id'] == env['NDNSF_DEPLOYMENT_ACTOR_ID'] == 'requester-warmup'
+    assert warm_actor['node'] == actor['node'] and warm_actor['identity'] == actor['identity']
+    assert warm['model_input'] == requester['model_input']
+    assert len(warm['turns']) == 1 and warm_turn['input_file'] == first['input_file']
+    assert warm_turn['output_file'] != first['output_file']
+    assert warm_options['maxNewTokens'] == 32 and 'generation_id' not in warm_options
+    assert warm_options['generationId'] != options['generation_id']
+    assert warm['conversation']['turn']['conversation_id'] != 'measured-conversation'
+    assert warm['conversation']['journal'] != requester['conversation']['journal']
+
+
+def test_minindn_warmup_rejects_missing_fixed_placement_before_launch(ops, minindn_deployment):
+    base, config = minindn_deployment
+    module = importlib.import_module('_spec217_ops.cluster')
+    with pytest.raises(module.ClusterError, match='warmup requires a fresh fixed-placement'):
+        module.run_cluster('up', write_config(base, config), warmup_first_turn=True)
+    assert not (base / 'state_root').exists()
+
+
+def test_performance_only_excludes_diagnostic_capture(ops, minindn_deployment, monkeypatch):
+    parser, _ = ops
+    base, raw = minindn_deployment
+    config = parser.load_deployment(write_config(base, raw))
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    monkeypatch.setenv('NDNSF_BENCHMARK_UNDER_GDB', '1')
+    monkeypatch.setenv('NDNSF_NFD_DEBUG', '1')
+    state = dict(boot_id='a' * 32, configuration_sha256='b' * 64, performance_only=True)
+    provider = next(actor for actor in config['actors'] if actor['kind'] == 'provider')
+    directory = base / 'evidence'
+    directory.mkdir(exist_ok=True)
+    provider['parameters'].update({
+        'statistics-file': str(directory / 'unused-provider.jsonl'),
+        'grant-authority-public-key': str(base / 'authority.pub'),
+        'recipient-key-map': str(base / 'recipients.json'),
+    })
+    monkeypatch.setattr(cluster, 'provider_recipient_map',
+                        lambda path, identity: {identity: str(base / 'recipient.key')})
+    argv, env = cluster._native_launch(config, provider, directory, state)
+    assert '--statistics-file' not in argv
+    assert env['NDN_LOG'] == '*=NONE'
+    assert env['NDNSF_DI_PERFORMANCE_ONLY'] == '1'
+    assert 'NDNSF_BENCHMARK_UNDER_GDB' not in env
+    assert 'NDNSF_DI_RUNTIME_TIMING' not in env
+    assert 'log { default_level NONE }' in cluster._nfd_config('/tmp/perf-nfd.sock', 6363,
+                                                               performance_only=True)
+    actor = next(actor for actor in config['actors'] if actor['kind'] == 'requester')
+    requester = config['requester']
+    requester['statistics_file'] = str(directory / 'unused-requester.jsonl')
+    requester['oracle'] = {'tensor': 'unused'}
+    requester['turns'][0]['checkpoint_output_file'] = str(directory / 'unused-checkpoint.json')
+    argv, _ = cluster._native_launch(config, actor, directory, state)
+    native = json.loads(Path(argv[2]).read_text(encoding='utf-8'))
+    assert 'statistics_file' not in native and 'oracle' not in native
+    assert 'checkpoint_output_file' not in native['turns'][0]
+    assert 'checkpoint_output_file' in requester['turns'][0]
+    with pytest.raises(cluster.ClusterError, match='without debug or timing'):
+        cluster.run_cluster('up', write_config(base, raw), timing=True, performance_only=True)
+
+
 def test_minindn_cleanup_rejects_foreign_operation_binding(ops, tmp_path):
     module = importlib.import_module('_spec217_ops.minindn')
     cluster = module.cluster
@@ -3116,6 +3257,7 @@ def test_provider_native_launch_passes_cache_and_exact_transport_parameters(
     (base / 'trust-root-registry-v1.json').write_text('{}')
     (base / 'recipients.json').write_text(json.dumps({'/test/p1': 'key.pem'}))
     config['actors'][-1]['parameters'] = {
+        'ack-threads': 0,
         'artifact-cache-entries': 2,
         'runner-cache-entries': runner_entries,
         'exact-packet-disk-mib': 1024,
@@ -3127,6 +3269,7 @@ def test_provider_native_launch_passes_cache_and_exact_transport_parameters(
     directory.mkdir()
     state = {'boot_id': uuid.uuid4().hex, 'configuration_sha256': 'a' * 64}
     argv, _ = cluster._native_launch(native, native['actors'][-1], directory, state)
+    assert argv[argv.index('--ack-threads') + 1] == '0'
     assert argv[argv.index('--artifact-cache-entries') + 1] == '2'
     assert argv[argv.index('--runner-cache-entries') + 1] == str(runner_entries)
     assert argv[argv.index('--exact-packet-disk-mib') + 1] == '1024'

@@ -1322,6 +1322,8 @@ def build(bld):
             'Experiments/native_probe_validation_links.py',
             'Experiments/TigerCluster/runtime/processes.py',
             'Experiments/profiles/qwen06b-tp-cpu.json',
+            'Experiments/profiles/qwen06b-tp-benchmark-turns.json',
+            'Experiments/Topology/qwen-cpu-tp-star.conf',
             'Experiments/profiles/qwen06b-pp-cpu.json',
             'Experiments/profiles/qwen06b-wired-star-cpu.json',
             'Experiments/profiles/qwen3-4b-pp11/profile.json',

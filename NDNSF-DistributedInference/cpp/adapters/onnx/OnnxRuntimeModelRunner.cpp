@@ -33,6 +33,7 @@
 #include <optional>
 #include <set>
 #include <sstream>
+#include <string_view>
 
 namespace ndnsf::di {
 
@@ -53,8 +54,12 @@ class ScopedBackendExecutionTiming
 {
 public:
   ScopedBackendExecutionTiming(NativeRuntimeMetrics& metrics,
-                               const RoleExecutionContext& context) noexcept
+                               const RoleExecutionContext& context, bool enabled) noexcept
   {
+    if (!enabled) {
+      metrics.lastBackendExecution.reset();
+      return;
+    }
     try {
       if (!metrics.lastBackendExecution) metrics.lastBackendExecution.emplace();
       auto& timing = *metrics.lastBackendExecution;
@@ -2196,7 +2201,15 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
   if (m_impl->profilingFailed)
     throw std::runtime_error("ONNX Runtime provider profile was previously rejected");
   lockWork.finish();
-  const auto collectStart = std::chrono::steady_clock::now();
+  const auto* performanceOnly = std::getenv("NDNSF_DI_PERFORMANCE_ONLY");
+  const bool collectBackendTiming =
+    performanceOnly == nullptr || std::string_view(performanceOnly) != "1";
+  const bool logBackendTiming = collectBackendTiming && runtimeTimingEnabled();
+  const auto sampleLogTime = [logBackendTiming] {
+    return logBackendTiming ? std::chrono::steady_clock::now() :
+                             std::chrono::steady_clock::time_point{};
+  };
+  const auto collectStart = sampleLogTime();
   NativeWorkScope contextWork(ctx.workStatistics, "onnx-input-context", NativeWorkKind::LOCAL);
   std::optional<RoleExecutionContext> redistributedContext;
   if (std::any_of(ctx.inputEdgesByScope.begin(), ctx.inputEdgesByScope.end(),
@@ -2519,7 +2532,7 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
   }
   const auto& outputNames = automaticIo ? automaticIo->io.outputNames : legacyOutputNames;
 
-  if (runtimeTimingEnabled()) {
+  if (logBackendTiming) {
     std::ostringstream record;
     record << "NDNSF_DI_NATIVE_OUTPUT_CONTRACT"
            << " role=" << m_spec.role
@@ -2535,7 +2548,7 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
     logRuntimeInfo(record.str());
   }
 
-  const auto runStart = std::chrono::steady_clock::now();
+  const auto runStart = sampleLogTime();
   // Sample one provider profile per execution epoch. Session-level profiling
   // only captured the first qualifying run because EndProfiling is terminal;
   // run-scoped profiling lets later epochs keep extending the C5 audit.
@@ -2563,14 +2576,24 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
   std::optional<Ort::IoBinding> ioBinding;
   std::optional<Ort::MemoryInfo> cudaMemoryInfo;
   std::size_t deviceStateOutputsBound = 0;
-  const auto phaseAttempt = effectiveContext.attemptEpoch == 0
-    ? std::string("request") : std::to_string(effectiveContext.attemptEpoch);
-  const auto phaseFields = std::vector<std::pair<std::string, std::string>>{
-    {"executionRole", m_spec.role},
-    {"providerBootId", effectiveContext.providerBootId.empty() ?
+  const bool logRunPhase = collectBackendTiming && isRuntimeEvidenceEnabled();
+  std::string phaseAttempt;
+  std::vector<std::pair<std::string, std::string>> phaseFields;
+  if (logRunPhase) {
+    phaseAttempt = effectiveContext.attemptEpoch == 0
+      ? std::string("request") : std::to_string(effectiveContext.attemptEpoch);
+    phaseFields = {
+      {"executionRole", m_spec.role},
+      {"providerBootId", effectiveContext.providerBootId.empty() ?
                            std::string("none") : effectiveContext.providerBootId},
-    {"sessionId", effectiveContext.sessionId},
-    {"inferenceEpoch", std::to_string(effectiveContext.inferenceEpoch)},
+      {"sessionId", effectiveContext.sessionId},
+      {"inferenceEpoch", std::to_string(effectiveContext.inferenceEpoch)},
+    };
+  }
+  const auto traceRunPhase = [&](const char* phase) {
+    if (logRunPhase) {
+      logRuntimePhase("di-provider", phase, effectiveContext.requestId, phaseAttempt, phaseFields);
+    }
   };
   if (residentState) {
     ioBinding.emplace(m_impl->session);
@@ -2611,19 +2634,18 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
         ioBinding->BindOutput(name.c_str(), memoryInfo.GetConst());
       }
     }
-    logRuntimePhase("di-provider", "ortRunBegin", effectiveContext.requestId,
-                    phaseAttempt, phaseFields);
+    traceRunPhase("ortRunBegin");
     {
       NativeWorkScope backendWork(ctx.workStatistics, "onnx-run-envelope", NativeWorkKind::BACKEND);
-      ScopedBackendExecutionTiming timing(m_impl->runtimeMetrics, effectiveContext);
+      ScopedBackendExecutionTiming timing(
+        m_impl->runtimeMetrics, effectiveContext, collectBackendTiming);
       m_impl->session.Run(runOptions, *ioBinding);
       // The engine interval ends only when device outputs are ready. Leaving
       // synchronization outside it misattributes inference wait to DI work.
       ioBinding->SynchronizeOutputs();
       timing.complete();
     }
-    logRuntimePhase("di-provider", "ortRunEnd", effectiveContext.requestId,
-                    phaseAttempt, phaseFields);
+    traceRunPhase("ortRunEnd");
     outputs = ioBinding->GetOutputValues();
   }
   else {
@@ -2632,11 +2654,11 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
     for (const auto& name : outputNames) {
       outputNamePtrs.push_back(name.c_str());
     }
-    logRuntimePhase("di-provider", "ortRunBegin", effectiveContext.requestId,
-                    phaseAttempt, phaseFields);
+    traceRunPhase("ortRunBegin");
     {
       NativeWorkScope backendWork(ctx.workStatistics, "onnx-run-envelope", NativeWorkKind::BACKEND);
-      ScopedBackendExecutionTiming timing(m_impl->runtimeMetrics, effectiveContext);
+      ScopedBackendExecutionTiming timing(
+        m_impl->runtimeMetrics, effectiveContext, collectBackendTiming);
       outputs = m_impl->session.Run(
         runOptions,
         inputNamePtrs.data(),
@@ -2646,10 +2668,9 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
         outputNamePtrs.size());
       timing.complete();
     }
-    logRuntimePhase("di-provider", "ortRunEnd", effectiveContext.requestId,
-                    phaseAttempt, phaseFields);
+    traceRunPhase("ortRunEnd");
   }
-  const auto runDone = std::chrono::steady_clock::now();
+  const auto runDone = sampleLogTime();
   if (sampleProviderProfile) {
     // A rejected or unreadable capture must not let a later call execute again
     // without a usable admission record.
@@ -2680,7 +2701,7 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
     std::this_thread::sleep_for(
       std::chrono::duration<double, std::milli>(executionDelayMs));
   }
-  const auto delayDone = std::chrono::steady_clock::now();
+  const auto delayDone = sampleLogTime();
 
   if (binding || modelProbe) {
     if (outputs.size() != outputNames.size())
@@ -3132,8 +3153,8 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
     std::vector<std::vector<std::uint8_t>>{}.swap(inputBuffers);
     redistributedContext.reset();
   }
-  const auto packageDone = std::chrono::steady_clock::now();
-  if (runtimeTimingEnabled()) {
+  if (logBackendTiming) {
+    const auto packageDone = sampleLogTime();
     std::ostringstream record;
     record << std::fixed << std::setprecision(3)
            << "NDNSF_DI_ONNX_TIMING"

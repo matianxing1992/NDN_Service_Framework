@@ -35,6 +35,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/RuntimeTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/runtime-logging.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/statistics-file.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/work-statistics-json.hpp"
 #include "onnx-kv-state-probe.hpp"
 
 #include "ndn-service-framework/CertificateBootstrap.hpp"
@@ -271,11 +272,13 @@ struct Options
 };
 
 std::size_t
-parseWorkers(const std::string& value)
+parseWorkers(const std::string& value, bool allowZero = false)
 {
-  const auto workers = static_cast<std::size_t>(std::stoul(value));
-  if (workers == 0) {
-    throw std::invalid_argument("--workers must be greater than zero");
+  std::size_t parsed = 0;
+  const auto workers = static_cast<std::size_t>(std::stoul(value, &parsed));
+  if (parsed != value.size() || value.find_first_not_of("0123456789") != std::string::npos ||
+      (!allowZero && workers == 0)) {
+    throw std::invalid_argument("invalid worker count: " + value);
   }
   return workers;
 }
@@ -937,7 +940,7 @@ parseArgs(int argc, char** argv)
       options.handlerThreads = parseWorkers(readValue());
     }
     else if (arg == "--ack-threads") {
-      options.ackThreads = parseWorkers(readValue());
+      options.ackThreads = parseWorkers(readValue(), true);
     }
     else if (arg == "--check-only") {
       options.checkOnly = true;
@@ -1653,11 +1656,17 @@ main(int argc, char** argv)
       provider->setUseTokens(!options.disableTokens);
       provider->setHandlerThreads(options.handlerThreads);
       provider->setAckThreads(options.ackThreads);
+      const bool shareCompletions = options.handlerThreads == 1 && options.ackThreads == 0;
+      if (shareCompletions) {
+        provider->enableHandlerForCollaborationCompletions();
+      }
       {
         std::ostringstream record;
         record << "NDNSF_DI_NATIVE_PROVIDER_THREADS_READY handlerThreads="
                  << options.handlerThreads
-                 << " ackThreads=" << options.ackThreads;
+                 << " ackThreads=" << options.ackThreads
+                 << " asyncAckExecutor=" << (options.ackThreads == 0 ? "handler" : "dedicated")
+                 << " collaborationCompletionExecutor=" << (shareCompletions ? "handler" : "fetch");
         logRuntimeEvidence(record.str());
       }
 
@@ -1679,7 +1688,6 @@ main(int argc, char** argv)
         std::function<void(std::chrono::milliseconds)>>();
       auto executionEvidenceObserver = std::make_shared<
         std::function<void(const ExecutionEvidence&)>>();
-      telemetryCollector->start();
       if (nativeOfferConfig) {
         if (ackStatisticsOutput) {
           nativeOfferConfig->workObserver =
@@ -1691,7 +1699,7 @@ main(int argc, char** argv)
                 {"requestId", requestId}, {"provider", providerName},
                 {"providerBootId", providerBootId},
                 {"clockDomain", domain ? NativeJson(*domain) : NativeJson(nullptr)},
-                {"workStatistics", nativeParseJson(nativeWorkStatisticsToJson(statistics))}}));
+                {"workStatistics", detail::workStatisticsJsonValue(statistics)}}));
             };
         }
         const std::weak_ptr<NativeProviderTelemetryCollector> weakTelemetry = telemetryCollector;
@@ -2102,6 +2110,27 @@ main(int argc, char** argv)
               complete(makeBaseAckDecision(request));
           };
       }
+      nativeService.asyncAckHandler =
+        [telemetryCollector, handler = std::move(nativeService.asyncAckHandler)](
+          const ndn_service_framework::ServiceProvider::AckRequestContext& context,
+          const ndn_service_framework::RequestMessage& request,
+          ndn_service_framework::ServiceProvider::AsyncAckCompletion complete) {
+          if (!context.isCancelled()) {
+            telemetryCollector->refreshBeforeAck(context.deadline);
+          }
+          const bool cancelled = context.isCancelled();
+          if (cancelled || std::chrono::steady_clock::now() >= context.deadline) {
+            if (complete) {
+              ndn_service_framework::ServiceProvider::AckDecision expired;
+              expired.status = false;
+              expired.message = cancelled ? "Service registration closed before ACK completed"
+                                          : "ACK request deadline expired";
+              complete(std::move(expired));
+            }
+            return;
+          }
+          handler(context, request, std::move(complete));
+        };
       // Observation seam invoked by host->serve once the native runtime is
       // assembled, before its collaboration registration is installed: bind
       // the runtime capacity/evidence snapshot to readiness and telemetry,
@@ -2123,7 +2152,7 @@ main(int argc, char** argv)
             std::chrono::milliseconds duration) {
             telemetryCollector->recordStageServiceTime(duration);
           };
-          telemetryCollector->refresh();
+          telemetryCollector->refreshBeforeAck(std::chrono::steady_clock::time_point::max());
           std::map<std::string, ExecutionEvidence> executionEvidenceByRole;
           for (const auto& item : runtime.executionEvidence) {
             for (const auto& role : item.roles) {
@@ -2216,6 +2245,7 @@ main(int argc, char** argv)
       };
       auto installTask =
         [options,
+         shareCompletions,
          withdrawalDrainTimeout,
          statisticsOutput,
          tensorSegmentBytes,
@@ -2289,6 +2319,8 @@ main(int argc, char** argv)
             }
 
             NativeProviderHandlerConfig config;
+            config.deferGenerationOnHandlerWorker = options.handlerThreads != 0;
+            config.useApplicationRoleExecutor = shareCompletions;
             config.maxSegmentSize = tensorSegmentBytes;
             config.segmentManifestEnabled = options.segmentManifestEnabled;
             config.exactPacketDiskBudget =
@@ -2814,10 +2846,12 @@ main(int argc, char** argv)
           }
         };
 
-      auto shutdownResidentState = [&] {
+      auto shutdownResidentState = [&] (const auto& awaitDrain) {
         nativeRegistration.close();
         providerHost->stop();
-        const bool hostDrained = providerHost->drain(withdrawalDrainTimeout);
+        const bool hostDrained = awaitDrain(withdrawalDrainTimeout, [&] {
+          return providerHost->drain(std::chrono::milliseconds::zero());
+        });
         if (!hostDrained) {
           logRuntimeError("NDNSF_DI_KV_HOST_DRAIN_DEADLINE_EXCEEDED");
           // Live callbacks still borrow Face/KeyChain. Do not destroy them or
@@ -2837,9 +2871,12 @@ main(int argc, char** argv)
         if (runnerReuseCache) runnerReuseCache->clear();
         if (sessionCache) sessionCache->close();
         const bool sessionsDrained = !sessionCache ||
-          sessionCache->drain(std::chrono::milliseconds(5000));
-        const bool residentsDrained = protectedResidentAuthority->drain(
-          std::chrono::milliseconds(5000));
+          awaitDrain(std::chrono::milliseconds(5000), [&] {
+            return sessionCache->drain(std::chrono::milliseconds::zero());
+          });
+        const bool residentsDrained = awaitDrain(std::chrono::milliseconds(5000), [&] {
+          return protectedResidentAuthority->drain(std::chrono::milliseconds::zero());
+        });
         protectedPlaintextCache->stop();
         std::ostringstream record;
         record << "NDNSF_DI_PROTECTED_RESIDENT_SHUTDOWN"
@@ -2915,15 +2952,24 @@ main(int argc, char** argv)
             logRuntimeError(std::string("NDNSF_DI_SHUTDOWN_FACE_ERROR reason=") + error.what());
           }
         };
+        const auto awaitDrain = [&](std::chrono::milliseconds timeout, const auto& drained) {
+          const auto deadline = std::chrono::steady_clock::now() + timeout;
+          while (!drained()) {
+            const auto remaining = deadline - std::chrono::steady_clock::now();
+            if (remaining <= std::chrono::steady_clock::duration::zero()) return false;
+            const auto slice = std::min(std::chrono::milliseconds(100),
+                                        std::chrono::ceil<std::chrono::milliseconds>(remaining));
+            pump(static_cast<int>(slice.count()));
+          }
+          return true;
+        };
         provider->stopNdnsdPeriodicPublish();
         networkProbeRegistration.close();
         while (!provisioningDone->load(std::memory_order_acquire))
           pump(100);
         if (installThread.joinable()) installThread.join();
-        auto cleanup = std::async(std::launch::async, shutdownResidentState);
-        while (cleanup.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
-          pump(100);
-        const bool ok = cleanup.get();
+        // Keep processing Face callbacks while handlers and their leases drain.
+        const bool ok = shutdownResidentState(awaitDrain);
         pump(1);
         face.shutdown();
         return ok && faceOk;

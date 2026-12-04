@@ -8,6 +8,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativePhaseTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/runtime-logging.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/statistics-file.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/work-statistics-json.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/protected-preparation-index.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-filesystem-artifacts.hpp"
@@ -1821,6 +1822,9 @@ run(int argc, char** argv, bool& drainFailed)
       ? makeNativeWorkStatistics() : nullptr;
     std::int64_t requestSubmittedSteadyNs = 0;
     std::int64_t requestSubmittedCpuNs = -1;
+    std::int64_t firstTokenEmittedSteadyNs = 0;
+    std::int64_t lastTokenEmittedSteadyNs = 0;
+    std::vector<std::int64_t> tokenEmissionIntervals;
     const auto statisticsStartedCpu = statisticsOutput
       ? ndnsf::di::detail::nativeProcessCpuTimeNs() : -1;
     const auto statisticsStarted = statisticsOutput
@@ -1833,6 +1837,14 @@ run(int argc, char** argv, bool& drainFailed)
             std::chrono::steady_clock::now().time_since_epoch()).count();
           const auto finishedCpu = ndnsf::di::detail::nativeProcessCpuTimeNs();
           const auto clockDomain = nativeWorkClockDomain();
+          NativeJson interTokenMedian = nullptr;
+          if (!tokenEmissionIntervals.empty()) {
+            std::sort(tokenEmissionIntervals.begin(), tokenEmissionIntervals.end());
+            const auto middle = tokenEmissionIntervals.size() / 2;
+            const auto high = tokenEmissionIntervals[middle];
+            const auto low = tokenEmissionIntervals[(tokenEmissionIntervals.size() - 1) / 2];
+            interTokenMedian = low + (high - low) / 2;
+          }
           statisticsOutput->write(NativeJson{
             {"schema", "ndnsf-di-native-requester-statistics-v1"}, {"type", "request"},
             {"turn", turnIndex}, {"requestId", statisticsRequestId},
@@ -1844,11 +1856,16 @@ run(int argc, char** argv, bool& drainFailed)
               ? NativeJson(nullptr) : NativeJson(requestSubmittedSteadyNs)},
             {"requestSubmittedProcessCpuNs", requestSubmittedCpuNs < 0
               ? NativeJson(nullptr) : NativeJson(requestSubmittedCpuNs)},
+            {"firstTokenEmittedSteadyNs", firstTokenEmittedSteadyNs == 0
+              ? NativeJson(nullptr) : NativeJson(firstTokenEmittedSteadyNs)},
+            {"lastTokenEmittedSteadyNs", lastTokenEmittedSteadyNs == 0
+              ? NativeJson(nullptr) : NativeJson(lastTokenEmittedSteadyNs)},
+            {"interTokenEmissionP50Ns", interTokenMedian},
             {"startedBoundary", "before-input-and-options-read"},
             {"submittedBoundary", "before-native-request-call"},
             {"clockDomain", clockDomain ? NativeJson(*clockDomain) : NativeJson(nullptr)},
             {"workStatistics", options.workStatistics
-              ? nativeParseJson(nativeWorkStatisticsToJson(options.workStatistics->snapshot()))
+              ? detail::workStatisticsJsonValue(options.workStatistics->snapshot())
               : NativeJson(nullptr)},
             {"startedProcessCpuNs", statisticsStartedCpu < 0
               ? NativeJson(nullptr) : NativeJson(statisticsStartedCpu)},
@@ -1979,6 +1996,17 @@ run(int argc, char** argv, bool& drainFailed)
         // marker follows actual text output from the requester executable and
         // its flush boundary, with a distinct execution role.
         std::cout.flush();
+        if (statisticsOutput) {
+          const auto emitted = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+          if (firstEvent) {
+            firstTokenEmittedSteadyNs = emitted;
+          }
+          else {
+            tokenEmissionIntervals.push_back(emitted - lastTokenEmittedSteadyNs);
+          }
+          lastTokenEmittedSteadyNs = emitted;
+        }
         if (firstEvent && diagnosticOutputEnabled()) {
           std::cout << "NATIVE_STREAM_FIRST_EVENT index=" << turnIndex
                     << " request=" << handle.id() << std::endl;

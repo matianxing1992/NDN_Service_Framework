@@ -2779,7 +2779,8 @@ NativeProviderRuntime::NativeProviderRuntime(
   std::size_t conversationGpuMaxEntries,
   std::size_t conversationHostMaxBytes,
   std::size_t conversationHostMaxEntries,
-  std::uint64_t conversationRetentionMs)
+  std::uint64_t conversationRetentionMs,
+  bool useApplicationExecutor)
   : m_decodeStateStore(decodeStateMaxBytes, decodeStateMaxEntries)
   , m_conversationStateStore(std::make_shared<ConversationStateStore>(conversationGpuMaxBytes,
                              conversationGpuMaxEntries,
@@ -2787,7 +2788,7 @@ NativeProviderRuntime::NativeProviderRuntime(
                              conversationHostMaxEntries,
                              conversationRetentionMs))
   , m_worker(workerCount, 4, 1024, std::chrono::seconds(120),
-             readyQueueCapacity)
+             readyQueueCapacity, useApplicationExecutor)
 {
 }
 
@@ -2878,10 +2879,10 @@ NativeProviderRuntime::executeRole(
   RoleExecutionContext::StreamEventSink eventSink,
   std::function<void()> executionGuard)
 {
-  return executeRoleAsyncImpl(std::move(sessionId), std::move(role),
-                              std::move(io), nullptr, std::move(prepareRunner),
-                              std::move(initialInputsByScope), std::move(eventSink),
-                              std::move(executionGuard), std::launch::deferred).get();
+  return executeRoleAsyncImpl(
+    std::move(sessionId), std::move(role), std::move(io), nullptr,
+    std::move(prepareRunner), std::move(initialInputsByScope), std::move(eventSink),
+    std::move(executionGuard), std::launch::deferred).get();
 }
 
 std::shared_ptr<NativeModelRunner>
@@ -2927,6 +2928,24 @@ NativeProviderRuntime::executePreparedRoleAsync(
                               std::launch::async);
 }
 
+std::future<ProviderRoleResult>
+NativeProviderRuntime::submitRole(
+  std::string sessionId,
+  RoleSpec role,
+  std::shared_ptr<DependencyIo> io,
+  ProviderRoleWorker::NativeRunnerPreparation prepareRunner,
+  std::map<std::string, TensorBundle> initialInputsByScope,
+  RoleExecutionContext::StreamEventSink eventSink,
+  std::function<void()> executionGuard,
+  std::optional<ConversationStateUseLeaseV1> readyUse,
+  std::function<void()> onReady)
+{
+  return executeRoleAsyncImpl(
+    std::move(sessionId), std::move(role), std::move(io), nullptr,
+    std::move(prepareRunner), std::move(initialInputsByScope), std::move(eventSink),
+    std::move(executionGuard), std::nullopt, std::move(readyUse), std::move(onReady));
+}
+
 std::future<NativePreparedRunner>
 NativeProviderRuntime::prepareRunnerAsync(
   ProviderRoleWorker::NativeRunnerPreparation prepareRunner,
@@ -2934,6 +2953,16 @@ NativeProviderRuntime::prepareRunnerAsync(
 {
   return m_worker.prepareRunnerAsync(std::move(prepareRunner),
                                      std::move(executionGuard));
+}
+
+std::future<NativePreparedRunner>
+NativeProviderRuntime::prepareRunnerAsync(
+  ProviderRoleWorker::NativeRunnerPreparation prepareRunner,
+  std::function<void()> executionGuard,
+  std::function<void()> onReady)
+{
+  return m_worker.prepareRunnerAsync(std::move(prepareRunner), std::move(executionGuard),
+                                     std::move(onReady));
 }
 
 std::optional<ConversationStateUseLeaseV1>
@@ -2975,8 +3004,9 @@ NativeProviderRuntime::executeRoleAsyncImpl(
   std::map<std::string, TensorBundle> initialInputsByScope,
   RoleExecutionContext::StreamEventSink eventSink,
   std::function<void()> executionGuard,
-  std::launch stateCompletionPolicy,
-  std::optional<ConversationStateUseLeaseV1> readyUse)
+  std::optional<std::launch> waitPolicy,
+  std::optional<ConversationStateUseLeaseV1> readyUse,
+  std::function<void()> onReady)
 {
   if (role.automaticBinding && (role.conversationStateBinding || readyUse))
     throw std::invalid_argument("AUTOMATIC_CONVERSATION_UNSUPPORTED");
@@ -3021,12 +3051,6 @@ NativeProviderRuntime::executeRoleAsyncImpl(
   std::optional<KvStateBinding> predecessorBinding;
   std::optional<ConversationStateBinding> conversationBinding;
   std::optional<ConversationStateUseLeaseV1> conversationUse;
-  struct Completion
-  {
-    std::future<ProviderRoleResult> future;
-    std::optional<ConversationStateUseLeaseV1> use;
-  };
-  auto completion = std::make_shared<Completion>();
   if (stateful) {
     if (role.stateInputNames.size() != role.stateOutputNames.size() ||
         role.stateInputNames.empty()) {
@@ -3168,8 +3192,10 @@ NativeProviderRuntime::executeRoleAsyncImpl(
      {"providerBootId", role.candidateDecodeStateIdentity ?
                           role.candidateDecodeStateIdentity->providerBootId : "none"},
      {"attemptEpoch", std::to_string(role.attemptEpoch)}});
+  std::shared_ptr<std::future<ProviderRoleResult>> workerFuture;
+  std::shared_ptr<std::optional<ConversationStateUseLeaseV1>> use;
   try {
-    completion->use = std::move(conversationUse);
+    ProviderRoleWorker::RoleResultTransform finalize;
     if (stateful) {
       const auto attemptEpoch = role.candidateDecodeStateIdentity
         ? role.candidateDecodeStateIdentity->attemptEpoch : role.attemptEpoch;
@@ -3191,127 +3217,116 @@ NativeProviderRuntime::executeRoleAsyncImpl(
       else {
         retainRunner(runner);
       }
+      use = std::make_shared<std::optional<ConversationStateUseLeaseV1>>(
+        std::move(conversationUse));
+      finalize = [this, role, stateSessionId = sessionId, binding = std::move(*stateBinding),
+                  predecessor = predecessorBinding, executionGuard, use]
+        (ProviderRoleWorker::RoleOutcome outcome) {
+        NativeWorkScope completionWork(role.workStatistics, "role-runtime-state-completion",
+                                       NativeWorkKind::UNCLASSIFIED);
+        bool candidateStaged = false;
+        try {
+          if (auto* failure = std::get_if<std::exception_ptr>(&outcome)) {
+            std::rethrow_exception(*failure);
+          }
+          auto result = std::get<ProviderRoleResult>(std::move(outcome));
+          if (executionGuard) executionGuard();
+          TensorBundle state;
+          if (role.streamingStateExecution &&
+              result.runnerSupportsOpaqueStateHandles) {
+            if (!result.stateHandle) {
+              throw std::runtime_error(
+                "PROVIDER_OPAQUE_STATE_HANDLE_MISSING");
+            }
+            result.stateHandle->validate();
+            if (!binding.exactIdentity ||
+                result.stateHandle->providerIdentity !=
+                  binding.exactIdentity->providerIdentity ||
+                result.stateHandle->providerBootId !=
+                  binding.exactIdentity->providerBootId ||
+                result.stateHandle->sessionId != stateSessionId ||
+                result.stateHandle->role != role.role ||
+                result.stateHandle->stateInferenceEpoch !=
+                  binding.exactIdentity->stateInferenceEpoch) {
+              throw std::runtime_error(
+                "PROVIDER_OPAQUE_STATE_HANDLE_IDENTITY_MISMATCH");
+            }
+            state = opaqueStateBundleFromHandle(*result.stateHandle, role,
+                                                stateSessionId);
+          }
+          else if (result.providerDecodeState) {
+            state = *result.providerDecodeState;
+          }
+          else {
+            state = stateBundleFromResult(result, role, executionGuard);
+          }
+          if (executionGuard) executionGuard();
+          if (!m_decodeStateStore.stageCandidate(
+                predecessor, binding, std::move(state))) {
+            ++m_decodeStateCommitFailures;
+            throw std::runtime_error("PROVIDER_DECODE_STATE_CANDIDATE_FAILED");
+          }
+          candidateStaged = true;
+          if (!role.deferStateCommit) {
+            if (executionGuard) executionGuard();
+            if (!m_decodeStateStore.commitCandidate(binding)) {
+              ++m_decodeStateCommitFailures;
+              throw std::runtime_error("PROVIDER_DECODE_STATE_COMMIT_FAILED");
+            }
+            candidateStaged = false;
+            ++m_decodeStateCommits;
+          }
+          use->reset();
+          return result;
+        }
+        catch (...) {
+          use->reset();
+          const auto rollbackBinding = candidateStaged
+            ? binding
+            : predecessor;
+          if (rollbackBinding &&
+              m_decodeStateStore.rollbackTransition(*rollbackBinding)) {
+            ++m_decodeStateRollbacks;
+          }
+          throw;
+        }
+      };
     }
-    // WorkItem retains this owner until inference and output publication settle.
-    // The guard must never access use: only the completion releases that lease.
-    const auto workerGuard = [completion, executionGuard] {
-      if (executionGuard) executionGuard();
-    };
-    if (prepareRunner) {
-      completion->future = m_worker.executePreparedAsync(
-        sessionId, role, std::move(io), std::move(prepareRunner),
-        std::move(initialInputsByScope), std::move(eventSink),
-        workerGuard);
+    const auto work = role.workStatistics;
+    if (finalize && waitPolicy) {
+      workerFuture = std::make_shared<std::future<ProviderRoleResult>>();
     }
-    else {
-      completion->future = m_worker.executeAsync(
-        sessionId, role, std::move(io), std::move(runner),
-        std::move(initialInputsByScope), std::move(eventSink),
-        workerGuard);
-    }
+    auto result = m_worker.executeAndFinalizeAsync(
+      std::move(sessionId), std::move(role), std::move(io), std::move(runner),
+      std::move(prepareRunner), std::move(initialInputsByScope), std::move(eventSink),
+      std::move(executionGuard), workerFuture ? ProviderRoleWorker::RoleResultTransform{} :
+                                              std::move(finalize),
+      std::move(onReady));
+    if (!workerFuture) return result;
+    *workerFuture = std::move(result);
+    return std::async(*waitPolicy,
+      [work, workerFuture, finalize = std::move(finalize)] {
+        auto outcome = [&] () -> ProviderRoleWorker::RoleOutcome {
+          NativeWorkScope wait(work, "role-runtime-worker-wait", NativeWorkKind::WAIT);
+          try {
+            return workerFuture->get();
+          }
+          catch (...) {
+            return std::current_exception();
+          }
+        }();
+        return finalize(std::move(outcome));
+      });
   }
   catch (...) {
+    // The legacy async wrapper can fail to start after the worker was admitted.
+    if (workerFuture && workerFuture->valid()) workerFuture->wait();
+    if (use) use->reset();
     if (predecessorBinding &&
         m_decodeStateStore.rollbackTransition(*predecessorBinding)) {
       ++m_decodeStateRollbacks;
     }
     throw;
-  }
-  if (!stateful) {
-    return std::move(completion->future);
-  }
-  try {
-    return std::async(
-    stateCompletionPolicy,
-    [this, role = std::move(role), stateSessionId = sessionId,
-     binding = std::move(*stateBinding),
-     predecessor = predecessorBinding,
-     executionGuard = std::move(executionGuard),
-     completion] () mutable {
-      NativeWorkScope completionWork(role.workStatistics, "role-runtime-state-completion",
-                                     NativeWorkKind::UNCLASSIFIED);
-      bool candidateStaged = false;
-      const auto releaseConversationPin = [&completion] {
-        completion->use.reset();
-      };
-      try {
-        NativeWorkScope workerWait(role.workStatistics, "role-runtime-worker-wait",
-                                   NativeWorkKind::WAIT);
-        auto result = completion->future.get();
-        workerWait.finish();
-        if (executionGuard) executionGuard();
-        TensorBundle state;
-        if (role.streamingStateExecution &&
-            result.runnerSupportsOpaqueStateHandles) {
-          if (!result.stateHandle) {
-            throw std::runtime_error(
-              "PROVIDER_OPAQUE_STATE_HANDLE_MISSING");
-          }
-          result.stateHandle->validate();
-          if (!binding.exactIdentity ||
-              result.stateHandle->providerIdentity !=
-                binding.exactIdentity->providerIdentity ||
-              result.stateHandle->providerBootId !=
-                binding.exactIdentity->providerBootId ||
-              result.stateHandle->sessionId != stateSessionId ||
-              result.stateHandle->role != role.role ||
-              result.stateHandle->stateInferenceEpoch !=
-                binding.exactIdentity->stateInferenceEpoch) {
-            throw std::runtime_error(
-              "PROVIDER_OPAQUE_STATE_HANDLE_IDENTITY_MISMATCH");
-          }
-          state = opaqueStateBundleFromHandle(*result.stateHandle, role,
-                                              stateSessionId);
-        }
-        else if (result.providerDecodeState) {
-          state = *result.providerDecodeState;
-        }
-        else {
-          state = stateBundleFromResult(result, role, executionGuard);
-        }
-        if (executionGuard) executionGuard();
-        if (!m_decodeStateStore.stageCandidate(
-              predecessor, binding, std::move(state))) {
-          ++m_decodeStateCommitFailures;
-          throw std::runtime_error("PROVIDER_DECODE_STATE_CANDIDATE_FAILED");
-        }
-        candidateStaged = true;
-        if (!role.deferStateCommit) {
-          if (executionGuard) executionGuard();
-          if (!m_decodeStateStore.commitCandidate(binding)) {
-            ++m_decodeStateCommitFailures;
-            throw std::runtime_error("PROVIDER_DECODE_STATE_COMMIT_FAILED");
-          }
-          candidateStaged = false;
-          ++m_decodeStateCommits;
-        }
-        releaseConversationPin();
-        return result;
-      }
-      catch (...) {
-        releaseConversationPin();
-        const auto rollbackBinding = candidateStaged
-          ? binding
-          : predecessor;
-        if (rollbackBinding &&
-            m_decodeStateStore.rollbackTransition(*rollbackBinding)) {
-          ++m_decodeStateRollbacks;
-        }
-        throw;
-      }
-    });
-  }
-  catch (...) {
-    const auto failure = std::current_exception();
-    // Submission can fail after the worker has started. Keep its state pinned
-    // until the actual worker settles before restoring the predecessor.
-    if (completion->future.valid()) completion->future.wait();
-    completion->use.reset();
-    if (predecessorBinding &&
-        m_decodeStateStore.rollbackTransition(*predecessorBinding)) {
-      ++m_decodeStateRollbacks;
-    }
-    std::rethrow_exception(failure);
   }
 }
 

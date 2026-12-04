@@ -241,6 +241,10 @@ public:
   runtimeMetricsSnapshot() const final
   { return m_inner->runtimeMetricsSnapshot(); }
 
+  std::optional<NativeBackendExecutionTiming>
+  lastBackendExecution() const final
+  { return m_inner->lastBackendExecution(); }
+
   std::shared_ptr<const AutomaticOnnxRequestBinding>
   validateAutomaticRequestBinding(const NativeSelectionProjectionV3& projection,
                                   const NativeRequestControl& control) const final

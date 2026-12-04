@@ -33,7 +33,9 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 
 namespace ndnsf::di {
@@ -297,6 +299,11 @@ NativeJson jsonValue(const NativeTensorEndpointV3& value, bool includeNamingBind
   if (value.segmentManifest) {
     result["segment_manifest_v1"] = {{"source_segments", value.segmentManifest->sourceSegments},
       {"segment_payload_bytes", value.segmentManifest->segmentPayloadBytes}};
+  }
+  if (value.continuationSegmentManifest) {
+    const auto& geometry = *value.continuationSegmentManifest;
+    result["continuation_segment_manifest_v1"] = {{"source_segments", geometry.sourceSegments},
+      {"segment_payload_bytes", geometry.segmentPayloadBytes}};
   }
   result["security_profile"] = value.securityProfile;
   if (includeNamingBinding && !value.namingCapabilityDigest.empty())
@@ -919,12 +926,16 @@ void validateNativeTensorEndpointV3(const NativeTensorEndpointV3& endpoint)
     throw std::invalid_argument("invalid tensor naming capability digest");
   if (endpoint.inlineFirstSegment && endpoint.sourceKind != "ROLE")
     throw std::invalid_argument("inline first segment requires a ROLE endpoint");
-  if (endpoint.segmentManifest) {
-    (void)makeSegmentManifestGeometry(endpoint.segmentManifest->sourceSegments,
-                                     endpoint.segmentManifest->segmentPayloadBytes);
-    if (endpoint.sourceKind != "ROLE" || endpoint.inlineFirstSegment ||
-        endpoint.consumerRoles.size() != 1 || endpoint.namingOperationStride != 0 ||
-        endpoint.segmentManifest->sourceSegments > endpoint.segmentCount) {
+  for (const auto* geometry : {&endpoint.segmentManifest, &endpoint.continuationSegmentManifest}) {
+    if (!*geometry) continue;
+    (void)makeSegmentManifestGeometry((*geometry)->sourceSegments, (*geometry)->segmentPayloadBytes);
+    if (endpoint.sourceKind != "ROLE" || endpoint.consumerRoles.empty() ||
+        (endpoint.namingOperationStride == 0 && endpoint.consumerRoles.size() != 1) ||
+        (*geometry)->sourceSegments > endpoint.segmentCount ||
+        (geometry == &endpoint.segmentManifest && endpoint.inlineFirstSegment) ||
+        (endpoint.namingOperationStride != 0 && endpoint.operation != "TENSOR_PARTIAL") ||
+        (geometry == &endpoint.continuationSegmentManifest &&
+         (endpoint.namingOperationStride == 0 || endpoint.round >= endpoint.namingOperationStride))) {
       throw std::invalid_argument("invalid V3 manifest-authenticated tensor endpoint");
     }
   }
@@ -1020,16 +1031,21 @@ tensorEndpointFromV3Json(const boost::property_tree::ptree& node, const std::str
   endpoint.prefetchBundleBytes = node.get<std::uint64_t>("prefetch_bundle_bytes", 0);
   endpoint.prefetchSegmentBytes = node.get<std::uint64_t>("prefetch_segment_bytes", 0);
   endpoint.inlineFirstSegment = node.get<bool>("inline_first_segment", false);
-  if (const auto shape = node.get_child_optional("segment_manifest_v1")) {
-    if (node.count("segment_manifest_v1") != 1 || !shape->data().empty() || shape->size() != 2 ||
+  const auto readManifestGeometry = [&](const char* key)
+    -> std::optional<TensorSegmentManifestGeometry> {
+    const auto shape = node.get_child_optional(key);
+    if (!shape) return std::nullopt;
+    if (node.count(key) != 1 || !shape->data().empty() || shape->size() != 2 ||
         shape->count("source_segments") != 1 || shape->count("segment_payload_bytes") != 1 ||
         !shape->get_child("source_segments").empty() ||
         !shape->get_child("segment_payload_bytes").empty()) {
-      throw std::invalid_argument("invalid segment_manifest_v1 endpoint fields");
+      throw std::invalid_argument("invalid tensor segment manifest endpoint fields");
     }
-    endpoint.segmentManifest = makeSegmentManifestGeometry(shape->get<uint64_t>("source_segments"),
+    return makeSegmentManifestGeometry(shape->get<uint64_t>("source_segments"),
       shape->get<uint64_t>("segment_payload_bytes"));
-  }
+  };
+  endpoint.segmentManifest = readManifestGeometry("segment_manifest_v1");
+  endpoint.continuationSegmentManifest = readManifestGeometry("continuation_segment_manifest_v1");
   if (endpoint.sourceKind == "ROLE")
     endpoint.namingCapabilityDigest = namingCapability;
   endpoint.manifestDigest = node.get<std::string>("manifest_digest", "");
@@ -1315,6 +1331,7 @@ sameTensorEndpoint(const NativeTensorEndpointV3& left,
          left.prefetchSegmentBytes == right.prefetchSegmentBytes &&
          left.inlineFirstSegment == right.inlineFirstSegment &&
          left.segmentManifest == right.segmentManifest &&
+         left.continuationSegmentManifest == right.continuationSegmentManifest &&
          left.manifestDigest == right.manifestDigest &&
          left.securityProfile == right.securityProfile &&
          left.noProgressDeadlineMs == right.noProgressDeadlineMs &&
@@ -3072,6 +3089,7 @@ NativeFixedExecutionTemplateV1 normalizeExecutionTemplate(NativeFixedExecutionTe
       endpoint.prefetchBundleBytes = endpoint.prefetchSegmentBytes = 0;
       endpoint.inlineFirstSegment = false;
       endpoint.segmentManifest.reset();
+      endpoint.continuationSegmentManifest.reset();
       if (endpoint.sourceKind == "APPLICATION_INPUT")
         endpoint.tensorDigest = endpoint.layoutDigest = endpoint.targetLayoutDigest = fixedTemplateDigestPlaceholder();
       endpoint.manifestDigest = fixedTemplateDigestPlaceholder();
@@ -3222,14 +3240,11 @@ std::uint64_t unsignedBinding(const NativeJson& value, const char* key)
 }
 
 std::optional<TensorSegmentManifestGeometry>
-segmentManifestBinding(const NativeJson& binding, bool rangeInvocation)
+segmentManifestBinding(const NativeJson& binding, const char* key)
 {
-  const auto shape = binding.find("segment_manifest_v1");
+  const auto shape = binding.find(key);
   if (shape == binding.end()) {
     return std::nullopt;
-  }
-  if (rangeInvocation) {
-    throw std::invalid_argument("compact endpoint ranges do not support segment manifests");
   }
   requireOnlyBindingKeys(*shape, {"source_segments", "segment_payload_bytes"});
   if (shape->size() != 2) {
@@ -3296,6 +3311,11 @@ NativeJson endpointBindingsJson(const std::vector<NativeTensorEndpointV3>& endpo
       binding["segment_manifest_v1"] = {{"source_segments", endpoint.segmentManifest->sourceSegments},
         {"segment_payload_bytes", endpoint.segmentManifest->segmentPayloadBytes}};
     }
+    if (endpoint.continuationSegmentManifest) {
+      const auto& geometry = *endpoint.continuationSegmentManifest;
+      binding["continuation_segment_manifest_v1"] = {{"source_segments", geometry.sourceSegments},
+        {"segment_payload_bytes", geometry.segmentPayloadBytes}};
+    }
     result.push_back(std::move(binding));
   }
   return result;
@@ -3350,7 +3370,7 @@ NativeRoleDataflowContractV3 bindFixedTemplateDataflow(
       requireOnlyBindingKeys(binding, {"producer_namespace", "requester", "group_id", "group_epoch", "microbatch",
         "segment_count", "manifest_digest", "endpoint_digest", "no_progress_deadline_ms", "hard_deadline_ms",
         "tensor_digest", "layout_digest", "target_layout_digest", "prefetch_bundle_bytes", "prefetch_segment_bytes",
-        "inline_first_segment", "segment_manifest_v1"});
+        "inline_first_segment", "segment_manifest_v1", "continuation_segment_manifest_v1"});
       const bool input = endpoint.sourceKind == "APPLICATION_INPUT";
       for (const auto* field : {"tensor_digest", "layout_digest", "target_layout_digest"})
         if (binding.contains(field) != input) throw std::invalid_argument("invocation input binding fields mismatch");
@@ -3373,7 +3393,11 @@ NativeRoleDataflowContractV3 bindFixedTemplateDataflow(
       if (binding.contains("prefetch_bundle_bytes") != binding.contains("prefetch_segment_bytes"))
         throw std::invalid_argument("invocation prefetch binding is incomplete");
       endpoint.inlineFirstSegment = binding.value("inline_first_segment", false);
-      endpoint.segmentManifest = segmentManifestBinding(binding, compact);
+      endpoint.segmentManifest = segmentManifestBinding(binding, "segment_manifest_v1");
+      endpoint.continuationSegmentManifest = segmentManifestBinding(
+        binding, "continuation_segment_manifest_v1");
+      if (endpoint.continuationSegmentManifest && !compact)
+        throw std::invalid_argument("continuation segment manifest requires a compact generation range");
       if (!input) endpoint.namingCapabilityDigest = namingCapability;
       if (input) {
         endpoint.tensorDigest = binding.at("tensor_digest").get<std::string>();
@@ -3717,7 +3741,7 @@ void validateNativeSelectionInvocationBindingShapeV1(const NativeJson& value)
       requireOnlyBindingKeys(binding, {"producer_namespace", "requester", "group_id", "group_epoch", "microbatch",
         "segment_count", "manifest_digest", "endpoint_digest", "no_progress_deadline_ms", "hard_deadline_ms",
         "tensor_digest", "layout_digest", "target_layout_digest", "prefetch_bundle_bytes", "prefetch_segment_bytes",
-        "inline_first_segment", "segment_manifest_v1"});
+        "inline_first_segment", "segment_manifest_v1", "continuation_segment_manifest_v1"});
       for (const auto* field : {"producer_namespace", "requester", "group_id", "group_epoch", "manifest_digest", "endpoint_digest"})
         if (!binding.at(field).is_string()) throw std::invalid_argument("invocation endpoint binding must be a string");
       if (rangeInvocation &&
@@ -3737,7 +3761,9 @@ void validateNativeSelectionInvocationBindingShapeV1(const NativeJson& value)
       }
       if (binding.contains("inline_first_segment") && !binding.at("inline_first_segment").is_boolean())
         throw std::invalid_argument("invocation inline binding must be boolean");
-      (void)segmentManifestBinding(binding, rangeInvocation);
+      (void)segmentManifestBinding(binding, "segment_manifest_v1");
+      if (segmentManifestBinding(binding, "continuation_segment_manifest_v1") && !rangeInvocation)
+        throw std::invalid_argument("continuation segment manifest requires a compact generation range");
     }
   }
   if (value.contains("generation_contract"))
@@ -4990,34 +5016,81 @@ validateNativeSelectionProjectionSetV3(
 
 namespace {
 
+class SelectionDependencyIndex
+{
+public:
+  explicit SelectionDependencyIndex(const std::vector<NativeDependencySpec>& dependencies)
+  {
+    m_byId.reserve(dependencies.size());
+    m_byScope.reserve(dependencies.size());
+    for (const auto& dependency : dependencies) {
+      const auto& id = dependency.dependencyId.empty() ? dependency.keyScope
+                                                       : dependency.dependencyId;
+      m_byId[id].push_back(&dependency);
+      m_byScope[dependency.keyScope].push_back(&dependency);
+      m_hasRedistribution |= !dependency.redistributions.empty();
+    }
+  }
+
+  const std::vector<const NativeDependencySpec*>&
+  candidates(const NativeTensorEndpointV3& endpoint) const
+  {
+    static const std::vector<const NativeDependencySpec*> empty;
+    const bool explicitId = !endpoint.dependencyId.empty();
+    const auto& bindings = explicitId ? m_byId : m_byScope;
+    const auto entry = bindings.find(explicitId ? endpoint.dependencyId : endpoint.groupId);
+    return entry == bindings.end() ? empty : entry->second;
+  }
+
+  bool
+  hasRedistribution(const NativeTensorEndpointV3& endpoint) const
+  {
+    // Legacy projections derive runtime scopes from the plan's redistribution mode.
+    if (endpoint.dependencyId.empty()) return m_hasRedistribution;
+    const auto& matches = candidates(endpoint);
+    return std::any_of(matches.begin(), matches.end(), [](const auto* dependency) {
+      return !dependency->redistributions.empty();
+    });
+  }
+
+private:
+  std::unordered_map<std::string_view, std::vector<const NativeDependencySpec*>> m_byId;
+  std::unordered_map<std::string_view, std::vector<const NativeDependencySpec*>> m_byScope;
+  bool m_hasRedistribution = false;
+};
+
 RoleSpec
 roleSpecFromSelectionProjectionV3Impl(
   const NativeSelectionProjectionV3& projection,
   const std::string& localProvider,
   std::uint64_t sequence,
-  bool validateGenerationContract)
+  const SelectionDependencyIndex& dependencies,
+  bool validateGenerationContract,
+  const std::shared_ptr<const std::vector<NativeExecutionStepSpec>>& ownedSteps = {})
 {
-  std::optional<NativeRoleDataflowContractV3> currentFlow;
-  if (projection.dataflow.endpointRange) {
+  const auto& dataflow = projection.dataflow;
+  std::vector<NativeTensorEndpointV3> currentPublishes;
+  std::vector<NativeTensorEndpointV3> currentFetches;
+  if (dataflow.endpointRange) {
     if (validateGenerationContract) {
-      validateNativeRoleDataflowContractV3(projection.dataflow);
-      validateTensorNamingStrideContract(projection.dataflow, projection.generationContract);
+      validateNativeRoleDataflowContractV3(dataflow);
+      validateTensorNamingStrideContract(dataflow, projection.generationContract);
     }
-    currentFlow = projection.dataflow;
-    const auto derive = [&](auto& endpoints) {
+    const auto derive = [&](const auto& endpoints) {
       std::vector<NativeTensorEndpointV3> current;
       current.reserve(endpoints.size());
       for (const auto& endpoint : endpoints) {
         if (endpoint.sourceKind != "ROLE" && sequence != 0) continue;
         current.push_back(NativePlanProjectionBuilder::deriveGenerationEndpoint(
-          endpoint, *projection.dataflow.endpointRange, sequence));
+          endpoint, *dataflow.endpointRange, sequence));
       }
-      endpoints = std::move(current);
+      return current;
     };
-    derive(currentFlow->mayPublish);
-    derive(currentFlow->mustFetch);
+    currentPublishes = derive(dataflow.mayPublish);
+    currentFetches = derive(dataflow.mustFetch);
   }
-  const auto& dataflow = currentFlow ? *currentFlow : projection.dataflow;
+  const auto& mayPublish = dataflow.endpointRange ? currentPublishes : dataflow.mayPublish;
+  const auto& mustFetch = dataflow.endpointRange ? currentFetches : dataflow.mustFetch;
   const auto& generation = projection.generationContract;
   if ((!generation.enabled && sequence != 0) ||
       (generation.enabled && (generation.streamingOperationStride == 0 ||
@@ -5077,7 +5150,7 @@ roleSpecFromSelectionProjectionV3Impl(
   // the same scope; counting mustFetch alone would leave a multi-output
   // producer on the unsuffixed scope.
   std::map<std::string, std::set<std::string>> endpointKeysByGroup;
-  for (const auto* endpoints : {&dataflow.mayPublish, &dataflow.mustFetch}) {
+  for (const auto* endpoints : {&mayPublish, &mustFetch}) {
     for (const auto& endpoint : *endpoints) {
       endpointKeysByGroup[endpoint.groupId].insert(
         endpoint.producerRole + "\x1f" + endpoint.tensorId);
@@ -5086,20 +5159,8 @@ roleSpecFromSelectionProjectionV3Impl(
   // Keyed by the sealed dependency, not by the security group: every dependency of one
   // provider pair shares a groupId, and a tensor-parallel plan names all 56 contributions
   // `partial`. The dependency identity is what distinguishes them.
-  const auto hasRedistribution = [&projection] (const NativeTensorEndpointV3& endpoint) {
-    return std::any_of(
-      projection.plan.dependencies.begin(), projection.plan.dependencies.end(),
-      [&endpoint] (const NativeDependencySpec& dependency) {
-        if (!endpoint.dependencyId.empty() &&
-            (dependency.dependencyId.empty() ? dependency.keyScope
-                                             : dependency.dependencyId) !=
-              endpoint.dependencyId)
-          return false;
-        return !dependency.redistributions.empty();
-      });
-  };
   const auto runtimeScopeFor = [&] (const NativeTensorEndpointV3& endpoint) {
-    if (hasRedistribution(endpoint)) {
+    if (dependencies.hasRedistribution(endpoint)) {
       if (endpointKeysByGroup[endpoint.groupId].size() > 1) {
         auto producerRole = endpoint.producerRole;
         while (!producerRole.empty() && producerRole.front() == '/') {
@@ -5126,7 +5187,7 @@ roleSpecFromSelectionProjectionV3Impl(
            "/tensor/" + endpoint.tensorId;
   };
 
-  auto makeEdge = [&projection, &dataflow, &localProvider, &runtimeScopeFor](
+  auto makeEdge = [&projection, &dataflow, &localProvider, &runtimeScopeFor, &dependencies](
                     const NativeTensorEndpointV3& endpoint,
                     bool output) {
     if (endpoint.requestId != dataflow.requestId ||
@@ -5172,7 +5233,9 @@ roleSpecFromSelectionProjectionV3Impl(
       endpoint.producerNamespace;
     edge.topicPrefix = "/tensor";
     edge.declaredByV3 = true;
-    edge.manifestDataName = tensorObjectManifestName(endpoint);
+    auto manifestName = ndn::Name(edge.plannedDataName).append("MANIFEST");
+    ndn_service_framework::checkNamingNameSize(manifestName);
+    edge.manifestDataName = manifestName.toUri(ndn::name::UriFormat::CANONICAL);
     edge.maxSegments = endpoint.segmentCount;
     edge.endpointDigest = endpoint.endpointDigest;
     edge.executionObjectDigest = computeTensorExecutionObjectDigest(endpoint);
@@ -5198,29 +5261,19 @@ roleSpecFromSelectionProjectionV3Impl(
     // not the dependency's keyScope, and a tensor-parallel plan names all 56 contributions
     // `partial`. Producers, consumers and the tensor are still checked so a stale identity
     // cannot bind the wrong contract.
-    const auto& dependencies = projection.plan.dependencies;
     const auto matchesEndpoint = [&endpoint] (const NativeDependencySpec& dependency) {
-      if (std::find(dependency.producers.begin(), dependency.producers.end(),
-                    endpoint.producerRole) == dependency.producers.end() ||
-          std::find(dependency.consumers.begin(), dependency.consumers.end(),
-                    endpoint.consumerRole) == dependency.consumers.end() ||
-          std::find(dependency.tensors.begin(), dependency.tensors.end(),
-                    endpoint.tensorId) == dependency.tensors.end()) {
-        return false;
-      }
-      if (!endpoint.dependencyId.empty()) {
-        return (dependency.dependencyId.empty() ? dependency.keyScope
-                                                : dependency.dependencyId) ==
-               endpoint.dependencyId;
-      }
-      // A pipeline endpoint from an older projection carries no dependency id. Keep its
-      // historical keyScope match so that topology is unchanged.
-      return dependency.keyScope == endpoint.groupId;
+      return std::find(dependency.producers.begin(), dependency.producers.end(),
+                       endpoint.producerRole) != dependency.producers.end() &&
+             std::find(dependency.consumers.begin(), dependency.consumers.end(),
+                       endpoint.consumerRole) != dependency.consumers.end() &&
+             std::find(dependency.tensors.begin(), dependency.tensors.end(),
+                       endpoint.tensorId) != dependency.tensors.end();
     };
     const bool sharedEndpoint = endpoint.operation == "TENSOR_PARTIAL" &&
       endpoint.consumerRoles.size() > 1;
     bool sharedBinding = false;
-    for (const auto& dependency : dependencies) {
+    for (const auto* bound : dependencies.candidates(endpoint)) {
+      const auto& dependency = *bound;
       if (!matchesEndpoint(dependency)) {
         continue;
       }
@@ -5281,12 +5334,12 @@ roleSpecFromSelectionProjectionV3Impl(
   spec.role = dataflow.role;
   spec.requestId = projection.requestId;
   spec.attemptEpoch = projection.attempt;
-  spec.outputs.reserve(dataflow.mayPublish.size());
-  for (const auto& endpoint : dataflow.mayPublish) {
+  spec.outputs.reserve(mayPublish.size());
+  for (const auto& endpoint : mayPublish) {
     if (atSequence(endpoint)) spec.outputs.push_back(makeEdge(endpoint, true));
   }
-  spec.inputs.reserve(dataflow.mustFetch.size());
-  for (const auto& endpoint : dataflow.mustFetch) {
+  spec.inputs.reserve(mustFetch.size());
+  for (const auto& endpoint : mustFetch) {
     if (atSequence(endpoint)) spec.inputs.push_back(makeEdge(endpoint, false));
   }
   for (const auto& dependency : projection.plan.dependencies) {
@@ -5313,15 +5366,18 @@ roleSpecFromSelectionProjectionV3Impl(
   if (!projection.plan.steps.empty()) {
     spec.stepPlanVersion = projection.plan.stepPlanVersion;
     spec.tensorDegree = projection.plan.tensorDegree;
-    std::vector<NativeExecutionStepSpec> owned;
-    for (const auto& step : projection.plan.steps)
-      if (step.unitId == spec.role) owned.push_back(step);
-    if (owned.empty()) {
-      throw std::invalid_argument(
-        "V3 projection role owns no step of its sealed template: " + spec.role);
+    spec.steps = ownedSteps;
+    if (!spec.steps) {
+      std::vector<NativeExecutionStepSpec> owned;
+      for (const auto& step : projection.plan.steps)
+        if (step.unitId == spec.role) owned.push_back(step);
+      if (owned.empty()) {
+        throw std::invalid_argument(
+          "V3 projection role owns no step of its sealed template: " + spec.role);
+      }
+      spec.steps = std::make_shared<const std::vector<NativeExecutionStepSpec>>(
+        std::move(owned));
     }
-    spec.steps = std::make_shared<const std::vector<NativeExecutionStepSpec>>(
-      std::move(owned));
   }
   return spec;
 }
@@ -5342,26 +5398,32 @@ roleSpecFromSelectionProjectionV3(
   const std::string& localProvider,
   std::uint64_t sequence)
 {
+  const SelectionDependencyIndex dependencies(projection.plan.dependencies);
   return roleSpecFromSelectionProjectionV3Impl(
-    projection, localProvider, sequence, true);
+    projection, localProvider, sequence, dependencies, true);
 }
 
 struct NativeSelectionProjectionRoleFactory::State
 {
-  NativeSelectionProjectionV3 projection;
-  std::string localProvider;
+  State(NativeSelectionProjectionV3 selected, std::string provider)
+    : projection(std::move(selected))
+    , localProvider(std::move(provider))
+    , dependencies(projection.plan.dependencies)
+  {}
+
+  const NativeSelectionProjectionV3 projection;
+  const std::string localProvider;
+  const SelectionDependencyIndex dependencies;
   mutable std::mutex mutex;
+  std::shared_ptr<const std::vector<NativeExecutionStepSpec>> ownedSteps;
   bool validated = false;
 };
 
 NativeSelectionProjectionRoleFactory::NativeSelectionProjectionRoleFactory(
   NativeSelectionProjectionV3 projection,
   std::string localProvider)
-  : m_state(std::make_shared<State>())
-{
-  m_state->projection = std::move(projection);
-  m_state->localProvider = std::move(localProvider);
-}
+  : m_state(std::make_shared<State>(std::move(projection), std::move(localProvider)))
+{}
 
 RoleSpec
 NativeSelectionProjectionRoleFactory::operator()(
@@ -5373,14 +5435,16 @@ NativeSelectionProjectionRoleFactory::operator()(
   NativeWorkScope bindWork(statistics, "epoch-role-factory-decode", NativeWorkKind::LOCAL);
   if (!m_state->validated) {
     auto first = roleSpecFromSelectionProjectionV3Impl(
-      m_state->projection, m_state->localProvider, 0, true);
+      m_state->projection, m_state->localProvider, 0, m_state->dependencies, true);
+    m_state->ownedSteps = first.steps;
     m_state->validated = true;
     if (sequence == 0) {
       return first;
     }
   }
   return roleSpecFromSelectionProjectionV3Impl(
-    m_state->projection, m_state->localProvider, sequence, false);
+    m_state->projection, m_state->localProvider, sequence, m_state->dependencies, false,
+    m_state->ownedSteps);
 }
 
 std::string

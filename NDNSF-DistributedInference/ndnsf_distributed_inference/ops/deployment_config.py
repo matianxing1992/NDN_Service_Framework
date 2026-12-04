@@ -925,7 +925,9 @@ def _translate_native(config, by_kind, resolve):
                     _fail(field, "requires complete KV mode")
                 if _integer(parameters["capture-max-request-bytes"], field) > 4 * 1024 * 1024 * 1024:
                     _fail(field, "exceeds qualification capture ceiling")
-            for key in ("permission-wait-ms", "workers", "handler-threads", "ack-threads",
+            if "ack-threads" in parameters:
+                _integer(parameters["ack-threads"], "provider.parameters.ack-threads", minimum=0)
+            for key in ("permission-wait-ms", "workers", "handler-threads",
                         "admission-lease-ttl-ms", "repo-fetch-timeout-ms", "conversation-retention-ms",
                         "assembly-timeout-ms", "artifact-cache-entries", "artifact-cache-max-mib",
                         "exact-packet-disk-mib", "tensor-segment-bytes"):

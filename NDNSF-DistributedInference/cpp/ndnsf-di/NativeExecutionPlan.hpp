@@ -298,6 +298,8 @@ struct NativeTensorEndpointV3
   // Signed endpoint opt-in: dynamic manifest and segment0 share one Data.
   bool inlineFirstSegment = false;
   std::optional<TensorSegmentManifestGeometry> segmentManifest;
+  // A compact generation base binds epoch zero above and the later epochs here.
+  std::optional<TensorSegmentManifestGeometry> continuationSegmentManifest;
   // Fixed, signed generation projection: zero for application input and
   // non-generation roles; otherwise the generation contract's operation stride.
   std::uint64_t namingOperationStride = 0;

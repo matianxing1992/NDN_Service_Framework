@@ -2072,6 +2072,125 @@ BOOST_AUTO_TEST_CASE(TheRealOProjectionAgreesWithItsTwoShards)
   const auto shape = qwen::deriveQwenTpShape(graphBytes, 28);
   compareAccumulation("down0", shape.ffn, downPacked, downScales, downActivation,
                       originalDownProjection);
+
+  const auto entries = qwen::classifyQwenTpFullKEntries(frozen, shape.layers);
+  for (const auto& entry : entries) {
+    if (entry.layer != 0 ||
+        (entry.kind != "ATTN_PROJECTION" && entry.kind != "MLP_PROJECTION"))
+      continue;
+    const bool attention = entry.kind == "ATTN_PROJECTION";
+    const auto width = attention ? K : shape.ffn;
+    const auto& fullInput = attention ? activation : downActivation;
+    const auto& fullOutput = attention ? originalProjection : originalDownProjection;
+    BOOST_REQUIRE_EQUAL(fullInput.size(), seq * width);
+    BOOST_REQUIRE_EQUAL(fullOutput.size(), seq * N);
+    for (const auto firstWeight : {1U, 3U}) {
+      qwen::QwenTpAssemblyShards shards;
+      shards.fullKRankRanges = qwen::resolveQwenTpRankRanges(shape, {firstWeight, 1});
+      shards.readExternal = readRange;
+      std::vector<std::vector<float>> splitInputs;
+      std::vector<std::array<std::int64_t, 3>> inputShapes;
+      for (const auto& range : shards.fullKRankRanges) {
+        const auto begin = attention ? range.kvBegin * width / shape.kvHeads : range.ffnBegin;
+        const auto end = attention ? range.kvEnd * width / shape.kvHeads : range.ffnEnd;
+        auto& shard = splitInputs.emplace_back();
+        for (std::uint64_t row = 0; row < seq; ++row) {
+          const auto start = fullInput.begin() + row * width;
+          shard.insert(shard.end(), start + begin, start + end);
+        }
+        inputShapes.push_back({1, static_cast<std::int64_t>(seq),
+                                 static_cast<std::int64_t>(end - begin)});
+      }
+      const auto degree = shards.fullKRankRanges.size();
+      for (std::size_t variant = 0; variant < 2 * degree; ++variant) {
+        const auto rank = variant % degree;
+        shards.localProjectionOutput = variant >= degree;
+        const auto& range = shards.fullKRankRanges[rank];
+        shards.geometry = {shards.fullKRankRanges.size(), rank, shape.headDim,
+                           shape.queryWidth(), shape.kvWidth(), shape.hidden, shape.ffn, range};
+        auto copy = frozen;
+        const auto file = "full-k-" + entry.kind + "-" + std::to_string(firstWeight) + "-" +
+                          std::to_string(variant) + ".onnx";
+        const auto contract = qwen::writeQwenTpEntry(modelDir, "rank-" + std::to_string(rank),
+                                                     entry, copy, file, &shards);
+        if (attention && firstWeight == 1 && variant == 0) {
+          auto badShards = shards;
+          ++badShards.fullKRankRanges.back().kvBegin;
+          auto badSource = frozen;
+          BOOST_CHECK_THROW(qwen::writeQwenTpEntry(modelDir, "bad-rank", entry, badSource,
+                                                   "bad-full-k.onnx", &badShards),
+                            std::invalid_argument);
+          BOOST_CHECK(!std::filesystem::exists(modelDir + "/bad-full-k.onnx"));
+        }
+        BOOST_REQUIRE_EQUAL(contract.inputNames.size(), splitInputs.size());
+        BOOST_REQUIRE_EQUAL(contract.outputNames.size(), 1U);
+        BOOST_CHECK_EQUAL(contract.outputSlotByGraphName.at(contract.outputNames.front()),
+                          "projected");
+        Ort::SessionOptions options;
+        options.SetIntraOpNumThreads(1);
+        options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_BASIC);
+        Ort::Session session(ortEnv, (modelDir + "/" + file).c_str(), options);
+        const auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+        std::vector<Ort::Value> ortInputs;
+        std::vector<const char*> inputNames;
+        for (std::size_t input = 0; input < splitInputs.size(); ++input) {
+          BOOST_CHECK_EQUAL(contract.inputSlotByGraphName.at(contract.inputNames[input]),
+                            "activation." + std::to_string(input));
+          inputNames.push_back(contract.inputNames[input].c_str());
+          ortInputs.push_back(Ort::Value::CreateTensor<float>(memory,
+            splitInputs[input].data(), splitInputs[input].size(),
+            inputShapes[input].data(), inputShapes[input].size()));
+        }
+        const char* outputName = contract.outputNames.front().c_str();
+        const auto outputs = session.Run(Ort::RunOptions{nullptr}, inputNames.data(),
+          ortInputs.data(), ortInputs.size(), &outputName, 1);
+        const auto nBegin = shards.localProjectionOutput ? 0 : range.kvBegin * N / shape.kvHeads;
+        const auto nWidth = shards.localProjectionOutput ? N :
+          (range.kvEnd - range.kvBegin) * N / shape.kvHeads;
+        BOOST_REQUIRE_EQUAL(outputs.front().GetTensorTypeAndShapeInfo().GetElementCount(),
+                            seq * nWidth);
+        const auto* actual = outputs.front().GetTensorData<float>();
+        bool equal = true;
+        for (std::uint64_t row = 0; row < seq; ++row) {
+          equal &= std::equal(actual + row * nWidth, actual + (row + 1) * nWidth,
+                              fullOutput.begin() + row * N + nBegin);
+        }
+        BOOST_CHECK_MESSAGE(equal, entry.kind << " " << firstWeight << ":1 rank " << rank
+                                              << " localOutput=" << shards.localProjectionOutput);
+      }
+    }
+  }
+
+  qwen::QwenTpAssemblyShards shards;
+  shards.fullKRankRanges = qwen::resolveQwenTpRankRanges(shape, {3, 1});
+  const auto& range = shards.fullKRankRanges.front();
+  shards.geometry = {2, 0, shape.headDim, shape.queryWidth(), shape.kvWidth(),
+                     shape.hidden, shape.ffn, range};
+  shards.readExternal = readRange;
+  shards.slicesByLayer = qwen::planQwenTensorSlices(shape, range, 0, 2);
+  for (const auto index : {1U, 3U, 5U}) {
+    const auto& entry = entries.at(index);
+    auto copy = frozen;
+    const auto file = "full-k-prefix-" + std::to_string(index) + ".onnx";
+    const auto contract = qwen::writeQwenTpEntry(modelDir, "rank-0", entry, copy, file, &shards);
+    BOOST_CHECK_EQUAL(contract.outputSlotByGraphName.at(entry.fullKActivation), "partial");
+    onnx::ModelProto prefix;
+    std::ifstream prefixIn(modelDir + "/" + file, std::ios::binary);
+    BOOST_REQUIRE(prefix.ParseFromIstream(&prefixIn));
+    const auto& graph = prefix.graph();
+    if (entry.layer > 0 || entry.kind == "MLP") {
+      BOOST_REQUIRE_EQUAL(graph.node(0).op_type(), "Concat");
+      BOOST_REQUIRE_EQUAL(graph.node(0).input_size(), 2);
+      const std::string alias = entry.kind == "MLP" ? "merged" : "previous_mlp";
+      BOOST_CHECK_EQUAL(contract.inputSlotByGraphName.at(graph.node(0).input(0)), alias + ".0");
+      BOOST_CHECK_EQUAL(contract.inputSlotByGraphName.at(graph.node(0).input(1)), alias + ".1");
+    }
+    Ort::SessionOptions options;
+    options.SetIntraOpNumThreads(1);
+    Ort::Session session(ortEnv, (modelDir + "/" + file).c_str(), options);
+    BOOST_CHECK_EQUAL(session.GetInputCount(), contract.inputNames.size());
+    BOOST_CHECK_EQUAL(session.GetOutputCount(), contract.outputNames.size());
+  }
 }
 
 BOOST_AUTO_TEST_CASE(TensorParallelMlpBlockMatchesUnsplitReference)
@@ -4265,8 +4384,16 @@ BOOST_AUTO_TEST_CASE(TensorBackendRegistrationMirrorsTheProductionOrder)
 
 BOOST_AUTO_TEST_CASE(GenerationBoundPeerAdmissionIsStrictOnEveryDeliveryPath)
 {
-  class PeerIo final : public DependencyIo
+  class PeerIo final : public DependencyIo, public PromptCancellableDependencyIo
   {
+    struct Pending
+    {
+      std::string scope;
+      std::promise<TensorBundle> result;
+      std::function<void()> notify;
+      bool ready = false;
+    };
+
   public:
     PeerIo(unsigned route, std::map<std::string, TensorBundle> bundles)
       : m_route(route)
@@ -4275,20 +4402,45 @@ BOOST_AUTO_TEST_CASE(GenerationBoundPeerAdmissionIsStrictOnEveryDeliveryPath)
     }
 
     std::future<TensorBundle>
-    prefetchInput(const std::string&, const DependencyEdge& edge) override
+    prefetchInput(const std::string& session, const DependencyEdge& edge) override
     {
-      auto promise = std::make_shared<std::promise<TensorBundle>>();
-      auto future = promise->get_future();
+      return prefetchInputWithFirstReadBarrier(session, edge).result;
+    }
+
+    bool
+    supportsPromptPrefetchCancellation(const DependencyEdge&) const noexcept override
+    {
+      return m_route >= 3;
+    }
+
+    PrefetchOperation
+    prefetchInputWithFirstReadBarrier(const std::string&, const DependencyEdge& edge) override
+    {
+      auto pending = std::make_shared<Pending>();
+      pending->scope = edge.scope;
+      auto future = pending->result.get_future();
       if (m_route == 1) {
-        promise->set_value(m_bundles.at(edge.scope));
+        pending->result.set_value(m_bundles.at(edge.scope));
       }
       else {
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_pending.emplace_back(edge.scope, std::move(promise));
+        m_pending.push_back(pending);
         m_changed.notify_all();
       }
-      return future;
+      if (m_route < 3) return {std::move(future), {}};
+      return {std::move(future), {}, [this, pending] (std::function<void()> observer) {
+        {
+          std::lock_guard<std::mutex> lock(m_mutex);
+          if (!pending->ready) {
+            pending->notify = std::move(observer);
+            return;
+          }
+        }
+        observer();
+      }};
     }
+
+    void cancelPendingPrefetches() noexcept override {}
 
     void
     publishOutput(const std::string&, const DependencyEdge&, const TensorBundle&) override
@@ -4306,13 +4458,16 @@ BOOST_AUTO_TEST_CASE(GenerationBoundPeerAdmissionIsStrictOnEveryDeliveryPath)
     void
     deliver()
     {
-      std::pair<std::string, std::shared_ptr<std::promise<TensorBundle>>> pending;
+      std::function<void()> notify;
       {
         std::lock_guard<std::mutex> lock(m_mutex);
-        pending = std::move(m_pending.back());
-        m_pending.pop_back();
+        auto pending = std::move(m_pending.front());
+        m_pending.erase(m_pending.begin());
+        pending->result.set_value(m_bundles.at(pending->scope));
+        pending->ready = true;
+        notify = std::move(pending->notify);
       }
-      pending.second->set_value(m_bundles.at(pending.first));
+      if (notify) notify();
     }
 
   private:
@@ -4320,11 +4475,12 @@ BOOST_AUTO_TEST_CASE(GenerationBoundPeerAdmissionIsStrictOnEveryDeliveryPath)
     std::map<std::string, TensorBundle> m_bundles;
     std::mutex m_mutex;
     std::condition_variable m_changed;
-    std::vector<std::pair<std::string, std::shared_ptr<std::promise<TensorBundle>>>> m_pending;
+    std::vector<std::shared_ptr<Pending>> m_pending;
   };
 
-  for (unsigned route = 0; route < 3; ++route) {
+  for (unsigned route = 0; route < 6; ++route) {
     for (unsigned binding = 0; binding < 3; ++binding) {
+      if (route >= 4 && binding != 2) continue;
       BOOST_TEST_CONTEXT("delivery=" << route << " binding=" << binding) {
         qwen::QwenTpShape shape;
         shape.hidden = 1024; shape.layers = 1; shape.queryHeads = 16;
@@ -4399,11 +4555,44 @@ BOOST_AUTO_TEST_CASE(GenerationBoundPeerAdmissionIsStrictOnEveryDeliveryPath)
           return outputs;
         };
         auto io = std::make_shared<PeerIo>(route, peers);
-        ProviderRoleWorker worker(1, 1, 16, std::chrono::seconds(5));
+        ProviderRoleWorker worker(1, 1, 16, std::chrono::seconds(5), 1);
+        if (route >= 4) {
+          const bool guardOnly = route == 5;
+          role.executionDeadline = std::chrono::steady_clock::now() +
+            std::chrono::seconds(guardOnly ? 8 : 2);
+          auto revoked = std::make_shared<std::atomic<bool>>(false);
+          auto late = worker.executeAsync(key.requestId, role, io, runner, initial, {},
+            [revoked] {
+              if (revoked->load()) throw std::runtime_error("provider authority revoked");
+            });
+          io->awaitPending();
+          if (guardOnly) {
+            RoleSpec sentinel;
+            sentinel.role = "sentinel";
+            auto ping = worker.executeAsync("sentinel", sentinel,
+              std::make_shared<CountingDependencyIo>(),
+              [] (const RoleExecutionContext&) { return std::map<std::string, TensorBundle>{}; });
+            BOOST_REQUIRE(ping.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+            (void)ping.get();
+            BOOST_REQUIRE_EQUAL(worker.snapshot().waitingForInputCount, 1U);
+            revoked->store(true);
+          }
+          BOOST_REQUIRE(late.wait_for(std::chrono::seconds(4)) == std::future_status::ready);
+          BOOST_CHECK_EXCEPTION(late.get(), std::runtime_error, [guardOnly] (const auto& e) {
+            const std::string message = e.what();
+            return guardOnly ? message == "provider authority revoked" :
+                               message.find("DEADLINE_EXPIRED") != std::string::npos;
+          });
+          io->deliver();
+          BOOST_CHECK_EQUAL(worker.snapshot().waitingForInputCount, 0U);
+          BOOST_CHECK_EQUAL(worker.snapshot().dependencyWaitWorkerCount, 0U);
+          BOOST_CHECK_EQUAL(successors, 0U);
+          continue;
+        }
         std::vector<std::future<ProviderRoleResult>> sentinels;
         try {
           auto future = worker.executeAsync(key.requestId, role, io, runner, initial);
-          if (route == 2) {
+          if (route >= 2) {
             for (unsigned delivery = 0; delivery < (binding == 2 ? 2U : 1U); ++delivery) {
               io->awaitPending();
               // A sentinel on the sole compute worker proves the first unit actually suspended.
@@ -4414,7 +4603,36 @@ BOOST_AUTO_TEST_CASE(GenerationBoundPeerAdmissionIsStrictOnEveryDeliveryPath)
                 [] (const RoleExecutionContext&) { return std::map<std::string, TensorBundle>{}; });
               const auto released = sentinelFuture.wait_for(std::chrono::seconds(2)) ==
                 std::future_status::ready;
-              io->deliver();
+              if (route == 3) {
+                BOOST_CHECK_EQUAL(worker.snapshot().dependencyWaitWorkerCount, 0U);
+              }
+              if (route == 3 && binding == 2 && delivery == 0) {
+                auto started = std::make_shared<std::promise<void>>();
+                auto startedFuture = started->get_future();
+                std::promise<void> release;
+                auto blocker = worker.executeAsync("blocker", sentinel,
+                  std::make_shared<CountingDependencyIo>(),
+                  [started, gate = release.get_future().share()] (const RoleExecutionContext&) {
+                    started->set_value();
+                    gate.wait();
+                    return std::map<std::string, TensorBundle>{};
+                  });
+                BOOST_REQUIRE(startedFuture.wait_for(std::chrono::seconds(2)) ==
+                              std::future_status::ready);
+                auto queued = worker.executeAsync("queued", sentinel,
+                  std::make_shared<CountingDependencyIo>(),
+                  [] (const RoleExecutionContext&) {
+                    return std::map<std::string, TensorBundle>{};
+                  });
+                BOOST_CHECK_EQUAL(worker.snapshot().readyQueueDepth, 1U);
+                io->deliver();
+                release.set_value();
+                (void)blocker.get();
+                (void)queued.get();
+              }
+              else {
+                io->deliver();
+              }
               sentinels.push_back(std::move(sentinelFuture));
               BOOST_CHECK(released);
             }
@@ -4987,6 +5205,75 @@ BOOST_AUTO_TEST_CASE(ARunnerThatIgnoresStepsCannotSilentlyServeATemplate)
 }
 
 
+BOOST_AUTO_TEST_CASE(FullKGatherPortsFollowTheSealedStageOrder)
+{
+  const std::string first = "rank-a";
+  const std::string second = "rank-b";
+  NativeExecutionPlan plan;
+  plan.stageLayout = {{"stage", nativePlanningDigest("full-k-fixture"), {first, second}}};
+  const auto addCall = [&](const std::string& entry, const std::string& alias,
+                           const std::string& producerSuffix, const std::string& output) {
+    auto& step = plan.steps.emplace_back();
+    step.stepId = step.artifactEntry = first + entry;
+    step.operation = "CALL_SUBGRAPH";
+    step.unitId = first;
+    for (std::size_t rank = 0; rank < 2; ++rank) {
+      auto& slot = step.inputSlots.emplace_back();
+      slot.slotId = alias + "." + std::to_string(rank);
+      slot.producerStepId = (rank == 0 ? first : second) + producerSuffix;
+      slot.producerSlotId = output;
+      slot.source = rank == 0 ? "LOCAL_STEP" : "REMOTE_STEP";
+      slot.dtype = "float32";
+      slot.shape = {std::int64_t{1}, std::string{"sequence"}, std::int64_t{32}};
+    }
+  };
+  for (std::uint64_t layer = 0; layer < 2; ++layer) {
+    const auto index = std::to_string(layer);
+    addCall("/ATTN_PROJECTION/" + index, "activation", "/ATTN/" + index, "partial");
+    addCall("/MLP_PROJECTION/" + index, "activation", "/MLP/" + index, "partial");
+    addCall("/MLP/" + index, "merged", "/ATTN_PROJECTION/" + index, "projected");
+  }
+  addCall("/ATTN/1", "previous_mlp", "/MLP_PROJECTION/0", "projected");
+  addCall("/HEAD", "merged", "/MLP_PROJECTION/1", "projected");
+  BOOST_CHECK_NO_THROW(qwen::validateQwenFullKRankPorts(plan, first, 2));
+
+  // Slot types and extents are preserved. Both inputs still have a declared rank,
+  // but their aliases no longer correspond to the model's channel order.
+  auto& laterLayer = plan.steps.at(3).inputSlots;
+  std::swap(laterLayer[0].slotId, laterLayer[1].slotId);
+  BOOST_CHECK_EXCEPTION(qwen::validateQwenFullKRankPorts(plan, first, 2), std::invalid_argument,
+    [](const auto& error) {
+      return std::string(error.what()).find("gather rank binding mismatch") != std::string::npos;
+    });
+  std::swap(laterLayer[0].slotId, laterLayer[1].slotId);
+  plan.steps.back().inputSlots.back().producerStepId = second + "/MLP_PROJECTION/0";
+  BOOST_CHECK_EXCEPTION(qwen::validateQwenFullKRankPorts(plan, first, 2), std::invalid_argument,
+    [](const auto& error) {
+      return std::string(error.what()).find("gather rank binding mismatch") != std::string::npos;
+    });
+  for (auto& step : plan.steps) {
+    auto& firstInput = step.inputSlots.front();
+    if (firstInput.slotId == "activation.0") {
+      NativeStepSlotSpec output;
+      output.slotId = "projected";
+      output.dtype = firstInput.dtype;
+      output.shape = firstInput.shape;
+      step.outputSlots.push_back(std::move(output));
+    }
+    else {
+      firstInput.slotId.resize(firstInput.slotId.size() - 2);
+      step.inputSlots.resize(1);
+    }
+  }
+  BOOST_CHECK_NO_THROW(qwen::validateQwenFullKRankPorts(plan, first, 2));
+  plan.steps.back().inputSlots.front().producerStepId = second + "/MLP_PROJECTION/1";
+  BOOST_CHECK_EXCEPTION(qwen::validateQwenFullKRankPorts(plan, first, 2), std::invalid_argument,
+    [](const auto& error) {
+      return std::string(error.what()).find("local projection binding mismatch") != std::string::npos;
+    });
+}
+
+
 BOOST_AUTO_TEST_CASE(FrozenGraphClassifiesIntoTheEntryTaxonomy)
 {
   // C2 fixes the entry taxonomy: INIT once, ATTN and MLP per layer, HEAD once.
@@ -5068,6 +5355,34 @@ BOOST_AUTO_TEST_CASE(FrozenGraphClassifiesIntoTheEntryTaxonomy)
   // No node may appear in both.
   for (const auto& name : attnNames)
     BOOST_CHECK(mlpNames.count(name) == 0);
+
+  const auto original = qwen::classifyQwenTpEntryNodes(model, 28);
+  const auto fullK = qwen::classifyQwenTpFullKEntries(model, 28);
+  BOOST_REQUIRE_EQUAL(fullK.size(), 1U + 4U * 28U + 1U);
+  BOOST_CHECK(fullK.front().nodeIndices == original.front().nodeIndices);
+  BOOST_CHECK(fullK.back().nodeIndices == original.back().nodeIndices);
+  for (std::size_t index = 1; index + 1 < original.size(); ++index) {
+    const auto& prefix = fullK.at(2 * index - 1);
+    const auto& projection = fullK.at(2 * index);
+    BOOST_REQUIRE_EQUAL(projection.kind, prefix.kind + "_PROJECTION");
+    BOOST_CHECK_EQUAL(projection.layer, prefix.layer);
+    BOOST_REQUIRE_EQUAL(projection.nodeIndices.size(), 1U);
+    auto combined = prefix.nodeIndices;
+    combined.push_back(projection.nodeIndices.front());
+    BOOST_CHECK(combined == original.at(index).nodeIndices);
+
+    const auto prefixPorts = qwen::describeQwenTpEntryBoundary(model, prefix);
+    const auto projectionPorts = qwen::describeQwenTpEntryBoundary(model, projection);
+    BOOST_REQUIRE_EQUAL(projectionPorts.first.size(), 1U);
+    BOOST_REQUIRE_EQUAL(projectionPorts.second.size(), 1U);
+    const auto& activation = projectionPorts.first.front();
+    BOOST_CHECK(std::any_of(prefixPorts.second.begin(), prefixPorts.second.end(),
+      [&](const auto& output) { return output.SerializeAsString() == activation.SerializeAsString(); }));
+  }
+
+  const auto badIndex = static_cast<int>(fullK.at(2).nodeIndices.front());
+  model.mutable_graph()->mutable_node(badIndex)->set_input(0, "input_ids");
+  BOOST_CHECK_THROW(qwen::classifyQwenTpFullKEntries(model, 28), std::invalid_argument);
 }
 
 
@@ -6065,6 +6380,7 @@ BOOST_AUTO_TEST_CASE(RankEntriesAreVerifiedBeforeReadyIsPublished)
     entry.entryId = step.artifactEntry;
     entry.unitId = "S0R0";
     entry.kind = "ATTN";
+    entry.layer = step.sourceLayers.first;
     entry.inputNames = {"in"};
     entry.outputNames = {"out"};
     entry.relativeGraphPath = name;
@@ -13906,13 +14222,14 @@ BOOST_AUTO_TEST_CASE(TwoWorkersRunAllLayersAndSampleAToken)
 
   // Both workers run at once over one bus, so neither waits for the other to finish.
   auto bus = std::make_shared<PartialBus>();
-  // The deployment's real second-turn prompt, 24 tokens, so the KV this case produces is state
-  // for a real context rather than for one token. A single-token run cannot be compared with the
-  // unsplit export's prefill state at all: it keeps one position.
-  const auto promptTokens = readFrozenDeploymentTokens("turn-1-input.bin");
-  BOOST_REQUIRE_MESSAGE(!(promptTokens.size() != 24U),
-    "required fixture unavailable: the deployment's turn-1 input copy is absent");
-  // The reference the KV is compared against: the unsplit export over the same 24-token context,
+  // Use the frozen 24-token prompt by default. Replay the four-turn benchmark's
+  // 32-token first input directly from the requester's bundle when requested.
+  const auto* benchmarkInput = std::getenv("NDNSF_TEST_TP_BENCHMARK_INPUT");
+  const auto promptTokens = benchmarkInput ? readDeploymentTokens(benchmarkInput)
+                                           : readFrozenDeploymentTokens("turn-1-input.bin");
+  BOOST_REQUIRE_MESSAGE(promptTokens.size() == (benchmarkInput ? 32U : 24U),
+    "required deployment bundle is missing or has the wrong token count");
+  // The reference the KV is compared against: the unsplit export over the same prompt,
   // with its 28-layer state exposed. Built here rather than in a separate case so the two sides
   // cannot drift apart -- they share the prompt, the graph and the shape facts.
   ProviderRoleResult referenceResult;
@@ -13988,7 +14305,7 @@ BOOST_AUTO_TEST_CASE(TwoWorkersRunAllLayersAndSampleAToken)
   // The rank side keeps each successor under its own declared name (the worker collects state by
   // name), while the unsplit reference returns them packed under one scope. Both shapes are
   // searched here rather than assumed, because the two sides genuinely differ.
-  const auto kvOfResult = [] (const ProviderRoleResult& result, const std::string& name) {
+  const auto floatTensorOfResult = [] (const ProviderRoleResult& result, const std::string& name) {
     for (const auto& scope : result.outputsByScope) {
       if (!scope.second.localTensors && !isEncodedTensorBundle(scope.second.payload)) continue;
       for (const auto& view : decodeTensorBundleViews(scope.second)) {
@@ -14345,7 +14662,7 @@ BOOST_AUTO_TEST_CASE(TwoWorkersRunAllLayersAndSampleAToken)
       };
       for (const auto* kind : {"key", "value"}) {
         const auto name = std::string("present.0.") + kind;
-        const auto fromA = kvOfResult(referenceResult, name);
+        const auto fromA = floatTensorOfResult(referenceResult, name);
         const auto fromB = floatsOf(kind == std::string("key") ? bKey->second : bValue->second);
         BOOST_REQUIRE_MESSAGE(!fromA.empty(), "path A returned no " + name);
         BOOST_TEST_MESSAGE("path A " << name << " size=" << fromA.size()
@@ -14981,7 +15298,7 @@ BOOST_AUTO_TEST_CASE(TwoWorkersRunAllLayersAndSampleAToken)
               return values;
             }();
             // The rank's own successor, collected by declared name in the result.
-            const auto rankKv = kvOfResult(results.at("S0R0"), name);
+            const auto rankKv = floatTensorOfResult(results.at("S0R0"), name);
             if (rankKv.empty()) {
               BOOST_FAIL("rank 0 published no " + name);
               continue;
@@ -15303,7 +15620,7 @@ BOOST_AUTO_TEST_CASE(TwoWorkersRunAllLayersAndSampleAToken)
               const auto name = "present." + std::to_string(layer) + "." + kind;
               const auto sameInput = floatsOfChain(replay.at(name));
               const auto original = floatsOfChain(chainAttn.at(name));
-              const auto actual = kvOfResult(results.at(unit), name);
+              const auto actual = floatTensorOfResult(results.at(unit), name);
               BOOST_REQUIRE_EQUAL(sameInput.size(), shape.kvHeads * positions * shape.headDim);
               BOOST_REQUIRE_EQUAL(original.size(), sameInput.size());
               BOOST_REQUIRE_EQUAL(actual.size(), heads * positions * shape.headDim);
@@ -15387,7 +15704,7 @@ BOOST_AUTO_TEST_CASE(TwoWorkersRunAllLayersAndSampleAToken)
       std::uint64_t worstChainLayer = 0;
       for (const auto& item : layerKv) {
         for (const auto* kvKind : {"key", "value"}) {
-          const auto fromA = kvOfResult(referenceResult,
+          const auto fromA = floatTensorOfResult(referenceResult,
             "present." + std::to_string(item.first) + "." + kvKind);
           if (fromA.empty()) continue;
           const auto& fromB = std::string(kvKind) == "key"
@@ -15584,13 +15901,20 @@ BOOST_AUTO_TEST_CASE(TwoWorkersRunAllLayersAndSampleAToken)
       // Not the zero index by accident: every logit is finite and the winner is the maximum.
       BOOST_CHECK(std::isfinite(tail[best]));
       BOOST_CHECK_GE(tail[best], tail[0]);
-      // The recorded first token of the deployment's second turn. This is the whole point of
-      // running the real prompt: the distributed stack, over a real 24-token prefill with KV
-      // state on two ranks, must pick the token the deployment picked.
-      const auto recorded = readFrozenDeploymentTokens("turn-1-output.json");
-      BOOST_REQUIRE(!recorded.empty());
-      BOOST_TEST_MESSAGE("distributed first token=" << best << " recorded=" << recorded.front());
-      BOOST_CHECK_EQUAL(static_cast<std::int64_t>(best), recorded.front());
+      if (benchmarkInput) {
+        const auto referenceLogits = floatTensorOfResult(referenceResult, "logits");
+        BOOST_REQUIRE_EQUAL(referenceLogits.size(), promptTokens.size() * shape.vocab);
+        const auto referenceTail = referenceLogits.end() - shape.vocab;
+        const auto referenceToken = std::max_element(referenceTail, referenceLogits.end());
+        BOOST_CHECK(std::isfinite(*referenceToken));
+        BOOST_CHECK_EQUAL(best, static_cast<std::size_t>(referenceToken - referenceTail));
+      }
+      else {
+        const auto recorded = readFrozenDeploymentTokens("turn-1-output.json");
+        BOOST_REQUIRE(!recorded.empty());
+        BOOST_TEST_MESSAGE("distributed first token=" << best << " recorded=" << recorded.front());
+        BOOST_CHECK_EQUAL(static_cast<std::int64_t>(best), recorded.front());
+      }
     }
     else {
       BOOST_CHECK_MESSAGE(logits == item.second.outputsByScope.end(),
@@ -15660,13 +15984,13 @@ BOOST_AUTO_TEST_CASE(TwoWorkersRunAllLayersAndSampleAToken)
     for (std::uint64_t layer = 0; layer < shape.layers; ++layer) {
       for (const auto* kind : {"key", "value"}) {
         const auto name = "present." + std::to_string(layer) + "." + kind;
-        const auto unsplit = kvOfResult(referenceResult, name);
+        const auto unsplit = floatTensorOfResult(referenceResult, name);
         // A missing reference tensor is a broken comparison, not a tensor to skip: the coverage
         // assertion below expects one per layer and kind, and a `continue` here would report a
         // smaller denominator rather than the missing tensor.
         BOOST_REQUIRE_MESSAGE(!unsplit.empty(),
                               "the unsplit reference produced no " + name);
-        const auto shard = kvOfResult(item.second, name);
+        const auto shard = floatTensorOfResult(item.second, name);
         BOOST_REQUIRE_MESSAGE(!shard.empty(), "rank produced no " + name);
         // [batch, heads, sequence, dim] on both sides.
         const auto positions = promptTokens.size();
@@ -16271,6 +16595,18 @@ BOOST_AUTO_TEST_CASE(ProviderAcceptsATensorParallelPreparedSpec)
   BOOST_CHECK_EQUAL(*withoutChild, "DI_PROVIDER_ASSEMBLY_CHILD_BACKEND_MISMATCH");
   assembly.adapterId = "qwen";
   retargeted.metadata["tensorParallelChildBackend"] = assembly.backend;
+  const auto withoutSteps = validateNativePreparedRunnerSpec(projection, retargeted);
+  BOOST_REQUIRE(withoutSteps);
+  BOOST_CHECK_EQUAL(*withoutSteps, "DI_PROVIDER_ASSEMBLY_STEP_CONTRACT_MISMATCH");
+  NativeExecutionStepSpec step;
+  step.stepId = "S0R0/ATTN/0";
+  step.unitId = assembly.selectedRole;
+  step.operation = "CALL_SUBGRAPH";
+  step.artifactEntry = "S0R0/ATTN/0";
+  step.sourceLayers = {0, 1};
+  projection.plan.steps = {step};
+  retargeted.metadata["tensorParallelSteps"] =
+    qwen::qwenTpStepDeclarationJson(projection.plan.steps);
   const auto accepted = validateNativePreparedRunnerSpec(projection, retargeted);
   BOOST_CHECK_MESSAGE(!accepted.has_value(),
     "a sharded spec with an entry table was still refused: " +
@@ -20250,6 +20586,30 @@ BOOST_AUTO_TEST_CASE(AStepWithTwoRemoteContributionsKeepsBothAcrossItsWaits)
     }
     BOOST_CHECK_EQUAL(sampled, expectedReceives.size());
   }
+}
+
+BOOST_AUTO_TEST_CASE(GenerationReadWidthIncludesBothPeersAndIndependentFeedback)
+{
+  RoleSpec role;
+  auto steps = std::make_shared<std::vector<NativeExecutionStepSpec>>(12);
+  for (std::size_t index = 0; index < steps->size(); ++index) {
+    auto& step = steps->at(index);
+    step.stepId = "/fixture/sum/" + std::to_string(index);
+    for (std::size_t peer = 0; peer < 2; ++peer) {
+      auto& edge = role.inputs.emplace_back();
+      edge.operationKind = "TENSOR_PARTIAL";
+      edge.consumerStepId = step.stepId;
+      edge.useNdnsfDataV1 = true;
+      edge.declaredByV3 = true;
+      edge.manifestDataName = step.stepId + "/" + std::to_string(peer) + "/MANIFEST";
+    }
+  }
+  role.steps = std::move(steps);
+  auto& feedback = role.inputs.emplace_back();
+  feedback.operationKind = "TOKEN_FEEDBACK";
+  BOOST_CHECK_EQUAL(ProviderRoleWorker::generationReadWidth(role), 17U);
+  role.steps.reset();
+  BOOST_CHECK_EQUAL(ProviderRoleWorker::generationReadWidth(role), 25U);
 }
 
 BOOST_AUTO_TEST_CASE(OneComputeWorkerServesTwoWaitingUnitsWithoutDeadlock)

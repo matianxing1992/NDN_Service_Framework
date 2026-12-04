@@ -340,6 +340,10 @@ selectTensorBundle(std::string name,
 const std::string&
 generationEpochLineageTensorName();
 
+/** Exact serialized length for a generation lineage with bound owner and request fields. */
+std::size_t
+generationEpochLineageWireSize(const GenerationEpochLineageV1& lineage);
+
 TensorBundle
 attachGenerationEpochLineage(const TensorBundle& bundle,
                              const GenerationEpochLineageV1& lineage);

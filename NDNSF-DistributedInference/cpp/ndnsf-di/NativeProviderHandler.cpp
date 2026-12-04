@@ -24,6 +24,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/DistributedExecutionConsistency.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/DiTimelineTrace.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/RuntimeTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "local-pipeline-dependency-io.hpp"
@@ -1071,7 +1072,7 @@ public:
               512ULL * 1024ULL * 1024ULL, 128,
               512ULL * 1024ULL * 1024ULL, 128,
               512ULL * 1024ULL * 1024ULL, 128,
-              config.conversationRetentionMs)
+              config.conversationRetentionMs, config.useApplicationRoleExecutor)
     , executionLeaseTable(config.executionLeaseTable)
     , executionLeaseCleanupIntervalMs(config.executionLeaseCleanupIntervalMs)
   {
@@ -1120,6 +1121,8 @@ public:
       });
     }
   }
+
+  bool roleExecutorBound = false;
 
   ~NativeProviderHandlerState()
   {
@@ -1197,12 +1200,26 @@ public:
     }
   }
 
+  std::shared_ptr<ndn_service_framework::BoundedWorkerPool>
+  getDependencyReadyWorkers(std::size_t capacity)
+  {
+    std::call_once(dependencyReadyWorkersOnce, [&] {
+      auto pool = std::make_shared<ndn_service_framework::BoundedWorkerPool>(
+        "DI Provider dependency processing", capacity);
+      pool->setThreadCount(1);
+      dependencyReadyWorkers = std::move(pool);
+    });
+    return dependencyReadyWorkers;
+  }
+
   NativeExecutionPlan plan;
   NativeFixedRoleAssignmentCache fixedRoleAssignments;
   NativeProviderAssignment baseAssignment;
   std::vector<NativeModelRunnerSpec> runnerSpecs;
   std::shared_ptr<NativeModelRunnerFactory> runnerFactory;
   std::string localProviderName;
+  std::once_flag dependencyReadyWorkersOnce;
+  std::shared_ptr<ndn_service_framework::BoundedWorkerPool> dependencyReadyWorkers;
   NativeProviderRuntime runtime;
   std::atomic<std::uint64_t> saveBatchRowExportAttempts{0};
   ndn_service_framework::ProviderExecutionLeaseTable* executionLeaseTable = nullptr;
@@ -1644,6 +1661,14 @@ public:
     return m_cancellable->prefetchInputWithFirstReadBarrier(sessionId, edge);
   }
 
+  PrefetchOperation
+  prefetchInputWithCompletion(const std::string& sessionId, const DependencyEdge& edge) final
+  {
+    if (!supportsPromptPrefetchCancellation(edge))
+      throw std::invalid_argument("feedback dependency has no cancellable prefetch");
+    return m_cancellable->prefetchInputWithCompletion(sessionId, edge);
+  }
+
   void
   cancelPendingPrefetches() noexcept final
   {
@@ -1800,35 +1825,35 @@ executeLocalPlanAndFinalPayload(NativeProviderHandlerState& state,
                                 NativeProviderHandlerConfig::RunnerReusePublisher runnerReusePublisher = {})
 {
   auto io = std::make_shared<LocalDependencyIo>();
+  std::atomic_bool rolesCancelled{false};
+  const auto roleGuard = [&rolesCancelled, executionGuard] {
+    if (rolesCancelled.load()) throw std::runtime_error("Provider role group cancelled");
+    if (executionGuard) executionGuard();
+  };
   std::vector<std::pair<std::string, std::future<ProviderRoleResult>>> futures;
   futures.reserve(plan.roles.size());
+  BOOST_SCOPE_EXIT_ALL(&) {
+    rolesCancelled.store(true);
+    for (auto& pending : futures) {
+      if (pending.second.valid()) pending.second.wait();
+    }
+  };
   for (const auto& role : plan.roles) {
     auto roleSpec = executionAttempt
       ? roleSpecFor(plan, role, *executionAttempt, assignment, localProvider)
       : roleSpecFor(plan, role, sessionId, assignment, localProvider);
     auto roleInputs = roleSpec.inputs.empty()
       ? initialInputs : std::map<std::string, TensorBundle>{};
-    if (prepareRunner) {
-      if (plan.roles.size() != 1) {
-        throw std::runtime_error(
-          "post-Selection runner preparation requires one local role");
-      }
-      futures.emplace_back(
-        role,
-        state.runtime.executePreparedRoleAsync(
-          sessionId, roleSpec, io, prepareRunner, std::move(roleInputs),
-          nativeProviderRoleAnswersRequester(roleSpec)
-            ? eventSink : RoleExecutionContext::StreamEventSink{},
-          executionGuard));
+    if (prepareRunner && plan.roles.size() != 1) {
+      throw std::runtime_error(
+        "post-Selection runner preparation requires one local role");
     }
-    else {
-      futures.emplace_back(
-        role,
-        state.runtime.executeRoleAsync(
-          sessionId, roleSpec, io, std::move(roleInputs),
-          nativeProviderRoleAnswersRequester(roleSpec)
-            ? eventSink : RoleExecutionContext::StreamEventSink{}));
-    }
+    futures.emplace_back(role, std::future<ProviderRoleResult>{});
+    futures.back().second = state.runtime.submitRole(
+      sessionId, roleSpec, io, prepareRunner, std::move(roleInputs),
+      nativeProviderRoleAnswersRequester(roleSpec)
+        ? eventSink : RoleExecutionContext::StreamEventSink{},
+      roleGuard);
   }
 
   std::optional<std::vector<uint8_t>> finalPayload;
@@ -2766,6 +2791,906 @@ generationConfigFromAuthenticatedRequest(
   return result;
 }
 
+namespace {
+
+// Owns the outcomes and leases for one selected Provider role.
+struct NativeProviderInvocation : std::enable_shared_from_this<NativeProviderInvocation>
+{
+  using Context = ndn_service_framework::ServiceProvider::CollaborationContext;
+
+  NativeProviderInvocation(std::shared_ptr<const NativeProviderHandlerConfig> config,
+                           std::shared_ptr<NativeProviderHandlerState> state,
+                           Context& context, bool streamedRequest)
+    : config(std::move(config))
+    , state(std::move(state))
+    , ctx(context)
+    , streamedRequest(streamedRequest)
+    , statisticsObserver(this->config->requestStatisticsObserver)
+  {
+    if (statisticsObserver && *statisticsObserver) {
+      requestStatistics.emplace();
+      requestStatistics->workStatistics = makeNativeWorkStatistics();
+      requestStatistics->startedProcessCpuNs = detail::nativeProcessCpuTimeNs();
+      requestStatistics->startedSteadyNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+  }
+
+  ~NativeProviderInvocation()
+  {
+    epochCoordinator.reset();
+    drainApplicationIo();
+    if (generationCompletion) {
+      // A closed Core invocation discards its continuation on the handler
+      // executor. Retire its local authority without publishing a response.
+      try {
+        if (protectedRuntime) protectedRuntime->cancel("deferred generation closed");
+      }
+      catch (...) {
+        // FailedClosed is sufficient for local authorization.
+      }
+      try {
+        if (deferredAttempt) state->attemptAuthority.cancel(*deferredAttempt);
+        completeExecutionLease();
+      }
+      catch (...) {
+        // The lease table retains its original expiration bound.
+      }
+      if (requestStatistics) {
+        try {
+          requestStatistics->failureReason = "deferred generation closed before settlement";
+        }
+        catch (...) {
+          // Statistics must not delay retirement.
+        }
+      }
+    }
+    reportStatistics();
+    if (localAttempt) {
+      try {
+        if (!localDispatchSucceeded && localAttemptAuthority)
+          state->attemptAuthority.cancel(*localAttemptAuthority);
+        localAttempt->finishRole(ctx.role(), localDispatchSucceeded);
+        completeExecutionLease();
+      }
+      catch (...) {
+        // Scope exit must preserve the already reported work failure.
+      }
+    }
+  }
+
+  void
+  drainApplicationIo() noexcept
+  {
+    if (auto io = std::exchange(applicationNetworkIo, {})) {
+      io->cancelPendingPrefetches();
+      io->drainPendingPrefetches();
+    }
+  }
+
+  void
+  advanceGeneration()
+  {
+    const detail::ScopedFixedAssignmentWork fixedWork(
+      ctx.sessionId(), "provider-generation-continuation");
+    const auto workStatistics = requestStatistics ? requestStatistics->workStatistics : nullptr;
+    NativeWorkScope work(workStatistics, "provider-generation-continuation",
+                         NativeWorkKind::UNCLASSIFIED);
+    try {
+      if (!epochCoordinator->advanceWithOwnedWork([this] {
+            auto turn = std::make_shared<GenerationTurn>(shared_from_this());
+            auto ready = ctx.deferOwnedWork([turn](Context&) {
+              auto self = std::exchange(turn->owner, {});
+              self->advanceGeneration();
+            });
+            turn->armed = true;
+            return ready;
+          })) {
+        return;
+      }
+      auto result = epochCoordinator->takeResult();
+      epochCoordinator.reset();
+      generationCompletion(std::move(result));
+      generationCompletion = {};
+      drainApplicationIo();
+    }
+    catch (const std::exception& error) {
+      if (retireGeneration()) {
+        if (requestStatistics) statisticsError = std::current_exception();
+        // Core owns the failed terminal result. The retained handler turn owns teardown.
+        throw;
+      }
+      epochCoordinator.reset();
+      drainApplicationIo();
+      generationCompletion = {};
+      handleFailure(error, true);
+      // Core must retire the step even if its submission had already reserved a resume.
+      throw;
+    }
+  }
+
+  bool
+  retireGeneration() noexcept
+  {
+    if (generationRetiring) return true;
+    if (!epochCoordinator) return false;
+    try {
+      std::function<void()> release = [owner = shared_from_this()] {};
+      generationRetiring = epochCoordinator->retireOwnedWork(
+        [submit = ownedWork, release = std::move(release)]() mutable {
+          submit(std::move(release));
+        });
+      if (generationRetiring) {
+        logProviderBoundaryStdout("EPOCH_COORDINATOR_RETIRING", stageRequestId,
+                                  ctx.localProvider().toUri(), ctx.role());
+      }
+    }
+    catch (...) {
+      // The private role worker still supports synchronous teardown if reservation fails.
+    }
+    return generationRetiring;
+  }
+
+  struct GenerationTurn
+  {
+    explicit GenerationTurn(std::shared_ptr<NativeProviderInvocation> invocation)
+      : owner(std::move(invocation))
+    {
+    }
+
+    ~GenerationTurn()
+    {
+      if (armed && owner) owner->retireGeneration();
+    }
+
+    std::shared_ptr<NativeProviderInvocation> owner;
+    bool armed = false;
+  };
+
+  void handleFailure(const std::exception& exc, bool requireCurrentWork = false);
+
+  void
+  completeExecutionLease()
+  {
+    state->completeExecutionLease(config->executionLeaseTable,
+                                  activatedLeaseId,
+                                  activatedProviderEpoch,
+                                  activatedRequester,
+                                  activatedRole,
+                                  expectedProviderRoles,
+                                  activatedLeaseDeadline,
+                                  completedLocalPlan);
+    activatedLeaseId.clear();
+  }
+
+  void
+  failInvocation(const std::string& reason)
+  {
+    if (reportedFailure) {
+      return;
+    }
+    // A local selection status does not terminate the requester's stream
+    // or unary invocation. Reuse Core's selected-request terminal owner.
+    reportedFailure = reason;
+    if (cancellationMonitor) cancellationMonitor->finish();
+    try {
+      ctx.fail(reason);
+      if (cancellationMonitor && cancellationMonitor->cancelled()) {
+        // The publisher was fenced without sending an early failure Response.
+        // Release this role's execution slot after its drain proof; the user
+        // owns the already-cancelled terminal and clears its request afterward.
+        ctx.completeRole();
+        return;
+      }
+      if (streamedRequest && ctx.assignment().ownsStreamTerminal) {
+        ctx.failStream(ndn_service_framework::StreamedInvocationErrorCode::ProviderFailure,
+                       reason);
+      }
+      else {
+        ctx.publishFinalFailureResponse({}, reason);
+      }
+    }
+    catch (const std::exception& error) {
+      // Keep the original execution failure and its cleanup authoritative.
+      // Never bypass a stream terminal fence with a unary response retry.
+      logRuntimeError(std::string("NDNSF_DI_FAILURE_NOTIFICATION_REJECTED reason=") +
+                      reason + " notification=" + error.what());
+    }
+  }
+
+  void
+  reportStatistics() noexcept
+  {
+    if (requestStatistics) {
+      try {
+        auto& statistics = *requestStatistics;
+        // Only fill the finish in if the handler did not already record one. The handler
+        // stamps it at the end of its own work, before any wait that exists only because the
+        // requester asked for a handoff; overwriting here would make the interval end at
+        // teardown instead, which is after the requester has already finished -- exactly the
+        // false "provider was slower" this check reported.
+        if (statistics.finishedSteadyNs == 0) {
+          statistics.finishedSteadyNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+          statistics.finishedProcessCpuNs = detail::nativeProcessCpuTimeNs();
+        }
+        statistics.requestId = stageRequestId.empty() ? ctx.sessionId() : stageRequestId;
+        statistics.planDigest = stagePlanDigest;
+        statistics.provider = ctx.localProvider().toUri();
+        statistics.providerBootId = config->providerBootId;
+        statistics.role = ctx.role();
+        statistics.attemptEpoch = stageAttemptEpoch.empty() ? 0 : std::stoull(stageAttemptEpoch);
+        statistics.stoppedByUpstream = executionStopped;
+        if (statisticsError) {
+          try {
+            std::rethrow_exception(statisticsError);
+          }
+          catch (const std::exception& error) {
+            statistics.failureReason = error.what();
+          }
+          catch (...) {
+            statistics.failureReason = "non-standard exception";
+          }
+        }
+        else if (reportedFailure) {
+          statistics.failureReason = *reportedFailure;
+        }
+        (*statisticsObserver)(statistics);
+      }
+      catch (...) {
+        // Missing statistics cannot change an admitted response or cleanup.
+      }
+    }
+  }
+
+  struct RoleCompletion
+  {
+    std::string role;
+    std::string planDigest;
+    std::optional<std::uint64_t> selectionAttempt;
+    std::optional<ExecutionAttemptKey> executionAttempt;
+    std::shared_ptr<DependencyIo> io;
+    std::function<bool()> localWorkCurrent;
+    std::function<void()> executionGuard;
+    std::function<void()> reportExecutionDone;
+    std::optional<bool> sealedTerminalOwner;
+    std::size_t roleOutputCount;
+    bool localFullPlan;
+    bool terminalRole;
+  };
+
+  void
+  completeRole(const RoleCompletion& completion,
+               std::optional<std::vector<std::uint8_t>> finalPayload,
+               std::size_t eventsPublished)
+  {
+    const auto& [role, requestPlanDigest, selectionAttempt, executionAttempt, io,
+                 localWorkCurrent, executionGuard, reportExecutionDone, sealedTerminalOwner,
+                 roleOutputCount, localFullPlan, terminalRole] = completion;
+    const auto workStatistics = requestStatistics ? requestStatistics->workStatistics : nullptr;
+    logProviderCapacity(ctx.sessionId(),
+                        role,
+                        "after_complete",
+                        state->runtime.snapshot());
+    if (protectedRuntime) {
+      executionGuard();
+      protectedRuntime->complete();
+    }
+    if (localAttempt) {
+      localAttempt->markComputed(role);
+      if (sealedTerminalOwner.value_or(false)) localAttempt->awaitComputed(localWorkCurrent);
+    }
+    if (ctx.assignment().scopeKeys.count(detail::NATIVE_EXACT_RETENTION_SCOPE)) {
+      if (!selectionAttempt || !io || ctx.isStreamed() ||
+          (terminalRole && !finalPayload))
+        throw std::runtime_error("DI_EXACT_RETENTION_CONTEXT_MISMATCH");
+      if (auto* cancellable = dynamic_cast<PromptCancellableDependencyIo*>(io.get()))
+        cancellable->drainPendingPrefetches();
+      settleExactPacketRetention(ctx,
+        {ctx.sessionId(), *selectionAttempt, role, requestPlanDigest},
+        terminalRole);
+    }
+    if (executionAttempt && (!localAttempt || sealedTerminalOwner.value_or(false)) &&
+        !state->attemptAuthority.complete(*executionAttempt)) {
+      std::ostringstream record;
+      record << "NDNSF_DI_EXECUTION_ATTEMPT"
+             << " decision=reject"
+             << " reason=DI_ATTEMPT_DUPLICATE_TERMINAL"
+             << " requestId=" << executionAttempt->requestId
+             << " attemptEpoch=" << executionAttempt->attemptEpoch;
+      logRuntimeWarn(record.str());
+      completeExecutionLease();
+      // A stale, cancelled or already-terminal attempt cannot claim another
+      // requester terminal response.
+      ctx.fail("DI_ATTEMPT_DUPLICATE_TERMINAL");
+      return;
+    }
+    if (cancellationMonitor) cancellationMonitor->finish();
+    completeExecutionLease();
+    reportExecutionDone();
+    if (nativeTraceEnabled()) {
+      std::ostringstream record;
+      record << "NDNSF_DI_NATIVE_FINAL_RESPONSE_DECISION"
+             << " session=" << ctx.sessionId()
+             << " role=" << role
+             << " role_outputs=" << roleOutputCount
+             << " local_full_plan="
+             << (localFullPlan ? "true" : "false")
+             << " final_scope=" << config->finalResponseScope
+             << " has_payload=" << (finalPayload ? "true" : "false");
+      logRuntimeInfo(record.str());
+    }
+    {
+      std::ostringstream record;
+      record << "NDNSF_DI_NATIVE_PROVIDER_EXECUTION_COMPLETED"
+             << " requestId=" << ctx.sessionId()
+             << " attemptEpoch=" << (executionAttempt
+                   ? executionAttempt->attemptEpoch
+                   : (selectionAttempt ? *selectionAttempt : 1))
+             << " epochMs=" << std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::system_clock::now().time_since_epoch()).count()
+             << " provider=" << ctx.localProvider().toUri()
+             << " planDigest=" << requestPlanDigest;
+      logRuntimeEvidence(record.str());
+    }
+    if (finalPayload && sealedTerminalOwner.value_or(true)) {
+      // The conversation receipt is published before this point, so the
+      // requester can authorize the promotion without seeing a terminal
+      // response first.  Keep the terminal response behind the authenticated
+      // commit/finalize gate; an invalid control must fail the request rather
+      // than expose a successful terminal result.
+      const std::vector<std::pair<std::string, std::string>> completionTimingFields = {
+        {"executionRole", role},
+        {"providerName", ctx.localProvider().toUri()}};
+      // Report the request as finished before waiting on anything caused by the requester.
+      //
+      // A handoff turn makes the provider wait for the requester to authorize the conversation
+      // promotion, and that wait is a round trip to a party whose own interval has already
+      // ended by then -- so a provider that stamped its finish after it always looked like the
+      // slower side (measured: 5.3 ms over, exactly the promotion round trip). The interval is
+      // meant to describe the provider's own work, so it ends when that work ends.
+      if (requestStatistics && requestStatistics->finishedSteadyNs == 0) {
+        requestStatistics->finishedSteadyNs =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        requestStatistics->finishedProcessCpuNs = detail::nativeProcessCpuTimeNs();
+      }
+      if (waitConversationPromotion) {
+        logRuntimePhase("di-provider", "conversationPromotionWaitBegin", stageRequestId,
+          stageAttemptEpoch, completionTimingFields);
+        NativeWorkScope promotionWait(workStatistics,
+          "provider-conversation-promotion-wait", NativeWorkKind::WAIT);
+        waitConversationPromotion();
+        promotionWait.finish();
+        logRuntimePhase("di-provider", "conversationPromotionWaitEnd", stageRequestId,
+          stageAttemptEpoch, completionTimingFields);
+      }
+      std::unique_lock<std::mutex> terminalCommitLock;
+      if (executionCommitMutex)
+        terminalCommitLock = std::unique_lock<std::mutex>(*executionCommitMutex);
+      // The model content-key lease has already been retired. Terminal transport uses
+      // Core's request authority and stream key, not the completed model lease.
+      if (executionCommitMutex && !ctx.hasCurrentWorkAuthority())
+        throw std::runtime_error("DI_EXECUTION_CANCELLED_OR_EXPIRED");
+      if (ctx.isStreamed() &&
+          eventsPublished == 0) {
+        const ndn::Buffer eventPayload(finalPayload->data(), finalPayload->size());
+        if (ctx.publishStreamEvent(eventPayload) == 0) {
+          ctx.failStream(ndn_service_framework::StreamedInvocationErrorCode::ProviderFailure,
+                         "native streamed event admission failed");
+          return;
+        }
+      }
+      logRuntimePhase("di-provider", "finalResponsePublishBegin", stageRequestId,
+        stageAttemptEpoch, completionTimingFields);
+      ndn::Buffer responsePayload;
+      responsePayload.swap(*finalPayload);
+      ctx.publishFinalResponse(responsePayload);
+      if (kvRestore) kvRestore->retain = true;
+      logRuntimePhase("di-provider", "finalResponsePublishEnd", stageRequestId,
+        stageAttemptEpoch, completionTimingFields);
+      if (selectionAttempt) {
+        logProviderStageMarker("EXECUTION_COMPLETED", stageRequestId,
+                               ctx.localProvider().toUri(), role,
+                               requestPlanDigest,
+                               executionStopped ? "stopped" : "observed",
+                               executionStopped ? "upstream-stop" : "",
+                               stageAttemptEpoch);
+        if (!executionStopped) {
+          logProviderStageMarker("TERMINAL", stageRequestId,
+                                 ctx.localProvider().toUri(), role,
+                                 requestPlanDigest, "observed", {},
+                                 stageAttemptEpoch);
+        }
+      }
+      if (requestStatistics) requestStatistics->completionAdmitted = true;
+      localDispatchSucceeded = true;
+    }
+    else {
+      if (terminalRole) {
+        // A terminal role that did not produce the sealed final scope is a
+        // failed invocation, not a successful role completion.  Completing
+        // it here would leave the user waiting for an End/Response that can
+        // never be produced.
+        if (selectionAttempt) {
+          logProviderStageMarker("EXECUTION_COMPLETED", stageRequestId,
+                                 ctx.localProvider().toUri(), role,
+                                 requestPlanDigest, "failed",
+                                 "DI_FINAL_RESPONSE_MISSING",
+                                 stageAttemptEpoch);
+          logProviderStageMarker("TERMINAL", stageRequestId,
+                                 ctx.localProvider().toUri(), role,
+                                 requestPlanDigest, "failed",
+                                 "DI_FINAL_RESPONSE_MISSING",
+                                 stageAttemptEpoch);
+        }
+        failInvocation("DI_FINAL_RESPONSE_MISSING");
+      }
+      else {
+        // A non-terminal pipeline role has completed its selected work but
+        // does not own the user-facing End/Response.  Release only this
+        // Provider-side execution slot; terminal ownership remains with the
+        // final role and the shared streamed lifecycle.
+        //
+        // The finish is stamped here for the same reason as on the terminal branch, and here it
+        // matters more: a non-terminal role has no response of its own, so without an explicit
+        // stamp its interval ended at teardown -- after the promotion round trip it was waiting
+        // on. The three moments are distinct and are now recorded as such: execution finished
+        // (this stamp), the promotion wait (measured separately), and the handler's lifetime
+        // (the scope exit, which no longer overwrites).
+        if (requestStatistics && requestStatistics->finishedSteadyNs == 0) {
+          requestStatistics->finishedSteadyNs =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now().time_since_epoch()).count();
+          requestStatistics->finishedProcessCpuNs = detail::nativeProcessCpuTimeNs();
+        }
+        if (waitConversationPromotion) {
+          NativeWorkScope promotionWait(workStatistics,
+            "provider-conversation-promotion-wait", NativeWorkKind::WAIT);
+          waitConversationPromotion();
+          promotionWait.finish();
+        }
+        if (selectionAttempt) {
+          logProviderStageMarker("EXECUTION_COMPLETED", stageRequestId,
+                                 ctx.localProvider().toUri(), role,
+                                 requestPlanDigest,
+                                 executionStopped ? "stopped" : "observed",
+                                 executionStopped ? "upstream-stop" : "",
+                                 stageAttemptEpoch);
+        }
+        ctx.completeRole();
+        if (kvRestore) kvRestore->retain = true;
+        if (requestStatistics) requestStatistics->completionAdmitted = true;
+        localDispatchSucceeded = true;
+      }
+    }
+  }
+
+  void
+  completeGeneration(NativeEpochCoordinatorResult coordinated,
+                     const NativeSelectionProjectionV3& selectionProjection,
+                     const std::string& executionSessionId,
+                     const NativeProviderTimeoutBudget& timeoutBudget,
+                     const RoleCompletion& completion)
+  {
+    const auto& role = completion.role;
+    const auto workStatistics = requestStatistics ? requestStatistics->workStatistics : nullptr;
+    logProviderBoundaryStdout("EPOCH_COORDINATOR_DONE", stageRequestId,
+                              ctx.localProvider().toUri(), role);
+    if (config->epochCoordinatorCompletionObserver &&
+        *config->epochCoordinatorCompletionObserver) {
+      try {
+        (*config->epochCoordinatorCompletionObserver)(role, coordinated);
+      }
+      catch (...) {
+        // Observability must not alter native execution semantics.
+      }
+    }
+    executionStopped = coordinated.stoppedByUpstream;
+    if (requestStatistics) {
+      requestStatistics->hasEpochStatistics = true;
+      requestStatistics->epochsExecuted = coordinated.epochsExecuted;
+      requestStatistics->eventsPublished = coordinated.eventsPublished;
+      requestStatistics->prefixTokensRecomputed = coordinated.prefixTokensRecomputed;
+      requestStatistics->runtimeMetrics = std::move(coordinated.runtimeMetrics);
+      requestStatistics->cacheObservations = std::move(coordinated.cacheObservations);
+      requestStatistics->finalExecutionEvidence = std::move(coordinated.finalExecutionEvidence);
+    }
+    if (selectionProjection.conversationTurnBinding) {
+      if (!coordinated.finalizedRole ||
+          !coordinated.finalizedRole->candidateDecodeStateIdentity) {
+        throw std::runtime_error(
+          "PROVIDER_CONVERSATION_FINAL_STATE_MISSING");
+      }
+      if (ctx.assignment().scopeKeys.count(
+            config->conversationStateKeyScope) == 0) {
+        throw std::runtime_error(
+          "PROVIDER_CONVERSATION_RECEIPT_SCOPE_MISSING");
+      }
+      const auto& turn = *selectionProjection.conversationTurnBinding;
+      const auto& finalized = *coordinated.finalizedRole;
+      const auto& identity = *finalized.candidateDecodeStateIdentity;
+      ProviderConversationStateReceiptV1 receipt;
+      receipt.conversationId = turn.conversationId;
+      receipt.parentContextEpoch = turn.parentContextEpoch;
+      receipt.successorContextEpoch = turn.successorContextEpoch;
+      receipt.originRequestId = identity.requestId;
+      receipt.originGenerationId = identity.generationId;
+      receipt.serviceName = turn.serviceName;
+      receipt.requesterIdentity = ctx.requesterName().toUri();
+      receipt.securityDomainDigest = identity.securityDomainDigest;
+      receipt.modelDigest = identity.modelDigest;
+      receipt.graphSemanticDigest = identity.graphSemanticDigest;
+      receipt.adapterDigest = identity.adapterDigest;
+      receipt.roleName = identity.roleName;
+      receipt.roleSplitDigest = identity.roleSplitDigest;
+      receipt.layoutDigest = identity.layoutDigest;
+      receipt.planRoleMapDigest = turn.planRoleMapDigest;
+      receipt.providerIdentity = identity.providerIdentity;
+      receipt.providerBootId = identity.providerBootId;
+      receipt.cacheEpoch = identity.cacheEpoch;
+      receipt.prefixDigest = identity.prefixDigest;
+      receipt.prefixTokenCount = identity.prefixTokenCount;
+      receipt.positionDigest = identity.positionDigest;
+      receipt.stateSchemaDigest = identity.stateSchemaDigest;
+      receipt.stateComponentDigests = identity.stateComponentDigests;
+      // Use one time sample for the advertised receipt, binding and
+      // actual store admission, so advertised retention cannot outlive KV.
+      const auto promotionNowMs = static_cast<std::uint64_t>(
+        std::max<long long>(0, epochMs()));
+      const auto maximumDeadline = std::numeric_limits<std::uint64_t>::max();
+      const auto localDeadline = promotionNowMs > maximumDeadline - config->conversationRetentionMs
+        ? maximumDeadline : promotionNowMs + config->conversationRetentionMs;
+      receipt.expiresAtMs = std::min(turn.retentionDeadlineMs, localDeadline);
+      receipt.validate();
+
+      ConversationStateBinding conversationBinding;
+      conversationBinding.conversationId = turn.conversationId;
+      conversationBinding.contextEpoch = turn.successorContextEpoch;
+      conversationBinding.serviceName = turn.serviceName;
+      conversationBinding.planRoleMapDigest = turn.planRoleMapDigest;
+      conversationBinding.receiptDigest = receipt.computedDigest();
+      conversationBinding.expiresAtMs = receipt.expiresAtMs;
+      conversationBinding.identity = identity;
+      ConversationSaveMetadataV1 saveMetadata{ctx.requesterName().toUri(), receipt};
+      if (!state->runtime.stageDecodeStatePromotion(
+            executionSessionId, finalized, conversationBinding,
+            promotionNowMs, std::move(saveMetadata),
+            conversationAdmission ? &*conversationAdmission : nullptr)) {
+        // The conversation-enabled coordinator retained the final
+        // request-local decode state for this handoff.  A failed stage
+        // must release that state before surfacing the boundary error.
+        (void)state->runtime.releaseDecodeState(executionSessionId,
+                                                 finalized.role);
+        throw std::runtime_error(
+          "PROVIDER_CONVERSATION_PROMOTION_STAGE_FAILED");
+      }
+      // The receipt is only a Provider-authored candidate.  Keep the
+      // candidate invisible until the requester has atomically committed
+      // the complete role set.  The control record uses the existing
+      // encrypted collaboration substrate; it is not a new Core wire
+      // message and is accepted only from this request's requester.
+      // All controls share one request-scoped encrypted topic.  The role
+      // remains an authenticated field in the control payload; using one
+      // canonical topic avoids URI-component ambiguity for role names that
+      // themselves contain slashes.
+      const ndn::Name controlTopic("/ndnsf-di/conversation/control");
+      ctx.subscribe(
+        config->conversationStateKeyScope,
+        controlTopic,
+        [] (const ndn_service_framework::ServiceProvider::CollaborationData&) {});
+      const auto receiptPayload = nativeEncodeProviderConversationReceipt(receipt);
+      ndn::Name receiptTopic("/ndnsf-di/conversation/receipt");
+      receiptTopic.append(ndn::Name(finalized.role));
+      NativeWorkScope publishSubmit(workStatistics,
+        "conversation-control-publish-submit", NativeWorkKind::UNCLASSIFIED);
+      ctx.publish(
+        config->conversationStateKeyScope,
+        std::move(receiptTopic),
+        ndn::Buffer(receiptPayload.begin(), receiptPayload.end()),
+        detail::makeCollaborationWorkObserver(workStatistics));
+      publishSubmit.finish();
+      std::ostringstream record;
+      record << "NDNSF_DI_CONVERSATION_STATE"
+             << " event=staged-receipt-published"
+             << " requestId=" << ctx.sessionId()
+             << " conversationId=" << turn.conversationId
+             << " contextEpoch=" << turn.successorContextEpoch
+             << " role=" << finalized.role
+             << " receiptDigest=" << receipt.computedDigest();
+      logRuntimeInfo(record.str());
+
+      conversationPromotionStaged = true;
+      rollbackConversationPromotion = [this, executionSessionId, conversationBinding] {
+        if (!conversationPromotionStaged || conversationPromotionCommitted) {
+          return;
+        }
+        if (!state->runtime.rollbackStagedDecodeStatePromotion(conversationBinding))
+          throw std::runtime_error("PROVIDER_CONVERSATION_STAGED_ROLLBACK_FAILED");
+        (void)state->runtime.releaseDecodeState(executionSessionId,
+                                                 conversationBinding.identity.roleName);
+        conversationPromotionStaged = false;
+      };
+      waitConversationPromotion =
+        [this, turn, finalized, identity, receipt, conversationBinding, controlTopic,
+         requestId = selectionProjection.requestId, attempt = selectionProjection.attempt,
+         generationId = selectionProjection.generationContract.generationId,
+         planDigest = selectionProjection.planDigest, workStatistics, timeoutBudget,
+         committedCheckpoint = std::string{}]() mutable {
+        if (!conversationPromotionStaged || conversationPromotionCommitted) {
+          return;
+        }
+        const auto nowForControl = static_cast<std::uint64_t>(
+          std::max<long long>(0, epochMs()));
+        const auto waitBudget = static_cast<std::uint64_t>(
+          std::max(1, timeoutBudget.conversationControlMs));
+        const auto controlDeadline = std::min(
+          receipt.expiresAtMs, nowForControl + waitBudget);
+        const auto publishAck = [&](bool committed, const std::string& checkpointDigest) {
+          NativeJson ack{{"schema", committed ? "ndnsf-di-provider-conversation-commit-ack-v1" :
+                                                 "ndnsf-di-provider-conversation-rollback-ack-v1"},
+            {"requestId", requestId}, {"attemptEpoch", attempt},
+            {"generationId", generationId}, {"planDigest", planDigest},
+            {"conversationId", turn.conversationId},
+            {"parentContextEpoch", turn.parentContextEpoch}, {"successorContextEpoch", turn.successorContextEpoch},
+            {"serviceName", turn.serviceName}, {"planRoleMapDigest", turn.planRoleMapDigest},
+            {"roleName", finalized.role}, {"receiptDigest", receipt.computedDigest()},
+            {"checkpointDigest", checkpointDigest}, {"providerIdentity", ctx.localProvider().toUri()},
+            {"providerBootId", identity.providerBootId}, {"cacheEpoch", identity.cacheEpoch}};
+          ack[committed ? "committed" : "rolledBack"] = true;
+          const auto wire = nativeCanonicalJson(ack);
+          NativeWorkScope publishSubmit(workStatistics,
+            "conversation-control-publish-submit", NativeWorkKind::UNCLASSIFIED);
+          ctx.publish(config->conversationStateKeyScope,
+            ndn::Name(committed ? "/ndnsf-di/conversation/commit" : "/ndnsf-di/conversation/rollback"),
+            ndn::Buffer(wire.begin(), wire.end()),
+            detail::makeCollaborationWorkObserver(workStatistics));
+          publishSubmit.finish();
+        };
+        const auto logControl = [&](const char* event,
+                                    const std::string& action,
+                                    const char* reason,
+                                    std::uint64_t sequence) {
+          std::ostringstream record;
+          record << "NDNSF_DI_CONVERSATION_CONTROL"
+                 << " event=" << event
+                 << " requestId=" << ctx.sessionId()
+                 << " conversationId=" << turn.conversationId
+                 << " role=" << finalized.role
+                 << " action=" << (action.empty() ? "unknown" : action)
+                 << " sequence=" << sequence
+                 << " reason=" << (reason ? reason : "none");
+          logRuntimeEvidence(record.str());
+        };
+        // waitFor returns the complete matching collaboration history on each
+        // poll.  Ask for one more record than the last complete history so a
+        // retained history does not make waitFor return immediately and cause
+        // a tight replay scan until the deadline. Keep control handling
+        // idempotent at the wire-sequence level as a second safety fence.
+        NativeProviderControlSequenceGuard controlSequenceGuard;
+        const auto logControlReplaySummary = [&] {
+          if (controlSequenceGuard.duplicateCount() == 0 &&
+              controlSequenceGuard.reorderedCount() == 0) {
+            return;
+          }
+          std::ostringstream record;
+          record << "NDNSF_DI_CONVERSATION_CONTROL"
+                 << " event=replay-summary"
+                 << " requestId=" << ctx.sessionId()
+                 << " conversationId=" << turn.conversationId
+                 << " role=" << finalized.role
+                 << " duplicateCount=" << controlSequenceGuard.duplicateCount()
+                 << " reorderedCount=" << controlSequenceGuard.reorderedCount();
+          logRuntimeEvidence(record.str());
+        };
+        std::size_t nextControlCount = 1;
+        while (true) {
+          const auto now = static_cast<std::uint64_t>(
+            std::max<long long>(0, epochMs()));
+          if (now >= controlDeadline) {
+            break;
+          }
+          const auto remaining = static_cast<int>(std::max<std::uint64_t>(
+            1, std::min<std::uint64_t>(100, controlDeadline - now)));
+          NativeWorkScope controlWait(workStatistics, "provider-control-wait",
+                                      NativeWorkKind::WAIT);
+          const auto controls = ctx.waitFor(
+            config->conversationStateKeyScope, controlTopic,
+            nextControlCount, remaining);
+          controlWait.finish();
+          if (!controls.empty()) {
+            if (controls.size() == std::numeric_limits<std::size_t>::max()) {
+              throw std::runtime_error("PROVIDER_CONVERSATION_CONTROL_HISTORY_OVERFLOW");
+            }
+            nextControlCount = controls.size() + 1;
+          }
+          for (const auto& item : controls) {
+            if (!item.producer.equals(ctx.requesterName()) ||
+                item.producerRole != "user-control-v1") {
+              logControl("rejected", {}, "producer_binding", item.sequence);
+              continue;
+            }
+            ConversationPromotionControl control;
+            try {
+              control = parseConversationPromotionControl(item.payload);
+            }
+            catch (const std::exception&) {
+              logControl("rejected", {}, "malformed", item.sequence);
+              continue;
+            }
+            const bool bindingMatches = control.conversationId == turn.conversationId &&
+              control.parentContextEpoch == turn.parentContextEpoch &&
+              control.successorContextEpoch == turn.successorContextEpoch &&
+              control.serviceName == turn.serviceName &&
+              control.planRoleMapDigest == turn.planRoleMapDigest &&
+              control.roleName == finalized.role &&
+              control.receiptDigest == receipt.computedDigest() &&
+              control.expiresAtMs <= receipt.expiresAtMs && control.expiresAtMs > now;
+            const auto sequenceDecision = controlSequenceGuard.observeBound(
+              item.sequence, bindingMatches);
+            if (sequenceDecision == NativeProviderControlSequenceGuard::Decision::Unbound) {
+              logControl("rejected", control.action, "binding_or_expiry", item.sequence);
+              continue;
+            }
+            if (sequenceDecision != NativeProviderControlSequenceGuard::Decision::Accepted) {
+              continue;
+            }
+            logControl("received", control.action, "authenticated", item.sequence);
+            ConversationStateReferenceV1 reference;
+            reference.conversationId = control.conversationId;
+            reference.contextEpoch = control.successorContextEpoch;
+            reference.serviceName = control.serviceName;
+            reference.planRoleMapDigest = control.planRoleMapDigest;
+            reference.checkpointDigest = control.checkpointDigest;
+            reference.roleName = control.roleName;
+            reference.roleReceiptDigest = control.receiptDigest;
+            reference.expiresAtMs = control.expiresAtMs;
+            try {
+              if (conversationPromotionCommitted) {
+                if (control.checkpointDigest != committedCheckpoint) {
+                  logControl("rejected", control.action, "checkpoint_binding", item.sequence);
+                  continue;
+                }
+                if (control.action == "FINALIZE") {
+                  logControl("accepted", control.action, "retention_closed", item.sequence);
+                  logControlReplaySummary();
+                  return;
+                }
+                if (control.action == "COMMIT") {
+                  publishAck(true, committedCheckpoint);
+                  logControl("accepted", control.action, "duplicate_commit", item.sequence);
+                  continue;
+                }
+                auto committedBinding = conversationBinding;
+                committedBinding.checkpointDigest = committedCheckpoint;
+                if (!state->runtime.releaseConversationState(committedBinding))
+                  throw std::runtime_error("PROVIDER_CONVERSATION_COMMITTED_ROLLBACK_FAILED");
+                conversationPromotionCommitted = false;
+                publishAck(false, committedCheckpoint);
+                logControl("accepted", control.action, "post_commit_rollback", item.sequence);
+                throw std::runtime_error("PROVIDER_CONVERSATION_PROMOTION_ROLLED_BACK");
+              }
+              if (control.action == "FINALIZE") {
+                logControl("rejected", control.action, "before_commit", item.sequence);
+                continue;
+              }
+              const auto resolved = state->runtime
+                .resolveStagedConversationState(reference, now, ctx.requesterName().toUri());
+              if (!resolved || resolved->receiptDigest != receipt.computedDigest()) {
+                logControl("rejected", control.action, "staged_state_missing", item.sequence);
+                continue;
+              }
+              if (control.action == "ROLLBACK") {
+                rollbackConversationPromotion();
+                publishAck(false, control.checkpointDigest);
+                logControl("accepted", control.action, "staged_rollback", item.sequence);
+                throw std::runtime_error(
+                  "PROVIDER_CONVERSATION_PROMOTION_ROLLED_BACK");
+              }
+              if (!state->runtime.commitStagedDecodeStatePromotion(
+                    *resolved, control.checkpointDigest)) {
+                logControl("rejected", control.action, "commit_rejected", item.sequence);
+                continue;
+              }
+              conversationPromotionCommitted = true;
+              conversationPromotionStaged = false;
+              committedCheckpoint = control.checkpointDigest;
+              // The requester needs an authenticated per-role commit
+              // acknowledgement.  Receipt publication proves only that
+              // a candidate was staged; this record is emitted after the
+              // Provider has atomically committed the successor and
+              // released its request-local owner.
+              publishAck(true, committedCheckpoint);
+              std::ostringstream record;
+              record << "NDNSF_DI_CONVERSATION_STATE"
+                     << " event=promotion-committed"
+                     << " requestId=" << ctx.sessionId()
+                     << " conversationId=" << turn.conversationId
+                     << " contextEpoch=" << turn.successorContextEpoch
+                     << " role=" << finalized.role
+                     << " checkpointDigest=" << control.checkpointDigest;
+              logRuntimeInfo(record.str());
+              // Keep a bounded authenticated compensation window open
+              // until the requester confirms its durable journal commit.
+              logControl("accepted", control.action, "staged_commit", item.sequence);
+            }
+            catch (const std::runtime_error&) {
+              logControl("error", control.action, "state_transition", item.sequence);
+              throw;
+            }
+            catch (const std::exception&) {
+              logControl("error", control.action, "processing_exception", item.sequence);
+              continue;
+            }
+          }
+        }
+        // A lost FINALIZE cannot prove that the requester failed to commit.
+        // Keep a committed successor until its original retention deadline.
+        if (conversationPromotionCommitted) {
+          logControlReplaySummary();
+          logControl("timeout", "FINALIZE", "retention_preserved", 0);
+          return;
+        }
+        logControlReplaySummary();
+        rollbackConversationPromotion();
+        logControl("timeout", "COMMIT", "uncommitted_rollback", 0);
+        throw std::runtime_error(
+          "PROVIDER_CONVERSATION_PROMOTION_COMMIT_TIMEOUT");
+      };
+    }
+    if (coordinated.stoppedByUpstream) {
+      completedLocalPlan = false;
+    }
+    completeRole(completion, std::move(coordinated.finalPayload), coordinated.eventsPublished);
+  }
+
+  void execute(const ndn_service_framework::RequestMessage& request);
+
+  Context::WorkRetirement ownedWork;
+  std::shared_ptr<const NativeProviderHandlerConfig> config;
+  std::shared_ptr<NativeProviderHandlerState> state;
+  Context& ctx;
+  bool streamedRequest;
+  decltype(NativeProviderHandlerConfig::requestStatisticsObserver) statisticsObserver;
+  std::string activatedLeaseId;
+  std::string activatedProviderEpoch;
+  std::string activatedRequester;
+  std::string activatedRole;
+  std::size_t expectedProviderRoles = 1;
+  std::uint64_t activatedLeaseDeadline = 0;
+  bool completedLocalPlan = false;
+  bool executionStopped = false;
+  bool selectionObserved = false;
+  std::string stageRequestId;
+  std::string stagePlanDigest;
+  std::string stageAttemptEpoch;
+  std::shared_ptr<ProtectedRuntime> protectedRuntime;
+  std::function<void()> waitConversationPromotion;
+  std::function<void()> rollbackConversationPromotion;
+  bool conversationPromotionStaged = false;
+  bool conversationPromotionCommitted = false;
+  std::optional<ConversationStateStore::ExecutionAdmission> conversationAdmission;
+  std::shared_ptr<LocalDependencyAttempt> localAttempt;
+  std::optional<ExecutionAttemptKey> localAttemptAuthority;
+  bool localDispatchSucceeded = false;
+  bool localDependencyRoute = false;
+  std::unique_ptr<NativeKvRestoreAdmission> kvRestore;
+  std::uint64_t recoveryActivationExpiresAtMs = 0;
+  std::unique_ptr<NativeCancellationMonitor> cancellationMonitor;
+  std::shared_ptr<std::mutex> executionCommitMutex;
+  std::optional<std::string> reportedFailure;
+  std::optional<NativeRequestStatistics> requestStatistics;
+  std::exception_ptr statisticsError;
+  std::shared_ptr<NdnsfCollaborationDependencyIo> applicationNetworkIo;
+  std::atomic<std::size_t> streamedEventsPublished{0};
+  std::optional<ExecutionAttemptKey> deferredAttempt;
+  std::function<void(NativeEpochCoordinatorResult)> generationCompletion;
+  std::unique_ptr<NativeEpochCoordinator> epochCoordinator;
+  bool generationRetiring = false;
+};
+
+} // namespace
+
 NativeProviderCollaborationRuntime
 makeNativeProviderCollaborationRuntime(NativeProviderHandlerConfig config)
 {
@@ -2850,148 +3775,35 @@ makeNativeProviderCollaborationRuntime(NativeProviderHandlerConfig config)
     return state->runtime.exportConversationState(batch, index, limits, nowMs);
   };
   runtime.executionEvidence = state->executionEvidence;
-  runtime.handler = [config = std::move(config), state = std::move(state)] (
-	           ndn_service_framework::ServiceProvider::CollaborationContext& ctx,
-	           const ndn_service_framework::RequestMessage& request) mutable {
-    const detail::ScopedFixedAssignmentWork fixedWork(ctx.sessionId(), "provider-handler");
+  runtime.handler =
+    [config = std::make_shared<const NativeProviderHandlerConfig>(std::move(config)),
+     state = std::move(state)] (
+        ndn_service_framework::ServiceProvider::CollaborationContext& ctx,
+        const ndn_service_framework::RequestMessage& request) {
+      const detail::ScopedFixedAssignmentWork fixedWork(ctx.sessionId(), "provider-handler");
+      if (config->deferGenerationOnHandlerWorker) {
+        auto invocation = std::make_shared<NativeProviderInvocation>(
+          config, state, ctx, request.hasStreamRequestOptions());
+        invocation->execute(request);
+      }
+      else {
+        NativeProviderInvocation invocation(config, state, ctx, request.hasStreamRequestOptions());
+        invocation.execute(request);
+      }
+    };
+  return runtime;
+}
+
+void
+NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& request)
+{
+    const auto& config = *this->config;
+    const auto& state = this->state;
+    auto& ctx = this->ctx;
     const auto timeoutBudget = nativeProviderTimeoutBudget(config);
-    std::string activatedLeaseId;
-    std::string activatedProviderEpoch;
-    std::string activatedRequester;
-    std::string activatedRole;
-    std::size_t expectedProviderRoles = 1;
-    std::uint64_t activatedLeaseDeadline = 0;
-    bool completedLocalPlan = false;
-    bool executionStopped = false;
-    bool selectionObserved = false;
-    std::string stageRequestId;
-    std::string stagePlanDigest;
-    std::string stageAttemptEpoch;
-    std::shared_ptr<ProtectedRuntime> protectedRuntime;
-    std::function<void()> waitConversationPromotion;
-    std::function<void()> rollbackConversationPromotion;
-    bool conversationPromotionStaged = false;
-    bool conversationPromotionCommitted = false;
-    std::optional<ConversationStateStore::ExecutionAdmission> conversationAdmission;
-    std::shared_ptr<LocalDependencyAttempt> localAttempt;
-    std::optional<ExecutionAttemptKey> localAttemptAuthority;
-    bool localDispatchSucceeded = false;
-    bool localDependencyRoute = false;
-    std::unique_ptr<NativeKvRestoreAdmission> kvRestore;
-    std::uint64_t recoveryActivationExpiresAtMs = 0;
-    std::unique_ptr<NativeCancellationMonitor> cancellationMonitor;
-    std::shared_ptr<std::mutex> executionCommitMutex;
-    auto completeExecutionLease = [&] {
-      state->completeExecutionLease(config.executionLeaseTable,
-                                    activatedLeaseId,
-                                    activatedProviderEpoch,
-                                    activatedRequester,
-                                    activatedRole,
-                                    expectedProviderRoles,
-                                    activatedLeaseDeadline,
-                                    completedLocalPlan);
-      activatedLeaseId.clear();
-    };
-    BOOST_SCOPE_EXIT_ALL(&) {
-      if (localAttempt) {
-        try {
-          if (!localDispatchSucceeded && localAttemptAuthority)
-            state->attemptAuthority.cancel(*localAttemptAuthority);
-          localAttempt->finishRole(ctx.role(), localDispatchSucceeded);
-          completeExecutionLease();
-        }
-        catch (...) {
-          // Scope exit must preserve the already reported work failure.
-        }
-      }
-    };
-    std::optional<std::string> reportedFailure;
-    const auto failInvocation = [&] (const std::string& reason) {
-      if (reportedFailure) {
-        return;
-      }
-      // A local selection status does not terminate the requester's stream
-      // or unary invocation. Reuse Core's selected-request terminal owner.
-      reportedFailure = reason;
-      if (cancellationMonitor) cancellationMonitor->finish();
-      try {
-        ctx.fail(reason);
-        if (cancellationMonitor && cancellationMonitor->cancelled()) {
-          // The publisher was fenced without sending an early failure Response.
-          // Release this role's execution slot after its drain proof; the user
-          // owns the already-cancelled terminal and clears its request afterward.
-          ctx.completeRole();
-          return;
-        }
-        if (request.hasStreamRequestOptions() && ctx.assignment().ownsStreamTerminal) {
-          ctx.failStream(ndn_service_framework::StreamedInvocationErrorCode::ProviderFailure,
-                         reason);
-        }
-        else {
-          ctx.publishFinalFailureResponse({}, reason);
-        }
-      }
-      catch (const std::exception& error) {
-        // Keep the original execution failure and its cleanup authoritative.
-        // Never bypass a stream terminal fence with a unary response retry.
-        logRuntimeError(std::string("NDNSF_DI_FAILURE_NOTIFICATION_REJECTED reason=") +
-                        reason + " notification=" + error.what());
-      }
-    };
-    std::optional<NativeRequestStatistics> requestStatistics;
-    const auto statisticsObserver = config.requestStatisticsObserver;
-    std::exception_ptr statisticsError;
-    if (statisticsObserver && *statisticsObserver) {
-      requestStatistics.emplace();
-      requestStatistics->workStatistics = makeNativeWorkStatistics();
-      requestStatistics->startedProcessCpuNs = detail::nativeProcessCpuTimeNs();
-      requestStatistics->startedSteadyNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-    }
-    BOOST_SCOPE_EXIT_ALL(&) {
-      if (requestStatistics) {
-        try {
-          auto& statistics = *requestStatistics;
-          // Only fill the finish in if the handler did not already record one. The handler
-          // stamps it at the end of its own work, before any wait that exists only because the
-          // requester asked for a handoff; overwriting here would make the interval end at
-          // teardown instead, which is after the requester has already finished -- exactly the
-          // false "provider was slower" this check reported.
-          if (statistics.finishedSteadyNs == 0) {
-            statistics.finishedSteadyNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
-              std::chrono::steady_clock::now().time_since_epoch()).count();
-            statistics.finishedProcessCpuNs = detail::nativeProcessCpuTimeNs();
-          }
-          statistics.requestId = stageRequestId.empty() ? ctx.sessionId() : stageRequestId;
-          statistics.planDigest = stagePlanDigest;
-          statistics.provider = ctx.localProvider().toUri();
-          statistics.providerBootId = config.providerBootId;
-          statistics.role = ctx.role();
-          statistics.attemptEpoch = stageAttemptEpoch.empty() ? 0 : std::stoull(stageAttemptEpoch);
-          statistics.stoppedByUpstream = executionStopped;
-          if (statisticsError) {
-            try {
-              std::rethrow_exception(statisticsError);
-            }
-            catch (const std::exception& error) {
-              statistics.failureReason = error.what();
-            }
-            catch (...) {
-              statistics.failureReason = "non-standard exception";
-            }
-          }
-          else if (reportedFailure) {
-            statistics.failureReason = *reportedFailure;
-          }
-          (*statisticsObserver)(statistics);
-        }
-        catch (...) {
-          // Missing statistics cannot change an admitted response or cleanup.
-        }
-      }
-    };
     const auto workStatistics = requestStatistics ? requestStatistics->workStatistics : nullptr;
     NativeWorkScope handlerWork(workStatistics, "provider-handler", NativeWorkKind::UNCLASSIFIED);
+    bool handedOffGeneration = false;
     try {
       if (workStatistics) {
         const auto& receipt = ctx.assignment().preparationFetchReceipt;
@@ -3211,19 +4023,23 @@ makeNativeProviderCollaborationRuntime(NativeProviderHandlerConfig config)
       if (selectionProjection) {
         const auto& flow = selectionProjection->dataflow;
         const auto unsupportedManifest = [&] (const NativeTensorEndpointV3& endpoint) {
-          if (!endpoint.segmentManifest) {
+          if (!endpoint.segmentManifest && !endpoint.continuationSegmentManifest) {
             return false;
           }
           using ndn_service_framework::DependencyRedundancy;
+          const bool generation = selectionProjection->generationContract.enabled;
+          const auto validChunk = [&](const auto& geometry) {
+            return !geometry || ndn::Name(endpoint.producerNamespace) != ctx.localProvider() ||
+                   geometry->segmentPayloadBytes == config.maxSegmentSize;
+          };
           return !config.segmentManifestEnabled ||
             ctx.assignment().dependencyTransport.redundancy != DependencyRedundancy::None ||
-            selectionProjection->generationContract.enabled ||
+            (generation && !flow.endpointRange) ||
             !request.hasRequestCapabilities() ||
             !request.getRequestCapabilities().hasField(NATIVE_PROVIDER_SEGMENT_MANIFEST_V1_FIELD) ||
             request.getRequestCapabilities().getField(NATIVE_PROVIDER_SEGMENT_MANIFEST_V1_FIELD) !=
-              "optional" ||
-            (ndn::Name(endpoint.producerNamespace) == ctx.localProvider() &&
-             endpoint.segmentManifest->segmentPayloadBytes != config.maxSegmentSize);
+              (generation ? NATIVE_GENERATION_SEGMENT_MANIFEST_REQUEST : "optional") ||
+            !validChunk(endpoint.segmentManifest) || !validChunk(endpoint.continuationSegmentManifest);
         };
         if (std::any_of(flow.mayPublish.begin(), flow.mayPublish.end(), unsupportedManifest) ||
             std::any_of(flow.mustFetch.begin(), flow.mustFetch.end(), unsupportedManifest)) {
@@ -3341,9 +4157,31 @@ makeNativeProviderCollaborationRuntime(NativeProviderHandlerConfig config)
       stageAttemptEpoch = selectionProjection
         ? std::to_string(selectionProjection->attempt) : "";
       auto groupCoordinator = config.groupCoordinator;
+      const bool needsDedicatedRole = !authenticatedGeneration.enabled ||
+        (selectionProjection && selectionProjection->protectedKvRestore);
+      const bool shareReadyCompletions = !needsDedicatedRole &&
+        config.deferGenerationOnHandlerWorker &&
+        ctx.usesHandlerForCollaborationCompletions();
+      if (config.useApplicationRoleExecutor) {
+        if (!shareReadyCompletions) {
+          state->runtime.requireDedicatedExecutor();
+        }
+        else if (!state->roleExecutorBound) {
+          state->runtime.attachApplicationExecutor(ctx.attachHandlerWorkSource(
+            [weak = std::weak_ptr<NativeProviderHandlerState>(state)] {
+              if (auto owner = weak.lock()) return owner->runtime.runApplicationTurn();
+              return std::chrono::steady_clock::time_point::max();
+            }));
+        }
+        state->roleExecutorBound = true;
+      }
       std::future<std::shared_ptr<ProviderGroupCoordinator>> groupCoordinatorFuture;
+      BOOST_SCOPE_EXIT_ALL(&) {
+        // The scheduled factory borrows ctx. Drain it if grant preparation exits early.
+        if (groupCoordinatorFuture.valid()) groupCoordinatorFuture.wait();
+      };
       const bool canOverlapGroupPreparation =
-        selectionProjection &&
+        !shareReadyCompletions && selectionProjection &&
         selectionProjection->selectedRoleContract().protectionEpoch != "plaintext-v1" &&
         config.overlapGroupCoordinatorFactory &&
         config.groupCoordinatorFactory &&
@@ -3357,11 +4195,16 @@ makeNativeProviderCollaborationRuntime(NativeProviderHandlerConfig config)
         const auto groupFields = assignmentFields;
         logProviderBoundaryStdout("GROUP_COORDINATOR_FACTORY_BEGIN", stageRequestId,
                                   ctx.localProvider().toUri(), role);
-        groupCoordinatorFuture = std::async(
-          std::launch::async,
-          [groupFactory, &ctx, groupFields, workStatistics] () mutable {
+        auto groupWork = std::make_shared<
+          std::packaged_task<std::shared_ptr<ProviderGroupCoordinator>()>>(
+          [groupFactory, &ctx, groupFields, workStatistics] {
             return groupFactory(ctx, groupFields, workStatistics);
           });
+        auto pendingGroup = groupWork->get_future();
+        if (!ctx.makeDependencyCompletionSubmitter()([groupWork] { (*groupWork)(); })) {
+          throw std::runtime_error("protected group preparation queue is full or stopped");
+        }
+        groupCoordinatorFuture = std::move(pendingGroup);
       }
       else if (config.groupCoordinatorFactory) {
         groupCoordinator = config.groupCoordinatorFactory(ctx, assignmentFields, workStatistics);
@@ -3451,13 +4294,29 @@ makeNativeProviderCollaborationRuntime(NativeProviderHandlerConfig config)
             selectionProjection->storedModelObjectKeyLease->cacheIdentity();
         }
       }
-      const auto makeNetworkIo = [&] (std::size_t prefetchWorkerCount) {
+      const bool collectWorkerDiagnostics =
+        workStatistics || runtimeTimingEnabled() || diTimelineEnvEnabled();
+      const auto makeNetworkIo = [&] (std::size_t prefetchWorkerCount,
+                                      bool useCoreFetchWorker = false) {
+        ProviderRoleWorker::DependencyReadySubmitter submitReady;
+        if (useCoreFetchWorker) {
+          submitReady = [submit = ctx.makeDependencyCompletionSubmitter(shareReadyCompletions)](
+              auto task) {
+            return submit(std::move(task.run));
+          };
+        }
         return std::make_shared<NdnsfCollaborationDependencyIo>(
           ctx, timeoutBudget.dependencyFetchMs, config.maxSegmentSize,
           config.freshnessMs, groupCoordinator, protectedRuntime, prefetchWorkerCount,
-          workStatistics, config.exactPacketDiskBudget);
+          workStatistics, config.exactPacketDiskBudget,
+          prefetchWorkerCount != 0 && !useCoreFetchWorker
+            ? state->getDependencyReadyWorkers(config.workerQueueCapacity) : nullptr,
+          std::move(submitReady), collectWorkerDiagnostics);
       };
       std::shared_ptr<DependencyIo> io;
+      BOOST_SCOPE_EXIT_ALL(&) {
+        if (!handedOffGeneration) drainApplicationIo();
+      };
       const auto assignmentExecutionPolicy = nativeProviderFieldValue(
         assignmentFields, {"executionPolicy"});
       const bool legacyPolicy =
@@ -3778,13 +4637,15 @@ makeNativeProviderCollaborationRuntime(NativeProviderHandlerConfig config)
         : (!readinessRunnerSpec->backend.empty()
              ? readinessRunnerSpec->backend
              : readinessRunnerSpec->kind);
-      const auto reportStatus = [&] (const std::string& operationId,
-                                     const std::string& operation,
-                                     const std::string& stateName,
-                                     std::uint64_t sequence,
-                                     double progress,
-                                     const std::string& phase) {
-        if (selectionProjection) {
+      const auto reportStatus =
+        [this, role, selected = selectionProjection.has_value(), deploymentRevision,
+         requestPlanDigest, adapterIdentity,
+         attemptEpoch = executionAttempt ? executionAttempt->attemptEpoch : std::uint64_t{1}]
+        (const std::string& operationId, const std::string& operation,
+         const std::string& stateName, std::uint64_t sequence, double progress,
+         const std::string& phase) {
+        auto& ctx = this->ctx;
+        if (selected) {
           logProviderBoundaryStdout("STATUS_REPORT_BEGIN", stageRequestId,
                                     ctx.localProvider().toUri(), role);
           logRuntimeEvidence(
@@ -3797,7 +4658,7 @@ makeNativeProviderCollaborationRuntime(NativeProviderHandlerConfig config)
         status.operationId = operationId;
         status.operation = operation;
         status.role = role;
-        status.attempt = executionAttempt ? executionAttempt->attemptEpoch : 1;
+        status.attempt = attemptEpoch;
         status.epoch = 1;
         status.sequence = sequence;
         status.state = stateName;
@@ -3815,7 +4676,7 @@ makeNativeProviderCollaborationRuntime(NativeProviderHandlerConfig config)
         status.detailsPayload = ndn::Buffer(
           reinterpret_cast<const std::uint8_t*>(details.data()), details.size());
         ctx.reportOperationStatus(std::move(status));
-        if (selectionProjection) {
+        if (selected) {
           logProviderBoundaryStdout("STATUS_REPORT_DONE", stageRequestId,
                                     ctx.localProvider().toUri(), role);
           logRuntimeEvidence(
@@ -3835,7 +4696,7 @@ makeNativeProviderCollaborationRuntime(NativeProviderHandlerConfig config)
         std::make_shared<std::atomic<std::uint64_t>>(0);
       std::function<void()> executionGuard;
       if (protectedRuntime) {
-        executionGuard = [protectedRuntime] {
+        executionGuard = [protectedRuntime = protectedRuntime] {
           protectedRuntime->withContentKey(epochMs(), [] (const auto&) {});
         };
       }
@@ -3875,12 +4736,12 @@ makeNativeProviderCollaborationRuntime(NativeProviderHandlerConfig config)
           const auto runnerFactory = state->runnerFactory;
           const auto runnerReuseLookup = config.runnerReuseLookup;
           prepareRunner = [&ctx, projection, preparationFactory, runnerFactory,
-                           protectedRuntime, executionGuard,
+                           protectedRuntime = protectedRuntime, executionGuard,
                            runnerReuseLookup,
                            expectedBackend, expectedDevice, expectedArtifact,
                            role, reportStatus, readinessOperationId,
                            preparationStatusSequence, runnerPreparationSequence,
-                           stageAttemptEpoch] () -> NativePreparedRunner {
+                           stageAttemptEpoch = stageAttemptEpoch] () -> NativePreparedRunner {
             const detail::ScopedFixedAssignmentWork fixedWork(projection.requestId, "provider-preparation");
             const auto preparationId = std::to_string(
               runnerPreparationSequence->fetch_add(1, std::memory_order_relaxed) + 1);
@@ -4594,7 +5455,6 @@ makeNativeProviderCollaborationRuntime(NativeProviderHandlerConfig config)
                           "before_submit",
                           state->runtime.snapshot());
       std::optional<std::vector<uint8_t>> finalPayload;
-      std::atomic<std::size_t> streamedEventsPublished{0};
       RoleExecutionContext::StreamEventSink eventSink;
       // The sealed terminal response owner is the authority both here and in the
       // coordinator. Inferring it from the shape of this role's outputs excluded a sharded
@@ -4607,12 +5467,12 @@ makeNativeProviderCollaborationRuntime(NativeProviderHandlerConfig config)
         : roleSpec.outputs.empty() ||
           nativeRoleHasOnlyInternalFeedbackOutputs(roleSpec);
       if (ctx.isStreamed() && terminalRole) {
-        eventSink = [&ctx, &streamedEventsPublished, executionCommitMutex, executionGuard] (
+        eventSink = [this, executionCommitMutex = executionCommitMutex, executionGuard] (
                       const std::vector<std::uint8_t>& payload) {
           std::unique_lock<std::mutex> commitLock;
           if (executionCommitMutex) commitLock = std::unique_lock<std::mutex>(*executionCommitMutex);
           if (executionGuard) executionGuard();
-          const auto cursor = ctx.publishStreamEvent(
+          const auto cursor = this->ctx.publishStreamEvent(
             ndn::Buffer(payload.data(), payload.size()));
           if (cursor != 0) {
             streamedEventsPublished.fetch_add(1, std::memory_order_relaxed);
@@ -4621,6 +5481,19 @@ makeNativeProviderCollaborationRuntime(NativeProviderHandlerConfig config)
           return false;
         };
       }
+      const auto makeCompletion = [&] {
+        return RoleCompletion{role, requestPlanDigest,
+                              selectionProjection
+                                ? std::optional<std::uint64_t>{selectionProjection->attempt}
+                                : std::nullopt,
+                              executionAttempt, io, localWorkCurrent, executionGuard,
+                              [reportStatus, executionOperationId] {
+                                reportStatus(executionOperationId, "distributed-inference",
+                                             "DONE", 2, 1.0, "EXECUTED");
+                              },
+                              sealedTerminalOwner, roleSpec.outputs.size(),
+                              localFullPlan, terminalRole};
+      };
       // Stateful streamed generation must use the same request-scoped epoch
       // coordinator even when the whole selected plan is local.  The ordinary
       // one-shot local-plan executor waits for every declared input before its
@@ -4665,9 +5538,11 @@ makeNativeProviderCollaborationRuntime(NativeProviderHandlerConfig config)
             ? request.getStreamRequestOptions().attemptEpoch
             : 1;
         if (!io) {
-          // Use the admitted role before epoch-specific input pruning. Every
-          // blocked input needs a worker to register its first real read.
-          io = makeNetworkIo(roleSpec.inputs.size());
+          // Use the admitted role before epoch-specific input pruning so the pool
+          // covers both step prefetches and the coordinator's first-read barriers.
+          applicationNetworkIo = makeNetworkIo(ProviderRoleWorker::generationReadWidth(roleSpec),
+                                              true);
+          io = applicationNetworkIo;
         }
         // The sampler's own next-epoch token is local control; this rank's peer partials are
         // not. Composing the two keeps both inside the coordinator's single IO, instead of
@@ -4696,6 +5571,7 @@ makeNativeProviderCollaborationRuntime(NativeProviderHandlerConfig config)
           state->runtime, executionPlan, assignment, io};
         coordinatorConfig.sessionId = executionSessionId;
         coordinatorConfig.workStatistics = workStatistics;
+        coordinatorConfig.collectWorkerDiagnostics = collectWorkerDiagnostics;
         coordinatorConfig.requestId = executionAttempt
           ? executionAttempt->requestId : ctx.sessionId();
         coordinatorConfig.attemptEpoch = executionAttempt
@@ -4781,7 +5657,7 @@ makeNativeProviderCollaborationRuntime(NativeProviderHandlerConfig config)
             };
         }
         coordinatorConfig.executionGuard = localDependencyRoute
-          ? std::function<void()>{[&] {
+          ? std::function<void()>{[localWorkCurrent, executionGuard] {
               if (!localWorkCurrent()) throw std::runtime_error("DI_LOCAL_DEPENDENCY_WORK_EXPIRED");
               if (executionGuard) executionGuard();
             }}
@@ -4836,13 +5712,13 @@ makeNativeProviderCollaborationRuntime(NativeProviderHandlerConfig config)
           // currently local to the terminal publisher, so observe it only
           // when this context owned that publisher at coordinator creation.
           const bool observesStreamCancellation = ctx.isStreamed();
-          coordinatorConfig.stopCheck = [&ctx, observesStreamCancellation] ()
+          coordinatorConfig.stopCheck = [this, observesStreamCancellation] ()
             -> std::optional<NativeEpochStopReason> {
-            if (ctx.streamRemainingDeadline() <= std::chrono::milliseconds(0)) {
+            if (this->ctx.streamRemainingDeadline() <= std::chrono::milliseconds(0)) {
               return std::optional<NativeEpochStopReason>{
                 NativeEpochStopReason::Deadline};
             }
-            if (observesStreamCancellation && ctx.streamCancelled()) {
+            if (observesStreamCancellation && this->ctx.streamCancelled()) {
               return std::optional<NativeEpochStopReason>{
                 NativeEpochStopReason::Cancelled};
             }
@@ -4850,20 +5726,25 @@ makeNativeProviderCollaborationRuntime(NativeProviderHandlerConfig config)
           };
         }
         coordinatorConfig.eventSink = std::move(eventSink);
-        std::optional<NativeProviderHandlerConfig::BoundRunnerReusePublisher>
-          boundRunnerReusePublisher;
+        auto completion = makeCompletion();
+        auto projection = std::make_shared<const NativeSelectionProjectionV3>(
+          std::move(*selectionProjection));
         coordinatorConfig.resultObserver =
-          [&] (const RoleSpec& executedRole, const ProviderRoleResult& result) {
+          [this, projection, role, submittedSteady, submittedEpoch,
+           boundRunnerReusePublisher =
+             std::optional<NativeProviderHandlerConfig::BoundRunnerReusePublisher>{}]
+          (const RoleSpec& executedRole, const ProviderRoleResult& result) mutable {
+            const auto& config = *this->config;
             if (result.executionEvidence && config.executionEvidenceObserver &&
                 *config.executionEvidenceObserver) {
               (*config.executionEvidenceObserver)(*result.executionEvidence);
             }
-            if (result.runner && selectionProjection) {
+            if (result.runner) {
               if (config.runnerReusePublisherFactory) {
                 if (!boundRunnerReusePublisher) {
                   const auto bindingTiming = detail::nativePhaseStarted();
                   boundRunnerReusePublisher = config.runnerReusePublisherFactory(
-                    *selectionProjection, protectedRuntime);
+                    *projection, protectedRuntime);
                   detail::logNativeWorkPhase(stageRequestId, "epoch_runner_reuse_bind",
                                             bindingTiming, role, executedRole.attemptEpoch);
                 }
@@ -4876,10 +5757,10 @@ makeNativeProviderCollaborationRuntime(NativeProviderHandlerConfig config)
               }
               else if (config.runnerReusePublisher) {
                 config.runnerReusePublisher(
-                  *selectionProjection, protectedRuntime, result.runner);
+                  *projection, protectedRuntime, result.runner);
               }
             }
-            logProviderTiming(ctx.sessionId(), executedRole.role, result,
+            logProviderTiming(this->ctx.sessionId(), executedRole.role, result,
                               submittedSteady, submittedEpoch);
             if (config.stageServiceTimeObserver && *config.stageServiceTimeObserver) {
               const auto elapsed = std::max(
@@ -4891,374 +5772,26 @@ makeNativeProviderCollaborationRuntime(NativeProviderHandlerConfig config)
           };
         logProviderBoundaryStdout("EPOCH_COORDINATOR_BEGIN", stageRequestId,
                                   ctx.localProvider().toUri(), role);
+        if (config.deferGenerationOnHandlerWorker) {
+          ownedWork = ctx.reserveOwnedWork();
+          generationCompletion =
+            [this, projection, executionSessionId, timeoutBudget,
+             completion = std::move(completion)]
+            (NativeEpochCoordinatorResult result) {
+              completeGeneration(std::move(result), *projection, executionSessionId,
+                                 timeoutBudget, completion);
+            };
+          epochCoordinator = std::make_unique<NativeEpochCoordinator>(std::move(coordinatorConfig));
+          deferredAttempt = executionAttempt;
+          handedOffGeneration = true;
+          advanceGeneration();
+          return;
+        }
         auto coordinated = runNativeEpochCoordinator(
           std::move(coordinatorConfig));
-        logProviderBoundaryStdout("EPOCH_COORDINATOR_DONE", stageRequestId,
-                                  ctx.localProvider().toUri(), role);
-        if (config.epochCoordinatorCompletionObserver &&
-            *config.epochCoordinatorCompletionObserver) {
-          try {
-            (*config.epochCoordinatorCompletionObserver)(role, coordinated);
-          }
-          catch (...) {
-            // Observability must not alter native execution semantics.
-          }
-        }
-        streamedEventsPublished.store(
-          coordinated.eventsPublished, std::memory_order_relaxed);
-        finalPayload = coordinated.finalPayload;
-        executionStopped = coordinated.stoppedByUpstream;
-        if (requestStatistics) {
-          requestStatistics->hasEpochStatistics = true;
-          requestStatistics->epochsExecuted = coordinated.epochsExecuted;
-          requestStatistics->eventsPublished = coordinated.eventsPublished;
-          requestStatistics->prefixTokensRecomputed = coordinated.prefixTokensRecomputed;
-          requestStatistics->runtimeMetrics = std::move(coordinated.runtimeMetrics);
-          requestStatistics->cacheObservations = std::move(coordinated.cacheObservations);
-          requestStatistics->finalExecutionEvidence = std::move(coordinated.finalExecutionEvidence);
-        }
-        if (selectionProjection->conversationTurnBinding) {
-          if (!coordinated.finalizedRole ||
-              !coordinated.finalizedRole->candidateDecodeStateIdentity) {
-            throw std::runtime_error(
-              "PROVIDER_CONVERSATION_FINAL_STATE_MISSING");
-          }
-          if (ctx.assignment().scopeKeys.count(
-                config.conversationStateKeyScope) == 0) {
-            throw std::runtime_error(
-              "PROVIDER_CONVERSATION_RECEIPT_SCOPE_MISSING");
-          }
-          const auto& turn = *selectionProjection->conversationTurnBinding;
-          const auto& finalized = *coordinated.finalizedRole;
-          const auto& identity = *finalized.candidateDecodeStateIdentity;
-          ProviderConversationStateReceiptV1 receipt;
-          receipt.conversationId = turn.conversationId;
-          receipt.parentContextEpoch = turn.parentContextEpoch;
-          receipt.successorContextEpoch = turn.successorContextEpoch;
-          receipt.originRequestId = identity.requestId;
-          receipt.originGenerationId = identity.generationId;
-          receipt.serviceName = turn.serviceName;
-          receipt.requesterIdentity = ctx.requesterName().toUri();
-          receipt.securityDomainDigest = identity.securityDomainDigest;
-          receipt.modelDigest = identity.modelDigest;
-          receipt.graphSemanticDigest = identity.graphSemanticDigest;
-          receipt.adapterDigest = identity.adapterDigest;
-          receipt.roleName = identity.roleName;
-          receipt.roleSplitDigest = identity.roleSplitDigest;
-          receipt.layoutDigest = identity.layoutDigest;
-          receipt.planRoleMapDigest = turn.planRoleMapDigest;
-          receipt.providerIdentity = identity.providerIdentity;
-          receipt.providerBootId = identity.providerBootId;
-          receipt.cacheEpoch = identity.cacheEpoch;
-          receipt.prefixDigest = identity.prefixDigest;
-          receipt.prefixTokenCount = identity.prefixTokenCount;
-          receipt.positionDigest = identity.positionDigest;
-          receipt.stateSchemaDigest = identity.stateSchemaDigest;
-          receipt.stateComponentDigests = identity.stateComponentDigests;
-          // Use one time sample for the advertised receipt, binding and
-          // actual store admission, so advertised retention cannot outlive KV.
-          const auto promotionNowMs = static_cast<std::uint64_t>(
-            std::max<long long>(0, epochMs()));
-          const auto maximumDeadline = std::numeric_limits<std::uint64_t>::max();
-          const auto localDeadline = promotionNowMs > maximumDeadline - config.conversationRetentionMs
-            ? maximumDeadline : promotionNowMs + config.conversationRetentionMs;
-          receipt.expiresAtMs = std::min(turn.retentionDeadlineMs, localDeadline);
-          receipt.validate();
-
-          ConversationStateBinding conversationBinding;
-          conversationBinding.conversationId = turn.conversationId;
-          conversationBinding.contextEpoch = turn.successorContextEpoch;
-          conversationBinding.serviceName = turn.serviceName;
-          conversationBinding.planRoleMapDigest = turn.planRoleMapDigest;
-          conversationBinding.receiptDigest = receipt.computedDigest();
-          conversationBinding.expiresAtMs = receipt.expiresAtMs;
-          conversationBinding.identity = identity;
-          ConversationSaveMetadataV1 saveMetadata{ctx.requesterName().toUri(), receipt};
-          if (!state->runtime.stageDecodeStatePromotion(
-                executionSessionId, finalized, conversationBinding,
-                promotionNowMs, std::move(saveMetadata),
-                conversationAdmission ? &*conversationAdmission : nullptr)) {
-            // The conversation-enabled coordinator retained the final
-            // request-local decode state for this handoff.  A failed stage
-            // must release that state before surfacing the boundary error.
-            (void)state->runtime.releaseDecodeState(executionSessionId,
-                                                     finalized.role);
-            throw std::runtime_error(
-              "PROVIDER_CONVERSATION_PROMOTION_STAGE_FAILED");
-          }
-          // The receipt is only a Provider-authored candidate.  Keep the
-          // candidate invisible until the requester has atomically committed
-          // the complete role set.  The control record uses the existing
-          // encrypted collaboration substrate; it is not a new Core wire
-          // message and is accepted only from this request's requester.
-          // All controls share one request-scoped encrypted topic.  The role
-          // remains an authenticated field in the control payload; using one
-          // canonical topic avoids URI-component ambiguity for role names that
-          // themselves contain slashes.
-          const ndn::Name controlTopic("/ndnsf-di/conversation/control");
-          ctx.subscribe(
-            config.conversationStateKeyScope,
-            controlTopic,
-            [] (const ndn_service_framework::ServiceProvider::CollaborationData&) {});
-          const auto receiptPayload = nativeEncodeProviderConversationReceipt(receipt);
-          ndn::Name receiptTopic("/ndnsf-di/conversation/receipt");
-          receiptTopic.append(ndn::Name(finalized.role));
-          NativeWorkScope publishSubmit(workStatistics,
-            "conversation-control-publish-submit", NativeWorkKind::UNCLASSIFIED);
-          ctx.publish(
-            config.conversationStateKeyScope,
-            std::move(receiptTopic),
-            ndn::Buffer(receiptPayload.begin(), receiptPayload.end()),
-            detail::makeCollaborationWorkObserver(workStatistics));
-          publishSubmit.finish();
-          std::ostringstream record;
-          record << "NDNSF_DI_CONVERSATION_STATE"
-                 << " event=staged-receipt-published"
-                 << " requestId=" << ctx.sessionId()
-                 << " conversationId=" << turn.conversationId
-                 << " contextEpoch=" << turn.successorContextEpoch
-                 << " role=" << finalized.role
-                 << " receiptDigest=" << receipt.computedDigest();
-          logRuntimeInfo(record.str());
-
-          conversationPromotionStaged = true;
-          rollbackConversationPromotion = [&, state, conversationBinding] {
-            if (!conversationPromotionStaged || conversationPromotionCommitted) {
-              return;
-            }
-            if (!state->runtime.rollbackStagedDecodeStatePromotion(conversationBinding))
-              throw std::runtime_error("PROVIDER_CONVERSATION_STAGED_ROLLBACK_FAILED");
-            (void)state->runtime.releaseDecodeState(executionSessionId,
-                                                     conversationBinding.identity.roleName);
-            conversationPromotionStaged = false;
-          };
-          waitConversationPromotion = [&, state, turn, finalized, identity, receipt,
-              conversationBinding, controlTopic, selectionProjection,
-              committedCheckpoint = std::string{}]() mutable {
-            if (!conversationPromotionStaged || conversationPromotionCommitted) {
-              return;
-            }
-            const auto nowForControl = static_cast<std::uint64_t>(
-              std::max<long long>(0, epochMs()));
-            const auto waitBudget = static_cast<std::uint64_t>(
-              std::max(1, timeoutBudget.conversationControlMs));
-            const auto controlDeadline = std::min(
-              receipt.expiresAtMs, nowForControl + waitBudget);
-            const auto publishAck = [&](bool committed, const std::string& checkpointDigest) {
-              NativeJson ack{{"schema", committed ? "ndnsf-di-provider-conversation-commit-ack-v1" :
-                                                     "ndnsf-di-provider-conversation-rollback-ack-v1"},
-                {"requestId", selectionProjection->requestId}, {"attemptEpoch", selectionProjection->attempt},
-                {"generationId", selectionProjection->generationContract.generationId},
-                {"planDigest", selectionProjection->planDigest}, {"conversationId", turn.conversationId},
-                {"parentContextEpoch", turn.parentContextEpoch}, {"successorContextEpoch", turn.successorContextEpoch},
-                {"serviceName", turn.serviceName}, {"planRoleMapDigest", turn.planRoleMapDigest},
-                {"roleName", finalized.role}, {"receiptDigest", receipt.computedDigest()},
-                {"checkpointDigest", checkpointDigest}, {"providerIdentity", ctx.localProvider().toUri()},
-                {"providerBootId", identity.providerBootId}, {"cacheEpoch", identity.cacheEpoch}};
-              ack[committed ? "committed" : "rolledBack"] = true;
-              const auto wire = nativeCanonicalJson(ack);
-              NativeWorkScope publishSubmit(workStatistics,
-                "conversation-control-publish-submit", NativeWorkKind::UNCLASSIFIED);
-              ctx.publish(config.conversationStateKeyScope,
-                ndn::Name(committed ? "/ndnsf-di/conversation/commit" : "/ndnsf-di/conversation/rollback"),
-                ndn::Buffer(wire.begin(), wire.end()),
-                detail::makeCollaborationWorkObserver(workStatistics));
-              publishSubmit.finish();
-            };
-            const auto logControl = [&](const char* event,
-                                        const std::string& action,
-                                        const char* reason,
-                                        std::uint64_t sequence) {
-              std::ostringstream record;
-              record << "NDNSF_DI_CONVERSATION_CONTROL"
-                     << " event=" << event
-                     << " requestId=" << ctx.sessionId()
-                     << " conversationId=" << turn.conversationId
-                     << " role=" << finalized.role
-                     << " action=" << (action.empty() ? "unknown" : action)
-                     << " sequence=" << sequence
-                     << " reason=" << (reason ? reason : "none");
-              logRuntimeEvidence(record.str());
-            };
-            // waitFor returns the complete matching collaboration history on each
-            // poll.  Ask for one more record than the last complete history so a
-            // retained history does not make waitFor return immediately and cause
-            // a tight replay scan until the deadline. Keep control handling
-            // idempotent at the wire-sequence level as a second safety fence.
-            NativeProviderControlSequenceGuard controlSequenceGuard;
-            const auto logControlReplaySummary = [&] {
-              if (controlSequenceGuard.duplicateCount() == 0 &&
-                  controlSequenceGuard.reorderedCount() == 0) {
-                return;
-              }
-              std::ostringstream record;
-              record << "NDNSF_DI_CONVERSATION_CONTROL"
-                     << " event=replay-summary"
-                     << " requestId=" << ctx.sessionId()
-                     << " conversationId=" << turn.conversationId
-                     << " role=" << finalized.role
-                     << " duplicateCount=" << controlSequenceGuard.duplicateCount()
-                     << " reorderedCount=" << controlSequenceGuard.reorderedCount();
-              logRuntimeEvidence(record.str());
-            };
-            std::size_t nextControlCount = 1;
-            while (true) {
-              const auto now = static_cast<std::uint64_t>(
-                std::max<long long>(0, epochMs()));
-              if (now >= controlDeadline) {
-                break;
-              }
-              const auto remaining = static_cast<int>(std::max<std::uint64_t>(
-                1, std::min<std::uint64_t>(100, controlDeadline - now)));
-              NativeWorkScope controlWait(workStatistics, "provider-control-wait",
-                                          NativeWorkKind::WAIT);
-              const auto controls = ctx.waitFor(
-                config.conversationStateKeyScope, controlTopic,
-                nextControlCount, remaining);
-              controlWait.finish();
-              if (!controls.empty()) {
-                if (controls.size() == std::numeric_limits<std::size_t>::max()) {
-                  throw std::runtime_error("PROVIDER_CONVERSATION_CONTROL_HISTORY_OVERFLOW");
-                }
-                nextControlCount = controls.size() + 1;
-              }
-              for (const auto& item : controls) {
-                if (!item.producer.equals(ctx.requesterName()) ||
-                    item.producerRole != "user-control-v1") {
-                  logControl("rejected", {}, "producer_binding", item.sequence);
-                  continue;
-                }
-                ConversationPromotionControl control;
-                try {
-                  control = parseConversationPromotionControl(item.payload);
-                }
-                catch (const std::exception&) {
-                  logControl("rejected", {}, "malformed", item.sequence);
-                  continue;
-                }
-                const bool bindingMatches = control.conversationId == turn.conversationId &&
-                  control.parentContextEpoch == turn.parentContextEpoch &&
-                  control.successorContextEpoch == turn.successorContextEpoch &&
-                  control.serviceName == turn.serviceName &&
-                  control.planRoleMapDigest == turn.planRoleMapDigest &&
-                  control.roleName == finalized.role &&
-                  control.receiptDigest == receipt.computedDigest() &&
-                  control.expiresAtMs <= receipt.expiresAtMs && control.expiresAtMs > now;
-                const auto sequenceDecision = controlSequenceGuard.observeBound(
-                  item.sequence, bindingMatches);
-                if (sequenceDecision == NativeProviderControlSequenceGuard::Decision::Unbound) {
-                  logControl("rejected", control.action, "binding_or_expiry", item.sequence);
-                  continue;
-                }
-                if (sequenceDecision != NativeProviderControlSequenceGuard::Decision::Accepted) {
-                  continue;
-                }
-                logControl("received", control.action, "authenticated", item.sequence);
-                ConversationStateReferenceV1 reference;
-                reference.conversationId = control.conversationId;
-                reference.contextEpoch = control.successorContextEpoch;
-                reference.serviceName = control.serviceName;
-                reference.planRoleMapDigest = control.planRoleMapDigest;
-                reference.checkpointDigest = control.checkpointDigest;
-                reference.roleName = control.roleName;
-                reference.roleReceiptDigest = control.receiptDigest;
-                reference.expiresAtMs = control.expiresAtMs;
-                try {
-                  if (conversationPromotionCommitted) {
-                    if (control.checkpointDigest != committedCheckpoint) {
-                      logControl("rejected", control.action, "checkpoint_binding", item.sequence);
-                      continue;
-                    }
-                    if (control.action == "FINALIZE") {
-                      logControl("accepted", control.action, "retention_closed", item.sequence);
-                      logControlReplaySummary();
-                      return;
-                    }
-                    if (control.action == "COMMIT") {
-                      publishAck(true, committedCheckpoint);
-                      logControl("accepted", control.action, "duplicate_commit", item.sequence);
-                      continue;
-                    }
-                    auto committedBinding = conversationBinding;
-                    committedBinding.checkpointDigest = committedCheckpoint;
-                    if (!state->runtime.releaseConversationState(committedBinding))
-                      throw std::runtime_error("PROVIDER_CONVERSATION_COMMITTED_ROLLBACK_FAILED");
-                    conversationPromotionCommitted = false;
-                    publishAck(false, committedCheckpoint);
-                    logControl("accepted", control.action, "post_commit_rollback", item.sequence);
-                    throw std::runtime_error("PROVIDER_CONVERSATION_PROMOTION_ROLLED_BACK");
-                  }
-                  if (control.action == "FINALIZE") {
-                    logControl("rejected", control.action, "before_commit", item.sequence);
-                    continue;
-                  }
-                  const auto resolved = state->runtime
-                    .resolveStagedConversationState(reference, now, ctx.requesterName().toUri());
-                  if (!resolved || resolved->receiptDigest != receipt.computedDigest()) {
-                    logControl("rejected", control.action, "staged_state_missing", item.sequence);
-                    continue;
-                  }
-                  if (control.action == "ROLLBACK") {
-                    rollbackConversationPromotion();
-                    publishAck(false, control.checkpointDigest);
-                    logControl("accepted", control.action, "staged_rollback", item.sequence);
-                    throw std::runtime_error(
-                      "PROVIDER_CONVERSATION_PROMOTION_ROLLED_BACK");
-                  }
-                  if (!state->runtime.commitStagedDecodeStatePromotion(
-                        *resolved, control.checkpointDigest)) {
-                    logControl("rejected", control.action, "commit_rejected", item.sequence);
-                    continue;
-                  }
-                  conversationPromotionCommitted = true;
-                  conversationPromotionStaged = false;
-                  committedCheckpoint = control.checkpointDigest;
-                  // The requester needs an authenticated per-role commit
-                  // acknowledgement.  Receipt publication proves only that
-                  // a candidate was staged; this record is emitted after the
-                  // Provider has atomically committed the successor and
-                  // released its request-local owner.
-                  publishAck(true, committedCheckpoint);
-                  std::ostringstream record;
-                  record << "NDNSF_DI_CONVERSATION_STATE"
-                         << " event=promotion-committed"
-                         << " requestId=" << ctx.sessionId()
-                         << " conversationId=" << turn.conversationId
-                         << " contextEpoch=" << turn.successorContextEpoch
-                         << " role=" << finalized.role
-                         << " checkpointDigest=" << control.checkpointDigest;
-                  logRuntimeInfo(record.str());
-                  // Keep a bounded authenticated compensation window open
-                  // until the requester confirms its durable journal commit.
-                  logControl("accepted", control.action, "staged_commit", item.sequence);
-                }
-                catch (const std::runtime_error&) {
-                  logControl("error", control.action, "state_transition", item.sequence);
-                  throw;
-                }
-                catch (const std::exception&) {
-                  logControl("error", control.action, "processing_exception", item.sequence);
-                  continue;
-                }
-              }
-            }
-            // A lost FINALIZE cannot prove that the requester failed to commit.
-            // Keep a committed successor until its original retention deadline.
-            if (conversationPromotionCommitted) {
-              logControlReplaySummary();
-              logControl("timeout", "FINALIZE", "retention_preserved", 0);
-              return;
-            }
-            logControlReplaySummary();
-            rollbackConversationPromotion();
-            logControl("timeout", "COMMIT", "uncommitted_rollback", 0);
-            throw std::runtime_error(
-              "PROVIDER_CONVERSATION_PROMOTION_COMMIT_TIMEOUT");
-          };
-        }
-        if (coordinated.stoppedByUpstream) {
-          completedLocalPlan = false;
-        }
+        completeGeneration(std::move(coordinated), *projection, executionSessionId,
+                           timeoutBudget, completion);
+        return;
       }
       else {
         std::vector<RoleSpec> localRoleSpecs;
@@ -5365,6 +5898,21 @@ makeNativeProviderCollaborationRuntime(NativeProviderHandlerConfig config)
             io, std::make_shared<LocalDependencyIo>());
         }
         std::vector<std::pair<RoleSpec, std::future<ProviderRoleResult>>> localRoles;
+        std::atomic_bool rolesCancelled{false};
+        const auto roleGuard = [&rolesCancelled, executionGuard] {
+          if (rolesCancelled.load()) throw std::runtime_error("Provider role group cancelled");
+          if (executionGuard) executionGuard();
+        };
+        localRoles.reserve(localRoleSpecs.size());
+        BOOST_SCOPE_EXIT_ALL(&) {
+          rolesCancelled.store(true);
+          auto* cancellable = dynamic_cast<PromptCancellableDependencyIo*>(io.get());
+          if (cancellable) cancellable->cancelPendingPrefetches();
+          for (auto& pending : localRoles) {
+            if (pending.second.valid()) pending.second.wait();
+          }
+          if (cancellable) cancellable->drainPendingPrefetches();
+        };
         for (auto& localRoleSpec : localRoleSpecs) {
           auto roleInputs = localRoleSpec.inputs.empty()
             ? initialInputs : std::map<std::string, TensorBundle>{};
@@ -5379,29 +5927,16 @@ makeNativeProviderCollaborationRuntime(NativeProviderHandlerConfig config)
             }
             roleInputs.emplace(edge.scope, input->second);
           }
-          if (prepareRunner) {
-            if (localRoleSpecs.size() != 1 || localRoleSpec.role != role) {
-              throw std::runtime_error(
-                "post-Selection runner preparation requires one local role");
-            }
-            localRoles.emplace_back(
-              localRoleSpec,
-              state->runtime.executePreparedRoleAsync(
-                executionSessionId, localRoleSpec, io, prepareRunner,
-                std::move(roleInputs),
-                nativeProviderRoleAnswersRequester(localRoleSpec)
-                  ? eventSink : RoleExecutionContext::StreamEventSink{},
-                executionGuard));
+          if (prepareRunner && (localRoleSpecs.size() != 1 || localRoleSpec.role != role)) {
+            throw std::runtime_error(
+              "post-Selection runner preparation requires one local role");
           }
-          else {
-            localRoles.emplace_back(
-              localRoleSpec,
-              state->runtime.executeRoleAsync(
-                executionSessionId, localRoleSpec, io,
-                std::move(roleInputs),
-                nativeProviderRoleAnswersRequester(localRoleSpec)
-                  ? eventSink : RoleExecutionContext::StreamEventSink{}));
-          }
+          localRoles.emplace_back(localRoleSpec, std::future<ProviderRoleResult>{});
+          localRoles.back().second = state->runtime.submitRole(
+            executionSessionId, localRoleSpec, io, prepareRunner, std::move(roleInputs),
+            nativeProviderRoleAnswersRequester(localRoleSpec)
+              ? eventSink : RoleExecutionContext::StreamEventSink{},
+            roleGuard);
         }
         if (localRoles.empty()) {
           throw std::runtime_error(
@@ -5500,244 +6035,60 @@ makeNativeProviderCollaborationRuntime(NativeProviderHandlerConfig config)
           }
         }
       }
-      logProviderCapacity(ctx.sessionId(),
-                          role,
-                          "after_complete",
-                          state->runtime.snapshot());
-      if (protectedRuntime) {
-        executionGuard();
-        protectedRuntime->complete();
-      }
-      if (localAttempt) {
-        localAttempt->markComputed(role);
-        if (sealedTerminalOwner.value_or(false)) localAttempt->awaitComputed(localWorkCurrent);
-      }
-      if (ctx.assignment().scopeKeys.count(detail::NATIVE_EXACT_RETENTION_SCOPE)) {
-        if (!selectionProjection || !io || ctx.isStreamed() ||
-            (terminalRole && !finalPayload))
-          throw std::runtime_error("DI_EXACT_RETENTION_CONTEXT_MISMATCH");
-        if (auto* cancellable = dynamic_cast<PromptCancellableDependencyIo*>(io.get()))
-          cancellable->drainPendingPrefetches();
-        settleExactPacketRetention(ctx,
-          {ctx.sessionId(), selectionProjection->attempt, role, selectionProjection->planDigest},
-          terminalRole);
-      }
-      if (executionAttempt && (!localAttempt || sealedTerminalOwner.value_or(false)) &&
-          !state->attemptAuthority.complete(*executionAttempt)) {
-        std::ostringstream record;
-        record << "NDNSF_DI_EXECUTION_ATTEMPT"
-               << " decision=reject"
-               << " reason=DI_ATTEMPT_DUPLICATE_TERMINAL"
-               << " requestId=" << executionAttempt->requestId
-               << " attemptEpoch=" << executionAttempt->attemptEpoch;
-        logRuntimeWarn(record.str());
-        completeExecutionLease();
-        // A stale, cancelled or already-terminal attempt cannot claim another
-        // requester terminal response.
-        ctx.fail("DI_ATTEMPT_DUPLICATE_TERMINAL");
-        return;
-      }
-      if (cancellationMonitor) cancellationMonitor->finish();
-      completeExecutionLease();
-      reportStatus(executionOperationId, "distributed-inference", "DONE", 2,
-                   1.0, "EXECUTED");
-      if (nativeTraceEnabled()) {
-        std::ostringstream record;
-        record << "NDNSF_DI_NATIVE_FINAL_RESPONSE_DECISION"
-               << " session=" << ctx.sessionId()
-               << " role=" << role
-               << " role_outputs=" << roleSpec.outputs.size()
-               << " local_full_plan="
-               << (localFullPlan ? "true" : "false")
-               << " final_scope=" << config.finalResponseScope
-               << " has_payload=" << (finalPayload ? "true" : "false");
-        logRuntimeInfo(record.str());
-      }
-      {
-        std::ostringstream record;
-        record << "NDNSF_DI_NATIVE_PROVIDER_EXECUTION_COMPLETED"
-               << " requestId=" << ctx.sessionId()
-               << " attemptEpoch=" << (executionAttempt
-                     ? executionAttempt->attemptEpoch
-                     : (selectionProjection ? selectionProjection->attempt : 1))
-               << " epochMs=" << std::chrono::duration_cast<std::chrono::milliseconds>(
-                     std::chrono::system_clock::now().time_since_epoch()).count()
-               << " provider=" << ctx.localProvider().toUri()
-               << " planDigest=" << requestPlanDigest;
-        logRuntimeEvidence(record.str());
-      }
-      if (finalPayload && sealedTerminalOwner.value_or(true)) {
-        // The conversation receipt is published before this point, so the
-        // requester can authorize the promotion without seeing a terminal
-        // response first.  Keep the terminal response behind the authenticated
-        // commit/finalize gate; an invalid control must fail the request rather
-        // than expose a successful terminal result.
-        const std::vector<std::pair<std::string, std::string>> completionTimingFields = {
-          {"executionRole", role},
-          {"providerName", ctx.localProvider().toUri()}};
-        // Report the request as finished before waiting on anything caused by the requester.
-        //
-        // A handoff turn makes the provider wait for the requester to authorize the conversation
-        // promotion, and that wait is a round trip to a party whose own interval has already
-        // ended by then -- so a provider that stamped its finish after it always looked like the
-        // slower side (measured: 5.3 ms over, exactly the promotion round trip). The interval is
-        // meant to describe the provider's own work, so it ends when that work ends.
-        if (requestStatistics && requestStatistics->finishedSteadyNs == 0) {
-          requestStatistics->finishedSteadyNs =
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-              std::chrono::steady_clock::now().time_since_epoch()).count();
-          requestStatistics->finishedProcessCpuNs = detail::nativeProcessCpuTimeNs();
-        }
-        if (waitConversationPromotion) {
-          logRuntimePhase("di-provider", "conversationPromotionWaitBegin", stageRequestId,
-            stageAttemptEpoch, completionTimingFields);
-          NativeWorkScope promotionWait(workStatistics,
-            "provider-conversation-promotion-wait", NativeWorkKind::WAIT);
-          waitConversationPromotion();
-          promotionWait.finish();
-          logRuntimePhase("di-provider", "conversationPromotionWaitEnd", stageRequestId,
-            stageAttemptEpoch, completionTimingFields);
-        }
-        std::unique_lock<std::mutex> terminalCommitLock;
-        if (executionCommitMutex)
-          terminalCommitLock = std::unique_lock<std::mutex>(*executionCommitMutex);
-        // The model content-key lease has already been retired. Terminal transport uses
-        // Core's request authority and stream key, not the completed model lease.
-        if (executionCommitMutex && !ctx.hasCurrentWorkAuthority())
-          throw std::runtime_error("DI_EXECUTION_CANCELLED_OR_EXPIRED");
-        if (ctx.isStreamed() &&
-            streamedEventsPublished.load(std::memory_order_relaxed) == 0) {
-          const ndn::Buffer eventPayload(finalPayload->data(), finalPayload->size());
-          if (ctx.publishStreamEvent(eventPayload) == 0) {
-            ctx.failStream(ndn_service_framework::StreamedInvocationErrorCode::ProviderFailure,
-                           "native streamed event admission failed");
-            return;
-          }
-        }
-        logRuntimePhase("di-provider", "finalResponsePublishBegin", stageRequestId,
-          stageAttemptEpoch, completionTimingFields);
-        ndn::Buffer responsePayload;
-        responsePayload.swap(*finalPayload);
-        ctx.publishFinalResponse(responsePayload);
-        if (kvRestore) kvRestore->retain = true;
-        logRuntimePhase("di-provider", "finalResponsePublishEnd", stageRequestId,
-          stageAttemptEpoch, completionTimingFields);
-        if (selectionProjection) {
-          logProviderStageMarker("EXECUTION_COMPLETED", stageRequestId,
-                                 ctx.localProvider().toUri(), role,
-                                 requestPlanDigest,
-                                 executionStopped ? "stopped" : "observed",
-                                 executionStopped ? "upstream-stop" : "",
-                                 stageAttemptEpoch);
-          if (!executionStopped) {
-            logProviderStageMarker("TERMINAL", stageRequestId,
-                                   ctx.localProvider().toUri(), role,
-                                   requestPlanDigest, "observed", {},
-                                   stageAttemptEpoch);
-          }
-        }
-        if (requestStatistics) requestStatistics->completionAdmitted = true;
-        localDispatchSucceeded = true;
-      }
-      else {
-        if (terminalRole) {
-          // A terminal role that did not produce the sealed final scope is a
-          // failed invocation, not a successful role completion.  Completing
-          // it here would leave the user waiting for an End/Response that can
-          // never be produced.
-          if (selectionProjection) {
-            logProviderStageMarker("EXECUTION_COMPLETED", stageRequestId,
-                                   ctx.localProvider().toUri(), role,
-                                   requestPlanDigest, "failed",
-                                   "DI_FINAL_RESPONSE_MISSING",
-                                   stageAttemptEpoch);
-            logProviderStageMarker("TERMINAL", stageRequestId,
-                                   ctx.localProvider().toUri(), role,
-                                   requestPlanDigest, "failed",
-                                   "DI_FINAL_RESPONSE_MISSING",
-                                   stageAttemptEpoch);
-          }
-          failInvocation("DI_FINAL_RESPONSE_MISSING");
-        }
-        else {
-          // A non-terminal pipeline role has completed its selected work but
-          // does not own the user-facing End/Response.  Release only this
-          // Provider-side execution slot; terminal ownership remains with the
-          // final role and the shared streamed lifecycle.
-          //
-          // The finish is stamped here for the same reason as on the terminal branch, and here it
-          // matters more: a non-terminal role has no response of its own, so without an explicit
-          // stamp its interval ended at teardown -- after the promotion round trip it was waiting
-          // on. The three moments are distinct and are now recorded as such: execution finished
-          // (this stamp), the promotion wait (measured separately), and the handler's lifetime
-          // (the scope exit, which no longer overwrites).
-          if (requestStatistics && requestStatistics->finishedSteadyNs == 0) {
-            requestStatistics->finishedSteadyNs =
-              std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now().time_since_epoch()).count();
-            requestStatistics->finishedProcessCpuNs = detail::nativeProcessCpuTimeNs();
-          }
-          if (waitConversationPromotion) {
-            NativeWorkScope promotionWait(workStatistics,
-              "provider-conversation-promotion-wait", NativeWorkKind::WAIT);
-            waitConversationPromotion();
-            promotionWait.finish();
-          }
-          if (selectionProjection) {
-            logProviderStageMarker("EXECUTION_COMPLETED", stageRequestId,
-                                   ctx.localProvider().toUri(), role,
-                                   requestPlanDigest,
-                                   executionStopped ? "stopped" : "observed",
-                                   executionStopped ? "upstream-stop" : "",
-                                   stageAttemptEpoch);
-          }
-          ctx.completeRole();
-          if (kvRestore) kvRestore->retain = true;
-          if (requestStatistics) requestStatistics->completionAdmitted = true;
-          localDispatchSucceeded = true;
-        }
-      }
+      completeRole(makeCompletion(), std::move(finalPayload),
+                   streamedEventsPublished.load(std::memory_order_relaxed));
     }
-	    catch (const std::exception& exc) {
-        if (requestStatistics) statisticsError = std::current_exception();
-	      if (conversationPromotionStaged && !conversationPromotionCommitted &&
-	          rollbackConversationPromotion) {
-	        rollbackConversationPromotion();
-	      }
-	      if (protectedRuntime) {
-	        try {
-	          protectedRuntime->cancel(exc.what());
-	        }
-	        catch (...) {
-	          // The runtime remains FailedClosed; preserve the original failure.
-	        }
-	      }
-	      completeExecutionLease();
-	      if (config.nativeFailureObserver && *config.nativeFailureObserver) {
-	        try {
-	          (*config.nativeFailureObserver)(ctx.role(), exc.what());
-	        }
-	        catch (...) {
-	          // Observability must never replace the original native failure.
-	        }
-	      }
-	      if (nativeTraceEnabled()) {
-	        std::ostringstream record;
-	        record << "NDNSF_DI_NATIVE_FAILURE session=" << ctx.sessionId()
-	               << " role=" << ctx.role()
-	               << " reason=" << exc.what();
-	        logRuntimeError(record.str());
-	      }
-      if (selectionObserved) {
-        logProviderStageMarker("TERMINAL", stageRequestId,
-                               ctx.localProvider().toUri(), ctx.role(),
-                               stagePlanDigest, "failed", exc.what(),
-                               stageAttemptEpoch);
-	      }
-      failInvocation(exc.what());
-	    }
-	  };
-  return runtime;
+    catch (const std::exception& exc) {
+      if (handedOffGeneration) throw;
+      handleFailure(exc);
+    }
+}
+
+void
+NativeProviderInvocation::handleFailure(const std::exception& exc, bool requireCurrentWork)
+{
+  if (requestStatistics) statisticsError = std::current_exception();
+  if (conversationPromotionStaged && !conversationPromotionCommitted &&
+      rollbackConversationPromotion) {
+    rollbackConversationPromotion();
+  }
+  if (protectedRuntime) {
+    try {
+      protectedRuntime->cancel(exc.what());
+    }
+    catch (...) {
+      // The runtime remains FailedClosed; preserve the original failure.
+    }
+  }
+  completeExecutionLease();
+  if (requireCurrentWork && !ctx.hasCurrentWorkAuthority()) {
+    if (deferredAttempt) state->attemptAuthority.cancel(*deferredAttempt);
+    return;
+  }
+  if (config->nativeFailureObserver && *config->nativeFailureObserver) {
+    try {
+      (*config->nativeFailureObserver)(ctx.role(), exc.what());
+    }
+    catch (...) {
+      // Observability must never replace the original native failure.
+    }
+  }
+  if (nativeTraceEnabled()) {
+    std::ostringstream record;
+    record << "NDNSF_DI_NATIVE_FAILURE session=" << ctx.sessionId()
+           << " role=" << ctx.role()
+           << " reason=" << exc.what();
+    logRuntimeError(record.str());
+  }
+  if (selectionObserved) {
+    logProviderStageMarker("TERMINAL", stageRequestId,
+                           ctx.localProvider().toUri(), ctx.role(),
+                           stagePlanDigest, "failed", exc.what(),
+                           stageAttemptEpoch);
+  }
+  if (!requireCurrentWork || ctx.hasCurrentWorkAuthority()) {
+    failInvocation(exc.what());
+  }
 }
 
 ndn_service_framework::ServiceProvider::CollaborationHandler

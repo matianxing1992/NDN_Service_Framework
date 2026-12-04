@@ -273,6 +273,11 @@ struct NativeProviderHandlerConfig
   ProtectedGrantFetcher protectedGrantFetcher;
   std::size_t workerCount = 1;
   std::size_t workerQueueCapacity = 1024;
+  // Enable only for a host that drains the registration before shutting down
+  // the Provider handler executor and Face.
+  bool deferGenerationOnHandlerWorker = false;
+  // The host supplies a serial handler that can service the role queue.
+  bool useApplicationRoleExecutor = false;
   // Finite per-host KV retention policy; authenticated turn deadlines may
   // shorten it. Valid range: 1..3600000 ms. No per-turn sliding extension.
   std::uint64_t conversationRetentionMs = 300'000;

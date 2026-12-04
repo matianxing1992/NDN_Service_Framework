@@ -1,11 +1,11 @@
 # T002 暖态 TP 关键路径归因
 
 > **本文件是 T002–T004 的单一实验记录，按时间顺序追加，保留了全部修正过程。**
-> 阅读建议：先看下面这份结论摘要，需要追溯某个判断如何演变时再读正文对应章节。
+> 以下摘要对应早期回合。当前验收状态见 [spec.md](../spec.md) 与 [tasks.md](../tasks.md)。
 >
 > **已完成并有实测支撑**
 > - 暖态 TP 四轮：`COMPLETE`，203.51 s（R0），oracle `PASS`
-> - 正确性：独立模型参考 `providerLogitsMaxAbsoluteError = 0.0`（FR-005 闭合）
+> - 正确性：独立模型参考核对生成 token 和 checkpoint。当时未采集 Provider logits。
 > - 关键路径：输入获取 7.8 s / 44%、ORT 2.15 s / 12%、其余 7.65 s / 44%
 > - T001 授权解耦：单 Provider、PP、TP 三种布局用同一策略结构各自 COMPLETE（3/4）
 > - T004 网络行：R5（10 ms）COMPLETE 319.48 s；R4（10 Mbps）与 R6（0.1% 丢包）均 FAILED，
@@ -984,7 +984,7 @@ Spec 允许保留阻断，但条件是「生产入口或机器资源限制」。
 
 三者都不是配置问题。**未用其他 rank 数或布局代填任何一行。**
 
-## FR-005 闭合：独立模型参考逐 logits 核对通过（本轮）
+## 独立模型参考首次核对生成 token 与 checkpoint
 
 此前 R0 的 oracle 只做到 `--require-multi-token`（前缀累积、epoch 递增、每轮完成），
 **没有独立模型参考**。本轮补上了。
@@ -1013,18 +1013,19 @@ SPEC220_CPP_MODEL_REFERENCE_PASS
   cleanup                   ZERO_NONFORCED
 ```
 
-**`providerLogitsMaxAbsoluteError = 0.0`**：TP 四路分发（2 rank × 33 epochs × 58 子图）
-的产出，与用同一 canonical 模型在单进程 CPU ORT 上执行的结果**逐 logits 完全一致**。
+`providerLogitsMaxAbsoluteError` 的初始值是 `0.0`。该运行只选择 `--model-reference`，
+完整 Provider 张量由 `--require-exact-conversation` 读取。没有相应 captures 时，
+`providerLogitsValueCount` 和 `providerStateValueCount` 都为 0。该回执证明了生成 token
+与参考一致、checkpoint 认证通过。逐值对照见[后续 KV 数值诊断](#共享三线程候选的-kv-数值对照)。
 
 ### 这闭合了什么
 
 | 要求 | 之前 | 现在 |
 | --- | --- | --- |
-| FR-005「用独立模型参考验证正确性」 | ❌ 未做 | **✅ `0.0` 误差** |
-| SC-003 的「模型参考断言全部通过」 | ❌ 未做 | **✅** |
+| 独立参考核对生成 token 和 checkpoint | 未运行 | 通过 |
+| Provider 内部 KV 与 logits 数值 | 未采集 | 待验证 |
 
-**这是 T002/T003 里唯一一个从"未做"变成"已完成"的关键验收项**，且不依赖任何代码改动 ——
-此前缺的只是把部署产物里已有的身份信息拼成 oracle 期望的描述符。
+本次补上了独立 token 参考所需的源模型描述符。
 
 ### 未覆盖的
 
@@ -1101,7 +1102,7 @@ T001 的验收要求是「用同一个 Controller 和策略完成单 Provider、
 | 布局 | status | wall | oracle |
 | --- | --- | ---: | --- |
 | **单 Provider**（`qwen06b-single-cpu`） | **COMPLETE** | **303.11 s** | **`SPEC217_CPP_DEPLOYMENT_EXECUTION_PASS`** |
-| **TP 双 rank**（`qwen06b-tp-cpu`） | **COMPLETE** | 203.51 s | `PASS`（含 `--model-reference` 0.0 误差） |
+| **TP 双 rank**（`qwen06b-tp-cpu`） | **COMPLETE** | 203.51 s | `PASS`（`--model-reference` 输出校验，未比较完整 KV 或 logits） |
 
 **两种完全不同的执行布局，用同一套授权语义各自跑通。**这是 T001「解除耦合」的实证，
 而不只是单元测试层面的断言。
@@ -1134,7 +1135,7 @@ T001 验收还要求 **PP** 与**最小现有 Hybrid**。本轮只做了单 Prov
 | --- | --- | ---: | --- |
 | 单 Provider | **COMPLETE** | 303.11 s | **PASS** |
 | **PP（`qwen06b-pp-cpu-colocated`）** | **COMPLETE** | **430.10 s** | **PASS** |
-| TP 双 rank | **COMPLETE** | 203.51 s | PASS（`--model-reference` 0.0 误差） |
+| TP 双 rank | **COMPLETE** | 203.51 s | PASS（`--model-reference` 输出校验，未比较完整 KV 或 logits） |
 
 **三种执行形态——单进程整模型、两段流水线、两 rank 张量并行——用同一份策略结构各自跑通并
 通过 oracle。**这是 T001「解除策略与布局耦合」的 3/4 实证。
@@ -2071,6 +2072,201 @@ R2 里确认**无法凭空生成**的那类身份 —— 但注意：这里的 a
 
 **本轮未改代码，未构造 Hybrid 配置。**
 
+## 双 rank 归因复核及优化候选（2026-12-02）
+
+复核 `05b935c5dcaf4d7ea6247400633a215c` 的 `provider-{0,1}.log` 和
+`provider-{0,1}-statistics.jsonl`。两个进程声明同一 `clockDomain`。对第二轮按
+`executionRole`、`inferenceEpoch` 和线程配对 ORT 开始/结束，两个 rank 合计分别为
+2.161 s 和 3.430 s。时间并集为 **5.038 s**，重叠 **0.553 s**，覆盖 17.640 s ORT
+首末区间的 28.6%。历史 2.15 s 取自一个 rank。累计等待除以最大并发数也不能作为关键路径耗时。
+
+把后三轮的 `TENSOR_PARTIAL` 发送和接收按 `plannedDataName` 连接，排除每轮预填充。
+每个方向每轮匹配 1,792 条。10,752 条记录中有 15 条在发布调用返回前已到达对端，
+所以两个应用边界间的差值包含可能重叠的时间，不能当作单向网络延迟。六组 p50 如下。
+
+| 边界 | 六组 p50 范围 |
+| --- | ---: |
+| 输出就绪 → 发布调用完成 | 1.648–1.746 ms |
+| 发布调用完成 → 接收端报告 Data 就绪 | 1.833–1.965 ms |
+| 接收端 Data 就绪 → 获取返回 | 0.097–0.110 ms |
+| 获取返回 → Worker 接纳输入 | 0.165–0.190 ms |
+| 输出就绪 → Worker 接纳输入 | 4.775–4.990 ms |
+
+第二轮每 rank 的授权锁近 3,728 次，累计等待分别为 1.75 s 和 1.88 s，属于重叠等待。
+`ProtectedRuntime::authorizeDataflow` 在锁内扫描不可变的 compact Dataflow 并重算匹配
+端点的摘要。优先测试将这段纯校验移到锁外。持锁部分仍核对当前授权、到期、取消和
+端点结果，并在同一把锁下失败关闭。先比较同一测试条件下的锁等待及四轮墙钟。
+历史样本开启细粒度 timing，不能充当正式无 trace 配对样本。
+
+### Hybrid 准备验证
+
+以 `2cd6e6c4c` 加准备器、profile、安装注册及聚焦测试的工作树为输入。`test_native_deployment_preparation.py`
+36 项通过。已安装脚本的 `--plan` 通过。`install_ndnsf_stack.sh --prepare-experiment
+qwen06b-hybrid-cpu-distributed --prefix /usr/local --offline` 生成的部署回执为
+`CONFIGURATION_AND_NATIVE_INPUTS_CHECKED`，配置 SHA-256 为
+`346e12e6e98f4dd0dca7b58fd174ac629be7ca3152caee2457ed7c75ab4f4e57`。
+固定分配依次为 `Stage/0/Tensor/Rank/0`、`Stage/0/Tensor/Rank/1`、
+`Stage/1/Tensor/Rank/0`，分别位于 `worker`、`worker2`、`worker3`。准备器记录
+`actors_launched=false`。实际跨段执行以及同一策略文件下的四布局切换仍待验证。
+
+### R0 优化前样本（关闭细粒度计时）
+
+用 `install_ndnsf_stack.sh --prepare-experiment qwen06b-tp-cpu` 准备基线，已安装运行时库
+SHA-256 `eb7b0f65797085a5d2c6162c145386b4c03a729789e079f3a2f4404f41864c27`。
+原配置的 24 GiB 存储预检在 actor 启动前拒绝。派生 `deployment-perf.json` 只将
+`.storage.max_bytes` 改为 8 GiB，复测候选沿用同值。其余采用原配置。用
+`ndnsf-di cluster up --config <deployment-perf.json> --timeout 1800` 启动，关闭 `--timing`
+和 `--debug`。运行中检查两个节点的 `tc qdisc` 和 `tc class`，双向均为 `49us` 和 `1Gbit`。
+
+Boot `6c63d5312ab24085b1df37d5d8ce82af`，配置摘要
+`0c2964bb5be5c1567be9d0ff3af971f9bf42b3fd13bae98a690ce92d50c4657d`。部署 `COMPLETE`，
+requester 进程墙钟 243.926 s，整个运行 248.895 s，8 个进程和两个命名空间均非强制退出。
+下表的请求区间来自 `requester-statistics.jsonl`，不含独立的运行启动及模型准备区间。
+
+| 轮 | Requester 请求墙钟 | Requester 进程 CPU | Rank 0 / Rank 1 授权锁累计等待 |
+| --- | ---: | ---: | ---: |
+| 0 | 137.426 s | 1.006 s | 6.916 / 6.570 s |
+| 1 | 12.951 s | 0.409 s | 8.033 / 6.762 s |
+| 2 | 13.249 s | 0.427 s | 7.133 / 6.785 s |
+| 3 | 13.311 s | 0.410 s | 7.022 / 6.598 s |
+
+相同的角色端点每个 Provider 每轮校验 3,728 次。两端累计锁等待包含重叠，作为诊断指标。
+`--require-exact-conversation 32 2` 在 oracle 的配置入口拒绝 `qwen06b-tp-cpu` 的自动分配。
+改用安装的 `multiturn-oracle --deployment-state <state.json> --require-multi-token
+--model-reference --model-reference-source <reference-source.json>`，得到
+`SPEC220_CPP_MODEL_REFERENCE_PASS`。两个 Provider 均参与，逐轮为 24 输入 / 32 输出，
+前缀 56、112、168、224，checkpoint 认证 `VERIFIED`，清理 `ZERO_NONFORCED`。
+该回执核对独立未切分模型的贪心输出及状态推进。`providerLogitsValueCount=0` 和
+`providerStateValuesCompared=false` 说明本样本未比较内部数值张量。
+基线根 `/var/lib/spec259-t002/tp-perf-base-20261202` 保留准备和运行配置、oracle、
+统计、清理回执及 Repo。验证停止且无挂载后，仅移除该次可重建 `cache/`（3.7 GiB）。
+
+### R0 端点身份核对移出授权锁
+
+同机、同输入字节、同生成选项（每次新建 generation ID）、同存储预算与 `tc` 参数。
+安装库 SHA-256 `429ba90af06151efbb71b7cb08eda9f9c405a1ae956b77b375168a6e15904bd7`，
+boot `9dc4b86306044262b3c9be2746866b55`，配置
+`69cd87be316cbe9837515f4ab94444ea0223f6820ac310591f839f146defdadc`。
+候选通过 8 个授权回归（264 个断言）。`TwoProvidersExchangeTwentyEightLayersOfPartials`
+通过。并选的完整 TP fixture 由于本次命令缺少 `NDNSF_TEST_CANONICAL_MODEL_DIR` 在启动时
+中断，该 case 未计通过。MiniNDN 实跑和独立模型 oracle 都通过，128 个 token、前缀推进及
+两个 Provider 的执行证据齐全。8 个进程和两个命名空间均非强制退出。
+
+| 轮 | Requester 请求墙钟 | Requester 进程 CPU | Rank 0 / Rank 1 授权锁累计等待 |
+| --- | ---: | ---: | ---: |
+| 0 | 132.959 s | 1.033 s | 4.372 / 4.380 s |
+| 1 | 13.505 s | 0.432 s | 4.428 / 4.163 s |
+| 2 | 13.619 s | 0.446 s | 3.826 / 4.782 s |
+| 3 | 13.642 s | 0.411 s | 3.655 / 4.243 s |
+
+requester 进程墙钟 239.502 s，整个运行 244.304 s。暖态累计锁等待 42.333 → 25.097 s
+（两 rank、三轮合计，重叠），但暖态三轮中位 13.249 → 13.619 s（+2.79%）。进程墙钟的
+1.81% 改善主要来自冷轮。单对样本不给出统计上的退化结论，也不支持暖态提速。
+因此将授权锁改动退出下一候选，保留证据。下一候选只验证通用逐步依赖读取和线程宽度。
+回执见 `/var/lib/spec259-t002/tp-perf-candidate-20261202/oracle.json`。安全停止后删除本次
+可重建 `cache/`（3.7 GiB），保留配置、运行统计、oracle 和 Repo。
+
+### R0 只在当前步骤取 partial
+
+仅含 `NativeProviderHandler` 的逐步骤读取配置，撤掉上面的授权锁改动。
+安装库 SHA-256 `99fc5084e142a9cca902955e70099a8fd44e2b585153a99122a40485151d86ec`，
+boot `7bd554210301471b844d775481d57ae0`，配置
+`77600e30f66368535e03cb82d9ffae29e4087ee2b63dd62cf81cb08524e8cd4d`。
+4 项聚焦测试通过，覆盖真实小 ONNX、依赖按需启动、超时和 28 层双端 partial 交换。
+同样以双 Provider、CPU、同网络在 MiniNDN 跑完四轮，requester 进程墙钟 255.494 s，
+整个运行 260.299 s，8 个进程和两个命名空间均非强制退出。两个 Provider 在测量期间
+观测到 21 / 20 个总线程，暖态授权锁累计等待约 0.005 s/rank/轮。
+
+| 轮 | Requester 请求墙钟 | Requester 进程 CPU | Rank 0 / Rank 1 步骤依赖累计等待 |
+| --- | ---: | ---: | ---: |
+| 0 | 143.279 s | 1.063 s | 93.230 / 5.423 s |
+| 1 | 15.023 s | 0.432 s | 5.191 / 5.098 s |
+| 2 | 15.346 s | 0.417 s | 5.393 / 5.367 s |
+| 3 | 15.878 s | 0.426 s | 5.462 / 5.464 s |
+
+暖态三轮中位 15.346 s，比整轮预取基线多 15.82%。这一结果指向保留相邻步骤计算和
+取回的重叠，同时测量较小且有序的预取宽度。按需读取方案不作为性能交付。
+安装 oracle 为 `SPEC220_CPP_MODEL_REFERENCE_PASS`，128 个 token、前缀推进、两个
+Provider 角色和清理均通过。回执位于 `/var/lib/spec259-t002/tp-perf-step-20261202/oracle.json`。
+安全停止后移除本轮可重建 `cache/`（3.7 GiB）。保存锁候选的结果后，移除其旧 Repo
+（`tp-perf-candidate-20261202/repo/`，约 958 MiB），没有维护的测试和实验引用这个实例。
+重测时从 `qwen06b-tp-cpu` 和锁定的 0.6B 资产清单重新生成、由 Requester 重新发布。
+
+### R0 单步前瞻
+
+只在当前步骤接纳输入后提前发起下一步的签名 partial 读取。候选复用预算和失效清理，
+角色仍在消费步骤校验输入与 lineage。安装库 SHA-256
+`2223e90865a15ae68e6055f564ab2f9b98022e04307666a88b3ab0be36191a11`，boot
+`0e4f34cc774047beb2e6014efb6cd7a4`，配置
+`0b23321f673f68f0a9365aaa72861964764d9c358bb42769f95019ec19198fdc`。
+同四项聚焦测试和部署的 `SPEC220_CPP_MODEL_REFERENCE_PASS` 均通过。8 个进程及两个
+命名空间非强制退出。原始回执见 `/var/lib/spec259-t002/tp-perf-lookahead-20261202/oracle.json`。
+
+| 轮 | Requester 请求墙钟 | Requester 进程 CPU | Rank 0 / Rank 1 步骤依赖累计等待 |
+| --- | ---: | ---: | ---: |
+| 0 | 149.021 s | 1.062 s | 99.235 / 4.454 s |
+| 1 | 13.672 s | 0.427 s | 3.611 / 3.462 s |
+| 2 | 14.624 s | 0.419 s | 4.613 / 4.485 s |
+| 3 | 14.335 s | 0.414 s | 4.039 / 4.036 s |
+
+requester 进程墙钟 257.550 s，整个运行 262.316 s。提前一步将暖态中位由按需的
+15.346 降至 14.335 s，仍比整轮预取 13.249 s 慢 8.19%。撤回调度变更。下一轮在
+原生代码不变的条件下单试既有 P-256 签名证书路径。NAC 仍用 RSA，加密和验签语义不变。
+保留本轮配置、统计、回执和 Repo，安全停止后移除本轮可重建 `cache/`（3.7 GiB）和已
+归档的按需候选旧 Repo（`tp-perf-step-20261202/repo/`，约 959 MiB）。
+
+### R0 分离 P-256 签名与 RSA 解密
+
+使用安装的 `prepare-native-deployment.py --profile qwen06b-tp-cpu --provider-signing ecdsa`，
+保留 RSA 解密和独立的 Ed25519 offer payload 密钥。两个 Provider 的 ACK 准入绑定同一
+身份下的 `/KEY/ecdsa-signing`。原生库与 RSA 基线逐字节一致（SHA-256 `eb7b0f65797085a5d2c6162c145386b4c03a729789e079f3a2f4404f41864c27`）。
+同样关闭细粒度 trace，8 GiB 存储预算，双向实测 `49us` / `1Gbit`，两 rank 身份和
+放置相同。Boot `adde03217eab4a03a360d8da4bda8234`，配置
+`213f3480da531ac6d4aca0a4f7dd7c358ea3562bc34b67240ee56b865d33e800`。
+
+| 轮 | Requester 请求墙钟 | Requester 进程 CPU | Rank 0 / Rank 1 签名 CPU |
+| --- | ---: | ---: | ---: |
+| 0 | 151.304 s | 1.103 s | 0.155 / 0.156 s |
+| 1 | 12.703 s | 0.433 s | 0.164 / 0.161 s |
+| 2 | 13.161 s | 0.433 s | 0.173 / 0.171 s |
+| 3 | 12.569 s | 0.433 s | 0.165 / 0.165 s |
+
+128 个 token 通过 `SPEC220_CPP_MODEL_REFERENCE_PASS`，两个 rank 正常执行且非强制退出。
+签名 CPU（两 rank、后三轮的中位）1.453 → 0.165 s（−88.6%），验签调用 CPU
+0.611 → 0.806 s（+32.0%）。暖态三轮中位 13.249 → 12.703 s（−4.12%）。Requester
+进程墙钟 243.926 → 256.053 s（+4.97%），主要差在首轮。该样本不能证明查看范围以外
+的部署收益，也未满足 SC-003。结果见 `/var/lib/spec259-t002/tp-perf-ec-20261202/oracle.json`。
+
+### R0 反序复测（先 P-256）
+
+同原生库、同配置变量，重新生成运行身份。从 P-256 开始，随后运行 RSA。P-256 boot
+`cf95ddcab3604e12ac93b5121ecadf75`，配置
+`2a3f1d4fb586c06f1b36290bb05784182ff2a2bbc4a6ebdbbd3582e2b996f5e0`。双向实测
+`49us` / `1Gbit`。四轮 `SPEC220_CPP_MODEL_REFERENCE_PASS`。Requester 进程墙钟 247.011 s，
+整个运行 251.916 s，四轮请求墙钟 144.349、12.035、11.766、12.765 s，进程 CPU
+1.101、0.423、0.433、0.427 s。回执位于 `/var/lib/spec259-t002/tp-perf-ec-repeat-20261202`。
+
+RSA boot `cbc08b1fb391488c8e9554427bd87026`，配置
+`a027324d71ea86492e377e0a78f395b67e4a4c127fdb79b00691b6154af3753f`。同双向 `49us` /
+`1Gbit`。四轮 `SPEC220_CPP_MODEL_REFERENCE_PASS`。Requester 进程墙钟 249.813 s，整个
+运行 254.801 s。四轮请求墙钟 135.332、14.180、16.143、15.708 s，进程 CPU 1.067、
+0.427、0.443、0.450 s。两次均由 Provider-0 执行 rank 0、Provider-1 执行 rank 1。
+回执位于 `/var/lib/spec259-t002/tp-perf-rsa-repeat-20261202`。
+
+| 顺序 | RSA / P-256 暖态三轮中位 | 暖态降幅 | RSA / P-256 请求进程墙钟 | 进程降幅 |
+| --- | ---: | ---: | ---: | ---: |
+| RSA 先 | 13.249 / 12.703 s | 4.12% | 243.926 / 256.053 s | −4.97% |
+| P-256 先 | 15.708 / 12.035 s | 23.39% | 249.813 / 247.011 s | 1.12% |
+
+两次都观测到暖态降低，幅度随样本变动。反序样本的两 rank 暖态签名 CPU 中位为 RSA
+1.500 s、P-256 0.160 s，验签 CPU 为 0.679 / 0.778 s。含冷轮的进程耗时没有一致下降。
+保留安装准备器的显式 P-256 选项，默认仍为 RSA。所有原生调度试验均已撤回。
+正式 SC-003 需要预热后的七对、同口径单 Provider/PP 控制及完整性验证，本轮仍是诊断样本。
+两轮反序复测各自停止且 oracle 通过后，清理各自可重建 `cache/` 和被新样本替代的旧 Repo。
+最后一批删除 `tp-perf-rsa-repeat-20261202/cache/`、`tp-perf-base-20261202/repo/`，
+实测释放 4,880,961,536 字节，保留每种算法最新的可用 Repo。7 个实跑样本的全部 128 个
+输出 token ID 逐个相同，各保留原始配置、独立参考回执、统计和正常退出记录。
+
 ## T002 同配置计时校准与双 rank 关键路径
 
 使用安装版 `prepare-native-deployment.py --profile qwen06b-tp-cpu --provider-signing rsa
@@ -2133,6 +2329,400 @@ epoch 执行，四轮 128 个输出 token 逐个一致，均通过 `SPEC220_CPP_
 三个本轮运行均已收尾，无挂载、网络命名空间或进程引用后，回收取消运行的可重建 Repo
 和两个完成运行的可重建 cache，共 8,757,432,320 B。保留完整运行统计、原始 trace、
 oracle 日志和两个完成运行的 Repo。
+
+## T003 独立预热与四轮计时入口
+
+`scripts/build-safe.sh build --targets=multiturn-oracle` 通过（48.540 s）。候选 oracle
+用 Waf 安装到本轮暂存 prefix，加载 T002 的全局原生库。Ops wheel 安装到独立环境，
+从源码目录之外核验 `ndnsf-di cluster up --help`。共 46 项聚焦 Python 测试通过，覆盖
+预热配置隔离、无固定角色提前拒绝、现有收尾和共享四轮 fixture。
+
+第一次安装入口验证的工作根为 `/var/lib/spec259-t002/t003-warmup-entry-20261202`，
+boot `0391fe28f1d04ef69eb84b696c63ee71`。两个固定 Provider 的原生预热 Requester
+执行成功，244.927 s 后非强制退组。测量 Requester 随后启动，首个失败边界为
+`ACK_CLOSED / DI_NATIVE_NO_ADMITTED_PROVIDER`，退出码 1，未得到四轮计时样本。
+所有 9 个进程均非强制退出，拓扑已清理。保留同一工作根的首轮统计和故障回执，复用
+该根的 Repo/Provider cache，以 `--timing` 重跑核对 REQUEST 与 ACK 事件。
+
+诊断复跑 boot `5329782fda3a4d868ee9ae024eff9711`。预热 30.411 s，测量进程 76.239 s，
+分别使用独立 PID、生成身份和 checkpoint。每个 Provider 同一 boot 的五条请求记录中，
+首个 epoch 的对话状态命中顺序均为 `false, false, true, true, true`。两侧各四次 `RUNNER_REUSE_HIT`，
+测量阶段无模型 payload 获取。安装版 oracle 用 `--require-fixed-role-conversation 24 32
+--model-reference` 核对四轮，结果 `SPEC220_CPP_MODEL_REFERENCE_PASS`。缓存初态及 trace
+设置均与首次运行不同，首次 ACK 失败的根因尚未确认。
+
+正式工作负载的第一次有线拓扑准备在第 2 个输入报 `DEPLOYMENT_PROMPT_TOKENIZATION_MISMATCH`。
+旧有线 profile 的 `priorTurnSuffix` 与普通 TP 不同。改由同一工作负载固定完整渲染规则，
+两个签名配置的安装版 `cluster check` 均通过，生成四轮每轮 32 个 token 输入。
+
+关闭 trace 的 RSA 有线试跑 boot `906e2a26a47f4549b59f1b6790d296d2`，两侧 Provider
+接入接口实测 `99 us` / `1 Gbit/s`，Requester 接入接口 `2 ms` / `1 Gbit/s`。
+预热 335.665 s 后成功退组，计时 Requester 再次在 `ACK_CLOSED`、
+`DI_NATIVE_NO_ADMITTED_PROVIDER` 失败。全部进程非强制退出，P-256 试跑尚未启动。
+确认已关闭后回收该次可重建 Provider cache 3,876,028,416 B，保留原 Repo 与句柄。
+随后用空 Provider cache、既有 Repo 和限定的 REQUEST/ACK 日志定位故障。
+
+上述诊断 boot `dd616bdf0ed543008f3ae8e5720390c8`，配置摘要
+`296c5293ebcfe008e6a7094a846a50124c950310a4043d1916e58f4dad85b464`。预热 257.774 s，
+测量进程 109.422 s。四轮均 32 输入、32 输出，前缀 64、128、192、256；安装 oracle
+`SPEC220_CPP_MODEL_REFERENCE_PASS`、checkpoint `VERIFIED`，所有进程非强制退出。
+启用 trace 且沿用已发布 Repo，数据只作诊断。正式样本先用原生 `cluster prepare` 完成
+持久化发布与收尾，再启动各自的预热和计时进程。两次失败均发生于首次同一 boot 发布，
+两次沿用已发布 Repo 的重跑通过；这些运行同时有采样设置差异，尚未定位首次 ACK 失败根因。
+
+第一批 Waf 构建计划在注册处拒绝 `tp-tests`，普通树的现配置 `WITH_TESTS=False`，
+未编译代码。ASAN 树虽启用测试，但指向已不存在的旧 NAC-ABE SDK 前缀。先构建普通树
+的 `ndnsf-distributed-inference`、`DI_NativeRequester` 和 `multiturn-oracle`。测试树
+需重新配置为现有全局 NAC-ABE 后再验证，不把现存旧二进制算作新候选证据。
+
+为本次复测回收已停止且无引用的历史 `run/cache` 和 `r5/cache`，实测可用空间增加
+7,752,286,208 B。保留原始 Repo、统计、历史运行配置和独立校验结果。
+
+## 单 Provider、PP 和 TP 的同机暖态对照
+
+使用已安装原生库 `eb7b0f65797085a5d2c6162c145386b4c03a729789e079f3a2f4404f41864c27`，
+统一 RSA、CPU 和 Qwen3-0.6B INT4。三个配置各自的四个输入文件摘要完全一致，生成选项
+只在 `generationId` 上不同，拓扑摘要一致。单 Provider 运行完整模型，PP 分 14/14 层，
+TP 在全部 28 层使用两个等分 rank。正式计时关闭 trace，Repo 发布和每种布局的预热另计。
+每种布局启动一个新的 Requester 执行四轮，逐轮独立验证 32 个输出 token 和提交状态。
+命令为 `cluster prepare`（若缺已发布句柄）、`cluster up --warmup-first-turn`、`cluster down`
+及 `multiturn-oracle --require-fixed-role-conversation 32 32 --model-reference`。
+
+拓扑为 MiniNDN 星形，1 Gbit/s、无随机丢包。运行时 `tc` 显示 Provider 两端各 99 µs，
+Requester 两端各 2 ms。每种布局各一次，Provider 的配置均为 `cpus=1`，PP 和 TP 各用
+两个 Provider。结果目录为 `/var/lib/spec259-t002/t003-wired32-{full,pp,rsa}-20261202`。
+
+2026-12-01 的七节点记录见 `d51f4e247:specs/259-minindn-qwen-partition-sweep/evidence/mini-ndn-0p1ms.md`。
+四轮暖态 Requester 的旧中位数是单 Provider 30.357 s、PP 44.105 s、TP 528.249 s。
+当时 TP 有 2/3 个有效样本，另一次没有接纳所需 rank。旧版关闭逐事件记录后的一次
+TP 复测为 247.508 s，仍产生逐次 ORT profile。历史的拓扑、输入与采样设置和本次有差异，
+旧数据用于展示历史量级。
+
+TP boot `2fa333822ec6461b8a69a04e6493d925` 四轮成功，原生 oracle 验证 128 个 token
+及前缀 64、128、192、256，全部进程非强制退出。Requester 启动至第四轮完成
+65.836 s（1.944 token/s），四个请求窗口为 16.459、15.947、16.074、16.451 s。
+预热 240.972 s。四轮中两 rank 报告 14,784 次跨 Provider `TENSOR_PARTIAL` 发布，
+对应 149,382,864 B 的 Data wire。该统计来自发送端的依赖发布，范围为推理阶段的 partial。
+
+单 Provider boot `1f2a097bfb3c4e409009e165c735e14f` 的四轮端到端墙钟为 21.593 s
+（5.928 token/s），四个请求窗口为 5.063、5.049、5.226、5.580 s，预热 176.127 s。
+该布局没有跨 Provider 依赖发布。
+
+PP boot `3e9fefa37bf14db3a3f2bc9994b981b2` 的四轮端到端墙钟为 26.921 s
+（4.755 token/s），四个请求窗口为 6.686、6.298、6.564、6.658 s，预热 174.622 s。
+两段间有 132 次 `PIPELINE` 依赖发布，共 2,590,944 B 的 Data wire。
+上述两种跨 Provider 字节统计分别对应 `TENSOR_PARTIAL` 和 `PIPELINE`，另有各 128 次
+`decode` 反馈发布。它们不包含链路上全部流量，例如 Interest、模型资产检索和控制消息。
+
+三种布局使用同一源图摘要
+`sha256:8eb17a80e52cbf79110c881ecf0fcaa5df36304792666e0a50381333f28a6ad5`，
+四轮独立模型校验和前缀检查均通过，128 个输出 token 逐个相同，实际进程全部非强制退出。
+本轮 TP 用时是单 Provider 的 3.05 倍、等分 PP 的 2.45 倍，同时约为旧 TP 中位数的
+1/8、旧单次无事件 trace TP 复测的 1/3.76。每种布局的原生统计、oracle 与清理回执均保留，
+退出后只回收该布局的 `cache/`。本轮使用已有全局安装，新编译的 T003 Worker 未参与。
+
+### 30 秒目标的传输边界
+
+复查同一 Linux boot 的 T002 trace，取暖轮中两个 rank 上同名 `TENSOR_PARTIAL` 的完整
+发收配对。下表是单条依赖的中位数，不把两 rank 的并发区间加成 Requester 墙钟。
+
+| 阶段 | 边数 | 输出就绪 → 开始发布 | 发布 | 发布结束 → 远端 future 就绪 | future 就绪 → Worker 接纳 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 预填充 | 112 | 0.177 ms | 13.251 ms | 25.780 ms | 0.470 ms |
+| 解码及状态收尾 | 3,584 | 0.118 ms | 1.484 ms | 1.768 ms | 0.309 ms |
+
+预填充在每 rank 记录约 840 次 Core Data 签名。解码 epoch 每 rank 只有 56 次 TP Data
+签名，示例为每个 4,096 B 张量带 lineage 和传输元数据后，封装进约 5.8 kB 的单个内联
+Data。签名清单可降低预填充分段的证书签名次数。对已单包的解码，仍需单次 ECDSA
+签名和验证，额外发清单会增加取包。现有整轮异步读取已使下游在产出前有待处理的
+Interest，曾实测逐步读取和仅提前一步均更慢。预取试验保留这一重叠：优先提前取得
+有签名的根清单，由通过验证的根索引驱动分段有界批读。根绑定、哈希和 deadline 均
+通过后再接纳 partial。若预填充和解码耗时仍无法合计达标，继续分解高频的签发后到远端
+future 就绪及下一步恢复，同时维持现有校验。
+
+Worker 入边索引和新增 Requester 计时字段的组合候选，在同一基线部署、同一已发布
+Repo 下完成诊断运行（boot `dc3c8c3d85454ddda36f0b3132b58de3`）。原生候选库为
+`a3a04f5a9c08e8b92b4d0f3a8f39a14b990ad484b74f4e713ee50b2aa9e34c55`，通过
+私有挂载命名空间提供给实际安装路径，未改全局安装。预热 278.345 s，四个请求窗口
+分别为 24.194、17.170、17.846、18.826 s，主指标 78.935 s，进程退出 79.018 s。
+四轮 oracle 通过，进程与 MiniNDN 非强制退出。单次诊断未观察到加速。原始回执见
+`/var/lib/spec259-t002/t003-wired32-rsa-20261202/index-smoke-*`，收尾后已回收重建 cache。
+
+同一全局库和固定输入的 P-256 诊断（boot `bf42d28f2add41348c2794c776957052`，配置
+`3c9cfe5082ad762a780116bf4991b18596441b36263a9ffe873884ddc7d0ae65`）完成四轮并通过
+`SPEC220_CPP_MODEL_REFERENCE_PASS`；四个请求窗口为 28.010、27.128、27.748、28.838 s，
+主指标 112.603 s，预热 259.881 s。两 rank 的每轮签名 CPU 中位数从 RSA
+1.587/1.605 s 降到 0.203/0.206 s，验证 CPU 从 0.680/0.688 s 增至 0.959/0.961 s。
+四轮解码及状态收尾的接收 `retryCount`，原 RSA 为 0，索引候选为 463，P-256 为 3,047。
+该计数也包含 `ServiceProvider` 以默认 500 ms 间隔进行的 `publication-refresh`。周期续订
+可能只是慢 epoch 的结果。下轮沿 Interest 到达 Producer、根发布、消费端收包三个边界
+区分续订、真实超时和排队。三组分别独立重启，单样本差异不能归因于签名算法或索引本身。
+P-256 回执见
+`/var/lib/spec259-t002/t003-wired32-ecdsa-20261202/ecdsa-screen-*`，非强制收尾后移除该轮
+可重建 cache，实际释放 3,875,987,456 B。
+
+Core exact-read 使用既有请求观察器额外记录 `core.exact-data.readiness-renewals`，仅在
+续订实际赢得当前 attempt 重试调度时计入，保持既有 `retryCount`、拥塞记账、重试预算
+和取消逻辑。`origin/KVCache@8027f6c6b` 使用相同续订触发原因，未单列计数。普通 Core
+构建通过。为补编目标在同一 `build/` 增加 `--with-tests`，`exact-data-wire` 构建通过。
+三个现有 exact-read 用例通过，其中续订退避用例新增计数断言，另外两项覆盖 Nack 和
+取消后晚包。两个清单用例通过，覆盖原始 Data 与摘要 Interest 及先接纳根后读取成员。
+本次用例覆盖 Core，生成端点的规划与真实 MiniNDN 自适应路径仍待实现和验证。
+
+### 生成清单的计划验证
+
+`scripts/build-safe.sh build --targets=ndnsf-distributed-inference,di-epoch-projection,DI_NativeRequester,multiturn-oracle`
+用时 7m28s。补齐 Provider、Authority 和原生组装程序后暂存候选。`origin/KVCache@8027f6c6b`
+未发现生成用分段清单入口，沿当前 Core 清单接口实现本版的紧凑流式端点绑定。
+
+`Spec182V3Placement/ProjectionBuilderDerivesApplicationInputAndDependencyReadiness` 通过，
+覆盖旧无状态传输、固定角色发布及已有的长生成预算。三 Provider 的
+`SharedTpPlanningUsesSignedAckAndReopensFixedSelections` 首次在 `/tmp/ndnsf-large-data` 的
+现有 root 所有目录上报 `Permission denied`，确认发生在旧夹具的固定角色发布、尚未进入
+新增模式断言。用普通用户专有目录设置 `NDNSF_REQUEST_LARGE_DATA_DIR` 后通过。新增
+断言使用 2,048 宽 FP32 partial，预填充两个 token 规划三段，单 token 解码规划两段，
+两类 Selection 重开后得到不同的表示名。两个支持新能力的 Provider 间启用清单，共四条
+依赖。连接旧能力 Provider 的八条依赖保持既有传输。较大解码的证据范围是规划与重开。
+
+### 双 Provider 生成清单实跑
+
+采用 R0 同一有线拓扑、RSA、CPU 与四轮 32 输入 / 32 输出，将 Waf 暂存的 Core、DI 库
+及其原生程序只读绑定到私有挂载命名空间的安装路径。核对实际 Requester 的映射 inode
+与暂存文件一致，安装清单和程序配套，全局安装仍为原版本。实跑 boot
+`205af1b0136c408fa271bb151d8c8f91` 完成，`SPEC220_CPP_MODEL_REFERENCE_PASS` 验证
+128 个 token 和四轮 64、128、192、256 前缀。两个 Provider 每轮各记录 56 份清单的
+证书签名和验签，并验证 1,064 个分段的整包哈希。四个暖态请求窗口分别为 30.528、
+29.082、29.062、30.816 s，Requester 至第四轮完成为 120.455 s。
+预热 233.175 s 单列，非强制收尾。
+
+该诊断样本 Provider 0 四轮记录 2,583 次续订，Provider 1 记录 2,620 次。续订与实际
+传输损失沿 Core 独立计数。保留形状规划及端到端正确性证据，当前样本未达到 30 秒。
+旧 65.836 s 样本用不同安装库。随后复用同一组程序和库摘要，只给两个 Provider 加
+`enable-segment-manifest: false`，重新启动 MiniNDN、Provider 与预热进程。实际
+`tc` 仍显示两 Provider 接入双向 99 µs，Requester 接入双向 2 ms。关闭组 boot
+`3fb0baa01f584d92937aa48d82a4f9b8` 的四轮墙钟为 121.877 s，独立 oracle 通过，
+清单计数如预期为零。开启离关闭约 1.17%，实际记录是一对样本。两次共用同一 Repo，
+后一组复用了本地已组装制品，因此预热时间从 233.175 s 降到 41.627 s，分别列记。
+四轮续订开启 5,203 次、关闭 5,496 次，拥塞丢失信号分别为 10 次和 0 次。
+每轮实测到约 650 次 Producer readiness 续订／rank。后续诊断先对两侧关键边分解
+输出就绪、发包到接纳、下一步恢复这三个区间。保留预取的重叠，单独验证有界预取窗口
+能否减少提前太多的 Interest 和调度开销。问询和认证顺序不变。
+原始回执位于 `/var/lib/spec259-t002/t003-wired32-rsa-20261202/manifest-{smoke,off}-*`。
+
+同一关闭组配置另跑 `--timing`，boot `280c9696d35e489ab89c20d12832a808`，四轮
+121.096 s、独立 oracle 通过、非强制收尾。三次安装产物摘要逐项相同。每个测量轮匹配
+两个 rank 合计 3,584 条解码/状态收尾依赖。四轮的逐边中位区间为：输出就绪到调用发布
+0.106–0.122 ms，发布调用 1.434–1.533 ms，发布返回到远端 future 就绪
+5.787–7.559 ms，future 就绪到 Worker 接纳 0.329–0.360 ms。第三段的 P95 为
+19.689–22.406 ms；旧负载的诊断样本中位约 1.768 ms。该段同时涵盖发送端 Face
+排队、转发、接收校验与 future 完成，下一次从真实发包和首次收包界定各段。该 trace
+与两次开关对照使用同一个本地组装缓存，仅保留该份可重用缓存供下一步测试。
+
+关闭清单配置的线速诊断 boot `9fc6666f83e047198613821bfca12a74` 以相同暂存库运行
+`cluster up --timing --debug --warmup-first-turn`。限制 `NDNSF_DI_DIAGNOSTIC_LOG_FILTER`
+为 `*=NONE:ndn_service_framework.ServiceProvider=TRACE:ndnsf.di.RuntimeEvidence=WARN`。
+在首个计时请求的 31.16 s 内，于两个 Provider 的真实 MiniNDN 接口运行
+`tcpdump -p -s 1016 --time-stamp-precision=nano ip and ((udp and port 6363) or (ip[6:2] & 0x1fff != 0))`，
+从 NDN Data 的确切名字匹配双方抓包、Core 提交及接收和 Worker 接纳，按 IP 标识关联
+同一接口的首/末分片。用运行前后的 realtime/monotonic 对采样校正时间，差值漂移 400 ns。
+两侧 tcpdump 均报告零捕获丢弃。首个暖轮的 3,584 条解码依赖中成功匹配 3,558 条，
+19 条重复或多包候选与 6 条 Core 关联不全的样本排除，另 1 条未同时命中两侧。
+
+| 单边解码依赖区间 | 中位 ms | P95 ms |
+| --- | ---: | ---: |
+| 输出就绪到 Face 提交返回 | 1.447 | 2.123 |
+| Face 提交返回到发送端首片 | 1.198 | 11.193 |
+| 发送端首片到末片 | 0.058 | 0.995 |
+| 发送端末片到接收端首片 | 0.815 | 14.743 |
+| 接收端首片到末片 | 0.065 | 1.146 |
+| 接收端末片到 Core Data 回调 | 0.218 | 0.816 |
+| Core Data 回调到 future 就绪 | 0.878 | 1.295 |
+| future 就绪到 Worker 接纳 | 0.328 | 2.900 |
+
+同安装候选、RSA 和四轮负载的 MTU 试跑（boot `914057c0ea4b4f7a8710060b3cc2de3d`）
+只把两条 Provider 接入链路的两端改为 9000，保留原 qdisc（99 µs）并关闭跟踪。
+到第二轮完成时，两个 Provider 的 IPv4 分片与重组计数均未增加。Requester 接入链路
+仍为 1500，路由节点仍有 536 个原包经分片发送。四轮由原 MTU 的 121.877 s 降到
+118.639 s（单对 2.7%）；独立 token / 状态校验通过，11 项进程回执均为正常退出。
+这次试跑保留原拓扑默认值。回执在同目录 `manifest-mtu-{links,down}.json` 和
+`manifest-mtu-oracle.log`。分片消失后 Provider 路径的总体耗时仍接近原运行，下一步
+用同一候选比较在途依赖数量与解码长尾。
+
+八步预取候选只更换 DI 库，SHA-256
+`3009a1b7d39e61a11cf103fc8b3b282488d00f737518b91b1f0e5500a188874e`。
+在密封步骤中按消费顺序提前发起至多八个具有可取消 partial 读取的步骤，并保留各步
+接纳、lineage 和终态清理。Waf 构建后，`di-epoch-projection` 的两项规划回归和
+`tp-tests` 的六项执行/缺片/取消/真实 Named Data 回归通过。实跑 boot
+`7a256e872b3344c597020c585221dc55`，与整轮预取对照 `3fb0baa01f584d92937aa48d82a4f9b8`
+共用配置、RSA、1500 MTU、四轮输入、同一暂存的其他组件及独立预热，均关闭跟踪和清单。
+
+| 预取方式 | Requester 四轮墙钟 | 每轮 token 间隔 P50 的中位 | 四轮周期续订 | 独立参考 / 清理 |
+| --- | ---: | ---: | ---: | --- |
+| 整轮 | 121.877 s | 790.51 ms | 5,496 | 通过 / 11 项正常退出 |
+| 八步 | 101.247 s | 642.94 ms | 40 | 通过 / 11 项正常退出 |
+
+单对墙钟缩短 16.9%。128 个输出 token 与独立模型一致，四轮 checkpoint 认证通过；
+本轮未比较 KV 张量数值。各回执为同目录 `bounded-prefetch-{up,down}.json`、
+`bounded-prefetch-artifacts.sha256` 和 `bounded-prefetch-oracle.log`。两 rank 的进程仍各有
+约 75 个线程，实测亲和掩码为主机全部 6 个 CPU。本组用于选候选，尚需正式的同资源配对。
+
+同一 DI 库另通过非 Qwen C++ 回归。`spec242-hybrid-cut-tests` 的三个聚焦用例执行真实
+FP32 多端口 ORT、混合图切分与原图数值比较，以及 V2 SUM 多成员归约，共 260 条断言。
+`di-core-assignment` 的 `Spec175NativeTinyOnnxI02TwoProviderEpochCoordinator` 在两个实际
+Provider 上运行微型 ONNX 生成模型，共 32 条断言，检查四个 token 事件、两端版本化状态
+提交/读取和回收。这些回归覆盖非 Qwen 的通用执行与状态边界。八步预取的实际跨包调度
+仍由上述 Qwen MiniNDN 样本验证。
+
+同一八步候选开启清单（两个 Provider 删除 `enable-segment-manifest=false`，其余配置相同），
+boot `2d8e0d053f1c4213a74244d00f5e9a57`。四轮主指标 58.947 s（2.17 token/s），
+token 间隔每轮 P50 的中位为 371.66 ms。周期续订共 14 次。每 rank 四轮签名清单 224 份，
+核对 4,256 个分段哈希。128 个 token 与独立参考一致，四轮 checkpoint 认证通过，
+11 项退出均正常。回执前缀为 `bounded-prefetch-manifest-`。
+
+由两 rank 的统计按完整 Data 名字配对，开启/关闭分别各有 448 条预填充、14,336 条解码
+或收尾依赖。开启后，预填充发布的中位耗时由 16.187 降至 5.453 ms，发布返回至接收
+future 就绪由 34.735 降至 13.346 ms。解码 Data 的中位 wire 大小均为 5,780 B，发布
+耗时也接近（1.383 / 1.367 ms），发布返回至 future 就绪的 P95 由 16.558 降至
+3.198 ms。此试跑记录了解码长尾差异，复测前不把差异归因于单包传输格式。
+
+原安装版（DI SHA-256 `eb7b0f65797085a5d2c6162c145386b4c03a729789e079f3a2f4404f41864c27`）
+随后复测同拓扑、RSA 与四轮负载，boot `e91877cb4b3a42428c1afbfc8898fd05`，主指标
+64.934 s，11 项进程均正常退出。原安装 oracle 停在预热 Requester 的命名空间计数，
+使用与候选相同的暂存 oracle 重新读取这个 boot 的回执后通过 128 token 和 checkpoint
+认证。原失败与补验分别见 `refrozen-global-oracle.err`、`refrozen-global-oracle-stage.log`。
+候选比此单次原版复测快 9.22%。30 秒目标与至少 10% 的七对中位数仍待验证。
+
+取包池上限改为八步窗口的最宽贡献加窗口外读取。Waf 产物 DI SHA-256
+`a4731dcbfd7c38c21560d696008df9de4268b27b1e49609e5f183e9ff54969d9`；六项 `tp-tests`
+（含双远端贡献和独立 feedback 的容量回归）与两项 `di-epoch-projection` 均通过。保持
+上一组开启清单的配置及其他安装组件，boot `3ad0e05d647a47b79ff14de4aea5f231` 四轮
+59.562 s，token 间隔每轮 P50 的中位为 383.07 ms。两 rank 持有实际计时请求期间的
+线程数为 28 / 27，上一候选计时期间约为 76 / 75。采样一同核对了实际加载的 DI 库
+inode。线程数量大幅下降，单对墙钟仍接近原 58.947 s。启动回执内的 11 项进程均正常
+退出；外层脚本在退出后报语法错误，按同一个已停止 boot 单独执行独立 oracle，128 个
+token 和四轮 checkpoint 认证通过。回执前缀是 `bounded-prefetch-workers-`。
+
+为下一次签名策略复测回收两个已被替代的 Waf 暂存安装 `candidate-index` 和 `install`。
+核对目录仅含安装输出、无进程或挂载引用后移除，文件系统可用空间增加 708,116,480 B。
+保留已安装基线、当前暂存候选、两次运行的统计和 oracle 回执。
+
+P-256 试跑首次使用同一物理缓存根，boot `e91a01693915489c9d82d67c67edc03a`。两个部署
+的拓扑、放置、模型入口、tokenizer、四轮输入一致，生成选项仅 `generationId` 不同。原生
+准备路径为两套配置生成了不同缓存标识。两套缓存和其他运行数据触发
+`STORAGE_BUDGET_EXCEEDED:8736250314`，停止于预热，计时 Requester 未启动，10 项进程
+均正常退出。两组停止后，把本轮准备出的两个 P-256 条目移回 P-256 自己的缓存根，回收
+未被任何进程使用的两个 RSA 组装缓存条目，增加 3,876,151,296 B 可用空间。基线原始
+模型、Repo、安装制品及回执保留。复测使用 P-256 原配置和原 8 GiB 预算。
+
+隔离缓存后 P-256 复测 boot `f477352b66564d179de1a32477fbf553`，同一 `a4731dcb` DI
+制品，NAC 解密仍使用 RSA。四轮 55.491 s（2.307 token/s），相对同候选的 RSA 配置
+59.562 s 缩短 6.83%。两 rank 每轮 Data 签名 CPU 的中位分别从 1.010/1.028 s 降为
+0.130/0.132 s，验证 CPU 从 0.480/0.479 s 增至 0.588/0.583 s。独立模型的 128 个 token
+和四轮 checkpoint 认证通过，11 项进程均正常退出。回执前缀为
+`bounded-prefetch-workers-ecdsa-isolated-`。本组衡量签名配置，正式性能比较的两份安装
+产物须复用同一签名配置。
+
+两次各按完整 Data 名字匹配 14,336 条解码/收尾依赖。发布时段中位由 1.380 ms 降至
+0.868 ms，发布返回至远端 future 就绪的中位为 1.989 / 2.069 ms，P95 为
+3.214 / 3.305 ms（RSA / P-256）。这次节省集中在发布阶段，后段传输时延仍在。
+
+原安装版随后以同一 P-256 配置、同一已组装缓存和同一独立预热入口复测，boot
+`1e8d8978767b4dd9adc2a7c62211066b`，主指标 59.912 s。与候选共用暂存独立 oracle，
+128 个 token、四轮 checkpoint 认证及 11 项正常退出均通过。原版回执前缀为
+`refrozen-global-ecdsa-`。这组相同签名配置的单对改善 7.38%，仍待满足 SC-003 和 30 秒目标。
+
+P-256 八步候选的四接口诊断 boot `c0cdcec08d4b4ddab2fd8ea343fd5eee` 保持同一拓扑和
+产物，在计时 Requester 开始后采样 21.14 s。两个 Provider 和 Router 两侧各自采集 NDN
+Data，四接口均无内核采样丢弃。两侧保持同内核单调时钟校准，采样前后偏移差为 525 ns。
+首个计时轮的 3,584 条解码和收尾依赖用完整 Data 名字关联，匹配 3,583 条，排除一条时间
+次序异常。下表以各接口首片为界，入站回调从接收端末片起算。
+
+| 单边区间 | P50 ms | P95 ms |
+| --- | ---: | ---: |
+| Face 返回到发送 Provider 接口 | 0.511 | 1.173 |
+| 发送 Provider 接口到 Router 入站接口 | 0.002 | 0.006 |
+| Router 入站接口到出站接口 | 0.522 | 1.180 |
+| Router 出站接口到接收 Provider 接口 | 0.002 | 0.004 |
+| 接收 Provider 末片到 Core 回调 | 0.145 | 0.548 |
+| Core 回调到 future 就绪 | 0.924 | 1.421 |
+| future 就绪到 Worker 接纳 | 0.311 | 1.469 |
+
+发送端和 Router 的接口采样可能已在出口 qdisc 之后，跨接口区间不能用来推断网络传播
+时延。当前记录把发送端、Router 和接收回调后的耗时区分开。诊断墙钟为 62.688 s，独立
+128 token 校验及 checkpoint 认证通过，11 项进程均正常退出。原始回执前缀
+`p256-fourhop-`，抓包仅用于诊断，不进入性能配对。
+
+`cluster up --cpu-placement` 复用既有 MiniNDN 启动绑定和回执，部署配置测试 949 项通过。
+从专用环境离线构建的 Ops wheel SHA-256 为
+`b65138e1fbd966a056f142c03e29fe04bdbc401859597ca88f095db910c524fc`。检查包内 console
+entry point 并在独立前缀安装，从 `/` 执行安装后的命令。实跑 boot
+`01e6b51108e3401d9e2964432d46b0b1` 使用同一 P-256 原生候选，实际绑定两个 Provider
+分别为 CPU `0,1` 和 `2,3`，Router NFD 为 `4`，其余三个 NFD 为 `5`，独立预热和
+计时 Requester 都为 `4,5`。实际掩码随 state 的 `launches` 项记录。
+四轮用时 64.525 s，128 token、四轮 checkpoint 认证和 11 项正常退出均通过。之前未绑核
+样本为 55.491 s。这组分配没有作为加速方案采用。回执和输入摘要前缀为 `p256-affinity-`。
+两 rank 的每轮归约等待中位从 4.457/4.539 s 增至 5.447/5.406 s，ORT 时段中位从
+2.112/3.440 s 增至 2.235/3.746 s。该布局的退化同时出现在计算和依赖等待阶段。
+
+复核 DSH 交接中的矩阵准备问题。按实际模型配置的 16 个 query heads、8 个 KV heads、
+3072 个 FFN 通道和 INT4 对齐要求，R1 的 3:1 可按 12/4 query heads、6/2 KV heads、
+2304/768 FFN 通道配置。R2 四等分每 rank 为 4 query heads、2 KV heads、768 FFN 通道。
+用冻结 recipe 的 `files.canonicalGraph`、`files.canonicalWeights` 和生成选项调用已有
+`apply_pipeline_layout`，R2 生成四个不同的 source-bound rank 标识和每侧 56 个状态绑定。
+三个 C++ 切片检查及三个带源图的加权/多 rank Hybrid 原生回归通过。它们验证切片规则
+和合并边界，R1/R2 的实际角色制品和安装版 MiniNDN 复测仍待闭合。回执见
+`/tmp/ndnsf-spec259-warmup/t003-partition-{shape,oracle}-preflight.log`。
+
+ASAN/UBSAN 链接前，核对上一版 `candidate-prefetch` 无打开文件或挂载引用，且原 58.947 s
+运行与候选摘要、独立 oracle 均已有回执后，回收这个已被替代的临时安装，释放
+330,493,952 B。当前运行候选、基准安装、实验回执和两个 Waf 构建树均保留。
+
+`WAFLOCK=.lock-waf_build_asan ./waf build -j4 --targets=tp-tests-asan` 在保留的
+`build-ASAN-UBSAN` 成功，耗时 11m55.460s。核对 `tp-tests-asan` 链接 ASAN、UBSAN 及
+同构建树的 DI 和 Core。使用 `halt_on_error=1` 运行容量计算、双 rank epoch、多贡献
+恢复、晚到 partial、超时、单次结算取消和真实 Named Data 七个用例，共 90 条断言通过。
+构建、链接和测试回执见 `/tmp/ndnsf-spec259-warmup/t003-asan-worker-{build,linkage,tests}.log`。
+
+四个已结束诊断的八份 Provider trace 文本改存同目录 `.log.zst`。逐份解压核对原始
+SHA-256 后回收明文副本，实测增加 1,692,721,152 B 可用空间。原名、压缩名和摘要见
+`/var/lib/spec259-t002/t003-closed-trace-log-archives-20261202.jsonl`，可按原名无损恢复。
+
+TCP 诊断首次在 MiniNDN 节点启动前被 `_host_preflight` 拒绝。它把未使用的配置额度当成
+需要预留的磁盘空间，报 `insufficient free capacity for the declared storage budget`；无新
+boot。核对 `origin/KVCache@8027f6c6b` 后修复当前预检，MiniNDN 剩余空间不足只向 stderr
+发提醒，实际占用仍由 `_check_budget` 检查。回归同时断言提醒放行与实际超额拒绝，四项
+聚焦部署测试通过。复测保持 8 GiB 配置额度，候选、负载与拓扑继续复用。
+
+复测 boot `2c8fd61f23f74fe6a1bb7c53b59954b5`。两份 wheel 内容核对证明诊断包仅将
+MiniNDN 邻接 Face URI 改为 TCP。`routes.json` 中六条实际 Face 均为 TCP。四轮墙钟
+56.720 s，token 间隔每轮 P50 的中位为 355.25 ms；同 P-256 候选的 UDP 记录分别为
+55.491 s 和 351.90 ms。两组均通过 128 token 独立校验、四轮 checkpoint 认证和 11 项
+正常退出。诊断结束后暂存 Ops 恢复 UDP，保留磁盘预检提醒。回执前缀为 `p256-tcp-retry-`。
+
+角色绑定索引在 Selection 内复用依赖 ID 和旧 keyScope 的查找表。生成每个 epoch 时
+只派生需要的端点列表，并用已经生成的对象前缀派生清单名。14 项原生聚焦测试通过，覆盖
+紧凑端点、名称合约、共享 TP 绑定、超时取消和 Hybrid。候选 DI SHA-256
+`c2acaafb12b2fcb1877aee2c6aed65af88da1803a360433ed5ba2037059f8b72`。
+
+同配置 P-256/UDP 四轮先跑索引候选 boot `9c7295f7eae944e08eca084d31dfbd52`，再跑
+上一候选 boot `36ab6806fe4141d6bf0f970c490d7433`。按启动回执的统一
+`requester.wall_seconds` 取 54.648 / 55.010 s。
+两 rank 每轮 `epoch-role-factory-decode` CPU 中位分别由 0.599/0.563 s 降至
+0.444/0.414 s。两组均通过独立 128 token 校验、四轮 checkpoint 认证和 11 项正常退出。
+回执前缀为 `p256-role-index-` 和 `p256-role-index-control-`。本轮实测支持角色绑定 CPU
+开销下降，整轮收益约 0.4 s，正式配对和 30 秒目标仍待验证。
+
+索引改动用现有 ASAN/UBSAN 构建树验证。链接核对确认两个测试程序使用同一构建树的
+DI 和 Core。`di-epoch-projection` 的 4 个端点、命名与共享绑定用例通过 1,845 条断言，
+`tp-tests-asan` 的 7 个执行和生命周期用例通过 90 条断言，无 sanitizer 错误。日志见
+`/tmp/ndnsf-spec259-warmup/t003-role-index-asan-tests.log` 和
+`/tmp/ndnsf-spec259-warmup/t003-role-index-worker-asan.log`。
+
+完整四轮诊断 118.786 s、独立 oracle 通过，原始数据在
+`/var/lib/spec259-t002/t003-wired32-rsa-20261202/manifest-wire-*`。发送前的 Face/NFD
+路径和跨节点转发分别出现长尾。随后用同一制品、配置和留存的缓存试验，把两 Provider
+接入线的四个 veth 端点 MTU 从 1,500 改为 9,000，保留原有 qdisc 和原始验收输入；该轮
+单独检验 IP 分片是否是主要影响因素。
 
 ## T001 同一 Controller 授权的布局切换
 
@@ -2214,3 +2804,2996 @@ not ready`，流程在 `CHILD_EXIT:provider-0:2` 停止。端到端 124.732 s，
 | 测试与 oracle | 34 项 C++、36 项准备器测试、历史策略入口等值检查、四种布局的独立输出 oracle 和两条安装版拒绝路径。 |
 | 构建/安装闭包 | Waf 安装 Hybrid profile 和拓扑，安装脚本公开入口，已装准备器验证文件摘要并启动。 |
 | 迁移与证据 | 旧 PP/单角色默认行为、显式 rank 分配以及旧角色权限边界均已覆盖，损坏的旧测试二进制不计入结果。 |
+
+## T003 已停止部署的存储回收
+
+核对部署锁、进程映射、挂载和配置路径后，删除 15 个已停止实验的 Repo payload、
+四个历史 Provider 缓存和四个过时 wheel 目录，共 23 个目录、15,277 个文件。
+文件系统可用空间由 2,575,867,904 B 增至 28,253,319,168 B（净增 23.91 GiB）。
+回收回执位于 `/var/lib/spec259-t002/t003-closed-deployment-cleanup-20261202.jsonl`。
+保留原始模型、历史配置及结果、Repo 索引和清单，以及当前基线 `run` 和 P-256 复测
+目录的完整材料。被清理的历史部署重跑前须按原配置重新准备和发布；原签名包的逐字节
+复放需要当时的 payload。
+
+## T003 Provider 线程采样
+
+在 P-256 四轮诊断 boot `43f2098c96ff447a9cc6ff8f76e4ab52` 中，两个 Provider
+允许的 CPU 为 `0-5`。每秒采样一次 `/proc/<pid>/task`、等待状态和调度计时。
+首次观测各 13 个线程；预热和计时区间的峰值为 28 / 27。多数线程采样时在 futex
+等待，CPU 时间集中在少量线程上。这个结果尚未达到每个 Provider 的分配核数上限。
+线程采样和各阶段回执位于 P-256 复测目录的 `p256-role-overlap-*`。
+
+该候选把纯端点绑定提前到既有计算等待期间。四轮独立 token 参考及 checkpoint 认证
+通过，11 个进程均正常退出。Requester 退出计时 86.977 s，现有候选同字段为 54.648 s。
+157 项原生投影测试的隔离复跑与本次计时部分重叠，本次数据只用于线程诊断。
+端点提前绑定未进入候选源码，暂存安装已回收（额外 330,887,168 B）；保留其摘要、
+工作负载、线程样本和独立参考回执。后续线程预算以保留的角色索引候选为起点。
+
+依赖等待池在收到实际工作前不创建线程，按并发等待需求扩展到原上限。
+`origin/KVCache@8027f6c6b` 同一路径仍固定创建四个线程。Waf 正常构建加三项等待池、
+两项协调器取消、两项 TP 推进与取消检查通过。等待池和协调器的五项检查在
+`build-ASAN-UBSAN` 中复跑通过，DI 链接 `libasan.so.5` 和 `libubsan.so.1`。
+用相同 P-256 配置
+`3c9cfe5082ad762a780116bf4991b18596441b36263a9ffe873884ddc7d0ae65` 和独立预热
+顺序运行，Requester 计时到第四轮完成。按需等待版的 DI SHA-256 为
+`61dc92f99ed118c56754d37b52257f636e27bc2b1b062ada766902792e5a2e62`。
+
+| 等待池 | boot | 两 Provider 线程峰值 | 四轮用时 |
+| --- | --- | --- | --- |
+| 按需创建 | `db94e9ae53524cfc801a9f4a9ef79230` | 25 / 24 | 93.821 s |
+| 固定创建 | `89c6e4421db6452fa9dad47e11f02168` | 28 / 27 | 92.081 s |
+
+两组均通过 128 token 独立参考、四轮 checkpoint 认证及 11 项非强制退出检查。
+回执和每秒线程样本见 P-256 复测目录 `p256-demand-wait-*`。按需版各少三个线程，
+这一对的用时相差 1.89%。两组在第四轮的 manifest 等待都高于之前最快样本，累计量
+有并行重叠，不能作为关键路径时间相加。线程预算和正式性能门均未通过。
+本对未设置 actor 亲和，每个进程继承 `0-5`。配置的 `actor.resources.cpus=1`
+用于 Ops 资源核对，未把进程限制在一个 CPU 上。
+
+### Face 根包就绪通知
+
+Core 在精确读取完成或有签名清单的根包就绪后通知 DI。Face 回调投递处理任务，
+DI 工作线程负责解码、执行绑定验证和张量重建。预取窗口限制未完成的根包读取数，
+根包和分段继续经过原验证路径。正常 Waf 构建通过 10 项 Core/DI 检查，覆盖首读顺序、
+129 个分段的签名清单、内联单包、取消和工作退出后排空。
+
+同一 P-256 配置顺序运行新版、上一版与新版，各自单独预热。
+
+| 取包处理 | boot | 两 Provider 线程峰值 | 四轮用时 |
+| --- | --- | --- | --- |
+| 根包就绪后入队 | `c1dae7e325184de8829a8ee9caa90236` | 16 / 16 | 56.687 s |
+| 线程池内等待根包 | `41d16867970d4f3d9585693d55fb51fe` | 25 / 24 | 94.106 s |
+| 根包就绪后入队 | `194d8ed4cf4b4bf79a8199e42b0432a6` | 16 / 16 | 65.347 s |
+
+三组均通过 128 token 独立参考、各轮 checkpoint 与 11 个进程非强制退出验证。
+首组与相邻对照的 Provider CPU 时间接近，逐轮的归约输入等待中位数从 11.40 / 11.35 s
+降到 4.59 / 4.71 s。前一次历史样本按启动回执低至 54.648 s，因此这三组用于诊断，
+仍需正式配对控制跨运行变化。回执位于同一目录的 `p256-face-ready-*`。
+这三组的就绪执行者属于各自的请求。
+
+随后将就绪处理移到 Provider runtime 共享的单线程有界池。Face 的完成回调只入队，
+请求取消只撤销自身的待取根包和等待自身已入队的工作。正常 Waf 构建的 10 项检查
+通过，两个请求先完成并发首读，再验证排空第一个请求后另一个仍能重用同一执行者。
+同一组检查在 `build-ASAN-UBSAN` 中复跑通过。DI 库有 ASan/UBSan 插桩，
+该构建的 Core 库未插桩。
+共享池候选 boot `ab941d54af864ca19832f16c2e08053e` 的 DI SHA-256 为
+`683e22183efa72c6a6322cbbfae162bf87ad78fd56dd1905bd7339cd54aebd2d`，与
+Face 根包通知候选使用相同 Core 摘要 `f21450e2d990d8d6c02bcd2de56ca2f23dd97ab4f78cbd9da9336e02845cb614`。
+四轮 128 token、checkpoint 和 11 项非强制退出通过，采样峰值 16 / 16，耗时
+95.943 s。与逐请求版最近一次 65.347 s 相比，两个 rank 的接收对象数、Interest 数和
+重传数分别一致，归约输入等待的四轮中位由 5.49 / 5.55 s 增至 10.78 / 10.87 s。
+本次保留真实时延波动，线程峰值仍在预算之上。回执前缀为 `p256-shared-ready-`。
+
+### Core 工作线程按需启动
+
+`BoundedWorkerPool` 保留配置线程上限，根据活跃工作和队列占用启动线程。
+Provider 的 handler、ACK、取包和 DI 就绪处理沿用自己的队列。应用任务仍在工作线程执行。
+DI 就绪任务由请求计数并排空，工作线程不持有共享池的所有权。
+由于 Core 对象布局改变，使用 Waf 重建并暂存 Controller、Repo、Authority、Provider、
+Requester、oracle、组装 Worker 和两份动态库。12 项聚焦检查通过，含无空载线程、
+并发首读、共享池复用、关闭和认证分段。候选的 Core 摘要为
+`3daf69a9a3f707c583ccbde5b8ec76b994f1f6d42306527c4c3fa9e1bbda17d5`，
+DI 摘要为 `1607b56ec282dce225f69656396469400c4538217e88b6c34fd93ed493c265ba`。
+
+沿同一 P-256 配置，按需版和上一版顺序运行，每组均先独立预热。
+
+| Core 池 | boot | 每个 Provider 首次采样 / 峰值 | 四轮用时 |
+| --- | --- | --- | --- |
+| 按需 | `350b595e81a54f218c6ce33c9d31c653` | 5 / 12 | 88.061 s |
+| 预启动 | `9ccb6530c94a4921bb384fd7cc292bc9` | 13 / 16 | 90.034 s |
+
+两组均通过 128 token、checkpoint 与 11 个进程的非强制退出检查。按秒采样的
+峰值各减少四个线程，用时相差 2.19%。这是一组诊断对照，线程预算和正式性能门
+尚未通过。回执前缀为 `p256-demand-core-`。
+
+### 合并资源采样后的 Provider 线程归属
+
+`NativeProviderTelemetryCollector` 的同一个线程负责采样和缓存发布。6 项聚焦
+检查通过。沿用上表按需版 Core，在同一配置的安装版双 Provider CPU TP 1:1
+暖态实跑中，首次采样各为 4 个线程，峰值各为 11。四轮 128 token 通过独立参考，
+checkpoint 为 VERIFIED，11 个进程非强制退出。从计时 Requester 启动至第四轮完成
+为 65.792 s。boot 为 `abb21336540543179415381ce2e88f40`，DI SHA-256 为
+`cfb52463662b16efae41cc4bfdda1589c98b58083346fbfec1073b8509148efa`。
+配置文件 SHA-256 为
+`3c9cfe5082ad762a780116bf4991b18596441b36263a9ffe873884ddc7d0ae65`。
+该组按秒采样、未指定 CPU 亲和，两个 Provider 均继承宿主 `0-5` 掩码，
+而部署声明各 1 vCPU（允许共享）。线程与性能门仍待验证。回执前缀为
+`p256-single-telemetry-`。
+
+同产物另跑计时请求，在进入解码约 8 秒后对 Provider-0 做一次 GDB 栈采样。
+11 个线程分别为 Face 主线程、role 计算 worker、依赖等待调度器、停在
+role result KV 完成路径的协调线程、遥测、Core 串行 NAC-ABE 发布队列、OpenABE
+执行者、以及 4 个 `BoundedWorkerPool` worker。按 TID 对照 1 Hz 采样，KV 完成
+路径所在 TID 从预热出现并贯穿四轮。`NativeEpochCoordinator` 通过同步 runtime
+入口在现有调用线程执行该完成逻辑，不能把这一栈帧计为独立创建的 KV 线程。
+优化后的栈无法辨认 4 个 worker 的具体池实例。未见额外的 ORT worker。
+此次诊断正常退出，boot 为
+`0fedb354cd5643d08a37eca8609dd2b2`。首次诊断在请求刚启动时附加，
+随后出现 ACK_CLOSED / DI_NATIVE_NO_FEASIBLE_CANDIDATE，未完成计时请求。
+两次 GDB 诊断均排除出性能比较。原始归属快照为同一目录的
+`p256-thread-owner-warm-provider-0.backtrace`。
+
+该快照中的 Core 串行发布队列从进程首次采样起一直存在，在整个样本内无 CPU
+时间增量。沿 Provider、Requester 初始化和关闭查到两个成员的创建和销毁，
+现行代码和 `origin/KVCache@8027f6c6b` 都没有向它们投递生产任务。
+移除两个私有成员及 shutdown 调用，保留现有 NAC-ABE publish 路径。
+独立只读审查核对了生产入口、wire、测试、构建和迁移，发现
+`SerializedWorkerQueue` 属于已安装 SDK。已恢复其公开类型、日志符号和单测，
+复审通过四处私有成员及关闭调用的删除。Core 对象布局改变，需成套重建，由已安装
+双 Provider 运行验证线程差异和模型输出。
+
+采样合并版四轮的 `role-step-dependency-wait` 累计为 20.876 / 21.207 s，
+线程 CPU 为 0.28 / 0.37 s。这是两个 rank 各自的等待，不能把两列相加当墙钟。
+`onnx-run-envelope` 线程 CPU 为 8.351 / 13.867 s，`role-adapter` 自占
+线程 CPU 为 5.553 / 5.775 s。下一次同时盯住等待和角色内热路径。
+`ProviderRoleWorker::runSealedSteps` 为每个子图复制包含输入 TensorBundle 的
+上下文，`NativeEntryRunner::run` 再复制并清空其中的输入 map 后绑定实际 graph
+输入。沿当前调用链核对这些本地复制的成本，保留原有 slot 绑定、状态和数值校验。
+
+### 移除未使用的 Core 加密发布队列
+
+源码基线为 `24e5f1183`，在其 T003 工作区增量上，按 ABI 闭包使用同一 Waf
+`build/` 并行度 4 重编 Core、DI 和本轮所有原生程序，用时 419.996 s。独立暂存
+成功。符号检查确认 Core 仍导出 `SerializedWorkerQueue::ndn_cxx_getLogger()`。
+测试加载该暂存的 Core 和 DI。清单根包顺序与读取销毁 2 项、有界取包和共享/取消
+10 项、资源采样与遥测 6 项通过。129 次重复读取探针没有新增 task ID。
+首次聚焦调用错误地把不同层级的 Boost 选择器拼接；第二次通配 129 次探针时缺少
+它要求的 `NDNSF_DI_PREFETCH_REUSE_PROBE`。拆开选择器并显式启用探针后，18 项
+全部通过。日志分别为 `t003-remove-unused-queues-tests{,-corrected,-final}.log`。
+
+同一 P-256 配置运行双 Provider Qwen3-0.6B INT4 CPU TP 1:1。boot 为
+`4ba88bea29904dfcac3b6a8a96d6d953`。Core / DI SHA-256 分别为
+`58b63388422ec80531d8d6da019daaae40cc7a122025390ff5b1ab43916d2870` 和
+`5dca5f0bd9074be80acd3fb9c4ca6b6c6cdb27082acb3488e22036717b3212e5`。
+四轮 128 token 独立参考通过，checkpoint VERIFIED，11 个进程非强制正常退出。
+每个 Provider 首次采样从 4 降到 3，计时峰值仍为 11。新候选两端在计时前
+20.2 / 8.1 s 又各出现一个工作线程，贯穿计时阶段。计时从 Requester 进程启动至
+第四轮完成为 99.764 s，上一候选诊断样本为 65.792 s。两次均继承宿主 `0-5`，
+并且没有做匹配组，保留波动并继续定位额外线程。回执前缀为
+`p256-remove-unused-queues-`。
+
+同产物做一次独立归属诊断，boot 为 `1bd0f57dbffc476582964cc7b84cff36`。
+Provider-0 快照有 10 个线程，Provider-1 有 11 个。两端都已无串行 NAC-ABE 发布
+队列。Provider-1 比 Provider-0 多一条 `DependencyWaitScheduler::workerLoop`，
+两端其余线程归属一致。深栈还确认 Provider-1 的 KV 完成路径在既有
+`NativeEpochCoordinator` 所在 Core handler worker。诊断通过独立参考且各进程
+正常退出，不纳入性能比较。两份栈的前缀为 `p256-thread-owner-after-removal-`。
+
+当前按需扩容规则使用活跃等待数和队列深度。等待结束后，`finish` 在回调返回后
+才减少活跃等待数。生产回调会把 role 交回计算队列，此时 role 可能已经提交下一
+次等待，旧等待仍暂占名额。固定 4 worker 的 KVCache 分支没有按需决策。
+本次确认了多起的是等待线程。用受控的连续等待和同时等待用例区分交接扩容和
+真正的并行需求，再更改调度计数。
+
+### 连续等待的交接复用
+
+`DependencyWaitSchedulerReusesWaiterAcrossCompletionHandoff` 在首个等待的回调
+尚未返回时提交下一次等待。原实现确定性失败，worker 数为 2，预期 1。修复在
+`finish` 进入回调前释放活跃等待名额，原 job 仍在 `m_jobs` 中保留重复拒绝及
+drain 所有权。实际同时等待、队列溢出、取消、超时、关闭继续走原状态机。
+独立静态复审通过。普通 Waf 增量 build 用时 9.633 s，使用同一 Core 及角色应用，
+单独暂存 DI 库，9 项聚焦检查通过。测试记录为
+`t003-wait-handoff-{red-test,tests}.log`。
+
+双 Provider CPU TP 1:1 四轮 128 token 通过独立参考，checkpoint VERIFIED，
+11 个进程正常退出。每个 Provider 首次采样 3 个线程、计时峰值 10 个。上一候选
+同配置峰值各 11 个。仍继承宿主 `0-5`，从计时 Requester 启动至第四轮结束
+为 95.336 s。该组用于验证交接及诊断线程数，显式 vCPU 预算和正式延迟门未过。
+boot `75178cbd4ce640e99b79405d463874b0`，DI SHA-256
+`aa22dcab6d810395b9c1b07c277cef40b9954b24b4cde0a3c1164bcf3ac82f95`，
+Core 和配置文件同上。回执前缀为 `p256-wait-handoff-`。
+
+### 完整张量通知与应用续跑
+
+普通 Waf 成套构建用时 290.902 s，并行度 4。通知接口的返回对象和 DI worker
+实例布局改变，暂存同一构建的 DI/Core、所有运行程序和 SDK。三组 C++ 目标实际
+加载暂存库，共 17 项聚焦检查通过。覆盖真实签名传输的早到与晚注册、验证失败，
+以及一个应用线程的按 slot 续跑、满队列、仅 guard 撤销、绝对期限与迟到包。
+独立静态复审核对 transport、worker 所有权、旧调用路径、停止和安装闭包。
+guard 检查使用应用线程，长算子和准备任务会推迟检测，现有执行与提交检查保留。
+
+安装版双 Provider CPU TP 1:1 跑完四轮 128 token，独立未切分模型参考通过，
+checkpoint VERIFIED，11 个进程正常退出。两 Provider 的计时采样峰值为 9 / 9，
+上一个候选为 10 / 10。本轮首次采样为 4 / 4，实际掩码仍为宿主 `0-5`。
+计时阶段分别有 6,173 / 6,214 次事件续跑，旧 `role-step-dependency-wait` 为 0 次。
+该事件计数包含挂起至应用恢复，不能用其累计时长代换单线程 CPU 或两 rank
+的关键路径并集。Requester 启动到第四轮结束为 99.327 s，性能门仍待验收。
+boot 为 `54645f156a5944b0ae6ee1d3fa48e148`，DI SHA-256 为
+`1e4e9c42f1edfac615a538418e981c34b2bdc08ce707f8fd477b286244b59870`，
+Core 和 P-256 配置文件同上。回执前缀为 `p256-event-wait-`。
+
+按原始 Data 名跨 rank 配对，仅计解码 partial。每个接收端匹配 7,168 个对象，每个
+对象一个 Interest，无重传。事件版从生产者发布结束到接收端组装完成的中位为
+4.379 / 4.315 ms，P95 为 16.802 / 17.056 ms。组装完成到 role 接纳的中位仅为
+0.275 / 0.292 ms，上一候选为 0.285 / 0.301 ms。该组逐对象统计不等于跨 rank
+关键路径总时长。进一步缩短延迟应先分辨发布结束至可用之间的转发、Face 排队和
+认证重组耗时，再选择共享路径上的下一项优化。
+
+固定 `build-ASAN-UBSAN/` 用并行度 2 重建，用时 920.571 s。DI 库和
+`tp-tests-asan` 有 ASan/UBSan 插桩，加载的 Core 库未插桩。续跑、超时与真实
+Named Data 3 项通过。取包测试程序首次在进入用例前退出 139，未直接链接 ASan
+运行库。对同一产物预载 GCC 的 ASan 运行库后，双读就绪、取消、验证失败和
+任务排空 4 项通过。日志为 `t003-event-wait-asan-{role,transport,transport-preloaded}.log`。
+
+### 分段成员完成通知
+
+Core 在已认证成员批次结果落定后通知 DI。DI 校验根包并启动已授权成员读取后交还
+共享处理线程，保留同一在途额度，成员完成后再排队重组。单 worker 回归扣住一个
+真实签名成员，验证同一 worker 能处理后续任务，超额读取被拒，取消与迟到 Data
+只完成一次。普通 Waf 成套构建用时 313.162 s，并行度 4，17 项聚焦检查通过。
+
+P-256 配置下的安装版双 Provider CPU TP 实跑完成四轮各 32 token。独立参考校验通过，
+prefix 为 64 / 128 / 192 / 256，checkpoint VERIFIED，11 个进程非强制退出。两 rank
+各有 224 次成员批次挂起和 4,256 个 hash 校验通过的成员。下面的阶段时长分别累计两端
+的线程占用区间，不能相加作为整次请求的关键路径。
+
+| 四轮暖态指标 | 上一候选 | 分段完成通知 |
+| --- | ---: | ---: |
+| Provider-0 / Provider-1 的成员批次 `get()` 墙钟 | 5.363 / 4.126 s | 0.010 / 0.012 s |
+| Provider-0 / Provider-1 的协调调用等待 role 结果墙钟 | 84.504 / 90.448 s | 80.546 / 87.566 s |
+| Provider-0 / Provider-1 的计时采样线程峰值 | 9 / 9 | 9 / 9 |
+| Requester 启动至第四轮结束 | 99.327 s | 96.612 s |
+
+新候选的成员批次从挂起至再次进入应用任务累计 5.132 / 5.371 s。这段时间已让出
+共享 worker，计时结果仍只是一组诊断样本。两 rank 均继承宿主 `0-5` 掩码，未验证
+独立 vCPU 分配。`role-runtime-worker-wait` 仍占住 Core handler；下一批沿请求
+生命周期、role 结果和 feedback 完成条件解除该等待，再合并应用执行者。
+
+boot 为 `1af4e64f7d064a00bdf585362bf894c5`，Core SHA-256 为
+`5108d9efbe2fda4288be4cd2f41b0945048f45afda9b6bbb99bfcda79e1c6e03`，DI SHA-256 为
+`7cc8b52662830a85812da856bd74f2f924e2c3008d9ab8d839fd0821606b6fa6`，配置 SHA-256 为
+`3c9cfe5082ad762a780116bf4991b18596441b36263a9ffe873884ddc7d0ae65`。
+回执前缀为 `p256-segment-members-`。
+
+扩大回归首次只在两项显式取包探针失败，原因为缺 `NDNSF_DI_PREFETCH_REUSE_PROBE`。
+同一构建设置该环境变量后，`prefetch-transport` 83 项及 `exact-data-wire` 16 项全部
+通过。两个探针各取 129 次，池化路径未新增线程，兼容路径每次新增一个。独立
+`build-ASAN-UBSAN/` 构建用时 425.569 s，预载本机 GCC ASan 运行库后，分段、取消和
+排空等六项通过，共 1,211 条断言。日志为 `t003-segment-members-{prefetch-full,prefetch-full-enabled,wire-full,asan-build,asan-tests}.log`。
+
+### 当前 TP 优化审计
+
+沿同一 Data 名配对四轮解码 partial。每端 7,168 对，各一次 Interest、零重传。
+发布结束至远端可用的中位为 4.003 / 3.943 ms，P95 为 15.677 / 15.651 ms。
+从远端可用至 step 接纳的中位为 0.323 / 0.342 ms。两个区间的计时都跨线程，
+需要用相邻配对及已有四接口探针进一步区分转发、Face 排队与认证。
+两端 `onnx-run-envelope` CPU 为 8.140 / 13.696 s，`role-adapter` 自占 CPU 为
+5.552 / 5.781 s。沿 step 到 `NativeEntryRunner` 确认有复制后立即清空的输入 map，
+优先单独验证[子图入口的输入所有权](../contracts/code-design.md#子图入口的输入所有权)。
+释放同步协调线程的收益另测，它当前的等待墙钟约 81 / 88 s，CPU 各约 2.7 ms。
+
+只读审查覆盖 T003 生产调用、接收与 wire、回归与 oracle、构建安装、迁移与证据。
+`ServiceProvider::dispatchCollaborationExecutionAsync` 的栈上 context 与注册 lease
+一直持有到 `NativeEpochCoordinator` 同步返回。把整段改放到计算队列会等待同队列
+的 role 或 runner 准备。下一批保持有界 invocation 所有权，按准备、首 Interest、
+输入就绪和 role 完成分别恢复。测试沿现有 Core 注册排空、feedback 回滚和 native
+双 Provider 测试，补单执行者下的注册关闭、迟到完成和队列饱和。当前安装实跑只证明
+分段续跑；异步协调、vCPU 配额与 30 秒目标仍需实测。
+
+### 子图输入复制的相邻对照
+
+`ProviderRoleWorker` 在 slot 齐备后移交输入，`NativeEntryRunner` 直接构造当前子图
+上下文，保留原有元数据、guard 和绑定。普通 Waf 构建 58.654 s。真实 FP32 子图、
+多 rank 归约、Qwen 位置输入及原生双 Provider 小模型等六项通过，共 564 条断言。
+同一 P-256 配置顺序运行旧库与新库，比对已装文件摘要确认只有 DI 库变化，单独预热。
+
+| 四轮指标 | 对照 | 输入移交 |
+| --- | ---: | ---: |
+| Requester 启动至第四轮结束 | 95.503 s | 95.963 s |
+| 四轮 token 间隔 P50 的中位 | 609.346 ms | 617.250 ms |
+| Provider-0 / Provider-1 `role-adapter` 自占 CPU | 5.442 / 5.693 s | 4.968 / 5.281 s |
+| Provider-0 / Provider-1 `onnx-run-envelope` 调用数 | 7,524 / 7,656 | 7,524 / 7,656 |
+| Provider-0 / Provider-1 的计时线程峰值 | 9 / 9 | 9 / 9 |
+
+两组均通过四轮 128 token 独立参考，checkpoint VERIFIED，11 个进程正常退出。两端
+自占 CPU 降 8.71% / 7.24%，四轮墙钟增加 0.48%。保留这两处局部所有权改动和 CPU
+收益，继续诊断墙钟。两组继承 `0-5` 掩码，仍属于筛选样本。对照与候选 boot 分别为
+`15005de26eb649f98e80eddd4b91d53e` 与 `f018ee66c4b94fb5968a4e9cd3201733`。
+候选 DI SHA-256 为 `a4c3fc8a72a54273995627598329a1bc44b916638ac77d166dee7a0b85c1dae8`。
+回执前缀为 `p256-entry-inputs-`，对照在前缀后加 `control-`。本轮 oracle 比对 token
+与逻辑前缀并认证 checkpoint，Provider 内部 KV 数值比较仍无样本。
+
+同一改动用原有 `build-ASAN-UBSAN/` 重建 DI 库和 `spec242-hybrid-cut-tests`，用时
+64.938 s。三项真实 FP32 检查通过，共 358 条断言。日志为
+`t003-entry-inputs-asan-{build,tests}.log`。
+
+同一候选另用 `perf record -e cpu-clock -F 199 --call-graph dwarf,8192` 对两端
+Provider 在解码期间采样 30 s，累计约 29.643 s CPU，无丢失样本。`NativeEntryRunner`
+统计汇总的包含子调用的采样占比为 1.51%。`do_epoll_ctl` 出现在 928 个栈中，其中
+584 个可回溯到 `publishOutput → satisfyPendingImsInterestsLocked → enqueueDataOnFace
+→ Face::put`。这给出发送端唤醒的源码取样位置，跨节点时延仍需用接口与接纳时间点
+拆分。先实测已有 Interest 等待时的发布至发送和接收段，统计汇总留作次级 CPU 优化。
+该测量单独运行，仍通过四轮独立参考。回执及原始采样为 `p256-entry-metrics-profile-*`
+和 `p256-entry-metrics-profile.perf.data`。
+
+### 最新候选的四接口诊断
+
+输入移交候选使用相同 P-256 配置，打开控制计时和 Provider TRACE，boot
+`622f1abcd3ac42c3bed7d8bb96ae224e`。首次取样误用接口简称 `eth0`，从该 boot 的
+NFD 网络命名空间核实实际接口名后原地重启采集，未重启部署。28 秒内，四处抓包的
+内核丢弃计数均为零，实时和单调时钟的偏移在采样前后相差 20 ns。
+按完整 Data 名将发布、四接口和接收记录相连。只取单包、一次 Interest、零重传的
+逐 token partial，按计划对象名补传输层 `MANIFEST` 后缀。4,287 个匹配中有 3 个
+时间顺序异常，以下使用其余 4,284 个，每个方向各 2,142 个。
+
+| 单边区间 | P50 ms | P95 ms |
+| --- | ---: | ---: |
+| `Face::put` 调用本身 | 0.033 | 0.191 |
+| `Face::put` 返回至发送 Provider 接口首片 | 0.666 | 4.428 |
+| Router 入站至出站首片 | 0.791 | 4.804 |
+| 接收端首片至末片 | 0.072 | 0.972 |
+| 接收末片至 Core 数据回调 | 0.217 | 1.219 |
+| Core 数据回调至张量就绪 | 1.135 | 1.980 |
+| 张量就绪至 role 接纳 | 0.462 | 3.174 |
+
+两个相邻网络接口的首片差值 P50 均为 0.008 ms，受接口抓包点影响。主要长尾在发送
+返回之后、Router 转发和应用接纳。`Face::put` 自身返回较快。下一轮保持程序与模型
+相同，用独立的 Router CPU 试验验证调度影响，并复核共享应用执行者能否消除一次
+接收侧唤醒。全程四轮耗时 97.067 s，独立参考通过，checkpoint VERIFIED，11 个进程
+正常退出。此次有 TRACE，留作归因。回执和接口级原始抓包前缀 `p256-entry-fourhop-`。
+两份 Provider trace 在进程退出后改存同目录 `.log.zst`，解压逐份核对 SHA-256 后回收
+明文，净释放 439,491,914 B。原文件名和摘要已追加到 `t003-closed-trace-log-archives-20261202.jsonl`。
+
+同一二进制关闭 TRACE 后，另用 `cluster up --cpu-placement` 将两个 Provider 放到
+`0-1`、`2-3`，Router NFD 放到 `4`，其余 NFD 和辅助 actor 放到 `5`。实际 Provider
+掩码符合指定值，计时线程峰值仍各 9。四轮由共享 `0-5` 的 95.963 s 增到 104.810 s，
+每轮 token 间隔 P50 的中位由 617.250 ms 增到 680.481 ms。限制多类 actor 的亲和同时
+改变计算和转发的竞争，不能单独估出 Router 的因果收益。保留共享掩码作为候选的诊断
+配置。boot `56e6ae9f32d74c4a93c05549061287fc`，四轮独立参考、checkpoint 和 11 个
+非强制退出检查通过，前缀 `p256-entry-affinity-`。
+
+### 内联根包的旧式分段回退
+
+合并应用执行者前的源码复核发现，内联提示在实际根包溢出时仍可声明更多分段。旧实现
+从公用 ready worker 同步等余包。现实现认证根包后保留同一读取额度，在余包尚未就绪时
+使用现有有界兼容队列。首次余包读取沿用根包后的 no-progress 截止和原硬截止，后续只由
+验证通过的成员推进。真正内联一包和认证分段分别保持原续跑路径。
+
+Waf 普通编译 119.965 s。9 个传输用例、1 个真实双 Provider ONNX 小模型用例通过，
+共 1,343 条断言。两个新用例扣住实际溢出余包，验证单个 ready worker 能继续处理任务、
+在途额度仍生效、根包只取一次，以及取消排空后迟到 Data 不重复完成。
+
+同配置安装版 Qwen CPU TP 双 Provider 四轮 96.458 s，独立模型参考、128 token、
+前缀 64/128/192/256、checkpoint 认证及 11 个进程非强制退出全部通过。计时阶段每端
+有 224 次认证分段续跑。从预热到结束，`tensor.inlineRootFallbacks` 两端均为零，
+确认该负载可沿已就绪路径进入共享应用执行者。当前线程峰值仍各 9，亲和掩码 `0-5`。
+boot `257de4ef0b154eeeae6f9f0e58f1585f`，DI SHA-256 为
+`7be3c14ee66dd7ee23bed5fb081f93ed9dbe8372bbdf29475fae6e1fbf4279b3`，回执前缀为
+`p256-inline-fallback-`。
+
+`build-ASAN-UBSAN/` 重建 184.453 s，DI 库链接 ASan 和 UBSan。同构建树上复跑内联
+回退、取消、认证分段与排空等 7 项，共 1,237 条断言通过。日志为
+`/tmp/ndnsf-spec259-warmup/t003-inline-fallback-asan-{build,tests}.log`。
+
+### 张量就绪处理复用应用线程
+
+认证生成路径把根包和 manifest 成员的就绪处理提交给原有的
+`ProviderRoleWorker`。队列有界，关闭后拒绝新任务并排空已接纳任务。等待额外
+网包的兼容路径仍用原有等待队列。首读失败时，协调器在 Core 调用线程等待已启动
+的运行器准备退出，再释放其借用的调用上下文。
+
+同一配置的安装版 MiniNDN Qwen3-0.6B INT4 CPU TP 1:1 诊断，预热后四轮
+共生成 128 token，前缀为 64/128/192/256。checkpoint 认证和独立未切分模型
+的输出及状态进展检查通过，11 个进程均以零状态非强制退出。两端实际执行
+7,744 / 7,616 个共享队列任务、各 224 次认证分段续跑，内联根包回退均为零。
+
+| 诊断顺序 | 内联分段回退 | 共享应用执行者 | 计时线程峰值 |
+|---|---:|---:|---|
+| 回退 → 共享应用 | 96.458 s | 65.348 s | 基线 9 / 9，候选 8 / 8 |
+| 共享应用 → 回退 | 95.487 s | 181.287 s | 基线 9 / 9，候选 8 / 8 |
+
+两端共享 `0-5`，峰值各 8 仍未达到线程预算。参考检查未逐元素比较 Provider KV。
+四次均通过独立参考，前缀一致，各 11 个进程正常退出。首个共享应用候选 boot
+`8c63502941924dc68ff62c6dc78e1a15`，安装 DI SHA-256 为
+`df95f2af09f182e0ceb398f43716bf3e672c2822be64701f0e45ca730ae1abc3`，
+回执、原始线程采样、独立参考及安装制品摘要使用 `p256-application-ready-` 前缀。
+
+候选两端 request 范围内的进程 CPU 分别为 38.334 / 44.215 s，上一候选为
+41.799 / 48.536 s。采样端 `role-runtime-worker-wait` 覆盖 58.621 s，
+内部包含运算和依赖等待；同一端 ORT 13.965 s、张量发布 3.654 s、128 次流事件接纳
+0.093 s。解除同步协调是线程预算改造，不能把该等待区间直接计为可消除延迟。
+两端 8 个线程各有 5 个在计时采样窗内仅累计约 0–10 ms CPU。下一批依据
+调用归属和实际关闭条件合并等待及控制工作，避免根据静态线程名删去低频执行者。
+
+反向复跑逐项核对九份制品摘要与两份原始 receipt 完全一致，候选共享队列任务仍为
+7,744 / 7,616。每次配对两端共 14,336 个同名解码 partial。下表的远端可用
+包含传输、接收、应用队列、组装及验证，接纳是随后把已就绪输入交给 role 的边界。
+
+| 诊断 | 发布完至远端可用 P50 / P95 | 远端可用至 role 接纳 P50 / P95 |
+|---|---:|---:|
+| 回退首跑 | 3.943 / 16.151 ms | 0.331 / 1.950 ms |
+| 共享应用首跑 | 2.798 / 4.652 ms | 0.185 / 0.330 ms |
+| 共享应用复跑 | 13.979 / 40.116 ms | 0.259 / 0.453 ms |
+| 回退复跑 | 3.867 / 15.909 ms | 0.348 / 2.052 ms |
+
+共享应用候选复跑的等待主要增加在张量可用之前。不能从该聚合区间区分网络、应用
+队列等待或组装，当前无法确认稳定墙钟收益。按计划补齐读就绪、任务入队与开始边界
+后再做无 trace 配对。两份复跑 boot 分别为 `2c5a0870c60e43eba20bbd9b763a06fb`
+和 `fd7fba8d99f84a44991340d6b1040fc8`。回执前缀为
+`p256-application-ready-repeat-` 及 `p256-inline-fallback-repeat-`。
+回退复跑首次在候选制品装配前失败，随后按原九项摘要重建只读挂载。计时启动后，
+采样器遇到尚无 `proof` 的 actor 记录退出，改为跳过未就绪记录重新采样。
+基线复跑线程峰值仅用接续的 75 个计时采样，首次基线仍保留完整采样。
+
+普通 Waf 构建首次在新增用例的 chrono 字面量上失败。改为显式 duration 后编译
+和暂存安装成功。`prefetch-transport`、`native-sampling`、`di-core-assignment`
+共 12 个用例、1,410 条断言通过。覆盖同一应用线程推进任务、容量、取消排空和
+首读失败后的准备收尾。日志使用
+`/tmp/ndnsf-spec259-warmup/t003-application-ready-` 前缀。
+小型 ONNX 双 Provider 用例覆盖普通分配入口。共享队列的 C++ 集成用例经过真实签名
+分段和应用执行者，认证生成整链的安装版实跑仍使用 Qwen INT4。
+
+ASan/UBSan 增量构建 476.056 s。确认 DI 库链接两个 sanitizer，聚焦传输和运行时
+共 9 个用例、1,235 条断言通过。该轮只验证 DI 变更和对应选择器。日志为
+`/tmp/ndnsf-spec259-warmup/t003-application-ready-asan-{build,tests}.log`。
+
+独立只读复核 `/root/review259_segmented` 基于 `24e5f1183` 的工作树变更，
+覆盖本批 DI 及测试。对应机制在 `origin/KVCache@8027f6c6b` 没有可直接移植的
+共享应用续跑实现。复核范围及验证入口如下。
+
+| 范围 | 核对点 | 结果 |
+|---|---|---|
+| 生产入口 | `NativeProviderHandler::makeNetworkIo` 所在生成分支及 `NativeEpochCoordinator` 的准备、输入与退出顺序 | 覆盖 |
+| 实现及 wire | `ProviderRoleWorker::dependencyReadySubmitter`、`PrefetchQueue::dispatch`；原根包和认证成员校验继续执行 | 覆盖 |
+| 测试与独立参考 | `prefetch-transport`、`native-sampling`、`di-core-assignment` 和安装版 `multiturn-oracle` | 覆盖 |
+| 构建安装 | 复用原 Waf DI/原生程序目标及两类测试目标，候选私有安装附九项制品摘要 | 覆盖 |
+| 兼容与证据 | 内联溢出走原有等待队列；固定输入、独立停止回执和实际队列计数 | 覆盖 |
+
+本批已验证安装版连续生成、就绪队列实际执行及线程峰值。T003 仍开放，先切分候选
+发布到可用的等待并复测，然后处理 Core 调用所有权及协调完成。继续核对取消、
+关闭及迟到结果后再扩大样本。
+
+### 应用线程接手就绪任务的等待
+
+在 `PrefetchQueue::dispatch` 记录接到就绪通知、提交前和执行者开始的单调时间，
+按根包与已认证成员区分。通知到提交包含队列锁等待；提交到开始包含提交动作、任务
+排队及执行者调度。若注册发生在 Core 已经可读之后，本观测从通知进入 DI 时起算。
+同一候选的八项其他制品摘要与上一共享队列候选一致，只换 DI 库
+`53929484ac06caa26719c93f9ae9b05fbba7fb1b03c5bb16277c7883e769627b`。
+
+原配置的安装版 MiniNDN 四轮为 **190.789 s**，128 个 token、前缀 64/128/192/256
+及 checkpoint 通过独立参考，各 11 个进程非强制零状态退出。计时峰值各 8，实际
+亲和仍共享 `0-5`。八条 Provider request 的统计均完整，每条用 59–64 个计数键。
+
+| Provider / 阶段 | 任务数 | 通知至提交累计 | 提交至执行累计 | 单次提交至执行最大值 |
+|---|---:|---:|---:|---:|
+| 0 根包 | 7,520 | 20.494 ms | 68.686 s | 73.273 ms |
+| 1 根包 | 7,392 | 17.408 ms | 68.372 s | 77.729 ms |
+| 0 成员 | 224 | 0.252 ms | 1.408 s | 41.365 ms |
+| 1 成员 | 224 | 0.265 ms | 1.461 s | 44.659 ms |
+
+14,336 个同名解码 partial 从发布完成到远端可用 P50 / P95 为 15.591 / 41.889 ms，
+可用到 role 接纳为 0.240 / 0.399 ms。根包任务从提交到开始平均约 9.1 / 9.2 ms，
+明显大于通知后取得提交锁的开销。队列等待可重叠，累计值不可从墙钟直接扣除；现有
+统计也未区分真正卡住当前 step 的包和提前预取的包。最重 CPU 的两个 Provider 线程
+在计时采样中分别累计约 7.1 / 7.4 s Linux runnable 等待，调度与应用队列等待
+可能重叠。下一批核对当前 step 所等的数据和提前预取的队列顺序，再验证优先处理。
+
+boot `f3e36b45a5104435abda3d03ba1614a8`，回执前缀 `p256-ready-handoff-`。
+本批独立复核 `/root/review259_segmented` 以 `24e5f1183` 工作树为基线，
+核对真实生成入口、双阶段锁可见性和排空、原 wire 和授权、两种执行者的签名分段
+fixture、原 Waf 注册及兼容队列。首次静态检查发现独立执行者 fixture 缺统计 owner，
+修正后复审通过。Waf 增量 32.786 s，`prefetch-transport` 4 个用例和 2,359 条断言通过。
+日志为 `/tmp/ndnsf-spec259-warmup/t003-ready-handoff-{build,tests}.log`。本批
+完成该诊断出口，未满足性能及 vCPU 验收。
+
+### 当前 step 的需求与就绪队列顺序
+
+在 `24e5f1183` 工作树把同一读取的本地需求状态传到共享就绪队列。SUM 先标记当前
+step 的全部远端输入，再按原顺序取值及挂起。八步前瞻本身只发读，角色达到对应 step
+后才标记。根包和成员共用单次读取的需求状态。现有取消、授权、截止时间和最大在途额度
+继续生效。统计记录应用处理开始时已标记的任务，覆盖已出队到开始这段期间新标记的任务。
+
+单 worker 的反例在任务已入队后标记当前需求。FIFO Waf 构建 270.428 s；
+`ProviderRoleWorkerServesCurrentStepThenOlderPrefetch` 原先产生 `1,2,3,4`，
+与预期 `2,1,3,4` 不同，失败边界为首两项。改为至多一次越过后，下一次取原队首。
+多个 Worker 共用队列锁与这一上界。优先候选五项静态复核通过，普通 Waf 构建
+266.398 s，`native-sampling` 3 项 21 断言和 `prefetch-transport` 6 项 2,414
+断言通过，覆盖排队后需求变化、容量、排空、签名清单及兼容回退。Waf 暂存安装
+2.324 s，核对 SDK 头与重建的 DI 库、Provider、Requester 及 oracle。
+
+同配置顺序运行 FIFO、当前 step 优先。两次均独立预热，128 个 token 与四轮前缀
+64/128/192/256 通过独立参考，11 个进程均正常非强制退出。配置 SHA-256 为
+`3c9cfe5082ad762a780116bf4991b18596441b36263a9ffe873884ddc7d0ae65`。
+Core、Controller、Repo、Authority 和 assembly worker 的安装摘要相同，DI 库、
+Requester、Provider 与 oracle 随本次构建重建并逐项核对。
+
+| 同配置诊断 | 四轮暖态 | Provider 线程峰值 | 已标记根包平均等待，P0 / P1 | 远端发布至张量可用 P50 / P95 |
+|---|---:|---:|---:|---:|
+| FIFO | 106.712 s | 8 / 8 | 3.651 / 3.518 ms | 3.504 / 28.903 ms |
+| 当前 step 优先 | 160.905 s | 8 / 8 | 7.286 / 7.270 ms | 12.639 / 41.520 ms |
+
+两份候选各自配对 14,336 个同名解码 partial。远端张量可用至接纳的 P50 为
+0.199 / 0.216 ms。两端根包任务中 98% 以上在处理开始时已经标为当前需求；
+该口径不能把它们在入队时的状态或被越过次数反推出来。受控反例证实了出队次序，
+单次实跑未取得墙钟或已标记任务等待收益。保留此候选作为诊断，下一项在冻结队列
+顺序后验证[有效 Data 补发](../contracts/code-design.md#由有效-data-驱动-tp-预取补发)，
+直接观察在途 Interest、预取的发出时点与关键 slot 等待。
+
+两次 boot 分别是 `ee3a1cb0461b4aea800fc1a32e95719a` 和
+`65e4b05fa368442d94cccf75302ae21b`。回执前缀为 `p256-step-demand-fifo-` 与
+`p256-step-demand-priority-`。代表两组的 DI SHA-256 分别是
+`8dd58035ab16032e22b34f53e7f867c2992536c03e9ad3b8fa55f8cb343dc2cb` 和
+`ec30bfeea1008344df464f06ba921fc5834c7b7c23dc2fa7bd7d6fdda36a6fa5`。
+
+### 接纳有效贡献后再补预取
+
+生产 `runSealedSteps` 候选为每 Producer 保留一个未来读。当前 step 的必需读先启动。
+贡献通过传输校验、lineage、当前性和 slot 去重后，才为它的 Producer 补第一项尚未
+开始的未来读。已开始的首项仍占额度，即使 Data 已提前到达。此改动保留队列排序、对象内
+拥塞窗口、第一条 Interest 屏障、原截止与取消。统计里的 bootstrap/refill 是提交数，
+实际发包和接收从部署统计核对。
+
+本批只读复核以 `24e5f1183` 工作树为基线，沿生产入口、Producer 读取额度与
+跨挂起作用域、鉴权和 wire、实际 C++ fixture、Waf 及旧路径检查。按复核意见加强
+受控用例，先交付 A，扣住 B 让当前 SUM 无法结束，确认下一项 A 已提出。提前交付
+它仍保持三次读，释放 B 后才由下一步的接纳补第四次。缺 lineage 的负例保持两次。
+`native-sampling` 4 个用例 33 条断言通过，`prefetch-transport` 6 个用例
+1,664 条断言通过，包含分段续发、增长、拥塞标记、丢包及取消。Waf 构建 34.074 s，
+加强后 fixture 增量构建 30.710 s，Waf 暂存安装 2.233 s。
+
+同配置依次运行八步前瞻对照和单额度补发候选，队列排序相同，均独立预热。
+九项安装制品仅 DI 动态库摘要不同，配置 SHA-256 为
+`3c9cfe5082ad762a780116bf4991b18596441b36263a9ffe873884ddc7d0ae65`。
+两次四轮共 128 个 token 与前缀 64/128/192/256 均通过独立参考，
+11 个进程正常非强制退出，Provider 计时线程峰值均各为 8。
+
+| 同配置诊断 | 四轮暖态 | 每端解码 partial 提交至可用的峰值重叠 | Producer 发布后才提交的读 | 发布至远端可用 P50 / P95 |
+|---|---:|---:|---:|---:|
+| 八步前瞻 | 140.256 s | 8 | 38 / 14,336 | 9.325 / 35.592 ms |
+| 单额度补发 | 242.821 s | 1 | 3,785 / 14,336 | 24.727 / 56.661 ms |
+| 双额度补发 | 69.955 s | 2 | 64 / 14,336 | 2.932 / 4.806 ms |
+| 八步前瞻，双额度之后反向对照 | 170.077 s | 8 | 28 / 14,336 | 2.860 / 4.956 ms |
+
+同名解码 partial 的提交中位数由发布前 112.418 ms 移到发布前 3.047 ms。
+候选每端记录 132 个 bootstrap 提交、7,260 个接纳后补发提交。
+峰值重叠是应用提交至最终张量可用的区间重叠，涵盖等待和本地处理，不能当作
+Face 实发在途或 PIT 峰值。单额度使读取发起更晚，四轮墙钟变慢。
+
+八步前瞻 boot `f7ecfcb878b245478b3e9eea5ab3ec3d`，补发 boot
+`053edee249a44b84a057178f8cf97f3d`，回执前缀分别为
+`p256-progress-prefetch-control-` 和 `p256-progress-prefetch-`。
+候选 DI SHA-256 为 `712c2352c0038d4405f3c8a330c77c5b93871591079e23b46b3df3a1a937f2a6`。
+
+双额度每 Producer 启动最多两项未来读取，之后每次有效接纳最多补一项。
+只读复核核实已开始但提前完成的读占额度。受控夹具扣住 B 的当前贡献，验证 A 的当前
+贡献先触发补发；缺 lineage 的 A 被拒绝，读取数不变。Waf 增量构建 35.080 s，
+暂存安装 2.334 s。Worker 4 项共 35 条断言、分段传输 6 项共 1,664 条断言均通过。
+
+双额度回执前缀 `p256-progress-prefetch-two-`，boot `b21a799395ad4291b56c9db98c5ac0f5`，
+DI SHA-256 `23d83d37bf1aba2b024f2f85370fc1b4e74ba1169df78907d94e08e3eb143d8a`。
+与八步对照九项制品中只有 DI 动态库不同。四轮累计时间为
+19.034 / 36.096 / 52.516 / 69.955 s。四轮共 128 个 token、前缀 64/128/192/256
+和 checkpoint 通过独立参考。11 个进程正常退出，计时线程峰值为每 Provider 8。
+每端 264 项 bootstrap、7,128 项接纳后补发。已配对解码 partial 共 14,336 次 Interest，
+零重传，提交中位时点为发布前 8.805 ms。
+
+反向对照紧接双额度运行，前缀 `p256-progress-prefetch-two-control-`，boot
+`2c086cd154ec42a582827fcc616e8c27`，复用原八步制品和配置，仍通过同一四轮 oracle、
+checkpoint 认证及 11 个进程正常退出。线程峰值仍为每端 8。已有 14,351 次 Interest，
+其中 15 次为重传；提交中位时点为发布前 44.466 ms。
+
+反向八步首次提交至两 Provider 的 `ack-offer` 约 101.468 s，进入 role 为
+102.159 / 102.171 s。双额度同边界约 0.031 s 及 0.730 / 0.737 s。首 token 到该轮
+完结的耗时在双额度为 13.068–13.865 s，在反向八步为 13.209–14.021 s。四轮墙钟差
+主要在首轮生成 ACK 之前。该区间尚未归因到具体环节，不能计入 TP 预取收益。
+下一次诊断配对按 request ID 连现有 `REQUEST_PUBLISHED`、`REQUEST_RECEIVED`、
+`REQUEST_DECRYPT_DONE`、`ACK_PUBLISHED` 与首 token。诊断 trace 与正式计时分开。
+双额度可保留为降低读取峰值重叠的候选。当前无证据要求主动缩窗，CPU 配额、30 秒
+目标及正式配对仍待完成。 [请求发布](../../../ndn-service-framework/ServiceUser.cpp#L7460) ·
+[请求接收](../../../ndn-service-framework/ServiceProvider.cpp#L19804)
+
+原八步对照的诊断复跑使用 `cluster up --warmup-first-turn --debug`，只给 `ServiceUser`
+和 `ServiceProvider` 开 TRACE。boot `fb2b801c52374ca1b86324b2e20b1aaf`，回执前缀为
+`p256-first-request-trace-control-`，九项安装摘要和配置摘要与反向对照相同。
+首轮以 `REQUEST_PUBLISH_BEGIN` 为零点，按同一 request ID 配对。
+
+| 跟踪点 | 自开始发布起 |
+| --- | ---: |
+| Request 发布完成 | 8.155 ms |
+| P0 / P1 接收并校验发布 | 14.462 / 14.468 ms |
+| P0 / P1 解密结束 | 30.447 / 30.447 ms |
+| P0 / P1 发出 ACK | 31.807 / 31.823 ms |
+
+复跑未重现 101 s 等待。先前四份无 TRACE 的回执中，三个首轮的提交至 ACK 生成均为
+31–96 ms，反向对照为 101.468 s；各回执后续三轮均为 8–19 ms。已有证据把异常限制
+在首轮提交至 Provider 开始构建 ACK，尚不足以区分发布、转发或接收前处理。
+诊断轮在 68.024 s 内完成四轮，128 token、前缀、checkpoint 认证和 11 个进程的
+正常退出均通过。TRACE 用时只记录诊断，正式配对继续使用无 TRACE 样本。
+
+### 双额度候选的实际线程归属
+
+同一双额度制品与配置另跑诊断，boot `6c36a4c6dcca4b3487c0d1f6e979d9a0`。
+计时请求 ACK 已生成后采集 Provider-0 的 GDB 栈。8 个线程为一个 Face、一个
+`ProviderRoleWorker`、一个 `NativeProviderTelemetryCollector`、一个 OpenABE
+执行者、两个 Core handler worker、一个 ACK worker 和一个 fetch worker。
+四个 `BoundedWorkerPool` 栈按条件变量归为 2/1/1，锁地址的相对偏移与同构建 Core 的
+handler/ACK getter 及按关闭顺序的 fetch 成员偏移相符。该快照未出现 retained-read
+worker 或独立的 KV 等待线程。等待时的线程归属不能单凭这一帧证明负载期间可移除。
+
+诊断计时四轮 73.525 s，128 token、前缀、checkpoint 认证及 11 个正常退出均通过。
+原始栈 `p256-current-thread-owner-provider-0.backtrace` 和运行回执使用同一 P-256 目录。
+GDB 样本排除出性能比较。源上 `dispatchCollaborationExecutionAsync` 在 handler pool
+上同步调用 DI，Core 的 collaboration 就绪回调也用该 pool。缩到一个 handler 可以
+验证固定工作负载的可达性，还需在异步 owner 的验收中扣住依赖并验证取消与有界推进。
+
+复用同一九项制品，诊断配置只把两个 Provider 的 `handler-threads` 从默认值改为 1。
+`deployment-benchmark-handler-one.json`，配置 SHA-256
+`db95b0af4a30768457e727b5cbd8fcec4e9b714b8c3a83f5e5c78fa3705e47f5`，
+boot `ad324934aeb04ef2ad8badd1d4e13aed`，回执前缀 `p256-handler-one-`。
+实际 Provider argv 均含 `--handler-threads 1`。预热后 68.349 s 完成四轮，128 token、
+前缀 64/128/192/256、checkpoint 认证和 11 个进程正常退出均通过。两端样本线程峰值
+均为 7，仍共享 `0-5` 掩码，部署声明各 1 vCPU，因此未通过资源预算。当前工作负载
+在单 Core handler 容量下可以完成。这份回执未覆盖并发请求、等待取消或同机多 role。
+异步调用 owner 应先验证这些边界，再合并 Core handler、ACK 和其他应用任务。
+
+### 角色完成与 KV 结算复用已有 worker
+
+复核 `origin/KVCache@8027f6c6b` 的 Runtime 与协调器后，沿现有模型结果、候选 KV、
+提交与回滚实现新增 `submitRole`。本地 plan 与 V3 role 提交上的作用域拥有返回结果，
+退出先触发取消，再等角色和仍借用调用上下文的网络预取排空。成功结果在产生该结果的
+worker 完成 KV 结算。依赖或准入失败走同一回滚逻辑；每项结果只结算一次。
+独立只读复核发现旧有状态 future 的析构等待和网络预取的独立生命周期。修订后保留旧
+公开接口的调用线程与析构行为，并在采用新接口的网络路径同时取消和排空预取。
+
+Waf 主构建用时 293.573 s，复核后 drain 增量重建 53.313 s，暂存安装 2.186 s。
+`native-sampling` 5 项 50 条断言，`conversation-session-runner` 4 项 873 条，
+`di-logits-dtype` 3 项 595 条，`di-core-assignment` 两个实际 D2B handler 49 条，
+`tp-tests` 三项 1,345 条均通过。真实模型资产用例首次以缺少资产绑定退出，旧暂存清单
+也缺失两个大文件。随后使用当前 MiniNDN 独立参考使用的缓存下 SEALED 清单，通过项目
+验证器核对后复跑，完整模型用例 1,205 条断言通过。回执前缀 `t003-role-finalization-`。
+
+连续生成 `runNativeEpochCoordinator` 仍以同步接口推进。当前验证覆盖可复用的 role
+结算，以及已有同步和异步调用契约。协调器的 role、首读、反馈完成还需接入 Core 的
+有界 invocation owner，之后才能合并调用线程与确认 vCPU 预算。
+
+暂存候选用单 handler 配置 `db95b0af4a30768457e727b5cbd8fcec4e9b714b8c3a83f5e5c78fa3705e47f5`
+重跑。boot `55e6af916ca44177b043779542d56fb5`，回执 `p256-role-finalization-`，
+DI SHA-256 `f58d1dc1646955be0e5ce4204cbfac34aa3302e71d61b52282591c64119ed8f0`。
+同配置旧候选与本候选的 DI 库、Requester、Provider 和 oracle 摘要不同，其余五项相同。
+本次四轮 189.837 s，128 token 和前缀 64/128/192/256 通过独立参考，checkpoint 为
+VERIFIED，11 个进程正常退出，两端线程峰值各 7。
+
+相对前一个同配置的 68.349 s 样本，按需根包任务平均队列等待从约 0.83 ms 增至
+9.206 / 9.150 ms，发布至远端可用的 P50 / P95 从 2.951 / 4.806 ms 增至
+15.226 / 43.666 ms。两端 KV 结算自占 CPU 仍分别约 0.065 / 0.067 s，ORT 调用包络
+自占 CPU 约 7.991 / 12.951 s，未随墙钟成比例增加。此差异属于运行样本的队列与等待
+变化。
+
+随即用相同配置和旧九项制品复跑，boot `07e2ec19ffe7441fb12159755b68ca14`，
+回执 `p256-role-finalization-control-`。旧制品用时 188.045 s，按需根包任务均值
+9.240 / 9.145 ms，发布至远端可用 P50 / P95 为 15.162 / 43.961 ms。新旧均完成
+四轮独立参考、checkpoint 认证和 11 个进程正常退出，线程峰值各 7。两者墙钟相差约
+0.95%。这对相邻样本把较长队列等待复现于旧制品。该诊断不能用作 30 秒或 vCPU 验收。
+
+动态检查针对并发退出时的借用生命周期和 KV 回滚。复用 `build-ASAN-UBSAN/`，
+GCC 9.4.0、`ld.bfd`、`libasan.so.5` 与 `libubsan.so.1`，源码为 `24e5f1183` 加本批
+工作树增量。输出沿用 `t003-role-finalization-asan-*`。每个二进制限时 120 s，正常、
+拒绝与退出条件由 C++ 测试断言，保持泄漏检测开启。
+
+| 动态 selector | 应观察的结果 |
+| --- | --- |
+| `ProviderRoleWorkerFinalizesRoleResultOnTheExistingWorker`、`ProviderRoleWorkerBoundsAndDrainsReadyDependencies` | 成功与 runner 抛错均只结算一次，worker 归属正确；有界依赖队列排空。 |
+| `Spec216StateCompletionUsesCallerAndPreservesAsyncReadiness`、`Spec216CallerCompletionRollsBackStagedCandidate` | 保留两个公开调用契约；承担结算的 worker 发布结果时 KV 已提交；提交前拒绝时回滚、无残余候选或 pin。 |
+| `ProductionNativeHandlersRunD2bRequestToFinalResponse`、`ProductionNativeHandlersRunStreamedD2bRequestToFinalResponse` | 实际本地与网络 handler 向 Requester 完成请求，相关作用域正常退出。 |
+
+ASan/UBSan 构建 260.077 s。首次启动三个二进制均在执行 selector 前以 139 退出。
+`t003-role-finalization-asan-entry.backtrace` 将首个故障定位在 `ndn-cxx` 启动时触发的
+Boost 静态初始化。修订启动方式，用 `LD_PRELOAD=$(gcc -print-file-name=libasan.so)`
+让当前编译器的 ASan runtime 先加载，保留 `detect_leaks=1:halt_on_error=1` 和 UBSan
+失败退出。相同六个 selector 共 111 条断言通过，退出码均为 0，无 sanitizer 报告。
+初次启动日志与复跑的 `*-runtime-first.log` 均保留。六个具名 selector 为
+`DYNAMIC_PASS`。跨 Core invocation 的迟到通知、取消与并发重注册仍属后续验收。
+
+### Core 协作完成保留注册代际与终态
+
+沿 `dispatchCollaborationExecutionAsync` 查到两个实际 Selection 入口共用的回调。旧代码
+由 handler 返回后向 Face 投递 `EXECUTION_DONE`，投递后关闭再注册时仍可覆盖状态，
+也会把 `RESPONSE_PUBLISHED` 或 `PROVIDER_REQUEST_EXPIRED` 退回 `EXECUTION_DONE`。
+参考 `origin/KVCache@8027f6c6b` 的 scoped 关闭与同步 dispatch，当前在完成回调重新
+取得短期 Provider 借用并核对注册身份。已有终态保留其状态和最终结果，补执行完成时间。
+普通完成先写记录并快照观察者，释放借用后在同一 Face 回合通知。独立复核发现多投递
+一轮会重排观察顺序，修订后复核通过。当前仍由同步 handler 返回触发完成。
+
+`CollaborationCompletionRespectsRegistrationAndTerminalState` 用前一份安装的 Core
+运行时，终态、换代及完成时间共 4 条断言失败（退出 201）。当前 Waf 构建 224.674 s，
+暂存安装 2.294 s。注册、排空和两项新完成回归共 20 项 240 条断言通过；实际 D2B、
+两 Provider 连续生成和第三事件后取消四项 103 条断言通过。回执前缀
+`t003-core-completion-`。
+
+同一 `handler-threads=1` 配置 `db95b0af4a30768457e727b5cbd8fcec4e9b714b8c3a83f5e5c78fa3705e47f5`
+运行暂存 Core 和 DI。boot `818d699d4fb14bdb8acfb9f42383cfbb`，回执前缀
+`p256-core-completion-`。Core SHA-256 `ff6de8511019fbe791c3869c21fa38a1c705caa3cca1c6c5fd96f55ffbd791b9`，
+DI SHA-256 `411c1fa3a46feb2200f2e112e1c148be9ea36bfd8d61b7e0eaeb27530c5b967c`。
+四轮 187.214 s，128 token、前缀 64/128/192/256、checkpoint 验证和 11 个进程正常
+退出均通过。每端峰值 7 线程，根包应用队列均值 9.207 / 9.334 ms。本轮是正确性复测。
+
+动态检查风险为 Face 回调重入、关闭后引用生命周期和丢弃旧完成通知。复用 GCC 9.4.0
+的 `build-ASAN-UBSAN/`，同一 `24e5f1183` 工作树增量，GCC ASan runtime 优先加载，
+泄漏检测开启。`async-ack-lifecycle` 限时 120 s，选择三项 `CollaborationCompletion*`
+和 `Spec182RegistrationCloseAfterProviderDestruction`。预期旧完成不能推进终态或新注册，
+观察者顺序与 Face 完成顺序一致，且能在通知内销毁 Provider，销毁后的注册收尾正常退出。
+
+补充重入销毁夹具后，普通 Waf 用 17.424 s 重建测试程序。三项完成回归重跑共 48 条
+断言，新增重入销毁项的 7 条全部通过。ASan/UBSan 构建 220.858 s，四项具名回归共
+60 条断言通过，退出码为 0，泄漏检测开启且无 sanitizer 报告。回执为
+`t003-core-completion-asan-{callbacks,registration}.log`。本组在四项范围内取得
+`DYNAMIC_PASS`。连续生成的调用等待仍由原同步 handler 承担。
+
+### 连续生成的 Worker 结算与三核绑核诊断
+
+在 `24e5f1183` 工作树上把连续生成的 role 和会话租约交由现有 worker 结算，保留
+Coordinator 的 token 事件、反馈与延后 KV 提交顺序。Waf 目标
+`native-sampling,di-logits-dtype,conversation-session-runner,di-core-assignment,DI_NativeRequester,di-native-provider,multiturn-oracle`
+增量构建 257.176 s，四组聚焦检查共 24 项、1846 条断言通过。回执前缀
+`t003-epoch-worker-settlement-`，从同次安装制品出发运行原 P-256 配置。
+
+boot `527d5a59ed4246238eacbb770eaa6c66`，回执前缀 `p256-epoch-worker-settlement-`，
+DI SHA-256 `034cfa0a6d8ffc85b39266727eb82aca4239bf08dc324894153ff913ba3bd5d6`。
+四轮累计时间 18.508 / 35.002 / 52.382 / 69.102 s，128 token、前缀 64/128/192/256、
+checkpoint 认证及 11 进程正常退出通过。两端各 7 线程，共享宿主六核。14,336 个已
+配对根包的发布至就绪 P50/P95 为 2.928/5.234 ms，当前依赖队列均值 0.854/0.860 ms。
+这是同配置正确性诊断，性能归因留给正式交替配对。
+
+用完全相同的九项安装制品再跑 CPU 核预算检查。两个 Provider 的 `resources.cpus`
+由 1 改为 3，启动时使用
+`cluster up --config deployment-benchmark-handler-one-cores3.json --timeout 900 --warmup-first-turn --cpu-placement p256-cores3-placement.json`。
+配置及掩码文件 SHA-256 为 `ea8832d02d4cd8292b1ebdb1a28c4e673c7da3927b646ec3aac19030843c1181`
+和 `4a7536174dd82176f6f46451ea11349344eef39eff1498c91efafc173c09ffc9`，均在同一
+P-256 运行目录。辅助进程沿用宿主掩码。每端 230 个样本的 Provider 实际掩码始终为
+`0–2` / `3–5`，峰值仍各 7 线程。绑核通过，三核线程上限未通过。
+既有 CPU 掩码校验的 Python 聚焦用例通过，覆盖不可用、重复和无归属的 CPU 映射。
+
+boot `48983164b2934aeb9491d989a0c894b8`，回执前缀 `p256-cores3-`。预热 57.006 s，
+四轮累计 44.808 / 87.922 / 128.262 / 171.812 s。128 token 全部通过独立参考，
+前缀 64/128/192/256，checkpoint 为 `VERIFIED`，11 个进程正常退出。根包等待均值
+8.359 / 7.869 ms，发布至就绪 P50/P95 13.163/37.832 ms。本次同时修改了 Provider
+配置额度及掩码，且没有交替重复。记录为诊断，不用于计算绑核效果或正式布局对比。
+
+首读通知沿已存在的物理 Interest 和拒绝路径接入。协调器查看同一 epoch 的全部首读；
+前一条未启动时仍能看到后续失败。保留截止、取消优先，并在失败时先取消、排空预取，
+再释放借用。独立复核后统一混合读路径，缺通知的读取沿用原有截止检查唤醒。
+Waf 增量构建 273.009 s，暂存安装 2.941 s。协调器回归 16 项 / 334 条断言，含后一路
+先失败且未生成事件、反馈或提交 KV。真实分段传输回归 4 项 / 94 条断言，覆盖首读与完整
+结果分别完成、验证错误和取消。回执前缀 `t003-first-read-events-`。
+
+同一三核配置和掩码复跑首读通知候选。boot `96574dd08ed34dc5b14b7f8cbef14e1e`，
+回执前缀 `p256-cores3-first-read-events-`。九个安装制品中更新 DI 库、Requester、
+Provider 和 oracle。DI SHA-256
+`7863110d0b13d940801b341e1e1bcb835c7831bf5178216edbeac9781caa9adf`。
+预热 55.689 s，四轮累计 45.909 / 90.026 / 137.460 / 187.046 s。128 token、
+前缀 64/128/192/256、checkpoint 认证和 11 个正常退出均通过。每端 243 个样本，
+掩码始终为 `0–2` / `3–5`，峰值各 7 线程。14,336 个依赖的发布至就绪 P50/P95
+为 14.812/43.844 ms，根包等待均值 9.705/9.432 ms。本次验证首读改动的安装路径，
+异步调用 owner、三核线程预算和正式性能配对仍待完成。
+
+### ACK worker 采样与线程预算
+
+上一组相同负载的三核回执中，每端前三个线程共用 CPU 42.55 / 47.86 s，其余每个
+线程低于 0.04 s。缓存遥测改由已存在的 ACK worker 按需采样，安装流程先采样再
+注册。此改动验证常驻线程预算。上一组三核样本的 ORT 自占 CPU 为 8.154 / 13.256 s，
+领取根包工作前的排队和已发布 Data 传递仍是耗时归因的重点。
+
+只读审查发现短截止可能把完整读预算截断后覆盖缓存，另有旧容量快照可能后完成并
+覆盖新快照。现用完整读预算判断是否采样，并在采集前领取刷新序号。安装前复核两条
+反例后，普通 Waf 用 112.318 s 构建，暂存安装 2.645 s。遥测与 readiness 聚焦
+7 项 / 38,902 条断言通过，Core 异步 ACK 5 项 / 30 条断言通过。首次 Core 命令的
+选择器缺套件前缀，枚举测试后改为 `Spec182Registration/Spec194AsyncAck*`。回执
+前缀 `t003-telemetry-ack-worker-`。
+
+同一 MiniNDN 三核配置和工作负载重测，boot `2c930f387f354a55a00a449d4a74a4a7`，
+回执前缀 `p256-cores3-telemetry-ack-worker-`。九项安装制品只有 DI 库和 Provider
+程序摘要变化。DI SHA-256
+`666a4d70e762960f380004c4ce6c62cc0fef0bce23eb9b8e394fb201ab22f1de`。
+预热 63.676 s，每端均有五份成功 V3 offer，四轮累计
+50.396 / 100.381 / 149.199 / 198.651 s。128 token、前缀 64/128/192/256 和
+checkpoint 认证通过，11 个进程均正常退出。Provider 掩码始终为 `0–2` / `3–5`，
+共 264 / 263 个样本，两端线程峰值都由 7 降至 6。三核线程预算仍超出。
+根包排队均值 10.728 / 10.384 ms，发布至就绪 P50/P95 16.395/45.106 ms。
+本次验证线程回收与 CPU 路径正确性，正式性能配对仍待完成。
+
+### 应用事件的 Face 提交与超时竞争
+
+核对 `origin/KVCache@8027f6c6b` 及当前 `24e5f1183` 工作树。旧代码的五秒
+等待到期会令应用事件报告失败，但没有撤回已排队的 Face 提交。Core 继续采用同一
+发布入口，在首次写 IMS 前领取提交权。调用方先耗尽 Face 等待或协议剩余时间时，
+Face 不再插入或发出迟到应用事件。Face 先领取提交权时由真实结果结算。保留已经
+结算的 End 路径，以及被该 End 计入的已接纳应用事件。发起投递和执行 Face 提交各自
+短借用 Provider，保留清理回调同样按有效 owner 执行。
+
+只读核对后，测试 handler 按值持有结果承诺。负例在写 IMS 前扣住真实 Face，
+待应用发布返回失败后放行，断言原名未保留，无 SVS 发出且用户没有收到应用事件。
+首轮构建 230.053 s，具名负例 1 项 / 13 条断言通过。复核 Completed 路径兼容后，
+Waf 增量构建 94.914 s，`Spec175InvocationStream/NormalStream*` 12 项 /
+138 条断言通过，覆盖超时、End、取消、精确重取与顺序。回执前缀
+`t003-stream-face-claim-`，安装 2.249 s。
+
+以同一三核掩码和 Qwen3-0.6B INT4 TP 负载复跑，boot
+`ffbf238c96864654b6153e102e5eb959`，回执前缀 `p256-cores3-stream-face-claim-`。
+九项安装制品中更换 Core、DI 和 Provider，Core SHA-256
+`8abbcde3b8ce867f752561ec3fa506e4faf54f3441d270d092076e0afc631767`。
+预热 59.109 s，四轮累计 46.709 / 96.884 / 144.693 / 193.543 s。128 token、
+前缀 64/128/192/256、checkpoint 验证和 11 个非强制退出均通过。两端各 253
+个采样，掩码 `0–2` / `3–5`，线程峰值各 6。根包任务均值 10.493 / 9.523 ms，
+14,336 个对象的发布至就绪 P50/P95 为 16.030/44.547 ms。此轮验证改动后的生产
+发布链；完整异步调用、线程预算和正式性能配对仍待完成。
+
+### Core 协作调用的挂起与续跑
+
+在 `24e5f1183` 工作树对照 `origin/KVCache@8027f6c6b` 的实际派发入口。新增
+`CollaborationContext::defer`，让 handler 返回后仍保留调用上下文与注册计数；
+一次性回调只弱引用该调用。同一调用的续跑在当前步骤退出后由原有有界 handler
+池执行，出队重新检查截止和调用权限。注册关闭时旧回调失效，截止时正在运行的
+步骤仍保有计数至退出。到期结算复用原生命周期，Response 和流终态由原所有者
+处理；已提交的 End 和已完成的 selection 保留。
+
+只读复核沿注册、派发、完成和 Face 回调检查。修订了延迟 Face 定时器与出队截止
+的竞争、运行期间的到期和观察者重入。Waf 清单
+`async-ack-lifecycle,DI_NativeRequester,di-native-provider,multiturn-oracle`
+构建 220.231 s，最终增量 94.254 s，暂存安装 2.277 s。Core 用例
+`CollaborationDeferred*,CollaborationCompletion*` 共 6 项 / 100 条断言通过。
+覆盖单 worker 已挂起时仍服务另一请求、内联通知入队、重复续跑、关闭后换注册、
+无通知到期、排队和运行到期以及原 Face 完成观察顺序。回执前缀
+`t003-collaboration-defer-`。DI 连续生成入口仍使用同步 handler。
+
+同一三核 MiniNDN 配置验证改动后的同步生产入口，boot
+`06434d160e1e4b028e63e3877e77ae79`，回执前缀 `p256-cores3-collaboration-defer-`。
+九项安装制品中更换 Core、DI、Provider、Requester 和 oracle。Core SHA-256
+`2ee4a7674d3763703924aa788ad09e1285d7699cc8af6465535e17198ccd5097`。
+预热 58.096 s，四轮累计 46.562 / 92.273 / 136.871 / 182.342 s。128 token、
+前缀 64/128/192/256、checkpoint 验证和 11 个非强制退出均通过。每端 243 个
+采样，掩码为 `0–2` / `3–5`，线程峰值各 6。真实运行覆盖同步入口兼容；
+挂起与续跑由上述 Core 用例直接覆盖。连续生成接入和正式性能配对待完成。
+随后 `Spec231ScopedDrain` 7 项 / 81 条断言通过，覆盖既有普通 handler、
+准备期取包和关闭后的排空接口，回执为 `t003-collaboration-defer-scoped-drain.log`。
+
+### 连续生成协调器的 role 结算边界
+
+对照 `origin/KVCache@8027f6c6b` 及当前 `24e5f1183` 工作树，在同一
+协调循环中把提交和消费 role 结果拆开。Worker 在候选 KV 暂存或回滚、promise
+可读后发通知。未就绪的 `advance` 返回，其余输入、checkpoint 和发布路径复用
+原逻辑。同步入口仍在边界之间等待。作用域计时按实际调用线程分段，放弃未消费
+role 的协调执行者先取消并等待 role 与借用的读取排空。已失败的协调器不可重进。
+
+只读复核发现通知可以内联发生或晚于 future 就绪，并找到异常后重入风险。修订了
+通知生命周期约束和失败退役。Waf 构建 260.359 s，暂存安装 2.623 s。
+`NativeEpochCoordinator*,ProviderRoleWorkerFinalizesRoleResultOnTheExistingWorker`
+17 项 / 358 条断言通过。事件驱动用例逐轮消费可读结果并核对 KV 谱系；扣住 runner
+的用例验证未就绪时交回线程，结算后到期导致回滚、无事件及重入拒绝。Worker 用例
+分别检查成功与失败的就绪通知。回执前缀 `t003-epoch-advance-`。生产 DI handler
+仍通过同步入口，挂起后的 Context 与 lease 归属需沿真实 handler 接通。
+
+安装候选用相同三核 MiniNDN 配置复跑，boot `6cebc012f6fe47d5b38a693c0b95b9b5`，
+回执前缀 `p256-cores3-epoch-advance-`。九项安装制品中更新 DI 库、Provider、
+Requester 和 oracle，Core 摘要相同。DI SHA-256
+`356f9ddb566e9ed4b4f44471d9e22e4e0cb0d70dba866c0363ee4a9b9fa3debb`。
+预热 58.888 s，四轮累计 48.086 / 92.651 / 137.872 / 183.986 s。128 个 token、
+前缀 64/128/192/256、checkpoint 认证与 11 个正常退出通过。每端 246 个样本，
+Provider 掩码始终为 `0–2` / `3–5`，峰值各 6 线程。该实跑覆盖新协调器在
+现有同步入口的回归，挂起接入和正式性能配对仍待完成。
+
+Provider CPU 配额校验沿 `cluster up --cpu-placement` 在启动前执行。加载现有单
+Provider、PP 1:1、TP 1:1 配置后，以每端 3 个 CPU 验证 `0–2` 和 `3–5` 映射，
+三种布局均接纳，分别删去一端映射中的一个 CPU 后均拒绝。部署虚拟环境中执行
+`python -m pytest -q tests/python/test_ndnsf_di_deployment_config.py`，951 项通过。
+这轮验证配置检查，单 Provider 和 PP 的三核实跑留给同候选性能配对。
+
+### Core 挂起工作排空
+
+复核 `origin/KVCache@8027f6c6b5e9` 的协作派发路径，未找到可移植的挂起租约。
+当前候选用 `CollaborationContext::retainDeferredWork` 保留 Context 和注册调用计数。
+关闭与到期先封住续跑。正常、异常和到期结算在执行步骤和外部工作都退出后转交 Face。
+复核后将续跑提交异常也纳入同一结算路径。DI 仍须由宿主保留 Provider 与 runtime，
+并在关闭时排空。Core 租约覆盖注册和 Context，实际 DI handler 尚未迁移。
+
+`scripts/build-safe.sh build -j4 --targets=async-ack-lifecycle` 首轮用时 203.808 s，
+补齐提交异常后的增量构建用时 89.993 s。最终 Core SHA-256
+`6c8b7669b9542f18ba7915e20b80a06a276bcfe317a6d6c7bee6f7c89f9af3ac`。
+`async-ack-lifecycle --run_test='CollaborationDeferred*,CollaborationCompletion*'`
+通过 7 项、139 条断言。`--run_test=Spec231ScopedDrain` 通过 7 项、81 条断言。
+新增用例在持有租约时分别触发关闭、到期和正常完成，核对续跑、登记排空及最终通知。
+
+### DI 请求终态和续跑状态的拆分
+
+基线 `24e5f118387e` 加前序工作树候选。以 `origin/KVCache@8027f6c6b5e9` 核对原
+同步协调调用，保留状态暂存、COMMIT/FINALIZE、最终响应及执行租约清理顺序。
+`NativeProviderInvocation` 持有请求统计和执行租约。生成结果先完成会话交接，再走
+单次执行共用的角色结算。交接回滚及状态发布持有各自所需标识。当前仍由同步 handler
+调用，生产续跑和 I/O 排空所有权待接通。
+
+构建 `tp-tests,async-ack-lifecycle,ndnsf-distributed-inference,DI_NativeRequester,di-native-provider,multiturn-oracle`
+时先定位提取后的 C++ 捕获错误，修正后增量用时 52.438 s，暂存安装用时 2.370 s。
+`async-ack-lifecycle` 选中 14 项 / 220 条断言全过，重建的 `native-sampling` 选中
+17 项 / 358 条全过。首次全量 TP 因缺 canonical 模型绑定而中止资产用例。用
+`Experiments/prepare-model-assets.py --recipe qwen3-0.6b-int4 --asset-root
+~/.cache/ndnsf-di/model-assets/qwen3-0.6b-int4-v1 --offline` 验证现有 SEALED 清单。
+以 `NDNSF_TEST_CANONICAL_MODEL_DIR` 指向其 canonical 目录复跑，178/181 通过。
+
+两项既有 TP 夹具缺少真实验证器所需的来源层号或密封 step 声明，补齐后各原用例
+通过，共 32 条断言。一次修补最先命中相似夹具，定向失败后改到正确位置。
+余下 `TwoWorkersRunAllLayersAndSampleAToken` 在 C8 元素误差比较超出约
+`2.54e-5` 和 `7.29e-7`，与先前基线一致，保留原阈值和失败。
+
+同三核配置通过 `cluster up --warmup-first-turn --cpu-placement` 跑安装候选。
+boot `1e5f1fef3cc3439c842a6be299704a79`，回执前缀 `p256-cores3-provider-completion-`。
+DI SHA-256 `4f7e53b1f6fb43da9e6ccdf3b3340925a1f68831893be82cd1661f17655c9647`，
+配置回执 SHA-256 `e58124820f2c8f714944076565c169e4c9e2187a3671f2fa6d16022a341f9802`。
+预热 64.322 s，计时四轮 195.339 s。128 个 token 通过独立原生 ONNX 参考，提交前缀
+64/128/192/256，checkpoint 为 `VERIFIED`，11 个进程均正常退出。两 Provider 各采
+261 组，掩码为 `0–2` 和 `3–5`，每端线程峰值仍为 6。这次运行覆盖同步生产路径
+的终态拆分，续跑接入、三核线程上限和正式配对仍待完成。
+
+### 原生 Provider 的 role 续跑
+
+原生可执行程序在已有的关闭登记、维持 Face 和排空宿主的路径内启用续跑。提交每个
+role 前预分配一个 handler 队列位置，计入原容量。结果结算回调将任务移回该队列。
+续跑资格已关闭时，由同一执行者丢弃任务并排空借用 Context 的工作。阶段和统计只在
+请求真正结算或排空后完成，瞬时控制步骤和状态提交顺序沿用前一候选。
+
+第一轮 `scripts/build-safe.sh build -j4` 的原生和回归目标用时 505.360 s。
+`async-ack-lifecycle` 选中 15 项 / 231 条，通过登记已关闭且普通队列塞满时的
+预留任务排空。 `native-sampling` 选中 17 项 / 358 条。复核补齐最后一个预留任务
+在关闭期间对所有 worker 的唤醒。独立双 worker 探针验证该任务排空后两个 worker 均退出。
+
+修正关闭唤醒后的 Waf 构建用时 485.984 s，最终二进制重复通过上述两组，共 32 项 /
+589 条。预热 boot `77474750be164cb88fc01f34421e8628` 在核对到共享队列布局变更
+涉及初次暂存沿用的旧辅助程序后主动结束，10 个进程正常退出。补建 Controller、Repo、
+Artifact Authority 和装配 Worker 的目标闭包用时 17.525 s，终版从同一构建树暂存
+九个实验制品。中断的预热排除出性能数据。终版退出后清除未被挂载或引用的初次安装
+暂存，回收 390,103,040 B，保留安装日志和运行回执。
+
+终版暂存安装 2.404 s，boot `6bb0508218ae403ebe38fb1155f70a6a`，回执前缀
+`p256-cores3-native-resumption-final-`。Core SHA-256
+`8eceda369c235b5539be8cde76e5ad220dd4a594391e370c0ebee10da8ff430b`，DI SHA-256
+`bc93ab30b1bedbb3fc5b70634bbdc139386bf2e62cb6cef17580ccfcac8577da`，配置回执仍为
+`e58124820f2c8f714944076565c169e4c9e2187a3671f2fa6d16022a341f9802`。预热
+56.087 s，计时四轮 190.058 s。独立 ONNX 参考逐轮校验 128 个 token，通过前缀
+64/128/192/256 和 checkpoint 认证。11 组进程正常退出。
+
+八份计时 Provider 统计均接纳完成，各有 34 次 `provider-generation-continuation`
+阶段调用，含首次推进。同步 `role-runtime-worker-wait` 调用均为零。这证明安装版
+两 rank 实际使用续跑。每端 246 组线程样本，掩码仍为 `0–2` 和 `3–5`，峰值各 6。
+上一同步候选为 195.339 s，两次诊断不足以估算稳定收益。输入准备和发布等待仍留在
+当前阶段，线程上限、30 秒验收与正式配对仍待完成。
+
+### 下一轮反馈输入通知
+
+对照 `origin/KVCache@8027f6c6b5e9` 的同步 `completeInputPrefetch`。仍按封存顺序
+消费输入，前一槽未就绪时保留 role 和已验收输入，登记一次结果通知并交还 handler。
+续步由 Core 调用计时器持有，读取只弱引用通知。关闭时先退役调用，再由同一 handler
+回收续步和排空 I/O。设置期间权限过期时保留本地清理，拒绝过期调用的失败响应。
+
+同版九个实验制品编译用时 268.801 s，暂存安装用时 45.115 s，含权限检查补丁带来
+的增量重编。`async-ack-lifecycle` 选中 16 项 / 239 条，验证关闭后无需等待输入通知
+即可回收，晚到通知无效。`native-sampling` 选中 17 项 / 379 条，验证真实协调器
+在反馈结果延迟期间不启动下一轮计算，就绪后继续生成。
+
+boot `5477a03a5637416dacb0d8bc945594b0`，回执前缀 `p256-cores3-notified-input-`。
+Core SHA-256 `0bb12f80768454913ec2208e076dbc08245dc2faa10d7f03048a134938cfa666`，
+DI SHA-256 `0fa09e3d765d59ae0382a6fddef0342917eaf026082ad4184613ed5b2d3fa35a`，
+沿用上一轮配置和 CPU 掩码。预热 65.121 s，计时四轮 201.818 s。128 个 token
+通过独立 ONNX 参考，前缀 64/128/192/256、checkpoint 认证和 11 个进程正常退出。
+
+非采样端计时四轮的输入挂起次数分别为 32、32、32、31，采样端均为零。
+非采样端 `epoch-input-wait` 的 handler 独占墙钟累计从上一样本的 6.056 s
+变为 0.667 ms。两端每端 267 组采样，峰值仍各 6 线程。四轮墙钟比上一样本长
+11.760 s，保留为诊断样本。首轮取包、首读屏障、发布等待、正式配对和三核线程预算待完成。
+
+### 异步 ACK 复用 handler worker
+
+上一安装版的计时回执中，采样端 128 次首读屏障累计约 0.2 ms。先减少实际常驻
+线程，保持首读屏障及事件顺序。对照 `origin/KVCache@8027f6c6b5e9` 的专用 ACK
+提交，`ack-threads: 0` 允许异步 ACK 复用 handler worker，正值仍用专用池。遥测
+随原 ACK 路径执行，截止、取消及 Face 提交不变。专用池深度读数不用于推断共享
+队列的等待。
+
+Waf 增量构建九个实验制品用时 108.180 s，暂存安装 2.362 s。Core ACK 回归
+5 项 / 33 条，涵盖共享 worker 身份和关闭后的迟到完成；调用生命周期回归
+16 项 / 239 条。部署虚拟环境中的 `tests/python/test_ndnsf_di_deployment_config.py`
+951 项通过。隔离安装的 Ops wheel SHA-256
+`89873004458a196d7573cf0e73c2fde468edcd4fd4369fcf8e40fe1de93248eb`，
+以实际 console entry point 核对异步 ACK 参数从已安装配置到原生命令的传递。
+
+沿用上一轮模型、拓扑、输入和 CPU 掩码，只在两端配置设置 `ack-threads: 0`。
+boot `0d8703c6c1de4cba8738499a07ac7955`，回执前缀 `p256-cores3-shared-ack-`，
+配置回执 SHA-256 `e232a607ac01295fb8e6c1709e076e1f5c78bc4650898826ec4da1be61fd86e1`，
+Core SHA-256 `573a8f345d5dbd7e9ee32075c8cac36ae6bfbe3f2285ed2fa69922bee552e47f`，
+DI SHA-256 `0fa09e3d765d59ae0382a6fddef0342917eaf026082ad4184613ed5b2d3fa35a`。
+预热 60.180 s，计时四轮 200.035 s。独立 ONNX 参考验证 128 个 token，提交前缀
+64/128/192/256，checkpoint 认证和 11 项非强制退出通过。
+
+两个 Provider 实际以零专用 ACK worker 启动。采样各 261 / 260 组，掩码为
+`0–2` / `3–5`，线程峰值各由 6 降至 5。非采样端仍按输入通知挂起，四轮
+次数 32/32/30/32。上一专用 ACK 样本为 201.818 s，当前仍缺正式性能配对。
+保留隔离安装的 Ops 和原 wheel，清除闲置 pytest 暂存 301,465,600 B。
+
+该次正常计时的四轮中，两端共匹配 14,336 条解码 `TENSOR_PARTIAL` 的同名发收。
+输出就绪至开始发布、发布、发布结束至远端 ready、ready 至接纳的中位数分别为
+0.118、0.867、16.430、0.552 ms。发布结束至远端 ready 的 P95 为 45.116 ms。
+448 条预填充依赖在该边界的 P50/P95 为 53.658/116.831 ms。两端按需根包任务从提交
+至应用 worker 开始的平均排队为 11.210/10.002 ms。分布统计中的并行等待会重叠，保留
+同名匹配以归因远端 ready，后续优先测量收到根包时 worker 是在执行计算、处理其它已
+就绪任务还是等待 CPU 调度。
+
+### 三核 Provider 常驻线程定位
+
+用相同安装制品和配置启动诊断 boot `292e014d51e94da8b7aac5c6561fb3d7`，对
+Provider-0 抓取一次线程栈。五个常驻线程分别执行 Face、DI role/ORT、Core 应用
+handler、Core 协作取包和 OpenABE。同配置正常运行的线程计数在两端均达 5。当前
+NAC-ABE checkout `5ed23e6` 的 `OpenAbeExecutor` 将初始化和调用放在一个线程，以
+满足 RELIC 的线程归属要求。应保留这项归属约束和独立的 Face I/O，继续定位取包池的
+首个入队调用，并检查 DI role 与 handler 是否能复用执行者且避免同步自等。
+
+诊断的回执前缀为 `p256-cores3-fetch-owner-`。独立参考、checkpoint 和 11 个进程的
+清理通过。捕获线程栈期间暂停过进程，这次墙钟不用于布局或候选的性能对比。
+
+### 每 Provider 三核的布局对照
+
+复用异步 ACK 共享 handler 的安装候选。单 Provider 用 `0–2`，PP 和 TP 的两端分别用
+`0–2`、`3–5`。各端声明 `resources.cpus: 3`，通过安装版 `cluster up --cpu-placement`
+绑定，ORT 算子内线程数均为 1。三种配置采用 RSA 数据签名、同一拓扑和源模型、同样的
+四轮 32 输入 / 32 输出 token。按计时 Requester 启动至四轮完成统计，另记预热。
+本节用于跨布局对照。SC-003 的七组同布局候选配对仍需独立完成。
+
+将每端三核配置接入准备入口后，用本地 Qwen3-0.6B INT4 资产和现有安装制品调用
+`prepare-native-deployment.py --provider-cpus 3 --benchmark-turns …`，分别生成内置
+有线单 Provider、PP、TP 的部署配置。三组均通过安装版部署检查。生成的 Provider
+额度分别为 `[3]`、`[3,3]`、`[3,3]`，非 Provider actor 仍各声明 1 CPU，四轮输入均保留。
+回执目录为 `/var/lib/spec259-t002/provider-cpu-config-{full,pp,tp}`。这是配置生成验证，
+下表的实际绑核和计时来自之前运行的同额度配置。准备和部署 Python 回归共 989 项通过。
+
+现在显式绑核的推理启动会拒绝缺失的受管 Provider 映射。用三种已生成配置核对 `[0,1,2]`
+和 `[3,4,5]`。TP 少写第二端时，`cluster up --cpu-placement` 在启动前以退出码 2 报
+`CPU placement is missing Providers: provider-1`。更新后准备与部署的 989 项回归全部通过。
+
+| 布局 | 实际 Provider 亲和 | 预热 | 四轮 | 吞吐 | 核验 |
+| --- | --- | --- | --- | --- | --- |
+| 单 Provider | `0–2` | 182.439 s | 23.565 s | 5.432 token/s | 四轮 128 token、前缀 64/128/192/256 与 checkpoint 通过，10 个进程非强制退出 |
+| PP 14/14 层 | `0–2`、`3–5` | 148.609 s | 26.943 s | 4.751 token/s | 四轮 128 token、前缀 64/128/192/256 与 checkpoint 通过，11 个进程非强制退出 |
+| TP 1:1 | `0–2`、`3–5` | 284.486 s | 204.214 s | 0.627 token/s | 四轮 128 token、前缀 64/128/192/256 与 checkpoint 通过，11 个进程非强制退出 |
+
+单 Provider 的 boot 为 `5cea6df7c3a442009bf1190f8fd99047`，配置 SHA-256 为
+`08a7024397a2b68b0be15706ae31b3b54c7c188f2f2fdf0c53afde681de9ae4c`。206 组
+线程样本的峰值为 6。回执在 `/var/lib/spec259-t002/t003-wired32-full-20261202/`，
+前缀 `p256-cores3-matched-rsa-newstate-`。旧 Repo 索引指向已经清理的包文件，
+首次在 Repo 启动前置检查失败。只换 Repo 时旧准备状态仍引用旧发布，取包超时。
+使用配套的独立 Repo、部署状态和模型准备状态，重新发布后再预热和计时。
+
+PP 的 boot 为 `f425f321c01a499c8cb47f66f4f335f2`，配置 SHA-256 为
+`83460c0769fbd37a5389908c4b8a2264a890409218fe5142a1c03a4b8661cc73`。两端各
+176 组线程采样，峰值各为 6。回执在 `/var/lib/spec259-t002/t003-wired32-pp-20261202/`，
+前缀与单 Provider 相同。两次安装制品的九项摘要与独立参考源摘要一致。清理完整关闭的
+单 Provider、PP 本轮可重取的 Provider 缓存，独占分配合计 4,975,263,744 B。保留发布
+Repo、模型准备状态、原始统计、oracle 和关闭回执。
+
+TP 的 boot 为 `90130fed5df64633af04c354281cc2a1`，配置 SHA-256 为
+`f665c47f00bfaf23a45dd0e2569781bc17ffcd82194ceeb5a75b2d86344fcae8`。两端采样
+488/487 组，峰值各为 6。计时阶段两端各有 203 组记录为 5 线程，Provider-0 另有
+1 组为 6 线程。三种布局的九项安装制品摘要和独立参考源摘要一致。TP 回执根为
+`/var/lib/spec259-t002/t003-wired32-rsa-20261202/`，前缀同上。TP 的四轮时间是单
+Provider 的 8.67 倍、PP 的 7.58 倍。14,336 条同名解码依赖在发布结束至远端 ready
+的 P50/P95 为 16.794/44.676 ms。每端按需根包任务的平均排队为 11.134/10.252 ms。
+当前三核线程峰值和 TP 30 秒目标均未达到。
+三种布局均完成 oracle 和关闭确认后，回收本轮可重取的 Provider 缓存共 8,851,251,200 B
+独占分配。保留发布 Repo、模型准备状态和完整验证回执。
+
+### 根包完成执行者的三核诊断
+
+上一三核 RSA 样本中，两端各 7,168 条解码 `TENSOR_PARTIAL` 读取均只发出一个
+Interest，重试为零。计时区间的 `/proc/<pid>/task/<tid>/schedstat` 显示两端 role
+线程分别累计约 8.20/8.32 s 的 runnable 排队。同期按需根包在应用执行者上的累计
+排队为 82.30/75.78 s，任务间可重叠。这组数据把检查范围收窄到完成任务的调度路径。
+
+复核 `origin/KVCache@8027f6c6b5e9` 未找到应用根包完成执行器的对应实现。临时将
+`NativeProviderHandler` 的跨 Provider 生成路径接到现有独立单 ready worker，保留
+`PrefetchQueue` 的验证、准入、取消和排空逻辑。这个对照同时改变了完成任务与 role
+计算的并发方式，以及 ready 队列的优先顺序。独立只读审查后构建用时 56.125 s，
+暂存安装 2.643 s。`prefetch-transport` 的排队、读注册和分段交接三项通过，共 1,135
+条断言。该行源码在隔离候选安装后恢复。
+
+沿用 `p256-cores3-shared-ack-` 的 ECDSA 配置、warmup、四轮输入和 CPU 掩码，九项
+安装制品中只有 DI 库摘要变化，新摘要为
+`3a6cb5c0ea2f0dc51601aacd5f483922298b74457c6d67291f8e627ec8b367ce`。新 boot
+`9b3cc2d5c3ed4d6f8c1ad6af4fd02673`，回执前缀 `p256-cores3-independent-ready-`。
+
+| 观测 | 与 role 共用执行者 | 独立单 ready worker |
+| --- | ---: | ---: |
+| 预热 | 60.180 s | 39.645 s |
+| 暖态四轮 | 200.035 s | 100.208 s |
+| 全部根包任务平均排队（Provider-0 / Provider-1） | 11.023 / 10.002 ms | 0.059 / 0.060 ms |
+| 解码 partial 发布结束至远端 ready（P50 / P95） | 16.430 / 45.116 ms | 4.344 / 17.240 ms |
+| 计时阶段稳定线程数（每端） | 5 | 6 |
+
+本次独立参考核对 128 个输出 token、前缀 64/128/192/256 和 checkpoint，11 个进程
+非强制退出。下一候选需要让现有 Core 执行者接手这类已就绪的短任务，同时保持 Face
+只做 I/O，并检查取消、关停和兼容 I/O 等待能否共存。30 秒、三核线程预算和正式配对
+仍需验证。
+
+关闭后按恢复的源码重建常规 Waf 制品，用时 51.038 s。DI 库与该对照基线的暂存库逐字节
+一致。回收诊断候选暂存目录 427,388,928 B，保留九项制品摘要、原始统计、oracle 和关闭
+回执。
+
+### Core 取包池接手已就绪依赖
+
+跨 Provider 生成由 `NativeProviderHandler` 将已就绪根包完成任务提交到 Core 的
+`CollaborationContext::makeDependencyCompletionSubmitter`。该提交短借 Provider owner，
+复用现有有界取包队列，允许空池启动一个 worker。已有 worker 时这条路径不触发扩容。
+长期等待的兼容读取继续走原独立队列。Provider 关闭先封住 owner，取包池在销毁前排空。
+对照 `origin/KVCache@8027f6c6b5e9`，原 Core 取包池已存在，旧版 DI 没有这个就绪
+完成提交口。
+
+独立只读复核后用 Waf 统一构建耗时 497.863 s，暂存安装 2.706 s。`prefetch-transport`
+五项 / 2,417 条断言通过，包含真实 Core 提交口在成员缺失时继续执行其他任务，以及取消
+后迟到成员只结算一次。ACK 五项 / 33 条和 Core 调用及排空十六项 / 239 条通过。竞争的
+同步分配或 scope key 读取还需单独压力验证。
+
+使用相同 ECDSA P256 配置和三个一组的显式 CPU 掩码。boot
+`b32c0b69f22a4666a9d319c27fa83a7b`，前缀 `p256-cores3-core-fetch-ready-`，配置 SHA-256
+`e232a607ac01295fb8e6c1709e076e1f5c78bc4650898826ec4da1be61fd86e1`。Core/DI 库摘要为
+`8548737bf900a8cc15912b92c23fece3ae112a91e1687ace62d6f11630f28ac1` 和
+`28d414ad53499dbc3816fb6059556f6f22eba614d53a32889b5ea1a76b5718f5`。安装候选和九项
+制品摘要保留于本轮暂存与回执目录。
+
+预热 38.854 s，四轮 98.167 s，吞吐 1.304 token/s。独立 ONNX 参考核验 128 个 token、
+四轮前缀 64/128/192/256 和 checkpoint，11 个进程非强制退出。两端分别采样 139/138 组，
+掩码为 `0–2` / `3–5`，峰值各为 5。两端各 98 组计时样本均为 5 个进程线程。
+
+| 四轮观测 | role 共用执行者 | Core 取包池 |
+| --- | ---: | ---: |
+| 根包任务平均排队（两端） | 11.023 / 10.002 ms | 0.063 / 0.059 ms |
+| 14,336 条解码 partial 发布结束至远端 ready（P50 / P95） | 16.430 / 45.116 ms | 4.204 / 17.436 ms |
+| 上述区间并集（解码） | 162.380 s | 59.736 s |
+| 发布结束至远端 ready 区间并集（448 条预填充依赖） | 16.696 s | 10.267 s |
+
+并集消除了同类发收的重叠，仍可能与其他计算阶段重叠。接下来在剩余区间内分别核对首个
+Interest 的发送、Face 收到 Data、验证完成和重组可用的时间。此轮通过正确性和清理核验，
+30 s、三核线程预算、饱和场景和正式配对仍待完成。
+
+### Core 共享完成路径的收发分解
+
+使用同一安装制品、模型、ECDSA 签名和 `0–2` / `3–5` 亲和，
+用 `cluster up --timing --debug --warmup-first-turn --cpu-placement` 打开 Core Provider
+TRACE 和控制计时。第一个诊断 boot `7f1f80c9e1964a74b5b474ad965d7129`
+使用了错误的接口简称，随后又触发旧证据目录的 `STORAGE_BUDGET_EXCEEDED`，保留失败
+和清理回执。第二次使用实际接口 `provider0-eth0`、`provider1-eth0`，把部署状态和日志
+放到独立目录并复用原 Repo 和缓存。boot `3addf9b77a854f2790a51c8684c93a36`，回执前缀
+`p256-cores3-wire-fresh-`。四轮 92.052 s，独立参考、checkpoint 和 11 个非强制退出
+通过。此轮开启跟踪，仅用于归因。
+
+在计时 Requester 启动后，用 `tcpdump -p -s 1016 -B 4096 -c 50000 --time-stamp-precision=nano`
+捕获两个 Provider 的 UDP 6363 首片和 IPv4 后续分片。每端捕获 50,000
+帧，内核丢弃为零，前后时钟偏移差为 0 ns。首轮 3,584 条解码 partial 中有 3,580 条同名
+Data 连到两端抓包与 Core 时间戳。缺失或歧义的 Data 3 条，Core 时间戳 1 条。按实际
+线上的 `/MANIFEST` 根名和 IPv4 标识配对。3,550 条的 Interest 在发布返回前已到生产端。
+
+| 区间 | P50 ms | P95 ms |
+| --- | ---: | ---: |
+| 生产端收到 Interest 相对发布返回 | −7.039 | −3.860 |
+| `Face::put` 返回至生产接口首片 | 0.549 | 10.762 |
+| 生产接口首片至末片 | 0.064 | 0.580 |
+| 生产接口末片至接收接口首片 | 0.575 | 9.861 |
+| 接收接口首片至末片 | 0.065 | 0.905 |
+| 接收接口末片至 Core 回调 | 0.159 | 0.650 |
+| 回调至验证完成 | 0.391 | 0.589 |
+| 验证完成至张量 ready | 0.504 | 0.750 |
+| 张量 ready 至 role 接纳 | 0.650 | 2.557 |
+
+各段分位数分别计算。`Face::put` 返回前异步发送已经开始的 3 条样本保留在带符号统计
+中。在当前负载，发送后至生产接口及两 Provider 接口间的长尾仍需分解。两次诊断的四个
+Provider TRACE 日志均在退出后压缩为 `.log.zst`，解压校验 SHA-256 后回收明文，日志文件
+总大小缩小 677,314,241 B。保留抓包、运行配置和完整验证回执。
+
+### 只固定 Router NFD 的对照
+
+关闭跟踪，继续用同一组制品、ECDSA、四轮负载及 Provider 亲和。两次运行的独立参考源和
+九项安装制品摘要一致。配置仅使用独立的状态和输出目录，并通过 `cluster up --cpu-placement`
+在第二次对照加入 `"nfd.router": [2]`。CPU 2 也属于 Provider-0 的三核组。其他 NFD
+和辅助进程继承原亲和设置。
+
+| Router NFD 亲和 | 预热 s | 暖态四轮 s | 发布结束至远端 ready P50 / P95 ms | 解码区间并集 s |
+| --- | ---: | ---: | ---: | ---: |
+| 继承宿主亲和 | 36.328 | 96.117 | 3.961 / 16.704 | 56.430 |
+| 固定 CPU 2 | 37.195 | 100.256 | 4.341 / 18.819 | 62.041 |
+
+boot `30e5ff7b8d5e45fa9074b1cabd20374c` 和 `94cbce1b77c34aa39895acedb3f8de0f`
+分别使用 `p256-cores3-router-shared-` 和 `p256-cores3-router-pinned-` 回执。两次均核验
+了 128 个 token、四轮前缀、checkpoint 和 11 个非强制退出。Provider 掩码为 `0–2` /
+`3–5`，线程峰值均为 5。固定 CPU 2 的一次对照多用 4.139 s（4.3%）。保留 Router
+默认亲和。此对照测量 Router 与 Provider-0 共用 CPU 2 时的效果。
+
+### Face 与 NFD 的调度优先级对照
+
+沿已安装 `di-native-provider` 的 `face.processEvents()` 和 ndn-cxx `Face::put` 检查，发送由
+主线程事件循环接手，Provider 使用本地 Unix socket 连接 NFD。各组关闭跟踪，保留同一
+安装制品、ECDSA、四轮输入和 `0–2` / `3–5` Provider 掩码。控制组保持 `nice 0`；
+Face 组只将两端 Provider 主线程设为 `nice -5`，NFD 组只将四个 NFD 主线程设为
+`nice -5`。通过已记录 PID 和实际可执行文件核实执行者，并在计时 Requester 启动后
+约 17 ms / 20 ms 调整 Face / NFD 组的优先级。各组采样的 Provider 工作线程都为 `nice 0`。
+
+| 调度权重 | 暖态四轮 s | 解码 partial 发布结束至远端 ready P50 / P95 ms | 解码区间并集 s | Face 可运行排队累计（两端） s |
+| --- | ---: | ---: | ---: | ---: |
+| 默认 | 98.961 | 4.173 / 17.314 | 59.556 | 4.728 / 4.207 |
+| 提高 Face 主线程权重 | 99.606 | 4.098 / 17.944 | 59.969 | 1.072 / 1.143 |
+| 提高 NFD 主线程权重 | 97.500 | 4.138 / 17.323 | 59.073 | 5.018 / 4.708 |
+
+控制组、Face 组、NFD 组的 boot 分别为 `282be44f12c94ef69ef93db4f486cb50`、
+`2e55c68b51604251afc1c30838a5bbec`、`225adf80de0e48c8b6d48df3ee829b18`，回执前缀为
+`p256-cores3-io-control-`、`p256-cores3-io-face-`、`p256-cores3-io-nfd-`。控制组采样脚本
+最初使用了 Python 3.8 不支持的 `Path.readlink`，回执保留了错误。计时过程中用
+`os.readlink` 复核了原有 `nice 0`，进程自然结束后用同一隔离安装 oracle 校验数据。
+三组均独立验证 128 个 token、四轮前缀和 checkpoint，11 项退出非强制。两端峰值均为
+5 线程。优先级改动随隔离进程退出释放。
+
+提高 Face 权重减少了操作系统可运行排队，四轮耗时和逐包余量接近控制组。提高 NFD
+权重的单次样本缩短约 1.5%，观测仍在约 98 s。保留原优先级，后续将发送端内部、
+转发和既有角色执行资源拆分验证。
+
+### Core 依赖完成队列饱和回归
+
+在认证分段的真实 Core 提交口已有用例中，先占住取包 worker，再提交任务直到同一有界
+队列拒绝。队列满时仍只有一个 worker，已接纳的任务保持排队。解除占用后全部排空，
+同一个测试继续验证真实清单传输。取消变体保留迟到成员只结算一次的断言。只读复核了
+同一池的身份以及异常退出时 promise 的释放路径。Waf 构建 `prefetch-transport`
+23.189 s。认证分段、共享 Core worker、显式共享 pool 和取消排空共五项、2,424 条
+断言通过。该用例验证 ready 完成队列有界，实际同步 assignment、scope key 与 ready
+任务争用仍待单独覆盖。
+
+### 三核 Core 共享池下的单额度对照
+
+用当前 Core 取包池路径复测旧单额度结论。隔离候选仅把
+`GENERATION_PREFETCH_PER_PRODUCER` 从 2 调成 1。此额度作用于每个生成角色和 epoch
+内的 Producer 读取前瞻。当前 step 的必需输入、签名校验、lineage、取消和截止沿原路径。
+只读复核后 Waf 构建 36.464 s，隔离安装 3.428 s。18 项协调器、取消及角色工作队列
+检查共 384 条断言通过。固定断言双额度的补发用例由恢复后的正式构建验证。
+
+控制为 `p256-cores3-io-control-`，隔离候选为 `p256-cores3-one-future-read-`。两组共用
+ECDSA、四轮负载、独立参考源和每端三核的掩码。运行状态及证据目录隔离。九项制品
+中仅 DI 库摘要变化，隔离候选摘要为
+`bca17bd276eed57e6f0ff67cb4d96b8c1b9d98060110783790856909b634e8a4`。
+
+| 指标 | 双额度 | 单额度 |
+| --- | ---: | ---: |
+| 预热 | 36.649 s | 57.903 s |
+| 暖态四轮 | 98.961 s | 184.808 s |
+| 每端 bootstrap / 接纳后补发 | 264 / 7,128 | 132 / 7,260 |
+| 每端提交至 ready 的解码读取峰值重叠 | 2 | 1 |
+| 发布返回后才提交的解码读取 | 95 / 14,336 | 2,187 / 14,336 |
+| 解码发布结束至远端 ready P50 / P95 | 4.172 / 17.314 ms | 14.169 / 42.815 ms |
+
+提交时间来自应用读取记录。峰值为应用提交至张量 ready 的区间重叠。隔离候选 boot
+`45db65ffd190483caa6b70036792b082`，128 个 token、四轮前缀及 checkpoint 通过独立
+参考，11 个进程非强制退出。两端峰值均为 5 线程。保留双额度，后续优化各已到达
+Interest 对应的发送与转发延迟。
+
+恢复双额度并重新构建用时 21.996 s，DI 库与正常 Core 取包池候选逐字节一致。双额度
+补发用例在恢复后的制品上通过 14 条断言。退出和校验完成后回收隔离候选的可再建暂存
+427,401,216 B，保留原始统计、artifact 摘要、oracle 和关闭回执。
+
+### Core 完成任务与缺对象的 admission 同时推进
+
+扩展 `ConcurrentMissingInputsDoNotBlockIndependentCoreRead`。该测试经真实
+`startInputAdmission` 启动两个缺对象的读取与一个能完成的独立读取，再经
+`makeDependencyCompletionSubmitter` 提交 ready 任务。在两个读取仍未结算时，独立
+admission 和 ready 任务均须完成。随后取消两个缺读，检查两项都以 `Cancelled` 收尾，
+独立结果仍有效。该夹具的 acquisition 预算设为 2 s，使检查发生在主动取消之前。其余
+场景沿用各自预算。
+
+同一批构建后的 `input-admission` 四项、33 条断言通过，覆盖混合推进、有限输入、Face
+线程等待约束和取消时的凭据失效。这个结果覆盖挂起的通用 admission 与 ready 工作共存，
+同步 assignment 与 scope key 任务占住 Core worker 时的排队仍待实测。
+
+### Provider 链路整形对三核 TP 的影响
+
+同一 Core 取包池候选、同一 P-256 四轮工作负载、同一 ECDSA 和同一参考源。三组均用
+已安装 CLI 的 `cluster check`、`cluster up --timeout 900 --warmup-first-turn --cpu-placement
+<placement.json>`、`cluster down --timeout 60`。Provider-0 绑 CPU `0–2`，Provider-1
+绑 `3–5`。各端实测峰值均为 5 线程。请求端到 Router 的双向 2 ms 延迟、各端 1 Gbit/s
+HTB 限速、应用制品摘要、默认调度权重均一致。仅改变两条 Provider 链路的 NetEm 延迟
+配置，并用运行中六个接口的 `tc -s -j qdisc` 和 `tc class` 回读。
+
+| Provider 链路 | boot ID | 预热（s） | 暖态四轮（s） | 解码发布完成到远端 ready P50 / P95（ms） | 等待区间并集（s） |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 正式拓扑，配置 0.1 ms，回读 99 µs | `c3262b76ef554a2291eecf2df7098950` | 37.017 | 98.484 | 4.112 / 16.982 | 58.568 |
+| 保留 NetEm，延迟设为 0 ms | `fb26bfea9ee1425eaef63d80a20d89a8` | 26.699 | 56.407 | 1.157 / 2.742 | 17.431 |
+| 省略延迟项，未挂 NetEm | `708d1ab1379b4c8fb1fd0df46f9a9cbf` | 26.849 | 55.642 | 1.149 / 2.505 | 17.188 |
+
+每组匹配 14,336 条解码依赖。正式组和零延迟组的 54 条 NFD 路由命令完全一致。省略
+延迟项时，MiniNDN 的默认链路代价使其中 30 条命令的 `cost` 数字改变，前缀、接口和
+下一跳相同。个别解码读取在发送 API 返回之前已 ready，按零等待计入并集。三组的独立
+`multiturn-oracle` 均通过 128 个 token、前缀 64/128/192/256
+和 checkpoint 校验，11 个进程均正常退出。原始配置、制品摘要、qdisc、线程、oracle
+和退出回执位于 `/var/lib/spec259-t002/t003-wired32-ecdsa-20261202/`，按
+`p256-cores3-shape-{standard,zero-netem,no-netem}-` 定位，前两次的成功回读文件为
+`*-qdisc-recheck.json`，零延迟组为 `*-qdisc.json`。
+
+将 NetEm 延迟归零使本次四轮耗时减少 42.077 s。保留零延迟 NetEm 与直接移除的差值为
+0.765 s。正式组与零延迟组，解码张量 ready 至发布完成的 P95 分别为 1.685 / 1.636 ms，
+远端 ready 至接纳的 P95 分别为 2.256 / 1.965 ms。四轮 Provider 进程 CPU 时间分别为
+37.488 / 42.993 s 和 35.117 / 40.331 s，按两端单独计量。这三个区间均没有跟随墙钟
+同比缩短。三个配置各跑一次，证据将主要差值收窄到发布完成至远端 ready。内核定时、
+排队和转发各自的贡献待查。固定正式拓扑评估应用改动，零延迟组仅用于归因。三组均
+高于 30 s 且超过每端三线程预算。
+
+### 双 rank 归约与 IP 分片
+
+按轮次、解码 epoch、ATTN/MLP 和层号匹配两端的 7,168 个归约。每个归约分别取两端
+最晚的输出 ready、发布返回、输入 ready 和接纳，再对同类区间取并集。这里衡量两端
+都完成各边界的时间。上一节分别计算每条边。
+
+| Provider 链路 | 输出 ready 至发布返回并集（s） | 发布返回至输入 ready 并集（s） | 输入 ready 至接纳并集（s） | 输出 ready 至接纳总并集（s） |
+| --- | ---: | ---: | ---: | ---: |
+| 0.1 ms，MTU 1500 | 8.096 | 47.738 | 5.464 | 61.298 |
+| 0 ms，MTU 1500 | 8.294 | 10.034 | 4.657 | 22.970 |
+| 0.1 ms，Provider 路径 MTU 9000 | 8.600 | 40.053 | 5.734 | 54.387 |
+
+MTU 对照使用同一九项安装制品。用 `nsenter --target <NFD PID> --net ip link set dev
+<interface> mtu 9000` 设置本次部署的两个 Provider 接口及对应的 Router 接口，核对实际
+进程归属和命名空间。Requester 链路仍为 MTU 1500。六个接口的 NetEm 回读和 HTB 速率、
+NFD 路由命令和 Provider 亲和与正常配置一致。初次回读脚本未处理 `tc` 的嵌套延迟字段，
+在计时 Requester 启动前重新回读到四个 9000 端口。计时阶段 88 组 IPv4 计数中，两端
+Provider 的 IP 分片与重组计数均为零。对照 boot `9cdf0c343d3b4347a847e3cc4db733ae`，
+配置 SHA-256 `938070f601222cecc0d31cff4110b7e7dcde566e385cef89b44ea716d99be0e5`，回执前缀
+`p256-cores3-mtu9000-`。预热 34.778 s，暖态四轮 88.618 s，独立参考、checkpoint 和
+11 个进程非强制退出均通过。较标准样本快 9.866 s，仍有约 40 s 落在发布和输入 ready
+之间。每种 MTU 此处各一组。正式拓扑沿用原 MTU。
+
+### 内联发布只构造选中的批次
+
+`NdnsfCollaborationDependencyIo` 沿 `origin/KVCache@8027f6c6b5e9` 已有的内联封装、
+签名整批大小检查、回退和原件重放路径，改为按选中的表示构造批次。能内联时直接把
+根包缓冲移交给发布批次，余段照原顺序发布。普通根包和全部分段的缓冲只在需要非内联
+发布时构造。清单认证、签名、保护参数、名称、顺序及续读条件沿原路径。
+
+Waf `-j4 --targets=ndnsf-distributed-inference,prefetch-transport,tp-tests` 构建 47.609 s，
+暂存安装 2.700 s。内联单包、内联余段、实际签名后超限回退、取消、变更拒绝、原件重放
+及磁盘回读共 11 项 / 1,324 条断言通过。三个 TP 用例在验证 SEALED 模型清单并绑定到
+构建库后通过 44 条断言。第一次测试筛选未匹配用例，TP 首次缺少模型绑定。修正选择器
+与调用环境后验证，未变更夹具或判据。
+
+仅替换已安装候选的 DI 库，SHA-256
+`9f132deb0f39c22012859f79ea6ee1ab52da99b6a6f5c412daa0b3c4e8b11598`。同一正式拓扑
+回读全部接口 MTU 1500，保留签名、四轮输入和三核掩码。boot
+`89b7e659ada6499eb67455f7389c64db`，配置 SHA-256
+`3ef484adf1f9b306b61bb0d800f7e8a1bac6ae07f77d8e9a8e3c751b5c39c35d`，回执前缀
+`p256-cores3-inline-buffer-`。预热 35.255 s，四轮 94.688 s，128 token、四轮前缀和
+checkpoint 通过独立参考，11 个进程非强制退出，两端峰值各为 5 线程。解码 14,336
+条 partial 读取无重传。两端最后输出 ready 至发布返回并集为 8.214 s，标准旧样本
+为 8.096 s。总墙钟的单次差值主要落在远端 ready 之前，尚未测出减少缓冲构造对墙钟
+的独立收益。
+
+退出后按候选 DI 摘要核对隔离安装目录，回收本次生成的重复暂存制品 130,695,168 B，
+保留候选 DI 库、构建与测试日志、模型输入和运行回执。
+
+### 内联余包到齐后续跑
+
+复核 `origin/KVCache@8027f6c6b5e9` 的 rolling batch，保留原 exact name、Producer
+签名检查、根包绑定、分段承诺和 AEAD 验证。可内联的对象在实际发布时，可能把首段
+嵌进根包，也可能因签名后的包超过上限而把全部分段分开发布。接收端完成根包检查后，
+若余段可装进原首个批次额度，复用同一 exact batch 入口、no-progress 截止和完成通知，
+保存根与取包句柄并交还现有 worker。余段到齐才入队，仍沿原路径重组并接纳。跨多个
+预算批次的读取继续用滚动兼容路径。对象仍占同一读取槽，取消撤回该批次，迟到包不再
+结算。技术边界及原有兼容路径见 [设计](../contracts/code-design.md#依赖完成后调度计算)。
+
+Waf `-j4 --targets=ndnsf-distributed-inference,prefetch-transport` 构建 27.547 s，隔离安装
+2.173 s。安装版正式配置只换 DI 库，SHA-256
+`86514180dd69843f5bab79a47fb66266d55e46826f240d758ca7afa736602058`。boot
+`325be4126ac04c0a9b7f98c149f72b67`，配置 SHA-256
+`2ef721a40fb5801de258e33573efbbad7c14f0f2e908bd94af22153ae9f90a67`，回执前缀
+`p256-cores3-async-members-`。预热 37.505 s，四轮 99.476 s，独立参考通过 128 token、
+前缀 64/128/192/256 及 checkpoint，11 个进程正常退出。两端各采样 138 组，实测亲和
+`0–2` / `3–5`，峰值各 5 线程。计时阶段两端的内联根包回退计数都为 0。这一行确认原
+CPU TP 的生成仍可达。新分段路径由 Core 发布、取包、验证和接纳的集成夹具覆盖。最终
+复跑 19 项 / 3,416 条断言，包含首段内嵌和实际签名后超限两种包布局。扣住一个成员
+时，独立任务在同一 Core worker 上完成，读取槽未释放且兼容池未启动。取消后结果只
+结算一次，恢复送达的成员不会再次推进。退出后回收重复暂存制品 130,686,976 B，保留
+候选 DI 库、测试日志和运行回执。
+
+### 内联余包跨窗口续跑
+
+沿 `origin/KVCache@8027f6c6b5e9` 的 exact 批次和滚动字节额度，把读取光标、已收段、
+承诺摘要和累计字节留在当前读取槽。每次只发下一批，收到完成通知后用同一执行者验证
+并更新读状态。重组和张量接纳仍等全部分段验证，取消撤销正在等待的批次，同一槽只
+结算一次。跨 worker 的墙钟保留，线程 CPU 仅在同一执行线程的计时区间记录。
+
+新夹具用七段对象验证首段内嵌后至少跨两批。扣住第二批中的一个成员时，独立工作仍
+能由同一个 Core worker 推进，后续批次未发，读取槽未释放，兼容 worker 未启动。另
+一次在此边界取消，重复送达迟到成员仍只结算一次。新增用例独立通过 94 条断言。原生
+transport 套件选中 80 项 / 6,518 条断言全部通过。未选需要专用性能探针或大文件压力
+输入的四项。Waf 批次构建 90.365 s。补齐跨线程计时边界后增量构建 25.818 s，打开
+计时复跑 20 项 / 3,510 条断言全部通过。
+
+隔离安装 1.939 s。同一 ECDSA P-256 正式配置只替换 DI 库，SHA-256
+`1badc9cd53c6d05ea55ba02e145a13239ac6d6065515d9faf8b8fbde0759d24c`。boot
+`c454755f6103454dbf67511b2de6d035`，配置 SHA-256
+`37e8c9ac7223b630890a67d9dd6a4ad6efd69ca24feffe686d90afef5fa7a158`，回执前缀
+`p256-cores3-rolling-members-`。预热 37.977 s，暖态四轮 100.085 s，独立参考校验了
+128 个 token、前缀 64/128/192/256 和 checkpoint，11 个进程正常退出。139 组线程样本
+核实两端掩码 `0–2` / `3–5`，峰值仍各 5 线程。常用 0.6B 配置的内联余包计数为 0，
+跨窗口行为由 transport 夹具覆盖。回收本次重复暂存制品 130,695,168 B，保留候选 DI
+库和验证回执。
+
+### 实际线程来源与保护组准备复用
+
+同一 MiniNDN、ECDSA 和三核 P-256 配置对已安装的跨窗口候选做两次诊断。用
+`strace -ff -ttt -k --seccomp-bpf -e trace=clone,clone3` 记录同一 Provider 进程的
+线程创建和退出，再用仅对两个 Provider 加载的诊断 `pthread_create` 包装记录用户栈。
+按已安装制品摘要及符号偏移解码，正式计时不使用这些探针。clone 诊断 boot
+`df86ae3a8d7442a7b343d71c23e742f1`，创建栈诊断 boot `be7ce35658644232aea91e49b5dc35ed`。
+回执前缀分别为 `p256-cores3-thread-creation-` 和 `p256-cores3-thread-origin-`。
+两次均完成四轮、独立参考和 checkpoint，11 个进程正常退出。
+
+每端创建 12 个线程，其中保护组准备占 5 个，对应预热与四次请求。clone/exit 计算
+全程同时存活峰值各为 6，7 个线程的寿命小于一秒。每端取包池的**首个任务**来自
+`prepareCollaborationAssignmentAsync` 的外部 assignment 读取。收到 Selection 后
+它沿原路径验签、解密并检查长度和摘要。ACK 使用已有应用 handler，随后 DI 计算、
+OpenABE 和 Face 均有独立归属。安装、ndn-cxx 日志和末尾关停均能在创建栈区分。
+秒级采样只适合稳定线程数，不能证明短线程的峰值。
+
+复核共享执行者前的等待边界。最新冷密钥续跑回执中，保护组工厂在 grant 获取期间已完成。
+各端预热与四轮合计 10 次 `protected-group-join`，等待区间为 7.69–14.10 µs；Provider-0
+首个样本的组工厂解析和 TPM 解封分别占 2.564 ms、1.058 ms，同轮 grant 获取占 9.304 ms。
+工厂目前借用调用 Context，handler 在 grant 成功后 `.get()`，提前返回的 guard 也 `.wait()`。
+把这些工作直接提交回当前唯一 handler 会自等。共享执行者的先验检查应覆盖工厂内联
+或完成驱动后的授权 join，以及旧同步大对象读取保留自身排空路径的情况。
+
+沿 `origin/KVCache@8027f6c6b5e9` 的授权 join 复核组工厂。生产工厂只用已接纳的
+Selection 字段、不可变 Context 及本地 TPM 解封，沿 `makeDependencyCompletionSubmitter`
+进入已有有界取包池。继续与 grant 获取重叠，在装配和执行前取得组准备结果。grant
+提前返回或抛出时，作用域结束前等待已提交工厂归还 Context，队列拒绝则终止本次调用。
+Waf 构建 59.833 s，隔离安装 2.359 s。正向两 role、真实 ORT，错误请求绑定、错误
+sealed grant 以及阻塞时关闭，共 4 项 / 109 条断言通过。首次测试使用了无写权限的
+默认发布暂存目录；用 `tests/run-checks.py` 的进程隔离环境复跑通过。
+
+对候选再次记录 clone/exit 与创建栈。九项制品中只替换 DI 库，SHA-256
+`0b749429e9fa1da2488e20766f1d5894f067f477f57ea1df7e9f6e321e2adc4f`。boot
+`00f13be1d94f4da19ad4e62d795615ef`，配置 SHA-256
+`5ad47073478d4f6e206b7fd1ba1c6e575004074d95ccdba930a9f91c3c2a960a`，回执前缀
+`p256-cores3-bounded-group-`。两个 Provider 的全程创建数各从 12 降至 7，保护组准备
+的 5 个临时线程全部消失。关停前的同时存活峰值各从 6 降至 5。关停仍启动一个
+`shutdownWithLiveFace` 的清理线程，因此全程峰值仍为 6。预热 36.019 s，带探针四轮
+88.713 s。独立参考校验 128 个 token、前缀 64/128/192/256 和 checkpoint，11 个进程
+正常退出。耗时仅用于诊断，正式速度配对待完成。退出后回收重复暂存制品 130,691,072 B，
+保留候选库、创建栈、clone/exit 记录和验证回执。
+
+### 关停期间在 Face 事件间检查排空
+
+`DI_NativeProviderExecutable` 沿现有关闭、排空和资源释放顺序，在 Face 事件之间调用
+`drain(0ms)`。host、session 和 resident 继续使用各自原有的截止时间。host 超时仍以
+失败退出，避免销毁仍被 handler 借用的对象。沿 `origin/KVCache@8027f6c6b5e9` 复核
+旧路径也以 `std::async` 单独启动清理线程。Waf 构建 37.570 s，隔离安装 2.334 s。
+`async-ack-lifecycle` 的 `Spec231ScopedDrain` 通过 7 项 / 81 条断言，覆盖普通 handler
+阻塞、外部 assignment、在途 exact 读取、关闭和注册替换。
+
+同一 P-256 诊断制品仅换已安装的 `di-native-provider`，SHA-256
+`dc8a02aaeb39e8aad1c162de05189b492d03a3c04a6190e258e4e6ac00048bc7`。boot
+`f51e8ed651604d25a37507f8f2f87ad2`，配置 SHA-256
+`499e223fd962a8e97556ca19f647e58ccf01812a2354728fbce7be00ba3b966f`，回执前缀
+`p256-cores3-poll-drain-`。带探针四轮 89.665 s，128 个 token、各轮前缀与 checkpoint
+通过独立参考，11 个进程正常退出。clone/exit 显示两端均少创建 1 个线程，全程同时
+存活峰值从 6 降至 5，实际亲和为 `0–2` / `3–5`。此样本用于诊断线程预算。
+
+运行中关闭的 boot 为 `ed17a5ec28e240c48d41f9ddf805f79a`，配置 SHA-256
+`50f49a58042ccbc2d80b422abe5ee1ee2c1b004173a18af6a4f6ebac3adee490`，回执前缀
+`p256-cores3-poll-drain-live-close-`。确认计时 Requester 已启动、Provider-0 的该次
+生成已进入协调器且尚未完成后，按 PID、启动时间、可执行程序和部署 boot 核对归属，
+由 pidfd 发送 `SIGTERM`。该 Provider 完成 host 和缓存排空，session/resident 均已
+drain，线程跟踪证实退出码 0。Requester 随 Provider 退出结束，首个失败点为
+`CHILD_EXIT:provider-0:0`。11 个进程均无强制清理，两端全程各最多 5 个线程。
+回收重复暂存制品 332,398,592 B，保留候选程序和运行回执。
+
+### 首轮输入和模型准备续跑
+
+对照 `origin/KVCache@8027f6c6b5e9` 的 `fetchInputs` 与 `prepareRunnerAsync`。现有
+`advanceWithWorkReady` 接收可取消的首轮读取和模型准备完成通知。首轮所有远端协调
+输入均支持可取消预取时，沿现有读槽等结果并保存 role 和已接纳输入。含旧式读取的
+布局继续按原顺序读。模型准备继续由有界 role worker 执行，成功、失败或队列拒绝均
+在 future 结算后通知。首读失败、取消和退出仍沿原 guard 排空借用 Context 的准备任务。
+
+Waf 将 Provider、协调器 C++ 用例和 transport/Core 目标合批构建 259.016 s，隔离安装
+2.980 s。`native-sampling` 18 项 / 385 条断言，`prefetch-transport` 15 项 / 2,930 条，
+`di-core-assignment` 4 项 / 109 条全部通过。扣住首轮的输入和模型准备，确认当前
+协调调用返回、通知前无角色执行、后续续步只消费一次。还验证了有界队列拒绝、真实
+两 role ORT 推进、错误 grant 及进行中关闭。
+
+同一三核 ECDSA P-256 配置换两个安装制品。DI 库 SHA-256
+`c459470facf09fe73aa953f3c5e0146b51df27def7cc43cf9f9ee6593912f3ec`，Provider 程序
+SHA-256 `0adf48936addcd432f20b3d38de48776aadee29773a78155b402a2062fe5b35e`。boot
+`8182a8faae8948fc8290a3781c1872fa`，配置 SHA-256
+`f5da34e31e1e4c7dbc7c5914556220cd4890f46100b47f0ee3d655dfd7932b3e`，回执前缀
+`p256-cores3-startup-continuations-`。预热 38.926 s，暖态四轮 95.071 s。独立参考
+校验 128 token、四轮前缀及 checkpoint，11 个进程正常退出。每端在预热和四次请求
+中实际报告两次模型准备挂起。136 组采样的亲和为 `0–2` / `3–5`，峰值各 5；此次
+正常运行用秒级采样，短线程仍需用创建/退出事件核对。
+
+同一安装候选的运行中关闭诊断使用 boot `4f6346b5c346482d906579bfe00bc312`，
+配置 SHA-256 `71dc081a4048b587b749d3e851394a898e2cba6c1d52462f85cdbf296a2a43bb`，
+回执前缀 `p256-cores3-startup-continuations-live-close-`。测量 Requester 已启动，
+确认 Provider-0 的该次协调进入且尚未结算后，用 pidfd 给该运行的 Provider 发
+`SIGTERM`。该次请求未报告完成，session 和 resident 均排空，Provider 退出码 0。
+部署首个失败点为 `CHILD_EXIT:provider-0:0`，11 个进程均无强制清理。kernel
+clone/exit 记录确认两个 Provider 各最多同时存活 5 个线程。回收重复暂存制品
+130,691,072 B，保留经 SHA-256 复核的两个候选制品和运行回执。
+
+### Core 同步读取与 CPU 布局复核
+
+复核 `origin/KVCache@8027f6c6b5e9`，旧实现的外部 assignment 和 scope key 读取也在
+Pool worker 等待 `fetchAndDecryptLargeDataUntil`，该分支未提供 Ops CPU 布局校验。
+当前 `prepareCollaborationAssignmentAsync` 和 `maybeFetchCollaborationScopeKey` 与
+`makeDependencyCompletionSubmitter` 共用 Core 取包池。扩展
+`CloseDuringExternalAssignmentPreparationDrainsWithoutHandler`，用两次真实挂起的
+外部 assignment 确认两个缺读 Interest 均已发出，再经实际提交口投递已就绪任务。
+不给两个 Interest 回包，已接纳的任务在 200 ms 内未执行。关闭注册后，两次缺读退出，
+任务执行完成，两个请求均未进入应用 handler。最终 Waf 增量构建 18.888 s，
+`async-ack-lifecycle --run_test=Spec231ScopedDrain` 通过 7 项 / 90 条断言。
+回执 `/tmp/ndnsf-spec259-warmup/t003-mixed-fetch-closure-checks.log`。这条诊断见证
+批量缺读的队列阻塞，scope key 尚缺单独的运行验证。
+
+MiniNDN 启动前校验不同 Provider 的显式 CPU 列表互斥，同时允许单独设置辅助进程的
+亲和。六个本机逻辑 CPU 对应六个物理核。部署套件 951 项通过。隔离构建安装 Ops wheel
+SHA-256 `ae6b8df96526abab80e0cf5064945a20c4edcfa93d71de5e0a17b866`，解包核对
+`cluster.py` 与源码一致及 console entry point。用安装版从 `/` 启动隔离配置，
+Provider 两端各声明 3 核且共享 CPU 2，CLI 退出码 2 且未创建状态目录。回执
+`/tmp/ndnsf-spec259-warmup/cpu-affinity-guard.5Ny4UI/stderr-root.log`。之后删除重复
+安装的虚拟环境 9,003,008 B，保留 wheel 和测试回执。
+
+### 协作准备的分段读取续跑
+
+沿 `origin/KVCache@8027f6c6b5e9` 复核旧版 assignment 与 scope key 等待路径。
+先将 `fetchAndDecryptLargeDataUntil` 的 body 读取集中到 Face 上的
+`ProtectedBlobBodyRead`。它保留 SegmentFetcher 和受保护分段 manifest 两种传输的
+Producer 签名、名字、分段几何及完整长度检查。到期或取消时释放在途读取，停包后
+仅交付一次结果。同步调用者复用该读取，manifest 根选择和 MessageKey 解密仍沿原路径。
+Waf 最终构建 89.879 s。关停、输入 admission、外部 assignment / Repo 引用及
+原包发布目标分别通过 7 / 43 / 2 / 3 项，共 55 项、920 条断言。
+
+在同一三核 ECDSA P-256 配置的私有挂载空间只换 Core 库，SHA-256
+`5d2aad3a9a92d077601132fb797fb73d3c9014bf8fb34341d233da21f29e4e46`。boot
+`463281fe2bcd4c7699f8fd7e459de8b5`，配置 SHA-256
+`064bd62f3cb7936946d9eb9b90f9c825d35cdd865267fd8e4061684f5b196d49`，
+回执前缀 `p256-cores3-body-read-retry-`。预热 35.175 s，计时四轮 93.721 s。
+128 token、前缀 64/128/192/256 和 checkpoint 认证通过。11 个进程正常退出，Provider
+秒级采样 132 / 131 次，掩码 `0–2` / `3–5`，峰值各 5。回收重复安装制品
+279,392,256 B，保留候选 Core、既有 DI 库与 Provider 程序及运行回执。
+
+第二候选将外部 assignment、artifact 和 scope key 接到统一的有界准备队列。直接
+canonical BLOB 的 body 等待由 Face 持有，body 通过签名和 Producer 检查后进入已有
+worker 执行原解密路径。读取额度沿用取包池的配置，两条读取在途时第三条等待。manifest
+引用和 legacy 继续走兼容读取，MessageKey 等待仍会占用 worker。Waf 合批构建
+246.721 s，隔离安装 2.189 s。`Spec231ScopedDrain` 通过 7 项 / 99 条断言。真实的
+外部 assignment 和 scope key Interest 同时无响应时，已就绪依赖能推进。第三个读取
+未发出 Interest。关闭注册后全部排空，三个请求均未进入 handler。外部 assignment /
+Repo 引用和原包发布的 5 项检查也通过。
+
+完整 `input-admission` 首次达到外层 90 s 后退出。延长外层观测限时、保持用例期限后，
+42/43 项通过。失败项 `SignedInputManifestAdmitsPagedProtectedUpload` 收到终态响应，
+成员 Interest 数为 336，原断言为 304。随后单例实测既有通过，也有一次 311。前一
+Core 制品连续 12 次普通单例通过。追加两对带 `ndn.Face=DEBUG` 的交替诊断。基线计数
+333 / 351，候选计数 343 / 348；四次均有相同的 152 个成员名，每个名均收到两次或
+三次 Interest。超出 304 的数量全部来自同名第三次请求。四次均完成签名 manifest
+成员校验，也均无准备读 `event=start`。保留源断言和失败回执。诊断证明计数超额在
+基线也可复现，带跟踪样本不用于推断默认条件的重发率。普通回执前缀
+`/tmp/ndnsf-spec259-warmup/t003-preparation-network-suspend-`，抓取摘要来自
+同前缀的 `paged-wire-*` 文件。
+
+第二候选在同一正式拓扑与三核 ECDSA P-256 用安装版 `cluster check`、
+`cluster up --timing --warmup-first-turn --cpu-placement`、`multiturn-oracle` 和
+`cluster down` 完成。复用六项安装制品，只换本次合批构建的 Core、DI 库及 Provider
+程序，制品 SHA-256 分别为
+`1e6a849df8047c8ef1353bdf805997d4c2a6d0cb98a645207cc53f5d89e6ad06`、
+`bd72b282192aafec17ff8625eafee763b5d227824f233392aa1dc1792758ece1` 和
+`b0939e0f6ddffb7bc73e179c74c88d8b94ff3e4f8407695336b8f3ffbcc7c95f`。
+boot `9e77df003f264b4ba022c60ae01c0de9`，配置 SHA-256
+`15f239dbdfbb85b7a5d28cbeef6dde0cf024af8f9db3117d392ae012afda23ea`。
+预热 39.211 s，暖态四轮 97.323 s，两端从预热至第四轮各读取 5 个外部 assignment。
+独立参考验证 128 个 token、四轮前缀 64/128/192/256 和 checkpoint。11 个进程
+均无强制清理，两端各 139 次采样，绑核 `0–2` / `3–5`，峰值各 5。此行用于
+真实调用链与正确性验收，30 s 和每端 3 线程预算仍未达成。回执前缀
+`p256-cores3-preparation-network-suspend-`。回收重复暂存制品 71,110,656 B，保留
+三个候选制品与运行回执。
+
+### 冷 MessageKey 续跑
+
+按 `origin/KVCache@8027f6c6b5e9` 对照旧的 wrapped-key、远端 wrapper 和撤销检查。
+直接 canonical BLOB 的 body 已验签但接收端没有 MessageKey 时，将 key reader 挂起，
+沿既有 wrapper 与 NAC 解封接口等待。wrapper 验签复用同一 trust schema 的共享
+验证器，保留 Producer 检查、显式 Producer 绑定及原始 CK 的认证路径。收到密钥后
+复核 work fence，在应用池完成 AES 和内容摘要检查。wrapper 取消确认沿已有回调，
+解封迟到时准备结果仍按原截止时间结算。兼容同步接口复用密钥读取，AES 在调用
+worker 上执行。
+
+同一冷密钥夹具使用签名 body 和两次真实 wrapper Interest。将新测试链接到上一版
+Core 候选，失败于等待独立 ready 工作，两个 wrapper Interest 已发出。最终候选通过
+8 项生命周期 / 127 条断言，第三次准备未送出 Interest，关闭注册后各项排空。
+另有 7 项输入接纳、2 项原生 assignment/Repo 引用及 3 项原包验证检查通过。
+本次聚焦范围为 20 项 / 294 条断言。首编译发现测试使用了本机 ndn-cxx
+`Buffer` 不支持的构造方式，改用已安装头文件中的定长构造。最终所有目标合批链接，
+共享验证器收尾增量构建 89.815 s。回执前缀
+`/tmp/ndnsf-spec259-warmup/t003-preparation-key-continuation-`。
+
+对上一安装候选 97.323 s 的记录按 Data 全名匹配两端发送和接纳，再按轮、epoch、层
+和 ATTN/MLP 对齐 7,168 个双向归约。每次归约取两端最晚时点。输出 ready 至发布返回、
+发布返回至两输入 ready、两输入 ready 至接纳的分段加总分别为 8.25 / 46.56 / 5.45 s；
+发布返回至两输入 ready 的 P50/P95 为 3.97 / 16.65 ms。其中一次 ready 先于异步
+发布返回，保留有符号区间。同一 epoch 内从上次归约接纳到下次本地输出的间隔加总 9.64 s。
+Requester 四轮首 token 等待合计 17.20 s，首末 token 间隔合计 78.28 s。
+这些分段有并行与交界，用于归因，不能直接当作各项可扣除的耗时。后续优化继续以
+跨 rank 的发布到接纳为主，并核对每轮初始化和首 token 边界。
+
+同一正式拓扑、ECDSA 和三核 P-256 配置下从隔离安装运行，复用六项已校验的安装制品。
+Core、DI 和 Provider 程序 SHA-256 分别为
+`c54d3c7dfdb8bb476281b2220fae7623b0b8308701f2f49e094e0f27a084f5ec`、
+`08a50a0d4611c53eaa5a25ae7b7a5f8a16b836f79d94f494bca747d3c32359b8` 和
+`aef37e0f3870e87eb86160c12d6b0edc7b81c91132cea8134bf31341bc5df9ce`。
+boot `004d396b68f84ed487d84232c60ae01c0de9`，配置 SHA-256
+`e7cf921d99ecf79fabfba76e7341ef7f105e4968f4d0ab5c05278bd3248781fd`。预热
+37.630 s，四轮 96.422 s，两端各接纳预热和四轮的 5 个外部 assignment。
+独立参考校验 128 个 token、四次前缀 64/128/192/256 和 checkpoint 认证通过，11 个进程
+均无强制清理。两端各采样 136 次，实际绑核 `0–2` / `3–5`，峰值各 5。回执前缀
+`p256-cores3-preparation-key-continuation-`。回收重复暂存制品 71,118,848 B，
+保留三个候选制品和回执。此行验证真实调用链和正确性，正式性能配对仍待进行。
+
+### Provider 链路排队与 HTB 等待
+
+在冷 MessageKey 续跑的同一安装候选、三核 ECDSA 和标准拓扑下，运行一次 14 秒的
+四接口抓包及 `perf net:net_dev_queue/net:net_dev_start_xmit` 诊断。按 canonical Data
+全名将生产端、Router 进出接口、对端和应用记录对齐。生产端可识别 3,073 条，四份
+抓包匹配 3,065 条，加入内核及应用时戳后匹配 2,668 条。四接口报告零抓包丢失。
+两套时钟的偏移变化为 −5 ns。2,645 条记录在发布返回之前已经收到 Interest。
+
+| 同名 Data 的时间区间 | P50 (ms) | P95 (ms) |
+| --- | ---: | ---: |
+| 发布返回 → 生产端设备入队 | 0.033 | 0.352 |
+| 生产端设备入队 → 发送 | 0.343 | 10.881 |
+| 生产端发送 → Router 收包 | 0.006 | 0.026 |
+| Router 收包 → Router 出口入队 | 0.169 | 0.720 |
+| Router 出口入队 → 发送 | 0.509 | 10.311 |
+| Router 发送 → 对端收包 | 0.006 | 0.028 |
+| 对端收包 → 依赖可用 | 1.125 | 2.438 |
+| 发布返回 → 依赖可用 | 3.559 | 14.157 |
+
+生产端有 1,052 条异步发布在调用返回前已设备入队，表中保留带符号区间。带抓包的
+样本 boot `23e00ea0885348a9836deec7180d4d70`，配置 SHA-256
+`a574a0dfdf9d94dae21cb431df95f30e26533910b622fcc026465f85775a2fe9`。预热
+36.598 s，暖态四轮 92.061 s，独立参考的 128 token、四轮前缀及 checkpoint 通过，
+11 个进程均非强制退出。两端核亲和为 `0–2` / `3–5`，峰值各 5 线程。回执前缀为
+`p256-cores3-key-qdisc-trace-`，`wire/summary.json` 记录覆盖范围与分位数。这是诊断样本。
+
+在同一 MiniNDN Provider–Router 链路单独做 5,800 B UDP 回显 A/B/B/A 对照，每组 700
+次往返，统计预热后的 650 次。保持 `1 Gbit/s`、NetEm 99 µs、MTU 1500 与原队列层次，
+仅把 HTB `cburst` 从 1,375 B 提到 15,125 B。原配置两次每端增加 2,616–2,660 次
+HTB `overlimits`，调整后均为 0。RTT P95 从 31.686/31.687 ms 到 31.780/31.664 ms，
+设备队列 P95 仍约 15.8 ms，队列 watchdog 到期处理延迟 P95 仍约 15.4–15.7 ms。
+提高 `cburst` 可消除限速器的超限计数，未缩短回显队列尾延迟，故不纳入候选。与既有
+[链路整形对照](#provider-链路整形对三核-tp-的影响)合看，后续排查标准链路的定时唤醒和调度。
+这次回显没有启动 NDNSF/NFD。专属网络命名空间已回收，摘要见同目录
+`p256-cores3-key-qdisc-cburst-echo.json`。
+
+用普通进程绑在逻辑 CPU 0 和 3 上，设置 timer slack 为 1 ns，分别在无额外负载、
+同核放置一个忙循环、撤掉忙循环三段测量 `time.sleep` 的唤醒超时。每核、每段、每个
+间隔测量 128 次。100 µs 的无额外负载 P95 超时为 11.9–16.0 ms，忙循环时为
+1.92–1.93 ms；1 ms 的无额外负载 P95 超时为 14.96–15.13 ms，忙循环时为
+1.26–1.52 ms。独立定时器可复现相近尾延迟，说明这台 VMware 来宾的定时唤醒是需要
+控制的环境因素。忙循环只用于区分原因，未加入 Provider、MiniNDN 或正式采样。
+
+### R1 的 3:1 部署生成和模型准备
+
+用 `prepare-native-deployment.py --profile qwen06b-wired-star-tp-cpu --tensor-rank-weights 3 1`
+生成完整的原生配置，和 R0 使用同一四轮输入、三核额度及 ECDSA。校验 rank 身份分别
+绑定到两个 Provider，源绑定制品身份包含归一化后的权重。`6 2` 的计划输出为 `[3,1]`；
+零权重、超出 C++ 正整数上限、PP 使用权重三项均在准备前拒绝。准备 Python 套件 38 项通过。
+
+从和前三核样本相同的隔离安装候选调用 `cluster check` 和 `cluster prepare --timing`。
+用 Spec 259 的标准星形拓扑，真实 Qwen3-0.6B INT4 源图经原生 Requester 检查，模型发布
+到本轮 Repo 后返回 `PREPARED`，8 个进程退出无强制清理。boot
+`1394b98e42d04c0ab45e9d9826590ad2`。包含原始配置、精确安装摘要、发布准备和收尾的
+回执目录为 `/var/lib/spec259-t002/r1-wired-weighted-config/`。
+
+为此次准备和组装回收已结束运行的明文日志占用。八份 Provider 日志和分批归档的
+Provider 统计均按原文件 SHA-256 做全量解压校验后再移除明文。首次归档的文件系统可用量
+分别增加 1,237,114,880 B 和 2,210,672,640 B；再一批统计归档与冷态组装并行时净增
+462,008,320 B。路径映射见既有
+`/var/lib/spec259-t002/t003-closed-trace-log-archives-20261202.jsonl`。
+
+在同一候选安装、标准链路和三核绑定下执行 `cluster up --timing --warmup-first-turn
+--cpu-placement …`。延续独立发布的模型句柄，使用 R0 的 `handler-threads: 1` 和
+`ack-threads: 0`。两端从冷缓存组装，预热 263.376 s，暖态四轮 93.184 s（1.374 token/s）。
+boot `70daa1ed65d64e11bc70cfc52d27d9eb`，启动配置文件 SHA-256
+`9cbc705c8756fdf3c44aebedcffa5dcd3a85f5b15ecfaaff70d61c19606f95e7`。
+绑核回执为 `0–2` 和 `3–5`，两端各 357 组采样，峰值各 6 线程，包含冷态组装。独立
+`multiturn-oracle` 核对 128 个 token、前缀 64/128/192/256 和 checkpoint，11 个进程
+无强制清理。回执前缀 `r1-p256-cores3-run-`。该样本完成 R1 的候选侧布局和正确性验证。
+四个计时请求的 `onnx-run-envelope` 线程 CPU 合计为 11.236 / 9.055 s，两个 rank
+的 `role-adapter` 独占墙钟累计分别为 23.648 / 24.151 s。两组都是各端累计范围，
+用于比较计算偏斜，不能与端到端墙钟直接相加。退出后无损归档两份 Provider 日志，
+可用空间增加 316,076,032 B，保留配对所需的模型缓存和统计。
+
+复读各 rank 实际组装的全部 28 层，共 112 个 ATTN/MLP ONNX 子图。每层 query heads、
+KV heads、FFN 通道分别为 `12/6/2304` 和 `4/2/768`。使用原始 ONNX 的外部权重，按
+输出投影的连续行和输入投影的连续 INT4 块独立切片。逐字节验证 784 份 Q4 权重和缩放
+数据，含 rank 0 的外部 initializer。回执和探针为 `r1-p256-cores3-weight-audit.log`
+和同名前缀的 `.py`。本轮验收范围是切片、输出和 checkpoint，R1 的正式前后配对待完成。
+
+### 关闭时撤销已入队的依赖任务
+
+`NdnsfCollaborationDependencyIo` 原先把入队和开始执行都记为 `running`。当关闭路径
+与这些任务共用执行器时，`drainPendingPrefetches` 会等自己队列中尚未开始的任务。
+复核 `origin/KVCache@8027f6c6b5e9`，旧入口为 future 兼容预取，没有当前的
+`PrefetchQueue::dispatch`，此处按现有精确读取和调用栈修复。
+
+队列中的根包和成员任务只持弱引用，开始运行前在队列锁内取得活动所有权。关闭时，
+尚未开始的任务结算为取消并释放读取句柄，迟到的回调退出；已开始的任务释放活动所有权
+后关闭才能返回。`prefetch-transport` 的新用例扣住真实内联 Data 到达后提交的回调。
+将同一测试程序链接到前一版 DI 与 Core 时，排空和结算均在扣住期间没有完成。换上
+新库后，含已活动任务退场、分段、兼容与取消在内的 15 项 / 2,676 条断言通过。
+
+首次构建的剩余可用空间为 1,509,437,440 B，构建器在启动 Waf 前拒绝。R1 的 11 个
+进程已退出，独立参考、权重审计、原始模型、Repo 和模型句柄均已核对。回收两个
+R1 Provider 派生缓存 3,876,139,008 B，保留 120 个实际 ONNX 制品摘要及原回执，见
+`r1-p256-cores3-provider-cache-retirement.json`。另无损归档已关闭运行的统计，释放
+538,902,528 B。构建前 5,924,098,048 B 可用，使用现有 Waf 构建树合批构建
+`prefetch-transport,di-native-provider` 用时 83.244 s，隔离安装 2.576 s。回执前缀
+`/tmp/ndnsf-spec259-warmup/t003-queued-ready-retirement-`。
+
+首次安装版 R0 boot `4789503f0e514d97943f2c1f157f038d`，配置文件 SHA-256
+`715a13769f8919ed594bc3dffe091d5db8a3c08a2811cd493d523ebf1a40eae6`。同三核 ECDSA、
+标准星形链路和同一 32/32 四轮配置，预热 28.913 s。两个计时请求完成，第三个请求中
+Provider-0 报 `DI_MODEL_OBJECT_KEYS_INVALID`，Requester 在 31.344 s 退出。已验证 grant，
+密钥表取包 27.336 ms，失败发生在随后 36.161 ms 的 stored object key 导入区间；该端
+本轮执行 epoch 为 0，尚未创建生成期取包队列。Provider-1 的首层依赖失败发生在其后。
+`nativeInstallModelObjectKeys` 的通用错误码覆盖表记录、密钥胶囊认证及截止/授权判定，
+这个回执未判明具体校验。收尾命令退出 0。用同一模型和启动配置跑原安装版对照，保留
+首次失败做归因，失败样本不用于计算暖态时间。
+
+原库对照 boot `8fe45f553ca24f12b56e4345cd71407c`。按文件逐项比对，除运行独享的
+状态和证据根，启动配置相同；九项安装制品只有 DI 库和 Provider 可执行程序不同。
+预热 25.729 s，暖态 58.344 s，128 个 token、四轮前缀与 checkpoint 通过独立参考，
+两端各 86 组采样，峰值各 5 个线程。该对照未出现密钥导入拒绝，单次结果不足以判定
+该失败是否依赖新库。回执前缀 `p256-cores3-queued-ready-old-control-`。
+
+新库原配置复跑 boot `ad8708e5819348d9a4f1dee6824a7ef3`，配置文件 SHA-256
+`dde9f3c58843c79996808685f3424ba481ad30ed808238b0a827182ee84be843`。复核安装件：
+DI SHA-256 `5deea97a10e9bb40ad5c57e9c9260cb55a5f3d240cd716d1586eb7ccb74edcc6`，
+Provider SHA-256 `893404b20f8c18eadaf953fab9aedaad5108e70fe24d6b6873474a83e38cb4c7`。
+预热 26.074 s，暖态四轮 57.840 s。独立参考、128 token、四轮前缀和 checkpoint 通过，
+11 个进程非强制退出。两端绑核 `0–2` / `3–5`，86 / 85 组采样，峰值各 5 线程。
+回执前缀 `p256-cores3-queued-ready-retirement-repeat-`。首次密钥拒绝未复现，原因仍未定位。
+此改动验证共享队列的关闭前置条件，不把单次时间差作为 30 秒、三线程或正式配对证据。
+两个成功运行结束后无损归档四份 Provider 日志，增加可用空间 616,235,008 B。保留
+首次失败的明文日志、统计和收尾回执供继续定位。
+
+### 复用 handler 处理已就绪的协作数据
+
+原生 Provider 配置一个 handler 和零个独立 ACK worker 时启用共享模式。Core 把已经验证
+的 canonical BLOB body 和冷 MessageKey 的解密续步投到现有 handler；等待网络的兼容
+读取仍由原取包池负责。可挂起的 DI 生成使用同一就绪提交者，本地保护组工厂先在当前
+handler 完成，再获取 grant 并检查授权 join。这样单线程 handler 不会等待排在自身后面的
+保护组任务。底层提交选择保存在私有注册控制对象中，保留现有 `ServiceProvider` 布局和
+原无参数提交接口。
+
+首次构建在发现提交选择会改变公开对象布局时中止。移到内部控制对象后，复用已有
+Waf 树合批构建 `prefetch-transport,async-ack-lifecycle,di-native-provider`，用时
+169.543 s，观测峰值增加 88,395,776 B。传输和作用域关闭的 25 项 / 4,116 条断言通过。
+同一 handler 等待 manifest 成员和冷 MessageKey 时，独立就绪任务仍可运行，取消后
+保留原注册排空、读取额度和认证检查。回执前缀
+`/tmp/ndnsf-spec259-warmup/t003-` 后接 `shared-handler-*` 或
+`shared-collaboration-handler-*`。用两个候选测试程序确认加载本轮的 Core 和 DI 库。
+
+同一标准星形链路与三核 ECDSA 配置以隔离安装运行，记录 `strace -ff -ttt --seccomp-bpf
+-e trace=clone,clone3` 与 Provider 创建栈。boot `5e6b9d9a34c34c15bf38d0467d89d0d3`，
+配置文件 SHA-256 `25059032c0fc478e31a07285f2358e01fa368572c2e2f9961c47304a0edfd152`，
+回执前缀 `p256-cores3-shared-collaboration-handler-`。预热 73.437 s，四轮 212.264 s，
+128 个 token、四轮前缀、checkpoint 及 11 个非强制退出均通过。跟踪样本仅核对线程
+生命周期和运行正确性。Provider 实际亲和分别为 `0–2`、`3–5`，clone/exit 与 290 / 289
+组采样均显示各端峰值 **4**。两端各先后创建 5 个线程，短命日志和安装线程先后结束，
+实跑只留下 Face、role/ORT、OpenABE 和共享 handler。独立 Core 取包 worker 未启动。
+各端成功请求的 work statistics 中无 `protected-group-join` 等待。靠创建栈识别的
+分类和单线程寿命见 `thread-attribution.json`。
+
+安装 Core、DI、Provider SHA-256 分别为
+`9cd2df4b6952da3f8efd3583a86d24a78ec31192aad3a5d0913736f82c174d77`、
+`9b5c3dac9bd851752f8caab2992a69e6d958413abba5981a1e3dcde45d8cde96`、
+`812c190bb04ae347b1f33dc599c916a40267aa2e822f7dec059a4fff4526d36c`。
+与上版未跟踪样本相比，跟踪样本根包平均排队从 0.053/0.048 ms 变为
+0.174/0.154 ms，张量发布独占墙钟从 3.292/3.335 s 变为 17.946/24.319 s。
+保持同一候选关闭跟踪再测墙钟，避免把跟踪样本的时延直接归给应用调度合并。
+
+关闭线程跟踪后，boot `dce186975a99489f8d7e602a7027f95b`、配置文件 SHA-256
+`67db4f592e1bd66eeb5ec2ca313b36cb8df24bddb86faf8a237b5763bfe41ead`。同一安装制品
+通过预热、四轮连续生成、128 个 token 及四轮 checkpoint 独立校验，11 个进程非强制
+退出。预热 26.038 s，暖态 **58.418 s**，86 / 85 组采样峰值各 **4**。两端根包平均
+排队 0.063/0.060 ms，张量发布独占墙钟 3.333/3.387 s。上版相同工作负载的未跟踪
+单轮次试跑为 57.840 s；两个关闭跟踪的试跑中，合并后少一个线程，暖态墙钟相差约
+1%。正式性能配对仍待完成。回执前缀 `p256-cores3-shared-collaboration-handler-untraced-`。
+两条运行使用同一九项安装制品及同一工作负载。正常退出后对四份 Provider 日志归档并
+验证解压 SHA-256，增加可用空间 617,029,632 B。构建前对已关闭运行的统计做同样处理，
+增加可用空间 374,439,936 B，路径和摘要继续追加到既有日志归档回执。
+
+### role 调度的单次就绪执行
+
+在 `origin/KVCache@8027f6c6b5e9` 对照了旧 `ProviderRoleWorker::workerLoop`。本轮将
+生产队列锁内的 `takeReadyTurn` 和锁外的 `runReadyTurn` 拆开。现有独立 worker 保持
+等待、优先级、截止时间与依赖交替推进。源码复核发现 `NativeEpochCoordinator::Impl`
+和 `SharedPreparation` 在 R0 失败收尾仍同步等待 role 和模型准备的 future。与 handler
+合并前，应先将这两处的完成通知与取消收尾合入已有的调用生命周期，避免等待同一队列。
+
+`scripts/build-safe.sh build -j4 --targets=native-sampling,di-native-provider` 完成，耗时
+223.011 s。隔离加载本轮 DI 库，通过 `native-sampling` 和 `tp-tests` 的两个既有多等待
+用例，合计 18 项、163 条断言。Waf 安装到受管临时前缀，通过私有 mount namespace
+执行实际安装版 CLI，DI 与 Provider 摘要分别为
+`d72c57494fbaa8637fc1b2a9c21fe671b24278e088091f7598b46c8013ea2ec7`、
+`0c0e44f295c56c77f6151b46e687a17a196659f6b27baa89d5b599137df47bc6`，其余七个安装制品
+与上一个未跟踪候选一致。
+
+双 Provider 继续使用独立 `0–2`、`3–5`，有线星形与 ECDSA，Qwen3-0.6B INT4
+四轮各 32 输入 / 32 输出。实际 boot `63c00e3ba4a14399803ab97c71ccb1a8`，预热
+27.781 s，计时 Requester **58.652 s**。两端各 89 组亲和与线程采样，峰值各 **4**。
+回执位于 `/var/lib/spec259-t002/t003-wired32-ecdsa-20261202/`，前缀
+`p256-cores3-role-ready-turn-`，配置 SHA-256
+`c17344337e9abb035a2b6463a4a6c1b53403b75d9f041004144f6373c9ebbd58`。原运行包装进程
+在关停回执已经写出后以 143 结束。两份回执均为 `COMPLETE`，11 个进程非强制退出。
+重新挂载同样九个制品，只对保存状态运行原生 `multiturn-oracle --require-multi-token
+--model-reference --require-fixed-role-conversation 32 32`，128 个 token、四轮前缀
+64/128/192/256 与 checkpoint 认证均通过。按单次诊断留存，三线程、30 秒及正式配对
+仍待完成。归档两端已关闭日志并核对解压 SHA-256，释放 308,125,696 B，沿用现有归档回执。
+
+### 首次输入失败与模型准备结算
+
+`origin/KVCache@8027f6c6b5e9` 的 `runNativeEpochCoordinator` 已经重叠准备与输入等待，
+仍由同步调用方驱动。当前安装版沿 `NativeProviderInvocation::advanceGeneration` 进入
+`advanceWithWorkReady`。若第一份输入失败且准备尚未结束，进入 `SharedPreparation`
+析构等待会占着 handler。本轮先请求取消准备和输入预取，保留原始异常，用该准备的
+`WorkReadyNotification` 预约一次已拥有的 handler 续跑，等准备结果结算后才报告失败。
+现有同步调用仍排空准备。Core 在注册关闭时可能丢弃 continuation，仍需单独验证并改造
+同一执行者上的释放责任。
+
+首次 `-j4` 在磁盘预检退出 75，尚未开始编译。按本机允许的构建并行度改用
+`scripts/build-safe.sh build -j2 --targets=native-sampling,di-native-provider`，完成于
+171.488 s。隔离环境核对新 DI 库并通过 19 项、390 条断言。新用例阻塞模型准备，确认
+失败的异步 handler 提前返回、准备放行前无通知、完成后重抛原始输入错误，以及同一
+worker 可再次接收准备任务。同步用例确认准备完成前调用方仍等待。回执位于
+`/tmp/ndnsf-spec259-warmup/t003-preparation-failure-resume-{build-j2,sampling,install}.log`。
+
+隔离安装后用原生 MiniNDN 入口复跑 Qwen3-0.6B INT4 的四轮 32 输入 / 32 输出，保持
+原三核分配、签名及链路参数。配置 SHA-256
+`71bd7e025dc38d12123c9025af05971105fac3722f8c628e427119e04bdb1174`，DI 库 SHA-256
+`7b1c37d3eeb0213ef21e6697f7da121295d0e18c5a58e3f487f3f44d5668d25c`，另八项安装制品
+摘要与上一运行一致。boot `fa85adf336214fa4ba50b7bd3569fad6`，预热 25.066 s，暖态
+**58.595 s**。两端 85/84 组采样的峰值各 **4**，CPU 掩码为 `0–2`、`3–5`。原生
+oracle 校验 128 个 token、前缀 64/128/192/256、checkpoint 认证。11 个进程均非强制
+退出。回执位于 `/var/lib/spec259-t002/t003-wired32-ecdsa-20261202/`，前缀
+`p256-cores3-preparation-failure-resume-`。本次实跑覆盖正常四轮，失败续跑边界由聚焦
+回归验证。归档两端已关闭日志并复核解压 SHA-256，释放 308,166,656 B，凭据继续写入
+现有日志归档回执。三线程、30 秒目标及正式配对仍待完成。
+
+### 注册关闭时在工作结算后释放 Context
+
+对照 `origin/KVCache@8027f6c6b5e9` 的同步协调器及 Core 注册，旧版本无拥有续跑和预约
+清理队列的等价逻辑。当前生产链 `NativeProviderInvocation` 在提交模型准备或 role 前，
+通过 Core 获取注册排空租约并预留一个 handler 清理名额。关闭导致续跑被丢弃时，
+协调器请求取消；仍在途的准备或 role 把通知转成清理提交。已进入关闭的请求不会经此
+续跑或发布，Context、原生状态释放和现有预取排空由已预约的清理承担。
+
+Waf 复用现有配置合批构建 `native-sampling,async-ack-lifecycle,di-native-provider`，
+磁盘余量选用 `-j1`，构建 13m15.713s。Core/DI 隔离加载核对通过。`native-sampling`
+20 项、404 条断言，覆盖阻塞模型准备与阻塞 role，确认关闭不等待、完成前不交付清理
+通知且不会唤醒正常续跑。`async-ack-lifecycle` 16 项、276 条断言，覆盖普通队列已满时
+预约清理仍在 handler 执行、注册等清理后排空、重复提交拒绝。回执前缀
+`/tmp/ndnsf-spec259-warmup/t003-owned-generation-retirement-`。
+
+计时请求启动后的关闭诊断 boot `a389af2f47804f7aa86723785b3fc2cf`。核对实际 PID、进程
+启动标识及程序后通过 pidfd 给该次 Provider-0 发 `SIGTERM`。原生 Provider 记录
+`sessionsDrained=true residentsDrained=true`，首个停止原因 `CHILD_EXIT:provider-0:0`，
+全部 11 个进程非强制退出。该次没有 `EPOCH_COORDINATOR_RETIRING`，因此还需在准备未
+结算时验证真实清理分支。回执前缀 `p256-cores3-owned-generation-retirement-live-close-`。
+
+以同一隔离安装候选关掉预热，在第一份 `RUNNER_PREPARATION_BEGIN` 后终止冷请求的
+Provider-0。boot `25fd42ff179e464fa1c8657964b8f713`，配置 SHA-256
+`739b4bc580882f9b22e83ae092c95bfe8133aef61869234c188dffa6a650d2f3`。真实日志出现
+一次 `EPOCH_COORDINATOR_RETIRING`，约 10 s 后记录 session 和 resident 均已排空。
+该部署按预期停止于 `CHILD_EXIT:provider-0:0`，10 个进程均非强制退出。回执前缀
+`p256-cores3-owned-generation-retirement-cold-close-`。
+
+常规三核 R0 的 boot 为 `2d61465d74c5437d987fa51b5c54b111`，配置 SHA-256
+`68c6097a2da0b39ac820559318bc30de901d8c0bcd38fa6f6c3f912f0d080d90`。新版 Core、DI、Provider
+摘要按顺序为 `88a9869d5cc18ed99dbfe6e132d5f74bcf8902be214b78ecac1431f0880cc599`、
+`88eaec7bab60e58107cc94d1667906e073263352ddc9dc2f2bb724018bf1c0bf`、
+`aa476b671445caa69a7f876a3246c31b16f0cdd820cdc7b5eec11c59685702ae`，其余六项安装制品
+摘要与前一候选一致。预热 35.162 s，暖态四轮 **96.382 s**，通过 128 个 token、四轮前缀
+和 checkpoint 独立校验，11 个进程均非强制退出。两端各 133 个线程样本，掩码为
+`0–2` 和 `3–5`，峰值各 **4**。这三次运行回执均在
+`/var/lib/spec259-t002/t003-wired32-ecdsa-20261202/`，正常样本前缀
+`p256-cores3-owned-generation-retirement-`。归档两端已关闭日志并核对解压 SHA-256，释放
+309,252,096 B，沿用现有归档回执。
+
+相比前一候选单次 58.595 s，14,784 条同名 TP partial 的发送结束至远端 ready 的
+P50/P95 从 `2.107 / 4.111 ms` 增至 `4.106 / 18.955 ms`（各有 3 / 4 条时间差为负，
+保留在分布中）。两端根包平均排队从 `0.056 / 0.054 ms` 增至 `0.079 / 0.077 ms`。
+两次样本有显著跨 rank 时延差，仍需匹配配对确认新增逻辑的实际代价。三线程和 30 秒
+验收未通过。
+
+### 现有 handler 执行 role 就绪任务
+
+对照 `origin/KVCache@8027f6c6b5e9` 的独立 role 循环和普通 handler 池。当前串行
+`BoundedWorkerPool` 附加一个有界就绪源，在普通处理任务与 role 就绪任务间交替，使用
+原条件变量等待队列事件和 guard 截止时间。单 handler 配置下，异步生成通过
+`attachHandlerWorkSource → runApplicationTurn → takeReadyTurn/runReadyTurn` 驱动 DI，
+复用准备、依赖、超时和 ORT 的原实现。Face 仍负责 I/O。同步角色和同步 KV 恢复沿原
+私有 role 线程模式，遇到该兼容入口后，本运行时保留私有模式。
+
+两台 Provider 的 ABI 相关应用、两项聚焦目标和原生 oracle 在同一 Waf 配置重建。首次
+构建在 `DI_NativeProviderExecutable` 的安装回调缺少 `shareCompletions` 捕获处失败。
+补齐捕获后用原 targets 增量重编，36.014 s 完成。安装在独立前缀内，保留九项制品摘要。
+`native-sampling` 22 项 / 420 条断言，覆盖满 handler 队列的 readiness、role 准备和
+没有外部通知时的截止唤醒。`async-ack-lifecycle` 16 项 / 276 条断言，覆盖已有关闭、
+取消与清理行为。日志前缀 `/tmp/ndnsf-spec259-warmup/t003-shared-role-application-executor-`。
+构建前将 14 套已关闭的旧暂存安装制品压缩，并逐份回读比对后移除原暂存，释放
+3,282,460,672 B。原路径及 SHA-256 保存在
+`/tmp/ndnsf-spec259-warmup/archived-installs/receipt.jsonl`。
+
+用隔离安装的九项制品在原三核 R0 配置实跑，配置 SHA-256
+`f211760658b1fd4f03860151e5d047d56fbf559caade4acdfb81144f491198fc`。Core、DI 和 Provider
+SHA-256 分别为 `67b228590d283296ff576e6f56d37473436b348a887c16a4f43beaaad90bc429`、
+`8007019a3ae379d1e8713a4366d934fa4de5366f20d5ffe12848438bfcfaae45`、
+`9f714cb6b6b37602c75ed617d0a6610d63dd7fda3bec163885ee5ac15d086692`。从集群 launcher 继承
+记录 `sched_process_exec/fork/exit`，以部署回执中的两个 Provider TGID 匹配线程生命
+区间。boot `0f2bfda3b1444959af1354ceb8d359ac` 的启动到退出期间，两端各有 5 个 TID
+先后存在，同时存活的峰值均为 **3**。163 组采样与内核峰值一致，亲和掩码各为 `0–2`、
+`3–5`。实际预热 44.627 s，四轮用时 116.688 s，通过独立模型参考、128 个输出 token、
+四轮前缀和 checkpoint，11 个进程均非强制退出。回执根为
+`/var/lib/spec259-t002/t003-wired32-ecdsa-20261202/`，前缀
+`p256-cores3-shared-role-application-executor-traced-`，内核事件和汇总以
+`sched.data`、`kernel-threads.json` 结尾。保留带追踪墙钟为诊断值。
+
+关闭追踪后复用相同九项安装制品，boot `c5f99ee3c82d4741b830680cf1841ae6`，配置 SHA-256
+`b5c52eb9498a7e5f2ae490af2cccd6c8ed94f6af09e24e0ba36f388f9b6eee05`。预热 49.185 s，
+暖态四轮 **145.063 s**（0.882 token/s）。128 个输出 token、四轮前缀和 checkpoint 均
+通过独立校验，11 个进程均非强制退出。196/195 组亲和与线程采样峰值仍各 3。原路径前缀
+`p256-cores3-shared-role-application-executor-`。线程预算已有全生命周期见证。当前结果
+距离 30 秒目标仍有差距，不能用这两个样本替代正式配对。
+
+与前一关闭追踪样本（96.382 s）比较，14784 条同名 TP partial 的发送结束至远端 ready
+的 P50/P95 从 `4.106 / 18.955 ms` 变为 `11.849 / 29.189 ms`，两样本负值区间分别为
+4 条和 1 条，均保留。根包就绪任务平均排队从两端 `0.079 / 0.077 ms` 上升到
+`4.441 / 4.582 ms`，四轮 Provider 进程累计 CPU 时间从 `41.930 / 47.351 s` 变为
+`42.572 / 47.849 s`。当前 `makeNetworkIo` 将 `DependencyReadyTask` 的 `run` 送入普通
+handler 队列，未沿既有 role 就绪队列传递 `neededByStep`。接下来在同一三线程预算下
+匹配复测此排队边界，区分队列顺序的影响与链路长尾。
+
+在同一共享执行候选另做一次冷准备中途关闭，boot `decd81b787cb47e8a2137f48db6f3143`，
+配置 SHA-256 `acf861e49b0943637a9e3f869c7ddad8ecdccaa652c4b9eb1033d3076078a04b`。对验证过
+PID 和启动标识的 Provider-0 发送 SIGTERM，日志确认 `sessionsDrained=true` 和
+`residentsDrained=true`，部署按预期停在 `CHILD_EXIT:provider-0:0`，10 个进程均非强制
+退出。本轮未出现 `EPOCH_COORDINATOR_RETIRING`，作为共享执行模式的实跑关停见证保留。
+回执前缀 `p256-cores3-shared-role-application-executor-cold-close-`。
+
+归档两次正常关闭后的四份 Provider 日志并复核解压 SHA-256，释放 622,989,312 B，沿用
+现有日志归档回执。保留原始内核事件、制品摘要、模型参考和关闭回执。
+
+### 共享执行模式下的根包任务排序对照
+
+沿 `NdnsfCollaborationDependencyIo::PrefetchQueue::dispatch → makeNetworkIo` 核对
+`neededByStep`。已安装的共享执行者仅把 `task.run` 送入 Core 普通 handler 队列。候选把
+完整任务送入既有 role 就绪队列，让等待中的算子可在一次选取中优先处理对应的 ready
+对象，后续选取恢复 FIFO 顺序。`origin/KVCache@8027f6c6b5e9` 的旧调用链无等价共享
+调度入口。现有独立和同步处理路线沿用各自队列。
+
+`scripts/build-safe.sh build --targets=native-sampling,di-native-provider` 增量构建
+52.723 s。`native-sampling` 22 项、422 条断言通过，新增断言让已入队的第二项在 handler
+普通队列满时变为 needed，验证实际完成顺序为 `2, 1, 3`。安装候选只换 DI 与 Provider，
+其余七项摘要与前一个原队列候选一致。探针仅追踪内核 exec、fork、exit，沿相同
+拓扑、预算、签名及四轮 P256 配置运行。配置 SHA-256
+`fede890a7a007011edadb66e48dad3c17340cc9b1fb9980fabf1dd17a320a2da`，boot
+`f3945b7ec6c345d08f1442b0a9c72fbf`。预热 64.687 s、四轮 **218.213 s**，128 个输出 token、
+各轮前缀和 checkpoint 独立校验通过，11 个进程均非强制退出。内核事件确认两端全程
+同时存活峰值各 3，283 组采样峰值一致，真实亲和为 `0–2` 和 `3–5`。运行期接入端
+NetEm 回读 99 µs、0 随机抖动、0 已统计丢包。原始回执前缀
+`/var/lib/spec259-t002/t003-wired32-ecdsa-20261202/p256-cores3-shared-role-demand-order-traced-`。
+
+紧接着以原共享执行制品和普通 handler 队列运行相同追踪。两次配置仅更换各自运行目录
+和安装清单内容。原队列 boot `8573a5d7eb854b259aacdb0321f319f8`，配置 SHA-256
+`95f380ee685815a8db89f52af19de3cc964495445fb354fe730ba7670b6d155e`。原队列四轮同样通过
+128 个 token、四轮前缀和 checkpoint 校验，11 个进程非强制退出，内核峰值仍为 3。
+
+| 相邻运行 | 预热 s | 四轮 s | 根包平均排队 ms，两端 | 发布完成至远端 ready P50/P95 ms | 两端 Provider CPU s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| role 就绪队列优先候选 | 64.687 | 218.213 | 12.473 / 11.972 | 20.067 / 56.024 | 45.523 / 50.462 |
+| 原普通 handler 队列 | 48.745 | 145.550 | 4.720 / 4.525 | 11.798 / 29.367 | 43.069 / 48.052 |
+
+两组各匹配 14,784 条同名 partial，分别保留 1 / 2 条负区间。两组各端均有超过 98% 的
+根包任务在实际执行时已标记为需要，按该标记重排的机会有限。延迟变化涵盖预热和远端
+传输，因此该相邻对照不能独立证明排序造成的延迟比例。优先候选未显示净收益，源码
+恢复到已有三线程通过回执的 Core 普通 handler 提交。继续验证标准拓扑的唤醒与相等待
+边界。原队列回执前缀 `p256-cores3-shared-role-demand-order-control-traced-`。归档两个已停止
+样本的原始 Provider 日志并复核解压 SHA-256，释放 622,764,032 B。
+
+### 共享三线程候选的 KV 数值对照
+
+沿 `di-native-provider --capture-complete-kv-state → OnnxKvStateProbe → multiturn-oracle
+--model-reference --require-exact-conversation` 核对独立模型比较入口。用保留的原队列
+候选另跑两轮，每轮输入 32、生成 4，目的为数值诊断。独立参考源和分布式制品不变，
+每个 Provider 的单请求记录额度为 512 MiB。首轮同时在采样 rank 请求 logits。
+
+boot `76fb00b0eecd42fe9ffb7a9908f5f5fd`，回执前缀
+`p256-cores3-shared-role-exact-kv-`。采样 rank 在第一次 prefill 报出
+`complete qualification tensor exceeds element bound`，随后 Requester 退出 1，
+10 个进程均非强制退出。状态采集器对完整张量使用 131,072 元素上限，现有端点在
+选择完整 logits 时复用该上限。失败发生在 oracle 数值比较之前，保留该捕获边界。
+
+保留 32 输入 / 4 输出的两轮负载，关闭 logits 采集并保留完整 KV 采集，boot
+`56119d6d35854815ab06fa38bb54db7b`、配置 SHA-256
+`cb3508e387adae7fe7a9d2ab39018cbf0c21f1d311da460ecdccaa652c4b9eb1033d3076078a04b`。
+Requester 两轮完成，10 个进程均非强制退出，36 组采样的峰值各 3。原生数值 oracle
+在第 0 轮预填充首次报告 rank 0 的 `past_key_values.11.key` 元素索引 `7667` 超出容差。
+该索引按参考张量的平坦布局计，报错顺序不能用于推断最早出现差异的算子。
+
+给已有 oracle 的首个 KV 比较失败补充观察值、参考值、绝对误差和容差，在相同 Core/DI
+安装制品下从保存的 captures 离线复现，未重跑模型服务或改变容差。观察值
+`0.07502751052379608`，参考值 `0.07504543662071228`，绝对误差
+`1.792609691619873e-05`，容差 `1.750454366207123e-05`。该短运行尚未通过 KV 数值资格，
+未取得 logits 数值对照。回执前缀 `p256-cores3-shared-role-exact-kv-state-`，增强后
+的离线错误记录为 `oracle-diagnostic.err`。源码恢复普通队列后增量重建通过，DI 和
+Provider 的 SHA-256 与原队列控制组完全相同，22 项现有聚焦回归通过。
+两次已关闭的数值诊断共 616 个原始捕获文件已压缩归档并逐成员核对，释放
+339,439,616 B，沿用现有归档回执。原配置、部署退出、参考结果和错误保留在原路径。
+
+#### 首轮预填充的完整 KV 误差范围
+
+保留全部已有容差及失败判定。独立 oracle 在首个失败 epoch 继续检查同一步的全部 KV
+分片，再以原首条误差及逐分片计数拒绝。复用同一 2 rank 部署的归档，临时解包并验证
+两个 capture 的 SHA-256，依原路径离线重放；没有重新执行 Provider。
+
+首轮预填充比较 **1,835,008** 个标量，**2,374** 个超出容差，涉及 56 个 KV 张量中的
+39 个，以及 112 个 rank 分片中的 70 个，最大绝对误差 `2.563297748565674e-04`。
+编号最小的超差层是 **第 2 层**（零起始），两端 `past_key_values.2.key` 分片各 1 个值
+超差。第 0、1 层全部值在容差内。第 11 层只是按张量名遍历时最早报告的元素，首个
+导致差异的算子仍需沿计算路径追溯。
+原始回执 `p256-cores3-shared-role-exact-kv-state-oracle-epoch-diagnostic.err`。
+
+同一源模型、相同两轮 32-token 输入、每轮生成 4 token 的单 Provider 数值对照沿用
+已安装的共享应用执行者候选和 RSA 控制配置。绑核掩码为 `0,1,2`，两轮输出共 8 token，
+前缀长度为 36、72。独立完整模型参考通过，比较 **29,818,880** 个 KV 值，最大绝对误差
+为 0；logits 比较数量为 0。9 个进程退出码均为 0，无强制终止。应用进程采到 4 个线程，
+本次带完整 KV 记录且签名配置不同，耗时不用于三布局配对。结果将数值差异收敛到 TP
+路径，尚需比较前两层的计算中间值才能确认首个差异算子。
+原回执 `t003-wired32-full-20261202/p256-cores3-single-role-exact-kv-state-oracle.log`，
+boot `4d511e6da0d0420db45caf486dc78da9`，配置 SHA-256
+`bc4aaa24d2d2eac75e38d3c1a4ecf94ea0838494f2e0ed408a984486e4ce2f96`。
+单端原始捕获共 134 个文件，逐成员校验后归档，释放 318,236,790 B；归档 SHA-256
+`b7577a83ffcbefa45482453e3c5f3c6a5ee659b799a9e39bde25c3577d904910`。
+旧 [Spec 224 数值归因](../../224-tensor-parallel/evidence/implementation.md#第-96-轮kv-差异的归因结论子-agent-调查--主-agent-复核)
+在另一冻结输入上观察到 K 轴切分的 O/down 投影与整模型采用不同 FP32 累加顺序，以及残差
+路径传播误差。此次首个失败 epoch 采用不同输入和独立比较判据。后续将复用已有 O/down
+真实激活检查，确定本次是否在同一边界首次分歧。
+
+### 历史最快 TP 样本与当前候选
+
+复查 `/var/lib/spec259-t002/` 可读的已完成双 Provider TP 四轮运行回执，共 111 份。
+下表按计时 Requester 启动至退出的 `requester.wall_seconds` 取值。所列运行均有独立
+模型参考、128 个输出 token、前缀 64/128/192/256、checkpoint 认证及 11 个非强制退出
+回执。严格完整 KV 和 logits 数值资格另见前节。两端的 P-256 Data 签名与已发布材料保留。
+
+| 条件 | 暖态四轮 | 实际核掩码、线程 | 解码 partial 发布完成至远端 ready P50/P95 | 两端根包平均排队 |
+| --- | ---: | --- | ---: | ---: |
+| 角色绑定索引，历史最低 | 54.648 s | 两端均为 `0–5`，计时期间单点 28/27 | 2.056 / 3.227 ms | 无此计数 |
+| 三核，省略 NetEm 的链路诊断 | 55.642 s | `0–2` / `3–5`，峰值 5/5 | 1.149 / 2.505 ms | 0.071 / 0.063 ms |
+| 三核，标准拓扑，已入队读取关闭修复 | 57.840 s | `0–2` / `3–5`，峰值 5/5 | 2.043 / 3.252 ms | 0.053 / 0.048 ms |
+| 三核，标准拓扑，独立 role + 共享 handler | 58.418 s | `0–2` / `3–5`，峰值 4/4 | 2.085 / 3.402 ms | 0.063 / 0.060 ms |
+| 三核，标准拓扑，共享 role + handler，内核生命周期跟踪 | 116.688 s | `0–2` / `3–5`，内核峰值 3/3 | 4.175 / 27.861 ms | 3.079 / 3.087 ms |
+| 同一三线程候选，关闭内核跟踪 | 145.063 s | `0–2` / `3–5`，采样峰值 3/3 | 11.655 / 27.578 ms | 4.441 / 4.582 ms |
+
+延时按每次运行的完整 Data 名双端匹配，仅取非预填充的 14,336 条 TP partial，排除
+token 反馈。保留负区间的原值，正区间取时间并集。58.418 s 与 145.063 s 两次的解码
+发布完成到远端 ready 并集为 29.154 s、104.465 s；该并集可与计算重叠。对应 ORT
+`onnx-run-envelope` 的两端线程 CPU 为 7.423/12.129 s、7.823/12.797 s。历史快样本
+的 ready 与 ORT 数字表明恢复就绪任务及时推进更值得优先验证。两份制品之间包含多个
+变更，且相邻对照观察到宿主链路和唤醒长尾，单次时间差无法分摊给某个变更。
+
+54.648 s 样本采用已发布模型、独立预热、标准 P-256/UDP 路径和有界预取；Selection 内
+复用依赖索引和派生端点，四轮角色绑定 CPU 从两端的 2.393/2.253 s 降至
+1.776/1.661 s，邻接对照 55.010 s。P-256 的同制品签名对照也主要改善发送端，
+见[签名诊断](#30-秒目标的传输边界)后的原始配对。57.840 s 到 58.418 s 换掉一个
+独立取包执行线程时，根包排队仍在约 0.06 ms。进一步共享计算和完成处理后达到线程
+上限；需要逐段测量实际的唤醒及服务时序。零延迟与无 NetEm 的结果只用于诊断链路。
+
+各条回执位于 `t003-wired32-ecdsa-20261202/`，按表顺序使用 `p256-role-index-`、
+`p256-cores3-shape-no-netem-`、`p256-cores3-queued-ready-retirement-repeat-`、
+`p256-cores3-shared-collaboration-handler-untraced-`、
+`p256-cores3-shared-role-application-executor-traced-`、
+`p256-cores3-shared-role-application-executor-` 前缀，包含 up、oracle 和采样记录。
+第四、六行的 Core、DI 与 Provider 暂存文件摘要已复核匹配，可直接作为诊断对照制品。
+
+同轮检查旧 `tp-tests` 与当前 DI 的 ABI 失配。磁盘预检拒绝首次构建，逐成员验证归档
+两套已结束的旧暂存，释放 658,571,264 B 后以 `scripts/build-safe.sh build -j1
+--targets=tp-tests` 重建，57.019 s。加载当前候选运行真实 ORT 小图、两项 Named Data
+交换和等待期间其他 role 可进展共四项，156 条断言通过。原 C8 的
+`TwoWorkersRunAllLayersAndSampleAToken` 复现同两条数值断言失败，超容差量分别为
+`2.5406208448112009e-05`、`7.2917118668555376e-07`；日志
+`/tmp/ndnsf-spec259-warmup/t003-cpu-placements-tp-c8.log`。小图和 Named Data
+分别测得，通用非 Qwen/非 INT4 的同路径覆盖仍待完成。
+
+#### 同机反序复测四线程与三线程
+
+四线程快版的四个缺失安装件从已验证的 `candidate-core-fetch-ready.tar.zst` 恢复。
+逐文件按两次历史安装回执复核九项摘要，独立挂载后均通过部署检查。两版只使用同一
+配置模板，除独享状态和证据目录外逐项相同。通过安装的 `ndnsf-di cluster up
+--timeout 900 --timing --warmup-first-turn --cpu-placement …` 在同一宿主 boot 执行
+快版→当前版、当前版→快版。每轮用对应原生 oracle 认证 128 token 和四轮 checkpoint，
+11 个进程退出码均为 0，无强制关闭。所有运行实际绑核 `0–2` / `3–5`，计时开始时
+六个接口的 `tc` 回读一致，两个 Provider 双向 99 µs、Requester 双向 2 ms。
+沿用历史 `--timing` 日志设置，本表用于诊断。
+
+| 顺序 | 部署 boot | 暖态四轮 | 峰值线程 | 根包平均排队 ms，两端 | 发布至 ready P50/P95 ms | 解码区间并集 s |
+| --- | --- | ---: | --- | --- | --- | ---: |
+| 快版 | `2e8826834b0d4814ab316d3f896c30cb` | 67.849 s | 4/4 | 0.091 / 0.083 | 2.199 / 4.499 | 31.734 |
+| 当前版 | `f54d3167964347388e6889579843719b` | 67.065 s | 3/3 | 0.373 / 0.368 | 2.437 / 4.055 | 26.886 |
+| 当前版 | `07609828d63241fbbfe44d76ec997cf6` | 98.764 s | 3/3 | 2.136 / 2.003 | 2.972 / 24.425 | 58.318 |
+| 快版 | `24d4672eb3ef49cdbad5628716abf457` | 62.436 s | 4/4 | 0.061 / 0.067 | 2.151 / 3.798 | 29.911 |
+
+每轮匹配全部 14,336 条非预填充 partial。三线程版最快行比同组快版快 0.784 s，反序
+组慢 36.328 s。三线程版相同制品两行之间相差 31.699 s，与解码发布至远端可用并集
+增加的 31.432 s 同量级。较慢行的 ORT CPU 为 7.832/13.383 s，较快行
+为 7.918/13.713 s。根包通知到提交平均不足 0.002 ms；较慢行抬高的是提交到开始和
+远端可用时间。两端负载较高的应用线程在计时采样区间实际消耗 34.159/39.675 s 和
+34.297/40.036 s CPU，各线程在 OS 运行队列另等约 3.1–4.8 s。按现有日志设置，单靠
+缩短网络等待无法令单线程的应用工作在 30 秒内结束。
+
+原回执与计算结果存于 `t003-wired32-ecdsa-20261202/executor-contrast-20261203/`；
+汇总为 `ab-ba-summary.jsonl`。正式配对与完整数值资格仍待验证。
+
+同一三线程制品保持上述配置，仅去掉 CLI 的 `--timing`。boot
+`f90fb3c0dc8b4e398b20af6ad93b6120` 完成暖态四轮 **75.592 s**，峰值采样 3/3，
+两端最忙应用线程占用 **31.527/36.492 s CPU**，ORT 为 7.815/12.901 s。根包平均排队
+0.871/0.860 ms，解码发布至 ready 的 P50/P95 为 2.612/13.387 ms，并集 41.432 s，
+14,336 条依赖全部匹配。独立 token、四轮 checkpoint 与 11 个非强制退出均通过。
+原生聚合统计仍可用，日志开关的墙钟效应需配对判断。这次低日志运行里最忙应用线程本身
+仍超过 30 s CPU。回执为 `05-current-quiet/`，汇总为 `quiet-summary.jsonl`。
+四组已停止运行的八份大日志已压缩归档并逐份解压核对 SHA-256，
+释放 1,240,158,208 B。原始日志映射保存在既有归档回执。
+
+同配置用 `perf record -e cpu-clock -F 99 --call-graph dwarf,4096` 对两个 Provider
+在计时请求内采样 25 s，不开详细日志。boot `508ad99df3544029bae92aeba7174791`
+暖态四轮 **60.828 s**、两端采样峰值各 3，仍通过独立 token、四轮 checkpoint 和
+11 个非强制退出。Perf 收到 3,358 个样本、无丢失；其中 610 个叶节点为 `do_epoll_ctl`
+（18.17%，均在应用线程）。277 个栈沿 `satisfyPendingImsInterestsLocked →
+enqueueDataOnFace → ndn::Face::put → scheduler::post_immediate_completion`，
+另一类代表栈来自 `startCollaborationSignedExactDataBatch → post_immediate_completion`。
+这说明发 Data 和启动精确读取的 Face 唤醒是当前候选可测的 CPU 成本。后续只在成批
+已就绪工作上试验减少独立投递，分别核对唤醒次数、首包等待和四轮时间。此带采样运行
+用于归因。首个候选改动前先核对安全验证、取消和 Face 线程归属。
+`06-current-cpu-profile/` 保留 `provider.perf.data`、`perf-report.txt` 和
+`epoll-callers.txt`，汇总为 `cpu-profile-summary.jsonl`。
+
+### Core 多包 Face 唤醒合并、应用热路径减负与三线程边界实测
+
+沿 `06-current-cpu-profile/provider.perf.data` 做 `perf report --stdio --children --call-graph none --sort dso,symbol --percent-limit 1.5` 含子调用热点排行，确认三线程安静模式下的主要 CPU 构成：
+- 跨线程 Face 唤醒与内核态锁争用：`do_epoll_ctl` `18.17%`、`__lock_text_start` `14.98%`、`exit_to_user_mode_prepare` / `sysvec_call_function_single` `10.60%`（合计 **`43.75%`**），另加 `futex` / `futex_wake` `8.99%` 与 `unix_stream_sendmsg` `6.16%`。
+- 用户态堆分配与 URI 解析：`operator new` `10.93%`（`_int_malloc` `6.28%`、`_int_free` `3.07%`），`ndn::Name::Name` / `Component::fromUri` / `parseUriEscapedValue` 占 **`5.90%`**，`OnnxRuntimeModelRunner::runtimeMetricsSnapshot` 单独占 `0.39%`。
+
+在保持每端 3 线程上限（Face + 共享 handler/role + OpenABE）、原安全/签名/授权与异步取消契约不变的前提下，分边界实施并验证了以下优化：
+1. **Core 侧多包 Face 唤醒合并**（`ndn-service-framework/ServiceProvider.{hpp,cpp}`）：在 `publishOwnedExactData`、`replayCollaborationOwnedExactData` 与 `replayManifestAuthenticatedExactData` 中批量收集本批命中的 pending IMS 待发包，在 `enqueueDataOnFace` 对多包批次合并为单次 `boost::asio::post(face.getIoContext(), ...)`（单包保持直发不增队列跳）；`startCollaborationSignedExactDataBatch` 中 `refill` 改 `boost::asio::dispatch`，并仅在 `attempt > 1` 或已终结时调用 `cancelPending` 跳过空 handle 投递。
+2. **DI 应用线程热路径 CPU 减负**（`NativeModelRunner.{hpp,cpp}`、`NativeProviderRunnerReuseCache.cpp`、`native-entry-runner.{hpp,cpp}`、`ProviderRoleWorker.{hpp,cpp}`、`NdnsfCollaborationDependencyIo.cpp`）：
+   - 增加 `NativeModelRunner::lastBackendExecution()` 与 `NativeEntryRunner::lastBackendExecution()`，替换 `ProviderRoleWorker::runSealedSteps` 中每步调用 `runtimeMetricsSnapshot()` 遍历 58 个子 runner 的全量汇总（4 轮消除 ~44 万次无效子 runner 快照）。
+   - `publishOutput` 以紧凑长度前缀序列化替代 35 字段 `nativeCanonicalJson` 冲突指纹，未压缩时直接复用 `payloadDigest` 消除每端 7,392 次重复 SHA-256。
+   - `runSealedSteps` 在 `SealedStepIndex` 建立 `inputTimingIndexByScope` O(1) 索引替代每步 2 次 `std::find_if` 线性扫描，并消除每步重复 `std::getenv`。
+   - `NdnsfCollaborationDependencyIo` 在 `validateTensorReference` 一次解析并返回 `plannedName`/`manifestName`/`producerName`，静态常量化 N5/legacy 组件名，将发送端和接收端每条 partial 的 `ndn::Name` URI 解析从 6–7 次降至 1 次。
+3. **负例验证与回退（`08-face-piggyback-quiet`）**：试验将 2-ahead 预取启动闭包暂存并搭车下一次 `publishOutput` 共用同一次 `boost::asio::post`。实测将单包 `Face::put` 放入外层 `post` 会把关键 Data 的真实发送推迟至预取启动之后，导致根包排队升至 `3.195 / 3.004 ms`、解码发布至 ready P50/P95 升至 `10.121 / 28.251 ms`、四轮退化至 `129.847 s`。已完整回退该搭车改动。
+
+**聚焦回归验证**：
+- `exact-data-wire`：16/16 通过（`*** No errors detected`）。
+- `async-ack-lifecycle`：41/41 通过（`*** No errors detected`）。
+- `native-sampling`：213/213 通过（`*** No errors detected`）。
+- `spec242-hybrid-cut-tests`：全部非 Qwen / FP32 真实 ORT 多端口子图回归（含 `GenericMixedSourceEntriesMatchTheCompleteOriginalGraph`、`VersionTwoSumPreservesSharedMembersAcrossPortAliases`、`FiniteAttentionUsesIndependentGlobalQueryAndKeyStatistics` 等）全部通过（`*** No errors detected`）。
+- `tp-tests`（真实 ORT / Named Data / 非 Qwen 小图与全栈）：`TinyRankArtifactRunsAStepThroughTheRealFactory`、`TwoProvidersExchangeAPartialOverNamedData`、`TwoProvidersExchangeTwentyEightLayersOfPartials`（`crossed=56 matched=56`）、`LatePartialFailsTheUnitInsteadOfReducingASubset`、`AStepWithTwoRemoteContributionsKeepsBothAcrossItsWaits`、`CancellationTerminatesTheUnitExactlyOnce`、`BothTensorParallelUnitsRunATokenEpochThroughTheCoordinator`、`TheRealOProjectionAgreesWithItsTwoShards`、`TwoProvidersRunTheFullStackOverNamedDataAndSample`、`CoordinatorDrivesOneEpochWithARealAssembledStepTemplate`、`AssembledRankTablesRunThroughTheRealRunnerAndSumToTheReference` 全部通过。其中 `TheRealOProjectionAgreesWithItsTwoShards` 实测 `rank 0/1 real GQA vs full slice: worst=0`、`double-reassociation=4.44e-16`、`full32-vs-conditional64 worst=4.61e-6`，与 Spec 224 的 K 轴 FP32 累加顺序差异归因一致。
+
+**三核 R0 安静模式（无 `--timing`）隔离安装实测对比**（均在 `0–2`/`3–5` 亲和、99 µs 标准链路、峰值线程 3/3、独立 oracle 128 token + 四轮前缀 64/128/192/256 + checkpoint + 11 进程非强制退出条件下记录；目录 `/var/lib/spec259-t002/t003-wired32-ecdsa-20261202/executor-contrast-20261203/`）：
+
+| 运行标签 | 制品 | boot ID | 四轮墙钟 | 应用线程 CPU (P0 / P1) | ORT CPU (P0 / P1) | 根包平均排队 ms | 发布→ready P50/P95 ms | 备注 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `05-current-quiet` | 原三线程基线 | `f90fb3c0...` | 75.592 s | 31.527 / 36.492 s | 7.815 / 12.901 s | 0.871 / 0.860 | 2.612 / 13.387 | 空闲窗口基线 |
+| `07-face-cpu-opt-quiet` | Core Face 批量 + DI CPU 减负 | `6f6780fa...` | **64.283 s** | **29.894 / 35.381 s** | 7.704 / 13.179 s | **0.410 / 0.454** | **2.456 / 4.509** | 较 `05` 快 11.309 s (−15.0%)，P95 降 66% |
+| `08-face-piggyback-quiet` | 2-ahead 搭车试验（已回退） | `1847f3ea...` | 129.847 s | 30.483 / 36.097 s | 7.949 / 13.511 s | 3.195 / 3.004 | 10.121 / 28.251 | 单包延迟放大，已回退 |
+| `09-name-reuse-quiet` | `07` + `ndn::Name` 复用 | `d305ed67...` | 119.559 s | 36.374 / 42.710 s | 8.744 / 14.874 s | 2.317 / 3.169 | 5.775 / 23.989 | 后台 `waf build -j2` 并发抢核污染，不采信 |
+| `10-name-reuse-clean-quiet` | 同上 | `f0ce2e62...` | 失败 | — | — | — | — | 轮 1 `ACK_CLOSED: DI_NATIVE_NO_FEASIBLE_CANDIDATE`，11 进程非强制退出 |
+| `13-name-reuse-clean-quiet` | 同上 | `939cbbb5...` | 95.232 s | 34.495 / 40.527 s | 8.640 / 15.009 s | 1.545 / 1.736 | 3.376 / 17.014 | 宿主机负载期（ORT 与 `runQueue` 同步抬高） |
+| `14-baseline-quiet` | 原三线程基线（紧邻 `13`） | `d208cecc...` | 82.577 s | 34.342 / 40.395 s | 8.396 / 14.666 s | 1.004 / 0.937 | 2.726 / 13.269 | 紧邻对照：非 ORT CPU `25.95/25.73 s` vs `13` `25.86/25.52 s` |
+| `pair1-baseline` | `/usr/local` T001 冻结基线 | `0024155a...` | 72.694 s | 峰值线程 **76 / 75** | — | — | — | 新版 oracle 离线校验 `SPEC220_CPP_MODEL_REFERENCE_PASS` + `ZERO_NONFORCED` |
+| `pair1-candidate` | `candidate-name-reuse`（紧邻 `pair1-baseline`） | `ec946af3...` | **66.919 s** | 峰值线程 **3 / 3** | — | — | — | 较 T001 基线快 5.776 s (+7.95%)，线程从 76/75 压至 3/3，oracle 通过 |
+
+保留候选暂存目录 `/tmp/ndnsf-spec259-warmup/candidate-name-reuse/usr/local/`（Core SHA-256 `5c3b83082536736f4b8430411509c68b89af5f73e73591150f02b330ff7c36fe`，DI SHA-256 `55701d3d6767a87ad15d7a8a93618a2111c52f0e9162ccf21dd016ee03c57b95`，Provider SHA-256 `523a56c9eafe887459dbffc9cf74c900fc2fedf927199339ae57903387c7c0a2`）。实测同时明确了当前环境与架构下 30 秒目标的剩余物理上限：
+1. 三线程预算中 OpenABE 外部库常驻占用 1 线程（64 s 计时窗内仅消耗 `9.3 ms` CPU），迫使全部 ORT（`13.2 s`）与 14,784 次收发/安全/归约（`~22.2–25.5 s`）串行落在同一应用线程上，单线程总 CPU（`35.4 s`）已超过 30 s 墙钟目标。
+2. 虚拟机内核态跨核 `do_epoll_ctl` + `__lock_text_start` + `sysvec_call_function_single` 合计占 `43.75%` CPU；0 ms NetEm 诊断对照比 99 µs 对照快 `42.077 s`。这些样本确认了当前候选的开销，尚未量化可消除的比例。正式配对仍使用 99 µs，三线程预算保持原验收口径。
+
+#### 预取启动前撤销的回归复核
+
+2026-12-03 16:22 -06:00。用当前 Core/DI 制品复现
+`CurrentLargeFetchRejectsMissingExpiredOrCancelledFenceBeforeIo` 的两处失败。
+KVCache `8027f6c6b5e9` 的原夹具在第二次谓词调用时返回 false，之后又返回 true；
+当前 `ProtectedBlobBodyRead::begin` 在 Face 开始取包前再次检查，worker 等待期间也会检查。
+这会将夹具已模拟的撤销重新变成有效授权。夹具改为在 Face 启动边界一次性撤销，
+断言确实到达该边界、读取失败、没有新增该来源的 Interest，并保留撤销后的 pending
+和无关并发读取检查。此次仅修正夹具。
+
+`scripts/build-safe.sh build --targets=prefetch-transport` 通过。单例连续三次通过
+（每次 22 条断言）。启用 `NDNSF_DI_PREFETCH_REUSE_PROBE=1` 后整套 **91/91 项、
+9,028/9,028 断言**通过。复用线程探针在 129 次读取中新建线程数为 0。
+Core 和 DI 的 SHA-256 与 `candidate-name-reuse` 相同。日志为
+`/tmp/ndnsf-spec259-warmup/t003-prefetch-fence-resume.log` 和
+`/tmp/ndnsf-spec259-warmup/t003-prefetch-transport-resume.log`。
+
+#### 固定 32-token 首轮输入的 O 投影与 KV 对照
+
+2026-12-03 16:26 -06:00。在 C++ 两 rank 夹具中复用四轮部署的首轮
+`inputs/turn-0-input.bin`（SHA-256
+`2f426e5dd87e27164d10b1dfddc4f5666bba46bf37154ec3fcf19fe1b02b146c`），
+由现有 tensor bundle 解码器读取 32 个 ID。该模式对首 token 使用相同输入的未切分
+ONNX 模型作为独立参考。默认 24-token 历史夹具与它的已记录输出保持原口径。
+
+| 边界 | 32-token 原生诊断 |
+| --- | --- |
+| Layer 0 嵌入、位置、mask 和当前序列长度 | 两条路径的可见输入相同 |
+| Layer 0 K/V | 两 rank 的合并状态对未切分模型，最大绝对误差为 0 |
+| Layer 0 O 投影 | 同一输入在未切分入口重放最大误差为 0；真实 rank 部分量经 SUM 后对未切分最大绝对误差为 `5.00679e-6` |
+| MLP0 残差 | 最大绝对误差为 `5.00679e-6` |
+| Layer 25/26 K/V | 用各 rank 自己实际接纳的输入重放，8 个同输入分片最大误差均为 0 |
+| 首 token | 两 rank 与独立参考同为 `785` |
+| 历史 C8 数值断言 | 1,835,008 个状态值中，两端各 1 个值超 C8 容差，均在第 27 层 V |
+
+偏差在未经过 MiniNDN 的同一模型计算中也能复现。该结果将目前观察到的最早偏差定位在
+第 0 层切分后的 O 投影输出，尚未证明所有实网差异均来自这一路径。C8 的原数值判据
+和安装版 oracle 的更严格判据各自保留。两次原生诊断均返回 201，仅各有两条 C8 数值
+断言失败。分别通过 1,968,108 和 1,476,587 条其余断言。
+
+构建用 `scripts/build-safe.sh build --targets=tp-tests`。运行前用 `ldd` 确认链接到
+候选 ABI；默认加载 `/usr/local` 会在 `lastBackendExecution` 的符号解析处失败。
+执行时设置 `LD_LIBRARY_PATH="$PWD/build"`、
+`NDNSF_TEST_CANONICAL_MODEL_DIR` 及
+`NDNSF_TEST_TP_BENCHMARK_INPUT=<turn-0-input.bin>`，选择
+`TensorParallel/PlanAndPlacement/TwoWorkersRunAllLayersAndSampleAToken`。
+日志在 `/tmp/ndnsf-spec259-warmup/t003-c8-resume-{benchmark,frozen}.log`。
+
+在同一首轮输入上，用原始 ONNX 权重对 56 个 O/down `MatMulNBits` 仅按输出通道分成两份，
+每份保留完整输入宽度，在单进程图内拼接输出。CPU ORT 1.26.0、单核、同一 BASIC 选项下，
+与原始图逐值比较 **1,835,008 个 KV** 和 **4,861,952 个 logits**，差异均为 0。
+这验证了完整 K 投影对该样本的数值行为，仍需单独验证分布式实现。若每 rank 只保存一半
+输出权重，必须在投影前拼接激活、投影后拼接结果。按当前几何，逐 token 每层每 rank 的
+FP32 张量负载预计由 8 KiB 增至 14 KiB，依赖交换由两次增至四次，未计分段或签名开销。
+这个代价与 30 秒目标直接相关，当前生产切分保持原状。
+复现实验用 `/tmp/ndnsf-spec259-face-wake.jwvDQBMm/projection/` 的
+`column_split.py`、`compare.cpp` 和 `projection-results.txt`；
+派生图 SHA-256 为 `ae3af121711e600627c615ef5deb17a5d08c14397ba2e6afe01a8548bb3636a5`。
+模型 sidecar 的临时硬链接已删除。
+
+#### 当前候选的 Face 唤醒诊断
+
+2026-12-03 16:35 -06:00。标准链路上复用 `candidate-name-reuse` 及四轮输入，
+关闭详细日志，在测量开始至少 8 s 后触发 25 s CPU 栈采样。部署配置
+`2a7285ec18bfed434886e508cea648a55ee056b71f6d893ab4a66b6d26285cab`，
+部署 boot `0508887e06884b1badc846209dbd84a1`。暖态四轮 118.726 s，128 个输出 token
+和 checkpoint 参考通过，11 个进程全部非强制退出。峰值各 3 线程，核掩码
+`0–2`、`3–5`。两个最忙应用线程按采样端点计 CPU 为 34.686 和 40.770 s。
+带采样的墙钟仅用于本次诊断。
+
+1,890 个栈中有 210 个含 `do_epoll_ctl`，105 个来自 `enqueueDataOnFace`，
+102 个来自 `startCollaborationSignedExactDataBatch`。未在这些栈中观察到调度器定时器注册。
+同一 VM 上以两个固定核心、每用例 20,000 次、三对交替顺序比较单次 Asio 唤醒与
+`eventfd` 描述符。Asio 的中位数范围为 17.47–18.69 µs，`eventfd` 为
+19.09–20.21 µs。P95 分别为 31.99–40.55 µs 和 35.58–44.58 µs。
+该隔离诊断未发现替换唤醒机制的收益，未给 Core 新增队列。
+
+生产采样回执位于 `executor-contrast-20261203/resume-name-reuse-cpu-profile/`；
+保留 `provider.perf.data` 供持续归因。隔离诊断源和结果在
+`/tmp/ndnsf-spec259-face-wake.jwvDQBMm/wake.cpp`、`results.txt`。
+
+随后的安静诊断 `sc003-paired-20261203/resume-diagnostic-candidate/` 复用同一候选，
+四轮 93.221 s。部署 boot `bca16f33069f44318971762b56ade9f5`、配置 SHA-256
+`2acb6be5a7f695de65bc711b9ed5d8fdb3537830f8eb859b7e26f9b1faa52fe5`。
+独立参考确认 128 个 token、四轮 checkpoint 和前缀 64/128/192/256，两端各峰值
+3 线程，11 个进程全部非强制退出。未给该样本配同窗基线，不计入正式七对。
+
+#### 原始基线复核与投影精度对照
+
+同一 Linux boot 补跑 T001 原始安装基线，回执位于
+`sc003-paired-20261203/resume-diagnostic-baseline/`。原始 DI SHA-256
+`eb7b0f65797085a5d2c6162c145386b4c03a729789e079f3a2f4404f41864c27`。
+四轮暖态 129.287 s，两 Provider 线程峰值 76/75，11 个进程非强制退出。
+旧安装自带 oracle 在 `deployment-minindn-actor-namespace` 拒绝读取当前回执。
+保留该失败，用候选的 `multiturn-oracle` 及配套库对已停止运行的原始状态做离线校验，
+得到 `SPEC220_CPP_MODEL_REFERENCE_PASS`、checkpoint 认证及原清理回执，生成 128 token。
+独立校验日志为 `/tmp/ndnsf-spec259-warmup/resume-diagnostic-baseline-offline-oracle.log`。
+此前 93.221 s 的候选样本比本次原始基线快 27.90%，两次启动未紧邻，故仅作诊断。
+
+仍以相同首轮 32 tokens、CPU ORT 1.26.0 BASIC 和原始未切分模型为参照。仅重写 56 个
+O/down 投影，其余原图不变。以下比较使用安装版原有 `1e-5 + 1e-4 × abs(reference)`
+容差。
+
+| O/down 运算 | KV 超差 / 1,835,008 | logits 超差 / 4,861,952 |
+| --- | ---: | ---: |
+| 每 rank 维持原 K，另一半 INT4 blocks 置零，最后相加 | 2,374 | 34,930 |
+| 按原 INT4 量化数据反量化，FP64 MatMul 后一次转 FP32 | 2,579 | 39,317 |
+| 保持完整 K，按输出通道分片后拼接 | 0 | 0 |
+
+FP64 对照前用原 `MatMulNBits` 与解包权重跑 O0/down0 的 12 个基向量，两处共 24,576
+个值相同。保持原 K 形状仍无法消除分片独立累加及最后加和带来的偏差。提高计算精度也无法
+使结果通过当前未切分参考容差。两者均未改入生产路径。原 K 形状对照的超差总数与现有
+安装版首轮相同，尚需用真正分布式的精确投影方案跑两轮完整 KV。
+
+当前候选的两个跨线程投递点都存在 Asio 回调内再次投递。在相同 VM、固定两个核心、每用例
+20,000 次、三对交换顺序的双层 `post` 隔离测试里，默认 `io_context` P50 为 17.99–18.18 µs，
+单执行线程提示 P50 为 18.02–19.30 µs，未观察到稳定收益。未改 Provider 的 Face 执行方式。
+精度对照脚本与汇总保留在
+`/tmp/ndnsf-spec259-face-wake.jwvDQBMm/projection/`，单线程提示的结果为同级
+`nested-results.txt`。
+
+再直接链接当前构建的 `sliceNativeOnnxLinearProjection`，用原始权重切出 O/down
+的 1:1 和 3:1 输出分片，并在同一 CPU ORT 图中拼接。两种比例均与未切分模型逐值
+相同，分别比较 1,835,008 个 KV 和 4,861,952 个 logits。两份分片权重总计
+91,750,400 B，覆盖全部 56 个投影。派生图 SHA-256 分别为
+`fb404291a2f632f6593c2dae1a80eb234d039744d90127da2792900f9761390d` 和
+`cc6dcf0e429bc450d94735cb4f371a46202bbe7647e0a719f9fd9393ba1cd252`。
+诊断源及结果为同目录的 `native-split.cpp`、`native-{2,3}-results.txt`。
+这验证了可直接复用的 C++ 权重切分操作和两种比例，未执行网络、角色接纳或两轮状态演进。
+
+#### 原始安装和当前候选的两轮 KV 数值复核
+
+两次均以 3 vCPU/Provider、相同的两轮输入和生成参数、相同的标准有线拓扑执行。原始安装
+保持其默认线程设置。当前候选沿用三线程配置，安装制品逐文件按前一回执确认摘要。
+启动和记录目录分别为 `resume-old-baseline-exact-kv/`、`resume-current-exact-kv/`，
+均位于 `/var/lib/spec259-t002/t003-wired32-ecdsa-20261202/`。
+
+| 安装 | 部署 boot | 配置 SHA-256 | Requester 墙钟 | 输出与清理 |
+| --- | --- | --- | ---: | --- |
+| T001 原始安装 | `7da544e5e6914612848c845f4ce92598` | `438694f2e9a9e442d5eb0b5d0f8571307f6d4c9b71286b5036d5f81fa9937537` | 34.112 s | 独立 token 和 checkpoint 通过，10 个进程非强制退出 |
+| 当前候选 | `1aa7c4403b3d4993ab7e707c202db21e` | `d6db72c61dca29e000a5b0595b6981b40556658f5122b8de47483ed4b975728b` | 31.711 s | 独立 token 和 checkpoint 通过，10 个进程非强制退出 |
+
+用同一个当前原生 oracle 和原容差，两次均在 turn 0、epoch 0 报首处
+`past_key_values.11.key[7667]` 超差。两份 `strict-oracle.err` 的 SHA-256 都为
+`d055f0e184b34e4b3c5d0c4b4030dabe090b55197246fae7ab239da79f57a95b`。
+首个失败 epoch 的 1,835,008 个标量中，均有 70 个分片、2,374 个值超差。
+
+原始捕获独立按 role、轮次、epoch 和张量名匹配。两轮 prefill、decode 和最终状态
+共 1,120 个张量、29,818,880 个记录值，形状、类型和逐值摘要完全一致。
+这确认现有 TP 对未切分参考的数值偏差早于调度优化。短跑的独立完整 KV 门仍未通过。
+带采集的墙钟仅录入诊断。比较方法及结果分别为
+`/tmp/ndnsf-spec259-face-wake.jwvDQBMm/compare-captures.py` 和 `compare-captures.txt`。
+两次捕获分别压缩到各自的 `kv-captures.tar.zst`。校验压缩流并逐成员比较后移除原件，
+共释放 648,597,504 B。原始安装归档 SHA-256
+`4305879485156d3f5e679d008eeeaf31fe1d37ada71ef4fea95d0ae3422ee76c`，
+当前候选归档 SHA-256
+`4304a93f933e0df552a09cd7f9b25c4f3938792ef135070f8d1db50ff6423a8b`。
+
+#### 完整累加轴投影的原生组装
+
+在 `spec259@24e5f1183` 当前工作树，`classifyQwenTpFullKEntries` 对真实冻结导出
+拆出 28 个 O 和 28 个 down 投影。检查 56 条激活边的输入/输出类型和源图节点覆盖，
+改坏 O 的激活来源后分类拒绝。固定 `origin/KVCache@8027f6c6b5e9` 核对 Qwen
+entry 分类与投影切片实现，该分支没有这条完整 K 投影路径。
+冻结导出 SHA-256 为 `8eb17a80e52cbf79110c881ecf0fcaa5df36304792666e0a50381333f28a6ad5`。
+
+`writeQwenTpEntry` 对独立投影构造按 rank 顺序合并激活的 ONNX `Concat`，保留原 K，
+按本 rank 的 N 区间引用连续权重行并切分相同区间的缩放数据。用第 0 层真实 O/down
+激活，分别生成 1:1 和 3:1 的双 rank 制品并从文件启动 CPU ORT。24 个输入位置的
+98,304 个投影输出标量与原图对应行相同。分片覆盖有空洞时拒绝且不写制品。
+另用 3:1 首 rank 组装并加载第 0 层 ATTN、MLP 和第 1 层 ATTN，核对激活导出、
+分片输入绑定和 ORT 端口数。加上既有 residual/KV 链回归，三项用例全部通过。
+
+```sh
+scripts/build-safe.sh build --targets=tp-tests
+NDNSF_TEST_CANONICAL_MODEL_DIR="$model_dir" LD_LIBRARY_PATH="$PWD/build" \
+  build/tp-tests \
+  --run_test='TensorParallel/PlanAndPlacement/FrozenGraphClassifiesIntoTheEntryTaxonomy,TheRealOProjectionAgreesWithItsTwoShards,ConsecutiveLayersCarryResidualAndKvAcrossTheStepChain'
+```
+
+该检查覆盖已组装的投影、前置子图和分片端口。
+
+#### 完整 K 投影的签名计划和冷启动
+
+`splitter.tensor_projection=full-k` 现在经实际 Requester catalog、原生计划及
+Provider 制品表组装入口传递。有序分片范围绑定到制品坐标，Provider 从封存输入端口
+复原范围并核对自己的 shard。旧投影仍是未选择该选项时的默认行为。
+Waf 目标 `tp-tests,DI_NativeRequester,di-native-provider` 成功。三项 C++ 聚焦用例、
+38 项 Python 部署准备测试及本地生成器的 3:1 `--tensor-full-k --plan` 检查通过。
+
+实际 MiniNDN 候选的 DI/Requester/Provider SHA-256 分别为
+`2fcc93d6e9ad3cc18af986445faa1d9bf8fd883ea7e1e9254435206ffa330aed`、
+`fa8f74ca58c6c9d264016a5312772cfbdc50c65dd2436a530cf5d6e659fed5dc`、
+`13429ed276c79bbe6466e5e795fb3fa2c8ad03b125d242d655b5c31d2b7819fe`。
+运行目录位于 `/var/lib/spec259-t002/t003-wired32-ecdsa-20261202/`。本轮 native
+制品用私有挂载并按安装摘要校验，宿主 Ops 使用当前源码 CLI。
+
+| 运行 | 首个边界与处置 |
+| --- | --- |
+| `full-k-002` | Catalog 角色准备通过。原句柄与新 catalog 不符，Requester 在准备阶段拒绝 `DI_STORED_MODEL_LOCAL_POLICY_MISMATCH`。 |
+| `full-k-003` | 为新 catalog 创建 Repo 句柄，模型发布回执为 PREPARED。进入两端冷材料读取后，公用缓存与 Repo 总占用触发 `STORAGE_BUDGET_EXCEEDED:8612027921`。10 个命名 actor 均正常回收。采样时两 Provider 分别绑到 `0–2`、`3–5` 且各三线程。 |
+| `full-k-004` | 保持原 8 GiB 运行预算、相同句柄和候选，将已取回的材料移入独立缓存后复测。两端组装整套 entry，并发布第一层 ATTN 分片。首个投影调用无法用 `…GroupQueryAttention/output_0.rank.0` 找到生产者发布的 `…GroupQueryAttention/output_0`，随后退出，全部进程非强制结束。修复在 entry 契约里声明已接纳生产者的原始张量名，由通用 runner 转换为消费子图的端口名。 |
+| `full-k-005` | Alias 修复后的隔离安装完成两轮 32 入 / 4 出，前缀 36、72。两端各执行 280 次 ATTN、O 投影、MLP、down 投影，egress HEAD 执行 10 次。10 个进程均以 0 非强制退出。 |
+
+`full-k-005` 的独立 `multiturn-oracle --model-reference --require-exact-conversation 4 2`
+退出码为 0。CPU 未切分参考验证 token、checkpoint 和父轮状态，比较 29,818,880 个 KV
+标量，最大绝对误差 0.0。部署 boot `9d5b6d39f6d54bed8c980f80e79211a8`，配置摘要
+`6b4f0477a6dc5d9f28bd9e0a330a7dc7d057a4d3593c9f2316426ca52dc0a087`。
+修复后 DI/Provider SHA-256 分别为
+`f44bcb3754496023f5ac29aa391fc7635b5c1fc7f929b707eaf589b39cb0d908` 和
+`f4ebd546a46d7e17b1cd40ae16cbb9074c0a3f16ea5462625bf61e4a759cca71`。
+该次启用了 KV 收集和细粒度 timing。捕获归档 `kv-captures.tar.zst` 已逐成员对照原件后
+替换原始目录，SHA-256 为 `689a51ec41d9d19d151217fec89a43fefb452daa4222097a72bdba576d73718b`。
+重新验证时先把归档解压到该运行目录，再复用原 `state.json` 与同版 oracle。
+
+#### 完整 K 候选的四轮暖态诊断
+
+`full-k-warm-001` 复用 `full-k-005` 的制品、Repo 句柄和 Provider 缓存，使用原
+R0 拓扑、1:1、三核亲和及原四轮 32 入 / 32 出，独立预热，关闭细粒度 trace 和 KV
+采集。计时 Requester 墙钟 **218.883 s**（**0.585 token/s**）。部署 boot
+`12280c80540b4d3ab50a25d68c8a0754`，配置摘要
+`612f978e18c4758e1e2fabeb5a046399f5775ee58e50f846150d9e7957934af7`。
+四轮前缀 64、128、192、256，通过独立 token 和 checkpoint，11 个进程以 0
+非强制退出。首次离线校验因两个 checkpoint 权限为 0644 而拒绝，收紧本轮文件至
+0600 后重新校验同一字节，回执为 `oracle-private.log`。
+
+对齐两轮短负载的每端角色统计。旧 `resume-current-exact-kv` 只通过 token、
+checkpoint 和清理，完整 KV 失败。两次短跑均启用完整 KV 采集。
+
+| 指标 | 原 K 切分 P0 / P1 | 完整 K 切分 P0 / P1 |
+| --- | ---: | ---: |
+| 解码阶段接收对象数 | 342 / 336 | 672 / 672 |
+| 解码阶段入站 Data 字节 | 1,891,340 / 1,882,300 | 3,411,396 / 3,423,757 |
+| ORT 调用线程 CPU | 0.900 / 1.472 s | 0.889 / 1.434 s |
+| Provider 请求期间进程 CPU | 18.535 / 20.780 s | 30.596 / 33.129 s |
+
+四轮诊断中每端各收到 13,888 个解码对象。历史 `pair1-candidate` 为 7,068 / 6,944
+个。两次不是正式配对。后续先在同一短负载上对齐四类交接的已发布、表达 Interest、
+验证完成及接纳时点，区分多出来的交接数和单次交接变慢，保持原始数值判据。
+
+#### 完整 K 的交接复核与预填充 manifest
+
+从两轮 32 入 / 4 出的收发记录按完整 Data 名连接。原方案 1,120 条、完整 K
+方案 2,230 条 `TENSOR_PARTIAL` 均有匹配的发布和接收。续写依赖超过 99.8% 已在
+对端发布前启动读取。旧两类续写发布至 ready 的 P50 为 8.320、8.968 ms，完整 K
+四类为 8.559、5.648、8.576、7.395 ms。ready 至 role 接纳的 P50 均在 0.57–0.61 ms。
+这组短样本指向两次新增的串行交接。下一轮的对象已提前读取，因此延长预取距离没有
+命中这个边界。
+
+完整 K 起初将源图的 `batch_size`、`sequence_length` 原样用于封存端口。
+`generationPartialBytes` 只按单会话和标准 `sequence` 轴计算预计编码长度，处理未知
+符号时回退到普通传输。此候选按实际单会话形状声明两个轴，并用已接纳的物理张量名
+计入编码长度。接收仍依据封存的大小、签名和段散列。
+
+| 两轮短跑 | 预填充分片 | 续写分片 | Requester 墙钟 | 完整 KV |
+| --- | --- | --- | ---: | --- |
+| `full-k-005` | 446 个均为普通首段内嵌 | 1,784 个均为内嵌 | 51.293 s | 29,818,880 个值，最大误差 0 |
+| `full-k-006` | 446 个均启用签名 manifest | 1,784 个均为内嵌 | 50.344 s | 29,818,880 个值，最大误差 0 |
+
+`full-k-006` boot `b21ac464fd1843b1a45cb7815db84d75`，签名 manifest 接收日志记录
+446 次证书验证和 7,596 个段的散列验证。四类预填充发布至 ready 的 P50 分别从
+34.992、27.570、42.524、28.106 ms 降到 30.382、21.252、33.846、24.410 ms。
+两轮严格 oracle 和非强制清理均通过。捕获归档已逐成员比较，SHA-256
+`b245507d10d50d761501db690c4b83292ca1a2bd35747b7fe5cc442ad47d7b5c`。
+Waf 编译、两项 TP 聚焦检查及 projection builder 的传输契约检查通过。
+
+#### 完整 K 的相邻四轮对照与调用链审查
+
+在同一主机顺序运行 T001 全局安装基线与 `full-k-006` 隔离安装候选。使用两
+Provider 的 R0 1:1、每端 3 vCPU、标准有线星形及相同四轮 32 入 / 32 出，分别
+预热，关闭细粒度 trace 和 KV 采集。两次均由独立的未切分模型校验 128 个输出
+token、四轮前缀 64/128/192/256 及 checkpoint。各 11 个进程正常退出，无残留
+网络命名空间或接口。回执在同一证据根的 `full-k-manifest-pair/{baseline,candidate}/`。
+
+| 安装 | 部署 boot | Requester 墙钟 | 生成速率 |
+| --- | --- | ---: | ---: |
+| T001 原始基线 | `27be6cc0673c4b49ac0bd1fc64e39ff8` | 64.859 s | 1.974 token/s |
+| `full-k-006` | `82f627f4c8514738a630a4902a1d014e` | 171.661 s | 0.746 token/s |
+
+候选多用 106.802 s，墙钟为基线的 2.65 倍。这一对只用于诊断，两轮完整 KV
+数值与四轮 token/checkpoint 分别沿各自回执认定。当前短跑的额外交接和耗时
+落在每层两次新增的串行数据依赖，四轮对照也显示整体仍有明显退化。暂未将全部
+差值归因到单一组件。
+
+- 计划和接纳沿 `projectFullKSteps`、`NativeExecutionPlan::validateSteps`、
+  `validateFixedProviderOwnership` 和 `configureQwenTpRankSpec` 核对。签名计划
+  约束谁可读写哪条边，Qwen 组装只从首层通道端口推导分片宽度，另检查本 rank 的
+  范围。应在组装前按封存的 stage rank 顺序核对每层归集端口的通道区间、生产
+  rank、算子、层和输出槽位，并在现有 TP 测试覆盖同宽错绑的明确拒绝。
+- 张量走 `NdnsfCollaborationDependencyIo` 的授权命名与 `ProviderGroupCoordinator`
+  的组密钥 AEAD。大对象验签名 manifest 和成员散列，小对象保留内联。接收还核对
+  计划、attempt、round、生产者、消费角色、尺寸上限和截止时间。Worker 接纳贡献
+  时核对生成 lineage。缓存命中沿 `NativeProviderHandler` 的当前授权路径。
+- `NativeEpochCoordinator` 在本地 KV 提交前完成 token 事件接纳与 peer feedback
+  发布。现有正常退出与独立 checkpoint 通过。应在发布与提交之间验证取消时的 peer
+  收尾、状态释放及后续尝试隔离，确认不完整轮次无法产出可复用 checkpoint。
+- `NativeProviderRunnerReuseCache` 命中时多个租约可持有同一个 runner。
+  `NativeEntryRunner` 通过成员记录最近一次后端执行，Worker 在 `run` 返回后分开读取。
+  多 worker 并发进入同一 runner 时，这两处访问没有共同的锁。检查同一 Provider
+  两个并行请求的 runner 所有权及证据归属，再开放此配置。相邻对照未覆盖这个场景。
+- 量测优先覆盖发布前、Face/NFD 传送、签名和接纳至 Worker 的分段耗时。现有预取
+  窗口已有大小、并发和超时限制。`ProviderRoleWorker::admitFetchedStepInput` 对
+  每个已取输入线性找计时条目，同一执行过程已建 scope 索引。此处及
+  `NativeEntryRunner::findEntry` 可在剖析确认占比后优化。
+
+#### 归集 rank 接纳和两端就绪排队复核
+
+`NativeCanonicalOnnxAssembler` 的冷组装和缓存打开都先按封存 stage 的 rank
+顺序校验每层 `activation.N`、`merged.N`、`previous_mlp.N`，以及采样端的最终
+归集。校验包括生产步骤、层、生产槽位和本地或远端来源。同宽 rank 对调和接错层的
+回归均明确拒绝。固定 `origin/KVCache@8027f6c6b5e9` 复核相关实现，该分支没有
+完整 K 归集路径。Waf 构建 `tp-tests,di-epoch-projection,DI_NativeRequester,di-native-provider`
+通过，新增回归和 projection builder 聚焦检查均通过。
+
+相同安装候选和两轮 32 入 / 4 出均开启原生计时。两次 10 个进程均非强制退出。
+开启捕获的两轮逐值独立参考通过，关闭捕获的两轮通过独立 token、前缀 36/72 和
+checkpoint。后者的严格 oracle 在捕获目录缺失处拒绝，保留原始回执，另用
+只验证输出和 checkpoint 的入口完成对照。以下为两次诊断样本。
+
+| 捕获 | 回执前缀 | Requester 墙钟 | 1,784 条解码发布至就绪 P50 / P95 | 两端根包平均排队 | 各端 KV 捕获 CPU 时间 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 完整 KV | `full-k-rank-ports-001` | 51.516 s | 8.391 / 24.755 ms | 3.108 / 3.378 ms | 2.206 / 2.189 s |
+| 关闭 KV 捕获 | `full-k-ready-no-capture-001` | 37.522 s | 2.557 / 4.487 ms | 0.527 / 0.500 ms | 0 / 0 s |
+
+开启捕获时的 446 条有匹配包头的解码依赖子样本中，两 Provider 网口之间
+P50/P95 为 1.224/12.640 ms，同名发布结束至就绪为 7.489/22.934 ms。没有匹配到
+重传，捕获仅覆盖结尾部分，接口正常清理使抓包提前结束。网口两侧直接使用同一宿主的
+抓包时钟，应用区间使用单调时钟，各区间的分位数不能相加。关闭捕获后 ORT 执行包络
+的线程 CPU 时间由 0.893/1.397 s 变为 0.867/1.429 s，确认算子没有对应的加速。
+线程抓取时每端分别观察到 Face、OpenABE 与应用线程。调度跟踪落在首轮准备，未与
+上述解码对象重叠，不能用于判断解码根包的排队来自正在运行的应用任务还是宿主迟调度。
+
+生产路径中 ORT 单线程同步运行在应用执行者，验签后的张量接纳任务也由该执行者推进。
+下一轮用关闭诊断的同配置复测，并在可比较的解码窗内进一步区分应用任务占用和调度等待。
+先保留三线程上限、独立 Face 以及同一验证策略。
+
+#### 暖态解码的应用队列与调度分解
+
+`full-k-warm-sched-001` 沿用 rank 接纳候选和标准 R0 四轮 32 入 / 32 出。
+禁用完整 KV 捕获和细粒度日志，独立预热，在第一个计时轮完成后记录 20.016 s
+单调时钟调度与用户态探针。探针记录入队时间、开始处理及 ORT 调用包络，按每端
+同一就绪任务的处理区间匹配解码接收时点。匹配 2,446 / 2,468 个内联依赖，覆盖
+探针窗内全部有就绪时点的解码接收。每端的已匹配任务均由一个应用线程处理。
+
+| 两端解码样本 | 根包排队 P50 / P95 | 排队时 ORT 在 CPU 上 | 排队时应用线程在 CPU 上处理其它任务 | 排队时可运行但未获调度 | 未归因或阻塞 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Provider 0 | 0.105 / 1.524 ms | 0.060 s | 0.402 s | 0.163 s | 0.314 s |
+| Provider 1 | 0.126 / 1.799 ms | 0.083 s | 0.455 s | 0.200 s | 0.383 s |
+
+开始处理至依赖就绪的中位数为 0.321 / 0.324 ms。两端累计的排队时间约
+2.060 s，其中 ORT 占约 6.9%。累计区间可重叠，用于解释排队成因，不能作为墙钟
+节省量。该窗的证据不支持把串行交接的主要延迟解释为 ORT 抢占应用线程。四轮全部
+28,544 条方向性解码交接的发布结束至就绪 P50/P95 为 2.628/4.390 ms，记录零次重试。
+部署 boot `9620d6cc17a0497a9802ad907532e88a`，诊断墙钟 110.203 s。独立参考核对
+128 个 token、前缀 64/128/192/256 和 checkpoint。11 个进程无强制退出，接口、
+命名空间和本次探针均已清理。探针窗内的时延仅用于归因。
+
+同一回执中，四轮首 token 至末 token 各为 21.049、21.599、21.466、21.175 s。
+按两 rank 的完整 Data 名连接，限制在各轮的首末 token 窗内，发布结束至接收 ready
+的时间并集为 15.506、15.893、15.952、15.702 s。统计区间与其它计算可重叠。
+发布调用本身的并集各约 5.3 s，ready 到接纳的并集各约 4.0 s。下一项性能改动
+优先以缩短 Named Data 交接为目标，保留四轮验收和两轮严格 KV 判据。
+
+#### 统计记录直接组装 JSON
+
+Requester、Provider 请求记录和 ACK 统计原先将工作统计先转成 JSON 文本，再解析
+并嵌进外层记录。现在直接嵌入同一生成器产出的 JSON 对象，独立序列化入口仍保持原
+契约。用暖态实际记录的 7,424 条传输元数据构造相同输出，11 个交替顺序对照均逐
+字节一致。7,014,033 字节记录的组装中位数由 248.424 ms 降至 89.611 ms。这个
+数字只衡量记录组装，整轮推理需要另做对照。
+
+Waf `work-statistics,DI_NativeRequester,di-native-provider` 构建通过。
+`NativeRequestWorkStatistics` 共 21 项、33,239 条断言通过，比较嵌入值与独立
+记录的完整字段。更新后的安装候选 `full-k-json-embed-001` 通过两轮真实 MiniNDN，
+29,818,880 个 KV 值逐值相同，两轮独立 token 和 checkpoint 校验通过。Requester
+墙钟 39.685 s，带完整 KV 捕获，配置与构建摘要保存在该回执目录。10 个进程正常退出，
+无残留网络命名空间或接口。相邻四轮和正式配对仍待确认。
+
+#### 分段保护复用规范名与接纳摘要
+
+`ProviderGroupCoordinator` 对发送端的重复分段检查直接使用规范 Data 名。接收端用
+同一份密钥快照完成认证与接纳，复用已绑定清单摘要做 nonce、操作密钥和重放窗口索引。
+仍先验证完整 Producer 名，再核对能力、操作、明文或密文承诺、AEAD 和解密后密钥
+代际，锁内重放接纳再次验证代际。`origin/KVCache@8027f6c6b5e9` 有相同原校验，
+重复解析及派生仍在，用它核对兼容行为。测试覆盖不同 URI 拼写指向同一分段时仍拒绝
+重复发布，且合法重读仍幂等。
+
+Waf 构建 `readiness-progress,prefetch-transport,DI_NativeRequester,di-native-provider`
+通过。Group 19 项 / 1,123 条断言通过。Transport 首次运行中 89 项通过，两项重复
+取包探针缺 `NDNSF_DI_PREFETCH_REUSE_PROBE`，显式打开并单独复跑后两项 / 1,175 条
+断言通过。`full-k-bound-segment-001` 两轮走真实跨 Provider 传输，独立参考比较
+29,818,880 个 KV 值，最大绝对误差为 0，checkpoint 认证通过。10 个进程正常退出，
+无残留接口或命名空间。短验墙钟 37.594 s，包含 KV 捕获与详细计时。
+
+`full-k-bound-segment-pair-001/{before,after}` 在同一主机顺序执行。部署除工作目录
+及安装摘要外逐字段一致，两端分别绑在 `0–2`、`3–5`，沿用标准星形链路。分别预热，
+关闭完整 KV 捕获及详细计时，四轮均为 32 入 / 32 出。两侧各通过 128 个 token、
+前缀 64/128/192/256 和 checkpoint 的独立参考，各 11 个进程正常退出。
+
+| 四轮对照 | Requester 墙钟 | 两端发送绑定准备 CPU | 两端接收解析、绑定与解密 CPU | 28,544 条解码交接发布至 ready P50 / P95 |
+| --- | ---: | ---: | ---: | ---: |
+| 修改前 | 102.239 s | 1.792 / 1.771 s | 3.166 / 3.138 s | 2.539 / 4.003 ms |
+| 修改后 | 99.883 s | 1.060 / 1.055 s | 2.240 / 2.237 s | 2.492 / 4.022 ms |
+
+接收 CPU 取解密父阶段与其绑定及解密子阶段的 exclusive CPU 合计，密钥派生统一
+计入共享阶段。发送准备累计减约 1.45 s CPU，接收阶段累计减约 1.83 s CPU。
+墙钟减少 2.356 s（2.30%），交接 P95 接近。这一对仅比较分段绑定改动，正式
+SC-003 的 T001 基线、七组交替顺序及单 Provider/PP 对照仍需执行。
+
+## 仅生产推理的四轮计时
+
+首对使用 `cluster up --warmup-first-turn --performance-only`，同一有线星形拓扑，
+两 Provider 各绑三核。各轮 32 入 / 32 出。进程启动至退出由外侧单调时钟计时，
+预热、清场和独立参考均在计时窗口外。运行只保留普通输出及生产会话 journal，
+两侧均无逐包统计、profile、KV 捕获或 checkpoint 导出文件。
+
+| 运行 | 候选 | 暖态四轮 | 配置摘要 | 独立参考 |
+| --- | --- | ---: | --- | --- |
+| `production-timing-pair-001/baseline` | T001 原安装 | 59.205 s | `6e39bdb5d112` | 128 token，四轮认证记录 |
+| `production-timing-pair-001/candidate` | 完整 K，分段绑定验证 | 98.906 s | `f3b68354fcea` | 128 token，四轮认证记录 |
+
+从生产 journal 读取认证 checkpoint，重新计算前缀摘要，核对前缀长度
+64/128/192/256。两侧各 11 个进程组非强制退出。运行目录在
+`/var/lib/spec259-t002/t003-wired32-ecdsa-20261202/`。当前完整 K 候选在这次
+对照慢 39.701 s（67.1%）。首对用于筛选，正式七对与单 Provider/PP 控制待完成。
+
+随后把已发布 scope 从 Worker 诊断记录中分离。不开诊断时跳过 Worker 的依赖和
+逐子图统计，checkpoint 提交后仍依据真实发布状态续发。Waf 构建
+`di-native-provider,DI_NativeRequester,multiturn-oracle,tp-tests`。
+部署配置的 952 项 pytest 全通过。绑定 canonical fixture 和本批 DI 库后，
+三个真实 ORT / Named Data 聚焦用例通过 150 条断言。
+`production-worker-timing-001/exact-kv` 使用 DI 库摘要 `a1a1a32fe5de3f20`，
+配置摘要 `ba1f6f910ec2`，独立诊断中的 29,818,880 个 KV 值逐值一致，
+两个 checkpoint 通过认证，全部进程非强制退出。
+`production-worker-timing-001/candidate` 用同一安装产物正式计时，配置摘要
+`c6ce2a78372f`。四轮用时 **94.455 s**，较上一完整 K 单次样本少 4.451 s（4.5%），
+较原安装的单次样本多 35.250 s。退出后用同一 oracle 核对 128 个 token、四轮认证
+checkpoint 和前缀 64/128/192/256。11 个进程组非强制收尾，运行目录没有诊断采集文件。
+该结果仍未达到 SC-003 的改善要求。
+
+#### 保留完整 K 并在本地消费投影输出
+
+候选复用输入归集及源图组装。O/down 保留完整输出通道，下一子图消费本 rank
+已完成的结果。每层跨 rank 交接由四次降为两次，代价是各 rank 额外保存并执行
+O/down 的输出行。模型准备、请求输入、CPU 限额、精确 KV 门及四轮计时口径沿用 R0。
+设计见[完整累加轴候选](../contracts/code-design.md#保留完整累加轴的-tp-候选)。
+
+对应缓存分支 `origin/KVCache@8027f6c6b5e9` 无这套源图归集组装。
+Waf 构建 `di-native-provider,DI_NativeRequester,multiturn-oracle,tp-tests` 成功。
+38 项部署准备测试及 3:1 `--tensor-full-k-local-output --plan` 检查通过。
+生产 entry 的 O/down 单项对照在 1:1 和 3:1 上分别核对两 rank 结果；
+本地投影模式各端结果与原完整投影逐值相等。三项 C++ 聚焦用例共通过
+5,833,035 条断言，包含封存 slot 换错 rank 的拒绝和真实 ORT 小图。
+安装 DI 库摘要前缀为 `1d00c06e12a8142e`，本地运行目录
+`/var/lib/spec259-t002/t003-wired32-ecdsa-20261202/full-k-local-output-001/`。
+
+新 catalog 的准备运行正常结束。首次两轮运行在冷取材料时达
+`STORAGE_BUDGET_EXCEEDED:8591305288`，尚无 KV 验收结果。10 个进程非强制停止，
+沿原启动器 `cluster down` 完成终态收尾。将本次两个缓存条目移到该候选自己的缓存根，
+复用同一已发布句柄、原安装和 8 GiB 限额，保留原缓存根里的旧候选条目。
+
+| 运行 | 结果 |
+| --- | --- |
+| `exact-kv-retry` | 配置 `241748769ce331e`。两轮 29,818,880 个 KV 值逐值相等，两个 checkpoint 通过认证，10 个进程非强制退出。Provider 分别绑在 `0–2`、`3–5`。冷跑峰值 RSS 分别约 791 MiB、1,749 MiB，各采样到 4 个线程。两端在 Worker 组装阶段都发出了独立线程的 heartbeat。 |
+| `candidate` | 配置 `dffa4dd51f7fbe`。暖态四轮 **63.926 s**，比双归集精确候选的 94.455 s 少 30.529 s。计时运行没有 KV 转储、统计或额外 checkpoint 文件。退出后独立参考验收 128 token、四轮 checkpoint 和前缀 64/128/192/256，11 个进程非强制退出。 |
+
+本地投影的单次样本仍比原安装的 59.205 s 多 4.721 s。保留两项独立证据：纯计时
+的墙钟与生产输出，以及短诊断的数值范围和冷启动线程缺口。正式改进门仍待验证。
+
+#### 两端 ORT 重叠和依赖接纳
+
+从 `exact-kv-retry` 配对同一 request、epoch、层和 ONNX entry，用双方相同的 Linux
+单调时钟取开始和结束区间。预填充的 226 对有 127 对重叠。续写 678 对有 264 对
+重叠，起跑间隔 P50/P95 为 1.087/3.440 ms，rank 0 先起跑 341 次。续写各端 ORT
+区间累计 0.507/0.510 s，同时处于任意 ORT 调用的区间为 0.177 s。区间证据来自独立
+短诊断，并未纳入四轮 63.926 s 的计时样本。
+
+旧双归集候选的 `full-k-warm-sched-001/scheduler.perf` 提供内核交叉核验。以
+`ort_in/ort_out` 划定各调用，再与对应线程的 `sched_switch` 在核区间求交；
+丢弃前后线程身份接不上的调度片段。在 20.016 s 的记录内，两端确认在核的 ORT 时间分别
+为 1.769/2.818 s，其中 **0.192 s** 确认同时占用不同核心。单个 ORT 包络同时存在
+只说明两边调用时间重叠。该内核证据进一步验证了所观察到的实际并行执行。
+
+新本地投影短诊断的 672 条续写跨 rank partial 均在生产端完成发布之前启动读取，
+记录零次重试。输出 ready 至发布结束、发布结束至对端 ready、对端 ready 至接纳的
+P50/P95 分别为 **0.983/1.851、2.449/5.691、0.623/1.297 ms**。读启动取自 Worker
+回执，精确到线上的 Interest 到达须用另一次网络抓取。下一项归因优先拆解发布到
+对端 ready 的区间，并核对生产者状态发布与计算上下文的可省工作。
+
+冷组装额外线程由 `NativeAssemblyProgressHeartbeat` 创建。两端冷跑均记录该线程发出
+`ASSEMBLY_HEARTBEAT`。改动将进度发布放到组装子进程现有的 active 检查中，仍按一秒
+节流。保留子进程失败、撤销和超时的优先级。实际组装、启动前取消和子进程超时三项
+通过 46 条断言，线程峰值待同版冷启动复测。
+
+接纳链 `admitFetchedStepInput → extractGenerationEpochLineage → stripGenerationEpochLineage
+→ NativeEntryRunner::run` 原先为读取和移除 lineage、绑定子图输入而复制完整张量。
+改用原 codec 的视图读取并在需要改变编码时直接写最终缓冲区。恢复一个已挂起的 step
+时沿用已有本地输入，保留原 shape、dtype、端点和 lineage 校验。Waf 构建及六项 C++
+聚焦用例通过，覆盖 Named Data 跨端交换、两个远端输入、重复贡献拒绝和真实 ORT，
+共 218 条断言。63.926 s 是此前安装的实测，尚未计入本批减拷贝。
+
+#### 投影就绪与 ORT 开始偏差
+
+在同一 Linux boot 内，按 request、epoch、层和投影类型对齐每次调用。每端的输入就绪
+取本地激活输出和已收到的对端贡献中的较晚时点。以下三次独立诊断各匹配 336 对续写
+投影，672 个 rank 投影入口均最后等到远端输入。相同时间单位为毫秒。
+
+| 运行 | 两端输入就绪相差 P50/P95 | 两端 ORT 起跑相差 P50/P95 | 两端就绪至开算 P50 | 先就绪者也先开算 |
+| --- | --- | --- | --- | ---: |
+| 本地投影前版 `exact-kv-retry` | 0.992/2.522 | 1.101/2.987 | 0.757/0.802 | 297/336 |
+| 减拷贝版 `cold-exact`，复用组装缓存 | 2.976/11.914 | 2.968/12.578 | 0.771/0.788 | 319/336 |
+| 减拷贝版 `cold-thread-check`，重新组装，关闭 KV 采集 | 1.526/3.305 | 1.550/3.410 | 0.632/0.652 | 328/336 |
+
+减拷贝版 DI SHA-256 前缀 `8898fd59c59de16b`。由旧材料缓存建立独立的可重建组装缓存，
+两端实际记录 `WORKER_START → ASSEMBLY_HEARTBEAT → WORKER_DONE`，线程采样
+1,814 / 1,803 次，峰值 **3 / 3**，实际 CPU 掩码分别是 `0–2` 和 `3–5`。
+冷检查配置 `31593f871b5da`，独立输出参考与认证 checkpoint 通过，10 个进程均正常退出。
+保留冷检查回执，回收本次可重建组装缓存。减拷贝版在同一安装中另跑两轮严格 KV，
+29,818,880 个值逐值一致，10 个进程正常退出。
+
+这次采用对应制品的四轮计时为 **125.928 s**，128 个 token 和四轮 checkpoint 通过，
+11 个进程正常退出。配置 `b44706cad27d`，实测启动时沿用旧缓存和同样的三核配额。
+与 63.926 s 的旧样本相比存在退化；两个短诊断的发布结束至对端就绪 P50 分别为
+7.263 和 2.643 ms，说明同一制品下交接也有波动。用同窗、同缓存的相邻样本再判断
+代码变化的净效果。原完整 KV 采集已用 `kv-captures.tar.zst` 保存并逐成员核对摘要，
+归档位置沿用对应运行目录。
+
+下一批在 `NativeSelectionProjectionRoleFactory` 中沿用首轮验证后封存的本端步骤表，
+每轮继续派生并校验动态端点。发布已有编码的本地输出时直接借用包，只有类型化输出
+需生成传输包。Waf 构建通过，角色投影、跨端 Named Data、双远端贡献和真实 ORT 的
+5 项 C++ 检查通过，共 1,807 条断言。相邻对照的新 DI 库摘要前缀 `1e3ad459cfbc1ce5`。
+
+`local-output-adjacent-001` 在同机先后用前版本地投影和本批新版本复测。两端沿用
+`0–2`、`3–5`，共用同一暖态缓存，各自重启并独立预热。命令统一使用
+`cluster up --cpu-placement <placement.json> --warmup-first-turn --performance-only`。
+
+| 安装 DI 摘要前缀 | 输入配置摘要前缀 | 四轮 Requester 墙钟 | 退出后参考校验 |
+| --- | --- | ---: | --- |
+| `1d00c06e12a8142e` | `c11aad70d4084439` | 127.813 s | 128 token、四轮认证 checkpoint、11 个进程正常退出 |
+| `1e3ad459cfbc1ce5` | `374008eccf164158` | 128.061 s | 128 token、四轮认证 checkpoint、11 个进程正常退出 |
+
+新版本在此对慢 0.249 s（0.19%）。同一旧安装此前达到 63.926 s，本次达到
+127.813 s。相邻对照没有显示这批改动降低墙钟，也不能用旧单次样本归因退化。
+这是一对探索样本，正式配对仍需冻结原安装基线、候选和控制布局。
+
+#### 新版两端 ORT 实际同时在核
+
+同一新安装另做两轮 32 输入、4 输出短诊断，启用 `cluster up --timing`，关闭 KV
+采集。初次启动监视误把状态 JSON 的冒号后空格视为必需，生成通过但未录到调度。
+在 `local-output-adjacent-001/scheduler-check-retry` 修正监视后重跑，配置摘要前缀
+`a903aa2928731d9a`。两个认证 checkpoint、8 个 token 的独立模型参考及 10 个进程正常
+退出均通过。正式计时样本未使用这项诊断。
+
+用 `perf record -a --clockid mono -m 512 -e sched:sched_switch -- sleep 30` 记录
+188,827 个调度事件。按 PID/TID 及共同 Linux 单调时钟，将生产统计里的实际 `Session::Run`
+时间与线程的在核区间相交，仅计完整落在共同记录窗口中的调用。配对键是 request、epoch、
+同名子图和层。rank 0 的 ORT 线程实际仅在逻辑 CPU `0–2` 执行，rank 1 仅在 `3–5` 执行。
+共同记录 30.008 s，未观察到 sched-switch 链断点。
+
+| 匹配范围 | 调用对数 | 两端 ORT 调用时间重叠 | 两端同时在核 | 同时在核累计 |
+| --- | ---: | ---: | ---: | ---: |
+| 全部同名子图 | 603 | 95 | 94 | 55.823 ms |
+| 续写子图 | 452 | 74 | 73 | 24.234 ms |
+| 续写 ATTN/MLP 投影 | 224 | 39 | 38 | 11.820 ms |
+
+两轮诊断的完整生产记录共对齐 448 对续写投影。896 次 rank 投影均由对端贡献最后就绪。
+两端输入就绪相差 P50/P95 为 **2.613/14.452 ms**，ORT 起跑相差 **2.746/14.517 ms**。
+各端就绪至开算 P50 为 **0.706/0.739 ms**，429 对为先就绪的一端先开算。缩短两端
+交接尾延迟才能提高同层计算重叠。生产仍各自按数据就绪推进，保持依赖接纳和取消边界。
+
+#### 关闭诊断后的传输路径
+
+按完整 Data 名配对两轮诊断里全部非预填充 partial，每组 896 条。`exact-kv-retry`、
+`cold-exact`、`scheduler-check-retry` 的发布完成至对端 ready P50/P95 为
+2.491/6.532、7.562/23.742、7.955/24.083 ms；对端 ready 至 Worker 接纳 P50 为
+0.630、0.606、0.563 ms。两端合计 ORT 线程 CPU 为 1.499、1.447、1.350 s。
+因此优化本地传输固定开销时仍需单独复测跨端尾延迟，不能把后者归给 ORT。
+
+`NativeProviderHandler` 把原有 Worker 诊断条件传给 `NdnsfCollaborationDependencyIo`。
+生产关闭诊断时，已验证的张量直接返回给 Worker，发布和接收均不构造
+`StageTransferObservation`。这一步原先再次解析 lineage，并为统计 payload 大小解码复制
+张量。阶段日志先检查同一个 RuntimeEvidence 日志级别再构造文字。原始包缓存和传输所需
+计数、验签、前瞻上限、接纳、取消及数据身份仍走原有路径。既有公开构造入口默认保留回执。
+`origin/KVCache@8027f6c6b` 的同一接收入口也会无条件构造回执，无可直接移植的关闭逻辑。
+
+核对全局基线 DI 库仍为 `eb7b0f65797085a5`，与历史 T001 回执一致。当前全局
+`ndnsf-di` 未包含 `--performance-only`、`--warmup-first-turn` 和 `--cpu-placement`。
+在 `/tmp/ndnsf-spec259-installed-ops.lD52nSo1/runtime` 安装同源码 Ops wheel
+`cc6c85bce291b807`。从源码目录外核对实际 CLI 模块来自该安装、三个参数可用，且
+原 T001 配置通过 `cluster check`。实际 MiniNDN 复用系统依赖。已有绑核和性能模式
+五项测试、新建环境控制入口一项测试通过。后续用此安装启动候选和基线，保留各自
+原生制品；这次检查还未运行推理。
+
+已把 T001 原安装与本批候选的对照配置放到 `local-output-quiet-001/baseline-contrast`。
+核对双方四轮输入文件、生成选项、拓扑及两端三核映射逐字节一致，分别沿用自己的
+模型准备回执及句柄。旧单 Provider 和 PP 四轮控制的输入同样一致，生成选项仅有各自的
+`generationId` 差异，均通过隔离安装版的 `cluster check`。PP 缓存曾回收，控制实际
+计时前须在同一制品下重新预热。原始基线对照在本批严格 KV 和相邻对照通过后再启动，
+在 Requester 开始前从两端和 Router 的命名空间回读 `tc`。这些准备不计作样本。
+
+Waf 构建 `prefetch-transport,di-native-provider,DI_NativeRequester,multiturn-oracle`
+通过，单并行复编用时 28m43.680s。`Spec181ExactTensorTransport` 的关闭回执传输、十三
+分段预取、共享 Worker 释放、成员取消及跨窗口续跑五项通过，共 1,465 条断言。
+`local-output-quiet-001` 安装 DI、Provider、Requester 与独立参考程序摘要前缀分别为
+`04211943c2f6b368`、`be1591c275482b50`、`c99e41154387721c`、`d050e7d0df1ee329`。
+同版严格 KV 和相邻计时由隔离安装的 Ops 执行。既有混合切分测试二进制来自更早的
+构建。直接搭配该 DI 时，切片用例通过，但一个组装用例拒绝了布局，另一个归约用例
+出现内存访问异常。两项结果均待用同一构建重新链接后复核。
+
+`local-output-quiet-001/exact` 在同版隔离安装、原暖态缓存上完成两轮 32 入 / 4 出。
+状态回执读回两端 CPU 掩码 `0–2` 和 `3–5`；独立参考逐值比较全部 29,818,880 个
+KV 值，最大绝对误差 **0.0**，8 个生成 token、两个 checkpoint 的认证、前驱状态和
+后续输入范围均通过，10 个进程组正常退出。独立诊断墙钟为 44.281 s，不计入四轮性能。
+
+关闭回执前后的相邻四轮分别为 **140.055 s**（`1e3ad459cfbc1ce5`，配置
+`6bc912ab7bef2de8d`）和 **145.045 s**（`04211943c2f6b368`，配置
+`d0f42b89365cd1e2`）。两次都关闭 `--timing`，未生成统计 JSONL，各自启动并独立预热。
+计时后均通过 128 token、四个认证 checkpoint 和非强制退出校验。这一对新版慢 3.56%，
+尚无去掉传输回执能缩短四轮墙钟的实测证据。与 T001 原安装的结果单独记录。
+
+原安装对照已启动。首次链路回读遇到无 traffic class 的命名空间，`tc -j class show`
+返回空文本，观测程序解析失败。发现时原安装已进入计时，保留这次缺失并让推理继续。
+候选的计时前回读将空输出归一为空数组。未采到两侧实际链路条件的配对保留为探索证据。
+
+T001 原安装 **111.095 s**（配置 `671fce5df57fa334`），关闭传输回执的候选
+**128.233 s**（配置 `4e772df2eb16f810`），单对候选慢 15.43%。两边均由相同隔离
+Ops wheel 启动，各自完成预热，并在运行结束后通过 128 token、四个认证 checkpoint
+和非强制退出校验。候选在计时前回读了四个命名空间，Provider 与 Router 两侧的接入
+接口 NetEm 为 99 µs、0 抖动。基线链路回读缺失，保留此结果用于候选筛选。
+
+严格 KV 完整捕获归档为 `exact/kv-captures.tar.zst`（SHA-256
+`97105d0ad64f4c36a901c731befc9550bfb449a4ddb25de084cd5150615639d5`）。逐成员
+比对 560 份原件后回收明文，净减少 318,634,190 B。归档和后续编译均在计时结束后执行。
+
+继续检查纯计时热路径时，发现 `OnnxRuntimeModelRunner::runImpl` 在无统计输出时仍为
+每次 ORT 调用构造 `ScopedBackendExecutionTiming` 和阶段日志字段。该实际计时记录由
+`NativeEntryRunner` 转交 Worker 的诊断分支。正式冻结前还需关闭这些采集，同时保留
+诊断模式的原生时序、后端执行和设备验收证据。
+
+本批后续改动由现有 `--performance-only` 在受管进程环境中传递计时模式。ORT 调用不再
+读取诊断时钟、创建后端计时对象或构造阶段日志字段；清除 runner 上先前的计时记录，
+避免复用时泄露旧样本。普通过程仍保留原生后端计时，显式 `--timing` 仍记录阶段时间。
+计算、状态绑定、设备验收信息及取消边界沿用原实现。通过真实 FP32 ORT 回归分别检查
+普通执行和纯计时模式的记录及 logits，使用已安装 Ops wheel 验证 launcher 设置。
+`origin/KVCache@8027f6c6b` 没有纯计时的下传入口。当前原始基线对照仍使用改动前冻结的
+制品，结束后再批量构建变更过的 ORT 实现、原生入口及聚焦回归。
+
+同一 Waf 配置针对 ORT 实现、三个原生入口及四组回归增量构建通过，耗时 **4m04s**，
+新增磁盘峰值 81,920,000 B，保留原 2 GiB 余量。重编后的非 Qwen 混合切分及双 Provider
+小图共 4 项、311 条断言通过，旧测试二进制的两个异常均未复现。真实 CPU ORT 与
+Worker 计时两项、65 条断言通过，关闭记录后 logits 仍逐字节一致，也不保留上一调用的
+计时。签名张量传输五项、1,465 条断言复测通过。纯计时参数下传和隔离 Ops 入口的
+Python 两项通过。新 DI 摘要前缀 `3d23f0c30420dae6`，Ops wheel 为 `368e174d808b5705`。
+
+`local-output-ort-quiet-001/exact` 的诊断配置 `53f3c6020f33fb49` 使用独立的冷组装缓存。
+仅链接逐文件核对过 SHA-256 的 4,532 个不可变材料文件，组装结果由本次两个 Provider
+生成。通过 `task:task_newtask` 的 `CLONE_THREAD` 和进程 exec/exit 事件计算实际线程生命
+周期峰值。在严格 KV 和线程门通过后，才启动该安装与 T001 原安装的四轮临近对照。
+
+同版冷组装完成。两端各记录一次 `WORKER_START → ASSEMBLY_HEARTBEAT → WORKER_DONE`。
+boot `66e754aad4e947b68ba10cb6c7dec5ff` 的内核生命周期峰值为 **3 / 3**，CPU 掩码
+保持 `0–2`、`3–5`。该次两轮 32 入 / 4 出通过独立参考，逐值比较 29,818,880 个
+KV 值，最大绝对误差 **0.0**，两个 checkpoint 通过认证，10 个进程组正常退出。诊断
+墙钟 62.643 s。原装基线和新版的四轮对照随后启动，基线已在计时前记录四个网络命名空间
+的 `tc` 配置，这次回读将没有 class 的空输出保留为空数组。
+
+同机探索对照用相同的 `0–2`、`3–5` 核掩码。两侧均在计时前回读了四个命名空间，
+Provider 接入双向 NetEm 为 99 µs，Requester 接入双向为 2 ms。原安装四轮
+**111.826 s**，`3d23f0c30420dae6` 候选四轮 **70.087 s**，该对缩短 **37.32%**。
+两边各 128 token、四个认证 checkpoint 和非强制退出均通过。这一对用于冻结候选；
+正式配对按预先固定的顺序另行采样。
+
+冷诊断的 560 份 KV 原件已逐份验证归档为 `exact/kv-captures.tar.zst`，SHA-256
+`5052a3bf6b52eb061c6d1aab60b400d325cc3124303253c782a80851b82c6072`。两边计时
+结束后回收了该次冷组装缓存和已归档原件，可用空间从 1,455,214,592 B 增至
+3,808,587,776 B。两侧暖态缓存仍被正式配置引用。
+
+正式复测输入冻结在 `local-output-ort-quiet-001/formal/run-plan.json`，SHA-256
+`3488de27000a546649a53c333aaa1885fab042837bbec87cf8f78806aa034178`。七个区块中，
+每块执行 TP、单 Provider、PP，各布局交替 baseline→candidate 与 candidate→baseline，
+两侧各 600 s。三个布局的四轮输入、生成选项（除各布局的 generation ID）和 tokenizer
+已核对一致；每次从实际接口记录 NetEm 和 HTB class，再离线验证两侧输出。
+
+冻结候选的独立暖态 `scheduler-check` 通过两轮输出参考。以同一单调时钟把真实
+`Session::Run` 与内核调度区间相交。35.003 s 记录无调度链断点，904 对续写同层调用中
+**168 对同时在各自 CPU 上执行**，累计 55.905 ms；448 对续写投影中有 83 对同时在核。
+两端 ORT 开始相差的中位数为 1.653 ms。结构化结果保存在 `matched-oncore.json`。
+此诊断与四轮正式计时独立执行。
+
+第一区块首次原装 TP 因本机 iproute2 的 HTB class 输出为文本，采集程序解析 JSON 失败。
+运行正常退出，该 **68.361 s** 样本和采集错误保存在 `formal/block-01/tp/baseline`，
+不进入配对统计。用独立网络命名空间的 1 Gbit/s HTB class 验证文本解析后，依原顺序
+重跑 `baseline-retry-1`。重跑在启动计时 Requester 前采齐原拓扑六个接口的 HTB rate，
+均为 1 Gbit/s，另保留逐接口 NetEm 配置。冻结的顺序、输入、制品和每侧预算均沿用原值。
+
+第一区块候选已读回链路并进入四轮计时。从两个实际 Provider 进程回读，CPU 掩码分别为
+`0–2`、`3–5`，均收到 `NDNSF_DI_PERFORMANCE_ONLY=1`，未启用运行阶段计时。
+
+第一区块正式 TP 对照已完成。原装 **110.384 s**，候选 **123.216 s**，候选耗时增加
+**11.62%**。两侧网络回读一致，各 128 token、四个认证 checkpoint 和非强制退出均通过。
+`formal/block-01/tp/pair.json` 保留该对，按原顺序继续采样。
+
+第一区块原装单 Provider 在预热前拒绝 `--ack-threads 0`，标准错误是
+`--workers must be greater than zero`。原安装可解析 `--ack-threads 1 --handler-threads 1`。
+`formal/control-launch-compatibility.json` 固定单 Provider 和 PP 原装侧的最小兼容参数
+`ack-threads=1`，候选继续使用 `0` 并由 handler 处理 ACK。保留原始启动失败记录，已启动
+单 Provider 原装侧重试。两侧制品、CPU 掩码、输入、网络、计时边界和区块顺序沿用冻结配置。
+
+第一区块单 Provider 重试后完成配对。原装 **24.361 s**，候选 **25.232 s**，耗时增加
+**3.57%**。两侧 128 token、四个认证 checkpoint、链路回读和非强制退出通过。
+配对保存在 `formal/block-01/single/pair.json`。
+
+第一区块 PP 原装 **26.584 s**，候选 **25.077 s**，耗时减少 **5.67%**。两侧通过相同的
+输出、checkpoint、链路和清理校验。`formal/block-01/pp/pair.json` 保留该对。第二区块
+按冻结顺序先运行 TP 候选。
+
+T004 的 R4/R5/R6 拓扑已从冻结的 R0 四节点星形配置派生，保存在 `reruns/topology/`。
+双侧配置和文件 SHA-256 均从正式计划核对。每个派生文件只改两个 Provider 接入口的
+一个参数，依次是 10 Mbps、10 ms 和 0.1% 随机丢包。Requester 接入保持双向
+2 ms、1000 Mbps。六个派生部署、三个交替区块和每侧 900 s 预算记录在
+`reruns/link-inputs.json`，SHA-256 `6b1e22a59c8dd9a771bc7e48a1ded96dc1264833b8afee1bc541c397431f5b08`。
+旧两节点拓扑的回执只保留作历史归因。配对采样仍等待 T003 通过。
+
+第二区块 TP 反序配对已完成。候选 **131.679 s**，原装 **112.322 s**，候选耗时增加
+**17.23%**。两个安装均通过 128 token、四个 checkpoint、同一链路读回及非强制退出。
+`formal/block-02/tp/pair.json` 保留该对。该冻结候选前两对均变慢，余下五对即使
+全部改善也无法达到 SC-003 的 6/7。T003 保持未完成。
+
+同一区块两个控制的输出复核通过。单 Provider 原装 **23.354 s**，候选 **23.313 s**。
+PP 原装 **27.176 s**，候选 **26.095 s**。两组同样记录了计时前链路和非强制退出。
+
+下一候选的静态复核发现，`ProviderRoleWorker::startRoleInput` 只消费最终结果及完成
+通知，却经过 `prefetchInputWithFirstReadBarrier`；Core 会为每个 Interest 再投递一次 Face
+任务。`NativeEpochCoordinator` 的读启动屏障仍用于事件发布前的检查。已在逐算子入口
+改用只等待结果的读取，跨进程路径仍使用同一读取、签名验证和取消逻辑。Core 只有
+存在首读观察者或启用逐包 trace 时才投递额外任务。`origin/KVCache@8027f6c6b5e9`
+使用同样的首读回调，无已实现的只观察完成入口。现有内联传输用例已覆盖完成通知，
+纳入分支合并前的验证。
+
+旧候选在第三组两侧自然退出后停止编排。第三组 TP 原装 **110.437 s**，候选
+**116.347 s**，耗时增加 **5.35%**。同一独立模型参考、checkpoint、链路和清理校验通过。
+三个有效 TP 配对及停止回执保留于 `formal/`，这批结果未达到 T003 的正式门槛。
+
+合并前审查恢复 `--performance-only` 的运行期存储预算检查。启动前可用空间不足仍仅提示，
+实际受管目录超额按原路径停止。逐步诊断继续从后端快照获取计时，按当前调用身份匹配，
+移除 entry runner 上额外共享的最近执行计时成员。纯计时仍跳过该诊断采集。
+
+从 `full-k-004` 只回收已停止失败尝试的生成组装缓存。双份组装 manifest、配置、首个
+失败边界和运行回执保留。可用空间增加 **3,832,430,592 B**。逐项清单与收据位于
+`formal/superseded-full-k-cache-retirement/`。
+
+合并检查点复用同一 Waf 配置。首次构建在审查修正期间沿用了旧 `NativeEntryRunner`
+对象，与已重新编译的测试使用不同的对象布局，两个内存错误由此复现。增量重编并重新
+链接后，两项原用例共 35 条断言全部通过。最终隔离安装 DI SHA-256 为
+`3e9f7a9e1d675cb8f148209961e984aeb91fe2859340ac4d260f6939add68264`。最终 Ops wheel
+SHA-256 为 `9429ff79e7f7e686d35e0bafd8cea39d1da863acca30260ea319a5b787e142d5`，已在
+源目录外走实际 CLI 入口确认加载该 wheel。部署与准备 Python 套件 990 项通过。
+
+重新绑定已验证的 SEALED 模型后，旧输入轴切分用例 `TwoWorkersRunAllLayersAndSampleAToken`
+复现先前的两条 C8 超容差断言，超差约 `2.54e-5` 和 `7.29e-7`。原断言和容差保留。
+`tp-tests` 共 182 项，181 项通过，失败仅为上述用例。
+
+最终安装 `spec259-delivery-002/exact` 在 MiniNDN 以两 Provider、三核互斥掩码执行 Qwen3-0.6B
+INT4 CPU，完成两轮 32 入 / 4 出。boot `a83d120e67a04972afdf1cc0c1983052`，配置 SHA-256
+`2781509537426256b765cf827702304e0f8ac5e9a0891f8ee925a2bd7ef9aae4`。独立未切分 ONNX
+参考核对 8 个 token、前缀 36/72、两个 checkpoint 和 29,818,880 个 KV 值，最大绝对误差
+**0.0**。10 个进程组均非强制退出。与模型单元测试并行的两次参考读取因夹具硬链接
+改变权重 inode 元数据而被保护条件拒绝；测试退出后对同一运行回执离线重验通过。
+本次是正确性检查，七对正式性能门和 T004 仍待完成。
+
+同一重链接构建运行了 12 个受影响的原生测试目标，11 个全过。TP 目标的唯一失败是
+上面保留的旧 C8 用例。签名传输 90 项含两项显式预取复用探针，旧 WAN 压力用例和
+需要冻结 CUDA profile 的用例不在此次 CPU 验证范围内。测试使用自有大对象暂存目录，
+避免宿主其他进程留下的共享目录权限影响结果。

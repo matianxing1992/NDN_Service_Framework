@@ -8,6 +8,7 @@ import argparse
 import configparser
 from datetime import datetime, timezone
 import hashlib
+from itertools import accumulate
 import json
 import math
 import os
@@ -264,6 +265,35 @@ def load_profile(resources, name):
     for field in ("inputTokens", "maxNewTokens", "expectedCommittedPrefix"):
         profile["rendering"][field] = profile["rendering"][field][:turns]
     return profile, layout
+
+
+def apply_benchmark_turns(profile, path):
+    workload = read_json(path)
+    if (not isinstance(workload, dict) or
+            workload.get("schema") != "ndnsf-di-benchmark-turns-v1" or
+            set(workload) != {"schema", "turns", "rendering"}):
+        raise ValueError("DEPLOYMENT_BENCHMARK_TURNS_INVALID")
+    turns = workload["turns"]
+    rendering = workload["rendering"]
+    format_fields = ("userPrefix", "priorTurnSuffix", "assistantSuffix")
+    if (not isinstance(rendering, dict) or
+            set(rendering) != {*format_fields, "inputTokens", "maxNewTokens", "addSpecialTokens",
+                               "bos", "sampling"} or
+            any(not isinstance(rendering[field], str) for field in format_fields) or
+            rendering["addSpecialTokens"] is not False or rendering["bos"] != "none" or
+            rendering["sampling"] != "Greedy"):
+        raise ValueError("DEPLOYMENT_BENCHMARK_RENDERING_INVALID")
+    inputs = rendering["inputTokens"]
+    limits = rendering["maxNewTokens"]
+    if (not isinstance(turns, list) or not 1 <= len(turns) <= 8 or
+            any(not isinstance(turn, str) or not turn for turn in turns) or
+            any(not isinstance(counts, list) or len(counts) != len(turns) or
+                any(type(count) is not int or count <= 0 for count in counts)
+                for counts in (inputs, limits))):
+        raise ValueError("DEPLOYMENT_BENCHMARK_TURNS_INVALID")
+    profile["turns"] = turns
+    turn_totals = (input_count + limit for input_count, limit in zip(inputs, limits))
+    profile["rendering"] = dict(rendering, expectedCommittedPrefix=list(accumulate(turn_totals)))
 
 
 def load_explicit_inputs(path, schema):
@@ -1281,7 +1311,7 @@ def slurm_single_node_projection_summary(profile, local_projection, placement, r
 
 def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, namespace,
             install_receipt, ndnsec, openssl, env, resources, interpreter, facilities, placement=None,
-            explicit_inputs=None, image_tools=False, local_projection=None):
+            explicit_inputs=None, image_tools=False, local_projection=None, *, provider_cpus=None):
     inputs = root / "inputs"
     inputs.mkdir(mode=0o700)
     credentials = root / "credentials"
@@ -1322,6 +1352,17 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
     graph_row, weight_row = recipe["files"]["canonicalGraph"], recipe["files"]["canonicalWeights"]
     splitter = catalog["splitter"]
     base_role = splitter["roles"][0]
+    if profile.get("tensorProjection"):
+        splitter["tensor_projection"] = profile["tensorProjection"]
+    if "tensorRankWeights" in profile:
+        weights = profile["tensorRankWeights"]
+        if splitter["roles"] != [base_role] or splitter["tensor_degrees"] != [len(weights)]:
+            raise ValueError("DEPLOYMENT_TENSOR_RANK_WEIGHTS_DEGREE_MISMATCH")
+        ranks = splitter["rank_artifact_digests_by_role"][base_role]
+        splitter["tensor_rank_weights_by_role"] = {base_role: weights}
+        splitter["rank_artifact_digests_by_role"][base_role] = [
+            digest(json.dumps([artifact, weights], separators=(",", ":")).encode())
+            for artifact in ranks]
     wired = explicit_inputs is None and profile["id"] in WIRED_VARIANTS
     tensor_parallel = layout is None and (not wired or profile["id"] == WIRED_TP)
     if explicit_inputs is not None:
@@ -1486,6 +1527,11 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
             "roles": ",".join(actor_roles)}
         if explicit_inputs is not None and "artifactCacheMaxMiB" in profile["budgets"]:
             parameters[actor]["artifact-cache-max-mib"] = profile["budgets"]["artifactCacheMaxMiB"]
+        if profile.get("tensorProjection"):
+            layer_begin, layer_end = splitter["layer_ranges"][0]
+            parameters[actor]["runner-cache-entries"] = 4 * (layer_end - layer_begin) + 2
+            if provider_cpus == 3:
+                parameters[actor].update({"handler-threads": 1, "ack-threads": 0})
         if wired:
             parameters[actor]["capture-complete-kv-state"] = False
     trust = inputs / "trust-schema.conf"
@@ -1635,9 +1681,12 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         kind = "provider" if actor in provider_roles else "artifact-authority" if actor == "authority" else actor
         local_devices = (local_projection["provider_devices"].get(actor, [])
                          if local_projection is not None else [])
+        cpus = len(provider_roles.get(actor, ())) or 1
+        if kind == "provider" and provider_cpus is not None:
+            cpus = provider_cpus
         actors.append(dict(id=actor, kind=kind, identity=identity, node=actor_nodes[actor],
             credential_home=str(homes[actor]), external=False,
-            resources=dict(cpus=len(provider_roles.get(actor, ())) or 1,
+            resources=dict(cpus=cpus,
                            gpu_devices=local_devices,
                            allow_sharing=not (local_projection is not None and actor in provider_roles)),
             parameters=parameters.get(actor, {})))
@@ -1779,7 +1828,20 @@ def main(argv=None):
                           help="committed inputs for one explicit local (non-Slurm) model deployment, "
                                "or for a single-node one- or two-Provider Slurm deployment")
     parser.add_argument("--provider-signing", choices=("rsa", "ecdsa"), default="rsa",
-                        help="use separate ECDSA signing certificates in the wired TP profile")
+                        help="use separate ECDSA signing certificates for Providers")
+    parser.add_argument("--benchmark-turns", type=Path,
+                        help="use a pinned workload with a built-in local model profile")
+    parser.add_argument("--provider-cpus", type=int,
+                        help="CPU count per Provider for a built-in local MiniNDN profile")
+    parser.add_argument("--tensor-rank-weights", type=int, nargs=2, metavar=("RANK0", "RANK1"),
+                        help="relative shard sizes for the two-rank local Qwen TP profile")
+    tensor_projection = parser.add_mutually_exclusive_group()
+    tensor_projection.add_argument("--tensor-full-k", dest="tensor_projection", action="store_const",
+                                   const="full-k",
+                                   help="preserve the accumulation axis and shard output channels")
+    tensor_projection.add_argument("--tensor-full-k-local-output", dest="tensor_projection",
+                                   action="store_const", const="full-k-local-output",
+                                   help="gather projected inputs and compute the full O/down output per rank")
     parser.add_argument("--prefix", required=True, type=Path)
     parser.add_argument("--asset-manifest", required=True, type=Path)
     parser.add_argument("--work-root", required=True, type=Path)
@@ -1810,8 +1872,25 @@ def main(argv=None):
             raise ValueError("DEPLOYMENT_LOCAL_PROFILE_REQUIRES_SINGLE_NODE_SLURM_PLACEMENT")
         if single_node and args.local_profile_file is None:
             raise ValueError("DEPLOYMENT_SINGLE_NODE_SLURM_PLACEMENT_REQUIRES_LOCAL_PROFILE")
-        if args.provider_signing == "ecdsa" and args.profile != WIRED_TP:
-            raise ValueError("DEPLOYMENT_ECDSA_REQUIRES_WIRED_TP_PROFILE")
+        if args.provider_signing == "ecdsa" and placement is not None and args.profile not in (
+                TP_PROFILE, WIRED_TP):
+            raise ValueError("DEPLOYMENT_ECDSA_SLURM_PROFILE_UNSUPPORTED")
+        if args.benchmark_turns is not None and (args.profile is None or placement is not None):
+            raise ValueError("DEPLOYMENT_BENCHMARK_TURNS_REQUIRES_LOCAL_BUILTIN_PROFILE")
+        if args.provider_cpus is not None:
+            if args.profile is None or placement is not None:
+                raise ValueError("DEPLOYMENT_PROVIDER_CPUS_REQUIRES_LOCAL_BUILTIN_PROFILE")
+            if args.provider_cpus <= 0:
+                raise ValueError("DEPLOYMENT_PROVIDER_CPUS_MUST_BE_POSITIVE")
+        if args.tensor_rank_weights is not None:
+            if args.profile not in (TP_PROFILE, WIRED_TP) or placement is not None:
+                raise ValueError("DEPLOYMENT_TENSOR_RANK_WEIGHTS_REQUIRES_LOCAL_TP_PROFILE")
+            if any(not 0 < weight <= 2**31 - 1 for weight in args.tensor_rank_weights):
+                raise ValueError("DEPLOYMENT_TENSOR_RANK_WEIGHTS_INVALID")
+            divisor = math.gcd(*args.tensor_rank_weights)
+            args.tensor_rank_weights = [weight // divisor for weight in args.tensor_rank_weights]
+        if args.tensor_projection and (args.profile not in (TP_PROFILE, WIRED_TP) or placement is not None):
+            raise ValueError("DEPLOYMENT_TENSOR_FULL_K_REQUIRES_LOCAL_TP_PROFILE")
         if re.fullmatch(r"/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+", args.namespace) is None:
             raise ValueError("DEPLOYMENT_NAMESPACE_INVALID")
         if not args.prefix.is_absolute() or not args.asset_manifest.is_absolute() or not args.work_root.is_absolute():
@@ -1872,6 +1951,12 @@ def main(argv=None):
                 raise ValueError("DEPLOYMENT_PROFILE_RESOURCE_UNVERIFIED")
         elif explicit_inputs is None:
             profile, layout = load_profile(resources, args.profile)
+        if args.tensor_rank_weights is not None:
+            profile["tensorRankWeights"] = args.tensor_rank_weights
+        if args.tensor_projection:
+            profile["tensorProjection"] = args.tensor_projection
+        if args.benchmark_turns is not None:
+            apply_benchmark_turns(profile, args.benchmark_turns)
         if placement is not None and local_projection is None:
             if explicit_inputs is not None:
                 turns = placement.get("turns", profile["turns"])
@@ -1931,6 +2016,12 @@ def main(argv=None):
                 provider_signing=args.provider_signing,
                 namespace=args.namespace, asset_manifest=str(args.asset_manifest),
                 steps=steps, actors_launched=False)
+            if args.provider_cpus is not None:
+                plan["provider_cpus"] = args.provider_cpus
+            if args.tensor_rank_weights is not None:
+                plan["tensor_rank_weights"] = args.tensor_rank_weights
+            if args.tensor_projection:
+                plan["tensor_projection"] = args.tensor_projection
             if slurm_projection is not None:
                 steps.insert(0, "read-only Slurm GPU candidate precheck")
                 plan["slurm_projection"] = slurm_projection
@@ -1954,7 +2045,8 @@ def main(argv=None):
             output = prepare(profile, layout, recipe, assets, args.asset_manifest, prefix, root,
                              args.namespace, receipt, ndnsec, openssl, env, resources,
                              interpreter, facilities, placement, explicit_inputs,
-                             args.slurm_image_tools, local_projection)
+                             args.slurm_image_tools, local_projection,
+                             provider_cpus=args.provider_cpus)
         finally:
             signal.signal(signal.SIGTERM, previous)
             os.umask(mask)

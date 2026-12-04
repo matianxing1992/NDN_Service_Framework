@@ -1,8 +1,8 @@
 #include "request-work-statistics.hpp"
 
-#include "NativeCanonicalJson.hpp"
 #include "NativeGenerationLimits.hpp"
 #include "detail/NativePhaseTiming.hpp"
+#include "detail/work-statistics-json.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -423,8 +423,8 @@ makeNativeWorkStatistics() noexcept
   }
 }
 
-std::string
-nativeWorkStatisticsToJson(const NativeWorkStatisticsSnapshot& statistics)
+NativeJson
+detail::workStatisticsJsonValue(const NativeWorkStatisticsSnapshot& statistics)
 {
   NativeJson result{{"schema", "ndnsf-di-work-statistics-v1"},
     {"complete", statistics.complete}, {"phaseComplete", statistics.phaseComplete},
@@ -521,7 +521,13 @@ nativeWorkStatisticsToJson(const NativeWorkStatisticsSnapshot& statistics)
       result["epochs"].push_back({{"inferenceEpoch", epoch}, {"phases", std::move(encoded)}});
     }
   }
-  return nativeCanonicalJson(result);
+  return result;
+}
+
+std::string
+nativeWorkStatisticsToJson(const NativeWorkStatisticsSnapshot& statistics)
+{
+  return nativeCanonicalJson(detail::workStatisticsJsonValue(statistics));
 }
 
 } // namespace ndnsf::di

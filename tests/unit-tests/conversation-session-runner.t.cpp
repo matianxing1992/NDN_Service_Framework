@@ -411,67 +411,78 @@ BOOST_AUTO_TEST_CASE(Spec216StateCompletionUsesCallerAndPreservesAsyncReadiness)
     BOOST_CHECK(runtime.releaseDecodeState("caller-session", role.role));
   }
 
-  auto threads = std::make_shared<ExecutionThreads>();
-  NativeProviderRuntime runtime(1);
-  auto runner = makeTensorStateRunner(threads);
-  auto role = makeRole(makeIdentity("async-request", "async-generation", 0, 17));
-  role.deferStateCommit = false;
-  const auto guard = [threads] {
-    std::lock_guard<std::mutex> lock(threads->mutex);
-    threads->lastGuard = std::this_thread::get_id();
-  };
-  auto future = runtime.executePreparedRoleAsync(
-    "async-session", role, std::make_shared<EmptyDependencyIo>(),
-    [runner] { return runner; }, {}, {}, guard);
-  BOOST_REQUIRE(future.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
-  BOOST_CHECK_EQUAL(runtime.decodeStateSnapshot().commits, 1U);
-  {
-    std::lock_guard<std::mutex> lock(threads->mutex);
-    BOOST_CHECK(threads->lastGuard != caller);
-    BOOST_CHECK(threads->backend != caller);
-    BOOST_CHECK(threads->lastGuard != threads->backend);
+  for (const bool workerFinalizes : {false, true}) {
+    auto threads = std::make_shared<ExecutionThreads>();
+    NativeProviderRuntime runtime(1);
+    auto runner = makeTensorStateRunner(threads);
+    auto role = makeRole(makeIdentity("async-request", "async-generation", 0, 17));
+    role.deferStateCommit = false;
+    const auto guard = [threads] {
+      std::lock_guard<std::mutex> lock(threads->mutex);
+      threads->lastGuard = std::this_thread::get_id();
+    };
+    auto io = std::make_shared<EmptyDependencyIo>();
+    const auto prepare = [runner] { return runner; };
+    auto future = workerFinalizes
+      ? runtime.submitRole("async-session", role, io, prepare, {}, {}, guard)
+      : runtime.executePreparedRoleAsync("async-session", role, io, prepare, {}, {}, guard);
+    BOOST_REQUIRE(future.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    BOOST_CHECK_EQUAL(runtime.decodeStateSnapshot().commits, 1U);
+    {
+      std::lock_guard<std::mutex> lock(threads->mutex);
+      BOOST_CHECK(threads->lastGuard != caller);
+      BOOST_CHECK(threads->backend != caller);
+      BOOST_CHECK_EQUAL(threads->lastGuard == threads->backend, workerFinalizes);
+    }
+    BOOST_REQUIRE(future.get().providerDecodeState.has_value());
+    BOOST_CHECK(runtime.releaseDecodeState("async-session", role.role));
   }
-  BOOST_REQUIRE(future.get().providerDecodeState.has_value());
-  BOOST_CHECK(runtime.releaseDecodeState("async-session", role.role));
 }
 
 BOOST_AUTO_TEST_CASE(Spec216CallerCompletionRollsBackStagedCandidate)
 {
-  NativeProviderRuntime runtime(1);
-  auto io = std::make_shared<EmptyDependencyIo>();
-  auto runner = makeTensorStateRunner();
-  const auto initial = makeIdentity("rollback-request", "rollback-generation", 0, 17);
-  auto first = makeRole(initial);
-  first.deferStateCommit = false;
-  runtime.executeRole("rollback-session", first, io, [runner] { return runner; });
-  const auto next = makeIdentity("rollback-request", "rollback-generation", 1, 18);
-  auto role = makeRole(next, initial);
-  role.deferStateCommit = false;
-  const auto caller = std::this_thread::get_id();
-  bool rejectCommit = true;
-  const auto guard = [&] {
-    if (std::this_thread::get_id() == caller && rejectCommit &&
-        runtime.decodeStateSnapshot().candidates != 0) {
-      rejectCommit = false;
-      throw std::runtime_error("fixture rejects staged state before commit");
-    }
-  };
-  BOOST_CHECK_EXCEPTION(runtime.executeRole(
-    "rollback-session", role, io, {}, {}, {}, guard), std::runtime_error,
-    [] (const auto& error) {
-      return std::string(error.what()) == "fixture rejects staged state before commit";
-    });
-  BOOST_CHECK(!rejectCommit);
-  const auto rejected = runtime.decodeStateSnapshot();
-  BOOST_CHECK_EQUAL(rejected.candidates, 0U);
-  BOOST_CHECK_EQUAL(rejected.pinnedEntries, 0U);
-  BOOST_CHECK_EQUAL(rejected.entries, 1U);
-  BOOST_CHECK_EQUAL(rejected.commits, 1U);
-  BOOST_CHECK_EQUAL(rejected.rollbacks, 1U);
-  // The runner checks the original tensor value, independently of store counts.
-  BOOST_REQUIRE(runtime.executeRole("rollback-session", role, io).providerDecodeState.has_value());
-  BOOST_CHECK_EQUAL(runtime.decodeStateSnapshot().commits, 2U);
-  BOOST_CHECK(runtime.releaseDecodeState("rollback-session", role.role));
+  for (const bool workerFinalizes : {false, true}) {
+    NativeProviderRuntime runtime(1);
+    auto io = std::make_shared<EmptyDependencyIo>();
+    auto runner = makeTensorStateRunner();
+    const auto initial = makeIdentity("rollback-request", "rollback-generation", 0, 17);
+    auto first = makeRole(initial);
+    first.deferStateCommit = false;
+    runtime.executeRole("rollback-session", first, io, [runner] { return runner; });
+    const auto next = makeIdentity("rollback-request", "rollback-generation", 1, 18);
+    auto role = makeRole(next, initial);
+    role.deferStateCommit = false;
+    const auto caller = std::this_thread::get_id();
+    bool rejectCommit = true;
+    const auto guard = [&] {
+      if ((workerFinalizes || std::this_thread::get_id() == caller) && rejectCommit &&
+          runtime.decodeStateSnapshot().candidates != 0) {
+        rejectCommit = false;
+        throw std::runtime_error("fixture rejects staged state before commit");
+      }
+    };
+    const auto execute = [&] {
+      if (workerFinalizes) {
+        return runtime.submitRole("rollback-session", role, io, {}, {}, {}, guard).get();
+      }
+      return runtime.executeRole("rollback-session", role, io, {}, {}, {}, guard);
+    };
+    BOOST_CHECK_EXCEPTION(execute(), std::runtime_error,
+      [] (const auto& error) {
+        return std::string(error.what()) == "fixture rejects staged state before commit";
+      });
+    BOOST_CHECK(!rejectCommit);
+    const auto rejected = runtime.decodeStateSnapshot();
+    BOOST_CHECK_EQUAL(rejected.candidates, 0U);
+    BOOST_CHECK_EQUAL(rejected.pinnedEntries, 0U);
+    BOOST_CHECK_EQUAL(rejected.entries, 1U);
+    BOOST_CHECK_EQUAL(rejected.commits, 1U);
+    BOOST_CHECK_EQUAL(rejected.rollbacks, 1U);
+    // The runner checks the original tensor value, independently of store counts.
+    BOOST_REQUIRE(runtime.executeRole("rollback-session", role, io).providerDecodeState.has_value());
+    BOOST_CHECK_EQUAL(runtime.decodeStateSnapshot().commits, 2U);
+    BOOST_CHECK(runtime.releaseDecodeState("rollback-session", role.role));
+  }
 }
 
 BOOST_AUTO_TEST_CASE(Spec216StateCompletionSchedulingProbe)

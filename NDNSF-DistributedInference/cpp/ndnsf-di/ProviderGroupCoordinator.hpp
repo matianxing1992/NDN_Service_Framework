@@ -343,6 +343,11 @@ private:
     ProviderGroupBytes key;
     std::uint64_t generation;
   };
+  struct OpenedSegment
+  {
+    ProviderGroupBytes plaintext;
+    std::string manifestDigest;
+  };
   RuntimeKeySnapshot captureRuntimeKey() const;
   bool runtimeKeyActive(const RuntimeKeySnapshot& snapshot) const;
   bool runtimeKeyActiveLocked(const RuntimeKeySnapshot& snapshot) const;
@@ -360,8 +365,12 @@ private:
                        std::uint64_t hardDeadlineMs);
   void validateManifestAgainstCapability(
     const CollectiveOperationManifestV1& manifest) const;
-  DataSegmentReplayWindow& replayWindow(
-    const CollectiveOperationManifestV1& manifest);
+  OpenedSegment
+  openBoundSegment(const CollectiveOperationManifestV1& manifest,
+                   const NdnsfDataV1Segment& segment, const std::string& canonicalName,
+                   const RuntimeKeySnapshot& snapshot);
+  DataSegmentReplayWindow&
+  replayWindow(std::uint64_t operationIndex, const std::string& manifestDigest);
 
 private:
   ProviderGroupCoordinatorOptions m_options;

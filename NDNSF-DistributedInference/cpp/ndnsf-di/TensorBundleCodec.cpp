@@ -1448,6 +1448,12 @@ generationEpochLineageTensorName()
   return name;
 }
 
+std::size_t
+generationEpochLineageWireSize(const GenerationEpochLineageV1& lineage)
+{
+  return encodeGenerationEpochLineage(lineage).size();
+}
+
 TensorBundle
 attachGenerationEpochLineage(const TensorBundle& bundle,
                              const GenerationEpochLineageV1& lineage)
@@ -1518,27 +1524,10 @@ attachGenerationEpochLineage(const TensorBundle& bundle,
 std::optional<GenerationEpochLineageV1>
 extractGenerationEpochLineage(const TensorBundle& bundle)
 {
-  if (bundle.localTensors) {
-    const auto& reserved = generationEpochLineageTensorName();
-    const auto views = decodeTensorBundleViews(bundle);
-    const auto found = std::find_if(views.begin(), views.end(), [&] (const auto& tensor) {
-      return tensor.name == reserved;
-    });
-    if (found == views.end()) return std::nullopt;
-    if (std::find_if(std::next(found), views.end(), [&] (const auto& tensor) {
-          return tensor.name == reserved;
-        }) != views.end() || found->elementType != TensorElementType::UInt8 ||
-        found->shape.size() != 1 ||
-        static_cast<std::uint64_t>(found->shape.front()) != found->payload.size()) {
-      throw std::invalid_argument("generation lineage tensor is malformed");
-    }
-    return decodeGenerationEpochLineage(
-      std::vector<std::uint8_t>(found->payload.begin(), found->payload.end()));
-  }
-  if (!isEncodedTensorBundle(bundle.payload)) {
+  if (!bundle.localTensors && !isEncodedTensorBundle(bundle.payload)) {
     return std::nullopt;
   }
-  const auto tensors = decodeTensorBundle(bundle.payload);
+  const auto tensors = decodeTensorBundleViews(bundle);
   const auto& reserved = generationEpochLineageTensorName();
   const auto found = std::find_if(tensors.begin(), tensors.end(), [&] (const auto& tensor) {
     return tensor.name == reserved;
@@ -1553,7 +1542,8 @@ extractGenerationEpochLineage(const TensorBundle& bundle)
       static_cast<std::uint64_t>(found->shape.front()) != found->payload.size()) {
     throw std::invalid_argument("generation lineage tensor is malformed");
   }
-  return decodeGenerationEpochLineage(found->payload);
+  return decodeGenerationEpochLineage(
+    std::vector<std::uint8_t>(found->payload.begin(), found->payload.end()));
 }
 
 TensorBundle
@@ -1585,7 +1575,7 @@ stripGenerationEpochLineage(const TensorBundle& bundle)
   if (!isEncodedTensorBundle(bundle.payload)) {
     return bundle;
   }
-  auto tensors = decodeTensorBundle(bundle.payload);
+  auto tensors = decodeTensorBundleViews(bundle.payload);
   const auto& reserved = generationEpochLineageTensorName();
   const auto originalSize = tensors.size();
   tensors.erase(std::remove_if(tensors.begin(), tensors.end(), [&] (const auto& tensor) {
@@ -1597,7 +1587,10 @@ stripGenerationEpochLineage(const TensorBundle& bundle)
   if (tensors.empty()) {
     throw std::invalid_argument("generation lineage cannot be the only tensor");
   }
-  auto result = makeEncodedTensorBundle(bundle.name, tensors);
+  TensorBundle result;
+  result.name = bundle.name;
+  result.payload = encodeTensorBundleViews(tensors);
+  result.expectedBytes = result.payload.size();
   result.expectedSegments = bundle.expectedSegments;
   // Remove lineage from the model-facing payload without discarding the
   // runtime-only transport observation used by Provider accounting.

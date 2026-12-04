@@ -242,9 +242,13 @@ BOOST_AUTO_TEST_CASE(ManifestReadAdmitsRootBeforeSchedulingProvenMembers)
       BOOST_CHECK(!error);
       ++firstRead;
     });
+  std::atomic<std::size_t> rootNotifications{0};
+  operation.notifyWhenReadable([&] { ++rootNotifications; });
+  BOOST_CHECK_EQUAL(rootNotifications.load(), 0U);
   BOOST_CHECK(!operation.continueAfterManifest());
   const auto root = awaitRoot(operation);
   BOOST_REQUIRE(root);
+  BOOST_CHECK_EQUAL(rootNotifications.load(), 1U);
   BOOST_CHECK(*root == metadata);
   BOOST_REQUIRE_EQUAL(issued.size(), 1U);
   BOOST_CHECK(issued.front() == scope.rootName());
@@ -265,6 +269,7 @@ BOOST_AUTO_TEST_CASE(ManifestReadAdmitsRootBeforeSchedulingProvenMembers)
   environment.pumpUntil([&] { return operation.wait_for(0ms) == std::future_status::ready; });
   const auto result = operation.get();
   BOOST_REQUIRE(result);
+  BOOST_CHECK_EQUAL(rootNotifications.load(), 1U);
   BOOST_REQUIRE_EQUAL(result->contents.size(), sourceCount);
   for (uint32_t i = 0; i < sourceCount; ++i) {
     const ndn::Buffer expected{static_cast<uint8_t>(2 * i + 1), static_cast<uint8_t>(2 * i + 2)};
@@ -285,8 +290,11 @@ BOOST_AUTO_TEST_CASE(ManifestReadAdmitsRootBeforeSchedulingProvenMembers)
   issued.clear();
   holdRoot = true;
   auto expired = ExactPublicationOracle::readManifest(consumer, scope, sourceCount, {}, 100ms);
+  std::atomic<std::size_t> expiredNotifications{0};
+  expired.notifyWhenReadable([&] { ++expiredNotifications; });
   BOOST_CHECK(!awaitRoot(expired));
   BOOST_CHECK(!expired.get());
+  BOOST_CHECK_EQUAL(expiredNotifications.load(), 1U);
   BOOST_REQUIRE(!issued.empty());
   BOOST_CHECK(std::all_of(issued.cbegin(), issued.cend(),
     [&] (const ndn::Name& name) { return name == scope.rootName(); }));
@@ -1324,9 +1332,16 @@ BOOST_AUTO_TEST_CASE(SpeculativeBatchBacksOffUnpublishedReadinessRenewals)
     producer, profile.userIdentity, requestId, RequestMessage(), assignment);
   ServiceProvider::CollaborationContext receiver(
     consumer, profile.userIdentity, requestId, RequestMessage(), assignment);
+  auto renewals = std::make_shared<std::atomic<std::uint64_t>>(0);
+  const CollaborationLocalWorkObserver observer{renewals, nullptr,
+    [] (const std::shared_ptr<void>& owner, std::string_view name, std::uint64_t count) {
+      if (name == "core.exact-data.readiness-renewals") {
+        std::static_pointer_cast<std::atomic<std::uint64_t>>(owner)->fetch_add(count);
+      }
+    }};
   auto batch = receiver.startSignedExactDataBatch(
     "exact-authority", names, producer.getName(), 4500, {}, {},
-    ServiceProvider::ExactDataFetchPhase::AwaitPublication);
+    ServiceProvider::ExactDataFetchPhase::AwaitPublication, {}, names.size(), observer);
   environment.pumpUntil([&] {
     return (sends[0].size() >= 3 && sends[1].size() >= 3) ||
            batch.wait_for(0ms) == std::future_status::ready;
@@ -1349,6 +1364,7 @@ BOOST_AUTO_TEST_CASE(SpeculativeBatchBacksOffUnpublishedReadinessRenewals)
   BOOST_REQUIRE_EQUAL(result->contents.size(), names.size());
   BOOST_CHECK(result->contents[0] == objects[0].second);
   BOOST_CHECK(result->contents[1] == objects[1].second);
+  BOOST_CHECK_GE(renewals->load(), 4U);
 }
 
 BOOST_AUTO_TEST_CASE(AwaitPublicationSurvivesMoreThanSixReadinessNacks)

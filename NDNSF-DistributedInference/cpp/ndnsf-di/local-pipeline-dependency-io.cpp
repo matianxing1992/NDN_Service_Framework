@@ -351,6 +351,15 @@ LocalPipelineDependencyIo::prefetchInputWithFirstReadBarrier(const std::string& 
   return {std::move(result), std::move(first)};
 }
 
+PromptCancellableDependencyIo::PrefetchOperation
+LocalPipelineDependencyIo::prefetchInputWithCompletion(const std::string& sessionId,
+                                                       const DependencyEdge& edge)
+{
+  if (isLocal(edge)) return prefetchInputWithFirstReadBarrier(sessionId, edge);
+  if (!m_cancellable) throw std::invalid_argument("dependency has no cancellable prefetch");
+  return m_cancellable->prefetchInputWithCompletion(sessionId, edge);
+}
+
 void
 LocalPipelineDependencyIo::cancelPendingPrefetches() noexcept
 {

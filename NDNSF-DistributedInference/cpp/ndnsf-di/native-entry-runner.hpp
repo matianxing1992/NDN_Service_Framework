@@ -50,6 +50,8 @@ struct NativeSubgraphEntryContract
   std::string relativeGraphPath;
   std::string graphDigest;
   std::map<std::string, std::string> inputSlotByGraphName;
+  // Producer tensor names for ports whose graph names differ across an admitted edge.
+  std::map<std::string, std::string> inputTensorByGraphName;
   std::map<std::string, std::string> outputSlotByGraphName;
   std::map<std::string, std::string> passthroughSlotByInputGraphName;
   std::map<std::string, std::string> stateSuccessorByInputGraphName;

@@ -115,6 +115,7 @@ private:
 
 private:
   const std::size_t m_queueCapacity;
+  const std::size_t m_workerLimit;
   mutable std::mutex m_mutex;
   std::condition_variable m_cv;
   std::condition_variable m_idleCv;

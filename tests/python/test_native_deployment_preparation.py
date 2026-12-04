@@ -19,6 +19,33 @@ SPEC.loader.exec_module(prepare)
 
 
 class NativePreparationBoundaryTest(unittest.TestCase):
+    def test_benchmark_turns_are_shared_without_changing_layout(self):
+        experiments = ROOT / "Experiments"
+        workload = experiments / "profiles/qwen06b-tp-benchmark-turns.json"
+        for name in (prepare.TP_PROFILE, "qwen06b-pp-cpu-distributed", "qwen06b-single-cpu"):
+            with self.subTest(profile=name):
+                profile, layout = prepare.load_profile(experiments, name)
+                prepare.apply_benchmark_turns(profile, workload)
+                self.assertEqual(profile["id"], name)
+                self.assertEqual(layout, prepare.load_profile(experiments, name)[1])
+                self.assertEqual(len(profile["turns"]), 4)
+                self.assertEqual(profile["rendering"]["inputTokens"], [32] * 4)
+                self.assertEqual(profile["rendering"]["expectedCommittedPrefix"], [64, 128, 192, 256])
+        wired = json.loads((experiments / "profiles/qwen06b-wired-star-cpu.json").read_text())
+        prepare.apply_benchmark_turns(wired, workload)
+        self.assertEqual(wired["rendering"]["priorTurnSuffix"], "<|im_end|>\n")
+
+    def test_benchmark_turns_reject_mismatched_counts_before_rendering(self):
+        profile, _ = prepare.load_profile(ROOT / "Experiments", prepare.TP_PROFILE)
+        workload = ROOT / "Experiments/profiles/qwen06b-tp-benchmark-turns.json"
+        broken = json.loads(workload.read_text())
+        broken["rendering"]["inputTokens"] = [32]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "turns.json"
+            path.write_text(json.dumps(broken))
+            with self.assertRaisesRegex(ValueError, "DEPLOYMENT_BENCHMARK_TURNS_INVALID"):
+                prepare.apply_benchmark_turns(profile, path)
+
     def test_policy_keeps_the_layout_out_of_service_authorization(self):
         """Spec 259 T001: DI authorizes on the service grant, not a per-role one.
 

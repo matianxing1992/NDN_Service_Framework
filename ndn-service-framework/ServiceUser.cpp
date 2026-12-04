@@ -3441,7 +3441,6 @@ namespace ndn_service_framework
                          << " fetchStatsAbi=unavailable");
 	            m_svsps.reset();
         }
-        m_cryptoProduceQueue.shutdown();
         m_ackProcessingPool.shutdown();
         m_handlerPool.shutdown();
     }

@@ -26,6 +26,7 @@ runtimeEntries(const std::vector<QwenTpEntryContract>& entries)
     entry.relativeGraphPath = source.relativeGraphPath;
     entry.graphDigest = source.graphDigest;
     entry.inputSlotByGraphName = source.inputSlotByGraphName;
+    entry.inputTensorByGraphName = source.inputTensorByGraphName;
     entry.outputSlotByGraphName = source.outputSlotByGraphName;
     entry.passthroughSlotByInputGraphName = source.passthroughSlotByInputGraphName;
     std::set<std::string> stateOutputs(source.stateOutputGraphNames.begin(),

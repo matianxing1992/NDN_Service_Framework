@@ -30,6 +30,8 @@ inline constexpr char NATIVE_PROVIDER_SEGMENT_MANIFEST_V1_FIELD[] =
   "ndnsf.di.segment-manifest.v1";
 inline constexpr char NATIVE_PROVIDER_SEGMENT_MANIFEST_V1_VALUE[] =
   "manifest-wire-v1";
+inline constexpr char NATIVE_GENERATION_SEGMENT_MANIFEST_REQUEST[] = "optional-generation";
+inline constexpr char NATIVE_GENERATION_SEGMENT_MANIFEST_CAPABILITY[] = "manifest-generation-v1";
 
 /** Shared packet-train metadata for ACK and targeted response producers. */
 NativeJson nativeProbeTrainRateMetadataV4(

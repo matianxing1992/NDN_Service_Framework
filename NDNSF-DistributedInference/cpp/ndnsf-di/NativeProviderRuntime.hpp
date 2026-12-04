@@ -736,7 +736,23 @@ public:
     std::size_t conversationGpuMaxEntries = 128,
     std::size_t conversationHostMaxBytes = 512ULL * 1024ULL * 1024ULL,
     std::size_t conversationHostMaxEntries = 128,
-    std::uint64_t conversationRetentionMs = 300'000);
+    std::uint64_t conversationRetentionMs = 300'000,
+    bool useApplicationExecutor = false);
+
+  void attachApplicationExecutor(std::function<void()> wake)
+  {
+    m_worker.attachApplicationExecutor(std::move(wake));
+  }
+
+  std::chrono::steady_clock::time_point runApplicationTurn()
+  {
+    return m_worker.runApplicationTurn();
+  }
+
+  void requireDedicatedExecutor()
+  {
+    m_worker.requireDedicatedExecutor();
+  }
 
   void
   registerRunner(std::string role, std::shared_ptr<NativeModelRunner> runner);
@@ -796,6 +812,22 @@ public:
     RoleExecutionContext::StreamEventSink eventSink = {},
     std::function<void()> executionGuard = {});
 
+  /** Submit to the bounded role worker, including result and KV settlement.
+   * The invocation owner must keep borrowed inputs alive and drain the result
+   * before releasing them. Destroying the future does not join the worker.
+   */
+  std::future<ProviderRoleResult>
+  submitRole(
+    std::string sessionId,
+    RoleSpec role,
+    std::shared_ptr<DependencyIo> io,
+    ProviderRoleWorker::NativeRunnerPreparation prepareRunner = {},
+    std::map<std::string, TensorBundle> initialInputsByScope = {},
+    RoleExecutionContext::StreamEventSink eventSink = {},
+    std::function<void()> executionGuard = {},
+    std::optional<ConversationStateUseLeaseV1> readyUse = std::nullopt,
+    std::function<void()> onReady = {});
+
   std::optional<ConversationStateUseLeaseV1> acquireConversationUse(
     const ConversationStateBinding& binding, std::uint64_t nowMs);
 
@@ -824,6 +856,18 @@ public:
   prepareRunnerAsync(
     ProviderRoleWorker::NativeRunnerPreparation prepareRunner,
     std::function<void()> executionGuard = {});
+
+  std::future<NativePreparedRunner>
+  prepareRunnerAsync(
+    ProviderRoleWorker::NativeRunnerPreparation prepareRunner,
+    std::function<void()> executionGuard,
+    std::function<void()> onReady);
+
+  ProviderRoleWorker::DependencyReadySubmitter
+  dependencyReadySubmitter() const
+  {
+    return m_worker.dependencyReadySubmitter();
+  }
 
   ProviderRoleWorkerSnapshot
   snapshot() const;
@@ -1005,8 +1049,9 @@ private:
     std::map<std::string, TensorBundle> initialInputsByScope,
     RoleExecutionContext::StreamEventSink eventSink,
     std::function<void()> executionGuard,
-    std::launch stateCompletionPolicy,
-    std::optional<ConversationStateUseLeaseV1> conversationUse = std::nullopt);
+    std::optional<std::launch> waitPolicy,
+    std::optional<ConversationStateUseLeaseV1> conversationUse = std::nullopt,
+    std::function<void()> onReady = {});
 
   std::shared_ptr<NativeModelRunner>
   findRunner(const std::string& role) const;

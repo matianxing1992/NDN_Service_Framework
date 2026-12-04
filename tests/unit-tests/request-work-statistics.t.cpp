@@ -346,10 +346,17 @@ BOOST_AUTO_TEST_CASE(ProviderStatisticsSerializationIncludesWorkMetadata)
   {
     NativeWorkScope work(statistics.workStatistics, "sample", NativeWorkKind::LOCAL);
   }
+  StageTransferObservation transfer;
+  transfer.plannedDataName = "/provider/test/tensor";
+  transfer.direction = "send";
+  transfer.phase = "TENSOR_PARTIAL";
+  statistics.workStatistics->observeTransfer(transfer, 1, 2, 3);
   const auto wire = nativeParseJson(nativeRequestStatisticsToJson(statistics));
   BOOST_CHECK_EQUAL(wire.at("requestId").get<std::string>(), "request-a");
   BOOST_CHECK(wire.at("workStatistics").at("complete").get<bool>());
   BOOST_CHECK_EQUAL(wire.at("workStatistics").at("phases").at("sample").at("calls"), 1);
+  BOOST_CHECK(wire.at("workStatistics") ==
+              nativeParseJson(nativeWorkStatisticsToJson(statistics.workStatistics->snapshot())));
   BOOST_CHECK(wire.at("clockDomain").is_string() || wire.at("clockDomain").is_null());
 }
 #endif

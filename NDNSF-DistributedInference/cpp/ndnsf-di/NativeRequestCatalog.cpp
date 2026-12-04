@@ -1284,10 +1284,20 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   // the bytes the shape derivation needs are captured here. `deriveQwenTpShape` parses
   // the serialized graph, which only exists before the move.
   const auto weights = split.find("tensor_rank_weights_by_role");
+  const auto projectionMode = split.value("tensor_projection", std::string{"partial-sum"});
+  const bool fullK = projectionMode == "full-k" || projectionMode == "full-k-local-output";
+  const auto projection = projectionMode == "full-k-local-output"
+    ? qwen::QwenTpProjection::FULL_K_LOCAL_OUTPUT
+    : fullK ? qwen::QwenTpProjection::FULL_K : qwen::QwenTpProjection::PARTIAL_SUM;
+  if (split.contains("tensor_projection") &&
+      (route != CatalogRoute::QWEN || (projectionMode != "partial-sum" && !fullK)))
+    throw std::invalid_argument("unsupported tensor projection mode");
   const bool sourceBoundTensorPlan = route == CatalogRoute::QWEN &&
-    (split.at("roles").size() > 1 || weights != split.end()) &&
+    (split.at("roles").size() > 1 || weights != split.end() || fullK) &&
     std::any_of(split.at("tensor_degrees").begin(), split.at("tensor_degrees").end(),
       [] (const auto& degree) { return degree.template get<std::uint64_t>() > 1; });
+  if (fullK && !sourceBoundTensorPlan)
+    throw std::invalid_argument("full-K projection requires a source-bound tensor plan");
   std::map<std::string, std::vector<std::uint64_t>> rankWeights;
   if (weights != split.end()) {
     if (!sourceBoundTensorPlan || !weights->is_object() || weights->empty())
@@ -1401,7 +1411,8 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       };
       auto [candidate, unitStages] = transformerStrategy->lowerSourceHybrid(
         result.model.descriptor, result.model.graph, hybridShape, resourceProfiles,
-        *planningGraphInspection, region, result.stateMapping, extensionControl, rankWeights);
+        *planningGraphInspection, region, result.stateMapping, extensionControl, rankWeights,
+        projection);
       projectedCandidate = std::move(candidate);
       sourceRoleByUnit = std::move(unitStages);
     }

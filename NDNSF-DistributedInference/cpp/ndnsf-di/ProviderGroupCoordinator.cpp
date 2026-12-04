@@ -16,6 +16,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace ndnsf::di {
@@ -1302,10 +1303,11 @@ ProviderGroupCoordinator::sealOperation(
   findOperation(operation.operationIndex);
   std::vector<std::string> names;
   names.reserve(exactDataNames.size());
-  std::set<ndn::Name> uniqueNames;
+  // Each spelling is already canonical, and names keeps its storage throughout this call.
+  std::set<std::string_view> uniqueNames;
   for (const auto& name : exactDataNames) {
     names.push_back(explicitMemberDataName(m_capability, producerRank, name));
-    if (!uniqueNames.insert(ndn::Name(names.back())).second)
+    if (!uniqueNames.insert(names.back()).second)
       throw std::invalid_argument("member tensor Data names repeat a segment");
   }
   const auto snapshot = captureRuntimeKey();
@@ -1742,36 +1744,47 @@ ProviderGroupCoordinator::openSegment(
   const NdnsfDataV1Segment& segment,
   const std::string& expectedDataName)
 {
-  const auto statistics = m_options.workStatistics.lock();
-  NativeWorkScope openWork(statistics, "tensor-segment-open", NativeWorkKind::LOCAL);
-  NativeWorkScope bindingWork(statistics, "tensor-segment-binding", NativeWorkKind::LOCAL);
   const auto expectedName = explicitMemberDataName(
     m_capability, manifest.producerRank, expectedDataName);
   const auto snapshot = captureRuntimeKey();
+  return openBoundSegment(manifest, segment, expectedName, snapshot).plaintext;
+}
+
+ProviderGroupCoordinator::OpenedSegment
+ProviderGroupCoordinator::openBoundSegment(const CollectiveOperationManifestV1& manifest,
+                                          const NdnsfDataV1Segment& segment,
+                                          const std::string& canonicalName,
+                                          const RuntimeKeySnapshot& snapshot)
+{
+  const auto statistics = m_options.workStatistics.lock();
+  NativeWorkScope openWork(statistics, "tensor-segment-open", NativeWorkKind::LOCAL);
+  NativeWorkScope bindingWork(statistics, "tensor-segment-binding", NativeWorkKind::LOCAL);
   validateManifestAgainstCapability(manifest);
-  if (segment.descriptor.manifestDigest != manifestDigestForTransport(manifest) ||
+  auto digest = manifestDigestForTransport(manifest);
+  if (segment.descriptor.manifestDigest != digest ||
       segment.descriptor.segmentCount != manifest.segmentCount ||
       segment.descriptor.totalBytes != manifest.totalBytes ||
       segment.descriptor.segmentSize != manifest.segmentSize ||
       segment.descriptor.operationIndex != manifest.operationIndex ||
       segment.descriptor.producerRank != manifest.producerRank ||
-      segment.dataName != expectedName) {
+      segment.dataName != canonicalName) {
     throw std::runtime_error("NDNSF_DATA_V1 segment manifest binding mismatch");
   }
   if (segment.descriptor.segmentNo >= manifest.segmentCount) {
     throw std::runtime_error("NDNSF_DATA_V1 segment index out of range");
   }
-  const auto expectedNonce = deriveNonce(
-    m_capability, manifest, expectedName, segment.descriptor.segmentNo);
+  const auto expectedNonce = deriveNonceWithDigest(
+    m_capability, manifest, digest, canonicalName, segment.descriptor.segmentNo);
   if (segment.nonce != expectedNonce) {
     throw std::runtime_error("NDNSF_DATA_V1 nonce derivation mismatch");
   }
   bindingWork.finish();
   NativeWorkScope keyWork(statistics, "tensor-operation-key-derive", NativeWorkKind::LOCAL);
-  const auto operationKey = deriveOperationKey(snapshot.key, m_capability, manifest);
+  const auto operationKey = deriveOperationKeyWithDigest(snapshot.key, m_capability, manifest,
+                                                         digest);
   keyWork.finish();
   NativeWorkScope decryptWork(statistics, "tensor-segment-aead-open", NativeWorkKind::LOCAL);
-  auto plaintext = NdnsfCollectiveControl::open(segment, operationKey, expectedName);
+  auto plaintext = NdnsfCollectiveControl::open(segment, operationKey, canonicalName);
   decryptWork.finish();
   if (!manifest.externalSegmentDigests &&
       hex(plaintext) != manifest.orderedSegmentDigests[segment.descriptor.segmentNo]) {
@@ -1781,26 +1794,25 @@ ProviderGroupCoordinator::openSegment(
     cleanse(plaintext);
     throw std::runtime_error("NDNSF_DATA_V1 group key changed during decryption");
   }
-  return plaintext;
+  return {std::move(plaintext), std::move(digest)};
 }
 
 DataSegmentReplayWindow&
-ProviderGroupCoordinator::replayWindow(
-  const CollectiveOperationManifestV1& manifest)
+ProviderGroupCoordinator::replayWindow(std::uint64_t operationIndex,
+                                       const std::string& manifestDigest)
 {
-  // Called only while acceptSegment owns m_stateMutex; the reference stays local.
-  const auto key = manifestDigestForTransport(manifest);
-  auto found = m_replayWindows.find(key);
+  // The caller holds m_stateMutex through replay admission.
+  auto found = m_replayWindows.find(manifestDigest);
   if (found != m_replayWindows.end()) {
     return *found->second;
   }
-  const auto& operation = findOperation(manifest.operationIndex);
+  const auto& operation = findOperation(operationIndex);
   auto window = std::make_unique<DataSegmentReplayWindow>(
     operation.maxSegments,
     static_cast<std::size_t>(std::min<std::uint64_t>(
       operation.maxBytes, std::numeric_limits<std::size_t>::max())));
   auto* result = window.get();
-  m_replayWindows.emplace(key, std::move(window));
+  m_replayWindows.emplace(manifestDigest, std::move(window));
   return *result;
 }
 
@@ -1820,7 +1832,8 @@ ProviderGroupCoordinator::acceptAndOpenSegment(
   const std::string& expectedDataName)
 {
   // Reject absent/foreign references before changing operation/replay state.
-  explicitMemberDataName(m_capability, manifest.producerRank, expectedDataName);
+  const auto expectedName = explicitMemberDataName(
+    m_capability, manifest.producerRank, expectedDataName);
   const auto snapshot = captureRuntimeKey();
   {
     std::lock_guard<std::mutex> lock(m_stateMutex);
@@ -1829,17 +1842,18 @@ ProviderGroupCoordinator::acceptAndOpenSegment(
     if (m_groupStartedAtMs == 0)
       m_groupStartedAtMs = manifest.createdAtMs;
   }
-  auto plaintext = openSegment(manifest, segment, expectedDataName);
+  auto opened = openBoundSegment(manifest, segment, expectedName, snapshot);
   std::lock_guard<std::mutex> lock(m_stateMutex);
   if (!runtimeKeyActiveLocked(snapshot)) {
-    cleanse(plaintext);
+    cleanse(opened.plaintext);
     throw std::runtime_error("NDNSF_DATA_V1 group key changed before acceptance");
   }
-  const auto result = replayWindow(manifest).acceptAuthenticated(segment, plaintext.size());
+  const auto result = replayWindow(manifest.operationIndex, opened.manifestDigest)
+    .acceptAuthenticated(segment, opened.plaintext.size());
   if (result == DataSegmentReplayWindow::Result::Accepted) {
     m_lastProgressMs = std::max(m_lastProgressMs, manifest.createdAtMs);
   }
-  return {result, std::move(plaintext)};
+  return {result, std::move(opened.plaintext)};
 }
 
 bool
