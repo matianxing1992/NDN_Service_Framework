@@ -626,3 +626,13 @@ HcExpand` 组装 custom-op 图；PLE 使用 `PleNgram`+`PleLayer`。
 - 已写入 `tests/fixtures/spec275/qwen4-toy-manifest.json`。
 
 这是后续 toy `ONNX_SOURCE` catalog 可引用的图身份；尚不是 catalog 或运行证据。
+
+## Toy ONNX canonical 身份（2026-12-04）
+
+用重建后的 `native-source-inspect --catalog` 检查 40 层 toy 图，得到：
+
+- canonical graph digest：`sha256:6dd6db4bca2c596d560dd41b2d2ed56e7e3e065227f08f88e23ba10d197aced8`
+- initializer digest：`sha256:c191ea3ef20087d2c7b7ae9f4b0107101eb7043f3cd3294672626173e32d2353`
+- planning graph digest：`sha256:6c6ce8447c1092f226e33b8ef079ba2883c48f94b8ac519e4b5d8a2fae00cc9d`
+
+已写入 toy manifest；这是 catalog 身份输入，不是 catalog 本身。

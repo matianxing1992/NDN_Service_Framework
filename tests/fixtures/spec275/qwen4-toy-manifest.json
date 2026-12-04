@@ -62,5 +62,10 @@
   ],
   "generator": "tests/fixtures/spec275/generate-qwen4-toy40.py",
   "generated_onnx_sha256": "sha256:5e03204569229ba590d34f7e4aa76c0766e5a689c273d51dc7b1f869079ef472",
-  "generated_onnx_nodes": 244
+  "generated_onnx_nodes": 244,
+  "inspection": {
+    "canonical_graph_digest": "sha256:6dd6db4bca2c596d560dd41b2d2ed56e7e3e065227f08f88e23ba10d197aced8",
+    "initializer_digest": "sha256:c191ea3ef20087d2c7b7ae9f4b0107101eb7043f3cd3294672626173e32d2353",
+    "planning_graph_digest": "sha256:6c6ce8447c1092f226e33b8ef079ba2883c48f94b8ac519e4b5d8a2fae00cc9d"
+  }
 }
