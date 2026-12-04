@@ -1,0 +1,23 @@
+{
+  "model": "qwen4-35b-a3b-toy",
+  "custom_op_domain": "ndnsf.qwen4",
+  "custom_op_library": "libndnsf-qwen4-custom-ops.so",
+  "layers": 40,
+  "layer_types": {
+    "full_attention_indices": [3, 7, 11, 15, 19, 23, 27, 31, 35, 39],
+    "linear_attention_count": 30
+  },
+  "hidden_size": 64,
+  "hc_count": 4,
+  "ple_layer_indices": [1],
+  "ple": {"ngram_size": 3, "heads_per_ngram": 8, "head_dim": 8, "table_rows": 161280},
+  "moe": {"experts": 256, "top_k": 8, "intermediate": 16, "shared_intermediate": 16},
+  "linear_attention": {"key_heads": 4, "value_heads": 8, "key_dim": 4, "value_dim": 4},
+  "full_attention": {"query_heads": 8, "kv_heads": 1, "head_dim": 8},
+  "indexer": {"n_heads": 4, "kv_heads": 1, "head_dim": 128, "budget": 8, "compress_ratio": 4},
+  "vocab_size": 256,
+  "cut": 20,
+  "tp_width": 16,
+  "tp_split": [8, 8],
+  "generator": "tests/fixtures/spec275/generate-qwen4-toy40.py"
+}
