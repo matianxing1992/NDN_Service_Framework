@@ -1,6 +1,6 @@
 ---
 name: speckit-code-design
-description: Write and revise source-grounded Spec Kit designs and tasks, walk concrete operations through the production call chain, and review implementation against the design. Reuse contracts and existing work units without speculative scope.
+description: Write, revise, and execute source-grounded specs, plans, and tasks. Trace production call chains and verify implementation and experiments against the design.
 ---
 
 # Spec Kit Code Design
@@ -12,8 +12,9 @@ description: Write and revise source-grounded Spec Kit designs and tasks, walk c
 复制和安装时一同交付。设计与审计使用随包的规则，能直接核查目标仓库的生产链路。
 目标仓库的源码、Spec、模板和测试仍由目标项目提供。仓库特有的入口同步或正式验收按
 该项目的设施执行，安装技能时一并核对随包链接和脚本是否齐全。
-读取 root 的 `AGENTS.md`、`.specify/feature.json`、`.specify/memory/constitution.md`
-和 `docs/architecture-reading-guide.md`；活动 feature 以指针及当前用户授权为准，不固定旧 Spec。
+可直接用本技能撰写、修订并执行 Spec。规则和模板参考均随技能分发，启动无需生成式
+Spec Kit 入口、个人安装或仓库外说明。按目标仓库现有规则工作。读取用户指定的 Spec、
+plan、tasks 和相关源码。项目有活动 feature 指针或额外设计约束时一并核对。
 
 ## Context Pointer Updates
 
@@ -96,6 +97,9 @@ FR/SC 或任务中已经写入某项工作，并不自动证明它必要。审�
    有独立验收的既有任务可复用同批构建，分别保留 ID、判据与结果。
 6. 用 [review-gate.md](references/review-gate.md) 检查设计是否可实施。
    未知项只阻塞受影响范围，不能以文档结构检查 PASS 宣称整个设计就绪。
+   若计划包含 TigerCluster 实验，在原任务写明实际启动链、配置与脚本来源，以及
+   [提交前的静态审查](references/experiment-static-review-loop.md#tigercluster-pre-launch-review)。
+   按同一任务的证据记录检查结论，不额外拆审查任务。
 
 ## Implementation And Validation
 
@@ -110,20 +114,22 @@ tasks.md 顶部必须用逐执行单元的 `Execution Progress` 表完整登记�
 此规则不取决于模型或 bounded-executor 模式；详细卡片与当前进度分工明确。
 `Updated`按[Progress Timestamp](references/task-progress.md#progress-timestamp)使用`YYYY-MM-DD HH:mm ±HH:MM`；只刷新实际变化行，新checkpoint同样精确到分钟。历史未知时刻不补造。
 
-创建或更新 Spec Kit feature 前，先从仓库根运行
+通过已安装的 Spec Kit 命令创建或更新 feature 时，先从仓库根运行
 `python3 skills/speckit-code-design/scripts/verify-spec-kit-sync.py --require-entrypoints`
 检查版本化模板和本机入口副本；若要验证个人安装副本，再加
 `--require-personal`。检查失败时必须先修复同步或在证据中登记明确的 workflow
 `gap`，不能继续生成 `STATIC_PASS` 或 `DONE`。该检查只验证技能/模板同步，不构成
-产品实现、编译、运行或资格证据。
+产品实现、编译、运行或资格证据。直接使用本技能时按随包参考编写和执行任务，
+无需生成或检查本机 Spec Kit 命令副本。
 
 用户要求 Spark 或有限范围执行时，应用 [bounded executor](references/bounded-executor.md)：
 设计者冻结决策，按行为提供定向阅读/精确写入范围/检查命令，执行者一次完成一张就绪卡。
 已有上层任务与正式验收保持；执行卡不自动表示设计已就绪。
 
-唯一执行规则见 [pre-test-static-review.md](references/pre-test-static-review.md)；真实运行、
-MiniNDN、模型和资格实验的反复重试还必须遵循
-[experiment-static-review-loop.md](references/experiment-static-review-loop.md)。
+执行规则见 [pre-test-static-review.md](references/pre-test-static-review.md)。
+真实运行、MiniNDN、模型和资格实验按
+[experiment-static-review-loop.md](references/experiment-static-review-loop.md) 审查初轮和重试。
+所有 TigerCluster 实验在提交或开始前必须完成该参考的静态审查，修复并复审已发现的问题。
 每个可独立审阅的批次成员完成后应用只读 review-agent profile 静态门。同一任务内必须共同
 落地的改动按内部顺序完成后审阅。按该参考的 Dependency-Scoped Dispatch：依赖该成员的
 工作等待静态确认；无依赖、文件边界清晰且自身前置已满足的任务可在异步审查期间继续。

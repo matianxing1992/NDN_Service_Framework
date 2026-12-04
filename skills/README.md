@@ -5,7 +5,7 @@
 
 | Skill | Use |
 | --- | --- |
-| [speckit-code-design](speckit-code-design/SKILL.md) | 设计文件/符号/字段/调用链、内聚任务、源码对照设计和验收；所有 Spec Kit 入口共用其五 lane Coverage matrix、批次质量与漏检记录 |
+| [speckit-code-design](speckit-code-design/SKILL.md) | 撰写和执行 Spec，审查调用链、源码与验收。可直接使用。已安装的 Spec Kit 入口也复用同一规则 |
 | [itiger-ndnsf-ops](itiger-ndnsf-ops/SKILL.md) | 路由现有SIF交付与Tiger工具，保持开发/实验分工及来源证据 |
 | [ndnsf-minindn-experiment](ndnsf-minindn-experiment/SKILL.md) | 本地拓扑、应用生命周期、独立判据和实验结果 |
 | [codegraph-first](codegraph-first/SKILL.md) | 有索引时优先图查询，没有时精确源码检索 |
@@ -39,11 +39,12 @@ digest；runner/qualification manifest 必须从该实际输出重生成并核�
 漏检时，重试记录 `Changed gate`，说明新增的 caller、测试注册、source-closure、oracle
 或反事实检查。每批另写 `Batch growth decision`，在稳定出口出现后停止吸收不同入口或验收
 依赖的成员并建立新的 Batch ID。
-所有会创建或更新 feature artifact 的 Spec Kit 入口，开始前都必须运行
+通过已安装的 Spec Kit 入口创建或更新 feature artifact 前，运行
 `python3 skills/speckit-code-design/scripts/verify-spec-kit-sync.py --require-entrypoints`。
 若本机个人共享副本也属于执行环境，再加 `--require-personal`；检查失败时停止生成或
 记录 workflow `gap`，不得产生 `STATIC_PASS`、`BUILD_PASS` 或 `DONE`。该预检只证明
-工作流副本同步，不构成产品实现、构建或资格证据。
+工作流副本同步，不构成产品实现、构建或资格证据。直接使用随包技能时无需本机入口、
+个人安装或生成模板。项目的 Spec、源码、配置和启动脚本是实际任务输入。
 所有 Spec Kit 入口还遵守
 [Command Output Contract](speckit-code-design/references/batch-quality-gates.md#command-output-contract)：
 编辑前登记批次分配依据，审查时写实际五 lane 查询，批末在同一记录中写四类漏检复盘、
@@ -69,7 +70,8 @@ CLI `--help`、usage/schema rejection、target/link smoke 或 harness 启动只�
 受版本控制的共享契约。修改治理原则或模板时，同时检查本机副本是否仍包含对应入口说明，
 但不要把个人安装路径写入提交。
 
-共享 reference 或模板变化后，使用中的 `.agents/skills/` 和个人安装副本必须重新同步并逐文件
+若继续通过已安装的 Spec Kit 命令执行，共享 reference 或模板变化后，使用中的
+`.agents/skills/` 和个人安装副本必须重新同步并逐文件
 核对 SHA-256；入口副本只负责路由，版本化的 `skills/speckit-code-design/` 才是规则权威。
 同步检查要确认所有 Spec Kit 入口仍引用同一份 `batch-quality-gates.md`，而不是复制旧门禁。
 同步成功不等于 review-agent 已执行，也不改变当前 Spec 的任务或验收状态。

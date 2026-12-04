@@ -1,12 +1,15 @@
 # Pre-Test Review Agent Profile
 
-本项目逐任务静态门必须调用独立安装的官方 `review-agent`，来源为 OpenAI Codex 的 [review-agent sample](https://github.com/openai/codex/blob/main/codex-rs/skills/src/assets/samples/review-agent/SKILL.md)。本文件仅补充项目设计、批次和测试阶段约束，不替代官方技能。官方 `code-review` 的最终 PR 多代理流程不在本门禁范围内。
+本文件是随包交付的逐任务静态审查 profile。审查者可以只用本文件及其随包引用执行。
 
 ## Invocation
 
-每个小任务编码完成后，明确使用 `$review-agent`：读取当前技能目录中的 `review-agent/SKILL.md` 并执行其只读协议，同时提供本文件、Task/Batch ID、契约、基线和完整差异范围。本机安装路径为 `/home/tianxing/.codex/skills/review-agent/SKILL.md`；其他机器按其技能目录解析，不能只凭名称假定已经加载。记录所用技能路径/版本或哈希与实际审查结果；不把模板存在视为已执行审查。
+每个小任务编码完成后，向审查者提供本文件、Task/Batch ID、契约、基线和完整差异范围。
+有可用且经授权的独立审查者时，由其执行。否则由当前执行者切换到单独的只读阶段，
+记录实际采用的方式、profile 路径/版本或哈希，以及审查结果。
 
-原版技能保持不修改；项目设计缺口作为额外 gate 判断，与官方 introduced-regression findings 分开。审查结束后实现者修复并复审，仍遵守批末统一构建/测试。允许当前执行者明确切换只读阶段，不因技能名称自动生成子代理。安装缺失时先报告并补齐；未实际加载时不能声称调用了官方技能或通过该门禁。
+已安装的审查技能可以辅助执行，实际使用时记录其身份。项目设计缺口与本次引入的
+回归分别记录。审查结束后由实现者修复并复审，仍遵守批末统一构建和测试。
 
 ## Review Contract
 

@@ -628,6 +628,22 @@ approval again or hide an exception in a special-case branch.
   duplicate submissions. Reuse unchanged qualified SIFs, models and matching
   persistent Controller state; verify actual container mounts and account quota
   separately from global disk space and application cache limits.
+- Before submitting any TigerCluster experiment or starting a separate
+  experiment in an existing allocation, including CPU, GPU, smoke and retry
+  runs, statically review the exact candidate. Trace the maintained entry
+  point through configuration generation, defaults and overrides, launcher
+  scripts, Slurm steps, container and installed entry points, native callers,
+  output verification and failure cleanup. Review the active source, effective
+  configuration and scripts together, including applicable local and cluster
+  roles. Fix every confirmed issue on that path and re-review the affected
+  callers, configurations and scripts before launching. Missing inputs, unread
+  required paths and unresolved findings block the experiment. Record the
+  candidate identity, scope and result in the existing task or experiment
+  record. Reuse earlier review only after confirming its inputs still match.
+  Identify runtime-only checks during review and run the smallest applicable
+  readiness checks before the workload. Static review satisfies one
+  precondition for an authorized experiment. Qualification requires observed
+  runtime results.
 - Plan each experiment from its accepted role layout and measured host RAM,
   CPU, GPU memory and scratch peaks. Reserve resources for NFD, launch, control
   and cleanup as well as Provider steps. Count both the owner and its child

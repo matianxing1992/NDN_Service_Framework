@@ -105,6 +105,19 @@ For a local CPU UMT5 + Tiger CUDA Wan run, apply the bundled
 
 - Login nodes handle light editing, control-input transfer, submission and status.
   Builds, model processing, bulk hashing and inference run through Slurm.
+- Before submitting any TigerCluster experiment or starting a separate one in
+  an existing allocation, review the exact source, effective configurations
+  and launcher scripts together. This applies to CPU and GPU runs, probes,
+  smoke tests and retries. Trace the selected entry point through rendered
+  defaults and overrides, owner and child steps, mounts and runtime entry
+  points, NFD and actor startup, the actual native operation, its result
+  checks and cleanup. Trace both sides of a workstation/cluster run. Fix and
+  re-review confirmed issues before launch. Missing required inputs, unchecked
+  links in the call chain and unresolved findings block the experiment. Keep
+  the candidate, checks and findings in its existing result record. Reconfirm
+  an unchanged earlier review against the selected inputs and re-review any
+  affected path after a change. Use bounded readiness probes for facts only
+  observable in the allocation before starting the workload.
 - Before every allocation, inspect global nodes, reservations and own jobs.
   Choose any eligible node. Run CPU-only work independently of GPU availability.
   Check the measured host RAM, CPU and per-role GPU budget before binding slots.

@@ -30,7 +30,7 @@ T ID、时间或重试创建构建副本；首轮ASan/UBSan全量构建仍可能
 ## Per-Task Static Gate
 
 1. 实现一个可审阅的小任务，同时编写或调整必要测试、注册与调用方。
-2. 每个小任务明确加载独立官方 `$review-agent`，按 [调用及项目补充规则](review-agent.md) 只读审查完整差异、足够上下文和设计契约。无需每次启动多个代理。
+2. 每个小任务按[随包审查 profile](review-agent.md) 只读审查完整差异、足够上下文和设计契约。
 3. 在同一审查结果中填写 [batch-quality-gates.md](batch-quality-gates.md) 的 Coverage matrix：逐项核对真实生产入口/调用方、实现与 wire、测试/harness/oracle、构建注册/source closure、迁移/证据路径；对复算 canonical bytes/digest/identity 的 helper 还要对照生产 serializer 的字段集合、顺序、规范化和 source identity。只要目标有新增入口、跨库调用或历史链接漏项，build lane 还要列出 project-symbol definition map（符号→定义文件→target/library）及 `rg`/CodeGraph、`nm -C`/`readelf` 查询。不适用项写理由，无法确认项写 `gap`。至少给出实际文件/符号和查询或检查命令，不能用“目录已看”代替。
 4. 发现具体缺陷或必要设计/接线遗漏，由实现者修复，再重审受影响范围；不能带着已知控制性缺陷继续依赖它的任务。
 5. 覆盖充分且没有控制性问题，记录 `STATIC_PASS / TESTS_DEFERRED / Batch ID`，并在同一结果
@@ -54,7 +54,7 @@ T ID、时间或重试创建构建副本；首轮ASan/UBSan全量构建仍可能
 整批成员编码及逐任务静态门完成后，审查整批完整差异和组合流程：入口→校验→状态更新→副作用→回调/终态→清理。核对跨任务 API、字段、错误、身份和并发约束一致；生产调用方、默认注册、构建配置、序列化、迁移删除、测试/harness 均已接线，无占位实现或遗漏路径。批末必须更新同一份 Coverage matrix，明确成员新增或未覆盖的 lane；漏掉调用方、测试注册或 source closure 属于 coverage gap，不能以 No findings 放行。
 
 因此，只有阅读了真实 caller/default wiring、测试注册及 harness/oracle、构建 target/source
-closure 后，官方 review-agent 的 `No findings` 才能成为静态门结果；只审生产函数或只看
+closure 后，审查者的 `No findings` 才能成为静态门结果；只审生产函数或只看
 测试文件的 clean review 必须记为 coverage gap。
 
 无已知控制性缺陷且验证命令、独立判据和必要负例明确，记录 `READY_FOR_BATCH_TESTS`，并填写

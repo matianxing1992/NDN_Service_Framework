@@ -5,6 +5,30 @@ cross-process protocol, model execution, resource boundary or qualification
 candidate. It is a repeated gate around the experiment lifecycle, not a new
 administrative task for every retry.
 
+## TigerCluster Pre-Launch Review
+
+Apply this gate before the first submission, each retry and each new experiment
+in an existing allocation. It also applies to smoke tests, resource probes and
+CPU-only experiments.
+
+1. Freeze the exact source, launcher/scripts, rendered configurations and
+   runtime artifact or intended build inputs. Trace the maintained entry point
+   through configuration generation and effective overrides, Slurm owner and
+   child steps, container bindings and installed entry points, NFD and actors,
+   native execution, output/oracle and cleanup. Follow both sites for a
+   workstation/cluster run. Compare each producer with its actual consumer.
+2. Check concrete configuration values and the branches the scripts select.
+   Cover the applicable roles, device mapping, resource and time budgets,
+   mounts and paths, socket/route setup, model identity, readiness,
+   cancellation and partial-start cleanup. Use local inspection, syntax
+   checks and rendering where they settle a question without a cluster run.
+3. Record the covered path, findings, repairs and re-review in the existing
+   task or result record. Submit only when all confirmed defects on that path
+   are fixed, the affected chain has been re-reviewed and required coverage has
+   no gaps. An unchanged candidate can reuse reviewed portions after checking
+   their identities. Define bounded on-node readiness checks for runtime-only
+   facts and complete them before the dependent workload.
+
 ## Loop
 
 1. **Freeze before the run.** Record the source/build/ABI/model/profile,

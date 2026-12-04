@@ -10,7 +10,7 @@
 ## Generation and Regeneration
 
 每次生成或修订 tasks.md 都必须包含该表，不能只在用户指定某个模型时启用。
-使用 `.specify/templates/tasks-template.md` 的字段顺序：
+按以下字段顺序生成：
 `Unit / Details | Status | Depends | Evidence / Remaining | Updated`。
 若模板被 preset/override 替代，生成者仍应补齐此标准。
 单层任务直接用 T001；只有确需拆分时才使用 T001-A 等子任务 ID。
