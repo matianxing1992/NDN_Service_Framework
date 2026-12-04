@@ -472,3 +472,14 @@ T01/T02/T03 的参考侧，但尚未与 custom-op 图对齐。
 
 因此 HcMix 与 PLE 两个组件已有独立 PyTorch 对齐；临时 `PleGatherF32` 调试 op
 已移除。
+
+## MoE 独立交叉验证（2026-12-04）
+
+用 tiny Qwen4 `Qwen4MoeTextSparseMoeBlock` 的 router/gate_up/down/shared 权重和
+`hidden=[2,64]`：
+
+- PyTorch `mlp(hidden)` 输出参考；
+- 同一组权重构造 `ndnsf.qwen4::MoeForward` ORT 图；
+- maxabs = `4.66e-10`。
+
+因此 HcMix/PLE/MoE 三个组件已与 PyTorch 独立对齐。
