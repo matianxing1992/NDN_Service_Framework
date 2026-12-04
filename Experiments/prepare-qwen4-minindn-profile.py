@@ -92,6 +92,10 @@ def prepare(assets, fixture_path, output, timeout, capture):
                 for index in range(len(roles))
             }
             profile["providerCapture"][f"provider-{egress}"]["capture-logits-output"] = ["logits"]
+            if len(stages) == 2:
+                profile["providerCapture"]["provider-0"]["capture-logits-output"] = [
+                    "layer19.hidden0", "ple_input_ids", "position_ids",
+                ]
         path = output / "profile.json"
         write_json(path, profile)
         return path

@@ -188,6 +188,11 @@ fixture 按官方模板显式记录协议标记的 ID，兼容 tokenizer 用于 
 `prepare-native-deployment.py --local-profile-file PROFILE --asset-manifest MANIFEST --offline`
 继续负责生成实际部署配置与角色凭据。
 
+`prepare-qwen4-onnx-graph.py --mode pp2` 从同一张量表编译 cut20，两个角色分别拥有 47 和 45 组状态。
+第二段从经验证的前段数据取 `layer19.hidden0`、`ple_input_ids` 和 `position_ids`，用本段 QSA 状态
+的前缀长度构造历史 RoPE，位置和张量的类型、shape、生产者及接续关系由原生 catalog 封存。
+目录按各范围实际使用的 initializer 对角色计费，共用 initializer 在每个使用角色计入，剩余内存由两个角色平分。
+
 安装工具 `ndnsf-di-qwen4-catalog ASSET-MANIFEST.json GRAPH-RECEIPT.json REQUESTER-PREFIX`
 从与资产 manifest 同目录的 graph、外置权重、layout 和 tokenizer 生成 FULL 目录。
 图制备回执承诺 layout 的文件名、字节数和摘要。原生入口用范围读取器验证外置权重，

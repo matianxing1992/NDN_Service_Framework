@@ -166,41 +166,46 @@ class FullGraph:
                 [output, conv_next, recurrent_next], custom=True)
         return output
 
-    def position_frequencies(self, first_qsa):
+    def position_frequencies(self, first_qsa, *, downstream=False):
+        prefix = "downstream." if downstream else ""
         raw_past = f"layer{first_qsa}.qsa.raw"
-        self.op("Shape", [raw_past], "prefix_shape")
-        self.op("Shape", ["ple_input_ids"], "turn_shape")
-        self.op("Gather", ["prefix_shape", "zero"], "prefix_extent")
-        self.op("Gather", ["turn_shape", "zero"], "turn_extent")
-        self.op("Add", ["prefix_extent", "turn_extent"], "position_end")
-        self.op("Range", ["prefix_extent", "position_end", "one"], "text_positions")
-        self.op("Range", ["zero", "position_end", "one"], "all_text_positions")
-        rope = self.config["rope_parameters"]
-        rot_dim = int(self.config["head_dim"] * rope["partial_rotary_factor"])
-        half = rot_dim // 2
-        axes = [1] * half
-        for axis in (1, 2):
-            for index in range(axis, min(half, 3 * rope["mrope_section"][axis]), 3):
-                axes[index] = axis + 1
-        self.constant("rope_axes", axes)
-        self.constant("rope_inverse", [rope["rope_theta"] ** (-2 * i / rot_dim) for i in range(half)],
-                      T.FLOAT)
-        for source, position, prefix in (
+        self.op("Shape", [raw_past], prefix + "prefix_shape")
+        self.op("Shape", ["ple_input_ids"], prefix + "turn_shape")
+        self.op("Gather", [prefix + "prefix_shape", "zero"], prefix + "prefix_extent")
+        self.op("Gather", [prefix + "turn_shape", "zero"], prefix + "turn_extent")
+        self.op("Add", [prefix + "prefix_extent", prefix + "turn_extent"], prefix + "position_end")
+        if not downstream:
+            self.op("Range", ["prefix_extent", "position_end", "one"], "text_positions")
+        self.op("Range", ["zero", prefix + "position_end", "one"], prefix + "all_text_positions")
+        if not downstream:
+            rope = self.config["rope_parameters"]
+            rot_dim = int(self.config["head_dim"] * rope["partial_rotary_factor"])
+            half = rot_dim // 2
+            axes = [1] * half
+            for axis in (1, 2):
+                for index in range(axis, min(half, 3 * rope["mrope_section"][axis]), 3):
+                    axes[index] = axis + 1
+            self.constant("rope_axes", axes)
+            self.constant("rope_inverse", [rope["rope_theta"] ** (-2 * i / rot_dim) for i in range(half)],
+                          T.FLOAT)
+        for source, position, kind in (
             ("text_positions", "position_ids", "query"),
-            ("all_text_positions", "history_position_ids", "history"),
+            (prefix + "all_text_positions", prefix + "history_position_ids", "history"),
         ):
-            self.op("Unsqueeze", [source, "axis_0"], prefix + ".row")
-            self.op("Tile", [prefix + ".row", "position_repeats"], position)
-            self.op("Gather", [position, "rope_axes"], prefix + ".axes")
-            self.op("Transpose", [prefix + ".axes"], prefix + ".positions", perm=[1, 0])
-            self.op("Cast", [prefix + ".positions"], prefix + ".fp32", to=T.FLOAT)
-            self.op("Mul", [prefix + ".fp32", "rope_inverse"], prefix + ".phase")
+            target = prefix + kind
+            if not downstream or kind == "history":
+                self.op("Unsqueeze", [source, "axis_0"], target + ".row")
+                self.op("Tile", [target + ".row", "position_repeats"], position)
+            self.op("Gather", [position, "rope_axes"], target + ".axes")
+            self.op("Transpose", [target + ".axes"], target + ".positions", perm=[1, 0])
+            self.op("Cast", [target + ".positions"], target + ".fp32", to=T.FLOAT)
+            self.op("Mul", [target + ".fp32", "rope_inverse"], target + ".phase")
             for node in ("Cos", "Sin"):
-                name = prefix + "." + node.lower()
-                self.op(node, [prefix + ".phase"], name + ".half")
+                name = target + "." + node.lower()
+                self.op(node, [target + ".phase"], name + ".half")
                 self.op("Concat", [name + ".half", name + ".half"], name, axis=1)
 
-    def qsa_attention(self, activation, source, layer):
+    def qsa_attention(self, activation, source, layer, rotary=""):
         config = self.config
         attention = source + ".self_attn."
         qh, kh, dim = config["num_attention_heads"], config["num_key_value_heads"], config["head_dim"]
@@ -213,10 +218,12 @@ class FullGraph:
         ]
         project, norm_q, norm_k = [self.weight(attention + "indexer." + name, shape)
                                    for name, shape in qk_params]
-        self.op("QsaProject", [activation, project, norm_q, norm_k, "query.cos", "query.sin", "qsa_project"],
+        query_rotation = [rotary + "query.cos", rotary + "query.sin"]
+        self.op("QsaProject", [activation, project, norm_q, norm_k, *query_rotation, "qsa_project"],
                 [prefix + ".query", prefix + ".raw_new"], custom=True)
         self.op("Concat", [raw, prefix + ".raw_new"], raw_next, axis=0)
-        self.op("QsaSelectRopeMask", [prefix + ".query", raw_next, norm_k, "history.cos", "history.sin",
+        self.op("QsaSelectRopeMask", [prefix + ".query", raw_next, norm_k,
+                                      rotary + "history.cos", rotary + "history.sin",
                                       "qsa_select"], prefix + ".mask", custom=True)
         keys, keys_next = self.state(prefix + ".key", ["past", kh * dim], next_shape=["total", kh * dim])
         vals, vals_next = self.state(prefix + ".value", ["past", kh * dim], next_shape=["total", kh * dim])
@@ -227,7 +234,7 @@ class FullGraph:
         ]
         weight = [self.weight(attention + name, shape) for name, shape in params]
         output = layer + ".attention"
-        self.op("Attention", [activation, *weight, "query.cos", "query.sin", keys, vals,
+        self.op("Attention", [activation, *weight, *query_rotation, keys, vals,
                               prefix + ".mask", "attention"], [output, keys_next, vals_next], custom=True)
         return output
 
@@ -297,7 +304,7 @@ class FullGraph:
         self.op("Reshape", ["head.ordered", out_shape], "logits")
         self.outputs.append(helper.make_tensor_value_info("logits", T.FLOAT, [SEQUENCE, self.vocab]))
 
-    def compile(self):
+    def compile(self, *, cut=None):
         c = self.config
         kinds = c["layer_types"]
         block = c["indexer_compress_ratio"]
@@ -328,14 +335,26 @@ class FullGraph:
         self.constant("one", [1], scalar=True)
         hidden = self.embed()
         self.position_frequencies(kinds.index("full_attention"))
+        downstream = ""
         for index, kind in enumerate(kinds):
+            if index == cut:
+                cut_node = len(self.nodes)
+                cut_states = dict(self.states)
+                for name, dtype, shape in (
+                    (hidden, T.FLOAT, [SEQUENCE, self.streams, self.hidden]),
+                    ("ple_input_ids", T.INT64, [SEQUENCE]),
+                    ("position_ids", T.INT64, [4, SEQUENCE]),
+                ):
+                    self.values.append(helper.make_tensor_value_info(name, dtype, shape))
+                self.position_frequencies(kinds.index("full_attention", index), downstream=True)
+                downstream = "downstream."
             source = TEXT + f"layers.{index}"
             layer = f"layer{index}"
             if index == 1:
                 hidden = self.ple(hidden, source, layer, 0)
             mixed, injection = self.mix(hidden, source + ".attn_hyper_connection", layer + ".attn")
             intermediate = (self.gated_delta(mixed, source, layer) if kind == "linear_attention"
-                            else self.qsa_attention(mixed, source, layer))
+                            else self.qsa_attention(mixed, source, layer, downstream))
             hidden = self.op("HcExpand", [hidden, intermediate, injection, "hc_expand"],
                              layer + ".after_attention", custom=True)
             mixed, injection = self.mix(hidden, source + ".mlp_hyper_connection", layer + ".ffn")
@@ -343,14 +362,23 @@ class FullGraph:
             hidden = self.op("HcExpand", [hidden, moe, injection, "hc_expand"],
                              layer + ".hidden0", custom=True)
         self.vocabulary_head(hidden)
-        graph = helper.make_graph(self.nodes, "Qwen4 text FULL", self.inputs, self.outputs,
+        mode = "full" if cut is None else "pp2"
+        graph = helper.make_graph(self.nodes, "Qwen4 text " + mode.upper(), self.inputs, self.outputs,
                                   self.initializers, value_info=self.values)
         model = helper.make_model(graph, ir_version=8, opset_imports=[
             helper.make_opsetid("", 18), helper.make_opsetid(DOMAIN, 1),
         ])
-        group = dict(id="full", rank=0, layer=0, end=len(kinds),
-                     state=list(self.states), nodes=list(range(len(self.nodes))))
-        return model, dict(groups=[group], state_pairs=[self.states], layers=len(kinds), mode="full")
+        if cut is None:
+            group = dict(id="full", rank=0, layer=0, end=len(kinds),
+                         state=list(self.states), nodes=list(range(len(self.nodes))))
+            return model, dict(groups=[group], state_pairs=[self.states], layers=len(kinds), mode=mode)
+        downstream_states = {key: value for key, value in self.states.items() if key not in cut_states}
+        groups = [dict(id="stage0", rank=0, layer=0, end=cut,
+                       state=list(cut_states), nodes=list(range(cut_node))),
+                  dict(id="stage1", rank=1, layer=cut, end=len(kinds),
+                       state=list(downstream_states), nodes=list(range(cut_node, len(self.nodes))))]
+        return model, dict(groups=groups, state_pairs=[cut_states, downstream_states],
+                           layers=len(kinds), mode=mode)
 
 
 def write_json(path, value):
@@ -361,7 +389,7 @@ def file_row(path):
     return {"path": path.name, "bytes": path.stat().st_size, "sha256": file_digest(path)}
 
 
-def write_official_package(source, output, config, result):
+def write_official_package(source, output, config, result, mode):
     lock = read_json(SOURCE_LOCK)
     files = {"canonicalGraph": result["graph"], "canonicalWeights": result["weights"]}
     for role, row in lock["metadata"].items():
@@ -377,7 +405,7 @@ def write_official_package(source, output, config, result):
                     "revision": lock["revision"], "fileRole": "license"},
         "toolVersions": {"onnx": onnx.__version__},
         "transforms": ["pack-locked-safetensors-to-bf16-external-data",
-                       "compile-qwen4-text-full-opset18"],
+                       f"compile-qwen4-text-{mode}-opset18"],
         "modelContract": {"sourceLockSha256": file_digest(SOURCE_LOCK), "layers": result["layers"],
                           "hiddenSize": config["hidden_size"], "vocabularySize": config["vocab_size"],
                           "eosTokenIds": generation["eos_token_id"]},
@@ -388,7 +416,7 @@ def write_official_package(source, output, config, result):
     write_json(output / "asset-manifest.json", sealed_manifest(recipe))
 
 
-def export(config, weights, receipt, output, *, ple_rows=FULL_PLE_ROWS, source=None):
+def export(config, weights, receipt, output, *, ple_rows=FULL_PLE_ROWS, source=None, mode="full"):
     # The compiler uses the sealed initializer table and only links the payload.
     # The native source loader authenticates the actual aggregate bytes before use.
     table_file = verify_file(weights, receipt["files"]["initializerTable"])
@@ -401,20 +429,21 @@ def export(config, weights, receipt, output, *, ple_rows=FULL_PLE_ROWS, source=N
     if source is not None:
         verify_file(weights, weight_row)
     table = onnx.GraphProto.FromString(table_file.read_bytes())
-    model, layout = FullGraph(config, table.initializer, weight_row["bytes"], ple_rows).compile()
+    model, layout = FullGraph(config, table.initializer, weight_row["bytes"], ple_rows).compile(
+        cut=20 if mode == "pp2" else None)
     output.mkdir(mode=0o700)
     try:
         os.link(sidecar, output / SIDE_CAR)
-        graph = output / "stack-full.onnx"
+        graph = output / f"stack-{mode}.onnx"
         onnx.save_model(model, graph)
         onnx.checker.check_model(graph)
-        layout_path = output / "stack-full.layout.json"
+        layout_path = output / f"stack-{mode}.layout.json"
         layout_path.write_text(json.dumps(layout, indent=2) + "\n", encoding="utf-8")
         result = {"graph": file_row(graph), "layout": file_row(layout_path),
-                  "layers": layout["layers"], "states": len(layout["state_pairs"][0]),
+                  "layers": layout["layers"], "states": sum(map(len, layout["state_pairs"])),
                   "revision": receipt["revision"], "weights": weight_row}
         if source is not None:
-            write_official_package(source, output, config, result)
+            write_official_package(source, output, config, result, mode)
         return result
     except BaseException:
         shutil.rmtree(output)
@@ -428,6 +457,7 @@ def main():
     input_group.add_argument("--source", type=Path, help="seal deployment assets from the local frozen snapshot")
     parser.add_argument("--weights", type=Path, required=True, help="packed weights directory")
     parser.add_argument("--weights-receipt", type=Path, required=True, help="receipt from the weight packer")
+    parser.add_argument("--mode", choices=("full", "pp2"), default="full")
     parser.add_argument("--output", type=Path, required=True, help="new directory on the weight filesystem")
     args = parser.parse_args()
     try:
@@ -443,7 +473,7 @@ def main():
         if hashlib.sha256(config).hexdigest() != CONFIG_SHA256:
             raise ValueError("QWEN4_GRAPH_CONFIG_DIGEST")
         result = export(json.loads(config)["text_config"], args.weights, receipt, args.output,
-                        source=args.source)
+                        source=args.source, mode=args.mode)
     except (KeyError, OSError, TypeError, ValueError) as error:
         parser.exit(1, f"{error}\n")
     print(json.dumps(result, sort_keys=True))
