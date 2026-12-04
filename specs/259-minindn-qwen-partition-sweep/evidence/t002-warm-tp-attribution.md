@@ -7099,3 +7099,88 @@ ORT **22.8%**、加密 1.8%。
 此前记录已显示 Face 线程占锁样本的 370/474，但未追到具体调用栈。
 
 **本轮未改产品代码。**
+
+## perf 调用栈：14–22% CPU 在「单包发布后的 epoll 与唤醒」（本轮）
+
+上一轮确定方向是「每 rank 内部的内核态开销」。本轮用 `perf record -F 199 -g` 按 PID
+采集两侧 Provider 的调用栈（暖态 25 s 窗口，测量 wall 106.002 s）。
+
+### 自耗分布（p0，`--no-children`）
+
+| 占比 | 符号 |
+| ---: | --- |
+| **18.44%** | `[k] native_write_msr` |
+| **14.56%** | `std::string::_M_construct<__gnu_cxx::__normal_iterator<unsigned char const*, ...>>` |
+| 7.07% | `__memmove_avx_unaligned_erms` |
+| 3.98% | `[k] clear_page_rep` |
+| 3.42% | `__memset_avx2_unaligned_erms` |
+| 2.26% | `qwen::readEntryFile` |
+
+**`native_write_msr` 独占 18.44%** —— 这是内核虚拟机时钟事件写入，不应出现在常态计算里。
+
+### 调用栈溯源
+
+```
+ndn::Face::put(ndn::Data const&)::{lambda()#1}
+  → boost::asio::detail::scheduler_operation::do_complete
+    → epoll_ctl
+      → do_epoll_ctl
+        → native_write_msr
+```
+
+**每次 `Face::put` 都走一次 `epoll_ctl`，而 `epoll_ctl` 在这个 VM 上触发 MSR 写入。**
+
+### 两侧的量化
+
+| 来源 | p0 | p1 |
+| --- | ---: | ---: |
+| `Face::put` → epoll_ctl | 6.66% | **9.57%** |
+| `pthread_cond_signal` | 4.57% | **7.68%** |
+| `startCollaborationSignedExactDataBatch` | 2.95% | 4.67% |
+| **合计** | **14.18%** | **21.92%** |
+
+### 与已实现的批量合并对照
+
+`ServiceProvider.cpp:1438-1470` 的 `enqueueDataOnFace` 已实现批量合并：
+
+```cpp
+if (packets.size() == 1) {
+    putMeasuredDataOnFace(face, *packets.front(), "native-enqueue", ...);
+    return;
+}
+// Coalesce multi-packet publication onto one Face io_context wakeup
+// instead of triggering one epoll_ctl interrupt per Data packet.
+boost::asio::post(face.getIoContext(), [batch = packets, ...] { ... });
+```
+
+**但单包路径仍然直发。**而 TP 的每个 partial 正好是单包：
+
+```
+每 token 28 层 × 2（attn/mlp）= 56 次发布
+4 轮 × 32 token = 128 token
+= 7 168 次单包发布/侧
+```
+
+历史记录的方向性交接为 **28,544 条**（= 7 168 × 4），说明每次交接都是一次独立的单包
+`Face::put`，各自触发一次 `epoll_ctl` + MSR 写入。
+
+### 这解释了 47% 的算力浪费
+
+| 观察 | 解释 |
+| --- | --- |
+| 两 rank 93.8% 同忙 | 都在频繁进出内核，而非都在算矩阵 |
+| 并发度只有 0.94 核 | 每次发布都有固定的内核开销，CPU 被摊销在系统调用上 |
+| ORT 只占 22.8% | 真正计算的比例被系统调用挤占 |
+
+### 优化方向（本轮确定，待实现）
+
+**让 TP 的 partial 发布也走批量合并路径**，而不是每个 partial 触发一次
+`epoll_ctl`。可行做法包括：
+
+1. 把同一步内产生的多个 partial 合并为一次 `boost::asio::post`；
+2. 或为单包路径也引入一个「微批」：同一 io_context 唤醒内清空待发队列。
+
+**收益上界**：p0 14.18% + p1 21.92% 中的大部分。若两侧都降到 5% 量级，
+可回收约 10–17% 的 CPU，对应墙钟改善需实测。
+
+**本轮未改产品代码。**
