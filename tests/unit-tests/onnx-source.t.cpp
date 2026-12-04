@@ -1259,6 +1259,10 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
     {1.0F, 0.0F}, deltaWeights, deltaState, 2, 1, 1, 2, 2, 1e-6F);
   BOOST_CHECK_CLOSE(decoded.output.at(0), 1.0338729568F, 0.001);
   BOOST_CHECK_CLOSE(decoded.output.at(1), 0.0F, 0.0001);
+  const auto shared = qwen4::qwen4MoeShared({1.0F}, 1, 1, 1, {1.0F}, {1.0F}, {1.0F}, {0.0F});
+  BOOST_CHECK_CLOSE(shared.at(0), 0.3655292893F, 0.0001);
+  BOOST_CHECK_THROW(qwen4::qwen4MoeShared({1.0F}, 1, 1, 1, {1.0F}, {1.0F}, {1.0F},
+                                           {1.0F, 1.0F}), std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_CASE(ExternalBf16RowsRequireCastBeforeCpuMatMul)

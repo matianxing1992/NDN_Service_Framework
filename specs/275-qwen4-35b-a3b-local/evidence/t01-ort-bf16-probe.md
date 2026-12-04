@@ -178,3 +178,9 @@ Q/K/V split、beta/g（A_log/dt_bias + softplus）、单 token delta rule、
 RMSNormGated、out projection。Native test 用 1 key/1 value head、2×2 状态和
 构造权重得到 `[1.03387022,0]`（理论 1.0338729568，浮点差约 2.7e-6）；
 测试通过。真实权重、chunked prefill 和完整 layer 组合仍待接入。
+
+## Qwen4 shared expert（2026-12-04）
+
+新增 `qwen4MoeShared`：shared gate/up/down MLP、SiLU、独立 sigmoid gate；
+Native test 用 1 hidden/1 intermediate 全 1 权重得到 `0.3655292893`，
+并验证 gate 长度拒绝。测试通过。真实 shared 权重与 routed 输出合并仍待接入。

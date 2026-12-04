@@ -132,4 +132,51 @@ qwen4MoeSum(const std::vector<std::vector<float>>& partials, std::size_t element
   return output;
 }
 
+std::vector<float>
+qwen4MoeShared(const std::vector<float>& hidden, std::int64_t tokens,
+               std::int64_t hiddenSize, std::int64_t intermediate,
+               const std::vector<float>& gateProj, const std::vector<float>& upProj,
+               const std::vector<float>& downProj, const std::vector<float>& gate)
+{
+  if (tokens <= 0 || hiddenSize <= 0 || intermediate <= 0 ||
+      hidden.size() != static_cast<std::size_t>(tokens * hiddenSize) ||
+      gateProj.size() != static_cast<std::size_t>(intermediate * hiddenSize) ||
+      upProj.size() != gateProj.size() ||
+      downProj.size() != static_cast<std::size_t>(hiddenSize * intermediate) ||
+      gate.size() != static_cast<std::size_t>(hiddenSize))
+    throw std::invalid_argument("QWEN4_MOE_SHARED");
+  std::vector<float> output(static_cast<std::size_t>(tokens * hiddenSize), 0.0F);
+  std::vector<float> intermediateValue(static_cast<std::size_t>(intermediate));
+  for (std::int64_t token = 0; token < tokens; ++token) {
+    for (std::int64_t row = 0; row < intermediate; ++row) {
+      double gateDot = 0;
+      double upDot = 0;
+      for (std::int64_t column = 0; column < hiddenSize; ++column) {
+        const auto value = hidden[static_cast<std::size_t>(token * hiddenSize + column)];
+        gateDot += static_cast<double>(value) *
+          gateProj[static_cast<std::size_t>(row * hiddenSize + column)];
+        upDot += static_cast<double>(value) *
+          upProj[static_cast<std::size_t>(row * hiddenSize + column)];
+      }
+      const auto activated = static_cast<float>(gateDot) /
+        (1.0F + std::exp(-static_cast<float>(gateDot)));
+      intermediateValue[static_cast<std::size_t>(row)] = activated * static_cast<float>(upDot);
+    }
+    double gateDot = 0;
+    for (std::int64_t column = 0; column < hiddenSize; ++column)
+      gateDot += static_cast<double>(hidden[static_cast<std::size_t>(token * hiddenSize + column)]) *
+                 gate[static_cast<std::size_t>(column)];
+    const auto gateValue = 1.0F / (1.0F + std::exp(-static_cast<float>(gateDot)));
+    for (std::int64_t column = 0; column < hiddenSize; ++column) {
+      double value = 0;
+      for (std::int64_t row = 0; row < intermediate; ++row)
+        value += static_cast<double>(intermediateValue[static_cast<std::size_t>(row)]) *
+                 downProj[static_cast<std::size_t>(column * intermediate + row)];
+      output[static_cast<std::size_t>(token * hiddenSize + column)] =
+        static_cast<float>(value) * gateValue;
+    }
+  }
+  return output;
+}
+
 } // namespace ndnsf::di::qwen4

@@ -39,6 +39,13 @@ qwen4MoeChannelRange(std::int64_t rank, std::int64_t ranks, std::int64_t interme
 std::vector<float>
 qwen4MoeSum(const std::vector<std::vector<float>>& partials, std::size_t elements);
 
+/** Qwen4 shared expert with its sigmoid gate. */
+std::vector<float>
+qwen4MoeShared(const std::vector<float>& hidden, std::int64_t tokens,
+               std::int64_t hiddenSize, std::int64_t intermediate,
+               const std::vector<float>& gateProj, const std::vector<float>& upProj,
+               const std::vector<float>& downProj, const std::vector<float>& gate);
+
 } // namespace ndnsf::di::qwen4
 
 #endif
