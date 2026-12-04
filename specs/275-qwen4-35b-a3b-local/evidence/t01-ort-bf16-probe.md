@@ -445,3 +445,17 @@ T01/T02/T03 的参考侧，但尚未与 custom-op 图对齐。
 
 初步定位：差异集中在首 token 的上下文/段起始或 head 偏移；先保留该失败边界，
 不调整容差、不把 PLE 标为通过。
+
+## PLE ngram id 修复与输出残差（2026-12-04）
+
+发现并修复 `qwen4PleNgramIds` 的取模语义：PyTorch 用 int64 溢出后的
+`torch.remainder`（floor mod），原实现对 `uint64` 结果取模，首 token 的 id 会
+偏。改为把乘加结果按 int64 位模式解释后做 floor remainder。
+
+结果：
+
+- `PleNgram` id 与 PyTorch `input_ids=[5,6]` **完全一致**（idmax=0）；
+- PLE 最终输出仍与 PyTorch 差 maxabs `2.0e4`，说明还有第二个差异，不能标记
+  PLE 通过；
+- native `Qwen4PleNgramIdsMatchFrozenLayerOneFacts` 仍通过（现有 fixture 未覆盖
+  该 signed-wrap 边界，需补 fixture）。

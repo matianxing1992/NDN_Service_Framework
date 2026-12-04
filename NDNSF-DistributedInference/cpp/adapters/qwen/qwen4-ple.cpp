@@ -119,8 +119,11 @@ qwen4PleNgramIds(const std::vector<std::int64_t>& inputIds, const PleConfig& con
       const auto firstHead = static_cast<std::size_t>((order - 2) * heads);
       for (std::size_t head = 0; head < static_cast<std::size_t>(heads); ++head) {
         const auto index = firstHead + head;
-        output[out++] = static_cast<std::int64_t>(
-          mixed % static_cast<std::uint64_t>(vocabSizes[index])) + offsets[index];
+        std::int64_t signedMixed = 0;
+        std::memcpy(&signedMixed, &mixed, sizeof(signedMixed));
+        auto remainder = signedMixed % vocabSizes[index];
+        if (remainder < 0) remainder += vocabSizes[index];
+        output[out++] = remainder + offsets[index];
       }
     }
   }
