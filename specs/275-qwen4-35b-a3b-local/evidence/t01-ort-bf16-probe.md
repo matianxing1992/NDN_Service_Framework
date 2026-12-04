@@ -360,3 +360,12 @@ post HcExpand，与 FULL 图逐层一致。零权重 toy 最终 full=1、tp=1。
 （seed 1234、±0.01）下生成完整 toy 图。ORT 1.26 CPU 运行完成，输出
 `[0.503168,0.503168]`（有限、非零）。这不是独立参考；仍需固定权重/独立
 参考对和多轮状态。
+
+## 随机非零 PP/TP toy 等价（2026-12-04）
+
+- PP：用同一 seed 的非零权重生成 layers 0–19/20–39；PP0 hcut=1.96383，
+  PP1 final=0.503168，与完整 FULL 随机 toy 的 0.503168 一致。
+- TP：生成每层 FULL/rank0/rank1/post 四图，rank0 `[0,8)` + rank1 `[8,16)`，
+  外部 SUM 后 post；40 层循环得到 full=0.877258、tp=0.877258。
+这不是独立参考（FULL 与 rank 图使用同一组 custom op 和相同 seed 权重），但证明
+非零权重下 PP cut20 与 TP partial/SUM 的结构路径自洽。
