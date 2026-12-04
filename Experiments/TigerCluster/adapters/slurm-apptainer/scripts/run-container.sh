@@ -132,6 +132,8 @@ apptainer_work=$(mktemp -d "$scratch/apptainer.XXXXXXXX")
 export TMPDIR="$apptainer_work/tmp" APPTAINER_TMPDIR="$apptainer_work/tmp"
 export APPTAINER_CACHEDIR="$apptainer_work/cache"
 home_target="/home/$(id -un)"
+export APPTAINER_DISABLE_CACHE=true APPTAINER_TMPDIR=/tmp
+unset APPTAINER_CACHEDIR
 
 # shellcheck disable=SC2086
 # Do not let host APPTAINERENV_* variables override the isolated HOME/PWD

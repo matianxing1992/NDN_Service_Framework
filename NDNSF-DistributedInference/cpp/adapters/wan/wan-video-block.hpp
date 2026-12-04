@@ -8,6 +8,7 @@
 #include "wan-video-head.hpp"
 
 #include <optional>
+#include <set>
 
 namespace ndnsf::di {
 class NativeCanonicalByteRangeSource;
@@ -126,6 +127,12 @@ connectVideoDenoiser(SummedProjection patch, SummedProjection text, TimeEmbeddin
 OnnxParallelPlan
 makeVideoDenoiserStagedPlan(const VideoDenoiserLayout& layout, std::size_t prefixBlocks,
                            const std::array<NativeStageLayout, 2>& stages);
+
+/** Run block regions on one Provider. Mark a region for local rank CALLs and SUMs. */
+OnnxParallelPlan
+makeVideoDenoiserLocalPlan(const VideoDenoiserLayout& layout, const NativeStageLayout& stage,
+                          std::optional<std::size_t> prefixBlocks,
+                          const std::set<std::size_t>& tensorRegions);
 
 } // namespace ndnsf::di::wan
 

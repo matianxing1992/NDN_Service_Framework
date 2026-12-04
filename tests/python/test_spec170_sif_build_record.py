@@ -42,6 +42,8 @@ def test_shared_image_stage_rejects_unowned_path_shapes_before_writes(tmp_path, 
         user.symlink_to(victim)
     else:
         user.mkdir(mode=0o700 if entry == 'lock-alias' else 0o755)
+        if entry == 'nonprivate':
+            user.chmod(0o755)
         if entry == 'lock-alias':
             directory = user / digest[7:]
             directory.mkdir(mode=0o700)
@@ -71,6 +73,20 @@ def test_shared_image_stage_creates_private_ancestors_with_group_umask(tmp_path)
     assert staged.read_bytes() == image.read_bytes()
     assert cache.stat().st_mode & 0o777 == 0o700
     assert staged.parent.stat().st_mode & 0o777 == 0o700
+
+
+def test_slurm_image_stage_rejects_system_tmp_cache(tmp_path):
+    image = tmp_path / 'source.sif'
+    image.write_bytes(b'job-local stage fixture')
+    helper = SCRIPT.resolve().parent / 'stage-sif.sh'
+    result = subprocess.run(['sh', str(helper), str(image), _digest(image),
+                             str(image.stat().st_size)],
+                            env=dict(os.environ, SLURM_JOB_ID='12345',
+                                     NDNSF_SIF_CACHE_DIR='/var/tmp'),
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 4
+    assert result.stdout == ''
+    assert 'SIF_STAGE_CACHE_REQUIRES_JOB_TMP' in result.stderr
 
 
 def test_shared_image_stage_default_cache_root_is_uid_scoped(tmp_path):

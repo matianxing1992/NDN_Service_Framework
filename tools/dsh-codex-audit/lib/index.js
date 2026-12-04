@@ -78,7 +78,8 @@ export default class CodexAudit extends TypertRemoteService {
             '只审计和提出文档修正，不修改产品代码；可自行解决或决定的事项请直接决定，' +
             '包括公开资源下载、数据库选型、依赖安装和配置；给出 DSH 可执行的步骤及验证。' +
             '只有缺少无法从已授权来源取得的私有凭据、付费授权、用户独有信息或真正无替代的外部条件时才等待，' +
-            '不要建议绕过权限、安全检查或验收标准。用 blockedRecovery 返回解阻决策。' : '';
+            '不要建议绕过权限、安全检查或验收标准。用 blockedRecovery 返回解阻决策。' +
+            '同时复盘该阻塞是否本可预防，并给出防止同类阻塞再次发生的最小前置动作和验证方式。' : '';
           const crossSession = await this.collectCrossSessions(cut, settings.crossSession, signal);
           return await createSnapshot({ cwd: cut.header.cwd, seq: cut.cursor,
             conversation: serializeConversation(cut.events), prompt: record.prompt + blockedPrompt, signal,

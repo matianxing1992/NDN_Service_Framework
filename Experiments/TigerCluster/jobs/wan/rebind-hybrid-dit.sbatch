@@ -6,7 +6,7 @@ set -euo pipefail
 umask 077
 mode=${1:?mode (tp-pp or pp-tp)}
 batch=${2:?batch/stage dir}
-cache=${3:?node-local payload cache}
+cache=${3:?payload cache under /project or a job-local staged copy}
 image=${4:?SIF with di-prepare-wan-checkpoint}
 output=${5:?output directory}
 weight_gib=${6:-10}
@@ -20,6 +20,12 @@ mkdir -m 700 "$output"
 exec >"$output/prepare.log" 2>&1
 stage=$(mktemp -d "/tmp/ndnsf-di-hybrid-rebind-${SLURM_JOB_ID:-manual}.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
+mkdir -m 700 "$stage/apptainer-tmp"
+export APPTAINER_DISABLE_CACHE=true
+export APPTAINER_TMPDIR="$stage/apptainer-tmp"
+unset APPTAINER_CACHEDIR
+findmnt -T "$stage" -o TARGET,SOURCE,FSTYPE
+df -B1 "$stage"
 
 python3 -B - "$batch/$mode-dit.json" "$cache" "$stage" "$weight_gib" <<'PY'
 import json

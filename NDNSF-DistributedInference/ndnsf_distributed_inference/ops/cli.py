@@ -39,7 +39,8 @@ def build_parser():
         command.add_argument('--timeout', type=float, default=1800,
                              help=('bounded operation deadline in seconds (maximum 259200 for '
                                    'MiniNDN inference up, 86400 for MiniNDN/Slurm '
-                                   'up/prepare/benchmark-repo, otherwise 3600)'
+                                   'up/prepare/benchmark-repo or split Wan workstation up, '
+                                   'otherwise 3600)'
                                    if name in ('up', 'prepare', 'benchmark-repo') else
                                    'bounded operation deadline in seconds (maximum 3600)'))
         if name in ('up', 'prepare', 'benchmark-repo'):

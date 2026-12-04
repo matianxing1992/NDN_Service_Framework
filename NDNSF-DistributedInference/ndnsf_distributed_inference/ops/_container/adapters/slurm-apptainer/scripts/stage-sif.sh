@@ -9,15 +9,19 @@ source_sif_bytes=$3
 case "$source_sif_bytes" in
   ''|*[!0-9]*) echo SIF_SIZE_INVALID >&2; exit 4 ;;
 esac
-# Hashing a multi-gigabyte SIF directly on project storage can exceed a short
-# Slurm preflight window. Stage it to node-local storage and retain one
-# verified copy per immutable digest. A job-specific scratch path alone would
-# force every D0/D1/D2 case on the same node to copy the same 4+ GB image again.
+# Stage one verified copy per digest and reuse it for steps in this allocation.
+# On Tiger the next allocation sees its own /tmp and stages from the retained SIF.
 sif_cache_key=${sif_sha#sha256:}
 case "$sif_cache_key" in
   ''|*[!0-9a-fA-F]*) echo SIF_DIGEST_INVALID >&2; exit 4 ;;
 esac
 sif_cache_root="${NDNSF_SIF_CACHE_DIR:-/tmp/ndnsf-di-sif-cache-$(id -u)}"
+if [ -n "${SLURM_JOB_ID:-}" ]; then
+  case "$sif_cache_root" in
+    /tmp|/tmp/*) ;;
+    *) echo SIF_STAGE_CACHE_REQUIRES_JOB_TMP >&2; exit 4 ;;
+  esac
+fi
 # The digest is immutable, but a shared cache parent is still writable by
 # other cluster users on many /tmp configurations. Scope the cache below the
 # numeric uid and make that directory private before opening the lock; this

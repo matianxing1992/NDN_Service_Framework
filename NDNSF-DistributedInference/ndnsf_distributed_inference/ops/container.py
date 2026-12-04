@@ -198,12 +198,11 @@ def _apptainer_host_environment(evidence):
     root = Path('/tmp') / f'ndnsf-di-apptainer-{os.getuid()}-{job}'
     cluster._private_directory(root)
     temporary = root / 'tmp'
-    cache = root / 'cache'
     session = root / 'sessions' / hashlib.sha256(str(evidence).encode()).hexdigest()
-    for path in (temporary, cache, session):
+    for path in (temporary, session):
         cluster._private_directory(path)
     host_env.update(TMPDIR=str(temporary), APPTAINER_TMPDIR=str(temporary),
-                    APPTAINER_CACHEDIR=str(cache))
+                    APPTAINER_DISABLE_CACHE='true')
     return host_env, ['--workdir', str(session)]
 
 
@@ -807,8 +806,8 @@ def role_mounts(config, source, actor=None, *, node=None, management=None,
                         add(values[field])
 
             track_wan_component_paths(requester, add_component_inputs, shared_source_cache=True)
-            # The native Requester creates a sibling staging directory and renames it.
-            output(wan['output_directory'])
+            # Only the job-local native commit is writable inside the image.
+            output(cluster._wan_clip_path(config, evidence / 'runtime' / config['deployment_id']))
         for key, path in requester.get('grant', {}).items():
             if key.endswith('_file'):
                 add(path)
@@ -949,6 +948,8 @@ def _stage_owned(config, args, root, home, role_id, endpoint, require_active=Non
              'evidence_root': str(root), 'status': 'STARTING', 'launches': []}
     stage_id = 'stage-' + hashlib.sha256(role_id.encode()).hexdigest()[:24]
     env = cluster._environment(home, endpoint, stage_id, state)
+    if 'SLURM_JOB_ID' in os.environ:
+        env['SLURM_JOB_ID'] = os.environ['SLURM_JOB_ID']
     if 'NDNSF_SIF_CACHE_DIR' in os.environ:
         env['NDNSF_SIF_CACHE_DIR'] = os.environ['NDNSF_SIF_CACHE_DIR']
     record = _read_json(Path(config['platform']['build_record']))
@@ -963,6 +964,21 @@ def _stage_owned(config, args, root, home, role_id, endpoint, require_active=Non
     platform = config['platform']
     started = time.monotonic()
     try:
+        if platform.get('sif_source') == 'job-tmp':
+            if not env.get('SLURM_JOB_ID'):
+                raise cluster.ClusterError('SIF_JOB_TMP_REQUIRES_ALLOCATION')
+            source = Path(platform['sif'])
+            while not source.exists() and not source.is_symlink():
+                guard()
+                time.sleep(0.2)
+            guard()
+            info = source.lstat()
+            if (Path('/tmp') not in source.parents or source.resolve() != source or
+                    not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()):
+                raise cluster.ClusterError('SIF_JOB_TMP_SOURCE_INVALID')
+            if info.st_size != record['sif']['bytes']:
+                raise cluster.ClusterError('SIF_JOB_TMP_SOURCE_SIZE_MISMATCH')
+            cluster._private_directory(source.parent)
         child, row = cluster._spawn(state, root, stage_id, 'staging',
             ['/bin/sh', str(SCRIPTS / 'stage-sif.sh'), platform['sif'],
              platform['sif_sha256'], str(record['sif']['bytes'])], env, guard)
@@ -1161,6 +1177,10 @@ def execute(args):
         env.update({key: value for key, value in native_env.items()
                     if key not in ('PATH', 'LD_LIBRARY_PATH', 'PYTHONPATH')})
     env.update(PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1', TMPDIR='/tmp')
+
+    if large_data_mount and actor['kind'] == 'provider':
+        # The contained /tmp is backed by the actor's disk workdir below.
+        env['NDNSF_DI_MATERIAL_SCRATCH_DIR'] = '/tmp'
     if os.environ.get('SLURM_JOB_ID'):
         env['SLURM_JOB_ID'] = os.environ['SLURM_JOB_ID']
     if 'SLURM_STEP_ID' in os.environ:

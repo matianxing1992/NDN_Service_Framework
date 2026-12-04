@@ -52,7 +52,9 @@ fi
 
 scratch_base="/tmp/${USER}"
 scratch_source='slurm-job-tmp'
-scratch=$(canonical "$scratch_base/ndnsf-di/${SLURM_JOB_ID}/${release_id}")
+scratch_path="$scratch_base/ndnsf-di/${SLURM_JOB_ID}/${release_id}"
+scratch=$(canonical "$scratch_path")
+[[ "$scratch" == "$scratch_path" ]] || { echo ROOTLESS_BUILD_SCRATCH_PATH_ALIAS >&2; exit 4; }
 case "$scratch" in
   "/tmp/${USER}/ndnsf-di/${SLURM_JOB_ID}/"*) ;;
   *) echo ROOTLESS_BUILD_SCRATCH_OUTSIDE_JOB_TMP >&2; exit 4 ;;

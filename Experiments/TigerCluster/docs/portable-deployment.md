@@ -85,13 +85,14 @@ model/quantization 改变时同步 catalog、Authority source/initializer/profil
 
 | 数据 | 放置与复用原则 |
 | --- | --- |
-| 模型源、Repo 原包、private handle、Controller/Authority 状态 | 已核实配额和保留策略的持久目录；本用户优先 /project/$USER |
-| Provider fragment/assembled cache | 按完整 Provider Name 的规范 TLV 身份使用稳定逻辑路径；模型/recipe/保护上下文由 native cache 再区分 |
+| 模型源和 Repo 原包 | 在用户拥有的 `/project` 配额目录中分开存放。Repo 使用 `storage.repo_root` |
+| Provider fragment/assembled cache | `storage.cache_root` 指向 `/project` 下的专用路径。按完整 Provider Name 的规范 TLV 身份使用稳定逻辑路径；模型/recipe/保护上下文由 native cache 再区分 |
+| private handle、Controller/Authority 状态 | 已核实配额和保留策略的独立持久目录 |
 | ORT Session、会话 KV | 进程/授权 lease 内复用；文件命中不等于 Session 命中或 Warm |
 | spool、builder、传输副本 | allocation 内已验证的磁盘 scratch，按 actor/boot 隔离；关闭前归档必要证据 |
 | 每轮日志和结果 | 独立 operation/run/request 身份；不与可复用模型目录混用 |
 
-截至 2026-12-01，用户确认本项目在 iTiger 的 `/project/$USER` **当前剩余可用 1000 GB**。用该余额规划持久模型、SIF、Repo 和证据，部署前再次核对余额和同时存在的文件峰值。其他账号或项目单独查询各自配额。作业临时空间使用下文的 `/tmp`。
+本项目在 iTiger 的 `/project/$USER` 下的可复用缓存合计上限 **1 TB**。部署前核对实际额度、余额及并存的文件峰值。作业临时空间使用下文的 `/tmp`。
 
 `df` 报告文件系统容量，`cache.max_bytes` 一类配置限制应用本身的用量。账号或项目剩余配额按管理员或存储服务的报告记录。一次有界写入只验证该次写入。2024 年文档对 home 目录与 `/project` 的建议见 [Running A Model](https://github.com/itiger-cluster/itiger-cluster.github.io/wiki/Running-A-Model)。
 
@@ -99,9 +100,7 @@ model/quantization 改变时同步 catalog、Authority source/initializer/profil
 来源缓存可在同文件系统使用已核验 hardlink，跨文件系统才做有界复制。
 只读输入根与可写 objects/output 分开挂载；不要让 RW 父目录覆盖冻结输入。
 
-实际容器会把部署 scratch 绑定为 /scratch：宿主同名路径可能被遮蔽。
-在目标节点和候选 SIF 内检查 mount、可写性与容量；/scratch、/tmp、/var/tmp 的共享、
-跨作业保留与清理策略分别核实，不能由目录名推断。
+### Tiger 的作业私有存储
 
 管理员确认计算作业内的 `/tmp` 绑定到该节点的 `/scratch/$SLURM_JOB_ID`，后端是约
 15 TB 的 NVMe。受影响节点的 `/var/tmp` 位于约 250 GB 的系统盘，管理员报告 NDNSF
@@ -110,7 +109,7 @@ model/quantization 改变时同步 catalog、Authority source/initializer/profil
 放在实际作业内私有的 `/tmp` 目录。模型、原始 Repo Data、已验证 SIF、控制配置和需跨作业
 保留的结果存放在项目拥有的 `/project/$USER/ndnsf-di/` 目录下。
 
-Apptainer 的缓存和解包目录分别由 `APPTAINER_CACHEDIR` 和 `APPTAINER_TMPDIR` 指定，
+可复用 Apptainer 缓存用 `APPTAINER_CACHEDIR` 指向项目下的独立目录。仅运行现有 SIF 时关闭 Apptainer 缓存，解包目录由 `APPTAINER_TMPDIR` 指定，
 主机 `TMPDIR` 同样指向作业 scratch。`--containall` 配合位于该作业内的 `--workdir`，把
 容器自身的临时目录落到受控磁盘。`container.py` 在真正执行的节点为 Apptainer 和 trust
 probe 设置这些路径，SIF staging 继续校验原始 digest。同一节点后续作业从已验证的项目
@@ -120,34 +119,51 @@ probe 设置这些路径，SIF staging 继续校验原始 digest。同一节点�
 `storage.scratch_root` 的磁盘预算。提交此类 Tiger 作业时，将该根指向实际执行作业的
 私有 `/tmp`，在该节点记录挂载和容量。
 
-### 节点本地 `/tmp` 与 `/var/tmp` 的选择（2026-11-29 实测）
+1. 在每个实际分配节点检查挂载、容量和原子写入。运行支持外部缓存配置的
+   Apptainer 工具时，将缓存指到项目目录，临时目录放到当前作业的 `/tmp`。
+   `PROJECT_CACHE_ROOT` 由操作者设为已核对配额且本人拥有的 `/project` 子目录。
 
-同一个目录名在不同节点是不同的介质，必须先探测再写：
+   ```bash
+   findmnt -T /tmp -o TARGET,SOURCE,FSTYPE
+   df -B1 /tmp
+   job_tmp=$(mktemp -d "/tmp/ndnsf-di-${SLURM_JOB_ID}.XXXXXXXX")
+   : "${PROJECT_CACHE_ROOT:?set an owned cache directory under /project}"
+   install -d -m 700 "$PROJECT_CACHE_ROOT/apptainer" "$job_tmp/tmp"
+   export APPTAINER_CACHEDIR="$PROJECT_CACHE_ROOT/apptainer"
+   export APPTAINER_TMPDIR="$job_tmp/tmp"
+   export TMPDIR="$job_tmp/tmp"
+   ```
 
-```bash
-findmnt -T /tmp     -no FSTYPE,SOURCE,SIZE
-findmnt -T /var/tmp -no FSTYPE,SOURCE,SIZE
-df -B1 --output=size,avail /tmp /var/tmp
-```
-
-实测事实：
-
-| 节点 | `/tmp` | `/var/tmp` |
-| --- | --- | --- |
-| itiger01（H100） | 作业私有 NVMe XFS 绑定（约 15 TB），作业结束即删除 | **tmpfs，约 28–32 GB 级**，同时承载 `SlurmdSpoolDir` |
-| itiger11（RTX 5000） | 作业私有 NVMe XFS 绑定（约 14 TB），作业结束即删除（A/B 两个作业实测不可跨作业看到） | **节点 rootfs（250 GB）**，空闲约 146 GB；写满会伤及节点系统 |
-| itiger05/06 等 | 作业私有 NVMe | 节点磁盘（容量按节点核实） |
-
-规则：
-
-1. **多 GB 的运行输出、轨迹、日志、成片一律写作业私有 `/tmp`**；作业结束前由 owner
-   把需要保留的证据（成片、统计、回执）复制到 `/project` 的 run 目录，再退出。
-   作业私有 `/tmp` 会随作业销毁，不能当作持久证据目录。owner 在创建输出根之前必须
-   调用随包脚本复核白名单：
+2. `storage.scratch_root`、SIF 临时副本、装配 spool、Unix socket、多 GB 的 trace 和
+   成片临时目录都用当前 job 的 `/tmp`。多节点可以用相同的配置路径，在各自的 job
+   step 创建并验证目录。应用的临时文件由 `--workdir`、显式 `TMPDIR` 或受管路径
+   绑定到这块盘，仍须在实际容器内读回确认。
+3. `cluster up` 的 owner 和它提交的 Slurm child 具有不同的 `/tmp`。成片在
+   Requester 所在节点的 child `/tmp` 完成原子提交。`wan_generation.output_directory`
+   指向持久目录时，宿主管理器在同一个 Requester step 等待 C++ 进程成功退出，
+   在 `storage.max_bytes` 内复制和读回校验原件，然后发布完整目录及
+   `wan_clip_archive` 收据。显式设为 `/tmp` 下的路径时，成片留在该 job，
+   需要保留时须在它退出前收集。普通 host owner 在 child 退出后无法读它的 `/tmp`。
+   待归档的运行须在提交前验证这个步骤。`--capture-fixture-trace` 只为确需对照的轮次开启。
+4. 两侧共享的配置、控制环境、收据以及要跨作业复用的模型或 SIF，存入独立的
+   用户 HOME 或 `/project` 目录。`/project/tma1/wan271-cuda-308265` 现有 1 TB
+   项目配额。从同一额度为缓存、当前 SIF、catalog 与证据预留空间。每个 job 的装配
+   spool、trace 与成片临时目录使用该分配自己的 `/tmp`。提交前按目标位置的实际配额预算完整归档和
+   控制回执。多个目录若共用一个配额，分别命名也会相互挤占。先确认同步写入，
+   并为最终状态和清理回执留空间。
+   共享配额不足时，可把大 SIF 保留在工作站，并设 `platform.sif_source` 为
+   `job-tmp`，`platform.sif` 指向计算节点 `/tmp` 下的专用路径。`build_record`、
+   release 清单、冻结配置和角色收据仍由共享目录持有。`cluster up` 先校验构建记录，
+   计算节点在原有 staging 时限内等实际 SIF。取得本次 child 作业号后，可用
+   `srun --jobid=<child> --overlap -N <节点数> -n <节点数> --ntasks-per-node=1 --input=all`
+   把同一份 SIF 送到各节点。接收 step 在 `0700` 目录写临时文件，核对摘要后
+   原子改名为配置路径。
+   镜像加载前仍由同一 staging 入口校验完整字节和 SHA-256。时限须包含传输时间。
+5. 对通过脚本创建的节点本地输出根，可调用维护入口校验其路径及 job ID。
 
    ```bash
    python3 Experiments/TigerCluster/adapters/slurm-apptainer/scripts/require-run-output-root.py \
-       --path "$local" --job-bound
+       --path "$job_tmp" --job-bound
    ```
 
    默认只接受 `/tmp/ndnsf-di-*` 与 `/project/` 前缀；`/var/tmp`、`/home`、`/dev/shm`
@@ -175,7 +191,7 @@ df -B1 --output=size,avail /tmp /var/tmp
      allocation 退出后再从 owner 的 `/tmp` 查找结果。
 6. **角色预算重绑入口**：`Experiments/TigerCluster/jobs/wan/rebind-role-budget.sbatch`
    `LAYOUT FROZEN_DIR CACHE_ROOT IMAGE OUT_DIR [WEIGHT_GIB]`。它在计算节点上用冻结
-   `pipelines` 的 catalog 与 node-local payload cache 调
+   `pipelines` 的 catalog 与 `/project` 下的 payload 缓存调
    `di-prepare-wan-checkpoint --absolute-roles` 重新生成 `umt5-pp.json`/`dit-pp.json`
    与 `pp-1/pp-50.json`，输出目录可直接作为 `prepare-wan-video-run.py
    --checkpoint-workload` 的候选。用于把按整组件 `initializer_bytes` 虚高的预算

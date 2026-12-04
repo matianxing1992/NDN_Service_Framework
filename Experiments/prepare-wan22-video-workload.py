@@ -18,6 +18,8 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--namespace', default='/spec271/wan22')
     parser.add_argument('--mode', choices=('single', 'tp', 'pp', 'pp-tp', 'tp-pp'), required=True)
+    parser.add_argument('--mixed-backend', action='store_true',
+                        help='reserve an independent CPU Provider slot for single-stage UMT5')
     parser.add_argument('--frames', type=int, default=361)
     parser.add_argument('--width', type=int, default=320)
     parser.add_argument('--height', type=int, default=320)
@@ -53,7 +55,13 @@ def main():
                             'pp-tp': [1, 2], 'tp-pp': [2, 1]}[args.mode]
         if component != 'dit' and args.mode in ('pp-tp', 'tp-pp'):
             expected_degrees = [1, 1]
-        if list(map(len, stages)) != expected_degrees:
+        degrees = list(map(len, stages))
+        supported_degrees = [expected_degrees]
+        if args.mixed_backend and component == 'umt5':
+            supported_degrees = [[1]]
+        if args.mixed_backend and component == 'vae' and args.mode != 'single':
+            supported_degrees = [[1], expected_degrees]
+        if degrees not in supported_degrees:
             raise ValueError(component + ' catalog layout differs from the requested mode')
         expected_inputs = {
             'umt5': {'token-ids': ('int64', [1, 512]), 'key-mask': ('bool', [1, 512])},
@@ -73,6 +81,15 @@ def main():
             raise ValueError(component + ' catalog geometry differs from the workload')
         layout[component] = dict(catalog=str(path), candidate_digest=facts['candidate_digest'],
                                 stages=stages)
+        if 'single_gpu_layout' in facts:
+            local = facts['single_gpu_layout']
+            entries = [step['artifact_entry'] for step in template['steps']
+                       if step['operation'] == 'CALL_SUBGRAPH']
+            if (component != 'dit' or args.mode != 'single' or degrees != [1] or
+                    local not in ('pp', 'tp', 'pp-tp', 'tp-pp') or len(entries) < 2 or
+                    entries != facts['ordered_entries']):
+                raise ValueError('invalid local DiT layout facts')
+            layout[component].update(single_gpu_layout=local, ordered_entries=entries)
     tokenizer = next(row for row in recipe['sources']
                      if row['file'] == 'google/umt5-xxl/tokenizer.json')
     tokenizer_file = args.asset_root.resolve(strict=True) / tokenizer['file']
@@ -85,6 +102,12 @@ def main():
         tokenizer=dict(file=str(tokenizer_file), digest='sha256:' + tokenizer['sha256'], slots=512))
     workload = dict(schema='ndnsf-di-wan-checkpoint-workload-v1', namespace=args.namespace,
         mode=args.mode, generation=generation, modes={args.mode: layout})
+    if args.mixed_backend:
+        workload['provider_slots'] = {
+            role: index + (0 if component == 'umt5' else 1)
+            for component, entry in layout.items()
+            for index, role in enumerate(role for stage in entry['stages'] for role in stage)
+        }
     with args.output.open('x', encoding='utf-8') as output:
         json.dump(workload, output, sort_keys=True, indent=2)
         output.write('\n')

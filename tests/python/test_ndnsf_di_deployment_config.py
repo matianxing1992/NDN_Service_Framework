@@ -334,6 +334,51 @@ def test_long_deadline_rejects_local_launch_before_side_effects(ops, tmp_path, m
     assert not root.exists()
 
 
+@pytest.mark.parametrize('timeout,operation,admitted', [
+    (3601, 'run', True), (86400, 'run', True),
+    (86401, 'run', False), (3601, 'prepare', False),
+])
+def test_split_wan_host_long_deadline_reaches_only_inference_admission(
+        ops, tmp_path, monkeypatch, timeout, operation, admitted):
+    from contextlib import nullcontext
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    path, root = tmp_path / 'deployment.json', tmp_path / 'state'
+    config = {
+        'operation': operation,
+        'platform': {'kind': 'host'},
+        'requester': {'wan_generation': {}},
+        'actors': [
+            {'kind': 'controller', 'external': True},
+            {'kind': 'artifact-authority', 'external': True},
+            {'kind': 'provider', 'external': True},
+            {'kind': 'provider', 'external': False,
+             'parameters': {'offer-backend': 'onnxruntime-cpu'},
+             'resources': {'gpu_devices': []}},
+        ],
+    }
+    monkeypatch.setattr(cluster, '_locator', lambda _: (path, root))
+    monkeypatch.setattr(cluster, 'load_deployment', lambda *_a, **_kw: config)
+    monkeypatch.setattr(cluster, '_read_state', lambda _: None)
+    monkeypatch.setattr(cluster, '_private_directory', lambda _: None)
+    monkeypatch.setattr(cluster, '_lock', lambda _: nullcontext())
+    received = []
+
+    def stop_before_launch(_config, budget):
+        received.append(budget)
+        raise RuntimeError('reached workstation trust admission before launch')
+
+    monkeypatch.setattr(cluster, '_inspect_trust_resources', stop_before_launch)
+    if admitted:
+        with pytest.raises(RuntimeError, match='reached workstation trust admission'):
+            cluster.run_cluster('up', path, timeout=timeout)
+        assert received == [timeout]
+    else:
+        with pytest.raises(cluster.ClusterError, match='timeout above'):
+            cluster.run_cluster('up', path, timeout=timeout)
+        assert not received
+    assert not root.exists()
+
+
 @pytest.mark.parametrize('timeout', [21600, 86400, 259200])
 def test_minindn_long_finite_deadline_reaches_admission(ops, tmp_path, monkeypatch, timeout):
     from contextlib import nullcontext
@@ -4302,6 +4347,35 @@ def test_tiger_configuration_requires_actual_image_provenance(ops, deployment, m
         parser.load_deployment(write_config(root, config))
 
 
+@pytest.mark.parametrize('case, expected', [
+    ('delivered-later', None), ('shared-missing', 'required input is unavailable'),
+    ('outside-tmp', 'must be beneath /tmp'), ('bad-metadata', 'SIF_SIZE_MISMATCH'),
+])
+def test_tiger_accepts_deferred_sif_only_with_a_sealed_job_tmp_source(ops, deployment, case, expected):
+    parser, _ = ops
+    root, config = deployment
+    _tiger_config(root, config)
+    platform = config['platform']
+    platform['sif'] = str(root / 'intake' / 'application.sif')
+    if case != 'shared-missing':
+        platform['sif_source'] = 'job-tmp'
+    if case == 'outside-tmp':
+        platform['sif'] = '/project/incorrect/application.sif'
+    if case == 'bad-metadata':
+        record = json.loads((root / 'build-record.json').read_text())
+        record['sif']['bytes'] = 0
+        _write_tiger_record(root, record)
+    path = write_config(root, config)
+    if expected:
+        with pytest.raises(parser.DeploymentConfigError, match=expected):
+            parser.load_deployment(path)
+    else:
+        normalized = parser.load_deployment(path)
+        assert normalized['platform']['sif'] == platform['sif']
+        assert normalized['platform']['sif_source'] == 'job-tmp'
+        assert not Path(platform['sif']).exists()
+
+
 def test_host_rejects_container_build_record(ops, deployment):
     parser, _ = ops
     root, config = deployment
@@ -4556,7 +4630,8 @@ def test_normalized_wrapper_scopes_actual_cpu_mounts_and_stages_exact_image(node
     assert not any(key.startswith(('APPTAINERENV_', 'SINGULARITYENV_')) for key in item['host_env'])
     job_tmp = Path(f'/tmp/ndnsf-di-apptainer-{os.getuid()}-12345')
     assert item['host_env']['APPTAINER_TMPDIR'] == item['host_env']['TMPDIR'] == str(job_tmp / 'tmp')
-    assert item['host_env']['APPTAINER_CACHEDIR'] == str(job_tmp / 'cache')
+    assert item['host_env']['APPTAINER_DISABLE_CACHE'] == 'true'
+    assert 'APPTAINER_CACHEDIR' not in item['host_env']
     assert 'APPTAINER_WORKDIR' not in item['host_env']
     workdir = Path(argv[argv.index('--workdir') + 1])
     assert workdir.parent == Path(config['storage']['scratch_root']) / 'large-data'
@@ -4565,6 +4640,7 @@ def test_normalized_wrapper_scopes_actual_cpu_mounts_and_stages_exact_image(node
     assert 'TMPDIR=/tmp\n' in item['envfile']
     assert 'CUDA_VISIBLE_DEVICES=\n' in item['envfile']
     assert 'NDNSF_DEPLOYMENT_ACTOR_ID=p0\n' in item['envfile']
+    assert 'NDNSF_DI_MATERIAL_SCRATCH_DIR=/tmp\n' in item['envfile']
     assert Path(argv[-2]).read_bytes() == Path(config['platform']['sif']).read_bytes()
     assert any('SIF_STAGE_VERIFY_PASS' in path.read_text()
                for path in frozen.parent.glob('actors/p0/staging/*/*.log'))
@@ -4609,6 +4685,7 @@ def test_native_large_data_directory_uses_owned_budgeted_disk(node_container, ac
     assert session.parent == source.parent and session != source
     assert session.stat().st_uid == os.getuid() and session.stat().st_mode & 0o7777 == 0o700
     assert 'NDNSF_REQUEST_LARGE_DATA_DIR=' not in item['envfile']
+    assert 'NDNSF_DI_MATERIAL_SCRATCH_DIR=' not in item['envfile']
     before = container.cluster._check_budget(config)
     (source / 'publication.wire').write_bytes(b'x' * 1024)
     assert container.cluster._check_budget(config) == before + 1024
@@ -4783,6 +4860,38 @@ def _slurm_wan_requester(root, config):
     return requester
 
 
+def test_workstation_wan_trace_binds_only_local_cpu_provider_cache(ops, deployment):
+    parser, _ = ops
+    root, config = deployment
+    requester = _slurm_wan_requester(root, config)
+    config['nodes'][0]['nfd']['mode'] = 'external'
+    local_provider = next(actor for actor in config['actors'] if actor['kind'] == 'provider')
+    local_provider.setdefault('parameters', {})['offer-backend'] = 'onnxruntime-cpu'
+    config['actors'].append(dict(id='tiger-provider', kind='provider', identity='/test/cuda',
+                                 external=True))
+    config['security'].pop('controller_policy')
+    config['artifact_authority'] = {}
+    for key in ('denoiser_config_file', 'decoder_config_file'):
+        path = Path(requester['wan_generation'][key])
+        component = json.loads(path.read_bytes())
+        for field in ('requester_private_key_file', 'authority_public_key_file'):
+            component['grant'][field] = str(root / component['grant'][field])
+        path.write_text(json.dumps(component))
+    for actor in config['actors']:
+        if actor['kind'] in ('controller', 'artifact-authority'):
+            for field in ('node', 'credential_home', 'resources', 'parameters', 'file_keyring'):
+                actor.pop(field, None)
+            actor['external'] = True
+    frozen = parser.load_deployment(write_config(root, config))
+    provider = next(actor for actor in frozen['actors'] if actor['id'] == local_provider['id'])
+    remote = next(actor for actor in frozen['actors'] if actor['id'] == 'tiger-provider')
+    assert provider['parameters']['cache-compatibility-source-dir'] == (
+        requester['model_input']['source_directory'])
+    assert provider['resources']['gpu_devices'] == []
+    assert set(remote) == {'id', 'kind', 'identity', 'external'}
+    assert frozen['requester']['test_wan_fixture_trace'] is True
+
+
 @pytest.mark.parametrize('mutation, message', [
     (None, ''),
     ('other-key', 'must use the managed Requester private key'),
@@ -4844,6 +4953,134 @@ def test_container_mounts_wan_component_inputs_and_clip_parent(node_container, m
         wan['denoiser_config_file'], wan['decoder_config_file'], wan['tokenizer']['file']))
     output = Path(wan['output_directory'])
     assert mounts[output.parent] == 'rw' and not output.exists()
+
+
+def test_retained_slurm_wan_clip_binds_job_scratch_for_requester(node_container):
+    config, container, frozen, _, _ = node_container
+    requester = _slurm_wan_requester(frozen.parent.parent, config)
+    destination = Path('/project/fixture/retained-wan/clip')
+    requester['wan_generation']['output_directory'] = str(destination)
+    container.cluster.write_json(frozen, config)
+    actor = next(a for a in config['actors'] if a['kind'] == 'requester')
+    _, _, evidence, mounts, _ = container.role_mounts(config, frozen, actor)
+    runtime = evidence / 'runtime' / config['deployment_id']
+    staging = container.cluster._wan_clip_path(config, runtime)
+    assert Path(config['storage']['scratch_root']) in staging.parents
+    assert mounts[staging.parent] == 'rw'
+    assert not any(path == destination.parent or path in destination.parents for path in mounts)
+    other = container.cluster._wan_clip_path(config, runtime.with_name('different-operation'))
+    assert staging != other
+
+
+@pytest.mark.parametrize('failure, message', [
+    (None, None),
+    ('missing', 'INCOMPLETE_OR_OVER_BUDGET'),
+    ('oversized', 'INCOMPLETE_OR_OVER_BUDGET'),
+    ('symlink', 'MEMBER_INVALID'),
+    ('exists', 'DESTINATION_EXISTS'),
+    ('io', 'ARCHIVE_IO.*quota'),
+    ('cancel', 'fixture cancelled'),
+])
+def test_wan_clip_archive_retains_exact_bytes_or_no_clip(ops, tmp_path, monkeypatch, failure, message):
+    node = importlib.import_module('_spec217_ops.node')
+    source = tmp_path / 'native'
+    source.mkdir()
+    destination = tmp_path / 'archive' / 'clip'
+    destination.parent.mkdir()
+    inputs = {'frames.rgb24': b'RGB', 'manifest.json': b'{"frames":1}',
+              'trace-0.bundle': b'raw-tensor'}
+    for name, content in inputs.items():
+        (source / name).write_bytes(content)
+    limit = 8192
+
+    def guard():
+        if failure == 'cancel':
+            raise node.cluster.ClusterError('fixture cancelled')
+
+    if failure == 'missing':
+        (source / 'manifest.json').unlink()
+    elif failure == 'oversized':
+        limit = 1
+    elif failure == 'symlink':
+        (source / 'trace-0.bundle').unlink()
+        (source / 'trace-0.bundle').symlink_to(source / 'frames.rgb24')
+    elif failure == 'exists':
+        destination.mkdir()
+        (destination / 'marker').write_bytes(b'keep previous clip')
+    elif failure == 'io':
+        def fsync(_fd):
+            raise OSError(122, 'Disk quota exceeded')
+
+        monkeypatch.setattr(node.os, 'fsync', fsync)
+
+    if failure:
+        with pytest.raises(node.cluster.ClusterError, match=message):
+            node._archive_wan_clip(source, destination, limit, guard)
+        if failure == 'exists':
+            assert (destination / 'marker').read_bytes() == b'keep previous clip'
+        else:
+            assert not destination.exists()
+        assert not list(destination.parent.glob('.wan-archive-*'))
+        return
+
+    receipt = node._archive_wan_clip(source, destination, limit, guard)
+    assert receipt == {'path': str(destination), 'bytes': sum(map(len, inputs.values())),
+                       'files': 3, 'manifest_sha256': 'sha256:' +
+                       hashlib.sha256(inputs['manifest.json']).hexdigest()}
+    assert {p.name: p.read_bytes() for p in destination.iterdir()} == inputs
+    assert {p.name: p.read_bytes() for p in source.iterdir()} == inputs
+
+
+@pytest.mark.parametrize('over_budget', [False, True])
+def test_wan_requester_completes_only_after_clip_is_retained(node_container, monkeypatch, over_budget):
+    config, container, frozen, _, _ = node_container
+    requester = _slurm_wan_requester(frozen.parent.parent, config)
+    destination = Path(requester['wan_generation']['output_directory'])
+    staged = frozen.parent.parent / 'job-scratch' / 'clip'
+    args = _role_args(config, frozen, timeout=3)
+    container.cluster.write_json(frozen, config)
+    _role_environment(monkeypatch, args, 'requester')
+    node = importlib.import_module('_spec217_ops.node')
+    monkeypatch.setattr(node, '_identity', lambda *a, **kw: None)
+    monkeypatch.setattr(container.cluster, '_wan_clip_path', lambda *a: staged)
+    original = container.cluster._native_launch
+    frames = 'abc'
+
+    def launch(current, actor, root, state, **kwargs):
+        argv, env = original(current, actor, root, state, **kwargs)
+        assert not destination.exists()
+        code = """
+from pathlib import Path
+import json
+import sys
+import time
+
+configuration = json.loads(Path(sys.argv[1]).read_text())
+clip = Path(configuration['wan_generation']['output_directory'])
+clip.mkdir()
+(clip / 'manifest.json').write_text('{}')
+(clip / 'frames.rgb24').write_text(sys.argv[2])
+time.sleep(0.1)
+"""
+        return [sys.executable, '-c', code, argv[argv.index('--config') + 1], frames], env
+
+    if over_budget:
+        archive = node._archive_wan_clip
+        monkeypatch.setattr(node, '_archive_wan_clip',
+                            lambda source, target, _, guard: archive(source, target, 1, guard))
+    monkeypatch.setattr(container.cluster, '_native_launch', launch)
+    receipt = node.run_role(args)
+    assert receipt['status'] == 'STOPPED' and receipt['exit_code'] == 0, receipt
+    assert all(row['status'] == 'ZERO' for row in receipt['cleanup'])
+    assert (staged / 'frames.rgb24').read_text() == frames
+    if over_budget:
+        assert receipt['execution'] == 'FAILED'
+        assert receipt['failure'] == 'WAN_CLIP_ARCHIVE_INCOMPLETE_OR_OVER_BUDGET'
+        assert 'wan_clip_archive' not in receipt and not destination.exists()
+    else:
+        assert receipt['execution'] == 'COMPLETE' and receipt['failure'] is None
+        assert receipt['wan_clip_archive']['path'] == str(destination)
+        assert (destination / 'frames.rgb24').read_text() == frames
 
 
 def test_container_mounts_only_the_current_actors_file_keyring(node_container):
@@ -5170,6 +5407,55 @@ def test_node_staging_timeout_closes_real_shell_and_worker(node_container, monke
     assert state['cleanup'][0]['status'] == 'ZERO'
     assert not Path('/proc', pid_file.read_text().strip()).exists()
     assert container.cluster.owned_state(state['launches'][0]['proof']) == 'EXITED'
+
+
+@pytest.mark.parametrize('case, expected', [
+    ('arrival', None), ('missing', 'SIF_STAGE_TIMEOUT'),
+    ('wrong-size', 'SIF_JOB_TMP_SOURCE_SIZE_MISMATCH'), ('wrong-bytes', 'SIF_DIGEST_MISMATCH'),
+])
+def test_node_only_stages_exact_sif_after_job_tmp_arrival(node_container, monkeypatch, case, expected):
+    config, container, frozen, _, _ = node_container
+    platform = config['platform']
+    original = Path(platform['sif']).read_bytes()
+    incoming = frozen.parent / 'intake' / 'application.sif'
+    incoming.parent.mkdir(mode=0o700)
+    platform.update(sif=str(incoming), sif_source='job-tmp')
+    monkeypatch.setenv('SLURM_JOB_ID', '12345')
+    monkeypatch.setenv('NDNSF_SIF_CACHE_DIR', str(frozen.parent / 'image-cache'))
+    actor = next(actor for actor in config['actors'] if actor['id'] == 'p0')
+    evidence = frozen.parent / 'actors/p0'
+    container.cluster._private_directory(evidence)
+    args = SimpleNamespace(boot_id='b' * 32, configuration_sha256='a' * 64,
+                           timeout=0.1 if case == 'missing' else 3)
+    if case == 'wrong-size':
+        incoming.write_bytes(original + b'extra')
+    elif case == 'wrong-bytes':
+        incoming.write_bytes(bytes(byte ^ 0xff for byte in original))
+    elif case == 'arrival':
+        partial = incoming.with_suffix('.partial')
+        partial.write_bytes(original)
+        real_sleep = container.time.sleep
+
+        def deliver_on_wait(seconds):
+            if partial.exists():
+                partial.rename(incoming)
+            real_sleep(seconds)
+
+        monkeypatch.setattr(container.time, 'sleep', deliver_on_wait)
+
+    def stage_image():
+        return container.stage_image(config, args, evidence, actor['credential_home'],
+                                     actor['id'], config['nodes'][0]['nfd']['socket'])
+
+    if expected:
+        with pytest.raises(container.cluster.ClusterError, match=expected):
+            stage_image()
+    else:
+        assert Path(stage_image()).read_bytes() == original
+    state = json.loads((evidence / 'staging' / config['deployment_id'] / 'state.json').read_text())
+    assert state['status'] == 'STOPPED'
+    assert bool(state['launches']) == (case in ('arrival', 'wrong-bytes'))
+    assert all(row['status'] == 'ZERO' for row in state['cleanup'])
 
 
 @pytest.mark.parametrize('status', ['STARTING', 'UNKNOWN', 'lock-held'])
@@ -6518,7 +6804,8 @@ def test_external_requester_window_owns_services_and_closes_without_requester(al
     assert all(child.poll() is not None for child in children)
 
 
-@pytest.mark.parametrize('case', ['valid', 'owned-requester', 'missing-provider-root'])
+@pytest.mark.parametrize('case', ['valid', 'owned-requester', 'missing-provider-root',
+                                  'workstation-provider', 'provider-without-edge'])
 def test_slurm_external_window_binds_provider_source_cache(ops, deployment, case):
     parser, _ = ops
     root, config = deployment
@@ -6536,10 +6823,24 @@ def test_slurm_external_window_binds_provider_source_cache(ops, deployment, case
     if case != 'missing-provider-root':
         for actor in providers:
             actor.setdefault('parameters', {})['cache-compatibility-source-dir'] = '/remote/source-cache'
+    if case in ('workstation-provider', 'provider-without-edge'):
+        config['actors'].append(dict(id='text-provider', kind='provider', identity='/test/text',
+                                     external=True))
+    if case == 'workstation-provider':
+        peer = copy.deepcopy(config['nodes'][0])
+        peer.update(id='peer', host='allocation-node-1')
+        peer['nfd'].update(socket='/remote/peer-nfd.sock', address='192.0.2.3')
+        config['nodes'].append(peer)
+    if case == 'provider-without-edge':
+        del config['requester_edge']
     path = write_config(root, config)
-    if case != 'valid':
-        message = 'requires an external Requester' if case == 'owned-requester' else 'explicit Provider cache root'
-        with pytest.raises(parser.DeploymentConfigError, match=message):
+    invalid = {
+        'owned-requester': 'requires an external Requester',
+        'missing-provider-root': 'explicit Provider cache root',
+        'provider-without-edge': 'external Provider requires one workstation Provider',
+    }
+    if case in invalid:
+        with pytest.raises(parser.DeploymentConfigError, match=invalid[case]):
             parser.load_deployment(path)
     else:
         frozen = parser.load_deployment(path)
@@ -6548,6 +6849,13 @@ def test_slurm_external_window_binds_provider_source_cache(ops, deployment, case
         container = importlib.import_module('_spec217_ops.container')
         overlays = container._source_cache_overlays(frozen, actor['kind'], actor)
         assert overlays == {Path('/remote/source-cache/objects'): Path('/var/tmp/edge-local-objects')}
+        if case == 'workstation-provider':
+            external = next(actor for actor in frozen['actors'] if actor['id'] == 'text-provider')
+            assert set(external) == {'id', 'kind', 'identity', 'external'}
+            routes = frozen['network']['routes']
+            for identity in (requester['identity'], external['identity']):
+                assert {'from': 'peer', 'to': config['requester_edge']['node'],
+                        'prefix': identity} in routes
 
 
 def _gpu_event(config, args, role_id, visible=None, visibility='0,1'):
@@ -7158,13 +7466,17 @@ def test_inner_management_checks_native_route_readback(node_container, monkeypat
     assert result['status'] == 'STOPPED' and result['host_audit'] == 'UNKNOWN'
 
 
-@pytest.mark.parametrize('case', ['verified', 'ambiguous', 'wrong-local', 'wrong-nexthop'])
+@pytest.mark.parametrize('case', ['verified', 'workstation-provider', 'ambiguous', 'wrong-local',
+                                  'wrong-nexthop'])
 def test_requester_edge_binds_only_unique_inbound_face(ops, monkeypatch, case):
     node_module = importlib.import_module('_spec217_ops.node')
     monkeypatch.setattr(node_module.time, 'sleep', lambda seconds: None)
     config = dict(requester_edge=dict(node='edge', peer_ipv4='192.0.2.9'),
                   network=dict(group='/test/group'),
                   actors=[dict(kind='requester', identity='/test/user')])
+    if case == 'workstation-provider':
+        config['actors'].extend([dict(kind='provider', identity='/test/text', external=True),
+                                 dict(kind='provider', identity='/test/denoiser', external=False)])
     node = dict(id='edge', nfd=dict(address='192.0.2.5', port=6363))
     calls = []
 
@@ -7181,11 +7493,15 @@ def test_requester_edge_binds_only_unique_inbound_face(ops, monkeypatch, case):
         assert argv[:3] == ['route', 'show', 'prefix'] and options['allow_route_not_found']
         return 'prefix=' + argv[-1] + ' nexthop=' + ('259' if case == 'wrong-nexthop' else '258')
 
-    if case == 'verified':
+    if case in ('verified', 'workstation-provider'):
+        prefixes = ['/test/user', '/test/group']
+        if case == 'workstation-provider':
+            prefixes.append('/test/text')
         observed = node_module._bind_requester_edge(config, node, run, lambda: None)
         assert observed == dict(node='edge', face_id=258, remote='tcp4://192.0.2.9:33223',
-                                local='tcp4://192.0.2.5:6363', prefixes=['/test/user', '/test/group'])
-        assert calls.count(['route', 'show', 'prefix', '/test/user']) == 1
+                                local='tcp4://192.0.2.5:6363', prefixes=prefixes)
+        for prefix in prefixes:
+            assert calls.count(['route', 'show', 'prefix', prefix]) == 1
         assert calls.count(['route', 'show', 'prefix', '/test/group']) == 1
     else:
         expected = {'ambiguous': 'FACE_AMBIGUOUS', 'wrong-local': 'FACE_NOT_FOUND',
@@ -8145,6 +8461,17 @@ def test_apply_slurm_placement_supports_multi_gpu_provider_placement(monkeypatch
     assert ('gpu0', 'gpu1', '/spec271/p2') in route_pairs
     assert ('gpu1', 'gpu0', '/spec271/p0') in route_pairs
     assert ('gpu1', 'gpu0', '/spec271/p1') in route_pairs
+
+    split = copy.deepcopy(base_config)
+    split['actors'][1]['external'] = True
+    module.apply_slurm_placement(split, dict(placement, external_providers=['provider-0'],
+                                            provider_slots=[[0, 0], [1, 0]]))
+    by_id = {actor['id']: actor for actor in split['actors']}
+    assert tuple(by_id['provider-0']) == ('id', 'kind', 'identity', 'external')
+    assert by_id['provider-0']['external'] and by_id['requester']['external']
+    assert by_id['provider-1']['node'] == 'gpu0' and by_id['provider-2']['node'] == 'gpu1'
+    assert {row['prefix'] for row in split['network']['routes']}.isdisjoint(
+        {'/spec271/p0', '/spec271/req'})
 
     # Reusing one device for two Providers must be rejected by the loader.
     dup_placement = copy.deepcopy(placement)

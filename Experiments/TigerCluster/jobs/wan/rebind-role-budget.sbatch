@@ -6,14 +6,14 @@
 #
 # LAYOUT is pp (the frozen pipeline currently ships pp catalogs). FROZEN_DIR is
 # a frozen pipeline directory with catalogs/, assets/ and graphs/. CACHE_ROOT is
-# the node-local payload cache. IMAGE must provide
-# /opt/ndnsf-di/current/bin/di-prepare-wan-checkpoint. The output directory is
+# the project payload cache or a read-only copy staged for this job. IMAGE must
+# provide /opt/ndnsf-di/current/bin/di-prepare-wan-checkpoint. The output directory is
 # usable directly as prepare-wan-video-run.py --checkpoint-workload input.
 set -euo pipefail
 umask 077
 layout=${1:?layout (pp)}
 frozen=${2:?frozen pipeline directory}
-cache=${3:?node-local payload cache}
+cache=${3:?payload cache under /project or a job-local staged copy}
 image=${4:?projection image with di-prepare-wan-checkpoint}
 output=${5:?output directory}
 weight_gib=${6:-18}
@@ -28,6 +28,12 @@ mkdir -m 700 "$output"
 exec >"$output/prepare.log" 2>&1
 stage=$(mktemp -d "/tmp/ndnsf-di-role-budget-${SLURM_JOB_ID:-manual}.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
+mkdir -m 700 "$stage/apptainer-tmp"
+export APPTAINER_DISABLE_CACHE=true
+export APPTAINER_TMPDIR="$stage/apptainer-tmp"
+unset APPTAINER_CACHEDIR
+findmnt -T "$stage" -o TARGET,SOURCE,FSTYPE
+df -B1 "$stage"
 
 python3 -B - "$frozen" "$cache" "$stage" "$weight_gib" <<'PY'
 import json

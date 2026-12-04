@@ -746,20 +746,14 @@ validateWanPlacement(const ptree& text, const ptree& denoiser, const ptree& deco
     allDegrees[i] = std::move(degrees);
     allProviders[i] = std::move(providers);
   }
-  // Single and tensor-parallel generations execute the same Provider set for
-  // every component: a mixed placement would silently split one generation
-  // across unrelated Provider pairs. Pipeline (and Hybrid) layouts keep their
-  // component-specific stage mapping and may use an independent three-stage
-  // VAE, so they are validated per component above.
-  const auto sameProviders = [&] {
-    return allProviders[0] == allProviders[1] && allProviders[0] == allProviders[2];
-  };
-  if ((allDegrees[0] == single && allDegrees[1] == single && allDegrees[2] == single) ||
-      (allDegrees[0] == tp && allDegrees[1] == tp && allDegrees[2] == tp)) {
-    if (!sameProviders())
-      throw std::invalid_argument(
-        "Wan component placements must share the same Provider identities");
-  }
+  // Single-role DiT and VAE share one Provider. The Requester consumes the
+  // text result before invoking DiT, so UMT5 may use a separate Provider.
+  if (allDegrees[0] == single && allDegrees[1] == single && allDegrees[2] == single &&
+      allProviders[1] != allProviders[2])
+    throw std::invalid_argument("Wan single layout requires the same DiT and VAE Provider");
+  if (allDegrees[0] == tp && allDegrees[1] == tp && allDegrees[2] == tp &&
+      (allProviders[0] != allProviders[1] || allProviders[0] != allProviders[2]))
+    throw std::invalid_argument("Wan component placements must share the same Provider identities");
 }
 
 void

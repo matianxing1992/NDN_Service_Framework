@@ -492,7 +492,9 @@ logDependencyObject(const std::string& sessionId,
   std::ostringstream record;
   record << "NDNSF_DI_DEPENDENCY_OBJECT"
          << " session=" << sessionId
-         << " scope=" << edge.scope
+         // The fetch receipt logs the transport scope when one is declared;
+         // use the same spelling so the oracle can bind receipts to objects.
+         << " scope=" << (edge.transportScope.empty() ? edge.scope : edge.transportScope)
          << " producer=" << edge.producerRole
          << " consumer=" << edge.consumerRole
          << " direction=" << direction

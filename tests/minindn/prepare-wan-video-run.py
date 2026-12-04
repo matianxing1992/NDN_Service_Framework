@@ -18,7 +18,7 @@ import tempfile
 CHECKOUT = Path(__file__).resolve().parents[2]
 TOPOLOGY = CHECKOUT / 'Experiments/Topology/spec261-hybrid.conf'
 HOSTS = ('requester', 'control', 'provider', 'provider2')
-PROVIDERS = ('provider', 'provider2', 'control')
+PROVIDERS = ('provider', 'provider2', 'control', 'provider3')
 COMPONENTS = ('umt5', 'dit', 'vae')
 
 
@@ -56,7 +56,8 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
             capture_fixture_trace, tile_dit=False, tensor_segment_bytes=None, wire_320p=False,
             checkpoint_workload=None, local_model_cache=False, vae_no_progress_ms=None,
             slurm_placement=None, proportional_layout=False, chunked_vae=False,
-            child_timeout_ms=None, generation_timeout_ms=None):
+            child_timeout_ms=None, generation_timeout_ms=None, mixed_backend=False,
+            single_gpu_layout=None):
     if exact_packet_disk_mib is None:
         exact_packet_disk_mib = 0
         if checkpoint_workload and mode != 'single':
@@ -67,7 +68,8 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
     credentials = runpy.run_path(str(CHECKOUT / 'tests/fixtures/spec242/prepare-deployment.py'))
     digest, write_json = deployment['digest'], deployment['write_json']
     image_command = None
-    if slurm_placement is not None:
+    workstation = (slurm_placement or {}).get('workstation')
+    if slurm_placement is not None and workstation is None:
         deployment['check_slurm_image_inputs'](slurm_placement, CHECKOUT / 'Experiments', os.environ)
         prefix = Path(slurm_placement['release']['prefix'])
 
@@ -97,6 +99,10 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
             build_command.append('--chunked-vae')
         if wire_320p:
             build_command.append('--wire-320p')
+        if mode == 'single':
+            build_command.append('--single')
+            if single_gpu_layout is not None:
+                build_command.append(single_gpu_layout)
         if image_command is not None:
             # The native exporter commits with RENAME_NOREPLACE. Keep that
             # commit on the owner node before copying the finished fixture.
@@ -124,6 +130,10 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
     if len(set(roles)) != len(roles):
         raise ValueError('Wan workload contains duplicate component roles')
     by_slot = {role: slot for group in roles_by_component for slot, role in enumerate(group)}
+    if workstation is not None and checkpoint_workload is None and mode == 'single':
+        by_slot = {role: slot for slot, group in enumerate(
+            (roles_by_component[0], roles_by_component[1] + roles_by_component[2]))
+                   for role in group}
     if checkpoint_workload is not None and 'provider_slots' in fixture:
         by_slot = fixture['provider_slots']
         if (not isinstance(by_slot, dict) or set(by_slot) != set(roles) or
@@ -138,7 +148,7 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
         raise ValueError('Wan fixture exceeds the supported Provider count')
     if set(by_slot.values()) != set(range(count)):
         raise ValueError('Wan workload Provider slots must be contiguous from zero')
-    if slurm_placement is not None:
+    if slurm_placement is not None and workstation is None:
         if slurm_placement.get('provider_slots') is not None:
             if len(slurm_placement['provider_slots']) != count:
                 raise ValueError('Wan provider slots must cover every Provider once')
@@ -148,6 +158,33 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
     by_role = {role: providers[slot] for role, slot in by_slot.items()}
     provider_roles = {provider: [role for role, actor in by_role.items() if actor == provider]
                       for provider in providers}
+    external_provider = None
+    if workstation is not None:
+        text_providers = {by_role[role] for role in roles_by_component[0]}
+        cuda_providers = {by_role[role] for group in roles_by_component[1:] for role in group}
+        if (len(roles_by_component[0]) != 1 or len(text_providers) != 1 or
+                text_providers & cuda_providers or
+                len(slurm_placement['provider_slots']) != len(cuda_providers)):
+            raise ValueError('workstation layout requires a dedicated UMT5 Provider and CUDA slots')
+        external_provider = next(iter(text_providers))
+    elif mixed_backend:
+        slots = None
+        if slurm_placement is not None:
+            slots = slurm_placement.get('provider_slots')
+        if slots is None:
+            raise ValueError('mixed backend requires explicit Provider slots')
+        umt5_roles = set(roles_by_component[0])
+        cpu_slots = {index for index, slot in enumerate(slots) if slot[1] == -1}
+        provider_slots = {provider: index for index, provider in enumerate(providers)}
+        for role, provider in by_role.items():
+            slot = slots[provider_slots[provider]]
+            if role in umt5_roles:
+                if slot[1] != -1:
+                    raise ValueError('mixed backend requires UMT5 on a CPU Provider')
+            elif slot[1] < 0:
+                raise ValueError('mixed backend requires DiT/VAE on CUDA Providers')
+        if not umt5_roles or len(cpu_slots) != 1:
+            raise ValueError('mixed backend requires exactly one CPU Provider for UMT5')
 
     topology = root / 'topology.conf'
     shutil.copyfile(TOPOLOGY, topology)
@@ -270,7 +307,8 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
     if local_model_cache:
         cache = root / 'cache' / 'local-model-cache'
         payloads = cache / 'payloads'
-        node_local_payloads = (slurm_placement or {}).get('platform', {}).get('source_cache_payloads')
+        node_local_payloads = (None if workstation else
+                               (slurm_placement or {}).get('platform', {}).get('source_cache_payloads'))
         if node_local_payloads:
             node_local_payloads = Path(node_local_payloads)
             if (not node_local_payloads.is_absolute() or
@@ -421,6 +459,34 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
                  'max_bytes': 192 << 30 if checkpoint_workload else 512 << 20},
         model=dict(plan=str(plan), manifest=str(manifest), tokenizer=str(tokenizer)),
         requester=main, artifact_authority=artifact_authority)
+    if workstation is not None:
+        local = copy.deepcopy(config)
+        local['deployment_id'] += '-workstation'
+        local['platform'] = {'kind': 'host'}
+        local['nodes'] = [workstation['node']]
+        local['storage']['max_bytes'] = workstation.get('storage_max_bytes',
+                                                        local['storage']['max_bytes'])
+        for actor in local['actors']:
+            if actor['id'] in ('requester', external_provider):
+                actor['node'] = workstation['node']['id']
+                if actor['id'] == external_provider:
+                    actor['resources']['cpus'] = max(1, workstation['node']['cpus'] - 1)
+            else:
+                for field in ('node', 'credential_home', 'resources', 'parameters', 'file_keyring'):
+                    actor.pop(field, None)
+                actor['external'] = True
+        local['security'].pop('controller_policy')
+        local['artifact_authority'] = {}
+        write_json(root / 'workstation.json', local)
+
+        next(actor for actor in config['actors'] if actor['kind'] == 'requester')['external'] = True
+        config['requester'] = {}
+        config['service_window_seconds'] = workstation['service_window_seconds']
+        config['requester_edge'] = workstation['requester_edge']
+        for actor in config['actors']:
+            if actor['kind'] == 'provider' and actor['id'] != external_provider:
+                actor['parameters']['cache-compatibility-source-dir'] = local_input['source_directory']
+        slurm_placement = dict(slurm_placement, external_providers=[external_provider])
     if slurm_placement is not None:
         deployment['apply_slurm_placement'](config, slurm_placement)
     write_json(path, config)
@@ -515,8 +581,12 @@ def main():
     parser.add_argument('--chunked-vae', action='store_true',
                         help='use the tiny PP fixture with local VAE chunk execution')
     parser.add_argument('--local-model-cache', action='store_true')
+    parser.add_argument('--mixed-backend', action='store_true',
+                        help='require UMT5 roles on a CPU Provider and DiT/VAE roles on CUDA')
+    parser.add_argument('--single-gpu-layout', choices=('pp', 'tp', 'pp-tp', 'tp-pp'),
+                        help='choose the local DiT cut in the tiny single-provider fixture')
     parser.add_argument('--slurm-placement', type=Path,
-                        help='JSON with platform, release, and one node per Provider')
+                        help='JSON for allocation nodes, Provider slots and optional workstation')
     args = parser.parse_args()
     if args.inline_limit_bytes <= 0:
         parser.error('--inline-limit-bytes must be positive')
@@ -531,12 +601,19 @@ def main():
         parser.error('--child-timeout-ms must be in [1, 3600000]')
     if args.generation_timeout_ms is not None and not 0 < args.generation_timeout_ms <= 259200000:
         parser.error('--generation-timeout-ms must be in [1, 259200000]')
+    if args.mixed_backend and (not args.slurm_placement or
+                               args.mode not in ('single', 'tp', 'pp', 'pp-tp', 'tp-pp')):
+        parser.error('--mixed-backend requires Slurm single, TP, PP or HYBRID')
     if args.proportional_layout and (args.checkpoint_workload or args.tile_dit or
                                    args.mode not in ('pp', 'pp-tp')):
         parser.error('--proportional-layout requires a tiny pp or pp-tp fixture without --tile-dit')
     if args.wire_320p and (args.checkpoint_workload or args.proportional_layout or
-                           args.chunked_vae or args.tile_dit or not args.mode):
+                           args.chunked_vae or args.tile_dit or args.mode in (None, 'single')):
         parser.error('--wire-320p applies only to the generated tiny fixture')
+    if args.mode == 'single' and args.tile_dit:
+        parser.error('--tile-dit requires a split layout')
+    if args.single_gpu_layout and (args.checkpoint_workload or args.mode != 'single'):
+        parser.error('--single-gpu-layout requires a generated single-provider fixture')
     if args.chunked_vae and (args.checkpoint_workload or args.tile_dit or
                             args.proportional_layout or args.mode != 'pp'):
         parser.error('--chunked-vae requires a tiny pp fixture without other fixture options')
@@ -548,7 +625,7 @@ def main():
         placement = json.loads(args.slurm_placement.read_bytes())
         if (not isinstance(placement, dict) or
                 not {'platform', 'release', 'nodes'} <= set(placement) or
-                set(placement) - {'platform', 'release', 'nodes', 'provider_slots'}):
+                set(placement) - {'platform', 'release', 'nodes', 'provider_slots', 'workstation'}):
             parser.error('Slurm placement requires platform, release, and nodes')
         if placement['platform'].get('kind') != 'slurm-apptainer':
             parser.error('Slurm placement requires platform.kind=slurm-apptainer')
@@ -561,15 +638,36 @@ def main():
         if any(node.get('gpu_devices') != expected_devices for node in nodes):
             parser.error('Tiger Wan requires the node GPU devices declared by the platform')
         slots = placement.get('provider_slots')
+        # -1 marks a CPU Provider that shares the node without claiming a GPU.
         if slots is not None and (not isinstance(slots, list) or not slots or
                                   any(not isinstance(slot, list) or len(slot) != 2 or
                                       any(type(value) is not int for value in slot) or
                                       not 0 <= slot[0] < len(nodes) or
-                                      not 0 <= slot[1] < len(expected_devices)
+                                      not (slot[1] == -1 or
+                                           0 <= slot[1] < len(expected_devices))
                                       for slot in slots)):
-            parser.error('Tiger Wan provider slots must map each Provider to one node GPU')
-        if slots is not None and len({(slot[0], slot[1]) for slot in slots}) != len(slots):
-            parser.error('Tiger Wan provider slots must not reuse one node GPU')
+            parser.error('Tiger Wan provider slots must map each Provider to a node GPU or -1')
+        if slots is not None:
+            gpu_slots = [(slot[0], slot[1]) for slot in slots if slot[1] >= 0]
+            if len(set(gpu_slots)) != len(gpu_slots):
+                parser.error('Tiger Wan provider slots must not reuse one node GPU')
+        if 'workstation' in placement:
+            local = placement['workstation']
+            fields = {'node', 'requester_edge', 'service_window_seconds'}
+            if (not isinstance(local, dict) or
+                    not fields <= set(local) <= fields | {'storage_max_bytes'} or
+                    not isinstance(local['node'], dict) or
+                    local['node'].get('host') != 'local' or local['node'].get('gpu_devices') != [] or
+                    type(local['node'].get('cpus')) is not int or local['node']['cpus'] < 1 or
+                    not isinstance(local['node'].get('nfd'), dict) or
+                    local['node']['nfd'].get('mode') != 'external'):
+                parser.error('workstation placement requires one local node with an external NFD')
+            limit = local.get('storage_max_bytes', 1)
+            if type(limit) is not int or limit < 1:
+                parser.error('workstation storage_max_bytes must be positive')
+            if (not args.prefix or not args.mixed_backend or not slots or
+                    any(slot[1] < 0 for slot in slots)):
+                parser.error('workstation placement requires a local --prefix, --mixed-backend and CUDA slots')
     if args.warm_from:
         if args.wire_320p or args.exact_packet_disk_mib is not None or any((
                 args.prefix, args.builder, args.output, args.mode,
@@ -593,7 +691,8 @@ def main():
                       args.checkpoint_workload.resolve() if args.checkpoint_workload else None,
                       args.local_model_cache, args.vae_no_progress_ms, placement,
                       args.proportional_layout, args.chunked_vae,
-                      args.child_timeout_ms, args.generation_timeout_ms))
+                      args.child_timeout_ms, args.generation_timeout_ms,
+                      args.mixed_backend, args.single_gpu_layout))
 
 
 if __name__ == '__main__':

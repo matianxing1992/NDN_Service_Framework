@@ -2,7 +2,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open, realpath, readdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { z } from 'zod';
 import { AuditError } from './audit-manager.js';
 import { REPORT_SCHEMA, safeRelative } from './snapshot.js';
 

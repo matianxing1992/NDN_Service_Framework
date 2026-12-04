@@ -45,6 +45,7 @@
 #include <fstream>
 #include <functional>
 #include <iomanip>
+#include <linux/magic.h>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -56,6 +57,7 @@
 #include <sys/types.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/wait.h>
 #include <signal.h>
 #include <unistd.h>
@@ -494,10 +496,8 @@ requireActiveAssembly(const NativeAssemblyControl& control)
 }
 
 std::filesystem::path
-makeStagingDirectory(const std::filesystem::path& cacheDir)
+makePrivateAssemblyDirectory(const std::filesystem::path& base)
 {
-  const auto base = cacheDir / ".staging";
-  std::filesystem::create_directories(base);
   std::string pattern = (base / "assembly-XXXXXX").string();
   std::vector<char> mutablePattern(pattern.begin(), pattern.end());
   mutablePattern.push_back('\0');
@@ -505,7 +505,15 @@ makeStagingDirectory(const std::filesystem::path& cacheDir)
   if (created == nullptr) {
     throw std::runtime_error("cannot create native assembly staging directory");
   }
-  const auto directory = std::filesystem::path(created);
+  return std::filesystem::path(created);
+}
+
+std::filesystem::path
+makeStagingDirectory(const std::filesystem::path& cacheDir)
+{
+  const auto base = cacheDir / ".staging";
+  std::filesystem::create_directories(base);
+  const auto directory = makePrivateAssemblyDirectory(base);
   markNativeArtifactStagingLease(directory);
   return directory;
 }
@@ -3129,7 +3137,30 @@ prepareNativeCanonicalOnnxRole(
     assemblyControl.requireActive = [&] {
       requireActiveAssembly(options, projection.deadlineMs);
     };
-    const auto writeMaterial = [&] (int fd, const std::uint8_t* bytes, std::uint64_t size) {
+    // Bound NFS writeback before the close and metadata check of a large staging file.
+    // Sync previously admitted bytes outside the ProtectedRuntime mutation lock.
+    constexpr std::uint64_t MATERIAL_SYNC_INTERVAL = 64U * 1024U * 1024U;
+    const auto syncMaterial = [&] (int fd, std::uint64_t* pending) {
+      if (pending == nullptr || *pending == 0)
+        return;
+      for (unsigned interrupted = 0; ; ++interrupted) {
+        requireActiveAssembly(assemblyControl);
+        if (::fdatasync(fd) == 0)
+          break;
+        if (errno != EINTR || interrupted == 3)
+          throw std::runtime_error("DI_CANONICAL_MATERIAL_SYNC_FAILED");
+      }
+      *pending = 0;
+      requireActiveAssembly(assemblyControl);
+    };
+    const auto isNfsDirectory = [] (const std::filesystem::path& directory) {
+      struct statfs filesystem{};
+      if (::statfs(directory.c_str(), &filesystem) != 0)
+        throw std::runtime_error("DI_CANONICAL_MATERIAL_FILESYSTEM_QUERY_FAILED");
+      return filesystem.f_type == NFS_SUPER_MAGIC;
+    };
+    const auto writeMaterial = [&] (int fd, const std::uint8_t* bytes, std::uint64_t size,
+                                    std::uint64_t* pending) {
       std::uint64_t written = 0;
       unsigned interrupted = 0;
       while (written < size) {
@@ -3139,15 +3170,21 @@ prepareNativeCanonicalOnnxRole(
         storeWhileAuthorized([&] {
           if (std::chrono::steady_clock::now() >= assemblyControl.deadline)
             throw std::runtime_error("DI_NATIVE_ASSEMBLY_TIMEOUT: material write");
-          count = ::write(fd, bytes + written,
-            static_cast<std::size_t>(std::min(NativeCanonicalMaterialBundleMaxBytes,
-                                             size - written)));
+          auto chunk = std::min(NativeCanonicalMaterialBundleMaxBytes, size - written);
+          if (pending != nullptr)
+            chunk = std::min(chunk, MATERIAL_SYNC_INTERVAL - *pending);
+          count = ::write(fd, bytes + written, static_cast<std::size_t>(chunk));
           writeError = errno;
         });
         if (count < 0 && writeError == EINTR && ++interrupted <= 3) continue;
         if (count <= 0)
           throw std::runtime_error("DI_CANONICAL_MATERIAL_SPOOL_WRITE_FAILED");
         written += static_cast<std::uint64_t>(count);
+        if (pending != nullptr) {
+          *pending += static_cast<std::uint64_t>(count);
+          if (*pending == MATERIAL_SYNC_INTERVAL)
+            syncMaterial(fd, pending);
+        }
         interrupted = 0;
       }
       assemblyControl.requireActive();
@@ -3443,7 +3480,35 @@ prepareNativeCanonicalOnnxRole(
       std::map<std::string, std::vector<std::string>> payloadsByObject;
       for (const auto& item : selectedObjects)
         payloadsByObject[item.second.dataName].push_back(item.first);
-      const auto spoolPath = rootPath / "material.spool";
+      std::filesystem::path spoolDirectory;
+      BOOST_SCOPE_EXIT_ALL(&spoolDirectory, &protectedRole) {
+        if (!spoolDirectory.empty()) {
+          std::error_code ignored;
+          // The protected lease owns wiping once a spool exists.
+          if (protectedRole) std::filesystem::remove(spoolDirectory, ignored);
+          else std::filesystem::remove_all(spoolDirectory, ignored);
+        }
+      };
+      auto eraseSpool = eraseProtectedSourceFile;
+      if (const char* scratch = std::getenv("NDNSF_DI_MATERIAL_SCRATCH_DIR");
+          scratch != nullptr && *scratch != '\0') {
+        const std::filesystem::path base(scratch);
+        if (!base.is_absolute() || !std::filesystem::is_directory(base) ||
+            std::filesystem::canonical(base) != base)
+          throw std::runtime_error("DI_CANONICAL_MATERIAL_SCRATCH_INVALID");
+        storeWhileAuthorized([&] { spoolDirectory = makePrivateAssemblyDirectory(base); });
+        if (protectedRole) {
+          eraseSpool = registerNativePlaintextDirectoryWithFileEraser(
+            *options.protectedRuntime, spoolDirectory,
+            "material-spool-" + spoolDirectory.filename().string());
+        }
+      }
+      const auto spoolPath = (spoolDirectory.empty() ? rootPath : spoolDirectory) /
+                             "material.spool";
+      const bool nfsStaging = isNfsDirectory(rootPath);
+      const bool nfsSpool = spoolDirectory.empty() ? nfsStaging : isNfsDirectory(spoolDirectory);
+      std::uint64_t spoolPending = 0;
+      auto* spoolSync = nfsSpool ? &spoolPending : nullptr;
       int spoolFd = -1;
       BOOST_SCOPE_EXIT_ALL(&spoolFd) {
         if (spoolFd >= 0) ::close(spoolFd);
@@ -3454,6 +3519,8 @@ prepareNativeCanonicalOnnxRole(
         if (spoolFd < 0)
           throw std::runtime_error("DI_CANONICAL_MATERIAL_SPOOL_CREATE_FAILED");
       });
+      if (!spoolDirectory.empty())
+        logAssemblyProgressLine(projection, "MATERIAL_SPOOL_CREATED", 0.25, 0, "job-scratch");
       ndn::util::Sha256 spoolHash;
       std::uint64_t spoolBytes = 0;
       std::size_t selectedMaterialIndex = 0;
@@ -3469,7 +3536,7 @@ prepareNativeCanonicalOnnxRole(
         if (spoolBytes > assemblyControl.maxAssembledBytes ||
             item.bytes > assemblyControl.maxAssembledBytes - spoolBytes)
           throw std::runtime_error("DI_CANONICAL_MATERIAL_BUDGET_EXCEEDED");
-        writeMaterial(spoolFd, bytes, item.bytes);
+        writeMaterial(spoolFd, bytes, item.bytes, spoolSync);
         spoolHash.update(ndn::span<const std::uint8_t>(bytes, item.bytes));
         NativeCanonicalSource::MaterialPayload payload;
         payload.payloadId = payloadId;
@@ -3560,6 +3627,7 @@ prepareNativeCanonicalOnnxRole(
                                  ndn::span<const std::uint8_t>(slice, item.bytes));
         }
       }
+      syncMaterial(spoolFd, spoolSync);
       const auto closeStatus = ::close(spoolFd);
       spoolFd = -1;
       if (closeStatus != 0)
@@ -3573,6 +3641,15 @@ prepareNativeCanonicalOnnxRole(
         spoolPath.string(), spoolBytes, "sha256:" + spoolDigest, spoolControl);
       for (auto& payload : canonicalSource.materialPayloads)
         payload.rangeSource = spoolOwner;
+      const auto releaseMaterialSpool = [&] {
+        // The materializer consumed these ranges. The runner owns its own sidecar.
+        std::vector<NativeCanonicalSource::MaterialPayload>{}.swap(canonicalSource.materialPayloads);
+        spoolOwner.reset();
+        storeWhileAuthorized([&] {
+          if (eraseSpool) eraseSpool(spoolPath);
+          else std::filesystem::remove(spoolPath);
+        });
+      };
       payloadsByObject.clear();
       selectedObjects.clear();
       canonicalSource.materialManifest = std::move(materialManifest);
@@ -3611,11 +3688,16 @@ prepareNativeCanonicalOnnxRole(
           const auto sidecarPath = graph.parent_path() / "model.onnx.data";
           int unslicedFd = -1;
           int sidecarFd = -1;
+          std::uint64_t unslicedPending = 0;
+          std::uint64_t sidecarPending = 0;
+          auto* unslicedSync = nfsStaging ? &unslicedPending : nullptr;
+          auto* sidecarSync = nfsStaging ? &sidecarPending : nullptr;
           BOOST_SCOPE_EXIT_ALL(&unslicedFd, &sidecarFd) {
             if (unslicedFd >= 0) ::close(unslicedFd);
             if (sidecarFd >= 0) ::close(sidecarFd);
           };
-          const auto appendFile = [&] (int& fd, const auto& path, const auto& bytes) {
+          const auto appendFile = [&] (int& fd, const auto& path, const auto& bytes,
+                                       std::uint64_t* pending) {
             if (fd < 0) {
               storeWhileAuthorized([&] {
                 fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
@@ -3624,17 +3706,18 @@ prepareNativeCanonicalOnnxRole(
                   throw std::runtime_error("DI_NATIVE_SOURCE_ENTRY_FILE_CREATE_FAILED");
               });
             }
-            writeMaterial(fd, bytes.data(), bytes.size());
+            writeMaterial(fd, bytes.data(), bytes.size(), pending);
           };
-          const auto closeFile = [] (int& fd) {
+          const auto closeFile = [&] (int& fd, std::uint64_t* pending) {
+            syncMaterial(fd, pending);
             if (fd >= 0 && ::close(std::exchange(fd, -1)) != 0)
               throw std::runtime_error("DI_NATIVE_SOURCE_ENTRY_FILE_CLOSE_FAILED");
           };
           auto raw = materializeNativeOnnxEntrySource(canonicalSource, entry, windows[index],
             *matched, assemblyControl, [&] (const auto& bytes) {
-              appendFile(unslicedFd, unslicedPath, bytes);
+              appendFile(unslicedFd, unslicedPath, bytes, unslicedSync);
             }, tensorProgram ? &program : nullptr);
-          closeFile(unslicedFd);
+          closeFile(unslicedFd, unslicedSync);
           auto sidecarControl = assemblyControl;
           sidecarControl.maxSourceBytes = assemblyControl.maxAssembledBytes;
           const auto original = raw.initializerBytes == 0
@@ -3655,7 +3738,7 @@ prepareNativeCanonicalOnnxRole(
           const auto writeEntry = [&] (const auto& bytes) {
               if (bytes.size() > role.maxAssembledBytes - outputBytes)
                 throw std::runtime_error("DI_NATIVE_ASSEMBLY_FILE_SET_TOTAL_EXCEEDS_LIMIT");
-              appendFile(sidecarFd, sidecarPath, bytes);
+              appendFile(sidecarFd, sidecarPath, bytes, sidecarSync);
               outputBytes += bytes.size();
             };
           onnx::ModelProto modelOut;
@@ -3681,7 +3764,7 @@ prepareNativeCanonicalOnnxRole(
               offset += count;
             }
           }
-          closeFile(sidecarFd);
+          closeFile(sidecarFd, sidecarSync);
           if (original) {
             storeWhileAuthorized([&] {
               if (eraseProtectedSourceFile) eraseProtectedSourceFile(unslicedPath);
@@ -3744,6 +3827,7 @@ prepareNativeCanonicalOnnxRole(
             0.76 + 0.12 * static_cast<double>(index + 1) / program.entries.size());
         }
 
+        releaseMaterialSpool();
         const auto inventory = encodeNativeSourceEntryFiles(entries);
         const auto modelName = root.get<std::string>("modelName", projection.plan.modelName);
         const auto modelDigest = root.get<std::string>("modelIdentityDigest", "");
@@ -3802,6 +3886,8 @@ prepareNativeCanonicalOnnxRole(
         return std::move(*reopened);
       }
       int initializerFd = -1;
+      std::uint64_t initializerPending = 0;
+      auto* initializerSync = nfsStaging ? &initializerPending : nullptr;
       BOOST_SCOPE_EXIT_ALL(&initializerFd) {
         if (initializerFd >= 0) ::close(initializerFd);
       };
@@ -3815,7 +3901,7 @@ prepareNativeCanonicalOnnxRole(
               throw std::runtime_error("DI_CANONICAL_INITIALIZER_FILE_CREATE_FAILED");
           });
         }
-        writeMaterial(initializerFd, bytes.data(), bytes.size());
+        writeMaterial(initializerFd, bytes.data(), bytes.size(), initializerSync);
       };
       if (sourceTransform && sourceTransform->kind == "ffn-pair-partial" &&
           !projection.plan.steps.empty()) {
@@ -3848,6 +3934,7 @@ prepareNativeCanonicalOnnxRole(
       }
       canonicalSource.modelBytes = std::move(materializedFiles.modelBytes);
       if (initializerFd >= 0) {
+        syncMaterial(initializerFd, initializerSync);
         const auto closeStatus = ::close(initializerFd);
         initializerFd = -1;
         if (closeStatus != 0)
@@ -3887,6 +3974,8 @@ prepareNativeCanonicalOnnxRole(
         }
         const auto derivedInitializer = rootPath / "ffn.onnx.data";
         int derivedFd = -1;
+        std::uint64_t derivedPending = 0;
+        auto* derivedSync = nfsStaging ? &derivedPending : nullptr;
         BOOST_SCOPE_EXIT_ALL(&derivedFd) {
           if (derivedFd >= 0) ::close(derivedFd);
         };
@@ -3903,7 +3992,7 @@ prepareNativeCanonicalOnnxRole(
                 throw std::runtime_error("DI_CANONICAL_FFN_SIDECAR_CREATE_FAILED");
             });
           }
-          writeMaterial(derivedFd, bytes.data(), bytes.size());
+          writeMaterial(derivedFd, bytes.data(), bytes.size(), derivedSync);
           derivedInitializerBytes += bytes.size();
         };
         const auto readSlice = [&] (const std::string& location, std::uint64_t offset,
@@ -3924,6 +4013,7 @@ prepareNativeCanonicalOnnxRole(
               projection.assemblyContract().nodeIndices, readSlice, appendSlice)
           : applyNativeOnnxSourceTransform(sourceModel, transform, readSlice, appendSlice);
         if (derivedFd >= 0) {
+          syncMaterial(derivedFd, derivedSync);
           const auto closeStatus = ::close(derivedFd);
           derivedFd = -1;
           if (closeStatus != 0)
@@ -3958,16 +4048,7 @@ prepareNativeCanonicalOnnxRole(
         canonicalSource.materializedInitializerDigest = derivedIdentity.initializerDigest;
         reportProgress("MODEL_TRANSFORMED", 0.8);
       }
-      // The file materializer consumed selected payloads and streamed large
-      // initializers into the independently owned sidecar. Release the input
-      // spool before deriving identity; it is not the runner's weight file.
-      std::vector<NativeCanonicalSource::MaterialPayload>{}.swap(
-        canonicalSource.materialPayloads);
-      spoolOwner.reset();
-      storeWhileAuthorized([&] {
-        if (eraseProtectedSourceFile) eraseProtectedSourceFile(spoolPath);
-        else std::filesystem::remove(spoolPath);
-      });
+      releaseMaterialSpool();
       canonicalSource.materialManifest.reset();
       // The selected sidecar supersedes any complete source initializer.
       // Keep only its range owner through parent identity admission; the

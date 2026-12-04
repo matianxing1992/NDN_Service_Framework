@@ -85,6 +85,7 @@ struct DeploymentEvidence
 {
   RequestRows requests;
   std::map<std::string, ProviderTrace> traces;
+  std::map<std::string, std::string> cudaHosts;
 };
 
 // Provider logs live under storage.actor_log_root when the deployment configures
@@ -125,7 +126,11 @@ readProviderTrace(const fs::path& path, const ndn::Name& producer, std::size_t b
 {
   require(fs::file_size(path) <= byteLimit, "Provider timing exceeds fixture budget");
   ProviderTrace result;
-  bool verifiedMultiSegment = false;
+  // Any exact_segments receipt proves the object passed an authenticated
+  // delivery path; a multi-segment object additionally needs its manifest.
+  bool verifiedSegmentReceipt = false;
+  std::set<std::string> fetchedObjectScopes;
+  std::set<std::string> receiptScopes;
   std::ifstream log(path);
   std::vector<char> rowBuffer(MAX_EVIDENCE_ROW_BYTES + 1);
   while (log.getline(rowBuffer.data(), rowBuffer.size())) {
@@ -157,12 +162,15 @@ readProviderTrace(const fs::path& path, const ndn::Name& producer, std::size_t b
     if (fetch != std::string_view::npos) {
       if (row.at("phase") == "exact_segments") {
         const auto count = std::stoull(row.at("segment_count"));
+        // Grouped manifests can validate more than one certificate for one
+        // dependency object, so require at least one rather than exactly one.
         require(count == 1 ? row.at("segment_manifest") == "0" :
                 count > 1 && row.at("segment_manifest") == "1" &&
-                row.at("manifest_certificate_validations") == "1" &&
+                std::stoull(row.at("manifest_certificate_validations")) >= 1 &&
                 std::stoull(row.at("manifest_hash_verified_members")) >= count,
                 "invalid authenticated segment receipt: " + row.at("scope"));
-        verifiedMultiSegment |= count > 1;
+        receiptScopes.insert(row.at("scope"));
+        verifiedSegmentReceipt = true;
       }
       continue;
     }
@@ -174,6 +182,8 @@ readProviderTrace(const fs::path& path, const ndn::Name& producer, std::size_t b
     const auto& direction = row.at("direction");
     if (row.at("status") != "ok" ||
         (direction != "publish-exact-ndn" && direction != "fetch-exact-ndn")) continue;
+    if (direction == "fetch-exact-ndn" && row.count("scope") != 0)
+      fetchedObjectScopes.insert(row.at("scope"));
     const auto& name = row.at("planned_name");
     const std::array<std::string, 3> key{session, row.at("producer"), row.at("consumer")};
     if (direction == "publish-exact-ndn") {
@@ -186,8 +196,14 @@ readProviderTrace(const fs::path& path, const ndn::Name& producer, std::size_t b
   }
   require(log.eof() && !log.bad(), "Provider timing log read failed or has an oversized row");
   require(result.expectedSession && !result.calls.empty(), "missing actual ORT session or calls");
-  require(!checkSegmentManifests || result.received.empty() || verifiedMultiSegment,
+  require(!checkSegmentManifests || result.received.empty() || verifiedSegmentReceipt,
           "missing authenticated segment receipts");
+  // Bind each fetched object to its own exact_segments receipt when the logs
+  // carry scopes; older logs without a scope keep the aggregate check above.
+  if (checkSegmentManifests) {
+    for (const auto& scope : fetchedObjectScopes)
+      require(receiptScopes.count(scope) != 0, "object has no authenticated segment receipt");
+  }
   return result;
 }
 
@@ -244,10 +260,51 @@ verifyCudaRequest(const NativeJson& row, const NativeJson& process,
 }
 
 void
+verifyCpuRequest(const NativeJson& row, const NativeJson& launch,
+                 const std::set<std::pair<std::string, std::string>>& admittedRequests)
+{
+  require(!row.at("finalExecutionEvidence").is_null(), "missing CPU request evidence");
+  const auto evidence = executionEvidenceFromJson(row.at("finalExecutionEvidence").dump());
+  const auto role = row.at("role").get<std::string>();
+  const auto artifact = evidence.artifactDigests.find(role);
+  require(evidence.runnerKind == RunnerKind::OnnxRuntimeCpu && evidence.deviceKind == "cpu" &&
+          evidence.gpuUuid.empty() && evidence.gpuUuids.empty() &&
+          evidence.realCompute && !evidence.cpuFallbackUsed &&
+          evidence.loadCompleted && evidence.warmupCompleted && evidence.executionCompleted &&
+          evidence.requestId == row.at("requestId") && evidence.attemptEpoch == 1 &&
+          evidence.providerName == row.at("provider") &&
+          evidence.providerBootId == row.at("providerBootId") &&
+          evidence.planDigest == row.at("planDigest") &&
+          evidence.modelDigest == row.at("admittedModelDigest") &&
+          evidence.roles == std::vector<std::string>{role} &&
+          artifact != evidence.artifactDigests.end() &&
+          artifact->second == row.at("admittedArtifactDigest"),
+          "CPU request, device or artifact evidence mismatch");
+  const auto entries = row.at("sealedComputeEntries").get<std::vector<std::string>>();
+  const std::set<std::string> expected(entries.begin(), entries.end());
+  std::set<std::string> calls, kernels;
+  require(!expected.empty() && expected.size() == entries.size(), "missing sealed CPU entries");
+  for (const auto& metrics : row.at("runtimeMetrics")) {
+    for (const auto& step : metrics.at("stepBackendExecutions")) {
+      if (step.at("operation") != "CALL_SUBGRAPH") continue;
+      require(step.at("completed") == true, "incomplete CPU entry call");
+      calls.insert(step.at("entryId").get<std::string>());
+    }
+  }
+  for (const auto& node : evidence.getNodeProviderAssignments()) {
+    if (!node.modelNode) continue;
+    require(!node.nodeName.empty() && node.provider == "CPUExecutionProvider",
+            "model node executed outside the CPU EP");
+    kernels.insert(node.role);
+  }
+  require(calls == expected && kernels == expected, "incomplete sealed CPU entry evidence");
+}
+
+void
 readProviderStatistics(DeploymentEvidence& result, const fs::path& statistics,
                        const std::string& provider, const NativeJson& launch,
                        std::size_t byteLimit, const std::string& uuid = "",
-                       const std::string& visibility = "")
+                       const std::string& visibility = "", bool cpuExpected = false)
 {
   require(fs::file_size(statistics) <= byteLimit, "Provider statistics exceed fixture budget");
   std::ifstream stats(statistics);
@@ -263,15 +320,26 @@ readProviderStatistics(DeploymentEvidence& result, const fs::path& statistics,
     if (row.at("type") != "request") continue;
     const auto request = row.at("requestId").get<std::string>();
     const auto artifact = row.at("admittedArtifactDigest").get<std::string>();
+    NativeJson completedEntries = NativeJson::array();
+    for (const auto& metrics : row.at("runtimeMetrics")) {
+      for (const auto& call : metrics.at("stepBackendExecutions")) {
+        if (call.at("operation") == "CALL_SUBGRAPH" && call.at("completed") == true)
+          completedEntries.push_back(call.at("entryId"));
+      }
+    }
     require(!request.empty() && row.at("completionAdmitted") == true &&
             row.at("failureReason").is_null() && row.at("attemptEpoch") == 1 &&
             !artifact.empty() && row.at("role").is_string() && row.at("planDigest").is_string() &&
             result.requests[request].emplace(provider, NativeJson{
               {"role", row.at("role")}, {"planDigest", row.at("planDigest")},
-              {"modelDigest", row.at("admittedModelDigest")}}).second,
+              {"modelDigest", row.at("admittedModelDigest")},
+              {"completedEntries", std::move(completedEntries)}}).second,
             "Provider completion or artifact binding");
     admittedRequests.emplace(request, artifact);
-    if (!uuid.empty()) {
+    if (cpuExpected) {
+      verifyCpuRequest(row, launch, admittedRequests);
+    }
+    else if (!uuid.empty()) {
       verifyCudaRequest(row, launch.at(launch.contains("namespace_proof") ?
                                       "namespace_proof" : "proof"),
                         uuid, visibility, admittedRequests);
@@ -306,11 +374,26 @@ readSlurmDeployment(const NativeJson& state, const NativeJson& config, const fs:
     const auto id = actor.at("id").get<std::string>();
     const auto provider = actor.at("identity").get<std::string>();
     const auto& receipt = receipts.at(id);
-    const auto uuid = oracle::validateGpuAdmission(root, state, config, actor, receipt);
+    const auto backend = actor.at("parameters").value(
+      "offer-backend", std::string("onnxruntime-cuda"));
+    const auto& providerDevices = actor.at("resources").at("gpu_devices");
     ++providerCount;
     nodes.insert(actor.at("node").get<std::string>());
-    require(uuid.size() == 1 && devices.insert(uuid.front()).second,
-            "Wan Providers require distinct devices");
+    std::string uuid;
+    if (backend == "onnxruntime-cpu") {
+      require(providerDevices.empty(), "CPU Wan Provider must not bind a GPU");
+      require(receipt.at("gpu_visibility").get<std::string>().empty(),
+              "CPU Wan Provider must not report GPU visibility");
+    }
+    else {
+      require(backend == "onnxruntime-cuda" && providerDevices.size() == 1 &&
+              receipt.at("gpu_visibility").get<std::string>().size() > 0,
+              "CUDA Wan Provider requires one bound GPU");
+      const auto admission = oracle::validateGpuAdmission(root, state, config, actor, receipt);
+      require(admission.size() == 1 && devices.insert(admission.front()).second,
+              "Wan Providers require distinct devices");
+      uuid = admission.front();
+    }
     const auto launches = receipt.at("launches");
     const auto launch = std::find_if(launches.begin(), launches.end(),
                                      [&] (const auto& row) { return row.at("id") == id; });
@@ -319,10 +402,12 @@ readSlurmDeployment(const NativeJson& state, const NativeJson& config, const fs:
     const auto runtime = root / "actors" / id / "runtime" / config.at("deployment_id").get<std::string>();
     const auto statistics = actor.at("parameters").value(
       "statistics-file", (runtime / (id + "-statistics.jsonl")).string());
-    readProviderStatistics(result, statistics, provider, *launch, statisticsByteLimit, uuid.front(),
-                           receipt.at("gpu_visibility").get<std::string>());
-    result.traces.emplace(provider, readProviderTrace(providerLogPath(state, config, actor, runtime, root),
-                                                    ndn::Name(provider), logByteLimit, true));
+    readProviderStatistics(result, statistics, provider, *launch, statisticsByteLimit, uuid,
+                           receipt.at("gpu_visibility").get<std::string>(),
+                           backend == "onnxruntime-cpu");
+    result.traces.emplace(provider, readProviderTrace(
+      providerLogPath(state, config, actor, runtime, root), ndn::Name(provider), logByteLimit,
+      backend != "onnxruntime-cpu"));
   }
   // The formal checkpoint layouts keep their physical-node handoff, while a
   // diagnostic run may place several Providers on one allocation node through
@@ -448,19 +533,27 @@ verifyRoles(const std::string& phase, const NativeJson& receipt, const NativeJso
     require(trace.calls.count({scoped, role}) != 0, "missing actual ORT role call: " + role);
     return scoped;
   };
-  const auto checkTransfer = [&](const std::string& sender, const std::string& receiver) {
+  const auto hasTransfer = [&](const std::string& sender, const std::string& receiver) {
     const auto& senderTrace = observed.traces.at(placement.at(sender).get<std::string>());
     const auto& receiverTrace = observed.traces.at(placement.at(receiver).get<std::string>());
     const auto sent = senderTrace.sent.find({sessionFor(senderTrace, sender), sender, receiver});
     const auto received = receiverTrace.received.find(
       {sessionFor(receiverTrace, receiver), sender, receiver});
-    require(sent != senderTrace.sent.end() && received != receiverTrace.received.end() &&
-            std::any_of(sent->second.begin(), sent->second.end(), [&](const std::string& name) {
-              return received->second.count(name) != 0;
-            }), "missing paired dependency publish and consumption: " + phase + "/" + sender);
+    return sent != senderTrace.sent.end() && received != receiverTrace.received.end() &&
+           std::any_of(sent->second.begin(), sent->second.end(), [&](const std::string& name) {
+             return received->second.count(name) != 0;
+           });
   };
   std::set<std::string> wanted;
-  const auto& stages = mode.at(component).at("stages");
+  bool crossHost = false;
+  const auto noteCrossHost = [&](const std::string& sender, const std::string& receiver) {
+    const auto from = observed.cudaHosts.find(placement.at(sender).get<std::string>());
+    const auto to = observed.cudaHosts.find(placement.at(receiver).get<std::string>());
+    crossHost |= from != observed.cudaHosts.end() && to != observed.cudaHosts.end() &&
+                 from->second != to->second;
+  };
+  const auto& componentLayout = mode.at(component);
+  const auto& stages = componentLayout.at("stages");
   for (const auto& stage : stages) {
     for (const auto& role : stage) {
       const auto roleName = role.get<std::string>();
@@ -470,17 +563,41 @@ verifyRoles(const std::string& phase, const NativeJson& receipt, const NativeJso
               report.at("planDigest") == receipt.at("plan_digest"),
               "selected Provider binding: " + phase);
       (void)sessionFor(observed.traces.at(provider), roleName);
+      if (componentLayout.contains("single_gpu_layout")) {
+        const auto& expected = componentLayout.at("ordered_entries");
+        require(component == std::string_view("dit") && stages.size() == 1 &&
+                stage.size() == 1 && expected.is_array() && expected.size() >= 2,
+                "invalid local DiT layout");
+        require(report.at("completedEntries") == expected,
+                "local DiT entry order or coverage differs: " + phase);
+      }
     }
     if (stage.size() == 2) {
       for (std::size_t rank = 0; rank < 2; ++rank) {
-        checkTransfer(stage.at(rank).get<std::string>(), stage.at(1 - rank).get<std::string>());
+        const auto sender = stage.at(rank).get<std::string>();
+        const auto receiver = stage.at(1 - rank).get<std::string>();
+        require(hasTransfer(sender, receiver),
+                "missing paired rank dependency: " + phase + "/" + sender);
+        noteCrossHost(sender, receiver);
       }
     }
   }
   if (checkPipeline && stages.size() == 2) {
-    require(stages.at(0).size() == 1 && stages.at(1).size() == 1,
-            "unexpected CUDA batch pipeline layout");
-    checkTransfer(stages.at(0).at(0).get<std::string>(), stages.at(1).at(0).get<std::string>());
+    bool handoff = false;
+    for (const auto& sender : stages.at(0)) {
+      for (const auto& receiver : stages.at(1)) {
+        const auto from = sender.get<std::string>();
+        const auto to = receiver.get<std::string>();
+        if (hasTransfer(from, to)) {
+          handoff = true;
+          noteCrossHost(from, to);
+        }
+      }
+    }
+    require(handoff, "missing paired pipeline dependency: " + phase);
+  }
+  if (checkPipeline && component == std::string_view("dit") && !observed.cudaHosts.empty()) {
+    require(crossHost, "missing cross-physical CUDA dependency: " + phase);
   }
   require(wanted.size() == actual.size(), "unexpected Provider completion: " + phase);
   observed.requests.erase(id);
@@ -620,7 +737,8 @@ referenceValues(const NativeJson& row, const fs::path& root)
 DeploymentEvidence
 readExternalCudaDeployment(const fs::path& root, const NativeJson& state,
                            const NativeJson& config, std::size_t logByteLimit,
-                           std::size_t statisticsByteLimit, bool requireCrossNodeEdge = true)
+                           std::size_t statisticsByteLimit, bool requireCrossNodeEdge = true,
+                           std::size_t gpuProviders = 2)
 {
   const auto closeout = readJson(root / "closeout.json");
   const auto& window = state.at("service_window");
@@ -661,7 +779,7 @@ readExternalCudaDeployment(const fs::path& root, const NativeJson& state,
   DeploymentEvidence observed;
   std::set<std::string> hosts, devices;
   for (const auto& actor : config.at("actors")) {
-    if (actor.at("kind") != "provider") continue;
+    if (actor.at("kind") != "provider" || actor.value("external", false)) continue;
     const auto id = actor.at("id").get<std::string>();
     const auto provider = actor.at("identity").get<std::string>();
     const auto receipt = oracle::readPrivateJson(root / (id + "-receipt.json"));
@@ -674,7 +792,9 @@ readExternalCudaDeployment(const fs::path& root, const NativeJson& state,
     const auto uuid = oracle::validateGpuAdmission(root, state, config, actor, receipt);
     require(uuid.size() == 1 && devices.insert(uuid.front()).second,
             "CUDA batch must use distinct GPUs");
-    hosts.insert(receipt.at("host").get<std::string>());
+    const auto host = receipt.at("host").get<std::string>();
+    hosts.insert(host);
+    if (requireCrossNodeEdge) observed.cudaHosts.emplace(provider, host);
     const auto& launches = receipt.at("launches");
     const auto launch = std::find_if(launches.begin(), launches.end(),
                                     [&] (const auto& row) { return row.at("id") == id; });
@@ -686,10 +806,55 @@ readExternalCudaDeployment(const fs::path& root, const NativeJson& state,
       readProviderTrace(providerLogPath(state, config, actor, root, root), ndn::Name(provider),
                          logByteLimit, true, true));
   }
-  require(devices.size() == 2, "external CUDA deployment requires both Providers");
-  require(!requireCrossNodeEdge || hosts.size() == devices.size(),
-          "CUDA batch requires one physical host per Provider");
+  require(devices.size() == gpuProviders, "external CUDA deployment Provider count");
+  require(!requireCrossNodeEdge || hosts.size() >= 2,
+          "external CUDA deployment requires multiple physical hosts");
   return observed;
+}
+
+void
+readExternalCpuProvider(DeploymentEvidence& observed, const fs::path& root,
+                        const NativeJson& externalActor, const NativeJson& requester,
+                        std::size_t logByteLimit, std::size_t statisticsByteLimit)
+{
+  const auto state = oracle::readPrivateJson(root / "operation.json");
+  const auto config = oracle::readPrivateJson(root / "configuration.json");
+  const auto& boot = state.at("boot_id").get<std::string>();
+  const auto digest = nativePlanningDigest(nativeCanonicalJson(config)).substr(7);
+  const auto& id = externalActor.at("id");
+  const auto provider = externalActor.at("identity").get<std::string>();
+  require(config.at("platform").at("kind") == "host" &&
+          state.at("schema") == "ndnsf-di-host-operation-v1" &&
+          state.at("status") == "STOPPED" && !state.at("needs_closeout").get<bool>() &&
+          state.value("failure", NativeJson(nullptr)).is_null() &&
+          state.at("configuration_sha256") == digest &&
+          state.at("deployment_id") == config.at("deployment_id") &&
+          state.at("requester").at("completion") == "EXITED" &&
+          state.at("requester").at("exit_code") == 0 && config.at("requester") == requester,
+          "workstation run or Requester configuration binding");
+  const auto launched = oracle::validateDeploymentGroups(state, boot, digest, false);
+  const auto localCpu = std::find_if(config.at("actors").begin(), config.at("actors").end(),
+    [&](const auto& actor) { return actor.at("id") == id; });
+  require(localCpu != config.at("actors").end() && localCpu->at("kind") == "provider" &&
+          localCpu->at("identity") == provider && !localCpu->at("external").template get<bool>() &&
+          localCpu->at("resources").at("gpu_devices").empty() &&
+          localCpu->at("parameters").at("offer-backend") == "onnxruntime-cpu" &&
+          launched.count(id.get<std::string>()) == 1,
+          "workstation CPU Provider placement binding");
+  const auto& launches = state.at("launches");
+  const auto launch = std::find_if(launches.begin(), launches.end(),
+    [&](const auto& row) { return row.at("id") == id; });
+  require(launch != launches.end() && launch->at("kind") == "provider" &&
+          launch->at("native_identity") == provider, "workstation CPU Provider launch binding");
+  const auto actorId = id.get<std::string>();
+  auto statistics = root / (actorId + "-statistics.jsonl");
+  const auto& parameters = localCpu->at("parameters");
+  if (parameters.contains("statistics-file")) {
+    statistics = parameters.at("statistics-file").get<std::string>();
+  }
+  readProviderStatistics(observed, statistics, provider, *launch, statisticsByteLimit, "", "", true);
+  observed.traces.emplace(provider, readProviderTrace(root / (actorId + ".log"),
+    ndn::Name(provider), logByteLimit, false));
 }
 
 void
@@ -718,7 +883,8 @@ validateCheckpoint(const fs::path& operation, const fs::path& referenceFile,
   const auto shape = generation.at("latent_shape").get<std::array<std::int64_t, 4>>();
   const bool compactGeometry = shape[2] >= 2 && shape[2] <= 20 && shape[2] % 2 == 0 &&
                                shape[3] >= 2 && shape[3] <= 20 && shape[3] % 2 == 0;
-  const bool qualityGeometry = shape[1] == 7 && shape[2] == 44 && shape[3] == 80;
+  const bool qualityGeometry = shape[1] == 7 &&
+    ((shape[2] == 22 && shape[3] == 40) || (shape[2] == 44 && shape[3] == 80));
   require(shape[0] == 48 && shape[1] > 0 && shape[1] <= 91 &&
           (compactGeometry || qualityGeometry) &&
           generation.at("vae_spatial_stride") == 16 && generation.at("text_width") == 4096 &&
@@ -748,9 +914,28 @@ validateCheckpoint(const fs::path& operation, const fs::path& referenceFile,
           "unexpected operation evidence root");
   const bool external = !externalRequesterFile.empty();
   const auto externalReceipt = external ? readJson(externalRequesterFile) : NativeJson();
+  const auto layout = workload.at("mode").get<std::string>();
+  const auto& actors = config.at("actors");
+  const auto cpu = std::find_if(actors.begin(), actors.end(), [](const auto& actor) {
+    return actor.at("kind") == "provider" && actor.value("external", false);
+  });
+  const bool mixedExternal = external && cpu != actors.end();
+  const auto gpuProviders = (layout == "pp-tp" || layout == "tp-pp") ? 3 :
+                            layout == "single" ? 1 : 2;
   if (external) {
-    require(slurm && config.at("requester").empty() && workload.at("mode") == "pp",
-            "external checkpoint requires a Slurm PP deployment");
+    // A single-card mixed run has one workstation CPU UMT5 Provider and one
+    // Tiger CUDA Provider; the other accepted layouts keep their old counts.
+    require(slurm && config.at("requester").empty() &&
+            (layout == "pp" || (mixedExternal &&
+              (layout == "single" || layout == "tp" || layout == "pp-tp" ||
+               layout == "tp-pp"))),
+            "unsupported external checkpoint layout");
+    if (layout == "single") {
+      const auto& allocation = config.at("platform").at("slurm");
+      require(config.at("nodes").size() == 1 && allocation.at("nodes") == 1 &&
+              allocation.at("gpu").at("count") == 1,
+              "external single checkpoint requires one allocated GPU on one node");
+    }
     for (const auto* key : {"job_id", "boot_id", "configuration_sha256", "release_sha256"}) {
       require(externalReceipt.at(key) == state.at(key), "unbound external Requester");
     }
@@ -774,8 +959,7 @@ validateCheckpoint(const fs::path& operation, const fs::path& referenceFile,
     require(actual == value, "checkpoint generation option: " + key);
   }
   const auto deployment = state.at("deployment_id").get<std::string>();
-  const auto layout = workload.at("mode").get<std::string>();
-  require(external ? options.at("generation_id") == "wan-video-pp" :
+  require(external ? options.at("generation_id") == "wan-video-" + layout :
           deployment == "wan-video-" + layout, "checkpoint layout binding");
   const auto storageLimit = config.at("storage").at("max_bytes").get<std::size_t>();
   require(storageLimit > 0 &&
@@ -786,10 +970,29 @@ validateCheckpoint(const fs::path& operation, const fs::path& referenceFile,
   const auto statisticsLimit = std::min(storageLimit,
     (4 + 2 * steps) * (MAX_EVIDENCE_ROW_BYTES + 1));
   auto observed = external ?
-    readExternalCudaDeployment(root, state, config, storageLimit, statisticsLimit) :
+    readExternalCudaDeployment(root, state, config, storageLimit, statisticsLimit,
+                               layout != "single", gpuProviders) :
     readDeployment(state, config, root, storageLimit, statisticsLimit);
   const auto& mode = workload.at("modes").at(layout);
   const auto& placement = requester.at("fixed_placement").at("role_providers");
+  if (mixedExternal) {
+    require(reference.at("provenance").at("umt5_device") == "cpu" &&
+            reference.at("provenance").contains("cuda_adaptation"),
+            "workstation CPU UMT5 requires a mixed independent reference");
+    const auto& identity = cpu->at("identity");
+    const auto& stages = mode.at("umt5").at("stages");
+    require(stages.size() == 1 && stages.front().size() == 1 &&
+            placement.at(stages.front().front().get<std::string>()) == identity &&
+            std::count_if(placement.begin(), placement.end(),
+                          [&](const auto& provider) { return provider == identity; }) == 1,
+            "external CPU Provider must own only the single UMT5 role");
+    const auto& prefixes = state.at("service_window").at("requester_edge").at("prefixes");
+    require(std::find(prefixes.begin(), prefixes.end(), identity) != prefixes.end(),
+            "workstation CPU Provider route was not verified");
+    const auto path = externalReceipt.at("workstation_evidence").get<std::string>();
+    readExternalCpuProvider(observed, externalRequesterFile.parent_path() / path, *cpu,
+                            requester, storageLimit, statisticsLimit);
+  }
   const fs::path clip = options.at("output_directory").get<std::string>();
   const auto manifestWire = readFile(clip / "manifest.json");
   const auto manifest = nativeParseJson(manifestWire);
@@ -855,6 +1058,7 @@ validateCheckpoint(const fs::path& operation, const fs::path& referenceFile,
     const std::array<std::int64_t, 1> timestep{row.at("timestep").get<std::int64_t>()};
     for (std::size_t branch = 0; branch < branches.size(); ++branch) {
       const auto phase = "denoise/" + std::to_string(step) + "/" + branches[branch];
+      // The Requester relays the observed UMT5 context in a separate DiT request.
       const auto binding = bindChild(phase, inputDigest({
         {"latent", TensorElementType::Float32, latentShape, bytes<float>(latent)},
         {"context", TensorElementType::Float32, {1, valid[branch], 4096}, bytes<float>(contexts[branch])},
@@ -998,6 +1202,63 @@ validateFixtureCudaBatch(const fs::path& batchFile)
 }
 
 void
+validateExternalFixture(const fs::path& allocation, const fs::path& fixtureFile,
+                        const fs::path& requesterFile)
+{
+  const auto state = oracle::readPrivateJson(allocation);
+  const auto root = allocation.parent_path();
+  const auto config = oracle::readPrivateJson(root / "configuration.json");
+  const auto external = oracle::readPrivateJson(requesterFile);
+  const auto& gpu = config.at("platform").at("slurm");
+  require(allocation.filename() == "allocation.json" &&
+          config.at("platform").at("kind") == "slurm-apptainer" &&
+          config.at("requester").empty() && config.at("nodes").size() == 1 &&
+          gpu.at("nodes") == 1 && gpu.at("gpu").at("count") == 1,
+          "external fixture requires one allocated GPU on one node");
+  for (const auto* key : {"job_id", "boot_id", "configuration_sha256", "release_sha256"})
+    require(external.at(key) == state.at(key), "unbound external fixture Requester");
+
+  const auto& requester = external.at("requester");
+  const auto& identity = requester.at("core").at("requester_identity");
+  const auto& actors = config.at("actors");
+  const auto cpu = std::find_if(actors.begin(), actors.end(), [] (const auto& actor) {
+    return actor.at("kind") == "provider" && actor.value("external", false);
+  });
+  require(cpu != actors.end() && std::count_if(actors.begin(), actors.end(), [&](const auto& actor) {
+            return actor.at("kind") == "requester" && actor.value("external", false) &&
+                   actor.at("identity") == identity;
+          }) == 1, "external fixture placement");
+  const auto& edge = state.at("service_window").at("requester_edge");
+  const std::set<std::string> reversePrefixes{config.at("network").at("group").get<std::string>(),
+    identity.get<std::string>(), cpu->at("identity").get<std::string>()};
+  require(edge.at("node") == config.at("nodes").at(0).at("id") &&
+          edge.at("face_id").get<std::uint64_t>() > 0 &&
+          edge.at("prefixes").get<std::set<std::string>>() == reversePrefixes,
+          "external fixture reverse routes");
+  auto observed = readExternalCudaDeployment(root, state, config, 64 * MIB, 64 * MIB, false, 1);
+  readExternalCpuProvider(observed,
+    fs::path(external.at("workstation_evidence").get<std::string>()), *cpu, requester,
+    64 * MIB, 64 * MIB);
+
+  const auto fixture = readJson(fixtureFile);
+  const auto& mode = fixture.at("modes").at("single");
+  const auto& placement = requester.at("fixed_placement").at("role_providers");
+  const auto& options = requester.at("wan_generation");
+  require(requester.at("test_only") == true && requester.at("test_wan_fixture_trace") == true &&
+          options.at("generation_id") == "wan-video-single" && observed.requests.size() == 9,
+          "external fixture trace profile");
+  for (const auto* key : {"latent_shape", "seed", "shift", "guidance", "text_width",
+                          "padded_video_tokens", "steps", "positive_tokens", "negative_tokens"})
+    require(options.at(key) == fixture.at(key), std::string("fixture input: ") + key);
+  validateFixtureClip(fs::path(options.at("output_directory").get<std::string>()), fixture,
+    [&](const auto& phase, const auto& receipt) {
+      verifyRoles(phase, receipt, mode, placement, observed);
+    });
+  require(observed.requests.empty(), "unmatched external fixture requests");
+  std::cout << "Wan workstation CPU and Tiger CUDA fixture verified\n";
+}
+
+void
 validate(const fs::path& operation, const fs::path& fixtureFile)
 {
   const auto state = readJson(operation);
@@ -1076,9 +1337,21 @@ main(int argc, char** argv)
       return 1;
     }
   }
+  if (argc == 7 && std::string_view(argv[1]) == "--deployment-state" &&
+      std::string_view(argv[3]) == "--fixture" && std::string_view(argv[5]) == "--external-requester") {
+    try {
+      validateExternalFixture(fs::absolute(argv[2]), fs::absolute(argv[4]), fs::absolute(argv[6]));
+      return 0;
+    }
+    catch (const std::exception& error) {
+      std::cerr << "Wan external fixture: " << error.what() << '\n';
+      return 1;
+    }
+  }
   if (argc != 5 || std::string_view(argv[1]) != "--deployment-state" ||
       std::string_view(argv[3]) != "--fixture") {
-    std::cerr << "usage: di-wan-video-oracle --deployment-state OPERATION --fixture FIXTURE\n"
+    std::cerr << "usage: di-wan-video-oracle --deployment-state OPERATION --fixture FIXTURE "
+                 "[--external-requester RECEIPT]\n"
                  "       di-wan-video-oracle --fixture-clip CLIP --fixture FIXTURE\n"
                  "       di-wan-video-oracle --fixture-cuda-batch BATCH\n"
                  "       di-wan-video-oracle --deployment-state OPERATION "

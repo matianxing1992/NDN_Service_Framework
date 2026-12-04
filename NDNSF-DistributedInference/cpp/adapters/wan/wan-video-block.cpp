@@ -837,4 +837,26 @@ makeVideoDenoiserStagedPlan(const VideoDenoiserLayout& layout, std::size_t prefi
                                  layout.blockEnds[prefixBlocks - 1]);
 }
 
+OnnxParallelPlan
+makeVideoDenoiserLocalPlan(const VideoDenoiserLayout& layout, const NativeStageLayout& stage,
+                          std::optional<std::size_t> prefixBlocks,
+                          const std::set<std::size_t>& tensorRegions)
+{
+  if (stage.degree() != 1 || (!prefixBlocks && tensorRegions.empty()) ||
+      (prefixBlocks && (*prefixBlocks == 0 || *prefixBlocks >= layout.blockEnds.size())))
+    throw std::invalid_argument("Wan local DiT plan requires a legal block cut and one role");
+  const auto& graph = layout.model.graph();
+  std::vector<std::size_t> regions(graph.node_size(), prefixBlocks ? 1 : 0);
+  if (prefixBlocks) {
+    const auto cut = layout.blockEnds[*prefixBlocks - 1];
+    if (cut == 0 || cut >= regions.size())
+      throw std::invalid_argument("Wan local DiT cut leaves a region empty");
+    std::fill_n(regions.begin(), cut, 0);
+  }
+  return makeStagedEntryPlan(graph, layout.tensorParallel, {stage}, regions,
+                            prefixBlocks ? std::vector<std::size_t>{0, 0} :
+                                           std::vector<std::size_t>{0},
+                            tensorRegions);
+}
+
 } // namespace ndnsf::di::wan
