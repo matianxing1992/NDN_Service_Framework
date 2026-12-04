@@ -217,6 +217,32 @@ BOOST_AUTO_TEST_CASE(Spec259BaseServiceStillRequiresTheServicePermission)
 // A role outside the local registration list is refused in both modes: the mode
 // changes which Controller permission is consulted, not whether the registration
 // binds its own role set.
+BOOST_AUTO_TEST_CASE(Spec259LayoutSwitchKeepsTheServiceGrantAndReplacesRoles)
+{
+  Probe probe("layout-switch");
+  probe.grantServicePermission();
+
+  using Authorization = ServiceProvider::CollaborationAuthorization;
+  std::atomic<int> originalCalls{0};
+  auto original = registerWith(*probe.provider, probe.serviceName,
+                               Authorization::BaseService, originalCalls, {"Old"});
+  probe.provider->dispatchForTest(probe.requesterName, ndn::Name("/request/old"),
+                                  probe.serviceName, "Old", "sel-old");
+  BOOST_REQUIRE(waitForCount(originalCalls, 1));
+  original.close();
+
+  std::atomic<int> replacementCalls{0};
+  auto replacement = registerWith(*probe.provider, probe.serviceName,
+                                  Authorization::BaseService, replacementCalls, {"New"});
+  probe.provider->dispatchForTest(probe.requesterName, ndn::Name("/request/stale"),
+                                  probe.serviceName, "Old", "sel-stale");
+  expectNoHandlerRun(probe, replacementCalls);
+  probe.provider->dispatchForTest(probe.requesterName, ndn::Name("/request/new"),
+                                  probe.serviceName, "New", "sel-new");
+  BOOST_REQUIRE(waitForCount(replacementCalls, 1));
+  BOOST_CHECK_EQUAL(originalCalls.load(), 1);
+}
+
 BOOST_AUTO_TEST_CASE(Spec259UnregisteredRoleIsRefusedInBothModes)
 {
   for (const auto mode : {ServiceProvider::CollaborationAuthorization::ControllerRole,
