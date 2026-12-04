@@ -1407,6 +1407,7 @@ def build(bld):
             'Experiments/recipes/qwen3-0.6b-int4.json',
             'Experiments/recipes/qwen3-4b-q4f16.json',
             'Experiments/recipes/qwen36-27b-fp16-text.json',
+            'Experiments/recipes/qwen4-35b-a3b-source.json',
             'Experiments/recipes/model-tools-py38.txt',
             'Experiments/recipes/README.md',
             'Experiments/TigerCluster/adapters/slurm-apptainer/scripts/stage-qwen-model.py',

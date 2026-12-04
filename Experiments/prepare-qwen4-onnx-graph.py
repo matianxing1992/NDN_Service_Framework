@@ -12,11 +12,12 @@ import shutil
 import onnx
 from onnx import TensorProto as T, helper
 
-from model_assets import contained_file, file_digest, read_json, verify_file
+from model_assets import contained_file, file_digest, read_json, sealed_manifest, verify_file
 
 
 REVISION = "849378c8db0d4537b7c6731738147378729d8920"
 CONFIG_SHA256 = "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba"
+SOURCE_LOCK = Path(__file__).resolve().parent / "recipes/qwen4-35b-a3b-source.json"
 DOMAIN = "ndnsf.qwen4"
 TEXT = "model.language_model."
 PLE_TABLE = TEXT + "layers.1.ple.ple_embedding.ngram_embedding.weight"
@@ -352,7 +353,42 @@ class FullGraph:
         return model, dict(groups=[group], state_pairs=[self.states], layers=len(kinds), mode="full")
 
 
-def export(config, weights, receipt, output, *, ple_rows=FULL_PLE_ROWS):
+def write_json(path, value):
+    path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def file_row(path):
+    return {"path": path.name, "bytes": path.stat().st_size, "sha256": file_digest(path)}
+
+
+def write_official_package(source, output, config, result):
+    lock = read_json(SOURCE_LOCK)
+    files = {"canonicalGraph": result["graph"], "canonicalWeights": result["weights"]}
+    for role, row in lock["metadata"].items():
+        path = contained_file(source, row["path"])
+        shutil.copyfile(path, output / path.name)
+        files[role] = {**row, "path": path.name}
+        verify_file(output, files[role])
+    generation = read_json(output / files["generationConfig"]["path"])
+    recipe = {
+        "assetId": "qwen4-35b-a3b-bf16-text", "recipeVersion": 1,
+        "repository": lock["repository"], "revision": lock["revision"],
+        "license": {"identifier": "Apache-2.0", "repository": lock["repository"],
+                    "revision": lock["revision"], "fileRole": "license"},
+        "toolVersions": {"onnx": onnx.__version__},
+        "transforms": ["pack-locked-safetensors-to-bf16-external-data",
+                       "compile-qwen4-text-full-opset18"],
+        "modelContract": {"sourceLockSha256": file_digest(SOURCE_LOCK), "layers": result["layers"],
+                          "hiddenSize": config["hidden_size"], "vocabularySize": config["vocab_size"],
+                          "eosTokenIds": generation["eos_token_id"]},
+        "files": files,
+    }
+    write_json(output / "graph-receipt.json", result)
+    write_json(output / "asset-recipe.json", recipe)
+    write_json(output / "asset-manifest.json", sealed_manifest(recipe))
+
+
+def export(config, weights, receipt, output, *, ple_rows=FULL_PLE_ROWS, source=None):
     # The compiler uses the sealed initializer table and only links the payload.
     # The native source loader authenticates the actual aggregate bytes before use.
     table_file = verify_file(weights, receipt["files"]["initializerTable"])
@@ -362,6 +398,8 @@ def export(config, weights, receipt, output, *, ple_rows=FULL_PLE_ROWS):
     sidecar = contained_file(weights, SIDE_CAR)
     if sidecar.stat().st_size != weight_row["bytes"]:
         raise ValueError("QWEN4_GRAPH_WEIGHT_FILE_LENGTH")
+    if source is not None:
+        verify_file(weights, weight_row)
     table = onnx.GraphProto.FromString(table_file.read_bytes())
     model, layout = FullGraph(config, table.initializer, weight_row["bytes"], ple_rows).compile()
     output.mkdir(mode=0o700)
@@ -371,14 +409,13 @@ def export(config, weights, receipt, output, *, ple_rows=FULL_PLE_ROWS):
         onnx.save_model(model, graph)
         onnx.checker.check_model(graph)
         layout_path = output / "stack-full.layout.json"
-        layout_path.write_text(json.dumps(layout, indent=2) + "\n")
-
-        def file_row(path):
-            return {"path": path.name, "bytes": path.stat().st_size, "sha256": file_digest(path)}
-
-        return {"graph": file_row(graph), "layout": file_row(layout_path),
-                "layers": layout["layers"], "states": len(layout["state_pairs"][0]),
-                "revision": receipt["revision"], "weights": weight_row}
+        layout_path.write_text(json.dumps(layout, indent=2) + "\n", encoding="utf-8")
+        result = {"graph": file_row(graph), "layout": file_row(layout_path),
+                  "layers": layout["layers"], "states": len(layout["state_pairs"][0]),
+                  "revision": receipt["revision"], "weights": weight_row}
+        if source is not None:
+            write_official_package(source, output, config, result)
+        return result
     except BaseException:
         shutil.rmtree(output)
         raise
@@ -386,19 +423,27 @@ def export(config, weights, receipt, output, *, ple_rows=FULL_PLE_ROWS):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, required=True, help="config.json of the frozen checkpoint")
+    input_group = parser.add_mutually_exclusive_group(required=True)
+    input_group.add_argument("--config", type=Path, help="compile a graph using the frozen config.json")
+    input_group.add_argument("--source", type=Path, help="seal deployment assets from the local frozen snapshot")
     parser.add_argument("--weights", type=Path, required=True, help="packed weights directory")
     parser.add_argument("--weights-receipt", type=Path, required=True, help="receipt from the weight packer")
     parser.add_argument("--output", type=Path, required=True, help="new directory on the weight filesystem")
     args = parser.parse_args()
     try:
-        config = args.config.read_bytes()
-        if hashlib.sha256(config).hexdigest() != CONFIG_SHA256:
-            raise ValueError("QWEN4_GRAPH_CONFIG_DIGEST")
         receipt = read_json(args.weights_receipt)
         if receipt["revision"] != REVISION:
             raise ValueError("QWEN4_GRAPH_SOURCE_REVISION")
-        result = export(json.loads(config)["text_config"], args.weights, receipt, args.output)
+        config_path = args.config
+        if args.source is not None:
+            if receipt.get("sourceLockSha256") != file_digest(SOURCE_LOCK):
+                raise ValueError("QWEN4_GRAPH_SOURCE_LOCK_DIGEST")
+            config_path = verify_file(args.source, read_json(SOURCE_LOCK)["metadata"]["config"])
+        config = config_path.read_bytes()
+        if hashlib.sha256(config).hexdigest() != CONFIG_SHA256:
+            raise ValueError("QWEN4_GRAPH_CONFIG_DIGEST")
+        result = export(json.loads(config)["text_config"], args.weights, receipt, args.output,
+                        source=args.source)
     except (KeyError, OSError, TypeError, ValueError) as error:
         parser.exit(1, f"{error}\n")
     print(json.dumps(result, sort_keys=True))

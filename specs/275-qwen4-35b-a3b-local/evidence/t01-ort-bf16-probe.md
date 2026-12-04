@@ -1580,3 +1580,23 @@ FULL 目录 SHA-256 为 `e37c72b2062e70773eca55412fef73dbbe4cbb612b0dff53915d4dd
 
 封存与部署验证使用缩小权重。本机完整官方 shard 仍为 `0/33`，正式 tokenizer、资产清单、
 以及真实 35B CPU 的 FULL、PP2、EP2 推理仍待验收。
+
+### T01 官方快照与资产封存
+
+从 [Qwen 官方固定修订](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/849378c8db0d4537b7c6731738147378729d8920)
+固定 33 个 LFS 分片的 SHA-256 和文件长度，源文件合计 113,646,722,552 B。已核对索引及部署元数据，
+LFS tokenizer SHA-256 为 `acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e`。
+安装的 `qwen4-35b-a3b-source.json` 与仓库源清单摘要一致，为
+`fe59e6fd78a87cfc47a363cc120f7d1e4f31da2cea29675a82b16febc279f486`。
+
+| 检查 | 结果 | 用时与峰值 |
+| --- | --- | --- |
+| `probe-source-headers.py`，33 个 HTTP Range 文件头经安装版 packer 解析；再由安装版 compiler 生成 ONNX | 1,466 个源张量，1,102 个文本张量，128 个 PLE 分片拼成一表。111,036,131,864 B 文本 sidecar 的范围通过，436,377 B ONNX，40 层、92 组状态。sidecar 只占稀疏结构空间。 | 13.02 s，57,464 KiB RSS |
+| 安装版 `ndnsf-di-tokenize-input --no-special-tokens`，官方示例文本及含字面 `<think>` 的边界 | 普通文本 11 个 ID 与官方一致，解码还原原文。字面控制字符串由兼容 tokenizer 编为 `[220,248068]`，官方聊天用户内容为 `[361,26003,29]`。 | 1.52／1.44 s |
+| 安装版 compiler 资产封存和 C++ catalog，缩小权重与官方 tokenizer | 6 个资产角色通过摘要验证。原生 catalog 绑定 manifest，替换 tokenizer 与错清单摘要均返回指定错误且未留下输出。初次夹具修订不一致由 native 拒绝，修正夹具后发现并修复 `modelContract.vocabularySize` 字段。 | 3.49 s，205,500 KiB RSS |
+| `python -m unittest discover -s tests/python -p test_qwen4_onnx_weights.py` | 两组权重封装测试通过。 | 1.435 s |
+
+实文件缺失的首个边界是本机源快照预检。4 个 worker 从已核对的官方修订下载完整分片；每个分片经长度和
+SHA-256 核对后进入本机缓存。同时启动了等待完整快照的封存流程，依次执行安装版 packer、正式 FULL 图编译和
+原生 catalog。结构探针和资产交接仍未执行真实 35B 推理。原始输入与日志见
+`results/spec275-official-source.y6v4Serv/`，其中稀疏结构 sidecar 不作为运行输入。

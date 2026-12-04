@@ -165,8 +165,12 @@ CPU 词表头使用原始行序的 BF16 `lm_head.weight[vocab,hidden]`。在图�
 失败时清理本次输出，原快照及既有输出继续可用。摘要清单的权威性来自冻结的官方修订，
 安装版加载和推理资格由实际 ONNX graph 与对应角色证明。
 
-`Experiments/prepare-qwen4-onnx-graph.py --config FILE --weights DIR --weights-receipt FILE --output DIR`
-接收固定版本的配置和权重制备回执。`FullGraph` 核对各权重的 dtype、维度和文件范围，
+正式路径使用安装版 `Experiments/recipes/qwen4-35b-a3b-source.json`。它固定索引、33 个分片、配置、
+许可证、上游生成设置及兼容 tokenizer。首次获取的资产进入本机源缓存；模型制备、部署和验收全程使用本机文件。
+
+`Experiments/prepare-qwen4-onnx-graph.py --source DIR --weights DIR --weights-receipt FILE --output DIR`
+接收本机源缓存和权重制备回执。它核对回执中的源清单摘要、配置和权重，再封存本机资产清单及配套 recipe。
+`--config FILE` 可单独执行图编译。`FullGraph` 核对各权重的 dtype、维度和文件范围，
 按 `layer_types`、PLE 层号和 attention 配置生成 FULL 图。每层按专家轴把 gate/up 和 down
 分别绑定为两个无重叠的外置视图，保留共用的 BF16 sidecar。它输出 `stack-full.onnx`、
 `stack-full.layout.json`，并在同一文件系统链接已制备的 sidecar。布局声明 92 组状态输入及
@@ -174,6 +178,8 @@ CPU 词表头使用原始行序的 BF16 `lm_head.weight[vocab,hidden]`。在图�
 shape-independent，shape 分析只读取表的维度。正式资产身份仍由原生 source loader 验证。
 正式 PLE 表固定为 `[160003584,128]`，短表在图制备时拒绝。PLE 分段使用 `248044`，
 正式生成配置从冻结的 `generation_config.json` 绑定停止 token `[248046,248044]`。
+正式两轮 profile 直接传入冻结 token ID。用户文本中形似控制标记的字符串按官方聊天编码转成普通 token，
+生成器在构造模板时显式写入协议标记的 ID，兼容 tokenizer 用于 C++ 解码。
 
 安装工具 `ndnsf-di-qwen4-catalog ASSET-MANIFEST.json GRAPH-RECEIPT.json REQUESTER-PREFIX`
 从与资产 manifest 同目录的 graph、外置权重、layout 和 tokenizer 生成 FULL 目录。

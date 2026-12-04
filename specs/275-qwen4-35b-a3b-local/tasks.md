@@ -5,7 +5,7 @@
 | 任务／详情 | 状态 | 依赖 | 证据与剩余验收 | Updated |
 | --- | --- | --- | --- | --- |
 | [T00 · Toy 合同与两轮会话](#t00--toy-合同与两轮会话) | DONE | — | 40 层 FULL、PP2 cut20、EP2 两轮和逐 epoch 张量对照通过。原生宽测 729 项、定向故障测试 8 项和宿主部署 1,047 项通过。 | 2026-12-04 |
-| [T01 · 冻结物料和 CPU FULL](#t01--冻结物料和-cpu-full) | IN_PROGRESS | T00 | FULL 原生封存入口与部署资产绑定已接通，缩小权重通过安装版 MiniNDN 两轮及全历史对照。完整 BF16 shard 为 0/33，真实索引、tokenizer 清单及实权重验收待完成。 | 2026-12-04 15:45 -06:00 |
+| [T01 · 冻结物料和 CPU FULL](#t01--冻结物料和-cpu-full) | IN_PROGRESS | T00 | 官方索引、tokenizer 和分片摘要清单已核对。真实分片文件头通过全图结构检查，兼容 tokenizer 通过安装版检查。完整 BF16 源正在获取，实权重 CPU 验收待完成。 | 2026-12-04 15:57 -06:00 |
 | [T02 · PP 与会话](#t02--pp-与会话) | NOT_STARTED | T01 | 已核算 cut20 权重并定位会话接续。待以 T00 的同一流程验证 35B 双段。 | 2026-12-04 11:38 -06:00 |
 | [T03 · EP 与全量对照](#t03--ep-与全量对照) | NOT_STARTED | T02 | 已核对 BF16 专家轴和 SUM 端口。待用 T00 的同一契约完成 35B 双 rank 资格和峰值复核。 | 2026-12-04 11:38 -06:00 |
 
@@ -59,6 +59,9 @@
 - [x] 安装版 `ndnsf-di-qwen4-catalog` 封存 FULL V2 目录并交由本机部署生成器，验证
   外置权重超过 4 GiB 的范围、资产清单绑定、端口和状态拒绝边界及实际两轮会话。
   [验证记录](evidence/t01-ort-bf16-probe.md#t01-full-目录封存)
+- [x] 固定官方索引、全部分片摘要和部署元数据。按真实文件头验证 FULL 图的外置权重结构，
+  用官方 tokenizer 和缩小权重验证 `--source` 产物与安装版原生目录入口的交接。
+  [验证记录](evidence/t01-ort-bf16-probe.md#t01-官方快照与资产封存)
 - [ ] 用本机 ORT 1.26.0 的 CPU runner 检查 BF16 外置权重、按需 FP32 展开、PLE gather/EOS、四流
   residual、Gated DeltaNet、QSA 和两份 MoE 部分量；PP 切点载荷必须含 `ple_input_ids`
   与 `position_ids[4,T]`。
