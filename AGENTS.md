@@ -688,6 +688,11 @@ approval again or hide an exception in a special-case branch.
   state for offline verification. Keep authorization, data validation,
   execution state, cancellation and cleanup on their supported paths. Report
   diagnostic measurements and formal timing results with their own run identity.
+  Leave full KV capture and comparison off during iteration and routine
+  regression. If the acceptance criteria require strict KV comparison, run one
+  dedicated short check on the final candidate after ordinary checks pass.
+  Reuse a passing receipt for the same artifact and inputs. Investigate a
+  concrete state discrepancy with a focused check of the affected boundary.
 - Reuse a stable disk workspace per purpose rather than creating a fresh
   model-sized build/staging directory for every retry. When available, prefer
   `python3 scripts/ndnsf-di-workspace.py --root /tmp/ndnsf-di-workspaces-$(id -u) PURPOSE -- COMMAND {workspace}`;

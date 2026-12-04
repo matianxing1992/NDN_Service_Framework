@@ -1982,7 +1982,16 @@ assembleQwenTpEntryTable(const std::filesystem::path& root, const std::string& u
     auto contract = writeQwenTpEntry(root, unitId, entry, source, fileName,
                                      shards.enabled() ? &shards : nullptr);
     // The written file is what the rank will load, so the budget is charged against its size.
-    assembledBytes += readEntryFile(root / contract.relativeGraphPath).size();
+    // Reading the whole file back only to take its length cost a full read per entry; the
+    // filesystem already knows the size of the file that was just written.
+    const auto writtenPath = root / contract.relativeGraphPath;
+    std::error_code sizeError;
+    const auto writtenBytes = std::filesystem::file_size(writtenPath, sizeError);
+    if (sizeError) {
+      throw std::runtime_error("tensor-parallel entry file cannot be sized: " +
+                               writtenPath.string());
+    }
+    assembledBytes += writtenBytes;
     checkBudget(assembledBytes);
     table.push_back(std::move(contract));
   }
