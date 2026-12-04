@@ -1,4 +1,4 @@
-import onnx, struct, sys
+import onnx, struct, sys, random
 LAYER=int(sys.argv[1]) if len(sys.argv)>1 else 0
 from onnx import helper, TensorProto
 H=64;S=4;C=H*S;LOW=16
@@ -8,7 +8,7 @@ nodes=[];inits=[]
 def f(n,shape):
  k=1
  for d in shape:k*=d
- inits.append(helper.make_tensor(n,TensorProto.FLOAT,shape,[0.0]*k));return n
+ inits.append(helper.make_tensor(n,TensorProto.FLOAT,shape,[random.Random(1234+k).uniform(-0.01,0.01) for _ in range(k)]));return n
 def i(n,v):inits.append(helper.make_tensor(n,TensorProto.INT64,[len(v)],v));return n
 def bf(n,shape,words):
  t=onnx.TensorProto();t.name=n;t.data_type=TensorProto.BFLOAT16;t.dims.extend(shape);t.raw_data=b''.join(struct.pack('<H',w) for w in words);inits.append(t);return n
@@ -20,7 +20,7 @@ HEADS=8;KVH=1;HD=8
 aq=f('aq',[2*HEADS*HD*H]);ak=f('ak',[KVH*HD*H]);av=f('av',[KVH*HD*H]);ao=f('ao',[H*HEADS*HD]);aqn=f('aqn',[HD]);akn=f('akn',[HD]);acos=f('acos',[HD]);asin=f('asin',[HD]);ck=f('ck',[0,KVH*HD]);cvv=f('cvv',[0,KVH*HD]);sel=i('sel',[]);cfgA=i('cfgA',[5,H,HEADS,KVH,HD])
 cfgP=i('cfgP',[8,1,H,INTER,EXPERTS,TOPK,0,50]) # unused
 # rank configs
-i('cfgM0',[8,1,H,INTER,EXPERTS,TOPK,0,8]);i('cfgM1',[8,1,H,INTER,EXPERTS,TOPK,8,16]);i('cfgShared',[5,1,H,INTER])
+i('cfgM0',[8,1,H,INTER,EXPERTS,TOPK,0,128]);i('cfgM1',[8,1,H,INTER,EXPERTS,TOPK,128,256]);i('cfgShared',[5,1,H,INTER])
 # pre path function
 def pre(prefix):
  n=[];n.append(helper.make_node('Identity',['hidden'],[f'{prefix}h0']));cur=f'{prefix}h0'
@@ -35,7 +35,7 @@ def pre(prefix):
 # full
 nf=pre('f_'); nf += [helper.make_node('MoeForward',['f_mix2','mr','mgu','md','msg','msu','cfgM','msd','mg'],['f_moe'],domain='ndnsf.qwen4'), helper.make_node('HcExpand',['f_h1','f_moe','f_inj2','cfgE'],['f_out'],domain='ndnsf.qwen4')]
 # rank0
-nr=pre('r_'); nr += [helper.make_node('MoePartial',['r_mix2','mr','mgu','md','cfgM0'],['r_part'],domain='ndnsf.qwen4'), helper.make_node('MoeShared',['r_mix2','msg','msu','msd','mg','cfgShared'],['r_shared'],domain='ndnsf.qwen4')]
+nr=pre('r_'); nr += [helper.make_node('MoeExpertPartial',['r_mix2','mr','mgu','md','cfgM0'],['r_part'],domain='ndnsf.qwen4'), helper.make_node('MoeShared',['r_mix2','msg','msu','msd','mg','cfgShared'],['r_shared'],domain='ndnsf.qwen4')]
 # post graph separately: takes h1, inj2, moe
 # build models helper
 def build(nodes, inputs, outputs, name):
@@ -44,7 +44,7 @@ hidden=helper.make_tensor_value_info('hidden',TensorProto.FLOAT,[1,S,H]); ids=he
 build(nf,[hidden,ids],[helper.make_tensor_value_info('f_out',TensorProto.FLOAT,[1,S,H])],'toy_tp_full')
 build(nr,[hidden,ids],[helper.make_tensor_value_info('r_part',TensorProto.FLOAT,[1,H]),helper.make_tensor_value_info('r_shared',TensorProto.FLOAT,[1,H]),helper.make_tensor_value_info('r_h1',TensorProto.FLOAT,[1,S,H]),helper.make_tensor_value_info('r_inj2',TensorProto.FLOAT,[1,S])],'toy_tp_rank0')
 # rank1: same pre, partial 8..16, shared zero omitted; output part
-nr1=pre('q_'); nr1 += [helper.make_node('MoePartial',['q_mix2','mr','mgu','md','cfgM1'],['q_part'],domain='ndnsf.qwen4')]
+nr1=pre('q_'); nr1 += [helper.make_node('MoeExpertPartial',['q_mix2','mr','mgu','md','cfgM1'],['q_part'],domain='ndnsf.qwen4')]
 build(nr1,[hidden,ids],[helper.make_tensor_value_info('q_part',TensorProto.FLOAT,[1,H])],'toy_tp_rank1')
 # post graph
 pg=[helper.make_node('HcExpand',['h1','moe','inj2','cfgE'],['out'],domain='ndnsf.qwen4')]
