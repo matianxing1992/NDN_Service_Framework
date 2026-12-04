@@ -295,3 +295,12 @@ ORT 1.26 CPU toy 图（1 head/2D、8 keys、block 4、top1）得到 `[0,1,2,3]`�
 `ndnsf.qwen4::QsaProject` 已加入库：hidden/qkWeight/qNorm/kNorm/cos/sin/config
 → query/key。ORT toy 图得到 `query[0]=key[0]=1.41421`，与 native QSA projection
 一致。
+
+## 40 层结构同构 toy 图（2026-12-04）
+
+新增生成器 `tests/fixtures/spec275/generate-qwen4-toy40.py`：40 层、10 full +
+30 linear、PLE 第 1 层、四流 HC、256 experts/top8、cut20 可切、TP 16→8+8 的
+零构造权重 toy 图，共 244 节点、48 initializers。用 ORT 1.26 CPU custom-op
+库实际执行，输出 `[0.5,0.5]`（零权重 HC gate 的默认 sigmoid 0.5），图完整跑通。
+这不是独立数值参考，也没有独立参考/两轮会话；下一步需要给 toy 注入可区分权重
+和参考，并切 PP2/TP2。
