@@ -483,3 +483,15 @@ T01/T02/T03 的参考侧，但尚未与 custom-op 图对齐。
 - maxabs = `4.66e-10`。
 
 因此 HcMix/PLE/MoE 三个组件已与 PyTorch 独立对齐。
+
+## GatedDelta 独立交叉验证（未通过）
+
+用 tiny Qwen4 `Qwen4MoeTextGatedDeltaNet` 的权重、`hidden=[1,64]`、零 conv/recurrent
+状态，对比 PyTorch 单 token 前向与 `ndnsf.qwen4::GatedDelta` ORT 图：
+
+- maxabs = `2.39e-2`，未达到可接受范围；
+- 输出 shape 声明也有差异（custom op 返回 `[64]`，图声明 `[1,64]`），先修正
+  布局后再做数值判断；
+- 保留失败边界，不把 GDN 标为通过。
+
+当前独立对齐：HcMix、PLE、MoE 通过；GDN、Attention/QSA 未通过或未测。
