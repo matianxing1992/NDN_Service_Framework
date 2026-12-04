@@ -170,3 +170,9 @@ custom op KV 两步接续与 PyTorch 一致（y1 3.73e-9，y2 2.10e-9）。
 ### 2026-12-04 40层 stateful 两轮
 
 40 层全状态两步与 PyTorch 一致（2.50e-5 / 1.43e-5）。
+
+
+### 2026-12-04 ONNX state contract
+
+ONNX_SOURCE catalog state mapping 生成 candidate state contracts，4 层 stateful
+catalog 加载测试通过。

@@ -845,3 +845,18 @@ ONNX_SOURCE 支持 SOURCE binding。这是新的 DI 接口工作，尚未实现�
 - 该修改已回退，不能通过简单改绑定标志解决。
 
 因此 stateful ONNX_SOURCE 需要专门的 state 契约推导/角色映射实现。
+
+## ONNX_SOURCE state contract 加载通过（2026-12-04）
+
+在 catalog load 中为 ONNX_SOURCE 增加一步：当 catalog 声明
+`state_inputs/state_outputs` 时，用映射里的图张量名从 inspected graph 生成
+`roleStateInputsByRole/roleStateOutputsByRole`，再走 DECLARED 绑定。
+
+结果：
+
+- 4 层 stateful toy（含 GDN/Attention/PLE 状态）catalog 成功加载；
+- 测试 `RequestCatalogLoadsQwen4StatefulContracts` 通过；
+- fixture：7.3 MB stateful 图 + catalog。
+
+该改动让 catalog state mapping 对 ONNX_SOURCE 生效；40 层 stateful catalog 仍需用
+同一机制验证，MiniNDN 尚未部署。

@@ -2023,6 +2023,21 @@ BOOST_AUTO_TEST_CASE(RequestCatalogLoadsQwen4ToyCatalogFile)
   BOOST_CHECK_EQUAL(loaded.planningCache->candidates.front().roles.front().nodeIndices.size(), 284U);
 }
 
+BOOST_AUTO_TEST_CASE(RequestCatalogLoadsQwen4StatefulContracts)
+{
+  std::ifstream modelFile(ndnsf::test::testFixturePath("spec275/qwen4-toy4-stateful.onnx").string(), std::ios::binary);
+  BOOST_REQUIRE(modelFile.good());
+  NativeCanonicalSource source; source.modelBytes.assign(std::istreambuf_iterator<char>(modelFile), {});
+  std::ifstream catalogFile(ndnsf::test::testFixturePath("spec275/qwen4-toy4-stateful-catalog.json").string());
+  BOOST_REQUIRE(catalogFile.good());
+  NativeAssemblyControl control{std::chrono::steady_clock::now() + std::chrono::seconds(30),
+    [] {}, 16U * 1024 * 1024, 16U * 1024 * 1024};
+  const auto loaded = NativeRequestCatalog::load(nativeCanonicalJson(NativeJson::parse(catalogFile)),
+                                                 source, control);
+  BOOST_REQUIRE(loaded.planningCache);
+  BOOST_CHECK(!loaded.stateMapping.inputs.empty());
+}
+
 BOOST_AUTO_TEST_CASE(NativeRequestRuntimeLoadsPinnedPolicyAndRejectsDrift)
 {
   std::ifstream file(ndnsf::test::testFixturePath("spec182/yolo-semantic-oracle.json").string());

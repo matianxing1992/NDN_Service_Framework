@@ -1657,9 +1657,44 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   // The automatic splitter may return many cuts with different state covers.
   // Preparation binds one state map, so it prepares the first (lowest-transfer)
   // candidate only instead of mixing maps across candidates.
-  const std::vector<NativeSplitCandidate> selectedCandidates =
+  std::vector<NativeSplitCandidate> selectedCandidates =
     route == CatalogRoute::AUTOMATIC && enumerated.size() > 1 ?
       std::vector<NativeSplitCandidate>{enumerated.front()} : enumerated;
+  if (route == CatalogRoute::ONNX_SOURCE &&
+      (!result.stateMapping.inputs.empty() || !result.stateMapping.outputs.empty())) {
+    const auto findContract = [](const std::vector<NativeTensorContract>& contracts,
+                                 const std::string& name) -> const NativeTensorContract* {
+      const auto found = std::find_if(contracts.begin(), contracts.end(),
+        [&] (const auto& contract) { return contract.name == name; });
+      return found == contracts.end() ? nullptr : &*found;
+    };
+    for (auto& candidate : selectedCandidates) {
+      candidate.roleStateInputsByRole.clear();
+      candidate.roleStateOutputsByRole.clear();
+      for (const auto& role : candidate.executionPlan.roles) {
+        for (const auto* side : {&result.stateMapping.inputs, &result.stateMapping.outputs}) {
+          const auto mapped = side->find(role);
+          if (mapped == side->end()) continue;
+          auto& target = side == &result.stateMapping.inputs
+            ? candidate.roleStateInputsByRole[role]
+            : candidate.roleStateOutputsByRole[role];
+          const auto& contracts = side == &result.stateMapping.inputs
+            ? result.model.graph.modelInputs : result.model.graph.modelOutputs;
+          for (const auto& [semantic, names] : mapped->second) {
+            for (const auto& name : names) {
+              const auto* contract = findContract(contracts, name);
+              if (contract == nullptr)
+                throw std::invalid_argument("ONNX_SOURCE state mapping names an unknown tensor: " + name);
+              if (std::none_of(target.begin(), target.end(),
+                    [&] (const auto& item) { return item.name == contract->name; }))
+                target.push_back(*contract);
+            }
+          }
+        }
+      }
+      candidate.candidateDigest = candidate.computedDigest();
+    }
+  }
   preparedCandidates.reserve(selectedCandidates.size());
   for (auto candidate : selectedCandidates) {
     if (route == CatalogRoute::AUTOMATIC) {

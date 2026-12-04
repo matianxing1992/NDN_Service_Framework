@@ -1,0 +1,152 @@
+{
+  "input_format": "JSON",
+  "max_payload_bytes": 32,
+  "model": {
+    "adapter": {
+      "abi": "qwen-native-onnxruntime-cpu-v1",
+      "backends": [
+        "onnxruntime"
+      ],
+      "deterministic_analysis": true,
+      "graph_inspectable": true,
+      "graph_schema_digest": "sha256:7409e114f09edefedd55363b1eec0192cf9abc04fe9b32e3a893ae15e5221c4a",
+      "input_schema_digest": "sha256:e7b1879a1223f4351d680aea54ce63f97b73d85946583b676925a4962f6d0b7b",
+      "model_formats": [
+        "onnx"
+      ],
+      "name": "qwen",
+      "options_schema_digest": "sha256:0e4a7697ea036c97a78d903d04916ccfc2e827ff1696684c90d9fc7b194c0b31",
+      "precisions": [
+        "float32"
+      ],
+      "result_schema_digest": "sha256:e59a6a3ffa2987f23a8237d377a056d869a8bfef6d7de517c93adb658c51e4df",
+      "split_schema_digest": "sha256:a9c85698b3e9910797580edd576cb657ee0ea7d80f6a628579b105ad359713de",
+      "splittable": true,
+      "state_digest": "sha256:6e7b3c963a0d3921b2ad79b0659bc0180afcd061de1931885c5dc46f549f4f00",
+      "state_schema_digest": "sha256:85be7319532a80fbac1c5e3e8d8e92d4252b4713234260bb329dbfc101d263e5",
+      "tasks": [
+        "text-generation"
+      ],
+      "version": "1"
+    },
+    "content_digest": "sha256:26ca225e7fac82e639c23ddc6b742e6ea2c2fa1587689dd573e29512f957425c",
+    "graph_digest": "sha256:0d4fb18c03df3441164f3e371f6f5a304ce73a7ff8b1aebd9aa0c6a501798ff0",
+    "model_format": "onnx",
+    "model_name": "qwen4-toy4-stateful",
+    "precision": "float32",
+    "semantics_digest": "sha256:45e47f88bf9813af4da5ff07deafd7398d78f28ca5ea994501e5a6d2864d4924",
+    "source_revision": "toy"
+  },
+  "recipe": {
+    "artifact_profile_digest": "sha256:148de9c5a7a44d19e56cd9ae1a554bf67847afb0c58f6e12fa29ac7ddfca9940",
+    "assembler_descriptor_digest": "sha256:ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
+    "backend_abi": "fixture-abi",
+    "precision": "float32",
+    "quantization": "none",
+    "layout": "NCHW",
+    "padding": "none",
+    "protection_epoch": "e",
+    "max_source_bytes": 16777216,
+    "max_assembled_bytes": 16777216,
+    "max_nodes": 512
+  },
+  "schema": "ndnsf-di-native-request-catalog-v1",
+  "splitter": {
+    "kind": "ONNX_SOURCE",
+    "selection_mode": "full",
+    "roles": [
+      "FullModel"
+    ],
+    "input_ingress_role": "FullModel",
+    "result_egress_role": "FullModel"
+  },
+  "state_inputs": {
+    "FullModel": {
+      "h0": [
+        "h0"
+      ],
+      "ids": [
+        "ids"
+      ],
+      "ctx": [
+        "ctx"
+      ],
+      "l0_gcs": [
+        "l0_gcs"
+      ],
+      "l0_grs": [
+        "l0_grs"
+      ],
+      "l1_pcs": [
+        "l1_pcs"
+      ],
+      "l1_gcs": [
+        "l1_gcs"
+      ],
+      "l1_grs": [
+        "l1_grs"
+      ],
+      "l2_gcs": [
+        "l2_gcs"
+      ],
+      "l2_grs": [
+        "l2_grs"
+      ],
+      "l3_sel": [
+        "l3_sel"
+      ],
+      "l3_ck": [
+        "l3_ck"
+      ],
+      "l3_cv": [
+        "l3_cv"
+      ]
+    }
+  },
+  "state_outputs": {
+    "FullModel": {
+      "y": [
+        "y"
+      ],
+      "ctx_next": [
+        "ctx_next"
+      ],
+      "l0_gcs2": [
+        "l0_gcs2"
+      ],
+      "l0_grs2": [
+        "l0_grs2"
+      ],
+      "l1_pcs2": [
+        "l1_pcs2"
+      ],
+      "l1_gcs2": [
+        "l1_gcs2"
+      ],
+      "l1_grs2": [
+        "l1_grs2"
+      ],
+      "l2_gcs2": [
+        "l2_gcs2"
+      ],
+      "l2_grs2": [
+        "l2_grs2"
+      ],
+      "l3_ck2": [
+        "l3_ck2"
+      ],
+      "l3_cv2": [
+        "l3_cv2"
+      ]
+    }
+  },
+  "source": {
+    "data_name": "/fixture/qwen4-toy4-stateful",
+    "digest": "sha256:26ca225e7fac82e639c23ddc6b742e6ea2c2fa1587689dd573e29512f957425c",
+    "model_manifest_digest": "sha256:fc27547d53b7319b69707f9a3d2ca84ff02e1c33be2d7368a6629f9df18b4a7f",
+    "canonical_graph_digest": "sha256:7d089734c7cfa29701a01162426efd78b2ea8f5407c90df348b4e32c19d99136"
+  },
+  "publication": {
+    "artifact_root": "/fixture/artifacts"
+  }
+}
