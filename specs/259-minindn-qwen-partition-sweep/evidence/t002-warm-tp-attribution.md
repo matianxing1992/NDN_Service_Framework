@@ -7184,3 +7184,126 @@ boost::asio::post(face.getIoContext(), [batch = packets, ...] { ... });
 可回收约 10–17% 的 CPU，对应墙钟改善需实测。
 
 **本轮未改产品代码。**
+
+## 两个候选方案都不可行（本轮，深入代码后否定）
+
+上一轮提出两条优化 partial 发布路径的方案。本轮逐条核实后**都不可行**。
+
+### 方案 2（单包改 post）：已被历史实验否定
+
+`ServiceProvider.cpp:1452-1459` 的单包分支直接调用 `putMeasuredDataOnFace`，
+多包分支用 `boost::asio::post` 合并。看似把单包也放进 post 即可合并 —— 但
+本文件此前已记录过这次失败（`08-face-piggyback-quiet`）：
+
+> 试验将 2-ahead 预取启动闭包暂存并搭车下一次 `publishOutput` 共用同一次
+> `boost::asio::post`。实测将单包 `Face::put` 放入外层 `post` 会把关键 Data 的真实发送
+> 推迟至预取启动之后，导致根包排队升至 `3.195 / 3.004 ms`、解码发布至 ready
+> P50/P95 升至 `10.121 / 28.251 ms`、四轮退化至 **129.847 s**。已完整回退。
+
+**退化比基线还差 22%。** 因此该方向不可重复尝试。
+
+### 方案 1（合并同一步的多个 edge）：实际每步只有 1 个 edge
+
+`ProviderRoleWorker.cpp:2284` 的结构：
+
+```cpp
+const auto stepEdges = outputsByStep.find(step.stepId);
+const auto& outputEdges = ...;
+for (const auto edgeIndex : outputEdges) {
+  const auto& edge = item.role.outputs[edgeIndex];
+  ...
+  item.io->publishOutput(item.sessionId, edge, stripped);
+```
+
+虽然循环存在，但按 Qwen TP 的 step 结构：
+
+| 子图 | 输出 edge |
+| --- | --- |
+| ATTN | 1（O partial） |
+| MLP | 1（down partial） |
+| SUM | 0（远程无输出） |
+
+**每步只有 1 个 edge，`outputEdges.size() == 1`，不存在可合并的批量。**
+
+### 因此 14–22% 的 epoll 开销不能通过"减少 post 次数"消除
+
+perf 显示的 `Face::put → epoll_ctl → native_write_msr` 是**每次发布一次的固定成本**，
+而发布次数由 TP 的通信结构决定（每层 2 次 × 28 层 × 128 token），不是实现缺陷。
+
+### 这改变了优化方向的性质
+
+要减少这部分开销，只有两条路：
+
+1. **减少发布次数** —— 合并多个 token 或多次交接为一次发布，但这会改变数据流语义
+   （对端要等更大粒度才拿到输入）；
+2. **降低每次发布的成本** —— 即绕开 `epoll_ctl` 的 MSR 写入。
+
+第 2 条值得核实：`native_write_msr` 是 VM 时钟事件，若 `epoll_ctl` 的调用模式可以避免
+（例如只在 fd 状态真正变化时调用），则能省下这部分。**这需要读 ndn-cxx 的 Face 发送实现，
+确认是否有可复用的接口避开每次 put 的 epoll_ctl。**
+
+**本轮未改产品代码。**
+
+## 为什么"把单包放入外层 post"必然更差（本轮读 ndn-cxx 源码确认）
+
+上一轮记录过 `08-face-piggyback-quiet` 把单包 `Face::put` 放进外层 `post` 后退化到 129.847 s。
+本轮读源码，找到了机制层面的原因，而不只是"实测更差"。
+
+### ndn-cxx 的 `Face::put` 本身已经是一次 post
+
+`ndn-cxx/face.cpp:186-193`：
+
+```cpp
+void
+Face::put(const Data& data)
+{
+  boost::asio::post(m_ioCtx, [data, w = m_impl->weak_from_this()] {
+    if (auto impl = w.lock(); impl != nullptr) {
+      impl->putData(data);
+    }
+  });
+}
+```
+
+**每一次 `Face::put` 就是一次 `boost::asio::post`，即一次 io_context 唤醒、一次
+`epoll_ctl`。**
+
+### 完整调用链
+
+```
+ProviderRoleWorker::publishOutput
+  → ServiceProvider::enqueueDataOnFace（单包分支直发）
+    → putMeasuredDataOnFace → face.put(packet)
+      → boost::asio::post(m_ioCtx, ...)        ← 唤醒 #1
+        → Face::Impl::putData
+          → satisfyPendingInterests
+          → ensureConnected
+          → m_transport->send(...)
+```
+
+### 因此
+
+| 做法 | 唤醒次数 |
+| --- | ---: |
+| 单包直发（现状） | **1** |
+| 单包放进外层 `post` | **2** |
+
+`enqueueDataOnFace` 的多包分支之所以有效，是因为它把 N 个包合并到 **1 次** post，
+但内部每个 `face.put` 仍各自 post —— 也就是说合并只省了外层那一次，
+**真正的 N 次 io_context 唤醒并没有被消除**。
+
+这与历史实测吻合：搭车改动让单包从 1 次变成 2 次唤醒，于是退化 22%。
+
+### 结论：这条路径已经到边界
+
+**在 ndn-cxx 的 `Face` 公开接口内，无法把多个 `put` 合并成一次 io_context 唤醒** ——
+`put` 自己就 post。要真正合并，只能：
+
+1. 改用 `Face::getIoContext()` 直接投递一个批量发送闭包，在闭包内调用
+   transport 层（但这绕过了 `Face` 的封装，属于修改外部依赖的使用方式）；
+2. 或者接受每次发布一次唤醒，从**减少发布次数**入手。
+
+两者都超出"最小改动"的范围。**本轮的贡献是把这条路探到底并说明它为什么到此为止**，
+避免后续再重复尝试同一个方向。
+
+**本轮未改产品代码。**
