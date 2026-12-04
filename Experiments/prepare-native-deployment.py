@@ -1673,30 +1673,16 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
             initializer_file=str(assets["canonicalWeights"]),
             initializer_bytes=weight_row["bytes"],
             initializer_digest="sha256:" + weight_row["sha256"])
-    # Material bundling policy, when the catalog declares one.
-    #
-    # The intent was to carry `prepared-role-v1` through: it publishes one object
-    # per prepared role (plus metadata), while the fallback publishes one object
-    # per graph node, which can exceed the bounded object count on a whole-region
-    # layout. Measured against the inputs this repository actually ships, that
-    # branch has never executed: `fixtures/native-deployment/qwen06b-catalog.json`
-    # has no `publication` key, and neither did it at `bc8d4fa1c`. So every Qwen
-    # deployment — including the TP one — takes the per-graph-node fallback.
-    #
-    # This is recorded rather than silently "fixed": an earlier form indexed
-    # `catalog["publication"]` directly and raised KeyError for every deployment
-    # using the checked-in catalog, which means the intended policy was never in
-    # effect and no run has validated it. If a future catalog sets the field it is
-    # carried through unchanged; until then the comment states what happens.
+    # Carry forward options declared by the catalog. Older catalogs omit this object.
+    declared_publication = catalog.get("publication", {})
     publication = {
         "artifact_root": identities["requester"] + "/model-artifacts/" + graph_row["sha256"],
         "package_manifest_digest": package_digest,
         "max_publication_bytes": catalog["recipe"]["max_source_bytes"] +
             catalog["recipe"]["max_assembled_bytes"] + profile["budgets"]["publicationMarginBytes"]}
-    if "material_bundle_policy" in catalog.get("publication", {}):
-        publication["material_bundle_policy"] = catalog["publication"]["material_bundle_policy"]
-    if "stored_part_material_bytes" in catalog["publication"]:
-        publication["stored_part_material_bytes"] = catalog["publication"]["stored_part_material_bytes"]
+    for key in ("material_bundle_policy", "stored_part_material_bytes"):
+        if key in declared_publication:
+            publication[key] = declared_publication[key]
     catalog["publication"] = publication
     # Slurm stores the frozen deployment under evidence; that tree must stay read-only.
     output_root = root / ("outputs" if placement is not None else "evidence")
@@ -1933,7 +1919,7 @@ def main(argv=None):
     parser.add_argument("--benchmark-turns", type=Path,
                         help="use a pinned workload with a built-in local model profile")
     parser.add_argument("--provider-cpus", type=int,
-                        help="CPU count per Provider for a built-in local MiniNDN profile")
+                        help="CPU count per Provider in a local MiniNDN profile")
     parser.add_argument("--tensor-rank-weights", type=int, nargs=2, metavar=("RANK0", "RANK1"),
                         help="relative shard sizes for the two-rank local Qwen TP profile")
     tensor_projection = parser.add_mutually_exclusive_group()
@@ -1980,8 +1966,8 @@ def main(argv=None):
         if args.benchmark_turns is not None and (args.profile is None or placement is not None):
             raise ValueError("DEPLOYMENT_BENCHMARK_TURNS_REQUIRES_LOCAL_BUILTIN_PROFILE")
         if args.provider_cpus is not None:
-            if args.profile is None or placement is not None:
-                raise ValueError("DEPLOYMENT_PROVIDER_CPUS_REQUIRES_LOCAL_BUILTIN_PROFILE")
+            if (args.profile is None and args.local_profile_file is None) or placement is not None:
+                raise ValueError("DEPLOYMENT_PROVIDER_CPUS_REQUIRES_LOCAL_MININDN_PROFILE")
             if args.provider_cpus <= 0:
                 raise ValueError("DEPLOYMENT_PROVIDER_CPUS_MUST_BE_POSITIVE")
         if args.tensor_rank_weights is not None:
@@ -2036,6 +2022,8 @@ def main(argv=None):
         elif args.local_profile_file is not None:
             (profile, recipe, catalog, generation_options, roles,
              local_projection) = load_local_profile(args.local_profile_file)
+            if args.provider_cpus is not None and local_projection["platform"] != "minindn":
+                raise ValueError("DEPLOYMENT_PROVIDER_CPUS_REQUIRES_LOCAL_MININDN_PROFILE")
             if single_node:
                 local_projection = apply_slurm_single_node_projection(local_projection, placement)
             layout = None
