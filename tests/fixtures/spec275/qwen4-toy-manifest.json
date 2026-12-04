@@ -55,7 +55,6 @@
   },
   "vocab_size": 256,
   "cut": 20,
-  "tp_width": 16,
   "tp_split": [
     8,
     8
@@ -69,5 +68,10 @@
     "planning_graph_digest": "sha256:e41697fcc01b81a21e4854e2fc462bf42437f9329ae74b8f210bb8e314ac952d"
   },
   "onnx_fixture": "tests/fixtures/spec275/qwen4-toy40.onnx",
-  "artifact_sha256": "sha256:b642e3a49577513399460cbab1d5a4c8ec7f6f22bb551d0ed924fb32a1a73091"
+  "artifact_sha256": "sha256:b642e3a49577513399460cbab1d5a4c8ec7f6f22bb551d0ed924fb32a1a73091",
+  "ep_elements": 256,
+  "ep_split": [
+    128,
+    128
+  ]
 }

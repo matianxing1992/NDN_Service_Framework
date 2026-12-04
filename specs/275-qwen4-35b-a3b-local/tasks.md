@@ -4,22 +4,22 @@
 
 | 任务／详情 | 状态 | 依赖 | 证据与剩余验收 | Updated |
 | --- | --- | --- | --- | --- |
-| [T00 · Toy 合同与两轮会话](#t00--toy-合同与两轮会话) | IN_PROGRESS | — | 40 层同构 toy 图、PP cut20、TP 单层/40 层结构循环已跑通；待独立参考、NDNSF-DI 角色计划和 MiniNDN。 | 2026-12-04 05:48 -06:00 |
+| [T00 · Toy 合同与两轮会话](#t00--toy-合同与两轮会话) | IN_PROGRESS | — | 40 层同构 toy 图、PP cut20、EP 单层/40 层结构循环已跑通；待独立参考、NDNSF-DI 角色计划和 MiniNDN。 | 2026-12-04 05:48 -06:00 |
 | [T01 · 冻结物料和 CPU FULL](#t01--冻结物料和-cpu-full) | BLOCKED | T00 | 33 个 BF16 shard 已下载并通过 SHA256 校验；完整 PyTorch 前向已取得 logits/80.6 GB RSS；待 Toy 合同、ONNX 工件和 FULL 候选验收。 | 2026-12-04 06:02 -06:00 |
 | [T02 · PP 与会话](#t02--pp-与会话) | BLOCKED | T01 | 已核算 cut20 两段权重并定位现有会话接续；待 T01 工件和安装版双段验证。 | 2026-12-04 03:09 -06:00 |
-| [T03 · TP 与全量对照](#t03--tp-与全量对照) | BLOCKED | T02 | 已核对 BF16 专家切片轴和 SUM 端口；待实际双 rank 贡献、状态和峰值。 | 2026-12-04 03:09 -06:00 |
+| [T03 · EP 与全量对照](#t03--tp-与全量对照) | BLOCKED | T02 | 已核对 BF16 专家切片轴和 SUM 端口；待实际双 rank 贡献、状态和峰值。 | 2026-12-04 03:09 -06:00 |
 
 ### T00 · Toy 合同与两轮会话
 
 - [ ] 按 [toy 形状](contracts/execution.md#qwen4-toy-形状)建立 **40 层同构**、
   hidden 64、256 experts/top-8、词表 256、PLE 1,024 行的构造权重和 tiny 独立参考；
-  层类型、PLE 层、四流 HC、PP cut20 和 TP 8+8 与 35B 相同，只缩小规模；只复用
+  层类型、PLE 层、四流 HC、PP cut20 和 EP 128+128 与 35B 相同，只缩小规模；只复用
   `qwen4` C++ helper，不引入第二个推理后端。
-- [ ] 用同一 entry/custom-op domain 跑 FULL、PP2 cut20、TP2 16→8+8；每布局两轮
+- [ ] 用同一 entry/custom-op domain 跑 FULL、PP2 cut20、EP2 256→128+128；每布局两轮
   用户请求，每轮 prefill + 2 decode；FULL 全历史重放作为唯一参考。
-- [ ] 覆盖负例：错 PLE 行/shard、缺/重复 TP rank partial、缺 GDN conv/recurrent
+- [ ] 覆盖负例：错 PLE 行/shard、缺/重复 EP rank partial、缺 GDN conv/recurrent
   状态、QSA 空 block/尾部、错 PP cut/M-RoPE 轴、两轮 lineage 错误。
-- 通过标准：FULL/PP2/TP2 的 token/logits/状态一致，两轮重放一致，自然退出；
+- 通过标准：FULL/PP2/EP2 的 token/logits/状态一致，两轮重放一致，自然退出；
   toy 通过才允许进入 T01 的 35B 物料。Toy 结果不作为 SC-1/2/3 全量证据。
 
 ### T01 · 冻结物料和 CPU FULL
@@ -46,15 +46,15 @@
 - 设计绑定见 [FULL 与 PP2](contracts/execution.md#full-与-pp2)。验收使用 C++ 检查和
   `tests/minindn/` 中新增的宿主编排，复用现有 installed cluster 入口。
 
-### T03 · TP 与全量对照
+### T03 · EP 与全量对照
 
-- [ ] 在一个维护中的 CPU 计划里绑定 TP2 的 40 层 rank 范围、物料和细粒度依赖。鉴别每轮每层每 rank
+- [ ] 在一个维护中的 CPU 计划里绑定 EP2 的 40 层 rank 范围、物料和细粒度依赖。鉴别每轮每层每 rank
   的 typed partial 与目标 SUM。用原生夹具证明共享专家和残差单次相加、cache lease 回收，以及错 rank、
   缺贡献、BF16 权重范围错位、状态错 lineage 等错误具体失败。
-- [ ] 本机 MiniNDN 按冻结的两轮前缀和同一总线程预算跑真实 TP2，与 T01／T02 同口径比较。
+- [ ] 本机 MiniNDN 按冻结的两轮前缀和同一总线程预算跑真实 EP2，与 T01／T02 同口径比较。
   在相同安装候选回归 Qwen3 dense 的 PP／TP 及 Wan。按整组内存预算验收，记录耗时、NVMe、wait 和
   网络字节。分开保存正确性和正式计时，检查正常退出及无缓存越界。
-- 设计绑定见 [TP2](contracts/execution.md#tp2)和 [验收](spec.md#验收)。跨角色 SUM 与 request
+- 设计绑定见 [EP2](contracts/execution.md#ep2)和 [验收](spec.md#验收)。跨角色 SUM 与 request
   状态的统计和检查均绑定原生生产路径。
 
 ## 本轮审查记录
@@ -138,7 +138,7 @@ initializer payload invalid；需处理空/BF16 initializer。
 ### 2026-12-04 toy PP2 计划
 
 加入 cut Identity + value_info 后，ONNX_SOURCE component 模式成功加载 Prefix/Suffix
-两角色；TP2 仍被自定义算子 two-rank 布局阻塞。
+两角色；EP2 设计已改为专家并行，仍待实现 expert-range partial/role plan。
 
 
 ### 2026-12-04 toy catalog 文件
@@ -176,3 +176,9 @@ custom op KV 两步接续与 PyTorch 一致（y1 3.73e-9，y2 2.10e-9）。
 
 ONNX_SOURCE catalog state mapping 生成 candidate state contracts，4 层 stateful
 catalog 加载测试通过。
+
+
+### 2026-12-04 布局设计修正
+
+TP2 改为 EP2（expert parallel），rank 专家范围 [0,128)/[128,256)；不再要求
+tensor_parallel ONNX 布局。实现仍需 expert-range partial/role plan。

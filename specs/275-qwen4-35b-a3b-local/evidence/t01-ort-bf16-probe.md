@@ -906,3 +906,27 @@ state-root/OpenSSL 问题未执行。profile 标记 `DRAFT_NOT_RUNNABLE`，不�
 - D4（QSA RoPE 约定）：接受为待验证；需读 mrope 并与参考对照。
 - D5（全掩码 softmax 除零）：接受，需显式报错。
 - D7（external file 64 与 PLE 128 shard）：接受为制备前待解决。
+
+## 设计修正：Qwen4 toy 用 EP2，不再要求 TP2（2026-12-04）
+
+检查 DSV4.1F 路径后确认：
+
+- `specs/272-deepseek-v41-flash-1017/evidence/scope-decision-ab.md` 明确 "EP：384 routed/
+  top-6 的动态 all-to-all；TP 不是 MoE 的正确工具"；
+- 但 Spec 272 同时声明角色内 TP/EP 不在该 Spec 实现；
+- Spec 275 原文把 "256 routed experts" 的 MoE 扩展写成 TP2，并要求每层切
+  routed expert 的 512-wide 中间通道；这与 DSV4.1F 的 EP 结论相反，也是
+  `tensor_parallel` inspector 拒绝 `HcMix` 的根源。
+
+已把 Spec 275 文档统一为 **EP2**：
+
+- rank0 拥有 experts `[0,128)`，rank1 拥有 `[128,256)`；
+- 同一 top-8 路由，各 rank 只计算本 rank 专家，未拥有专家的贡献为零；
+- PLE/HC/attention/router 复制，shared expert 只加一次；
+- 每层 `TENSOR_PARTIAL[T,2048]` + SUM；
+- 不再要求 `tensor_parallel` ONNX 布局；旧的 `tensor_parallel` 被 V3 角色计划 +
+  专家范围 partial 取代。
+
+这不是放宽验收：SC-3 仍要求 40 层、两轮、FULL 同权重逐步匹配；只是把布局从
+错误的 TP 改为与模型和 DSV4.1F 一致的 EP。实现层仍需新增 expert-range partial
+（现有 `MoePartial` 是 intermediate channel 范围，不能直接当 EP 用）。

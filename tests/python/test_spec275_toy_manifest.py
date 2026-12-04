@@ -27,7 +27,7 @@ class Qwen4ToyManifestTest(unittest.TestCase):
         moe = self.manifest["moe"]
         self.assertEqual((moe["experts"], moe["top_k"]), (256, 8))
         self.assertEqual(self.manifest["cut"], 20)
-        self.assertEqual(self.manifest["tp_split"], [8, 8])
+        self.assertEqual(self.manifest["ep_split"], [128, 128])
 
     def test_custom_op_identity(self):
         self.assertEqual(self.manifest["custom_op_domain"], "ndnsf.qwen4")
