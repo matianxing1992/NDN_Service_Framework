@@ -565,3 +565,16 @@ key 归一化接口仍需按 PyTorch 分工调整。
 PyTorch indexer 只对 query 做 q norm + RoPE；raw key 不 norm、不 RoPE，k norm 和
 block 起点 RoPE 放到 selection。`qwen4QsaProject` 已改为只处理 query，raw key
 直接输出；native 期望 key 从 1.4142 改为 1.0。`onnx-source` 重新构建并通过。
+
+## 整层 Qwen4 GDN decoder 对比（2026-12-04）
+
+用 tiny Qwen4 `Qwen4MoeTextDecoderLayer`（layer0，GDN + HC + MoE）的真实权重和
+`hidden=[1,4,64]`，组装 custom-op 图：
+
+`HcMix → GatedDelta → HcExpand → HcMix → MoeForward → HcExpand`
+
+对比 PyTorch 整层输出：
+
+- **maxabs = 3.49e-10**，通过。
+
+这是首个“整层（HC+GDN+MoE）独立对齐”的结果，不再只是单 op 对比。
