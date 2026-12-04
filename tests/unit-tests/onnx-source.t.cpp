@@ -1143,6 +1143,15 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
   BOOST_CHECK(conv.state == expectedState);
   BOOST_CHECK_THROW(qwen4::qwen4PleShortConv({1.0F}, 2, 1, {1, 1, 1, 1},
                                               std::vector<float>(9, 0)), std::invalid_argument);
+  const auto normed = qwen4::qwen4PleRmsNorm({3.0F, 4.0F}, 1, 1, 2, 0.0F, {1.0F, 1.0F});
+  BOOST_CHECK_CLOSE(normed.at(0), 0.8485281374F, 0.0001);
+  BOOST_CHECK_CLOSE(normed.at(1), 1.1313708499F, 0.0001);
+  const auto gated = qwen4::qwen4PleGateValue({3.0F, 4.0F}, {3.0F, 4.0F}, {10.0F, 10.0F},
+                                               1, 1, 2);
+  BOOST_CHECK_CLOSE(gated.at(0), 9.8529106665F, 0.0001);
+  BOOST_CHECK_CLOSE(gated.at(1), 9.8529106665F, 0.0001);
+  BOOST_CHECK_THROW(qwen4::qwen4PleGateValue({3.0F}, {3.0F, 4.0F}, {10.0F, 10.0F}, 1, 1, 2),
+                    std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_CASE(ExternalBf16RowsRequireCastBeforeCpuMatMul)

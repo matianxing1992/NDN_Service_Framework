@@ -199,4 +199,60 @@ qwen4PleShortConv(const std::vector<float>& input, std::int64_t tokens,
   return result;
 }
 
+std::vector<float>
+qwen4PleRmsNorm(const std::vector<float>& input, std::int64_t tokens,
+                std::int64_t groups, std::int64_t groupSize, float epsilon,
+                const std::vector<float>& weight)
+{
+  if (tokens <= 0 || groups <= 0 || groupSize <= 0 || epsilon < 0 ||
+      groups > std::numeric_limits<std::int64_t>::max() / groupSize ||
+      input.size() != static_cast<std::size_t>(tokens * groups * groupSize) ||
+      weight.size() != static_cast<std::size_t>(groups * groupSize))
+    throw std::invalid_argument("QWEN4_PLE_RMS");
+  std::vector<float> output(input.size());
+  for (std::int64_t token = 0; token < tokens; ++token) {
+    for (std::int64_t group = 0; group < groups; ++group) {
+      const auto base = static_cast<std::size_t>((token * groups + group) * groupSize);
+      double sum = 0;
+      for (std::int64_t index = 0; index < groupSize; ++index)
+        sum += static_cast<double>(input[base + index]) * input[base + index];
+      const auto scale = static_cast<float>(1.0 / std::sqrt(sum / groupSize + epsilon));
+      for (std::int64_t index = 0; index < groupSize; ++index)
+        output[base + index] = input[base + index] * scale *
+                               weight[static_cast<std::size_t>(group * groupSize + index)];
+    }
+  }
+  return output;
+}
+
+std::vector<float>
+qwen4PleGateValue(const std::vector<float>& key, const std::vector<float>& query,
+                  const std::vector<float>& value, std::int64_t tokens,
+                  std::int64_t streams, std::int64_t hidden)
+{
+  if (tokens <= 0 || streams <= 0 || hidden <= 0 ||
+      streams > std::numeric_limits<std::int64_t>::max() / hidden ||
+      key.size() != static_cast<std::size_t>(tokens * streams * hidden) ||
+      query.size() != key.size() ||
+      value.size() != static_cast<std::size_t>(tokens * hidden))
+    throw std::invalid_argument("QWEN4_PLE_GATE");
+  std::vector<float> output(key.size());
+  for (std::int64_t token = 0; token < tokens; ++token) {
+    for (std::int64_t stream = 0; stream < streams; ++stream) {
+      const auto base = static_cast<std::size_t>((token * streams + stream) * hidden);
+      double dot = 0;
+      for (std::int64_t index = 0; index < hidden; ++index)
+        dot += static_cast<double>(key[base + index]) * query[base + index];
+      const auto scaled = static_cast<float>(dot / std::sqrt(static_cast<double>(hidden)));
+      const auto magnitude = std::sqrt(std::abs(scaled));
+      const auto gate = std::copysign(magnitude, scaled);
+      const auto sigmoid = 1.0F / (1.0F + std::exp(-gate));
+      for (std::int64_t index = 0; index < hidden; ++index)
+        output[base + index] =
+          sigmoid * value[static_cast<std::size_t>(token * hidden + index)];
+    }
+  }
+  return output;
+}
+
 } // namespace ndnsf::di::qwen4

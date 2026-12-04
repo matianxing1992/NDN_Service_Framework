@@ -62,6 +62,18 @@ qwen4PleShortConv(const std::vector<float>& input, std::int64_t tokens,
                   std::int64_t channels, const std::vector<float>& weight,
                   const std::vector<float>& state);
 
+/** Grouped RMSNorm used by the PLE key/query/conv projections. */
+std::vector<float>
+qwen4PleRmsNorm(const std::vector<float>& input, std::int64_t tokens,
+                std::int64_t groups, std::int64_t groupSize, float epsilon,
+                const std::vector<float>& weight);
+
+/** Key/query gated value with shape [tokens, streams, hidden]. */
+std::vector<float>
+qwen4PleGateValue(const std::vector<float>& key, const std::vector<float>& query,
+                  const std::vector<float>& value, std::int64_t tokens,
+                  std::int64_t streams, std::int64_t hidden);
+
 } // namespace ndnsf::di::qwen4
 
 #endif
