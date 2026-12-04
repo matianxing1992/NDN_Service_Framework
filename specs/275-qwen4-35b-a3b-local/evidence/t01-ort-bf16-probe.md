@@ -1693,6 +1693,11 @@ Toy 部署使用源资产的官方停止 ID。Toy 回放要求停止 ID 落在�
 这些数值只用于检验计时链路及测试资源配额。正式计时用固定 35B 权重另行执行，日志与收据在
 `results/spec275-official-source.y6v4Serv/cpu-placement-quiet/`。
 
+缩小权重的 EP2 常规计时运行在清理前核对 Requester 实际输出。两轮分别生成 `[238,236,60]` 和
+`[156,241,236]`，与 C++ FULL 全历史重放逐 token 一致。更改单独参考文件的第二轮末 token 后，检查
+在指定轮次拒绝并保留本次运行目录。恢复正确参考后复用同一运行结果完成对照和清理，未重跑推理。
+收据在 `generated-token-timing-smoke/` 与 `generated-token-timing-negative/`，正式计时复用该检查。
+
 以两侧原生收据按 epoch 和 Data 名称核对收发后，每轮 FULL 的跨 Provider 对象为 0；PP2 有 12 个 cut
 对象共 23,895 wire bytes、3 个反向反馈对象共 4,880 wire bytes；EP2 有 8 个 ingress 对象共 17,674
 wire bytes，以及双向各 160 个部分量对象、各 304,964 wire bytes。这些数字覆盖已准入的对象，
