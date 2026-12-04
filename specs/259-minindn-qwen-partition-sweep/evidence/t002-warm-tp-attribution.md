@@ -7486,3 +7486,112 @@ perf 的调用图被内联打平 —— `_M_construct` 的上层只剩它自己�
 `perf record --call-graph dwarf` 或 `-m8`, 以获取未被内联截断的调用者信息。
 
 **本轮未改产品代码。**
+
+## dwarf 调用栈定位到具体函数（本轮，突破上轮的内联困境）
+
+上一轮用帧指针采样时 `_M_construct` 的上层被内联打平，只剩一个无法解析的地址。
+本轮改用 `perf record --call-graph dwarf,65528` 重采（测量 wall 102.545 s，样本 95 MB）。
+
+### 解析出的完整调用栈
+
+```
+ProviderRoleWorker::executePreparation
+  → tryLoadNativeCanonicalOnnxRoleFromCache
+    → qwen::configureQwenTpRankSpec
+      → qwen::assembleQwenTpEntryTable
+        → std::string::_M_construct<__gnu_cxx::__normal_iterator<
+            unsigned char const*, std::vector<unsigned char>>>     13.51%
+```
+
+### 具体代码位置
+
+`native-qwen-tensor-split.cpp:1904-1907`：
+
+```cpp
+// The source is parsed once per stack. Extraction consumes the model, and
+// re-parsing the frozen export for every entry would be ~59 full protobuf
+// builds of a 918 MB initializer set.
+onnx::ModelProto probe;
+if (!probe.ParseFromString(std::string(graphBytes.begin(), graphBytes.end()))) {
+  throw std::runtime_error("tensor-parallel entry assembly could not parse the source graph");
+}
+```
+
+**代码注释明确说"每栈只解析一次"，但 perf 显示这次 `std::string(graphBytes...)` 拷贝
+占了 13.51% 的样本。**
+
+### 为什么注释与实测不符
+
+注释比较的是"每次 entry 解析"与"每栈解析一次"，它已经避免了前者。但它没有避免的是：
+
+- **每个请求都要走一次 `executePreparation`**，每次都会重新 `ParseFromString`；
+- 而 `std::string(graphBytes.begin(), graphBytes.end())` 是一次**全量字节拷贝** ——
+  canonical-source.onnx 是 338,681 字节，虽然不大，但配合之前的
+  `clear_page_rep`+`memmove` 证据（新页分配 + 清零），每次都要申请并清零新页；
+- 更关键的是 `readEntryFile` 在上一轮的 p0 自耗里占 2.26%，说明读文件也在热路径上。
+
+### 这解释了 25.61% 的构成
+
+| 成分 | 占比 | 来源 |
+| --- | ---: | --- |
+| `_M_construct<unsigned char*>` | 13.51% | `std::string(graphBytes...)` 全量拷贝 |
+| `memmove` | 7.07% | 同一拷贝的数据搬移 |
+| `clear_page_rep` | 3.98% | 新分配页的清零 |
+| **合计** | **24.56%** | **同一次 `ParseFromString` 前的准备** |
+
+### 优化方向（明确且低风险）
+
+`ParseFromString` 接受 `const std::string&`，所以那一行必须构造 string。
+但可以做的是：
+
+1. **缓存已解析的 `ModelProto`** —— 同一份 canonical graph 在每个 Provider 进程内
+   是常量，解析一次即可复用，而不是每请求一次；
+2. 或**复用 string 缓冲**，避免每次都申请新页（可消除 `clear_page_rep` 的 3.98%）。
+
+**第 1 条收益最大**：若四轮 33 个 epoch 各解析一次，改为进程内一次，
+可省下约 24% 中的绝大部分。
+
+**本轮未改产品代码。这是十三轮来第一次把开销精确定位到一行代码和一个重复模式。**
+
+### 但 prepareRunner 是请求级，不是 epoch 级
+
+继续追调用条件后需要修正上一段的推断。`NativeEpochCoordinator.cpp:1605`：
+
+```cpp
+sharedPreparation = config.prepareRunner && !config.conversationStateBinding;
+```
+
+当 `sharedPreparation` 为真时，**同一请求的所有 epoch 共用同一个 future**，注释明确写道
+「no second assembly or session is created by callback copies」。而
+`conversationStateBinding` 只在 KV 恢复命中时设置（`NativeProviderHandler.cpp:4657/4978`），
+稳态 TP 不走该分支。
+
+因此 `prepareRunner` 每次**请求**构造一次（`NativeProviderHandler.cpp:4773`），
+其内部的一次 `ParseFromString` 也按请求计，而不是按 epoch 计。
+
+### 这把收益的估计降下来了
+
+| 量 | 值 |
+| --- | --- |
+| `ParseFromString` + string 拷贝的样本占比 | 13.51%（含 memmove/清零则 24.56%） |
+| 调用频率 | **每请求一次**（4 轮 = 4 次/侧） |
+| 相对整次测量的占比 | 与样本占比一致，即约 13.5%（不是 13.5% × 33 epoch） |
+
+**所以缓存 `ModelProto` 只能省下这一次拷贝，不能把 24% 变成 0。**
+上一段"四轮 33 个 epoch 各解析一次"的推断是错的 —— 实际是 4 次。
+
+### 但仍然值得做，且成本低
+
+- canonical-source.onnx 是 338,681 字节，`std::string(graphBytes...)` 是一等一的全量拷贝；
+- `ParseFromString` 接受 `const std::string&`，无法避免构造 string，但可以**复用缓冲**
+  或在进程内缓存解析结果；
+- perf 的 `clear_page_rep`（3.98%）说明每次都在申请新页 —— 复用缓冲可直接消除这部分。
+
+**期望收益约 4–13%（取决于能消除多少 memmove 与清零），不是 24%。**
+
+### 本轮的实际产出
+
+**把 25.61% 的"分配+拷贝"定位到了具体一行**（`native-qwen-tensor-split.cpp:1905`），
+并判定它是请求级而非 epoch 级。这纠正了上一段对收益的高估，也让下一步的改动有明确落点。
+
+**本轮未改产品代码。**
