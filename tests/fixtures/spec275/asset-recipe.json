@@ -1,0 +1,50 @@
+{
+  "assetId": "qwen4-toy4-stateful",
+  "recipeVersion": 2,
+  "repository": "qwen4-toy/local",
+  "revision": "toy",
+  "license": {
+    "identifier": "test-only",
+    "repository": "qwen4-toy/local",
+    "revision": "toy",
+    "fileRole": "tokenizer"
+  },
+  "toolVersions": {
+    "python": "3.11+",
+    "onnx": "1.23.2",
+    "onnxruntime": "1.32.0",
+    "numpy": "2.4.6"
+  },
+  "transforms": [
+    {
+      "tool": "generate-qwen4-stateful-stack.py",
+      "step": "qwen4-toy4-stateful.onnx",
+      "sha256": "26ca225e7fac82e639c23ddc6b742e6ea2c2fa1587689dd573e29512f957425c"
+    }
+  ],
+  "modelContract": {
+    "layers": 4,
+    "hiddenSize": 64,
+    "vocabularySize": 256,
+    "eosTokenIds": [
+      248044
+    ],
+    "maxContextTokens": 2,
+    "inputIds": "h0",
+    "outputs": "y",
+    "stateSlots": "qwen4.toy.state",
+    "nodeMapping": "qwen4.toy.nodes"
+  },
+  "files": {
+    "canonicalGraph": {
+      "path": "qwen4-toy4-stateful.onnx",
+      "bytes": 7611728,
+      "sha256": "26ca225e7fac82e639c23ddc6b742e6ea2c2fa1587689dd573e29512f957425c"
+    },
+    "tokenizer": {
+      "path": "tokenizer.json",
+      "bytes": 25,
+      "sha256": "43863c6d9daec73746ef3383b473336ffb7324851529b94c0bd9114cf25f0572"
+    }
+  }
+}

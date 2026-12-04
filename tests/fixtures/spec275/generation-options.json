@@ -1,0 +1,44 @@
+{
+  "tokenInputName": "h0",
+  "eosTokenIds": [
+    248044
+  ],
+  "maxNewTokens": 1,
+  "outputMode": "TOKEN_STREAMING",
+  "useCache": true,
+  "sampling": {
+    "mode": "Greedy",
+    "temperature": 0.0,
+    "topK": 1,
+    "topP": 1.0,
+    "repetitionPenalty": 1.0,
+    "seed": 1
+  },
+  "stateInputNames": [
+    "ctx",
+    "l0_gcs",
+    "l0_grs",
+    "l1_pcs",
+    "l1_gcs",
+    "l1_grs",
+    "l2_gcs",
+    "l2_grs",
+    "l3_sel",
+    "l3_ck",
+    "l3_cv"
+  ],
+  "stateOutputNames": [
+    "ctx_next",
+    "l0_gcs2",
+    "l0_grs2",
+    "l1_pcs2",
+    "l1_gcs2",
+    "l1_grs2",
+    "l2_gcs2",
+    "l2_grs2",
+    "l3_ck2",
+    "l3_cv2"
+  ],
+  "stateSuccessorMap": "ctx=ctx_next,l0_gcs=l0_gcs2,l0_grs=l0_grs2,l1_pcs=l1_pcs2,l1_gcs=l1_gcs2,l1_grs=l1_grs2,l2_gcs=l2_gcs2,l2_grs=l2_grs2,l3_sel=l3_ck2,l3_ck=l3_cv2",
+  "stopStrings": []
+}

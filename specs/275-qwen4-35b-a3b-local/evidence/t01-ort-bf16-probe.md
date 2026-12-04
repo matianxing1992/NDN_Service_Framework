@@ -869,3 +869,14 @@ ONNX_SOURCE 支持 SOURCE binding。这是新的 DI 接口工作，尚未实现�
 - 说明新的 ONNX_SOURCE state contract 推导对 40 层状态签名同样有效。
 
 临时测试/49 MB 图未入库；4 层 stateful fixture 保留为可复现回归。
+
+## MiniNDN profile 资产草案（2026-12-04）
+
+为 4 层 stateful toy 生成：
+
+- asset-recipe.json；
+- generation-options.json（state 输入/输出名来自图）；
+- local-profile-full-minindn.json（指向 stateful catalog/topology）。
+
+未验证：`ndnsf-di cluster check` 不接受 local profile 字段；`validate` 因运行环境
+state-root/OpenSSL 问题未执行。profile 标记 `DRAFT_NOT_RUNNABLE`，不是部署证据。

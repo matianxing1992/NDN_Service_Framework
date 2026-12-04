@@ -1,0 +1,141 @@
+{
+  "schema": "ndnsf-experiment-local-profile-v1",
+  "id": "qwen4-toy4-stateful-local-full-minindn",
+  "assetRecipe": {
+    "path": "asset-recipe.json",
+    "bytes": 1219,
+    "sha256": "cf537178bd242b44cf61d612dd78d6ac850092b0e29c6878ebc070191ee20d0d"
+  },
+  "catalog": {
+    "path": "qwen4-toy4-stateful-catalog.json",
+    "bytes": 3933,
+    "sha256": "1df22b8d758925b949e2af0e0fad75c05939893f7cb4954752c4f9d66889b813"
+  },
+  "generationOptions": {
+    "path": "generation-options.json",
+    "bytes": 828,
+    "sha256": "8b3baaf0ed6e88b054eaf1f4c8893911626df7e22d846bc4d52da1c653e8a813"
+  },
+  "model": {
+    "name": "qwen4-toy4-stateful",
+    "family": "qwen4",
+    "repository": "qwen4-toy/local",
+    "revision": "toy",
+    "precision": "fp32",
+    "quantization": "none"
+  },
+  "budgets": {
+    "maxPreparedBytes": 1073741824,
+    "conversationRetentionMs": 600000,
+    "requestTimeoutMs": 300000,
+    "permissionWaitMs": 30000,
+    "noProgressMs": 30000,
+    "publicationMarginBytes": 1048576,
+    "storageBytes": 1073741824,
+    "bootstrapMs": 60000,
+    "largeDataImsLimit": 64
+  },
+  "canonicalGraphIdentity": "sha256:7d089734c7cfa29701a01162426efd78b2ea8f5407c90df348b4e32c19d99136",
+  "requestIdentities": {
+    "taskDescriptor": "sha256:58c13a0db867b09e58401f1fdebd6a16823a0d232cc2e71d40889e35984fcf13",
+    "adapterComposition": "sha256:ae5af17be64f71d8b1093312a34f9a65dbca171a66233e675e7b6dad565f30db",
+    "inputLayout": "sha256:11aea65089e33fb8bf4a05ab1a5a36f9bd7ea89cdd582232a07f74791838d329"
+  },
+  "platform": {
+    "kind": "minindn",
+    "topology": {
+      "path": "minindn-topology.conf",
+      "bytes": 180,
+      "sha256": "3ef81fdee8592351de76838bd1635663e14a6c235b9bff1ab1dc058b1981e0c7"
+    },
+    "default_node": "router",
+    "actor_nodes": {
+      "controller": "router",
+      "authority": "router",
+      "repo": "router",
+      "requester": "requester"
+    }
+  },
+  "providers": [
+    {
+      "roles": [
+        "FullModel"
+      ],
+      "node": "provider0",
+      "gpu_devices": []
+    }
+  ],
+  "nodes": [
+    {
+      "id": "requester",
+      "host": "requester",
+      "cpus": 8,
+      "gpu_devices": []
+    },
+    {
+      "id": "provider0",
+      "host": "provider0",
+      "cpus": 8,
+      "gpu_devices": []
+    },
+    {
+      "id": "router",
+      "host": "router",
+      "cpus": 8,
+      "gpu_devices": []
+    }
+  ],
+  "plannerKind": "onnx-dag",
+  "fixture": {
+    "tensor_name": "h0",
+    "turns": [
+      {
+        "input_tokens": [
+          5,
+          6,
+          7
+        ],
+        "generation": {
+          "maxNewTokens": 1,
+          "generationId": "0123456789abcdef0123456789abcdef"
+        }
+      },
+      {
+        "input_tokens": [
+          5
+        ],
+        "generation": {
+          "maxNewTokens": 1,
+          "generationId": "fedcba9876543210fedcba9876543210"
+        }
+      }
+    ]
+  },
+  "providerCapture": {
+    "provider-0": {
+      "capture-complete-kv-state": true,
+      "capture-logits-output": [
+        "role1.epoch_input.h",
+        "role1.epoch_input.pre_mix",
+        "role0.layer0.window_cursor.next",
+        "role0.layer1.window_cursor.next",
+        "role0.layer2.window_cursor.next",
+        "role0.layer3.window_cursor.next"
+      ],
+      "capture-max-request-bytes": 33554432
+    },
+    "provider-1": {
+      "capture-complete-kv-state": true,
+      "capture-logits-output": [
+        "logits",
+        "role1.layer4.window_cursor.next",
+        "role1.layer5.window_cursor.next",
+        "role1.layer6.window_cursor.next",
+        "role1.layer7.window_cursor.next"
+      ],
+      "capture-max-request-bytes": 33554432
+    }
+  },
+  "status": "DRAFT_NOT_RUNNABLE",
+  "note": "Generated for shape/asset wiring only; cluster check/validate has not accepted this profile and MiniNDN has not run."
+}
