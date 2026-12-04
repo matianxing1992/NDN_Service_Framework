@@ -1308,6 +1308,17 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
     {1, 0, 0, 0, 1, 0, 0, 0}, {0, 0}, {0, 0}, 1, 1, 2, {1, 1}, {0, 0});
   BOOST_CHECK_CLOSE(qsa.query.at(0), 1.41421211F, 0.0001);
   BOOST_CHECK_CLOSE(qsa.key.at(0), 1.41421211F, 0.0001);
+  qwen4::MoeWeights moeWeights;
+  moeWeights.router.assign(4, 0.0F);
+  moeWeights.gateUp.assign(16, 0.0F);
+  moeWeights.down.assign(8, 0.0F);
+  moeWeights.sharedGateProj.assign(4, 0.0F);
+  moeWeights.sharedUpProj.assign(4, 0.0F);
+  moeWeights.sharedDownProj.assign(4, 0.0F);
+  moeWeights.sharedGate.assign(2, 0.0F);
+  const auto moeForward = qwen4::qwen4MoeForward({1.0F, 2.0F}, 1, 2, 2, 2, 1,
+                                                 moeWeights, 0, 2);
+  BOOST_CHECK(moeForward == std::vector<float>({0.0F, 0.0F}));
 }
 
 BOOST_AUTO_TEST_CASE(ExternalBf16RowsRequireCastBeforeCpuMatMul)

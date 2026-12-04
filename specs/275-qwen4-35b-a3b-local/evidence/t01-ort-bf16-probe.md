@@ -226,3 +226,9 @@ injection 加回 `[tokens,streams,hidden]` 残差。Native test 验证
 M-RoPE，输出 query/key。Native test 用 1 query/1 KV head、2D 构造权重验证
 `query[0]=key[0]=1.41421211`（head RMS 的 √2），测试通过。真实 QSA 权重、
 cache/tail mask 仍未接入。
+
+## MoE forward（2026-12-04）
+
+新增 `qwen4MoeForward`：router → routed partial `[lo,hi)` → shared expert →
+block 合并。Native test 用 2 experts/top1、零权重验证 2 hidden 输出为零；
+测试通过。真实权重仍待接入。

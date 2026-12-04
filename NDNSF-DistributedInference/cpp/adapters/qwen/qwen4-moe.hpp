@@ -51,6 +51,24 @@ std::vector<float>
 qwen4MoeBlock(const std::vector<std::vector<float>>& routedPartials,
               const std::vector<float>& shared, std::size_t elements);
 
+struct MoeWeights
+{
+  std::vector<float> router;
+  std::vector<float> gateUp;
+  std::vector<float> down;
+  std::vector<float> sharedGateProj;
+  std::vector<float> sharedUpProj;
+  std::vector<float> sharedDownProj;
+  std::vector<float> sharedGate;
+};
+
+/** Full local MoE block: route, routed partial over [lo,hi), shared expert, combine. */
+std::vector<float>
+qwen4MoeForward(const std::vector<float>& hidden, std::int64_t tokens,
+                std::int64_t hiddenSize, std::int64_t intermediate,
+                std::int64_t experts, std::int64_t topK, const MoeWeights& weights,
+                std::int64_t lo, std::int64_t hi);
+
 } // namespace ndnsf::di::qwen4
 
 #endif

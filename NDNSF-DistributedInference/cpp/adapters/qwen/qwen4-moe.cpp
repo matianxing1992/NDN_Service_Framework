@@ -190,4 +190,20 @@ qwen4MoeBlock(const std::vector<std::vector<float>>& routedPartials,
   return output;
 }
 
+std::vector<float>
+qwen4MoeForward(const std::vector<float>& hidden, std::int64_t tokens,
+                std::int64_t hiddenSize, std::int64_t intermediate,
+                std::int64_t experts, std::int64_t topK, const MoeWeights& weights,
+                std::int64_t lo, std::int64_t hi)
+{
+  const auto routing = qwen4MoeRoute(hidden, tokens, hiddenSize, experts, topK,
+                                     weights.router);
+  const auto routed = qwen4MoePartial(hidden, routing, tokens, hiddenSize, intermediate,
+                                      topK, weights.gateUp, weights.down, lo, hi);
+  const auto shared = qwen4MoeShared(hidden, tokens, hiddenSize, intermediate,
+                                     weights.sharedGateProj, weights.sharedUpProj,
+                                     weights.sharedDownProj, weights.sharedGate);
+  return qwen4MoeBlock({routed}, shared, static_cast<std::size_t>(tokens * hiddenSize));
+}
+
 } // namespace ndnsf::di::qwen4
