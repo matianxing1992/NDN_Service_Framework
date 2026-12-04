@@ -5,6 +5,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-model.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-generation.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/onnx-tensor-type.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-ple.hpp"
 
 #include <boost/process.hpp>
 #include <onnx/onnx_pb.h>
@@ -1083,6 +1084,31 @@ BOOST_AUTO_TEST_CASE(FloatingScalarFactsPreserveIndependentIeeeBitPatterns)
 }
 
 #ifdef NDNSF_DI_ENABLE_ONNXRUNTIME_CPP
+BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
+{
+  qwen4::PleConfig config;
+  config.vocabSize = 1000;
+  config.eosTokenId = 9;
+  config.ngramVocabSizeBase = 10000;
+  config.ngramSize = 3;
+  config.headsPerNgram = 8;
+  config.pleLayerIndex = 1;
+  config.seed = 1234;
+  const std::vector<std::int64_t> ids{5, 6, 7};
+  const std::vector<std::int64_t> expected{
+    8241, 16868, 22731, 30530, 49697, 51462, 61757, 70517,
+    89512, 100171, 103287, 118929, 123277, 133925, 144794, 155286,
+    7853, 11591, 29890, 30416, 49037, 50757, 67232, 74666,
+    83672, 95100, 106517, 111479, 121159, 135038, 147738, 155115,
+    3414, 17554, 26725, 36746, 40419, 51319, 65069, 73464,
+    82134, 93553, 110577, 120031, 128755, 134894, 142649, 151350};
+  BOOST_CHECK(qwen4::qwen4PleNgramIds(ids, config) == expected);
+  auto bad = config;
+  bad.ngramSize = 1;
+  BOOST_CHECK_THROW(qwen4::qwen4PleNgramIds(ids, bad), std::invalid_argument);
+  BOOST_CHECK_THROW(qwen4::qwen4PleNgramIds({}, config), std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_CASE(ExternalBf16RowsRequireCastBeforeCpuMatMul)
 {
   FilesFixture files;

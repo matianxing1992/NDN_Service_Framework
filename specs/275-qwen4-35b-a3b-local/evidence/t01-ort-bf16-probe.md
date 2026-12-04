@@ -47,3 +47,16 @@
   按该速率约 30 小时，不能作为本轮可完成的 T01 物料步骤。
 - `torch` CPU 工具链的下载同样停滞；本机没有可用的 Qwen4 ONNX 导出环境。
 - 已停止后台下载进程，未把不完整缓存标记为 READY。T01 仍缺 Qwen4 权重和导出工具链。
+
+## PLE n-gram 索引实现（2026-12-04）
+
+已新增 `NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-ple.{hpp,cpp}` 的
+`qwen4PleNgramIds`：按冻结配置的 `ngram_size=3`、`heads_per_ngram=8`、层 1 的
+layer multipliers、prime 词表大小和 EOS 分段规则生成每 token 16 个表行索引。
+
+native test：
+
+`tests/unit-tests/onnx-source.t.cpp::Qwen4PleNgramIdsMatchFrozenLayerOneFacts`
+
+覆盖 3 个 token 的 48 个索引、非法 `ngram_size` 和空输入；测试通过。该实现尚未与
+PLE gather/卷积、ONNX entry 或真实 40.96 GB 表连接；这些仍属于 T01 剩余工作。

@@ -1,0 +1,128 @@
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-ple.hpp"
+
+#include <algorithm>
+#include <array>
+#include <limits>
+#include <stdexcept>
+
+namespace ndnsf::di::qwen4 {
+namespace {
+
+constexpr std::uint64_t SPLITMIX_GAMMA = 0x9E3779B97F4A7C15ULL;
+constexpr std::uint64_t SPLITMIX_M1 = 0xBF58476D1CE4E5B9ULL;
+constexpr std::uint64_t SPLITMIX_M2 = 0x94D049BB133111EBULL;
+constexpr std::uint64_t PRIME_1 = 10007;
+
+std::uint64_t
+splitmix64(std::uint64_t value)
+{
+  value += SPLITMIX_GAMMA;
+  value = (value ^ (value >> 30)) * SPLITMIX_M1;
+  value = (value ^ (value >> 27)) * SPLITMIX_M2;
+  return value ^ (value >> 31);
+}
+
+bool
+isPrime(std::int64_t value)
+{
+  if (value < 2) return false;
+  if (value % 2 == 0) return value == 2;
+  for (std::int64_t divisor = 3; divisor <= value / divisor; divisor += 2)
+    if (value % divisor == 0) return false;
+  return true;
+}
+
+std::int64_t
+nthPrimeAfter(std::int64_t start, std::int64_t count)
+{
+  auto prime = start;
+  for (std::int64_t found = 0; found < count; ++found) {
+    prime += 1;
+    while (!isPrime(prime)) prime += 1;
+  }
+  return prime;
+}
+
+std::array<std::int64_t, 3>
+layerMultipliers(const PleConfig& config)
+{
+  const auto divisor = std::max<std::int64_t>(config.vocabSize, 1);
+  const auto maximum = std::numeric_limits<std::int64_t>::max() / divisor;
+  const auto halfBound = std::max<std::int64_t>(1, maximum / 2);
+  const auto baseSeed = static_cast<std::uint64_t>(config.seed) +
+                        PRIME_1 * static_cast<std::uint64_t>(config.pleLayerIndex);
+  std::array<std::int64_t, 3> result{};
+  for (std::int64_t index = 0; index < config.ngramSize; ++index) {
+    const auto value = baseSeed + SPLITMIX_GAMMA * static_cast<std::uint64_t>(index + 1);
+    const auto mixed = splitmix64(value) % static_cast<std::uint64_t>(halfBound);
+    result[static_cast<std::size_t>(index)] = static_cast<std::int64_t>(2 * mixed + 1);
+  }
+  return result;
+}
+
+} // namespace
+
+std::vector<std::int64_t>
+qwen4PleNgramIds(const std::vector<std::int64_t>& inputIds, const PleConfig& config)
+{
+  if (config.ngramSize < 2 || config.ngramSize > 3 || config.headsPerNgram <= 0 ||
+      config.ngramVocabSizeBase <= 0 || inputIds.empty())
+    throw std::invalid_argument("QWEN4_PLE_CONFIG");
+  const auto contextLength = config.ngramSize - 1;
+  const auto heads = config.headsPerNgram;
+  const auto widths = static_cast<std::size_t>(config.ngramSize - 1) *
+                      static_cast<std::size_t>(heads);
+  const auto multipliers = layerMultipliers(config);
+  std::vector<std::int64_t> vocabSizes;
+  std::vector<std::int64_t> offsets;
+  vocabSizes.reserve(widths);
+  offsets.reserve(widths);
+  std::int64_t offset = 0;
+  for (std::size_t head = 0; head < widths; ++head) {
+    const auto size = nthPrimeAfter(config.ngramVocabSizeBase - 1,
+                                    static_cast<std::int64_t>(head) + 1);
+    vocabSizes.push_back(size);
+    offsets.push_back(offset);
+    offset += size;
+  }
+
+  std::vector<std::int64_t> history;
+  history.assign(static_cast<std::size_t>(contextLength), config.eosTokenId);
+  history.insert(history.end(), inputIds.begin(), inputIds.end());
+  const auto outputSize = inputIds.size() * widths;
+  std::vector<std::int64_t> output(outputSize);
+  for (std::size_t token = 0; token < inputIds.size(); ++token) {
+    const auto position = static_cast<std::int64_t>(token + contextLength);
+    std::int64_t segmentStart = 0;
+    for (auto index = position; index >= 0; --index)
+      if (history[static_cast<std::size_t>(index)] == config.eosTokenId) {
+        segmentStart = index + 1;
+        break;
+      }
+    std::array<std::int64_t, 3> shifted{};
+    for (std::int64_t shift = 0; shift < config.ngramSize; ++shift) {
+      const auto source = position - shift;
+      if (source >= segmentStart && source >= 0)
+        shifted[static_cast<std::size_t>(shift)] = history[static_cast<std::size_t>(source)];
+      else
+        shifted[static_cast<std::size_t>(shift)] = config.eosTokenId;
+    }
+    std::size_t out = token * widths;
+    for (std::int64_t order = 2; order <= config.ngramSize; ++order) {
+      auto mixed = static_cast<std::uint64_t>(shifted[0]) *
+                   static_cast<std::uint64_t>(multipliers[0]);
+      for (std::int64_t step = 1; step < order; ++step)
+        mixed ^= static_cast<std::uint64_t>(shifted[static_cast<std::size_t>(step)]) *
+                 static_cast<std::uint64_t>(multipliers[static_cast<std::size_t>(step)]);
+      const auto firstHead = static_cast<std::size_t>((order - 2) * heads);
+      for (std::size_t head = 0; head < static_cast<std::size_t>(heads); ++head) {
+        const auto index = firstHead + head;
+        output[out++] = static_cast<std::int64_t>(
+          mixed % static_cast<std::uint64_t>(vocabSizes[index])) + offsets[index];
+      }
+    }
+  }
+  return output;
+}
+
+} // namespace ndnsf::di::qwen4

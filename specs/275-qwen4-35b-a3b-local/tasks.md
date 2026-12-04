@@ -19,6 +19,9 @@
   必须在专家/行选择后再 Cast。记录见
   [T01 ORT BF16 探针](evidence/t01-ort-bf16-probe.md)。完整 CPU 小图、QSA/DeltaNet 和峰值
   仍待验证。
+  **PLE n-gram 索引已实现并过 native test**：
+  `Qwen4PleNgramIdsMatchFrozenLayerOneFacts` 覆盖 3 token/48 索引、非法配置和空输入。
+  与 PLE gather/卷积、ONNX entry 和真实 PLE 表的连接仍待完成。
   **资产前置未满足**：Qwen4 33 个 safetensors 共 113,646,523,896 B，当前网络约 1 MB/s，
   本轮无法完成下载；torch/ONNX 导出工具链也未就绪。已停止不完整下载，T01 未标记完成。
   **已完成首个探针并登记 native test**：`ExternalBf16RowsRequireCastBeforeCpuMatMul`
@@ -26,6 +29,9 @@
   必须在专家/行选择后再 Cast。记录见
   [T01 ORT BF16 探针](evidence/t01-ort-bf16-probe.md)。完整 CPU 小图、QSA/DeltaNet 和峰值
   仍待验证。
+  **PLE n-gram 索引已实现并过 native test**：
+  `Qwen4PleNgramIdsMatchFrozenLayerOneFacts` 覆盖 3 token/48 索引、非法配置和空输入。
+  与 PLE gather/卷积、ONNX entry 和真实 PLE 表的连接仍待完成。
   **资产前置未满足**：Qwen4 33 个 safetensors 共 113,646,523,896 B，当前网络约 1 MB/s，
   本轮无法完成下载；torch/ONNX 导出工具链也未就绪。已停止不完整下载，T01 未标记完成。用独立计算式校验 gate/up/down、路由、
   共享专家与前后缀状态。缩小 QSA 预算以触发稀疏选择，并检查算子执行计划与内存快照。
