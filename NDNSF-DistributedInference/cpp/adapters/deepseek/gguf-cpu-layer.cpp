@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-layer.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-graph.hpp"
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 
@@ -207,7 +208,8 @@ public:
     const auto& layerInput = usesEngram ? augmented : input.hidden;
     const auto attnMix = mix(layerInput, weights.attention, active);
     const auto attnInput = collapseAndNormalize(layerInput, input.preMix, weights.attention,
-                                                 active);
+                                                 active, observeTensor,
+                                                 "hc_attn_pre-" + std::to_string(layer));
     auto attnOutput = attention(attnInput);
     active();
     if (attnOutput.size() != attnInput.size())
@@ -215,7 +217,12 @@ public:
     requireFinite(attnOutput, "GGUF_CPU_LAYER_ATTENTION_NUMERICS");
     const auto transformed = expand(layerInput, attnOutput, attnMix, active);
     auto ffnMix = mix(transformed, weights.ffn, active);
-    const auto ffnInput = collapseAndNormalize(transformed, attnMix.pre, weights.ffn, active);
+    const auto ffnInput = collapseAndNormalize(transformed, attnMix.pre, weights.ffn, active,
+                                                observeTensor,
+                                                "hc_ffn_pre-" + std::to_string(layer));
+    if (observeTensor)
+      observeGgufTensor(observeTensor, "ffn_norm-" + std::to_string(layer),
+                        {tokens, m_hidden}, ffnInput);
     const auto ffnOutput = m_expert.runMoe(layer, ffnInput, tier, requireActive, observeTensor,
                                            statistics);
     auto hidden = expand(transformed, ffnOutput.output, ffnMix, active);
@@ -267,7 +274,8 @@ private:
 
   std::vector<float>
   collapseAndNormalize(const std::vector<float>& hidden, const std::vector<float>& pre,
-                       const Sublayer& weights, const std::function<void()>& active) const
+                       const Sublayer& weights, const std::function<void()>& active,
+                       const NativeTensorObserver& observer, const std::string& name) const
   {
     active();
     const auto norm = readWeight(weights.norm);
@@ -287,12 +295,22 @@ private:
             row[col] += source[stream * m_hidden + col] * pre[token * STREAMS + stream];
         }
       }
+    }
+    if (observer && layer0Capture(name))
+      observeGgufTensor(observer, name, {tokens, m_hidden}, output);
+    for (std::size_t token = 0; token < tokens; ++token) {
+      auto* row = output.data() + token * m_hidden;
       const auto inv = inverseRms(row, m_hidden, m_rms);
       for (std::size_t col = 0; col < m_hidden; ++col)
         row[col] = row[col] * inv * norm[col];
     }
     requireFinite(output, "GGUF_CPU_LAYER_NORM_NUMERICS");
     return output;
+  }
+
+  static bool layer0Capture(const std::string& name)
+  {
+    return name.find("-0") != std::string::npos;
   }
 
   std::vector<float>

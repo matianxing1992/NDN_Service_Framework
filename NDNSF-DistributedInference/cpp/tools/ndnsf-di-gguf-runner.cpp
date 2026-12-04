@@ -158,6 +158,8 @@ public:
       m_layerTargets.emplace("ffn_moe_weights_scaled" + suffix, Observation::ROUTE_WEIGHTS);
       m_layerTargets.emplace("ffn_shexp" + suffix, Observation::SHARED_EXPERT);
     }
+    for (const auto name : {"hc_attn_pre-0", "hc_ffn_pre-0", "ffn_norm-0"})
+      m_layerTargets.emplace(name, Observation::HIDDEN);
     for (const auto layer : {1, 14}) {
       const auto suffix = "-" + std::to_string(layer);
       m_layerTargets.emplace("engram_rows" + suffix, Observation::ENGRAM_ROWS);
@@ -235,7 +237,8 @@ public:
   }
 
 private:
-  enum class Observation { ROUTE_IDS, ROUTE_WEIGHTS, SHARED_EXPERT, ENGRAM_ROWS, ENGRAM_OUTPUT };
+  enum class Observation { ROUTE_IDS, ROUTE_WEIGHTS, SHARED_EXPERT, HIDDEN,
+                           ENGRAM_ROWS, ENGRAM_OUTPUT };
 
   struct State
   {
@@ -305,6 +308,10 @@ private:
       recordLayerTensor<float>(tensor.name, tensor, {m_tokens, TOP_K}, TOP_K, tensor.nb[2]);
       break;
     case Observation::SHARED_EXPERT:
+      dimensions(HIDDEN, m_tokens, 1);
+      recordLayerTensor<float>(tensor.name, tensor, {m_tokens, HIDDEN}, HIDDEN, tensor.nb[1]);
+      break;
+    case Observation::HIDDEN:
       dimensions(HIDDEN, m_tokens, 1);
       recordLayerTensor<float>(tensor.name, tensor, {m_tokens, HIDDEN}, HIDDEN, tensor.nb[1]);
       break;
