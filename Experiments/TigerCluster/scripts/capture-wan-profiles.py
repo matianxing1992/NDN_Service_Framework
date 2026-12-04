@@ -79,7 +79,6 @@ def capture(root, timeout=9000, max_bytes=2 << 30, max_profiles=8192, output_roo
     deployment = config['deployment_id']
     host = socket.gethostname().split('.')[0]
     actor = provider['id']
-    source_root = Path(provider['parameters']['artifact-cache-dir'])
     clip = Path(config['requester']['wan_generation']['output_directory'])
     output.mkdir(parents=True, mode=0o700)
     operation = read_json(root / 'd/state' / deployment / 'state.json')
@@ -87,6 +86,7 @@ def capture(root, timeout=9000, max_bytes=2 << 30, max_profiles=8192, output_roo
     if str(operation['job_reference']['job_id']) != job:
         raise ValueError('profile observer job does not match the operation')
     evidence = root / 'd/evidence' / deployment / operation['boot_id']
+    source_root = evidence / 'actors' / actor / 'runtime' / deployment
     requester, = [a for a in config['actors'] if a['kind'] == 'requester']
     requester_state = (evidence / 'actors' / requester['id'] / 'runtime' /
                        deployment / 'state.json')
@@ -130,7 +130,7 @@ def capture(root, timeout=9000, max_bytes=2 << 30, max_profiles=8192, output_roo
                 print(json.dumps(sample), file=memory_log, flush=True)
                 last_sample = now
             pending = False
-            for source in source_root.glob('ort-profile-*.json'):
+            for source in source_root.glob(f'{actor}-ort-profile-*.json'):
                 if source in seen:
                     continue
                 try:

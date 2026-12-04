@@ -1691,6 +1691,16 @@ def build(bld):
                 linkflags=['-Wl,--no-relax'],
                 rpath=[bld.bldnode.abspath()], install_path=None)
 
+    bld.program(target='../spec273-deepseek-gguf', name='spec273-deepseek-gguf',
+                source=['main.cpp', 'unit-tests/deepseek-v41-gguf.t.cpp'],
+                includes=framework_includes,
+                use='ndnsf-distributed-inference ndn-service-framework ' + framework_use +
+                    (' GGML_CPU_EXPERT' if bld.env.HAVE_GGML_CPU_EXPERT else ''),
+                defines=['HAVE_TESTS'] +
+                    (['NDNSF_TEST_GGUF_CPU_EXPERT'] if bld.env.HAVE_GGML_CPU_EXPERT else []),
+                cxxflags=['-fPIC', '-O0', '-g0'], linkflags=['-Wl,--no-relax'],
+                rpath=[bld.env.LIBDIR], install_path='${PREFIX}/libexec/ndnsf-tests')
+
     bld.program(target='../spec273-multi-publication',
                 name='spec273-multi-publication',
                 source=[bld.path.parent.find_node('tests/main.cpp'),

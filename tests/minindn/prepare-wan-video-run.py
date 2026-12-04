@@ -489,6 +489,10 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
         slurm_placement = dict(slurm_placement, external_providers=[external_provider])
     if slurm_placement is not None:
         deployment['apply_slurm_placement'](config, slurm_placement)
+        if capture_fixture_trace:
+            for actor in config['actors']:
+                if actor['kind'] == 'provider' and actor.get('resources', {}).get('gpu_devices'):
+                    actor['parameters']['capture-ort-profiles'] = True
     write_json(path, config)
     return path
 

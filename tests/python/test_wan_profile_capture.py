@@ -20,8 +20,6 @@ def observer(tmp_path, monkeypatch, request):
     monkeypatch.setenv('SLURM_JOB_ID', '123')
     monkeypatch.setattr(module.socket, 'gethostname', lambda: 'test-back')
     root = tmp_path / 'operation'
-    source = tmp_path / 'artifacts'
-    source.mkdir()
     clip = tmp_path / 'output/video/clip'
     deployment = request.param
     boot = 'f' * 32
@@ -32,13 +30,17 @@ def observer(tmp_path, monkeypatch, request):
 
     write(root / 'd/deployment-real.json', dict(
         deployment_id=deployment, nodes=[dict(id='gpu1', host='test-back')],
-        actors=[dict(id='provider-1', kind='provider', node='gpu1',
-                     parameters={'artifact-cache-dir': str(source)}),
+        actors=[dict(id='provider-1', kind='provider', node='gpu1'),
                 dict(id='requester', kind='requester', node='gpu0')],
         requester=dict(wan_generation=dict(output_directory=str(clip)))))
     write(root / 'd/state' / deployment / 'state.json',
           dict(boot_id=boot, job_reference=dict(job_id='123')))
     evidence = root / 'd/evidence' / deployment / boot
+    source = evidence / 'actors/provider-1/runtime' / deployment
+    source.mkdir(parents=True)
+    previous = evidence.with_name('0' * 32) / 'actors/provider-1/runtime' / deployment
+    previous.mkdir(parents=True)
+    (previous / 'provider-1-ort-profile-stale.json').write_bytes(b'[]')
     write(evidence / 'nodes/gpu1/gpu-allocation.json', dict(
         job_id='123', host='test-back', devices=[dict(uuid='GPU-test-fixture-only')]))
     state = evidence / 'actors/requester/runtime' / deployment / 'state.json'
@@ -49,7 +51,7 @@ def observer(tmp_path, monkeypatch, request):
 def test_back_observer_drains_without_peer_or_live_profile_json_decode(observer, monkeypatch):
     module, root, source, output, _ = observer
     payload = b'[{"fixture":"opaque observer bytes; not CUDA evidence"}]'
-    profile = source / 'ort-profile-complete.json'
+    profile = source / 'provider-1-ort-profile-complete.json'
     profile.write_bytes(payload)
     loads = module.json.loads
 
@@ -73,7 +75,7 @@ def test_back_observer_drains_without_peer_or_live_profile_json_decode(observer,
 
 def test_observer_waits_for_closed_file_then_retires_on_requester_state(observer, monkeypatch):
     module, root, source, output, state = observer
-    profile = source / 'ort-profile-closing.json'
+    profile = source / 'provider-1-ort-profile-closing.json'
     profile.write_bytes(b'[')
     state.write_text(json.dumps(dict(status='REQUEST_RUNNING')))
     monkeypatch.setattr(module.subprocess, 'check_output', lambda *a, **k: '32760, 32212')
@@ -90,7 +92,7 @@ def test_observer_waits_for_closed_file_then_retires_on_requester_state(observer
 
 def test_observer_rejects_capacity_before_copying(observer):
     module, root, source, output, _ = observer
-    (source / 'ort-profile-large.json').write_bytes(b'[0]')
+    (source / 'provider-1-ort-profile-large.json').write_bytes(b'[0]')
     with pytest.raises(ValueError, match='capacity exceeded'):
         module.capture(root, max_bytes=2)
     assert not list(output.iterdir())
@@ -100,7 +102,7 @@ def test_observer_rejects_profile_symlink(observer):
     module, root, source, output, _ = observer
     target = source / 'other.json'
     target.write_bytes(b'[]')
-    (source / 'ort-profile-link.json').symlink_to(target)
+    (source / 'provider-1-ort-profile-link.json').symlink_to(target)
     with pytest.raises(ValueError, match='owned regular file'):
         module.capture(root)
     assert not list(output.iterdir())
@@ -108,7 +110,7 @@ def test_observer_rejects_profile_symlink(observer):
 
 def test_profile_json_validation_is_deferred_and_still_rejects_malformed_archive(observer):
     module, root, source, _, _ = observer
-    (source / 'ort-profile-invalid.json').write_bytes(b'[]]')
+    (source / 'provider-1-ort-profile-invalid.json').write_bytes(b'[]]')
     assert module.capture(root, timeout=1)['profiles'] == 1
     with pytest.raises(json.JSONDecodeError):
         module.verify(root)
@@ -117,14 +119,14 @@ def test_profile_json_validation_is_deferred_and_still_rejects_malformed_archive
 
 def test_host_cli_arguments_capture_and_verify_the_same_archive(observer, monkeypatch):
     module, root, source, output, _ = observer
-    (source / 'ort-profile-cli.json').write_bytes(b'[]')
+    (source / 'provider-1-ort-profile-cli.json').write_bytes(b'[]')
     monkeypatch.setattr(module.subprocess, 'check_output',
                         lambda *a, **k: pytest.fail('terminal observer queried NVML'))
     args = ['capture-wan-profiles.py', str(root), '--output-root', str(output.parents[1]),
             '--timeout', '1', '--max-bytes', '1048576', '--max-profiles', '16']
     monkeypatch.setattr(sys, 'argv', args)
     module.main()
-    assert (output / 'ort-profile-cli.json').read_bytes() == b'[]'
+    assert (output / 'provider-1-ort-profile-cli.json').read_bytes() == b'[]'
     monkeypatch.setattr(sys, 'argv', args + ['--verify-only'])
     module.main()
     receipt = json.loads((root / 'provider-1-profile-verification.json').read_bytes())
@@ -134,7 +136,7 @@ def test_host_cli_arguments_capture_and_verify_the_same_archive(observer, monkey
 def test_compressed_cli_preserves_raw_identity_and_defers_json_validation(observer, monkeypatch):
     module, root, source, output, _ = observer
     payload = json.dumps([{'fixture': 'closed bytes only ' * 300}]).encode()
-    profile = source / 'ort-profile-compressed.json'
+    profile = source / 'provider-1-ort-profile-compressed.json'
     profile.write_bytes(payload)
     args = ['capture-wan-profiles.py', str(root), '--timeout', '1', '--compress',
             '--max-bytes', str(len(payload)), '--max-stored-bytes', '512']
@@ -162,7 +164,7 @@ def test_compressed_cli_preserves_raw_identity_and_defers_json_validation(observ
 
 def test_compressed_storage_overflow_removes_only_its_partial_output(observer):
     module, root, source, output, _ = observer
-    (source / 'ort-profile-capacity.json').write_bytes(b'[0]')
+    (source / 'provider-1-ort-profile-capacity.json').write_bytes(b'[0]')
     output.parent.mkdir(parents=True)
     canary = output.parent / 'existing'
     canary.write_bytes(b'keep')
@@ -175,7 +177,7 @@ def test_compressed_storage_overflow_removes_only_its_partial_output(observer):
 @pytest.mark.parametrize('growth_on_read', [1, 2])
 def test_compressed_capture_retries_a_growing_profile(observer, monkeypatch, growth_on_read):
     module, root, source, output, _ = observer
-    profile = source / 'ort-profile-growing.json'
+    profile = source / 'provider-1-ort-profile-growing.json'
     original = b'[0' if growth_on_read == 1 else b'[0]'
     suffix = b']' if growth_on_read == 1 else b'\n'
     payload = original + suffix
@@ -213,7 +215,7 @@ def test_compressed_capture_retries_a_growing_profile(observer, monkeypatch, gro
 
 def test_compressed_archive_requires_explicit_mode_and_bounded_expansion(observer):
     module, root, source, output, _ = observer
-    profile = source / 'ort-profile-expansion.json'
+    profile = source / 'provider-1-ort-profile-expansion.json'
     profile.write_bytes(b'[0,0,0]')
     module.capture(root, timeout=1, compress=True)
     with pytest.raises(ValueError, match='compression differs'):
@@ -229,7 +231,7 @@ def test_compressed_archive_requires_explicit_mode_and_bounded_expansion(observe
 
 def test_compressed_malformed_profile_fails_post_run_validation(observer):
     module, root, source, _, _ = observer
-    (source / 'ort-profile-invalid.json').write_bytes(b'[]]')
+    (source / 'provider-1-ort-profile-invalid.json').write_bytes(b'[]]')
     assert module.capture(root, timeout=1, compress=True)['profiles'] == 1
     with pytest.raises(json.JSONDecodeError):
         module.verify(root, compress=True)

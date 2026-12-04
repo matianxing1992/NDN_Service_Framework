@@ -899,7 +899,8 @@ int main() {{ return requiredApi == nullptr; }}
             conf.env.LIB_ONNXRUNTIME or
             conf.env.LIBPATH_ONNXRUNTIME)
         if conf.options.ggml_prefix:
-            ggml_prefix = os.path.abspath(conf.options.ggml_prefix)
+            ggml_prefix = _require_global_dependency_prefix(conf.options.ggml_prefix, 'GGML')
+            ggml_libdir = os.path.join(ggml_prefix, 'lib')
             conf.check_cxx(
                 msg='Checking the GGML CPU expert SDK',
                 fragment='#include <ggml-cpu.h>\n'
@@ -908,8 +909,10 @@ int main() {{ return requiredApi == nullptr; }}
                          'auto * a = ggml_swiglu_clamp(c, t, t, 10.f); '
                          'ggml_cpu_init(); return a == nullptr || ggml_backend_reg_count() == 0; }',
                 includes=[os.path.join(ggml_prefix, 'include')],
-                libpath=[os.path.join(ggml_prefix, 'lib')],
+                libpath=[ggml_libdir],
                 lib=['ggml', 'ggml-cpu', 'ggml-base'], uselib_store='GGML_CPU_EXPERT', mandatory=True)
+            if not runtime_rpath:
+                conf.env.RPATH_GGML_CPU_EXPERT = [ggml_libdir]
             conf.env.HAVE_GGML_CPU_EXPERT = True
 
     conf.env.HAVE_UAV_OPENCV = False
@@ -952,7 +955,8 @@ int main() {{ return requiredApi == nullptr; }}
     # OpenSSL, NDNSD, protobuf, ONNX Runtime, GTK and GStreamer .pc files can
     # inject their own include, library or RPATH flags.
     for uselib in ('NDN_CXX', 'NDN_SVS', 'NAC-ABE', 'NAC_ABE', 'OPENSSL',
-                   'NDNSD', 'PROTOBUF', 'ONNXRUNTIME', 'GTKMM', 'GSTREAMER', 'UAV_OPENCV'):
+                   'NDNSD', 'PROTOBUF', 'ONNXRUNTIME', 'GGML_CPU_EXPERT', 'GTKMM', 'GSTREAMER',
+                   'UAV_OPENCV'):
         for key_prefix in ('INCLUDES_', 'LIBPATH_', 'STLIBPATH_',
                            'CXXFLAGS_', 'CFLAGS_', 'LINKFLAGS_'):
             key = key_prefix + uselib

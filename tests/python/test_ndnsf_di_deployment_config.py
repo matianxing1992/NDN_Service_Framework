@@ -955,6 +955,11 @@ def test_ops_wheel_console_entry_runs_outside_source_checkout(ops, tmp_path):
     with zipfile.ZipFile(wheel) as archive:
         assert archive.read('ndnsf_di_launcher.py') == (
             ROOT/'NDNSF-DistributedInference/ndnsf_di_launcher.py').read_bytes()
+        validator = Path('adapters/slurm-apptainer/scripts/validate-local-sif-build-record.py')
+        embedded_validator = Path('ndnsf_distributed_inference/ops/_container') / validator
+        source_validator = (ROOT / 'Experiments/TigerCluster' / validator).read_bytes()
+        assert (ROOT / 'NDNSF-DistributedInference' / embedded_validator).read_bytes() == source_validator
+        assert archive.read(embedded_validator.as_posix()) == source_validator
     environment = tmp_path/'control'
     venv.EnvBuilder(with_pip=False).create(environment)
     python = str(environment/'bin/python')

@@ -335,8 +335,19 @@
       ]
     },
     "spec273": {
-      "description": "Spec 273 DeepSeek-V4.1 full-model component checks: pure unit cases for C11/C12/C13/C14/C15 planning, validation and reference math; asset-free, no network, no cluster.",
+      "description": "Spec 273 DeepSeek-V4.1 unit checks for planning, validation, reference math and generated GGUF fixtures. No downloaded models, network or cluster.",
       "targets": [
+        {
+          "requiresComponents": [
+            "di"
+          ],
+          "selector": {
+            "include": [
+              "Spec273DeepSeekGguf/*"
+            ]
+          },
+          "target": "spec273-deepseek-gguf"
+        },
         {
           "requiresComponents": [
             "di"
@@ -678,6 +689,7 @@
     "tests/fixtures/spec180/native-evidence-probe.cpp": "di",
     "tests/fixtures/spec181/assembly-parity-driver.cpp": "di",
     "tests/fixtures/spec181/native-storage-driver.cpp": "di",
+    "tests/fixtures/spec182/dependency-probes/ggml-cuda-sdk-probe.cpp": "di",
     "tests/fixtures/spec182/dependency-probes/onnx-probe.cpp": "di",
     "tests/fixtures/spec182/dependency-probes/tokenizer/probe.cpp": "core",
     "tests/fixtures/spec189/cli-oracle.cpp": "di",

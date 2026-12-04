@@ -104,7 +104,9 @@ def _looks_like_compiled_host_input(source: str, destination: str,
     source_name = Path(source).name
     destination_name = Path(destination).name if destination else ""
     compiled_name = re.compile(r"(?:\.so(?:\.|$)|\.(?:a|o)$)")
-    runtime_binary_names = {"di-native-provider", "App_ServiceController", "ndnsf-di-gguf-index"}
+    runtime_binary_names = {
+        "di-native-provider", "App_ServiceController", "ndnsf-di-gguf-index", "ndnsf-di-gguf-compare",
+    }
 
     if source_name in runtime_binary_names or destination_name in runtime_binary_names:
         return True
@@ -158,13 +160,17 @@ def _validate_installed_runtime(definition, text, builder, final):
     )
     if any(marker not in post for marker in required):
         _fail("WRONG_BUILD_BOUNDARY_WAF_INSTALL_CONTRACT_MISSING")
-    gguf_material_index = "ndnsf-di-gguf-index" in post
-    if gguf_material_index and any(marker not in post for marker in (
-            ",ndnsf-di-gguf-index,",
-            "test -x /opt/ndnsf-waf-dest/opt/ndnsf-di/current/bin/ndnsf-di-gguf-index",
-            "('ggufMaterialIndex', base / 'bin/ndnsf-di-gguf-index'",
-            "/opt/ndnsf-stage/bin/ndnsf-di-gguf-index")):
-        _fail("WRONG_BUILD_BOUNDARY_GGUF_ARTIFACT_CONTRACT_MISSING")
+    gguf_tools = (("ggufMaterialIndex", "ndnsf-di-gguf-index"),
+                  ("ggufCompare", "ndnsf-di-gguf-compare"))
+    gguf_material_index = gguf_tools[0][1] in post
+    if any(tool in post for _, tool in gguf_tools):
+        for receipt, tool in gguf_tools:
+            if any(marker not in post for marker in (
+                    f",{tool},",
+                    f"test -x /opt/ndnsf-waf-dest/opt/ndnsf-di/current/bin/{tool}",
+                    f"('{receipt}', base / 'bin/{tool}'",
+                    f"/opt/ndnsf-stage/bin/{tool}")):
+                _fail("WRONG_BUILD_BOUNDARY_GGUF_ARTIFACT_CONTRACT_MISSING")
     if list(_file_entries(final.sections.get("files from builder", ""))) != [
             ("/opt/ndnsf-stage", "/opt/ndnsf-candidate")]:
         _fail("WRONG_BUILD_BOUNDARY_WAF_INSTALL_TRANSFER_MISSING")
