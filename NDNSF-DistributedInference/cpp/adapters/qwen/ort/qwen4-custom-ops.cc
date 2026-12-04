@@ -158,6 +158,8 @@ struct PleLayerKernel
     const auto* tableData = table.GetTensorData<std::uint16_t>();
     ndnsf::di::qwen4::PleLayerWeights weights;
     auto copy = [](const Ort::ConstValue& value, std::size_t count) {
+      if (value.GetTensorTypeAndShapeInfo().GetElementCount() != count)
+        throw std::runtime_error("Qwen4 tensor size mismatch");
       const auto* data = value.GetTensorData<float>();
       return std::vector<float>(data, data + count);
     };
@@ -227,6 +229,8 @@ struct HcMixKernel
     const auto lowrank = configData[4];
     const auto channels = streams * hiddenSize;
     auto copy = [](const Ort::ConstValue& value, std::size_t count) {
+      if (value.GetTensorTypeAndShapeInfo().GetElementCount() != count)
+        throw std::runtime_error("Qwen4 tensor size mismatch");
       const auto* data = value.GetTensorData<float>();
       return std::vector<float>(data, data + count);
     };
@@ -299,6 +303,8 @@ struct MoeForwardKernel
     const auto lo = configData[6];
     const auto hi = configData[7];
     auto copy = [](const Ort::ConstValue& value, std::size_t count) {
+      if (value.GetTensorTypeAndShapeInfo().GetElementCount() != count)
+        throw std::runtime_error("Qwen4 tensor size mismatch");
       const auto* data = value.GetTensorData<float>();
       return std::vector<float>(data, data + count);
     };
@@ -363,6 +369,8 @@ struct GatedDeltaKernel
     const auto keyDim = configData[4];
     const auto valueDim = configData[5];
     auto copy = [](const Ort::ConstValue& value, std::size_t count) {
+      if (value.GetTensorTypeAndShapeInfo().GetElementCount() != count)
+        throw std::runtime_error("Qwen4 tensor size mismatch");
       const auto* data = value.GetTensorData<float>();
       return std::vector<float>(data, data + count);
     };
@@ -449,6 +457,8 @@ struct HcExpandKernel
     const auto streams = configData[2];
     const auto hiddenSize = configData[3];
     auto copy = [](const Ort::ConstValue& value, std::size_t count) {
+      if (value.GetTensorTypeAndShapeInfo().GetElementCount() != count)
+        throw std::runtime_error("Qwen4 tensor size mismatch");
       const auto* data = value.GetTensorData<float>();
       return std::vector<float>(data, data + count);
     };
@@ -504,6 +514,8 @@ struct AttentionKernel
     const auto kvHeads = configData[3];
     const auto headDim = configData[4];
     auto copy = [](const Ort::ConstValue& value, std::size_t count) {
+      if (value.GetTensorTypeAndShapeInfo().GetElementCount() != count)
+        throw std::runtime_error("Qwen4 tensor size mismatch");
       const auto* data = value.GetTensorData<float>();
       return std::vector<float>(data, data + count);
     };
@@ -659,6 +671,8 @@ struct QsaProjectKernel
     const auto kvHeads = configData[3];
     const auto headDim = configData[4];
     auto copy = [](const Ort::ConstValue& value, std::size_t count) {
+      if (value.GetTensorTypeAndShapeInfo().GetElementCount() != count)
+        throw std::runtime_error("Qwen4 tensor size mismatch");
       const auto* data = value.GetTensorData<float>();
       return std::vector<float>(data, data + count);
     };
@@ -782,6 +796,8 @@ struct QsaSelectRopeKernel
     const auto queryHeads = c[0], headDim = c[1], tokens = c[2],
                blockSize = c[3], blockTopK = c[4];
     auto copy = [](const Ort::ConstValue& v, std::size_t n) {
+      if (v.GetTensorTypeAndShapeInfo().GetElementCount() != n)
+        throw std::runtime_error("Qwen4 tensor size mismatch");
       const auto* p = v.GetTensorData<float>();
       return std::vector<float>(p, p + n);
     };
@@ -873,6 +889,8 @@ struct MoeExpertPartialKernel
     const auto tokens = c[1], hiddenSize = c[2], intermediate = c[3], experts = c[4],
                topK = c[5], expertBegin = c[6], expertEnd = c[7];
     auto copy = [](const Ort::ConstValue& v, std::size_t n) {
+      if (v.GetTensorTypeAndShapeInfo().GetElementCount() != n)
+        throw std::runtime_error("Qwen4 tensor size mismatch");
       const auto* p = v.GetTensorData<float>();
       return std::vector<float>(p, p + n);
     };

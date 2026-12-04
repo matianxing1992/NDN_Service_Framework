@@ -7,7 +7,7 @@
 | [T00 · Toy 合同与两轮会话](#t00--toy-合同与两轮会话) | IN_PROGRESS | — | 40 层同构 toy 图、PP cut20、EP 单层/40 层结构循环已跑通；待独立参考、NDNSF-DI 角色计划和 MiniNDN。 | 2026-12-04 05:48 -06:00 |
 | [T01 · 冻结物料和 CPU FULL](#t01--冻结物料和-cpu-full) | BLOCKED | T00 | 33 个 BF16 shard 已下载并通过 SHA256 校验；完整 PyTorch 前向已取得 logits/80.6 GB RSS；待 Toy 合同、ONNX 工件和 FULL 候选验收。 | 2026-12-04 06:02 -06:00 |
 | [T02 · PP 与会话](#t02--pp-与会话) | BLOCKED | T01 | 已核算 cut20 两段权重并定位现有会话接续；待 T01 工件和安装版双段验证。 | 2026-12-04 03:09 -06:00 |
-| [T03 · EP 与全量对照](#t03--tp-与全量对照) | BLOCKED | T02 | 已核对 BF16 专家切片轴和 SUM 端口；待实际双 rank 贡献、状态和峰值。 | 2026-12-04 03:09 -06:00 |
+| [T03 · EP 与全量对照](#t03--ep-与全量对照) | BLOCKED | T02 | 已核对 BF16 专家切片轴和 SUM 端口；待实际双 rank 贡献、状态和峰值。 | 2026-12-04 03:09 -06:00 |
 
 ### T00 · Toy 合同与两轮会话
 
@@ -54,7 +54,7 @@
 - [ ] 本机 MiniNDN 按冻结的两轮前缀和同一总线程预算跑真实 EP2，与 T01／T02 同口径比较。
   在相同安装候选回归 Qwen3 dense 的 PP／TP 及 Wan。按整组内存预算验收，记录耗时、NVMe、wait 和
   网络字节。分开保存正确性和正式计时，检查正常退出及无缓存越界。
-- 设计绑定见 [EP2](contracts/execution.md#ep2)和 [验收](spec.md#验收)。跨角色 SUM 与 request
+- 设计绑定见 [EP2](contracts/execution.md#ep2)、[EP2 rank 契约](contracts/ep2-qwen4-toy.md)和 [验收](spec.md#验收)。跨角色 SUM 与 request
   状态的统计和检查均绑定原生生产路径。
 
 ## 本轮审查记录
@@ -193,3 +193,8 @@ tensor_parallel ONNX 布局。实现仍需 expert-range partial/role plan。
 
 GatedDelta T=2 maxabs 7.45e-9；Attention T=2 maxabs 5.59e-9（恒等 RoPE）；
 逐 token M-RoPE 仍待接入。
+
+
+### 2026-12-04 审计 AUD-5df251cf 处置
+
+修正 manifest/indexer/PLE 行数、T03 锚点、EP2 shared expert 表述；D1/D2/D3(QSA)/D7/D8 仍开放。

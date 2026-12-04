@@ -10,7 +10,7 @@ contract replaces the earlier TP2 draft. It is not implemented yet.
 | --- | --- | --- | --- |
 | Router / top-8 | replicated, same routing | replicated, same routing | none |
 | Routed experts | experts `[0,128)` | experts `[128,256)` | per-token partial of `[T,hidden]`, then SUM |
-| Shared expert | computed once (rank0) | not computed | broadcast result or add once at SUM |
+| Shared expert | replicated computation | replicated computation | only rank0 adds it once at SUM |
 | PLE / HC / attention | replicated | replicated | none |
 | LM head / sampling | rank0 only | none | token feedback to both ranks |
 
@@ -29,5 +29,5 @@ contract replaces the earlier TP2 draft. It is not implemented yet.
 ## Status
 
 The old `tensor_parallel` ONNX layout is the wrong mechanism for this model and is
-not required. Implementation still needs an expert-range MoE partial op/role plan and
-MiniNDN evidence; this document is not TP2/EP2 completion.
+not required. `MoeExpertPartial` exists; EP2 role planning, SUM rank/lineage checks
+and MiniNDN evidence are still missing. This document is not EP2 completion.

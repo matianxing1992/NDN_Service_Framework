@@ -27,7 +27,7 @@
     "ngram_size": 3,
     "heads_per_ngram": 8,
     "head_dim": 8,
-    "table_rows": 161280
+    "table_rows": 1024
   },
   "moe": {
     "experts": 256,
@@ -49,16 +49,12 @@
   "indexer": {
     "n_heads": 4,
     "kv_heads": 1,
-    "head_dim": 128,
-    "budget": 8,
+    "head_dim": 8,
+    "budget": 16,
     "compress_ratio": 4
   },
   "vocab_size": 256,
   "cut": 20,
-  "tp_split": [
-    8,
-    8
-  ],
   "generator": "tests/fixtures/spec275/generate-qwen4-toy40.py",
   "generated_onnx_sha256": "sha256:b642e3a49577513399460cbab1d5a4c8ec7f6f22bb551d0ed924fb32a1a73091",
   "generated_onnx_nodes": 284,

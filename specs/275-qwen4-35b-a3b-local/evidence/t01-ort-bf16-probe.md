@@ -972,3 +972,21 @@ tiny Qwen4 layer3 attention、T=2 prefill、因果 mask、恒等 RoPE：
 tiny Qwen4 T=2 prefill、随机逐 token cos/sin 对比 PyTorch：
 
 - maxabs `5.59e-9`，通过。
+
+## 审计回应 AUD-5df251cf（2026-12-04）
+
+- D1（MoeExpertPartial/MoePartial 全量 F32 拷贝）：接受。当前 custom op 仍要求 F32
+  initializer 并复制整组专家权重，与 BF16 外置权重和 200 GB 预算有冲突；需改为
+  Gather 选中行后局部 Cast，并实测峰值。
+- D2（partial/SUM 无 rank/edge/lineage）：接受。`qwen4MoeSum` 只校验元素数；EP2 身份
+  校验尚未实现。
+- D3（prefill 未闭合）：部分不同意。Attention 已在 `db6db83d` 支持 T>1，并在
+  `9a4caae4` 支持逐 token M-RoPE；QSA indexer 仍只处理单 query，prefill 未完全闭合。
+- D4（manifest 漂移）：接受并修正。`ple.table_rows=1024`、`indexer.head_dim=8`、
+  `indexer.budget=16`，移除 `tp_split`；Python 守卫测试增加这三项和无 `tp_split` 断言。
+- D5（shared expert 矛盾）：接受并修正 `contracts/ep2-qwen4-toy.md`：两 rank 复制计算，
+  仅 rank0 在 SUM 后加一次。
+- D6（T03 锚点/EP2 契约入口）：接受并修正。
+- D7（旧 MoePartial 仍注册）：接受为风险；尚未加 deprecation/EP 拒绝。
+- D8（config 哨兵不一致）：接受，尚未统一。
+- 新增 copy element-count 校验（custom op），native 测试仍通过。
