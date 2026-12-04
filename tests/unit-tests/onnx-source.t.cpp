@@ -1319,6 +1319,25 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
   const auto moeForward = qwen4::qwen4MoeForward({1.0F, 2.0F}, 1, 2, 2, 2, 1,
                                                  moeWeights, 0, 2);
   BOOST_CHECK(moeForward == std::vector<float>({0.0F, 0.0F}));
+  qwen4::MoeWeights splitWeights;
+  splitWeights.router = {1, 0, 0, 0};
+  splitWeights.gateUp = {1, 0, 0, 1, 1, 0, 0, 0};
+  splitWeights.down = {1, 0, 1, 0};
+  splitWeights.sharedGateProj.assign(4, 0.0F);
+  splitWeights.sharedUpProj.assign(4, 0.0F);
+  splitWeights.sharedDownProj.assign(4, 0.0F);
+  splitWeights.sharedGate.assign(2, 0.0F);
+  const auto fullMoe = qwen4::qwen4MoeForward({1.0F, 0.0F}, 1, 2, 2, 2, 1,
+                                              splitWeights, 0, 2);
+  const qwen4::MoeRouting splitRouting = qwen4::qwen4MoeRoute(
+    {1.0F, 0.0F}, 1, 2, 2, 1, splitWeights.router);
+  const auto part0 = qwen4::qwen4MoePartial({1.0F, 0.0F}, splitRouting, 1, 2, 2, 1,
+                                             splitWeights.gateUp, splitWeights.down, 0, 1);
+  const auto part1 = qwen4::qwen4MoePartial({1.0F, 0.0F}, splitRouting, 1, 2, 2, 1,
+                                             splitWeights.gateUp, splitWeights.down, 1, 2);
+  const auto splitMoe = qwen4::qwen4MoeSum({part0, part1}, 2);
+  BOOST_CHECK_CLOSE(fullMoe.at(0), splitMoe.at(0), 0.0001);
+  BOOST_CHECK_CLOSE(fullMoe.at(1), splitMoe.at(1), 0.0001);
 }
 
 BOOST_AUTO_TEST_CASE(ExternalBf16RowsRequireCastBeforeCpuMatMul)

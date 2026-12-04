@@ -326,3 +326,13 @@ expert）两个 custom op。ORT 1.26 CPU 零权重 MoePartial toy 图输出 `0`�
 
 `ndnsf.qwen4::MoeShared` 已用 ORT 1.26 CPU 零权重 toy 图验证，输出 `0`。
 MoePartial/MoeShared 均已实际可调用；TP 双 rank 图仍待组合。
+
+## TP2 routed partial 等价性（2026-12-04）
+
+Native test 用 1 token/2 hidden/2 intermediate、expert0 的构造 gate/up/down：
+
+- 单 rank full MoE `[lo,hi)=[0,2)`；
+- rank0 `[0,1)` + rank1 `[1,2)`；
+- `qwen4MoeSum` 结果与 full 在 0.0001% 内一致。
+
+这是 TP MoE 数学的 native 等价性证据；尚未进入 ONNX 双 rank 图或 NDN。
