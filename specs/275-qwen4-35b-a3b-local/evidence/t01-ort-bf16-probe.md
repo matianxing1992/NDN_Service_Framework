@@ -111,3 +111,11 @@ RMSNorm、key/query gate、short conv 和残差组合为 `[tokens, streams, hidd
 并返回下一卷积状态。Native test 使用 1 token/1 stream/1 hidden、单行 BF16 表和
 全 1 权重，得到 `11.6969366` 与状态 `[0,...,0,1]`；测试通过。真实投影权重/PLE 表
 尚未接入。
+
+## 四流 hyper-connection mixer（2026-12-04）
+
+新增 `qwen4HcMix`：grouped RMSNorm → /streams + SiLU down → sigmoid up →
+按 stream 加权平均，可选 `2*sigmoid(block/streams)` injection。Native test 用
+1 token/1 stream/1 hidden 全 1 权重验证 `mixed=0.6750375274`、
+`injection=1.4621171573`，并验证 no-injection 路径；测试通过。真实 hc 权重
+尚未接入。

@@ -6,6 +6,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-generation.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/onnx-tensor-type.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-ple.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-hc.hpp"
 
 #include <boost/process.hpp>
 #include <onnx/onnx_pb.h>
@@ -1174,6 +1175,17 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
   std::vector<float> expectedPleState(9, 0.0F);
   expectedPleState.back() = 1.0F;
   BOOST_CHECK(nextState == expectedPleState);
+  qwen4::HcWeights hcWeights;
+  hcWeights.norm = {1.0F};
+  hcWeights.down = {1.0F};
+  hcWeights.up = {1.0F};
+  hcWeights.block = {1.0F};
+  const auto hc = qwen4::qwen4HcMix(pleHidden, 1, 1, 1, 1, hcWeights, 1e-6F, true);
+  BOOST_CHECK_CLOSE(hc.mixed.at(0), 0.6750375274F, 0.0001);
+  BOOST_CHECK_CLOSE(hc.injection.at(0), 1.46211716F, 0.0001);
+  const auto hcNoInject = qwen4::qwen4HcMix(pleHidden, 1, 1, 1, 1, hcWeights, 1e-6F, false);
+  BOOST_CHECK(hcNoInject.mixed == hc.mixed);
+  BOOST_CHECK(hcNoInject.injection.empty());
 }
 
 BOOST_AUTO_TEST_CASE(ExternalBf16RowsRequireCastBeforeCpuMatMul)
