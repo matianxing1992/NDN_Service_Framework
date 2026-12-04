@@ -802,3 +802,15 @@ tiny Qwen4 PLE + DynamicCache 两步：
 
 这是完整的 4 层 toy 两轮状态接续证据（含 PLE context/conv 和 Attention KV）。仍需
 把同一机制扩到 40 层并写入 catalog/MiniNDN。
+
+## 40 层 stateful toy 两轮对比（2026-12-04）
+
+把 40 层 toy 图（30 GDN + 10 full、PLE、HC、MoE）的全部 GDN conv/recurrent、
+Attention KV、PLE conv 和 n-gram context 暴露为图输入/输出：
+
+- 第 1 步 padding 前 hidden maxabs `2.50e-5`；
+- 第 2 步 hidden maxabs `1.43e-5`；
+- 第 2 步 selected token 从 `[0,0]` 更新为 `[0,1]`，并接续第 1 步全部状态。
+
+这是 40 层 toy 两轮状态接续的独立 PyTorch 对比；下一步是把同一状态签名写入
+catalog/role state mapping，并用于 MiniNDN。

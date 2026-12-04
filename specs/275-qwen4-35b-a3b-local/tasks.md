@@ -165,3 +165,8 @@ custom op KV 两步接续与 PyTorch 一致（y1 3.73e-9，y2 2.10e-9）。
 ### 2026-12-04 4层 stateful 两轮
 
 4 层图暴露全部 GDN/Attention/PLE 状态，两步输出 1.29e-5 / 1.09e-5。
+
+
+### 2026-12-04 40层 stateful 两轮
+
+40 层全状态两步与 PyTorch 一致（2.50e-5 / 1.43e-5）。
