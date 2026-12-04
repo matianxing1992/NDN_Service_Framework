@@ -198,3 +198,8 @@ GatedDelta T=2 maxabs 7.45e-9；Attention T=2 maxabs 5.59e-9（恒等 RoPE）；
 ### 2026-12-04 审计 AUD-5df251cf 处置
 
 修正 manifest/indexer/PLE 行数、T03 锚点、EP2 shared expert 表述；D1/D2/D3(QSA)/D7/D8 仍开放。
+
+
+### 2026-12-04 EP2 SUM 校验
+
+新增 qwen4MoeSumChecked，合法/重复 rank/错 epoch native 测试通过；待接入 DI 与 NDN。

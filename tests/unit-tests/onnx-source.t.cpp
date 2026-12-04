@@ -1356,6 +1356,14 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
   const auto expertSum = qwen4::qwen4MoeSum({expert0, expert1}, 2);
   BOOST_CHECK_CLOSE(fullExpert.at(0), expertSum.at(0), 0.0001);
   BOOST_CHECK_CLOSE(fullExpert.at(1), expertSum.at(1), 0.0001);
+  const auto checkedSum = qwen4::qwen4MoeSumChecked(
+    {expert0, expert1}, 2, {0, 1}, 1, 2, 3, 1, 2, 3);
+  BOOST_CHECK_CLOSE(fullExpert.at(0), checkedSum.at(0), 0.0001);
+  BOOST_CHECK_CLOSE(fullExpert.at(1), checkedSum.at(1), 0.0001);
+  BOOST_CHECK_THROW(qwen4::qwen4MoeSumChecked(
+    {expert0, expert1}, 2, {0, 0}, 1, 2, 3, 1, 2, 3), std::invalid_argument);
+  BOOST_CHECK_THROW(qwen4::qwen4MoeSumChecked(
+    {expert0, expert1}, 2, {0, 1}, 2, 2, 3, 1, 2, 3), std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_CASE(ExternalBf16RowsRequireCastBeforeCpuMatMul)

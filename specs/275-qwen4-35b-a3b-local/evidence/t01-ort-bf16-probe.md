@@ -990,3 +990,16 @@ tiny Qwen4 T=2 prefill、随机逐 token cos/sin 对比 PyTorch：
 - D7（旧 MoePartial 仍注册）：接受为风险；尚未加 deprecation/EP 拒绝。
 - D8（config 哨兵不一致）：接受，尚未统一。
 - 新增 copy element-count 校验（custom op），native 测试仍通过。
+
+## EP2 SUM 身份校验（2026-12-04）
+
+新增 `qwen4MoeSumChecked`：要求 partials=2、ranks 精确为 `{0,1}`、epoch/layer/edge
+与期望一致，再按秩求和。
+
+native test 覆盖：
+
+- 合法 rank/epoch/layer/edge：与 full routed 一致；
+- 重复 rank `{0,0}`：抛错；
+- 错 epoch：抛错。
+
+这补上了 SUM 的 rank/edge 校验入口；尚未接入 custom op/DI role plan。

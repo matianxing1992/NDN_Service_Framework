@@ -44,6 +44,14 @@ qwen4MoeExpertPartial(const std::vector<float>& hidden, const MoeRouting& routin
 MoeChannelRange
 qwen4MoeChannelRange(std::int64_t rank, std::int64_t ranks, std::int64_t intermediate);
 
+/** Sum two rank partials after exact rank/epoch/layer/edge identity checks. */
+std::vector<float>
+qwen4MoeSumChecked(const std::vector<std::vector<float>>& partials,
+                   std::size_t elements, const std::vector<std::int64_t>& ranks,
+                   std::int64_t epoch, std::int64_t layer, std::int64_t edge,
+                   std::int64_t expectedEpoch, std::int64_t expectedLayer,
+                   std::int64_t expectedEdge);
+
 /** Sum the rank partials in rank order with a fixed element count. */
 std::vector<float>
 qwen4MoeSum(const std::vector<std::vector<float>>& partials, std::size_t elements);

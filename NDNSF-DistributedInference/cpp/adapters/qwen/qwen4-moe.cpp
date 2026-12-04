@@ -257,4 +257,26 @@ qwen4MoeExpertPartial(const std::vector<float>& hidden, const MoeRouting& routin
   return output;
 }
 
+
+std::vector<float>
+qwen4MoeSumChecked(const std::vector<std::vector<float>>& partials,
+                   std::size_t elements, const std::vector<std::int64_t>& ranks,
+                   std::int64_t epoch, std::int64_t layer, std::int64_t edge,
+                   std::int64_t expectedEpoch, std::int64_t expectedLayer,
+                   std::int64_t expectedEdge)
+{
+  if (partials.size() != 2 || ranks.size() != 2 || elements == 0 ||
+      ranks.at(0) != 0 || ranks.at(1) != 1 ||
+      epoch != expectedEpoch || layer != expectedLayer || edge != expectedEdge)
+    throw std::invalid_argument("QWEN4_MOE_SUM_IDENTITY");
+  for (const auto& partial : partials)
+    if (partial.size() != elements)
+      throw std::invalid_argument("QWEN4_MOE_SUM_SIZE");
+  std::vector<float> output(elements, 0.0F);
+  for (const auto& partial : partials)
+    for (std::size_t index = 0; index < elements; ++index)
+      output[index] += partial[index];
+  return output;
+}
+
 } // namespace ndnsf::di::qwen4
