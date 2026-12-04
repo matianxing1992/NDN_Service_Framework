@@ -1089,3 +1089,15 @@ catalog 通过 `NativeRequestCatalog::load`，state mapping 为 `state_in -> sta
 测试 `RequestCatalogLoadsQwen4Ep2Layer` 通过。
 
 未执行：本地 ORT 1.16 与 custom-op 库的 ABI 26 不匹配，数值运行仍需匹配的 ORT 1.26/1.32。
+
+## 一层 EP2 数值运行（2026-12-04）
+
+用本机 `/opt/onnxruntime-1.26.0` 的 C++ API 加载 `qwen4-ep2-layer.onnx` 与
+`build/libndnsf-qwen4-custom-ops.so`：
+
+- 两个 rank 分支均执行；
+- `MoeSum` 输出 `partial`；
+- `state_out = state_in + partial`，实测 `state_minus_sum=0.000000`；
+- `partial_norm=0.002917`（非零）。
+
+修复 `MoeSum` 输出形状为 `[1,T*H]`，避免 1D ReduceSum 广播成标量。

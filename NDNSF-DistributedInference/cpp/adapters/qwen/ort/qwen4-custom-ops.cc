@@ -1090,6 +1090,51 @@ struct QsaSelectRopeMaskOp
 private:
   const char* m_provider;
 };
+
+struct MoeSumKernel
+{
+  MoeSumKernel(const OrtApi&, const OrtKernelInfo*) {}
+  void Compute(OrtKernelContext* context) const
+  {
+    Ort::KernelContext ctx(context);
+    auto copy = [](const Ort::ConstValue& v) {
+      const auto* p = v.GetTensorData<float>();
+      return std::vector<float>(p, p + v.GetTensorTypeAndShapeInfo().GetElementCount());
+    };
+    const auto a = copy(ctx.GetInput(0));
+    const auto b = copy(ctx.GetInput(1));
+    if (a.size() != b.size())
+      throw std::runtime_error("Qwen4MoeSum size");
+    const auto* r0 = ctx.GetInput(2).GetTensorData<std::int64_t>();
+    const auto* r1 = ctx.GetInput(3).GetTensorData<std::int64_t>();
+    const auto* c = ctx.GetInput(4).GetTensorData<std::int64_t>();
+    if (c[0] != 6) throw std::runtime_error("Qwen4MoeSum config");
+    const auto result = ndnsf::di::qwen4::qwen4MoeSumChecked(
+      {a, b}, a.size(), {r0[0], r1[0]}, c[1], c[2], c[3], c[4], c[5], c[6]);
+    std::vector<std::int64_t> outShape{1, static_cast<std::int64_t>(a.size())};
+    auto output = ctx.GetOutput(0, outShape);
+    std::copy(result.begin(), result.end(), output.GetTensorMutableData<float>());
+  }
+  static std::int64_t tokensFrom(Ort::KernelContext&) { return 0; }
+};
+struct MoeSumOp : Ort::CustomOpBase<MoeSumOp, MoeSumKernel>
+{
+  explicit MoeSumOp(const char* p) : m_provider(p) {}
+  void* CreateKernel(const OrtApi& api, const OrtKernelInfo* info) const
+  { return new MoeSumKernel(api, info); }
+  const char* GetName() const { return "MoeSum"; }
+  const char* GetExecutionProviderType() const { return m_provider; }
+  size_t GetInputTypeCount() const { return 5; }
+  ONNXTensorElementDataType GetInputType(size_t i) const
+  {
+    if (i == 2 || i == 3 || i == 4) return ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+    return ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  }
+  size_t GetOutputTypeCount() const { return 1; }
+  ONNXTensorElementDataType GetOutputType(size_t) const { return ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT; }
+private:
+  const char* m_provider;
+};
 } // namespace
 
 extern "C" OrtStatus* ORT_API_CALL
@@ -1116,6 +1161,7 @@ RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
       static MoeExpertPartialOp moeExpertPartial("CPUExecutionProvider");
       static MoeExpertPartialBf16Op moeExpertPartialBf16("CPUExecutionProvider");
       static MoeExpertPartialBf16LocalOp moeExpertPartialBf16Local("CPUExecutionProvider");
+      static MoeSumOp moeSum("CPUExecutionProvider");
       static MoeSharedOp moeShared("CPUExecutionProvider");
       Ort::CustomOpDomain result("ndnsf.qwen4");
       result.Add(&ngram);
@@ -1135,6 +1181,7 @@ RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
       result.Add(&moeExpertPartial);
       result.Add(&moeExpertPartialBf16);
       result.Add(&moeExpertPartialBf16Local);
+      result.Add(&moeSum);
       result.Add(&moeShared);
       return result;
     }();
