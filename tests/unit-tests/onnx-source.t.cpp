@@ -14,6 +14,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-delta-decode.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-qsa.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-mrope.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-attention.hpp"
 
 #include <boost/process.hpp>
 #include <onnx/onnx_pb.h>
@@ -1281,6 +1282,20 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
   BOOST_CHECK_CLOSE(rotated.at(64), 1.0F, 0.0001);
   BOOST_CHECK_THROW(qwen4::qwen4MropeFrequencies(1, 2, 3, 0, 64, 1e7, 11, 11, 10),
                     std::invalid_argument);
+  qwen4::AttentionWeights attentionWeights;
+  attentionWeights.qProj = {1, 0, 0, 0, 0, 0, 0, 0};
+  attentionWeights.kProj = {1, 0, 0, 0};
+  attentionWeights.vProj = {1, 0, 0, 0};
+  attentionWeights.oProj = {1, 0, 0, 0};
+  attentionWeights.qNorm = {0, 0};
+  attentionWeights.kNorm = {0, 0};
+  const std::vector<float> identityRope{1, 1};
+  const std::vector<float> zeroRope{0, 0};
+  const auto attention = qwen4::qwen4AttentionStep(
+    {1.0F, 0.0F}, attentionWeights, {{}, {}}, 2, 1, 1, 2,
+    identityRope, zeroRope, {});
+  BOOST_CHECK_CLOSE(attention.output.at(0), 0.5F, 0.0001);
+  BOOST_CHECK_CLOSE(attention.output.at(1), 0.0F, 0.0001);
 }
 
 BOOST_AUTO_TEST_CASE(ExternalBf16RowsRequireCastBeforeCpuMatMul)

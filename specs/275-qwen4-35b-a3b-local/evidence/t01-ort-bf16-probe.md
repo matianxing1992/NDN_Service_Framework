@@ -198,3 +198,11 @@ relu 点积/√head_dim 打分，选 top block 的 token 加尾部未满块，�
 sections 11/11/10、三维 text/height/width 重排、rotate-half。Native test 用
 position (1,2,3)、全 1 head 验证 `[-0.30116868, 1.38177329, …, 1]` 和非法
 headDim 拒绝；测试通过。QSA attention 的 mask/cache 仍未接入。
+
+## Qwen4 full-attention decode step（2026-12-04）
+
+新增 `qwen4AttentionStep`：q_proj 的 query/gate 切分、K/V projection、
+Q/K per-head RMSNorm（1+weight）、M-RoPE、GQA repeat、causal/selected mask、
+softmax、sigmoid gate、o_proj，并维护 K/V cache。Native test 用 1 head/2D
+identity 权重验证输出 `[0.5,0]`；测试通过。QSA selected mask 的 cache/tail
+和真实权重仍待接入。
