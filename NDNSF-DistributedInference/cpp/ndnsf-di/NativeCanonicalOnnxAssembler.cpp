@@ -136,7 +136,8 @@ std::mutex nativeAssemblyFinalizationMutex;
 
 void
 validateBoundedMaterialJson(const std::vector<std::uint8_t>& bytes,
-                            const char* error)
+                            const char* error,
+                            std::uint64_t maxTokens = MaxMaterialJsonTokens)
 {
   if (bytes.empty())
     throw std::runtime_error(error);
@@ -168,20 +169,20 @@ validateBoundedMaterialJson(const std::vector<std::uint8_t>& bytes,
     if (ch == '"') {
       inString = true;
       stringLength = 0;
-      if (++strings > MaxMaterialJsonTokens)
+      if (++strings > maxTokens)
         throw std::runtime_error(error);
     }
     else if (ch == '{' || ch == '[') {
-      if (++depth > MaxMaterialJsonDepth || ++tokens > MaxMaterialJsonTokens)
+      if (++depth > MaxMaterialJsonDepth || ++tokens > maxTokens)
         throw std::runtime_error(error);
     }
     else if (ch == '}' || ch == ']') {
-      if (depth == 0 || ++tokens > MaxMaterialJsonTokens)
+      if (depth == 0 || ++tokens > maxTokens)
         throw std::runtime_error(error);
       --depth;
     }
     else if (ch == ',' || ch == ':') {
-      if (++tokens > MaxMaterialJsonTokens)
+      if (++tokens > maxTokens)
         throw std::runtime_error(error);
     }
   }
@@ -209,9 +210,10 @@ isSha256Digest(const std::string& value)
 
 void
 validateMaterialObjectRecords(const boost::property_tree::ptree& objects,
-                              const char* error)
+                              const char* error,
+                              std::size_t maxObjects = MaxMaterialReceiptObjects)
 {
-  if (objects.size() > MaxMaterialReceiptObjects)
+  if (objects.size() > maxObjects)
     throw std::runtime_error(error);
   for (const auto& item : objects) {
     if (!item.first.empty() || item.second.size() > 7)
@@ -255,7 +257,7 @@ validateMaterialObjectRecords(const boost::property_tree::ptree& objects,
 
 void
 validateMaterialReceiptTree(const boost::property_tree::ptree& receipt,
-                             const char* error)
+                            const char* error, std::size_t maxObjects)
 {
   std::set<std::string> seenKeys;
   for (const auto& field : receipt) {
@@ -277,7 +279,7 @@ validateMaterialReceiptTree(const boost::property_tree::ptree& receipt,
   const auto objects = receipt.get_child_optional("materialObjects");
   if (!objects)
     throw std::runtime_error(error);
-  validateMaterialObjectRecords(*objects, error);
+  validateMaterialObjectRecords(*objects, error, maxObjects);
 }
 
 std::uint64_t nowMs()
@@ -859,16 +861,32 @@ parseNativeCanonicalMaterialReceipt(const std::vector<std::uint8_t>& bytes,
   const std::string& sourceDigest, const std::string& graphDigest,
   const std::string& materialIdentityDigest, const std::string& materialManifestDigest)
 {
-  validateBoundedMaterialJson(bytes, "DI_CANONICAL_MATERIAL_RECEIPT_INVALID");
+  return parseNativeCanonicalMaterialReceipt(bytes, sourceDigest, graphDigest,
+    materialIdentityDigest, materialManifestDigest, NativeMaterialReceiptSource::PROTECTED);
+}
+
+boost::property_tree::ptree
+parseNativeCanonicalMaterialReceipt(const std::vector<std::uint8_t>& bytes,
+  const std::string& sourceDigest, const std::string& graphDigest,
+  const std::string& materialIdentityDigest, const std::string& materialManifestDigest,
+  NativeMaterialReceiptSource source)
+{
+  constexpr auto error = "DI_CANONICAL_MATERIAL_RECEIPT_INVALID";
+  const bool filesystem = source == NativeMaterialReceiptSource::FILESYSTEM;
+  if (filesystem && bytes.size() > NativeCanonicalMaterialPublicationMaxBytes)
+    throw std::runtime_error(error);
+  validateBoundedMaterialJson(bytes, error, filesystem ? 2 * MaxMaterialJsonTokens
+                                                       : MaxMaterialJsonTokens);
   boost::property_tree::ptree receipt;
   try {
     std::istringstream input(std::string(bytes.begin(), bytes.end()));
     boost::property_tree::read_json(input, receipt);
   }
   catch (const std::exception&) {
-    throw std::runtime_error("DI_CANONICAL_MATERIAL_RECEIPT_INVALID");
+    throw std::runtime_error(error);
   }
-  validateMaterialReceiptTree(receipt, "DI_CANONICAL_MATERIAL_RECEIPT_INVALID");
+  validateMaterialReceiptTree(receipt, error, filesystem
+    ? NATIVE_FILESYSTEM_MATERIAL_RECEIPT_MAX_OBJECTS : MaxMaterialReceiptObjects);
   if (receipt.get<std::string>("schema", "") != "ndnsf-di-canonical-material-receipt-v1" ||
       receipt.get<std::string>("sourceDigest", "") != sourceDigest ||
       receipt.get<std::string>("graphDigest", "") != graphDigest ||
@@ -3344,7 +3362,9 @@ prepareNativeCanonicalOnnxRole(
           materialReceiptName, materialReceiptDigest, materialReceiptBytes,
           "material-receipt");
         materialReceipt = parseNativeCanonicalMaterialReceipt(receiptBytes, sourceDigest,
-          projection.assemblyContract().graphDigest, materialIdentityDigest, materialManifestDigest);
+          projection.assemblyContract().graphDigest, materialIdentityDigest, materialManifestDigest,
+          filesystemMaterials ? NativeMaterialReceiptSource::FILESYSTEM
+                              : NativeMaterialReceiptSource::PROTECTED);
         materialObjects = &*materialReceipt.get_child_optional("materialObjects");
         materialMetadataBytes += materialReceiptBytes;
         receiptBytes.clear();

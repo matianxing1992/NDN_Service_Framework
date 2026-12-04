@@ -145,6 +145,12 @@ Qwen4 不能可靠地直接导出为一个带 Python 循环的 ONNX 图。最小
 预算。ORT CPU 不支持某 dtype/op 时，失败必须停在该 entry 的 session 初始化或首算子，不得
 静默回退到另一后端。
 
+`NativeFilesystemArtifactPublisher::publish` 在生成本机物料回执前校验记录总数。
+`prepareNativeCanonicalOnnxRole` 通过已选角色的物料名和 Provider 配置选择文件缓存读取器，
+核对回执的名称、内容摘要及模型身份后，以 `FILESYSTEM` 调用 `parseNativeCanonicalMaterialReceipt`。
+该路径支持至多 131,072 条记录，单对象仍上限 64 MiB，同时保留解析内存预算。远端回执、内联记录
+和 owner 恢复沿用 65,536 条记录的上限；回执字段与逐块校验规则相同。
+
 **状态端口。** 每个 `qwen4_layer_*` 必须显式暴露本层状态，不能依赖 ORT stateful session 隐式
 保存：linear 层为 `conv_state[conv_dim,3]` 与 `recurrent_state[32,128,128]`；full 层为
 K/V cache、indexer raw-key cache、`indexer_position_ids` 和未完成 block；PLE 为

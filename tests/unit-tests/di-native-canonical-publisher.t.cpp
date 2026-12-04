@@ -17,6 +17,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalRolePreparer.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalPreparationCatalog.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/material-receipt.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/protected-preparation-index.hpp"
 #include "ndn-service-framework/ProtectedBlobManifest.hpp"
 
@@ -195,6 +196,55 @@ struct TransportFixture
 }
 
 BOOST_AUTO_TEST_SUITE(Spec182CanonicalPublisher)
+
+BOOST_AUTO_TEST_CASE(FilesystemReceiptSupportsFullSizeCheckpointChunkCount)
+{
+  const auto source = nativePlanningDigest("filesystem-test-source");
+  const auto graph = nativePlanningDigest("filesystem-test-graph");
+  const auto material = nativePlanningDigest("filesystem-test-material");
+  const auto manifest = nativePlanningDigest("filesystem-test-manifest");
+  const auto tensor = nativePlanningDigest("filesystem-test-tensor").substr(7);
+  const auto payload = nativePlanningDigest("filesystem-test-payload");
+  const auto prefix = "/8=fixture/8=requester/8=NDNSF/8=MODEL-CACHE/8=" + material.substr(7) +
+                      "/8=RANGE/8=" + tensor + "/8=";
+  const auto makeReceipt = [&] (std::size_t count) {
+    auto body = nativeCanonicalJson(NativeJson{
+      {"schema", "ndnsf-di-canonical-material-receipt-v1"},
+      {"sourceDigest", source}, {"graphDigest", graph}, {"materialIdentityDigest", material},
+      {"materialManifestDigest", manifest}});
+    body.pop_back();
+    body += ",\"materialObjects\":[";
+    for (std::size_t i = 0; i < count; ++i) {
+      if (i != 0) body += ',';
+      body += "{\"payloadId\":\"initializer-header-" + tensor + "-chunk-" + std::to_string(i) +
+              "\",\"dataName\":\"" + prefix + std::to_string(i * (1ULL << 20)) + "/8=1048576/8=" +
+              payload.substr(7) + "\",\"digest\":\"" + payload + "\",\"bytes\":1048576}";
+    }
+    body += "]}";
+    return std::vector<std::uint8_t>(body.begin(), body.end());
+  };
+  const auto invalid = [] (const std::runtime_error& error) {
+    return std::string_view(error.what()) == "DI_CANONICAL_MATERIAL_RECEIPT_INVALID";
+  };
+  {
+    // This count crosses the protected record limit while staying below its token limit.
+    const auto protectedOverflow = makeReceipt(65537);
+    BOOST_CHECK_EXCEPTION(parseNativeCanonicalMaterialReceipt(protectedOverflow, source, graph,
+      material, manifest), std::runtime_error, invalid);
+  }
+  {
+    // A representative 35B-sized index, without requiring the model weight bytes.
+    const auto filesystem = makeReceipt(110000);
+    BOOST_REQUIRE_LT(filesystem.size(), NativeCanonicalMaterialPublicationMaxBytes);
+    const auto parsed = parseNativeCanonicalMaterialReceipt(filesystem, source, graph,
+      material, manifest, NativeMaterialReceiptSource::FILESYSTEM);
+    BOOST_CHECK_EQUAL(parsed.get_child("materialObjects").size(), 110000U);
+  }
+  const auto overflow = makeReceipt(NATIVE_FILESYSTEM_MATERIAL_RECEIPT_MAX_OBJECTS + 1);
+  BOOST_REQUIRE_LT(overflow.size(), NativeCanonicalMaterialPublicationMaxBytes);
+  BOOST_CHECK_EXCEPTION(parseNativeCanonicalMaterialReceipt(overflow, source, graph, material,
+    manifest, NativeMaterialReceiptSource::FILESYSTEM), std::runtime_error, invalid);
+}
 
 using Input = CanonicalPublisherInput;
 

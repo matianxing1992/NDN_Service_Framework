@@ -3,12 +3,17 @@
 
 #include <boost/property_tree/ptree.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
 
 namespace ndnsf::di {
+
+enum class NativeMaterialReceiptSource { PROTECTED, FILESYSTEM };
+
+inline constexpr std::size_t NATIVE_FILESYSTEM_MATERIAL_RECEIPT_MAX_OBJECTS = 1U << 17;
 
 /** Shared bound for temporary parser storage, checked by the publisher and assembler. */
 inline constexpr std::optional<std::uint64_t>
@@ -30,6 +35,12 @@ boost::property_tree::ptree
 parseNativeCanonicalMaterialReceipt(const std::vector<std::uint8_t>& bytes,
   const std::string& sourceDigest, const std::string& graphDigest,
   const std::string& materialIdentityDigest, const std::string& materialManifestDigest);
+
+boost::property_tree::ptree
+parseNativeCanonicalMaterialReceipt(const std::vector<std::uint8_t>& bytes,
+  const std::string& sourceDigest, const std::string& graphDigest,
+  const std::string& materialIdentityDigest, const std::string& materialManifestDigest,
+  NativeMaterialReceiptSource source);
 
 } // namespace ndnsf::di
 

@@ -1420,3 +1420,39 @@ Toy 的已验证安装链由 `DI_NativeRequester` 创建 `NativeFilesystemSource
 摘要后生成角色 sidecar。按 111 GB 文本物料，原生块上限为 1 MiB，单个 manifest 或 receipt
 对象上限为 64 MiB。T01 先核对真实导出后两种索引的编码大小、角色闭包和制备峰值，随后执行
 单 Provider 两轮实测。该核对使用现有本地缓存机制和角色认证条件。
+
+### T01 实尺边界验证
+
+111,036,131,864 B 的文本物料至少需要 105,893 个 1 MiB 块，超过 `NativeCanonicalOnnxAssembler`
+原有的 65,536 条回执记录上限。按原生四字段回执，JSON 标记数也会超过旧上限。复核
+`KVCache@8027f6c6`，该分支使用相同的计数限制。修复让本机发布与读取共享 131,072 条记录的上限，
+使用原有 64 MiB 字节上限和解析预算预留。保留已安装的五参数解析符号及远端路径行为。
+
+Waf `onnx-source` 定向验证通过 4 个用例和 188 个断言，包括 110,000 条本机回执接受、65,537 条
+远端回执拒绝、本机上限加一拒绝、局部范围内容校验与旧 owner 回执。合计 wall 132.67 s，进程峰值
+RSS 为 1,110,024 KiB。测试二进制 SHA-256 `b55feeea842da6a93146cd13775d7e109063622f2168abc4a9e17d4326965a7b`。
+安装版 DI 库 SHA-256 `593198b7092c3b79aecce6759dbc6dc3cff04a8eb08009758d81348ed8783c19`，
+`nm -D -C` 核对新旧解析符号同时存在。`results/spec275-local-receipt.aNSBIyZh/native-regression.log`
+含选择器和实测资源数据。
+
+同一安装候选运行了 40 层 Toy FULL 的本机 MiniNDN 两轮。配置 SHA-256
+`a671c40ac6dd4eb7ff6c33a8acfa99d11e9667c915497455985d86e9c5e41016`，boot
+`2a27b59337fe46d78e0ea27e63b9f442`，日志确认 `rootFetch=local repoFetch=skipped`。
+两轮 Requester wall 为 2585.469／367.657 ms，CPU 为 317.487／141.745 ms。token 与 T00 一致，
+次轮命中状态且无旧前缀重算，12 项自然退出。结构化摘要与清理在同一结果目录，临时运行目录已移除，
+文件系统可用量增加 38,719,488 B。此运行验证安装读取链，11 万条的覆盖来自原生回执定向用例。
+
+本地下载残片包含完整的 `model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight`。
+读取该范围，得到 320,007,168 B 的 `[1250028,128]` BF16 表，范围实测 SHA-256
+`26bcf7b7ea674f9abdb4766de54f8e8fb3e2bec86dc13917aad262ad2c6b3609`，该值只标识本机样本。
+直接用安装 ORT 1.26.0 运行 `PleGather → Cast`，两种输入各对比五行、640 个 FP32 值，均逐位
+一致，越界行由 `QWEN4_PLE_ROW` 拒绝。独立 C++ 探针直接按源偏移读 BF16 字节对照。
+
+| 表 | 逻辑字节 | 进程峰值 RSS KiB | wall s |
+| --- | ---: | ---: | ---: |
+| 残片中的第一个逻辑 shard | 320,007,168 | 26,032 | 0.02 |
+| 插入四行样本的稀疏实尺表 `[160003584,128]` | 40,960,917,504 | 26,256 | 0.04 |
+
+实尺表占用 16,384 B 磁盘块，探针确认了 4 GiB 以上的偏移和末行。源范围描述、图、探针和日志在
+`results/spec275-real-ple-probe.8q1kjnNH/`；探针结束后移除源硬链接和稀疏副本。真实 128 个
+PLE shard 的内容与完整模型执行仍待本机正式工件验证。

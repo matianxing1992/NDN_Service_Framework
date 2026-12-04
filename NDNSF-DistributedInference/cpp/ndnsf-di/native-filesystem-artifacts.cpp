@@ -1,5 +1,6 @@
 #include "native-filesystem-artifacts.hpp"
 
+#include "material-receipt.hpp"
 #include "native-material-fragment-cache.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/native-owned-initializer-file.hpp"
 #include "ndn-service-framework/ProducerDataNaming.hpp"
@@ -115,6 +116,8 @@ NativeFilesystemArtifactPublisher::publish(
   if (modelKey.empty() || serviceName.empty() || !source.materialManifest)
     throw std::invalid_argument("DI_FILESYSTEM_CACHE_MATERIALS_REQUIRED");
   const auto& manifest = *source.materialManifest;
+  if (manifest.payloads.size() > NATIVE_FILESYSTEM_MATERIAL_RECEIPT_MAX_OBJECTS)
+    throw std::runtime_error("DI_FILESYSTEM_CACHE_RECEIPT_OBJECT_LIMIT");
   manifest.validate([&] { control.requireActive(); });
   if (manifest.sourceDigest != model.canonicalSourceDigest ||
       manifest.graphDigest != model.canonicalGraphDigest ||
