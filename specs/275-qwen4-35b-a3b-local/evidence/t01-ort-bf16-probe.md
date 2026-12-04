@@ -213,3 +213,9 @@ identity 权重验证输出 `[0.5,0]`；测试通过。QSA selected mask 的 cac
 injection 加回 `[tokens,streams,hidden]` 残差。Native test 验证
 `hyper {1,2,3,2}` + `sublayer {10,10}×0.5` 得到 `{6,7,8,7}` 和尺寸拒绝；
 测试通过。C++ toy layer 仍待组合。
+
+## MoE block 合并（2026-12-04）
+
+新增 `qwen4MoeBlock`：按 rank 顺序求和 routed partial，再与 shared expert
+逐元素相加；Native test 验证 `{1,2}+{3,4}+shared{5,6} = {9,12}` 和 shape
+拒绝；测试通过。真实 routed/shared 权重和 NDN 依赖仍待接入。

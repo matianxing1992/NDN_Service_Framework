@@ -179,4 +179,15 @@ qwen4MoeShared(const std::vector<float>& hidden, std::int64_t tokens,
   return output;
 }
 
+std::vector<float>
+qwen4MoeBlock(const std::vector<std::vector<float>>& routedPartials,
+              const std::vector<float>& shared, std::size_t elements)
+{
+  if (shared.size() != elements)
+    throw std::invalid_argument("QWEN4_MOE_BLOCK");
+  auto output = qwen4MoeSum(routedPartials, elements);
+  for (std::size_t index = 0; index < elements; ++index) output[index] += shared[index];
+  return output;
+}
+
 } // namespace ndnsf::di::qwen4

@@ -1226,6 +1226,9 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
   const auto summed = qwen4::qwen4MoeSum({{1, 2, 3}, {4, 5, 6}}, 3);
   BOOST_CHECK(summed == std::vector<float>({5, 7, 9}));
   BOOST_CHECK_THROW(qwen4::qwen4MoeSum({{1, 2}}, 3), std::invalid_argument);
+  const auto moeBlock = qwen4::qwen4MoeBlock({{1, 2}, {3, 4}}, {5, 6}, 2);
+  BOOST_CHECK(moeBlock == std::vector<float>({9, 12}));
+  BOOST_CHECK_THROW(qwen4::qwen4MoeBlock({{1, 2}}, {5}, 2), std::invalid_argument);
   const auto delta = qwen4::qwen4GatedDeltaStep(
     {1, 0}, {1, 0}, {2, 0, 2, 0}, {1, 1}, {0, 0},
     std::vector<float>(8, 0.0F), 1, 2, 2, 2);

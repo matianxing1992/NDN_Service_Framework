@@ -46,6 +46,11 @@ qwen4MoeShared(const std::vector<float>& hidden, std::int64_t tokens,
                const std::vector<float>& gateProj, const std::vector<float>& upProj,
                const std::vector<float>& downProj, const std::vector<float>& gate);
 
+/** Combine routed partials and the shared expert into one MoE output. */
+std::vector<float>
+qwen4MoeBlock(const std::vector<std::vector<float>>& routedPartials,
+              const std::vector<float>& shared, std::size_t elements);
+
 } // namespace ndnsf::di::qwen4
 
 #endif
