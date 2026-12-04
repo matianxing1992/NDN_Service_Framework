@@ -266,3 +266,9 @@ DI `ONNX_SOURCE` catalog 和角色计划。
 `ndnsf.qwen4::MoeForward` 已加入 custom-op 库：hidden/router/gateUp/down/shared
 四权重/config，输出 `[tokens,hidden]`。ORT 零权重 toy 图（1×2、2 experts/top1）
 得到 `[0,0]`，与 native MoE forward 一致。尚未接入 DI catalog。
+
+## GatedDelta custom op（2026-12-04）
+
+`ndnsf.qwen4::GatedDelta` 已加入 custom-op 库：13 输入（hidden/9 组权重/
+convState/recurrent/config），3 输出（output/convState/recurrent）。ORT 1.26 CPU
+toy 图验证输出 `[1.03387,0]`，与 native decode 一致。尚未接入 DI catalog。

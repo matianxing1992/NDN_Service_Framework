@@ -5,6 +5,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-ple.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-hc.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-moe.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-delta-decode.hpp"
 
 #include <cstdint>
 #include <limits>
@@ -340,6 +341,85 @@ struct MoeForwardOp : Ort::CustomOpBase<MoeForwardOp, MoeForwardKernel>
 private:
   const char* m_provider;
 };
+
+struct GatedDeltaKernel
+{
+  GatedDeltaKernel(const OrtApi&, const OrtKernelInfo*) {}
+
+  void Compute(OrtKernelContext* context) const
+  {
+    Ort::KernelContext ctx(context);
+    const auto hidden = ctx.GetInput(0);
+    const auto config = ctx.GetInput(12);
+    const auto* configData = config.GetTensorData<std::int64_t>();
+    if (configData[0] != 5)
+      throw std::runtime_error("Qwen4GatedDelta config must contain five integers");
+    const auto hiddenSize = configData[1];
+    const auto keyHeads = configData[2];
+    const auto valueHeads = configData[3];
+    const auto keyDim = configData[4];
+    const auto valueDim = configData[5];
+    auto copy = [](const Ort::ConstValue& value, std::size_t count) {
+      const auto* data = value.GetTensorData<float>();
+      return std::vector<float>(data, data + count);
+    };
+    const auto convDim = 2 * keyHeads * keyDim + valueHeads * valueDim;
+    const auto valueWidth = valueHeads * valueDim;
+    ndnsf::di::qwen4::GatedDeltaWeights weights;
+    weights.inQkv = copy(ctx.GetInput(1), convDim * hiddenSize);
+    weights.inZ = copy(ctx.GetInput(2), valueWidth * hiddenSize);
+    weights.inB = copy(ctx.GetInput(3), valueHeads * hiddenSize);
+    weights.inA = copy(ctx.GetInput(4), valueHeads * hiddenSize);
+    weights.conv = copy(ctx.GetInput(5), convDim * 4);
+    weights.out = copy(ctx.GetInput(6), hiddenSize * valueWidth);
+    weights.normGated = copy(ctx.GetInput(7), valueDim);
+    weights.aLog = copy(ctx.GetInput(8), valueHeads);
+    weights.dtBias = copy(ctx.GetInput(9), valueHeads);
+    ndnsf::di::qwen4::GatedDeltaState state;
+    state.conv = copy(ctx.GetInput(10), convDim * 3);
+    state.recurrent = copy(ctx.GetInput(11), valueHeads * keyDim * valueDim);
+    const auto* hiddenData = hidden.GetTensorData<float>();
+    const auto result = ndnsf::di::qwen4::qwen4GatedDeltaDecode(
+      std::vector<float>(hiddenData, hiddenData + hiddenSize), weights, state, hiddenSize,
+      keyHeads, valueHeads, keyDim, valueDim, 1e-6F);
+    std::vector<std::int64_t> outputShape{hiddenSize};
+    auto output = ctx.GetOutput(0, outputShape);
+    std::copy(result.output.begin(), result.output.end(), output.GetTensorMutableData<float>());
+    std::vector<std::int64_t> convShape{convDim * 3};
+    auto convState = ctx.GetOutput(1, convShape);
+    std::copy(result.state.conv.begin(), result.state.conv.end(),
+              convState.GetTensorMutableData<float>());
+    std::vector<std::int64_t> recurrentShape{valueHeads * keyDim * valueDim};
+    auto recurrent = ctx.GetOutput(2, recurrentShape);
+    std::copy(result.state.recurrent.begin(), result.state.recurrent.end(),
+              recurrent.GetTensorMutableData<float>());
+  }
+};
+
+struct GatedDeltaOp : Ort::CustomOpBase<GatedDeltaOp, GatedDeltaKernel>
+{
+  explicit GatedDeltaOp(const char* provider) : m_provider(provider) {}
+  void* CreateKernel(const OrtApi& api, const OrtKernelInfo* info) const
+  {
+    return new GatedDeltaKernel(api, info);
+  }
+  const char* GetName() const { return "GatedDelta"; }
+  const char* GetExecutionProviderType() const { return m_provider; }
+  size_t GetInputTypeCount() const { return 13; }
+  ONNXTensorElementDataType GetInputType(size_t index) const
+  {
+    return index == 12 ? ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 :
+                         ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  }
+  size_t GetOutputTypeCount() const { return 3; }
+  ONNXTensorElementDataType GetOutputType(size_t) const
+  {
+    return ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  }
+
+private:
+  const char* m_provider;
+};
 } // namespace
 
 extern "C" OrtStatus* ORT_API_CALL
@@ -354,12 +434,14 @@ RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
       static PleLayerOp layer("CPUExecutionProvider");
       static HcMixOp hc("CPUExecutionProvider");
       static MoeForwardOp moe("CPUExecutionProvider");
+      static GatedDeltaOp delta("CPUExecutionProvider");
       Ort::CustomOpDomain result("ndnsf.qwen4");
       result.Add(&ngram);
       result.Add(&gather);
       result.Add(&layer);
       result.Add(&hc);
       result.Add(&moe);
+      result.Add(&delta);
       return result;
     }();
     return ortApi->AddCustomOpDomain(options, domain);
