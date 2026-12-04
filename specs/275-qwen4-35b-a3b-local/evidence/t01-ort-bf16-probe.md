@@ -824,3 +824,14 @@ generate-qwen4-stateful-stack.py <config.json> stateful.onnx <libndnsf-qwen4-cus
 ```
 
 结果与之前一致：step1 `2.503e-5`，step2 `1.432e-5`。说明该验证不依赖临时脚本。
+
+## ONNX_SOURCE state binding 限制（2026-12-04）
+
+通过临时 stderr 定位：`bindCatalogStateContracts` 对 ONNX_SOURCE 使用
+DECLARED binding；此时 `declared` 来自候选的 `roleStateInputsByRole`，FULL/ONNX_SOURCE
+候选没有该状态，declared=0，而 catalog 提供了 1 个 role 的 state mapping，直接报
+`incomplete role cover`。
+
+结论：ONNX_SOURCE 不能仅靠 catalog `state_inputs` 附加状态；必须先让 splitter/候选
+从图或 catalog 构造 `roleStateInputsByRole/roleStateOutputsByRole`，或让
+ONNX_SOURCE 支持 SOURCE binding。这是新的 DI 接口工作，尚未实现。
