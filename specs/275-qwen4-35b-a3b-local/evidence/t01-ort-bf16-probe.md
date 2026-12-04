@@ -184,3 +184,10 @@ RMSNormGated、out projection。Native test 用 1 key/1 value head、2×2 状态
 新增 `qwen4MoeShared`：shared gate/up/down MLP、SiLU、独立 sigmoid gate；
 Native test 用 1 hidden/1 intermediate 全 1 权重得到 `0.3655292893`，
 并验证 gate 长度拒绝。测试通过。真实 shared 权重与 routed 输出合并仍待接入。
+
+## QSA block selection（2026-12-04）
+
+新增 `qwen4QsaSelect`：按 `compress_ratio=4` 对 key 做 block mean pooling，
+relu 点积/√head_dim 打分，选 top block 的 token 加尾部未满块，返回升序 token
+索引。Native test 用 2D query/8 keys 验证选择 `[0,1,2,3]` 和非法 blockSize；
+测试通过。Indexer 的 layernorm/RoPE、4 query heads 和真实 attention mask 仍待接入。

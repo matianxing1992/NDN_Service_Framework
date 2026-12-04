@@ -12,6 +12,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-delta-conv.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-gated-norm.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-delta-decode.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-qsa.hpp"
 
 #include <boost/process.hpp>
 #include <onnx/onnx_pb.h>
@@ -1263,6 +1264,14 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
   BOOST_CHECK_CLOSE(shared.at(0), 0.3655292893F, 0.0001);
   BOOST_CHECK_THROW(qwen4::qwen4MoeShared({1.0F}, 1, 1, 1, {1.0F}, {1.0F}, {1.0F},
                                            {1.0F, 1.0F}), std::invalid_argument);
+  const std::vector<float> qsaQuery{1, 0};
+  const std::vector<float> qsaKeys{
+    1, 0, 1, 0, 1, 0, 1, 0,
+    0, 1, 0, 1, 0, 1, 0, 1};
+  const auto selected = qwen4::qwen4QsaSelect(qsaQuery, 1, 2, qsaKeys, 8, 4, 1);
+  BOOST_CHECK(selected == std::vector<std::int64_t>({0, 1, 2, 3}));
+  BOOST_CHECK_THROW(qwen4::qwen4QsaSelect({1, 0}, 1, 2, qsaKeys, 8, 0, 1),
+                    std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_CASE(ExternalBf16RowsRequireCastBeforeCpuMatMul)
