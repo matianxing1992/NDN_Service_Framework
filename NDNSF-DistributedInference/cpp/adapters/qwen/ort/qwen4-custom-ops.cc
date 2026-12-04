@@ -8,6 +8,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-delta-decode.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-attention.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-qsa.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-qsa-project.hpp"
 
 #include <cstdint>
 #include <limits>
@@ -611,6 +612,68 @@ struct QsaSelectOp : Ort::CustomOpBase<QsaSelectOp, QsaSelectKernel>
 private:
   const char* m_provider;
 };
+
+struct QsaProjectKernel
+{
+  QsaProjectKernel(const OrtApi&, const OrtKernelInfo*) {}
+
+  void Compute(OrtKernelContext* context) const
+  {
+    Ort::KernelContext ctx(context);
+    const auto config = ctx.GetInput(6);
+    const auto* configData = config.GetTensorData<std::int64_t>();
+    if (configData[0] != 5)
+      throw std::runtime_error("Qwen4QsaProject config must contain five integers");
+    const auto hiddenSize = configData[1];
+    const auto queryHeads = configData[2];
+    const auto kvHeads = configData[3];
+    const auto headDim = configData[4];
+    auto copy = [](const Ort::ConstValue& value, std::size_t count) {
+      const auto* data = value.GetTensorData<float>();
+      return std::vector<float>(data, data + count);
+    };
+    const auto hidden = copy(ctx.GetInput(0), hiddenSize);
+    const auto qkWeight = copy(ctx.GetInput(1),
+                               (queryHeads + kvHeads) * headDim * hiddenSize);
+    const auto qNorm = copy(ctx.GetInput(2), headDim);
+    const auto kNorm = copy(ctx.GetInput(3), headDim);
+    const auto cos = copy(ctx.GetInput(4), headDim);
+    const auto sin = copy(ctx.GetInput(5), headDim);
+    const auto result = ndnsf::di::qwen4::qwen4QsaProject(
+      hidden, hiddenSize, qkWeight, qNorm, kNorm, queryHeads, kvHeads, headDim, cos, sin);
+    std::vector<std::int64_t> qShape{queryHeads, headDim};
+    auto query = ctx.GetOutput(0, qShape);
+    std::copy(result.query.begin(), result.query.end(), query.GetTensorMutableData<float>());
+    std::vector<std::int64_t> kShape{kvHeads, headDim};
+    auto key = ctx.GetOutput(1, kShape);
+    std::copy(result.key.begin(), result.key.end(), key.GetTensorMutableData<float>());
+  }
+};
+
+struct QsaProjectOp : Ort::CustomOpBase<QsaProjectOp, QsaProjectKernel>
+{
+  explicit QsaProjectOp(const char* provider) : m_provider(provider) {}
+  void* CreateKernel(const OrtApi& api, const OrtKernelInfo* info) const
+  {
+    return new QsaProjectKernel(api, info);
+  }
+  const char* GetName() const { return "QsaProject"; }
+  const char* GetExecutionProviderType() const { return m_provider; }
+  size_t GetInputTypeCount() const { return 7; }
+  ONNXTensorElementDataType GetInputType(size_t index) const
+  {
+    return index == 6 ? ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 :
+                        ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  }
+  size_t GetOutputTypeCount() const { return 2; }
+  ONNXTensorElementDataType GetOutputType(size_t) const
+  {
+    return ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  }
+
+private:
+  const char* m_provider;
+};
 } // namespace
 
 extern "C" OrtStatus* ORT_API_CALL
@@ -629,6 +692,7 @@ RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
       static HcExpandOp expand("CPUExecutionProvider");
       static AttentionOp attention("CPUExecutionProvider");
       static QsaSelectOp qsa("CPUExecutionProvider");
+      static QsaProjectOp qsaProject("CPUExecutionProvider");
       Ort::CustomOpDomain result("ndnsf.qwen4");
       result.Add(&ngram);
       result.Add(&gather);
@@ -639,6 +703,7 @@ RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* api)
       result.Add(&expand);
       result.Add(&attention);
       result.Add(&qsa);
+      result.Add(&qsaProject);
       return result;
     }();
     return ortApi->AddCustomOpDomain(options, domain);

@@ -289,3 +289,9 @@ K/V cache、selected indices、config；输出 attention、更新后的 K/V。OR
 `ndnsf.qwen4::QsaSelect` 已加入库：query/rawKeys/config → 选中 token 索引。
 ORT 1.26 CPU toy 图（1 head/2D、8 keys、block 4、top1）得到 `[0,1,2,3]`，
 与 native QSA selection 一致。
+
+## QsaProject custom op（2026-12-04）
+
+`ndnsf.qwen4::QsaProject` 已加入库：hidden/qkWeight/qNorm/kNorm/cos/sin/config
+→ query/key。ORT toy 图得到 `query[0]=key[0]=1.41421`，与 native QSA projection
+一致。
