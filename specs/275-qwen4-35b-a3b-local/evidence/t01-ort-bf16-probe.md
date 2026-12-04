@@ -432,3 +432,16 @@ T01/T02/T03 的参考侧，但尚未与 custom-op 图对齐。
 
 这是首个 **custom op 与独立 PyTorch 权重/输出** 的直接对齐，不再只是同一
 实现的 PP/TP 自洽。下一步按同样方式覆盖 PLE/GDN/Attention/MoE。
+
+## PLE 独立交叉验证（未通过，待查）
+
+用 tiny Qwen4 的 PLE 权重和 `input_ids=[5,6]` 与 PyTorch `ple` 输出对齐：
+
+- HcMix 已通过（maxabs ~1e-7）；
+- PLE 的 `PleNgram` 生成 id 与 PyTorch 不一致：
+  - 第二个 token 的 16 个 id 完全一致；
+  - 第一个 token 的 id 最大差 8870；
+- 因此 PLE 输出 maxabs 仍为 1.8e4，不能作为通过证据。
+
+初步定位：差异集中在首 token 的上下文/段起始或 head 偏移；先保留该失败边界，
+不调整容差、不把 PLE 标为通过。
