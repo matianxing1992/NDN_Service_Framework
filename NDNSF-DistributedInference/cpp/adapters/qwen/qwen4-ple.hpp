@@ -68,6 +68,24 @@ qwen4PleLinear(const std::vector<float>& input, std::int64_t tokens,
                std::int64_t inputSize, std::int64_t outputSize,
                const std::vector<float>& weight);
 
+struct PleLayerWeights
+{
+  std::vector<float> key;
+  std::vector<float> value;
+  std::vector<float> normKey;
+  std::vector<float> normQuery;
+  std::vector<float> normConv;
+  std::vector<float> conv;
+};
+
+/** Run the PLE layer after ids/table have been materialized. */
+std::vector<float>
+qwen4PleLayer(const std::vector<float>& hidden, const std::vector<std::int64_t>& ngramIds,
+              const PleTable& table, std::int64_t tokens, std::int64_t streams,
+              std::int64_t hiddenSize, const PleLayerWeights& weights,
+              float epsilon, const std::vector<float>& convState,
+              const std::vector<float>& convWeight, std::vector<float>* nextConvState);
+
 /** Grouped RMSNorm used by the PLE key/query/conv projections. */
 std::vector<float>
 qwen4PleRmsNorm(const std::vector<float>& input, std::int64_t tokens,

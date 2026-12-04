@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen4-ple.hpp"
+#include <cstring>
 #include <cmath>
 
 #include <algorithm>
@@ -217,6 +218,54 @@ qwen4PleLinear(const std::vector<float>& input, std::int64_t tokens,
                  weight[static_cast<std::size_t>(out * inputSize + in)];
       output[static_cast<std::size_t>(token * outputSize + out)] = static_cast<float>(value);
     }
+  return output;
+}
+
+std::vector<float>
+qwen4PleLayer(const std::vector<float>& hidden, const std::vector<std::int64_t>& ngramIds,
+              const PleTable& table, std::int64_t tokens, std::int64_t streams,
+              std::int64_t hiddenSize, const PleLayerWeights& weights,
+              float epsilon, const std::vector<float>& convState,
+              const std::vector<float>& convWeight, std::vector<float>* nextConvState)
+{
+  constexpr std::int64_t HEADS = 16;
+  const auto channels = streams * hiddenSize;
+  const auto embed = HEADS * table.columns;
+  if (tokens <= 0 || streams <= 0 || hiddenSize <= 0 || table.columns <= 0 ||
+      ngramIds.size() != static_cast<std::size_t>(tokens * HEADS) ||
+      hidden.size() != static_cast<std::size_t>(channels * tokens) ||
+      weights.key.size() != static_cast<std::size_t>(embed * channels) ||
+      weights.value.size() != static_cast<std::size_t>(embed * hiddenSize) ||
+      weights.normKey.size() != static_cast<std::size_t>(channels) ||
+      weights.normQuery.size() != static_cast<std::size_t>(channels) ||
+      weights.normConv.size() != static_cast<std::size_t>(channels) ||
+      convWeight.size() != static_cast<std::size_t>(channels * 4) ||
+      convState.size() != static_cast<std::size_t>(channels * 9))
+    throw std::invalid_argument("QWEN4_PLE_LAYER");
+  const auto rows = qwen4PleGatherBf16(table, ngramIds);
+  std::vector<float> embeddings(static_cast<std::size_t>(tokens * embed));
+  for (std::size_t index = 0; index < embeddings.size(); ++index) {
+    const auto bits = rows[index];
+    const auto wide = static_cast<std::uint32_t>(bits) << 16;
+    float value = 0;
+    std::memcpy(&value, &wide, sizeof(value));
+    embeddings[index] = value;
+  }
+  const auto key = qwen4PleLinear(embeddings, tokens, embed, channels, weights.key);
+  const auto value = qwen4PleLinear(embeddings, tokens, embed, hiddenSize, weights.value);
+  const auto keyNormed = qwen4PleRmsNorm(key, tokens, streams, hiddenSize, epsilon,
+                                          weights.normKey);
+  const auto queryNormed = qwen4PleRmsNorm(hidden, tokens, streams, hiddenSize, epsilon,
+                                            weights.normQuery);
+  const auto gated = qwen4PleGateValue(keyNormed, queryNormed, value, tokens, streams,
+                                       hiddenSize);
+  const auto convNormed = qwen4PleRmsNorm(gated, tokens, streams, hiddenSize, epsilon,
+                                           weights.normConv);
+  const auto conv = qwen4PleShortConv(convNormed, tokens, channels, convWeight, convState);
+  std::vector<float> output(gated.size());
+  for (std::size_t index = 0; index < output.size(); ++index)
+    output[index] = gated[index] + conv.output[index];
+  if (nextConvState != nullptr) *nextConvState = conv.state;
   return output;
 }
 

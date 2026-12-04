@@ -103,3 +103,11 @@ native test 同时覆盖正常 gather（3 行 × 4 列）和非法行/空表；�
 新增 `qwen4PleLinear`（row-major F32 权重 `[out, in]`），用于 PLE key/value
 投影的测试替身。Native test 验证 2×2 恒等投影和尺寸拒绝；测试通过。真实投影权重
 仍来自 Qwen4 checkpoint，尚未接入。
+
+## PLE 层组合（2026-12-04）
+
+新增 `qwen4PleLayer`：把 n-gram id、BF16 表 gather、key/value linear、grouped
+RMSNorm、key/query gate、short conv 和残差组合为 `[tokens, streams, hidden]` 输出，
+并返回下一卷积状态。Native test 使用 1 token/1 stream/1 hidden、单行 BF16 表和
+全 1 权重，得到 `11.6969366` 与状态 `[0,...,0,1]`；测试通过。真实投影权重/PLE 表
+尚未接入。

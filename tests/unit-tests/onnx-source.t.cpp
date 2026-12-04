@@ -1157,6 +1157,23 @@ BOOST_AUTO_TEST_CASE(Qwen4PleNgramIdsMatchFrozenLayerOneFacts)
   BOOST_CHECK(linear == expectedLinear);
   BOOST_CHECK_THROW(qwen4::qwen4PleLinear({1, 2}, 1, 2, 2, {1, 0, 0, 1, 1, 1}),
                     std::invalid_argument);
+  const std::vector<std::uint16_t> pleTable{0x3f80};
+  qwen4::PleLayerWeights pleWeights;
+  pleWeights.key.assign(16, 1.0F);
+  pleWeights.value.assign(16, 1.0F);
+  pleWeights.normKey.assign(1, 1.0F);
+  pleWeights.normQuery.assign(1, 1.0F);
+  pleWeights.normConv.assign(1, 1.0F);
+  const std::vector<float> pleHidden{1.0F};
+  const std::vector<std::int64_t> pleIds(16, 0);
+  std::vector<float> nextState;
+  const auto pleOutput = qwen4::qwen4PleLayer(
+    pleHidden, pleIds, {pleTable.data(), 1, 1}, 1, 1, 1, pleWeights, 1e-6F,
+    std::vector<float>(9, 0.0F), {0, 0, 0, 0}, &nextState);
+  BOOST_CHECK_CLOSE(pleOutput.at(0), 11.6969366F, 0.0001);
+  std::vector<float> expectedPleState(9, 0.0F);
+  expectedPleState.back() = 1.0F;
+  BOOST_CHECK(nextState == expectedPleState);
 }
 
 BOOST_AUTO_TEST_CASE(ExternalBf16RowsRequireCastBeforeCpuMatMul)
