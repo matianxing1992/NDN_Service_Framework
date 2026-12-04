@@ -675,3 +675,15 @@ F32 后：
 
 对应测试：`di-native-planning.t.cpp` 的 `RequestCatalogLoadsLinearQwen4ToyFull`。
 这说明 toy 的 FULL catalog 路径已打通；PP2/TP2 角色计划和 MiniNDN 仍未完成。
+
+## Toy PP/TP catalog 角色限制（2026-12-04）
+
+FULL catalog 已加载；继续尝试两角色计划：
+
+- `selection_mode=component`：在 toy 图上选 boundary 后，角色规划报图张量键缺失
+  （先 `h19c`，换节点后 `inj_0`）；
+- `selection_mode=tensor_parallel`：报
+  `unsupported two-rank ONNX operator: HcMix`。
+
+因此现有 ONNX_SOURCE partition 不支持 toy 的自定义算子图（至少 HcMix），
+PP2/TP2 需要标准算子图、或给 partition 增加自定义算子布局支持。临时测试已回退。
