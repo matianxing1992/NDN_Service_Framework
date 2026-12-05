@@ -228,6 +228,9 @@ BF16 kernel 在每个专家的贡献累加完成后记录该路由槽位，算�
 `prepare-native-deployment.py` 校验后投影为 `limits.preparation_timeout_ms`。`DI_NativeRequester`
 将其用于 `RuntimeConfig::preparationJobTimeout` 和 `User::prepare` 的调用选项，接纳范围为
 1 至 3,600,000 ms。旧配置沿用 `bootstrap_ms` 作为准备时限。Runtime 启动与正式请求分别读取各自的预算。
+会话请求的原生提交入口对用户给定的请求上限和授权的剩余保留期取较短者，wire 请求期限至少比
+会话保留期限早 1 ms。提交时同步确定本机执行期限。若剩余时间已无法覆盖 ACK 窗口，请求在发送前失败。
+接续沿用已提交 checkpoint 的保留期限。
 
 `NativeFilesystemArtifactPublisher::publish` 在生成本机物料回执前校验记录总数。
 `prepareNativeCanonicalOnnxRole` 通过已选角色的物料名和 Provider 配置选择文件缓存读取器，

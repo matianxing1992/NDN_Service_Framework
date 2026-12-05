@@ -1933,6 +1933,23 @@ SUM 组核对 6 个 token、2,120 个张量，最大绝对差 `9.08971e-7`，运
 该阶段整组峰值 `112,533,807,104 B`，限额事件及 OOM kill 均为 0。角色 sidecar、会话及最终峰值
 仍待本次后续阶段。现有宿主停机测试的 8 个定向用例通过，覆盖原生时限录入、拒绝非法时限及
 操作员等待；收据位于 `direct-local-ranges-regression/managed-stop.log`。
+第四次正式 FULL 完成角色装配和首轮 CPU 推理，实际生成 `[760, 1156, 1066]` 并提交前缀长度
+17 的 checkpoint。首轮从请求提交至首 token 为 2,238.965 s，至完成为 2,268.722 s。
+第二轮收到 ACK 后，在 `ACK_CLOSED` 报 `DI_NATIVE_CONVERSATION_RETENTION_SHORTER_THAN_REQUEST`，
+未执行第二轮。提交时会话只剩约 1,329 s，先前仍给第二轮 3,300 s 的请求期限。
+整个推理进程组实测高水位 `199,933,026,304 B`，峰值判据通过，Provider 以 0 退出，
+8 个受管进程均未被强制终止。原始收据在 `formal-full-qualification.attempt-4/`。
+对照 `origin/KVCache@8027f6c6`，该分支有相同的计划拒绝且尚未在请求提交时缩短时限。
+修正在原生提交处约束期限，保留原有计划与 grant 检查。
+Waf 的 `PreparedConversationCommitsTwoNativeTurns` 通过 41 个断言，覆盖续轮使用原保留期前
+1 ms 的 wire 期限，以及剩余时间小于 ACK 窗口时的发送前拒绝。安装版缩尺 EP2 配置 60 s 的
+请求上限和 61 s 的会话保留期。首轮用 5.316 s，第二轮用 2.932 s，两轮接续和 2,120 个张量
+通过核对，9 个受管进程自然退出。收据位于 `retention-deadline-ep2/`。
+用同一正式 BF16 图和冻结输入，以独立 CPU ORT 全历史重放得到两轮 token
+`[760, 1156, 1066]` 和 `[760, 1156, 579]`。第一轮与实际 Provider 输出一致。
+参考运行耗时 538.613 s，整组峰值 `19,120,885,760 B`，收据位于
+`official-full-independent-token-reference/`。该重放只核对 token，完整推理仍需两轮张量与状态证据。
+第四次运行的旧角色 sidecar 已回收，保留首轮 checkpoint、输出和采集。
 
 兼容性检查发现旧 Qwen3 PP 目录省略 `publication` 时，renderer 对 `stored_part_material_bytes` 的读取
 会提前失败。对照 `origin/KVCache@8027f6c6`，该分支没有对应的部署入口。当前实现只沿用目录实际声明的
