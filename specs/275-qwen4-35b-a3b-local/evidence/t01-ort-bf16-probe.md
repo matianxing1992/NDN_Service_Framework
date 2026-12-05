@@ -1870,6 +1870,9 @@ Waf 构建并安装新版生成器，安装入口 SHA-256 为
 自然退出，回收运行目录。验证在 `catalog-material-budget-check/`，复用正式权重重新准入 FULL
 后启动正式两轮验证，正式单轮请求设为 3,300 s，启动、准备和内存限额分别仍为 30 s、3,600 s、
 200 GB。
+先用重封存的 EP2 缩尺资产走安装版 renderer 和 `ndnsf-di cluster check` 复核这组正式时限。
+确认 Requester 启动、准备、请求和两个 Provider 的装配超时投影正确，会话保留与 Authority grant
+均为 3,600 s。配置准入收据在 `catalog-material-budget-check/formal-timeouts-probe/`，临时根目录已回收。
 
 兼容性检查发现旧 Qwen3 PP 目录省略 `publication` 时，renderer 对 `stored_part_material_bytes` 的读取
 会提前失败。对照 `origin/KVCache@8027f6c6`，该分支没有对应的部署入口。当前实现只沿用目录实际声明的
