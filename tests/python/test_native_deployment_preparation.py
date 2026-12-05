@@ -1410,6 +1410,39 @@ class SingleProviderGpuProjectionTest(unittest.TestCase):
         self.assertEqual(rows["itiger06"]["gpuAllocated"], 4)
         self.assertEqual(rows["itiger06"]["gpuFree"], 4)
 
+    def test_cuda_profiles_carry_provider_devices_without_touching_cpu_profiles(self):
+        experiments = ROOT / "Experiments"
+        cpu_profile, cpu_layout = prepare.load_profile(experiments, "qwen06b-pp-cpu-distributed")
+        self.assertEqual(cpu_profile["backend"], "onnxruntime-cpu")
+        self.assertIsNone(cpu_layout.get("providerDevices"))
+        profile, layout = prepare.load_profile(experiments, "qwen06b-pp-cuda-distributed")
+        self.assertEqual(profile["backend"], "onnxruntime-cuda")
+        self.assertEqual(profile["catalog"], "fixtures/native-deployment/qwen06b-catalog-cuda.json")
+        self.assertEqual(layout["providerDevices"], [["0"], ["0"]])
+        self.assertEqual(len(profile["turns"]), 2)
+        hybrid, hybrid_layout = prepare.load_profile(experiments, prepare.HYBRID_CUDA_PROFILE)
+        self.assertEqual(hybrid_layout["providerDevices"], [["0"], ["0"], ["0"]])
+        self.assertEqual(hybrid_layout["tensorDegrees"], [2, 1])
+        self.assertEqual(len(hybrid["turns"]), 4)
+        tp, tp_layout = prepare.load_profile(experiments, prepare.TP_CUDA_PROFILE)
+        self.assertIsNone(tp_layout)
+        self.assertEqual(tp["providerDevices"], [["0"], ["0"]])
+        catalog = json.loads((experiments / "fixtures/native-deployment/qwen06b-catalog-cuda.json").read_text())
+        self.assertEqual(catalog["recipe"]["backend_abi"], "onnxruntime-cuda-v1")
+        self.assertIn("onnxruntime-cuda", catalog["model"]["adapter"]["backends"])
+
+    def test_provider_device_validation_and_node_mapping(self):
+        self.assertEqual(
+            prepare._node_gpu_devices("worker-0", ["worker-0", "worker-1"], [["0"], ["0"]]), ["0"])
+        self.assertEqual(prepare._node_gpu_devices("control", ["worker-0"], [["0"]]), [])
+        self.assertEqual(prepare._validated_provider_devices([["0"], ["0"]], 2), [["0"], ["0"]])
+        with self.assertRaisesRegex(ValueError, "DEPLOYMENT_PROFILE_PROVIDER_DEVICES_INVALID"):
+            prepare._validated_provider_devices([[]], 2)
+        with self.assertRaisesRegex(ValueError, "DEPLOYMENT_PROFILE_PROVIDER_DEVICES_INVALID"):
+            prepare._validated_provider_devices([["0", "0"]], 1)
+        with self.assertRaisesRegex(ValueError, "DEPLOYMENT_PROFILE_PROVIDER_DEVICES_INVALID"):
+            prepare._validated_provider_devices([["0"]], 2)
+
     def test_nvidia_smi_memory_parser_ignores_unrelated_csv(self):
         rows = prepare.parse_nvidia_smi_memory(
             "0, 81559, 80000\n1, 81559, 100\n[Not Supported]\n")

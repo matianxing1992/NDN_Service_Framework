@@ -8493,3 +8493,20 @@ def test_apply_slurm_placement_supports_multi_gpu_provider_placement(monkeypatch
     bad_path.write_text(json.dumps(bad_node))
     with pytest.raises(ValueError, match='PROVIDER_SLOTS_INVALID'):
         module.load_slurm_placement(bad_path)
+
+
+def test_shared_gpu_device_requires_explicit_sharing(ops, deployment):
+    parser, _ = ops
+    root, config = deployment
+    config['nodes'][0]['gpu_devices'] = ['0']
+    providers = [actor for actor in config['actors'] if actor['kind'] == 'provider']
+    for actor in providers:
+        actor['resources'].update(gpu_devices=['0'], allow_sharing=False)
+    with pytest.raises(parser.DeploymentConfigError,
+                       match='shared device requires explicit sharing'):
+        parser.load_deployment(write_config(root, config))
+    for actor in providers:
+        actor['resources']['allow_sharing'] = True
+    frozen = parser.load_deployment(write_config(root, config))
+    assert [actor['resources']['gpu_devices'] for actor in frozen['actors']
+            if actor['kind'] == 'provider'] == [['0'], ['0']]

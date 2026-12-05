@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <set>
 #include <memory>
 #include <string>
 #include <vector>
@@ -59,6 +60,10 @@ struct ExecutionEvidence
   std::map<std::string, std::string> artifactDigests;
   std::vector<std::string> roles;
   bool cpuFallbackUsed = false;
+  /** Declared CPU fallback ops admitted by the deployment/catalog identity. */
+  std::vector<std::string> declaredCpuOps;
+  /** Per declared op, the number of model nodes that ran on the CPU EP. */
+  std::map<std::string, std::uint64_t> declaredCpuFallbackNodes;
   bool loadCompleted = false;
   bool warmupCompleted = false;
   // A CPU role may expose a boundary input whose authenticated contract
@@ -231,7 +236,8 @@ void applyOnnxRuntimeProviderProfile(
   const std::map<std::string, std::string>& modelNodes,
   const std::map<std::string, std::string>& optionalModelNodes,
   const std::map<std::string, std::string>& modelNodeAliases = {},
-  const ProfileObservationScope& scope = {});
+  const ProfileObservationScope& scope = {},
+  const std::set<std::string>& declaredCpuOps = {});
 
 /** Merge one profile capture's approved host integer audit into `evidence`.
  *

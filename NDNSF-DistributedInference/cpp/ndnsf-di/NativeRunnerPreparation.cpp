@@ -251,6 +251,32 @@ bindNativeRunnerPreparationContext(NativeModelRunnerSpec& spec,
   spec.metadata.erase("providerProfilePrefix");
   spec.metadata.erase("provider_profile_prefix");
   spec.metadata.erase("profileAfterRequest");
+  // Deployment-config identity may declare bounded operators that have no CUDA
+  // kernel on the selected device (sm75 GroupQueryAttention). The provider
+  // executable validates and exports the declaration; the runner admits only
+  // these operators on the CPU EP and the evidence gate records each one.
+  if (const auto* declaredCpuOps = std::getenv("NDNSF_DI_DECLARED_CPU_OPS");
+      declaredCpuOps != nullptr && *declaredCpuOps != '\0') {
+    const std::string value(declaredCpuOps);
+    if (value.size() > 512)
+      throw std::invalid_argument("declared CPU fallback op list is too long");
+    bool valid = true;
+    std::size_t start = 0;
+    while (valid && start <= value.size()) {
+      const auto end = value.find(',', start);
+      const auto token = value.substr(start, end == std::string::npos
+        ? std::string::npos : end - start);
+      if (token.empty() ||
+          token.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
+            != std::string::npos)
+        valid = false;
+      if (end == std::string::npos) break;
+      start = end + 1;
+    }
+    if (!valid)
+      throw std::invalid_argument("invalid declared CPU fallback op list");
+    spec.metadata["declaredCpuOps"] = value;
+  }
   const auto* profilePrefix = std::getenv("NDNSF_DI_ORT_PROFILE_PREFIX");
   if (!residentSession && profilePrefix != nullptr && *profilePrefix != '\0') {
     static std::atomic<std::uint64_t> profileSequence{0};

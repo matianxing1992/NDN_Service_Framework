@@ -935,6 +935,7 @@ def _translate_native(config, by_kind, resolve):
                 "cache-compatibility-source-dir",
                 "allow-selection-generation-options", "sample-kv-state-values",
                 "capture-ort-profiles",
+                "declared-cpu-ops",
                 "enable-segment-manifest",
                 "capture-complete-kv-state", "capture-logits-output",
                 "capture-max-request-bytes",
@@ -971,6 +972,12 @@ def _translate_native(config, by_kind, resolve):
                         "capture-complete-kv-state"):
                 if key in parameters:
                     _boolean(parameters[key], "provider.parameters." + key)
+            if "declared-cpu-ops" in parameters:
+                value = parameters["declared-cpu-ops"]
+                if (not isinstance(value, str) or len(value) > 512 or
+                        not re.fullmatch(r"[A-Za-z0-9_]+(,[A-Za-z0-9_]+)*", value)):
+                    _fail("provider.parameters.declared-cpu-ops",
+                          "expected comma-separated operator names")
             if "wan_generation" in requester:
                 if parameters.get("enable-segment-manifest") is False:
                     _fail("provider.parameters.enable-segment-manifest",

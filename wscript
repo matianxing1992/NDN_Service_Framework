@@ -155,6 +155,10 @@ def _validate_global_dependency_identity(conf):
     if os.environ.get('NDNSF_CONTAINER_BUILD') == '1':
         return
     receipt_path = HOST_DEPENDENCY_IDENTITY_FILE
+    if conf.options.host_dependency_identity:
+        if not os.path.isabs(conf.options.host_dependency_identity):
+            conf.fatal('--host-dependency-identity must be an absolute path')
+        receipt_path = conf.options.host_dependency_identity
     if not os.path.isfile(receipt_path):
         conf.fatal(
             f'Global dependency identity receipt is missing: {receipt_path}; '
@@ -390,6 +394,8 @@ def options(opt):
                       help='Installed ONNX 1.17 full-protobuf root (host default: /usr/local)')
     optgrp.add_option('--ort-probe-sdk-prefix', default='',
                       help='Isolated SDK for ort-required-operators only; does not change applications')
+    optgrp.add_option('--host-dependency-identity', default='',
+                      help='Alternate host dependency identity receipt for an isolated candidate build')
     optgrp.add_option('--ggml-prefix', default='',
                       help='Installed GGML CPU SDK for the DeepSeek GGUF expert backend')
     optgrp.add_option('--allow-container-runtime-rpath', action='store_true',
@@ -1358,13 +1364,16 @@ def build(bld):
             'Experiments/prepare-model-assets.py',
             'Experiments/prepare-deepseek-gguf-material.py',
             'Experiments/prepare-native-deployment.py',
+            'Experiments/NDNSF_DI_Qwen06B_2080Ti_Preflight.py',
             'Experiments/model_assets.py',
             'Experiments/native_probe_validation_links.py',
             'Experiments/TigerCluster/runtime/processes.py',
             'Experiments/profiles/qwen06b-tp-cpu.json',
+            'Experiments/profiles/qwen06b-tp-cuda.json',
             'Experiments/profiles/qwen06b-tp-benchmark-turns.json',
             'Experiments/Topology/qwen-cpu-tp-star.conf',
             'Experiments/profiles/qwen06b-pp-cpu.json',
+            'Experiments/profiles/qwen06b-pp-cuda.json',
             'Experiments/profiles/qwen06b-wired-star-cpu.json',
             'Experiments/profiles/qwen3-4b-pp11/profile.json',
             'Experiments/profiles/qwen3-4b-pp11/catalog.json',
@@ -1377,6 +1386,7 @@ def build(bld):
             'Experiments/fixtures/native-deployment/qwen06b-pp14-catalog.json',
             'Experiments/profiles/requirements-cpu-ops-py38.txt',
             'Experiments/fixtures/native-deployment/qwen06b-catalog.json',
+            'Experiments/fixtures/native-deployment/qwen06b-catalog-cuda.json',
             'Experiments/fixtures/native-deployment/qwen06b-catalog.provenance.json',
             'Experiments/fixtures/native-deployment/qwen06b-generation-options.json',
             'Experiments/fixtures/native-deployment/two-provider.conf',

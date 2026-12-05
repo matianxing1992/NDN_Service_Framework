@@ -1542,6 +1542,62 @@ BOOST_AUTO_TEST_CASE(GraphProfileRequiresCudaModelCoverageAndBoundedMetadata)
   BOOST_CHECK(!evidence.cpuFallbackUsed);
 }
 
+BOOST_AUTO_TEST_CASE(GraphProfileAdmitsOnlyDeclaredCpuFallbackOperators)
+{
+  const auto path = std::filesystem::temp_directory_path() /
+    ("ndnsf-declared-cpu-ops-" + std::to_string(getpid()) + ".json");
+  std::ofstream(path) << R"json([
+    {"cat":"Node","name":"shape_kernel_time","args":{"provider":"CPUExecutionProvider",
+      "op_name":"Shape","input_type_shape":[{"float":[2,2]}],
+      "output_type_shape":[{"int64":[2]}]}},
+    {"cat":"Node","name":"attn_kernel_time","args":{"provider":"CPUExecutionProvider",
+      "op_name":"GroupQueryAttention"}},
+    {"cat":"Node","name":"compute_kernel_time","args":{"provider":"CUDAExecutionProvider",
+      "op_name":"MatMulNBits"}}
+  ])json";
+  const std::map<std::string, std::string> hostMetadata{{"shape", "Shape"}};
+  const std::map<std::string, std::string> modelNodes{
+    {"attn", "GroupQueryAttention"}, {"compute", "MatMulNBits"}};
+  auto apply = [&] (ExecutionEvidence& evidence,
+                    const std::set<std::string>& declared) {
+    applyOnnxRuntimeProviderProfile(evidence, path.string(), "role", false, "GPU-decl",
+      hostMetadata, modelNodes, {}, {}, {}, declared);
+  };
+  // The declared operator may run on the CPU EP; the evidence counts it and
+  // does not set the EP-level fallback flag. CUDA model execution must remain
+  // present, so another model node stays on the CUDA EP.
+  ExecutionEvidence declaredEvidence;
+  declaredEvidence.runnerKind = RunnerKind::OnnxRuntimeCuda;
+  apply(declaredEvidence, std::set<std::string>{"GroupQueryAttention"});
+  BOOST_CHECK(!declaredEvidence.cpuFallbackUsed);
+  BOOST_REQUIRE_EQUAL(declaredEvidence.declaredCpuFallbackNodes.count("GroupQueryAttention"), 1);
+  BOOST_CHECK_EQUAL(declaredEvidence.declaredCpuFallbackNodes.at("GroupQueryAttention"), 1);
+  BOOST_REQUIRE_EQUAL(declaredEvidence.declaredCpuOps.size(), 1);
+  BOOST_CHECK_EQUAL(declaredEvidence.declaredCpuOps.front(), "GroupQueryAttention");
+  // No declaration: the CPU model node still fails closed.
+  ExecutionEvidence undeclaredEvidence;
+  undeclaredEvidence.runnerKind = RunnerKind::OnnxRuntimeCuda;
+  BOOST_CHECK_THROW(apply(undeclaredEvidence, std::set<std::string>{}), std::runtime_error);
+  // A different declared operator does not admit the CPU model node.
+  ExecutionEvidence wrongEvidence;
+  wrongEvidence.runnerKind = RunnerKind::OnnxRuntimeCuda;
+  BOOST_CHECK_THROW(apply(wrongEvidence, std::set<std::string>{"MatMulNBits"}),
+                    std::runtime_error);
+  // A declared operator whose required CUDA node is missing still fails closed.
+  std::ofstream(path) << R"json([
+    {"cat":"Node","name":"shape_kernel_time","args":{"provider":"CPUExecutionProvider",
+      "op_name":"Shape","input_type_shape":[{"float":[2,2]}],
+      "output_type_shape":[{"int64":[2]}]}},
+    {"cat":"Node","name":"attn_kernel_time","args":{"provider":"CPUExecutionProvider",
+      "op_name":"GroupQueryAttention"}}
+  ])json";
+  ExecutionEvidence noCudaEvidence;
+  noCudaEvidence.runnerKind = RunnerKind::OnnxRuntimeCuda;
+  BOOST_CHECK_THROW(apply(noCudaEvidence, std::set<std::string>{"GroupQueryAttention"}),
+                    std::runtime_error);
+  std::filesystem::remove(path);
+}
+
 BOOST_AUTO_TEST_CASE(GraphProfileAcceptsBoundedIntegerMetadataOnCpu)
 {
   GraphMetadataFixture fixture;

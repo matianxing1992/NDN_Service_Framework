@@ -41,6 +41,10 @@ HYBRID_PROFILE = "qwen06b-hybrid-cpu-distributed"
 PIPELINE_PROFILES = ("qwen06b-pp-cpu-colocated", "qwen06b-pp-cpu-distributed",
                      "qwen06b-single-cpu")
 PIPELINE_PROFILE_FILE = "profiles/qwen06b-pp-cpu.json"
+TP_CUDA_PROFILE = "qwen06b-tp-cuda"
+PIPELINE_CUDA_PROFILES = ("qwen06b-pp-cuda-colocated", "qwen06b-pp-cuda-distributed")
+HYBRID_CUDA_PROFILE = "qwen06b-hybrid-cuda-distributed"
+PIPELINE_CUDA_PROFILE_FILE = "profiles/qwen06b-pp-cuda.json"
 WIRED_PROFILE = "profiles/qwen06b-wired-star-cpu.json"
 WIRED_SINGLE = "qwen06b-wired-star-full-cpu"
 WIRED_TP = "qwen06b-wired-star-tp-cpu"
@@ -55,6 +59,16 @@ PREPARATION_RESOURCES = (
     "fixtures/native-deployment/two-provider.conf",
     "fixtures/native-deployment/three-node-pipeline.conf",
 )
+
+# CUDA inputs are validated only for a CUDA profile so the CPU prefix ledger
+# (installed by the maintained installer) is not required to carry them.
+CUDA_PROFILE_RESOURCES = (
+    "fixtures/native-deployment/four-provider.conf",
+    "profiles/qwen06b-tp-cuda.json",
+    "profiles/qwen06b-pp-cuda.json",
+    "fixtures/native-deployment/qwen06b-catalog-cuda.json",
+)
+CUDA_PROFILES = (TP_CUDA_PROFILE, *PIPELINE_CUDA_PROFILES, HYBRID_CUDA_PROFILE)
 
 
 def digest(data):
@@ -253,10 +267,17 @@ def policy_text(identities, network, provider_roles):
 
 
 def load_profile(resources, name):
-    profile = read_json(resources / "profiles/qwen06b-tp-cpu.json")
-    if name == TP_PROFILE:
-        return profile, None
-    variants = read_json(contained_file(resources, PIPELINE_PROFILE_FILE))
+    cuda_profiles = (*PIPELINE_CUDA_PROFILES, HYBRID_CUDA_PROFILE)
+    if name in (TP_PROFILE, TP_CUDA_PROFILE):
+        return read_json(resources / f"profiles/{name}.json"), None
+    if name in (*PIPELINE_PROFILES, HYBRID_PROFILE, *cuda_profiles):
+        base = TP_CUDA_PROFILE if name in cuda_profiles else TP_PROFILE
+        variants_file = (PIPELINE_CUDA_PROFILE_FILE
+                         if base == TP_CUDA_PROFILE else PIPELINE_PROFILE_FILE)
+    else:
+        raise ValueError("DEPLOYMENT_PROFILE_UNKNOWN")
+    profile = read_json(resources / f"profiles/{base}.json")
+    variants = read_json(contained_file(resources, variants_file))
     if (variants["schema"] != "ndnsf-qwen-pipeline-experiment-profiles-v1" or
             variants["baseProfile"] != profile["id"]):
         raise ValueError("DEPLOYMENT_PIPELINE_PROFILE_BASE_MISMATCH")
@@ -265,7 +286,7 @@ def load_profile(resources, name):
         raise ValueError("DEPLOYMENT_PIPELINE_GRAPH_DIGEST_INVALID")
     turns = layout.get("turnCount", variants["turnCount"])
     profile["id"] = name
-    if name != HYBRID_PROFILE:
+    if name not in (HYBRID_PROFILE, HYBRID_CUDA_PROFILE):
         profile["budgets"]["storageBytes"] = variants["storageBytes"]
     profile["turns"] = profile["turns"][:turns]
     for field in ("inputTokens", "maxNewTokens", "expectedCommittedPrefix"):
@@ -484,6 +505,9 @@ def load_local_profile(path):
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDERS_INVALID")
     if ranked and len(provider_rows) != len(roles):
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDERS_INVALID: one Provider per rank")
+    allow_sharing = profile.get("allowSharing", False)
+    if type(allow_sharing) is not bool:
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SHARING_INVALID")
     provider_nodes, provider_devices, claimed = [], {}, {}
     for index, row in enumerate(provider_rows):
         row = _local_object(row, "providers", ("roles",), ("node", "gpu_devices"))
@@ -505,8 +529,10 @@ def load_local_profile(path):
                     "DEPLOYMENT_LOCAL_PROFILE_DEVICES_INVALID: allocation-relative device "
                     "requires Slurm placement")
             if device in claimed:
-                raise ValueError(
-                    "DEPLOYMENT_LOCAL_PROFILE_DEVICE_REUSED: " + device)
+                if not allow_sharing:
+                    raise ValueError(
+                        "DEPLOYMENT_LOCAL_PROFILE_DEVICE_REUSED: " + device)
+                continue
             claimed[device] = index
         provider_nodes.append(node)
         provider_devices["provider-" + str(index)] = devices
@@ -678,10 +704,25 @@ def load_local_profile(path):
         provider_nodes=provider_nodes,
         stage_providers=[next(index for index, row in enumerate(provider_rows)
                               if role in row["roles"]) for role in roles],
-        provider_devices=provider_devices, actor_nodes=dict(actor_nodes),
+        provider_devices=provider_devices, allow_sharing=allow_sharing,
+        actor_nodes=dict(actor_nodes),
         default_node=default_node, plannerKind=planner_kind,
         turns=turns, expected_committed_prefix=expected)
     return profile, recipe, catalog, options, roles, projection
+
+
+def _validated_provider_devices(rows, provider_count):
+    if (not isinstance(rows, list) or len(rows) != provider_count or
+            any(not isinstance(devices, list) or
+                any(not isinstance(device, str) or not device for device in devices) or
+                len(set(devices)) != len(devices) for devices in rows)):
+        raise ValueError("DEPLOYMENT_PROFILE_PROVIDER_DEVICES_INVALID")
+    return [list(devices) for devices in rows]
+
+
+def _node_gpu_devices(name, provider_nodes, provider_devices):
+    return sorted({device for node, devices in zip(provider_nodes, provider_devices)
+                   if node == name for device in devices})
 
 
 def apply_pipeline_layout(catalog, layout, graph_row, weight_row, generation_options):
@@ -1449,6 +1490,13 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
     provider_roles = {"provider-" + str(index): [] for index in range(len(provider_nodes))}
     for role, index in zip(roles, stage_providers):
         provider_roles["provider-" + str(index)].append(role)
+    declared_devices = (layout.get("providerDevices") if layout is not None
+                        else profile.get("providerDevices"))
+    provider_devices = _validated_provider_devices(
+        declared_devices if declared_devices is not None else [[] for _ in provider_nodes],
+        len(provider_nodes))
+    devices_by_provider = {"provider-" + str(index): provider_devices[index]
+                           for index in range(len(provider_nodes))}
     names = ["controller", "authority", "requester", *provider_roles]
     if placement is None:
         names.insert(3, "repo")
@@ -1550,7 +1598,9 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         else:
             parameters[actor] = {
                 "grant-authority-public-key": str(hint), "recipient-key-map": str(key_map),
-            "selection-offer-key-file": str(offer[0]), "offer-backend": profile["backend"],
+            "selection-offer-key-file": str(offer[0]),
+            "offer-backend": ("onnxruntime-cuda" if devices_by_provider.get(actor)
+                              else profile["backend"]),
             "offer-can-provision": True, "allow-selection-generation-options": True,
             "permission-wait-ms": profile["budgets"]["permissionWaitMs"],
             "assembly-timeout-ms": profile["budgets"]["requestTimeoutMs"],
@@ -1566,6 +1616,16 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
                 parameters[actor].update({"handler-threads": 1, "ack-threads": 0})
         if wired:
             parameters[actor]["capture-complete-kv-state"] = False
+    declared_cpu_ops = catalog["recipe"].get("declared_cpu_ops")
+    if declared_cpu_ops is not None:
+        if (not isinstance(declared_cpu_ops, list) or not declared_cpu_ops or
+                any(not isinstance(op, str) or not re.fullmatch(r"[A-Za-z0-9_]+", op)
+                    for op in declared_cpu_ops) or
+                len(set(declared_cpu_ops)) != len(declared_cpu_ops)):
+            raise ValueError("DEPLOYMENT_CATALOG_DECLARED_CPU_OPS_INVALID")
+        for actor in provider_roles:
+            if parameters[actor].get("offer-backend") == "onnxruntime-cuda":
+                parameters[actor]["declared-cpu-ops"] = ",".join(declared_cpu_ops)
     trust = inputs / "trust-schema.conf"
     trust.write_text(render_anchored_probe_validation_schema(
         namespace, certificates.values(), sync_prefix=network["group"]))
@@ -1714,7 +1774,7 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
     for actor, identity in identities.items():
         kind = "provider" if actor in provider_roles else "artifact-authority" if actor == "authority" else actor
         local_devices = (local_projection["provider_devices"].get(actor, [])
-                         if local_projection is not None else [])
+                         if local_projection is not None else devices_by_provider.get(actor, []))
         cpus = len(provider_roles.get(actor, ())) or 1
         if kind == "provider" and provider_cpus is not None:
             cpus = provider_cpus
@@ -1722,7 +1782,9 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
             credential_home=str(homes[actor]), external=False,
             resources=dict(cpus=cpus,
                            gpu_devices=local_devices,
-                           allow_sharing=not (local_projection is not None and actor in provider_roles)),
+                           allow_sharing=(bool(local_projection.get("allow_sharing"))
+                                          if (local_projection is not None and actor in provider_roles)
+                                          else True)),
             parameters=parameters.get(actor, {})))
     for actor in actors:
         if actor["kind"] == "controller":
@@ -1788,7 +1850,9 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
             nfd=dict(mode="managed", socket=str(runtime_root / "sockets" / (row["id"] + ".sock")),
                      address="127.0.0.1", port=6363))
             for row in (local_projection["nodes"] if local_projection is not None else
-                        [dict(id=name, host=name, cpus=6, gpu_devices=[]) for name in node_names])],
+                        [dict(id=name, host=name, cpus=6,
+                              gpu_devices=_node_gpu_devices(name, provider_nodes, provider_devices))
+                         for name in node_names])],
         actors=actors, network=network,
         security=dict(trust_schema=str(trust), controller_certificate=str(certificates["controller"]), controller_policy=str(policy)),
         storage=dict(state_root=str(root / "state"), evidence_root=str(root / "evidence"),
@@ -1866,7 +1930,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     profiles = parser.add_mutually_exclusive_group(required=True)
     profiles.add_argument("--profile", choices=(TP_PROFILE, *PIPELINE_PROFILES,
-                                               HYBRID_PROFILE, *WIRED_VARIANTS))
+                                               HYBRID_PROFILE, TP_CUDA_PROFILE,
+                                               *PIPELINE_CUDA_PROFILES, HYBRID_CUDA_PROFILE,
+                                               *WIRED_VARIANTS))
     profiles.add_argument("--profile-file", type=Path,
                           help="committed inputs for an explicit two-provider Slurm deployment")
     profiles.add_argument("--local-profile-file", type=Path,
@@ -1960,8 +2026,10 @@ def main(argv=None):
             extra = (WIRED_PROFILE, "Topology/spec270-wired-star.conf",
                      WIRED_FULL_CATALOG if args.profile == WIRED_SINGLE
                      else "fixtures/native-deployment/qwen06b-pp14-catalog.json")
-        elif args.profile == HYBRID_PROFILE:
+        elif args.profile in (HYBRID_PROFILE, HYBRID_CUDA_PROFILE):
             extra = ("fixtures/native-deployment/four-provider.conf",)
+        if args.profile in CUDA_PROFILES:
+            extra = (*extra, *CUDA_PROFILE_RESOURCES)
         if args.slurm_image_tools:
             image_scratch = tempfile.TemporaryDirectory(prefix="ndnsf-di-prepare-", dir="/tmp")
             env.update(TMPDIR=image_scratch.name, APPTAINER_TMPDIR=image_scratch.name,

@@ -743,7 +743,14 @@ makeSessionOptions(const OnnxRuntimeProviderSelection& selection,
     Ort::ThrowOnError(api.UpdateCUDAProviderOptions(cudaOptions.get(), keys.data(),
                                                     values.data(), keys.size()));
     options.AppendExecutionProvider_CUDA_V2(*cudaOptions);
-    if (!runnerMetadataBool(spec, {"allowCpuFallback", "allow_cpu_fallback"}) &&
+    // A deployment/catalog identity may declare bounded operators that have no
+    // CUDA kernel on this device (for example GroupQueryAttention on sm75).
+    // ORT must then be allowed to place exactly those nodes on the CPU EP; the
+    // evidence gate below still rejects any undeclared CPU model node.
+    const auto declaredCpuOps = runnerMetadataValue(
+      spec, {"declaredCpuOps", "declared_cpu_ops"});
+    if (declaredCpuOps.empty() &&
+        !runnerMetadataBool(spec, {"allowCpuFallback", "allow_cpu_fallback"}) &&
         graphMetadata.hostMetadataNodes.empty()) {
       options.AddConfigEntry("session.disable_cpu_ep_fallback", "1");
     }
@@ -2693,6 +2700,20 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
     m_impl->profilingFailed = true;
     const std::string profilePath =
       findProviderProfileCapture(profileCapturePrefix, profileCapturesBefore);
+    std::set<std::string> declaredCpuOps;
+    {
+      std::string remaining = runnerMetadataValue(
+        m_spec, {"declaredCpuOps", "declared_cpu_ops"});
+      std::size_t begin = 0;
+      while (begin <= remaining.size()) {
+        const auto end = remaining.find(',', begin);
+        const auto token = remaining.substr(
+          begin, end == std::string::npos ? std::string::npos : end - begin);
+        if (!token.empty()) declaredCpuOps.insert(token);
+        if (end == std::string::npos) break;
+        begin = end + 1;
+      }
+    }
     applyOnnxRuntimeProviderProfile(
       *m_evidence,
       profilePath,
@@ -2703,7 +2724,8 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
       m_impl->sharedSession->graphMetadata.modelNodes,
       m_impl->sharedSession->graphMetadata.optionalModelNodes,
       m_impl->sharedSession->graphMetadata.modelNodeAliases,
-      {effectiveContext.inferenceEpoch, ctx.requestId, ctx.attemptEpoch});
+      {effectiveContext.inferenceEpoch, ctx.requestId, ctx.attemptEpoch},
+      declaredCpuOps);
     m_evidence->profileRequestId = ctx.requestId;
     m_evidence->profileAttemptEpoch = ctx.attemptEpoch;
     m_impl->profilingFailed = false;
