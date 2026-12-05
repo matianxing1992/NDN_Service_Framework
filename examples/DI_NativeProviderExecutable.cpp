@@ -2256,10 +2256,17 @@ main(int argc, char** argv)
         }
         provisioningDoneCv->notify_all();
       };
+      // Larger local assemblies can have a full sidecar to erase after a failed
+      // request. Use the managed stop window for their host drain as well.
+      constexpr auto MAX_MANAGED_HOST_DRAIN = std::chrono::milliseconds(605000);
+      const auto hostShutdownDrainTimeout =
+        !options.cacheCompatibilitySourceDir.empty() &&
+        std::chrono::milliseconds(options.assemblyTimeoutMs) >= MAX_MANAGED_HOST_DRAIN
+          ? MAX_MANAGED_HOST_DRAIN : withdrawalDrainTimeout;
       auto installTask =
         [options,
          shareCompletions,
-         withdrawalDrainTimeout,
+         hostShutdownDrainTimeout,
          statisticsOutput,
          tensorSegmentBytes,
          plan,
@@ -2843,7 +2850,7 @@ main(int argc, char** argv)
             provider->updateNdnsdMeta("runtimeStatus", "ready");
             // Include the two existing five-second cache drains after host drain.
             ndnsf::di::detail::emitDeploymentReadiness(options.providerName, providerBootId,
-              static_cast<std::uint64_t>(withdrawalDrainTimeout.count()) + 10000);
+              static_cast<std::uint64_t>(hostShutdownDrainTimeout.count()) + 10000);
             {
               std::ostringstream record;
               record << "NDNSF_DI_NATIVE_PROVIDER_PROVISION_READY"
@@ -2885,7 +2892,7 @@ main(int argc, char** argv)
       auto shutdownResidentState = [&] (const auto& awaitDrain) {
         nativeRegistration.close();
         providerHost->stop();
-        const bool hostDrained = awaitDrain(withdrawalDrainTimeout, [&] {
+        const bool hostDrained = awaitDrain(hostShutdownDrainTimeout, [&] {
           return providerHost->drain(std::chrono::milliseconds::zero());
         });
         if (!hostDrained) {

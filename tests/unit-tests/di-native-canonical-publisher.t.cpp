@@ -1641,6 +1641,15 @@ BOOST_AUTO_TEST_CASE(FilesystemMaterialCacheUsesCheckedExternalRanges)
   }
   BOOST_REQUIRE(range);
   BOOST_CHECK_EQUAL(range->at(-4).toUri(), initializerDigest.substr(7));
+  const auto parsedRange = parseNativeFilesystemMaterialRange(prefix, *range, 1U << 20);
+  BOOST_REQUIRE(parsedRange);
+  BOOST_CHECK_EQUAL(parsedRange->initializerDigest, initializerDigest);
+  BOOST_CHECK(!parseNativeFilesystemMaterialRange(ndn::Name("/foreign"), *range, 1U << 20));
+  BOOST_CHECK(!parseNativeFilesystemMaterialRange(prefix, *range, 1));
+  const auto owner = openNativeFilesystemArtifactInitializer(
+    root, initializerDigest, initializerBytes.size(), assemblyControl);
+  const auto slice = owner->read(parsedRange->offset, parsedRange->bytes);
+  BOOST_CHECK_EQUAL(nativePlanningDigest(slice.data(), slice.size()), parsedRange->digest);
   auto legacyRange = ndn::Name(prefix).append("RANGE");
   legacyRange.append(range->at(-3)).append(range->at(-2)).append(range->at(-1));
   BOOST_CHECK(readNativeFilesystemArtifact(root, prefix, legacyRange, 1U << 20));
@@ -1654,6 +1663,8 @@ BOOST_AUTO_TEST_CASE(FilesystemMaterialCacheUsesCheckedExternalRanges)
     damage.put(static_cast<char>(initializerBytes.front() ^ 0xff));
   }
   BOOST_CHECK(!readNativeFilesystemArtifact(root, prefix, *range, 1U << 20));
+  BOOST_CHECK_THROW(openNativeFilesystemArtifactInitializer(
+    root, initializerDigest, initializerBytes.size(), assemblyControl), std::runtime_error);
   std::filesystem::remove(initializer);
   std::filesystem::create_symlink("/dev/zero", initializer);
   BOOST_CHECK(!readNativeFilesystemArtifact(root, prefix, *range, 1U << 20));

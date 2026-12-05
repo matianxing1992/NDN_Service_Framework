@@ -46,6 +46,25 @@ private:
   ndn::Name m_prefix;
 };
 
+struct NativeFilesystemMaterialRange
+{
+  std::string initializerDigest;
+  std::string digest;
+  std::uint64_t offset;
+  std::uint64_t bytes;
+};
+
+/** Parse a bounded range within the admitted local artifact namespace. */
+std::optional<NativeFilesystemMaterialRange>
+parseNativeFilesystemMaterialRange(const ndn::Name& prefix, const ndn::Name& name,
+                                   std::uint64_t maxBytes);
+
+/** Open and verify the immutable initializer committed in the model metadata. */
+std::shared_ptr<const NativeCanonicalByteRangeSource>
+openNativeFilesystemArtifactInitializer(const std::filesystem::path& root,
+                                        const std::string& digest, std::uint64_t bytes,
+                                        const NativeAssemblyControl& control);
+
 /** Read one digest-checked local object/range under the selected namespace.
  * Missing, malformed or corrupt entries fail without network fallback.
  */

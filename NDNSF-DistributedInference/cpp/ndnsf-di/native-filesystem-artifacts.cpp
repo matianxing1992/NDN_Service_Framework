@@ -52,6 +52,12 @@ objectPath(const std::filesystem::path& root, const std::string& hex)
   return root / "objects" / "sha256" / hex.substr(0, 2) / hex;
 }
 
+std::filesystem::path
+initializerPath(const std::filesystem::path& root, const std::string& hex)
+{
+  return root / "payloads" / "sha256" / hex.substr(0, 2) / hex;
+}
+
 } // namespace
 
 NativeFilesystemSourceProvider::NativeFilesystemSourceProvider(std::filesystem::path root)
@@ -82,11 +88,8 @@ NativeFilesystemSourceProvider::load(const RepositorySourceRequest& request, con
   if (source.contains("initializer_digest")) {
     const auto digest = source.at("initializer_digest").get<std::string>();
     const auto size = source.at("initializer_bytes").get<std::uint64_t>();
-    if (digest.size() != 71 || digest.substr(0, 7) != "sha256:" || !validHex(digest.substr(7)))
-      throw std::runtime_error("DI_FILESYSTEM_CACHE_INITIALIZER_IDENTITY_INVALID");
-    const auto path = m_root / "payloads" / "sha256" / digest.substr(7, 2) / digest.substr(7);
-    result.initializerRangeSource = openNativeCanonicalInitializerFile(
-      path.string(), size, digest,
+    result.initializerRangeSource = openNativeFilesystemArtifactInitializer(
+      m_root, digest, size,
       {request.deadline, active, request.maxSourceBytes, request.maxSourceBytes});
   }
   active();
@@ -224,6 +227,40 @@ NativeFilesystemArtifactPublisher::rollback(const NativePreparedCanonicalPublica
   // Immutable local objects own no live network publication to undo.
 }
 
+std::optional<NativeFilesystemMaterialRange>
+parseNativeFilesystemMaterialRange(const ndn::Name& prefix, const ndn::Name& name,
+                                   std::uint64_t maxBytes)
+{
+  if (!prefix.isPrefixOf(name))
+    return std::nullopt;
+  const bool hasInitializer = name.size() == prefix.size() + 5 &&
+    componentText(name[-5]) == "RANGE";
+  if (!hasInitializer &&
+      (name.size() != prefix.size() + 4 || componentText(name[-4]) != "RANGE"))
+    return std::nullopt;
+  const auto hex = componentText(name[-1]);
+  const auto initializer = hasInitializer ? componentText(name[-4]) : std::string{};
+  if (!validHex(hex) || (hasInitializer && !validHex(initializer)))
+    return std::nullopt;
+  const auto offset = decimal(name[-3]);
+  const auto bytes = decimal(name[-2]);
+  if (bytes == 0 || bytes > maxBytes || bytes > NativeCanonicalMaterialBundleMaxBytes)
+    return std::nullopt;
+  return NativeFilesystemMaterialRange{
+    hasInitializer ? "sha256:" + initializer : std::string{}, "sha256:" + hex, offset, bytes};
+}
+
+std::shared_ptr<const NativeCanonicalByteRangeSource>
+openNativeFilesystemArtifactInitializer(const std::filesystem::path& root,
+                                        const std::string& digest, std::uint64_t bytes,
+                                        const NativeAssemblyControl& control)
+{
+  if (digest.size() != 71 || digest.substr(0, 7) != "sha256:" || !validHex(digest.substr(7)))
+    throw std::runtime_error("DI_FILESYSTEM_CACHE_INITIALIZER_IDENTITY_INVALID");
+  return openNativeCanonicalInitializerFile(
+    initializerPath(root, digest.substr(7)).string(), bytes, digest, control);
+}
+
 std::optional<ndn::Buffer>
 readNativeFilesystemArtifact(const std::filesystem::path& root, const ndn::Name& prefix,
                              const ndn::Name& name, std::uint64_t maxBytes)
@@ -243,20 +280,11 @@ readNativeFilesystemArtifact(const std::filesystem::path& root, const ndn::Name&
     buffer.swap(*value);
     return buffer;
   }
-  const bool hasInitializer = name.size() == prefix.size() + 5 &&
-    componentText(name[-5]) == "RANGE";
-  if (!hasInitializer &&
-      (name.size() != prefix.size() + 4 || componentText(name[-4]) != "RANGE"))
+  const auto range = parseNativeFilesystemMaterialRange(prefix, name, maxBytes);
+  if (!range)
     return std::nullopt;
-  const auto offset = decimal(name[-3]);
-  const auto bytes = decimal(name[-2]);
-  if (bytes == 0 || bytes > maxBytes || bytes > NativeCanonicalMaterialBundleMaxBytes)
-    return std::nullopt;
-  std::string initializer;
-  if (hasInitializer) {
-    initializer = componentText(name[-4]);
-  }
-  else {
+  auto initializer = range->initializerDigest;
+  if (initializer.empty()) {
     const auto markerPath = root / "cache-identity.json";
     std::error_code error;
     if (std::filesystem::symlink_status(markerPath, error).type() !=
@@ -269,33 +297,32 @@ readNativeFilesystemArtifact(const std::filesystem::path& root, const ndn::Name&
     if (!marker.read(markerText.data(), markerText.size()) || marker.peek() != EOF)
       return std::nullopt;
     const auto identity = nativeParseJson(markerText);
-    const auto digest = identity.at("initializerDigest").get<std::string>();
-    if (digest.size() != 71 || digest.substr(0, 7) != "sha256:")
-      return std::nullopt;
-    initializer = digest.substr(7);
+    initializer = identity.at("initializerDigest").get<std::string>();
   }
-  if (!validHex(initializer)) return std::nullopt;
-  const auto path = root / "payloads" / "sha256" / initializer.substr(0, 2) / initializer;
+  if (initializer.size() != 71 || initializer.substr(0, 7) != "sha256:" ||
+      !validHex(initializer.substr(7)))
+    return std::nullopt;
+  const auto path = initializerPath(root, initializer.substr(7));
   const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
   if (fd < 0) return std::nullopt;
   BOOST_SCOPE_EXIT_ALL(fd) { ::close(fd); };
   struct stat info{};
   if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0 ||
-      offset > static_cast<std::uint64_t>(info.st_size) ||
-      bytes > static_cast<std::uint64_t>(info.st_size) - offset) {
+      range->offset > static_cast<std::uint64_t>(info.st_size) ||
+      range->bytes > static_cast<std::uint64_t>(info.st_size) - range->offset) {
     return std::nullopt;
   }
   ndn::Buffer result;
-  result.resize(static_cast<std::size_t>(bytes));
+  result.resize(static_cast<std::size_t>(range->bytes));
   std::size_t done = 0;
   while (done < result.size()) {
     const auto count = ::pread(fd, result.data() + done, result.size() - done,
-                               static_cast<off_t>(offset + done));
+                               static_cast<off_t>(range->offset + done));
     if (count < 0 && errno == EINTR) continue;
     if (count <= 0) return std::nullopt;
     done += static_cast<std::size_t>(count);
   }
-  if (nativePlanningDigest(result.data(), result.size()) != "sha256:" + hex)
+  if (nativePlanningDigest(result.data(), result.size()) != range->digest)
     return std::nullopt;
   return result;
 }

@@ -3554,6 +3554,29 @@ prepareNativeCanonicalOnnxRole(
       std::optional<NativeMaterialFragmentCache> fragmentCache;
       if (!options.cacheDir.empty() && !sameVolumeSource)
         fragmentCache.emplace(std::filesystem::path(options.cacheDir) / "material");
+      const auto localInitializerDigest = sameVolumeSource
+        ? metadata->get<std::string>("canonicalInitializerObjectDigest", "") : std::string{};
+      const auto localInitializerBytes = sameVolumeSource
+        ? metadata->get<std::uint64_t>("canonicalInitializerBytes", 0) : 0;
+      std::shared_ptr<const NativeCanonicalByteRangeSource> localInitializer;
+      const auto retainMaterialPayload = [&] (const std::string& payloadId,
+          const MaterialObjectReceipt& item, std::uint64_t offset,
+          std::shared_ptr<const NativeCanonicalByteRangeSource> rangeSource, const char* status) {
+        NativeCanonicalSource::MaterialPayload payload;
+        payload.payloadId = payloadId;
+        payload.digest = item.digest;
+        payload.rangeSource = std::move(rangeSource);
+        payload.rangeOffset = offset;
+        payload.rangeSize = item.bytes;
+        canonicalSource.materialPayloads.push_back(std::move(payload));
+        logMaterialFetchRange("material-payload", ndn::Name(item.dataName),
+                              status, item.bytes, item.digest, item.digest);
+        ++selectedMaterialIndex;
+        const double materialProgress = selectedObjects.empty() ? 0.55 :
+          0.25 + 0.40 * static_cast<double>(selectedMaterialIndex) /
+            static_cast<double>(selectedObjects.size());
+        reportProgress("MATERIAL_PAYLOAD_VERIFIED", materialProgress);
+      };
       const auto appendMaterialPayload = [&] (const std::string& payloadId,
                                               const MaterialObjectReceipt& item,
                                               const std::uint8_t* bytes,
@@ -3563,20 +3586,8 @@ prepareNativeCanonicalOnnxRole(
           throw std::runtime_error("DI_CANONICAL_MATERIAL_BUDGET_EXCEEDED");
         writeMaterial(spoolFd, bytes, item.bytes, spoolSync);
         spoolHash.update(ndn::span<const std::uint8_t>(bytes, item.bytes));
-        NativeCanonicalSource::MaterialPayload payload;
-        payload.payloadId = payloadId;
-        payload.digest = item.digest;
-        payload.rangeOffset = spoolBytes;
-        payload.rangeSize = item.bytes;
-        canonicalSource.materialPayloads.push_back(std::move(payload));
+        retainMaterialPayload(payloadId, item, spoolBytes, nullptr, status);
         spoolBytes += item.bytes;
-        logMaterialFetchRange("material-payload", ndn::Name(item.dataName),
-                              status, item.bytes, item.digest, item.digest);
-        ++selectedMaterialIndex;
-        const double materialProgress = selectedObjects.empty() ? 0.55 :
-          0.25 + 0.40 * static_cast<double>(selectedMaterialIndex) /
-            static_cast<double>(selectedObjects.size());
-        reportProgress("MATERIAL_PAYLOAD_VERIFIED", materialProgress);
       };
       for (const auto& group : payloadsByObject) {
         assemblyControl.requireActive();
@@ -3629,6 +3640,30 @@ prepareNativeCanonicalOnnxRole(
             fetchedBytes > assemblyControl.maxAssembledBytes - selectedMaterialBytes)
           throw std::runtime_error("DI_CANONICAL_MATERIAL_BUDGET_EXCEEDED");
         selectedMaterialBytes += fetchedBytes;
+        if (!bundled && group.second.size() == 1 && localInitializerBytes != 0 &&
+            !localInitializerDigest.empty()) {
+          const auto range = parseNativeFilesystemMaterialRange(
+            rootName.getPrefix(-2), ndn::Name(group.first), fetchedBytes);
+          if (range && range->initializerDigest == localInitializerDigest &&
+              range->digest == firstObject.digest && range->bytes == fetchedBytes) {
+            // Selection and the authenticated receipt already bind this range.
+            // Keep the verified file owner and authenticate the requested slice
+            // before retaining it. Materialization still checks bytes it reads.
+            if (!localInitializer) {
+              localInitializer = openNativeFilesystemArtifactInitializer(
+                options.cacheCompatibilitySourceDir, localInitializerDigest,
+                localInitializerBytes, assemblyControl);
+            }
+            auto rangeBytes = localInitializer->read(range->offset, range->bytes);
+            NativePlaintextBufferGuard rangeGuard{rangeBytes};
+            if (rangeBytes.size() != range->bytes || sha256Hex(rangeBytes) != range->digest)
+              throw std::runtime_error("DI_CANONICAL_MATERIAL_PAYLOAD_DIGEST_MISMATCH");
+            assemblyControl.requireActive();
+            retainMaterialPayload(group.second.front(), firstObject, range->offset,
+                                  localInitializer, "verified-local-range");
+            continue;
+          }
+        }
         auto fetched = fetchPlainObject(group.first,
           bundled ? firstObject.bundleDigest : firstObject.digest, fetchedBytes,
           bundled ? "material-bundle" : "material-payload");
@@ -3657,19 +3692,25 @@ prepareNativeCanonicalOnnxRole(
       spoolFd = -1;
       if (closeStatus != 0)
         throw std::runtime_error("DI_CANONICAL_MATERIAL_SPOOL_CLOSE_FAILED");
-      auto spoolDigest = spoolHash.toString();
-      std::transform(spoolDigest.begin(), spoolDigest.end(), spoolDigest.begin(),
-        [] (unsigned char value) { return static_cast<char>(std::tolower(value)); });
-      auto spoolControl = assemblyControl;
-      spoolControl.maxSourceBytes = assemblyControl.maxAssembledBytes;
-      auto spoolOwner = openNativeCanonicalInitializerFile(
-        spoolPath.string(), spoolBytes, "sha256:" + spoolDigest, spoolControl);
-      for (auto& payload : canonicalSource.materialPayloads)
-        payload.rangeSource = spoolOwner;
+      std::shared_ptr<const NativeCanonicalByteRangeSource> spoolOwner;
+      if (spoolBytes != 0) {
+        auto spoolDigest = spoolHash.toString();
+        std::transform(spoolDigest.begin(), spoolDigest.end(), spoolDigest.begin(),
+          [] (unsigned char value) { return static_cast<char>(std::tolower(value)); });
+        auto spoolControl = assemblyControl;
+        spoolControl.maxSourceBytes = assemblyControl.maxAssembledBytes;
+        spoolOwner = openNativeCanonicalInitializerFile(
+          spoolPath.string(), spoolBytes, "sha256:" + spoolDigest, spoolControl);
+        for (auto& payload : canonicalSource.materialPayloads) {
+          if (!payload.rangeSource)
+            payload.rangeSource = spoolOwner;
+        }
+      }
       const auto releaseMaterialSpool = [&] {
         // The materializer consumed these ranges. The runner owns its own sidecar.
         std::vector<NativeCanonicalSource::MaterialPayload>{}.swap(canonicalSource.materialPayloads);
         spoolOwner.reset();
+        localInitializer.reset();
         storeWhileAuthorized([&] {
           if (eraseSpool) eraseSpool(spoolPath);
           else std::filesystem::remove(spoolPath);

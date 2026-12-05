@@ -1901,6 +1901,29 @@ Waf 构建并安装新版生成器，安装入口 SHA-256 为
 `16,777,216 B` 判据。两次子进程均以 0 退出，原始收据在
 `catalog-material-budget-check/peak-budget-probe/`。
 
+第三次运行在首轮精确请求时限 3,300 s 到达时超时。Provider 已生成
+`110,977,482,752 B` 的角色 sidecar，并校验了整文件。请求到期时仍在擦除
+`111,036,487,027 B` 的临时 spool，未创建 ONNX 会话。擦除返回后 Provider 在 Selection 后
+3,375.685 s 报 `DI_NATIVE_ASSEMBLY_TIMEOUT: request expired`。两个服务分别以 1 和 2 退出，
+其余受管服务以 0 退出，无强制终止。推理阶段墙钟 5,676.727 s、组 CPU 5,357.632 s，
+虚拟块设备读取 `222,006,579,200 B`。最终峰值 `200,000,135,168 B`，OOM kill 为 0。
+结果和进程退出收据保留在 `formal-full-qualification.attempt-3/`。Provider 的 125 s
+停机等待在角色 sidecar 擦除完成前到期，旧 staging 残留 `110,977,482,752 B` 文件。
+对照 `origin/KVCache@8027f6c6`，该分支会在期限后继续无界等待。本机复验沿用受管停机的
+有界协议。长时限的本机缓存装配允许 605 s 排空，Provider 把含后续缓存排空的 615 s
+通过原生 readiness 回报给宿主。后续复验使用同卷范围直读，保留整文件、单段以及物料化读入时的
+摘要校验。`origin/KVCache` 没有对应的本机文件物料实现。
+
+Waf 编译和安装新版 DI 库与 Provider。原生文件范围、单物料预算和 bundle 消费三例
+共通过 323 个断言，含错前缀、超范围预算、损坏文件及旧 RANGE 名称。
+安装版缩尺 EP2 在 `199,932,891,136 B` 控制上限下完成部分量和 SUM 两组两轮校验。
+部分量组核对 3,200 个专家选择。SUM 组在 Provider 日志观测到 rank0／rank1
+分别准入 972／963 个源文件范围，两个 Provider 均报告 615,000 ms 的受管停机窗口。
+SUM 组核对 6 个 token、2,120 个张量，最大绝对差 `9.08971e-7`，运行整组峰值
+`747,388,928 B`，所有进程自然退出，回收运行目录。原始记录在
+`direct-local-ranges-ep2{,-sums}/`。部分量组的专家日志过滤了物料准入行，
+因此以 SUM 组确认直读路径。
+
 兼容性检查发现旧 Qwen3 PP 目录省略 `publication` 时，renderer 对 `stored_part_material_bytes` 的读取
 会提前失败。对照 `origin/KVCache@8027f6c6`，该分支没有对应的部署入口。当前实现只沿用目录实际声明的
 物料选项。安装版 Qwen3 PP 已通过配置和演员准入。当前候选的 Qwen3 真权重 FULL 重放通过
