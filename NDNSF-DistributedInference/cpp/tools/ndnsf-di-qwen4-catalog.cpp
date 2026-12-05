@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -221,7 +222,13 @@ sealCatalog(const fs::path& manifestPath, const fs::path& receiptPath, const ndn
   const auto sourceBytes = graph.bytes + weights.bytes;
   if (sourceBytes >= FULL_CPU_BUDGET_BYTES)
     throw std::invalid_argument("QWEN4_CATALOG_CPU_BUDGET");
-  const auto assembledBytes = sourceBytes + 2 * NativeCanonicalMaterialPublicationMaxBytes;
+  // The Provider charges the parser reservation and the selected material against
+  // the same assembly limit. The filesystem publisher bounds each metadata object
+  // independently, and a receipt's size can vary with the Requester namespace.
+  constexpr auto materialMetadataBudget = nativeCanonicalMaterialParseReservation(
+    NativeCanonicalMaterialPublicationMaxBytes, NativeCanonicalMaterialPublicationMaxBytes,
+    std::numeric_limits<std::uint64_t>::max()).value();
+  const auto assembledBytes = sourceBytes + materialMetadataBudget;
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::hours(2);
   const NativeAssemblyControl control{deadline, [deadline] {
     if (interrupted || std::chrono::steady_clock::now() >= deadline)

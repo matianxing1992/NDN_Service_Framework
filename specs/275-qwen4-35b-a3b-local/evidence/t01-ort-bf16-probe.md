@@ -1840,6 +1840,28 @@ SHA-256 `0bfaf008c7f5119c938d48b6dcd39240d11b5a52c42af97065d17e2a915c74ee`。40 
 正式重跑复用同一已校验物料和输入，源准备独立设为 3,600 s，Runtime 启动保留 30 s，每轮请求保留
 1,800 s，内存限额仍为 200 GB。PP2、EP2 与计时监督任务继续等待正式 FULL 通过。
 
+第二次正式 FULL 通过部署准入。Requester 源物料准备完成后发出 Request，Provider 发出 ACK，
+Requester 发布 Selection。Provider 使用已绑定的本机 RANGE 路径，在 Selection 后 1,443.391 s
+以 `DI_CANONICAL_MATERIAL_BUDGET_EXCEEDED` 结束装配，spool 已写入 `110,203,917,683 B`。
+现场清单 `11,123,979 B`、收据 `54,848,959 B`，解析预留为 `966,575,176 B`。
+收据列出 108,824 个独立物料对象，共 `111,036,487,027 B`，加预留需要 `112,003,062,203 B`。
+原目录只给出 `111,170,785,969 B`。Requester 最终报终端事件超时并自行退出，其余 7 个受管服务
+进程以 0 退出。清理未强制终止进程，spool 经擦除回收。整组高水位 `198,176,395,264 B`，
+200 GB 限额事件为 0。推理阶段墙钟 4,145.655 s、组 CPU 3,787.048 s，收据与旧目录存于
+`formal-full-qualification.attempt-2/`。
+
+对照 `origin/KVCache@8027f6c6` 的累积预算和物料边界测试，保留 Provider 计费逻辑。
+修正 `ndnsf-di-qwen4-catalog`，按清单和收据各 64 MiB 发布上限调用共享解析预留函数。
+Waf 构建并安装新版生成器，安装入口 SHA-256 为
+`719faf629df262bf9adf306915f90eb7cf38cbf8693bed39c87a56f21601f716`。
+缩尺 FULL、PP2、EP2 重封存仅改变装配限额。两个原生物料边界用例通过 284 次断言。
+以重封存 EP2 走安装版 `ndnsf-di cluster up --config … --timeout 200`，两轮请求分别为
+5.416／3.151 s。独立 FULL 重放核对 6 个 token、2,120 个张量和 3,200 个 top-8 路由选择，
+张量最大绝对差 `9.08971e-7`。整组高水位 `748,777,472 B`、限额事件 0，9 个受管进程
+自然退出，回收运行目录。验证在 `catalog-material-budget-check/`，复用正式权重重新准入 FULL
+后启动正式两轮验证，正式单轮请求设为 3,300 s，启动、准备和内存限额分别仍为 30 s、3,600 s、
+200 GB。
+
 兼容性检查发现旧 Qwen3 PP 目录省略 `publication` 时，renderer 对 `stored_part_material_bytes` 的读取
 会提前失败。对照 `origin/KVCache@8027f6c6`，该分支没有对应的部署入口。当前实现只沿用目录实际声明的
 物料选项。安装版 Qwen3 PP 已通过配置和演员准入。当前候选的 Qwen3 真权重 FULL 重放通过

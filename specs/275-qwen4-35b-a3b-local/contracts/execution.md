@@ -216,10 +216,12 @@ BF16 kernel 在每个专家的贡献累加完成后记录该路由槽位，算�
 `model.name` 可用本机资产名。部署制备在写入前核对 catalog 与已验资产的 manifest 摘要、
 图与权重摘要及字节数和 canonical graph 摘要，随后绑定本次部署的实际 Producer 名称和路径。
 
-目录按图和外置文件长度计算 `max_source_bytes=S`，并为装配元数据留出
-`max_assembled_bytes=A=S+128 MiB`。正式 profile 的 `artifactCacheMaxMiB` 至少覆盖
+目录按图和外置文件长度计算 `max_source_bytes=S`。Provider 把选中物料和解析预留计入同一
+`max_assembled_bytes`。Qwen4 目录为清单和收据各采用 64 MiB 发布上限，再调用共享的
+`nativeCanonicalMaterialParseReservation` 计算预留。目前 `max_assembled_bytes=A=S+1,536 MiB`。
+正式 profile 的 `artifactCacheMaxMiB` 至少覆盖
 `ceil((S+A+65536)/2^20)`。Requester 的 `maxPreparedBytes` 至少覆盖
-`2S+A`、两份配置及 256 KiB。111 GB 权重下两项分别约为 222 GB 和 333 GB。
+`2S+A`、两份配置及 256 KiB。111 GB 权重下两项分别约为 224 GB 和 335 GB。
 这些是缓存准入计数，200 GB 运行内存预算由进程组峰值另行验收。
 
 本机 profile 可通过 `budgets.preparationTimeoutMs` 指定独立的 Requester 源物料准备时限。
