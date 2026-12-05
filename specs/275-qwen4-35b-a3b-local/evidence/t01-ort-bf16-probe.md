@@ -1399,6 +1399,15 @@ EP2 v4。每层执行一次 trunk、shared 和 residual，两个专家分片在�
 `SealedStepRejectsDuplicateContributionsForOneSlot`、`LatePartialFailsTheUnitInsteadOfReducingASubset`
 和 `CancellationTerminatesTheUnitExactlyOnce`。这些用例覆盖生产 worker 侧的依赖准入与终态，
 独立于 MiniNDN 的正向两轮数值测量。
+在装配预算修正候选上复查 T02 的会话故障边界。Waf `native-sampling` 的
+`FullContextAppendAndAuthenticatedRestore`、`AbortFencesCopiesAndCancellationDuringPromotion`、
+`DurableGateRejectsCancellationAndNeverRollsBackPublishedParent` 共通过 28 个断言。实际
+`NativeConversationCoordinator` 拒绝重复提交、错父 checkpoint、缺一个角色收据及取消后的旧尝试。
+验证提交前取消时未写新 checkpoint，恢复时仍以已认证的 checkpoint 为准。夹具控制 Provider 收据和取消时机。
+`onnx-source` 的 `NativeProviderRuntimeRejectsMissingDecodeStateBeforeRunner`、
+`NativeProviderRuntimePreservesCommittedStateAfterFailedDecode` 和
+`ExecutionAttemptAuthorityRejectsOldCancelledAndDuplicateTerminal` 通过 34 个断言，核对
+未调用 runner、失败后保留旧状态及终态去重。原始输出在 `catalog-material-budget-check/`。
 最终宿主部署回归在要求的 venv 中通过 1,047 个用例，wall 162.26 s。
 最终原生 `onnx-source` 通过 729 项和 11,829,311 个断言，wall 742.16 s。
 Waf 测试二进制 SHA-256 `ae1ade23a1a9a9eeaf7eea4a7da875bcb8bad2ff251a3d955df810b9841b001d`。
