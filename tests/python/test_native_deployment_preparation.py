@@ -1424,6 +1424,12 @@ class SingleProviderGpuProjectionTest(unittest.TestCase):
         self.assertEqual(hybrid_layout["providerDevices"], [["0"], ["0"], ["0"]])
         self.assertEqual(hybrid_layout["tensorDegrees"], [2, 1])
         self.assertEqual(len(hybrid["turns"]), 4)
+        single, single_layout = prepare.load_profile(
+            experiments, prepare.SINGLE_CUDA_PROFILE)
+        self.assertEqual(single_layout["stageProviders"], [0])
+        self.assertEqual(single_layout["providerDevices"], [["0"]])
+        self.assertEqual(single["cudaRuntimeOptions"]["gpuMemLimitMb"], 4096)
+        self.assertIn(prepare.SINGLE_CUDA_PROFILE, prepare.CUDA_PROFILES)
         tp, tp_layout = prepare.load_profile(experiments, prepare.TP_CUDA_PROFILE)
         self.assertIsNone(tp_layout)
         self.assertEqual(tp["providerDevices"], [["0"], ["0"]])
@@ -1441,6 +1447,64 @@ class SingleProviderGpuProjectionTest(unittest.TestCase):
         catalog = json.loads((experiments / "fixtures/native-deployment/qwen06b-catalog-cuda.json").read_text())
         self.assertEqual(catalog["recipe"]["backend_abi"], "onnxruntime-cuda-v1")
         self.assertIn("onnxruntime-cuda", catalog["model"]["adapter"]["backends"])
+
+    def test_ecdsa_signing_is_the_default_with_rsa_fallback(self):
+        self.assertEqual(prepare.resolve_signing_scheme(None, None), "ecdsa")
+        self.assertEqual(prepare.resolve_signing_scheme("rsa", None), "rsa")
+        self.assertEqual(prepare.resolve_signing_scheme(None, "rsa"), "rsa")
+        self.assertEqual(prepare.resolve_signing_scheme("ecdsa", "rsa"), "ecdsa")
+        with self.assertRaisesRegex(ValueError, "DEPLOYMENT_SIGNING_SCHEME_INVALID"):
+            prepare.resolve_signing_scheme("ed25519", None)
+
+    def test_ecdsa_signer_creates_ec_key_and_certificate_under_the_identity(self):
+        calls = []
+        identity = "/ndnsf/test/provider-0"
+        key_name = identity + "/KEY/ecdsa-signing"
+        metadata = {"identity": identity, "keyName": key_name}
+        fallback = {"identity": identity, "keyName": identity + "/KEY/rsa"}
+        checks = iter([json.dumps(metadata), json.dumps(fallback)])
+
+        def fake_run(command, env, root, binary=False):
+            calls.append(list(command))
+            if "--credential-metadata" in command:
+                return next(checks)
+            return b"wire"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            inputs = root / "inputs"
+            home.mkdir()
+            inputs.mkdir()
+            with patch.object(prepare, "run", side_effect=fake_run):
+                selected = prepare.prepare_ecdsa_signer(
+                    root / "prefix", "/usr/bin/ndnsec", identity, fallback, home, inputs,
+                    {"HOME": str(home)}, root)
+            self.assertEqual(selected["keyName"], key_name)
+            joined = [" ".join(map(str, call)) for call in calls]
+            self.assertTrue(any("key-gen" in call and "-t e" in call for call in joined))
+            self.assertTrue(any("cert-gen" in call for call in joined))
+            self.assertTrue(any("cert-install" in call for call in joined))
+            self.assertTrue((inputs / "home-ecdsa.cert").exists())
+            self.assertTrue((home / "ecdsa-signing-request.cert").exists())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            inputs = root / "inputs"
+            home.mkdir()
+            inputs.mkdir()
+
+            def mismatching_run(command, env, root, binary=False):
+                if "--credential-metadata" in command:
+                    return json.dumps({"identity": identity, "keyName": identity + "/KEY/other"})
+                return b"wire"
+
+            with patch.object(prepare, "run", side_effect=mismatching_run):
+                with self.assertRaisesRegex(ValueError, "ECDSA_SIGNING_CERTIFICATE_MISMATCH"):
+                    prepare.prepare_ecdsa_signer(
+                        root / "prefix", "/usr/bin/ndnsec", identity, fallback, home, inputs,
+                        {"HOME": str(home)}, root)
 
     def test_provider_device_validation_and_node_mapping(self):
         self.assertEqual(

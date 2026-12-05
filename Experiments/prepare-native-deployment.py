@@ -43,6 +43,7 @@ PIPELINE_PROFILES = ("qwen06b-pp-cpu-colocated", "qwen06b-pp-cpu-distributed",
 PIPELINE_PROFILE_FILE = "profiles/qwen06b-pp-cpu.json"
 TP_CUDA_PROFILE = "qwen06b-tp-cuda"
 PIPELINE_CUDA_PROFILES = ("qwen06b-pp-cuda-colocated", "qwen06b-pp-cuda-distributed")
+SINGLE_CUDA_PROFILE = "qwen06b-single-cuda"
 HYBRID_CUDA_PROFILE = "qwen06b-hybrid-cuda-distributed"
 PIPELINE_CUDA_PROFILE_FILE = "profiles/qwen06b-pp-cuda.json"
 WIRED_PROFILE = "profiles/qwen06b-wired-star-cpu.json"
@@ -68,7 +69,8 @@ CUDA_PROFILE_RESOURCES = (
     "profiles/qwen06b-pp-cuda.json",
     "fixtures/native-deployment/qwen06b-catalog-cuda.json",
 )
-CUDA_PROFILES = (TP_CUDA_PROFILE, *PIPELINE_CUDA_PROFILES, HYBRID_CUDA_PROFILE)
+CUDA_PROFILES = (TP_CUDA_PROFILE, *PIPELINE_CUDA_PROFILES, SINGLE_CUDA_PROFILE,
+                 HYBRID_CUDA_PROFILE)
 
 
 def digest(data):
@@ -288,7 +290,7 @@ def cuda_runtime_parameters(options):
 
 
 def load_profile(resources, name):
-    cuda_profiles = (*PIPELINE_CUDA_PROFILES, HYBRID_CUDA_PROFILE)
+    cuda_profiles = (*PIPELINE_CUDA_PROFILES, SINGLE_CUDA_PROFILE, HYBRID_CUDA_PROFILE)
     if name in (TP_PROFILE, TP_CUDA_PROFILE):
         return read_json(resources / f"profiles/{name}.json"), None
     if name in (*PIPELINE_PROFILES, HYBRID_PROFILE, *cuda_profiles):
@@ -807,10 +809,28 @@ def apply_pipeline_layout(catalog, layout, graph_row, weight_row, generation_opt
     return roles
 
 
-def prepare_provider_signer(prefix, ndnsec, identity, rsa_metadata, home, inputs, env, root):
-    key_id = "ecdsa-signing"
+DEFAULT_SIGNING_SCHEME = "ecdsa"
+ECDSA_SIGNING_KEY_ID = "ecdsa-signing"
+
+
+def resolve_signing_scheme(cli_value, configured):
+    """Resolve the Data/Interest signing scheme: CLI, then profile, then default."""
+    scheme = cli_value or configured or DEFAULT_SIGNING_SCHEME
+    if scheme not in ("rsa", "ecdsa"):
+        raise ValueError("DEPLOYMENT_SIGNING_SCHEME_INVALID")
+    return scheme
+
+
+def prepare_ecdsa_signer(prefix, ndnsec, identity, rsa_metadata, home, inputs, env, root,
+                         key_id=ECDSA_SIGNING_KEY_ID):
+    """Add an EC signing key/certificate under an existing identity.
+
+    The RSA identity key stays the default credential so NAC-ABE encryption and
+    bootstrap keep their RSA requirement; the framework's split-signing path
+    prefers the EC certificate for every Data/Interest signature.
+    """
     signing_key = identity + "/KEY/" + key_id
-    request = home / "ecdsa-request.cert"
+    request = home / (key_id + "-request.cert")
     request.write_bytes(run(
         [ndnsec, "key-gen", "-n", "-t", "e", "--keyid", key_id, identity],
         env, root, binary=True))
@@ -831,7 +851,7 @@ def prepare_provider_signer(prefix, ndnsec, identity, rsa_metadata, home, inputs
     if (metadata["identity"] != identity or
             metadata["keyName"] != signing_key or
             json.loads(run(check, env, root)) != rsa_metadata):
-        raise ValueError("DEPLOYMENT_PROVIDER_SIGNING_CERTIFICATE_MISMATCH")
+        raise ValueError("DEPLOYMENT_ECDSA_SIGNING_CERTIFICATE_MISMATCH")
     return metadata
 
 
@@ -1541,6 +1561,17 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
     if "repo" in identities:
         network["repo_service"] = namespace + "/repo-service"
     certificates, metadata, homes, offer_signers = {}, {}, {}, {}
+    signing_scheme = profile.get("providerSigning", DEFAULT_SIGNING_SCHEME)
+    if signing_scheme not in ("rsa", "ecdsa"):
+        raise ValueError("DEPLOYMENT_SIGNING_SCHEME_INVALID")
+    # The framework's split signing prefers an EC certificate when one exists
+    # under the identity and falls back to RSA. Providers and the Requester are
+    # the actors whose Data/Interest signing path implements that preference;
+    # the Controller/Authority keep RSA because NAC-ABE encryption and
+    # certificate bootstrap require an RSA controller/authority certificate.
+    signing_actors = sorted(set(provider_roles) | ({"requester"} if "requester" in identities else set()))
+    ecdsa_roles = []
+    signing_fallbacks = {}
     for actor, identity in identities.items():
         home = credentials / actor
         home.mkdir(mode=0o700)
@@ -1555,11 +1586,23 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         if metadata[actor]["identity"] != identity:
             raise ValueError("DEPLOYMENT_CREDENTIAL_IDENTITY_MISMATCH")
         homes[actor] = home
-        if actor in provider_roles:
-            offer_signers[actor] = metadata[actor]
-            if profile.get("providerSigning") == "ecdsa":
-                offer_signers[actor] = prepare_provider_signer(
+        if actor in signing_actors and signing_scheme == "ecdsa":
+            try:
+                signer_metadata = prepare_ecdsa_signer(
                     prefix, ndnsec, identity, metadata[actor], home, inputs, actor_env, root)
+                ecdsa_roles.append(actor)
+                if actor in provider_roles:
+                    offer_signers[actor] = signer_metadata
+            except Exception as error:  # EC unavailable: retain the RSA signer
+                message = str(error)
+                if ("DEPLOYMENT_ECDSA_SIGNING_CERTIFICATE_MISMATCH" in message or
+                        "DEPLOYMENT_CREDENTIAL_IDENTITY_MISMATCH" in message):
+                    raise
+                signing_fallbacks[actor] = message.splitlines()[0][:160]
+                if actor in provider_roles:
+                    offer_signers[actor] = metadata[actor]
+        elif actor in provider_roles:
+            offer_signers[actor] = metadata[actor]
     # Peers mount each public key as an input without opening any other role's home.
     authority_key = ed25519_key(openssl, homes["authority"] / "grant",
                                 inputs / "authority-grant-public.pem", env, root)
@@ -1933,7 +1976,9 @@ print(json.dumps(proof))
             new_tokens=rendering["inputTokens"], output_budget=rendering["maxNewTokens"], expected_committed_prefix=rendering["expectedCommittedPrefix"]))
     write_json(root / "preparation-receipt.json", dict(schema="ndnsf-deployment-preparation-v1",
         status="CONFIGURATION_AND_NATIVE_INPUTS_CHECKED", namespace=namespace, profile=profile["id"],
-        provider_signing=profile.get("providerSigning", "rsa"),
+        provider_signing=profile.get("providerSigning", DEFAULT_SIGNING_SCHEME),
+        ecdsa_signing_roles=ecdsa_roles,
+        signing_fallbacks=signing_fallbacks,
         asset_manifest=str(asset_manifest), asset_manifest_sha256=file_digest(asset_manifest),
         deployment_sha256=file_digest(output), install_manifest_sha256=file_digest(install_receipt),
         platform_facilities=facilities, actors_launched=False,
@@ -1958,14 +2003,15 @@ def main(argv=None):
     profiles = parser.add_mutually_exclusive_group(required=True)
     profiles.add_argument("--profile", choices=(TP_PROFILE, *PIPELINE_PROFILES,
                                                HYBRID_PROFILE, TP_CUDA_PROFILE,
-                                               *PIPELINE_CUDA_PROFILES, HYBRID_CUDA_PROFILE,
-                                               *WIRED_VARIANTS))
+                                               *PIPELINE_CUDA_PROFILES, SINGLE_CUDA_PROFILE,
+                                               HYBRID_CUDA_PROFILE, *WIRED_VARIANTS))
     profiles.add_argument("--profile-file", type=Path,
                           help="committed inputs for an explicit two-provider Slurm deployment")
     profiles.add_argument("--local-profile-file", type=Path,
                           help="verified inputs for a local deployment or a single-node Slurm deployment")
-    parser.add_argument("--provider-signing", choices=("rsa", "ecdsa"), default="rsa",
-                        help="use separate ECDSA signing certificates for Providers")
+    parser.add_argument("--provider-signing", choices=("rsa", "ecdsa"), default=None,
+                        help="Data/Interest signing scheme for Providers and the Requester "
+                             "(default ecdsa; falls back to RSA when no ECDSA certificate can be created)")
     parser.add_argument("--benchmark-turns", type=Path,
                         help="use a pinned workload with a built-in local model profile")
     parser.add_argument("--provider-cpus", type=int,
@@ -2010,9 +2056,6 @@ def main(argv=None):
             raise ValueError("DEPLOYMENT_LOCAL_PROFILE_REQUIRES_SINGLE_NODE_SLURM_PLACEMENT")
         if single_node and args.local_profile_file is None:
             raise ValueError("DEPLOYMENT_SINGLE_NODE_SLURM_PLACEMENT_REQUIRES_LOCAL_PROFILE")
-        if args.provider_signing == "ecdsa" and placement is not None and args.profile not in (
-                TP_PROFILE, WIRED_TP):
-            raise ValueError("DEPLOYMENT_ECDSA_SLURM_PROFILE_UNSUPPORTED")
         if args.benchmark_turns is not None and (args.profile is None or placement is not None):
             raise ValueError("DEPLOYMENT_BENCHMARK_TURNS_REQUIRES_LOCAL_BUILTIN_PROFILE")
         if args.provider_cpus is not None:
@@ -2115,8 +2158,9 @@ def main(argv=None):
             profile["turns"] = turns
             profile["rendering"].update(inputTokens=[32, 32], maxNewTokens=[32, 32],
                                         expectedCommittedPrefix=[64, 128])
-        if args.provider_signing == "ecdsa":
-            profile["providerSigning"] = args.provider_signing
+        args.provider_signing = resolve_signing_scheme(
+            args.provider_signing, profile.get("providerSigning"))
+        profile["providerSigning"] = args.provider_signing
         if explicit_inputs is None:
             for field in ("catalog", "generationOptions"):
                 contained_file(resources, profile[field])
