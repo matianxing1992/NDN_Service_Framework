@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one local experiment phase with cgroup v1 memory and block I/O accounting."""
+"""Run one local experiment phase with cgroup v1 CPU, memory, and block I/O accounting."""
 
 import argparse
 import json
@@ -12,16 +12,17 @@ import time
 
 def groups():
     root = Path("/sys/fs/cgroup")
+    controllers_needed = {"memory", "blkio", "cpuacct"}
     current = {}
     for row in Path("/proc/self/cgroup").read_text().splitlines():
         _, controllers, relative = row.split(":", 2)
         for name in controllers.split(","):
-            if name in ("memory", "blkio"):
+            if name in controllers_needed:
                 current[name] = root / name / relative.lstrip("/")
-    if set(current) != {"memory", "blkio"}:
-        raise ValueError("the local phase requires memory and block I/O accounting")
-    if current["memory"].relative_to(root / "memory") != current["blkio"].relative_to(root / "blkio"):
-        raise ValueError("memory and block I/O accounting must cover the same cgroup")
+    if set(current) != controllers_needed:
+        raise ValueError("the local phase requires CPU, memory, and block I/O accounting")
+    if len({directory.relative_to(root / name) for name, directory in current.items()}) != 1:
+        raise ValueError("CPU, memory, and block I/O accounting must cover the same cgroup")
     return current
 
 
@@ -39,6 +40,7 @@ def snapshot(group):
     available = next(row.split()[1] for row in host if row.startswith("MemAvailable:"))
     return dict(
         steadyNs=time.monotonic_ns(),
+        cpuUsageNs=int((group["cpuacct"] / "cpuacct.usage").read_text()),
         memoryLimitBytes=int((memory / "memory.limit_in_bytes").read_text()),
         peakBytes=int((memory / "memory.max_usage_in_bytes").read_text()),
         rssBytes=int(stats["total_rss"]), fileCacheBytes=int(stats["total_cache"]),
@@ -105,8 +107,12 @@ def main():
                 before = snapshot(group)
             return_code = subprocess.run(command, check=False).returncode
             after = snapshot(group)
+            cpu_ns = after["cpuUsageNs"] - before["cpuUsageNs"]
+            if cpu_ns < 0:
+                raise ValueError("cgroup CPU counter decreased")
             json.dump(dict(scope="local-cgroup-v1", returnCode=return_code,
                            seconds=(after["steadyNs"] - before["steadyNs"]) / 1e9,
+                           cpuUsageNs=cpu_ns,
                            before=before, after=after,
                            coldWeights=cold_weights,
                            blockIoBytes=delta(before["blockIoBytes"], after["blockIoBytes"])), receipt)

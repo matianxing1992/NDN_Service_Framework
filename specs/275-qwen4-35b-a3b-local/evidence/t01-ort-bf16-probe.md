@@ -1797,6 +1797,18 @@ logits 为 `[14, 248320]`，共 3,476,480 元素。EP2 rank0 的两轮上限分�
 24.177 s，2,120 个张量、6 个实际 token 与 3,200 次专家选择通过回放，独占目录已回收。
 替换 rank1 的退出 PID 后收据被拒绝。原始摘要与检查结果位于 `provider-peak-ep2-installed/`。
 
+### T01 正式权重制备
+
+本机冻结修订 `849378c8db0d4537b7c6731738147378729d8920` 的 33 个 safetensors 分片
+全部通过长度和 SHA-256 校验，文件合计 `113,646,722,552 B`。`shard-acquisition.log` 记录逐片
+结果和正常结束标记。`ndnsf-spec275-full-prepare.service` 随后开始读取源缓存，使用 200 GB 限额和
+块设备计数器。安装版制备工具、profile 和锁文件与当前源树一致。
+
+同机 cgroup 收据加入 `cpuacct.usage` 起止差。用临时服务启动两个实际 CPU worker，进程计时合计
+`140,004,254 ns`，同一 cgroup 内的两进程和编排合计 `245,636,671 ns`。探针收据在
+`group-cpu-probe.qV0pWMWi/`。已启动的权重打包阶段仍用该阶段自己的 `/usr/bin/time -v` 收据，
+后续阶段使用每次调用的 cgroup 收据。
+
 兼容性检查发现旧 Qwen3 PP 目录省略 `publication` 时，renderer 对 `stored_part_material_bytes` 的读取
 会提前失败。对照 `origin/KVCache@8027f6c6`，该分支没有对应的部署入口。当前实现只沿用目录实际声明的
 物料选项。安装版 Qwen3 PP 已通过配置和演员准入。当前候选的 Qwen3 真权重 FULL 重放通过
