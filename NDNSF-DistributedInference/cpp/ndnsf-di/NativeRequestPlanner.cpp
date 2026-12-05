@@ -1876,10 +1876,15 @@ NativePlannedRequest planNativeRequestImpl(
     if (reusePinnedConversationPlacement && previousFixedCore) {
       for (const auto& role : roles) {
         const auto previous = previousFixedCore->roles().find(role.role);
+        // A resident CUDA Provider owns the weight material for both pipeline
+        // ranges and tensor ranks, so the next conversation turn may charge
+        // only the non-weight working set on the same pinned device.
+        const bool residentRankRole = role.roleKind == "PIPELINE_RANGE" ||
+          role.roleKind == "TENSOR_RANK" || role.roleKind == "HYBRID_RANK";
         if (previous == previousFixedCore->roles().end() ||
             previous->second.backend != "onnxruntime-cuda" ||
             previous->second.deviceSet.size() != 1 ||
-            previous->second.roleKind != "PIPELINE_RANGE")
+            !residentRankRole)
           continue;
         auto selected = role;
         selected.backend = previous->second.backend;

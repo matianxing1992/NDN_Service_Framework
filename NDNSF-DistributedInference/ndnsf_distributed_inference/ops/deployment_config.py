@@ -935,7 +935,7 @@ def _translate_native(config, by_kind, resolve):
                 "cache-compatibility-source-dir",
                 "allow-selection-generation-options", "sample-kv-state-values",
                 "capture-ort-profiles",
-                "declared-cpu-ops",
+                "declared-cpu-ops", "cuda-arena-strategy", "cuda-gpu-mem-limit-mb",
                 "enable-segment-manifest",
                 "capture-complete-kv-state", "capture-logits-output",
                 "capture-max-request-bytes",
@@ -978,6 +978,15 @@ def _translate_native(config, by_kind, resolve):
                         not re.fullmatch(r"[A-Za-z0-9_]+(,[A-Za-z0-9_]+)*", value)):
                     _fail("provider.parameters.declared-cpu-ops",
                           "expected comma-separated operator names")
+            if "cuda-arena-strategy" in parameters and parameters["cuda-arena-strategy"] not in (
+                    "kSameAsRequested", "kNextPowerOfTwo"):
+                _fail("provider.parameters.cuda-arena-strategy",
+                      "expected kSameAsRequested or kNextPowerOfTwo")
+            if "cuda-gpu-mem-limit-mb" in parameters:
+                _integer(parameters["cuda-gpu-mem-limit-mb"],
+                         "provider.parameters.cuda-gpu-mem-limit-mb", minimum=1)
+                if parameters["cuda-gpu-mem-limit-mb"] > 65536:
+                    _fail("provider.parameters.cuda-gpu-mem-limit-mb", "exceeds 65536 MiB")
             if "wan_generation" in requester:
                 if parameters.get("enable-segment-manifest") is False:
                     _fail("provider.parameters.enable-segment-manifest",

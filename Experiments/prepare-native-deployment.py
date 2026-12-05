@@ -266,6 +266,27 @@ def policy_text(identities, network, provider_roles):
             "user-policies {\n" + "\n".join(users) + "\n}\n")
 
 
+def cuda_runtime_parameters(options):
+    """Translate a CUDA profile runtime option block into Provider parameters."""
+    if options is None:
+        return {}
+    if (not isinstance(options, dict) or not options or
+            not set(options) <= {"arenaExtendStrategy", "gpuMemLimitMb"}):
+        raise ValueError("DEPLOYMENT_CUDA_RUNTIME_OPTIONS_INVALID")
+    strategy = options.get("arenaExtendStrategy")
+    limit_mb = options.get("gpuMemLimitMb")
+    if strategy is not None and strategy not in ("kSameAsRequested", "kNextPowerOfTwo"):
+        raise ValueError("DEPLOYMENT_CUDA_RUNTIME_OPTIONS_INVALID")
+    if limit_mb is not None and (type(limit_mb) is not int or limit_mb <= 0 or limit_mb > 65536):
+        raise ValueError("DEPLOYMENT_CUDA_RUNTIME_OPTIONS_INVALID")
+    result = {}
+    if strategy is not None:
+        result["cuda-arena-strategy"] = strategy
+    if limit_mb is not None:
+        result["cuda-gpu-mem-limit-mb"] = limit_mb
+    return result
+
+
 def load_profile(resources, name):
     cuda_profiles = (*PIPELINE_CUDA_PROFILES, HYBRID_CUDA_PROFILE)
     if name in (TP_PROFILE, TP_CUDA_PROFILE):
@@ -291,6 +312,8 @@ def load_profile(resources, name):
     profile["turns"] = profile["turns"][:turns]
     for field in ("inputTokens", "maxNewTokens", "expectedCommittedPrefix"):
         profile["rendering"][field] = profile["rendering"][field][:turns]
+    if "cudaRuntimeOptions" in layout:
+        profile["cudaRuntimeOptions"] = layout["cudaRuntimeOptions"]
     return profile, layout
 
 
@@ -1626,6 +1649,10 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         for actor in provider_roles:
             if parameters[actor].get("offer-backend") == "onnxruntime-cuda":
                 parameters[actor]["declared-cpu-ops"] = ",".join(declared_cpu_ops)
+    cuda_runtime = cuda_runtime_parameters(profile.get("cudaRuntimeOptions"))
+    for actor in provider_roles:
+        if parameters[actor].get("offer-backend") == "onnxruntime-cuda":
+            parameters[actor].update(cuda_runtime)
     trust = inputs / "trust-schema.conf"
     trust.write_text(render_anchored_probe_validation_schema(
         namespace, certificates.values(), sync_prefix=network["group"]))

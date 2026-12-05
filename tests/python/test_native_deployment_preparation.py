@@ -1427,6 +1427,17 @@ class SingleProviderGpuProjectionTest(unittest.TestCase):
         tp, tp_layout = prepare.load_profile(experiments, prepare.TP_CUDA_PROFILE)
         self.assertIsNone(tp_layout)
         self.assertEqual(tp["providerDevices"], [["0"], ["0"]])
+        self.assertEqual(tp["cudaRuntimeOptions"],
+                         {"arenaExtendStrategy": "kSameAsRequested", "gpuMemLimitMb": 3072})
+        self.assertEqual(hybrid["cudaRuntimeOptions"]["gpuMemLimitMb"], 2048)
+        self.assertEqual(prepare.cuda_runtime_parameters(None), {})
+        self.assertEqual(prepare.cuda_runtime_parameters(
+            {"arenaExtendStrategy": "kSameAsRequested", "gpuMemLimitMb": 3072}),
+            {"cuda-arena-strategy": "kSameAsRequested", "cuda-gpu-mem-limit-mb": 3072})
+        with self.assertRaisesRegex(ValueError, "DEPLOYMENT_CUDA_RUNTIME_OPTIONS_INVALID"):
+            prepare.cuda_runtime_parameters({"gpuMemLimitMb": 0})
+        with self.assertRaisesRegex(ValueError, "DEPLOYMENT_CUDA_RUNTIME_OPTIONS_INVALID"):
+            prepare.cuda_runtime_parameters({"arenaExtendStrategy": "default"})
         catalog = json.loads((experiments / "fixtures/native-deployment/qwen06b-catalog-cuda.json").read_text())
         self.assertEqual(catalog["recipe"]["backend_abi"], "onnxruntime-cuda-v1")
         self.assertIn("onnxruntime-cuda", catalog["model"]["adapter"]["backends"])

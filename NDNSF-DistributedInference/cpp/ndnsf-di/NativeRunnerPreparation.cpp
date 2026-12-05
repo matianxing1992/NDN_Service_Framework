@@ -277,6 +277,31 @@ bindNativeRunnerPreparationContext(NativeModelRunnerSpec& spec,
       throw std::invalid_argument("invalid declared CPU fallback op list");
     spec.metadata["declaredCpuOps"] = value;
   }
+  // Co-located CUDA Providers share one device. A bounded arena keeps the
+  // resident footprint predictable so a later request can still satisfy the
+  // placement memory admission. Both settings are opt-in deployment inputs.
+  if (const auto* arena = std::getenv("NDNSF_DI_CUDA_ARENA_STRATEGY");
+      arena != nullptr && *arena != '\0') {
+    const std::string value(arena);
+    if (value != "kSameAsRequested" && value != "kNextPowerOfTwo")
+      throw std::invalid_argument("invalid CUDA arena extend strategy");
+    spec.metadata["arenaExtendStrategy"] = value;
+  }
+  if (const auto* limit = std::getenv("NDNSF_DI_CUDA_GPU_MEM_LIMIT_MB");
+      limit != nullptr && *limit != '\0') {
+    const std::string value(limit);
+    if (value.size() > 6)
+      throw std::invalid_argument("CUDA GPU memory limit is too large");
+    long long megabytes = 0;
+    for (const auto ch : value) {
+      if (ch < '0' || ch > '9')
+        throw std::invalid_argument("invalid CUDA GPU memory limit");
+      megabytes = megabytes * 10 + (ch - '0');
+    }
+    if (megabytes <= 0 || megabytes > 65536)
+      throw std::invalid_argument("invalid CUDA GPU memory limit");
+    spec.metadata["gpuMemLimitMb"] = std::to_string(megabytes);
+  }
   const auto* profilePrefix = std::getenv("NDNSF_DI_ORT_PROFILE_PREFIX");
   if (!residentSession && profilePrefix != nullptr && *profilePrefix != '\0') {
     static std::atomic<std::uint64_t> profileSequence{0};

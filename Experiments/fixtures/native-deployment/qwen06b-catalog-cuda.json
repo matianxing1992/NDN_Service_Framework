@@ -750,15 +750,15 @@
     },
     "resources_by_role": {
       "/LLM/Pipeline/Stage/0": {
-        "activation_bytes": 536870912,
+        "activation_bytes": 201326592,
         "backends": [
           "onnxruntime"
         ],
-        "kv_bytes": 134217728,
-        "safety_margin": 1.1,
-        "transient_bytes": 536870912,
-        "weight_bytes": 1073741824,
-        "workspace_bytes": 1073741824
+        "kv_bytes": 100663296,
+        "safety_margin": 1.05,
+        "transient_bytes": 201326592,
+        "weight_bytes": 1342177280,
+        "workspace_bytes": 335544320
       }
     },
     "result_egress_role": "/LLM/Pipeline/Stage/0",

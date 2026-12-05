@@ -740,6 +740,21 @@ makeSessionOptions(const OnnxRuntimeProviderSelection& selection,
       keys.push_back("arena_extend_strategy");
       values.push_back(arenaSetting.c_str());
     }
+    const auto gpuMemLimit = runnerMetadataValue(spec, {"gpuMemLimitMb", "gpu_mem_limit_mb"});
+    std::string gpuMemLimitBytes;
+    if (!gpuMemLimit.empty()) {
+      std::uint64_t megabytes = 0;
+      if (gpuMemLimit.size() > 6 ||
+          !std::all_of(gpuMemLimit.begin(), gpuMemLimit.end(),
+                       [] (char ch) { return ch >= '0' && ch <= '9'; }))
+        throw std::invalid_argument("invalid gpuMemLimitMb runner metadata");
+      megabytes = std::stoull(gpuMemLimit);
+      if (megabytes == 0 || megabytes > 65536)
+        throw std::invalid_argument("invalid gpuMemLimitMb runner metadata");
+      gpuMemLimitBytes = std::to_string(megabytes * 1024ULL * 1024ULL);
+      keys.push_back("gpu_mem_limit");
+      values.push_back(gpuMemLimitBytes.c_str());
+    }
     Ort::ThrowOnError(api.UpdateCUDAProviderOptions(cudaOptions.get(), keys.data(),
                                                     values.data(), keys.size()));
     options.AppendExecutionProvider_CUDA_V2(*cudaOptions);

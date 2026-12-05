@@ -8495,6 +8495,30 @@ def test_apply_slurm_placement_supports_multi_gpu_provider_placement(monkeypatch
         module.load_slurm_placement(bad_path)
 
 
+def test_cuda_runtime_options_are_validated(ops, deployment):
+    parser, _ = ops
+    root, config = deployment
+    providers = [actor for actor in config['actors'] if actor['kind'] == 'provider']
+    providers[0].setdefault('parameters', {})
+    providers[0]['parameters']['cuda-arena-strategy'] = 'kSameAsRequested'
+    providers[0]['parameters']['cuda-gpu-mem-limit-mb'] = 3072
+    frozen = parser.load_deployment(write_config(root, config))
+    frozen_provider = [actor for actor in frozen['actors']
+                       if actor['kind'] == 'provider'][0]
+    assert frozen_provider['parameters']['cuda-arena-strategy'] == 'kSameAsRequested'
+    assert frozen_provider['parameters']['cuda-gpu-mem-limit-mb'] == 3072
+    providers[0]['parameters']['cuda-arena-strategy'] = 'default'
+    with pytest.raises(parser.DeploymentConfigError, match='cuda-arena-strategy'):
+        parser.load_deployment(write_config(root, config))
+    providers[0]['parameters']['cuda-arena-strategy'] = 'kSameAsRequested'
+    providers[0]['parameters']['cuda-gpu-mem-limit-mb'] = 0
+    with pytest.raises(parser.DeploymentConfigError, match='cuda-gpu-mem-limit-mb'):
+        parser.load_deployment(write_config(root, config))
+    providers[0]['parameters']['cuda-gpu-mem-limit-mb'] = 70000
+    with pytest.raises(parser.DeploymentConfigError, match='cuda-gpu-mem-limit-mb'):
+        parser.load_deployment(write_config(root, config))
+
+
 def test_shared_gpu_device_requires_explicit_sharing(ops, deployment):
     parser, _ = ops
     root, config = deployment

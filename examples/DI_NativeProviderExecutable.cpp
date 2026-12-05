@@ -267,6 +267,8 @@ struct Options
   int admissionLeaseTtlMs = 60000;
   std::string selectionOfferKeyFile;
   std::string declaredCpuOps;
+  std::string cudaArenaStrategy;
+  std::string cudaGpuMemLimitMb;
   std::string offerBackend = "onnxruntime-cpu";
   std::vector<std::string> offerDevices;
   bool offerCanProvision = false;
@@ -995,6 +997,12 @@ parseArgs(int argc, char** argv)
     else if (arg == "--declared-cpu-ops") {
       options.declaredCpuOps = readValue();
     }
+    else if (arg == "--cuda-arena-strategy") {
+      options.cudaArenaStrategy = readValue();
+    }
+    else if (arg == "--cuda-gpu-mem-limit-mb") {
+      options.cudaGpuMemLimitMb = readValue();
+    }
     else if (arg == "--offer-backend") {
       options.offerBackend = readValue();
     }
@@ -1076,6 +1084,23 @@ parseArgs(int argc, char** argv)
     // the deployment config digest owns the declaration identity.
     if (setenv("NDNSF_DI_DECLARED_CPU_OPS", value.c_str(), 1) != 0)
       throw std::runtime_error("cannot export declared CPU fallback ops");
+  }
+  if (!options.cudaArenaStrategy.empty()) {
+    if (options.cudaArenaStrategy != "kSameAsRequested" &&
+        options.cudaArenaStrategy != "kNextPowerOfTwo")
+      throw std::invalid_argument("invalid --cuda-arena-strategy value");
+    if (setenv("NDNSF_DI_CUDA_ARENA_STRATEGY", options.cudaArenaStrategy.c_str(), 1) != 0)
+      throw std::runtime_error("cannot export CUDA arena strategy");
+  }
+  if (!options.cudaGpuMemLimitMb.empty()) {
+    const auto& value = options.cudaGpuMemLimitMb;
+    if (value.size() > 5 ||
+        !std::all_of(value.begin(), value.end(),
+                     [] (char ch) { return ch >= '0' && ch <= '9'; }) ||
+        std::stoi(value) <= 0 || std::stoi(value) > 65536)
+      throw std::invalid_argument("invalid --cuda-gpu-mem-limit-mb value");
+    if (setenv("NDNSF_DI_CUDA_GPU_MEM_LIMIT_MB", value.c_str(), 1) != 0)
+      throw std::runtime_error("cannot export CUDA GPU memory limit");
   }
   return options;
 }
