@@ -561,11 +561,6 @@ struct QwenTpAssemblyShards
   std::vector<QwenTpRankRange> fullKRankRanges;
   bool localProjectionOutput = false;
 
-  // Exchange-minimal TP keeps attention full-width on every rank: ATTN entries
-  // are assembled from the whole source slice (no shard rewrite), while the MLP
-  // entries still use this rank's vertical/FFN slice.
-  bool replicateAttention = false;
-
   bool enabled() const { return !slicesByLayer.empty(); }
 };
 

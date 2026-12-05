@@ -7125,35 +7125,6 @@ BOOST_AUTO_TEST_CASE(ShardedAssemblyNarrowsEachEntryToItsRankSlice)
     }
   }
 
-  // Exchange-minimal attention replication: the same rank slice list must not
-  // narrow ATTN entries, because both ranks compute full-width attention. The
-  // MLP path keeps using the shard rewrite.
-  qwen::QwenTpAssemblyShards replicated = shards;
-  replicated.replicateAttention = true;
-  const auto replicatedTable = qwen::assembleQwenTpEntryTable(
-    root / "replicated", "S0R0", bytes, layers, replicated);
-  const auto replicatedAttn = std::find_if(replicatedTable.begin(), replicatedTable.end(),
-    [] (const auto& entry) { return entry.kind == "ATTN" && entry.layer == 0; });
-  BOOST_REQUIRE(replicatedAttn != replicatedTable.end());
-  {
-    std::ifstream check(root / "replicated" / replicatedAttn->relativeGraphPath,
-                        std::ios::binary);
-    BOOST_REQUIRE(static_cast<bool>(check));
-    const std::vector<std::uint8_t> raw((std::istreambuf_iterator<char>(check)),
-                                        std::istreambuf_iterator<char>());
-    onnx::ModelProto replicatedModel;
-    BOOST_REQUIRE(replicatedModel.ParseFromString(std::string(raw.begin(), raw.end())));
-    bool found = false;
-    for (const auto& init : replicatedModel.graph().initializer()) {
-      if (init.name() != "model.layers.0.attn.q_proj.MatMul.weight_Q4") continue;
-      found = true;
-      BOOST_CHECK_EQUAL(init.dims(0), static_cast<std::int64_t>(n));
-      BOOST_CHECK_EQUAL(static_cast<std::uint64_t>(init.raw_data().size()),
-                        qwen::packedInt4Bytes(n, k));
-    }
-    BOOST_CHECK(found);
-  }
-
   std::filesystem::remove_all(root, cleanupError);
 }
 
