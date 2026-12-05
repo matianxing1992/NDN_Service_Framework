@@ -1873,6 +1873,12 @@ Waf 构建并安装新版生成器，安装入口 SHA-256 为
 先用重封存的 EP2 缩尺资产走安装版 renderer 和 `ndnsf-di cluster check` 复核这组正式时限。
 确认 Requester 启动、准备、请求和两个 Provider 的装配超时投影正确，会话保留与 Authority grant
 均为 3,600 s。配置准入收据在 `catalog-material-budget-check/formal-timeouts-probe/`，临时根目录已回收。
+用正式 FULL 图的 92 个状态端口、40 个单 rank 部分量端口和冻结输入核对诊断采集预算。
+最大单张量为 prefill logits 的 3,476,480 个元素。以每元素 28 B 和每请求 16 MiB 元数据
+估算 JSON 上界，第二轮 EP2 rank0 的状态、logits 和全部部分量合计 2,068,345,056 B，
+低于 2 GiB 单请求上限。两轮合计 4,114,756,032 B，低于 4 GiB 每 Provider 上限。
+这是按图形状计算的预算核对，实际写入量和回放资源仍由正式运行测量。
+逐轮计算保存在 `catalog-material-budget-check/official-capture-sizing.json`。
 
 兼容性检查发现旧 Qwen3 PP 目录省略 `publication` 时，renderer 对 `stored_part_material_bytes` 的读取
 会提前失败。对照 `origin/KVCache@8027f6c6`，该分支没有对应的部署入口。当前实现只沿用目录实际声明的
