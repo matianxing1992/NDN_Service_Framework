@@ -2047,9 +2047,17 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
             "sealed step remote input was never started: " + edge.scope);
         }
         if (pending->second.result.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
-          // Keep the compute lane available to the unit that can produce this input.
-          borrowAndSuspendOnEdge(item, edge, std::move(pending->second));
-          return std::nullopt;
+          // The deferred read was started immediately above, so its completion is
+          // often microseconds away. A short bounded wait avoids paying a full
+          // suspend/resume (and the per-resume role adapter work) for an input
+          // that is already on the IO thread. The bound keeps the compute lane
+          // available to other units when the peer is actually late.
+          constexpr auto burstWait = std::chrono::microseconds(250);
+          if (pending->second.result.wait_for(burstWait) != std::future_status::ready) {
+            // Keep the compute lane available to the unit that can produce this input.
+            borrowAndSuspendOnEdge(item, edge, std::move(pending->second));
+            return std::nullopt;
+          }
         }
         checkStepInputCurrent(item, edge);
         bundle = admitFetchedStepInput(item, edge, pending->second.result.get());
