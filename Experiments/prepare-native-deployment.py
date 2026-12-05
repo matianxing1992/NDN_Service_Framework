@@ -1771,7 +1771,10 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
                          else "qwen-cpu-continuous-generation", state_root=str(root / "journal"),
                 quota_bytes=profile["budgets"]["journalBytes"], keys=[dict(id="active", file=str(journal_key))]),
             turn=dict(mode="FULL_CONTEXT", retention_duration_ms=profile["budgets"]["conversationRetentionMs"]))
-    if layout is not None or wired or explicit_inputs is not None:
+    # The Tensor-Parallel profile fixes one provider per rank exactly as a pipeline
+    # layout does, so its role->provider map is just as determinate. Leaving it out
+    # made performance-only reject the TP deployment it was about to run.
+    if layout is not None or wired or explicit_inputs is not None or provider_roles:
         requester["fixed_placement"] = {"role_providers": {
             role: identities[actor] for actor, actor_roles in provider_roles.items() for role in actor_roles}}
     deployment_id = profile["id"] + "-" + secrets.token_hex(4)
