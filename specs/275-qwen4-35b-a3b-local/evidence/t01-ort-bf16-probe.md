@@ -1940,3 +1940,9 @@ Qwen3 0.6B INT4 PP 在安装版 MiniNDN 上完成两轮，各提交 32 个输入
 两 token 输入预算，纠正验收命令后复用同次运行证据。Requester 进程 wall 320.176 s，10 个进程自然退出，
 清理 4,135,509,415 B。证据在 `results/spec275-official-source.y6v4Serv/dense-qwen-pp-final/`。
 真实 Qwen4 的固定 fixture 两轮各有 14 个输入 token，生成上限为 3，按该范围执行验收。
+
+同卷直读变更安装后，使用当前安装的 DI 库复跑 Qwen3 真权重 FULL、PP、双 Provider 的 TP
+定向原生用例，以及安装版 Wan CPU 独立精确和数值失败用例。FULL／PP／TP 分别通过
+11,600,029／1,357／122 个断言，Wan 两例共通过 6 个断言。TP 首次因夹具环境变量未设，
+在 bootstrap 后停止。按冻结 manifest 核对图、权重和源模型大小及摘要后，传入同一夹具通过。
+收据在 `direct-local-ranges-regression/`。
