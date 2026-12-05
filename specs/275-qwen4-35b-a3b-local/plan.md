@@ -140,6 +140,9 @@ PP2/EP2 的唯一参考，不能拿历史 full 35B 数据替代。
   验签、SUM 和后端时间；有重叠的区间按各自边界报告。清理前用 `check_qwen4_artifact_footprint.py`
   把实际生成的角色图、entry 和权重文件与两轮原生准入绑定，记下文件字节。正确性和计时运行均保留
   Requester 实际生成的 token IDs，用 `check_qwen4_generation.py` 按轮核对 FULL 全历史重放。
+  Provider 排空后读取本进程 `VmHWM`，由 `check_qwen4_local_transfers.py --cluster-report`
+  对照角色请求、启动身份及正常退出的 PID，分别记录各角色的 RSS 高水位。整组内存验收读取 cgroup 的
+  高水位，保留共享页和设施进程的实际计费口径。
   每次结束须验证角色退出、租约释放和清理。
 
 ## 设计复审结果

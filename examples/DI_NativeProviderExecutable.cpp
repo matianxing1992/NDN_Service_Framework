@@ -3142,6 +3142,27 @@ main(int argc, char** argv)
       runLimitReached->store(true, std::memory_order_release);
       const bool residentCleanupOk = shutdownWithLiveFace();
       reportWithdrawal();
+#ifdef __linux__
+      if (statisticsOutput && residentCleanupOk) {
+        // VmHWM belongs to the Provider's post-exec memory image.
+        std::ifstream status("/proc/self/status");
+        for (std::string line; std::getline(status, line);) {
+          if (line.compare(0, 6, "VmHWM:") != 0)
+            continue;
+          std::istringstream fields(line.substr(6));
+          std::uint64_t rssKiB = 0;
+          std::string unit;
+          if (fields >> rssKiB >> unit && unit == "kB" && rssKiB > 0 &&
+              rssKiB <= std::numeric_limits<std::uint64_t>::max() / 1024) {
+            const NativeJson usage{{"schema", "ndnsf-di-provider-process-usage-v1"},
+              {"provider", options.providerName}, {"providerBootId", providerBootId},
+              {"pid", ::getpid()}, {"peakRssBytes", rssKiB * 1024}};
+            std::cerr << "NDNSF_DI_PROVIDER_PROCESS_USAGE " + usage.dump() + '\n';
+          }
+          break;
+        }
+      }
+#endif
       if (!provisionFailed->load(std::memory_order_acquire) && residentCleanupOk &&
           withdrawProviderScope && withdrawal && withdrawalReported &&
           !withdrawalFailed && !forcedUnsavedExit) {

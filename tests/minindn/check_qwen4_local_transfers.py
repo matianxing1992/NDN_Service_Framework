@@ -106,14 +106,42 @@ def transfers(layout, rows, epochs):
                 for (phase, producer, consumer), total in sorted(totals.items())])
 
 
-def summarize(layout, directory, epochs):
+def provider_usage(directory, actor, rows, cleanup):
+    prefix = "NDNSF_DI_PROVIDER_PROCESS_USAGE "
+    with (directory / f"{actor}.log").open(encoding="utf-8") as stream:
+        records = [json.loads(line[len(prefix):]) for line in stream if line.startswith(prefix)]
+    exited = [item for item in cleanup if item["id"] == actor]
+    if len(records) != 1 or len(exited) != 1:
+        raise ValueError(f"missing or duplicate Provider process evidence for {actor}")
+    record, exit_receipt = records[0], exited[0]
+    if (record["schema"] != "ndnsf-di-provider-process-usage-v1" or
+            type(record["pid"]) is not int or record["pid"] <= 0 or
+            record["pid"] != exit_receipt["pid"] or exit_receipt["status"] != "ZERO" or
+            exit_receipt["forced"] is not False or exit_receipt["exitCode"] != 0 or
+            type(record["peakRssBytes"]) is not int or record["peakRssBytes"] <= 0):
+        raise ValueError(f"invalid Provider process evidence for {actor}")
+    roles = {row["role"] for row in rows}
+    if len(roles) != 1 or any(row["provider"] != record["provider"] or
+                              row["providerBootId"] != record["providerBootId"] for row in rows):
+        raise ValueError(f"Provider process identity differs from request evidence for {actor}")
+    return dict(actor=actor, role=roles.pop(), pid=record["pid"],
+                provider=record["provider"], providerBootId=record["providerBootId"],
+                peakRssBytes=record["peakRssBytes"])
+
+
+def summarize(layout, directory, epochs, cleanup=None):
     expected_roles = ROLES[layout]
     requester_rows = requests(directory / "requester-statistics.jsonl")
     if len(requester_rows) != 2:
         raise ValueError("expected two requester turns")
     per_role = defaultdict(dict)
+    usage = []
     for path in sorted(directory.glob("provider-*-statistics.jsonl")):
-        for row in requests(path):
+        rows = requests(path)
+        if cleanup is not None:
+            actor = path.name[:-len("-statistics.jsonl")]
+            usage.append(provider_usage(directory, actor, rows, cleanup))
+        for row in rows:
             by_role = per_role[row["requestId"]]
             if row["role"] in by_role or not row["completionAdmitted"]:
                 raise ValueError("duplicate or incomplete provider request")
@@ -129,9 +157,14 @@ def summarize(layout, directory, epochs):
                 any(peer["planDigest"] != row["planDigest"] for peer in peers.values())):
             raise ValueError("provider roles or plans differ from requester")
         turns.append(dict(turn=index, **transfers(layout, peers, epochs)))
-    return dict(layout=layout, epochsPerTurn=epochs,
-                boundary="named-data-wire-bytes-counted-once-at-peer-admission",
-                timing="native-phase-spans-and-summed-fetch-durations-may-overlap", turns=turns)
+    result = dict(layout=layout, epochsPerTurn=epochs,
+                  boundary="named-data-wire-bytes-counted-once-at-peer-admission",
+                  timing="native-phase-spans-and-summed-fetch-durations-may-overlap", turns=turns)
+    if cleanup is not None:
+        if sorted(row["role"] for row in usage) != sorted(expected_roles):
+            raise ValueError("Provider process evidence does not cover the expected roles")
+        result["providerProcessUsage"] = usage
+    return result
 
 
 def main():
@@ -139,11 +172,19 @@ def main():
     parser.add_argument("layout", choices=ROLES)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--epochs", type=int, default=4)
+    parser.add_argument("--cluster-report", type=Path,
+                        help="require exit-bound Provider process peaks from this completed run")
     args = parser.parse_args()
     if args.epochs <= 0:
         parser.error("--epochs must be positive")
     try:
-        print(json.dumps(summarize(args.layout, args.directory, args.epochs), indent=2))
+        cleanup = None
+        if args.cluster_report:
+            report = json.loads(args.cluster_report.read_text(encoding="utf-8"))
+            if report["status"] != "COMPLETE" or not isinstance(report["cleanup"], list):
+                raise ValueError("cluster did not produce a complete closeout receipt")
+            cleanup = report["cleanup"]
+        print(json.dumps(summarize(args.layout, args.directory, args.epochs, cleanup), indent=2))
     except (KeyError, OSError, TypeError, ValueError) as error:
         parser.exit(1, f"{error}\n")
 

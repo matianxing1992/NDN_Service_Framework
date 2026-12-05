@@ -1791,6 +1791,12 @@ logits 为 `[14, 248320]`，共 3,476,480 元素。EP2 rank0 的两轮上限分�
 复跑全部 1,011 项通过。安装版生产库上的 Qwen3 双 Provider TP 通过 122 个断言，Wan CPU 正向和
 数值失败边界通过 6 个断言。对应日志以 `large-qwen4-capture-` 为前缀。
 
+在相同缩尺 EP2 工件和两轮输入上复查进程内存证据。安装版的 rank0／rank1 在排空后分别报告
+`279,187,456`／`276,475,904 B` 的 `VmHWM`，与两轮请求的 Provider 启动身份及非强制退出的 PID
+一致。独立 cgroup 峰值为 `705,617,920 B`，限额事件为 0。两轮请求 5.473／3.000 s，执行阶段
+24.177 s，2,120 个张量、6 个实际 token 与 3,200 次专家选择通过回放，独占目录已回收。
+替换 rank1 的退出 PID 后收据被拒绝。原始摘要与检查结果位于 `provider-peak-ep2-installed/`。
+
 兼容性检查发现旧 Qwen3 PP 目录省略 `publication` 时，renderer 对 `stored_part_material_bytes` 的读取
 会提前失败。对照 `origin/KVCache@8027f6c6`，该分支没有对应的部署入口。当前实现只沿用目录实际声明的
 物料选项。安装版 Qwen3 PP 已通过配置和演员准入。当前候选的 Qwen3 真权重 FULL 重放通过
