@@ -41,6 +41,7 @@
     "control",
     "worker"
   ],
+  "providerSigning": "ecdsa",
   "providers": 2,
   "qualification": "Two Provider CUDA TP on one RTX 2080 Ti (single physical host, shared device); conclusions cover layout/transfer/orchestration and EP placement, not INT4 acceleration.",
   "rendering": {
