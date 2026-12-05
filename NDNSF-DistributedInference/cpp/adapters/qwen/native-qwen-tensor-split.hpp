@@ -1075,6 +1075,24 @@ projectQwenTpPlan(ndnsf::di::NativeExecutionPlan& plan, const QwenTpShape& shape
                   std::uint64_t degree, const std::string& entryPrefix,
                   const std::string& egressRole);
 
+/** Planning options for the native Qwen tensor-parallel projection.
+ *
+ * `replicateAttention` selects the exchange-minimal layout: attention and its
+ * normalization run full-width on every rank, so no attention reduction is
+ * planned and no attention partial crosses the network. Only the MLP
+ * projection keeps its per-rank partial and its NDN SUM exchange.
+ */
+struct QwenTpPlanOptions
+{
+  bool replicateAttention = false;
+};
+
+void
+projectQwenTpPlan(ndnsf::di::NativeExecutionPlan& plan, const QwenTpShape& shape,
+                  std::uint64_t degree, const std::string& entryPrefix,
+                  const std::string& egressRole,
+                  const QwenTpPlanOptions& options);
+
 /**
  * Project with caller-supplied units.
  *
@@ -1087,6 +1105,13 @@ projectQwenTpPlan(ndnsf::di::NativeExecutionPlan& plan, const QwenTpShape& shape
                   std::uint64_t degree, const std::string& entryPrefix,
                   const std::string& egressRole,
                   const std::vector<QwenTpUnit>& units);
+
+void
+projectQwenTpPlan(ndnsf::di::NativeExecutionPlan& plan, const QwenTpShape& shape,
+                  std::uint64_t degree, const std::string& entryPrefix,
+                  const std::string& egressRole,
+                  const std::vector<QwenTpUnit>& units,
+                  const QwenTpPlanOptions& options);
 
 /** Project one stage of a hybrid layout.
  *
