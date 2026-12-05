@@ -28,6 +28,8 @@
 #include <iterator>
 #include <initializer_list>
 #include <locale>
+#include <future>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <set>
@@ -5472,6 +5474,14 @@ struct NativeSelectionProjectionRoleFactory::State
   mutable std::mutex mutex;
   std::shared_ptr<const std::vector<NativeExecutionStepSpec>> ownedSteps;
   bool validated = false;
+  // Generation walks strictly increasing epoch sequences. Building a sequence's
+  // role spec re-derives every published/fetched endpoint and its execution
+  // object digest, which costs a few milliseconds per token. Keep the already
+  // admitted specs and build the next sequence on a helper thread while the
+  // current token executes, so the decode leaves the token's critical path.
+  mutable std::map<std::uint64_t, RoleSpec> cache;
+  mutable std::future<void> pending;
+  mutable std::uint64_t pendingSequence = std::numeric_limits<std::uint64_t>::max();
 };
 
 NativeSelectionProjectionRoleFactory::NativeSelectionProjectionRoleFactory(
@@ -5484,22 +5494,99 @@ RoleSpec
 NativeSelectionProjectionRoleFactory::operator()(
   std::uint64_t sequence, const std::shared_ptr<NativeWorkStatistics>& statistics) const
 {
-  NativeWorkScope lockWork(statistics, "epoch-role-factory-lock", NativeWorkKind::WAIT);
-  std::lock_guard<std::mutex> lock(m_state->mutex);
-  lockWork.finish();
-  NativeWorkScope bindWork(statistics, "epoch-role-factory-decode", NativeWorkKind::LOCAL);
-  if (!m_state->validated) {
-    auto first = roleSpecFromSelectionProjectionV3Impl(
-      m_state->projection, m_state->localProvider, 0, m_state->dependencies, true);
-    m_state->ownedSteps = first.steps;
-    m_state->validated = true;
-    if (sequence == 0) {
-      return first;
+  const auto startPrefetch = [state = m_state] (std::uint64_t next) {
+    for (;;) {
+      std::future<void> stale;
+      {
+        std::lock_guard<std::mutex> stateLock(state->mutex);
+        if (state->pending.valid()) {
+          stale = std::move(state->pending);
+          state->pendingSequence = std::numeric_limits<std::uint64_t>::max();
+        }
+        else {
+          const auto& generation = state->projection.generationContract;
+          if (!generation.enabled)
+            return;
+          while (next <= generation.maxGeneratedTokens && state->cache.count(next) != 0)
+            ++next;
+          if (next > generation.maxGeneratedTokens)
+            return;
+          state->pendingSequence = next;
+          state->pending = std::async(std::launch::async, [state, next] {
+            auto spec = roleSpecFromSelectionProjectionV3Impl(
+              state->projection, state->localProvider, next, state->dependencies, false,
+              state->ownedSteps);
+            std::lock_guard<std::mutex> cacheLock(state->mutex);
+            state->cache.emplace(next, std::move(spec));
+          });
+          return;
+        }
+      }
+      stale.wait();
+    }
+  };
+
+  NativeWorkScope decodeWork(statistics, "epoch-role-factory-decode", NativeWorkKind::LOCAL);
+  {
+    NativeWorkScope lockWork(statistics, "epoch-role-factory-lock", NativeWorkKind::WAIT);
+    RoleSpec cached;
+    bool hit = false;
+    {
+      std::lock_guard<std::mutex> lock(m_state->mutex);
+      const auto found = m_state->cache.find(sequence);
+      if (found != m_state->cache.end()) {
+        cached = found->second;
+        hit = true;
+      }
+    }
+    if (hit) {
+      startPrefetch(sequence + 1);
+      return cached;
     }
   }
-  return roleSpecFromSelectionProjectionV3Impl(
-    m_state->projection, m_state->localProvider, sequence, m_state->dependencies, false,
-    m_state->ownedSteps);
+  for (;;) {
+    std::future<void> waitFor;
+    {
+      std::lock_guard<std::mutex> lock(m_state->mutex);
+      const auto found = m_state->cache.find(sequence);
+      if (found != m_state->cache.end())
+        return found->second;
+      if (m_state->pending.valid() && m_state->pendingSequence == sequence)
+        waitFor = std::move(m_state->pending);
+    }
+    if (waitFor.valid()) {
+      waitFor.wait();
+      continue;
+    }
+    if (!m_state->validated) {
+      // The first sequence validates the generation contract and owns the step
+      // template shared by every later epoch.
+      auto first = roleSpecFromSelectionProjectionV3Impl(
+        m_state->projection, m_state->localProvider, 0, m_state->dependencies, true);
+      {
+        std::lock_guard<std::mutex> lock(m_state->mutex);
+        if (!m_state->validated) {
+          m_state->ownedSteps = first.steps;
+          m_state->validated = true;
+        }
+        m_state->cache.emplace(0, first);
+      }
+      if (sequence == 0) {
+        startPrefetch(1);
+        return first;
+      }
+      continue;
+    }
+    auto spec = roleSpecFromSelectionProjectionV3Impl(
+      m_state->projection, m_state->localProvider, sequence, m_state->dependencies, false,
+      m_state->ownedSteps);
+    {
+      std::lock_guard<std::mutex> lock(m_state->mutex);
+      m_state->cache.emplace(sequence, spec);
+    }
+    startPrefetch(sequence + 1);
+    return spec;
+  }
 }
 
 std::string

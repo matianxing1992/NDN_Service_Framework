@@ -171,3 +171,27 @@ purpose workspaces and keeping durable inputs/evidence outside scratch.
 For the concrete 2026-11-07 case and known pitfalls, read
 [references/2026-11-07-case.md](references/2026-11-07-case.md) when useful. Its sizes and paths
 are historical evidence, not current inventory or an executable deletion list.
+
+## Experiment work-root lifecycle
+
+- Default retention for a multi-round optimization campaign: **the newest batch
+  only** — at most one current root per layout/purpose plus one explicitly named
+  comparison baseline. Reruns reuse the same root through `deployment.json` edits
+  and `cluster down/up`; a new root is reserved for a contract change (new
+  credentials/namespace/profile identity), not for every retry or diagnostic.
+- Before clearing, inventory `/var/lib/ndnsf-experiments/*` with
+  `sudo du -sh` and check whether each root's evidence has already been
+  summarized in `specs/.../evidence`. Extract missing summaries first, then
+  retire superseded roots with an explicit path allowlist.
+- Diagnostic/capture roots (raw ORT profiles, temporary probes) are disposable
+  after their kernel/timing sums are recorded. Regenerable bulk inside a
+  retained root (`repo/`, provider caches, sockets, journals) may be removed
+  when the root is kept only for audit identity and evidence.
+- Also audit the ordinary caches that silently grow: `~/.cache/pip` (safe to
+  `pip cache purge`; packages can be re-downloaded when needed) and retired
+  experiment virtualenvs that are not used by the maintained control
+  environment. Keep the candidate install prefix, model assets and at least one
+  reusable model/runtime archive.
+- Report `df -B1`/`df -h` before and after, the exact removed and retained
+  paths, and the reason each retained item must survive. Never blanket-delete
+  `/var/lib/ndnsf-experiments`, `/opt` or a user HOME.
