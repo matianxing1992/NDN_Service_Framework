@@ -1880,6 +1880,14 @@ Waf 构建并安装新版生成器，安装入口 SHA-256 为
 这是按图形状计算的预算核对，实际写入量和回放资源仍由正式运行测量。
 逐轮计算保存在 `catalog-material-budget-check/official-capture-sizing.json`。
 
+安装版新版 `ndnsf-di-qwen4-catalog` 重新封存了同一正式 FULL 图和权重。新版目录只改变
+装配上限，取值 `112,647,180,977 B`，目录 SHA-256 为
+`0ddcff6903df08b2cc1174cab99d567fce22ce0c00fe7e8cada3db468ec526e4`。
+准入以退出码 0 完成，墙钟 2,051.433 s、组 CPU 2,046.168 s，整组峰值 `28,442,984,448 B`，
+限额事件 0，块设备 `252:0` 读取 `28,166,041,600 B`。当次读取可复用已有文件页，
+以块设备读量和整组页计费为准。原始收据在 `catalog-material-budget-check/formal-full-catalog.resources.json`。
+正式资格运行已用新目录生成 profile，部署制备在 `ndnsf-spec275-full-cpu.service` 下启动。
+
 兼容性检查发现旧 Qwen3 PP 目录省略 `publication` 时，renderer 对 `stored_part_material_bytes` 的读取
 会提前失败。对照 `origin/KVCache@8027f6c6`，该分支没有对应的部署入口。当前实现只沿用目录实际声明的
 物料选项。安装版 Qwen3 PP 已通过配置和演员准入。当前候选的 Qwen3 真权重 FULL 重放通过
