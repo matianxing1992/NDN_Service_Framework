@@ -886,66 +886,6 @@ BOOST_AUTO_TEST_CASE(CapabilityRequirementsFollowTheSealedStepPlan)
   BOOST_CHECK(nativePlanRequiredCapabilities(pipeline).empty());
 }
 
-BOOST_AUTO_TEST_CASE(ExchangeMinimalPlanDropsAttentionReduction)
-{
-  // Exchange-minimal TP replicates attention on every rank and keeps only the
-  // MLP partial exchange. Both directions still travel as NDN Data; the plan
-  // must therefore contain no attention SUM and half the remote edges of the
-  // ordinary tensor plan, while the MLP still reduces peer contributions.
-  qwen::QwenTpShape shape;
-  shape.hidden = 1024; shape.layers = 2; shape.queryHeads = 16;
-  shape.kvHeads = 8; shape.headDim = 128; shape.ffn = 3072;
-
-  qwen::QwenTpPlanOptions options;
-  options.replicateAttention = true;
-  NativeExecutionPlan minimal;
-  qwen::projectQwenTpPlan(minimal, shape, 2, "entry", "S0R0", options);
-  BOOST_REQUIRE_NO_THROW(minimal.validateSteps());
-
-  std::size_t sums = 0;
-  std::size_t attentionSums = 0;
-  for (const auto& step : minimal.steps) {
-    if (step.operation != "SUM") continue;
-    ++sums;
-    if (step.stepId.find("/SUM_ATTN/") != std::string::npos) ++attentionSums;
-    BOOST_CHECK(step.stepId.find("/SUM_MLP/") != std::string::npos);
-  }
-  BOOST_CHECK_EQUAL(attentionSums, 0U);
-  BOOST_CHECK_EQUAL(sums, shape.layers * 2U);  // one MLP SUM per rank per layer
-
-  for (const auto& unit : minimal.roles) {
-    for (std::uint64_t layer = 0; layer < shape.layers; ++layer) {
-      const auto mlpId = unit + "/MLP/" + std::to_string(layer);
-      const auto attnId = unit + "/ATTN/" + std::to_string(layer);
-      const auto step = std::find_if(minimal.steps.begin(), minimal.steps.end(),
-        [&] (const auto& value) { return value.stepId == mlpId; });
-      BOOST_REQUIRE(step != minimal.steps.end());
-      const auto merged = std::find_if(step->inputSlots.begin(), step->inputSlots.end(),
-        [] (const auto& slot) { return slot.slotId == "merged"; });
-      BOOST_REQUIRE(merged != step->inputSlots.end());
-      BOOST_CHECK_EQUAL(merged->producerStepId, attnId);
-      BOOST_CHECK_EQUAL(merged->producerSlotId, "partial");
-    }
-  }
-
-  // Ordinary tensor plan: two remote edges per layer per rank. Exchange-minimal
-  // keeps only the MLP edge, so one per layer per rank.
-  NativeExecutionPlan ordinary;
-  qwen::projectQwenTpPlan(ordinary, shape, 2, "entry", "S0R0");
-  BOOST_CHECK_EQUAL(nativeStepCommunicationCost(ordinary).remoteEdges,
-                    shape.layers * 4U);
-  BOOST_CHECK_EQUAL(nativeStepCommunicationCost(minimal).remoteEdges,
-                    shape.layers * 2U);
-
-  // No consumer may still reference an attention reduction step.
-  for (const auto& dependency : minimal.dependencies) {
-    BOOST_CHECK(dependency.consumerStepId.find("/SUM_ATTN/") == std::string::npos);
-    for (const auto& producer : minimal.steps)
-      if (producer.stepId == dependency.producerStepId)
-        BOOST_CHECK(producer.stepId.find("/SUM_ATTN/") == std::string::npos);
-  }
-}
-
 // Spec 259 T004 R2: a four-rank equal split. The splitter divides kv heads and
 // FFN width by `degree`, so degree=4 is admissible for this geometry (8/4 and
 // 3072/4 both divide) while degree=3 would not be. This asserts the projection

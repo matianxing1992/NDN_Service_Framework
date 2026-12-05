@@ -842,19 +842,6 @@ projectQwenTpPlan(ndnsf::di::NativeExecutionPlan& plan, const QwenTpShape& shape
   projectQwenTpPlan(plan, shape, degree, entryPrefix, egressRole, units);
 }
 
-void
-projectQwenTpPlan(ndnsf::di::NativeExecutionPlan& plan, const QwenTpShape& shape,
-                  std::uint64_t degree, const std::string& entryPrefix,
-                  const std::string& egressRole,
-                  const QwenTpPlanOptions& options)
-{
-  std::vector<QwenTpUnit> units;
-  units.reserve(degree);
-  for (std::uint64_t rank = 0; rank < degree; ++rank)
-    units.push_back(unitFor(rank, shape));
-  projectQwenTpPlan(plan, shape, degree, entryPrefix, egressRole, units, options);
-}
-
 namespace {
 
 NativeStepSlotSpec
@@ -874,8 +861,7 @@ projectTemplate(ndnsf::di::NativeExecutionPlan& plan, const QwenTpShape& shape,
                 const std::string& egressRole, const QwenTpTemplate& tp,
                 const std::vector<QwenTpEntryContract>* verified,
                 const QwenTpStageWindow* window = nullptr, bool sourceBindings = false,
-                const NativeJson* sourcePorts = nullptr,
-                const QwenTpPlanOptions& options = {})
+                const NativeJson* sourcePorts = nullptr)
 {
   // The egress unit owns the head, so it must be one of the declared units.
   if (std::none_of(tp.units.begin(), tp.units.end(),
@@ -1079,30 +1065,28 @@ projectTemplate(ndnsf::di::NativeExecutionPlan& plan, const QwenTpShape& shape,
 
       // SUM over this rank's partial and every peer's partial. The contributor
       // set comes from the degree, never from a hard-coded pair.
-      if (!options.replicateAttention) {
-        ndnsf::di::NativeExecutionStepSpec sumAttn;
-        sumAttn.stepId = sumAttnStep(unit.roleId, layer);
-        sumAttn.unitId = unit.roleId;
-        sumAttn.operation = "SUM";
-        sumAttn.sourceLayers = {layer, layer + 1};
-        // Contributions are listed in global rank order, not "local first". Floating-point
-        // addition is not associative, so a per-rank order would make two units compute
-        // different sums of the same contributions: with three ranks, unit 2 would add
-        // (r2 + r0) + r1 while unit 0 adds (r0 + r1) + r2. Two terms commute, so a pair is
-        // safe either way -- which is why this only shows up from degree three on.
-        for (const auto& peer : tp.units) {
-          if (peer.rank == unit.rank) {
-            sumAttn.inputSlots.push_back(makeFedSlot(
-              "local", "LOCAL_STEP", attnStep(unit.roleId, layer), "partial", shape.hidden));
-            continue;
-          }
+      ndnsf::di::NativeExecutionStepSpec sumAttn;
+      sumAttn.stepId = sumAttnStep(unit.roleId, layer);
+      sumAttn.unitId = unit.roleId;
+      sumAttn.operation = "SUM";
+      sumAttn.sourceLayers = {layer, layer + 1};
+      // Contributions are listed in global rank order, not "local first". Floating-point
+      // addition is not associative, so a per-rank order would make two units compute
+      // different sums of the same contributions: with three ranks, unit 2 would add
+      // (r2 + r0) + r1 while unit 0 adds (r0 + r1) + r2. Two terms commute, so a pair is
+      // safe either way -- which is why this only shows up from degree three on.
+      for (const auto& peer : tp.units) {
+        if (peer.rank == unit.rank) {
           sumAttn.inputSlots.push_back(makeFedSlot(
-            "remote" + std::to_string(peer.rank), "REMOTE_STEP",
-            attnStep(peer.roleId, layer), "partial", shape.hidden));
+            "local", "LOCAL_STEP", attnStep(unit.roleId, layer), "partial", shape.hidden));
+          continue;
         }
-        sumAttn.outputSlots = {makeSlot("merged", "LOCAL_STEP", {}, shape.hidden)};
-        plan.steps.push_back(std::move(sumAttn));
+        sumAttn.inputSlots.push_back(makeFedSlot(
+          "remote" + std::to_string(peer.rank), "REMOTE_STEP",
+          attnStep(peer.roleId, layer), "partial", shape.hidden));
       }
+      sumAttn.outputSlots = {makeSlot("merged", "LOCAL_STEP", {}, shape.hidden)};
+      plan.steps.push_back(std::move(sumAttn));
 
       ndnsf::di::NativeExecutionStepSpec mlp;
       mlp.stepId = mlpStep(unit.roleId, layer);
@@ -1113,14 +1097,8 @@ projectTemplate(ndnsf::di::NativeExecutionPlan& plan, const QwenTpShape& shape,
       // The entry performs the original skip/norm in-graph, so it needs both the
       // merged attention partial and this rank's residual, and it keeps the
       // post-attention residual X' for the next layer and the head.
-      // With replicated attention this rank already holds the full attention
-      // output, so the MLP reads it directly and no attention partial is
-      // published or fetched.
-      const auto mergedProducer = options.replicateAttention
-        ? attnStep(unit.roleId, layer) : sumAttnStep(unit.roleId, layer);
-      const auto mergedSlot = options.replicateAttention ? "partial" : "merged";
       mlp.inputSlots = {makeFedSlot("merged", "LOCAL_STEP",
-                                 mergedProducer, mergedSlot, shape.hidden),
+                                 sumAttnStep(unit.roleId, layer), "merged", shape.hidden),
                         makeFedSlot("residual", "LOCAL_STEP",
                                  attnStep(unit.roleId, layer), "residual", shape.hidden)};
       // The produced residual is a different value from the consumed one, so it
@@ -1256,10 +1234,6 @@ projectTemplate(ndnsf::di::NativeExecutionPlan& plan, const QwenTpShape& shape,
       for (const auto& peer : tp.units) {
         if (peer.rank == unit.rank) continue;
         for (const auto* kind : {"ATTN", "MLP"}) {
-          const bool attn = std::string(kind) == "ATTN";
-          // Replicated attention has no reduction step, so no attention partial
-          // is published or fetched; only the MLP contribution crosses the network.
-          if (attn && options.replicateAttention) continue;
           const auto producerStep = std::string(peer.roleId) + "/" + kind + "/" +
                                     std::to_string(layer);
           const auto consumerStep = std::string(unit.roleId) + "/SUM_" + kind + "/" +
@@ -1267,6 +1241,7 @@ projectTemplate(ndnsf::di::NativeExecutionPlan& plan, const QwenTpShape& shape,
           // The slot is named by the producer's own rank, which every unit derives the same
           // way, so the slot a dependency targets does not depend on which unit is asking.
           const std::string consumerSlot = "remote" + std::to_string(peer.rank);
+          const bool attn = std::string(kind) == "ATTN";
           ndnsf::di::NativeDependencySpec dependency;
           dependency.producers = {peer.roleId};
           dependency.consumers = {unit.roleId};
@@ -5383,20 +5358,8 @@ projectQwenTpPlan(ndnsf::di::NativeExecutionPlan& plan, const QwenTpShape& shape
                   const std::string& egressRole,
                   const std::vector<QwenTpUnit>& units)
 {
-  projectQwenTpPlan(plan, shape, degree, entryPrefix, egressRole, units,
-                  QwenTpPlanOptions{});
-}
-
-void
-projectQwenTpPlan(ndnsf::di::NativeExecutionPlan& plan, const QwenTpShape& shape,
-                  std::uint64_t degree, const std::string& entryPrefix,
-                  const std::string& egressRole,
-                  const std::vector<QwenTpUnit>& units,
-                  const QwenTpPlanOptions& options)
-{
   const auto tp = buildQwenTpTemplate(shape, degree, entryPrefix, units);
-  projectTemplate(plan, shape, degree, entryPrefix, egressRole, tp, nullptr,
-                  nullptr, false, nullptr, options);
+  projectTemplate(plan, shape, degree, entryPrefix, egressRole, tp, nullptr);
 }
 
 std::pair<std::uint64_t, std::uint64_t>
