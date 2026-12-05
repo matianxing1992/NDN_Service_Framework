@@ -642,10 +642,13 @@ BOOST_AUTO_TEST_CASE(SmolLm2LlamaCatalogRoutesToNativePlanner)
   NativeJson configuration = NativeJson::object();
   configuration["schema"] = "ndnsf-di-native-request-catalog-v1";
   configuration["model"] = nativeParseJson(descriptor.canonicalJson());
-  NativeAssemblyControl control{std::chrono::steady_clock::now() + std::chrono::seconds(10),
-    [] {}, 1024 * 1024, 1024 * 1024};
+  // Each separate catalog operation owns its own deadline.
+  const auto makeControl = [] {
+    return NativeAssemblyControl{std::chrono::steady_clock::now() + std::chrono::seconds(10),
+      [] {}, 1024 * 1024, 1024 * 1024};
+  };
   const auto sourceIdentity = canonicalOnnxSourceIdentity(
-    NativeCanonicalSource{sourceBytes, {}}, control);
+    NativeCanonicalSource{sourceBytes, {}}, makeControl());
   configuration["source"] = NativeJson{
     {"data_name", "/Model/SmolLM2/135M/source"},
     {"digest", nativePlanningDigest(sourceBytes.data(), sourceBytes.size())},
@@ -689,7 +692,7 @@ BOOST_AUTO_TEST_CASE(SmolLm2LlamaCatalogRoutesToNativePlanner)
   source.modelBytes = sourceBytes;
   configuration["source"]["file"] = "/absent-preparing-user/model.onnx";
   BOOST_TEST_CHECKPOINT("before Smol catalog load");
-  const auto loaded = NativeRequestCatalog::load(configuration.dump(), source, control);
+  const auto loaded = NativeRequestCatalog::load(configuration.dump(), source, makeControl());
   BOOST_TEST_CHECKPOINT("after Smol catalog load");
   BOOST_REQUIRE(loaded.splitter);
   BOOST_CHECK_EQUAL(loaded.splitter->identity().name, "native-llama-layer-split");
@@ -819,7 +822,7 @@ BOOST_AUTO_TEST_CASE(SmolLm2LlamaCatalogRoutesToNativePlanner)
   BOOST_CHECK_EQUAL(originalPackets.size(), packetsBeforeBadMapping);
   storedIo.commit = {}; // A is absent; the consumer has no write callback or source callback.
   storedIo.requireCommitted = {};
-  const auto reopened = nativeOpenStoredPreparedModel(stored.handle, storedIo, control);
+  const auto reopened = nativeOpenStoredPreparedModel(stored.handle, storedIo, makeControl());
   BOOST_CHECK_EQUAL(reopened.catalog.model.descriptor.modelDigest(), descriptor.modelDigest());
   BOOST_CHECK(!nativeParseJson(reopened.configurationJson).at("source").contains("file"));
   BOOST_REQUIRE(reopened.catalog.planningCache);
@@ -845,7 +848,8 @@ BOOST_AUTO_TEST_CASE(SmolLm2LlamaCatalogRoutesToNativePlanner)
   BOOST_CHECK(stored.handle.producer.isPrefixOf(materialName));
   auto wrongHandle = stored.handle;
   wrongHandle.masterKey.at(0) ^= 1;
-  BOOST_CHECK_THROW(nativeOpenStoredPreparedModel(wrongHandle, storedIo, control), std::exception);
+  BOOST_CHECK_THROW(nativeOpenStoredPreparedModel(wrongHandle, storedIo, makeControl()),
+                    std::exception);
   const auto rejectsMalformedPackage = [&](const auto& mutate) {
     // A fresh isolated publication is internally hash/GCM-valid. Only the semantic package
     // inconsistency should make open fail, rather than stale outer hashes or absent Data.
@@ -900,7 +904,8 @@ BOOST_AUTO_TEST_CASE(SmolLm2LlamaCatalogRoutesToNativePlanner)
         return value;
       }, io);
     io.commit = {};
-    BOOST_CHECK_THROW(nativeOpenStoredPreparedModel(broken.handle, io, control), std::exception);
+    BOOST_CHECK_THROW(nativeOpenStoredPreparedModel(broken.handle, io, makeControl()),
+                      std::exception);
   };
   for (const std::string kind : {"graph-template", "graph-node", "shared-initializer"}) {
     rejectsMalformedPackage([&](auto& material, auto& receipt, auto&, auto&) {
@@ -964,7 +969,7 @@ BOOST_AUTO_TEST_CASE(SmolLm2LlamaCatalogRoutesToNativePlanner)
   auto changedConfiguration = storedConfiguration;
   changedConfiguration["max_payload_bytes"] = 2048;
   const auto changedCatalog = NativeRequestCatalog::load(
-    nativeCanonicalJson(changedConfiguration), source, control);
+    nativeCanonicalJson(changedConfiguration), source, makeControl());
   BOOST_CHECK_EQUAL(changedCatalog.model.descriptor.modelDigest(),
                     loaded.model.descriptor.modelDigest());
   for (const bool interrupted : {false, true}) {
@@ -995,7 +1000,7 @@ BOOST_AUTO_TEST_CASE(SmolLm2LlamaCatalogRoutesToNativePlanner)
       stored.handle.repository, {}, loaded, nativeCanonicalJson(storedConfiguration),
       writerIo, state);
     BOOST_CHECK(nativeStoredModelSemanticPrefix(recovered.handle.rootName.getPrefix(-1)));
-    BOOST_CHECK_NO_THROW(nativeOpenStoredPreparedModel(recovered.handle, storedIo, control));
+    BOOST_CHECK_NO_THROW(nativeOpenStoredPreparedModel(recovered.handle, storedIo, makeControl()));
     const auto packetsBeforeReadyHit = originalPackets.size();
     const auto readyHit = nativePublishStoredPreparedModel(storedKeys, stored.handle.producer,
       stored.handle.repository, {}, loaded, nativeCanonicalJson(storedConfiguration),
@@ -1015,7 +1020,8 @@ BOOST_AUTO_TEST_CASE(SmolLm2LlamaCatalogRoutesToNativePlanner)
     stored.handle.repository, {}, lazySource, nativeCanonicalJson(storedConfiguration),
     writerIo, lazyState);
   BOOST_CHECK_EQUAL(lazySourceCalls, 1);
-  BOOST_CHECK_NO_THROW(nativeOpenStoredPreparedModel(lazyPublication.handle, storedIo, control));
+  BOOST_CHECK_NO_THROW(nativeOpenStoredPreparedModel(lazyPublication.handle, storedIo,
+                                                       makeControl()));
   const std::function<NativeRequestCatalog()> unavailableSource = []() -> NativeRequestCatalog {
     throw std::runtime_error("original source is offline");
   };
@@ -1038,15 +1044,16 @@ BOOST_AUTO_TEST_CASE(SmolLm2LlamaCatalogRoutesToNativePlanner)
   NativeCanonicalSource reducedReference;
   reducedReference.preparedMetadataJson = reducedSource->preparedMetadataJson;
   reducedReference.materialManifest = referenceMaterials;
-  BOOST_CHECK_NO_THROW(NativeRequestCatalog::load(configuration.dump(), reducedReference, control));
+  BOOST_CHECK_NO_THROW(NativeRequestCatalog::load(configuration.dump(), reducedReference,
+                                                makeControl()));
   NativeCanonicalCatalogTestAccess::releaseSourceBytes(*loaded.preparation);
   BOOST_CHECK_EQUAL(loaded.preparation->sourceRefFor(loaded.model.descriptor)->preparedMetadataJson,
                     reference.preparedMetadataJson);
-  BOOST_CHECK_NO_THROW(NativeRequestCatalog::load(configuration.dump(), reference, control));
+  BOOST_CHECK_NO_THROW(NativeRequestCatalog::load(configuration.dump(), reference, makeControl()));
   auto underweight = configuration;
   for (const auto& role : roles)
     underweight["splitter"]["resources_by_role"][role]["weight_bytes"] = 3;
-  BOOST_CHECK_THROW(NativeRequestCatalog::load(underweight.dump(), reference, control),
+  BOOST_CHECK_THROW(NativeRequestCatalog::load(underweight.dump(), reference, makeControl()),
                     std::invalid_argument);
   const auto prepared = nativeParseJson(reference.preparedMetadataJson);
   BOOST_REQUIRE(!prepared.at("sourceGraph").at("initializerConsumers").empty());
@@ -1061,7 +1068,7 @@ BOOST_AUTO_TEST_CASE(SmolLm2LlamaCatalogRoutesToNativePlanner)
     if (failure == 3) graph["initializerConsumers"].begin().value() = {1000000};
     auto broken = reference;
     broken.preparedMetadataJson = nativeCanonicalJson(bad);
-    BOOST_CHECK_THROW(NativeRequestCatalog::load(configuration.dump(), broken, control),
+    BOOST_CHECK_THROW(NativeRequestCatalog::load(configuration.dump(), broken, makeControl()),
                       std::invalid_argument);
   }
   for (int failure = 0; failure != 11; ++failure) {
@@ -1083,9 +1090,11 @@ BOOST_AUTO_TEST_CASE(SmolLm2LlamaCatalogRoutesToNativePlanner)
     if (failure == 9) profile["backends"] = {"unsupported-backend"};
     if (failure == 10) profile["backends"] = {""};
     if (failure == 7)
-      BOOST_CHECK_THROW(NativeRequestCatalog::load(bad.dump(), source, control), std::overflow_error);
+      BOOST_CHECK_THROW(NativeRequestCatalog::load(bad.dump(), source, makeControl()),
+                        std::overflow_error);
     else
-      BOOST_CHECK_THROW(NativeRequestCatalog::load(bad.dump(), source, control), std::invalid_argument);
+      BOOST_CHECK_THROW(NativeRequestCatalog::load(bad.dump(), source, makeControl()),
+                        std::invalid_argument);
   }
 }
 

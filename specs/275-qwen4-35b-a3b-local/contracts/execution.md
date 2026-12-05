@@ -198,6 +198,9 @@ fixture 按官方模板显式记录协议标记的 ID，兼容 tokenizer 用于 
 的专家范围取权重。每层每 rank 生成一份部分量并经 `TENSOR_PARTIAL` 交给对端；原生 V2 `SUM`
 绑定这两份部分量。两 rank 各有 92 个状态输入，rank0 负责最终词表投影。
 `--capture partials` 与 `--capture sums` 分别保留中间张量与状态，使用同一输入独立运行。
+正式 profile 在 `providerCapture` 显式给完整采集每张量 4,194,304 个元素、每请求 2 GiB；Provider
+目录仍受 4 GiB 总限额。`OnnxKvStateProbe` 将元素预算交给 `OnnxRuntimeModelRunner`，在复制前检查，
+并对规约张量与本地文件写入应用同一限制。未提供元素预算的完整采集仍使用既有 131,072 个元素上限。
 专家轨迹使用 `cluster up --debug` 和 `NDNSF_DI_DIAGNOSTIC_LOG_FILTER='*=NONE:ndnsf.di.Qwen4Experts=DEBUG'`。
 BF16 kernel 在每个专家的贡献累加完成后记录该路由槽位，算子退出时按输出端口写入全局 top-k 与已执行 ID。
 非本 rank 的位置保留 `-1`。`tests/minindn/check_qwen4_expert_routing.py` 验证两个 Provider 的逐层、逐 epoch

@@ -550,6 +550,57 @@ BOOST_AUTO_TEST_CASE(ActualResidentStateProbeCapturesPrefillDecodeAndFinalize)
         input.payload = encodeTensorBundle({{"input_ids", TensorElementType::Int64,
           {1, static_cast<std::int64_t>(ids.size())}, std::move(data)}});
         context.inputsByScope.emplace("input_ids", std::move(input));
+        if (complete && stateType == onnx::TensorProto::FLOAT && epoch == 0) {
+          ReferenceFixture wideOutput;
+          auto* graph = wideOutput.model.mutable_graph();
+          constexpr std::int64_t sequence = 14;
+          constexpr std::int64_t vocabulary = 248320;
+          auto* shape = graph->add_initializer();
+          shape->set_name("logits-shape");
+          shape->set_data_type(onnx::TensorProto::INT64);
+          shape->add_dims(2);
+          shape->add_int64_data(sequence);
+          shape->add_int64_data(vocabulary);
+          auto* logits = graph->mutable_node(1);
+          logits->set_op_type("ConstantOfShape");
+          logits->add_input("logits-shape");
+          auto* value = logits->mutable_attribute(0)->mutable_t();
+          value->clear_dims();
+          value->add_dims(1);
+          value->clear_float_data();
+          value->add_float_data(0.125F);
+          auto* output = graph->mutable_output(1)->mutable_type()->mutable_tensor_type();
+          output->mutable_shape()->clear_dim();
+          output->mutable_shape()->add_dim()->set_dim_value(sequence);
+          output->mutable_shape()->add_dim()->set_dim_value(vocabulary);
+          wideOutput.saveModel();
+          auto wideSpec = spec;
+          wideSpec.path = (wideOutput.directory / "model.onnx").string();
+          const auto runWide = [&] (const char* name, std::size_t limit) {
+            RegistryNativeModelRunnerFactory wideFactory;
+            auto wideProbe = std::make_shared<OnnxKvStateProbe>(wideOutput.directory / name,
+              "/reference-provider", true, "logits", 32U << 20, limit);
+            registerOnnxRuntimeBackend(wideFactory, nullptr, wideProbe);
+            wideFactory.create(wideSpec)->run(context);
+          };
+          BOOST_CHECK_EXCEPTION(runWide("legacy", MAX_COMPLETE_ONNX_KV_ELEMENTS),
+            std::runtime_error, [] (const auto& error) {
+              return std::string(error.what()) == "complete qualification tensor exceeds element bound";
+            });
+          BOOST_CHECK(std::filesystem::is_empty(wideOutput.directory / "legacy"));
+          BOOST_TEST_CHECKPOINT("running the wide qualification output");
+          runWide("wide", MAX_LARGE_ONNX_CAPTURE_ELEMENTS);
+          std::ifstream inputFile(wideOutput.directory / "wide" / "0.json");
+          NativeJson record;
+          inputFile >> record;
+          const auto& tensor = record.at("record").at("logits").at(0);
+          BOOST_CHECK(tensor.at("shape") == NativeJson({sequence, vocabulary}));
+          const auto& values = tensor.at("values");
+          BOOST_CHECK_EQUAL(values.size(), sequence * vocabulary);
+          BOOST_CHECK(std::all_of(values.begin(), values.end(), [] (const auto& value) {
+            return value == 0.125;
+          }));
+        }
         const auto observed = runner->run(context);
         const auto expected = baseline.run(context);
         BOOST_REQUIRE_EQUAL(observed.size(), expected.size());

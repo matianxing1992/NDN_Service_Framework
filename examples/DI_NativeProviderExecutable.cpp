@@ -235,6 +235,7 @@ struct Options
   // Optional comma-separated named-output capture list and a per-request bound
   // for complete KV capture. Zero means the built-in model-family default.
   std::uint64_t captureMaxRequestBytes = 0;
+  std::size_t captureMaxTensorElements = 0;
   std::string kvHandoffConfigPath;
   bool checkKvHandoffConfig = false;
   std::string repoServiceName = "/NDNSF/DistributedRepo";
@@ -908,6 +909,11 @@ parseArgs(int argc, char** argv)
           options.captureMaxRequestBytes > MAX_COMPLETE_KV_CAPTURE_BYTES)
         throw std::invalid_argument(arg + " exceeds the qualification byte ceiling");
     }
+    else if (arg == "--capture-max-tensor-elements") {
+      options.captureMaxTensorElements = parsePositiveInt(readValue(), arg);
+      if (options.captureMaxTensorElements > MAX_LARGE_ONNX_CAPTURE_ELEMENTS)
+        throw std::invalid_argument(arg + " exceeds the qualification tensor element ceiling");
+    }
     else if (arg == "--repo-service") {
       options.repoServiceName = readValue();
     }
@@ -1303,6 +1309,7 @@ printUsage(const char* program)
     << "[--statistics-file <jsonl-path>] [--sample-kv-state-values | --capture-complete-kv-state] "
     << "[--capture-logits-output <name[,name...]>] "
     << "[--capture-max-request-bytes <positive-bytes>] "
+    << "[--capture-max-tensor-elements <positive-elements>] "
     << "[--repo-fetch-timeout-ms <ms>] [--assembly-timeout-ms <ms>] "
     << "[--conversation-retention-ms <1..3600000>] "
     << "[--repo-ack-timeout-ms <ms>] "
@@ -1535,8 +1542,9 @@ main(int argc, char** argv)
       throw std::invalid_argument("choose one KV qualification mode");
     if (!options.captureLogitsOutput.empty() && !options.captureCompleteKvState)
       throw std::invalid_argument("logits qualification requires complete KV mode");
-    if (options.captureMaxRequestBytes != 0 && !options.captureCompleteKvState)
-      throw std::invalid_argument("request capture bound requires complete KV mode");
+    if ((options.captureMaxRequestBytes || options.captureMaxTensorElements) &&
+        !options.captureCompleteKvState)
+      throw std::invalid_argument("capture budget requires complete KV mode");
     if (options.sampleKvStateValues || options.captureCompleteKvState) {
       if (options.statisticsFile.empty() || options.wiringCheckOnly ||
           options.tracerDeterministicRunner)
@@ -1551,7 +1559,8 @@ main(int argc, char** argv)
         std::filesystem::absolute(options.statisticsFile +
           (options.captureCompleteKvState ? ".kv-complete" : ".kv-samples.json")),
         options.providerName, options.captureCompleteKvState, options.captureLogitsOutput,
-        captureMaxRequestBytes);
+        captureMaxRequestBytes, options.captureMaxTensorElements ? options.captureMaxTensorElements
+                                                                : MAX_COMPLETE_ONNX_KV_ELEMENTS);
     }
     registerMaintainedNativeProviderBackends(*factory, sessionCache, stateProbe);
     if (options.wiringCheckOnly || options.tracerDeterministicRunner) {

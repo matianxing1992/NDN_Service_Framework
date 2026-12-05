@@ -681,7 +681,7 @@ def load_local_profile(path):
             label = "providerCapture." + provider_id
             row = _local_object(row, label, ("capture-complete-kv-state",),
                                 ("capture-logits-output",
-                                 "capture-max-request-bytes"))
+                                 "capture-max-request-bytes", "capture-max-tensor-elements"))
             complete = row["capture-complete-kv-state"]
             if type(complete) is not bool:
                 raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDER_CAPTURE_INVALID: " + label)
@@ -695,12 +695,13 @@ def load_local_profile(path):
                     raise ValueError(
                         "DEPLOYMENT_LOCAL_PROFILE_PROVIDER_CAPTURE_INVALID: " + label)
                 values["capture-logits-output"] = ",".join(names)
-            if "capture-max-request-bytes" in row:
-                ceiling = row["capture-max-request-bytes"]
-                if type(ceiling) is not int or not 0 < ceiling <= 4 * 1024 ** 3:
-                    raise ValueError(
-                        "DEPLOYMENT_LOCAL_PROFILE_PROVIDER_CAPTURE_INVALID: " + label)
-                values["capture-max-request-bytes"] = ceiling
+            for key, maximum in (("capture-max-request-bytes", 4 * 1024 ** 3),
+                                 ("capture-max-tensor-elements", 4 * 1024 ** 2)):
+                if key in row:
+                    ceiling = row[key]
+                    if type(ceiling) is not int or not 0 < ceiling <= maximum:
+                        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDER_CAPTURE_INVALID: " + label)
+                    values[key] = ceiling
             if any(key != "capture-complete-kv-state" for key in values) and not complete:
                 raise ValueError(
                     "DEPLOYMENT_LOCAL_PROFILE_PROVIDER_CAPTURE_INVALID: " + label +

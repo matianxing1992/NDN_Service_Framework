@@ -1755,6 +1755,41 @@ PP2 `76,015,350,912 + 35,020,780,672 B`、EP2 `78,823,876,864 + 76,774,938,880 B
 实尺稀疏 EP2 的原生 catalog 校验在 25 分钟诊断时限结束，峰值 304,564 KiB RSS，无块设备读入，
 退出码 124。保留 `real-extent-ep2-catalog.time`，使用安装版目录自身的两小时校验时限在同机 200 GB
 cgroup 内复查。固定时限、退出码和资源边界均只描述稀疏结构探针。
+复查在 2,107.678 s 完成，退出码 0，进程峰值 RSS `338,472 KiB`，无内存限额失败。正式大小的
+111,036,131,864 B 稀疏 sidecar 通过原生 catalog 的范围与角色校验。目录有 240 个步骤，每 rank 各
+92 个状态，目录 SHA-256 为 `f9bcb0eaea8578c1c7b402c53fa4e5a8837bee645b86ca4cec8f2e27a780055d`。
+原始收据见 `real-extent-ep2-catalog-bounded2.*`。本次证据只覆盖实尺范围和目录结构。
+
+从该图按冻结的两轮输入和八个 epoch 核算完整采集。单个 GDN recurrent 状态为 524,288 元素，最大
+logits 为 `[14, 248320]`，共 3,476,480 元素。EP2 rank0 的两轮上限分别为 72,486,920／73,270,280
+元素，rank1 为 68,265,480／69,048,840。按每元素 28 字节估算 JSON，每请求最高约 2.052 GB。
+原诊断在复制前以 131,072 元素上限拒绝需要的真实张量，profile 的请求预算也只有 256 MiB。
+正式采集采用上述实尺预算，逐项比较状态、logits、部分量与规约。[采集契约](../contracts/execution.md#当前调用链与改动)
+
+同一 Waf 候选的 `Spec220OnnxReference` 通过 13 项、692 个断言。原生夹具用 ORT 生成
+`[14, 248320]` 的 FP32 输出，旧上限须在首次写出前拒绝，新上限须保留全部 3,476,480 个值。
+测试显式加载本次构建的 DI 库，避免默认 RPATH 先选择旧安装。实尺 EP2 结构目录可生成冻结
+14-token 采集配置，17-token 反例以 `QWEN4_PROFILE_CAPTURE_LOGITS_EXTENT` 拒绝。
+
+全局安装后的缩尺 EP2 以 `--capture partials` 走本机 MiniNDN。两轮请求从提交到完成分别为
+5.423／2.737 s，包含启动与清理的执行阶段为 25.172 s。独立重放核对 2,120 个张量
+（最大绝对误差 `9.08971e-7`）、6 个实际 token 和 3,200 次 top-8 选择。200 GB cgroup 峰值为
+721,907,712 B，限额事件为 0，参与进程自然退出，独占运行目录已回收。配置 SHA-256
+`7903a5c76c73042fd5215ee39aa3e861290f5f8a4f09d781b18a652b3086c78b` 与二进制／物料摘要记录在
+`large-qwen4-capture-ep2-installed/`，该次 MiniNDN 证据使用缩尺权重。
+
+上一个原生宽测候选在 731 项中通过 730 项。SmolLM2 目录恢复夹具把多个独立读取共用一个
+绝对截止时间，首次失败为 `PREPARED_METADATA_DEADLINE`。对照 `origin/KVCache@8027f6c6`
+与现有扩展覆盖后，修正为每次独立操作分别取得原有 10 秒预算。新候选定向用例的 392 个断言
+全部通过。绑定本次构建的 DI 库、安装版 assembly worker 和冻结的 Qwen3-0.6B 权重后，原生宽测
+731 项、11,829,321 个断言全部通过，耗时 14:22.14。二进制、库和物料摘要记录在
+`large-qwen4-capture-wide-identities.txt`，库解析记录见 `large-qwen4-capture-wide-linkage.txt`。
+
+宿主部署宽测两次各通过 1,010 项，分别有一个已有用例耗尽测试夹具的墙钟预算，首次边界为
+`SIF_STAGE_TIMEOUT` 和 `DEPLOYMENT_TIMEOUT`。对照 `origin/KVCache@8027f6c6` 没有同名用例。
+测试层隔离证明校验的时钟，staging 夹具等待真实 worker 启动后仍执行原有的短超时和退出检查。
+复跑全部 1,011 项通过。安装版生产库上的 Qwen3 双 Provider TP 通过 122 个断言，Wan CPU 正向和
+数值失败边界通过 6 个断言。对应日志以 `large-qwen4-capture-` 为前缀。
 
 兼容性检查发现旧 Qwen3 PP 目录省略 `publication` 时，renderer 对 `stored_part_material_bytes` 的读取
 会提前失败。对照 `origin/KVCache@8027f6c6`，该分支没有对应的部署入口。当前实现只沿用目录实际声明的

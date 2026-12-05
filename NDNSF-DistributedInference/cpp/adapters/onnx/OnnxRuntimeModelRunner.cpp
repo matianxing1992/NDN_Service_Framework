@@ -889,7 +889,7 @@ private:
 };
 
 OnnxKvStateSample
-sampleKvState(const Ort::Value& value, const std::string& inputName, bool completeSmallState)
+sampleKvState(const Ort::Value& value, const std::string& inputName, std::size_t completeLimit)
 {
   const auto info = value.GetTensorTypeAndShapeInfo();
   const auto count = info.GetElementCount();
@@ -920,23 +920,23 @@ sampleKvState(const Ort::Value& value, const std::string& inputName, bool comple
   const auto* source = static_cast<const std::uint8_t*>(value.GetTensorRawData());
   if (!source)
     throw std::runtime_error("missing qualification KV allocation");
-  if (completeSmallState && count > MAX_COMPLETE_ONNX_KV_ELEMENTS)
+  if (completeLimit && (completeLimit > MAX_LARGE_ONNX_CAPTURE_ELEMENTS || count > completeLimit))
     throw std::runtime_error("complete qualification tensor exceeds element bound");
   std::vector<std::uint8_t> hostCopy;
-  if (cuda && completeSmallState) {
+  if (cuda && completeLimit) {
     hostCopy.resize(count * width);
     if (cuda->memcpy(hostCopy.data(), source, hostCopy.size(), cudaMemcpyDeviceToHost) != 0)
       throw std::runtime_error("qualification KV tensor CUDA copy failed");
     source = hostCopy.data();
   }
-  const auto points = completeSmallState ? count : std::min<std::size_t>(16, count);
+  const auto points = completeLimit ? count : std::min<std::size_t>(16, count);
   sample.indices.reserve(points);
   sample.values.reserve(points);
   for (std::size_t i = 0; i < points; ++i) {
     const auto index = points == 1 ? 0 :
       ((count - 1) / (points - 1)) * i + ((count - 1) % (points - 1)) * i / (points - 1);
     std::array<std::uint8_t, 8> bytes{};
-    if (cuda && !completeSmallState) {
+    if (cuda && !completeLimit) {
       if (cuda->memcpy(bytes.data(), source + index * width, width, cudaMemcpyDeviceToHost) != 0)
         throw std::runtime_error("qualification KV scalar CUDA copy failed");
     }
@@ -2857,6 +2857,12 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
   const bool completeSmallState = completeObserver &&
     completeObserver->wantsCompleteSmallState(effectiveContext);
   auto* outputObserver = dynamic_cast<OnnxOutputTensorObserver*>(m_impl->stateObserver.get());
+  const auto* captureBudget =
+    dynamic_cast<const OnnxTensorCaptureBudget*>(m_impl->stateObserver.get());
+  const auto completeLimit = captureBudget ? captureBudget->tensorElementLimit()
+                                           : MAX_COMPLETE_ONNX_KV_ELEMENTS;
+  if ((completeSmallState || outputObserver) && completeLimit == 0)
+    throw std::runtime_error("complete qualification tensor requires an element budget");
   std::vector<OnnxKvStateSample> stateSamples;
   for (std::size_t i = 0; i < outputs.size(); ++i) {
     auto& value = outputs[i];
@@ -2886,7 +2892,8 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
           throw std::runtime_error("qualification KV component bound exceeded");
         NativeWorkScope sampleWork(ctx.workStatistics, "onnx-kv-sample", NativeWorkKind::LOCAL);
         stateSamples.push_back(sampleKvState(relayoutState ? feedbackCandidate.at(successorInput) :
-                                              value, successorInput, completeSmallState));
+                                              value, successorInput,
+                                              completeSmallState ? completeLimit : 0));
       }
       if (relayoutState) {
         if (effectiveContext.streamingStateExecution) continue;
@@ -2934,7 +2941,7 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
       tensor.name = outputNames[i];
     }
     if (!stateOutput && outputObserver && outputObserver->wantsOutput(effectiveContext, tensor.name)) {
-      outputObserver->recordOutput(effectiveContext, sampleKvState(value, tensor.name, true));
+      outputObserver->recordOutput(effectiveContext, sampleKvState(value, tensor.name, completeLimit));
     }
     tensor.elementType = elementType;
     tensor.shape = tensorInfo.GetShape();

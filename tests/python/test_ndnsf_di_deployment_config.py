@@ -846,6 +846,8 @@ def test_cancel_before_allocation_requires_bound_scheduler_proof(ops, tmp_path, 
         cancel_deployment = deployment_status
 
     monkeypatch.setattr(backend, 'SlurmApptainerAdapter', Adapter)
+    # This fixture checks proof binding. Filesystem sync latency is outside that contract.
+    monkeypatch.setattr(backend, 'time', SimpleNamespace(monotonic=lambda: 0.0))
     backend.cluster.write_json(root / 'state.json', state)
     result = backend.snapshot(state, timeout=2)
     closed = backend.run_slurm('down', tmp_path / 'unused.json', root, timeout=2)
@@ -1983,12 +1985,30 @@ def test_capture_request_bound_requires_integer_before_launch(ops, deployment, v
     assert not (root / 'state_root').exists()
 
 
-def test_capture_request_bound_requires_complete_kv_mode(ops, deployment):
+@pytest.mark.parametrize('key', ['capture-max-request-bytes', 'capture-max-tensor-elements'])
+def test_capture_bound_requires_complete_kv_mode(ops, deployment, key):
     module = importlib.import_module('_spec217_ops.deployment_config')
     root, config = deployment
-    config['actors'][-1].setdefault('parameters', {})['capture-max-request-bytes'] = 1 << 20
-    with pytest.raises(ValueError, match='capture-max-request-bytes'):
+    config['actors'][-1].setdefault('parameters', {})[key] = 1 << 20
+    with pytest.raises(ValueError, match=key):
         module.load_deployment(write_config(root, config))
+    assert not (root / 'state_root').exists()
+
+
+@pytest.mark.parametrize('value', [0, 4 * 1024 ** 2 + 1, 4 * 1024 ** 2])
+def test_capture_large_tensor_budget(ops, deployment, value):
+    module = importlib.import_module('_spec217_ops.deployment_config')
+    root, config = deployment
+    actor = config['actors'][-1]
+    parameters = actor.setdefault('parameters', {})
+    parameters.update({'capture-complete-kv-state': True, 'capture-max-tensor-elements': value})
+    path = write_config(root, config)
+    if value == 4 * 1024 ** 2:
+        resolved = module.load_deployment(path)
+        assert resolved['actors'][-1]['parameters']['capture-max-tensor-elements'] == value
+    else:
+        with pytest.raises(ValueError, match='capture-max-tensor-elements'):
+            module.load_deployment(path)
     assert not (root / 'state_root').exists()
 
 
@@ -5437,6 +5457,20 @@ def test_node_staging_timeout_closes_real_shell_and_worker(node_container, monke
         'trap \'kill "$child" 2>/dev/null; wait "$child"; exit 143\' TERM\n'
         'printf "%s\\n" "$child" > ' + str(pid_file) + '\nwait "$child"\n')
     monkeypatch.setattr(container, 'SCRIPTS', helper_root)
+    # Keep the staging setup deadline separate from the real wait for the owned worker.
+    monkeypatch.setattr(container, 'time', SimpleNamespace(monotonic=lambda: 0.0))
+    spawn = container.cluster._spawn
+
+    def spawn_ready(*args, **kwargs):
+        launched = spawn(*args, **kwargs)
+        deadline = time.monotonic() + 5
+        while not pid_file.exists() or not pid_file.stat().st_size:
+            if time.monotonic() >= deadline:
+                pytest.fail('staging worker did not publish its PID')
+            time.sleep(0.01)
+        return launched
+
+    monkeypatch.setattr(container.cluster, '_spawn', spawn_ready)
     actor = next(actor for actor in config['actors'] if actor['id'] == 'p0')
     evidence = frozen.parent / 'actors/p0'
     container.cluster._private_directory(evidence)

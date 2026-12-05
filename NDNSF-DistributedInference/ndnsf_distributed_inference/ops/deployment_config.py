@@ -937,7 +937,7 @@ def _translate_native(config, by_kind, resolve):
                 "capture-ort-profiles",
                 "enable-segment-manifest",
                 "capture-complete-kv-state", "capture-logits-output",
-                "capture-max-request-bytes",
+                "capture-max-request-bytes", "capture-max-tensor-elements",
                 "enable-admission-lease", "require-execution-lease", "execution-policy", "admission-lease-ttl-ms",
                 "grant-authority-public-key", "recipient-key-map", "repo-fetch-timeout-ms",
                 "assembly-timeout-ms", "core-work-timeout-ms", "core-svs-periodic-sync-ms",
@@ -1001,12 +1001,14 @@ def _translate_native(config, by_kind, resolve):
                         len(set(names)) != len(names)):
                     _fail(field, "requires complete KV mode and unique output names of at most "
                                  "1024 bytes each")
-            if "capture-max-request-bytes" in parameters:
-                field = "provider.parameters.capture-max-request-bytes"
-                if not parameters.get("capture-complete-kv-state"):
-                    _fail(field, "requires complete KV mode")
-                if _integer(parameters["capture-max-request-bytes"], field) > 4 * 1024 * 1024 * 1024:
-                    _fail(field, "exceeds qualification capture ceiling")
+            for key, maximum in (("capture-max-request-bytes", 4 * 1024 ** 3),
+                                 ("capture-max-tensor-elements", 4 * 1024 ** 2)):
+                if key in parameters:
+                    field = "provider.parameters." + key
+                    if not parameters.get("capture-complete-kv-state"):
+                        _fail(field, "requires complete KV mode")
+                    if _integer(parameters[key], field) > maximum:
+                        _fail(field, "exceeds qualification capture ceiling")
             if "ack-threads" in parameters:
                 _integer(parameters["ack-threads"], "provider.parameters.ack-threads", minimum=0)
             for key in ("permission-wait-ms", "workers", "handler-threads",

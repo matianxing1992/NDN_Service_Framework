@@ -39,7 +39,8 @@ inline constexpr std::size_t MAX_QUALIFICATION_OUTPUT_NAMES = 64;
 /** Bounded private qualification output shared by this Provider's runners. */
 class OnnxKvStateProbe final : public OnnxKvStateObserver,
                               public OnnxCompleteKvStateObserver,
-                              public OnnxOutputTensorObserver
+                              public OnnxOutputTensorObserver,
+                              public OnnxTensorCaptureBudget
 {
 public:
   /** logitsOutput is a comma-separated list of bounded ONNX output names to
@@ -49,11 +50,13 @@ public:
    */
   OnnxKvStateProbe(std::filesystem::path destination, std::string provider,
                    bool captureComplete = false, std::string logitsOutput = {},
-                   std::uint64_t maxRequestBytes = 0)
+                   std::uint64_t maxRequestBytes = 0,
+                   std::size_t maxTensorElements = MAX_COMPLETE_ONNX_KV_ELEMENTS)
     : m_destination(std::move(destination))
     , m_provider(std::move(provider))
     , m_captureComplete(captureComplete)
     , m_maxRequestBytes(maxRequestBytes)
+    , m_maxTensorElements(maxTensorElements)
   {
     std::error_code error;
     const auto status = std::filesystem::symlink_status(m_destination, error);
@@ -66,6 +69,8 @@ public:
       throw std::invalid_argument("logits qualification requires complete KV mode");
     if (m_captureComplete && m_maxRequestBytes > MAX_COMPLETE_KV_CAPTURE_BYTES)
       throw std::invalid_argument("qualification request bound exceeds total bound");
+    if (!m_maxTensorElements || m_maxTensorElements > MAX_LARGE_ONNX_CAPTURE_ELEMENTS)
+      throw std::invalid_argument("qualification tensor element budget exceeds the hard bound");
     if (!logitsOutput.empty() && logitsOutput.size() > 4096)
       throw std::invalid_argument("logits qualification name list is too long");
     for (std::size_t begin = 0; !logitsOutput.empty();) {
@@ -100,6 +105,12 @@ public:
   wantsCompleteSmallState(const RoleExecutionContext& context) const final
   {
     return m_captureComplete && wants(context);
+  }
+
+  std::size_t
+  tensorElementLimit() const final
+  {
+    return m_maxTensorElements;
   }
 
   void
@@ -137,7 +148,7 @@ public:
     if (tensors.size() != 1 || tensors.front().name != bundle.name ||
         tensors.front().elementType != TensorElementType::Float32)
       throw std::invalid_argument("qualification reduction requires a named FP32 tensor");
-    recordOutput(context, floatSample(tensors.front(), MAX_COMPLETE_ONNX_KV_ELEMENTS));
+    recordOutput(context, floatSample(tensors.front(), m_maxTensorElements));
   }
 
   void
@@ -313,7 +324,7 @@ private:
     std::set<std::string> names;
     std::size_t elements = 0;
     const auto maxElements = ggufQualification.is_null()
-      ? MAX_COMPLETE_ONNX_KV_ELEMENTS : MAX_GGUF_CAPTURE_ELEMENTS;
+      ? m_maxTensorElements : MAX_GGUF_CAPTURE_ELEMENTS;
     for (const auto& sample : samples) {
       if (sample.inputName.empty() || sample.inputName.size() > 1024 ||
           !names.insert(sample.inputName).second || sample.shape.empty() ||
@@ -428,6 +439,7 @@ private:
   const std::string m_provider;
   const bool m_captureComplete;
   const std::uint64_t m_maxRequestBytes;
+  const std::size_t m_maxTensorElements;
   std::set<std::string> m_outputNames;
   std::mutex m_mutex;
   std::uint64_t m_completeBytes = 0;

@@ -10,6 +10,8 @@ from model_assets import file_digest, read_json, recipe_identity
 
 
 MIB = 1 << 20
+MAX_CAPTURE_ELEMENTS = 4 * (1 << 20)
+MAX_REQUEST_CAPTURE_BYTES = 2 * (1 << 30)
 TOPOLOGY = Path(__file__).resolve().parent / "Topology/spec270-wired-star.conf"
 
 
@@ -52,6 +54,8 @@ def prepare(assets, fixture_path, output, timeout, capture):
         raise ValueError("QWEN4_PROFILE_FROZEN_TOKENS")
     if not 60_000 <= timeout <= 3_300_000:
         raise ValueError("QWEN4_PROFILE_TIMEOUT")
+    if capture and max(map(len, inputs)) * contract["vocabularySize"] > MAX_CAPTURE_ELEMENTS:
+        raise ValueError("QWEN4_PROFILE_CAPTURE_LOGITS_EXTENT")
     options = dict(tokenInputName="input_ids", eosTokenIds=contract["eosTokenIds"],
         maxNewTokens=max_new, outputMode="TOKEN_STREAMING", useCache=True, stopStrings=[],
         sampling=dict(mode="Greedy", topK=1, topP=1.0, temperature=0.0, repetitionPenalty=1.0, seed=275),
@@ -90,7 +94,8 @@ def prepare(assets, fixture_path, output, timeout, capture):
             egress = roles.index(stages[-1][0])
             profile["providerCapture"] = {
                 f"provider-{index}": {"capture-complete-kv-state": True,
-                                      "capture-max-request-bytes": 256 * MIB}
+                                      "capture-max-request-bytes": MAX_REQUEST_CAPTURE_BYTES,
+                                      "capture-max-tensor-elements": MAX_CAPTURE_ELEMENTS}
                 for index in range(len(roles))
             }
             profile["providerCapture"][f"provider-{egress}"]["capture-logits-output"] = ["logits"]

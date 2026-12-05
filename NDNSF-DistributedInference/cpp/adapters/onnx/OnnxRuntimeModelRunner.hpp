@@ -55,6 +55,7 @@ public:
 };
 
 inline constexpr std::size_t MAX_COMPLETE_ONNX_KV_ELEMENTS = 128U * 1024U;
+inline constexpr std::size_t MAX_LARGE_ONNX_CAPTURE_ELEMENTS = 4U * 1024U * 1024U;
 
 /** Optional diagnostic capability. Ordinary observers retain their 16-point contract.
  * Complete observation rejects tensors beyond the configured element bound.
@@ -65,6 +66,14 @@ class OnnxCompleteKvStateObserver
 public:
   virtual ~OnnxCompleteKvStateObserver() = default;
   virtual bool wantsCompleteSmallState(const RoleExecutionContext& context) const = 0;
+};
+
+/** Optional element budget for a full-tensor qualification observer. */
+class OnnxTensorCaptureBudget
+{
+public:
+  virtual ~OnnxTensorCaptureBudget() = default;
+  virtual std::size_t tensorElementLimit() const = 0;
 };
 
 /** Optional synchronous observer of one named ONNX output for qualification. */
