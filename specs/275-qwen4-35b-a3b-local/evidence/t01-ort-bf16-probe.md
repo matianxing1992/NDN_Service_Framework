@@ -1923,6 +1923,10 @@ SUM 组核对 6 个 token、2,120 个张量，最大绝对差 `9.08971e-7`，运
 `747,388,928 B`，所有进程自然退出，回收运行目录。原始记录在
 `direct-local-ranges-ep2{,-sums}/`。部分量组的专家日志过滤了物料准入行，
 因此以 SUM 组确认直读路径。
+第三次运行的独占 staging sidecar 已在进程停止后覆零并删除，原始日志保留。
+磁盘可用空间恢复到 353 GiB，清理收据位于 `formal-full-qualification.attempt-3/staging-cleanup.log`。
+第四次正式 FULL 校验安装版 Requester、Provider、DI 库、custom-op 和正式目录摘要后启动。
+本次实际 cgroup 控制上限为 `199,932,891,136 B`，源工件与冻结输入沿用同一版本。
 
 兼容性检查发现旧 Qwen3 PP 目录省略 `publication` 时，renderer 对 `stored_part_material_bytes` 的读取
 会提前失败。对照 `origin/KVCache@8027f6c6`，该分支没有对应的部署入口。当前实现只沿用目录实际声明的
