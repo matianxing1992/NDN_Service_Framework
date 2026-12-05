@@ -1471,8 +1471,16 @@ run(int argc, char** argv, bool& drainFailed)
       std::make_shared<ndnsf_distributed_repo::RepoEncryptedLargeDataStore>(std::move(repo));
   }
   if (const auto limits = config.get_child_optional("limits")) {
-    if (const auto value = limits->get_optional<std::uint64_t>("bootstrap_ms"))
+    if (const auto entry = limits->get_child_optional("preparation_timeout_ms")) {
+      const auto value = entry->get_value<std::uint64_t>();
+      if (value == 0 || value > 3600000)
+        throw std::invalid_argument("limits.preparation_timeout_ms must be within 1..3600000");
+      runtimeConfig.preparationJobTimeout = Milliseconds(value);
+    }
+    else if (const auto value = limits->get_optional<std::uint64_t>("bootstrap_ms")) {
+      // Existing configurations use the bootstrap limit for model preparation.
       runtimeConfig.preparationJobTimeout = std::chrono::milliseconds(*value);
+    }
     if (const auto value = limits->get_optional<std::uint64_t>("max_prepared_bytes")) {
       if (*value > std::numeric_limits<std::size_t>::max())
         throw std::invalid_argument("limits.max_prepared_bytes exceeds size_t");

@@ -23,7 +23,7 @@ def commitment(path):
     return dict(path=path.name, bytes=path.stat().st_size, sha256=file_digest(path))
 
 
-def prepare(assets, fixture_path, output, timeout, capture):
+def prepare(assets, fixture_path, output, timeout, capture, preparation_timeout=None):
     recipe_path, catalog_path = assets / "asset-recipe.json", assets / "catalog.json"
     recipe, catalog = read_json(recipe_path), read_json(catalog_path)
     fixture = read_json(fixture_path)
@@ -54,6 +54,8 @@ def prepare(assets, fixture_path, output, timeout, capture):
         raise ValueError("QWEN4_PROFILE_FROZEN_TOKENS")
     if not 60_000 <= timeout <= 3_300_000:
         raise ValueError("QWEN4_PROFILE_TIMEOUT")
+    if preparation_timeout is not None and not 1 <= preparation_timeout <= 3_600_000:
+        raise ValueError("QWEN4_PROFILE_PREPARATION_TIMEOUT")
     if capture and max(map(len, inputs)) * contract["vocabularySize"] > MAX_CAPTURE_ELEMENTS:
         raise ValueError("QWEN4_PROFILE_CAPTURE_LOGITS_EXTENT")
     options = dict(tokenInputName="input_ids", eosTokenIds=contract["eosTokenIds"],
@@ -90,6 +92,8 @@ def prepare(assets, fixture_path, output, timeout, capture):
             nodes=[dict(id=node, host=node, cpus=2) for node in nodes],
             plannerKind="native-qwen4-expert" if len(stages[0]) == 2 else "native-qwen4-pipeline",
             fixture=dict(tensor_name="input_ids", turns=[dict(input_tokens=turn) for turn in inputs]))
+        if preparation_timeout is not None:
+            profile["budgets"]["preparationTimeoutMs"] = preparation_timeout
         if capture:
             egress = roles.index(stages[-1][0])
             profile["providerCapture"] = {
@@ -122,11 +126,14 @@ def main():
     parser.add_argument("--fixture", type=Path, required=True, help="two frozen token turns and maxNewTokens")
     parser.add_argument("--output", type=Path, required=True, help="new directory for the local profile")
     parser.add_argument("--request-timeout-ms", type=int, required=True)
+    parser.add_argument("--preparation-timeout-ms", type=int,
+                        help="independent Requester model-preparation budget (1..3600000 ms)")
     parser.add_argument("--capture", nargs="?", const="state", choices=("state", "partials", "sums"),
                         help="capture state and logits, optionally with EP2 partials or sums")
     args = parser.parse_args()
     try:
-        print(prepare(args.assets, args.fixture, args.output, args.request_timeout_ms, args.capture))
+        print(prepare(args.assets, args.fixture, args.output, args.request_timeout_ms, args.capture,
+                      args.preparation_timeout_ms))
     except (KeyError, OSError, TypeError, ValueError) as error:
         parser.exit(1, f"{error}\n")
 

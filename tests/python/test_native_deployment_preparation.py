@@ -377,6 +377,22 @@ class LocalProfileProjectionTest(unittest.TestCase):
         target.write_text(json.dumps(profile))
         return target, profile
 
+    def test_local_profile_validates_an_independent_preparation_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target, profile = self.fixture(Path(tmp).resolve())
+            for invalid in (True, 0, 3_600_001, "3600000"):
+                with self.subTest(invalid=invalid):
+                    profile["budgets"]["preparationTimeoutMs"] = invalid
+                    target.write_text(json.dumps(profile))
+                    with self.assertRaisesRegex(ValueError, "BUDGET_INVALID: preparationTimeoutMs"):
+                        prepare.load_local_profile(target)
+            profile["budgets"]["preparationTimeoutMs"] = 3_600_000
+            target.write_text(json.dumps(profile))
+            loaded, *_ = prepare.load_local_profile(target)
+            self.assertEqual(loaded["budgets"]["preparationTimeoutMs"], 3_600_000)
+            self.assertEqual(loaded["budgets"]["bootstrapMs"], 60_000)
+            self.assertEqual(loaded["budgets"]["requestTimeoutMs"], 300_000)
+
     def test_local_profile_projects_per_role_devices_and_frozen_turns(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

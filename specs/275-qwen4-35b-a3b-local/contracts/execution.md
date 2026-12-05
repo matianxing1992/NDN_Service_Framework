@@ -222,6 +222,11 @@ BF16 kernel 在每个专家的贡献累加完成后记录该路由槽位，算�
 `2S+A`、两份配置及 256 KiB。111 GB 权重下两项分别约为 222 GB 和 333 GB。
 这些是缓存准入计数，200 GB 运行内存预算由进程组峰值另行验收。
 
+本机 profile 可通过 `budgets.preparationTimeoutMs` 指定独立的 Requester 源物料准备时限。
+`prepare-native-deployment.py` 校验后投影为 `limits.preparation_timeout_ms`。`DI_NativeRequester`
+将其用于 `RuntimeConfig::preparationJobTimeout` 和 `User::prepare` 的调用选项，接纳范围为
+1 至 3,600,000 ms。旧配置沿用 `bootstrap_ms` 作为准备时限。Runtime 启动与正式请求分别读取各自的预算。
+
 `NativeFilesystemArtifactPublisher::publish` 在生成本机物料回执前校验记录总数。
 `prepareNativeCanonicalOnnxRole` 通过已选角色的物料名和 Provider 配置选择文件缓存读取器，
 核对回执的名称、内容摘要及模型身份后，以 `FILESYSTEM` 调用 `parseNativeCanonicalMaterialReceipt`。

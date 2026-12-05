@@ -437,6 +437,10 @@ def load_local_profile(path):
     for field in LOCAL_BUDGET_FIELDS:
         if type(budgets.get(field)) is not int or budgets[field] <= 0:
             raise ValueError("DEPLOYMENT_LOCAL_PROFILE_BUDGET_INVALID: " + field)
+    if "preparationTimeoutMs" in budgets:
+        timeout = budgets["preparationTimeoutMs"]
+        if type(timeout) is not int or not 1 <= timeout <= 3_600_000:
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_BUDGET_INVALID: preparationTimeoutMs")
     split = catalog.get("splitter")
     if not isinstance(split, dict):
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID")
@@ -1808,6 +1812,8 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         offer_admission=dict(candidate_digest=candidate_digest, public_key_files={key[2]: str(key[1]) for key in offers.values()},
             policy=dict(schema="spec180-provider-offer-trust-v1", candidateId=candidate_digest[7:],
                 candidateDigest=candidate_digest, trustSchema=namespace + "/trust", entries=admission_entries)))
+    if local_projection is not None and "preparationTimeoutMs" in profile["budgets"]:
+        requester["limits"]["preparation_timeout_ms"] = profile["budgets"]["preparationTimeoutMs"]
     if use_conversation:
         requester["conversation"] = dict(schema="ndnsf-di-native-conversation-v1",
             owner=dict(requester_identity=identities["requester"], service_name=network["service"], security_domain_digest=security_digest),

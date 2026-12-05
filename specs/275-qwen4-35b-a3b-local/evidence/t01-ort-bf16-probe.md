@@ -1827,6 +1827,19 @@ SHA-256 `0bfaf008c7f5119c938d48b6dcd39240d11b5a52c42af97065d17e2a915c74ee`。40 
 带 92 个状态输入。原始收据在 `formal-full/`。后续本机服务已读取目录并开始离线配置制备，
 运行记录在 `formal-full-qualification/`，数值和会话验收仍需安装版 MiniNDN 与独立重放。
 
+第一次正式 FULL 的离线部署制备以退出码 0 完成，墙钟 318.042 s、CPU 277.736 s，文件页清零后块设备
+`252:0` 实际读入 `111,131,443,200 B`。配置检查通过且单 Provider 就绪。Requester 在 30.12 s 报
+`PREPARATION_TIMEOUT`，错误归属 `preparation`，没有发出请求。失败阶段整组峰值 `111,608,963,072 B`，
+限额事件为 0，受管进程均自然退出。首轮原始收据保留在 `formal-full-qualification.attempt-1/`。
+
+源物料准备误用了 `bootstrap_ms`。对照 `origin/KVCache@8027f6c6` 的 `DI_NativeRequester` 与
+`run_spec212_kv_continuation.py` 后，恢复已有 `preparation_timeout_ms` 语义，并接通本机 profile 的投影。
+原配置中此字段可省略。42 项宿主制备测试通过。以安装版缩尺 EP2 验证单独配置 1 ms 时拒绝并排空，
+在 120,000 ms 下两轮分别为 5.579／2.985 s，2,120 个张量和 6 个 token 通过 FULL 重放，整组峰值
+`719,470,592 B`，限额事件为 0。收据位于 `requester-preparation-bound-{negative,positive}/`。
+正式重跑复用同一已校验物料和输入，源准备独立设为 3,600 s，Runtime 启动保留 30 s，每轮请求保留
+1,800 s，内存限额仍为 200 GB。PP2、EP2 与计时监督任务继续等待正式 FULL 通过。
+
 兼容性检查发现旧 Qwen3 PP 目录省略 `publication` 时，renderer 对 `stored_part_material_bytes` 的读取
 会提前失败。对照 `origin/KVCache@8027f6c6`，该分支没有对应的部署入口。当前实现只沿用目录实际声明的
 物料选项。安装版 Qwen3 PP 已通过配置和演员准入。当前候选的 Qwen3 真权重 FULL 重放通过
