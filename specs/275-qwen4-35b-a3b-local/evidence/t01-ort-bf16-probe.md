@@ -1927,6 +1927,12 @@ SUM 组核对 6 个 token、2,120 个张量，最大绝对差 `9.08971e-7`，运
 磁盘可用空间恢复到 353 GiB，清理收据位于 `formal-full-qualification.attempt-3/staging-cleanup.log`。
 第四次正式 FULL 校验安装版 Requester、Provider、DI 库、custom-op 和正式目录摘要后启动。
 本次实际 cgroup 控制上限为 `199,932,891,136 B`，源工件与冻结输入沿用同一版本。
+第四次运行完成正式 Request、ACK 和 Selection。Provider 日志确认直接验证 106,307 个文件范围，
+共 `111,036,131,584 B`。临时 spool 仅含其它物料，共 `355,443 B`。
+两者合计与第三次的 `111,036,487,027 B` 一致。Selection 至最后一个已验证范围为 474.779 s。
+该阶段整组峰值 `112,533,807,104 B`，限额事件及 OOM kill 均为 0。角色 sidecar、会话及最终峰值
+仍待本次后续阶段。现有宿主停机测试的 8 个定向用例通过，覆盖原生时限录入、拒绝非法时限及
+操作员等待；收据位于 `direct-local-ranges-regression/managed-stop.log`。
 
 兼容性检查发现旧 Qwen3 PP 目录省略 `publication` 时，renderer 对 `stored_part_material_bytes` 的读取
 会提前失败。对照 `origin/KVCache@8027f6c6`，该分支没有对应的部署入口。当前实现只沿用目录实际声明的
