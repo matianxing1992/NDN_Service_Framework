@@ -988,7 +988,14 @@ approval again or hide an exception in a special-case branch.
   after verification.
   When configuring, pass the intended `--out` explicitly and verify the output
   path recorded by the selected lock before compiling. `--prefix` sets the
-  install destination. Build the concrete targets required by the affected
+  install destination. Before installing or running an installed deployment,
+  read the active Waf `--prefix` and the deployment `release.prefix`; compare
+  the installed executable hashes with the selected build outputs. `waf install`
+  writes only to the configured prefix, not necessarily `/usr/local`. Never
+  assume the global prefix is current because a source tree or private prefix
+  is current. If a private prefix is used deliberately, generate and run the
+  deployment with that exact prefix, record it in the evidence, and retire it
+  at closeout. Build the concrete targets required by the affected
   test profiles and changed cases. Run the relevant `unit` or `integration`
   profile with `python3 tests/run-checks.py --profile PROFILE --build-root build`
   and the Waf-generated roster from that same build. The default delivery build
