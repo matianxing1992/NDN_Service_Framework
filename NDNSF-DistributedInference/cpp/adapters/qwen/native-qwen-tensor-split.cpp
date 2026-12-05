@@ -1978,8 +1978,12 @@ assembleQwenTpEntryTable(const std::filesystem::path& root, const std::string& u
     const auto fileName = sanitizeEntryFileName(unitId) + "-" +
       sanitizeEntryFileName(entry.kind) + "-" + std::to_string(entry.layer) + ".onnx";
     requireRankAssemblyActive(control);
-    auto contract = writeQwenTpEntry(root, unitId, entry, source, fileName,
-                                     shards.enabled() ? &shards : nullptr);
+    // Exchange-minimal TP assembles attention entries from the full source
+    // slice on every rank; everything else keeps the rank's shard rewrite.
+    const auto* entryShards =
+      shards.enabled() && !(shards.replicateAttention && entry.kind == "ATTN")
+        ? &shards : nullptr;
+    auto contract = writeQwenTpEntry(root, unitId, entry, source, fileName, entryShards);
     // The written file is what the rank will load, so the budget is charged against its size.
     assembledBytes += readEntryFile(root / contract.relativeGraphPath).size();
     checkBudget(assembledBytes);
