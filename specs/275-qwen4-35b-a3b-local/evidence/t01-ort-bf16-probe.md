@@ -1809,19 +1809,23 @@ logits 为 `[14, 248320]`，共 3,476,480 元素。EP2 rank0 的两轮上限分�
 `group-cpu-probe.qV0pWMWi/`。已启动的权重打包阶段仍用该阶段自己的 `/usr/bin/time -v` 收据，
 后续阶段使用每次调用的 cgroup 收据。
 
-权重打包与 FULL 图编译均以退出码 0 完成，原生目录准入随后开始。两个阶段使用同一个 200 GB cgroup。
+权重打包、FULL 图编译与原生目录准入均以退出码 0 完成。三个阶段使用同一个 200 GB cgroup。
 
 | 阶段 | 墙钟 s | CPU s | 整组累计内存高水位 B | 设备 `252:0` 读入 B |
 | --- | ---: | ---: | ---: | ---: |
 | 正式权重打包 | 942.035 | 628.080 | 162,550,247,424 | 123,556,003,840 |
 | FULL 图编译 | 300.178 | 247.883 | 190,405,472,256 | 78,105,333,760 |
+| FULL 原生目录准入 | 2,040.623 | 2,040.284 | 190,496,788,480 | 296,603,648 |
 
-两阶段的内存限额计数均为 0。设备计数没有将打包产生的缓冲写入归到该 cgroup，实际物料以文件长度和
+三个阶段的内存限额计数均为 0。设备计数没有将打包产生的缓冲写入归到该 cgroup，实际物料以文件长度和
 摘要计。`weights-receipt.json` 记录 975 个 initializer、`111,036,131,864 B` 的权重 sidecar 及其
 SHA-256 `0bfaf008c7f5119c938d48b6dcd39240d11b5a52c42af97065d17e2a915c74ee`。40 层 FULL 图的
 92 组状态由图收据确认，`asset-manifest.json` 的 SHA-256 为
 `da104128f38260773c209256e7dd2df8d19904158a219ec8ac1baf211ee39f26`。图资产以同一 inode 引用已打包权重。
-原始收据在 `formal-full/`，数值和会话验收仍需安装版 MiniNDN 与独立重放。
+安装版 `ndnsf-di-qwen4-catalog` 封存的 `catalog.json` SHA-256 为
+`769c2be3a3c8027cc2b27fc3a9cf479f7ec73c5f1a8421233829d20e755bba37`，角色 `/Layer/Stage/0`
+带 92 个状态输入。原始收据在 `formal-full/`。后续本机服务已读取目录并开始离线配置制备，
+运行记录在 `formal-full-qualification/`，数值和会话验收仍需安装版 MiniNDN 与独立重放。
 
 兼容性检查发现旧 Qwen3 PP 目录省略 `publication` 时，renderer 对 `stored_part_material_bytes` 的读取
 会提前失败。对照 `origin/KVCache@8027f6c6`，该分支没有对应的部署入口。当前实现只沿用目录实际声明的
