@@ -1365,6 +1365,7 @@ def build(bld):
             'Experiments/prepare-deepseek-gguf-material.py',
             'Experiments/prepare-native-deployment.py',
             'Experiments/NDNSF_DI_Qwen06B_2080Ti_Preflight.py',
+            'Experiments/NDNSF_DI_2080Ti_LayoutReport.py',
             'Experiments/model_assets.py',
             'Experiments/native_probe_validation_links.py',
             'Experiments/TigerCluster/runtime/processes.py',
