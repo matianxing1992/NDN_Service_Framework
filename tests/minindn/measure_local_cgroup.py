@@ -90,12 +90,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--memory-limit", type=int, required=True)
+    parser.add_argument("--peak-budget", type=int,
+                        help="fail if the measured memory peak exceeds this many bytes")
     parser.add_argument("--cold-weights", type=Path)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         parser.error("a phase command is required")
+    if args.peak_budget is not None and args.peak_budget <= 0:
+        parser.error("the peak budget must be positive")
     try:
         group = groups()
         before = snapshot(group)
@@ -110,13 +114,18 @@ def main():
             cpu_ns = after["cpuUsageNs"] - before["cpuUsageNs"]
             if cpu_ns < 0:
                 raise ValueError("cgroup CPU counter decreased")
-            json.dump(dict(scope="local-cgroup-v1", returnCode=return_code,
-                           seconds=(after["steadyNs"] - before["steadyNs"]) / 1e9,
-                           cpuUsageNs=cpu_ns,
-                           before=before, after=after,
-                           coldWeights=cold_weights,
-                           blockIoBytes=delta(before["blockIoBytes"], after["blockIoBytes"])), receipt)
+            result = dict(scope="local-cgroup-v1", returnCode=return_code,
+                          seconds=(after["steadyNs"] - before["steadyNs"]) / 1e9,
+                          cpuUsageNs=cpu_ns, before=before, after=after, coldWeights=cold_weights,
+                          blockIoBytes=delta(before["blockIoBytes"], after["blockIoBytes"]))
+            if args.peak_budget is not None:
+                result["peakBudgetBytes"] = args.peak_budget
+                result["peakBudgetPassed"] = after["peakBytes"] <= args.peak_budget
+            json.dump(result, receipt)
             receipt.write("\n")
+        if return_code == 0 and result.get("peakBudgetPassed") is False:
+            raise ValueError(
+                f'measured cgroup peak {after["peakBytes"]} B exceeds {args.peak_budget} B')
     except (OSError, subprocess.SubprocessError, ValueError) as error:
         parser.exit(1, f"{error}\n")
     return return_code if return_code >= 0 else 128 - return_code
