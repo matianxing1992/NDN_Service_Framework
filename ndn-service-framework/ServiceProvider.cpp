@@ -14655,14 +14655,32 @@ namespace ndn_service_framework
                 data->setFreshnessPeriod(freshness);
                 data->setContent(object.second);
             });
+            // Comparison-only DI tensor switch: keep the wire shape but use a
+            // digest signature and skip the signer-authority admission. This
+            // branch is limited to the collaboration exact-data publication used
+            // by NDNSF-DI tensor transport; see AGENTS.md.
+            const bool insecurePerfOnly = nativeInsecurePerfOnlyEnabled();
             runWithLocalWorkObserver(workObserver, "core-tensor-data-sign", [&] {
-                (m_testSigningKeyChain ? *m_testSigningKeyChain : m_keyChain)
-                    .sign(*data, m_signingInfo);
+                if (insecurePerfOnly) {
+                  ndn::security::SigningInfo digestSigner(
+                    ndn::security::SigningInfo::SIGNER_TYPE_SHA256);
+                  (m_testSigningKeyChain ? *m_testSigningKeyChain : m_keyChain)
+                      .sign(*data, digestSigner);
+                }
+                else {
+                  (m_testSigningKeyChain ? *m_testSigningKeyChain : m_keyChain)
+                      .sign(*data, m_signingInfo);
+                }
             });
             bool producerAuthorized = false;
-            runWithLocalWorkObserver(workObserver, "core-tensor-data-producer-admission", [&] {
-                producerAuthorized = validator->isProducerSignerAuthorized(*data, identity);
-            });
+            if (!insecurePerfOnly) {
+              runWithLocalWorkObserver(workObserver, "core-tensor-data-producer-admission", [&] {
+                  producerAuthorized = validator->isProducerSignerAuthorized(*data, identity);
+              });
+            }
+            else {
+              producerAuthorized = true;
+            }
             if (!producerAuthorized)
                 throw std::invalid_argument("exact Data signer is not authorized for Producer");
             std::size_t wireSize = 0;
@@ -16736,9 +16754,11 @@ namespace ndn_service_framework
                                         error = "strict exact Data validation exceeded deadline";
                                         return;
                                     }
+                                    const bool insecurePerfOnly =
+                                        nativeInsecurePerfOnlyEnabled();
                                     if (!matchesReadName(dataName, validated, hybridKeyBootstrap) ||
-                                        !isSignedByIdentity(validated,
-                                                            expectedProducer)) {
+                                        (!insecurePerfOnly &&
+                                         !isSignedByIdentity(validated, expectedProducer))) {
                                         if (signatureRejected && !slot->optional)
                                             signatureRejected->store(true);
                                         error = "exact Data signer mismatch for " +
@@ -16815,6 +16835,13 @@ namespace ndn_service_framework
                         // Exact Data already arrives on the Face owner. Keep the
                         // complete validator path without posting it back there.
                         auto validate = [&] {
+                            // Comparison-only DI tensor switch: admit the exact
+                            // Data without cryptographic validation. Scoped to
+                            // the DI collaboration exact-data path only.
+                            if (nativeInsecurePerfOnlyEnabled()) {
+                                onValidatedExactData(data);
+                                return;
+                            }
                             if (m_face.getIoContext().get_executor().running_in_this_thread()) {
                                 validator->validateDataOnFace(data,
                                     std::move(onValidatedExactData),

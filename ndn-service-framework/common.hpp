@@ -1074,6 +1074,13 @@ namespace ndn_service_framework{
         mutable std::mutex m_signerMutex;
         mutable ndn::security::InterestSigner m_signer;
     };
+  /** Comparison-only DI switch: both the switch value and its explicit
+   *  acknowledgement must be present. Never enable this for qualification,
+   *  review, acceptance or delivery evidence; see AGENTS.md.
+   */
+  bool
+  nativeInsecurePerfOnlyEnabled();
+
 }
 
 #endif

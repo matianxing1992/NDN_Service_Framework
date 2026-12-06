@@ -319,6 +319,31 @@ approval again or hide an exception in a special-case branch.
   Installation alone does not enable external services, provide Spec Kit command
   entrypoints from `.agents/skills/`, or prove product/test readiness.
 
+## Insecure performance-only switch (DI tensor data only, comparison only)
+
+- `NDNSF_DI_INSECURE_PERF_ONLY` is a **comparison-only** switch. It may disable
+  only the protection applied to **data that NDNSF-DI transports for its model
+  tensors** (tensor Data signing/validation and, when implemented, tensor AEAD
+  seal/open). It must **not** affect the NDNSF framework's own message
+  encryption/decryption, Request/ACK/Selection/Response signing or validation,
+  Controller/Authority/NAC-ABE paths, identity or permission checks, or any
+  non-DI object.
+- Its default is off. With the variable unset, unchanged, or without the
+  explicit acknowledgement value, every DI tensor object still uses the normal
+  signature, validation and AEAD path; code that honors the switch must fail
+  closed on a missing/malformed acknowledgement and log a prominent warning at
+  startup.
+- The switch exists only to measure how much the DI tensor security mechanisms
+  cost. A run with it enabled is explicitly **non-qualifying**: it may only be
+  compared against a same-workload secure run and its numbers must be labelled
+  insecure-performance-only. It must never be enabled in qualification,
+  acceptance, regression, review, evidence used as delivery evidence, or any
+  maintained script/profile/skill/test. Reviewers should treat any such use as
+  a security defect.
+- Scope the code branch tightly to the DI collaboration exact-data path: do not
+  relax checks in shared framework code, and do not delete or simplify the
+  secure path. The bypass must stay one clear, auditable branch.
+
 ## Design, implementation and verification
 
 - Establish the requested outcome and scope first. Inspect worktree/index state

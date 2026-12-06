@@ -1,5 +1,8 @@
 #include "common.hpp"
 
+#include <mutex>
+#include <ndn-cxx/util/logger.hpp>
+
 #include <ndn-cxx/security/transform/public-key.hpp>
 #include <ndn-cxx/security/validity-period.hpp>
 #include <ndn-cxx/util/io.hpp>
@@ -19,6 +22,8 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+
+NDN_LOG_INIT(ndn_service_framework.common);
 
 namespace ndn_service_framework {
 
@@ -749,6 +754,25 @@ selectionExecutionStateFromString(const std::string& state)
   if (state == "Expired") return SelectionExecutionState::Expired;
   if (state == "Cancelled") return SelectionExecutionState::Cancelled;
   return SelectionExecutionState::Unknown;
+}
+
+bool
+nativeInsecurePerfOnlyEnabled()
+{
+  const char* value = std::getenv("NDNSF_DI_INSECURE_PERF_ONLY");
+  const char* ack = std::getenv("NDNSF_DI_INSECURE_PERF_ONLY_ACK");
+  if (value == nullptr || ack == nullptr)
+    return false;
+  const std::string expectedSwitch = "ALLOW_NON_QUALIFYING_DI_TENSOR_PERF_ONLY";
+  const std::string expectedAck = "I_UNDERSTAND_THIS_IS_NOT_QUALIFICATION_EVIDENCE";
+  if (std::string(value) != expectedSwitch || std::string(ack) != expectedAck)
+    return false;
+  static std::once_flag warned;
+  std::call_once(warned, [] {
+    NDN_LOG_WARN("NDNSF_DI_INSECURE_PERF_ONLY is active: DI tensor signing/validation "
+                 "are disabled for comparison only; results are NON-QUALIFYING");
+  });
+  return true;
 }
 
 } // namespace ndn_service_framework

@@ -935,7 +935,7 @@ def _translate_native(config, by_kind, resolve):
                 "cache-compatibility-source-dir",
                 "allow-selection-generation-options", "sample-kv-state-values",
                 "capture-ort-profiles",
-                "declared-cpu-ops", "cuda-arena-strategy", "cuda-gpu-mem-limit-mb",
+                "declared-cpu-ops", "cuda-arena-strategy", "cuda-gpu-mem-limit-mb", "insecure-perf-only",
                 "enable-segment-manifest",
                 "capture-complete-kv-state", "capture-logits-output",
                 "capture-max-request-bytes",
