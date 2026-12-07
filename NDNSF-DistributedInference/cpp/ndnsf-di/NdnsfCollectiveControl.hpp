@@ -52,6 +52,14 @@ struct NdnsfDataV1Segment
   std::vector<std::uint8_t> ciphertext;
   std::vector<std::uint8_t> authTag;
   std::vector<std::uint8_t> hmac;
+  /**
+   * Comparison-only compact transport marker. A true segment carries clear
+   * tensor bytes in `ciphertext` and only all-zero nonce/authTag/hmac
+   * placeholders, and is emitted solely under the explicit cleartext compact
+   * bundle marker. The normal seal/open APIs never set it; the generic open
+   * still authenticates and therefore rejects such placeholders.
+   */
+  bool plaintext = false;
 
   void validate() const;
 

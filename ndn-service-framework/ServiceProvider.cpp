@@ -14579,6 +14579,18 @@ namespace ndn_service_framework
             freshnessMs <= 0 ? 60000 : freshnessMs);
         const auto workObserver = metrics != nullptr ? metrics->localWorkObserver :
             CollaborationLocalWorkObserver{};
+        // Comparison-only DI tensor switch: scope every use to an NDNSF-DI
+        // tensor Data name under this Provider's complete identity prefix. The
+        // signature wire form must also agree with the protection mode so a
+        // cached secure/cleartext object can never be replayed across modes.
+        const auto insecurePerfOnly = [&](const ndn::Name& dataName) {
+            return nativeInsecurePerfOnlyDiTensorData(dataName, identity);
+        };
+        const auto signatureMatchesProtectionMode =
+            [](const ndn::Data& data, bool insecure) {
+                return (data.getSignatureInfo().getSignatureType() ==
+                        ndn::tlv::DigestSha256) == insecure;
+            };
         std::set<ndn::Name> names;
         for (const auto& object : objects) {
             if (object.first.empty() || object.second.empty() ||
@@ -14614,7 +14626,10 @@ namespace ndn_service_framework
             const auto requested = requestedContent.find(existing.getName());
             if (requested == requestedContent.end()) continue;
             const auto& content = existing.getContent();
-            if (!validator->isProducerSignerAuthorized(existing, identity) ||
+            const bool insecure = insecurePerfOnly(existing.getName());
+            if ((insecure
+                   ? !signatureMatchesProtectionMode(existing, true)
+                   : !validator->isProducerSignerAuthorized(existing, identity)) ||
                 existing.getContentType() != ndn::tlv::ContentType_Blob ||
                 existing.getFinalBlock().has_value() || existing.getFreshnessPeriod() != freshness ||
                 content.value_size() != requested->second->size() ||
@@ -14637,8 +14652,11 @@ namespace ndn_service_framework
             }
             if (existing) {
                 const auto& content = existing->getContent();
+                const bool insecure = insecurePerfOnly(object.first);
                 if (existing->getName() != object.first ||
-                    !validator->isProducerSignerAuthorized(*existing, identity) ||
+                    (insecure
+                       ? !signatureMatchesProtectionMode(*existing, true)
+                       : !validator->isProducerSignerAuthorized(*existing, identity)) ||
                     existing->getContentType() != ndn::tlv::ContentType_Blob ||
                     existing->getFinalBlock().has_value() ||
                     existing->getFreshnessPeriod() != freshness ||
@@ -14660,9 +14678,9 @@ namespace ndn_service_framework
             // digest signature and skip the signer-authority admission. This
             // branch is limited to the collaboration exact-data publication used
             // by NDNSF-DI tensor transport; see AGENTS.md.
-            const bool insecurePerfOnly = nativeInsecurePerfOnlyEnabled();
+            const bool tensorInsecurePerfOnly = insecurePerfOnly(object.first);
             runWithLocalWorkObserver(workObserver, "core-tensor-data-sign", [&] {
-                if (insecurePerfOnly) {
+                if (tensorInsecurePerfOnly) {
                   ndn::security::SigningInfo digestSigner(
                     ndn::security::SigningInfo::SIGNER_TYPE_SHA256);
                   (m_testSigningKeyChain ? *m_testSigningKeyChain : m_keyChain)
@@ -14674,7 +14692,7 @@ namespace ndn_service_framework
                 }
             });
             bool producerAuthorized = false;
-            if (!insecurePerfOnly) {
+            if (!tensorInsecurePerfOnly) {
               runWithLocalWorkObserver(workObserver, "core-tensor-data-producer-admission", [&] {
                   producerAuthorized = validator->isProducerSignerAuthorized(*data, identity);
               });
@@ -14788,8 +14806,12 @@ namespace ndn_service_framework
         std::unique_lock<std::mutex> immutableLock(_cache_mutex);
         std::map<ndn::Name, const ndn::Data*> expected;
         for (const auto& packet : originals) {
-            if (!packet || !identity.isPrefixOf(packet->getName()) ||
-                !validator->isProducerSignerAuthorized(*packet, identity))
+            if (!packet || !identity.isPrefixOf(packet->getName()))
+                throw std::invalid_argument("exact original Producer mismatch");
+            const bool comparison = nativeInsecurePerfOnlyDiTensorData(
+                packet->getName(), identity);
+            if (comparison ? packet->getSignatureType() != ndn::tlv::DigestSha256
+                           : !validator->isProducerSignerAuthorized(*packet, identity))
                 throw std::invalid_argument("exact original Producer mismatch");
             if (!expected.emplace(packet->getName(), packet.get()).second)
                 throw std::invalid_argument("duplicate exact original replay Name");
@@ -16718,11 +16740,13 @@ namespace ndn_service_framework
                                     finish(std::move(*content), std::move(error));
                                 }
                             };
+                        const bool insecurePerfOnly = !hybridKeyBootstrap && !inBandRecovery &&
+                            nativeInsecurePerfOnlyDiTensorData(dataName, expectedProducer);
                         auto onValidatedExactData =
                             [state, slot, dataName, expectedProducer, requestId,
                              keyScope, onValidatedData, completeValidation,
                              localWorkObserver, retainOriginalWire, signatureRejected,
-                             hybridKeyBootstrap, inBandRecovery, shouldCancel]
+                             hybridKeyBootstrap, inBandRecovery, shouldCancel, insecurePerfOnly]
                             (const ndn::Data& validated) {
                                 if (state->completed.load() || slot->completed.load() ||
                                     (inBandRecovery && slot->recoveryFailurePending.load())) return;
@@ -16755,11 +16779,11 @@ namespace ndn_service_framework
                                         error = "strict exact Data validation exceeded deadline";
                                         return;
                                     }
-                                    const bool insecurePerfOnly =
-                                        nativeInsecurePerfOnlyEnabled();
+                                    const bool signerMatches = insecurePerfOnly
+                                        ? validated.getSignatureType() == ndn::tlv::DigestSha256
+                                        : isSignedByIdentity(validated, expectedProducer);
                                     if (!matchesReadName(dataName, validated, hybridKeyBootstrap) ||
-                                        (!insecurePerfOnly &&
-                                         !isSignedByIdentity(validated, expectedProducer))) {
+                                        !signerMatches) {
                                         if (signatureRejected && !slot->optional)
                                             signatureRejected->store(true);
                                         error = "exact Data signer mismatch for " +
@@ -16837,9 +16861,10 @@ namespace ndn_service_framework
                         // complete validator path without posting it back there.
                         auto validate = [&] {
                             // Comparison-only DI tensor switch: admit the exact
-                            // Data without cryptographic validation. Scoped to
-                            // the DI collaboration exact-data path only.
-                            if (nativeInsecurePerfOnlyEnabled()) {
+                            // Data without cryptographic validation only when the
+                            // ACK-gated switch and the DI tensor scope both hold.
+                            // All other exact Data keeps the complete validator.
+                            if (insecurePerfOnly) {
                                 onValidatedExactData(data);
                                 return;
                             }

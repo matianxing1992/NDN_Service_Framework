@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "ProducerDataNaming.hpp"
 
 #include <mutex>
 #include <ndn-cxx/util/logger.hpp>
@@ -1345,16 +1346,26 @@ nativeInsecurePerfOnlyEnabled()
   const char* ack = std::getenv("NDNSF_DI_INSECURE_PERF_ONLY_ACK");
   if (value == nullptr || ack == nullptr)
     return false;
-  const std::string expectedSwitch = "ALLOW_NON_QUALIFYING_DI_TENSOR_PERF_ONLY";
-  const std::string expectedAck = "I_UNDERSTAND_THIS_IS_NOT_QUALIFICATION_EVIDENCE";
-  if (std::string(value) != expectedSwitch || std::string(ack) != expectedAck)
+  if (std::strcmp(value, "ALLOW_NON_QUALIFYING_DI_TENSOR_PERF_ONLY") != 0 ||
+      std::strcmp(ack, "I_UNDERSTAND_THIS_IS_NOT_QUALIFICATION_EVIDENCE") != 0)
     return false;
   static std::once_flag warned;
   std::call_once(warned, [] {
     NDN_LOG_WARN("NDNSF_DI_INSECURE_PERF_ONLY is active: DI tensor signing/validation "
-                 "are disabled for comparison only; results are NON-QUALIFYING");
+                 "and collective tensor AEAD are disabled for comparison only; results "
+                 "are NON-QUALIFYING");
   });
   return true;
+}
+
+bool
+nativeInsecurePerfOnlyDiTensorData(const ndn::Name& dataName,
+                                   const ndn::Name& producer)
+{
+  if (!nativeInsecurePerfOnlyEnabled())
+    return false;
+  const auto parsed = parseProducerDataName(dataName, producer);
+  return parsed && parsed->nameSpace == "NDNSF-DI" && parsed->category == "tensor";
 }
 
 } // namespace ndn_service_framework

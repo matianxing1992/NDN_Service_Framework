@@ -687,6 +687,20 @@ BOOST_AUTO_TEST_CASE(CoordinatorSealsAndVerifiesBoundedOperation)
     .append(capability.capabilityDigest).append("1000").append("tensor-digest").appendSegment(0);
   BOOST_CHECK(ndn::Name(sealed.segments[0].dataName) == expectedName);
 
+  auto cleartext = sealed.segments[0];
+  cleartext.dataName = ndn::Name("/provider/P0/NDNSF-DI/tensor/negative")
+    .appendSegment(0).toUri(ndn::name::UriFormat::CANONICAL);
+  cleartext.plaintext = true;
+  cleartext.nonce.assign(cleartext.nonce.size(), 0);
+  cleartext.authTag.assign(cleartext.authTag.size(), 0);
+  cleartext.hmac.assign(cleartext.hmac.size(), 0);
+  BOOST_CHECK_EXCEPTION(
+    consumer.openSegment(sealed.manifest, cleartext, cleartext.dataName), std::runtime_error,
+    [] (const std::runtime_error& error) {
+      return std::string_view(error.what()) ==
+             "NDNSF_DATA_V1 cleartext tensor segment is not enabled by the acknowledged switch";
+    });
+
   BOOST_CHECK(consumer.acceptSegment(sealed.manifest, sealed.segments[1], sealed.segments[1].dataName) ==
               DataSegmentReplayWindow::Result::Accepted);
   BOOST_CHECK(consumer.acceptSegment(sealed.manifest, sealed.segments[0], sealed.segments[0].dataName) ==

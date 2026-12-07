@@ -1114,6 +1114,15 @@ namespace ndn_service_framework{
   bool
   nativeInsecurePerfOnlyEnabled();
 
+  /** True only when the comparison-only switch is acknowledged *and* dataName
+   *  is an NDNSF-DI tensor object under its actual complete Producer prefix.
+   *  Every caller must pass the trusted Producer, not a name-derived guess.
+   *  A false result keeps the full protected path.
+   */
+  bool
+  nativeInsecurePerfOnlyDiTensorData(const ndn::Name& dataName,
+                                     const ndn::Name& producer);
+
 }
 
 #endif

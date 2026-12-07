@@ -2383,6 +2383,8 @@ main(int argc, char** argv)
                          "I_UNDERSTAND_THIS_IS_NOT_QUALIFICATION_EVIDENCE", 1) != 0) {
                 throw std::runtime_error("cannot export insecure perf-only flag");
               }
+              std::cerr << "NDNSF_DI_INSECURE_PERF_ONLY is active for DI tensor comparison; "
+                           "results are NON-QUALIFYING" << std::endl;
             }
             NativeProviderHandlerConfig config;
             config.deferGenerationOnHandlerWorker = options.handlerThreads != 0;

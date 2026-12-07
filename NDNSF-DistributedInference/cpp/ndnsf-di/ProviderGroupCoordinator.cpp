@@ -2,6 +2,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 
 #include "ndn-service-framework/HybridMessageCrypto.hpp"
+#include "ndn-service-framework/common.hpp"
 
 #include <ndn-cxx/name.hpp>
 
@@ -12,6 +13,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <set>
 #include <sstream>
@@ -25,18 +27,26 @@ namespace {
 using Bytes = ProviderGroupBytes;
 constexpr std::size_t KEY_BYTES = 32;
 constexpr std::size_t NONCE_BYTES = 12;
+constexpr std::size_t TAG_BYTES = 16;
 constexpr std::size_t DIGEST_BYTES = 32;
 constexpr std::size_t MAX_STRING_BYTES = 1U << 20;
 
-std::string
-explicitMemberDataName(const GroupCapabilityV1& capability,
-                       const std::string& producerRank, const std::string& value)
+const GroupMemberV1*
+findMemberByRank(const GroupCapabilityV1& capability, const std::string& producerRank)
 {
   const auto member = std::find_if(capability.orderedMembers.begin(),
     capability.orderedMembers.end(), [&](const auto& item) {
       return std::to_string(item.rank) == producerRank;
     });
-  if (member == capability.orderedMembers.end() || value.empty())
+  return member == capability.orderedMembers.end() ? nullptr : &*member;
+}
+
+std::string
+explicitMemberDataName(const GroupCapabilityV1& capability,
+                       const std::string& producerRank, const std::string& value)
+{
+  const auto* member = findMemberByRank(capability, producerRank);
+  if (member == nullptr || value.empty())
     throw std::invalid_argument("explicit member tensor Data name is required");
   const ndn::Name producer(member->provider);
   const ndn::Name name(value);
@@ -46,8 +56,46 @@ explicitMemberDataName(const GroupCapabilityV1& capability,
   return name.toUri(ndn::name::UriFormat::CANONICAL);
 }
 
+/** Comparison-only clear tensor transport requires both the acknowledged
+ *  switch and the NDNSF-DI tensor envelope under the member's complete
+ *  Producer. A false result keeps the authenticated path. */
+bool
+diTensorPlaintextAllowed(const GroupCapabilityV1& capability,
+                         const std::string& producerRank,
+                         const std::string& canonicalName)
+{
+  if (!ndn_service_framework::nativeInsecurePerfOnlyEnabled())
+    return false;
+  const auto* member = findMemberByRank(capability, producerRank);
+  if (member == nullptr || canonicalName.empty())
+    return false;
+  return ndn_service_framework::nativeInsecurePerfOnlyDiTensorData(
+    ndn::Name(canonicalName), ndn::Name(member->provider));
+}
+
+bool
+allZero(const Bytes& value)
+{
+  return std::all_of(value.begin(), value.end(),
+                     [](std::uint8_t byte) { return byte == 0; });
+}
+
+/** Cleartext compact segments retain the AEAD field widths only as zero
+ *  placeholders. They must never be confused with an authenticated envelope. */
+void
+requireCleartextPlaceholders(const NdnsfDataV1Segment& segment)
+{
+  if (!segment.plaintext || !allZero(segment.nonce) ||
+      !allZero(segment.authTag) || !allZero(segment.hmac)) {
+    throw std::invalid_argument(
+      "NDNSF_DATA_V1 cleartext segment must carry only zero crypto placeholders");
+  }
+}
+
 const char* const COMPACT_SEGMENT_BUNDLE_MARKER =
   "NDNSF_DATA_V1_SEGMENT_BUNDLE_COMPACT";
+const char* const COMPACT_CLEARTEXT_SEGMENT_BUNDLE_MARKER =
+  "NDNSF_DATA_V1_SEGMENT_BUNDLE_COMPACT_CLEARTEXT";
 
 void
 appendU64(Bytes& out, std::uint64_t value)
@@ -1460,16 +1508,30 @@ ProviderGroupCoordinator::sealOperation(
   }
   const auto snapshot = captureRuntimeKey();
   contextWork.finish();
+  // The switch is global, but scope is decided per exact tensor object. A
+  // mixed mode inside one operation cannot share the same envelope, so reject
+  // it rather than silently downgrading only part of the operation.
+  bool plaintextMode = false;
+  if (ndn_service_framework::nativeInsecurePerfOnlyEnabled()) {
+    plaintextMode = diTensorPlaintextAllowed(m_capability, producerRank, names.front());
+    for (auto name = std::next(names.begin()); name != names.end(); ++name) {
+      if (diTensorPlaintextAllowed(m_capability, producerRank, *name) != plaintextMode)
+        throw std::invalid_argument(
+          "NDNSF_DATA_V1 operation mixes DI tensor protection modes");
+    }
+  }
   NativeWorkScope manifestWork(statistics, "tensor-collective-manifest", NativeWorkKind::LOCAL);
   auto manifest = makeManifest(operation, producerRank, sourceLayoutDigest,
                                targetLayoutDigest, tensorDigest,
                                plaintextSegments, createdAtMs);
   manifestWork.finish();
-  NativeWorkScope keyWork(statistics, "tensor-operation-key-derive", NativeWorkKind::LOCAL);
   const auto manifestDigest = manifest.digest();
-  const auto operationKey = deriveOperationKeyWithDigest(
-    snapshot.key, m_capability, manifest, manifestDigest);
-  keyWork.finish();
+  ProviderGroupBytes operationKey;
+  if (!plaintextMode) {
+    NativeWorkScope keyWork(statistics, "tensor-operation-key-derive", NativeWorkKind::LOCAL);
+    operationKey = deriveOperationKeyWithDigest(
+      snapshot.key, m_capability, manifest, manifestDigest);
+  }
   SealedCollectiveOperationV1 result;
   result.manifest = manifest;
   result.segments.reserve(plaintextSegments.size());
@@ -1494,6 +1556,21 @@ ProviderGroupCoordinator::sealOperation(
     descriptor.hardDeadlineMs = manifest.hardDeadlineMs;
     descriptorWork.finish();
     const auto& name = names[index];
+    if (plaintextMode) {
+      // Comparison-only: publish clear tensor bytes under the explicit
+      // cleartext compact marker and retain the wire field widths.
+      NdnsfDataV1Segment segment;
+      segment.descriptor = descriptor;
+      segment.dataName = name;
+      segment.nonce.assign(NONCE_BYTES, 0);
+      segment.ciphertext = plaintextSegments[index];
+      segment.authTag.assign(TAG_BYTES, 0);
+      segment.hmac.assign(DIGEST_BYTES, 0);
+      segment.plaintext = true;
+      requireCleartextPlaceholders(segment);
+      result.segments.push_back(std::move(segment));
+      continue;
+    }
     NativeWorkScope nonceWork(statistics, "tensor-nonce-derive", NativeWorkKind::LOCAL);
     const auto nonce = deriveNonceWithDigest(
       m_capability, manifest, manifestDigest, name, index);
@@ -1582,6 +1659,10 @@ ProviderGroupCoordinator::encodeOperation(
   appendBytes(wire, operation.manifest.producerSignature);
   appendU64(wire, operation.segments.size());
   for (const auto& segment : operation.segments) {
+    if (segment.plaintext) {
+      throw std::invalid_argument(
+        "cleartext NDNSF_DATA_V1 segments require the compact marker");
+    }
     const auto encoded = segment.wireEncode();
     appendBytes(wire, encoded);
   }
@@ -1651,6 +1732,10 @@ ProviderGroupCoordinator::encodeSegment(
 {
   manifest.validate();
   segment.validate();
+  if (segment.plaintext) {
+    throw std::invalid_argument(
+      "cleartext NDNSF_DATA_V1 segments require the compact marker");
+  }
   if (segment.descriptor.manifestDigest != manifest.digest() ||
       segment.descriptor.segmentCount != manifest.segmentCount ||
       segment.descriptor.totalBytes != manifest.totalBytes ||
@@ -1695,6 +1780,9 @@ encodeCompactSegment(const CollectiveOperationManifestV1& manifest,
                      const Bytes& digestBytes)
 {
   segment.validate();
+  if (segment.plaintext) {
+    requireCleartextPlaceholders(segment);
+  }
   if (segment.descriptor.manifestDigest != digest ||
       segment.descriptor.segmentCount != manifest.segmentCount ||
       segment.descriptor.totalBytes != manifest.totalBytes ||
@@ -1713,7 +1801,9 @@ encodeCompactSegment(const CollectiveOperationManifestV1& manifest,
     throw std::invalid_argument("NDNSF_DATA_V1 compact rank is not canonical");
   }
   Bytes wire;
-  appendString(wire, COMPACT_SEGMENT_BUNDLE_MARKER);
+  appendString(wire, segment.plaintext
+    ? COMPACT_CLEARTEXT_SEGMENT_BUNDLE_MARKER
+    : COMPACT_SEGMENT_BUNDLE_MARKER);
   wire.insert(wire.end(), digestBytes.begin(), digestBytes.end());
   appendU64(wire, producerRank);
   appendU64(wire, segment.descriptor.segmentNo);
@@ -1757,12 +1847,18 @@ ProviderGroupCoordinator::encodeSegmentsCompact(const SealedCollectiveOperationV
   }
   const auto digest = manifest.digest();
   const auto digestBytes = decodeHexDigest(digest);
+  const bool plaintext = !operation.segments.empty() &&
+                         operation.segments.front().plaintext;
   std::vector<ProviderGroupBytes> encoded;
   encoded.reserve(operation.segments.size());
   for (std::size_t index = 0; index < operation.segments.size(); ++index) {
     const auto& segment = operation.segments[index];
     if (segment.descriptor.segmentNo != index) {
       throw std::invalid_argument("NDNSF_DATA_V1 compact batch has unordered segments");
+    }
+    if (segment.plaintext != plaintext) {
+      throw std::invalid_argument(
+        "NDNSF_DATA_V1 compact batch mixes DI tensor protection modes");
     }
     encoded.push_back(encodeCompactSegment(manifest, segment, digest, digestBytes));
   }
@@ -1778,7 +1874,8 @@ ProviderGroupCoordinator::decodeSegment(const ProviderGroupBytes& wire,
   }
   WireCursor cursor(wire);
   const auto marker = cursor.readString();
-  const bool compact = marker == COMPACT_SEGMENT_BUNDLE_MARKER;
+  const bool cleartext = marker == COMPACT_CLEARTEXT_SEGMENT_BUNDLE_MARKER;
+  const bool compact = marker == COMPACT_SEGMENT_BUNDLE_MARKER || cleartext;
   if (marker != "NDNSF_DATA_V1_SEGMENT_BUNDLE" && !compact) {
     throw std::invalid_argument("invalid NDNSF_DATA_V1 segment bundle marker");
   }
@@ -1804,6 +1901,10 @@ ProviderGroupCoordinator::decodeSegment(const ProviderGroupBytes& wire,
     segment.ciphertext = cursor.readBytes(16U << 20);
     segment.authTag = cursor.readBytes(16);
     segment.hmac = cursor.readBytes(DIGEST_BYTES);
+    segment.plaintext = cleartext;
+    if (cleartext) {
+      requireCleartextPlaceholders(segment);
+    }
     if (!cursor.atEnd()) {
       throw std::invalid_argument("trailing compact NDNSF_DATA_V1 segment bytes");
     }
@@ -1920,6 +2021,32 @@ ProviderGroupCoordinator::openBoundSegment(const CollectiveOperationManifestV1& 
   }
   if (segment.descriptor.segmentNo >= manifest.segmentCount) {
     throw std::runtime_error("NDNSF_DATA_V1 segment index out of range");
+  }
+  // Reception requires the same acknowledged switch plus DI tensor scope as
+  // emission, and both sides must agree on the protection mode. A secure
+  // envelope is rejected while the cleartext comparison mode is active, so a
+  // stale cache or a mixed deployment cannot downgrade silently.
+  const bool plaintextAllowed = diTensorPlaintextAllowed(
+    m_capability, manifest.producerRank, canonicalName);
+  if (segment.plaintext != plaintextAllowed) {
+    throw std::runtime_error(segment.plaintext
+      ? "NDNSF_DATA_V1 cleartext tensor segment is not enabled by the acknowledged switch"
+      : "NDNSF_DATA_V1 DI tensor protection mode mismatch");
+  }
+  if (segment.plaintext) {
+    segment.validate();
+    requireCleartextPlaceholders(segment);
+    if (!manifest.externalSegmentDigests) {
+      throw std::runtime_error(
+        "NDNSF_DATA_V1 cleartext segment requires compact transport");
+    }
+    bindingWork.finish();
+    ProviderGroupBytes plaintext = segment.ciphertext;
+    if (!runtimeKeyActive(snapshot)) {
+      cleanse(plaintext);
+      throw std::runtime_error("NDNSF_DATA_V1 group key changed during opening");
+    }
+    return {std::move(plaintext), std::move(digest)};
   }
   const auto expectedNonce = deriveNonceWithDigest(
     m_capability, manifest, digest, canonicalName, segment.descriptor.segmentNo);
