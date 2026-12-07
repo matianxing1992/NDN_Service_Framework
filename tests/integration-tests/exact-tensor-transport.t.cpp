@@ -1630,7 +1630,12 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
 
   if (deferredInlineRoot) {
     BOOST_REQUIRE(static_cast<bool>(submitCore));
-    auto operation = consumerIo.prefetchInputWithCompletion("session-v3", edge);
+    // The held arm and fetch phases must retain their own request snapshot:
+    // release the caller's lvalue after submission while the producer edge
+    // stays intact.
+    std::optional<DependencyEdge> submittedEdge = edge;
+    auto operation = consumerIo.prefetchInputWithCompletion("session-v3", *submittedEdge);
+    submittedEdge.reset();
     BOOST_REQUIRE(operation.notifyWhenReady);
     auto completions = std::make_shared<std::atomic<unsigned>>(0);
     operation.notifyWhenReady([completions] { ++*completions; });

@@ -1071,8 +1071,25 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         detail::makeCollaborationWorkObserver(m_workStatistics, inferenceEpochForEdge(edge)),
         std::move(onComplete));
     };
-  auto fetch = [this, sessionId, edge, cancelled, reportFirstRead, authorize,
+  // The arm and fetch phases run after this call returns, so they share one
+  // immutable request snapshot instead of borrowing the caller's lvalues or
+  // deep-copying the session and edge into each callback.
+  struct ReadSnapshot
+  {
+    ReadSnapshot(const std::string& sessionId, const DependencyEdge& edge)
+      : sessionId(sessionId)
+      , edge(edge)
+    {
+    }
+
+    std::string sessionId;
+    DependencyEdge edge;
+  };
+  const auto snapshot = std::make_shared<const ReadSnapshot>(sessionId, edge);
+  auto fetch = [this, snapshot, cancelled, reportFirstRead, authorize,
                 startManifestRead](PendingRoot* ready = nullptr) -> std::optional<TensorBundle> {
+   const std::string& sessionId = snapshot->sessionId;
+   const DependencyEdge& edge = snapshot->edge;
    NativeWorkScope workerWork(m_workStatistics, "dependency-prefetch-worker",
                               NativeWorkKind::LOCAL, inferenceEpochForEdge(edge));
    if (ready && m_prefetchQueue->applicationReady && m_workStatistics) {
@@ -2195,8 +2212,10 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         edge.operationKind == "TENSOR_PARTIAL" && inlineRoot &&
         !edge.segmentManifest && !observeFirstRead;
       if (deferArm) {
-        root->arm = [this, sessionId, edge, authorize, startInlineRoot,
+        root->arm = [this, snapshot, authorize, startInlineRoot,
                      submittedAt = ReadClock::now()](PendingRoot& target) {
+          const std::string& sessionId = snapshot->sessionId;
+          const DependencyEdge& edge = snapshot->edge;
           NativeWorkScope setup(m_workStatistics, "dependency-prefetch-start",
                                  NativeWorkKind::LOCAL, inferenceEpochForEdge(edge));
           if (ReadClock::now() >= submittedAt + std::chrono::milliseconds(edge.hardDeadlineMs))
