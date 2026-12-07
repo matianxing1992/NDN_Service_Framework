@@ -69,3 +69,20 @@ tool_timeout_sec = 1800
 The delegated session does not see the caller's conversation, so the prompt must
 be self-contained. Review its diff yourself; its own success claim is not
 evidence.
+
+## Known limits (from a delegated review)
+
+Two residual risks were identified by reviewing the bridge with the delegated
+model itself, and are accepted rather than fixed:
+
+- **Scratch cleanup does not survive SIGKILL.** The `finally` that removes
+  `/tmp/dsh-bridge-*` only runs on normal exit, throw, or timeout. A killed
+  process leaves one directory behind; the OS eventually clears `/tmp`.
+- **TOCTOU between the cwd check and the spawn.** `insideWorkspace` canonicalizes
+  with `resolve` + `realpath`, but `spawn` re-resolves the path. Another process
+  replacing a parent directory with a symlink in that window could move the child
+  outside the workspace. Closing this needs `open`+`fchdir` or a container, which
+  is disproportionate for a single-user host.
+
+Neither is reachable by the `cwd` argument alone: `..` traversal, symlinks, and
+non-existent paths are all rejected.
