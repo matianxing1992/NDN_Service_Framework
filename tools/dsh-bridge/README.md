@@ -25,9 +25,15 @@ profile would otherwise do for free:
 
 ## Registration
 
-Run `./install.sh`. It checks the bridge answers the MCP handshake, registers (or
-replaces) the server through `codex mcp add`, and appends the delegation rules to
-`$CODEX_HOME/AGENTS.md` once. Re-running it is safe: it does not duplicate either.
+Run `./install.sh`. It publishes the bridge to `$DSH_BRIDGE_HOME`
+(default `~/.local/share/dsh-bridge`), checks that installed copy answers the MCP
+handshake, registers (or replaces) the server through `codex mcp add`, and
+appends the delegation rules to `$CODEX_HOME/AGENTS.md` once. Re-running it is
+safe: it does not duplicate either.
+
+**The MCP entry points at the published copy, not at this checkout**, so the
+bridge keeps working when the checkout is on a branch that does not carry
+`tools/dsh-bridge/`. To update after changing `bridge.mjs`, re-run the installer.
 
 The equivalent manual entry is:
 

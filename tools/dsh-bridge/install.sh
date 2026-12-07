@@ -7,7 +7,11 @@
 set -euo pipefail
 
 WORKSPACE="${DSH_BRIDGE_WORKSPACE:-/home/tianxing/NDN/NDNSF}"
-BRIDGE="${WORKSPACE}/tools/dsh-bridge/bridge.mjs"
+SOURCE="${WORKSPACE}/tools/dsh-bridge/bridge.mjs"
+# Install outside the checkout: the MCP entry must keep working when the
+# checkout is on a branch that does not carry tools/dsh-bridge.
+TARGET_DIR="${DSH_BRIDGE_HOME:-${HOME}/.local/share/dsh-bridge}"
+BRIDGE="${TARGET_DIR}/bridge.mjs"
 CODEX_HOME="${CODEX_HOME:-${HOME}/.codex}"
 CONFIG="${CODEX_HOME}/config.toml"
 AGENTS="${CODEX_HOME}/AGENTS.md"
@@ -15,12 +19,16 @@ NODE_BIN="${NODE_BIN:-$(command -v node || true)}"
 
 fail() { printf 'install: %s\n' "$1" >&2; exit 1; }
 
-[ -f "${BRIDGE}" ] || fail "bridge not found at ${BRIDGE}"
+[ -f "${SOURCE}" ] || fail "bridge source not found at ${SOURCE}"
 [ -n "${NODE_BIN}" ] || fail 'node not found; set NODE_BIN'
 [ -d "${CODEX_HOME}" ] || fail "no codex home at ${CODEX_HOME}"
 command -v codex >/dev/null 2>&1 || fail 'codex not found on PATH'
 
-# 1. The bridge must answer the MCP handshake before we register it.
+# 1. Publish the bridge outside the checkout, then prove it answers MCP.
+mkdir -p "${TARGET_DIR}"
+install -m 0644 "${SOURCE}" "${BRIDGE}"
+
+# 1b. The installed copy must answer the MCP handshake before we register it.
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}' \
   | timeout 20 node "${BRIDGE}" 2>/dev/null | grep -q '"serverInfo"' \
   || fail 'bridge did not answer the MCP handshake'
