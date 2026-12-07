@@ -7,10 +7,10 @@
 // through `dsh --patch`, which layers over the profile without editing it.
 
 import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 
 const WORKSPACE = process.env.DSH_BRIDGE_WORKSPACE || '/home/tianxing/NDN/NDNSF';
@@ -127,25 +127,44 @@ async function worktreeSnapshot(cwd) {
   });
 }
 
-function insideWorkspace(dir) {
-  if (!dir) return WORKSPACE;
-  const resolved = dir.startsWith('/') ? dir : join(WORKSPACE, dir);
-  if (!(resolved === WORKSPACE || resolved.startsWith(WORKSPACE + '/'))) {
-    throw new Error('cwd must stay inside ' + WORKSPACE);
+async function insideWorkspace(dir) {
+  const root = await realpath(WORKSPACE);
+  if (!dir) return root;
+  // Normalize before comparing: a prefix test on the raw string lets
+  // "<workspace>/../../../etc" through, and it ignores symlinks.
+  const candidate = resolve(dir.startsWith('/') ? dir : join(root, dir));
+  let real;
+  try {
+    real = await realpath(candidate);
+  } catch {
+    throw new Error('cwd does not exist: ' + candidate);
   }
-  return resolved;
+  if (!(real === root || real.startsWith(root + sep))) {
+    throw new Error('cwd must stay inside ' + root);
+  }
+  return real;
 }
 
 async function runDelegated(prompt, cwd) {
   const scratch = await mkdtemp(join(tmpdir(), 'dsh-bridge-'));
-  const patchPath = join(scratch, 'model-patch.yml');
-  const before = await worktreeSnapshot(cwd);
-  const apiKey = await loadCredential(KEY_ENV);
-  const baseUrl = await providerBaseUrl();
-  if (!baseUrl) throw new Error(`cannot resolve ${PROVIDER} baseURL from profile ${SOURCE_PROFILE}`);
-  await writeFile(patchPath, renderPatch(baseUrl));
-
+  // Everything below can throw, so the cleanup has to start immediately —
+  // otherwise a missing provider URL or credential leaves the scratch behind.
   try {
+    const patchPath = join(scratch, 'model-patch.yml');
+    const before = await worktreeSnapshot(cwd);
+    const apiKey = await loadCredential(KEY_ENV);
+    const baseUrl = await providerBaseUrl();
+    if (!baseUrl) throw new Error(`cannot resolve ${PROVIDER} baseURL from profile ${SOURCE_PROFILE}`);
+    await writeFile(patchPath, renderPatch(baseUrl));
+
+    return await runHeadless({ patchPath, prompt, cwd, apiKey, before });
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+async function runHeadless({ patchPath, prompt, cwd, apiKey, before }) {
+  {
     return await new Promise((resolve, reject) => {
       // `dsh headless "<task>"` answers one task, prints the result, and exits.
       const child = spawn(
@@ -199,8 +218,6 @@ async function runDelegated(prompt, cwd) {
         ));
       });
     });
-  } finally {
-    await rm(scratch, { recursive: true, force: true });
   }
 }
 
@@ -239,7 +256,7 @@ async function main() {
         if (typeof args.prompt !== 'string' || !args.prompt.trim()) {
           throw new Error('prompt is required');
         }
-        const cwd = insideWorkspace(args.cwd);
+        const cwd = await insideWorkspace(args.cwd);
         const out = await runDelegated(args.prompt, cwd);
         reply(id, {
           content: [{ type: 'text', text: JSON.stringify(out) }],
