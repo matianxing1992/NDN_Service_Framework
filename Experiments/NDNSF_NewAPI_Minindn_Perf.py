@@ -1910,8 +1910,8 @@ def provider_ready_state(log_path, provider_id):
             r"Provider {} registered service /HELLO|Registered service handler for /HELLO".format(
                 re.escape(provider_id)), text)),
         "provider_permission_installed": bool(re.search(
-            r"Installed provider permission provider=/example/hello/provider/{}/HELLO service=/HELLO".format(
-                re.escape(provider_id)), text)),
+            (r"Installed provider permission provider=/example/hello/provider/{}/HELLO "
+             r"service=/(?:8=)?HELLO(?:\s|$)").format(re.escape(provider_id)), text)),
         "svs_initialized_or_subscribed": bool(re.search(
             r"Register NDNSF Messages in ndn-svs|SVS request subscription regex|"
             r"\^\(<>.*\)<NDNSF><REQUEST><1><HELLO>", text)),
