@@ -15,8 +15,6 @@
   "service_name": "/HELLO",
   "env": {
     "NDN_LOG": "ndn_service_framework.*=INFO",
-    "NDNSF_SVS_MAX_SUPPRESSION_MS": "1",
-    "NDNSF_SVS_PARALLEL_SYNC": "1",
-    "NDNSF_SVS_PARALLEL_PRODUCTION": "4"
+    "NDNSF_SVS_MAX_SUPPRESSION_MS": "1"
   }
 }

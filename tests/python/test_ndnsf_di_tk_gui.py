@@ -72,11 +72,12 @@ class TkGuiHelperTests(unittest.TestCase):
         self.assertEqual(default_env["NDNSF_SVS_PROTOCOL_VERSION"], "v3")
         self.assertNotIn("NDNSF_SVS_MAX_SUPPRESSION_MS", default_env)
 
-        rollback = NdnsfSvsEnvConfig(
-            protocol_version="V2", max_suppression_ms="1"
-        ).to_env()
+        rollback = NdnsfSvsEnvConfig.from_mapping({
+            "protocol_version": "V2", "max_suppression_ms": "1", "parallel_sync": True,
+        }).to_env()
         self.assertEqual(rollback["NDNSF_SVS_PROTOCOL_VERSION"], "v2")
         self.assertEqual(rollback["NDNSF_SVS_MAX_SUPPRESSION_MS"], "1")
+        self.assertNotIn("NDNSF_SVS_PARALLEL_SYNC", rollback)
         with self.assertRaisesRegex(ValueError, "v2 or v3"):
             NdnsfSvsEnvConfig(protocol_version="auto").to_env()
 
