@@ -700,18 +700,13 @@ signDataEcdsaPreferred(ndn::KeyChain& keyChain,
 void
 configureSvsPubSubOptionsFromEnvironment(ndn::svs::SVSPubSubOptions& options)
 {
-  // These are transport/resource bounds. They do not alter SVS suppression,
-  // retry, or selection semantics; the piggyback value is only a safety
-  // margin and oversized publications remain recoverable by name.
+  // Announce bounded mappings alongside the state vector. Publications are fetched by name.
+  options.useMappingPiggyback = true;
   const ndn::svs::SVSPubSubOptions libraryDefaults;
   const auto applicationBudget = options.maxApplicationParametersSize == libraryDefaults.maxApplicationParametersSize ?
       6144 : options.maxApplicationParametersSize;
-  const auto piggyBudget = options.maxPiggyDataSize == libraryDefaults.maxPiggyDataSize ?
-      4096 : options.maxPiggyDataSize;
   options.maxApplicationParametersSize = readSizeEnvironment(
     "NDNSF_SVS_MAX_APP_PARAMS_BYTES", applicationBudget);
-  options.maxPiggyDataSize = readSizeEnvironment(
-    "NDNSF_SVS_MAX_PIGGYDATA_BYTES", piggyBudget);
   // Interactive ACK collection cannot recover a lost final announcement by
   // waiting for the library's 30-second refresh. Configure the first timer at
   // construction; preserve explicit options and the existing environment knob.
