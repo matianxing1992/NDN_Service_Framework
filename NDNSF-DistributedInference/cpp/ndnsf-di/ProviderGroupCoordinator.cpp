@@ -13,7 +13,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <iterator>
 #include <limits>
 #include <set>
 #include <sstream>
@@ -42,18 +41,22 @@ findMemberByRank(const GroupCapabilityV1& capability, const std::string& produce
 }
 
 std::string
+canonicalExactMemberDataName(const ndn::Name& producer, const ndn::Name& name)
+{
+  if (producer.empty() || name.size() <= producer.size() ||
+      !producer.isPrefixOf(name) || name.wireEncode().size() > 1024)
+    throw std::invalid_argument("tensor Data name is outside its complete Producer");
+  return name.toUri(ndn::name::UriFormat::CANONICAL);
+}
+
+std::string
 explicitMemberDataName(const GroupCapabilityV1& capability,
                        const std::string& producerRank, const std::string& value)
 {
   const auto* member = findMemberByRank(capability, producerRank);
   if (member == nullptr || value.empty())
     throw std::invalid_argument("explicit member tensor Data name is required");
-  const ndn::Name producer(member->provider);
-  const ndn::Name name(value);
-  if (producer.empty() || name.size() <= producer.size() ||
-      !producer.isPrefixOf(name) || name.wireEncode().size() > 1024)
-    throw std::invalid_argument("tensor Data name is outside its complete Producer");
-  return name.toUri(ndn::name::UriFormat::CANONICAL);
+  return canonicalExactMemberDataName(ndn::Name(member->provider), ndn::Name(value));
 }
 
 /** Comparison-only clear tensor transport requires both the acknowledged
@@ -1489,6 +1492,33 @@ ProviderGroupCoordinator::sealOperation(
   std::uint64_t createdAtMs,
   const std::vector<std::string>& exactDataNames)
 {
+  if (exactDataNames.empty() || exactDataNames.size() != plaintextSegments.size()) {
+    throw std::invalid_argument(
+      "exact NDNSF_DATA_V1 name count does not match segment count");
+  }
+  std::vector<ndn::Name> names;
+  names.reserve(exactDataNames.size());
+  for (const auto& name : exactDataNames) {
+    if (name.empty())
+      throw std::invalid_argument("explicit member tensor Data name is required");
+    names.emplace_back(name);
+  }
+  return sealOperationWithNames(operation, producerRank, sourceLayoutDigest,
+                                targetLayoutDigest, tensorDigest,
+                                plaintextSegments, createdAtMs, names);
+}
+
+SealedCollectiveOperationV1
+ProviderGroupCoordinator::sealOperationWithNames(
+  const GroupOperationV1& operation,
+  const std::string& producerRank,
+  const std::string& sourceLayoutDigest,
+  const std::string& targetLayoutDigest,
+  const std::string& tensorDigest,
+  const std::vector<ProviderGroupBytes>& plaintextSegments,
+  std::uint64_t createdAtMs,
+  const std::vector<ndn::Name>& exactDataNames)
+{
   const auto statistics = m_options.workStatistics.lock();
   NativeWorkScope operationWork(statistics, "tensor-operation-seal", NativeWorkKind::LOCAL);
   NativeWorkScope contextWork(statistics, "tensor-seal-context", NativeWorkKind::LOCAL);
@@ -1497,12 +1527,17 @@ ProviderGroupCoordinator::sealOperation(
       "exact NDNSF_DATA_V1 name count does not match segment count");
   }
   findOperation(operation.operationIndex);
+  const auto* member = findMemberByRank(m_capability, producerRank);
+  if (member == nullptr)
+    throw std::invalid_argument("explicit member tensor Data name is required");
+  const ndn::Name producer(member->provider);
   std::vector<std::string> names;
   names.reserve(exactDataNames.size());
-  // Each spelling is already canonical, and names keeps its storage throughout this call.
+  // Canonical URIs keep the wire field stable and make equivalent spellings
+  // compare equal; names keeps its storage throughout this call.
   std::set<std::string_view> uniqueNames;
   for (const auto& name : exactDataNames) {
-    names.push_back(explicitMemberDataName(m_capability, producerRank, name));
+    names.push_back(canonicalExactMemberDataName(producer, name));
     if (!uniqueNames.insert(names.back()).second)
       throw std::invalid_argument("member tensor Data names repeat a segment");
   }
@@ -1513,9 +1548,10 @@ ProviderGroupCoordinator::sealOperation(
   // it rather than silently downgrading only part of the operation.
   bool plaintextMode = false;
   if (ndn_service_framework::nativeInsecurePerfOnlyEnabled()) {
-    plaintextMode = diTensorPlaintextAllowed(m_capability, producerRank, names.front());
-    for (auto name = std::next(names.begin()); name != names.end(); ++name) {
-      if (diTensorPlaintextAllowed(m_capability, producerRank, *name) != plaintextMode)
+    using ndn_service_framework::nativeInsecurePerfOnlyDiTensorData;
+    plaintextMode = nativeInsecurePerfOnlyDiTensorData(exactDataNames.front(), producer);
+    for (std::size_t index = 1; index < exactDataNames.size(); ++index) {
+      if (nativeInsecurePerfOnlyDiTensorData(exactDataNames[index], producer) != plaintextMode)
         throw std::invalid_argument(
           "NDNSF_DATA_V1 operation mixes DI tensor protection modes");
     }

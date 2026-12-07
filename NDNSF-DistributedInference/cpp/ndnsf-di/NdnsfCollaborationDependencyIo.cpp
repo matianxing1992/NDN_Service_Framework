@@ -2542,17 +2542,13 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
         else accountOriginals();
       });
       std::vector<ndn::Name> exactSegmentNames;
-      std::vector<std::string> exactNames;
       exactSegmentNames.reserve(chunks.size());
-      exactNames.reserve(chunks.size());
       for (std::size_t index = 0; index < chunks.size(); ++index) {
         exactSegmentNames.push_back(
           exactTensorSegmentName(edge, index, validatedNames.plannedName));
-        exactNames.push_back(
-          exactSegmentNames.back().toUri(ndn::name::UriFormat::CANONICAL));
       }
       const auto createdAtMs = nowEpochMs();
-      const auto sealed = m_groupCoordinator->sealOperation(
+      const auto sealed = m_groupCoordinator->sealOperationWithNames(
         operation,
         producerRank,
         edge.collectiveSourceLayoutDigest,
@@ -2560,7 +2556,7 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
         edge.tensorDigest,
         chunks,
         createdAtMs,
-        exactNames);
+        exactSegmentNames);
 
       NativeWorkScope encodeWork(m_workStatistics, "tensor-segment-encode", NativeWorkKind::LOCAL);
       auto encodedSegments = ProviderGroupCoordinator::encodeSegmentsCompact(sealed);

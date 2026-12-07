@@ -3,6 +3,8 @@
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NdnsfCollectiveControl.hpp"
 
+#include <ndn-cxx/name.hpp>
+
 #include <chrono>
 #include <atomic>
 #include <cstddef>
@@ -255,6 +257,21 @@ public:
                 const std::vector<ProviderGroupBytes>& plaintextSegments,
                 std::uint64_t createdAtMs,
                 const std::vector<std::string>& exactDataNames = {});
+
+  /**
+   * Seal using exact Data names already parsed for wire publication. Each name
+   * is checked against the complete Producer and canonicalized before sealing;
+   * this avoids reparsing the names at the publication boundary.
+   */
+  SealedCollectiveOperationV1
+  sealOperationWithNames(const GroupOperationV1& operation,
+                         const std::string& producerRank,
+                         const std::string& sourceLayoutDigest,
+                         const std::string& targetLayoutDigest,
+                         const std::string& tensorDigest,
+                         const std::vector<ProviderGroupBytes>& plaintextSegments,
+                         std::uint64_t createdAtMs,
+                         const std::vector<ndn::Name>& exactDataNames);
 
   ProviderGroupBytes
   signTensorObjectManifest(const ProviderGroupBytes& signingBytes) const;

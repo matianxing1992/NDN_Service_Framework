@@ -734,6 +734,46 @@ BOOST_AUTO_TEST_CASE(ExplicitMemberReferencesRejectMissingForeignAndRankAliasesB
     [](const auto& error) {
       return std::string(error.what()).find("repeat a segment") != std::string::npos;
     });
+  const std::vector<ndn::Name> typedNames{
+    ndn::Name("/provider/P0/crypto-fixture/seg=0"),
+    ndn::Name("/provider/P0/crypto-fixture/seg=1")};
+  const std::vector<std::string> typedUris{
+    typedNames[0].toUri(ndn::name::UriFormat::CANONICAL),
+    typedNames[1].toUri(ndn::name::UriFormat::CANONICAL)};
+  const std::vector<ProviderGroupBytes> typedSegments{{'x'}, {'y'}};
+  const auto typed = producer.sealOperationWithNames(operation, "0", "src", "dst", "tensor",
+                                                     typedSegments, 100, typedNames);
+  const auto stringNamed = producer.sealOperation(operation, "0", "src", "dst", "tensor",
+                                                  typedSegments, 100, typedUris);
+  BOOST_CHECK(ProviderGroupCoordinator::encodeSegmentsCompact(typed) ==
+              ProviderGroupCoordinator::encodeSegmentsCompact(stringNamed));
+  BOOST_REQUIRE_EQUAL(typed.segments.size(), typedNames.size());
+  for (std::size_t index = 0; index < typedNames.size(); ++index) {
+    BOOST_CHECK_EQUAL(typed.segments[index].dataName, typedUris[index]);
+    BOOST_CHECK_EQUAL(stringNamed.segments[index].dataName, typedUris[index]);
+  }
+  const std::vector<ndn::Name> foreignTyped{ndn::Name("/foreign/crypto-fixture/seg=0")};
+  BOOST_CHECK_THROW(producer.sealOperationWithNames(operation, "0", "src", "dst", "tensor",
+                                                    plaintext, 100, foreignTyped),
+                    std::invalid_argument);
+  const std::vector<ndn::Name> duplicateTyped{typedNames.front(), ndn::Name(typedUris.front())};
+  BOOST_CHECK_THROW(producer.sealOperationWithNames(operation, "0", "src", "dst", "tensor",
+                                                    typedSegments, 100, duplicateTyped),
+                    std::invalid_argument);
+  const std::vector<ndn::Name> ownPrefixOnly{ndn::Name("/provider/P0")};
+  BOOST_CHECK_THROW(producer.sealOperationWithNames(operation, "0", "src", "dst", "tensor",
+                                                    plaintext, 100, ownPrefixOnly),
+                    std::invalid_argument);
+  ndn::Name oversized("/provider/P0");
+  const std::vector<std::uint8_t> oversizedComponent(1024, 'a');
+  oversized.append(ndn::name::Component(ndn::tlv::GenericNameComponent,
+                                        oversizedComponent.begin(),
+                                        oversizedComponent.end()));
+  BOOST_CHECK_GT(oversized.wireEncode().size(), 1024U);
+  const std::vector<ndn::Name> oversizedTyped{oversized};
+  BOOST_CHECK_THROW(producer.sealOperationWithNames(operation, "0", "src", "dst", "tensor",
+                                                    plaintext, 100, oversizedTyped),
+                    std::invalid_argument);
   BOOST_CHECK_THROW(ProviderGroupCoordinator::makeDataName(capability, CollectiveOperationManifestV1{}, 0),
                     std::invalid_argument);
   const auto sealed = producer.sealOperation(operation, "0", "src", "dst", "tensor", plaintext, 100, names);
