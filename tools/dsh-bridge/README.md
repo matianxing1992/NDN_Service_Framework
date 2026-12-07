@@ -78,13 +78,34 @@ tool_timeout_sec = 1800
 | Check | Result |
 | --- | --- |
 | overlay applied to `agent-default-model` | `open-design/deepseek-v4.1-flash` |
-| direct MCP `tools/call` | returned the delegated text, `exitCode: 0` |
+| direct MCP `tools/call` | returns the delegated text, `exitCode: 0` |
 | `codex mcp list` | `ndnsf_dsh` enabled |
-| `codex exec --approve-for-me` | returned the delegated text end to end |
+| `codex exec --approve-for-me` | completes the round trip |
+| reads a file in the workspace | correct first heading returned |
+| writes a file in the workspace | file appears |
+| precise code edit | one line changed, nothing else |
+| absolute-path cwd escape | rejected after `resolve` + `realpath` |
+| relative-path cwd escape | rejected |
+| valid subdirectory cwd | accepted |
+| timeout | child killed at the configured limit |
+| scratch directory | none left behind over three runs |
+| concurrent delegations | independent results, no cross-talk |
+| fresh install | works after deleting the published copy and the MCP entry |
+| re-run installer | no duplicate MCP entry or rule block |
+| `--check` | exits 0 when in sync, 1 on drift |
 
-The delegated session does not see the caller's conversation, so the prompt must
-be self-contained. Review its diff yourself; its own success claim is not
-evidence.
+## Judging a delegated result
+
+The session cannot see the caller's conversation, so the prompt must be
+self-contained. Its own success claim is not evidence: asked once to write
+`/tmp/x`, it answered `DONE` while the file never appeared.
+
+Check, in this order:
+
+1. `worktreeChanged` — `false` means it changed nothing, whatever it said.
+2. `worktreeStatus` — the actual paths it touched.
+3. `git diff` — read it yourself.
+4. The build and the checks you planned — run them yourself.
 
 ## Known limits (from a delegated review)
 
