@@ -312,27 +312,27 @@ classifyQwenTpFullKEntries(const onnx::ModelProto& model, std::uint64_t layers);
  * outside it. Nothing is inferred from names; the boundary is computed from the
  * node set.
  *
- * The source model is moved, not copied: the frozen export carries a
- * multi-gigabyte external initializer set, and copying it once per entry is the
- * per-entry memory blowup the allocation rules forbid.
+ * The source model is left untouched: only the initializers the entry references
+ * are copied into the result. The frozen export carries a multi-gigabyte external
+ * initializer set, so copying the whole source once per entry is the per-entry
+ * memory blowup the allocation rules forbid.
  *
- * @param source       Parsed source model, consumed.
+ * @param source       Parsed source model, read-only.
  * @param entry        Entry whose nodes to keep.
  * @param entryId      Identifier used for the entry's graph name and digest.
  * @returns A self-contained model for this entry.
  * @throws std::invalid_argument when the entry names no node of the source.
  */
 onnx::ModelProto
-extractQwenTpEntryModel(onnx::ModelProto& source, const QwenTpEntryNodes& entry,
+extractQwenTpEntryModel(const onnx::ModelProto& source, const QwenTpEntryNodes& entry,
                         const std::string& entryId);
 
 /** The boundary an entry would have, computed without extracting it.
  *
- * Extraction consumes the source (initializers are moved, not copied), so a caller that needs the
- * entry's inputs and outputs *before* deciding what to extract -- the native assembly worker needs
- * them in its certified recipe -- cannot get them from an extracted model. This computes the same
- * boundary from a read-only source and the same classification result, so the two agree by
- * construction and a case asserts that they do.
+ * A caller that needs the entry's inputs and outputs *before* deciding what to extract -- the
+ * native assembly worker needs them in its certified recipe -- cannot get them from an extracted
+ * model. This computes the same boundary from a read-only source and the same classification
+ * result, so the two agree by construction and a case asserts that they do.
  *
  * @param source Parsed source graph, left untouched.
  * @param entry  Entry whose nodes are owned.
@@ -580,7 +580,7 @@ struct QwenTpAssemblyShards
  * @param root       Assembly root; it must already exist.
  * @param unitId     Unit that owns the entry.
  * @param entry      Classified node set.
- * @param source     Parsed source model, consumed.
+ * @param source     Parsed source model, left untouched.
  * @param graphName  File name for this entry, without directory components.
  * @returns The entry's contract, including the relative path and digest.
  * @throws std::invalid_argument when the name is not a plain file name, which is
@@ -588,7 +588,7 @@ struct QwenTpAssemblyShards
  */
 QwenTpEntryContract
 writeQwenTpEntry(const std::filesystem::path& root, const std::string& unitId,
-                 const QwenTpEntryNodes& entry, onnx::ModelProto& source,
+                 const QwenTpEntryNodes& entry, const onnx::ModelProto& source,
                  const std::string& graphName,
                  const QwenTpAssemblyShards* shards = nullptr);
 
@@ -599,6 +599,9 @@ writeQwenTpEntry(const std::filesystem::path& root, const std::string& unitId,
  * one function is deliberate. Splitting it would let a caller assemble part of a
  * table and hand the runner a unit whose entries disagree about which graph they
  * came from.
+ *
+ * The graph is parsed once and used read-only for classification and every
+ * extraction, so assembly does not rebuild the whole protobuf per entry.
  *
  * All entries are written under `root`, named from the unit id and entry kind, so
  * a unit's files are identifiable without opening them.

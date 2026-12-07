@@ -5467,6 +5467,8 @@ BOOST_AUTO_TEST_CASE(ExtractedEntryGraphIsSelfContainedAndLoadable)
   for (const auto& name : carried)
     BOOST_CHECK(referenced.count(name) != 0);
   BOOST_CHECK(!carried.empty());
+  const auto repeated = qwen::extractQwenTpEntryModel(model, layer0Attn, "S0R0/ATTN/0");
+  BOOST_CHECK(repeated.SerializeAsString() == extracted.SerializeAsString());
 
   // ORT must accept the extracted graph. The production shape keeps the
   // initializers external and shared, because C3 requires each entry to take only

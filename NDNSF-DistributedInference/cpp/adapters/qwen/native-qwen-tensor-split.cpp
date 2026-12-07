@@ -1777,7 +1777,7 @@ describeQwenTpEntryBoundary(const onnx::ModelProto& source, const QwenTpEntryNod
 }
 
 onnx::ModelProto
-extractQwenTpEntryModel(onnx::ModelProto& source, const QwenTpEntryNodes& entry,
+extractQwenTpEntryModel(const onnx::ModelProto& source, const QwenTpEntryNodes& entry,
                         const std::string& entryId)
 {
   if (entryId.empty() || entry.nodeIndices.empty()) {
@@ -1849,16 +1849,10 @@ extractQwenTpEntryModel(onnx::ModelProto& source, const QwenTpEntryNodes& entry,
   for (const auto index : owned)
     *out->add_node() = graph.node(static_cast<int>(index));
 
-  // An initializer the entry references is shared, immutable data: move it
-  // rather than copy it, because the frozen export's initializer set is
-  // gigabytes and a per-entry copy is exactly the blowup the rules forbid.
-  std::set<std::string> moved;
-  for (int i = 0; i < graph.initializer_size(); ++i) {
-    const auto& name = graph.initializer(i).name();
-    if (referenced.count(name) == 0) continue;
-    auto* target = out->add_initializer();
-    target->Swap(source.mutable_graph()->mutable_initializer(i));
-    moved.insert(name);
+  // Copy only the referenced initializers. External payloads keep their file ranges.
+  for (const auto& initializer : graph.initializer()) {
+    if (referenced.count(initializer.name()) != 0)
+      *out->add_initializer() = initializer;
   }
   for (const auto& value : graph.value_info())
     if (referenced.count(value.name()) != 0)
@@ -1886,7 +1880,6 @@ extractQwenTpEntryModel(onnx::ModelProto& source, const QwenTpEntryNodes& entry,
       return false;
     }();
     if (producedInside) continue;
-    if (moved.count(name) != 0) continue;
     if (initializerNames.count(name) != 0) continue;
     const auto* value = findValue(name);
     if (value == nullptr) {
@@ -1969,20 +1962,23 @@ assembleQwenTpEntryTable(const std::filesystem::path& root, const std::string& u
   }
   if (layerEnd > layers || layerBegin >= layerEnd)
     throw std::invalid_argument("tensor-parallel stage window is outside the model");
-  // The source is parsed once per stack. Extraction consumes the model, and
-  // re-parsing the frozen export for every entry would be ~59 full protobuf
-  // builds of a 918 MB initializer set.
-  onnx::ModelProto probe;
-  if (!probe.ParseFromString(std::string(graphBytes.begin(), graphBytes.end()))) {
+  if (graphBytes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+    throw std::runtime_error(
+      "tensor-parallel entry assembly source exceeds the protobuf parse limit");
+  }
+  onnx::ModelProto parsed;
+  if (!parsed.ParseFromArray(graphBytes.data(), static_cast<int>(graphBytes.size()))) {
     throw std::runtime_error("tensor-parallel entry assembly could not parse the source graph");
   }
+  // One read-only parsed model serves classification and every entry extraction.
+  const auto& source = parsed;
   // Graph-aware classification, so a constant-derived node follows its consumer
   // instead of being filed under INIT by name.
   const bool fullK = !shards.fullKRankRanges.empty();
   if (fullK && (layerBegin != 0 || layerEnd != layers))
     throw std::invalid_argument("full-K Qwen assembly requires a whole-model tensor stage");
-  auto classified = fullK ? classifyQwenTpFullKEntries(probe, layers)
-                          : classifyQwenRegionNodes(probe, layers, layerBegin, layerEnd);
+  auto classified = fullK ? classifyQwenTpFullKEntries(source, layers)
+                          : classifyQwenRegionNodes(source, layers, layerBegin, layerEnd);
   // Select before writing or charging the budget. A complete source is accepted too,
   // but a window never emits files or consumes another stage's assembly allowance.
   classified.erase(std::remove_if(classified.begin(), classified.end(),
@@ -1994,7 +1990,7 @@ assembleQwenTpEntryTable(const std::filesystem::path& root, const std::string& u
       [] (const auto& entry) { return entry.kind == "INIT"; });
     if (init == classified.end())
       throw std::invalid_argument("shared Qwen embedding requires a peer INIT entry");
-    const auto gather = findQwenInitEmbeddingGather(probe.graph(), init->nodeIndices);
+    const auto gather = findQwenInitEmbeddingGather(source.graph(), init->nodeIndices);
     if (!gather)
       throw std::invalid_argument("sealed shared Qwen embedding disagrees with source INIT");
     init->nodeIndices.erase(std::find(init->nodeIndices.begin(), init->nodeIndices.end(), *gather));
@@ -2022,15 +2018,7 @@ assembleQwenTpEntryTable(const std::filesystem::path& root, const std::string& u
   };
   std::vector<QwenTpEntryContract> table;
   table.reserve(classified.size());
-  // Extraction moves initializers out of the source, so each entry needs its own
-  // parsed copy. The copy shares no bytes with the caller's buffer, which also
-  // means a failure half-way cannot leave the caller's graph partially consumed.
   for (const auto& entry : classified) {
-    onnx::ModelProto source;
-    if (!source.ParseFromString(std::string(graphBytes.begin(), graphBytes.end()))) {
-      throw std::runtime_error(
-        "tensor-parallel entry assembly could not re-parse the source graph");
-    }
     const auto fileName = sanitizeEntryFileName(unitId) + "-" +
       sanitizeEntryFileName(entry.kind) + "-" + std::to_string(entry.layer) +
       (shards.omitInitEmbedding && entry.kind == "INIT" ? "-without-embedding.onnx" : ".onnx");
@@ -2039,7 +2027,18 @@ assembleQwenTpEntryTable(const std::filesystem::path& root, const std::string& u
       shards.enabled() || shards.omitInitEmbedding || shards.fuseCudaHeadTranspose ?
         &shards : nullptr);
     // The written file is what the rank will load, so the budget is charged against its size.
-    assembledBytes += readEntryFile(root / contract.relativeGraphPath).size();
+    // `writeQwenTpEntry` already verified the bytes it wrote, so file_size is enough here.
+    const auto entryPath = root / contract.relativeGraphPath;
+    std::error_code sizeError;
+    const auto writtenBytes = std::filesystem::file_size(entryPath, sizeError);
+    if (sizeError) {
+      throw std::runtime_error("tensor-parallel entry file is unreadable: " +
+                               entryPath.string() + ": " + sizeError.message());
+    }
+    if (writtenBytes > std::numeric_limits<std::uint64_t>::max() - assembledBytes) {
+      throw std::runtime_error("tensor-parallel assembled-byte count overflowed");
+    }
+    assembledBytes += static_cast<std::uint64_t>(writtenBytes);
     checkBudget(assembledBytes);
     table.push_back(std::move(contract));
   }
@@ -5039,7 +5038,7 @@ finalizeQwenTpEntry(const std::filesystem::path& root, const std::string& unitId
 
 QwenTpEntryContract
 writeQwenTpEntry(const std::filesystem::path& root, const std::string& unitId,
-                 const QwenTpEntryNodes& entry, onnx::ModelProto& source,
+                 const QwenTpEntryNodes& entry, const onnx::ModelProto& source,
                  const std::string& graphName,
                  const QwenTpAssemblyShards* shards)
 {
