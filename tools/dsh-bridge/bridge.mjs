@@ -90,6 +90,19 @@ async function providerBaseUrl() {
   return '';
 }
 
+/**
+ * The delegated session follows the prompt literally: asked to "write /tmp/x
+ * then reply DONE" it answered DONE with no file. Appending an explicit
+ * verification clause makes an unverified claim visibly wrong instead.
+ */
+function withVerificationClause(prompt) {
+  if (/\bverify\b/i.test(prompt)) return prompt;
+  return `${prompt.trim()}\n\n` +
+    'Before you answer: verify that what you were asked to change actually ' +
+    'changed (re-read the file, or re-run the command). If you could not ' +
+    'verify it, say what failed instead of reporting success.';
+}
+
 /** The overlay that makes the headless profile able to reach the chosen model. */
 function renderPatch(baseUrl) {
   return [
@@ -169,7 +182,7 @@ async function runHeadless({ patchPath, prompt, cwd, apiKey, before }) {
       // `dsh headless "<task>"` answers one task, prints the result, and exits.
       const child = spawn(
         DSH_BIN,
-        ['headless', '--patch', patchPath, prompt],
+        ['headless', '--patch', patchPath, withVerificationClause(prompt)],
         {
           cwd,
           env: {

@@ -101,16 +101,24 @@ tool_timeout_sec = 1800
 The session cannot see the caller's conversation, so the prompt must be
 self-contained.
 
-**It answers the prompt you wrote, not the one you meant.** Told "write
-/tmp/x, then reply DONE" it replied `DONE` while the file never appeared. The
-same task with "do not claim success unless you verified the file exists"
-produced an honest `FAILED_WITH_REASON` naming the missing path. Phrase the
-prompt so a careless answer is visibly wrong, and still check:
+**It answers the prompt you wrote, not the one you meant.** Told "write /tmp/x,
+then reply DONE" it replied `DONE` while the file never appeared; adding "do not
+claim success unless you verified" made it report the failure instead. The bridge
+therefore appends a verification clause to every prompt that does not already
+mention verifying. Phrase the task so a careless answer is visibly wrong, and
+still check:
 
 1. `worktreeChanged` — `false` means it changed nothing, whatever it said.
 2. `worktreeStatus` — the actual paths it touched.
 3. `git diff` — read it yourself.
 4. The build and the checks you planned — run them yourself.
+
+## Two /tmp layers
+
+The delegated session's `bash` tool runs inside a bwrap namespace where `/tmp`
+is a fresh tmpfs per command, while its file tools reach the host `/tmp`. A file
+written with the file tool persists on the host yet is invisible to `bash -c
+"cat /tmp/..."` in the same session. Do not read this as a write failure.
 
 ## Known limits (from a delegated review)
 
