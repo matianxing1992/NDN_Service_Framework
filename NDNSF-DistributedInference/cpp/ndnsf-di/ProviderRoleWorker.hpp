@@ -24,6 +24,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <variant>
 #include <vector>
 
@@ -437,6 +438,7 @@ private:
       std::map<std::string, std::vector<std::size_t>> inputsByStep;
       std::map<std::string, std::vector<std::size_t>> outputsByStep;
       std::unordered_map<std::string, std::size_t> inputTimingIndexByScope;
+      std::unordered_set<std::string> stateOutputNameSet;
     };
     // Built from the admitted role once, then moved with it across waits.
     std::optional<SealedStepIndex> sealedStepIndex;
@@ -467,6 +469,9 @@ private:
     std::size_t resumeStepIndex = 0;
     std::optional<std::size_t> lastSampledSumStep;
     bool inputsBound = false;
+    // Cached immutable RoleExecutionContext for sealed-step resumes (never used when
+    // captureBackendTensors captures a local result reference).
+    std::optional<RoleExecutionContext> boundStepContext;
   };
 
   /** One suspended step, waiting for the single contribution it needs. */
@@ -606,6 +611,19 @@ private:
    */
   std::optional<ProviderRoleResult>
   runSealedSteps(const RoleExecutionContext& ctx, WorkItem& item);
+
+  void
+  runSealedInterval(WorkItem& item, const NativeStepInterval& interval,
+                    const RoleExecutionContext& ctx,
+                    const std::map<std::string, TensorBundle>& firstInputs,
+                    const std::function<void(std::size_t, const DependencyEdge&)>& prefetchNext,
+                    bool runtimeTimingEnabled);
+
+  /** Publish an exact step partial through the role's admitted dependency transport. */
+  void
+  publishSealedStepOutput(WorkItem& item, const DependencyEdge& edge, const TensorBundle& bundle,
+                          std::chrono::steady_clock::time_point stepOutputReadyAt,
+                          bool runtimeTimingEnabled);
 
   std::map<std::string, TensorBundle>
   getCachedOutputs(const std::string& key);

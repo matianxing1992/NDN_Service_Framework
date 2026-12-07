@@ -1,0 +1,154 @@
+{
+ "schema": "ndnsf-experiment-local-profile-v1",
+ "id": "qwen3-4b-pp2-local",
+ "assetRecipe": {
+  "path": "recipe.json",
+  "bytes": 4232,
+  "sha256": "d579f977ce36268ceabb010a4ef1d37c2bd6dc23fe6eef37e2c88917f0f6f088"
+ },
+ "catalog": {
+  "path": "catalog.json",
+  "bytes": 23358,
+  "sha256": "720dee4fbbadc33c0910faab238f1fe150c844577ecdd4196bdcba4222c587e5"
+ },
+ "generationOptions": {
+  "path": "generation-options.json",
+  "bytes": 7333,
+  "sha256": "dc9142de11c7506e011e154b7a0aa11c2b70211431cc39cbc9ae8e3c61f28747"
+ },
+ "model": {
+  "family": "qwen",
+  "name": "/Model/Qwen3/4B",
+  "precision": "float16",
+  "quantization": "weight_only_int4",
+  "repository": "Qwen/Qwen3-4B",
+  "revision": "ca652ef636e8b121ff4a1607c37ab578cb866987"
+ },
+ "budgets": {
+  "artifactCacheMaxMiB": 11264,
+  "bootstrapMs": 1800000,
+  "conversationRetentionMs": 3600000,
+  "journalBytes": 67108864,
+  "largeDataImsLimit": 141893,
+  "maxPreparedBytes": 13958643712,
+  "noProgressMs": 600000,
+  "permissionWaitMs": 120000,
+  "publicationMarginBytes": 16777216,
+  "requestTimeoutMs": 900000,
+  "storageBytes": 19327352832
+ },
+ "canonicalGraphIdentity": "sha256:fef6881fe336f0f77facbbb5ef01e46ad4e3bdc8022fff62b54b956b7baf1ee9",
+ "requestIdentities": {
+  "adapterComposition": "sha256:48c0771d0af27bc38470507ac7bf95934f024d256c39f1c35151ffb7aac38684",
+  "inputLayout": "sha256:6f0bbde1e819b7efb279b9260a5748a32215df92315e31d1ac6d5176c92f9293",
+  "taskDescriptor": "sha256:106f6f837af9ec755f99c8384ed1e7ffb42522e9ab3a750583efcb414eab8204"
+ },
+ "platform": {
+  "kind": "minindn",
+  "topology": {
+   "path": "topology.conf",
+   "bytes": 74,
+   "sha256": "75d6c7e1b346cb9d16b7664878aac1e9b914de870c1902e79e85d7b5de362726"
+  }
+ },
+ "providers": [
+  {
+   "roles": [
+    "/LLM/Pipeline/Stage/0"
+   ],
+   "node": "control",
+   "gpu_devices": []
+  },
+  {
+   "roles": [
+    "/LLM/Pipeline/Stage/1"
+   ],
+   "node": "worker",
+   "gpu_devices": []
+  }
+ ],
+ "plannerKind": "onnx-dag",
+ "fixture": {
+  "turns": [
+   {
+    "input_tokens": [
+     151644,
+     872,
+     198,
+     840,
+     20772,
+     1246,
+     40459,
+     2885,
+     59463,
+     70671,
+     2213,
+     553,
+     829,
+     323,
+     87856,
+     32628,
+     1573,
+     11560,
+     20579,
+     14507,
+     3941,
+     13417,
+     13,
+     151645,
+     198,
+     151644,
+     77091,
+     198,
+     151667,
+     271,
+     151668,
+     271
+    ],
+    "generation": {
+     "useCache": true,
+     "maxNewTokens": 24
+    }
+   },
+   {
+    "input_tokens": [
+     151644,
+     872,
+     198,
+     840,
+     20772,
+     1246,
+     4237,
+     44378,
+     7337,
+     9289,
+     77087,
+     916,
+     40459,
+     2885,
+     59463,
+     323,
+     16184,
+     279,
+     1790,
+     3950,
+     13,
+     151645,
+     198,
+     151644,
+     77091,
+     198,
+     151667,
+     271,
+     151668,
+     271
+    ],
+    "generation": {
+     "useCache": true,
+     "maxNewTokens": 24
+    }
+   }
+  ],
+  "tensor_name": "input_ids"
+ }
+}

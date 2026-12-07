@@ -313,6 +313,27 @@ sumTensorBundleViews(const std::string& outputScope,
                      const std::vector<std::vector<NamedTensorView>>& contributions,
                      const std::shared_ptr<NativeWorkStatistics>& workStatistics = {});
 
+/** Sum one tensor per contribution directly into caller-owned output bytes.
+ *
+ * `contributions` must be nonempty and every contribution must hold exactly one
+ * tensor. All tensors are validated before any output byte is written: the dtype
+ * must be float32 or float16, the name, dtype, shape and payload size must agree
+ * across contributions, and `output.size()` must equal the payload size. The
+ * addition order is the sealed contribution order. Float16 addends are widened to
+ * float and rounded to binary16 once; a singleton contribution is copied
+ * unchanged. Loads and stores are unaligned-safe.
+ *
+ * `output` is a separate borrowed destination (for example an ORT exchange
+ * output). It must not overlap any contribution payload; the caller keeps both
+ * buffers alive and unchanged for the duration of this synchronous call. No
+ * tensor payload is allocated for the sum, and no reference is retained.
+ */
+void
+sumSingleTensorBundleViewsInto(
+  const std::vector<std::vector<NamedTensorView>>& contributions,
+  ndn::span<std::uint8_t> output,
+  const std::shared_ptr<NativeWorkStatistics>& workStatistics = {});
+
 const NamedTensor&
 findTensor(const std::vector<NamedTensor>& tensors, const std::string& name);
 
@@ -353,6 +374,11 @@ extractGenerationEpochLineage(const TensorBundle& bundle);
 
 TensorBundle
 stripGenerationEpochLineage(const TensorBundle& bundle);
+
+/** Remove generation lineage from a moved wire bundle without copying or re-encoding
+ *  its remaining tensor payloads; views borrow an immutable shared owner of the wire bytes. */
+TensorBundle
+stripGenerationEpochLineageZeroCopy(TensorBundle&& bundle);
 
 /** Apply adapter-certified GATHER/SCATTER/RESHARD transitions to role inputs. */
 std::map<std::string, TensorBundle>

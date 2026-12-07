@@ -213,6 +213,21 @@ ProtectedRuntime::ProtectedRuntime(ProtectedRuntimeBindingV1 expectedBinding,
   , m_grantConfig(std::move(grantConfig))
 {
   m_binding.validate();
+  if (m_binding.compactDataflow && m_binding.compactDataflow->endpointRange &&
+      m_binding.compactDataflow->endpointRange->operationStride > 0) {
+    const auto& flow = *m_binding.compactDataflow;
+    const auto stride = flow.endpointRange->operationStride;
+    for (std::size_t i = 0; i < flow.mayPublish.size(); ++i) {
+      if (flow.mayPublish[i].sourceKind == "ROLE") {
+        m_compactPublishByRemainder[flow.mayPublish[i].round % stride].push_back(i);
+      }
+    }
+    for (std::size_t i = 0; i < flow.mustFetch.size(); ++i) {
+      if (flow.mustFetch[i].sourceKind == "ROLE") {
+        m_compactFetchByRemainder[flow.mustFetch[i].round % stride].push_back(i);
+      }
+    }
+  }
 }
 
 ProtectedRuntime::~ProtectedRuntime()
@@ -469,18 +484,40 @@ ProtectedRuntime::authorizeDataflow(ProtectedDataflowDirection direction,
     const auto& range = *flow.endpointRange;
     const auto& bases = direction == ProtectedDataflowDirection::Publish
       ? flow.mayPublish : flow.mustFetch;
+    const auto& indexByRem = direction == ProtectedDataflowDirection::Publish
+      ? m_compactPublishByRemainder : m_compactFetchByRemainder;
+    auto& verifiedCache = direction == ProtectedDataflowDirection::Publish
+      ? m_compactVerifiedPublish : m_compactVerifiedFetch;
     if (round) {
-      for (const auto& base : bases) {
-        if (base.sourceKind != "ROLE" || base.producerRole != producerRole ||
-            base.consumerRole != consumerRole || *round < base.round ||
-            (*round - base.round) % range.operationStride != 0)
-          continue;
-        const auto sequence = (*round - base.round) / range.operationStride;
-        if (sequence < range.epochCount &&
-            NativePlanProjectionBuilder::deriveGenerationEndpoint(base, range, sequence)
-              .endpointDigest == endpointDigest) {
-          endpointMatches = true;
-          break;
+      const auto cached = verifiedCache.find(*round);
+      if (cached != verifiedCache.end() &&
+          cached->second.producerRole == producerRole &&
+          cached->second.consumerRole == consumerRole &&
+          cached->second.endpointDigest == endpointDigest) {
+        endpointMatches = true;
+      }
+      else {
+        const auto bucket = indexByRem.find(*round % range.operationStride);
+        if (bucket != indexByRem.end()) {
+          for (const auto baseIndex : bucket->second) {
+            const auto& base = bases[baseIndex];
+            if (base.producerRole != producerRole ||
+                base.consumerRole != consumerRole || *round < base.round ||
+                (*round - base.round) % range.operationStride != 0)
+              continue;
+            const auto sequence = (*round - base.round) / range.operationStride;
+            if (sequence < range.epochCount &&
+                NativePlanProjectionBuilder::deriveGenerationEndpoint(base, range, sequence)
+                  .endpointDigest == endpointDigest) {
+              endpointMatches = true;
+              constexpr std::size_t kMaxCompactCacheEntries = 8192;
+              if (verifiedCache.size() < kMaxCompactCacheEntries) {
+                verifiedCache.emplace(
+                  *round, CachedCompactEndpoint{producerRole, consumerRole, endpointDigest});
+              }
+              break;
+            }
+          }
         }
       }
     }
@@ -560,6 +597,8 @@ ProtectedRuntime::drainLocked()
   OPENSSL_cleanse(m_contentKey.data(), m_contentKey.size());
   m_contentKey.clear();
   m_keyReference.reset();
+  m_compactVerifiedPublish.clear();
+  m_compactVerifiedFetch.clear();
   const auto drain = [&failed] (auto& leases) {
     for (auto it = leases.rbegin(); it != leases.rend(); ++it) {
       try {

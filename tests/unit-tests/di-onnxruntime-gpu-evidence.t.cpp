@@ -1542,6 +1542,55 @@ BOOST_AUTO_TEST_CASE(GraphProfileRequiresCudaModelCoverageAndBoundedMetadata)
   BOOST_CHECK(!evidence.cpuFallbackUsed);
 }
 
+BOOST_AUTO_TEST_CASE(GraphProfileAdmitsExactHostTensorExchangeNodes)
+{
+  GraphMetadataFixture fixture;
+  const std::map<std::string, std::string> exchanges{
+    {"rank0-exchange-f32", "TensorExchangeFloat"},
+    {"rank0-exchange-f16", "TensorExchangeFloat16"}};
+  const std::map<std::string, std::string> compute{{"compute", "MatMul"}};
+  const auto kernel = [](const std::string& name, const std::string& op,
+                         const std::string& provider) {
+    return "{\"cat\":\"Node\",\"name\":\"" + name + "_kernel_time\","
+           "\"args\":{\"op_name\":\"" + op + "\",\"provider\":\"" + provider + "\"}}";
+  };
+  const auto f32 = kernel("rank0-exchange-f32", "TensorExchangeFloat", "CPUExecutionProvider");
+  const auto f16 = kernel("rank0-exchange-f16", "TensorExchangeFloat16", "CPUExecutionProvider");
+  const auto matmul = kernel("compute", "MatMul", "CUDAExecutionProvider");
+  ExecutionEvidence evidence;
+  evidence.runnerKind = RunnerKind::OnnxRuntimeCuda;
+  const auto apply = [&](const std::string& events) {
+    applyOnnxRuntimeProviderProfile(
+      evidence, fixture.profile("[" + events + "]"), "role", false, "GPU-exchange",
+      {}, compute, {}, {}, {}, {}, exchanges);
+  };
+  const auto reject = [&](const std::string& events, const std::string& reason) {
+    BOOST_CHECK_EXCEPTION(apply(events), std::runtime_error, [&](const auto& error) {
+      return std::string(error.what()).find(reason) != std::string::npos;
+    });
+  };
+
+  BOOST_REQUIRE_NO_THROW(apply(f32 + "," + f16 + "," + matmul));
+  BOOST_REQUIRE_EQUAL(evidence.getNodeProviderAssignments().size(), 3U);
+  BOOST_CHECK(!evidence.getNodeProviderAssignments()[0].modelNode);
+  BOOST_CHECK(!evidence.getNodeProviderAssignments()[1].modelNode);
+  BOOST_CHECK(evidence.getNodeProviderAssignments()[2].modelNode);
+  BOOST_CHECK(evidence.cpuIntegerMetadataTensors.empty());
+  BOOST_CHECK_EQUAL(evidence.gpuUuid, "GPU-exchange");
+  reject(f32 + "," + matmul, "lacks a required host exchange node: rank0-exchange-f16");
+  reject(f32 + "," + matmul + "," +
+           kernel("rank0-exchange-f16", "TensorExchangeFloat", "CPUExecutionProvider"),
+         "host tensor exchange operator identity mismatch");
+  reject(f32 + "," + matmul + "," +
+           kernel("rank0-exchange-f16", "TensorExchangeFloat16", "CUDAExecutionProvider"),
+         "host tensor exchange is not on the CPU execution provider");
+  reject(f32 + "," + f16 + "," + matmul + "," +
+           kernel("undeclared", "TensorExchangeFloat", "CPUExecutionProvider"),
+         "unknown graph node: undeclared");
+  reject(f32 + "," + f16, "lacks genuine CUDA model execution");
+  BOOST_CHECK_EQUAL(evidence.getNodeProviderAssignments().size(), 3U);
+}
+
 BOOST_AUTO_TEST_CASE(GraphProfileAdmitsOnlyDeclaredCpuFallbackOperators)
 {
   const auto path = std::filesystem::temp_directory_path() /

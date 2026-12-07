@@ -124,29 +124,30 @@ computeTensorRepresentationCommitment(const NativeTensorSemanticFacts& facts)
     return ndn_service_framework::NamingDigestField{tag, 2,
       std::vector<std::uint8_t>(value.begin(), value.end())};
   };
-  std::vector<ndn_service_framework::NamingDigestField> fields{
-    text(1, "ndnsf-di-tensor-v1"),
-    text(2, facts.requestId),
-    uint64Field(3, facts.attempt),
-    uint64Field(4, facts.round),
-    uint64Field(5, facts.index),
-    text(6, facts.phase),
-    text(7, facts.role),
-    text(8, facts.step),
-    uint64Field(9, facts.layerBegin),
-    uint64Field(10, facts.layerEnd),
-    text(11, facts.port),
-    text(12, facts.operation),
-    uint64Field(13, facts.rank),
-    uint64Field(14, facts.microbatch),
-    text(15, facts.tensorId),
-    text(16, facts.tensorDigest),
-    text(17, facts.layoutDigest),
-    text(18, facts.targetLayoutDigest),
-    text(19, facts.securityProfile),
-    uint64Field(20, facts.segmentCount),
-    text(21, facts.bundleTensorNamesDigest),
-    uint64Field(22, facts.inlineFirstSegment)};
+  std::vector<ndn_service_framework::NamingDigestField> fields;
+  fields.reserve(27);
+  fields.push_back(text(1, "ndnsf-di-tensor-v1"));
+  fields.push_back(text(2, facts.requestId));
+  fields.push_back(uint64Field(3, facts.attempt));
+  fields.push_back(uint64Field(4, facts.round));
+  fields.push_back(uint64Field(5, facts.index));
+  fields.push_back(text(6, facts.phase));
+  fields.push_back(text(7, facts.role));
+  fields.push_back(text(8, facts.step));
+  fields.push_back(uint64Field(9, facts.layerBegin));
+  fields.push_back(uint64Field(10, facts.layerEnd));
+  fields.push_back(text(11, facts.port));
+  fields.push_back(text(12, facts.operation));
+  fields.push_back(uint64Field(13, facts.rank));
+  fields.push_back(uint64Field(14, facts.microbatch));
+  fields.push_back(text(15, facts.tensorId));
+  fields.push_back(text(16, facts.tensorDigest));
+  fields.push_back(text(17, facts.layoutDigest));
+  fields.push_back(text(18, facts.targetLayoutDigest));
+  fields.push_back(text(19, facts.securityProfile));
+  fields.push_back(uint64Field(20, facts.segmentCount));
+  fields.push_back(text(21, facts.bundleTensorNamesDigest));
+  fields.push_back(uint64Field(22, facts.inlineFirstSegment));
   if (!facts.namingCapabilityDigest.empty())
     fields.push_back(text(23, facts.namingCapabilityDigest));
   if (!facts.publicRequestId.empty())

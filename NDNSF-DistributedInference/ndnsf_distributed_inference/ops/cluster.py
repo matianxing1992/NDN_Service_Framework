@@ -380,7 +380,7 @@ def _native_launch(config, actor, directory, state, *, visible_devices=None, rep
             # execution in C++; only model transport changes to local files.
             argv += ['--input', native['turns'][0]['input_file'],
                      '--output', native['turns'][0]['output_file']]
-        if kind == 'requester' and config.get('operation') == 'prepare':
+        if kind == 'requester' and config.get('operation') in ('prepare', 'cache-prepare'):
             argv.append('--prepare-only')
     elif kind == 'repo':
         requester = config['requester']
@@ -622,6 +622,59 @@ def _stop_launch(row):
     return stop_owned(row.get('proof'))
 
 
+def _cache_lease_directory(config):
+    """Return the lease directory for a source-cache deployment, if any."""
+    model_input = config.get('requester', {}).get('model_input', {})
+    if model_input.get('mode') != 'source-cache':
+        return None
+    namespace = model_input.get('source_namespace')
+    if not isinstance(namespace, str) or not namespace.startswith('sha256:') or len(namespace) != 71:
+        raise ClusterError('MODEL_CACHE_LEASE_NAMESPACE_INVALID')
+    # source_directory names one entry; leases and other entries live beside it.
+    return Path(model_input['source_directory']).parent / 'leases', namespace[7:]
+
+
+def _cache_lease_alive(path):
+    try:
+        record = json.loads(path.read_text())
+        pid = record.get('pid')
+        if type(pid) is not int or pid <= 0:
+            return False
+        os.kill(pid, 0)
+        return True
+    except (OSError, ValueError, json.JSONDecodeError):
+        return False
+
+
+def _acquire_cache_lease(config, root):
+    location = _cache_lease_directory(config)
+    if location is None:
+        return None
+    directory, entry = location
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = directory / (entry + '.lease')
+    if path.exists():
+        if _cache_lease_alive(path):
+            raise ClusterError('MODEL_CACHE_LEASE_HELD:' + path.name)
+        path.unlink()
+    now = time.time()
+    write_json(path, dict(schema='ndnsf-di-model-cache-lease-v1',
+                          entryId='sha256:' + entry, owner=str(root), pid=os.getpid(),
+                          acquiredAt=now, updatedAt=now))
+    return path
+
+
+def _release_cache_lease(state):
+    path = state.get('cache_lease')
+    if not path:
+        return
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError:
+        pass
+    state.pop('cache_lease', None)
+
+
 def _close(state, root, facility=None):
     # Providers may still be saving committed state. Keep their Repo, authority
     # and transport dependencies available while they drain.
@@ -686,6 +739,7 @@ def _close(state, root, facility=None):
                            else close_facility(state, root))
     state['status'] = ('STOPPED' if facility_closed and all(
         r['status'] == 'ZERO' for r in state['cleanup']) else 'UNKNOWN')
+    _release_cache_lease(state)
     write_json(root / 'state.json', state)
     return _snapshot(state, root)
 
@@ -1195,7 +1249,7 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
             config['cpu_placement'] = cpu_placement
     else:
         cpu_placement = {}
-    prepare_only = config.get('operation') == 'prepare'
+    prepare_only = config.get('operation') in ('prepare', 'cache-prepare')
     if timeout > 86400 and (config['platform']['kind'] != 'minindn' or
                             prepare_only or repo_benchmark is not None):
         raise ClusterError('timeout above 86400 seconds requires a MiniNDN inference run')
@@ -1244,13 +1298,15 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
         except (RuntimeError, ValueError, OSError) as error:
             error.trust_resource_proof = trust_proof
             raise
+        lease = _acquire_cache_lease(config, root)
         state = {'schema': 'ndnsf-di-host-operation-v1', 'deployment_id': config['deployment_id'],
                  'boot_id': uuid.uuid4().hex, 'configuration_sha256': digest,
                  'manager': process_identity(os.getpid()),
                  'diagnostic_logging': debug,
                  'runtime_timing': timing,
                  'operation': 'prepare' if prepare_only else 'run',
-                 'status': 'STARTING', 'launches': [], 'source': str(source)}
+                 'status': 'STARTING', 'launches': [], 'source': str(source),
+                 **({'cache_lease': str(lease)} if lease is not None else {})}
         if performance_only:
             state['performance_only'] = True
         if repo_benchmark is not None:

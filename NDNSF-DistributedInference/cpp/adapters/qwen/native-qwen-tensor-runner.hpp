@@ -46,6 +46,11 @@ public:
                          std::function<NativeModelRunnerSpec(
                            const QwenTpEntryContract&)> specFactory);
 
+  NativeQwenTensorRunner(std::vector<QwenTpEntryContract> sourceEntries,
+                         std::vector<NativeSubgraphEntryContract> executableEntries,
+                         ChildFactory childFactory, SpecFactory specFactory,
+                         const std::string& intervalEntry, NativeStepInterval interval);
+
   std::map<std::string, TensorBundle>
   run(const RoleExecutionContext& ctx) override;
 
@@ -189,6 +194,13 @@ inline constexpr const char* QWEN_TENSOR_RUNNER_BACKEND = "native-qwen-tensor";
  */
 void
 registerQwenTensorBackend(RegistryNativeModelRunnerFactory& factory);
+
+/** Prepare a rank from the Provider's verified fragments and admitted step template. */
+std::shared_ptr<NativeModelRunner>
+prepareQwenTensorInterval(const NativeModelRunnerSpec& spec,
+                          const std::vector<NativeExecutionStepSpec>& steps,
+                          const NativeModelRunnerFactory& factory,
+                          const std::function<void()>& requireActive);
 
 } // namespace ndnsf::di::qwen
 

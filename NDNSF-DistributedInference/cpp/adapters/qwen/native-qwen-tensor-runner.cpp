@@ -1,12 +1,20 @@
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-runner.hpp"
 
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/OnnxRuntimeModelRunner.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/onnx/onnx-rank-region.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <limits>
 #include <set>
 #include <stdexcept>
 #include <utility>
+
+#include <unistd.h>
 
 namespace ndnsf::di::qwen {
 
@@ -71,6 +79,18 @@ NativeQwenTensorRunner::NativeQwenTensorRunner(
       })
   , m_entries(std::move(entries))
 {
+}
+
+NativeQwenTensorRunner::NativeQwenTensorRunner(
+  std::vector<QwenTpEntryContract> sourceEntries,
+  std::vector<NativeSubgraphEntryContract> executableEntries,
+  ChildFactory childFactory, SpecFactory specFactory,
+  const std::string& intervalEntry, NativeStepInterval interval)
+  : NativeEntryRunner(std::move(executableEntries), std::move(childFactory),
+                      std::move(specFactory))
+  , m_entries(std::move(sourceEntries))
+{
+  bindStepInterval(intervalEntry, std::move(interval));
 }
 
 std::map<std::string, TensorBundle>
@@ -362,6 +382,205 @@ childSpec(const NativeModelRunnerSpec& parent, const QwenTpEntryContract& entry)
 }
 
 } // namespace
+
+namespace {
+
+class RegionGraphFile
+{
+public:
+  explicit RegionGraphFile(std::shared_ptr<const void> source) : m_source(std::move(source)) {}
+
+  ~RegionGraphFile()
+  {
+    if (!path.empty()) {
+      std::error_code error;
+      std::filesystem::remove(path, error);
+    }
+  }
+
+  void
+  write(const std::filesystem::path& root, const std::string& bytes)
+  {
+    auto filename = (root / "tp-region-XXXXXX").string();
+    const int fd = ::mkstemp(filename.data());
+    if (fd < 0)
+      throw std::runtime_error("cannot create the derived ONNX rank graph");
+    path = std::move(filename);
+    FILE* output = ::fdopen(fd, "wb");
+    if (output == nullptr) {
+      ::close(fd);
+      throw std::runtime_error("cannot open the derived ONNX rank graph");
+    }
+    const bool written = std::fwrite(bytes.data(), 1, bytes.size(), output) == bytes.size();
+    const bool closed = std::fclose(output) == 0;
+    if (!written || !closed)
+      throw std::runtime_error("cannot write the derived ONNX rank graph");
+  }
+
+  std::string path;
+
+private:
+  std::shared_ptr<const void> m_source;
+};
+
+std::string
+joinPorts(const std::vector<std::string>& ports)
+{
+  std::string joined;
+  for (const auto& port : ports) {
+    if (port.find(',') != std::string::npos)
+      throw std::invalid_argument("Qwen ONNX interval port has a reserved separator");
+    if (!joined.empty()) joined += ',';
+    joined += port;
+  }
+  return joined;
+}
+
+} // namespace
+
+std::shared_ptr<NativeModelRunner>
+prepareQwenTensorInterval(const NativeModelRunnerSpec& spec,
+                          const std::vector<NativeExecutionStepSpec>& steps,
+                          const NativeModelRunnerFactory& factory,
+                          const std::function<void()>& requireActive)
+{
+  const auto& childBackend = spec.metadata.at("tensorParallelChildBackend");
+  if (spec.backend != QWEN_TENSOR_RUNNER_BACKEND ||
+      (childBackend != "onnxruntime-cpu" && childBackend != "onnxruntime-cuda") ||
+      steps.size() < 4 || !requireActive)
+    throw std::invalid_argument("unsupported Qwen rank interval");
+  requireActive();
+  const auto root = std::filesystem::path(spec.metadata.at("tensorParallelEntryRoot"));
+  const auto limit = std::stoull(spec.metadata.at("maxAssembledBytes"));
+  auto sources = entriesFromSpec(spec);
+  const auto init = std::find_if(sources.begin(), sources.end(),
+    [&] (const auto& entry) { return entry.entryId == steps.front().artifactEntry; });
+  if (init == sources.end() || init->kind != "INIT")
+    throw std::invalid_argument("Qwen rank interval requires a separate INIT");
+  const auto problem = verifyQwenTpRankEntries(root, spec.role, sources, steps, limit);
+  if (!problem.empty())
+    throw std::invalid_argument("Qwen rank interval source verification failed: " + problem);
+
+  auto allContracts = runtimeEntries(sources);
+  auto initContract = std::move(*std::find_if(allContracts.begin(), allContracts.end(),
+    [&] (const auto& entry) { return entry.entryId == init->entryId; }));
+  std::map<std::string, NativeSubgraphEntryContract> entries;
+  for (auto& entry : allContracts) {
+    if (!entry.entryId.empty())
+      entries.emplace(entry.entryId, std::move(entry));
+  }
+
+  const std::vector<NativeExecutionStepSpec> suffix(steps.begin() + 1, steps.end());
+  NativeStepInterval interval;
+  interval.firstStep = suffix.front().stepId;
+  std::set<std::string> suffixSteps;
+  for (const auto& step : suffix)
+    suffixSteps.insert(step.stepId);
+  std::map<OnnxRankSlot, std::string> portByProducer;
+  for (const auto& step : suffix) {
+    if (step.operation != "CALL_SUBGRAPH") continue;
+    const auto& entry = entries.at(step.artifactEntry);
+    for (const auto& [graphPort, slotId] : entry.inputSlotByGraphName) {
+      const auto slot = std::find_if(step.inputSlots.begin(), step.inputSlots.end(),
+        [&] (const auto& candidate) { return candidate.slotId == slotId; });
+      if (slot == step.inputSlots.end())
+        throw std::invalid_argument("Qwen rank interval references an unknown input slot");
+      if (slot->source == "LOCAL_STEP" && suffixSteps.count(slot->producerStepId) != 0) continue;
+      if (slot->producerStepId.empty() ||
+          (slot->source != "LOCAL_STEP" &&
+           (slot->source != "REMOTE_STEP" || step.stepId != interval.firstStep)))
+        throw std::invalid_argument("Qwen rank interval has an unsupported external input");
+      const auto key = OnnxRankSlot{slot->producerStepId, slot->producerSlotId};
+      const auto port = portByProducer.emplace(key, graphPort).first;
+      interval.inputs.emplace(OnnxRankSlot{step.stepId, slotId}, port->second);
+    }
+  }
+  const auto& final = suffix.back();
+  for (const auto& slot : final.outputSlots)
+    interval.outputs.emplace(OnnxRankSlot{final.stepId, slot.slotId}, slot.slotId);
+
+  auto region = compileOnnxRankRegion(suffix, entries, interval.inputs, interval.outputs,
+    [&](const NativeSubgraphEntryContract& entry) {
+      requireActive();
+      const auto path = root / entry.relativeGraphPath;
+      const auto size = std::filesystem::file_size(path);
+      if (size == 0 || size > limit || size > std::numeric_limits<int>::max())
+        throw std::invalid_argument("Qwen rank interval fragment exceeds its byte bound");
+      std::string bytes(static_cast<std::size_t>(size), '\0');
+      std::ifstream input(path, std::ios::binary);
+      if (!input.read(bytes.data(), static_cast<std::streamsize>(bytes.size())) ||
+          nativePlanningDigest(bytes) != entry.graphDigest)
+        throw std::invalid_argument("Qwen rank interval fragment changed after verification");
+      onnx::ModelProto result;
+      if (!result.ParseFromArray(bytes.data(), static_cast<int>(bytes.size())))
+        throw std::invalid_argument("Qwen rank interval fragment is not ONNX");
+      return result;
+    });
+  requireActive();
+  if (region.model.ByteSizeLong() > limit)
+    throw std::invalid_argument("Qwen rank interval exceeds the assembled byte limit");
+  std::string wire;
+  if (!region.model.SerializeToString(&wire))
+    throw std::runtime_error("could not serialize the derived Qwen rank graph");
+  auto file = std::make_shared<RegionGraphFile>(spec.lifetime);
+  file->write(root, wire);
+
+  NativeSubgraphEntryContract merged;
+  merged.unitId = spec.role;
+  merged.entryId = spec.role + "/INTERVAL";
+  merged.relativeGraphPath = std::filesystem::path(file->path).filename().string();
+  merged.graphDigest = nativePlanningDigest(wire);
+  for (const auto& input : region.model.graph().input())
+    merged.inputNames.push_back(input.name());
+  for (const auto& output : region.model.graph().output())
+    merged.outputNames.push_back(output.name());
+  merged.stateSuccessorByInputGraphName = std::move(region.stateSuccessors);
+
+  auto initSpec = childSpec(spec, *init);
+  initSpec.lifetime = spec.lifetime;
+  auto mergedSpec = initSpec;
+  mergedSpec.role = merged.entryId;
+  mergedSpec.path = file->path;
+  mergedSpec.lifetime = file;
+  mergedSpec.onnxExchangeSteps = std::move(region.exchangeSteps);
+  mergedSpec.deferDependencyInputWarmup = true;
+  mergedSpec.metadata["assembledModelDigest"] = merged.graphDigest;
+  mergedSpec.metadata["inputNames"] = joinPorts(merged.inputNames);
+  mergedSpec.metadata["outputNames"] = joinPorts(merged.outputNames);
+  for (const auto& name : merged.inputNames)
+    mergedSpec.metadata["inputScope." + name] = name;
+  for (const auto& name : merged.outputNames)
+    mergedSpec.metadata["outputScope." + name] = name;
+
+  std::vector<std::string> stateInputs;
+  std::vector<std::string> stateOutputs;
+  std::vector<std::string> stateBindings;
+  for (const auto& [from, to] : merged.stateSuccessorByInputGraphName) {
+    stateInputs.push_back(from);
+    stateOutputs.push_back(to);
+    stateBindings.push_back(from + "=" + to);
+  }
+  if (stateInputs.empty())
+    throw std::invalid_argument("Qwen rank interval has no state successors");
+  mergedSpec.metadata["statefulModel"] = "true";
+  mergedSpec.metadata["stateInputNames"] = joinPorts(stateInputs);
+  mergedSpec.metadata["stateOutputNames"] = joinPorts(stateOutputs);
+  mergedSpec.metadata["stateSuccessorMap"] = joinPorts(stateBindings);
+
+  const auto id = merged.entryId;
+  std::vector<NativeSubgraphEntryContract> executables;
+  executables.push_back(std::move(initContract));
+  executables.push_back(std::move(merged));
+  return std::make_shared<NativeQwenTensorRunner>(
+    std::move(sources), std::move(executables),
+    [&](const NativeModelRunnerSpec& child) {
+      requireActive();
+      return factory.create(child);
+    },
+    [&](const NativeSubgraphEntryContract& entry) {
+      return entry.entryId == id ? mergedSpec : initSpec;
+    }, id, std::move(interval));
+}
 
 void
 registerQwenTensorBackend(RegistryNativeModelRunnerFactory& factory)

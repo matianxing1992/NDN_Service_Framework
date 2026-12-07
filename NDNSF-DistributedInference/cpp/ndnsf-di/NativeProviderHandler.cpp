@@ -7,6 +7,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-io.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-admission.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-split.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeConversationWire.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-kv-restore.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-kv-restore-provider.hpp"
@@ -4192,8 +4193,19 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
       stageAttemptEpoch = selectionProjection
         ? std::to_string(selectionProjection->attempt) : "";
       auto groupCoordinator = config.groupCoordinator;
+      const bool compileTpOnnx = config.compileTpOnnx && selectionProjection &&
+        authenticatedGeneration.enabled && !selectionProjection->automaticShapeSeed &&
+        !selectionProjection->protectedKvRestore && !localPipelineDispatch &&
+        !selectionProjection->plan.steps.empty() &&
+        selectionProjection->assemblyContract().adapterId == "qwen" &&
+        (selectionProjection->assemblyContract().backend == "onnxruntime-cpu" ||
+         selectionProjection->assemblyContract().backend == "onnxruntime-cuda") &&
+        selectionProjection->plan.degreeForRole(role) > 1 &&
+        assignment.providerByRole.size() == 2 &&
+        std::count_if(assignment.providerByRole.begin(), assignment.providerByRole.end(),
+          [&] (const auto& assigned) { return assigned.second == ctx.localProvider().toUri(); }) == 1;
       const bool needsDedicatedRole = !authenticatedGeneration.enabled ||
-        (selectionProjection && selectionProjection->protectedKvRestore);
+        (selectionProjection && selectionProjection->protectedKvRestore) || compileTpOnnx;
       const bool shareReadyCompletions = !needsDedicatedRole &&
         config.deferGenerationOnHandlerWorker &&
         ctx.usesHandlerForCollaborationCompletions();
@@ -4772,7 +4784,7 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
           const auto runnerReuseLookup = config.runnerReuseLookup;
           prepareRunner = [&ctx, projection, preparationFactory, runnerFactory,
                            protectedRuntime = protectedRuntime, executionGuard,
-                           runnerReuseLookup,
+                           runnerReuseLookup, compileTpOnnx,
                            expectedBackend, expectedDevice, expectedArtifact,
                            role, reportStatus, readinessOperationId,
                            preparationStatusSequence, runnerPreparationSequence,
@@ -4855,7 +4867,19 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
             if (executionGuard) executionGuard();
             logProviderBoundaryStdout("RUNNER_CREATE_BEGIN", projection.requestId,
                                       ctx.localProvider().toUri(), role);
-            auto runner = runnerFactory->create(spec);
+            auto runner = [&] {
+              if (!compileTpOnnx) return runnerFactory->create(spec);
+              std::vector<NativeExecutionStepSpec> steps;
+              for (const auto& step : projection.plan.steps)
+                if (step.unitId == role) steps.push_back(step);
+              return qwen::prepareQwenTensorInterval(spec, steps, *runnerFactory, [&] {
+                if (!ctx.hasCurrentWorkAuthority() ||
+                    std::chrono::steady_clock::now() >= ctx.assignment().workDeadline ||
+                    (ctx.isStreamed() && ctx.streamCancelled()))
+                  throw std::runtime_error("DI_RANK_INTERVAL_CANCELLED_OR_EXPIRED");
+                if (executionGuard) executionGuard();
+              });
+            }();
             logProviderBoundaryStdout("RUNNER_CREATE_DONE", projection.requestId,
                                       ctx.localProvider().toUri(), role);
             if (executionGuard) executionGuard();
@@ -5655,12 +5679,13 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
           }
           coordinatorConfig.roleSpecFactory =
             [controlPlan = std::move(controlPlan), assignmentForCoordinator, roleFactory,
-             workStatistics, observeReduction = config.observeReduction,
+             workStatistics, observeReduction = config.observeReduction, compileTpOnnx,
              roleId = projection.executionRole.roleId,
              request = projection.requestId, generation = projection.generationContract.enabled]
             (std::size_t sequence) {
               auto projected = (*roleFactory)(sequence, workStatistics);
               projected.observeReduction = observeReduction;
+              projected.independentStepCompletions = compileTpOnnx;
               // Cross-role feedback is a signed C04 endpoint in the role factory; only an
               // exact same-role loop remains local control served by LocalDependencyIo. The
               // loop belongs to the sampler, so it is restored exactly when this role is the

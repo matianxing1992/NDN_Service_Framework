@@ -619,7 +619,8 @@ applyOnnxRuntimeProviderProfile(
   const std::map<std::string, std::string>& optionalModelNodes,
   const std::map<std::string, std::string>& modelNodeAliases,
   const ProfileObservationScope& scope,
-  const std::set<std::string>& declaredCpuOps)
+  const std::set<std::string>& declaredCpuOps,
+  const std::map<std::string, std::string>& hostExchangeNodes)
 {
   std::ifstream input(profilePath);
   if (!input) {
@@ -628,9 +629,24 @@ applyOnnxRuntimeProviderProfile(
   ptree root;
   boost::property_tree::read_json(input, root);
   std::vector<ExecutionEvidence::NodeProviderAssignment> assignments;
+  // Exact host exchange nodes are only meaningful in CUDA graph admission, and
+  // they must never fall back to the operator-level broad provider test.
+  if (!hostExchangeNodes.empty() && evidence.runnerKind != RunnerKind::OnnxRuntimeCuda)
+    throw std::runtime_error(
+      "ONNX Runtime host tensor exchange inventory requires CUDA graph admission");
+  for (const auto& [name, op] : hostExchangeNodes) {
+    if (name.empty() ||
+        (op != "TensorExchangeFloat" && op != "TensorExchangeFloat16"))
+      throw std::runtime_error("invalid ONNX Runtime host tensor exchange inventory");
+    if (hostMetadataNodes.count(name) != 0 || modelNodes.count(name) != 0 ||
+        optionalModelNodes.count(name) != 0)
+      throw std::runtime_error(
+        "ONNX Runtime host tensor exchange overlaps another graph inventory");
+  }
   const bool graphAdmission = evidence.runnerKind == RunnerKind::OnnxRuntimeCuda &&
-                             !hostMetadataNodes.empty();
+                             (!hostMetadataNodes.empty() || !hostExchangeNodes.empty());
   std::set<std::string> covered;
+  std::set<std::string> coveredExchanges;
   std::set<std::string> declaredCpuCovered;
   std::map<std::string, std::uint64_t> declaredCpuCounts;
   bool cudaModelObserved = false;
@@ -696,7 +712,20 @@ applyOnnxRuntimeProviderProfile(
       const auto metadata = hostMetadataNodes.find(sourceName);
       const auto model = modelNodes.find(sourceName);
       const auto optional = optionalModelNodes.find(sourceName);
-      if (metadata != hostMetadataNodes.end()) {
+      const auto exchange = hostExchangeNodes.find(sourceName);
+      if (exchange != hostExchangeNodes.end()) {
+        if (op != exchange->second)
+          throw std::runtime_error(
+            "ONNX Runtime host tensor exchange operator identity mismatch");
+        if (provider != "CPUExecutionProvider")
+          throw std::runtime_error(
+            "ONNX Runtime host tensor exchange is not on the CPU execution provider");
+        // The exact in-graph exchange node is host control work, never model
+        // compute; it is tracked separately from integer metadata coverage.
+        coveredExchanges.insert(sourceName);
+        modelNode = false;
+      }
+      else if (metadata != hostMetadataNodes.end()) {
         if (op != metadata->second)
           throw std::runtime_error("ONNX Runtime metadata operator identity mismatch");
         modelNode = false;
@@ -778,6 +807,11 @@ applyOnnxRuntimeProviderProfile(
   if (graphAdmission) {
     if (!cudaModelObserved || cpuFallbackUsed)
       throw std::runtime_error("CUDA provider profile lacks genuine CUDA model execution");
+    for (const auto& required : hostExchangeNodes) {
+      if (coveredExchanges.count(required.first) == 0)
+        throw std::runtime_error(
+          "CUDA provider profile lacks a required host exchange node: " + required.first);
+    }
     for (const auto& required : modelNodes) {
       if (covered.count(required.first)) continue;
       if (declaredCpuCovered.count(required.first) &&

@@ -1289,7 +1289,9 @@ def build(bld):
                 'NDNSF-DistributedInference/cpp/adapters/onnx/*.hpp',
                 excl=['NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxAssemblyWorker.hpp',
                       'NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-io.hpp',
-                      'NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-admission.hpp']))
+                      'NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-admission.hpp',
+                      'NDNSF-DistributedInference/cpp/adapters/onnx/onnx-rank-region.hpp',
+                      'NDNSF-DistributedInference/cpp/adapters/onnx/onnx-tensor-exchange.hpp']))
         bld.install_files(
             '${INCLUDEDIR}/NDNSF-DistributedInference/cpp/adapters/yolo',
             bld.path.ant_glob('NDNSF-DistributedInference/cpp/adapters/yolo/*.hpp'))
@@ -1364,6 +1366,7 @@ def build(bld):
             'Experiments/prepare-model-assets.py',
             'Experiments/prepare-deepseek-gguf-material.py',
             'Experiments/prepare-native-deployment.py',
+            'Experiments/qwen_catalog_layout.py',
             'Experiments/NDNSF_DI_Qwen06B_2080Ti_Preflight.py',
             'Experiments/NDNSF_DI_2080Ti_LayoutReport.py',
             'Experiments/model_assets.py',
@@ -1388,6 +1391,9 @@ def build(bld):
             'Experiments/profiles/requirements-cpu-ops-py38.txt',
             'Experiments/fixtures/native-deployment/qwen06b-catalog.json',
             'Experiments/fixtures/native-deployment/qwen06b-catalog-cuda.json',
+            'Experiments/profiles/qwen4b-tp-cuda.json',
+            'Experiments/fixtures/native-deployment/qwen4b-catalog-cuda.json',
+            'Experiments/fixtures/native-deployment/qwen4b-generation-options.json',
             'Experiments/fixtures/native-deployment/qwen06b-catalog.provenance.json',
             'Experiments/fixtures/native-deployment/qwen06b-generation-options.json',
             'Experiments/fixtures/native-deployment/two-provider.conf',
@@ -1407,6 +1413,19 @@ def build(bld):
                            bld.srcnode.find_node(relative), name=relative)
 
         # Append new native tools after existing targets to preserve their object indices.
+        bld.program(name='di-clean-model-cache', target='di-clean-model-cache',
+                    source=['examples/di-clean-model-cache.cpp'], includes=['.'],
+                    use='NDN_CXX NDN_SVS BOOST OPENSSL DL',
+                    cxxflags=['-std=c++17'], rpath=[bld.env.LIBDIR],
+                    linkflags=['-Wl,-rpath,$ORIGIN/../lib'], install_path='${BINDIR}')
+
+        bld.program(name='di-prepare-model-cache', target='di-prepare-model-cache',
+                    source=['examples/di-prepare-model-cache.cpp'], includes=['.'],
+                    use='ndnsf-distributed-inference ndn-service-framework NDN_CXX NDN_SVS '
+                        'BOOST NAC-ABE NDNSD OPENSSL DL',
+                    cxxflags=['-std=c++17'], rpath=[bld.env.LIBDIR],
+                    linkflags=['-Wl,-rpath,$ORIGIN/../lib'], install_path='${BINDIR}')
+
         bld.program(name='ndnsf-di-tokenize-input', target='ndnsf-di-tokenize-input',
                     source=['examples/di-tokenize-input.cpp'], includes=['.'],
                     use='ndnsf-distributed-inference ndn-service-framework NDN_CXX NDN_SVS '

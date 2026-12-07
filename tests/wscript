@@ -2665,7 +2665,8 @@ def build(bld):
     # test-only transport would prove nothing about the production one.
     bld.program(target='../tp-tests', name='tp-tests',
                 source=di_fixture_local_sources +
-                       [bld.path.find_node('unit-tests/di-native-tensor-parallel.t.cpp')],
+                       [bld.path.find_node('unit-tests/di-native-tensor-parallel.t.cpp'),
+                        bld.path.find_node('unit-tests/di-onnx-tensor-exchange.t.cpp')],
                 includes=framework_includes,
                 use=di_integration_use + 'ndnsf-distributed-inference ndn-service-framework ' +
                     framework_use + ' ONNXRUNTIME ' + di_fixture_objects,

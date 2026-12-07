@@ -164,8 +164,9 @@ private:
 
   struct Frame
   {
-    std::string phase;
-    std::thread::id thread;
+    Token token = 0;
+    NativeWorkPhaseStatistics* phaseStats = nullptr;
+    NativeWorkPhaseStatistics* epochPhaseStats = nullptr;
     NativeWorkClock started;
     std::uint64_t childWallNs = 0;
     std::optional<std::uint64_t> childCpuNs = 0;
@@ -175,8 +176,7 @@ private:
   Clock m_clock;
   mutable std::mutex m_mutex;
   NativeWorkStatisticsSnapshot m_statistics;
-  std::map<Token, Frame> m_frames;
-  std::map<std::thread::id, std::vector<Token>> m_stacks;
+  std::map<std::thread::id, std::vector<Frame>> m_stacks;
   Token m_nextToken = 1;
   std::size_t m_transferMetadataBytes = 0;
 };

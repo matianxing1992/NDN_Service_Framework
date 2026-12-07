@@ -134,26 +134,37 @@ NativeWorkStatistics::begin(std::string_view phaseName, NativeWorkKind kind,
       }
       m_stacks.erase(idle);
     }
+    NativeWorkPhaseStatistics* phaseStats = nullptr;
     if (found == m_statistics.phases.end()) {
       NativeWorkPhaseStatistics statistics;
       statistics.kind = kind;
-      m_statistics.phases.emplace(phase, std::move(statistics));
+      phaseStats = &m_statistics.phases.emplace(phase, std::move(statistics)).first->second;
     }
-    if (stack == m_stacks.end()) stack = m_stacks.emplace(thread, std::vector<Token>{}).first;
+    else {
+      phaseStats = &found->second;
+    }
+    if (stack == m_stacks.end()) {
+      std::vector<Frame> initial;
+      initial.reserve(16);
+      stack = m_stacks.emplace(thread, std::move(initial)).first;
+    }
     // Reserve before installing the frame so allocation failure cannot leave
     // an uncloseable token absent from its owner's stack.
     stack->second.reserve(stack->second.size() + 1);
     if (!m_statistics.epochProfiling)
       inferenceEpoch.reset();
     else if (!inferenceEpoch && !stack->second.empty())
-      inferenceEpoch = m_frames.at(stack->second.back()).inferenceEpoch;
+      inferenceEpoch = stack->second.back().inferenceEpoch;
     // Allocate optional summary slots before admitting a live frame. Finish
     // must not strand an active token if profiling storage is exhausted.
-    if (m_statistics.epochProfiling && inferenceEpoch)
-      m_statistics.epochPhases[*inferenceEpoch].try_emplace(phase).first->second.kind = kind;
+    NativeWorkPhaseStatistics* epochPhaseStats = nullptr;
+    if (m_statistics.epochProfiling && inferenceEpoch) {
+      auto& epStats = m_statistics.epochPhases[*inferenceEpoch].try_emplace(phase).first->second;
+      epStats.kind = kind;
+      epochPhaseStats = &epStats;
+    }
     const auto token = m_nextToken++;
-    m_frames.emplace(token, Frame{phase, thread, now, 0, 0, inferenceEpoch});
-    stack->second.push_back(token);
+    stack->second.push_back(Frame{token, phaseStats, epochPhaseStats, now, 0, 0, inferenceEpoch});
     return token;
   }
   catch (...) {
@@ -175,23 +186,17 @@ NativeWorkStatistics::finish(Token token) noexcept
   if (token == 0) return;
   try {
     std::lock_guard<std::mutex> lock(m_mutex);
-    const auto found = m_frames.find(token);
-    if (found == m_frames.end()) {
+    const auto stack = m_stacks.find(std::this_thread::get_id());
+    if (stack == m_stacks.end() || stack->second.empty() ||
+        stack->second.back().token != token) {
       m_statistics.complete = false;
       return;
     }
-    auto& frame = found->second;
-    auto stack = m_stacks.find(frame.thread);
-    if (frame.thread != std::this_thread::get_id() || stack == m_stacks.end() ||
-        stack->second.empty() || stack->second.back() != token) {
-      m_statistics.complete = false;
-      return;
-    }
+    const Frame frame = stack->second.back();
     const auto now = m_clock();
     if (now.wallNs < frame.started.wallNs) {
       m_statistics.complete = false;
       stack->second.pop_back();
-      m_frames.erase(found);
       return;
     }
     const auto wall = static_cast<std::uint64_t>(now.wallNs - frame.started.wallNs);
@@ -211,20 +216,19 @@ NativeWorkStatistics::finish(Token token) noexcept
           !add(*phase.exclusiveThreadCpuNs, *cpu - *frame.childCpuNs))
         phase.exclusiveThreadCpuNs.reset();
     };
-    auto& phase = m_statistics.phases.at(frame.phase);
-    fold(phase);
-    if (m_statistics.epochProfiling && frame.inferenceEpoch) {
-      auto& epochPhase = m_statistics.epochPhases.at(*frame.inferenceEpoch).at(frame.phase);
-      fold(epochPhase);
+    if (frame.phaseStats != nullptr) {
+      fold(*frame.phaseStats);
+    }
+    if (frame.epochPhaseStats != nullptr) {
+      fold(*frame.epochPhaseStats);
     }
     stack->second.pop_back();
     if (!stack->second.empty()) {
-      auto& parent = m_frames.at(stack->second.back());
+      auto& parent = stack->second.back();
       if (!add(parent.childWallNs, wall)) m_statistics.complete = false;
       if (!cpu || !parent.childCpuNs || !add(*parent.childCpuNs, *cpu))
         parent.childCpuNs.reset();
     }
-    m_frames.erase(found);
   }
   catch (...) {
     try {
@@ -241,7 +245,11 @@ NativeWorkStatistics::snapshot() const
 {
   std::lock_guard<std::mutex> lock(m_mutex);
   auto result = m_statistics;
-  result.activeSpans = m_frames.size();
+  std::size_t active = 0;
+  for (const auto& entry : m_stacks) {
+    active += entry.second.size();
+  }
+  result.activeSpans = active;
   result.phaseComplete = result.complete && result.activeSpans == 0;
   result.complete = result.phaseComplete && result.droppedTransfers == 0 &&
                     result.invalidTransfers == 0 && result.droppedNetworkTransfers == 0;

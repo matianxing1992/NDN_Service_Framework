@@ -226,6 +226,10 @@ void applyOnnxRuntimeProviderProfile(ExecutionEvidence& evidence,
 /** Admit graph-proven host metadata while requiring all model kernels on CUDA.
  * Inventories must come from the adapter's actual graph inspection. Optional
  * model nodes are proven no-ops that ORT may omit, never CPU exceptions.
+ * `hostExchangeNodes` is the adapter-verified exact node-name -> operator map
+ * for locally compiled rank-interval exchange nodes. It is disjoint from the
+ * integral metadata and model inventories, and a non-empty map requires
+ * detailed graph admission even when the integer metadata inventory is empty.
  * Supplying `scope` records the capture in `profileCoverage` so later epochs
  * aggregate instead of replacing the first observation.
  */
@@ -237,7 +241,8 @@ void applyOnnxRuntimeProviderProfile(
   const std::map<std::string, std::string>& optionalModelNodes,
   const std::map<std::string, std::string>& modelNodeAliases = {},
   const ProfileObservationScope& scope = {},
-  const std::set<std::string>& declaredCpuOps = {});
+  const std::set<std::string>& declaredCpuOps = {},
+  const std::map<std::string, std::string>& hostExchangeNodes = {});
 
 /** Merge one profile capture's approved host integer audit into `evidence`.
  *

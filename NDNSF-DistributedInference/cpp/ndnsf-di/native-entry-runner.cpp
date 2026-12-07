@@ -929,6 +929,11 @@ NativeEntryRunner::releaseConversationState(
 std::map<std::string, TensorBundle>
 NativeEntryRunner::run(const RoleExecutionContext& ctx)
 {
+  if (ctx.exchangeTensor) {
+    if (m_intervalChild == nullptr || !ctx.roleSteps || ctx.activeStep)
+      throw std::invalid_argument("entry runner received an unbound interval execution");
+    return m_intervalChild->run(ctx);
+  }
   if (!ctx.activeStep || !ctx.roleSteps)
     throw std::invalid_argument(
       "entry runner requires an active step and its role template");
@@ -1212,6 +1217,23 @@ NativeEntryRunner::run(const RoleExecutionContext& ctx)
     }
   }
   return outputs;
+}
+
+void
+NativeEntryRunner::bindStepInterval(std::string entryId, NativeStepInterval interval)
+{
+  const auto child = m_children.find(entryId);
+  if (child == m_children.end() || child->second == nullptr || m_interval ||
+      interval.firstStep.empty() || interval.inputs.empty() || interval.outputs.empty())
+    throw std::invalid_argument("entry runner has no valid resident interval child");
+  m_interval.emplace(std::move(interval));
+  m_intervalChild = child->second.get();
+}
+
+const NativeStepInterval*
+NativeEntryRunner::stepInterval() const noexcept
+{
+  return m_interval ? &*m_interval : nullptr;
 }
 
 } // namespace ndnsf::di

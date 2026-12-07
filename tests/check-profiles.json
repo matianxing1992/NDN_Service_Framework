@@ -848,6 +848,7 @@
     "tests/unit-tests/di-native-tensor-parallel.t.cpp": "di",
     "tests/unit-tests/di-native-tokenizer.t.cpp": "di",
     "tests/unit-tests/di-native-v3-placement.t.cpp": "di",
+    "tests/unit-tests/di-onnx-tensor-exchange.t.cpp": "di",
     "tests/unit-tests/di-onnxruntime-gpu-evidence.t.cpp": "di",
     "tests/unit-tests/di-preparation.t.cpp": "di",
     "tests/unit-tests/di-qwen-generation-session.t.cpp": "di",

@@ -27,6 +27,7 @@ import tempfile
 
 from model_assets import (contained_file, file_digest, prepare_source_cache, read_json,
                           validate_manifest, verify_file)
+from qwen_catalog_layout import LayoutError, derive_catalog, validate_catalog_layout
 from native_probe_validation_links import render_anchored_probe_validation_schema
 from TigerCluster.runtime.processes import run_finite_application
 
@@ -45,6 +46,7 @@ TP_CUDA_PROFILE = "qwen06b-tp-cuda"
 PIPELINE_CUDA_PROFILES = ("qwen06b-pp-cuda-colocated", "qwen06b-pp-cuda-distributed")
 SINGLE_CUDA_PROFILE = "qwen06b-single-cuda"
 HYBRID_CUDA_PROFILE = "qwen06b-hybrid-cuda-distributed"
+QWEN4B_TP_CUDA_PROFILE = "qwen4b-tp-cuda"
 PIPELINE_CUDA_PROFILE_FILE = "profiles/qwen06b-pp-cuda.json"
 WIRED_PROFILE = "profiles/qwen06b-wired-star-cpu.json"
 WIRED_SINGLE = "qwen06b-wired-star-full-cpu"
@@ -55,7 +57,8 @@ PREPARATION_RESOURCES = (
     "prepare-native-deployment.py", "model_assets.py", "native_probe_validation_links.py",
     "TigerCluster/runtime/processes.py", "profiles/qwen06b-tp-cpu.json",
     PIPELINE_PROFILE_FILE,
-    "recipes/qwen3-0.6b-int4.json", "fixtures/native-deployment/qwen06b-catalog.json",
+    "recipes/qwen3-0.6b-int4.json", "recipes/qwen3-4b-q4f16.json",
+    "fixtures/native-deployment/qwen06b-catalog.json",
     "fixtures/native-deployment/qwen06b-generation-options.json",
     "fixtures/native-deployment/two-provider.conf",
     "fixtures/native-deployment/three-node-pipeline.conf",
@@ -68,9 +71,12 @@ CUDA_PROFILE_RESOURCES = (
     "profiles/qwen06b-tp-cuda.json",
     "profiles/qwen06b-pp-cuda.json",
     "fixtures/native-deployment/qwen06b-catalog-cuda.json",
+    "profiles/qwen4b-tp-cuda.json",
+    "fixtures/native-deployment/qwen4b-catalog-cuda.json",
+    "fixtures/native-deployment/qwen4b-generation-options.json",
 )
-CUDA_PROFILES = (TP_CUDA_PROFILE, *PIPELINE_CUDA_PROFILES, SINGLE_CUDA_PROFILE,
-                 HYBRID_CUDA_PROFILE)
+CUDA_PROFILES = (TP_CUDA_PROFILE, QWEN4B_TP_CUDA_PROFILE, *PIPELINE_CUDA_PROFILES,
+                 SINGLE_CUDA_PROFILE, HYBRID_CUDA_PROFILE)
 
 
 def digest(data):
@@ -292,6 +298,8 @@ def cuda_runtime_parameters(options):
 def load_profile(resources, name):
     cuda_profiles = (*PIPELINE_CUDA_PROFILES, SINGLE_CUDA_PROFILE, HYBRID_CUDA_PROFILE)
     if name in (TP_PROFILE, TP_CUDA_PROFILE):
+        return read_json(resources / f"profiles/{name}.json"), None
+    if name == QWEN4B_TP_CUDA_PROFILE:
         return read_json(resources / f"profiles/{name}.json"), None
     if name in (*PIPELINE_PROFILES, HYBRID_PROFILE, *cuda_profiles):
         base = TP_CUDA_PROFILE if name in cuda_profiles else TP_PROFILE
@@ -1427,7 +1435,8 @@ def slurm_single_node_projection_summary(profile, local_projection, placement, r
 
 def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, namespace,
             install_receipt, ndnsec, openssl, env, resources, interpreter, facilities, placement=None,
-            explicit_inputs=None, image_tools=False, local_projection=None, *, provider_cpus=None):
+            explicit_inputs=None, image_tools=False, local_projection=None, *, provider_cpus=None,
+            model_cache=None):
     inputs = root / "inputs"
     inputs.mkdir(mode=0o700)
     credentials = root / "credentials"
@@ -1530,6 +1539,13 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         if (len(roles) != len(stage_providers) or
                 set(stage_providers) != set(range(len(provider_nodes)))):
             raise ValueError("DEPLOYMENT_PIPELINE_ROLE_MAP_INVALID")
+    # The native planner identifies the planning graph by its layout. Reject a
+    # catalog whose graph identity does not match the resolved layer layout here,
+    # before credentials, repositories or a cluster are created.
+    try:
+        validate_catalog_layout(catalog)
+    except LayoutError as error:
+        raise ValueError("DEPLOYMENT_CATALOG_LAYOUT_INVALID: " + str(error))
     provider_roles = {"provider-" + str(index): [] for index in range(len(provider_nodes))}
     for role, index in zip(roles, stage_providers):
         provider_roles["provider-" + str(index)].append(role)
@@ -1673,12 +1689,14 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
             "repo-fetch-timeout-ms": profile["budgets"]["requestTimeoutMs"],
             "conversation-retention-ms": profile["budgets"]["conversationRetentionMs"],
             "roles": ",".join(actor_roles)}
-        if explicit_inputs is not None and "artifactCacheMaxMiB" in profile["budgets"]:
+        if "artifactCacheMaxMiB" in profile["budgets"]:
             parameters[actor]["artifact-cache-max-mib"] = profile["budgets"]["artifactCacheMaxMiB"]
-        if profile.get("tensorProjection"):
+        if model_cache is not None:
+            parameters[actor]["cache-compatibility-source-dir"] = model_cache["source_directory"]
+        if tensor_parallel or profile.get("tensorProjection"):
             layer_begin, layer_end = splitter["layer_ranges"][0]
             parameters[actor]["runner-cache-entries"] = 4 * (layer_end - layer_begin) + 2
-            if provider_cpus == 3:
+            if profile.get("tensorProjection") and provider_cpus == 3:
                 parameters[actor].update({"handler-threads": 1, "ack-threads": 0})
         if wired:
             parameters[actor]["capture-complete-kv-state"] = False
@@ -1876,9 +1894,15 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         keyLocatorPrefix=offer_signers[actor]["keyName"],
         certificateName=offer_signers[actor]["certificateName"])
         for actor in provider_roles]
-    model_input = placement["model_input"] if placement is not None else dict(
-        mode="source", repo_target=dict(repo_node=identities["repo"], provider_identity=identities["repo"],
-            service_prefix=network["repo_service"]), preparation_state_file=str(root / "private-model/preparation.json"),
+    if placement is not None:
+        model_input = placement["model_input"]
+    elif model_cache is not None:
+        model_input = dict(model_cache)
+    else:
+        model_input = dict(
+            mode="source", repo_target=dict(repo_node=identities["repo"],
+                provider_identity=identities["repo"], service_prefix=network["repo_service"]),
+            preparation_state_file=str(root / "private-model/preparation.json"),
             private_handle_file=str(root / "private-model/handle.json"))
     requester = dict(schema="ndnsf-di-native-requester-v1", catalog=catalog, request=request, turns=turns,
         model_input=model_input,
@@ -2003,6 +2027,7 @@ def main(argv=None):
     profiles = parser.add_mutually_exclusive_group(required=True)
     profiles.add_argument("--profile", choices=(TP_PROFILE, *PIPELINE_PROFILES,
                                                HYBRID_PROFILE, TP_CUDA_PROFILE,
+                                               QWEN4B_TP_CUDA_PROFILE,
                                                *PIPELINE_CUDA_PROFILES, SINGLE_CUDA_PROFILE,
                                                HYBRID_CUDA_PROFILE, *WIRED_VARIANTS))
     profiles.add_argument("--profile-file", type=Path,
@@ -2026,6 +2051,8 @@ def main(argv=None):
                                    action="store_const", const="full-k-local-output",
                                    help="gather projected inputs and compute the full O/down output per rank")
     parser.add_argument("--prefix", required=True, type=Path)
+    parser.add_argument("--model-cache-dir", type=Path,
+                      help="prepare a reusable model source cache here and read it in the deployment")
     parser.add_argument("--asset-manifest", required=True, type=Path)
     parser.add_argument("--work-root", required=True, type=Path)
     parser.add_argument("--namespace", required=True)
@@ -2121,13 +2148,7 @@ def main(argv=None):
                 local_projection = apply_slurm_single_node_projection(local_projection, placement)
             layout = None
             explicit_inputs = (catalog, generation_options, roles)
-        else:
-            recipe = read_json(resources / "recipes/qwen3-0.6b-int4.json")
-        if (explicit_inputs is not None and
-                "stored_part_material_bytes" in catalog.get("publication", {})):
-            raise ValueError("DEPLOYMENT_MULTIPART_REQUIRES_PUBLISH_STORED_PREPARATION")
-        assets = validate_manifest(args.asset_manifest, recipe)
-        if args.profile in WIRED_VARIANTS:
+        elif args.profile in WIRED_VARIANTS:
             profile = read_json(contained_file(resources, WIRED_PROFILE))
             layout = None
             profile.update(id=args.profile, catalog=profile.pop("catalogs")[args.profile])
@@ -2138,8 +2159,44 @@ def main(argv=None):
                     any(profile[field] not in (*extra, *PREPARATION_RESOURCES)
                         for field in ("catalog", "generationOptions"))):
                 raise ValueError("DEPLOYMENT_PROFILE_RESOURCE_UNVERIFIED")
-        elif explicit_inputs is None:
+        else:
             profile, layout = load_profile(resources, args.profile)
+        if explicit_inputs is None:
+            recipe = read_json(contained_file(resources, f"recipes/{profile['assetRecipe']}.json"))
+        if (explicit_inputs is not None and
+                "stored_part_material_bytes" in catalog.get("publication", {})):
+            raise ValueError("DEPLOYMENT_MULTIPART_REQUIRES_PUBLISH_STORED_PREPARATION")
+        assets = validate_manifest(args.asset_manifest, recipe)
+        model_cache = None
+        if args.model_cache_dir is not None:
+            cache_root = args.model_cache_dir
+            if not cache_root.is_absolute() or not cache_root.is_dir():
+                raise ValueError("DEPLOYMENT_MODEL_CACHE_DIR_INVALID")
+            # The native preparer owns the cache layout: one sealed package in,
+            # one reusable source-cache entry out. It validates the recipe
+            # identity and every object digest before an atomic publish.
+            recipe_file = cache_root / (".prepare-recipe-" + secrets.token_hex(8) + ".json")
+            recipe_file.write_text(json.dumps(recipe, sort_keys=True, separators=(",", ":")))
+            recipe_file.chmod(0o600)
+            try:
+                command = [str(prefix / "bin/di-prepare-model-cache"),
+                           "--asset-manifest", str(args.asset_manifest),
+                           "--recipe", str(recipe_file),
+                           "--cache-root", str(cache_root)]
+                completed = subprocess.run(command, stdin=subprocess.DEVNULL,
+                                           capture_output=True, text=True, timeout=3600)
+                if completed.returncode != 0:
+                    raise ValueError("DEPLOYMENT_MODEL_CACHE_PREPARE_FAILED: " +
+                                     completed.stderr.strip())
+                handle = json.loads(completed.stdout)
+                if (handle.get("schema") != "ndnsf-di-model-source-cache-handle-v1" or
+                        not handle.get("directory") or not handle.get("entryId")):
+                    raise ValueError("DEPLOYMENT_MODEL_CACHE_HANDLE_INVALID")
+                model_cache = dict(mode="source-cache",
+                                   source_directory=handle["directory"],
+                                   source_namespace=handle["entryId"])
+            finally:
+                recipe_file.unlink(missing_ok=True)
         if args.tensor_rank_weights is not None:
             profile["tensorRankWeights"] = args.tensor_rank_weights
         if args.tensor_projection:
@@ -2245,7 +2302,7 @@ def main(argv=None):
                              args.namespace, receipt, ndnsec, openssl, env, resources,
                              interpreter, facilities, placement, explicit_inputs,
                              args.slurm_image_tools, local_projection,
-                             provider_cpus=args.provider_cpus)
+                             provider_cpus=args.provider_cpus, model_cache=model_cache)
         finally:
             signal.signal(signal.SIGTERM, previous)
             os.umask(mask)

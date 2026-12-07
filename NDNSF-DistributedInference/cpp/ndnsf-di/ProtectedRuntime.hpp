@@ -14,6 +14,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace ndnsf::di {
@@ -259,6 +260,13 @@ private:
     Zeroizer zeroize;
   };
 
+  struct CachedCompactEndpoint
+  {
+    std::string producerRole;
+    std::string consumerRole;
+    std::string endpointDigest;
+  };
+
   void registerLease(std::vector<Lease>& leases,
                      ProtectedRuntimeState nextState,
                      std::string leaseId,
@@ -277,6 +285,12 @@ private:
   std::string m_terminalReason;
   std::vector<Lease> m_hostLeases;
   std::vector<Lease> m_deviceLeases;
+  // Immutable O(1) index over compactDataflow bases keyed by base.round % operationStride.
+  std::unordered_map<std::uint64_t, std::vector<std::size_t>> m_compactPublishByRemainder;
+  std::unordered_map<std::uint64_t, std::vector<std::size_t>> m_compactFetchByRemainder;
+  // Bounded cache of mathematically derived compact endpoints (cleared on drainLocked).
+  std::unordered_map<std::uint64_t, CachedCompactEndpoint> m_compactVerifiedPublish;
+  std::unordered_map<std::uint64_t, CachedCompactEndpoint> m_compactVerifiedFetch;
 };
 
 } // namespace ndnsf::di

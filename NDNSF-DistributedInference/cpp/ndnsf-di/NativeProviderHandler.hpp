@@ -279,6 +279,7 @@ struct NativeProviderHandlerConfig
   bool deferGenerationOnHandlerWorker = false;
   // The host supplies a serial handler that can service the role queue.
   bool useApplicationRoleExecutor = false;
+  bool compileTpOnnx = false;
   // Finite per-host KV retention policy; authenticated turn deadlines may
   // shorten it. Valid range: 1..3600000 ms. No per-turn sliding extension.
   std::uint64_t conversationRetentionMs = 300'000;

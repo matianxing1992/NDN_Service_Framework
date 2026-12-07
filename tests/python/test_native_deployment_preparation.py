@@ -19,6 +19,29 @@ SPEC.loader.exec_module(prepare)
 
 
 class NativePreparationBoundaryTest(unittest.TestCase):
+    def test_builtin_layouts_resolve_recipe_from_the_loaded_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            resources = root / "prefix/share/ndnsf"
+            resources.mkdir(parents=True)
+            (resources / "Experiments").symlink_to(ROOT / "Experiments", target_is_directory=True)
+            for name in (prepare.TP_PROFILE, "qwen06b-pp-cpu-distributed", prepare.HYBRID_PROFILE):
+                with self.subTest(profile=name), contextlib.redirect_stdout(io.StringIO()) as output, \
+                        patch.object(prepare, "reject_ephemeral_work_root"), \
+                        patch.object(prepare, "installed_inputs"), \
+                        patch.object(prepare, "validate_manifest", return_value={}) as validate, \
+                        patch.object(prepare.shutil, "which", return_value="/usr/bin/fake-tool"):
+                    self.assertEqual(prepare.main([
+                        "--profile", name, "--prefix", str(root / "prefix"),
+                        "--asset-manifest", str(root / "assets.json"),
+                        "--work-root", str(root / "work"), "--namespace", "/local/test",
+                        "--offline", "--plan",
+                    ]), 0)
+                    self.assertEqual(json.loads(output.getvalue())["profile"], name)
+                    self.assertEqual(validate.call_args.args[1], prepare.read_json(
+                        ROOT / "Experiments/recipes/qwen3-0.6b-int4.json"))
+            self.assertFalse((root / "work").exists())
+
     def test_benchmark_turns_are_shared_without_changing_layout(self):
         experiments = ROOT / "Experiments"
         workload = experiments / "profiles/qwen06b-tp-benchmark-turns.json"

@@ -14625,7 +14625,8 @@ namespace ndn_service_framework
                 throw std::invalid_argument("immutable exact Data original wire conflict");
         }
         for (const auto& object : objects) {
-            auto existing = m_IMS.find(object.first);
+            std::shared_ptr<const ndn::Data> existing =
+                requestedContent.empty() ? nullptr : m_IMS.find(object.first);
             const auto [retained, index] = findRetainedExactPacket(object.first);
             if (retained) {
                 auto original = std::make_shared<ndn::Data>(

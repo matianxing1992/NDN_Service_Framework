@@ -1217,6 +1217,77 @@ encodeBinary16(float value)
   return sign | static_cast<std::uint16_t>(biased + rounded);
 }
 
+void
+validateSumTensor(const NamedTensorView& tensor)
+{
+  if (tensor.elementType != TensorElementType::Float32 &&
+      tensor.elementType != TensorElementType::Float16) {
+    throw std::invalid_argument(
+      "tensor sum requires float32 or float16 contributions: " + tensor.name);
+  }
+  validateNamedTensorView(tensor);
+}
+
+void
+validateSumTensorMatches(const NamedTensorView& expected, const NamedTensorView& actual)
+{
+  if (actual.name != expected.name ||
+      actual.elementType != expected.elementType ||
+      actual.shape != expected.shape ||
+      actual.payload.size() != expected.payload.size()) {
+    throw std::invalid_argument("tensor sum contributions disagree on " + expected.name);
+  }
+}
+
+void
+accumulateFloat32Payload(ndn::span<std::uint8_t> into,
+                         ndn::span<const std::uint8_t> from)
+{
+  // Float32 values must be read at four-byte alignment. A view borrows whatever storage its
+  // producer owns, and that storage is only byte-aligned in general: an encoded bundle's
+  // payload is a vector of bytes, and a tensor inside it starts at a framing offset. Casting
+  // such a pointer to float* is unaligned access, which is undefined behaviour and on some
+  // targets a fault. The bytes are copied into a float first, so the arithmetic never
+  // depends on how the payload happened to be allocated.
+  const auto count = into.size() / sizeof(float);
+  auto* destination = into.data();
+  const auto* source = from.data();
+  for (std::size_t value = 0; value < count; ++value) {
+    float addend = 0.0f;
+    std::memcpy(&addend, source + value * sizeof(float), sizeof(float));
+    float sum = 0.0f;
+    std::memcpy(&sum, destination + value * sizeof(float), sizeof(float));
+    sum += addend;
+    std::memcpy(destination + value * sizeof(float), &sum, sizeof(float));
+  }
+}
+
+void
+sumFloat16MemberInSealedOrder(
+  ndn::span<std::uint8_t> into,
+  const std::vector<std::vector<NamedTensorView>>& contributions,
+  std::size_t member)
+{
+  // Callers have already validated the contribution count and matching payload sizes.
+  if (contributions.size() == 1) {
+    // A singleton contributes its exact bytes; a widen/narrow round trip could canonicalize a NaN.
+    if (!into.empty()) {
+      std::memcpy(into.data(), contributions.front()[member].payload.data(), into.size());
+    }
+    return;
+  }
+  // Accumulate one element at a time in sealed contribution order, then round once.
+  constexpr auto width = sizeof(std::uint16_t);
+  for (std::size_t offset = 0; offset < into.size(); offset += width) {
+    float sum = readBinary16(contributions.front()[member].payload.data() + offset);
+    for (std::size_t index = 1; index < contributions.size(); ++index) {
+      sum += readBinary16(contributions[index][member].payload.data() + offset);
+    }
+    const auto narrowed = encodeBinary16(sum);
+    std::memcpy(into.data() + offset, &narrowed, width);
+  }
+}
+
 } // namespace
 
 TensorBundle
@@ -1236,14 +1307,7 @@ sumTensorBundleViews(const std::string& outputScope,
   if (first.empty()) {
     throw std::invalid_argument("tensor sum contribution holds no tensors");
   }
-  for (const auto& tensor : first) {
-    if (tensor.elementType != TensorElementType::Float32 &&
-        tensor.elementType != TensorElementType::Float16) {
-      throw std::invalid_argument(
-        "tensor sum requires float32 or float16 contributions: " + tensor.name);
-    }
-    validateNamedTensorView(tensor);
-  }
+  for (const auto& tensor : first) validateSumTensor(tensor);
   // One accumulator, sized once from the first contribution. Every later
   // contribution must match it exactly; a mismatch is a contract violation, not
   // something to broadcast or truncate.
@@ -1264,51 +1328,16 @@ sumTensorBundleViews(const std::string& outputScope,
         "tensor sum contributions disagree on tensor count");
     }
     for (std::size_t member = 0; member < next.size(); ++member) {
-      const auto& tensor = next[member];
-      if (tensor.name != first[member].name ||
-          tensor.elementType != first[member].elementType ||
-          tensor.shape != first[member].shape ||
-          tensor.payload.size() != first[member].payload.size()) {
-        throw std::invalid_argument(
-          "tensor sum contributions disagree on " + first[member].name);
-      }
-      if (tensor.elementType == TensorElementType::Float16) {
-        continue;
-      }
-      // Float32 values must be read at four-byte alignment. A view borrows whatever storage its
-      // producer owns, and that storage is only byte-aligned in general: an encoded bundle's
-      // payload is a vector of bytes, and a tensor inside it starts at a framing offset. Casting
-      // such a pointer to float* is unaligned access, which is undefined behaviour and on some
-      // targets a fault. The bytes are copied into a float first, so the arithmetic never
-      // depends on how the payload happened to be allocated.
-      auto* into = totals[member].payload.data();
-      const auto* from = tensor.payload.data();
-      const auto count = totals[member].payload.size() / sizeof(float);
-      for (std::size_t value = 0; value < count; ++value) {
-        float addend = 0.0f;
-        std::memcpy(&addend, from + value * sizeof(float), sizeof(float));
-        float sum = 0.0f;
-        std::memcpy(&sum, into + value * sizeof(float), sizeof(float));
-        sum += addend;
-        std::memcpy(into + value * sizeof(float), &sum, sizeof(float));
-      }
+      validateSumTensorMatches(first[member], next[member]);
+      if (next[member].elementType == TensorElementType::Float16) continue;
+      accumulateFloat32Payload(totals[member].payload, next[member].payload);
     }
   }
   // The validation above proved every contribution for this output has the same type,
-  // shape and byte count. Accumulate one element at a time in sealed contribution order.
-  // No intermediate half rounding or extra tensor-sized backing is required.
+  // shape and byte count. Float16 accumulates in float in sealed order and rounds once.
   for (std::size_t member = 0; member < first.size() && contributions.size() > 1; ++member) {
-    auto& total = totals[member];
-    if (total.elementType != TensorElementType::Float16) continue;
-    constexpr auto width = sizeof(std::uint16_t);
-    for (std::size_t offset = 0; offset < total.payload.size(); offset += width) {
-      float sum = readBinary16(first[member].payload.data() + offset);
-      for (std::size_t index = 1; index < contributions.size(); ++index) {
-        sum += readBinary16(contributions[index][member].payload.data() + offset);
-      }
-      const auto narrowed = encodeBinary16(sum);
-      std::memcpy(total.payload.data() + offset, &narrowed, width);
-    }
+    if (totals[member].elementType != TensorElementType::Float16) continue;
+    sumFloat16MemberInSealedOrder(totals[member].payload, contributions, member);
   }
   // The result owns its bytes, and the views point into that owner through a
   // shared record so the two cannot be separated.
@@ -1346,6 +1375,63 @@ sumTensorBundleViews(const std::string& outputScope,
   result.expectedBytes = wireSizeFor(local);
   result.localTensors = std::move(local);
   return result;
+}
+
+void
+sumSingleTensorBundleViewsInto(
+  const std::vector<std::vector<NamedTensorView>>& contributions,
+  ndn::span<std::uint8_t> output,
+  const std::shared_ptr<NativeWorkStatistics>& workStatistics)
+{
+  NativeWorkScope work(workStatistics, "tensor-bundle-sum", NativeWorkKind::LOCAL);
+  if (workStatistics) workStatistics->addCount("sum.accumulators", 1);
+  if (contributions.empty()) {
+    throw std::invalid_argument("tensor sum has no contributions");
+  }
+  // Validate every contribution and the destination before the first write. A rejected sum must
+  // leave the caller's borrowed output untouched.
+  const NamedTensorView* first = nullptr;
+  for (const auto& contribution : contributions) {
+    if (contribution.size() != 1) {
+      throw std::invalid_argument(
+        "single tensor sum contribution must hold exactly one tensor");
+    }
+    const auto& tensor = contribution.front();
+    validateSumTensor(tensor);
+    if (first == nullptr) {
+      first = &tensor;
+    }
+    else {
+      validateSumTensorMatches(*first, tensor);
+    }
+  }
+  if (!output.empty() && output.data() == nullptr) {
+    throw std::invalid_argument("tensor sum output has no storage");
+  }
+  if (output.size() != first->payload.size()) {
+    throw std::invalid_argument(
+      "tensor sum output size does not match its contribution");
+  }
+
+  if (first->elementType == TensorElementType::Float32) {
+    if (!output.empty()) {
+      std::memcpy(output.data(), first->payload.data(), output.size());
+    }
+    for (std::size_t index = 1; index < contributions.size(); ++index) {
+      accumulateFloat32Payload(output, contributions[index].front().payload);
+    }
+  }
+  else {
+    sumFloat16MemberInSealedOrder(output, contributions, 0);
+  }
+
+  if (workStatistics) {
+    workStatistics->addCount("sum.tensors", 1);
+    workStatistics->addCount("sum.bytes", output.size());
+    // Paired with the owned-bundle counters so a report can distinguish the direct borrowed-output
+    // path without reinterpreting sum.accumulators.
+    workStatistics->addCount("sum.directOutput", 1);
+  }
 }
 
 namespace {
@@ -1595,6 +1681,45 @@ stripGenerationEpochLineage(const TensorBundle& bundle)
   // Remove lineage from the model-facing payload without discarding the
   // runtime-only transport observation used by Provider accounting.
   result.transferObservation = bundle.transferObservation;
+  return result;
+}
+
+TensorBundle
+stripGenerationEpochLineageZeroCopy(TensorBundle&& bundle)
+{
+  if (bundle.localTensors || !isEncodedTensorBundle(bundle.payload)) {
+    return stripGenerationEpochLineage(bundle);
+  }
+  auto wireOwner = std::make_shared<const std::vector<std::uint8_t>>(std::move(bundle.payload));
+  auto views = decodeTensorBundleViews(*wireOwner);
+  const auto& reserved = generationEpochLineageTensorName();
+  const auto originalSize = views.size();
+  views.erase(std::remove_if(views.begin(), views.end(), [&] (const auto& tensor) {
+                return tensor.name == reserved;
+              }), views.end());
+  if (views.size() == originalSize) {
+    // No lineage tensor was present; restore original payload without extra encoding.
+    TensorBundle result;
+    result.name = std::move(bundle.name);
+    result.payload = *wireOwner;
+    result.expectedBytes = bundle.expectedBytes;
+    result.expectedSegments = bundle.expectedSegments;
+    result.transferObservation = std::move(bundle.transferObservation);
+    result.localDelivery = std::move(bundle.localDelivery);
+    return result;
+  }
+  if (views.empty()) {
+    throw std::invalid_argument("generation lineage cannot be the only tensor");
+  }
+  auto local = std::make_shared<LocalTensorBundle>();
+  local->tensors = std::move(views);
+  local->owner = std::move(wireOwner);
+  TensorBundle result;
+  result.name = std::move(bundle.name);
+  result.expectedBytes = tensorBundleWireSize(*local);
+  result.expectedSegments = bundle.expectedSegments;
+  result.localTensors = std::move(local);
+  result.transferObservation = std::move(bundle.transferObservation);
   return result;
 }
 

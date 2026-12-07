@@ -3,6 +3,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/OnnxRuntimeSessionCache.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/CudaDeviceIdentity.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/onnx-runtime-graph-metadata.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/onnx/onnx-tensor-exchange.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/onnx-tensor-type.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-io.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-admission.hpp"
@@ -377,6 +378,7 @@ materializeCausalPositionInputsV1(
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -384,7 +386,9 @@ materializeCausalPositionInputsV1(
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
+#include <sys/stat.h>
 #include <thread>
+#include <tuple>
 
 namespace ndnsf::di {
 namespace {
@@ -549,6 +553,8 @@ public:
   using CudaFree = int (*)(void*);
   using CudaGetDevice = int (*)(int*);
   using CudaSetDevice = int (*)(int);
+  using CudaStreamCreate = int (*)(void**);
+  using CudaStreamDestroy = int (*)(void*);
 
   CudaRuntimeApi()
   {
@@ -566,6 +572,8 @@ public:
     m_free = reinterpret_cast<CudaFree>(dlsym(m_handle, "cudaFree"));
     m_getDevice = reinterpret_cast<CudaGetDevice>(dlsym(m_handle, "cudaGetDevice"));
     m_setDevice = reinterpret_cast<CudaSetDevice>(dlsym(m_handle, "cudaSetDevice"));
+    m_streamCreate = reinterpret_cast<CudaStreamCreate>(dlsym(m_handle, "cudaStreamCreate"));
+    m_streamDestroy = reinterpret_cast<CudaStreamDestroy>(dlsym(m_handle, "cudaStreamDestroy"));
     if (m_malloc == nullptr || m_memcpy == nullptr || m_free == nullptr) {
       dlclose(m_handle);
       m_handle = nullptr;
@@ -574,6 +582,8 @@ public:
       m_free = nullptr;
       m_getDevice = nullptr;
       m_setDevice = nullptr;
+      m_streamCreate = nullptr;
+      m_streamDestroy = nullptr;
     }
   }
 
@@ -623,6 +633,24 @@ public:
     return m_free(pointer);
   }
 
+  bool
+  canManageStreams() const
+  {
+    return canSelectDevice() && m_streamCreate != nullptr && m_streamDestroy != nullptr;
+  }
+
+  int
+  streamCreate(void** stream) const
+  {
+    return canManageStreams() ? m_streamCreate(stream) : -1;
+  }
+
+  int
+  streamDestroy(void* stream) const
+  {
+    return canManageStreams() ? m_streamDestroy(stream) : -1;
+  }
+
 private:
   void* m_handle = nullptr;
   CudaMalloc m_malloc = nullptr;
@@ -630,6 +658,8 @@ private:
   CudaFree m_free = nullptr;
   CudaGetDevice m_getDevice = nullptr;
   CudaSetDevice m_setDevice = nullptr;
+  CudaStreamCreate m_streamCreate = nullptr;
+  CudaStreamDestroy m_streamDestroy = nullptr;
 };
 
 constexpr int cudaMemcpyHostToDevice = 1;
@@ -651,10 +681,403 @@ freeCudaPointers(CudaRuntimeApi& cuda,
   pointers.clear();
 }
 
+class SharedCudaDeviceContext;
+
+/**
+ * RAII-owned read-only GPU tensor shared across ONNX Runtime sessions via
+ * SessionOptions::AddInitializer. Freed immediately when the last referencing
+ * SharedSession closes.
+ */
+struct SharedGpuInitializer
+{
+  std::shared_ptr<SharedCudaDeviceContext> owner;
+  int deviceId = 0;
+  void* devicePtr = nullptr;
+  std::size_t bytes = 0;
+  std::vector<std::int64_t> dims;
+  ONNXTensorElementDataType elementType = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
+  Ort::Value ortValue{nullptr};
+
+  ~SharedGpuInitializer() noexcept;
+};
+
+/**
+ * Process-local shared CUDA allocator registration and compute stream owned
+ * through live SharedSession references.
+ *
+ * Tensor-parallel and layer-split plans load dozens of ORT sessions per
+ * Provider. Without a shared env CUDA BFC arena and compute stream, each
+ * session allocates its own private arena and cuBLAS/stream workspaces,
+ * multiplying runtime VRAM by the subgraph count. Holding this context via
+ * weak_ptr ensures the stream is destroyed as soon as the last session on the
+ * device closes.
+ */
+class SharedCudaDeviceContext : public std::enable_shared_from_this<SharedCudaDeviceContext>
+{
+public:
+  static std::shared_ptr<SharedCudaDeviceContext>
+  acquire(Ort::Env& env,
+          const OnnxRuntimeProviderSelection& selection,
+          const NativeModelRunnerSpec& spec)
+  {
+    int deviceId = 0;
+    try {
+      deviceId = std::stoi(selection.deviceId);
+    }
+    catch (const std::exception&) {
+      throw std::invalid_argument("invalid ONNX Runtime CUDA device ID: " + selection.deviceId);
+    }
+    if (deviceId < 0) {
+      throw std::invalid_argument("invalid ONNX Runtime CUDA device ID: " + selection.deviceId);
+    }
+
+    static std::mutex registryMutex;
+    static std::map<int, std::weak_ptr<SharedCudaDeviceContext>> registry;
+    std::lock_guard<std::mutex> lock(registryMutex);
+    const OrtEnv* envHandle = static_cast<const OrtEnv*>(env);
+    if (auto existing = registry[deviceId].lock()) {
+      if (existing->m_envHandle == envHandle) {
+        return existing;
+      }
+    }
+    auto created = std::shared_ptr<SharedCudaDeviceContext>(
+      new SharedCudaDeviceContext(env, deviceId, spec));
+    registry[deviceId] = created;
+    return created;
+  }
+
+  SharedCudaDeviceContext(const SharedCudaDeviceContext&) = delete;
+  SharedCudaDeviceContext& operator=(const SharedCudaDeviceContext&) = delete;
+
+  ~SharedCudaDeviceContext() noexcept
+  {
+    if (m_computeStream != nullptr && m_cuda.canManageStreams()) {
+      int previousDevice = -1;
+      const bool hadPrevious = m_cuda.getDevice(&previousDevice) == 0;
+      if (m_cuda.setDevice(m_deviceId) == 0) {
+        (void)m_cuda.streamDestroy(m_computeStream);
+      }
+      m_computeStream = nullptr;
+      if (hadPrevious && previousDevice != m_deviceId) {
+        (void)m_cuda.setDevice(previousDevice);
+      }
+    }
+  }
+
+  bool hasSharedEnvAllocator() const noexcept { return m_hasSharedEnvAllocator; }
+  void* computeStream() const noexcept { return m_computeStream; }
+  int deviceId() const noexcept { return m_deviceId; }
+
+  void
+  freeDeviceBuffer(void* pointer) const noexcept
+  {
+    if (pointer == nullptr || !m_cuda.available()) return;
+    int previousDevice = -1;
+    const bool hadPrevious = m_cuda.getDevice(&previousDevice) == 0;
+    if (!m_cuda.canSelectDevice() || m_cuda.setDevice(m_deviceId) == 0) {
+      (void)m_cuda.free(pointer);
+    }
+    if (hadPrevious && previousDevice != m_deviceId) {
+      (void)m_cuda.setDevice(previousDevice);
+    }
+  }
+
+  /**
+   * Acquire zero-copy read-only GPU buffers for large floating-point external
+   * initializers (such as RoPE cos/sin caches and tied embedding/LM-head tables)
+   * keyed by canonical external file identity, offset, length, dtype and shape.
+   */
+  std::vector<std::pair<std::string, std::shared_ptr<SharedGpuInitializer>>>
+  acquireSharedInitializers(const std::string& modelPath,
+                            const detail::OnnxRuntimeGraphMetadata& metadata,
+                            const std::string& role)
+  {
+    std::vector<std::pair<std::string, std::shared_ptr<SharedGpuInitializer>>> bound;
+    if (!m_cuda.available() || metadata.externalInitializers.empty()) {
+      return bound;
+    }
+    constexpr std::uint64_t kMinSharedInitializerBytes = 1024ULL * 1024ULL;
+    constexpr std::size_t kInitializerUploadChunkBytes = 8 * 1024 * 1024;
+    std::error_code ec;
+    const auto baseDir = std::filesystem::weakly_canonical(
+      std::filesystem::path(modelPath).parent_path(), ec);
+    if (ec || baseDir.empty()) {
+      return bound;
+    }
+    Ort::MemoryInfo cudaDeviceMemInfo(
+      "Cuda", OrtAllocatorType::OrtDeviceAllocator, m_deviceId, OrtMemTypeDefault);
+
+    std::size_t uploadedBytes = 0;
+    std::size_t reusedBytes = 0;
+    // Serialize cold initializer loads on this device. Concurrent sessions can
+    // share the result before a second upload consumes device memory.
+    std::lock_guard<std::mutex> lock(m_initializerMutex);
+    for (auto it = m_sharedInitializers.begin(); it != m_sharedInitializers.end();) {
+      if (it->second.expired()) {
+        it = m_sharedInitializers.erase(it);
+      }
+      else {
+        ++it;
+      }
+    }
+    for (const auto& entry : metadata.externalInitializers) {
+      if (entry.length < kMinSharedInitializerBytes) continue;
+      std::size_t elemBytes = 0;
+      ONNXTensorElementDataType ortType = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
+      // Only share floating-point read-only tables (RoPE caches, tied embeddings);
+      // integer metadata and packed quantized weights remain on ORT's default path.
+      if (entry.dataType == 1) { // FLOAT
+        elemBytes = 4;
+        ortType = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+      }
+      else if (entry.dataType == 10) { // FLOAT16
+        elemBytes = 2;
+        ortType = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+      }
+      else if (entry.dataType == 16) { // BFLOAT16
+        elemBytes = 2;
+        ortType = ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
+      }
+      else {
+        continue;
+      }
+
+      std::uint64_t expectedElements = 1;
+      bool shapeValid = !entry.dims.empty();
+      for (const auto dim : entry.dims) {
+        if (dim <= 0 ||
+            expectedElements > std::numeric_limits<std::uint64_t>::max() /
+                                 static_cast<std::uint64_t>(dim)) {
+          shapeValid = false;
+          break;
+        }
+        expectedElements *= static_cast<std::uint64_t>(dim);
+      }
+      if (!shapeValid || expectedElements > entry.length / elemBytes ||
+          expectedElements * elemBytes != entry.length) {
+        continue;
+      }
+
+      std::error_code locEc;
+      const auto resolved = std::filesystem::canonical(baseDir / entry.location, locEc);
+      if (locEc) continue;
+      // Keep external data resolution strictly inside the model artifact directory.
+      const auto rel = std::filesystem::relative(resolved, baseDir, locEc);
+      if (locEc || rel.empty() || rel.native().rfind("..", 0) == 0) continue;
+
+      struct stat st{};
+      if (stat(resolved.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+      const auto fileSize = static_cast<std::uint64_t>(st.st_size);
+      if (entry.offset > fileSize || entry.length > fileSize - entry.offset) continue;
+
+      const InitializerKey key{
+        resolved.string(),
+        static_cast<std::uint64_t>(st.st_dev),
+        static_cast<std::uint64_t>(st.st_ino),
+        fileSize,
+        static_cast<std::uint64_t>(st.st_mtim.tv_sec),
+        static_cast<std::uint64_t>(st.st_mtim.tv_nsec),
+        entry.offset,
+        entry.length,
+        entry.dataType,
+        entry.dims};
+
+      std::shared_ptr<SharedGpuInitializer> shared;
+      const auto found = m_sharedInitializers.find(key);
+      if (found != m_sharedInitializers.end()) {
+        shared = found->second.lock();
+      }
+      if (!shared) {
+        if (entry.length > std::numeric_limits<std::size_t>::max()) continue;
+        std::ifstream input(resolved, std::ios::binary);
+        if (!input) continue;
+        input.seekg(static_cast<std::streamoff>(entry.offset));
+        if (!input) continue;
+
+        auto created = std::make_shared<SharedGpuInitializer>();
+        created->owner = shared_from_this();
+        created->deviceId = m_deviceId;
+        created->bytes = static_cast<std::size_t>(entry.length);
+        created->dims = entry.dims;
+        created->elementType = ortType;
+        std::vector<char> hostBytes(std::min(created->bytes, kInitializerUploadChunkBytes));
+
+        int previousDevice = -1;
+        const bool hadPrevious = m_cuda.getDevice(&previousDevice) == 0;
+        bool copied = false;
+        if (!m_cuda.canSelectDevice() || m_cuda.setDevice(m_deviceId) == 0) {
+          if (m_cuda.malloc(&created->devicePtr, created->bytes) == 0 &&
+              created->devicePtr != nullptr) {
+            // Bound temporary host memory independently of the initializer size.
+            auto* destination = static_cast<char*>(created->devicePtr);
+            std::size_t offset = 0;
+            while (offset < created->bytes) {
+              const auto count = std::min(hostBytes.size(), created->bytes - offset);
+              input.read(hostBytes.data(), static_cast<std::streamsize>(count));
+              if (!input || m_cuda.memcpy(destination + offset, hostBytes.data(), count,
+                                          cudaMemcpyHostToDevice) != 0) {
+                break;
+              }
+              offset += count;
+            }
+            copied = offset == created->bytes;
+          }
+        }
+        if (hadPrevious && previousDevice != m_deviceId) {
+          (void)m_cuda.setDevice(previousDevice);
+        }
+        if (!copied) {
+          continue;
+        }
+        created->ortValue = Ort::Value::CreateTensor(
+          cudaDeviceMemInfo,
+          created->devicePtr,
+          created->bytes,
+          created->dims.data(),
+          created->dims.size(),
+          created->elementType);
+
+        m_sharedInitializers.insert_or_assign(key, created);
+        uploadedBytes += created->bytes;
+        shared = std::move(created);
+      }
+      else {
+        reusedBytes += shared->bytes;
+      }
+      bound.emplace_back(entry.name, std::move(shared));
+    }
+    if (!bound.empty() && isRuntimeEvidenceEnabled()) {
+      std::ostringstream record;
+      record << "NDNSF_DI_CUDA_INITIALIZERS role=" << role
+             << " device=" << m_deviceId
+             << " uploadedBytes=" << uploadedBytes
+             << " reusedBytes=" << reusedBytes;
+      logRuntimeEvidence(record.str());
+    }
+    return bound;
+  }
+
+private:
+  using InitializerKey = std::tuple<std::string, std::uint64_t, std::uint64_t, std::uint64_t,
+                                    std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t,
+                                    std::int32_t, std::vector<std::int64_t>>;
+  SharedCudaDeviceContext(Ort::Env& env, int deviceId, const NativeModelRunnerSpec& spec)
+    : m_envHandle(static_cast<const OrtEnv*>(env))
+    , m_deviceId(deviceId)
+  {
+    const auto& api = Ort::GetApi();
+    if (api.CreateAndRegisterAllocatorV2 != nullptr && api.CreateArenaCfgV2 != nullptr) {
+      std::vector<const char*> arenaKeys;
+      std::vector<std::size_t> arenaValues;
+      const auto gpuMemLimit = runnerMetadataValue(spec, {"gpuMemLimitMb", "gpu_mem_limit_mb"});
+      if (!gpuMemLimit.empty()) {
+        if (gpuMemLimit.size() > 6 ||
+            !std::all_of(gpuMemLimit.begin(), gpuMemLimit.end(),
+                         [] (char ch) { return ch >= '0' && ch <= '9'; })) {
+          throw std::invalid_argument("invalid gpuMemLimitMb runner metadata");
+        }
+        const std::uint64_t megabytes = std::stoull(gpuMemLimit);
+        if (megabytes == 0 || megabytes > 65536) {
+          throw std::invalid_argument("invalid gpuMemLimitMb runner metadata");
+        }
+        arenaKeys.push_back("max_mem");
+        arenaValues.push_back(static_cast<std::size_t>(megabytes * 1024ULL * 1024ULL));
+      }
+      const auto arenaSetting = runnerMetadataValue(
+        spec, {"arenaExtendStrategy", "arena_extend_strategy"});
+      if (!arenaSetting.empty()) {
+        if (arenaSetting != "kSameAsRequested" && arenaSetting != "kNextPowerOfTwo") {
+          throw std::invalid_argument("invalid arenaExtendStrategy runner metadata");
+        }
+        arenaKeys.push_back("arena_extend_strategy");
+        arenaValues.push_back(arenaSetting == "kSameAsRequested" ? 1U : 0U);
+      }
+
+      OrtArenaCfg* rawArenaCfg = nullptr;
+      std::unique_ptr<OrtArenaCfg, decltype(api.ReleaseArenaCfg)> arenaCfg(
+        nullptr, api.ReleaseArenaCfg);
+      if (!arenaKeys.empty()) {
+        Ort::ThrowOnError(api.CreateArenaCfgV2(
+          arenaKeys.data(), arenaValues.data(), arenaKeys.size(), &rawArenaCfg));
+        arenaCfg.reset(rawArenaCfg);
+      }
+
+      Ort::MemoryInfo cudaMemInfo(
+        "Cuda", OrtAllocatorType::OrtArenaAllocator, deviceId, OrtMemTypeDefault);
+      const std::string deviceStr = std::to_string(deviceId);
+      const char* optKeys[] = {"device_id"};
+      const char* optVals[] = {deviceStr.c_str()};
+      OrtStatus* status = api.CreateAndRegisterAllocatorV2(
+        static_cast<OrtEnv*>(env), "CUDAExecutionProvider", cudaMemInfo,
+        arenaCfg.get(), optKeys, optVals, 1);
+      if (status == nullptr) {
+        m_hasSharedEnvAllocator = true;
+        if (isRuntimeEvidenceEnabled()) {
+          std::ostringstream record;
+          record << "NDNSF_DI_CUDA_ARENA device=" << deviceId
+                 << " extendStrategy=" << (arenaSetting.empty() ? "default" : arenaSetting)
+                 << " memoryLimitMiB=" << (gpuMemLimit.empty() ? "default" : gpuMemLimit);
+          logRuntimeEvidence(record.str());
+        }
+      }
+      else {
+        const std::string message = api.GetErrorMessage(status);
+        api.ReleaseStatus(status);
+        // ORT keeps the underlying Env singleton alive across overlapping
+        // Ort::Env wrappers; reusing an already-registered CUDA allocator is safe.
+        if (message.find("already") != std::string::npos) {
+          m_hasSharedEnvAllocator = true;
+        }
+        else {
+          logRuntimeWarn(
+            "NDNSF_DI_CUDA_ENV_ALLOCATOR_UNAVAILABLE device=" + deviceStr +
+            " detail=" + message);
+        }
+      }
+    }
+
+    if (m_cuda.canManageStreams()) {
+      int previousDevice = -1;
+      const bool hadPrevious = m_cuda.getDevice(&previousDevice) == 0;
+      if (m_cuda.setDevice(m_deviceId) == 0) {
+        void* stream = nullptr;
+        if (m_cuda.streamCreate(&stream) == 0 && stream != nullptr) {
+          m_computeStream = stream;
+        }
+      }
+      if (hadPrevious && previousDevice != m_deviceId) {
+        (void)m_cuda.setDevice(previousDevice);
+      }
+    }
+  }
+
+  const OrtEnv* m_envHandle = nullptr;
+  int m_deviceId = 0;
+  CudaRuntimeApi m_cuda;
+  void* m_computeStream = nullptr;
+  bool m_hasSharedEnvAllocator = false;
+  mutable std::mutex m_initializerMutex;
+  std::map<InitializerKey, std::weak_ptr<SharedGpuInitializer>> m_sharedInitializers;
+};
+
+SharedGpuInitializer::~SharedGpuInitializer() noexcept
+{
+  ortValue = Ort::Value{nullptr};
+  if (devicePtr != nullptr && owner) {
+    owner->freeDeviceBuffer(devicePtr);
+    devicePtr = nullptr;
+  }
+}
+
 Ort::SessionOptions
-makeSessionOptions(const OnnxRuntimeProviderSelection& selection,
-                   const NativeModelRunnerSpec& spec,
-                   const detail::OnnxRuntimeGraphMetadata& graphMetadata)
+makeSessionOptions(
+  const OnnxRuntimeProviderSelection& selection,
+  const NativeModelRunnerSpec& spec,
+  const detail::OnnxRuntimeGraphMetadata& graphMetadata,
+  const SharedCudaDeviceContext* cudaContext,
+  OnnxTensorExchange* tensorExchange,
+  const std::vector<std::pair<std::string, std::shared_ptr<SharedGpuInitializer>>>&
+    sharedInitializers)
 {
   Ort::SessionOptions options;
   options.SetIntraOpNumThreads(1);
@@ -663,7 +1086,8 @@ makeSessionOptions(const OnnxRuntimeProviderSelection& selection,
   if (selection.selectedProvider == "cpu") {
     // A sealed dependency entry may be entirely shape arithmetic. Preserve
     // its executable nodes so the request's device profile can attest it.
-    options.SetGraphOptimizationLevel(spec.deferDependencyInputWarmup
+    // A fused interval needs the ordinary CPU constant folding, including the head weights.
+    options.SetGraphOptimizationLevel(spec.deferDependencyInputWarmup && tensorExchange == nullptr
       ? GraphOptimizationLevel::ORT_DISABLE_ALL : GraphOptimizationLevel::ORT_ENABLE_BASIC);
     if (runnerMetadataBool(spec, {"disableCpuMemArena"}))
       options.DisableCpuMemArena();
@@ -755,6 +1179,23 @@ makeSessionOptions(const OnnxRuntimeProviderSelection& selection,
       keys.push_back("gpu_mem_limit");
       values.push_back(gpuMemLimitBytes.c_str());
     }
+    std::string sharedStreamValue;
+    if (cudaContext != nullptr && cudaContext->computeStream() != nullptr) {
+      sharedStreamValue = std::to_string(
+        reinterpret_cast<std::uintptr_t>(cudaContext->computeStream()));
+      keys.push_back("has_user_compute_stream");
+      values.push_back("1");
+      keys.push_back("user_compute_stream");
+      values.push_back(sharedStreamValue.c_str());
+    }
+    if (cudaContext != nullptr && cudaContext->hasSharedEnvAllocator()) {
+      options.AddConfigEntry("session.use_env_allocators", "1");
+    }
+    for (const auto& [name, initializer] : sharedInitializers) {
+      if (initializer && initializer->ortValue) {
+        options.AddInitializer(name.c_str(), static_cast<const OrtValue*>(initializer->ortValue));
+      }
+    }
     Ort::ThrowOnError(api.UpdateCUDAProviderOptions(cudaOptions.get(), keys.data(),
                                                     values.data(), keys.size()));
     options.AppendExecutionProvider_CUDA_V2(*cudaOptions);
@@ -766,7 +1207,7 @@ makeSessionOptions(const OnnxRuntimeProviderSelection& selection,
       spec, {"declaredCpuOps", "declared_cpu_ops"});
     if (declaredCpuOps.empty() &&
         !runnerMetadataBool(spec, {"allowCpuFallback", "allow_cpu_fallback"}) &&
-        graphMetadata.hostMetadataNodes.empty()) {
+        graphMetadata.hostMetadataNodes.empty() && graphMetadata.hostExchangeNodes.empty()) {
       options.AddConfigEntry("session.disable_cpu_ep_fallback", "1");
     }
   }
@@ -775,6 +1216,15 @@ makeSessionOptions(const OnnxRuntimeProviderSelection& selection,
   const auto customOpsLibrary = nativeRunnerCustomOpsLibrary(spec);
   if (!customOpsLibrary.empty())
     options.RegisterCustomOpsLibrary(customOpsLibrary.c_str());
+  if (tensorExchange != nullptr) {
+    if (!spec.deferDependencyInputWarmup ||
+        spec.metadata.count("automaticIoContract") != 0 || !customOpsLibrary.empty())
+      throw std::invalid_argument("invalid ONNX session options for a sealed exchange interval");
+    if (selection.selectedProvider == "cuda" &&
+        graphMetadata.hostExchangeNodes.size() != spec.onnxExchangeSteps.size())
+      throw std::invalid_argument("CUDA interval lacks its sealed exchange node inventory");
+    tensorExchange->addTo(options);
+  }
   return options;
 }
 
@@ -1540,6 +1990,14 @@ readAutomaticSourceBinding(const NativeModelRunnerSpec& spec)
 class OnnxRuntimeModelRunner::SharedSession
 {
 public:
+  struct CachedInputMeta
+  {
+    std::string name;
+    ONNXTensorElementDataType elementType = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
+    std::vector<std::int64_t> shape;
+    std::vector<std::string> symbolicDimensions;
+  };
+
   explicit SharedSession(const NativeModelRunnerSpec& spec)
     : automaticIo(readAutomaticOnnxRunnerIo(spec))
     , automaticSource(readAutomaticSourceBinding(spec))
@@ -1550,25 +2008,54 @@ public:
                     spec.metadata.count("evidence.providerBootId") != 0 &&
                     !runnerMetadataBool(spec, {"allowCpuFallback", "allow_cpu_fallback"}) &&
                     !runnerMetadataValue(
-                      spec, {"providerProfilePrefix", "provider_profile_prefix"}).empty()))
-    , sessionOptions(makeSessionOptions(selection, spec, graphMetadata))
+                      spec, {"providerProfilePrefix", "provider_profile_prefix"}).empty(),
+                    selection.selectedProvider == "cuda" ? spec.onnxExchangeSteps :
+                                                          std::vector<std::string>{}))
+    , cudaDeviceContext(selection.selectedProvider == "cuda"
+        ? SharedCudaDeviceContext::acquire(environment, selection, spec)
+        : nullptr)
+    , sharedGpuInitializers(cudaDeviceContext
+        ? cudaDeviceContext->acquireSharedInitializers(spec.path, graphMetadata, spec.role)
+        : std::vector<std::pair<std::string, std::shared_ptr<SharedGpuInitializer>>>{})
+    , tensorExchange(spec.onnxExchangeSteps.empty() ? nullptr :
+                     std::make_unique<OnnxTensorExchange>())
+    , sessionOptions(makeSessionOptions(selection, spec, graphMetadata, cudaDeviceContext.get(),
+                                        tensorExchange.get(), sharedGpuInitializers))
     , session(environment, spec.path.c_str(), sessionOptions)
   {
     detail::verifyOnnxRuntimeGraphMetadataSource(spec.path, graphMetadata);
+    Ort::AllocatorWithDefaultOptions allocator;
+    const auto inputCount = session.GetInputCount();
+    defaultInputNames.reserve(inputCount);
+    cachedInputs.reserve(inputCount);
+    for (std::size_t index = 0; index < inputCount; ++index) {
+      auto name = session.GetInputNameAllocated(index, allocator);
+      defaultInputNames.emplace_back(name.get());
+      CachedInputMeta meta;
+      meta.name = defaultInputNames.back();
+      auto typeInfo = session.GetInputTypeInfo(index);
+      auto tensorInfo = typeInfo.GetTensorTypeAndShapeInfo();
+      meta.elementType = tensorInfo.GetElementType();
+      meta.shape = tensorInfo.GetShape();
+      std::vector<const char*> symbolicPtrs(tensorInfo.GetDimensionsCount());
+      if (!symbolicPtrs.empty()) {
+        tensorInfo.GetSymbolicDimensions(symbolicPtrs.data(), symbolicPtrs.size());
+      }
+      meta.symbolicDimensions.reserve(symbolicPtrs.size());
+      for (const auto* symbolic : symbolicPtrs) {
+        meta.symbolicDimensions.emplace_back(symbolic == nullptr ? "" : symbolic);
+      }
+      cachedInputs.push_back(std::move(meta));
+    }
+    const auto outputCount = session.GetOutputCount();
+    defaultOutputNames.reserve(outputCount);
+    for (std::size_t index = 0; index < outputCount; ++index) {
+      auto name = session.GetOutputNameAllocated(index, allocator);
+      defaultOutputNames.emplace_back(name.get());
+    }
     if (automaticIo) {
-      const auto names = [this] (bool inputs) {
-        Ort::AllocatorWithDefaultOptions allocator;
-        std::vector<std::string> result;
-        const auto count = inputs ? session.GetInputCount() : session.GetOutputCount();
-        result.reserve(count);
-        for (std::size_t index = 0; index < count; ++index) {
-          auto name = inputs ? session.GetInputNameAllocated(index, allocator)
-                             : session.GetOutputNameAllocated(index, allocator);
-          result.emplace_back(name.get());
-        }
-        return result;
-      };
-      if (names(true) != automaticIo->io.inputNames || names(false) != automaticIo->io.outputNames)
+      if (defaultInputNames != automaticIo->io.inputNames ||
+          defaultOutputNames != automaticIo->io.outputNames)
         throw std::invalid_argument("AUTOMATIC_IO_SESSION_SIGNATURE");
     }
   }
@@ -1580,8 +2067,15 @@ public:
   Ort::Env environment;
   OnnxRuntimeProviderSelection selection;
   detail::OnnxRuntimeGraphMetadata graphMetadata;
+  std::shared_ptr<SharedCudaDeviceContext> cudaDeviceContext;
+  // Outlives session so AddInitializer Ort::Value views stay valid through teardown.
+  std::vector<std::pair<std::string, std::shared_ptr<SharedGpuInitializer>>> sharedGpuInitializers;
+  std::unique_ptr<OnnxTensorExchange> tensorExchange;
   Ort::SessionOptions sessionOptions;
   Ort::Session session;
+  std::vector<std::string> defaultInputNames;
+  std::vector<std::string> defaultOutputNames;
+  std::vector<CachedInputMeta> cachedInputs;
 
   // Shared by the load owner and every cache-hit wrapper so a skipped
   // unranked-input warm-up is not reported as a completed warm-up.
@@ -1607,12 +2101,20 @@ public:
     , stateInitialValues(declaredStateInitialValues(spec))
     , profilingEnabled(!runnerMetadataValue(
         spec, {"providerProfilePrefix", "provider_profile_prefix"}).empty())
+    , cpuMemoryInfo(Ort::MemoryInfo::CreateCpu(OrtAllocatorType::OrtArenaAllocator,
+                                               OrtMemTypeDefault))
   {
+    if (selection.selectedProvider == "cuda" && sharedSession->cudaDeviceContext) {
+      cudaMemoryInfo.emplace(
+        "Cuda", OrtAllocatorType::OrtArenaAllocator,
+        sharedSession->cudaDeviceContext->deviceId(), OrtMemTypeDefault);
+    }
     if (sharedSession->automaticIo) {
       if (!sharedSession->automaticIo->io.stateInputNames.empty()) {
         statefulIo = std::shared_ptr<const StatefulOnnxIoContractV1>(
           sharedSession, &sharedSession->automaticIo->io);
       }
+      initializeCachedIoLayout(spec);
       validateDeclaredStateInitialValues();
       return;
     }
@@ -1626,6 +2128,7 @@ public:
       spec, {"statefulModel", "stateful_model", "stateful"}) ||
       !statefulInputMetadata.empty() || !statefulOutputMetadata.empty();
     if (!statefulDeclared) {
+      initializeCachedIoLayout(spec);
       validateDeclaredStateInitialValues();
       return;
     }
@@ -1727,6 +2230,7 @@ public:
       causalPositionInputs = std::move(positions);
     }
     statefulIo = std::make_shared<const StatefulOnnxIoContractV1>(std::move(contract));
+    initializeCachedIoLayout(spec);
     validateDeclaredStateInitialValues();
   }
 
@@ -1754,6 +2258,47 @@ public:
    * contract error rather than an ignored hint.  A non-stateful model cannot
    * carry any declaration at all.
    */
+  void
+  initializeCachedIoLayout(const NativeModelRunnerSpec& spec)
+  {
+    if (sharedSession->automaticIo) {
+      resolvedInputNames = sharedSession->automaticIo->io.inputNames;
+      resolvedOutputNames = sharedSession->automaticIo->io.outputNames;
+    }
+    else {
+      resolvedInputNames = metadataNames(
+        spec, {"inputNames", "input_names", "input_tensors", "input_tensor"});
+      if (resolvedInputNames.empty()) {
+        resolvedInputNames = sharedSession->defaultInputNames;
+      }
+      if (statefulIo) {
+        resolvedInputNames = statefulIo->inputNames;
+      }
+      resolvedOutputNames = metadataNames(
+        spec, {"outputNames", "output_names", "output_tensors", "output_tensor"});
+      if (resolvedOutputNames.empty()) {
+        resolvedOutputNames = sharedSession->defaultOutputNames;
+      }
+      if (statefulIo) {
+        resolvedOutputNames = statefulIo->outputNames;
+      }
+    }
+    inputIsState.resize(resolvedInputNames.size(), false);
+    outputIsState.resize(resolvedOutputNames.size(), false);
+    if (statefulIo) {
+      for (std::size_t i = 0; i < resolvedInputNames.size(); ++i) {
+        inputIsState[i] = std::find(statefulIo->stateInputNames.begin(),
+                                    statefulIo->stateInputNames.end(),
+                                    resolvedInputNames[i]) != statefulIo->stateInputNames.end();
+      }
+      for (std::size_t i = 0; i < resolvedOutputNames.size(); ++i) {
+        outputIsState[i] = std::find(statefulIo->stateOutputNames.begin(),
+                                     statefulIo->stateOutputNames.end(),
+                                     resolvedOutputNames[i]) != statefulIo->stateOutputNames.end();
+      }
+    }
+  }
+
   void
   validateDeclaredStateInitialValues() const
   {
@@ -1783,6 +2328,12 @@ public:
   std::optional<CausalPositionInputContractV1> causalPositionInputs;
   bool profilingEnabled = false;
   bool profilingFailed = false;
+  Ort::MemoryInfo cpuMemoryInfo;
+  std::optional<Ort::MemoryInfo> cudaMemoryInfo;
+  std::vector<std::string> resolvedInputNames;
+  std::vector<std::string> resolvedOutputNames;
+  std::vector<bool> inputIsState;
+  std::vector<bool> outputIsState;
   // Monotonic per-session capture index. Each sampled execution epoch gets its
   // own run-scoped profile prefix so later epochs extend the audit.
   std::uint64_t profileSampleCount = 0;
@@ -1954,6 +2505,7 @@ OnnxRuntimeModelRunner::OnnxRuntimeModelRunner(
     m_spec, {"providerProfilePrefix", "provider_profile_prefix"}).empty();
   const bool sessionEligible = !profilingRequested &&
     selection.selectedProvider == "cpu" &&
+    m_spec.onnxExchangeSteps.empty() &&
     (!protectedBacking || protectedResidentAdmitted);
   // Session reuse is an immutable ONNX admission property, not a residency
   // hint. The identity includes the model, graph, backend, ORT, IO/KV and
@@ -2220,6 +2772,15 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
   if (modelProbe && kind != InvocationKind::MODEL_WARMUP)
     throw std::logic_error("model probe is not a request invocation");
   const auto binding = kind == InvocationKind::REQUEST ? ctx.automaticBinding : nullptr;
+  auto* tensorExchange = m_impl->sharedSession->tensorExchange.get();
+  if (static_cast<bool>(tensorExchange) != static_cast<bool>(ctx.exchangeTensor))
+    throw std::invalid_argument("ONNX invocation does not match its sealed exchange binding");
+  const auto runBackend = [&](const auto& run) {
+    if (tensorExchange != nullptr)
+      tensorExchange->runWithExchange(m_spec.onnxExchangeSteps, ctx.exchangeTensor, run);
+    else
+      run();
+  };
   if (kind == InvocationKind::REQUEST) {
     if (static_cast<bool>(m_impl->sharedSession->automaticSource) != static_cast<bool>(binding))
       throw std::invalid_argument("AUTOMATIC_REQUEST_BINDING_REQUIRED");
@@ -2257,27 +2818,10 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
   }
   const auto& effectiveContext = redistributedContext ? *redistributedContext : ctx;
   contextWork.finish();
-  Ort::AllocatorWithDefaultOptions allocator;
-  Ort::MemoryInfo memoryInfo = Ort::MemoryInfo::CreateCpu(
-    OrtAllocatorType::OrtArenaAllocator,
-    OrtMemTypeDefault);
+  const auto& memoryInfo = m_impl->cpuMemoryInfo;
 
   const auto& automaticIo = m_impl->sharedSession->automaticIo;
-  std::vector<std::string> legacyInputNames;
-  if (!automaticIo) {
-    legacyInputNames = metadataNames(
-      m_spec, {"inputNames", "input_names", "input_tensors", "input_tensor"});
-    if (legacyInputNames.empty()) {
-      const auto count = m_impl->session.GetInputCount();
-      for (std::size_t i = 0; i < count; ++i) {
-        auto name = m_impl->session.GetInputNameAllocated(i, allocator);
-        legacyInputNames.emplace_back(name.get());
-      }
-    }
-    if (m_impl->statefulIo)
-      legacyInputNames = m_impl->statefulIo->inputNames;
-  }
-  const auto& inputNames = automaticIo ? automaticIo->io.inputNames : legacyInputNames;
+  const auto& inputNames = m_impl->resolvedInputNames;
   std::map<std::string, TensorBundle> causalPositionInputs;
   if (m_impl->causalPositionInputs) {
     if (kind == InvocationKind::MODEL_WARMUP) {
@@ -2347,27 +2891,15 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
   std::vector<NamedTensorView> actualCpuControls;
   std::optional<std::map<std::string, NamedTensor>> derivedInputs;
   if (binding) observedInputs.reserve(inputNames.size());
+  const auto& cachedInputs = m_impl->sharedSession->cachedInputs;
   for (std::size_t i = 0; i < inputNames.size(); ++i) {
     const auto& inputName = inputNames[i];
-    auto typeInfo = m_impl->session.GetInputTypeInfo(i);
-    auto tensorInfo = typeInfo.GetTensorTypeAndShapeInfo();
-    std::vector<const char*> symbolicDimensions(tensorInfo.GetDimensionsCount());
-    if (!symbolicDimensions.empty()) {
-      tensorInfo.GetSymbolicDimensions(symbolicDimensions.data(), symbolicDimensions.size());
-    }
-    std::vector<std::string> symbolicDimensionNames;
-    symbolicDimensionNames.reserve(symbolicDimensions.size());
-    for (const auto* symbolic : symbolicDimensions) {
-      symbolicDimensionNames.emplace_back(symbolic == nullptr ? "" : symbolic);
-    }
-    const bool isStateInput = m_impl->statefulIo &&
-      std::find(m_impl->statefulIo->stateInputNames.begin(),
-                m_impl->statefulIo->stateInputNames.end(), inputName) !=
-        m_impl->statefulIo->stateInputNames.end();
-    inputShapes.push_back(automaticIo ? tensorInfo.GetShape() : shapeForInput(
-      m_spec, inputName, i, tensorInfo.GetShape(),
+    const auto& inputMeta = cachedInputs.at(i);
+    const bool isStateInput = m_impl->inputIsState[i];
+    inputShapes.push_back(automaticIo ? inputMeta.shape : shapeForInput(
+      m_spec, inputName, i, inputMeta.shape,
       isStateInput && effectiveContext.inferenceEpoch == 0,
-      symbolicDimensionNames));
+      inputMeta.symbolicDimensions));
     if (residentState && isStateInput && !explicitDeltaState &&
         (effectiveContext.inferenceEpoch > 0 || restoringConversation)) {
       const std::map<std::string, Ort::Value>* stateMap = nullptr;
@@ -2474,7 +3006,7 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
           }
           NamedTensor state;
           state.name = inputName;
-          state.elementType = fromOnnxElementType(tensorInfo.GetElementType());
+          state.elementType = fromOnnxElementType(inputMeta.elementType);
           state.shape = inputShapes.back();
           state.payload.assign(
             elementCount(state.shape) * tensorElementByteSize(state.elementType), 0);
@@ -2493,7 +3025,7 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
     }
     if (automaticIo && !generatedInput && !isEncodedTensorBundle(inputBundle->payload))
       throw std::invalid_argument("AUTOMATIC_IO_NAMED_INPUT_REQUIRED: " + inputName);
-    const auto expectedType = tensorInfo.GetElementType();
+    const auto expectedType = inputMeta.elementType;
     NativeWorkScope tensorWork(ctx.workStatistics, "onnx-input-tensor", NativeWorkKind::LOCAL);
     auto tensor = generatedInput ? std::move(*generatedInput) :
       tensorForInput(*inputBundle, inputName, inputShapes.back());
@@ -2554,21 +3086,7 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
     if (resetResidentState) m_impl->eraseSessionStateLocked(effectiveContext.sessionId);
   }
 
-  std::vector<std::string> legacyOutputNames;
-  if (!automaticIo) {
-    legacyOutputNames = metadataNames(
-      m_spec, {"outputNames", "output_names", "output_tensors", "output_tensor"});
-    if (legacyOutputNames.empty()) {
-      const auto count = m_impl->session.GetOutputCount();
-      for (std::size_t i = 0; i < count; ++i) {
-        auto name = m_impl->session.GetOutputNameAllocated(i, allocator);
-        legacyOutputNames.emplace_back(name.get());
-      }
-    }
-    if (m_impl->statefulIo)
-      legacyOutputNames = m_impl->statefulIo->outputNames;
-  }
-  const auto& outputNames = automaticIo ? automaticIo->io.outputNames : legacyOutputNames;
+  const auto& outputNames = m_impl->resolvedOutputNames;
 
   if (logBackendTiming) {
     std::ostringstream record;
@@ -2612,7 +3130,6 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
   }
   std::vector<Ort::Value> outputs;
   std::optional<Ort::IoBinding> ioBinding;
-  std::optional<Ort::MemoryInfo> cudaMemoryInfo;
   std::size_t deviceStateOutputsBound = 0;
   const bool logRunPhase = collectBackendTiming && isRuntimeEvidenceEnabled();
   std::string phaseAttempt;
@@ -2635,11 +3152,6 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
   };
   if (residentState) {
     ioBinding.emplace(m_impl->session);
-    if (deviceResidentState) {
-      cudaMemoryInfo.emplace(
-        "Cuda", OrtAllocatorType::OrtArenaAllocator,
-        std::stoi(m_impl->selection.deviceId), OrtMemTypeDefault);
-    }
     for (const auto& name : inputNames) {
       const auto deviceInput = boundDeviceInputs.find(name);
       if (deviceInput != boundDeviceInputs.end()) {
@@ -2657,15 +3169,13 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
       }
       ioBinding->BindInput(name.c_str(), inputValues[cpuInput->second]);
     }
-    for (const auto& name : outputNames) {
-      const bool stateOutput = std::find(
-        m_impl->statefulIo->stateOutputNames.begin(),
-        m_impl->statefulIo->stateOutputNames.end(), name) !=
-          m_impl->statefulIo->stateOutputNames.end();
+    for (std::size_t outIdx = 0; outIdx < outputNames.size(); ++outIdx) {
+      const auto& name = outputNames[outIdx];
+      const bool stateOutput = m_impl->outputIsState[outIdx];
       if (stateOutput && deviceResidentState) {
         // Let ORT allocate state outputs on CUDA.  The resulting Ort::Value is
         // retained in the session map and rebound on the next epoch.
-        ioBinding->BindOutput(name.c_str(), cudaMemoryInfo->GetConst());
+        ioBinding->BindOutput(name.c_str(), m_impl->cudaMemoryInfo->GetConst());
         ++deviceStateOutputsBound;
       }
       else {
@@ -2677,7 +3187,7 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
       NativeWorkScope backendWork(ctx.workStatistics, "onnx-run-envelope", NativeWorkKind::BACKEND);
       ScopedBackendExecutionTiming timing(
         m_impl->runtimeMetrics, effectiveContext, collectBackendTiming);
-      m_impl->session.Run(runOptions, *ioBinding);
+      runBackend([&] { m_impl->session.Run(runOptions, *ioBinding); });
       // The engine interval ends only when device outputs are ready. Leaving
       // synchronization outside it misattributes inference wait to DI work.
       ioBinding->SynchronizeOutputs();
@@ -2697,13 +3207,11 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
       NativeWorkScope backendWork(ctx.workStatistics, "onnx-run-envelope", NativeWorkKind::BACKEND);
       ScopedBackendExecutionTiming timing(
         m_impl->runtimeMetrics, effectiveContext, collectBackendTiming);
-      outputs = m_impl->session.Run(
-        runOptions,
-        inputNamePtrs.data(),
-        inputValues.data(),
-        inputValues.size(),
-        outputNamePtrs.data(),
-        outputNamePtrs.size());
+      runBackend([&] {
+        outputs = m_impl->session.Run(runOptions, inputNamePtrs.data(), inputValues.data(),
+                                      inputValues.size(), outputNamePtrs.data(),
+                                      outputNamePtrs.size());
+      });
       timing.complete();
     }
     traceRunPhase("ortRunEnd");
@@ -2740,7 +3248,7 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
       m_impl->sharedSession->graphMetadata.optionalModelNodes,
       m_impl->sharedSession->graphMetadata.modelNodeAliases,
       {effectiveContext.inferenceEpoch, ctx.requestId, ctx.attemptEpoch},
-      declaredCpuOps);
+      declaredCpuOps, m_impl->sharedSession->graphMetadata.hostExchangeNodes);
     m_evidence->profileRequestId = ctx.requestId;
     m_evidence->profileAttemptEpoch = ctx.attemptEpoch;
     m_impl->profilingFailed = false;
@@ -2860,6 +3368,7 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
     // Invocation and actual inputs/outputs were admitted above. Borrow the exact
     // bound prefix, including resident state, rather than reselecting ctx inputs.
     const auto normalized = binding->normalizeStateFeedback(rawState, effectiveContext, predecessors);
+    Ort::AllocatorWithDefaultOptions allocator;
     for (const auto& tensor : normalized) {
       if (effectiveContext.executionGuard) effectiveContext.executionGuard();
       Ort::Value value = deviceResidentState ?

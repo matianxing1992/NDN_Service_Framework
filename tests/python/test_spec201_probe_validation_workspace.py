@@ -64,9 +64,9 @@ def test_existing_file_is_preserved(probe_module, tmp_path):
 def test_sync_state_rule_is_exact_and_keeps_fixed_member_trust(probe_module, tmp_path):
     anchor = tmp_path / 'root.cert'
     schema = probe_module.render_anchored_probe_validation_schema(
-        '/app', [anchor], sync_prefix='/app/group')
-    assert '^<app|8=app><group|8=group><v=3|54=%03>$' in schema
+        '/my-app', [anchor], sync_prefix='/my-app/group')
     state_rule = schema.split('\n', 2)[0:2]
+    assert 'filter { type name name "/my-app/group/54=%03" relation equal }' in state_rule[0]
     assert 'hyper-relation' not in '\n'.join(state_rule)
     assert 'key-locator { type name regex' in '\n'.join(state_rule)
     assert 'hyper-relation' in schema

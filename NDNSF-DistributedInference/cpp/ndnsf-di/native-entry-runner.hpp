@@ -123,6 +123,7 @@ public:
                     ChildFactory childFactory, SpecFactory specFactory, bool releaseAfterCall);
 
   std::map<std::string, TensorBundle> run(const RoleExecutionContext& ctx) override;
+  const NativeStepInterval* stepInterval() const noexcept override;
   const std::vector<NativeSubgraphEntryContract>& entryContracts() const { return m_entries; }
   std::string checkTemplate(const std::vector<NativeExecutionStepSpec>& steps,
                             const std::string& unitId) const;
@@ -140,11 +141,17 @@ public:
   std::optional<ExecutionEvidence> executionEvidenceSnapshot() const override;
   std::optional<NativeRuntimeMetrics> runtimeMetricsSnapshot() const override;
 
+protected:
+  /** Bind a resident child to the compiled suffix before publishing this runner. */
+  void bindStepInterval(std::string entryId, NativeStepInterval interval);
+
 private:
   const NativeSubgraphEntryContract* findEntry(const std::string& entryId) const;
 
   std::vector<NativeSubgraphEntryContract> m_entries;
   std::map<std::string, std::shared_ptr<NativeModelRunner>> m_children;
+  std::optional<NativeStepInterval> m_interval;
+  NativeModelRunner* m_intervalChild = nullptr;
   ChildFactory m_callFactory;
   std::map<std::string, NativeModelRunnerSpec> m_callSpecs;
   std::map<std::string, std::optional<ExecutionEvidence>> m_readiness;

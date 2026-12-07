@@ -249,6 +249,7 @@ struct Options
   std::size_t workers = 1;
   std::size_t handlerThreads = 4;
   std::size_t ackThreads = 2;
+  bool compileTpOnnx = false;
   std::optional<int> runForMs;
   bool checkOnly = false;
   bool serve = false;
@@ -947,6 +948,9 @@ parseArgs(int argc, char** argv)
     else if (arg == "--ack-threads") {
       options.ackThreads = parseWorkers(readValue(), true);
     }
+    else if (arg == "--compile-tp-onnx") {
+      options.compileTpOnnx = true;
+    }
     else if (arg == "--check-only") {
       options.checkOnly = true;
     }
@@ -1548,16 +1552,10 @@ main(int argc, char** argv)
       // boundary the T002 run recorded.
       //
       // The plan's layer count is not known here (it comes from the admitted
-      // catalog when the runner is built), so the bound is a floor sized for the
-      // deepest plan this repository ships: 28 layers x 2 per layer, plus INIT
-      // and HEAD, is 58. `--runner-cache-entries` raises it when a deployment
-      // sets one.
-      //
-      // This bounds entry count only. Each resident CPU session retains its
-      // weights and `Config` has no per-entry byte limit, so the aggregate
-      // footprint of a deepest-plan run has not been measured; treat a larger
-      // floor as something to justify with a measured peak.
-      constexpr std::size_t kMinimumSubgraphSessions = 64;
+      // catalog when the runner is built), so the bound is a floor sized for
+      // multi-layer TP plans up to 36 layers (36 x 2 + INIT + HEAD = 74).
+      // `--runner-cache-entries` raises it further when a deployment sets one.
+      constexpr std::size_t kMinimumSubgraphSessions = 80;
       sessionCache = std::make_shared<OnnxRuntimeSessionCache>(
         OnnxRuntimeSessionCache::Config{
           std::chrono::milliseconds{120000},
@@ -2389,6 +2387,7 @@ main(int argc, char** argv)
             NativeProviderHandlerConfig config;
             config.deferGenerationOnHandlerWorker = options.handlerThreads != 0;
             config.useApplicationRoleExecutor = shareCompletions;
+            config.compileTpOnnx = options.compileTpOnnx;
             config.maxSegmentSize = tensorSegmentBytes;
             config.segmentManifestEnabled = options.segmentManifestEnabled;
             config.exactPacketDiskBudget =

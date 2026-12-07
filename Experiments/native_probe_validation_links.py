@@ -44,14 +44,13 @@ def render_anchored_probe_validation_schema(application_root, certificates, *, s
              not sync_prefix.startswith(application_root + "/")) or
                 any(not re.fullmatch(r"[A-Za-z0-9_.-]+", item) for item in sync_components)):
             raise ValueError("sync namespace must be within the application namespace")
-        sync_pattern = "^" + "".join(
-            "<" + re.escape(item) + "|8=" + re.escape(item) + ">" for item in sync_components)
-        sync_pattern += "<v=3|54=%03>$"
         # SVS v3 state Data uses the shared group name, signed by a member.
-        # Application Data below keeps its Producer-prefix relation check.
+        # Use the typed version component so this exact match is independent
+        # of the default URI display convention.
+        state_name = "/" + "/".join(sync_components) + "/54=%03"
         rules.insert(0, 'rule { id "anchored SVS v3 state" for data '
-                     'filter { type name regex %s } %s }' %
-                     (json.dumps(sync_pattern), checkers))
+                     'filter { type name name %s relation equal } %s }' %
+                     (json.dumps(state_name), checkers))
     rules.extend('trust-anchor { type file file-name %s }' % json.dumps(path)
                  for path in anchors)
     return "\n".join(rules) + "\n"
