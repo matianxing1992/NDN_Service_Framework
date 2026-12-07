@@ -45,6 +45,12 @@ bridge keeps working when the checkout is on a branch that does not carry
 source and exits non-zero when it does not, so a stale install is visible without
 re-reading the code.
 
+Both commands live in this directory, so they exist only on branches that carry
+it. The published copy does not: it sits under `$DSH_BRIDGE_HOME`, so the MCP
+entry keeps working after switching to a branch without `tools/dsh-bridge/`
+(verified by delegating from `spec259`). Maintenance — reinstalling or checking —
+has to happen on the branch that has the script.
+
 The equivalent manual entry is:
 
 ```toml
