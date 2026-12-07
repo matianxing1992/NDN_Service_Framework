@@ -872,6 +872,11 @@ def parse_face_list(output):
                 "raw": [stripped],
             }
             faces.append(current)
+            compact = re.search(r"\bcounters=\{in=\{(\d+)i\s+(\d+)d[^}]*\}\s+"
+                                r"out=\{(\d+)i\s+(\d+)d[^}]*\}\}", stripped)
+            if compact:
+                names = ("nInInterests", "nInData", "nOutInterests", "nOutData")
+                current["counters"].update(zip(names, map(int, compact.groups())))
             continue
         if current is None:
             continue
