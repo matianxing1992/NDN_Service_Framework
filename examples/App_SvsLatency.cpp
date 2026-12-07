@@ -3,11 +3,13 @@
 #include <ndn-cxx/security/signing-helpers.hpp>
 #include <ndn-cxx/util/logger.hpp>
 #include <ndn-cxx/util/scheduler.hpp>
+#include <ndn-cxx/util/sha256.hpp>
 #include <ndn-svs/security-options.hpp>
 #include <ndn-svs/svspubsub.hpp>
 
 #include <boost/asio/io_context.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
@@ -39,6 +41,30 @@ nowMicroseconds()
       std::chrono::system_clock::now().time_since_epoch()).count());
 }
 
+// The benchmark peers use digest signatures and do not exchange certificates.
+class DigestDataValidator : public ndn::svs::BaseValidator
+{
+public:
+  void
+  validate(const ndn::Data& data, const ndn::security::DataValidationSuccessCallback& success,
+           const ndn::security::DataValidationFailureCallback& failure) override
+  {
+    if (data.getSignatureType() == ndn::tlv::DigestSha256 && data.getSignatureValue().isValid()) {
+      ndn::util::Sha256 sha256;
+      for (const auto& range : data.extractSignedRanges()) {
+        sha256 << range;
+      }
+      const auto digest = sha256.computeDigest();
+      const auto signature = data.getSignatureValue().value_bytes();
+      if (std::equal(digest->begin(), digest->end(), signature.begin(), signature.end())) {
+        success(data);
+        return;
+      }
+    }
+    failure(data, {ndn::security::ValidationError::INVALID_SIGNATURE, "invalid Data digest"});
+  }
+};
+
 ndn::svs::SecurityOptions
 makeSecurityOptions(ndn::KeyChain& keyChain)
 {
@@ -46,8 +72,8 @@ makeSecurityOptions(ndn::KeyChain& keyChain)
   options.interestSigner = std::make_shared<ndn::svs::BaseSigner>();
   options.dataSigner->signingInfo = ndn::security::signingWithSha256();
   options.pubSigner->signingInfo = ndn::security::signingWithSha256();
-  options.validator = std::make_shared<ndn::svs::BaseValidator>();
-  options.encapsulatedDataValidator = std::make_shared<ndn::svs::BaseValidator>();
+  options.validator = std::make_shared<DigestDataValidator>();
+  options.encapsulatedDataValidator = options.validator;
   return options;
 }
 
@@ -133,9 +159,6 @@ printUsage(const char* program)
   NDN_LOG_ERROR("  --interval-ms N         ping interval, default 100");
   NDN_LOG_ERROR("  --startup-ms N          wait before first ping, default 2000");
   NDN_LOG_ERROR("  --timeout-ms N          stop after timeout, default 20000");
-  NDN_LOG_ERROR("  --parallel-sync        enable experimental ndn-svs parallel sync processing");
-  NDN_LOG_ERROR("  --parallel-workers N   worker count for --parallel-sync, default 2");
-  NDN_LOG_ERROR("  --parallel-queue N     bounded queue size for --parallel-sync, default 128");
   NDN_LOG_ERROR("  --max-suppression-ms N maximum SVS suppression delay, default library value");
   NDN_LOG_ERROR("  --sync-batching        coalesce local publication-triggered sync interests");
   NDN_LOG_ERROR("  --sync-batch-ms N      batching window for --sync-batching, default 5");
@@ -169,10 +192,6 @@ main(int argc, char** argv)
   const int intervalMs = getIntArg(argc, argv, "--interval-ms", 100);
   const int startupMs = getIntArg(argc, argv, "--startup-ms", 2000);
   const int timeoutMs = getIntArg(argc, argv, "--timeout-ms", 20000);
-  const bool parallelSync = hasFlag(argc, argv, "--parallel-sync") ||
-                            std::getenv("SVS_PARALLEL_SYNC") != nullptr;
-  const int parallelWorkers = getIntArg(argc, argv, "--parallel-workers", 2);
-  const int parallelQueue = getIntArg(argc, argv, "--parallel-queue", 128);
   const int maxSuppressionMs = getIntArg(argc, argv, "--max-suppression-ms", -1);
   const bool syncBatching = hasFlag(argc, argv, "--sync-batching") ||
                             std::getenv("SVS_SYNC_BATCHING") != nullptr;
@@ -191,6 +210,10 @@ main(int argc, char** argv)
   auto securityOptions = makeSecurityOptions(keyChain);
   ndn::svs::SVSPubSubOptions svsOptions;
   svsOptions.useTimestamp = false;
+  if (maxSuppressionMs >= 0) {
+    svsOptions.syncProtocol.suppressionPeriod = ndn::time::milliseconds(maxSuppressionMs);
+    NDN_LOG_INFO("App_SvsLatency maxSuppressionMs=" << maxSuppressionMs);
+  }
 
   ndn::svs::SVSPubSub svs(syncPrefix,
                           nodePrefix,
@@ -198,16 +221,6 @@ main(int argc, char** argv)
                           [] (const std::vector<ndn::svs::MissingDataInfo>&) {},
                           svsOptions,
                           securityOptions);
-  if (parallelSync) {
-    svs.getSVSync().getCore().setParallelSyncProcessing(true,
-                                                        static_cast<size_t>(parallelWorkers),
-                                                        static_cast<size_t>(parallelQueue));
-  }
-  if (maxSuppressionMs >= 0) {
-    svs.getSVSync().getCore().setMaxSuppressionTime(
-      ndn::time::milliseconds(maxSuppressionMs));
-    NDN_LOG_INFO("App_SvsLatency maxSuppressionMs=" << maxSuppressionMs);
-  }
   if (syncBatching) {
     svs.getSVSync().getCore().setSyncInterestBatching(true,
                                                       ndn::time::milliseconds(syncBatchMs));
@@ -376,9 +389,6 @@ main(int argc, char** argv)
                << " peerPrefix=" << peerPrefix
                << " count=" << count
                << " intervalMs=" << intervalMs
-               << " parallelSync=" << (parallelSync ? "yes" : "no")
-               << " parallelWorkers=" << parallelWorkers
-               << " parallelQueue=" << parallelQueue
                << " syncBatching=" << (syncBatching ? "yes" : "no")
                << " syncBatchMs=" << syncBatchMs);
 
@@ -387,68 +397,26 @@ main(int argc, char** argv)
     break;
   }
 
+  const auto rejection = svs.getSVSync().getCore().getSyncRejectionStats();
+  NDN_LOG_INFO("SVS_SYNC_REJECTIONS role=" << role
+               << " malformed=" << rejection.malformedEnvelope
+               << " signaturePolicy=" << rejection.signaturePolicy
+               << " vectorDecode=" << rejection.vectorDecode);
+
   if (role == "ping") {
-    auto syncStats = svs.getSVSync().getCore().getSyncProcessingStats();
-    NDN_LOG_INFO("SVS_SYNC_STATS role=" << role
-                 << " submitted=" << syncStats.syncJobsSubmitted
-                 << " completed=" << syncStats.syncJobsCompleted
-                 << " dropped=" << syncStats.syncJobsDropped
-                 << " stale=" << syncStats.syncJobsStale
-                 << " queueDepth=" << syncStats.syncWorkerQueueDepth
-                 << " workerMs=" << syncStats.syncWorkerProcessingMs
-                 << " publishMs=" << syncStats.syncMainThreadPublishMs
-                 << " serialMs=" << syncStats.syncInterestSerialHandlerMs
-                 << " parallelTotalMs=" << syncStats.syncInterestParallelTotalMs
-                 << " mainBlockingMs=" << syncStats.syncInterestMainThreadBlockingMs);
     NDN_LOG_INFO("App_SvsLatency summary sent=" << sent
                  << " received=" << received);
     return received == count ? 0 : 1;
   }
   if (role == "pub") {
-    auto syncStats = svs.getSVSync().getCore().getSyncProcessingStats();
-    NDN_LOG_INFO("SVS_SYNC_STATS role=" << role
-                 << " submitted=" << syncStats.syncJobsSubmitted
-                 << " completed=" << syncStats.syncJobsCompleted
-                 << " dropped=" << syncStats.syncJobsDropped
-                 << " stale=" << syncStats.syncJobsStale
-                 << " queueDepth=" << syncStats.syncWorkerQueueDepth
-                 << " workerMs=" << syncStats.syncWorkerProcessingMs
-                 << " publishMs=" << syncStats.syncMainThreadPublishMs
-                 << " serialMs=" << syncStats.syncInterestSerialHandlerMs
-                 << " parallelTotalMs=" << syncStats.syncInterestParallelTotalMs
-                 << " mainBlockingMs=" << syncStats.syncInterestMainThreadBlockingMs);
     NDN_LOG_INFO("App_SvsLatency summary sent=" << sent);
     return sent == count ? 0 : 1;
   }
   if (role == "sub") {
-    auto syncStats = svs.getSVSync().getCore().getSyncProcessingStats();
-    NDN_LOG_INFO("SVS_SYNC_STATS role=" << role
-                 << " submitted=" << syncStats.syncJobsSubmitted
-                 << " completed=" << syncStats.syncJobsCompleted
-                 << " dropped=" << syncStats.syncJobsDropped
-                 << " stale=" << syncStats.syncJobsStale
-                 << " queueDepth=" << syncStats.syncWorkerQueueDepth
-                 << " workerMs=" << syncStats.syncWorkerProcessingMs
-                 << " publishMs=" << syncStats.syncMainThreadPublishMs
-                 << " serialMs=" << syncStats.syncInterestSerialHandlerMs
-                 << " parallelTotalMs=" << syncStats.syncInterestParallelTotalMs
-                 << " mainBlockingMs=" << syncStats.syncInterestMainThreadBlockingMs);
     NDN_LOG_INFO("App_SvsLatency summary received=" << received);
     return received == count ? 0 : 1;
   }
 
-  auto syncStats = svs.getSVSync().getCore().getSyncProcessingStats();
-  NDN_LOG_INFO("SVS_SYNC_STATS role=" << role
-               << " submitted=" << syncStats.syncJobsSubmitted
-               << " completed=" << syncStats.syncJobsCompleted
-               << " dropped=" << syncStats.syncJobsDropped
-               << " stale=" << syncStats.syncJobsStale
-               << " queueDepth=" << syncStats.syncWorkerQueueDepth
-               << " workerMs=" << syncStats.syncWorkerProcessingMs
-               << " publishMs=" << syncStats.syncMainThreadPublishMs
-               << " serialMs=" << syncStats.syncInterestSerialHandlerMs
-               << " parallelTotalMs=" << syncStats.syncInterestParallelTotalMs
-               << " mainBlockingMs=" << syncStats.syncInterestMainThreadBlockingMs);
   NDN_LOG_INFO("App_SvsLatency summary echoed=" << echoed);
   return 0;
 }

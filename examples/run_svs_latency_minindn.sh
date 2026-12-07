@@ -8,9 +8,6 @@ count="${SVS_LATENCY_COUNT:-30}"
 interval_ms="${SVS_LATENCY_INTERVAL_MS:-100}"
 timeout_ms="${SVS_LATENCY_TIMEOUT_MS:-30000}"
 mode="${SVS_LATENCY_MODE:-echo}"
-parallel_sync="${SVS_PARALLEL_SYNC:-0}"
-parallel_workers="${SVS_PARALLEL_WORKERS:-2}"
-parallel_queue="${SVS_PARALLEL_QUEUE:-128}"
 sync_batching="${SVS_SYNC_BATCHING:-0}"
 sync_batch_ms="${SVS_SYNC_BATCH_MS:-5}"
 max_suppression_ms="${SVS_MAX_SUPPRESSION_MS:-1}"
@@ -38,9 +35,6 @@ count = int(${count@Q})
 interval_ms = int(${interval_ms@Q})
 timeout_ms = int(${timeout_ms@Q})
 mode = ${mode@Q}
-parallel_sync = ${parallel_sync@Q} not in ("", "0", "false", "False", "no", "No")
-parallel_workers = int(${parallel_workers@Q})
-parallel_queue = int(${parallel_queue@Q})
 sync_batching = ${sync_batching@Q} not in ("", "0", "false", "False", "no", "No")
 sync_batch_ms = int(${sync_batch_ms@Q})
 max_suppression_ms = ${max_suppression_ms@Q}
@@ -119,13 +113,11 @@ def run_svs_latency(ndn, args, output_dir):
     ping_err_path = output_dir / ("memphis-pub.err" if mode == "oneway" else "memphis-ping.err")
     pong_err_path = output_dir / ("ucla-sub.err" if mode == "oneway" else "ucla-pong.err")
 
-    parallel_args = ("--parallel-sync --parallel-workers {} --parallel-queue {}"
-                     .format(parallel_workers, parallel_queue) if parallel_sync else "")
     batch_args = ("--sync-batching --sync-batch-ms {}"
                   .format(sync_batch_ms) if sync_batching else "")
     suppression_args = ("--max-suppression-ms {}"
                         .format(max_suppression_ms) if max_suppression_ms != "" else "")
-    extra_args = "{} {} {}".format(parallel_args, batch_args, suppression_args).strip()
+    extra_args = "{} {}".format(batch_args, suppression_args).strip()
 
     ping_cmd = (
         "export NDN_LOG={svs_log}; "

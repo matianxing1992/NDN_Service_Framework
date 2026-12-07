@@ -9,6 +9,7 @@
 
 #include <ndn-cxx/security/key-chain.hpp>
 #include <ndn-cxx/security/signing-helpers.hpp>
+#include <ndn-cxx/security/verification-helpers.hpp>
 #include <ndn-cxx/util/dummy-client-face.hpp>
 #include <ndn-svs/security-options.hpp>
 #include <ndn-svs/svspubsub.hpp>
@@ -122,15 +123,41 @@ segmentNames(const NativeTensorEndpointV3& endpoint)
   return names;
 }
 
+class FixtureSvsValidator : public ndn::svs::BaseValidator
+{
+public:
+  explicit FixtureSvsValidator(ndn::security::pib::Key key)
+    : m_key(std::move(key))
+  {
+  }
+
+  void
+  validate(const ndn::Data& data, const ndn::security::DataValidationSuccessCallback& success,
+           const ndn::security::DataValidationFailureCallback& failure) override
+  {
+    if (ndn::security::verifySignature(data, m_key)) {
+      success(data);
+    }
+    else {
+      failure(data, {ndn::security::ValidationError::INVALID_SIGNATURE,
+                     "unexpected SVS fixture signature"});
+    }
+  }
+
+private:
+  ndn::security::pib::Key m_key;
+};
+
 ndn::svs::SecurityOptions
 makeSecurityOptions(ndn::KeyChain& keyChain)
 {
+  const auto signer = keyChain.createIdentity("/test/data-v1/svs");
   ndn::svs::SecurityOptions options(keyChain);
   options.interestSigner = std::make_shared<ndn::svs::BaseSigner>();
-  options.dataSigner->signingInfo = ndn::security::signingWithSha256();
-  options.pubSigner->signingInfo = ndn::security::signingWithSha256();
-  options.validator = std::make_shared<ndn::svs::BaseValidator>();
-  options.encapsulatedDataValidator = std::make_shared<ndn::svs::BaseValidator>();
+  options.dataSigner->signingInfo = ndn::security::signingByIdentity(signer);
+  options.pubSigner->signingInfo = ndn::security::signingByIdentity(signer);
+  options.validator = std::make_shared<FixtureSvsValidator>(signer.getDefaultKey());
+  options.encapsulatedDataValidator = options.validator;
   return options;
 }
 
@@ -170,12 +197,9 @@ BOOST_AUTO_TEST_CASE(IndependentSegmentsUseSvsMappingRepairAndReplayFence)
   auto securityOptions = makeSecurityOptions(keyChain);
   ndn::svs::SVSPubSubOptions svsOptions;
   svsOptions.useTimestamp = false;
-  svsOptions.repairRequestRepeatCount = 1;
   svsOptions.publicationFetchRetries = 2;
   svsOptions.publicationFetchInnerRetries = 1;
   svsOptions.publicationFetchInterestLifetime = ndn::time::milliseconds(50);
-  svsOptions.publicationFetchMinInterestLifetime = ndn::time::milliseconds(50);
-  svsOptions.publicationFetchMaxInterestLifetime = ndn::time::milliseconds(200);
 
   const ndn::Name syncPrefix("/ndnsf/data-v1-svs/sync");
   const ndn::Name p0Node("/ndnsf/data-v1-svs/p0");
@@ -344,12 +368,10 @@ BOOST_AUTO_TEST_CASE(ProductionProviderContextUsesSvsSegments)
   auto securityOptions = makeSecurityOptions(keyChain);
   ndn::svs::SVSPubSubOptions svsOptions;
   svsOptions.useTimestamp = false;
-  svsOptions.repairRequestRepeatCount = 1;
   svsOptions.publicationFetchRetries = 2;
   svsOptions.publicationFetchInnerRetries = 1;
   svsOptions.publicationFetchInterestLifetime = ndn::time::milliseconds(50);
-  svsOptions.publicationFetchMinInterestLifetime = ndn::time::milliseconds(50);
-  svsOptions.publicationFetchMaxInterestLifetime = ndn::time::milliseconds(200);
+  svsOptions.syncProtocol.periodicTimeout = ndn::time::milliseconds(100);
 
   const ndn::Name syncPrefix("/ndnsf/data-v1-provider-context/sync");
   const ndn::Name producerNode("/test/provider/data-v1-producer");
@@ -357,9 +379,16 @@ BOOST_AUTO_TEST_CASE(ProductionProviderContextUsesSvsSegments)
   auto producerPub = std::make_shared<ndn::svs::SVSPubSub>(
       syncPrefix, producerNode, producerFace, [] (const auto&) {},
       svsOptions, securityOptions);
+  ndn::svs::SeqNo observed = 0;
   auto receiverPub = std::make_shared<ndn::svs::SVSPubSub>(
       syncPrefix, receiverNode, receiverFace,
-      [] (const std::vector<ndn::svs::MissingDataInfo>&) {},
+      [&] (const std::vector<ndn::svs::MissingDataInfo>& ranges) {
+        for (const auto& range : ranges) {
+          if (range.nodeId == producerNode) {
+            observed = std::max(observed, range.high);
+          }
+        }
+      },
       svsOptions, securityOptions);
 
   auto producerCert = trustOwner.createTestIdentityCertificate(keyChain, producerNode);
@@ -517,6 +546,45 @@ BOOST_AUTO_TEST_CASE(ProductionProviderContextUsesSvsSegments)
   const std::vector<std::uint8_t> expectedPayload{'a', 'b', 'c', 'd'};
   BOOST_CHECK_EQUAL_COLLECTIONS(payload.begin(), payload.end(),
                                 expectedPayload.begin(), expectedPayload.end());
+
+  // Announce both current segments and a stale segment to the receiver before
+  // installing the production catch-up subscription. The stale segment shares
+  // the current operation, rank and tensor but belongs to another request.
+  auto streamName = [&] (const ndn::Name& request, const std::string& segment) {
+    return ndn::Name(producerNode).append("DATA_V1").append("REQ").append(request)
+      .append("OP").append("7").append("RANK").append("0")
+      .append("TENSOR").append("late-stream").append("SEG").append(segment);
+  };
+  const ndn::Name streamRequest("/request/provider-context");
+  const ndn::Buffer first{'a', 'b'};
+  const ndn::Buffer second{'c', 'd'};
+  const auto beforeStream = observed;
+  auto streamPublication = std::async(std::launch::async, [&] {
+    return producerContext.publishDataV1Segments("/scope/provider-context", {
+      {streamName(ndn::Name("/request/provider-context-old"), "0"), ndn::Buffer{'x'}},
+      {streamName(streamRequest, "1"), second},
+      {streamName(streamRequest, "0"), first},
+    });
+  });
+  pump({&producerFace, &receiverFace}, [&] {
+    return streamPublication.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+  });
+  BOOST_REQUIRE(streamPublication.get());
+  pump({&producerFace, &receiverFace}, [&] { return observed >= beforeStream + 3; });
+  BOOST_REQUIRE_EQUAL(observed, beforeStream + 3);
+
+  auto streamFetch = std::async(std::launch::async, [&] {
+    return receiverContext.fetchDataV1Segments("/scope/provider-context", producerNode,
+                                               7, "0", "late-stream", 2, 2, 3000);
+  });
+  pump({&producerFace, &receiverFace}, [&] {
+    return streamFetch.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+  });
+  const auto caughtUp = streamFetch.get();
+  BOOST_REQUIRE(caughtUp);
+  BOOST_REQUIRE_EQUAL(caughtUp->size(), 2);
+  BOOST_CHECK(caughtUp->at(0) == first);
+  BOOST_CHECK(caughtUp->at(1) == second);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
