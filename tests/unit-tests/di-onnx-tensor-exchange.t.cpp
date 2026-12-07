@@ -256,6 +256,42 @@ BOOST_AUTO_TEST_CASE(PreservesFloat16)
   BOOST_CHECK_EQUAL(result.ToFloat(), 2.5f);
 }
 
+BOOST_AUTO_TEST_CASE(Float16PairSumHandlesUnalignedBlocksAndTail)
+{
+  const auto left = makeFloat16Bytes({
+    0x3c00, 0x3c00, 0x0001, 0x0400, 0x7bff, 0xbc00, 0x8000, 0x0000,
+    0x7c00, 0xfc00, 0x3c00, 0x0001, 0x3c00, 0x3c01, 0x7c01, 0x7c00,
+    0x03ff});
+  const auto right = makeFloat16Bytes({
+    0x3c00, 0x1000, 0x0001, 0x83ff, 0x7bff, 0xbc00, 0x8000, 0x8000,
+    0x3c00, 0x3c00, 0xbc00, 0x8001, 0x1400, 0x1000, 0x3c00, 0xfc00,
+    0x0001});
+  const std::array<std::uint16_t, 17> expected{
+    0x4000, 0x3c00, 0x0002, 0x0001, 0x7c00, 0xc000, 0x8000, 0x0000,
+    0x7c00, 0xfc00, 0x0000, 0x0000, 0x3c01, 0x3c02, 0x7e00, 0x7e00,
+    0x0400};
+  std::array<std::uint8_t, 35> leftStorage{}, rightStorage{};
+  std::copy(left.begin(), left.end(), leftStorage.begin() + 1);
+  std::copy(right.begin(), right.end(), rightStorage.begin() + 1);
+  const std::vector<std::vector<NamedTensorView>> contributions{
+    {{"value", TensorElementType::Float16, {17}, {leftStorage.data() + 1, left.size()}}},
+    {{"value", TensorElementType::Float16, {17}, {rightStorage.data() + 1, right.size()}}}};
+  std::array<std::uint8_t, 36> output;
+  output.fill(0xa5);
+  sumSingleTensorBundleViewsInto(contributions, {output.data() + 1, left.size()});
+  BOOST_CHECK_EQUAL(output.front(), 0xa5);
+  BOOST_CHECK_EQUAL(output.back(), 0xa5);
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    std::uint16_t bits;
+    std::memcpy(&bits, output.data() + 1 + i * sizeof(bits), sizeof(bits));
+    // NaN sign is chosen by the target's float addition.
+    BOOST_CHECK_EQUAL((i == 14 || i == 15) ? bits & 0x7fff : bits, expected[i]);
+  }
+  sumSingleTensorBundleViewsInto(contributions, {leftStorage.data() + 1, left.size()});
+  BOOST_CHECK_EQUAL_COLLECTIONS(leftStorage.begin() + 1, leftStorage.end(),
+                                output.begin() + 1, output.end() - 1);
+}
+
 BOOST_AUTO_TEST_CASE(SingleTensorSumWritesBorrowedOutput)
 {
   // A singleton float16 contribution is copied byte-for-byte; widening and narrowing could

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <iterator>
 #include <limits>
@@ -13,6 +14,12 @@
 #include <type_traits>
 #include <utility>
 #include <zlib.h>
+
+#if (defined(__x86_64__) || defined(__amd64__)) && \
+    (defined(__GNUC__) || defined(__clang__))
+#include <cpuid.h>
+#include <immintrin.h>
+#endif
 
 namespace ndnsf::di {
 namespace {
@@ -1222,6 +1229,104 @@ encodeBinary16(float value)
 }
 
 void
+accumulateFloat16PairRange(const std::uint8_t* first, const std::uint8_t* second,
+                          std::uint8_t* output, std::size_t size)
+{
+  constexpr auto width = sizeof(std::uint16_t);
+  for (std::size_t offset = 0; offset < size; offset += width) {
+    float sum = readBinary16(first + offset);
+    sum += readBinary16(second + offset);
+    const auto narrowed = encodeBinary16(sum);
+    std::memcpy(output + offset, &narrowed, width);
+  }
+}
+
+#if (defined(__x86_64__) || defined(__amd64__)) && \
+    (defined(__GNUC__) || defined(__clang__))
+
+bool
+overlapsWithDisplacement(const std::uint8_t* output, std::size_t outputSize,
+                         const std::uint8_t* input, std::size_t inputSize)
+{
+  // Exact in-place output is sequential and safe: each element is read before it is
+  // written. A partial overlap with a displacement does not have that property.
+  if (output == input || outputSize == 0 || inputSize == 0) {
+    return false;
+  }
+  const auto outputBegin = reinterpret_cast<std::uintptr_t>(output);
+  const auto inputBegin = reinterpret_cast<std::uintptr_t>(input);
+  return outputBegin < inputBegin
+    ? inputBegin - outputBegin < outputSize
+    : outputBegin - inputBegin < inputSize;
+}
+
+bool
+hasAvxFloat16Conversion()
+{
+  static const bool supported = [] {
+    // GCC 9 does not recognize "f16c" in __builtin_cpu_supports. AVX reports the
+    // OS-enabled state, while leaf 1 still supplies the hardware F16C bit.
+    if (!__builtin_cpu_supports("avx")) {
+      return false;
+    }
+    unsigned int eax = 0;
+    unsigned int ebx = 0;
+    unsigned int ecx = 0;
+    unsigned int edx = 0;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+      return false;
+    }
+    return (ecx & bit_F16C) != 0;
+  }();
+  return supported;
+}
+
+bool
+hasDefaultFloatingPointEnvironment()
+{
+  // Bits 6 through 15 hold DAZ, the exception masks, rounding control and FTZ.
+  // The reset value keeps traps and denormal handling identical to the scalar path.
+  return (_mm_getcsr() & 0xffc0U) == 0x1f80U;
+}
+
+__attribute__((target("avx,f16c")))
+void
+accumulateTwoFloat16Avx(const std::uint8_t* first, const std::uint8_t* second,
+                       std::uint8_t* output, std::size_t size)
+{
+  constexpr std::size_t lanes = 8;
+  constexpr std::size_t blockBytes = lanes * sizeof(std::uint16_t);
+  const __m128i exponentMask = _mm_set1_epi16(0x7c00);
+  std::size_t offset = 0;
+  for (; offset + blockBytes <= size; offset += blockBytes) {
+    __m128i firstBits;
+    __m128i secondBits;
+    std::memcpy(&firstBits, first + offset, sizeof(firstBits));
+    std::memcpy(&secondBits, second + offset, sizeof(secondBits));
+    const auto firstExponent = _mm_and_si128(firstBits, exponentMask);
+    const auto secondExponent = _mm_and_si128(secondBits, exponentMask);
+    const auto nonFinite = _mm_or_si128(_mm_cmpeq_epi16(firstExponent, exponentMask),
+                                        _mm_cmpeq_epi16(secondExponent, exponentMask));
+    if (_mm_movemask_epi8(nonFinite) != 0) {
+      // The original pair arithmetic owns NaN sign/payload and infinity policy.
+      accumulateFloat16PairRange(first + offset, second + offset, output + offset,
+                                blockBytes);
+      continue;
+    }
+    const __m256 firstValues = _mm256_cvtph_ps(firstBits);
+    const __m256 secondValues = _mm256_cvtph_ps(secondBits);
+    const __m256 sum = _mm256_add_ps(firstValues, secondValues);
+    const __m128i narrowed = _mm256_cvtps_ph(
+      sum, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    std::memcpy(output + offset, &narrowed, sizeof(narrowed));
+  }
+  accumulateFloat16PairRange(first + offset, second + offset, output + offset,
+                            size - offset);
+}
+
+#endif
+
+void
 validateSumTensor(const NamedTensorView& tensor)
 {
   if (tensor.elementType != TensorElementType::Float32 &&
@@ -1278,6 +1383,24 @@ sumFloat16MemberInSealedOrder(
     if (!into.empty()) {
       std::memcpy(into.data(), contributions.front()[member].payload.data(), into.size());
     }
+    return;
+  }
+  // Two contributions are a single add per element, so a vector block can preserve the
+  // scalar order exactly. Longer chains keep their original scalar accumulation.
+  if (contributions.size() == 2) {
+    const auto& first = contributions[0][member].payload;
+    const auto& second = contributions[1][member].payload;
+#if (defined(__x86_64__) || defined(__amd64__)) && \
+    (defined(__GNUC__) || defined(__clang__))
+    if (!into.empty() && hasAvxFloat16Conversion() &&
+        hasDefaultFloatingPointEnvironment() &&
+        !overlapsWithDisplacement(into.data(), into.size(), first.data(), first.size()) &&
+        !overlapsWithDisplacement(into.data(), into.size(), second.data(), second.size())) {
+      accumulateTwoFloat16Avx(first.data(), second.data(), into.data(), into.size());
+      return;
+    }
+#endif
+    accumulateFloat16PairRange(first.data(), second.data(), into.data(), into.size());
     return;
   }
   // Accumulate one element at a time in sealed contribution order, then round once.
