@@ -53,23 +53,34 @@ codex mcp add ndnsf_dsh -- "${NODE_BIN}" "${BRIDGE}" >/dev/null
 # 3. Append the delegation rules once.
 if ! grep -q 'Delegating NDNSF work to a Flash model' "${AGENTS}" 2>/dev/null; then
   cat >> "${AGENTS}" <<'RULES'
-
 ## Delegating NDNSF work to a Flash model
 
-`ndnsf_dsh` is an MCP server that exposes one tool, `delegate_ndnsf`. It boots a
-headless DSH session pinned to Open Design's Flash model
-(`open-design/deepseek-v4.1-flash`), independent of whichever model this Codex
-session is using.
+`ndnsf_dsh` is an MCP server exposing one tool, `delegate_ndnsf`. It runs a
+headless DSH session pinned to `open-design/deepseek-v4.1-flash`, independent of
+this session's model.
 
-Use it only when the task is inside the workspace, bounded to a named file set
-and one behaviour, and fully describable without this conversation's context.
+**Default to delegating in `/home/tianxing/NDN/NDNSF`.** For a bounded code
+change — a named file set, one behaviour, a mechanical edit, a scoped
+investigation — plan the scope, hand the edit to `delegate_ndnsf`, then review
+and verify the result yourself. Do the work directly only when it is cheaper than
+writing the prompt: a single read, a one-line answer, a command whose output you
+already need.
 
-The delegated session can claim success without doing anything — judge the
-result by the returned `worktreeChanged` / `worktreeStatus`, review the diff
-yourself, and run the build and checks yourself before reporting it done.
+Keep for yourself, never delegate:
 
-Do not delegate: anything needing this conversation's context, credential or
-security changes, irreversible operations, or work you cannot verify locally.
+- anything that needs this conversation's context;
+- credential, security or trust changes;
+- irreversible operations (`git push`, deletions outside the task);
+- work whose acceptance you cannot verify locally;
+- the review, the build, and the checks after a delegation.
+
+The delegated session cannot see this conversation, so the prompt must be
+self-contained: the goal, the files, the exact behaviour, the constraints, and
+how it will be verified.
+
+**It can claim success without doing anything.** Judge the result by the returned
+`worktreeChanged` and `worktreeStatus`, read the diff yourself, and run the build
+and checks yourself before reporting the work done.
 RULES
   printf 'install: appended delegation rules to %s\n' "${AGENTS}"
 fi
