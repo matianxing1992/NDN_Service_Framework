@@ -267,7 +267,7 @@ checkAdmissionCase(const std::string& label, const std::string& wrongKey,
   config.deferBridgeDelivery = true;
   if (productionTransport) {
     for (const auto* key : {"NDNSF_SVS_PROTOCOL_VERSION", "NDNSF_SVS_MAX_APP_PARAMS_BYTES",
-                            "NDNSF_SVS_MAX_PIGGYDATA_BYTES", "NDNSF_SVS_PERIODIC_SYNC_MS",
+                            "NDNSF_SVS_PERIODIC_SYNC_MS",
                             "NDNSF_SVS_MAX_SUPPRESSION_MS"}) {
       BOOST_REQUIRE_MESSAGE(std::getenv(key) == nullptr, "Unexpected SVS override: " << key);
     }

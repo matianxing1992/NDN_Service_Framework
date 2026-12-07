@@ -92,8 +92,7 @@ BOOST_AUTO_TEST_CASE(FirstLostNotificationRecoversWithinAckBudget)
     std::map<std::string, std::optional<std::string>> values;
     RestoreEnvironment()
     {
-      for (const auto* key : {"NDNSF_SVS_PERIODIC_SYNC_MS", "NDNSF_SVS_MAX_APP_PARAMS_BYTES",
-                              "NDNSF_SVS_MAX_PIGGYDATA_BYTES"}) {
+      for (const auto* key : {"NDNSF_SVS_PERIODIC_SYNC_MS", "NDNSF_SVS_MAX_APP_PARAMS_BYTES"}) {
         const auto* value = std::getenv(key);
         values[key] = value ? std::optional<std::string>(value) : std::nullopt;
         ::unsetenv(key);
