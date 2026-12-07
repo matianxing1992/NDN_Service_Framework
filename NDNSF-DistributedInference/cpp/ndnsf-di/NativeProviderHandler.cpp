@@ -5655,8 +5655,17 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
           const auto projection = *selectionProjection;
           const auto assignmentForCoordinator = assignment;
           const auto providerName = ctx.localProvider().toUri();
+          std::function<void(const RoleSpec&)> preparePrefetchedRole;
+          if (protectedRuntime && compileTpOnnx) {
+            preparePrefetchedRole = [runtime = std::weak_ptr<ProtectedRuntime>(protectedRuntime)]
+              (const RoleSpec& spec) {
+                if (const auto active = runtime.lock())
+                  active->prepareCompactDataflow(spec);
+              };
+          }
           const auto roleFactory = std::make_shared<
-            NativeSelectionProjectionRoleFactory>(projection, providerName);
+            NativeSelectionProjectionRoleFactory>(projection, providerName,
+                                                 std::move(preparePrefetchedRole));
           const bool sharedPartials = std::any_of(projection.plan.dependencies.begin(),
             projection.plan.dependencies.end(), isSharedTensorPartial);
           NativeExecutionPlan controlPlan;

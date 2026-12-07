@@ -221,10 +221,10 @@ producerRankForEdge(const GroupCapabilityV1& capability,
                     const DependencyEdge& edge)
 {
   if (!edge.producerProvider.empty()) {
+    const ndn::Name producer(edge.producerProvider);
     const auto member = std::find_if(
       capability.orderedMembers.begin(), capability.orderedMembers.end(),
-      [&edge] (const auto& item) {
-        const ndn::Name producer(edge.producerProvider);
+      [&producer] (const auto& item) {
         return ndn::Name(item.provider) == producer;
       });
     if (member != capability.orderedMembers.end()) {
@@ -239,12 +239,13 @@ producerRankForEdge(const GroupCapabilityV1& capability,
 }
 
 GroupOperationV1
-operationForEdge(const GroupCapabilityV1& capability,
+operationForEdge(const ProviderGroupCoordinator& coordinator,
                  std::uint64_t operationIndex,
                  const std::shared_ptr<NativeWorkStatistics>& workStatistics)
 {
-  NativeWorkScope work(workStatistics, "group-operation-lookup", NativeWorkKind::LOCAL);
-  return capability.operation(operationIndex);
+  // Reuse the coordinator-owned capability lookup while keeping the transport's
+  // existing work-statistics owner for the shared lookup metric.
+  return coordinator.findOperation(operationIndex, workStatistics);
 }
 
 bool
@@ -944,7 +945,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       }
       const auto& capability = m_groupCoordinator->capability();
       auto operation = operationForEdge(
-        capability, edge.collectiveOperationIndex, m_workStatistics);
+        *m_groupCoordinator, edge.collectiveOperationIndex, m_workStatistics);
       if (operation.kind != edge.operationKind)
         throw std::invalid_argument("tensor operation differs from the signed capability");
       if (edge.operationKind == "TENSOR_PARTIAL" && edge.consumerRoles.size() > 1) {
@@ -2268,8 +2269,8 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
         "NDNSF_DATA_V1 dependency requires an active group capability");
     }
     const auto& capability = m_groupCoordinator->capability();
-    const auto& operation = operationForEdge(
-      capability, edge.collectiveOperationIndex, m_workStatistics);
+    const auto operation = operationForEdge(
+      *m_groupCoordinator, edge.collectiveOperationIndex, m_workStatistics);
     if (operation.kind != edge.operationKind)
       throw std::invalid_argument("tensor operation differs from the signed capability");
     const auto producerRank = producerRankForEdge(capability, edge);

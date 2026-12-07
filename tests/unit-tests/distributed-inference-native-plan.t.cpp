@@ -1760,12 +1760,15 @@ BOOST_AUTO_TEST_CASE(NativeV3SelectionRoleFactoryReusesValidatedGenerationContra
   values[1].dataflow.mustFetch.push_back(finalEndpoint);
   for (auto& value : values) certifyNamingFlow(value);
 
-  NativeSelectionProjectionRoleFactory factory(values[0], values[0].provider);
+  std::vector<std::uint64_t> preparedRounds;
+  NativeSelectionProjectionRoleFactory factory(values[0], values[0].provider,
+    [&] (const RoleSpec& spec) { preparedRounds.push_back(spec.outputs.at(0).round); });
   auto statistics = makeNativeWorkStatistics();
   BOOST_REQUIRE(statistics);
   const std::weak_ptr<NativeWorkStatistics> statisticsOwner = statistics;
   const auto factoryPrefill = factory(0, statistics);
   const auto factoryFinalize = factory(1, statistics);
+  BOOST_TEST(preparedRounds == std::vector<std::uint64_t>{5}, boost::test_tools::per_element());
   const auto work = statistics->snapshot();
   BOOST_REQUIRE(work.complete);
   BOOST_CHECK_EQUAL(work.activeSpans, 0U);

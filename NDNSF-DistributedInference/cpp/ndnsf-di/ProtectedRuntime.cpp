@@ -3,6 +3,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanProjectionBuilder.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/RuntimeTiming.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/dataflow-types.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 
 #include <ndn-cxx/name.hpp>
@@ -446,6 +447,84 @@ ProtectedRuntime::authorizedStateLocked() const noexcept
          m_state == ProtectedRuntimeState::DevicePlaintextLeased;
 }
 
+bool
+ProtectedRuntime::matchesCompactEndpoint(ProtectedDataflowDirection direction,
+                                         const std::string& endpointDigest,
+                                         const std::string& producerRole,
+                                         const std::string& consumerRole,
+                                         std::uint64_t round) const
+{
+  const auto& flow = *m_binding.compactDataflow;
+  const auto& range = *flow.endpointRange;
+  const auto& bases = direction == ProtectedDataflowDirection::Publish
+    ? flow.mayPublish : flow.mustFetch;
+  const auto& indexByRemainder = direction == ProtectedDataflowDirection::Publish
+    ? m_compactPublishByRemainder : m_compactFetchByRemainder;
+  const auto bucket = indexByRemainder.find(round % range.operationStride);
+  if (bucket == indexByRemainder.end())
+    return false;
+  for (const auto baseIndex : bucket->second) {
+    const auto& base = bases[baseIndex];
+    if (base.producerRole != producerRole || base.consumerRole != consumerRole ||
+        round < base.round) {
+      continue;
+    }
+    const auto sequence = (round - base.round) / range.operationStride;
+    if (sequence < range.epochCount &&
+        NativePlanProjectionBuilder::deriveGenerationEndpoint(base, range, sequence)
+          .endpointDigest == endpointDigest) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void
+ProtectedRuntime::prepareCompactDataflow(const RoleSpec& role)
+{
+  if (!m_binding.compactDataflow || role.role != m_binding.role)
+    return;
+
+  const auto prepare = [&] (const auto& edges, ProtectedDataflowDirection direction) {
+    auto& cache = direction == ProtectedDataflowDirection::Publish
+      ? m_compactVerifiedPublish : m_compactVerifiedFetch;
+    std::size_t remaining;
+    {
+      std::lock_guard<std::mutex> lock(m_mutex);
+      if (!authorizedStateLocked())
+        return;
+      remaining = MAX_COMPACT_CACHE_ENTRIES - cache.size();
+    }
+
+    std::vector<const DependencyEdge*> verified;
+    verified.reserve(std::min(edges.size(), remaining));
+    for (const auto& edge : edges) {
+      if (verified.size() == remaining)
+        break;
+      if (edge.useNdnsfDataV1 && edge.declaredByV3 &&
+          matchesCompactEndpoint(direction, edge.endpointDigest, edge.producerRole,
+                                 edge.consumerRole, edge.round)) {
+        verified.push_back(&edge);
+      }
+    }
+
+    if (verified.empty())
+      return;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!authorizedStateLocked())
+      return;
+    for (const auto* edge : verified) {
+      if (cache.size() == MAX_COMPACT_CACHE_ENTRIES)
+        break;
+      cache.try_emplace(edge->round,
+                       CachedCompactEndpoint{edge->producerRole, edge->consumerRole,
+                                             edge->endpointDigest});
+    }
+  };
+  prepare(role.inputs, ProtectedDataflowDirection::Fetch);
+  prepare(role.outputs, ProtectedDataflowDirection::Publish);
+}
+
 void
 ProtectedRuntime::authorizeDataflow(ProtectedDataflowDirection direction,
                                     const std::string& endpointDigest,
@@ -480,12 +559,6 @@ ProtectedRuntime::authorizeDataflow(ProtectedDataflowDirection direction,
   bool endpointMatches = allowed.count(endpointDigest) == 1 && peerMatches;
   if (m_binding.compactDataflow) {
     endpointMatches = false;
-    const auto& flow = *m_binding.compactDataflow;
-    const auto& range = *flow.endpointRange;
-    const auto& bases = direction == ProtectedDataflowDirection::Publish
-      ? flow.mayPublish : flow.mustFetch;
-    const auto& indexByRem = direction == ProtectedDataflowDirection::Publish
-      ? m_compactPublishByRemainder : m_compactFetchByRemainder;
     auto& verifiedCache = direction == ProtectedDataflowDirection::Publish
       ? m_compactVerifiedPublish : m_compactVerifiedFetch;
     if (round) {
@@ -497,27 +570,11 @@ ProtectedRuntime::authorizeDataflow(ProtectedDataflowDirection direction,
         endpointMatches = true;
       }
       else {
-        const auto bucket = indexByRem.find(*round % range.operationStride);
-        if (bucket != indexByRem.end()) {
-          for (const auto baseIndex : bucket->second) {
-            const auto& base = bases[baseIndex];
-            if (base.producerRole != producerRole ||
-                base.consumerRole != consumerRole || *round < base.round ||
-                (*round - base.round) % range.operationStride != 0)
-              continue;
-            const auto sequence = (*round - base.round) / range.operationStride;
-            if (sequence < range.epochCount &&
-                NativePlanProjectionBuilder::deriveGenerationEndpoint(base, range, sequence)
-                  .endpointDigest == endpointDigest) {
-              endpointMatches = true;
-              constexpr std::size_t kMaxCompactCacheEntries = 8192;
-              if (verifiedCache.size() < kMaxCompactCacheEntries) {
-                verifiedCache.emplace(
-                  *round, CachedCompactEndpoint{producerRole, consumerRole, endpointDigest});
-              }
-              break;
-            }
-          }
+        endpointMatches = matchesCompactEndpoint(direction, endpointDigest, producerRole,
+                                                 consumerRole, *round);
+        if (endpointMatches && verifiedCache.size() < MAX_COMPACT_CACHE_ENTRIES) {
+          verifiedCache.emplace(
+            *round, CachedCompactEndpoint{producerRole, consumerRole, endpointDigest});
         }
       }
     }

@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <istream>
 #include <map>
 #include <memory>
@@ -494,6 +495,10 @@ public:
   NativeSelectionProjectionRoleFactory(
     NativeSelectionProjectionV3 projection,
     std::string localProvider);
+  NativeSelectionProjectionRoleFactory(
+    NativeSelectionProjectionV3 projection,
+    std::string localProvider,
+    std::function<void(const RoleSpec&)> preparePrefetchedRole);
 
   RoleSpec
   operator()(std::uint64_t sequence,

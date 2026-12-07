@@ -205,6 +205,23 @@ public:
   const GroupCapabilityV1& capability() const;
   bool hasCapability() const noexcept;
 
+  /**
+   * Bounded lookup in the installed authenticated capability.  The index is
+   * built once after create/install validation and never expands compact runs.
+   * Throws std::logic_error without an installed capability and
+   * std::invalid_argument when the operation is not permitted.
+   */
+  GroupOperationV1
+  findOperation(std::uint64_t operationIndex) const;
+
+  /**
+   * Bounded lookup whose observation is charged to the caller's work owner.
+   * Transport paths use this to retain their existing lookup metric scope.
+   */
+  GroupOperationV1
+  findOperation(std::uint64_t operationIndex,
+                const std::shared_ptr<NativeWorkStatistics>& workStatistics) const;
+
   ProviderGroupBytes
   epochKeyForProvider(const std::string& provider) const;
 
@@ -334,6 +351,7 @@ public:
               std::uint64_t segmentNo);
 
 private:
+  struct OperationLookupIndex;
   struct RuntimeKeySnapshot
   {
     RuntimeKeySnapshot(const ProviderGroupBytes& bytes, std::uint64_t value);
@@ -354,7 +372,6 @@ private:
   bool deadlineExpiredLocked(std::uint64_t nowMs) const;
   void terminateLocked(std::string reason, bool cancelled);
   void clearEpochKeyLocked() noexcept;
-  GroupOperationV1 findOperation(std::uint64_t operationIndex) const;
   GroupCapabilityV1
   createCapabilityImpl(std::string requestId, std::string attemptId,
                        std::string planDigest, std::string groupId, std::uint64_t epoch,
@@ -375,6 +392,7 @@ private:
 private:
   ProviderGroupCoordinatorOptions m_options;
   GroupCapabilityV1 m_capability;
+  std::unique_ptr<OperationLookupIndex> m_operationIndex;
   ProviderGroupBytes m_epochKey;
   bool m_hasCapability = false;
   std::atomic<bool> m_cancelled{false};

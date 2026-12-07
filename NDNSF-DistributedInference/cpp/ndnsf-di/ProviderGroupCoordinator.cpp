@@ -443,6 +443,137 @@ appendCapabilityOperations(Bytes& output, const std::vector<GroupOperationV1>& o
 
 } // namespace
 
+struct ProviderGroupCoordinator::OperationLookupIndex
+{
+  struct RunRef
+  {
+    std::uint64_t first = 0;
+    std::uint64_t last = 0;
+    std::uint64_t count = 0;
+    std::size_t position = 0;
+  };
+
+  void build(const GroupCapabilityV1& capability);
+  GroupOperationV1 find(const GroupCapabilityV1& capability,
+                        std::uint64_t operationIndex) const;
+
+private:
+  const RunRef*
+  findInStride(std::uint64_t stride, std::uint64_t operationIndex) const;
+
+  // Explicit capabilities use one bounded sorted entry per operation.  Compact
+  // capabilities keep their runs and route by stride/residue, so lookup never
+  // expands a run into per-index records.  Validated indices are unique, so
+  // runs sharing a stride and residue are disjoint and ordered by first index.
+  std::vector<std::pair<std::uint64_t, std::size_t>> m_explicitOperations;
+  std::map<std::uint64_t, std::size_t> m_singletonRuns;
+  std::map<std::uint64_t,
+    std::map<std::uint64_t,
+      std::map<std::uint64_t, RunRef>>> m_runsByStrideResidue;
+  bool m_singleStride = false;
+  std::uint64_t m_onlyStride = 0;
+};
+
+void
+ProviderGroupCoordinator::OperationLookupIndex::build(
+  const GroupCapabilityV1& capability)
+{
+  // Representation and bounds are validated once here; lookups do not repeat
+  // the operation-wide scan on the hot path.
+  capability.operationCount();
+  m_explicitOperations.clear();
+  m_singletonRuns.clear();
+  m_runsByStrideResidue.clear();
+  m_singleStride = false;
+  m_onlyStride = 0;
+  if (!capability.permittedOperations.empty()) {
+    m_explicitOperations.reserve(capability.permittedOperations.size());
+    for (std::size_t position = 0;
+         position < capability.permittedOperations.size(); ++position) {
+      m_explicitOperations.emplace_back(
+        capability.permittedOperations[position].operationIndex, position);
+    }
+    std::sort(m_explicitOperations.begin(), m_explicitOperations.end(),
+      [] (const auto& left, const auto& right) { return left.first < right.first; });
+    return;
+  }
+  for (std::size_t position = 0; position < capability.operationRuns.size();
+       ++position) {
+    const auto& run = capability.operationRuns[position];
+    if (run.count == 1) {
+      m_singletonRuns.emplace(run.first.operationIndex, position);
+      continue;
+    }
+    RunRef reference;
+    reference.first = run.first.operationIndex;
+    reference.last = reference.first + (run.count - 1) * run.stride;
+    reference.count = run.count;
+    reference.position = position;
+    m_runsByStrideResidue[run.stride][reference.first % run.stride].emplace(
+      reference.first, reference);
+  }
+  if (m_runsByStrideResidue.size() == 1) {
+    m_singleStride = true;
+    m_onlyStride = m_runsByStrideResidue.begin()->first;
+  }
+}
+
+const ProviderGroupCoordinator::OperationLookupIndex::RunRef*
+ProviderGroupCoordinator::OperationLookupIndex::findInStride(
+  std::uint64_t stride, std::uint64_t operationIndex) const
+{
+  const auto strideIt = m_runsByStrideResidue.find(stride);
+  if (strideIt == m_runsByStrideResidue.end()) return nullptr;
+  const auto residueIt = strideIt->second.find(operationIndex % stride);
+  if (residueIt == strideIt->second.end()) return nullptr;
+  const auto& byFirst = residueIt->second;
+  auto it = byFirst.upper_bound(operationIndex);
+  if (it == byFirst.begin()) return nullptr;
+  --it;
+  const auto& run = it->second;
+  if (operationIndex > run.last) return nullptr;
+  const auto offset = operationIndex - run.first;
+  if (offset % stride != 0 || offset / stride >= run.count) return nullptr;
+  return &run;
+}
+
+GroupOperationV1
+ProviderGroupCoordinator::OperationLookupIndex::find(
+  const GroupCapabilityV1& capability, std::uint64_t operationIndex) const
+{
+  if (!m_explicitOperations.empty()) {
+    const auto it = std::lower_bound(m_explicitOperations.begin(),
+      m_explicitOperations.end(), operationIndex,
+      [] (const auto& entry, std::uint64_t value) { return entry.first < value; });
+    if (it != m_explicitOperations.end() && it->first == operationIndex) {
+      return capability.permittedOperations[it->second];
+    }
+    throw std::invalid_argument("operation is not permitted by capability");
+  }
+  const auto singleton = m_singletonRuns.find(operationIndex);
+  if (singleton != m_singletonRuns.end()) {
+    auto result = capability.operationRuns[singleton->second].first;
+    result.operationIndex = operationIndex;
+    return result;
+  }
+  const RunRef* run = nullptr;
+  if (m_singleStride) {
+    run = findInStride(m_onlyStride, operationIndex);
+  }
+  else {
+    for (const auto& stride : m_runsByStrideResidue) {
+      run = findInStride(stride.first, operationIndex);
+      if (run != nullptr) break;
+    }
+  }
+  if (run == nullptr) {
+    throw std::invalid_argument("operation is not permitted by capability");
+  }
+  auto result = capability.operationRuns[run->position].first;
+  result.operationIndex = operationIndex;
+  return result;
+}
+
 std::size_t
 GroupCapabilityV1::operationCount() const
 {
@@ -803,6 +934,7 @@ ProviderGroupCoordinator::createCapabilityImpl(
     throw std::logic_error("ProviderGroupCoordinator already has an active capability");
   }
   clearEpochKey();
+  m_operationIndex.reset();
   m_capability = GroupCapabilityV1{};
   m_capability.requestId = std::move(requestId);
   m_capability.attemptId = std::move(attemptId);
@@ -847,6 +979,9 @@ ProviderGroupCoordinator::createCapabilityImpl(
     throw std::runtime_error("capability signer returned an empty signature");
   }
   m_capability.validate();
+  auto operationIndex = std::make_unique<OperationLookupIndex>();
+  operationIndex->build(m_capability);
+  m_operationIndex = std::move(operationIndex);
   m_hasCapability = true;
   m_cancelled = false;
   m_failed = false;
@@ -915,8 +1050,11 @@ ProviderGroupCoordinator::installCapability(GroupCapabilityV1 capability,
       throw std::runtime_error("capability authenticator verification failed");
     }
   }
+  auto operationIndex = std::make_unique<OperationLookupIndex>();
+  operationIndex->build(capability);
   clearEpochKey();
   m_capability = std::move(capability);
+  m_operationIndex = std::move(operationIndex);
   m_epochKey = std::move(epochKey);
   m_hasCapability = true;
   m_cancelled = false;
@@ -1153,9 +1291,19 @@ ProviderGroupCoordinator::decodeCapability(const ProviderGroupBytes& wire)
 GroupOperationV1
 ProviderGroupCoordinator::findOperation(std::uint64_t operationIndex) const
 {
-  NativeWorkScope lookup(m_options.workStatistics.lock(), "group-operation-lookup",
-                         NativeWorkKind::LOCAL);
-  return m_capability.operation(operationIndex);
+  return findOperation(operationIndex, m_options.workStatistics.lock());
+}
+
+GroupOperationV1
+ProviderGroupCoordinator::findOperation(
+  std::uint64_t operationIndex,
+  const std::shared_ptr<NativeWorkStatistics>& workStatistics) const
+{
+  NativeWorkScope lookup(workStatistics, "group-operation-lookup", NativeWorkKind::LOCAL);
+  if (!m_hasCapability || !m_operationIndex) {
+    throw std::logic_error("ProviderGroupCoordinator has no capability");
+  }
+  return m_operationIndex->find(m_capability, operationIndex);
 }
 
 CollectiveOperationManifestV1

@@ -21,6 +21,7 @@ namespace ndnsf::di {
 
 class ProtectedRuntime;
 class NativeWorkStatistics;
+struct RoleSpec;
 
 enum class ProtectedRuntimeState
 {
@@ -236,6 +237,8 @@ public:
   // Binding structural consistency ONLY (no execution authority).
   void verifyBindingConsistency(const ProtectedRuntimeBindingV1& observedBinding,
                                 std::uint64_t nowMs);
+  /** Prepare immutable compact endpoint matches for a prefetched role. */
+  void prepareCompactDataflow(const RoleSpec& role);
   void authorizeDataflow(ProtectedDataflowDirection direction,
                          const std::string& endpointDigest,
                          const std::string& producerRole,
@@ -267,6 +270,11 @@ private:
     std::string endpointDigest;
   };
 
+  bool matchesCompactEndpoint(ProtectedDataflowDirection direction,
+                              const std::string& endpointDigest,
+                              const std::string& producerRole,
+                              const std::string& consumerRole,
+                              std::uint64_t round) const;
   void registerLease(std::vector<Lease>& leases,
                      ProtectedRuntimeState nextState,
                      std::string leaseId,
@@ -275,7 +283,9 @@ private:
   bool authorizedStateLocked() const noexcept;
 
 private:
-  ProtectedRuntimeBindingV1 m_binding;
+  static constexpr std::size_t MAX_COMPACT_CACHE_ENTRIES = 8192;
+
+  const ProtectedRuntimeBindingV1 m_binding;
   std::optional<NativeProtectedGrantConfig> m_grantConfig;
   std::optional<NativeProtectedKeyReferenceV1> m_keyReference;
   std::vector<std::uint8_t> m_contentKey;

@@ -549,6 +549,104 @@ BOOST_AUTO_TEST_CASE(LazyCapabilityRejectsAmbiguousRunsAndPreservesIrregularOrde
   BOOST_CHECK_THROW(boundary.canonicalBytes(true), std::invalid_argument);
 }
 
+BOOST_AUTO_TEST_CASE(CapabilityLookupIndexTracksCreatedInstalledAndReplacedRoutes)
+{
+  const std::vector<GroupMemberV1> members{
+    {"/provider/P0", 0, "offer-0", "/provider/P0/NDNSF-DI"},
+    {"/provider/P1", 1, "offer-1", "/provider/P1/NDNSF-DI"}};
+  const auto epochKey = std::vector<std::uint8_t>(32, 0x5a);
+  const auto expectKind = [] (const ProviderGroupCoordinator& owner,
+                              std::uint64_t index, const std::string& kind) {
+    const auto operation = owner.findOperation(index);
+    BOOST_CHECK_EQUAL(operation.operationIndex, index);
+    BOOST_CHECK_EQUAL(operation.kind, kind);
+  };
+
+  std::vector<GroupOperationV1> explicitOperations;
+  for (const auto index : {21U, 4U, 34U, 9U}) {
+    auto operation = makeGroupOperation();
+    operation.operationIndex = index;
+    if (index == 34U) operation.kind = "TOKEN_FEEDBACK";
+    explicitOperations.push_back(std::move(operation));
+  }
+
+  ProviderGroupCoordinator createdExplicit(makeCoordinatorOptions());
+  createdExplicit.createCapability("/request/lookup-explicit", "attempt-1",
+    "sha256:plan", "group-1", 9, members, explicitOperations, 64, 100, 500);
+  expectKind(createdExplicit, 4, "ALL_GATHER");
+  expectKind(createdExplicit, 34, "TOKEN_FEEDBACK");
+  BOOST_CHECK_THROW(createdExplicit.findOperation(5), std::invalid_argument);
+  BOOST_CHECK_THROW(createdExplicit.findOperation(1000), std::invalid_argument);
+
+  ProviderGroupCoordinator installedExplicit(makeCoordinatorOptions());
+  installedExplicit.installCapability(createdExplicit.capability(), epochKey, true);
+  expectKind(installedExplicit, 9, "ALL_GATHER");
+  expectKind(installedExplicit, 21, "ALL_GATHER");
+  BOOST_CHECK_THROW(installedExplicit.findOperation(5), std::invalid_argument);
+
+  auto sameStrideFirst = makeGroupOperation();
+  sameStrideFirst.operationIndex = 3;
+  auto sameStrideSecond = sameStrideFirst;
+  sameStrideSecond.operationIndex = 5;
+  sameStrideSecond.kind = "REDUCE_SCATTER";
+  auto irregular = makeGroupOperation();
+  irregular.operationIndex = 40;
+  irregular.kind = "TOKEN_FEEDBACK";
+  auto singleton = makeGroupOperation();
+  singleton.operationIndex = 77;
+  singleton.kind = "REDUCE_SCATTER";
+  auto otherStride = makeGroupOperation();
+  otherStride.operationIndex = 44;
+
+  const std::vector<GroupOperationRunV1> compactRuns{
+    {sameStrideFirst, 4, 8},   // 3, 11, 19, 27
+    {sameStrideSecond, 2, 8},  // 5, 13
+    {irregular, 1, 0},         // 40
+    {singleton, 1, 0},         // 77
+    {otherStride, 3, 12}};     // 44, 56, 68
+  ProviderGroupCoordinator createdCompact(makeCoordinatorOptions());
+  createdCompact.createCapabilityFromRuns("/request/lookup-compact", "attempt-1",
+    "sha256:plan", "group-1", 9, members, compactRuns, 64, 100, 500);
+  for (const std::uint64_t index : {3U, 11U, 19U, 27U})
+    expectKind(createdCompact, index, "ALL_GATHER");
+  for (const std::uint64_t index : {5U, 13U})
+    expectKind(createdCompact, index, "REDUCE_SCATTER");
+  expectKind(createdCompact, 40, "TOKEN_FEEDBACK");
+  expectKind(createdCompact, 77, "REDUCE_SCATTER");
+  for (const std::uint64_t index : {44U, 56U, 68U})
+    expectKind(createdCompact, index, "ALL_GATHER");
+  for (const std::uint64_t index : {4U, 6U, 14U, 28U, 41U, 78U})
+    BOOST_CHECK_THROW(createdCompact.findOperation(index), std::invalid_argument);
+
+  // The public raw-capability accessor keeps its original linear behavior for
+  // callers that do not own a validated coordinator.
+  const auto& rawCompact = createdCompact.capability();
+  BOOST_CHECK_EQUAL(rawCompact.operation(13).operationIndex, 13);
+  BOOST_CHECK_THROW(rawCompact.operation(4), std::invalid_argument);
+
+  ProviderGroupCoordinator installedCompact(makeCoordinatorOptions());
+  installedCompact.installCapability(createdCompact.capability(), epochKey, true);
+  expectKind(installedCompact, 13, "REDUCE_SCATTER");
+  expectKind(installedCompact, 68, "ALL_GATHER");
+  BOOST_CHECK_THROW(installedCompact.findOperation(4), std::invalid_argument);
+
+  ProviderGroupCoordinator replaced(makeCoordinatorOptions());
+  replaced.installCapability(createdExplicit.capability(), epochKey, true);
+  expectKind(replaced, 4, "ALL_GATHER");
+  replaced.installCapability(createdCompact.capability(), epochKey, true);
+  expectKind(replaced, 3, "ALL_GATHER");
+  BOOST_CHECK_THROW(replaced.findOperation(4), std::invalid_argument);
+  replaced.installCapability(createdExplicit.capability(), epochKey, true);
+  expectKind(replaced, 4, "ALL_GATHER");
+  BOOST_CHECK_THROW(replaced.findOperation(3), std::invalid_argument);
+
+  createdExplicit.cancel("lookup-index-replacement");
+  createdExplicit.createCapability("/request/lookup-recreated", "attempt-2",
+    "sha256:plan", "group-2", 10, members, {makeGroupOperation()}, 64, 100, 500);
+  expectKind(createdExplicit, 4, "ALL_GATHER");
+  BOOST_CHECK_THROW(createdExplicit.findOperation(21), std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_CASE(CoordinatorSealsAndVerifiesBoundedOperation)
 {
   auto options = makeCoordinatorOptions();

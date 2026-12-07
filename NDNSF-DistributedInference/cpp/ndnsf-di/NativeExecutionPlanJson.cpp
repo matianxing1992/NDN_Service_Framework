@@ -5462,15 +5462,24 @@ roleSpecFromSelectionProjectionV3(
 
 struct NativeSelectionProjectionRoleFactory::State
 {
-  State(NativeSelectionProjectionV3 selected, std::string provider)
+  State(NativeSelectionProjectionV3 selected, std::string provider,
+        std::function<void(const RoleSpec&)> prepare)
     : projection(std::move(selected))
     , localProvider(std::move(provider))
     , dependencies(projection.plan.dependencies)
+    , preparePrefetchedRole(std::move(prepare))
   {}
+
+  ~State()
+  {
+    if (pending.valid())
+      pending.wait();
+  }
 
   const NativeSelectionProjectionV3 projection;
   const std::string localProvider;
   const SelectionDependencyIndex dependencies;
+  const std::function<void(const RoleSpec&)> preparePrefetchedRole;
   mutable std::mutex mutex;
   std::shared_ptr<const std::vector<NativeExecutionStepSpec>> ownedSteps;
   bool validated = false;
@@ -5487,7 +5496,15 @@ struct NativeSelectionProjectionRoleFactory::State
 NativeSelectionProjectionRoleFactory::NativeSelectionProjectionRoleFactory(
   NativeSelectionProjectionV3 projection,
   std::string localProvider)
-  : m_state(std::make_shared<State>(std::move(projection), std::move(localProvider)))
+  : NativeSelectionProjectionRoleFactory(std::move(projection), std::move(localProvider), {})
+{}
+
+NativeSelectionProjectionRoleFactory::NativeSelectionProjectionRoleFactory(
+  NativeSelectionProjectionV3 projection,
+  std::string localProvider,
+  std::function<void(const RoleSpec&)> preparePrefetchedRole)
+  : m_state(std::make_shared<State>(std::move(projection), std::move(localProvider),
+                                    std::move(preparePrefetchedRole)))
 {}
 
 RoleSpec
@@ -5500,6 +5517,8 @@ NativeSelectionProjectionRoleFactory::operator()(
       {
         std::lock_guard<std::mutex> stateLock(state->mutex);
         if (state->pending.valid()) {
+          if (state->pendingSequence == next)
+            return;
           stale = std::move(state->pending);
           state->pendingSequence = std::numeric_limits<std::uint64_t>::max();
         }
@@ -5512,10 +5531,12 @@ NativeSelectionProjectionRoleFactory::operator()(
           if (next > generation.maxGeneratedTokens)
             return;
           state->pendingSequence = next;
-          state->pending = std::async(std::launch::async, [state, next] {
+          state->pending = std::async(std::launch::async, [state = state.get(), next] {
             auto spec = roleSpecFromSelectionProjectionV3Impl(
               state->projection, state->localProvider, next, state->dependencies, false,
               state->ownedSteps);
+            if (state->preparePrefetchedRole)
+              state->preparePrefetchedRole(spec);
             std::lock_guard<std::mutex> cacheLock(state->mutex);
             state->cache.emplace(next, std::move(spec));
           });
@@ -5527,34 +5548,25 @@ NativeSelectionProjectionRoleFactory::operator()(
   };
 
   NativeWorkScope decodeWork(statistics, "epoch-role-factory-decode", NativeWorkKind::LOCAL);
-  {
-    NativeWorkScope lockWork(statistics, "epoch-role-factory-lock", NativeWorkKind::WAIT);
-    RoleSpec cached;
-    bool hit = false;
-    {
-      std::lock_guard<std::mutex> lock(m_state->mutex);
-      const auto found = m_state->cache.find(sequence);
-      if (found != m_state->cache.end()) {
-        cached = found->second;
-        hit = true;
-      }
-    }
-    if (hit) {
-      startPrefetch(sequence + 1);
-      return cached;
-    }
-  }
+  NativeWorkScope lockWork(statistics, "epoch-role-factory-lock", NativeWorkKind::WAIT);
   for (;;) {
+    std::optional<RoleSpec> cached;
     std::future<void> waitFor;
     {
       std::lock_guard<std::mutex> lock(m_state->mutex);
       const auto found = m_state->cache.find(sequence);
       if (found != m_state->cache.end())
-        return found->second;
-      if (m_state->pending.valid() && m_state->pendingSequence == sequence)
+        cached = found->second;
+      else if (m_state->pending.valid() && m_state->pendingSequence == sequence)
         waitFor = std::move(m_state->pending);
     }
+    lockWork.finish();
+    if (cached) {
+      startPrefetch(sequence + 1);
+      return std::move(*cached);
+    }
     if (waitFor.valid()) {
+      NativeWorkScope waitWork(statistics, "epoch-role-factory-prefetch", NativeWorkKind::WAIT);
       waitFor.wait();
       continue;
     }
