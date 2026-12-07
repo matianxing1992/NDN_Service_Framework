@@ -1,4 +1,5 @@
 #include "tests/boost-test.hpp"
+#include "tests/svs-fixture-security.hpp"
 #include "isolated-test-trust.hpp"
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ProviderGroupCoordinator.hpp"
@@ -9,7 +10,6 @@
 
 #include <ndn-cxx/security/key-chain.hpp>
 #include <ndn-cxx/security/signing-helpers.hpp>
-#include <ndn-cxx/security/verification-helpers.hpp>
 #include <ndn-cxx/util/dummy-client-face.hpp>
 #include <ndn-svs/security-options.hpp>
 #include <ndn-svs/svspubsub.hpp>
@@ -123,44 +123,6 @@ segmentNames(const NativeTensorEndpointV3& endpoint)
   return names;
 }
 
-class FixtureSvsValidator : public ndn::svs::BaseValidator
-{
-public:
-  explicit FixtureSvsValidator(ndn::security::pib::Key key)
-    : m_key(std::move(key))
-  {
-  }
-
-  void
-  validate(const ndn::Data& data, const ndn::security::DataValidationSuccessCallback& success,
-           const ndn::security::DataValidationFailureCallback& failure) override
-  {
-    if (ndn::security::verifySignature(data, m_key)) {
-      success(data);
-    }
-    else {
-      failure(data, {ndn::security::ValidationError::INVALID_SIGNATURE,
-                     "unexpected SVS fixture signature"});
-    }
-  }
-
-private:
-  ndn::security::pib::Key m_key;
-};
-
-ndn::svs::SecurityOptions
-makeSecurityOptions(ndn::KeyChain& keyChain)
-{
-  const auto signer = keyChain.createIdentity("/test/data-v1/svs");
-  ndn::svs::SecurityOptions options(keyChain);
-  options.interestSigner = std::make_shared<ndn::svs::BaseSigner>();
-  options.dataSigner->signingInfo = ndn::security::signingByIdentity(signer);
-  options.pubSigner->signingInfo = ndn::security::signingByIdentity(signer);
-  options.validator = std::make_shared<FixtureSvsValidator>(signer.getDefaultKey());
-  options.encapsulatedDataValidator = options.validator;
-  return options;
-}
-
 template<typename Done>
 void
 pump(std::vector<ndn::DummyClientFace*> faces, Done&& done, int rounds = 1200)
@@ -194,7 +156,7 @@ BOOST_AUTO_TEST_CASE(IndependentSegmentsUseSvsMappingRepairAndReplayFence)
   ndn::DummyClientFace p1Face(ioP1, keyChain, faceOptions);
   ndn::DummyClientFace receiverFace(ioReceiver, keyChain, faceOptions);
 
-  auto securityOptions = makeSecurityOptions(keyChain);
+  auto securityOptions = ndn_service_framework::test::makeVerifiedSvsFixtureOptions(keyChain);
   ndn::svs::SVSPubSubOptions svsOptions;
   svsOptions.useTimestamp = false;
   svsOptions.publicationFetchRetries = 2;
@@ -365,7 +327,7 @@ BOOST_AUTO_TEST_CASE(ProductionProviderContextUsesSvsSegments)
   ndn::DummyClientFace producerFace(ioProducer, keyChain, faceOptions);
   ndn::DummyClientFace receiverFace(ioReceiver, keyChain, faceOptions);
 
-  auto securityOptions = makeSecurityOptions(keyChain);
+  auto securityOptions = ndn_service_framework::test::makeVerifiedSvsFixtureOptions(keyChain);
   ndn::svs::SVSPubSubOptions svsOptions;
   svsOptions.useTimestamp = false;
   svsOptions.publicationFetchRetries = 2;

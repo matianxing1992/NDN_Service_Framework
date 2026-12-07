@@ -1,4 +1,5 @@
 #include "tests/boost-test.hpp"
+#include "tests/svs-fixture-security.hpp"
 
 #include "ndn-service-framework/NDNSFMessages.hpp"
 #include "ndn-service-framework/ServiceProvider.hpp"
@@ -20,18 +21,6 @@
 
 namespace ndn_service_framework::test {
 namespace {
-
-ndn::svs::SecurityOptions
-makeTestSecurityOptions(ndn::KeyChain& keyChain)
-{
-  ndn::svs::SecurityOptions options(keyChain);
-  options.interestSigner = std::make_shared<ndn::svs::BaseSigner>();
-  options.dataSigner->signingInfo = ndn::security::signingWithSha256();
-  options.pubSigner->signingInfo = ndn::security::signingWithSha256();
-  options.validator = std::make_shared<ndn::svs::BaseValidator>();
-  options.encapsulatedDataValidator = std::make_shared<ndn::svs::BaseValidator>();
-  return options;
-}
 
 void
 pumpFaces(ndn::DummyClientFace& faceA, ndn::DummyClientFace& faceB, const std::function<bool()>& done)
@@ -211,9 +200,10 @@ BOOST_AUTO_TEST_CASE(DummyFacesDeliverV2RequestPublication)
   ndn::DummyClientFace faceA(ioA, keyChain, faceOptions);
   ndn::DummyClientFace faceB(ioB, keyChain, faceOptions);
 
-  auto securityOptions = makeTestSecurityOptions(keyChain);
+  auto securityOptions = makeVerifiedSvsFixtureOptions(keyChain);
   ndn::svs::SVSPubSubOptions svsOptions;
   svsOptions.useTimestamp = false;
+  svsOptions.syncProtocol.periodicTimeout = ndn::time::milliseconds(100);
 
   const ndn::Name syncPrefix("/ndnsf/svs-smoke/sync");
   const ndn::Name userNode("/ndnsf/svs-smoke/user-node");
@@ -317,9 +307,10 @@ BOOST_AUTO_TEST_CASE(ServiceUserRequestServiceReachesProviderAndReturnsResponse)
   ndn::DummyClientFace userFace(ioA, keyChain, faceOptions);
   ndn::DummyClientFace providerFace(ioB, keyChain, faceOptions);
 
-  auto securityOptions = makeTestSecurityOptions(keyChain);
+  auto securityOptions = makeVerifiedSvsFixtureOptions(keyChain);
   ndn::svs::SVSPubSubOptions svsOptions;
   svsOptions.useTimestamp = false;
+  svsOptions.syncProtocol.periodicTimeout = ndn::time::milliseconds(100);
 
   const ndn::Name syncPrefix("/ndnsf/svs-flow/sync");
   const ndn::Name userNode("/ndnsf/svs-flow/user-node");

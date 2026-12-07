@@ -43,6 +43,18 @@ damageSignature(ndn::Data& data)
   data.setSignatureValue(ndn::span<const uint8_t>(bytes.data(), bytes.size()));
 }
 
+// Some fixtures inject packets to exercise checks after SVS admission.
+class UncheckedFixtureSvsValidator : public ndn::svs::BaseValidator
+{
+public:
+  void
+  validate(const ndn::Data& data, const ndn::security::DataValidationSuccessCallback& success,
+           const ndn::security::DataValidationFailureCallback&) override
+  {
+    success(data);
+  }
+};
+
 ndn::svs::SecurityOptions
 makeSecurityOptions(ndn::KeyChain& keyChain, const ndn::security::Certificate& cert,
                     const BootstrapProfile& profile, ndn::Face& face)
@@ -53,16 +65,17 @@ makeSecurityOptions(ndn::KeyChain& keyChain, const ndn::security::Certificate& c
   // request-scoped response transport-owner check can read the KeyLocator.
   options.dataSigner->signingInfo = ndn::security::signingByCertificate(cert);
   options.pubSigner->signingInfo = ndn::security::signingByCertificate(cert);
-  options.validator = std::make_shared<ndn::svs::BaseValidator>();
-  options.encapsulatedDataValidator = std::make_shared<ndn::svs::BaseValidator>();
   if (profile.validateSvsPackets) {
     options.interestSigner = std::make_shared<CommandInterestSigner>(keyChain);
     options.interestSigner->signingInfo = ndn::security::signingByCertificate(cert);
     options.interestSigner->signingInfo.setSignedInterestFormat(ndn::security::SignedInterestFormat::V03);
-    const auto validator = std::make_shared<MessageValidator>(profile.trustSchemaPath, profile.syncPrefix, &face);
-    options.validator = validator;
-    options.encapsulatedDataValidator = validator;
+    options.validator = std::make_shared<MessageValidator>(profile.trustSchemaPath,
+                                                            profile.syncPrefix, &face);
   }
+  else {
+    options.validator = std::make_shared<UncheckedFixtureSvsValidator>();
+  }
+  options.encapsulatedDataValidator = options.validator;
   return options;
 }
 
