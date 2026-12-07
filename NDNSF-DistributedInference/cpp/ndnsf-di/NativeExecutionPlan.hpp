@@ -3,6 +3,7 @@
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/dataflow-types.hpp"
 
+#include <ndn-cxx/encoding/block.hpp>
 #include <ndn-cxx/encoding/buffer.hpp>
 #include <ndn-cxx/name.hpp>
 
@@ -317,6 +318,46 @@ struct NativeTensorEndpointV3
   std::string namingCapabilityDigest;
   std::string publicRequestId;
 };
+
+/**
+ * Immutable compact identity of one sealed tensor object name.
+ *
+ * Retains the canonical URI and the exact Name TLV produced by the sealed role
+ * projection. The Block shares its wire buffer with the source Name, so the
+ * sidecar copies neither packet bytes nor the parsed component vector. It is a
+ * presentation accelerator only: authority always comes from the sealed edge,
+ * and a stale URI must make readers fall back to the ordinary URI path.
+ */
+class ProjectedTensorName
+{
+public:
+  explicit
+  ProjectedTensorName(const ndn::Name& name);
+
+  const std::string&
+  uri() const noexcept
+  {
+    return m_uri;
+  }
+
+  const ndn::Block&
+  wire() const noexcept
+  {
+    return m_wire;
+  }
+
+private:
+  const std::string m_uri;
+  const ndn::Block m_wire;
+};
+
+/** Build the typed, canonical base Name of one V3 tensor object.
+ *
+ * This is the one authoritative constructor; the string helper below is its
+ * URI wrapper. The returned Name is bound-checked before it is returned.
+ */
+ndn::Name
+makeTensorObjectName(const NativeTensorEndpointV3& endpoint);
 
 /**
  * Return the immutable base name shared by the manifest and every segment of

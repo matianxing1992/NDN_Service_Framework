@@ -5267,7 +5267,13 @@ roleSpecFromSelectionProjectionV3Impl(
     edge.producerRole = endpoint.producerRole;
     edge.consumerRole = endpoint.consumerRole;
     edge.consumerRoles = endpoint.consumerRoles;
-    edge.plannedDataName = tensorObjectNamePrefix(endpoint);
+    // Build the typed object name once. The compact sidecar keeps its exact
+    // wire TLV for validation, while the public URI and manifest name are
+    // derived from the same local Name without a round trip through text.
+    auto tensorObjectName = makeTensorObjectName(endpoint);
+    auto projectedTensorName = std::make_shared<const ProjectedTensorName>(tensorObjectName);
+    edge.projectedTensorName = projectedTensorName;
+    edge.plannedDataName = projectedTensorName->uri();
     edge.expectedSegments = 0;
     edge.expectedBytes = 0;
     edge.prefetchBundleBytes = endpoint.prefetchBundleBytes;
@@ -5290,9 +5296,9 @@ roleSpecFromSelectionProjectionV3Impl(
       endpoint.producerNamespace;
     edge.topicPrefix = "/tensor";
     edge.declaredByV3 = true;
-    auto manifestName = ndn::Name(edge.plannedDataName).append("MANIFEST");
-    ndn_service_framework::checkNamingNameSize(manifestName);
-    edge.manifestDataName = manifestName.toUri(ndn::name::UriFormat::CANONICAL);
+    tensorObjectName.append("MANIFEST");
+    ndn_service_framework::checkNamingNameSize(tensorObjectName);
+    edge.manifestDataName = tensorObjectName.toUri(ndn::name::UriFormat::CANONICAL);
     edge.maxSegments = endpoint.segmentCount;
     edge.endpointDigest = endpoint.endpointDigest;
     edge.executionObjectDigest = computeTensorExecutionObjectDigest(endpoint);

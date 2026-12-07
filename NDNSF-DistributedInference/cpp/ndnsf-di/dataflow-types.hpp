@@ -30,6 +30,7 @@ struct RoleExecutionContext;
 class AutomaticOnnxRequestBinding;
 class LocalDependencyDelivery;
 class LocalPipelineDependencyIo;
+class ProjectedTensorName;
 
 // A value held in this process as typed host tensors rather than as an encoded
 // bundle. It is defined beside the codec because it borrows `NamedTensorView`;
@@ -114,6 +115,11 @@ struct DependencyEdge
   std::string consumerRole;
   std::vector<std::string> consumerRoles;
   std::string plannedDataName;
+  // Compact sealed Name TLV retained by a V3 role projection. It accelerates
+  // presentation and fetch only: validation falls back to plannedDataName
+  // unless this sidecar's canonical URI matches it exactly. Shared ownership
+  // keeps ordinary edge copies from copying the payload.
+  std::shared_ptr<const ProjectedTensorName> projectedTensorName;
   std::size_t expectedSegments = 0;
   std::size_t expectedBytes = 0;
   std::vector<std::string> tensors;

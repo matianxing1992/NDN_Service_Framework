@@ -350,7 +350,14 @@ validateTensorReference(const DependencyEdge& edge, const GroupMemberV1& member,
       edge.namingOperationStride > (1U << 20) ||
       edge.round != edge.collectiveOperationIndex || edge.plannedDataName.empty())
     throw std::invalid_argument("C04 tensor reference is incomplete");
-  ndn::Name plannedName(edge.plannedDataName);
+  // The sealed projection may carry the exact Name TLV it already built. Reuse
+  // it only for the same canonical URI; a stale or aliased public name keeps
+  // the ordinary URI parse and undergoes the same checks as before.
+  const bool reuseProjected =
+    edge.projectedTensorName && edge.projectedTensorName->uri() == edge.plannedDataName;
+  ndn::Name plannedName = reuseProjected
+    ? ndn::Name(edge.projectedTensorName->wire())
+    : ndn::Name(edge.plannedDataName);
   ndn::Name producerName(member.provider);
   const auto prefixSize = producerName.size();
   const auto suffixOffset = prefixSize + 2;
@@ -367,10 +374,13 @@ validateTensorReference(const DependencyEdge& edge, const GroupMemberV1& member,
   static const ndn::name::Component kManifestComp("MANIFEST");
   ndn::Name manifestName(plannedName);
   manifestName.append(kManifestComp);
-  const bool manifestMatchesSuffix =
-    edge.manifestDataName.size() == edge.plannedDataName.size() + 9 &&
-    edge.manifestDataName.compare(0, edge.plannedDataName.size(), edge.plannedDataName) == 0 &&
-    edge.manifestDataName.compare(edge.plannedDataName.size(), 9, "/MANIFEST") == 0;
+  static const auto canonicalManifestSuffix =
+    ndn::Name().append(kManifestComp).toUri(ndn::name::UriFormat::CANONICAL);
+  const std::string_view manifestUri(edge.manifestDataName);
+  const std::string_view plannedUri(edge.plannedDataName);
+  const bool manifestMatchesSuffix = manifestUri.substr(0, plannedUri.size()) == plannedUri &&
+    (manifestUri.substr(plannedUri.size()) == canonicalManifestSuffix ||
+     manifestUri.substr(plannedUri.size()) == "/MANIFEST");
   if (!tensorPrefix || (!n5 && suffixSize != 18) ||
       (!manifestMatchesSuffix && ndn::Name(edge.manifestDataName) != manifestName))
     throw std::invalid_argument("C04 tensor reference category or Producer mismatch");

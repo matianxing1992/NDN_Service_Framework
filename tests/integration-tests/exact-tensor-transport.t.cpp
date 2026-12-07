@@ -728,6 +728,16 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   edge.consumerRole = endpoint.consumerRole;
   edge.consumerRoles = endpoint.consumerRoles;
   edge.plannedDataName = tensorObjectNamePrefix(endpoint);
+  if (mode != "legacy") {
+    // Exercise compact projections alongside callers using the URI-only edge.
+    const auto objectName = makeTensorObjectName(endpoint);
+    BOOST_REQUIRE_EQUAL(objectName.toUri(ndn::name::UriFormat::CANONICAL),
+                        edge.plannedDataName);
+    edge.projectedTensorName =
+      std::make_shared<const ProjectedTensorName>(objectName);
+    BOOST_REQUIRE_EQUAL(edge.projectedTensorName->uri(), edge.plannedDataName);
+    BOOST_REQUIRE(edge.projectedTensorName->wire() == objectName.wireEncode());
+  }
   edge.tensors = {endpoint.tensorId};
   edge.requestId = endpoint.requestId;
   edge.attemptEpoch = endpoint.attempt;
@@ -992,6 +1002,8 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     bad = edge; bad.producerRole.clear(); invalid.push_back(bad);
     bad = edge; bad.namingOperationStride = 3; invalid.push_back(bad);
     bad = edge;
+    // The copy keeps the original compact sidecar, so these stale public
+    // planned/manifest names must fall back to the ordinary URI path and fail.
     auto foreignCategory = producer.getName(); foreignCategory.append("NDNSF-DI").append("blob");
     bad.plannedDataName = foreignCategory.toUri(ndn::name::UriFormat::CANONICAL);
     bad.manifestDataName = foreignCategory.append("MANIFEST").toUri(ndn::name::UriFormat::CANONICAL);
@@ -1001,6 +1013,12 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     foreignKey.append(makeNamingDigestComponent(std::string(64, '9')));
     bad.plannedDataName = foreignKey.toUri(ndn::name::UriFormat::CANONICAL);
     bad.manifestDataName = foreignKey.append("MANIFEST").toUri(ndn::name::UriFormat::CANONICAL);
+    invalid.push_back(bad);
+    bad = edge;
+    // The compact sidecar still matches plannedDataName, so a wrong public
+    // manifest name must be rejected by the ordinary manifest check.
+    bad.manifestDataName = edge.manifestDataName;
+    bad.manifestDataName.back() = 'X';
     invalid.push_back(bad);
     for (const auto& rejected : invalid) {
       BOOST_CHECK_THROW(producerIo.publishOutput("session-v3", rejected, original), std::exception);
@@ -2040,6 +2058,8 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     edge.executionObjectDigest = computeTensorExecutionObjectDigest(endpoint);
     edge.plannedDataName = tensorObjectNamePrefix(endpoint);
     edge.manifestDataName = tensorObjectManifestName(endpoint);
+    edge.projectedTensorName = std::make_shared<const ProjectedTensorName>(
+      makeTensorObjectName(endpoint));
     {
       std::lock_guard<std::mutex> lock(manifestNameMutex);
       expectedManifestUri = edge.manifestDataName;

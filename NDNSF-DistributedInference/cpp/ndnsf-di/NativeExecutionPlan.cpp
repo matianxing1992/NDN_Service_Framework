@@ -20,6 +20,14 @@
 
 namespace ndnsf::di {
 namespace {
+/** Share the Name's encoded wire without copying its bytes or components. */
+ndn::Block
+nameWireBlock(const ndn::Name& name)
+{
+  const auto& wire = name.wireEncode();
+  return ndn::Block(wire.getBuffer(), wire.begin(), wire.end());
+}
+
 ndn_service_framework::NamingDigestField
 stringField(std::uint16_t tag, std::uint8_t kind, const std::string& value)
 {
@@ -218,8 +226,20 @@ tensorPublicationRound(const std::string& operation, std::uint64_t operationEpoc
     ? operationEpoch - 1 : operationEpoch;
 }
 
+ProjectedTensorName::ProjectedTensorName(const ndn::Name& name)
+  : m_uri(name.toUri(ndn::name::UriFormat::CANONICAL))
+  , m_wire(nameWireBlock(name))
+{
+}
+
 std::string
 tensorObjectNamePrefix(const NativeTensorEndpointV3& endpoint)
+{
+  return makeTensorObjectName(endpoint).toUri(ndn::name::UriFormat::CANONICAL);
+}
+
+ndn::Name
+makeTensorObjectName(const NativeTensorEndpointV3& endpoint)
 {
   // The object commitment is no longer part of the name, so the endpoint is validated here directly.
   detail::validateTensorEndpointForNaming(endpoint);
@@ -292,7 +312,7 @@ tensorObjectNamePrefix(const NativeTensorEndpointV3& endpoint)
     name.append("port").append(label(endpoint.namingPortId));
     name.append("rep").append(commitment);
     ndn_service_framework::checkNamingNameSize(name);
-    return name.toUri(ndn::name::UriFormat::CANONICAL);
+    return name;
   }
   name.append("REQUEST").append(ndn_service_framework::makeNamingLabelComponent(
     ndn::Name(endpoint.requestId).toUri(ndn::name::UriFormat::CANONICAL)));
@@ -308,13 +328,14 @@ tensorObjectNamePrefix(const NativeTensorEndpointV3& endpoint)
   name.append(ndn_service_framework::makeNamingLabelComponent(endpoint.tensorId));
   name.append(commitment);
   ndn_service_framework::checkNamingNameSize(name);
-  return name.toUri(ndn::name::UriFormat::CANONICAL);
+  return name;
 }
 
 std::string
 tensorObjectManifestName(const NativeTensorEndpointV3& endpoint)
 {
-  auto name = ndn::Name(tensorObjectNamePrefix(endpoint)).append("MANIFEST");
+  auto name = makeTensorObjectName(endpoint);
+  name.append("MANIFEST");
   ndn_service_framework::checkNamingNameSize(name);
   return name.toUri(ndn::name::UriFormat::CANONICAL);
 }
@@ -333,7 +354,7 @@ tensorObjectSegmentName(const NativeTensorEndpointV3& endpoint,
 {
   if (segmentNo >= endpoint.segmentCount)
     throw std::out_of_range("tensor segment is outside the declared endpoint");
-  return makeTensorSegmentDataName(ndn::Name(tensorObjectNamePrefix(endpoint)), segmentNo)
+  return makeTensorSegmentDataName(makeTensorObjectName(endpoint), segmentNo)
     .toUri(ndn::name::UriFormat::CANONICAL);
 }
 
