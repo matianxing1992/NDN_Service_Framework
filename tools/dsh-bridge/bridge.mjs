@@ -114,6 +114,19 @@ function renderPatch(baseUrl) {
   ].join('\n');
 }
 
+/** `git status --porcelain` for the workspace, or a marker when unavailable. */
+async function worktreeSnapshot(cwd) {
+  return await new Promise((resolve) => {
+    const child = spawn('git', ['status', '--porcelain'], { cwd, stdio: ['ignore', 'pipe', 'ignore'] });
+    let out = '';
+    child.stdout.on('data', (chunk) => { out += chunk.toString(); });
+    child.on('error', () => resolve('(git unavailable)'));
+    child.on('close', (code) => {
+      resolve(code === 0 ? out.trim() : `(git status exited ${code})`);
+    });
+  });
+}
+
 function insideWorkspace(dir) {
   if (!dir) return WORKSPACE;
   const resolved = dir.startsWith('/') ? dir : join(WORKSPACE, dir);
@@ -126,6 +139,7 @@ function insideWorkspace(dir) {
 async function runDelegated(prompt, cwd) {
   const scratch = await mkdtemp(join(tmpdir(), 'dsh-bridge-'));
   const patchPath = join(scratch, 'model-patch.yml');
+  const before = await worktreeSnapshot(cwd);
   const apiKey = await loadCredential(KEY_ENV);
   const baseUrl = await providerBaseUrl();
   if (!baseUrl) throw new Error(`cannot resolve ${PROVIDER} baseURL from profile ${SOURCE_PROFILE}`);
@@ -167,7 +181,17 @@ async function runDelegated(prompt, cwd) {
       child.on('close', (code) => {
         clearTimeout(timer);
         if (code === 0) {
-          resolve({ exitCode: code, output: stdout.trim(), model: `${PROVIDER}/${MODEL}` });
+          // The delegated session can claim success without doing anything, so
+          // report the worktree delta alongside its own words.
+          worktreeSnapshot(cwd).then((after) => {
+            resolve({
+              exitCode: code,
+              output: stdout.trim(),
+              model: `${PROVIDER}/${MODEL}`,
+              worktreeChanged: after !== before,
+              worktreeStatus: after,
+            });
+          });
           return;
         }
         reject(new Error(
