@@ -99,10 +99,13 @@ tool_timeout_sec = 1800
 ## Judging a delegated result
 
 The session cannot see the caller's conversation, so the prompt must be
-self-contained. Its own success claim is not evidence: asked once to write
-`/tmp/x`, it answered `DONE` while the file never appeared.
+self-contained.
 
-Check, in this order:
+**It answers the prompt you wrote, not the one you meant.** Told "write
+/tmp/x, then reply DONE" it replied `DONE` while the file never appeared. The
+same task with "do not claim success unless you verified the file exists"
+produced an honest `FAILED_WITH_REASON` naming the missing path. Phrase the
+prompt so a careless answer is visibly wrong, and still check:
 
 1. `worktreeChanged` — `false` means it changed nothing, whatever it said.
 2. `worktreeStatus` — the actual paths it touched.
