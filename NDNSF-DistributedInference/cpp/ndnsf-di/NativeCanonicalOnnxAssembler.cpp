@@ -70,6 +70,7 @@ namespace ndnsf::di {
 namespace {
 
 constexpr const char* ProtectedPlaintextLeaseSuffix = ".ndnsf-di-provider-lease";
+constexpr char CUDA_WHOLE_GRAPH_LOWERING[] = "cuda-constant-rhs-transposes-v1";
 
 void
 reportArtifactCleanupFailure(const char* phase) noexcept
@@ -692,11 +693,33 @@ canonicalEntryBinding(const NativeSelectionProjectionV3& projection)
   return nativeCanonicalOnnxEntryBinding(projection);
 }
 
+bool
+usesCudaWholeGraphLowering(const NativeSelectionProjectionV3& projection)
+{
+  const auto& role = projection.assemblyContract();
+  if (role.backend != "onnxruntime-cuda") return false;
+  if (!role.sourceTransformV1.empty() &&
+      nativeParseJson(role.sourceTransformV1).value("schema", std::string{}) ==
+        NATIVE_SOURCE_ENTRY_PROGRAM_V1)
+    return false;
+  std::size_t calls = 0;
+  for (const auto& step : projection.plan.steps) {
+    if (step.unitId != role.selectedRole) continue;
+    // Entry extraction consumes the sealed node ordinals. Only rewrite a graph
+    // loaded as a whole here. Qwen TP applies the same lowering after extraction.
+    if (!step.onnxNodeIndices.empty()) return false;
+    if (step.operation == "CALL_SUBGRAPH" && ++calls > 1) return false;
+  }
+  return true;
+}
+
 std::string
 canonicalAssembledCacheKey(const NativeSelectionProjectionV3& projection)
 {
   const auto& recipe = projection.assemblyContract().recipeDigest;
   const auto binding = canonicalEntryBinding(projection);
+  if (usesCudaWholeGraphLowering(projection))
+    return nativePlanningDigest(recipe + "/" + CUDA_WHOLE_GRAPH_LOWERING);
   return binding.empty() ? recipe : nativePlanningDigest(recipe + "/" + binding);
 }
 
@@ -2180,6 +2203,7 @@ tryLoadNativeCanonicalOnnxRoleFromCache(
   const auto roleRoot = cacheRoot / (protectedRole ? "protected" : "assembled") / safeRole(
     projection.assemblyContract().selectedRole);
   const auto& assemblyRole = projection.assemblyContract();
+  const bool cudaWholeGraphLowering = usesCudaWholeGraphLowering(projection);
   const bool sourceProgram = !assemblyRole.sourceTransformV1.empty() &&
     nativeParseJson(assemblyRole.sourceTransformV1).value("schema", std::string{}) ==
       NATIVE_SOURCE_ENTRY_PROGRAM_V1;
@@ -2251,11 +2275,14 @@ tryLoadNativeCanonicalOnnxRoleFromCache(
         const auto manifest = readJson(manifestPath);
         const auto previousRoot = firstString(manifest, {"modelManifestDigest"});
         const auto previousRecipe = firstString(manifest, {"recipeDigest"});
+        const auto previousCacheKey = cudaWholeGraphLowering
+          ? nativePlanningDigest(previousRecipe + "/" + CUDA_WHOLE_GRAPH_LOWERING)
+          : previousRecipe;
         if (!isSha256Digest(previousRoot) || !isSha256Digest(previousRecipe) ||
             firstString(manifest, {"modelName"}) != modelName ||
             firstString(manifest, {"modelDigest"}) != modelDigest ||
             firstString(manifest, {"canonicalSourceDigest"}) != currentSourceDigest ||
-            candidate.filename() != assembledCacheLeaf(currentRecipe, previousRecipe.substr(7)))
+            candidate.filename() != assembledCacheLeaf(currentRecipe, previousCacheKey.substr(7)))
           continue;
         auto equivalentRecipe = currentRecipe;
         equivalentRecipe.modelManifestDigest = previousRoot;
@@ -2328,6 +2355,8 @@ tryLoadNativeCanonicalOnnxRoleFromCache(
     const auto assembledDigest = firstString(manifest, {"assembledModelDigest"});
     if (sourceProgram != (firstString(manifest, {"schema"}) == ASSEMBLED_SOURCE_PROGRAM_SCHEMA) ||
         (sourceProgram && firstString(manifest, {"signer"}) != options.providerIdentity) ||
+        firstString(manifest, {"providerGraphLowering"}) !=
+          (cudaWholeGraphLowering ? CUDA_WHOLE_GRAPH_LOWERING : "") ||
         firstString(manifest, {"recipeDigest"}) != cachedRecipeDigest ||
         firstString(manifest, {"tensorShardV1"}) != assemblyRole.tensorShardV1 ||
         firstString(manifest, {"modelManifestDigest"}) != cachedManifestDigest ||
@@ -4310,6 +4339,32 @@ prepareNativeCanonicalOnnxRole(
     if (modelBytes.empty() || sha256Hex(modelBytes) != assembled.modelDigest) {
       throw std::runtime_error("DI_NATIVE_ASSEMBLY_MODEL_DIGEST_MISMATCH");
     }
+    const bool cudaWholeGraphLowering = usesCudaWholeGraphLowering(projection);
+    if (cudaWholeGraphLowering) {
+      onnx::ModelProto model;
+      if (modelBytes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+          !model.ParseFromArray(modelBytes.data(), static_cast<int>(modelBytes.size())))
+        throw std::runtime_error("DI_NATIVE_ASSEMBLY_CUDA_GRAPH_INVALID");
+      // Lower the admitted graph locally before hashing and signing the final
+      // file set. The external initializer sidecar and the sealed ports stay intact.
+      const auto fused = fuseNativeCudaConstantRhsTransposes(model);
+      if (fused != 0) {
+        requireActiveAssembly(options, projection.deadlineMs);
+        const auto bytes = model.ByteSizeLong();
+        if (bytes == 0 || bytes > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+            bytes > projection.assemblyContract().maxAssembledBytes)
+          throw std::runtime_error("DI_NATIVE_ASSEMBLY_CUDA_GRAPH_TOO_LARGE");
+        OPENSSL_cleanse(modelBytes.data(), modelBytes.size());
+        modelBytes.resize(bytes);
+        if (!model.SerializeToArray(modelBytes.data(), static_cast<int>(modelBytes.size())))
+          throw std::runtime_error("DI_NATIVE_ASSEMBLY_CUDA_GRAPH_SERIALIZE_FAILED");
+        assembled.nodeCount = static_cast<std::uint64_t>(model.graph().node_size());
+        assembled.modelDigest = sha256Hex(modelBytes);
+        const auto detail = "transposes=" + std::to_string(fused);
+        logAssemblyProgressLine(projection, "CUDA_CONSTANT_RHS_TRANSPOSES_FUSED", 0.91,
+                                static_cast<std::uint64_t>(bytes), detail.c_str());
+      }
+    }
     std::string protectedKeyReferenceDigest;
     if (protectedRole) {
       const auto keyReference = options.protectedRuntime->keyReference();
@@ -4364,6 +4419,8 @@ prepareNativeCanonicalOnnxRole(
              << ",\"nodeCount\":" << assembled.nodeCount
              << ",\"onnxChecker\":\"NATIVE_STRUCTURAL_CHECK\",\"onnxRuntimeLoad\":\"PENDING_NATIVE_PROVIDER\",\"signer\":"
              << jsonEscape(options.providerIdentity);
+    if (cudaWholeGraphLowering)
+      manifest << ",\"providerGraphLowering\":" << jsonEscape(CUDA_WHOLE_GRAPH_LOWERING);
     if (!projection.assemblyContract().tensorShardV1.empty())
       manifest << ",\"tensorShardV1\":" << jsonEscape(projection.assemblyContract().tensorShardV1);
     if (!projection.assemblyContract().artifactCoordinate.empty())

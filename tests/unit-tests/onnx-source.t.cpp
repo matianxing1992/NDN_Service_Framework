@@ -4,6 +4,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxRecipeAssembler.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-model.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-generation.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/onnx/native-onnx-source-transform.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/onnx-tensor-type.hpp"
 
 #include <boost/process.hpp>
@@ -258,6 +259,52 @@ quantizeModel()
 } // namespace
 
 BOOST_AUTO_TEST_SUITE(Spec233OnnxSource)
+
+BOOST_AUTO_TEST_CASE(CudaMatMulReadsOriginalWeightWithoutMaterializingTranspose)
+{
+  onnx::ModelProto model;
+  model.add_opset_import()->set_version(13);
+  auto* graph = model.mutable_graph();
+  graph->add_input()->set_name("activation");
+  graph->add_output()->set_name("scores");
+  auto* weight = graph->add_initializer();
+  weight->set_name("table");
+  weight->set_data_type(onnx::TensorProto::FLOAT16);
+  weight->add_dims(7);
+  weight->add_dims(3);
+  weight->set_data_location(onnx::TensorProto::EXTERNAL);
+  auto* location = weight->add_external_data();
+  location->set_key("location");
+  location->set_value("model.onnx.data");
+  const auto originalWeight = weight->SerializeAsString();
+  auto* transpose = graph->add_node();
+  transpose->set_op_type("Transpose");
+  transpose->add_input("table");
+  transpose->add_output("transposed");
+  auto* multiply = graph->add_node();
+  multiply->set_op_type("MatMul");
+  multiply->add_input("activation");
+  multiply->add_input("transposed");
+  multiply->add_output("scores");
+
+  auto exposed = model;
+  exposed.mutable_graph()->add_output()->set_name("transposed");
+  const auto originalExposed = exposed.SerializeAsString();
+  BOOST_CHECK_EQUAL(fuseNativeCudaConstantRhsTransposes(exposed), 0);
+  BOOST_CHECK(exposed.SerializeAsString() == originalExposed);
+
+  BOOST_CHECK_EQUAL(fuseNativeCudaConstantRhsTransposes(model), 1);
+  BOOST_REQUIRE_EQUAL(graph->node_size(), 1);
+  BOOST_CHECK_EQUAL(graph->node(0).op_type(), "FusedMatMul");
+  BOOST_CHECK_EQUAL(graph->node(0).domain(), "com.microsoft");
+  BOOST_CHECK_EQUAL(graph->node(0).input(1), "table");
+  BOOST_CHECK_EQUAL(graph->node(0).output(0), "scores");
+  BOOST_REQUIRE_EQUAL(graph->node(0).attribute_size(), 1);
+  BOOST_CHECK_EQUAL(graph->node(0).attribute(0).name(), "transB");
+  BOOST_CHECK_EQUAL(graph->node(0).attribute(0).i(), 1);
+  BOOST_CHECK(graph->initializer(0).SerializeAsString() == originalWeight);
+  BOOST_CHECK_EQUAL(fuseNativeCudaConstantRhsTransposes(model), 0);
+}
 
 BOOST_AUTO_TEST_CASE(PreservesDistinctFilesAtTheSameDeclaredOffset)
 {
