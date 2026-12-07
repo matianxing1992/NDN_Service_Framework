@@ -25,6 +25,12 @@ profile would otherwise do for free:
 
 ## Registration
 
+Run `./install.sh`. It checks the bridge answers the MCP handshake, registers (or
+replaces) the server through `codex mcp add`, and appends the delegation rules to
+`$CODEX_HOME/AGENTS.md` once. Re-running it is safe: it does not duplicate either.
+
+The equivalent manual entry is:
+
 ```toml
 # ~/.codex/config.toml
 [mcp_servers.ndnsf_dsh]
