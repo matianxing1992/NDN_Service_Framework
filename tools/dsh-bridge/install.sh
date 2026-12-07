@@ -53,29 +53,41 @@ codex mcp add ndnsf_dsh -- "${NODE_BIN}" "${BRIDGE}" >/dev/null
 # 3. Append the delegation rules once.
 if ! grep -q 'Delegating NDNSF work to a Flash model' "${AGENTS}" 2>/dev/null; then
   cat >> "${AGENTS}" <<'RULES'
-## Delegating NDNSF work to a Flash model
+## NDNSF implementation delegation
 
-`ndnsf_dsh` exposes one MCP tool, `delegate_ndnsf`. It runs a headless DSH session
-pinned to `open-design/deepseek-v4.1-flash`, independent of this session's model.
+Applies only to `/home/tianxing/NDN/NDNSF`. When you read this rule, judge every
+task against it before starting work; the user does not need to name the tool.
 
-**Use it only when this request names the tool.** Three measured attempts to make
-dispatch automatic all failed: an advisory rule, a "default to delegating" rule,
-and a dedicated skill (that one lost to the `review` skill on a review task).
-Codex judges doing the work directly cheaper than composing a self-contained
-prompt, and no instruction in this file overrides that. So do not delegate
-speculatively; when the request mentions `delegate_ndnsf`, call it.
+Delegate when the work is a substantive code change whose files and acceptance
+check can be stated up front. Inspect the relevant code first, decide which files
+may change and what must keep working, then call `delegate_ndnsf` with that
+plan and finish by reviewing the diff and running the checks yourself.
 
-When you do call it, the prompt must be self-contained — the delegated session
-cannot see this conversation. Give it the goal, the exact files, the behaviour,
-the constraints, and the concrete check.
+Handle it yourself when it is a question, a trivial edit, or a change tangled with
+uncommitted work you cannot separate. If the user names a model or says to stay in
+Codex, that instruction wins.
 
-**The reply is not evidence.** Judge by `worktreeChanged` and `worktreeStatus`,
-read the diff yourself, and run the build and checks yourself; the bridge performs
-no syntax, build or type check.
+Do not delegate credential or security changes, `git push`, deletions outside the
+task, or any work whose acceptance you cannot verify locally.
 
-Keep for yourself, never delegate: anything needing this conversation's context,
-credential or security changes, irreversible operations, and any acceptance you
-cannot verify locally.
+### The handoff
+
+`delegate_ndnsf` takes `task`, `workspace` and `model`. The `task` is the whole
+handoff — the delegated session sees nothing of this conversation, so state the
+problem, the files you allow it to touch, the behaviour that must be preserved,
+and the acceptance check. It can read further source in the workspace.
+
+`model` defaults to `deepseek-v4.1-flash`; `deepseek-v4.1-flash-eco` is the
+cheaper option.
+
+### After the session returns
+
+The edits are already in the shared worktree. Compare against the state you
+recorded before delegating, check the diff for anything outside the agreed scope,
+and run the relevant tests. **The reply is not evidence** — `worktreeChanged`
+reports whether anything changed, and the bridge performs no syntax, build or
+type check. A broken edit still returns `exitCode: 0`. On timeout or failure,
+inspect for partial edits before deciding to re-delegate or take over.
 RULES
   printf 'install: appended delegation rules to %s\n' "${AGENTS}"
 fi
