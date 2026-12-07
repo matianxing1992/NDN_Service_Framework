@@ -231,14 +231,30 @@ hmacSha256(const Bytes& key, const Bytes& input)
   return output;
 }
 
-Bytes
-authInput(const NdnsfDataV1Segment& segment)
+void
+authInput(Bytes& input, const NdnsfDataV1Segment& segment)
 {
-  Bytes input = segment.descriptor.associatedData(segment.dataName);
+  std::size_t total = input.size();
+  const auto addBytes = [&total](std::size_t bytes) {
+    if (bytes > std::numeric_limits<std::size_t>::max() - total) {
+      throw std::invalid_argument("NDNSF_DATA_V1 authentication input is too large");
+    }
+    total += bytes;
+  };
+  const auto addField = [&addBytes](const Bytes& field) {
+    if (field.size() > std::numeric_limits<std::uint32_t>::max()) {
+      throw std::invalid_argument("NDNSF_DATA_V1 authentication field is too large");
+    }
+    addBytes(sizeof(std::uint32_t));
+    addBytes(field.size());
+  };
+  addField(segment.nonce);
+  addField(segment.ciphertext);
+  addField(segment.authTag);
+  input.reserve(total);
   appendBytes(input, segment.nonce);
   appendBytes(input, segment.ciphertext);
   appendBytes(input, segment.authTag);
-  return input;
 }
 
 std::string
@@ -262,9 +278,9 @@ toNdnBuffer(const Bytes& bytes)
 }
 
 Bytes
-fromNdnBuffer(const ndn::Buffer& buffer)
+moveNdnBuffer(ndn::Buffer&& buffer)
 {
-  return Bytes(buffer.begin(), buffer.end());
+  return std::move(static_cast<Bytes&>(buffer));
 }
 
 } // namespace
@@ -403,8 +419,8 @@ NdnsfCollectiveControl::seal(const CollectiveSegmentDescriptor& descriptor,
     throw std::invalid_argument("NDNSF_DATA_V1 plaintext/name violates bounds");
   }
 
-  const auto associatedData = descriptor.associatedData(dataName);
-  const auto encrypted = ndn_service_framework::hybridAesGcmEncrypt(
+  auto associatedData = descriptor.associatedData(dataName);
+  auto encrypted = ndn_service_framework::hybridAesGcmEncrypt(
     toNdnBuffer(epochKey),
     ndn::span<const std::uint8_t>(plaintext.data(), plaintext.size()),
     ndn::span<const std::uint8_t>(associatedData.data(), associatedData.size()));
@@ -412,10 +428,11 @@ NdnsfCollectiveControl::seal(const CollectiveSegmentDescriptor& descriptor,
   NdnsfDataV1Segment segment;
   segment.descriptor = descriptor;
   segment.dataName = dataName;
-  segment.nonce = fromNdnBuffer(encrypted.nonce);
-  segment.ciphertext = fromNdnBuffer(encrypted.ciphertext);
-  segment.authTag = fromNdnBuffer(encrypted.tag);
-  segment.hmac = hmacSha256(deriveHmacKey(epochKey), authInput(segment));
+  segment.nonce = moveNdnBuffer(std::move(encrypted.nonce));
+  segment.ciphertext = moveNdnBuffer(std::move(encrypted.ciphertext));
+  segment.authTag = moveNdnBuffer(std::move(encrypted.tag));
+  authInput(associatedData, segment);
+  segment.hmac = hmacSha256(deriveHmacKey(epochKey), associatedData);
   segment.validate();
   return segment;
 }
@@ -437,19 +454,21 @@ NdnsfCollectiveControl::sealWithNonce(
     throw std::invalid_argument("NDNSF_DATA_V1 deterministic nonce/plaintext violates bounds");
   }
 
-  const auto associatedData = descriptor.associatedData(dataName);
-  const auto encrypted = ndn_service_framework::hybridAesGcmEncryptWithNonce(
-    toNdnBuffer(operationKey), toNdnBuffer(nonce),
+  auto associatedData = descriptor.associatedData(dataName);
+  auto encrypted = ndn_service_framework::hybridAesGcmEncryptWithNonce(
+    toNdnBuffer(operationKey),
+    ndn::span<const std::uint8_t>(nonce.data(), nonce.size()),
     ndn::span<const std::uint8_t>(plaintext.data(), plaintext.size()),
     ndn::span<const std::uint8_t>(associatedData.data(), associatedData.size()));
 
   NdnsfDataV1Segment segment;
   segment.descriptor = descriptor;
   segment.dataName = dataName;
-  segment.nonce = fromNdnBuffer(encrypted.nonce);
-  segment.ciphertext = fromNdnBuffer(encrypted.ciphertext);
-  segment.authTag = fromNdnBuffer(encrypted.tag);
-  segment.hmac = hmacSha256(deriveHmacKey(operationKey), authInput(segment));
+  segment.nonce = moveNdnBuffer(std::move(encrypted.nonce));
+  segment.ciphertext = moveNdnBuffer(std::move(encrypted.ciphertext));
+  segment.authTag = moveNdnBuffer(std::move(encrypted.tag));
+  authInput(associatedData, segment);
+  segment.hmac = hmacSha256(deriveHmacKey(operationKey), associatedData);
   segment.validate();
   return segment;
 }
@@ -466,31 +485,26 @@ NdnsfCollectiveControl::open(const NdnsfDataV1Segment& segment,
   if (!expectedDataName.empty() && segment.dataName != expectedDataName) {
     throw std::runtime_error("NDNSF_DATA_V1 Data name mismatch");
   }
-  const auto expectedHmac = hmacSha256(deriveHmacKey(epochKey), authInput(segment));
+  auto associatedData = segment.descriptor.associatedData(segment.dataName);
+  const std::size_t aadPrefixBytes = associatedData.size();
+  authInput(associatedData, segment);
+  const auto expectedHmac = hmacSha256(deriveHmacKey(epochKey), associatedData);
   if (expectedHmac.size() != segment.hmac.size() ||
       CRYPTO_memcmp(expectedHmac.data(), segment.hmac.data(), expectedHmac.size()) != 0) {
     throw std::runtime_error("NDNSF_DATA_V1 HMAC verification failed");
   }
 
-  ndn_service_framework::HybridMessageEnvelope envelope;
-  envelope.setVersion(2);
-  envelope.setAlgorithm("AES-256-GCM");
-  envelope.setKeyId(segment.descriptor.manifestDigest);
-  envelope.setEpochId(std::to_string(segment.descriptor.epoch));
-  envelope.setMessageType(NDNSF_DATA_V1);
-  envelope.setNonce(toNdnBuffer(segment.nonce));
-  envelope.setCipherText(toNdnBuffer(segment.ciphertext));
-  envelope.setAuthTag(toNdnBuffer(segment.authTag));
-
   ndn::Buffer plaintext;
-  const auto associatedData = segment.descriptor.associatedData(segment.dataName);
   if (!ndn_service_framework::hybridAesGcmDecrypt(
-        toNdnBuffer(epochKey), envelope,
-        ndn::span<const std::uint8_t>(associatedData.data(), associatedData.size()),
+        toNdnBuffer(epochKey),
+        ndn::span<const std::uint8_t>(segment.nonce.data(), segment.nonce.size()),
+        ndn::span<const std::uint8_t>(segment.ciphertext.data(), segment.ciphertext.size()),
+        ndn::span<const std::uint8_t>(segment.authTag.data(), segment.authTag.size()),
+        ndn::span<const std::uint8_t>(associatedData.data(), aadPrefixBytes),
         plaintext)) {
     throw std::runtime_error("NDNSF_DATA_V1 AEAD verification failed");
   }
-  return Bytes(plaintext.begin(), plaintext.end());
+  return moveNdnBuffer(std::move(plaintext));
 }
 
 DataSegmentReplayWindow::DataSegmentReplayWindow(std::size_t maxSegments,

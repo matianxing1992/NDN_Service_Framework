@@ -211,6 +211,15 @@ HybridAeadResult hybridAesGcmEncryptWithNonce(
                                      ndn::span<const uint8_t> plaintext,
                                      ndn::span<const uint8_t> associatedData);
 
+/** Decrypt one AES-256-GCM ciphertext from explicit spans. */
+bool hybridAesGcmDecrypt(const ndn::Buffer& key,
+                         ndn::span<const uint8_t> nonce,
+                         ndn::span<const uint8_t> ciphertext,
+                         ndn::span<const uint8_t> authTag,
+                         ndn::span<const uint8_t> associatedData,
+                         ndn::Buffer& plaintext);
+
+/** Envelope overload; delegates to the span primitive above. */
 bool hybridAesGcmDecrypt(const ndn::Buffer& key,
                          const HybridMessageEnvelope& envelope,
                          ndn::span<const uint8_t> associatedData,

@@ -837,7 +837,9 @@ hybridAesGcmEncryptWithNonce(const ndn::Buffer& key,
 
 bool
 hybridAesGcmDecrypt(const ndn::Buffer& key,
-                    const HybridMessageEnvelope& envelope,
+                    ndn::span<const uint8_t> nonce,
+                    ndn::span<const uint8_t> ciphertext,
+                    ndn::span<const uint8_t> authTag,
                     ndn::span<const uint8_t> associatedData,
                     ndn::Buffer& plaintext)
 {
@@ -845,7 +847,7 @@ hybridAesGcmDecrypt(const ndn::Buffer& key,
         return false;
     }
 
-    plaintext = ndn::Buffer(envelope.getCipherText().size());
+    plaintext = ndn::Buffer(ciphertext.size());
     EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
     if (ctx == nullptr) {
         return false;
@@ -854,24 +856,23 @@ hybridAesGcmDecrypt(const ndn::Buffer& key,
     int plaintextLen = 0;
     bool ok = EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1 &&
               EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN,
-                                  static_cast<int>(envelope.getNonce().size()), nullptr) == 1 &&
-              EVP_DecryptInit_ex(ctx, nullptr, nullptr,
-                                  key.data(), envelope.getNonce().data()) == 1;
+                                  static_cast<int>(nonce.size()), nullptr) == 1 &&
+              EVP_DecryptInit_ex(ctx, nullptr, nullptr, key.data(), nonce.data()) == 1;
     if (ok && !associatedData.empty()) {
         ok = EVP_DecryptUpdate(ctx, nullptr, &len,
                                associatedData.data(),
                                static_cast<int>(associatedData.size())) == 1;
     }
-    if (ok && !envelope.getCipherText().empty()) {
+    if (ok && !ciphertext.empty()) {
         ok = EVP_DecryptUpdate(ctx, plaintext.data(), &len,
-                               envelope.getCipherText().data(),
-                               static_cast<int>(envelope.getCipherText().size())) == 1;
+                               ciphertext.data(),
+                               static_cast<int>(ciphertext.size())) == 1;
         plaintextLen = len;
     }
     if (ok) {
         ok = EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG,
-                                 static_cast<int>(envelope.getAuthTag().size()),
-                                 const_cast<uint8_t*>(envelope.getAuthTag().data())) == 1 &&
+                                 static_cast<int>(authTag.size()),
+                                 const_cast<uint8_t*>(authTag.data())) == 1 &&
              EVP_DecryptFinal_ex(ctx, plaintext.data() + plaintextLen, &len) == 1;
         plaintextLen += len;
     }
@@ -883,6 +884,22 @@ hybridAesGcmDecrypt(const ndn::Buffer& key,
     }
     plaintext.resize(plaintextLen);
     return true;
+}
+
+bool
+hybridAesGcmDecrypt(const ndn::Buffer& key,
+                    const HybridMessageEnvelope& envelope,
+                    ndn::span<const uint8_t> associatedData,
+                    ndn::Buffer& plaintext)
+{
+    return hybridAesGcmDecrypt(
+        key,
+        ndn::span<const uint8_t>(envelope.getNonce().data(), envelope.getNonce().size()),
+        ndn::span<const uint8_t>(envelope.getCipherText().data(),
+                                envelope.getCipherText().size()),
+        ndn::span<const uint8_t>(envelope.getAuthTag().data(),
+                                envelope.getAuthTag().size()),
+        associatedData, plaintext);
 }
 
 std::string
