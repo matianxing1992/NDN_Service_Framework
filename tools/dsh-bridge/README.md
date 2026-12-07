@@ -113,6 +113,12 @@ still check:
 3. `git diff` — read it yourself.
 4. The build and the checks you planned — run them yourself.
 
+The bridge itself validates nothing: `exitCode` only reports whether `dsh
+headless` exited cleanly, not whether the edit was correct. A change that breaks
+the build still comes back as `exitCode: 0` with `worktreeChanged: true`. There
+is no syntax check, no build and no type check on this path — that is what step 4
+is for.
+
 ## Two /tmp layers
 
 The delegated session's `bash` tool runs inside a bwrap namespace where `/tmp`
