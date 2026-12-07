@@ -40,12 +40,18 @@ findMemberByRank(const GroupCapabilityV1& capability, const std::string& produce
   return member == capability.orderedMembers.end() ? nullptr : &*member;
 }
 
-std::string
-canonicalExactMemberDataName(const ndn::Name& producer, const ndn::Name& name)
+void
+requireExactMemberDataName(const ndn::Name& producer, const ndn::Name& name)
 {
   if (producer.empty() || name.size() <= producer.size() ||
       !producer.isPrefixOf(name) || name.wireEncode().size() > 1024)
     throw std::invalid_argument("tensor Data name is outside its complete Producer");
+}
+
+std::string
+canonicalExactMemberDataName(const ndn::Name& producer, const ndn::Name& name)
+{
+  requireExactMemberDataName(producer, name);
   return name.toUri(ndn::name::UriFormat::CANONICAL);
 }
 
@@ -493,6 +499,24 @@ appendCapabilityOperations(Bytes& output, const std::vector<GroupOperationV1>& o
 }
 
 } // namespace
+
+ProviderGroupCoordinator::ExactSegmentName::ExactSegmentName(ndn::Name name)
+  : m_name(std::move(name))
+  , m_uri(m_name.toUri(ndn::name::UriFormat::CANONICAL))
+{
+}
+
+const ndn::Name&
+ProviderGroupCoordinator::ExactSegmentName::name() const noexcept
+{
+  return m_name;
+}
+
+const std::string&
+ProviderGroupCoordinator::ExactSegmentName::uri() const noexcept
+{
+  return m_uri;
+}
 
 struct ProviderGroupCoordinator::OperationLookupIndex
 {
@@ -2145,6 +2169,30 @@ ProviderGroupCoordinator::acceptAndOpenSegment(
   // Reject absent/foreign references before changing operation/replay state.
   const auto expectedName = explicitMemberDataName(
     m_capability, manifest.producerRank, expectedDataName);
+  return acceptAndOpenBoundSegment(manifest, segment, expectedName);
+}
+
+std::pair<DataSegmentReplayWindow::Result, ProviderGroupBytes>
+ProviderGroupCoordinator::acceptAndOpenSegmentWithName(
+  const CollectiveOperationManifestV1& manifest,
+  const NdnsfDataV1Segment& segment,
+  const ExactSegmentName& expectedDataName)
+{
+  // Resolve the signed rank to one complete admitted Producer and validate the
+  // owned name before touching runtime key, progress or replay state.
+  const auto* member = findMemberByRank(m_capability, manifest.producerRank);
+  if (member == nullptr || expectedDataName.name().empty())
+    throw std::invalid_argument("explicit member tensor Data name is required");
+  requireExactMemberDataName(ndn::Name(member->provider), expectedDataName.name());
+  return acceptAndOpenBoundSegment(manifest, segment, expectedDataName.uri());
+}
+
+std::pair<DataSegmentReplayWindow::Result, ProviderGroupBytes>
+ProviderGroupCoordinator::acceptAndOpenBoundSegment(
+  const CollectiveOperationManifestV1& manifest,
+  const NdnsfDataV1Segment& segment,
+  const std::string& canonicalName)
+{
   const auto snapshot = captureRuntimeKey();
   {
     std::lock_guard<std::mutex> lock(m_stateMutex);
@@ -2153,7 +2201,7 @@ ProviderGroupCoordinator::acceptAndOpenSegment(
     if (m_groupStartedAtMs == 0)
       m_groupStartedAtMs = manifest.createdAtMs;
   }
-  auto opened = openBoundSegment(manifest, segment, expectedName, snapshot);
+  auto opened = openBoundSegment(manifest, segment, canonicalName, snapshot);
   std::lock_guard<std::mutex> lock(m_stateMutex);
   if (!runtimeKeyActiveLocked(snapshot)) {
     cleanse(opened.plaintext);

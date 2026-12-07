@@ -790,6 +790,82 @@ BOOST_AUTO_TEST_CASE(ExplicitMemberReferencesRejectMissingForeignAndRankAliasesB
               DataSegmentReplayWindow::Result::Duplicate);
 }
 
+BOOST_AUTO_TEST_CASE(TypedExactNameAdmissionSharesReplayAndRejectsForeignMember)
+{
+  ProviderGroupCoordinator producer(makeCoordinatorOptions());
+  const auto operation = makeGroupOperation();
+  const auto capability = producer.createCapability(
+    "/request/typed-exact", "attempt-1", "sha256:plan", "group-1", 9,
+    {{"/provider/P0", 0, "offer-0", "/provider/P0/NDNSF-DI"},
+     {"/provider/P1", 1, "offer-1", "/provider/P1/NDNSF-DI"}},
+    {operation}, 32, 100, 500);
+  const std::vector<std::string> aliases{
+    "/provider/P0/crypto-fixture/seg=0",
+    "/provider/P0/crypto-fixture/seg=1"};
+  const auto sealed = sealCryptoFixture(producer, operation, "0", "src", "dst",
+    "tensor-typed", {{'a', 'b', 'c'}, {'d', 'e'}}, 1000, aliases);
+  BOOST_REQUIRE_EQUAL(sealed.segments.size(), 2U);
+  BOOST_CHECK_NE(aliases[0], sealed.segments[0].dataName);
+  BOOST_CHECK_NE(aliases[1], sealed.segments[1].dataName);
+
+  ProviderGroupCoordinator consumer(makeCoordinatorOptions());
+  consumer.installCapability(capability, std::vector<std::uint8_t>(32, 0x5a), true);
+
+  ndn::Name callerName(sealed.segments[0].dataName);
+  ProviderGroupCoordinator::ExactSegmentName owned(callerName);
+  callerName.append("caller-mutation");
+  BOOST_CHECK_NE(owned.name(), callerName);
+  BOOST_CHECK_EQUAL(owned.uri(), sealed.segments[0].dataName);
+
+  auto opened = consumer.acceptAndOpenSegmentWithName(
+    sealed.manifest, sealed.segments[0], owned);
+  BOOST_CHECK(opened.first == DataSegmentReplayWindow::Result::Accepted);
+  BOOST_CHECK(opened.second == ProviderGroupBytes({'a', 'b', 'c'}));
+  opened = consumer.acceptAndOpenSegmentWithName(
+    sealed.manifest, sealed.segments[0], owned);
+  BOOST_CHECK(opened.first == DataSegmentReplayWindow::Result::Duplicate);
+  BOOST_CHECK(opened.second == ProviderGroupBytes({'a', 'b', 'c'}));
+  BOOST_CHECK(consumer.acceptAndOpenSegment(
+    sealed.manifest, sealed.segments[0], aliases[0]).first ==
+    DataSegmentReplayWindow::Result::Duplicate);
+  BOOST_CHECK(consumer.acceptAndOpenSegmentWithName(
+    sealed.manifest, sealed.segments[0],
+    ProviderGroupCoordinator::ExactSegmentName(ndn::Name(aliases[0]))).first ==
+    DataSegmentReplayWindow::Result::Duplicate);
+
+  // A nonempty name outside the complete admitted Producer, and a name under a
+  // different admitted Producer, both fail before replay state is consumed.
+  const ProviderGroupCoordinator::ExactSegmentName segmentOne(
+    ndn::Name(sealed.segments[1].dataName));
+  const ProviderGroupCoordinator::ExactSegmentName empty{ndn::Name()};
+  BOOST_CHECK_THROW(consumer.acceptAndOpenSegmentWithName(
+    sealed.manifest, sealed.segments[1], empty), std::invalid_argument);
+  const ProviderGroupCoordinator::ExactSegmentName foreign(
+    ndn::Name("/foreign/crypto-fixture/seg=1"));
+  BOOST_CHECK_THROW(consumer.acceptAndOpenSegmentWithName(
+    sealed.manifest, sealed.segments[1], foreign), std::invalid_argument);
+  const ProviderGroupCoordinator::ExactSegmentName otherProducer(
+    ndn::Name("/provider/P1/crypto-fixture/seg=1"));
+  BOOST_CHECK_THROW(consumer.acceptAndOpenSegmentWithName(
+    sealed.manifest, sealed.segments[1], otherProducer), std::invalid_argument);
+  auto mismatched = sealed.manifest;
+  mismatched.producerRank = "1";
+  BOOST_CHECK_THROW(consumer.acceptAndOpenSegmentWithName(
+    mismatched, sealed.segments[1], segmentOne), std::invalid_argument);
+  // A valid same-Producer name for a different segment is not the independent
+  // expected name once the segment's own binding is checked.
+  BOOST_CHECK_THROW(consumer.acceptAndOpenSegmentWithName(
+    sealed.manifest, sealed.segments[1], owned), std::runtime_error);
+
+  // Rejected typed references left the replay window untouched.
+  BOOST_CHECK(consumer.acceptAndOpenSegmentWithName(
+    sealed.manifest, sealed.segments[1], segmentOne).first ==
+    DataSegmentReplayWindow::Result::Accepted);
+  BOOST_CHECK(consumer.acceptSegment(
+    sealed.manifest, sealed.segments[1], aliases[1]) ==
+    DataSegmentReplayWindow::Result::Duplicate);
+}
+
 BOOST_AUTO_TEST_CASE(CapabilityProjectionDisclosesOnlyLocalWrappedKey)
 {
   ProviderGroupCoordinator producer(makeCoordinatorOptions());

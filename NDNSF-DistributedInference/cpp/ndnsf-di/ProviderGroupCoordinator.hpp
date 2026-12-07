@@ -309,6 +309,27 @@ public:
   static std::vector<ProviderGroupBytes>
   encodeSegmentsCompact(const SealedCollectiveOperationV1& operation);
 
+  /**
+   * Immutable receive-side exact tensor Data name.  Construction owns the
+   * parsed Name and canonicalizes its URI once, so admission never re-parses
+   * caller-owned storage or trusts a separately supplied spelling.
+   */
+  class ExactSegmentName
+  {
+  public:
+    explicit ExactSegmentName(ndn::Name name);
+
+    const ndn::Name&
+    name() const noexcept;
+
+    const std::string&
+    uri() const noexcept;
+
+  private:
+    const ndn::Name m_name;
+    const std::string m_uri;
+  };
+
   static SealedCollectiveOperationV1
   decodeSegment(const ProviderGroupBytes& wire,
                 const std::string& expectedDataName = {});
@@ -330,6 +351,16 @@ public:
   acceptAndOpenSegment(const CollectiveOperationManifestV1& manifest,
                        const NdnsfDataV1Segment& segment,
                        const std::string& expectedDataName = {});
+
+  /**
+   * Typed receive-side entry.  The manifest Producer rank is resolved to one
+   * complete admitted capability member and the owned exact name is validated
+   * there before any runtime key, progress or replay state is touched.
+   */
+  std::pair<DataSegmentReplayWindow::Result, ProviderGroupBytes>
+  acceptAndOpenSegmentWithName(const CollectiveOperationManifestV1& manifest,
+                               const NdnsfDataV1Segment& segment,
+                               const ExactSegmentName& expectedDataName);
 
   /**
    * Start a new transport operation without extending the group hard
@@ -403,6 +434,10 @@ private:
   openBoundSegment(const CollectiveOperationManifestV1& manifest,
                    const NdnsfDataV1Segment& segment, const std::string& canonicalName,
                    const RuntimeKeySnapshot& snapshot);
+  std::pair<DataSegmentReplayWindow::Result, ProviderGroupBytes>
+  acceptAndOpenBoundSegment(const CollectiveOperationManifestV1& manifest,
+                            const NdnsfDataV1Segment& segment,
+                            const std::string& canonicalName);
   DataSegmentReplayWindow&
   replayWindow(std::uint64_t operationIndex, const std::string& manifestDigest);
 

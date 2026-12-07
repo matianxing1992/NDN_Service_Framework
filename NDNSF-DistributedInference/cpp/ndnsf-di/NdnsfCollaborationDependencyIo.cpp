@@ -1885,15 +1885,19 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         std::map<std::uint64_t, std::vector<std::uint8_t>> plaintextBySegment;
         for (std::size_t segmentIndex = 0;
              segmentIndex < collected.segments.size(); ++segmentIndex) {
-          const auto& fetched = collected.segments[segmentIndex];
-          const auto& dataName = fetched.first;
+          auto& fetched = collected.segments[segmentIndex];
           const auto& wire = fetched.second;
-          const auto canonicalName = dataName.toUri(ndn::name::UriFormat::CANONICAL);
+          // The stored Name is the exact fetched identity. Move it into the
+          // admission value so canonical spelling is derived once and the
+          // decoded segment cannot fall back to its own wire field.
+          ProviderGroupCoordinator::ExactSegmentName exactName(
+            std::move(fetched.first));
           // The outer signed TensorObject manifest is the authority for the
           // complete ciphertext object. Compact inner segments therefore
           // carry only the operation digest and crypto envelope; restore the
           // non-wire edge bindings before passing them to the coordinator.
-          auto decoded = ProviderGroupCoordinator::decodeSegment(wire, canonicalName);
+          auto decoded = ProviderGroupCoordinator::decodeSegment(
+            wire, exactName.uri());
           if (decoded.segments.size() != 1) {
             throw std::runtime_error(
               "NDNSF_DATA_V1 segment inner manifest mismatch");
@@ -1970,8 +1974,8 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
               "NDNSF_DATA_V1 segment inner manifest mismatch");
           }
           const auto& segment = decodedSegment;
-          auto accepted = m_groupCoordinator->acceptAndOpenSegment(
-            decoded.manifest, segment, canonicalName);
+          auto accepted = m_groupCoordinator->acceptAndOpenSegmentWithName(
+            decoded.manifest, segment, exactName);
           // Identical duplicates remain readable/idempotent in the exact path.
           plaintextBySegment.emplace(
             segment.descriptor.segmentNo,
