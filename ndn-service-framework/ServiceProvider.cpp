@@ -23,7 +23,6 @@
 #include "collaboration-input.hpp"
 #include "TimelineTrace.hpp"
 #include <ndn-cxx/security/pib/key.hpp>
-#include <ndn-cxx/security/tpm/tpm.hpp>
 #include <ndn-cxx/security/transform/public-key.hpp>
 
 #include <boost/asio/dispatch.hpp>
@@ -358,53 +357,6 @@ namespace ndn_service_framework
             return os.str();
         }
 
-        ndn::KeyChain
-        makeExplicitKeyChain(const std::string& pibLocator, const std::string& tpmLocator)
-        {
-            if (pibLocator.empty()) {
-                throw std::invalid_argument(
-                    "ServiceProvider explicit PIB locator must not be empty");
-            }
-            if (tpmLocator.empty()) {
-                throw std::invalid_argument(
-                    "ServiceProvider explicit TPM locator must not be empty");
-            }
-            // Never reset an existing PIB when its recorded TPM locator differs.
-            return ndn::KeyChain(pibLocator, tpmLocator, false);
-        }
-
-        void
-        requireExplicitPrivateKey(const ndn::KeyChain& keyChain,
-                                  const ndn::security::Certificate& cert,
-                                  const char* role)
-        {
-            const auto keyName = cert.getKeyName();
-            const auto& tpm = keyChain.getTpm();
-            if (!tpm.hasKey(keyName)) {
-                throw std::invalid_argument(
-                    std::string("ServiceProvider explicit TPM is missing the ") +
-                    role + " private key " + keyName.toUri());
-            }
-
-            // hasKey() only proves that a private key with this name exists. Compare the
-            // TPM-derived public key with the certificate so a PIB/TPM pairing that carries
-            // different key material fails before the provider is constructed.
-            const auto tpmPublicKey = tpm.getPublicKey(keyName);
-            const auto certificatePublicKey = cert.getPublicKey();
-            if (!tpmPublicKey) {
-                throw std::invalid_argument(
-                    std::string("ServiceProvider explicit TPM cannot read the ") +
-                    role + " public key " + keyName.toUri());
-            }
-            if (tpmPublicKey->size() != certificatePublicKey.size() ||
-                !std::equal(tpmPublicKey->begin(), tpmPublicKey->end(),
-                            certificatePublicKey.begin())) {
-                throw std::invalid_argument(
-                    std::string("ServiceProvider explicit TPM ") + role +
-                    " private key does not match certificate " + cert.getName().toUri());
-            }
-        }
-
         ndn::security::Certificate
         getExistingSigningCertificateOrFallback(ndn::KeyChain& keyChain,
                                                 const ndn::security::Certificate& encryptionCert)
@@ -460,13 +412,13 @@ namespace ndn_service_framework
         }
 
         ndn::security::Certificate
-        getExistingEncryptionCertificateOrThrow(ndn::KeyChain& keyChain,
-                                                const ndn::security::Certificate& identityHintCert)
+        getExistingEncryptionCertificateOrThrow(const ndn::security::Certificate& identityHintCert)
         {
             if (isRsaCertificate(identityHintCert)) {
                 return identityHintCert;
             }
 
+            ndn::KeyChain keyChain;
             const auto identityName = identityHintCert.getIdentity();
             try {
                 auto identity = keyChain.getPib().getIdentity(identityName);
@@ -479,19 +431,7 @@ namespace ndn_service_framework
             catch (const std::exception&) {
             }
 
-            throw std::invalid_argument(
-                "ServiceProvider requires an RSA encryption certificate for NAC-ABE");
-        }
-
-        ndn::security::Certificate
-        getExistingEncryptionCertificateOrThrow(const ndn::security::Certificate& identityHintCert)
-        {
-            if (isRsaCertificate(identityHintCert)) {
-                return identityHintCert;
-            }
-
-            ndn::KeyChain keyChain;
-            return getExistingEncryptionCertificateOrThrow(keyChain, identityHintCert);
+            throw std::invalid_argument("ServiceProvider requires an RSA encryption certificate for NAC-ABE");
         }
 
         void
@@ -4260,97 +4200,25 @@ namespace ndn_service_framework
     {
     }
 
-    // Resolve and validate the explicit store before the shared constructor
-    // starts, so an unusable store cannot reach NAC/SVS Face I/O. The shared
-    // constructor then creates the provider-owned KeyChain with the same
-    // locators.
-    ServiceProvider::ResolvedStoreCertificates
-    ServiceProvider::resolveExplicitStoreCertificates(
-        const ndn::security::Certificate& identityCert,
-        const std::string& pibLocator,
-        const std::string& tpmLocator)
-    {
-        auto keyChain = makeExplicitKeyChain(pibLocator, tpmLocator);
-        auto encryptionCert = getExistingEncryptionCertificateOrThrow(keyChain, identityCert);
-        auto signingCert = getExistingSigningCertificateOrFallback(keyChain, encryptionCert);
-        requireExplicitPrivateKey(keyChain, encryptionCert, "encryption");
-        if (signingCert.getKeyName() != encryptionCert.getKeyName()) {
-            requireExplicitPrivateKey(keyChain, signingCert, "signing");
-        }
-        return {std::move(encryptionCert), std::move(signingCert)};
-    }
-
-    ndn::KeyChain
-    ServiceProvider::makeKeyChain(KeyChainMode mode,
-                                  const std::string& pibLocator,
-                                  const std::string& tpmLocator)
-    {
-        if (mode == KeyChainMode::DEFAULT) {
-            return ndn::KeyChain();
-        }
-        return makeExplicitKeyChain(pibLocator, tpmLocator);
-    }
-
     ServiceProvider::ServiceProvider(ndn::Face& face,
                                      ndn::Name group_prefix,
                                      ndn::security::Certificate encryptionCert,
                                      ndn::security::Certificate signingCert,
                                      ndn::security::Certificate attrAuthorityCertificate,
                                      std::string trustSchemaPath)
-        : ServiceProvider(face,
-                          std::move(group_prefix),
-                          ResolvedStoreCertificates{std::move(encryptionCert),
-                                                    std::move(signingCert)},
-                          std::move(attrAuthorityCertificate),
-                          std::move(trustSchemaPath),
-                          KeyChainMode::DEFAULT,
-                          {},
-                          {})
-    {
-    }
-
-    ServiceProvider::ServiceProvider(ndn::Face& face,
-                                     ndn::Name group_prefix,
-                                     ndn::security::Certificate identityCert,
-                                     ndn::security::Certificate attrAuthorityCertificate,
-                                     std::string pibLocator,
-                                     std::string tpmLocator,
-                                     std::string trustSchemaPath)
-        : ServiceProvider(face,
-                          std::move(group_prefix),
-                          resolveExplicitStoreCertificates(identityCert,
-                                                           pibLocator,
-                                                           tpmLocator),
-                          std::move(attrAuthorityCertificate),
-                          std::move(trustSchemaPath),
-                          KeyChainMode::EXPLICIT,
-                          pibLocator,
-                          tpmLocator)
-    {
-    }
-
-    ServiceProvider::ServiceProvider(ndn::Face& face,
-                                     ndn::Name group_prefix,
-                                     ResolvedStoreCertificates certificates,
-                                     ndn::security::Certificate attrAuthorityCertificate,
-                                     std::string trustSchemaPath,
-                                     KeyChainMode keyChainMode,
-                                     std::string pibLocator,
-                                     std::string tpmLocator)
         : m_face(face),
         m_scheduler(m_face.getIoContext()),
-        identity(certificates.encryptionCert.getIdentity()),
-        m_keyChain(makeKeyChain(keyChainMode, pibLocator, tpmLocator)),
+        identity(encryptionCert.getIdentity()),
         validator(std::make_shared<MessageValidator>(
           trustSchemaPath, group_prefix, &face)),
-        identityCert(std::move(certificates.encryptionCert)),
-        signingCert(std::move(certificates.signingCert)),
+        identityCert(encryptionCert),
+        signingCert(signingCert),
         m_nacConsumerTransport(std::make_shared<detail::NacConsumerTransport>(m_face)),
         m_nacConsumerFace(std::make_unique<ndn::Face>(
             m_nacConsumerTransport, m_face.getIoContext(), m_keyChain)),
         nacConsumer(*m_nacConsumerFace, m_keyChain, nac_validator,
-                    identityCert, attrAuthorityCertificate),
-        nacProducer(m_face, m_keyChain, nac_validator, identityCert, attrAuthorityCertificate),
+                    encryptionCert, attrAuthorityCertificate),
+        nacProducer(m_face, m_keyChain, nac_validator, encryptionCert, attrAuthorityCertificate),
         random(ndn::random::getRandomNumberEngine()),
         // The io_context-aware IMS constructor enforces MustBeFresh. This is
         // required for streamed-event retention: an exact retry must not
@@ -4362,18 +4230,18 @@ namespace ndn_service_framework
         // control object.
         m_registrationControl = std::make_shared<RegistrationControl>();
         m_registrationControl->owner = this;
-        ensureSameIdentity(identityCert, signingCert, "ServiceProvider");
-        if (!isRsaCertificate(identityCert)) {
+        ensureSameIdentity(encryptionCert, signingCert, "ServiceProvider");
+        if (!isRsaCertificate(encryptionCert)) {
             throw std::invalid_argument("ServiceProvider encryptionCert must be RSA for NAC-ABE");
         }
         NDN_LOG_WARN("NDNSF_PROVIDER_INIT_STAGE stage=constructor_begin provider="
                      << identity.toUri());
         NDN_LOG_WARN("NDNSF_CERT_SELECTION role=provider identity="
                      << identity.toUri()
-                     << " encryptionCert=" << identityCert.getName()
+                     << " encryptionCert=" << encryptionCert.getName()
                      << " signingCert=" << signingCert.getName()
                      << " splitSigning="
-                     << (identityCert.getName() == signingCert.getName() ? "false" : "true"));
+                     << (encryptionCert.getName() == signingCert.getName() ? "false" : "true"));
         m_handlerPool.setThreadCount(defaultNdnsfWorkerThreads());
         m_ackPool.setThreadCount(defaultNdnsfAckThreads());
         m_fetchPool.setThreadCount(2);
