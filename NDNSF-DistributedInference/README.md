@@ -167,6 +167,11 @@ logical artifact admission, including signed source and assembled byte limits
 plus metadata; it does not allocate that many bytes or replace device/RAM budgets.
 Size it explicitly for large models rather than weakening their signed limits.
 
+Set `provider.parameters.cuda-compact-cublas-workspace` to `true` on a Provider
+with a reserved GPU to reduce cuBLAS workspace held by each session. The launcher
+sets `CUBLAS_WORKSPACE_CONFIG=:16:8` in that Provider process. It defaults to
+`false`. The compact workspace can change kernel selection and throughput.
+
 To reuse prepared models across experiments, keep `storage.repo_root`,
 `storage.cache_root`, requester repository paths and actor credential homes in
 persistent directories, separate from per-run state and evidence. Keep the model

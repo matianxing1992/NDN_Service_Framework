@@ -566,6 +566,7 @@ struct QwenTpAssemblyShards
   std::vector<QwenTpRankRange> fullKRankRanges;
   bool localProjectionOutput = false;
   bool omitInitEmbedding = false;
+  bool fuseCudaHeadTranspose = false;
 
   bool enabled() const { return !slicesByLayer.empty(); }
 };

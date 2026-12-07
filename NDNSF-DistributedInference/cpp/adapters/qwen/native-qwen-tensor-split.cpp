@@ -2036,7 +2036,8 @@ assembleQwenTpEntryTable(const std::filesystem::path& root, const std::string& u
       (shards.omitInitEmbedding && entry.kind == "INIT" ? "-without-embedding.onnx" : ".onnx");
     requireRankAssemblyActive(control);
     auto contract = writeQwenTpEntry(root, unitId, entry, source, fileName,
-      shards.enabled() || shards.omitInitEmbedding ? &shards : nullptr);
+      shards.enabled() || shards.omitInitEmbedding || shards.fuseCudaHeadTranspose ?
+        &shards : nullptr);
     // The written file is what the rank will load, so the budget is charged against its size.
     assembledBytes += readEntryFile(root / contract.relativeGraphPath).size();
     checkBudget(assembledBytes);
@@ -4343,6 +4344,7 @@ configureQwenTpRankSpec(NativeModelRunnerSpec& spec, std::uint64_t layers,
         return slot.source == "REMOTE_STEP" && slot.producerSlotId == "x0";
       });
     });
+  shards.fuseCudaHeadTranspose = childBackend == "onnxruntime-cuda" && egressRole == spec.role;
   auto table = assembleQwenTpEntryTable(modelPath.parent_path(), spec.role,
                                         graphBytes, layers, shards,
                                         &tableControl, layerBegin, layers);
@@ -5232,6 +5234,71 @@ bindFullKConsumer(onnx::GraphProto& graph, const QwenTpEntryNodes& entry,
   }
 }
 
+bool
+fuseCudaHeadTranspose(onnx::ModelProto& model)
+{
+  auto& graph = *model.mutable_graph();
+  // Nested graphs can capture an outer tensor without declaring it as an input.
+  for (const auto& node : graph.node()) {
+    for (const auto& attribute : node.attribute()) {
+      if (attribute.has_g() || attribute.graphs_size() != 0) return false;
+    }
+  }
+  for (int index = 0; index < graph.node_size(); ++index) {
+    const auto& transpose = graph.node(index);
+    if (!transpose.domain().empty() || transpose.op_type() != "Transpose" ||
+        transpose.input_size() != 1 || transpose.output_size() != 1)
+      continue;
+    if (transpose.attribute_size() != 0 &&
+        !(transpose.attribute_size() == 1 && transpose.attribute(0).name() == "perm" &&
+          transpose.attribute(0).ints_size() == 2 && transpose.attribute(0).ints(0) == 1 &&
+          transpose.attribute(0).ints(1) == 0))
+      continue;
+    const auto weight = std::find_if(graph.initializer().begin(), graph.initializer().end(),
+      [&](const auto& value) { return value.name() == transpose.input(0); });
+    if (weight == graph.initializer().end() || weight->dims_size() != 2 ||
+        !isQwenFloatingType(weight->data_type()))
+      continue;
+    const auto& value = transpose.output(0);
+    if (std::any_of(graph.output().begin(), graph.output().end(),
+        [&](const auto& port) { return port.name() == value; }))
+      continue;
+
+    int multiply = -1;
+    int uses = 0;
+    for (int consumer = index + 1; consumer < graph.node_size(); ++consumer) {
+      const auto& node = graph.node(consumer);
+      uses += std::count(node.input().begin(), node.input().end(), value);
+      if (node.domain().empty() && node.op_type() == "MatMul" && node.input_size() == 2 &&
+          node.input(1) == value && node.attribute_size() == 0) {
+        multiply = consumer;
+      }
+    }
+    if (uses != 1 || multiply < 0) continue;
+
+    const auto domain = std::find_if(model.opset_import().begin(), model.opset_import().end(),
+      [](const auto& opset) { return opset.domain() == "com.microsoft"; });
+    if (domain != model.opset_import().end() && domain->version() != 1)
+      return false;
+    if (domain == model.opset_import().end()) {
+      auto* opset = model.add_opset_import();
+      opset->set_domain("com.microsoft");
+      opset->set_version(1);
+    }
+    auto* node = graph.mutable_node(multiply);
+    node->set_domain("com.microsoft");
+    node->set_op_type("FusedMatMul");
+    node->set_input(1, weight->name());
+    auto* transB = node->add_attribute();
+    transB->set_name("transB");
+    transB->set_type(onnx::AttributeProto::INT);
+    transB->set_i(1);
+    graph.mutable_node()->DeleteSubrange(index, 1);
+    return true;
+  }
+  return false;
+}
+
 } // namespace
 
 QwenTpEntryContract
@@ -5248,7 +5315,7 @@ finalizeQwenTpEntry(const std::filesystem::path& root, const std::string& unitId
   if (root.empty() || unitId.empty()) {
     throw std::invalid_argument("tensor-parallel entry write needs a root and a unit");
   }
-  const std::filesystem::path name(graphName);
+  std::filesystem::path name(graphName);
   if (graphName.empty() || name.is_absolute() || name.has_parent_path() ||
       name.has_root_path()) {
     throw std::invalid_argument(
@@ -5317,6 +5384,12 @@ finalizeQwenTpEntry(const std::filesystem::path& root, const std::string& unitId
   for (const auto& output : model.graph().output()) contract.outputNames.push_back(output.name());
   bindIdentitySlots(contract);
 
+  // CUDA can use the original table as a transposed GEMM operand. Keep the
+  // variant local to the selected Provider and retain a distinct cache file.
+  if (entry.kind == "HEAD" && shards != nullptr && shards->fuseCudaHeadTranspose &&
+      fuseCudaHeadTranspose(model)) {
+    name = name.stem().string() + "-cuda-transpose-fused.onnx";
+  }
   std::string wire;
   if (!model.SerializeToString(&wire) || wire.empty()) {
     throw std::runtime_error("tensor-parallel entry graph failed to serialize");

@@ -421,6 +421,8 @@ def _native_launch(config, actor, directory, state, *, visible_devices=None, rep
             params.setdefault('statistics-file', str(directory / (actor['id'] + '-statistics.jsonl')))
         if params.pop('capture-ort-profiles', False):
             env['NDNSF_DI_ORT_PROFILE_PREFIX'] = str(directory / (actor['id'] + '-ort-profile'))
+        if params.pop('cuda-compact-cublas-workspace', False):
+            env['CUBLAS_WORKSPACE_CONFIG'] = ':16:8'
         argv = [str(prefix / 'di-native-provider'), '--serve', '--provider', actor['identity'],
                 '--group', network['group'], '--controller', controller,
                 '--service', network['service'], '--trust-schema', security['trust_schema'],

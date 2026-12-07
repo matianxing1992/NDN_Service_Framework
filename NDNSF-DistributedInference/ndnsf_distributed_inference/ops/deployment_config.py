@@ -936,6 +936,7 @@ def _translate_native(config, by_kind, resolve):
                 "allow-selection-generation-options", "sample-kv-state-values",
                 "capture-ort-profiles",
                 "declared-cpu-ops", "cuda-arena-strategy", "cuda-gpu-mem-limit-mb", "insecure-perf-only",
+                "cuda-compact-cublas-workspace",
                 "enable-segment-manifest",
                 "capture-complete-kv-state", "capture-logits-output",
                 "capture-max-request-bytes",
@@ -987,6 +988,10 @@ def _translate_native(config, by_kind, resolve):
                          "provider.parameters.cuda-gpu-mem-limit-mb", minimum=1)
                 if parameters["cuda-gpu-mem-limit-mb"] > 65536:
                     _fail("provider.parameters.cuda-gpu-mem-limit-mb", "exceeds 65536 MiB")
+            field = "provider.parameters.cuda-compact-cublas-workspace"
+            if (_boolean(parameters.get("cuda-compact-cublas-workspace", False), field) and
+                    not actor["resources"]["gpu_devices"]):
+                _fail(field, "requires a GPU device")
             if "wan_generation" in requester:
                 if parameters.get("enable-segment-manifest") is False:
                     _fail("provider.parameters.enable-segment-manifest",
