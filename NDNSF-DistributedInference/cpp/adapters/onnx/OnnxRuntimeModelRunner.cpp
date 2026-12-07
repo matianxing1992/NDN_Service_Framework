@@ -548,12 +548,14 @@ namespace {
 class CudaRuntimeApi
 {
 public:
+  static constexpr unsigned int STREAM_NON_BLOCKING = 0x01;
+
   using CudaMalloc = int (*)(void**, std::size_t);
   using CudaMemcpy = int (*)(void*, const void*, std::size_t, int);
   using CudaFree = int (*)(void*);
   using CudaGetDevice = int (*)(int*);
   using CudaSetDevice = int (*)(int);
-  using CudaStreamCreate = int (*)(void**);
+  using CudaStreamCreateWithFlags = int (*)(void**, unsigned int);
   using CudaStreamDestroy = int (*)(void*);
 
   CudaRuntimeApi()
@@ -572,7 +574,8 @@ public:
     m_free = reinterpret_cast<CudaFree>(dlsym(m_handle, "cudaFree"));
     m_getDevice = reinterpret_cast<CudaGetDevice>(dlsym(m_handle, "cudaGetDevice"));
     m_setDevice = reinterpret_cast<CudaSetDevice>(dlsym(m_handle, "cudaSetDevice"));
-    m_streamCreate = reinterpret_cast<CudaStreamCreate>(dlsym(m_handle, "cudaStreamCreate"));
+    m_streamCreate = reinterpret_cast<CudaStreamCreateWithFlags>(
+      dlsym(m_handle, "cudaStreamCreateWithFlags"));
     m_streamDestroy = reinterpret_cast<CudaStreamDestroy>(dlsym(m_handle, "cudaStreamDestroy"));
     if (m_malloc == nullptr || m_memcpy == nullptr || m_free == nullptr) {
       dlclose(m_handle);
@@ -640,9 +643,11 @@ public:
   }
 
   int
-  streamCreate(void** stream) const
+  streamCreateNonBlocking(void** stream) const
   {
-    return canManageStreams() ? m_streamCreate(stream) : -1;
+    // cudaStreamNonBlocking does not implicitly synchronize with the legacy
+    // default stream, so independent Provider streams cannot serialize.
+    return canManageStreams() ? m_streamCreate(stream, STREAM_NON_BLOCKING) : -1;
   }
 
   int
@@ -658,7 +663,7 @@ private:
   CudaFree m_free = nullptr;
   CudaGetDevice m_getDevice = nullptr;
   CudaSetDevice m_setDevice = nullptr;
-  CudaStreamCreate m_streamCreate = nullptr;
+  CudaStreamCreateWithFlags m_streamCreate = nullptr;
   CudaStreamDestroy m_streamDestroy = nullptr;
 };
 
@@ -702,18 +707,24 @@ struct SharedGpuInitializer
 };
 
 /**
- * Process-local shared CUDA allocator registration and compute stream owned
- * through live SharedSession references.
+ * Process-local shared CUDA allocator registration and per-Provider compute
+ * streams owned through live SharedSession references.
  *
  * Tensor-parallel and layer-split plans load dozens of ORT sessions per
  * Provider. Without a shared env CUDA BFC arena and compute stream, each
  * session allocates its own private arena and cuBLAS/stream workspaces,
- * multiplying runtime VRAM by the subgraph count. Holding this context via
- * weak_ptr ensures the stream is destroyed as soon as the last session on the
- * device closes.
+ * multiplying runtime VRAM by the subgraph count. The env allocator and GPU
+ * initializers remain shared per env/device, while each live Provider instance
+ * receives one non-blocking compute stream that its role and subgraph sessions
+ * reuse. Stream tokens are weakly registered here so their strong context
+ * reference cannot form a cycle; pruning expired entries keeps the registry
+ * bounded by the number of live Provider instances.
  */
 class SharedCudaDeviceContext : public std::enable_shared_from_this<SharedCudaDeviceContext>
 {
+private:
+  using ProviderStreamKey = std::pair<std::string, std::string>;
+
 public:
   static std::shared_ptr<SharedCudaDeviceContext>
   acquire(Ort::Env& env,
@@ -749,23 +760,65 @@ public:
   SharedCudaDeviceContext(const SharedCudaDeviceContext&) = delete;
   SharedCudaDeviceContext& operator=(const SharedCudaDeviceContext&) = delete;
 
-  ~SharedCudaDeviceContext() noexcept
+  /**
+   * Return the RAII compute stream for the Provider instance bound in spec.
+   * The token holds this context and destroys the stream on the owning device
+   * after the last referencing session closes. An absent Provider name keeps
+   * the legacy per-env/device shared stream and ignores boot-only metadata.
+   */
+  std::shared_ptr<void>
+  acquireComputeStream(const NativeModelRunnerSpec& spec)
   {
-    if (m_computeStream != nullptr && m_cuda.canManageStreams()) {
-      int previousDevice = -1;
-      const bool hadPrevious = m_cuda.getDevice(&previousDevice) == 0;
-      if (m_cuda.setDevice(m_deviceId) == 0) {
-        (void)m_cuda.streamDestroy(m_computeStream);
-      }
-      m_computeStream = nullptr;
-      if (hadPrevious && previousDevice != m_deviceId) {
-        (void)m_cuda.setDevice(previousDevice);
-      }
+    if (!m_cuda.canManageStreams()) return nullptr;
+
+    auto providerName = runnerMetadataValue(spec, {"evidence.providerName"});
+    auto providerBootId = providerName.empty()
+      ? std::string{} : runnerMetadataValue(spec, {"evidence.providerBootId"});
+    // Exact native-bound evidence fields are the only Provider instance key.
+    // Generic identity aliases are deliberately ignored, and the (name, boot)
+    // tuple prevents aliases from joining unrelated Provider instances.
+    const ProviderStreamKey key{providerName, providerBootId};
+
+    std::lock_guard<std::mutex> lock(m_streamMutex);
+    for (auto it = m_providerStreams.begin(); it != m_providerStreams.end();) {
+      if (it->second.expired())
+        it = m_providerStreams.erase(it);
+      else
+        ++it;
     }
+    if (auto found = m_providerStreams.find(key); found != m_providerStreams.end()) {
+      if (auto existing = found->second.lock()) return existing;
+    }
+
+    auto owner = shared_from_this();
+    int previousDevice = -1;
+    const bool hadPrevious = m_cuda.getDevice(&previousDevice) == 0;
+    void* stream = nullptr;
+    if (m_cuda.setDevice(m_deviceId) == 0) {
+      if (m_cuda.streamCreateNonBlocking(&stream) != 0) stream = nullptr;
+    }
+    if (hadPrevious && previousDevice != m_deviceId) {
+      (void)m_cuda.setDevice(previousDevice);
+    }
+    if (stream == nullptr) return nullptr;
+
+    std::shared_ptr<void> token(stream, [owner = std::move(owner)] (void* value) mutable noexcept {
+      // Weak registry entries can outlive the last stream owner.
+      auto context = std::move(owner);
+      int previous = -1;
+      const bool hadPreviousDevice = context->m_cuda.getDevice(&previous) == 0;
+      if (context->m_cuda.setDevice(context->m_deviceId) == 0) {
+        (void)context->m_cuda.streamDestroy(value);
+      }
+      if (hadPreviousDevice && previous != context->m_deviceId) {
+        (void)context->m_cuda.setDevice(previous);
+      }
+    });
+    m_providerStreams.insert_or_assign(key, token);
+    return token;
   }
 
   bool hasSharedEnvAllocator() const noexcept { return m_hasSharedEnvAllocator; }
-  void* computeStream() const noexcept { return m_computeStream; }
   int deviceId() const noexcept { return m_deviceId; }
 
   void
@@ -994,13 +1047,11 @@ private:
       }
 
       OrtArenaCfg* rawArenaCfg = nullptr;
+      // Allocator registration requires an arena config even with all defaults.
+      Ort::ThrowOnError(api.CreateArenaCfgV2(
+        arenaKeys.data(), arenaValues.data(), arenaKeys.size(), &rawArenaCfg));
       std::unique_ptr<OrtArenaCfg, decltype(api.ReleaseArenaCfg)> arenaCfg(
-        nullptr, api.ReleaseArenaCfg);
-      if (!arenaKeys.empty()) {
-        Ort::ThrowOnError(api.CreateArenaCfgV2(
-          arenaKeys.data(), arenaValues.data(), arenaKeys.size(), &rawArenaCfg));
-        arenaCfg.reset(rawArenaCfg);
-      }
+        rawArenaCfg, api.ReleaseArenaCfg);
 
       Ort::MemoryInfo cudaMemInfo(
         "Cuda", OrtAllocatorType::OrtArenaAllocator, deviceId, OrtMemTypeDefault);
@@ -1035,29 +1086,16 @@ private:
         }
       }
     }
-
-    if (m_cuda.canManageStreams()) {
-      int previousDevice = -1;
-      const bool hadPrevious = m_cuda.getDevice(&previousDevice) == 0;
-      if (m_cuda.setDevice(m_deviceId) == 0) {
-        void* stream = nullptr;
-        if (m_cuda.streamCreate(&stream) == 0 && stream != nullptr) {
-          m_computeStream = stream;
-        }
-      }
-      if (hadPrevious && previousDevice != m_deviceId) {
-        (void)m_cuda.setDevice(previousDevice);
-      }
-    }
   }
 
   const OrtEnv* m_envHandle = nullptr;
   int m_deviceId = 0;
   CudaRuntimeApi m_cuda;
-  void* m_computeStream = nullptr;
   bool m_hasSharedEnvAllocator = false;
   mutable std::mutex m_initializerMutex;
   std::map<InitializerKey, std::weak_ptr<SharedGpuInitializer>> m_sharedInitializers;
+  std::mutex m_streamMutex;
+  std::map<ProviderStreamKey, std::weak_ptr<void>> m_providerStreams;
 };
 
 SharedGpuInitializer::~SharedGpuInitializer() noexcept
@@ -1075,6 +1113,7 @@ makeSessionOptions(
   const NativeModelRunnerSpec& spec,
   const detail::OnnxRuntimeGraphMetadata& graphMetadata,
   const SharedCudaDeviceContext* cudaContext,
+  void* cudaComputeStream,
   OnnxTensorExchange* tensorExchange,
   const std::vector<std::pair<std::string, std::shared_ptr<SharedGpuInitializer>>>&
     sharedInitializers)
@@ -1180,9 +1219,9 @@ makeSessionOptions(
       values.push_back(gpuMemLimitBytes.c_str());
     }
     std::string sharedStreamValue;
-    if (cudaContext != nullptr && cudaContext->computeStream() != nullptr) {
+    if (cudaComputeStream != nullptr) {
       sharedStreamValue = std::to_string(
-        reinterpret_cast<std::uintptr_t>(cudaContext->computeStream()));
+        reinterpret_cast<std::uintptr_t>(cudaComputeStream));
       keys.push_back("has_user_compute_stream");
       values.push_back("1");
       keys.push_back("user_compute_stream");
@@ -2014,13 +2053,17 @@ public:
     , cudaDeviceContext(selection.selectedProvider == "cuda"
         ? SharedCudaDeviceContext::acquire(environment, selection, spec)
         : nullptr)
+    , cudaComputeStream(cudaDeviceContext
+        ? cudaDeviceContext->acquireComputeStream(spec)
+        : std::shared_ptr<void>{})
     , sharedGpuInitializers(cudaDeviceContext
         ? cudaDeviceContext->acquireSharedInitializers(spec.path, graphMetadata, spec.role)
         : std::vector<std::pair<std::string, std::shared_ptr<SharedGpuInitializer>>>{})
     , tensorExchange(spec.onnxExchangeSteps.empty() ? nullptr :
                      std::make_unique<OnnxTensorExchange>())
     , sessionOptions(makeSessionOptions(selection, spec, graphMetadata, cudaDeviceContext.get(),
-                                        tensorExchange.get(), sharedGpuInitializers))
+                                        cudaComputeStream.get(), tensorExchange.get(),
+                                        sharedGpuInitializers))
     , session(environment, spec.path.c_str(), sessionOptions)
   {
     detail::verifyOnnxRuntimeGraphMetadataSource(spec.path, graphMetadata);
@@ -2068,6 +2111,9 @@ public:
   OnnxRuntimeProviderSelection selection;
   detail::OnnxRuntimeGraphMetadata graphMetadata;
   std::shared_ptr<SharedCudaDeviceContext> cudaDeviceContext;
+  // Owned per-Provider compute stream. Declared before SessionOptions and the
+  // Ort::Session so it outlives both; the token holds cudaDeviceContext.
+  std::shared_ptr<void> cudaComputeStream;
   // Outlives session so AddInitializer Ort::Value views stay valid through teardown.
   std::vector<std::pair<std::string, std::shared_ptr<SharedGpuInitializer>>> sharedGpuInitializers;
   std::unique_ptr<OnnxTensorExchange> tensorExchange;
