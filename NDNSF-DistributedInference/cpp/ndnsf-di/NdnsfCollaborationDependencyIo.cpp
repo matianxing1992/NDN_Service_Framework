@@ -13,18 +13,21 @@
 #include <ndn-cxx/util/scope.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
-#include <cstdlib>
+#include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <deque>
 #include <exception>
-#include <future>
 #include <functional>
+#include <future>
 #include <limits>
 #include <map>
 #include <optional>
-#include <stdexcept>
 #include <sstream>
+#include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -275,6 +278,34 @@ canonicalSha256(std::string value)
   return value;
 }
 
+bool
+isGenericNameComponent(const ndn::name::Component& component, std::string_view value)
+{
+  if (component.type() != ndn::tlv::GenericNameComponent ||
+      component.value_size() != value.size()) {
+    return false;
+  }
+  if (value.empty()) {
+    return true;
+  }
+  const auto* bytes = reinterpret_cast<const char*>(component.value());
+  return std::string_view(bytes, component.value_size()) == value;
+}
+
+bool
+isCanonicalDecimalComponent(const ndn::name::Component& component, std::uint64_t value)
+{
+  // std::to_chars produces the same canonical decimal spelling as to_string()
+  // without allocating a temporary string or Name component.
+  std::array<char, std::numeric_limits<std::uint64_t>::digits10 + 1> buffer;
+  const auto converted = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value);
+  if (converted.ec != std::errc{}) {
+    return false;
+  }
+  return isGenericNameComponent(component,
+    std::string_view(buffer.data(), static_cast<std::size_t>(converted.ptr - buffer.data())));
+}
+
 ndn::Name
 exactTensorSegmentName(const DependencyEdge& edge, std::size_t segment,
                        const ndn::Name& plannedName)
@@ -284,16 +315,6 @@ exactTensorSegmentName(const DependencyEdge& edge, std::size_t segment,
     throw std::invalid_argument("V3 tensor segment is outside mayPublish/mustFetch");
   }
   return makeTensorSegmentDataName(plannedName, segment);
-}
-
-ndn::Name
-exactTensorSegmentName(const DependencyEdge& edge, std::size_t segment)
-{
-  if (edge.plannedDataName.empty() || edge.maxSegments == 0 ||
-      segment >= edge.maxSegments) {
-    throw std::invalid_argument("V3 tensor segment is outside mayPublish/mustFetch");
-  }
-  return makeTensorSegmentDataName(ndn::Name(edge.plannedDataName), segment);
 }
 
 ndn_service_framework::SegmentManifestScope
@@ -308,12 +329,6 @@ tensorManifestScope(const DependencyEdge& edge, const ndn::Name& producer,
   }
   std::copy(binding.value_begin(), binding.value_end(), scope.bindingDigest.begin());
   return scope;
-}
-
-ndn_service_framework::SegmentManifestScope
-tensorManifestScope(const DependencyEdge& edge, const ndn::Name& producer)
-{
-  return tensorManifestScope(edge, producer, ndn::Name(edge.plannedDataName));
 }
 
 struct ValidatedTensorNames
@@ -335,21 +350,28 @@ validateTensorReference(const DependencyEdge& edge, const GroupMemberV1& member,
       edge.namingOperationStride > (1U << 20) ||
       edge.round != edge.collectiveOperationIndex || edge.plannedDataName.empty())
     throw std::invalid_argument("C04 tensor reference is incomplete");
-  ndn::Name base(edge.plannedDataName);
+  ndn::Name plannedName(edge.plannedDataName);
   ndn::Name producerName(member.provider);
-  const auto parsed = parseProducerDataName(base, producerName);
-  static const ndn::name::Component kRequestComp("request");
+  const auto prefixSize = producerName.size();
+  const auto suffixOffset = prefixSize + 2;
+  // Validate the trusted Producer prefix and the fixed NDNSF-DI/tensor envelope
+  // in place; getSubName() would copy the suffix Name on the validation path.
+  const bool tensorPrefix =
+    !producerName.empty() && producerName.isPrefixOf(plannedName) &&
+    plannedName.size() >= suffixOffset + 1 &&
+    isGenericNameComponent(plannedName.get(prefixSize), "NDNSF-DI") &&
+    isGenericNameComponent(plannedName.get(prefixSize + 1), "tensor");
+  const auto suffixSize = tensorPrefix ? plannedName.size() - suffixOffset : 0;
+  const bool n5 = tensorPrefix &&
+    isGenericNameComponent(plannedName.get(suffixOffset), "request");
   static const ndn::name::Component kManifestComp("MANIFEST");
-  const bool n5 = parsed && !parsed->suffix.empty() &&
-    parsed->suffix.get(0) == kRequestComp;
-  ndn::Name manifestName(base);
+  ndn::Name manifestName(plannedName);
   manifestName.append(kManifestComp);
   const bool manifestMatchesSuffix =
     edge.manifestDataName.size() == edge.plannedDataName.size() + 9 &&
     edge.manifestDataName.compare(0, edge.plannedDataName.size(), edge.plannedDataName) == 0 &&
     edge.manifestDataName.compare(edge.plannedDataName.size(), 9, "/MANIFEST") == 0;
-  if (!parsed || parsed->nameSpace != "NDNSF-DI" || parsed->category != "tensor" ||
-      (!n5 && parsed->suffix.size() != 18) ||
+  if (!tensorPrefix || (!n5 && suffixSize != 18) ||
       (!manifestMatchesSuffix && ndn::Name(edge.manifestDataName) != manifestName))
     throw std::invalid_argument("C04 tensor reference category or Producer mismatch");
   if ((n5 || !edge.namingCapabilityDigest.empty()) &&
@@ -407,83 +429,74 @@ validateTensorReference(const DependencyEdge& edge, const GroupMemberV1& member,
   facts.namingCapabilityDigest = edge.namingCapabilityDigest;
   facts.publicRequestId = edge.publicRequestId;
   const auto key = computeTensorRepresentationCommitment(facts);
-  const auto& suffix = parsed->suffix;
+  const auto suffixAt = [&plannedName, suffixOffset] (std::size_t index)
+                          -> const ndn::name::Component& {
+    return plannedName.get(suffixOffset + index);
+  };
   if (n5) {
     // N5 fixed schema: request/<R>/attempt/<A>/round/<Round>/phase/<P>/role/<Role>/step/<Step>
     //   /layers/<L0>/<L1>/op/<Op>/rank/<Rank>/batch/<M>/port/<Port>/rep/<RepresentationId>
-    static const std::array<ndn::name::Component, 6> kN5Markers{
-      ndn::name::Component("request"), ndn::name::Component("attempt"),
-      ndn::name::Component("round"), ndn::name::Component("phase"),
-      ndn::name::Component("role"), ndn::name::Component("step")};
-    static const ndn::name::Component kLayersComp("layers");
-    static const ndn::name::Component kNoneComp("none");
-    static const ndn::name::Component kOpComp("op");
-    static const ndn::name::Component kRankComp("rank");
-    static const ndn::name::Component kBatchComp("batch");
-    static const ndn::name::Component kPortComp("port");
-    static const ndn::name::Component kRepComp("rep");
-    if (suffix.size() != 25)
+    static const std::array<std::string_view, 6> kN5Markers{
+      "request", "attempt", "round", "phase", "role", "step"};
+    if (suffixSize != 25)
       throw std::invalid_argument("C04 N5 tensor reference field count mismatch");
     for (std::size_t idx = 0; idx < kN5Markers.size(); ++idx)
-      if (suffix.get(idx * 2) != kN5Markers[idx])
+      if (!isGenericNameComponent(suffixAt(idx * 2), kN5Markers[idx]))
         throw std::invalid_argument("C04 N5 tensor reference field order mismatch");
-    const auto requestId = edge.publicRequestId.empty() ? ndn::name::Component(edge.requestId) :
-      makePublicNamingLabelComponent(edge.publicRequestId);
-    if (suffix.get(1) != requestId ||
-        suffix.get(3) != makeNamingDecimalComponent(edge.attemptEpoch) ||
-        suffix.get(5) != makeNamingDecimalComponent(publicationRound) ||
-        suffix.get(7) != ndn::name::Component(facts.phase) ||
-        suffix.get(9) != ndn::name::Component(edge.producerRole) ||
-        suffix.get(11) != ndn::name::Component(edge.namingStepId) ||
-        suffix.get(12) != kLayersComp)
+    const bool requestIdMatches = edge.publicRequestId.empty()
+      ? isGenericNameComponent(suffixAt(1), edge.requestId)
+      : suffixAt(1) == makePublicNamingLabelComponent(edge.publicRequestId);
+    if (!requestIdMatches ||
+        !isCanonicalDecimalComponent(suffixAt(3), edge.attemptEpoch) ||
+        !isCanonicalDecimalComponent(suffixAt(5), publicationRound) ||
+        !isGenericNameComponent(suffixAt(7), facts.phase) ||
+        !isGenericNameComponent(suffixAt(9), edge.producerRole) ||
+        !isGenericNameComponent(suffixAt(11), edge.namingStepId) ||
+        !isGenericNameComponent(suffixAt(12), "layers"))
       throw std::invalid_argument("C04 N5 tensor reference readable fields mismatch");
     if (edge.namingLayerEnd == 0) {
-      if (suffix.get(13) != kNoneComp ||
-          suffix.get(14) != kNoneComp)
+      if (!isGenericNameComponent(suffixAt(13), "none") ||
+          !isGenericNameComponent(suffixAt(14), "none"))
         throw std::invalid_argument("C04 N5 tensor reference layer interval mismatch");
     }
-    else if (suffix.get(13) != makeNamingDecimalComponent(edge.namingLayerBegin) ||
-             suffix.get(14) != makeNamingDecimalComponent(edge.namingLayerEnd)) {
+    else if (!isCanonicalDecimalComponent(suffixAt(13), edge.namingLayerBegin) ||
+             !isCanonicalDecimalComponent(suffixAt(14), edge.namingLayerEnd)) {
       throw std::invalid_argument("C04 N5 tensor reference layer interval mismatch");
     }
-    if (suffix.get(15) != kOpComp ||
-        suffix.get(16) != ndn::name::Component(ndn::tlv::GenericNameComponent,
-          edge.operationKind.begin(), edge.operationKind.end()) ||
-        suffix.get(17) != kRankComp ||
-        suffix.get(18) != makeNamingDecimalComponent(member.rank) ||
-        suffix.get(19) != kBatchComp ||
-        suffix.get(20) != makeNamingDecimalComponent(edge.microbatch) ||
-        suffix.get(21) != kPortComp ||
-        suffix.get(22) != ndn::name::Component(edge.namingPortId) ||
-        suffix.get(23) != kRepComp ||
-        suffix.get(24) != makeNamingDigestComponent(key))
+    if (!isGenericNameComponent(suffixAt(15), "op") ||
+        !isGenericNameComponent(suffixAt(16), edge.operationKind) ||
+        !isGenericNameComponent(suffixAt(17), "rank") ||
+        !isCanonicalDecimalComponent(suffixAt(18), member.rank) ||
+        !isGenericNameComponent(suffixAt(19), "batch") ||
+        !isCanonicalDecimalComponent(suffixAt(20), edge.microbatch) ||
+        !isGenericNameComponent(suffixAt(21), "port") ||
+        !isGenericNameComponent(suffixAt(22), edge.namingPortId) ||
+        !isGenericNameComponent(suffixAt(23), "rep") ||
+        suffixAt(24) != makeNamingDigestComponent(key))
       throw std::invalid_argument("C04 N5 tensor reference commitment mismatch");
-    checkNamingNameSize(base);
-    return {std::move(base), std::move(manifestName), std::move(producerName)};
+    checkNamingNameSize(plannedName);
+    return {std::move(plannedName), std::move(manifestName), std::move(producerName)};
   }
-  static const std::array<ndn::name::Component, 8> kLegacyMarkers{
-    ndn::name::Component("REQUEST"), ndn::name::Component("ATTEMPT"),
-    ndn::name::Component("ROUND"), ndn::name::Component("POSITION"),
-    ndn::name::Component("OP"), ndn::name::Component("INDEX"),
-    ndn::name::Component("RANK"), ndn::name::Component("BATCH")};
+  static const std::array<std::string_view, 8> kLegacyMarkers{
+    "REQUEST", "ATTEMPT", "ROUND", "POSITION",
+    "OP", "INDEX", "RANK", "BATCH"};
   for (std::size_t i = 0; i < kLegacyMarkers.size(); ++i)
-    if (suffix.get(i * 2) != kLegacyMarkers[i])
+    if (!isGenericNameComponent(suffixAt(i * 2), kLegacyMarkers[i]))
       throw std::invalid_argument("C04 tensor reference field order mismatch");
-  if (suffix.get(1) != makeNamingLabelComponent(
+  if (suffixAt(1) != makeNamingLabelComponent(
         ndn::Name(edge.requestId).toUri(ndn::name::UriFormat::CANONICAL)) ||
-      suffix.get(3) != makeNamingDecimalComponent(edge.attemptEpoch) ||
-      suffix.get(5) != makeNamingDecimalComponent(round) ||
-      suffix.get(7) != makeNamingLabelComponent(edge.producerRole) ||
-      suffix.get(9) != ndn::name::Component(ndn::tlv::GenericNameComponent,
-        edge.operationKind.begin(), edge.operationKind.end()) ||
-      suffix.get(11) != makeNamingDecimalComponent(index) ||
-      suffix.get(13) != makeNamingDecimalComponent(member.rank) ||
-      suffix.get(15) != makeNamingDecimalComponent(edge.microbatch) ||
-      suffix.get(16) != makeNamingLabelComponent(edge.tensors.front()) ||
-      suffix.get(17) != makeNamingDigestComponent(key))
+      !isCanonicalDecimalComponent(suffixAt(3), edge.attemptEpoch) ||
+      !isCanonicalDecimalComponent(suffixAt(5), round) ||
+      suffixAt(7) != makeNamingLabelComponent(edge.producerRole) ||
+      !isGenericNameComponent(suffixAt(9), edge.operationKind) ||
+      !isCanonicalDecimalComponent(suffixAt(11), index) ||
+      !isCanonicalDecimalComponent(suffixAt(13), member.rank) ||
+      !isCanonicalDecimalComponent(suffixAt(15), edge.microbatch) ||
+      suffixAt(16) != makeNamingLabelComponent(edge.tensors.front()) ||
+      suffixAt(17) != makeNamingDigestComponent(key))
     throw std::invalid_argument("C04 tensor readable fields or commitment mismatch");
-  checkNamingNameSize(base);
-  return {std::move(base), std::move(manifestName), std::move(producerName)};
+  checkNamingNameSize(plannedName);
+  return {std::move(plannedName), std::move(manifestName), std::move(producerName)};
 }
 
 std::uint64_t
@@ -1068,10 +1081,12 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       const auto& operation = authority.operation;
       const auto& producerRank = authority.producerRank;
       const auto* producerMember = authority.producer;
+      const auto& plannedName = authority.plannedName;
+      const auto& producerName = authority.producerName;
       if (edge.declaredByV3) {
         const auto hardDeadline = authority.deadline;
         const auto started = hardDeadline - std::chrono::milliseconds(edge.hardDeadlineMs);
-        auto fetchExact = [this, &edge, &hardDeadline, producerMember,
+        auto fetchExact = [this, &edge, &producerName, &hardDeadline,
                            &transportMetrics, cancelled, reportFirstRead](
                             const ndn::Name& name,
                             bool initialProducerReadiness) {
@@ -1104,7 +1119,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           auto content = m_ctx.fetchSignedExactData(
             edge.transportScope.empty() ? edge.scope : edge.transportScope,
             name,
-            ndn::Name(producerMember->provider),
+            producerName,
             std::max(1, bounded),
             [coordinator = m_groupCoordinator, cancelled] {
               return cancelled->load(std::memory_order_acquire) ||
@@ -1171,7 +1186,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           }
         } abortOnExit{batchCancelled};
         auto fetchSegment =
-          [this, &edge, hardDeadline, producerMember, cancelled,
+          [this, &edge, &producerName, hardDeadline, cancelled,
            batchCancelled, reportFirstRead,
            speculativeDeadline, speculativeExpired,
            coordinator = m_groupCoordinator](const ndn::Name& dataName,
@@ -1209,7 +1224,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
                                         NativeWorkKind::WAIT);
               auto content = m_ctx.fetchSignedExactData(
                 edge.transportScope.empty() ? edge.scope : edge.transportScope,
-                dataName, ndn::Name(producerMember->provider),
+                dataName, producerName,
                 std::max(1, static_cast<int>(budget)),
                 [cancelled, batchCancelled, coordinator, hardDeadline,
                  producerReadiness, speculativeExpired] {
@@ -1287,10 +1302,10 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           std::vector<ndn::Name> names;
           names.reserve(prefetchCount);
           for (std::size_t index = edge.inlineFirstSegment ? 1U : 0U; index < prefetchCount; ++index)
-            names.push_back(exactTensorSegmentName(edge, index));
+            names.push_back(exactTensorSegmentName(edge, index, plannedName));
           speculativeWhole.emplace(m_ctx.startSignedExactDataBatch(
             edge.transportScope.empty() ? edge.scope : edge.transportScope,
-            names, ndn::Name(producerMember->provider),
+            names, producerName,
             std::max(1, static_cast<int>(std::min<std::uint64_t>(
               remainingDeadlineMs(hardDeadline), static_cast<std::uint64_t>(m_fetchTimeoutMs)))),
             [cancelled, batchCancelled, coordinator = m_groupCoordinator,
@@ -1325,7 +1340,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           // retains handlers; no extra waiting worker is needed for overlap.
           speculativeFirst.emplace(m_ctx.startSignedExactDataBatch(
             edge.transportScope.empty() ? edge.scope : edge.transportScope,
-            {exactTensorSegmentName(edge, 0)}, ndn::Name(producerMember->provider),
+            {exactTensorSegmentName(edge, 0, plannedName)}, producerName,
             std::max(1, static_cast<int>(std::min<std::uint64_t>(
               remainingDeadlineMs(hardDeadline), static_cast<std::uint64_t>(m_fetchTimeoutMs)))),
             [cancelled, batchCancelled, coordinator = m_groupCoordinator,
@@ -1353,7 +1368,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           std::vector<ndn::Name> names;
           names.reserve(count);
           for (std::size_t offset = 0; offset < count; ++offset) {
-            names.push_back(exactTensorSegmentName(edge, firstIndex + offset));
+            names.push_back(exactTensorSegmentName(edge, firstIndex + offset, plannedName));
           }
           const auto batchStarted = SteadyClock::now();
           const auto noProgressMs = edge.noProgressDeadlineMs;
@@ -1372,7 +1387,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
             batchDeadline.time_since_epoch().count());
           auto batch = m_ctx.startSignedExactDataBatch(
             edge.transportScope.empty() ? edge.scope : edge.transportScope,
-            names, ndn::Name(producerMember->provider),
+            names, producerName,
             std::max(1, static_cast<int>(std::min<std::uint64_t>(
               remaining, static_cast<std::uint64_t>(m_fetchTimeoutMs)))),
             [cancelled, batchCancelled, coordinator = m_groupCoordinator,
@@ -1447,7 +1462,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
             manifestWire = std::move(root->contents.front());
           }
           else {
-            manifestWire = fetchExact(ndn::Name(edge.manifestDataName), true);
+            manifestWire = fetchExact(authority.manifestName, true);
           }
           if (edge.inlineFirstSegment) {
             auto object = decodeTensorManifestWithFirstSegment(
@@ -1610,7 +1625,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
               if (edge.inlineFirstSegment) {
                 // Plain-manifest fallback remains compatible with this opt-in.
                 auto first = collected.inlineFirstReceived ? std::move(inlineFirstWire)
-                  : fetchExact(exactTensorSegmentName(edge, 0), false);
+                  : fetchExact(exactTensorSegmentName(edge, 0, plannedName), false);
                 batchWires.insert(batchWires.begin(), ndn::Buffer(first.begin(), first.end()));
               }
               speculativeWholeUsed = true;
@@ -1726,7 +1741,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
                      << " phase=speculative_first_miss fallback=bounded-normal-fetch";
                 logRuntimeEvidence(miss.str());
               }
-              fetched = fetchSegment(exactTensorSegmentName(edge, 0), true);
+              fetched = fetchSegment(exactTensorSegmentName(edge, 0, plannedName), true);
               if (!fetched.received) {
                 mergeTransferMetrics(transportMetrics, fetched.metrics);
                 if (fetched.failure) std::rethrow_exception(fetched.failure);
@@ -1785,7 +1800,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
             throw std::runtime_error(
               "NDNSF_DATA_V1 no-progress/hard deadline or cancellation");
           }
-          const auto dataName = exactTensorSegmentName(edge, index);
+          const auto dataName = exactTensorSegmentName(edge, index, plannedName);
           auto wire = std::move(fetched.wire);
           if (wire.size() > capability.maxInflightBytes - collected.fetchedBytes) {
             throw std::runtime_error("exact tensor ciphertext exceeds inflight bound");
@@ -1873,12 +1888,12 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           const auto& fetched = collected.segments[segmentIndex];
           const auto& dataName = fetched.first;
           const auto& wire = fetched.second;
+          const auto canonicalName = dataName.toUri(ndn::name::UriFormat::CANONICAL);
           // The outer signed TensorObject manifest is the authority for the
           // complete ciphertext object. Compact inner segments therefore
           // carry only the operation digest and crypto envelope; restore the
           // non-wire edge bindings before passing them to the coordinator.
-          auto decoded = ProviderGroupCoordinator::decodeSegment(
-            wire, dataName.toUri(ndn::name::UriFormat::CANONICAL));
+          auto decoded = ProviderGroupCoordinator::decodeSegment(wire, canonicalName);
           if (decoded.segments.size() != 1) {
             throw std::runtime_error(
               "NDNSF_DATA_V1 segment inner manifest mismatch");
@@ -1956,7 +1971,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           }
           const auto& segment = decodedSegment;
           auto accepted = m_groupCoordinator->acceptAndOpenSegment(
-            decoded.manifest, segment, dataName.toUri(ndn::name::UriFormat::CANONICAL));
+            decoded.manifest, segment, canonicalName);
           // Identical duplicates remain readable/idempotent in the exact path.
           plaintextBySegment.emplace(
             segment.descriptor.segmentNo,

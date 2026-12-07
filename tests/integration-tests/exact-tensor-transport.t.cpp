@@ -958,6 +958,31 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
       BOOST_CHECK_EQUAL(segmentInterests, 0U);
       BOOST_CHECK(uniquePackets.empty());
     }
+    const auto attemptIndex = producer.getName().size() + 2 + 3;
+    const ndn::Name plannedName(edge.plannedDataName);
+    const auto& attempt = plannedName.get(attemptIndex);
+    const auto attemptText = std::string(attempt.value_begin(), attempt.value_end());
+    for (const auto& invalidAttempt : {
+           ndn::name::Component("0" + attemptText),
+           ndn::name::Component(ndn::tlv::KeywordNameComponent,
+                                attempt.value_begin(), attempt.value_end())}) {
+      auto wrongName = plannedName;
+      wrongName.set(attemptIndex, invalidAttempt);
+      auto rejected = edge;
+      rejected.plannedDataName = wrongName.toUri(ndn::name::UriFormat::CANONICAL);
+      rejected.manifestDataName = wrongName.append("MANIFEST").toUri(
+        ndn::name::UriFormat::CANONICAL);
+      const auto isWrongAttempt = [](const std::invalid_argument& error) {
+        return std::string_view(error.what()) == "C04 N5 tensor reference readable fields mismatch";
+      };
+      BOOST_CHECK_EXCEPTION(producerIo.publishOutput("session-v3", rejected, original),
+                            std::invalid_argument, isWrongAttempt);
+      BOOST_CHECK_EXCEPTION(consumerIo.prefetchInput("session-v3", rejected).get(),
+                            std::invalid_argument, isWrongAttempt);
+      BOOST_CHECK_EQUAL(manifestInterests.load(), 0U);
+      BOOST_CHECK_EQUAL(segmentInterests, 0U);
+      BOOST_CHECK(uniquePackets.empty());
+    }
   }
   if (mode == "admission") {
     std::vector<DependencyEdge> invalid;
