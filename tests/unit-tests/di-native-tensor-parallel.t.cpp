@@ -11893,6 +11893,7 @@ BOOST_AUTO_TEST_CASE(MetadataDerivationAgreesWithTheGraphDerivation)
   std::string metadata;
   try {
     const auto inspection = inspectNativeOnnxSourceGraph(canonical, descriptor, control);
+    BOOST_CHECK(qwen::supportsQwenSharedInitEmbedding(inspection, 28));
     metadata = inspection.graphMetadataJson;
   }
   catch (const std::exception& error) {
@@ -11917,6 +11918,30 @@ BOOST_AUTO_TEST_CASE(MetadataDerivationAgreesWithTheGraphDerivation)
   BOOST_CHECK_EQUAL(fromMetadata.queryHeads, 16U);
   BOOST_CHECK_EQUAL(fromMetadata.kvHeads, 8U);
   BOOST_CHECK_EQUAL(fromMetadata.headDim, 128U);
+
+  const NativeRoleResourceRequirement requirement{{"onnxruntime"}, 1U << 20, 0, 0, 0, 0, 1.0};
+  auto candidate = qwen::buildQwenTpCandidate(NativeGraphSnapshot{}, fromMetadata,
+    {{"S0R0", 0, 0, 28}, {"S0R1", 1, 0, 28}}, "entry", "S0R1", descriptor,
+    {{"S0R0", sha('b')}, {"S0R1", sha('c')}},
+    {{"S0R0", requirement}, {"S0R1", requirement}}, true);
+  auto& plan = candidate.executionPlan;
+  const auto embedding = std::find_if(plan.dependencies.begin(), plan.dependencies.end(),
+    [] (const auto& edge) { return edge.producerSlotId == "x0"; });
+  BOOST_REQUIRE(embedding != plan.dependencies.end());
+  BOOST_CHECK_EQUAL(embedding->producerStepId, "S0R1/INIT");
+  BOOST_CHECK_EQUAL(embedding->consumerStepId, "S0R0/ATTN/0");
+  BOOST_CHECK(embedding->useNdnsfDataV1);
+  auto wrongProducer = plan;
+  wrongProducer.dependencies.at(embedding - plan.dependencies.begin()).producerStepId =
+    "S0R0/INIT";
+  BOOST_CHECK_EXCEPTION(wrongProducer.validateSteps(), std::invalid_argument,
+    [] (const auto& e) {
+      return std::string(e.what()) == "execution plan dependency is not an admitted step input";
+    });
+  plan.dependencies.erase(embedding);
+  BOOST_CHECK_EXCEPTION(plan.validateSteps(), std::invalid_argument, [] (const auto& e) {
+    return std::string(e.what()) == "execution plan step input has no unique admitting dependency";
+  });
 }
 
 BOOST_AUTO_TEST_CASE(UnsplitReferenceAgreesWithTheDistributedFirstToken)

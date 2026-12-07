@@ -500,7 +500,12 @@ buildQwenTpCandidate(const NativeGraphSnapshot& graph, const QwenTpShape& shape,
                      const std::vector<QwenTpUnit>& units, const std::string& entryPrefix,
                      const std::string& egressRole, const NativeModelDescriptor& model,
                      const std::map<std::string, std::string>& artifactByUnit,
-                     const std::map<std::string, NativeRoleResourceRequirement>& requirementByUnit);
+                     const std::map<std::string, NativeRoleResourceRequirement>& requirementByUnit,
+                     bool shareEmbedding = false);
+
+/** Whether the source inspection supports extracting INIT without its embedding lookup. */
+bool
+supportsQwenSharedInitEmbedding(const NativeOnnxGraphInspection& source, std::uint64_t layers);
 
 /** Geometry a rank's entry graph must be rewritten to describe.
  *
@@ -560,6 +565,7 @@ struct QwenTpAssemblyShards
   // The ordered set of activation owners for full-K projection entries.
   std::vector<QwenTpRankRange> fullKRankRanges;
   bool localProjectionOutput = false;
+  bool omitInitEmbedding = false;
 
   bool enabled() const { return !slicesByLayer.empty(); }
 };

@@ -480,7 +480,8 @@ private:
 NativeJson
 validateOnnxReference(const NativeJson& requester,
                       const std::optional<std::string>& expectedRuntimeVersion,
-                      const std::vector<CompleteKvCapture>& captures)
+                      const std::vector<CompleteKvCapture>& captures,
+                      std::optional<int> cudaDevice)
 {
   if (expectedRuntimeVersion && *expectedRuntimeVersion != Ort::GetVersionString())
     reject("runtime-version");
@@ -631,8 +632,27 @@ validateOnnxReference(const NativeJson& requester,
   // Match the installed CPU runner policy so the comparison isolates splitting,
   // rather than additional ORT graph rewrites of quantized operators.
   sessionOptions.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_BASIC);
+  if (cudaDevice) {
+#if ORT_API_VERSION >= 24
+    if (*cudaDevice < 0 || !captures.empty()) reject("cuda-reference-options");
+    OrtCUDAProviderOptions cudaOptions;
+    cudaOptions.device_id = *cudaDevice;
+    sessionOptions.AppendExecutionProvider_CUDA(cudaOptions);
+    sessionOptions.AddConfigEntry("session.record_ep_graph_assignment_info", "1");
+#else
+    reject("cuda-reference-assignment-unavailable");
+#endif
+  }
   const auto loadStart = std::chrono::steady_clock::now();
   Ort::Session session(environment, modelPath.c_str(), sessionOptions);
+#if ORT_API_VERSION >= 24
+  if (cudaDevice) {
+    const auto assigned = session.GetEpGraphAssignmentInfo();
+    if (std::none_of(assigned.begin(), assigned.end(), [](const auto& graph) {
+          return graph.GetEpName() == "CUDAExecutionProvider" && !graph.GetNodes().empty();
+        })) reject("cuda-reference-no-cuda-nodes");
+  }
+#endif
   const auto loadSeconds = std::chrono::duration<double>(
     std::chrono::steady_clock::now() - loadStart).count();
   Ort::AllocatorWithDefaultOptions allocator;
@@ -874,7 +894,8 @@ validateOnnxReference(const NativeJson& requester,
   for (const auto& file : files) if (stamp(file.first) != file.second) reject("source-changed");
   completeKv.finish();
   return {{"scope", "unsplit-greedy-output-and-state-progression"},
-    {"runtimeVersion", Ort::GetVersionString()}, {"executionProvider", "CPUExecutionProvider"},
+    {"runtimeVersion", Ort::GetVersionString()},
+    {"executionProvider", cudaDevice ? "CUDAExecutionProvider" : "CPUExecutionProvider"},
     {"sourceDigest", source.at("digest")}, {"loadWallSeconds", loadSeconds}, {"rounds", rounds},
     {"providerStateValuesCompared", completeKv.valuesCompared != 0},
     {"providerStateValueCount", completeKv.valuesCompared},

@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-split.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen-init-embedding.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxRecipeAssembler.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/native-onnx-source-transform.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/onnx-tensor-type.hpp"
@@ -39,6 +40,16 @@ isFullKProjection(const std::string& kind)
 {
   return kind == "ATTN_PROJECTION" || kind == "MLP_PROJECTION";
 }
+
+struct QwenInitEmbeddingPorts
+{
+  std::string output;
+  std::string unusedPeerInput;
+};
+
+std::optional<QwenInitEmbeddingPorts>
+inspectQwenInitEmbedding(const NativeOnnxGraphInspection& source,
+                         std::uint64_t layers, std::uint64_t layerEnd);
 
 QwenTpShape
 deriveQwenTpRegionShape(const std::vector<std::uint8_t>& modelBytes,
@@ -731,6 +742,66 @@ std::string
 sumMlpStep(const std::string& unit, std::uint64_t layer)
 {
   return unit + "/SUM_MLP/" + std::to_string(layer);
+}
+
+void
+shareQwenInitEmbedding(NativeExecutionPlan& plan, const std::vector<QwenTpUnit>& units,
+                       const std::string& owner, const QwenInitEmbeddingPorts& ports)
+{
+  const auto ownerStep = initStep(owner);
+  const auto hasEmbeddingOutput = [] (const auto& slot) { return slot.slotId == "x0"; };
+  if (units.size() < 2 || std::none_of(plan.steps.begin(), plan.steps.end(), [&](const auto& step) {
+        return step.stepId == ownerStep &&
+          std::any_of(step.outputSlots.begin(), step.outputSlots.end(), hasEmbeddingOutput);
+      })) {
+    throw std::invalid_argument("shared Qwen embedding has no owner output");
+  }
+
+  for (const auto& unit : units) {
+    if (unit.roleId == owner) continue;
+    const auto peerStep = initStep(unit.roleId);
+    const auto peerInit = std::find_if(plan.steps.begin(), plan.steps.end(),
+      [&](const auto& step) { return step.stepId == peerStep; });
+    if (peerInit == plan.steps.end())
+      throw std::invalid_argument("shared Qwen embedding peer has no INIT");
+    peerInit->outputSlots.erase(std::remove_if(peerInit->outputSlots.begin(),
+      peerInit->outputSlots.end(), hasEmbeddingOutput), peerInit->outputSlots.end());
+    if (plan.stepPlanVersion == NATIVE_STEP_PLAN_VERSION_V2 && !ports.unusedPeerInput.empty()) {
+      peerInit->inputSlots.erase(std::remove_if(peerInit->inputSlots.begin(),
+        peerInit->inputSlots.end(), [&](const auto& slot) {
+          return slot.slotId == ports.unusedPeerInput && slot.source == "EPOCH_INPUT";
+        }), peerInit->inputSlots.end());
+    }
+    std::size_t consumers = 0;
+    for (auto& step : plan.steps) {
+      for (auto& slot : step.inputSlots) {
+        if (slot.producerStepId != peerStep || slot.producerSlotId != "x0") continue;
+        if (step.unitId != unit.roleId || slot.source != "LOCAL_STEP")
+          throw std::invalid_argument("shared Qwen embedding has a nonlocal peer use");
+        slot.source = "REMOTE_STEP";
+        slot.producerStepId = ownerStep;
+        NativeDependencySpec edge;
+        edge.producers = {owner};
+        edge.consumers = {unit.roleId};
+        edge.keyScope = "qwen-embedding-" + std::to_string(unit.rank) + "-" +
+                        std::to_string(consumers++);
+        edge.dependencyId = edge.keyScope;
+        edge.topicPrefix = "/NDNSF/DI/QWEN";
+        edge.objectNameTemplate =
+          "{producerProvider}/NDNSF/DI/QWEN/{sessionId}/{producerRole}/{keyScope}/{sequence}";
+        edge.tensors = {plan.stepPlanVersion == NATIVE_STEP_PLAN_VERSION_V2 ? ports.output : "x0"};
+        edge.operationKind = "ACTIVATION";
+        edge.useNdnsfDataV1 = true;
+        edge.producerStepId = ownerStep;
+        edge.producerSlotId = "x0";
+        edge.consumerStepId = step.stepId;
+        edge.consumerSlotId = slot.slotId;
+        plan.dependencies.push_back(std::move(edge));
+      }
+    }
+    if (consumers == 0)
+      throw std::invalid_argument("shared Qwen embedding peer has no consumer");
+  }
 }
 
 } // namespace
@@ -1918,6 +1989,16 @@ assembleQwenTpEntryTable(const std::filesystem::path& root, const std::string& u
     [&] (const auto& entry) {
       return !ownsRegionEntry(entry, layers, layerBegin, layerEnd);
     }), classified.end());
+  if (shards.omitInitEmbedding) {
+    const auto init = std::find_if(classified.begin(), classified.end(),
+      [] (const auto& entry) { return entry.kind == "INIT"; });
+    if (init == classified.end())
+      throw std::invalid_argument("shared Qwen embedding requires a peer INIT entry");
+    const auto gather = findQwenInitEmbeddingGather(probe.graph(), init->nodeIndices);
+    if (!gather)
+      throw std::invalid_argument("sealed shared Qwen embedding disagrees with source INIT");
+    init->nodeIndices.erase(std::find(init->nodeIndices.begin(), init->nodeIndices.end(), *gather));
+  }
 
   std::error_code directoryError;
   std::filesystem::create_directories(root, directoryError);
@@ -1951,10 +2032,11 @@ assembleQwenTpEntryTable(const std::filesystem::path& root, const std::string& u
         "tensor-parallel entry assembly could not re-parse the source graph");
     }
     const auto fileName = sanitizeEntryFileName(unitId) + "-" +
-      sanitizeEntryFileName(entry.kind) + "-" + std::to_string(entry.layer) + ".onnx";
+      sanitizeEntryFileName(entry.kind) + "-" + std::to_string(entry.layer) +
+      (shards.omitInitEmbedding && entry.kind == "INIT" ? "-without-embedding.onnx" : ".onnx");
     requireRankAssemblyActive(control);
     auto contract = writeQwenTpEntry(root, unitId, entry, source, fileName,
-                                     shards.enabled() ? &shards : nullptr);
+      shards.enabled() || shards.omitInitEmbedding ? &shards : nullptr);
     // The written file is what the rank will load, so the budget is charged against its size.
     assembledBytes += readEntryFile(root / contract.relativeGraphPath).size();
     checkBudget(assembledBytes);
@@ -2222,7 +2304,8 @@ buildQwenTpCandidate(const NativeGraphSnapshot& graph, const QwenTpShape& shape,
                      const std::vector<QwenTpUnit>& units, const std::string& entryPrefix,
                      const std::string& egressRole, const NativeModelDescriptor& model,
                      const std::map<std::string, std::string>& artifactByUnit,
-                     const std::map<std::string, NativeRoleResourceRequirement>& requirementByUnit)
+                     const std::map<std::string, NativeRoleResourceRequirement>& requirementByUnit,
+                     bool shareEmbedding)
 {
   if (units.size() < 2) {
     throw std::invalid_argument(
@@ -2266,6 +2349,10 @@ buildQwenTpCandidate(const NativeGraphSnapshot& graph, const QwenTpShape& shape,
   candidate.executionPlan.stepPlanVersion = NATIVE_STEP_PLAN_VERSION_V1;
   projectQwenTpPlan(candidate.executionPlan, shape, units.size(), entryPrefix,
                     egressRole, units);
+  if (shareEmbedding) {
+    shareQwenInitEmbedding(candidate.executionPlan, units, egressRole, {});
+    candidate.executionPlan.validateSteps();
+  }
   candidate.executionPlan.roles.clear();
   for (const auto& unit : units) candidate.executionPlan.roles.push_back(unit.roleId);
 
@@ -2948,6 +3035,13 @@ buildQwenHybridCandidateImpl(const NativeGraphSnapshot& graph, const QwenTpShape
     projectFullKSteps(plans.front(), shape, stageUnits.front(), windows.front().rankRanges,
                       tables.front(), sourceMetadata,
                       windows.front().projection == QwenTpProjection::FULL_K_LOCAL_OUTPUT);
+  }
+  if (regionPort != nullptr && stageUnits.front().size() > 1) {
+    const auto embedding = inspectQwenInitEmbedding(*source, shape.layers, windows.front().layerEnd);
+    if (embedding) {
+      const auto& owner = windows.size() == 1 ? egressRole : stageUnits.front().front().roleId;
+      shareQwenInitEmbedding(plans.front(), stageUnits.front(), owner, *embedding);
+    }
   }
   auto merged = mergeQwenStagePlans(plans);
 
@@ -4239,6 +4333,16 @@ configureQwenTpRankSpec(NativeModelRunnerSpec& spec, std::uint64_t layers,
   // declared budget and a cancellation arriving between entries was only noticed afterwards.
   QwenTpAssemblyControl tableControl = control ? *control : QwenTpAssemblyControl{};
   tableControl.maxAssembledBytes = rankedByteBudget;
+  const auto init = std::find_if(steps.begin(), steps.end(),
+    [&](const auto& step) { return step.stepId == initStep(spec.role); });
+  shards.omitInitEmbedding = layerBegin == 0 && tensorDegree > 1 && init != steps.end() &&
+    std::none_of(init->outputSlots.begin(), init->outputSlots.end(),
+      [] (const auto& slot) { return slot.slotId == "x0"; }) &&
+    std::any_of(steps.begin(), steps.end(), [] (const auto& step) {
+      return std::any_of(step.inputSlots.begin(), step.inputSlots.end(), [] (const auto& slot) {
+        return slot.source == "REMOTE_STEP" && slot.producerSlotId == "x0";
+      });
+    });
   auto table = assembleQwenTpEntryTable(modelPath.parent_path(), spec.role,
                                         graphBytes, layers, shards,
                                         &tableControl, layerBegin, layers);
@@ -4460,7 +4564,8 @@ ownsStateInput(const QwenTpEntryContract& entry, const std::string& name)
  * they retain their actual graph names and require explicit admitted values.
  */
 void
-bindQwenTpEntrySlots(const onnx::ModelProto& model, QwenTpEntryContract& contract)
+bindQwenTpEntrySlots(const onnx::ModelProto& model, QwenTpEntryContract& contract,
+                     bool omitInitEmbedding = false)
 {
   const auto& graph = model.graph();
   if (isFullKProjection(contract.kind)) {
@@ -4551,7 +4656,11 @@ bindQwenTpEntrySlots(const onnx::ModelProto& model, QwenTpEntryContract& contrac
         positionsBound = maskBound = x0Bound = true;
       }
     }
-    if (!positionsBound || !maskBound || !lengthBound || !x0Bound) {
+    if (omitInitEmbedding && x0Bound)
+      throw std::invalid_argument("shared Qwen embedding peer INIT still produces x0");
+    if (!positionsBound || !maskBound || !lengthBound || (!omitInitEmbedding && !x0Bound)) {
+      if (omitInitEmbedding)
+        throw std::invalid_argument("shared Qwen embedding peer INIT lost its metadata outputs");
       // An INIT that does not expose the export's three values is not the frozen model --
       // a small fixture or another export. Its binding is then identity, which the caller
       // of this function records, rather than a guess about which output is which. The
@@ -4741,14 +4850,11 @@ bindIdentitySlots(QwenTpEntryContract& contract)
   }
 }
 
-std::vector<QwenTpEntryContract>
-describeQwenTpEntryContracts(const NativeOnnxGraphInspection& source, std::uint64_t layers,
-                             const std::vector<QwenTpUnit>& units,
-                             std::uint64_t layerBegin, std::uint64_t layerEnd,
-                             const std::string& egressRole)
+namespace {
+
+onnx::ModelProto
+restoreQwenEntryGraph(const NativeOnnxGraphInspection& source)
 {
-  if (units.empty() || layerBegin >= layerEnd || layerEnd > layers)
-    throw std::invalid_argument("source entry description needs units and a valid region");
   const auto metadata = nativeParseJson(source.graphMetadataJson);
   const auto& nodes = metadata.at("nodes");
   if (nodes.size() != source.graph.nodes.size())
@@ -4768,6 +4874,14 @@ describeQwenTpEntryContracts(const NativeOnnxGraphInspection& source, std::uint6
     item->set_op_type(node.at("opType").get<std::string>());
     for (const auto& name : node.at("inputs")) item->add_input(name.get<std::string>());
     for (const auto& name : node.at("outputs")) item->add_output(name.get<std::string>());
+    if (item->op_type() == "Gather" && node.contains("integerAttributes")) {
+      const auto& attributes = node.at("integerAttributes");
+      if (attributes.contains("axis")) {
+        auto* axis = item->add_attribute();
+        axis->set_name("axis");
+        axis->set_i(attributes.at("axis").get<std::int64_t>());
+      }
+    }
   }
   std::set<std::string> initializers;
   for (const auto& item : metadata.at("initializers")) {
@@ -4781,7 +4895,13 @@ describeQwenTpEntryContracts(const NativeOnnxGraphInspection& source, std::uint6
     for (const auto index : owners->second) {
       if (index >= static_cast<std::uint64_t>(graph.node_size()))
         throw std::invalid_argument("source entry initializer owner is outside the graph");
-      graph.mutable_node(static_cast<int>(index))->add_input(name);
+      auto* node = graph.mutable_node(static_cast<int>(index));
+      node->add_input(name);
+      // Inspection separates initializer operands from tensor dependencies.
+      // Restore Gather's data operand before its sole non-initializer input.
+      if (node->op_type() == "Gather" && node->input_size() == 2 &&
+          metadata.at("nodes").at(index).at("inputs").size() == 1)
+        node->mutable_input()->SwapElements(0, 1);
     }
   }
   if (initializers.size() != source.initializerConsumers.size())
@@ -4818,7 +4938,61 @@ describeQwenTpEntryContracts(const NativeOnnxGraphInspection& source, std::uint6
     *graph.add_output() = valueInfo(name.get<std::string>());
   for (const auto& item : metadata.at("tensors").items())
     if (initializers.count(item.key()) == 0) *graph.add_value_info() = valueInfo(item.key());
+  return structure;
+}
 
+std::optional<QwenInitEmbeddingPorts>
+inspectQwenInitEmbedding(const NativeOnnxGraphInspection& source,
+                         std::uint64_t layers, std::uint64_t layerEnd)
+{
+  const auto structure = restoreQwenEntryGraph(source);
+  const auto entries = classifyQwenRegionNodes(structure, layers, 0, layerEnd);
+  const auto init = std::find_if(entries.begin(), entries.end(),
+    [] (const auto& entry) { return entry.kind == "INIT"; });
+  if (init == entries.end()) return std::nullopt;
+  const auto gather = findQwenInitEmbeddingGather(structure.graph(), init->nodeIndices);
+  if (!gather) return std::nullopt;
+  const auto& node = structure.graph().node(static_cast<int>(*gather));
+  // INIT's embedding and token slots come from the same port binder used for
+  // execution. Keep source exports with a different INIT contract intact.
+  const auto [inputs, outputs] = describeQwenTpEntryBoundary(structure, *init);
+  onnx::ModelProto ports;
+  for (const auto& input : inputs) *ports.mutable_graph()->add_input() = input;
+  for (const auto& output : outputs) *ports.mutable_graph()->add_output() = output;
+  QwenTpEntryContract binding;
+  binding.kind = "INIT";
+  bindQwenTpEntrySlots(ports, binding);
+  const auto output = binding.outputSlotByGraphName.find(node.output(0));
+  const auto token = binding.inputSlotByGraphName.find(node.input(1));
+  if (output == binding.outputSlotByGraphName.end() || output->second != "x0" ||
+      token == binding.inputSlotByGraphName.end())
+    return std::nullopt;
+  const bool tokenUsed = std::any_of(init->nodeIndices.begin(), init->nodeIndices.end(),
+    [&](auto index) {
+      if (index == *gather) return false;
+      const auto& inputs = structure.graph().node(static_cast<int>(index)).input();
+      return std::find(inputs.begin(), inputs.end(), node.input(1)) != inputs.end();
+    });
+  return QwenInitEmbeddingPorts{node.output(0), tokenUsed ? std::string{} : token->second};
+}
+
+} // namespace
+
+bool
+supportsQwenSharedInitEmbedding(const NativeOnnxGraphInspection& source, std::uint64_t layers)
+{
+  return inspectQwenInitEmbedding(source, layers, layers).has_value();
+}
+
+std::vector<QwenTpEntryContract>
+describeQwenTpEntryContracts(const NativeOnnxGraphInspection& source, std::uint64_t layers,
+                             const std::vector<QwenTpUnit>& units,
+                             std::uint64_t layerBegin, std::uint64_t layerEnd,
+                             const std::string& egressRole)
+{
+  if (units.empty() || layerBegin >= layerEnd || layerEnd > layers)
+    throw std::invalid_argument("source entry description needs units and a valid region");
+  const auto structure = restoreQwenEntryGraph(source);
   const auto entries = classifyQwenRegionNodes(structure, layers, layerBegin, layerEnd);
   std::vector<QwenTpEntryContract> result;
   for (const auto& unit : units) {
@@ -5135,7 +5309,8 @@ finalizeQwenTpEntry(const std::filesystem::path& root, const std::string& unitId
   contract.unitId = unitId;
   contract.kind = entry.kind;
   contract.layer = entry.layer;
-  bindQwenTpEntrySlots(model, contract);
+  bindQwenTpEntrySlots(model, contract, entry.kind == "INIT" && shards != nullptr &&
+                      shards->omitInitEmbedding);
   if (fullK && !isFullKProjection(entry.kind))
     bindFullKConsumer(*model.mutable_graph(), entry, *shards, contract);
   for (const auto& input : model.graph().input()) contract.inputNames.push_back(input.name());
