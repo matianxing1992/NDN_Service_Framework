@@ -4344,7 +4344,8 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
       const bool collectWorkerDiagnostics =
         workStatistics || runtimeTimingEnabled() || diTimelineEnvEnabled();
       const auto makeNetworkIo = [&] (std::size_t prefetchWorkerCount,
-                                      bool useCoreFetchWorker = false) {
+                                      bool useCoreFetchWorker = false,
+                                      bool deferInlineRootSetup = false) {
         ProviderRoleWorker::DependencyReadySubmitter submitReady;
         if (useCoreFetchWorker) {
           submitReady = [submit = ctx.makeDependencyCompletionSubmitter(shareReadyCompletions)](
@@ -4358,7 +4359,7 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
           workStatistics, config.exactPacketDiskBudget,
           prefetchWorkerCount != 0 && !useCoreFetchWorker
             ? state->getDependencyReadyWorkers(config.workerQueueCapacity) : nullptr,
-          std::move(submitReady), collectWorkerDiagnostics);
+          std::move(submitReady), collectWorkerDiagnostics, deferInlineRootSetup);
       };
       std::shared_ptr<DependencyIo> io;
       BOOST_SCOPE_EXIT_ALL(&) {
@@ -5600,7 +5601,7 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
           // Use the admitted role before epoch-specific input pruning so the pool
           // covers both step prefetches and the coordinator's first-read barriers.
           applicationNetworkIo = makeNetworkIo(ProviderRoleWorker::generationReadWidth(roleSpec),
-                                              true);
+                                              true, compileTpOnnx && !shareReadyCompletions);
           io = applicationNetworkIo;
         }
         // The sampler's own next-epoch token is local control; this rank's peer partials are

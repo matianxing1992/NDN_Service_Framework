@@ -605,7 +605,12 @@ struct NdnsfCollaborationDependencyIo::PendingRoot
   AuthorizedTensorRead authority;
   std::shared_ptr<ProgressDeadline> progressDeadline;
   std::shared_ptr<std::atomic<bool>> batchCancelled;
-  ExactOperation operation;
+  // A deferred root is inserted before its read operation exists. The optional
+  // keeps move-only ExactDataFetchOperation lifetime owned by this request.
+  std::optional<ExactOperation> operation;
+  // One-shot initialization phase. The queue moves and clears it before the
+  // executor calls it, so a retired request never borrows the invocation.
+  std::function<ExactOperation(PendingRoot&)> arm;
   detail::NativePhaseTiming timing;
   std::shared_ptr<detail::WorkReadyNotification> membersReady;
   std::function<std::optional<TensorBundle>(PendingRoot*)> fetch;
@@ -645,7 +650,7 @@ NdnsfCollaborationDependencyIo::PrefetchQueue::watch(
     }
   };
   if (members && request->membersReady) request->membersReady->subscribe(std::move(notify));
-  else request->operation.notifyWhenReadable(std::move(notify));
+  else request->operation->notifyWhenReadable(std::move(notify));
 }
 
 void
@@ -725,6 +730,19 @@ NdnsfCollaborationDependencyIo::PrefetchQueue::run(std::shared_ptr<PendingRoot> 
     }
   } drain{*this, request};
   try {
+    if (auto arm = std::exchange(request->arm, {})) {
+      auto operation = arm(*request);
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (stopped)
+          throw std::runtime_error("dependency prefetch was cancelled");
+        request->operation.emplace(std::move(operation));
+        request->running = false;
+      }
+      // The operation may already have settled while we installed its handle.
+      watch(request, false);
+      return;
+    }
     if (const auto& statistics = request->statistics) {
       const bool members = request->admittedManifest.has_value();
       const auto started = ReadClock::now();
@@ -834,7 +852,8 @@ NdnsfCollaborationDependencyIo::NdnsfCollaborationDependencyIo(
   std::uint64_t exactPacketDiskBudget,
   std::shared_ptr<ndn_service_framework::BoundedWorkerPool> sharedReadyWorkers,
   ProviderRoleWorker::DependencyReadySubmitter applicationReady,
-  bool collectTransferObservations)
+  bool collectTransferObservations,
+  bool deferInlineRootSetup)
   : m_ctx(ctx)
   , m_fetchTimeoutMs(fetchTimeoutMs)
   , m_maxSegmentSize(maxSegmentSize)
@@ -843,6 +862,7 @@ NdnsfCollaborationDependencyIo::NdnsfCollaborationDependencyIo(
   , m_protectedRuntime(std::move(protectedRuntime))
   , m_workStatistics(std::move(workStatistics))
   , m_collectTransferObservations(collectTransferObservations)
+  , m_deferInlineRootSetup(deferInlineRootSetup)
   , m_exactPacketDiskBudget(exactPacketDiskBudget)
   , m_prefetchReadLimit(prefetchWorkerCount)
   , m_prefetchQueue(prefetchWorkerCount != 0
@@ -925,8 +945,12 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       firstRead->notification.complete();
     };
   }
+  // deadlineBase is the submission instant of this read, not the instant the
+  // arm phase happens to run; a queued start still spends the same budget.
   const auto authorize = [this, cancelled](const std::string& sessionId,
-                                           const DependencyEdge& edge) -> AuthorizedTensorRead {
+                                           const DependencyEdge& edge,
+                                           std::optional<ReadClock::time_point> deadlineBase = {})
+                                           -> AuthorizedTensorRead {
     if (cancelled->load(std::memory_order_acquire)) {
       throw std::runtime_error("dependency prefetch was cancelled");
     }
@@ -981,7 +1005,8 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           "V3 mustFetch endpoint is incomplete or targets the wrong producer");
       }
       return {std::move(operation), producerRank, producerMember,
-              ReadClock::now() + std::chrono::milliseconds(edge.hardDeadlineMs),
+              deadlineBase.value_or(ReadClock::now()) +
+                std::chrono::milliseconds(edge.hardDeadlineMs),
               std::move(validatedNames.plannedName),
               std::move(validatedNames.manifestName),
               std::move(validatedNames.producerName)};
@@ -1032,7 +1057,8 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
    }
    CollaborationTransferMetrics transportMetrics;
    try {
-    const auto standaloneAuthority = ready ? AuthorizedTensorRead{} : authorize(sessionId, edge);
+    const auto standaloneAuthority = ready ? AuthorizedTensorRead{} :
+      authorize(sessionId, edge);
     const auto& authority = ready ? ready->authority : standaloneAuthority;
     if (cancelled->load(std::memory_order_acquire)) {
       throw std::runtime_error("dependency prefetch was cancelled");
@@ -1383,7 +1409,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           manifest = std::move(ready->admittedManifest->manifest);
           manifestFetchedAt = ready->admittedManifest->fetchedAt;
           segmentsStartedAt = ready->admittedManifest->membersStartedAt;
-          if (resumingMembers) authenticatedBatch.emplace(std::move(ready->operation));
+          if (resumingMembers) authenticatedBatch.emplace(std::move(*ready->operation));
           if (resumingExactMembers) {
             transportMetrics = std::move(ready->admittedManifest->metrics);
             collected = std::move(ready->admittedManifest->exactMembers);
@@ -1401,7 +1427,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           const auto manifestFetchTiming = ready ? ready->timing : detail::nativePhaseStarted();
           std::vector<std::uint8_t> manifestWire;
           if (edge.segmentManifest) {
-            authenticatedBatch.emplace(ready ? std::move(ready->operation) :
+            authenticatedBatch.emplace(ready ? std::move(*ready->operation) :
               startManifestRead(edge, authority, speculativeDeadline, batchCancelled));
             NativeWorkScope wait(m_workStatistics, "tensor-manifest-readiness-wait",
                                  NativeWorkKind::WAIT);
@@ -1412,7 +1438,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
             manifestWire = std::move(*content);
           }
           else if (ready) {
-            auto root = ready->operation.get();
+            auto root = ready->operation->get();
             if (!root || root->contents.size() != 1 ||
                 !m_groupCoordinator->beginOperation(nowEpochMs())) {
               throw std::runtime_error("failed to admit signed tensor manifest root");
@@ -1530,8 +1556,8 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           if (ready && ready->membersReady) {
             ready->admittedManifest.emplace(PendingRoot::AdmittedManifest{
               std::move(manifest), manifestFetchedAt, segmentsStartedAt, {}, {}});
-            ready->operation = std::move(*authenticatedBatch);
-            if (!ready->operation.continueAfterManifest()) {
+            ready->operation.emplace(std::move(*authenticatedBatch));
+            if (!ready->operation->continueAfterManifest()) {
               throw std::runtime_error("tensor manifest authority expired before member reads");
             }
             // The parked read owns its cancellation flag until the members settle.
@@ -1632,7 +1658,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           ++collected.batchCalls;
         }
         else if (resumingExactMembers) {
-          auto result = ready->operation.get();
+          auto result = ready->operation->get();
           if (!result || result->contents.size() != collected.pendingCount) {
             throw std::runtime_error("failed signed exact Data batch");
           }
@@ -1719,7 +1745,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
                 batchFetchTiming.threadCpuNs = -1;
                 collected.timing.threadCpuNs = -1;
                 ready->timing = batchFetchTiming;
-                ready->operation = std::move(*pendingBatch);
+                ready->operation.emplace(std::move(*pendingBatch));
                 ready->admittedManifest.emplace(PendingRoot::AdmittedManifest{
                   std::move(manifest), manifestFetchedAt, segmentsStartedAt,
                   std::move(transportMetrics), std::move(collected)});
@@ -2099,42 +2125,77 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
   const bool useReadyQueue = edge.useNdnsfDataV1 && (edge.segmentManifest || inlineRoot);
   auto neededByStep = useReadyQueue
     ? std::shared_ptr<std::atomic_bool>(readiness, &readiness->neededByStep) : nullptr;
+  const auto startInlineRoot =
+    [this, cancelled, reportFirstRead](const DependencyEdge& edge,
+                                       const AuthorizedTensorRead& authority) {
+      const auto remaining = remainingDeadlineMs(authority.deadline);
+      if (remaining == 0 || cancelled->load(std::memory_order_acquire) ||
+          m_groupCoordinator->terminal()) {
+        throw std::runtime_error("NDNSF_DATA_V1 exact root deadline or cancellation");
+      }
+      return m_ctx.startSignedExactDataBatch(
+        edge.transportScope.empty() ? edge.scope : edge.transportScope,
+        {authority.manifestName}, authority.producerName,
+        static_cast<int>(std::min<std::uint64_t>(remaining, std::numeric_limits<int>::max())),
+        [coordinator = m_groupCoordinator, cancelled] {
+          return cancelled->load(std::memory_order_acquire) || coordinator->terminal();
+        }, reportFirstRead,
+        ndn_service_framework::ServiceProvider::ExactDataFetchPhase::AwaitPublication,
+        {}, 1, detail::makeCollaborationWorkObserver(
+          m_workStatistics, inferenceEpochForEdge(edge)));
+    };
   std::shared_ptr<PendingRoot> pending;
   try {
     if (useReadyQueue) {
-      auto authority = authorize(sessionId, edge);
-      auto progressDeadline = std::make_shared<ProgressDeadline>(0);
-      auto batchCancelled = std::make_shared<std::atomic<bool>>(false);
-      auto membersReady = edge.segmentManifest
-        ? std::make_shared<detail::WorkReadyNotification>() : nullptr;
+      auto root = std::make_shared<PendingRoot>();
+      root->progressDeadline = std::make_shared<ProgressDeadline>(0);
+      root->batchCancelled = std::make_shared<std::atomic<bool>>(false);
+      root->fetch = std::move(fetch);
+      root->succeed = succeed;
+      root->fail = fail;
+      root->statistics = m_workStatistics;
+      root->neededByStep = neededByStep;
+      const bool deferArm = m_deferInlineRootSetup && queue->applicationReady &&
+        edge.operationKind == "TENSOR_PARTIAL" && inlineRoot &&
+        !edge.segmentManifest && !observeFirstRead;
+      if (deferArm) {
+        root->arm = [this, sessionId, edge, authorize, startInlineRoot,
+                     submittedAt = ReadClock::now()](PendingRoot& target) {
+          NativeWorkScope setup(m_workStatistics, "dependency-prefetch-start",
+                                 NativeWorkKind::LOCAL, inferenceEpochForEdge(edge));
+          if (ReadClock::now() >= submittedAt + std::chrono::milliseconds(edge.hardDeadlineMs))
+            throw std::runtime_error("NDNSF_DATA_V1 exact root hard deadline expired in queue");
+          target.authority = authorize(sessionId, edge, submittedAt);
+          target.timing = detail::nativePhaseStarted();
+          target.timing.threadCpuNs = -1;
+          return startInlineRoot(edge, target.authority);
+        };
+      }
+      else {
+        root->authority = authorize(sessionId, edge);
+        if (edge.segmentManifest)
+          root->membersReady = std::make_shared<detail::WorkReadyNotification>();
+      }
       {
         std::lock_guard<std::mutex> lock(queue->mutex);
         if (queue->stopped || queue->pendingRoots.size() >= m_prefetchReadLimit) {
           throw std::runtime_error("dependency root prefetch limit reached or stopped");
         }
-        auto rootTiming = detail::nativePhaseStarted();
-        rootTiming.threadCpuNs = -1; // Submission and completion run on different threads.
-        auto operation = edge.segmentManifest
-          ? startManifestRead(edge, authority, progressDeadline, batchCancelled,
-                              [membersReady] { membersReady->complete(); })
-          : m_ctx.startSignedExactDataBatch(
-              edge.transportScope.empty() ? edge.scope : edge.transportScope,
-              {authority.manifestName}, authority.producerName,
-              static_cast<int>(std::min<std::uint64_t>(
-                remainingDeadlineMs(authority.deadline), std::numeric_limits<int>::max())),
-              [coordinator = m_groupCoordinator, cancelled] {
-                return cancelled->load(std::memory_order_acquire) || coordinator->terminal();
-              }, reportFirstRead,
-              ndn_service_framework::ServiceProvider::ExactDataFetchPhase::AwaitPublication,
-              {}, 1, detail::makeCollaborationWorkObserver(
-                m_workStatistics, inferenceEpochForEdge(edge)));
-        pending = std::make_shared<PendingRoot>(PendingRoot{
-          std::move(authority), std::move(progressDeadline), std::move(batchCancelled),
-          std::move(operation), rootTiming, std::move(membersReady), std::move(fetch),
-          succeed, fail, {}, m_workStatistics, neededByStep});
-        queue->pendingRoots.insert(pending);
+        if (!deferArm) {
+          root->timing = detail::nativePhaseStarted();
+          root->timing.threadCpuNs = -1; // Submission and completion run on different threads.
+          root->operation.emplace(edge.segmentManifest
+            ? startManifestRead(edge, root->authority, root->progressDeadline, root->batchCancelled,
+                                [membersReady = root->membersReady] { membersReady->complete(); })
+            : startInlineRoot(edge, root->authority));
+        }
+        queue->pendingRoots.insert(root);
+        pending = std::move(root);
       }
-      queue->watch(pending, false);
+      if (deferArm)
+        queue->dispatch(pending);
+      else
+        queue->watch(pending, false);
     }
     else {
       std::lock_guard<std::mutex> lock(queue->mutex);
@@ -2204,7 +2265,7 @@ NdnsfCollaborationDependencyIo::drainPendingPrefetches() noexcept
   }
   for (const auto& root : pending) {
     root->fail(std::make_exception_ptr(std::runtime_error("dependency prefetch was cancelled")));
-    root->operation.cancel();
+    if (root->operation) root->operation->cancel();
   }
   if (m_prefetchQueue->blocking) m_prefetchQueue->blocking->shutdown();
   if (m_prefetchQueue->ownsReady) m_prefetchQueue->ready->shutdown();

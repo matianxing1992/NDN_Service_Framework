@@ -317,6 +317,11 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   const bool shareApplicationWorker = readyExecutor == ReadyExecutor::APPLICATION;
   const bool shareCoreHandler = readyExecutor == ReadyExecutor::CORE_HANDLER;
   const bool holdQueuedReadyTask = mode == "inline-pool-cancel-queued";
+  // Compiled interval inline-root setup is moved to the independent ready
+  // executor; the barrier case proves the first-read path does not use it.
+  const bool deferredInlineRoot = mode == "inline-deferred" ||
+    mode == "inline-deferred-cancel";
+  const bool deferredBarrier = mode == "inline-deferred-barrier";
   const bool cancelManifestMembers = mode == "manifest-authenticated-cancel";
   const bool manifestAuthenticated = mode == "manifest-authenticated" || cancelManifestMembers;
   const bool cancelInlineOverflow = mode == "inline-oversize-cancel";
@@ -624,7 +629,8 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   operation.operationIndex = feedback ? (mode == "feedback" ? 2 : 5) : 7;
   if (observedSizing && mode != "inline-observed-prefill") operation.operationIndex = 15;
   operation.kind = feedback ? "TOKEN_FEEDBACK" :
-    sharedFanout ? "TENSOR_PARTIAL" : "PIPELINE_TRANSFER";
+    (sharedFanout || deferredInlineRoot || deferredBarrier) ? "TENSOR_PARTIAL" :
+    "PIPELINE_TRANSFER";
   operation.producerRanks = {"0"};
   operation.consumerRanks = {"1"};
   if (sharedFanout) operation.consumerRanks.push_back("2");
@@ -796,7 +802,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   original.name = endpoint.tensorId;
   original.payload.resize(inlineOversize ? chunkSize + 17 :
     rollingMembers ? 6 * chunkSize + 17 :
-    mode == "inline-single" ? 5994 :
+    (mode == "inline-single" || deferredInlineRoot || deferredBarrier) ? 5994 :
     manifestAuthenticated ? (manifestSourceSegments - 1) * chunkSize + 17 :
     adaptiveWindow ? 64 * 7000 + 17 :
     (windowCancellation || windowRefill || mode == "inline-window") ? 20 * 7000 + 17 :
@@ -895,14 +901,35 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
       return true;
     };
   }
+  std::promise<std::function<void()>> deferredArmTask;
+  auto deferredArmFuture = deferredArmTask.get_future();
+  auto captureFirstReadyTask = std::make_shared<std::atomic_bool>(deferredInlineRoot);
+  auto holdReadyTasks = std::make_shared<std::atomic_bool>(deferredBarrier);
+  auto heldReadyMutex = std::make_shared<std::mutex>();
+  auto heldReadyTasks = std::make_shared<std::vector<std::function<void()>>>();
   if (submitCore) {
-    submitReady = [submitCore](auto task) { return submitCore(std::move(task.run)); };
+    submitReady = [submitCore, captureFirstReadyTask, &deferredArmTask,
+                   holdReadyTasks, heldReadyMutex, heldReadyTasks](auto task) {
+      if (captureFirstReadyTask->exchange(false, std::memory_order_acq_rel)) {
+        deferredArmTask.set_value(std::move(task.run));
+        return true;
+      }
+      if (holdReadyTasks->load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(*heldReadyMutex);
+        if (holdReadyTasks->load(std::memory_order_acquire)) {
+          heldReadyTasks->push_back(std::move(task.run));
+          return true;
+        }
+      }
+      return submitCore(std::move(task.run));
+    };
   }
   NdnsfCollaborationDependencyIo consumerIo(
       consumerContext, shortDeadline && !segmentTimeout ? 250 : 5000,
       chunkSize, 60000, consumerCoordinator,
       nullptr, prefetchWorkerCount, consumerWork, 0, sharedReadyWorkers,
-      std::move(submitReady), collectTransferObservations);
+      std::move(submitReady), collectTransferObservations,
+      deferredInlineRoot || deferredBarrier);
   cancelWindowFetch = [&consumerIo] { consumerIo.cancelPendingPrefetches(); };
   if (mode == "inline-packed-publish-bounds" || mode == "inline-packed-publish-inflight") {
     const auto rawBudget = mode == "inline-packed-publish-bounds" ?
@@ -1558,6 +1585,92 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     return;
   }
 
+  if (deferredInlineRoot) {
+    BOOST_REQUIRE(static_cast<bool>(submitCore));
+    auto operation = consumerIo.prefetchInputWithCompletion("session-v3", edge);
+    BOOST_REQUIRE(operation.notifyWhenReady);
+    auto completions = std::make_shared<std::atomic<unsigned>>(0);
+    operation.notifyWhenReady([completions] { ++*completions; });
+    // The arm phase is submitted synchronously but intentionally not run.
+    BOOST_REQUIRE(deferredArmFuture.wait_for(0ms) == std::future_status::ready);
+    auto armTask = deferredArmFuture.get();
+    BOOST_CHECK_EQUAL(manifestInterests.load(), 0U);
+    BOOST_CHECK_EQUAL(segmentInterests, 0U);
+    BOOST_CHECK(operation.result.wait_for(0ms) == std::future_status::timeout);
+    if (mode == "inline-deferred-cancel") {
+      std::promise<void> enteredDrain;
+      auto startedDrain = enteredDrain.get_future();
+      auto drained = std::async(std::launch::async, [&] {
+        consumerIo.cancelPendingPrefetches();
+        enteredDrain.set_value();
+        consumerIo.drainPendingPrefetches();
+      });
+      startedDrain.wait();
+      // Queued initialization is owned by pendingRoots, not by drain's fence.
+      BOOST_CHECK(drained.wait_for(250ms) == std::future_status::ready);
+      drained.get();
+      BOOST_REQUIRE(operation.result.wait_for(0ms) == std::future_status::ready);
+      BOOST_CHECK_THROW(operation.result.get(), std::runtime_error);
+      BOOST_CHECK_EQUAL(completions->load(), 1U);
+      // A retired arm task must neither start an Interest nor settle again.
+      auto finished = std::make_shared<std::promise<void>>();
+      auto finishedFuture = finished->get_future();
+      BOOST_REQUIRE(submitCore(std::move(armTask)));
+      BOOST_REQUIRE(submitCore([finished] { finished->set_value(); }));
+      environment.pumpUntil([&] {
+        return finishedFuture.wait_for(0ms) == std::future_status::ready;
+      });
+      BOOST_REQUIRE(finishedFuture.wait_for(0ms) == std::future_status::ready);
+      BOOST_CHECK_EQUAL(manifestInterests.load(), 0U);
+      BOOST_CHECK_EQUAL(segmentInterests, 0U);
+      BOOST_CHECK_EQUAL(completions->load(), 1U);
+      return;
+    }
+    BOOST_REQUIRE(submitCore(std::move(armTask)));
+    environment.pumpUntil([&] {
+      return operation.result.wait_for(0ms) == std::future_status::ready &&
+             completions->load() != 0;
+    });
+    BOOST_REQUIRE(operation.result.wait_for(0ms) == std::future_status::ready);
+    BOOST_CHECK(operation.result.get().payload == original.payload);
+    BOOST_CHECK_GE(manifestInterests.load(), 1U);
+    BOOST_CHECK_EQUAL(segmentInterests, 0U);
+    environment.pumpUntil([&] { return completions->load() != 0; });
+    BOOST_CHECK_EQUAL(completions->load(), 1U);
+    return;
+  }
+  if (deferredBarrier) {
+    // The first-read barrier must still arm its root on the caller, so the
+    // signed root Interest appears while the ready executor is fully held.
+    holdManifestInterests = true;
+    auto operation = consumerIo.prefetchInputWithFirstReadBarrier("session-v3", edge);
+    BOOST_REQUIRE(operation.firstReadStarted.valid());
+    BOOST_REQUIRE(operation.notifyWhenFirstReadSettles);
+    environment.pumpUntil([&] { return !heldManifestInterests.empty(); });
+    BOOST_REQUIRE(!heldManifestInterests.empty());
+    {
+      std::lock_guard<std::mutex> lock(*heldReadyMutex);
+      BOOST_CHECK(heldReadyTasks->empty());
+      holdReadyTasks->store(false, std::memory_order_release);
+    }
+    std::vector<std::function<void()>> releasedReadyTasks;
+    {
+      std::lock_guard<std::mutex> lock(*heldReadyMutex);
+      releasedReadyTasks.swap(*heldReadyTasks);
+    }
+    for (auto& task : releasedReadyTasks) BOOST_REQUIRE(submitCore(std::move(task)));
+    auto held = std::move(heldManifestInterests);
+    heldManifestInterests.clear();
+    for (const auto& interest : held) producerFace.receive(interest);
+    environment.pumpUntil([&] {
+      return operation.result.wait_for(0ms) == std::future_status::ready;
+    });
+    BOOST_REQUIRE(operation.result.wait_for(0ms) == std::future_status::ready);
+    BOOST_CHECK(operation.result.get().payload == original.payload);
+    BOOST_REQUIRE(operation.firstReadStarted.wait_for(0ms) == std::future_status::ready);
+    BOOST_CHECK_NO_THROW(operation.firstReadStarted.get());
+    return;
+  }
   const auto fetchStarted = std::chrono::steady_clock::now();
   auto fetchOperation = collectTransferObservations
     ? consumerIo.prefetchInputWithFirstReadBarrier("session-v3", edge)
@@ -2476,6 +2589,18 @@ BOOST_AUTO_TEST_CASE(InlineManifestFallbackDoesNotOccupyReadyWorker)
 BOOST_AUTO_TEST_CASE(InlineManifestWithEmbeddedFirstMemberReleasesReadyWorker)
 {
   runTransfer("inline-members", true, 0, 1, false, ReadyExecutor::CORE_FETCH);
+}
+BOOST_AUTO_TEST_CASE(DeferredInlineRootIsArmedOnReadyExecutor)
+{
+  runTransfer("inline-deferred", true, 0, 1, false, ReadyExecutor::CORE_FETCH);
+}
+BOOST_AUTO_TEST_CASE(CancelledDeferredInlineRootNeverStartsTheQueuedRead)
+{
+  runTransfer("inline-deferred-cancel", true, 0, 1, false, ReadyExecutor::CORE_FETCH);
+}
+BOOST_AUTO_TEST_CASE(DeferredInlineRootConstructionKeepsFirstReadBarrierSynchronous)
+{
+  runTransfer("inline-deferred-barrier", true, 0, 1, false, ReadyExecutor::CORE_FETCH);
 }
 BOOST_AUTO_TEST_CASE(InlineManifestRollsAcrossByteBoundedBatchesOnOneReadyWorker)
 {
