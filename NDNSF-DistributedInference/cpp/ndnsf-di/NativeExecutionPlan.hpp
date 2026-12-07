@@ -250,6 +250,9 @@ struct NativeTensorSemanticFacts
 };
 
 std::string computeTensorRepresentationCommitment(const NativeTensorSemanticFacts& facts);
+/** The same commitment as a direct Generic name component, without a hex round trip. */
+ndn::name::Component
+computeTensorRepresentationCommitmentComponent(const NativeTensorSemanticFacts& facts);
 
 /** Convert the scheduled feedback consumption epoch to its production epoch. */
 std::uint64_t tensorPublicationRound(const std::string& operation, std::uint64_t operationEpoch,

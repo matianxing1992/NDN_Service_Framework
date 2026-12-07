@@ -428,7 +428,7 @@ validateTensorReference(const DependencyEdge& edge, const GroupMemberV1& member,
   facts.segmentManifest = edge.segmentManifest;
   facts.namingCapabilityDigest = edge.namingCapabilityDigest;
   facts.publicRequestId = edge.publicRequestId;
-  const auto key = computeTensorRepresentationCommitment(facts);
+  const auto commitment = computeTensorRepresentationCommitmentComponent(facts);
   const auto suffixAt = [&plannedName, suffixOffset] (std::size_t index)
                           -> const ndn::name::Component& {
     return plannedName.get(suffixOffset + index);
@@ -472,7 +472,7 @@ validateTensorReference(const DependencyEdge& edge, const GroupMemberV1& member,
         !isGenericNameComponent(suffixAt(21), "port") ||
         !isGenericNameComponent(suffixAt(22), edge.namingPortId) ||
         !isGenericNameComponent(suffixAt(23), "rep") ||
-        suffixAt(24) != makeNamingDigestComponent(key))
+        suffixAt(24) != commitment)
       throw std::invalid_argument("C04 N5 tensor reference commitment mismatch");
     checkNamingNameSize(plannedName);
     return {std::move(plannedName), std::move(manifestName), std::move(producerName)};
@@ -493,7 +493,7 @@ validateTensorReference(const DependencyEdge& edge, const GroupMemberV1& member,
       !isCanonicalDecimalComponent(suffixAt(13), member.rank) ||
       !isCanonicalDecimalComponent(suffixAt(15), edge.microbatch) ||
       suffixAt(16) != makeNamingLabelComponent(edge.tensors.front()) ||
-      suffixAt(17) != makeNamingDigestComponent(key))
+      suffixAt(17) != commitment)
     throw std::invalid_argument("C04 tensor readable fields or commitment mismatch");
   checkNamingNameSize(plannedName);
   return {std::move(plannedName), std::move(manifestName), std::move(producerName)};

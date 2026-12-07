@@ -5,13 +5,16 @@
 #include "ndn-service-framework/ProducerDataNaming.hpp"
 
 #include <ndn-cxx/name.hpp>
+#include <ndn-cxx/util/string-helper.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <iterator>
 #include <limits>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 #include <tuple>
 #include <utility>
 
@@ -38,6 +41,80 @@ digestField(std::uint16_t tag, const std::string& lowerHex)
 {
   const auto component = ndn_service_framework::makeNamingDigestComponent(lowerHex);
   return {tag, 4, {component.value_begin(), component.value_end()}};
+}
+
+constexpr std::size_t kTensorRepresentationFieldLimit = 27;
+constexpr std::size_t kTensorRepresentationNumericLimit = 11;
+
+/** Fixed backing storage for the borrowed representation transcript. Both the
+ * numeric bytes and the text views live only in the digest call. */
+struct TensorRepresentationFieldStore
+{
+  std::array<std::array<std::uint8_t, 8>, kTensorRepresentationNumericLimit> numeric{};
+  std::array<ndn_service_framework::NamingDigestFieldView,
+             kTensorRepresentationFieldLimit> fields{};
+  std::size_t fieldCount = 0;
+  std::size_t numericCount = 0;
+
+  void
+  appendText(std::uint16_t tag, std::string_view text)
+  {
+    fields.at(fieldCount++) = {tag, 2,
+      ndn::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(text.data()), text.size())};
+  }
+
+  void
+  appendUInt64(std::uint16_t tag, std::uint64_t value)
+  {
+    auto& bytes = numeric.at(numericCount++);
+    for (std::size_t index = 0; index < bytes.size(); ++index)
+      bytes[index] = static_cast<std::uint8_t>(value >> (8 * (bytes.size() - 1 - index)));
+    fields.at(fieldCount++) = {tag, 3,
+      ndn::span<const std::uint8_t>(bytes.data(), bytes.size())};
+  }
+};
+
+/** The one semantic-facts enumeration shared by the string and component entry points. */
+ndn_service_framework::NamingDigestBytes
+computeTensorRepresentationDigest(const NativeTensorSemanticFacts& facts)
+{
+  TensorRepresentationFieldStore store;
+  store.appendText(1, "ndnsf-di-tensor-v1");
+  store.appendText(2, facts.requestId);
+  store.appendUInt64(3, facts.attempt);
+  store.appendUInt64(4, facts.round);
+  store.appendUInt64(5, facts.index);
+  store.appendText(6, facts.phase);
+  store.appendText(7, facts.role);
+  store.appendText(8, facts.step);
+  store.appendUInt64(9, facts.layerBegin);
+  store.appendUInt64(10, facts.layerEnd);
+  store.appendText(11, facts.port);
+  store.appendText(12, facts.operation);
+  store.appendUInt64(13, facts.rank);
+  store.appendUInt64(14, facts.microbatch);
+  store.appendText(15, facts.tensorId);
+  store.appendText(16, facts.tensorDigest);
+  store.appendText(17, facts.layoutDigest);
+  store.appendText(18, facts.targetLayoutDigest);
+  store.appendText(19, facts.securityProfile);
+  store.appendUInt64(20, facts.segmentCount);
+  store.appendText(21, facts.bundleTensorNamesDigest);
+  store.appendUInt64(22, facts.inlineFirstSegment);
+  if (!facts.namingCapabilityDigest.empty())
+    store.appendText(23, facts.namingCapabilityDigest);
+  if (!facts.publicRequestId.empty())
+    store.appendText(24, facts.publicRequestId);
+  if (facts.segmentManifest) {
+    store.appendText(25, "segment-manifest-v1");
+    store.appendUInt64(26, facts.segmentManifest->sourceSegments);
+    store.appendUInt64(27, facts.segmentManifest->segmentPayloadBytes);
+  }
+  return ndn_service_framework::computeNamingDigestBytes(
+    "ndnsf-naming/tensor-representation",
+    ndn::span<const ndn_service_framework::NamingDigestFieldView>(
+      store.fields.data(), store.fieldCount));
 }
 } // namespace
 
@@ -120,44 +197,15 @@ computeTensorExecutionObjectDigest(const NativeTensorEndpointV3& endpoint)
 std::string
 computeTensorRepresentationCommitment(const NativeTensorSemanticFacts& facts)
 {
-  const auto text = [](std::uint16_t tag, const std::string& value) {
-    return ndn_service_framework::NamingDigestField{tag, 2,
-      std::vector<std::uint8_t>(value.begin(), value.end())};
-  };
-  std::vector<ndn_service_framework::NamingDigestField> fields;
-  fields.reserve(27);
-  fields.push_back(text(1, "ndnsf-di-tensor-v1"));
-  fields.push_back(text(2, facts.requestId));
-  fields.push_back(uint64Field(3, facts.attempt));
-  fields.push_back(uint64Field(4, facts.round));
-  fields.push_back(uint64Field(5, facts.index));
-  fields.push_back(text(6, facts.phase));
-  fields.push_back(text(7, facts.role));
-  fields.push_back(text(8, facts.step));
-  fields.push_back(uint64Field(9, facts.layerBegin));
-  fields.push_back(uint64Field(10, facts.layerEnd));
-  fields.push_back(text(11, facts.port));
-  fields.push_back(text(12, facts.operation));
-  fields.push_back(uint64Field(13, facts.rank));
-  fields.push_back(uint64Field(14, facts.microbatch));
-  fields.push_back(text(15, facts.tensorId));
-  fields.push_back(text(16, facts.tensorDigest));
-  fields.push_back(text(17, facts.layoutDigest));
-  fields.push_back(text(18, facts.targetLayoutDigest));
-  fields.push_back(text(19, facts.securityProfile));
-  fields.push_back(uint64Field(20, facts.segmentCount));
-  fields.push_back(text(21, facts.bundleTensorNamesDigest));
-  fields.push_back(uint64Field(22, facts.inlineFirstSegment));
-  if (!facts.namingCapabilityDigest.empty())
-    fields.push_back(text(23, facts.namingCapabilityDigest));
-  if (!facts.publicRequestId.empty())
-    fields.push_back(text(24, facts.publicRequestId));
-  if (facts.segmentManifest) {
-    fields.push_back(text(25, "segment-manifest-v1"));
-    fields.push_back(uint64Field(26, facts.segmentManifest->sourceSegments));
-    fields.push_back(uint64Field(27, facts.segmentManifest->segmentPayloadBytes));
-  }
-  return ndn_service_framework::computeNamingDigest("ndnsf-naming/tensor-representation", fields);
+  const auto digest = computeTensorRepresentationDigest(facts);
+  return ndn::toHex(ndn::span<const std::uint8_t>(digest.data(), digest.size()), false);
+}
+
+ndn::name::Component
+computeTensorRepresentationCommitmentComponent(const NativeTensorSemanticFacts& facts)
+{
+  const auto digest = computeTensorRepresentationDigest(facts);
+  return ndn::name::Component(ndn::span<const std::uint8_t>(digest.data(), digest.size()));
 }
 
 std::uint64_t
@@ -211,7 +259,7 @@ tensorObjectNamePrefix(const NativeTensorEndpointV3& endpoint)
   facts.segmentManifest = endpoint.segmentManifest;
   facts.namingCapabilityDigest = endpoint.namingCapabilityDigest;
   facts.publicRequestId = endpoint.publicRequestId;
-  const auto key = computeTensorRepresentationCommitment(facts);
+  const auto commitment = computeTensorRepresentationCommitmentComponent(facts);
   auto name = ndn_service_framework::makeProducerDataPrefix(
     ndn::Name(endpoint.producerNamespace), "NDNSF-DI", "tensor");
   if (!endpoint.namingStepId.empty()) {
@@ -242,7 +290,7 @@ tensorObjectNamePrefix(const NativeTensorEndpointV3& endpoint)
     name.append("rank").append(ndn_service_framework::makeNamingDecimalComponent(endpoint.producerRank));
     name.append("batch").append(ndn_service_framework::makeNamingDecimalComponent(endpoint.microbatch));
     name.append("port").append(label(endpoint.namingPortId));
-    name.append("rep").append(ndn_service_framework::makeNamingDigestComponent(key));
+    name.append("rep").append(commitment);
     ndn_service_framework::checkNamingNameSize(name);
     return name.toUri(ndn::name::UriFormat::CANONICAL);
   }
@@ -258,7 +306,7 @@ tensorObjectNamePrefix(const NativeTensorEndpointV3& endpoint)
   name.append("RANK").append(ndn_service_framework::makeNamingDecimalComponent(endpoint.producerRank));
   name.append("BATCH").append(ndn_service_framework::makeNamingDecimalComponent(endpoint.microbatch));
   name.append(ndn_service_framework::makeNamingLabelComponent(endpoint.tensorId));
-  name.append(ndn_service_framework::makeNamingDigestComponent(key));
+  name.append(commitment);
   ndn_service_framework::checkNamingNameSize(name);
   return name.toUri(ndn::name::UriFormat::CANONICAL);
 }
