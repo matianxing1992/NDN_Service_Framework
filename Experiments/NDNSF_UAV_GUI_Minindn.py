@@ -573,14 +573,6 @@ def make_env(args: argparse.Namespace, node_name: str, home: Path) -> dict[str, 
             ),
         ),
         "NDNSF_SVS_MAX_SUPPRESSION_MS": os.environ.get("NDNSF_SVS_MAX_SUPPRESSION_MS", "1"),
-        "NDNSF_SVS_PARALLEL_SYNC": os.environ.get("NDNSF_SVS_PARALLEL_SYNC", "0"),
-        "NDNSF_SVS_PARALLEL_WORKERS": os.environ.get("NDNSF_SVS_PARALLEL_WORKERS", "4"),
-        "NDNSF_SVS_PARALLEL_QUEUE": os.environ.get("NDNSF_SVS_PARALLEL_QUEUE", "256"),
-        "NDNSF_SVS_PARALLEL_PRODUCTION": os.environ.get("NDNSF_SVS_PARALLEL_PRODUCTION", "0"),
-        "NDNSF_SVS_PARALLEL_PRODUCTION_SIGNING": os.environ.get(
-            "NDNSF_SVS_PARALLEL_PRODUCTION_SIGNING", "0"),
-        "NDNSF_SVS_PARALLEL_PRODUCTION_EXTRA_BLOCK": os.environ.get(
-            "NDNSF_SVS_PARALLEL_PRODUCTION_EXTRA_BLOCK", "1"),
     }
     if os.environ.get("PATH"):
         env["PATH"] = os.environ["PATH"]

@@ -1726,13 +1726,10 @@ def app_env(output_dir, session_base, args):
     if args.performance_mode:
         env["NDNSF_SVS_MAX_APP_PARAMS_BYTES"] = os.environ.get(
             "NDNSF_SVS_MAX_APP_PARAMS_BYTES", "4096")
-        # Keep the SVS piggyback bound as a packet-size safety margin. Message
-        # encoding/signing must fit this bound; increasing it is not a
-        # performance workaround.
-        env["NDNSF_SVS_MAX_PIGGYDATA_BYTES"] = os.environ.get(
-            "NDNSF_SVS_MAX_PIGGYDATA_BYTES", "800")
-        env["NDNSF_SVS_PARALLEL_PRODUCTION"] = os.environ.get(
-            "NDNSF_SVS_PARALLEL_PRODUCTION", "4")
+    # Explicit legacy settings let this harness repeat runs on the old SDK.
+    for name in ("NDNSF_SVS_MAX_PIGGYDATA_BYTES", "NDNSF_SVS_PARALLEL_PRODUCTION"):
+        if name in os.environ:
+            env[name] = os.environ[name]
     if "NDNSF_SVS_PERIODIC_SYNC_MS" in os.environ:
         env["NDNSF_SVS_PERIODIC_SYNC_MS"] = os.environ["NDNSF_SVS_PERIODIC_SYNC_MS"]
     for name in (

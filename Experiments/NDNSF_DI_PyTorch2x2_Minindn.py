@@ -267,7 +267,6 @@ def main() -> None:
         env.setdefault("MKL_NUM_THREADS", "1")
         env.setdefault("NUMEXPR_NUM_THREADS", "1")
         env.setdefault("TORCH_NUM_THREADS", "1")
-        env["NDNSF_SVS_PARALLEL_SYNC"] = "0"
 
         common = ["--config", str(CONFIG), "--generated-policy-dir", GEN_POLICY]
         start(ndn.net["memphis"], "controller", python_cmd("controller.py", common), env, procs)

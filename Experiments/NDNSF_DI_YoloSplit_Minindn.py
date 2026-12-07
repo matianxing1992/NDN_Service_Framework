@@ -313,10 +313,6 @@ def main() -> None:
         env["NDNSF_HANDLER_THREADS"] = "1"
         env["NDNSF_ACK_THREADS"] = "1"
         env["NDNSF_SVS_ASYNC_PUBLISH"] = "0"
-        env["NDNSF_SVS_PARALLEL_SYNC"] = "0"
-        env["NDNSF_SVS_PARALLEL_PRODUCTION"] = "0"
-        env["NDNSF_SVS_PARALLEL_PRODUCTION_SIGNING"] = "0"
-        env["NDNSF_SVS_PARALLEL_PRODUCTION_EXTRA_BLOCK"] = "0"
         env["PYTHONPATH"] = build_python_path()
 
         common = ["--config", str(CONFIG), "--generated-policy-dir", GEN_POLICY]

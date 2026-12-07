@@ -1110,11 +1110,8 @@ def env_for(home: Path, node: str, *,
             raise ValueError(
                 "NDNSF_REQUEST_LARGE_FETCH_INIT_CWND must fit a positive Core int")
         env["NDNSF_REQUEST_LARGE_FETCH_INIT_CWND"] = str(window)
-    # Qwen's measured control-packet budgets are operational settings. Core
-    # validates explicit overrides; its global defaults are unchanged.
-    for key, default in (("NDNSF_SVS_MAX_APP_PARAMS_BYTES", "6144"),
-                         ("NDNSF_SVS_MAX_PIGGYDATA_BYTES", "5120")):
-        env[key] = os.environ.get(key) or default
+    env["NDNSF_SVS_MAX_APP_PARAMS_BYTES"] = (
+        os.environ.get("NDNSF_SVS_MAX_APP_PARAMS_BYTES") or "6144")
     if requester_publication_root is not None:
         env["NDNSF_REQUEST_LARGE_DATA_DIR"] = str(requester_publication_root.resolve())
     return env
