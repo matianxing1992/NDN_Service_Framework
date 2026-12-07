@@ -41,6 +41,10 @@ safe: it does not duplicate either.
 bridge keeps working when the checkout is on a branch that does not carry
 `tools/dsh-bridge/`. To update after changing `bridge.mjs`, re-run the installer.
 
+`./install.sh --check` reports whether the published copy still matches the
+source and exits non-zero when it does not, so a stale install is visible without
+re-reading the code.
+
 The equivalent manual entry is:
 
 ```toml

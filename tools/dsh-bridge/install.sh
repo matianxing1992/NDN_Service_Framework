@@ -19,6 +19,17 @@ NODE_BIN="${NODE_BIN:-$(command -v node || true)}"
 
 fail() { printf 'install: %s\n' "$1" >&2; exit 1; }
 
+# --check: report whether the published copy is current, change nothing.
+if [ "${1:-}" = "--check" ]; then
+  [ -f "${BRIDGE}" ] || { printf 'check: not installed\n'; exit 1; }
+  if cmp -s "${SOURCE}" "${BRIDGE}"; then
+    printf 'check: published copy matches %s\n' "${SOURCE}"
+    exit 0
+  fi
+  printf 'check: published copy differs from %s — re-run without --check\n' "${SOURCE}"
+  exit 1
+fi
+
 [ -f "${SOURCE}" ] || fail "bridge source not found at ${SOURCE}"
 [ -n "${NODE_BIN}" ] || fail 'node not found; set NODE_BIN'
 [ -d "${CODEX_HOME}" ] || fail "no codex home at ${CODEX_HOME}"
