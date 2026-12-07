@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <map>
 #include <memory>
@@ -379,6 +380,22 @@ stripGenerationEpochLineage(const TensorBundle& bundle);
  *  its remaining tensor payloads; views borrow an immutable shared owner of the wire bytes. */
 TensorBundle
 stripGenerationEpochLineageZeroCopy(TensorBundle&& bundle);
+
+/** Admit one moved wire or local value by decoding its bundle exactly once.
+ *
+ * The reserved lineage tensor is extracted from those decoded views, its duplicate and
+ * metadata checks run, and `validate` is invoked synchronously before any stripped value is
+ * constructed. The callback must reject a lineage that does not match the consumer's sealed
+ * authority, so no caller can substitute unrelated views. After validation the reserved
+ * tensor is removed while the remaining views keep the original immutable backing owner.
+ *
+ * Throws `GENERATION_EPOCH_LINEAGE_MISSING` when the reserved tensor is absent; malformed
+ * lineage metadata keeps the codec's existing error and ordering.
+ */
+TensorBundle
+admitAndStripGenerationEpochLineage(
+  TensorBundle&& bundle,
+  const std::function<void(const GenerationEpochLineageV1&)>& validate);
 
 /** Apply adapter-certified GATHER/SCATTER/RESHARD transitions to role inputs. */
 std::map<std::string, TensorBundle>

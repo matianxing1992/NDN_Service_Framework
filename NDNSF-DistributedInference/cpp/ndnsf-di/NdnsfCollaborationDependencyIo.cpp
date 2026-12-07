@@ -2017,11 +2017,18 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           throw std::runtime_error(
             "TensorObjectManifestV1 reconstructed content mismatch");
         }
-        // Reserve from accepted plaintext, not an unchecked manifest length.
-        bundle.payload.reserve(plaintextBytes);
-        for (const auto& item : plaintextBySegment) {
-          bundle.payload.insert(bundle.payload.end(),
-                                item.second.begin(), item.second.end());
+        // A single-segment object already is the one authenticated contiguous buffer, so
+        // take its storage instead of copying the complete payload once more.
+        if (plaintextBySegment.size() == 1) {
+          bundle.payload = std::move(plaintextBySegment.begin()->second);
+        }
+        else {
+          // Reserve from accepted plaintext, not an unchecked manifest length.
+          bundle.payload.reserve(plaintextBytes);
+          for (const auto& item : plaintextBySegment) {
+            bundle.payload.insert(bundle.payload.end(),
+                                  item.second.begin(), item.second.end());
+          }
         }
         if (bundle.payload.size() != manifest.totalBytes ||
             sha256TensorBytes(bundle.payload) != manifest.contentDigest) {

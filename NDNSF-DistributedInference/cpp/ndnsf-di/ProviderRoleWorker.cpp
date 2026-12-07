@@ -103,28 +103,25 @@ TensorBundle
 admitPeerContribution(const RoleSpec& role, const DependencyEdge& edge, TensorBundle bundle)
 {
   if (!role.generationLineage) return bundle;
-  const auto lineage = extractGenerationEpochLineage(bundle);
-  if (!lineage) {
-    throw std::runtime_error("GENERATION_EPOCH_LINEAGE_MISSING");
-  }
-  auto expected = *role.generationLineage;
-  expected.producerRole = edge.producerRole;
-  if (edge.declaredByV3 && edge.useNdnsfDataV1 && edge.operationKind == "TENSOR_PARTIAL" &&
-      edge.consumerRoles.size() > 1 &&
-      (edge.consumerRole != role.role ||
-       std::find(edge.consumerRoles.begin(), edge.consumerRoles.end(), role.role) ==
-         edge.consumerRoles.end())) {
-    throw std::runtime_error("GENERATION_EPOCH_LINEAGE_MISMATCH");
-  }
-  expected.consumerRole = partialLineageConsumer(edge);
-  expected.operationIndex = edge.collectiveOperationIndex;
-  if (!lineage->sameGenerationState(expected) ||
-      lineage->producerRole != expected.producerRole ||
-      lineage->consumerRole != expected.consumerRole ||
-      lineage->operationIndex != expected.operationIndex) {
-    throw std::runtime_error("GENERATION_EPOCH_LINEAGE_MISMATCH");
-  }
-  return stripGenerationEpochLineageZeroCopy(std::move(bundle));
+  // One decode serves both admission and stripping; the validator runs before any stripped
+  // value is constructed and keeps the existing role/audience/generation error ordering.
+  return admitAndStripGenerationEpochLineage(
+    std::move(bundle),
+    [&role, &edge] (const GenerationEpochLineageV1& lineage) {
+      if (edge.declaredByV3 && edge.useNdnsfDataV1 &&
+          edge.operationKind == "TENSOR_PARTIAL" && edge.consumerRoles.size() > 1 &&
+          (edge.consumerRole != role.role ||
+           std::find(edge.consumerRoles.begin(), edge.consumerRoles.end(), role.role) ==
+             edge.consumerRoles.end())) {
+        throw std::runtime_error("GENERATION_EPOCH_LINEAGE_MISMATCH");
+      }
+      if (!lineage.sameGenerationState(*role.generationLineage) ||
+          lineage.producerRole != edge.producerRole ||
+          lineage.consumerRole != partialLineageConsumer(edge) ||
+          lineage.operationIndex != edge.collectiveOperationIndex) {
+        throw std::runtime_error("GENERATION_EPOCH_LINEAGE_MISMATCH");
+      }
+    });
 }
 
 /** Match already admitted tensor bundles to the sealed reduction ports. */

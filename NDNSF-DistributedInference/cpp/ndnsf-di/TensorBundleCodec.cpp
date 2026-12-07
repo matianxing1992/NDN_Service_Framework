@@ -99,7 +99,7 @@ appendScalar(std::vector<std::uint8_t>& output, T value)
 
 template<typename T>
 T
-readScalar(const std::vector<std::uint8_t>& input, std::size_t& offset)
+readScalar(ndn::span<const std::uint8_t> input, std::size_t& offset)
 {
   static_assert(std::is_integral<T>::value, "readScalar expects integral type");
   if (offset + sizeof(T) > input.size()) {
@@ -157,14 +157,18 @@ appendString(std::vector<std::uint8_t>& output, const std::string& value)
 }
 
 std::string
-readString(const std::vector<std::uint8_t>& input, std::size_t& offset)
+readString(ndn::span<const std::uint8_t> input, std::size_t& offset)
 {
   const auto size = readScalar<std::uint32_t>(input, offset);
   if (size > MAX_MANIFEST_STRING_BYTES) {
     throw std::invalid_argument("TensorObjectManifestV1 string exceeds bound");
   }
-  const auto bytes = readBytes(input, offset, size);
-  return std::string(bytes.begin(), bytes.end());
+  if (size > input.size() - offset) {
+    throw std::invalid_argument("truncated tensor bundle bytes");
+  }
+  auto value = std::string(reinterpret_cast<const char*>(input.data() + offset), size);
+  offset += size;
+  return value;
 }
 
 std::vector<std::uint8_t>
@@ -311,7 +315,7 @@ encodeGenerationEpochLineage(const GenerationEpochLineageV1& lineage)
 }
 
 GenerationEpochLineageV1
-decodeGenerationEpochLineage(const std::vector<std::uint8_t>& wire)
+decodeGenerationEpochLineage(ndn::span<const std::uint8_t> wire)
 {
   const auto& magic = generationLineageMagic();
   if (wire.size() < magic.size() || wire.size() > MAX_LINEAGE_WIRE_BYTES ||
@@ -1607,6 +1611,59 @@ attachGenerationEpochLineage(const TensorBundle& bundle,
   return result;
 }
 
+namespace {
+
+/** Locate the one reserved generation-lineage view, rejecting duplicate or malformed metadata.
+ *
+ * Admission and the compatibility extractor share this check so both see the same error and
+ * ordering for one decoded view list.
+ */
+const NamedTensorView*
+findGenerationEpochLineageView(const std::vector<NamedTensorView>& views)
+{
+  const auto& reserved = generationEpochLineageTensorName();
+  const auto found = std::find_if(views.begin(), views.end(), [&] (const auto& tensor) {
+    return tensor.name == reserved;
+  });
+  if (found == views.end()) {
+    return nullptr;
+  }
+  if (std::find_if(std::next(found), views.end(), [&] (const auto& tensor) {
+        return tensor.name == reserved;
+      }) != views.end() || found->elementType != TensorElementType::UInt8 ||
+      found->shape.size() != 1 ||
+      static_cast<std::uint64_t>(found->shape.front()) != found->payload.size()) {
+    throw std::invalid_argument("generation lineage tensor is malformed");
+  }
+  return &*found;
+}
+
+// Moving the wire vector preserves the storage referenced by the decoded views.
+TensorBundle
+makeStrippedGenerationLineageBundle(TensorBundle&& bundle, std::vector<NamedTensorView> views)
+{
+  if (views.empty()) {
+    throw std::invalid_argument("generation lineage cannot be the only tensor");
+  }
+  auto local = std::make_shared<LocalTensorBundle>();
+  local->tensors = std::move(views);
+  if (bundle.localTensors) {
+    local->owner = bundle.localTensors->owner;
+  }
+  else {
+    local->owner = std::make_shared<const std::vector<std::uint8_t>>(std::move(bundle.payload));
+  }
+  TensorBundle result;
+  result.name = std::move(bundle.name);
+  result.expectedBytes = tensorBundleWireSize(*local);
+  result.expectedSegments = bundle.localTensors ? 0 : bundle.expectedSegments;
+  result.localTensors = std::move(local);
+  result.transferObservation = std::move(bundle.transferObservation);
+  return result;
+}
+
+} // namespace
+
 std::optional<GenerationEpochLineageV1>
 extractGenerationEpochLineage(const TensorBundle& bundle)
 {
@@ -1614,22 +1671,11 @@ extractGenerationEpochLineage(const TensorBundle& bundle)
     return std::nullopt;
   }
   const auto tensors = decodeTensorBundleViews(bundle);
-  const auto& reserved = generationEpochLineageTensorName();
-  const auto found = std::find_if(tensors.begin(), tensors.end(), [&] (const auto& tensor) {
-    return tensor.name == reserved;
-  });
-  if (found == tensors.end()) {
+  const auto* found = findGenerationEpochLineageView(tensors);
+  if (found == nullptr) {
     return std::nullopt;
   }
-  if (std::find_if(std::next(found), tensors.end(), [&] (const auto& tensor) {
-        return tensor.name == reserved;
-      }) != tensors.end() || found->elementType != TensorElementType::UInt8 ||
-      found->shape.size() != 1 ||
-      static_cast<std::uint64_t>(found->shape.front()) != found->payload.size()) {
-    throw std::invalid_argument("generation lineage tensor is malformed");
-  }
-  return decodeGenerationEpochLineage(
-    std::vector<std::uint8_t>(found->payload.begin(), found->payload.end()));
+  return decodeGenerationEpochLineage(found->payload);
 }
 
 TensorBundle
@@ -1687,40 +1733,40 @@ stripGenerationEpochLineage(const TensorBundle& bundle)
 TensorBundle
 stripGenerationEpochLineageZeroCopy(TensorBundle&& bundle)
 {
-  if (bundle.localTensors || !isEncodedTensorBundle(bundle.payload)) {
+  if (bundle.localTensors) {
     return stripGenerationEpochLineage(bundle);
   }
-  auto wireOwner = std::make_shared<const std::vector<std::uint8_t>>(std::move(bundle.payload));
-  auto views = decodeTensorBundleViews(*wireOwner);
+  if (!isEncodedTensorBundle(bundle.payload)) {
+    return std::move(bundle);
+  }
+  auto views = decodeTensorBundleViews(bundle.payload);
   const auto& reserved = generationEpochLineageTensorName();
   const auto originalSize = views.size();
   views.erase(std::remove_if(views.begin(), views.end(), [&] (const auto& tensor) {
                 return tensor.name == reserved;
               }), views.end());
   if (views.size() == originalSize) {
-    // No lineage tensor was present; restore original payload without extra encoding.
-    TensorBundle result;
-    result.name = std::move(bundle.name);
-    result.payload = *wireOwner;
-    result.expectedBytes = bundle.expectedBytes;
-    result.expectedSegments = bundle.expectedSegments;
-    result.transferObservation = std::move(bundle.transferObservation);
-    result.localDelivery = std::move(bundle.localDelivery);
-    return result;
+    return std::move(bundle);
   }
-  if (views.empty()) {
-    throw std::invalid_argument("generation lineage cannot be the only tensor");
+  return makeStrippedGenerationLineageBundle(std::move(bundle), std::move(views));
+}
+
+TensorBundle
+admitAndStripGenerationEpochLineage(
+  TensorBundle&& bundle,
+  const std::function<void(const GenerationEpochLineageV1&)>& validate)
+{
+  if (!bundle.localTensors && !isEncodedTensorBundle(bundle.payload)) {
+    throw std::runtime_error("GENERATION_EPOCH_LINEAGE_MISSING");
   }
-  auto local = std::make_shared<LocalTensorBundle>();
-  local->tensors = std::move(views);
-  local->owner = std::move(wireOwner);
-  TensorBundle result;
-  result.name = std::move(bundle.name);
-  result.expectedBytes = tensorBundleWireSize(*local);
-  result.expectedSegments = bundle.expectedSegments;
-  result.localTensors = std::move(local);
-  result.transferObservation = std::move(bundle.transferObservation);
-  return result;
+  auto views = decodeTensorBundleViews(bundle);
+  const auto* found = findGenerationEpochLineageView(views);
+  if (found == nullptr) {
+    throw std::runtime_error("GENERATION_EPOCH_LINEAGE_MISSING");
+  }
+  validate(decodeGenerationEpochLineage(found->payload));
+  views.erase(views.begin() + (found - views.data()));
+  return makeStrippedGenerationLineageBundle(std::move(bundle), std::move(views));
 }
 
 namespace {
