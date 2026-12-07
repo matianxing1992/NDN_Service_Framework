@@ -7908,7 +7908,7 @@ namespace ndn_service_framework
         std::vector<std::shared_ptr<const ndn::Data>> toSend;
         toSend.reserve(publication.m_packets.size());
         for (const auto& packet : publication.m_packets) {
-            m_provider.collectPendingImsInterestsLocked(*packet, false, true, toSend);
+            m_provider.collectPendingImsInterestsLocked(*packet, false, true, toSend, packet);
         }
         enqueueDataOnFace(m_provider.m_face, toSend);
         if (metrics) {
@@ -14750,7 +14750,7 @@ namespace ndn_service_framework
         toSend.reserve(prepared.size());
         for (const auto& item : prepared) {
             runWithLocalWorkObserver(workObserver, "core-tensor-pending-satisfy", [&] {
-                collectPendingImsInterestsLocked(*item.data, false, false, toSend);
+                collectPendingImsInterestsLocked(*item.data, false, false, toSend, item.data);
             });
             NDN_LOG_DEBUG("NDNSF_DI_EXACT_DATA_PUBLISHED"
                           << " requestId=" << requestId.toUri()
@@ -14844,7 +14844,7 @@ namespace ndn_service_framework
         std::vector<std::shared_ptr<const ndn::Data>> toSend;
         toSend.reserve(originals.size());
         for (const auto& packet : originals) {
-            collectPendingImsInterestsLocked(*packet, false, false, toSend);
+            collectPendingImsInterestsLocked(*packet, false, false, toSend, packet);
         }
         enqueueDataOnFace(m_face, toSend);
         if (metrics) {
@@ -22143,7 +22143,8 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
         const ndn::Data& insertedData,
         bool ownedStreamEvent,
         bool matchFullName,
-        std::vector<std::shared_ptr<const ndn::Data>>& toSend)
+        std::vector<std::shared_ptr<const ndn::Data>>& toSend,
+        const std::shared_ptr<const ndn::Data>& original)
     {
         bool matchedThisData = false;
         const auto now = ndn::time::steady_clock::now();
@@ -22179,33 +22180,58 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
             // of identical packets; still retire every matching waiter below.
             if (!matchedThisData) {
                 matchedThisData = true;
-                toSend.emplace_back(std::make_shared<const ndn::Data>(insertedData));
+                // Publication and replay callers already own the immutable
+                // original. Reusing that owner keeps the exact signed wire
+                // without copying Data; borrowed callers keep the snapshot.
+                if (original && original.get() == &insertedData) {
+                    toSend.emplace_back(original);
+                }
+                else {
+                    toSend.emplace_back(std::make_shared<const ndn::Data>(insertedData));
+                }
             }
             return true;
         };
 
         const auto satisfyExact = [&](const ndn::Name& name) {
             auto bucketIt = m_pendingImsInterestsByName.find(name);
-            if (bucketIt != m_pendingImsInterestsByName.end()) {
-                auto& bucket = bucketIt->second;
-                std::deque<PendingImsInterest> pending;
-                for (const auto& item : bucket) {
-                    if (satisfyItem(item)) {
-                        --m_pendingImsInterestCount;
-                    }
-                    else if (item.expiresAt > now) {
-                        pending.push_back(item);
-                    }
-                    else {
-                        --m_pendingImsInterestCount;
-                    }
+            if (bucketIt == m_pendingImsInterestsByName.end()) {
+                return;
+            }
+            auto& bucket = bucketIt->second;
+            if (bucket.size() == 1) {
+                // Exact-name buckets normally hold one waiter. Check it in
+                // place instead of reconstructing an identical deque.
+                const auto& item = bucket.front();
+                if (item.expiresAt <= now) {
+                    --m_pendingImsInterestCount;
+                    m_pendingImsInterestsByName.erase(bucketIt);
+                    return;
                 }
-                if (pending.empty()) {
+                if (satisfyItem(item)) {
+                    --m_pendingImsInterestCount;
                     m_pendingImsInterestsByName.erase(bucketIt);
                 }
-                else {
-                    bucket = std::move(pending);
+                // A live mismatch stays queued for a later publication.
+                return;
+            }
+            std::deque<PendingImsInterest> pending;
+            for (const auto& item : bucket) {
+                if (satisfyItem(item)) {
+                    --m_pendingImsInterestCount;
                 }
+                else if (item.expiresAt > now) {
+                    pending.push_back(item);
+                }
+                else {
+                    --m_pendingImsInterestCount;
+                }
+            }
+            if (pending.empty()) {
+                m_pendingImsInterestsByName.erase(bucketIt);
+            }
+            else {
+                bucket = std::move(pending);
             }
         };
         satisfyExact(insertedData.getName());

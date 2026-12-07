@@ -2100,7 +2100,8 @@ namespace ndn_service_framework{
                 const ndn::Data& insertedData,
                 bool ownedStreamEvent,
                 bool matchFullName,
-                std::vector<std::shared_ptr<const ndn::Data>>& toSend);
+                std::vector<std::shared_ptr<const ndn::Data>>& toSend,
+                const std::shared_ptr<const ndn::Data>& original = nullptr);
             void satisfyPendingImsInterestsLocked(const ndn::Data& insertedData,
                                                      bool ownedStreamEvent = false,
                                                      bool matchFullName = false);
