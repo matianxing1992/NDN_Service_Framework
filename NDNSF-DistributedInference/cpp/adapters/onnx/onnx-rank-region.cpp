@@ -10,6 +10,94 @@ namespace {
 
 using Value = onnx::ValueInfoProto;
 
+/** One Identity alias that bindOutput inserted for a renamed export. */
+struct OutputAlias
+{
+  std::size_t nodeIndex;
+  std::string sourceName;
+  std::string targetName;
+};
+
+/**
+ * Move single aliases of node-produced values onto their producers.
+ *
+ * A node-produced value that is exported once under a different name can use
+ * that exported name directly: renaming the producer output and every consumer
+ * preserves topology and removes the compiler-inserted Identity. Inputs,
+ * initializers, directly exported values and values with several aliases keep
+ * the explicit Identity so every public name remains available.
+ */
+void
+eliminateOutputAliases(onnx::GraphProto& graph, const std::vector<OutputAlias>& aliases)
+{
+  if (aliases.empty()) return;
+
+  std::set<std::string> inputs;
+  for (const auto& input : graph.input()) inputs.insert(input.name());
+  std::set<std::string> initializers;
+  for (const auto& initializer : graph.initializer())
+    initializers.insert(initializer.name());
+  std::set<std::string> outputs;
+  for (const auto& output : graph.output()) outputs.insert(output.name());
+
+  std::map<std::string, std::size_t> nodeOutputs;
+  for (const auto& node : graph.node()) {
+    for (const auto& output : node.output())
+      if (!output.empty()) ++nodeOutputs[output];
+  }
+
+  std::map<std::string, std::vector<std::size_t>> aliasesBySource;
+  for (std::size_t i = 0; i < aliases.size(); ++i)
+    aliasesBySource[aliases[i].sourceName].push_back(i);
+
+  std::map<std::string, std::string> retargeted;
+  std::set<std::size_t> removed;
+  for (const auto& [source, indices] : aliasesBySource) {
+    const auto produced = nodeOutputs.find(source);
+    if (indices.size() != 1 || inputs.count(source) != 0 ||
+        initializers.count(source) != 0 || outputs.count(source) != 0 ||
+        produced == nodeOutputs.end() || produced->second != 1)
+      continue;
+    const auto& alias = aliases[indices.front()];
+    retargeted.emplace(source, alias.targetName);
+    removed.insert(alias.nodeIndex);
+  }
+  if (retargeted.empty()) return;
+
+  for (auto& node : *graph.mutable_node()) {
+    for (auto& input : *node.mutable_input()) {
+      const auto found = retargeted.find(input);
+      if (found != retargeted.end()) input = found->second;
+    }
+    for (auto& output : *node.mutable_output()) {
+      const auto found = retargeted.find(output);
+      if (found != retargeted.end()) output = found->second;
+    }
+  }
+
+  // The graph output already carries the full type; a value_info for the same
+  // value would be a stale duplicate after the producer moves to that name.
+  auto* valueInfo = graph.mutable_value_info();
+  google::protobuf::RepeatedPtrField<Value> keptValueInfo;
+  keptValueInfo.Reserve(valueInfo->size());
+  for (int i = 0; i < valueInfo->size(); ++i) {
+    const auto& name = valueInfo->Get(i).name();
+    if (retargeted.count(name) == 0)
+      keptValueInfo.Add()->Swap(valueInfo->Mutable(i));
+  }
+  valueInfo->Swap(&keptValueInfo);
+
+  // Compact the node list in one pass so removing aliases stays linear and
+  // does not disturb the relative order of the remaining nodes.
+  google::protobuf::RepeatedPtrField<onnx::NodeProto> keptNodes;
+  keptNodes.Reserve(graph.node_size() - static_cast<int>(removed.size()));
+  for (int i = 0; i < graph.node_size(); ++i) {
+    if (removed.count(static_cast<std::size_t>(i)) == 0)
+      keptNodes.Add()->Swap(graph.mutable_node(i));
+  }
+  graph.mutable_node()->Swap(&keptNodes);
+}
+
 [[noreturn]] void
 reject(const std::string& detail)
 {
@@ -129,15 +217,18 @@ compileOnnxRankRegion(
     graphInputs.emplace(name, info);
     return info;
   };
+  std::vector<OutputAlias> aliases;
   const auto bindOutput = [&](std::string name, const Value& source) {
     auto value = source;
     if (name != source.name()) {
       reserve(name);
+      const auto nodeIndex = static_cast<std::size_t>(graph.node_size());
       auto& alias = *graph.add_node();
       alias.set_name("copy-" + name);
       alias.set_op_type("Identity");
       alias.add_input(source.name());
       alias.add_output(name);
+      aliases.push_back(OutputAlias{nodeIndex, source.name(), name});
       value.set_name(name);
     }
     *graph.add_output() = std::move(value);
@@ -308,6 +399,7 @@ compileOnnxRankRegion(
       reject("duplicate exported port " + name);
     bindOutput(name, produced.at(slot));
   }
+  eliminateOutputAliases(graph, aliases);
   opsets.emplace("ndnsf.di", 1);
   for (const auto& [domain, version] : opsets) {
     auto* import = result.model.add_opset_import();

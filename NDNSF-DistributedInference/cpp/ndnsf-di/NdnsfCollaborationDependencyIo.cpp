@@ -325,8 +325,10 @@ struct ValidatedTensorNames
 
 ValidatedTensorNames
 validateTensorReference(const DependencyEdge& edge, const GroupMemberV1& member,
-                        const GroupCapabilityV1& capability)
+                        const GroupCapabilityV1& capability,
+                        const std::shared_ptr<NativeWorkStatistics>& statistics = {})
 {
+  NativeWorkScope validationWork(statistics, "tensor-reference-validate", NativeWorkKind::LOCAL);
   using namespace ndn_service_framework;
   if (!edge.declaredByV3 || edge.tensors.size() != 1 || edge.producerRole.empty() ||
       edge.endpointDigest.size() != 71 || edge.endpointDigest.substr(0, 7) != "sha256:" ||
@@ -966,7 +968,8 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       const auto* producerMember = memberForRank(capability, producerRank);
       if (producerMember == nullptr)
         throw std::invalid_argument("tensor Producer rank is not in the capability");
-      auto validatedNames = validateTensorReference(edge, *producerMember, capability);
+      auto validatedNames = validateTensorReference(edge, *producerMember, capability,
+                                                      m_workStatistics);
       if (!m_groupCoordinator->beginOperation(nowEpochMs())) {
         throw std::runtime_error(
           "NDNSF_DATA_V1 group cannot begin dependency operation");
@@ -2277,7 +2280,8 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
     const auto* producerMember = memberForRank(capability, producerRank);
     if (producerMember == nullptr)
       throw std::invalid_argument("tensor Producer is not the local Provider");
-    const auto validatedNames = validateTensorReference(edge, *producerMember, capability);
+    const auto validatedNames = validateTensorReference(edge, *producerMember, capability,
+                                                           m_workStatistics);
     if (validatedNames.producerName != m_ctx.localProvider())
       throw std::invalid_argument("tensor Producer is not the local Provider");
     if (!m_groupCoordinator->beginOperation(nowEpochMs())) {

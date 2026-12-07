@@ -417,10 +417,33 @@ BOOST_AUTO_TEST_CASE(NativeRunnerRequiresTheSealedInvocationBinding)
   mul.inputSlotByGraphName = {{"reduced", "input"}};
   mul.outputSlotByGraphName = {{"y", "result"}};
   const auto region = compileOnnxRankRegion(steps, entries, {{{"add", "input"}, "x"}},
-    {{{"mul", "result"}, "y"}}, [&](const auto& entry) {
+    {{{"mul", "result"}, "z"}, {{"sum", "reduced"}, "y"}}, [&](const auto& entry) {
       return entry.entryId == "add-entry" ? fragment(0, 0, "x", "partial") :
                                            fragment(2, 1, "reduced", "y");
     });
+
+  // "y" is exported from the SUM output while the final Mul still consumes it.
+  // The exported value must come from its producer, with the consumer redirected
+  // to the public name and no stale value_info left behind.
+  const auto producer = [&](const std::string& name) -> const onnx::NodeProto* {
+    for (const auto& node : region.model.graph().node())
+      for (const auto& output : node.output())
+        if (output == name) return &node;
+    return nullptr;
+  };
+  const auto* yProducer = producer("y");
+  BOOST_REQUIRE(yProducer != nullptr);
+  BOOST_CHECK_EQUAL(yProducer->op_type(), "TensorExchangeFloat");
+  BOOST_CHECK_EQUAL(yProducer->domain(), "ndnsf.di");
+  const auto* zProducer = producer("z");
+  BOOST_REQUIRE(zProducer != nullptr);
+  BOOST_CHECK_EQUAL(zProducer->op_type(), "Mul");
+  BOOST_REQUIRE_EQUAL(zProducer->input_size(), 2);
+  BOOST_CHECK_EQUAL(zProducer->input(0), "y");
+  for (const auto& info : region.model.graph().value_info())
+    BOOST_CHECK(info.name() != "y" && info.name() != "z");
+  BOOST_CHECK_EQUAL(region.model.graph().value_info_size(), 0);
+
   std::ofstream graph(path, std::ios::binary);
   BOOST_REQUIRE(region.model.SerializeToOstream(&graph));
   graph.close();
@@ -448,12 +471,20 @@ BOOST_AUTO_TEST_CASE(NativeRunnerRequiresTheSealedInvocationBinding)
   });
   ctx.exchangeTensor = addPeer;
   const auto result = runner.run(ctx);
-  const auto tensors = decodeTensorBundleViews(result.at("y"));
-  BOOST_REQUIRE_EQUAL(tensors.size(), 1);
-  BOOST_REQUIRE_EQUAL(tensors[0].payload.size(), sizeof(float));
-  float actual;
-  std::memcpy(&actual, tensors[0].payload.data(), sizeof(actual));
-  BOOST_CHECK_EQUAL(actual, 48.0f);
+  BOOST_REQUIRE_EQUAL(result.size(), 1);
+  const auto tensors = decodeTensorBundleViews(result.at("onnx-output-bundle"));
+  BOOST_REQUIRE_EQUAL(tensors.size(), 2);
+  const auto checkOne = [&](const std::string& name, float expected) {
+    const auto tensor = std::find_if(tensors.begin(), tensors.end(),
+      [&](const auto& output) { return output.name == name; });
+    BOOST_REQUIRE(tensor != tensors.end());
+    BOOST_REQUIRE_EQUAL(tensor->payload.size(), sizeof(float));
+    float actual;
+    std::memcpy(&actual, tensor->payload.data(), sizeof(actual));
+    BOOST_CHECK_EQUAL(actual, expected);
+  };
+  checkOne("y", 12.0f);
+  checkOne("z", 48.0f);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

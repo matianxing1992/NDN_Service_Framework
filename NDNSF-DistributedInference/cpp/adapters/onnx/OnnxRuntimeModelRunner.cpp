@@ -3190,7 +3190,11 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
       runBackend([&] { m_impl->session.Run(runOptions, *ioBinding); });
       // The engine interval ends only when device outputs are ready. Leaving
       // synchronization outside it misattributes inference wait to DI work.
-      ioBinding->SynchronizeOutputs();
+      {
+        NativeWorkScope syncWork(ctx.workStatistics, "onnx-output-sync",
+                                 NativeWorkKind::BACKEND);
+        ioBinding->SynchronizeOutputs();
+      }
       timing.complete();
     }
     traceRunPhase("ortRunEnd");
