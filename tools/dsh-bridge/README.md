@@ -126,6 +126,24 @@ is a fresh tmpfs per command, while its file tools reach the host `/tmp`. A file
 written with the file tool persists on the host yet is invisible to `bash -c
 "cat /tmp/..."` in the same session. Do not read this as a write failure.
 
+## Codex does not delegate on its own
+
+Dispatching is manual. The tool is available and `~/.codex/AGENTS.md` asks for
+delegation by default, but three runs show Codex doing the work itself instead of
+calling `delegate_ndnsf`: a first-line read, a one-line append, and a line-by-line
+review of this 200-line file. Even the review, which is the workload delegation is
+best at, ran locally.
+
+So ask explicitly:
+
+    codex exec --approve-for-me -C <workspace> "用 delegate_ndnsf 让 Flash <task>"
+
+Rewording the rule did not change this. Codex judges the direct path cheaper than
+composing a self-contained prompt, and an instruction in AGENTS.md does not
+override that. Forcing dispatch would mean removing its own file and shell tools,
+which costs far more than it saves.
+
+
 ## Known limits (from a delegated review)
 
 Two residual risks were identified by reviewing the bridge with the delegated
