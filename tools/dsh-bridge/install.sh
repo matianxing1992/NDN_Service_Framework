@@ -55,32 +55,27 @@ if ! grep -q 'Delegating NDNSF work to a Flash model' "${AGENTS}" 2>/dev/null; t
   cat >> "${AGENTS}" <<'RULES'
 ## Delegating NDNSF work to a Flash model
 
-`ndnsf_dsh` is an MCP server exposing one tool, `delegate_ndnsf`. It runs a
-headless DSH session pinned to `open-design/deepseek-v4.1-flash`, independent of
-this session's model.
+`ndnsf_dsh` exposes one MCP tool, `delegate_ndnsf`. It runs a headless DSH session
+pinned to `open-design/deepseek-v4.1-flash`, independent of this session's model.
 
-**Default to delegating in `/home/tianxing/NDN/NDNSF`.** For a bounded code
-change — a named file set, one behaviour, a mechanical edit, a scoped
-investigation — plan the scope, hand the edit to `delegate_ndnsf`, then review
-and verify the result yourself. Do the work directly only when it is cheaper than
-writing the prompt: a single read, a one-line answer, a command whose output you
-already need.
+**Use it only when this request names the tool.** Three measured attempts to make
+dispatch automatic all failed: an advisory rule, a "default to delegating" rule,
+and a dedicated skill (that one lost to the `review` skill on a review task).
+Codex judges doing the work directly cheaper than composing a self-contained
+prompt, and no instruction in this file overrides that. So do not delegate
+speculatively; when the request mentions `delegate_ndnsf`, call it.
 
-Keep for yourself, never delegate:
+When you do call it, the prompt must be self-contained — the delegated session
+cannot see this conversation. Give it the goal, the exact files, the behaviour,
+the constraints, and the concrete check.
 
-- anything that needs this conversation's context;
-- credential, security or trust changes;
-- irreversible operations (`git push`, deletions outside the task);
-- work whose acceptance you cannot verify locally;
-- the review, the build, and the checks after a delegation.
+**The reply is not evidence.** Judge by `worktreeChanged` and `worktreeStatus`,
+read the diff yourself, and run the build and checks yourself; the bridge performs
+no syntax, build or type check.
 
-The delegated session cannot see this conversation, so the prompt must be
-self-contained: the goal, the files, the exact behaviour, the constraints, and
-how it will be verified.
-
-**It can claim success without doing anything.** Judge the result by the returned
-`worktreeChanged` and `worktreeStatus`, read the diff yourself, and run the build
-and checks yourself before reporting the work done.
+Keep for yourself, never delegate: anything needing this conversation's context,
+credential or security changes, irreversible operations, and any acceptance you
+cannot verify locally.
 RULES
   printf 'install: appended delegation rules to %s\n' "${AGENTS}"
 fi
