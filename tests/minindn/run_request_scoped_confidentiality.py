@@ -28,7 +28,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Sequence, Tuple
 
 
 ROOT = Path(__file__).resolve().parents[2]
-TOPOLOGY = Path(__file__).with_name("spec179-topology.conf")
+TOPOLOGY = Path(__file__).with_name("topology.conf")
 POLICY = ROOT / "examples/spec179-revocation.policies"
 POLICY_GRANT_ONLY = ROOT / "examples/spec179-revocation-grantonly.policies"
 POLICY_PROVIDER_GRANT = ROOT / "examples/spec179-provider-grant.policies"
@@ -1002,7 +1002,7 @@ def execute_gate(output: Path, scenario: str = SCENARIOS[0],
     _checks_dir = Path(__file__).resolve().parent
     if str(_checks_dir) not in _sys.path:
         _sys.path.insert(0, str(_checks_dir))
-    from spec179_scenario_checks import evaluate as scenario_evaluate
+    from scenario_checks import evaluate as scenario_evaluate
     report = preflight(build_dir)
     output.mkdir(parents=True, exist_ok=True)
     # Fresh durable authority state per run.  The generation store persists
