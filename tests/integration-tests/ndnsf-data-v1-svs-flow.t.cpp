@@ -162,6 +162,7 @@ BOOST_AUTO_TEST_CASE(IndependentSegmentsUseSvsMappingRepairAndReplayFence)
   svsOptions.publicationFetchRetries = 2;
   svsOptions.publicationFetchInnerRetries = 1;
   svsOptions.publicationFetchInterestLifetime = ndn::time::milliseconds(50);
+  svsOptions.syncProtocol.periodicTimeout = ndn::time::milliseconds(100);
 
   const ndn::Name syncPrefix("/ndnsf/data-v1-svs/sync");
   const ndn::Name p0Node("/ndnsf/data-v1-svs/p0");
