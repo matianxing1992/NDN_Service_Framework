@@ -1,0 +1,22 @@
+# Bridge overlay: run the delegated task on Open Design's Flash model.
+#
+# The headless profile ships with deepseek-official only, so the provider has to
+# be declared here as well as selected. Credentials come from
+# $DSH_HOME/.credentials.yaml (OPEN_DESIGN_API_KEY), not from this file.
+- id: llm-pi-ai
+  config:
+    providers:
+      open-design:
+        apiKeyEnv: OPEN_DESIGN_API_KEY
+        api: openai-completions
+        baseURL: https://amr-link.open-design.ai/v1
+        models:
+          - id: deepseek-v4.1-flash
+            name: deepseek-v4.1-flash
+            input:
+              - text
+              - image
+- id: agent-default-model
+  config:
+    provider: open-design
+    model: deepseek-v4.1-flash

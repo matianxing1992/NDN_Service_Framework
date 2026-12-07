@@ -1,0 +1,65 @@
+# dsh-bridge
+
+An MCP stdio server that lets Codex delegate one scoped task to a headless DSH
+session pinned to a specific provider/model — so the delegated work runs on a
+Flash model instead of the caller's own model.
+
+```
+Codex  →  ~/.codex/config.toml  [mcp_servers.ndnsf_dsh]
+       →  tools/dsh-bridge/bridge.mjs        (this directory)
+       →  dsh headless --patch <temp overlay>
+       →  open-design/deepseek-v4.1-flash
+```
+
+## Why the overlay is needed
+
+The `headless` DSH profile ships with `deepseek-official` only, and it does not
+load `$DSH_HOME/.credentials.yaml`. So the bridge does three things the `web`
+profile would otherwise do for free:
+
+1. declares the `open-design` provider inside the overlay (`llm-pi-ai.providers`),
+2. reads `OPEN_DESIGN_API_KEY` from `$DSH_HOME/.credentials.yaml` and passes it in
+   the child environment,
+3. reads the provider's `baseURL` out of the profile that already declares it
+   (`dsh --profile web --dump-config`) instead of hard-coding the URL.
+
+## Registration
+
+```toml
+# ~/.codex/config.toml
+[mcp_servers.ndnsf_dsh]
+command = "/usr/local/bin/node"
+args = ["/home/tianxing/NDN/NDNSF/tools/dsh-bridge/bridge.mjs"]
+startup_timeout_sec = 30
+tool_timeout_sec = 1800
+```
+
+`codex exec` needs `--approve-for-me` for MCP tool calls; plain `exec` reports
+`interactive approval is unavailable in exec mode`. Use `--approve-for-me`
+(workspace-write review), not `--dangerously-bypass-approvals-and-sandbox`.
+
+## Environment
+
+| Variable | Default |
+| --- | --- |
+| `DSH_BRIDGE_WORKSPACE` | `/home/tianxing/NDN/NDNSF` (the only allowed cwd) |
+| `DSH_BRIDGE_DSH` | `~/.local/bin/dsh` |
+| `DSH_BRIDGE_PROFILE` | `headless` |
+| `DSH_BRIDGE_PROVIDER` | `open-design` |
+| `DSH_BRIDGE_MODEL` | `deepseek-v4.1-flash` |
+| `DSH_BRIDGE_SOURCE_PROFILE` | `web` (where the provider is declared) |
+| `DSH_BRIDGE_BASE_URL` | derived from the source profile |
+| `DSH_BRIDGE_TIMEOUT_MS` | `1800000` |
+
+## Verified on this host
+
+| Check | Result |
+| --- | --- |
+| overlay applied to `agent-default-model` | `open-design/deepseek-v4.1-flash` |
+| direct MCP `tools/call` | returned the delegated text, `exitCode: 0` |
+| `codex mcp list` | `ndnsf_dsh` enabled |
+| `codex exec --approve-for-me` | returned the delegated text end to end |
+
+The delegated session does not see the caller's conversation, so the prompt must
+be self-contained. Review its diff yourself; its own success claim is not
+evidence.
