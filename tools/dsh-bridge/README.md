@@ -23,6 +23,12 @@ profile would otherwise do for free:
 3. reads the provider's `baseURL` out of the profile that already declares it
    (`dsh --profile web --dump-config`) instead of hard-coding the URL.
 
+## The overlay
+
+The bridge writes the overlay into a fresh temp file on every delegation. It is
+not checked in: the provider block and the model selection are what matter, and
+`renderPatch()` in `bridge.mjs` is the single source for them.
+
 ## Registration
 
 Run `./install.sh`. It publishes the bridge to `$DSH_BRIDGE_HOME`
