@@ -1,11 +1,149 @@
 #include "tests/unit-tests/generic-dynamic-api-fixture.hpp"
 
+#include <boost/asio/executor_work_guard.hpp>
+#include <nac-abe/attribute-authority.hpp>
 #include <ndn-cxx/security/signing-helpers.hpp>
+#include <ndn-cxx/security/validator-null.hpp>
+#include <ndn-cxx/security/verification-helpers.hpp>
+
+#include <filesystem>
+#include <future>
+#include <string_view>
 
 namespace ndn_service_framework::test {
 
 BOOST_AUTO_TEST_SUITE(GenericDynamicApi)
 BOOST_AUTO_TEST_SUITE(CryptoAndAuthorization)
+
+BOOST_AUTO_TEST_CASE(ProductionProvidersUseTheirOwnExplicitCredentialStores)
+{
+  ndn::KeyChain root("pib-memory:explicit-provider-root", "tpm-memory:explicit-provider-root");
+  const auto authority = makeRsaIdentity(root, ndn::Name("/test/explicit-provider/authority"));
+  IsolatedTestTrust trust{authority};
+  const auto directory = std::filesystem::path(trust.schemaPath()).parent_path();
+  const auto config = (directory / "ndnsf.conf").string();
+  ScopedEnvironmentValue isolatedConfig("NDNSF_CONFIG", config.c_str());
+  ScopedEnvironmentValue splitSigning("NDNSF_DISABLE_SPLIT_SIGNING", nullptr);
+
+  const auto firstPib = "pib-sqlite3:" + (directory / "a-pib").string();
+  const auto firstTpm = "tpm-file:" + (directory / "a-tpm").string();
+  const auto secondPib = "pib-sqlite3:" + (directory / "b-pib").string();
+  const auto secondTpm = "tpm-file:" + (directory / "b-tpm").string();
+  ndn::KeyChain firstKeys(firstPib, firstTpm);
+  ndn::KeyChain secondKeys(secondPib, secondTpm);
+  const auto firstIdentity = firstKeys.createIdentity(ndn::Name("/test/explicit-provider/a"),
+                                                      ndn::RsaKeyParams(2048));
+  const auto firstSigner = firstKeys.createKey(firstIdentity, ndn::EcKeyParams())
+                           .getDefaultCertificate();
+  const auto secondCert = makeRsaIdentity(secondKeys, ndn::Name("/test/explicit-provider/b"));
+
+  // A file TPM whose key file is replaced with different material for the same key name
+  // still reports hasKey(); the explicit constructor must reject the mismatched public key.
+  const auto mismatchIdentity = ndn::Name("/test/explicit-provider/mismatch");
+  const auto mismatchKeyId = ndn::name::Component("shared-key-id");
+  const auto mismatchPibPath = directory / "mismatch-pib";
+  const auto mismatchTpmPath = directory / "mismatch-tpm";
+  const auto donorPibPath = directory / "donor-pib";
+  const auto donorTpmPath = directory / "donor-tpm";
+  const auto mismatchPib = "pib-sqlite3:" + mismatchPibPath.string();
+  const auto mismatchTpm = "tpm-file:" + mismatchTpmPath.string();
+  ndn::KeyChain mismatchStore(mismatchPib, mismatchTpm);
+  const auto mismatchCert = mismatchStore.createIdentity(
+    mismatchIdentity, ndn::RsaKeyParams(mismatchKeyId, 2048))
+    .getDefaultKey().getDefaultCertificate();
+  ndn::KeyChain donorStore("pib-sqlite3:" + donorPibPath.string(),
+                           "tpm-file:" + donorTpmPath.string());
+  donorStore.createIdentity(mismatchIdentity, ndn::RsaKeyParams(mismatchKeyId, 2048));
+  std::filesystem::remove_all(mismatchTpmPath);
+  std::filesystem::copy(donorTpmPath, mismatchTpmPath,
+                        std::filesystem::copy_options::recursive);
+  ndn::KeyChain mismatchedKeys(mismatchPib, mismatchTpm);
+  BOOST_REQUIRE(mismatchedKeys.getTpm().hasKey(mismatchCert.getKeyName()));
+
+  const ndn::Name group("/test/explicit-provider/group");
+  boost::asio::io_context io;
+  ndn::DummyClientFace firstFace(io, firstKeys, {true, true});
+  ndn::DummyClientFace secondFace(io, secondKeys, {true, true});
+  ndn::DummyClientFace wrongFace(secondKeys, {true, true});
+  ndn::DummyClientFace mismatchedFace(mismatchedKeys, {true, true});
+  BOOST_CHECK_EXCEPTION(
+    ServiceProvider(wrongFace, group, secondCert, authority, "", secondTpm, trust.schemaPath()),
+    std::invalid_argument, [] (const auto& e) {
+      return std::string_view(e.what()) == "ServiceProvider explicit PIB locator must not be empty";
+    });
+  BOOST_CHECK_EXCEPTION(
+    ServiceProvider(wrongFace, group, secondCert, authority, firstPib, firstTpm,
+                    trust.schemaPath()),
+    std::invalid_argument, [] (const auto& e) {
+      return std::string_view(e.what()).find("explicit TPM is missing the encryption private key")
+             != std::string_view::npos;
+    });
+  BOOST_CHECK_EXCEPTION(
+    ServiceProvider(mismatchedFace, group, mismatchCert, authority, mismatchPib, mismatchTpm,
+                    trust.schemaPath()),
+    std::invalid_argument, [] (const auto& e) {
+      return std::string_view(e.what()).find(
+               "explicit TPM encryption private key does not match certificate")
+             != std::string_view::npos;
+    });
+  wrongFace.getIoContext().poll();
+  BOOST_CHECK(wrongFace.sentInterests.empty());
+  mismatchedFace.getIoContext().poll();
+  BOOST_CHECK(mismatchedFace.sentInterests.empty());
+
+  // Production NAC producers fetch public parameters during construction.
+  ndn::DummyClientFace authorityFace(io, root, {true, true});
+  ndn::security::ValidatorNull authorityValidator;
+  ndn::nacabe::KpAttributeAuthority attributeAuthority(
+    authority, authorityFace, authorityValidator, root);
+  const auto onAuthorityInterest = [&](const ndn::Interest& interest) {
+    if (authority.getIdentity().isPrefixOf(interest.getName()))
+      authorityFace.receive(interest);
+  };
+  ndn::signal::ScopedConnection firstBridge(firstFace.onSendInterest.connect(onAuthorityInterest));
+  ndn::signal::ScopedConnection secondBridge(secondFace.onSendInterest.connect(onAuthorityInterest));
+  ndn::signal::ScopedConnection authorityBridge(authorityFace.onSendData.connect(
+    [&](const ndn::Data& data) {
+      firstFace.receive(data);
+      secondFace.receive(data);
+    }));
+  authorityFace.processEvents(ndn::time::milliseconds(20));
+  io.restart();
+
+  // An EC identity hint still resolves the RSA encryption key from the same store.
+  ServiceProvider a(firstFace, group, firstSigner, authority, firstPib, firstTpm,
+                    trust.schemaPath());
+  ServiceProvider b(secondFace, group, secondCert, authority, secondPib, secondTpm,
+                    trust.schemaPath());
+  BOOST_CHECK_EQUAL(a.getSigningCertificateName(), firstSigner.getName());
+  BOOST_CHECK_EQUAL(b.getSigningCertificateName(), secondCert.getName());
+
+  auto firstWork = boost::asio::make_work_guard(firstFace.getIoContext());
+  auto secondWork = boost::asio::make_work_guard(secondFace.getIoContext());
+  ndn::Data firstPacket(ndn::Name(a.getIdentity()).append("test-data"));
+  ndn::Data secondPacket(ndn::Name(b.getIdentity()).append("test-data"));
+  firstPacket.setContent(ndn::Buffer{1});
+  secondPacket.setContent(ndn::Buffer{2});
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  const auto sign = [&](ServiceProvider& provider, ndn::Data& packet) {
+    return provider.signProducerDataUntil(packet, deadline, [] {});
+  };
+  auto aReady = std::async(std::launch::async, [&] { return sign(a, firstPacket); });
+  auto bReady = std::async(std::launch::async, [&] { return sign(b, secondPacket); });
+  while (std::chrono::steady_clock::now() < deadline &&
+         (aReady.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready ||
+          bReady.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)) {
+    firstFace.getIoContext().poll();
+    secondFace.getIoContext().poll();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  BOOST_REQUIRE(aReady.get());
+  BOOST_REQUIRE(bReady.get());
+  BOOST_CHECK(ndn::security::verifySignature(firstPacket, firstSigner));
+  BOOST_CHECK(ndn::security::verifySignature(secondPacket, secondCert));
+  BOOST_CHECK(!ndn::security::verifySignature(firstPacket, secondCert));
+  BOOST_CHECK(!sign(a, secondPacket));
+}
 
 BOOST_AUTO_TEST_CASE(MessageTokenFieldsRoundTrip)
 {

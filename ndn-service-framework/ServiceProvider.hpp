@@ -1391,6 +1391,40 @@ namespace ndn_service_framework{
                             ndn::security::Certificate signingCert,
                             ndn::security::Certificate attrAuthorityCertificate,
                             std::string trustSchemaPath);
+
+            /**
+             * @brief Construct a production Provider with an explicit PIB/TPM store.
+             *
+             * Use this overload when multiple providers in one process need
+             * independent credential stores. The legacy constructors continue to
+             * use the default KeyChain. Both locators must be nonempty and are used
+             * for certificate resolution and for every Core, NAC-ABE and SVS
+             * signing/decryption operation; there is no fallback to the default
+             * store. The RSA encryption and signing certificates are resolved from
+             * the explicit PIB with the existing single-identity rules, including
+             * NDNSF_DISABLE_SPLIT_SIGNING. Construction rejects missing or mismatched
+             * TPM keys before installing any Face filters.
+             *
+             * @param face Caller-owned Face configured to sign prefix registration
+             *        with the same credential store.
+             * @param group_prefix SVS group prefix.
+             * @param identityCert Certificate that identifies the Provider identity
+             *        and seeds encryption/signing certificate selection.
+             * @param attrAuthorityCertificate NAC-ABE attribute authority certificate.
+             * @param pibLocator Nonempty explicit PIB locator.
+             * @param tpmLocator Nonempty explicit TPM locator.
+             * @param trustSchemaPath Validator trust-schema path.
+             * @throw std::invalid_argument If a locator is empty, the selected
+             *        encryption certificate is not RSA, or the explicit TPM does not
+             *        contain a private key matching a selected certificate.
+             */
+            ServiceProvider(ndn::Face& face,
+                            ndn::Name group_prefix,
+                            ndn::security::Certificate identityCert,
+                            ndn::security::Certificate attrAuthorityCertificate,
+                            std::string pibLocator,
+                            std::string tpmLocator,
+                            std::string trustSchemaPath);
             ServiceProvider(LocalMockTag,
                             ndn::Face& face,
                             ndn::Name group_prefix,
@@ -2311,6 +2345,41 @@ namespace ndn_service_framework{
 
         private:
             friend struct PythonStreamFaultTestAccess;
+
+            enum class KeyChainMode
+            {
+                DEFAULT,
+                EXPLICIT,
+            };
+
+            struct ResolvedStoreCertificates
+            {
+                ndn::security::Certificate encryptionCert;
+                ndn::security::Certificate signingCert;
+            };
+
+            /** Resolve the production certificates from the explicit PIB. */
+            static ResolvedStoreCertificates
+            resolveExplicitStoreCertificates(
+                const ndn::security::Certificate& identityCert,
+                const std::string& pibLocator,
+                const std::string& tpmLocator);
+
+            /** Construct the selected KeyChain in place; KeyChain is noncopyable. */
+            static ndn::KeyChain
+            makeKeyChain(KeyChainMode mode,
+                         const std::string& pibLocator,
+                         const std::string& tpmLocator);
+
+            /** Shared production constructor; legacy callers use DEFAULT. */
+            ServiceProvider(ndn::Face& face,
+                            ndn::Name group_prefix,
+                            ResolvedStoreCertificates certificates,
+                            ndn::security::Certificate attrAuthorityCertificate,
+                            std::string trustSchemaPath,
+                            KeyChainMode keyChainMode,
+                            std::string pibLocator,
+                            std::string tpmLocator);
 
             using StreamPublicationInterceptorForTest =
                 std::function<bool(const ndn::Data& data)>;
