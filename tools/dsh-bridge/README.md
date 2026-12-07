@@ -68,7 +68,7 @@ tool_timeout_sec = 1800
 | `DSH_BRIDGE_DSH` | `~/.local/bin/dsh` |
 | `DSH_BRIDGE_PROFILE` | `headless` |
 | `DSH_BRIDGE_PROVIDER` | `open-design` |
-| `DSH_BRIDGE_MODEL` | `deepseek-v4.1-flash` |
+| `DSH_BRIDGE_MODEL` | `deepseek-v4.1-flash` (also available: `deepseek-v4.1-flash-eco`) |
 | `DSH_BRIDGE_SOURCE_PROFILE` | `web` (where the provider is declared) |
 | `DSH_BRIDGE_BASE_URL` | derived from the source profile |
 | `DSH_BRIDGE_TIMEOUT_MS` | `1800000` |
@@ -93,6 +93,8 @@ tool_timeout_sec = 1800
 | fresh install | works after deleting the published copy and the MCP entry |
 | re-run installer | no duplicate MCP entry or rule block |
 | `--check` | exits 0 when in sync, 1 on drift |
+| `DSH_BRIDGE_MODEL` override | the returned `model` field follows it |
+| unknown model | `model_not_found`, surfaced as `isError: true` |
 
 ## Judging a delegated result
 
