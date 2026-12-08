@@ -2,7 +2,9 @@
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 
+#include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <thread>
 #include <atomic>
@@ -21,12 +23,16 @@
 namespace ndnsf::di::deepseek {
 namespace {
 
+bool waitFd(int descriptor, short events, std::uint32_t timeoutMs);
+
 bool
-writeAll(int descriptor, const char* data, std::size_t size)
+writeAll(int descriptor, const char* data, std::size_t size, std::uint32_t timeoutMs = 0)
 {
   std::size_t offset = 0;
   while (offset < size) {
-    const auto written = write(descriptor, data + offset, size - offset);
+    if (!waitFd(descriptor, POLLOUT, timeoutMs))
+      return false;
+    const auto written = write(descriptor, data + offset, std::min<std::size_t>(size - offset, 4096));
     if (written < 0) {
       if (errno == EINTR) continue;
       return false;
@@ -38,11 +44,13 @@ writeAll(int descriptor, const char* data, std::size_t size)
 }
 
 bool
-readExact(int descriptor, void* data, std::size_t size)
+readExact(int descriptor, void* data, std::size_t size, std::uint32_t timeoutMs = 0)
 {
   std::size_t offset = 0;
   auto* bytes = static_cast<char*>(data);
   while (offset < size) {
+    if (!waitFd(descriptor, POLLIN, timeoutMs))
+      return false;
     const auto got = read(descriptor, bytes + offset, size - offset);
     if (got < 0) {
       if (errno == EINTR) continue;
@@ -112,6 +120,42 @@ tokenIds(const NamedTensorView& input)
     throw std::runtime_error("GGUF_RUNNER_TOKEN_TYPE");
   }
   return tokens;
+}
+
+bool
+parseMoeFlag(const std::string& text)
+{
+  if (text == "true" || text == "1")
+    return true;
+  if (text == "false" || text == "0")
+    return false;
+  throw std::runtime_error("GGUF_SERVE_CPU_MOE_INVALID");
+}
+
+std::uint32_t
+parseMoeCacheMib(const std::string& text)
+{
+  std::uint32_t value = 0;
+  const auto end = text.data() + text.size();
+  const auto parsed = std::from_chars(text.data(), end, value);
+  if (text.empty() || parsed.ec != std::errc{} || parsed.ptr != end ||
+      value > GGUF_MOE_CACHE_MIB_LIMIT) {
+    throw std::runtime_error("GGUF_SERVE_MOE_CACHE_INVALID");
+  }
+  return value;
+}
+
+std::uint32_t
+parseMoeCacheCpuSharePct(const std::string& text)
+{
+  std::uint32_t value = 0;
+  const auto end = text.data() + text.size();
+  const auto parsed = std::from_chars(text.data(), end, value);
+  if (text.empty() || parsed.ec != std::errc{} || parsed.ptr != end ||
+      value > GGUF_MOE_CACHE_CPU_SHARE_PCT_LIMIT) {
+    throw std::runtime_error("GGUF_SERVE_MOE_CACHE_CPU_SHARE_INVALID");
+  }
+  return value;
 }
 
 } // namespace
@@ -214,18 +258,36 @@ struct GgufServeBackend::Process
   bool failed = false;
   std::atomic<bool> cancelled{false};
   std::uint32_t timeoutMs = 0;
+  bool incremental = false;
+  bool receivesResidual = false;
   std::mutex mutex;
 };
 
 GgufServeBackend::GgufServeBackend(std::string runner, std::string model,
                                    std::uint32_t threads, std::int32_t gpuLayers,
                                    std::uint32_t contextTokens,
-                                   std::uint32_t timeoutMs)
+                                   std::uint32_t timeoutMs,
+                                   bool cpuMoe,
+                                   std::uint32_t moeCacheMib,
+                                   std::uint32_t moeCacheCpuSharePct,
+                                   bool incremental, std::int32_t cudaDevice,
+                                   std::optional<GgufServeStageRange> layers)
   : m_process(std::make_unique<Process>())
 {
   if (runner.empty() || model.empty() || threads == 0 || gpuLayers < 0 ||
       contextTokens == 0)
     throw std::invalid_argument("GGUF_SERVE_ARGUMENT");
+  if (moeCacheMib > GGUF_MOE_CACHE_MIB_LIMIT ||
+      (moeCacheMib > 0 && (!cpuMoe || gpuLayers == 0)))
+    throw std::invalid_argument("GGUF_SERVE_OFFLOAD_ARGUMENT");
+  if (moeCacheCpuSharePct > GGUF_MOE_CACHE_CPU_SHARE_PCT_LIMIT ||
+      (moeCacheCpuSharePct > 0 &&
+       (moeCacheMib == 0 || !cpuMoe || gpuLayers == 0)))
+    throw std::invalid_argument("GGUF_SERVE_MOE_CACHE_CPU_SHARE_ARGUMENT");
+  if (incremental && (timeoutMs == 0 || (gpuLayers > 0) != (cudaDevice >= 0)))
+    throw std::invalid_argument("GGUF_SERVE_INCREMENTAL_ARGUMENT");
+  if (layers && (!incremental || layers->begin >= layers->end))
+    throw std::invalid_argument("GGUF_SERVE_STAGE_RANGE");
   if (access(runner.c_str(), X_OK) != 0)
     throw std::invalid_argument("GGUF_SERVE_RUNNER_NOT_EXECUTABLE");
   if (access(model.c_str(), R_OK) != 0)
@@ -244,6 +306,29 @@ GgufServeBackend::GgufServeBackend(std::string runner, std::string model,
   std::vector<std::string> arguments = {
     runner, "-m", model, "--serve", "-ngl", std::to_string(gpuLayers),
     "-t", std::to_string(threads), "-c", std::to_string(contextTokens)};
+  if (cpuMoe)
+    arguments.push_back("--cpu-moe");
+  if (moeCacheMib > 0) {
+    arguments.push_back("--moe-cache-mib");
+    arguments.push_back(std::to_string(moeCacheMib));
+  }
+  if (moeCacheCpuSharePct > 0) {
+    arguments.push_back("--moe-cache-cpu-share-pct");
+    arguments.push_back(std::to_string(moeCacheCpuSharePct));
+  }
+  if (incremental) {
+    arguments.push_back("--serve-incremental");
+    if (cudaDevice >= 0) {
+      arguments.push_back("--cuda-device");
+      arguments.push_back(std::to_string(cudaDevice));
+    }
+  }
+  if (layers) {
+    arguments.push_back("--stage-layer-begin");
+    arguments.push_back(std::to_string(layers->begin));
+    arguments.push_back("--stage-layer-end");
+    arguments.push_back(std::to_string(layers->end));
+  }
   std::vector<char*> argv;
   for (auto& argument : arguments) argv.push_back(argument.data());
   argv.push_back(nullptr);
@@ -270,9 +355,26 @@ GgufServeBackend::GgufServeBackend(std::string runner, std::string model,
   m_process->output = outputPipe[0];
   m_process->contextTokens = contextTokens;
   m_process->timeoutMs = timeoutMs;
+  m_process->incremental = incremental;
+  m_process->receivesResidual = layers && layers->begin != 0;
+  if (incremental) {
+    char ready[4] = {};
+    if (!readExact(m_process->output, ready, sizeof(ready), timeoutMs) ||
+        std::memcmp(ready, "GGUF", sizeof(ready)) != 0) {
+      cancel();
+      stop();
+      throw std::runtime_error("GGUF_SERVE_STARTUP");
+    }
+  }
 }
 
 GgufServeBackend::~GgufServeBackend()
+{
+  stop();
+}
+
+void
+GgufServeBackend::stop() noexcept
 {
   if (!m_process || m_process->child < 0) return;
   close(m_process->input);
@@ -291,19 +393,47 @@ GgufServeBackend::~GgufServeBackend()
 std::vector<float>
 GgufServeBackend::logits(const std::vector<std::int64_t>& tokens)
 {
+  return request(tokens, nullptr);
+}
+
+std::vector<float>
+GgufServeBackend::advance(const std::vector<std::int64_t>& tokens, bool reset,
+                          const std::vector<float>& residual)
+{
+  return request(tokens, reset ? "reset " : "append ", residual);
+}
+
+void
+GgufServeBackend::clear()
+{
+  (void)request({}, "clear");
+}
+
+std::vector<float>
+GgufServeBackend::request(const std::vector<std::int64_t>& tokens, const char* command,
+                          const std::vector<float>& residual)
+{
   std::lock_guard<std::mutex> lock(m_process->mutex);
   if (m_process->cancelled.load())
     throw std::runtime_error("GGUF_SERVE_CANCELLED");
   if (m_process->failed)
     throw std::runtime_error("GGUF_SERVE_POISONED");
-  if (tokens.empty())
+  if (m_process->incremental != (command != nullptr))
+    throw std::invalid_argument("GGUF_SERVE_PROTOCOL");
+  const auto clear = command != nullptr && std::strcmp(command, "clear") == 0;
+  if ((!clear && m_process->receivesResidual) != !residual.empty() ||
+      residual.size() > (1u << 24))
+    throw std::invalid_argument("GGUF_SERVE_RESIDUAL_COUNT");
+  if (tokens.empty() && !clear)
     throw std::runtime_error("GGUF_SERVE_TOKENS_EMPTY");
   if (tokens.size() > m_process->contextTokens)
     throw std::runtime_error("GGUF_SERVE_CONTEXT");
-  std::string line;
+  std::string line = command == nullptr ? "" : command;
+  bool first = true;
   for (const auto token : tokens) {
-    if (!line.empty()) line += ',';
+    if (!first) line += ',';
     line += std::to_string(token);
+    first = false;
   }
   line += '\n';
   const auto poison = [&] (const char* code) -> void {
@@ -312,18 +442,23 @@ GgufServeBackend::logits(const std::vector<std::int64_t>& tokens)
   };
   if (!waitFd(m_process->input, POLLOUT, m_process->timeoutMs))
     poison("GGUF_SERVE_TIMEOUT");
-  if (!writeAll(m_process->input, line.data(), line.size()))
+  if (!writeAll(m_process->input, line.data(), line.size(), m_process->timeoutMs) ||
+      !writeAll(m_process->input, reinterpret_cast<const char*>(residual.data()),
+                residual.size() * sizeof(float), m_process->timeoutMs))
     poison("GGUF_SERVE_WRITE");
   if (!waitFd(m_process->output, POLLIN, m_process->timeoutMs))
     poison("GGUF_SERVE_TIMEOUT");
   std::uint32_t count = 0;
-  if (!readExact(m_process->output, &count, sizeof(count)) ||
-      count == 0 || count > (1u << 24))
+  if (!readExact(m_process->output, &count, sizeof(count), m_process->timeoutMs) ||
+      (count == 0) != clear || count > (1u << 24))
     poison("GGUF_SERVE_COUNT");
+  if (clear)
+    return {};
   std::vector<float> result(count);
   if (!waitFd(m_process->output, POLLIN, m_process->timeoutMs))
     poison("GGUF_SERVE_TIMEOUT");
-  if (!readExact(m_process->output, result.data(), result.size() * sizeof(float)))
+  if (!readExact(m_process->output, result.data(), result.size() * sizeof(float),
+                 m_process->timeoutMs))
     poison("GGUF_SERVE_READ");
   return result;
 }
@@ -428,6 +563,9 @@ registerGgufServeBackend(RegistryNativeModelRunnerFactory& factory)
       auto gpuLayers = std::int32_t{0};
       auto contextTokens = std::uint32_t{2048};
       auto timeoutMs = std::uint32_t{0};
+      auto cpuMoe = false;
+      auto moeCacheMib = std::uint32_t{0};
+      auto moeCacheCpuSharePct = std::uint32_t{0};
       if (const auto entry = spec.metadata.find("gguf_timeout_ms");
           entry != spec.metadata.end())
         timeoutMs = static_cast<std::uint32_t>(std::stoul(entry->second));
@@ -440,6 +578,20 @@ registerGgufServeBackend(RegistryNativeModelRunnerFactory& factory)
       if (const auto entry = spec.metadata.find("gguf_gpu_layers");
           entry != spec.metadata.end())
         gpuLayers = static_cast<std::int32_t>(std::stol(entry->second));
+      if (const auto entry = spec.metadata.find("gguf_cpu_moe");
+          entry != spec.metadata.end())
+        cpuMoe = parseMoeFlag(entry->second);
+      if (const auto entry = spec.metadata.find("gguf_moe_cache_mib");
+          entry != spec.metadata.end())
+        moeCacheMib = parseMoeCacheMib(entry->second);
+      if (const auto entry = spec.metadata.find("gguf_moe_cache_cpu_share_pct");
+          entry != spec.metadata.end())
+        moeCacheCpuSharePct = parseMoeCacheCpuSharePct(entry->second);
+      if (moeCacheMib > 0 && (!cpuMoe || gpuLayers <= 0))
+        throw std::runtime_error("GGUF_SERVE_MOE_CACHE_UNSUPPORTED");
+      if (moeCacheCpuSharePct > 0 &&
+          (moeCacheMib == 0 || !cpuMoe || gpuLayers <= 0))
+        throw std::runtime_error("GGUF_SERVE_MOE_CACHE_CPU_SHARE_UNSUPPORTED");
       auto tokenInput = std::string{"input_ids"};
       auto logitsOutput = std::string{"logits"};
       if (const auto entry = spec.metadata.find("token_input");
@@ -449,7 +601,8 @@ registerGgufServeBackend(RegistryNativeModelRunnerFactory& factory)
           entry != spec.metadata.end())
         logitsOutput = entry->second;
       auto backend = std::make_shared<GgufServeBackend>(
-        runner->second, model->second, threads, gpuLayers, contextTokens, timeoutMs);
+        runner->second, model->second, threads, gpuLayers, contextTokens, timeoutMs,
+        cpuMoe, moeCacheMib, moeCacheCpuSharePct);
       return std::make_shared<GgufLogitsRunner>(std::move(backend),
                                                 tokenInput, logitsOutput);
     });

@@ -8,6 +8,29 @@
  *   g++ -std=c++17 -I<llama.cpp>/include -I<llama.cpp>/ggml/include runner.cpp \
  *       -L<llama.cpp>/build/bin -Wl,-rpath,<llama.cpp>/build/bin \
  *       -lllama -lggml -lggml-base -lggml-cpu -o ndnsf-di-gguf-runner
+ *
+ * `--cpu-moe` keeps every routed MoE expert tensor in host memory.
+ * `--moe-cache-mib N` enables the llama.cpp device cache for those experts and
+ * requires both `--cpu-moe` and a positive `-ngl` on a GPU build.
+ * `--moe-cache-cpu-share-pct P` computes P percent of those cache misses on the
+ * host CPU instead of uploading them. It requires the same conditions plus a
+ * non-zero `--moe-cache-mib`; the default 0 preserves older invocations.
+ *
+ * `--serve --serve-incremental` selects the child-only incremental protocol.
+ * Each input line is `reset <csv>` or `append <csv>`; the CSV of `append` is
+ * the new token suffix only. `reset` clears sequence 0 and decodes positions
+ * from 0; `append` requires a prior reset and decodes at the tracked next
+ * position. Both enforce the configured context and token-ID range. A
+ * successful request writes one uint32 vocabulary count followed by that many
+ * float logits. Any invalid or failed request exits without a success frame.
+ *
+ * `--stage-layer-begin B --stage-layer-end E` selects the experimental Qwen4
+ * trunk interval [B, E) and requires `--serve --serve-incremental` plus a
+ * stage-enabled llama.cpp build. After each token line, a stage with B > 0
+ * reads exactly tokens * n_embd_out F32 residuals with no count; a stage with
+ * B == 0 reads none. A non-final stage replies with a uint32 residual count
+ * followed by all residuals, while the final stage replies with the
+ * vocabulary count and logits. `clear` remains unchanged.
  */
 #include "llama.h"
 
@@ -30,10 +53,59 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 
 namespace {
+
+// The MoE cache is a device cache; keep the operator-supplied MiB value far
+// below any overflow while still allowing the largest practical host caches.
+constexpr std::uint32_t MAX_MOE_CACHE_MIB = 1U << 20; // 1 TiB
+
+// The CPU share is a percentage of cache misses; keep it a plain integer.
+constexpr std::uint32_t MAX_MOE_CACHE_CPU_SHARE_PCT = 100;
+
+// A stage response frame carries one uint32 float count followed by that many
+// F32 values. Keep the frames inside the parent's bounded tensor budget.
+constexpr std::uint32_t MAX_STAGE_FRAME_FLOATS = 1U << 24;
+
+std::uint32_t
+parseStageLayer(std::string_view text, std::string_view flag)
+{
+  std::uint32_t value = 0;
+  const auto end = text.data() + text.size();
+  const auto parsed = std::from_chars(text.data(), end, value);
+  if (parsed.ec != std::errc{} || parsed.ptr != end)
+    throw std::runtime_error("invalid " + std::string(flag));
+  return value;
+}
+
+std::uint32_t
+parseMoeCacheMib(std::string_view text)
+{
+  std::uint32_t value = 0;
+  const auto end = text.data() + text.size();
+  const auto parsed = std::from_chars(text.data(), end, value);
+  if (parsed.ec != std::errc{} || parsed.ptr != end || value > MAX_MOE_CACHE_MIB)
+    throw std::runtime_error("moe cache MiB must be an integer from 0 to " +
+                             std::to_string(MAX_MOE_CACHE_MIB));
+  return value;
+}
+
+std::uint32_t
+parseMoeCacheCpuSharePct(std::string_view text)
+{
+  std::uint32_t value = 0;
+  const auto end = text.data() + text.size();
+  const auto parsed = std::from_chars(text.data(), end, value);
+  if (parsed.ec != std::errc{} || parsed.ptr != end ||
+      value > MAX_MOE_CACHE_CPU_SHARE_PCT) {
+    throw std::runtime_error("moe cache CPU share must be an integer from 0 to " +
+                             std::to_string(MAX_MOE_CACHE_CPU_SHARE_PCT));
+  }
+  return value;
+}
 
 struct Options
 {
@@ -46,6 +118,15 @@ struct Options
   std::string oracleSourceRevision;
   int oracleCut = 0;
   bool serve = false;
+  bool serveIncremental = false;
+  bool stageLayerBeginSet = false;
+  bool stageLayerEndSet = false;
+  std::uint32_t stageLayerBegin = 0;
+  std::uint32_t stageLayerEnd = 0;
+  bool cpuMoe = false;
+  std::uint32_t moeCacheMib = 0;
+  std::uint32_t moeCacheCpuSharePct = 0;
+  std::int32_t cudaDevice = -1;
   int32_t maxTokens = 16;
   int32_t gpuLayers = 0;
   int32_t threads = 8;
@@ -80,6 +161,30 @@ parse(int argc, char** argv)
       }
     }
     else if (flag == "--serve") options.serve = true;
+    else if (flag == "--serve-incremental") options.serveIncremental = true;
+    else if (flag == "--stage-layer-begin") {
+      if (options.stageLayerBeginSet)
+        throw std::runtime_error("repeated --stage-layer-begin");
+      options.stageLayerBegin = parseStageLayer(value(), flag);
+      options.stageLayerBeginSet = true;
+    }
+    else if (flag == "--stage-layer-end") {
+      if (options.stageLayerEndSet)
+        throw std::runtime_error("repeated --stage-layer-end");
+      options.stageLayerEnd = parseStageLayer(value(), flag);
+      options.stageLayerEndSet = true;
+    }
+    else if (flag == "--cuda-device") {
+      const std::string_view device = value();
+      const auto end = device.data() + device.size();
+      const auto parsed = std::from_chars(device.data(), end, options.cudaDevice);
+      if (parsed.ec != std::errc{} || parsed.ptr != end || options.cudaDevice < 0)
+        throw std::runtime_error("invalid CUDA device");
+    }
+    else if (flag == "--cpu-moe") options.cpuMoe = true;
+    else if (flag == "--moe-cache-mib") options.moeCacheMib = parseMoeCacheMib(value());
+    else if (flag == "--moe-cache-cpu-share-pct")
+      options.moeCacheCpuSharePct = parseMoeCacheCpuSharePct(value());
     else if (flag == "-n" || flag == "--max-tokens") options.maxTokens = std::atoi(value());
     else if (flag == "-ngl" || flag == "--gpu-layers") options.gpuLayers = std::atoi(value());
     else if (flag == "-t" || flag == "--threads") options.threads = std::atoi(value());
@@ -91,6 +196,31 @@ parse(int argc, char** argv)
   if (options.maxTokens < 0 || options.gpuLayers < 0 || options.threads <= 0 ||
       options.context <= 0)
     throw std::runtime_error("invalid numeric option");
+  if (options.moeCacheMib > 0 && (!options.cpuMoe || options.gpuLayers == 0))
+    throw std::runtime_error("--moe-cache-mib requires --cpu-moe and GPU layers");
+  if (options.moeCacheCpuSharePct > 0 &&
+      (options.moeCacheMib == 0 || !options.cpuMoe || options.gpuLayers == 0)) {
+    throw std::runtime_error(
+      "--moe-cache-cpu-share-pct requires --moe-cache-mib, --cpu-moe and GPU layers");
+  }
+  if (options.serveIncremental && !options.serve)
+    throw std::runtime_error("--serve-incremental requires --serve");
+  if ((options.cudaDevice >= 0 && !options.serveIncremental) ||
+      (options.serveIncremental && (options.gpuLayers > 0) != (options.cudaDevice >= 0)))
+    throw std::runtime_error("incremental CUDA execution requires an explicit device and layers");
+  if (options.serveIncremental && options.context > (1 << 20))
+    throw std::runtime_error("incremental context exceeds supported limit");
+  if (options.stageLayerBeginSet != options.stageLayerEndSet)
+    throw std::runtime_error("--stage-layer-begin and --stage-layer-end must be supplied together");
+  if (options.stageLayerBeginSet) {
+#ifndef LLAMA_QWEN4_STAGE_EXPERIMENT
+    throw std::runtime_error("stage layer range requires a Qwen4 stage-enabled llama.cpp build");
+#endif
+    if (!options.serve || !options.serveIncremental)
+      throw std::runtime_error("stage layer range requires --serve --serve-incremental");
+    if (options.stageLayerBegin >= options.stageLayerEnd)
+      throw std::runtime_error("stage layer range must be non-empty");
+  }
   if (!options.oracleDirectory.empty()) {
     const auto isHex = [](std::string_view text) {
       return text.find_first_not_of("0123456789abcdef") == std::string_view::npos;
@@ -100,9 +230,11 @@ parse(int argc, char** argv)
         !isHex(std::string_view(options.oracleModelDigest).substr(7)) ||
         options.oracleSourceRevision.size() != 40 || !isHex(options.oracleSourceRevision) ||
         options.serve || options.gpuLayers != 0 || options.tokenList.empty() ||
+        options.cpuMoe || options.moeCacheMib != 0 ||
+        options.moeCacheCpuSharePct != 0 ||
         options.maxTokens < 1 || options.maxTokens > 32 || options.context > 512) {
       throw std::runtime_error("oracle requires a cut, pinned source, explicit tokens, CPU, "
-                               "1 to 32 generated tokens and context at most 512");
+                               "no MoE offload, 1 to 32 generated tokens and context at most 512");
     }
   }
   else if (options.oracleCut != 0 || !options.oracleModelDigest.empty() ||
@@ -117,6 +249,45 @@ struct BackendLifetime
   BackendLifetime() { llama_backend_init(); }
   ~BackendLifetime() { llama_backend_free(); }
 };
+
+bool
+hasGpuDevice()
+{
+  for (std::size_t index = 0; index < ggml_backend_dev_count(); ++index) {
+    const auto type = ggml_backend_dev_type(ggml_backend_dev_get(index));
+    if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU)
+      return true;
+  }
+  return false;
+}
+
+template<typename Params, typename = void>
+struct HasMoeCacheCpuShare : std::false_type
+{
+};
+
+template<typename Params>
+struct HasMoeCacheCpuShare<Params, std::void_t<
+  decltype(std::declval<Params&>().moe_cache_cpu_share)>> : std::true_type
+{
+};
+
+// Older llama.cpp SDKs expose moe_cache_size without moe_cache_cpu_share. Keep
+// the default zero path source-compatible and reject only an explicit non-zero
+// request. Params is a template parameter so the discarded member access is not
+// instantiated on such SDKs.
+template<typename Params>
+void
+applyMoeCacheCpuShare(Params& params, std::uint32_t percent)
+{
+  if constexpr (HasMoeCacheCpuShare<Params>::value) {
+    params.moe_cache_cpu_share = static_cast<float>(percent) / 100.0F;
+  }
+  else {
+    throw std::runtime_error(
+      "--moe-cache-cpu-share-pct is not supported by this llama.cpp SDK");
+  }
+}
 
 template<typename Range>
 void
@@ -481,6 +652,181 @@ appendJsonString(std::string& output, const std::string& text)
   output += '"';
 }
 
+struct StageServeConfig
+{
+  bool enabled = false;
+  bool receivesResiduals = false;
+  bool returnsResiduals = false;
+  std::uint32_t residualWidth = 0;
+};
+
+int
+decodeStage(llama_context* context, llama_batch batch, const float* residuals,
+            std::size_t residualCount)
+{
+#ifdef LLAMA_QWEN4_STAGE_EXPERIMENT
+  return llama_decode_qwen4_stage(context, batch, residuals, residualCount);
+#else
+  (void)context;
+  (void)batch;
+  (void)residuals;
+  (void)residualCount;
+  return -1;
+#endif
+}
+
+struct IncrementalServeState
+{
+  bool reset = false;
+  llama_pos nextPosition = 0;
+};
+
+std::vector<llama_token>
+parseIncrementalTokens(std::string_view csv, std::size_t maximumTokens,
+                       llama_token vocabularySize)
+{
+  std::vector<llama_token> tokens;
+  if (csv.empty())
+    throw std::runtime_error("incremental request has an empty token list");
+  std::size_t begin = 0;
+  while (true) {
+    const auto end = csv.find(',', begin);
+    const auto part = csv.substr(begin, end == std::string_view::npos
+                                         ? std::string_view::npos : end - begin);
+    if (part.empty() || part.find_first_not_of("0123456789") != std::string_view::npos)
+      throw std::runtime_error("incremental request has an invalid token id");
+    std::int64_t value = 0;
+    const auto parsed = std::from_chars(part.data(), part.data() + part.size(), value);
+    if (parsed.ec != std::errc{} || parsed.ptr != part.data() + part.size() ||
+        value >= vocabularySize) {
+      throw std::runtime_error("incremental request token id is out of range");
+    }
+    if (tokens.size() >= maximumTokens)
+      throw std::runtime_error("incremental request exceeds the configured context");
+    tokens.push_back(static_cast<llama_token>(value));
+    if (end == std::string_view::npos)
+      break;
+    begin = end + 1;
+  }
+  return tokens;
+}
+
+void
+serveIncrementally(llama_context* context, int32_t contextTokens, llama_token vocabularySize,
+                   const StageServeConfig& stage)
+{
+  if (contextTokens <= 0 || vocabularySize <= 0)
+    throw std::runtime_error("incremental serve requires a positive vocabulary and context");
+  const auto residualWidth = static_cast<std::size_t>(stage.residualWidth);
+  if (stage.enabled && residualWidth == 0)
+    throw std::runtime_error("stage serve requires a positive residual width");
+  auto* const memory = llama_get_memory(context);
+  if (memory == nullptr)
+    throw std::runtime_error("incremental serve has no memory");
+  const auto configured = static_cast<std::uint64_t>(contextTokens);
+  IncrementalServeState state;
+  if (std::fwrite("GGUF", 1, 4, stdout) != 4 || std::fflush(stdout) != 0)
+    throw std::runtime_error("incremental ready response write failed");
+  std::string line;
+  while (std::getline(std::cin, line)) {
+    if (line == "clear") {
+      llama_memory_clear(memory, true);
+      state = {};
+      const std::uint32_t count = 0;
+      if (std::fwrite(&count, sizeof(count), 1, stdout) != 1 || std::fflush(stdout) != 0)
+        throw std::runtime_error("incremental clear response write failed");
+      continue;
+    }
+    const auto separator = line.find(' ');
+    if (separator == std::string::npos)
+      throw std::runtime_error("incremental request has no command");
+    const std::string_view command(line.data(), separator);
+    const std::string_view csv(line.data() + separator + 1, line.size() - separator - 1);
+    std::vector<llama_token> tokens;
+    llama_pos position = 0;
+    if (command == "reset") {
+      tokens = parseIncrementalTokens(csv, static_cast<std::size_t>(contextTokens),
+                                      vocabularySize);
+    }
+    else if (command == "append") {
+      if (!state.reset)
+        throw std::runtime_error("incremental append requires reset");
+      if (state.nextPosition < 0 ||
+          static_cast<std::uint64_t>(state.nextPosition) > configured)
+        throw std::runtime_error("incremental state exceeds the configured context");
+      position = state.nextPosition;
+      const auto remaining = static_cast<std::size_t>(
+        configured - static_cast<std::uint64_t>(state.nextPosition));
+      tokens = parseIncrementalTokens(csv, remaining, vocabularySize);
+    }
+    else {
+      throw std::runtime_error("unknown incremental command");
+    }
+    if (command == "reset")
+      llama_memory_clear(memory, true);
+    std::vector<float> residualInput;
+    std::size_t residualCount = 0;
+    if (stage.enabled && tokens.size() > MAX_STAGE_FRAME_FLOATS / residualWidth)
+      throw std::runtime_error("stage residual exceeds the frame limit");
+    if (stage.receivesResiduals) {
+      residualCount = tokens.size() * residualWidth;
+      residualInput.resize(residualCount);
+      const auto bytes = static_cast<std::streamsize>(residualCount * sizeof(float));
+      std::cin.read(reinterpret_cast<char*>(residualInput.data()), bytes);
+      if (!std::cin || std::cin.gcount() != bytes)
+        throw std::runtime_error("stage residual input is truncated");
+      if (!std::all_of(residualInput.begin(), residualInput.end(),
+                       [](float value) { return std::isfinite(value); })) {
+        throw std::runtime_error("stage residual input is not finite");
+      }
+    }
+    auto batch = llama_batch_init(static_cast<int32_t>(tokens.size()), 0, 1);
+    for (std::size_t index = 0; index < tokens.size(); ++index) {
+      batch.token[index] = tokens[index];
+      batch.pos[index] = position + static_cast<llama_pos>(index);
+      batch.n_seq_id[index] = 1;
+      batch.seq_id[index][0] = 0;
+      batch.logits[index] = index + 1 == tokens.size();
+    }
+    batch.n_tokens = static_cast<int32_t>(tokens.size());
+    int status = -1;
+    if (stage.enabled)
+      status = decodeStage(context, batch, residualInput.empty() ? nullptr : residualInput.data(),
+                           residualCount);
+    else
+      status = llama_decode(context, batch);
+    llama_batch_free(batch);
+    if (status != 0)
+      throw std::runtime_error("incremental decode failed");
+    const auto* values = stage.returnsResiduals ? llama_get_embeddings_nextn(context) :
+                                                  llama_get_logits_ith(context, -1);
+    const auto count = stage.returnsResiduals ?
+      static_cast<std::uint32_t>(tokens.size() * residualWidth) :
+      static_cast<std::uint32_t>(vocabularySize);
+    if (values == nullptr || count == 0 || (stage.enabled && count > MAX_STAGE_FRAME_FLOATS))
+      throw std::runtime_error("incremental output has an invalid shape");
+    if (std::fwrite(&count, sizeof(count), 1, stdout) != 1 ||
+        std::fwrite(values, sizeof(float), count, stdout) != count || std::fflush(stdout) != 0) {
+      throw std::runtime_error("incremental response write failed");
+    }
+    state.reset = true;
+    state.nextPosition = position + static_cast<llama_pos>(tokens.size());
+  }
+}
+
+llama_model*
+loadRunnerModel(const Options& options, const llama_model_params& params)
+{
+  if (!options.stageLayerBeginSet)
+    return llama_model_load_from_file(options.model.c_str(), params);
+#ifdef LLAMA_QWEN4_STAGE_EXPERIMENT
+  return llama_model_load_qwen4_stage(options.model.c_str(), params,
+                                      options.stageLayerBegin, options.stageLayerEnd);
+#else
+  throw std::runtime_error("stage layer range requires a Qwen4 stage-enabled llama.cpp build");
+#endif
+}
+
 } // namespace
 
 int
@@ -491,14 +837,64 @@ main(int argc, char** argv)
     const bool captureOracle = !options.oracleDirectory.empty();
     OracleCapture capture(options);
     const BackendLifetime backend;
+    // The cache is device-resident: require an actual GPU/IGPU backend, not
+    // just a positive -ngl on a CPU-only build (CUDA on the target host).
+    if (options.moeCacheMib > 0 && !hasGpuDevice())
+      throw std::runtime_error("--moe-cache-mib requires a GPU backend");
+    if (options.moeCacheCpuSharePct > 0 && !hasGpuDevice())
+      throw std::runtime_error("--moe-cache-cpu-share-pct requires a GPU backend");
+    // Mirror llama.cpp's --cpu-moe: every routed expert tensor stays in host
+    // memory while the remaining layers follow -ngl.
+    const llama_model_tensor_buft_override cpuMoeOverride = {
+      "\\.ffn_(up|down|gate|gate_up)_(ch|)exps", ggml_backend_cpu_buffer_type()};
+    const llama_model_tensor_buft_override cpuMoeOverrides[] = {
+      cpuMoeOverride, {nullptr, nullptr}};
     auto modelParams = llama_model_default_params();
     modelParams.n_gpu_layers = options.gpuLayers;
+    ggml_backend_dev_t devices[] = {nullptr, nullptr};
+    if (options.serveIncremental) {
+      if (options.cudaDevice >= 0) {
+        const auto name = "CUDA" + std::to_string(options.cudaDevice);
+        for (std::size_t index = 0; index < ggml_backend_dev_count(); ++index) {
+          const auto device = ggml_backend_dev_get(index);
+          if (ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+              name == ggml_backend_dev_name(device)) {
+            devices[0] = device;
+            break;
+          }
+        }
+        if (devices[0] == nullptr)
+          throw std::runtime_error("requested CUDA device is unavailable");
+        modelParams.split_mode = LLAMA_SPLIT_MODE_NONE;
+        modelParams.main_gpu = 0;
+      }
+      modelParams.devices = devices;
+    }
+    if (options.cpuMoe)
+      modelParams.tensor_buft_overrides = cpuMoeOverrides;
     const auto modelOwner = std::unique_ptr<llama_model, decltype(&llama_model_free)>(
-      llama_model_load_from_file(options.model.c_str(), modelParams), llama_model_free);
+      loadRunnerModel(options, modelParams), llama_model_free);
     const auto* model = modelOwner.get();
     if (model == nullptr) {
       std::fprintf(stderr, "model load failed\n");
       return 2;
+    }
+    StageServeConfig stage;
+    if (options.stageLayerBeginSet) {
+      const auto layerCount = llama_model_n_layer(model);
+      if (layerCount <= 0 ||
+          options.stageLayerEnd > static_cast<std::uint32_t>(layerCount) ||
+          options.stageLayerBegin >= options.stageLayerEnd) {
+        throw std::runtime_error("stage layer range exceeds the loaded model");
+      }
+      const auto residualWidth = llama_model_n_embd_out(model);
+      if (residualWidth <= 0)
+        throw std::runtime_error("stage residual width is invalid");
+      stage.enabled = true;
+      stage.receivesResiduals = options.stageLayerBegin > 0;
+      stage.returnsResiduals =
+        options.stageLayerEnd < static_cast<std::uint32_t>(layerCount);
+      stage.residualWidth = static_cast<std::uint32_t>(residualWidth);
     }
     const auto* vocab = llama_model_get_vocab(model);
     const auto eos = llama_vocab_eos(vocab);
@@ -521,6 +917,14 @@ main(int argc, char** argv)
     contextParams.n_batch = static_cast<uint32_t>(options.context);
     contextParams.n_threads = options.threads;
     contextParams.n_threads_batch = options.threads;
+    if (options.moeCacheMib > 0) {
+      const auto bytes = static_cast<std::uint64_t>(options.moeCacheMib) * 1024U * 1024U;
+      if (bytes > std::numeric_limits<std::size_t>::max())
+        throw std::runtime_error("moe cache exceeds platform size_t");
+      contextParams.moe_cache_size = static_cast<std::size_t>(bytes);
+    }
+    if (options.moeCacheCpuSharePct > 0)
+      applyMoeCacheCpuShare(contextParams, options.moeCacheCpuSharePct);
     if (captureOracle) {
       contextParams.n_ubatch = contextParams.n_batch;
       contextParams.offload_kqv = false;
@@ -539,6 +943,10 @@ main(int argc, char** argv)
     if (options.serve) {
       const auto* vocabForServe = llama_model_get_vocab(model);
       const auto nVocabForServe = llama_vocab_n_tokens(vocabForServe);
+      if (options.serveIncremental) {
+        serveIncrementally(context, options.context, nVocabForServe, stage);
+        return 0;
+      }
       std::string line;
       while (std::getline(std::cin, line)) {
         if (line.empty()) continue;

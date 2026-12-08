@@ -161,18 +161,24 @@ def stage_model(destination, model, catalog, config, commands, env):
     return plan
 
 
-def prepare_actors(work, catalog, metadata, commands, env, fixture, staging):
-    from cryptography.hazmat.primitives.serialization import load_pem_public_key, Encoding, PublicFormat
+def generate_ed25519_keys(directory, name, env):
+    private, public = (directory / f"{name}-{suffix}.pem" for suffix in ("private", "public"))
+    invoke(["openssl", "genpkey", "-algorithm", "ED25519", "-out", private], env)
+    public.write_bytes(invoke(["openssl", "pkey", "-in", private, "-pubout"], env))
+    return private, public
 
+
+def prepare_actor_credentials(work, env, fixture, *, base=BASE, actors=ACTORS):
+    """Create isolated actor stores, trust roots and the grant-authority keys."""
     (work / "shared").mkdir()
     bootstrap = work / "bootstrap"
     (bootstrap / "home").mkdir(parents=True)
     boot = fixture["actor_environment"](env, bootstrap)
-    identities = [BASE + "/" + actor for actor in ACTORS]
+    identities = [base + "/" + actor for actor in actors]
     root_cert = fixture["provision_actor_identities"](work, boot, identities)
     trust = fixture["actor_trust_schema"](identities)
     environments = {}
-    for actor, identity in zip(ACTORS, identities):
+    for actor, identity in zip(actors, identities):
         directory = work / actor
         store = directory / "store"
         shutil.copytree(bootstrap, store)
@@ -189,17 +195,34 @@ def prepare_actors(work, catalog, metadata, commands, env, fixture, staging):
         env, work / "controller/store")
     environments["controller"]["NDNSF_CONTROLLER_GENERATION_STATE"] = str(controller_state)
     environments["authority"]["NDNSF_CONTROLLER_GENERATION_STATE"] = str(controller_state)
-
-    def keys(directory, name):
-        private, public = (directory / f"{name}-{suffix}.pem" for suffix in ("private", "public"))
-        invoke(["openssl", "genpkey", "-algorithm", "ED25519", "-out", private], env)
-        public.write_bytes(invoke(["openssl", "pkey", "-in", private, "-pubout"], env))
-        return private, public
-
-    authority_private, authority_public = keys(work / "authority", "authority")
-    requester_private, requester_public = keys(work / "user", "requester")
+    authority_private, authority_public = generate_ed25519_keys(
+        work / "authority", "authority", env)
+    requester_private, requester_public = generate_ed25519_keys(
+        work / "user", "requester", env)
     content = work / "authority/content.key"
     content.write_bytes(os.urandom(32))
+    return {"environments": environments, "identities": identities,
+            "rootCert": root_cert, "trust": trust,
+            "authorityPrivate": authority_private, "authorityPublic": authority_public,
+            "requesterPrivate": requester_private, "requesterPublic": requester_public,
+            "contentKey": content}
+
+
+def prepare_actors(work, catalog, metadata, commands, env, fixture, staging):
+    from cryptography.hazmat.primitives.serialization import load_pem_public_key, Encoding, PublicFormat
+
+    credentials = prepare_actor_credentials(work, env, fixture)
+    environments = credentials["environments"]
+    identity_list = credentials["identities"]
+    authority_private, authority_public = (credentials["authorityPrivate"],
+                                           credentials["authorityPublic"])
+    requester_private, requester_public = (credentials["requesterPrivate"],
+                                           credentials["requesterPublic"])
+    content = credentials["contentKey"]
+
+    def keys(directory, name):
+        return generate_ed25519_keys(directory, name, env)
+
     profile = catalog["recipe"]["artifact_profile_digest"]
     model_name = catalog["model"]["model_name"]
     manifest = metadata["ggufModelManifestDigest"]
@@ -279,7 +302,7 @@ def prepare_actors(work, catalog, metadata, commands, env, fixture, staging):
     commands_by_actor["controller"] = [commands["controller"], "--controller-prefix",
         BASE + "/controller", "--policy-file", policy, "--trust-schema",
         work / "controller/trust-schema.conf", "--ensure-identities",
-        ",".join(identities[1:]), "--no-serve-certificates", "--run-for-ms", "120000"]
+        ",".join(identity_list[1:]), "--no-serve-certificates", "--run-for-ms", "120000"]
     commands_by_actor["authority"] = [commands["authority"], "--config", authority_config]
 
     requester_config = work / "user/requester.json"
@@ -344,8 +367,12 @@ def check_live_cancellation(ndn, start, commands, config, model, output, work, r
     return request
 
 
-def run_network(args, output, work, commands, environments, invocations, config, model,
-                fixture, receipt, *, check_cancellation=False):
+def run_minindn_sessions(args, output, work, environments, receipt, *,
+                         topology=TOPOLOGY, base=BASE, actors=ACTORS, startup=(),
+                         rounds=(), extra_route_prefixes=(), wait_marker=None,
+                         cancel=None, verify=None, actor_cleanup_seconds=15,
+                         nfd_cleanup_seconds=5):
+    """Start NFD and the declared actors, run requester rounds, then drain cleanly."""
     from minindn.apps.app_manager import AppManager
     from minindn.apps.nfd import Nfd
     from minindn.helpers.nfdc import Nfdc
@@ -353,7 +380,7 @@ def run_network(args, output, work, commands, environments, invocations, config,
     from minindn.util import getPopen
 
     with tempfile.TemporaryDirectory(prefix="gguf-nfd-", dir="/tmp") as nfd_root:
-        ndn = Minindn(parser=args, topoFile=str(TOPOLOGY), workDir=nfd_root, controller=None)
+        ndn = Minindn(parser=args, topoFile=str(topology), workDir=nfd_root, controller=None)
         if Minindn.ndnSecurityDisabled:
             raise RuntimeError("MiniNDN requires real keychains")
         processes = {}
@@ -370,7 +397,7 @@ def run_network(args, output, work, commands, environments, invocations, config,
                 raise RuntimeError(f"{node.name}: {out}{err}")
 
         def start(actor, label, arguments):
-            node = ndn.net[ACTORS[actor]]
+            node = ndn.net[actors[actor]]
             env = dict(environments[actor], NDN_CLIENT_TRANSPORT="unix://" +
                        manager[node.name].sockFile)
             path = output / f"{label}.log"
@@ -405,7 +432,7 @@ def run_network(args, output, work, commands, environments, invocations, config,
                     if app.process.poll() is not None or time.monotonic() >= deadline:
                         raise RuntimeError("MiniNDN NFD socket unavailable on " + node.name)
                     time.sleep(0.025)
-                node_command(node, "nfdc", "strategy", "set", BASE,
+                node_command(node, "nfdc", "strategy", "set", base,
                              "/localhost/nfd/strategy/multicast")
                 faces = {}
                 for interface in node.intfList():
@@ -417,130 +444,162 @@ def run_network(args, output, work, commands, environments, invocations, config,
                     if str(face) == "-1":
                         raise RuntimeError(f"could not connect {node.name} to {peer.node.name}")
                     faces[peer.node.name] = str(face)
-                    node_command(node, "nfdc", "route", "add", BASE, str(face))
-                for actor, host in ACTORS.items():
+                for prefix in dict.fromkeys((base, *extra_route_prefixes)):
+                    for face in faces.values():
+                        node_command(node, "nfdc", "route", "add", prefix, face)
+                for actor, host in actors.items():
                     if host != node.name:
-                        node_command(node, "nfdc", "route", "add", BASE + "/" + actor,
+                        node_command(node, "nfdc", "route", "add", base + "/" + actor,
                                      faces[host] if host in faces else faces["router"])
-            for actor, marker in (("controller", "ServiceController started"),
-                                  ("authority", "NATIVE_GRANT_AUTHORITY_READY"),
-                                  ("provider", "NDNSF_DI_NATIVE_PROVIDER_READY"),
-                                  ("provider2", "NDNSF_DI_NATIVE_PROVIDER_READY")):
+            for actor, marker, command, timeout in startup:
                 receipt["boundary"] = f"{actor}-startup"
-                process, path = start(actor, actor, invocations[actor])
-                fixture["wait_marker"](process, path, marker, timeout=30)
-            cancelled_request = None
-            if check_cancellation:
+                process, path = start(actor, actor, command)
+                wait_marker(process, path, marker, timeout=timeout)
+            if cancel is not None:
                 receipt["boundary"] = "native-cancel"
-                cancelled_request = check_live_cancellation(
-                    ndn, start, commands, config, model, output, work, receipt)
-                del processes["cancelled"]
+                cancel(ndn, start, processes)
             receipt["rounds"] = []
-            oracle = json.loads((model / "oracle.json").read_bytes())
-            for name in ("first", "repeat"):
-                receipt["boundary"] = name
-                result_file = work / f"{name}.json"
+            for item in rounds:
+                label = item["label"]
+                receipt["boundary"] = label
                 started = time.monotonic()
-                process, path = start("user", name, [commands["requester"], "--config", config,
-                                      "--input", model / "input.bundle", "--output", result_file])
-                code = process.wait(timeout=40)
-                receipt["rounds"].append({"round": name, "exit": code,
-                                          "wallSeconds": time.monotonic() - started})
+                process, path = start("user", label, item["command"])
+                code = process.wait(timeout=item.get("timeout", 40))
+                row = {"round": label, "exit": code,
+                       "wallSeconds": time.monotonic() - started}
+                receipt["rounds"].append(row)
                 if code:
                     raise RuntimeError(f"requester exited {code}; see {path}")
-                final = json.loads(result_file.read_bytes())
-                if final.get("tokenIds") != oracle["tokenIds"]:
-                    raise RuntimeError(f"requester token oracle mismatch: {name}")
-                if "NATIVE_STREAM_ORACLE_PASS" not in path.read_text():
-                    raise RuntimeError(f"requester did not confirm token events: {name}")
+                if verify is not None:
+                    verify(row, process, path, item["result"])
         finally:
-            cleanup = [stop(label, child, 15) for label, child in reversed(list(processes.items()))]
+            cleanup = [stop(label, child, actor_cleanup_seconds)
+                       for label, child in reversed(list(processes.items()))]
             if manager is not None:
                 for app in manager:
                     label = f"nfd-{app.node.name}"
-                    cleanup.append(stop(label, app.process, 5))
+                    cleanup.append(stop(label, app.process, nfd_cleanup_seconds))
                     path = Path(app.logDir) / app.logFile
                     if path.is_file():
                         shutil.copyfile(path, output / f"{label}.log")
             receipt["cleanup"] = cleanup
             ndn.stop()
-        receipt["boundary"] = "actor-cleanup"
-        if any(row["forced"] or row["exit"] != 0 for row in receipt["cleanup"]):
-            raise RuntimeError("a native actor failed to drain and exit")
-        receipt["boundary"] = "protected-handoffs"
-        for row in receipt["rounds"]:
-            row.update(verify_handoffs(output, row["round"], len(oracle["tokenIds"])))
-        if len({row["requestId"] for row in receipt["rounds"]}) != len(receipt["rounds"]):
-            raise RuntimeError("request identity repeated across trials")
-        receipt["boundary"] = "gguf-work-statistics"
-        for actor, role in ROLES.items():
-            stats_file = work / actor / "stats.jsonl"
-            stats = [json.loads(line) for line in stats_file.read_text().splitlines()]
-            requests = {row["requestId"]: row for row in stats if row["type"] == "request"}
-            if cancelled_request is not None:
-                cancelled = requests.pop(cancelled_request, None)
-                if (not cancelled or cancelled["completionAdmitted"] or
-                        "CANCELLED_OR_EXPIRED" not in (cancelled.get("failureReason") or "")):
-                    raise RuntimeError(f"cancelled request reached completion or lacks a fence for {role}")
-            if set(requests) != {row["requestId"] for row in receipt["rounds"]}:
-                raise RuntimeError(f"missing request work statistics for {role}")
-            for request in requests.values():
-                work_stats = request["workStatistics"]
-                counts = work_stats["counts"]
-                layers = (0, 1) if role == "Stage0" else (2,)
-                if (not work_stats["complete"] or counts["gguf.routedWeightFilePayloadBytes"] <= 0
-                        or counts["gguf.hostToDeviceBytes"] != 0
-                        or counts["gguf.deviceToHostBytes"] != 0
-                        or work_stats["phases"]["gguf-stage"]["calls"] != len(oracle["tokenIds"])):
-                    raise RuntimeError(f"wrong CPU GGUF work statistics for {role}")
-                for layer in layers:
-                    name = f"gguf.layer.{layer}"
-                    if (counts[f"{name}.hostSliceHits"] <= 0 or counts[f"{name}.hostSliceMisses"] <= 0
-                            or counts[f"{name}.deviceTripletHits"] != 0
-                            or counts[f"{name}.deviceTripletMisses"] != 0):
-                        raise RuntimeError(f"wrong expert cache statistics for {role} layer {layer}")
-            shutil.copyfile(stats_file, output / (actor + "-statistics.jsonl"))
-        receipt["boundary"] = "committed-epoch-observations"
-        captures = {}
-        for actor, role in ROLES.items():
-            destination = output / (actor + "-epoch-capture")
-            shutil.copytree(work / actor / "stats.jsonl.kv-complete", destination)
-            if cancelled_request is not None:
-                for path in destination.glob("*.json"):
-                    record = json.loads(path.read_bytes())["record"]
-                    if record["requestId"] == cancelled_request:
-                        if record["inferenceEpoch"] != 0:
-                            raise RuntimeError(f"cancelled request committed a decode epoch for {role}")
-                        path.unlink()
-            files = sorted(destination.glob("*.json"))
-            if len(files) != len(receipt["rounds"]) * len(oracle["tokenIds"]):
-                raise RuntimeError(f"wrong committed-epoch capture count for {role}")
-            documents = [json.loads(path.read_bytes()) for path in files]
-            if any(doc["schema"] != "ndnsf-di-kv-complete-v1" or
-                   doc["provider"] != BASE + "/" + actor for doc in documents):
-                raise RuntimeError(f"unexpected capture identity for {role}")
-            captures[role] = destination
-            for doc in documents:
-                record = doc["record"]
-                row = next(row for row in receipt["rounds"] if row["requestId"] == record["requestId"])
-                field = "publishedDataName" if role == "Stage0" else "receivedDataName"
-                if record["gguf"][field] != row["activationDataNames"][record["inferenceEpoch"]]:
-                    raise RuntimeError("candidate record differs from the observed protected object")
-        policy, reference = prepare_oracle_comparison(output, oracle, receipt)
-        for row in receipt["rounds"]:
-            final = output / (row["round"] + ".final.json")
-            shutil.copyfile(work / (row["round"] + ".json"), final)
-            compared = json.loads(invoke([commands["compare"], policy, reference,
-                captures["Stage0"], captures["Stage1"], final, row["requestId"]],
-                environments["user"]))
-            if not compared["matched"] or compared["matchedEpochs"] != len(oracle["tokenIds"]):
-                raise RuntimeError("native candidate comparison missed an epoch")
-            row["validatedEpochCaptures"] = compared["matchedEpochs"]
-            row["comparisonPolicyDigest"] = compared["policyDigest"]
-        first = receipt["rounds"][0]
-        verify_oracle_rejections(commands["compare"], policy, reference, captures,
-                                 output / "first.final.json", first["requestId"],
-                                 environments["user"], work)
+
+
+def run_network(args, output, work, commands, environments, invocations, config, model,
+                fixture, receipt, *, check_cancellation=False):
+    oracle = json.loads((model / "oracle.json").read_bytes())
+
+    def verify_round(row, process, path, result_file):
+        del process
+        final = json.loads(result_file.read_bytes())
+        if final.get("tokenIds") != oracle["tokenIds"]:
+            raise RuntimeError(f"requester token oracle mismatch: {row['round']}")
+        if "NATIVE_STREAM_ORACLE_PASS" not in path.read_text():
+            raise RuntimeError(f"requester did not confirm token events: {row['round']}")
+
+    cancelled_request = None
+
+    def cancel(ndn, start, processes):
+        nonlocal cancelled_request
+        cancelled_request = check_live_cancellation(
+            ndn, start, commands, config, model, output, work, receipt)
+        del processes["cancelled"]
+
+    def round_command(name):
+        result = work / f"{name}.json"
+        return {"label": name, "result": result, "timeout": 40,
+                "command": [commands["requester"], "--config", config,
+                            "--input", model / "input.bundle", "--output", result]}
+
+    startup = [(actor, marker, invocations[actor], 30)
+               for actor, marker in (("controller", "ServiceController started"),
+                                     ("authority", "NATIVE_GRANT_AUTHORITY_READY"),
+                                     ("provider", "NDNSF_DI_NATIVE_PROVIDER_READY"),
+                                     ("provider2", "NDNSF_DI_NATIVE_PROVIDER_READY"))]
+    run_minindn_sessions(args, output, work, environments, receipt, topology=TOPOLOGY,
+                         base=BASE, actors=ACTORS, startup=startup,
+                         rounds=[round_command(name) for name in ("first", "repeat")],
+                         wait_marker=fixture["wait_marker"],
+                         cancel=cancel if check_cancellation else None,
+                         verify=verify_round)
+    receipt["boundary"] = "actor-cleanup"
+    if any(row["forced"] or row["exit"] != 0 for row in receipt["cleanup"]):
+        raise RuntimeError("a native actor failed to drain and exit")
+    receipt["boundary"] = "protected-handoffs"
+    for row in receipt["rounds"]:
+        row.update(verify_handoffs(output, row["round"], len(oracle["tokenIds"])))
+    if len({row["requestId"] for row in receipt["rounds"]}) != len(receipt["rounds"]):
+        raise RuntimeError("request identity repeated across trials")
+    receipt["boundary"] = "gguf-work-statistics"
+    for actor, role in ROLES.items():
+        stats_file = work / actor / "stats.jsonl"
+        stats = [json.loads(line) for line in stats_file.read_text().splitlines()]
+        requests = {row["requestId"]: row for row in stats if row["type"] == "request"}
+        if cancelled_request is not None:
+            cancelled = requests.pop(cancelled_request, None)
+            if (not cancelled or cancelled["completionAdmitted"] or
+                    "CANCELLED_OR_EXPIRED" not in (cancelled.get("failureReason") or "")):
+                raise RuntimeError(f"cancelled request reached completion or lacks a fence for {role}")
+        if set(requests) != {row["requestId"] for row in receipt["rounds"]}:
+            raise RuntimeError(f"missing request work statistics for {role}")
+        for request in requests.values():
+            work_stats = request["workStatistics"]
+            counts = work_stats["counts"]
+            layers = (0, 1) if role == "Stage0" else (2,)
+            if (not work_stats["complete"] or counts["gguf.routedWeightFilePayloadBytes"] <= 0
+                    or counts["gguf.hostToDeviceBytes"] != 0
+                    or counts["gguf.deviceToHostBytes"] != 0
+                    or work_stats["phases"]["gguf-stage"]["calls"] != len(oracle["tokenIds"])):
+                raise RuntimeError(f"wrong CPU GGUF work statistics for {role}")
+            for layer in layers:
+                name = f"gguf.layer.{layer}"
+                if (counts[f"{name}.hostSliceHits"] <= 0 or counts[f"{name}.hostSliceMisses"] <= 0
+                        or counts[f"{name}.deviceTripletHits"] != 0
+                        or counts[f"{name}.deviceTripletMisses"] != 0):
+                    raise RuntimeError(f"wrong expert cache statistics for {role} layer {layer}")
+        shutil.copyfile(stats_file, output / (actor + "-statistics.jsonl"))
+    receipt["boundary"] = "committed-epoch-observations"
+    captures = {}
+    for actor, role in ROLES.items():
+        destination = output / (actor + "-epoch-capture")
+        shutil.copytree(work / actor / "stats.jsonl.kv-complete", destination)
+        if cancelled_request is not None:
+            for path in destination.glob("*.json"):
+                record = json.loads(path.read_bytes())["record"]
+                if record["requestId"] == cancelled_request:
+                    if record["inferenceEpoch"] != 0:
+                        raise RuntimeError(f"cancelled request committed a decode epoch for {role}")
+                    path.unlink()
+        files = sorted(destination.glob("*.json"))
+        if len(files) != len(receipt["rounds"]) * len(oracle["tokenIds"]):
+            raise RuntimeError(f"wrong committed-epoch capture count for {role}")
+        documents = [json.loads(path.read_bytes()) for path in files]
+        if any(doc["schema"] != "ndnsf-di-kv-complete-v1" or
+               doc["provider"] != BASE + "/" + actor for doc in documents):
+            raise RuntimeError(f"unexpected capture identity for {role}")
+        captures[role] = destination
+        for doc in documents:
+            record = doc["record"]
+            row = next(row for row in receipt["rounds"] if row["requestId"] == record["requestId"])
+            field = "publishedDataName" if role == "Stage0" else "receivedDataName"
+            if record["gguf"][field] != row["activationDataNames"][record["inferenceEpoch"]]:
+                raise RuntimeError("candidate record differs from the observed protected object")
+    policy, reference = prepare_oracle_comparison(output, oracle, receipt)
+    for row in receipt["rounds"]:
+        final = output / (row["round"] + ".final.json")
+        shutil.copyfile(work / (row["round"] + ".json"), final)
+        compared = json.loads(invoke([commands["compare"], policy, reference,
+            captures["Stage0"], captures["Stage1"], final, row["requestId"]],
+            environments["user"]))
+        if not compared["matched"] or compared["matchedEpochs"] != len(oracle["tokenIds"]):
+            raise RuntimeError("native candidate comparison missed an epoch")
+        row["validatedEpochCaptures"] = compared["matchedEpochs"]
+        row["comparisonPolicyDigest"] = compared["policyDigest"]
+    first = receipt["rounds"][0]
+    verify_oracle_rejections(commands["compare"], policy, reference, captures,
+                             output / "first.final.json", first["requestId"],
+                             environments["user"], work)
 
 
 def prepare_oracle_comparison(output, oracle, receipt):

@@ -27,6 +27,7 @@ struct NativeGgufPipelineDeployment
   std::filesystem::path shardDirectory;
   std::string cpuLimits;
   std::string cudaLimits;
+  std::map<std::string, std::string> runnerOptions;
 };
 
 std::map<std::string, NativeGgufPipelineDeployment>

@@ -25,6 +25,8 @@ enum class RunnerKind
   LlamaServer,
   Unknown,
   NativeGgufCuda,
+  GgufFolderCpu,
+  GgufFolderCuda,
 };
 
 std::string toString(RunnerKind kind);
@@ -78,9 +80,11 @@ struct ExecutionEvidence
   canDeferDependencyInputWarmup() const
   {
     return ((runnerKind == RunnerKind::OnnxRuntimeCpu ||
-             runnerKind == RunnerKind::NativeGgufCpu) && deviceKind == "cpu") ||
+             runnerKind == RunnerKind::NativeGgufCpu ||
+             runnerKind == RunnerKind::GgufFolderCpu) && deviceKind == "cpu") ||
            ((runnerKind == RunnerKind::OnnxRuntimeCuda ||
-             runnerKind == RunnerKind::NativeGgufCuda) && deviceKind == "cuda");
+             runnerKind == RunnerKind::NativeGgufCuda ||
+             runnerKind == RunnerKind::GgufFolderCuda) && deviceKind == "cuda");
   }
   bool
   warmupReady() const

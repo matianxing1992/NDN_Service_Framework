@@ -1,12 +1,14 @@
 #include "gguf-cpu-stage-runner.hpp"
 
 #include "deepseek-v41-gguf-catalog.hpp"
+#include "deepseek-v41-gguf-logits-runner.hpp"
 #include "deepseek-v41-gguf.hpp"
 #include "gguf-cpu-stage.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeModelRunner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-generation-feedback.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 
 #include <algorithm>
@@ -98,6 +100,70 @@ readValues(const NamedTensorView& tensor, TensorElementType type,
   return values;
 }
 
+std::uint32_t
+folderOption(const NativeModelRunnerSpec& spec, const char* field,
+             std::uint32_t defaultValue, std::uint32_t maximum)
+{
+  const auto item = spec.metadata.find(field);
+  if (item == spec.metadata.end())
+    return defaultValue;
+  const auto& text = item->second;
+  std::uint32_t value = 0;
+  const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+  if (error != std::errc{} || end != text.data() + text.size() || value > maximum)
+    throw std::invalid_argument(std::string("DI_GGUF_FOLDER_RUNNER_OPTION: ") + field);
+  return value;
+}
+
+std::unique_ptr<GgufServeBackend>
+makeFolderBackend(const NativeModelRunnerSpec& spec, std::uint32_t contextTokens, bool cuda)
+{
+  const auto& role = *spec.ggufPipelineMaterials->contract;
+  const auto& shards = spec.ggufPipelineMaterials->shards;
+  if (shards.empty() || contextTokens == 0 ||
+      (role.layerBegin != 0 && role.backendAbi != GGUF_FOLDER_RANGE_ABI) ||
+      (cuda ? role.deviceSet.size() != 1 : !role.deviceSet.empty()))
+    throw std::invalid_argument("DI_GGUF_FOLDER_RUNNER_MATERIAL");
+  std::int32_t device = -1;
+  if (cuda) {
+    const auto& name = role.deviceSet.front();
+    if (name.rfind("cuda:", 0) != 0)
+      throw std::invalid_argument("DI_GGUF_FOLDER_RUNNER_DEVICE");
+    const auto [end, error] =
+      std::from_chars(name.data() + 5, name.data() + name.size(), device);
+    if (error != std::errc{} || end != name.data() + name.size() || device < 0 ||
+        std::to_string(device) != name.substr(5))
+      throw std::invalid_argument("DI_GGUF_FOLDER_RUNNER_DEVICE");
+  }
+  const auto defaultGpuLayers = role.backendAbi == GGUF_FOLDER_RANGE_ABI ? 4096 :
+                                static_cast<std::uint32_t>(role.layerEnd);
+  const auto layers = folderOption(spec, "gguf_gpu_layers", cuda ? defaultGpuLayers : 0, 4096);
+  bool cpuMoe = cuda;
+  if (const auto field = spec.metadata.find("gguf_cpu_moe"); field != spec.metadata.end()) {
+    if (field->second != "true" && field->second != "false" &&
+        field->second != "1" && field->second != "0")
+      throw std::invalid_argument("DI_GGUF_FOLDER_RUNNER_OPTION: gguf_cpu_moe");
+    cpuMoe = field->second == "true" || field->second == "1";
+  }
+  const auto cache = folderOption(spec, "gguf_moe_cache_mib", 0, 1024 * 1024);
+  const auto cacheCpuSharePct = folderOption(
+    spec, "gguf_moe_cache_cpu_share_pct", 0, GGUF_MOE_CACHE_CPU_SHARE_PCT_LIMIT);
+  if ((layers > 0) != cuda || cache > role.requiredDeviceMemoryMb)
+    throw std::invalid_argument("DI_GGUF_FOLDER_RUNNER_DEVICE_BUDGET");
+  if (cacheCpuSharePct > 0 && (!cuda || !cpuMoe || cache == 0))
+    throw std::invalid_argument(
+      "DI_GGUF_FOLDER_RUNNER_OPTION: gguf_moe_cache_cpu_share_pct");
+  std::optional<GgufServeStageRange> range;
+  if (role.backendAbi == GGUF_FOLDER_RANGE_ABI)
+    range = GgufServeStageRange{static_cast<std::uint32_t>(role.layerBegin),
+                                static_cast<std::uint32_t>(role.layerEnd)};
+  return std::make_unique<GgufServeBackend>(
+    spec.metadata.at("gguf_runner"), shards.front().path, folderOption(spec, "gguf_threads", 4, 256),
+    static_cast<std::int32_t>(layers), contextTokens,
+    folderOption(spec, "gguf_timeout_ms", 180000, 1800000), cpuMoe, cache,
+    cacheCpuSharePct, true, device, range);
+}
+
 template<typename T>
 NamedTensorView
 view(std::string name, TensorElementType type, std::vector<std::int64_t> shape,
@@ -115,11 +181,17 @@ public:
     : m_role(spec.ggufPipelineMaterials->contract)
     , m_lifetime(spec.lifetime)
     , m_protectedResidentUse(spec.protectedResidentUse)
-    , m_limits(readLimits(spec))
-    , m_stage(std::make_unique<GgufCpuStage>(spec.ggufPipelineMaterials, m_limits,
-        cuda ? makeCudaExpertBackend(spec, *m_role) : GgufExpertBackend{}))
+    , m_limits(isGgufFolderBackend(spec.backend) ? GgufCpuStageLimits{} : readLimits(spec))
+    , m_contextTokens(isGgufFolderBackend(spec.backend) ?
+        folderOption(spec, "gguf_context_tokens", 0, 1 << 20) : m_limits.contextTokens)
+    , m_stage(isGgufFolderBackend(spec.backend) ? nullptr :
+        std::make_unique<GgufCpuStage>(spec.ggufPipelineMaterials, m_limits,
+          cuda ? makeCudaExpertBackend(spec, *m_role) : GgufExpertBackend{}))
+    , m_folder(isGgufFolderBackend(spec.backend) ? makeFolderBackend(spec, m_contextTokens, cuda)
+                                               : nullptr)
     , m_evidence(executionEvidenceFromRunnerSpec(spec,
-        cuda ? RunnerKind::NativeGgufCuda : RunnerKind::NativeGgufCpu,
+        m_folder ? (cuda ? RunnerKind::GgufFolderCuda : RunnerKind::GgufFolderCpu) :
+                   (cuda ? RunnerKind::NativeGgufCuda : RunnerKind::NativeGgufCpu),
         m_role->backendAbi, cuda ? "cuda" : "cpu",
         cuda ? m_role->deviceSet.front().substr(5) : "0"))
     , m_statePort(ggufPipelineStatePorts(m_role->layerBegin).first.name)
@@ -140,7 +212,7 @@ public:
     std::lock_guard<std::mutex> lock(m_mutex);
     if (ctx.executionGuard)
       ctx.executionGuard();
-    if (!m_stage || !ctx.streamingStateExecution || !ctx.generationLineage ||
+    if ((!m_stage && !m_folder) || !ctx.streamingStateExecution || !ctx.generationLineage ||
         ctx.role != m_role->selectedRole || ctx.sessionId.empty() ||
         ctx.providerBootId != m_evidence->providerBootId) {
       throw std::invalid_argument("GGUF_CPU_RUNNER_CONTEXT");
@@ -151,7 +223,7 @@ public:
     if (lineage.planDigest != m_evidence->planDigest || lineage.requestId != ctx.requestId ||
         lineage.attemptEpoch != ctx.attemptEpoch || lineage.inferenceEpoch != ctx.inferenceEpoch ||
         count == 0 || count > lineage.logicalPrefixTokenCount ||
-        lineage.logicalPrefixTokenCount > m_limits.contextTokens) {
+        lineage.logicalPrefixTokenCount > m_contextTokens) {
       throw std::invalid_argument("GGUF_CPU_RUNNER_LINEAGE");
     }
     const auto begin = lineage.logicalPrefixTokenCount - count;
@@ -186,7 +258,8 @@ public:
         throw std::invalid_argument("GGUF_CPU_RUNNER_MISSING_INPUT: " + name);
       return found->second;
     };
-    if (inputs.size() != (m_role->layerBegin == 0 ? 1 : 4))
+    const std::size_t inputCount = m_role->layerBegin == 0 ? 1 : m_folder ? 3 : 4;
+    if (inputs.size() != inputCount)
       throw std::invalid_argument("GGUF_CPU_RUNNER_INPUT_COUNT");
 
     const auto ids = readValues<std::int64_t>(need("input_ids" + inputSuffix),
@@ -209,8 +282,10 @@ public:
       const auto hiddenName = "h." + std::to_string(m_role->layerBegin);
       boundary.hidden = readValues<float>(need(hiddenName), TensorElementType::Float32,
         {count, 4, fixedWidth(m_role->expectedInputs, hiddenName)});
-      boundary.preMix = readValues<float>(need("pre_mix" + inputSuffix),
-                                          TensorElementType::Float32, {count, 4});
+      if (!m_folder) {
+        boundary.preMix = readValues<float>(need("pre_mix" + inputSuffix),
+                                            TensorElementType::Float32, {count, 4});
+      }
     }
 
     auto next = std::make_unique<GenerationState>();
@@ -228,12 +303,37 @@ public:
     std::map<std::string, TensorBundle> outputs;
     NativeWorkScope work(ctx.workStatistics, "gguf-stage", NativeWorkKind::BACKEND,
                          ctx.inferenceEpoch);
-    m_stage->run(begin, tokens, std::move(boundary), ctx.executionGuard,
-      [&](const GgufCpuStageResult& result) {
-        auto output = packOutput(result, ids, begin);
-        const auto scope = output.name;
-        outputs.emplace(scope, std::move(output));
-      }, ctx.observeBackendTensor, ctx.workStatistics.get());
+    if (m_folder) {
+      try {
+        const auto values = m_folder->advance(ids, begin == 0, boundary.hidden);
+        if (ctx.executionGuard)
+          ctx.executionGuard();
+        if (m_final) {
+          const auto width = fixedWidth(m_role->expectedOutputs, "logits");
+          if (values.size() != static_cast<std::size_t>(width))
+            throw std::invalid_argument("DI_GGUF_FOLDER_LOGITS_SIZE");
+          outputs.emplace("logits", makeEncodedTensorBundleViews("logits",
+            {view("logits", TensorElementType::Float32, {1, 1, width}, values)}));
+        }
+        else {
+          auto output = packBoundary(values, {}, ids, begin);
+          const auto scope = output.name;
+          outputs.emplace(scope, std::move(output));
+        }
+      }
+      catch (...) {
+        m_folder->cancel();
+        throw;
+      }
+    }
+    else {
+      m_stage->run(begin, tokens, std::move(boundary), ctx.executionGuard,
+        [&](const GgufCpuStageResult& result) {
+          auto output = packOutput(result, ids, begin);
+          const auto scope = output.name;
+          outputs.emplace(scope, std::move(output));
+        }, ctx.observeBackendTensor, ctx.workStatistics.get());
+    }
     work.finish();
     m_state = std::move(next);
     m_lastExecution.swap(evidence);
@@ -276,6 +376,15 @@ public:
       m_state.reset();
       m_stage.reset();
       m_lastExecution.reset();
+      if (m_folder) {
+        try {
+          m_folder->clear();
+        }
+        catch (...) {
+          m_folder->cancel();
+          m_folder.reset();
+        }
+      }
     }
   }
 
@@ -343,24 +452,38 @@ private:
       return makeEncodedTensorBundleViews("logits",
         {view("logits", TensorElementType::Float32, {1, count, width}, result.logits)});
     }
+    return packBoundary(result.boundary.hidden, result.boundary.preMix, ids, begin);
+  }
+
+  TensorBundle
+  packBoundary(const std::vector<float>& hidden, const std::vector<float>& preMix,
+               const std::vector<std::int64_t>& ids, std::uint32_t begin) const
+  {
+    const auto count = static_cast<std::int64_t>(ids.size());
     const auto cut = std::to_string(m_role->layerEnd);
     const auto hiddenName = "h." + cut;
     const auto width = fixedWidth(m_role->expectedOutputs, hiddenName);
+    if (m_folder && hidden.size() != static_cast<std::size_t>(count * 4 * width))
+      throw std::invalid_argument("DI_GGUF_FOLDER_RESIDUAL_SIZE");
     std::vector<std::int64_t> positions(ids.size());
     for (std::size_t i = 0; i < positions.size(); ++i)
       positions[i] = static_cast<std::int64_t>(begin) + static_cast<std::int64_t>(i);
-    return makeEncodedTensorBundleViews("gguf-stage-" + cut, {
-      view(hiddenName, TensorElementType::Float32, {count, 4, width}, result.boundary.hidden),
-      view("pre_mix." + cut, TensorElementType::Float32, {count, 4}, result.boundary.preMix),
-      view("position_ids." + cut, TensorElementType::Int64, {count}, positions),
-      view("input_ids." + cut, TensorElementType::Int64, {1, count}, ids)});
+    std::vector<NamedTensorView> tensors{
+      view(hiddenName, TensorElementType::Float32, {count, 4, width}, hidden)};
+    if (!m_folder)
+      tensors.push_back(view("pre_mix." + cut, TensorElementType::Float32, {count, 4}, preMix));
+    tensors.push_back(view("position_ids." + cut, TensorElementType::Int64, {count}, positions));
+    tensors.push_back(view("input_ids." + cut, TensorElementType::Int64, {1, count}, ids));
+    return makeEncodedTensorBundleViews("gguf-stage-" + cut, tensors);
   }
 
   std::shared_ptr<const NativeSelectionRoleV3> m_role;
   std::shared_ptr<const void> m_lifetime;
   std::shared_ptr<const void> m_protectedResidentUse;
   GgufCpuStageLimits m_limits;
+  std::uint32_t m_contextTokens;
   std::unique_ptr<GgufCpuStage> m_stage;
+  std::unique_ptr<GgufServeBackend> m_folder;
   std::optional<ExecutionEvidence> m_evidence;
   std::string m_statePort;
   bool m_final;
@@ -370,14 +493,18 @@ private:
 };
 
 std::shared_ptr<NativeModelRunner>
-makeStageRunner(const NativeModelRunnerSpec& spec, bool cuda)
+makeStageRunner(const NativeModelRunnerSpec& spec, bool cuda, bool folder = false)
 {
   const auto& materials = spec.ggufPipelineMaterials;
-  const auto* backend = cuda ? GGUF_CUDA_STAGE_BACKEND : GGUF_CPU_STAGE_BACKEND;
-  const auto* abi = cuda ? GGUF_CUDA_STAGE_ABI : GGUF_CPU_STAGE_ABI;
+  const auto* backend = folder ? (cuda ? GGUF_FOLDER_CUDA_BACKEND : GGUF_FOLDER_CPU_BACKEND) :
+    (cuda ? GGUF_CUDA_STAGE_BACKEND : GGUF_CPU_STAGE_BACKEND);
+  const std::string_view abi = materials && materials->contract ?
+    std::string_view(materials->contract->backendAbi) : std::string_view{};
+  const bool supportedAbi = folder ? abi == GGUF_FOLDER_WHOLE_ABI || abi == GGUF_FOLDER_RANGE_ABI :
+    abi == (cuda ? GGUF_CUDA_STAGE_ABI : GGUF_CPU_STAGE_ABI);
   if (spec.kind != "gguf" || !spec.path.empty() || !materials || !materials->contract ||
       materials->contract->selectedRole != spec.role || materials->contract->backend != backend ||
-      materials->contract->backendAbi != abi || (!cuda && !materials->contract->deviceSet.empty())) {
+      !supportedAbi || (!cuda && !materials->contract->deviceSet.empty())) {
     throw std::invalid_argument(cuda ? "GGUF_CUDA_RUNNER_MATERIAL" : "GGUF_CPU_RUNNER_MATERIAL");
   }
   const auto& role = *materials->contract;
@@ -405,6 +532,12 @@ registerGgufStageBackends(RegistryNativeModelRunnerFactory& factory)
   });
   factory.registerBackend(GGUF_CUDA_STAGE_BACKEND, [](const NativeModelRunnerSpec& spec) {
     return makeStageRunner(spec, true);
+  });
+  factory.registerBackend(GGUF_FOLDER_CPU_BACKEND, [](const NativeModelRunnerSpec& spec) {
+    return makeStageRunner(spec, false, true);
+  });
+  factory.registerBackend(GGUF_FOLDER_CUDA_BACKEND, [](const NativeModelRunnerSpec& spec) {
+    return makeStageRunner(spec, true, true);
   });
 }
 

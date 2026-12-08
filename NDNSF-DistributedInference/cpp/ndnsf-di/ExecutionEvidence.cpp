@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ExecutionEvidence.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeModelRunner.hpp"
 
 #include <boost/property_tree/json_parser.hpp>
@@ -23,6 +24,8 @@ bool isRealRunner(RunnerKind kind)
   return kind == RunnerKind::OnnxRuntimeCpu ||
          kind == RunnerKind::NativeGgufCpu ||
          kind == RunnerKind::NativeGgufCuda ||
+         kind == RunnerKind::GgufFolderCpu ||
+         kind == RunnerKind::GgufFolderCuda ||
          kind == RunnerKind::OnnxRuntimeCuda ||
          kind == RunnerKind::Transformers ||
          kind == RunnerKind::LlamaServer;
@@ -100,6 +103,8 @@ std::string toString(RunnerKind kind)
     case RunnerKind::OnnxRuntimeCuda: return "onnxruntime-cuda";
     case RunnerKind::NativeGgufCpu: return "deepseek-v41-gguf-cpu";
     case RunnerKind::NativeGgufCuda: return "deepseek-v41-gguf-cuda";
+    case RunnerKind::GgufFolderCpu: return GGUF_FOLDER_CPU_BACKEND;
+    case RunnerKind::GgufFolderCuda: return GGUF_FOLDER_CUDA_BACKEND;
     case RunnerKind::NativeYoloPostprocess: return "native-yolo-postprocess";
     case RunnerKind::Transformers: return "transformers";
     case RunnerKind::LlamaServer: return "llama-server";
@@ -116,6 +121,8 @@ RunnerKind runnerKindFromString(const std::string& value)
   if (value == "onnxruntime-cuda") return RunnerKind::OnnxRuntimeCuda;
   if (value == "deepseek-v41-gguf-cpu") return RunnerKind::NativeGgufCpu;
   if (value == "deepseek-v41-gguf-cuda") return RunnerKind::NativeGgufCuda;
+  if (value == GGUF_FOLDER_CPU_BACKEND) return RunnerKind::GgufFolderCpu;
+  if (value == GGUF_FOLDER_CUDA_BACKEND) return RunnerKind::GgufFolderCuda;
   if (value == "native-yolo-postprocess") return RunnerKind::NativeYoloPostprocess;
   if (value == "transformers") return RunnerKind::Transformers;
   if (value == "llama-server") return RunnerKind::LlamaServer;
@@ -153,7 +160,8 @@ void ExecutionEvidence::validate() const
   if (runnerKind == RunnerKind::Unknown || realCompute != isRealRunner(runnerKind)) {
     throw std::invalid_argument("execution evidence real-compute classification mismatch");
   }
-  if ((runnerKind == RunnerKind::OnnxRuntimeCuda || runnerKind == RunnerKind::NativeGgufCuda) &&
+  if ((runnerKind == RunnerKind::OnnxRuntimeCuda || runnerKind == RunnerKind::NativeGgufCuda ||
+       runnerKind == RunnerKind::GgufFolderCuda) &&
       deviceId.empty()) {
     throw std::invalid_argument("CUDA execution evidence missing device id");
   }

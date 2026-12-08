@@ -3,6 +3,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalPreparationCatalog.hpp"
 #include <cstddef>
 #include <optional>
+#include <string_view>
 #include <map>
 #include <utility>
 
@@ -130,6 +131,7 @@ private:
 struct NativeRequestCatalog
 {
   static constexpr char LOCAL_GGUF_SPLITTER[] = "DEEPSEEK_V41_GGUF";
+  static bool isLocalGgufSplitter(std::string_view kind);
   static bool usesLocalGguf(const NativeJson& configuration);
 
   NativeInspectedModel model;

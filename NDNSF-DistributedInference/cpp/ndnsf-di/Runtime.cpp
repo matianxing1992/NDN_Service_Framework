@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/Runtime.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-catalog.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxRecipeAssembler.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-model.hpp"
@@ -466,7 +467,10 @@ FrozenConfig freezeConfig(const std::filesystem::path& path,
         source.contains("file") || source.contains("initializer_file"))
       throw DiError("INVALID_RUNTIME_CONFIGURATION", "local", "catalog",
                     "local GGUF requires source mode and the pinned metadata paths");
-    for (const auto* field : {"gguf_material_index", "gguf_role_index", "gguf_metadata_directory"}) {
+    const auto folder = catalog.at("splitter").at("kind") == GGUF_FOLDER_SPLITTER;
+    const auto paths = folder ? std::vector<const char*>{"gguf_folder"} :
+      std::vector<const char*>{"gguf_material_index", "gguf_role_index", "gguf_metadata_directory"};
+    for (const auto* field : paths) {
       if (!std::filesystem::path(requiredString(source, field)).is_absolute())
         throw DiError("INVALID_RUNTIME_CONFIGURATION", "local", "catalog",
                       std::string("local GGUF path must be absolute: ") + field);

@@ -142,6 +142,8 @@ struct DeepSeekV41GenerationFacts
   std::string positionInputPolicy;
   /** Maximum context (prefill plus generated) the frozen graph can advance. */
   std::uint64_t maxContextTokens = 0;
+  /** Optional digest of the external decoder paired with the frozen token vocabulary. */
+  std::string tokenizerDigest;
 };
 
 

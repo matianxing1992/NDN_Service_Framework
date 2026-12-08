@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxAssemblyWorker.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-kv-restore.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-source-transform.hpp"
@@ -743,11 +744,15 @@ validateSelectionRoleFields(const NativeSelectionRoleV3& role,
   const bool completeNativeIdentity = isSha256Digest(role.modelManifestDigest) &&
     isSha256Digest(role.artifactProfileDigest) && isSha256Digest(role.graphDigest) &&
     isSha256Digest(role.adapterDescriptorDigest);
-  const bool ggufBackend = role.backend == "deepseek-v41-gguf-cpu" ||
+  const bool ggufFolder = isGgufFolderBackend(role.backend);
+  const bool ggufBackend = ggufFolder || role.backend == "deepseek-v41-gguf-cpu" ||
                            role.backend == "deepseek-v41-gguf-cuda";
   if (ggufBackend || !role.ggufMaterialIndexDigest.empty()) {
     if (!isSha256Digest(role.ggufMaterialIndexDigest) || !completeNativeIdentity ||
-        role.adapterId != "deepseek-v41" || role.roleKind != "PIPELINE_RANGE" ||
+        role.adapterId != (ggufFolder ? GGUF_FOLDER_ADAPTER : "deepseek-v41") ||
+        role.roleKind != "PIPELINE_RANGE" ||
+        (ggufFolder && role.backendAbi != GGUF_FOLDER_RANGE_ABI &&
+         (role.backendAbi != GGUF_FOLDER_WHOLE_ABI || role.layerBegin != 0)) ||
         role.rank != 0 || role.tensorParallelDegree != 0 || role.tensorParallelRank != 0 ||
         !ggufBackend ||
         role.backendAbi.empty() || role.expectedInputs.empty() || role.expectedOutputs.empty() ||

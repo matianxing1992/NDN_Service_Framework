@@ -1918,6 +1918,8 @@ validateDeepSeekV41GenerationRequest(const DeepSeekV41GenerationFacts& facts,
   if (generation.tokenInputName != facts.tokenInputName)
     failGeneration("request token input '" + generation.tokenInputName +
                    "' differs from the frozen '" + facts.tokenInputName + "'");
+  if (!facts.tokenizerDigest.empty() && generation.tokenizerDigest != facts.tokenizerDigest)
+    failGeneration("request tokenizer differs from the frozen decoder");
   if (!generation.positionInputPolicy.empty())
     failGeneration("request position policy '" + generation.positionInputPolicy +
                    "' rewrites the frozen graph-internal cursor convention");

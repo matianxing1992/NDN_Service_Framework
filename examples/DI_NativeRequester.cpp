@@ -1186,8 +1186,8 @@ run(int argc, char** argv, bool& drainFailed)
   const bool localWanCache = wanConfig && !modelInput &&
     config.get<bool>("cache_compatibility.enabled", false) &&
     !config.get<std::string>("cache_compatibility.source_directory", "").empty();
-  const bool localGguf = config.get<std::string>("catalog.splitter.kind", "") ==
-    NativeRequestCatalog::LOCAL_GGUF_SPLITTER;
+  const bool localGguf = NativeRequestCatalog::isLocalGgufSplitter(
+    config.get<std::string>("catalog.splitter.kind", ""));
   const auto modelInputMode = modelInput
     ? modelInput->get<std::string>("mode", "") : std::string("source");
   // A local-cache preparation run keeps source-mode model inspection but writes

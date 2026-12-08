@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-catalog.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-model.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
@@ -1539,14 +1540,15 @@ NativePlannedRequest planNativeRequestImpl(
   ports.placementIdentity.validate();
   if (!ports.enumerate || !ports.proposeRoles)
     throw std::invalid_argument("native strategy ports are incomplete");
-  const bool ggufGeneration = model.descriptor.adapterId == "deepseek-v41" &&
-                              model.descriptor.modelFormat == "gguf";
+  const bool ggufGeneration = model.descriptor.modelFormat == "gguf" &&
+    (model.descriptor.adapterId == "deepseek-v41" ||
+     model.descriptor.adapterId == GGUF_FOLDER_ADAPTER);
   if (ggufGeneration && (!options.generation || !options.generation->enabled || !options.stream)) {
     throw std::invalid_argument("DI_GGUF_REQUIRES_STREAMING_GENERATION");
   }
   // The prepared model owns the token, position and context contract. Check
   // it before the Planner admits any offers or allocates a grant.
-  if (model.descriptor.adapterId == "deepseek-v41" && options.generation &&
+  if ((ggufGeneration || model.descriptor.adapterId == "deepseek-v41") && options.generation &&
       options.generation->enabled) {
     if (ggufGeneration) {
       const auto& generation = *options.generation;

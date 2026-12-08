@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPreparation.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-backend-variant.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanSealer.hpp"
@@ -96,7 +97,8 @@ bool sameModel(const NativeModelDescriptor& a, const NativeModelDescriptor& b)
 
 bool isGgufPipelineModel(const NativeModelDescriptor& model)
 {
-  return model.adapterId == "deepseek-v41" && model.modelFormat == "gguf";
+  return model.modelFormat == "gguf" &&
+         (model.adapterId == "deepseek-v41" || model.adapterId == GGUF_FOLDER_ADAPTER);
 }
 
 NativeJson publicationRoot(const NativeArtifactBinding& artifacts)

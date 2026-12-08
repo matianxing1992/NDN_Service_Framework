@@ -26,6 +26,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeServiceManifest.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-generation-feedback.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 
 #include <sstream>
@@ -112,6 +113,153 @@ errorCode(const std::filesystem::path& path)
 }
 
 BOOST_AUTO_TEST_SUITE(Spec273DeepSeekGguf)
+
+BOOST_AUTO_TEST_CASE(PreparedGgufFolderPreservesSplitNamesAndRejectsChangedPayload)
+{
+  TempDirectory temp;
+  const auto source = temp.path("download");
+  std::filesystem::create_directory(source);
+  const auto makeSplit = [](bool first) {
+    Bytes bytes;
+    bytes.raw("GGUF");
+    bytes.u32(3);
+    bytes.u64(1);
+    bytes.u64(first ? 8 : 2);
+    bytes.string("split.no");
+    bytes.scalar(2, first ? 0 : 1);
+    bytes.string("split.count");
+    bytes.scalar(2, 2);
+    if (first) {
+      bytes.string("general.architecture");
+      bytes.u32(8);
+      bytes.string("qwen4exp");
+      bytes.string("qwen4exp.block_count");
+      bytes.scalar(4, 3);
+      bytes.string("qwen4exp.nextn_predict_layers");
+      bytes.scalar(4, 1);
+      bytes.string("qwen4exp.context_length");
+      bytes.scalar(4, 32);
+      bytes.string("qwen4exp.hyper_connection.count");
+      bytes.scalar(4, 4);
+      bytes.string("tokenizer.ggml.eos_token_id");
+      bytes.scalar(4, 1);
+    }
+    bytes.string(first ? "token_embd.weight" : "per_layer_token_embd.weight");
+    bytes.u32(2);
+    bytes.u64(2);
+    bytes.u64(4);
+    bytes.u32(0);
+    bytes.u64(0);
+    bytes.value.resize((bytes.value.size() + 31) / 32 * 32 + 8 * sizeof(float));
+    return bytes.value;
+  };
+  const std::string first = "model-00001-of-00002.gguf";
+  const std::string second = "model-00002-of-00002.gguf";
+  writeFile(source / first, makeSplit(true));
+  writeFile(source / second, makeSplit(false));
+  NativeJson manifest{{"schema", GGUF_FOLDER_SCHEMA}, {"architecture", "qwen4exp"},
+                      {"tokenizerDigest", nativePlanningDigest("folder-tokenizer")},
+                      {"shards", NativeJson::array()}};
+  for (const auto& name : {first, second}) {
+    manifest["shards"].push_back({{"file", name}, {"bytes", std::filesystem::file_size(source / name)},
+                                  {"digest", nativeGgufShardSha256(source / name)}});
+  }
+  const auto manifestPath = temp.path("manifest.json");
+  std::ofstream(manifestPath) << manifest;
+  const auto handle = prepareNativeGgufFolder(manifestPath, source, temp.path("cache"));
+  const auto pin = handle.at("entryId").get<std::string>();
+  const auto entry = std::filesystem::path(handle.at("directory").get<std::string>());
+  const auto opened = openNativeGgufFolder(entry, pin, 4096, true);
+  BOOST_REQUIRE_EQUAL(opened.shards.size(), 2);
+  BOOST_CHECK_EQUAL(opened.layerCount, 2);
+  BOOST_CHECK_EQUAL(opened.vocabSize, 4);
+  BOOST_CHECK_EQUAL(opened.shards.front().path, (entry / first).string());
+  BOOST_CHECK(std::filesystem::equivalent(entry / second, source / second));
+  BOOST_CHECK(prepareNativeGgufFolder(manifestPath, source, temp.path("cache")) == handle);
+  const auto graph = nativePlanningDigest(nativeCanonicalJson(NativeJson{
+    {"schema", "ndnsf-di-gguf-folder-graph-v1"}, {"manifest", pin}}));
+  auto model = fixture::completeModel({"fixture-gguf-folder", pin,
+    nativePlanningDigest("folder-identity"), graph, "gguf", "float32", GGUF_FOLDER_ADAPTER, "1"});
+  model.adapter.backends = {GGUF_FOLDER_CPU_BACKEND};
+  const NativeRoleResourceRequirement resource{{GGUF_FOLDER_CPU_BACKEND}, 1, 0, 0, 0, 0, 1.0};
+  const NativeJson catalog{{"schema", "ndnsf-di-native-request-catalog-v1"},
+    {"input_format", "OPAQUE"}, {"max_payload_bytes", 4096},
+    {"model", nativeParseJson(model.canonicalJson())},
+    {"splitter", {{"kind", GGUF_FOLDER_SPLITTER}, {"roles", {"Whole"}},
+      {"resources_by_role", {{"Whole", nativeParseJson(resource.canonicalJson())}}}}},
+    {"source", {{"data_name", "/requester/model/folder/v=1"}, {"digest", pin},
+      {"model_manifest_digest", pin}, {"canonical_graph_digest", graph},
+      {"gguf_folder", entry.string()}}},
+    {"recipe", {{"artifact_profile_digest", nativePlanningDigest("folder-profile")},
+      {"backend_abi", "ndnsf-di-gguf-llama-folder-v1"}, {"quantization", "fixture"},
+      {"protection_epoch", "protected-v1"}, {"context_tokens", std::uint64_t{16}}}}};
+  const NativeAssemblyControl control{std::chrono::steady_clock::now() + std::chrono::seconds(10),
+                                      [] {}, 4096, 4096};
+  const auto prepared = NativeRequestCatalog::load(nativeCanonicalJson(catalog), {}, control);
+  const auto& candidate = prepared.planningCache->candidates.at(0);
+  BOOST_CHECK(candidate.candidate.executionPlan.dependencies.empty());
+  NativeSelectionProjectionV3 projection;
+  projection.assembly = candidate.roles.at(0);
+  projection.canonicalArtifactName = "/requester/model/folder/v=1";
+  projection.generationContract.enabled = true;
+  projection.generationContract.tokenizerDigest =
+    manifest.at("tokenizerDigest").get<std::string>();
+  NativeModelRunnerSpec declared;
+  declared.role = "Whole";
+  declared.kind = "gguf";
+  declared.backend = GGUF_FOLDER_CPU_BACKEND;
+  declared.metadata = {{"ggufBackendAbi", projection.assembly.backendAbi},
+    {"ggufModelManifestDigest", pin}, {"ggufMaterialIndexDigest", pin},
+    {"ggufShardDirectory", entry.string()}, {"gguf_runner", "/installed/bin/gguf-runner"},
+    {"gguf_context_tokens", "16"}, {"gguf_moe_cache_cpu_share_pct", "25"}};
+  const auto onnx = []() -> NativeModelRunnerSpec { throw std::logic_error("unexpected ONNX"); };
+  const auto deployments = nativeGgufPipelineDeployments({{"Whole", declared}});
+  const auto local = prepareMaintainedNativeRole(projection, onnx, deployments);
+  BOOST_REQUIRE(local.ggufPipelineMaterials);
+  BOOST_CHECK(!validateNativePreparedRunnerSpec(projection, local));
+  BOOST_CHECK_EQUAL(local.metadata.at("gguf_moe_cache_cpu_share_pct"), "25");
+  BOOST_CHECK_EQUAL(local.ggufPipelineMaterials->shards.size(), 2);
+  auto splitCatalog = catalog;
+  splitCatalog["splitter"]["roles"] = {"Front", "Back"};
+  splitCatalog["splitter"]["cuts"] = {std::uint64_t{1}};
+  const auto resourceJson = nativeParseJson(resource.canonicalJson());
+  splitCatalog["splitter"]["resources_by_role"] = {{"Front", resourceJson},
+                                                   {"Back", resourceJson}};
+  splitCatalog["recipe"]["backend_abi"] = GGUF_FOLDER_RANGE_ABI;
+  const auto pp = NativeRequestCatalog::load(nativeCanonicalJson(splitCatalog), {}, control);
+  const auto& splitCandidate = pp.planningCache->candidates.at(0);
+  BOOST_REQUIRE_EQUAL(splitCandidate.roles.size(), 2);
+  const auto& front = splitCandidate.roles[0];
+  const auto& back = splitCandidate.roles[1];
+  BOOST_CHECK_EQUAL(front.layerEnd, 1);
+  BOOST_CHECK_EQUAL(back.layerBegin, 1);
+  BOOST_CHECK_EQUAL(back.layerEnd, 2);
+  BOOST_CHECK_NE(front.artifactDigest, back.artifactDigest);
+  BOOST_REQUIRE_EQUAL(splitCandidate.candidate.executionPlan.dependencies.size(), 1);
+  const auto& dependency = splitCandidate.candidate.executionPlan.dependencies[0];
+  BOOST_CHECK_EQUAL(dependency.objectNameTemplate,
+    "{producerProvider}/NDNSF/DI/GgufFolder/Pipeline/"
+    "{sessionId}/{producerRole}/{keyScope}/{sequence}");
+  BOOST_CHECK(dependency.tensors == (std::vector<std::string>{"h.1", "position_ids.1", "input_ids.1"}));
+  auto brokenSplit = splitCatalog;
+  brokenSplit["splitter"]["cuts"] = {std::uint64_t{2}};
+  BOOST_CHECK_THROW(NativeRequestCatalog::load(nativeCanonicalJson(brokenSplit), {}, control),
+                    std::invalid_argument);
+  auto wrongTokenizer = projection;
+  wrongTokenizer.generationContract.tokenizerDigest = nativePlanningDigest("other-tokenizer");
+  BOOST_CHECK_EXCEPTION(prepareMaintainedNativeRole(wrongTokenizer, onnx, deployments),
+    std::invalid_argument, [](const auto& error) {
+      return std::string(error.what()) == "DI_GGUF_FOLDER_ROLE_BINDING";
+    });
+  {
+    std::fstream changed(entry / second, std::ios::binary | std::ios::in | std::ios::out);
+    changed.seekp(-1, std::ios::end);
+    changed.put('x');
+    BOOST_REQUIRE(changed.good());
+  }
+  BOOST_CHECK_EXCEPTION(openNativeGgufFolder(entry, pin, 4096, true), std::invalid_argument,
+    [](const auto& error) { return std::string(error.what()) == "DI_GGUF_FOLDER_SHARD_DIGEST"; });
+}
 
 BOOST_AUTO_TEST_CASE(IndexValidatesTypesShapesOffsetsAndMetadata)
 {
@@ -2278,6 +2426,135 @@ BOOST_AUTO_TEST_CASE(ServeBackendRegistersInTheFactory)
   bundle.expectedBytes = bundle.payload.size();
   context.inputsByScope["tokens"] = bundle;
   BOOST_CHECK_EQUAL(runner->run(context).count("logits"), 1u);
+}
+
+BOOST_AUTO_TEST_CASE(ServeBackendMapsOffloadMetadataToArguments)
+{
+  TempDirectory directory;
+  const auto modelPath = directory.path("fake.gguf");
+  writeFile(modelPath, makeShard({kGate}));
+  const auto serverPath = directory.path("argument-server.py");
+  const auto argumentsPath = std::filesystem::path(serverPath.string() + ".args");
+  {
+    std::ofstream script(serverPath);
+    BOOST_REQUIRE(script);
+    script << "#!/usr/bin/env python3\n"
+              "import struct, sys\n"
+              "with open(sys.argv[0] + '.args', 'w') as output:\n"
+              "    output.write('\\n'.join(sys.argv[1:]))\n"
+              "for line in sys.stdin:\n"
+              "    if not line.strip(): continue\n"
+              "    sys.stdout.buffer.write(struct.pack('<I', 3))\n"
+              "    sys.stdout.buffer.write(struct.pack('<3f', 1.0, 2.0, 3.0))\n"
+              "    sys.stdout.buffer.flush()\n";
+  }
+  std::filesystem::permissions(serverPath, std::filesystem::perms::owner_exec |
+    std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+    std::filesystem::perm_options::add);
+  RegistryNativeModelRunnerFactory factory;
+  registerGgufServeBackend(factory);
+  NamedTensor input;
+  input.name = "input_ids";
+  input.elementType = TensorElementType::Int64;
+  input.shape = {2};
+  input.payload.resize(2 * sizeof(std::int64_t));
+  const std::int64_t tokens[] = {1, 2};
+  std::memcpy(input.payload.data(), tokens, sizeof(tokens));
+  RoleExecutionContext context;
+  TensorBundle bundle;
+  bundle.name = "input_ids";
+  bundle.payload = encodeTensorBundle({input});
+  bundle.expectedBytes = bundle.payload.size();
+  context.inputsByScope["tokens"] = bundle;
+  const auto execute = [&](const NativeModelRunnerSpec& spec) {
+    const auto runner = factory.create(spec);
+    BOOST_REQUIRE(runner != nullptr);
+    BOOST_CHECK_EQUAL(runner->run(context).count("logits"), 1u);
+    std::ifstream argumentsFile(argumentsPath);
+    BOOST_REQUIRE(argumentsFile);
+    std::vector<std::string> arguments;
+    std::string line;
+    while (std::getline(argumentsFile, line))
+      arguments.push_back(line);
+    std::filesystem::remove(argumentsPath);
+    return arguments;
+  };
+  NativeModelRunnerSpec spec;
+  spec.backend = "gguf-llama-serve";
+  spec.metadata = {{"gguf_runner", serverPath.string()},
+                   {"gguf_model", modelPath.string()},
+                   {"gguf_threads", "1"},
+                   {"gguf_gpu_layers", "0"},
+                   {"gguf_context", "8"}};
+  bool plainCpuMoe = false;
+  bool plainCache = false;
+  bool plainCpuShare = false;
+  for (const auto& argument : execute(spec)) {
+    if (argument == "--cpu-moe") plainCpuMoe = true;
+    if (argument == "--moe-cache-mib") plainCache = true;
+    if (argument == "--moe-cache-cpu-share-pct") plainCpuShare = true;
+  }
+  BOOST_CHECK(!plainCpuMoe);
+  BOOST_CHECK(!plainCache);
+  BOOST_CHECK(!plainCpuShare);
+
+  spec.metadata["gguf_gpu_layers"] = "1";
+  spec.metadata["gguf_cpu_moe"] = "true";
+  spec.metadata["gguf_moe_cache_mib"] = "64";
+  bool offloadCpuMoe = false;
+  bool offloadCache = false;
+  bool offloadCpuShare = false;
+  const auto offloadArguments = execute(spec);
+  for (std::size_t index = 0; index < offloadArguments.size(); ++index) {
+    if (offloadArguments[index] == "--cpu-moe") offloadCpuMoe = true;
+    if (offloadArguments[index] == "--moe-cache-mib") {
+      offloadCache = true;
+      BOOST_REQUIRE(index + 1 < offloadArguments.size());
+      BOOST_CHECK_EQUAL(offloadArguments[index + 1], "64");
+    }
+    if (offloadArguments[index] == "--moe-cache-cpu-share-pct")
+      offloadCpuShare = true;
+  }
+  BOOST_CHECK(offloadCpuMoe);
+  BOOST_CHECK(offloadCache);
+  BOOST_CHECK(!offloadCpuShare);
+
+  spec.metadata["gguf_moe_cache_cpu_share_pct"] = "25";
+  bool shareArgument = false;
+  const auto shareArguments = execute(spec);
+  for (std::size_t index = 0; index < shareArguments.size(); ++index) {
+    if (shareArguments[index] == "--moe-cache-cpu-share-pct") {
+      shareArgument = true;
+      BOOST_REQUIRE(index + 1 < shareArguments.size());
+      BOOST_CHECK_EQUAL(shareArguments[index + 1], "25");
+    }
+  }
+  BOOST_CHECK(shareArgument);
+
+  auto invalidRange = spec;
+  invalidRange.metadata["gguf_moe_cache_cpu_share_pct"] = "101";
+  BOOST_CHECK_EXCEPTION(factory.create(invalidRange), std::runtime_error,
+    [](const auto& error) {
+      return std::string(error.what()) == "GGUF_SERVE_MOE_CACHE_CPU_SHARE_INVALID";
+    });
+
+  auto missingCache = spec;
+  missingCache.metadata.erase("gguf_moe_cache_mib");
+  BOOST_CHECK_EXCEPTION(factory.create(missingCache), std::runtime_error,
+    [](const auto& error) {
+      return std::string(error.what()) == "GGUF_SERVE_MOE_CACHE_CPU_SHARE_UNSUPPORTED";
+    });
+
+  BOOST_CHECK_EXCEPTION(
+    GgufServeBackend(serverPath.string(), modelPath.string(), 1, 1, 8, 0, true, 0, 10),
+    std::invalid_argument, [](const auto& error) {
+      return std::string(error.what()) == "GGUF_SERVE_MOE_CACHE_CPU_SHARE_ARGUMENT";
+    });
+  BOOST_CHECK_EXCEPTION(
+    GgufServeBackend(serverPath.string(), modelPath.string(), 1, 1, 8, 0, true, 64, 101),
+    std::invalid_argument, [](const auto& error) {
+      return std::string(error.what()) == "GGUF_SERVE_MOE_CACHE_CPU_SHARE_ARGUMENT";
+    });
 }
 
 BOOST_AUTO_TEST_CASE(ServeBackendBoundsContextAndSurvivesSiblingDestruction)

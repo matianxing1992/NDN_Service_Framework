@@ -8,6 +8,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/yolo/NativeYoloMergeRunner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-io.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-entry-runner.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-whole-region-entry.hpp"
 
@@ -42,8 +43,9 @@ nativeGgufPipelineDeployments(const std::map<std::string, NativeModelRunnerSpec>
 {
   std::map<std::string, NativeGgufPipelineDeployment> deployments;
   for (const auto& [role, spec] : specs) {
+    const auto folder = isGgufFolderBackend(spec.backend);
     if (spec.backend != deepseek::GGUF_CPU_STAGE_BACKEND &&
-        spec.backend != deepseek::GGUF_CUDA_STAGE_BACKEND)
+        spec.backend != deepseek::GGUF_CUDA_STAGE_BACKEND && !folder)
       continue;
     const auto field = [&](const char* key) -> const std::string& {
       const auto value = spec.metadata.find(key);
@@ -53,7 +55,18 @@ nativeGgufPipelineDeployments(const std::map<std::string, NativeModelRunnerSpec>
     };
     NativeGgufPipelineDeployment value{spec.backend, field("ggufBackendAbi"),
       field("ggufModelManifestDigest"), field("ggufMaterialIndexDigest"),
-      field("ggufMaterialIndex"), field("ggufRoleIndex"), field("ggufShardDirectory"), {}, {}};
+      folder ? std::string{} : field("ggufMaterialIndex"),
+      folder ? std::string{} : field("ggufRoleIndex"), field("ggufShardDirectory"), {}, {}, {}};
+    if (folder) {
+      value.runnerOptions.emplace("gguf_runner", field("gguf_runner"));
+      value.runnerOptions.emplace("gguf_context_tokens", field("gguf_context_tokens"));
+      for (const auto* key : {"gguf_threads", "gguf_gpu_layers", "gguf_cpu_moe",
+                              "gguf_moe_cache_mib", "gguf_moe_cache_cpu_share_pct",
+                              "gguf_timeout_ms"}) {
+        if (const auto actual = spec.metadata.find(key); actual != spec.metadata.end())
+          value.runnerOptions.insert(*actual);
+      }
+    }
     if (spec.backend == deepseek::GGUF_CUDA_STAGE_BACKEND) {
       value.cpuLimits = field(deepseek::GGUF_CPU_LIMITS_METADATA);
       value.cudaLimits = field(deepseek::GGUF_CUDA_LIMITS_METADATA);
@@ -69,8 +82,9 @@ nativeGgufPipelineDeployments(const std::map<std::string, NativeModelRunnerSpec>
         });
     };
     if (spec.kind != "gguf" || !spec.path.empty() || !isDigest(value.modelManifestDigest) ||
-        !isDigest(value.materialIndexDigest) || !value.materialIndex.is_absolute() ||
-        !value.roleIndex.is_absolute() || !value.shardDirectory.is_absolute()) {
+        !isDigest(value.materialIndexDigest) || !value.shardDirectory.is_absolute() ||
+        (!folder && (!value.materialIndex.is_absolute() || !value.roleIndex.is_absolute())) ||
+        (folder && !std::filesystem::path(value.runnerOptions.at("gguf_runner")).is_absolute())) {
       throw std::invalid_argument("DI_GGUF_DEPLOYMENT_INVALID: " + role);
     }
     deployments.emplace(role, std::move(value));
@@ -105,8 +119,23 @@ prepareMaintainedNativeRole(const NativeSelectionProjectionV3& projection,
   }
   if (requireActive)
     requireActive();
-  auto shards = deepseek::nativeOpenGgufPipelineRoleMaterial(deployment.materialIndex,
-    deployment.roleIndex, deployment.materialIndexDigest, deployment.shardDirectory, role);
+  std::vector<deepseek::GgufShardIndex> shards;
+  if (isGgufFolderBackend(role.backend)) {
+    auto folder = openNativeGgufFolder(deployment.shardDirectory, role.ggufMaterialIndexDigest,
+                                      role.maxSourceBytes, true, requireActive);
+    const bool whole = role.layerBegin == 0 && role.layerEnd == folder.layerCount;
+    if (role.backendAbi != (whole ? GGUF_FOLDER_WHOLE_ABI : GGUF_FOLDER_RANGE_ABI) ||
+        role.artifactDigest != nativeGgufFolderRangeDigest(folder, role.layerBegin, role.layerEnd) ||
+        role.maxSourceBytes != folder.sourceBytes ||
+        !projection.generationContract.enabled ||
+        projection.generationContract.tokenizerDigest != folder.tokenizerDigest)
+      throw std::invalid_argument("DI_GGUF_FOLDER_ROLE_BINDING");
+    shards = std::move(folder.shards);
+  }
+  else {
+    shards = deepseek::nativeOpenGgufPipelineRoleMaterial(deployment.materialIndex,
+      deployment.roleIndex, deployment.materialIndexDigest, deployment.shardDirectory, role);
+  }
   auto remaining = role.maxSourceBytes;
   for (const auto& shard : shards) {
     if (shard.fileSize > remaining)
@@ -119,6 +148,7 @@ prepareMaintainedNativeRole(const NativeSelectionProjectionV3& projection,
   spec.role = role.selectedRole;
   spec.kind = "gguf";
   spec.backend = role.backend;
+  spec.metadata = deployment.runnerOptions;
   if (!deployment.cpuLimits.empty())
     spec.metadata[deepseek::GGUF_CPU_LIMITS_METADATA] = deployment.cpuLimits;
   if (!deployment.cudaLimits.empty())

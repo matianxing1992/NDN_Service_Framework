@@ -6,6 +6,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/Runtime.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/RuntimeTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/model-repository-publication.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-preparation.hpp"
 
 #include "ndnsf-distributed-repo/ArtifactTypes.hpp"
@@ -501,12 +502,18 @@ ModelPreparationCache::reserveMemory(const PreparationSpec& spec,
     addSize(reservation, 2 * nativeStoredCatalogReadLimit(spec.catalogConfigurationJson.size()));
   }
   else {
-    addSize(reservation, static_cast<std::size_t>(spec.maxSourceBytes));
-    // Reserve a second source allowance for the initializer or local GGUF
-    // metadata parsing copies.
-    addSize(reservation, static_cast<std::size_t>(spec.maxSourceBytes));
-    if (!NativeRequestCatalog::usesLocalGguf(nativeParseJson(spec.catalogConfigurationJson)))
-      addSize(reservation, static_cast<std::size_t>(spec.maxAssembledBytes));
+    const auto configuration = nativeParseJson(spec.catalogConfigurationJson);
+    const auto split = configuration.find("splitter");
+    if (split != configuration.end() && split->is_object() &&
+        split->value("kind", NativeJson{}) == GGUF_FOLDER_SPLITTER) {
+      addSize(reservation, GGUF_FOLDER_PREPARATION_BYTES);
+    }
+    else {
+      addSize(reservation, static_cast<std::size_t>(spec.maxSourceBytes));
+      addSize(reservation, static_cast<std::size_t>(spec.maxSourceBytes));
+      if (!NativeRequestCatalog::usesLocalGguf(configuration))
+        addSize(reservation, static_cast<std::size_t>(spec.maxAssembledBytes));
+    }
   }
   addSize(reservation, spec.configurationJson.size());
   addSize(reservation, spec.catalogConfigurationJson.size());
@@ -792,7 +799,7 @@ std::shared_ptr<const PreparedModelPackage> ModelPreparationCache::buildPackage(
   // A complete reference-only hit carries logical source identity but no
   // canonical source or initializer bytes. Do not charge those absent bytes
   // as retained process memory or let them evict an unrelated package.
-  if (!completePreparedHit) {
+  if (!completePreparedHit && catalog.model.descriptor.adapterId != GGUF_FOLDER_ADAPTER) {
     addSize(retained, catalog.model.canonicalSourceBytes);
     addSize(retained, catalog.model.canonicalInitializerBytes);
   }

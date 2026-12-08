@@ -4,6 +4,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeGenerationLimits.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPreparation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeRequestOptionsTransport.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-cancellation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
@@ -4131,8 +4132,8 @@ NativeInferenceHandle NativeInferenceClient::requestImpl(
       stream.streamEpoch = 1;
       stream.deadlineEpochMs = operation->wireDeadlineMs;
       if (generationRequested) {
-        const bool preparedStatePorts = model.adapterId == "deepseek-v41" &&
-                                        model.modelFormat == "gguf";
+        const bool preparedStatePorts = model.modelFormat == "gguf" &&
+          (model.adapterId == "deepseek-v41" || model.adapterId == GGUF_FOLDER_ADAPTER);
         auto derived = nativeGenerationFromOptions(input.options, operation->generationId,
                                                    preparedStatePorts);
         if (operation->runtime &&

@@ -99,7 +99,7 @@ struct GgufShardIndex
  * misaligned/out-of-bounds tensor data, or truncated metadata/strings.
  */
 GgufShardIndex
-nativeReadGgufShardIndex(const std::filesystem::path& path);
+nativeReadGgufShardIndex(const std::filesystem::path& path, std::uint64_t maxIndexBytes = 0);
 
 /** MoE geometry read from the frozen GGUF metadata. */
 struct GgufMoeGeometry
@@ -160,6 +160,10 @@ nativeClassifyGgufTensors(const GgufShardIndex& index);
 /** SHA-256 of the complete shard bytes, formatted as `sha256:<hex>`. */
 std::string
 nativeGgufShardSha256(const std::filesystem::path& path);
+
+std::string
+nativeGgufShardSha256(const std::filesystem::path& path, std::uint64_t expectedSize,
+                      const std::function<void()>& requireActive);
 
 /** Sealed, canonical material-index JSON for a set of GGUF shards.
  *

@@ -105,6 +105,20 @@ public:
     return m_size;
   }
 
+  void
+  limitReads(std::uint64_t bytes)
+  {
+    if (bytes < m_position)
+      fail("GGUF_INDEX_BUDGET");
+    m_readLimit = std::min(bytes, m_size);
+  }
+
+  std::uint64_t
+  readLimit() const noexcept
+  {
+    return m_readLimit == 0 ? m_size : m_readLimit;
+  }
+
   std::uint64_t
   position() const noexcept
   {
@@ -114,16 +128,16 @@ public:
   void
   seek(std::uint64_t position)
   {
-    if (position > m_size)
-      fail("GGUF_TRUNCATED", "seek beyond file");
+    if (position > readLimit())
+      fail("GGUF_TRUNCATED", "seek beyond read bound");
     m_position = position;
   }
 
   void
   read(void* destination, std::size_t bytes)
   {
-    if (bytes > m_size - m_position)
-      fail("GGUF_TRUNCATED", "read beyond file");
+    if (bytes > readLimit() - m_position)
+      fail("GGUF_TRUNCATED", "read beyond read bound");
     if (m_bytes) {
       if (bytes != 0)
         std::memcpy(destination, m_bytes->data() + m_position, bytes);
@@ -161,7 +175,7 @@ public:
   readString()
   {
     const auto length = readNumber<std::uint64_t>();
-    if (length > MAX_STRING || length > m_size - m_position)
+    if (length > MAX_STRING || length > readLimit() - m_position)
       fail("GGUF_STRING_LENGTH", std::to_string(length));
     std::string value(length, '\0');
     if (length)
@@ -182,6 +196,7 @@ private:
   const std::vector<std::uint8_t>* m_bytes = nullptr;
   std::uint64_t m_size = 0;
   std::uint64_t m_position = 0;
+  std::uint64_t m_readLimit = 0;
 };
 
 struct BlockLayout
@@ -1015,9 +1030,11 @@ nativeGgufTensorRoleKindName(GgufTensorRoleKind kind) noexcept
 }
 
 GgufShardIndex
-nativeReadGgufShardIndex(const std::filesystem::path& path)
+nativeReadGgufShardIndex(const std::filesystem::path& path, std::uint64_t maxIndexBytes)
 {
   Reader reader(path);
+  if (maxIndexBytes > 0)
+    reader.limitReads(maxIndexBytes);
   char magic[4];
   reader.read(magic, sizeof(magic));
   if (std::memcmp(magic, "GGUF", 4) != 0)
@@ -1036,6 +1053,13 @@ nativeReadGgufShardIndex(const std::filesystem::path& path)
     fail("GGUF_TENSOR_COUNT");
   if (metadataCount > MAX_METADATA || metadataCount > reader.size() / 16 + 1)
     fail("GGUF_METADATA_COUNT");
+  if (maxIndexBytes > 0) {
+    // Charge retained container entries before allocating their tables.
+    const auto entries = 128 * (tensorCount + metadataCount);
+    if (entries >= maxIndexBytes)
+      fail("GGUF_INDEX_BUDGET");
+    reader.limitReads(maxIndexBytes - entries);
+  }
   index.metadataCount = metadataCount;
   for (std::uint64_t entry = 0; entry < metadataCount; ++entry) {
     const auto key = reader.readString();
@@ -1090,7 +1114,7 @@ nativeReadGgufShardIndex(const std::filesystem::path& path)
   // The tensor-info table itself is part of the metadata region; the tensor
   // payload starts only after the aligned end of all tensor headers.
   index.dataOffset = alignUp(reader.position(), index.alignment);
-  if (index.dataOffset > reader.size())
+  if (index.dataOffset > reader.readLimit())
     fail("GGUF_DATA_OFFSET");
   const auto dataBytes = reader.size() - index.dataOffset;
   for (auto& tensor : index.tensors) {
@@ -1237,7 +1261,8 @@ struct ShardIntegrity
 
 ShardIntegrity
 readShardIntegrity(const std::filesystem::path& path, bool includeBlocks,
-                   std::optional<std::uint64_t> expectedSize = std::nullopt)
+                   std::optional<std::uint64_t> expectedSize = std::nullopt,
+                   const std::function<void()>& requireActive = {})
 {
   Reader input(path);
   if (expectedSize && input.size() != *expectedSize)
@@ -1247,6 +1272,8 @@ readShardIntegrity(const std::filesystem::path& path, bool includeBlocks,
   SHA256_Init(&context);
   std::vector<std::uint8_t> buffer(INTEGRITY_BLOCK_BYTES);
   while (input.position() < input.size()) {
+    if (requireActive)
+      requireActive();
     const auto size = std::min(INTEGRITY_BLOCK_BYTES, input.size() - input.position());
     input.read(buffer.data(), size);
     SHA256_Update(&context, buffer.data(), size);
@@ -1269,6 +1296,13 @@ std::string
 nativeGgufShardSha256(const std::filesystem::path& path)
 {
   return readShardIntegrity(path, false).digest;
+}
+
+std::string
+nativeGgufShardSha256(const std::filesystem::path& path, std::uint64_t expectedSize,
+                      const std::function<void()>& requireActive)
+{
+  return readShardIntegrity(path, false, expectedSize, requireActive).digest;
 }
 
 namespace {

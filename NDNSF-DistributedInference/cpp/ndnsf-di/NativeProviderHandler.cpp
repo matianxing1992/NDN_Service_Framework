@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderHandler.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-catalog.hpp"
@@ -2062,6 +2063,8 @@ validateNativeProviderRuntimeReadiness(
   }
   const bool backendRequestsGgufCpu = expectedBackend == "deepseek-v41-gguf-cpu";
   const bool backendRequestsGgufCuda = expectedBackend == "deepseek-v41-gguf-cuda";
+  const bool folderCpu = expectedBackend == GGUF_FOLDER_CPU_BACKEND;
+  const bool folderCuda = expectedBackend == GGUF_FOLDER_CUDA_BACKEND;
   if (evidence.runnerKind == RunnerKind::NativeYoloPostprocess) {
     // NATIVE_POSTPROCESS is a declared CPU dependency consumer, not a CPU
     // model execution. Keep this branch explicit so a CPU ORT model-layer
@@ -2074,7 +2077,8 @@ validateNativeProviderRuntimeReadiness(
        expectedDevice.compare(0, 4, "cpu:") == 0 &&
        std::all_of(expectedDevice.begin() + 4, expectedDevice.end(),
                    [] (unsigned char ch) { return std::isdigit(ch) != 0; }));
-    if (!nativeMergeRequestsCpu || !nativeMergeUsesCpuDevice || backendRequestsGgufCpu) {
+    if (!nativeMergeRequestsCpu || !nativeMergeUsesCpuDevice ||
+        backendRequestsGgufCpu || folderCpu) {
       logRuntimeWarn(
         "NDNSF_DI_NATIVE_MERGE_ASSIGNMENT_DIAG expected_backend=" +
         expectedBackend + " expected_device=" + expectedDevice);
@@ -2108,11 +2112,11 @@ validateNativeProviderRuntimeReadiness(
                                   expectedBackend == "onnxruntime-cpu";
   const bool backendIsGenericOnnx = expectedBackend == "onnxruntime";
   if (!backendRequestsCuda && !backendRequestsCpu && !backendRequestsGgufCpu &&
-      !backendRequestsGgufCuda &&
+      !backendRequestsGgufCuda && !folderCpu && !folderCuda &&
       !backendIsGenericOnnx) {
     return "DI_RUNTIME_BACKEND_MISMATCH";
   }
-  const bool expectsCuda = backendRequestsCuda || backendRequestsGgufCuda ||
+  const bool expectsCuda = backendRequestsCuda || backendRequestsGgufCuda || folderCuda ||
                            (backendIsGenericOnnx && deviceRequestsCuda);
   try {
     evidence.validate();
@@ -2121,8 +2125,8 @@ validateNativeProviderRuntimeReadiness(
     return "DI_RUNTIME_EVIDENCE_INVALID";
   }
   if (expectsCuda) {
-    const auto cudaRunner = backendRequestsGgufCuda ? RunnerKind::NativeGgufCuda
-                                                   : RunnerKind::OnnxRuntimeCuda;
+    const auto cudaRunner = folderCuda ? RunnerKind::GgufFolderCuda :
+      (backendRequestsGgufCuda ? RunnerKind::NativeGgufCuda : RunnerKind::OnnxRuntimeCuda);
     if (!evidence.realCompute ||
         evidence.runnerKind != cudaRunner ||
         evidence.deviceKind != "cuda" || evidence.cpuFallbackUsed) {
@@ -2133,8 +2137,8 @@ validateNativeProviderRuntimeReadiness(
     if (evidence.cpuFallbackUsed) {
       return "DI_RUNTIME_CPU_FALLBACK_USED";
     }
-    const auto cpuRunner = backendRequestsGgufCpu ? RunnerKind::NativeGgufCpu
-                                                 : RunnerKind::OnnxRuntimeCpu;
+    const auto cpuRunner = folderCpu ? RunnerKind::GgufFolderCpu :
+      (backendRequestsGgufCpu ? RunnerKind::NativeGgufCpu : RunnerKind::OnnxRuntimeCpu);
     if (!evidence.realCompute ||
         evidence.runnerKind != cpuRunner ||
         evidence.deviceKind != "cpu") {

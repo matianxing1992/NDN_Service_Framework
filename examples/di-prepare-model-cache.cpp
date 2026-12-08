@@ -2,6 +2,7 @@
 // package.  The layout is the same one NativeFilesystemSourceProvider reads:
 // <cache-root>/<entry-id>/payloads/sha256/<xx>/<digest> plus cache-identity.json.
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 
 #include <openssl/evp.h>
 
@@ -141,10 +142,18 @@ place(const fs::path& target, const fs::path& source, const FileRow& file, std::
 int
 main(int argc, char** argv)
 try {
+  if (argc == 7 && std::string(argv[1]) == "--gguf-manifest" &&
+      std::string(argv[3]) == "--gguf-source-dir" && std::string(argv[5]) == "--cache-root") {
+    std::cout << ndnsf::di::prepareNativeGgufFolder(argv[2], argv[4], argv[6]).dump()
+              << std::endl;
+    return 0;
+  }
   if (argc != 7 || std::string(argv[1]) != "--asset-manifest" ||
       std::string(argv[3]) != "--recipe" || std::string(argv[5]) != "--cache-root")
     throw std::invalid_argument(
-      "usage: di-prepare-model-cache --asset-manifest MANIFEST --recipe RECIPE --cache-root DIR");
+      "usage: di-prepare-model-cache --asset-manifest MANIFEST --recipe RECIPE --cache-root DIR"
+      "\n       di-prepare-model-cache --gguf-manifest MANIFEST --gguf-source-dir DIR "
+      "--cache-root DIR");
   const fs::path manifestPath = fs::absolute(argv[2]);
   const fs::path recipePath = fs::absolute(argv[4]);
   const fs::path cacheRoot = fs::absolute(argv[6]);

@@ -398,6 +398,8 @@ def options(opt):
                       help='Alternate host dependency identity receipt for an isolated candidate build')
     optgrp.add_option('--ggml-prefix', default='',
                       help='Installed GGML CPU SDK for the DeepSeek GGUF expert backend')
+    optgrp.add_option('--llama-prefix', default='',
+                      help='Installed llama.cpp SDK for the persistent GGUF runner')
     optgrp.add_option('--allow-container-runtime-rpath', action='store_true',
                       default=False,
                       help='Allow $ORIGIN runtime RPATH for an explicit container SDK build')
@@ -894,6 +896,7 @@ int main() {{ return requiredApi == nullptr; }}
 
     conf.env.HAVE_ONNXRUNTIME_CPP = False
     conf.env.HAVE_GGML_CPU_EXPERT = False
+    conf.env.HAVE_LLAMA_RUNNER = False
     if 'di' in selected_components:
         conf.check_cfg(package='onnxruntime',
                        args=['onnxruntime >= 1.20.0', '--cflags', '--libs'],
@@ -920,6 +923,21 @@ int main() {{ return requiredApi == nullptr; }}
             if not runtime_rpath:
                 conf.env.RPATH_GGML_CPU_EXPERT = [ggml_libdir]
             conf.env.HAVE_GGML_CPU_EXPERT = True
+        if conf.options.llama_prefix:
+            llama_prefix = _require_global_dependency_prefix(conf.options.llama_prefix, 'llama.cpp')
+            llama_libdir = os.path.join(llama_prefix, 'lib')
+            conf.check_cxx(
+                msg='Checking the llama.cpp GGUF runner SDK',
+                fragment='#include <llama.h>\n#include <ggml-cpu.h>\n'
+                         'int main() { auto p = llama_context_default_params(); '
+                         'p.moe_cache_size = 0; return ggml_backend_cpu_buffer_type() == nullptr; }',
+                includes=[os.path.join(llama_prefix, 'include')],
+                libpath=[llama_libdir],
+                lib=['llama', 'ggml', 'ggml-cpu', 'ggml-base'], uselib_store='LLAMA_RUNNER',
+                mandatory=True)
+            if not runtime_rpath:
+                conf.env.RPATH_LLAMA_RUNNER = [llama_libdir]
+            conf.env.HAVE_LLAMA_RUNNER = True
 
     conf.env.HAVE_UAV_OPENCV = False
     if 'uav' in selected_components:
@@ -962,7 +980,7 @@ int main() {{ return requiredApi == nullptr; }}
     # inject their own include, library or RPATH flags.
     for uselib in ('NDN_CXX', 'NDN_SVS', 'NAC-ABE', 'NAC_ABE', 'OPENSSL',
                    'NDNSD', 'PROTOBUF', 'ONNXRUNTIME', 'GGML_CPU_EXPERT', 'GTKMM', 'GSTREAMER',
-                   'UAV_OPENCV'):
+                   'UAV_OPENCV', 'LLAMA_RUNNER'):
         for key_prefix in ('INCLUDES_', 'LIBPATH_', 'STLIBPATH_',
                            'CXXFLAGS_', 'CFLAGS_', 'LINKFLAGS_'):
             key = key_prefix + uselib
@@ -1401,6 +1419,7 @@ def build(bld):
             'Experiments/fixtures/native-deployment/four-provider.conf',
             'Experiments/recipes/qwen3-0.6b-int4.json',
             'Experiments/recipes/qwen3-4b-q4f16.json',
+            'Experiments/recipes/qwen4-35b-a3b-ud-iq4-xs.json',
             'Experiments/recipes/qwen36-27b-fp16-text.json',
             'Experiments/recipes/model-tools-py38.txt',
             'Experiments/recipes/README.md',
@@ -1439,6 +1458,12 @@ def build(bld):
                         'NDN_CXX NDN_SVS BOOST NAC-ABE NDNSD OPENSSL DL',
                     cxxflags=['-std=c++17'], rpath=[bld.env.LIBDIR],
                     linkflags=['-Wl,-rpath,$ORIGIN/../lib'], install_path='${BINDIR}')
+        if bld.env.HAVE_LLAMA_RUNNER:
+            bld.program(name='ndnsf-di-gguf-runner', target='ndnsf-di-gguf-runner',
+                        source=['NDNSF-DistributedInference/cpp/tools/ndnsf-di-gguf-runner.cpp'],
+                        use='LLAMA_RUNNER', cxxflags=['-std=c++17'],
+                        rpath=[bld.env.LIBDIR, *bld.env.RPATH_LLAMA_RUNNER],
+                        linkflags=['-Wl,-rpath,$ORIGIN/../lib'], install_path='${BINDIR}')
         if bld.env.HAVE_GGML_CPU_EXPERT:
             bld.program(name='ndnsf-di-gguf-expert-probe', target='ndnsf-di-gguf-expert-probe',
                         source=['NDNSF-DistributedInference/cpp/tools/ndnsf-di-gguf-expert-probe.cpp'],

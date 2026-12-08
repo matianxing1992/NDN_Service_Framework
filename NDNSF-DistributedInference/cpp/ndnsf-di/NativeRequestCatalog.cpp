@@ -1,6 +1,8 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/native-onnx-rank-transfers.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeSourcePartitionStrategy.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder-catalog.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/prepared-onnx-metadata.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-split.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/native-onnx-source-transform.hpp"
@@ -32,11 +34,19 @@
 namespace ndnsf::di {
 
 bool
+NativeRequestCatalog::isLocalGgufSplitter(std::string_view kind)
+{
+  return kind == LOCAL_GGUF_SPLITTER || kind == GGUF_FOLDER_SPLITTER;
+}
+
+bool
 NativeRequestCatalog::usesLocalGguf(const NativeJson& configuration)
 {
   const auto splitter = configuration.find("splitter");
-  return splitter != configuration.end() && splitter->is_object() &&
-    splitter->value("kind", NativeJson{}) == LOCAL_GGUF_SPLITTER;
+  if (splitter == configuration.end() || !splitter->is_object())
+    return false;
+  const auto kind = splitter->value("kind", NativeJson{});
+  return kind.is_string() && isLocalGgufSplitter(kind.get_ref<const std::string&>());
 }
 
 namespace {
@@ -381,6 +391,7 @@ NativePreparedPlanningTemplate::NativePreparedPlanningTemplate(
   };
   if (m_ggufGeneration) {
     charge(sizeof(*m_ggufGeneration) + m_ggufGeneration->tokenInputName.size() +
+           m_ggufGeneration->tokenizerDigest.size() +
            m_ggufGeneration->eosTokenIds.size() * sizeof(std::int64_t));
   }
   m_execution.reserve(m_candidates.size());
@@ -644,8 +655,11 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       throw std::invalid_argument("DI_GGUF_PIPELINE_CATALOG_CONFIGURATION");
     auto resources = resourceProfilesFromCatalog(split,
       split.at("roles").get<std::vector<std::string>>(), model.descriptor.adapter.backends);
-    auto layout = deepseek::nativeBuildGgufPipelineCatalogLayout(
-      root, std::move(model.descriptor), std::move(resources), control);
+    auto layout = split.at("kind") == GGUF_FOLDER_SPLITTER
+      ? buildNativeGgufFolderCatalog(root, std::move(model.descriptor), std::move(resources),
+                                    control)
+      : deepseek::nativeBuildGgufPipelineCatalogLayout(
+          root, std::move(model.descriptor), std::move(resources), control);
     NativeRequestCatalog result;
     result.model = std::move(layout.model);
     result.preparation = std::shared_ptr<const NativeCanonicalPreparationCatalog>(
