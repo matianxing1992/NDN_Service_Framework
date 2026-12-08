@@ -84,9 +84,11 @@ SIF与宿主是两套ABI边界：见[SIF构建](../TigerCluster/docs/sif-build.m
 
 ### 最小模型、准备命令与两种调用
 
-默认 `unit` 与 `integration` 档只读受版本控制的 fixture，不读外部模型。需要真实模型时，用仓库内
-唯一登记的配方 `Experiments/recipes/qwen3-0.6b-int4.json`（0.6B INT4，CPU 可跑）；更大的模型走
-既有显式部署/实验入口，不在本机准备。
+默认 `unit` 与 `integration` 档使用生成的小型或仓库内 fixture。显式选择 `model` 档时使用
+`Experiments/recipes/qwen3-0.6b-int4.json`（0.6B INT4，CPU 可跑），`all` 档也只登记这一份真实模型工件。
+Qwen4-35B-A3B 属于独立性能实验。需要运行该实验时，到实验主机按
+[Qwen4-35B-A3B GGUF 配方](../recipes/README.md#qwen4-35b-a3b-gguf) 准备权重和 tokenizer。
+安装和常规测试均无需准备这些 35B 工件。
 
 准备（两种来源，任选其一；`--asset-root` 的父目录须已存在）：
 

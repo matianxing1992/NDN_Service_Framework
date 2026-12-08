@@ -144,6 +144,11 @@ Options:
                                               --asset-manifest DIR/asset-manifest.json
                           Installed run:    <prefix>/bin/ndnsf-checks --profile model \
                                               --asset-manifest DIR/asset-manifest.json
+  Qwen4-35B-A3B          Optional GGUF performance experiment. Installation and
+                          routine checks require no 35B files. For the pinned
+                          Unsloth UD-IQ4_XS shards, Qwen tokenizer and offline
+                          directory cache, see Experiments/recipes/README.md
+                          (installed under <prefix>/share/ndnsf/).
   --work-root DIR         New private deployment directory for --prepare-experiment.
   --namespace NAME        New absolute NDN root for --prepare-experiment.
   --offline               Require local inputs during explicit experiment preparation.
@@ -3499,6 +3504,7 @@ if (( PLAN_ONLY )); then
   if (( QWEN_MININDN )); then
     echo 'Qwen MiniNDN: verify the shared runtime, then install and check the native examples and fixtures.'
     echo 'Models are separate inputs: no download, export, quantization, or inference is performed.'
+    echo 'Optional Qwen4-35B-A3B experiment inputs: Experiments/recipes/README.md.'
   fi
   printf 'Waf configure options:'; printf ' %q' "${WAF_CONFIGURE_ARGS[@]}"; printf '\n'
   echo 'Offline plan only: no apt, git fetch, builds, installation or Waf execution.'

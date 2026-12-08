@@ -68,6 +68,54 @@ This upstream ORT export contains fused operators outside the generic ONNX check
 including `SimplifiedLayerNormalization`. Native ORT CPU execution and independent numerical
 oracles qualify inference separately; the preparation receipt does not claim those results.
 
+## Qwen4-35B-A3B GGUF
+
+Prepare these files on the experiment machine when running the Qwen4-35B-A3B performance
+experiment. Ordinary installation and native check profiles use no 35B files.
+The [Unsloth GGUF repository](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS)
+supplies both `UD-IQ4_XS` shards and the
+[official Qwen repository](https://huggingface.co/Qwen/Qwen4-35B-A3B) supplies the compatible
+tokenizer. The model is licensed under Apache 2.0. The two shards total 32,036,540,704 bytes
+(29.84 GiB). Use persistent storage and keep the source and directory cache on the same
+filesystem so the cache preparer can hard-link the verified shards.
+
+Run these commands explicitly on the host using the Hugging Face `hf` CLI.
+
+```sh
+model_root=/persistent/models/qwen4-35b-a3b
+
+hf download unsloth/Qwen4-35B-A3B-GGUF \
+  UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf \
+  --revision 252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c --local-dir "$model_root"
+
+hf download Qwen/Qwen4-35B-A3B tokenizer-compat/tokenizer.json LICENSE \
+  --revision c93e56b88723044caa5fb44d752795e41f7a0cc8 --local-dir "$model_root"
+```
+
+If the pinned files are available offline, place them at the same relative paths.
+With the installed DI tools, verify the tokenizer and prepare the local directory cache.
+The tracked manifest carries the byte counts and SHA-256 digests for the two shards and the
+tokenizer digest. The preparer verifies the shards before publishing the cache entry.
+
+```sh
+ndnsf_prefix=/usr/local
+gguf_manifest="$ndnsf_prefix/share/ndnsf/Experiments/recipes/qwen4-35b-a3b-ud-iq4-xs.json"
+printf '%s  %s\n' acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e \
+  "$model_root/tokenizer-compat/tokenizer.json" | sha256sum --check -
+
+"$ndnsf_prefix/bin/di-prepare-model-cache" \
+  --gguf-manifest "$gguf_manifest" --gguf-source-dir "$model_root/UD-IQ4_XS" \
+  --cache-root "$model_root/cache"
+```
+
+Use the returned `directory` as the local Provider cache entry. The explicit
+`tests/minindn/run-spec282-gguf-folder.py` launcher takes that directory via `--gguf-cache-dir`,
+the compatible tokenizer via `--tokenizer`, and a frozen input/output reference via
+`--reference`. The OneProvider runner uses the optional llama.cpp v1.1.1 SDK
+(`1579b02545274244eb159d204218d8dfab37baf0`). Pass `--llama-prefix=/path/to/llama-sdk` to Waf
+or after `--` in `install_ndnsf_stack.sh` when installing the GGUF runner.
+
 ## Qwen3.6-27B prepared export
 
 `qwen36-27b-fp16-text.json` binds the existing text-only FP16 export,
