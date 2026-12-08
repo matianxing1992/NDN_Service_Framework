@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "qualification": "Source pins only; clean-host build and runtime validation pending",
+  "qualification": "Source pins only; Ubuntu 22.04.3 clean-host dependency and full-stack install validated 2026-12-08 with GCC 10.5, Boost 1.74, OpenSSL 3.0 and Python 3.10, and the Ubuntu 20.04 host profile was re-checked in a focal chroot; a clean-host Ubuntu 20.04 build remains pending",
   "sources": {
     "ndn-cxx": {
       "url": "https://github.com/matianxing1992/ndn-cxx.git",
