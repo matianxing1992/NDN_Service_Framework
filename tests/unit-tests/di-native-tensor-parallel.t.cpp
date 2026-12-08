@@ -61,6 +61,7 @@
 #include <mutex>
 #include <system_error>
 #include <limits>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 
@@ -5588,8 +5589,10 @@ BOOST_AUTO_TEST_CASE(WrittenEntryIsVerifiableAndStaysInsideItsRoot)
     return static_cast<char>(std::tolower(ch));
   });
   BOOST_CHECK_EQUAL(contract.graphDigest, "sha256:" + hex);
-  // No staging file survived a successful write.
-  BOOST_CHECK(!std::filesystem::exists(target.string() + ".staging"));
+  // No staging file survived a successful write or a cache hit.
+  for (const auto& item : std::filesystem::directory_iterator(root)) {
+    BOOST_CHECK(item.path().filename().string().find(".staging") == std::string::npos);
+  }
   // The boundary names come from the written graph itself.
   BOOST_CHECK(!contract.inputNames.empty());
   BOOST_CHECK(!contract.outputNames.empty());
@@ -5735,7 +5738,7 @@ BOOST_AUTO_TEST_CASE(UnitEntryTableAssemblesFromOneRankArtifact)
 
   // No staging files survived, so a reader cannot pick up a half-written entry.
   for (const auto& item : std::filesystem::directory_iterator(root)) {
-    BOOST_CHECK(item.path().extension() != ".staging");
+    BOOST_CHECK(item.path().filename().string().find(".staging") == std::string::npos);
   }
 
   // A graph that cannot be parsed is refused rather than producing an empty table.
@@ -6340,6 +6343,196 @@ BOOST_AUTO_TEST_CASE(TinyRankArtifactRunsAStepThroughTheRealFactory)
       std::string(error.what()).find("does not execute SUM") != std::string::npos,
       "unexpected SUM refusal: " + std::string(error.what()));
   }
+
+  std::filesystem::remove_all(root, cleanupError);
+}
+
+
+BOOST_AUTO_TEST_CASE(EntryAssemblyReusesMatchingFilesAndRepairsCacheHazards)
+{
+  // A boot with an existing cache must not rewrite every entry. The second
+  // assembly therefore leaves the canonical files at their recorded mtime and
+  // inode, while missing, corrupt, wrong-size and symlink candidates are still
+  // repaired through a fresh staging file.
+  const std::uint64_t layers = 2;
+  auto model = makeTinyRankGraph(layers);
+  std::string wire;
+  BOOST_REQUIRE(model.SerializeToString(&wire));
+  const std::vector<std::uint8_t> bytes(wire.begin(), wire.end());
+
+  const auto root = std::filesystem::temp_directory_path() /
+    ("spec224-entry-cache-" + std::to_string(getpid()));
+  std::error_code cleanupError;
+  std::filesystem::remove_all(root, cleanupError);
+  std::filesystem::create_directories(root);
+
+  const auto table = qwen::assembleQwenTpEntryTable(root, "S0R0", bytes, layers);
+  BOOST_REQUIRE_EQUAL(table.size(), 6U);
+  const auto tableJson = qwen::qwenTpEntryTableJson(table);
+
+  const auto readFile = [] (const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)),
+                       std::istreambuf_iterator<char>());
+  };
+  const auto statFile = [] (const std::filesystem::path& path, struct stat& info) {
+    return ::stat(path.c_str(), &info) == 0;
+  };
+  const auto assertNoStaging = [&] {
+    for (const auto& item : std::filesystem::directory_iterator(root)) {
+      const auto name = item.path().filename().string();
+      BOOST_CHECK_MESSAGE(name.find(".staging") == std::string::npos,
+                          "staging file survived: " + name);
+    }
+  };
+
+  struct Recorded
+  {
+    std::string digest;
+    std::string bytes;
+    std::filesystem::file_time_type mtime;
+    std::uintmax_t inode = 0;
+  };
+  std::map<std::string, Recorded> recorded;
+  const auto sentinel = std::filesystem::file_time_type::clock::now() -
+    std::chrono::hours(24 * 365);
+  for (const auto& entry : table) {
+    const auto path = root / entry.relativeGraphPath;
+    std::error_code timeError;
+    std::filesystem::last_write_time(path, sentinel, timeError);
+    BOOST_REQUIRE_MESSAGE(!timeError,
+      "could not pin the sentinel mtime on " + path.string() + ": " +
+      timeError.message());
+    struct stat info {};
+    BOOST_REQUIRE_MESSAGE(statFile(path, info), "cannot stat " + path.string());
+    Recorded item;
+    item.digest = entry.graphDigest;
+    item.bytes = readFile(path);
+    BOOST_REQUIRE(!item.bytes.empty());
+    item.mtime = std::filesystem::last_write_time(path);
+    item.inode = static_cast<std::uintmax_t>(info.st_ino);
+    recorded.emplace(entry.entryId, std::move(item));
+  }
+
+  // The unchanged second assembly hits the cache and produces the same contract.
+  const auto reused = qwen::assembleQwenTpEntryTable(root, "S0R0", bytes, layers);
+  BOOST_CHECK_EQUAL(qwen::qwenTpEntryTableJson(reused), tableJson);
+  for (const auto& entry : reused) {
+    const auto& item = recorded.at(entry.entryId);
+    const auto path = root / entry.relativeGraphPath;
+    BOOST_CHECK_EQUAL(entry.graphDigest, item.digest);
+    BOOST_CHECK(std::filesystem::last_write_time(path) == item.mtime);
+    struct stat info {};
+    BOOST_REQUIRE_MESSAGE(statFile(path, info), "cannot stat " + path.string());
+    BOOST_CHECK_EQUAL(static_cast<std::uintmax_t>(info.st_ino), item.inode);
+  }
+  assertNoStaging();
+
+  // A corrupt regular file of the same length is repaired by content, not by
+  // mtime. The sentinel mtime also proves the comparison does not trust time.
+  const auto corrupted = table.front();
+  const auto corruptedPath = root / corrupted.relativeGraphPath;
+  const auto& expected = recorded.at(corrupted.entryId).bytes;
+  BOOST_REQUIRE(expected.size() > 1);
+  {
+    std::string damaged = expected;
+    damaged[damaged.size() / 2] ^= 0x5a;
+    std::ofstream out(corruptedPath, std::ios::binary | std::ios::trunc);
+    BOOST_REQUIRE(static_cast<bool>(out));
+    out.write(damaged.data(), static_cast<std::streamsize>(damaged.size()));
+    out.close();
+    BOOST_REQUIRE(static_cast<bool>(out));
+  }
+  std::error_code timeError;
+  std::filesystem::last_write_time(corruptedPath, sentinel, timeError);
+  BOOST_REQUIRE(!timeError);
+
+  const auto repaired = qwen::assembleQwenTpEntryTable(root, "S0R0", bytes, layers);
+  BOOST_CHECK_EQUAL(qwen::qwenTpEntryTableJson(repaired), tableJson);
+  BOOST_CHECK_EQUAL(readFile(corruptedPath), expected);
+  assertNoStaging();
+
+  // A missing canonical file and a wrong-size regular file are both published
+  // from the serialized wire rather than trusted because a name exists.
+  const auto missing = table.at(2);
+  const auto missingPath = root / missing.relativeGraphPath;
+  const auto& missingExpected = recorded.at(missing.entryId).bytes;
+  std::filesystem::remove(missingPath, cleanupError);
+  BOOST_REQUIRE(!cleanupError);
+  const auto missingRepaired = qwen::assembleQwenTpEntryTable(root, "S0R0", bytes, layers);
+  BOOST_CHECK_EQUAL(qwen::qwenTpEntryTableJson(missingRepaired), tableJson);
+  BOOST_CHECK_EQUAL(readFile(missingPath), missingExpected);
+  assertNoStaging();
+
+  const auto truncated = table.at(3);
+  const auto truncatedPath = root / truncated.relativeGraphPath;
+  const auto& truncatedExpected = recorded.at(truncated.entryId).bytes;
+  BOOST_REQUIRE(truncatedExpected.size() > 1);
+  {
+    std::ofstream out(truncatedPath, std::ios::binary | std::ios::trunc);
+    BOOST_REQUIRE(static_cast<bool>(out));
+    out.write(truncatedExpected.data(),
+              static_cast<std::streamsize>(truncatedExpected.size() / 2));
+    out.close();
+    BOOST_REQUIRE(static_cast<bool>(out));
+  }
+  const auto truncatedRepaired = qwen::assembleQwenTpEntryTable(root, "S0R0", bytes, layers);
+  BOOST_CHECK_EQUAL(qwen::qwenTpEntryTableJson(truncatedRepaired), tableJson);
+  BOOST_CHECK_EQUAL(readFile(truncatedPath), truncatedExpected);
+  assertNoStaging();
+
+  // A symlink at the canonical path is replaced as a directory entry. Its
+  // referent is never opened for writing and keeps its bytes.
+  const auto linked = table.back();
+  const auto linkPath = root / linked.relativeGraphPath;
+  const auto referent = root / "symlink-referent.bin";
+  const std::string referentBytes = "provider-owned-referent";
+  {
+    std::ofstream out(referent, std::ios::binary | std::ios::trunc);
+    BOOST_REQUIRE(static_cast<bool>(out));
+    out.write(referentBytes.data(), static_cast<std::streamsize>(referentBytes.size()));
+  }
+  struct stat referentInfo {};
+  BOOST_REQUIRE_MESSAGE(statFile(referent, referentInfo),
+                        "cannot stat " + referent.string());
+  std::filesystem::remove(linkPath, cleanupError);
+  BOOST_REQUIRE(!cleanupError);
+  std::filesystem::create_symlink(referent, linkPath, cleanupError);
+  BOOST_REQUIRE_MESSAGE(!cleanupError,
+    "could not create the cache symlink: " + cleanupError.message());
+  BOOST_REQUIRE(std::filesystem::is_symlink(linkPath));
+
+  const auto linkRepaired = qwen::assembleQwenTpEntryTable(root, "S0R0", bytes, layers);
+  BOOST_CHECK_EQUAL(qwen::qwenTpEntryTableJson(linkRepaired), tableJson);
+  BOOST_CHECK(!std::filesystem::is_symlink(linkPath));
+  BOOST_CHECK(std::filesystem::is_regular_file(linkPath));
+  BOOST_CHECK_EQUAL(readFile(linkPath), recorded.at(linked.entryId).bytes);
+  BOOST_CHECK_EQUAL(readFile(referent), referentBytes);
+  struct stat referentAfter {};
+  BOOST_REQUIRE_MESSAGE(statFile(referent, referentAfter),
+                        "cannot stat " + referent.string());
+  BOOST_CHECK_EQUAL(static_cast<std::uintmax_t>(referentAfter.st_ino),
+                    static_cast<std::uintmax_t>(referentInfo.st_ino));
+  assertNoStaging();
+
+  // A directory at a canonical path is an unsupported nonregular target. It is
+  // refused without reading it and without leaving a staging file behind.
+  const auto blocked = table.at(1);
+  const auto blockedPath = root / blocked.relativeGraphPath;
+  std::filesystem::remove(blockedPath, cleanupError);
+  BOOST_REQUIRE(!cleanupError);
+  std::filesystem::create_directory(blockedPath, cleanupError);
+  BOOST_REQUIRE(!cleanupError);
+  bool refused = false;
+  try {
+    (void)qwen::assembleQwenTpEntryTable(root, "S0R0", bytes, layers);
+  }
+  catch (const std::runtime_error& error) {
+    refused = std::string(error.what()).find("not a regular file") != std::string::npos;
+  }
+  BOOST_CHECK_MESSAGE(refused, "a directory at an entry path was not refused");
+  BOOST_CHECK(std::filesystem::is_directory(blockedPath));
+  assertNoStaging();
 
   std::filesystem::remove_all(root, cleanupError);
 }

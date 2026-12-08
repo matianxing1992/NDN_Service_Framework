@@ -13,17 +13,23 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <charconv>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <cctype>
 #include <fstream>
 #include <iterator>
 #include <limits>
 #include <numeric>
 #include <set>
 #include <stdexcept>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace ndnsf::di::qwen {
 
@@ -118,30 +124,192 @@ sanitizeEntryFileName(const std::string& value)
   return result;
 }
 
-/** Read a file back for verification. */
+/** Read the observed file size, returning no bytes if the length changes. */
 std::vector<std::uint8_t>
-readEntryFile(const std::filesystem::path& path)
+readEntryFile(const std::filesystem::path& path, std::uintmax_t expectedSize)
 {
   std::ifstream in(path, std::ios::binary);
   if (!in) {
     throw std::runtime_error("tensor-parallel entry file is unreadable: " +
                              path.string());
   }
-  return std::vector<std::uint8_t>((std::istreambuf_iterator<char>(in)),
-                                   std::istreambuf_iterator<char>());
+  std::vector<std::uint8_t> bytes;
+  if (expectedSize > bytes.max_size() ||
+      expectedSize > static_cast<std::uintmax_t>(std::numeric_limits<std::streamsize>::max())) {
+    throw std::runtime_error("tensor-parallel entry file is too large: " + path.string());
+  }
+  bytes.resize(static_cast<std::size_t>(expectedSize));
+  if ((!bytes.empty() && !in.read(reinterpret_cast<char*>(bytes.data()),
+                                  static_cast<std::streamsize>(bytes.size()))) ||
+      in.peek() != std::char_traits<char>::eof() || in.bad())
+    return {};
+  return bytes;
 }
 
 /** Canonical lowercase SHA-256 over the bytes. */
 std::string
-sha256Hex(const std::vector<std::uint8_t>& bytes)
+sha256Hex(ndn::span<const std::uint8_t> bytes)
 {
   ndn::util::Sha256 digest;
-  digest.update(ndn::span<const std::uint8_t>(bytes.data(), bytes.size()));
+  digest.update(bytes);
   auto hex = digest.toString();
   std::transform(hex.begin(), hex.end(), hex.begin(), [] (unsigned char ch) {
     return static_cast<char>(std::tolower(ch));
   });
   return "sha256:" + hex;
+}
+
+std::string
+sha256Hex(const std::vector<std::uint8_t>& bytes)
+{
+  return sha256Hex(ndn::span<const std::uint8_t>(bytes.data(), bytes.size()));
+}
+
+class ScopedStagingFile
+{
+public:
+  explicit ScopedStagingFile(const std::string& path) : m_path(&path) {}
+
+  ScopedStagingFile(const ScopedStagingFile&) = delete;
+  ScopedStagingFile& operator=(const ScopedStagingFile&) = delete;
+
+  ~ScopedStagingFile()
+  {
+    if (m_path != nullptr) ::unlink(m_path->c_str());
+  }
+
+  void
+  release()
+  {
+    m_path = nullptr;
+  }
+
+private:
+  const std::string* m_path;
+};
+
+class ScopedFd
+{
+public:
+  explicit ScopedFd(int fd) : m_fd(fd) {}
+
+  ScopedFd(const ScopedFd&) = delete;
+  ScopedFd& operator=(const ScopedFd&) = delete;
+
+  ~ScopedFd()
+  {
+    if (m_fd >= 0) ::close(m_fd);
+  }
+
+  int
+  get() const
+  {
+    return m_fd;
+  }
+
+private:
+  int m_fd;
+};
+
+/** Compare the canonical entry with the serialized wire without a full read.
+ *
+ * A missing file or a symlink is a cache miss. A special file is refused before
+ * any read, so a FIFO cannot block the assembly. The comparison is bounded by
+ * the expected length, checks EOF afterwards, and reports read failures instead
+ * of treating them as a mismatch.
+ */
+bool
+entryFileMatchesWire(const std::filesystem::path& path, const std::string& wire)
+{
+  ScopedFd file(::open(path.c_str(),
+                       O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+  if (file.get() < 0) {
+    const auto error = errno;
+    if (error == ENOENT || error == ELOOP) return false;
+    throw std::runtime_error("tensor-parallel entry target is unreadable: " +
+                             path.string() + ": " + std::strerror(error));
+  }
+  struct stat info {};
+  if (::fstat(file.get(), &info) != 0) {
+    const auto error = errno;
+    throw std::runtime_error("tensor-parallel entry target cannot be inspected: " +
+                             path.string() + ": " + std::strerror(error));
+  }
+  if (!S_ISREG(info.st_mode)) {
+    throw std::runtime_error(
+      "tensor-parallel entry target is not a regular file: " + path.string());
+  }
+  if (static_cast<std::uint64_t>(info.st_size) != wire.size()) return false;
+
+  std::array<char, 64 * 1024> buffer;
+  std::size_t offset = 0;
+  while (offset < wire.size()) {
+    const auto chunk = std::min(buffer.size(), wire.size() - offset);
+    ssize_t count = 0;
+    do {
+      count = ::read(file.get(), buffer.data(), chunk);
+    } while (count < 0 && errno == EINTR);
+    if (count < 0) {
+      const auto error = errno;
+      throw std::runtime_error("tensor-parallel entry target read failed: " +
+                               path.string() + ": " + std::strerror(error));
+    }
+    if (count == 0) return false;
+    if (std::memcmp(buffer.data(), wire.data() + offset,
+                    static_cast<std::size_t>(count)) != 0) {
+      return false;
+    }
+    offset += static_cast<std::size_t>(count);
+  }
+  char trailing = 0;
+  ssize_t count = 0;
+  do {
+    count = ::read(file.get(), &trailing, 1);
+  } while (count < 0 && errno == EINTR);
+  if (count < 0) {
+    const auto error = errno;
+    throw std::runtime_error("tensor-parallel entry target read failed: " +
+                             path.string() + ": " + std::strerror(error));
+  }
+  return count == 0;
+}
+
+/** Publish the wire through a unique staging file beside the canonical name.
+ *
+ * The staging path is created by mkstemp in the target directory, so the final
+ * rename stays on one filesystem and replaces the directory entry rather than
+ * following a symlink. Every failure removes the staging file before throwing.
+ */
+void
+publishEntryFile(const std::filesystem::path& target, const std::string& wire)
+{
+  auto staging = (target.parent_path() / ".staging-XXXXXX").string();
+  const int fd = ::mkstemp(staging.data());
+  if (fd < 0) {
+    const auto error = errno;
+    throw std::runtime_error("tensor-parallel entry staging file is not creatable: " +
+                             target.string() + ": " + std::strerror(error));
+  }
+  ScopedStagingFile discard(staging);
+  FILE* output = ::fdopen(fd, "wb");
+  if (output == nullptr) {
+    const auto error = errno;
+    ::close(fd);
+    throw std::runtime_error("tensor-parallel entry staging file is not writable: " +
+                             staging + ": " + std::strerror(error));
+  }
+  const bool wrote = std::fwrite(wire.data(), 1, wire.size(), output) == wire.size();
+  const bool flushed = std::fflush(output) == 0;
+  const bool closed = std::fclose(output) == 0;
+  if (!wrote || !flushed || !closed)
+    throw std::runtime_error("tensor-parallel entry write failed: " + staging);
+  std::error_code renameError;
+  std::filesystem::rename(staging, target, renameError);
+  if (renameError) {
+    throw std::runtime_error("tensor-parallel entry rename failed: " +
+                             renameError.message());
+  }
+  discard.release();
 }
 
 } // namespace
@@ -2027,7 +2195,8 @@ assembleQwenTpEntryTable(const std::filesystem::path& root, const std::string& u
       shards.enabled() || shards.omitInitEmbedding || shards.fuseCudaHeadTranspose ?
         &shards : nullptr);
     // The written file is what the rank will load, so the budget is charged against its size.
-    // `writeQwenTpEntry` already verified the bytes it wrote, so file_size is enough here.
+    // `writeQwenTpEntry` verified the canonical bytes it wrote or reused, so
+    // file_size is enough here.
     const auto entryPath = root / contract.relativeGraphPath;
     std::error_code sizeError;
     const auto writtenBytes = std::filesystem::file_size(entryPath, sizeError);
@@ -4136,8 +4305,7 @@ verifyQwenTpRankEntries(const std::filesystem::path& root, const std::string& un
       return "the rank exceeds its total byte budget at entry: " + entry.entryId;
     }
     total += bytes;
-    std::error_code readError;
-    const auto content = readEntryFile(path);
+    const auto content = readEntryFile(path, bytes);
     if (content.size() != bytes) {
       return "the entry file changed while being verified: " + entry.entryId;
     }
@@ -4219,7 +4387,12 @@ configureQwenTpRankSpec(NativeModelRunnerSpec& spec, std::uint64_t layers,
     throw std::runtime_error(
       "tensor-parallel rank spec names an unreadable model: " + spec.path);
   }
-  const auto graphBytes = readEntryFile(modelPath);
+  const auto graphSize = std::filesystem::file_size(modelPath);
+  if (graphSize == 0 || graphSize > static_cast<std::uintmax_t>(std::numeric_limits<int>::max()))
+    throw std::runtime_error("tensor-parallel rank model has an invalid graph size: " + spec.path);
+  const auto graphBytes = readEntryFile(modelPath, graphSize);
+  if (graphBytes.size() != graphSize)
+    throw std::runtime_error("tensor-parallel rank model changed while being read: " + spec.path);
   const bool fullK = usesQwenFullKProjection(steps, spec.role);
   if (fullK && (layerBegin != 0 || tensorShardV1.empty()))
     throw std::invalid_argument("full-K assembly requires a whole-model sealed tensor shard");
@@ -5328,10 +5501,9 @@ finalizeQwenTpEntry(const std::filesystem::path& root, const std::string& unitId
   if (!model.SerializeToString(&wire) || wire.empty()) {
     throw std::runtime_error("tensor-parallel entry graph failed to serialize");
   }
-  const std::vector<std::uint8_t> bytes(wire.begin(), wire.end());
-
-  // Verify after writing, not before: the digest must describe the file that is
-  // actually there, or a truncated write would still match its contract.
+  // A cache hit reuses the canonical file in place; only a miss writes through
+  // a unique staging name. Both paths end with a file whose bytes were compared
+  // against this serialization, so the digest never describes an unverified file.
   const auto target = root / name;
   {
     std::error_code directoryError;
@@ -5340,37 +5512,18 @@ finalizeQwenTpEntry(const std::filesystem::path& root, const std::string& unitId
       throw std::runtime_error(
         "tensor-parallel entry directory is unavailable: " + directoryError.message());
     }
-    const auto staging = target.string() + ".staging";
-    {
-      std::ofstream out(staging, std::ios::binary | std::ios::trunc);
-      if (!out) {
-        throw std::runtime_error("tensor-parallel entry file is not writable: " +
-                                 staging);
-      }
-      out.write(wire.data(), static_cast<std::streamsize>(wire.size()));
-      out.flush();
-      if (!out) {
-        throw std::runtime_error("tensor-parallel entry write failed: " + staging);
+    if (!entryFileMatchesWire(target, wire)) {
+      publishEntryFile(target, wire);
+      if (!entryFileMatchesWire(target, wire)) {
+        throw std::runtime_error(
+          "tensor-parallel entry file does not match the serialized graph: " +
+          target.string());
       }
     }
-    std::error_code renameError;
-    std::filesystem::rename(staging, target, renameError);
-    if (renameError) {
-      std::error_code cleanupError;
-      std::filesystem::remove(staging, cleanupError);
-      throw std::runtime_error("tensor-parallel entry rename failed: " +
-                               renameError.message());
-    }
-  }
-  const auto written = readEntryFile(target);
-  if (written.size() != bytes.size() ||
-      !std::equal(written.begin(), written.end(), bytes.begin())) {
-    throw std::runtime_error(
-      "tensor-parallel entry file does not match the serialized graph: " +
-      target.string());
   }
   contract.relativeGraphPath = name.generic_string();
-  contract.graphDigest = sha256Hex(written);
+  contract.graphDigest = sha256Hex(ndn::span<const std::uint8_t>(
+    reinterpret_cast<const std::uint8_t*>(wire.data()), wire.size()));
   contract.validate();
   return contract;
 }

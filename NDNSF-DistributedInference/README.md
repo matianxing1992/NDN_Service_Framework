@@ -221,6 +221,10 @@ other component budgets remain operator assertions for the configured workload,
 not validated context-dependent memory estimates. Rank-sharded and native
 postprocessing roles do not use this unsharded initializer check.
 
+For compiled CUDA TP generation, the terminal Provider can copy only the final
+prefill logits row to the host sampler. The model still computes the original
+logits, and full-output observers receive the complete tensor.
+
 ## Signed deployment and preplanned requests (Spec 116)
 
 Native warm invocations retain their authenticated fixed-role reference.

@@ -4,6 +4,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NdnsfCollectiveControl.hpp"
 
 #include <ndn-cxx/name.hpp>
+#include <ndn-cxx/util/span.hpp>
 
 #include <chrono>
 #include <atomic>
@@ -13,13 +14,16 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 namespace ndnsf::di {
 
 class NativeWorkStatistics;
+class NdnsfCollaborationDependencyIo;
 
 using ProviderGroupBytes = std::vector<std::uint8_t>;
 
@@ -206,6 +210,35 @@ public:
 
   const GroupCapabilityV1& capability() const;
   bool hasCapability() const noexcept;
+
+  /**
+   * One admitted capability member paired with the typed Provider Name and
+   * canonical decimal rank prepared once after authenticated create/install.
+   * The references and rank view remain valid until exclusive capability
+   * replacement or destruction.
+   */
+  struct MemberBinding
+  {
+    const GroupMemberV1& member;
+    const ndn::Name& name;
+    std::string_view rank;
+  };
+
+  /**
+   * First prepared member whose typed Provider Name equals provider.
+   * Reuses the parsed Name for an exact signed spelling and supports equivalent
+   * URI spellings. Returns no binding if no capability or matching member exists.
+   */
+  std::optional<MemberBinding>
+  findMemberBindingByProviderUri(std::string_view provider) const;
+
+  /**
+   * First prepared member whose canonical decimal rank equals rank exactly, so
+   * leading-zero aliases do not match. Returns no binding if no capability or
+   * matching member exists.
+   */
+  std::optional<MemberBinding>
+  findMemberBinding(std::string_view rank) const;
 
   /**
    * Bounded lookup in the installed authenticated capability.  The index is
@@ -414,6 +447,79 @@ private:
     ProviderGroupBytes plaintext;
     std::string manifestDigest;
   };
+  friend class NdnsfCollaborationDependencyIo;
+
+  /**
+   * Fill a default-constructed manifest in place. When digest is non-null,
+   * store the SHA-256 hex of exactly the canonical bytes passed to the signer,
+   * so callers that need the digest do not serialize it again. The segment
+   * container may own bytes or hold borrowed read-only views; its definition
+   * lives in ProviderGroupCoordinator.cpp.
+   */
+  template <typename SegmentContainer>
+  void
+  makeManifestImpl(CollectiveOperationManifestV1& manifest,
+                   const GroupOperationV1& operation,
+                   const std::string& producerRank,
+                   const std::string& sourceLayoutDigest,
+                   const std::string& targetLayoutDigest,
+                   const std::string& tensorDigest,
+                   const SegmentContainer& plaintextSegments,
+                   std::uint64_t createdAtMs,
+                   std::string* digest) const;
+
+  /**
+   * Shared typed seal implementation. Returns the sealed operation and the
+   * manifest digest derived from the same canonical bytes that were signed.
+   */
+  template <typename SegmentContainer>
+  std::pair<SealedCollectiveOperationV1, std::string>
+  sealOperationWithNamesImpl(
+    const GroupOperationV1& operation,
+    const std::string& producerRank,
+    const std::string& sourceLayoutDigest,
+    const std::string& targetLayoutDigest,
+    const std::string& tensorDigest,
+    const SegmentContainer& plaintextSegments,
+    std::uint64_t createdAtMs,
+    const std::vector<ndn::Name>& exactDataNames);
+
+  /**
+   * knownManifestDigest must be the digest of the operation's signed canonical
+   * bytes produced by makeManifestImpl. Null requests a fresh digest.
+   */
+  static std::vector<ProviderGroupBytes>
+  encodeSegmentsCompactImpl(const SealedCollectiveOperationV1& operation,
+                            const std::string* knownManifestDigest);
+
+  /**
+   * Seal and compact-encode with the digest derived once from the signed bytes.
+   * Exposed only to NdnsfCollaborationDependencyIo for the exact tensor path.
+   * The plaintext spans are borrowed read-only for this synchronous call and
+   * are never retained or copied in bulk.
+   */
+  std::vector<ProviderGroupBytes>
+  sealAndEncodeSegmentsCompact(
+    const GroupOperationV1& operation,
+    const std::string& producerRank,
+    const std::string& sourceLayoutDigest,
+    const std::string& targetLayoutDigest,
+    const std::string& tensorDigest,
+    const std::vector<ndn::span<const std::uint8_t>>& plaintextSegments,
+    std::uint64_t createdAtMs,
+    const std::vector<ndn::Name>& exactDataNames,
+    const std::shared_ptr<NativeWorkStatistics>& encodeStatistics);
+
+  /**
+   * With a non-null output, a secure compact segment may borrow its ciphertext
+   * from the caller's wire. The caller must keep that wire alive and immutable
+   * through synchronous admission. A null output requests an owning decode.
+   */
+  static SealedCollectiveOperationV1
+  decodeSegmentImpl(ndn::span<const std::uint8_t> wire,
+                    const std::string& expectedDataName,
+                    ndn::span<const std::uint8_t>* borrowedCiphertext);
+
   RuntimeKeySnapshot captureRuntimeKey() const;
   bool runtimeKeyActive(const RuntimeKeySnapshot& snapshot) const;
   bool runtimeKeyActiveLocked(const RuntimeKeySnapshot& snapshot) const;
@@ -428,16 +534,31 @@ private:
                        std::vector<GroupOperationRunV1> operationRuns,
                        std::uint64_t maxInflightBytes, std::uint64_t noProgressMs,
                        std::uint64_t hardDeadlineMs);
+  // Borrowed installed-capability view for synchronous permission checks.
+  // Callers must not retain it across a user callback or capability replacement.
+  const GroupOperationV1&
+  lookupOperation(std::uint64_t operationIndex) const;
+  const GroupOperationV1&
+  findOperationBorrowed(std::uint64_t operationIndex) const;
   void validateManifestAgainstCapability(
     const CollectiveOperationManifestV1& manifest) const;
   OpenedSegment
   openBoundSegment(const CollectiveOperationManifestV1& manifest,
-                   const NdnsfDataV1Segment& segment, const std::string& canonicalName,
+                   const NdnsfDataV1Segment& segment,
+                   ndn::span<const std::uint8_t> ciphertext,
+                   const std::string& canonicalName,
                    const RuntimeKeySnapshot& snapshot);
   std::pair<DataSegmentReplayWindow::Result, ProviderGroupBytes>
   acceptAndOpenBoundSegment(const CollectiveOperationManifestV1& manifest,
                             const NdnsfDataV1Segment& segment,
+                            ndn::span<const std::uint8_t> ciphertext,
                             const std::string& canonicalName);
+  std::pair<DataSegmentReplayWindow::Result, ProviderGroupBytes>
+  acceptAndOpenSegmentWithNameBorrowed(
+    const CollectiveOperationManifestV1& manifest,
+    const NdnsfDataV1Segment& segment,
+    ndn::span<const std::uint8_t> ciphertext,
+    const ExactSegmentName& expectedDataName);
   DataSegmentReplayWindow&
   replayWindow(std::uint64_t operationIndex, const std::string& manifestDigest);
 

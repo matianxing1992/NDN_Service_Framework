@@ -1324,7 +1324,8 @@ requireCudaDevice(const OnnxRuntimeProviderSelection& selection)
  * CPU-only build and avoids adding a hard CUDA toolkit link dependency.
  */
 void
-copyOrtTensorToHost(const Ort::Value& source, void* destination, std::size_t bytes)
+copyOrtTensorToHost(const Ort::Value& source, void* destination, std::size_t bytes,
+                    std::size_t byteOffset = 0)
 {
   if (bytes == 0) {
     return;
@@ -1333,9 +1334,11 @@ copyOrtTensorToHost(const Ort::Value& source, void* destination, std::size_t byt
     throw std::runtime_error("cannot copy an empty ONNX Runtime tensor buffer");
   }
 
+  // A range copy is allowed only after the caller has checked the tensor extent.
+  const auto* sourceData = static_cast<const std::uint8_t*>(source.GetTensorRawData()) + byteOffset;
   const auto memoryInfo = source.GetTensorMemoryInfo();
   if (memoryInfo.GetDeviceType() == OrtMemoryInfoDeviceType_CPU) {
-    std::memcpy(destination, source.GetTensorRawData(), bytes);
+    std::memcpy(destination, sourceData, bytes);
     return;
   }
   if (memoryInfo.GetDeviceType() != OrtMemoryInfoDeviceType_GPU) {
@@ -1351,7 +1354,7 @@ copyOrtTensorToHost(const Ort::Value& source, void* destination, std::size_t byt
   // cudaMemcpyDeviceToHost from cuda_runtime_api.h.  Do not include the CUDA
   // toolkit header here: CPU-only builds must remain independent of it.
   const int status = cuda.memcpy(
-    destination, source.GetTensorRawData(), bytes, cudaMemcpyDeviceToHost);
+    destination, sourceData, bytes, cudaMemcpyDeviceToHost);
   if (status != 0) {
     throw std::runtime_error(
       "failed to copy CUDA ONNX tensor to host (cudaMemcpy status " +
@@ -3177,6 +3180,10 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
   std::vector<Ort::Value> outputs;
   std::optional<Ort::IoBinding> ioBinding;
   std::size_t deviceStateOutputsBound = 0;
+  auto* outputObserver = dynamic_cast<OnnxOutputTensorObserver*>(m_impl->stateObserver.get());
+  const bool exportPrefillLastLogits = deviceResidentState && !outputObserver &&
+    effectiveContext.streamingStateExecution && effectiveContext.inferenceEpoch == 0 &&
+    !m_spec.onnxLastSequenceRowOutput.empty();
   const bool logRunPhase = collectBackendTiming && isRuntimeEvidenceEnabled();
   std::string phaseAttempt;
   std::vector<std::pair<std::string, std::string>> phaseFields;
@@ -3223,6 +3230,10 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
         // retained in the session map and rebound on the next epoch.
         ioBinding->BindOutput(name.c_str(), m_impl->cudaMemoryInfo->GetConst());
         ++deviceStateOutputsBound;
+      }
+      else if (!stateOutput && exportPrefillLastLogits &&
+               name == m_spec.onnxLastSequenceRowOutput) {
+        ioBinding->BindOutput(name.c_str(), m_impl->cudaMemoryInfo->GetConst());
       }
       else {
         ioBinding->BindOutput(name.c_str(), memoryInfo.GetConst());
@@ -3449,7 +3460,11 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
     ? dynamic_cast<const OnnxCompleteKvStateObserver*>(m_impl->stateObserver.get()) : nullptr;
   const bool completeSmallState = completeObserver &&
     completeObserver->wantsCompleteSmallState(effectiveContext);
-  auto* outputObserver = dynamic_cast<OnnxOutputTensorObserver*>(m_impl->stateObserver.get());
+  const auto outputNameFor = [&](std::size_t index) {
+    auto name = metadataValue(m_spec,
+      {"outputAlias." + outputNames[index], "output_alias." + outputNames[index]});
+    return name.empty() ? outputNames[index] : name;
+  };
   std::vector<OnnxKvStateSample> stateSamples;
   for (std::size_t i = 0; i < outputs.size(); ++i) {
     auto& value = outputs[i];
@@ -3459,13 +3474,17 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
     auto tensorInfo = value.GetTensorTypeAndShapeInfo();
     const auto elementType = fromOnnxElementType(tensorInfo.GetElementType());
     const auto count = tensorInfo.GetElementCount();
-    const auto outputBytes = static_cast<std::uint64_t>(
-      count * tensorElementByteSize(elementType));
+    const auto elementBytes = tensorElementByteSize(elementType);
+    const auto outputBytes = count * elementBytes;
     const bool stateOutput = residentState &&
       std::find(m_impl->statefulIo->stateOutputNames.begin(),
                 m_impl->statefulIo->stateOutputNames.end(), outputNames[i]) !=
         m_impl->statefulIo->stateOutputNames.end();
     const void* hostData = value.GetTensorRawData();
+    auto exportedBytes = outputBytes;
+    std::vector<std::int64_t> shape;
+    std::string outputName;
+    bool observeOutput = false;
     if (stateOutput) {
       NativeWorkScope stateWork(ctx.workStatistics, "onnx-output-state",
                                 NativeWorkKind::UNCLASSIFIED);
@@ -3506,33 +3525,46 @@ OnnxRuntimeModelRunner::runImpl(const RoleExecutionContext& ctx, InvocationKind 
       }
     }
     else {
-      if (value.GetTensorMemoryInfo().GetDeviceType() != OrtMemoryInfoDeviceType_CPU) {
+      outputName = outputNameFor(i);
+      observeOutput = outputObserver && outputObserver->wantsOutput(effectiveContext, outputName);
+      const auto deviceType = value.GetTensorMemoryInfo().GetDeviceType();
+      if (deviceType != OrtMemoryInfoDeviceType_CPU) {
         NativeWorkScope copyWork(ctx.workStatistics, "onnx-output-device-copy",
                                  NativeWorkKind::UNCLASSIFIED);
-        outputHostBuffers.emplace_back(count * tensorElementByteSize(elementType), 0);
-        copyOrtTensorToHost(value, outputHostBuffers.back().data(), outputHostBuffers.back().size());
+        std::size_t offset = 0;
+        if (exportPrefillLastLogits && deviceType == OrtMemoryInfoDeviceType_GPU &&
+            outputNames[i] == m_spec.onnxLastSequenceRowOutput &&
+            (elementType == TensorElementType::Float32 ||
+             elementType == TensorElementType::Float16)) {
+          shape = tensorInfo.GetShape();
+          if (shape.size() == 3 && shape[0] == 1 && shape[1] > 1 && shape[2] > 0) {
+            const auto sequence = static_cast<std::uint64_t>(shape[1]);
+            if (count > std::numeric_limits<std::size_t>::max() / elementBytes ||
+                count % sequence != 0 || count / sequence != static_cast<std::uint64_t>(shape[2]))
+              throw std::runtime_error("ONNX terminal logits extent does not match its shape");
+            exportedBytes = outputBytes / static_cast<std::size_t>(sequence);
+            offset = outputBytes - exportedBytes;
+            shape[1] = 1;
+          }
+        }
+        outputHostBuffers.emplace_back(exportedBytes, 0);
+        copyOrtTensorToHost(value, outputHostBuffers.back().data(), exportedBytes, offset);
         hostData = outputHostBuffers.back().data();
       }
-      m_impl->runtimeMetrics.activationOutputBytes += outputBytes;
+      m_impl->runtimeMetrics.activationOutputBytes += exportedBytes;
       if (deviceResidentState) {
-        m_impl->runtimeMetrics.activationDeviceToHostBytes += outputBytes;
+        m_impl->runtimeMetrics.activationDeviceToHostBytes += exportedBytes;
       }
     }
     const auto* data = static_cast<const std::uint8_t*>(hostData);
     NamedTensorView tensor;
-    tensor.name = metadataValue(
-      m_spec,
-      {"outputAlias." + outputNames[i], "output_alias." + outputNames[i]});
-    if (tensor.name.empty()) {
-      tensor.name = outputNames[i];
-    }
-    if (!stateOutput && outputObserver && outputObserver->wantsOutput(effectiveContext, tensor.name)) {
+    tensor.name = stateOutput ? outputNameFor(i) : std::move(outputName);
+    if (observeOutput) {
       outputObserver->recordOutput(effectiveContext, sampleKvState(value, tensor.name, true));
     }
     tensor.elementType = elementType;
-    tensor.shape = tensorInfo.GetShape();
-    tensor.payload = ndn::span<const std::uint8_t>(
-      data, count * tensorElementByteSize(elementType));
+    tensor.shape = shape.empty() ? tensorInfo.GetShape() : std::move(shape);
+    tensor.payload = ndn::span<const std::uint8_t>(data, exportedBytes);
     validateNamedTensorView(tensor);
     borrowedOutputBytes += tensor.payload.size();
     namedOutputs.push_back(std::move(tensor));

@@ -200,6 +200,7 @@ std::shared_ptr<NativeModelRunner>
 prepareQwenTensorInterval(const NativeModelRunnerSpec& spec,
                           const std::vector<NativeExecutionStepSpec>& steps,
                           const NativeModelRunnerFactory& factory,
+                          bool sampleLastLogitsOnly,
                           const std::function<void()>& requireActive);
 
 } // namespace ndnsf::di::qwen

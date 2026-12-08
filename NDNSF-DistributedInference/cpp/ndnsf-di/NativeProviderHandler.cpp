@@ -4873,7 +4873,17 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
               std::vector<NativeExecutionStepSpec> steps;
               for (const auto& step : projection.plan.steps)
                 if (step.unitId == role) steps.push_back(step);
-              return qwen::prepareQwenTensorInterval(spec, steps, *runnerFactory, [&] {
+              const auto headStep = role + "/HEAD";
+              const bool sampleLastLogitsOnly = projection.dataflow.terminalResponseOwner &&
+                std::none_of(projection.plan.dependencies.begin(), projection.plan.dependencies.end(),
+                  [&] (const auto& edge) {
+                    if (edge.operationKind == "TOKEN_FEEDBACK") return false;
+                    if (!edge.producerStepId.empty()) return edge.producerStepId == headStep;
+                    return std::find(edge.producers.begin(), edge.producers.end(), role) !=
+                      edge.producers.end();
+                  });
+              return qwen::prepareQwenTensorInterval(spec, steps, *runnerFactory,
+                                                    sampleLastLogitsOnly, [&] {
                 if (!ctx.hasCurrentWorkAuthority() ||
                     std::chrono::steady_clock::now() >= ctx.assignment().workDeadline ||
                     (ctx.isStreamed() && ctx.streamCancelled()))

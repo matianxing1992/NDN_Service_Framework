@@ -5478,6 +5478,8 @@ struct NativeSelectionProjectionRoleFactory::State
 
   ~State()
   {
+    // The worker borrows this state's immutable inputs. Drain it before member
+    // destruction releases those inputs.
     if (pending.valid())
       pending.wait();
   }
@@ -5489,13 +5491,11 @@ struct NativeSelectionProjectionRoleFactory::State
   mutable std::mutex mutex;
   std::shared_ptr<const std::vector<NativeExecutionStepSpec>> ownedSteps;
   bool validated = false;
-  // Generation walks strictly increasing epoch sequences. Building a sequence's
-  // role spec re-derives every published/fetched endpoint and its execution
-  // object digest, which costs a few milliseconds per token. Keep the already
-  // admitted specs and build the next sequence on a helper thread while the
-  // current token executes, so the decode leaves the token's critical path.
-  mutable std::map<std::uint64_t, RoleSpec> cache;
-  mutable std::future<void> pending;
+  // Generation advances one epoch at a time. Speculating the next epoch hides
+  // its endpoint derivation from the current token, but a retained map copied a
+  // deep RoleSpec on every epoch hit and grew without bound. Keep exactly one
+  // future instead and move its value out on a matching call.
+  mutable std::future<RoleSpec> pending;
   mutable std::uint64_t pendingSequence = std::numeric_limits<std::uint64_t>::max();
 };
 
@@ -5517,94 +5517,95 @@ RoleSpec
 NativeSelectionProjectionRoleFactory::operator()(
   std::uint64_t sequence, const std::shared_ptr<NativeWorkStatistics>& statistics) const
 {
-  const auto startPrefetch = [state = m_state] (std::uint64_t next) {
-    for (;;) {
-      std::future<void> stale;
-      {
-        std::lock_guard<std::mutex> stateLock(state->mutex);
-        if (state->pending.valid()) {
-          if (state->pendingSequence == next)
-            return;
-          stale = std::move(state->pending);
-          state->pendingSequence = std::numeric_limits<std::uint64_t>::max();
-        }
-        else {
-          const auto& generation = state->projection.generationContract;
-          if (!generation.enabled)
-            return;
-          while (next <= generation.maxGeneratedTokens && state->cache.count(next) != 0)
-            ++next;
-          if (next > generation.maxGeneratedTokens)
-            return;
-          state->pendingSequence = next;
-          state->pending = std::async(std::launch::async, [state = state.get(), next] {
-            auto spec = roleSpecFromSelectionProjectionV3Impl(
-              state->projection, state->localProvider, next, state->dependencies, false,
-              state->ownedSteps);
-            if (state->preparePrefetchedRole)
-              state->preparePrefetchedRole(spec);
-            std::lock_guard<std::mutex> cacheLock(state->mutex);
-            state->cache.emplace(next, std::move(spec));
-          });
-          return;
-        }
-      }
-      stale.wait();
+  // The state mutex serializes API calls. The worker below never takes it and
+  // never mutates factory state: it captures immutable inputs, an owned step
+  // snapshot and the optional preparation callback, then returns a RoleSpec
+  // through the one pending future.
+  const auto startPrefetchLocked = [] (State& state, std::uint64_t next) {
+    const auto& generation = state.projection.generationContract;
+    if (!generation.enabled || next > generation.maxGeneratedTokens)
+      return;
+    if (state.pending.valid()) {
+      // Preserve the epoch the next call will consume. An in-flight unrelated
+      // epoch may finish, but the single slot forbids launching a second one.
+      if (state.pendingSequence == next)
+        return;
+      if (state.pending.wait_for(std::chrono::seconds::zero()) !=
+          std::future_status::ready)
+        return;
+      // A completed unrelated future can be discarded to free the slot. It is
+      // ready, so releasing it cannot block on the worker.
+      state.pending = std::future<RoleSpec>{};
+      state.pendingSequence = std::numeric_limits<std::uint64_t>::max();
     }
+    const auto* projection = &state.projection;
+    const auto* localProvider = &state.localProvider;
+    const auto* dependencies = &state.dependencies;
+    const auto ownedSteps = state.ownedSteps;
+    const auto prepare = state.preparePrefetchedRole;
+    auto future = std::async(std::launch::async,
+      [projection, localProvider, dependencies, ownedSteps, prepare, next] {
+        auto spec = roleSpecFromSelectionProjectionV3Impl(
+          *projection, *localProvider, next, *dependencies, false, ownedSteps);
+        if (prepare)
+          prepare(spec);
+        return spec;
+      });
+    state.pendingSequence = next;
+    state.pending = std::move(future);
   };
 
   NativeWorkScope decodeWork(statistics, "epoch-role-factory-decode", NativeWorkKind::LOCAL);
   NativeWorkScope lockWork(statistics, "epoch-role-factory-lock", NativeWorkKind::WAIT);
-  for (;;) {
-    std::optional<RoleSpec> cached;
-    std::future<void> waitFor;
+  std::lock_guard<std::mutex> lock(m_state->mutex);
+  // Only acquisition is lock wait; state inspection and materialization are
+  // local decode work. A prefetch wait is a nested WAIT span, so the decode
+  // phase's exclusive time excludes it while the phase names stay stable.
+  lockWork.finish();
+
+  if (m_state->pending.valid() && m_state->pendingSequence == sequence) {
+    auto pending = std::move(m_state->pending);
+    m_state->pendingSequence = std::numeric_limits<std::uint64_t>::max();
+    std::optional<RoleSpec> prefetched;
     {
-      std::lock_guard<std::mutex> lock(m_state->mutex);
-      const auto found = m_state->cache.find(sequence);
-      if (found != m_state->cache.end())
-        cached = found->second;
-      else if (m_state->pending.valid() && m_state->pendingSequence == sequence)
-        waitFor = std::move(m_state->pending);
-    }
-    lockWork.finish();
-    if (cached) {
-      startPrefetch(sequence + 1);
-      return std::move(*cached);
-    }
-    if (waitFor.valid()) {
-      NativeWorkScope waitWork(statistics, "epoch-role-factory-prefetch", NativeWorkKind::WAIT);
-      waitFor.wait();
-      continue;
-    }
-    if (!m_state->validated) {
-      // The first sequence validates the generation contract and owns the step
-      // template shared by every later epoch.
-      auto first = roleSpecFromSelectionProjectionV3Impl(
-        m_state->projection, m_state->localProvider, 0, m_state->dependencies, true);
-      {
-        std::lock_guard<std::mutex> lock(m_state->mutex);
-        if (!m_state->validated) {
-          m_state->ownedSteps = first.steps;
-          m_state->validated = true;
-        }
-        m_state->cache.emplace(0, first);
+      NativeWorkScope waitWork(statistics, "epoch-role-factory-prefetch",
+                               NativeWorkKind::WAIT);
+      try {
+        prefetched.emplace(pending.get());
       }
-      if (sequence == 0) {
-        startPrefetch(1);
-        return first;
+      catch (...) {
+        // A prefetched build or preparation failure is advisory. Fall through
+        // to authoritative synchronous materialization; a genuinely invalid
+        // role still rejects there.
       }
-      continue;
     }
-    auto spec = roleSpecFromSelectionProjectionV3Impl(
-      m_state->projection, m_state->localProvider, sequence, m_state->dependencies, false,
-      m_state->ownedSteps);
-    {
-      std::lock_guard<std::mutex> lock(m_state->mutex);
-      m_state->cache.emplace(sequence, spec);
+    if (prefetched) {
+      startPrefetchLocked(*m_state, sequence + 1);
+      return std::move(*prefetched);
     }
-    startPrefetch(sequence + 1);
-    return spec;
   }
+
+  if (!m_state->validated) {
+    // The first call validates the generation contract and owns the step
+    // template shared by every later epoch, even when that call is out of
+    // order. Epoch zero is not retained; later calls re-materialize on demand.
+    auto first = roleSpecFromSelectionProjectionV3Impl(
+      m_state->projection, m_state->localProvider, 0, m_state->dependencies, true);
+    m_state->ownedSteps = first.steps;
+    m_state->validated = true;
+    if (sequence == 0) {
+      startPrefetchLocked(*m_state, 1);
+      return first;
+    }
+  }
+
+  // A miss, including a repeated or out-of-order epoch, materializes the exact
+  // sealed projection directly instead of retaining per-epoch state.
+  auto spec = roleSpecFromSelectionProjectionV3Impl(
+    m_state->projection, m_state->localProvider, sequence, m_state->dependencies, false,
+    m_state->ownedSteps);
+  startPrefetchLocked(*m_state, sequence + 1);
+  return spec;
 }
 
 std::string

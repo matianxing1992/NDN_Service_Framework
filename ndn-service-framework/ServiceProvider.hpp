@@ -41,6 +41,7 @@
 #include <string_view>
 #include <condition_variable>
 #include <deque>
+#include <list>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -1323,6 +1324,7 @@ namespace ndn_service_framework{
                 ndn::Name m_requestId;
                 RequestMessage m_requestMessage;
                 CollaborationAssignment m_assignment;
+                const ndn::Name m_pendingKey;
                 std::shared_ptr<ScopedProtectedObjectKeys> m_objectKeys;
                 std::shared_ptr<std::atomic<bool>> m_workAuthorityRevoked =
                     std::make_shared<std::atomic<bool>>(false);
@@ -3625,10 +3627,16 @@ namespace ndn_service_framework{
                 ndn::time::steady_clock::time_point requestedAt;
                 ndn::time::steady_clock::time_point expiresAt;
             };
-            std::map<ndn::Name, std::deque<PendingImsInterest>> m_pendingImsInterestsByName;
+            using PendingImsInterestList = std::list<PendingImsInterest>;
+            using PendingImsInterestIterator = PendingImsInterestList::iterator;
+            PendingImsInterestIterator erasePendingImsExactLocked(
+                PendingImsInterestIterator it);
+            // One owner for live exact waiters in insertion order. Each map
+            // bucket holds iterators into this list; removal updates both.
+            PendingImsInterestList m_pendingExactImsInterests;
+            std::map<ndn::Name, std::vector<PendingImsInterestIterator>>
+                m_pendingImsInterestsByName;
             std::vector<PendingImsInterest> m_pendingPrefixImsInterests;
-            std::deque<ndn::Name> m_pendingImsInsertionOrder;
-            size_t m_pendingImsInterestCount = 0;
 
             OptionalServiceDiscovery m_ServiceDiscovery;
             std::map<std::string, std::string> m_ndnsdMeta;

@@ -949,7 +949,7 @@ ProviderRoleWorker::executeAsyncImpl(
         cancellable->supportsPromptPrefetchCancellation(edge);
       if (item.role.steps && !item.role.steps->empty() && !edge.consumerStepId.empty() &&
           !prefetchPeer) {
-        item.deferredInputsByScope.emplace(edge.scope, edge);
+        item.deferredInputsByScope.emplace(edge.scope);
         if (collectDiagnostics) item.inputTimings.push_back(std::move(timing));
         continue;
       }
@@ -977,7 +977,7 @@ ProviderRoleWorker::executeAsyncImpl(
   if (!pendingInputs.empty() && item.role.steps && !item.role.steps->empty()) {
     for (auto& pending : pendingInputs) {
       item.pendingInputsByScope.emplace(pending.edge.scope, PendingStepInput{
-        std::move(pending.future).share(), std::move(pending.notifyWhenReady),
+        std::move(pending.future), std::move(pending.notifyWhenReady),
         std::move(pending.neededByStep)});
       if (collectDiagnostics) item.inputTimings.push_back(std::move(pending.timing));
     }
@@ -1181,6 +1181,7 @@ ProviderRoleWorker::admitFetchedStepInput(WorkItem& item, const DependencyEdge& 
     return admitPeerContribution(item.role, edge, std::move(bundle));
   completeStageTransferObservation(edge, bundle, "receive");
   const auto observation = bundle.transferObservation;
+  observation->localCopyBytes = 0; // The step's exclusive future moved the payload.
   const auto bytes = stagedWireBytes(bundle);
   bundle = admitPeerContribution(item.role, edge, std::move(bundle));
 
@@ -2074,7 +2075,7 @@ ProviderRoleWorker::runSealedInterval(WorkItem& item, const NativeStepInterval& 
         }
         auto read = startRoleInput(*item.io, item.sessionId, edge, true);
         const auto inserted = item.pendingInputsByScope.emplace(edge.scope,
-          PendingStepInput{std::move(read.result).share(), std::move(read.notifyWhenReady),
+          PendingStepInput{std::move(read.result), std::move(read.notifyWhenReady),
                            std::move(read.neededByStep)}).second;
         if (!inserted)
           throw std::logic_error("sealed interval starts a duplicate partial read");
@@ -2299,7 +2300,7 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
       }
       auto operation = startRoleInput(*item.io, item.sessionId, edge, true);
       const auto inserted = item.pendingInputsByScope.emplace(edge.scope, PendingStepInput{
-        std::move(operation.result).share(), std::move(operation.notifyWhenReady),
+        std::move(operation.result), std::move(operation.notifyWhenReady),
         std::move(operation.neededByStep)});
       if (!inserted.second)
         throw std::runtime_error("sealed step remote input started twice: " + edge.scope);

@@ -11,12 +11,12 @@
 #include <cstdint>
 #include <functional>
 #include <future>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace ndnsf::di {
@@ -103,6 +103,9 @@ private:
   startPrefetch(const std::string& sessionId, const DependencyEdge& edge, bool observeFirstRead);
 
   ndn_service_framework::ServiceProvider::CollaborationContext& m_ctx;
+  // CollaborationContext fixes the requester Name at construction. Keep its
+  // canonical URI once for manifest signing and verification.
+  const std::string m_requesterCanonicalUri;
   int m_fetchTimeoutMs = 30000;
   std::size_t m_maxSegmentSize = 7000;
   int m_freshnessMs = 60000;
@@ -127,7 +130,8 @@ private:
     std::optional<ndn_service_framework::CollaborationTransferMetrics> retainedMetrics;
   };
   std::mutex m_tensorPublicationMutex;
-  std::map<ndn::Name, CachedTensorPublication> m_tensorPublications;
+  // Exact lookup by the complete component sequence of the validated Name.
+  std::unordered_map<std::string, CachedTensorPublication> m_tensorPublications;
   std::size_t m_tensorPublicationBytes = 0;
   // One invocation-owned advisory, learned only from a fully admitted decode
   // object. It never authorizes input or replaces the next signed manifest.

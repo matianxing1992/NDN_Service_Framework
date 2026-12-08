@@ -1423,6 +1423,9 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   if (split.contains("tensor_projection") &&
       (route != CatalogRoute::QWEN || (projectionMode != "partial-sum" && !fullK)))
     throw std::invalid_argument("unsupported tensor projection mode");
+  // Reject the removed field instead of silently accepting work this build does not run.
+  if (split.contains("tensor_local_mlp_layers"))
+    throw std::invalid_argument("tensor_local_mlp_layers is not supported");
   const bool sourceBoundTensorPlan = route == CatalogRoute::QWEN &&
     (split.at("roles").size() > 1 || weights != split.end() || fullK) &&
     std::any_of(split.at("tensor_degrees").begin(), split.at("tensor_degrees").end(),

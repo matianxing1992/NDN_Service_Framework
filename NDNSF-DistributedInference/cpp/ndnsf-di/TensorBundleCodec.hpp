@@ -114,6 +114,22 @@ struct TensorObjectManifestV1
   void validate() const;
   std::vector<std::uint8_t> signingBytes() const;
   std::string digest() const;
+
+  /**
+   * Complete one decoded context-compact manifest after the receiver restored
+   * every signed field and authenticated the ciphertext commitment.
+   *
+   * The object must still be compact and must not carry a supplied
+   * objectManifestDigest. The restored context is validated, the canonical
+   * signing bytes are encoded once, and their SHA-256 digest is stored. The
+   * same bytes are returned so the caller can verify the producer signature
+   * unchanged. On failure the compact state and digest are left untouched.
+   */
+  std::vector<std::uint8_t> completeCompactContext();
+
+private:
+  void validateStructure(bool compactContext) const;
+  std::vector<std::uint8_t> encodeSigningBytes() const;
 };
 
 std::vector<std::uint8_t>
@@ -124,6 +140,10 @@ encodeTensorObjectManifestContextCompact(const TensorObjectManifestV1& manifest)
 
 TensorObjectManifestV1
 decodeTensorObjectManifest(const std::vector<std::uint8_t>& wire);
+
+/** Decode one manifest from caller-owned immutable bytes without copying them. */
+TensorObjectManifestV1
+decodeTensorObjectManifestView(ndn::span<const std::uint8_t> wire);
 
 // Framing only: callers still verify the restored manifest and inner segment.
 std::vector<std::uint8_t>
@@ -136,8 +156,23 @@ std::pair<std::vector<std::uint8_t>, std::vector<std::uint8_t>>
 decodeTensorManifestWithFirstSegment(const std::vector<std::uint8_t>& wire,
                                     std::size_t maxWireBytes);
 
+/** Bounded inline framing split into two views of `wire`.
+ *
+ * A legacy plain manifest returns `{wire, {}}`. When the marker is present the
+ * manifest and the always-final first segment are nonempty subviews, with all
+ * framing and trailing-byte checks identical to the owning decoder. The caller
+ * keeps `wire` alive and unchanged while either view is used.
+ */
+std::pair<ndn::span<const std::uint8_t>, ndn::span<const std::uint8_t>>
+splitTensorManifestWithFirstSegment(ndn::span<const std::uint8_t> wire,
+                                    std::size_t maxWireBytes);
+
 std::string
 sha256TensorBytes(const std::vector<std::uint8_t>& bytes);
+
+/** SHA-256 over borrowed bytes; the digest string owns its storage. */
+std::string
+sha256TensorBytesView(ndn::span<const std::uint8_t> bytes);
 
 std::size_t
 tensorElementByteSize(TensorElementType elementType);
@@ -372,6 +407,30 @@ attachGenerationEpochLineage(const TensorBundle& bundle,
 
 std::optional<GenerationEpochLineageV1>
 extractGenerationEpochLineage(const TensorBundle& bundle);
+
+/** Transfer-relevant metadata inspected from one tensor bundle. */
+struct TensorBundleTransferMetadata
+{
+  /** Decoded tensor payload bytes. A raw legacy payload reports its own size and
+   *  a local value reports zero wire bytes, matching tensorPayloadBytes(). */
+  std::size_t tensorBytes = 0;
+  std::optional<GenerationEpochLineageV1> lineage;
+};
+
+/**
+ * Inspect one bundle for transfer accounting in a single codec pass.
+ *
+ * This reproduces the supported behavior and rejections of
+ * extractGenerationEpochLineage() followed by tensorPayloadBytes(): an encoded
+ * bundle is decoded once, its reserved lineage member is validated and decoded,
+ * and the remaining payload bytes are summed. A raw legacy payload, including
+ * an empty one, reports its own byte size and carries no lineage. A local value
+ * is validated and its lineage extracted with the existing rules while
+ * reporting zero wire bytes; carrying both a local value and a wire payload is
+ * rejected.
+ */
+TensorBundleTransferMetadata
+inspectTensorBundleForTransfer(const TensorBundle& bundle);
 
 TensorBundle
 stripGenerationEpochLineage(const TensorBundle& bundle);

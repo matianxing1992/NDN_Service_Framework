@@ -128,16 +128,22 @@ appendBytes(std::vector<std::uint8_t>& output, const std::uint8_t* data, std::si
   output.insert(output.end(), data, data + size);
 }
 
-std::vector<std::uint8_t>
-readBytes(const std::vector<std::uint8_t>& input, std::size_t& offset, std::size_t size)
+ndn::span<const std::uint8_t>
+readBytesView(ndn::span<const std::uint8_t> input, std::size_t& offset, std::size_t size)
 {
-  if (offset + size > input.size()) {
+  if (offset > input.size() || size > input.size() - offset) {
     throw std::invalid_argument("truncated tensor bundle bytes");
   }
-  std::vector<std::uint8_t> bytes(input.begin() + static_cast<std::ptrdiff_t>(offset),
-                                  input.begin() + static_cast<std::ptrdiff_t>(offset + size));
+  const auto bytes = input.subspan(offset, size);
   offset += size;
   return bytes;
+}
+
+std::vector<std::uint8_t>
+readBytes(ndn::span<const std::uint8_t> input, std::size_t& offset, std::size_t size)
+{
+  const auto bytes = readBytesView(input, offset, size);
+  return {bytes.begin(), bytes.end()};
 }
 
 void
@@ -178,16 +184,23 @@ readString(ndn::span<const std::uint8_t> input, std::size_t& offset)
   return value;
 }
 
-std::vector<std::uint8_t>
-readSizedBytes(const std::vector<std::uint8_t>& input,
-               std::size_t& offset,
-               std::size_t maxBytes)
+ndn::span<const std::uint8_t>
+readSizedBytesView(ndn::span<const std::uint8_t> input,
+                   std::size_t& offset, std::size_t maxBytes)
 {
   const auto size = readScalar<std::uint32_t>(input, offset);
   if (size > maxBytes) {
     throw std::invalid_argument("TensorObjectManifestV1 byte field exceeds bound");
   }
-  return readBytes(input, offset, size);
+  return readBytesView(input, offset, size);
+}
+
+std::vector<std::uint8_t>
+readSizedBytes(ndn::span<const std::uint8_t> input,
+               std::size_t& offset, std::size_t maxBytes)
+{
+  const auto bytes = readSizedBytesView(input, offset, maxBytes);
+  return {bytes.begin(), bytes.end()};
 }
 
 void
@@ -204,7 +217,7 @@ appendStrings(std::vector<std::uint8_t>& output,
 }
 
 std::vector<std::string>
-readStrings(const std::vector<std::uint8_t>& input, std::size_t& offset)
+readStrings(ndn::span<const std::uint8_t> input, std::size_t& offset)
 {
   const auto count = readScalar<std::uint32_t>(input, offset);
   if (count > MAX_MANIFEST_SEGMENTS) {
@@ -279,10 +292,10 @@ appendCompactDigestValue(std::vector<std::uint8_t>& output,
 }
 
 std::string
-readCompactDigestValue(const std::vector<std::uint8_t>& input,
+readCompactDigestValue(ndn::span<const std::uint8_t> input,
                        std::size_t& offset)
 {
-  const auto digest = readBytes(input, offset, 32);
+  const auto digest = readBytesView(input, offset, 32);
   return encodeSha256Digest(digest.data());
 }
 
@@ -412,6 +425,12 @@ GenerationEpochLineageV1::operator==(
 std::string
 sha256TensorBytes(const std::vector<std::uint8_t>& bytes)
 {
+  return sha256TensorBytesView(ndn::span<const std::uint8_t>(bytes));
+}
+
+std::string
+sha256TensorBytesView(ndn::span<const std::uint8_t> bytes)
+{
   std::vector<std::uint8_t> digest(EVP_MAX_MD_SIZE);
   unsigned int digestSize = 0;
   auto* context = EVP_MD_CTX_new();
@@ -437,6 +456,22 @@ sha256TensorBytes(const std::vector<std::uint8_t>& bytes)
 void
 TensorObjectManifestV1::validate() const
 {
+  validateStructure(compactContextRequired);
+  if (compactContextRequired) {
+    return;
+  }
+  if (!isSha256Digest(objectManifestDigest)) {
+    throw std::invalid_argument(
+      "TensorObjectManifestV1 contains a non-canonical digest");
+  }
+  if (objectManifestDigest != digest()) {
+    throw std::invalid_argument("TensorObjectManifestV1 digest mismatch");
+  }
+}
+
+void
+TensorObjectManifestV1::validateStructure(bool compactContext) const
+{
   if (unpackedBytes != 0 &&
       (unpackedBytes > MAX_PACKED_TENSOR_BYTES || unpackedBytes <= totalBytes)) {
     throw std::invalid_argument("invalid TensorObjectManifestV1 packed bounds");
@@ -446,7 +481,7 @@ TensorObjectManifestV1::validate() const
       segmentCount != 1 + (totalBytes - 1) / segmentSize) {
     throw std::invalid_argument("invalid TensorObjectManifestV1 segmentation");
   }
-  if (compactContextRequired) {
+  if (compactContext) {
     if (!isSha256Digest(contentDigest) || totalBytes == 0 ||
         segmentSize == 0 || segmentCount == 0 ||
         (!orderedSegmentDigests.empty() &&
@@ -468,7 +503,7 @@ TensorObjectManifestV1::validate() const
   for (const auto* value : {
          &capabilityDigest, &planDigest, &sourceLayoutDigest,
          &targetLayoutDigest, &tensorDigest, &contentDigest,
-         &endpointDigest, &manifestContractDigest, &objectManifestDigest}) {
+         &endpointDigest, &manifestContractDigest}) {
     if (!isSha256Digest(*value)) {
       throw std::invalid_argument(
         "TensorObjectManifestV1 contains a non-canonical digest");
@@ -496,9 +531,6 @@ TensorObjectManifestV1::validate() const
         "TensorObjectManifestV1 contains an invalid segment digest");
     }
   }
-  if (objectManifestDigest != digest()) {
-    throw std::invalid_argument("TensorObjectManifestV1 digest mismatch");
-  }
 }
 
 std::vector<std::uint8_t>
@@ -507,6 +539,12 @@ TensorObjectManifestV1::signingBytes() const
   if (compactContextRequired) {
     throw std::logic_error("tensor manifest context is not restored");
   }
+  return encodeSigningBytes();
+}
+
+std::vector<std::uint8_t>
+TensorObjectManifestV1::encodeSigningBytes() const
+{
   std::vector<std::uint8_t> output;
   const std::string marker = unpackedBytes == 0 ?
     "TensorObjectManifestV1" : "TensorObjectManifestV1Packed";
@@ -553,6 +591,28 @@ TensorObjectManifestV1::digest() const
 }
 
 std::vector<std::uint8_t>
+TensorObjectManifestV1::completeCompactContext()
+{
+  if (!compactContextRequired) {
+    throw std::logic_error("tensor manifest is not context-compact");
+  }
+  if (!objectManifestDigest.empty()) {
+    throw std::invalid_argument(
+      "context-compact tensor manifest supplied an object digest");
+  }
+  if (!isSha256Digest(compactSegmentDigestCommitment)) {
+    throw std::invalid_argument(
+      "invalid context-compact TensorObjectManifestV1 commitment");
+  }
+  validateStructure(false);
+  auto signingBytes = encodeSigningBytes();
+  auto objectDigest = sha256TensorBytes(signingBytes);
+  objectManifestDigest = std::move(objectDigest);
+  compactContextRequired = false;
+  return signingBytes;
+}
+
+std::vector<std::uint8_t>
 encodeTensorObjectManifest(const TensorObjectManifestV1& manifest)
 {
   manifest.validate();
@@ -587,6 +647,19 @@ std::pair<std::vector<std::uint8_t>, std::vector<std::uint8_t>>
 decodeTensorManifestWithFirstSegment(const std::vector<std::uint8_t>& wire,
                                     std::size_t maxWireBytes)
 {
+  const auto views = splitTensorManifestWithFirstSegment(wire, maxWireBytes);
+  std::pair<std::vector<std::uint8_t>, std::vector<std::uint8_t>> result;
+  result.first.assign(views.first.begin(), views.first.end());
+  if (!views.second.empty()) {
+    result.second.assign(views.second.begin(), views.second.end());
+  }
+  return result;
+}
+
+std::pair<ndn::span<const std::uint8_t>, ndn::span<const std::uint8_t>>
+splitTensorManifestWithFirstSegment(ndn::span<const std::uint8_t> wire,
+                                    std::size_t maxWireBytes)
+{
   constexpr std::array<std::uint8_t, 8> marker{{'N','D','I','M','S','0','0','1'}};
   if (wire.empty() || wire.size() > maxWireBytes)
     throw std::invalid_argument("inline tensor manifest exceeds packet bound");
@@ -594,11 +667,11 @@ decodeTensorManifestWithFirstSegment(const std::vector<std::uint8_t>& wire,
       !std::equal(marker.begin(), marker.end(), wire.begin()))
     return {wire, {}};
   std::size_t offset = marker.size();
-  auto manifest = readSizedBytes(wire, offset, maxWireBytes);
-  auto segment = readSizedBytes(wire, offset, maxWireBytes);
+  const auto manifest = readSizedBytesView(wire, offset, maxWireBytes);
+  const auto segment = readSizedBytesView(wire, offset, maxWireBytes);
   if (manifest.empty() || segment.empty() || offset != wire.size())
     throw std::invalid_argument("invalid inline tensor manifest framing");
-  return {std::move(manifest), std::move(segment)};
+  return {manifest, segment};
 }
 
 std::vector<std::uint8_t>
@@ -636,6 +709,12 @@ encodeTensorObjectManifestContextCompact(
 
 TensorObjectManifestV1
 decodeTensorObjectManifest(const std::vector<std::uint8_t>& wire)
+{
+  return decodeTensorObjectManifestView(ndn::span<const std::uint8_t>(wire));
+}
+
+TensorObjectManifestV1
+decodeTensorObjectManifestView(ndn::span<const std::uint8_t> wire)
 {
   if (wire.empty() || wire.size() > MAX_MANIFEST_WIRE_BYTES) {
     throw std::invalid_argument("TensorObjectManifestV1 wire exceeds bound");
@@ -1799,6 +1878,35 @@ extractGenerationEpochLineage(const TensorBundle& bundle)
     return std::nullopt;
   }
   return decodeGenerationEpochLineage(found->payload);
+}
+
+TensorBundleTransferMetadata
+inspectTensorBundleForTransfer(const TensorBundle& bundle)
+{
+  TensorBundleTransferMetadata metadata;
+  // A raw legacy payload has no bundle metadata to parse: its own bytes are the
+  // wire size and it cannot carry a generation lineage.
+  if (!bundle.localTensors && !isEncodedTensorBundle(bundle.payload)) {
+    metadata.tensorBytes = bundle.payload.size();
+    return metadata;
+  }
+  // Decode once for both metadata reads; the bundle-aware overload also rejects
+  // a local value paired with a wire payload before either representation wins.
+  const auto views = decodeTensorBundleViews(bundle);
+  const auto* found = findGenerationEpochLineageView(views);
+  if (found != nullptr) {
+    metadata.lineage = decodeGenerationEpochLineage(found->payload);
+  }
+  if (bundle.localTensors) {
+    // The current sequence reports the empty wire payload's size for a local
+    // value; local tensors never contribute wire bytes.
+    return metadata;
+  }
+  for (const auto& view : views) {
+    if (view.name == generationEpochLineageTensorName()) continue;
+    metadata.tensorBytes += view.payload.size();
+  }
+  return metadata;
 }
 
 TensorBundle

@@ -247,19 +247,18 @@ RoleSpec
 executableRoleForEpoch(const NativeEpochCoordinatorConfig& config,
                        std::size_t epoch)
 {
-  auto role = roleSpecForEpoch(config, epoch);
-  role.requestId = config.requestId.empty() ? config.sessionId : config.requestId;
-  role.attemptEpoch = config.attemptEpoch;
-  for (auto& edge : role.inputs) {
-    edge.requestId = role.requestId;
-    edge.attemptEpoch = role.attemptEpoch;
+  auto executable = roleSpecForEpoch(config, epoch);
+  executable.requestId = config.requestId.empty() ? config.sessionId : config.requestId;
+  executable.attemptEpoch = config.attemptEpoch;
+  for (auto& edge : executable.inputs) {
+    edge.requestId = executable.requestId;
+    edge.attemptEpoch = executable.attemptEpoch;
   }
-  for (auto& edge : role.outputs) {
-    edge.requestId = role.requestId;
-    edge.attemptEpoch = role.attemptEpoch;
+  for (auto& edge : executable.outputs) {
+    edge.requestId = executable.requestId;
+    edge.attemptEpoch = executable.attemptEpoch;
   }
 
-  RoleSpec executable = role;
   executable.inferenceEpoch = epoch;
   if (config.stateIdentityTemplate) {
     executable.providerBootId = config.stateIdentityTemplate->providerBootId;
@@ -2199,7 +2198,7 @@ private:
       const auto feedbackTiming = detail::nativePhaseStarted();
       NativeWorkScope feedbackWork(config.workStatistics, "epoch-feedback-prepare",
                                    NativeWorkKind::UNCLASSIFIED);
-      const auto nextRole = executableRoleForEpoch(config, epoch + 1);
+      auto nextRole = executableRoleForEpoch(config, epoch + 1);
       // Every feedback edge, not the first one. A sharded stage produces one edge
       // per receiving unit, and publishing only the first would leave the peer
       // without its next-epoch input while the coordinator reported success.
@@ -2223,9 +2222,10 @@ private:
         throwIfStopped(config);
         prefetchTiming = detail::nativePhaseStarted();
         nextInputPrefetch.emplace(
-          config.io, nextRole, std::map<std::string, TensorBundle>{});
+          config.io, std::move(nextRole), std::map<std::string, TensorBundle>{});
         beginInputPrefetch(config, *nextInputPrefetch);
       }
+      const auto& feedbackRole = nextInputPrefetch ? nextInputPrefetch->role : nextRole;
       // One bundle per edge: the lineage binds the edge's own consumer and
       // operation index, so sharing one wrapped bundle between two edges would
       // hand a unit a name and lineage belonging to another rank. The token value
@@ -2310,7 +2310,7 @@ private:
         logFeedbackBoundary(config, epoch, item.first, "publish_begin");
         const auto feedbackPublicationStarted = transferNowNs(config);
         config.io->publishOutput(config.sessionId, item.first, item.second);
-        observeCoordinatorTransfer(config, nextRole, item.second,
+        observeCoordinatorTransfer(config, feedbackRole, item.second,
           NativeTransferPoint::OUTPUT_PUBLICATION, feedbackPublicationStarted,
           transferNowNs(config), feedbackReadyNs);
         logFeedbackBoundary(config, epoch, item.first, "publish_done");
@@ -2348,7 +2348,7 @@ private:
         }
         // A terminal rank can also feed an activation-only peer. Feedback only
         // reaches token consumers, so drain its activation edges explicitly.
-        publishTerminalActivation(config, nextRole);
+        publishTerminalActivation(config, feedbackRole);
         result.finalExecutionEvidence = std::move(roleResult.executionEvidence);
         finished = true;
         return;

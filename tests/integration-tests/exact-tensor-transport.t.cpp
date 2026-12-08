@@ -61,6 +61,32 @@ struct PrefetchWorkerOracle
 } // namespace ndnsf::di
 
 namespace ndn_service_framework::test {
+class ScopedPendingImsLimit
+{
+public:
+  explicit ScopedPendingImsLimit(const char* value)
+  {
+    if (const char* previous = std::getenv("NDNSF_PENDING_IMS_INTEREST_MAX"))
+      m_previous = previous;
+    if (::setenv("NDNSF_PENDING_IMS_INTEREST_MAX", value, 1) != 0)
+      throw std::runtime_error("cannot set pending IMS limit");
+  }
+
+  ~ScopedPendingImsLimit()
+  {
+    if (m_previous)
+      ::setenv("NDNSF_PENDING_IMS_INTEREST_MAX", m_previous->c_str(), 1);
+    else
+      ::unsetenv("NDNSF_PENDING_IMS_INTEREST_MAX");
+  }
+
+  ScopedPendingImsLimit(const ScopedPendingImsLimit&) = delete;
+  ScopedPendingImsLimit& operator=(const ScopedPendingImsLimit&) = delete;
+
+private:
+  std::optional<std::string> m_previous;
+};
+
 struct TensorOriginalOracle
 {
   static std::size_t
@@ -72,6 +98,132 @@ struct TensorOriginalOracle
   static void remember(ServiceProvider& provider, const ndn::Interest& interest)
   {
     provider.rememberPendingImsInterest(interest);
+  }
+
+  static bool replyFromIms(ServiceProvider& provider,
+                           const ndn::Interest& interest)
+  {
+    return provider.replyFromIMS(interest);
+  }
+
+  static ndn::Interest pendingInterest(
+    const ndn::Name& name, bool canBePrefix = false, bool mustBeFresh = true,
+    const ndn::time::milliseconds& lifetime = ndn::time::seconds(60))
+  {
+    ndn::Interest interest(name);
+    interest.setCanBePrefix(canBePrefix);
+    interest.setMustBeFresh(mustBeFresh);
+    interest.setInterestLifetime(lifetime);
+    return interest;
+  }
+
+  static bool satisfy(ServiceProvider& provider, const ndn::Name& dataName)
+  {
+    std::lock_guard<std::mutex> lock(provider._cache_mutex);
+    ndn::Data data(dataName);
+    data.setFreshnessPeriod(ndn::time::seconds(10));
+    std::vector<std::shared_ptr<const ndn::Data>> toSend;
+    provider.collectPendingImsInterestsLocked(data, false, false, toSend);
+    return !toSend.empty();
+  }
+
+  static std::size_t pendingExactSize(ServiceProvider& provider)
+  {
+    std::lock_guard<std::mutex> lock(provider._cache_mutex);
+    return provider.m_pendingExactImsInterests.size();
+  }
+
+  static std::size_t pendingPrefixSize(ServiceProvider& provider)
+  {
+    std::lock_guard<std::mutex> lock(provider._cache_mutex);
+    return provider.m_pendingPrefixImsInterests.size();
+  }
+
+  static std::vector<ndn::Name> pendingExactNames(ServiceProvider& provider)
+  {
+    std::lock_guard<std::mutex> lock(provider._cache_mutex);
+    std::vector<ndn::Name> names;
+    names.reserve(provider.m_pendingExactImsInterests.size());
+    for (const auto& item : provider.m_pendingExactImsInterests)
+      names.push_back(item.interest.getName());
+    return names;
+  }
+
+  static std::vector<bool> pendingExactFreshness(ServiceProvider& provider)
+  {
+    std::lock_guard<std::mutex> lock(provider._cache_mutex);
+    std::vector<bool> freshness;
+    freshness.reserve(provider.m_pendingExactImsInterests.size());
+    for (const auto& item : provider.m_pendingExactImsInterests)
+      freshness.push_back(item.interest.getMustBeFresh());
+    return freshness;
+  }
+
+  static std::vector<ndn::Name> pendingPrefixNames(ServiceProvider& provider)
+  {
+    std::lock_guard<std::mutex> lock(provider._cache_mutex);
+    std::vector<ndn::Name> names;
+    names.reserve(provider.m_pendingPrefixImsInterests.size());
+    for (const auto& item : provider.m_pendingPrefixImsInterests)
+      names.push_back(item.interest.getName());
+    return names;
+  }
+
+  static bool pendingExactContains(ServiceProvider& provider,
+                                   const ndn::Name& name, bool mustBeFresh)
+  {
+    std::lock_guard<std::mutex> lock(provider._cache_mutex);
+    const auto bucket = provider.m_pendingImsInterestsByName.find(name);
+    if (bucket == provider.m_pendingImsInterestsByName.end())
+      return false;
+    for (const auto& item : bucket->second) {
+      if (item->interest.getMustBeFresh() == mustBeFresh)
+        return true;
+    }
+    return false;
+  }
+
+  static ndn::time::steady_clock::time_point
+  pendingExactExpiry(ServiceProvider& provider, const ndn::Name& name,
+                     bool mustBeFresh)
+  {
+    std::lock_guard<std::mutex> lock(provider._cache_mutex);
+    const auto bucket = provider.m_pendingImsInterestsByName.find(name);
+    if (bucket == provider.m_pendingImsInterestsByName.end())
+      return {};
+    for (const auto& item : bucket->second) {
+      if (item->interest.getMustBeFresh() == mustBeFresh)
+        return item->expiresAt;
+    }
+    return {};
+  }
+
+  static bool pendingExactConsistent(ServiceProvider& provider)
+  {
+    std::lock_guard<std::mutex> lock(provider._cache_mutex);
+    std::size_t bucketEntries = 0;
+    for (const auto& entry : provider.m_pendingImsInterestsByName) {
+      if (entry.second.empty() || entry.second.size() > 2)
+        return false;
+      bucketEntries += entry.second.size();
+      for (const auto& item : entry.second) {
+        if (item == provider.m_pendingExactImsInterests.end() ||
+            item->interest.getName() != entry.first)
+          return false;
+      }
+    }
+    if (bucketEntries != provider.m_pendingExactImsInterests.size())
+      return false;
+    for (auto item = provider.m_pendingExactImsInterests.begin();
+         item != provider.m_pendingExactImsInterests.end(); ++item) {
+      const auto bucket = provider.m_pendingImsInterestsByName.find(
+        item->interest.getName());
+      if (bucket == provider.m_pendingImsInterestsByName.end())
+        return false;
+      if (std::count(bucket->second.begin(), bucket->second.end(), item) != 1)
+        return false;
+    }
+    return true;
   }
 
   static std::size_t fillUnrelated(ServiceProvider& provider, ndn::KeyChain& keys,
@@ -199,6 +351,72 @@ BOOST_AUTO_TEST_CASE(WorkerPublicationReturnsBeforeFacePumpAndPreservesOriginal)
   BOOST_CHECK_EQUAL(sent.front().getContent().value_size(), 5000U);
 }
 
+BOOST_AUTO_TEST_CASE(ExactImsHitDuringPendingRegistrationReplaysOriginalWire)
+{
+  ndn_service_framework::test::BootstrapProfile profile;
+  profile.providerCount = 1;
+  ndn_service_framework::test::NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() ==
+                ndn_service_framework::test::EnvironmentStatus::Ready);
+  auto& provider = environment.provider(0);
+  auto& face = environment.providerFace(0);
+  using Oracle = ndn_service_framework::test::TensorOriginalOracle;
+  const auto name = ndn::Name(provider.getName()).append("SPEC217").append("IMS-RECHECK");
+
+  BOOST_REQUIRE_EQUAL(Oracle::pendingExactSize(provider), 0U);
+  BOOST_REQUIRE_EQUAL(Oracle::pendingPrefixSize(provider), 0U);
+  // The first lookup must miss, as replyFromIMS() did before the race.
+  const auto interest = Oracle::pendingInterest(name);
+  BOOST_REQUIRE(!Oracle::replyFromIms(provider, interest));
+  BOOST_REQUIRE(!Oracle::contains(provider, name, true));
+
+  std::vector<ndn::Data> sent;
+  std::size_t matchingInterests = 0;
+  ndn::signal::ScopedConnection dataConnection =
+    face.onSendData.connect([&] (const ndn::Data& data) {
+      if (data.getName() == name) sent.push_back(data);
+    });
+  ndn::signal::ScopedConnection interestConnection =
+    face.onSendInterest.connect([&] (const ndn::Interest& interest) {
+      if (interest.getName() == name) ++matchingInterests;
+    });
+
+  // Normal publication retains a valid signed original but finds no waiter,
+  // so it must not send Data on the Face.
+  const ndn::Buffer payload{0x53, 0x50, 0x45, 0x43, 0x32, 0x31, 0x37};
+  std::vector<std::shared_ptr<const ndn::Data>> originals;
+  BOOST_REQUIRE(Oracle::publish(provider, name, payload, originals));
+  BOOST_REQUIRE_EQUAL(originals.size(), 1U);
+  BOOST_REQUIRE_GT(originals.front()->getSignatureValue().value_size(), 0U);
+  BOOST_REQUIRE(Oracle::contains(provider, name, true));
+  BOOST_REQUIRE_EQUAL(Oracle::pendingExactSize(provider), 0U);
+  BOOST_REQUIRE_EQUAL(Oracle::pendingPrefixSize(provider), 0U);
+  const auto& expected = originals.front()->wireEncode();
+  BOOST_CHECK(sent.empty());
+  // Drain any queued Face sends before registration: publication found no
+  // waiter and must not have prepared Data for this exact Interest.
+  environment.pumpUntil([] { return false; });
+  BOOST_REQUIRE(sent.empty());
+
+  // The original Interest now reaches rememberPendingImsInterest() after the
+  // separate replyFromIMS() miss. The exact IMS entry must be replayed without
+  // parking a waiter that publication can no longer satisfy.
+  Oracle::remember(provider, interest);
+  BOOST_CHECK_EQUAL(Oracle::pendingExactSize(provider), 0U);
+  BOOST_CHECK(!Oracle::pendingExactContains(provider, name, true));
+  BOOST_CHECK(Oracle::pendingExactConsistent(provider));
+  BOOST_CHECK(sent.empty());
+
+  environment.pumpUntil([&] { return !sent.empty(); });
+  BOOST_REQUIRE_EQUAL(sent.size(), 1U);
+  const auto& actual = sent.front().wireEncode();
+  BOOST_CHECK_EQUAL_COLLECTIONS(actual.begin(), actual.end(),
+                                expected.begin(), expected.end());
+  BOOST_CHECK_EQUAL(sent.front().getContent().value_size(), payload.size());
+  BOOST_CHECK_EQUAL(matchingInterests, 0U);
+}
+
 BOOST_AUTO_TEST_CASE(OwnedExactPublicationCacheOccupancyProbe)
 {
   ndn_service_framework::test::BootstrapProfile profile;
@@ -278,6 +496,146 @@ BOOST_AUTO_TEST_CASE(OwnedExactPublicationPreservesStaleAndMixedBatchConflicts)
   BOOST_REQUIRE(!Oracle::contains(provider, staleName, true));
   BOOST_CHECK_THROW(Oracle::publish(provider, staleName, payload, retry), std::invalid_argument);
   BOOST_CHECK(!Oracle::contains(provider, staleName, true));
+}
+
+BOOST_AUTO_TEST_CASE(PendingExactInterestChurnKeepsOnlyLiveFifoOwners)
+{
+  ndn_service_framework::test::BootstrapProfile profile;
+  profile.providerCount = 1;
+  ndn_service_framework::test::NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() ==
+                ndn_service_framework::test::EnvironmentStatus::Ready);
+  auto& provider = environment.provider(0);
+  using Oracle = ndn_service_framework::test::TensorOriginalOracle;
+  ndn_service_framework::test::ScopedPendingImsLimit limit("8");
+  BOOST_REQUIRE_EQUAL(Oracle::pendingExactSize(provider), 0U);
+  BOOST_REQUIRE_EQUAL(Oracle::pendingPrefixSize(provider), 0U);
+  const auto root = ndn::Name(provider.getName()).append("SPEC218").append("PENDING");
+  const auto anchor = ndn::Name(root).append("ANCHOR");
+  Oracle::remember(provider, Oracle::pendingInterest(anchor));
+  BOOST_REQUIRE_EQUAL(Oracle::pendingExactSize(provider), 1U);
+  for (std::size_t round = 0; round < 128; ++round) {
+    const auto transient = ndn::Name(root).append("CHURN").appendNumber(round);
+    Oracle::remember(provider, Oracle::pendingInterest(transient));
+    BOOST_REQUIRE(Oracle::satisfy(provider, transient));
+    BOOST_REQUIRE_EQUAL(Oracle::pendingExactSize(provider), 1U);
+    BOOST_REQUIRE(Oracle::pendingExactConsistent(provider));
+    BOOST_CHECK(Oracle::pendingExactContains(provider, anchor, true));
+    // A renewal keeps the anchor's single FIFO slot.
+    Oracle::remember(provider, Oracle::pendingInterest(anchor));
+    BOOST_REQUIRE_EQUAL(Oracle::pendingExactSize(provider), 1U);
+  }
+  const auto expired = ndn::Name(root).append("EXPIRED");
+  Oracle::remember(provider, Oracle::pendingInterest(
+    expired, false, true, ndn::time::milliseconds(0)));
+  BOOST_REQUIRE_EQUAL(Oracle::pendingExactSize(provider), 2U);
+  // The next remember prunes the expired waiter from list and bucket.
+  Oracle::remember(provider, Oracle::pendingInterest(anchor));
+  BOOST_REQUIRE_EQUAL(Oracle::pendingExactSize(provider), 1U);
+  BOOST_CHECK(!Oracle::pendingExactContains(provider, expired, true));
+  BOOST_CHECK(Oracle::pendingExactConsistent(provider));
+  BOOST_CHECK_EQUAL(Oracle::pendingPrefixSize(provider), 0U);
+  const auto names = Oracle::pendingExactNames(provider);
+  BOOST_REQUIRE_EQUAL(names.size(), 1U);
+  BOOST_CHECK(names.front() == anchor);
+}
+
+BOOST_AUTO_TEST_CASE(PendingExactInterestCapacityEvictsOldestLiveFifoOwner)
+{
+  ndn_service_framework::test::BootstrapProfile profile;
+  profile.providerCount = 1;
+  ndn_service_framework::test::NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() ==
+                ndn_service_framework::test::EnvironmentStatus::Ready);
+  auto& provider = environment.provider(0);
+  using Oracle = ndn_service_framework::test::TensorOriginalOracle;
+  ndn_service_framework::test::ScopedPendingImsLimit limit("3");
+  BOOST_REQUIRE_EQUAL(Oracle::pendingExactSize(provider), 0U);
+  BOOST_REQUIRE_EQUAL(Oracle::pendingPrefixSize(provider), 0U);
+  const auto root = ndn::Name(provider.getName()).append("SPEC218").append("CAP");
+  const auto anchor = ndn::Name(root).append("ANCHOR");
+  const auto a = ndn::Name(root).append("A");
+  const auto b = ndn::Name(root).append("B");
+  const auto c = ndn::Name(root).append("C");
+  const auto d = ndn::Name(root).append("D");
+  Oracle::remember(provider, Oracle::pendingInterest(anchor));
+  Oracle::remember(provider, Oracle::pendingInterest(a));
+  BOOST_REQUIRE_EQUAL(Oracle::pendingExactSize(provider), 2U);
+  BOOST_REQUIRE(Oracle::satisfy(provider, a));
+  BOOST_REQUIRE_EQUAL(Oracle::pendingExactSize(provider), 1U);
+  Oracle::remember(provider, Oracle::pendingInterest(b));
+  Oracle::remember(provider, Oracle::pendingInterest(a));
+  BOOST_REQUIRE_EQUAL(Oracle::pendingExactSize(provider), 3U);
+  Oracle::remember(provider, Oracle::pendingInterest(c));
+  BOOST_CHECK_EQUAL(Oracle::pendingExactSize(provider), 3U);
+  BOOST_CHECK(!Oracle::pendingExactContains(provider, anchor, true));
+  BOOST_CHECK(Oracle::pendingExactContains(provider, b, true));
+  BOOST_CHECK(Oracle::pendingExactContains(provider, a, true));
+  BOOST_CHECK(Oracle::pendingExactContains(provider, c, true));
+  Oracle::remember(provider, Oracle::pendingInterest(d));
+  BOOST_CHECK_EQUAL(Oracle::pendingExactSize(provider), 3U);
+  // The oldest live waiter B is evicted. The earlier satisfied A must not
+  // leave a stale FIFO entry that removes the reinserted A instead.
+  BOOST_CHECK(!Oracle::pendingExactContains(provider, b, true));
+  BOOST_CHECK(Oracle::pendingExactContains(provider, a, true));
+  BOOST_CHECK(Oracle::pendingExactContains(provider, c, true));
+  BOOST_CHECK(Oracle::pendingExactContains(provider, d, true));
+  const auto names = Oracle::pendingExactNames(provider);
+  BOOST_REQUIRE_EQUAL(names.size(), 3U);
+  BOOST_CHECK(names[0] == a);
+  BOOST_CHECK(names[1] == c);
+  BOOST_CHECK(names[2] == d);
+  BOOST_CHECK(Oracle::pendingExactConsistent(provider));
+}
+
+BOOST_AUTO_TEST_CASE(PendingImsRenewalAndPrefixFifoPreserveLiveOwners)
+{
+  ndn_service_framework::test::BootstrapProfile profile;
+  profile.providerCount = 1;
+  ndn_service_framework::test::NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() ==
+                ndn_service_framework::test::EnvironmentStatus::Ready);
+  auto& provider = environment.provider(0);
+  using Oracle = ndn_service_framework::test::TensorOriginalOracle;
+  ndn_service_framework::test::ScopedPendingImsLimit limit("8");
+  BOOST_REQUIRE_EQUAL(Oracle::pendingExactSize(provider), 0U);
+  BOOST_REQUIRE_EQUAL(Oracle::pendingPrefixSize(provider), 0U);
+  const auto root = ndn::Name(provider.getName()).append("SPEC218").append("RENEW");
+  const auto exact = ndn::Name(root).append("EXACT");
+  const auto prefix1 = ndn::Name(root).append("PREFIX1");
+  const auto prefix2 = ndn::Name(root).append("PREFIX2");
+  Oracle::remember(provider, Oracle::pendingInterest(exact, false, true));
+  Oracle::remember(provider, Oracle::pendingInterest(exact, false, false));
+  BOOST_REQUIRE_EQUAL(Oracle::pendingExactSize(provider), 2U);
+  BOOST_CHECK(Oracle::pendingExactContains(provider, exact, true));
+  BOOST_CHECK(Oracle::pendingExactContains(provider, exact, false));
+  const auto expiryBefore = Oracle::pendingExactExpiry(provider, exact, true);
+  Oracle::remember(provider, Oracle::pendingInterest(
+    exact, false, true, ndn::time::seconds(120)));
+  BOOST_REQUIRE_EQUAL(Oracle::pendingExactSize(provider), 2U);
+  BOOST_CHECK(Oracle::pendingExactExpiry(provider, exact, true) > expiryBefore);
+  const auto freshness = Oracle::pendingExactFreshness(provider);
+  BOOST_REQUIRE_EQUAL(freshness.size(), 2U);
+  BOOST_CHECK(freshness[0]);
+  BOOST_CHECK(!freshness[1]);
+
+  Oracle::remember(provider, Oracle::pendingInterest(prefix1, true, true));
+  Oracle::remember(provider, Oracle::pendingInterest(prefix2, true, true));
+  BOOST_REQUIRE_EQUAL(Oracle::pendingExactSize(provider), 2U);
+  BOOST_REQUIRE_EQUAL(Oracle::pendingPrefixSize(provider), 2U);
+  BOOST_REQUIRE(Oracle::satisfy(provider, exact));
+  BOOST_CHECK_EQUAL(Oracle::pendingExactSize(provider), 0U);
+  BOOST_CHECK_EQUAL(Oracle::pendingPrefixSize(provider), 2U);
+  BOOST_REQUIRE(Oracle::satisfy(provider, ndn::Name(prefix1).append("CHILD")));
+  const auto prefixes = Oracle::pendingPrefixNames(provider);
+  BOOST_REQUIRE_EQUAL(prefixes.size(), 1U);
+  BOOST_CHECK(prefixes.front() == prefix2);
+  BOOST_REQUIRE(Oracle::satisfy(provider, ndn::Name(prefix2).append("CHILD")));
+  BOOST_CHECK_EQUAL(Oracle::pendingPrefixSize(provider), 0U);
+  BOOST_CHECK(Oracle::pendingExactConsistent(provider));
 }
 
 void
@@ -594,6 +952,8 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   };
   std::size_t packets = 0;
   std::map<ndn::Name, ndn::Buffer> uniquePackets;
+  std::map<ndn::Name, ndn::Buffer> replayedWires;
+  bool captureReplayedWires = false;
   std::size_t largestPacket = 0;
   ndn::signal::ScopedConnection observe = producerFace.onSendData.connect([&] (const ndn::Data& data) {
     bool tensorPacket = false;
@@ -606,6 +966,7 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
       ++packets;
       const auto& wire = data.wireEncode();
       const ndn::Buffer bytes(wire.begin(), wire.end());
+      if (captureReplayedWires) replayedWires.insert_or_assign(data.getName(), bytes);
       const auto inserted = uniquePackets.emplace(data.getName(), bytes);
       BOOST_CHECK(inserted.second || inserted.first->second == bytes);
       largestPacket = std::max(largestPacket, data.wireEncode().size());
@@ -2199,6 +2560,17 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
   }
   if (mode == "reuse") {
     const auto firstWires = uniquePackets;
+    const auto readOriginals = [&] {
+      auto reads = std::async(std::launch::async, [&] {
+        for (const auto& item : firstWires) {
+          const auto content = consumerContext.fetchSignedExactData(
+            groupId, item.first, producer.getName(), 5000);
+          if (!content) throw std::runtime_error("exact tensor retry original is absent");
+        }
+      });
+      environment.pumpUntil([&] { return reads.wait_for(0ms) == std::future_status::ready; });
+      BOOST_REQUIRE_NO_THROW(reads.get());
+    };
     BOOST_REQUIRE_NO_THROW(producerIo.publishOutput("session-v3", edge, original));
     auto anotherProjection = edge;
     anotherProjection.consumerRole = "S1R1";
@@ -2212,17 +2584,80 @@ runTransfer(const std::string& mode, bool enableSpeculation = true,
     auto changedMetadata = edge;
     changedMetadata.consumerRoles.push_back("foreign-consumer");
     BOOST_CHECK_THROW(producerIo.publishOutput("session-v3", changedMetadata, original), std::invalid_argument);
-    auto reads = std::async(std::launch::async, [&] {
-      for (const auto& item : firstWires) {
-        const auto content = consumerContext.fetchSignedExactData(
-          groupId, item.first, producer.getName(), 5000);
-        if (!content) throw std::runtime_error("exact tensor retry original is absent");
-      }
-    });
-    environment.pumpUntil([&] { return reads.wait_for(0ms) == std::future_status::ready; });
-    BOOST_REQUIRE_NO_THROW(reads.get());
+    readOriginals();
     BOOST_CHECK(uniquePackets == firstWires);
     BOOST_CHECK_GT(packets, firstWires.size());
+
+    // Re-enter the same retained publication through alternate Name spellings.
+    // The canonical projected sidecar stays in place so the planned-name
+    // lookup takes the URI-parse fallback, while the alternate manifest prefix
+    // makes its fast string check fall through to parsed Name equality. Both
+    // spellings must address exactly the original publication.
+    const ndn::Name canonicalPlanned(edge.plannedDataName);
+    const ndn::Name canonicalManifest(edge.manifestDataName);
+    const auto alternatePlanned = canonicalPlanned.toUri(ndn::name::UriFormat::ALTERNATE);
+    const auto alternateManifest = canonicalManifest.toUri(ndn::name::UriFormat::ALTERNATE);
+    BOOST_REQUIRE(alternatePlanned != edge.plannedDataName);
+    BOOST_REQUIRE(alternateManifest != edge.manifestDataName);
+    BOOST_REQUIRE(ndn::Name(alternatePlanned) == canonicalPlanned);
+    BOOST_REQUIRE(ndn::Name(alternateManifest) == canonicalManifest);
+    BOOST_REQUIRE(ndn::Name(alternatePlanned).wireEncode() == canonicalPlanned.wireEncode());
+    BOOST_REQUIRE(ndn::Name(alternateManifest).wireEncode() == canonicalManifest.wireEncode());
+
+    auto alternatePlannedEdge = edge;
+    alternatePlannedEdge.plannedDataName = alternatePlanned;
+    BOOST_REQUIRE(alternatePlannedEdge.projectedTensorName &&
+                  alternatePlannedEdge.projectedTensorName->uri() != alternatePlanned);
+    auto alternateManifestEdge = edge;
+    alternateManifestEdge.manifestDataName = alternateManifest;
+
+    // The installed decoder accepts different encodings of the outer Name
+    // header. Name comparison and the original-packet cache use the components.
+    const auto& canonicalWire = canonicalPlanned.wireEncode();
+    BOOST_REQUIRE_EQUAL(*canonicalWire.begin(), ndn::tlv::Name);
+    ndn::Buffer alternateWrapper{253, 0, ndn::tlv::Name};
+    alternateWrapper.insert(alternateWrapper.end(), canonicalWire.begin() + 1,
+                            canonicalWire.end());
+    const ndn::Block alternateBlock(
+      ndn::span<const std::uint8_t>(alternateWrapper.data(), alternateWrapper.size()));
+    const ndn::Name wrappedName(alternateBlock);
+    BOOST_REQUIRE_EQUAL(wrappedName.compare(canonicalPlanned), 0);
+    BOOST_REQUIRE_NE(wrappedName.wireEncode().size(), canonicalWire.size());
+    auto alternateWrapperEdge = edge;
+    alternateWrapperEdge.projectedTensorName = std::make_shared<const ProjectedTensorName>(
+      wrappedName);
+    BOOST_REQUIRE_EQUAL(alternateWrapperEdge.projectedTensorName->uri(), edge.plannedDataName);
+    BOOST_REQUIRE_NE(alternateWrapperEdge.projectedTensorName->wire().size(),
+                     canonicalWire.size());
+
+    // Force the replay to reinsert the retained originals rather than relying
+    // on a previous IMS copy, then capture every wire sent during the reads.
+    for (const auto& item : firstWires)
+      BOOST_REQUIRE_EQUAL(producer.evictImsPrefixForTest(item.first), 1U);
+    const auto beforeAliasReplay = packets;
+    captureReplayedWires = true;
+    BOOST_REQUIRE_NO_THROW(producerIo.publishOutput("session-v3", alternateWrapperEdge, original));
+    BOOST_REQUIRE_NO_THROW(producerIo.publishOutput("session-v3", alternatePlannedEdge, original));
+    BOOST_REQUIRE_NO_THROW(producerIo.publishOutput("session-v3", alternateManifestEdge, original));
+    readOriginals();
+    captureReplayedWires = false;
+    BOOST_CHECK_GT(packets, beforeAliasReplay);
+    BOOST_CHECK(uniquePackets == firstWires);
+    BOOST_CHECK(replayedWires == firstWires);
+
+    auto aliasConflict = alternatePlannedEdge;
+    aliasConflict.manifestDataName = alternateManifest;
+    auto changedAlias = original;
+    changedAlias.payload.back() ^= 1;
+    const auto beforeAliasConflict = packets;
+    BOOST_CHECK_EXCEPTION(producerIo.publishOutput("session-v3", aliasConflict, changedAlias),
+                          std::invalid_argument, [] (const std::invalid_argument& error) {
+                            return std::string(error.what()) ==
+                              "immutable tensor publication conflict";
+                          });
+    BOOST_CHECK_EQUAL(packets, beforeAliasConflict);
+    BOOST_CHECK(uniquePackets == firstWires);
+
     const auto& first = firstWires.rbegin()->second;
     auto conflicting = std::make_shared<ndn::Data>(ndn::Block(
       ndn::span<const std::uint8_t>(first.data(), first.size())));

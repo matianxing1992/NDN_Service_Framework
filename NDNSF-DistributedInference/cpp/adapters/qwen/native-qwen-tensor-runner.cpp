@@ -442,6 +442,7 @@ std::shared_ptr<NativeModelRunner>
 prepareQwenTensorInterval(const NativeModelRunnerSpec& spec,
                           const std::vector<NativeExecutionStepSpec>& steps,
                           const NativeModelRunnerFactory& factory,
+                          bool sampleLastLogitsOnly,
                           const std::function<void()>& requireActive)
 {
   const auto& childBackend = spec.metadata.at("tensorParallelChildBackend");
@@ -543,6 +544,12 @@ prepareQwenTensorInterval(const NativeModelRunnerSpec& spec,
   mergedSpec.path = file->path;
   mergedSpec.lifetime = file;
   mergedSpec.onnxExchangeSteps = std::move(region.exchangeSteps);
+  if (sampleLastLogitsOnly && childBackend == "onnxruntime-cuda" &&
+      final.stepId == spec.role + "/HEAD" && final.outputSlots.size() == 1 &&
+      final.outputSlots.front().slotId == "logits" &&
+      final.outputSlots.front().source == "LOCAL_STEP") {
+    mergedSpec.onnxLastSequenceRowOutput = "logits";
+  }
   mergedSpec.deferDependencyInputWarmup = true;
   mergedSpec.metadata["assembledModelDigest"] = merged.graphDigest;
   mergedSpec.metadata["inputNames"] = joinPorts(merged.inputNames);

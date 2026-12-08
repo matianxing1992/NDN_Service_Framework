@@ -66,6 +66,8 @@ struct NativeModelRunnerSpec
   std::shared_ptr<const deepseek::GgufPipelineMaterials> ggufPipelineMaterials;
   // Ordered SUM sites of a Provider-compiled ONNX interval. Set by the native assembler.
   std::vector<std::string> onnxExchangeSteps{};
+  // Provider-owned terminal sampling output. Only the last sequence row is consumed.
+  std::string onnxLastSequenceRowOutput{};
 };
 
 /** Resolve the custom-op library for one runner and fail closed when a required

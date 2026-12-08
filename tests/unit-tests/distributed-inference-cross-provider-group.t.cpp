@@ -687,18 +687,20 @@ BOOST_AUTO_TEST_CASE(CoordinatorSealsAndVerifiesBoundedOperation)
     .append(capability.capabilityDigest).append("1000").append("tensor-digest").appendSegment(0);
   BOOST_CHECK(ndn::Name(sealed.segments[0].dataName) == expectedName);
 
-  auto cleartext = sealed.segments[0];
-  cleartext.dataName = ndn::Name("/provider/P0/NDNSF-DI/tensor/negative")
-    .appendSegment(0).toUri(ndn::name::UriFormat::CANONICAL);
-  cleartext.plaintext = true;
-  cleartext.nonce.assign(cleartext.nonce.size(), 0);
-  cleartext.authTag.assign(cleartext.authTag.size(), 0);
-  cleartext.hmac.assign(cleartext.hmac.size(), 0);
+  auto obsoleteWire = compact[0];
+  constexpr std::string_view compactMarker = "NDNSF_DATA_V1_SEGMENT_BUNDLE_COMPACT";
+  constexpr std::string_view cleartextSuffix = "_CLEARTEXT";
+  constexpr std::size_t headerBytes = sizeof(std::uint64_t);
+  BOOST_REQUIRE_GE(obsoleteWire.size(), headerBytes + compactMarker.size());
+  BOOST_REQUIRE_EQUAL(obsoleteWire[headerBytes - 1], compactMarker.size());
+  obsoleteWire[headerBytes - 1] += cleartextSuffix.size();
+  obsoleteWire.insert(obsoleteWire.begin() + headerBytes + compactMarker.size(),
+                      cleartextSuffix.begin(), cleartextSuffix.end());
   BOOST_CHECK_EXCEPTION(
-    consumer.openSegment(sealed.manifest, cleartext, cleartext.dataName), std::runtime_error,
-    [] (const std::runtime_error& error) {
-      return std::string_view(error.what()) ==
-             "NDNSF_DATA_V1 cleartext tensor segment is not enabled by the acknowledged switch";
+    ProviderGroupCoordinator::decodeSegment(obsoleteWire, sealed.segments[0].dataName),
+    std::invalid_argument,
+    [] (const std::invalid_argument& error) {
+      return std::string_view(error.what()) == "invalid NDNSF_DATA_V1 segment bundle marker";
     });
 
   BOOST_CHECK(consumer.acceptSegment(sealed.manifest, sealed.segments[1], sealed.segments[1].dataName) ==
@@ -864,6 +866,91 @@ BOOST_AUTO_TEST_CASE(TypedExactNameAdmissionSharesReplayAndRejectsForeignMember)
   BOOST_CHECK(consumer.acceptSegment(
     sealed.manifest, sealed.segments[1], aliases[1]) ==
     DataSegmentReplayWindow::Result::Duplicate);
+}
+
+BOOST_AUTO_TEST_CASE(PreparedMemberBindingsResolveTypedNameAndExactRank)
+{
+  auto operation = makeGroupOperation();
+  operation.producerRanks = {"0"};
+  operation.consumerRanks = {"5"};
+  ProviderGroupCoordinator producer(makeCoordinatorOptions());
+  const auto capability = producer.createCapability(
+    "/request/member-bindings", "attempt-1", "sha256:plan", "group-1", 9,
+    {{"/provider/%50%30", 0, "offer-0", "/provider/alice/NDNSF-DI"},
+     {"/provider/P0", 5, "offer-5", "/provider/P0/NDNSF-DI"},
+     {"/provider/P1", 7, "offer-7", "/provider/P1/NDNSF-DI"}},
+    {operation}, 32, 100, 500);
+
+  const auto first = producer.findMemberBinding(std::string_view("0"));
+  BOOST_REQUIRE(first.has_value());
+  // The signed original spelling is retained while the prepared Name is typed.
+  BOOST_CHECK_EQUAL(first->member.provider, "/provider/%50%30");
+  BOOST_CHECK(first->name == ndn::Name("/provider/P0"));
+  BOOST_CHECK_EQUAL(std::string(first->rank), "0");
+
+  // ndn::Name equality preserves URI aliases and keeps the first match among
+  // members whose spellings prepare to the same typed Name.
+  const auto aliased = producer.findMemberBindingByProviderUri("/provider/%50%30");
+  BOOST_REQUIRE(aliased.has_value());
+  BOOST_CHECK_EQUAL(std::string(aliased->rank), "0");
+  const auto canonical = producer.findMemberBindingByProviderUri("/provider/P0");
+  BOOST_REQUIRE(canonical.has_value());
+  BOOST_CHECK_EQUAL(std::string(canonical->rank), "0");
+  BOOST_CHECK_EQUAL(canonical->member.provider, "/provider/%50%30");
+
+  const auto alternate = producer.findMemberBindingByProviderUri("ndn:/provider/%50%30");
+  BOOST_REQUIRE(alternate.has_value());
+  BOOST_CHECK_EQUAL(alternate->rank, "0");
+
+  // Rank lookup uses the prepared canonical decimal string, never an alias.
+  const auto second = producer.findMemberBinding(std::string_view("5"));
+  BOOST_REQUIRE(second.has_value());
+  BOOST_CHECK_EQUAL(second->member.provider, "/provider/P0");
+  BOOST_CHECK_EQUAL(std::string(second->rank), "5");
+  BOOST_CHECK(!producer.findMemberBinding(std::string_view("05")).has_value());
+  BOOST_CHECK(!producer.findMemberBinding(std::string_view("00")).has_value());
+  BOOST_CHECK(!producer.findMemberBinding(std::string_view("007")).has_value());
+  BOOST_CHECK(!producer.findMemberBinding(std::string_view("9")).has_value());
+  BOOST_CHECK(!producer.findMemberBindingByProviderUri("/provider/P2").has_value());
+  BOOST_CHECK(!producer.findMemberBindingByProviderUri("").has_value());
+
+  // Installing over an active capability replaces the prepared binding owner.
+  ProviderGroupCoordinator installed(makeCoordinatorOptions());
+  BOOST_CHECK(!installed.findMemberBindingByProviderUri("/provider/P1"));
+  BOOST_CHECK(!installed.findMemberBinding("0"));
+  installed.installCapability(capability, std::vector<std::uint8_t>(32, 0x5a), true);
+  const auto installedMember = installed.findMemberBindingByProviderUri("/provider/P1");
+  BOOST_REQUIRE(installedMember.has_value());
+  BOOST_CHECK_EQUAL(installedMember->rank, "7");
+
+  auto replacementOperation = makeGroupOperation();
+  replacementOperation.producerRanks = {"3"};
+  replacementOperation.consumerRanks = {"4"};
+  ProviderGroupCoordinator replacementOwner(makeCoordinatorOptions());
+  const auto replacement = replacementOwner.createCapability(
+    "/request/member-bindings-replaced", "attempt-1", "sha256:plan", "group-2", 10,
+    {{"/provider/P2", 3, "offer-3", "/provider/P2/NDNSF-DI"},
+     {"/provider/P3", 4, "offer-4", "/provider/P3/NDNSF-DI"}},
+    {replacementOperation}, 32, 100, 500);
+  installed.installCapability(replacement, std::vector<std::uint8_t>(32, 0x5a), true);
+  BOOST_CHECK(!installed.findMemberBinding(std::string_view("0")).has_value());
+  BOOST_CHECK(!installed.findMemberBindingByProviderUri("/provider/P0").has_value());
+  const auto rebound = installed.findMemberBindingByProviderUri("/provider/P3");
+  BOOST_REQUIRE(rebound.has_value());
+  BOOST_CHECK_EQUAL(rebound->member.provider, "/provider/P3");
+  BOOST_CHECK_EQUAL(std::string(rebound->rank), "4");
+  BOOST_CHECK_EQUAL(rebound->member.endpointPrefix, "/provider/P3/NDNSF-DI");
+  BOOST_CHECK(!installed.findMemberBinding(std::string_view("04")).has_value());
+
+  ProviderGroupCoordinator malformed(makeCoordinatorOptions());
+  malformed.createCapability(
+    "/request/member-bindings-malformed", "attempt-1", "sha256:plan", "group-3", 11,
+    {{"/provider/.", 0, "offer-0", "/provider/P0/NDNSF-DI"},
+     {"/provider/P5", 5, "offer-5", "/provider/P5/NDNSF-DI"}},
+    {operation}, 32, 100, 500);
+  BOOST_REQUIRE(malformed.findMemberBinding("5"));
+  BOOST_CHECK_THROW(malformed.findMemberBinding("0"), ndn::tlv::Error);
+  BOOST_CHECK_THROW(malformed.findMemberBindingByProviderUri("/provider/P5"), ndn::tlv::Error);
 }
 
 BOOST_AUTO_TEST_CASE(CapabilityProjectionDisclosesOnlyLocalWrappedKey)

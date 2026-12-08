@@ -149,13 +149,13 @@ mergeTransferMetrics(CollaborationTransferMetrics& target,
 
 void
 populateLineageObservation(StageTransferObservation& observation,
-                           const TensorBundle& bundle)
+                           const std::optional<GenerationEpochLineageV1>& lineage)
 {
   observation.lineagePresent = false;
   observation.lineageIdentity.clear();
   observation.transitionKind.clear();
   observation.positionDigest.clear();
-  if (const auto lineage = extractGenerationEpochLineage(bundle)) {
+  if (lineage) {
     observation.lineagePresent = true;
     observation.positionDigest = lineage->positionDigest;
     observation.transitionKind = lineage->transitionKind;
@@ -190,11 +190,12 @@ attachTransferObservation(const DependencyEdge& edge,
     edge.plannedDataName + "|" + direction + "|" + edge.operationKind +
     "|" + std::to_string(edge.round) + "|" +
     std::to_string(edge.microbatch);
-  populateLineageObservation(observation, bundle);
+  const auto metadata = inspectTensorBundleForTransfer(bundle);
+  populateLineageObservation(observation, metadata.lineage);
   if (!observation.lineageIdentity.empty()) {
     observation.identity += "|" + observation.lineageIdentity;
   }
-  observation.tensorBytes = tensorPayloadBytes(bundle);
+  observation.tensorBytes = metadata.tensorBytes;
   observation.encodedPayloadBytes = bundle.payload.size();
   observation.transportPayloadBytes = metrics.transportPayloadBytes;
   observation.metadataBytes = metrics.metadataBytes;
@@ -239,6 +240,22 @@ producerRankForEdge(const GroupCapabilityV1& capability,
     throw std::runtime_error("tensor Producer is not present in the capability");
   }
   return edge.collectiveProducerRank;
+}
+
+std::optional<ProviderGroupCoordinator::MemberBinding>
+findProducerForEdge(const ProviderGroupCoordinator& coordinator, const DependencyEdge& edge)
+{
+  if (edge.producerProvider.empty()) {
+    return coordinator.findMemberBinding(std::string_view(edge.collectiveProducerRank));
+  }
+  const auto producer = coordinator.findMemberBindingByProviderUri(edge.producerProvider);
+  if (!producer) {
+    throw std::runtime_error("tensor Producer is not present in the capability");
+  }
+  if (!edge.collectiveProducerRank.empty() && edge.collectiveProducerRank != producer->rank) {
+    throw std::runtime_error("tensor Producer rank conflicts with its complete namespace");
+  }
+  return producer;
 }
 
 GroupOperationV1
@@ -335,11 +352,11 @@ struct ValidatedTensorNames
 {
   ndn::Name plannedName;
   ndn::Name manifestName;
-  ndn::Name producerName;
 };
 
 ValidatedTensorNames
 validateTensorReference(const DependencyEdge& edge, const GroupMemberV1& member,
+                        const ndn::Name& producerName,
                         const GroupCapabilityV1& capability,
                         const std::shared_ptr<NativeWorkStatistics>& statistics = {})
 {
@@ -358,7 +375,6 @@ validateTensorReference(const DependencyEdge& edge, const GroupMemberV1& member,
   ndn::Name plannedName = reuseProjected
     ? ndn::Name(edge.projectedTensorName->wire())
     : ndn::Name(edge.plannedDataName);
-  ndn::Name producerName(member.provider);
   const auto prefixSize = producerName.size();
   const auto suffixOffset = prefixSize + 2;
   // Validate the trusted Producer prefix and the fixed NDNSF-DI/tensor envelope
@@ -485,7 +501,7 @@ validateTensorReference(const DependencyEdge& edge, const GroupMemberV1& member,
         suffixAt(24) != commitment)
       throw std::invalid_argument("C04 N5 tensor reference commitment mismatch");
     checkNamingNameSize(plannedName);
-    return {std::move(plannedName), std::move(manifestName), std::move(producerName)};
+    return {std::move(plannedName), std::move(manifestName)};
   }
   static const std::array<std::string_view, 8> kLegacyMarkers{
     "REQUEST", "ATTEMPT", "ROUND", "POSITION",
@@ -506,7 +522,7 @@ validateTensorReference(const DependencyEdge& edge, const GroupMemberV1& member,
       suffixAt(17) != commitment)
     throw std::invalid_argument("C04 tensor readable fields or commitment mismatch");
   checkNamingNameSize(plannedName);
-  return {std::move(plannedName), std::move(manifestName), std::move(producerName)};
+  return {std::move(plannedName), std::move(manifestName)};
 }
 
 std::uint64_t
@@ -606,7 +622,38 @@ struct NdnsfCollaborationDependencyIo::PendingRoot
 {
   struct ExactMembers
   {
-    std::vector<std::pair<ndn::Name, std::vector<std::uint8_t>>> segments;
+    // An exact segment wire may share its owner with an inline manifest. The
+    // offset and length identify the bounded segment slice as values, so the
+    // view stays valid when this owner is moved through the parked request.
+    struct Segment
+    {
+      Segment(ndn::Name exactName, std::vector<std::uint8_t> bytes,
+              std::size_t start, std::size_t size)
+        : name(std::move(exactName))
+        , owner(std::move(bytes))
+        , offset(start)
+        , length(size)
+      {
+        if (offset > owner.size() || length > owner.size() - offset) {
+          throw std::invalid_argument(
+            "exact tensor segment view exceeds its owning wire");
+        }
+      }
+
+      ndn::span<const std::uint8_t>
+      view() const
+      {
+        return length == 0 ? ndn::span<const std::uint8_t>{} :
+          ndn::span<const std::uint8_t>(owner.data() + offset, length);
+      }
+
+      ndn::Name name;
+      std::vector<std::uint8_t> owner;
+      std::size_t offset = 0;
+      std::size_t length = 0;
+    };
+
+    std::vector<Segment> segments;
     std::vector<std::string> ciphertextDigests;
     std::uint64_t fetchedBytes = 0;
     std::size_t pendingCount = 0;
@@ -832,7 +879,7 @@ validateLocalPipelineOperation(const DependencyEdge& edge, const std::string& pr
         operation.consumerRanks.end()) {
     throw std::invalid_argument("DI_LOCAL_DEPENDENCY_CAPABILITY_MISMATCH");
   }
-  validateTensorReference(edge, *member, capability);
+  validateTensorReference(edge, *member, ndn::Name(member->provider), capability);
   return std::min<std::uint64_t>({operation.maxBytes, capability.maxInflightBytes, 64ULL << 20});
 }
 
@@ -878,6 +925,7 @@ NdnsfCollaborationDependencyIo::NdnsfCollaborationDependencyIo(
   bool collectTransferObservations,
   bool deferInlineRootSetup)
   : m_ctx(ctx)
+  , m_requesterCanonicalUri(m_ctx.requesterName().toUri(ndn::name::UriFormat::CANONICAL))
   , m_fetchTimeoutMs(fetchTimeoutMs)
   , m_maxSegmentSize(maxSegmentSize)
   , m_freshnessMs(freshnessMs)
@@ -1011,12 +1059,11 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           throw std::invalid_argument("shared TP partial receiver is not in the signed audience");
         }
       }
-      const auto producerRank = producerRankForEdge(capability, edge);
-      const auto* producerMember = memberForRank(capability, producerRank);
-      if (producerMember == nullptr)
+      const auto producer = findProducerForEdge(*m_groupCoordinator, edge);
+      if (!producer)
         throw std::invalid_argument("tensor Producer rank is not in the capability");
-      auto validatedNames = validateTensorReference(edge, *producerMember, capability,
-                                                      m_workStatistics);
+      auto validatedNames = validateTensorReference(edge, producer->member, producer->name,
+                                                     capability, m_workStatistics);
       if (!m_groupCoordinator->beginOperation(nowEpochMs())) {
         throw std::runtime_error(
           "NDNSF_DATA_V1 group cannot begin dependency operation");
@@ -1027,12 +1074,12 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         throw std::runtime_error(
           "V3 mustFetch endpoint is incomplete or targets the wrong producer");
       }
-      return {std::move(operation), producerRank, producerMember,
+      return {std::move(operation), std::string(producer->rank), &producer->member,
               deadlineBase.value_or(ReadClock::now()) +
                 std::chrono::milliseconds(edge.hardDeadlineMs),
               std::move(validatedNames.plannedName),
               std::move(validatedNames.manifestName),
-              std::move(validatedNames.producerName)};
+              producer->name};
     }
     return {};
   };
@@ -1181,7 +1228,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
             throw std::runtime_error(
               "NDNSF_DATA_V1 no-progress/hard deadline or cancellation");
           }
-          return std::vector<std::uint8_t>(content->begin(), content->end());
+          return std::vector<std::uint8_t>(std::move(*content));
         };
 
         struct SegmentFetchResult
@@ -1439,7 +1486,10 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         };
 
         std::optional<ExactOperation> authenticatedBatch;
-        std::vector<std::uint8_t> inlineFirstWire;
+        std::vector<std::uint8_t> manifestWire;
+        std::size_t inlineFirstOffset = 0;
+        std::size_t inlineFirstLength = 0;
+        bool inlineFirstReceived = false;
         TensorObjectManifestV1 manifest;
         PendingRoot::ExactMembers collected;
         ReadClock::time_point manifestFetchedAt;
@@ -1467,7 +1517,6 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           const auto expectedConsumers = edge.consumerRoles.empty()
             ? std::vector<std::string>{edge.consumerRole} : edge.consumerRoles;
           const auto manifestFetchTiming = ready ? ready->timing : detail::nativePhaseStarted();
-          std::vector<std::uint8_t> manifestWire;
           if (edge.segmentManifest) {
             authenticatedBatch.emplace(ready ? std::move(*ready->operation) :
               startManifestRead(edge, authority, speculativeDeadline, batchCancelled));
@@ -1491,11 +1540,17 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           else {
             manifestWire = fetchExact(authority.manifestName, true);
           }
+          ndn::span<const std::uint8_t> manifestView(manifestWire);
           if (edge.inlineFirstSegment) {
-            auto object = decodeTensorManifestWithFirstSegment(
+            const auto object = splitTensorManifestWithFirstSegment(
               manifestWire, ndn::MAX_NDN_PACKET_SIZE);
-            manifestWire = std::move(object.first);
-            inlineFirstWire = std::move(object.second);
+            manifestView = object.first;
+            inlineFirstReceived = !object.second.empty();
+            if (inlineFirstReceived) {
+              inlineFirstOffset =
+                static_cast<std::size_t>(object.second.data() - manifestWire.data());
+              inlineFirstLength = object.second.size();
+            }
           }
           detail::logNativeWorkPhase(edge.requestId, "tensor_manifest_fetch_wait",
                                     manifestFetchTiming, edge.consumerRole);
@@ -1506,7 +1561,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           const auto manifestDecodeTiming = detail::nativePhaseStarted();
           NativeWorkScope decodeManifestWork(m_workStatistics, "tensor-manifest-decode-validate",
                                              NativeWorkKind::LOCAL);
-          manifest = decodeTensorObjectManifest(manifestWire);
+          manifest = decodeTensorObjectManifestView(manifestView);
           std::size_t parsedProducerRank = 0;
           try {
             parsedProducerRank = static_cast<std::size_t>(
@@ -1522,7 +1577,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
             // restore the signed manifest before normal validation below.
             manifest.capabilityDigest = canonicalSha256(capability.capabilityDigest);
             manifest.epochKeyId = capability.epochKeyId;
-            manifest.requester = m_ctx.requesterName().toUri(ndn::name::UriFormat::CANONICAL);
+            manifest.requester = m_requesterCanonicalUri;
             manifest.requestId = edge.requestId;
             manifest.attemptId = std::to_string(edge.attemptEpoch);
             manifest.planDigest = edge.planDigest;
@@ -1606,10 +1661,10 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
             abortOnExit.cancelled.reset();
             return std::nullopt;
           }
-          if (ready && (manifest.segmentCount > 1 || inlineFirstWire.empty())) {
+          if (ready && (manifest.segmentCount > 1 || !inlineFirstReceived)) {
             if (m_workStatistics) m_workStatistics->addCount("tensor.inlineRootFallbacks", 1);
           }
-          collected.inlineFirstReceived = !inlineFirstWire.empty();
+          collected.inlineFirstReceived = inlineFirstReceived;
         }
 
         collected.segments.reserve(manifest.segmentCount);
@@ -1649,12 +1704,10 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
             if (result && result->contents.size() == expectedContents) {
               mergeTransferMetrics(transportMetrics, result->metrics);
               batchWires = std::move(result->contents);
-              if (edge.inlineFirstSegment) {
-                // Plain-manifest fallback remains compatible with this opt-in.
-                auto first = collected.inlineFirstReceived ? std::move(inlineFirstWire)
-                  : fetchExact(exactTensorSegmentName(edge, 0, plannedName), false);
-                batchWires.insert(batchWires.begin(), ndn::Buffer(first.begin(), first.end()));
-              }
+              // On an inline opt-in this batch contains only segments 1..N-1.
+              // Segment 0 is consumed from the in-band owner before any batch
+              // wire, and a plain-root fallback fetches it on its own authority
+              // instead of copying it into this batch.
               speculativeWholeUsed = true;
               collected.maximumBatchSize = expectedContents;
               collected.batchCalls = 1;
@@ -1718,8 +1771,8 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
             throw std::runtime_error("NDNSF_DATA_V1 segment fetch aborted");
           }
           SegmentFetchResult fetched;
-          if (index == 0 && !speculativeWholeUsed && collected.inlineFirstReceived) {
-            fetched.wire = std::move(inlineFirstWire);
+          const bool useInlineFirst = index == 0 && collected.inlineFirstReceived;
+          if (useInlineFirst) {
             fetched.received = true;
           }
           else if (index == 0 && speculativeFirstStarted) {
@@ -1779,6 +1832,13 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
               speculativeFirstUsed = true;
             }
           }
+          else if (index == 0 && speculativeWholeUsed && edge.inlineFirstSegment) {
+            // A plain root omits the inline segment while the speculative
+            // batch starts at segment 1. Retrieve segment 0 under its own
+            // exact-name/hard-deadline authority before consuming that batch.
+            fetched.wire = fetchExact(exactTensorSegmentName(edge, 0, plannedName), false);
+            fetched.received = true;
+          }
           else {
             if (batchOffset == batchWires.size()) {
               if (!pendingBatch || !batchWires.empty()) fetchBatch(index, false);
@@ -1827,13 +1887,16 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
             throw std::runtime_error(
               "NDNSF_DATA_V1 no-progress/hard deadline or cancellation");
           }
-          const auto dataName = exactTensorSegmentName(edge, index, plannedName);
-          auto wire = std::move(fetched.wire);
+          auto dataName = exactTensorSegmentName(edge, index, plannedName);
+          const auto wire = useInlineFirst
+            ? ndn::span<const std::uint8_t>(manifestWire.data() + inlineFirstOffset,
+                                           inlineFirstLength)
+            : ndn::span<const std::uint8_t>(fetched.wire);
           if (wire.size() > capability.maxInflightBytes - collected.fetchedBytes) {
             throw std::runtime_error("exact tensor ciphertext exceeds inflight bound");
           }
           collected.fetchedBytes += wire.size();
-          const auto ciphertextDigest = sha256TensorBytes(wire);
+          const auto ciphertextDigest = sha256TensorBytesView(wire);
           if (!manifest.compactContextRequired) {
             if (ciphertextDigest != manifest.orderedSegmentDigests[index]) {
               throw std::runtime_error(
@@ -1843,7 +1906,15 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           else {
             collected.ciphertextDigests.push_back(ciphertextDigest);
           }
-          collected.segments.emplace_back(dataName, std::move(wire));
+          if (useInlineFirst) {
+            collected.segments.emplace_back(std::move(dataName),
+                                            std::move(manifestWire),
+                                            inlineFirstOffset, inlineFirstLength);
+          }
+          else {
+            collected.segments.emplace_back(std::move(dataName),
+                                            std::move(fetched.wire), 0, wire.size());
+          }
         }
         detail::logNativeWorkPhase(edge.requestId, "tensor_segments_collect",
                                   collected.timing, edge.consumerRole);
@@ -1893,11 +1964,9 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
               "TensorObjectManifestV1 ciphertext commitment mismatch");
           }
           manifest.orderedSegmentDigests = std::move(collected.ciphertextDigests);
-          manifest.compactContextRequired = false;
-          manifest.objectManifestDigest = manifest.digest();
-          manifest.validate();
+          const auto signingBytes = manifest.completeCompactContext();
           if (!m_groupCoordinator->verifyTensorObjectManifest(
-                manifest.signingBytes(), manifest.producerSignature)) {
+                signingBytes, manifest.producerSignature)) {
             throw std::runtime_error(
               "TensorObjectManifestV1 producer signature mismatch");
           }
@@ -1913,30 +1982,39 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         for (std::size_t segmentIndex = 0;
              segmentIndex < collected.segments.size(); ++segmentIndex) {
           auto& fetched = collected.segments[segmentIndex];
-          const auto& wire = fetched.second;
+          // The bounded view is rebuilt from the stored owner and offset, so
+          // it stays valid after this request has been parked and resumed.
+          const auto wire = fetched.view();
           // The stored Name is the exact fetched identity. Move it into the
           // admission value so canonical spelling is derived once and the
           // decoded segment cannot fall back to its own wire field.
           ProviderGroupCoordinator::ExactSegmentName exactName(
-            std::move(fetched.first));
+            std::move(fetched.name));
           // The outer signed TensorObject manifest is the authority for the
           // complete ciphertext object. Compact inner segments therefore
           // carry only the operation digest and crypto envelope; restore the
           // non-wire edge bindings before passing them to the coordinator.
-          auto decoded = ProviderGroupCoordinator::decodeSegment(
-            wire, exactName.uri());
+          // Secure compact decode borrows ciphertext directly from this stable
+          // fetched wire. `decoded` and `wire` remain alive until acceptance
+          // below; the span is never retained beyond this synchronous loop.
+          ndn::span<const std::uint8_t> borrowedCiphertext;
+          auto decoded = ProviderGroupCoordinator::decodeSegmentImpl(
+            wire, exactName.uri(), &borrowedCiphertext);
           if (decoded.segments.size() != 1) {
             throw std::runtime_error(
               "NDNSF_DATA_V1 segment inner manifest mismatch");
           }
           auto& decodedManifest = decoded.manifest;
           auto& decodedSegment = decoded.segments.front();
+          const auto ciphertext = borrowedCiphertext.data() != nullptr ? borrowedCiphertext
+            : ndn::span<const std::uint8_t>(decodedSegment.ciphertext.data(),
+                                          decodedSegment.ciphertext.size());
           const auto expectedBytes = segmentIndex + 1 == manifest.segmentCount
             ? manifest.totalBytes - segmentIndex * manifest.segmentSize
             : manifest.segmentSize;
           if (decodedSegment.descriptor.segmentNo != segmentIndex ||
               decodedSegment.descriptor.producerRank != producerRank ||
-              decodedSegment.ciphertext.size() != expectedBytes) {
+              ciphertext.size() != expectedBytes) {
             throw std::runtime_error("exact tensor segment index/rank/size mismatch");
           }
           if (decodedManifest.externalSegmentDigests) {
@@ -2001,8 +2079,9 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
               "NDNSF_DATA_V1 segment inner manifest mismatch");
           }
           const auto& segment = decodedSegment;
-          auto accepted = m_groupCoordinator->acceptAndOpenSegmentWithName(
-            decoded.manifest, segment, exactName);
+          auto accepted =
+            m_groupCoordinator->acceptAndOpenSegmentWithNameBorrowed(
+              decodedManifest, segment, ciphertext, exactName);
           // Identical duplicates remain readable/idempotent in the exact path.
           plaintextBySegment.emplace(
             segment.descriptor.segmentNo,
@@ -2392,13 +2471,13 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       *m_groupCoordinator, edge.collectiveOperationIndex, m_workStatistics);
     if (operation.kind != edge.operationKind)
       throw std::invalid_argument("tensor operation differs from the signed capability");
-    const auto producerRank = producerRankForEdge(capability, edge);
-    const auto* producerMember = memberForRank(capability, producerRank);
-    if (producerMember == nullptr)
+    const auto producer = findProducerForEdge(*m_groupCoordinator, edge);
+    if (!producer)
       throw std::invalid_argument("tensor Producer is not the local Provider");
-    const auto validatedNames = validateTensorReference(edge, *producerMember, capability,
-                                                           m_workStatistics);
-    if (validatedNames.producerName != m_ctx.localProvider())
+    const std::string producerRank(producer->rank);
+    const auto validatedNames = validateTensorReference(edge, producer->member, producer->name,
+                                                         capability, m_workStatistics);
+    if (producer->name != m_ctx.localProvider())
       throw std::invalid_argument("tensor Producer is not the local Provider");
     if (!m_groupCoordinator->beginOperation(nowEpochMs())) {
       throw std::runtime_error(
@@ -2419,14 +2498,18 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
     const auto unpackedBytes = packed ? bundleForWire.payload.size() : 0;
     NativeWorkScope chunksWork(m_workStatistics, "tensor-segment-build", NativeWorkKind::LOCAL);
     const auto chunkSize = std::max<std::size_t>(1, m_maxSegmentSize);
-    std::vector<std::vector<std::uint8_t>> chunks;
+    // Borrow bounded read-only views from the immutable materialized bundle or
+    // packed payload. The payload outlives this synchronous seal-and-encode
+    // call, so publication never copies the plaintext chunks.
+    if (packedPayload.empty()) {
+      throw std::invalid_argument("NDNSF_DATA_V1 cannot publish an empty tensor bundle");
+    }
+    const auto chunkCount = 1 + (packedPayload.size() - 1) / chunkSize;
+    std::vector<ndn::span<const std::uint8_t>> chunks;
+    chunks.reserve(chunkCount);
     for (std::size_t offset = 0; offset < packedPayload.size(); offset += chunkSize) {
       const auto count = std::min(chunkSize, packedPayload.size() - offset);
-      chunks.emplace_back(packedPayload.begin() + static_cast<std::ptrdiff_t>(offset),
-                          packedPayload.begin() + static_cast<std::ptrdiff_t>(offset + count));
-    }
-    if (chunks.empty()) {
-      throw std::invalid_argument("NDNSF_DATA_V1 cannot publish an empty tensor bundle");
+      chunks.emplace_back(packedPayload.data() + offset, count);
     }
     chunksWork.finish();
     if (edge.segmentManifest &&
@@ -2444,18 +2527,10 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
         throw std::invalid_argument(
           "V3 mayPublish tensor endpoint is incomplete");
       }
-      if (producerMember == nullptr ||
-          validatedNames.producerName != m_ctx.localProvider()) {
-        throw std::runtime_error(
-          "V3 mayPublish endpoint is not owned by the local Provider");
-      }
       constexpr std::size_t MAX_ORIGINAL_OBJECTS = 8192;
-      if (bundleForWire.payload.size() > MAX_ORIGINAL_BYTES)
-        throw std::length_error("tensor publication exceeds original cache capacity");
       NativeWorkScope fingerprintWork(m_workStatistics, "tensor-publication-fingerprint",
                                       NativeWorkKind::LOCAL);
-      const auto requesterCanonical =
-        m_ctx.requesterName().toUri(ndn::name::UriFormat::CANONICAL);
+      const std::string& requesterCanonical = m_requesterCanonicalUri;
       const auto payloadDigest = sha256TensorBytes(bundleForWire.payload);
       std::string fingerprint;
       fingerprint.reserve(1024);
@@ -2480,7 +2555,9 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       appendField(capability.capabilityDigest);
       appendField(capability.epochKeyId);
       appendField(requesterCanonical);
-      appendField(validatedNames.manifestName.toUri(ndn::name::UriFormat::CANONICAL));
+      // The cache key below binds the exact object Name. Its MANIFEST child
+      // is fixed by validateTensorReference(), so the fingerprint binds only
+      // the remaining publication parameters and payload.
       appendField(edge.transportScope.empty() ? edge.scope : edge.transportScope);
       appendUint(chunkSize);
       appendUint(static_cast<std::uint64_t>(m_freshnessMs));
@@ -2519,12 +2596,16 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       appendUint(bundle.expectedBytes);
       appendUint(bundle.expectedSegments);
       fingerprintWork.finish();
+      // checkNamingNameSize() already encoded the validated Name. Its value
+      // contains every component, without the outer header that Name comparison ignores.
+      const auto& objectWire = validatedNames.plannedName.wireEncode();
+      std::string objectKey(reinterpret_cast<const char*>(objectWire.value()),
+                            objectWire.value_size());
       std::unique_lock<std::mutex> originalLock(m_tensorPublicationMutex, std::defer_lock);
       NativeWorkScope cacheLockWork(m_workStatistics, "tensor-publication-lock", NativeWorkKind::WAIT);
       originalLock.lock();
       cacheLockWork.finish();
-      const ndn::Name& objectName = validatedNames.plannedName;
-      auto cached = m_tensorPublications.find(objectName);
+      auto cached = m_tensorPublications.find(objectKey);
       if (cached != m_tensorPublications.end()) {
         if (cached->second.fingerprint != fingerprint)
           throw std::invalid_argument("immutable tensor publication conflict");
@@ -2561,7 +2642,8 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
         if (m_exactPacketDiskBudget == 0 && m_tensorPublicationBytes >= MAX_ORIGINAL_BYTES)
           throw std::length_error("tensor original cache byte capacity");
         cached = m_tensorPublications.emplace(
-          objectName, CachedTensorPublication{fingerprint, {}, 0, {}, {}}).first;
+          std::move(objectKey),
+          CachedTensorPublication{std::move(fingerprint), {}, 0, {}, {}}).first;
       }
       auto& cachedPublication = cached->second;
       const auto batchWireBudget = m_exactPacketDiskBudget == 0
@@ -2588,7 +2670,7 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
           exactTensorSegmentName(edge, index, validatedNames.plannedName));
       }
       const auto createdAtMs = nowEpochMs();
-      const auto sealed = m_groupCoordinator->sealOperationWithNames(
+      auto encodedSegments = m_groupCoordinator->sealAndEncodeSegmentsCompact(
         operation,
         producerRank,
         edge.collectiveSourceLayoutDigest,
@@ -2596,19 +2678,9 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
         edge.tensorDigest,
         chunks,
         createdAtMs,
-        exactSegmentNames);
+        exactSegmentNames,
+        m_workStatistics);
 
-      NativeWorkScope encodeWork(m_workStatistics, "tensor-segment-encode", NativeWorkKind::LOCAL);
-      auto encodedSegments = ProviderGroupCoordinator::encodeSegmentsCompact(sealed);
-      encodeWork.finish();
-
-      std::uint64_t numericProducerRank = 0;
-      try {
-        numericProducerRank = std::stoull(producerRank);
-      }
-      catch (const std::exception&) {
-        throw std::runtime_error("V3 producer rank is not numeric");
-      }
       NativeWorkScope manifestWork(m_workStatistics, "tensor-object-manifest-build",
                                    NativeWorkKind::LOCAL);
       TensorObjectManifestV1 manifest;
@@ -2624,7 +2696,7 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       manifest.round = edge.round;
       manifest.operationKind = edge.operationKind;
       manifest.producerRole = edge.producerRole;
-      manifest.producerRank = numericProducerRank;
+      manifest.producerRank = producer->member.rank;
       manifest.consumerRoles = edge.consumerRoles.empty() ?
         std::vector<std::string>{edge.consumerRole} : edge.consumerRoles;
       manifest.microbatch = edge.microbatch;
@@ -2650,9 +2722,10 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       manifest.hardDeadlineMs = edge.hardDeadlineMs;
       manifest.endpointDigest = edge.endpointDigest;
       manifest.manifestContractDigest = edge.manifestContractDigest;
+      const auto signingBytes = manifest.signingBytes();
       manifest.producerSignature =
-        m_groupCoordinator->signTensorObjectManifest(manifest.signingBytes());
-      manifest.objectManifestDigest = manifest.digest();
+        m_groupCoordinator->signTensorObjectManifest(signingBytes);
+      manifest.objectManifestDigest = sha256TensorBytes(signingBytes);
       const auto manifestWire = encodeTensorObjectManifestContextCompact(manifest);
       manifestWork.finish();
       if (m_workStatistics) {
@@ -2726,10 +2799,12 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
           publications.reserve(encodedSegments.size() + 1);
           publications.emplace_back(validatedNames.manifestName,
                                     ndn::Buffer(manifestWire.begin(), manifestWire.end()));
+          // This is the final publication attempt and no inline retry can reuse
+          // these segments, so transfer each encoded payload instead of copying
+          // it. manifestWire stays owned because its size is still a diagnostic.
           for (std::size_t index = 0; index < encodedSegments.size(); ++index) {
-            publications.emplace_back(
-              exactSegmentNames[index],
-              ndn::Buffer(encodedSegments[index].begin(), encodedSegments[index].end()));
+            publications.emplace_back(exactSegmentNames[index], ndn::Buffer());
+            publications.back().second.swap(encodedSegments[index]);
           }
           if (!m_ctx.publishOwnedExactData(
                 edge.transportScope.empty() ? edge.scope : edge.transportScope,

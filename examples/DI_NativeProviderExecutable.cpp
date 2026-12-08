@@ -263,7 +263,6 @@ struct Options
   bool enableAdmissionLease = false;
   bool allowSelectionGenerationOptions = false;
   bool segmentManifestEnabled = true;
-  bool insecurePerfOnly = false;
   bool requireExecutionLease = false;
   std::string executionPolicy;
   int admissionLeaseTtlMs = 60000;
@@ -983,9 +982,6 @@ parseArgs(int argc, char** argv)
     }
     else if (arg == "--disable-segment-manifest") {
       options.segmentManifestEnabled = false;
-    }
-    else if (arg == "--insecure-perf-only") {
-      options.insecurePerfOnly = true;
     }
     else if (arg == "--enable-admission-lease") {
       options.enableAdmissionLease = true;
@@ -2376,16 +2372,6 @@ main(int argc, char** argv)
               logRuntimeEvidence(record.str());
             }
 
-            if (options.insecurePerfOnly) {
-              if (setenv("NDNSF_DI_INSECURE_PERF_ONLY",
-                         "ALLOW_NON_QUALIFYING_DI_TENSOR_PERF_ONLY", 1) != 0 ||
-                  setenv("NDNSF_DI_INSECURE_PERF_ONLY_ACK",
-                         "I_UNDERSTAND_THIS_IS_NOT_QUALIFICATION_EVIDENCE", 1) != 0) {
-                throw std::runtime_error("cannot export insecure perf-only flag");
-              }
-              std::cerr << "NDNSF_DI_INSECURE_PERF_ONLY is active for DI tensor comparison; "
-                           "results are NON-QUALIFYING" << std::endl;
-            }
             NativeProviderHandlerConfig config;
             config.deferGenerationOnHandlerWorker = options.handlerThreads != 0;
             config.useApplicationRoleExecutor = shareCompletions;
