@@ -215,3 +215,25 @@ parser.add_argument("--auto-stop-seconds", type=int, default=10)
 - **DO** redirect both stdout and stderr to the same log file
 - **DO** unset GStreamer/X11 env vars when running headless:
   `unset DISPLAY && unset GST_PLUGIN_PATH`
+
+## 11. Work-root reuse, retention and disk discipline
+
+- **Reuse one work root per layout/purpose across iterations.** To rerun after a
+  config/tuning change, edit `<root>/deployment.json` and run
+  `ndnsf-di cluster down --config ...` then `cluster up --config ...`. Prepare a
+  new root only when the contract requires new generated credentials, a new
+  namespace or a different profile identity. One root per retry is waste.
+- Before preparing or long-running a new root, check `df -h /` and the size of
+  existing roots (`sudo du -sh /var/lib/ndnsf-experiments/*`). A fresh root is
+  typically 3–5 GB (Repo + provider caches + evidence); if free space is below
+  ~10 GB, retire superseded roots first.
+- Keep only the newest evidence-bearing batch: at most one current root per
+  purpose plus an explicitly named comparison baseline. After extracting the
+  results into `specs/<feature>/evidence/`, delete superseded roots and
+  diagnostic/capture roots through an explicit allowlist. Do not keep a root
+  per tuning attempt or per diagnostic run.
+- If a root must be kept for audit but not rerun, keep evidence summaries,
+  `deployment.json`/receipts and minimal failure inputs; delete regenerable
+  bulk (`repo/`, provider caches, raw `*-ort-profile-*.json`, sockets, journals).
+- Record the retained set, removed set and measured free bytes once in the
+  owning evidence record; static “I cleaned up” statements are not evidence.

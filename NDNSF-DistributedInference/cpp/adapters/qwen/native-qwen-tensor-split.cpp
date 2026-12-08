@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-split.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/qwen-init-embedding.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxRecipeAssembler.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/native-onnx-source-transform.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/onnx-tensor-type.hpp"
@@ -12,17 +13,23 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <charconv>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <cctype>
 #include <fstream>
 #include <iterator>
 #include <limits>
 #include <numeric>
 #include <set>
 #include <stdexcept>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace ndnsf::di::qwen {
 
@@ -39,6 +46,16 @@ isFullKProjection(const std::string& kind)
 {
   return kind == "ATTN_PROJECTION" || kind == "MLP_PROJECTION";
 }
+
+struct QwenInitEmbeddingPorts
+{
+  std::string output;
+  std::string unusedPeerInput;
+};
+
+std::optional<QwenInitEmbeddingPorts>
+inspectQwenInitEmbedding(const NativeOnnxGraphInspection& source,
+                         std::uint64_t layers, std::uint64_t layerEnd);
 
 QwenTpShape
 deriveQwenTpRegionShape(const std::vector<std::uint8_t>& modelBytes,
@@ -107,30 +124,192 @@ sanitizeEntryFileName(const std::string& value)
   return result;
 }
 
-/** Read a file back for verification. */
+/** Read the observed file size, returning no bytes if the length changes. */
 std::vector<std::uint8_t>
-readEntryFile(const std::filesystem::path& path)
+readEntryFile(const std::filesystem::path& path, std::uintmax_t expectedSize)
 {
   std::ifstream in(path, std::ios::binary);
   if (!in) {
     throw std::runtime_error("tensor-parallel entry file is unreadable: " +
                              path.string());
   }
-  return std::vector<std::uint8_t>((std::istreambuf_iterator<char>(in)),
-                                   std::istreambuf_iterator<char>());
+  std::vector<std::uint8_t> bytes;
+  if (expectedSize > bytes.max_size() ||
+      expectedSize > static_cast<std::uintmax_t>(std::numeric_limits<std::streamsize>::max())) {
+    throw std::runtime_error("tensor-parallel entry file is too large: " + path.string());
+  }
+  bytes.resize(static_cast<std::size_t>(expectedSize));
+  if ((!bytes.empty() && !in.read(reinterpret_cast<char*>(bytes.data()),
+                                  static_cast<std::streamsize>(bytes.size()))) ||
+      in.peek() != std::char_traits<char>::eof() || in.bad())
+    return {};
+  return bytes;
 }
 
 /** Canonical lowercase SHA-256 over the bytes. */
 std::string
-sha256Hex(const std::vector<std::uint8_t>& bytes)
+sha256Hex(ndn::span<const std::uint8_t> bytes)
 {
   ndn::util::Sha256 digest;
-  digest.update(ndn::span<const std::uint8_t>(bytes.data(), bytes.size()));
+  digest.update(bytes);
   auto hex = digest.toString();
   std::transform(hex.begin(), hex.end(), hex.begin(), [] (unsigned char ch) {
     return static_cast<char>(std::tolower(ch));
   });
   return "sha256:" + hex;
+}
+
+std::string
+sha256Hex(const std::vector<std::uint8_t>& bytes)
+{
+  return sha256Hex(ndn::span<const std::uint8_t>(bytes.data(), bytes.size()));
+}
+
+class ScopedStagingFile
+{
+public:
+  explicit ScopedStagingFile(const std::string& path) : m_path(&path) {}
+
+  ScopedStagingFile(const ScopedStagingFile&) = delete;
+  ScopedStagingFile& operator=(const ScopedStagingFile&) = delete;
+
+  ~ScopedStagingFile()
+  {
+    if (m_path != nullptr) ::unlink(m_path->c_str());
+  }
+
+  void
+  release()
+  {
+    m_path = nullptr;
+  }
+
+private:
+  const std::string* m_path;
+};
+
+class ScopedFd
+{
+public:
+  explicit ScopedFd(int fd) : m_fd(fd) {}
+
+  ScopedFd(const ScopedFd&) = delete;
+  ScopedFd& operator=(const ScopedFd&) = delete;
+
+  ~ScopedFd()
+  {
+    if (m_fd >= 0) ::close(m_fd);
+  }
+
+  int
+  get() const
+  {
+    return m_fd;
+  }
+
+private:
+  int m_fd;
+};
+
+/** Compare the canonical entry with the serialized wire without a full read.
+ *
+ * A missing file or a symlink is a cache miss. A special file is refused before
+ * any read, so a FIFO cannot block the assembly. The comparison is bounded by
+ * the expected length, checks EOF afterwards, and reports read failures instead
+ * of treating them as a mismatch.
+ */
+bool
+entryFileMatchesWire(const std::filesystem::path& path, const std::string& wire)
+{
+  ScopedFd file(::open(path.c_str(),
+                       O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+  if (file.get() < 0) {
+    const auto error = errno;
+    if (error == ENOENT || error == ELOOP) return false;
+    throw std::runtime_error("tensor-parallel entry target is unreadable: " +
+                             path.string() + ": " + std::strerror(error));
+  }
+  struct stat info {};
+  if (::fstat(file.get(), &info) != 0) {
+    const auto error = errno;
+    throw std::runtime_error("tensor-parallel entry target cannot be inspected: " +
+                             path.string() + ": " + std::strerror(error));
+  }
+  if (!S_ISREG(info.st_mode)) {
+    throw std::runtime_error(
+      "tensor-parallel entry target is not a regular file: " + path.string());
+  }
+  if (static_cast<std::uint64_t>(info.st_size) != wire.size()) return false;
+
+  std::array<char, 64 * 1024> buffer;
+  std::size_t offset = 0;
+  while (offset < wire.size()) {
+    const auto chunk = std::min(buffer.size(), wire.size() - offset);
+    ssize_t count = 0;
+    do {
+      count = ::read(file.get(), buffer.data(), chunk);
+    } while (count < 0 && errno == EINTR);
+    if (count < 0) {
+      const auto error = errno;
+      throw std::runtime_error("tensor-parallel entry target read failed: " +
+                               path.string() + ": " + std::strerror(error));
+    }
+    if (count == 0) return false;
+    if (std::memcmp(buffer.data(), wire.data() + offset,
+                    static_cast<std::size_t>(count)) != 0) {
+      return false;
+    }
+    offset += static_cast<std::size_t>(count);
+  }
+  char trailing = 0;
+  ssize_t count = 0;
+  do {
+    count = ::read(file.get(), &trailing, 1);
+  } while (count < 0 && errno == EINTR);
+  if (count < 0) {
+    const auto error = errno;
+    throw std::runtime_error("tensor-parallel entry target read failed: " +
+                             path.string() + ": " + std::strerror(error));
+  }
+  return count == 0;
+}
+
+/** Publish the wire through a unique staging file beside the canonical name.
+ *
+ * The staging path is created by mkstemp in the target directory, so the final
+ * rename stays on one filesystem and replaces the directory entry rather than
+ * following a symlink. Every failure removes the staging file before throwing.
+ */
+void
+publishEntryFile(const std::filesystem::path& target, const std::string& wire)
+{
+  auto staging = (target.parent_path() / ".staging-XXXXXX").string();
+  const int fd = ::mkstemp(staging.data());
+  if (fd < 0) {
+    const auto error = errno;
+    throw std::runtime_error("tensor-parallel entry staging file is not creatable: " +
+                             target.string() + ": " + std::strerror(error));
+  }
+  ScopedStagingFile discard(staging);
+  FILE* output = ::fdopen(fd, "wb");
+  if (output == nullptr) {
+    const auto error = errno;
+    ::close(fd);
+    throw std::runtime_error("tensor-parallel entry staging file is not writable: " +
+                             staging + ": " + std::strerror(error));
+  }
+  const bool wrote = std::fwrite(wire.data(), 1, wire.size(), output) == wire.size();
+  const bool flushed = std::fflush(output) == 0;
+  const bool closed = std::fclose(output) == 0;
+  if (!wrote || !flushed || !closed)
+    throw std::runtime_error("tensor-parallel entry write failed: " + staging);
+  std::error_code renameError;
+  std::filesystem::rename(staging, target, renameError);
+  if (renameError) {
+    throw std::runtime_error("tensor-parallel entry rename failed: " +
+                             renameError.message());
+  }
+  discard.release();
 }
 
 } // namespace
@@ -731,6 +910,66 @@ std::string
 sumMlpStep(const std::string& unit, std::uint64_t layer)
 {
   return unit + "/SUM_MLP/" + std::to_string(layer);
+}
+
+void
+shareQwenInitEmbedding(NativeExecutionPlan& plan, const std::vector<QwenTpUnit>& units,
+                       const std::string& owner, const QwenInitEmbeddingPorts& ports)
+{
+  const auto ownerStep = initStep(owner);
+  const auto hasEmbeddingOutput = [] (const auto& slot) { return slot.slotId == "x0"; };
+  if (units.size() < 2 || std::none_of(plan.steps.begin(), plan.steps.end(), [&](const auto& step) {
+        return step.stepId == ownerStep &&
+          std::any_of(step.outputSlots.begin(), step.outputSlots.end(), hasEmbeddingOutput);
+      })) {
+    throw std::invalid_argument("shared Qwen embedding has no owner output");
+  }
+
+  for (const auto& unit : units) {
+    if (unit.roleId == owner) continue;
+    const auto peerStep = initStep(unit.roleId);
+    const auto peerInit = std::find_if(plan.steps.begin(), plan.steps.end(),
+      [&](const auto& step) { return step.stepId == peerStep; });
+    if (peerInit == plan.steps.end())
+      throw std::invalid_argument("shared Qwen embedding peer has no INIT");
+    peerInit->outputSlots.erase(std::remove_if(peerInit->outputSlots.begin(),
+      peerInit->outputSlots.end(), hasEmbeddingOutput), peerInit->outputSlots.end());
+    if (plan.stepPlanVersion == NATIVE_STEP_PLAN_VERSION_V2 && !ports.unusedPeerInput.empty()) {
+      peerInit->inputSlots.erase(std::remove_if(peerInit->inputSlots.begin(),
+        peerInit->inputSlots.end(), [&](const auto& slot) {
+          return slot.slotId == ports.unusedPeerInput && slot.source == "EPOCH_INPUT";
+        }), peerInit->inputSlots.end());
+    }
+    std::size_t consumers = 0;
+    for (auto& step : plan.steps) {
+      for (auto& slot : step.inputSlots) {
+        if (slot.producerStepId != peerStep || slot.producerSlotId != "x0") continue;
+        if (step.unitId != unit.roleId || slot.source != "LOCAL_STEP")
+          throw std::invalid_argument("shared Qwen embedding has a nonlocal peer use");
+        slot.source = "REMOTE_STEP";
+        slot.producerStepId = ownerStep;
+        NativeDependencySpec edge;
+        edge.producers = {owner};
+        edge.consumers = {unit.roleId};
+        edge.keyScope = "qwen-embedding-" + std::to_string(unit.rank) + "-" +
+                        std::to_string(consumers++);
+        edge.dependencyId = edge.keyScope;
+        edge.topicPrefix = "/NDNSF/DI/QWEN";
+        edge.objectNameTemplate =
+          "{producerProvider}/NDNSF/DI/QWEN/{sessionId}/{producerRole}/{keyScope}/{sequence}";
+        edge.tensors = {plan.stepPlanVersion == NATIVE_STEP_PLAN_VERSION_V2 ? ports.output : "x0"};
+        edge.operationKind = "ACTIVATION";
+        edge.useNdnsfDataV1 = true;
+        edge.producerStepId = ownerStep;
+        edge.producerSlotId = "x0";
+        edge.consumerStepId = step.stepId;
+        edge.consumerSlotId = slot.slotId;
+        plan.dependencies.push_back(std::move(edge));
+      }
+    }
+    if (consumers == 0)
+      throw std::invalid_argument("shared Qwen embedding peer has no consumer");
+  }
 }
 
 } // namespace
@@ -1706,7 +1945,7 @@ describeQwenTpEntryBoundary(const onnx::ModelProto& source, const QwenTpEntryNod
 }
 
 onnx::ModelProto
-extractQwenTpEntryModel(onnx::ModelProto& source, const QwenTpEntryNodes& entry,
+extractQwenTpEntryModel(const onnx::ModelProto& source, const QwenTpEntryNodes& entry,
                         const std::string& entryId)
 {
   if (entryId.empty() || entry.nodeIndices.empty()) {
@@ -1778,16 +2017,10 @@ extractQwenTpEntryModel(onnx::ModelProto& source, const QwenTpEntryNodes& entry,
   for (const auto index : owned)
     *out->add_node() = graph.node(static_cast<int>(index));
 
-  // An initializer the entry references is shared, immutable data: move it
-  // rather than copy it, because the frozen export's initializer set is
-  // gigabytes and a per-entry copy is exactly the blowup the rules forbid.
-  std::set<std::string> moved;
-  for (int i = 0; i < graph.initializer_size(); ++i) {
-    const auto& name = graph.initializer(i).name();
-    if (referenced.count(name) == 0) continue;
-    auto* target = out->add_initializer();
-    target->Swap(source.mutable_graph()->mutable_initializer(i));
-    moved.insert(name);
+  // Copy only the referenced initializers. External payloads keep their file ranges.
+  for (const auto& initializer : graph.initializer()) {
+    if (referenced.count(initializer.name()) != 0)
+      *out->add_initializer() = initializer;
   }
   for (const auto& value : graph.value_info())
     if (referenced.count(value.name()) != 0)
@@ -1815,7 +2048,6 @@ extractQwenTpEntryModel(onnx::ModelProto& source, const QwenTpEntryNodes& entry,
       return false;
     }();
     if (producedInside) continue;
-    if (moved.count(name) != 0) continue;
     if (initializerNames.count(name) != 0) continue;
     const auto* value = findValue(name);
     if (value == nullptr) {
@@ -1898,26 +2130,39 @@ assembleQwenTpEntryTable(const std::filesystem::path& root, const std::string& u
   }
   if (layerEnd > layers || layerBegin >= layerEnd)
     throw std::invalid_argument("tensor-parallel stage window is outside the model");
-  // The source is parsed once per stack. Extraction consumes the model, and
-  // re-parsing the frozen export for every entry would be ~59 full protobuf
-  // builds of a 918 MB initializer set.
-  onnx::ModelProto probe;
-  if (!probe.ParseFromString(std::string(graphBytes.begin(), graphBytes.end()))) {
+  if (graphBytes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+    throw std::runtime_error(
+      "tensor-parallel entry assembly source exceeds the protobuf parse limit");
+  }
+  onnx::ModelProto parsed;
+  if (!parsed.ParseFromArray(graphBytes.data(), static_cast<int>(graphBytes.size()))) {
     throw std::runtime_error("tensor-parallel entry assembly could not parse the source graph");
   }
+  // One read-only parsed model serves classification and every entry extraction.
+  const auto& source = parsed;
   // Graph-aware classification, so a constant-derived node follows its consumer
   // instead of being filed under INIT by name.
   const bool fullK = !shards.fullKRankRanges.empty();
   if (fullK && (layerBegin != 0 || layerEnd != layers))
     throw std::invalid_argument("full-K Qwen assembly requires a whole-model tensor stage");
-  auto classified = fullK ? classifyQwenTpFullKEntries(probe, layers)
-                          : classifyQwenRegionNodes(probe, layers, layerBegin, layerEnd);
+  auto classified = fullK ? classifyQwenTpFullKEntries(source, layers)
+                          : classifyQwenRegionNodes(source, layers, layerBegin, layerEnd);
   // Select before writing or charging the budget. A complete source is accepted too,
   // but a window never emits files or consumes another stage's assembly allowance.
   classified.erase(std::remove_if(classified.begin(), classified.end(),
     [&] (const auto& entry) {
       return !ownsRegionEntry(entry, layers, layerBegin, layerEnd);
     }), classified.end());
+  if (shards.omitInitEmbedding) {
+    const auto init = std::find_if(classified.begin(), classified.end(),
+      [] (const auto& entry) { return entry.kind == "INIT"; });
+    if (init == classified.end())
+      throw std::invalid_argument("shared Qwen embedding requires a peer INIT entry");
+    const auto gather = findQwenInitEmbeddingGather(source.graph(), init->nodeIndices);
+    if (!gather)
+      throw std::invalid_argument("sealed shared Qwen embedding disagrees with source INIT");
+    init->nodeIndices.erase(std::find(init->nodeIndices.begin(), init->nodeIndices.end(), *gather));
+  }
 
   std::error_code directoryError;
   std::filesystem::create_directories(root, directoryError);
@@ -1941,22 +2186,28 @@ assembleQwenTpEntryTable(const std::filesystem::path& root, const std::string& u
   };
   std::vector<QwenTpEntryContract> table;
   table.reserve(classified.size());
-  // Extraction moves initializers out of the source, so each entry needs its own
-  // parsed copy. The copy shares no bytes with the caller's buffer, which also
-  // means a failure half-way cannot leave the caller's graph partially consumed.
   for (const auto& entry : classified) {
-    onnx::ModelProto source;
-    if (!source.ParseFromString(std::string(graphBytes.begin(), graphBytes.end()))) {
-      throw std::runtime_error(
-        "tensor-parallel entry assembly could not re-parse the source graph");
-    }
     const auto fileName = sanitizeEntryFileName(unitId) + "-" +
-      sanitizeEntryFileName(entry.kind) + "-" + std::to_string(entry.layer) + ".onnx";
+      sanitizeEntryFileName(entry.kind) + "-" + std::to_string(entry.layer) +
+      (shards.omitInitEmbedding && entry.kind == "INIT" ? "-without-embedding.onnx" : ".onnx");
     requireRankAssemblyActive(control);
     auto contract = writeQwenTpEntry(root, unitId, entry, source, fileName,
-                                     shards.enabled() ? &shards : nullptr);
+      shards.enabled() || shards.omitInitEmbedding || shards.fuseCudaHeadTranspose ?
+        &shards : nullptr);
     // The written file is what the rank will load, so the budget is charged against its size.
-    assembledBytes += readEntryFile(root / contract.relativeGraphPath).size();
+    // `writeQwenTpEntry` verified the canonical bytes it wrote or reused, so
+    // file_size is enough here.
+    const auto entryPath = root / contract.relativeGraphPath;
+    std::error_code sizeError;
+    const auto writtenBytes = std::filesystem::file_size(entryPath, sizeError);
+    if (sizeError) {
+      throw std::runtime_error("tensor-parallel entry file is unreadable: " +
+                               entryPath.string() + ": " + sizeError.message());
+    }
+    if (writtenBytes > std::numeric_limits<std::uint64_t>::max() - assembledBytes) {
+      throw std::runtime_error("tensor-parallel assembled-byte count overflowed");
+    }
+    assembledBytes += static_cast<std::uint64_t>(writtenBytes);
     checkBudget(assembledBytes);
     table.push_back(std::move(contract));
   }
@@ -2222,7 +2473,8 @@ buildQwenTpCandidate(const NativeGraphSnapshot& graph, const QwenTpShape& shape,
                      const std::vector<QwenTpUnit>& units, const std::string& entryPrefix,
                      const std::string& egressRole, const NativeModelDescriptor& model,
                      const std::map<std::string, std::string>& artifactByUnit,
-                     const std::map<std::string, NativeRoleResourceRequirement>& requirementByUnit)
+                     const std::map<std::string, NativeRoleResourceRequirement>& requirementByUnit,
+                     bool shareEmbedding)
 {
   if (units.size() < 2) {
     throw std::invalid_argument(
@@ -2266,6 +2518,10 @@ buildQwenTpCandidate(const NativeGraphSnapshot& graph, const QwenTpShape& shape,
   candidate.executionPlan.stepPlanVersion = NATIVE_STEP_PLAN_VERSION_V1;
   projectQwenTpPlan(candidate.executionPlan, shape, units.size(), entryPrefix,
                     egressRole, units);
+  if (shareEmbedding) {
+    shareQwenInitEmbedding(candidate.executionPlan, units, egressRole, {});
+    candidate.executionPlan.validateSteps();
+  }
   candidate.executionPlan.roles.clear();
   for (const auto& unit : units) candidate.executionPlan.roles.push_back(unit.roleId);
 
@@ -2948,6 +3204,13 @@ buildQwenHybridCandidateImpl(const NativeGraphSnapshot& graph, const QwenTpShape
     projectFullKSteps(plans.front(), shape, stageUnits.front(), windows.front().rankRanges,
                       tables.front(), sourceMetadata,
                       windows.front().projection == QwenTpProjection::FULL_K_LOCAL_OUTPUT);
+  }
+  if (regionPort != nullptr && stageUnits.front().size() > 1) {
+    const auto embedding = inspectQwenInitEmbedding(*source, shape.layers, windows.front().layerEnd);
+    if (embedding) {
+      const auto& owner = windows.size() == 1 ? egressRole : stageUnits.front().front().roleId;
+      shareQwenInitEmbedding(plans.front(), stageUnits.front(), owner, *embedding);
+    }
   }
   auto merged = mergeQwenStagePlans(plans);
 
@@ -4042,8 +4305,7 @@ verifyQwenTpRankEntries(const std::filesystem::path& root, const std::string& un
       return "the rank exceeds its total byte budget at entry: " + entry.entryId;
     }
     total += bytes;
-    std::error_code readError;
-    const auto content = readEntryFile(path);
+    const auto content = readEntryFile(path, bytes);
     if (content.size() != bytes) {
       return "the entry file changed while being verified: " + entry.entryId;
     }
@@ -4125,7 +4387,12 @@ configureQwenTpRankSpec(NativeModelRunnerSpec& spec, std::uint64_t layers,
     throw std::runtime_error(
       "tensor-parallel rank spec names an unreadable model: " + spec.path);
   }
-  const auto graphBytes = readEntryFile(modelPath);
+  const auto graphSize = std::filesystem::file_size(modelPath);
+  if (graphSize == 0 || graphSize > static_cast<std::uintmax_t>(std::numeric_limits<int>::max()))
+    throw std::runtime_error("tensor-parallel rank model has an invalid graph size: " + spec.path);
+  const auto graphBytes = readEntryFile(modelPath, graphSize);
+  if (graphBytes.size() != graphSize)
+    throw std::runtime_error("tensor-parallel rank model changed while being read: " + spec.path);
   const bool fullK = usesQwenFullKProjection(steps, spec.role);
   if (fullK && (layerBegin != 0 || tensorShardV1.empty()))
     throw std::invalid_argument("full-K assembly requires a whole-model sealed tensor shard");
@@ -4239,6 +4506,17 @@ configureQwenTpRankSpec(NativeModelRunnerSpec& spec, std::uint64_t layers,
   // declared budget and a cancellation arriving between entries was only noticed afterwards.
   QwenTpAssemblyControl tableControl = control ? *control : QwenTpAssemblyControl{};
   tableControl.maxAssembledBytes = rankedByteBudget;
+  const auto init = std::find_if(steps.begin(), steps.end(),
+    [&](const auto& step) { return step.stepId == initStep(spec.role); });
+  shards.omitInitEmbedding = layerBegin == 0 && tensorDegree > 1 && init != steps.end() &&
+    std::none_of(init->outputSlots.begin(), init->outputSlots.end(),
+      [] (const auto& slot) { return slot.slotId == "x0"; }) &&
+    std::any_of(steps.begin(), steps.end(), [] (const auto& step) {
+      return std::any_of(step.inputSlots.begin(), step.inputSlots.end(), [] (const auto& slot) {
+        return slot.source == "REMOTE_STEP" && slot.producerSlotId == "x0";
+      });
+    });
+  shards.fuseCudaHeadTranspose = childBackend == "onnxruntime-cuda" && egressRole == spec.role;
   auto table = assembleQwenTpEntryTable(modelPath.parent_path(), spec.role,
                                         graphBytes, layers, shards,
                                         &tableControl, layerBegin, layers);
@@ -4460,7 +4738,8 @@ ownsStateInput(const QwenTpEntryContract& entry, const std::string& name)
  * they retain their actual graph names and require explicit admitted values.
  */
 void
-bindQwenTpEntrySlots(const onnx::ModelProto& model, QwenTpEntryContract& contract)
+bindQwenTpEntrySlots(const onnx::ModelProto& model, QwenTpEntryContract& contract,
+                     bool omitInitEmbedding = false)
 {
   const auto& graph = model.graph();
   if (isFullKProjection(contract.kind)) {
@@ -4551,7 +4830,11 @@ bindQwenTpEntrySlots(const onnx::ModelProto& model, QwenTpEntryContract& contrac
         positionsBound = maskBound = x0Bound = true;
       }
     }
-    if (!positionsBound || !maskBound || !lengthBound || !x0Bound) {
+    if (omitInitEmbedding && x0Bound)
+      throw std::invalid_argument("shared Qwen embedding peer INIT still produces x0");
+    if (!positionsBound || !maskBound || !lengthBound || (!omitInitEmbedding && !x0Bound)) {
+      if (omitInitEmbedding)
+        throw std::invalid_argument("shared Qwen embedding peer INIT lost its metadata outputs");
       // An INIT that does not expose the export's three values is not the frozen model --
       // a small fixture or another export. Its binding is then identity, which the caller
       // of this function records, rather than a guess about which output is which. The
@@ -4741,14 +5024,11 @@ bindIdentitySlots(QwenTpEntryContract& contract)
   }
 }
 
-std::vector<QwenTpEntryContract>
-describeQwenTpEntryContracts(const NativeOnnxGraphInspection& source, std::uint64_t layers,
-                             const std::vector<QwenTpUnit>& units,
-                             std::uint64_t layerBegin, std::uint64_t layerEnd,
-                             const std::string& egressRole)
+namespace {
+
+onnx::ModelProto
+restoreQwenEntryGraph(const NativeOnnxGraphInspection& source)
 {
-  if (units.empty() || layerBegin >= layerEnd || layerEnd > layers)
-    throw std::invalid_argument("source entry description needs units and a valid region");
   const auto metadata = nativeParseJson(source.graphMetadataJson);
   const auto& nodes = metadata.at("nodes");
   if (nodes.size() != source.graph.nodes.size())
@@ -4768,6 +5048,14 @@ describeQwenTpEntryContracts(const NativeOnnxGraphInspection& source, std::uint6
     item->set_op_type(node.at("opType").get<std::string>());
     for (const auto& name : node.at("inputs")) item->add_input(name.get<std::string>());
     for (const auto& name : node.at("outputs")) item->add_output(name.get<std::string>());
+    if (item->op_type() == "Gather" && node.contains("integerAttributes")) {
+      const auto& attributes = node.at("integerAttributes");
+      if (attributes.contains("axis")) {
+        auto* axis = item->add_attribute();
+        axis->set_name("axis");
+        axis->set_i(attributes.at("axis").get<std::int64_t>());
+      }
+    }
   }
   std::set<std::string> initializers;
   for (const auto& item : metadata.at("initializers")) {
@@ -4781,7 +5069,13 @@ describeQwenTpEntryContracts(const NativeOnnxGraphInspection& source, std::uint6
     for (const auto index : owners->second) {
       if (index >= static_cast<std::uint64_t>(graph.node_size()))
         throw std::invalid_argument("source entry initializer owner is outside the graph");
-      graph.mutable_node(static_cast<int>(index))->add_input(name);
+      auto* node = graph.mutable_node(static_cast<int>(index));
+      node->add_input(name);
+      // Inspection separates initializer operands from tensor dependencies.
+      // Restore Gather's data operand before its sole non-initializer input.
+      if (node->op_type() == "Gather" && node->input_size() == 2 &&
+          metadata.at("nodes").at(index).at("inputs").size() == 1)
+        node->mutable_input()->SwapElements(0, 1);
     }
   }
   if (initializers.size() != source.initializerConsumers.size())
@@ -4818,7 +5112,61 @@ describeQwenTpEntryContracts(const NativeOnnxGraphInspection& source, std::uint6
     *graph.add_output() = valueInfo(name.get<std::string>());
   for (const auto& item : metadata.at("tensors").items())
     if (initializers.count(item.key()) == 0) *graph.add_value_info() = valueInfo(item.key());
+  return structure;
+}
 
+std::optional<QwenInitEmbeddingPorts>
+inspectQwenInitEmbedding(const NativeOnnxGraphInspection& source,
+                         std::uint64_t layers, std::uint64_t layerEnd)
+{
+  const auto structure = restoreQwenEntryGraph(source);
+  const auto entries = classifyQwenRegionNodes(structure, layers, 0, layerEnd);
+  const auto init = std::find_if(entries.begin(), entries.end(),
+    [] (const auto& entry) { return entry.kind == "INIT"; });
+  if (init == entries.end()) return std::nullopt;
+  const auto gather = findQwenInitEmbeddingGather(structure.graph(), init->nodeIndices);
+  if (!gather) return std::nullopt;
+  const auto& node = structure.graph().node(static_cast<int>(*gather));
+  // INIT's embedding and token slots come from the same port binder used for
+  // execution. Keep source exports with a different INIT contract intact.
+  const auto [inputs, outputs] = describeQwenTpEntryBoundary(structure, *init);
+  onnx::ModelProto ports;
+  for (const auto& input : inputs) *ports.mutable_graph()->add_input() = input;
+  for (const auto& output : outputs) *ports.mutable_graph()->add_output() = output;
+  QwenTpEntryContract binding;
+  binding.kind = "INIT";
+  bindQwenTpEntrySlots(ports, binding);
+  const auto output = binding.outputSlotByGraphName.find(node.output(0));
+  const auto token = binding.inputSlotByGraphName.find(node.input(1));
+  if (output == binding.outputSlotByGraphName.end() || output->second != "x0" ||
+      token == binding.inputSlotByGraphName.end())
+    return std::nullopt;
+  const bool tokenUsed = std::any_of(init->nodeIndices.begin(), init->nodeIndices.end(),
+    [&](auto index) {
+      if (index == *gather) return false;
+      const auto& inputs = structure.graph().node(static_cast<int>(index)).input();
+      return std::find(inputs.begin(), inputs.end(), node.input(1)) != inputs.end();
+    });
+  return QwenInitEmbeddingPorts{node.output(0), tokenUsed ? std::string{} : token->second};
+}
+
+} // namespace
+
+bool
+supportsQwenSharedInitEmbedding(const NativeOnnxGraphInspection& source, std::uint64_t layers)
+{
+  return inspectQwenInitEmbedding(source, layers, layers).has_value();
+}
+
+std::vector<QwenTpEntryContract>
+describeQwenTpEntryContracts(const NativeOnnxGraphInspection& source, std::uint64_t layers,
+                             const std::vector<QwenTpUnit>& units,
+                             std::uint64_t layerBegin, std::uint64_t layerEnd,
+                             const std::string& egressRole)
+{
+  if (units.empty() || layerBegin >= layerEnd || layerEnd > layers)
+    throw std::invalid_argument("source entry description needs units and a valid region");
+  const auto structure = restoreQwenEntryGraph(source);
   const auto entries = classifyQwenRegionNodes(structure, layers, layerBegin, layerEnd);
   std::vector<QwenTpEntryContract> result;
   for (const auto& unit : units) {
@@ -4863,7 +5211,7 @@ finalizeQwenTpEntry(const std::filesystem::path& root, const std::string& unitId
 
 QwenTpEntryContract
 writeQwenTpEntry(const std::filesystem::path& root, const std::string& unitId,
-                 const QwenTpEntryNodes& entry, onnx::ModelProto& source,
+                 const QwenTpEntryNodes& entry, const onnx::ModelProto& source,
                  const std::string& graphName,
                  const QwenTpAssemblyShards* shards)
 {
@@ -5074,7 +5422,7 @@ finalizeQwenTpEntry(const std::filesystem::path& root, const std::string& unitId
   if (root.empty() || unitId.empty()) {
     throw std::invalid_argument("tensor-parallel entry write needs a root and a unit");
   }
-  const std::filesystem::path name(graphName);
+  std::filesystem::path name(graphName);
   if (graphName.empty() || name.is_absolute() || name.has_parent_path() ||
       name.has_root_path()) {
     throw std::invalid_argument(
@@ -5135,21 +5483,27 @@ finalizeQwenTpEntry(const std::filesystem::path& root, const std::string& unitId
   contract.unitId = unitId;
   contract.kind = entry.kind;
   contract.layer = entry.layer;
-  bindQwenTpEntrySlots(model, contract);
+  bindQwenTpEntrySlots(model, contract, entry.kind == "INIT" && shards != nullptr &&
+                      shards->omitInitEmbedding);
   if (fullK && !isFullKProjection(entry.kind))
     bindFullKConsumer(*model.mutable_graph(), entry, *shards, contract);
   for (const auto& input : model.graph().input()) contract.inputNames.push_back(input.name());
   for (const auto& output : model.graph().output()) contract.outputNames.push_back(output.name());
   bindIdentitySlots(contract);
 
+  // CUDA can use the original table as a transposed GEMM operand. Keep the
+  // variant local to the selected Provider and retain a distinct cache file.
+  if (entry.kind == "HEAD" && shards != nullptr && shards->fuseCudaHeadTranspose &&
+      fuseNativeCudaConstantRhsTransposes(model) != 0) {
+    name = name.stem().string() + "-cuda-transpose-fused.onnx";
+  }
   std::string wire;
   if (!model.SerializeToString(&wire) || wire.empty()) {
     throw std::runtime_error("tensor-parallel entry graph failed to serialize");
   }
-  const std::vector<std::uint8_t> bytes(wire.begin(), wire.end());
-
-  // Verify after writing, not before: the digest must describe the file that is
-  // actually there, or a truncated write would still match its contract.
+  // A cache hit reuses the canonical file in place; only a miss writes through
+  // a unique staging name. Both paths end with a file whose bytes were compared
+  // against this serialization, so the digest never describes an unverified file.
   const auto target = root / name;
   {
     std::error_code directoryError;
@@ -5158,37 +5512,18 @@ finalizeQwenTpEntry(const std::filesystem::path& root, const std::string& unitId
       throw std::runtime_error(
         "tensor-parallel entry directory is unavailable: " + directoryError.message());
     }
-    const auto staging = target.string() + ".staging";
-    {
-      std::ofstream out(staging, std::ios::binary | std::ios::trunc);
-      if (!out) {
-        throw std::runtime_error("tensor-parallel entry file is not writable: " +
-                                 staging);
-      }
-      out.write(wire.data(), static_cast<std::streamsize>(wire.size()));
-      out.flush();
-      if (!out) {
-        throw std::runtime_error("tensor-parallel entry write failed: " + staging);
+    if (!entryFileMatchesWire(target, wire)) {
+      publishEntryFile(target, wire);
+      if (!entryFileMatchesWire(target, wire)) {
+        throw std::runtime_error(
+          "tensor-parallel entry file does not match the serialized graph: " +
+          target.string());
       }
     }
-    std::error_code renameError;
-    std::filesystem::rename(staging, target, renameError);
-    if (renameError) {
-      std::error_code cleanupError;
-      std::filesystem::remove(staging, cleanupError);
-      throw std::runtime_error("tensor-parallel entry rename failed: " +
-                               renameError.message());
-    }
-  }
-  const auto written = readEntryFile(target);
-  if (written.size() != bytes.size() ||
-      !std::equal(written.begin(), written.end(), bytes.begin())) {
-    throw std::runtime_error(
-      "tensor-parallel entry file does not match the serialized graph: " +
-      target.string());
   }
   contract.relativeGraphPath = name.generic_string();
-  contract.graphDigest = sha256Hex(written);
+  contract.graphDigest = sha256Hex(ndn::span<const std::uint8_t>(
+    reinterpret_cast<const std::uint8_t*>(wire.data()), wire.size()));
   contract.validate();
   return contract;
 }

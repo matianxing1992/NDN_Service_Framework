@@ -149,9 +149,12 @@ BOOST_AUTO_TEST_CASE(ManifestOriginalsAnswerOrdinaryAndPendingDigestInterests)
   const auto original = received.front();
   BOOST_REQUIRE_EQUAL(provider.evictImsPrefixForTest(scope.objectPrefix), 3U);
 
+  const auto allowTraffic = [&] {
+    const auto until = std::chrono::steady_clock::now() + 30ms;
+    environment.pumpUntil([&] { return std::chrono::steady_clock::now() >= until; });
+  };
   request(original.getFullName());
-  const auto pendingUntil = std::chrono::steady_clock::now() + 30ms;
-  environment.pumpUntil([&] { return std::chrono::steady_clock::now() >= pendingUntil; });
+  allowTraffic();
   BOOST_CHECK_EQUAL(received.size(), 1U);
   ServiceProvider::CollaborationContext wrongRequest(
     provider, profile.userIdentity, ndn::Name(requestId).append("other"),
@@ -161,6 +164,22 @@ BOOST_AUTO_TEST_CASE(ManifestOriginalsAnswerOrdinaryAndPendingDigestInterests)
   environment.pumpUntil([&] { return received.size() == 2; });
   BOOST_REQUIRE_EQUAL(received.size(), 2U);
   BOOST_CHECK(received.back().wireEncode() == original.wireEncode());
+
+  BOOST_REQUIRE_EQUAL(provider.evictImsPrefixForTest(scope.objectPrefix), 3U);
+  request(scope.sourceName(0));
+  request(original.getFullName());
+  allowTraffic();
+  BOOST_REQUIRE_EQUAL(received.size(), 2U);
+  BOOST_REQUIRE(ExactPublicationOracle::replayManifest(context, *handle));
+  environment.pumpUntil([&] { return received.size() >= 3; });
+  allowTraffic();
+  BOOST_REQUIRE_EQUAL(received.size(), 3U);
+  BOOST_CHECK(received.back().wireEncode() == original.wireEncode());
+
+  // Retired waiters must not be served again by a later replay.
+  BOOST_REQUIRE(ExactPublicationOracle::replayManifest(context, *handle));
+  allowTraffic();
+  BOOST_CHECK_EQUAL(received.size(), 3U);
 
   BOOST_REQUIRE(context.tryReleaseExactPacketRetention());
   BOOST_CHECK(!ExactPublicationOracle::publishManifest(context, scope));

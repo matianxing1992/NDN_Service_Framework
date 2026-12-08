@@ -1760,12 +1760,15 @@ BOOST_AUTO_TEST_CASE(NativeV3SelectionRoleFactoryReusesValidatedGenerationContra
   values[1].dataflow.mustFetch.push_back(finalEndpoint);
   for (auto& value : values) certifyNamingFlow(value);
 
-  NativeSelectionProjectionRoleFactory factory(values[0], values[0].provider);
+  std::vector<std::uint64_t> preparedRounds;
+  NativeSelectionProjectionRoleFactory factory(values[0], values[0].provider,
+    [&] (const RoleSpec& spec) { preparedRounds.push_back(spec.outputs.at(0).round); });
   auto statistics = makeNativeWorkStatistics();
   BOOST_REQUIRE(statistics);
   const std::weak_ptr<NativeWorkStatistics> statisticsOwner = statistics;
   const auto factoryPrefill = factory(0, statistics);
   const auto factoryFinalize = factory(1, statistics);
+  BOOST_TEST(preparedRounds == std::vector<std::uint64_t>{5}, boost::test_tools::per_element());
   const auto work = statistics->snapshot();
   BOOST_REQUIRE(work.complete);
   BOOST_CHECK_EQUAL(work.activeSpans, 0U);
@@ -1794,6 +1797,166 @@ BOOST_AUTO_TEST_CASE(NativeV3SelectionRoleFactoryReusesValidatedGenerationContra
                     directFinalize.outputs[0].endpointDigest);
   BOOST_CHECK_NE(factoryPrefill.outputs[0].plannedDataName,
                  factoryFinalize.outputs[0].plannedDataName);
+}
+
+BOOST_AUTO_TEST_CASE(NativeV3SelectionRoleFactoryReplaysOutOfOrderEpochsWithoutCache)
+{
+  auto values = validProjectionSet();
+  for (auto& value : values) {
+    value.generationContract.enabled = true;
+    value.generationContract.maxGeneratedTokens = 1;
+    value.generationContract.streamingOperationStride = 4;
+  }
+  values[0].dataflow.mayPublish.front().round = 1;
+  values[1].dataflow.mustFetch.front().round = 1;
+  auto finalEndpoint = values[0].dataflow.mayPublish.front();
+  finalEndpoint.round = 5;
+  finalEndpoint.endpointDigest = digest('1');
+  finalEndpoint.manifestDigest = digest('2');
+  values[0].dataflow.mayPublish.push_back(finalEndpoint);
+  values[1].dataflow.mustFetch.push_back(finalEndpoint);
+  for (auto& value : values) certifyNamingFlow(value);
+  // A non-empty step template makes the shared owned-steps pointer observable.
+  NativeExecutionStepSpec step;
+  step.stepId = "step-0";
+  step.unitId = values[0].dataflow.role;
+  step.operation = "CALL_SUBGRAPH";
+  step.artifactEntry = "entry-0";
+  values[0].plan.steps.push_back(std::move(step));
+  values[0].plan.roles = {values[0].dataflow.role};
+  values[0].plan.tensorDegree = 2;
+  values[0].plan.stepPlanVersion = NATIVE_STEP_PLAN_VERSION_V1;
+
+  const auto checkDirect = [&] (const RoleSpec& actual, std::uint64_t epoch) {
+    const auto direct = roleSpecFromSelectionProjectionV3(
+      values[0], values[0].provider, epoch);
+    BOOST_REQUIRE_EQUAL(direct.outputs.size(), 1U);
+    BOOST_REQUIRE_EQUAL(actual.outputs.size(), direct.outputs.size());
+    BOOST_REQUIRE_EQUAL(actual.inputs.size(), direct.inputs.size());
+    for (std::size_t i = 0; i != actual.outputs.size(); ++i) {
+      BOOST_CHECK_EQUAL(actual.outputs[i].plannedDataName,
+                        direct.outputs[i].plannedDataName);
+      BOOST_CHECK_EQUAL(actual.outputs[i].endpointDigest,
+                        direct.outputs[i].endpointDigest);
+    }
+    for (std::size_t i = 0; i != actual.inputs.size(); ++i) {
+      BOOST_CHECK_EQUAL(actual.inputs[i].plannedDataName,
+                        direct.inputs[i].plannedDataName);
+      BOOST_CHECK_EQUAL(actual.inputs[i].endpointDigest,
+                        direct.inputs[i].endpointDigest);
+    }
+  };
+
+  std::vector<std::uint64_t> preparedRounds;
+  NativeSelectionProjectionRoleFactory factory(values[0], values[0].provider,
+    [&] (const RoleSpec& spec) { preparedRounds.push_back(spec.outputs.at(0).round); });
+  auto statistics = makeNativeWorkStatistics();
+  BOOST_REQUIRE(statistics);
+
+  // The first request is out of order. It still performs the one-time epoch-zero
+  // validation and shares that step template with the requested epoch.
+  const auto firstFinalize = factory(1, statistics);
+  // Epoch two is outside the sealed bound, so this repeat is uncached and must
+  // re-materialize through the same exact path instead of being rejected.
+  const auto repeatedFinalize = factory(1, statistics);
+  BOOST_CHECK(firstFinalize.steps == repeatedFinalize.steps);
+  checkDirect(firstFinalize, 1);
+  checkDirect(repeatedFinalize, 1);
+
+  const auto prefill = factory(0, statistics);
+  BOOST_CHECK(prefill.steps == firstFinalize.steps);
+  checkDirect(prefill, 0);
+  // The epoch-one prefetch stays the single pending slot. This repeat must not
+  // wait for that unrelated epoch or launch a second worker.
+  const auto repeatedPrefill = factory(0, statistics);
+  BOOST_CHECK(repeatedPrefill.steps == prefill.steps);
+  checkDirect(repeatedPrefill, 0);
+  // This call consumes the prefetched epoch-one RoleSpec without a deep copy.
+  const auto prefetchedFinalize = factory(1, statistics);
+  BOOST_CHECK(prefetchedFinalize.steps == prefill.steps);
+  checkDirect(prefetchedFinalize, 1);
+  BOOST_TEST(preparedRounds == std::vector<std::uint64_t>{5},
+             boost::test_tools::per_element());
+
+  const auto work = statistics->snapshot();
+  BOOST_REQUIRE(work.complete);
+  BOOST_CHECK_EQUAL(work.activeSpans, 0U);
+  BOOST_REQUIRE(work.phases.count("epoch-role-factory-lock"));
+  BOOST_REQUIRE(work.phases.count("epoch-role-factory-decode"));
+  BOOST_REQUIRE(work.phases.count("epoch-role-factory-prefetch"));
+  BOOST_CHECK(work.phases.at("epoch-role-factory-lock").kind == NativeWorkKind::WAIT);
+  BOOST_CHECK(work.phases.at("epoch-role-factory-decode").kind == NativeWorkKind::LOCAL);
+  BOOST_CHECK(work.phases.at("epoch-role-factory-prefetch").kind == NativeWorkKind::WAIT);
+  BOOST_CHECK_EQUAL(work.phases.at("epoch-role-factory-lock").calls, 5U);
+  BOOST_CHECK_EQUAL(work.phases.at("epoch-role-factory-decode").calls, 5U);
+  BOOST_CHECK_EQUAL(work.phases.at("epoch-role-factory-prefetch").calls, 1U);
+}
+
+BOOST_AUTO_TEST_CASE(NativeV3SelectionRoleFactoryFallsBackAfterFailedPrefetch)
+{
+  auto values = validProjectionSet();
+  for (auto& value : values) {
+    value.generationContract.enabled = true;
+    value.generationContract.maxGeneratedTokens = 1;
+    value.generationContract.streamingOperationStride = 4;
+  }
+  values[0].dataflow.mayPublish.front().round = 1;
+  values[1].dataflow.mustFetch.front().round = 1;
+  auto finalEndpoint = values[0].dataflow.mayPublish.front();
+  finalEndpoint.round = 5;
+  finalEndpoint.endpointDigest = digest('1');
+  finalEndpoint.manifestDigest = digest('2');
+  values[0].dataflow.mayPublish.push_back(finalEndpoint);
+  values[1].dataflow.mustFetch.push_back(finalEndpoint);
+  for (auto& value : values) certifyNamingFlow(value);
+
+  std::vector<std::uint64_t> preparedRounds;
+  NativeSelectionProjectionRoleFactory factory(values[0], values[0].provider,
+    [&] (const RoleSpec& spec) {
+      preparedRounds.push_back(spec.outputs.at(0).round);
+      throw std::runtime_error("injected prefetch preparation failure");
+    });
+  auto statistics = makeNativeWorkStatistics();
+  BOOST_REQUIRE(statistics);
+
+  const auto prefill = factory(0, statistics);
+  // The prefetched epoch-one future carries this preparation failure. A match
+  // must discard it and re-materialize epoch one synchronously.
+  const auto finalize = factory(1, statistics);
+  const auto directPrefill = roleSpecFromSelectionProjectionV3(
+    values[0], values[0].provider, 0);
+  const auto directFinalize = roleSpecFromSelectionProjectionV3(
+    values[0], values[0].provider, 1);
+  BOOST_TEST(preparedRounds == std::vector<std::uint64_t>{5},
+             boost::test_tools::per_element());
+  BOOST_REQUIRE_EQUAL(directPrefill.outputs.size(), 1U);
+  BOOST_REQUIRE_EQUAL(directFinalize.outputs.size(), 1U);
+  BOOST_REQUIRE_EQUAL(prefill.outputs.size(), directPrefill.outputs.size());
+  BOOST_REQUIRE_EQUAL(finalize.outputs.size(), directFinalize.outputs.size());
+  BOOST_CHECK_EQUAL(prefill.outputs[0].plannedDataName,
+                    directPrefill.outputs[0].plannedDataName);
+  BOOST_CHECK_EQUAL(prefill.outputs[0].endpointDigest,
+                    directPrefill.outputs[0].endpointDigest);
+  BOOST_CHECK_EQUAL(finalize.outputs[0].plannedDataName,
+                    directFinalize.outputs[0].plannedDataName);
+  BOOST_CHECK_EQUAL(finalize.outputs[0].endpointDigest,
+                    directFinalize.outputs[0].endpointDigest);
+
+  const auto work = statistics->snapshot();
+  BOOST_REQUIRE(work.complete);
+  BOOST_REQUIRE(work.phases.count("epoch-role-factory-prefetch"));
+  BOOST_CHECK_EQUAL(work.phases.at("epoch-role-factory-prefetch").calls, 1U);
+
+  // The fallback repeats the exact sealed projection, not a retained copy.
+  const auto repeated = factory(1, statistics);
+  BOOST_REQUIRE_EQUAL(repeated.outputs.size(), directFinalize.outputs.size());
+  BOOST_CHECK_EQUAL(repeated.outputs[0].plannedDataName,
+                    directFinalize.outputs[0].plannedDataName);
+  BOOST_CHECK_EQUAL(repeated.outputs[0].endpointDigest,
+                    directFinalize.outputs[0].endpointDigest);
+  // A genuinely out-of-bounds epoch still rejects rather than being accepted
+  // because a speculative failure was ignored.
+  BOOST_CHECK_THROW(factory(2, statistics), std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_CASE(NativeV3ProjectionSeparatesMultiplePipelineTensors)
@@ -2096,6 +2259,85 @@ BOOST_AUTO_TEST_CASE(TensorObjectManifestContextCompactFitsAndRoundTrips)
   BOOST_CHECK_EQUAL(decoded.compactSegmentDigestCommitment,
                     sha256TensorBytes(digestCommitmentInput));
   BOOST_CHECK(decoded.orderedSegmentDigests.empty());
+
+  const auto restoreContext = [&value](TensorObjectManifestV1 compact) {
+    compact.capabilityDigest = value.capabilityDigest;
+    compact.epochKeyId = value.epochKeyId;
+    compact.requester = value.requester;
+    compact.requestId = value.requestId;
+    compact.attemptId = value.attemptId;
+    compact.planDigest = value.planDigest;
+    compact.groupId = value.groupId;
+    compact.epoch = value.epoch;
+    compact.operationIndex = value.operationIndex;
+    compact.round = value.round;
+    compact.operationKind = value.operationKind;
+    compact.producerRole = value.producerRole;
+    compact.producerRank = value.producerRank;
+    compact.consumerRoles = value.consumerRoles;
+    compact.microbatch = value.microbatch;
+    compact.sourceLayoutDigest = value.sourceLayoutDigest;
+    compact.targetLayoutDigest = value.targetLayoutDigest;
+    compact.tensorId = value.tensorId;
+    compact.tensorDigest = value.tensorDigest;
+    compact.orderedSegmentDigests = value.orderedSegmentDigests;
+    compact.noProgressMs = value.noProgressMs;
+    compact.hardDeadlineMs = value.hardDeadlineMs;
+    compact.endpointDigest = value.endpointDigest;
+    compact.manifestContractDigest = value.manifestContractDigest;
+    compact.unpackedBytes = value.unpackedBytes;
+    return compact;
+  };
+
+  const auto expectedSigningBytes = value.signingBytes();
+  auto completed = restoreContext(decoded);
+  const auto completedSigningBytes = completed.completeCompactContext();
+  BOOST_CHECK(!completed.compactContextRequired);
+  BOOST_CHECK_EQUAL(completed.objectManifestDigest, value.objectManifestDigest);
+  BOOST_CHECK_EQUAL(completed.objectManifestDigest,
+                    sha256TensorBytes(completedSigningBytes));
+  BOOST_CHECK_EQUAL_COLLECTIONS(completedSigningBytes.begin(),
+                                completedSigningBytes.end(),
+                                expectedSigningBytes.begin(),
+                                expectedSigningBytes.end());
+  BOOST_CHECK_THROW(completed.completeCompactContext(), std::logic_error);
+
+  auto suppliedDigest = restoreContext(decoded);
+  suppliedDigest.objectManifestDigest = value.objectManifestDigest;
+  const auto suppliedCommitment = suppliedDigest.compactSegmentDigestCommitment;
+  const auto suppliedSegments = suppliedDigest.orderedSegmentDigests;
+  BOOST_CHECK_THROW(suppliedDigest.completeCompactContext(), std::invalid_argument);
+  BOOST_CHECK(suppliedDigest.compactContextRequired);
+  BOOST_CHECK_EQUAL(suppliedDigest.objectManifestDigest, value.objectManifestDigest);
+  BOOST_CHECK_EQUAL(suppliedDigest.compactSegmentDigestCommitment, suppliedCommitment);
+  BOOST_CHECK_EQUAL_COLLECTIONS(suppliedDigest.orderedSegmentDigests.begin(),
+                                suppliedDigest.orderedSegmentDigests.end(),
+                                suppliedSegments.begin(),
+                                suppliedSegments.end());
+
+  auto invalid = restoreContext(decoded);
+  invalid.consumerRoles.push_back(invalid.consumerRoles.front());
+  const auto invalidCommitment = invalid.compactSegmentDigestCommitment;
+  const auto invalidSegments = invalid.orderedSegmentDigests;
+  BOOST_CHECK_THROW(invalid.completeCompactContext(), std::invalid_argument);
+  BOOST_CHECK(invalid.compactContextRequired);
+  BOOST_CHECK(invalid.objectManifestDigest.empty());
+  BOOST_CHECK_EQUAL(invalid.compactSegmentDigestCommitment, invalidCommitment);
+  BOOST_CHECK_EQUAL_COLLECTIONS(invalid.orderedSegmentDigests.begin(),
+                                invalid.orderedSegmentDigests.end(),
+                                invalidSegments.begin(),
+                                invalidSegments.end());
+
+  auto invalidCompactCommitment = restoreContext(decoded);
+  invalidCompactCommitment.compactSegmentDigestCommitment.clear();
+  BOOST_CHECK_THROW(invalidCompactCommitment.completeCompactContext(), std::invalid_argument);
+  BOOST_CHECK(invalidCompactCommitment.compactContextRequired);
+  BOOST_CHECK(invalidCompactCommitment.objectManifestDigest.empty());
+
+  auto unrestored = decoded;
+  BOOST_CHECK_THROW(unrestored.completeCompactContext(), std::invalid_argument);
+  BOOST_CHECK(unrestored.compactContextRequired);
+  BOOST_CHECK(unrestored.objectManifestDigest.empty());
 }
 
 BOOST_AUTO_TEST_CASE(NativeV3ProjectionSetAllowsProviderColocationButRejectsDuplicateRole)

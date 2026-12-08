@@ -24,6 +24,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <variant>
 #include <vector>
 
@@ -391,7 +392,7 @@ private:
 
   struct PendingStepInput
   {
-    std::shared_future<TensorBundle> result;
+    std::future<TensorBundle> result;
     PromptCancellableDependencyIo::PrefetchOperation::ReadyRegistration notifyWhenReady;
     std::shared_ptr<std::atomic_bool> neededByStep = {};
   };
@@ -421,12 +422,9 @@ private:
     // step needs nothing from its peer must run before the peer's later partial
     // exists. Waiting for all inputs first is what makes two ranks wait on each
     // other forever.
-    // Shared so a const work item can await them: std::future::get is non-const,
-    // and the item travels through the queue by value but is read as const.
     std::map<std::string, PendingStepInput> pendingInputsByScope;
-    // Step-bound edges whose fetch has not been signed yet. The step that consumes one
-    // starts it, so no Interest is issued before the producing rank has run.
-    std::map<std::string, DependencyEdge> deferredInputsByScope;
+    // Scopes of step-bound reads that have yet to start. The edges live in role.inputs.
+    std::set<std::string> deferredInputsByScope;
     // Scopes whose output edge was already published by their producing step, so
     // the unit's final pass does not publish the same object twice.
     std::set<std::string> publishedScopes;
@@ -437,6 +435,7 @@ private:
       std::map<std::string, std::vector<std::size_t>> inputsByStep;
       std::map<std::string, std::vector<std::size_t>> outputsByStep;
       std::unordered_map<std::string, std::size_t> inputTimingIndexByScope;
+      std::unordered_set<std::string> stateOutputNameSet;
     };
     // Built from the admitted role once, then moved with it across waits.
     std::optional<SealedStepIndex> sealedStepIndex;
@@ -467,6 +466,9 @@ private:
     std::size_t resumeStepIndex = 0;
     std::optional<std::size_t> lastSampledSumStep;
     bool inputsBound = false;
+    // Cached immutable RoleExecutionContext for sealed-step resumes (never used when
+    // captureBackendTensors captures a local result reference).
+    std::optional<RoleExecutionContext> boundStepContext;
   };
 
   /** One suspended step, waiting for the single contribution it needs. */
@@ -474,7 +476,7 @@ private:
   {
     WorkItem item;
     DependencyEdge edge;
-    std::shared_future<TensorBundle> pending;
+    std::future<TensorBundle> pending;
     std::chrono::steady_clock::time_point suspendedAt;
     std::chrono::steady_clock::time_point nextGuardCheck;
     bool checkingGuard = false;
@@ -606,6 +608,19 @@ private:
    */
   std::optional<ProviderRoleResult>
   runSealedSteps(const RoleExecutionContext& ctx, WorkItem& item);
+
+  void
+  runSealedInterval(WorkItem& item, const NativeStepInterval& interval,
+                    const RoleExecutionContext& ctx,
+                    const std::map<std::string, TensorBundle>& firstInputs,
+                    const std::function<void(std::size_t, const DependencyEdge&)>& prefetchNext,
+                    bool runtimeTimingEnabled);
+
+  /** Publish an exact step partial through the role's admitted dependency transport. */
+  void
+  publishSealedStepOutput(WorkItem& item, const DependencyEdge& edge, const TensorBundle& bundle,
+                          std::chrono::steady_clock::time_point stepOutputReadyAt,
+                          bool runtimeTimingEnabled);
 
   std::map<std::string, TensorBundle>
   getCachedOutputs(const std::string& key);

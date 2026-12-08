@@ -549,6 +549,104 @@ BOOST_AUTO_TEST_CASE(LazyCapabilityRejectsAmbiguousRunsAndPreservesIrregularOrde
   BOOST_CHECK_THROW(boundary.canonicalBytes(true), std::invalid_argument);
 }
 
+BOOST_AUTO_TEST_CASE(CapabilityLookupIndexTracksCreatedInstalledAndReplacedRoutes)
+{
+  const std::vector<GroupMemberV1> members{
+    {"/provider/P0", 0, "offer-0", "/provider/P0/NDNSF-DI"},
+    {"/provider/P1", 1, "offer-1", "/provider/P1/NDNSF-DI"}};
+  const auto epochKey = std::vector<std::uint8_t>(32, 0x5a);
+  const auto expectKind = [] (const ProviderGroupCoordinator& owner,
+                              std::uint64_t index, const std::string& kind) {
+    const auto operation = owner.findOperation(index);
+    BOOST_CHECK_EQUAL(operation.operationIndex, index);
+    BOOST_CHECK_EQUAL(operation.kind, kind);
+  };
+
+  std::vector<GroupOperationV1> explicitOperations;
+  for (const auto index : {21U, 4U, 34U, 9U}) {
+    auto operation = makeGroupOperation();
+    operation.operationIndex = index;
+    if (index == 34U) operation.kind = "TOKEN_FEEDBACK";
+    explicitOperations.push_back(std::move(operation));
+  }
+
+  ProviderGroupCoordinator createdExplicit(makeCoordinatorOptions());
+  createdExplicit.createCapability("/request/lookup-explicit", "attempt-1",
+    "sha256:plan", "group-1", 9, members, explicitOperations, 64, 100, 500);
+  expectKind(createdExplicit, 4, "ALL_GATHER");
+  expectKind(createdExplicit, 34, "TOKEN_FEEDBACK");
+  BOOST_CHECK_THROW(createdExplicit.findOperation(5), std::invalid_argument);
+  BOOST_CHECK_THROW(createdExplicit.findOperation(1000), std::invalid_argument);
+
+  ProviderGroupCoordinator installedExplicit(makeCoordinatorOptions());
+  installedExplicit.installCapability(createdExplicit.capability(), epochKey, true);
+  expectKind(installedExplicit, 9, "ALL_GATHER");
+  expectKind(installedExplicit, 21, "ALL_GATHER");
+  BOOST_CHECK_THROW(installedExplicit.findOperation(5), std::invalid_argument);
+
+  auto sameStrideFirst = makeGroupOperation();
+  sameStrideFirst.operationIndex = 3;
+  auto sameStrideSecond = sameStrideFirst;
+  sameStrideSecond.operationIndex = 5;
+  sameStrideSecond.kind = "REDUCE_SCATTER";
+  auto irregular = makeGroupOperation();
+  irregular.operationIndex = 40;
+  irregular.kind = "TOKEN_FEEDBACK";
+  auto singleton = makeGroupOperation();
+  singleton.operationIndex = 77;
+  singleton.kind = "REDUCE_SCATTER";
+  auto otherStride = makeGroupOperation();
+  otherStride.operationIndex = 44;
+
+  const std::vector<GroupOperationRunV1> compactRuns{
+    {sameStrideFirst, 4, 8},   // 3, 11, 19, 27
+    {sameStrideSecond, 2, 8},  // 5, 13
+    {irregular, 1, 0},         // 40
+    {singleton, 1, 0},         // 77
+    {otherStride, 3, 12}};     // 44, 56, 68
+  ProviderGroupCoordinator createdCompact(makeCoordinatorOptions());
+  createdCompact.createCapabilityFromRuns("/request/lookup-compact", "attempt-1",
+    "sha256:plan", "group-1", 9, members, compactRuns, 64, 100, 500);
+  for (const std::uint64_t index : {3U, 11U, 19U, 27U})
+    expectKind(createdCompact, index, "ALL_GATHER");
+  for (const std::uint64_t index : {5U, 13U})
+    expectKind(createdCompact, index, "REDUCE_SCATTER");
+  expectKind(createdCompact, 40, "TOKEN_FEEDBACK");
+  expectKind(createdCompact, 77, "REDUCE_SCATTER");
+  for (const std::uint64_t index : {44U, 56U, 68U})
+    expectKind(createdCompact, index, "ALL_GATHER");
+  for (const std::uint64_t index : {4U, 6U, 14U, 28U, 41U, 78U})
+    BOOST_CHECK_THROW(createdCompact.findOperation(index), std::invalid_argument);
+
+  // The public raw-capability accessor keeps its original linear behavior for
+  // callers that do not own a validated coordinator.
+  const auto& rawCompact = createdCompact.capability();
+  BOOST_CHECK_EQUAL(rawCompact.operation(13).operationIndex, 13);
+  BOOST_CHECK_THROW(rawCompact.operation(4), std::invalid_argument);
+
+  ProviderGroupCoordinator installedCompact(makeCoordinatorOptions());
+  installedCompact.installCapability(createdCompact.capability(), epochKey, true);
+  expectKind(installedCompact, 13, "REDUCE_SCATTER");
+  expectKind(installedCompact, 68, "ALL_GATHER");
+  BOOST_CHECK_THROW(installedCompact.findOperation(4), std::invalid_argument);
+
+  ProviderGroupCoordinator replaced(makeCoordinatorOptions());
+  replaced.installCapability(createdExplicit.capability(), epochKey, true);
+  expectKind(replaced, 4, "ALL_GATHER");
+  replaced.installCapability(createdCompact.capability(), epochKey, true);
+  expectKind(replaced, 3, "ALL_GATHER");
+  BOOST_CHECK_THROW(replaced.findOperation(4), std::invalid_argument);
+  replaced.installCapability(createdExplicit.capability(), epochKey, true);
+  expectKind(replaced, 4, "ALL_GATHER");
+  BOOST_CHECK_THROW(replaced.findOperation(3), std::invalid_argument);
+
+  createdExplicit.cancel("lookup-index-replacement");
+  createdExplicit.createCapability("/request/lookup-recreated", "attempt-2",
+    "sha256:plan", "group-2", 10, members, {makeGroupOperation()}, 64, 100, 500);
+  expectKind(createdExplicit, 4, "ALL_GATHER");
+  BOOST_CHECK_THROW(createdExplicit.findOperation(21), std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_CASE(CoordinatorSealsAndVerifiesBoundedOperation)
 {
   auto options = makeCoordinatorOptions();
@@ -589,6 +687,22 @@ BOOST_AUTO_TEST_CASE(CoordinatorSealsAndVerifiesBoundedOperation)
     .append(capability.capabilityDigest).append("1000").append("tensor-digest").appendSegment(0);
   BOOST_CHECK(ndn::Name(sealed.segments[0].dataName) == expectedName);
 
+  auto obsoleteWire = compact[0];
+  constexpr std::string_view compactMarker = "NDNSF_DATA_V1_SEGMENT_BUNDLE_COMPACT";
+  constexpr std::string_view cleartextSuffix = "_CLEARTEXT";
+  constexpr std::size_t headerBytes = sizeof(std::uint64_t);
+  BOOST_REQUIRE_GE(obsoleteWire.size(), headerBytes + compactMarker.size());
+  BOOST_REQUIRE_EQUAL(obsoleteWire[headerBytes - 1], compactMarker.size());
+  obsoleteWire[headerBytes - 1] += cleartextSuffix.size();
+  obsoleteWire.insert(obsoleteWire.begin() + headerBytes + compactMarker.size(),
+                      cleartextSuffix.begin(), cleartextSuffix.end());
+  BOOST_CHECK_EXCEPTION(
+    ProviderGroupCoordinator::decodeSegment(obsoleteWire, sealed.segments[0].dataName),
+    std::invalid_argument,
+    [] (const std::invalid_argument& error) {
+      return std::string_view(error.what()) == "invalid NDNSF_DATA_V1 segment bundle marker";
+    });
+
   BOOST_CHECK(consumer.acceptSegment(sealed.manifest, sealed.segments[1], sealed.segments[1].dataName) ==
               DataSegmentReplayWindow::Result::Accepted);
   BOOST_CHECK(consumer.acceptSegment(sealed.manifest, sealed.segments[0], sealed.segments[0].dataName) ==
@@ -622,6 +736,46 @@ BOOST_AUTO_TEST_CASE(ExplicitMemberReferencesRejectMissingForeignAndRankAliasesB
     [](const auto& error) {
       return std::string(error.what()).find("repeat a segment") != std::string::npos;
     });
+  const std::vector<ndn::Name> typedNames{
+    ndn::Name("/provider/P0/crypto-fixture/seg=0"),
+    ndn::Name("/provider/P0/crypto-fixture/seg=1")};
+  const std::vector<std::string> typedUris{
+    typedNames[0].toUri(ndn::name::UriFormat::CANONICAL),
+    typedNames[1].toUri(ndn::name::UriFormat::CANONICAL)};
+  const std::vector<ProviderGroupBytes> typedSegments{{'x'}, {'y'}};
+  const auto typed = producer.sealOperationWithNames(operation, "0", "src", "dst", "tensor",
+                                                     typedSegments, 100, typedNames);
+  const auto stringNamed = producer.sealOperation(operation, "0", "src", "dst", "tensor",
+                                                  typedSegments, 100, typedUris);
+  BOOST_CHECK(ProviderGroupCoordinator::encodeSegmentsCompact(typed) ==
+              ProviderGroupCoordinator::encodeSegmentsCompact(stringNamed));
+  BOOST_REQUIRE_EQUAL(typed.segments.size(), typedNames.size());
+  for (std::size_t index = 0; index < typedNames.size(); ++index) {
+    BOOST_CHECK_EQUAL(typed.segments[index].dataName, typedUris[index]);
+    BOOST_CHECK_EQUAL(stringNamed.segments[index].dataName, typedUris[index]);
+  }
+  const std::vector<ndn::Name> foreignTyped{ndn::Name("/foreign/crypto-fixture/seg=0")};
+  BOOST_CHECK_THROW(producer.sealOperationWithNames(operation, "0", "src", "dst", "tensor",
+                                                    plaintext, 100, foreignTyped),
+                    std::invalid_argument);
+  const std::vector<ndn::Name> duplicateTyped{typedNames.front(), ndn::Name(typedUris.front())};
+  BOOST_CHECK_THROW(producer.sealOperationWithNames(operation, "0", "src", "dst", "tensor",
+                                                    typedSegments, 100, duplicateTyped),
+                    std::invalid_argument);
+  const std::vector<ndn::Name> ownPrefixOnly{ndn::Name("/provider/P0")};
+  BOOST_CHECK_THROW(producer.sealOperationWithNames(operation, "0", "src", "dst", "tensor",
+                                                    plaintext, 100, ownPrefixOnly),
+                    std::invalid_argument);
+  ndn::Name oversized("/provider/P0");
+  const std::vector<std::uint8_t> oversizedComponent(1024, 'a');
+  oversized.append(ndn::name::Component(ndn::tlv::GenericNameComponent,
+                                        oversizedComponent.begin(),
+                                        oversizedComponent.end()));
+  BOOST_CHECK_GT(oversized.wireEncode().size(), 1024U);
+  const std::vector<ndn::Name> oversizedTyped{oversized};
+  BOOST_CHECK_THROW(producer.sealOperationWithNames(operation, "0", "src", "dst", "tensor",
+                                                    plaintext, 100, oversizedTyped),
+                    std::invalid_argument);
   BOOST_CHECK_THROW(ProviderGroupCoordinator::makeDataName(capability, CollectiveOperationManifestV1{}, 0),
                     std::invalid_argument);
   const auto sealed = producer.sealOperation(operation, "0", "src", "dst", "tensor", plaintext, 100, names);
@@ -636,6 +790,167 @@ BOOST_AUTO_TEST_CASE(ExplicitMemberReferencesRejectMissingForeignAndRankAliasesB
               DataSegmentReplayWindow::Result::Accepted);
   BOOST_CHECK(consumer.acceptSegment(sealed.manifest, sealed.segments.front(), alias) ==
               DataSegmentReplayWindow::Result::Duplicate);
+}
+
+BOOST_AUTO_TEST_CASE(TypedExactNameAdmissionSharesReplayAndRejectsForeignMember)
+{
+  ProviderGroupCoordinator producer(makeCoordinatorOptions());
+  const auto operation = makeGroupOperation();
+  const auto capability = producer.createCapability(
+    "/request/typed-exact", "attempt-1", "sha256:plan", "group-1", 9,
+    {{"/provider/P0", 0, "offer-0", "/provider/P0/NDNSF-DI"},
+     {"/provider/P1", 1, "offer-1", "/provider/P1/NDNSF-DI"}},
+    {operation}, 32, 100, 500);
+  const std::vector<std::string> aliases{
+    "/provider/P0/crypto-fixture/seg=0",
+    "/provider/P0/crypto-fixture/seg=1"};
+  const auto sealed = sealCryptoFixture(producer, operation, "0", "src", "dst",
+    "tensor-typed", {{'a', 'b', 'c'}, {'d', 'e'}}, 1000, aliases);
+  BOOST_REQUIRE_EQUAL(sealed.segments.size(), 2U);
+  BOOST_CHECK_NE(aliases[0], sealed.segments[0].dataName);
+  BOOST_CHECK_NE(aliases[1], sealed.segments[1].dataName);
+
+  ProviderGroupCoordinator consumer(makeCoordinatorOptions());
+  consumer.installCapability(capability, std::vector<std::uint8_t>(32, 0x5a), true);
+
+  ndn::Name callerName(sealed.segments[0].dataName);
+  ProviderGroupCoordinator::ExactSegmentName owned(callerName);
+  callerName.append("caller-mutation");
+  BOOST_CHECK_NE(owned.name(), callerName);
+  BOOST_CHECK_EQUAL(owned.uri(), sealed.segments[0].dataName);
+
+  auto opened = consumer.acceptAndOpenSegmentWithName(
+    sealed.manifest, sealed.segments[0], owned);
+  BOOST_CHECK(opened.first == DataSegmentReplayWindow::Result::Accepted);
+  BOOST_CHECK(opened.second == ProviderGroupBytes({'a', 'b', 'c'}));
+  opened = consumer.acceptAndOpenSegmentWithName(
+    sealed.manifest, sealed.segments[0], owned);
+  BOOST_CHECK(opened.first == DataSegmentReplayWindow::Result::Duplicate);
+  BOOST_CHECK(opened.second == ProviderGroupBytes({'a', 'b', 'c'}));
+  BOOST_CHECK(consumer.acceptAndOpenSegment(
+    sealed.manifest, sealed.segments[0], aliases[0]).first ==
+    DataSegmentReplayWindow::Result::Duplicate);
+  BOOST_CHECK(consumer.acceptAndOpenSegmentWithName(
+    sealed.manifest, sealed.segments[0],
+    ProviderGroupCoordinator::ExactSegmentName(ndn::Name(aliases[0]))).first ==
+    DataSegmentReplayWindow::Result::Duplicate);
+
+  // A nonempty name outside the complete admitted Producer, and a name under a
+  // different admitted Producer, both fail before replay state is consumed.
+  const ProviderGroupCoordinator::ExactSegmentName segmentOne(
+    ndn::Name(sealed.segments[1].dataName));
+  const ProviderGroupCoordinator::ExactSegmentName empty{ndn::Name()};
+  BOOST_CHECK_THROW(consumer.acceptAndOpenSegmentWithName(
+    sealed.manifest, sealed.segments[1], empty), std::invalid_argument);
+  const ProviderGroupCoordinator::ExactSegmentName foreign(
+    ndn::Name("/foreign/crypto-fixture/seg=1"));
+  BOOST_CHECK_THROW(consumer.acceptAndOpenSegmentWithName(
+    sealed.manifest, sealed.segments[1], foreign), std::invalid_argument);
+  const ProviderGroupCoordinator::ExactSegmentName otherProducer(
+    ndn::Name("/provider/P1/crypto-fixture/seg=1"));
+  BOOST_CHECK_THROW(consumer.acceptAndOpenSegmentWithName(
+    sealed.manifest, sealed.segments[1], otherProducer), std::invalid_argument);
+  auto mismatched = sealed.manifest;
+  mismatched.producerRank = "1";
+  BOOST_CHECK_THROW(consumer.acceptAndOpenSegmentWithName(
+    mismatched, sealed.segments[1], segmentOne), std::invalid_argument);
+  // A valid same-Producer name for a different segment is not the independent
+  // expected name once the segment's own binding is checked.
+  BOOST_CHECK_THROW(consumer.acceptAndOpenSegmentWithName(
+    sealed.manifest, sealed.segments[1], owned), std::runtime_error);
+
+  // Rejected typed references left the replay window untouched.
+  BOOST_CHECK(consumer.acceptAndOpenSegmentWithName(
+    sealed.manifest, sealed.segments[1], segmentOne).first ==
+    DataSegmentReplayWindow::Result::Accepted);
+  BOOST_CHECK(consumer.acceptSegment(
+    sealed.manifest, sealed.segments[1], aliases[1]) ==
+    DataSegmentReplayWindow::Result::Duplicate);
+}
+
+BOOST_AUTO_TEST_CASE(PreparedMemberBindingsResolveTypedNameAndExactRank)
+{
+  auto operation = makeGroupOperation();
+  operation.producerRanks = {"0"};
+  operation.consumerRanks = {"5"};
+  ProviderGroupCoordinator producer(makeCoordinatorOptions());
+  const auto capability = producer.createCapability(
+    "/request/member-bindings", "attempt-1", "sha256:plan", "group-1", 9,
+    {{"/provider/%50%30", 0, "offer-0", "/provider/alice/NDNSF-DI"},
+     {"/provider/P0", 5, "offer-5", "/provider/P0/NDNSF-DI"},
+     {"/provider/P1", 7, "offer-7", "/provider/P1/NDNSF-DI"}},
+    {operation}, 32, 100, 500);
+
+  const auto first = producer.findMemberBinding(std::string_view("0"));
+  BOOST_REQUIRE(first.has_value());
+  // The signed original spelling is retained while the prepared Name is typed.
+  BOOST_CHECK_EQUAL(first->member.provider, "/provider/%50%30");
+  BOOST_CHECK(first->name == ndn::Name("/provider/P0"));
+  BOOST_CHECK_EQUAL(std::string(first->rank), "0");
+
+  // ndn::Name equality preserves URI aliases and keeps the first match among
+  // members whose spellings prepare to the same typed Name.
+  const auto aliased = producer.findMemberBindingByProviderUri("/provider/%50%30");
+  BOOST_REQUIRE(aliased.has_value());
+  BOOST_CHECK_EQUAL(std::string(aliased->rank), "0");
+  const auto canonical = producer.findMemberBindingByProviderUri("/provider/P0");
+  BOOST_REQUIRE(canonical.has_value());
+  BOOST_CHECK_EQUAL(std::string(canonical->rank), "0");
+  BOOST_CHECK_EQUAL(canonical->member.provider, "/provider/%50%30");
+
+  const auto alternate = producer.findMemberBindingByProviderUri("ndn:/provider/%50%30");
+  BOOST_REQUIRE(alternate.has_value());
+  BOOST_CHECK_EQUAL(alternate->rank, "0");
+
+  // Rank lookup uses the prepared canonical decimal string, never an alias.
+  const auto second = producer.findMemberBinding(std::string_view("5"));
+  BOOST_REQUIRE(second.has_value());
+  BOOST_CHECK_EQUAL(second->member.provider, "/provider/P0");
+  BOOST_CHECK_EQUAL(std::string(second->rank), "5");
+  BOOST_CHECK(!producer.findMemberBinding(std::string_view("05")).has_value());
+  BOOST_CHECK(!producer.findMemberBinding(std::string_view("00")).has_value());
+  BOOST_CHECK(!producer.findMemberBinding(std::string_view("007")).has_value());
+  BOOST_CHECK(!producer.findMemberBinding(std::string_view("9")).has_value());
+  BOOST_CHECK(!producer.findMemberBindingByProviderUri("/provider/P2").has_value());
+  BOOST_CHECK(!producer.findMemberBindingByProviderUri("").has_value());
+
+  // Installing over an active capability replaces the prepared binding owner.
+  ProviderGroupCoordinator installed(makeCoordinatorOptions());
+  BOOST_CHECK(!installed.findMemberBindingByProviderUri("/provider/P1"));
+  BOOST_CHECK(!installed.findMemberBinding("0"));
+  installed.installCapability(capability, std::vector<std::uint8_t>(32, 0x5a), true);
+  const auto installedMember = installed.findMemberBindingByProviderUri("/provider/P1");
+  BOOST_REQUIRE(installedMember.has_value());
+  BOOST_CHECK_EQUAL(installedMember->rank, "7");
+
+  auto replacementOperation = makeGroupOperation();
+  replacementOperation.producerRanks = {"3"};
+  replacementOperation.consumerRanks = {"4"};
+  ProviderGroupCoordinator replacementOwner(makeCoordinatorOptions());
+  const auto replacement = replacementOwner.createCapability(
+    "/request/member-bindings-replaced", "attempt-1", "sha256:plan", "group-2", 10,
+    {{"/provider/P2", 3, "offer-3", "/provider/P2/NDNSF-DI"},
+     {"/provider/P3", 4, "offer-4", "/provider/P3/NDNSF-DI"}},
+    {replacementOperation}, 32, 100, 500);
+  installed.installCapability(replacement, std::vector<std::uint8_t>(32, 0x5a), true);
+  BOOST_CHECK(!installed.findMemberBinding(std::string_view("0")).has_value());
+  BOOST_CHECK(!installed.findMemberBindingByProviderUri("/provider/P0").has_value());
+  const auto rebound = installed.findMemberBindingByProviderUri("/provider/P3");
+  BOOST_REQUIRE(rebound.has_value());
+  BOOST_CHECK_EQUAL(rebound->member.provider, "/provider/P3");
+  BOOST_CHECK_EQUAL(std::string(rebound->rank), "4");
+  BOOST_CHECK_EQUAL(rebound->member.endpointPrefix, "/provider/P3/NDNSF-DI");
+  BOOST_CHECK(!installed.findMemberBinding(std::string_view("04")).has_value());
+
+  ProviderGroupCoordinator malformed(makeCoordinatorOptions());
+  malformed.createCapability(
+    "/request/member-bindings-malformed", "attempt-1", "sha256:plan", "group-3", 11,
+    {{"/provider/.", 0, "offer-0", "/provider/P0/NDNSF-DI"},
+     {"/provider/P5", 5, "offer-5", "/provider/P5/NDNSF-DI"}},
+    {operation}, 32, 100, 500);
+  BOOST_REQUIRE(malformed.findMemberBinding("5"));
+  BOOST_CHECK_THROW(malformed.findMemberBinding("0"), ndn::tlv::Error);
+  BOOST_CHECK_THROW(malformed.findMemberBindingByProviderUri("/provider/P5"), ndn::tlv::Error);
 }
 
 BOOST_AUTO_TEST_CASE(CapabilityProjectionDisclosesOnlyLocalWrappedKey)

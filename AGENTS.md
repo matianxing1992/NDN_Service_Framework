@@ -836,6 +836,23 @@ approval again or hide an exception in a special-case branch.
   names. Small write probes and global free space do not prove that a model-sized
   publication fits the user's quota. Keep durable models, original Repo Data
   and reusable caches outside allocation-private storage.
+- **Reuse one experiment work root per layout/purpose instead of creating a new
+  root per retry, tuning step or diagnostic.** Edit the existing
+  `deployment.json` and `cluster down`/`cluster up` to rerun; prepare a new root
+  only when the contract requires new generated credentials, a new namespace or
+  a different profile identity. Typical `cluster up` roots are 3–5 GB each:
+  check free bytes before preparing or long-running a new root, and retire
+  superseded roots first when free space is below ~10 GB.
+- **Retain only the newest evidence-bearing batch.** Keep at most one current
+  run root per purpose plus an explicitly named comparison baseline. After the
+  results are archived in the owning `specs/.../evidence` record, delete
+  superseded roots and diagnostic/capture/profile roots with an explicit
+  allowlist; a new experiment round is not a reason for another retained root.
+  When a root must stay for audit but not rerun, keep only its evidence
+  summary, deployment identity and minimal failure inputs; delete regenerable
+  bulk (`repo/`, provider caches, raw profile captures, sockets, journals).
+  Do not let experiment intermediates grow without a stated retention owner
+  and retirement condition.
 - Finish each experiment, including failed or interrupted runs, by archiving
   its report, statistics and the measurement data needed to recompute and audit
   its results inside this repository's existing `results/` or active feature's

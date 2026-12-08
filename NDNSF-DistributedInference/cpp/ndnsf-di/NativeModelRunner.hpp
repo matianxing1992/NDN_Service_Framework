@@ -64,6 +64,10 @@ struct NativeModelRunnerSpec
   /** Custom op type names the sealed kernel ABI binds; recorded for admission. */
   std::vector<std::string> requiredCustomOpTypes;
   std::shared_ptr<const deepseek::GgufPipelineMaterials> ggufPipelineMaterials;
+  // Ordered SUM sites of a Provider-compiled ONNX interval. Set by the native assembler.
+  std::vector<std::string> onnxExchangeSteps{};
+  // Provider-owned terminal sampling output. Only the last sequence row is consumed.
+  std::string onnxLastSequenceRowOutput{};
 };
 
 /** Resolve the custom-op library for one runner and fail closed when a required
@@ -173,6 +177,16 @@ struct NativeConversationStateHandleV1
   validate() const;
 };
 
+/** Port bindings of a prepared suffix of a sealed execution template. */
+struct NativeStepInterval
+{
+  using Port = std::pair<std::string, std::string>;
+
+  std::string firstStep;
+  std::map<Port, std::string> inputs;
+  std::map<Port, std::string> outputs;
+};
+
 class NativeModelRunner
 {
 public:
@@ -189,6 +203,10 @@ public:
 
   virtual std::map<std::string, TensorBundle>
   run(const RoleExecutionContext& ctx) = 0;
+
+  /** The worker owns admission and exchange for a compiled suffix. */
+  virtual const NativeStepInterval*
+  stepInterval() const noexcept { return nullptr; }
 
   /**
    * Execute one request-scoped incremental generation on the same native

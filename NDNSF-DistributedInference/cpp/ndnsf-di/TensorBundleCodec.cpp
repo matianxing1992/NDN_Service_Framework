@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <iterator>
 #include <limits>
@@ -13,6 +14,12 @@
 #include <type_traits>
 #include <utility>
 #include <zlib.h>
+
+#if (defined(__x86_64__) || defined(__amd64__)) && \
+    (defined(__GNUC__) || defined(__clang__))
+#include <cpuid.h>
+#include <immintrin.h>
+#endif
 
 namespace ndnsf::di {
 namespace {
@@ -99,7 +106,7 @@ appendScalar(std::vector<std::uint8_t>& output, T value)
 
 template<typename T>
 T
-readScalar(const std::vector<std::uint8_t>& input, std::size_t& offset)
+readScalar(ndn::span<const std::uint8_t> input, std::size_t& offset)
 {
   static_assert(std::is_integral<T>::value, "readScalar expects integral type");
   if (offset + sizeof(T) > input.size()) {
@@ -121,16 +128,22 @@ appendBytes(std::vector<std::uint8_t>& output, const std::uint8_t* data, std::si
   output.insert(output.end(), data, data + size);
 }
 
-std::vector<std::uint8_t>
-readBytes(const std::vector<std::uint8_t>& input, std::size_t& offset, std::size_t size)
+ndn::span<const std::uint8_t>
+readBytesView(ndn::span<const std::uint8_t> input, std::size_t& offset, std::size_t size)
 {
-  if (offset + size > input.size()) {
+  if (offset > input.size() || size > input.size() - offset) {
     throw std::invalid_argument("truncated tensor bundle bytes");
   }
-  std::vector<std::uint8_t> bytes(input.begin() + static_cast<std::ptrdiff_t>(offset),
-                                  input.begin() + static_cast<std::ptrdiff_t>(offset + size));
+  const auto bytes = input.subspan(offset, size);
   offset += size;
   return bytes;
+}
+
+std::vector<std::uint8_t>
+readBytes(ndn::span<const std::uint8_t> input, std::size_t& offset, std::size_t size)
+{
+  const auto bytes = readBytesView(input, offset, size);
+  return {bytes.begin(), bytes.end()};
 }
 
 void
@@ -157,26 +170,37 @@ appendString(std::vector<std::uint8_t>& output, const std::string& value)
 }
 
 std::string
-readString(const std::vector<std::uint8_t>& input, std::size_t& offset)
+readString(ndn::span<const std::uint8_t> input, std::size_t& offset)
 {
   const auto size = readScalar<std::uint32_t>(input, offset);
   if (size > MAX_MANIFEST_STRING_BYTES) {
     throw std::invalid_argument("TensorObjectManifestV1 string exceeds bound");
   }
-  const auto bytes = readBytes(input, offset, size);
-  return std::string(bytes.begin(), bytes.end());
+  if (size > input.size() - offset) {
+    throw std::invalid_argument("truncated tensor bundle bytes");
+  }
+  auto value = std::string(reinterpret_cast<const char*>(input.data() + offset), size);
+  offset += size;
+  return value;
 }
 
-std::vector<std::uint8_t>
-readSizedBytes(const std::vector<std::uint8_t>& input,
-               std::size_t& offset,
-               std::size_t maxBytes)
+ndn::span<const std::uint8_t>
+readSizedBytesView(ndn::span<const std::uint8_t> input,
+                   std::size_t& offset, std::size_t maxBytes)
 {
   const auto size = readScalar<std::uint32_t>(input, offset);
   if (size > maxBytes) {
     throw std::invalid_argument("TensorObjectManifestV1 byte field exceeds bound");
   }
-  return readBytes(input, offset, size);
+  return readBytesView(input, offset, size);
+}
+
+std::vector<std::uint8_t>
+readSizedBytes(ndn::span<const std::uint8_t> input,
+               std::size_t& offset, std::size_t maxBytes)
+{
+  const auto bytes = readSizedBytesView(input, offset, maxBytes);
+  return {bytes.begin(), bytes.end()};
 }
 
 void
@@ -193,7 +217,7 @@ appendStrings(std::vector<std::uint8_t>& output,
 }
 
 std::vector<std::string>
-readStrings(const std::vector<std::uint8_t>& input, std::size_t& offset)
+readStrings(ndn::span<const std::uint8_t> input, std::size_t& offset)
 {
   const auto count = readScalar<std::uint32_t>(input, offset);
   if (count > MAX_MANIFEST_SEGMENTS) {
@@ -268,10 +292,10 @@ appendCompactDigestValue(std::vector<std::uint8_t>& output,
 }
 
 std::string
-readCompactDigestValue(const std::vector<std::uint8_t>& input,
+readCompactDigestValue(ndn::span<const std::uint8_t> input,
                        std::size_t& offset)
 {
-  const auto digest = readBytes(input, offset, 32);
+  const auto digest = readBytesView(input, offset, 32);
   return encodeSha256Digest(digest.data());
 }
 
@@ -311,7 +335,7 @@ encodeGenerationEpochLineage(const GenerationEpochLineageV1& lineage)
 }
 
 GenerationEpochLineageV1
-decodeGenerationEpochLineage(const std::vector<std::uint8_t>& wire)
+decodeGenerationEpochLineage(ndn::span<const std::uint8_t> wire)
 {
   const auto& magic = generationLineageMagic();
   if (wire.size() < magic.size() || wire.size() > MAX_LINEAGE_WIRE_BYTES ||
@@ -401,6 +425,12 @@ GenerationEpochLineageV1::operator==(
 std::string
 sha256TensorBytes(const std::vector<std::uint8_t>& bytes)
 {
+  return sha256TensorBytesView(ndn::span<const std::uint8_t>(bytes));
+}
+
+std::string
+sha256TensorBytesView(ndn::span<const std::uint8_t> bytes)
+{
   std::vector<std::uint8_t> digest(EVP_MAX_MD_SIZE);
   unsigned int digestSize = 0;
   auto* context = EVP_MD_CTX_new();
@@ -426,6 +456,22 @@ sha256TensorBytes(const std::vector<std::uint8_t>& bytes)
 void
 TensorObjectManifestV1::validate() const
 {
+  validateStructure(compactContextRequired);
+  if (compactContextRequired) {
+    return;
+  }
+  if (!isSha256Digest(objectManifestDigest)) {
+    throw std::invalid_argument(
+      "TensorObjectManifestV1 contains a non-canonical digest");
+  }
+  if (objectManifestDigest != digest()) {
+    throw std::invalid_argument("TensorObjectManifestV1 digest mismatch");
+  }
+}
+
+void
+TensorObjectManifestV1::validateStructure(bool compactContext) const
+{
   if (unpackedBytes != 0 &&
       (unpackedBytes > MAX_PACKED_TENSOR_BYTES || unpackedBytes <= totalBytes)) {
     throw std::invalid_argument("invalid TensorObjectManifestV1 packed bounds");
@@ -435,7 +481,7 @@ TensorObjectManifestV1::validate() const
       segmentCount != 1 + (totalBytes - 1) / segmentSize) {
     throw std::invalid_argument("invalid TensorObjectManifestV1 segmentation");
   }
-  if (compactContextRequired) {
+  if (compactContext) {
     if (!isSha256Digest(contentDigest) || totalBytes == 0 ||
         segmentSize == 0 || segmentCount == 0 ||
         (!orderedSegmentDigests.empty() &&
@@ -457,7 +503,7 @@ TensorObjectManifestV1::validate() const
   for (const auto* value : {
          &capabilityDigest, &planDigest, &sourceLayoutDigest,
          &targetLayoutDigest, &tensorDigest, &contentDigest,
-         &endpointDigest, &manifestContractDigest, &objectManifestDigest}) {
+         &endpointDigest, &manifestContractDigest}) {
     if (!isSha256Digest(*value)) {
       throw std::invalid_argument(
         "TensorObjectManifestV1 contains a non-canonical digest");
@@ -485,9 +531,6 @@ TensorObjectManifestV1::validate() const
         "TensorObjectManifestV1 contains an invalid segment digest");
     }
   }
-  if (objectManifestDigest != digest()) {
-    throw std::invalid_argument("TensorObjectManifestV1 digest mismatch");
-  }
 }
 
 std::vector<std::uint8_t>
@@ -496,6 +539,12 @@ TensorObjectManifestV1::signingBytes() const
   if (compactContextRequired) {
     throw std::logic_error("tensor manifest context is not restored");
   }
+  return encodeSigningBytes();
+}
+
+std::vector<std::uint8_t>
+TensorObjectManifestV1::encodeSigningBytes() const
+{
   std::vector<std::uint8_t> output;
   const std::string marker = unpackedBytes == 0 ?
     "TensorObjectManifestV1" : "TensorObjectManifestV1Packed";
@@ -542,6 +591,28 @@ TensorObjectManifestV1::digest() const
 }
 
 std::vector<std::uint8_t>
+TensorObjectManifestV1::completeCompactContext()
+{
+  if (!compactContextRequired) {
+    throw std::logic_error("tensor manifest is not context-compact");
+  }
+  if (!objectManifestDigest.empty()) {
+    throw std::invalid_argument(
+      "context-compact tensor manifest supplied an object digest");
+  }
+  if (!isSha256Digest(compactSegmentDigestCommitment)) {
+    throw std::invalid_argument(
+      "invalid context-compact TensorObjectManifestV1 commitment");
+  }
+  validateStructure(false);
+  auto signingBytes = encodeSigningBytes();
+  auto objectDigest = sha256TensorBytes(signingBytes);
+  objectManifestDigest = std::move(objectDigest);
+  compactContextRequired = false;
+  return signingBytes;
+}
+
+std::vector<std::uint8_t>
 encodeTensorObjectManifest(const TensorObjectManifestV1& manifest)
 {
   manifest.validate();
@@ -576,6 +647,19 @@ std::pair<std::vector<std::uint8_t>, std::vector<std::uint8_t>>
 decodeTensorManifestWithFirstSegment(const std::vector<std::uint8_t>& wire,
                                     std::size_t maxWireBytes)
 {
+  const auto views = splitTensorManifestWithFirstSegment(wire, maxWireBytes);
+  std::pair<std::vector<std::uint8_t>, std::vector<std::uint8_t>> result;
+  result.first.assign(views.first.begin(), views.first.end());
+  if (!views.second.empty()) {
+    result.second.assign(views.second.begin(), views.second.end());
+  }
+  return result;
+}
+
+std::pair<ndn::span<const std::uint8_t>, ndn::span<const std::uint8_t>>
+splitTensorManifestWithFirstSegment(ndn::span<const std::uint8_t> wire,
+                                    std::size_t maxWireBytes)
+{
   constexpr std::array<std::uint8_t, 8> marker{{'N','D','I','M','S','0','0','1'}};
   if (wire.empty() || wire.size() > maxWireBytes)
     throw std::invalid_argument("inline tensor manifest exceeds packet bound");
@@ -583,11 +667,11 @@ decodeTensorManifestWithFirstSegment(const std::vector<std::uint8_t>& wire,
       !std::equal(marker.begin(), marker.end(), wire.begin()))
     return {wire, {}};
   std::size_t offset = marker.size();
-  auto manifest = readSizedBytes(wire, offset, maxWireBytes);
-  auto segment = readSizedBytes(wire, offset, maxWireBytes);
+  const auto manifest = readSizedBytesView(wire, offset, maxWireBytes);
+  const auto segment = readSizedBytesView(wire, offset, maxWireBytes);
   if (manifest.empty() || segment.empty() || offset != wire.size())
     throw std::invalid_argument("invalid inline tensor manifest framing");
-  return {std::move(manifest), std::move(segment)};
+  return {manifest, segment};
 }
 
 std::vector<std::uint8_t>
@@ -625,6 +709,12 @@ encodeTensorObjectManifestContextCompact(
 
 TensorObjectManifestV1
 decodeTensorObjectManifest(const std::vector<std::uint8_t>& wire)
+{
+  return decodeTensorObjectManifestView(ndn::span<const std::uint8_t>(wire));
+}
+
+TensorObjectManifestV1
+decodeTensorObjectManifestView(ndn::span<const std::uint8_t> wire)
 {
   if (wire.empty() || wire.size() > MAX_MANIFEST_WIRE_BYTES) {
     throw std::invalid_argument("TensorObjectManifestV1 wire exceeds bound");
@@ -1217,6 +1307,193 @@ encodeBinary16(float value)
   return sign | static_cast<std::uint16_t>(biased + rounded);
 }
 
+void
+accumulateFloat16PairRange(const std::uint8_t* first, const std::uint8_t* second,
+                          std::uint8_t* output, std::size_t size)
+{
+  constexpr auto width = sizeof(std::uint16_t);
+  for (std::size_t offset = 0; offset < size; offset += width) {
+    float sum = readBinary16(first + offset);
+    sum += readBinary16(second + offset);
+    const auto narrowed = encodeBinary16(sum);
+    std::memcpy(output + offset, &narrowed, width);
+  }
+}
+
+#if (defined(__x86_64__) || defined(__amd64__)) && \
+    (defined(__GNUC__) || defined(__clang__))
+
+bool
+overlapsWithDisplacement(const std::uint8_t* output, std::size_t outputSize,
+                         const std::uint8_t* input, std::size_t inputSize)
+{
+  // Exact in-place output is sequential and safe: each element is read before it is
+  // written. A partial overlap with a displacement does not have that property.
+  if (output == input || outputSize == 0 || inputSize == 0) {
+    return false;
+  }
+  const auto outputBegin = reinterpret_cast<std::uintptr_t>(output);
+  const auto inputBegin = reinterpret_cast<std::uintptr_t>(input);
+  return outputBegin < inputBegin
+    ? inputBegin - outputBegin < outputSize
+    : outputBegin - inputBegin < inputSize;
+}
+
+bool
+hasAvxFloat16Conversion()
+{
+  static const bool supported = [] {
+    // GCC 9 does not recognize "f16c" in __builtin_cpu_supports. AVX reports the
+    // OS-enabled state, while leaf 1 still supplies the hardware F16C bit.
+    if (!__builtin_cpu_supports("avx")) {
+      return false;
+    }
+    unsigned int eax = 0;
+    unsigned int ebx = 0;
+    unsigned int ecx = 0;
+    unsigned int edx = 0;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+      return false;
+    }
+    return (ecx & bit_F16C) != 0;
+  }();
+  return supported;
+}
+
+bool
+hasDefaultFloatingPointEnvironment()
+{
+  // Bits 6 through 15 hold DAZ, the exception masks, rounding control and FTZ.
+  // The reset value keeps traps and denormal handling identical to the scalar path.
+  return (_mm_getcsr() & 0xffc0U) == 0x1f80U;
+}
+
+__attribute__((target("avx,f16c")))
+void
+accumulateTwoFloat16Avx(const std::uint8_t* first, const std::uint8_t* second,
+                       std::uint8_t* output, std::size_t size)
+{
+  constexpr std::size_t lanes = 8;
+  constexpr std::size_t blockBytes = lanes * sizeof(std::uint16_t);
+  const __m128i exponentMask = _mm_set1_epi16(0x7c00);
+  std::size_t offset = 0;
+  for (; offset + blockBytes <= size; offset += blockBytes) {
+    __m128i firstBits;
+    __m128i secondBits;
+    std::memcpy(&firstBits, first + offset, sizeof(firstBits));
+    std::memcpy(&secondBits, second + offset, sizeof(secondBits));
+    const auto firstExponent = _mm_and_si128(firstBits, exponentMask);
+    const auto secondExponent = _mm_and_si128(secondBits, exponentMask);
+    const auto nonFinite = _mm_or_si128(_mm_cmpeq_epi16(firstExponent, exponentMask),
+                                        _mm_cmpeq_epi16(secondExponent, exponentMask));
+    if (_mm_movemask_epi8(nonFinite) != 0) {
+      // The original pair arithmetic owns NaN sign/payload and infinity policy.
+      accumulateFloat16PairRange(first + offset, second + offset, output + offset,
+                                blockBytes);
+      continue;
+    }
+    const __m256 firstValues = _mm256_cvtph_ps(firstBits);
+    const __m256 secondValues = _mm256_cvtph_ps(secondBits);
+    const __m256 sum = _mm256_add_ps(firstValues, secondValues);
+    const __m128i narrowed = _mm256_cvtps_ph(
+      sum, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    std::memcpy(output + offset, &narrowed, sizeof(narrowed));
+  }
+  accumulateFloat16PairRange(first + offset, second + offset, output + offset,
+                            size - offset);
+}
+
+#endif
+
+void
+validateSumTensor(const NamedTensorView& tensor)
+{
+  if (tensor.elementType != TensorElementType::Float32 &&
+      tensor.elementType != TensorElementType::Float16) {
+    throw std::invalid_argument(
+      "tensor sum requires float32 or float16 contributions: " + tensor.name);
+  }
+  validateNamedTensorView(tensor);
+}
+
+void
+validateSumTensorMatches(const NamedTensorView& expected, const NamedTensorView& actual)
+{
+  if (actual.name != expected.name ||
+      actual.elementType != expected.elementType ||
+      actual.shape != expected.shape ||
+      actual.payload.size() != expected.payload.size()) {
+    throw std::invalid_argument("tensor sum contributions disagree on " + expected.name);
+  }
+}
+
+void
+accumulateFloat32Payload(ndn::span<std::uint8_t> into,
+                         ndn::span<const std::uint8_t> from)
+{
+  // Float32 values must be read at four-byte alignment. A view borrows whatever storage its
+  // producer owns, and that storage is only byte-aligned in general: an encoded bundle's
+  // payload is a vector of bytes, and a tensor inside it starts at a framing offset. Casting
+  // such a pointer to float* is unaligned access, which is undefined behaviour and on some
+  // targets a fault. The bytes are copied into a float first, so the arithmetic never
+  // depends on how the payload happened to be allocated.
+  const auto count = into.size() / sizeof(float);
+  auto* destination = into.data();
+  const auto* source = from.data();
+  for (std::size_t value = 0; value < count; ++value) {
+    float addend = 0.0f;
+    std::memcpy(&addend, source + value * sizeof(float), sizeof(float));
+    float sum = 0.0f;
+    std::memcpy(&sum, destination + value * sizeof(float), sizeof(float));
+    sum += addend;
+    std::memcpy(destination + value * sizeof(float), &sum, sizeof(float));
+  }
+}
+
+void
+sumFloat16MemberInSealedOrder(
+  ndn::span<std::uint8_t> into,
+  const std::vector<std::vector<NamedTensorView>>& contributions,
+  std::size_t member)
+{
+  // Callers have already validated the contribution count and matching payload sizes.
+  if (contributions.size() == 1) {
+    // A singleton contributes its exact bytes; a widen/narrow round trip could canonicalize a NaN.
+    if (!into.empty()) {
+      std::memcpy(into.data(), contributions.front()[member].payload.data(), into.size());
+    }
+    return;
+  }
+  // Two contributions are a single add per element, so a vector block can preserve the
+  // scalar order exactly. Longer chains keep their original scalar accumulation.
+  if (contributions.size() == 2) {
+    const auto& first = contributions[0][member].payload;
+    const auto& second = contributions[1][member].payload;
+#if (defined(__x86_64__) || defined(__amd64__)) && \
+    (defined(__GNUC__) || defined(__clang__))
+    if (!into.empty() && hasAvxFloat16Conversion() &&
+        hasDefaultFloatingPointEnvironment() &&
+        !overlapsWithDisplacement(into.data(), into.size(), first.data(), first.size()) &&
+        !overlapsWithDisplacement(into.data(), into.size(), second.data(), second.size())) {
+      accumulateTwoFloat16Avx(first.data(), second.data(), into.data(), into.size());
+      return;
+    }
+#endif
+    accumulateFloat16PairRange(first.data(), second.data(), into.data(), into.size());
+    return;
+  }
+  // Accumulate one element at a time in sealed contribution order, then round once.
+  constexpr auto width = sizeof(std::uint16_t);
+  for (std::size_t offset = 0; offset < into.size(); offset += width) {
+    float sum = readBinary16(contributions.front()[member].payload.data() + offset);
+    for (std::size_t index = 1; index < contributions.size(); ++index) {
+      sum += readBinary16(contributions[index][member].payload.data() + offset);
+    }
+    const auto narrowed = encodeBinary16(sum);
+    std::memcpy(into.data() + offset, &narrowed, width);
+  }
+}
+
 } // namespace
 
 TensorBundle
@@ -1236,14 +1513,7 @@ sumTensorBundleViews(const std::string& outputScope,
   if (first.empty()) {
     throw std::invalid_argument("tensor sum contribution holds no tensors");
   }
-  for (const auto& tensor : first) {
-    if (tensor.elementType != TensorElementType::Float32 &&
-        tensor.elementType != TensorElementType::Float16) {
-      throw std::invalid_argument(
-        "tensor sum requires float32 or float16 contributions: " + tensor.name);
-    }
-    validateNamedTensorView(tensor);
-  }
+  for (const auto& tensor : first) validateSumTensor(tensor);
   // One accumulator, sized once from the first contribution. Every later
   // contribution must match it exactly; a mismatch is a contract violation, not
   // something to broadcast or truncate.
@@ -1264,51 +1534,16 @@ sumTensorBundleViews(const std::string& outputScope,
         "tensor sum contributions disagree on tensor count");
     }
     for (std::size_t member = 0; member < next.size(); ++member) {
-      const auto& tensor = next[member];
-      if (tensor.name != first[member].name ||
-          tensor.elementType != first[member].elementType ||
-          tensor.shape != first[member].shape ||
-          tensor.payload.size() != first[member].payload.size()) {
-        throw std::invalid_argument(
-          "tensor sum contributions disagree on " + first[member].name);
-      }
-      if (tensor.elementType == TensorElementType::Float16) {
-        continue;
-      }
-      // Float32 values must be read at four-byte alignment. A view borrows whatever storage its
-      // producer owns, and that storage is only byte-aligned in general: an encoded bundle's
-      // payload is a vector of bytes, and a tensor inside it starts at a framing offset. Casting
-      // such a pointer to float* is unaligned access, which is undefined behaviour and on some
-      // targets a fault. The bytes are copied into a float first, so the arithmetic never
-      // depends on how the payload happened to be allocated.
-      auto* into = totals[member].payload.data();
-      const auto* from = tensor.payload.data();
-      const auto count = totals[member].payload.size() / sizeof(float);
-      for (std::size_t value = 0; value < count; ++value) {
-        float addend = 0.0f;
-        std::memcpy(&addend, from + value * sizeof(float), sizeof(float));
-        float sum = 0.0f;
-        std::memcpy(&sum, into + value * sizeof(float), sizeof(float));
-        sum += addend;
-        std::memcpy(into + value * sizeof(float), &sum, sizeof(float));
-      }
+      validateSumTensorMatches(first[member], next[member]);
+      if (next[member].elementType == TensorElementType::Float16) continue;
+      accumulateFloat32Payload(totals[member].payload, next[member].payload);
     }
   }
   // The validation above proved every contribution for this output has the same type,
-  // shape and byte count. Accumulate one element at a time in sealed contribution order.
-  // No intermediate half rounding or extra tensor-sized backing is required.
+  // shape and byte count. Float16 accumulates in float in sealed order and rounds once.
   for (std::size_t member = 0; member < first.size() && contributions.size() > 1; ++member) {
-    auto& total = totals[member];
-    if (total.elementType != TensorElementType::Float16) continue;
-    constexpr auto width = sizeof(std::uint16_t);
-    for (std::size_t offset = 0; offset < total.payload.size(); offset += width) {
-      float sum = readBinary16(first[member].payload.data() + offset);
-      for (std::size_t index = 1; index < contributions.size(); ++index) {
-        sum += readBinary16(contributions[index][member].payload.data() + offset);
-      }
-      const auto narrowed = encodeBinary16(sum);
-      std::memcpy(total.payload.data() + offset, &narrowed, width);
-    }
+    if (totals[member].elementType != TensorElementType::Float16) continue;
+    sumFloat16MemberInSealedOrder(totals[member].payload, contributions, member);
   }
   // The result owns its bytes, and the views point into that owner through a
   // shared record so the two cannot be separated.
@@ -1346,6 +1581,63 @@ sumTensorBundleViews(const std::string& outputScope,
   result.expectedBytes = wireSizeFor(local);
   result.localTensors = std::move(local);
   return result;
+}
+
+void
+sumSingleTensorBundleViewsInto(
+  const std::vector<std::vector<NamedTensorView>>& contributions,
+  ndn::span<std::uint8_t> output,
+  const std::shared_ptr<NativeWorkStatistics>& workStatistics)
+{
+  NativeWorkScope work(workStatistics, "tensor-bundle-sum", NativeWorkKind::LOCAL);
+  if (workStatistics) workStatistics->addCount("sum.accumulators", 1);
+  if (contributions.empty()) {
+    throw std::invalid_argument("tensor sum has no contributions");
+  }
+  // Validate every contribution and the destination before the first write. A rejected sum must
+  // leave the caller's borrowed output untouched.
+  const NamedTensorView* first = nullptr;
+  for (const auto& contribution : contributions) {
+    if (contribution.size() != 1) {
+      throw std::invalid_argument(
+        "single tensor sum contribution must hold exactly one tensor");
+    }
+    const auto& tensor = contribution.front();
+    validateSumTensor(tensor);
+    if (first == nullptr) {
+      first = &tensor;
+    }
+    else {
+      validateSumTensorMatches(*first, tensor);
+    }
+  }
+  if (!output.empty() && output.data() == nullptr) {
+    throw std::invalid_argument("tensor sum output has no storage");
+  }
+  if (output.size() != first->payload.size()) {
+    throw std::invalid_argument(
+      "tensor sum output size does not match its contribution");
+  }
+
+  if (first->elementType == TensorElementType::Float32) {
+    if (!output.empty()) {
+      std::memcpy(output.data(), first->payload.data(), output.size());
+    }
+    for (std::size_t index = 1; index < contributions.size(); ++index) {
+      accumulateFloat32Payload(output, contributions[index].front().payload);
+    }
+  }
+  else {
+    sumFloat16MemberInSealedOrder(output, contributions, 0);
+  }
+
+  if (workStatistics) {
+    workStatistics->addCount("sum.tensors", 1);
+    workStatistics->addCount("sum.bytes", output.size());
+    // Paired with the owned-bundle counters so a report can distinguish the direct borrowed-output
+    // path without reinterpreting sum.accumulators.
+    workStatistics->addCount("sum.directOutput", 1);
+  }
 }
 
 namespace {
@@ -1521,6 +1813,59 @@ attachGenerationEpochLineage(const TensorBundle& bundle,
   return result;
 }
 
+namespace {
+
+/** Locate the one reserved generation-lineage view, rejecting duplicate or malformed metadata.
+ *
+ * Admission and the compatibility extractor share this check so both see the same error and
+ * ordering for one decoded view list.
+ */
+const NamedTensorView*
+findGenerationEpochLineageView(const std::vector<NamedTensorView>& views)
+{
+  const auto& reserved = generationEpochLineageTensorName();
+  const auto found = std::find_if(views.begin(), views.end(), [&] (const auto& tensor) {
+    return tensor.name == reserved;
+  });
+  if (found == views.end()) {
+    return nullptr;
+  }
+  if (std::find_if(std::next(found), views.end(), [&] (const auto& tensor) {
+        return tensor.name == reserved;
+      }) != views.end() || found->elementType != TensorElementType::UInt8 ||
+      found->shape.size() != 1 ||
+      static_cast<std::uint64_t>(found->shape.front()) != found->payload.size()) {
+    throw std::invalid_argument("generation lineage tensor is malformed");
+  }
+  return &*found;
+}
+
+// Moving the wire vector preserves the storage referenced by the decoded views.
+TensorBundle
+makeStrippedGenerationLineageBundle(TensorBundle&& bundle, std::vector<NamedTensorView> views)
+{
+  if (views.empty()) {
+    throw std::invalid_argument("generation lineage cannot be the only tensor");
+  }
+  auto local = std::make_shared<LocalTensorBundle>();
+  local->tensors = std::move(views);
+  if (bundle.localTensors) {
+    local->owner = bundle.localTensors->owner;
+  }
+  else {
+    local->owner = std::make_shared<const std::vector<std::uint8_t>>(std::move(bundle.payload));
+  }
+  TensorBundle result;
+  result.name = std::move(bundle.name);
+  result.expectedBytes = tensorBundleWireSize(*local);
+  result.expectedSegments = bundle.localTensors ? 0 : bundle.expectedSegments;
+  result.localTensors = std::move(local);
+  result.transferObservation = std::move(bundle.transferObservation);
+  return result;
+}
+
+} // namespace
+
 std::optional<GenerationEpochLineageV1>
 extractGenerationEpochLineage(const TensorBundle& bundle)
 {
@@ -1528,22 +1873,40 @@ extractGenerationEpochLineage(const TensorBundle& bundle)
     return std::nullopt;
   }
   const auto tensors = decodeTensorBundleViews(bundle);
-  const auto& reserved = generationEpochLineageTensorName();
-  const auto found = std::find_if(tensors.begin(), tensors.end(), [&] (const auto& tensor) {
-    return tensor.name == reserved;
-  });
-  if (found == tensors.end()) {
+  const auto* found = findGenerationEpochLineageView(tensors);
+  if (found == nullptr) {
     return std::nullopt;
   }
-  if (std::find_if(std::next(found), tensors.end(), [&] (const auto& tensor) {
-        return tensor.name == reserved;
-      }) != tensors.end() || found->elementType != TensorElementType::UInt8 ||
-      found->shape.size() != 1 ||
-      static_cast<std::uint64_t>(found->shape.front()) != found->payload.size()) {
-    throw std::invalid_argument("generation lineage tensor is malformed");
+  return decodeGenerationEpochLineage(found->payload);
+}
+
+TensorBundleTransferMetadata
+inspectTensorBundleForTransfer(const TensorBundle& bundle)
+{
+  TensorBundleTransferMetadata metadata;
+  // A raw legacy payload has no bundle metadata to parse: its own bytes are the
+  // wire size and it cannot carry a generation lineage.
+  if (!bundle.localTensors && !isEncodedTensorBundle(bundle.payload)) {
+    metadata.tensorBytes = bundle.payload.size();
+    return metadata;
   }
-  return decodeGenerationEpochLineage(
-    std::vector<std::uint8_t>(found->payload.begin(), found->payload.end()));
+  // Decode once for both metadata reads; the bundle-aware overload also rejects
+  // a local value paired with a wire payload before either representation wins.
+  const auto views = decodeTensorBundleViews(bundle);
+  const auto* found = findGenerationEpochLineageView(views);
+  if (found != nullptr) {
+    metadata.lineage = decodeGenerationEpochLineage(found->payload);
+  }
+  if (bundle.localTensors) {
+    // The current sequence reports the empty wire payload's size for a local
+    // value; local tensors never contribute wire bytes.
+    return metadata;
+  }
+  for (const auto& view : views) {
+    if (view.name == generationEpochLineageTensorName()) continue;
+    metadata.tensorBytes += view.payload.size();
+  }
+  return metadata;
 }
 
 TensorBundle
@@ -1596,6 +1959,45 @@ stripGenerationEpochLineage(const TensorBundle& bundle)
   // runtime-only transport observation used by Provider accounting.
   result.transferObservation = bundle.transferObservation;
   return result;
+}
+
+TensorBundle
+stripGenerationEpochLineageZeroCopy(TensorBundle&& bundle)
+{
+  if (bundle.localTensors) {
+    return stripGenerationEpochLineage(bundle);
+  }
+  if (!isEncodedTensorBundle(bundle.payload)) {
+    return std::move(bundle);
+  }
+  auto views = decodeTensorBundleViews(bundle.payload);
+  const auto& reserved = generationEpochLineageTensorName();
+  const auto originalSize = views.size();
+  views.erase(std::remove_if(views.begin(), views.end(), [&] (const auto& tensor) {
+                return tensor.name == reserved;
+              }), views.end());
+  if (views.size() == originalSize) {
+    return std::move(bundle);
+  }
+  return makeStrippedGenerationLineageBundle(std::move(bundle), std::move(views));
+}
+
+TensorBundle
+admitAndStripGenerationEpochLineage(
+  TensorBundle&& bundle,
+  const std::function<void(const GenerationEpochLineageV1&)>& validate)
+{
+  if (!bundle.localTensors && !isEncodedTensorBundle(bundle.payload)) {
+    throw std::runtime_error("GENERATION_EPOCH_LINEAGE_MISSING");
+  }
+  auto views = decodeTensorBundleViews(bundle);
+  const auto* found = findGenerationEpochLineageView(views);
+  if (found == nullptr) {
+    throw std::runtime_error("GENERATION_EPOCH_LINEAGE_MISSING");
+  }
+  validate(decodeGenerationEpochLineage(found->payload));
+  views.erase(views.begin() + (found - views.data()));
+  return makeStrippedGenerationLineageBundle(std::move(bundle), std::move(views));
 }
 
 namespace {

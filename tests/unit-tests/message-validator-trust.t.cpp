@@ -944,6 +944,166 @@ BOOST_AUTO_TEST_CASE(PermissiveAnchorAndExpiredRootFailAtStartup)
                                                        &fixture.face), std::exception);
 }
 
+BOOST_AUTO_TEST_CASE(CompiledTrustSchemaFastPathPreservesAllSecurityChecks)
+{
+  ScopedSystemClock testClock;
+  Fixture fixture;
+  const auto now = ndn::time::system_clock::now();
+  ndn::security::MakeCertificateOptions opts;
+  opts.validity = ndn::security::ValidityPeriod(now - ndn::time::hours(1),
+                                                now + ndn::time::hours(1));
+  const auto p0 = fixture.keys.createIdentity(ndn::Name("/ndnsf/fast/provider-0"),
+                                              ndn::EcKeyParams());
+  const auto p0Cert = fixture.keys.makeCertificate(
+    p0.getDefaultKey(), ndn::security::signingByIdentity(p0.getName()), opts);
+  const auto other = fixture.keys.createIdentity(ndn::Name("/ndnsf/fast/provider-1"),
+                                                 ndn::EcKeyParams());
+  const auto otherCert = fixture.keys.makeCertificate(
+    other.getDefaultKey(), ndn::security::signingByIdentity(other.getName()), opts);
+
+  const auto writeFastSchema = [&](const ndn::security::Certificate& anchorCert,
+                                   const std::string& name) {
+    const auto certPath = fixture.isolation.directory() / (name + ".cert");
+    ndn::io::save(anchorCert, certPath.string());
+    const auto confPath = fixture.isolation.directory() / (name + ".conf");
+    std::ofstream out(confPath);
+    out << "rule { id \"anchored SVS v3 state\" for data "
+           "filter { type name regex \"^<ndnsf|8=ndnsf><fast|8=fast><group|8=group><v=3|54=%03>$\" } "
+           "checker { type customized sig-type ecdsa-sha256 "
+           "key-locator { type name regex \"^<ndnsf|8=ndnsf><fast|8=fast>[^<KEY|8=KEY>]*<KEY|8=KEY><>{1,3}$\" } } }\n"
+           "rule { id \"anchored experiment data\" for data "
+           "checker { type customized sig-type rsa-sha256 "
+           "key-locator { type name hyper-relation { k-regex \"^(<>*)<KEY|8=KEY><>{1,3}$\" "
+           "k-expand \"\\\\1\" h-relation is-prefix-of p-regex \"^(<>*)$\" p-expand \"\\\\1\" } } } "
+           "checker { type customized sig-type ecdsa-sha256 "
+           "key-locator { type name hyper-relation { k-regex \"^(<>*)<KEY|8=KEY><>{1,3}$\" "
+           "k-expand \"\\\\1\" h-relation is-prefix-of p-regex \"^(<>*)$\" p-expand \"\\\\1\" } } } }\n"
+           "trust-anchor { type file file-name \"" << certPath.string() << "\" }\n";
+    return confPath;
+  };
+
+  const auto schemaPath = writeFastSchema(p0Cert, "fast-p0");
+  TrustSchemaValidator validator(fixture.face);
+  validator.load(schemaPath.string());
+
+  const auto signWith = [&](const ndn::Name& dataName,
+                            const ndn::security::Certificate& cert) {
+    ndn::Data packet(dataName);
+    const std::string body = "tensor-payload";
+    packet.setContent(ndn::span<const uint8_t>(
+      reinterpret_cast<const uint8_t*>(body.data()), body.size()));
+    fixture.keys.sign(packet, ndn::security::signingByCertificate(cert));
+    packet.wireEncode();
+    return packet;
+  };
+
+  // 1. Valid pinned ECDSA Data takes compiled fast path and succeeds.
+  const auto validData = signWith(
+    ndn::Name("/ndnsf/fast/provider-0/NDNSF-DI/tensor/request/r1/MANIFEST"), p0Cert);
+  ndn::security::ValidationError err(ndn::security::ValidationError::NO_ERROR);
+  BOOST_CHECK(validator.tryFastValidateData(validData, err) ==
+              TrustSchemaValidator::FastValidateOutcome::Accepted);
+
+  // 2. Tampered signature is rejected with INVALID_SIGNATURE.
+  auto tampered = validData;
+  const auto sig = tampered.getSignatureValue();
+  ndn::Buffer sigBytes(sig.value(), sig.value() + sig.value_size());
+  BOOST_REQUIRE(!sigBytes.empty());
+  sigBytes[0] ^= 0xFF;
+  tampered.setSignatureValue(ndn::span<const uint8_t>(sigBytes.data(), sigBytes.size()));
+  BOOST_CHECK(validator.tryFastValidateData(tampered, err) ==
+              TrustSchemaValidator::FastValidateOutcome::Rejected);
+  BOOST_CHECK_EQUAL(err.getCode(), ndn::security::ValidationError::INVALID_SIGNATURE);
+
+  // 3. Cross-namespace forgery (p0 signing under provider-1 prefix) is rejected with POLICY_ERROR.
+  const auto wrongPrefix = signWith(
+    ndn::Name("/ndnsf/fast/provider-1/NDNSF-DI/tensor/request/r1/MANIFEST"), p0Cert);
+  BOOST_CHECK(validator.tryFastValidateData(wrongPrefix, err) ==
+              TrustSchemaValidator::FastValidateOutcome::Rejected);
+  BOOST_CHECK_EQUAL(err.getCode(), ndn::security::ValidationError::POLICY_ERROR);
+
+  // 4. Unknown signer falls back to ValidationPolicyConfig (which then fails closed).
+  const auto unknownSigner = signWith(
+    ndn::Name("/ndnsf/fast/provider-1/NDNSF-DI/tensor/request/r1/MANIFEST"), otherCert);
+  BOOST_CHECK(validator.tryFastValidateData(unknownSigner, err) ==
+              TrustSchemaValidator::FastValidateOutcome::Fallback);
+
+  // 5. Rule 1 SVS exact-match Data falls back to full regex checker.
+  const auto svsData = signWith(ndn::Name("/ndnsf/fast/group/v=3"), p0Cert);
+  BOOST_CHECK(validator.tryFastValidateData(svsData, err) ==
+              TrustSchemaValidator::FastValidateOutcome::Fallback);
+
+  // 6. Expired pinned anchor falls back and is rejected by standard validator.
+  testClock.clock->setNow(ndn::time::duration_cast<ndn::time::nanoseconds>(
+    (now + ndn::time::hours(2)).time_since_epoch()));
+  BOOST_CHECK(validator.tryFastValidateData(validData, err) ==
+              TrustSchemaValidator::FastValidateOutcome::Fallback);
+  BOOST_CHECK_EQUAL(validate(fixture.face, validator, validData, {p0Cert}).failure, 1U);
+
+  // 7. Reloading with a new valid anchor invalidates old pinned keys and accepts the new anchor.
+  opts.validity = ndn::security::ValidityPeriod(now + ndn::time::hours(1),
+                                                now + ndn::time::hours(5));
+  const auto renewedOtherCert = fixture.keys.makeCertificate(
+    other.getDefaultKey(), ndn::security::signingByIdentity(other.getName()), opts);
+  const auto reloadedSchema = writeFastSchema(renewedOtherCert, "fast-p1");
+  validator.load(reloadedSchema.string());
+  BOOST_CHECK(validator.tryFastValidateData(validData, err) ==
+              TrustSchemaValidator::FastValidateOutcome::Fallback);
+  const auto validOther = signWith(
+    ndn::Name("/ndnsf/fast/provider-1/NDNSF-DI/tensor/request/r2/MANIFEST"), renewedOtherCert);
+  BOOST_CHECK(validator.tryFastValidateData(validOther, err) ==
+              TrustSchemaValidator::FastValidateOutcome::Accepted);
+
+  // 8. Verified 1-hop child ECDSA cert signed by a pinned RSA anchor populates fast key cache
+  //    only after full chain validation, and respects child cert expiry.
+  const auto rsaAnchorId = fixture.keys.createIdentity(
+    ndn::Name("/ndnsf/fast/provider-2"), ndn::RsaKeyParams(2048));
+  opts.validity = ndn::security::ValidityPeriod(now + ndn::time::hours(1),
+                                                now + ndn::time::hours(10));
+  const auto rsaAnchorCert = fixture.keys.makeCertificate(
+    rsaAnchorId.getDefaultKey(), ndn::security::signingByIdentity(rsaAnchorId.getName()), opts);
+  const auto ecdsaChildKey = fixture.keys.createKey(rsaAnchorId, ndn::EcKeyParams());
+  ndn::security::MakeCertificateOptions childOpts;
+  childOpts.validity = ndn::security::ValidityPeriod(now + ndn::time::hours(1),
+                                                     now + ndn::time::hours(3));
+  const auto ecdsaChildCert = fixture.keys.makeCertificate(
+    ecdsaChildKey, ndn::security::signingByCertificate(rsaAnchorCert), childOpts);
+
+  const auto rsaSchemaPath = writeFastSchema(rsaAnchorCert, "fast-p2-rsa");
+  validator.load(rsaSchemaPath.string());
+  const auto childPacket = signWith(
+    ndn::Name("/ndnsf/fast/provider-2/NDNSF-DI/tensor/request/r3/MANIFEST"), ecdsaChildCert);
+  // Before chain validation: child ECDSA cert is unknown -> Fallback.
+  BOOST_CHECK(validator.tryFastValidateData(childPacket, err) ==
+              TrustSchemaValidator::FastValidateOutcome::Fallback);
+  // Full chain validation against pinned RSA anchor succeeds and caches the verified ECDSA key.
+  BOOST_CHECK_EQUAL(
+    validate(fixture.face, validator, childPacket, {ecdsaChildCert, rsaAnchorCert}).success, 1U);
+  // Subsequent packet signed by verified child ECDSA cert hits fast path directly.
+  const auto childPacket2 = signWith(
+    ndn::Name("/ndnsf/fast/provider-2/NDNSF-DI/tensor/request/r4/MANIFEST"), ecdsaChildCert);
+  BOOST_CHECK(validator.tryFastValidateData(childPacket2, err) ==
+              TrustSchemaValidator::FastValidateOutcome::Accepted);
+  // Tampered packet signed by cached child ECDSA cert is rejected.
+  auto tamperedChild = childPacket2;
+  const auto childSig = tamperedChild.getSignatureValue();
+  ndn::Buffer childSigBytes(childSig.value(), childSig.value() + childSig.value_size());
+  childSigBytes[0] ^= 0x5A;
+  tamperedChild.setSignatureValue(
+    ndn::span<const uint8_t>(childSigBytes.data(), childSigBytes.size()));
+  BOOST_CHECK(validator.tryFastValidateData(tamperedChild, err) ==
+              TrustSchemaValidator::FastValidateOutcome::Rejected);
+  BOOST_CHECK_EQUAL(err.getCode(), ndn::security::ValidationError::INVALID_SIGNATURE);
+  // Advance clock past child ECDSA cert expiry (RSA anchor still valid): fast path falls back
+  // and standard validator rejects.
+  testClock.clock->setNow(ndn::time::duration_cast<ndn::time::nanoseconds>(
+    (now + ndn::time::hours(4)).time_since_epoch()));
+  BOOST_CHECK(validator.tryFastValidateData(childPacket2, err) ==
+              TrustSchemaValidator::FastValidateOutcome::Fallback);
+  BOOST_CHECK_EQUAL(
+    validate(fixture.face, validator, childPacket2, {ecdsaChildCert, rsaAnchorCert}).failure, 1U);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 } // namespace ndn_service_framework::test

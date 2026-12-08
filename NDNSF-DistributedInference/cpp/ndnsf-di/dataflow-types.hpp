@@ -6,6 +6,8 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/GenerationEpochLineage.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/RuntimeTiming.hpp"
 
+#include <ndn-cxx/util/span.hpp>
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -28,6 +30,7 @@ struct RoleExecutionContext;
 class AutomaticOnnxRequestBinding;
 class LocalDependencyDelivery;
 class LocalPipelineDependencyIo;
+class ProjectedTensorName;
 
 // A value held in this process as typed host tensors rather than as an encoded
 // bundle. It is defined beside the codec because it borrows `NamedTensorView`;
@@ -61,6 +64,10 @@ using NativeReductionObserver =
 
 /** Consume a borrowed tensor synchronously during an opt-in backend observation. */
 using NativeTensorObserver = std::function<void(const NamedTensorView&)>;
+
+/** Synchronously resolve one sealed exchange into backend-owned host storage. */
+using NativeTensorExchange = std::function<void(const std::string&, const NamedTensorView&,
+                                                ndn::span<std::uint8_t>)>;
 
 /** Adapter-certified tensor-layout transition at one pipeline boundary. */
 struct RedistributionSpec
@@ -108,6 +115,11 @@ struct DependencyEdge
   std::string consumerRole;
   std::vector<std::string> consumerRoles;
   std::string plannedDataName;
+  // Compact sealed Name TLV retained by a V3 role projection. It accelerates
+  // presentation and fetch only: validation falls back to plannedDataName
+  // unless this sidecar's canonical URI matches it exactly. Shared ownership
+  // keeps ordinary edge copies from copying the payload.
+  std::shared_ptr<const ProjectedTensorName> projectedTensorName;
   std::size_t expectedSegments = 0;
   std::size_t expectedBytes = 0;
   std::vector<std::string> tensors;
@@ -328,6 +340,8 @@ struct RoleSpec
   // The stateless Selection handler consumes terminal slots and this response
   // scope. With no scope policy, preserve the full public worker result.
   std::optional<std::string> publishedStepResponseScope;
+  // The Provider has assigned fetch completions to an executor independent of this role.
+  bool independentStepCompletions = false;
 };
 
 /** Attach certified endpoints to a role spec's edges.
@@ -416,6 +430,8 @@ struct RoleExecutionContext
   std::function<void()> executionGuard;
   // Borrowed tensor observation; the adapter must never retain this sink.
   NativeTensorObserver observeBackendTensor;
+  // Borrowed invocation binding. The backend must clear it before returning from run().
+  NativeTensorExchange exchangeTensor;
 };
 
 using RoleRunner = std::function<std::map<std::string, TensorBundle>(

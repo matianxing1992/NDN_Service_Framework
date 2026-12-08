@@ -40,6 +40,7 @@
 #include <cstdlib>
 #include <deque>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <new>
 #include <optional>
@@ -6547,6 +6548,8 @@ namespace ndn_service_framework
         , m_requestId(std::move(requestId))
         , m_requestMessage(std::move(requestMessage))
         , m_assignment(std::move(assignment))
+        , m_pendingKey(ndn::Name(m_requesterName)
+              .append(m_assignment.service).append(m_requestId))
         , m_objectKeys(std::make_shared<ScopedProtectedObjectKeys>())
     {
         // A CollaborationAssignment is the authority for the request-scoped
@@ -6804,20 +6807,18 @@ namespace ndn_service_framework
         std::chrono::steady_clock::time_point deadline) const
     {
         deadline = std::min(deadline, m_assignment.workDeadline);
-        const auto workCurrent = m_assignment.workCurrent;
         const auto workAuthorityRevoked = m_workAuthorityRevoked;
         const auto control = m_provider.m_registrationControl;
         const auto stopping = m_provider.m_fetchStopping;
-        const auto pendingKey = ndn::Name(m_requesterName)
-            .append(m_assignment.service).append(m_requestId);
-        const auto lifecycle = m_provider.getStreamLifecycle(pendingKey);
+        const auto lifecycle = m_provider.getStreamLifecycle(m_pendingKey);
         // Fetch callbacks may outlive this Context when a timeout wins. Keep
         // only owned predicates/lifecycle state, never a Context pointer.
         // A streamed collaboration request also reaches non-publisher roles.
         // Their authority is the captured dispatch fence; they do not own a
         // User-facing stream lifecycle. Fence an attached lifecycle too, but
         // do not require one merely because the shared Request is streamed.
-        return [workCurrent, workAuthorityRevoked, deadline, lifecycle, control, stopping] {
+        return [workCurrent = m_assignment.workCurrent, workAuthorityRevoked,
+                deadline, lifecycle, control, stopping] {
             if (stopping->load()) return false;
             auto* owner = control->acquireOwner();
             if (!owner) return false;
@@ -6840,8 +6841,8 @@ namespace ndn_service_framework
     ServiceProvider::CollaborationContext::cancelWhenWorkNotCurrent(
         std::function<bool()> external) const
     {
-        const auto current = currentWorkPredicate(m_assignment.workDeadline);
-        return [current, external = std::move(external)] {
+        return [current = currentWorkPredicate(m_assignment.workDeadline),
+                external = std::move(external)] {
             return !current() || (external && external());
         };
     }
@@ -7505,9 +7506,7 @@ namespace ndn_service_framework
         const auto deadline = m_assignment.workDeadline;
         const auto workCurrent = m_assignment.workCurrent;
         const auto workAuthorityRevoked = m_workAuthorityRevoked;
-        const auto pendingKey = ndn::Name(m_requesterName)
-            .append(m_assignment.service).append(m_requestId);
-        const auto lifecycle = m_provider.getStreamLifecycle(pendingKey);
+        const auto lifecycle = m_provider.getStreamLifecycle(m_pendingKey);
         // Capture only dispatch authority and lifecycle state. The fetch can
         // outlive this Context while its worker is being cancelled.
         const auto current = [workCurrent, workAuthorityRevoked, deadline, lifecycle] {
@@ -7546,9 +7545,7 @@ namespace ndn_service_framework
         const auto deadline = std::min(requestedDeadline, m_assignment.workDeadline);
         const auto workCurrent = m_assignment.workCurrent;
         const auto workAuthorityRevoked = m_workAuthorityRevoked;
-        const auto pendingKey = ndn::Name(m_requesterName)
-            .append(m_assignment.service).append(m_requestId);
-        const auto lifecycle = m_provider.getStreamLifecycle(pendingKey);
+        const auto lifecycle = m_provider.getStreamLifecycle(m_pendingKey);
         const auto current = [workCurrent, workAuthorityRevoked, deadline, lifecycle,
                               additionalCurrent = std::move(additionalCurrent)] {
             return workAuthorityRevoked &&
@@ -7908,7 +7905,7 @@ namespace ndn_service_framework
         std::vector<std::shared_ptr<const ndn::Data>> toSend;
         toSend.reserve(publication.m_packets.size());
         for (const auto& packet : publication.m_packets) {
-            m_provider.collectPendingImsInterestsLocked(*packet, false, true, toSend);
+            m_provider.collectPendingImsInterestsLocked(*packet, false, true, toSend, packet);
         }
         enqueueDataOnFace(m_provider.m_face, toSend);
         if (metrics) {
@@ -8222,10 +8219,8 @@ namespace ndn_service_framework
         if (!m_requestMessage.hasStreamRequestOptions()) {
             return nullptr;
         }
-        const auto pendingKey = ndn::Name(m_requesterName)
-            .append(m_assignment.service).append(m_requestId);
         std::lock_guard<std::mutex> lock(m_provider.m_pendingRequestMutex);
-        const auto it = m_provider.m_streamPublishers.find(pendingKey);
+        const auto it = m_provider.m_streamPublishers.find(m_pendingKey);
         return it == m_provider.m_streamPublishers.end() ? nullptr : it->second;
     }
 
@@ -8324,9 +8319,7 @@ namespace ndn_service_framework
 
     bool ServiceProvider::CollaborationContext::streamCancelled() const
     {
-        const auto pendingKey = ndn::Name(m_requesterName)
-            .append(m_assignment.service).append(m_requestId);
-        const auto lifecycle = m_provider.getStreamLifecycle(pendingKey);
+        const auto lifecycle = m_provider.getStreamLifecycle(m_pendingKey);
         return !lifecycle || lifecycle->terminalAuthority()->isTerminal() ||
                lifecycle->terminalAuthority()->isFenced();
     }
@@ -11410,7 +11403,7 @@ namespace ndn_service_framework
                 selectionDigest);
             return true;
         }
-        const auto workFence = makeCollaborationWorkFence(
+        auto workFence = makeCollaborationWorkFence(
             requesterName, requestId, serviceName,
             requestMessage.hasControllerVersion()
                 ? std::optional<ControllerVersion>(requestMessage.getControllerVersion())
@@ -11418,8 +11411,13 @@ namespace ndn_service_framework
             registrationState);
         const auto streamDeadline = requestMessage.hasStreamRequestOptions()
             ? std::optional<uint64_t>(requestMessage.getStreamRequestOptions().deadlineEpochMs) : std::nullopt;
-        std::function<bool()> current = [workFence, streamDeadline] {
-            return workFence.current() &&
+        // Copying the owning fence into every current predicate also copies
+        // the Names captured by its callable. Move that Core-authored callable
+        // into one shared immutable owner instead.
+        const auto workCurrent = std::make_shared<const std::function<bool()>>(
+            std::move(workFence.current));
+        std::function<bool()> current = [workCurrent, streamDeadline] {
+            return (*workCurrent)() &&
                 (!streamDeadline || *streamDeadline > nowMilliseconds());
         };
         assignment.workDeadline = workFence.deadline;
@@ -14625,7 +14623,8 @@ namespace ndn_service_framework
                 throw std::invalid_argument("immutable exact Data original wire conflict");
         }
         for (const auto& object : objects) {
-            auto existing = m_IMS.find(object.first);
+            std::shared_ptr<const ndn::Data> existing =
+                requestedContent.empty() ? nullptr : m_IMS.find(object.first);
             const auto [retained, index] = findRetainedExactPacket(object.first);
             if (retained) {
                 auto original = std::make_shared<ndn::Data>(
@@ -14713,7 +14712,7 @@ namespace ndn_service_framework
         toSend.reserve(prepared.size());
         for (const auto& item : prepared) {
             runWithLocalWorkObserver(workObserver, "core-tensor-pending-satisfy", [&] {
-                collectPendingImsInterestsLocked(*item.data, false, false, toSend);
+                collectPendingImsInterestsLocked(*item.data, false, false, toSend, item.data);
             });
             NDN_LOG_DEBUG("NDNSF_DI_EXACT_DATA_PUBLISHED"
                           << " requestId=" << requestId.toUri()
@@ -14769,8 +14768,9 @@ namespace ndn_service_framework
         std::unique_lock<std::mutex> immutableLock(_cache_mutex);
         std::map<ndn::Name, const ndn::Data*> expected;
         for (const auto& packet : originals) {
-            if (!packet || !identity.isPrefixOf(packet->getName()) ||
-                !validator->isProducerSignerAuthorized(*packet, identity))
+            if (!packet || !identity.isPrefixOf(packet->getName()))
+                throw std::invalid_argument("exact original Producer mismatch");
+            if (!validator->isProducerSignerAuthorized(*packet, identity))
                 throw std::invalid_argument("exact original Producer mismatch");
             if (!expected.emplace(packet->getName(), packet.get()).second)
                 throw std::invalid_argument("duplicate exact original replay Name");
@@ -14803,7 +14803,7 @@ namespace ndn_service_framework
         std::vector<std::shared_ptr<const ndn::Data>> toSend;
         toSend.reserve(originals.size());
         for (const auto& packet : originals) {
-            collectPendingImsInterestsLocked(*packet, false, false, toSend);
+            collectPendingImsInterestsLocked(*packet, false, false, toSend, packet);
         }
         enqueueDataOnFace(m_face, toSend);
         if (metrics) {
@@ -15122,11 +15122,17 @@ namespace ndn_service_framework
             }
             return rejected();
         }
-        std::set<ndn::Name> uniqueNames;
-        const bool invalidNames = dataNames.empty() || std::any_of(
-            dataNames.begin(), dataNames.end(), [&uniqueNames](const ndn::Name& name) {
-                return name.empty() || !uniqueNames.insert(name).second;
-            });
+        bool invalidNames = dataNames.empty();
+        if (!invalidNames && dataNames.size() == 1) {
+            invalidNames = dataNames.front().empty();
+        }
+        else if (!invalidNames) {
+            std::set<ndn::Name> uniqueNames;
+            invalidNames = std::any_of(
+                dataNames.begin(), dataNames.end(), [&uniqueNames](const ndn::Name& name) {
+                    return name.empty() || !uniqueNames.insert(name).second;
+                });
+        }
         const bool invalidBootstrap = hybridKeyBootstrap &&
             (dataNames.size() != 1 || !retainOriginalWire || recoverMissing ||
              phase != ExactDataFetchPhase::Published ||
@@ -15157,10 +15163,18 @@ namespace ndn_service_framework
             }
             return rejected();
         }
-        // Async slot callbacks outlive this call. Share one immutable owned
-        // name list across them rather than copying the full batch into every
-        // per-slot closure (which makes setup quadratic in the batch size).
-        auto ownedDataNames = std::make_shared<const std::vector<ndn::Name>>(dataNames);
+        // Async slot callbacks outlive this call. Share one immutable owner
+        // for the request names and schedule fields rather than copying the
+        // full batch and every string into each per-slot closure.
+        struct ExactRequestOwner
+        {
+            std::vector<ndn::Name> dataNames;
+            ndn::Name expectedProducer;
+            ndn::Name requestId;
+            std::string keyScope;
+        };
+        const auto ownedRequest = std::make_shared<const ExactRequestOwner>(
+            ExactRequestOwner{dataNames, expectedProducer, requestId, keyScope});
 
         struct ManifestProgress
         {
@@ -15245,10 +15259,14 @@ namespace ndn_service_framework
             std::size_t peakInFlight = 0;
             std::optional<ExactClock::time_point> readySince;
             detail::ExactDataCongestionWindow congestion;
-            std::deque<std::size_t> retryQueue;
-            std::deque<ReadyRecovery> readyRecoverySlots;
+            std::optional<std::deque<std::size_t>> retryQueue;
+            std::optional<std::deque<ReadyRecovery>> readyRecoverySlots;
             std::size_t queuedSnapshotSlots = 0;
             bool recoveryActive = false;
+            bool hasReadyRecovery() const noexcept
+            {
+                return readyRecoverySlots && !readyRecoverySlots->empty();
+            }
             std::string error;
             std::chrono::steady_clock::time_point deadline;
             CollaborationTransferMetrics metrics;
@@ -15391,9 +15409,9 @@ namespace ndn_service_framework
                 if (state->completed.load()) return;
                 while (state->activeSlots < state->congestion.size()) {
                     std::size_t index;
-                    if (!state->retryQueue.empty()) {
-                        index = state->retryQueue.front();
-                        state->retryQueue.pop_front();
+                    if (state->retryQueue && !state->retryQueue->empty()) {
+                        index = state->retryQueue->front();
+                        state->retryQueue->pop_front();
                         state->slots[index].retryQueued = false;
                         if (state->slots[index].completed.load() ||
                             state->slots[index].networkCompleted.load()) continue;
@@ -15452,12 +15470,22 @@ namespace ndn_service_framework
                 return true;
             };
         }
-        auto advanceRecovery = std::make_shared<std::function<void()>>();
-        std::weak_ptr<std::function<void()>> weakAdvanceRecovery = advanceRecovery;
-        auto finishSlot = [this, state, reportFirstRead, cancelPending, weakOperation,
-                           weakAdvanceRecovery, localWorkObserver, requestId, keyScope,
-                           ownedDataNames, recoverMissing, recoveryReady, shouldCancel,
-                           firstName = dataNames.front(), onReady, refill, capacity]
+        // Recovery is optional: allocate its retry chain only when a repair
+        // callback was supplied. The empty weak handle is safe because
+        // ordinary reads never start recovery.
+        std::shared_ptr<std::function<void()>> advanceRecovery;
+        std::weak_ptr<std::function<void()>> weakAdvanceRecovery;
+        if (recoverMissing) {
+            advanceRecovery = std::make_shared<std::function<void()>>();
+            weakAdvanceRecovery = advanceRecovery;
+        }
+        // The body captures the operation's names, observer and callbacks.
+        // Share one immutable instance so every per-slot/per-dispatch copy
+        // below copies only the small owner handle.
+        auto finishSlotImpl = [this, state, reportFirstRead, cancelPending, weakOperation,
+                           weakAdvanceRecovery, localWorkObserver, ownedRequest,
+                           recoverMissing, recoveryReady, shouldCancel, onReady, refill,
+                           capacity]
                       (std::size_t index, ndn::Buffer content, std::string error) {
             if (state->manifest && error.empty() &&
                 (ExactClock::now() >= state->deadline || (shouldCancel && shouldCancel()))) {
@@ -15475,8 +15503,8 @@ namespace ndn_service_framework
             bool startRecovery = false;
             std::function<void()> retryRecovery;
             const auto recoveryRecord = [&]() -> CollaborationRecoveryMetric* {
-                if (index >= ownedDataNames->size()) return nullptr;
-                const auto name = (*ownedDataNames)[index].toUri();
+                if (index >= ownedRequest->dataNames.size()) return nullptr;
+                const auto name = ownedRequest->dataNames[index].toUri();
                 const auto it = std::find_if(state->metrics.recovery.begin(),
                     state->metrics.recovery.end(), [&name](const auto& record) {
                         return record.objectName == name;
@@ -15541,7 +15569,7 @@ namespace ndn_service_framework
                             ++state->metrics.fecRejectedRepairs;
                         completed = state->remaining == 0;
                         startRecovery = !completed &&
-                            (state->networkRemaining == 0 || !state->readyRecoverySlots.empty());
+                            (state->networkRemaining == 0 || state->hasReadyRecovery());
                     }
                     else if (recoveryMayRetry && slot.retryAfterRecovery) {
                         if (auto* record = recoveryRecord())
@@ -15567,7 +15595,7 @@ namespace ndn_service_framework
                         if (slot.creditHeld) --state->activeSlots;
                         slot.creditHeld = false;
                         startRecovery = state->networkRemaining == 0 ||
-                                        !state->readyRecoverySlots.empty();
+                                        state->hasReadyRecovery();
                     }
                     else {
                         if (auto* record = recoveryRecord()) {
@@ -15673,10 +15701,13 @@ namespace ndn_service_framework
                                         snapshotSlots.size() <= state->slots.size() - state->queuedSnapshotSlots;
                                     if (!validSnapshot)
                                         throw std::invalid_argument("invalid recovery group snapshot");
+                                    const auto snapshotCount = snapshotSlots.size();
+                                    if (!state->readyRecoverySlots)
+                                        state->readyRecoverySlots.emplace();
+                                    state->readyRecoverySlots->push_back(
+                                        {ready->first, ready->second, std::move(snapshotSlots)});
                                     missing.recoveryQueued = true;
-                                    state->queuedSnapshotSlots += snapshotSlots.size();
-                                    state->readyRecoverySlots.push_back({ready->first, ready->second,
-                                                                       std::move(snapshotSlots)});
+                                    state->queuedSnapshotSlots += snapshotCount;
                                 }
                             }
                         }
@@ -15686,7 +15717,7 @@ namespace ndn_service_framework
                         }
                     }
                     startRecovery = !completed &&
-                        (state->networkRemaining == 0 || !state->readyRecoverySlots.empty());
+                        (state->networkRemaining == 0 || state->hasReadyRecovery());
                 }
                 if (completed) {
                     const auto* manifest = state->manifest.get();
@@ -15708,7 +15739,7 @@ namespace ndn_service_framework
                             result->contents.push_back(std::move(state->content[i]));
                         }
                         state->content.clear();
-                        state->readyRecoverySlots.clear();
+                        state->readyRecoverySlots.reset();
                         state->queuedSnapshotSlots = 0;
                         auto& metrics = state->metrics;
                         metrics.transportPayloadBytes = payloadBytes;
@@ -15737,12 +15768,12 @@ namespace ndn_service_framework
                             state->error.find("expired") != std::string::npos)
                             state->metrics.deadlineExpired = 1;
                         state->content.clear();
-                        state->readyRecoverySlots.clear();
+                        state->readyRecoverySlots.reset();
                         state->queuedSnapshotSlots = 0;
                         NDN_LOG_ERROR("Exact collaboration fetch failed"
-                                      << " requestId=" << requestId.toUri()
-                                      << " keyScope=" << keyScope
-                                      << " dataName=" << firstName.toUri()
+                                      << " requestId=" << ownedRequest->requestId.toUri()
+                                      << " keyScope=" << ownedRequest->keyScope
+                                      << " dataName=" << ownedRequest->dataNames.front().toUri()
                                       << " attempts=" << state->totalInterests()
                                       << " error=" << (state->error.empty() ? "empty Data" : state->error));
                     }
@@ -15754,7 +15785,7 @@ namespace ndn_service_framework
                         }
                     }
                     pending.reserve(state->slots.size());
-                    state->retryQueue.clear();
+                    state->retryQueue.reset();
                     for (auto& member : state->slots) {
                         pending.push_back(std::move(member.pendingInterest));
                     }
@@ -15803,7 +15834,7 @@ namespace ndn_service_framework
                     }
                 }
                 else (*refill)();
-                if (startRecovery) {
+                if (startRecovery && !weakAdvanceRecovery.expired()) {
                     try {
                         boost::asio::post(m_face.getIoContext(), [weakAdvanceRecovery] {
                             if (const auto recover = weakAdvanceRecovery.lock()) (*recover)();
@@ -15820,7 +15851,7 @@ namespace ndn_service_framework
                                      "core-exact-data-slot-finalize", finalize);
             if (completed && controlTimingEnvEnabled()) {
                 NDN_LOG_WARN("NDNSF_EXACT_DATA_WINDOW name="
-                    << firstName.toUri(ndn::name::UriFormat::CANONICAL)
+                    << ownedRequest->dataNames.front().toUri(ndn::name::UriFormat::CANONICAL)
                     << " initial=" << state->initialWindowSize
                     << " limit=" << capacity
                     << " peak_inflight=" << state->peakInFlight
@@ -15863,405 +15894,425 @@ namespace ndn_service_framework
                 if (const auto owner = weakOperation.lock()) owner->markReadable();
             }
         };
-        *advanceRecovery = [this, state, ownedDataNames, recoverMissing,
-                            inBandRecovery = static_cast<bool>(recoveryReady),
-                            shouldCancel, finishSlot, cancelPending] {
-            std::size_t index = state->slots.size();
-            std::optional<std::size_t> repairIndex;
-            ndn::ScopedPendingInterestHandle pending;
-            std::vector<std::size_t> snapshotSlots;
-            std::vector<ndn::Buffer> originals;
-            {
-                std::lock_guard<std::mutex> lock(state->mutex);
-                if (state->completed.load() || state->recoveryActive) return;
-                while (!state->readyRecoverySlots.empty()) {
-                    auto candidate = std::move(state->readyRecoverySlots.front());
-                    state->readyRecoverySlots.pop_front();
-                    state->queuedSnapshotSlots -= candidate.snapshotSlots.size();
-                    auto& slot = state->slots[candidate.sourceSlot];
-                    slot.recoveryQueued = false;
-                    if (slot.completed.load() || slot.recoveryAttempted.load()) continue;
-                    index = candidate.sourceSlot;
-                    repairIndex = candidate.repairSlot;
-                    snapshotSlots = std::move(candidate.snapshotSlots);
-                    if (!slot.networkCompleted.exchange(true)) --state->networkRemaining;
-                    slot.networkExhausted = true;
-                    slot.recoveryTrigger = "in-band-ready";
-                    pending = std::move(slot.pendingInterest);
-                    break;
+        const auto finishSlot =
+            [finishSlotOwner = std::make_shared<const decltype(finishSlotImpl)>(
+                 std::move(finishSlotImpl))]
+            (std::size_t index, ndn::Buffer content, std::string error) {
+            (*finishSlotOwner)(index, std::move(content), std::move(error));
+        };
+        if (recoverMissing) {
+            *advanceRecovery = [this, state, ownedRequest, recoverMissing,
+                                inBandRecovery = static_cast<bool>(recoveryReady),
+                                shouldCancel, finishSlot, cancelPending] {
+                std::size_t index = state->slots.size();
+                std::optional<std::size_t> repairIndex;
+                ndn::ScopedPendingInterestHandle pending;
+                std::vector<std::size_t> snapshotSlots;
+                std::vector<ndn::Buffer> originals;
+                {
+                    std::lock_guard<std::mutex> lock(state->mutex);
+                    if (state->completed.load() || state->recoveryActive) return;
+                    while (state->hasReadyRecovery()) {
+                        auto candidate = std::move(state->readyRecoverySlots->front());
+                        state->readyRecoverySlots->pop_front();
+                        state->queuedSnapshotSlots -= candidate.snapshotSlots.size();
+                        auto& slot = state->slots[candidate.sourceSlot];
+                        slot.recoveryQueued = false;
+                        if (slot.completed.load() || slot.recoveryAttempted.load()) continue;
+                        index = candidate.sourceSlot;
+                        repairIndex = candidate.repairSlot;
+                        snapshotSlots = std::move(candidate.snapshotSlots);
+                        if (!slot.networkCompleted.exchange(true)) --state->networkRemaining;
+                        slot.networkExhausted = true;
+                        slot.recoveryTrigger = "in-band-ready";
+                        pending = std::move(slot.pendingInterest);
+                        break;
+                    }
+                    if (index == state->slots.size()) {
+                        if (state->networkRemaining != 0) return;
+                        for (std::size_t i = 0; !inBandRecovery && i < state->slots.size(); ++i) {
+                            const auto& slot = state->slots[i];
+                            if (!slot.optional && slot.networkExhausted && !slot.completed.load() &&
+                                !slot.recoveryAttempted) {
+                                index = i;
+                                break;
+                            }
+                        }
+                    }
+                    if (index != state->slots.size()) {
+                            auto& slot = state->slots[index];
+                            slot.recoveryAttempted = true;
+                            slot.recoveryFailurePending = true;
+                            state->recoveryActive = true;
+                            if (repairIndex) {
+                                originals.resize(state->content.size());
+                                for (const auto member : snapshotSlots)
+                                    originals[member] = state->content[member];
+                            }
+                            else originals = state->content;
+                            ++state->metrics.fecRecoveryAttempts;
+                            CollaborationRecoveryMetric record;
+                            record.objectName = ownedRequest->dataNames[index].toUri();
+                            if (repairIndex)
+                                record.groupName = ownedRequest->dataNames[*repairIndex].toUri();
+                            record.trigger = slot.recoveryTrigger.empty() ?
+                                "exact-retry" : slot.recoveryTrigger;
+                            record.missingPackets = repairIndex ? 1 : 0;
+                            if (!repairIndex) {
+                                for (std::size_t i = 0; i < originals.size(); ++i)
+                                    if (!state->slots[i].optional && originals[i].empty())
+                                        ++record.missingPackets;
+                            }
+                            const auto attempts = slot.attempts.load(std::memory_order_relaxed);
+                            record.originalRetriesBeforeRecovery = attempts > 0 ? attempts - 1 : 0;
+                            state->metrics.recovery.push_back(std::move(record));
+                            std::size_t copiedBytes = 0;
+                            for (const auto& wire : originals) copiedBytes += wire.size();
+                            state->recordPeakRetained(
+                                state->retainedWireBytes.load(std::memory_order_relaxed) + copiedBytes +
+                                originals.size() * sizeof(ndn::Buffer) +
+                                state->queuedSnapshotSlots * sizeof(std::size_t));
+                    }
+                    if (index == state->slots.size()) {
+                        if (state->remaining == 0) return;
+                        state->error = "exact Data recovery did not complete every slot";
+                    }
                 }
+                cancelPending(std::move(pending));
                 if (index == state->slots.size()) {
-                    if (state->networkRemaining != 0) return;
-                    for (std::size_t i = 0; !inBandRecovery && i < state->slots.size(); ++i) {
-                        const auto& slot = state->slots[i];
-                        if (!slot.optional && slot.networkExhausted && !slot.completed.load() &&
-                            !slot.recoveryAttempted) {
-                            index = i;
-                            break;
-                        }
-                    }
+                    finishSlot(index, {}, "exact Data recovery did not complete every slot");
+                    return;
                 }
-                if (index != state->slots.size()) {
-                        auto& slot = state->slots[index];
-                        slot.recoveryAttempted = true;
-                        slot.recoveryFailurePending = true;
-                        state->recoveryActive = true;
-                        if (repairIndex) {
-                            originals.resize(state->content.size());
-                            for (const auto member : snapshotSlots)
-                                originals[member] = state->content[member];
+                auto recoveryWork = [this, state, ownedRequest, recoverMissing,
+                                     shouldCancel, finishSlot, index, repairIndex,
+                                     originals = std::move(originals)]() mutable {
+                    const auto& dataName = ownedRequest->dataNames[index];
+                    std::optional<ndn::Buffer> recovered;
+                    std::string error;
+                    try {
+                        if (shouldCancel && shouldCancel()) {
+                            error = "cancelled during exact Data recovery";
                         }
-                        else originals = state->content;
-                        ++state->metrics.fecRecoveryAttempts;
-                        CollaborationRecoveryMetric record;
-                        record.objectName = (*ownedDataNames)[index].toUri();
-                        if (repairIndex)
-                            record.groupName = (*ownedDataNames)[*repairIndex].toUri();
-                        record.trigger = slot.recoveryTrigger.empty() ?
-                            "exact-retry" : slot.recoveryTrigger;
-                        record.missingPackets = repairIndex ? 1 : 0;
-                        if (!repairIndex) {
-                            for (std::size_t i = 0; i < originals.size(); ++i)
-                                if (!state->slots[i].optional && originals[i].empty())
-                                    ++record.missingPackets;
+                        else if (std::chrono::steady_clock::now() >= state->deadline) {
+                            error = "expired during exact Data recovery";
                         }
-                        const auto attempts = slot.attempts.load(std::memory_order_relaxed);
-                        record.originalRetriesBeforeRecovery = attempts > 0 ? attempts - 1 : 0;
-                        state->metrics.recovery.push_back(std::move(record));
-                        std::size_t copiedBytes = 0;
-                        for (const auto& wire : originals) copiedBytes += wire.size();
-                        state->recordPeakRetained(
-                            state->retainedWireBytes.load(std::memory_order_relaxed) + copiedBytes +
-                            originals.size() * sizeof(ndn::Buffer) +
-                            state->queuedSnapshotSlots * sizeof(std::size_t));
-                }
-                if (index == state->slots.size()) {
-                    if (state->remaining == 0) return;
-                    state->error = "exact Data recovery did not complete every slot";
-                }
-            }
-            cancelPending(std::move(pending));
-            if (index == state->slots.size()) {
-                finishSlot(index, {}, "exact Data recovery did not complete every slot");
-                return;
-            }
-            const auto dataName = (*ownedDataNames)[index];
-            auto recoveryWork = [this, state, ownedDataNames, recoverMissing,
-                                 shouldCancel, finishSlot, index, dataName, repairIndex,
-                                 originals = std::move(originals)]() mutable {
-                std::optional<ndn::Buffer> recovered;
-                std::string error;
-                try {
-                    if (shouldCancel && shouldCancel()) {
-                        error = "cancelled during exact Data recovery";
-                    }
-                    else if (std::chrono::steady_clock::now() >= state->deadline) {
-                        error = "expired during exact Data recovery";
-                    }
-                    else {
-                        recovered = recoverMissing(dataName, *ownedDataNames, originals);
-                        if (recovered && repairIndex && *repairIndex < originals.size() &&
-                            !originals[*repairIndex].empty()) {
-                            const auto objectName = dataName.toUri();
-                            const auto repairDataName =
-                                (*ownedDataNames)[*repairIndex].toUri();
-                            const auto repairDigest =
-                                sha256DigestString(originals[*repairIndex]);
-                            std::lock_guard<std::mutex> lock(state->mutex);
-                            const auto record = std::find_if(
-                                state->metrics.recovery.begin(),
-                                state->metrics.recovery.end(),
-                                [&objectName](const auto& item) {
-                                    return item.objectName == objectName;
-                                });
-                            if (record != state->metrics.recovery.end()) {
-                                record->repairDataName = repairDataName;
-                                record->repairWireSha256 = repairDigest;
+                        else {
+                            recovered = recoverMissing(
+                                dataName, ownedRequest->dataNames, originals);
+                            if (recovered && repairIndex && *repairIndex < originals.size() &&
+                                !originals[*repairIndex].empty()) {
+                                const auto objectName = dataName.toUri();
+                                const auto repairDataName =
+                                    ownedRequest->dataNames[*repairIndex].toUri();
+                                const auto repairDigest =
+                                    sha256DigestString(originals[*repairIndex]);
+                                std::lock_guard<std::mutex> lock(state->mutex);
+                                const auto record = std::find_if(
+                                    state->metrics.recovery.begin(),
+                                    state->metrics.recovery.end(),
+                                    [&objectName](const auto& item) {
+                                        return item.objectName == objectName;
+                                    });
+                                if (record != state->metrics.recovery.end()) {
+                                    record->repairDataName = repairDataName;
+                                    record->repairWireSha256 = repairDigest;
+                                }
+                            }
+                            std::size_t copiedBytes = 0;
+                            for (const auto& wire : originals) copiedBytes += wire.size();
+                            state->recordPeakRetained(
+                                state->retainedWireBytes.load(std::memory_order_relaxed) +
+                                copiedBytes + (recovered ? recovered->size() : 0));
+                            if (!recovered || recovered->empty() ||
+                                recovered->size() > state->maxRetainedWireBytes) {
+                                error = "exact Data recovery could not reconstruct " +
+                                    dataName.toUri();
                             }
                         }
-                        std::size_t copiedBytes = 0;
-                        for (const auto& wire : originals) copiedBytes += wire.size();
-                        state->recordPeakRetained(
-                            state->retainedWireBytes.load(std::memory_order_relaxed) +
-                            copiedBytes + (recovered ? recovered->size() : 0));
-                        if (!recovered || recovered->empty() ||
-                            recovered->size() > state->maxRetainedWireBytes) {
-                            error = "exact Data recovery could not reconstruct " +
-                                dataName.toUri();
-                        }
                     }
-                }
-                catch (const std::exception& e) {
-                    error = std::string("exact Data recovery failed: ") + e.what();
-                }
-                catch (...) {
-                    error = "exact Data recovery failed";
-                }
-                try {
-                    boost::asio::post(m_face.getIoContext(),
-                        [this, state, shouldCancel, finishSlot, index, dataName,
-                         recovered = std::move(recovered), error = std::move(error)]() mutable {
-                            if (state->completed.load() ||
-                                state->slots[index].completed.load()) return;
-                            if (shouldCancel && shouldCancel()) {
-                                finishSlot(index, {}, "cancelled during exact Data recovery");
-                                return;
-                            }
-                            if (std::chrono::steady_clock::now() >= state->deadline) {
-                                finishSlot(index, {}, "expired during exact Data recovery");
-                                return;
-                            }
-                            if (!error.empty()) {
-                                finishSlot(index, {}, std::move(error));
-                                return;
-                            }
-                            try {
-                                ndn::Data candidate(ndn::Block(ndn::span<const uint8_t>(
-                                    recovered->data(), recovered->size())));
-                                if (candidate.getName() != dataName) {
-                                    finishSlot(index, {},
-                                        "recovered exact Data name mismatch for " +
-                                        dataName.toUri());
+                    catch (const std::exception& e) {
+                        error = std::string("exact Data recovery failed: ") + e.what();
+                    }
+                    catch (...) {
+                        error = "exact Data recovery failed";
+                    }
+                    try {
+                        boost::asio::post(m_face.getIoContext(),
+                            [this, state, ownedRequest, shouldCancel, finishSlot, index,
+                             recovered = std::move(recovered), error = std::move(error)]() mutable {
+                                const auto& dataName = ownedRequest->dataNames[index];
+                                if (state->completed.load() ||
+                                    state->slots[index].completed.load()) return;
+                                if (shouldCancel && shouldCancel()) {
+                                    finishSlot(index, {}, "cancelled during exact Data recovery");
                                     return;
                                 }
-                                const auto parsedWire = candidate.wireEncode();
-                                if (parsedWire.size() != recovered->size() ||
-                                    !std::equal(parsedWire.begin(), parsedWire.end(),
-                                                recovered->begin())) {
-                                    finishSlot(index, {},
-                                        "recovered exact Data wire was not a single canonical packet for " +
-                                        dataName.toUri());
+                                if (std::chrono::steady_clock::now() >= state->deadline) {
+                                    finishSlot(index, {}, "expired during exact Data recovery");
                                     return;
                                 }
-                                std::function<void(const ndn::Data&)> validate;
-                                {
-                                    std::lock_guard<std::mutex> lock(state->mutex);
-                                    if (state->completed.load() ||
-                                        state->slots[index].completed.load()) return;
-                                    validate = state->slots[index].validateRecovered;
-                                }
-                                if (!validate) {
-                                    finishSlot(index, {},
-                                        "recovered exact Data validator unavailable for " +
-                                        dataName.toUri());
+                                if (!error.empty()) {
+                                    finishSlot(index, {}, std::move(error));
                                     return;
                                 }
-                                validate(candidate);
-                            }
-                            catch (const std::exception& e) {
-                                finishSlot(index, {},
-                                    std::string("exact Data recovery failed: ") + e.what());
-                            }
-                            catch (...) {
-                                finishSlot(index, {}, "exact Data recovery failed");
-                            }
-                        });
-                }
-                catch (...) {
-                    finishSlot(index, {}, "exact Data recovery completion dispatch failed");
+                                try {
+                                    ndn::Data candidate(ndn::Block(ndn::span<const uint8_t>(
+                                        recovered->data(), recovered->size())));
+                                    if (candidate.getName() != dataName) {
+                                        finishSlot(index, {},
+                                            "recovered exact Data name mismatch for " +
+                                            dataName.toUri());
+                                        return;
+                                    }
+                                    const auto parsedWire = candidate.wireEncode();
+                                    if (parsedWire.size() != recovered->size() ||
+                                        !std::equal(parsedWire.begin(), parsedWire.end(),
+                                                    recovered->begin())) {
+                                        finishSlot(index, {},
+                                            "recovered exact Data wire was not a single canonical packet for " +
+                                            dataName.toUri());
+                                        return;
+                                    }
+                                    std::function<void(const ndn::Data&)> validate;
+                                    {
+                                        std::lock_guard<std::mutex> lock(state->mutex);
+                                        if (state->completed.load() ||
+                                            state->slots[index].completed.load()) return;
+                                        validate = state->slots[index].validateRecovered;
+                                    }
+                                    if (!validate) {
+                                        finishSlot(index, {},
+                                            "recovered exact Data validator unavailable for " +
+                                            dataName.toUri());
+                                        return;
+                                    }
+                                    validate(candidate);
+                                }
+                                catch (const std::exception& e) {
+                                    finishSlot(index, {},
+                                        std::string("exact Data recovery failed: ") + e.what());
+                                }
+                                catch (...) {
+                                    finishSlot(index, {}, "exact Data recovery failed");
+                                }
+                            });
+                    }
+                    catch (...) {
+                        finishSlot(index, {}, "exact Data recovery completion dispatch failed");
+                    }
+                };
+                if (!m_fetchPool.post(std::move(recoveryWork))) {
+                    finishSlot(index, {}, "exact Data recovery worker overloaded");
                 }
             };
-            if (!m_fetchPool.post(std::move(recoveryWork))) {
-                finishSlot(index, {}, "exact Data recovery worker overloaded");
-            }
-        };
-        operation->recovery = advanceRecovery;
+            operation->recovery = advanceRecovery;
+        }
         // The returned operation owns callbacks until completion/cancellation.
         // Individual callbacks borrow the fixed slots through shared state.
         auto& expressions = operation->expressions;
         expressions.reserve(dataNames.size());
         operation->retries.reserve(dataNames.size());
         for (std::size_t index = 0; index < dataNames.size(); ++index) {
-            const auto dataName = dataNames[index];
             const auto slotPhase = state->manifest && index != 0
                 ? ExactDataFetchPhase::Published : phase;
             auto* slot = &state->slots[index];
             const bool inBandRecovery = static_cast<bool>(recoveryReady);
-            const auto finishRecovered = [finishSlot, index](ndn::Buffer content, std::string error) {
-                finishSlot(index, std::move(content), std::move(error));
-            };
             auto finish = [finishSlot, index, slot, inBandRecovery]
                           (ndn::Buffer content, std::string error) {
                 if (inBandRecovery && slot->recoveryFailurePending.load()) return;
                 finishSlot(index, std::move(content), std::move(error));
             };
-            const auto dataValidator = validator;
-            slot->validateRecovered = [this, state, slot, finish = finishRecovered, dataName,
-                expectedProducer, requestId, keyScope, onValidatedData,
-                localWorkObserver, retainOriginalWire, signatureRejected,
-                shouldCancel, dataValidator](const ndn::Data& candidate) {
-                if (!dataValidator) {
-                    finish({}, "configured Data validator unavailable for recovered " +
-                               dataName.toUri());
-                    return;
-                }
-                auto onValidated = [state, slot, finish, dataName,
-                    expectedProducer, requestId, keyScope, onValidatedData,
-                    localWorkObserver, retainOriginalWire, signatureRejected,
-                    shouldCancel](const ndn::Data& validated) {
-                    if (state->completed.load() || slot->completed.load()) return;
-                    ndn::Buffer content;
-                    std::string error;
-                    auto admit = [&] {
+            if (recoverMissing) {
+                const auto finishRecovered = [finishSlot, index](ndn::Buffer content,
+                                                                  std::string error) {
+                    finishSlot(index, std::move(content), std::move(error));
+                };
+                const auto dataValidator = validator;
+                slot->validateRecovered = [this, state, slot, finish = finishRecovered,
+                    ownedRequest, index, onValidatedData, localWorkObserver,
+                    retainOriginalWire, signatureRejected, shouldCancel,
+                    dataValidator](const ndn::Data& candidate) {
+                    const auto& dataName = ownedRequest->dataNames[index];
+                    if (!dataValidator) {
+                        finish({}, "configured Data validator unavailable for recovered " +
+                                   dataName.toUri());
+                        return;
+                    }
+                    auto onValidated = [state, slot, finish, ownedRequest, index,
+                        onValidatedData, localWorkObserver, retainOriginalWire,
+                        signatureRejected, shouldCancel](const ndn::Data& validated) {
+                        const auto& dataName = ownedRequest->dataNames[index];
+                        const auto& expectedProducer = ownedRequest->expectedProducer;
+                        const auto& requestId = ownedRequest->requestId;
+                        const auto& keyScope = ownedRequest->keyScope;
                         if (state->completed.load() || slot->completed.load()) return;
-                        if (validated.getName() != dataName ||
-                            !isSignedByIdentity(validated, expectedProducer)) {
-                            if (signatureRejected) signatureRejected->store(true);
-                            error = "recovered exact Data signer mismatch for " +
-                                dataName.toUri();
-                            return;
-                        }
-                        if (!shouldCancel) {
-                            error = "recovered exact Data current authorization fence unavailable for " +
-                                dataName.toUri();
-                            return;
-                        }
-                        bool currentExecutionAuthorizationRevalidated = false;
-                        try {
-                            if (shouldCancel()) {
-                                error = "recovered exact Data current authorization fence rejected for " +
+                        ndn::Buffer content;
+                        std::string error;
+                        auto admit = [&] {
+                            if (state->completed.load() || slot->completed.load()) return;
+                            if (validated.getName() != dataName ||
+                                !isSignedByIdentity(validated, expectedProducer)) {
+                                if (signatureRejected) signatureRejected->store(true);
+                                error = "recovered exact Data signer mismatch for " +
                                     dataName.toUri();
                                 return;
                             }
-                            currentExecutionAuthorizationRevalidated = true;
-                        }
-                        catch (...) {
-                            error = "recovered exact Data current authorization fence failed for " +
-                                dataName.toUri();
-                            return;
-                        }
-                        if (std::chrono::steady_clock::now() >= state->deadline) {
-                            error = "recovered exact Data exceeded current deadline for " +
-                                dataName.toUri();
-                            return;
-                        }
-                        if (onValidatedData) {
+                            if (!shouldCancel) {
+                                error = "recovered exact Data current authorization fence unavailable for " +
+                                    dataName.toUri();
+                                return;
+                            }
+                            bool currentExecutionAuthorizationRevalidated = false;
                             try {
-                                if (!onValidatedData()) {
-                                    error = "exact Data progress rejected for " +
+                                if (shouldCancel()) {
+                                    error = "recovered exact Data current authorization fence rejected for " +
+                                        dataName.toUri();
+                                    return;
+                                }
+                                currentExecutionAuthorizationRevalidated = true;
+                            }
+                            catch (...) {
+                                error = "recovered exact Data current authorization fence failed for " +
+                                    dataName.toUri();
+                                return;
+                            }
+                            if (std::chrono::steady_clock::now() >= state->deadline) {
+                                error = "recovered exact Data exceeded current deadline for " +
+                                    dataName.toUri();
+                                return;
+                            }
+                            if (onValidatedData) {
+                                try {
+                                    if (!onValidatedData()) {
+                                        error = "exact Data progress rejected for " +
+                                            dataName.toUri();
+                                        return;
+                                    }
+                                }
+                                catch (...) {
+                                    error = "exact Data progress callback failed for " +
                                         dataName.toUri();
                                     return;
                                 }
                             }
-                            catch (...) {
-                                error = "exact Data progress callback failed for " +
-                                    dataName.toUri();
-                                return;
+                            const auto& wire = retainOriginalWire
+                                ? validated.wireEncode() : validated.getContent();
+                            if (retainOriginalWire) {
+                                const auto used = state->retainedWireBytes.fetch_add(wire.size());
+                                if (used > state->maxRetainedWireBytes ||
+                                    wire.size() > state->maxRetainedWireBytes - used) {
+                                    error = "recovered exact Data retained-byte limit exceeded for " +
+                                        dataName.toUri();
+                                    return;
+                                }
+                                state->recordPeakRetained(used + wire.size());
                             }
-                        }
-                        const auto& wire = retainOriginalWire
-                            ? validated.wireEncode() : validated.getContent();
-                        if (retainOriginalWire) {
-                            const auto used = state->retainedWireBytes.fetch_add(wire.size());
-                            if (used > state->maxRetainedWireBytes ||
-                                wire.size() > state->maxRetainedWireBytes - used) {
-                                error = "recovered exact Data retained-byte limit exceeded for " +
-                                    dataName.toUri();
-                                return;
+                            content = retainOriginalWire
+                                ? ndn::Buffer(wire.begin(), wire.end())
+                                : ndn::Buffer(wire.value_begin(), wire.value_end());
+                            slot->recovered.store(true);
+                            std::string recoveryTrigger;
+                            std::string repairGroupName;
+                            std::string repairDataName;
+                            std::string repairWireSha256;
+                            std::size_t originalRetriesBeforeRecovery = 0;
+                            std::size_t missingPackets = 0;
+                            bool recoveryRecordFound = false;
+                            {
+                                std::lock_guard<std::mutex> lock(state->mutex);
+                                const auto recovery = std::find_if(
+                                    state->metrics.recovery.begin(),
+                                    state->metrics.recovery.end(),
+                                    [&dataName](const auto& record) {
+                                        return record.objectName == dataName.toUri();
+                                    });
+                                if (recovery != state->metrics.recovery.end()) {
+                                    recoveryRecordFound = true;
+                                    recoveryTrigger = recovery->trigger;
+                                    repairGroupName = recovery->groupName;
+                                    repairDataName = recovery->repairDataName;
+                                    repairWireSha256 = recovery->repairWireSha256;
+                                    originalRetriesBeforeRecovery =
+                                        recovery->originalRetriesBeforeRecovery;
+                                    missingPackets = recovery->missingPackets;
+                                }
                             }
-                            state->recordPeakRetained(used + wire.size());
-                        }
-                        content = retainOriginalWire
-                            ? ndn::Buffer(wire.begin(), wire.end())
-                            : ndn::Buffer(wire.value_begin(), wire.value_end());
-                        slot->recovered.store(true);
-                        std::string recoveryTrigger;
-                        std::string repairGroupName;
-                        std::string repairDataName;
-                        std::string repairWireSha256;
-                        std::size_t originalRetriesBeforeRecovery = 0;
-                        std::size_t missingPackets = 0;
-                        bool recoveryRecordFound = false;
-                        {
-                            std::lock_guard<std::mutex> lock(state->mutex);
-                            const auto recovery = std::find_if(
-                                state->metrics.recovery.begin(),
-                                state->metrics.recovery.end(),
-                                [&dataName](const auto& record) {
-                                    return record.objectName == dataName.toUri();
-                                });
-                            if (recovery != state->metrics.recovery.end()) {
-                                recoveryRecordFound = true;
-                                recoveryTrigger = recovery->trigger;
-                                repairGroupName = recovery->groupName;
-                                repairDataName = recovery->repairDataName;
-                                repairWireSha256 = recovery->repairWireSha256;
-                                originalRetriesBeforeRecovery =
-                                    recovery->originalRetriesBeforeRecovery;
-                                missingPackets = recovery->missingPackets;
-                            }
-                        }
-                        NDN_LOG_TRACE("[NDNSF_TRACE] role=provider event=COLLAB_DATA_RECOVERED_VALIDATED"
-                                      << " requestId=" << requestId.toUri()
-                                      << " keyScope=" << keyScope
-                                      << " dataName=" << dataName.toUri()
-                                      << " producer=" << expectedProducer.toUri()
-                                      << " bytes=" << content.size()
-                                      << " wireSha256=" << sha256DigestString(content)
-                                      << " recoveryMode=Xor"
-                                      << " recoveryRecordFound=" << (recoveryRecordFound ? "true" : "false")
-                                      << " recoveryTrigger=" << recoveryTrigger
-                                      << " repairDataName=" << repairDataName
-                                      << " repairWireSha256=" << repairWireSha256
-                                      << " missingMembers=" << missingPackets
-                                      << " originalRetriesBeforeRecovery=" << originalRetriesBeforeRecovery
-                                      << " originalDataValidatorAccepted=true"
-                                      << " currentExecutionAuthorizationRevalidated="
-                                      << (currentExecutionAuthorizationRevalidated ? "true" : "false"));
-                        if (recoveryRecordFound && !repairDataName.empty() &&
-                            !repairWireSha256.empty() && missingPackets == 1) {
-                            NDN_LOG_TRACE("[NDNSF_TRACE] role=provider event=INPUT_ADMISSION_XOR_REPAIR_ACCEPTED"
+                            NDN_LOG_TRACE("[NDNSF_TRACE] role=provider event=COLLAB_DATA_RECOVERED_VALIDATED"
                                           << " requestId=" << requestId.toUri()
+                                          << " keyScope=" << keyScope
                                           << " dataName=" << dataName.toUri()
                                           << " producer=" << expectedProducer.toUri()
-                                          << " repairGroupName=" << repairGroupName
+                                          << " bytes=" << content.size()
+                                          << " wireSha256=" << sha256DigestString(content)
+                                          << " recoveryMode=Xor"
+                                          << " recoveryRecordFound=" << (recoveryRecordFound ? "true" : "false")
+                                          << " recoveryTrigger=" << recoveryTrigger
                                           << " repairDataName=" << repairDataName
                                           << " repairWireSha256=" << repairWireSha256
-                                          << " recoveredWireSha256=" << sha256DigestString(content)
                                           << " missingMembers=" << missingPackets
-                                          << " repairMaterialAccepted=true"
-                                          << " reconstructionDigestMatched=true"
+                                          << " originalRetriesBeforeRecovery=" << originalRetriesBeforeRecovery
                                           << " originalDataValidatorAccepted=true"
-                                          << " currentExecutionAuthorizationRevalidated=true");
-                        }
+                                          << " currentExecutionAuthorizationRevalidated="
+                                          << (currentExecutionAuthorizationRevalidated ? "true" : "false"));
+                            if (recoveryRecordFound && !repairDataName.empty() &&
+                                !repairWireSha256.empty() && missingPackets == 1) {
+                                NDN_LOG_TRACE("[NDNSF_TRACE] role=provider event=INPUT_ADMISSION_XOR_REPAIR_ACCEPTED"
+                                              << " requestId=" << requestId.toUri()
+                                              << " dataName=" << dataName.toUri()
+                                              << " producer=" << expectedProducer.toUri()
+                                              << " repairGroupName=" << repairGroupName
+                                              << " repairDataName=" << repairDataName
+                                              << " repairWireSha256=" << repairWireSha256
+                                              << " recoveredWireSha256=" << sha256DigestString(content)
+                                              << " missingMembers=" << missingPackets
+                                              << " repairMaterialAccepted=true"
+                                              << " reconstructionDigestMatched=true"
+                                              << " originalDataValidatorAccepted=true"
+                                              << " currentExecutionAuthorizationRevalidated=true");
+                            }
+                        };
+                        runWithLocalWorkObserver(localWorkObserver,
+                            "core-exact-data-recovered-admission", admit);
+                        if (!error.empty() || !content.empty()) finish(std::move(content), std::move(error));
                     };
-                    runWithLocalWorkObserver(localWorkObserver,
-                        "core-exact-data-recovered-admission", admit);
-                    if (!error.empty() || !content.empty()) finish(std::move(content), std::move(error));
-                };
-                auto onRejected = [state, slot, finish, dataName,
-                    localWorkObserver, signatureRejected](const ndn::Data&,
-                        const ndn::security::ValidationError& validationError) {
-                    if (state->completed.load() || slot->completed.load()) return;
-                    if (signatureRejected) signatureRejected->store(true);
-                    std::string error;
-                    auto reject = [&] {
-                        error = "recovered exact Data signature validation failed for " +
-                            dataName.toUri() + ": " + validationError.getInfo();
+                    auto onRejected = [state, slot, finish, ownedRequest, index,
+                        localWorkObserver, signatureRejected](const ndn::Data&,
+                            const ndn::security::ValidationError& validationError) {
+                        const auto& dataName = ownedRequest->dataNames[index];
+                        if (state->completed.load() || slot->completed.load()) return;
+                        if (signatureRejected) signatureRejected->store(true);
+                        std::string error;
+                        auto reject = [&] {
+                            error = "recovered exact Data signature validation failed for " +
+                                dataName.toUri() + ": " + validationError.getInfo();
+                        };
+                        runWithLocalWorkObserver(localWorkObserver,
+                            "core-exact-data-recovered-admission", reject);
+                        finish({}, std::move(error));
                     };
-                    runWithLocalWorkObserver(localWorkObserver,
-                        "core-exact-data-recovered-admission", reject);
-                    finish({}, std::move(error));
+                    try {
+                        dataValidator->validateDataOnFace(candidate,
+                            std::move(onValidated), std::move(onRejected));
+                    }
+                    catch (const std::exception& e) {
+                        finish({}, std::string("recovered exact Data validator failed: ") + e.what());
+                    }
+                    catch (...) {
+                        finish({}, "recovered exact Data validator failed");
+                    }
                 };
-                try {
-                    dataValidator->validateDataOnFace(candidate,
-                        std::move(onValidated), std::move(onRejected));
-                }
-                catch (const std::exception& e) {
-                    finish({}, std::string("recovered exact Data validator failed: ") + e.what());
-                }
-                catch (...) {
-                    finish({}, "recovered exact Data validator failed");
-                }
-            };
+            }
             auto express = std::make_shared<std::function<void()>>();
             auto retry = std::make_shared<std::function<void(const char*, std::size_t)>>();
             std::weak_ptr<std::function<void()>> weakExpress = express;
             std::weak_ptr<std::function<void(const char*, std::size_t)>> weakRetry = retry;
             const bool recoveryEnabled = static_cast<bool>(recoverMissing) && !slot->optional;
-            *retry = [this, state, slot, finish, weakExpress, dataName, requestId, keyScope,
-                      shouldCancel, recoveryEnabled, inBandRecovery, index, refill, slotPhase](const char* reason,
-                                                     std::size_t expectedAttempt) {
+            *retry = [this, state, slot, finish, finishSlot, weakExpress, ownedRequest,
+                      shouldCancel, recoveryEnabled, inBandRecovery, index, refill, slotPhase](
+                          const char* reason, std::size_t expectedAttempt) {
+                const auto& dataName = ownedRequest->dataNames[index];
+                const auto& requestId = ownedRequest->requestId;
+                const auto& keyScope = ownedRequest->keyScope;
                 if (state->completed.load() || slot->completed.load() ||
                     slot->networkExhausted.load(std::memory_order_acquire) ||
                     slot->attempts.load(std::memory_order_relaxed) != expectedAttempt) {
@@ -16331,24 +16382,33 @@ namespace ndn_service_framework
                             std::min<size_t>(1000, 200u << std::min<size_t>(3, expectedAttempt - 1)) : 0u)
                         : 5u;
                     m_scheduler.schedule(ndn::time::milliseconds(delay),
-                        [next, state, slot, expectedAttempt, index, refill,
-                         refresh = std::string_view(reason) == "publication-refresh"] {
+                        [next, state, slot, expectedAttempt, index, refill, finishSlot,
+                         refresh =
+                             std::string_view(reason) == "publication-refresh"] {
                             // Nack and publication refresh can both queue recovery
                             // for one attempt. Only the first queued recovery may
                             // replace its pending Interest on the Face owner thread.
                             if (!state->completed.load() && !slot->completed.load() &&
                                 slot->attempts.load(std::memory_order_relaxed) == expectedAttempt) {
-                                {
+                                try {
                                     std::lock_guard<std::mutex> lock(state->mutex);
-                                    if (slot->lastClaimedRetryAttempt == expectedAttempt ||
+                                    if (state->completed.load() || slot->completed.load() ||
+                                        slot->lastClaimedRetryAttempt == expectedAttempt ||
                                         slot->retryQueued || slot->networkCompleted.load()) return;
-                                    slot->lastClaimedRetryAttempt = expectedAttempt;
                                     if (!refresh) {
+                                        if (!state->retryQueue) {
+                                            state->retryQueue.emplace();
+                                        }
+                                        state->retryQueue->push_back(index);
                                         if (slot->creditHeld) --state->activeSlots;
                                         slot->creditHeld = false;
                                         slot->retryQueued = true;
-                                        state->retryQueue.push_back(index);
                                     }
+                                    slot->lastClaimedRetryAttempt = expectedAttempt;
+                                }
+                                catch (...) {
+                                    finishSlot(index, {}, "exact Data retry enqueue failed");
+                                    return;
                                 }
                                 if (refresh) {
                                     state->readinessRenewals.fetch_add(1, std::memory_order_relaxed);
@@ -16361,13 +16421,14 @@ namespace ndn_service_framework
                         });
                 }
             };
-            *express = [this, state, slot, finish, retry, dataName, expectedProducer,
-                        requestId, keyScope, interestLifetimeMs, backsOffReadiness,
+            *express = [this, state, slot, finish, retry, ownedRequest,
+                        interestLifetimeMs, backsOffReadiness,
                         maximumRtoMs, shouldCancel,
                         reportFirstRead, observeFirstRead = static_cast<bool>(onFirstReadStarted),
                         cancelPending, slotPhase, weakRetry, onValidatedData,
                         localWorkObserver, retainOriginalWire, signatureRejected,
                         recoverMissing, hybridKeyBootstrap, inBandRecovery, index] {
+                const auto& dataName = ownedRequest->dataNames[index];
                 if (state->completed.load() || slot->completed.load()) {
                     return;
                 }
@@ -16477,10 +16538,14 @@ namespace ndn_service_framework
                 try {
                     pending = m_face.expressInterest(
                     interest,
-                    [this, state, slot, finish, dataName, expectedProducer, requestId,
-                     keyScope, onValidatedData, localWorkObserver, retainOriginalWire, signatureRejected,
-                     hybridKeyBootstrap, inBandRecovery, shouldCancel, index]
+                    [this, state, slot, finish, ownedRequest, index,
+                     onValidatedData, localWorkObserver, retainOriginalWire, signatureRejected,
+                     hybridKeyBootstrap, inBandRecovery, shouldCancel]
                     (const ndn::Interest& interest, const ndn::Data& data) {
+                        const auto& dataName = ownedRequest->dataNames[index];
+                        const auto& requestId = ownedRequest->requestId;
+                        const auto& keyScope = ownedRequest->keyScope;
+                        const auto& expectedProducer = ownedRequest->expectedProducer;
                         if (state->completed.load() || slot->completed.load() ||
                             (inBandRecovery && slot->recoveryFailurePending.load())) {
                             return;
@@ -16700,11 +16765,15 @@ namespace ndn_service_framework
                                 }
                             };
                         auto onValidatedExactData =
-                            [state, slot, dataName, expectedProducer, requestId,
-                             keyScope, onValidatedData, completeValidation,
-                             localWorkObserver, retainOriginalWire, signatureRejected,
-                             hybridKeyBootstrap, inBandRecovery, shouldCancel]
+                            [state, slot, ownedRequest, index, onValidatedData,
+                             completeValidation, localWorkObserver, retainOriginalWire,
+                             signatureRejected, hybridKeyBootstrap, inBandRecovery,
+                             shouldCancel]
                             (const ndn::Data& validated) {
+                                const auto& dataName = ownedRequest->dataNames[index];
+                                const auto& expectedProducer = ownedRequest->expectedProducer;
+                                const auto& requestId = ownedRequest->requestId;
+                                const auto& keyScope = ownedRequest->keyScope;
                                 if (state->completed.load() || slot->completed.load() ||
                                     (inBandRecovery && slot->recoveryFailurePending.load())) return;
                                 ndn::Buffer content;
@@ -16736,9 +16805,10 @@ namespace ndn_service_framework
                                         error = "strict exact Data validation exceeded deadline";
                                         return;
                                     }
+                                    const bool signerMatches =
+                                        isSignedByIdentity(validated, expectedProducer);
                                     if (!matchesReadName(dataName, validated, hybridKeyBootstrap) ||
-                                        !isSignedByIdentity(validated,
-                                                            expectedProducer)) {
+                                        !signerMatches) {
                                         if (signatureRejected && !slot->optional)
                                             signatureRejected->store(true);
                                         error = "exact Data signer mismatch for " +
@@ -16795,10 +16865,11 @@ namespace ndn_service_framework
                                                        std::move(error));
                                 }
                             };
-                        auto onRejectedExactData = [state, slot, dataName,
+                        auto onRejectedExactData = [state, slot, ownedRequest, index,
                             completeValidation, localWorkObserver, signatureRejected, inBandRecovery]
                             (const ndn::Data&,
                              const ndn::security::ValidationError& error) {
+                                const auto& dataName = ownedRequest->dataNames[index];
                                 if (state->completed.load() || slot->completed.load() ||
                                     (inBandRecovery && slot->recoveryFailurePending.load())) return;
                                 std::string reason;
@@ -16885,7 +16956,7 @@ namespace ndn_service_framework
                         // This timer is not a loss signal. The Face reports timeout
                         // if the replacement actually expires.
                         m_scheduler.schedule(ndn::time::milliseconds(readinessIntervalMs),
-                            [state, slot, weakRetry, attempt, finish, dataName] {
+                            [state, slot, weakRetry, attempt, finish, ownedRequest, index] {
                                 if (!state->completed.load() && !slot->completed.load() &&
                                     !slot->networkExhausted.load(std::memory_order_acquire) &&
                                     slot->attempts.load(std::memory_order_relaxed) == attempt) {
@@ -16895,7 +16966,7 @@ namespace ndn_service_framework
                                         }
                                         catch (...) {
                                             finish({}, "exact readiness renewal failed for " +
-                                                       dataName.toUri());
+                                                       ownedRequest->dataNames[index].toUri());
                                         }
                                     }
                                 }
@@ -16909,7 +16980,7 @@ namespace ndn_service_framework
                     // still share their original attempt budget and deadline.
                     if (recoverMissing && !slot->optional && state->strict && attempt == 6) {
                         m_scheduler.schedule(ndn::time::milliseconds(issuedLifetimeMs),
-                            [state, slot, retry, attempt, dataName] {
+                            [state, slot, retry, attempt] {
                                 if (!state->completed.load() && !slot->completed.load() &&
                                     slot->attempts.load(std::memory_order_relaxed) == attempt) {
                                     (*retry)("timeout", attempt);
@@ -16927,8 +16998,11 @@ namespace ndn_service_framework
                         return;
                     }
                     boost::asio::post(m_face.getIoContext(),
-                        [state, dataName, requestId, keyScope, attempt,
+                        [state, ownedRequest, index, attempt,
                          issuedLifetimeMs, reportFirstRead, reportBarrier] {
+                            const auto& dataName = ownedRequest->dataNames[index];
+                            const auto& requestId = ownedRequest->requestId;
+                            const auto& keyScope = ownedRequest->keyScope;
                             NDN_LOG_TRACE("[NDNSF_TRACE] role=provider event=COLLAB_DATA_INTEREST_ISSUED"
                                           << " timestamp_us=" << std::chrono::duration_cast<
                                               std::chrono::microseconds>(
@@ -16957,9 +17031,11 @@ namespace ndn_service_framework
                 }
             };
 
-            slot->retryAfterRecovery = [weakExpress] {
-                if (const auto resume = weakExpress.lock()) (*resume)();
-            };
+            if (recoverMissing) {
+                slot->retryAfterRecovery = [weakExpress] {
+                    if (const auto resume = weakExpress.lock()) (*resume)();
+                };
+            }
             expressions.push_back(std::move(express));
         }
 
@@ -21981,26 +22057,28 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
         return false;
     }
 
+    ServiceProvider::PendingImsInterestIterator
+    ServiceProvider::erasePendingImsExactLocked(PendingImsInterestIterator it)
+    {
+        auto bucketIt = m_pendingImsInterestsByName.find(it->interest.getName());
+        if (bucketIt != m_pendingImsInterestsByName.end()) {
+            auto& bucket = bucketIt->second;
+            bucket.erase(std::remove(bucket.begin(), bucket.end(), it), bucket.end());
+            if (bucket.empty())
+                m_pendingImsInterestsByName.erase(bucketIt);
+        }
+        return m_pendingExactImsInterests.erase(it);
+    }
+
     void ServiceProvider::pruneExpiredPendingImsInterestsLocked()
     {
         const auto now = ndn::time::steady_clock::now();
-        m_pendingImsInterestCount = 0;
-        for (auto it = m_pendingImsInterestsByName.begin();
-             it != m_pendingImsInterestsByName.end();) {
-            auto& bucket = it->second;
-            bucket.erase(
-                std::remove_if(bucket.begin(), bucket.end(),
-                               [now](const PendingImsInterest& item) {
-                                   return item.expiresAt <= now;
-                               }),
-                bucket.end());
-            if (bucket.empty()) {
-                it = m_pendingImsInterestsByName.erase(it);
-            }
-            else {
-                m_pendingImsInterestCount += bucket.size();
+        for (auto it = m_pendingExactImsInterests.begin();
+             it != m_pendingExactImsInterests.end();) {
+            if (it->expiresAt <= now)
+                it = erasePendingImsExactLocked(it);
+            else
                 ++it;
-            }
         }
         m_pendingPrefixImsInterests.erase(
             std::remove_if(m_pendingPrefixImsInterests.begin(),
@@ -22009,15 +22087,26 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                                return item.expiresAt <= now;
                            }),
             m_pendingPrefixImsInterests.end());
-        m_pendingImsInterestCount += m_pendingPrefixImsInterests.size();
-        if (m_pendingImsInterestCount == 0) {
-            m_pendingImsInsertionOrder.clear();
-        }
     }
 
     void ServiceProvider::rememberPendingImsInterest(const ndn::Interest& interest)
     {
-        std::lock_guard<std::mutex> lock(_cache_mutex);
+        std::unique_lock<std::mutex> lock(_cache_mutex);
+        // A publication may have completed after the first IMS lookup.
+        if (!interest.getCanBePrefix()) {
+            if (auto data = m_IMS.find(interest)) {
+                lock.unlock();
+                if (isTruthyEnv("NDNSF_PENDING_IMS_TIMING")) {
+                    NDN_LOG_WARN("NDNSF_PENDING_IMS_TIMING event=recheck-hit"
+                                 << " interest=" << interest.getName().toUri());
+                }
+                const bool timingEnabled = controlTimingEnvEnabled();
+                const auto queuedAt = timingEnabled ? std::chrono::steady_clock::now() :
+                    std::chrono::steady_clock::time_point{};
+                putMeasuredDataOnFace(m_face, *data, "ims-recheck-hit", timingEnabled, queuedAt);
+                return;
+            }
+        }
         pruneExpiredPendingImsInterestsLocked();
         const size_t maxPending =
             static_cast<size_t>(std::max(0, intEnvOrDefault("NDNSF_PENDING_IMS_INTEREST_MAX", 4096)));
@@ -22029,38 +22118,29 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
             if (bucket != m_pendingImsInterestsByName.end()) {
                 auto& pending = bucket->second;
                 const auto existing = std::find_if(pending.begin(), pending.end(),
-                    [&] (const PendingImsInterest& item) {
-                        return item.interest.getMustBeFresh() == interest.getMustBeFresh();
+                    [&] (PendingImsInterestIterator item) {
+                        return item->interest.getMustBeFresh() == interest.getMustBeFresh();
                     });
                 if (existing != pending.end()) {
                     // One exact Data reply covers every matching PIT entry on this Face.
                     // A renewal extends its existing waiter without using another slot.
                     const auto expiresAt = ndn::time::steady_clock::now() +
                                            interest.getInterestLifetime();
-                    existing->expiresAt = std::max(existing->expiresAt, expiresAt);
+                    (*existing)->expiresAt = std::max((*existing)->expiresAt, expiresAt);
                     return;
                 }
             }
         }
-        while (m_pendingImsInterestCount >= maxPending &&
-               !m_pendingImsInsertionOrder.empty()) {
-            const auto oldestName = m_pendingImsInsertionOrder.front();
-            m_pendingImsInsertionOrder.pop_front();
-            auto bucketIt = m_pendingImsInterestsByName.find(oldestName);
-            if (bucketIt == m_pendingImsInterestsByName.end() ||
-                bucketIt->second.empty()) {
-                continue;
-            }
-            bucketIt->second.pop_front();
-            --m_pendingImsInterestCount;
-            if (bucketIt->second.empty()) {
-                m_pendingImsInterestsByName.erase(bucketIt);
-            }
+        const auto pendingCount = [&] {
+            return m_pendingExactImsInterests.size() + m_pendingPrefixImsInterests.size();
+        };
+        while (pendingCount() >= maxPending &&
+               !m_pendingExactImsInterests.empty()) {
+            erasePendingImsExactLocked(m_pendingExactImsInterests.begin());
         }
-        while (m_pendingImsInterestCount >= maxPending &&
+        while (pendingCount() >= maxPending &&
                !m_pendingPrefixImsInterests.empty()) {
             m_pendingPrefixImsInterests.erase(m_pendingPrefixImsInterests.begin());
-            --m_pendingImsInterestCount;
         }
         const auto now = ndn::time::steady_clock::now();
         PendingImsInterest item{
@@ -22072,25 +22152,42 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
             m_pendingPrefixImsInterests.push_back(std::move(item));
         }
         else {
-            m_pendingImsInterestsByName[interest.getName()].push_back(std::move(item));
-            m_pendingImsInsertionOrder.push_back(interest.getName());
+            // The exact list is the single owner of every live exact waiter.
+            // Insert into both containers as one transaction so an allocation
+            // failure never leaves a FIFO entry without a matching bucket.
+            auto [bucketIt, createdBucket] =
+                m_pendingImsInterestsByName.try_emplace(interest.getName());
+            bool inserted = false;
+            try {
+                m_pendingExactImsInterests.push_back(std::move(item));
+                inserted = true;
+                bucketIt->second.push_back(
+                    std::prev(m_pendingExactImsInterests.end()));
+            }
+            catch (...) {
+                if (inserted)
+                    m_pendingExactImsInterests.pop_back();
+                if (createdBucket || bucketIt->second.empty())
+                    m_pendingImsInterestsByName.erase(bucketIt);
+                throw;
+            }
         }
-        ++m_pendingImsInterestCount;
         if (isTruthyEnv("NDNSF_PENDING_IMS_TIMING")) {
             NDN_LOG_WARN("NDNSF_PENDING_IMS_TIMING event=remember"
                          << " interest=" << interest.getName().toUri()
                          << " lifetime_ms=" << interest.getInterestLifetime().count()
-                         << " pending=" << m_pendingImsInterestCount);
+                         << " pending=" << pendingCount());
         }
         NDN_LOG_TRACE("Pending IMS Interest: " << interest.getName().toUri()
-                      << " pending=" << m_pendingImsInterestCount);
+                      << " pending=" << pendingCount());
     }
 
     void ServiceProvider::collectPendingImsInterestsLocked(
         const ndn::Data& insertedData,
         bool ownedStreamEvent,
         bool matchFullName,
-        std::vector<std::shared_ptr<const ndn::Data>>& toSend)
+        std::vector<std::shared_ptr<const ndn::Data>>& toSend,
+        const std::shared_ptr<const ndn::Data>& original)
     {
         bool matchedThisData = false;
         const auto now = ndn::time::steady_clock::now();
@@ -22106,8 +22203,8 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
             // therefore the authoritative match; prefix/general Interests
             // continue to use the normal selector semantics.
             const bool exactStreamEvent =
-                item.interest.getName() == insertedData.getName() &&
-                ownedStreamEvent;
+                ownedStreamEvent &&
+                item.interest.getName() == insertedData.getName();
             if (item.expiresAt <= now ||
                 (!item.interest.matchesData(insertedData) && !exactStreamEvent)) {
                 return false;
@@ -22119,40 +22216,46 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                              << " interest=" << item.interest.getName().toUri()
                              << " dataName=" << insertedData.getName().toUri()
                              << " pending_age_ms=" << (ageUs / 1000.0)
-                             << " remaining_before=" << m_pendingImsInterestCount);
+                             << " remaining_before="
+                             << m_pendingExactImsInterests.size() +
+                                    m_pendingPrefixImsInterests.size());
             }
             // One Data on this Face satisfies all matching NFD PIT entries.
             // Readiness renewals must not turn one publication into a burst
             // of identical packets; still retire every matching waiter below.
             if (!matchedThisData) {
                 matchedThisData = true;
-                toSend.emplace_back(std::make_shared<const ndn::Data>(insertedData));
+                // Publication and replay callers already own the immutable
+                // original. Reusing that owner keeps the exact signed wire
+                // without copying Data; borrowed callers keep the snapshot.
+                if (original && original.get() == &insertedData) {
+                    toSend.emplace_back(original);
+                }
+                else {
+                    toSend.emplace_back(std::make_shared<const ndn::Data>(insertedData));
+                }
             }
             return true;
         };
 
         const auto satisfyExact = [&](const ndn::Name& name) {
             auto bucketIt = m_pendingImsInterestsByName.find(name);
-            if (bucketIt != m_pendingImsInterestsByName.end()) {
-                auto& bucket = bucketIt->second;
-                std::deque<PendingImsInterest> pending;
-                for (const auto& item : bucket) {
-                    if (satisfyItem(item)) {
-                        --m_pendingImsInterestCount;
-                    }
-                    else if (item.expiresAt > now) {
-                        pending.push_back(item);
-                    }
-                    else {
-                        --m_pendingImsInterestCount;
-                    }
-                }
-                if (pending.empty()) {
-                    m_pendingImsInterestsByName.erase(bucketIt);
+            if (bucketIt == m_pendingImsInterestsByName.end()) {
+                return;
+            }
+            auto& bucket = bucketIt->second;
+            for (auto pos = bucket.begin(); pos != bucket.end();) {
+                const auto waiter = *pos;
+                if (satisfyItem(*waiter) || waiter->expiresAt <= now) {
+                    m_pendingExactImsInterests.erase(waiter);
+                    pos = bucket.erase(pos);
                 }
                 else {
-                    bucket = std::move(pending);
+                    ++pos;
                 }
+            }
+            if (bucket.empty()) {
+                m_pendingImsInterestsByName.erase(bucketIt);
             }
         };
         satisfyExact(insertedData.getName());
@@ -22164,20 +22267,13 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
         pendingPrefix.reserve(m_pendingPrefixImsInterests.size());
         for (const auto& item : m_pendingPrefixImsInterests) {
             if (satisfyItem(item)) {
-                --m_pendingImsInterestCount;
+                continue;
             }
             else if (item.expiresAt > now) {
                 pendingPrefix.push_back(item);
             }
-            else {
-                --m_pendingImsInterestCount;
-            }
         }
         m_pendingPrefixImsInterests = std::move(pendingPrefix);
-
-        if (m_pendingImsInterestCount == 0) {
-            m_pendingImsInsertionOrder.clear();
-        }
     }
 
     void ServiceProvider::satisfyPendingImsInterestsLocked(const ndn::Data& insertedData,
@@ -22195,36 +22291,39 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
         std::vector<std::shared_ptr<const ndn::Data>> toSend;
         const auto now = ndn::time::steady_clock::now();
         const bool timingEnabled = isTruthyEnv("NDNSF_PENDING_IMS_TIMING");
-        for (auto it = m_pendingImsInterestsByName.begin();
-             it != m_pendingImsInterestsByName.end();) {
-            auto& bucket = it->second;
-            std::deque<PendingImsInterest> pending;
-            for (const auto& item : bucket) {
-                if (auto data = m_IMS.find(item.interest)) {
+        for (auto bucketIt = m_pendingImsInterestsByName.begin();
+             bucketIt != m_pendingImsInterestsByName.end();) {
+            auto& bucket = bucketIt->second;
+            for (auto pos = bucket.begin(); pos != bucket.end();) {
+                const auto waiter = *pos;
+                if (auto data = m_IMS.find(waiter->interest)) {
                     if (timingEnabled) {
                         const auto ageUs = ndn::time::duration_cast<ndn::time::microseconds>(
-                            now - item.requestedAt).count();
+                            now - waiter->requestedAt).count();
                         NDN_LOG_WARN("NDNSF_PENDING_IMS_TIMING event=satisfy"
-                                     << " interest=" << item.interest.getName().toUri()
+                                     << " interest=" << waiter->interest.getName().toUri()
                                      << " dataName=" << data->getName().toUri()
                                      << " pending_age_ms=" << (ageUs / 1000.0)
-                                     << " remaining_before=" << m_pendingImsInterestCount);
+                                     << " remaining_before="
+                                     << m_pendingExactImsInterests.size() +
+                                            m_pendingPrefixImsInterests.size());
                     }
                     toSend.emplace_back(std::move(data));
-                    --m_pendingImsInterestCount;
+                    m_pendingExactImsInterests.erase(waiter);
+                    pos = bucket.erase(pos);
                 }
                 else {
-                    pending.push_back(item);
+                    ++pos;
                 }
             }
-            if (pending.empty()) {
-                it = m_pendingImsInterestsByName.erase(it);
+            if (bucket.empty()) {
+                bucketIt = m_pendingImsInterestsByName.erase(bucketIt);
             }
             else {
-                bucket = std::move(pending);
-                ++it;
+                ++bucketIt;
             }
         }
+
         std::vector<PendingImsInterest> pendingPrefix;
         pendingPrefix.reserve(m_pendingPrefixImsInterests.size());
         for (const auto& item : m_pendingPrefixImsInterests) {
@@ -22236,10 +22335,11 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                                  << " interest=" << item.interest.getName().toUri()
                                  << " dataName=" << data->getName().toUri()
                                  << " pending_age_ms=" << (ageUs / 1000.0)
-                                 << " remaining_before=" << m_pendingImsInterestCount);
+                                 << " remaining_before="
+                                 << m_pendingExactImsInterests.size() +
+                                        m_pendingPrefixImsInterests.size());
                 }
                 toSend.emplace_back(std::move(data));
-                --m_pendingImsInterestCount;
             }
             else {
                 pendingPrefix.push_back(item);

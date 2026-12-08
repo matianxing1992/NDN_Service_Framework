@@ -167,6 +167,11 @@ logical artifact admission, including signed source and assembled byte limits
 plus metadata; it does not allocate that many bytes or replace device/RAM budgets.
 Size it explicitly for large models rather than weakening their signed limits.
 
+Set `provider.parameters.cuda-compact-cublas-workspace` to `true` on a Provider
+with a reserved GPU to reduce cuBLAS workspace held by each session. The launcher
+sets `CUBLAS_WORKSPACE_CONFIG=:16:8` in that Provider process. It defaults to
+`false`. The compact workspace can change kernel selection and throughput.
+
 To reuse prepared models across experiments, keep `storage.repo_root`,
 `storage.cache_root`, requester repository paths and actor credential homes in
 persistent directories, separate from per-run state and evidence. Keep the model
@@ -215,6 +220,10 @@ ONNX roles. This excludes backend workspace and tensor-valued Constant attribute
 other component budgets remain operator assertions for the configured workload,
 not validated context-dependent memory estimates. Rank-sharded and native
 postprocessing roles do not use this unsharded initializer check.
+
+For compiled CUDA TP generation, the terminal Provider can copy only the final
+prefill logits row to the host sampler. The model still computes the original
+logits, and full-output observers receive the complete tensor.
 
 ## Signed deployment and preplanned requests (Spec 116)
 

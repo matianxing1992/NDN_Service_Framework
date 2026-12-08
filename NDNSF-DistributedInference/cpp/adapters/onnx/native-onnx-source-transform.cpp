@@ -1914,6 +1914,144 @@ sliceNativeOnnxFloatInitializer(const onnx::TensorProto& tensor, std::size_t axi
   return result;
 }
 
+namespace {
+
+bool
+hasNestedGraph(const onnx::GraphProto& graph)
+{
+  for (const auto& node : graph.node()) {
+    for (const auto& attribute : node.attribute()) {
+      if (attribute.has_g() || attribute.graphs_size() != 0) return true;
+    }
+  }
+  return false;
+}
+
+bool
+hasModelLocalFusedMatMul(const onnx::ModelProto& model)
+{
+  return std::any_of(model.functions().begin(), model.functions().end(),
+    [] (const auto& function) {
+      return function.domain() == "com.microsoft" && function.name() == "FusedMatMul";
+    });
+}
+
+bool
+hasCompatibleFusedMatMulOpset(const onnx::ModelProto& model)
+{
+  bool found = false;
+  for (const auto& opset : model.opset_import()) {
+    if (opset.domain() != "com.microsoft") continue;
+    // Duplicate or non-v1 imports leave the rewritten operator's meaning
+    // ambiguous, so the whole model stays untouched.
+    if (found || opset.version() != 1) return false;
+    found = true;
+  }
+  return true;
+}
+
+bool
+isReverseRankTwoTranspose(const onnx::NodeProto& node)
+{
+  if (!node.domain().empty() || node.op_type() != "Transpose" ||
+      node.input_size() != 1 || node.output_size() != 1 ||
+      node.input(0).empty() || node.output(0).empty())
+    return false;
+  if (node.attribute_size() == 0) return true;
+  if (node.attribute_size() != 1) return false;
+  const auto& perm = node.attribute(0);
+  return perm.name() == "perm" && perm.type() == onnx::AttributeProto::INTS &&
+         perm.ints_size() == 2 && perm.ints(0) == 1 && perm.ints(1) == 0;
+}
+
+bool
+isPlainMatMulRhs(const onnx::NodeProto& node, const std::string& value)
+{
+  return node.domain().empty() && node.op_type() == "MatMul" &&
+         node.input_size() == 2 && node.output_size() == 1 &&
+         !node.input(0).empty() && !node.input(1).empty() && !node.output(0).empty() &&
+         node.attribute_size() == 0 && node.input(1) == value;
+}
+
+} // namespace
+
+std::size_t
+fuseNativeCudaConstantRhsTransposes(onnx::ModelProto& model)
+{
+  if (!model.has_graph()) return 0;
+  auto& graph = *model.mutable_graph();
+  // A captured outer value or a model-local operator override changes what a
+  // rewritten domain/op_type means, so neither permits this lowering.
+  if (hasNestedGraph(graph) || hasModelLocalFusedMatMul(model) ||
+      !hasCompatibleFusedMatMulOpset(model))
+    return 0;
+
+  bool hasOpset = std::any_of(model.opset_import().begin(), model.opset_import().end(),
+    [] (const auto& opset) { return opset.domain() == "com.microsoft"; });
+  std::size_t fused = 0;
+  std::size_t index = 0;
+  while (index < static_cast<std::size_t>(graph.node_size())) {
+    const auto& transpose = graph.node(static_cast<int>(index));
+    if (!isReverseRankTwoTranspose(transpose)) {
+      ++index;
+      continue;
+    }
+    const auto weight = std::find_if(graph.initializer().begin(), graph.initializer().end(),
+      [&] (const auto& tensor) { return tensor.name() == transpose.input(0); });
+    if (weight == graph.initializer().end() || weight->dims_size() != 2 ||
+        (weight->data_type() != onnx::TensorProto::FLOAT &&
+         weight->data_type() != onnx::TensorProto::FLOAT16) ||
+        std::any_of(graph.input().begin(), graph.input().end(),
+          [&] (const auto& port) { return port.name() == weight->name(); })) {
+      ++index;
+      continue;
+    }
+    const auto& value = transpose.output(0);
+    if (std::any_of(graph.output().begin(), graph.output().end(),
+        [&] (const auto& port) { return port.name() == value; })) {
+      ++index;
+      continue;
+    }
+
+    int multiply = -1;
+    std::size_t uses = 0;
+    for (int consumer = 0; consumer < graph.node_size(); ++consumer) {
+      if (consumer == static_cast<int>(index)) continue;
+      const auto& node = graph.node(consumer);
+      uses += static_cast<std::size_t>(std::count(node.input().begin(), node.input().end(),
+                                                  value));
+      if (consumer > static_cast<int>(index) && isPlainMatMulRhs(node, value))
+        multiply = consumer;
+    }
+    if (uses != 1 || multiply < 0) {
+      ++index;
+      continue;
+    }
+
+    const std::string weightName = weight->name();
+    if (!hasOpset) {
+      auto* opset = model.add_opset_import();
+      opset->set_domain("com.microsoft");
+      opset->set_version(1);
+      hasOpset = true;
+    }
+    auto* node = graph.mutable_node(multiply);
+    node->set_domain("com.microsoft");
+    node->set_op_type("FusedMatMul");
+    node->set_input(1, weightName);
+    auto* transB = node->add_attribute();
+    transB->set_name("transB");
+    transB->set_type(onnx::AttributeProto::INT);
+    transB->set_i(1);
+
+    // Erasing the producer shifts the next node into this index; the weight
+    // initializer and all graph ports stay untouched.
+    graph.mutable_node()->DeleteSubrange(static_cast<int>(index), 1);
+    ++fused;
+  }
+  return fused;
+}
+
 onnx::ModelProto
 applyNativeOnnxSourceTransform(const onnx::ModelProto& source,
                                const NativeOnnxSourceTransformV1& transform,

@@ -2,6 +2,9 @@
 #define NDN_SERVICE_FRAMEWORK_PRODUCER_DATA_NAMING_HPP
 
 #include <ndn-cxx/name.hpp>
+#include <ndn-cxx/util/span.hpp>
+
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -27,6 +30,16 @@ struct NamingDigestField {
   std::vector<std::uint8_t> value;
 };
 
+/** Borrowed form of NamingDigestField. The value must stay valid only until the
+ * digest call returns; the callee never retains the view. */
+struct NamingDigestFieldView {
+  std::uint16_t tag;
+  std::uint8_t kind;
+  ndn::span<const std::uint8_t> value;
+};
+
+using NamingDigestBytes = std::array<std::uint8_t, 32>;
+
 ndn::Name makeProducerDataPrefix(const ndn::Name& producer,
                                 const std::string& category);
 /** Explicit business namespace; categories are validated independently of labels. */
@@ -45,6 +58,11 @@ ndn::name::Component makeNamingDigestComponent(const std::string& sha256Hex);
 ndn::name::Component makeNamingDecimalComponent(std::uint64_t value);
 std::string computeNamingDigest(const std::string& domain,
                                const std::vector<NamingDigestField>& orderedFields);
+/** Raw SHA-256 result for already-borrowed fields. Validation, transcript order and
+ * digesting are the same implementation used by computeNamingDigest(). */
+NamingDigestBytes computeNamingDigestBytes(
+  const std::string& domain,
+  ndn::span<const NamingDigestFieldView> orderedFields);
 ndn::name::Component makeReversibleNameComponent(const ndn::Name& name);
 std::optional<ndn::Name> parseReversibleNameComponent(const ndn::name::Component& component);
 /** expectedProducer must come from trusted context. This parses the envelope;

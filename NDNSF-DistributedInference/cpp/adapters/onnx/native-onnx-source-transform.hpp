@@ -134,6 +134,21 @@ applyNativeOnnxSourceTransform(const onnx::ModelProto& source,
                                const NativeOnnxExternalAppender& append = {},
                                const NativeOnnxInitializerSlicer& slicer = {});
 
+/**
+ * Replace eligible constant-RHS Transpose+MatMul pairs with CUDA FusedMatMul.
+ *
+ * The producer must be a standard reverse Transpose of a rank-2 immutable
+ * FLOAT or FLOAT16 initializer, and its value must have exactly one consumer:
+ * the right operand of a plain standard MatMul. The source initializer and all
+ * graph ports are preserved. The caller keeps the model local to the CUDA
+ * Provider and records the derived identity.
+ *
+ * @return the number of fused pairs, or zero when none is eligible or the
+ *         model has an incompatible or duplicated com.microsoft opset.
+ */
+std::size_t
+fuseNativeCudaConstantRhsTransposes(onnx::ModelProto& model);
+
 /** Lower a complete FFN entry after materialization in verified ordinal order. */
 onnx::ModelProto
 lowerNativeMaterializedFfnEntry(onnx::ModelProto source,

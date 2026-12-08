@@ -91,11 +91,26 @@ namespace ndn_service_framework{
                          const CommandInterestOptions& commandOptions = {},
                          const SignedInterestOptions& signedOptions = {});
 
+    enum class FastValidateOutcome
+    {
+      Accepted,
+      Rejected,
+      Fallback
+    };
+
     void
     load(const std::string& filename);
 
     void
     load(const std::string& input, const std::string& filename);
+
+    /** Fast-path verification for non-certificate Data against compiled pinned rules.
+     *  Preserves full per-packet cryptographic signature verification, validity-period
+     *  checks and reload fencing; returns Fallback for any rule or signer not statically
+     *  proven equivalent to ValidationPolicyConfig. */
+    FastValidateOutcome
+    tryFastValidateData(const ndn::Data& data,
+                        ndn::security::ValidationError& error) const;
   };
 
   /** Load fixed file/base64 anchors; reject permissive or expired configurations. */
@@ -827,6 +842,24 @@ namespace ndn_service_framework{
                     "network Data validation requires a shared MessageValidator owner"));
                 return;
             }
+            ndn::security::ValidationError fastError(
+                ndn::security::ValidationError::NO_ERROR);
+            const auto fastOutcome = m_validator.tryFastValidateData(data, fastError);
+            if (fastOutcome == TrustSchemaValidator::FastValidateOutcome::Accepted) {
+                NDN_LOG_DEBUG(
+                  "MessageValidator Data validated through compiled trust schema fast path "
+                  "name=" << data.getName());
+                dispatchValidationCallback("validated Data", successCb, data);
+                return;
+            }
+            if (fastOutcome == TrustSchemaValidator::FastValidateOutcome::Rejected) {
+                NDN_LOG_ERROR("MessageValidator Data validation failed name="
+                              << data.getName()
+                              << " reason=" << fastError);
+                ++m_failureCount;
+                dispatchValidationCallback("rejected Data", failureCb, data, fastError);
+                return;
+            }
             auto ownedSuccessCb = successCb;
             auto ownedFailureCb = failureCb;
             m_validator.validate(
@@ -1074,6 +1107,7 @@ namespace ndn_service_framework{
         mutable std::mutex m_signerMutex;
         mutable ndn::security::InterestSigner m_signer;
     };
+
 }
 
 #endif

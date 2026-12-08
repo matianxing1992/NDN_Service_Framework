@@ -929,6 +929,11 @@ NativeEntryRunner::releaseConversationState(
 std::map<std::string, TensorBundle>
 NativeEntryRunner::run(const RoleExecutionContext& ctx)
 {
+  if (ctx.exchangeTensor) {
+    if (m_intervalChild == nullptr || !ctx.roleSteps || ctx.activeStep)
+      throw std::invalid_argument("entry runner received an unbound interval execution");
+    return m_intervalChild->run(ctx);
+  }
   if (!ctx.activeStep || !ctx.roleSteps)
     throw std::invalid_argument(
       "entry runner requires an active step and its role template");
@@ -1030,6 +1035,15 @@ NativeEntryRunner::run(const RoleExecutionContext& ctx)
       auto tensors = decodeTensorBundleViews(value->second.payload, child.workStatistics);
       const auto selected = select(tensors);
       if (selected != tensors.end()) {
+        // Reuse a singleton if its name and metadata already match the narrowed bundle.
+        if (tensors.size() == 1 && selected->name == graphInput &&
+            value->second.name == graphInput &&
+            value->second.expectedBytes == value->second.payload.size() &&
+            value->second.expectedSegments == 0 &&
+            !value->second.localDelivery && !value->second.transferObservation) {
+          child.inputsByScope.emplace(graphInput, value->second);
+          continue;
+        }
         auto tensor = std::move(*selected);
         tensor.name = graphInput;
         TensorBundle narrowed;
@@ -1085,7 +1099,7 @@ NativeEntryRunner::run(const RoleExecutionContext& ctx)
   // decoded immediately here. The preference is stated on the child context rather than read
   // from the child's activeStep, which this call deliberately clears.
   child.preferLocalTensorOutputs = true;
-  const auto produced = runner->run(child);
+  auto produced = runner->run(child);
 
   // Resolve the child's outputs back onto the entry's declared boundary names.
   //
@@ -1100,8 +1114,8 @@ NativeEntryRunner::run(const RoleExecutionContext& ctx)
   // owner: the bytes are the child's, and re-encoding them here would copy every activation on
   // its way through the unit.
   std::map<std::string, TensorBundle> byName;
-  for (const auto& item : produced) {
-    const auto& bundle = item.second;
+  for (auto& item : produced) {
+    auto& bundle = item.second;
     if (bundle.localTensors) {
       std::vector<NamedTensorView> views;
       try {
@@ -1109,7 +1123,14 @@ NativeEntryRunner::run(const RoleExecutionContext& ctx)
       }
       catch (const std::invalid_argument&) {
         // A single-output entry need not be a pack; the fallback below covers it by scope.
-        byName.emplace(item.first, bundle);
+        byName.emplace(item.first, std::move(bundle));
+        continue;
+      }
+      // Reuse the singleton's storage and metadata when it is already normalized.
+      if (views.size() == 1 && bundle.name == views.front().name &&
+          bundle.expectedBytes == tensorBundleWireSize(*bundle.localTensors) &&
+          bundle.expectedSegments == 0 && !bundle.localDelivery) {
+        byName.emplace(views.front().name, std::move(bundle));
         continue;
       }
       for (auto& view : views) {
@@ -1144,7 +1165,7 @@ NativeEntryRunner::run(const RoleExecutionContext& ctx)
       // fallback below; a bundle that decoded to nothing would hide a producer defect.
       continue;
     }
-    byName.emplace(item.first, bundle);
+    byName.emplace(item.first, std::move(bundle));
   }
   // Translate graph outputs onto the step's declared slots, and carry the pre-MLP
   // residual through from the input side when the entry does not return it. Both
@@ -1196,6 +1217,23 @@ NativeEntryRunner::run(const RoleExecutionContext& ctx)
     }
   }
   return outputs;
+}
+
+void
+NativeEntryRunner::bindStepInterval(std::string entryId, NativeStepInterval interval)
+{
+  const auto child = m_children.find(entryId);
+  if (child == m_children.end() || child->second == nullptr || m_interval ||
+      interval.firstStep.empty() || interval.inputs.empty() || interval.outputs.empty())
+    throw std::invalid_argument("entry runner has no valid resident interval child");
+  m_interval.emplace(std::move(interval));
+  m_intervalChild = child->second.get();
+}
+
+const NativeStepInterval*
+NativeEntryRunner::stepInterval() const noexcept
+{
+  return m_interval ? &*m_interval : nullptr;
 }
 
 } // namespace ndnsf::di

@@ -1190,6 +1190,11 @@ run(int argc, char** argv, bool& drainFailed)
     NativeRequestCatalog::LOCAL_GGUF_SPLITTER;
   const auto modelInputMode = modelInput
     ? modelInput->get<std::string>("mode", "") : std::string("source");
+  // A local-cache preparation run keeps source-mode model inspection but writes
+  // canonical materials through cache_compatibility instead of a model Repo.
+  const bool cachePrepare = prepareOnly &&
+    config.get_child_optional("cache_compatibility") &&
+    modelInputMode == "source" && !importLegacyJournal;
   if (modelInputMode != "source" && modelInputMode != "publish-stored" &&
       modelInputMode != "stored")
     throw std::invalid_argument("model_input.mode is unsupported");
@@ -1232,8 +1237,9 @@ run(int argc, char** argv, bool& drainFailed)
   std::optional<ndnsf_distributed_repo::RepoArtifactTarget> storedModelRepository;
   std::filesystem::path storedPreparationState;
   std::filesystem::path storedPrivateHandle;
-  if (modelInputMode == "publish-stored" ||
-      (modelInputMode == "source" && !legacyArgs && !localWanCache && !localGguf)) {
+  if (!cachePrepare &&
+      (modelInputMode == "publish-stored" ||
+       (modelInputMode == "source" && !legacyArgs && !localWanCache && !localGguf))) {
     if ((modelInputMode == "publish-stored" && !prepareOnly) || modelRepository ||
         config.get_child_optional("encrypted_repository") ||
         config.get_child_optional("cache_compatibility"))
@@ -1437,8 +1443,12 @@ run(int argc, char** argv, bool& drainFailed)
       const auto sourceNamespace = compatibility->get<std::string>("source_namespace", {});
       const auto sourceDirectory = compatibility->get<std::string>("source_directory", {});
       if (!sourceDirectory.empty()) {
-        runtimeConfig.repositorySourceProvider =
-          std::make_shared<NativeFilesystemSourceProvider>(sourceDirectory);
+        // A prepare-only cache writer publishes materials into the directory but
+        // must not treat the (not yet written) directory as its model source.
+        if (!compatibility->get<bool>("publish_only", false)) {
+          runtimeConfig.repositorySourceProvider =
+            std::make_shared<NativeFilesystemSourceProvider>(sourceDirectory);
+        }
         runtimeConfig.repositoryArtifactPublisher =
           std::make_shared<NativeFilesystemArtifactPublisher>(sourceDirectory,
             ndn::Name(config.get<std::string>("core.requester_identity")), sourceNamespace);
@@ -1567,7 +1577,7 @@ run(int argc, char** argv, bool& drainFailed)
       return user.openStoredModel("default", storedPrivateHandle,
         *storedModelRepository, prepareOptions.timeout);
     }
-    if (!legacyArgs && !localWanCache && !localGguf) {
+    if (!cachePrepare && !legacyArgs && !localWanCache && !localGguf) {
       if (!storedModelRepository)
         throw std::logic_error("source model Repo target was not configured");
       return user.prepareStoredModel("default", *storedModelRepository,

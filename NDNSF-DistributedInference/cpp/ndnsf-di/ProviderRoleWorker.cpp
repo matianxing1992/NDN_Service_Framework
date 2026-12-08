@@ -103,28 +103,91 @@ TensorBundle
 admitPeerContribution(const RoleSpec& role, const DependencyEdge& edge, TensorBundle bundle)
 {
   if (!role.generationLineage) return bundle;
-  const auto lineage = extractGenerationEpochLineage(bundle);
-  if (!lineage) {
-    throw std::runtime_error("GENERATION_EPOCH_LINEAGE_MISSING");
+  // One decode serves both admission and stripping; the validator runs before any stripped
+  // value is constructed and keeps the existing role/audience/generation error ordering.
+  return admitAndStripGenerationEpochLineage(
+    std::move(bundle),
+    [&role, &edge] (const GenerationEpochLineageV1& lineage) {
+      if (edge.declaredByV3 && edge.useNdnsfDataV1 &&
+          edge.operationKind == "TENSOR_PARTIAL" && edge.consumerRoles.size() > 1 &&
+          (edge.consumerRole != role.role ||
+           std::find(edge.consumerRoles.begin(), edge.consumerRoles.end(), role.role) ==
+             edge.consumerRoles.end())) {
+        throw std::runtime_error("GENERATION_EPOCH_LINEAGE_MISMATCH");
+      }
+      if (!lineage.sameGenerationState(*role.generationLineage) ||
+          lineage.producerRole != edge.producerRole ||
+          lineage.consumerRole != partialLineageConsumer(edge) ||
+          lineage.operationIndex != edge.collectiveOperationIndex) {
+        throw std::runtime_error("GENERATION_EPOCH_LINEAGE_MISMATCH");
+      }
+    });
+}
+
+/** Match already admitted tensor bundles to the sealed reduction ports. */
+std::vector<std::vector<NamedTensorView>>
+sealedSumContributions(const NativeExecutionStepSpec& step,
+                       const std::map<std::string, TensorBundle>& inputs,
+                       const std::string& stepPlanVersion,
+                       const std::shared_ptr<NativeWorkStatistics>& workStatistics)
+{
+  if (step.inputSlots.empty() || step.outputSlots.size() != 1)
+    throw std::invalid_argument("sealed SUM requires inputs and exactly one output");
+  // All declared contributors must be present before arithmetic starts.
+  for (const auto& slot : step.inputSlots) {
+    if (inputs.find(slot.slotId) == inputs.end()) {
+      throw std::runtime_error(
+        "sealed SUM step is missing an admitted contribution: " + slot.slotId);
+    }
   }
-  auto expected = *role.generationLineage;
-  expected.producerRole = edge.producerRole;
-  if (edge.declaredByV3 && edge.useNdnsfDataV1 && edge.operationKind == "TENSOR_PARTIAL" &&
-      edge.consumerRoles.size() > 1 &&
-      (edge.consumerRole != role.role ||
-       std::find(edge.consumerRoles.begin(), edge.consumerRoles.end(), role.role) ==
-         edge.consumerRoles.end())) {
-    throw std::runtime_error("GENERATION_EPOCH_LINEAGE_MISMATCH");
+  // Accumulate in the sealed contributor order with views of unmodified partials.
+  const auto& outputSlot = step.outputSlots.front().slotId;
+  std::vector<std::vector<NamedTensorView>> contributions;
+  contributions.reserve(step.inputSlots.size());
+  for (const auto& slot : step.inputSlots) {
+    const auto input = inputs.find(slot.slotId);
+    contributions.push_back(decodeTensorBundleViews(input->second, workStatistics));
   }
-  expected.consumerRole = partialLineageConsumer(edge);
-  expected.operationIndex = edge.collectiveOperationIndex;
-  if (!lineage->sameGenerationState(expected) ||
-      lineage->producerRole != expected.producerRole ||
-      lineage->consumerRole != expected.consumerRole ||
-      lineage->operationIndex != expected.operationIndex) {
-    throw std::runtime_error("GENERATION_EPOCH_LINEAGE_MISMATCH");
+  // A source CALL preserves its graph's SSA names. A reduced tensor can
+  // have a new output port even when both original partials share a name.
+  // Normalize only owned view names after checking that exact sealed contract; never
+  // rewrite a published partial or relax the codec's multi-member/name validation.
+  const bool portPlan = stepPlanVersion == NATIVE_STEP_PLAN_VERSION_V2;
+  const bool distinctPorts = portPlan &&
+    std::any_of(step.inputSlots.begin(), step.inputSlots.end(), [&] (const auto& slot) {
+      return slot.producerSlotId != step.inputSlots.front().producerSlotId;
+    });
+  const bool sharedMembers = std::all_of(contributions.begin(), contributions.end(),
+    [&] (const auto& values) {
+      const auto& first = contributions.front();
+      return values.size() == first.size() &&
+        std::equal(values.begin(), values.end(), first.begin(),
+          [] (const auto& left, const auto& right) { return left.name == right.name; });
+    });
+  const bool renamedPort = portPlan && contributions.front().size() == 1 &&
+    contributions.front().front().name == step.inputSlots.front().producerSlotId &&
+    contributions.front().front().name != outputSlot;
+  if (renamedPort || (distinctPorts && !sharedMembers)) {
+    const auto& output = step.outputSlots.front();
+    for (std::size_t index = 0; index < contributions.size(); ++index) {
+      const auto& input = step.inputSlots[index];
+      auto& values = contributions[index];
+      if (input.producerSlotId.empty() || values.size() != 1 ||
+          values.front().name != input.producerSlotId ||
+          input.dtype != "float32" || input.dtype != output.dtype ||
+          input.shape != output.shape || input.layoutDigest != output.layoutDigest ||
+          values.front().elementType != TensorElementType::Float32 ||
+          values.front().shape.size() != output.shape.size())
+        throw std::invalid_argument("sealed single-value SUM operand differs from its port");
+      for (std::size_t axis = 0; axis < output.shape.size(); ++axis) {
+        const auto* extent = std::get_if<std::int64_t>(&output.shape[axis]);
+        if (extent != nullptr && *extent != values.front().shape[axis])
+          throw std::invalid_argument("sealed single-value SUM shape differs from its port");
+      }
+      values.front().name = outputSlot;
+    }
   }
-  return stripGenerationEpochLineage(std::move(bundle));
+  return contributions;
 }
 
 /** Encoded bundle size, measured for bytes and estimated for a typed local view. */
@@ -314,18 +377,25 @@ completeStageTransferObservationImpl(const DependencyEdge& edge,
 TensorBundle
 withoutProviderLocalState(const TensorBundle& bundle,
                           const std::vector<std::string>& stateOutputNames,
-                          const std::shared_ptr<NativeWorkStatistics>& workStatistics)
+                          const std::shared_ptr<NativeWorkStatistics>& workStatistics,
+                          const std::unordered_set<std::string>* stateOutputNameSet = nullptr)
 {
   if (stateOutputNames.empty()) {
     return bundle;
   }
+  const auto matchesStateName = [&] (const std::string& name) {
+    if (stateOutputNameSet != nullptr) {
+      return stateOutputNameSet->count(name) != 0;
+    }
+    return std::find(stateOutputNames.begin(), stateOutputNames.end(),
+                     name) != stateOutputNames.end();
+  };
   if (bundle.localTensors) {
     // A local result can carry the same successors. Selecting metadata is enough here: the views
     // share the caller's owner, so nothing is re-encoded just to filter names out.
     const auto views = decodeTensorBundleViews(bundle);
     const auto isState = [&] (const NamedTensorView& tensor) {
-      return std::find(stateOutputNames.begin(), stateOutputNames.end(),
-                       tensor.name) != stateOutputNames.end();
+      return matchesStateName(tensor.name);
     };
     if (std::none_of(views.begin(), views.end(), isState)) return bundle;
     auto local = std::make_shared<LocalTensorBundle>();
@@ -352,16 +422,14 @@ withoutProviderLocalState(const TensorBundle& bundle,
   // Validate its framing without copying/re-encoding every tensor in that case.
   const auto views = decodeTensorBundleViews(bundle.payload, workStatistics);
   if (std::none_of(views.begin(), views.end(), [&] (const auto& tensor) {
-        return std::find(stateOutputNames.begin(), stateOutputNames.end(),
-                         tensor.name) != stateOutputNames.end();
+        return matchesStateName(tensor.name);
       })) {
     return bundle;
   }
   auto tensors = decodeTensorBundle(bundle.payload, workStatistics);
   tensors.erase(
     std::remove_if(tensors.begin(), tensors.end(), [&] (const auto& tensor) {
-      return std::find(stateOutputNames.begin(), stateOutputNames.end(),
-                       tensor.name) != stateOutputNames.end();
+      return matchesStateName(tensor.name);
     }),
     tensors.end());
   if (tensors.empty()) {
@@ -881,7 +949,7 @@ ProviderRoleWorker::executeAsyncImpl(
         cancellable->supportsPromptPrefetchCancellation(edge);
       if (item.role.steps && !item.role.steps->empty() && !edge.consumerStepId.empty() &&
           !prefetchPeer) {
-        item.deferredInputsByScope.emplace(edge.scope, edge);
+        item.deferredInputsByScope.emplace(edge.scope);
         if (collectDiagnostics) item.inputTimings.push_back(std::move(timing));
         continue;
       }
@@ -909,7 +977,7 @@ ProviderRoleWorker::executeAsyncImpl(
   if (!pendingInputs.empty() && item.role.steps && !item.role.steps->empty()) {
     for (auto& pending : pendingInputs) {
       item.pendingInputsByScope.emplace(pending.edge.scope, PendingStepInput{
-        std::move(pending.future).share(), std::move(pending.notifyWhenReady),
+        std::move(pending.future), std::move(pending.notifyWhenReady),
         std::move(pending.neededByStep)});
       if (collectDiagnostics) item.inputTimings.push_back(std::move(pending.timing));
     }
@@ -1113,12 +1181,24 @@ ProviderRoleWorker::admitFetchedStepInput(WorkItem& item, const DependencyEdge& 
     return admitPeerContribution(item.role, edge, std::move(bundle));
   completeStageTransferObservation(edge, bundle, "receive");
   const auto observation = bundle.transferObservation;
+  observation->localCopyBytes = 0; // The step's exclusive future moved the payload.
   const auto bytes = stagedWireBytes(bundle);
   bundle = admitPeerContribution(item.role, edge, std::move(bundle));
 
-  auto timing = std::find_if(item.inputTimings.begin(), item.inputTimings.end(),
-    [&edge] (const InputFetchTiming& entry) { return entry.scope == edge.scope; });
-  if (timing == item.inputTimings.end() || timing->preSatisfied) {
+  InputFetchTiming* timing = nullptr;
+  if (item.sealedStepIndex) {
+    const auto idx = item.sealedStepIndex->inputTimingIndexByScope.find(edge.scope);
+    if (idx != item.sealedStepIndex->inputTimingIndexByScope.end() &&
+        idx->second < item.inputTimings.size()) {
+      timing = &item.inputTimings[idx->second];
+    }
+  }
+  if (timing == nullptr) {
+    auto found = std::find_if(item.inputTimings.begin(), item.inputTimings.end(),
+      [&edge] (const InputFetchTiming& entry) { return entry.scope == edge.scope; });
+    if (found != item.inputTimings.end()) timing = &(*found);
+  }
+  if (timing == nullptr || timing->preSatisfied) {
     throw std::logic_error("sealed step fetch has no matching input timing: " + edge.scope);
   }
   timing->fetchCompletedAt = std::chrono::steady_clock::now();
@@ -1769,6 +1849,344 @@ ProviderRoleWorker::execute(WorkItem& item)
   }
 }
 
+void
+ProviderRoleWorker::publishSealedStepOutput(
+  WorkItem& item, const DependencyEdge& edge, const TensorBundle& bundle,
+  std::chrono::steady_clock::time_point stepOutputReadyAt, bool runtimeTimingEnabled)
+{
+  const auto& stateOutputNameSet = item.sealedStepIndex->stateOutputNameSet;
+  const bool collectDiagnostics = item.role.collectWorkerDiagnostics;
+  // A published dependency cannot name or contain Provider-local state.
+  if (!stateOutputNameSet.empty()) {
+    for (const auto& tensor : edge.tensors) {
+      if (stateOutputNameSet.count(tensor) != 0) {
+        throw std::logic_error(
+          "planned dependency explicitly names Provider-local decode state");
+      }
+    }
+  }
+  auto stripped = withoutProviderLocalState(bundle, item.role.stateOutputNames,
+                                           item.role.workStatistics, &stateOutputNameSet);
+  stripped.localDelivery.reset();
+  // Bind the partial to this generation epoch before it enters the transport.
+  if (item.role.generationLineage) {
+    auto lineage = *item.role.generationLineage;
+    lineage.producerRole = edge.producerRole;
+    lineage.consumerRole = partialLineageConsumer(edge);
+    lineage.operationIndex = edge.collectiveOperationIndex;
+    stripped = attachGenerationEpochLineage(stripped, lineage);
+  }
+  validateTensorBundleForEdge(edge, stripped, false);
+#ifdef NDNSF_DI_EXPERIMENT_FAULTS
+  NativeFaultInjection::instance().checkpoint(
+    NativeFaultPoint::BeforePublish, item.role.role, item.sessionId);
+#endif
+  // Publish before updating diagnostic observation metadata so the peer
+  // receives the NDN packet on the wire as early as possible.
+  if (item.executionGuard) item.executionGuard();
+  const auto partialPublishStartedAt = collectDiagnostics ? std::chrono::steady_clock::now() :
+    std::chrono::steady_clock::time_point{};
+  item.io->publishOutput(item.sessionId, edge, stripped);
+  item.publishedScopes.insert(edge.scope);
+  if (collectDiagnostics) {
+    const auto partialPublishDoneAt = std::chrono::steady_clock::now();
+    completeStageTransferObservation(edge, stripped, "send");
+    OutputPublishTiming partialTiming;
+    partialTiming.producerRole = edge.producerRole;
+    partialTiming.scope = edge.scope;
+    partialTiming.plannedDataName = edge.plannedDataName;
+    partialTiming.plannedSegmentNames = plannedSegmentNamesForEdge(edge);
+    partialTiming.expectedSegments = edge.expectedSegments;
+    partialTiming.expectedBytes = edge.expectedBytes;
+    // Typed local values are counted at their encoded wire size.
+    partialTiming.bytes = stagedWireBytes(stripped);
+    partialTiming.transferObservation = stripped.transferObservation;
+    partialTiming.outputReadyAt = stepOutputReadyAt;
+    partialTiming.publishStartedAt = partialPublishStartedAt;
+    partialTiming.publishDoneAt = partialPublishDoneAt;
+    item.outputTimings.push_back(std::move(partialTiming));
+  }
+  if (runtimeTimingEnabled) {
+    logRuntimeTrace("NDNSF_DI_WORKER event=step_partial_published role=" +
+                    item.role.role + " scope=" + edge.scope);
+  }
+}
+
+void
+ProviderRoleWorker::runSealedInterval(WorkItem& item, const NativeStepInterval& interval,
+                                     const RoleExecutionContext& ctx,
+                                     const std::map<std::string, TensorBundle>& firstInputs,
+                                     const std::function<void(std::size_t, const DependencyEdge&)>&
+                                       prefetchNext,
+                                     bool runtimeTimingEnabled)
+{
+  if (!item.role.independentStepCompletions)
+    throw std::invalid_argument("sealed interval requires an independent dependency executor");
+  if (!item.role.generationLineage || item.role.stepScopedDependencyReads || ctx.automaticBinding)
+    throw std::invalid_argument("sealed interval requires generation-bound tensor dependencies");
+  auto* cancellable = dynamic_cast<PromptCancellableDependencyIo*>(item.io.get());
+  if (!cancellable)
+    throw std::invalid_argument("sealed interval requires cancellable exact dependency reads");
+
+  const auto& steps = *item.role.steps;
+  const auto first = steps.begin() + static_cast<std::ptrdiff_t>(item.resumeStepIndex);
+  const auto& index = *item.sealedStepIndex;
+  const auto slotKey = [] (const std::string& step, const std::string& slot) {
+    return step + "\n" + slot;
+  };
+  const auto asSingle = [] (const TensorBundle& bundle) {
+    auto views = decodeTensorBundleViews(bundle);
+    if (views.size() != 1)
+      throw std::invalid_argument("sealed interval expected a single physical tensor");
+    return std::move(views.front());
+  };
+  const auto localValue = [] (NamedTensorView view, std::shared_ptr<const void> owner) {
+    TensorBundle bundle;
+    bundle.name = view.name;
+    auto local = std::make_shared<LocalTensorBundle>();
+    local->owner = std::move(owner);
+    local->tensors.push_back(std::move(view));
+    bundle.expectedBytes = tensorBundleWireSize(*local);
+    bundle.localTensors = std::move(local);
+    return bundle;
+  };
+
+  auto bound = ctx;
+  bound.inputsByScope.clear();
+  bound.inputEdgesByScope.clear();
+  bound.stepInputsBySlot.clear();
+  bound.activeStep.reset();
+  bound.roleSteps = item.role.steps;
+  bound.preferLocalTensorOutputs = true;
+  std::map<std::string, std::string> sourceByGraphPort;
+  for (const auto& [binding, name] : interval.inputs) {
+    const auto step = std::find_if(first, steps.end(),
+      [&] (const auto& entry) { return entry.stepId == binding.first; });
+    if (step == steps.end())
+      throw std::invalid_argument("sealed interval input names a step outside the interval");
+    const auto slot = std::find_if(step->inputSlots.begin(), step->inputSlots.end(),
+      [&] (const auto& entry) { return entry.slotId == binding.second; });
+    if (slot == step->inputSlots.end())
+      throw std::invalid_argument("sealed interval input names an unknown slot");
+    const auto producer = slotKey(slot->producerStepId, slot->producerSlotId);
+    if (const auto saved = sourceByGraphPort.find(name); saved != sourceByGraphPort.end()) {
+      if (slot->producerStepId.empty() || saved->second != producer)
+        throw std::invalid_argument("sealed interval port has incompatible sources");
+      continue;
+    }
+    const TensorBundle* input = nullptr;
+    if (step == first) {
+      const auto found = firstInputs.find(binding.second);
+      if (found != firstInputs.end()) input = &found->second;
+    }
+    else if (slot->source == "LOCAL_STEP") {
+      const auto found = item.producedSteps.find(producer);
+      if (found != item.producedSteps.end()) input = &found->second;
+    }
+    if (input == nullptr)
+      throw std::invalid_argument("sealed interval input has no admitted value: " + name);
+    auto tensor = asSingle(*input);
+    tensor.name = name;
+    bound.inputsByScope.emplace(name, makeEncodedTensorBundleViews(name, {tensor}));
+    sourceByGraphPort.emplace(name, producer);
+  }
+
+  std::vector<const NativeExecutionStepSpec*> sumSteps;
+  for (auto step = first; step != steps.end(); ++step) {
+    if (step->unitId != item.role.role)
+      throw std::invalid_argument("sealed interval mixes unit identities");
+    if (step->operation == "SUM") {
+      if (index.inputsByStep.count(step->stepId) == 0)
+        throw std::invalid_argument("sealed interval SUM lacks remote dependencies");
+      sumSteps.push_back(&*step);
+    }
+    else if (step->operation != "CALL_SUBGRAPH" ||
+             (step != first && index.inputsByStep.count(step->stepId) != 0)) {
+      throw std::invalid_argument("sealed interval contains an external CALL dependency");
+    }
+  }
+  if (sumSteps.empty())
+    throw std::invalid_argument("sealed interval has no SUM");
+  const auto& statistics = item.role.workStatistics;
+  const auto recordPeerAdmission = [&](const DependencyEdge& edge) {
+    if (!statistics || !item.role.collectWorkerDiagnostics) return;
+    const auto& timing = item.inputTimings.at(index.inputTimingIndexByScope.at(edge.scope));
+    if (!timing.transferObservation) return;
+    const auto toNs = [] (std::chrono::steady_clock::time_point time) {
+      return std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count();
+    };
+    statistics->observeTransfer(*timing.transferObservation, item.role.inferenceEpoch,
+      toNs(timing.prefetchStartedAt), toNs(timing.fetchCompletedAt),
+      toNs(std::chrono::steady_clock::now()), NativeTransferPoint::WORKER_INPUT);
+  };
+  std::vector<const DependencyEdge*> prefetchAfterPublication;
+  std::size_t nextSum = 0;
+  bound.exchangeTensor = [&](const std::string& stepId, const NamedTensorView& partial,
+                             ndn::span<std::uint8_t> output) {
+    NativeWorkScope exchangeWork(statistics, "onnx-exchange-callback",
+                                 NativeWorkKind::LOCAL, item.role.inferenceEpoch);
+    if (nextSum >= sumSteps.size() || sumSteps[nextSum]->stepId != stepId)
+      throw std::invalid_argument("ONNX exchange does not match the next sealed SUM");
+    const auto& sum = *sumSteps[nextSum];
+    const auto local = std::find_if(sum.inputSlots.begin(), sum.inputSlots.end(),
+      [] (const auto& slot) { return slot.source == "LOCAL_STEP"; });
+    if (local == sum.inputSlots.end() ||
+        std::count_if(sum.inputSlots.begin(), sum.inputSlots.end(),
+          [] (const auto& slot) { return slot.source == "LOCAL_STEP"; }) != 1)
+      throw std::invalid_argument("sealed interval SUM requires a unique local partial");
+    const auto& remote = index.inputsByStep.at(stepId);
+    const auto sends = index.outputsByStep.find(local->producerStepId);
+    if (sends == index.outputsByStep.end())
+      throw std::invalid_argument("sealed interval SUM has no local publication endpoint");
+    const DependencyEdge* publication = nullptr;
+    for (const auto i : sends->second) {
+      const auto& edge = item.role.outputs[i];
+      if (edge.producerSlotId != local->producerSlotId) continue;
+      if (publication != nullptr || !isWindowedPartial(edge) || edge.tensors.size() != 1)
+        throw std::invalid_argument("sealed interval partial has an unsupported publication");
+      publication = &edge;
+    }
+    if (publication == nullptr || publication->producerProvider.empty())
+      throw std::invalid_argument("sealed interval partial has no admitted Producer");
+    const auto localKey = slotKey(local->producerStepId, local->producerSlotId);
+    if (item.publishedScopes.count(publication->scope) != 0 ||
+        item.producedSteps.count(localKey) != 0)
+      throw std::invalid_argument("sealed interval repeated a local partial");
+
+    std::map<std::string, TensorBundle> contributions;
+    for (const auto i : remote) {
+      const auto& edge = item.role.inputs[i];
+      if (!isWindowedPartial(edge) || !cancellable->supportsPromptPrefetchCancellation(edge) ||
+          edge.producerProvider.empty() || edge.producerProvider == publication->producerProvider)
+        throw std::invalid_argument("sealed interval peers require independent exact Data reads");
+      checkStepInputCurrent(item, edge);
+      if (const auto initial = ctx.inputsByScope.find(edge.scope);
+          initial != ctx.inputsByScope.end()) {
+        validateAdmittedTensorBundleForEdge(edge, initial->second);
+        auto value = admitPeerContribution(item.role, edge, initial->second);
+        if (!contributions.emplace(edge.consumerSlotId, std::move(value)).second)
+          throw std::invalid_argument("sealed interval SUM repeats a remote slot");
+        continue;
+      }
+      if (item.deferredInputsByScope.erase(edge.scope) != 0) {
+        if (item.role.collectWorkerDiagnostics) {
+          auto& timing = item.inputTimings.at(index.inputTimingIndexByScope.at(edge.scope));
+          startInputFetchTiming(item.role, item.sessionId, timing);
+        }
+        auto read = startRoleInput(*item.io, item.sessionId, edge, true);
+        const auto inserted = item.pendingInputsByScope.emplace(edge.scope,
+          PendingStepInput{std::move(read.result), std::move(read.notifyWhenReady),
+                           std::move(read.neededByStep)}).second;
+        if (!inserted)
+          throw std::logic_error("sealed interval starts a duplicate partial read");
+      }
+      auto& pending = item.pendingInputsByScope.at(edge.scope);
+      if (pending.neededByStep) pending.neededByStep->store(true, std::memory_order_relaxed);
+    }
+
+    NativeWorkScope publishWork(statistics, "onnx-exchange-local-publication", NativeWorkKind::LOCAL);
+    // ORT owns the partial for this callback. Share one owned copy between the
+    // reduction and the step result, and let publication encode it with lineage.
+    auto owner = std::make_shared<std::vector<std::uint8_t>>();
+    if (!partial.payload.empty()) owner->assign(partial.payload.begin(), partial.payload.end());
+    auto localView = partial;
+    localView.payload = {owner->data(), owner->size()};
+    auto bundle = localValue(std::move(localView), owner);
+    if (statistics) statistics->addCount("onnx.exchange.partialOwnedBytes", owner->size());
+    publishSealedStepOutput(item, *publication, bundle, std::chrono::steady_clock::now(),
+                            runtimeTimingEnabled);
+    item.producedSteps.emplace(localKey, bundle);
+    if (!contributions.emplace(local->slotId, std::move(bundle)).second)
+      throw std::invalid_argument("sealed interval SUM repeats the local slot");
+    publishWork.finish();
+
+    // With the first two exchanges already prefetched, issue the next read
+    // after publishing this partial so setup can overlap the peer's transfer.
+    // The current exchange still starts a missing read before publishing.
+    if (!prefetchAfterPublication.empty()) {
+      NativeWorkScope prefetchWork(statistics, "onnx-exchange-next-prefetch", NativeWorkKind::LOCAL);
+      const auto afterSum = static_cast<std::size_t>(&sum - steps.data()) + 1;
+      for (const auto* edge : prefetchAfterPublication) {
+        prefetchNext(afterSum, *edge);
+      }
+      prefetchAfterPublication.clear();
+    }
+
+    for (const auto i : remote) {
+      const auto& edge = item.role.inputs[i];
+      if (ctx.inputsByScope.count(edge.scope) != 0) continue;
+      auto pending = item.pendingInputsByScope.find(edge.scope);
+      const auto maxWait = stepInputDeadline(item);
+      NativeWorkScope waitWork(statistics, "onnx-exchange-peer-wait", NativeWorkKind::WAIT);
+      for (;;) {
+        checkStepInputCurrent(item, edge);
+        const auto wakeAt = std::min(maxWait, std::chrono::steady_clock::now() +
+                                               DEPENDENCY_GUARD_INTERVAL);
+        if (pending->second.result.wait_until(wakeAt) == std::future_status::ready)
+          break;
+      }
+      waitWork.finish();
+      NativeWorkScope admissionWork(statistics, "onnx-exchange-peer-admission", NativeWorkKind::LOCAL);
+      checkStepInputCurrent(item, edge);
+      auto value = admitFetchedStepInput(item, edge, pending->second.result.get());
+      item.pendingInputsByScope.erase(pending);
+      if (!contributions.emplace(edge.consumerSlotId, std::move(value)).second)
+        throw std::invalid_argument("sealed interval SUM repeats a remote slot");
+      recordPeerAdmission(edge);
+      prefetchAfterPublication.push_back(&edge);
+    }
+    auto views = sealedSumContributions(sum, contributions, item.role.stepPlanVersion, statistics);
+    const auto& first = views.front();
+    if (first.size() != 1 || first.front().elementType != partial.elementType ||
+        first.front().shape != partial.shape || first.front().payload.size() != output.size())
+      throw std::invalid_argument("sealed reduction output differs from the ONNX binding");
+    if (item.role.observeReduction) {
+      auto reduced = sumTensorBundleViews(sum.outputSlots.front().slotId, views, statistics);
+      if (item.executionGuard) item.executionGuard();
+      item.role.observeReduction(ctx, reduced);
+      const auto tensor = asSingle(reduced);
+      std::copy(tensor.payload.begin(), tensor.payload.end(), output.begin());
+    }
+    else {
+      sumSingleTensorBundleViewsInto(views, output, statistics);
+    }
+    ++nextSum;
+  };
+
+  if (item.executionGuard) item.executionGuard();
+  auto outputs = item.runner->run(bound);
+  if (item.executionGuard) item.executionGuard();
+  if (nextSum != sumSteps.size())
+    throw std::runtime_error("ONNX interval omitted a declared SUM");
+
+  NativeWorkScope outputWork(statistics, "onnx-interval-output", NativeWorkKind::LOCAL,
+                               item.role.inferenceEpoch);
+  std::map<std::string, TensorBundle> tensors;
+  for (auto& output : outputs) {
+    // Sampler and state consumers accept typed values. Keep the original
+    // child result alive so exposing an individual output only copies metadata.
+    const auto owner = std::make_shared<const TensorBundle>(std::move(output.second));
+    for (auto& tensor : decodeTensorBundleViews(*owner, statistics)) {
+      const auto name = tensor.name;
+      if (statistics) statistics->addCount("onnx.interval.outputReusedBytes", tensor.payload.size());
+      if (!tensors.emplace(name, localValue(std::move(tensor), owner)).second)
+        throw std::runtime_error("ONNX interval repeated an output: " + name);
+    }
+  }
+  for (const auto& [slot, name] : interval.outputs) {
+    item.producedSteps.emplace(slotKey(slot.first, slot.second), tensors.at(name));
+  }
+  for (const auto& name : item.role.stateOutputNames) {
+    if (const auto value = tensors.find(name); value != tensors.end())
+      item.stepStateScopes.emplace(name, value->second);
+  }
+  if (item.role.collectWorkerDiagnostics) {
+    if (auto run = item.runner->lastBackendExecution(); run && run->matches(bound))
+      item.stepBackendTimings.push_back({interval.firstStep, {}, "CALL_INTERVAL", std::move(*run)});
+  }
+  item.resumeStepIndex = steps.size();
+}
+
 std::optional<ProviderRoleResult>
 ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& item)
 {
@@ -1845,12 +2263,30 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
     for (std::size_t index = 0; index < item.inputTimings.size(); ++index) {
       stepIndex.inputTimingIndexByScope.emplace(item.inputTimings[index].scope, index);
     }
+    stepIndex.stateOutputNameSet.reserve(item.role.stateOutputNames.size());
+    for (const auto& name : item.role.stateOutputNames) {
+      stepIndex.stateOutputNameSet.insert(name);
+    }
   }
-  const auto& [lastUseOf, edgeKeys, inputsByStep, outputsByStep, inputTimingIndexByScope] =
-    *item.sealedStepIndex;
+  const auto& [lastUseOf, edgeKeys, inputsByStep, outputsByStep, inputTimingIndexByScope,
+               stateOutputNameSet] = *item.sealedStepIndex;
   const bool collectDiagnostics = item.role.collectWorkerDiagnostics;
   const bool runtimeTimingEnabled = std::getenv("NDNSF_DI_RUNTIME_TIMING") != nullptr;
   const std::vector<std::size_t> noEdges;
+  // Reuse the cached step execution context on WorkItem when available so
+  // resumes never deep-copy ctx (including inputsByScope and metadata maps).
+  std::optional<RoleExecutionContext> localStepContext;
+  RoleExecutionContext* stepContextPtr = nullptr;
+  if (item.boundStepContext) {
+    stepContextPtr = &(*item.boundStepContext);
+  }
+  else {
+    localStepContext.emplace(ctx);
+    localStepContext->roleSteps = item.role.steps;
+    localStepContext->streamEventSink = {};
+    stepContextPtr = &(*localStepContext);
+  }
+  RoleExecutionContext& stepContext = *stepContextPtr;
   const auto* cancellable = !item.role.stepScopedDependencyReads && item.role.generationLineage
     ? dynamic_cast<const PromptCancellableDependencyIo*>(item.io.get()) : nullptr;
   const auto startDeferred = [&](const auto& edge, bool neededByStep = false) {
@@ -1864,7 +2300,7 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
       }
       auto operation = startRoleInput(*item.io, item.sessionId, edge, true);
       const auto inserted = item.pendingInputsByScope.emplace(edge.scope, PendingStepInput{
-        std::move(operation.result).share(), std::move(operation.notifyWhenReady),
+        std::move(operation.result), std::move(operation.notifyWhenReady),
         std::move(operation.neededByStep)});
       if (!inserted.second)
         throw std::runtime_error("sealed step remote input started twice: " + edge.scope);
@@ -1913,6 +2349,14 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
       }
       if (hasPartial) ++partialSteps;
     }
+  };
+  std::vector<const DependencyEdge*> deferredPrefetchEdges;
+  const auto flushDeferredPrefetches = [&](auto fromStep) {
+    if (deferredPrefetchEdges.empty()) return;
+    for (const auto* admittedEdge : deferredPrefetchEdges) {
+      prefetchPartial(fromStep, GENERATION_PREFETCH_STEP_LIMIT - 1, admittedEdge);
+    }
+    deferredPrefetchEdges.clear();
   };
   const auto releaseStepInputs = [&](const NativeExecutionStepSpec& step, std::size_t stepIndex) {
     item.stepCollectedInputs.erase(step.stepId);
@@ -2047,9 +2491,58 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
             "sealed step remote input was never started: " + edge.scope);
         }
         if (pending->second.result.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
-          // Keep the compute lane available to the unit that can produce this input.
-          borrowAndSuspendOnEdge(item, edge, std::move(pending->second));
-          return std::nullopt;
+          // On a shared single-thread executor (application executor or 1-worker mode),
+          // ready peer completion tasks live in m_wakeup->readyDependencies and can only
+          // make progress on this thread. Drain up to a small bounded batch inline first
+          // so we avoid both a self-blocking sleep and an unnecessary suspend/resume.
+          if (m_useApplicationExecutor || m_workers.size() <= 1) {
+            constexpr std::size_t kMaxInlineDependencyDrains = 4;
+            for (std::size_t drained = 0;
+                 drained < kMaxInlineDependencyDrains &&
+                 pending->second.result.wait_for(std::chrono::seconds(0)) !=
+                   std::future_status::ready;
+                 ++drained) {
+              std::optional<DependencyReadyTask> readyTask;
+              {
+                std::lock_guard<std::mutex> lock(m_wakeup->mutex);
+                if (m_wakeup->stopping || m_wakeup->readyDependencies.empty()) break;
+                auto& queue = m_wakeup->readyDependencies;
+                auto next = queue.begin();
+                if (m_wakeup->mayBypassReadyDependency) {
+                  const auto needed = std::find_if(queue.begin(), queue.end(),
+                    [] (const auto& candidate) {
+                      return candidate.neededByStep &&
+                        candidate.neededByStep->load(std::memory_order_relaxed);
+                    });
+                  if (needed != queue.end()) next = needed;
+                }
+                m_wakeup->mayBypassReadyDependency = next == queue.begin();
+                readyTask = std::move(*next);
+                queue.erase(next);
+              }
+              try {
+                readyTask->run();
+              }
+              catch (...) {
+                logRuntimeWarn("Provider dependency completion task failed");
+              }
+            }
+          }
+          if (pending->second.result.wait_for(std::chrono::seconds(0)) !=
+              std::future_status::ready) {
+            // Only perform a bounded sleep-wait when separate threads can resolve the
+            // future; sleeping on a shared single-thread executor stalls the very thread
+            // that must run incoming dependency completions.
+            const bool canBurstWait = !m_useApplicationExecutor && m_workers.size() > 1;
+            constexpr auto burstWait = std::chrono::microseconds(250);
+            if (!canBurstWait ||
+                pending->second.result.wait_for(burstWait) != std::future_status::ready) {
+              flushDeferredPrefetches(std::next(stepIt));
+              // Keep the compute lane available to the unit that can produce this input.
+              borrowAndSuspendOnEdge(item, edge, std::move(pending->second));
+              return std::nullopt;
+            }
+          }
         }
         checkStepInputCurrent(item, edge);
         bundle = admitFetchedStepInput(item, edge, pending->second.result.get());
@@ -2062,7 +2555,10 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
       }
       if (cancellable && isWindowedPartial(edge) &&
           cancellable->supportsPromptPrefetchCancellation(edge)) {
-        prefetchPartial(std::next(stepIt), GENERATION_PREFETCH_STEP_LIMIT - 1, &edge);
+        // Defer starting the next-layer speculative prefetch until after the
+        // following CALL_SUBGRAPH publishes its partial, overlapping fetch
+        // setup with network transit instead of delaying ortRunBegin/publish.
+        deferredPrefetchEdges.push_back(&edge);
       }
       const auto timingIdx = inputTimingIndexByScope.find(edge.scope);
       if (item.role.workStatistics && timingIdx != inputTimingIndexByScope.end() &&
@@ -2114,82 +2610,15 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
       }
     }
     if (step.operation == "SUM") {
-      if (step.inputSlots.empty() || step.outputSlots.size() != 1)
-        throw std::invalid_argument("sealed SUM requires inputs and exactly one output");
-      // A SUM is admitted as a whole: every contribution it declares must already
-      // be present, because a reduction over a subset would silently produce a
-      // different tensor. This is the worker's admission duty, which is why the
-      // arithmetic function deliberately keeps no admission state of its own.
-      for (const auto& slot : step.inputSlots) {
-        if (inputs.find(slot.slotId) == inputs.end()) {
-          throw std::runtime_error(
-            "sealed SUM step is missing an admitted contribution: " + slot.slotId);
-        }
-      }
-      // Fixed rank order, not arrival order: C5 requires the same sum regardless
-      // of which partial arrived first. The sealed template lists the local slot
-      // first and the peers in rank order, so following it is deterministic.
-      //
-      // The contributions are read as views, whether a peer sent bytes or a local step
-      // handed over a typed value, and one bounded accumulator is built from them. Adding
-      // in place over views avoids decoding then re-encoding each contribution, and the
-      // inputs stay untouched because a published partial may still have readers.
-      const auto outputSlot = step.outputSlots.front().slotId;
-      std::vector<std::vector<NamedTensorView>> contributions;
-      contributions.reserve(step.inputSlots.size());
-      for (const auto& slot : step.inputSlots) {
-        const auto input = inputs.find(slot.slotId);
-        // The statistics owner is passed so the codec records what the SUM actually moved. The
-        // helper has had that ability since it was written, but the production worker never handed
-        // it the owner, so a C10 mechanism count read zero on a run that reduced every layer.
-        contributions.push_back(
-          decodeTensorBundleViews(input->second, item.role.workStatistics));
-      }
-      // A source CALL preserves its graph's SSA names. A reduced tensor can
-      // have a new output port even when both original partials share a name.
-      // Normalize only owned view names after checking that exact sealed contract; never
-      // rewrite a published partial or relax the codec's multi-member/name validation.
-      const bool portPlan = item.role.stepPlanVersion == NATIVE_STEP_PLAN_VERSION_V2;
-      const bool distinctPorts = portPlan &&
-        std::any_of(step.inputSlots.begin(), step.inputSlots.end(), [&] (const auto& slot) {
-          return slot.producerSlotId != step.inputSlots.front().producerSlotId;
-        });
-      const bool sharedMembers = std::all_of(contributions.begin(), contributions.end(),
-        [&] (const auto& values) {
-          const auto& first = contributions.front();
-          return values.size() == first.size() &&
-            std::equal(values.begin(), values.end(), first.begin(),
-              [] (const auto& left, const auto& right) { return left.name == right.name; });
-        });
-      const bool renamedPort = portPlan && contributions.front().size() == 1 &&
-        contributions.front().front().name == step.inputSlots.front().producerSlotId &&
-        contributions.front().front().name != outputSlot;
-      if (renamedPort || (distinctPorts && !sharedMembers)) {
-        const auto& output = step.outputSlots.front();
-        for (std::size_t index = 0; index < contributions.size(); ++index) {
-          const auto& input = step.inputSlots[index];
-          auto& values = contributions[index];
-          if (input.producerSlotId.empty() || values.size() != 1 ||
-              values.front().name != input.producerSlotId ||
-              input.dtype != "float32" || input.dtype != output.dtype ||
-              input.shape != output.shape || input.layoutDigest != output.layoutDigest ||
-              values.front().elementType != TensorElementType::Float32 ||
-              values.front().shape.size() != output.shape.size())
-            throw std::invalid_argument("sealed single-value SUM operand differs from its port");
-          for (std::size_t axis = 0; axis < output.shape.size(); ++axis) {
-            const auto* extent = std::get_if<std::int64_t>(&output.shape[axis]);
-            if (extent != nullptr && *extent != values.front().shape[axis])
-              throw std::invalid_argument("sealed single-value SUM shape differs from its port");
-          }
-          values.front().name = outputSlot;
-        }
-      }
-      auto output = sumTensorBundleViews(outputSlot, contributions, item.role.workStatistics);
+      const auto views = sealedSumContributions(step, inputs, item.role.stepPlanVersion,
+                                               item.role.workStatistics);
+      auto output = sumTensorBundleViews(step.outputSlots.front().slotId, views,
+                                        item.role.workStatistics);
       if (item.role.observeReduction) {
         if (item.executionGuard) item.executionGuard();
         item.role.observeReduction(ctx, output);
       }
-      produced.emplace(step.stepId + "\n" + outputSlot, std::move(output));
+      produced.emplace(step.stepId + "\n" + step.outputSlots.front().slotId, std::move(output));
       releaseStepInputs(step, item.resumeStepIndex);
       continue;
     }
@@ -2198,17 +2627,26 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
       throw std::invalid_argument("sealed step has an unsupported operation");
     }
 
+    if (const auto* interval = item.runner->stepInterval();
+        interval != nullptr && interval->firstStep == step.stepId) {
+      flushDeferredPrefetches(std::next(stepIt));
+      runSealedInterval(item, *interval, ctx, inputs,
+        [&](std::size_t next, const DependencyEdge& edge) {
+          prefetchPartial(steps.begin() + static_cast<std::ptrdiff_t>(next),
+                          GENERATION_PREFETCH_STEP_LIMIT - 1, &edge);
+        }, runtimeTimingEnabled);
+      break;
+    }
+
     // One runner call for exactly this step. The context names the step and its
     // slot values, so the adapter resolves its entry from the sealed table rather
     // than deciding anything about ordering.
-    RoleExecutionContext stepContext = ctx;
     stepContext.activeStep =
       std::shared_ptr<const NativeExecutionStepSpec>(item.role.steps, &step);
-    stepContext.roleSteps = item.role.steps;
     stepContext.stepInputsBySlot = std::move(inputs);
-    stepContext.streamEventSink = {};
     if (item.executionGuard) item.executionGuard();
     const auto outputs = item.runner->run(stepContext);
+    stepContext.stepInputsBySlot.clear();
     const auto stepOutputReadyAt = collectDiagnostics ? std::chrono::steady_clock::now() :
       std::chrono::steady_clock::time_point{};
     // Carry this step's own backend call forward. Reading the runner's latest snapshot at the end
@@ -2249,10 +2687,12 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
     // here would make every epoch report a missing state output even though the
     // adapter produced it. Only declared state names are kept, so an adapter cannot
     // smuggle an undeclared scope into the result.
-    for (const auto& name : item.role.stateOutputNames) {
-      const auto found = outputs.find(name);
-      if (found == outputs.end()) continue;
-      stateScopes.emplace(name, found->second);
+    if (!stateOutputNameSet.empty()) {
+      for (const auto& entry : outputs) {
+        if (stateOutputNameSet.count(entry.first) != 0) {
+          stateScopes.emplace(entry.first, entry.second);
+        }
+      }
     }
 
     // Publish this step's remote partial now, not after the unit finishes. A peer
@@ -2269,69 +2709,11 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
         throw std::runtime_error(
           "sealed step output edge has no produced value: " + edge.scope);
       }
-      auto bundle = value->second;
-      // The same stripping the final pass applies: Provider-local state never
-      // travels, and a peer must not receive a bundle that would be rejected as a
-      // dependency for naming state.
-      for (const auto& tensor : edge.tensors) {
-        if (std::find(item.role.stateOutputNames.begin(),
-                      item.role.stateOutputNames.end(), tensor) !=
-            item.role.stateOutputNames.end()) {
-          throw std::logic_error(
-            "planned dependency explicitly names Provider-local decode state");
-        }
-      }
-      auto stripped = withoutProviderLocalState(bundle, item.role.stateOutputNames,
-                                                item.role.workStatistics);
-      stripped.localDelivery.reset();
-      // A generation-bound unit stamps every dependency it publishes. This early path skipped it, so
-      // a partial sent here reached the peer with no round, prefix or position binding -- and the
-      // final pass, which does stamp, never sees it because `publishedScopes` already covers it.
-      if (item.role.generationLineage) {
-        auto lineage = *item.role.generationLineage;
-        lineage.producerRole = edge.producerRole;
-        lineage.consumerRole = partialLineageConsumer(edge);
-        lineage.operationIndex = edge.collectiveOperationIndex;
-        stripped = attachGenerationEpochLineage(stripped, lineage);
-      }
-      validateTensorBundleForEdge(edge, stripped, false);
-#ifdef NDNSF_DI_EXPERIMENT_FAULTS
-      NativeFaultInjection::instance().checkpoint(
-        NativeFaultPoint::BeforePublish, item.role.role, item.sessionId);
-#endif
-      // Charge the transfer where it actually happens. The final pass skips this
-      // edge, so leaving it out here would make the timing ledger claim the partial
-      // was never sent.
-      if (collectDiagnostics) completeStageTransferObservation(edge, stripped, "send");
-      if (item.executionGuard) item.executionGuard();
-      const auto partialPublishStartedAt = collectDiagnostics ? std::chrono::steady_clock::now() :
-        std::chrono::steady_clock::time_point{};
-      item.io->publishOutput(item.sessionId, edge, stripped);
-      item.publishedScopes.insert(edge.scope);
-      if (collectDiagnostics) {
-        const auto partialPublishDoneAt = std::chrono::steady_clock::now();
-        OutputPublishTiming partialTiming;
-        partialTiming.producerRole = edge.producerRole;
-        partialTiming.scope = edge.scope;
-        partialTiming.plannedDataName = edge.plannedDataName;
-        partialTiming.plannedSegmentNames = plannedSegmentNamesForEdge(edge);
-        partialTiming.expectedSegments = edge.expectedSegments;
-        partialTiming.expectedBytes = edge.expectedBytes;
-        // A local value has no payload; its cost is what the transport will materialize from it,
-        // so the recorded size is the wire size rather than zero. Recording `payload.size()` here
-        // made every local partial claim it sent nothing.
-        partialTiming.bytes = stagedWireBytes(stripped);
-        partialTiming.transferObservation = stripped.transferObservation;
-        partialTiming.outputReadyAt = stepOutputReadyAt;
-        partialTiming.publishStartedAt = partialPublishStartedAt;
-        partialTiming.publishDoneAt = partialPublishDoneAt;
-        item.outputTimings.push_back(std::move(partialTiming));
-      }
-      if (runtimeTimingEnabled) {
-        logRuntimeTrace("NDNSF_DI_WORKER event=step_partial_published role=" +
-                        item.role.role + " scope=" + edge.scope);
-      }
+      publishSealedStepOutput(item, edge, value->second, stepOutputReadyAt,
+                              runtimeTimingEnabled);
     }
+    // Issue any deferred next-layer prefetches now that our partial is on the wire.
+    flushDeferredPrefetches(std::next(stepIt));
     // Every peer edge from this CALL has committed by this point. A slot
     // without a future local read or a requested result can now be released.
     for (const auto& slot : step.outputSlots) {
@@ -2339,6 +2721,7 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
       if (edgeKeys.count(key) != 0 && lastUseOf.count(key) == 0) produced.erase(key);
     }
   }
+  flushDeferredPrefetches(steps.end());
 
   // Unpublished edges still need a value for the final publication pass.
   for (const auto& edge : item.role.outputs) {
@@ -2458,120 +2841,141 @@ ProviderRoleWorker::runReadyRole(WorkItem& item)
   }
   const bool firstTurn = !item.inputsBound;
   item.inputsBound = true;
-
-  NativeWorkScope inputWork(item.role.workStatistics, "role-input-bind", NativeWorkKind::LOCAL);
-  RoleExecutionContext ctx;
-  if (item.role.captureBackendTensors) {
-    ctx.observeBackendTensor = [&, remaining = std::size_t{32U * 1024U * 1024U}]
-      (const NamedTensorView& tensor) mutable {
-      if (result.backendTensors.size() == 256 || tensor.payload.empty() ||
-          tensor.payload.size() > remaining) {
-        throw std::runtime_error("native backend diagnostics exceed the epoch budget");
-      }
-      result.backendTensors.push_back({tensor.name, tensor.elementType, tensor.shape,
-                                      {tensor.payload.begin(), tensor.payload.end()}});
-      remaining -= tensor.payload.size();
-    };
-  }
-  ctx.automaticBinding = std::move(automaticBinding);
-  result.automaticBinding = ctx.automaticBinding;
-  ctx.executionGuard = item.executionGuard;
-  ctx.workStatistics = item.role.workStatistics;
-  ctx.sessionId = item.sessionId;
-  ctx.role = item.role.role;
-  ctx.requestId = item.role.requestId;
-  ctx.providerBootId = item.role.candidateDecodeStateIdentity ?
-    item.role.candidateDecodeStateIdentity->providerBootId : item.role.providerBootId;
-  if (ctx.providerBootId.empty()) ctx.providerBootId = "none";
-  ctx.attemptEpoch = item.role.attemptEpoch;
-  ctx.inferenceEpoch = item.role.inferenceEpoch;
-  ctx.streamingStateExecution = item.role.streamingStateExecution;
-  ctx.generationLineage = item.role.generationLineage;
-  if (item.role.candidateDecodeStateIdentity) {
-    const auto current =
-      item.role.candidateDecodeStateIdentity->prefixTokenCount;
-    std::uint32_t previous = 0;
-    if (item.role.predecessorDecodeStateIdentity) {
-      previous = item.role.predecessorDecodeStateIdentity->prefixTokenCount;
-    }
-    else if (item.role.conversationStateBinding) {
-      previous =
-        item.role.conversationStateBinding->identity.prefixTokenCount;
-    }
-    if (current <= previous) {
-      throw std::logic_error(
-        "Provider generation input token count is not a strict prefix extension");
-    }
-    ctx.generationInputTokenCount = current - previous;
-  }
-  ctx.inputsByScope = inputsByScope;
-  ctx.streamEventSink = item.eventSink;
-  if (item.eventSink && item.executionGuard) {
-    ctx.streamEventSink = [sink = item.eventSink, guard = item.executionGuard] (const auto& payload) {
-      guard();
-      return sink(payload);
-    };
-  }
-  // A step-carrying unit admits each remote input when the step that needs it
-  // runs, so requiring every declared input here would reintroduce the wait-all
-  // gate this path exists to remove. Each awaited bundle is validated at that
-  // point instead, so an unvalidated input still cannot reach a step.
-  const bool stepsAwaitTheirOwnInputs =
-    item.role.steps && !item.role.steps->empty();
-  for (const auto& edge : item.role.inputs) {
-    const auto input = ctx.inputsByScope.find(edge.scope);
-    if (input == ctx.inputsByScope.end()) {
-      if (stepsAwaitTheirOwnInputs) continue;
-      throw std::runtime_error(
-        "Provider role is missing a declared input: " + edge.scope);
-    }
-    validateAdmittedTensorBundleForEdge(edge, input->second);
-    ctx.inputEdgesByScope.emplace(edge.scope, edge);
-  }
-  if (std::getenv("NDNSF_DI_RUNTIME_TIMING") != nullptr) {
-    NativeWorkScope traceWork(item.role.workStatistics, "role-input-trace",
-                              NativeWorkKind::UNCLASSIFIED);
-    logRuntimeTrace("NDNSF_DI_WORKER event=inputs_validated role=" + item.role.role);
-  }
-
-  // Automatic admission is request-owned and must run even for equal bytes.
-  // Reuse the immutable model/session, not an unchecked prior execution.
-  if (!ctx.automaticBinding) {
-    if (!item.exactForwardKey) {
-      NativeWorkScope keyWork(item.role.workStatistics, "role-exact-forward-cache-key",
-                              NativeWorkKind::LOCAL);
-      item.exactForwardKey = exactForwardCacheKeyFor(item, runner.get(), inputsByScope);
-    }
-    result.exactForwardCacheKey = *item.exactForwardKey;
-  }
-  if (std::getenv("NDNSF_DI_RUNTIME_TIMING") != nullptr) {
-    NativeWorkScope traceWork(item.role.workStatistics, "role-input-trace",
-                              NativeWorkKind::UNCLASSIFIED);
-    logRuntimeTrace("NDNSF_DI_WORKER event=cache_key role=" + item.role.role);
-  }
-  // A streamed terminal runner has an externally visible side effect: it
-  // submits token/event payloads through the sink. Reusing only its Tensor
-  // outputs would suppress those events on a retry and could turn a complete
-  // transcript into the legacy single-final-event fallback. Keep this cache
-  // limited to pure dependency-producing executions.
-  if (item.executionGuard) {
-    NativeWorkScope guardWork(item.role.workStatistics, "role-input-authorization",
-                              NativeWorkKind::UNCLASSIFIED);
-    item.executionGuard();
-  }
-  const bool hasStreamSideEffect = static_cast<bool>(item.eventSink);
-  // A generation epoch may update adapter-owned KV or depend on lineage not
-  // represented in the pure-output cache key, even with equal tensor bytes.
-  // Reusing a loaded runner must not suppress that state transition.
-  // A step-carrying role must not take the pure-output cache. Its key is built from the admitted
-  // input scopes and covers no part of the template, so two roles with the same inputs but different
-  // steps would collide -- and a hit would return outputs without running any step, which is the
-  // "silently skip the computation" C4 forbids. The three conditions below exclude the streaming and
-  // lineage paths; the template path is a fourth exclusion, not an exception to them.
   const bool sealedTemplate = item.role.steps && !item.role.steps->empty();
-  const bool canReuseOutputs = !ctx.automaticBinding && !hasStreamSideEffect &&
-    !item.role.streamingStateExecution && !item.role.generationLineage && !sealedTemplate;
-  inputWork.finish();
+  const bool reuseBoundStepContext =
+    !firstTurn && sealedTemplate && item.boundStepContext.has_value();
+
+  RoleExecutionContext localCtx;
+  RoleExecutionContext* activeCtx = nullptr;
+  bool hasStreamSideEffect = static_cast<bool>(item.eventSink);
+  bool canReuseOutputs = false;
+
+  if (reuseBoundStepContext) {
+    activeCtx = &(*item.boundStepContext);
+    result.automaticBinding = activeCtx->automaticBinding;
+    if (item.exactForwardKey) {
+      result.exactForwardCacheKey = *item.exactForwardKey;
+    }
+    if (item.executionGuard) {
+      NativeWorkScope guardWork(item.role.workStatistics, "role-input-authorization",
+                                NativeWorkKind::UNCLASSIFIED);
+      item.executionGuard();
+    }
+  }
+  else {
+    NativeWorkScope inputWork(item.role.workStatistics, "role-input-bind", NativeWorkKind::LOCAL);
+    RoleExecutionContext& ctx = localCtx;
+    if (item.role.captureBackendTensors) {
+      ctx.observeBackendTensor = [&, remaining = std::size_t{32U * 1024U * 1024U}]
+        (const NamedTensorView& tensor) mutable {
+        if (result.backendTensors.size() == 256 || tensor.payload.empty() ||
+            tensor.payload.size() > remaining) {
+          throw std::runtime_error("native backend diagnostics exceed the epoch budget");
+        }
+        result.backendTensors.push_back({tensor.name, tensor.elementType, tensor.shape,
+                                        {tensor.payload.begin(), tensor.payload.end()}});
+        remaining -= tensor.payload.size();
+      };
+    }
+    ctx.automaticBinding = std::move(automaticBinding);
+    result.automaticBinding = ctx.automaticBinding;
+    ctx.executionGuard = item.executionGuard;
+    ctx.workStatistics = item.role.workStatistics;
+    ctx.sessionId = item.sessionId;
+    ctx.role = item.role.role;
+    ctx.requestId = item.role.requestId;
+    ctx.providerBootId = item.role.candidateDecodeStateIdentity ?
+      item.role.candidateDecodeStateIdentity->providerBootId : item.role.providerBootId;
+    if (ctx.providerBootId.empty()) ctx.providerBootId = "none";
+    ctx.attemptEpoch = item.role.attemptEpoch;
+    ctx.inferenceEpoch = item.role.inferenceEpoch;
+    ctx.streamingStateExecution = item.role.streamingStateExecution;
+    ctx.generationLineage = item.role.generationLineage;
+    if (item.role.candidateDecodeStateIdentity) {
+      const auto current =
+        item.role.candidateDecodeStateIdentity->prefixTokenCount;
+      std::uint32_t previous = 0;
+      if (item.role.predecessorDecodeStateIdentity) {
+        previous = item.role.predecessorDecodeStateIdentity->prefixTokenCount;
+      }
+      else if (item.role.conversationStateBinding) {
+        previous =
+          item.role.conversationStateBinding->identity.prefixTokenCount;
+      }
+      if (current <= previous) {
+        throw std::logic_error(
+          "Provider generation input token count is not a strict prefix extension");
+      }
+      ctx.generationInputTokenCount = current - previous;
+    }
+    ctx.inputsByScope = inputsByScope;
+    ctx.streamEventSink = item.eventSink;
+    if (item.eventSink && item.executionGuard) {
+      ctx.streamEventSink = [sink = item.eventSink, guard = item.executionGuard] (const auto& payload) {
+        guard();
+        return sink(payload);
+      };
+    }
+    // A step-carrying unit admits each remote input when the step that needs it
+    // runs, so requiring every declared input here would reintroduce the wait-all
+    // gate this path exists to remove. Each awaited bundle is validated at that
+    // point instead, so an unvalidated input still cannot reach a step.
+    const bool stepsAwaitTheirOwnInputs = sealedTemplate;
+    for (const auto& edge : item.role.inputs) {
+      const auto input = ctx.inputsByScope.find(edge.scope);
+      if (input == ctx.inputsByScope.end()) {
+        if (stepsAwaitTheirOwnInputs) continue;
+        throw std::runtime_error(
+          "Provider role is missing a declared input: " + edge.scope);
+      }
+      validateAdmittedTensorBundleForEdge(edge, input->second);
+      ctx.inputEdgesByScope.emplace(edge.scope, edge);
+    }
+    if (std::getenv("NDNSF_DI_RUNTIME_TIMING") != nullptr) {
+      NativeWorkScope traceWork(item.role.workStatistics, "role-input-trace",
+                                NativeWorkKind::UNCLASSIFIED);
+      logRuntimeTrace("NDNSF_DI_WORKER event=inputs_validated role=" + item.role.role);
+    }
+
+    // Automatic admission is request-owned and must run even for equal bytes.
+    // Reuse the immutable model/session, not an unchecked prior execution.
+    if (!ctx.automaticBinding) {
+      if (!item.exactForwardKey) {
+        NativeWorkScope keyWork(item.role.workStatistics, "role-exact-forward-cache-key",
+                                NativeWorkKind::LOCAL);
+        item.exactForwardKey = exactForwardCacheKeyFor(item, runner.get(), inputsByScope);
+      }
+      result.exactForwardCacheKey = *item.exactForwardKey;
+    }
+    if (std::getenv("NDNSF_DI_RUNTIME_TIMING") != nullptr) {
+      NativeWorkScope traceWork(item.role.workStatistics, "role-input-trace",
+                                NativeWorkKind::UNCLASSIFIED);
+      logRuntimeTrace("NDNSF_DI_WORKER event=cache_key role=" + item.role.role);
+    }
+    // A streamed terminal runner has an externally visible side effect: it
+    // submits token/event payloads through the sink. Reusing only its Tensor
+    // outputs would suppress those events on a retry and could turn a complete
+    // transcript into the legacy single-final-event fallback. Keep this cache
+    // limited to pure dependency-producing executions.
+    if (item.executionGuard) {
+      NativeWorkScope guardWork(item.role.workStatistics, "role-input-authorization",
+                                NativeWorkKind::UNCLASSIFIED);
+      item.executionGuard();
+    }
+    canReuseOutputs = !ctx.automaticBinding && !hasStreamSideEffect &&
+      !item.role.streamingStateExecution && !item.role.generationLineage && !sealedTemplate;
+    if (sealedTemplate && !item.role.captureBackendTensors) {
+      ctx.roleSteps = item.role.steps;
+      ctx.streamEventSink = {};
+      item.boundStepContext.emplace(std::move(ctx));
+      activeCtx = &(*item.boundStepContext);
+    }
+    else {
+      activeCtx = &localCtx;
+    }
+    inputWork.finish();
+  }
+  RoleExecutionContext& ctx = *activeCtx;
   if (firstTurn && item.role.workStatistics) {
     const auto admitted = std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::steady_clock::now().time_since_epoch()).count();

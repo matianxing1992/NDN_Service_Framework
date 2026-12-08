@@ -66,6 +66,26 @@ stateDigest(char value)
   return "sha256:" + std::string(64, value);
 }
 
+GenerationEpochLineageV1
+transferInspectionLineage()
+{
+  GenerationEpochLineageV1 lineage;
+  lineage.requestId = "request-inspect";
+  lineage.attemptEpoch = 1;
+  lineage.planDigest = stateDigest('1');
+  lineage.generationId = "generation-inspect";
+  lineage.streamEpoch = 3;
+  lineage.inferenceEpoch = 2;
+  lineage.transitionKind = GenerationEpochLineageV1::DECODE;
+  lineage.logicalPrefixDigest = stateDigest('2');
+  lineage.logicalPrefixTokenCount = 5;
+  lineage.positionDigest = stateDigest('3');
+  lineage.producerRole = "/Stage/0";
+  lineage.consumerRole = "/Stage/1";
+  lineage.operationIndex = 9;
+  return lineage;
+}
+
 DecodeStateIdentityV1
 exactStateIdentity(std::string requestId = "request-a",
                    std::uint64_t attemptEpoch = 1,
@@ -3315,6 +3335,128 @@ BOOST_AUTO_TEST_CASE(GenerationEpochLineageRejectsUnknownOrInconsistentTransitio
   lineage.transitionKind = GenerationEpochLineageV1::DECODE;
   lineage.inferenceEpoch = 0;
   BOOST_CHECK_THROW(lineage.validate(), std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(TensorBundleTransferInspectionMatchesEncodedPayloadAccounting)
+{
+  const auto bundle = makeEncodedTensorBundle(
+    "activation",
+    {makeFloat32Tensor("x", {1, 2}, floatPayload({1.0f, 2.0f})),
+     makeFloat32Tensor("y", {1, 3}, floatPayload({3.0f, 4.0f, 5.0f}))});
+
+  const auto inspected = inspectTensorBundleForTransfer(bundle);
+  BOOST_CHECK_EQUAL(inspected.tensorBytes, 5U * sizeof(float));
+  BOOST_CHECK(!inspected.lineage.has_value());
+  BOOST_CHECK_EQUAL(inspected.tensorBytes, tensorPayloadBytes(bundle));
+}
+
+BOOST_AUTO_TEST_CASE(TensorBundleTransferInspectionExtractsEncodedLineageWithoutCountingIt)
+{
+  const auto lineage = transferInspectionLineage();
+  const auto original = makeEncodedTensorBundle(
+    "activation",
+    {NamedTensor{"hidden_states", TensorElementType::Float32, {1},
+                 rawTensorPayload<float>({1.0f})}});
+  const auto attached = attachGenerationEpochLineage(original, lineage);
+
+  const auto inspected = inspectTensorBundleForTransfer(attached);
+  BOOST_REQUIRE(inspected.lineage.has_value());
+  BOOST_CHECK(*inspected.lineage == lineage);
+  BOOST_CHECK_EQUAL(inspected.tensorBytes, tensorPayloadBytes(attached));
+  BOOST_CHECK_EQUAL(inspected.tensorBytes, sizeof(float));
+  BOOST_CHECK(inspected.tensorBytes < attached.payload.size());
+}
+
+BOOST_AUTO_TEST_CASE(TensorBundleTransferInspectionReportsRawLegacyPayloadBytes)
+{
+  const TensorBundle raw{"legacy", std::vector<std::uint8_t>{1, 2, 3}, 1};
+  const auto inspected = inspectTensorBundleForTransfer(raw);
+  BOOST_CHECK_EQUAL(inspected.tensorBytes, 3U);
+  BOOST_CHECK(!inspected.lineage.has_value());
+  BOOST_CHECK_EQUAL(inspected.tensorBytes, tensorPayloadBytes(raw));
+
+  const TensorBundle empty{"legacy-empty", std::vector<std::uint8_t>{}, 0};
+  const auto emptyInspected = inspectTensorBundleForTransfer(empty);
+  BOOST_CHECK_EQUAL(emptyInspected.tensorBytes, 0U);
+  BOOST_CHECK(!emptyInspected.lineage.has_value());
+}
+
+BOOST_AUTO_TEST_CASE(TensorBundleTransferInspectionHandlesLocalValuesAndRejectsMixedStorage)
+{
+  const std::vector<NamedTensor> tensors{
+    {"x", TensorElementType::Float32, {2}, floatPayload({1.0f, 2.0f})}};
+  auto storage = std::make_shared<const std::vector<NamedTensor>>(tensors);
+  std::vector<NamedTensorView> views;
+  for (const auto& tensor : *storage) {
+    views.push_back({tensor.name, tensor.elementType, tensor.shape,
+                     ndn::span<const std::uint8_t>(tensor.payload)});
+  }
+  TensorBundle local;
+  local.name = "local";
+  local.localTensors = std::make_shared<const LocalTensorBundle>(
+    LocalTensorBundle{std::move(views), storage});
+
+  const auto inspected = inspectTensorBundleForTransfer(local);
+  BOOST_CHECK_EQUAL(inspected.tensorBytes, 0U);
+  BOOST_CHECK(!inspected.lineage.has_value());
+  BOOST_CHECK_EQUAL(tensorPayloadBytes(local), 0U);
+
+  const auto lineage = transferInspectionLineage();
+  const auto withLineage = attachGenerationEpochLineage(local, lineage);
+  const auto lineageInspected = inspectTensorBundleForTransfer(withLineage);
+  BOOST_CHECK_EQUAL(lineageInspected.tensorBytes, 0U);
+  BOOST_REQUIRE(lineageInspected.lineage.has_value());
+  BOOST_CHECK(*lineageInspected.lineage == lineage);
+
+  auto mixed = local;
+  mixed.payload = std::vector<std::uint8_t>{1, 2, 3};
+  BOOST_CHECK_THROW(inspectTensorBundleForTransfer(mixed), std::invalid_argument);
+  BOOST_CHECK_THROW(extractGenerationEpochLineage(mixed), std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(TensorBundleTransferInspectionRejectsMalformedTruncatedAndDuplicateLineage)
+{
+  const auto& reserved = generationEpochLineageTensorName();
+  const auto lineage = transferInspectionLineage();
+  const auto original = makeEncodedTensorBundle(
+    "activation",
+    {NamedTensor{"hidden_states", TensorElementType::Float32, {1},
+                 rawTensorPayload<float>({1.0f})}});
+  const auto attached = attachGenerationEpochLineage(original, lineage);
+  const auto views = decodeTensorBundleViews(attached);
+  const auto found = std::find_if(views.begin(), views.end(),
+    [&reserved] (const auto& tensor) { return tensor.name == reserved; });
+  BOOST_REQUIRE(found != views.end());
+  const std::vector<std::uint8_t> lineageWire(found->payload.begin(), found->payload.end());
+  BOOST_REQUIRE_GT(lineageWire.size(), 1U);
+
+  const auto malformed = makeEncodedTensorBundle(
+    "malformed",
+    {NamedTensor{reserved, TensorElementType::UInt8,
+                 {static_cast<std::int64_t>(lineageWire.size()), 1},
+                 std::vector<std::uint8_t>(lineageWire.size(), 0)}});
+  std::vector<std::uint8_t> truncated(lineageWire.begin(), lineageWire.end() - 1);
+  const auto truncatedBundle = makeEncodedTensorBundle(
+    "truncated",
+    {NamedTensor{reserved, TensorElementType::UInt8,
+                 {static_cast<std::int64_t>(truncated.size())}, truncated}});
+  const auto duplicate = makeEncodedTensorBundle(
+    "duplicate",
+    {NamedTensor{reserved, TensorElementType::UInt8,
+                 {static_cast<std::int64_t>(lineageWire.size())}, lineageWire},
+     NamedTensor{reserved, TensorElementType::UInt8,
+                 {static_cast<std::int64_t>(lineageWire.size())}, lineageWire}});
+
+  BOOST_CHECK_THROW(inspectTensorBundleForTransfer(malformed), std::invalid_argument);
+  BOOST_CHECK_THROW(extractGenerationEpochLineage(malformed), std::invalid_argument);
+  BOOST_CHECK_THROW(inspectTensorBundleForTransfer(truncatedBundle), std::invalid_argument);
+  BOOST_CHECK_THROW(extractGenerationEpochLineage(truncatedBundle), std::invalid_argument);
+  BOOST_CHECK_THROW(inspectTensorBundleForTransfer(duplicate), std::invalid_argument);
+  BOOST_CHECK_THROW(extractGenerationEpochLineage(duplicate), std::invalid_argument);
+  // Payload accounting alone accepts these; lineage extraction runs first.
+  BOOST_CHECK_NO_THROW(tensorPayloadBytes(malformed));
+  BOOST_CHECK_NO_THROW(tensorPayloadBytes(truncatedBundle));
+  BOOST_CHECK_NO_THROW(tensorPayloadBytes(duplicate));
 }
 
 BOOST_AUTO_TEST_CASE(NativeTensorBundleCodecRoundTripsPilotDtypesDynamicShapesAndKvOutputs)

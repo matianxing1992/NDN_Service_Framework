@@ -3925,7 +3925,8 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
                    const std::optional<ExactConversation>& exact = {},
                    const std::optional<FixedRoleConversation>& fixed = {},
                    const std::filesystem::path& deepseekReferenceIndex = {},
-                   bool deepseekDiagnostic = false)
+                   bool deepseekDiagnostic = false,
+                   std::optional<int> cudaReferenceDevice = std::nullopt)
 {
   const auto state = readJson(statePath);
   const bool slurm = state.contains("job_id");
@@ -3980,7 +3981,7 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
   const auto& request = requesterConfig.at("request");
   if (config.value("performance_only", false)) {
     if (!state.value("performance_only", false) || !minindn || !modelReference || exact ||
-        requireDistributedGpu || !referenceSourcePath.empty() ||
+        requireDistributedGpu || cudaReferenceDevice || !referenceSourcePath.empty() ||
         state.value("diagnostic_logging", false) || state.value("runtime_timing", false) ||
         requesterConfig.contains("statistics_file") || requesterConfig.contains("oracle") ||
         requesterConfig.at("conversation").contains("checkpoint_output_file"))
@@ -4721,9 +4722,11 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
       }
     }
     receipt["modelReference"] = spec220::oracle::validateOnnxReference(
-      referenceRequester, *versions.begin(), captures);
+      referenceRequester, *versions.begin(), captures, cudaReferenceDevice);
     receipt["checkpointAuthentication"] = receipt.at("modelReference").at("checkpointAuthentication");
-    receipt["scope"] = "deployment-unsplit-model-reference";
+    receipt["scope"] = cudaReferenceDevice ? "deployment-unsplit-cuda-diagnostic"
+                                          : "deployment-unsplit-model-reference";
+    if (cudaReferenceDevice) receipt["referenceCudaDevice"] = *cudaReferenceDevice;
   }
   if (exact) {
     receipt["exactConversation"] = {{"tokensPerTurn", exact->tokensPerTurn},
@@ -5134,7 +5137,7 @@ main(int argc, char** argv)
                  " --run-root DIRECTORY\n"
               << "       " << argv[0] << " --deployment-state FILE [--require-multi-token]"
                  " [--require-distributed-gpu] [--model-reference]"
-                 " [--model-reference-source FILE]"
+                 " [--model-reference-source FILE] [--model-reference-cuda DEVICE]"
                  " [--require-exact-conversation TOKENS PROVIDERS |"
                  " --require-fixed-role-conversation INPUT_TOKENS OUTPUT_TOKENS]"
                  " [--deepseek-reference-index FILE [--deepseek-diagnostic]]\n"
@@ -5157,6 +5160,7 @@ main(int argc, char** argv)
   const char* referenceSourceArg = nullptr;
   const char* deepseekReferenceArg = nullptr;
   const char* reconciliationProbeArg = nullptr;
+  std::optional<int> cudaReferenceDevice;
   const auto parseCount = [] (std::string_view input, std::uint64_t& count) {
     const auto end = input.data() + input.size();
     const auto result = std::from_chars(input.data(), end, count);
@@ -5172,6 +5176,14 @@ main(int argc, char** argv)
     else if (option == "--require-multi-token" && !multiToken) multiToken = true;
     else if (option == "--require-distributed-gpu" && !distributedGpu) distributedGpu = true;
     else if (option == "--model-reference" && !modelReference) modelReference = true;
+    else if (option == "--model-reference-cuda" && !cudaReferenceDevice && i + 1 < argc) {
+      const std::string_view value(argv[++i]);
+      const auto end = value.data() + value.size();
+      int device = -1;
+      const auto parsed = std::from_chars(value.data(), end, device);
+      if (parsed.ec != std::errc{} || parsed.ptr != end || device < 0) invalidOptions = true;
+      else cudaReferenceDevice = device;
+    }
     else if (option == "--model-reference-source" && !referenceSourceArg && i + 1 < argc)
       referenceSourceArg = argv[++i];
     else if (option == "--deepseek-reference-index" && !deepseekReferenceArg && i + 1 < argc)
@@ -5219,6 +5231,8 @@ main(int argc, char** argv)
   }
   if (invalidOptions || ((distributedGpu || modelReference) && !deploymentStateArg) ||
       (referenceSourceArg && (!modelReference || !deploymentStateArg)) ||
+      (cudaReferenceDevice && (!modelReference || !deploymentStateArg || exact || fixed ||
+                               deepseekReferenceArg)) ||
       (deepseekReferenceArg && !deploymentStateArg) ||
       (deepseekDiagnostic && !deepseekReferenceArg) ||
       (reconciliationProbeArg && (repoLifecycle || deploymentStateArg ||
@@ -5244,7 +5258,7 @@ main(int argc, char** argv)
                  " --run-root DIRECTORY\n"
               << "       " << argv[0] << " --deployment-state FILE [--require-multi-token]"
                  " [--require-distributed-gpu] [--model-reference]"
-                 " [--model-reference-source FILE]"
+                 " [--model-reference-source FILE] [--model-reference-cuda DEVICE]"
                  " [--require-exact-conversation TOKENS PROVIDERS |"
                  " --require-fixed-role-conversation INPUT_TOKENS OUTPUT_TOKENS]"
                  " [--deepseek-reference-index FILE [--deepseek-diagnostic]]\n"
@@ -5261,13 +5275,14 @@ main(int argc, char** argv)
         exact, fixed,
         deepseekReferenceArg ? std::filesystem::absolute(deepseekReferenceArg)
                              : std::filesystem::path{},
-        deepseekDiagnostic);
+        deepseekDiagnostic, cudaReferenceDevice);
       const bool deepseekReference =
         receipt.value("scope", "") == "deepseek-independent-tensor-reference";
       const bool deepseekPass = receipt.value("status", "PASS") == "PASS";
       std::cout << (deepseekReference ?
                       (deepseekPass ? "SPEC272_CPP_DEEPSEEK_REFERENCE_PASS " :
                                       "SPEC272_CPP_DEEPSEEK_REFERENCE_FAIL ") :
+                    cudaReferenceDevice ? "SPEC220_CPP_CUDA_REFERENCE_PASS " :
                     modelReference ? "SPEC220_CPP_MODEL_REFERENCE_PASS " :
                                     "SPEC217_CPP_DEPLOYMENT_EXECUTION_PASS ")
                 << ndnsf::di::nativeCanonicalJson(receipt) << '\n';
@@ -5364,6 +5379,7 @@ main(int argc, char** argv)
     return 0;
   }
   catch (const std::exception& error) {
+    if (cudaReferenceDevice) std::cerr << "SPEC220_CPP_CUDA_REFERENCE_FAIL ";
     std::cerr << error.what() << '\n';
     return 1;
   }

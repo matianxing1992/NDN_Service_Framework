@@ -156,6 +156,14 @@ readInitializer(CodedInputStream& input, onnx::TensorProto& tensor, int& budget)
         input.PopLimit(packed);
       }
     }
+    else if (field == onnx::TensorProto::kDataLocationFieldNumber && wire == 0) {
+      std::uint32_t location = 0;
+      require(input.ReadVarint32(&location));
+      tensor.set_data_location(static_cast<onnx::TensorProto::DataLocation>(location));
+    }
+    else if (field == onnx::TensorProto::kExternalDataFieldNumber && wire == 2) {
+      readMessage(input, *tensor.add_external_data(), budget);
+    }
     else skipField(input, tag);
   }
   if (!retainIntegerData) {
@@ -342,7 +350,7 @@ attentionWarmupLengthInputs(const onnx::ModelProto& model)
 }
 
 OnnxRuntimeGraphMetadata
-classify(onnx::ModelProto& model)
+classify(onnx::ModelProto& model, const std::vector<std::string>& exchangeSteps)
 {
   auto& graph = *model.mutable_graph();
   const auto microsoftOpsetCount = std::count_if(
@@ -353,6 +361,8 @@ classify(onnx::ModelProto& model)
     [] (const auto& entry) { return entry.domain() == "com.microsoft" && entry.version() == 1; });
   std::set<std::string> nodeNames;
   std::set<std::string> definitions;
+  OnnxRuntimeGraphMetadata result;
+  std::size_t exchangeIndex = 0;
   std::map<std::string, int> types;
   std::set<std::string> knownGeometry;
   std::set<std::string> shapeDerivedValues;
@@ -369,7 +379,20 @@ classify(onnx::ModelProto& model)
   }
   for (const auto& node : graph.node()) {
     require(!node.name().empty() && nodeNames.insert(node.name()).second);
-    require(isStandardOperator(node) || (hasOrtContribOpset && node.domain() == "com.microsoft"));
+    if (node.domain() == "ndnsf.di" && exchangeIndex < exchangeSteps.size()) {
+      require((node.op_type() == "TensorExchangeFloat" ||
+               node.op_type() == "TensorExchangeFloat16") &&
+              node.input_size() == 1 && node.output_size() == 1);
+      const auto step = std::find_if(node.attribute().begin(), node.attribute().end(),
+        [] (const auto& attribute) { return attribute.name() == "step_id"; });
+      require(step != node.attribute().end() &&
+              step->s() == exchangeSteps[exchangeIndex]);
+      result.hostExchangeNodes.emplace(node.name(), node.op_type());
+      ++exchangeIndex;
+    }
+    else {
+      require(isStandardOperator(node) || (hasOrtContribOpset && node.domain() == "com.microsoft"));
+    }
     require(std::any_of(node.output().begin(), node.output().end(),
                         [] (const auto& name) { return !name.empty(); }));
     for (const auto& input : node.input()) {
@@ -383,6 +406,7 @@ classify(onnx::ModelProto& model)
       if (!output.empty()) require(definitions.insert(output).second);
     }
   }
+  require(exchangeIndex == exchangeSteps.size());
   onnx::shape_inference::InferShapes(model);
   auto rememberType = [&types] (const auto& value) {
     if (value.has_type() && value.type().has_tensor_type())
@@ -512,8 +536,8 @@ classify(onnx::ModelProto& model)
     if (!structuralOnly) candidates.erase(node.name());
   }
 
-  OnnxRuntimeGraphMetadata result;
   for (const auto& node : graph.node()) {
+    if (result.hostExchangeNodes.count(node.name()) != 0) continue;
     if (candidates.count(node.name()) || integerMetadataNodes.count(node.name()))
       result.hostMetadataNodes[node.name()] = node.op_type();
     else if (!isStandardOperator(node) || node.op_type() != "Constant") {
@@ -567,10 +591,57 @@ hasFp32SpatialVideoConvolution(const onnx::GraphProto& graph)
   });
 }
 
+std::vector<ExternalInitializerMetadata>
+collectExternalInitializers(const onnx::GraphProto& graph,
+                            const std::map<std::string, std::string>& hostMetadataNodes)
+{
+  std::set<std::string> hostConsumed;
+  for (const auto& node : graph.node()) {
+    if (hostMetadataNodes.count(node.name()) == 0) continue;
+    for (const auto& input : node.input()) {
+      if (!input.empty()) hostConsumed.insert(input);
+    }
+  }
+  std::vector<ExternalInitializerMetadata> result;
+  for (const auto& tensor : graph.initializer()) {
+    if (tensor.data_location() != onnx::TensorProto::EXTERNAL || tensor.name().empty() ||
+        hostConsumed.count(tensor.name()) != 0) {
+      continue;
+    }
+    ExternalInitializerMetadata entry;
+    entry.name = tensor.name();
+    entry.dataType = tensor.data_type();
+    entry.dims.assign(tensor.dims().begin(), tensor.dims().end());
+    bool hasOffset = false;
+    bool hasLength = false;
+    try {
+      for (const auto& kv : tensor.external_data()) {
+        if (kv.key() == "location") entry.location = kv.value();
+        else if (kv.key() == "offset") {
+          entry.offset = std::stoull(kv.value());
+          hasOffset = true;
+        }
+        else if (kv.key() == "length") {
+          entry.length = std::stoull(kv.value());
+          hasLength = true;
+        }
+      }
+    }
+    catch (const std::exception&) {
+      continue;
+    }
+    if (!entry.location.empty() && hasOffset && hasLength && entry.length > 0) {
+      result.push_back(std::move(entry));
+    }
+  }
+  return result;
+}
+
 } // namespace
 
 OnnxRuntimeGraphMetadata
-inspectOnnxRuntimeGraphMetadata(const std::string& modelPath, bool collectHostMetadata)
+inspectOnnxRuntimeGraphMetadata(const std::string& modelPath, bool collectHostMetadata,
+                                const std::vector<std::string>& exchangeSteps)
 {
   std::unique_ptr<std::FILE, decltype(&std::fclose)> file(
     std::fopen(modelPath.c_str(), "rb"), &std::fclose);
@@ -588,9 +659,9 @@ inspectOnnxRuntimeGraphMetadata(const std::string& modelPath, bool collectHostMe
     require(input.BytesUntilLimit() == 0);
     input.PopLimit(limit);
     const auto warmupInputs = attentionWarmupLengthInputs(model);
-    if (collectHostMetadata) {
+    if (collectHostMetadata || !exchangeSteps.empty()) {
       try {
-        result = classify(model);
+        result = classify(model, exchangeSteps);
       }
       catch (const std::exception&) {
         // A warmup fact cannot relax CUDA placement for a nonstandard graph.
@@ -598,6 +669,8 @@ inspectOnnxRuntimeGraphMetadata(const std::string& modelPath, bool collectHostMe
       }
     }
     result.attentionWarmupLengthInputs = warmupInputs;
+    result.externalInitializers = collectExternalInitializers(
+      model.graph(), result.hostMetadataNodes);
     result.hasFp32SpatialVideoConvolution = hasFp32SpatialVideoConvolution(model.graph());
   }
   catch (const std::exception&) {
@@ -615,8 +688,9 @@ void
 verifyOnnxRuntimeGraphMetadataSource(const std::string& modelPath,
                                     const OnnxRuntimeGraphMetadata& metadata)
 {
-  if (metadata.hostMetadataNodes.empty() && metadata.attentionWarmupLengthInputs.empty() &&
-      !metadata.hasFp32SpatialVideoConvolution) return;
+  if (metadata.hostMetadataNodes.empty() && metadata.hostExchangeNodes.empty() &&
+      metadata.attentionWarmupLengthInputs.empty() &&
+      metadata.externalInitializers.empty() && !metadata.hasFp32SpatialVideoConvolution) return;
   struct stat status{};
   if (stat(modelPath.c_str(), &status) != 0 || !S_ISREG(status.st_mode) ||
       fileStamp(status) != metadata.sourceFileStamp)

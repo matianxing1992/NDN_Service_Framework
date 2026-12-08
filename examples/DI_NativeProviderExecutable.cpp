@@ -249,6 +249,7 @@ struct Options
   std::size_t workers = 1;
   std::size_t handlerThreads = 4;
   std::size_t ackThreads = 2;
+  bool compileTpOnnx = false;
   std::optional<int> runForMs;
   bool checkOnly = false;
   bool serve = false;
@@ -266,6 +267,9 @@ struct Options
   std::string executionPolicy;
   int admissionLeaseTtlMs = 60000;
   std::string selectionOfferKeyFile;
+  std::string declaredCpuOps;
+  std::string cudaArenaStrategy;
+  std::string cudaGpuMemLimitMb;
   std::string offerBackend = "onnxruntime-cpu";
   std::vector<std::string> offerDevices;
   bool offerCanProvision = false;
@@ -943,6 +947,9 @@ parseArgs(int argc, char** argv)
     else if (arg == "--ack-threads") {
       options.ackThreads = parseWorkers(readValue(), true);
     }
+    else if (arg == "--compile-tp-onnx") {
+      options.compileTpOnnx = true;
+    }
     else if (arg == "--check-only") {
       options.checkOnly = true;
     }
@@ -990,6 +997,15 @@ parseArgs(int argc, char** argv)
     }
     else if (arg == "--selection-offer-key-file") {
       options.selectionOfferKeyFile = readValue();
+    }
+    else if (arg == "--declared-cpu-ops") {
+      options.declaredCpuOps = readValue();
+    }
+    else if (arg == "--cuda-arena-strategy") {
+      options.cudaArenaStrategy = readValue();
+    }
+    else if (arg == "--cuda-gpu-mem-limit-mb") {
+      options.cudaGpuMemLimitMb = readValue();
     }
     else if (arg == "--offer-backend") {
       options.offerBackend = readValue();
@@ -1051,6 +1067,45 @@ parseArgs(int argc, char** argv)
   if ((!options.kvHandoffConfigPath.empty() && !options.serve) ||
       (options.checkKvHandoffConfig && options.kvHandoffConfigPath.empty()))
     throw std::invalid_argument("KV handoff configuration requires --serve and --kv-handoff-config");
+  if (!options.declaredCpuOps.empty()) {
+    const auto& value = options.declaredCpuOps;
+    if (value.size() > 512)
+      throw std::invalid_argument("--declared-cpu-ops is too long");
+    std::size_t start = 0;
+    while (start <= value.size()) {
+      const auto end = value.find(',', start);
+      const auto token = value.substr(start, end == std::string::npos
+        ? std::string::npos : end - start);
+      if (token.empty() ||
+          token.find_first_not_of(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
+            != std::string::npos)
+        throw std::invalid_argument("invalid --declared-cpu-ops value");
+      if (end == std::string::npos) break;
+      start = end + 1;
+    }
+    // The provider worker builds runner specs from this process environment;
+    // the deployment config digest owns the declaration identity.
+    if (setenv("NDNSF_DI_DECLARED_CPU_OPS", value.c_str(), 1) != 0)
+      throw std::runtime_error("cannot export declared CPU fallback ops");
+  }
+  if (!options.cudaArenaStrategy.empty()) {
+    if (options.cudaArenaStrategy != "kSameAsRequested" &&
+        options.cudaArenaStrategy != "kNextPowerOfTwo")
+      throw std::invalid_argument("invalid --cuda-arena-strategy value");
+    if (setenv("NDNSF_DI_CUDA_ARENA_STRATEGY", options.cudaArenaStrategy.c_str(), 1) != 0)
+      throw std::runtime_error("cannot export CUDA arena strategy");
+  }
+  if (!options.cudaGpuMemLimitMb.empty()) {
+    const auto& value = options.cudaGpuMemLimitMb;
+    if (value.size() > 5 ||
+        !std::all_of(value.begin(), value.end(),
+                     [] (char ch) { return ch >= '0' && ch <= '9'; }) ||
+        std::stoi(value) <= 0 || std::stoi(value) > 65536)
+      throw std::invalid_argument("invalid --cuda-gpu-mem-limit-mb value");
+    if (setenv("NDNSF_DI_CUDA_GPU_MEM_LIMIT_MB", value.c_str(), 1) != 0)
+      throw std::runtime_error("cannot export CUDA GPU memory limit");
+  }
   return options;
 }
 
@@ -1493,16 +1548,10 @@ main(int argc, char** argv)
       // boundary the T002 run recorded.
       //
       // The plan's layer count is not known here (it comes from the admitted
-      // catalog when the runner is built), so the bound is a floor sized for the
-      // deepest plan this repository ships: 28 layers x 2 per layer, plus INIT
-      // and HEAD, is 58. `--runner-cache-entries` raises it when a deployment
-      // sets one.
-      //
-      // This bounds entry count only. Each resident CPU session retains its
-      // weights and `Config` has no per-entry byte limit, so the aggregate
-      // footprint of a deepest-plan run has not been measured; treat a larger
-      // floor as something to justify with a measured peak.
-      constexpr std::size_t kMinimumSubgraphSessions = 64;
+      // catalog when the runner is built), so the bound is a floor sized for
+      // multi-layer TP plans up to 36 layers (36 x 2 + INIT + HEAD = 74).
+      // `--runner-cache-entries` raises it further when a deployment sets one.
+      constexpr std::size_t kMinimumSubgraphSessions = 80;
       sessionCache = std::make_shared<OnnxRuntimeSessionCache>(
         OnnxRuntimeSessionCache::Config{
           std::chrono::milliseconds{120000},
@@ -2326,6 +2375,7 @@ main(int argc, char** argv)
             NativeProviderHandlerConfig config;
             config.deferGenerationOnHandlerWorker = options.handlerThreads != 0;
             config.useApplicationRoleExecutor = shareCompletions;
+            config.compileTpOnnx = options.compileTpOnnx;
             config.maxSegmentSize = tensorSegmentBytes;
             config.segmentManifestEnabled = options.segmentManifestEnabled;
             config.exactPacketDiskBudget =

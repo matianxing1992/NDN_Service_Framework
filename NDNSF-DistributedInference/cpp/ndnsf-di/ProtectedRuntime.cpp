@@ -3,6 +3,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanProjectionBuilder.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/RuntimeTiming.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/dataflow-types.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 
 #include <ndn-cxx/name.hpp>
@@ -213,6 +214,21 @@ ProtectedRuntime::ProtectedRuntime(ProtectedRuntimeBindingV1 expectedBinding,
   , m_grantConfig(std::move(grantConfig))
 {
   m_binding.validate();
+  if (m_binding.compactDataflow && m_binding.compactDataflow->endpointRange &&
+      m_binding.compactDataflow->endpointRange->operationStride > 0) {
+    const auto& flow = *m_binding.compactDataflow;
+    const auto stride = flow.endpointRange->operationStride;
+    for (std::size_t i = 0; i < flow.mayPublish.size(); ++i) {
+      if (flow.mayPublish[i].sourceKind == "ROLE") {
+        m_compactPublishByRemainder[flow.mayPublish[i].round % stride].push_back(i);
+      }
+    }
+    for (std::size_t i = 0; i < flow.mustFetch.size(); ++i) {
+      if (flow.mustFetch[i].sourceKind == "ROLE") {
+        m_compactFetchByRemainder[flow.mustFetch[i].round % stride].push_back(i);
+      }
+    }
+  }
 }
 
 ProtectedRuntime::~ProtectedRuntime()
@@ -431,6 +447,84 @@ ProtectedRuntime::authorizedStateLocked() const noexcept
          m_state == ProtectedRuntimeState::DevicePlaintextLeased;
 }
 
+bool
+ProtectedRuntime::matchesCompactEndpoint(ProtectedDataflowDirection direction,
+                                         const std::string& endpointDigest,
+                                         const std::string& producerRole,
+                                         const std::string& consumerRole,
+                                         std::uint64_t round) const
+{
+  const auto& flow = *m_binding.compactDataflow;
+  const auto& range = *flow.endpointRange;
+  const auto& bases = direction == ProtectedDataflowDirection::Publish
+    ? flow.mayPublish : flow.mustFetch;
+  const auto& indexByRemainder = direction == ProtectedDataflowDirection::Publish
+    ? m_compactPublishByRemainder : m_compactFetchByRemainder;
+  const auto bucket = indexByRemainder.find(round % range.operationStride);
+  if (bucket == indexByRemainder.end())
+    return false;
+  for (const auto baseIndex : bucket->second) {
+    const auto& base = bases[baseIndex];
+    if (base.producerRole != producerRole || base.consumerRole != consumerRole ||
+        round < base.round) {
+      continue;
+    }
+    const auto sequence = (round - base.round) / range.operationStride;
+    if (sequence < range.epochCount &&
+        NativePlanProjectionBuilder::deriveGenerationEndpoint(base, range, sequence)
+          .endpointDigest == endpointDigest) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void
+ProtectedRuntime::prepareCompactDataflow(const RoleSpec& role)
+{
+  if (!m_binding.compactDataflow || role.role != m_binding.role)
+    return;
+
+  const auto prepare = [&] (const auto& edges, ProtectedDataflowDirection direction) {
+    auto& cache = direction == ProtectedDataflowDirection::Publish
+      ? m_compactVerifiedPublish : m_compactVerifiedFetch;
+    std::size_t remaining;
+    {
+      std::lock_guard<std::mutex> lock(m_mutex);
+      if (!authorizedStateLocked())
+        return;
+      remaining = MAX_COMPACT_CACHE_ENTRIES - cache.size();
+    }
+
+    std::vector<const DependencyEdge*> verified;
+    verified.reserve(std::min(edges.size(), remaining));
+    for (const auto& edge : edges) {
+      if (verified.size() == remaining)
+        break;
+      if (edge.useNdnsfDataV1 && edge.declaredByV3 &&
+          matchesCompactEndpoint(direction, edge.endpointDigest, edge.producerRole,
+                                 edge.consumerRole, edge.round)) {
+        verified.push_back(&edge);
+      }
+    }
+
+    if (verified.empty())
+      return;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!authorizedStateLocked())
+      return;
+    for (const auto* edge : verified) {
+      if (cache.size() == MAX_COMPACT_CACHE_ENTRIES)
+        break;
+      cache.try_emplace(edge->round,
+                       CachedCompactEndpoint{edge->producerRole, edge->consumerRole,
+                                             edge->endpointDigest});
+    }
+  };
+  prepare(role.inputs, ProtectedDataflowDirection::Fetch);
+  prepare(role.outputs, ProtectedDataflowDirection::Publish);
+}
+
 void
 ProtectedRuntime::authorizeDataflow(ProtectedDataflowDirection direction,
                                     const std::string& endpointDigest,
@@ -465,22 +559,22 @@ ProtectedRuntime::authorizeDataflow(ProtectedDataflowDirection direction,
   bool endpointMatches = allowed.count(endpointDigest) == 1 && peerMatches;
   if (m_binding.compactDataflow) {
     endpointMatches = false;
-    const auto& flow = *m_binding.compactDataflow;
-    const auto& range = *flow.endpointRange;
-    const auto& bases = direction == ProtectedDataflowDirection::Publish
-      ? flow.mayPublish : flow.mustFetch;
+    auto& verifiedCache = direction == ProtectedDataflowDirection::Publish
+      ? m_compactVerifiedPublish : m_compactVerifiedFetch;
     if (round) {
-      for (const auto& base : bases) {
-        if (base.sourceKind != "ROLE" || base.producerRole != producerRole ||
-            base.consumerRole != consumerRole || *round < base.round ||
-            (*round - base.round) % range.operationStride != 0)
-          continue;
-        const auto sequence = (*round - base.round) / range.operationStride;
-        if (sequence < range.epochCount &&
-            NativePlanProjectionBuilder::deriveGenerationEndpoint(base, range, sequence)
-              .endpointDigest == endpointDigest) {
-          endpointMatches = true;
-          break;
+      const auto cached = verifiedCache.find(*round);
+      if (cached != verifiedCache.end() &&
+          cached->second.producerRole == producerRole &&
+          cached->second.consumerRole == consumerRole &&
+          cached->second.endpointDigest == endpointDigest) {
+        endpointMatches = true;
+      }
+      else {
+        endpointMatches = matchesCompactEndpoint(direction, endpointDigest, producerRole,
+                                                 consumerRole, *round);
+        if (endpointMatches && verifiedCache.size() < MAX_COMPACT_CACHE_ENTRIES) {
+          verifiedCache.emplace(
+            *round, CachedCompactEndpoint{producerRole, consumerRole, endpointDigest});
         }
       }
     }
@@ -560,6 +654,8 @@ ProtectedRuntime::drainLocked()
   OPENSSL_cleanse(m_contentKey.data(), m_contentKey.size());
   m_contentKey.clear();
   m_keyReference.reset();
+  m_compactVerifiedPublish.clear();
+  m_compactVerifiedFetch.clear();
   const auto drain = [&failed] (auto& leases) {
     for (auto it = leases.rbegin(); it != leases.rend(); ++it) {
       try {

@@ -3468,6 +3468,38 @@ def test_provider_native_launch_passes_cache_and_exact_transport_parameters(
     assert '--disable-segment-manifest' not in argv
 
 
+@pytest.mark.parametrize(('enabled', 'gpu', 'valid'), [
+    (None, True, True), (False, False, True), (True, True, True),
+    (True, False, False), ('true', True, False),
+])
+def test_provider_compact_cublas_workspace(ops, deployment, monkeypatch, enabled, gpu, valid):
+    parser, _ = ops
+    root, config = deployment
+    (root / 'trust-root-registry-v1.json').write_text('{}')
+    (root / 'recipients.json').write_text(json.dumps({'/test/p1': 'key.pem'}))
+    provider = config['actors'][-1]
+    provider['parameters'] = {
+        'grant-authority-public-key': 'key.pem', 'recipient-key-map': 'recipients.json'}
+    if gpu:
+        node = next(node for node in config['nodes'] if node['id'] == provider['node'])
+        node['gpu_devices'] = ['0']
+        provider['resources']['gpu_devices'] = ['0']
+    if enabled is not None:
+        provider['parameters']['cuda-compact-cublas-workspace'] = enabled
+    path = write_config(root, config)
+    if not valid:
+        with pytest.raises(ValueError, match='provider.parameters.cuda-compact-cublas-workspace'):
+            parser.load_deployment(path)
+        return
+    native = parser.load_deployment(path)
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    monkeypatch.setenv('CUBLAS_WORKSPACE_CONFIG', ':0:0')
+    state = {'boot_id': uuid.uuid4().hex, 'configuration_sha256': 'a' * 64}
+    argv, env = cluster._native_launch(native, native['actors'][-1], root, state)
+    assert '--cuda-compact-cublas-workspace' not in argv
+    assert env.get('CUBLAS_WORKSPACE_CONFIG') == (':16:8' if enabled else None)
+
+
 @pytest.mark.parametrize('debug', (False, True))
 @pytest.mark.parametrize('timing', (False, True))
 @pytest.mark.parametrize('core_budget', (None, 100, 600000))
@@ -8493,3 +8525,44 @@ def test_apply_slurm_placement_supports_multi_gpu_provider_placement(monkeypatch
     bad_path.write_text(json.dumps(bad_node))
     with pytest.raises(ValueError, match='PROVIDER_SLOTS_INVALID'):
         module.load_slurm_placement(bad_path)
+
+
+def test_cuda_runtime_options_are_validated(ops, deployment):
+    parser, _ = ops
+    root, config = deployment
+    providers = [actor for actor in config['actors'] if actor['kind'] == 'provider']
+    providers[0].setdefault('parameters', {})
+    providers[0]['parameters']['cuda-arena-strategy'] = 'kSameAsRequested'
+    providers[0]['parameters']['cuda-gpu-mem-limit-mb'] = 3072
+    frozen = parser.load_deployment(write_config(root, config))
+    frozen_provider = [actor for actor in frozen['actors']
+                       if actor['kind'] == 'provider'][0]
+    assert frozen_provider['parameters']['cuda-arena-strategy'] == 'kSameAsRequested'
+    assert frozen_provider['parameters']['cuda-gpu-mem-limit-mb'] == 3072
+    providers[0]['parameters']['cuda-arena-strategy'] = 'default'
+    with pytest.raises(parser.DeploymentConfigError, match='cuda-arena-strategy'):
+        parser.load_deployment(write_config(root, config))
+    providers[0]['parameters']['cuda-arena-strategy'] = 'kSameAsRequested'
+    providers[0]['parameters']['cuda-gpu-mem-limit-mb'] = 0
+    with pytest.raises(parser.DeploymentConfigError, match='cuda-gpu-mem-limit-mb'):
+        parser.load_deployment(write_config(root, config))
+    providers[0]['parameters']['cuda-gpu-mem-limit-mb'] = 70000
+    with pytest.raises(parser.DeploymentConfigError, match='cuda-gpu-mem-limit-mb'):
+        parser.load_deployment(write_config(root, config))
+
+
+def test_shared_gpu_device_requires_explicit_sharing(ops, deployment):
+    parser, _ = ops
+    root, config = deployment
+    config['nodes'][0]['gpu_devices'] = ['0']
+    providers = [actor for actor in config['actors'] if actor['kind'] == 'provider']
+    for actor in providers:
+        actor['resources'].update(gpu_devices=['0'], allow_sharing=False)
+    with pytest.raises(parser.DeploymentConfigError,
+                       match='shared device requires explicit sharing'):
+        parser.load_deployment(write_config(root, config))
+    for actor in providers:
+        actor['resources']['allow_sharing'] = True
+    frozen = parser.load_deployment(write_config(root, config))
+    assert [actor['resources']['gpu_devices'] for actor in frozen['actors']
+            if actor['kind'] == 'provider'] == [['0'], ['0']]

@@ -19,6 +19,29 @@ SPEC.loader.exec_module(prepare)
 
 
 class NativePreparationBoundaryTest(unittest.TestCase):
+    def test_builtin_layouts_resolve_recipe_from_the_loaded_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            resources = root / "prefix/share/ndnsf"
+            resources.mkdir(parents=True)
+            (resources / "Experiments").symlink_to(ROOT / "Experiments", target_is_directory=True)
+            for name in (prepare.TP_PROFILE, "qwen06b-pp-cpu-distributed", prepare.HYBRID_PROFILE):
+                with self.subTest(profile=name), contextlib.redirect_stdout(io.StringIO()) as output, \
+                        patch.object(prepare, "reject_ephemeral_work_root"), \
+                        patch.object(prepare, "installed_inputs"), \
+                        patch.object(prepare, "validate_manifest", return_value={}) as validate, \
+                        patch.object(prepare.shutil, "which", return_value="/usr/bin/fake-tool"):
+                    self.assertEqual(prepare.main([
+                        "--profile", name, "--prefix", str(root / "prefix"),
+                        "--asset-manifest", str(root / "assets.json"),
+                        "--work-root", str(root / "work"), "--namespace", "/local/test",
+                        "--offline", "--plan",
+                    ]), 0)
+                    self.assertEqual(json.loads(output.getvalue())["profile"], name)
+                    self.assertEqual(validate.call_args.args[1], prepare.read_json(
+                        ROOT / "Experiments/recipes/qwen3-0.6b-int4.json"))
+            self.assertFalse((root / "work").exists())
+
     def test_benchmark_turns_are_shared_without_changing_layout(self):
         experiments = ROOT / "Experiments"
         workload = experiments / "profiles/qwen06b-tp-benchmark-turns.json"
@@ -1409,6 +1432,114 @@ class SingleProviderGpuProjectionTest(unittest.TestCase):
         self.assertEqual(rows["itiger06"]["gresType"], "rtx_6000")
         self.assertEqual(rows["itiger06"]["gpuAllocated"], 4)
         self.assertEqual(rows["itiger06"]["gpuFree"], 4)
+
+    def test_cuda_profiles_carry_provider_devices_without_touching_cpu_profiles(self):
+        experiments = ROOT / "Experiments"
+        cpu_profile, cpu_layout = prepare.load_profile(experiments, "qwen06b-pp-cpu-distributed")
+        self.assertEqual(cpu_profile["backend"], "onnxruntime-cpu")
+        self.assertIsNone(cpu_layout.get("providerDevices"))
+        profile, layout = prepare.load_profile(experiments, "qwen06b-pp-cuda-distributed")
+        self.assertEqual(profile["backend"], "onnxruntime-cuda")
+        self.assertEqual(profile["catalog"], "fixtures/native-deployment/qwen06b-catalog-cuda.json")
+        self.assertEqual(layout["providerDevices"], [["0"], ["0"]])
+        self.assertEqual(len(profile["turns"]), 2)
+        hybrid, hybrid_layout = prepare.load_profile(experiments, prepare.HYBRID_CUDA_PROFILE)
+        self.assertEqual(hybrid_layout["providerDevices"], [["0"], ["0"], ["0"]])
+        self.assertEqual(hybrid_layout["tensorDegrees"], [2, 1])
+        self.assertEqual(len(hybrid["turns"]), 4)
+        single, single_layout = prepare.load_profile(
+            experiments, prepare.SINGLE_CUDA_PROFILE)
+        self.assertEqual(single_layout["stageProviders"], [0])
+        self.assertEqual(single_layout["providerDevices"], [["0"]])
+        self.assertEqual(single["cudaRuntimeOptions"]["gpuMemLimitMb"], 4096)
+        self.assertIn(prepare.SINGLE_CUDA_PROFILE, prepare.CUDA_PROFILES)
+        tp, tp_layout = prepare.load_profile(experiments, prepare.TP_CUDA_PROFILE)
+        self.assertIsNone(tp_layout)
+        self.assertEqual(tp["providerDevices"], [["0"], ["0"]])
+        self.assertEqual(tp["cudaRuntimeOptions"],
+                         {"arenaExtendStrategy": "kSameAsRequested", "gpuMemLimitMb": 3072})
+        self.assertEqual(hybrid["cudaRuntimeOptions"]["gpuMemLimitMb"], 2048)
+        self.assertEqual(prepare.cuda_runtime_parameters(None), {})
+        self.assertEqual(prepare.cuda_runtime_parameters(
+            {"arenaExtendStrategy": "kSameAsRequested", "gpuMemLimitMb": 3072}),
+            {"cuda-arena-strategy": "kSameAsRequested", "cuda-gpu-mem-limit-mb": 3072})
+        with self.assertRaisesRegex(ValueError, "DEPLOYMENT_CUDA_RUNTIME_OPTIONS_INVALID"):
+            prepare.cuda_runtime_parameters({"gpuMemLimitMb": 0})
+        with self.assertRaisesRegex(ValueError, "DEPLOYMENT_CUDA_RUNTIME_OPTIONS_INVALID"):
+            prepare.cuda_runtime_parameters({"arenaExtendStrategy": "default"})
+        catalog = json.loads((experiments / "fixtures/native-deployment/qwen06b-catalog-cuda.json").read_text())
+        self.assertEqual(catalog["recipe"]["backend_abi"], "onnxruntime-cuda-v1")
+        self.assertIn("onnxruntime-cuda", catalog["model"]["adapter"]["backends"])
+
+    def test_ecdsa_signing_is_the_default_with_rsa_fallback(self):
+        self.assertEqual(prepare.resolve_signing_scheme(None, None), "ecdsa")
+        self.assertEqual(prepare.resolve_signing_scheme("rsa", None), "rsa")
+        self.assertEqual(prepare.resolve_signing_scheme(None, "rsa"), "rsa")
+        self.assertEqual(prepare.resolve_signing_scheme("ecdsa", "rsa"), "ecdsa")
+        with self.assertRaisesRegex(ValueError, "DEPLOYMENT_SIGNING_SCHEME_INVALID"):
+            prepare.resolve_signing_scheme("ed25519", None)
+
+    def test_ecdsa_signer_creates_ec_key_and_certificate_under_the_identity(self):
+        calls = []
+        identity = "/ndnsf/test/provider-0"
+        key_name = identity + "/KEY/ecdsa-signing"
+        metadata = {"identity": identity, "keyName": key_name}
+        fallback = {"identity": identity, "keyName": identity + "/KEY/rsa"}
+        checks = iter([json.dumps(metadata), json.dumps(fallback)])
+
+        def fake_run(command, env, root, binary=False):
+            calls.append(list(command))
+            if "--credential-metadata" in command:
+                return next(checks)
+            return b"wire"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            inputs = root / "inputs"
+            home.mkdir()
+            inputs.mkdir()
+            with patch.object(prepare, "run", side_effect=fake_run):
+                selected = prepare.prepare_ecdsa_signer(
+                    root / "prefix", "/usr/bin/ndnsec", identity, fallback, home, inputs,
+                    {"HOME": str(home)}, root)
+            self.assertEqual(selected["keyName"], key_name)
+            joined = [" ".join(map(str, call)) for call in calls]
+            self.assertTrue(any("key-gen" in call and "-t e" in call for call in joined))
+            self.assertTrue(any("cert-gen" in call for call in joined))
+            self.assertTrue(any("cert-install" in call for call in joined))
+            self.assertTrue((inputs / "home-ecdsa.cert").exists())
+            self.assertTrue((home / "ecdsa-signing-request.cert").exists())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            inputs = root / "inputs"
+            home.mkdir()
+            inputs.mkdir()
+
+            def mismatching_run(command, env, root, binary=False):
+                if "--credential-metadata" in command:
+                    return json.dumps({"identity": identity, "keyName": identity + "/KEY/other"})
+                return b"wire"
+
+            with patch.object(prepare, "run", side_effect=mismatching_run):
+                with self.assertRaisesRegex(ValueError, "ECDSA_SIGNING_CERTIFICATE_MISMATCH"):
+                    prepare.prepare_ecdsa_signer(
+                        root / "prefix", "/usr/bin/ndnsec", identity, fallback, home, inputs,
+                        {"HOME": str(home)}, root)
+
+    def test_provider_device_validation_and_node_mapping(self):
+        self.assertEqual(
+            prepare._node_gpu_devices("worker-0", ["worker-0", "worker-1"], [["0"], ["0"]]), ["0"])
+        self.assertEqual(prepare._node_gpu_devices("control", ["worker-0"], [["0"]]), [])
+        self.assertEqual(prepare._validated_provider_devices([["0"], ["0"]], 2), [["0"], ["0"]])
+        with self.assertRaisesRegex(ValueError, "DEPLOYMENT_PROFILE_PROVIDER_DEVICES_INVALID"):
+            prepare._validated_provider_devices([[]], 2)
+        with self.assertRaisesRegex(ValueError, "DEPLOYMENT_PROFILE_PROVIDER_DEVICES_INVALID"):
+            prepare._validated_provider_devices([["0", "0"]], 1)
+        with self.assertRaisesRegex(ValueError, "DEPLOYMENT_PROFILE_PROVIDER_DEVICES_INVALID"):
+            prepare._validated_provider_devices([["0"]], 2)
 
     def test_nvidia_smi_memory_parser_ignores_unrelated_csv(self):
         rows = prepare.parse_nvidia_smi_memory(

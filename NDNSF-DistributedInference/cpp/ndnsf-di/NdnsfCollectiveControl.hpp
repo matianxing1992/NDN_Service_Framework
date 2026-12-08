@@ -1,6 +1,8 @@
 #ifndef NDNSF_DISTRIBUTED_INFERENCE_NDNSF_COLLECTIVE_CONTROL_HPP
 #define NDNSF_DISTRIBUTED_INFERENCE_NDNSF_COLLECTIVE_CONTROL_HPP
 
+#include <ndn-cxx/util/span.hpp>
+
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -52,7 +54,6 @@ struct NdnsfDataV1Segment
   std::vector<std::uint8_t> ciphertext;
   std::vector<std::uint8_t> authTag;
   std::vector<std::uint8_t> hmac;
-
   void validate() const;
 
   std::vector<std::uint8_t>
@@ -87,6 +88,37 @@ public:
   open(const NdnsfDataV1Segment& segment,
        const std::vector<std::uint8_t>& epochKey,
        const std::string& expectedDataName = {});
+
+private:
+  friend class ProviderGroupCoordinator;
+
+  /**
+   * Seal a read-only plaintext span synchronously and return owned ciphertext.
+   */
+  static NdnsfDataV1Segment
+  sealWithNonceView(const CollectiveSegmentDescriptor& descriptor,
+                    const std::string& dataName,
+                    const std::vector<std::uint8_t>& operationKey,
+                    const std::vector<std::uint8_t>& nonce,
+                    ndn::span<const std::uint8_t> plaintext);
+
+  /**
+   * Validate the segment envelope against the effective ciphertext bytes that
+   * will actually be authenticated. The view is borrowed only for this call.
+   */
+  static void
+  validateSegment(const NdnsfDataV1Segment& segment,
+                  ndn::span<const std::uint8_t> ciphertext);
+
+  /**
+   * Open a segment whose effective ciphertext may live outside the owning
+   * segment object. The span is consumed synchronously and never retained.
+   */
+  static std::vector<std::uint8_t>
+  openWithCiphertext(const NdnsfDataV1Segment& segment,
+                     ndn::span<const std::uint8_t> ciphertext,
+                     const std::vector<std::uint8_t>& epochKey,
+                     const std::string& expectedDataName);
 };
 
 /**
@@ -117,6 +149,7 @@ private:
   friend class ProviderGroupCoordinator;
   // Only an authenticating owner may bypass the public open-and-accept path.
   Result acceptAuthenticated(const NdnsfDataV1Segment& segment,
+                             ndn::span<const std::uint8_t> ciphertext,
                              std::size_t plaintextBytes);
 
   std::size_t m_maxSegments;

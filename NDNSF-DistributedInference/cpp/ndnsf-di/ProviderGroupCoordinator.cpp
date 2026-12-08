@@ -2,6 +2,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 
 #include "ndn-service-framework/HybridMessageCrypto.hpp"
+#include "ndn-service-framework/common.hpp"
 
 #include <ndn-cxx/name.hpp>
 
@@ -12,6 +13,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <set>
 #include <sstream>
@@ -25,24 +27,22 @@ namespace {
 using Bytes = ProviderGroupBytes;
 constexpr std::size_t KEY_BYTES = 32;
 constexpr std::size_t NONCE_BYTES = 12;
+constexpr std::size_t TAG_BYTES = 16;
 constexpr std::size_t DIGEST_BYTES = 32;
 constexpr std::size_t MAX_STRING_BYTES = 1U << 20;
 
-std::string
-explicitMemberDataName(const GroupCapabilityV1& capability,
-                       const std::string& producerRank, const std::string& value)
+void
+requireExactMemberDataName(const ndn::Name& producer, const ndn::Name& name)
 {
-  const auto member = std::find_if(capability.orderedMembers.begin(),
-    capability.orderedMembers.end(), [&](const auto& item) {
-      return std::to_string(item.rank) == producerRank;
-    });
-  if (member == capability.orderedMembers.end() || value.empty())
-    throw std::invalid_argument("explicit member tensor Data name is required");
-  const ndn::Name producer(member->provider);
-  const ndn::Name name(value);
   if (producer.empty() || name.size() <= producer.size() ||
       !producer.isPrefixOf(name) || name.wireEncode().size() > 1024)
     throw std::invalid_argument("tensor Data name is outside its complete Producer");
+}
+
+std::string
+canonicalExactMemberDataName(const ndn::Name& producer, const ndn::Name& name)
+{
+  requireExactMemberDataName(producer, name);
   return name.toUri(ndn::name::UriFormat::CANONICAL);
 }
 
@@ -58,7 +58,7 @@ appendU64(Bytes& out, std::uint64_t value)
 }
 
 void
-appendString(Bytes& out, const std::string& value)
+appendString(Bytes& out, std::string_view value)
 {
   if (value.size() > std::numeric_limits<std::uint64_t>::max()) {
     throw std::invalid_argument("ProviderGroupCoordinator string is too large");
@@ -80,7 +80,7 @@ appendBytes(Bytes& out, const Bytes& value)
 class WireCursor
 {
 public:
-  explicit WireCursor(const Bytes& input)
+  explicit WireCursor(ndn::span<const std::uint8_t> input)
     : m_input(input)
   {
   }
@@ -110,23 +110,27 @@ public:
 
   Bytes readBytes(std::size_t maxBytes)
   {
+    const auto field = readSpan(maxBytes);
+    return Bytes(field.begin(), field.end());
+  }
+
+  ndn::span<const std::uint8_t> readSpan(std::size_t maxBytes)
+  {
     const auto size = readU64();
     if (size > maxBytes || size > m_input.size() - m_offset) {
       throw std::invalid_argument("ProviderGroupCoordinator byte field exceeds bound");
     }
-    Bytes result(m_input.begin() + static_cast<std::ptrdiff_t>(m_offset),
-                 m_input.begin() + static_cast<std::ptrdiff_t>(m_offset + size));
+    const auto* data = m_input.data() + m_offset;
     m_offset += static_cast<std::size_t>(size);
-    return result;
+    return ndn::span<const std::uint8_t>(data, static_cast<std::size_t>(size));
   }
 
   Bytes readFixedBytes(std::size_t size)
   {
     require(size);
-    Bytes result(m_input.begin() + static_cast<std::ptrdiff_t>(m_offset),
-                 m_input.begin() + static_cast<std::ptrdiff_t>(m_offset + size));
+    const auto* data = m_input.data() + m_offset;
     m_offset += size;
-    return result;
+    return Bytes(data, data + size);
   }
 
   bool atEnd() const noexcept
@@ -143,7 +147,7 @@ private:
   }
 
 private:
-  const Bytes& m_input;
+  ndn::span<const std::uint8_t> m_input;
   std::size_t m_offset = 0;
 };
 
@@ -208,7 +212,7 @@ manifestDigestForTransport(const CollectiveOperationManifestV1& manifest)
 }
 
 Bytes
-sha256(const Bytes& input)
+sha256(ndn::span<const std::uint8_t> input)
 {
   Bytes output(DIGEST_BYTES);
   unsigned int length = 0;
@@ -226,7 +230,7 @@ sha256(const Bytes& input)
 }
 
 std::string
-hex(const Bytes& input)
+hex(ndn::span<const std::uint8_t> input)
 {
   static constexpr char HEX[] = "0123456789abcdef";
   const auto digest = sha256(input);
@@ -442,6 +446,236 @@ appendCapabilityOperations(Bytes& output, const std::vector<GroupOperationV1>& o
 }
 
 } // namespace
+
+ProviderGroupCoordinator::ExactSegmentName::ExactSegmentName(ndn::Name name)
+  : m_name(std::move(name))
+  , m_uri(m_name.toUri(ndn::name::UriFormat::CANONICAL))
+{
+}
+
+const ndn::Name&
+ProviderGroupCoordinator::ExactSegmentName::name() const noexcept
+{
+  return m_name;
+}
+
+const std::string&
+ProviderGroupCoordinator::ExactSegmentName::uri() const noexcept
+{
+  return m_uri;
+}
+
+struct ProviderGroupCoordinator::OperationLookupIndex
+{
+  struct RunRef
+  {
+    std::uint64_t first = 0;
+    std::uint64_t last = 0;
+    std::uint64_t count = 0;
+    std::size_t position = 0;
+  };
+
+  // Parallel to the signed orderedMembers: one typed Provider Name and one
+  // canonical decimal rank prepared once. A malformed signed Provider keeps
+  // its preparation failure here so create/install retain their prior success
+  // behavior and subsequent lookups fail at the original boundary.
+  struct MemberRef
+  {
+    std::size_t memberIndex = 0;
+    ndn::Name name;
+    std::string rank;
+    std::exception_ptr nameError;
+  };
+
+  void build(const GroupCapabilityV1& capability);
+  const GroupOperationV1& find(const GroupCapabilityV1& capability,
+                               std::uint64_t operationIndex) const;
+  std::optional<ProviderGroupCoordinator::MemberBinding>
+  findMemberByProviderUri(const GroupCapabilityV1& capability, std::string_view provider) const;
+  std::optional<ProviderGroupCoordinator::MemberBinding>
+  findMember(const GroupCapabilityV1& capability, std::string_view rank) const;
+
+private:
+  void buildMembers(const GroupCapabilityV1& capability);
+  std::optional<ProviderGroupCoordinator::MemberBinding>
+  findMemberByName(const GroupCapabilityV1& capability, const ndn::Name& provider) const;
+  const RunRef*
+  findInStride(std::uint64_t stride, std::uint64_t operationIndex) const;
+
+  std::vector<MemberRef> m_members;
+  // Explicit capabilities use one bounded sorted entry per operation.  Compact
+  // capabilities keep their runs and route by stride/residue, so lookup never
+  // expands a run into per-index records.  Validated indices are unique, so
+  // runs sharing a stride and residue are disjoint and ordered by first index.
+  std::vector<std::pair<std::uint64_t, std::size_t>> m_explicitOperations;
+  std::map<std::uint64_t, std::size_t> m_singletonRuns;
+  std::map<std::uint64_t,
+    std::map<std::uint64_t,
+      std::map<std::uint64_t, RunRef>>> m_runsByStrideResidue;
+  bool m_singleStride = false;
+  std::uint64_t m_onlyStride = 0;
+};
+
+void
+ProviderGroupCoordinator::OperationLookupIndex::buildMembers(
+  const GroupCapabilityV1& capability)
+{
+  m_members.clear();
+  m_members.reserve(capability.orderedMembers.size());
+  for (std::size_t position = 0; position < capability.orderedMembers.size();
+       ++position) {
+    const auto& member = capability.orderedMembers[position];
+    MemberRef reference;
+    reference.memberIndex = position;
+    reference.rank = std::to_string(member.rank);
+    try {
+      reference.name = ndn::Name(member.provider);
+    }
+    catch (const ndn::tlv::Error&) {
+      reference.nameError = std::current_exception();
+    }
+    m_members.push_back(std::move(reference));
+  }
+}
+
+std::optional<ProviderGroupCoordinator::MemberBinding>
+ProviderGroupCoordinator::OperationLookupIndex::findMemberByProviderUri(
+  const GroupCapabilityV1& capability, std::string_view provider) const
+{
+  for (const auto& reference : m_members) {
+    if (capability.orderedMembers[reference.memberIndex].provider == provider) {
+      if (reference.nameError) std::rethrow_exception(reference.nameError);
+      return findMemberByName(capability, reference.name);
+    }
+  }
+  return findMemberByName(capability, ndn::Name(provider));
+}
+
+std::optional<ProviderGroupCoordinator::MemberBinding>
+ProviderGroupCoordinator::OperationLookupIndex::findMemberByName(
+  const GroupCapabilityV1& capability, const ndn::Name& provider) const
+{
+  for (const auto& reference : m_members) {
+    if (reference.nameError) std::rethrow_exception(reference.nameError);
+    if (reference.name == provider) {
+      return ProviderGroupCoordinator::MemberBinding{
+        capability.orderedMembers[reference.memberIndex],
+        reference.name, reference.rank};
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<ProviderGroupCoordinator::MemberBinding>
+ProviderGroupCoordinator::OperationLookupIndex::findMember(
+  const GroupCapabilityV1& capability, std::string_view rank) const
+{
+  for (const auto& reference : m_members) {
+    if (std::string_view(reference.rank) != rank) continue;
+    if (reference.nameError) std::rethrow_exception(reference.nameError);
+    return ProviderGroupCoordinator::MemberBinding{
+        capability.orderedMembers[reference.memberIndex],
+        reference.name, reference.rank};
+  }
+  return std::nullopt;
+}
+
+void
+ProviderGroupCoordinator::OperationLookupIndex::build(
+  const GroupCapabilityV1& capability)
+{
+  // Representation and bounds are validated once here; lookups do not repeat
+  // the operation-wide scan on the hot path.
+  capability.operationCount();
+  buildMembers(capability);
+  m_explicitOperations.clear();
+  m_singletonRuns.clear();
+  m_runsByStrideResidue.clear();
+  m_singleStride = false;
+  m_onlyStride = 0;
+  if (!capability.permittedOperations.empty()) {
+    m_explicitOperations.reserve(capability.permittedOperations.size());
+    for (std::size_t position = 0;
+         position < capability.permittedOperations.size(); ++position) {
+      m_explicitOperations.emplace_back(
+        capability.permittedOperations[position].operationIndex, position);
+    }
+    std::sort(m_explicitOperations.begin(), m_explicitOperations.end(),
+      [] (const auto& left, const auto& right) { return left.first < right.first; });
+    return;
+  }
+  for (std::size_t position = 0; position < capability.operationRuns.size();
+       ++position) {
+    const auto& run = capability.operationRuns[position];
+    if (run.count == 1) {
+      m_singletonRuns.emplace(run.first.operationIndex, position);
+      continue;
+    }
+    RunRef reference;
+    reference.first = run.first.operationIndex;
+    reference.last = reference.first + (run.count - 1) * run.stride;
+    reference.count = run.count;
+    reference.position = position;
+    m_runsByStrideResidue[run.stride][reference.first % run.stride].emplace(
+      reference.first, reference);
+  }
+  if (m_runsByStrideResidue.size() == 1) {
+    m_singleStride = true;
+    m_onlyStride = m_runsByStrideResidue.begin()->first;
+  }
+}
+
+const ProviderGroupCoordinator::OperationLookupIndex::RunRef*
+ProviderGroupCoordinator::OperationLookupIndex::findInStride(
+  std::uint64_t stride, std::uint64_t operationIndex) const
+{
+  const auto strideIt = m_runsByStrideResidue.find(stride);
+  if (strideIt == m_runsByStrideResidue.end()) return nullptr;
+  const auto residueIt = strideIt->second.find(operationIndex % stride);
+  if (residueIt == strideIt->second.end()) return nullptr;
+  const auto& byFirst = residueIt->second;
+  auto it = byFirst.upper_bound(operationIndex);
+  if (it == byFirst.begin()) return nullptr;
+  --it;
+  const auto& run = it->second;
+  if (operationIndex > run.last) return nullptr;
+  const auto offset = operationIndex - run.first;
+  if (offset % stride != 0 || offset / stride >= run.count) return nullptr;
+  return &run;
+}
+
+const GroupOperationV1&
+ProviderGroupCoordinator::OperationLookupIndex::find(
+  const GroupCapabilityV1& capability, std::uint64_t operationIndex) const
+{
+  if (!m_explicitOperations.empty()) {
+    const auto it = std::lower_bound(m_explicitOperations.begin(),
+      m_explicitOperations.end(), operationIndex,
+      [] (const auto& entry, std::uint64_t value) { return entry.first < value; });
+    if (it != m_explicitOperations.end() && it->first == operationIndex) {
+      return capability.permittedOperations[it->second];
+    }
+    throw std::invalid_argument("operation is not permitted by capability");
+  }
+  const auto singleton = m_singletonRuns.find(operationIndex);
+  if (singleton != m_singletonRuns.end()) {
+    return capability.operationRuns[singleton->second].first;
+  }
+  const RunRef* run = nullptr;
+  if (m_singleStride) {
+    run = findInStride(m_onlyStride, operationIndex);
+  }
+  else {
+    for (const auto& stride : m_runsByStrideResidue) {
+      run = findInStride(stride.first, operationIndex);
+      if (run != nullptr) break;
+    }
+  }
+  if (run == nullptr) {
+    throw std::invalid_argument("operation is not permitted by capability");
+  }
+  return capability.operationRuns[run->position].first;
+}
 
 std::size_t
 GroupCapabilityV1::operationCount() const
@@ -803,6 +1037,7 @@ ProviderGroupCoordinator::createCapabilityImpl(
     throw std::logic_error("ProviderGroupCoordinator already has an active capability");
   }
   clearEpochKey();
+  m_operationIndex.reset();
   m_capability = GroupCapabilityV1{};
   m_capability.requestId = std::move(requestId);
   m_capability.attemptId = std::move(attemptId);
@@ -847,6 +1082,9 @@ ProviderGroupCoordinator::createCapabilityImpl(
     throw std::runtime_error("capability signer returned an empty signature");
   }
   m_capability.validate();
+  auto operationIndex = std::make_unique<OperationLookupIndex>();
+  operationIndex->build(m_capability);
+  m_operationIndex = std::move(operationIndex);
   m_hasCapability = true;
   m_cancelled = false;
   m_failed = false;
@@ -915,8 +1153,11 @@ ProviderGroupCoordinator::installCapability(GroupCapabilityV1 capability,
       throw std::runtime_error("capability authenticator verification failed");
     }
   }
+  auto operationIndex = std::make_unique<OperationLookupIndex>();
+  operationIndex->build(capability);
   clearEpochKey();
   m_capability = std::move(capability);
+  m_operationIndex = std::move(operationIndex);
   m_epochKey = std::move(epochKey);
   m_hasCapability = true;
   m_cancelled = false;
@@ -999,12 +1240,10 @@ ProviderGroupCoordinator::encodeCapability(const GroupCapabilityV1& capability)
   if (capability.capabilityDigest != hex(capability.canonicalBytes(false))) {
     throw std::invalid_argument("capability digest mismatch");
   }
-  auto wire = capability.canonicalBytes(true);
-  const auto expandedFieldsSize = wire.size();
-  if (expandedFieldsSize > (16U << 20))
-    throw std::invalid_argument("GroupCapabilityV1 expanded fields exceed bound");
-  auto compact = capability.encodeFields(true, true);
-  if (compact.size() < wire.size()) wire.swap(compact);
+  const auto expandedFieldsSize = canonicalCapabilitySize(capability, true);
+  auto wire = capability.encodeFields(true, true);
+  if (wire.size() >= expandedFieldsSize)
+    wire = capability.canonicalBytes(true);
   const auto fieldsSize = wire.size();
   appendU64(wire, capability.wrappedEpochKeyByProvider.size());
   for (const auto& entry : capability.wrappedEpochKeyByProvider) {
@@ -1150,12 +1389,52 @@ ProviderGroupCoordinator::decodeCapability(const ProviderGroupBytes& wire)
   return capability;
 }
 
-GroupOperationV1
-ProviderGroupCoordinator::findOperation(std::uint64_t operationIndex) const
+const GroupOperationV1&
+ProviderGroupCoordinator::lookupOperation(std::uint64_t operationIndex) const
+{
+  if (!m_hasCapability || !m_operationIndex) {
+    throw std::logic_error("ProviderGroupCoordinator has no capability");
+  }
+  return m_operationIndex->find(m_capability, operationIndex);
+}
+
+const GroupOperationV1&
+ProviderGroupCoordinator::findOperationBorrowed(std::uint64_t operationIndex) const
 {
   NativeWorkScope lookup(m_options.workStatistics.lock(), "group-operation-lookup",
                          NativeWorkKind::LOCAL);
-  return m_capability.operation(operationIndex);
+  return lookupOperation(operationIndex);
+}
+
+GroupOperationV1
+ProviderGroupCoordinator::findOperation(std::uint64_t operationIndex) const
+{
+  return findOperation(operationIndex, m_options.workStatistics.lock());
+}
+
+GroupOperationV1
+ProviderGroupCoordinator::findOperation(
+  std::uint64_t operationIndex,
+  const std::shared_ptr<NativeWorkStatistics>& workStatistics) const
+{
+  NativeWorkScope lookup(workStatistics, "group-operation-lookup", NativeWorkKind::LOCAL);
+  auto result = lookupOperation(operationIndex);
+  result.operationIndex = operationIndex;
+  return result;
+}
+
+std::optional<ProviderGroupCoordinator::MemberBinding>
+ProviderGroupCoordinator::findMemberBindingByProviderUri(std::string_view provider) const
+{
+  if (!m_hasCapability || !m_operationIndex) return std::nullopt;
+  return m_operationIndex->findMemberByProviderUri(m_capability, provider);
+}
+
+std::optional<ProviderGroupCoordinator::MemberBinding>
+ProviderGroupCoordinator::findMemberBinding(std::string_view rank) const
+{
+  if (!m_hasCapability || !m_operationIndex) return std::nullopt;
+  return m_operationIndex->findMember(m_capability, rank);
 }
 
 CollectiveOperationManifestV1
@@ -1168,59 +1447,80 @@ ProviderGroupCoordinator::makeManifest(
   const std::vector<ProviderGroupBytes>& plaintextSegments,
   std::uint64_t createdAtMs) const
 {
+  CollectiveOperationManifestV1 manifest;
+  makeManifestImpl(manifest, operation, producerRank, sourceLayoutDigest,
+                   targetLayoutDigest, tensorDigest, plaintextSegments,
+                   createdAtMs, nullptr);
+  return manifest;
+}
+
+template <typename SegmentContainer>
+void
+ProviderGroupCoordinator::makeManifestImpl(
+  CollectiveOperationManifestV1& manifest,
+  const GroupOperationV1& operation,
+  const std::string& producerRank,
+  const std::string& sourceLayoutDigest,
+  const std::string& targetLayoutDigest,
+  const std::string& tensorDigest,
+  const SegmentContainer& plaintextSegments,
+  std::uint64_t createdAtMs,
+  std::string* digest) const
+{
   if (!m_hasCapability || m_cancelled || m_failed) {
     throw std::logic_error("cannot make a manifest for a terminal group");
   }
-  const auto& permitted = findOperation(operation.operationIndex);
-  if (operation.kind != permitted.kind ||
-      std::find(permitted.producerRanks.begin(), permitted.producerRanks.end(),
-                producerRank) == permitted.producerRanks.end()) {
-    throw std::invalid_argument(
-      "manifest producer is not permitted by GroupCapabilityV1");
-  }
-  if (plaintextSegments.empty() ||
-      plaintextSegments.size() > permitted.maxSegments ||
-      plaintextSegments.size() > m_options.maxSegments) {
-    throw std::invalid_argument("manifest segment count exceeds operation bound");
-  }
-  CollectiveOperationManifestV1 manifest;
-  manifest.capabilityDigest = m_capability.capabilityDigest;
-  manifest.epochKeyId = m_capability.epochKeyId;
-  manifest.requestId = m_capability.requestId;
-  manifest.attemptId = m_capability.attemptId;
-  manifest.planDigest = m_capability.planDigest;
-  manifest.groupId = m_capability.groupId;
-  manifest.epoch = m_capability.epoch;
-  manifest.operationIndex = operation.operationIndex;
-  manifest.operationKind = operation.kind;
-  manifest.producerRank = producerRank;
-  manifest.sourceLayoutDigest = sourceLayoutDigest;
-  manifest.targetLayoutDigest = targetLayoutDigest;
-  manifest.tensorDigest = tensorDigest;
-  manifest.segmentCount = plaintextSegments.size();
-  manifest.segmentSize = 0;
-  manifest.createdAtMs = createdAtMs;
-  manifest.noProgressMs = m_capability.noProgressMs;
-  manifest.hardDeadlineMs = m_capability.hardDeadlineMs;
-  for (const auto& plaintext : plaintextSegments) {
-    if (plaintext.empty()) {
-      throw std::invalid_argument("empty NDNSF_DATA_V1 plaintext segment");
+  {
+    const auto& permitted = findOperationBorrowed(operation.operationIndex);
+    if (operation.kind != permitted.kind ||
+        std::find(permitted.producerRanks.begin(), permitted.producerRanks.end(),
+                  producerRank) == permitted.producerRanks.end()) {
+      throw std::invalid_argument(
+        "manifest producer is not permitted by GroupCapabilityV1");
     }
-    const auto bytes = static_cast<std::uint64_t>(plaintext.size());
-    if (manifest.totalBytes > permitted.maxBytes ||
-        bytes > permitted.maxBytes - manifest.totalBytes ||
-        manifest.totalBytes > m_capability.maxInflightBytes ||
-        bytes > m_capability.maxInflightBytes - manifest.totalBytes ||
-        bytes > std::numeric_limits<std::uint64_t>::max() - manifest.totalBytes) {
+    if (plaintextSegments.empty() ||
+        plaintextSegments.size() > permitted.maxSegments ||
+        plaintextSegments.size() > m_options.maxSegments) {
+      throw std::invalid_argument("manifest segment count exceeds operation bound");
+    }
+    manifest.capabilityDigest = m_capability.capabilityDigest;
+    manifest.epochKeyId = m_capability.epochKeyId;
+    manifest.requestId = m_capability.requestId;
+    manifest.attemptId = m_capability.attemptId;
+    manifest.planDigest = m_capability.planDigest;
+    manifest.groupId = m_capability.groupId;
+    manifest.epoch = m_capability.epoch;
+    manifest.operationIndex = operation.operationIndex;
+    manifest.operationKind = operation.kind;
+    manifest.producerRank = producerRank;
+    manifest.sourceLayoutDigest = sourceLayoutDigest;
+    manifest.targetLayoutDigest = targetLayoutDigest;
+    manifest.tensorDigest = tensorDigest;
+    manifest.segmentCount = plaintextSegments.size();
+    manifest.segmentSize = 0;
+    manifest.createdAtMs = createdAtMs;
+    manifest.noProgressMs = m_capability.noProgressMs;
+    manifest.hardDeadlineMs = m_capability.hardDeadlineMs;
+    for (const auto& plaintext : plaintextSegments) {
+      if (plaintext.empty()) {
+        throw std::invalid_argument("empty NDNSF_DATA_V1 plaintext segment");
+      }
+      const auto bytes = static_cast<std::uint64_t>(plaintext.size());
+      if (manifest.totalBytes > permitted.maxBytes ||
+          bytes > permitted.maxBytes - manifest.totalBytes ||
+          manifest.totalBytes > m_capability.maxInflightBytes ||
+          bytes > m_capability.maxInflightBytes - manifest.totalBytes ||
+          bytes > std::numeric_limits<std::uint64_t>::max() - manifest.totalBytes) {
+        throw std::invalid_argument("manifest byte bound exceeded");
+      }
+      manifest.totalBytes += bytes;
+      manifest.segmentSize = std::max<std::uint64_t>(manifest.segmentSize, plaintext.size());
+      manifest.orderedSegmentDigests.push_back(hex(plaintext));
+    }
+    if (manifest.totalBytes == 0 || manifest.totalBytes > permitted.maxBytes ||
+        manifest.totalBytes > m_capability.maxInflightBytes) {
       throw std::invalid_argument("manifest byte bound exceeded");
     }
-    manifest.totalBytes += bytes;
-    manifest.segmentSize = std::max<std::uint64_t>(manifest.segmentSize, plaintext.size());
-    manifest.orderedSegmentDigests.push_back(hex(plaintext));
-  }
-  if (manifest.totalBytes == 0 || manifest.totalBytes > permitted.maxBytes ||
-      manifest.totalBytes > m_capability.maxInflightBytes) {
-    throw std::invalid_argument("manifest byte bound exceeded");
   }
   const auto manifestBytes = manifest.canonicalBytes(false);
   manifest.producerSignature = signTensorObjectManifest(manifestBytes);
@@ -1228,7 +1528,9 @@ ProviderGroupCoordinator::makeManifest(
     throw std::runtime_error("manifest signer returned an empty signature");
   }
   manifest.validate();
-  return manifest;
+  if (digest != nullptr) {
+    *digest = hex(manifestBytes);
+  }
 }
 
 namespace {
@@ -1293,6 +1595,50 @@ ProviderGroupCoordinator::sealOperation(
   std::uint64_t createdAtMs,
   const std::vector<std::string>& exactDataNames)
 {
+  if (exactDataNames.empty() || exactDataNames.size() != plaintextSegments.size()) {
+    throw std::invalid_argument(
+      "exact NDNSF_DATA_V1 name count does not match segment count");
+  }
+  std::vector<ndn::Name> names;
+  names.reserve(exactDataNames.size());
+  for (const auto& name : exactDataNames) {
+    if (name.empty())
+      throw std::invalid_argument("explicit member tensor Data name is required");
+    names.emplace_back(name);
+  }
+  return sealOperationWithNames(operation, producerRank, sourceLayoutDigest,
+                                targetLayoutDigest, tensorDigest,
+                                plaintextSegments, createdAtMs, names);
+}
+
+SealedCollectiveOperationV1
+ProviderGroupCoordinator::sealOperationWithNames(
+  const GroupOperationV1& operation,
+  const std::string& producerRank,
+  const std::string& sourceLayoutDigest,
+  const std::string& targetLayoutDigest,
+  const std::string& tensorDigest,
+  const std::vector<ProviderGroupBytes>& plaintextSegments,
+  std::uint64_t createdAtMs,
+  const std::vector<ndn::Name>& exactDataNames)
+{
+  return sealOperationWithNamesImpl(
+    operation, producerRank, sourceLayoutDigest, targetLayoutDigest,
+    tensorDigest, plaintextSegments, createdAtMs, exactDataNames).first;
+}
+
+template <typename SegmentContainer>
+std::pair<SealedCollectiveOperationV1, std::string>
+ProviderGroupCoordinator::sealOperationWithNamesImpl(
+  const GroupOperationV1& operation,
+  const std::string& producerRank,
+  const std::string& sourceLayoutDigest,
+  const std::string& targetLayoutDigest,
+  const std::string& tensorDigest,
+  const SegmentContainer& plaintextSegments,
+  std::uint64_t createdAtMs,
+  const std::vector<ndn::Name>& exactDataNames)
+{
   const auto statistics = m_options.workStatistics.lock();
   NativeWorkScope operationWork(statistics, "tensor-operation-seal", NativeWorkKind::LOCAL);
   NativeWorkScope contextWork(statistics, "tensor-seal-context", NativeWorkKind::LOCAL);
@@ -1300,30 +1646,37 @@ ProviderGroupCoordinator::sealOperation(
     throw std::invalid_argument(
       "exact NDNSF_DATA_V1 name count does not match segment count");
   }
-  findOperation(operation.operationIndex);
+  findOperationBorrowed(operation.operationIndex);
+  // Reuse the binding prepared at create/install; the signed original Provider
+  // remains available as member.provider for lexical checks.
+  const auto member = findMemberBinding(std::string_view(producerRank));
+  if (!member)
+    throw std::invalid_argument("explicit member tensor Data name is required");
+  const auto& producer = member->name;
   std::vector<std::string> names;
   names.reserve(exactDataNames.size());
-  // Each spelling is already canonical, and names keeps its storage throughout this call.
+  // Canonical URIs keep the wire field stable and make equivalent spellings
+  // compare equal; names keeps its storage throughout this call.
   std::set<std::string_view> uniqueNames;
   for (const auto& name : exactDataNames) {
-    names.push_back(explicitMemberDataName(m_capability, producerRank, name));
+    names.push_back(canonicalExactMemberDataName(producer, name));
     if (!uniqueNames.insert(names.back()).second)
       throw std::invalid_argument("member tensor Data names repeat a segment");
   }
   const auto snapshot = captureRuntimeKey();
   contextWork.finish();
   NativeWorkScope manifestWork(statistics, "tensor-collective-manifest", NativeWorkKind::LOCAL);
-  auto manifest = makeManifest(operation, producerRank, sourceLayoutDigest,
-                               targetLayoutDigest, tensorDigest,
-                               plaintextSegments, createdAtMs);
+  SealedCollectiveOperationV1 result;
+  std::string manifestDigest;
+  makeManifestImpl(result.manifest, operation, producerRank, sourceLayoutDigest,
+                   targetLayoutDigest, tensorDigest, plaintextSegments, createdAtMs,
+                   &manifestDigest);
   manifestWork.finish();
+  auto& manifest = result.manifest;
   NativeWorkScope keyWork(statistics, "tensor-operation-key-derive", NativeWorkKind::LOCAL);
-  const auto manifestDigest = manifest.digest();
   const auto operationKey = deriveOperationKeyWithDigest(
     snapshot.key, m_capability, manifest, manifestDigest);
   keyWork.finish();
-  SealedCollectiveOperationV1 result;
-  result.manifest = manifest;
   result.segments.reserve(plaintextSegments.size());
   for (std::size_t index = 0; index < plaintextSegments.size(); ++index) {
     NativeWorkScope descriptorWork(statistics, "tensor-segment-descriptor", NativeWorkKind::LOCAL);
@@ -1351,12 +1704,32 @@ ProviderGroupCoordinator::sealOperation(
       m_capability, manifest, manifestDigest, name, index);
     nonceWork.finish();
     NativeWorkScope sealWork(statistics, "tensor-segment-aead-seal", NativeWorkKind::LOCAL);
-    result.segments.push_back(NdnsfCollectiveControl::sealWithNonce(
+    result.segments.push_back(NdnsfCollectiveControl::sealWithNonceView(
       descriptor, name, operationKey, nonce, plaintextSegments[index]));
   }
   if (!runtimeKeyActive(snapshot))
     throw std::runtime_error("NDNSF_DATA_V1 group key changed during sealing");
-  return result;
+  return {std::move(result), std::move(manifestDigest)};
+}
+
+std::vector<ProviderGroupBytes>
+ProviderGroupCoordinator::sealAndEncodeSegmentsCompact(
+  const GroupOperationV1& operation,
+  const std::string& producerRank,
+  const std::string& sourceLayoutDigest,
+  const std::string& targetLayoutDigest,
+  const std::string& tensorDigest,
+  const std::vector<ndn::span<const std::uint8_t>>& plaintextSegments,
+  std::uint64_t createdAtMs,
+  const std::vector<ndn::Name>& exactDataNames,
+  const std::shared_ptr<NativeWorkStatistics>& encodeStatistics)
+{
+  auto sealed = sealOperationWithNamesImpl(
+    operation, producerRank, sourceLayoutDigest, targetLayoutDigest,
+    tensorDigest, plaintextSegments, createdAtMs, exactDataNames);
+  NativeWorkScope encodeWork(encodeStatistics, "tensor-segment-encode",
+                             NativeWorkKind::LOCAL);
+  return encodeSegmentsCompactImpl(sealed.first, &sealed.second);
 }
 
 ProviderGroupBytes
@@ -1564,8 +1937,18 @@ encodeCompactSegment(const CollectiveOperationManifestV1& manifest,
   if (std::to_string(producerRank) != segment.descriptor.producerRank) {
     throw std::invalid_argument("NDNSF_DATA_V1 compact rank is not canonical");
   }
+  const std::string_view marker = COMPACT_SEGMENT_BUNDLE_MARKER;
+  // Marker length, rank, segment number and four crypto field lengths.
+  constexpr std::size_t FIXED_HEADER_BYTES = 7 * sizeof(std::uint64_t);
+  constexpr std::size_t MAX_WIRE_BYTES = 64U << 20;
+  const auto fixedBytes = FIXED_HEADER_BYTES + marker.size() + digestBytes.size() +
+                          segment.nonce.size() + segment.authTag.size() + segment.hmac.size();
+  if (segment.ciphertext.size() > MAX_WIRE_BYTES - fixedBytes) {
+    throw std::invalid_argument("NDNSF_DATA_V1 compact segment bundle exceeds bound");
+  }
   Bytes wire;
-  appendString(wire, COMPACT_SEGMENT_BUNDLE_MARKER);
+  wire.reserve(fixedBytes + segment.ciphertext.size());
+  appendString(wire, marker);
   wire.insert(wire.end(), digestBytes.begin(), digestBytes.end());
   appendU64(wire, producerRank);
   appendU64(wire, segment.descriptor.segmentNo);
@@ -1573,9 +1956,6 @@ encodeCompactSegment(const CollectiveOperationManifestV1& manifest,
   appendBytes(wire, segment.ciphertext);
   appendBytes(wire, segment.authTag);
   appendBytes(wire, segment.hmac);
-  if (wire.size() > (64U << 20)) {
-    throw std::invalid_argument("NDNSF_DATA_V1 compact segment bundle exceeds bound");
-  }
   return wire;
 }
 
@@ -1598,6 +1978,14 @@ ProviderGroupCoordinator::encodeSegmentCompact(
 std::vector<ProviderGroupBytes>
 ProviderGroupCoordinator::encodeSegmentsCompact(const SealedCollectiveOperationV1& operation)
 {
+  return encodeSegmentsCompactImpl(operation, nullptr);
+}
+
+std::vector<ProviderGroupBytes>
+ProviderGroupCoordinator::encodeSegmentsCompactImpl(
+  const SealedCollectiveOperationV1& operation,
+  const std::string* knownManifestDigest)
+{
   const auto& manifest = operation.manifest;
   manifest.validate();
   if (manifest.externalSegmentDigests) {
@@ -1607,7 +1995,8 @@ ProviderGroupCoordinator::encodeSegmentsCompact(const SealedCollectiveOperationV
   if (operation.segments.size() != manifest.segmentCount) {
     throw std::invalid_argument("NDNSF_DATA_V1 compact batch segment count differs from manifest");
   }
-  const auto digest = manifest.digest();
+  const auto computedDigest = knownManifestDigest == nullptr ? manifest.digest() : std::string{};
+  const auto& digest = knownManifestDigest == nullptr ? computedDigest : *knownManifestDigest;
   const auto digestBytes = decodeHexDigest(digest);
   std::vector<ProviderGroupBytes> encoded;
   encoded.reserve(operation.segments.size());
@@ -1624,6 +2013,15 @@ ProviderGroupCoordinator::encodeSegmentsCompact(const SealedCollectiveOperationV
 SealedCollectiveOperationV1
 ProviderGroupCoordinator::decodeSegment(const ProviderGroupBytes& wire,
                                          const std::string& expectedDataName)
+{
+  return decodeSegmentImpl(wire, expectedDataName, nullptr);
+}
+
+SealedCollectiveOperationV1
+ProviderGroupCoordinator::decodeSegmentImpl(
+  ndn::span<const std::uint8_t> wire,
+  const std::string& expectedDataName,
+  ndn::span<const std::uint8_t>* borrowedCiphertext)
 {
   if (wire.size() > (64U << 20)) {
     throw std::invalid_argument("NDNSF_DATA_V1 segment bundle exceeds bound");
@@ -1653,13 +2051,19 @@ ProviderGroupCoordinator::decodeSegment(const ProviderGroupBytes& wire,
     segment.descriptor.producerRank = manifest.producerRank;
     segment.descriptor.segmentNo = segmentNo;
     segment.nonce = cursor.readBytes(NONCE_BYTES);
-    segment.ciphertext = cursor.readBytes(16U << 20);
+    const auto wireCiphertext = cursor.readSpan(16U << 20);
     segment.authTag = cursor.readBytes(16);
     segment.hmac = cursor.readBytes(DIGEST_BYTES);
+    if (borrowedCiphertext == nullptr) {
+      segment.ciphertext.assign(wireCiphertext.begin(), wireCiphertext.end());
+    }
     if (!cursor.atEnd()) {
       throw std::invalid_argument("trailing compact NDNSF_DATA_V1 segment bytes");
     }
     result.segments.push_back(std::move(segment));
+    if (borrowedCiphertext != nullptr) {
+      *borrowedCiphertext = wireCiphertext;
+    }
     return result;
   }
   manifest.capabilityDigest = cursor.readString();
@@ -1696,6 +2100,9 @@ ProviderGroupCoordinator::decodeSegment(const ProviderGroupBytes& wire,
     throw std::invalid_argument("trailing NDNSF_DATA_V1 segment bundle bytes");
   }
   manifest.validate();
+  if (borrowedCiphertext != nullptr) {
+    *borrowedCiphertext = {};
+  }
   return result;
 }
 
@@ -1716,14 +2123,16 @@ ProviderGroupCoordinator::validateManifestAgainstCapability(
       manifest.epoch != m_capability.epoch) {
     throw std::runtime_error("manifest capability binding mismatch");
   }
-  const auto& operation = findOperation(manifest.operationIndex);
-  if (operation.kind != manifest.operationKind ||
-      std::find(operation.producerRanks.begin(), operation.producerRanks.end(),
-                manifest.producerRank) == operation.producerRanks.end() ||
-      manifest.segmentCount > operation.maxSegments ||
-      manifest.totalBytes > operation.maxBytes ||
-      manifest.totalBytes > m_capability.maxInflightBytes) {
-    throw std::runtime_error("manifest operation bounds mismatch");
+  {
+    const auto& operation = findOperationBorrowed(manifest.operationIndex);
+    if (operation.kind != manifest.operationKind ||
+        std::find(operation.producerRanks.begin(), operation.producerRanks.end(),
+                  manifest.producerRank) == operation.producerRanks.end() ||
+        manifest.segmentCount > operation.maxSegments ||
+        manifest.totalBytes > operation.maxBytes ||
+        manifest.totalBytes > m_capability.maxInflightBytes) {
+      throw std::runtime_error("manifest operation bounds mismatch");
+    }
   }
   // Compact exact segments deliberately omit the operation-wide plaintext
   // digest list and producer signature. The outer signed TensorObject
@@ -1744,17 +2153,27 @@ ProviderGroupCoordinator::openSegment(
   const NdnsfDataV1Segment& segment,
   const std::string& expectedDataName)
 {
-  const auto expectedName = explicitMemberDataName(
-    m_capability, manifest.producerRank, expectedDataName);
+  if (expectedDataName.empty())
+    throw std::invalid_argument("explicit member tensor Data name is required");
+  const auto member = findMemberBinding(std::string_view(manifest.producerRank));
+  if (!member)
+    throw std::invalid_argument("explicit member tensor Data name is required");
+  const auto expectedName = canonicalExactMemberDataName(member->name, ndn::Name(expectedDataName));
   const auto snapshot = captureRuntimeKey();
-  return openBoundSegment(manifest, segment, expectedName, snapshot).plaintext;
+  return openBoundSegment(
+    manifest, segment,
+    ndn::span<const std::uint8_t>(segment.ciphertext.data(),
+                                  segment.ciphertext.size()),
+    expectedName, snapshot).plaintext;
 }
 
 ProviderGroupCoordinator::OpenedSegment
-ProviderGroupCoordinator::openBoundSegment(const CollectiveOperationManifestV1& manifest,
-                                          const NdnsfDataV1Segment& segment,
-                                          const std::string& canonicalName,
-                                          const RuntimeKeySnapshot& snapshot)
+ProviderGroupCoordinator::openBoundSegment(
+  const CollectiveOperationManifestV1& manifest,
+  const NdnsfDataV1Segment& segment,
+  ndn::span<const std::uint8_t> ciphertext,
+  const std::string& canonicalName,
+  const RuntimeKeySnapshot& snapshot)
 {
   const auto statistics = m_options.workStatistics.lock();
   NativeWorkScope openWork(statistics, "tensor-segment-open", NativeWorkKind::LOCAL);
@@ -1784,7 +2203,8 @@ ProviderGroupCoordinator::openBoundSegment(const CollectiveOperationManifestV1& 
                                                          digest);
   keyWork.finish();
   NativeWorkScope decryptWork(statistics, "tensor-segment-aead-open", NativeWorkKind::LOCAL);
-  auto plaintext = NdnsfCollectiveControl::open(segment, operationKey, canonicalName);
+  auto plaintext = NdnsfCollectiveControl::openWithCiphertext(
+    segment, ciphertext, operationKey, canonicalName);
   decryptWork.finish();
   if (!manifest.externalSegmentDigests &&
       hex(plaintext) != manifest.orderedSegmentDigests[segment.descriptor.segmentNo]) {
@@ -1806,7 +2226,7 @@ ProviderGroupCoordinator::replayWindow(std::uint64_t operationIndex,
   if (found != m_replayWindows.end()) {
     return *found->second;
   }
-  const auto& operation = findOperation(operationIndex);
+  const auto& operation = findOperationBorrowed(operationIndex);
   auto window = std::make_unique<DataSegmentReplayWindow>(
     operation.maxSegments,
     static_cast<std::size_t>(std::min<std::uint64_t>(
@@ -1832,8 +2252,58 @@ ProviderGroupCoordinator::acceptAndOpenSegment(
   const std::string& expectedDataName)
 {
   // Reject absent/foreign references before changing operation/replay state.
-  const auto expectedName = explicitMemberDataName(
-    m_capability, manifest.producerRank, expectedDataName);
+  if (expectedDataName.empty())
+    throw std::invalid_argument("explicit member tensor Data name is required");
+  const auto member = findMemberBinding(std::string_view(manifest.producerRank));
+  if (!member)
+    throw std::invalid_argument("explicit member tensor Data name is required");
+  const auto expectedName = canonicalExactMemberDataName(member->name, ndn::Name(expectedDataName));
+  return acceptAndOpenBoundSegment(
+    manifest, segment,
+    ndn::span<const std::uint8_t>(segment.ciphertext.data(),
+                                  segment.ciphertext.size()),
+    expectedName);
+}
+
+std::pair<DataSegmentReplayWindow::Result, ProviderGroupBytes>
+ProviderGroupCoordinator::acceptAndOpenSegmentWithName(
+  const CollectiveOperationManifestV1& manifest,
+  const NdnsfDataV1Segment& segment,
+  const ExactSegmentName& expectedDataName)
+{
+  return acceptAndOpenSegmentWithNameBorrowed(
+    manifest, segment,
+    ndn::span<const std::uint8_t>(segment.ciphertext.data(),
+                                  segment.ciphertext.size()),
+    expectedDataName);
+}
+
+std::pair<DataSegmentReplayWindow::Result, ProviderGroupBytes>
+ProviderGroupCoordinator::acceptAndOpenSegmentWithNameBorrowed(
+  const CollectiveOperationManifestV1& manifest,
+  const NdnsfDataV1Segment& segment,
+  ndn::span<const std::uint8_t> ciphertext,
+  const ExactSegmentName& expectedDataName)
+{
+  // Resolve the signed rank to one complete admitted Producer and validate the
+  // owned name before touching runtime key, progress or replay state.
+  if (expectedDataName.name().empty())
+    throw std::invalid_argument("explicit member tensor Data name is required");
+  const auto member = findMemberBinding(std::string_view(manifest.producerRank));
+  if (!member)
+    throw std::invalid_argument("explicit member tensor Data name is required");
+  requireExactMemberDataName(member->name, expectedDataName.name());
+  return acceptAndOpenBoundSegment(
+    manifest, segment, ciphertext, expectedDataName.uri());
+}
+
+std::pair<DataSegmentReplayWindow::Result, ProviderGroupBytes>
+ProviderGroupCoordinator::acceptAndOpenBoundSegment(
+  const CollectiveOperationManifestV1& manifest,
+  const NdnsfDataV1Segment& segment,
+  ndn::span<const std::uint8_t> ciphertext,
+  const std::string& canonicalName)
+{
   const auto snapshot = captureRuntimeKey();
   {
     std::lock_guard<std::mutex> lock(m_stateMutex);
@@ -1842,14 +2312,14 @@ ProviderGroupCoordinator::acceptAndOpenSegment(
     if (m_groupStartedAtMs == 0)
       m_groupStartedAtMs = manifest.createdAtMs;
   }
-  auto opened = openBoundSegment(manifest, segment, expectedName, snapshot);
+  auto opened = openBoundSegment(manifest, segment, ciphertext, canonicalName, snapshot);
   std::lock_guard<std::mutex> lock(m_stateMutex);
   if (!runtimeKeyActiveLocked(snapshot)) {
     cleanse(opened.plaintext);
     throw std::runtime_error("NDNSF_DATA_V1 group key changed before acceptance");
   }
   const auto result = replayWindow(manifest.operationIndex, opened.manifestDigest)
-    .acceptAuthenticated(segment, opened.plaintext.size());
+    .acceptAuthenticated(segment, ciphertext, opened.plaintext.size());
   if (result == DataSegmentReplayWindow::Result::Accepted) {
     m_lastProgressMs = std::max(m_lastProgressMs, manifest.createdAtMs);
   }

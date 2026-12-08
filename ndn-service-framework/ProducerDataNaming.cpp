@@ -38,7 +38,7 @@ void appendInteger(std::vector<uint8_t>& bytes, uint64_t value, size_t width)
     bytes.push_back(static_cast<uint8_t>(value >> (8 * (i - 1))));
 }
 
-bool validUtf8(const std::vector<uint8_t>& value)
+bool validUtf8(ndn::span<const uint8_t> value)
 {
   for (size_t i = 0; i < value.size();) {
     const auto first = value[i++];
@@ -61,25 +61,71 @@ bool validUtf8(const std::vector<uint8_t>& value)
   return true;
 }
 
-void validateField(const NamingDigestField& field)
+void validateField(std::uint8_t kind, ndn::span<const uint8_t> value)
 {
-  if (field.kind < 1 || field.kind > 5)
+  if (kind < 1 || kind > 5)
     throw std::invalid_argument("unknown naming digest field kind");
-  if (field.kind == 3 && field.value.size() != 8)
+  if (kind == 3 && value.size() != 8)
     throw std::invalid_argument("naming UInt64 must contain eight bytes");
-  if ((field.kind == 2 || field.kind == 5) && !validUtf8(field.value))
+  if ((kind == 2 || kind == 5) && !validUtf8(value))
     throw std::invalid_argument("invalid naming UTF8 field");
-  if (field.kind == 1) {
+  if (kind == 1) {
     try {
-      const ndn::Block block(ndn::span<const uint8_t>(field.value.data(), field.value.size()));
+      const ndn::Block block(value);
       const ndn::Name name(block);
-      if (block.size() != field.value.size() || name.wireEncode() != block)
+      if (block.size() != value.size() || name.wireEncode() != block)
         throw std::invalid_argument("incomplete naming Name wire");
     }
     catch (const std::exception&) {
       throw std::invalid_argument("invalid naming Name wire");
     }
   }
+}
+
+/** The one validation, transcript and SHA implementation shared by the owning and
+ * borrowed public entry points. */
+template<typename Field>
+NamingDigestBytes
+computeNamingDigestBytesImpl(const std::string& domain, ndn::span<const Field> fields)
+{
+  if (domain.empty() || domain.size() > std::numeric_limits<uint16_t>::max() ||
+      fields.size() > std::numeric_limits<uint16_t>::max() ||
+      !std::all_of(domain.begin(), domain.end(), [](unsigned char c) { return c > 0 && c < 128; }))
+    throw std::invalid_argument("invalid naming digest domain/count");
+
+  // Validate first so the transcript allocation below is reserved once and cannot overflow.
+  const auto maxSize = std::vector<uint8_t>().max_size();
+  std::size_t transcriptSize = 2 + domain.size() + 2 + 2;
+  uint16_t previous = 0;
+  bool first = true;
+  for (const auto& field : fields) {
+    if (!first && field.tag <= previous)
+      throw std::invalid_argument("naming digest tags must be strictly increasing");
+    validateField(field.kind, {field.value.data(), field.value.size()});
+    previous = field.tag;
+    first = false;
+    if (transcriptSize > maxSize - 11 || field.value.size() > maxSize - transcriptSize - 11)
+      throw std::invalid_argument("naming digest field length overflow");
+    transcriptSize += 11 + field.value.size();
+  }
+
+  std::vector<uint8_t> transcript;
+  transcript.reserve(transcriptSize);
+  appendInteger(transcript, domain.size(), 2);
+  transcript.insert(transcript.end(), domain.begin(), domain.end());
+  appendInteger(transcript, 2, 2); // Internal transcript schema, never a Name component.
+  appendInteger(transcript, fields.size(), 2);
+  for (const auto& field : fields) {
+    appendInteger(transcript, field.tag, 2);
+    transcript.push_back(field.kind);
+    appendInteger(transcript, field.value.size(), 8);
+    if (!field.value.empty()) {
+      transcript.insert(transcript.end(), field.value.begin(), field.value.end());
+    }
+  }
+  std::array<uint8_t, SHA256_DIGEST_LENGTH> digest{};
+  SHA256(transcript.data(), transcript.size(), digest.data());
+  return digest;
 }
 
 } // namespace
@@ -194,38 +240,19 @@ ndn::name::Component makeNamingDecimalComponent(uint64_t value)
 std::string computeNamingDigest(const std::string& domain,
                                const std::vector<NamingDigestField>& fields)
 {
-  if (domain.empty() || domain.size() > std::numeric_limits<uint16_t>::max() ||
-      fields.size() > std::numeric_limits<uint16_t>::max() ||
-      !std::all_of(domain.begin(), domain.end(), [](unsigned char c) { return c > 0 && c < 128; }))
-    throw std::invalid_argument("invalid naming digest domain/count");
-  std::vector<uint8_t> transcript;
-  appendInteger(transcript, domain.size(), 2);
-  transcript.insert(transcript.end(), domain.begin(), domain.end());
-  appendInteger(transcript, 2, 2); // Internal transcript schema, never a Name component.
-  appendInteger(transcript, fields.size(), 2);
-  uint16_t previous = 0;
-  bool first = true;
-  for (const auto& field : fields) {
-    if (!first && field.tag <= previous)
-      throw std::invalid_argument("naming digest tags must be strictly increasing");
-    validateField(field);
-    previous = field.tag;
-    first = false;
-    if (transcript.size() > transcript.max_size() - 11 ||
-        field.value.size() > transcript.max_size() - transcript.size() - 11)
-      throw std::invalid_argument("naming digest field length overflow");
-    appendInteger(transcript, field.tag, 2);
-    transcript.push_back(field.kind);
-    appendInteger(transcript, field.value.size(), 8);
-    transcript.insert(transcript.end(), field.value.begin(), field.value.end());
-  }
-  std::array<uint8_t, SHA256_DIGEST_LENGTH> digest{};
-  SHA256(transcript.data(), transcript.size(), digest.data());
+  const auto digest = computeNamingDigestBytesImpl(
+    domain, ndn::span<const NamingDigestField>(fields));
   constexpr char HEX[] = "0123456789abcdef";
   std::string result;
   result.reserve(64);
   for (const auto byte : digest) { result.push_back(HEX[byte >> 4]); result.push_back(HEX[byte & 15]); }
   return result;
+}
+
+NamingDigestBytes computeNamingDigestBytes(
+  const std::string& domain, ndn::span<const NamingDigestFieldView> fields)
+{
+  return computeNamingDigestBytesImpl(domain, fields);
 }
 
 ndn::name::Component makeReversibleNameComponent(const ndn::Name& name)

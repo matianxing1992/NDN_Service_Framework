@@ -272,8 +272,8 @@ def load_deployment(path, *, prepare_only=False):
     _identifier(config["deployment_id"], "deployment_id")
     if prepare_only:
         config = preparation_deployment(config)
-    if config.get('operation', 'run') not in ('run', 'prepare', 'repo-benchmark'):
-        _fail('operation', 'expected run, prepare or repo-benchmark')
+    if config.get('operation', 'run') not in ('run', 'prepare', 'cache-prepare', 'repo-benchmark'):
+        _fail('operation', 'expected run, prepare, cache-prepare or repo-benchmark')
     benchmark = config.get('operation') == 'repo-benchmark'
     if benchmark:
         # Freeze the source size and phase count together with transport settings.
@@ -695,10 +695,10 @@ def load_deployment(path, *, prepare_only=False):
     for key in ("trust_schema", "controller_certificate", "controller_policy", "file_keyring"):
         if key in security:
             security[key] = resolve(security[key], "security." + key, exists=True)
-    if ((not by_kind["provider"] and config.get('operation') not in ('prepare', 'repo-benchmark')) or
+    if ((not by_kind["provider"] and config.get('operation') not in ('prepare', 'cache-prepare', 'repo-benchmark')) or
             len(by_kind["repo"]) > 1):
         _fail("actors", "requires providers and at most one Repo")
-    if config.get('operation') == 'prepare' and (by_kind['provider'] or
+    if config.get('operation') in ('prepare', 'cache-prepare') and (by_kind['provider'] or
             any(node['gpu_devices'] for node in nodes.values()) or
             any(actor.get('resources', {}).get('gpu_devices') for actor in actors.values()) or
             (platform['kind'] == 'slurm-apptainer' and platform['slurm']['gpu']['count'])):
@@ -935,6 +935,9 @@ def _translate_native(config, by_kind, resolve):
                 "cache-compatibility-source-dir",
                 "allow-selection-generation-options", "sample-kv-state-values",
                 "capture-ort-profiles",
+                "declared-cpu-ops", "cuda-arena-strategy", "cuda-gpu-mem-limit-mb",
+                "cuda-compact-cublas-workspace",
+                "compile-tp-onnx",
                 "enable-segment-manifest",
                 "capture-complete-kv-state", "capture-logits-output",
                 "capture-max-request-bytes",
@@ -966,11 +969,30 @@ def _translate_native(config, by_kind, resolve):
                 selected = provider_recipient_map(parameters["recipient-key-map"], actor["identity"])
                 resolve(selected[actor["identity"]], "provider.recipient-private-key", exists=True)
             for key in ("offer-can-provision", "offer-has-model", "allow-selection-generation-options",
-                        "enable-segment-manifest", "capture-ort-profiles",
+                        "enable-segment-manifest", "capture-ort-profiles", "compile-tp-onnx",
                         "enable-admission-lease", "require-execution-lease", "sample-kv-state-values",
                         "capture-complete-kv-state"):
                 if key in parameters:
                     _boolean(parameters[key], "provider.parameters." + key)
+            if "declared-cpu-ops" in parameters:
+                value = parameters["declared-cpu-ops"]
+                if (not isinstance(value, str) or len(value) > 512 or
+                        not re.fullmatch(r"[A-Za-z0-9_]+(,[A-Za-z0-9_]+)*", value)):
+                    _fail("provider.parameters.declared-cpu-ops",
+                          "expected comma-separated operator names")
+            if "cuda-arena-strategy" in parameters and parameters["cuda-arena-strategy"] not in (
+                    "kSameAsRequested", "kNextPowerOfTwo"):
+                _fail("provider.parameters.cuda-arena-strategy",
+                      "expected kSameAsRequested or kNextPowerOfTwo")
+            if "cuda-gpu-mem-limit-mb" in parameters:
+                _integer(parameters["cuda-gpu-mem-limit-mb"],
+                         "provider.parameters.cuda-gpu-mem-limit-mb", minimum=1)
+                if parameters["cuda-gpu-mem-limit-mb"] > 65536:
+                    _fail("provider.parameters.cuda-gpu-mem-limit-mb", "exceeds 65536 MiB")
+            field = "provider.parameters.cuda-compact-cublas-workspace"
+            if (_boolean(parameters.get("cuda-compact-cublas-workspace", False), field) and
+                    not actor["resources"]["gpu_devices"]):
+                _fail(field, "requires a GPU device")
             if "wan_generation" in requester:
                 if parameters.get("enable-segment-manifest") is False:
                     _fail("provider.parameters.enable-segment-manifest",
@@ -1257,6 +1279,23 @@ def _translate_requester(requester, network, security, controller, requester_ide
             _fail('requester.model_input', 'source-cache is inference only')
         if requester.keys() & {'model_repository', 'encrypted_repository', 'cache_compatibility'}:
             _fail('requester.model_input', 'source-cache cannot combine publication modes')
+    cache_prepare = operation == 'cache-prepare'
+    if cache_prepare:
+        if mode != 'source':
+            _fail('requester.model_input.mode', 'cache-prepare requires source mode')
+        if requester.keys() & {'model_repository', 'encrypted_repository'}:
+            _fail('requester', 'cache-prepare cannot publish to a model Repo')
+        cache = _object(requester.get('cache_compatibility'), 'requester.cache_compatibility',
+                        {'enabled', 'source_namespace', 'source_directory', 'publish_only'},
+                        {'enabled', 'source_namespace', 'source_directory'})
+        if cache['enabled'] is not True:
+            _fail('requester.cache_compatibility.enabled', 'cache-prepare requires enabled=true')
+        if cache.get('publish_only') is not True:
+            _fail('requester.cache_compatibility.publish_only', 'cache-prepare requires publish_only=true')
+        if not DIGEST.fullmatch(_string(cache['source_namespace'],
+                                       'requester.cache_compatibility.source_namespace')):
+            _fail('requester.cache_compatibility.source_namespace', 'expected sha256 digest')
+        _string(cache['source_directory'], 'requester.cache_compatibility.source_directory')
     if mode in ('source', 'publish-stored'):
         fields.add('preparation_state_file')
         if mode == 'publish-stored' and operation != 'prepare':
@@ -1278,7 +1317,10 @@ def _translate_requester(requester, network, security, controller, requester_ide
             _fail('requester.catalog.publication.stored_part_material_bytes',
                   'multipart publication requires publish-stored mode')
     if not local_gguf and mode in ('source', 'publish-stored', 'stored'):
-        if requester.keys() & {'model_repository', 'encrypted_repository', 'cache_compatibility'}:
+        forbidden_modes = {'model_repository', 'encrypted_repository'}
+        if not cache_prepare:
+            forbidden_modes.add('cache_compatibility')
+        if requester.keys() & forbidden_modes:
             _fail('requester.model_input', 'cannot combine model publication modes')
         target = _object(model_input['repo_target'], 'requester.model_input.repo_target',
                          {'repo_node', 'provider_identity', 'service_prefix'},

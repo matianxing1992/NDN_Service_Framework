@@ -1,7 +1,11 @@
 #include "common.hpp"
 
+#include <mutex>
+#include <ndn-cxx/util/logger.hpp>
+
 #include <ndn-cxx/security/transform/public-key.hpp>
 #include <ndn-cxx/security/validity-period.hpp>
+#include <ndn-cxx/security/verification-helpers.hpp>
 #include <ndn-cxx/util/io.hpp>
 
 #include <boost/algorithm/string/predicate.hpp>
@@ -15,10 +19,15 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <optional>
 #include <sstream>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
+
+NDN_LOG_INIT(ndn_service_framework.common);
 
 namespace ndn_service_framework {
 
@@ -208,6 +217,7 @@ struct ChainLifetime
   uint64_t generation;
 };
 using ChainLifetimeTag = ndn::SimpleTag<ChainLifetime, 0x4e534654>;
+using ChainCertificatesTag = ndn::SimpleTag<std::vector<Certificate>, 0x4e534656>;
 struct ManifestRootValidation
 {
   std::function<bool()> isCurrent;
@@ -215,6 +225,377 @@ struct ManifestRootValidation
 using ManifestRootValidationTag =
   ndn::SimpleTag<std::shared_ptr<ManifestRootValidation>, 0x4e534655>;
 
+
+// Compiled exact-equivalence representation of common trust-schema Data rules.
+// Any rule, filter, checker, or non-pinned signer outside this proven subset
+// returns Fallback and executes ndn-cxx's full ValidationPolicyConfig path.
+struct CompiledDataFilter
+{
+  enum class Kind
+  {
+    Any,
+    ExactComponents,
+    PrefixComponent,
+    PrefixAndContainsComponent,
+    CertificateName,
+    NameRelation
+  };
+
+  Kind kind = Kind::Any;
+  std::vector<ndn::name::Component> components;
+  ndn::Name relationName;
+  std::string relation;
+
+  bool
+  matches(const ndn::Name& name) const
+  {
+    switch (kind) {
+      case Kind::Any:
+        return true;
+      case Kind::ExactComponents:
+        if (name.size() != components.size()) {
+          return false;
+        }
+        for (size_t i = 0; i < components.size(); ++i) {
+          if (name.get(static_cast<ssize_t>(i)) != components[i]) {
+            return false;
+          }
+        }
+        return true;
+      case Kind::PrefixComponent:
+        return !name.empty() && name.get(0) == components[0];
+      case Kind::PrefixAndContainsComponent:
+        if (name.size() < 2 || name.get(0) != components[0]) {
+          return false;
+        }
+        for (size_t i = 1; i < name.size(); ++i) {
+          if (name.get(static_cast<ssize_t>(i)) == components[1]) {
+            return true;
+          }
+        }
+        return false;
+      case Kind::CertificateName:
+        return name.size() >= 5 &&
+               name.get(-4) == ndn::name::Component("KEY");
+      case Kind::NameRelation:
+        if (relation == "equal") {
+          return name == relationName;
+        }
+        if (relation == "is-prefix-of") {
+          return relationName.isPrefixOf(name);
+        }
+        if (relation == "is-strict-prefix-of") {
+          return relationName.isPrefixOf(name) && relationName.size() < name.size();
+        }
+        return false;
+    }
+    return false;
+  }
+};
+
+struct CompiledDataChecker
+{
+  enum class Kind
+  {
+    IdentityPrefixOfData,
+    FallbackToValidator
+  };
+
+  Kind kind = Kind::FallbackToValidator;
+  int32_t sigType = -1;
+};
+
+struct CompiledDataRule
+{
+  CompiledDataFilter filter;
+  std::vector<CompiledDataChecker> checkers;
+};
+
+struct CompiledDataPolicy
+{
+  std::vector<CompiledDataRule> rules;
+};
+
+struct PinnedKeyEntry
+{
+  ndn::security::ValidityPeriod validity;
+  std::shared_ptr<const ndn::security::transform::PublicKey> publicKey;
+  ndn::KeyType keyType = ndn::KeyType::NONE;
+  bool ambiguous = false;
+};
+
+struct VerifiedFastKeyEntry
+{
+  TimePoint notBefore;
+  TimePoint expires;
+  std::shared_ptr<const ndn::security::transform::PublicKey> publicKey;
+  std::vector<uint8_t> spki;
+  ndn::KeyType keyType = ndn::KeyType::NONE;
+  uint64_t generation = 0;
+  bool ambiguous = false;
+};
+
+std::optional<ndn::name::Component>
+tryParseRegexSingleComponent(const std::string& expr)
+{
+  // Accept "<literal>" or "<alt1|alt2>" where all alternatives denote the exact
+  // same ndn::name::Component (e.g., "ndnsf|8=ndnsf" or "v=3|54=%03") and
+  // contain no regex metacharacters.
+  if (expr.empty() ||
+      expr.find_first_of("*+?[]()\\^$.{}") != std::string::npos) {
+    return std::nullopt;
+  }
+  std::optional<ndn::name::Component> parsed;
+  size_t pos = 0;
+  while (pos <= expr.size()) {
+    const auto bar = expr.find('|', pos);
+    const auto token = bar == std::string::npos ? expr.substr(pos) : expr.substr(pos, bar - pos);
+    if (token.empty() || token.find('/') != std::string::npos) {
+      return std::nullopt;
+    }
+    try {
+      const ndn::Name parsedName("/" + token);
+      if (parsedName.size() != 1) {
+        return std::nullopt;
+      }
+      const auto comp = parsedName.get(0);
+      if (!parsed) {
+        parsed = comp;
+      }
+      else if (*parsed != comp) {
+        return std::nullopt;
+      }
+    }
+    catch (const std::exception&) {
+      return std::nullopt;
+    }
+    if (bar == std::string::npos) {
+      break;
+    }
+    pos = bar + 1;
+  }
+  return parsed;
+}
+
+std::optional<CompiledDataFilter>
+tryCompileDataFilterRegex(const std::string& regex)
+{
+  if (regex == "^<>+<KEY|8=KEY><><><>$") {
+    CompiledDataFilter filter;
+    filter.kind = CompiledDataFilter::Kind::CertificateName;
+    return filter;
+  }
+  if (regex.size() < 2 || regex.front() != '^' || regex.back() != '$') {
+    return std::nullopt;
+  }
+  const std::string body = regex.substr(1, regex.size() - 2);
+  // Pattern: ^<c1><>*$
+  if (body.size() >= 6 && body.substr(body.size() - 3) == "<>*") {
+    const std::string prefix = body.substr(0, body.size() - 3);
+    if (prefix.size() >= 3 && prefix.front() == '<' && prefix.back() == '>' &&
+        prefix.find('>', 1) == prefix.size() - 1) {
+      if (const auto comp = tryParseRegexSingleComponent(prefix.substr(1, prefix.size() - 2))) {
+        CompiledDataFilter filter;
+        filter.kind = CompiledDataFilter::Kind::PrefixComponent;
+        filter.components.push_back(*comp);
+        return filter;
+      }
+    }
+  }
+  // Pattern: ^<c1><>*<mid><>*$
+  {
+    const auto firstWild = body.find("<>*");
+    if (firstWild != std::string::npos && firstWild >= 3 &&
+        body.size() >= firstWild + 6 && body.substr(body.size() - 3) == "<>*") {
+      const std::string firstPart = body.substr(0, firstWild);
+      const std::string midPart = body.substr(firstWild + 3, body.size() - firstWild - 6);
+      if (firstPart.front() == '<' && firstPart.back() == '>' &&
+          firstPart.find('>', 1) == firstPart.size() - 1 &&
+          midPart.size() >= 3 && midPart.front() == '<' && midPart.back() == '>' &&
+          midPart.find('>', 1) == midPart.size() - 1) {
+        const auto c1 = tryParseRegexSingleComponent(firstPart.substr(1, firstPart.size() - 2));
+        const auto mid = tryParseRegexSingleComponent(midPart.substr(1, midPart.size() - 2));
+        if (c1 && mid) {
+          CompiledDataFilter filter;
+          filter.kind = CompiledDataFilter::Kind::PrefixAndContainsComponent;
+          filter.components = {*c1, *mid};
+          return filter;
+        }
+      }
+    }
+  }
+  // Pattern: exact sequence ^<c1><c2>...<cn>$
+  std::vector<ndn::name::Component> exact;
+  size_t pos = 0;
+  while (pos < body.size()) {
+    if (body[pos] != '<') {
+      return std::nullopt;
+    }
+    const auto close = body.find('>', pos + 1);
+    if (close == std::string::npos || close == pos + 1) {
+      return std::nullopt;
+    }
+    const auto comp = tryParseRegexSingleComponent(body.substr(pos + 1, close - pos - 1));
+    if (!comp) {
+      return std::nullopt;
+    }
+    exact.push_back(*comp);
+    pos = close + 1;
+  }
+  if (exact.empty()) {
+    return std::nullopt;
+  }
+  CompiledDataFilter filter;
+  filter.kind = CompiledDataFilter::Kind::ExactComponents;
+  filter.components = std::move(exact);
+  return filter;
+}
+
+std::optional<CompiledDataPolicy>
+tryCompileDataPolicy(const boost::property_tree::ptree& config)
+{
+  CompiledDataPolicy policy;
+  for (const auto& entry : config) {
+    if (!boost::iequals(entry.first, "rule")) {
+      continue;
+    }
+    const auto& ruleTree = entry.second;
+    const auto target = ruleTree.get_optional<std::string>("for");
+    if (!target) {
+      return std::nullopt;
+    }
+    if (boost::iequals(*target, "interest")) {
+      continue;
+    }
+    if (!boost::iequals(*target, "data")) {
+      return std::nullopt;
+    }
+
+    CompiledDataRule rule;
+    size_t filterCount = 0;
+    for (const auto& child : ruleTree) {
+      if (boost::iequals(child.first, "filter")) {
+        ++filterCount;
+        if (filterCount > 1) {
+          return std::nullopt;
+        }
+        const auto type = child.second.get_optional<std::string>("type");
+        if (!type || !boost::iequals(*type, "name")) {
+          return std::nullopt;
+        }
+        if (const auto regex = child.second.get_optional<std::string>("regex")) {
+          const auto compiledFilter = tryCompileDataFilterRegex(*regex);
+          if (!compiledFilter) {
+            return std::nullopt;
+          }
+          rule.filter = *compiledFilter;
+        }
+        else if (const auto nameStr = child.second.get_optional<std::string>("name")) {
+          const auto rel = child.second.get_optional<std::string>("relation");
+          if (!rel || (*rel != "equal" && *rel != "is-prefix-of" && *rel != "is-strict-prefix-of")) {
+            return std::nullopt;
+          }
+          rule.filter.kind = CompiledDataFilter::Kind::NameRelation;
+          rule.filter.relationName = ndn::Name(*nameStr);
+          rule.filter.relation = *rel;
+        }
+        else {
+          return std::nullopt;
+        }
+      }
+      else if (boost::iequals(child.first, "checker")) {
+        const auto type = child.second.get_optional<std::string>("type");
+        if (!type || !boost::iequals(*type, "customized")) {
+          return std::nullopt;
+        }
+        const auto sigTypeStr = child.second.get_optional<std::string>("sig-type");
+        if (!sigTypeStr) {
+          return std::nullopt;
+        }
+        int32_t sigType = -1;
+        if (boost::iequals(*sigTypeStr, "rsa-sha256")) {
+          sigType = ndn::tlv::SignatureSha256WithRsa;
+        }
+        else if (boost::iequals(*sigTypeStr, "ecdsa-sha256")) {
+          sigType = ndn::tlv::SignatureSha256WithEcdsa;
+        }
+        else {
+          return std::nullopt;
+        }
+        const auto keyLocator = child.second.get_child_optional("key-locator");
+        if (!keyLocator) {
+          return std::nullopt;
+        }
+        const auto klType = keyLocator->get_optional<std::string>("type");
+        if (!klType || !boost::iequals(*klType, "name")) {
+          return std::nullopt;
+        }
+        if (const auto hr = keyLocator->get_child_optional("hyper-relation")) {
+          const auto kRegex = hr->get_optional<std::string>("k-regex");
+          const auto kExpand = hr->get_optional<std::string>("k-expand");
+          const auto hRel = hr->get_optional<std::string>("h-relation");
+          const auto pRegex = hr->get_optional<std::string>("p-regex");
+          const auto pExpand = hr->get_optional<std::string>("p-expand");
+          if (kRegex && *kRegex == "^(<>*)<KEY|8=KEY><>{1,3}$" &&
+              kExpand && *kExpand == "\\1" &&
+              hRel && *hRel == "is-prefix-of" &&
+              pRegex && *pRegex == "^(<>*)$" &&
+              pExpand && *pExpand == "\\1") {
+            rule.checkers.push_back({CompiledDataChecker::Kind::IdentityPrefixOfData, sigType});
+          }
+          else {
+            rule.checkers.push_back({CompiledDataChecker::Kind::FallbackToValidator, sigType});
+          }
+        }
+        else if (keyLocator->get_optional<std::string>("regex")) {
+          rule.checkers.push_back({CompiledDataChecker::Kind::FallbackToValidator, sigType});
+        }
+        else {
+          return std::nullopt;
+        }
+      }
+    }
+    if (rule.checkers.empty()) {
+      return std::nullopt;
+    }
+    policy.rules.push_back(std::move(rule));
+  }
+  if (policy.rules.empty()) {
+    return std::nullopt;
+  }
+  return policy;
+}
+
+bool
+matchesIdentityPrefixOfData(const ndn::Name& keyLocatorName, const ndn::Name& dataName)
+{
+  // Exact equivalent of hyper-relation:
+  //   k-regex="^(<>*)<KEY|8=KEY><>{1,3}$", k-expand="\\1",
+  //   h-relation="is-prefix-of", p-regex="^(<>*)$", p-expand="\\1".
+  // Greedy (<>*) matches the rightmost KEY component leaving 1..3 trailing components.
+  const size_t n = keyLocatorName.size();
+  if (n < 2) {
+    return false;
+  }
+  static const ndn::name::Component kKeyComp("KEY");
+  const size_t minIdx = n > 4 ? n - 4 : 0;
+  const size_t maxIdx = n - 2;
+  for (size_t idx = maxIdx + 1; idx-- > minIdx;) {
+    if (keyLocatorName.get(static_cast<ssize_t>(idx)) == kKeyComp) {
+      if (idx > dataName.size()) {
+        return false;
+      }
+      for (size_t i = 0; i < idx; ++i) {
+        if (keyLocatorName.get(static_cast<ssize_t>(i)) !=
+            dataName.get(static_cast<ssize_t>(i))) {
+          return false;
+        }
+      }
+      return true;
+    }
+  }
+  return false;
+}
 
 // Keep ndn-cxx's schema and chain verification; add lifetime bounds that its
 // trusted-certificate cache does not inherit from a certificate's ancestors.
@@ -225,6 +606,9 @@ public:
   loadFixed(std::istream& input, const std::string& filename)
   {
     m_rootValidityPeriods.clear();
+    m_pinnedKeys.clear();
+    m_verifiedFastKeys.clear();
+    m_compiledDataPolicy.reset();
     m_generation->fetch_add(1, std::memory_order_release);
     m_verifiedUntil = TimePoint::max();
     m_validator->resetAnchors();
@@ -263,13 +647,134 @@ public:
     if (roots.empty()) {
       throw std::runtime_error("NDNSF trust schema must contain a fixed trust anchor");
     }
+    auto compiledPolicy = tryCompileDataPolicy(config);
     ndn::security::ValidationPolicyConfig::load(config, filename);
+    std::map<ndn::Name, PinnedKeyEntry> pinnedKeys;
+    const auto insertPinnedKey = [&pinnedKeys](const ndn::Name& lookupName,
+                                               const PinnedKeyEntry& entry) {
+      auto [it, inserted] = pinnedKeys.emplace(lookupName, entry);
+      if (!inserted) {
+        it->second.ambiguous = true;
+      }
+    };
     for (const auto& root : roots) {
+      try {
+        auto publicKey = std::make_shared<ndn::security::transform::PublicKey>();
+        publicKey->loadPkcs8(root.getPublicKey());
+        PinnedKeyEntry entry{
+          root.getValidityPeriod(), publicKey, publicKey->getKeyType(), false};
+        insertPinnedKey(root.getName(), entry);
+        insertPinnedKey(root.getKeyName(), entry);
+      }
+      catch (const std::exception&) {
+        // Any non-standard anchor key simply falls back to ValidationPolicyConfig.
+      }
       m_validator->loadAnchor(root.getName().toUri(), Certificate(root));
     }
     // Anchors are pinned until explicit reload. Decode their immutable dates
     // once, but compare both bounds with the current clock on every packet.
     m_rootValidityPeriods = std::move(rootValidityPeriods);
+    m_pinnedKeys = std::move(pinnedKeys);
+    m_compiledDataPolicy = std::move(compiledPolicy);
+  }
+
+  TrustSchemaValidator::FastValidateOutcome
+  tryFastValidateData(const ndn::Data& data, ValidationError& error) const
+  {
+    if (!m_compiledDataPolicy || m_rootValidityPeriods.empty() || m_pinnedKeys.empty() ||
+        data.getContentType() == ndn::tlv::ContentType_Key ||
+        data.getTag<ManifestRootValidationTag>() != nullptr) {
+      return TrustSchemaValidator::FastValidateOutcome::Fallback;
+    }
+    const auto now = ndn::time::system_clock::now();
+    for (const auto& validity : m_rootValidityPeriods) {
+      if (!validity.isValid(now)) {
+        // Let the standard path execute resetVerifiedCertificates() and report EXPIRED_CERT.
+        return TrustSchemaValidator::FastValidateOutcome::Fallback;
+      }
+    }
+    if (now >= m_verifiedUntil) {
+      return TrustSchemaValidator::FastValidateOutcome::Fallback;
+    }
+    const auto& sigInfo = data.getSignatureInfo();
+    if (!sigInfo.hasKeyLocator()) {
+      return TrustSchemaValidator::FastValidateOutcome::Fallback;
+    }
+    const auto& keyLocator = sigInfo.getKeyLocator();
+    if (keyLocator.getType() != ndn::tlv::Name) {
+      return TrustSchemaValidator::FastValidateOutcome::Fallback;
+    }
+    const auto& keyLocatorName = keyLocator.getName();
+    const ndn::security::transform::PublicKey* verifiedKey = nullptr;
+    ndn::KeyType verifiedKeyType = ndn::KeyType::NONE;
+    if (const auto pinnedIt = m_pinnedKeys.find(keyLocatorName);
+        pinnedIt != m_pinnedKeys.end()) {
+      if (pinnedIt->second.ambiguous || !pinnedIt->second.publicKey ||
+          !pinnedIt->second.validity.isValid(now)) {
+        return TrustSchemaValidator::FastValidateOutcome::Fallback;
+      }
+      verifiedKey = pinnedIt->second.publicKey.get();
+      verifiedKeyType = pinnedIt->second.keyType;
+    }
+    else if (const auto cachedIt = m_verifiedFastKeys.find(keyLocatorName);
+             cachedIt != m_verifiedFastKeys.end()) {
+      const auto currentGen = m_generation->load(std::memory_order_acquire);
+      if (cachedIt->second.ambiguous || !cachedIt->second.publicKey ||
+          cachedIt->second.generation != currentGen ||
+          now < cachedIt->second.notBefore || now >= cachedIt->second.expires) {
+        return TrustSchemaValidator::FastValidateOutcome::Fallback;
+      }
+      verifiedKey = cachedIt->second.publicKey.get();
+      verifiedKeyType = cachedIt->second.keyType;
+    }
+    else {
+      return TrustSchemaValidator::FastValidateOutcome::Fallback;
+    }
+
+    const auto sigType = data.getSignatureType();
+    const auto& dataName = data.getName();
+    const CompiledDataRule* matchedRule = nullptr;
+    for (const auto& rule : m_compiledDataPolicy->rules) {
+      if (rule.filter.matches(dataName)) {
+        matchedRule = &rule;
+        break;
+      }
+    }
+    if (matchedRule == nullptr) {
+      error = ValidationError(ValidationError::POLICY_ERROR,
+        "No rule matched for data `" + dataName.toUri() + "`");
+      return TrustSchemaValidator::FastValidateOutcome::Rejected;
+    }
+
+    bool checkerAccepted = false;
+    for (const auto& checker : matchedRule->checkers) {
+      if (checker.kind == CompiledDataChecker::Kind::FallbackToValidator) {
+        return TrustSchemaValidator::FastValidateOutcome::Fallback;
+      }
+      if (checker.sigType == sigType &&
+          checker.kind == CompiledDataChecker::Kind::IdentityPrefixOfData &&
+          matchesIdentityPrefixOfData(keyLocatorName, dataName)) {
+        checkerAccepted = true;
+        break;
+      }
+    }
+    if (!checkerAccepted) {
+      error = ValidationError(ValidationError::POLICY_ERROR,
+        "Checking of data `" + dataName.toUri() + "` failed");
+      return TrustSchemaValidator::FastValidateOutcome::Rejected;
+    }
+
+    const bool keyTypeMatches =
+      (sigType == ndn::tlv::SignatureSha256WithEcdsa &&
+       verifiedKeyType == ndn::KeyType::EC) ||
+      (sigType == ndn::tlv::SignatureSha256WithRsa &&
+       verifiedKeyType == ndn::KeyType::RSA);
+    if (!keyTypeMatches || !ndn::security::verifySignature(data, *verifiedKey)) {
+      error = ValidationError(ValidationError::INVALID_SIGNATURE,
+        "Invalid signature of data `" + dataName.toUri() + "`");
+      return TrustSchemaValidator::FastValidateOutcome::Rejected;
+    }
+    return TrustSchemaValidator::FastValidateOutcome::Accepted;
   }
 
   void
@@ -281,10 +786,12 @@ public:
         Certificate::isValidName(data.getName())) {
       bool valid = false;
       TimePoint expires;
+      std::optional<Certificate> parsedCertificate;
       try {
-        const Certificate certificate(data);
+        Certificate certificate(data);
         valid = certificate.isValid();
         expires = certificate.getValidityPeriod().getPeriod().second;
+        parsedCertificate.emplace(std::move(certificate));
       }
       catch (const std::exception& error) {
         state->fail({ValidationError::MALFORMED_CERT, error.what()});
@@ -299,6 +806,16 @@ public:
       auto lifetime = state->getTag<ChainLifetimeTag>()->get();
       lifetime.expires = std::min(lifetime.expires, expires);
       state->setTag(std::make_shared<ChainLifetimeTag>(lifetime));
+      if (parsedCertificate) {
+        std::vector<Certificate> certs;
+        if (const auto existing = state->getTag<ChainCertificatesTag>()) {
+          certs = existing->get();
+        }
+        if (certs.size() < 8) {
+          certs.push_back(std::move(*parsedCertificate));
+          state->setTag(std::make_shared<ChainCertificatesTag>(std::move(certs)));
+        }
+      }
     }
     ndn::security::ValidationPolicyConfig::checkPolicy(
       data, state, guardContinuation(continuation));
@@ -325,6 +842,7 @@ private:
     auto rootExpiry = TimePoint::max();
     for (const auto& validity : m_rootValidityPeriods) {
       if (!validity.isValid(now)) {
+        m_verifiedFastKeys.clear();
         m_validator->resetVerifiedCertificates();
         state->fail({ValidationError::EXPIRED_CERT, "configured trust anchor is outside validity"});
         return false;
@@ -332,6 +850,7 @@ private:
       rootExpiry = std::min(rootExpiry, validity.getPeriod().second);
     }
     if (now >= m_verifiedUntil) {
+      m_verifiedFastKeys.clear();
       m_validator->resetVerifiedCertificates();
       m_verifiedUntil = TimePoint::max();
     }
@@ -382,16 +901,74 @@ private:
         // ndn-cxx caches the chain after calling the consumer. A consumer may
         // reload trust synchronously; do not retain the old chain afterward.
         if (lifetime.generation != m_generation->load()) {
+          m_verifiedFastKeys.clear();
           m_validator->resetVerifiedCertificates();
         }
         else {
           m_verifiedUntil = std::min(m_verifiedUntil, lifetime.expires);
+          if (const auto chainCerts = state->getTag<ChainCertificatesTag>()) {
+            cacheVerifiedChainCertificatesLocked(chainCerts->get(), lifetime);
+          }
         }
       }
     };
   }
 
+  void
+  cacheVerifiedChainCertificatesLocked(const std::vector<Certificate>& certs,
+                                       const ChainLifetime& lifetime)
+  {
+    constexpr size_t kMaxVerifiedFastKeys = 256;
+    const auto insertEntry = [&](const ndn::Name& lookupName,
+                                 const VerifiedFastKeyEntry& entry) {
+      const auto it = m_verifiedFastKeys.find(lookupName);
+      if (it == m_verifiedFastKeys.end()) {
+        if (m_verifiedFastKeys.size() < kMaxVerifiedFastKeys) {
+          m_verifiedFastKeys.emplace(lookupName, entry);
+        }
+        return;
+      }
+      if (it->second.generation != entry.generation) {
+        it->second = entry;
+      }
+      else if (it->second.notBefore != entry.notBefore ||
+               it->second.expires != entry.expires ||
+               it->second.keyType != entry.keyType ||
+               it->second.spki != entry.spki) {
+        it->second.ambiguous = true;
+      }
+    };
+    for (const auto& cert : certs) {
+      if (m_verifiedFastKeys.size() >= kMaxVerifiedFastKeys) {
+        break;
+      }
+      try {
+        const auto pkSpan = cert.getPublicKey();
+        auto publicKey = std::make_shared<ndn::security::transform::PublicKey>();
+        publicKey->loadPkcs8(pkSpan);
+        const auto keyType = publicKey->getKeyType();
+        const auto period = cert.getValidityPeriod().getPeriod();
+        VerifiedFastKeyEntry entry{
+          period.first,
+          std::min(period.second, lifetime.expires),
+          std::move(publicKey),
+          std::vector<uint8_t>(pkSpan.begin(), pkSpan.end()),
+          keyType,
+          lifetime.generation,
+          false};
+        insertEntry(cert.getName(), entry);
+        insertEntry(cert.getKeyName(), entry);
+      }
+      catch (const std::exception&) {
+        // Non-standard key formats stay on the standard validator path.
+      }
+    }
+  }
+
   std::vector<ndn::security::ValidityPeriod> m_rootValidityPeriods;
+  std::map<ndn::Name, PinnedKeyEntry> m_pinnedKeys;
+  std::map<ndn::Name, VerifiedFastKeyEntry> m_verifiedFastKeys;
+  std::optional<CompiledDataPolicy> m_compiledDataPolicy;
   TimePoint m_verifiedUntil = TimePoint::max();
   std::shared_ptr<std::atomic<uint64_t>> m_generation =
     std::make_shared<std::atomic<uint64_t>>(0);
@@ -577,6 +1154,16 @@ TrustSchemaValidator::load(const std::string& input, const std::string& filename
   auto& policy = static_cast<FixedRootPolicy&>(getPolicy().getInnerPolicy().getInnerPolicy());
   std::istringstream stream(input);
   policy.loadFixed(stream, filename);
+}
+
+TrustSchemaValidator::FastValidateOutcome
+TrustSchemaValidator::tryFastValidateData(const ndn::Data& data,
+                                          ndn::security::ValidationError& error) const
+{
+  auto& mutableSelf = const_cast<TrustSchemaValidator&>(*this);
+  const auto& policy =
+    static_cast<const FixedRootPolicy&>(mutableSelf.getPolicy().getInnerPolicy().getInnerPolicy());
+  return policy.tryFastValidateData(data, error);
 }
 
 void

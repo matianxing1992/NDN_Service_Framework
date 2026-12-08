@@ -1,0 +1,145 @@
+{
+  "baseProfile": "qwen06b-tp-cuda",
+  "profiles": {
+    "qwen06b-hybrid-cuda-distributed": {
+      "cudaRuntimeOptions": {
+        "arenaExtendStrategy": "kSameAsRequested",
+        "gpuMemLimitMb": 2048
+      },
+      "layerRanges": [
+        [
+          0,
+          14
+        ],
+        [
+          14,
+          28
+        ]
+      ],
+      "planningGraphDigest": "sha256:08896574dcd8a945be8a477a78d0a9a9e70e2a3ff0ddc7824d001a35424a0c0b",
+      "providerDevices": [
+        [
+          "0"
+        ],
+        [
+          "0"
+        ],
+        [
+          "0"
+        ]
+      ],
+      "providerNodes": [
+        "worker",
+        "worker2",
+        "worker3"
+      ],
+      "stageProviders": [
+        0,
+        1,
+        2
+      ],
+      "tensorDegrees": [
+        2,
+        1
+      ],
+      "topology": "fixtures/native-deployment/four-provider.conf",
+      "turnCount": 4
+    },
+    "qwen06b-pp-cuda-colocated": {
+      "cudaRuntimeOptions": {
+        "arenaExtendStrategy": "kSameAsRequested",
+        "gpuMemLimitMb": 3072
+      },
+      "layerRanges": [
+        [
+          0,
+          14
+        ],
+        [
+          14,
+          28
+        ]
+      ],
+      "planningGraphDigest": "sha256:08896574dcd8a945be8a477a78d0a9a9e70e2a3ff0ddc7824d001a35424a0c0b",
+      "providerDevices": [
+        [
+          "0"
+        ]
+      ],
+      "providerNodes": [
+        "worker"
+      ],
+      "stageProviders": [
+        0,
+        0
+      ],
+      "topology": "fixtures/native-deployment/two-provider.conf"
+    },
+    "qwen06b-pp-cuda-distributed": {
+      "cudaRuntimeOptions": {
+        "arenaExtendStrategy": "kSameAsRequested",
+        "gpuMemLimitMb": 3072
+      },
+      "layerRanges": [
+        [
+          0,
+          14
+        ],
+        [
+          14,
+          28
+        ]
+      ],
+      "planningGraphDigest": "sha256:08896574dcd8a945be8a477a78d0a9a9e70e2a3ff0ddc7824d001a35424a0c0b",
+      "providerDevices": [
+        [
+          "0"
+        ],
+        [
+          "0"
+        ]
+      ],
+      "providerNodes": [
+        "worker-0",
+        "worker-1"
+      ],
+      "slurmTurns": [
+        "Explain how Named Data Networking retrieves content by name and verifies signatures before sharing cached responses across consumers.",
+        "Explain how distributed inference workers exchange tensors over Named Data Networking and coordinate the next token."
+      ],
+      "stageProviders": [
+        0,
+        1
+      ],
+      "topology": "fixtures/native-deployment/three-node-pipeline.conf"
+    },
+    "qwen06b-single-cuda": {
+      "cudaRuntimeOptions": {
+        "arenaExtendStrategy": "kSameAsRequested",
+        "gpuMemLimitMb": 4096
+      },
+      "layerRanges": [
+        [
+          0,
+          28
+        ]
+      ],
+      "planningGraphDigest": "sha256:4a0fcda389ac8133efb56c7654b43265c5a6e2b7933c3e9ba0bfde7611306c16",
+      "providerDevices": [
+        [
+          "0"
+        ]
+      ],
+      "providerNodes": [
+        "worker"
+      ],
+      "stageProviders": [
+        0
+      ],
+      "topology": "fixtures/native-deployment/two-provider.conf"
+    }
+  },
+  "schema": "ndnsf-qwen-pipeline-experiment-profiles-v1",
+  "storageBytes": 8589934592,
+  "turnCount": 2
+}

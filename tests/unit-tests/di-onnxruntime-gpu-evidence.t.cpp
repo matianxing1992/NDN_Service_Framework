@@ -1542,6 +1542,111 @@ BOOST_AUTO_TEST_CASE(GraphProfileRequiresCudaModelCoverageAndBoundedMetadata)
   BOOST_CHECK(!evidence.cpuFallbackUsed);
 }
 
+BOOST_AUTO_TEST_CASE(GraphProfileAdmitsExactHostTensorExchangeNodes)
+{
+  GraphMetadataFixture fixture;
+  const std::map<std::string, std::string> exchanges{
+    {"rank0-exchange-f32", "TensorExchangeFloat"},
+    {"rank0-exchange-f16", "TensorExchangeFloat16"}};
+  const std::map<std::string, std::string> compute{{"compute", "MatMul"}};
+  const auto kernel = [](const std::string& name, const std::string& op,
+                         const std::string& provider) {
+    return "{\"cat\":\"Node\",\"name\":\"" + name + "_kernel_time\","
+           "\"args\":{\"op_name\":\"" + op + "\",\"provider\":\"" + provider + "\"}}";
+  };
+  const auto f32 = kernel("rank0-exchange-f32", "TensorExchangeFloat", "CPUExecutionProvider");
+  const auto f16 = kernel("rank0-exchange-f16", "TensorExchangeFloat16", "CPUExecutionProvider");
+  const auto matmul = kernel("compute", "MatMul", "CUDAExecutionProvider");
+  ExecutionEvidence evidence;
+  evidence.runnerKind = RunnerKind::OnnxRuntimeCuda;
+  const auto apply = [&](const std::string& events) {
+    applyOnnxRuntimeProviderProfile(
+      evidence, fixture.profile("[" + events + "]"), "role", false, "GPU-exchange",
+      {}, compute, {}, {}, {}, {}, exchanges);
+  };
+  const auto reject = [&](const std::string& events, const std::string& reason) {
+    BOOST_CHECK_EXCEPTION(apply(events), std::runtime_error, [&](const auto& error) {
+      return std::string(error.what()).find(reason) != std::string::npos;
+    });
+  };
+
+  BOOST_REQUIRE_NO_THROW(apply(f32 + "," + f16 + "," + matmul));
+  BOOST_REQUIRE_EQUAL(evidence.getNodeProviderAssignments().size(), 3U);
+  BOOST_CHECK(!evidence.getNodeProviderAssignments()[0].modelNode);
+  BOOST_CHECK(!evidence.getNodeProviderAssignments()[1].modelNode);
+  BOOST_CHECK(evidence.getNodeProviderAssignments()[2].modelNode);
+  BOOST_CHECK(evidence.cpuIntegerMetadataTensors.empty());
+  BOOST_CHECK_EQUAL(evidence.gpuUuid, "GPU-exchange");
+  reject(f32 + "," + matmul, "lacks a required host exchange node: rank0-exchange-f16");
+  reject(f32 + "," + matmul + "," +
+           kernel("rank0-exchange-f16", "TensorExchangeFloat", "CPUExecutionProvider"),
+         "host tensor exchange operator identity mismatch");
+  reject(f32 + "," + matmul + "," +
+           kernel("rank0-exchange-f16", "TensorExchangeFloat16", "CUDAExecutionProvider"),
+         "host tensor exchange is not on the CPU execution provider");
+  reject(f32 + "," + f16 + "," + matmul + "," +
+           kernel("undeclared", "TensorExchangeFloat", "CPUExecutionProvider"),
+         "unknown graph node: undeclared");
+  reject(f32 + "," + f16, "lacks genuine CUDA model execution");
+  BOOST_CHECK_EQUAL(evidence.getNodeProviderAssignments().size(), 3U);
+}
+
+BOOST_AUTO_TEST_CASE(GraphProfileAdmitsOnlyDeclaredCpuFallbackOperators)
+{
+  const auto path = std::filesystem::temp_directory_path() /
+    ("ndnsf-declared-cpu-ops-" + std::to_string(getpid()) + ".json");
+  std::ofstream(path) << R"json([
+    {"cat":"Node","name":"shape_kernel_time","args":{"provider":"CPUExecutionProvider",
+      "op_name":"Shape","input_type_shape":[{"float":[2,2]}],
+      "output_type_shape":[{"int64":[2]}]}},
+    {"cat":"Node","name":"attn_kernel_time","args":{"provider":"CPUExecutionProvider",
+      "op_name":"GroupQueryAttention"}},
+    {"cat":"Node","name":"compute_kernel_time","args":{"provider":"CUDAExecutionProvider",
+      "op_name":"MatMulNBits"}}
+  ])json";
+  const std::map<std::string, std::string> hostMetadata{{"shape", "Shape"}};
+  const std::map<std::string, std::string> modelNodes{
+    {"attn", "GroupQueryAttention"}, {"compute", "MatMulNBits"}};
+  auto apply = [&] (ExecutionEvidence& evidence,
+                    const std::set<std::string>& declared) {
+    applyOnnxRuntimeProviderProfile(evidence, path.string(), "role", false, "GPU-decl",
+      hostMetadata, modelNodes, {}, {}, {}, declared);
+  };
+  // The declared operator may run on the CPU EP; the evidence counts it and
+  // does not set the EP-level fallback flag. CUDA model execution must remain
+  // present, so another model node stays on the CUDA EP.
+  ExecutionEvidence declaredEvidence;
+  declaredEvidence.runnerKind = RunnerKind::OnnxRuntimeCuda;
+  apply(declaredEvidence, std::set<std::string>{"GroupQueryAttention"});
+  BOOST_CHECK(!declaredEvidence.cpuFallbackUsed);
+  BOOST_REQUIRE_EQUAL(declaredEvidence.declaredCpuFallbackNodes.count("GroupQueryAttention"), 1);
+  BOOST_CHECK_EQUAL(declaredEvidence.declaredCpuFallbackNodes.at("GroupQueryAttention"), 1);
+  BOOST_REQUIRE_EQUAL(declaredEvidence.declaredCpuOps.size(), 1);
+  BOOST_CHECK_EQUAL(declaredEvidence.declaredCpuOps.front(), "GroupQueryAttention");
+  // No declaration: the CPU model node still fails closed.
+  ExecutionEvidence undeclaredEvidence;
+  undeclaredEvidence.runnerKind = RunnerKind::OnnxRuntimeCuda;
+  BOOST_CHECK_THROW(apply(undeclaredEvidence, std::set<std::string>{}), std::runtime_error);
+  // A different declared operator does not admit the CPU model node.
+  ExecutionEvidence wrongEvidence;
+  wrongEvidence.runnerKind = RunnerKind::OnnxRuntimeCuda;
+  BOOST_CHECK_THROW(apply(wrongEvidence, std::set<std::string>{"MatMulNBits"}),
+                    std::runtime_error);
+  // A declared operator whose required CUDA node is missing still fails closed.
+  std::ofstream(path) << R"json([
+    {"cat":"Node","name":"shape_kernel_time","args":{"provider":"CPUExecutionProvider",
+      "op_name":"Shape","input_type_shape":[{"float":[2,2]}],
+      "output_type_shape":[{"int64":[2]}]}},
+    {"cat":"Node","name":"attn_kernel_time","args":{"provider":"CPUExecutionProvider",
+      "op_name":"GroupQueryAttention"}}
+  ])json";
+  ExecutionEvidence noCudaEvidence;
+  noCudaEvidence.runnerKind = RunnerKind::OnnxRuntimeCuda;
+  BOOST_CHECK_THROW(apply(noCudaEvidence, std::set<std::string>{"GroupQueryAttention"}),
+                    std::runtime_error);
+  std::filesystem::remove(path);
+}
+
 BOOST_AUTO_TEST_CASE(GraphProfileAcceptsBoundedIntegerMetadataOnCpu)
 {
   GraphMetadataFixture fixture;

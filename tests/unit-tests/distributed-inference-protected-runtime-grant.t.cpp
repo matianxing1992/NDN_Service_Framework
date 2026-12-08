@@ -763,6 +763,20 @@ BOOST_FIXTURE_TEST_CASE(ProtectedRuntimeCompactGenerationAuthorizesOnlySealedCur
     NativePlanProjectionBuilder::certifyEndpoint(value);
     return value;
   };
+  const auto cacheInput = [&] (const NativeTensorEndpointV3& current,
+                               ProtectedDataflowDirection direction) {
+    RoleSpec role;
+    role.role = binding.role;
+    auto& edge = (direction == ProtectedDataflowDirection::Publish
+      ? role.outputs : role.inputs).emplace_back();
+    edge.useNdnsfDataV1 = true;
+    edge.declaredByV3 = true;
+    edge.endpointDigest = current.endpointDigest;
+    edge.producerRole = current.producerRole;
+    edge.consumerRole = current.consumerRole;
+    edge.round = current.round;
+    return role;
+  };
   {
     const auto statistics = makeNativeWorkStatistics();
     BOOST_REQUIRE(statistics);
@@ -773,6 +787,7 @@ BOOST_FIXTURE_TEST_CASE(ProtectedRuntimeCompactGenerationAuthorizesOnlySealedCur
         ? ProtectedDataflowDirection::Publish : ProtectedDataflowDirection::Fetch;
       for (std::uint64_t sequence = 0; sequence < 3; ++sequence) {
         const auto current = at(base, sequence);
+        runtime.prepareCompactDataflow(cacheInput(current, direction));
         BOOST_CHECK_NO_THROW(runtime.authorizeDataflow(direction, current.endpointDigest,
           current.producerRole, current.consumerRole, now, current.round, statistics));
       }
@@ -807,6 +822,7 @@ BOOST_FIXTURE_TEST_CASE(ProtectedRuntimeCompactGenerationAuthorizesOnlySealedCur
       runtime.registerHostPlaintextLease("buffer", [&] { cleaned = true; });
       auto current = at(direction == ProtectedDataflowDirection::Publish
         ? flow.mayPublish.front() : flow.mustFetch.front(), 1);
+      runtime.prepareCompactDataflow(cacheInput(current, direction));
       std::optional<std::uint64_t> round = current.round;
       if (mutation == 0) round.reset();
       if (mutation == 1) ++*round;

@@ -27,6 +27,7 @@ import tempfile
 
 from model_assets import (contained_file, file_digest, prepare_source_cache, read_json,
                           validate_manifest, verify_file)
+from qwen_catalog_layout import LayoutError, derive_catalog, validate_catalog_layout
 from native_probe_validation_links import render_anchored_probe_validation_schema
 from TigerCluster.runtime.processes import run_finite_application
 
@@ -41,6 +42,12 @@ HYBRID_PROFILE = "qwen06b-hybrid-cpu-distributed"
 PIPELINE_PROFILES = ("qwen06b-pp-cpu-colocated", "qwen06b-pp-cpu-distributed",
                      "qwen06b-single-cpu")
 PIPELINE_PROFILE_FILE = "profiles/qwen06b-pp-cpu.json"
+TP_CUDA_PROFILE = "qwen06b-tp-cuda"
+PIPELINE_CUDA_PROFILES = ("qwen06b-pp-cuda-colocated", "qwen06b-pp-cuda-distributed")
+SINGLE_CUDA_PROFILE = "qwen06b-single-cuda"
+HYBRID_CUDA_PROFILE = "qwen06b-hybrid-cuda-distributed"
+QWEN4B_TP_CUDA_PROFILE = "qwen4b-tp-cuda"
+PIPELINE_CUDA_PROFILE_FILE = "profiles/qwen06b-pp-cuda.json"
 WIRED_PROFILE = "profiles/qwen06b-wired-star-cpu.json"
 WIRED_SINGLE = "qwen06b-wired-star-full-cpu"
 WIRED_TP = "qwen06b-wired-star-tp-cpu"
@@ -50,11 +57,26 @@ PREPARATION_RESOURCES = (
     "prepare-native-deployment.py", "model_assets.py", "native_probe_validation_links.py",
     "TigerCluster/runtime/processes.py", "profiles/qwen06b-tp-cpu.json",
     PIPELINE_PROFILE_FILE,
-    "recipes/qwen3-0.6b-int4.json", "fixtures/native-deployment/qwen06b-catalog.json",
+    "recipes/qwen3-0.6b-int4.json", "recipes/qwen3-4b-q4f16.json",
+    "fixtures/native-deployment/qwen06b-catalog.json",
     "fixtures/native-deployment/qwen06b-generation-options.json",
     "fixtures/native-deployment/two-provider.conf",
     "fixtures/native-deployment/three-node-pipeline.conf",
 )
+
+# CUDA inputs are validated only for a CUDA profile so the CPU prefix ledger
+# (installed by the maintained installer) is not required to carry them.
+CUDA_PROFILE_RESOURCES = (
+    "fixtures/native-deployment/four-provider.conf",
+    "profiles/qwen06b-tp-cuda.json",
+    "profiles/qwen06b-pp-cuda.json",
+    "fixtures/native-deployment/qwen06b-catalog-cuda.json",
+    "profiles/qwen4b-tp-cuda.json",
+    "fixtures/native-deployment/qwen4b-catalog-cuda.json",
+    "fixtures/native-deployment/qwen4b-generation-options.json",
+)
+CUDA_PROFILES = (TP_CUDA_PROFILE, QWEN4B_TP_CUDA_PROFILE, *PIPELINE_CUDA_PROFILES,
+                 SINGLE_CUDA_PROFILE, HYBRID_CUDA_PROFILE)
 
 
 def digest(data):
@@ -252,11 +274,41 @@ def policy_text(identities, network, provider_roles):
             "user-policies {\n" + "\n".join(users) + "\n}\n")
 
 
+def cuda_runtime_parameters(options):
+    """Translate a CUDA profile runtime option block into Provider parameters."""
+    if options is None:
+        return {}
+    if (not isinstance(options, dict) or not options or
+            not set(options) <= {"arenaExtendStrategy", "gpuMemLimitMb"}):
+        raise ValueError("DEPLOYMENT_CUDA_RUNTIME_OPTIONS_INVALID")
+    strategy = options.get("arenaExtendStrategy")
+    limit_mb = options.get("gpuMemLimitMb")
+    if strategy is not None and strategy not in ("kSameAsRequested", "kNextPowerOfTwo"):
+        raise ValueError("DEPLOYMENT_CUDA_RUNTIME_OPTIONS_INVALID")
+    if limit_mb is not None and (type(limit_mb) is not int or limit_mb <= 0 or limit_mb > 65536):
+        raise ValueError("DEPLOYMENT_CUDA_RUNTIME_OPTIONS_INVALID")
+    result = {}
+    if strategy is not None:
+        result["cuda-arena-strategy"] = strategy
+    if limit_mb is not None:
+        result["cuda-gpu-mem-limit-mb"] = limit_mb
+    return result
+
+
 def load_profile(resources, name):
-    profile = read_json(resources / "profiles/qwen06b-tp-cpu.json")
-    if name == TP_PROFILE:
-        return profile, None
-    variants = read_json(contained_file(resources, PIPELINE_PROFILE_FILE))
+    cuda_profiles = (*PIPELINE_CUDA_PROFILES, SINGLE_CUDA_PROFILE, HYBRID_CUDA_PROFILE)
+    if name in (TP_PROFILE, TP_CUDA_PROFILE):
+        return read_json(resources / f"profiles/{name}.json"), None
+    if name == QWEN4B_TP_CUDA_PROFILE:
+        return read_json(resources / f"profiles/{name}.json"), None
+    if name in (*PIPELINE_PROFILES, HYBRID_PROFILE, *cuda_profiles):
+        base = TP_CUDA_PROFILE if name in cuda_profiles else TP_PROFILE
+        variants_file = (PIPELINE_CUDA_PROFILE_FILE
+                         if base == TP_CUDA_PROFILE else PIPELINE_PROFILE_FILE)
+    else:
+        raise ValueError("DEPLOYMENT_PROFILE_UNKNOWN")
+    profile = read_json(resources / f"profiles/{base}.json")
+    variants = read_json(contained_file(resources, variants_file))
     if (variants["schema"] != "ndnsf-qwen-pipeline-experiment-profiles-v1" or
             variants["baseProfile"] != profile["id"]):
         raise ValueError("DEPLOYMENT_PIPELINE_PROFILE_BASE_MISMATCH")
@@ -265,11 +317,13 @@ def load_profile(resources, name):
         raise ValueError("DEPLOYMENT_PIPELINE_GRAPH_DIGEST_INVALID")
     turns = layout.get("turnCount", variants["turnCount"])
     profile["id"] = name
-    if name != HYBRID_PROFILE:
+    if name not in (HYBRID_PROFILE, HYBRID_CUDA_PROFILE):
         profile["budgets"]["storageBytes"] = variants["storageBytes"]
     profile["turns"] = profile["turns"][:turns]
     for field in ("inputTokens", "maxNewTokens", "expectedCommittedPrefix"):
         profile["rendering"][field] = profile["rendering"][field][:turns]
+    if "cudaRuntimeOptions" in layout:
+        profile["cudaRuntimeOptions"] = layout["cudaRuntimeOptions"]
     return profile, layout
 
 
@@ -484,6 +538,9 @@ def load_local_profile(path):
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDERS_INVALID")
     if ranked and len(provider_rows) != len(roles):
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROVIDERS_INVALID: one Provider per rank")
+    allow_sharing = profile.get("allowSharing", False)
+    if type(allow_sharing) is not bool:
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SHARING_INVALID")
     provider_nodes, provider_devices, claimed = [], {}, {}
     for index, row in enumerate(provider_rows):
         row = _local_object(row, "providers", ("roles",), ("node", "gpu_devices"))
@@ -505,8 +562,10 @@ def load_local_profile(path):
                     "DEPLOYMENT_LOCAL_PROFILE_DEVICES_INVALID: allocation-relative device "
                     "requires Slurm placement")
             if device in claimed:
-                raise ValueError(
-                    "DEPLOYMENT_LOCAL_PROFILE_DEVICE_REUSED: " + device)
+                if not allow_sharing:
+                    raise ValueError(
+                        "DEPLOYMENT_LOCAL_PROFILE_DEVICE_REUSED: " + device)
+                continue
             claimed[device] = index
         provider_nodes.append(node)
         provider_devices["provider-" + str(index)] = devices
@@ -678,10 +737,25 @@ def load_local_profile(path):
         provider_nodes=provider_nodes,
         stage_providers=[next(index for index, row in enumerate(provider_rows)
                               if role in row["roles"]) for role in roles],
-        provider_devices=provider_devices, actor_nodes=dict(actor_nodes),
+        provider_devices=provider_devices, allow_sharing=allow_sharing,
+        actor_nodes=dict(actor_nodes),
         default_node=default_node, plannerKind=planner_kind,
         turns=turns, expected_committed_prefix=expected)
     return profile, recipe, catalog, options, roles, projection
+
+
+def _validated_provider_devices(rows, provider_count):
+    if (not isinstance(rows, list) or len(rows) != provider_count or
+            any(not isinstance(devices, list) or
+                any(not isinstance(device, str) or not device for device in devices) or
+                len(set(devices)) != len(devices) for devices in rows)):
+        raise ValueError("DEPLOYMENT_PROFILE_PROVIDER_DEVICES_INVALID")
+    return [list(devices) for devices in rows]
+
+
+def _node_gpu_devices(name, provider_nodes, provider_devices):
+    return sorted({device for node, devices in zip(provider_nodes, provider_devices)
+                   if node == name for device in devices})
 
 
 def apply_pipeline_layout(catalog, layout, graph_row, weight_row, generation_options):
@@ -743,10 +817,28 @@ def apply_pipeline_layout(catalog, layout, graph_row, weight_row, generation_opt
     return roles
 
 
-def prepare_provider_signer(prefix, ndnsec, identity, rsa_metadata, home, inputs, env, root):
-    key_id = "ecdsa-signing"
+DEFAULT_SIGNING_SCHEME = "ecdsa"
+ECDSA_SIGNING_KEY_ID = "ecdsa-signing"
+
+
+def resolve_signing_scheme(cli_value, configured):
+    """Resolve the Data/Interest signing scheme: CLI, then profile, then default."""
+    scheme = cli_value or configured or DEFAULT_SIGNING_SCHEME
+    if scheme not in ("rsa", "ecdsa"):
+        raise ValueError("DEPLOYMENT_SIGNING_SCHEME_INVALID")
+    return scheme
+
+
+def prepare_ecdsa_signer(prefix, ndnsec, identity, rsa_metadata, home, inputs, env, root,
+                         key_id=ECDSA_SIGNING_KEY_ID):
+    """Add an EC signing key/certificate under an existing identity.
+
+    The RSA identity key stays the default credential so NAC-ABE encryption and
+    bootstrap keep their RSA requirement; the framework's split-signing path
+    prefers the EC certificate for every Data/Interest signature.
+    """
     signing_key = identity + "/KEY/" + key_id
-    request = home / "ecdsa-request.cert"
+    request = home / (key_id + "-request.cert")
     request.write_bytes(run(
         [ndnsec, "key-gen", "-n", "-t", "e", "--keyid", key_id, identity],
         env, root, binary=True))
@@ -767,7 +859,7 @@ def prepare_provider_signer(prefix, ndnsec, identity, rsa_metadata, home, inputs
     if (metadata["identity"] != identity or
             metadata["keyName"] != signing_key or
             json.loads(run(check, env, root)) != rsa_metadata):
-        raise ValueError("DEPLOYMENT_PROVIDER_SIGNING_CERTIFICATE_MISMATCH")
+        raise ValueError("DEPLOYMENT_ECDSA_SIGNING_CERTIFICATE_MISMATCH")
     return metadata
 
 
@@ -1343,7 +1435,8 @@ def slurm_single_node_projection_summary(profile, local_projection, placement, r
 
 def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, namespace,
             install_receipt, ndnsec, openssl, env, resources, interpreter, facilities, placement=None,
-            explicit_inputs=None, image_tools=False, local_projection=None, *, provider_cpus=None):
+            explicit_inputs=None, image_tools=False, local_projection=None, *, provider_cpus=None,
+            model_cache=None):
     inputs = root / "inputs"
     inputs.mkdir(mode=0o700)
     credentials = root / "credentials"
@@ -1446,9 +1539,23 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         if (len(roles) != len(stage_providers) or
                 set(stage_providers) != set(range(len(provider_nodes)))):
             raise ValueError("DEPLOYMENT_PIPELINE_ROLE_MAP_INVALID")
+    # The native planner identifies the planning graph by its layout. Reject a
+    # catalog whose graph identity does not match the resolved layer layout here,
+    # before credentials, repositories or a cluster are created.
+    try:
+        validate_catalog_layout(catalog)
+    except LayoutError as error:
+        raise ValueError("DEPLOYMENT_CATALOG_LAYOUT_INVALID: " + str(error))
     provider_roles = {"provider-" + str(index): [] for index in range(len(provider_nodes))}
     for role, index in zip(roles, stage_providers):
         provider_roles["provider-" + str(index)].append(role)
+    declared_devices = (layout.get("providerDevices") if layout is not None
+                        else profile.get("providerDevices"))
+    provider_devices = _validated_provider_devices(
+        declared_devices if declared_devices is not None else [[] for _ in provider_nodes],
+        len(provider_nodes))
+    devices_by_provider = {"provider-" + str(index): provider_devices[index]
+                           for index in range(len(provider_nodes))}
     names = ["controller", "authority", "requester", *provider_roles]
     if placement is None:
         names.insert(3, "repo")
@@ -1470,6 +1577,17 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
     if "repo" in identities:
         network["repo_service"] = namespace + "/repo-service"
     certificates, metadata, homes, offer_signers = {}, {}, {}, {}
+    signing_scheme = profile.get("providerSigning", DEFAULT_SIGNING_SCHEME)
+    if signing_scheme not in ("rsa", "ecdsa"):
+        raise ValueError("DEPLOYMENT_SIGNING_SCHEME_INVALID")
+    # The framework's split signing prefers an EC certificate when one exists
+    # under the identity and falls back to RSA. Providers and the Requester are
+    # the actors whose Data/Interest signing path implements that preference;
+    # the Controller/Authority keep RSA because NAC-ABE encryption and
+    # certificate bootstrap require an RSA controller/authority certificate.
+    signing_actors = sorted(set(provider_roles) | ({"requester"} if "requester" in identities else set()))
+    ecdsa_roles = []
+    signing_fallbacks = {}
     for actor, identity in identities.items():
         home = credentials / actor
         home.mkdir(mode=0o700)
@@ -1484,11 +1602,23 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         if metadata[actor]["identity"] != identity:
             raise ValueError("DEPLOYMENT_CREDENTIAL_IDENTITY_MISMATCH")
         homes[actor] = home
-        if actor in provider_roles:
-            offer_signers[actor] = metadata[actor]
-            if profile.get("providerSigning") == "ecdsa":
-                offer_signers[actor] = prepare_provider_signer(
+        if actor in signing_actors and signing_scheme == "ecdsa":
+            try:
+                signer_metadata = prepare_ecdsa_signer(
                     prefix, ndnsec, identity, metadata[actor], home, inputs, actor_env, root)
+                ecdsa_roles.append(actor)
+                if actor in provider_roles:
+                    offer_signers[actor] = signer_metadata
+            except Exception as error:  # EC unavailable: retain the RSA signer
+                message = str(error)
+                if ("DEPLOYMENT_ECDSA_SIGNING_CERTIFICATE_MISMATCH" in message or
+                        "DEPLOYMENT_CREDENTIAL_IDENTITY_MISMATCH" in message):
+                    raise
+                signing_fallbacks[actor] = message.splitlines()[0][:160]
+                if actor in provider_roles:
+                    offer_signers[actor] = metadata[actor]
+        elif actor in provider_roles:
+            offer_signers[actor] = metadata[actor]
     # Peers mount each public key as an input without opening any other role's home.
     authority_key = ed25519_key(openssl, homes["authority"] / "grant",
                                 inputs / "authority-grant-public.pem", env, root)
@@ -1550,22 +1680,40 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         else:
             parameters[actor] = {
                 "grant-authority-public-key": str(hint), "recipient-key-map": str(key_map),
-            "selection-offer-key-file": str(offer[0]), "offer-backend": profile["backend"],
+            "selection-offer-key-file": str(offer[0]),
+            "offer-backend": ("onnxruntime-cuda" if devices_by_provider.get(actor)
+                              else profile["backend"]),
             "offer-can-provision": True, "allow-selection-generation-options": True,
             "permission-wait-ms": profile["budgets"]["permissionWaitMs"],
             "assembly-timeout-ms": profile["budgets"]["requestTimeoutMs"],
             "repo-fetch-timeout-ms": profile["budgets"]["requestTimeoutMs"],
             "conversation-retention-ms": profile["budgets"]["conversationRetentionMs"],
             "roles": ",".join(actor_roles)}
-        if explicit_inputs is not None and "artifactCacheMaxMiB" in profile["budgets"]:
+        if "artifactCacheMaxMiB" in profile["budgets"]:
             parameters[actor]["artifact-cache-max-mib"] = profile["budgets"]["artifactCacheMaxMiB"]
-        if profile.get("tensorProjection"):
+        if model_cache is not None:
+            parameters[actor]["cache-compatibility-source-dir"] = model_cache["source_directory"]
+        if tensor_parallel or profile.get("tensorProjection"):
             layer_begin, layer_end = splitter["layer_ranges"][0]
             parameters[actor]["runner-cache-entries"] = 4 * (layer_end - layer_begin) + 2
-            if provider_cpus == 3:
+            if profile.get("tensorProjection") and provider_cpus == 3:
                 parameters[actor].update({"handler-threads": 1, "ack-threads": 0})
         if wired:
             parameters[actor]["capture-complete-kv-state"] = False
+    declared_cpu_ops = catalog["recipe"].get("declared_cpu_ops")
+    if declared_cpu_ops is not None:
+        if (not isinstance(declared_cpu_ops, list) or not declared_cpu_ops or
+                any(not isinstance(op, str) or not re.fullmatch(r"[A-Za-z0-9_]+", op)
+                    for op in declared_cpu_ops) or
+                len(set(declared_cpu_ops)) != len(declared_cpu_ops)):
+            raise ValueError("DEPLOYMENT_CATALOG_DECLARED_CPU_OPS_INVALID")
+        for actor in provider_roles:
+            if parameters[actor].get("offer-backend") == "onnxruntime-cuda":
+                parameters[actor]["declared-cpu-ops"] = ",".join(declared_cpu_ops)
+    cuda_runtime = cuda_runtime_parameters(profile.get("cudaRuntimeOptions"))
+    for actor in provider_roles:
+        if parameters[actor].get("offer-backend") == "onnxruntime-cuda":
+            parameters[actor].update(cuda_runtime)
     trust = inputs / "trust-schema.conf"
     trust.write_text(render_anchored_probe_validation_schema(
         namespace, certificates.values(), sync_prefix=network["group"]))
@@ -1714,7 +1862,7 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
     for actor, identity in identities.items():
         kind = "provider" if actor in provider_roles else "artifact-authority" if actor == "authority" else actor
         local_devices = (local_projection["provider_devices"].get(actor, [])
-                         if local_projection is not None else [])
+                         if local_projection is not None else devices_by_provider.get(actor, []))
         cpus = len(provider_roles.get(actor, ())) or 1
         if kind == "provider" and provider_cpus is not None:
             cpus = provider_cpus
@@ -1722,7 +1870,9 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
             credential_home=str(homes[actor]), external=False,
             resources=dict(cpus=cpus,
                            gpu_devices=local_devices,
-                           allow_sharing=not (local_projection is not None and actor in provider_roles)),
+                           allow_sharing=(bool(local_projection.get("allow_sharing"))
+                                          if (local_projection is not None and actor in provider_roles)
+                                          else True)),
             parameters=parameters.get(actor, {})))
     for actor in actors:
         if actor["kind"] == "controller":
@@ -1744,9 +1894,15 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         keyLocatorPrefix=offer_signers[actor]["keyName"],
         certificateName=offer_signers[actor]["certificateName"])
         for actor in provider_roles]
-    model_input = placement["model_input"] if placement is not None else dict(
-        mode="source", repo_target=dict(repo_node=identities["repo"], provider_identity=identities["repo"],
-            service_prefix=network["repo_service"]), preparation_state_file=str(root / "private-model/preparation.json"),
+    if placement is not None:
+        model_input = placement["model_input"]
+    elif model_cache is not None:
+        model_input = dict(model_cache)
+    else:
+        model_input = dict(
+            mode="source", repo_target=dict(repo_node=identities["repo"],
+                provider_identity=identities["repo"], service_prefix=network["repo_service"]),
+            preparation_state_file=str(root / "private-model/preparation.json"),
             private_handle_file=str(root / "private-model/handle.json"))
     requester = dict(schema="ndnsf-di-native-requester-v1", catalog=catalog, request=request, turns=turns,
         model_input=model_input,
@@ -1788,7 +1944,9 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
             nfd=dict(mode="managed", socket=str(runtime_root / "sockets" / (row["id"] + ".sock")),
                      address="127.0.0.1", port=6363))
             for row in (local_projection["nodes"] if local_projection is not None else
-                        [dict(id=name, host=name, cpus=6, gpu_devices=[]) for name in node_names])],
+                        [dict(id=name, host=name, cpus=6,
+                              gpu_devices=_node_gpu_devices(name, provider_nodes, provider_devices))
+                         for name in node_names])],
         actors=actors, network=network,
         security=dict(trust_schema=str(trust), controller_certificate=str(certificates["controller"]), controller_policy=str(policy)),
         storage=dict(state_root=str(root / "state"), evidence_root=str(root / "evidence"),
@@ -1842,7 +2000,9 @@ print(json.dumps(proof))
             new_tokens=rendering["inputTokens"], output_budget=rendering["maxNewTokens"], expected_committed_prefix=rendering["expectedCommittedPrefix"]))
     write_json(root / "preparation-receipt.json", dict(schema="ndnsf-deployment-preparation-v1",
         status="CONFIGURATION_AND_NATIVE_INPUTS_CHECKED", namespace=namespace, profile=profile["id"],
-        provider_signing=profile.get("providerSigning", "rsa"),
+        provider_signing=profile.get("providerSigning", DEFAULT_SIGNING_SCHEME),
+        ecdsa_signing_roles=ecdsa_roles,
+        signing_fallbacks=signing_fallbacks,
         asset_manifest=str(asset_manifest), asset_manifest_sha256=file_digest(asset_manifest),
         deployment_sha256=file_digest(output), install_manifest_sha256=file_digest(install_receipt),
         platform_facilities=facilities, actors_launched=False,
@@ -1866,13 +2026,17 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     profiles = parser.add_mutually_exclusive_group(required=True)
     profiles.add_argument("--profile", choices=(TP_PROFILE, *PIPELINE_PROFILES,
-                                               HYBRID_PROFILE, *WIRED_VARIANTS))
+                                               HYBRID_PROFILE, TP_CUDA_PROFILE,
+                                               QWEN4B_TP_CUDA_PROFILE,
+                                               *PIPELINE_CUDA_PROFILES, SINGLE_CUDA_PROFILE,
+                                               HYBRID_CUDA_PROFILE, *WIRED_VARIANTS))
     profiles.add_argument("--profile-file", type=Path,
                           help="committed inputs for an explicit two-provider Slurm deployment")
     profiles.add_argument("--local-profile-file", type=Path,
                           help="verified inputs for a local deployment or a single-node Slurm deployment")
-    parser.add_argument("--provider-signing", choices=("rsa", "ecdsa"), default="rsa",
-                        help="use separate ECDSA signing certificates for Providers")
+    parser.add_argument("--provider-signing", choices=("rsa", "ecdsa"), default=None,
+                        help="Data/Interest signing scheme for Providers and the Requester "
+                             "(default ecdsa; falls back to RSA when no ECDSA certificate can be created)")
     parser.add_argument("--benchmark-turns", type=Path,
                         help="use a pinned workload with a built-in local model profile")
     parser.add_argument("--provider-cpus", type=int,
@@ -1887,6 +2051,8 @@ def main(argv=None):
                                    action="store_const", const="full-k-local-output",
                                    help="gather projected inputs and compute the full O/down output per rank")
     parser.add_argument("--prefix", required=True, type=Path)
+    parser.add_argument("--model-cache-dir", type=Path,
+                      help="prepare a reusable model source cache here and read it in the deployment")
     parser.add_argument("--asset-manifest", required=True, type=Path)
     parser.add_argument("--work-root", required=True, type=Path)
     parser.add_argument("--namespace", required=True)
@@ -1917,9 +2083,6 @@ def main(argv=None):
             raise ValueError("DEPLOYMENT_LOCAL_PROFILE_REQUIRES_SINGLE_NODE_SLURM_PLACEMENT")
         if single_node and args.local_profile_file is None:
             raise ValueError("DEPLOYMENT_SINGLE_NODE_SLURM_PLACEMENT_REQUIRES_LOCAL_PROFILE")
-        if args.provider_signing == "ecdsa" and placement is not None and args.profile not in (
-                TP_PROFILE, WIRED_TP):
-            raise ValueError("DEPLOYMENT_ECDSA_SLURM_PROFILE_UNSUPPORTED")
         if args.benchmark_turns is not None and (args.profile is None or placement is not None):
             raise ValueError("DEPLOYMENT_BENCHMARK_TURNS_REQUIRES_LOCAL_BUILTIN_PROFILE")
         if args.provider_cpus is not None:
@@ -1960,8 +2123,10 @@ def main(argv=None):
             extra = (WIRED_PROFILE, "Topology/spec270-wired-star.conf",
                      WIRED_FULL_CATALOG if args.profile == WIRED_SINGLE
                      else "fixtures/native-deployment/qwen06b-pp14-catalog.json")
-        elif args.profile == HYBRID_PROFILE:
+        elif args.profile in (HYBRID_PROFILE, HYBRID_CUDA_PROFILE):
             extra = ("fixtures/native-deployment/four-provider.conf",)
+        if args.profile in CUDA_PROFILES:
+            extra = (*extra, *CUDA_PROFILE_RESOURCES)
         if args.slurm_image_tools:
             image_scratch = tempfile.TemporaryDirectory(prefix="ndnsf-di-prepare-", dir="/tmp")
             env.update(TMPDIR=image_scratch.name, APPTAINER_TMPDIR=image_scratch.name,
@@ -1983,13 +2148,7 @@ def main(argv=None):
                 local_projection = apply_slurm_single_node_projection(local_projection, placement)
             layout = None
             explicit_inputs = (catalog, generation_options, roles)
-        else:
-            recipe = read_json(resources / "recipes/qwen3-0.6b-int4.json")
-        if (explicit_inputs is not None and
-                "stored_part_material_bytes" in catalog.get("publication", {})):
-            raise ValueError("DEPLOYMENT_MULTIPART_REQUIRES_PUBLISH_STORED_PREPARATION")
-        assets = validate_manifest(args.asset_manifest, recipe)
-        if args.profile in WIRED_VARIANTS:
+        elif args.profile in WIRED_VARIANTS:
             profile = read_json(contained_file(resources, WIRED_PROFILE))
             layout = None
             profile.update(id=args.profile, catalog=profile.pop("catalogs")[args.profile])
@@ -2000,8 +2159,44 @@ def main(argv=None):
                     any(profile[field] not in (*extra, *PREPARATION_RESOURCES)
                         for field in ("catalog", "generationOptions"))):
                 raise ValueError("DEPLOYMENT_PROFILE_RESOURCE_UNVERIFIED")
-        elif explicit_inputs is None:
+        else:
             profile, layout = load_profile(resources, args.profile)
+        if explicit_inputs is None:
+            recipe = read_json(contained_file(resources, f"recipes/{profile['assetRecipe']}.json"))
+        if (explicit_inputs is not None and
+                "stored_part_material_bytes" in catalog.get("publication", {})):
+            raise ValueError("DEPLOYMENT_MULTIPART_REQUIRES_PUBLISH_STORED_PREPARATION")
+        assets = validate_manifest(args.asset_manifest, recipe)
+        model_cache = None
+        if args.model_cache_dir is not None:
+            cache_root = args.model_cache_dir
+            if not cache_root.is_absolute() or not cache_root.is_dir():
+                raise ValueError("DEPLOYMENT_MODEL_CACHE_DIR_INVALID")
+            # The native preparer owns the cache layout: one sealed package in,
+            # one reusable source-cache entry out. It validates the recipe
+            # identity and every object digest before an atomic publish.
+            recipe_file = cache_root / (".prepare-recipe-" + secrets.token_hex(8) + ".json")
+            recipe_file.write_text(json.dumps(recipe, sort_keys=True, separators=(",", ":")))
+            recipe_file.chmod(0o600)
+            try:
+                command = [str(prefix / "bin/di-prepare-model-cache"),
+                           "--asset-manifest", str(args.asset_manifest),
+                           "--recipe", str(recipe_file),
+                           "--cache-root", str(cache_root)]
+                completed = subprocess.run(command, stdin=subprocess.DEVNULL,
+                                           capture_output=True, text=True, timeout=3600)
+                if completed.returncode != 0:
+                    raise ValueError("DEPLOYMENT_MODEL_CACHE_PREPARE_FAILED: " +
+                                     completed.stderr.strip())
+                handle = json.loads(completed.stdout)
+                if (handle.get("schema") != "ndnsf-di-model-source-cache-handle-v1" or
+                        not handle.get("directory") or not handle.get("entryId")):
+                    raise ValueError("DEPLOYMENT_MODEL_CACHE_HANDLE_INVALID")
+                model_cache = dict(mode="source-cache",
+                                   source_directory=handle["directory"],
+                                   source_namespace=handle["entryId"])
+            finally:
+                recipe_file.unlink(missing_ok=True)
         if args.tensor_rank_weights is not None:
             profile["tensorRankWeights"] = args.tensor_rank_weights
         if args.tensor_projection:
@@ -2020,8 +2215,9 @@ def main(argv=None):
             profile["turns"] = turns
             profile["rendering"].update(inputTokens=[32, 32], maxNewTokens=[32, 32],
                                         expectedCommittedPrefix=[64, 128])
-        if args.provider_signing == "ecdsa":
-            profile["providerSigning"] = args.provider_signing
+        args.provider_signing = resolve_signing_scheme(
+            args.provider_signing, profile.get("providerSigning"))
+        profile["providerSigning"] = args.provider_signing
         if explicit_inputs is None:
             for field in ("catalog", "generationOptions"):
                 contained_file(resources, profile[field])
@@ -2106,7 +2302,7 @@ def main(argv=None):
                              args.namespace, receipt, ndnsec, openssl, env, resources,
                              interpreter, facilities, placement, explicit_inputs,
                              args.slurm_image_tools, local_projection,
-                             provider_cpus=args.provider_cpus)
+                             provider_cpus=args.provider_cpus, model_cache=model_cache)
         finally:
             signal.signal(signal.SIGTERM, previous)
             os.umask(mask)

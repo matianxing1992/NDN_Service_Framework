@@ -11,12 +11,12 @@
 #include <cstdint>
 #include <functional>
 #include <future>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace ndnsf::di {
@@ -60,7 +60,8 @@ public:
     std::uint64_t exactPacketDiskBudget,
     std::shared_ptr<ndn_service_framework::BoundedWorkerPool> sharedReadyWorkers,
     ProviderRoleWorker::DependencyReadySubmitter applicationReady,
-    bool collectTransferObservations = true);
+    bool collectTransferObservations = true,
+    bool deferInlineRootSetup = false);
 
   ~NdnsfCollaborationDependencyIo() override;
 
@@ -102,6 +103,9 @@ private:
   startPrefetch(const std::string& sessionId, const DependencyEdge& edge, bool observeFirstRead);
 
   ndn_service_framework::ServiceProvider::CollaborationContext& m_ctx;
+  // CollaborationContext fixes the requester Name at construction. Keep its
+  // canonical URI once for manifest signing and verification.
+  const std::string m_requesterCanonicalUri;
   int m_fetchTimeoutMs = 30000;
   std::size_t m_maxSegmentSize = 7000;
   int m_freshnessMs = 60000;
@@ -109,6 +113,10 @@ private:
   std::shared_ptr<ProtectedRuntime> m_protectedRuntime;
   std::shared_ptr<NativeWorkStatistics> m_workStatistics;
   const bool m_collectTransferObservations;
+  // Narrow construction mode for compiled interval TENSOR_PARTIAL reads. The
+  // inline signed root may be armed on the independent ready executor instead
+  // of the caller's execution thread. Every other path keeps synchronous setup.
+  const bool m_deferInlineRootSetup;
   const std::uint64_t m_exactPacketDiskBudget;
   const std::size_t m_prefetchReadLimit;
   // Invocation-owned immutable originals. A live entry is never evicted or
@@ -122,7 +130,8 @@ private:
     std::optional<ndn_service_framework::CollaborationTransferMetrics> retainedMetrics;
   };
   std::mutex m_tensorPublicationMutex;
-  std::map<ndn::Name, CachedTensorPublication> m_tensorPublications;
+  // Exact lookup by the complete component sequence of the validated Name.
+  std::unordered_map<std::string, CachedTensorPublication> m_tensorPublications;
   std::size_t m_tensorPublicationBytes = 0;
   // One invocation-owned advisory, learned only from a fully admitted decode
   // object. It never authorizes input or replaces the next signed manifest.

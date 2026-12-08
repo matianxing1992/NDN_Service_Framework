@@ -1423,6 +1423,9 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   if (split.contains("tensor_projection") &&
       (route != CatalogRoute::QWEN || (projectionMode != "partial-sum" && !fullK)))
     throw std::invalid_argument("unsupported tensor projection mode");
+  // Reject the removed field instead of silently accepting work this build does not run.
+  if (split.contains("tensor_local_mlp_layers"))
+    throw std::invalid_argument("tensor_local_mlp_layers is not supported");
   const bool sourceBoundTensorPlan = route == CatalogRoute::QWEN &&
     (split.at("roles").size() > 1 || weights != split.end() || fullK) &&
     std::any_of(split.at("tensor_degrees").begin(), split.at("tensor_degrees").end(),
@@ -1465,6 +1468,10 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
                                 : std::string{};
   const auto planningGraphInspection = sourceBoundTensorPlan
     ? entry.sourceGraphInspection : std::optional<NativeOnnxGraphInspection>{};
+  const bool shareLegacyQwenEmbedding = route == CatalogRoute::QWEN && !sourceBoundTensorPlan &&
+    split.at("tensor_degrees").at(0).get<std::uint64_t>() > 1 &&
+    entry.sourceGraphInspection && qwen::supportsQwenSharedInitEmbedding(
+      *entry.sourceGraphInspection, split.at("layer_ranges").at(0).at(1).get<std::uint64_t>());
   entry.source = std::move(source);
   const auto assemblyByteLimit = entry.recipe.maxAssembledBytes;
   std::vector<NativeCanonicalCatalogEntry> entries;
@@ -1624,7 +1631,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
         }();
     projectedCandidate = qwen::buildQwenTpCandidate(
       result.model.graph, shape, units, "entry", egressUnit, result.model.descriptor,
-      artifactByUnit, requirementByUnit);
+      artifactByUnit, requirementByUnit, shareLegacyQwenEmbedding);
     // The candidate belongs to the strategy that built it, and the planner compares that
     // identity against the registered strategy before it places anything. A projected
     // candidate carries its own builder name, which is not the registered strategy, so the
