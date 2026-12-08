@@ -200,8 +200,8 @@ Notes:
   - Experiment preparation and required inputs are listed in Experiments/profiles/index.json.
     The pinned NDN-SVS benchmarks use a disposable NDN-SVS clone and an explicit
     subject build manifest. See Experiments/ndn-svs-pubsub-benchmark/README.md.
-  - Supports Ubuntu 20.04/26.04 x86-64. Boost must be the matching system pair
-    (1.71 on 20.04; 1.90 on 26.04). Missing SDKs and NFD use pinned inputs.
+  - Supports Ubuntu 20.04/22.04/26.04 x86-64. Boost must be the matching system pair
+    (1.71 on 20.04; 1.74 on 22.04; 1.90 on 26.04). Missing SDKs and NFD use pinned inputs.
   - OpenABE is installed before NAC-ABE when needed. Waf/Python builds use the
     installed global NDNSF closure, never a checkout or per-run runtime path.
   - Options after -- are forwarded to Waf configure. --no-system-install is
@@ -1539,8 +1539,8 @@ pip_install() (
 require_host_profile() {
   local ID VERSION_ID
   . /etc/os-release
-  if [[ "$ID" != ubuntu || ( "$VERSION_ID" != 20.04 && "$VERSION_ID" != 26.04 ) || "$(uname -m)" != x86_64 ]]; then
-    echo 'Supported host profiles: Ubuntu 20.04 or 26.04 x86_64; no system changes made.' >&2
+  if [[ "$ID" != ubuntu || ( "$VERSION_ID" != 20.04 && "$VERSION_ID" != 22.04 && "$VERSION_ID" != 26.04 ) || "$(uname -m)" != x86_64 ]]; then
+    echo 'Supported host profiles: Ubuntu 20.04, 22.04 or 26.04 x86_64; no system changes made.' >&2
     exit 2
   fi
   if [[ "$(readlink -f "$PYTHON_BIN")" != "$(readlink -f /usr/bin/python3)" ]]; then
@@ -2443,8 +2443,9 @@ install_common_system_packages() {
     if (( NDNSF_INSTALL_DI && ! NATIVE_ONLY )); then
       packages+=(rsync)
     fi
-    # The pinned host toolchain is GCC 10; a fresh 20.04 install ships GCC 9.
-    if [[ "$HOST_UBUNTU_VERSION" == "20.04" ]]; then
+    # The pinned host toolchain is GCC 10; fresh 20.04 and 22.04 installs
+    # ship GCC 9 / GCC 11 instead, so install the pinned pair when absent.
+    if ! command -v gcc-10 >/dev/null 2>&1 || ! command -v g++-10 >/dev/null 2>&1; then
       packages+=(gcc-10 g++-10)
     fi
     if (( NDNSF_INSTALL_UAV )); then
@@ -3051,6 +3052,7 @@ ensure_minindn_boost_iostreams() {
 selected_python_ndn_version() {
   case "$("$PYTHON_BIN" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')" in
     3.8) printf '0.3' ;;
+    3.10) printf '0.5.1' ;;
     3.14) printf '0.5.1' ;;
     *) echo "No supported python-ndn pin for $PYTHON_BIN" >&2; return 2 ;;
   esac

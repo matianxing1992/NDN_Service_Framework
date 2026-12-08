@@ -6,6 +6,7 @@ import sys
 
 _PROFILES = {
     "20.04": ("/usr/include", "/usr/lib/x86_64-linux-gnu", 107100, "1.71.0"),
+    "22.04": ("/usr/include", "/usr/lib/x86_64-linux-gnu", 107400, "1.74.0"),
     "26.04": ("/usr/include", "/usr/lib/x86_64-linux-gnu", 109000, "1.90.0"),
 }
 

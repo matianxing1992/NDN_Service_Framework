@@ -133,3 +133,4 @@ tests/container/**/actual/
 
 # Pinned dependency source checkouts created by the stack installer.
 /dependencies/
+/deps/

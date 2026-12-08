@@ -82,7 +82,13 @@ else
 fi
 
 # Serialize independent build invocations that might share a Waf output tree.
-exec 9>"${XDG_RUNTIME_DIR:-/run/user/$UID}/ndnsf-build.lock"
+# The lock must work on hosts without a per-user runtime dir (WSL, sudo,
+# containers): fall back to TMPDIR, then /tmp before failing.
+lock_dir="${XDG_RUNTIME_DIR:-/run/user/$UID}"
+if [[ ! -d "$lock_dir" ]]; then
+    lock_dir="${TMPDIR:-/tmp}"
+fi
+exec 9>"$lock_dir/ndnsf-build.lock"
 if ! flock -n 9; then
     echo 'Another host build launcher is active' >&2
     exit 75
