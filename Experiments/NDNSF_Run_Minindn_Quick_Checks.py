@@ -97,7 +97,6 @@ def checks() -> dict[str, QuickCheck]:
                 "Experiments/NDNSF_DI_PyTorch2x2_Minindn.py "
                 "Experiments/NDNSF_DI_Yolo2x2_Minindn.py "
                 "Experiments/NDNSF_DI_Yolo2x2_Repo_Minindn.py "
-                "Experiments/NDNSF_DI_YoloSplit_Minindn.py "
                 "Experiments/NDNSF_DI_RuntimeCompatibility_Smoke.py "
                 "Experiments/NDNSF_DI_LlmPipeline_Smoke.py "
                 "Experiments/NDNSF_DI_TransformersPipeline_LocalSmoke.py "
@@ -121,7 +120,6 @@ def checks() -> dict[str, QuickCheck]:
                 "bash", "-lc",
                 "python3 Experiments/NDNSF_AI_Collaboration_Minindn.py --quick-smoke && "
                 "python3 Experiments/NDNSF_DI_PyTorch2x2_Minindn.py --quick-smoke && "
-                "python3 Experiments/NDNSF_DI_YoloSplit_Minindn.py --quick-smoke && "
                 "python3 Experiments/NDNSF_DI_Yolo2x2_Repo_Minindn.py --quick-smoke && "
                 "python3 Experiments/NDNSF_TextToImage_Status_Minindn.py --quick-smoke && "
                 "echo NDNSF_MININDN_SCRIPT_QUICK_SMOKES_OK",

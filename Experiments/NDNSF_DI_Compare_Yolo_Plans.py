@@ -112,7 +112,6 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--work-dir", default=str(REPO / "results/yolo_di_comparison"))
     parser.add_argument("--iterations", type=int, default=5)
-    parser.add_argument("--include-minindn-auto-split", action="store_true")
     parser.add_argument("--include-minindn-2x2", action="store_true")
     parser.add_argument("--output", default="")
     args = parser.parse_args()
@@ -120,8 +119,6 @@ def main() -> int:
     work_dir = Path(args.work_dir)
     policy = ensure_auto_split_policy(work_dir)
     results = [run_local_full_onnx(policy, max(1, args.iterations))]
-    if args.include_minindn_auto_split:
-        results.append(run_minindn_case("auto-split"))
     if args.include_minindn_2x2:
         results.append(run_minindn_case("yolo-2x2"))
 

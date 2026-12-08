@@ -120,12 +120,6 @@ CASES = {
         description="local ONNX executor fan-in/fan-out tensor-bundle smoke",
         use_sudo=False,
     ),
-    "auto-split": RegressionCase(
-        name="auto-split",
-        script=REPO / "Experiments/NDNSF_DI_YoloSplit_Minindn.py",
-        success_marker="YOLO_SPLIT_MININDN_OK",
-        description="2-stage YOLO auto split policy and network execution",
-    ),
     "yolo-2x2": RegressionCase(
         name="yolo-2x2",
         script=REPO / "Experiments/NDNSF_DI_Yolo2x2_Minindn.py",
@@ -159,7 +153,6 @@ def selected_cases(selection: str) -> list[RegressionCase]:
             CASES["llama-server-local"],
             CASES["app-api"],
             CASES["onnx-executor"],
-            CASES["auto-split"],
             CASES["yolo-2x2"],
         ]
     return [CASES[selection]]
@@ -210,8 +203,7 @@ def main() -> int:
     parser.add_argument(
         "--case",
         choices=sorted([*CASES.keys(), "all"]),
-        default="auto-split",
-        help="Regression case to run. Default keeps the smoke test short.",
+        help="Regression case to run. Use --list to see available cases.",
     )
     parser.add_argument(
         "--layout",
@@ -261,6 +253,8 @@ def main() -> int:
         for name, case in CASES.items():
             print(f"{name}: {case.description}")
         return 0
+    if args.case is None:
+        parser.error("select a regression with --case or list the cases with --list")
     if args.case == 'qwen06b-native' and args.deployment is None:
         parser.error('--case qwen06b-native requires --deployment')
     if args.case != 'qwen06b-native' and (args.deployment or args.oracle):
@@ -278,7 +272,7 @@ def main() -> int:
             "--auto-parallel-detect-plan are mutually exclusive")
 
     cases = selected_cases(args.case)
-    network_yolo = any(case.name in {"yolo-2x2"} for case in cases)
+    network_yolo = any(case.name == "yolo-2x2" for case in cases)
     if network_yolo:
         if not (args.spec201_candidate and args.spec201_candidate_sha256 and args.model):
             parser.error("network YOLO cases require --spec201-candidate, "
@@ -300,10 +294,10 @@ def main() -> int:
             extra_args.append("--parallel-detect-replicated-backbone-shards")
         if case.name == "yolo-layout-local" and args.auto_parallel_detect_plan:
             extra_args.append("--auto-parallel-detect-plan")
-        if case.name in {"yolo-2x2"}:
+        if case.name == "yolo-2x2":
             ack_timeout_ms = args.ack_timeout_ms
             if ack_timeout_ms is None:
-                ack_timeout_ms = 1000 if case.name == "yolo-2x2" else 1500
+                ack_timeout_ms = 1000
             extra_args.extend([
                 "--spec201-candidate", str(args.spec201_candidate.resolve()),
                 "--spec201-candidate-sha256", args.spec201_candidate_sha256,

@@ -977,7 +977,6 @@ model needs custom preprocessing.
 The easiest way to exercise the whole network path is MiniNDN:
 
 ```bash
-sudo -E python3 Experiments/NDNSF_DI_YoloSplit_Minindn.py
 sudo -E python3 Experiments/NDNSF_DI_PyTorch2x2_Minindn.py
 ```
 
@@ -1149,8 +1148,7 @@ Controller / User / Provider certificate tools
 Deployment Runner
   Launch example controller/provider/user processes, show logs, and run the
   unified DI regression runner. The default YOLO 2x2 regression starts MiniNDN,
-  runs distributed inference, and checks for YOLO_2X2_RESULT ... ok=true.
-  The auto-split two-stage regression is also available as a selectable case.
+  runs distributed inference, and checks for YOLO_2X2_NATIVE_REQUESTER_MININDN_OK.
 ```
 
 The same GUI also has role-specific `Controller`, `User`, and `Provider` tabs.
@@ -1673,17 +1671,14 @@ framework-level steps:
 3. Run comparative experiments. The important comparisons are single-node
    inference, 2-stage split inference, 2x2 split inference, different activation
    sizes, different RTT/bandwidth settings, and different provider counts.
-   The comparison harness starts with a local full-ONNX baseline and can
-   optionally invoke MiniNDN split regressions:
+   Run the comparator for the local full-ONNX baseline. Use the
+   [native YOLO MiniNDN regression](#7-run-the-full-minindn-smoke-tests)
+   for distributed inference.
 
    ```bash
    python3 Experiments/NDNSF_DI_Compare_Yolo_Plans.py \
      --iterations 5 \
      --output results/yolo_di_comparison/result.json
-
-   sudo -E python3 Experiments/NDNSF_DI_Compare_Yolo_Plans.py \
-     --include-minindn-auto-split \
-     --output results/yolo_di_comparison/result-with-minindn.json
    ```
 
 Provider scheduling is intentionally not the immediate research bottleneck.
@@ -2645,7 +2640,10 @@ artifact_security:
 If any of these are missing, provider code that asks for
 `allow_executables=True` fails before the provider starts serving requests.
 
-## YOLO ONNX Split Example
+## Historical YOLO ONNX Split Example
+
+For current MiniNDN validation, use the
+[native YOLO regression](#7-run-the-full-minindn-smoke-tests).
 
 The example exports a small Ultralytics YOLO model into two ONNX stages. The
 splitter writes the ONNX shard paths into the generated policy, providers load
@@ -2711,12 +2709,6 @@ The smoke test succeeds only when the user log contains:
 ```text
 YOLO_SPLIT_RESULT ... ok=true
 YOLO_SPLIT_MININDN_OK ...
-```
-
-The same smoke test is also available through the unified DI regression entry:
-
-```bash
-sudo -E python3 Experiments/NDNSF_DI_Run_Minindn_Regressions.py --case auto-split
 ```
 
 The unified entry also includes a fast local ONNX executor check that does not

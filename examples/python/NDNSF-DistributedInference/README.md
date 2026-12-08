@@ -134,8 +134,7 @@ policy, inspecting ONNX graph split candidates, selecting local `ndnsec`
 identities, and launching example controller/provider/user processes. Its
 Deployment Runner defaults to the YOLO 2x2 MiniNDN smoke path, which starts
 MiniNDN, executes distributed inference, and reports
-`YOLO_2X2_RESULT ... ok=true`. The auto-split two-stage path is also available
-as a selectable regression case. The `Controller`, `User`, and `Provider` tabs
+`YOLO_2X2_NATIVE_REQUESTER_MININDN_OK`. The `Controller`, `User`, and `Provider` tabs
 are separate because a real node may run one or more roles at the same time. It
 uses the same policy format and validation logic as the command-line tools.
 The role tabs also include the normal NDN certificate workflow: users and
@@ -214,7 +213,7 @@ identity and trust root.
 
 Run these commands from the repository root.
 
-Two-stage YOLO ONNX split:
+Historical two-stage YOLO ONNX split:
 
 ```bash
 sudo -E python3 Experiments/NDNSF_DI_YoloSplit_Minindn.py

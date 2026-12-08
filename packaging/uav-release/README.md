@@ -63,10 +63,17 @@ V4L2 capture device and uses the packaged video configured in `video-fallback`
 when no usable camera is present. The fallback path is relative to the drone
 config file. Set `video-source /dev/videoX` or a file path to force a source.
 
-For ground-station object detection, prepare the pinned YOLO26n weights with
-`install_ndnsf_stack.sh --with-yolo-minindn` on the selected host. Point
-`ndnsf-uav-gs --yolo-model` at the resulting
-`<prefix>/share/ndnsf/models/yolo26n.pt` or place that file at
+For ground-station object detection, obtain `yolo26n.pt` from the
+[pinned Ultralytics release](https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n.pt)
+and verify the download in the directory containing the file.
+
+```bash
+sha256sum --check <<'EOF'
+9b09cc8bf347f0fc8a5f7657480587f25db09b34bf33b0652110fb03a8ad4fef  yolo26n.pt
+EOF
+```
+
+Point `ndnsf-uav-gs --yolo-model` at the verified file or place it at
 `share/ndnsf/models/yolo26n.pt` under the release root. The package includes the
 detection scripts. Their host Python environment requires Ultralytics with a
 compatible CPU PyTorch installation.

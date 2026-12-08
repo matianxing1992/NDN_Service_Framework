@@ -53,10 +53,13 @@ env -u LD_LIBRARY_PATH -u LD_PRELOAD \
 浮点事实和摘要。
 
 宿主的 MiniNDN 环境随[普通 DI 安装](installation.md#minindn-宿主运行环境)交付。
-YOLO 的模型和专用入口由 `--with-yolo-minindn` 安装。可在任意目录
-运行 `ndnsf-yolo-minindn --preflight-only`，检查随安装交付的脚本、Python 路径、
-原生库和固定模型 SHA-256。实际两阶段实验用 `ndnsf-yolo-minindn` 启动，
-每次在磁盘型 scratch 中创建独立运行目录。
+YOLO 网络验证使用原生 Requester 和 Provider。准备冻结的候选 JSON、候选 SHA-256 和匹配的模型后，运行以下命令并检查 `YOLO_2X2_NATIVE_REQUESTER_MININDN_OK` 及其推理记录。
+
+~~~bash
+sudo -E python3 Experiments/NDNSF_DI_Run_Minindn_Regressions.py \
+  --case yolo-2x2 --spec201-candidate "$candidate" \
+  --spec201-candidate-sha256 "$candidate_sha256" --model "$model"
+~~~
 
 授权 MiniNDN 实验用 `Experiments/run_authorization_evaluation.py --mode minindn`，
 显式传入 `--ndn-svs-source`、`--output` 和所选构建的 `--unit-tests`。

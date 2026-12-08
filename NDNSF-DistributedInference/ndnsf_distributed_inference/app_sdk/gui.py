@@ -1528,7 +1528,6 @@ class CertificateTab(ttk.Frame):
 
 class RegressionRunnerTab(ttk.Frame):
     REGRESSION_CASES = {
-        "auto-split": ("YOLO_SPLIT_RESULT", "ok=true"),
         "yolo-2x2": ("YOLO_2X2_NATIVE_REQUESTER_MININDN_OK", "evidence="),
         "yolo-layout-local": ("YOLO_LAYOUT_SMOKE_OK", ""),
         "onnx-executor": ("ONNX_EXECUTOR_FANIN_FANOUT_OK", ""),

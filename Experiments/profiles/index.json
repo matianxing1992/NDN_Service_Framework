@@ -40,34 +40,36 @@
       "oracle": "multiturn-oracle --deployment-state state.json --require-multi-token --model-reference"
     },
     {
-      "id": "yolo-minindn",
-      "entry": "ndnsf-yolo-minindn",
-      "kind": "inference",
+      "id": "yolo-native-minindn",
+      "entry": "Experiments/NDNSF_DI_Run_Minindn_Regressions.py --case yolo-2x2",
+      "kind": "native-inference",
       "supportedStatus": "supported",
       "components": [
         "core",
-        "di"
+        "di",
+        "repo"
       ],
       "inputRecipes": [
-        "install_ndnsf_stack.sh --with-yolo-minindn"
+        "tools/ndnsf-di/export_spec180_yolo26_onnx.py"
       ],
       "tools": [
         "MiniNDN",
         "NFD",
-        "installer-selected Python and CPU PyTorch"
+        "native NDNSF-DI installation"
       ],
       "facilities": [
         "root network setup",
-        "fixed YOLO weights prepared by the explicit installer option",
-        "disk-backed run directory"
+        "frozen candidate with SHA-256 and matching YOLO model",
+        "CPU ONNX Runtime"
       ],
       "installFiles": [
-        "bin/ndnsf-yolo-minindn",
-        "share/ndnsf/models/yolo26n.pt",
-        "share/ndnsf/yolo-minindn"
+        "bin/App_ServiceController",
+        "bin/DI_NativeRequester",
+        "bin/DI_NativeArtifactAuthority",
+        "bin/di-native-provider",
+        "bin/DistributedRepoServer"
       ],
-      "preflight": "ndnsf-yolo-minindn --preflight-only",
-      "oracle": "NDNSF_DI_YoloSplit_Minindn.py user inference completion"
+      "oracle": "YOLO_2X2_NATIVE_REQUESTER_MININDN_OK with request evidence"
     },
     {
       "id": "repo-native-minindn",
@@ -283,7 +285,7 @@
         "NDNSF-UAV-APP/configs/drone-A.conf",
         "NDNSF-UAV-APP/videos/drone.mp4",
         "NDNSF-UAV-APP/configs/ground-station.conf",
-        "install_ndnsf_stack.sh --with-yolo-minindn"
+        "packaging/uav-release/README.md"
       ],
       "tools": [
         "Waf",

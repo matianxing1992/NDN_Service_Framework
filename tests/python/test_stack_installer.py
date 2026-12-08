@@ -4,7 +4,6 @@ import json
 import os
 from pathlib import Path
 import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -73,52 +72,6 @@ for name in ("minindn", "mininet"):
     assert checked.returncode == 0, checked.stderr
 
 
-def test_yolo_launcher_preflights_its_prefix_outside_checkout(tmp_path):
-    prefix = tmp_path / "prefix"
-    bin_dir = prefix / "bin"
-    bin_dir.mkdir(parents=True)
-    launcher = bin_dir / "ndnsf-yolo-minindn"
-    launcher_body = DEFINITIONS.split("ndnsf-yolo-minindn\" <<'LAUNCHER'\n", 1)[1]
-    launcher.write_text(launcher_body.split("\nLAUNCHER\n", 1)[0] + "\n")
-    launcher.chmod(0o755)
-
-    state = prefix / "share/ndnsf/yolo-minindn"
-    experiments = state / "experiments"
-    experiments.mkdir(parents=True)
-    for name in ("NDNSF_DI_YoloSplit_Minindn.py", "NDNSF_NewAPI_Minindn_Perf.py"):
-        shutil.copyfile(ROOT / "Experiments" / name, experiments / name)
-    actors = state / "actors"
-    shutil.copytree(ROOT / "examples/python/NDNSF-DistributedInference/yolo_split", actors)
-    native_lib = prefix / "lib"
-    native_lib.mkdir()
-    (native_lib / "libndnsf-distributed-inference.so").touch()
-    (state / "native-library-dir").write_text(str(native_lib) + "\n")
-    (state / "python-executable").write_text(sys.executable + "\n")
-    sites = [prefix / name for name in ("mini-site", "yolo-site")]
-    for site in sites:
-        site.mkdir()
-    (state / "python-site-paths").write_text("".join(f"{site}\n" for site in sites))
-    model = state.parent / "models/yolo26n.pt"
-    model.parent.mkdir()
-    model.write_bytes(b"test model")
-    (state / "yolo26n.sha256").write_text(hashlib.sha256(model.read_bytes()).hexdigest() + "\n")
-    env = dict(os.environ, NDNSF_ROOT=str(tmp_path / "absent-checkout"), TMPDIR=str(tmp_path))
-    command = [str(launcher), "--preflight-only"]
-
-    preflight = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True)
-    assert preflight.returncode == 0, preflight.stderr
-    assert "YOLO_MININDN_INSTALLED_INPUTS_OK" in preflight.stdout
-    model.write_bytes(b"corrupted model")
-    corrupt = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True)
-    assert corrupt.returncode != 0
-    assert "failed SHA-256" in corrupt.stderr
-    (actors / "yolo_split_lib.py").unlink()
-    missing = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True)
-    assert missing.returncode != 0
-    assert "actors/yolo_split_lib.py" in missing.stderr
-    assert not list(tmp_path.glob("ndnsf-yolo-run.*"))
-
-
 @pytest.mark.parametrize("args, message", [
     (["--no-configure"], "--no-configure is not allowed"),
     (["--python"], "--python requires"),
@@ -134,6 +87,16 @@ def test_invalid_options_stop_before_installation(args, message):
     assert result.returncode == 2
     assert message in result.stderr
     assert "NDNSF stack install root" not in result.stdout
+
+
+def test_retired_yolo_minindn_option_is_unknown_without_writes(tmp_path):
+    build = tmp_path / "sdk-build"
+    result = shell(SCRIPT.read_text(), "--with-yolo-minindn", "--plan",
+                   env=dict(os.environ, NDNSF_BUILD_DIR=str(build)))
+    assert result.returncode == 2
+    assert "Unknown option: --with-yolo-minindn" in result.stderr
+    assert "NDNSF stack install root" not in result.stdout
+    assert not build.exists()
 
 
 def test_prepare_experiment_delegates_only_to_selected_installed_tool(tmp_path):
@@ -220,56 +183,6 @@ def test_installer_defaults_to_host_memory_policy():
     else:
         expected = subprocess.check_output(["nproc"], text=True).strip()
     assert result.stdout == expected
-
-
-
-
-@pytest.mark.parametrize("version", ["1.71.0", "1.85.0", "1.90.0"])
-def test_minindn_reuses_matching_installed_boost_without_source_pin(tmp_path, version):
-    library = tmp_path / "boost"
-    library.mkdir()
-    soname = "libboost_iostreams.so." + version
-    (library / soname).write_bytes(b"fixture")
-    (library / "libboost_iostreams.so").symlink_to(soname)
-    result = shell(DEFINITIONS + '''
-BOOST_VERSION_STRING="$TEST_BOOST_VERSION"
-BOOST_LIBRARY_DIR="$TEST_BOOST_LIBRARY"
-GLOBAL_LIBRARY_DIR="$TEST_BOOST_LIBRARY"
-readelf() { printf ' Library soname: [libboost_iostreams.so.%s]\\n' "$BOOST_VERSION_STRING"; }
-run() { echo UNEXPECTED_SOURCE_BUILD >&2; return 99; }
-ensure_minindn_boost_iostreams
-''', env=dict(os.environ, TEST_BOOST_VERSION=version, TEST_BOOST_LIBRARY=str(library)))
-    assert result.returncode == 0, result.stderr
-    assert "Reusing Boost " + version in result.stdout
-    assert "UNEXPECTED_SOURCE_BUILD" not in result.stderr
-
-
-def test_minindn_missing_unpinned_boost_refuses_source_download(tmp_path):
-    result = shell(DEFINITIONS + '''
-BOOST_VERSION_STRING=1.90.0
-BOOST_LIBRARY_DIR="$TEST_BOOST_LIBRARY"
-GLOBAL_LIBRARY_DIR="$TEST_BOOST_LIBRARY"
-run() { echo UNEXPECTED_SOURCE_BUILD >&2; return 99; }
-ensure_minindn_boost_iostreams
-''', env=dict(os.environ, TEST_BOOST_LIBRARY=str(tmp_path)))
-    assert result.returncode != 0
-    assert "No pinned Boost 1.90.0 archive" in result.stderr
-    assert "UNEXPECTED_SOURCE_BUILD" not in result.stderr
-
-
-def test_minindn_installed_boost_with_wrong_soname_is_rejected(tmp_path):
-    soname = "libboost_iostreams.so.1.90.0"
-    (tmp_path / soname).write_bytes(b"fixture")
-    (tmp_path / "libboost_iostreams.so").symlink_to(soname)
-    result = shell(DEFINITIONS + '''
-BOOST_VERSION_STRING=1.90.0
-BOOST_LIBRARY_DIR="$TEST_BOOST_LIBRARY"
-GLOBAL_LIBRARY_DIR="$TEST_BOOST_LIBRARY"
-readelf() { echo ' Library soname: [libboost_iostreams.so.1.85.0]'; }
-ensure_minindn_boost_iostreams
-''', env=dict(os.environ, TEST_BOOST_LIBRARY=str(tmp_path)))
-    assert result.returncode != 0
-    assert "Reusing Boost" not in result.stdout
 
 
 def test_minindn_repairs_missing_infoconv_even_if_infoedit_is_installed():
@@ -771,8 +684,6 @@ def test_qwen_profile_plan_is_offline_and_enables_installed_examples():
         assert flag in result.stdout
     assert "Mini-NDN:" in result.stdout
     assert "Mininet:" in result.stdout
-    assert "Ultralytics=" not in result.stdout
-    assert "yolo26n.pt" not in result.stdout
     assert "NDNSF stack install root" not in result.stdout
 
 
@@ -794,18 +705,7 @@ def test_minindn_plan_matches_host_install_scope(tmp_path, flags, enabled):
     assert result.returncode == 0, result.stderr
     assert ("Mini-NDN:" in result.stdout) == enabled
     assert ("Mininet:" in result.stdout) == enabled
-    assert "Ultralytics=" not in result.stdout
-    assert "yolo26n.pt" not in result.stdout
     assert not deps.exists()
-
-
-def test_yolo_plan_layers_yolo_over_the_shared_minindn_runtime():
-    result = shell(SCRIPT.read_text(), "--with-yolo-minindn", "--plan")
-    assert result.returncode == 0, result.stderr
-    assert "Mini-NDN:" in result.stdout
-    assert "Mininet:" in result.stdout
-    assert "Ultralytics=" in result.stdout
-    assert "yolo26n.pt" in result.stdout
 
 
 @pytest.mark.parametrize("mode", ["--deps-only", "--configure-only", "--check-dependencies", "--no-system-install"])
@@ -815,8 +715,8 @@ def test_qwen_profile_rejects_partial_install(mode):
     assert "requires a complete system installation" in result.stderr
 
 
-@pytest.mark.parametrize("profile", [(), ("--with-qwen-minindn",), ("--with-yolo-minindn",)])
-def test_minindn_install_failure_stops_before_waf_and_yolo_profile(profile):
+@pytest.mark.parametrize("profile", [(), ("--with-qwen-minindn",)])
+def test_minindn_install_failure_stops_before_waf(profile):
     stubs = '''
 require_host_profile() { :; }
 require_system_toolchain() { :; }
@@ -827,7 +727,6 @@ lock_native_install() { :; }
 native_stage() { :; }
 install_external_dependencies() { echo NDN_DEPS; }
 install_minindn_runtime() { echo MININDN_FAILED >&2; return 48; }
-install_yolo_minindn_profile() { echo UNEXPECTED_YOLO; }
 run_waf_clean() { echo UNEXPECTED_WAF; }
 '''
     result = shell(DEFINITIONS + stubs + MAIN, *profile)
@@ -1121,7 +1020,6 @@ require_global_external_closure() { return 1; }
 source_field() { echo https://example.invalid/repo.git; }
 install_external_dependencies() { echo DEPS_ONLY_OK; }
 install_minindn_runtime() { echo MININDN_INSTALL; }
-install_yolo_minindn_profile() { echo UNEXPECTED_YOLO; }
 run_waf_clean() { echo UNEXPECTED_WAF; }
 pip_install() { echo UNEXPECTED_PIP; }
 '''

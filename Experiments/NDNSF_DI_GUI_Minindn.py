@@ -4,7 +4,7 @@
 Default behavior is intentionally interactive-friendly: verify that the GUI and
 policy tooling can be imported, then launch the GUI. Use --run-minindn when you
 want the script to run a distributed-inference regression before opening the
-GUI. The auto-split and yolo-2x2 cases exercise MiniNDN.
+GUI. The yolo-2x2 case exercises MiniNDN.
 """
 
 from __future__ import annotations
@@ -63,7 +63,7 @@ def run_preflight(env: dict[str, str]) -> None:
 
 def run_regression(case: str, env: dict[str, str]) -> None:
     command = [sys.executable, str(REGRESSION_RUNNER), "--case", case]
-    if case in {"auto-split", "yolo-2x2", "all"} and os.geteuid() != 0:
+    if case in {"yolo-2x2", "all"} and os.geteuid() != 0:
         command = ["sudo", "-E", *command]
     print("$ " + " ".join(command))
     proc = subprocess.Popen(
@@ -93,7 +93,7 @@ def main() -> int:
     parser.add_argument(
         "--case",
         choices=[
-            "app-api", "onnx-executor", "auto-split", "yolo-2x2",
+            "app-api", "onnx-executor", "yolo-2x2",
             "yolo-layout-local", "all",
         ],
         default="app-api",

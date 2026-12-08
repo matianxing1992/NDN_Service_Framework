@@ -32,7 +32,6 @@ INSTALL_TEST_PACKAGES=0
 INSTALL_DOC_PACKAGES=0
 INSTALL_MININDN=auto
 INSTALL_MININDN_PACKAGES=0
-INSTALL_YOLO_MININDN=0
 INSTALL_NFD_NLSR_PACKAGES=0
 CHECK_DEPENDENCIES=0
 UNINSTALL_STACK=0
@@ -96,19 +95,8 @@ MININDN_REPO_URL="https://github.com/named-data/mini-ndn.git"
 MININDN_COMMIT="73add71f860979426aef63136bf78ed525862e5c"
 MININET_REPO_URL="https://github.com/mininet/mininet.git"
 MININET_COMMIT="88f14e946a05cd0895e1a127bf89da9b3fb1d98b"
-MININDN_PSYNC_URL="https://github.com/named-data/PSync.git"
-MININDN_PSYNC_COMMIT="b65d6db9f6300a39e006c43f7a9a51d796a562a5"
-MININDN_NLSR_URL="https://github.com/named-data/NLSR.git"
-MININDN_NLSR_COMMIT="bb59d40e3a71f1433beccae4eafdddd016f4ae91"
-MININDN_TOOLS_URL="https://github.com/named-data/ndn-tools.git"
-MININDN_TOOLS_COMMIT="435d201dc6d4a52c86808dae604f0b1b78fdb59c"
-MININDN_TRAFFIC_URL="https://github.com/named-data/ndn-traffic-generator.git"
-MININDN_TRAFFIC_COMMIT="9bec15ac63ae2ac225c4e514daa9fc1366889d62"
 MININDN_INFOEDIT_URL="https://github.com/NDN-Routing/infoedit.git"
 MININDN_INFOEDIT_COMMIT="cecfe583f5d2df974f5cbd50996f91b9d321be99"
-YOLO_MODEL_URL="https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n.pt"
-YOLO_MODEL_SHA256="9b09cc8bf347f0fc8a5f7657480587f25db09b34bf33b0652110fb03a8ad4fef"
-YOLO_ULTRALYTICS_VERSION="8.4.164"
 
 usage() {
   cat <<'EOF'
@@ -137,7 +125,6 @@ Options:
   --with-minindn           Select the pinned Mini-NDN runtime (default for DI installs).
   --without-minindn        Skip the Mini-NDN runtime during a normal install.
   --with-minindn-deps      Install Mini-NDN experiment OS packages.
-  --with-yolo-minindn      Install the pinned two-node Mini-NDN + YOLO CPU profile.
   --with-qwen-minindn      Install the shared Mini-NDN runtime and native Qwen fixtures.
   --prepare-experiment PROFILE
                           Prepare inputs using an already installed prefix; no build or actor launch.
@@ -192,8 +179,6 @@ Notes:
     ones use locked sources. Source trees must match their URL/commit and be clean.
   - The default stack also installs NFD 24.07 from a fixed commit when missing;
     start it with nfd-start after installation.
-  - --with-yolo-minindn installs Mini-NDN, python-ndn, CPU-only YOLO dependencies,
-    and the hash-checked yolo26n.pt model; run ndnsf-yolo-minindn for inference.
   - The optional Wi-Fi gRPC comparison uses tracked generated protocol modules.
     From its selected Python 3.8 environment, install the lock with
     python -m pip install -r Experiments/gRPC/requirements-py38.txt.
@@ -296,10 +281,6 @@ while [[ $# -gt 0 ]]; do
       INSTALL_MININDN_PACKAGES=1
       shift
       ;;
-    --with-yolo-minindn)
-      INSTALL_YOLO_MININDN=1
-      shift
-      ;;
     --with-nfd-nlsr-deps)
       INSTALL_NFD_NLSR_PACKAGES=1
       shift
@@ -398,7 +379,7 @@ if [[ -n "$PREPARE_EXPERIMENT" ]]; then
     exit 2
   }
   if (( CONFIGURE_ONLY || DEPS_ONLY || CHECK_DEPENDENCIES || UNINSTALL_STACK || SOURCE_MODE ||
-        QWEN_MININDN || INSTALL_YOLO_MININDN || FORCE_DEPENDENCIES || NATIVE_ONLY ||
+        QWEN_MININDN || FORCE_DEPENDENCIES || NATIVE_ONLY ||
         ! RUN_SYSTEM_INSTALL )) || [[ "$INSTALL_MININDN" != auto ]] ||
         ((${#WAF_CONFIGURE_ARGS[@]})); then
     echo '--prepare-experiment is an installed-input preparation action; do not combine it with build/install profiles' >&2
@@ -422,16 +403,6 @@ if (( QWEN_MININDN )); then
     exit 2
   fi
   WAF_CONFIGURE_ARGS+=(--with-examples --with-tests --install-experiment-fixtures)
-fi
-if (( INSTALL_YOLO_MININDN )); then
-  if (( CONFIGURE_ONLY || DEPS_ONLY || CHECK_DEPENDENCIES || ! RUN_SYSTEM_INSTALL )); then
-    echo '--with-yolo-minindn requires a complete system installation' >&2
-    exit 2
-  fi
-  if (( QWEN_MININDN )); then
-    echo '--with-yolo-minindn and --with-qwen-minindn are separate experiment profiles' >&2
-    exit 2
-  fi
 fi
 if (( CONFIGURE_ONLY && (SOURCE_MODE || DEPS_ONLY || CHECK_DEPENDENCIES || FORCE_DEPENDENCIES) )); then
   echo '--configure-only/--no-install cannot be combined with source/deps/check modes' >&2
@@ -460,7 +431,7 @@ if [[ "$RUN_WAF_CONFIGURE" == "0" ]]; then
 fi
 if (( UNINSTALL_STACK )); then
   if (( PLAN_ONLY || CONFIGURE_ONLY || DEPS_ONLY || CHECK_DEPENDENCIES || FORCE_DEPENDENCIES ||
-        SOURCE_MODE || QWEN_MININDN || INSTALL_YOLO_MININDN )) ||
+        SOURCE_MODE || QWEN_MININDN )) ||
         [[ "$INSTALL_MININDN" != auto ]] || ((${#WAF_CONFIGURE_ARGS[@]})); then
     echo '--uninstall cannot be combined with install/configure options' >&2
     exit 2
@@ -524,12 +495,12 @@ for component_arg in "${WAF_CONFIGURE_ARGS[@]}"; do
       } ;;
   esac
 done
-if [[ "$NATIVE_COMPONENT_PROFILE" != all ]] && (( QWEN_MININDN || INSTALL_YOLO_MININDN )); then
-  echo 'Legacy MiniNDN profiles require --components all' >&2
+if [[ "$NATIVE_COMPONENT_PROFILE" != all ]] && (( QWEN_MININDN )); then
+  echo 'The Qwen MiniNDN profile requires --components all' >&2
   exit 2
 fi
-if (( QWEN_MININDN || INSTALL_YOLO_MININDN )) && [[ "$INSTALL_MININDN" == 0 ]]; then
-  echo 'The Qwen and YOLO MiniNDN profiles require the shared MiniNDN runtime' >&2
+if (( QWEN_MININDN )) && [[ "$INSTALL_MININDN" == 0 ]]; then
+  echo 'The Qwen MiniNDN profile requires the shared MiniNDN runtime' >&2
   exit 2
 fi
 if [[ "$INSTALL_MININDN" == 1 ]] &&
@@ -539,7 +510,7 @@ if [[ "$INSTALL_MININDN" == 1 ]] &&
 fi
 if [[ "$INSTALL_MININDN" == auto ]]; then
   INSTALL_MININDN=0
-  if (( QWEN_MININDN || INSTALL_YOLO_MININDN )); then
+  if (( QWEN_MININDN )); then
     INSTALL_MININDN=1
   elif (( NDNSF_INSTALL_DI && RUN_SYSTEM_INSTALL && ! CONFIGURE_ONLY && ! CHECK_DEPENDENCIES &&
           ! NDNCXX_ONLY && ! UNINSTALL_STACK && ! PROMOTE_NATIVE_STAGE )) &&
@@ -549,9 +520,6 @@ if [[ "$INSTALL_MININDN" == auto ]]; then
 fi
 if (( INSTALL_MININDN && ! CHECK_DEPENDENCIES )) && [[ "$INSTALL_DEPENDENCIES" != 0 ]]; then
   INSTALL_MININDN_PACKAGES=1
-fi
-if (( INSTALL_YOLO_MININDN )); then
-  INSTALL_NFD_NLSR_PACKAGES=1
 fi
 
 run() {
@@ -2485,52 +2453,23 @@ install_common_system_packages() {
         packages+=(mininet)
       fi
     fi
-    if [[ "$INSTALL_YOLO_MININDN" == "1" ]]; then
-      packages+=(libbz2-dev)
-    fi
     if [[ "$INSTALL_NFD_NLSR_PACKAGES" == "1" ]]; then
       packages+=(
         libsystemd-dev libcap-dev libprotobuf-dev protobuf-compiler
         libsqlite3-dev libpcap-dev libsodium-dev
       )
     fi
-    local missing=() package state apt_simulation
+    local missing=() package state
     for package in "${packages[@]}"; do
       state="$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || true)"
       [[ "$state" == 'install ok installed' ]] || missing+=("$package")
     done
     if ((${#missing[@]})); then
-      if (( INSTALL_YOLO_MININDN )); then
-        local -a newly_installed=() planned=()
-        local -A seen_packages=()
-        sudo_run apt-get update
-        echo "==> Simulating APT so uninstall can track this profile's complete new package closure"
-        if [[ "$EUID" -eq 0 ]]; then
-          apt_simulation="$(apt-get -s install --no-install-recommends --no-upgrade -y "${missing[@]}")"
-        else
-          apt_simulation="$(sudo -n apt-get -s install --no-install-recommends --no-upgrade -y "${missing[@]}")"
-        fi
-        mapfile -t planned < <(printf '%s\n' "$apt_simulation" | /usr/bin/awk '$1 == "Inst" {print $2}')
-        for package in "${missing[@]}" "${planned[@]}"; do
-          state="$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || true)"
-          if [[ "$state" != 'install ok installed' && -z "${seen_packages[$package]+present}" ]]; then
-            newly_installed+=("$package")
-            seen_packages["$package"]=1
-          fi
-        done
-        if ((${#newly_installed[@]})); then
-          manifest_tool --privileged record-apt \
-            --manifest "$INSTALL_MANIFEST" --packages "${newly_installed[@]}"
-        fi
-        sudo_run env DEBIAN_FRONTEND=noninteractive apt-get install \
-          --no-install-recommends --no-upgrade -y "${missing[@]}"
-      else
-        manifest_tool --privileged record-apt \
-          --manifest "$INSTALL_MANIFEST" --packages "${missing[@]}"
-        sudo_run apt-get update
-        sudo_run env DEBIAN_FRONTEND=noninteractive apt-get install \
-          --no-install-recommends -y "${missing[@]}"
-      fi
+      manifest_tool --privileged record-apt \
+        --manifest "$INSTALL_MANIFEST" --packages "${missing[@]}"
+      sudo_run apt-get update
+      sudo_run env DEBIAN_FRONTEND=noninteractive apt-get install \
+        --no-install-recommends -y "${missing[@]}"
     fi
     select_global_boost || {
       echo "No compatible Boost pair found after OS package installation" >&2
@@ -2899,60 +2838,6 @@ preserve_existing_stage_targets() {
   done < <(find "$staged_root" \( -type f -o -type l \) -print0)
 }
 
-build_fixed_minindn_waf_dependency() {
-  local name="$1" url="$2" commit="$3"
-  shift 3
-  local -a required=("$@")
-  local bin missing=0 dir build_out stage_root
-  local -a waf_env
-
-  for bin in "${required[@]}"; do
-    if [[ "$bin" == pkg:* ]]; then
-      if ! env -u PKG_CONFIG_LIBDIR PKG_CONFIG_PATH="$GLOBAL_PKG_CONFIG_PATH" \
-          "$PKG_CONFIG_BIN" --exists "${bin#pkg:}"; then
-        missing=1
-      fi
-    elif ! PATH="$SYSTEM_PATH:/usr/local/bin" command -v "$bin" >/dev/null; then
-      missing=1
-    fi
-  done
-  if (( ! missing )); then
-    echo "==> Reusing installed Mini-NDN prerequisite(s): ${required[*]}"
-    return 0
-  fi
-
-  dir="$(ensure_fixed_source_tree "$name" "$url" "$commit" | tail -n 1)"
-  build_out="$BUILD_DIR/waf-dependencies/$name"
-  stage_root="$build_out/install-stage"
-  mkdir -p -- "$build_out"
-  "$PYTHON_BIN" "$BUILD_STORAGE" stage --build-dir "$build_out" retire
-  waf_env=(
-    env -u PKG_CONFIG_LIBDIR -u CXXFLAGS -u CFLAGS -u CPPFLAGS -u LDFLAGS
-    -u LD_LIBRARY_PATH -u LIBRARY_PATH -u CPATH -u C_INCLUDE_PATH
-    -u CPLUS_INCLUDE_PATH -u BOOST_ROOT -u BOOST_INCLUDEDIR -u BOOST_LIBRARYDIR
-    PATH="$SYSTEM_PATH:/usr/local/bin" PKGCONFIG="$PKG_CONFIG_BIN"
-    PKG_CONFIG_PATH="$GLOBAL_PKG_CONFIG_PATH"
-    CC=/usr/bin/gcc-10 CXX=/usr/bin/g++-10 LD=/usr/bin/ld AR=/usr/bin/ar
-    AS=/usr/bin/as RANLIB=/usr/bin/ranlib NM=/usr/bin/nm STRIP=/usr/bin/strip
-  )
-  echo "==> Building pinned Mini-NDN prerequisite $name in $build_out"
-  (
-    cd "$dir"
-    build_and_stage_waf_dependency "$dir" "$build_out" "$name" "${waf_env[@]}"
-  )
-  preserve_existing_stage_targets "$stage_root/usr/local"
-  install_manifest_tree "$stage_root/usr/local" "$GLOBAL_DEPENDENCY_PREFIX" \
-    "minindn:$name"
-  if [[ -n "$(git -C "$dir" status --porcelain --untracked-files=all)" ]]; then
-    echo "Pinned source tree is not clean after its out-of-tree build: $dir" >&2
-    return 1
-  fi
-  sudo_run ldconfig
-  "$PYTHON_BIN" "$BUILD_STORAGE" verify-install --build-dir "$build_out" \
-    --prefix "$GLOBAL_DEPENDENCY_PREFIX"
-  "$PYTHON_BIN" "$BUILD_STORAGE" stage --build-dir "$build_out" retire
-}
-
 build_fixed_minindn_infoedit() {
   local dir stage_root
   if PATH="$SYSTEM_PATH:/usr/local/bin" command -v infoedit >/dev/null &&
@@ -3003,50 +2888,6 @@ check_minindn_ndn_base() {
     echo "Mini-NDN v0.7.0 profile is pinned for ndn-cxx 0.9.0; found '$cxx_version'. Existing ndn-cxx left untouched." >&2
     return 1
   }
-}
-
-ensure_minindn_boost_iostreams() {
-  local version="$BOOST_VERSION_STRING" sha soname dir lib build archive
-  soname="libboost_iostreams.so.$version"
-  for dir in "$BOOST_LIBRARY_DIR" "$GLOBAL_LIBRARY_DIR"; do
-    lib="$dir/libboost_iostreams.so"
-    if [[ -e "$lib" || -L "$lib" || -e "$dir/$soname" || -L "$dir/$soname" ]]; then
-      [[ -e "$lib" && -e "$dir/$soname" ]] &&
-        readelf -d "$dir/$soname" 2>/dev/null | grep -Fq "Library soname: [$soname]" || return 1
-      echo "==> Reusing Boost $version iostreams from $dir"
-      return 0
-    fi
-  done
-  # A source archive pin is needed only when the matching installed library
-  # is absent. System Boost (including 1.90) remains owned by its OS profile.
-  case "$version" in
-    1.71.0) sha=d73a8da01e8bf8c7eda40b4c84915071a8c8a0df4a6734537ddde4a8580524ee ;;
-    1.85.0) sha=7009fe1faa1697476bdc7027703a2badb84e849b7b0baad5086b087b971f8617 ;;
-    *)
-      echo "No pinned Boost $version archive; refusing to mix Boost versions" >&2
-      return 1
-      ;;
-  esac
-  build="$(mktemp -d "$BUILD_DIR/boost-iostreams-$version.XXXXXXXX")"
-  archive="$build/boost_${version//./_}.tar.bz2"
-  mkdir -p "$build/source" "$build/stage" "$build/install/usr/local/lib"
-  run curl --fail --location --retry 3 --output "$archive" \
-    "https://archives.boost.io/release/$version/source/${archive##*/}"
-  printf '%s  %s\n' "$sha" "$archive" | sha256sum --check --status || return 1
-  run tar -xjf "$archive" --strip-components=1 --no-same-owner --no-same-permissions -C "$build/source"
-  (
-    cd "$build/source"
-    run env CC=/usr/bin/gcc-10 CXX=/usr/bin/g++-10 ./bootstrap.sh --with-libraries=iostreams
-    run_bounded ./b2 --build-dir="$build/build" --stagedir="$build/stage" --with-iostreams \
-      toolset=gcc link=shared runtime-link=shared threading=multi --layout=system "-j$JOBS" stage
-  )
-  lib="$build/stage/lib/$soname"
-  readelf -d "$lib" 2>/dev/null | grep -Fq "Library soname: [$soname]" || return 1
-  install -m 0755 "$lib" "$build/install/usr/local/lib/$soname"
-  ln -s "$soname" "$build/install/usr/local/lib/libboost_iostreams.so"
-  install_manifest_tree "$build/install/usr/local" "$GLOBAL_DEPENDENCY_PREFIX" "boost-iostreams:$version"
-  sudo_run /sbin/ldconfig
-  rm -rf -- "$build"
 }
 
 selected_python_ndn_version() {
@@ -3209,346 +3050,6 @@ PY
   install_manifest_tree "$stage_root/usr/local" "$GLOBAL_DEPENDENCY_PREFIX" minindn-runtime
   check_minindn_runtime
 )
-
-install_yolo_minindn_profile() {
-  local python_tag torch_version torchvision_version onnxruntime_python_version
-  local yolo_prefix stage_root mini_site yolo_site yolo_stage model_stage profile_stage yolo_examples
-  local -a pip_env pip_bootstrap_env=()
-
-  case "$("$PYTHON_BIN" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')" in
-    3.8)
-      python_tag=python3.8
-      torch_version=2.4.1+cpu
-      torchvision_version=0.19.1+cpu
-      onnxruntime_python_version=1.18.0
-      ;;
-    3.14)
-      python_tag=python3.14
-      torch_version=2.14.0+cpu
-      torchvision_version=0.29.0+cpu
-      onnxruntime_python_version=1.26.0
-      ;;
-    *)
-      echo "--with-yolo-minindn has pinned CPU wheels for Python 3.8 or 3.14, not $PYTHON_BIN" >&2
-      return 2
-      ;;
-  esac
-
-  # The legacy YOLO launcher runs NLSR and ndnping. Native Qwen and YOLO
-  # install exact routes through NFD and share the smaller runtime.
-  ensure_minindn_boost_iostreams
-  build_fixed_minindn_waf_dependency PSync "$MININDN_PSYNC_URL" \
-    "$MININDN_PSYNC_COMMIT" 'pkg:PSync >= 0.5.0'
-  build_fixed_minindn_waf_dependency NLSR "$MININDN_NLSR_URL" "$MININDN_NLSR_COMMIT" nlsr
-  build_fixed_minindn_waf_dependency ndn-tools "$MININDN_TOOLS_URL" \
-    "$MININDN_TOOLS_COMMIT" ndnping ndnpingserver
-  build_fixed_minindn_waf_dependency ndn-traffic-generator "$MININDN_TRAFFIC_URL" \
-    "$MININDN_TRAFFIC_COMMIT" ndn-traffic-client
-
-  mkdir -p -- "$BUILD_DIR/install-staging"
-  stage_root="$(mktemp -d "$BUILD_DIR/install-staging/yolo-minindn.XXXXXXXX")"
-  mini_site="$(minindn_python_site)"
-  yolo_prefix="torch-${torch_version//+/-}-ultralytics-$YOLO_ULTRALYTICS_VERSION"
-  yolo_site="$GLOBAL_LIBRARY_DIR/ndnsf/yolo-minindn/$python_tag/$yolo_prefix/site-packages"
-  yolo_stage="$stage_root/usr/local/${yolo_site#/usr/local/}"
-  mkdir -p -- "$yolo_stage"
-  prepare_installer_pip "$stage_root/pip"
-  pip_env=(env -u PYTHONPATH -u PYTHONHOME PYTHONNOUSERSITE=1 "${pip_bootstrap_env[@]}")
-
-  echo "==> Installing pinned CPU-only PyTorch and Ultralytics Python packages"
-  run "${pip_env[@]}" "$PYTHON_BIN" -m pip --isolated install \
-    --no-cache-dir --no-compile --only-binary=:all: --ignore-installed \
-    --index-url https://download.pytorch.org/whl/cpu \
-    --extra-index-url https://pypi.org/simple --target "$yolo_stage" \
-    "torch==$torch_version" "torchvision==$torchvision_version" \
-    "ultralytics==$YOLO_ULTRALYTICS_VERSION" \
-    "lap==0.5.12" \
-    "onnxruntime==$onnxruntime_python_version"
-
-  model_stage="$stage_root/usr/local/share/ndnsf/models/yolo26n.pt"
-  profile_stage="$stage_root/usr/local/share/ndnsf/yolo-minindn"
-  yolo_examples="$ROOT/examples/python/NDNSF-DistributedInference/yolo_split"
-  mkdir -p -- "$(dirname -- "$model_stage")" "$profile_stage/experiments" "$profile_stage/actors"
-  install -m 0644 "$ROOT/Experiments/NDNSF_DI_YoloSplit_Minindn.py" \
-    "$ROOT/Experiments/NDNSF_NewAPI_Minindn_Perf.py" "$profile_stage/experiments/"
-  install -m 0644 "$yolo_examples"/{controller,provider,split_model,user,yolo_split_lib}.py \
-    "$profile_stage/actors/"
-  run curl --fail --location --retry 3 --output "$stage_root/yolo26n.pt.download" \
-    "$YOLO_MODEL_URL"
-  printf '%s  %s\n' "$YOLO_MODEL_SHA256" "$stage_root/yolo26n.pt.download" |
-    sha256sum --check --status
-  install -m 0644 "$stage_root/yolo26n.pt.download" "$model_stage"
-  printf '%s\n' "$PYTHON_BIN" > "$profile_stage/python-executable"
-  printf '%s\n' "$RUNTIME_LIBRARY_DIR" > "$profile_stage/native-library-dir"
-  printf '%s\n' "$mini_site" "$yolo_site" \
-    > "$stage_root/usr/local/share/ndnsf/yolo-minindn/python-site-paths"
-  printf '%s\n' "$YOLO_MODEL_SHA256" \
-    > "$stage_root/usr/local/share/ndnsf/yolo-minindn/yolo26n.sha256"
-
-  mkdir -p -- "$stage_root/usr/local/bin"
-  cat > "$stage_root/usr/local/bin/ndnsf-yolo-minindn" <<'LAUNCHER'
-#!/usr/bin/env bash
-set -euo pipefail
-
-if [[ ${1:-} == --help && $# -eq 1 ]]; then
-  echo 'Usage: ndnsf-yolo-minindn [--preflight-only]'
-  exit 0
-fi
-preflight_only=0
-if [[ ${1:-} == --preflight-only && $# -eq 1 ]]; then
-  preflight_only=1
-elif (($#)); then
-  echo 'Usage: ndnsf-yolo-minindn [--preflight-only]' >&2
-  exit 2
-fi
-if (( EUID != 0 && ! preflight_only )); then
-  command -v sudo >/dev/null 2>&1 || { echo 'Mini-NDN needs root; sudo is unavailable' >&2; exit 1; }
-  exec sudo -- "$0" "$@"
-fi
-prefix="$(dirname -- "$(dirname -- "$(realpath -e -- "$0")")")"
-state_dir="$prefix/share/ndnsf/yolo-minindn"
-model="$prefix/share/ndnsf/models/yolo26n.pt"
-for input in python-executable native-library-dir python-site-paths yolo26n.sha256 \
-  experiments/{NDNSF_DI_YoloSplit_Minindn,NDNSF_NewAPI_Minindn_Perf}.py \
-  actors/{controller,provider,split_model,user,yolo_split_lib}.py; do
-  [[ -f "$state_dir/$input" && -r "$state_dir/$input" ]] || {
-    echo "Missing Mini-NDN/YOLO input: $state_dir/$input" >&2
-    exit 1
-  }
-done
-python="$(<"$state_dir/python-executable")"
-native_lib="$(<"$state_dir/native-library-dir")"
-[[ -x "$python" && -r "$native_lib/libndnsf-distributed-inference.so" ]] || {
-  echo "Mini-NDN/YOLO runtime missing: $python or $native_lib/libndnsf-distributed-inference.so" >&2
-  exit 1
-}
-[[ -f "$model" ]] || { echo "Cached YOLO model is missing: $model" >&2; exit 1; }
-printf '%s  %s\n' "$(<"$state_dir/yolo26n.sha256")" "$model" | sha256sum --check --status || {
-  echo 'Cached YOLO model failed SHA-256 verification' >&2
-  exit 1
-}
-mapfile -t python_sites < "$state_dir/python-site-paths"
-[[ ${#python_sites[@]} -eq 2 && -d "${python_sites[0]}" && -d "${python_sites[1]}" ]] || {
-  echo 'Mini-NDN/YOLO Python package paths are missing' >&2
-  exit 1
-}
-
-# Report which native binding and DI package the profile actually resolves, and their digests. The
-# preflight otherwise proves only that files exist and the model hashes, which is not enough to say what will
-# run: a stale binding or a source-tree copy resolves just as successfully.
-report_runtime_identity() {
-  local py="$1"
-  local native_dir="${!#}"
-  local sites=("${@:2:$#-2}")
-  local identity_status=0
-  PYTHONPATH="$(IFS=:; echo "${sites[*]}")" "$py" - <<'IDENTITY' || identity_status=$?
-import hashlib, importlib, pathlib, sys
-def digest(path):
-    return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
-for module in ('ndnsf', 'ndnsf_distributed_inference'):
-    try:
-        loaded = importlib.import_module(module)
-    except Exception as exc:
-        print(f'YOLO_MININDN_PACKAGE {module} unavailable={type(exc).__name__}')
-        continue
-    where = pathlib.Path(loaded.__file__).resolve()
-    print(f'YOLO_MININDN_PACKAGE {module} path={where}')
-    binding = sorted(where.parent.glob('_ndnsf*.so'))
-    for item in binding:
-        print(f'YOLO_MININDN_BINDING {item} sha256={digest(item)}')
-IDENTITY
-  local library="$native_dir/libndnsf-distributed-inference.so"
-  if [[ -f "$library" ]]; then
-    printf 'YOLO_MININDN_NATIVE_LIBRARY %s sha256=%s\n' \
-      "$library" "$(sha256sum -- "$library" | cut -d' ' -f1)"
-  else
-    printf 'YOLO_MININDN_NATIVE_LIBRARY %s unavailable\n' "$library"
-    identity_status=1
-  fi
-  return "$identity_status"
-}
-
-if (( preflight_only )); then
-  # The report decides the preflight: an unresolvable binding, a package that is not importable, or a missing
-  # native library must fail here rather than be printed beside an OK line.
-  if ! report_runtime_identity "$python" "${python_sites[@]}" "$native_lib"; then
-    echo 'YOLO_MININDN_RUNTIME_IDENTITY_UNAVAILABLE' >&2
-    exit 1
-  fi
-  echo 'YOLO_MININDN_INSTALLED_INPUTS_OK'
-  exit 0
-fi
-
-run_root="$(realpath -e -- "${NDNSF_YOLO_RUN_ROOT:-${TMPDIR:-/tmp}}")"
-case "$(stat -f -c %T -- "$run_root")" in
-  tmpfs|ramfs) echo 'Mini-NDN/YOLO requires disk-backed run storage' >&2; exit 2 ;;
-esac
-run_dir="$(mktemp -d "$run_root/ndnsf-yolo-run.XXXXXXXX")"
-model_cwd="$run_dir/model-cache"
-mkdir -p -- "$model_cwd" "$run_dir/tmp" "$run_dir/matplotlib" "$run_dir/torch"
-ln -s -- "$model" "$model_cwd/yolo26n.pt"
-
-export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-export NDNSF_YOLO_PROFILE_DIR="$state_dir" NDNSF_YOLO_NATIVE_LIB="$native_lib"
-export NDNSF_YOLO_MODEL="$model"
-export NDNSF_YOLO_RUN_DIR="$run_dir"
-export NDNSF_YOLO_MODEL_CWD="$model_cwd"
-export NDNSF_MININDN_SITE="${python_sites[0]}"
-export NDNSF_YOLO_SITE="${python_sites[1]}"
-export PYTHONPATH="${python_sites[0]}:${python_sites[1]}"
-export PYTHONNOUSERSITE=1 PYTHONPYCACHEPREFIX="$run_dir/pycache"
-export TMPDIR="$run_dir/tmp" MPLCONFIGDIR="$run_dir/matplotlib"
-export TORCH_HOME="$run_dir/torch" YOLO_CONFIG_DIR="$run_dir/ultralytics-config"
-unset DISPLAY GST_PLUGIN_PATH PYTHONHOME SUDO_USER LD_PRELOAD
-export LD_LIBRARY_PATH="$native_lib"
-cd -- "$run_dir"
-
-set -o pipefail
-"$python" - 2>&1 <<'PY' | tee "$run_dir/launcher.log"
-import os
-from pathlib import Path
-import sys
-import subprocess
-
-profile_dir = Path(os.environ['NDNSF_YOLO_PROFILE_DIR'])
-run_dir = Path(os.environ['NDNSF_YOLO_RUN_DIR']).resolve()
-model = Path(os.environ['NDNSF_YOLO_MODEL']).resolve()
-model_cwd = Path(os.environ['NDNSF_YOLO_MODEL_CWD']).resolve()
-mini_site = os.environ['NDNSF_MININDN_SITE']
-yolo_site = os.environ['NDNSF_YOLO_SITE']
-py_dir = profile_dir / 'actors'
-python_path = ':'.join((
-    mini_site,
-    yolo_site,
-    str(py_dir),
-    '/usr/lib/python3/dist-packages',
-))
-os.environ['PYTHONPATH'] = python_path
-sys.path.insert(0, str(profile_dir / 'experiments'))
-
-import NDNSF_DI_YoloSplit_Minindn as experiment
-import minindn.minindn as minindn_impl
-
-two_node_topology = run_dir / 'minindn-two-node.conf'
-two_node_topology.write_text(
-    '[nodes]\nucla:\nwustl:\n\n'
-    '[links]\nucla:wustl delay=1ms bw=1000\n',
-    encoding='utf-8',
-)
-experiment.TOPO = two_node_topology
-experiment.PY_DIR = py_dir
-experiment.OUT = run_dir / 'experiment'
-experiment.ARTIFACT_CACHE_ROOT = run_dir / 'artifacts'
-experiment.CONFIG = experiment.OUT / 'yolo_policy.yaml'
-experiment.GEN_POLICY = str(run_dir / 'generated-policy')
-
-# The existing two-stage harness normally uses a third host for controller and
-# user roles. Co-locate those roles with Stage 0 so this launcher really creates
-# only two Mininet hosts while retaining the unmodified experiment code.
-mininet_getitem = minindn_impl.Mininet.__getitem__
-def two_node_getitem(net, name):
-    return mininet_getitem(net, 'ucla' if name == 'memphis' else name)
-minindn_impl.Mininet.__getitem__ = two_node_getitem
-
-minindn_init = experiment.Minindn.__init__
-def verify_two_node_topology(self, *args, **kwargs):
-    minindn_init(self, *args, **kwargs)
-    names = sorted(node.name for node in self.net.hosts)
-    if names != ['ucla', 'wustl']:
-        raise RuntimeError(f'expected exactly two Mini-NDN hosts, found {names}')
-    print(f'MININDN_TWO_NODE_TOPOLOGY_OK nodes={names}', flush=True)
-experiment.Minindn.__init__ = verify_two_node_topology
-
-def isolated_python_path():
-    return python_path
-
-def isolated_python_cmd(script, argv):
-    args = ' '.join([experiment.perf.shell_quote(str(py_dir / script))] +
-                    [experiment.perf.shell_quote(str(arg)) for arg in argv])
-    return (f'cd {experiment.perf.shell_quote(str(model_cwd))} && '
-            f'exec {experiment.perf.shell_quote(sys.executable)} {args}')
-
-def generate_cached_policy():
-    experiment.OUT.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, PYTHONPATH=python_path)
-    subprocess.run([
-        sys.executable,
-        str(py_dir / 'split_model.py'),
-        '--model', str(model),
-        '--input-size', '32',
-        '--auto-split',
-        '--out-dir', str(experiment.OUT / 'model'),
-        '--policy', str(experiment.CONFIG),
-        # Pin the file anchor up front. Without it the generated schema falls back to
-        # `trust-anchor { type any }`, which the runtime rejects before the controller can start.
-        '--trust-anchor-file', str(experiment.OUT / 'security' / 'di-root.cert'),
-    ], cwd=str(run_dir), env=env, check=True)
-
-experiment.build_python_path = isolated_python_path
-experiment.python_cmd = isolated_python_cmd
-experiment.generate_auto_split_policy = generate_cached_policy
-
-app_env = experiment.perf.app_env
-def installed_app_env(*args):
-    environment = app_env(*args)
-    environment['LD_LIBRARY_PATH'] = os.environ['NDNSF_YOLO_NATIVE_LIB']
-    return environment
-experiment.perf.app_env = installed_app_env
-
-# The stock cleanUp calls host-level `nfd-stop` before `mn --clean`. The
-# experiment owns this topology; ndn.stop() tears down its exact network.
-experiment.Minindn.cleanUp = staticmethod(lambda: None)
-parse_args = experiment.Minindn.parseArgs
-def isolated_minindn_args(parent):
-    parser = parse_args(parent)
-    parser.set_defaults(workDir=str(run_dir / 'minindn-work'), resultDir=None)
-    return parser
-experiment.Minindn.parseArgs = staticmethod(isolated_minindn_args)
-
-print(f'YOLO_MININDN_RUN_DIR={run_dir}', flush=True)
-print('YOLO_MININDN_HOST_LAYOUT=ucla(controller,user,stage0),wustl(stage1)', flush=True)
-experiment.main()
-PY
-LAUNCHER
-  chmod 0755 "$stage_root/usr/local/bin/ndnsf-yolo-minindn"
-
-  echo '==> Installing YOLO CPU packages, model cache, and launcher'
-  preserve_existing_stage_targets "$stage_root/usr/local"
-  install_manifest_tree "$stage_root/usr/local" "$GLOBAL_DEPENDENCY_PREFIX" \
-    yolo-minindn-runtime
-  run env -u PYTHONHOME PYTHONNOUSERSITE=1 PYTHONPATH="$mini_site:$yolo_site" \
-    MPLCONFIGDIR="$TMPDIR/matplotlib" YOLO_CONFIG_DIR="$TMPDIR/ultralytics" \
-    "$PYTHON_BIN" - "$YOLO_ULTRALYTICS_VERSION" "$torch_version" \
-    "$torchvision_version" "$onnxruntime_python_version" <<'PY'
-import importlib.metadata
-import lap
-import onnxruntime
-import torch
-import torchvision
-import ultralytics
-from minindn.minindn import Minindn
-from minindn.helpers.ndn_routing_helper import NdnRoutingHelper
-import mininet
-import igraph
-from ndn.encoding import Name, parse_data
-
-expected_ultralytics, expected_torch, expected_torchvision, expected_onnxruntime = __import__('sys').argv[1:]
-assert importlib.metadata.version('ultralytics') == expected_ultralytics
-assert onnxruntime.__version__ == expected_onnxruntime, onnxruntime.__version__
-assert 'CPUExecutionProvider' in onnxruntime.get_available_providers()
-assert torch.__version__ == expected_torch, torch.__version__
-assert torchvision.__version__ == expected_torchvision, torchvision.__version__
-assert torch.version.cuda is None, torch.version.cuda
-assert Minindn and NdnRoutingHelper and mininet and igraph and ultralytics and lap
-assert Name and parse_data
-print('MININDN_YOLO_PYTHON_IMPORTS_OK')
-PY
-  printf '%s  %s\n' "$YOLO_MODEL_SHA256" \
-    "$GLOBAL_DEPENDENCY_PREFIX/share/ndnsf/models/yolo26n.pt" | sha256sum --check --status
-  sudo_run ldconfig
-  rm -rf -- "$stage_root"
-  echo '==> Mini-NDN/YOLO profile installed; start a real two-stage run with ndnsf-yolo-minindn'
-}
 
 build_cmake_dependency() {
   local name="$1"
@@ -3995,23 +3496,6 @@ if (( PLAN_ONLY )); then
     echo "  infoedit: $MININDN_INFOEDIT_URL @ $MININDN_INFOEDIT_COMMIT"
     echo '  NFD, ndn-cxx, and ndnsec are reused, never rebuilt by this profile.'
   fi
-  if (( INSTALL_YOLO_MININDN )); then
-    echo "  PSync: $MININDN_PSYNC_URL @ $MININDN_PSYNC_COMMIT"
-    echo "  NLSR: $MININDN_NLSR_URL @ $MININDN_NLSR_COMMIT"
-    echo "  ndn-tools: $MININDN_TOOLS_URL @ $MININDN_TOOLS_COMMIT"
-    echo "  Traffic generator: $MININDN_TRAFFIC_URL @ $MININDN_TRAFFIC_COMMIT"
-    echo '  NDN source-build APT packages: libsystemd-dev libcap-dev libprotobuf-dev protobuf-compiler libsqlite3-dev libpcap-dev libsodium-dev.'
-    python_minor="$("$PYTHON_BIN" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
-    case "$python_minor" in
-      3.8) torch_plan='2.4.1+cpu / torchvision 0.19.1+cpu' ;;
-      3.14) torch_plan='2.14.0+cpu / torchvision 0.29.0+cpu' ;;
-      *) torch_plan="unsupported Python $python_minor" ;;
-    esac
-    echo "  Python: $torch_plan; Ultralytics=$YOLO_ULTRALYTICS_VERSION."
-    echo "  Model: yolo26n.pt SHA256=$YOLO_MODEL_SHA256."
-    echo '  Launcher: ndnsf-yolo-minindn; run-specific outputs and logs go under disk-backed scratch.'
-    echo '  Inference topology: exactly two Mini-NDN hosts; controller/user share ucla with stage 0, and stage 1 runs on wustl.'
-  fi
   if (( QWEN_MININDN )); then
     echo 'Qwen MiniNDN: verify the shared runtime, then install and check the native examples and fixtures.'
     echo 'Models are separate inputs: no download, export, quantization, or inference is performed.'
@@ -4137,10 +3621,6 @@ if (( INSTALL_MININDN )); then
   fi
 fi
 
-if (( INSTALL_YOLO_MININDN )); then
-  install_yolo_minindn_profile
-fi
-
 if (( DEPS_ONLY )); then
   echo '==> External dependency stage complete; NDNSF build/install not run'
   release_default_sdk_scratch
@@ -4230,18 +3710,13 @@ export NDNSF_GLOBAL_NATIVE_DIGESTS
 unset NDNSF_RUNTIME_RPATH NDNSF_NDN_SVS_SOURCE_TREE NDNSF_NDN_SVS_BUILD_TREE
 # Resolve repository-owned packages together so pip cannot substitute an
 # index copy of ndnsf or of a split DI owner package.
-python_adapter_packages=()
-if (( INSTALL_YOLO_MININDN )); then
-  python_adapter_packages+=("$ROOT/NDNSF-DistributedInference/packaging/python/adapters/onnx")
-fi
 pip_install "$ROOT/pythonWrapper" "$ROOT/NDNSF-DistributedRepo/pythonWrapper" \
   "$ROOT/NDNSF-DistributedInference/packaging/python/core" \
   "$ROOT/NDNSF-DistributedInference/packaging/python/sdk" \
   "$ROOT/NDNSF-DistributedInference/packaging/python/planner" \
   "$ROOT/NDNSF-DistributedInference/packaging/python/app" \
   "$ROOT/NDNSF-DistributedInference/packaging/python/ops" \
-  "$ROOT/NDNSF-DistributedInference/packaging/python/compat" \
-  "${python_adapter_packages[@]}"
+  "$ROOT/NDNSF-DistributedInference/packaging/python/compat"
 
 echo "==> Running Python import smoke checks"
 run env -u PYTHONPATH -u PYTHONHOME -u LD_LIBRARY_PATH PYTHONNOUSERSITE=1 \
