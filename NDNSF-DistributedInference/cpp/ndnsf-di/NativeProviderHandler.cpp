@@ -5768,7 +5768,7 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
         coordinatorConfig.samplingRepetitionPenalty =
           authenticatedGeneration.samplingRepetitionPenalty;
         coordinatorConfig.samplingSeed = authenticatedGeneration.samplingSeed;
-        if (selectionProjection->assemblyContract().backend == GGUF_STRATA_CUDA_BACKEND) {
+        if (selectionProjection->assemblyContract().backendAbi == GGUF_STRATA_WHOLE_ABI) {
           const auto& ports = selectionProjection->assemblyContract().expectedOutputs;
           const auto logits = std::find_if(ports.begin(), ports.end(), [](const auto& port) {
             return port.name == "logits" && port.dtype == "float32" && port.shape.size() == 3;

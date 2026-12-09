@@ -9,11 +9,15 @@
 #include <thread>
 #include <atomic>
 #include <csignal>
+#include <cstddef>
 #include <fcntl.h>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <variant>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -160,7 +164,86 @@ parseMoeCacheCpuSharePct(const std::string& text)
   return value;
 }
 
+constexpr std::size_t GGUF_STRATA_STAGE_MAX_LINE_BYTES = 64 * 1024;
+constexpr std::uint32_t GGUF_STRATA_STAGE_MAX_REPLY_ELEMENTS = 1U << 26;
+
+std::uint64_t
+nextGgufChildIdentity()
+{
+  static std::atomic<std::uint64_t> sequence{0};
+  return sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+std::vector<std::string_view>
+splitAsciiFields(std::string_view line)
+{
+  std::vector<std::string_view> fields;
+  std::size_t index = 0;
+  while (index < line.size()) {
+    while (index < line.size() &&
+           (line[index] == ' ' || line[index] == '\t')) {
+      ++index;
+    }
+    if (index == line.size())
+      break;
+    const auto begin = index;
+    while (index < line.size() && line[index] != ' ' && line[index] != '\t')
+      ++index;
+    fields.push_back(line.substr(begin, index - begin));
+    if (fields.size() > 8)
+      break;
+  }
+  return fields;
+}
+
+bool
+parseStageU32(std::string_view text, std::uint32_t& value)
+{
+  if (text.empty() || text.size() > 10)
+    return false;
+  value = 0;
+  const auto result =
+    std::from_chars(text.data(), text.data() + text.size(), value);
+  return result.ec == std::errc{} &&
+    result.ptr == text.data() + text.size();
+}
+
+bool
+validStrataStageProtocol(const GgufStrataStageProtocol& protocol)
+{
+  if (protocol.contextTokens == 0 || protocol.totalLayers == 0 ||
+      protocol.layers.begin >= protocol.layers.end ||
+      protocol.layers.end > protocol.totalLayers ||
+      protocol.vocabularySize == 0 || protocol.prefillWidth == 0 ||
+      protocol.verifyWidth == 0 || protocol.maxPrefillChunk == 0 ||
+      protocol.maxPrefillChunk > protocol.contextTokens ||
+      protocol.vocabularySize > GGUF_STRATA_STAGE_MAX_REPLY_ELEMENTS ||
+      protocol.verifyWidth > GGUF_STRATA_STAGE_MAX_REPLY_ELEMENTS) {
+    return false;
+  }
+  const auto prefillElements =
+    static_cast<std::uint64_t>(protocol.maxPrefillChunk) *
+    protocol.prefillWidth;
+  return prefillElements <= GGUF_STRATA_STAGE_MAX_REPLY_ELEMENTS;
+}
+
 } // namespace
+
+GgufStrataStageProtocol::GgufStrataStageProtocol(
+  std::uint32_t contextTokensValue, std::uint32_t timeoutMsValue,
+  GgufServeStageRange layersValue, std::uint32_t totalLayersValue,
+  std::uint32_t vocabularySizeValue, std::uint32_t prefillWidthValue,
+  std::uint32_t verifyWidthValue, std::uint32_t maxPrefillChunkValue)
+  : contextTokens(contextTokensValue)
+  , timeoutMs(timeoutMsValue)
+  , layers(layersValue)
+  , totalLayers(totalLayersValue)
+  , vocabularySize(vocabularySizeValue)
+  , prefillWidth(prefillWidthValue)
+  , verifyWidth(verifyWidthValue)
+  , maxPrefillChunk(maxPrefillChunkValue)
+{
+}
 
 GgufFileIdentity
 nativeGgufFileIdentity(const std::filesystem::path& path)
@@ -281,8 +364,183 @@ struct GgufServeBackend::Process
   bool receivesResidual = false;
   bool reportResidentDeviceMemory = false;
   std::atomic<std::uint64_t> residentDeviceMemoryMb{0};
+  bool stage = false;
+  GgufStrataStageProtocol stageProtocol;
+  std::uint64_t stagePosition = 0;
   std::mutex mutex;
+
+  [[noreturn]] void
+  failStage(const char* code)
+  {
+    failed = true;
+    throw std::runtime_error(code);
+  }
+
+  void
+  launch(const std::vector<std::string>& argv,
+              const std::vector<std::string>& environment);
+
+  void
+  readStageReady();
+
+  void
+  writeStage(std::string_view data);
+
+  std::string
+  readStageLine();
+
+  std::uint32_t
+  readStageU32();
+
+  std::vector<float>
+  readStageFloats(std::uint32_t count);
 };
+
+void
+GgufServeBackend::Process::launch(
+  const std::vector<std::string>& argv,
+  const std::vector<std::string>& environment)
+{
+  std::vector<char*> childArgv;
+  childArgv.reserve(argv.size() + 1);
+  for (const auto& argument : argv)
+    childArgv.push_back(const_cast<char*>(argument.c_str()));
+  childArgv.push_back(nullptr);
+  std::vector<char*> childEnv;
+  childEnv.reserve(environment.size() + 1);
+  for (const auto& field : environment)
+    childEnv.push_back(const_cast<char*>(field.c_str()));
+  childEnv.push_back(nullptr);
+
+  int inputPipe[2] = {-1, -1};
+  int outputPipe[2] = {-1, -1};
+  if (pipe2(inputPipe, O_CLOEXEC) != 0)
+    throw std::runtime_error("GGUF_SERVE_PIPE");
+  if (pipe2(outputPipe, O_CLOEXEC) != 0) {
+    close(inputPipe[0]);
+    close(inputPipe[1]);
+    throw std::runtime_error("GGUF_SERVE_PIPE");
+  }
+  const auto child = fork();
+  if (child < 0) {
+    close(inputPipe[0]);
+    close(inputPipe[1]);
+    close(outputPipe[0]);
+    close(outputPipe[1]);
+    throw std::runtime_error("GGUF_SERVE_FORK");
+  }
+  if (child == 0) {
+    if (dup2(inputPipe[0], STDIN_FILENO) < 0 ||
+        dup2(outputPipe[1], STDOUT_FILENO) < 0) {
+      _exit(127);
+    }
+    if (inputPipe[0] != STDIN_FILENO && inputPipe[0] != STDOUT_FILENO)
+      close(inputPipe[0]);
+    if (inputPipe[1] != STDIN_FILENO && inputPipe[1] != STDOUT_FILENO)
+      close(inputPipe[1]);
+    if (outputPipe[0] != STDIN_FILENO && outputPipe[0] != STDOUT_FILENO)
+      close(outputPipe[0]);
+    if (outputPipe[1] != STDIN_FILENO && outputPipe[1] != STDOUT_FILENO)
+      close(outputPipe[1]);
+    if (environment.empty())
+      execv(childArgv[0], childArgv.data());
+    else
+      execve(childArgv[0], childArgv.data(), childEnv.data());
+    _exit(127);
+  }
+  close(inputPipe[0]);
+  close(outputPipe[1]);
+  this->child = child;
+  input = inputPipe[1];
+  output = outputPipe[0];
+}
+
+void
+GgufServeBackend::Process::writeStage(std::string_view data)
+{
+  if (!data.empty() && !writeAll(input, data.data(), data.size(), timeoutMs))
+    failStage("GGUF_STRATA_STAGE_WRITE");
+}
+
+std::string
+GgufServeBackend::Process::readStageLine()
+{
+  std::string line;
+  line.reserve(64);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+  while (true) {
+    const auto remaining =
+      std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+    if (remaining.count() <= 0 || !waitFd(output, POLLIN, remaining.count()))
+      failStage("GGUF_STRATA_STAGE_TIMEOUT");
+    char byte = 0;
+    const auto got = read(output, &byte, 1);
+    if (got < 0) {
+      if (errno == EINTR)
+        continue;
+      failStage("GGUF_STRATA_STAGE_READ");
+    }
+    if (got == 0)
+      failStage("GGUF_STRATA_STAGE_EOF");
+    if (byte == '\0')
+      failStage("GGUF_STRATA_STAGE_LINE");
+    if (byte == '\n')
+      return line;
+    line.push_back(byte);
+    if (line.size() > GGUF_STRATA_STAGE_MAX_LINE_BYTES)
+      failStage("GGUF_STRATA_STAGE_LINE");
+  }
+}
+
+std::uint32_t
+GgufServeBackend::Process::readStageU32()
+{
+  if (!waitFd(output, POLLIN, timeoutMs))
+    failStage("GGUF_STRATA_STAGE_TIMEOUT");
+  std::uint32_t value = 0;
+  if (!readExact(output, &value, sizeof(value), timeoutMs))
+    failStage("GGUF_STRATA_STAGE_READ");
+  return value;
+}
+
+std::vector<float>
+GgufServeBackend::Process::readStageFloats(std::uint32_t count)
+{
+  if (count > GGUF_STRATA_STAGE_MAX_REPLY_ELEMENTS)
+    failStage("GGUF_STRATA_STAGE_COUNT");
+  std::vector<float> result(count);
+  if (count == 0)
+    return result;
+  if (!waitFd(output, POLLIN, timeoutMs))
+    failStage("GGUF_STRATA_STAGE_TIMEOUT");
+  if (!readExact(output, result.data(), result.size() * sizeof(float),
+                 timeoutMs)) {
+    failStage("GGUF_STRATA_STAGE_READ");
+  }
+  return result;
+}
+
+void
+GgufServeBackend::Process::readStageReady()
+{
+  const auto line = readStageLine();
+  const auto fields = splitAsciiFields(line);
+  if (fields.size() != 8 || fields[0] != "NDNSF-STRATA-STAGE")
+    failStage("GGUF_STRATA_STAGE_READY");
+  std::uint32_t values[7] = {};
+  for (std::size_t index = 1; index < fields.size(); ++index) {
+    if (!parseStageU32(fields[index], values[index - 1]))
+      failStage("GGUF_STRATA_STAGE_READY");
+  }
+  if (values[0] != 1 || values[1] != stageProtocol.layers.begin ||
+      values[2] != stageProtocol.layers.end ||
+      values[3] != stageProtocol.prefillWidth ||
+      values[4] != stageProtocol.verifyWidth ||
+      values[5] != stageProtocol.vocabularySize ||
+      values[6] != stageProtocol.maxPrefillChunk) {
+    failStage("GGUF_STRATA_STAGE_READY");
+  }
+}
 
 GgufServeBackend::GgufServeBackend(std::string runner, std::string model,
                                    std::uint32_t threads, std::int32_t gpuLayers,
@@ -296,8 +554,7 @@ GgufServeBackend::GgufServeBackend(std::string runner, std::string model,
                                    bool reportResidentDeviceMemory)
   : m_process(std::make_unique<Process>())
 {
-  static std::atomic<std::uint64_t> sequence{0};
-  m_process->instanceId = sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+  m_process->instanceId = nextGgufChildIdentity();
   if (runner.empty() || model.empty() || threads == 0 || gpuLayers < 0 ||
       contextTokens == 0)
     throw std::invalid_argument("GGUF_SERVE_ARGUMENT");
@@ -320,15 +577,6 @@ GgufServeBackend::GgufServeBackend(std::string runner, std::string model,
     throw std::invalid_argument("GGUF_SERVE_MODEL_NOT_READABLE");
   // A write to a dead runner must become EPIPE, not terminate the Provider.
   std::signal(SIGPIPE, SIG_IGN);
-  int inputPipe[2] = {-1, -1};
-  int outputPipe[2] = {-1, -1};
-  if (pipe2(inputPipe, O_CLOEXEC) != 0)
-    throw std::runtime_error("GGUF_SERVE_PIPE");
-  if (pipe2(outputPipe, O_CLOEXEC) != 0) {
-    close(inputPipe[0]);
-    close(inputPipe[1]);
-    throw std::runtime_error("GGUF_SERVE_PIPE");
-  }
   std::vector<std::string> arguments = {
     runner, "-m", model, "--serve", "-ngl", std::to_string(gpuLayers),
     "-t", std::to_string(threads), "-c", std::to_string(contextTokens)};
@@ -357,30 +605,7 @@ GgufServeBackend::GgufServeBackend(std::string runner, std::string model,
   }
   if (reportResidentDeviceMemory)
     arguments.push_back("--report-resident-device-memory");
-  std::vector<char*> argv;
-  for (auto& argument : arguments) argv.push_back(argument.data());
-  argv.push_back(nullptr);
-  const auto child = fork();
-  if (child < 0) {
-    close(inputPipe[0]);
-    close(inputPipe[1]);
-    close(outputPipe[0]);
-    close(outputPipe[1]);
-    throw std::runtime_error("GGUF_SERVE_FORK");
-  }
-  if (child == 0) {
-    dup2(inputPipe[0], STDIN_FILENO);
-    dup2(outputPipe[1], STDOUT_FILENO);
-    close(inputPipe[0]); close(inputPipe[1]);
-    close(outputPipe[0]); close(outputPipe[1]);
-    execv(argv[0], argv.data());
-    _exit(127);
-  }
-  close(inputPipe[0]);
-  close(outputPipe[1]);
-  m_process->child = child;
-  m_process->input = inputPipe[1];
-  m_process->output = outputPipe[0];
+  m_process->launch(arguments, {});
   m_process->contextTokens = contextTokens;
   m_process->timeoutMs = timeoutMs;
   m_process->incremental = incremental;
@@ -394,6 +619,48 @@ GgufServeBackend::GgufServeBackend(std::string runner, std::string model,
       stop();
       throw std::runtime_error("GGUF_SERVE_STARTUP");
     }
+  }
+}
+
+GgufServeBackend::GgufServeBackend(std::vector<std::string> argv,
+                                   const GgufStrataStageProtocol& protocol,
+                                   const std::vector<std::string>& environment)
+  : m_process(std::make_unique<Process>())
+{
+  if (argv.empty() || argv[0].empty() || argv[0].front() != '/')
+    throw std::invalid_argument("GGUF_STRATA_STAGE_ARGUMENT");
+  for (const auto& argument : argv) {
+    if (argument.find('\0') != std::string::npos)
+      throw std::invalid_argument("GGUF_STRATA_STAGE_ARGUMENT");
+  }
+  for (const auto& field : environment) {
+    const auto separator = field.find('=');
+    if (separator == 0 || separator == field.npos ||
+        field.find('\0') != field.npos) {
+      throw std::invalid_argument("GGUF_STRATA_STAGE_ENVIRONMENT");
+    }
+  }
+  if (!validStrataStageProtocol(protocol))
+    throw std::invalid_argument("GGUF_STRATA_STAGE_ARGUMENT");
+  if (access(argv[0].c_str(), X_OK) != 0)
+    throw std::invalid_argument("GGUF_STRATA_STAGE_EXECUTABLE");
+
+  m_process->instanceId = nextGgufChildIdentity();
+  m_process->stage = true;
+  m_process->stageProtocol = protocol;
+  m_process->contextTokens = protocol.contextTokens;
+  m_process->timeoutMs = protocol.timeoutMs;
+  // Stage writes use the same bounded POSIX pipe path as the serve child; a
+  // dead child must become EPIPE instead of terminating the Provider.
+  std::signal(SIGPIPE, SIG_IGN);
+  try {
+    m_process->launch(argv, environment);
+    m_process->readStageReady();
+  }
+  catch (...) {
+    cancel();
+    stop();
+    throw;
   }
 }
 
@@ -443,7 +710,105 @@ GgufServeBackend::advanceFromResidualWire(const std::vector<std::int64_t>& token
 void
 GgufServeBackend::clear()
 {
-  (void)request({}, "clear");
+  if (!m_process->stage) {
+    (void)request({}, "clear");
+    return;
+  }
+  std::lock_guard<std::mutex> lock(m_process->mutex);
+  if (m_process->cancelled.load())
+    throw std::runtime_error("GGUF_SERVE_CANCELLED");
+  if (m_process->failed)
+    throw std::runtime_error("GGUF_SERVE_POISONED");
+  m_process->writeStage("RESET\n");
+  const auto count = m_process->readStageU32();
+  if (count != 0)
+    m_process->failStage("GGUF_STRATA_STAGE_RESET");
+  m_process->stagePosition = 0;
+}
+
+std::vector<float>
+GgufServeBackend::advanceStrataStage(
+  const std::vector<std::int64_t>& tokens, bool prefill,
+  const std::vector<float>& residual)
+{
+  return advanceStrataStageFromResidualWire(tokens, prefill,
+    {reinterpret_cast<const std::uint8_t*>(residual.data()),
+     residual.size() * sizeof(float)});
+}
+
+std::vector<float>
+GgufServeBackend::advanceStrataStageFromResidualWire(
+  const std::vector<std::int64_t>& tokens, bool prefill,
+  ndn::span<const std::uint8_t> residual)
+{
+  std::lock_guard<std::mutex> lock(m_process->mutex);
+  if (!m_process->stage)
+    throw std::invalid_argument("GGUF_STRATA_STAGE_PROTOCOL");
+  if (m_process->cancelled.load())
+    throw std::runtime_error("GGUF_SERVE_CANCELLED");
+  if (m_process->failed)
+    throw std::runtime_error("GGUF_SERVE_POISONED");
+
+  const auto& protocol = m_process->stageProtocol;
+  if ((prefill && (tokens.empty() || tokens.size() > protocol.maxPrefillChunk)) ||
+      (!prefill && tokens.size() != 1)) {
+    throw std::invalid_argument("GGUF_STRATA_STAGE_COUNT");
+  }
+  for (const auto token : tokens) {
+    if (token < 0 ||
+        static_cast<std::uint64_t>(token) >= protocol.vocabularySize) {
+      throw std::invalid_argument("GGUF_STRATA_STAGE_VOCABULARY");
+    }
+  }
+  const std::uint64_t count = prefill ? tokens.size() : 1;
+  if (m_process->stagePosition + count > protocol.contextTokens)
+    throw std::invalid_argument("GGUF_STRATA_STAGE_CONTEXT");
+
+  const std::uint64_t width =
+    prefill ? protocol.prefillWidth : protocol.verifyWidth;
+  const std::uint64_t expected =
+    protocol.layers.end == protocol.totalLayers
+      ? (prefill ? 0 : protocol.vocabularySize)
+      : count * width;
+  if (expected > GGUF_STRATA_STAGE_MAX_REPLY_ELEMENTS)
+    throw std::invalid_argument("GGUF_STRATA_STAGE_COUNT");
+
+  const std::uint64_t residualBytes = count * width * sizeof(float);
+  if (protocol.layers.begin == 0) {
+    if (!residual.empty())
+      throw std::invalid_argument("GGUF_STRATA_STAGE_RESIDUAL");
+  }
+  else if (residual.size() != residualBytes) {
+    throw std::invalid_argument("GGUF_STRATA_STAGE_RESIDUAL");
+  }
+
+  std::string line = prefill ? "PREFILL " : "STEP ";
+  line += std::to_string(count);
+  if (prefill) {
+    for (const auto token : tokens) {
+      line += ' ';
+      line += std::to_string(token);
+    }
+  }
+  else {
+    line += ' ';
+    line += std::to_string(tokens.front());
+  }
+  line += '\n';
+  if (line.size() > GGUF_STRATA_STAGE_MAX_LINE_BYTES)
+    throw std::invalid_argument("GGUF_STRATA_STAGE_COUNT");
+
+  m_process->writeStage(line);
+  if (!residual.empty()) {
+    m_process->writeStage(
+      {reinterpret_cast<const char*>(residual.data()), residual.size()});
+  }
+  const auto replyCount = m_process->readStageU32();
+  if (replyCount != expected)
+    m_process->failStage("GGUF_STRATA_STAGE_REPLY");
+  auto result = m_process->readStageFloats(replyCount);
+  m_process->stagePosition += count;
+  return result;
 }
 
 std::vector<float>
@@ -451,6 +816,8 @@ GgufServeBackend::request(const std::vector<std::int64_t>& tokens, const char* c
                           ndn::span<const std::uint8_t> residual)
 {
   std::lock_guard<std::mutex> lock(m_process->mutex);
+  if (m_process->stage)
+    throw std::invalid_argument("GGUF_STRATA_STAGE_PROTOCOL");
   if (m_process->cancelled.load())
     throw std::runtime_error("GGUF_SERVE_CANCELLED");
   if (m_process->failed)
@@ -524,10 +891,29 @@ GgufServeBackend::instanceIdentity() const noexcept
 bool
 GgufServeBackend::isRunning() const noexcept
 {
-  if (m_process->cancelled.load())
+  if (!m_process || m_process->child <= 0 || m_process->cancelled.load())
     return false;
   pollfd pipe{m_process->output, 0, 0};
   return poll(&pipe, 1, 0) == 0;
+}
+
+bool
+GgufServeBackend::isStrataStage() const noexcept
+{
+  return m_process && m_process->stage;
+}
+
+bool
+GgufServeBackend::isLeadingStage() const noexcept
+{
+  return isStrataStage() && m_process->stageProtocol.layers.begin == 0;
+}
+
+bool
+GgufServeBackend::isFinalStage() const noexcept
+{
+  return isStrataStage() &&
+    m_process->stageProtocol.layers.end == m_process->stageProtocol.totalLayers;
 }
 
 std::uint64_t

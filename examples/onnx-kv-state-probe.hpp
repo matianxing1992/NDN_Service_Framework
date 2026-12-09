@@ -155,7 +155,8 @@ public:
     const bool observedRunner = evidence.runnerKind == RunnerKind::NativeGgufCpu ||
       evidence.runnerKind == RunnerKind::NativeGgufCuda ||
       (token && (evidence.runnerKind == RunnerKind::GgufFolderCpu ||
-                 evidence.runnerKind == RunnerKind::GgufFolderCuda));
+                 evidence.runnerKind == RunnerKind::GgufFolderCuda ||
+                 evidence.runnerKind == RunnerKind::GgufStrataCuda));
     if (!observedRunner || !evidence.executionCompleted ||
         evidence.requestId != lineage.requestId || evidence.attemptEpoch != lineage.attemptEpoch ||
         evidence.planDigest != lineage.planDigest || evidence.modelDigest != state.modelDigest ||

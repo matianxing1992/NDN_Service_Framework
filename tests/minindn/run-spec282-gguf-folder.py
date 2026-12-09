@@ -33,10 +33,12 @@ WHOLE_ABI = "ndnsf-di-gguf-llama-folder-v1"
 RANGE_ABI = "ndnsf-di-gguf-llama-qwen4-range-v1"
 STRATA_BACKEND = "gguf-strata-folder-cuda"
 STRATA_ABI = "ndnsf-di-gguf-strata-greedy-v1"
+STRATA_RANGE_ABI = "ndnsf-di-gguf-strata-qwen4-range-v1"
 EOS_TOKEN_ID = 248046
 CONTEXT_TOKENS = 2048
 MAX_FIXTURE_PAYLOAD_BYTES = 64 * 1024
 QWEN4_PP_ELEMENTS_PER_TOKEN = 4 * 2048 + 2
+QWEN4_STRATA_PP_ELEMENTS_PER_TOKEN = 5 * 2048 + 4 + 2
 EXPECTED_ARCHITECTURE = "qwen4exp"
 PROTECTION_EPOCH = "epoch-1"
 GROUP = BASE + "/group"
@@ -158,7 +160,10 @@ def prepare_profile(work, env, fixture, cache, tokenizer, reference, backend, op
     roles = list(roles_by_actor.values())
     actors = dict(CONTROL_ACTORS, **{actor: SPEC273_MODULE["ACTORS"][actor]
                                      for actor in roles_by_actor})
-    backend_abi = STRATA_ABI if options.strata_profile else RANGE_ABI if options.cut else WHOLE_ABI
+    if options.strata_profile:
+        backend_abi = STRATA_RANGE_ABI if options.cut else STRATA_ABI
+    else:
+        backend_abi = RANGE_ABI if options.cut else WHOLE_ABI
     planner_kind = "gguf-folder-pp" if options.cut else "gguf-folder-whole"
     credentials = prepare_actor_credentials(work, env, fixture, base=BASE, actors=actors)
     environments = credentials["environments"]
@@ -427,8 +432,11 @@ def load_provider_statistics(path, expected_requests, backend, prompt_count, tok
         raise RuntimeError("Provider statistics do not cover exactly the admitted requests")
     dashboard = []
     runner = expected_runner or BACKENDS[backend]
-    # Stage1 receives four residual streams, a position and a token ID per position.
-    input_scale = QWEN4_PP_ELEMENTS_PER_TOKEN if role == "Stage1" else 1
+    input_scale = 1
+    if role == "Stage1":
+        # Strata carries the pending write and its four injection coefficients.
+        input_scale = (QWEN4_STRATA_PP_ELEMENTS_PER_TOKEN if runner == STRATA_BACKEND
+                       else QWEN4_PP_ELEMENTS_PER_TOKEN)
     epochs = events = 0
     for request_id in expected_requests:
         row = requests[request_id]
@@ -524,7 +532,7 @@ def main():
     parser.add_argument("--cleanup-timeout", type=int, default=60)
     parser.add_argument("--gguf-runner", type=Path, help="installed GGUF runner executable")
     parser.add_argument("--strata-profile", type=Path,
-                        help="verified Strata launch profile for a resident CUDA whole-model role")
+                        help="verified Strata launch profile for resident CUDA execution")
     parser.add_argument("--cut", type=int, help="two Provider decoder cut, in layer indices")
     parser.add_argument("--capture-logits", action="store_true",
                         help="retain bounded Stage1 logits for a separate numerical check")
@@ -537,9 +545,9 @@ def main():
     if args.cut is not None and (args.cut <= 0 or args.architecture != EXPECTED_ARCHITECTURE):
         parser.error("a layer cut needs Qwen4 and a positive index")
     if args.strata_profile and (
-            args.backend != "cuda" or args.cut is not None or not args.keep_model_resident or
+            args.backend != "cuda" or not args.keep_model_resident or
             args.gguf_runner or args.moe_cache_mib or args.report_resident_device_memory):
-        parser.error("--strata-profile requires resident CUDA whole-model execution")
+        parser.error("--strata-profile requires resident CUDA execution")
     if args.capture_logits and (args.cut is None or args.prepare_only):
         parser.error("--capture-logits requires a live two-Provider run")
     if args.check_cancellation and args.prepare_only:

@@ -22,6 +22,20 @@ inline constexpr auto GGUF_FOLDER_WHOLE_ABI = "ndnsf-di-gguf-llama-folder-v1";
 inline constexpr auto GGUF_FOLDER_RANGE_ABI = "ndnsf-di-gguf-llama-qwen4-range-v1";
 inline constexpr auto GGUF_STRATA_CUDA_BACKEND = "gguf-strata-folder-cuda";
 inline constexpr auto GGUF_STRATA_WHOLE_ABI = "ndnsf-di-gguf-strata-greedy-v1";
+inline constexpr auto GGUF_STRATA_RANGE_ABI = "ndnsf-di-gguf-strata-qwen4-range-v1";
+inline constexpr std::uint32_t GGUF_STRATA_QWEN4_LAYERS = 40;
+inline constexpr std::uint32_t GGUF_STRATA_QWEN4_EMBEDDING = 2048;
+inline constexpr std::uint32_t GGUF_STRATA_QWEN4_STREAMS = 4;
+inline constexpr auto GGUF_STRATA_QWEN4_PREFILL_WIDTH =
+  GGUF_STRATA_QWEN4_STREAMS * GGUF_STRATA_QWEN4_EMBEDDING;
+inline constexpr auto GGUF_STRATA_QWEN4_VERIFY_WIDTH =
+  GGUF_STRATA_QWEN4_PREFILL_WIDTH + GGUF_STRATA_QWEN4_EMBEDDING + GGUF_STRATA_QWEN4_STREAMS;
+
+inline bool
+isGgufFolderRangeAbi(std::string_view abi)
+{
+  return abi == GGUF_FOLDER_RANGE_ABI || abi == GGUF_STRATA_RANGE_ABI;
+}
 inline constexpr auto GGUF_STRATA_SCHEMA = "ndnsf-di-gguf-strata-profile-v1";
 inline constexpr std::uint64_t GGUF_FOLDER_INDEX_BYTES = 64U << 20;
 // Include transient offset validation and the parser's retained index.

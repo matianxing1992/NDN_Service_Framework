@@ -762,7 +762,8 @@ validateSelectionRoleFields(const NativeSelectionRoleV3& role,
     if (!isSha256Digest(role.ggufMaterialIndexDigest) || !completeNativeIdentity ||
         role.adapterId != (ggufFolder ? GGUF_FOLDER_ADAPTER : "deepseek-v41") ||
         role.roleKind != "PIPELINE_RANGE" ||
-        (ggufStrata && (role.backendAbi != GGUF_STRATA_WHOLE_ABI || role.layerBegin != 0)) ||
+        (ggufStrata && role.backendAbi != GGUF_STRATA_RANGE_ABI &&
+         (role.backendAbi != GGUF_STRATA_WHOLE_ABI || role.layerBegin != 0)) ||
         (ggufFolder && !ggufStrata && role.backendAbi != GGUF_FOLDER_RANGE_ABI &&
          (role.backendAbi != GGUF_FOLDER_WHOLE_ABI || role.layerBegin != 0)) ||
         role.rank != 0 || role.tensorParallelDegree != 0 || role.tensorParallelRank != 0 ||

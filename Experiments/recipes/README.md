@@ -131,9 +131,14 @@ digest to the selected whole-model role. Prepare an independent token
 reference with the same Strata artifacts and arguments, and include the
 installed tokenizer's input bundle for that prompt.
 
-The Strata adapter invokes its existing local engine protocol. Its catalog
-entry describes a whole-model role. PP-2 uses the separate llama.cpp stage
-runtime and exchanges the stage activation and token feedback through NDNSF.
+Strata OneProvider uses the released engine's local serve protocol. The
+qualified PP-2 path uses the llama.cpp stage runtime. The isolated Strata PP-2
+experiment adds `--cut 20` to the same launcher command and supplies a profile
+for the stage-capable prototype built from Strata v0.2.29
+(`3f72fa282604d2405e00a73c928c5076bc0c0df0`). The two Provider processes load
+their assigned contiguous layers. NDNSF exchanges prefill activations, decode
+boundaries and selected-token feedback. Build the independent Strata reference
+with `--short-read 0` to match the prototype's batched prefill for short prompts.
 
 For a PP-2 MiniNDN transport comparison, use `--nfd-face-protocol tcp` and
 `--nfd-face-protocol udp` with the same model, layer split, stage runtime, and

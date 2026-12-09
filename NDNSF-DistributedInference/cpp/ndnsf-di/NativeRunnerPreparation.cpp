@@ -68,9 +68,11 @@ nativeGgufPipelineDeployments(const std::map<std::string, NativeModelRunnerSpec>
     }
     if (value.keepModelResident && !folder)
       throw std::invalid_argument("DI_GGUF_DEPLOYMENT_INVALID: " + role);
-    if (strata && (!value.keepModelResident || value.backendAbi != GGUF_STRATA_WHOLE_ABI))
+    if (strata && (!value.keepModelResident ||
+                   (value.backendAbi != GGUF_STRATA_WHOLE_ABI &&
+                    value.backendAbi != GGUF_STRATA_RANGE_ABI)))
       throw std::invalid_argument("DI_GGUF_STRATA_DEPLOYMENT_INVALID: " + role);
-    value.reportResidentDeviceMemory = strata;
+    value.reportResidentDeviceMemory = strata && value.backendAbi == GGUF_STRATA_WHOLE_ABI;
     if (const auto report = spec.metadata.find("gguf_report_resident_device_memory");
         report != spec.metadata.end()) {
       if (strata)
@@ -156,9 +158,9 @@ prepareMaintainedNativeRole(const NativeSelectionProjectionV3& projection,
                                       deployment.residentSlot ? &shardIdentities : nullptr);
     const bool whole = role.layerBegin == 0 && role.layerEnd == folder.layerCount;
     const bool strata = role.backend == GGUF_STRATA_CUDA_BACKEND;
-    if (role.backendAbi != (strata ? GGUF_STRATA_WHOLE_ABI :
-                            whole ? GGUF_FOLDER_WHOLE_ABI : GGUF_FOLDER_RANGE_ABI) ||
-        (strata && !whole) ||
+    const auto expectedAbi = strata ? (whole ? GGUF_STRATA_WHOLE_ABI : GGUF_STRATA_RANGE_ABI) :
+                                      (whole ? GGUF_FOLDER_WHOLE_ABI : GGUF_FOLDER_RANGE_ABI);
+    if (role.backendAbi != expectedAbi ||
         role.artifactDigest != nativeGgufFolderRangeDigest(folder, role.layerBegin, role.layerEnd) ||
         role.maxSourceBytes != folder.sourceBytes ||
         !projection.generationContract.enabled ||
@@ -194,6 +196,19 @@ prepareMaintainedNativeRole(const NativeSelectionProjectionV3& projection,
         throw std::invalid_argument("DI_GGUF_STRATA_PLE_BINDING");
       }
       *std::next(pleOption) = folder.shards.back().path;
+      if (!whole) {
+        const bool carriesLayerFlags = std::any_of(profile.arguments.begin(),
+          profile.arguments.end(), [](std::string_view argument) {
+            return argument == "--ndnsf-stage-begin" || argument == "--ndnsf-stage-end";
+          });
+        if (folder.layerCount != GGUF_STRATA_QWEN4_LAYERS ||
+            folder.embeddingWidth != GGUF_STRATA_QWEN4_EMBEDDING ||
+            (role.layerBegin == 0) == (role.layerEnd == folder.layerCount) ||
+            carriesLayerFlags)
+          throw std::invalid_argument("DI_GGUF_STRATA_RANGE_BINDING");
+        profile.arguments.insert(profile.arguments.end(), {"--ndnsf-stage-begin",
+          std::to_string(role.layerBegin), "--ndnsf-stage-end", std::to_string(role.layerEnd)});
+      }
       shardIdentities.insert(shardIdentities.end(), profile.files.begin(), profile.files.end());
       strataExecution.emplace(deepseek::GgufPipelineMaterials::StrataExecution{
         std::move(profile.arguments), context, static_cast<std::uint32_t>(folder.vocabSize),

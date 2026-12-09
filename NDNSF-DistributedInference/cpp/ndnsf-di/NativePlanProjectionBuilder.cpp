@@ -741,8 +741,9 @@ NativePlanProjectionBuilder::buildFromValidatedSealed(
                core.generationContract.enabled && dependency.operationKind == "PIPELINE" &&
                dependency.redistributions.empty() && dependency.producers.size() == 1 &&
                dependency.consumers.size() == 1 &&
-               core.roleContracts().at(e.producerRole).backendAbi == GGUF_FOLDER_RANGE_ABI &&
-               core.roleContracts().at(e.consumerRoles.front()).backendAbi == GGUF_FOLDER_RANGE_ABI &&
+               isGgufFolderRangeAbi(core.roleContracts().at(e.producerRole).backendAbi) &&
+               core.roleContracts().at(e.producerRole).backendAbi ==
+                 core.roleContracts().at(e.consumerRoles.front()).backendAbi &&
                context.prefillTokenCount > 0 &&
                context.prefillTokenCount <= std::numeric_limits<std::uint32_t>::max()) {
         // The admitted prompt length fixes the epoch-zero prefill geometry.

@@ -3027,6 +3027,282 @@ BOOST_AUTO_TEST_CASE(StrataSessionTimeoutDespiteContinuousMetadata)
   BOOST_CHECK(!session.isUsable());
 }
 
+std::filesystem::path
+writeStrataStageToy(const TempDirectory& directory, const std::string& name)
+{
+  const auto runner = directory.path(name);
+  {
+    std::ofstream script(runner);
+    BOOST_REQUIRE(script);
+    script << R"PY(#!/usr/bin/env python3
+import struct, sys
+begin, end, total, prefill_width, verify_width, vocab, max_chunk = map(
+    int, sys.argv[1:8])
+out = sys.stdout.buffer
+out.write(('NDNSF-STRATA-STAGE 1 {} {} {} {} {} {}\n'.format(
+    begin, end, prefill_width, verify_width, vocab, max_chunk)).encode('ascii'))
+out.flush()
+incoming = sys.stdin.buffer
+while True:
+    line = incoming.readline()
+    if not line:
+        break
+    fields = line.decode('ascii').strip().split(' ')
+    if fields[0] == 'RESET':
+        out.write(struct.pack('<I', 0))
+        out.flush()
+        continue
+    prefill = fields[0] == 'PREFILL'
+    count = int(fields[1])
+    tokens = [int(value) for value in fields[2:]]
+    assert count == len(tokens)
+    assert 1 <= count <= max_chunk
+    if not prefill:
+        assert count == 1
+    width = prefill_width if prefill else verify_width
+    if begin != 0:
+        expected = struct.pack(
+            '<%df' % (count * width),
+            *[float(token) for token in tokens for _ in range(width)])
+        assert incoming.read(len(expected)) == expected
+    if end == total:
+        reply = 0 if prefill else vocab
+    else:
+        reply = count * width
+    out.write(struct.pack('<I', reply))
+    if reply:
+        out.write(struct.pack('<%df' % reply,
+                              *[float(value) for value in range(reply)]))
+    out.flush()
+)PY";
+  }
+  std::filesystem::permissions(runner, std::filesystem::perms::owner_exec |
+    std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+    std::filesystem::perm_options::add);
+  return runner;
+}
+
+BOOST_AUTO_TEST_CASE(StrataStageProtocolCarriesPrefillStepResetAndBoundaries)
+{
+  TempDirectory directory;
+  const auto runner = writeStrataStageToy(directory, "strata-stage.py");
+  const auto argv = [&] (std::uint32_t begin, std::uint32_t end,
+                         std::uint32_t total, std::uint32_t prefillWidth,
+                         std::uint32_t verifyWidth, std::uint32_t vocabulary,
+                         std::uint32_t maxChunk) {
+    return std::vector<std::string>{
+      runner.string(), std::to_string(begin), std::to_string(end),
+      std::to_string(total), std::to_string(prefillWidth),
+      std::to_string(verifyWidth), std::to_string(vocabulary),
+      std::to_string(maxChunk)};
+  };
+
+  GgufStrataStageProtocol leading;
+  leading.contextTokens = 6;
+  leading.timeoutMs = 2000;
+  leading.layers = {0, 1};
+  leading.totalLayers = 2;
+  leading.vocabularySize = 7;
+  leading.prefillWidth = 3;
+  leading.verifyWidth = 2;
+  leading.maxPrefillChunk = 2;
+  GgufServeBackend front(argv(0, 1, 2, 3, 2, 7, 2), leading);
+  BOOST_CHECK(front.isStrataStage());
+  BOOST_CHECK(front.isLeadingStage());
+  BOOST_CHECK(!front.isFinalStage());
+  BOOST_CHECK(front.isRunning());
+  front.clear();
+  const auto first = front.advanceStrataStage({1, 2}, true);
+  BOOST_REQUIRE_EQUAL(first.size(), 6u);
+  BOOST_CHECK_EQUAL(first.front(), 0.0F);
+  BOOST_CHECK_EQUAL(first.back(), 5.0F);
+  const auto step = front.advanceStrataStage({3}, false);
+  BOOST_REQUIRE_EQUAL(step.size(), 2u);
+  BOOST_CHECK_EQUAL(step.front(), 0.0F);
+  BOOST_CHECK_EQUAL(step.back(), 1.0F);
+  front.clear();
+  BOOST_CHECK_EQUAL(front.advanceStrataStage({1}, true).size(), 3u);
+  BOOST_CHECK_THROW(front.logits({1}), std::invalid_argument);
+
+  auto middleProtocol = leading;
+  middleProtocol.layers = {1, 2};
+  middleProtocol.totalLayers = 3;
+  GgufServeBackend middle(argv(1, 2, 3, 3, 2, 7, 2), middleProtocol);
+  BOOST_CHECK(!middle.isLeadingStage());
+  BOOST_CHECK(!middle.isFinalStage());
+  middle.clear();
+  const std::vector<float> residual{1, 1, 1, 2, 2, 2};
+  const auto middleReply = middle.advanceStrataStage({1, 2}, true, residual);
+  BOOST_REQUIRE_EQUAL(middleReply.size(), 6u);
+  BOOST_CHECK_EQUAL(middleReply.back(), 5.0F);
+  middle.clear();
+  std::vector<std::uint8_t> wire(residual.size() * sizeof(float));
+  std::memcpy(wire.data(), residual.data(), wire.size());
+  const auto wireReply = middle.advanceStrataStageFromResidualWire(
+    {1, 2}, true, {wire.data(), wire.size()});
+  BOOST_CHECK(wireReply == middleReply);
+
+  auto finalProtocol = leading;
+  finalProtocol.layers = {2, 3};
+  finalProtocol.totalLayers = 3;
+  GgufServeBackend last(argv(2, 3, 3, 3, 2, 7, 2), finalProtocol);
+  BOOST_CHECK(!last.isLeadingStage());
+  BOOST_CHECK(last.isFinalStage());
+  last.clear();
+  BOOST_CHECK(last.advanceStrataStage({1, 2}, true, residual).empty());
+  const std::vector<float> stepResidual(2, 4);
+  const auto logits = last.advanceStrataStage({4}, false, stepResidual);
+  BOOST_REQUIRE_EQUAL(logits.size(), 7u);
+  BOOST_CHECK_EQUAL(logits.front(), 0.0F);
+  BOOST_CHECK_EQUAL(logits.back(), 6.0F);
+}
+
+BOOST_AUTO_TEST_CASE(StrataStageProtocolRejectsLocalInputsAndPoisonsBadReply)
+{
+  TempDirectory directory;
+  const auto runner = writeStrataStageToy(directory, "strata-stage-bounds.py");
+  GgufStrataStageProtocol protocol;
+  protocol.contextTokens = 4;
+  protocol.timeoutMs = 2000;
+  protocol.layers = {0, 1};
+  protocol.totalLayers = 2;
+  protocol.vocabularySize = 7;
+  protocol.prefillWidth = 3;
+  protocol.verifyWidth = 2;
+  protocol.maxPrefillChunk = 2;
+  const auto argv = [&] {
+    return std::vector<std::string>{runner.string(), "0", "1", "2", "3",
+                                    "2", "7", "2"};
+  };
+  GgufServeBackend backend(argv(), protocol);
+  BOOST_CHECK_THROW(backend.advanceStrataStage({}, true), std::invalid_argument);
+  BOOST_CHECK_THROW(backend.advanceStrataStage({1, 2, 3}, true),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(backend.advanceStrataStage({7}, false), std::invalid_argument);
+  BOOST_CHECK_THROW(backend.advanceStrataStage({1}, false, {1.0F}),
+                    std::invalid_argument);
+  BOOST_CHECK_EQUAL(backend.advanceStrataStage({1, 2}, true).size(), 6u);
+  BOOST_CHECK_EQUAL(backend.advanceStrataStage({3, 4}, true).size(), 6u);
+  BOOST_CHECK_THROW(backend.advanceStrataStage({5}, true), std::invalid_argument);
+  backend.clear();
+  BOOST_CHECK_EQUAL(backend.advanceStrataStage({1}, true).size(), 3u);
+
+  const auto brokenRunner = directory.path("strata-stage-bad-reply.py");
+  {
+    std::ofstream script(brokenRunner);
+    BOOST_REQUIRE(script);
+    script << R"PY(#!/usr/bin/env python3
+import struct, sys
+sys.stdout.buffer.write(b'NDNSF-STRATA-STAGE 1 0 1 3 2 7 2\n')
+sys.stdout.buffer.flush()
+sys.stdin.buffer.readline()
+sys.stdout.buffer.write(struct.pack('<If', 1, 1.0))
+sys.stdout.buffer.flush()
+)PY";
+  }
+  std::filesystem::permissions(brokenRunner, std::filesystem::perms::owner_exec |
+    std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+    std::filesystem::perm_options::add);
+  GgufServeBackend broken(
+    {brokenRunner.string(), "0", "1", "2", "3", "2", "7", "2"}, protocol);
+  BOOST_CHECK_EXCEPTION(broken.advanceStrataStage({1}, true),
+                        std::runtime_error, [] (const auto& error) {
+    return std::string_view(error.what()) == "GGUF_STRATA_STAGE_REPLY";
+  });
+  BOOST_CHECK_EXCEPTION(broken.advanceStrataStage({1}, true),
+                        std::runtime_error, [] (const auto& error) {
+    return std::string_view(error.what()) == "GGUF_SERVE_POISONED";
+  });
+  BOOST_CHECK_THROW(broken.clear(), std::runtime_error);
+}
+
+BOOST_AUTO_TEST_CASE(StrataStageProtocolChecksReadinessAndAbsoluteArgv)
+{
+  TempDirectory directory;
+  const auto runner = directory.path("strata-stage-mismatch.py");
+  {
+    std::ofstream script(runner);
+    BOOST_REQUIRE(script);
+    script << R"PY(#!/usr/bin/env python3
+import sys
+sys.stdout.buffer.write(b'NDNSF-STRATA-STAGE 1 0 1 3 2 8 2\n')
+sys.stdout.buffer.flush()
+sys.stdin.buffer.read()
+)PY";
+  }
+  std::filesystem::permissions(runner, std::filesystem::perms::owner_exec |
+    std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+    std::filesystem::perm_options::add);
+  GgufStrataStageProtocol protocol;
+  protocol.contextTokens = 4;
+  protocol.timeoutMs = 2000;
+  protocol.layers = {0, 1};
+  protocol.totalLayers = 2;
+  protocol.vocabularySize = 7;
+  protocol.prefillWidth = 3;
+  protocol.verifyWidth = 2;
+  protocol.maxPrefillChunk = 2;
+  const auto argv = std::vector<std::string>{
+    runner.string(), "0", "1", "2", "3", "2", "7", "2"};
+  BOOST_CHECK_EXCEPTION(
+    GgufServeBackend(argv, protocol), std::runtime_error,
+    [] (const auto& error) {
+      return std::string_view(error.what()) == "GGUF_STRATA_STAGE_READY";
+    });
+  BOOST_CHECK_THROW(
+    GgufServeBackend({"relative-stage", "0", "1", "2", "3", "2", "7", "2"},
+                     protocol),
+    std::invalid_argument);
+  BOOST_CHECK_THROW(
+    GgufServeBackend({directory.path("missing-stage").string(), "0", "1",
+                      "2", "3", "2", "7", "2"}, protocol),
+    std::invalid_argument);
+  auto invalid = protocol;
+  invalid.maxPrefillChunk = invalid.contextTokens + 1;
+  BOOST_CHECK_THROW(GgufServeBackend(argv, invalid), std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(StrataStageProtocolTimesOutAndPoisons)
+{
+  TempDirectory directory;
+  const auto runner = directory.path("strata-stage-slow.py");
+  {
+    std::ofstream script(runner);
+    BOOST_REQUIRE(script);
+    script << R"PY(#!/usr/bin/env python3
+import sys, time
+sys.stdout.buffer.write(b'NDNSF-STRATA-STAGE 1 0 1 3 2 7 2\n')
+sys.stdout.buffer.flush()
+sys.stdin.buffer.readline()
+time.sleep(1.0)
+)PY";
+  }
+  std::filesystem::permissions(runner, std::filesystem::perms::owner_exec |
+    std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+    std::filesystem::perm_options::add);
+  GgufStrataStageProtocol protocol;
+  protocol.contextTokens = 4;
+  protocol.timeoutMs = 100;
+  protocol.layers = {0, 1};
+  protocol.totalLayers = 2;
+  protocol.vocabularySize = 7;
+  protocol.prefillWidth = 3;
+  protocol.verifyWidth = 2;
+  protocol.maxPrefillChunk = 2;
+  GgufServeBackend backend(
+    {runner.string(), "0", "1", "2", "3", "2", "7", "2"}, protocol);
+  BOOST_CHECK_EXCEPTION(backend.advanceStrataStage({1}, true),
+                        std::runtime_error, [] (const auto& error) {
+    return std::string_view(error.what()) == "GGUF_STRATA_STAGE_TIMEOUT";
+  });
+  BOOST_CHECK_EXCEPTION(backend.advanceStrataStage({1}, true),
+                        std::runtime_error, [] (const auto& error) {
+    return std::string_view(error.what()) == "GGUF_SERVE_POISONED";
+  });
+  backend.cancel();
+  BOOST_CHECK(!backend.isRunning());
+}
+
 BOOST_AUTO_TEST_CASE(HalfResponseServeBackendIsPoisoned)
 {
   TempDirectory directory;

@@ -86,6 +86,30 @@ struct GgufServeStageRange
   std::uint32_t end;
 };
 
+/** Immutable geometry and limits for one isolated Strata stage child.
+ *
+ * The Provider verifies the complete absolute argv before constructing the
+ * transport.  This structure contains only values that must match the child's
+ * readiness line and bound every later request, reply and residual frame.
+ */
+struct GgufStrataStageProtocol
+{
+  std::uint32_t contextTokens = 0;
+  std::uint32_t timeoutMs = 0;
+  GgufServeStageRange layers{};
+  std::uint32_t totalLayers = 0;
+  std::uint32_t vocabularySize = 0;
+  std::uint32_t prefillWidth = 0;
+  std::uint32_t verifyWidth = 0;
+  std::uint32_t maxPrefillChunk = 0;
+
+  GgufStrataStageProtocol() = default;
+  GgufStrataStageProtocol(std::uint32_t contextTokens, std::uint32_t timeoutMs,
+                          GgufServeStageRange layers, std::uint32_t totalLayers,
+                          std::uint32_t vocabularySize, std::uint32_t prefillWidth,
+                          std::uint32_t verifyWidth, std::uint32_t maxPrefillChunk);
+};
+
 class GgufServeBackend final : public GgufLogitsBackend
 {
 public:
@@ -108,6 +132,20 @@ public:
                    bool incremental = false, std::int32_t cudaDevice = -1,
                    std::optional<GgufServeStageRange> layers = {},
                    bool reportResidentDeviceMemory = false);
+
+  /** Start one isolated Strata stage child from a Provider-verified argv.
+   *
+   * The complete argv is executed directly, without a shell or PATH lookup;
+   * argv[0] must be absolute.  The child must print exactly
+   * `NDNSF-STRATA-STAGE 1 <begin> <end> <prefillWidth> <verifyWidth>
+   * <vocab> <maxChunk>\\n` with the configured values before this constructor
+   * returns.  Readiness, timeout and framing failures reap the child and throw.
+   * The returned transport is not a `logits()`/`advance()` backend.
+   */
+  explicit GgufServeBackend(std::vector<std::string> argv,
+                            const GgufStrataStageProtocol& protocol,
+                            const std::vector<std::string>& environment = {});
+
   ~GgufServeBackend() override;
 
   GgufServeBackend(const GgufServeBackend&) = delete;
@@ -125,7 +163,37 @@ public:
   advanceFromResidualWire(const std::vector<std::int64_t>& tokens, bool reset,
                           ndn::span<const std::uint8_t> residual);
 
+  /** Advance one Strata stage PREFILL or STEP request.
+   *
+   * @param tokens non-empty PREFILL tokens or the single STEP token.
+   * @param prefill true for PREFILL, false for STEP.
+   * @param residual host floats for a non-leading stage; exactly
+   *        count * (prefill ? prefillWidth : verifyWidth) values.
+   * @return the child's u32 element count followed by that many float32 values.
+   */
+  std::vector<float>
+  advanceStrataStage(const std::vector<std::int64_t>& tokens, bool prefill,
+                     const std::vector<float>& residual = {});
+
+  /** Strata stage advance with already validated float32 wire bytes. */
+  std::vector<float>
+  advanceStrataStageFromResidualWire(const std::vector<std::int64_t>& tokens,
+                                     bool prefill,
+                                     ndn::span<const std::uint8_t> residual);
+
   void clear();
+
+  /** True only for a backend constructed in Strata stage mode. */
+  bool
+  isStrataStage() const noexcept;
+
+  /** True when the configured stage owns the first layer range. */
+  bool
+  isLeadingStage() const noexcept;
+
+  /** True when the configured stage owns the last layer range. */
+  bool
+  isFinalStage() const noexcept;
 
   /** Kill the runner and fail any in-flight/next request. Idempotent. */
   void cancel();
@@ -151,6 +219,9 @@ private:
   struct Process;
   std::unique_ptr<Process> m_process;
 };
+
+/** The Strata stage transport shares GgufServeBackend's child lifecycle. */
+using GgufStrataStageBackend = GgufServeBackend;
 
 /** Immutable fields that must match before an idle child is reused.
  *

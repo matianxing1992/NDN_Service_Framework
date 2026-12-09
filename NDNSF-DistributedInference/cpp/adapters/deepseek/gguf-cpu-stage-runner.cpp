@@ -312,6 +312,7 @@ public:
     , m_lifetime(spec.lifetime)
     , m_protectedResidentUse(spec.protectedResidentUse)
     , m_strata(spec.ggufPipelineMaterials->strata)
+    , m_strataRange(m_role->backendAbi == GGUF_STRATA_RANGE_ABI)
     , m_limits(isGgufFolderBackend(spec.backend) ? GgufCpuStageLimits{} : readLimits(spec))
     , m_contextTokens(isGgufFolderBackend(spec.backend) ?
         folderOption(spec, "gguf_context_tokens", 0, 1 << 20) : m_limits.contextTokens)
@@ -337,7 +338,8 @@ public:
         m_evidence->artifactDigests.at(spec.role) != m_role->artifactDigest)
       throw std::invalid_argument("GGUF_CPU_RUNNER_EVIDENCE");
     if (m_strata) {
-      if (!m_residentSlot || !m_final || !cuda || m_contextTokens != m_strata->contextTokens ||
+      if (!m_residentSlot || (!m_strataRange && !m_final) || !cuda ||
+          m_contextTokens != m_strata->contextTokens ||
           m_strata->arguments.empty() || m_role->deviceSet.size() != 1) {
         throw std::invalid_argument("DI_GGUF_STRATA_RUNNER_MATERIAL");
       }
@@ -367,7 +369,8 @@ public:
       const auto timeout = folderOption(spec, "gguf_timeout_ms", 180000, 1800000);
       auto identity = makeResidentIdentity(spec, args.front(),
         "context=" + std::to_string(m_contextTokens) + ";timeout_ms=" + std::to_string(timeout));
-      identity.warmDeviceMemoryMb = headroom;
+      if (!m_strataRange)
+        identity.warmDeviceMemoryMb = headroom;
       if (std::find(identity.shards.begin(), identity.shards.end(), identity.executable) ==
           identity.shards.end())
         throw std::invalid_argument("DI_GGUF_STRATA_RUNNER_EXECUTABLE");
@@ -377,12 +380,29 @@ public:
         if (queryCudaDeviceMemory(card, nowMs, 1, 0).freeMemoryMb < memoryMb)
           throw std::runtime_error("DI_GGUF_STRATA_DEVICE_CAPACITY");
       };
-      m_residentLease = m_residentSlot->acquireStrata(identity, [&] {
-        requireDeviceCapacity(m_role->requiredDeviceMemoryMb);
-        return std::make_unique<GgufStrataSession>(args, m_contextTokens,
-          m_strata->vocabularySize, std::chrono::milliseconds(timeout),
-          std::vector<std::string>{"STRATA_NO_ARENA_THP=1", "STRATA_PREFILL_CPU_SHARE=0"});
-      });
+      if (m_strataRange) {
+        if (option("--prefill") != std::to_string(NATIVE_PREFILL_CHUNK_TOKENS_V1))
+          throw std::invalid_argument("DI_GGUF_STRATA_RANGE_CHUNK");
+        m_residentLease = m_residentSlot->acquire(identity, [&] {
+          requireDeviceCapacity(m_role->requiredDeviceMemoryMb);
+          return std::make_unique<GgufServeBackend>(args, GgufStrataStageProtocol{
+            m_contextTokens, timeout,
+            {static_cast<std::uint32_t>(m_role->layerBegin),
+             static_cast<std::uint32_t>(m_role->layerEnd)},
+            GGUF_STRATA_QWEN4_LAYERS, m_strata->vocabularySize,
+            GGUF_STRATA_QWEN4_PREFILL_WIDTH,
+            GGUF_STRATA_QWEN4_VERIFY_WIDTH, NATIVE_PREFILL_CHUNK_TOKENS_V1},
+            std::vector<std::string>{"STRATA_NO_ARENA_THP=1", "STRATA_PREFILL_CPU_SHARE=0"});
+        });
+      }
+      else {
+        m_residentLease = m_residentSlot->acquireStrata(identity, [&] {
+          requireDeviceCapacity(m_role->requiredDeviceMemoryMb);
+          return std::make_unique<GgufStrataSession>(args, m_contextTokens,
+            m_strata->vocabularySize, std::chrono::milliseconds(timeout),
+            std::vector<std::string>{"STRATA_NO_ARENA_THP=1", "STRATA_PREFILL_CPU_SHARE=0"});
+        });
+      }
       requireDeviceCapacity(headroom);
     }
     else if (m_residentSlot) {
@@ -466,7 +486,7 @@ private:
       // The slice is an adapter-local scheduling fact over an authenticated
       // epoch-zero prefill. It must not create, continue or replace any state
       // and it cannot carry a predecessor bundle.
-      if (!m_folderBackend || m_role->backendAbi != GGUF_FOLDER_RANGE_ABI ||
+      if (!m_folderBackend || !isGgufFolderRangeAbi(m_role->backendAbi) ||
           ctx.inferenceEpoch != 0 ||
           lineage.transitionKind != GenerationEpochLineageV1::PREFILL ||
           ctx.inputsByScope.find(STATE_SCOPE) != ctx.inputsByScope.end() ||
@@ -558,7 +578,7 @@ private:
       }
       const auto hiddenName = "h." + std::to_string(m_role->layerBegin);
       const auto& hidden = need(hiddenName);
-      const std::vector<std::int64_t> shape{sliceCount, 4,
+      const std::vector<std::int64_t> shape{sliceCount, m_strataRange ? 1 : 4,
                                            fixedWidth(m_role->expectedInputs, hiddenName)};
       if (m_folderBackend) {
         requireTensor(hidden, TensorElementType::Float32, shape);
@@ -575,12 +595,12 @@ private:
     NativeWorkScope work(ctx.workStatistics, "gguf-stage", NativeWorkKind::BACKEND,
                          ctx.inferenceEpoch);
     GgufServeBackend* folder = m_folder.get();
-    if (m_residentLease && !m_strata)
+    if (m_residentLease && (!m_strata || m_strataRange))
       folder = &m_residentLease->backend();
     if (m_folderBackend && !folder && !m_strata)
       throw std::runtime_error("DI_GGUF_FOLDER_SESSION_CLOSED");
     std::optional<std::int64_t> greedyToken;
-    if (m_strata) {
+    if (m_strata && !m_strataRange) {
       if (!m_residentLease || chunked ||
           ctx.inferenceEpoch >= m_strata->maxNewTokens ||
           (!resetSequence && (ids.size() != 1 || !m_greedyToken || ids.front() != *m_greedyToken))) {
@@ -605,12 +625,16 @@ private:
       try {
         if (ctx.inferenceEpoch == 0 && resetSequence)
           observeFolderChild(ctx, folder->instanceIdentity(), m_residentLease != nullptr);
-        auto values = folder->advanceFromResidualWire(ids, resetSequence, folderResidual);
+        auto values = m_strataRange ? advanceStrataRange(*folder, ids, folderResidual,
+                        resetSequence, ctx.inferenceEpoch == 0, chunkTerminal, ctx.executionGuard) :
+                        folder->advanceFromResidualWire(ids, resetSequence, folderResidual);
         if (ctx.executionGuard)
           ctx.executionGuard();
         if (m_final) {
           const auto width = fixedWidth(m_role->expectedOutputs, "logits");
-          if (values.size() != static_cast<std::size_t>(width))
+          const auto expected = m_strataRange && !chunkTerminal ? 0 :
+                                static_cast<std::size_t>(width);
+          if (values.size() != expected)
             throw std::invalid_argument("DI_GGUF_FOLDER_LOGITS_SIZE");
           if (chunkTerminal) {
             outputs.emplace("logits", makeEncodedTensorBundleViews("logits",
@@ -835,6 +859,59 @@ private:
     return packBoundary(result.boundary.hidden, result.boundary.preMix, ids, begin);
   }
 
+  std::vector<float>
+  advanceStrataRange(GgufServeBackend& backend, const std::vector<std::int64_t>& ids,
+                     ndn::span<const std::uint8_t> residual, bool reset,
+                     bool prefill, bool terminal, const std::function<void()>& requireActive) const
+  {
+    if (reset) {
+      backend.clear();
+      if (requireActive)
+        requireActive();
+    }
+    if (!prefill)
+      return backend.advanceStrataStageFromResidualWire(ids, false, residual);
+
+    constexpr std::size_t promptWidth = GGUF_STRATA_QWEN4_PREFILL_WIDTH;
+    constexpr std::size_t verifyWidth = GGUF_STRATA_QWEN4_VERIFY_WIDTH;
+    constexpr std::size_t promptBytes = promptWidth * sizeof(float);
+    constexpr std::size_t verifyBytes = verifyWidth * sizeof(float);
+    const auto promptRows = ids.size() - (terminal ? 1 : 0);
+    std::vector<float> boundary;
+    if (promptRows > 0) {
+      std::vector<std::uint8_t> promptResidual;
+      if (!residual.empty()) {
+        promptResidual.resize(promptRows * promptBytes);
+        for (std::size_t row = 0; row < promptRows; ++row) {
+          std::copy_n(residual.data() + row * verifyBytes, promptBytes,
+                      promptResidual.data() + row * promptBytes);
+        }
+      }
+      auto values = backend.advanceStrataStageFromResidualWire(
+        std::vector<std::int64_t>(ids.begin(), ids.begin() + promptRows), true, promptResidual);
+      if (requireActive)
+        requireActive();
+      if (!m_final) {
+        boundary.resize(promptRows * verifyWidth);
+        for (std::size_t row = 0; row < promptRows; ++row) {
+          std::copy_n(values.data() + row * promptWidth, promptWidth,
+                      boundary.data() + row * verifyWidth);
+        }
+      }
+    }
+    if (!terminal)
+      return boundary;
+
+    // The last prompt token stays on the decode path, as in Strata's whole-model
+    // engine. Its hand-off includes the pending write and injection coefficients.
+    auto values = backend.advanceStrataStageFromResidualWire({ids.back()}, false, residual.empty() ?
+      ndn::span<const std::uint8_t>{} : residual.subspan(promptRows * verifyBytes, verifyBytes));
+    if (m_final)
+      return values;
+    boundary.insert(boundary.end(), values.begin(), values.end());
+    return boundary;
+  }
+
   TensorBundle
   packFolderBoundary(std::vector<float> hidden, std::vector<std::int64_t> ids,
                      std::uint32_t begin) const
@@ -843,8 +920,8 @@ private:
     const auto cut = std::to_string(m_role->layerEnd);
     const auto hiddenName = "h." + cut;
     const auto width = fixedWidth(m_role->expectedOutputs, hiddenName);
-    if (hidden.size() != tensorStorageByteSize(TensorElementType::Float32, {count, 4, width}) /
-                         sizeof(float))
+    const std::vector<std::int64_t> shape{count, m_strataRange ? 1 : 4, width};
+    if (hidden.size() != tensorStorageByteSize(TensorElementType::Float32, shape) / sizeof(float))
       throw std::invalid_argument("DI_GGUF_FOLDER_RESIDUAL_SIZE");
     struct BoundaryStorage
     {
@@ -856,7 +933,7 @@ private:
       std::move(hidden), std::move(ids), boundaryPositions(count, begin)});
     auto local = std::make_shared<LocalTensorBundle>();
     local->tensors = {
-      view(hiddenName, TensorElementType::Float32, {count, 4, width}, storage->hidden),
+      view(hiddenName, TensorElementType::Float32, shape, storage->hidden),
       view("position_ids." + cut, TensorElementType::Int64, {count}, storage->positions),
       view("input_ids." + cut, TensorElementType::Int64, {1, count}, storage->ids)};
     local->owner = std::move(storage);
@@ -896,6 +973,7 @@ private:
   std::shared_ptr<const void> m_lifetime;
   std::shared_ptr<const void> m_protectedResidentUse;
   std::optional<GgufPipelineMaterials::StrataExecution> m_strata;
+  bool m_strataRange;
   GgufCpuStageLimits m_limits;
   std::uint32_t m_contextTokens;
   bool m_folderBackend;
@@ -923,13 +1001,14 @@ makeStageRunner(const NativeModelRunnerSpec& spec, bool cuda, bool folder = fals
     (cuda ? GGUF_CUDA_STAGE_BACKEND : GGUF_CPU_STAGE_BACKEND);
   const std::string_view abi = materials && materials->contract ?
     std::string_view(materials->contract->backendAbi) : std::string_view{};
-  const bool supportedAbi = strata ? abi == GGUF_STRATA_WHOLE_ABI :
+  const bool supportedAbi = strata ? abi == GGUF_STRATA_WHOLE_ABI || abi == GGUF_STRATA_RANGE_ABI :
     folder ? abi == GGUF_FOLDER_WHOLE_ABI || abi == GGUF_FOLDER_RANGE_ABI :
     abi == (cuda ? GGUF_CUDA_STAGE_ABI : GGUF_CPU_STAGE_ABI);
   if (spec.kind != "gguf" || !spec.path.empty() || !materials || !materials->contract ||
       materials->contract->selectedRole != spec.role || materials->contract->backend != backend ||
       !supportedAbi || strata != materials->strata.has_value() ||
-      (strata && (!folder || !cuda || materials->contract->layerBegin != 0 ||
+      (strata && (!folder || !cuda ||
+                  (abi == GGUF_STRATA_WHOLE_ABI && materials->contract->layerBegin != 0) ||
                   materials->contract->deviceSet.size() != 1 ||
                   materials->contract->deviceSet.front().rfind("cuda:", 0) != 0)) ||
       (!cuda && !materials->contract->deviceSet.empty())) {

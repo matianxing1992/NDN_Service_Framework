@@ -22,9 +22,10 @@ buildNativeGgufFolderCatalog(const NativeJson& root, NativeModelDescriptor descr
       pipeline != split.contains("cuts") || recipe.contains("backend_abi_by_role"))
     throw std::invalid_argument("DI_GGUF_FOLDER_ROLE_COVER");
   const auto backendAbi = recipe.at("backend_abi").get<std::string>();
-  const bool strata = backendAbi == GGUF_STRATA_WHOLE_ABI;
-  if (backendAbi != (pipeline ? GGUF_FOLDER_RANGE_ABI :
-                     strata ? GGUF_STRATA_WHOLE_ABI : GGUF_FOLDER_WHOLE_ABI))
+  const bool strataRange = backendAbi == GGUF_STRATA_RANGE_ABI;
+  const bool strata = strataRange || backendAbi == GGUF_STRATA_WHOLE_ABI;
+  if (pipeline ? !isGgufFolderRangeAbi(backendAbi) :
+                 (backendAbi != GGUF_STRATA_WHOLE_ABI && backendAbi != GGUF_FOLDER_WHOLE_ABI))
     throw std::invalid_argument("DI_GGUF_FOLDER_ABI");
   for (const auto& name : roleNames) {
     const auto& budget = resources.at(name);
@@ -53,6 +54,10 @@ buildNativeGgufFolderCatalog(const NativeJson& root, NativeModelDescriptor descr
     source.at("gguf_folder").get<std::string>(), model.canonicalSourceDigest,
     control.maxSourceBytes, false, [&] { control.requireActive(); });
   model.canonicalSourceBytes = folder.sourceBytes;
+  if (strataRange && (folder.architecture != "qwen4exp" ||
+                      folder.layerCount != GGUF_STRATA_QWEN4_LAYERS ||
+                      folder.embeddingWidth != GGUF_STRATA_QWEN4_EMBEDDING))
+    throw std::invalid_argument("DI_GGUF_STRATA_RANGE_GEOMETRY");
   const auto contextBudget = recipe.at("context_tokens").get<std::uint64_t>();
   if (!recipe.at("context_tokens").is_number_unsigned() || contextBudget == 0 ||
       contextBudget > folder.contextTokens)
@@ -109,6 +114,12 @@ buildNativeGgufFolderCatalog(const NativeJson& root, NativeModelDescriptor descr
                  {tokens, std::int64_t{4}, static_cast<std::int64_t>(folder.embeddingWidth)}, {}},
                 {"position_ids" + suffix, "int64", {tokens}, {}},
                 {"input_ids" + suffix, "int64", {std::int64_t{1}, tokens}, {}}};
+    if (strataRange) {
+      // One signed row schema serves both phases. Prefill rows use a zero
+      // tail in place of the decode hand-off's pending write and injection.
+      boundary.front().shape = {tokens, std::int64_t{1},
+                                 std::int64_t{GGUF_STRATA_QWEN4_VERIFY_WIDTH}};
+    }
     for (const auto& port : boundary) {
       graph.edges.push_back({port.name, graph.topologicalOrder[cut - 1],
                              {graph.topologicalOrder[cut]}, port});
