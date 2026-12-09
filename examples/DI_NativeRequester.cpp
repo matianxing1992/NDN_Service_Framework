@@ -378,10 +378,15 @@ validateStreamEvent(const std::vector<std::int64_t>& expected,
     std::stringstream stream(std::string(event.payload.begin(), event.payload.end()));
     ptree value;
     boost::property_tree::read_json(stream, value);
-    if (value.get<std::string>("schema", {}) != "GenerationTokenEventV1" ||
-        value.get<std::int64_t>("tokenId", std::numeric_limits<std::int64_t>::min()) != expected[index] ||
-        value.get<std::uint64_t>("tokenEpoch", 0) != index + 1)
-      throw std::runtime_error("event sequence mismatch");
+    const auto schemaMatches = value.get<std::string>("schema", {}) == "GenerationTokenEventV1";
+    const auto token = value.get<std::int64_t>("tokenId", std::numeric_limits<std::int64_t>::min());
+    const auto epoch = value.get<std::uint64_t>("tokenEpoch", 0);
+    if (!schemaMatches || token != expected[index] || epoch != index + 1) {
+      throw std::runtime_error("event sequence mismatch at epoch " + std::to_string(index + 1) +
+        " expectedToken=" + std::to_string(expected[index]) +
+        " observedToken=" + std::to_string(token) + " observedEpoch=" + std::to_string(epoch) +
+        " schemaMatches=" + (schemaMatches ? "true" : "false"));
+    }
   }
   catch (const std::exception& error) {
     const std::string message = error.what();

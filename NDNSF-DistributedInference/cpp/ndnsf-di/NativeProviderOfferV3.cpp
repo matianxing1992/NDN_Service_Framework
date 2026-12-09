@@ -1,5 +1,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV3.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "request-work-statistics.hpp"
 
 #include <boost/scope_exit.hpp>
@@ -123,8 +125,94 @@ reject(const std::string& reason)
 }
 
 std::string
+canonicalTopology(const NativeProviderOfferV3Config& config)
+{
+  const bool cuda = std::any_of(config.devices.begin(), config.devices.end(),
+    [] (const std::string& device) { return device.rfind("cuda:", 0) == 0; });
+  return nativeCanonicalJson(NativeJson{{"backend", cuda ? "cuda" : "cpu"},
+    {"devices", config.devices}, {"provider", config.provider}, {"topology_digest", ""}});
+}
+
+std::string
+canonicalResidentDeviceMemory(const NativeProviderOfferV3Config& config,
+                              const std::vector<NativeDeviceResourceObservationV3>& resources,
+                              const std::string& graphDigest, const std::string& modelContentDigest,
+                              const std::string& topology, std::uint64_t nowMs,
+                              std::uint64_t deadlineMs)
+{
+  const bool graphBound = graphDigest != UNBOUND_GRAPH_DIGEST;
+  auto rows = NativeJson::array();
+  const bool coldCapability = std::find(config.capabilities.begin(), config.capabilities.end(),
+    NATIVE_GGUF_RESIDENT_DEVICE_MEMORY_V1) != config.capabilities.end();
+  const bool warmCapability = std::find(config.capabilities.begin(), config.capabilities.end(),
+    NATIVE_GGUF_RESIDENT_WARM_DEVICE_MEMORY_V1) != config.capabilities.end();
+  if ((!graphBound && !isDigest(modelContentDigest)) || !config.observeResidentDeviceMemory ||
+      (!coldCapability && !warmCapability))
+    return "[]";
+  const auto topologyDigest = sha256Digest(topology);
+  const auto observations = config.observeResidentDeviceMemory();
+  if (observations.size() > config.acceptedRoles.size())
+    return "[]";
+  for (const auto& row : observations) {
+    const bool cold = row.residentDeviceMemoryMb != 0;
+    const bool warm = row.residentWarmDeviceMemoryMb != 0;
+    // One scoped proof carries either its claimed cold allocation or the warm
+    // headroom for the next request, never both and never neither.
+    if (cold == warm || (cold && !coldCapability) || (warm && !warmCapability) ||
+        (warm && row.backend != GGUF_STRATA_CUDA_BACKEND))
+      continue;
+    if (row.runtimeGeneration == 0 ||
+        row.deviceSet.size() != 1 || !isDigest(row.modelManifestDigest) ||
+        !isDigest(row.graphDigest) || row.protectionEpoch.empty() ||
+        (graphBound ? row.graphDigest != graphDigest :
+                      row.modelManifestDigest != modelContentDigest) ||
+        !isDigest(row.artifactDigest) || !isDigest(row.artifactProfileDigest) ||
+        !isDigest(row.assemblySpecDigest) ||
+        std::find(config.acceptedRoles.begin(), config.acceptedRoles.end(), row.role) ==
+          config.acceptedRoles.end() ||
+        std::find(config.backends.begin(), config.backends.end(), row.backend) ==
+          config.backends.end())
+      continue;
+    const auto device = std::find_if(resources.begin(), resources.end(), [&] (const auto& sample) {
+      return sample.device == row.deviceSet.front();
+    });
+    if (device == resources.end() || device->freeMemoryMb > device->totalMemoryMb)
+      continue;
+    if (cold && row.residentDeviceMemoryMb > device->totalMemoryMb - device->freeMemoryMb)
+      continue;
+    // Warm proof states free headroom, so it is bounded by observed free memory
+    // rather than by physical usage.
+    if (warm && row.residentWarmDeviceMemoryMb > device->freeMemoryMb)
+      continue;
+    const auto instance = config.bootEpoch + ":" + std::to_string(row.runtimeGeneration);
+    const auto identity = nativeCanonicalJson(NativeJson{
+      {"artifact", row.artifactDigest}, {"instance", instance}, {"role", row.role},
+      {"rank", row.rank}, {"recipe", row.assemblySpecDigest}});
+    NativeJson proof{
+      {"artifact_digest", row.artifactDigest}, {"role", row.role}, {"rank", row.rank},
+      {"tier", "GPU"}, {"device_set", row.deviceSet}, {"boot_epoch", config.bootEpoch},
+      {"process_epoch", config.bootEpoch}, {"topology_digest", topologyDigest},
+      {"captured_at_ms", nowMs}, {"expires_at_ms", deadlineMs},
+      {"proof_digest", ""}, {"missing_verified_bytes", 0},
+      {"estimated_assembly_ms", 0.0}, {"estimated_load_ms", 0.0},
+      {"residency_class", "LOADED_RUNTIME"}, {"identity_digest", sha256Digest(identity)},
+      {"assembly_spec_digest", row.assemblySpecDigest},
+      {"model_manifest_digest", row.modelManifestDigest},
+      {"artifact_profile_digest", row.artifactProfileDigest}, {"graph_digest", row.graphDigest},
+      {"backend", row.backend}, {"protection_epoch", row.protectionEpoch},
+      {"runtime_generation", row.runtimeGeneration}, {"fencing_token", instance}};
+    proof[warm ? "resident_warm_device_memory_mb" : "resident_device_memory_mb"] =
+      warm ? row.residentWarmDeviceMemoryMb : row.residentDeviceMemoryMb;
+    rows.push_back(std::move(proof));
+  }
+  return nativeCanonicalJson(rows);
+}
+
+std::string
 canonicalOffer(const NativeProviderOfferV3Config& config,
                const std::vector<NativeDeviceResourceObservationV3>& resources,
+               const std::string& topology,
+               const std::string& residency,
                const std::string& requestId,
                std::uint64_t attempt,
                const std::string& modelDigest,
@@ -133,10 +221,6 @@ canonicalOffer(const NativeProviderOfferV3Config& config,
                std::uint64_t expiresAtMs,
                const std::optional<std::string>& signature)
 {
-  const auto topologyBackend = std::any_of(
-    config.devices.begin(), config.devices.end(), [] (const std::string& device) {
-      return device.rfind("cuda:", 0) == 0;
-    }) ? "cuda" : "cpu";
   std::ostringstream output;
   output << "{\"accepted_roles\":" << stringArray(config.acceptedRoles)
          << ",\"ack_reservation\":false"
@@ -158,7 +242,7 @@ canonicalOffer(const NativeProviderOfferV3Config& config,
          << ",\"provider\":" << quote(config.provider)
          << ",\"queue_depth\":0"
          << ",\"request_id\":" << quote(requestId)
-         << ",\"residency\":[]"
+         << ",\"residency\":" << residency
          << ",\"resources\":[";
   for (std::size_t i = 0; i < resources.size(); ++i) {
     const auto& resource = resources[i];
@@ -181,10 +265,7 @@ canonicalOffer(const NativeProviderOfferV3Config& config,
   }
   output << ",\"signer_key_id\":" << quote(config.signerKeyId)
          << ",\"status\":true"
-         << ",\"topology\":{\"backend\":" << quote(topologyBackend)
-         << ",\"devices\":" << stringArray(config.devices)
-         << ",\"provider\":" << quote(config.provider)
-         << ",\"topology_digest\":\"\"}}";
+         << ",\"topology\":" << topology << '}';
   return output.str();
 }
 
@@ -250,7 +331,7 @@ issueNativeProviderOfferV3(const std::vector<std::uint8_t>& requestPayload,
   if (deadlineMs <= nowMs) {
     return reject("DI_V3_REQUEST_EXPIRED");
   }
-  auto graphDigest = root.get<std::string>("graphDigest", "");
+  auto graphDigest = root.get<std::string>("graphDigest", root.get<std::string>("graph_digest", ""));
   if (graphDigest.empty() && task) {
     graphDigest = task->get<std::string>("graph_digest", "");
   }
@@ -292,8 +373,13 @@ issueNativeProviderOfferV3(const std::vector<std::uint8_t>& requestPayload,
       return reject("DI_V3_GPU_RESOURCE_UNAVAILABLE");
     }
   }
+  const auto topology = canonicalTopology(config);
+  const auto modelContentDigest = root.get<std::string>("model.content_digest", "");
+  const auto residency = canonicalResidentDeviceMemory(
+    config, resources, graphDigest, modelContentDigest, topology, nowMs, deadlineMs);
   const auto unsignedOffer = canonicalOffer(
-    config, resources, requestId, attempt, modelDigest, graphDigest, nowMs, deadlineMs,
+    config, resources, topology, residency, requestId, attempt, modelDigest, graphDigest,
+    nowMs, deadlineMs,
     std::nullopt);
   NativeWorkScope signingWork(work, "ack-offer-sign", NativeWorkKind::UNCLASSIFIED);
   const auto signature = config.signDigest(sha256Digest(unsignedOffer));
@@ -305,7 +391,8 @@ issueNativeProviderOfferV3(const std::vector<std::uint8_t>& requestPayload,
   result.status = true;
   result.message = "DI_PLACEMENT_V3_OFFER";
   result.payload = canonicalOffer(
-    config, resources, requestId, attempt, modelDigest, graphDigest, nowMs, deadlineMs, signature);
+    config, resources, topology, residency, requestId, attempt, modelDigest, graphDigest,
+    nowMs, deadlineMs, signature);
   result.pendingStateTtlMs = deadlineMs - nowMs;
   if (work) {
     work->addCount("ack.v3OfferRepresentationBytes", result.payload.size());

@@ -14,8 +14,10 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <variant>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <mutex>
 #include <poll.h>
@@ -160,6 +162,22 @@ parseMoeCacheCpuSharePct(const std::string& text)
 
 } // namespace
 
+GgufFileIdentity
+nativeGgufFileIdentity(const std::filesystem::path& path)
+{
+  struct stat info{};
+  if (path.empty() || ::lstat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode))
+    throw std::invalid_argument("DI_GGUF_FILE_IDENTITY");
+  GgufFileIdentity identity;
+  identity.path = path.string();
+  identity.device = static_cast<std::uint64_t>(info.st_dev);
+  identity.inode = static_cast<std::uint64_t>(info.st_ino);
+  identity.size = static_cast<std::uint64_t>(info.st_size);
+  identity.ctimeNs = static_cast<std::uint64_t>(info.st_ctim.tv_sec) * 1000000000ULL +
+    static_cast<std::uint64_t>(info.st_ctim.tv_nsec);
+  return identity;
+}
+
 GgufProcessBackend::GgufProcessBackend(std::string runner, std::string model,
                                        std::uint32_t threads,
                                        std::int32_t gpuLayers)
@@ -254,12 +272,15 @@ struct GgufServeBackend::Process
   int child = -1;
   int input = -1;
   int output = -1;
+  std::uint64_t instanceId = 0;
   std::uint32_t contextTokens = 0;
   bool failed = false;
   std::atomic<bool> cancelled{false};
   std::uint32_t timeoutMs = 0;
   bool incremental = false;
   bool receivesResidual = false;
+  bool reportResidentDeviceMemory = false;
+  std::atomic<std::uint64_t> residentDeviceMemoryMb{0};
   std::mutex mutex;
 };
 
@@ -271,9 +292,12 @@ GgufServeBackend::GgufServeBackend(std::string runner, std::string model,
                                    std::uint32_t moeCacheMib,
                                    std::uint32_t moeCacheCpuSharePct,
                                    bool incremental, std::int32_t cudaDevice,
-                                   std::optional<GgufServeStageRange> layers)
+                                   std::optional<GgufServeStageRange> layers,
+                                   bool reportResidentDeviceMemory)
   : m_process(std::make_unique<Process>())
 {
+  static std::atomic<std::uint64_t> sequence{0};
+  m_process->instanceId = sequence.fetch_add(1, std::memory_order_relaxed) + 1;
   if (runner.empty() || model.empty() || threads == 0 || gpuLayers < 0 ||
       contextTokens == 0)
     throw std::invalid_argument("GGUF_SERVE_ARGUMENT");
@@ -288,6 +312,8 @@ GgufServeBackend::GgufServeBackend(std::string runner, std::string model,
     throw std::invalid_argument("GGUF_SERVE_INCREMENTAL_ARGUMENT");
   if (layers && (!incremental || layers->begin >= layers->end))
     throw std::invalid_argument("GGUF_SERVE_STAGE_RANGE");
+  if (reportResidentDeviceMemory && (!incremental || cudaDevice < 0))
+    throw std::invalid_argument("GGUF_SERVE_RESIDENT_DEVICE_MEMORY_ARGUMENT");
   if (access(runner.c_str(), X_OK) != 0)
     throw std::invalid_argument("GGUF_SERVE_RUNNER_NOT_EXECUTABLE");
   if (access(model.c_str(), R_OK) != 0)
@@ -329,6 +355,8 @@ GgufServeBackend::GgufServeBackend(std::string runner, std::string model,
     arguments.push_back("--stage-layer-end");
     arguments.push_back(std::to_string(layers->end));
   }
+  if (reportResidentDeviceMemory)
+    arguments.push_back("--report-resident-device-memory");
   std::vector<char*> argv;
   for (auto& argument : arguments) argv.push_back(argument.data());
   argv.push_back(nullptr);
@@ -357,6 +385,7 @@ GgufServeBackend::GgufServeBackend(std::string runner, std::string model,
   m_process->timeoutMs = timeoutMs;
   m_process->incremental = incremental;
   m_process->receivesResidual = layers && layers->begin != 0;
+  m_process->reportResidentDeviceMemory = reportResidentDeviceMemory;
   if (incremental) {
     char ready[4] = {};
     if (!readExact(m_process->output, ready, sizeof(ready), timeoutMs) ||
@@ -400,6 +429,14 @@ std::vector<float>
 GgufServeBackend::advance(const std::vector<std::int64_t>& tokens, bool reset,
                           const std::vector<float>& residual)
 {
+  return advanceFromResidualWire(tokens, reset,
+    {reinterpret_cast<const std::uint8_t*>(residual.data()), residual.size() * sizeof(float)});
+}
+
+std::vector<float>
+GgufServeBackend::advanceFromResidualWire(const std::vector<std::int64_t>& tokens, bool reset,
+                                         ndn::span<const std::uint8_t> residual)
+{
   return request(tokens, reset ? "reset " : "append ", residual);
 }
 
@@ -411,7 +448,7 @@ GgufServeBackend::clear()
 
 std::vector<float>
 GgufServeBackend::request(const std::vector<std::int64_t>& tokens, const char* command,
-                          const std::vector<float>& residual)
+                          ndn::span<const std::uint8_t> residual)
 {
   std::lock_guard<std::mutex> lock(m_process->mutex);
   if (m_process->cancelled.load())
@@ -422,7 +459,8 @@ GgufServeBackend::request(const std::vector<std::int64_t>& tokens, const char* c
     throw std::invalid_argument("GGUF_SERVE_PROTOCOL");
   const auto clear = command != nullptr && std::strcmp(command, "clear") == 0;
   if ((!clear && m_process->receivesResidual) != !residual.empty() ||
-      residual.size() > (1u << 24))
+      residual.size() % sizeof(float) != 0 ||
+      residual.size() / sizeof(float) > (1u << 24))
     throw std::invalid_argument("GGUF_SERVE_RESIDUAL_COUNT");
   if (tokens.empty() && !clear)
     throw std::runtime_error("GGUF_SERVE_TOKENS_EMPTY");
@@ -444,7 +482,7 @@ GgufServeBackend::request(const std::vector<std::int64_t>& tokens, const char* c
     poison("GGUF_SERVE_TIMEOUT");
   if (!writeAll(m_process->input, line.data(), line.size(), m_process->timeoutMs) ||
       !writeAll(m_process->input, reinterpret_cast<const char*>(residual.data()),
-                residual.size() * sizeof(float), m_process->timeoutMs))
+                residual.size(), m_process->timeoutMs))
     poison("GGUF_SERVE_WRITE");
   if (!waitFd(m_process->output, POLLIN, m_process->timeoutMs))
     poison("GGUF_SERVE_TIMEOUT");
@@ -452,8 +490,15 @@ GgufServeBackend::request(const std::vector<std::int64_t>& tokens, const char* c
   if (!readExact(m_process->output, &count, sizeof(count), m_process->timeoutMs) ||
       (count == 0) != clear || count > (1u << 24))
     poison("GGUF_SERVE_COUNT");
-  if (clear)
+  if (clear) {
+    if (m_process->reportResidentDeviceMemory) {
+      std::uint64_t memoryMb = 0;
+      if (!readExact(m_process->output, &memoryMb, sizeof(memoryMb), m_process->timeoutMs))
+        poison("GGUF_SERVE_RESIDENT_DEVICE_MEMORY_READ");
+      m_process->residentDeviceMemoryMb.store(memoryMb);
+    }
     return {};
+  }
   std::vector<float> result(count);
   if (!waitFd(m_process->output, POLLIN, m_process->timeoutMs))
     poison("GGUF_SERVE_TIMEOUT");
@@ -468,6 +513,271 @@ GgufServeBackend::cancel()
 {
   if (!m_process || m_process->cancelled.exchange(true)) return;
   if (m_process->child > 0) kill(m_process->child, SIGKILL);
+}
+
+std::uint64_t
+GgufServeBackend::instanceIdentity() const noexcept
+{
+  return m_process ? m_process->instanceId : 0;
+}
+
+bool
+GgufServeBackend::isRunning() const noexcept
+{
+  if (m_process->cancelled.load())
+    return false;
+  pollfd pipe{m_process->output, 0, 0};
+  return poll(&pipe, 1, 0) == 0;
+}
+
+std::uint64_t
+GgufServeBackend::residentDeviceMemoryMb() const noexcept
+{
+  return isRunning() ? m_process->residentDeviceMemoryMb.load() : 0;
+}
+
+GgufResidentLease::GgufResidentLease(std::shared_ptr<GgufResidentSlot> slot,
+                                     std::uint64_t generation)
+  : m_slot(std::move(slot))
+  , m_generation(generation)
+{
+}
+
+GgufResidentLease::~GgufResidentLease()
+{
+  if (!m_released)
+    poison();
+}
+
+GgufServeBackend&
+GgufResidentLease::backend()
+{
+  if (m_released)
+    throw std::logic_error("DI_GGUF_RESIDENT_LEASE_RELEASED");
+  return m_slot->leasedBackend(m_generation);
+}
+
+const GgufServeBackend&
+GgufResidentLease::backend() const
+{
+  if (m_released)
+    throw std::logic_error("DI_GGUF_RESIDENT_LEASE_RELEASED");
+  return m_slot->leasedBackend(m_generation);
+}
+
+GgufStrataSession&
+GgufResidentLease::strataBackend()
+{
+  if (m_released)
+    throw std::logic_error("DI_GGUF_RESIDENT_LEASE_RELEASED");
+  return m_slot->leasedStrata(m_generation);
+}
+
+void
+GgufResidentLease::releaseHealthy()
+{
+  if (m_released) return;
+  try {
+    m_slot->clearLeasedChild(m_generation);
+  }
+  catch (...) {
+    poison();
+    throw;
+  }
+  m_released = true;
+  m_slot->releaseHealthy(m_generation);
+}
+
+void
+GgufResidentLease::poison() noexcept
+{
+  if (m_released) return;
+  m_released = true;
+  m_slot->poison(m_generation);
+}
+
+GgufResidentSlot::~GgufResidentSlot()
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  discardChild();
+}
+
+std::unique_ptr<GgufResidentLease>
+GgufResidentSlot::acquire(const GgufResidentIdentity& identity,
+                          const BackendFactory& create)
+{
+  if (!create)
+    throw std::invalid_argument("DI_GGUF_RESIDENT_FACTORY");
+  return acquireChild(identity, ChildKind::SERVE, [&create] {
+    return Child{std::in_place_index<static_cast<std::size_t>(ChildKind::SERVE)>,
+                 create()};
+  });
+}
+
+std::unique_ptr<GgufResidentLease>
+GgufResidentSlot::acquireStrata(const GgufResidentIdentity& identity,
+                                const StrataFactory& create)
+{
+  if (!create)
+    throw std::invalid_argument("DI_GGUF_RESIDENT_FACTORY");
+  return acquireChild(identity, ChildKind::STRATA, [&create] {
+    return Child{std::in_place_index<static_cast<std::size_t>(ChildKind::STRATA)>,
+                 create()};
+  });
+}
+
+std::unique_ptr<GgufResidentLease>
+GgufResidentSlot::acquireChild(const GgufResidentIdentity& identity,
+                               ChildKind kind, const ChildFactory& create)
+{
+  std::unique_lock<std::mutex> lock(m_mutex);
+  if (m_busy)
+    throw std::runtime_error("DI_GGUF_RESIDENT_BUSY");
+  if (!std::holds_alternative<std::monostate>(m_child) &&
+      (m_child.index() != static_cast<std::size_t>(kind) ||
+       !(m_identity == identity) || !childUsable())) {
+    // Close an incompatible or unusable idle child before constructing its
+    // replacement.
+    discardChild();
+  }
+  const bool reuse = !std::holds_alternative<std::monostate>(m_child);
+  if (!reuse)
+    m_identity = identity;
+  auto lease = std::unique_ptr<GgufResidentLease>(
+    new GgufResidentLease(shared_from_this(), m_generation + 1));
+  m_busy = true;
+  const auto generation = ++m_generation;
+  lock.unlock();
+  if (reuse)
+    return lease;
+
+  auto child = create();
+  const auto present = [](const Child& value) {
+    if (const auto* serve = std::get_if<std::unique_ptr<GgufServeBackend>>(&value))
+      return static_cast<bool>(*serve);
+    if (const auto* strata = std::get_if<std::unique_ptr<GgufStrataSession>>(&value))
+      return static_cast<bool>(*strata);
+    return false;
+  };
+  if (child.index() != static_cast<std::size_t>(kind) || !present(child))
+    throw std::runtime_error("DI_GGUF_RESIDENT_FACTORY");
+  {
+    std::lock_guard<std::mutex> install(m_mutex);
+    if (m_generation != generation) {
+      child = Child{};
+      throw std::runtime_error("DI_GGUF_RESIDENT_STALE");
+    }
+    m_child = std::move(child);
+  }
+  return lease;
+}
+
+void
+GgufResidentSlot::discardChild() noexcept
+{
+  m_child = Child{};
+  m_identity = {};
+}
+
+bool
+GgufResidentSlot::childUsable() const noexcept
+{
+  if (const auto* serve = std::get_if<std::unique_ptr<GgufServeBackend>>(&m_child))
+    return *serve && (*serve)->isRunning();
+  if (const auto* strata = std::get_if<std::unique_ptr<GgufStrataSession>>(&m_child))
+    return *strata && (*strata)->isAlive();
+  return false;
+}
+
+void
+GgufResidentSlot::clearLeasedChild(std::uint64_t generation)
+{
+  GgufServeBackend* serve = nullptr;
+  GgufStrataSession* strata = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_generation != generation || !m_busy)
+      throw std::runtime_error("DI_GGUF_RESIDENT_LEASE");
+    if (auto* child = std::get_if<std::unique_ptr<GgufServeBackend>>(&m_child)) {
+      if (!*child)
+        throw std::runtime_error("DI_GGUF_RESIDENT_LEASE");
+      serve = child->get();
+    }
+    else if (auto* child = std::get_if<std::unique_ptr<GgufStrataSession>>(&m_child)) {
+      if (!*child)
+        throw std::runtime_error("DI_GGUF_RESIDENT_LEASE");
+      strata = child->get();
+    }
+    else {
+      throw std::runtime_error("DI_GGUF_RESIDENT_LEASE");
+    }
+  }
+  if (serve != nullptr)
+    serve->clear();
+  else
+    strata->stopAndDrain();
+}
+
+std::optional<GgufResidentSlot::DeviceMemoryObservation>
+GgufResidentSlot::observeIdleDeviceMemory() const
+{
+  std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
+  if (!lock.owns_lock() || m_busy)
+    return std::nullopt;
+  if (m_identity.warmDeviceMemoryMb != 0 &&
+      std::holds_alternative<std::unique_ptr<GgufStrataSession>>(m_child) && childUsable()) {
+    return DeviceMemoryObservation{m_identity, m_generation, 0, m_identity.warmDeviceMemoryMb};
+  }
+  const auto* serve = std::get_if<std::unique_ptr<GgufServeBackend>>(&m_child);
+  if (serve == nullptr || !*serve)
+    return std::nullopt;
+  const auto memoryMb = (*serve)->residentDeviceMemoryMb();
+  if (memoryMb == 0)
+    return std::nullopt;
+  return DeviceMemoryObservation{m_identity, (*serve)->instanceIdentity(), memoryMb};
+}
+
+void
+GgufResidentSlot::releaseHealthy(std::uint64_t generation) noexcept
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  if (m_generation == generation && m_busy)
+    m_busy = false;
+}
+
+void
+GgufResidentSlot::poison(std::uint64_t generation) noexcept
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  if (m_generation != generation)
+    return;
+  discardChild();
+  m_busy = false;
+  ++m_generation;
+}
+
+GgufServeBackend&
+GgufResidentSlot::leasedBackend(std::uint64_t generation)
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  if (m_generation != generation || !m_busy)
+    throw std::runtime_error("DI_GGUF_RESIDENT_LEASE");
+  auto* serve = std::get_if<std::unique_ptr<GgufServeBackend>>(&m_child);
+  if (serve == nullptr || !*serve)
+    throw std::runtime_error("DI_GGUF_RESIDENT_ALTERNATIVE");
+  return **serve;
+}
+
+GgufStrataSession&
+GgufResidentSlot::leasedStrata(std::uint64_t generation)
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  if (m_generation != generation || !m_busy)
+    throw std::runtime_error("DI_GGUF_RESIDENT_LEASE");
+  auto* strata = std::get_if<std::unique_ptr<GgufStrataSession>>(&m_child);
+  if (strata == nullptr || !*strata)
+    throw std::runtime_error("DI_GGUF_RESIDENT_ALTERNATIVE");
+  return **strata;
 }
 
 GgufLogitsRunner::GgufLogitsRunner(std::shared_ptr<GgufLogitsBackend> backend,

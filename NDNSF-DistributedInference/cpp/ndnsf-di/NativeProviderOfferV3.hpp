@@ -35,6 +35,8 @@ struct NativeProviderOfferV3Config
   // The optional per-call collector is borrowed and must not be retained.
   std::function<std::vector<NativeDeviceResourceObservationV3>(
     std::uint64_t, const std::shared_ptr<NativeWorkStatistics>&)> observeResources;
+  /** Report local, idle GGUF allocations for request-scoped filtering. */
+  std::function<std::vector<NativeResidencyObservationV3>()> observeResidentDeviceMemory;
   std::function<std::string(const std::string&)> signDigest;
   /** Local observations only; never changes the signed offer or admission. */
   std::function<void(const std::string&, const NativeWorkStatisticsSnapshot&)> workObserver;

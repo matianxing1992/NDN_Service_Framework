@@ -3,6 +3,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativePhaseTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 #include "ndn-service-framework/segment-manifest.hpp"
 
@@ -227,12 +228,14 @@ NativeTensorEndpointV3 staticEndpoint(const NativeTensorEndpointV3& source)
   return e;
 }
 std::uint64_t fixedBundleBytes(const NativeSelectionRoleV3& producer,
-                              const std::vector<std::string>& names)
+                              const std::vector<std::string>& names,
+                              std::size_t tokenCount = 0,
+                              std::optional<TensorBundleEncodingMember> lineage = {})
 {
   try {
     if (names.empty()) return 0;
     std::vector<TensorBundleEncodingMember> members;
-    members.reserve(names.size());
+    members.reserve(names.size() + (lineage ? 1 : 0));
     for (const auto& name : names) {
       const NativeAssemblyTensorContractV3* found = nullptr;
       const auto match = [&](const auto& contracts) {
@@ -248,17 +251,43 @@ std::uint64_t fixedBundleBytes(const NativeSelectionRoleV3& producer,
       if (!found) return 0;
       std::uint64_t bytes = tensorElementByteSize(tensorElementTypeFromName(found->dtype));
       for (const auto& dimension : found->shape) {
-        if (!std::holds_alternative<std::int64_t>(dimension)) return 0;
-        const auto value = std::get<std::int64_t>(dimension);
+        const auto* fixed = std::get_if<std::int64_t>(&dimension);
+        if (!fixed && (tokenCount == 0 || std::get<std::string>(dimension) != "tokens"))
+          return 0;
+        const auto value = fixed ? *fixed : static_cast<std::int64_t>(tokenCount);
         if (value < 0 || (bytes != 0 && static_cast<std::uint64_t>(value) >
             std::numeric_limits<std::uint64_t>::max() / bytes)) return 0;
         bytes *= static_cast<std::uint64_t>(value);
       }
       members.push_back({name.size(), found->shape.size(), bytes});
     }
+    if (lineage) members.push_back(*lineage);
     return tensorBundleEncodedSize(members);
   }
   catch (const std::exception&) { return 0; }
+}
+
+TensorBundleEncodingMember
+generationLineageMember(const NativeTensorEndpointV3& endpoint,
+                        const NativeGenerationExecutionContractV1& generation,
+                        std::uint32_t newTokens, const char* transition)
+{
+  // All counters are fixed width and the two runtime digests have the same
+  // encoded length as the sealed plan digest. Only field lengths are used here.
+  GenerationEpochLineageV1 layout;
+  layout.requestId = endpoint.requestId;
+  layout.attemptEpoch = endpoint.attempt;
+  layout.planDigest = endpoint.planDigest;
+  layout.generationId = generation.generationId;
+  layout.streamEpoch = 1;
+  layout.inferenceEpoch = transition == std::string_view(GenerationEpochLineageV1::PREFILL) ? 0 : 1;
+  layout.transitionKind = transition;
+  layout.logicalPrefixDigest = endpoint.planDigest;
+  layout.logicalPrefixTokenCount = newTokens;
+  layout.positionDigest = endpoint.planDigest;
+  layout.producerRole = endpoint.producerRole;
+  layout.consumerRole = endpoint.consumerRoles.front();
+  return {generationEpochLineageTensorName().size(), 1, generationEpochLineageWireSize(layout)};
 }
 
 std::uint64_t
@@ -281,29 +310,13 @@ generationPartialBytes(const NativeStepSlotSpec& output, const NativeTensorEndpo
       return 0;
     }
   }
-
-  // All counters are fixed width and the two runtime digests have the same
-  // encoded length as the sealed plan digest. Only field lengths are used here.
-  GenerationEpochLineageV1 layout;
-  layout.requestId = endpoint.requestId;
-  layout.attemptEpoch = endpoint.attempt;
-  layout.planDigest = endpoint.planDigest;
-  layout.generationId = generation.generationId;
-  layout.streamEpoch = 1;
-  layout.inferenceEpoch = transition == std::string_view(GenerationEpochLineageV1::PREFILL) ? 0 : 1;
-  layout.transitionKind = transition;
-  layout.logicalPrefixDigest = endpoint.planDigest;
-  layout.logicalPrefixTokenCount = static_cast<std::uint32_t>(newTokens);
-  layout.positionDigest = endpoint.planDigest;
-  layout.producerRole = endpoint.producerRole;
-  layout.consumerRole = endpoint.consumerRoles.front();
   try {
     const auto bytes = tensorStorageByteSize(tensorElementTypeFromName(output.dtype), shape);
-    const auto lineageBytes = generationEpochLineageWireSize(layout);
     const auto& name = endpoint.bundleTensorNames.empty()
       ? output.slotId : endpoint.bundleTensorNames.front();
     return tensorBundleEncodedSize({{name.size(), shape.size(), bytes},
-      {generationEpochLineageTensorName().size(), 1, lineageBytes}});
+      generationLineageMember(endpoint, generation, static_cast<std::uint32_t>(newTokens),
+                              transition)});
   }
   catch (const std::invalid_argument&) { return 0; }
   catch (const std::length_error&) { return 0; }
@@ -359,6 +372,62 @@ NativePlanProjectionBuilder::certifyEndpoint(NativeTensorEndpointV3& endpoint)
   certifyEndpointImpl(endpoint);
 }
 
+std::uint32_t
+NativePlanProjectionBuilder::prefillChunkCount(std::uint32_t tokenCount)
+{
+  if (tokenCount <= NATIVE_PREFILL_CHUNK_TOKENS_V1 ||
+      tokenCount > NATIVE_MAX_PREFILL_CHUNKS_V1 * NATIVE_PREFILL_CHUNK_TOKENS_V1)
+    return 0;
+  return static_cast<std::uint32_t>(
+    (static_cast<std::uint64_t>(tokenCount) + NATIVE_PREFILL_CHUNK_TOKENS_V1 - 1) /
+    NATIVE_PREFILL_CHUNK_TOKENS_V1);
+}
+
+std::uint32_t
+NativePlanProjectionBuilder::prefillChunkTokenCount(std::uint32_t tokenCount,
+                                                    std::uint32_t ordinal)
+{
+  const auto chunks = prefillChunkCount(tokenCount);
+  if (chunks == 0 || ordinal >= chunks) return 0;
+  const auto position = static_cast<std::uint64_t>(ordinal) * NATIVE_PREFILL_CHUNK_TOKENS_V1;
+  const auto remaining = static_cast<std::uint64_t>(tokenCount) - position;
+  return static_cast<std::uint32_t>(
+    std::min<std::uint64_t>(remaining, NATIVE_PREFILL_CHUNK_TOKENS_V1));
+}
+
+NativeTensorEndpointV3
+NativePlanProjectionBuilder::derivePrefillChunkEndpoint(
+  const NativeTensorEndpointV3& base, std::uint32_t ordinal)
+{
+  const auto chunks = prefillChunkCount(base.prefillTokenCount);
+  if (chunks == 0 || ordinal >= chunks || base.sourceKind != "ROLE" ||
+      base.operation != "PIPELINE" || base.namingOperationStride == 0 ||
+      base.round >= base.namingOperationStride || base.consumerRoles.size() != 1 ||
+      base.microbatch != 0 || !base.segmentManifest ||
+      base.continuationSegmentManifest || base.inlineFirstSegment) {
+    throw std::invalid_argument("prefill slice is outside its signed geometry");
+  }
+  auto endpoint = base;
+  if (ordinal == 0) {
+    certifyEndpointImpl(endpoint);
+    return endpoint;
+  }
+  endpoint.microbatch = ordinal;
+  endpoint.prefetchBundleBytes = 0;
+  endpoint.prefetchSegmentBytes = 0;
+  endpoint.continuationSegmentManifest.reset();
+  const auto count = prefillChunkTokenCount(base.prefillTokenCount, ordinal);
+  if (count == 0) throw std::invalid_argument("prefill slice length is invalid");
+  if (count < NATIVE_PREFILL_CHUNK_TOKENS_V1) {
+    if (!base.prefillTailSegmentManifest)
+      throw std::invalid_argument("prefill tail slice lacks signed geometry");
+    endpoint.segmentManifest = base.prefillTailSegmentManifest;
+  }
+  endpoint.inlineFirstSegment = false;
+  certifyEndpointImpl(endpoint);
+  return endpoint;
+}
+
 NativeTensorEndpointV3
 NativePlanProjectionBuilder::deriveGenerationEndpoint(
   const NativeTensorEndpointV3& base, const NativeGenerationEndpointRangeV1& range,
@@ -372,6 +441,14 @@ NativePlanProjectionBuilder::deriveGenerationEndpoint(
         base.round >= range.operationStride || range.epochCount - 1 >
           (std::numeric_limits<std::uint64_t>::max() - base.round) / range.operationStride)))
     throw std::invalid_argument("generation endpoint range or sequence is invalid");
+  if (base.prefillTokenCount != 0) {
+    if (base.sourceKind != "ROLE" || base.operation != "PIPELINE" ||
+        !base.segmentManifest || base.continuationSegmentManifest ||
+        base.inlineFirstSegment || base.microbatch != 0 ||
+        prefillChunkCount(base.prefillTokenCount) == 0)
+      throw std::invalid_argument("prefill base endpoint has invalid signed geometry");
+    if (sequence == 0) return derivePrefillChunkEndpoint(base, 0);
+  }
   auto endpoint = base;
   if (endpoint.sourceKind == "ROLE") {
     endpoint.round += sequence * range.operationStride;
@@ -382,6 +459,13 @@ NativePlanProjectionBuilder::deriveGenerationEndpoint(
         endpoint.segmentManifest = base.continuationSegmentManifest;
         endpoint.continuationSegmentManifest.reset();
         endpoint.inlineFirstSegment = !endpoint.segmentManifest;
+      }
+      if (base.prefillTokenCount != 0) {
+        // Decode and terminal epochs keep the ordinary dynamically framed
+        // object; the bounded prefill partition applies only to epoch zero.
+        endpoint.prefillTokenCount = 0;
+        endpoint.prefillTailSegmentManifest.reset();
+        endpoint.microbatch = 0;
       }
     }
   }
@@ -652,6 +736,60 @@ NativePlanProjectionBuilder::buildFromValidatedSealed(
         if (decode == finalize)
           e.continuationSegmentManifest = manifestGeometry(decode, e.segmentCount, chunk->second);
         if (e.segmentManifest) e.inlineFirstSegment = false;
+      }
+      else if (allowManifest && context.compactGenerationEndpoints &&
+               core.generationContract.enabled && dependency.operationKind == "PIPELINE" &&
+               dependency.redistributions.empty() && dependency.producers.size() == 1 &&
+               dependency.consumers.size() == 1 &&
+               core.roleContracts().at(e.producerRole).backendAbi == GGUF_FOLDER_RANGE_ABI &&
+               core.roleContracts().at(e.consumerRoles.front()).backendAbi == GGUF_FOLDER_RANGE_ABI &&
+               context.prefillTokenCount > 0 &&
+               context.prefillTokenCount <= std::numeric_limits<std::uint32_t>::max()) {
+        // The admitted prompt length fixes the epoch-zero prefill geometry.
+        // Longer prompts are partitioned into bounded, independently
+        // published slices; decode and terminal markers retain their existing
+        // dynamically framed endpoint.
+        const auto total = static_cast<std::uint32_t>(context.prefillTokenCount);
+        const bool chunked = total > NATIVE_PREFILL_CHUNK_TOKENS_V1;
+        if (chunked && NativePlanProjectionBuilder::prefillChunkCount(total) == 0)
+          throw std::invalid_argument("admitted prefill exceeds the bounded slice count");
+        const auto tokens = std::min<std::uint32_t>(total, NATIVE_PREFILL_CHUNK_TOKENS_V1);
+        const auto lineage = generationLineageMember(e, core.generationContract, tokens,
+                                                     GenerationEpochLineageV1::PREFILL);
+        const auto bytes = fixedBundleBytes(core.roleContracts().at(e.producerRole),
+                                            e.bundleTensorNames, tokens, lineage);
+        if (bytes == 0) {
+          if (chunked)
+            throw std::invalid_argument("chunked prefill lacks exact tensor geometry");
+        }
+        else {
+          e.segmentManifest = manifestGeometry(1 + (bytes - 1) / chunk->second,
+                                              e.segmentCount, chunk->second);
+          if (!e.segmentManifest) {
+            if (chunked)
+              throw std::invalid_argument(
+                "chunked prefill lacks a signed segment manifest");
+          }
+          else {
+            e.inlineFirstSegment = false;
+            if (chunked) {
+              e.prefillTokenCount = total;
+              const auto tail = total % NATIVE_PREFILL_CHUNK_TOKENS_V1;
+              if (tail != 0) {
+                const auto tailBytes = fixedBundleBytes(
+                  core.roleContracts().at(e.producerRole), e.bundleTensorNames, tail, lineage);
+                if (tailBytes == 0)
+                  throw std::invalid_argument(
+                    "prefill tail slice lacks exact tensor geometry");
+                e.prefillTailSegmentManifest = manifestGeometry(
+                  1 + (tailBytes - 1) / chunk->second, e.segmentCount, chunk->second);
+                if (!e.prefillTailSegmentManifest)
+                  throw std::invalid_argument(
+                    "prefill tail slice lacks a signed segment manifest");
+              }
+            }
+          }
+        }
       }
       else if (!e.bundleTensorNames.empty() && dependency.redistributions.empty() && dependency.producers.size() == 1 &&
           dependency.consumers.size() == 1 &&

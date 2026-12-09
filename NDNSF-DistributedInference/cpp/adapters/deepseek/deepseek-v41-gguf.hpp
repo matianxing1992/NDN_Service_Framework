@@ -157,6 +157,17 @@ struct GgufTensorRole
 std::vector<GgufTensorRole>
 nativeClassifyGgufTensors(const GgufShardIndex& index);
 
+/** Page-cache policy for a complete-shard integrity read.
+ *
+ * Drop-behind asks the kernel to discard pages brought in by the integrity
+ * read, reducing pressure on the Provider's working set.
+ */
+enum class GgufIntegrityReadMode
+{
+  BUFFERED,
+  DROP_BEHIND,
+};
+
 /** SHA-256 of the complete shard bytes, formatted as `sha256:<hex>`. */
 std::string
 nativeGgufShardSha256(const std::filesystem::path& path);
@@ -164,6 +175,11 @@ nativeGgufShardSha256(const std::filesystem::path& path);
 std::string
 nativeGgufShardSha256(const std::filesystem::path& path, std::uint64_t expectedSize,
                       const std::function<void()>& requireActive);
+
+std::string
+nativeGgufShardSha256(const std::filesystem::path& path, std::uint64_t expectedSize,
+                      const std::function<void()>& requireActive,
+                      GgufIntegrityReadMode readMode);
 
 /** Sealed, canonical material-index JSON for a set of GGUF shards.
  *
@@ -329,11 +345,60 @@ nativeReadPinnedGgufPipelineGraph(const std::filesystem::path& indexFile,
                                  const std::string& expectedDigest,
                                  const std::filesystem::path& shardDirectory);
 
+class GgufResidentSlot;
+
+/** Stable identity of one verified local file.
+ *
+ * The path plus device/inode/size/ctime runtime tuple identifies the exact
+ * directory entry that was verified. Content identity alone is insufficient:
+ * replacing a hard link or modifying a shard must invalidate an idle child.
+ */
+struct GgufFileIdentity
+{
+  std::string path;
+  std::uint64_t device = 0;
+  std::uint64_t inode = 0;
+  std::uint64_t size = 0;
+  std::uint64_t ctimeNs = 0;
+
+  bool
+  operator==(const GgufFileIdentity& other) const noexcept
+  {
+    return path == other.path && device == other.device && inode == other.inode &&
+      size == other.size && ctimeNs == other.ctimeNs;
+  }
+
+  bool
+  operator!=(const GgufFileIdentity& other) const noexcept
+  {
+    return !(*this == other);
+  }
+};
+
+/** Capture the current identity of an existing regular non-symlink file. */
+GgufFileIdentity
+nativeGgufFileIdentity(const std::filesystem::path& path);
+
 /** Immutable local material held for the lifetime of an admitted runner. */
 struct GgufPipelineMaterials
 {
+  struct StrataExecution
+  {
+    std::vector<std::string> arguments;
+    std::uint32_t contextTokens = 0;
+    std::uint32_t vocabularySize = 0;
+    std::uint32_t maxNewTokens = 0;
+    std::int64_t eosTokenId = -1;
+  };
+
   std::shared_ptr<const NativeSelectionRoleV3> contract;
   std::vector<GgufShardIndex> shards;
+  /** Exact identities observed around this request's payload verification. */
+  std::vector<GgufFileIdentity> shardIdentities;
+  /** Provider-owned resident child slot for an opt-in folder role. */
+  std::shared_ptr<GgufResidentSlot> residentSlot;
+  /** Present only for a whole-role request admitted to the Strata backend. */
+  std::optional<StrataExecution> strata;
 };
 
 /** Read the authenticated graph for an admitted stage's local material. */

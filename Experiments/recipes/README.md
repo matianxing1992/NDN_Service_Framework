@@ -112,9 +112,34 @@ printf '%s  %s\n' acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a1539769698326
 Use the returned `directory` as the local Provider cache entry. The explicit
 `tests/minindn/run-spec282-gguf-folder.py` launcher takes that directory via `--gguf-cache-dir`,
 the compatible tokenizer via `--tokenizer`, and a frozen input/output reference via
-`--reference`. The OneProvider runner uses the optional llama.cpp v1.1.1 SDK
+`--reference`. The llama.cpp runner uses the optional llama.cpp v1.1.1 SDK
 (`1579b02545274244eb159d204218d8dfab37baf0`). Pass `--llama-prefix=/path/to/llama-sdk` to Waf
 or after `--` in `install_ndnsf_stack.sh` when installing the GGUF runner.
+
+For independent greedy text requests on the qualified RTX 2080 Ti setup, prefer
+Strata for Qwen4-35B-A3B OneProvider. Select the pinned Strata deployment with
+`--strata-profile /path/to/profile.json --backend cuda --keep-model-resident`.
+Prepare the runtime, converted trunk, expert pack and profile before launching
+the experiment. The
+`ndnsf-di-gguf-strata-profile-v1` document contains the original folder
+`sourceDigest`, the complete `arguments` array, and `files` entries with
+relative `path`, `bytes` and SHA-256 `digest`. Store the files beside the
+profile and use `{root}` in their argument paths. Set the argument after
+`--ple-gguf` to `{ple}` so the Provider resolves the already verified PLE
+shard from the original model directory. The launcher binds the profile
+digest to the selected whole-model role. Prepare an independent token
+reference with the same Strata artifacts and arguments, and include the
+installed tokenizer's input bundle for that prompt.
+
+The Strata adapter invokes its existing local engine protocol. Its catalog
+entry describes a whole-model role. PP-2 uses the separate llama.cpp stage
+runtime and exchanges the stage activation and token feedback through NDNSF.
+
+For a PP-2 MiniNDN transport comparison, use `--nfd-face-protocol tcp` and
+`--nfd-face-protocol udp` with the same model, layer split, stage runtime, and
+protection settings. TCP is the default. The option selects the transport
+between the temporary forwarders. Record prefill and decode separately because
+the workloads exercise different packet sizes and transfer patterns.
 
 ## Qwen3.6-27B prepared export
 

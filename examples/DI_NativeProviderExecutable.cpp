@@ -12,6 +12,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRunnerPreparation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-entry-runner.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-cancellation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProtectedProvider.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProtectedArtifactStore.hpp"
@@ -32,6 +33,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/OnnxRuntimeModelRunner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/OnnxRuntimeSessionCache.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/cuda-device-memory.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-logits-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/RuntimeTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/runtime-logging.hpp"
@@ -1635,6 +1637,7 @@ main(int argc, char** argv)
 
     if (options.serve) {
       logRuntimeEvidence("NDNSF_DI_NATIVE_PROVIDER_FACE_CREATING");
+      const auto ggufDeployments = nativeGgufPipelineDeployments(specs);
       ndn::Face face;
       ndn::KeyChain keyChain;
       logRuntimeEvidence("NDNSF_DI_NATIVE_PROVIDER_FACE_READY");
@@ -1695,6 +1698,49 @@ main(int argc, char** argv)
         std::move(specs), options, providerBootId, providerStartedAtMs);
       const auto tensorSegmentBytes = options.tensorSegmentBytes;
       if (nativeOfferConfig) {
+        if (std::any_of(ggufDeployments.begin(), ggufDeployments.end(), [] (const auto& item) {
+              return item.second.reportResidentDeviceMemory;
+            })) {
+          if (std::any_of(ggufDeployments.begin(), ggufDeployments.end(), [] (const auto& item) {
+                return item.second.reportResidentDeviceMemory &&
+                       item.second.backend == GGUF_FOLDER_CUDA_BACKEND;
+              })) {
+            nativeOfferConfig->capabilities.emplace_back(NATIVE_GGUF_RESIDENT_DEVICE_MEMORY_V1);
+          }
+          if (std::any_of(ggufDeployments.begin(), ggufDeployments.end(), [] (const auto& item) {
+                return item.second.reportResidentDeviceMemory &&
+                       item.second.backend == GGUF_STRATA_CUDA_BACKEND;
+              })) {
+            nativeOfferConfig->capabilities.emplace_back(NATIVE_GGUF_RESIDENT_WARM_DEVICE_MEMORY_V1);
+          }
+          nativeOfferConfig->observeResidentDeviceMemory = [ggufDeployments] {
+            std::vector<NativeResidencyObservationV3> observations;
+            for (const auto& [role, deployment] : ggufDeployments) {
+              if (!deployment.reportResidentDeviceMemory)
+                continue;
+              const auto observed = deployment.residentSlot->observeIdleDeviceMemory();
+              if (!observed)
+                continue;
+              const auto& identity = observed->identity;
+              NativeResidencyObservationV3 row;
+              row.artifactDigest = identity.artifactDigest;
+              row.role = identity.role;
+              row.rank = identity.rank;
+              row.deviceSet = identity.devices;
+              row.assemblySpecDigest = identity.recipeDigest;
+              row.modelManifestDigest = identity.modelManifestDigest;
+              row.artifactProfileDigest = identity.artifactProfileDigest;
+              row.graphDigest = identity.graphDigest;
+              row.backend = identity.backend;
+              row.protectionEpoch = identity.protectionEpoch;
+              row.runtimeGeneration = observed->runtimeGeneration;
+              row.residentDeviceMemoryMb = observed->memoryMb;
+              row.residentWarmDeviceMemoryMb = observed->warmDeviceMemoryMb;
+              observations.push_back(std::move(row));
+            }
+            return observations;
+          };
+        }
         nativeOfferConfig->bootEpoch = providerBootId;
       }
       logRuntimeEvidence("NDNSF_DI_NATIVE_PROVIDER_SERVICE_PROVIDER_READY");
@@ -2304,6 +2350,7 @@ main(int argc, char** argv)
          tensorSegmentBytes,
          plan,
          specs,
+         ggufDeployments,
          allowedRoles,
          providerBootId,
          providerStartedAtMs,
@@ -2473,7 +2520,7 @@ main(int argc, char** argv)
                cacheCompatibilitySourceDir = options.cacheCompatibilitySourceDir,
                assemblyProviderIdentity,
                residentSessionByRole,
-               ggufDeployments = nativeGgufPipelineDeployments(specs),
+               ggufDeployments,
                assemblyTimeoutMs = options.assemblyTimeoutMs,
                assemblyWorkerLocation,
                providerCert,

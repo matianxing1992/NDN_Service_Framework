@@ -152,8 +152,11 @@ public:
     const auto& state = *role.candidateDecodeStateIdentity;
     const auto& handle = *result.stateHandle;
     const auto& lineage = *role.generationLineage;
-    if ((evidence.runnerKind != RunnerKind::NativeGgufCpu &&
-         evidence.runnerKind != RunnerKind::NativeGgufCuda) || !evidence.executionCompleted ||
+    const bool observedRunner = evidence.runnerKind == RunnerKind::NativeGgufCpu ||
+      evidence.runnerKind == RunnerKind::NativeGgufCuda ||
+      (token && (evidence.runnerKind == RunnerKind::GgufFolderCpu ||
+                 evidence.runnerKind == RunnerKind::GgufFolderCuda));
+    if (!observedRunner || !evidence.executionCompleted ||
         evidence.requestId != lineage.requestId || evidence.attemptEpoch != lineage.attemptEpoch ||
         evidence.planDigest != lineage.planDigest || evidence.modelDigest != state.modelDigest ||
         evidence.artifactDigests.at(role.role) != state.artifactDigest ||

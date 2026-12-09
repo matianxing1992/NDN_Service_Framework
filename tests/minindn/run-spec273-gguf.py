@@ -332,35 +332,89 @@ def prepare_actors(work, catalog, metadata, commands, env, fixture, staging):
     return environments, commands_by_actor, requester_config
 
 
-def check_live_cancellation(ndn, start, commands, config, model, output, work, receipt):
+def check_live_cancellation(ndn, start, commands, config, model, output, work, receipt, *,
+                            actors=ROLES, input_path=None, wait_seconds=20,
+                            drain_seconds=12, delay_link=True, exclude_requests=(),
+                            after_first_token=False):
+    """Cancel a live request after every declared participant entered its coordinator.
+
+    The defaults preserve the Spec 273 toy behavior: the Stage0 link is delayed
+    for a bounded observation window and the exact two-role receipt is required.
+    Spec 282 passes its actual role map, input bundle and deadlines without
+    touching the frozen topology delay.
+    """
     result = work / "cancelled.json"
-    link, = ndn.net.linksBetween(ndn.net["provider0"], ndn.net["router"])
+    input_path = input_path or model / "input.bundle"
+    roles = tuple(actors)
+    if not roles:
+        raise RuntimeError("cancellation needs at least one declared role")
+
+    coordinator = re.compile(rb"EPOCH_COORDINATOR_BEGIN[^\n]*requestId=(\S+)")
+    token = re.compile(rb"\bphase=tokenEmitted\b[^\n]*\brequestId=(\S+)")
+
+    def read_new_matches(trace, pattern, matches):
+        while True:
+            offset = trace.tell()
+            line = trace.readline()
+            if not line.endswith(b"\n"):
+                trace.seek(offset)
+                return
+            match = pattern.search(line)
+            if match:
+                matches.add(match[1].decode())
+
+    # Exclude already completed requests in case a prior round is still
+    # flushing its Provider diagnostics after this probe starts.
+    known = set(exclude_requests)
+
     with ExitStack() as restore:
-        # Give the test a bounded interval between role admission and completion.
-        for interface in (link.intf1, link.intf2):
-            restore.callback(interface.config, bw=1000, delay="0.25ms")
-            if any(interface.config(bw=1000, delay="90ms")["tcoutputs"]):
-                raise RuntimeError("could not delay the fixture's Stage0 link")
+        provider_logs = [restore.enter_context((output / (actor + ".log")).open("rb"))
+                         for actor in roles]
+        for trace in provider_logs:
+            trace.seek(0, os.SEEK_END)
+        seen = [set() for _ in roles]
+        if delay_link:
+            # Give the test a bounded interval between role admission and completion.
+            link, = ndn.net.linksBetween(ndn.net["provider0"], ndn.net["router"])
+            for interface in (link.intf1, link.intf2):
+                restore.callback(interface.config, bw=1000, delay="0.25ms")
+                if any(interface.config(bw=1000, delay="90ms")["tcoutputs"]):
+                    raise RuntimeError("could not delay the fixture's Stage0 link")
         process, log = start("user", "cancelled", [commands["requester"], "--config", config,
-                             "--input", model / "input.bundle", "--output", result])
-        deadline = time.monotonic() + 20
+                             "--input", input_path, "--output", result])
+        requester_log = restore.enter_context(log.open("rb")) if after_first_token else None
+        emitted = set()
+        deadline = time.monotonic() + wait_seconds
         while process.poll() is None and time.monotonic() < deadline:
-            seen = [re.findall(r"EPOCH_COORDINATOR_BEGIN[^\n]*requestId=(\S+)",
-                              (output / (actor + ".log")).read_text()) for actor in ROLES]
-            if all(seen) and seen[0][0] == seen[1][0]:
-                request = seen[0][0]
-                break
+            for trace, requests in zip(provider_logs, seen):
+                read_new_matches(trace, coordinator, requests)
+            if requester_log is not None:
+                read_new_matches(requester_log, token, emitted)
+            fresh = set.intersection(*seen) - known
+            if fresh:
+                if len(fresh) != 1:
+                    raise RuntimeError("cancellation request identity is ambiguous")
+                request, = fresh
+                if not after_first_token or request in emitted:
+                    break
             time.sleep(0.005)
         else:
-            raise RuntimeError("request did not enter both native Provider coordinators")
+            if after_first_token:
+                raise RuntimeError("request did not reach live token emission at all selected roles")
+            raise RuntimeError("request did not enter every native Provider coordinator")
+        if process.poll() is not None:
+            raise RuntimeError("cancellation request completed before the signal")
         process.send_signal(signal.SIGTERM)
-        status = process.wait(timeout=12)
+        status = process.wait(timeout=drain_seconds)
         text = log.read_text()
         marker = f"NDNSF_DI_NATIVE_CANCELLATION_RECEIPT requestId={request} "
         records = [line.split(marker, 1)[1] for line in text.splitlines() if marker in line]
+        expected = f"expected={len(roles)} fenced={len(roles)} drained={len(roles)}"
         receipt["cancellation"] = dict(requestId=request, exit=status, receipt=records,
-                                       outputExists=result.exists())
-        if (status != 1 or result.exists() or records != ["expected=2 fenced=2 drained=2"] or
+                                       outputExists=result.exists(), roles=list(roles),
+                                       expectedRoles=len(roles), delayedLink=delay_link,
+                                       afterFirstToken=after_first_token)
+        if (status != 1 or result.exists() or records != [expected] or
                 f"NATIVE_REQUEST_CANCEL_DRAINED request={request}" not in text or
                 "NATIVE_REQUEST_INTERRUPTED" not in text):
             raise RuntimeError("stream cancellation did not fence and drain the selected roles")
@@ -370,9 +424,14 @@ def check_live_cancellation(ndn, start, commands, config, model, output, work, r
 def run_minindn_sessions(args, output, work, environments, receipt, *,
                          topology=TOPOLOGY, base=BASE, actors=ACTORS, startup=(),
                          rounds=(), extra_route_prefixes=(), wait_marker=None,
-                         cancel=None, verify=None, actor_cleanup_seconds=15,
-                         nfd_cleanup_seconds=5):
-    """Start NFD and the declared actors, run requester rounds, then drain cleanly."""
+                         cancel=None, cancel_after_rounds=0, verify=None,
+                         actor_cleanup_seconds=15, nfd_cleanup_seconds=5,
+                         nfd_face_protocol="tcp"):
+    """Start NFD and the declared actors, run requester rounds, then drain cleanly.
+
+    The optional cancel callback runs before the first round by default; a
+    recovery run can place it between admitted rounds with cancel_after_rounds.
+    """
     from minindn.apps.app_manager import AppManager
     from minindn.apps.nfd import Nfd
     from minindn.helpers.nfdc import Nfdc
@@ -440,7 +499,7 @@ def run_minindn_sessions(args, output, work, environments, receipt, *,
                         continue
                     link = interface.link
                     peer = link.intf2 if link.intf1 is interface else link.intf1
-                    face = Nfdc.createFace(node, peer.ip, protocol="tcp")
+                    face = Nfdc.createFace(node, peer.ip, protocol=nfd_face_protocol)
                     if str(face) == "-1":
                         raise RuntimeError(f"could not connect {node.name} to {peer.node.name}")
                     faces[peer.node.name] = str(face)
@@ -455,11 +514,16 @@ def run_minindn_sessions(args, output, work, environments, receipt, *,
                 receipt["boundary"] = f"{actor}-startup"
                 process, path = start(actor, actor, command)
                 wait_marker(process, path, marker, timeout=timeout)
-            if cancel is not None:
-                receipt["boundary"] = "native-cancel"
-                cancel(ndn, start, processes)
+            if cancel is not None and (cancel_after_rounds < 0 or
+                                       cancel_after_rounds > len(rounds)):
+                raise RuntimeError("cancellation position exceeds the declared rounds")
             receipt["rounds"] = []
-            for item in rounds:
+            cancelled = False
+            for index, item in enumerate(rounds):
+                if cancel is not None and index == cancel_after_rounds:
+                    receipt["boundary"] = "native-cancel"
+                    cancel(ndn, start, processes)
+                    cancelled = True
                 label = item["label"]
                 receipt["boundary"] = label
                 started = time.monotonic()
@@ -472,6 +536,9 @@ def run_minindn_sessions(args, output, work, environments, receipt, *,
                     raise RuntimeError(f"requester exited {code}; see {path}")
                 if verify is not None:
                     verify(row, process, path, item["result"])
+            if cancel is not None and not cancelled:
+                receipt["boundary"] = "native-cancel"
+                cancel(ndn, start, processes)
         finally:
             cleanup = [stop(label, child, actor_cleanup_seconds)
                        for label, child in reversed(list(processes.items()))]
@@ -719,7 +786,7 @@ def verify_oracle_rejections(compare, policy, reference, captures, final, reques
         raise RuntimeError("a different expert route did not fail the exact layer comparison")
 
 
-def verify_handoffs(output, label, epochs):
+def verify_handoffs(output, label, epochs, prefill_chunks=1):
     request_log = (output / f"{label}.log").read_text()
     selected = re.findall(r"NDNSF_DI_NATIVE_SELECTION_COMMITTED requestId=(\S+)", request_log)
     if len(selected) != 1:
@@ -749,11 +816,13 @@ def verify_handoffs(output, label, epochs):
             producer, consumer = fields["producer"], fields["consumer"]
             name = fields["planned_name"]
             ordinal = re.search(r"/8=round/8=(\d+)/", name)
-            if (not ordinal or f"/8=op/8={routes.get((producer, consumer))}/" not in name or
+            batch = re.search(r"/8=batch/8=(\d+)/", name)
+            if (not ordinal or not batch or
+                    f"/8=op/8={routes.get((producer, consumer))}/" not in name or
                     not name.startswith(f"/8=example/8=hello/8={owners[producer]}/") or
                     actor != owners[producer if direction == "publish-exact-ndn" else consumer]):
                 raise RuntimeError(f"transport identity mismatch in {label}")
-            key = (producer, consumer, int(ordinal[1]), direction)
+            key = (producer, consumer, int(ordinal[1]), int(batch[1]), direction)
             payload_bytes = int(fields["encoded_payload_bytes"])
             if key in seen or payload_bytes <= 0:
                 raise RuntimeError(f"duplicate or empty dependency in {label}")
@@ -761,17 +830,20 @@ def verify_handoffs(output, label, epochs):
     activation_names = []
     for route in routes:
         for epoch in range(epochs):
-            published = seen.pop((*route, epoch, "publish-exact-ndn"), None)
-            fetched = seen.pop((*route, epoch, "fetch-exact-ndn"), None)
-            if published is None or published != fetched:
-                raise RuntimeError(f"protected object mismatch in {label}: {route} epoch {epoch}")
-            if routes[route] == "PIPELINE":
-                activation_names.append(published[0])
+            count = prefill_chunks if routes[route] == "PIPELINE" and epoch == 0 else 1
+            for batch in range(count):
+                published = seen.pop((*route, epoch, batch, "publish-exact-ndn"), None)
+                fetched = seen.pop((*route, epoch, batch, "fetch-exact-ndn"), None)
+                if published is None or published != fetched:
+                    raise RuntimeError(
+                        f"protected object mismatch in {label}: {route} epoch {epoch} batch {batch}")
+                if routes[route] == "PIPELINE":
+                    activation_names.append(published[0])
     # The ordinary stop drain may publish one final activation marker after the sampler exits.
-    if seen.keys() - {("Stage0", "Stage1", epochs, "publish-exact-ndn")}:
+    if seen.keys() - {("Stage0", "Stage1", epochs, 0, "publish-exact-ndn")}:
         raise RuntimeError(f"unexpected object after terminal feedback in {label}")
     return {"requestId": request, "requesterCpuMsThroughTerminal": int(cpu[0]) / 1000,
-            "protectedActivationObjects": epochs, "protectedFeedbackObjects": epochs,
+            "protectedActivationObjects": len(activation_names), "protectedFeedbackObjects": epochs,
             "activationDataNames": activation_names}
 
 

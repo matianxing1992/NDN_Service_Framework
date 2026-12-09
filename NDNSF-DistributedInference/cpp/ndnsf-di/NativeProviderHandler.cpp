@@ -2065,6 +2065,7 @@ validateNativeProviderRuntimeReadiness(
   const bool backendRequestsGgufCuda = expectedBackend == "deepseek-v41-gguf-cuda";
   const bool folderCpu = expectedBackend == GGUF_FOLDER_CPU_BACKEND;
   const bool folderCuda = expectedBackend == GGUF_FOLDER_CUDA_BACKEND;
+  const bool strataCuda = expectedBackend == GGUF_STRATA_CUDA_BACKEND;
   if (evidence.runnerKind == RunnerKind::NativeYoloPostprocess) {
     // NATIVE_POSTPROCESS is a declared CPU dependency consumer, not a CPU
     // model execution. Keep this branch explicit so a CPU ORT model-layer
@@ -2112,11 +2113,11 @@ validateNativeProviderRuntimeReadiness(
                                   expectedBackend == "onnxruntime-cpu";
   const bool backendIsGenericOnnx = expectedBackend == "onnxruntime";
   if (!backendRequestsCuda && !backendRequestsCpu && !backendRequestsGgufCpu &&
-      !backendRequestsGgufCuda && !folderCpu && !folderCuda &&
+      !backendRequestsGgufCuda && !folderCpu && !folderCuda && !strataCuda &&
       !backendIsGenericOnnx) {
     return "DI_RUNTIME_BACKEND_MISMATCH";
   }
-  const bool expectsCuda = backendRequestsCuda || backendRequestsGgufCuda || folderCuda ||
+  const bool expectsCuda = backendRequestsCuda || backendRequestsGgufCuda || folderCuda || strataCuda ||
                            (backendIsGenericOnnx && deviceRequestsCuda);
   try {
     evidence.validate();
@@ -2125,7 +2126,8 @@ validateNativeProviderRuntimeReadiness(
     return "DI_RUNTIME_EVIDENCE_INVALID";
   }
   if (expectsCuda) {
-    const auto cudaRunner = folderCuda ? RunnerKind::GgufFolderCuda :
+    const auto cudaRunner = strataCuda ? RunnerKind::GgufStrataCuda :
+      folderCuda ? RunnerKind::GgufFolderCuda :
       (backendRequestsGgufCuda ? RunnerKind::NativeGgufCuda : RunnerKind::OnnxRuntimeCuda);
     if (!evidence.realCompute ||
         evidence.runnerKind != cudaRunner ||
@@ -5766,6 +5768,19 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
         coordinatorConfig.samplingRepetitionPenalty =
           authenticatedGeneration.samplingRepetitionPenalty;
         coordinatorConfig.samplingSeed = authenticatedGeneration.samplingSeed;
+        if (selectionProjection->assemblyContract().backend == GGUF_STRATA_CUDA_BACKEND) {
+          const auto& ports = selectionProjection->assemblyContract().expectedOutputs;
+          const auto logits = std::find_if(ports.begin(), ports.end(), [](const auto& port) {
+            return port.name == "logits" && port.dtype == "float32" && port.shape.size() == 3;
+          });
+          if (logits == ports.end() || executionPlan.roles.size() != 1 ||
+              selectionProjection->conversationTurnBinding)
+            throw std::invalid_argument("DI_GGUF_STRATA_COORDINATOR");
+          const auto* vocabulary = std::get_if<std::int64_t>(&logits->shape.back());
+          if (!vocabulary || *vocabulary <= 0 || *vocabulary > UINT32_MAX)
+            throw std::invalid_argument("DI_GGUF_STRATA_VOCABULARY");
+          coordinatorConfig.localGreedyVocabulary = static_cast<std::size_t>(*vocabulary);
+        }
         coordinatorConfig.stopStrings = authenticatedGeneration.stopStrings;
         coordinatorConfig.textDecoder = authenticatedGeneration.textDecoder;
         coordinatorConfig.stableTextDecoder = authenticatedGeneration.stableTextDecoder;

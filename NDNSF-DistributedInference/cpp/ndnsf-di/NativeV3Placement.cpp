@@ -2,6 +2,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-backend-variant.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanSealer.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "ndn-service-framework/NetworkProbeRate.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
 #include <algorithm>
@@ -91,6 +92,43 @@ bool digest(const std::string& value)
 }
 std::optional<std::uint64_t> jsonUnsigned(const NativeJson& value);
 std::optional<double> jsonNonnegativeNumber(const NativeJson& value);
+std::vector<std::string> residentDeviceSet(const std::string& device)
+{
+  return device == "cpu" ? std::vector<std::string>{}
+                         : std::vector<std::string>{device};
+}
+
+bool residentBaseMatches(const NativeSelectionRoleV3& role,
+                         const NativeObservedProviderOfferV3& offer,
+                         const NativeResidencyObservationV3& p, std::uint64_t nowMs)
+{
+  return p.role == role.role && p.rank == role.rank && p.capturedAtMs <= nowMs &&
+    p.expiresAtMs > nowMs &&
+    (role.modelManifestDigest.empty() || p.modelManifestDigest == role.modelManifestDigest) &&
+    (role.artifactProfileDigest.empty() || p.artifactProfileDigest == role.artifactProfileDigest) &&
+    p.graphDigest == (role.graphDigest.empty() ? offer.graphDigest : role.graphDigest) &&
+    p.protectionEpoch == role.protectionEpoch;
+}
+
+bool residentIdentityCommon(const NativeSelectionRoleV3& role,
+                            const NativeResidencyObservationV3& p)
+{
+  return !p.identityDigest.empty() && !p.assemblySpecDigest.empty() &&
+    !p.modelManifestDigest.empty() && !p.artifactProfileDigest.empty() && !p.graphDigest.empty() &&
+    !p.backend.empty() && !p.protectionEpoch.empty() &&
+    p.artifactDigest == role.artifactDigest && p.assemblySpecDigest == role.recipeDigest;
+}
+
+bool loadedRuntimeFieldsMatch(const NativeObservedProviderOfferV3& offer,
+                              const NativeResidencyObservationV3& p,
+                              const std::string& device, const std::string& backend)
+{
+  return (p.tier == "GPU" || p.tier == "RAM") && p.runtimeGeneration &&
+    !p.fencingToken.empty() && !p.processEpoch.empty() && p.backend == backend &&
+    p.deviceSet == residentDeviceSet(device) && p.bootEpoch == offer.bootEpoch &&
+    p.topologyDigest == offer.topologyDigest;
+}
+
 using Reuse = std::tuple<int, std::uint64_t, double, double>;
 Reuse reuseCost(const NativeSelectionRoleV3& role, const NativeObservedProviderOfferV3& offer,
                 const std::string& device, const std::string& backend, std::uint64_t nowMs,
@@ -100,34 +138,85 @@ Reuse reuseCost(const NativeSelectionRoleV3& role, const NativeObservedProviderO
   Reuse best{3, std::numeric_limits<std::int64_t>::max(), inf, inf};
   for (const auto& p : offer.residency) {
     if (control) control->requireActive();
-    if (p.role != role.role || p.rank != role.rank || p.capturedAtMs > nowMs || p.expiresAtMs <= nowMs ||
-        (!role.modelManifestDigest.empty() && p.modelManifestDigest != role.modelManifestDigest) ||
-        (!role.artifactProfileDigest.empty() && p.artifactProfileDigest != role.artifactProfileDigest) ||
-        p.graphDigest != (role.graphDigest.empty() ? offer.graphDigest : role.graphDigest) ||
-        p.protectionEpoch != role.protectionEpoch) continue;
+    if (!residentBaseMatches(role, offer, p, nowMs)) continue;
     if (p.residencyClass == "CANONICAL") {
       if (p.tier == "CANONICAL") best = std::min(best, Reuse{2, p.missingVerifiedBytes,
         p.estimatedAssemblyMs, p.estimatedLoadMs});
       continue;
     }
-    const bool common = !p.identityDigest.empty() && !p.assemblySpecDigest.empty() &&
-      !p.modelManifestDigest.empty() && !p.artifactProfileDigest.empty() && !p.graphDigest.empty() &&
-      !p.backend.empty() && !p.protectionEpoch.empty();
-    if (!common || p.artifactDigest != role.artifactDigest || p.assemblySpecDigest != role.recipeDigest) continue;
+    if (!residentIdentityCommon(role, p)) continue;
     if (p.residencyClass == "ASSEMBLED_FRAGMENT") {
       if ((p.tier == "DISK" || p.tier == "RAM") && (p.backend == role.backend || p.backend == backend))
         best = std::min(best, Reuse{1, 0, 0.0, p.estimatedLoadMs});
       continue;
     }
-    const std::vector<std::string> devices = device == "cpu" ? std::vector<std::string>{}
-      : std::vector<std::string>{device};
-    if ((p.tier == "GPU" || p.tier == "RAM") && p.runtimeGeneration && !p.fencingToken.empty() &&
-        !p.processEpoch.empty() && p.backend == backend && p.deviceSet == devices &&
-        p.bootEpoch == offer.bootEpoch && p.topologyDigest == offer.topologyDigest)
+    if (loadedRuntimeFieldsMatch(offer, p, device, backend))
       best = std::min(best, Reuse{0, 0, 0.0, 0.0});
   }
   return best;
 }
+
+std::uint64_t residentDeviceMemoryCreditMb(
+  const NativeSelectionRoleV3& role, const NativeObservedProviderOfferV3& offer,
+  const std::string& device, const std::string& backend, std::uint64_t nowMs)
+{
+  // Only a signed GGUF-folder CUDA offer that advertises the capability may
+  // discount its own loaded residency, and only against the selected device.
+  if (role.backend != GGUF_FOLDER_CUDA_BACKEND || backend != GGUF_FOLDER_CUDA_BACKEND ||
+      device.rfind("cuda:", 0) != 0 ||
+      !contains(offer.capabilities, NATIVE_GGUF_RESIDENT_DEVICE_MEMORY_V1))
+    return 0;
+  const auto resource = std::find_if(offer.resources.begin(), offer.resources.end(),
+    [&device] (const auto& item) { return item.device == device; });
+  if (resource == offer.resources.end() || resource->freeMemoryMb > resource->totalMemoryMb)
+    return 0;
+  const auto physicalUsedMb = resource->totalMemoryMb - resource->freeMemoryMb;
+  std::uint64_t creditMb = 0;
+  for (const auto& p : offer.residency) {
+    if (!residentBaseMatches(role, offer, p, nowMs) ||
+        p.residencyClass != "LOADED_RUNTIME" || p.tier != "GPU" ||
+        p.processEpoch != offer.bootEpoch || p.expiresAtMs > offer.expiresAtMs ||
+        !residentIdentityCommon(role, p) ||
+        !loadedRuntimeFieldsMatch(offer, p, device, backend) ||
+        p.residentDeviceMemoryMb == 0 || p.residentDeviceMemoryMb > physicalUsedMb)
+      continue;
+    creditMb = std::max(creditMb, p.residentDeviceMemoryMb);
+  }
+  // Never let a signed claim discount more than the role's cold requirement.
+  return std::min(creditMb, role.requiredDeviceMemoryMb);
+}
+
+std::uint64_t residentWarmDeviceMemoryChargeMb(
+  const NativeSelectionRoleV3& role, const NativeObservedProviderOfferV3& offer,
+  const std::string& device, const std::string& backend, std::uint64_t nowMs)
+{
+  // Warm headroom is only valid on the Strata CUDA path and only while the
+  // Provider signed the scoped capability. It is a new-request charge, not a
+  // claimed allocation, so it never participates in the cold credit.
+  if (role.backend != GGUF_STRATA_CUDA_BACKEND || backend != GGUF_STRATA_CUDA_BACKEND ||
+      device.rfind("cuda:", 0) != 0 ||
+      !contains(offer.capabilities, NATIVE_GGUF_RESIDENT_WARM_DEVICE_MEMORY_V1))
+    return 0;
+  const auto resource = std::find_if(offer.resources.begin(), offer.resources.end(),
+    [&device] (const auto& item) { return item.device == device; });
+  if (resource == offer.resources.end() || resource->freeMemoryMb > resource->totalMemoryMb)
+    return 0;
+  std::uint64_t chargeMb = 0;
+  for (const auto& p : offer.residency) {
+    if (!residentBaseMatches(role, offer, p, nowMs) ||
+        p.residencyClass != "LOADED_RUNTIME" || p.tier != "GPU" ||
+        p.processEpoch != offer.bootEpoch || p.expiresAtMs > offer.expiresAtMs ||
+        !residentIdentityCommon(role, p) ||
+        !loadedRuntimeFieldsMatch(offer, p, device, backend) ||
+        p.residentDeviceMemoryMb != 0 || p.residentWarmDeviceMemoryMb == 0 ||
+        p.residentWarmDeviceMemoryMb > role.requiredDeviceMemoryMb ||
+        p.residentWarmDeviceMemoryMb > resource->freeMemoryMb)
+      continue;
+    chargeMb = std::max(chargeMb, p.residentWarmDeviceMemoryMb);
+  }
+  return chargeMb;
+}
+
 Reuse v4FallbackReuseCost(const NativeSelectionRoleV3& role,
                           const NativeObservedProviderOfferV3& offer,
                           const std::string& device, const std::string& backend,
@@ -209,8 +298,12 @@ Reuse v4FallbackReuseCost(const NativeSelectionRoleV3& role,
 
 std::uint64_t
 chargedDeviceMemoryMb(const NativeSelectionRoleV3& role, const NativeObservedProviderOfferV3& offer,
-                      const std::string& device, const NativeOfferBindingContext* context)
+                      const std::string& device, const std::string& backend, std::uint64_t nowMs,
+                      const NativeOfferBindingContext* context)
 {
+  const auto warm = residentWarmDeviceMemoryChargeMb(role, offer, device, backend, nowMs);
+  if (warm != 0)
+    return warm;
   if (context != nullptr && device.rfind("cuda:", 0) == 0 &&
       offer.devices.size() == 1 && offer.devices.front() == device &&
       contains(offer.backends, "onnxruntime-cuda") &&
@@ -222,7 +315,8 @@ chargedDeviceMemoryMb(const NativeSelectionRoleV3& role, const NativeObservedPro
         budget->second.second > 0 && budget->second.second <= role.requiredDeviceMemoryMb)
       return budget->second.second;
   }
-  return role.requiredDeviceMemoryMb;
+  const auto credit = residentDeviceMemoryCreditMb(role, offer, device, backend, nowMs);
+  return role.requiredDeviceMemoryMb - credit;
 }
 
 std::vector<Cost> feasibleChoices(const NativeSelectionRoleV3& role,
@@ -253,6 +347,9 @@ std::vector<Cost> feasibleChoices(const NativeSelectionRoleV3& role,
       for (const auto& device : devices) {
         if (control) control->requireActive();
         if (!role.deviceSet.empty() && !contains(role.deviceSet, device)) continue;
+        auto backend = role.backend;
+        if (device == "cpu" && offersCpuVariant) backend = "onnxruntime-cpu";
+        else if (device != "cpu" && offersCudaVariant) backend = "onnxruntime-cuda";
         if (device == "cpu") { if (!cpu) continue; }
         else {
           if (cpuBackend(role.backend)) continue;
@@ -263,11 +360,9 @@ std::vector<Cost> feasibleChoices(const NativeSelectionRoleV3& role,
           }
           if ((!offersExactBackend && !offersCudaVariant) ||
               r == offer.resources.end() || r->totalMemoryMb < role.requiredDeviceMemoryMb ||
-              r->freeMemoryMb < chargedDeviceMemoryMb(role, offer, device, pinned)) continue;
+              r->freeMemoryMb < chargedDeviceMemoryMb(
+                role, offer, device, backend, nowMs, pinned)) continue;
         }
-        auto backend = role.backend;
-        if (device == "cpu" && offersCpuVariant) backend = "onnxruntime-cpu";
-        else if (device != "cpu" && offersCudaVariant) backend = "onnxruntime-cuda";
         const auto reuse = v4FallbackOffer == nullptr ?
           reuseCost(role, offer, device, backend, nowMs, control) :
           v4FallbackReuseCost(role, offer, device, backend, *v4FallbackOffer,
@@ -508,9 +603,9 @@ NativeRolePlacementProposalV3 NativePreSplitFirstPlacement::proposeRolesImpl(
     std::vector<Cost> preferredChoices;
     const auto fitsReservation = [&](const Cost& choice) {
       const auto& provider = std::get<8>(choice);
-    const auto& device = std::get<9>(choice);
+      const auto& device = std::get<9>(choice);
       if (control) control->requireActive();
-      if (device == "cpu" || role.requiredDeviceMemoryMb == 0) return true;
+      if (device == "cpu") return true;
       auto offer = offers.end();
       for (auto it = offers.begin(); it != offers.end(); ++it) {
         if (control) control->requireActive();
@@ -524,11 +619,13 @@ NativeRolePlacementProposalV3 NativePreSplitFirstPlacement::proposeRolesImpl(
         if (it->device == device) { resource = it; break; }
       }
       if (resource == offer->observation().resources.end()) return false;
+      const auto memory = chargedDeviceMemoryMb(role, offer->observation(), device,
+                                                std::get<10>(choice), nowMs, &context);
       const auto key = std::make_pair(provider, device);
       const auto reserved = reservedMemory.find(key);
       const auto alreadyReserved = reserved == reservedMemory.end() ? 0 : reserved->second;
       return alreadyReserved <= resource->freeMemoryMb &&
-        role.requiredDeviceMemoryMb <= resource->freeMemoryMb - alreadyReserved;
+        memory <= resource->freeMemoryMb - alreadyReserved;
     };
     for (const auto& admitted : offers) {
       if (control) control->requireActive();
@@ -570,16 +667,6 @@ NativeRolePlacementProposalV3 NativePreSplitFirstPlacement::proposeRolesImpl(
     role.backend = std::get<10>(choice);
     role.deviceSet = device == "cpu" ? std::vector<std::string>{} : std::vector<std::string>{device};
     validateNativeAssembly(role);
-    if (device != "cpu" && role.requiredDeviceMemoryMb != 0) {
-      const auto reservationKey = std::make_pair(provider, device);
-      const auto reserved = reservedMemory.find(reservationKey);
-      const auto alreadyReserved = reserved == reservedMemory.end() ? 0 : reserved->second;
-      if (alreadyReserved > std::numeric_limits<std::uint64_t>::max() - role.requiredDeviceMemoryMb)
-        throw std::overflow_error("V3 Provider device reservation overflows uint64");
-      reservedMemory[reservationKey] = alreadyReserved + role.requiredDeviceMemoryMb;
-    }
-    if (device != "cpu") usedDevices.insert(std::make_pair(provider, device));
-    result.roles.push_back(std::move(role));
     auto selected = offers.end();
     for (auto it = offers.begin(); it != offers.end(); ++it) {
       if (control) control->requireActive();
@@ -587,6 +674,20 @@ NativeRolePlacementProposalV3 NativePreSplitFirstPlacement::proposeRolesImpl(
     }
     if (selected == offers.end())
       throw std::invalid_argument("selected Provider disappeared during placement");
+    if (device != "cpu") {
+      const auto memory = chargedDeviceMemoryMb(role, selected->observation(), device,
+                                                role.backend, nowMs, &context);
+      if (memory != 0) {
+        const auto reservationKey = std::make_pair(provider, device);
+        const auto reserved = reservedMemory.find(reservationKey);
+        const auto alreadyReserved = reserved == reservedMemory.end() ? 0 : reserved->second;
+        if (alreadyReserved > std::numeric_limits<std::uint64_t>::max() - memory)
+          throw std::overflow_error("V3 Provider device reservation overflows uint64");
+        reservedMemory[reservationKey] = alreadyReserved + memory;
+      }
+      usedDevices.insert(std::make_pair(provider, device));
+    }
+    result.roles.push_back(std::move(role));
     result.offerDigestByProvider.emplace(provider, selected->observation().offerDigest);
   }
   return result;
@@ -670,7 +771,7 @@ void validateRolePlacementReferences(
       const auto reserved = reservedMemory.find(keyMemory);
       const auto alreadyReserved = reserved == reservedMemory.end() ? 0 : reserved->second;
       const auto memory = chargedDeviceMemoryMb(**original, admitted->observation(),
-                                               device, &proposal.context);
+                                               device, role.backend, nowMs, &proposal.context);
       if (resource == admitted->observation().resources.end() || alreadyReserved > resource->freeMemoryMb ||
           memory > resource->freeMemoryMb - alreadyReserved)
         throw std::invalid_argument("V3 proposal exceeds Provider device memory");

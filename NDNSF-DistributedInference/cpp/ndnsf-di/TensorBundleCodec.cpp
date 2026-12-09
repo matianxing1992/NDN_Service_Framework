@@ -1725,6 +1725,16 @@ selectTensorBundle(std::string name,
     copy.name = std::move(name);
     return copy;
   }
+  if (bundle.localTensors) {
+    auto local = std::make_shared<LocalTensorBundle>();
+    local->owner = bundle.localTensors;
+    local->tensors = selectTensorViews(bundle.localTensors->tensors, tensorNames);
+    TensorBundle selected;
+    selected.name = std::move(name);
+    selected.expectedBytes = tensorBundleWireSize(*local);
+    selected.localTensors = std::move(local);
+    return selected;
+  }
   if (!isEncodedTensorBundle(bundle.payload)) {
     throw std::invalid_argument(
       "cannot select named tensors from a non-encoded tensor bundle");

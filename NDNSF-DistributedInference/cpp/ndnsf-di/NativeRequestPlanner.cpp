@@ -2364,8 +2364,7 @@ NativePlannedRequest planNativeRequestImpl(
     std::map<std::string, NativeRoleProjectionInputs> projections;
     const bool restoring = conversationTurn && conversationTurn->protectedKvReferences;
     projection.compactGenerationEndpoints = static_cast<bool>(runtime.fixedRoleSourcePublisher);
-    if (!stateless && projection.compactGenerationEndpoints && !restoring &&
-        !projection.manifestSegmentBytesByProvider.empty()) {
+    if (!stateless && projection.compactGenerationEndpoints && !restoring) {
       projection.prefillTokenCount = prefillTokenCount(encoded, options.generation->tokenInputName);
     }
     projection.workStatistics = control.workStatistics;

@@ -144,6 +144,10 @@ inline constexpr const char* NATIVE_STEP_PLAN_VERSION_V2 = "step-plan-v2";
 inline constexpr const char* NATIVE_STEP_PLAN_CAPABILITY_V2 = "step-plan-v2";
 /** Capability value a Provider must advertise to perform a local SUM. */
 inline constexpr const char* NATIVE_SUM_CAPABILITY_V1 = "sum-v1";
+/** Initially qualified epoch-zero PP prefill slice size. */
+inline constexpr std::uint32_t NATIVE_PREFILL_CHUNK_TOKENS_V1 = 512;
+/** Bound on the number of derived prefill slices of one admitted prompt. */
+inline constexpr std::uint32_t NATIVE_MAX_PREFILL_CHUNKS_V1 = 1024;
 inline constexpr const char* NATIVE_SHARED_TP_PARTIAL_CAPABILITY_V1 = "tp-shared-partial-v1";
 /** Provider can materialize an ONNX Conv input-channel partial and suffix bias. */
 inline constexpr const char* NATIVE_SOURCE_TRANSFORM_CAPABILITY_V1 = "onnx-source-transform-v1";
@@ -291,6 +295,15 @@ struct NativeTensorEndpointV3
   std::string layoutDigest;
   std::string targetLayoutDigest;
   std::uint64_t microbatch = 0;
+  // Signed epoch-zero PP prefill partition. Zero keeps the ordinary whole-role
+  // object. A nonzero value is the complete admitted prompt length; the base
+  // endpoint then describes chunk zero and `segmentManifest` is the exact
+  // geometry of one full `NATIVE_PREFILL_CHUNK_TOKENS_V1` slice. Later slices
+  // are derived from this signed base, never accepted from an external Name.
+  std::uint32_t prefillTokenCount = 0;
+  // Exact geometry of the shorter final slice. Present iff the admitted length
+  // is not a whole number of slices.
+  std::optional<TensorSegmentManifestGeometry> prefillTailSegmentManifest;
   std::size_t segmentCount = 0;
   std::string manifestDigest;
   std::string securityProfile;

@@ -104,6 +104,8 @@ struct ProviderRoleResult
   RoleTiming timing;
   std::vector<InputFetchTiming> inputTimings;
   std::vector<OutputPublishTiming> outputTimings;
+  // Elements consumed from peer slices after the ordinary epoch-zero input.
+  std::size_t additionalPrefillInputExtent = 0;
   // Every sealed step's own backend call. C9 asks for the full set, not the last one, so a consumer
   // can attribute a unit's ORT time per entry instead of reporting one entry as the whole token.
   std::vector<StepBackendTiming> stepBackendTimings;
@@ -464,6 +466,8 @@ private:
     // soon as that step finishes.
     std::map<std::string, std::map<std::string, TensorBundle>> stepCollectedInputs;
     std::size_t resumeStepIndex = 0;
+    std::size_t nextPrefillChunk = 0;
+    std::size_t additionalPrefillInputExtent = 0;
     std::optional<std::size_t> lastSampledSumStep;
     bool inputsBound = false;
     // Cached immutable RoleExecutionContext for sealed-step resumes (never used when
@@ -538,7 +542,7 @@ private:
   executePreparation(const PreparationItem& item);
 
   void
-  borrowAndSuspendOnEdge(WorkItem& item, const DependencyEdge& edge,
+  borrowAndSuspendOnEdge(WorkItem& item, DependencyEdge edge,
                          PendingStepInput pending);
 
   bool
@@ -616,11 +620,14 @@ private:
                     const std::function<void(std::size_t, const DependencyEdge&)>& prefetchNext,
                     bool runtimeTimingEnabled);
 
-  /** Publish an exact step partial through the role's admitted dependency transport. */
+  /** Execute ordered slices of one epoch, returning nothing while awaiting a peer slice. */
+  std::optional<std::map<std::string, TensorBundle>>
+  runPrefillChunks(WorkItem& item, RoleExecutionContext& ctx);
+
+  /** Publish an exact peer dependency through the role's admitted transport. */
   void
-  publishSealedStepOutput(WorkItem& item, const DependencyEdge& edge, const TensorBundle& bundle,
-                          std::chrono::steady_clock::time_point stepOutputReadyAt,
-                          bool runtimeTimingEnabled);
+  publishPeerOutput(WorkItem& item, const DependencyEdge& edge, const TensorBundle& bundle,
+                    std::chrono::steady_clock::time_point outputReadyAt, bool runtimeTimingEnabled);
 
   std::map<std::string, TensorBundle>
   getCachedOutputs(const std::string& key);

@@ -897,6 +897,7 @@ int main() {{ return requiredApi == nullptr; }}
     conf.env.HAVE_ONNXRUNTIME_CPP = False
     conf.env.HAVE_GGML_CPU_EXPERT = False
     conf.env.HAVE_LLAMA_RUNNER = False
+    conf.env.HAVE_LLAMA_RESIDENT_MEMORY = False
     if 'di' in selected_components:
         conf.check_cfg(package='onnxruntime',
                        args=['onnxruntime >= 1.20.0', '--cflags', '--libs'],
@@ -938,6 +939,11 @@ int main() {{ return requiredApi == nullptr; }}
             if not runtime_rpath:
                 conf.env.RPATH_LLAMA_RUNNER = [llama_libdir]
             conf.env.HAVE_LLAMA_RUNNER = True
+            conf.env.HAVE_LLAMA_RESIDENT_MEMORY = bool(conf.check_cxx(
+                msg='Checking the llama.cpp resident device memory query',
+                fragment='#include <llama-ext.h>\n'
+                         'int main() { return llama_get_memory_breakdown(nullptr).size(); }',
+                use='LLAMA_RUNNER', mandatory=False))
 
     conf.env.HAVE_UAV_OPENCV = False
     if 'uav' in selected_components:
@@ -1462,6 +1468,8 @@ def build(bld):
             bld.program(name='ndnsf-di-gguf-runner', target='ndnsf-di-gguf-runner',
                         source=['NDNSF-DistributedInference/cpp/tools/ndnsf-di-gguf-runner.cpp'],
                         use='LLAMA_RUNNER', cxxflags=['-std=c++17'],
+                        defines=['NDNSF_DI_LLAMA_RESIDENT_MEMORY']
+                            if bld.env.HAVE_LLAMA_RESIDENT_MEMORY else [],
                         rpath=[bld.env.LIBDIR, *bld.env.RPATH_LLAMA_RUNNER],
                         linkflags=['-Wl,-rpath,$ORIGIN/../lib'], install_path='${BINDIR}')
         if bld.env.HAVE_GGML_CPU_EXPERT:

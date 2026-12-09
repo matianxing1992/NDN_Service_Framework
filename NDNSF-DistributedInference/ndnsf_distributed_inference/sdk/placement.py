@@ -14,7 +14,7 @@ import hashlib
 import json
 import math
 from types import MappingProxyType
-from typing import Any, Callable, Mapping, Tuple
+from typing import Any, Callable, Mapping, Optional, Tuple
 
 from ..core.contracts import DATA_DRIVEN_V2, LEGACY_READY_SET_V1
 from ..core.ports import CandidateBudget
@@ -48,6 +48,12 @@ def _plain(value: Any) -> Any:
                 result.pop("prefetch_segment_bytes", None)
             if not value.inline_first_segment:
                 result.pop("inline_first_segment", None)
+        if isinstance(value, ResidencyProofV3):
+            for name in ("resident_device_memory_mb", "resident_warm_device_memory_mb"):
+                if getattr(value, name) is None:
+                    result.pop(name, None)
+        if isinstance(value, ProviderOfferV3) and value.capabilities is None:
+            result.pop("capabilities", None)
         return result
     if isinstance(value, (tuple, list)):
         return [_plain(item) for item in value]
@@ -613,6 +619,8 @@ class ResidencyProofV3:
     missing_verified_bytes: int = 0
     estimated_assembly_ms: float = 0.0
     estimated_load_ms: float = 0.0
+    resident_device_memory_mb: Optional[int] = None
+    resident_warm_device_memory_mb: Optional[int] = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "tier", ResidencyTierV3(self.tier))
@@ -636,6 +644,15 @@ class ResidencyProofV3:
         if (self.missing_verified_bytes < 0 or self.estimated_assembly_ms < 0
                 or self.estimated_load_ms < 0 or self.runtime_generation < 0):
             raise ValueError("invalid V3 residency cost evidence")
+        memory = self.resident_device_memory_mb
+        if memory is not None and (type(memory) is not int or not 0 <= memory < 1 << 64):
+            raise ValueError("invalid V3 resident device memory")
+        headroom = self.resident_warm_device_memory_mb
+        if headroom is not None and (
+                type(headroom) is not int or not 0 < headroom < 1 << 64 or memory is not None or
+                self.residency_class is not ResidencyClassV3.LOADED_RUNTIME or
+                self.tier is not ResidencyTierV3.GPU or self.backend != "gguf-strata-folder-cuda"):
+            raise ValueError("invalid V3 resident warm device memory")
 
     def is_exact_reuse_proof(self) -> bool:
         """Return whether this proof can authorize no-preparation selection."""
@@ -732,6 +749,7 @@ class ProviderOfferV3:
     # fetch reference empty only for provider-prepared roles.
     can_provision: bool = False
     has_model: bool = False
+    capabilities: Optional[Tuple[str, ...]] = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "execution_disposition",
@@ -740,6 +758,12 @@ class ProviderOfferV3:
         object.__setattr__(self, "residency", tuple(self.residency))
         object.__setattr__(self, "accepted_roles", tuple(self.accepted_roles))
         object.__setattr__(self, "backends", tuple(self.backends))
+        if self.capabilities is not None:
+            capabilities = tuple(self.capabilities)
+            if (any(not isinstance(item, str) or not item for item in capabilities)
+                    or len(set(capabilities)) != len(capabilities)):
+                raise ValueError("invalid V3 offer capabilities")
+            object.__setattr__(self, "capabilities", capabilities)
         _require_digest(self.model_digest, "model_digest")
         _require_digest(self.graph_digest, "graph_digest")
         _validate_v3_tuple(self.status, self.execution_disposition,
@@ -789,8 +813,13 @@ class ProviderOfferV3:
         payload["topology"] = topology
         payload["resources"] = tuple(DeviceResourceSnapshot(**item)
                                      for item in payload.get("resources", ()))
-        payload["residency"] = tuple(ResidencyProofV3(**item)
-                                      for item in payload.get("residency", ()))
+        residency = payload.get("residency", ())
+        if any(name in item and item[name] is None for item in residency
+               for name in ("resident_device_memory_mb", "resident_warm_device_memory_mb")):
+            raise ValueError("invalid V3 resident device memory")
+        payload["residency"] = tuple(ResidencyProofV3(**item) for item in residency)
+        if "capabilities" in payload and not isinstance(payload["capabilities"], list):
+            raise ValueError("invalid V3 offer capabilities")
         return cls(**payload)
 
 

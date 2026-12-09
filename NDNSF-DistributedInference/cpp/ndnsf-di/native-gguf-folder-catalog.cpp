@@ -22,11 +22,14 @@ buildNativeGgufFolderCatalog(const NativeJson& root, NativeModelDescriptor descr
       pipeline != split.contains("cuts") || recipe.contains("backend_abi_by_role"))
     throw std::invalid_argument("DI_GGUF_FOLDER_ROLE_COVER");
   const auto backendAbi = recipe.at("backend_abi").get<std::string>();
-  if (backendAbi != (pipeline ? GGUF_FOLDER_RANGE_ABI : GGUF_FOLDER_WHOLE_ABI))
+  const bool strata = backendAbi == GGUF_STRATA_WHOLE_ABI;
+  if (backendAbi != (pipeline ? GGUF_FOLDER_RANGE_ABI :
+                     strata ? GGUF_STRATA_WHOLE_ABI : GGUF_FOLDER_WHOLE_ABI))
     throw std::invalid_argument("DI_GGUF_FOLDER_ABI");
   for (const auto& name : roleNames) {
     const auto& budget = resources.at(name);
     if (budget.backends.size() != 1 || !isGgufFolderBackend(budget.backends.front()) ||
+        (budget.backends.front() == GGUF_STRATA_CUDA_BACKEND) != strata ||
         !budget.estimatedPeakGpuMemoryBytes())
       throw std::invalid_argument("DI_GGUF_FOLDER_ROLE_RESOURCES");
   }

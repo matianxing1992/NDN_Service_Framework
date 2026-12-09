@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -16,6 +18,7 @@ from ndnsf_distributed_inference.sdk.placement import (  # noqa: E402
     ProviderPlanningViewV3,
     ResidencyProofV3,
     ResidencyTierV3,
+    canonical_bytes,
     decode_placement_wire,
 )
 
@@ -86,6 +89,38 @@ class Spec170PlacementV3Test(unittest.TestCase):
         self.assertEqual(decoded.to_bytes(), value.to_bytes())
         with self.assertRaisesRegex(ValueError, "unknown placement schema"):
             decode_placement_wire(b'{"schema":"DI_PLACEMENT_V3_OLD"}')
+
+    def test_resident_memory_offer_preserves_signed_wire(self):
+        legacy = offer()
+        self.assertNotIn(b'resident_device_memory_mb', legacy.to_bytes())
+        self.assertNotIn(b'capabilities', legacy.to_bytes())
+        proof = replace(legacy.residency[0], resident_device_memory_mb=6743)
+        observed = replace(legacy, residency=(proof,),
+                           capabilities=("gguf-resident-device-memory-v1",))
+        decoded = ProviderOfferV3.from_bytes(observed.to_bytes())
+        self.assertEqual(decoded.to_bytes(), observed.to_bytes())
+        self.assertEqual(decoded.digest(), observed.digest())
+        for invalid in (True, None, -1, 1 << 64, 3.5):
+            wire = json.loads(observed.to_bytes())
+            wire["residency"][0]["resident_device_memory_mb"] = invalid
+            with self.assertRaisesRegex(ValueError, "resident device memory"):
+                ProviderOfferV3.from_bytes(canonical_bytes(wire))
+
+    def test_exact_resident_warm_device_headroom_round_trips(self):
+        legacy = offer(devices=("cuda:0",))
+        proof = replace(legacy.residency[0], backend="gguf-strata-folder-cuda",
+                        tier=ResidencyTierV3.GPU, device_set=("cuda:0",),
+                        residency_class="LOADED_RUNTIME", resident_warm_device_memory_mb=1024)
+        observed = replace(legacy, residency=(proof,),
+                           backends=("gguf-strata-folder-cuda",),
+                           capabilities=("gguf-resident-warm-device-memory-v1",))
+        decoded = ProviderOfferV3.from_bytes(observed.to_bytes())
+        self.assertEqual(decoded.to_bytes(), observed.to_bytes())
+        for invalid in (True, None, 0, -1, 1 << 64, 3.5):
+            wire = json.loads(observed.to_bytes())
+            wire["residency"][0]["resident_warm_device_memory_mb"] = invalid
+            with self.assertRaisesRegex(ValueError, "resident.*device memory"):
+                ProviderOfferV3.from_bytes(canonical_bytes(wire))
 
 
 if __name__ == "__main__":

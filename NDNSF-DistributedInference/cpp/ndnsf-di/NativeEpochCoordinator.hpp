@@ -114,6 +114,13 @@ struct NativeEpochCoordinatorConfig
   double samplingTopP = 1.0;
   double samplingRepetitionPenalty = 1.0;
   std::uint64_t samplingSeed = 1'750'001;
+  // Nonzero opts into a bounded Provider-local preselected greedy token from
+  // this exact terminal result instead of the transported logits row. Zero is
+  // the default and leaves the existing sampler, PP and checkpoint-only paths
+  // unchanged. Only a future trusted authenticated whole-role handler may set
+  // this from the admitted terminal contract; it is never inferred from request
+  // data, and the token never enters a dependency or wire payload.
+  std::size_t localGreedyVocabulary = 0;
   std::vector<std::string> stopStrings;
   // The standalone adapter owns tokenizer implementation.  Native Core only
   // receives a bounded decoder callback and never embeds Transformers/PyTorch.

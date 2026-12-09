@@ -267,7 +267,7 @@ private:
   {
     std::string producerRole;
     std::string consumerRole;
-    std::string endpointDigest;
+    std::uint64_t round = 0;
   };
 
   bool matchesCompactEndpoint(ProtectedDataflowDirection direction,
@@ -298,9 +298,11 @@ private:
   // Immutable O(1) index over compactDataflow bases keyed by base.round % operationStride.
   std::unordered_map<std::uint64_t, std::vector<std::size_t>> m_compactPublishByRemainder;
   std::unordered_map<std::uint64_t, std::vector<std::size_t>> m_compactFetchByRemainder;
-  // Bounded cache of mathematically derived compact endpoints (cleared on drainLocked).
-  std::unordered_map<std::uint64_t, CachedCompactEndpoint> m_compactVerifiedPublish;
-  std::unordered_map<std::uint64_t, CachedCompactEndpoint> m_compactVerifiedFetch;
+  // Bounded cache of mathematically derived compact endpoints keyed by the
+  // exact certified digest (cleared on drainLocked). One round can carry
+  // several ordered prefill slices, so the round alone is not a unique key.
+  std::unordered_map<std::string, CachedCompactEndpoint> m_compactVerifiedPublish;
+  std::unordered_map<std::string, CachedCompactEndpoint> m_compactVerifiedFetch;
 };
 
 } // namespace ndnsf::di

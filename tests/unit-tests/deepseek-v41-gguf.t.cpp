@@ -4,6 +4,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-expert-cache.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-expert-supply.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-logits-runner.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-strata-session.hpp"
 #ifdef NDNSF_TEST_GGUF_CPU_EXPERT
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-expert.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-indexer.hpp"
@@ -219,6 +220,30 @@ BOOST_AUTO_TEST_CASE(PreparedGgufFolderPreservesSplitNamesAndRejectsChangedPaylo
   BOOST_CHECK(!validateNativePreparedRunnerSpec(projection, local));
   BOOST_CHECK_EQUAL(local.metadata.at("gguf_moe_cache_cpu_share_pct"), "25");
   BOOST_CHECK_EQUAL(local.ggufPipelineMaterials->shards.size(), 2);
+  auto servingDeclared = declared;
+  servingDeclared.metadata["gguf_keep_model_resident"] = "true";
+  const auto servingDeployments = nativeGgufPipelineDeployments({{"Whole", servingDeclared}});
+  const auto served = prepareMaintainedNativeRole(projection, onnx, servingDeployments);
+  BOOST_REQUIRE(served.ggufPipelineMaterials);
+  BOOST_CHECK(served.ggufPipelineMaterials->residentSlot != nullptr);
+  BOOST_REQUIRE_EQUAL(served.ggufPipelineMaterials->shards.size(), 2);
+  BOOST_REQUIRE_EQUAL(served.ggufPipelineMaterials->shardIdentities.size(), 2);
+  BOOST_CHECK_EQUAL(served.ggufPipelineMaterials->shards[0].path,
+                    local.ggufPipelineMaterials->shards[0].path);
+  BOOST_CHECK_EQUAL(served.ggufPipelineMaterials->shards[1].path,
+                    local.ggufPipelineMaterials->shards[1].path);
+  BOOST_CHECK(served.ggufPipelineMaterials->shardIdentities[0] ==
+              nativeGgufFileIdentity(entry / first));
+  BOOST_CHECK(served.ggufPipelineMaterials->shardIdentities[1] ==
+              nativeGgufFileIdentity(entry / second));
+  std::uint32_t activeChecks = 0;
+  BOOST_CHECK_EXCEPTION(prepareMaintainedNativeRole(projection, onnx, servingDeployments,
+    [&activeChecks] {
+      if (++activeChecks == 3)
+        throw std::runtime_error("fixture cancelled");
+    }), std::runtime_error, [](const auto& error) {
+      return std::string(error.what()) == "fixture cancelled";
+    });
   auto splitCatalog = catalog;
   splitCatalog["splitter"]["roles"] = {"Front", "Back"};
   splitCatalog["splitter"]["cuts"] = {std::uint64_t{1}};
@@ -259,6 +284,10 @@ BOOST_AUTO_TEST_CASE(PreparedGgufFolderPreservesSplitNamesAndRejectsChangedPaylo
   }
   BOOST_CHECK_EXCEPTION(openNativeGgufFolder(entry, pin, 4096, true), std::invalid_argument,
     [](const auto& error) { return std::string(error.what()) == "DI_GGUF_FOLDER_SHARD_DIGEST"; });
+  BOOST_CHECK_EXCEPTION(prepareMaintainedNativeRole(projection, onnx, servingDeployments),
+    std::invalid_argument, [](const auto& error) {
+      return std::string(error.what()) == "DI_GGUF_FOLDER_SHARD_DIGEST";
+    });
 }
 
 BOOST_AUTO_TEST_CASE(IndexValidatesTypesShapesOffsetsAndMetadata)
@@ -2604,6 +2633,398 @@ BOOST_AUTO_TEST_CASE(BrokenServeBackendIsPoisonedAfterFirstFailure)
   GgufServeBackend backend(runner.string(), model.string(), 1, 0, 4);
   BOOST_CHECK_THROW(backend.logits({1, 2}), std::runtime_error);
   BOOST_CHECK_THROW(backend.logits({3, 4}), std::runtime_error);
+}
+
+BOOST_AUTO_TEST_CASE(ResidentServeSlotClearsAndIsolatesSequentialRequests)
+{
+  TempDirectory directory;
+  const auto runner = directory.path("resident-server.py");
+  {
+    std::ofstream script(runner);
+    BOOST_REQUIRE(script);
+    script << "#!/usr/bin/env python3\n"
+              "import struct, sys\n"
+              "out = sys.stdout.buffer\n"
+              "out.write(b'GGUF')\n"
+              "out.flush()\n"
+              "active = False\n"
+              "for line in sys.stdin:\n"
+              "    command, _, value = line.strip().partition(' ')\n"
+              "    if command == 'reset' and not active:\n"
+              "        active = True\n"
+              "        if value == '9': break\n"
+              "        out.write(struct.pack('<If', 1, float(value)))\n"
+              "    elif command == 'clear' and active:\n"
+              "        active = False\n"
+              "        out.write(struct.pack('<I', 0))\n"
+              "        if '--report-resident-device-memory' in sys.argv:\n"
+              "            out.write(struct.pack('<Q', 6743))\n"
+              "    else: break\n"
+              "    out.flush()\n";
+  }
+  std::filesystem::permissions(runner, std::filesystem::perms::owner_exec,
+                               std::filesystem::perm_options::add);
+  const auto model = directory.path("fake.gguf");
+  writeFile(model, makeShard({kGate}));
+  auto slot = std::make_shared<GgufResidentSlot>();
+  GgufResidentIdentity identity;
+  identity.recipeDigest = "original";
+  const auto create = [&] {
+    return std::make_unique<GgufServeBackend>(runner.string(), model.string(), 1, 0, 4,
+                                             2000, true, 0, 0, true, -1);
+  };
+
+  auto first = slot->acquire(identity, create);
+  const auto original = first->backend().instanceIdentity();
+  BOOST_CHECK_EXCEPTION(slot->acquire(identity, create), std::runtime_error,
+    [](const std::runtime_error& e) {
+      return std::string_view(e.what()) == "DI_GGUF_RESIDENT_BUSY";
+    });
+  BOOST_CHECK_EQUAL(first->backend().advance({1}, true).at(0), 1.0F);
+  first->releaseHealthy();
+  BOOST_CHECK_THROW(first->backend(), std::logic_error);
+  auto next = slot->acquire(identity, create);
+  BOOST_CHECK_EQUAL(next->backend().instanceIdentity(), original);
+  BOOST_CHECK_EQUAL(next->backend().advance({2}, true).at(0), 2.0F);
+  next->releaseHealthy();
+
+  identity.recipeDigest = "changed";
+  auto changed = slot->acquire(identity, create);
+  const auto replacement = changed->backend().instanceIdentity();
+  BOOST_CHECK_NE(replacement, original);
+  BOOST_CHECK_THROW(changed->backend().advance({9}, true), std::runtime_error);
+  BOOST_CHECK_THROW(changed->releaseHealthy(), std::runtime_error);
+  auto replacementLease = slot->acquire(identity, create);
+  const auto replacementAfterFailure = replacementLease->backend().instanceIdentity();
+  BOOST_CHECK_NE(replacementAfterFailure, replacement);
+  replacementLease.reset();
+  auto finalLease = slot->acquire(identity, create);
+  BOOST_CHECK_NE(finalLease->backend().instanceIdentity(), replacementAfterFailure);
+  BOOST_CHECK_EQUAL(finalLease->backend().advance({3}, true).at(0), 3.0F);
+  finalLease->releaseHealthy();
+  BOOST_CHECK(!slot->observeIdleDeviceMemory());
+
+  identity.devices = {"cuda:0"};
+  const auto createReporting = [&] {
+    return std::make_unique<GgufServeBackend>(runner.string(), model.string(), 1, 1, 4,
+                                             2000, true, 0, 0, true, 0, std::nullopt, true);
+  };
+  auto reporting = slot->acquire(identity, createReporting);
+  BOOST_CHECK(!slot->observeIdleDeviceMemory());
+  const auto reportedInstance = reporting->backend().instanceIdentity();
+  BOOST_CHECK_EQUAL(reporting->backend().advance({4}, true).at(0), 4.0F);
+  reporting->releaseHealthy();
+  const auto observation = slot->observeIdleDeviceMemory();
+  BOOST_REQUIRE(observation);
+  BOOST_CHECK(observation->identity == identity);
+  BOOST_CHECK_EQUAL(observation->runtimeGeneration, reportedInstance);
+  BOOST_CHECK_EQUAL(observation->memoryMb, 6743u);
+  auto reused = slot->acquire(identity, createReporting);
+  BOOST_CHECK_EQUAL(reused->backend().instanceIdentity(), reportedInstance);
+  BOOST_CHECK(!slot->observeIdleDeviceMemory());
+  reused->poison();
+  BOOST_CHECK(!slot->observeIdleDeviceMemory());
+}
+
+BOOST_AUTO_TEST_CASE(FolderPipelineCommitsOnlyAfterTheLastPrefillSlice)
+{
+  TempDirectory directory;
+  const auto executable = directory.path("fake-range-runner.py");
+  {
+    std::ofstream script(executable);
+    BOOST_REQUIRE(script);
+    script << R"PY(#!/usr/bin/env python3
+import struct, sys
+incoming, outgoing = sys.stdin.buffer, sys.stdout.buffer
+stage = int(sys.argv[sys.argv.index('--stage-layer-begin') + 1])
+outgoing.write(b'GGUF')
+outgoing.flush()
+for expected, token in ((b'reset', 1), (b'append', 2)):
+    command, value = incoming.readline().split()
+    if command != expected or int(value) != token:
+        sys.exit(1)
+    if stage and incoming.read(32) != struct.pack('<8f', *([float(token)] * 8)):
+        sys.exit(2)
+    count = 3 if stage else 8
+    outgoing.write(struct.pack('<I' + 'f' * count, count, *([float(token)] * count)))
+    outgoing.flush()
+)PY";
+  }
+  std::filesystem::permissions(executable, std::filesystem::perms::owner_exec,
+                               std::filesystem::perm_options::add);
+  const auto model = directory.path("fixture.gguf");
+  writeFile(model, makeShard({kGate}));
+  RegistryNativeModelRunnerFactory factory;
+  registerMaintainedNativeProviderBackends(factory, nullptr);
+  factory.freeze();
+  const auto plan = nativePlanningDigest("prefill-chunk-plan");
+  const auto create = [&](const std::string& roleName, std::uint64_t begin) {
+    auto role = std::make_shared<NativeSelectionRoleV3>();
+    role->selectedRole = role->role = roleName;
+    role->backend = GGUF_FOLDER_CPU_BACKEND;
+    role->backendAbi = GGUF_FOLDER_RANGE_ABI;
+    role->layerBegin = begin;
+    role->layerEnd = begin + 1;
+    role->modelManifestDigest = nativePlanningDigest("prefill-chunk-model");
+    role->artifactDigest = nativePlanningDigest(roleName);
+    role->expectedOutputs = begin == 0 ? std::vector<NativeAssemblyTensorContractV3>{
+      {"h.1", "float32", {std::string("tokens"), 4L, 2L}}} :
+      std::vector<NativeAssemblyTensorContractV3>{{"logits", "float32", {1L, 1L, 3L}}};
+    if (begin != 0)
+      role->expectedInputs.push_back({"h.1", "float32", {std::string("tokens"), 4L, 2L}});
+    const auto [input, output] = ggufPipelineStatePorts(begin);
+    role->expectedInputs.push_back({input.name, input.dtype, input.shape});
+    role->expectedOutputs.push_back({output.name, output.dtype, output.shape});
+    NativeModelRunnerSpec spec;
+    spec.role = roleName;
+    spec.kind = "gguf";
+    spec.backend = role->backend;
+    spec.metadata = {{"gguf_runner", executable.string()}, {"gguf_context_tokens", "8"},
+                     {"gguf_timeout_ms", "2000"}};
+    spec.ggufPipelineMaterials = std::make_shared<const GgufPipelineMaterials>(
+      GgufPipelineMaterials{role, {nativeReadGgufShardIndex(model)}});
+    NativeSelectionProjectionV3 projection;
+    projection.planDigest = plan;
+    projection.assembly = *role;
+    bindNativeRunnerPreparationContext(spec, projection, {"/provider", "boot", 1, "/tmp"});
+    return factory.create(spec);
+  };
+  const auto front = create("Front", 0);
+  const auto back = create("Back", 1);
+  RoleExecutionContext ctx;
+  ctx.sessionId = "session";
+  ctx.providerBootId = "boot";
+  ctx.requestId = "request";
+  ctx.attemptEpoch = 1;
+  ctx.streamingStateExecution = true;
+  ctx.generationInputTokenCount = 2;
+  ctx.generationLineage = GenerationEpochLineageV1{
+    ctx.requestId, 1, plan, "generation", 1, 0, GenerationEpochLineageV1::PREFILL,
+    nativePlanningDigest("prefix"), 2, nativePlanningDigest("position"), {}, {}, 0};
+  for (std::int64_t tokenId : {1L, 2L}) {
+    ctx.role = "Front";
+    ctx.prefillChunk = PrefillChunkContext{static_cast<std::uint32_t>(tokenId - 1), 1};
+    NamedTensor token{"input_ids", TensorElementType::Int64, {1, 1},
+                      std::vector<std::uint8_t>(sizeof(tokenId))};
+    std::memcpy(token.payload.data(), &tokenId, sizeof(tokenId));
+    ctx.inputsByScope = {{"input", makeEncodedTensorBundle("input", {std::move(token)})}};
+    auto boundary = front->run(ctx);
+    BOOST_REQUIRE_EQUAL(boundary.count("gguf-stage-1"), 1u);
+    BOOST_CHECK(boundary.at("gguf-stage-1").localTensors);
+    BOOST_CHECK(boundary.at("gguf-stage-1").payload.empty());
+    auto selected = selectTensorBundle("gguf-stage-1", boundary.at("gguf-stage-1"),
+                                      {"h.1", "position_ids.1", "input_ids.1"});
+    BOOST_REQUIRE(selected.localTensors);
+    BOOST_CHECK(selected.payload.empty());
+    BOOST_CHECK(boundary.at("gguf-stage-1").localTensors->tensors.front().payload.data() ==
+                selected.localTensors->tensors.front().payload.data());
+    boundary.clear();
+    ctx.role = "Back";
+    ctx.inputsByScope = {{"gguf-stage-1", std::move(selected)}};
+    const auto result = back->run(ctx);
+    for (const auto& runner : {front, back}) {
+      BOOST_CHECK_EQUAL(runner->stateHandleSnapshot(ctx.sessionId).has_value(), tokenId == 2);
+      BOOST_CHECK_EQUAL(runner->executionEvidenceSnapshot()->executionCompleted, tokenId == 2);
+    }
+    if (tokenId == 1)
+      BOOST_CHECK(result.empty());
+    else
+      BOOST_CHECK_EQUAL(result.count("logits"), 1u);
+  }
+  BOOST_CHECK_EXCEPTION(back->run(ctx), std::invalid_argument, [](const auto& e) {
+    return std::string_view(e.what()) == "GGUF_CPU_RUNNER_PREFILL_CHUNK_CONTEXT";
+  });
+  BOOST_CHECK(back->stateHandleSnapshot(ctx.sessionId));
+}
+
+BOOST_AUTO_TEST_CASE(StrataProfileBindsExecutableArgumentsAndPayload)
+{
+  TempDirectory fixture;
+  const auto runner = fixture.path("engine");
+  const auto manifest = fixture.path("strata.json");
+  const auto source = nativePlanningDigest("source GGUF folder");
+  const std::string payload = "test engine";
+  std::ofstream(runner, std::ios::binary) << payload;
+  NativeJson profile{{"schema", GGUF_STRATA_SCHEMA}, {"sourceDigest", source},
+    {"arguments", {"{root}/engine", "--serve"}},
+    {"files", {{{"path", "engine"}, {"bytes", payload.size()},
+                {"digest", nativePlanningDigest(payload)}}}}};
+  const auto writeProfile = [&] {
+    std::ofstream(manifest) << nativeCanonicalJson(profile);
+    return nativePlanningDigest(nativeCanonicalJson(profile));
+  };
+  const auto pinned = writeProfile();
+  const auto verified = openNativeGgufStrataProfile(manifest, pinned, source, payload.size());
+  BOOST_REQUIRE_EQUAL(verified.files.size(), 1);
+  BOOST_REQUIRE_EQUAL(verified.arguments.size(), 2);
+  BOOST_CHECK_EQUAL(verified.arguments.front(), runner.string());
+  BOOST_CHECK_EQUAL(verified.arguments.back(), "--serve");
+  BOOST_CHECK(verified.files.front() == nativeGgufFileIdentity(runner));
+  BOOST_CHECK_THROW(openNativeGgufStrataProfile(manifest, pinned, source, payload.size() - 1),
+                    std::invalid_argument);
+
+  profile["arguments"][1] = "--other";
+  const auto updated = writeProfile();
+  BOOST_CHECK_EXCEPTION(openNativeGgufStrataProfile(manifest, pinned, source, payload.size()),
+                        std::invalid_argument, [](const auto& error) {
+    return std::string_view(error.what()) == "DI_GGUF_STRATA_PROFILE_IDENTITY";
+  });
+  std::ofstream(runner, std::ios::binary) << std::string(payload.size(), 'x');
+  BOOST_CHECK_EXCEPTION(openNativeGgufStrataProfile(manifest, updated, source, payload.size()),
+                        std::invalid_argument, [](const auto& error) {
+    return std::string_view(error.what()) == "DI_GGUF_STRATA_PROFILE_FILE_DIGEST";
+  });
+}
+
+BOOST_AUTO_TEST_CASE(StrataResidentSlotReusesClearedChildAndEvictsBrokenOne)
+{
+  auto slot = std::make_shared<GgufResidentSlot>();
+  GgufResidentIdentity identity;
+  identity.backend = GGUF_STRATA_CUDA_BACKEND;
+  identity.artifactProfileDigest = nativePlanningDigest("strata test");
+  unsigned launches = 0;
+  const auto create = [&] {
+    ++launches;
+    return std::make_unique<GgufStrataSession>(
+      std::vector<std::string>{"/bin/sh", "-c", R"SH(
+        printf 'READY 4 stop\n'
+        while IFS= read -r line; do
+          case "$line" in
+            'GEN 1 1') printf 'T 3\nDONE 1 1 0.0 0.0 length 0 0 0\n';;
+            'GEN 1 2') printf 'T 7\n';;
+            'STOP') printf 'DONE 0 1 0.0 0.0 cancel 0 0 0\n';;
+            *) exit 4;;
+          esac
+        done
+      )SH"}, 4, 4, std::chrono::seconds(2));
+  };
+  BOOST_CHECK_THROW(slot->acquireStrata(identity, [] {
+    return std::unique_ptr<GgufStrataSession>{};
+  }), std::runtime_error);
+  auto lease = slot->acquireStrata(identity, create);
+  BOOST_CHECK_THROW(lease->backend(), std::runtime_error);
+  BOOST_CHECK_THROW(slot->acquireStrata(identity, create), std::runtime_error);
+  lease->strataBackend().start({1}, 1);
+  BOOST_REQUIRE(lease->strataBackend().next() == 3);
+  BOOST_CHECK(!lease->strataBackend().next());
+  lease->releaseHealthy();
+  BOOST_CHECK(!slot->observeIdleDeviceMemory());
+  identity.warmDeviceMemoryMb = 1024;
+  lease = slot->acquireStrata(identity, create);
+  BOOST_CHECK(!slot->observeIdleDeviceMemory());
+  lease->releaseHealthy();
+  const auto observation = slot->observeIdleDeviceMemory();
+  BOOST_REQUIRE(observation);
+  BOOST_CHECK_EQUAL(observation->memoryMb, 0u);
+  BOOST_CHECK_EQUAL(observation->warmDeviceMemoryMb, 1024u);
+  lease = slot->acquireStrata(identity, create);
+  BOOST_CHECK_EQUAL(launches, 2);
+  lease->strataBackend().start({2}, 1);
+  BOOST_CHECK_THROW(lease->releaseHealthy(), std::runtime_error);
+  lease = slot->acquireStrata(identity, create);
+  BOOST_CHECK_EQUAL(launches, 3);
+  lease->releaseHealthy();
+}
+
+BOOST_AUTO_TEST_CASE(StrataSessionDrainsCanceledTokensBeforeReuse)
+{
+  GgufStrataSession session({"/bin/sh", "-c", R"SH(
+    printf 'INFO expert_slots=3\nREADY 4 stop\n'
+    IFS= read -r line && [ "$line" = 'GEN 2 1,3' ] || exit 2
+    printf 'RESUME 0\nPP 1 2 0.0 0.0\nREUSED 0\nT 6\n'
+    IFS= read -r line && [ "$line" = 'STOP' ] || exit 3
+    printf 'T 5\nDONE 2 2 0.0 0.0 cancel 0 0 0\n'
+    IFS= read -r line && [ "$line" = 'GEN 1 2,4' ] || exit 4
+    printf 'T 3\nDONE 1 2 0.0 0.0 length 0 0 0\n'
+    while IFS= read -r line; do :; done
+  )SH"}, 4, 7, std::chrono::seconds(2));
+
+  BOOST_CHECK_EXCEPTION(session.start({1, 7}, 1), std::invalid_argument,
+                        [] (const auto& error) {
+                          return std::string_view(error.what()) == "GGUF_STRATA_INPUT";
+                        });
+  BOOST_CHECK_EXCEPTION(session.start({1, 3}, 3), std::invalid_argument,
+                        [] (const auto& error) {
+                          return std::string_view(error.what()) == "GGUF_STRATA_CONTEXT";
+                        });
+  session.start({1, 3}, 2);
+  const auto first = session.next();
+  BOOST_REQUIRE(first);
+  BOOST_CHECK_EQUAL(*first, 6);
+  session.stopAndDrain();
+
+  session.start({2, 4}, 1);
+  const auto recovered = session.next();
+  BOOST_REQUIRE(recovered);
+  BOOST_CHECK_EQUAL(*recovered, 3);
+  BOOST_CHECK(!session.next());
+}
+
+BOOST_AUTO_TEST_CASE(StrataSessionPoisonsMismatchedTerminalCount)
+{
+  GgufStrataSession session({"/bin/sh", "-c", R"SH(
+    printf 'READY 4 stop\n'
+    IFS= read -r line && [ "$line" = 'GEN 2 2' ] || exit 2
+    printf 'T 3\nDONE 2 1 0.0 0.0 length 0 0 0\n'
+    while IFS= read -r line; do :; done
+  )SH"}, 4, 7, std::chrono::seconds(2));
+
+  session.start({2}, 2);
+  BOOST_REQUIRE(session.next());
+  BOOST_CHECK_THROW(session.next(), std::exception);
+  BOOST_CHECK_THROW(session.start({2}, 2), std::exception);
+}
+
+BOOST_AUTO_TEST_CASE(StrataSessionStopsBeforeFirstTokenAndCompletesEos)
+{
+  GgufStrataSession session({"/bin/sh", "-c", R"SH(
+    printf 'READY 6 stop\n'
+    IFS= read -r line && [ "$line" = 'GEN 3 2' ] || exit 2
+    IFS= read -r line && [ "$line" = 'STOP' ] || exit 3
+    printf 'DONE 0 1 0.0 0.0 cancel 0 0 0\n'
+    IFS= read -r line && [ "$line" = 'GEN 3 4' ] || exit 4
+    printf 'T 7\nDONE 1 1 0.0 0.0 stop 0 0 0\n'
+    while IFS= read -r line; do :; done
+  )SH"}, 6, 8, std::chrono::seconds(2));
+
+  session.start({2}, 3);
+  unsigned checks = 0;
+  BOOST_CHECK_EXCEPTION(session.next([&] {
+    if (++checks == 4)
+      throw std::runtime_error("request canceled");
+  }), std::runtime_error, [](const auto& error) {
+    return std::string_view(error.what()) == "request canceled";
+  });
+  BOOST_REQUIRE(session.isUsable());
+  session.stopAndDrain();
+  session.start({4}, 3);
+  const auto eos = session.next();
+  BOOST_REQUIRE(eos);
+  BOOST_CHECK_EQUAL(*eos, 7);
+  BOOST_CHECK(!session.next());
+}
+
+BOOST_AUTO_TEST_CASE(StrataSessionRejectsUnadvertisedStop)
+{
+  BOOST_CHECK_THROW(
+    GgufStrataSession({"/bin/sh", "-c", "printf 'READY 4 hold\\n'"}, 4, 7,
+                    std::chrono::seconds(2)),
+    std::exception);
+}
+
+BOOST_AUTO_TEST_CASE(StrataSessionTimeoutDespiteContinuousMetadata)
+{
+  GgufStrataSession session({"/bin/sh", "-c", R"SH(
+    printf 'READY 4 stop\n'
+    IFS= read -r line && [ "$line" = 'GEN 1 2' ] || exit 2
+    while :; do printf 'INFO progress\n'; done
+  )SH"}, 4, 7, std::chrono::milliseconds(200));
+
+  session.start({2}, 1);
+  BOOST_CHECK_EXCEPTION(session.next(), std::runtime_error, [] (const auto& error) {
+    return std::string_view(error.what()) == "GGUF_STRATA_TIMEOUT";
+  });
+  BOOST_CHECK(!session.isUsable());
 }
 
 BOOST_AUTO_TEST_CASE(HalfResponseServeBackendIsPoisoned)

@@ -1039,14 +1039,13 @@ ProviderRoleWorker::executeAsyncImpl(
  * resumed unit does not await a future another turn already consumed.
  */
 void
-ProviderRoleWorker::borrowAndSuspendOnEdge(WorkItem& item, const DependencyEdge& edge,
+ProviderRoleWorker::borrowAndSuspendOnEdge(WorkItem& item, DependencyEdge edge,
                                           PendingStepInput pending)
 {
-  const auto scope = edge.scope;
-  item.pendingInputsByScope.erase(scope);
+  item.pendingInputsByScope.erase(edge.scope);
   const auto now = std::chrono::steady_clock::now();
   auto state = std::make_shared<SuspendedStepWait>(SuspendedStepWait{
-    std::move(item), edge, std::move(pending.result), now, now,
+    std::move(item), std::move(edge), std::move(pending.result), now, now,
   });
   item = {};
 
@@ -1850,23 +1849,26 @@ ProviderRoleWorker::execute(WorkItem& item)
 }
 
 void
-ProviderRoleWorker::publishSealedStepOutput(
+ProviderRoleWorker::publishPeerOutput(
   WorkItem& item, const DependencyEdge& edge, const TensorBundle& bundle,
-  std::chrono::steady_clock::time_point stepOutputReadyAt, bool runtimeTimingEnabled)
+  std::chrono::steady_clock::time_point outputReadyAt, bool runtimeTimingEnabled)
 {
-  const auto& stateOutputNameSet = item.sealedStepIndex->stateOutputNameSet;
+  const auto* stateOutputNameSet = item.sealedStepIndex
+    ? &item.sealedStepIndex->stateOutputNameSet : nullptr;
   const bool collectDiagnostics = item.role.collectWorkerDiagnostics;
   // A published dependency cannot name or contain Provider-local state.
-  if (!stateOutputNameSet.empty()) {
+  if (!item.role.stateOutputNames.empty()) {
     for (const auto& tensor : edge.tensors) {
-      if (stateOutputNameSet.count(tensor) != 0) {
+      const auto& stateNames = item.role.stateOutputNames;
+      if (stateOutputNameSet ? stateOutputNameSet->count(tensor) != 0 :
+          std::find(stateNames.begin(), stateNames.end(), tensor) != stateNames.end()) {
         throw std::logic_error(
           "planned dependency explicitly names Provider-local decode state");
       }
     }
   }
   auto stripped = withoutProviderLocalState(bundle, item.role.stateOutputNames,
-                                           item.role.workStatistics, &stateOutputNameSet);
+                                           item.role.workStatistics, stateOutputNameSet);
   stripped.localDelivery.reset();
   // Bind the partial to this generation epoch before it enters the transport.
   if (item.role.generationLineage) {
@@ -1901,7 +1903,7 @@ ProviderRoleWorker::publishSealedStepOutput(
     // Typed local values are counted at their encoded wire size.
     partialTiming.bytes = stagedWireBytes(stripped);
     partialTiming.transferObservation = stripped.transferObservation;
-    partialTiming.outputReadyAt = stepOutputReadyAt;
+    partialTiming.outputReadyAt = outputReadyAt;
     partialTiming.publishStartedAt = partialPublishStartedAt;
     partialTiming.publishDoneAt = partialPublishDoneAt;
     item.outputTimings.push_back(std::move(partialTiming));
@@ -1910,6 +1912,122 @@ ProviderRoleWorker::publishSealedStepOutput(
     logRuntimeTrace("NDNSF_DI_WORKER event=step_partial_published role=" +
                     item.role.role + " scope=" + edge.scope);
   }
+}
+
+std::optional<std::map<std::string, TensorBundle>>
+ProviderRoleWorker::runPrefillChunks(WorkItem& item, RoleExecutionContext& ctx)
+{
+  const bool receives = !item.role.prefillInputs.empty();
+  const auto& later = receives ? item.role.prefillInputs : item.role.prefillOutputs;
+  const auto& normal = receives ? item.role.inputs : item.role.outputs;
+  const auto first = std::find_if(normal.begin(), normal.end(), [] (const auto& edge) {
+    return edge.prefillChunk.has_value();
+  });
+  if (first == normal.end() || !ctx.generationLineage || ctx.inferenceEpoch != 0 ||
+      first->prefillTokenCount != ctx.generationInputTokenCount ||
+      (!item.role.prefillInputs.empty() && !item.role.prefillOutputs.empty())) {
+    throw std::logic_error("invalid admitted pipeline prefill schedule");
+  }
+  auto initial = std::move(ctx.inputsByScope);
+  ctx.inputsByScope.clear();
+  ctx.inputEdgesByScope.clear();
+  NamedTensorView tokens;
+  if (!receives) {
+    if (initial.size() != 1)
+      throw std::logic_error("pipeline prefill requires one application input bundle");
+    const auto views = decodeTensorBundleViews(initial.begin()->second, ctx.workStatistics);
+    if (views.size() != 1 || views.front().name != "input_ids" ||
+        views.front().elementType != TensorElementType::Int64 ||
+        views.front().shape != std::vector<std::int64_t>{1, ctx.generationInputTokenCount} ||
+        views.front().payload.size() != ctx.generationInputTokenCount * sizeof(std::int64_t))
+      throw std::invalid_argument("pipeline prefill input does not match its admitted token count");
+    tokens = views.front();
+  }
+
+  std::map<std::string, TensorBundle> outputs;
+  const bool trace = std::getenv("NDNSF_DI_RUNTIME_TIMING") != nullptr;
+  while (item.nextPrefillChunk <= later.size()) {
+    const auto ordinal = item.nextPrefillChunk;
+    const auto& edge = ordinal == 0 ? *first : later[ordinal - 1];
+    checkStepInputCurrent(item, edge);
+    if (!edge.prefillChunk || edge.prefillTokenCount != first->prefillTokenCount)
+      throw std::logic_error("pipeline prefill slice is missing admitted geometry");
+    ctx.prefillChunk = edge.prefillChunk;
+    ctx.inputsByScope.clear();
+    ctx.inputEdgesByScope.clear();
+    if (receives) {
+      TensorBundle input;
+      if (ordinal == 0) {
+        input = std::move(initial.at(edge.scope));
+      }
+      else {
+        const auto arrived = item.stepRemoteInputs.find(edge.scope);
+        if (arrived == item.stepRemoteInputs.end()) {
+          throw std::logic_error("pipeline prefill resumed without its admitted peer slice");
+        }
+        input = std::move(arrived->second);
+        item.stepRemoteInputs.erase(arrived);
+      }
+      ctx.inputsByScope.emplace(edge.scope, std::move(input));
+      ctx.inputEdgesByScope.emplace(edge.scope, edge);
+    }
+    else {
+      auto slice = tokens;
+      slice.shape.back() = edge.prefillChunk->count;
+      slice.payload = tokens.payload.subspan(edge.prefillChunk->position * sizeof(std::int64_t),
+                                            edge.prefillChunk->count * sizeof(std::int64_t));
+      const auto& scope = initial.begin()->first;
+      ctx.inputsByScope.emplace(scope, makeEncodedTensorBundleViews(scope, {std::move(slice)}));
+    }
+
+    const auto* next = receives && ordinal < later.size() ? &later[ordinal] : nullptr;
+    PendingStepInput pending;
+    if (next) {
+      if (item.role.collectWorkerDiagnostics) {
+        InputFetchTiming timing;
+        timing.scope = next->scope;
+        timing.producerRole = next->producerRole;
+        timing.plannedDataName = next->plannedDataName;
+        timing.plannedSegmentNames = plannedSegmentNamesForEdge(*next);
+        timing.expectedSegments = next->expectedSegments;
+        timing.expectedBytes = next->expectedBytes;
+        startInputFetchTiming(item.role, item.sessionId, timing);
+        item.inputTimings.push_back(std::move(timing));
+      }
+      auto read = startRoleInput(*item.io, item.sessionId, *next, true);
+      pending = {std::move(read.result), std::move(read.notifyWhenReady),
+                 std::move(read.neededByStep)};
+    }
+
+    outputs = item.runner->run(ctx);
+    checkStepInputCurrent(item, edge);
+    if (receives && ordinal != 0) {
+      for (const auto& tensor : decodeTensorBundleViews(ctx.inputsByScope.at(edge.scope),
+                                                        ctx.workStatistics)) {
+        const auto extent = tensor.payload.size() / tensorElementByteSize(tensor.elementType);
+        if (extent > std::numeric_limits<std::size_t>::max() - item.additionalPrefillInputExtent)
+          throw std::overflow_error("pipeline prefill input extent overflow");
+        item.additionalPrefillInputExtent += extent;
+      }
+    }
+    else if (!receives) {
+      auto bundle = outputForEdge(outputs, edge);
+      publishPeerOutput(item, edge, bundle, std::chrono::steady_clock::now(), trace);
+      outputs.clear();
+    }
+    ++item.nextPrefillChunk;
+    if (next) {
+      if (pending.neededByStep) pending.neededByStep->store(true, std::memory_order_relaxed);
+      if (pending.result.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+        borrowAndSuspendOnEdge(item, *next, std::move(pending));
+        return std::nullopt;
+      }
+      checkStepInputCurrent(item, *next);
+      auto input = admitFetchedStepInput(item, *next, pending.result.get());
+      item.stepRemoteInputs.emplace(next->scope, std::move(input));
+    }
+  }
+  return outputs;
 }
 
 void
@@ -2093,7 +2211,7 @@ ProviderRoleWorker::runSealedInterval(WorkItem& item, const NativeStepInterval& 
     localView.payload = {owner->data(), owner->size()};
     auto bundle = localValue(std::move(localView), owner);
     if (statistics) statistics->addCount("onnx.exchange.partialOwnedBytes", owner->size());
-    publishSealedStepOutput(item, *publication, bundle, std::chrono::steady_clock::now(),
+    publishPeerOutput(item, *publication, bundle, std::chrono::steady_clock::now(),
                             runtimeTimingEnabled);
     item.producedSteps.emplace(localKey, bundle);
     if (!contributions.emplace(local->slotId, std::move(bundle)).second)
@@ -2709,7 +2827,7 @@ ProviderRoleWorker::runSealedSteps(const RoleExecutionContext& ctx, WorkItem& it
         throw std::runtime_error(
           "sealed step output edge has no produced value: " + edge.scope);
       }
-      publishSealedStepOutput(item, edge, value->second, stepOutputReadyAt,
+      publishPeerOutput(item, edge, value->second, stepOutputReadyAt,
                               runtimeTimingEnabled);
     }
     // Issue any deferred next-layer prefetches now that our partial is on the wire.
@@ -2842,6 +2960,7 @@ ProviderRoleWorker::runReadyRole(WorkItem& item)
   const bool firstTurn = !item.inputsBound;
   item.inputsBound = true;
   const bool sealedTemplate = item.role.steps && !item.role.steps->empty();
+  const bool chunkedPrefill = !item.role.prefillInputs.empty() || !item.role.prefillOutputs.empty();
   const bool reuseBoundStepContext =
     !firstTurn && sealedTemplate && item.boundStepContext.has_value();
 
@@ -2908,7 +3027,7 @@ ProviderRoleWorker::runReadyRole(WorkItem& item)
       }
       ctx.generationInputTokenCount = current - previous;
     }
-    ctx.inputsByScope = inputsByScope;
+    if (!chunkedPrefill) ctx.inputsByScope = inputsByScope;
     ctx.streamEventSink = item.eventSink;
     if (item.eventSink && item.executionGuard) {
       ctx.streamEventSink = [sink = item.eventSink, guard = item.executionGuard] (const auto& payload) {
@@ -2922,9 +3041,11 @@ ProviderRoleWorker::runReadyRole(WorkItem& item)
     // point instead, so an unvalidated input still cannot reach a step.
     const bool stepsAwaitTheirOwnInputs = sealedTemplate;
     for (const auto& edge : item.role.inputs) {
-      const auto input = ctx.inputsByScope.find(edge.scope);
-      if (input == ctx.inputsByScope.end()) {
-        if (stepsAwaitTheirOwnInputs) continue;
+      const auto input = inputsByScope.find(edge.scope);
+      if (input == inputsByScope.end()) {
+        if (stepsAwaitTheirOwnInputs ||
+            (chunkedPrefill && item.nextPrefillChunk != 0 && edge.prefillChunk))
+          continue;
         throw std::runtime_error(
           "Provider role is missing a declared input: " + edge.scope);
       }
@@ -2964,6 +3085,7 @@ ProviderRoleWorker::runReadyRole(WorkItem& item)
     }
     canReuseOutputs = !ctx.automaticBinding && !hasStreamSideEffect &&
       !item.role.streamingStateExecution && !item.role.generationLineage && !sealedTemplate;
+    if (chunkedPrefill) ctx.inputsByScope = std::move(item.initialInputsByScope);
     if (sealedTemplate && !item.role.captureBackendTensors) {
       ctx.roleSteps = item.role.steps;
       ctx.streamEventSink = {};
@@ -3040,6 +3162,13 @@ ProviderRoleWorker::runReadyRole(WorkItem& item)
       if (std::getenv("NDNSF_DI_RUNTIME_TIMING") != nullptr) {
         logRuntimeTrace("NDNSF_DI_WORKER event=runner_steps role=" + item.role.role);
       }
+    }
+    else if (chunkedPrefill) {
+      auto chunked = runPrefillChunks(item, ctx);
+      if (!chunked) return std::nullopt;
+      result.outputsByScope = std::move(*chunked);
+      result.outputTimings = std::move(item.outputTimings);
+      result.additionalPrefillInputExtent = item.additionalPrefillInputExtent;
     }
     else if (hasStreamSideEffect && !coordinatorOwnsStreaming) {
       if (std::getenv("NDNSF_DI_RUNTIME_TIMING") != nullptr) {
@@ -3331,7 +3460,8 @@ ProviderRoleWorker::outputForEdge(const std::map<std::string, TensorBundle>& out
   const auto& bundleNames = edge.bundleTensorNames.empty()
     ? edge.tensors : edge.bundleTensorNames;
   if (found != outputsByScope.end()) {
-    if (!bundleNames.empty() && isEncodedTensorBundle(found->second.payload)) {
+    if (!bundleNames.empty() &&
+        (found->second.localTensors || isEncodedTensorBundle(found->second.payload))) {
       return selectTensorBundle(edge.scope, found->second, bundleNames);
     }
     TensorBundle bundle = found->second;
@@ -3353,7 +3483,7 @@ ProviderRoleWorker::outputForEdge(const std::map<std::string, TensorBundle>& out
       }
     }
     for (const auto& item : outputsByScope) {
-      if (isEncodedTensorBundle(item.second.payload)) {
+      if (item.second.localTensors || isEncodedTensorBundle(item.second.payload)) {
         try {
           return selectTensorBundle(edge.scope, item.second, bundleNames);
         }

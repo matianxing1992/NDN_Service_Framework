@@ -26,6 +26,7 @@ bool isRealRunner(RunnerKind kind)
          kind == RunnerKind::NativeGgufCuda ||
          kind == RunnerKind::GgufFolderCpu ||
          kind == RunnerKind::GgufFolderCuda ||
+         kind == RunnerKind::GgufStrataCuda ||
          kind == RunnerKind::OnnxRuntimeCuda ||
          kind == RunnerKind::Transformers ||
          kind == RunnerKind::LlamaServer;
@@ -105,6 +106,7 @@ std::string toString(RunnerKind kind)
     case RunnerKind::NativeGgufCuda: return "deepseek-v41-gguf-cuda";
     case RunnerKind::GgufFolderCpu: return GGUF_FOLDER_CPU_BACKEND;
     case RunnerKind::GgufFolderCuda: return GGUF_FOLDER_CUDA_BACKEND;
+    case RunnerKind::GgufStrataCuda: return GGUF_STRATA_CUDA_BACKEND;
     case RunnerKind::NativeYoloPostprocess: return "native-yolo-postprocess";
     case RunnerKind::Transformers: return "transformers";
     case RunnerKind::LlamaServer: return "llama-server";
@@ -123,6 +125,7 @@ RunnerKind runnerKindFromString(const std::string& value)
   if (value == "deepseek-v41-gguf-cuda") return RunnerKind::NativeGgufCuda;
   if (value == GGUF_FOLDER_CPU_BACKEND) return RunnerKind::GgufFolderCpu;
   if (value == GGUF_FOLDER_CUDA_BACKEND) return RunnerKind::GgufFolderCuda;
+  if (value == GGUF_STRATA_CUDA_BACKEND) return RunnerKind::GgufStrataCuda;
   if (value == "native-yolo-postprocess") return RunnerKind::NativeYoloPostprocess;
   if (value == "transformers") return RunnerKind::Transformers;
   if (value == "llama-server") return RunnerKind::LlamaServer;
@@ -161,7 +164,7 @@ void ExecutionEvidence::validate() const
     throw std::invalid_argument("execution evidence real-compute classification mismatch");
   }
   if ((runnerKind == RunnerKind::OnnxRuntimeCuda || runnerKind == RunnerKind::NativeGgufCuda ||
-       runnerKind == RunnerKind::GgufFolderCuda) &&
+       runnerKind == RunnerKind::GgufFolderCuda || runnerKind == RunnerKind::GgufStrataCuda) &&
       deviceId.empty()) {
     throw std::invalid_argument("CUDA execution evidence missing device id");
   }

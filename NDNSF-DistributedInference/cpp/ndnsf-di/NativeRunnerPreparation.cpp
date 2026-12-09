@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cstdlib>
 #include <filesystem>
 #include <set>
@@ -44,6 +45,7 @@ nativeGgufPipelineDeployments(const std::map<std::string, NativeModelRunnerSpec>
   std::map<std::string, NativeGgufPipelineDeployment> deployments;
   for (const auto& [role, spec] : specs) {
     const auto folder = isGgufFolderBackend(spec.backend);
+    const bool strata = spec.backend == GGUF_STRATA_CUDA_BACKEND;
     if (spec.backend != deepseek::GGUF_CPU_STAGE_BACKEND &&
         spec.backend != deepseek::GGUF_CUDA_STAGE_BACKEND && !folder)
       continue;
@@ -57,12 +59,35 @@ nativeGgufPipelineDeployments(const std::map<std::string, NativeModelRunnerSpec>
       field("ggufModelManifestDigest"), field("ggufMaterialIndexDigest"),
       folder ? std::string{} : field("ggufMaterialIndex"),
       folder ? std::string{} : field("ggufRoleIndex"), field("ggufShardDirectory"), {}, {}, {}};
+    if (const auto keep = spec.metadata.find("gguf_keep_model_resident");
+        keep != spec.metadata.end()) {
+      if (keep->second == "true" || keep->second == "1")
+        value.keepModelResident = true;
+      else if (keep->second != "false" && keep->second != "0")
+        throw std::invalid_argument("DI_GGUF_DEPLOYMENT_INVALID: " + role);
+    }
+    if (value.keepModelResident && !folder)
+      throw std::invalid_argument("DI_GGUF_DEPLOYMENT_INVALID: " + role);
+    if (strata && (!value.keepModelResident || value.backendAbi != GGUF_STRATA_WHOLE_ABI))
+      throw std::invalid_argument("DI_GGUF_STRATA_DEPLOYMENT_INVALID: " + role);
+    value.reportResidentDeviceMemory = strata;
+    if (const auto report = spec.metadata.find("gguf_report_resident_device_memory");
+        report != spec.metadata.end()) {
+      if (strata)
+        throw std::invalid_argument("DI_GGUF_STRATA_DEPLOYMENT_INVALID: " + role);
+      if (report->second == "1" && value.keepModelResident &&
+          value.backend == GGUF_FOLDER_CUDA_BACKEND)
+        value.reportResidentDeviceMemory = true;
+      else if (report->second != "0")
+        throw std::invalid_argument("DI_GGUF_DEPLOYMENT_INVALID: " + role);
+    }
     if (folder) {
-      value.runnerOptions.emplace("gguf_runner", field("gguf_runner"));
+      const auto* executable = strata ? "gguf_strata_profile" : "gguf_runner";
+      value.runnerOptions.emplace(executable, field(executable));
       value.runnerOptions.emplace("gguf_context_tokens", field("gguf_context_tokens"));
       for (const auto* key : {"gguf_threads", "gguf_gpu_layers", "gguf_cpu_moe",
                               "gguf_moe_cache_mib", "gguf_moe_cache_cpu_share_pct",
-                              "gguf_timeout_ms"}) {
+                              "gguf_timeout_ms", "gguf_report_resident_device_memory"}) {
         if (const auto actual = spec.metadata.find(key); actual != spec.metadata.end())
           value.runnerOptions.insert(*actual);
       }
@@ -84,9 +109,12 @@ nativeGgufPipelineDeployments(const std::map<std::string, NativeModelRunnerSpec>
     if (spec.kind != "gguf" || !spec.path.empty() || !isDigest(value.modelManifestDigest) ||
         !isDigest(value.materialIndexDigest) || !value.shardDirectory.is_absolute() ||
         (!folder && (!value.materialIndex.is_absolute() || !value.roleIndex.is_absolute())) ||
-        (folder && !std::filesystem::path(value.runnerOptions.at("gguf_runner")).is_absolute())) {
+        (folder && !std::filesystem::path(value.runnerOptions.at(
+          strata ? "gguf_strata_profile" : "gguf_runner")).is_absolute())) {
       throw std::invalid_argument("DI_GGUF_DEPLOYMENT_INVALID: " + role);
     }
+    if (value.keepModelResident)
+      value.residentSlot = std::make_shared<deepseek::GgufResidentSlot>();
     deployments.emplace(role, std::move(value));
   }
   return deployments;
@@ -120,16 +148,57 @@ prepareMaintainedNativeRole(const NativeSelectionProjectionV3& projection,
   if (requireActive)
     requireActive();
   std::vector<deepseek::GgufShardIndex> shards;
+  std::vector<deepseek::GgufFileIdentity> shardIdentities;
+  std::optional<deepseek::GgufPipelineMaterials::StrataExecution> strataExecution;
   if (isGgufFolderBackend(role.backend)) {
     auto folder = openNativeGgufFolder(deployment.shardDirectory, role.ggufMaterialIndexDigest,
-                                      role.maxSourceBytes, true, requireActive);
+                                      role.maxSourceBytes, true, requireActive,
+                                      deployment.residentSlot ? &shardIdentities : nullptr);
     const bool whole = role.layerBegin == 0 && role.layerEnd == folder.layerCount;
-    if (role.backendAbi != (whole ? GGUF_FOLDER_WHOLE_ABI : GGUF_FOLDER_RANGE_ABI) ||
+    const bool strata = role.backend == GGUF_STRATA_CUDA_BACKEND;
+    if (role.backendAbi != (strata ? GGUF_STRATA_WHOLE_ABI :
+                            whole ? GGUF_FOLDER_WHOLE_ABI : GGUF_FOLDER_RANGE_ABI) ||
+        (strata && !whole) ||
         role.artifactDigest != nativeGgufFolderRangeDigest(folder, role.layerBegin, role.layerEnd) ||
         role.maxSourceBytes != folder.sourceBytes ||
         !projection.generationContract.enabled ||
         projection.generationContract.tokenizerDigest != folder.tokenizerDigest)
       throw std::invalid_argument("DI_GGUF_FOLDER_ROLE_BINDING");
+    if (strata) {
+      const auto& generation = projection.generationContract;
+      const auto& text = deployment.runnerOptions.at("gguf_context_tokens");
+      std::uint32_t context = 0;
+      const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), context);
+      if (ec != std::errc{} || end != text.data() + text.size() ||
+          context == 0 || context > folder.contextTokens || folder.vocabSize > UINT32_MAX ||
+          generation.maxGeneratedTokens == 0 || generation.maxGeneratedTokens >= context ||
+          generation.samplingMode != "Greedy" || generation.samplingTemperature != 0 ||
+          generation.samplingRepetitionPenalty != 1 ||
+          generation.eosTokenIds.size() != 1 ||
+          generation.eosTokenIds.front() != folder.eosTokenId ||
+          !generation.committedPrefixTokenIds.empty() || projection.conversationTurnBinding) {
+        throw std::invalid_argument("DI_GGUF_STRATA_GENERATION");
+      }
+      auto profile = openNativeGgufStrataProfile(
+        deployment.runnerOptions.at("gguf_strata_profile"), role.artifactProfileDigest,
+        folder.digest, role.maxSourceBytes, requireActive);
+      // The PLE table is already verified as part of the selected source.
+      const auto pleOption = std::find(profile.arguments.begin(), profile.arguments.end(),
+                                       "--ple-gguf");
+      if (folder.architecture != "qwen4exp" || folder.shards.size() != 2 ||
+          pleOption == profile.arguments.end() ||
+          std::next(pleOption) == profile.arguments.end() ||
+          *std::next(pleOption) != "{ple}" ||
+          std::find(std::next(pleOption), profile.arguments.end(), "--ple-gguf") !=
+            profile.arguments.end()) {
+        throw std::invalid_argument("DI_GGUF_STRATA_PLE_BINDING");
+      }
+      *std::next(pleOption) = folder.shards.back().path;
+      shardIdentities.insert(shardIdentities.end(), profile.files.begin(), profile.files.end());
+      strataExecution.emplace(deepseek::GgufPipelineMaterials::StrataExecution{
+        std::move(profile.arguments), context, static_cast<std::uint32_t>(folder.vocabSize),
+        static_cast<std::uint32_t>(generation.maxGeneratedTokens), folder.eosTokenId});
+    }
     shards = std::move(folder.shards);
   }
   else {
@@ -153,9 +222,13 @@ prepareMaintainedNativeRole(const NativeSelectionProjectionV3& projection,
     spec.metadata[deepseek::GGUF_CPU_LIMITS_METADATA] = deployment.cpuLimits;
   if (!deployment.cudaLimits.empty())
     spec.metadata[deepseek::GGUF_CUDA_LIMITS_METADATA] = deployment.cudaLimits;
+  deepseek::GgufPipelineMaterials materials{
+    std::make_shared<const NativeSelectionRoleV3>(role), std::move(shards)};
+  materials.shardIdentities = std::move(shardIdentities);
+  materials.residentSlot = deployment.residentSlot;
+  materials.strata = std::move(strataExecution);
   spec.ggufPipelineMaterials = std::make_shared<const deepseek::GgufPipelineMaterials>(
-    deepseek::GgufPipelineMaterials{std::make_shared<const NativeSelectionRoleV3>(role),
-                                    std::move(shards)});
+    std::move(materials));
   return spec;
 }
 
