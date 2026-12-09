@@ -1993,10 +1993,42 @@ BOOST_AUTO_TEST_CASE(SegmentManifestGeometryBindsTensorNameAndObject)
   const auto geometry = nativeEndpointJson(manifest).at("segment_manifest_v1");
   BOOST_CHECK_EQUAL(geometry.at("source_segments").get<uint32_t>(), 937U);
   BOOST_CHECK_EQUAL(geometry.at("segment_payload_bytes").get<uint32_t>(), 7000U);
+  BOOST_CHECK(!geometry.contains("max_source_segments"));
+  // Fixed geometry keeps its exact historical two-field serialization.
+  BOOST_CHECK_EQUAL(nativeCanonicalJson(geometry),
+    "{\"segment_payload_bytes\":7000,\"source_segments\":937}");
   BOOST_CHECK_NE(tensorObjectNamePrefix(manifest), tensorObjectNamePrefix(legacy));
   BOOST_CHECK_NE(computeTensorExecutionObjectDigest(manifest),
                  computeTensorExecutionObjectDigest(legacy));
   BOOST_CHECK_NE(manifest.endpointDigest, legacy.endpointDigest);
+
+  auto bounded = manifest;
+  bounded.segmentManifest->discoverSourceSegments = true;
+  certifyNamingEndpoint(bounded);
+  const auto boundedGeometry =
+    nativeEndpointJson(bounded).at("segment_manifest_v1");
+  BOOST_CHECK_EQUAL(
+    boundedGeometry.at("max_source_segments").get<uint32_t>(), 937U);
+  BOOST_CHECK_EQUAL(
+    boundedGeometry.at("segment_payload_bytes").get<uint32_t>(), 7000U);
+  BOOST_CHECK(!boundedGeometry.contains("source_segments"));
+  BOOST_CHECK_NE(nativeCanonicalJson(boundedGeometry),
+                 nativeCanonicalJson(geometry));
+  BOOST_CHECK_NE(tensorObjectNamePrefix(bounded),
+                 tensorObjectNamePrefix(manifest));
+  BOOST_CHECK_NE(computeTensorExecutionObjectDigest(bounded),
+                 computeTensorExecutionObjectDigest(manifest));
+  BOOST_CHECK_NE(bounded.endpointDigest, manifest.endpointDigest);
+
+  auto invalidBounded = bounded;
+  invalidBounded.segmentManifest->sourceSegments = 1;
+  BOOST_CHECK_THROW(tensorObjectNamePrefix(invalidBounded), std::invalid_argument);
+  invalidBounded = bounded;
+  invalidBounded.segmentManifest->sourceSegments = 4097;
+  BOOST_CHECK_THROW(tensorObjectNamePrefix(invalidBounded), std::invalid_argument);
+  invalidBounded = bounded;
+  invalidBounded.segmentManifest->segmentPayloadBytes = 0;
+  BOOST_CHECK_THROW(tensorObjectNamePrefix(invalidBounded), std::invalid_argument);
   auto differentlyChunked = manifest;
   differentlyChunked.segmentManifest->segmentPayloadBytes = 6999;
   certifyNamingEndpoint(differentlyChunked);

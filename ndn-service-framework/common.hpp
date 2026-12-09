@@ -961,6 +961,24 @@ namespace ndn_service_framework{
                     "configured Data validation requires a shared MessageValidator owner"));
                 return;
             }
+            ndn::security::ValidationError fastError(
+                ndn::security::ValidationError::NO_ERROR);
+            const auto fastOutcome = m_validator.tryFastValidateData(data, fastError);
+            if (fastOutcome == TrustSchemaValidator::FastValidateOutcome::Accepted) {
+                NDN_LOG_DEBUG(
+                  "MessageValidator configured Data validated through compiled trust schema fast path "
+                  "name=" << data.getName());
+                dispatchValidationCallback("validated Data", successCb, data);
+                return;
+            }
+            if (fastOutcome == TrustSchemaValidator::FastValidateOutcome::Rejected) {
+                NDN_LOG_ERROR("MessageValidator Data validation failed name="
+                              << data.getName()
+                              << " reason=" << fastError);
+                ++m_failureCount;
+                dispatchValidationCallback("rejected Data", failureCb, data, fastError);
+                return;
+            }
             auto ownedSuccessCb = std::move(successCb);
             auto ownedFailureCb = std::move(failureCb);
             m_validator.validate(

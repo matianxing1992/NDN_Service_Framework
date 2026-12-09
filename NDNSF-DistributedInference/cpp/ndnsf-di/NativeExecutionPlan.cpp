@@ -54,6 +54,14 @@ digestField(std::uint16_t tag, const std::string& lowerHex)
 constexpr std::size_t kTensorRepresentationFieldLimit = 27;
 constexpr std::size_t kTensorRepresentationNumericLimit = 11;
 
+/** Tag the manifest type so exact and discovered geometry cannot alias. */
+const char*
+tensorManifestDigestTag(const TensorSegmentManifestGeometry& geometry)
+{
+  return geometry.discoverSourceSegments
+    ? "segment-manifest-v1-bounded" : "segment-manifest-v1";
+}
+
 /** Fixed backing storage for the borrowed representation transcript. Both the
  * numeric bytes and the text views live only in the digest call. */
 struct TensorRepresentationFieldStore
@@ -115,7 +123,7 @@ computeTensorRepresentationDigest(const NativeTensorSemanticFacts& facts)
   if (!facts.publicRequestId.empty())
     store.appendText(24, facts.publicRequestId);
   if (facts.segmentManifest) {
-    store.appendText(25, "segment-manifest-v1");
+    store.appendText(25, tensorManifestDigestTag(*facts.segmentManifest));
     store.appendUInt64(26, facts.segmentManifest->sourceSegments);
     store.appendUInt64(27, facts.segmentManifest->segmentPayloadBytes);
   }
@@ -195,7 +203,8 @@ computeTensorExecutionObjectDigest(const NativeTensorEndpointV3& endpoint)
     fields.push_back(stringField(11, 2, endpoint.namingPortId));
   }
   if (endpoint.segmentManifest) {
-    fields.push_back(stringField(12, 2, "segment-manifest-v1"));
+    fields.push_back(stringField(12, 2,
+                                 tensorManifestDigestTag(*endpoint.segmentManifest)));
     fields.push_back(uint64Field(13, endpoint.segmentManifest->sourceSegments));
     fields.push_back(uint64Field(14, endpoint.segmentManifest->segmentPayloadBytes));
   }

@@ -1504,4 +1504,27 @@ NdnsfIntegrationEnvironment::disconnectProviderPeerTransportForTest()
   }
 }
 
+std::optional<ndn::Data>
+NdnsfIntegrationEnvironment::answerAttributeAuthorityInterestForTest(
+    const ndn::Interest& interest)
+{
+  if (!m_attributeAuthorityFace ||
+      !m_profile.attributeAuthority.isPrefixOf(interest.getName())) {
+    return std::nullopt;
+  }
+  std::optional<ndn::Data> reply;
+  auto conn = m_attributeAuthorityFace->onSendData.connect(
+      [&](const ndn::Data& data) {
+        if (!reply && interest.matchesData(data)) {
+          reply = data;
+        }
+      });
+  m_attributeAuthorityFace->receive(interest);
+  for (int step = 0; step < 4 && !reply; ++step) {
+    m_attributeAuthorityFace->processEvents(ndn::time::milliseconds(5));
+    m_attributeAuthorityIo.restart();
+  }
+  return reply;
+}
+
 } // namespace ndn_service_framework::test

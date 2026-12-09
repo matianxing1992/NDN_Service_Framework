@@ -85,16 +85,23 @@ struct RedistributionSpec
   bool completeOutput = false;
 };
 
-/** Geometry sealed into the name and endpoint digest of a manifest-authenticated tensor. */
+/** Geometry sealed into the name and endpoint digest of a manifest-authenticated tensor.
+ *
+ * In fixed mode `sourceSegments` is the exact source count. In discovery mode it
+ * is the signed upper bound and the authenticated root supplies the actual
+ * count. `segmentPayloadBytes` always remains the exact chunk size.
+ */
 struct TensorSegmentManifestGeometry
 {
   uint32_t sourceSegments = 0;
   uint32_t segmentPayloadBytes = 0;
+  bool discoverSourceSegments = false;
 
   bool operator==(const TensorSegmentManifestGeometry& other) const noexcept
   {
     return sourceSegments == other.sourceSegments &&
-           segmentPayloadBytes == other.segmentPayloadBytes;
+           segmentPayloadBytes == other.segmentPayloadBytes &&
+           discoverSourceSegments == other.discoverSourceSegments;
   }
 };
 

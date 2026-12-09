@@ -232,6 +232,11 @@ public:
   ndn::Name attributeAuthorityPublicParametersName() const;
   /** SHA-256 digest of the fixture Attribute Authority's public parameters. */
   std::string attributeAuthorityPublicParametersDigest() const;
+  /** Answer one Attribute Authority Interest from the fixture's in-process
+   * KpAttributeAuthority so direct-Face test providers can bootstrap NAC-ABE
+   * without routing Attribute Authority traffic over NFD. */
+  std::optional<ndn::Data>
+  answerAttributeAuthorityInterestForTest(const ndn::Interest& interest);
   /** Backward-compatible name for callers that only need Provider ingress. */
   void enableProviderProductionIngressForTest();
   ServiceUser& user();

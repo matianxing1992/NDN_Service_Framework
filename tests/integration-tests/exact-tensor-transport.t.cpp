@@ -1,5 +1,8 @@
 #include "tests/boost-test.hpp"
+#include "tests/fixtures/service-provider-test-access.hpp"
+#include "isolated-test-trust.hpp"
 #include "ndnsf-integration-fixture.hpp"
+#include "sparse-expert-relay.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NdnsfCollaborationDependencyIo.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeEpochCoordinator.hpp"
@@ -9,29 +12,41 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanProjectionBuilder.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
 #include "ndn-service-framework/HybridMessageCrypto.hpp"
+#include "ndn-service-framework/ProducerDataNaming.hpp"
 #include "ndn-service-framework/ProtectedBlobManifest.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
+#include <ndn-cxx/lp/fields.hpp>
+#include <ndn-cxx/lp/packet.hpp>
 #include <ndn-cxx/lp/tags.hpp>
+#include <ndn-cxx/security/key-chain.hpp>
+#include <ndn-cxx/security/key-params.hpp>
 #include <ndn-cxx/security/signing-helpers.hpp>
+#include <ndn-cxx/transport/unix-transport.hpp>
 #include <ndn-cxx/util/scheduler.hpp>
 #include <boost/asio/post.hpp>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <ctime>
 #include <cstring>
+#include <dlfcn.h>
 #include <filesystem>
 #include <functional>
 #include <future>
+#include <iterator>
 #include <ndn-cxx/util/signal/scoped-connection.hpp>
+#include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <random>
 #include <set>
+#include <stdexcept>
 #include <thread>
 #include <zlib.h>
 
@@ -3315,6 +3330,4590 @@ BOOST_AUTO_TEST_CASE(CurrentLargeFetchRejectsMissingExpiredOrCancelledFenceBefor
   environment.providerFace(0).receive(unrelatedData);
   BOOST_CHECK(unrelatedReceived);
   unrelated.cancel();
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+namespace {
+
+class ObservingUnixTransport final : public ndn::UnixTransport
+{
+public:
+  using WireHook = std::function<void(const ndn::Block&)>;
+  using LocalResponder = std::function<std::optional<ndn::Block>(const ndn::Block&)>;
+
+  ObservingUnixTransport(const std::string& unixSocket,
+                         WireHook onSend,
+                         WireHook onReceive)
+    : ndn::UnixTransport(unixSocket)
+    , m_onSend(std::move(onSend))
+    , m_onReceive(std::move(onReceive))
+  {
+  }
+
+  void
+  setLocalResponder(LocalResponder responder)
+  {
+    m_localResponder = std::move(responder);
+  }
+
+  void
+  connect(boost::asio::io_context& ioCtx, ReceiveCallback receiveCallback) override
+  {
+    m_localIo = &ioCtx;
+    m_localReceiveCb = receiveCallback;
+    ndn::UnixTransport::connect(
+      ioCtx,
+      [this, cb = std::move(receiveCallback)](const ndn::Block& wire) {
+        if (m_onReceive) {
+          m_onReceive(wire);
+        }
+        cb(wire);
+      });
+  }
+
+  void
+  send(const ndn::Block& wire) override
+  {
+    if (m_localResponder) {
+      if (auto reply = m_localResponder(wire)) {
+        if (m_localIo != nullptr && m_localReceiveCb) {
+          boost::asio::post(
+            *m_localIo,
+            [cb = m_localReceiveCb, block = std::move(*reply)]() mutable {
+              cb(block);
+            });
+        }
+        return;
+      }
+    }
+    if (m_onSend) {
+      m_onSend(wire);
+    }
+    ndn::UnixTransport::send(wire);
+  }
+
+private:
+  WireHook m_onSend;
+  WireHook m_onReceive;
+  LocalResponder m_localResponder;
+  boost::asio::io_context* m_localIo = nullptr;
+  ReceiveCallback m_localReceiveCb;
+};
+
+struct RelayWireObserver
+{
+  bool isReturn = false;
+  std::vector<ndn::Block>* sentInterests = nullptr;
+  std::vector<ndn::Block>* sentData = nullptr;
+  std::vector<ndn::Block>* receivedData = nullptr;
+
+  void
+  setActive(bool activeIsReturn,
+            std::vector<ndn::Block>* outSentInterests,
+            std::vector<ndn::Block>* outSentData,
+            std::vector<ndn::Block>* outReceivedData)
+  {
+    isReturn = activeIsReturn;
+    sentInterests = outSentInterests;
+    sentData = outSentData;
+    receivedData = outReceivedData;
+  }
+
+  void
+  clear()
+  {
+    setActive(false, nullptr, nullptr, nullptr);
+  }
+
+  void
+  recordMainSend(const ndn::Block& wire)
+  {
+    if (isReturn && sentInterests != nullptr) {
+      sentInterests->push_back(wire);
+    }
+    else if (!isReturn && sentData != nullptr) {
+      sentData->push_back(wire);
+    }
+  }
+
+  void
+  recordMainReceive(const ndn::Block& wire)
+  {
+    if (isReturn && receivedData != nullptr) {
+      receivedData->push_back(wire);
+    }
+  }
+
+  void
+  recordRemoteSend(const ndn::Block& wire)
+  {
+    if (!isReturn && sentInterests != nullptr) {
+      sentInterests->push_back(wire);
+    }
+    else if (isReturn && sentData != nullptr) {
+      sentData->push_back(wire);
+    }
+  }
+
+  void
+  recordRemoteReceive(const ndn::Block& wire)
+  {
+    if (!isReturn && receivedData != nullptr) {
+      receivedData->push_back(wire);
+    }
+  }
+};
+
+std::optional<ndn::Block>
+unwrapNetworkBlock(const ndn::Block& wire)
+{
+  if (wire.type() == ndn::tlv::Interest || wire.type() == ndn::tlv::Data) {
+    return wire;
+  }
+  if (wire.type() == ndn::lp::tlv::LpPacket) {
+    ndn::lp::Packet lpPacket(wire);
+    if (!lpPacket.has<ndn::lp::FragmentField>()) {
+      return std::nullopt;
+    }
+    const auto frag = lpPacket.get<ndn::lp::FragmentField>();
+    return ndn::Block(ndn::span<const uint8_t>(frag.first, frag.second));
+  }
+  return std::nullopt;
+}
+
+struct MoeNDNProbe
+{
+  struct DataObservation
+  {
+    ndn::Name name;
+    ndn::Name fullName;
+    int32_t signatureType = 0;
+    bool hasKeyLocator = false;
+    uint32_t keyLocatorType = 0;
+    ndn::Name keyLocatorName;
+  };
+
+  struct Snapshot
+  {
+    std::vector<ndn::Name> interests;
+    std::vector<ndn::Name> data;
+    std::vector<DataObservation> observations;
+    std::size_t dataWireBytes = 0;
+    std::size_t largestDataWireBytes = 0;
+  };
+
+  void
+  noteInterest(const ndn::Interest& interest)
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_interests.push_back(interest.getName());
+  }
+
+  void
+  noteData(const ndn::Data& data)
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_data.push_back(data.getName());
+    DataObservation observation;
+    observation.name = data.getName();
+    observation.fullName = data.getFullName();
+    observation.signatureType = data.getSignatureType();
+    const auto& signature = data.getSignatureInfo();
+    observation.hasKeyLocator = signature.hasKeyLocator();
+    if (observation.hasKeyLocator) {
+      observation.keyLocatorType = signature.getKeyLocator().getType();
+      if (observation.keyLocatorType == ndn::tlv::Name)
+        observation.keyLocatorName = signature.getKeyLocator().getName();
+    }
+    m_observations.push_back(std::move(observation));
+    const auto wireBytes = data.wireEncode().size();
+    m_dataWireBytes += wireBytes;
+    m_largestDataWireBytes = std::max(m_largestDataWireBytes, wireBytes);
+  }
+
+  Snapshot
+  snapshot() const
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return {m_interests, m_data, m_observations, m_dataWireBytes,
+            m_largestDataWireBytes};
+  }
+
+  Snapshot
+  takeSnapshot()
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    Snapshot out;
+    out.interests.swap(m_interests);
+    out.data.swap(m_data);
+    out.observations.swap(m_observations);
+    out.dataWireBytes = std::exchange(m_dataWireBytes, 0);
+    out.largestDataWireBytes = std::exchange(m_largestDataWireBytes, 0);
+    return out;
+  }
+
+  void
+  reset()
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_interests.clear();
+    m_data.clear();
+    m_observations.clear();
+    m_dataWireBytes = 0;
+    m_largestDataWireBytes = 0;
+  }
+
+private:
+  mutable std::mutex m_mutex;
+  std::vector<ndn::Name> m_interests;
+  std::vector<ndn::Name> m_data;
+  std::vector<DataObservation> m_observations;
+  std::size_t m_dataWireBytes = 0;
+  std::size_t m_largestDataWireBytes = 0;
+};
+
+struct MoeTransportDirection
+{
+  NativeTensorEndpointV3 endpoint;
+  DependencyEdge edge;
+};
+
+MoeTransportDirection
+makeMoeTransportDirection(const ndn::Name& producer, const ndn::Name& requester,
+                          const std::string& requestId, const std::string& planDigest,
+                          const std::string& groupId, std::uint64_t epoch,
+                          const GroupOperationV1& operation,
+                          const std::string& producerRole, std::uint64_t producerRank,
+                          const std::string& consumerRole, const std::string& tensorId,
+                          const std::string& tensorDigest,
+                          const std::string& sourceLayout,
+                          const std::string& targetLayout,
+                          const std::string& manifestDigest,
+                          const std::vector<std::string>& bundleTensorNames,
+                          const GroupCapabilityV1& capability,
+                          const std::optional<TensorSegmentManifestGeometry>&
+                            segmentManifest)
+{
+  MoeTransportDirection result;
+  auto& endpoint = result.endpoint;
+  endpoint.producerNamespace = producer.toUri();
+  endpoint.requester = requester.toUri(ndn::name::UriFormat::CANONICAL);
+  endpoint.requestId = requestId;
+  endpoint.attempt = 1;
+  endpoint.planDigest = planDigest;
+  endpoint.groupId = groupId;
+  endpoint.groupEpoch = std::to_string(epoch);
+  endpoint.operation = operation.kind;
+  endpoint.round = operation.operationIndex;
+  endpoint.sourceKind = "ROLE";
+  endpoint.producerRole = producerRole;
+  endpoint.producerRank = producerRank;
+  endpoint.consumerRole = consumerRole;
+  endpoint.consumerRoles = {consumerRole};
+  endpoint.tensorId = tensorId;
+  endpoint.bundleTensorNames = bundleTensorNames;
+  endpoint.tensorDigest = tensorDigest;
+  endpoint.layoutDigest = sourceLayout;
+  endpoint.targetLayoutDigest = targetLayout;
+  endpoint.microbatch = 0;
+  endpoint.segmentCount = operation.maxSegments;
+  endpoint.manifestDigest = manifestDigest;
+  endpoint.securityProfile = "NDNSF_DATA_V1";
+  endpoint.noProgressDeadlineMs = capability.noProgressMs;
+  endpoint.hardDeadlineMs = capability.hardDeadlineMs;
+  endpoint.inlineFirstSegment = false;
+  endpoint.segmentManifest = segmentManifest;
+
+  auto identity = nativeEndpointJson(endpoint);
+  identity.erase("endpoint_digest");
+  identity.erase("consumer_role");
+  endpoint.endpointDigest = nativePlanningDigest(nativeCanonicalJson(identity));
+
+  auto& edge = result.edge;
+  edge.scope = groupId;
+  edge.producerRole = producerRole;
+  edge.consumerRole = consumerRole;
+  edge.consumerRoles = endpoint.consumerRoles;
+  edge.plannedDataName = tensorObjectNamePrefix(endpoint);
+  const auto objectName = makeTensorObjectName(endpoint);
+  edge.projectedTensorName = std::make_shared<const ProjectedTensorName>(objectName);
+  edge.manifestDataName = tensorObjectManifestName(endpoint);
+  edge.tensors = {tensorId};
+  edge.bundleTensorNames = bundleTensorNames;
+  edge.requestId = requestId;
+  edge.attemptEpoch = 1;
+  edge.useNdnsfDataV1 = true;
+  edge.collectiveOperationIndex = operation.operationIndex;
+  edge.collectiveProducerRank = std::to_string(producerRank);
+  edge.collectiveSourceLayoutDigest = sourceLayout;
+  edge.collectiveTargetLayoutDigest = targetLayout;
+  edge.collectiveTensorDigest = tensorDigest;
+  edge.transportScope = groupId;
+  edge.producerProvider = producer.toUri();
+  edge.declaredByV3 = true;
+  edge.endpointDigest = endpoint.endpointDigest;
+  edge.executionObjectDigest = computeTensorExecutionObjectDigest(endpoint);
+  edge.planDigest = planDigest;
+  edge.manifestContractDigest = manifestDigest;
+  edge.tensorDigest = tensorDigest;
+  edge.layoutDigest = sourceLayout;
+  edge.securityProfile = endpoint.securityProfile;
+  edge.operationKind = operation.kind;
+  edge.round = operation.operationIndex;
+  edge.microbatch = 0;
+  edge.maxSegments = endpoint.segmentCount;
+  edge.namingOperationStride = 0;
+  edge.noProgressDeadlineMs = capability.noProgressMs;
+  edge.hardDeadlineMs = capability.hardDeadlineMs;
+  edge.inlineFirstSegment = false;
+  edge.segmentManifest = endpoint.segmentManifest;
+  return result;
+}
+
+std::vector<std::uint8_t>
+encodeInt64Values(const std::vector<std::int64_t>& values)
+{
+  std::vector<std::uint8_t> bytes(values.size() * sizeof(std::int64_t));
+  if (!bytes.empty())
+    std::memcpy(bytes.data(), values.data(), bytes.size());
+  return bytes;
+}
+
+std::vector<std::int64_t>
+decodeInt64Tensor(const NamedTensor& tensor)
+{
+  BOOST_REQUIRE(tensor.elementType == TensorElementType::Int64);
+  BOOST_REQUIRE_EQUAL(tensor.payload.size() % sizeof(std::int64_t), 0U);
+  std::vector<std::int64_t> values(tensor.payload.size() / sizeof(std::int64_t));
+  if (!values.empty())
+    std::memcpy(values.data(), tensor.payload.data(), tensor.payload.size());
+  return values;
+}
+
+std::vector<float>
+decodeFloat32Tensor(const NamedTensor& tensor)
+{
+  BOOST_REQUIRE(tensor.elementType == TensorElementType::Float32);
+  BOOST_REQUIRE_EQUAL(tensor.payload.size() % sizeof(float), 0U);
+  std::vector<float> values(tensor.payload.size() / sizeof(float));
+  if (!values.empty())
+    std::memcpy(values.data(), tensor.payload.data(), tensor.payload.size());
+  return values;
+}
+
+void
+appendFloat32(std::vector<std::uint8_t>& bytes, const std::vector<float>& values)
+{
+  const auto offset = bytes.size();
+  bytes.resize(offset + values.size() * sizeof(float));
+  if (!values.empty()) {
+    std::memcpy(bytes.data() + offset, values.data(),
+                values.size() * sizeof(float));
+  }
+}
+
+std::vector<float>
+toyExpertOutput(std::int64_t expertId, const std::vector<float>& activation)
+{
+  std::vector<float> output(activation.size());
+  for (std::size_t index = 0; index < activation.size(); ++index) {
+    output[index] = static_cast<float>(expertId + 1) * activation[index] +
+                    static_cast<float>(expertId);
+  }
+  return output;
+}
+
+constexpr double MOE_KERNEL_RELATIVE_RMS_LIMIT = 0.01;
+
+bool
+allFinite(const std::vector<float>& values)
+{
+  return std::all_of(values.begin(), values.end(),
+                     [](float value) { return std::isfinite(value); });
+}
+
+double
+relativeRootMeanSquareError(const std::vector<float>& actual,
+                            const std::vector<float>& reference,
+                            std::size_t offset, std::size_t count)
+{
+  BOOST_REQUIRE_LE(offset + count, actual.size());
+  BOOST_REQUIRE_LE(offset + count, reference.size());
+  double squaredDifference = 0.0;
+  double squaredReference = 0.0;
+  for (std::size_t index = 0; index < count; ++index) {
+    const double difference =
+      static_cast<double>(actual[offset + index]) -
+      static_cast<double>(reference[offset + index]);
+    const double expected = static_cast<double>(reference[offset + index]);
+    squaredDifference += difference * difference;
+    squaredReference += expected * expected;
+  }
+  if (squaredReference > 0.0)
+    return std::sqrt(squaredDifference / squaredReference);
+  return squaredDifference > 0.0
+           ? std::numeric_limits<double>::infinity()
+           : 0.0;
+}
+
+// Owns the optional scratch experiment library and its opaque context. The
+// default toy case never constructs this owner, so the shared library is loaded
+// only when NDNSF_MOE_PROBE_KERNEL explicitly selects the local experiment.
+class MoeProbeKernel
+{
+public:
+  using OpenFunction = void* (*)();
+  using CloseFunction = void (*)(void*);
+  using RunFunction = int (*)(void*, const std::int64_t*, std::size_t,
+                              const float*, std::size_t, std::size_t, float*);
+
+  explicit MoeProbeKernel(const std::string& path)
+  {
+    m_handle = ::dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (m_handle == nullptr)
+      throw std::runtime_error("NDNSF_MOE_PROBE_KERNEL cannot load '" + path +
+                               "': " + dlopenError());
+    try {
+      const auto open = loadSymbol<OpenFunction>("ndnsf_moe_probe_open");
+      m_close = loadSymbol<CloseFunction>("ndnsf_moe_probe_close");
+      m_cuda = loadSymbol<RunFunction>("ndnsf_moe_probe_cuda");
+      m_cpu = loadSymbol<RunFunction>("ndnsf_moe_probe_cpu");
+      m_context = open();
+      if (m_context == nullptr) {
+        throw std::runtime_error(
+          "NDNSF_MOE_PROBE_KERNEL ndnsf_moe_probe_open returned null for '" +
+          path + "'");
+      }
+    }
+    catch (...) {
+      close();
+      throw;
+    }
+  }
+
+  ~MoeProbeKernel()
+  {
+    close();
+  }
+
+  MoeProbeKernel(const MoeProbeKernel&) = delete;
+  MoeProbeKernel& operator=(const MoeProbeKernel&) = delete;
+
+  int
+  runCuda(const std::int64_t* ids, std::size_t expertsPerRow,
+          const float* activations, std::size_t rows, std::size_t width,
+          float* outputs) const
+  {
+    return m_cuda(m_context, ids, expertsPerRow, activations, rows, width,
+                  outputs);
+  }
+
+  int
+  runCpu(const std::int64_t* ids, std::size_t expertsPerRow,
+         const float* activations, std::size_t rows, std::size_t width,
+         float* outputs) const
+  {
+    return m_cpu(m_context, ids, expertsPerRow, activations, rows, width,
+                 outputs);
+  }
+
+private:
+  template <typename Function>
+  Function
+  loadSymbol(const char* name)
+  {
+    ::dlerror();
+    void* const symbol = ::dlsym(m_handle, name);
+    if (const char* const error = ::dlerror(); error != nullptr) {
+      throw std::runtime_error("NDNSF_MOE_PROBE_KERNEL missing symbol '" +
+                               std::string(name) + "': " + error);
+    }
+    if (symbol == nullptr) {
+      throw std::runtime_error("NDNSF_MOE_PROBE_KERNEL null symbol '" +
+                               std::string(name) + "'");
+    }
+    return reinterpret_cast<Function>(symbol);
+  }
+
+  static std::string
+  dlopenError()
+  {
+    const char* const error = ::dlerror();
+    return error == nullptr ? std::string("unknown dlopen error")
+                            : std::string(error);
+  }
+
+  void
+  close() noexcept
+  {
+    if (m_context != nullptr && m_close != nullptr)
+      m_close(m_context);
+    m_context = nullptr;
+    if (m_handle != nullptr)
+      ::dlclose(m_handle);
+    m_handle = nullptr;
+    m_close = nullptr;
+    m_cuda = nullptr;
+    m_cpu = nullptr;
+  }
+
+  void* m_handle = nullptr;
+  void* m_context = nullptr;
+  CloseFunction m_close = nullptr;
+  RunFunction m_cuda = nullptr;
+  RunFunction m_cpu = nullptr;
+};
+
+} // namespace
+
+BOOST_AUTO_TEST_SUITE(Spec282SparseExpertTransport)
+
+// Fixture scope: two in-process fixture Providers share the bootstrap-issued
+// test KeyChain and trust anchors. Their DummyClientFaces are bridged
+// synchronously, but every tensor object still traverses the production
+// collaboration exact-data API: producer signing, signed manifest and segment
+// admission, and the request work authority are all exercised. The epoch key
+// is wrapped to each Provider's fixture certificate and unwrapped by that
+// Provider; the capability authenticator is verified before use. Core
+// Request/ACK/Selection dispatch is deliberately outside this transport probe:
+// the assignment and sealed capability are fixture-issued directly, as in the
+// adjacent exact-transport cases. The toy expert computation below is
+// test-only and is not a runtime or production expert implementation. No
+// Python, ValidatorNull, trust-any or other security bypass is used.
+//
+// NDNSF_MOE_PROBE_MAIN_SOCKET and NDNSF_MOE_PROBE_REMOTE_SOCKET opt into an
+// experimental real-NFD path for the two exact-data directions. Both paths use
+// the same fixture-owned authorization, KeyChain, signing and
+// NdnsfCollaborationDependencyIo; the sockets only replace the in-process
+// DummyClientFace forwarding with ndn::Face over ndn::UnixTransport. NFD
+// configuration and the inter-NDN routes are owned externally, so the default
+// no-environment case remains the self-contained synthetic probe.
+// NDNSF_MOE_PROBE_ROUNDS (default 1; 2..32 with the real sockets) repeats the
+// dispatch/return pair over the same capability and production IO instances.
+// Each round has distinct operation indexes 2*i and 2*i+1, hence fresh exact
+// object names, while the Producer tensor namespace is registered only once.
+// NDNSF_MOE_PROBE_ROWS (default 1; 2..32 only with the real sockets) batches
+// one Qwen-width activation row per token with two expert IDs and two returned
+// rows per activation. A single row preserves the original tensors and the
+// original 64 KiB / 8 segment operation geometry.
+// NDNSF_MOE_PROBE_MANIFEST=1 selects the authenticated segment-manifest
+// geometry for both directions, 'bounded' discovers counts from the signed root,
+// and both require real sockets. With the
+// variable unset (or 0) the probe uses the individually signed object path.
+// NDNSF_MOE_PROBE_KERNEL=<absolute shared-library path> opts into a bounded
+// local CUDA experiment. It requires the real sockets and width 2048. Both
+// authenticated object paths use the same kernel; without it the toy expert and
+// exact toy merge checks remain the default. The scratch library's CPU path
+// supplies the local/remote numeric oracle, and each admitted return is
+// checked bitwise against the CUDA output and then against the CPU rows by
+// relative RMS. NDNSF_MOE_PROBE_CUDA_WALL_MS is printed only around the CUDA
+// call itself, including the scratch library's staging and synchronization.
+//
+// NDNSF_MOE_PROBE_EP_MAIN_FD and NDNSF_MOE_PROBE_EP_REMOTE_FD opt into a
+// host-side backend relay. Each names one inherited full-duplex stream to a
+// Provider-private backend; the streams never connect the two Providers.
+// For every request the relay reads one fixed little-endian frame on the main
+// stream, sends the admitted dispatch through the real exact-data path, writes
+// that same frame to the remote backend, reads the remote result, sends the
+// admitted return through the exact-data path, and writes the result to the
+// main stream. The frame is [int64 ids[2], float x[2048]] on input and
+// [int64 ids[2], float ys[2][2048]] on output. The relay rejects duplicate or
+// out-of-range IDs, non-finite values, mismatched output IDs, truncation and a
+// 513th dispatch. A clean main EOF stops the loop after at least one completed
+// dispatch and the relay owner closes both streams. This opt-in mode requires
+// real sockets, the bounded manifest and the single-row width-2048 geometry,
+// and is exclusive with the local CUDA kernel. The capability is fixture
+// installed directly rather than selected by production Selection, so the
+// experiment covers transport and handoff, not participant selection.
+BOOST_AUTO_TEST_CASE(SparseMoeDispatchAndReturnReuseProtectedExactTransport)
+{
+  ndn_service_framework::test::BootstrapProfile profile;
+  profile.providerCount = 2;
+  ndn_service_framework::test::NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() ==
+                ndn_service_framework::test::EnvironmentStatus::Ready);
+  environment.enableProductionIngressForTest();
+  environment.disconnectProviderPeerTransportForTest();
+
+  auto& mainProvider = environment.provider(0);
+  auto& remoteProvider = environment.provider(1);
+  auto& mainFace = environment.providerFace(0);
+  auto& remoteFace = environment.providerFace(1);
+
+  const char* const mainSocketValue =
+    std::getenv("NDNSF_MOE_PROBE_MAIN_SOCKET");
+  const char* const remoteSocketValue =
+    std::getenv("NDNSF_MOE_PROBE_REMOTE_SOCKET");
+  const bool mainSocketConfigured =
+    mainSocketValue != nullptr && *mainSocketValue != '\0';
+  const bool remoteSocketConfigured =
+    remoteSocketValue != nullptr && *remoteSocketValue != '\0';
+  BOOST_REQUIRE_MESSAGE(
+    mainSocketConfigured == remoteSocketConfigured,
+    "NDNSF_MOE_PROBE_MAIN_SOCKET and NDNSF_MOE_PROBE_REMOTE_SOCKET must be "
+    "supplied together");
+  const bool realTransport = mainSocketConfigured;
+  BOOST_TEST_MESSAGE("T012 sparse-expert transport mode="
+                     << (realTransport ? "real-nfd" : "synthetic"));
+
+  const char* const epMainFdValue =
+    std::getenv("NDNSF_MOE_PROBE_EP_MAIN_FD");
+  const char* const epRemoteFdValue =
+    std::getenv("NDNSF_MOE_PROBE_EP_REMOTE_FD");
+  const bool epMainFdConfigured =
+    epMainFdValue != nullptr && *epMainFdValue != '\0';
+  const bool epRemoteFdConfigured =
+    epRemoteFdValue != nullptr && *epRemoteFdValue != '\0';
+  BOOST_REQUIRE_MESSAGE(
+    epMainFdConfigured == epRemoteFdConfigured,
+    "NDNSF_MOE_PROBE_EP_MAIN_FD and NDNSF_MOE_PROBE_EP_REMOTE_FD must be "
+    "supplied together");
+  const bool relayMode = epMainFdConfigured;
+  int relayMainFd = -1;
+  int relayRemoteFd = -1;
+  if (relayMode) {
+    // Opt-in host experiment: the two inherited streams replace only local
+    // synthetic expert execution. Cross-Provider frames still use DI/NDN.
+    const auto parseDescriptor = [](const char* value, const char* name) {
+      const std::string text(value);
+      std::size_t parsed = 0;
+      bool valid = !text.empty() && text.size() <= 10;
+      for (const char digit : text) {
+        if (!valid || digit < '0' || digit > '9') {
+          valid = false;
+          break;
+        }
+        parsed = parsed * 10 + static_cast<std::size_t>(digit - '0');
+      }
+      BOOST_REQUIRE_MESSAGE(
+        valid && parsed <= static_cast<std::size_t>(
+                             std::numeric_limits<int>::max()),
+        name << " must be a non-negative decimal local stream descriptor");
+      return static_cast<int>(parsed);
+    };
+    relayMainFd = parseDescriptor(epMainFdValue,
+                                  "NDNSF_MOE_PROBE_EP_MAIN_FD");
+    relayRemoteFd = parseDescriptor(epRemoteFdValue,
+                                    "NDNSF_MOE_PROBE_EP_REMOTE_FD");
+    BOOST_REQUIRE_MESSAGE(relayMainFd != relayRemoteFd,
+                          "backend relay descriptors must be distinct");
+    BOOST_TEST_MESSAGE("T012 sparse-expert backend relay=real-ndn");
+  }
+
+  bool probeManifest = false;
+  bool boundedManifest = false;
+  if (const char* const manifestValue =
+        std::getenv("NDNSF_MOE_PROBE_MANIFEST");
+      manifestValue != nullptr && *manifestValue != '\0') {
+    const std::string text(manifestValue);
+    BOOST_REQUIRE_MESSAGE(text == "0" || text == "1" || text == "bounded",
+                          "NDNSF_MOE_PROBE_MANIFEST must be 0, 1 or bounded");
+    boundedManifest = text == "bounded";
+    probeManifest = text == "1" || boundedManifest;
+  }
+  BOOST_REQUIRE_MESSAGE(
+    !probeManifest || realTransport,
+    "NDNSF_MOE_PROBE_MANIFEST requires the real-NFD Unix Face mode");
+  BOOST_TEST_MESSAGE("T012 sparse-expert manifest="
+                     << (boundedManifest ? "bounded" : probeManifest ? "authenticated" : "legacy"));
+
+  const char* const kernelValue = std::getenv("NDNSF_MOE_PROBE_KERNEL");
+  const bool kernelRequested =
+    kernelValue != nullptr && *kernelValue != '\0';
+  std::optional<std::string> kernelPath;
+  if (kernelRequested) {
+    kernelPath = std::string(kernelValue);
+    BOOST_REQUIRE_MESSAGE(
+      realTransport,
+      "NDNSF_MOE_PROBE_KERNEL requires the real-NFD Unix Face mode");
+    BOOST_REQUIRE_MESSAGE(
+      std::filesystem::path(*kernelPath).is_absolute(),
+      "NDNSF_MOE_PROBE_KERNEL must be an absolute local shared-library path");
+    BOOST_TEST_MESSAGE("T012 sparse-expert kernel=" << *kernelPath);
+  }
+
+  constexpr std::size_t MAX_MOE_PROBE_ROUNDS = 32;
+  std::size_t roundCount = 1;
+  if (const char* const roundsValue = std::getenv("NDNSF_MOE_PROBE_ROUNDS");
+      roundsValue != nullptr && *roundsValue != '\0') {
+    const std::string text(roundsValue);
+    std::size_t parsed = 0;
+    bool valid = text.size() <= 2;
+    for (const char digit : text) {
+      if (!valid || digit < '0' || digit > '9') {
+        valid = false;
+        break;
+      }
+      parsed = parsed * 10 + static_cast<std::size_t>(digit - '0');
+    }
+    valid = valid && parsed >= 1 && parsed <= MAX_MOE_PROBE_ROUNDS;
+    BOOST_REQUIRE_MESSAGE(
+      valid, "NDNSF_MOE_PROBE_ROUNDS must be an integer in 1.."
+               << MAX_MOE_PROBE_ROUNDS);
+    BOOST_REQUIRE_MESSAGE(
+      parsed == 1 || realTransport,
+      "NDNSF_MOE_PROBE_ROUNDS above 1 requires the real-NFD Unix Face mode");
+    roundCount = parsed;
+  }
+  BOOST_TEST_MESSAGE("T012 sparse-expert rounds=" << roundCount);
+
+  constexpr std::size_t MAX_MOE_PROBE_ROWS = 32;
+  std::size_t rowCount = 1;
+  if (const char* const rowsValue = std::getenv("NDNSF_MOE_PROBE_ROWS");
+      rowsValue != nullptr && *rowsValue != '\0') {
+    const std::string text(rowsValue);
+    std::size_t parsed = 0;
+    bool valid = text.size() <= 2;
+    for (const char digit : text) {
+      if (!valid || digit < '0' || digit > '9') {
+        valid = false;
+        break;
+      }
+      parsed = parsed * 10 + static_cast<std::size_t>(digit - '0');
+    }
+    valid = valid && parsed >= 1 && parsed <= MAX_MOE_PROBE_ROWS;
+    BOOST_REQUIRE_MESSAGE(
+      valid, "NDNSF_MOE_PROBE_ROWS must be an integer in 1.."
+               << MAX_MOE_PROBE_ROWS);
+    BOOST_REQUIRE_MESSAGE(
+      parsed == 1 || realTransport,
+      "NDNSF_MOE_PROBE_ROWS above 1 requires the real-NFD Unix Face mode");
+    rowCount = parsed;
+  }
+  const bool batchRows = rowCount > 1;
+  if (batchRows)
+    BOOST_TEST_MESSAGE("T012 sparse-expert batch rows=" << rowCount);
+
+  constexpr std::size_t MOE_SEGMENT_BYTES = 7000;
+  constexpr std::uint64_t MOE_GROUP_BYTES = 1U << 20;
+  const std::int64_t width = realTransport ? 2048 : 4;
+  BOOST_REQUIRE_MESSAGE(
+    !kernelRequested || width == 2048,
+    "NDNSF_MOE_PROBE_KERNEL requires the real-NFD width 2048");
+  BOOST_REQUIRE_MESSAGE(
+    !relayMode || realTransport,
+    "NDNSF_MOE_PROBE_EP_MAIN_FD/REMOTE_FD require the real-NFD Unix Face mode");
+  BOOST_REQUIRE_MESSAGE(
+    !relayMode || boundedManifest,
+    "backend relay requires NDNSF_MOE_PROBE_MANIFEST=bounded");
+  BOOST_REQUIRE_MESSAGE(
+    !relayMode || !kernelRequested,
+    "backend relay is exclusive with NDNSF_MOE_PROBE_KERNEL");
+  BOOST_REQUIRE_MESSAGE(
+    !relayMode || (rowCount == 1 && width == 2048),
+    "backend relay requires the fixed one-row width-2048 geometry");
+  BOOST_REQUIRE_MESSAGE(
+    !relayMode || roundCount == 1,
+    "backend relay does not accept NDNSF_MOE_PROBE_ROUNDS above 1");
+  const auto segmentCountForBytes = [&](std::uint64_t bytes) {
+    return bytes == 0 ? std::uint64_t(0)
+                      : 1 + (bytes - 1) / MOE_SEGMENT_BYTES;
+  };
+  const std::vector<std::int64_t> idShape = batchRows
+    ? std::vector<std::int64_t>{static_cast<std::int64_t>(rowCount), 2}
+    : std::vector<std::int64_t>{2};
+  const std::vector<std::int64_t> activationShape = batchRows
+    ? std::vector<std::int64_t>{static_cast<std::int64_t>(rowCount), width}
+    : std::vector<std::int64_t>{1, width};
+  const std::vector<std::int64_t> outputRowShape = batchRows
+    ? std::vector<std::int64_t>{
+        static_cast<std::int64_t>(rowCount), 2, width}
+    : std::vector<std::int64_t>{2, width};
+
+  const auto sha = [](char value) {
+    return std::string("sha256:") + std::string(64, value);
+  };
+  const ndn::Name requestId("/spec282/moe/request");
+  const std::string planDigest = sha('1');
+  const std::string groupId = "spec282-moe-probe";
+  const std::uint64_t epoch = 7;
+  const std::string dispatchLayout = sha('2');
+  const std::string returnLayout = sha('3');
+  const std::string dispatchTensorDigest = sha('4');
+  const std::string returnTensorDigest = sha('5');
+  const std::string dispatchManifestDigest = sha('6');
+  const std::string returnManifestDigest = sha('7');
+
+  // Raw bundle bytes are known before naming because the manifest geometry is
+  // sealed into both the endpoint digest and the tensor object name. The rank
+  // comes from the actual shape: rows=1 uses 1-D IDs and 2-D rows.
+  const auto dispatchRawBytes = tensorBundleEncodedSize({
+    {std::string("selected_expert_ids").size(), idShape.size(),
+     static_cast<std::uint64_t>(rowCount) * 2U * sizeof(std::int64_t)},
+    {std::string("shared_activation").size(), activationShape.size(),
+     static_cast<std::uint64_t>(rowCount) *
+       static_cast<std::uint64_t>(width) * sizeof(float)}});
+  const auto returnRawBytes = tensorBundleEncodedSize({
+    {std::string("expert_output_ids").size(), idShape.size(),
+     static_cast<std::uint64_t>(rowCount) * 2U * sizeof(std::int64_t)},
+    {std::string("expert_output_rows").size(), outputRowShape.size(),
+     static_cast<std::uint64_t>(rowCount) * 2U *
+       static_cast<std::uint64_t>(width) * sizeof(float)}});
+  const auto dispatchSourceCount = static_cast<std::uint32_t>(
+    segmentCountForBytes(dispatchRawBytes));
+  const auto returnSourceCount = static_cast<std::uint32_t>(
+    segmentCountForBytes(returnRawBytes));
+
+  // A single row retains the original 64 KiB / 8 segment operation geometry.
+  // Batched rows are bounded by their exact codec bytes and native 7000-byte
+  // segment count, without raising the group capability byte ceiling.
+  std::uint64_t dispatchMaxBytes = 64U * 1024U;
+  std::uint64_t returnMaxBytes = 64U * 1024U;
+  std::uint64_t dispatchMaxSegments = 8;
+  std::uint64_t returnMaxSegments = 8;
+  if (batchRows) {
+    dispatchMaxBytes = dispatchRawBytes;
+    returnMaxBytes = returnRawBytes;
+    dispatchMaxSegments = dispatchSourceCount;
+    returnMaxSegments = returnSourceCount;
+    BOOST_REQUIRE_LE(dispatchMaxBytes, MOE_GROUP_BYTES);
+    BOOST_REQUIRE_LE(returnMaxBytes, MOE_GROUP_BYTES);
+    BOOST_REQUIRE_LE(dispatchMaxBytes + returnMaxBytes, MOE_GROUP_BYTES);
+  }
+
+  if (boundedManifest) {
+    constexpr std::size_t maxRows = MAX_MOE_PROBE_ROWS;
+    const auto rowBytes = static_cast<std::uint64_t>(width) * sizeof(float);
+    const auto idsBytes = std::uint64_t{maxRows} * 2U * sizeof(std::int64_t);
+    dispatchMaxBytes = tensorBundleEncodedSize({
+      {std::string("selected_expert_ids").size(), 2, idsBytes},
+      {std::string("shared_activation").size(), 2, maxRows * rowBytes}});
+    returnMaxBytes = tensorBundleEncodedSize({
+      {std::string("expert_output_ids").size(), 2, idsBytes},
+      {std::string("expert_output_rows").size(), 3, maxRows * 2U * rowBytes}});
+    dispatchMaxSegments = segmentCountForBytes(dispatchMaxBytes);
+    returnMaxSegments = segmentCountForBytes(returnMaxBytes);
+    BOOST_REQUIRE_LE(dispatchMaxBytes + returnMaxBytes, MOE_GROUP_BYTES);
+  }
+
+  std::optional<TensorSegmentManifestGeometry> dispatchManifestGeometry;
+  std::optional<TensorSegmentManifestGeometry> returnManifestGeometry;
+  if (probeManifest) {
+    BOOST_REQUIRE_GE(dispatchSourceCount, 2U);
+    BOOST_REQUIRE_GE(returnSourceCount, 2U);
+    BOOST_REQUIRE_LE(dispatchSourceCount, dispatchMaxSegments);
+    BOOST_REQUIRE_LE(returnSourceCount, returnMaxSegments);
+    BOOST_REQUIRE_LE(dispatchSourceCount,
+                     SegmentManifestVerifier::MAX_SOURCE_PACKETS);
+    BOOST_REQUIRE_LE(returnSourceCount,
+                     SegmentManifestVerifier::MAX_SOURCE_PACKETS);
+    dispatchManifestGeometry = TensorSegmentManifestGeometry{
+      boundedManifest ? static_cast<std::uint32_t>(dispatchMaxSegments) : dispatchSourceCount,
+      static_cast<std::uint32_t>(MOE_SEGMENT_BYTES), boundedManifest};
+    returnManifestGeometry = TensorSegmentManifestGeometry{
+      boundedManifest ? static_cast<std::uint32_t>(returnMaxSegments) : returnSourceCount,
+      static_cast<std::uint32_t>(MOE_SEGMENT_BYTES), boundedManifest};
+  }
+
+  constexpr std::uint64_t MOE_RELAY_NO_PROGRESS_MS = 60U * 1000U;
+  constexpr std::uint64_t MOE_RELAY_HARD_DEADLINE_MS = 10U * 60U * 1000U;
+  const std::size_t plannedRoundCount =
+    relayMode ? ndn_service_framework::test::SparseExpertRelay::MAX_DISPATCHES
+              : roundCount;
+  std::vector<GroupOperationV1> permittedOperations;
+  permittedOperations.reserve(2 * plannedRoundCount);
+  for (std::size_t roundIndex = 0; roundIndex < plannedRoundCount; ++roundIndex) {
+    GroupOperationV1 dispatchOperation;
+    dispatchOperation.operationIndex = 2 * roundIndex;
+    dispatchOperation.kind = "EXPERT_DISPATCH";
+    dispatchOperation.producerRanks = {"0"};
+    dispatchOperation.consumerRanks = {"1"};
+    dispatchOperation.tensorLayoutDigest = dispatchLayout;
+    dispatchOperation.maxBytes = dispatchMaxBytes;
+    dispatchOperation.maxSegments = dispatchMaxSegments;
+    permittedOperations.push_back(std::move(dispatchOperation));
+
+    GroupOperationV1 returnOperation;
+    returnOperation.operationIndex = 2 * roundIndex + 1;
+    returnOperation.kind = "EXPERT_RETURN";
+    returnOperation.producerRanks = {"1"};
+    returnOperation.consumerRanks = {"0"};
+    returnOperation.tensorLayoutDigest = returnLayout;
+    returnOperation.maxBytes = returnMaxBytes;
+    returnOperation.maxSegments = returnMaxSegments;
+    permittedOperations.push_back(std::move(returnOperation));
+  }
+
+  const auto makeCoordinatorOptions = [&](ServiceProvider& local) {
+    ProviderGroupCoordinatorOptions options;
+    options.localProvider = local.getName().toUri();
+    options.wrapEpochKey = [&](const std::string& recipient,
+                               const ProviderGroupBytes& epochKey) {
+      ndn::Name keyName;
+      if (recipient == mainProvider.getName().toUri())
+        keyName = mainProvider.getSigningKeyName();
+      else if (recipient == remoteProvider.getName().toUri())
+        keyName = remoteProvider.getSigningKeyName();
+      else
+        throw std::invalid_argument("epoch key recipient is not a fixture Provider");
+      const auto publicKey = environment.keyChain().getPib()
+        .getIdentity(keyName.getPrefix(-2)).getKey(keyName).getPublicKey();
+      const auto wrapped = ndn_service_framework::wrapSelectionGatedInputKey(
+        ndn::Buffer(epochKey.begin(), epochKey.end()), publicKey);
+      return ProviderGroupBytes(wrapped.begin(), wrapped.end());
+    };
+    options.unwrapEpochKey = [&](const std::string& recipient,
+                                 const ProviderGroupBytes& wrapped) {
+      ndn::Name certificateName;
+      if (recipient == mainProvider.getName().toUri())
+        certificateName = mainProvider.getSigningCertificateName();
+      else if (recipient == remoteProvider.getName().toUri())
+        certificateName = remoteProvider.getSigningCertificateName();
+      else
+        throw std::invalid_argument("epoch key recipient is not a fixture Provider");
+      const auto epochKey = ndn_service_framework::unwrapSelectionGatedInputKey(
+        ndn::Buffer(wrapped.begin(), wrapped.end()), certificateName,
+        environment.keyChain());
+      return ProviderGroupBytes(epochKey.begin(), epochKey.end());
+    };
+    return options;
+  };
+
+  auto mainOptions = makeCoordinatorOptions(mainProvider);
+  auto mainCoordinator =
+    std::make_shared<ProviderGroupCoordinator>(std::move(mainOptions));
+  const auto capability = mainCoordinator->createCapability(
+    requestId.toUri(), "attempt-1", planDigest, groupId, epoch,
+    {{mainProvider.getName().toUri(), 0, "offer-main",
+      mainProvider.getName().toUri()},
+     {remoteProvider.getName().toUri(), 1, "offer-remote",
+      remoteProvider.getName().toUri()}},
+    permittedOperations, MOE_GROUP_BYTES,
+    relayMode ? MOE_RELAY_NO_PROGRESS_MS : 5000,
+    relayMode ? MOE_RELAY_HARD_DEADLINE_MS : 30000);
+  BOOST_REQUIRE_EQUAL(capability.operationCount(), 2U * plannedRoundCount);
+  for (std::size_t roundIndex = 0; roundIndex < plannedRoundCount; ++roundIndex) {
+    const auto dispatch = capability.operation(2 * roundIndex);
+    const auto returned = capability.operation(2 * roundIndex + 1);
+    BOOST_CHECK_EQUAL(dispatch.operationIndex, 2 * roundIndex);
+    BOOST_CHECK_EQUAL(returned.operationIndex, 2 * roundIndex + 1);
+    BOOST_CHECK(dispatch.kind == "EXPERT_DISPATCH");
+    BOOST_CHECK(returned.kind == "EXPERT_RETURN");
+    BOOST_CHECK(dispatch.producerRanks ==
+                (std::vector<std::string>{"0"}));
+    BOOST_CHECK(dispatch.consumerRanks ==
+                (std::vector<std::string>{"1"}));
+    BOOST_CHECK(returned.producerRanks ==
+                (std::vector<std::string>{"1"}));
+    BOOST_CHECK(returned.consumerRanks ==
+                (std::vector<std::string>{"0"}));
+  }
+
+  auto remoteOptions = makeCoordinatorOptions(remoteProvider);
+  auto remoteCoordinator =
+    std::make_shared<ProviderGroupCoordinator>(std::move(remoteOptions));
+  mainCoordinator->installCapability(
+    capability.projectForProvider(mainProvider.getName().toUri()),
+    ProviderGroupBytes{}, true);
+  remoteCoordinator->installCapability(
+    capability.projectForProvider(remoteProvider.getName().toUri()),
+    ProviderGroupBytes{}, true);
+  BOOST_REQUIRE_EQUAL(
+    mainCoordinator->capability().wrappedEpochKeyByProvider.size(), 1U);
+  BOOST_REQUIRE_EQUAL(
+    remoteCoordinator->capability().wrappedEpochKeyByProvider.size(), 1U);
+  BOOST_CHECK_EQUAL(mainCoordinator->capability().capabilityDigest,
+                    remoteCoordinator->capability().capabilityDigest);
+
+  struct MoeRoundDirections
+  {
+    MoeTransportDirection dispatch;
+    MoeTransportDirection returned;
+  };
+  std::vector<MoeRoundDirections> roundDirections;
+  roundDirections.reserve(plannedRoundCount);
+  std::vector<ndn::Name> dispatchObjectPrefixes;
+  std::vector<ndn::Name> returnObjectPrefixes;
+  dispatchObjectPrefixes.reserve(plannedRoundCount);
+  returnObjectPrefixes.reserve(plannedRoundCount);
+  for (std::size_t roundIndex = 0; roundIndex < plannedRoundCount; ++roundIndex) {
+    auto dispatchDirection = makeMoeTransportDirection(
+      mainProvider.getName(), profile.userIdentity, requestId.toUri(), planDigest,
+      groupId, epoch, permittedOperations[2 * roundIndex], "main", 0, "remote",
+      "expert_dispatch", dispatchTensorDigest, dispatchLayout, returnLayout,
+      dispatchManifestDigest, {"selected_expert_ids", "shared_activation"},
+      capability, dispatchManifestGeometry);
+    auto returnDirection = makeMoeTransportDirection(
+      remoteProvider.getName(), profile.userIdentity, requestId.toUri(),
+      planDigest, groupId, epoch, permittedOperations[2 * roundIndex + 1],
+      "remote", 1, "main", "expert_return", returnTensorDigest, returnLayout,
+      dispatchLayout, returnManifestDigest,
+      {"expert_output_ids", "expert_output_rows"}, capability,
+      returnManifestGeometry);
+    dispatchObjectPrefixes.emplace_back(dispatchDirection.edge.plannedDataName);
+    returnObjectPrefixes.emplace_back(returnDirection.edge.plannedDataName);
+    roundDirections.push_back(
+      {std::move(dispatchDirection), std::move(returnDirection)});
+  }
+
+  const auto mainProducerPrefix = ndn_service_framework::makeProducerDataPrefix(
+    mainProvider.getName(), "NDNSF-DI", "tensor");
+  const auto remoteProducerPrefix = ndn_service_framework::makeProducerDataPrefix(
+    remoteProvider.getName(), "NDNSF-DI", "tensor");
+  BOOST_CHECK(mainProvider.getName().isPrefixOf(mainProducerPrefix));
+  BOOST_CHECK(remoteProvider.getName().isPrefixOf(remoteProducerPrefix));
+  BOOST_CHECK(!mainProducerPrefix.isPrefixOf(remoteProducerPrefix));
+  BOOST_CHECK(!remoteProducerPrefix.isPrefixOf(mainProducerPrefix));
+  for (std::size_t roundIndex = 0; roundIndex < plannedRoundCount; ++roundIndex) {
+    BOOST_CHECK(mainProducerPrefix.isPrefixOf(dispatchObjectPrefixes[roundIndex]));
+    BOOST_CHECK(remoteProducerPrefix.isPrefixOf(returnObjectPrefixes[roundIndex]));
+    BOOST_CHECK(dispatchObjectPrefixes[roundIndex] !=
+                returnObjectPrefixes[roundIndex]);
+    BOOST_CHECK(!dispatchObjectPrefixes[roundIndex].isPrefixOf(
+                  returnObjectPrefixes[roundIndex]));
+    BOOST_CHECK(!returnObjectPrefixes[roundIndex].isPrefixOf(
+                  dispatchObjectPrefixes[roundIndex]));
+    for (std::size_t previous = 0; previous < roundIndex; ++previous) {
+      BOOST_CHECK(dispatchObjectPrefixes[roundIndex] !=
+                  dispatchObjectPrefixes[previous]);
+      BOOST_CHECK(returnObjectPrefixes[roundIndex] !=
+                  returnObjectPrefixes[previous]);
+    }
+  }
+
+  const std::set<ndn::Name> dispatchPrefixes(dispatchObjectPrefixes.begin(),
+                                             dispatchObjectPrefixes.end());
+  const std::set<ndn::Name> returnPrefixes(returnObjectPrefixes.begin(),
+                                           returnObjectPrefixes.end());
+  const auto matchesAuthorizedPrefix =
+    [](const ndn::Name& name, const std::set<ndn::Name>& prefixes) {
+      const auto it = prefixes.upper_bound(name);
+      return it != prefixes.begin() && std::prev(it)->isPrefixOf(name);
+    };
+
+  // These objects are declared before the real faces so that the faces and
+  // their callbacks are destroyed first. The real mode shares one io_context
+  // and pumps it only from this test thread.
+  std::unique_ptr<ndn_service_framework::test::IsolatedTestTrust> relayTrust;
+  std::unique_ptr<boost::asio::io_context> probeIo;
+  RelayWireObserver relayWireObserver;
+  bool mainRegistered = false;
+  bool remoteRegistered = false;
+  std::string mainRegistrationError;
+  std::string remoteRegistrationError;
+  std::size_t dispatchDataFromNfd = 0;
+  std::size_t returnDataFromNfd = 0;
+  std::unique_ptr<ndn::Face> mainRealFace;
+  std::unique_ptr<ndn::Face> remoteRealFace;
+  std::unique_ptr<ServiceProvider> directMainProvider;
+  std::unique_ptr<ServiceProvider> directRemoteProvider;
+  ndn::ScopedRegisteredPrefixHandle mainRegistration;
+  ndn::ScopedRegisteredPrefixHandle remoteRegistration;
+
+  MoeNDNProbe dispatchProbe;
+  MoeNDNProbe returnProbe;
+  ndn::signal::ScopedConnection dispatchInterest;
+  ndn::signal::ScopedConnection dispatchData;
+  ndn::signal::ScopedConnection returnInterest;
+  ndn::signal::ScopedConnection returnData;
+
+  const auto pumpProbeOnce = [&] {
+    if (!probeIo)
+      return;
+    if (probeIo->stopped())
+      probeIo->restart();
+    probeIo->run_for(std::chrono::milliseconds(5));
+  };
+
+  if (!realTransport) {
+    dispatchInterest = remoteFace.onSendInterest.connect(
+      [&](const ndn::Interest& interest) {
+        if (!matchesAuthorizedPrefix(interest.getName(), dispatchPrefixes))
+          return;
+        dispatchProbe.noteInterest(interest);
+        mainFace.receive(interest);
+      });
+    dispatchData = mainFace.onSendData.connect(
+      [&](const ndn::Data& data) {
+        if (!matchesAuthorizedPrefix(data.getName(), dispatchPrefixes))
+          return;
+        dispatchProbe.noteData(data);
+        remoteFace.receive(data);
+      });
+    returnInterest = mainFace.onSendInterest.connect(
+      [&](const ndn::Interest& interest) {
+        if (!matchesAuthorizedPrefix(interest.getName(), returnPrefixes))
+          return;
+        returnProbe.noteInterest(interest);
+        remoteFace.receive(interest);
+      });
+    returnData = remoteFace.onSendData.connect(
+      [&](const ndn::Data& data) {
+        if (!matchesAuthorizedPrefix(data.getName(), returnPrefixes))
+          return;
+        returnProbe.noteData(data);
+        mainFace.receive(data);
+      });
+  }
+  else if (relayMode) {
+    probeIo = std::make_unique<boost::asio::io_context>();
+    const auto socketPath = [](const char* value) {
+      std::string path(value);
+      const std::string uriPrefix = "unix://";
+      if (path.compare(0, uriPrefix.size(), uriPrefix) == 0)
+        path.erase(0, uriPrefix.size());
+      return path;
+    };
+
+    auto& keyChain = environment.keyChain();
+    const auto& pib = keyChain.getPib();
+    const auto aaCert =
+      pib.getIdentity(profile.attributeAuthority).getDefaultKey().getDefaultCertificate();
+    const auto mainRsaCert =
+      pib.getIdentity(mainProvider.getName())
+         .getKey(mainProvider.getSigningKeyName())
+         .getCertificate(mainProvider.getSigningCertificateName());
+    const auto remoteRsaCert =
+      pib.getIdentity(remoteProvider.getName())
+         .getKey(remoteProvider.getSigningKeyName())
+         .getCertificate(remoteProvider.getSigningCertificateName());
+    const auto mainEcCert = keyChain
+      .createKey(pib.getIdentity(mainProvider.getName()), ndn::EcKeyParams())
+      .getDefaultCertificate();
+    const auto remoteEcCert = keyChain
+      .createKey(pib.getIdentity(remoteProvider.getName()), ndn::EcKeyParams())
+      .getDefaultCertificate();
+
+    const std::string relayTrustRules =
+      "rule\n"
+      "{\n"
+      "  id \"spec282 relay main producer data\"\n"
+      "  for data\n"
+      "  filter { type name name \"" + mainProvider.getName().toUri() +
+      "\" relation is-prefix-of }\n"
+      "  checker\n"
+      "  {\n"
+      "    type customized\n"
+      "    sig-type ecdsa-sha256\n"
+      "    key-locator\n"
+      "    {\n"
+      "      type name\n"
+      "      hyper-relation\n"
+      "      {\n"
+      "        k-regex \"^(<>*)<KEY|8=KEY><>{1,3}$\"\n"
+      "        k-expand \"\\\\1\"\n"
+      "        h-relation is-prefix-of\n"
+      "        p-regex \"^(<>*)$\"\n"
+      "        p-expand \"\\\\1\"\n"
+      "      }\n"
+      "    }\n"
+      "  }\n"
+      "}\n"
+      "rule\n"
+      "{\n"
+      "  id \"spec282 relay remote producer data\"\n"
+      "  for data\n"
+      "  filter { type name name \"" + remoteProvider.getName().toUri() +
+      "\" relation is-prefix-of }\n"
+      "  checker\n"
+      "  {\n"
+      "    type customized\n"
+      "    sig-type ecdsa-sha256\n"
+      "    key-locator\n"
+      "    {\n"
+      "      type name\n"
+      "      hyper-relation\n"
+      "      {\n"
+      "        k-regex \"^(<>*)<KEY|8=KEY><>{1,3}$\"\n"
+      "        k-expand \"\\\\1\"\n"
+      "        h-relation is-prefix-of\n"
+      "        p-regex \"^(<>*)$\"\n"
+      "        p-expand \"\\\\1\"\n"
+      "      }\n"
+      "    }\n"
+      "  }\n"
+      "}\n"
+      "rule\n"
+      "{\n"
+      "  id \"spec282 relay aa data\"\n"
+      "  for data\n"
+      "  filter { type name name \"" + profile.attributeAuthority.toUri() +
+      "\" relation is-prefix-of }\n"
+      "  checker\n"
+      "  {\n"
+      "    type customized\n"
+      "    sig-type rsa-sha256\n"
+      "    key-locator\n"
+      "    {\n"
+      "      type name\n"
+      "      hyper-relation\n"
+      "      {\n"
+      "        k-regex \"^(<>*)<KEY|8=KEY><>{1,3}$\"\n"
+      "        k-expand \"\\\\1\"\n"
+      "        h-relation is-prefix-of\n"
+      "        p-regex \"^(<>*)$\"\n"
+      "        p-expand \"\\\\1\"\n"
+      "      }\n"
+      "    }\n"
+      "  }\n"
+      "}\n"
+      "rule\n"
+      "{\n"
+      "  id \"spec282 relay command interests\"\n"
+      "  for interest\n"
+      "  filter { type name regex ^<>*$ }\n"
+      "  checker\n"
+      "  {\n"
+      "    type customized\n"
+      "    sig-type ecdsa-sha256\n"
+      "    key-locator { type name regex ^<>*$ }\n"
+      "  }\n"
+      "}\n";
+    relayTrust = std::make_unique<ndn_service_framework::test::IsolatedTestTrust>(
+      std::initializer_list<ndn::security::Certificate>{mainEcCert, remoteEcCert, aaCert},
+      relayTrustRules);
+
+    const auto aaResponder = [&](const ndn::Block& wire) -> std::optional<ndn::Block> {
+      const auto netBlock = unwrapNetworkBlock(wire);
+      if (!netBlock || netBlock->type() != ndn::tlv::Interest) {
+        return std::nullopt;
+      }
+      ndn::Interest interest(*netBlock);
+      if (!profile.attributeAuthority.isPrefixOf(interest.getName())) {
+        return std::nullopt;
+      }
+      if (const auto reply = environment.answerAttributeAuthorityInterestForTest(interest)) {
+        return reply->wireEncode();
+      }
+      return std::nullopt;
+    };
+
+    auto mainTransport = std::make_shared<ObservingUnixTransport>(
+      socketPath(mainSocketValue),
+      [&](const ndn::Block& wire) { relayWireObserver.recordMainSend(wire); },
+      [&](const ndn::Block& wire) { relayWireObserver.recordMainReceive(wire); });
+    mainTransport->setLocalResponder(aaResponder);
+    auto remoteTransport = std::make_shared<ObservingUnixTransport>(
+      socketPath(remoteSocketValue),
+      [&](const ndn::Block& wire) { relayWireObserver.recordRemoteSend(wire); },
+      [&](const ndn::Block& wire) { relayWireObserver.recordRemoteReceive(wire); });
+    remoteTransport->setLocalResponder(aaResponder);
+
+    mainRealFace = std::make_unique<ndn::Face>(mainTransport, *probeIo, keyChain);
+    remoteRealFace = std::make_unique<ndn::Face>(remoteTransport, *probeIo, keyChain);
+
+    directMainProvider = std::make_unique<ServiceProvider>(
+      ServiceProvider::LocalMockTag{}, *mainRealFace, profile.groupPrefix,
+      mainRsaCert, mainEcCert, aaCert, relayTrust->schemaPath());
+    directMainProvider->useSigningKeyChainForTest(keyChain);
+    directMainProvider->installLocalMockDataIngressForTest();
+
+    directRemoteProvider = std::make_unique<ServiceProvider>(
+      ServiceProvider::LocalMockTag{}, *remoteRealFace, profile.groupPrefix,
+      remoteRsaCert, remoteEcCert, aaCert, relayTrust->schemaPath());
+    directRemoteProvider->useSigningKeyChainForTest(keyChain);
+    directRemoteProvider->installLocalMockDataIngressForTest();
+
+    mainRegistration = ndn::ScopedRegisteredPrefixHandle(
+      mainRealFace->registerPrefix(
+        mainProducerPrefix,
+        [&](const ndn::Name&) { mainRegistered = true; },
+        [&](const ndn::Name&, const std::string& reason) {
+          mainRegistrationError = reason;
+        },
+        ndn::security::signingByCertificate(mainEcCert),
+        ndn::nfd::ROUTE_FLAG_CHILD_INHERIT));
+    remoteRegistration = ndn::ScopedRegisteredPrefixHandle(
+      remoteRealFace->registerPrefix(
+        remoteProducerPrefix,
+        [&](const ndn::Name&) { remoteRegistered = true; },
+        [&](const ndn::Name&, const std::string& reason) {
+          remoteRegistrationError = reason;
+        },
+        ndn::security::signingByCertificate(remoteEcCert),
+        ndn::nfd::ROUTE_FLAG_CHILD_INHERIT));
+
+    const auto registrationDeadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    const auto relayBootstrapReady = [&] {
+      return mainRegistered && remoteRegistered &&
+             directMainProvider->isNacProducerReadyForTest() &&
+             directMainProvider->isNacConsumerReadyForTest() &&
+             directRemoteProvider->isNacProducerReadyForTest() &&
+             directRemoteProvider->isNacConsumerReadyForTest();
+    };
+    while (!relayBootstrapReady() &&
+           std::chrono::steady_clock::now() < registrationDeadline) {
+      pumpProbeOnce();
+    }
+    mainTransport->setLocalResponder({});
+    remoteTransport->setLocalResponder({});
+    BOOST_REQUIRE_MESSAGE(
+      mainRegistered,
+      "main NFD endpoint registration did not succeed within 10s: "
+        << mainRegistrationError);
+    BOOST_REQUIRE_MESSAGE(
+      remoteRegistered,
+      "remote NFD endpoint registration did not succeed within 10s: "
+        << remoteRegistrationError);
+    BOOST_REQUIRE_MESSAGE(
+      relayBootstrapReady(),
+      "direct NFD relay provider NAC-ABE bootstrap did not complete within 10s");
+  }
+  else {
+    probeIo = std::make_unique<boost::asio::io_context>();
+    const auto socketPath = [](const char* value) {
+      std::string path(value);
+      const std::string uriPrefix = "unix://";
+      if (path.compare(0, uriPrefix.size(), uriPrefix) == 0)
+        path.erase(0, uriPrefix.size());
+      return path;
+    };
+    mainRealFace = std::make_unique<ndn::Face>(
+      std::make_shared<ndn::UnixTransport>(
+        socketPath(mainSocketValue)),
+      *probeIo, environment.keyChain());
+    remoteRealFace = std::make_unique<ndn::Face>(
+      std::make_shared<ndn::UnixTransport>(
+        socketPath(remoteSocketValue)),
+      *probeIo, environment.keyChain());
+
+    // Each Producer registers its tensor namespace once on its local NFD.
+    // The filter admits only exact authorized per-round object prefixes, so a
+    // wider registration cannot route unrelated Data into the Provider face.
+    // Registration commands are signed by the fixture-owned Producer
+    // certificate; no external credential or trust-any path is introduced.
+    mainRegistration = ndn::ScopedRegisteredPrefixHandle(
+      mainRealFace->setInterestFilter(
+        mainProducerPrefix,
+        [&](const ndn::InterestFilter&, const ndn::Interest& interest) {
+          if (!matchesAuthorizedPrefix(interest.getName(), dispatchPrefixes))
+            return;
+          mainFace.receive(interest);
+        },
+        [&](const ndn::Name&) { mainRegistered = true; },
+        [&](const ndn::Name&, const std::string& reason) {
+          mainRegistrationError = reason;
+        },
+        ndn::security::signingByCertificate(
+          mainProvider.getSigningCertificateName()),
+        ndn::nfd::ROUTE_FLAG_CHILD_INHERIT));
+    remoteRegistration = ndn::ScopedRegisteredPrefixHandle(
+      remoteRealFace->setInterestFilter(
+        remoteProducerPrefix,
+        [&](const ndn::InterestFilter&, const ndn::Interest& interest) {
+          if (!matchesAuthorizedPrefix(interest.getName(), returnPrefixes))
+            return;
+          remoteFace.receive(interest);
+        },
+        [&](const ndn::Name&) { remoteRegistered = true; },
+        [&](const ndn::Name&, const std::string& reason) {
+          remoteRegistrationError = reason;
+        },
+        ndn::security::signingByCertificate(
+          remoteProvider.getSigningCertificateName()),
+        ndn::nfd::ROUTE_FLAG_CHILD_INHERIT));
+
+    const auto registrationDeadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while ((!mainRegistered || !remoteRegistered) &&
+           std::chrono::steady_clock::now() < registrationDeadline) {
+      pumpProbeOnce();
+    }
+    BOOST_REQUIRE_MESSAGE(
+      mainRegistered,
+      "main NFD endpoint registration did not succeed within 10s: "
+        << mainRegistrationError);
+    BOOST_REQUIRE_MESSAGE(
+      remoteRegistered,
+      "remote NFD endpoint registration did not succeed within 10s: "
+        << remoteRegistrationError);
+
+    dispatchInterest = remoteFace.onSendInterest.connect(
+      [&](const ndn::Interest& interest) {
+        if (!matchesAuthorizedPrefix(interest.getName(), dispatchPrefixes))
+          return;
+        dispatchProbe.noteInterest(interest);
+        remoteRealFace->expressInterest(
+          interest,
+          [&](const ndn::Interest&, const ndn::Data& data) {
+            ++dispatchDataFromNfd;
+            remoteFace.receive(data);
+          },
+          [&](const ndn::Interest&, const ndn::lp::Nack& nack) {
+            remoteFace.receive(nack);
+          },
+          [&](const ndn::Interest&) {
+            // The production prefetch owns the bounded fetch deadline.
+          });
+      });
+    dispatchData = mainFace.onSendData.connect(
+      [&](const ndn::Data& data) {
+        if (!matchesAuthorizedPrefix(data.getName(), dispatchPrefixes))
+          return;
+        dispatchProbe.noteData(data);
+        mainRealFace->put(data);
+      });
+    returnInterest = mainFace.onSendInterest.connect(
+      [&](const ndn::Interest& interest) {
+        if (!matchesAuthorizedPrefix(interest.getName(), returnPrefixes))
+          return;
+        returnProbe.noteInterest(interest);
+        mainRealFace->expressInterest(
+          interest,
+          [&](const ndn::Interest&, const ndn::Data& data) {
+            ++returnDataFromNfd;
+            mainFace.receive(data);
+          },
+          [&](const ndn::Interest&, const ndn::lp::Nack& nack) {
+            mainFace.receive(nack);
+          },
+          [&](const ndn::Interest&) {
+            // The production prefetch owns the bounded fetch deadline.
+          });
+      });
+    returnData = remoteFace.onSendData.connect(
+      [&](const ndn::Data& data) {
+        if (!matchesAuthorizedPrefix(data.getName(), returnPrefixes))
+          return;
+        returnProbe.noteData(data);
+        remoteRealFace->put(data);
+      });
+  }
+
+  auto& activeMainProvider =
+    (realTransport && relayMode) ? *directMainProvider : mainProvider;
+  auto& activeRemoteProvider =
+    (realTransport && relayMode) ? *directRemoteProvider : remoteProvider;
+
+  ServiceProvider::CollaborationAssignment mainAssignment;
+  mainAssignment.role = "main";
+  mainAssignment.service = profile.serviceName;
+  // Relay may process up to 512 frames; keep the fixture work authority on the
+  // same bounded ten-minute horizon as the sealed capability.
+  const auto workDeadline = std::chrono::steady_clock::now() +
+    std::chrono::seconds(relayMode ? 600 : 90);
+  mainAssignment.workDeadline = workDeadline;
+  mainAssignment.workCurrent = [] { return true; };
+  ServiceProvider::CollaborationContext mainContext(
+    activeMainProvider, profile.userIdentity, requestId, RequestMessage(),
+    mainAssignment);
+  ServiceProvider::CollaborationAssignment remoteAssignment;
+  remoteAssignment.role = "remote";
+  remoteAssignment.service = profile.serviceName;
+  remoteAssignment.workDeadline = workDeadline;
+  remoteAssignment.workCurrent = [] { return true; };
+  ServiceProvider::CollaborationContext remoteContext(
+    activeRemoteProvider, profile.userIdentity, requestId, RequestMessage(),
+    remoteAssignment);
+
+  ProviderRoleWorker::DependencyReadySubmitter relayReadySubmitter;
+  if (realTransport && relayMode) {
+    relayReadySubmitter = [&](ProviderRoleWorker::DependencyReadyTask task) {
+      if (!probeIo || !task.run) {
+        return false;
+      }
+      boost::asio::post(*probeIo, std::move(task.run));
+      return true;
+    };
+  }
+  NdnsfCollaborationDependencyIo mainIo(
+    mainContext, 5000, MOE_SEGMENT_BYTES, 60000, mainCoordinator, nullptr,
+    1, {}, 0, nullptr, relayReadySubmitter, !(realTransport && relayMode));
+  NdnsfCollaborationDependencyIo remoteIo(
+    remoteContext, 5000, MOE_SEGMENT_BYTES, 60000, remoteCoordinator, nullptr,
+    1, {}, 0, nullptr, relayReadySubmitter, !(realTransport && relayMode));
+
+  const auto awaitFetch = [&](std::future<TensorBundle>& fetch,
+                              const std::string& phase) {
+    const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    const auto ready = [&] {
+      return fetch.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+    };
+    if (realTransport) {
+      // The fixture's normal pump waits on each Face in turn. Poll the owned
+      // contexts here so those fixed waits do not enter the link measurement.
+      const auto poll = [](boost::asio::io_context& io) {
+        if (io.stopped())
+          io.restart();
+        return io.poll();
+      };
+      if (relayMode) {
+        auto spinUntil =
+          std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+        while (!ready() && std::chrono::steady_clock::now() < deadline) {
+          if (poll(*probeIo) != 0) {
+            spinUntil =
+              std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+          }
+          else if (std::chrono::steady_clock::now() < spinUntil) {
+            std::this_thread::yield();
+          }
+          else {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+          }
+        }
+      }
+      else {
+        auto spinUntil =
+          std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+        while (!ready() && std::chrono::steady_clock::now() < deadline) {
+          const auto net1 = poll(*probeIo);
+          const auto providers =
+            poll(mainFace.getIoContext()) + poll(remoteFace.getIoContext());
+          const auto net2 = providers != 0 ? poll(*probeIo) : 0;
+          if (net1 != 0 || providers != 0 || net2 != 0) {
+            spinUntil =
+              std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+          }
+          else if (std::chrono::steady_clock::now() < spinUntil) {
+            std::this_thread::yield();
+          }
+          else {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+          }
+        }
+      }
+    }
+    else {
+      while (!ready() && std::chrono::steady_clock::now() < deadline)
+        environment.pumpUntil(ready);
+    }
+    BOOST_REQUIRE_MESSAGE(
+      fetch.wait_for(std::chrono::milliseconds(0)) ==
+        std::future_status::ready,
+      phase << " fetch did not complete within the bounded wait");
+    return fetch.get();
+  };
+
+  // Real mode exercises Qwen4 hidden width. One row retains the original
+  // tensors and operation geometry; batched rows send one activation row per
+  // token, two expert IDs per row and two returned rows per activation.
+  const auto repeatedRow = [width](const std::vector<float>& pattern) {
+    std::vector<float> row;
+    row.reserve(width);
+    for (std::int64_t i = 0; i < width; ++i)
+      row.push_back(pattern[i % pattern.size()]);
+    return row;
+  };
+
+  std::vector<std::int64_t> selectedExpertIds;
+  std::vector<float> activation;
+  selectedExpertIds.reserve(rowCount * 2);
+  activation.reserve(rowCount * static_cast<std::size_t>(width));
+  for (std::size_t rowIndex = 0; rowIndex < rowCount; ++rowIndex) {
+    // Alternate the expert order and vary each token's activation.
+    const bool expertTwoFirst = rowIndex % 2 == 0;
+    selectedExpertIds.push_back(expertTwoFirst ? 2 : 1);
+    selectedExpertIds.push_back(expertTwoFirst ? 1 : 2);
+    const float base = static_cast<float>(rowIndex + 1);
+    const auto row = repeatedRow({base, base + 1.0F, base + 2.0F, base + 3.0F});
+    activation.insert(activation.end(), row.begin(), row.end());
+  }
+
+  // The scratch experiment is optional and its CPU path is the independent
+  // numeric oracle. Both references use the fixed IDs/activations created
+  // above, so they are computed once before any timed transport round.
+  std::unique_ptr<MoeProbeKernel> kernel;
+  std::vector<float> kernelLocalRows;
+  std::vector<float> kernelCpuRows;
+  if (kernelRequested) {
+    kernel = std::make_unique<MoeProbeKernel>(*kernelPath);
+    const std::vector<std::int64_t> localExpertIds(rowCount, 0);
+    kernelLocalRows.assign(rowCount * static_cast<std::size_t>(width), 0.0F);
+    const auto localStatus = kernel->runCpu(
+      localExpertIds.data(), 1, activation.data(), rowCount,
+      static_cast<std::size_t>(width), kernelLocalRows.data());
+    BOOST_REQUIRE_MESSAGE(
+      localStatus == 0,
+      "ndnsf_moe_probe_cpu (local expert 0) failed with status " << localStatus);
+    BOOST_REQUIRE_MESSAGE(allFinite(kernelLocalRows),
+                          "local expert 0 CPU reference is not finite");
+    kernelCpuRows.assign(
+      rowCount * 2 * static_cast<std::size_t>(width), 0.0F);
+    const auto cpuStatus = kernel->runCpu(
+      selectedExpertIds.data(), 2, activation.data(), rowCount,
+      static_cast<std::size_t>(width), kernelCpuRows.data());
+    BOOST_REQUIRE_MESSAGE(
+      cpuStatus == 0,
+      "ndnsf_moe_probe_cpu (remote experts) failed with status " << cpuStatus);
+    BOOST_REQUIRE_MESSAGE(allFinite(kernelCpuRows),
+                          "remote expert CPU reference is not finite");
+  }
+
+  const auto transportBytesForPayload = [](const std::vector<std::uint8_t>& payload) {
+    const auto packed = tryPackTensorBundleForTransport(payload);
+    return packed ? packed->size() : payload.size();
+  };
+  const auto expectedSegmentCountForPayload = [&](const std::vector<std::uint8_t>& payload) {
+    return static_cast<std::size_t>(
+      segmentCountForBytes(transportBytesForPayload(payload)));
+  };
+  const auto expectedSegmentCount = [&](const TensorBundle& bundle) {
+    return expectedSegmentCountForPayload(bundle.payload);
+  };
+  const auto checkWireSnapshot = [&](const MoeNDNProbe::Snapshot& snapshot,
+                                     const NativeTensorEndpointV3& endpoint,
+                                     std::size_t expectedSegments,
+                                     const ndn::Name& producerCertificate,
+                                     const std::string& direction) {
+    // Counts follow the exact wire payload and the native 7000-byte segment
+    // geometry, never the intercepted Data vector. Manifest mode seals the
+    // raw source count rather than the packed transport size.
+    const auto manifest = endpoint.segmentManifest;
+    const auto expectedPages = manifest
+      ? SegmentManifestVerifier::pageCountFor(static_cast<std::uint32_t>(expectedSegments)) : 0U;
+    const auto expectedData = 1 + expectedPages + expectedSegments;
+    const ndn::Name objectPrefix(tensorObjectNamePrefix(endpoint));
+    const ndn_service_framework::SegmentManifestScope manifestScope{
+      ndn::Name(endpoint.producerNamespace), objectPrefix};
+    BOOST_TEST_MESSAGE(direction << " exact Interests="
+                       << snapshot.interests.size() << ", exact Data="
+                       << snapshot.data.size() << ", exact Data wire bytes="
+                       << snapshot.dataWireBytes);
+    std::set<ndn::Name> expectedNames{manifestScope.rootName()};
+    for (std::uint32_t page = 0; page < expectedPages; ++page)
+      expectedNames.emplace(manifestScope.pageName(page));
+    for (std::size_t index = 0; index < expectedSegments; ++index) {
+      expectedNames.emplace(
+        manifestScope.sourceName(static_cast<std::uint32_t>(index)));
+    }
+    const std::set<ndn::Name> observedData(snapshot.data.begin(),
+                                           snapshot.data.end());
+    BOOST_CHECK_MESSAGE(observedData == expectedNames,
+                        direction << " observed unexpected exact Data names");
+    BOOST_CHECK_EQUAL(observedData.size(), expectedData);
+    BOOST_CHECK_EQUAL(snapshot.data.size(), expectedData);
+    BOOST_CHECK_GT(snapshot.dataWireBytes, 0U);
+    BOOST_CHECK_LE(snapshot.largestDataWireBytes, ndn::MAX_NDN_PACKET_SIZE);
+    for (const auto& name : snapshot.data) {
+      BOOST_CHECK_MESSAGE(objectPrefix.isPrefixOf(name),
+                          direction << " Data is outside its producer prefix");
+    }
+
+    const std::set<ndn::Name> observedInterests(snapshot.interests.begin(),
+                                                snapshot.interests.end());
+    auto expectedInterests = expectedNames;
+    if (manifest) {
+      expectedInterests = {manifestScope.rootName()};
+      for (const auto& packet : snapshot.observations) {
+        // All Data have an implicit full-name digest. Only the root Interest
+        // uses the bare Data name because its digest is not known yet.
+        BOOST_CHECK_EQUAL(packet.fullName.getPrefix(-1), packet.name);
+        BOOST_CHECK(packet.fullName.at(-1).isImplicitSha256Digest());
+        if (packet.name == manifestScope.rootName()) {
+          BOOST_CHECK_NE(packet.signatureType, ndn::tlv::DigestSha256);
+          BOOST_CHECK(packet.hasKeyLocator);
+          BOOST_CHECK_EQUAL(packet.keyLocatorType, ndn::tlv::Name);
+          BOOST_CHECK_EQUAL(packet.keyLocatorName, producerCertificate);
+        }
+        else {
+          BOOST_CHECK_EQUAL(packet.signatureType, ndn::tlv::DigestSha256);
+          BOOST_CHECK(!packet.hasKeyLocator);
+          expectedInterests.emplace(packet.fullName);
+        }
+      }
+    }
+    BOOST_CHECK_MESSAGE(observedInterests == expectedInterests,
+                        direction << " observed unexpected exact Interest names");
+    BOOST_CHECK_GE(snapshot.interests.size(), expectedData);
+    BOOST_CHECK_LE(snapshot.interests.size(), 2 * expectedData);
+    for (const auto& name : snapshot.interests) {
+      BOOST_CHECK_MESSAGE(objectPrefix.isPrefixOf(name),
+                          direction << " Interest is outside its object prefix");
+    }
+    return expectedData;
+  };
+  const auto checkWire = [&](const MoeNDNProbe& probe,
+                             const NativeTensorEndpointV3& endpoint,
+                             const TensorBundle& bundle,
+                             const ndn::Name& producerCertificate,
+                             const std::string& direction) {
+    return checkWireSnapshot(
+      probe.snapshot(), endpoint, expectedSegmentCount(bundle),
+      producerCertificate, direction);
+  };
+
+  const std::string sessionId = "session-spec282-moe";
+  std::size_t overallDispatchData = 0;
+  std::size_t overallReturnData = 0;
+  std::size_t overallDispatchInterests = 0;
+  std::size_t overallReturnInterests = 0;
+  std::size_t overallDispatchDataFromNfd = 0;
+  std::size_t overallReturnDataFromNfd = 0;
+  std::size_t expectedDispatchData = 0;
+  std::size_t expectedReturnData = 0;
+  std::size_t relayCompleted = 0;
+
+  if (relayMode) {
+    using Relay = ndn_service_framework::test::SparseExpertRelay;
+    // One blocking frame in flight per logical Provider. The relay owns both
+    // private backend streams; dispatch and return still use the production
+    // bounded signed-root dependency IO created above. Fixture admission is a
+    // directly installed capability, not production Selection, so this proves
+    // the transport and handoff rather than participant selection policy.
+    Relay relay(relayMainFd, relayRemoteFd, std::chrono::seconds(180));
+
+    struct RelayWireRecord
+    {
+      bool isReturn = false;
+      std::size_t roundIndex = 0;
+      double wallMs = 0.0;
+      std::vector<std::uint8_t> bundlePayload;
+      std::vector<ndn::Block> sentInterests;
+      std::vector<ndn::Block> sentData;
+      std::vector<ndn::Block> receivedData;
+    };
+    std::vector<RelayWireRecord> relayWireRecords;
+    relayWireRecords.reserve(2 * plannedRoundCount);
+
+    const auto copyFloat32Bytes = [](const float* values, std::size_t count) {
+      std::vector<std::uint8_t> bytes(count * sizeof(float));
+      if (count != 0)
+        std::memcpy(bytes.data(), values, bytes.size());
+      return bytes;
+    };
+
+    const auto dispatchRelayFrame =
+      [&](std::size_t roundIndex, const Relay::Input& frame) {
+        const auto& direction = roundDirections[roundIndex].dispatch;
+        std::vector<ndn::Block> sentInterests;
+        std::vector<ndn::Block> sentData;
+        std::vector<ndn::Block> receivedData;
+        sentInterests.reserve(8);
+        sentData.reserve(8);
+        receivedData.reserve(8);
+        relayWireObserver.setActive(
+          false, &sentInterests, &sentData, &receivedData);
+        const auto clearObserver = ndn::make_scope_exit([&] {
+          relayWireObserver.clear();
+        });
+
+        const std::vector<std::int64_t> ids(frame.expertIds.begin(),
+                                            frame.expertIds.end());
+        TensorBundle dispatchBundle = makeEncodedTensorBundle(
+          direction.endpoint.tensorId,
+          {NamedTensor{"selected_expert_ids", TensorElementType::Int64,
+                       idShape, encodeInt64Values(ids)},
+           NamedTensor{"shared_activation", TensorElementType::Float32,
+                       activationShape,
+                       copyFloat32Bytes(frame.activation.data(),
+                                        frame.activation.size())}});
+        BOOST_REQUIRE_EQUAL(
+          static_cast<std::uint64_t>(dispatchBundle.payload.size()),
+          dispatchRawBytes);
+        BOOST_REQUIRE_LE(
+          static_cast<std::uint64_t>(dispatchBundle.payload.size()),
+          dispatchMaxBytes);
+
+        const auto started = std::chrono::steady_clock::now();
+        mainIo.publishOutput(sessionId, direction.edge, dispatchBundle);
+        auto fetch = remoteIo.prefetchInput(sessionId, direction.edge);
+        const auto admitted = awaitFetch(
+          fetch, "relay expert dispatch " + std::to_string(roundIndex));
+        const auto wallMs = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - started).count();
+        relayWireObserver.clear();
+
+        const auto tensors = decodeTensorBundle(admitted.payload);
+        BOOST_REQUIRE_EQUAL(tensors.size(), 2U);
+        const auto& admittedIdsTensor =
+          findTensor(tensors, "selected_expert_ids");
+        const auto& admittedActivationTensor =
+          findTensor(tensors, "shared_activation");
+        BOOST_REQUIRE(admittedIdsTensor.shape == idShape);
+        BOOST_REQUIRE(admittedActivationTensor.shape == activationShape);
+        const auto admittedIds = decodeInt64Tensor(admittedIdsTensor);
+        BOOST_REQUIRE(admittedIds == ids);
+        BOOST_REQUIRE_EQUAL(admittedActivationTensor.payload.size(),
+                            frame.activation.size() * sizeof(float));
+        BOOST_REQUIRE(std::memcmp(admittedActivationTensor.payload.data(),
+                                  frame.activation.data(),
+                                  admittedActivationTensor.payload.size()) == 0);
+
+        relayWireRecords.push_back(RelayWireRecord{
+          false, roundIndex, wallMs, std::move(dispatchBundle.payload),
+          std::move(sentInterests), std::move(sentData),
+          std::move(receivedData)});
+
+        Relay::Input admittedFrame;
+        std::copy(admittedIds.begin(), admittedIds.end(),
+                  admittedFrame.expertIds.begin());
+        std::memcpy(admittedFrame.activation.data(),
+                    admittedActivationTensor.payload.data(),
+                    admittedActivationTensor.payload.size());
+        return admittedFrame;
+      };
+
+    const auto returnRelayFrame =
+      [&](std::size_t roundIndex, const Relay::Output& frame) {
+        const auto& direction = roundDirections[roundIndex].returned;
+        std::vector<ndn::Block> sentInterests;
+        std::vector<ndn::Block> sentData;
+        std::vector<ndn::Block> receivedData;
+        sentInterests.reserve(8);
+        sentData.reserve(8);
+        receivedData.reserve(8);
+        relayWireObserver.setActive(
+          true, &sentInterests, &sentData, &receivedData);
+        const auto clearObserver = ndn::make_scope_exit([&] {
+          relayWireObserver.clear();
+        });
+        const std::vector<std::int64_t> ids(frame.expertIds.begin(),
+                                            frame.expertIds.end());
+        TensorBundle returnBundle = makeEncodedTensorBundle(
+          direction.endpoint.tensorId,
+          {NamedTensor{"expert_output_ids", TensorElementType::Int64,
+                       idShape, encodeInt64Values(ids)},
+           NamedTensor{"expert_output_rows", TensorElementType::Float32,
+                       outputRowShape,
+                       copyFloat32Bytes(frame.expertRows.data(),
+                                        frame.expertRows.size())}});
+        BOOST_REQUIRE_EQUAL(
+          static_cast<std::uint64_t>(returnBundle.payload.size()),
+          returnRawBytes);
+        BOOST_REQUIRE_LE(
+          static_cast<std::uint64_t>(returnBundle.payload.size()),
+          returnMaxBytes);
+
+        const auto started = std::chrono::steady_clock::now();
+        remoteIo.publishOutput(sessionId, direction.edge, returnBundle);
+        auto fetch = mainIo.prefetchInput(sessionId, direction.edge);
+        const auto admitted = awaitFetch(
+          fetch, "relay expert return " + std::to_string(roundIndex));
+        const auto wallMs = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - started).count();
+        relayWireObserver.clear();
+
+        const auto tensors = decodeTensorBundle(admitted.payload);
+        BOOST_REQUIRE_EQUAL(tensors.size(), 2U);
+        const auto& admittedIdsTensor =
+          findTensor(tensors, "expert_output_ids");
+        const auto& admittedRowsTensor =
+          findTensor(tensors, "expert_output_rows");
+        BOOST_REQUIRE(admittedIdsTensor.shape == idShape);
+        BOOST_REQUIRE(admittedRowsTensor.shape == outputRowShape);
+        const auto admittedIds = decodeInt64Tensor(admittedIdsTensor);
+        BOOST_REQUIRE(admittedIds == ids);
+        BOOST_REQUIRE_EQUAL(admittedRowsTensor.payload.size(),
+                            frame.expertRows.size() * sizeof(float));
+        BOOST_REQUIRE(std::memcmp(admittedRowsTensor.payload.data(),
+                                  frame.expertRows.data(),
+                                  admittedRowsTensor.payload.size()) == 0);
+
+        relayWireRecords.push_back(RelayWireRecord{
+          true, roundIndex, wallMs, std::move(returnBundle.payload),
+          std::move(sentInterests), std::move(sentData),
+          std::move(receivedData)});
+
+        Relay::Output admittedFrame;
+        std::copy(admittedIds.begin(), admittedIds.end(),
+                  admittedFrame.expertIds.begin());
+        std::memcpy(admittedFrame.expertRows.data(),
+                    admittedRowsTensor.payload.data(),
+                    admittedRowsTensor.payload.size());
+        return admittedFrame;
+      };
+
+    relayCompleted = relay.run(dispatchRelayFrame, returnRelayFrame);
+    for (const auto& record : relayWireRecords) {
+      const auto expectedSegments =
+        expectedSegmentCountForPayload(record.bundlePayload);
+      const auto& authorizedPrefixes =
+        record.isReturn ? returnPrefixes : dispatchPrefixes;
+      MoeNDNProbe probe;
+      for (const auto& rawWire : record.sentInterests) {
+        const auto netBlock = unwrapNetworkBlock(rawWire);
+        if (netBlock && netBlock->type() == ndn::tlv::Interest) {
+          ndn::Interest interest(*netBlock);
+          if (matchesAuthorizedPrefix(interest.getName(), authorizedPrefixes)) {
+            probe.noteInterest(interest);
+          }
+        }
+      }
+      for (const auto& rawWire : record.sentData) {
+        const auto netBlock = unwrapNetworkBlock(rawWire);
+        if (netBlock && netBlock->type() == ndn::tlv::Data) {
+          ndn::Data data(*netBlock);
+          if (matchesAuthorizedPrefix(data.getName(), authorizedPrefixes)) {
+            probe.noteData(data);
+          }
+        }
+      }
+      std::size_t observedFromNfd = 0;
+      for (const auto& rawWire : record.receivedData) {
+        const auto netBlock = unwrapNetworkBlock(rawWire);
+        if (netBlock && netBlock->type() == ndn::tlv::Data) {
+          ndn::Data data(*netBlock);
+          if (matchesAuthorizedPrefix(data.getName(), authorizedPrefixes)) {
+            ++observedFromNfd;
+          }
+        }
+      }
+      const auto snapshot = probe.takeSnapshot();
+      if (!record.isReturn) {
+        BOOST_REQUIRE_LE(expectedSegments, dispatchMaxSegments);
+        std::cout << "NDNSF_MOE_PROBE_DISPATCH_WALL_MS " << record.wallMs
+                  << " mode=relay round=" << record.roundIndex << '\n';
+        const auto& direction = roundDirections[record.roundIndex].dispatch;
+        const auto expectedData = checkWireSnapshot(
+          snapshot, direction.endpoint, expectedSegments,
+          activeMainProvider.getSigningCertificateName(),
+          "relay dispatch " + std::to_string(record.roundIndex));
+        expectedDispatchData += expectedData;
+        overallDispatchData += snapshot.data.size();
+        overallDispatchInterests += snapshot.interests.size();
+        if (realTransport) {
+          BOOST_CHECK_EQUAL(observedFromNfd, expectedData);
+          overallDispatchDataFromNfd += observedFromNfd;
+        }
+      }
+      else {
+        BOOST_REQUIRE_LE(expectedSegments, returnMaxSegments);
+        std::cout << "NDNSF_MOE_PROBE_RETURN_WALL_MS " << record.wallMs
+                  << " mode=relay round=" << record.roundIndex << '\n';
+        const auto& direction = roundDirections[record.roundIndex].returned;
+        const auto expectedData = checkWireSnapshot(
+          snapshot, direction.endpoint, expectedSegments,
+          activeRemoteProvider.getSigningCertificateName(),
+          "relay return " + std::to_string(record.roundIndex));
+        expectedReturnData += expectedData;
+        overallReturnData += snapshot.data.size();
+        overallReturnInterests += snapshot.interests.size();
+        if (realTransport) {
+          BOOST_CHECK_EQUAL(observedFromNfd, expectedData);
+          overallReturnDataFromNfd += observedFromNfd;
+        }
+      }
+    }
+    std::cout << std::flush;
+    BOOST_REQUIRE_GE(relayCompleted, 1U);
+    BOOST_TEST_MESSAGE("T012 sparse-expert relay dispatched="
+                       << relayCompleted);
+  }
+
+  for (std::size_t roundIndex = 0;
+       !relayMode && roundIndex < roundCount; ++roundIndex) {
+    const auto& dispatchDirection = roundDirections[roundIndex].dispatch;
+    const auto& returnDirection = roundDirections[roundIndex].returned;
+    // Reuse one fixture, capability, provider contexts, production IO and
+    // callbacks for every round. Only per-round observations are reset.
+    dispatchProbe.reset();
+    returnProbe.reset();
+    dispatchDataFromNfd = 0;
+    returnDataFromNfd = 0;
+
+    const auto idPayload = encodeInt64Values(selectedExpertIds);
+    std::vector<std::uint8_t> activationPayload;
+    appendFloat32(activationPayload, activation);
+    const TensorBundle dispatchBundle = makeEncodedTensorBundle(
+      dispatchDirection.endpoint.tensorId,
+      {NamedTensor{"selected_expert_ids", TensorElementType::Int64, idShape,
+                   idPayload},
+       NamedTensor{"shared_activation", TensorElementType::Float32,
+                   activationShape, std::move(activationPayload)}});
+    if (probeManifest) {
+      BOOST_REQUIRE_EQUAL(
+        static_cast<std::uint64_t>(dispatchBundle.payload.size()),
+        dispatchRawBytes);
+    }
+    BOOST_REQUIRE_LE(
+      static_cast<std::uint64_t>(dispatchBundle.payload.size()),
+      dispatchMaxBytes);
+    BOOST_REQUIRE_LE(expectedSegmentCount(dispatchBundle), dispatchMaxSegments);
+
+    const auto dispatchStarted = std::chrono::steady_clock::now();
+    mainIo.publishOutput(sessionId, dispatchDirection.edge, dispatchBundle);
+    auto dispatchFetch = remoteIo.prefetchInput(sessionId,
+                                                dispatchDirection.edge);
+    const auto admittedDispatch = awaitFetch(
+      dispatchFetch, "expert dispatch round " + std::to_string(roundIndex));
+    const auto dispatchWallMs =
+      std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - dispatchStarted).count();
+    std::cout << "NDNSF_MOE_PROBE_DISPATCH_WALL_MS " << dispatchWallMs
+              << " mode=" << (realTransport ? "real-nfd" : "synthetic")
+              << " round=" << roundIndex;
+    if (batchRows)
+      std::cout << " rows=" << rowCount;
+    std::cout << std::endl;
+
+    const auto dispatchTensors = decodeTensorBundle(admittedDispatch.payload);
+    BOOST_REQUIRE_EQUAL(dispatchTensors.size(), 2U);
+    const auto& admittedIdsTensor =
+      findTensor(dispatchTensors, "selected_expert_ids");
+    const auto& admittedActivationTensor =
+      findTensor(dispatchTensors, "shared_activation");
+    BOOST_REQUIRE(admittedIdsTensor.shape == idShape);
+    BOOST_REQUIRE(admittedActivationTensor.shape == activationShape);
+    const auto admittedIds = decodeInt64Tensor(admittedIdsTensor);
+    const auto admittedActivation = decodeFloat32Tensor(admittedActivationTensor);
+    BOOST_REQUIRE(admittedIds == selectedExpertIds);
+    BOOST_REQUIRE(admittedActivation == activation);
+
+    // The CUDA callback runs only after the admitted dispatch shape, IDs and
+    // activations above match the fixed experiment input.
+    std::vector<float> kernelCudaRows;
+    if (kernel) {
+      kernelCudaRows.assign(
+        rowCount * 2 * static_cast<std::size_t>(width), 0.0F);
+      const auto cudaStarted = std::chrono::steady_clock::now();
+      const auto cudaStatus = kernel->runCuda(
+        admittedIds.data(), 2, admittedActivation.data(), rowCount,
+        static_cast<std::size_t>(width), kernelCudaRows.data());
+      const auto cudaWallMs =
+        std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - cudaStarted).count();
+      std::cout << "NDNSF_MOE_PROBE_CUDA_WALL_MS " << cudaWallMs
+                << " mode=real-nfd round=" << roundIndex
+                << " rows=" << rowCount << std::endl;
+      BOOST_REQUIRE_MESSAGE(
+        cudaStatus == 0,
+        "ndnsf_moe_probe_cuda failed with status " << cudaStatus
+        << " in round " << roundIndex);
+      BOOST_REQUIRE_MESSAGE(
+        allFinite(kernelCudaRows),
+        "CUDA output is not finite in round " << roundIndex);
+    }
+
+    std::vector<std::uint8_t> remoteRowsPayload;
+    if (kernel) {
+      appendFloat32(remoteRowsPayload, kernelCudaRows);
+    }
+    else {
+      for (std::size_t rowIndex = 0; rowIndex < rowCount; ++rowIndex) {
+        const auto rowOffset = rowIndex * static_cast<std::size_t>(width);
+        const std::vector<float> rowActivation(
+          admittedActivation.begin() + rowOffset,
+          admittedActivation.begin() + rowOffset + width);
+        for (std::size_t expertIndex = 0; expertIndex < 2; ++expertIndex) {
+          const auto id = admittedIds[rowIndex * 2 + expertIndex];
+          appendFloat32(remoteRowsPayload, toyExpertOutput(id, rowActivation));
+        }
+      }
+    }
+    const TensorBundle returnBundle = makeEncodedTensorBundle(
+      returnDirection.endpoint.tensorId,
+      {NamedTensor{"expert_output_ids", TensorElementType::Int64, idShape,
+                   encodeInt64Values(admittedIds)},
+       NamedTensor{"expert_output_rows", TensorElementType::Float32,
+                   outputRowShape, std::move(remoteRowsPayload)}});
+    if (probeManifest) {
+      BOOST_REQUIRE_EQUAL(
+        static_cast<std::uint64_t>(returnBundle.payload.size()),
+        returnRawBytes);
+    }
+    BOOST_REQUIRE_LE(
+      static_cast<std::uint64_t>(returnBundle.payload.size()),
+      returnMaxBytes);
+    BOOST_REQUIRE_LE(expectedSegmentCount(returnBundle), returnMaxSegments);
+
+    const auto returnStarted = std::chrono::steady_clock::now();
+    remoteIo.publishOutput(sessionId, returnDirection.edge, returnBundle);
+    auto returnFetch = mainIo.prefetchInput(sessionId, returnDirection.edge);
+    const auto admittedReturn = awaitFetch(
+      returnFetch, "expert return round " + std::to_string(roundIndex));
+    const auto completedAt = std::chrono::steady_clock::now();
+    const auto returnWallMs =
+      std::chrono::duration<double, std::milli>(completedAt - returnStarted).count();
+    if (kernel) {
+      const auto handoffWallMs =
+        std::chrono::duration<double, std::milli>(completedAt - dispatchStarted).count();
+      std::cout << "NDNSF_MOE_PROBE_HANDOFF_WALL_MS " << handoffWallMs
+                << " mode=real-nfd round=" << roundIndex
+                << " rows=" << rowCount << std::endl;
+    }
+    std::cout << "NDNSF_MOE_PROBE_RETURN_WALL_MS " << returnWallMs
+              << " mode=" << (realTransport ? "real-nfd" : "synthetic")
+              << " round=" << roundIndex;
+    if (batchRows)
+      std::cout << " rows=" << rowCount;
+    std::cout << std::endl;
+
+    const auto returnTensors = decodeTensorBundle(admittedReturn.payload);
+    BOOST_REQUIRE_EQUAL(returnTensors.size(), 2U);
+    const auto& returnedIdsTensor =
+      findTensor(returnTensors, "expert_output_ids");
+    const auto& returnedRowsTensor =
+      findTensor(returnTensors, "expert_output_rows");
+    BOOST_REQUIRE(returnedIdsTensor.shape == idShape);
+    BOOST_REQUIRE(returnedRowsTensor.shape == outputRowShape);
+    const auto returnedIds = decodeInt64Tensor(returnedIdsTensor);
+    const auto returnedRows = decodeFloat32Tensor(returnedRowsTensor);
+    BOOST_REQUIRE(returnedIds == selectedExpertIds);
+
+    if (kernel) {
+      // The admitted return must preserve the exact CUDA result before any
+      // approximate numeric comparison.
+      BOOST_REQUIRE_MESSAGE(
+        returnedRows.size() == kernelCudaRows.size(),
+        "admitted return row count differs from the CUDA output size");
+      BOOST_REQUIRE_MESSAGE(allFinite(returnedRows),
+                            "admitted return rows are not finite");
+      BOOST_REQUIRE_MESSAGE(
+        std::memcmp(returnedRows.data(), kernelCudaRows.data(),
+                    returnedRows.size() * sizeof(float)) == 0,
+        "admitted return rows differ bitwise from the CUDA output");
+      for (std::size_t expertRow = 0; expertRow < rowCount * 2; ++expertRow) {
+        const auto offset = expertRow * static_cast<std::size_t>(width);
+        const auto relativeError = relativeRootMeanSquareError(
+          returnedRows, kernelCpuRows, offset,
+          static_cast<std::size_t>(width));
+        BOOST_REQUIRE_MESSAGE(
+          relativeError <= MOE_KERNEL_RELATIVE_RMS_LIMIT,
+          "remote expert row " << expertRow << " relative RMS "
+          << relativeError << " exceeds " << MOE_KERNEL_RELATIVE_RMS_LIMIT
+          << " in round " << roundIndex);
+      }
+    }
+    else {
+      // Literal outputs for the two toy experts at the first activation row.
+      // Each later input row adds its index, with the expected slopes below.
+      const std::vector<float> expertTwo{5, 8, 11, 14};
+      const std::vector<float> expertOne{3, 5, 7, 9};
+      std::vector<float> expectedRemoteRows;
+      expectedRemoteRows.reserve(rowCount * 2 * static_cast<std::size_t>(width));
+      for (std::size_t rowIndex = 0; rowIndex < rowCount; ++rowIndex) {
+        for (std::size_t expertIndex = 0; expertIndex < 2; ++expertIndex) {
+          const bool expertTwoFirst = rowIndex % 2 == 0;
+          const bool isExpertTwo = expertTwoFirst == (expertIndex == 0);
+          const auto& expected = isExpertTwo ? expertTwo : expertOne;
+          const float shift =
+            (isExpertTwo ? 3.0F : 2.0F) * static_cast<float>(rowIndex);
+          for (std::int64_t i = 0; i < width; ++i)
+            expectedRemoteRows.push_back(expected[i % expected.size()] + shift);
+        }
+      }
+      BOOST_REQUIRE(returnedRows == expectedRemoteRows);
+    }
+
+    // Keep the original reduction order while looking each remote expert row
+    // up by its per-row ID. Alternating rows therefore exercise both remote
+    // orders and expose any permutation or repeated row.
+    const std::vector<std::int64_t> routeOrder{2, 0, 1};
+    const std::vector<float> routeWeights{0.5F, 0.25F, 0.25F};
+    std::vector<float> admittedMix(activation.size(), 0.0F);
+    for (std::size_t rowIndex = 0; rowIndex < rowCount; ++rowIndex) {
+      const auto rowOffset = rowIndex * static_cast<std::size_t>(width);
+      const auto idOffset = rowIndex * 2;
+      const std::vector<float> rowActivation(
+        admittedActivation.begin() + rowOffset,
+        admittedActivation.begin() + rowOffset + width);
+      for (std::size_t position = 0; position < routeOrder.size(); ++position) {
+        const auto expertId = routeOrder[position];
+        std::vector<float> admittedRow;
+        if (expertId == 0) {
+          // Fixed local expert: the main Provider retains it beside attention/KV.
+          if (kernel) {
+            admittedRow.assign(
+              kernelLocalRows.begin() + rowOffset,
+              kernelLocalRows.begin() + rowOffset + width);
+          }
+          else {
+            admittedRow = toyExpertOutput(0, rowActivation);
+          }
+        }
+        else {
+          const auto rowIdsBegin = returnedIds.begin() + idOffset;
+          const auto rowIdsEnd = rowIdsBegin + 2;
+          const auto found = std::find(rowIdsBegin, rowIdsEnd, expertId);
+          BOOST_REQUIRE(found != rowIdsEnd);
+          const auto outputRow =
+            static_cast<std::size_t>(found - returnedIds.begin());
+          admittedRow.assign(
+            returnedRows.begin() + outputRow * static_cast<std::size_t>(width),
+            returnedRows.begin() +
+              (outputRow + 1) * static_cast<std::size_t>(width));
+        }
+        for (std::size_t index = 0; index < static_cast<std::size_t>(width);
+             ++index) {
+          admittedMix[rowOffset + index] +=
+            routeWeights[position] * admittedRow[index];
+        }
+      }
+    }
+    if (kernel) {
+      // Recompute the same weighted merge from the independent CPU rows.
+      std::vector<float> independentMix(activation.size(), 0.0F);
+      for (std::size_t rowIndex = 0; rowIndex < rowCount; ++rowIndex) {
+        const auto rowOffset = rowIndex * static_cast<std::size_t>(width);
+        const auto idOffset = rowIndex * 2;
+        for (std::size_t position = 0; position < routeOrder.size();
+             ++position) {
+          const auto expertId = routeOrder[position];
+          const float* cpuRow = nullptr;
+          if (expertId == 0) {
+            cpuRow = kernelLocalRows.data() + rowOffset;
+          }
+          else {
+            const auto rowIdsBegin = selectedExpertIds.begin() + idOffset;
+            const auto rowIdsEnd = rowIdsBegin + 2;
+            const auto found = std::find(rowIdsBegin, rowIdsEnd, expertId);
+            BOOST_REQUIRE(found != rowIdsEnd);
+            const auto cpuRowIndex = static_cast<std::size_t>(
+              found - selectedExpertIds.begin());
+            cpuRow = kernelCpuRows.data() +
+              cpuRowIndex * static_cast<std::size_t>(width);
+          }
+          for (std::size_t index = 0;
+               index < static_cast<std::size_t>(width); ++index) {
+            independentMix[rowOffset + index] +=
+              routeWeights[position] * cpuRow[index];
+          }
+        }
+      }
+      for (std::size_t rowIndex = 0; rowIndex < rowCount; ++rowIndex) {
+        const auto rowOffset = rowIndex * static_cast<std::size_t>(width);
+        const auto relativeError = relativeRootMeanSquareError(
+          admittedMix, independentMix, rowOffset,
+          static_cast<std::size_t>(width));
+        BOOST_REQUIRE_MESSAGE(
+          relativeError <= MOE_KERNEL_RELATIVE_RMS_LIMIT,
+          "weighted merge row " << rowIndex << " relative RMS "
+          << relativeError << " exceeds " << MOE_KERNEL_RELATIVE_RMS_LIMIT
+          << " in round " << roundIndex);
+      }
+    }
+    else {
+      const std::vector<float> firstExpectedMix{3.5F, 5.75F, 8.0F, 10.25F};
+      std::vector<float> expectedMix;
+      expectedMix.reserve(activation.size());
+      for (std::size_t rowIndex = 0; rowIndex < rowCount; ++rowIndex) {
+        const float shift = 2.25F * static_cast<float>(rowIndex);
+        for (std::int64_t i = 0; i < width; ++i) {
+          expectedMix.push_back(
+            firstExpectedMix[i % firstExpectedMix.size()] + shift);
+        }
+      }
+      BOOST_CHECK(admittedMix == expectedMix);
+    }
+
+    const auto expectedRoundDispatchData =
+      checkWire(dispatchProbe, dispatchDirection.endpoint, dispatchBundle,
+                mainProvider.getSigningCertificateName(),
+                "dispatch round " + std::to_string(roundIndex));
+    const auto expectedRoundReturnData =
+      checkWire(returnProbe, returnDirection.endpoint, returnBundle,
+                remoteProvider.getSigningCertificateName(),
+                "return round " + std::to_string(roundIndex));
+    expectedDispatchData += expectedRoundDispatchData;
+    expectedReturnData += expectedRoundReturnData;
+
+    const auto dispatchSnapshot = dispatchProbe.snapshot();
+    const auto returnSnapshot = returnProbe.snapshot();
+    overallDispatchData += dispatchSnapshot.data.size();
+    overallReturnData += returnSnapshot.data.size();
+    overallDispatchInterests += dispatchSnapshot.interests.size();
+    overallReturnInterests += returnSnapshot.interests.size();
+    if (realTransport) {
+      // The synthetic direct bridge is not installed in this mode. Every exact
+      // Data admitted by the consumer must therefore have come back through its
+      // real NFD face, and both Producer registrations must have succeeded.
+      BOOST_CHECK_EQUAL(dispatchDataFromNfd, expectedRoundDispatchData);
+      BOOST_CHECK_EQUAL(returnDataFromNfd, expectedRoundReturnData);
+      overallDispatchDataFromNfd += dispatchDataFromNfd;
+      overallReturnDataFromNfd += returnDataFromNfd;
+    }
+  }
+
+  if (kernel) {
+    BOOST_TEST_MESSAGE(
+      "T012 sparse-expert cuda correctness rounds="
+        << roundCount << " rows=" << rowCount
+        << " expert-rows=" << rowCount * 2 << " bitwise=verified"
+        << " oracle-rms<=" << MOE_KERNEL_RELATIVE_RMS_LIMIT
+        << " merge-rms<=" << MOE_KERNEL_RELATIVE_RMS_LIMIT);
+  }
+
+  BOOST_CHECK_EQUAL(overallDispatchData, expectedDispatchData);
+  BOOST_CHECK_EQUAL(overallReturnData, expectedReturnData);
+  BOOST_CHECK_GE(overallDispatchInterests, expectedDispatchData);
+  BOOST_CHECK_LE(overallDispatchInterests, 2 * expectedDispatchData);
+  BOOST_CHECK_GE(overallReturnInterests, expectedReturnData);
+  BOOST_CHECK_LE(overallReturnInterests, 2 * expectedReturnData);
+  if (realTransport) {
+    BOOST_CHECK_EQUAL(overallDispatchDataFromNfd, overallDispatchData);
+    BOOST_CHECK_EQUAL(overallReturnDataFromNfd, overallReturnData);
+  }
+  BOOST_TEST_MESSAGE("T012 sparse-expert overall "
+                     << (relayMode ? "relay dispatches=" : "rounds=")
+                     << (relayMode ? relayCompleted : roundCount)
+                     << " dispatch Data=" << overallDispatchData
+                     << " return Data=" << overallReturnData
+                     << (batchRows
+                           ? std::string(" rows=") + std::to_string(rowCount)
+                           : std::string()));
+}
+
+// The selection policy receives all authenticated ACK candidates and emits
+// only the two planner-chosen roles. Each opaque assignment is the exact
+// single-Provider GroupCapabilityV1 projection, never the sealer's full map.
+class SparseExpertProjectionSelection final : public ParticipantSelectionPolicy
+{
+public:
+  SparseExpertProjectionSelection(std::map<std::string, ndn::Name> roleProviders,
+                                  GroupCapabilityV1 capability)
+    : m_roleProviders(std::move(roleProviders))
+    , m_capability(std::move(capability))
+  {
+  }
+
+  std::vector<SelectedParticipant>
+  select(const std::vector<AckCandidate>& candidates,
+         const std::vector<CollaborationRoleSpec>& roles) const override
+  {
+    if (candidates.size() != 3 || roles.size() != 2)
+      return {};
+    std::set<std::string> positiveProviders;
+    for (const auto& candidate : candidates) {
+      if (candidate.ack.getStatus())
+        positiveProviders.insert(candidate.providerName.toUri());
+    }
+    if (positiveProviders.size() != 3)
+      return {};
+
+    std::vector<SelectedParticipant> selected;
+    selected.reserve(roles.size());
+    std::set<std::string> usedProviders;
+    for (const auto& role : roles) {
+      const auto provider = m_roleProviders.find(role.role);
+      if (provider == m_roleProviders.end())
+        return {};
+      const auto candidate = std::find_if(
+        candidates.begin(), candidates.end(),
+        [&role, &provider] (const AckCandidate& value) {
+          return value.providerName == provider->second &&
+                 value.serviceName == role.service && value.ack.getStatus();
+        });
+      if (candidate == candidates.end())
+        return {};
+      if (!usedProviders.insert(candidate->providerName.toUri()).second)
+        return {};
+      try {
+        const auto projection =
+          m_capability.projectForProvider(candidate->providerName.toUri());
+        if (projection.wrappedEpochKeyByProvider.size() != 1)
+          return {};
+        const auto encoded =
+          ProviderGroupCoordinator::encodeCapability(projection);
+        selected.push_back(SelectedParticipant{
+          role.role, role.service, candidate->providerName,
+          role.requiredArtifact, false, 0,
+          ndn::Buffer(encoded.begin(), encoded.end()), *candidate, {}});
+      }
+      catch (const std::exception&) {
+        return {};
+      }
+    }
+    return selected;
+  }
+
+private:
+  std::map<std::string, ndn::Name> m_roleProviders;
+  GroupCapabilityV1 m_capability;
+};
+
+std::string
+sparseExpertDigest(char value)
+{
+  return std::string("sha256:") + std::string(64, value);
+}
+
+struct SparseExpertDirections
+{
+  MoeTransportDirection dispatch;
+  MoeTransportDirection returned;
+};
+
+SparseExpertDirections
+makeSparseExpertDirections(const GroupCapabilityV1& capability,
+                           const ndn::Name& mainProvider,
+                           const ndn::Name& remoteProvider,
+                           const ndn::Name& requester,
+                           const ndn::Name& requestId,
+                           const std::string& planDigest,
+                           const std::string& groupId,
+                           std::uint64_t epoch,
+                           const GroupOperationV1& dispatchOperation,
+                           const GroupOperationV1& returnOperation)
+{
+  SparseExpertDirections directions;
+  directions.dispatch = makeMoeTransportDirection(
+    mainProvider, requester, requestId.toUri(), planDigest, groupId, epoch,
+    dispatchOperation, "main", 0, "remote", "expert_dispatch",
+    sparseExpertDigest('4'), sparseExpertDigest('2'), sparseExpertDigest('3'),
+    sparseExpertDigest('6'), {"selected_expert_ids", "shared_activation"},
+    capability, std::nullopt);
+  directions.returned = makeMoeTransportDirection(
+    remoteProvider, requester, requestId.toUri(), planDigest, groupId, epoch,
+    returnOperation, "remote", 1, "main", "expert_return",
+    sparseExpertDigest('5'), sparseExpertDigest('3'), sparseExpertDigest('2'),
+    sparseExpertDigest('7'), {"expert_output_ids", "expert_output_rows"},
+    capability, std::nullopt);
+  return directions;
+}
+
+struct SparseExpertDispatchState
+{
+  std::mutex mutex;
+  std::mutex keyChainMutex;
+  std::atomic<size_t> ackCalls[3]{};
+  std::atomic<size_t> handlerCalls[3]{};
+  std::atomic<size_t> dispatchPublishes{0};
+  std::atomic<size_t> returnPublishes{0};
+  std::atomic<size_t> ackCandidates{0};
+  std::atomic<size_t> positiveAcks{0};
+  std::atomic<bool> ackClosed{false};
+  std::atomic<bool> planCommitted{false};
+  std::atomic<bool> responseReceived{false};
+  std::atomic<bool> responseStatus{false};
+  std::atomic<bool> timedOut{false};
+  std::atomic<bool> failed{false};
+  std::atomic<bool> mainFinished{false};
+  std::atomic<bool> remoteFinished{false};
+  std::string error;
+  std::vector<ndn::Name> ackProviders;
+  ndn::Buffer responsePayload;
+  std::vector<std::int64_t> dispatchIdShape;
+  std::vector<std::int64_t> dispatchActivationShape;
+  std::vector<std::int64_t> returnIdShape;
+  std::vector<std::int64_t> returnRowsShape;
+  TensorElementType dispatchIdType = TensorElementType::UInt8;
+  TensorElementType dispatchActivationType = TensorElementType::UInt8;
+  TensorElementType returnIdType = TensorElementType::UInt8;
+  TensorElementType returnRowsType = TensorElementType::UInt8;
+  std::vector<std::int64_t> dispatchIds;
+  std::vector<float> dispatchActivation;
+  std::vector<std::int64_t> returnIds;
+  std::vector<float> returnRows;
+  std::size_t mainProjectionEnvelopes = 0;
+  std::size_t remoteProjectionEnvelopes = 0;
+  std::string mainCapabilityDigest;
+  std::string remoteCapabilityDigest;
+};
+
+// T012 production-ingress case: three real Provider SVS handlers return
+// authorized ACKs; CommitCollaborationPlan selects main and remote; each
+// opaque assignment carries only that Provider's capability projection. The
+// selected handlers then publish/prefetch the toy expert dispatch/return over
+// the default DummyFaces link, and the requester receives the merged payload.
+BOOST_AUTO_TEST_CASE(SelectedProvidersExecuteSparseExpertDispatch)
+{
+  auto state = std::make_shared<SparseExpertDispatchState>();
+  ndn_service_framework::test::BootstrapProfile profile;
+  profile.providerCount = 3;
+  profile.serviceName = ndn::Name("/Inference/Spec282SparseExpert");
+  profile.providerRoles = {"main", "remote"};
+  profile.validateSvsPackets = true;
+  profile.useProductionSvsTransportOptions = true;
+  ndn_service_framework::test::NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() ==
+                ndn_service_framework::test::EnvironmentStatus::Ready);
+
+  const auto serviceName = profile.serviceName;
+  // The fixture's trusted controller status binds the service to its NAC
+  // public parameters before the validated production ingress is initialized.
+  PolicyStatusData policy;
+  const auto nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+    std::chrono::system_clock::now().time_since_epoch()).count());
+  policy.setServiceName(serviceName);
+  policy.setControllerVersion(ControllerVersion{nowMs, 1});
+  policy.setValidity(nowMs - 1000, nowMs + 120000);
+  policy.setPolicyDigest(sparseExpertDigest('a'));
+  const auto controller = environment.createTestIdentityCertificate(
+    ndn::Name(profile.groupPrefix).append("controller"));
+  policy.setControllerCertificate(controller.getName());
+  policy.setAbePublicParametersName(environment.attributeAuthorityPublicParametersName());
+  policy.setAbePublicParametersDigest(environment.attributeAuthorityPublicParametersDigest());
+  BOOST_REQUIRE(environment.user().installControllerStatus(policy));
+  for (std::size_t index = 0; index < environment.providerCount(); ++index)
+    BOOST_REQUIRE(environment.provider(index).installControllerStatus(policy));
+  const auto requester = profile.userIdentity;
+  const auto mainProviderName = environment.provider(0).getName();
+  const auto remoteProviderName = environment.provider(1).getName();
+  const auto unselectedProviderName = environment.provider(2).getName();
+  const ndn::Name requestId("/spec282/sparse-expert-dispatch");
+  const std::string requestIdUri = requestId.toUri();
+  const std::string groupId = "spec282-sparse-expert";
+  const std::string sessionId = requestIdUri;
+  const std::string planDigest = sparseExpertDigest('1');
+  const std::uint64_t epoch = 11;
+
+  const std::vector<std::int64_t> selectedExpertIds{2, 1};
+  const std::vector<float> activation{1.0F, 2.0F, 3.0F, 4.0F};
+  const std::vector<std::int64_t> idShape{2};
+  const std::vector<std::int64_t> activationShape{1, 4};
+  const std::vector<std::int64_t> outputRowsShape{2, 4};
+
+  GroupOperationV1 dispatchOperation;
+  dispatchOperation.operationIndex = 0;
+  dispatchOperation.kind = "EXPERT_DISPATCH";
+  dispatchOperation.producerRanks = {"0"};
+  dispatchOperation.consumerRanks = {"1"};
+  dispatchOperation.tensorLayoutDigest = sparseExpertDigest('2');
+  dispatchOperation.maxBytes = 64U * 1024U;
+  dispatchOperation.maxSegments = 8;
+
+  GroupOperationV1 returnOperation;
+  returnOperation.operationIndex = 1;
+  returnOperation.kind = "EXPERT_RETURN";
+  returnOperation.producerRanks = {"1"};
+  returnOperation.consumerRanks = {"0"};
+  returnOperation.tensorLayoutDigest = sparseExpertDigest('3');
+  returnOperation.maxBytes = 64U * 1024U;
+  returnOperation.maxSegments = 8;
+
+  // The sealer owns both Provider envelopes only long enough to create and
+  // sign the capability. Providers never receive this full object.
+  ProviderGroupCoordinatorOptions sealerOptions;
+  sealerOptions.wrapEpochKey = [&] (const std::string& provider,
+                                    const ProviderGroupBytes& epochKey) {
+    ndn::Name keyName;
+    if (provider == mainProviderName.toUri())
+      keyName = environment.provider(0).getSigningKeyName();
+    else if (provider == remoteProviderName.toUri())
+      keyName = environment.provider(1).getSigningKeyName();
+    else
+      throw std::invalid_argument("unexpected capability member Provider");
+    const auto publicKey = environment.keyChain().getPib()
+      .getIdentity(keyName.getPrefix(-2)).getKey(keyName).getPublicKey();
+    const auto wrapped = ndn_service_framework::wrapSelectionGatedInputKey(
+      ndn::Buffer(epochKey.begin(), epochKey.end()), publicKey);
+    return ProviderGroupBytes(wrapped.begin(), wrapped.end());
+  };
+  ProviderGroupCoordinator sealer(std::move(sealerOptions));
+  const auto capability = sealer.createCapability(
+    requestIdUri, "1", planDigest, groupId, epoch,
+    {{mainProviderName.toUri(), 0, sparseExpertDigest('8'),
+      mainProviderName.toUri()},
+     {remoteProviderName.toUri(), 1, sparseExpertDigest('9'),
+      remoteProviderName.toUri()}},
+    {dispatchOperation, returnOperation}, 1U << 20, 10000, 60000);
+  BOOST_REQUIRE_EQUAL(capability.operationCount(), 2U);
+  BOOST_REQUIRE_EQUAL(capability.wrappedEpochKeyByProvider.size(), 2U);
+  const auto mainProjection =
+    capability.projectForProvider(mainProviderName.toUri());
+  const auto remoteProjection =
+    capability.projectForProvider(remoteProviderName.toUri());
+  BOOST_CHECK_EQUAL(mainProjection.wrappedEpochKeyByProvider.size(), 1U);
+  BOOST_CHECK_EQUAL(remoteProjection.wrappedEpochKeyByProvider.size(), 1U);
+  BOOST_CHECK_EQUAL(mainProjection.capabilityDigest,
+                    remoteProjection.capabilityDigest);
+
+  const auto expectedDirections = makeSparseExpertDirections(
+    capability, mainProviderName, remoteProviderName, requester, requestId,
+    planDigest, groupId, epoch, dispatchOperation, returnOperation);
+  const ndn::Name dispatchPrefix(expectedDirections.dispatch.edge.plannedDataName);
+  const ndn::Name returnPrefix(expectedDirections.returned.edge.plannedDataName);
+  std::atomic<std::size_t> dispatchInterests{0}, returnInterests{0};
+  ndn::signal::ScopedConnection observeDispatch(environment.providerFace(1).onSendInterest.connect(
+    [&](const ndn::Interest& interest) {
+      if (dispatchPrefix.isPrefixOf(interest.getName()))
+        ++dispatchInterests;
+    }));
+  ndn::signal::ScopedConnection observeReturn(environment.providerFace(0).onSendInterest.connect(
+    [&](const ndn::Interest& interest) {
+      if (returnPrefix.isPrefixOf(interest.getName()))
+        ++returnInterests;
+    }));
+
+  std::map<std::string, ndn::Name> certificateByProvider;
+  certificateByProvider.emplace(mainProviderName.toUri(),
+    environment.provider(0).getSigningCertificateName());
+  certificateByProvider.emplace(remoteProviderName.toUri(),
+    environment.provider(1).getSigningCertificateName());
+
+  const auto recordError = [state] (std::string message) {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (state->error.empty())
+      state->error = std::move(message);
+    state->failed.store(true);
+  };
+
+  const auto decodeInt64 = [] (const NamedTensor& tensor) {
+    if (tensor.elementType != TensorElementType::Int64 ||
+        tensor.payload.size() % sizeof(std::int64_t) != 0)
+      throw std::runtime_error("invalid Int64 tensor");
+    std::vector<std::int64_t> values(
+      tensor.payload.size() / sizeof(std::int64_t));
+    if (!values.empty())
+      std::memcpy(values.data(), tensor.payload.data(), tensor.payload.size());
+    return values;
+  };
+  const auto decodeFloat32 = [] (const NamedTensor& tensor) {
+    if (tensor.elementType != TensorElementType::Float32 ||
+        tensor.payload.size() % sizeof(float) != 0)
+      throw std::runtime_error("invalid Float32 tensor");
+    std::vector<float> values(tensor.payload.size() / sizeof(float));
+    if (!values.empty())
+      std::memcpy(values.data(), tensor.payload.data(), tensor.payload.size());
+    return values;
+  };
+
+  ndn::KeyChain* const keyChain = &environment.keyChain();
+  const auto installProjection =
+    [state, keyChain, requestIdUri, expectedService = serviceName,
+     expectedRequester = requester, planDigest, groupId, epoch,
+     certificateByProvider, mainProviderName, remoteProviderName] (
+      ServiceProvider::CollaborationContext& context,
+      const std::string& expectedRole,
+      const ndn::Name& expectedProvider,
+      std::uint64_t expectedRank) {
+    if (context.sessionId() != requestIdUri)
+      throw std::runtime_error("collaboration session differs from request");
+    if (context.requesterName() != expectedRequester)
+      throw std::runtime_error("collaboration requester differs from User");
+    if (context.assignment().service != expectedService)
+      throw std::runtime_error("collaboration service differs from plan");
+    if (context.assignment().role != expectedRole)
+      throw std::runtime_error("collaboration role differs from selected role");
+    if (context.localProvider() != expectedProvider)
+      throw std::runtime_error("collaboration handler ran on the wrong Provider");
+    if (context.assignment().selectionDigest.empty())
+      throw std::runtime_error("collaboration selection digest is empty");
+    if (!context.hasCurrentWorkAuthority())
+      throw std::runtime_error("collaboration context lost current work authority");
+    const auto& assignments = context.assignment().roleProviders;
+    const auto main = assignments.find("main");
+    const auto remote = assignments.find("remote");
+    if (assignments.size() != 2 ||
+        main == assignments.end() || main->second != mainProviderName ||
+        remote == assignments.end() || remote->second != remoteProviderName)
+      throw std::runtime_error("selected collaboration has the wrong role mapping");
+
+    const auto& payload = context.assignment().assignmentPayload;
+    if (payload.empty())
+      throw std::runtime_error("selected participant carried no capability bytes");
+    const ProviderGroupBytes encoded(payload.begin(), payload.end());
+    auto projection = ProviderGroupCoordinator::decodeCapability(encoded);
+    if (projection.requestId != requestIdUri ||
+        projection.planDigest != planDigest ||
+        projection.groupId != groupId || projection.epoch != epoch)
+      throw std::runtime_error("capability binding differs from the request");
+    const auto localUri = context.localProvider().toUri();
+    if (projection.wrappedEpochKeyByProvider.size() != 1 ||
+        projection.wrappedEpochKeyByProvider.count(localUri) != 1)
+      throw std::runtime_error("assignment is not this Provider's projection");
+
+    const auto certificate = certificateByProvider.find(localUri);
+    if (certificate == certificateByProvider.end())
+      throw std::runtime_error("no fixture certificate for local Provider");
+    ProviderGroupCoordinatorOptions options;
+    options.localProvider = localUri;
+    options.unwrapEpochKey = [state, keyChain, localUri,
+                              certificate = certificate->second] (
+      const std::string& recipient, const ProviderGroupBytes& wrapped) {
+      if (recipient != localUri)
+        throw std::runtime_error("epoch-key unwrap targets another Provider");
+      std::lock_guard<std::mutex> lock(state->keyChainMutex);
+      const auto key = ndn_service_framework::unwrapSelectionGatedInputKey(
+        ndn::Buffer(wrapped.begin(), wrapped.end()), certificate, *keyChain);
+      return ProviderGroupBytes(key.begin(), key.end());
+    };
+    auto coordinator =
+      std::make_shared<ProviderGroupCoordinator>(std::move(options));
+    coordinator->installCapability(std::move(projection), ProviderGroupBytes{},
+                                   true);
+    const auto member =
+      coordinator->findMemberBindingByProviderUri(localUri);
+    if (!member || std::string(member->rank) != std::to_string(expectedRank))
+      throw std::runtime_error("Provider rank differs from the selected role");
+    const auto& installed = coordinator->capability();
+    {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      if (expectedRole == "main") {
+        state->mainProjectionEnvelopes =
+          installed.wrappedEpochKeyByProvider.size();
+        state->mainCapabilityDigest = installed.capabilityDigest;
+      }
+      else {
+        state->remoteProjectionEnvelopes =
+          installed.wrappedEpochKeyByProvider.size();
+        state->remoteCapabilityDigest = installed.capabilityDigest;
+      }
+    }
+    return coordinator;
+  };
+
+  auto mainHandler =
+    [state, recordError, installProjection, selectedExpertIds, activation,
+     expectedMain = mainProviderName, expectedRemote = remoteProviderName,
+     sessionId, requester, requestId, planDigest, groupId, epoch,
+     dispatchOperation, returnOperation, idShape, activationShape,
+     outputRowsShape, decodeInt64, decodeFloat32] (
+      ServiceProvider::CollaborationContext& context,
+      const RequestMessage&) {
+    state->handlerCalls[0].fetch_add(1);
+    try {
+      auto coordinator =
+        installProjection(context, "main", expectedMain, 0);
+      const auto directions = makeSparseExpertDirections(
+        coordinator->capability(), expectedMain, expectedRemote, requester,
+        requestId, planDigest, groupId, epoch, dispatchOperation,
+        returnOperation);
+      NdnsfCollaborationDependencyIo io(
+        context, 10000, 7000, 60000, coordinator, nullptr, 1);
+
+      std::vector<std::uint8_t> activationPayload;
+      appendFloat32(activationPayload, activation);
+      const TensorBundle dispatchBundle = makeEncodedTensorBundle(
+        directions.dispatch.endpoint.tensorId,
+        {NamedTensor{"selected_expert_ids", TensorElementType::Int64,
+                     idShape, encodeInt64Values(selectedExpertIds)},
+         NamedTensor{"shared_activation", TensorElementType::Float32,
+                     activationShape, std::move(activationPayload)}});
+      io.publishOutput(sessionId, directions.dispatch.edge, dispatchBundle);
+      state->dispatchPublishes.fetch_add(1);
+
+      auto returnFuture =
+        io.prefetchInput(sessionId, directions.returned.edge);
+      if (returnFuture.wait_for(std::chrono::seconds(15)) !=
+          std::future_status::ready)
+        throw std::runtime_error("expert return fetch did not complete");
+      const auto returnedBundle = returnFuture.get();
+      const auto returnedTensors = decodeTensorBundle(returnedBundle.payload);
+      if (returnedTensors.size() != 2U)
+        throw std::runtime_error("expert return tensor count mismatch");
+      const auto& returnedIdsTensor =
+        findTensor(returnedTensors, "expert_output_ids");
+      const auto& returnedRowsTensor =
+        findTensor(returnedTensors, "expert_output_rows");
+      if (returnedIdsTensor.elementType != TensorElementType::Int64 ||
+          returnedIdsTensor.shape != idShape ||
+          returnedRowsTensor.elementType != TensorElementType::Float32 ||
+          returnedRowsTensor.shape != outputRowsShape)
+        throw std::runtime_error("expert return tensor shape or class mismatch");
+      const auto returnedIds = decodeInt64(returnedIdsTensor);
+      const auto returnedRows = decodeFloat32(returnedRowsTensor);
+      if (returnedIds != selectedExpertIds)
+        throw std::runtime_error("expert return IDs differ from dispatch IDs");
+      if (returnedRows.size() !=
+          selectedExpertIds.size() * activation.size())
+        throw std::runtime_error("expert return row width differs from input");
+      {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->returnIdShape = returnedIdsTensor.shape;
+        state->returnRowsShape = returnedRowsTensor.shape;
+        state->returnIdType = returnedIdsTensor.elementType;
+        state->returnRowsType = returnedRowsTensor.elementType;
+        state->returnIds = returnedIds;
+        state->returnRows = returnedRows;
+      }
+
+      const auto localRow = toyExpertOutput(0, activation);
+      const std::vector<std::int64_t> routeOrder{2, 0, 1};
+      const std::vector<float> routeWeights{0.5F, 0.25F, 0.25F};
+      std::vector<float> merged(activation.size(), 0.0F);
+      for (std::size_t position = 0; position < routeOrder.size();
+           ++position) {
+        const auto expertId = routeOrder[position];
+        std::vector<float> row;
+        if (expertId == 0)
+          row = localRow;
+        else {
+          const auto found = std::find(returnedIds.begin(),
+                                       returnedIds.end(), expertId);
+          if (found == returnedIds.end())
+            throw std::runtime_error("merged expert row is absent");
+          const auto rowIndex =
+            static_cast<std::size_t>(found - returnedIds.begin());
+          row.assign(returnedRows.begin() + rowIndex * activation.size(),
+                     returnedRows.begin() +
+                       (rowIndex + 1) * activation.size());
+        }
+        for (std::size_t index = 0; index < merged.size(); ++index)
+          merged[index] += routeWeights[position] * row[index];
+      }
+      if (!context.hasCurrentWorkAuthority())
+        throw std::runtime_error("main context lost authority before response");
+      std::vector<std::uint8_t> mergedPayload;
+      appendFloat32(mergedPayload, merged);
+      context.publishFinalResponse(
+        ndn::Buffer(mergedPayload.begin(), mergedPayload.end()));
+    }
+    catch (const std::exception& error) {
+      recordError(std::string("main handler failed: ") + error.what());
+    }
+    catch (...) {
+      recordError("main handler failed");
+    }
+    state->mainFinished.store(true);
+  };
+
+  auto remoteHandler =
+    [state, recordError, installProjection, selectedExpertIds, activation,
+     expectedMain = mainProviderName, expectedRemote = remoteProviderName,
+     sessionId, requester, requestId, planDigest, groupId, epoch,
+     dispatchOperation, returnOperation, idShape, activationShape,
+     outputRowsShape, decodeInt64, decodeFloat32] (
+      ServiceProvider::CollaborationContext& context,
+      const RequestMessage&) {
+    state->handlerCalls[1].fetch_add(1);
+    try {
+      auto coordinator =
+        installProjection(context, "remote", expectedRemote, 1);
+      const auto directions = makeSparseExpertDirections(
+        coordinator->capability(), expectedMain, expectedRemote, requester,
+        requestId, planDigest, groupId, epoch, dispatchOperation,
+        returnOperation);
+      NdnsfCollaborationDependencyIo io(
+        context, 10000, 7000, 60000, coordinator, nullptr, 1);
+
+      auto dispatchFuture =
+        io.prefetchInput(sessionId, directions.dispatch.edge);
+      if (dispatchFuture.wait_for(std::chrono::seconds(15)) !=
+          std::future_status::ready)
+        throw std::runtime_error("expert dispatch fetch did not complete");
+      const auto dispatchBundle = dispatchFuture.get();
+      const auto dispatchTensors = decodeTensorBundle(dispatchBundle.payload);
+      if (dispatchTensors.size() != 2U)
+        throw std::runtime_error("expert dispatch tensor count mismatch");
+      const auto& idsTensor =
+        findTensor(dispatchTensors, "selected_expert_ids");
+      const auto& activationTensor =
+        findTensor(dispatchTensors, "shared_activation");
+      if (idsTensor.elementType != TensorElementType::Int64 ||
+          idsTensor.shape != idShape ||
+          activationTensor.elementType != TensorElementType::Float32 ||
+          activationTensor.shape != activationShape)
+        throw std::runtime_error(
+          "expert dispatch tensor shape or class mismatch");
+      const auto admittedIds = decodeInt64(idsTensor);
+      const auto admittedActivation = decodeFloat32(activationTensor);
+      if (admittedIds != selectedExpertIds || admittedActivation != activation)
+        throw std::runtime_error("expert dispatch payload changed in transit");
+      {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->dispatchIdShape = idsTensor.shape;
+        state->dispatchActivationShape = activationTensor.shape;
+        state->dispatchIdType = idsTensor.elementType;
+        state->dispatchActivationType = activationTensor.elementType;
+        state->dispatchIds = admittedIds;
+        state->dispatchActivation = admittedActivation;
+      }
+
+      std::vector<std::uint8_t> rowsPayload;
+      for (const auto expertId : admittedIds)
+        appendFloat32(rowsPayload,
+                      toyExpertOutput(expertId, admittedActivation));
+      const TensorBundle returnBundle = makeEncodedTensorBundle(
+        directions.returned.endpoint.tensorId,
+        {NamedTensor{"expert_output_ids", TensorElementType::Int64,
+                     idShape, encodeInt64Values(admittedIds)},
+         NamedTensor{"expert_output_rows", TensorElementType::Float32,
+                     outputRowsShape, std::move(rowsPayload)}});
+      if (!context.hasCurrentWorkAuthority())
+        throw std::runtime_error("remote context lost authority before return");
+      io.publishOutput(sessionId, directions.returned.edge, returnBundle);
+      state->returnPublishes.fetch_add(1);
+      if (!context.completeRole())
+        throw std::runtime_error("remote role completion was rejected");
+    }
+    catch (const std::exception& error) {
+      recordError(std::string("remote handler failed: ") + error.what());
+    }
+    catch (...) {
+      recordError("remote handler failed");
+    }
+    state->remoteFinished.store(true);
+  };
+
+  auto unselectedHandler =
+    [state, recordError] (ServiceProvider::CollaborationContext&,
+                          const RequestMessage&) {
+    state->handlerCalls[2].fetch_add(1);
+    recordError("unselected Provider collaboration handler was invoked");
+  };
+
+  std::vector<ServiceProvider::ServiceRegistration> registrations;
+  registrations.reserve(3);
+  for (std::size_t index = 0; index < 3; ++index) {
+    auto& provider = environment.provider(index);
+    provider.setUseTokens(false);
+    auto ackHandler = [state, index] (const RequestMessage&) {
+      state->ackCalls[index].fetch_add(1);
+      ServiceProvider::AckDecision decision;
+      decision.status = true;
+      decision.message = "sparse-expert-authorized";
+      return decision;
+    };
+    if (index == 0) {
+      registrations.push_back(provider.addScopedCollaborationHandler(
+        serviceName, {"main", "remote"}, ackHandler, mainHandler));
+    }
+    else if (index == 1) {
+      registrations.push_back(provider.addScopedCollaborationHandler(
+        serviceName, {"main", "remote"}, ackHandler, remoteHandler));
+    }
+    else {
+      registrations.push_back(provider.addScopedCollaborationHandler(
+        serviceName, {"main", "remote"}, ackHandler, unselectedHandler));
+    }
+  }
+  environment.user().setUseTokens(false);
+  environment.enableProductionIngressForTest();
+
+  CollaborationPlan plan;
+  const int ackCollectionMs = 1500;
+  const int timeoutMs = 30000;
+  plan.ackCollectionTimeMs = ackCollectionMs;
+  plan.timeoutMs = timeoutMs;
+  CollaborationRoleSpec mainRole;
+  mainRole.role = "main";
+  mainRole.service = serviceName;
+  mainRole.terminalResponseOwner = true;
+  CollaborationRoleSpec remoteRole;
+  remoteRole.role = "remote";
+  remoteRole.service = serviceName;
+  plan.roles = {std::move(mainRole), std::move(remoteRole)};
+  plan.participantSelector =
+    std::make_shared<SparseExpertProjectionSelection>(
+      std::map<std::string, ndn::Name>{{"main", mainProviderName},
+                                       {"remote", remoteProviderName}},
+      capability);
+
+  const std::string requestText = "sparse-expert-request";
+  ndn::Buffer requestPayload(
+    reinterpret_cast<const std::uint8_t*>(requestText.data()),
+    requestText.size());
+  const auto ackCoverage = [] (const std::vector<AckCandidate>& candidates) {
+    std::set<std::string> providers;
+    for (const auto& candidate : candidates) {
+      if (candidate.ack.getStatus())
+        providers.insert(candidate.providerName.toUri());
+    }
+    return providers.size() >= 3;
+  };
+  RequestCapabilities requestCapabilities;
+  requestCapabilities.setField("RequestScopedConfidentialityV1", "required");
+  bool staleClosureRejected = false;
+  const auto returnedRequestId = environment.user().BeginCollaboration(
+    serviceName, requestPayload, ackCollectionMs, timeoutMs,
+    [&, state, plan, recordError] (const CollaborationAckClosure& closure) {
+      state->ackClosed.store(true);
+      {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->ackProviders.clear();
+        std::size_t positive = 0;
+        for (const auto& candidate : closure.candidates) {
+          state->ackProviders.push_back(candidate.providerName);
+          if (candidate.ack.getStatus())
+            ++positive;
+        }
+        state->ackCandidates.store(closure.candidates.size());
+        state->positiveAcks.store(positive);
+      }
+      try {
+        if (closure.digest.empty())
+          throw std::runtime_error("ACK closure has no digest");
+        auto stale = closure.digest;
+        stale.back() = stale.back() == '0' ? '1' : '0';
+        try {
+          (void)environment.user().CommitCollaborationPlan(
+            closure.requestId, stale, plan);
+        }
+        catch (const std::invalid_argument& error) {
+          staleClosureRejected =
+            std::string(error.what()) == "collaboration ACK_CLOSED digest mismatch";
+        }
+        if (!staleClosureRejected ||
+            std::any_of(std::begin(state->handlerCalls), std::end(state->handlerCalls),
+                        [](const auto& calls) { return calls.load() != 0; }))
+          throw std::runtime_error("stale ACK closure admitted Provider work");
+        const bool committed = environment.user().CommitCollaborationPlan(
+          closure.requestId, closure.digest, plan);
+        state->planCommitted.store(committed);
+        if (!committed)
+          recordError("collaboration plan commit returned false");
+      }
+      catch (const std::exception& error) {
+        recordError(std::string("collaboration plan commit failed: ") +
+                    error.what());
+      }
+      catch (...) {
+        recordError("collaboration plan commit failed");
+      }
+    },
+    [state] (const ResponseMessage& response) {
+      const auto payload = response.getPayload();
+      std::lock_guard<std::mutex> lock(state->mutex);
+      state->responsePayload.assign(payload.begin(), payload.end());
+      state->responseStatus.store(response.getStatus());
+      if (!response.getStatus()) {
+        state->error = "Provider final response failed: " +
+                       response.getErrorInfo();
+        state->failed.store(true);
+      }
+      state->responseReceived.store(true);
+    },
+    [state] (const ndn::Name&) { state->timedOut.store(true); },
+    requestId, ackCoverage, requestCapabilities);
+  BOOST_REQUIRE_EQUAL(returnedRequestId, requestId);
+
+  const auto terminal = [state] {
+    return state->responseReceived.load() || state->timedOut.load() ||
+           state->failed.load();
+  };
+  const auto deadline =
+    std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  while (!terminal() && std::chrono::steady_clock::now() < deadline)
+    environment.pumpUntil(terminal);
+  const bool reachedTerminal = terminal();
+  const auto drainDeadline =
+    std::chrono::steady_clock::now() + std::chrono::seconds(15);
+  while ((!state->mainFinished.load() || !state->remoteFinished.load()) &&
+         std::chrono::steady_clock::now() < drainDeadline) {
+    environment.pumpUntil([state] {
+      return state->mainFinished.load() && state->remoteFinished.load();
+    });
+  }
+  BOOST_REQUIRE_MESSAGE(reachedTerminal,
+    "sparse expert collaboration did not reach a terminal state");
+  BOOST_REQUIRE_MESSAGE(state->error.empty(), state->error);
+  BOOST_REQUIRE(state->mainFinished.load());
+  BOOST_REQUIRE(state->remoteFinished.load());
+
+  BOOST_CHECK(!state->timedOut.load());
+  BOOST_REQUIRE(state->ackClosed.load());
+  BOOST_CHECK_EQUAL(state->ackCandidates.load(), 3U);
+  BOOST_CHECK_EQUAL(state->positiveAcks.load(), 3U);
+  std::set<ndn::Name> acknowledgedProviders(state->ackProviders.begin(),
+                                            state->ackProviders.end());
+  BOOST_CHECK_EQUAL(acknowledgedProviders.size(), 3U);
+  BOOST_CHECK(acknowledgedProviders.count(mainProviderName) == 1);
+  BOOST_CHECK(acknowledgedProviders.count(remoteProviderName) == 1);
+  BOOST_CHECK(acknowledgedProviders.count(unselectedProviderName) == 1);
+  BOOST_CHECK(state->planCommitted.load());
+  BOOST_CHECK(staleClosureRejected);
+
+  for (std::size_t index = 0; index < 3; ++index)
+    BOOST_CHECK_GE(state->ackCalls[index].load(), 1U);
+  BOOST_CHECK_EQUAL(state->handlerCalls[0].load(), 1U);
+  BOOST_CHECK_EQUAL(state->handlerCalls[1].load(), 1U);
+  BOOST_CHECK_EQUAL(state->handlerCalls[2].load(), 0U);
+  BOOST_CHECK_EQUAL(state->dispatchPublishes.load(), 1U);
+  BOOST_CHECK_EQUAL(state->returnPublishes.load(), 1U);
+  BOOST_CHECK_GT(dispatchInterests.load(), 0U);
+  BOOST_CHECK_GT(returnInterests.load(), 0U);
+  BOOST_CHECK_EQUAL(state->mainProjectionEnvelopes, 1U);
+  BOOST_CHECK_EQUAL(state->remoteProjectionEnvelopes, 1U);
+  BOOST_CHECK_EQUAL(state->mainCapabilityDigest,
+                    state->remoteCapabilityDigest);
+  BOOST_CHECK(!state->mainCapabilityDigest.empty());
+
+  BOOST_CHECK(state->dispatchIdType == TensorElementType::Int64);
+  BOOST_CHECK(state->dispatchIdShape == idShape);
+  BOOST_CHECK(state->dispatchActivationType == TensorElementType::Float32);
+  BOOST_CHECK(state->dispatchActivationShape == activationShape);
+  BOOST_CHECK(state->returnIdType == TensorElementType::Int64);
+  BOOST_CHECK(state->returnIdShape == idShape);
+  BOOST_CHECK(state->returnRowsType == TensorElementType::Float32);
+  BOOST_CHECK(state->returnRowsShape == outputRowsShape);
+  BOOST_CHECK(state->dispatchIds == selectedExpertIds);
+  BOOST_CHECK(state->dispatchActivation == activation);
+  BOOST_CHECK(state->returnIds == selectedExpertIds);
+
+  const std::vector<float> expectedRows{5, 8, 11, 14, 3, 5, 7, 9};
+  BOOST_CHECK(state->returnRows == expectedRows);
+
+  const std::vector<float> expectedMerged{3.5F, 5.75F, 8.0F, 10.25F};
+  std::vector<std::uint8_t> expectedPayload;
+  appendFloat32(expectedPayload, expectedMerged);
+
+  BOOST_REQUIRE(state->responseReceived.load());
+  BOOST_CHECK(state->responseStatus.load());
+  BOOST_CHECK(state->responsePayload ==
+              ndn::Buffer(expectedPayload.begin(), expectedPayload.end()));
+  BOOST_TEST_MESSAGE(
+    "T012 selected sparse expert ACKs=" << state->ackCandidates.load()
+      << " dispatch=" << state->dispatchPublishes.load()
+      << " return=" << state->returnPublishes.load()
+      << " handlers=" << state->handlerCalls[0].load() << "/"
+      << state->handlerCalls[1].load() << "/"
+      << state->handlerCalls[2].load());
+}
+
+namespace {
+
+constexpr std::size_t OPTIONAL_EXPERT_WIDTH = 2048;
+constexpr std::size_t OPTIONAL_EXPERT_SEGMENT_BYTES = 7000;
+constexpr std::uint64_t OPTIONAL_EXPERT_GROUP_BYTES = 1U << 20;
+constexpr char OPTIONAL_EXPERT_EVENT_SCOPE[] = "spec282-expert-event";
+const ndn::Name OPTIONAL_EXPERT_EVENT_ROOT("/spec282/ep");
+const ndn::Name OPTIONAL_EXPERT_WORK_TOPIC("/spec282/ep/work");
+const ndn::Name OPTIONAL_EXPERT_END_TOPIC("/spec282/ep/end");
+
+ndn::Buffer
+optionalEventPayload(std::uint8_t value)
+{
+  ndn::Buffer payload;
+  payload.push_back(value);
+  return payload;
+}
+
+std::string
+optionalExpertDigest(std::string_view hexSuffix)
+{
+  return std::string("sha256:") + std::string(62, '0') + std::string(hexSuffix);
+}
+
+enum class OptionalExpertMode { FIXED, VARIABLE, BOUNDED_MANIFEST };
+
+struct OptionalExpertPlan
+{
+  GroupOperationV1 oneDispatch;
+  GroupOperationV1 oneReturn;
+  GroupOperationV1 twoDispatch;
+  GroupOperationV1 twoReturn;
+  std::optional<TensorSegmentManifestGeometry> oneDispatchManifest;
+  std::optional<TensorSegmentManifestGeometry> oneReturnManifest;
+  std::optional<TensorSegmentManifestGeometry> twoDispatchManifest;
+  std::optional<TensorSegmentManifestGeometry> twoReturnManifest;
+};
+
+std::uint64_t
+optionalDispatchBytes(std::size_t rows)
+{
+  return tensorBundleEncodedSize({
+    {std::string("selected_expert_ids").size(), 2,
+     static_cast<std::uint64_t>(rows) * 2U * sizeof(std::int64_t)},
+    {std::string("shared_activation").size(), 2,
+     static_cast<std::uint64_t>(rows) * OPTIONAL_EXPERT_WIDTH * sizeof(float)}});
+}
+
+std::uint64_t
+optionalReturnBytes(std::size_t rows)
+{
+  return tensorBundleEncodedSize({
+    {std::string("expert_output_ids").size(), 2,
+     static_cast<std::uint64_t>(rows) * 2U * sizeof(std::int64_t)},
+    {std::string("expert_output_rows").size(), 3,
+     static_cast<std::uint64_t>(rows) * 2U * OPTIONAL_EXPERT_WIDTH *
+       sizeof(float)}});
+}
+
+std::uint32_t
+optionalSegmentCount(std::uint64_t bytes)
+{
+  return static_cast<std::uint32_t>(
+    1 + (bytes - 1) / OPTIONAL_EXPERT_SEGMENT_BYTES);
+}
+
+OptionalExpertPlan
+makeOptionalExpertPlan()
+{
+  OptionalExpertPlan plan;
+  plan.oneDispatch.operationIndex = 1;
+  plan.oneDispatch.kind = "EXPERT_DISPATCH_ONE";
+  plan.oneDispatch.producerRanks = {"0"};
+  plan.oneDispatch.consumerRanks = {"1"};
+  plan.oneDispatch.tensorLayoutDigest = sparseExpertDigest('f');
+  plan.oneDispatch.maxBytes = optionalDispatchBytes(1);
+  plan.oneDispatch.maxSegments =
+    optionalSegmentCount(plan.oneDispatch.maxBytes);
+
+  plan.oneReturn.operationIndex = 2;
+  plan.oneReturn.kind = "EXPERT_RETURN_ONE";
+  plan.oneReturn.producerRanks = {"1"};
+  plan.oneReturn.consumerRanks = {"0"};
+  plan.oneReturn.tensorLayoutDigest = optionalExpertDigest("04");
+  plan.oneReturn.maxBytes = optionalReturnBytes(1);
+  plan.oneReturn.maxSegments = optionalSegmentCount(plan.oneReturn.maxBytes);
+
+  plan.twoDispatch.operationIndex = 3;
+  plan.twoDispatch.kind = "EXPERT_DISPATCH_TWO";
+  plan.twoDispatch.producerRanks = {"0"};
+  plan.twoDispatch.consumerRanks = {"1"};
+  plan.twoDispatch.tensorLayoutDigest = optionalExpertDigest("08");
+  plan.twoDispatch.maxBytes = optionalDispatchBytes(2);
+  plan.twoDispatch.maxSegments =
+    optionalSegmentCount(plan.twoDispatch.maxBytes);
+
+  plan.twoReturn.operationIndex = 4;
+  plan.twoReturn.kind = "EXPERT_RETURN_TWO";
+  plan.twoReturn.producerRanks = {"1"};
+  plan.twoReturn.consumerRanks = {"0"};
+  plan.twoReturn.tensorLayoutDigest = optionalExpertDigest("0c");
+  plan.twoReturn.maxBytes = optionalReturnBytes(2);
+  plan.twoReturn.maxSegments = optionalSegmentCount(plan.twoReturn.maxBytes);
+
+  BOOST_REQUIRE_GE(plan.oneDispatch.maxSegments, 2U);
+  BOOST_REQUIRE_GE(plan.oneReturn.maxSegments, 2U);
+  BOOST_REQUIRE_GE(plan.twoDispatch.maxSegments, 2U);
+  BOOST_REQUIRE_GE(plan.twoReturn.maxSegments, 2U);
+  BOOST_REQUIRE_LE(plan.oneDispatch.maxBytes + plan.oneReturn.maxBytes,
+                   OPTIONAL_EXPERT_GROUP_BYTES);
+  BOOST_REQUIRE_LE(plan.twoDispatch.maxBytes + plan.twoReturn.maxBytes,
+                   OPTIONAL_EXPERT_GROUP_BYTES);
+  BOOST_REQUIRE_LE(plan.oneDispatch.maxSegments,
+                   SegmentManifestVerifier::MAX_SOURCE_PACKETS);
+  BOOST_REQUIRE_LE(plan.oneReturn.maxSegments,
+                   SegmentManifestVerifier::MAX_SOURCE_PACKETS);
+  BOOST_REQUIRE_LE(plan.twoDispatch.maxSegments,
+                   SegmentManifestVerifier::MAX_SOURCE_PACKETS);
+  BOOST_REQUIRE_LE(plan.twoReturn.maxSegments,
+                   SegmentManifestVerifier::MAX_SOURCE_PACKETS);
+
+  plan.oneDispatchManifest = TensorSegmentManifestGeometry{
+    static_cast<std::uint32_t>(plan.oneDispatch.maxSegments),
+    static_cast<std::uint32_t>(OPTIONAL_EXPERT_SEGMENT_BYTES)};
+  plan.oneReturnManifest = TensorSegmentManifestGeometry{
+    static_cast<std::uint32_t>(plan.oneReturn.maxSegments),
+    static_cast<std::uint32_t>(OPTIONAL_EXPERT_SEGMENT_BYTES)};
+  plan.twoDispatchManifest = TensorSegmentManifestGeometry{
+    static_cast<std::uint32_t>(plan.twoDispatch.maxSegments),
+    static_cast<std::uint32_t>(OPTIONAL_EXPERT_SEGMENT_BYTES)};
+  plan.twoReturnManifest = TensorSegmentManifestGeometry{
+    static_cast<std::uint32_t>(plan.twoReturn.maxSegments),
+    static_cast<std::uint32_t>(OPTIONAL_EXPERT_SEGMENT_BYTES)};
+  return plan;
+}
+
+struct OptionalExpertDirections
+{
+  MoeTransportDirection oneDispatch;
+  MoeTransportDirection oneReturn;
+  MoeTransportDirection twoDispatch;
+  MoeTransportDirection twoReturn;
+};
+
+OptionalExpertDirections
+makeOptionalExpertDirections(const GroupCapabilityV1& capability,
+                             const OptionalExpertPlan& plan,
+                             const ndn::Name& mainProvider,
+                             const ndn::Name& remoteProvider,
+                             const ndn::Name& requester,
+                             const ndn::Name& requestId,
+                             const std::string& planDigest,
+                             const std::string& groupId,
+                             std::uint64_t epoch,
+                             OptionalExpertMode mode)
+{
+  OptionalExpertDirections directions;
+  if (mode == OptionalExpertMode::FIXED) {
+    directions.oneDispatch = makeMoeTransportDirection(
+      mainProvider, requester, requestId.toUri(), planDigest, groupId, epoch,
+      plan.oneDispatch, "main", 0, "remote", "expert_dispatch_one",
+      sparseExpertDigest('e'), sparseExpertDigest('f'), optionalExpertDigest("01"),
+      optionalExpertDigest("02"), {"selected_expert_ids", "shared_activation"},
+      capability, plan.oneDispatchManifest);
+    directions.oneReturn = makeMoeTransportDirection(
+      remoteProvider, requester, requestId.toUri(), planDigest, groupId, epoch,
+      plan.oneReturn, "remote", 1, "main", "expert_return_one",
+      optionalExpertDigest("03"), optionalExpertDigest("04"), optionalExpertDigest("05"),
+      optionalExpertDigest("06"), {"expert_output_ids", "expert_output_rows"},
+      capability, plan.oneReturnManifest);
+  }
+  // Variable mode keeps one geometry-free pair bounded by the two-row limits
+  // and constructs no edge for the unused one-row operations. Bounded mode
+  // keeps the same pair but seals the two-row count as an upper bound and the
+  // chunk size, so the authenticated root supplies the actual count.
+  const auto boundedManifest = [mode] (
+      const std::optional<TensorSegmentManifestGeometry>& fixed)
+      -> std::optional<TensorSegmentManifestGeometry> {
+    if (mode == OptionalExpertMode::VARIABLE) return std::nullopt;
+    if (!fixed) throw std::logic_error("fixed geometry fixture is missing");
+    auto geometry = fixed;
+    if (mode == OptionalExpertMode::BOUNDED_MANIFEST)
+      geometry->discoverSourceSegments = true;
+    return geometry;
+  };
+  const std::optional<TensorSegmentManifestGeometry> twoDispatchManifest =
+    boundedManifest(plan.twoDispatchManifest);
+  const std::optional<TensorSegmentManifestGeometry> twoReturnManifest =
+    boundedManifest(plan.twoReturnManifest);
+  directions.twoDispatch = makeMoeTransportDirection(
+    mainProvider, requester, requestId.toUri(), planDigest, groupId, epoch,
+    plan.twoDispatch, "main", 0, "remote", "expert_dispatch_two",
+    optionalExpertDigest("07"), optionalExpertDigest("08"), optionalExpertDigest("09"),
+    optionalExpertDigest("0a"), {"selected_expert_ids", "shared_activation"},
+    capability, twoDispatchManifest);
+  directions.twoReturn = makeMoeTransportDirection(
+    remoteProvider, requester, requestId.toUri(), planDigest, groupId, epoch,
+    plan.twoReturn, "remote", 1, "main", "expert_return_two",
+    optionalExpertDigest("0b"), optionalExpertDigest("0c"), optionalExpertDigest("0d"),
+    optionalExpertDigest("0e"), {"expert_output_ids", "expert_output_rows"},
+    capability, twoReturnManifest);
+  return directions;
+}
+
+struct OptionalExpertState
+{
+  std::mutex mutex;
+  std::atomic<std::size_t> ackCalls[3]{};
+  std::atomic<std::size_t> handlerCalls[3]{};
+  std::atomic<std::size_t> dispatchPublishes{0};
+  std::atomic<std::size_t> returnPublishes{0};
+  // Test-only observations. Handler control flow never reads these counters.
+  std::atomic<std::size_t> workPublishes{0};
+  std::atomic<std::size_t> endPublishes{0};
+  std::atomic<std::size_t> workDeliveries{0};
+  std::atomic<std::size_t> endDeliveries{0};
+  std::atomic<std::uint64_t> workSequence{0};
+  std::atomic<std::uint64_t> endSequence{0};
+  std::atomic<std::int64_t> observedWorkRows{-1};
+  std::atomic<std::int64_t> observedEndCount{-1};
+  std::atomic<std::size_t> oneDispatchInterests{0};
+  std::atomic<std::size_t> twoDispatchInterests{0};
+  std::atomic<std::size_t> oneReturnInterests{0};
+  std::atomic<std::size_t> twoReturnInterests{0};
+  std::atomic<std::size_t> variableDispatchSegments{0};
+  std::atomic<std::size_t> variableReturnSegments{0};
+  std::set<ndn::Name> dispatchSourceInterests;
+  std::set<ndn::Name> returnSourceInterests;
+  std::atomic<std::size_t> ownershipChecks{0};
+  std::atomic<std::size_t> rankChecks{0};
+  std::atomic<std::size_t> routerRows{0};
+  std::atomic<std::size_t> ackCandidates{0};
+  std::atomic<std::size_t> positiveAcks{0};
+  std::atomic<bool> ackClosed{false};
+  std::atomic<bool> planCommitted{false};
+  std::atomic<bool> responseReceived{false};
+  std::atomic<bool> responseStatus{false};
+  std::atomic<bool> timedOut{false};
+  std::atomic<bool> failed{false};
+  std::atomic<bool> mainFinished{false};
+  std::atomic<bool> remoteFinished{false};
+  std::string error;
+  std::vector<ndn::Name> ackProviders;
+  std::set<ndn::Name> protectedWorkData;
+  std::set<ndn::Name> protectedEndData;
+  std::vector<std::int64_t> dispatchIdShape;
+  std::vector<std::int64_t> dispatchActivationShape;
+  std::vector<std::int64_t> returnIdShape;
+  std::vector<std::int64_t> returnRowsShape;
+  TensorElementType dispatchIdType = TensorElementType::UInt8;
+  TensorElementType dispatchActivationType = TensorElementType::UInt8;
+  TensorElementType returnIdType = TensorElementType::UInt8;
+  TensorElementType returnRowsType = TensorElementType::UInt8;
+  std::vector<std::int64_t> dispatchIds;
+  std::vector<float> dispatchActivation;
+  std::vector<std::int64_t> returnIds;
+  std::vector<float> returnRows;
+  std::vector<float> mergedRows;
+  ndn::Buffer responsePayload;
+  std::size_t mainProjectionEnvelopes = 0;
+  std::size_t remoteProjectionEnvelopes = 0;
+  std::string mainCapabilityDigest;
+  std::string remoteCapabilityDigest;
+};
+
+float
+optionalActivationValue(std::size_t row, std::size_t column)
+{
+  return static_cast<float>(row * 10 + column + 1);
+}
+
+std::vector<float>
+optionalActivationRows(std::size_t rows)
+{
+  std::vector<float> values(rows * OPTIONAL_EXPERT_WIDTH);
+  for (std::size_t row = 0; row < rows; ++row) {
+    for (std::size_t column = 0; column < OPTIONAL_EXPERT_WIDTH; ++column) {
+      values[row * OPTIONAL_EXPERT_WIDTH + column] =
+        optionalActivationValue(row, column);
+    }
+  }
+  return values;
+}
+
+std::vector<std::int64_t>
+optionalRoutedIds(std::size_t rows)
+{
+  if (rows == 1)
+    return {2, 1};
+  if (rows == 2)
+    return {2, 1, 1, 2};
+  return {};
+}
+
+// Literal numeric oracle: deliberately independent of toyExpertOutput().
+float
+optionalReferenceValue(std::int64_t expertId, std::size_t row, std::size_t column)
+{
+  constexpr std::array<float, 3> slopes{1.0F, 2.0F, 3.0F};
+  constexpr std::array<float, 3> offsets{0.0F, 1.0F, 2.0F};
+  return slopes.at(expertId) * (1.0F + column + 10.0F * row) + offsets.at(expertId);
+}
+
+std::vector<float>
+optionalLiteralExpertRows(std::int64_t expertId, std::size_t rows)
+{
+  std::vector<float> values(rows * OPTIONAL_EXPERT_WIDTH);
+  for (std::size_t row = 0; row < rows; ++row) {
+    for (std::size_t column = 0; column < OPTIONAL_EXPERT_WIDTH; ++column) {
+      values[row * OPTIONAL_EXPERT_WIDTH + column] =
+        optionalReferenceValue(expertId, row, column);
+    }
+  }
+  return values;
+}
+
+std::vector<float>
+optionalLiteralReturnRows(const std::vector<std::int64_t>& ids,
+                          std::size_t rows)
+{
+  std::vector<float> values;
+  values.reserve(rows * 2U * OPTIONAL_EXPERT_WIDTH);
+  for (std::size_t row = 0; row < rows; ++row) {
+    for (std::size_t slot = 0; slot < 2; ++slot) {
+      for (std::size_t column = 0; column < OPTIONAL_EXPERT_WIDTH; ++column)
+        values.push_back(optionalReferenceValue(ids[row * 2 + slot], row, column));
+    }
+  }
+  return values;
+}
+
+std::vector<float>
+optionalLiteralMergedRows(const std::vector<std::int64_t>& ids,
+                          std::size_t rows)
+{
+  std::vector<float> merged(rows * OPTIONAL_EXPERT_WIDTH, 0.0F);
+  for (std::size_t row = 0; row < rows; ++row) {
+    for (std::size_t column = 0; column < OPTIONAL_EXPERT_WIDTH; ++column) {
+      const auto first = optionalReferenceValue(ids[row * 2], row, column);
+      const auto local = optionalReferenceValue(0, row, column);
+      const auto second = optionalReferenceValue(ids[row * 2 + 1], row, column);
+      merged[row * OPTIONAL_EXPERT_WIDTH + column] =
+        0.5F * first + 0.25F * local + 0.25F * second;
+    }
+  }
+  return merged;
+}
+
+// Worker-thread-safe decoders: unlike the Boost.Require helpers above, these
+// throw ordinary exceptions so a handler records one explicit failure.
+std::vector<std::int64_t>
+decodeOptionalInt64Tensor(const NamedTensor& tensor)
+{
+  if (tensor.elementType != TensorElementType::Int64 ||
+      tensor.payload.size() % sizeof(std::int64_t) != 0)
+    throw std::runtime_error("invalid optional expert Int64 tensor");
+  std::vector<std::int64_t> values(tensor.payload.size() / sizeof(std::int64_t));
+  if (!values.empty())
+    std::memcpy(values.data(), tensor.payload.data(), tensor.payload.size());
+  return values;
+}
+
+std::vector<float>
+decodeOptionalFloat32Tensor(const NamedTensor& tensor)
+{
+  if (tensor.elementType != TensorElementType::Float32 ||
+      tensor.payload.size() % sizeof(float) != 0)
+    throw std::runtime_error("invalid optional expert Float32 tensor");
+  std::vector<float> values(tensor.payload.size() / sizeof(float));
+  if (!values.empty())
+    std::memcpy(values.data(), tensor.payload.data(), tensor.payload.size());
+  return values;
+}
+
+// Each invocation owns one request, one GroupCapabilityV1 and one pair of
+// selected Provider handlers. Positive sparse-work events travel only through
+// the selected collaboration scope: main publishes WORK with the row count
+// (1 or 2) only for a nonempty route, then one request-wide END with the
+// dispatch count (0 or 1) before the terminal Response. Fixed mode keeps both
+// sealed dispatch/return pairs with exact manifest geometry. Variable mode
+// admits only one geometry-free pair, bounded by the two-row limits, and
+// discovers each actual segment count from the signed manifest before the
+// first segment read. Bounded mode keeps that same pair but seals the two-row
+// source cap and chunk bytes, so the signed root supplies the actual count.
+void
+runOptionalExpertCase(std::size_t caseIndex, const std::string& label,
+                      const std::string& requestText,
+                      std::size_t expectedRows, OptionalExpertMode mode)
+{
+  auto state = std::make_shared<OptionalExpertState>();
+  ndn_service_framework::test::BootstrapProfile profile;
+  profile.providerCount = 3;
+  profile.serviceName = ndn::Name("/Inference/Spec282OptionalExpert");
+  profile.providerRoles = {"main", "remote"};
+  profile.validateSvsPackets = true;
+  profile.useProductionSvsTransportOptions = true;
+  ndn_service_framework::test::NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() ==
+                ndn_service_framework::test::EnvironmentStatus::Ready);
+
+  const auto serviceName = profile.serviceName;
+  PolicyStatusData policy;
+  const auto nowMs = static_cast<std::uint64_t>(
+    std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count());
+  policy.setServiceName(serviceName);
+  policy.setControllerVersion(ControllerVersion{nowMs, 1});
+  policy.setValidity(nowMs - 1000, nowMs + 120000);
+  policy.setPolicyDigest(sparseExpertDigest('a'));
+  const auto controller = environment.createTestIdentityCertificate(
+    ndn::Name(profile.groupPrefix).append("controller"));
+  policy.setControllerCertificate(controller.getName());
+  policy.setAbePublicParametersName(
+    environment.attributeAuthorityPublicParametersName());
+  policy.setAbePublicParametersDigest(
+    environment.attributeAuthorityPublicParametersDigest());
+  BOOST_REQUIRE(environment.user().installControllerStatus(policy));
+  for (std::size_t index = 0; index < environment.providerCount(); ++index)
+    BOOST_REQUIRE(environment.provider(index).installControllerStatus(policy));
+
+  const auto requester = profile.userIdentity;
+  const auto mainProviderName = environment.provider(0).getName();
+  const auto remoteProviderName = environment.provider(1).getName();
+  const auto unselectedProviderName = environment.provider(2).getName();
+  const ndn::Name requestId("/spec282/optional-expert/" + label);
+  const std::string requestIdUri = requestId.toUri();
+  const std::string groupId = "spec282-optional-expert-" + label;
+  const std::string planDigest =
+    sparseExpertDigest(static_cast<char>('1' + caseIndex));
+  const std::uint64_t epoch = 21 + caseIndex;
+  const auto plan = makeOptionalExpertPlan();
+
+  ProviderGroupCoordinatorOptions sealerOptions;
+  sealerOptions.wrapEpochKey = [&] (const std::string& provider,
+                                    const ProviderGroupBytes& epochKey) {
+    ndn::Name keyName;
+    if (provider == mainProviderName.toUri())
+      keyName = environment.provider(0).getSigningKeyName();
+    else if (provider == remoteProviderName.toUri())
+      keyName = environment.provider(1).getSigningKeyName();
+    else
+      throw std::invalid_argument("unexpected capability member Provider");
+    const auto publicKey = environment.keyChain().getPib()
+      .getIdentity(keyName.getPrefix(-2)).getKey(keyName).getPublicKey();
+    const auto wrapped = ndn_service_framework::wrapSelectionGatedInputKey(
+      ndn::Buffer(epochKey.begin(), epochKey.end()), publicKey);
+    return ProviderGroupBytes(wrapped.begin(), wrapped.end());
+  };
+  ProviderGroupCoordinator sealer(std::move(sealerOptions));
+  const std::vector<GroupOperationV1> admittedOperations =
+    mode != OptionalExpertMode::FIXED
+      ? std::vector<GroupOperationV1>{plan.twoDispatch, plan.twoReturn}
+      : std::vector<GroupOperationV1>{
+          plan.oneDispatch, plan.oneReturn, plan.twoDispatch, plan.twoReturn};
+  const auto capability = sealer.createCapability(
+    requestIdUri, "1", planDigest, groupId, epoch,
+    {{mainProviderName.toUri(), 0, sparseExpertDigest('8'),
+      mainProviderName.toUri()},
+     {remoteProviderName.toUri(), 1, sparseExpertDigest('9'),
+      remoteProviderName.toUri()}},
+    admittedOperations, OPTIONAL_EXPERT_GROUP_BYTES, 10000, 60000);
+  BOOST_REQUIRE_EQUAL(capability.operationCount(),
+                      mode == OptionalExpertMode::FIXED ? 4U : 2U);
+  BOOST_REQUIRE_EQUAL(capability.wrappedEpochKeyByProvider.size(), 2U);
+  BOOST_CHECK_EQUAL(capability.maxInflightBytes,
+                    OPTIONAL_EXPERT_GROUP_BYTES);
+  BOOST_CHECK_EQUAL(capability.noProgressMs, 10000U);
+  BOOST_CHECK_EQUAL(capability.hardDeadlineMs, 60000U);
+  const auto mainProjection =
+    capability.projectForProvider(mainProviderName.toUri());
+  const auto remoteProjection =
+    capability.projectForProvider(remoteProviderName.toUri());
+  BOOST_CHECK_EQUAL(mainProjection.wrappedEpochKeyByProvider.size(), 1U);
+  BOOST_CHECK_EQUAL(remoteProjection.wrappedEpochKeyByProvider.size(), 1U);
+  BOOST_CHECK_EQUAL(mainProjection.capabilityDigest,
+                    remoteProjection.capabilityDigest);
+
+  const auto directions = makeOptionalExpertDirections(
+    capability, plan, mainProviderName, remoteProviderName, requester,
+    requestId, planDigest, groupId, epoch, mode);
+  if (mode != OptionalExpertMode::FIXED) {
+    BOOST_REQUIRE_EQUAL(capability.operationCount(), 2U);
+    BOOST_REQUIRE_EQUAL(plan.twoDispatch.operationIndex, 3U);
+    BOOST_REQUIRE_EQUAL(plan.twoReturn.operationIndex, 4U);
+    const auto dispatchOperation = capability.operation(3);
+    const auto returnOperation = capability.operation(4);
+    BOOST_CHECK_EQUAL(dispatchOperation.kind, plan.twoDispatch.kind);
+    BOOST_CHECK_EQUAL(returnOperation.kind, plan.twoReturn.kind);
+    BOOST_CHECK_EQUAL(dispatchOperation.maxBytes, optionalDispatchBytes(2));
+    BOOST_CHECK_EQUAL(returnOperation.maxBytes, optionalReturnBytes(2));
+    BOOST_CHECK_EQUAL(dispatchOperation.maxSegments,
+                      optionalSegmentCount(optionalDispatchBytes(2)));
+    BOOST_CHECK_EQUAL(returnOperation.maxSegments,
+                      optionalSegmentCount(optionalReturnBytes(2)));
+    BOOST_CHECK(directions.oneDispatch.edge.plannedDataName.empty());
+    BOOST_CHECK(directions.oneReturn.edge.plannedDataName.empty());
+    BOOST_CHECK_EQUAL(directions.twoDispatch.edge.collectiveOperationIndex, 3U);
+    BOOST_CHECK_EQUAL(directions.twoReturn.edge.collectiveOperationIndex, 4U);
+    BOOST_CHECK_EQUAL(directions.twoDispatch.edge.requestId, requestIdUri);
+    BOOST_CHECK_EQUAL(directions.twoReturn.edge.requestId, requestIdUri);
+    BOOST_CHECK_EQUAL(directions.twoDispatch.edge.planDigest, planDigest);
+    BOOST_CHECK_EQUAL(directions.twoReturn.edge.planDigest, planDigest);
+    BOOST_CHECK_EQUAL(directions.twoDispatch.endpoint.tensorId,
+                      "expert_dispatch_two");
+    BOOST_CHECK_EQUAL(directions.twoReturn.endpoint.tensorId,
+                      "expert_return_two");
+    BOOST_CHECK(!directions.twoDispatch.edge.inlineFirstSegment);
+    BOOST_CHECK(!directions.twoReturn.edge.inlineFirstSegment);
+    if (mode == OptionalExpertMode::VARIABLE) {
+      BOOST_CHECK(!directions.twoDispatch.edge.segmentManifest.has_value());
+      BOOST_CHECK(!directions.twoReturn.edge.segmentManifest.has_value());
+    }
+    else {
+      BOOST_REQUIRE(directions.twoDispatch.edge.segmentManifest.has_value());
+      BOOST_REQUIRE(directions.twoReturn.edge.segmentManifest.has_value());
+      BOOST_CHECK(directions.twoDispatch.edge.segmentManifest
+                    ->discoverSourceSegments);
+      BOOST_CHECK(directions.twoReturn.edge.segmentManifest
+                    ->discoverSourceSegments);
+      BOOST_CHECK_EQUAL(directions.twoDispatch.edge.segmentManifest
+                          ->sourceSegments,
+                        plan.twoDispatch.maxSegments);
+      BOOST_CHECK_EQUAL(directions.twoReturn.edge.segmentManifest
+                          ->sourceSegments,
+                        plan.twoReturn.maxSegments);
+    }
+  }
+  else {
+    BOOST_CHECK(directions.oneDispatch.edge.plannedDataName !=
+                directions.twoDispatch.edge.plannedDataName);
+    BOOST_CHECK(directions.oneReturn.edge.plannedDataName !=
+                directions.twoReturn.edge.plannedDataName);
+    BOOST_CHECK_EQUAL(directions.oneDispatch.edge.collectiveOperationIndex, 1U);
+    BOOST_CHECK_EQUAL(directions.oneReturn.edge.collectiveOperationIndex, 2U);
+    BOOST_CHECK_EQUAL(directions.twoDispatch.edge.collectiveOperationIndex, 3U);
+    BOOST_CHECK_EQUAL(directions.twoReturn.edge.collectiveOperationIndex, 4U);
+    BOOST_CHECK_EQUAL(directions.oneDispatch.edge.requestId, requestIdUri);
+    BOOST_CHECK_EQUAL(directions.oneReturn.edge.requestId, requestIdUri);
+    BOOST_CHECK_EQUAL(directions.twoDispatch.edge.requestId, requestIdUri);
+    BOOST_CHECK_EQUAL(directions.twoReturn.edge.requestId, requestIdUri);
+    BOOST_CHECK_EQUAL(directions.oneDispatch.edge.planDigest, planDigest);
+    BOOST_CHECK_EQUAL(directions.oneReturn.edge.planDigest, planDigest);
+    BOOST_CHECK_EQUAL(directions.twoDispatch.edge.planDigest, planDigest);
+    BOOST_CHECK_EQUAL(directions.twoReturn.edge.planDigest, planDigest);
+    BOOST_REQUIRE(directions.oneDispatch.edge.segmentManifest.has_value());
+    BOOST_REQUIRE(directions.oneReturn.edge.segmentManifest.has_value());
+    BOOST_REQUIRE(directions.twoDispatch.edge.segmentManifest.has_value());
+    BOOST_REQUIRE(directions.twoReturn.edge.segmentManifest.has_value());
+  }
+
+  const ndn::Name oneDispatchPrefix(
+    directions.oneDispatch.edge.plannedDataName);
+  const ndn::Name twoDispatchPrefix(
+    directions.twoDispatch.edge.plannedDataName);
+  const ndn::Name oneReturnPrefix(directions.oneReturn.edge.plannedDataName);
+  const ndn::Name twoReturnPrefix(directions.twoReturn.edge.plannedDataName);
+  const auto noteSegment = [state] (const ndn::Name& name, bool dispatch) {
+    // Interest names may append the implicit digest; count the exact source
+    // name once, without letting a trailing digest hide the segment.
+    auto base = name;
+    if (!base.empty() && base.at(-1).isImplicitSha256Digest())
+      base = base.getPrefix(-1);
+    if (base.size() < 2 ||
+        base.get(-2) != ndn::name::Component("DATA") ||
+        !base.get(-1).isSegment())
+      return;
+    const auto count =
+      static_cast<std::size_t>(base.get(-1).toSegment() + 1);
+    std::lock_guard<std::mutex> lock(state->mutex);
+    auto& highest = dispatch ? state->variableDispatchSegments
+                             : state->variableReturnSegments;
+    auto& names = dispatch ? state->dispatchSourceInterests
+                           : state->returnSourceInterests;
+    names.insert(base);
+    auto observed = highest.load();
+    while (observed < count && !highest.compare_exchange_weak(observed, count)) {
+    }
+  };
+  ndn::signal::ScopedConnection observeDispatch(
+    environment.providerFace(1).onSendInterest.connect(
+      [state, oneDispatchPrefix, twoDispatchPrefix, noteSegment](
+        const ndn::Interest& interest) {
+        const auto& name = interest.getName();
+        if (!oneDispatchPrefix.empty() &&
+            oneDispatchPrefix.isPrefixOf(name)) {
+          state->oneDispatchInterests.fetch_add(1);
+        }
+        else if (twoDispatchPrefix.isPrefixOf(name)) {
+          state->twoDispatchInterests.fetch_add(1);
+          noteSegment(name, true);
+        }
+      }));
+  ndn::signal::ScopedConnection observeReturn(
+    environment.providerFace(0).onSendInterest.connect(
+      [state, oneReturnPrefix, twoReturnPrefix, noteSegment](
+        const ndn::Interest& interest) {
+        const auto& name = interest.getName();
+        if (!oneReturnPrefix.empty() && oneReturnPrefix.isPrefixOf(name)) {
+          state->oneReturnInterests.fetch_add(1);
+        }
+        else if (twoReturnPrefix.isPrefixOf(name)) {
+          state->twoReturnInterests.fetch_add(1);
+          noteSegment(name, false);
+        }
+      }));
+  ndn_service_framework::ServiceProviderTestAccess::setCollaborationPublicationInterceptor(
+    environment.provider(0),
+    [state, mainProviderName, requester, requestId] (const ndn::Name& name) {
+      const auto parsed = ndn_service_framework::parseCollaborationDataName(name, mainProviderName);
+      if (!parsed || parsed->requesterName != requester || parsed->requestId != requestId ||
+          parsed->keyScope != OPTIONAL_EXPERT_EVENT_SCOPE)
+        return true;
+      std::lock_guard<std::mutex> lock(state->mutex);
+      if (parsed->topic == OPTIONAL_EXPERT_WORK_TOPIC)
+        state->protectedWorkData.insert(name);
+      else if (parsed->topic == OPTIONAL_EXPERT_END_TOPIC)
+        state->protectedEndData.insert(name);
+      return true;
+    });
+
+  std::map<std::string, ndn::Name> certificateByProvider;
+  certificateByProvider.emplace(mainProviderName.toUri(),
+    environment.provider(0).getSigningCertificateName());
+  certificateByProvider.emplace(remoteProviderName.toUri(),
+    environment.provider(1).getSigningCertificateName());
+
+  const auto recordError = [state] (std::string message) {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (state->error.empty())
+      state->error = std::move(message);
+    state->failed.store(true);
+  };
+
+  ndn::KeyChain* const keyChain = &environment.keyChain();
+  const auto installProjection =
+    [state, keyChain, requestIdUri, serviceName, requester, planDigest,
+     groupId, epoch, certificateByProvider, mainProviderName,
+     remoteProviderName] (
+      ServiceProvider::CollaborationContext& context,
+      const std::string& expectedRole,
+      const ndn::Name& expectedProvider,
+      std::uint64_t expectedRank) {
+    if (context.sessionId() != requestIdUri)
+      throw std::runtime_error("collaboration session differs from request");
+    if (context.requesterName() != requester)
+      throw std::runtime_error("collaboration requester differs from User");
+    if (context.assignment().service != serviceName)
+      throw std::runtime_error("collaboration service differs from plan");
+    if (context.assignment().role != expectedRole)
+      throw std::runtime_error("collaboration role differs from selected role");
+    if (context.localProvider() != expectedProvider)
+      throw std::runtime_error("collaboration handler ran on the wrong Provider");
+    if (context.assignment().selectionDigest.empty())
+      throw std::runtime_error("collaboration selection digest is empty");
+    if (!context.hasCurrentWorkAuthority())
+      throw std::runtime_error("collaboration context lost current work authority");
+    const auto& assignments = context.assignment().roleProviders;
+    const auto main = assignments.find("main");
+    const auto remote = assignments.find("remote");
+    if (assignments.size() != 2 ||
+        main == assignments.end() || main->second != mainProviderName ||
+        remote == assignments.end() || remote->second != remoteProviderName)
+      throw std::runtime_error("selected collaboration has the wrong role mapping");
+
+    const auto& payload = context.assignment().assignmentPayload;
+    if (payload.empty())
+      throw std::runtime_error("selected participant carried no capability bytes");
+    const ProviderGroupBytes encoded(payload.begin(), payload.end());
+    auto projection = ProviderGroupCoordinator::decodeCapability(encoded);
+    if (projection.requestId != requestIdUri ||
+        projection.planDigest != planDigest ||
+        projection.groupId != groupId || projection.epoch != epoch)
+      throw std::runtime_error("capability binding differs from the request");
+    const auto localUri = context.localProvider().toUri();
+    if (projection.wrappedEpochKeyByProvider.size() != 1 ||
+        projection.wrappedEpochKeyByProvider.count(localUri) != 1)
+      throw std::runtime_error("assignment is not this Provider's projection");
+
+    const auto certificate = certificateByProvider.find(localUri);
+    if (certificate == certificateByProvider.end())
+      throw std::runtime_error("no fixture certificate for local Provider");
+    ProviderGroupCoordinatorOptions options;
+    options.localProvider = localUri;
+    options.unwrapEpochKey = [state, keyChain, localUri,
+                              certificate = certificate->second] (
+      const std::string& recipient, const ProviderGroupBytes& wrapped) {
+      if (recipient != localUri)
+        throw std::runtime_error("epoch-key unwrap targets another Provider");
+      std::lock_guard<std::mutex> lock(state->mutex);
+      const auto key = ndn_service_framework::unwrapSelectionGatedInputKey(
+        ndn::Buffer(wrapped.begin(), wrapped.end()), certificate, *keyChain);
+      return ProviderGroupBytes(key.begin(), key.end());
+    };
+    auto coordinator =
+      std::make_shared<ProviderGroupCoordinator>(std::move(options));
+    coordinator->installCapability(std::move(projection), ProviderGroupBytes{},
+                                   true);
+    const auto member =
+      coordinator->findMemberBindingByProviderUri(localUri);
+    if (!member || std::string(member->rank) != std::to_string(expectedRank))
+      throw std::runtime_error("Provider rank differs from the selected role");
+    state->rankChecks.fetch_add(1);
+    const auto& installed = coordinator->capability();
+    {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      if (expectedRole == "main") {
+        state->mainProjectionEnvelopes =
+          installed.wrappedEpochKeyByProvider.size();
+        state->mainCapabilityDigest = installed.capabilityDigest;
+      }
+      else {
+        state->remoteProjectionEnvelopes =
+          installed.wrappedEpochKeyByProvider.size();
+        state->remoteCapabilityDigest = installed.capabilityDigest;
+      }
+    }
+    return coordinator;
+  };
+
+  auto mainHandler =
+    [state, recordError, installProjection, plan, mode,
+     expectedMain = mainProviderName, expectedRemote = remoteProviderName,
+     requester, requestId, requestIdUri, planDigest, groupId, epoch] (
+      ServiceProvider::CollaborationContext& context,
+      const RequestMessage& request) {
+    state->handlerCalls[0].fetch_add(1);
+    try {
+      auto coordinator =
+        installProjection(context, "main", expectedMain, 0);
+      const auto directions = makeOptionalExpertDirections(
+        coordinator->capability(), plan, expectedMain, expectedRemote,
+        requester, requestId, planDigest, groupId, epoch, mode);
+      NdnsfCollaborationDependencyIo io(
+        context, 10000, 7000, 60000, coordinator, nullptr, 1);
+
+      const auto payload = request.getPayload();
+      std::string routerInput;
+      if (!payload.empty()) {
+        routerInput.assign(reinterpret_cast<const char*>(payload.data()),
+                           payload.size());
+      }
+      std::size_t rows = 0;
+      if (routerInput == "router:rows=1")
+        rows = 1;
+      else if (routerInput == "router:rows=2")
+        rows = 2;
+      else if (routerInput != "router:rows=0")
+        throw std::runtime_error("toy router input is not a valid row count");
+      state->routerRows.store(rows);
+
+      if (rows != 0) {
+        if (!context.hasCurrentWorkAuthority())
+          throw std::runtime_error(
+            "main context lost authority before WORK");
+        context.publish(
+          OPTIONAL_EXPERT_EVENT_SCOPE, OPTIONAL_EXPERT_WORK_TOPIC,
+          optionalEventPayload(static_cast<std::uint8_t>(rows)));
+        state->workPublishes.fetch_add(1);
+      }
+
+      if (rows == 0) {
+        const auto localRows = toyExpertOutput(0, optionalActivationRows(1));
+        {
+          std::lock_guard<std::mutex> lock(state->mutex);
+          state->mergedRows = localRows;
+        }
+        if (!context.hasCurrentWorkAuthority())
+          throw std::runtime_error(
+            "main context lost authority before empty event");
+        context.publish(
+          OPTIONAL_EXPERT_EVENT_SCOPE, OPTIONAL_EXPERT_END_TOPIC,
+          optionalEventPayload(0));
+        state->endPublishes.fetch_add(1);
+        std::vector<std::uint8_t> responsePayload;
+        appendFloat32(responsePayload, localRows);
+        if (!context.hasCurrentWorkAuthority())
+          throw std::runtime_error(
+            "main context lost authority before empty response");
+        context.publishFinalResponse(
+          ndn::Buffer(responsePayload.begin(), responsePayload.end()));
+      }
+      else {
+        const auto& dispatchDirection = mode != OptionalExpertMode::FIXED
+          ? directions.twoDispatch
+          : (rows == 1 ? directions.oneDispatch : directions.twoDispatch);
+        const auto& returnDirection = mode != OptionalExpertMode::FIXED
+          ? directions.twoReturn
+          : (rows == 1 ? directions.oneReturn : directions.twoReturn);
+        const auto ids = optionalRoutedIds(rows);
+        const auto activation = optionalActivationRows(rows);
+        const std::vector<std::int64_t> idShape{
+          static_cast<std::int64_t>(rows), 2};
+        const std::vector<std::int64_t> activationShape{
+          static_cast<std::int64_t>(rows),
+          static_cast<std::int64_t>(OPTIONAL_EXPERT_WIDTH)};
+
+        std::vector<std::uint8_t> activationPayload;
+        appendFloat32(activationPayload, activation);
+        const TensorBundle dispatchBundle = makeEncodedTensorBundle(
+          dispatchDirection.endpoint.tensorId,
+          {NamedTensor{"selected_expert_ids", TensorElementType::Int64,
+                       idShape, encodeInt64Values(ids)},
+           NamedTensor{"shared_activation", TensorElementType::Float32,
+                       activationShape, std::move(activationPayload)}});
+        io.publishOutput(requestIdUri, dispatchDirection.edge, dispatchBundle);
+        state->dispatchPublishes.fetch_add(1);
+
+        auto returnFuture =
+          io.prefetchInput(requestIdUri, returnDirection.edge);
+        if (returnFuture.wait_for(std::chrono::seconds(15)) !=
+            std::future_status::ready)
+          throw std::runtime_error(
+            "optional expert return fetch did not complete");
+        const auto returnedBundle = returnFuture.get();
+        const auto returnedTensors = decodeTensorBundle(returnedBundle.payload);
+        if (returnedTensors.size() != 2U)
+          throw std::runtime_error(
+            "optional expert return tensor count mismatch");
+        const auto& returnedIdsTensor =
+          findTensor(returnedTensors, "expert_output_ids");
+        const auto& returnedRowsTensor =
+          findTensor(returnedTensors, "expert_output_rows");
+        const std::vector<std::int64_t> outputRowsShape{
+          static_cast<std::int64_t>(rows), 2,
+          static_cast<std::int64_t>(OPTIONAL_EXPERT_WIDTH)};
+        if (returnedIdsTensor.elementType != TensorElementType::Int64 ||
+            returnedIdsTensor.shape != idShape ||
+            returnedRowsTensor.elementType != TensorElementType::Float32 ||
+            returnedRowsTensor.shape != outputRowsShape)
+          throw std::runtime_error(
+            "optional expert return shape or class mismatch");
+        const auto returnedIds =
+          decodeOptionalInt64Tensor(returnedIdsTensor);
+        const auto returnedRows =
+          decodeOptionalFloat32Tensor(returnedRowsTensor);
+        if (returnedIds != ids)
+          throw std::runtime_error(
+            "optional expert return IDs differ from dispatch");
+        if (returnedRows.size() !=
+            rows * 2U * OPTIONAL_EXPERT_WIDTH)
+          throw std::runtime_error(
+            "optional expert return row width mismatch");
+
+        std::vector<float> merged(rows * OPTIONAL_EXPERT_WIDTH, 0.0F);
+        const auto localRows = toyExpertOutput(0, activation);
+        for (std::size_t row = 0; row < rows; ++row) {
+          for (std::size_t column = 0; column < OPTIONAL_EXPERT_WIDTH;
+               ++column) {
+            const auto local =
+              localRows[row * OPTIONAL_EXPERT_WIDTH + column];
+            const auto first =
+              returnedRows[(row * 2) * OPTIONAL_EXPERT_WIDTH + column];
+            const auto second =
+              returnedRows[(row * 2 + 1) * OPTIONAL_EXPERT_WIDTH + column];
+            merged[row * OPTIONAL_EXPERT_WIDTH + column] =
+              0.5F * first + 0.25F * local + 0.25F * second;
+          }
+        }
+
+        {
+          std::lock_guard<std::mutex> lock(state->mutex);
+          state->dispatchIdShape = idShape;
+          state->dispatchActivationShape = activationShape;
+          state->dispatchIdType = TensorElementType::Int64;
+          state->dispatchActivationType = TensorElementType::Float32;
+          state->dispatchIds = ids;
+          state->dispatchActivation = activation;
+          state->returnIdShape = returnedIdsTensor.shape;
+          state->returnRowsShape = returnedRowsTensor.shape;
+          state->returnIdType = returnedIdsTensor.elementType;
+          state->returnRowsType = returnedRowsTensor.elementType;
+          state->returnIds = returnedIds;
+          state->returnRows = returnedRows;
+          state->mergedRows = merged;
+        }
+
+        if (!context.hasCurrentWorkAuthority())
+          throw std::runtime_error(
+            "main context lost authority before request END");
+        context.publish(
+          OPTIONAL_EXPERT_EVENT_SCOPE, OPTIONAL_EXPERT_END_TOPIC,
+          optionalEventPayload(1));
+        state->endPublishes.fetch_add(1);
+        if (!context.hasCurrentWorkAuthority())
+          throw std::runtime_error(
+            "main context lost authority before response");
+        std::vector<std::uint8_t> responsePayload;
+        appendFloat32(responsePayload, merged);
+        context.publishFinalResponse(
+          ndn::Buffer(responsePayload.begin(), responsePayload.end()));
+      }
+    }
+    catch (const std::exception& error) {
+      recordError(std::string("main handler failed: ") + error.what());
+    }
+    catch (...) {
+      recordError("main handler failed");
+    }
+    state->mainFinished.store(true);
+  };
+
+  auto remoteHandler =
+    [state, recordError, installProjection, plan, mode,
+     expectedMain = mainProviderName, expectedRemote = remoteProviderName,
+     requester, requestId, requestIdUri, planDigest, groupId, epoch] (
+      ServiceProvider::CollaborationContext& context,
+      const RequestMessage&) {
+    state->handlerCalls[1].fetch_add(1);
+    try {
+      auto coordinator =
+        installProjection(context, "remote", expectedRemote, 1);
+      const auto directions = makeOptionalExpertDirections(
+        coordinator->capability(), plan, expectedMain, expectedRemote,
+        requester, requestId, planDigest, groupId, epoch, mode);
+      NdnsfCollaborationDependencyIo io(
+        context, 10000, 7000, 60000, coordinator, nullptr, 1);
+
+      context.allowData(OPTIONAL_EXPERT_EVENT_SCOPE,
+                        OPTIONAL_EXPERT_EVENT_ROOT);
+      const auto validateEvent = [&context, requestIdUri, expectedMain] (
+          const ServiceProvider::CollaborationData& data) {
+        if (data.sessionId != context.sessionId() ||
+            data.sessionId != requestIdUri)
+          throw std::runtime_error(
+            "optional expert event belongs to another request lifecycle");
+        if (data.keyScope != OPTIONAL_EXPERT_EVENT_SCOPE)
+          throw std::runtime_error(
+            "optional expert event uses another key scope");
+        if (data.producer != expectedMain)
+          throw std::runtime_error(
+            "optional expert event producer is not main");
+        if (data.producerRole != "main")
+          throw std::runtime_error(
+            "optional expert event producer role is not main");
+        if (!context.hasCurrentWorkAuthority())
+          throw std::runtime_error(
+            "remote context lost authority while admitting an event");
+      };
+      const auto eventCount = [] (
+          const ServiceProvider::CollaborationData& data) {
+        if (data.payload.size() != 1)
+          throw std::runtime_error(
+            "optional expert event payload is not one byte");
+        return static_cast<std::int64_t>(data.payload.front());
+      };
+
+      const auto firstEvent = context.waitOne(
+        OPTIONAL_EXPERT_EVENT_SCOPE, OPTIONAL_EXPERT_EVENT_ROOT, 15000);
+      if (!firstEvent)
+        throw std::runtime_error("optional expert event did not arrive");
+      validateEvent(*firstEvent);
+      if (firstEvent->topic != OPTIONAL_EXPERT_WORK_TOPIC &&
+          firstEvent->topic != OPTIONAL_EXPERT_END_TOPIC)
+        throw std::runtime_error(
+          "optional expert event topic is neither WORK nor END");
+
+      if (firstEvent->topic == OPTIONAL_EXPERT_END_TOPIC) {
+        if (eventCount(*firstEvent) != 0)
+          throw std::runtime_error("empty request END count is not zero");
+        state->endDeliveries.fetch_add(1);
+        state->endSequence.store(firstEvent->sequence);
+        state->observedEndCount.store(0);
+        if (!context.completeRole())
+          throw std::runtime_error("remote role completion was rejected");
+        state->remoteFinished.store(true);
+        return;
+      }
+
+      const auto workRows = eventCount(*firstEvent);
+      if (workRows != 1 && workRows != 2)
+        throw std::runtime_error(
+          "optional expert WORK count is not 1 or 2");
+      const auto rows = static_cast<std::size_t>(workRows);
+      state->workDeliveries.fetch_add(1);
+      state->workSequence.store(firstEvent->sequence);
+      state->observedWorkRows.store(workRows);
+
+      const auto& dispatchDirection = mode != OptionalExpertMode::FIXED
+        ? directions.twoDispatch
+        : (rows == 1 ? directions.oneDispatch : directions.twoDispatch);
+      const auto& returnDirection = mode != OptionalExpertMode::FIXED
+        ? directions.twoReturn
+        : (rows == 1 ? directions.oneReturn : directions.twoReturn);
+      auto dispatchFuture =
+        io.prefetchInput(requestIdUri, dispatchDirection.edge);
+      if (dispatchFuture.wait_for(std::chrono::seconds(15)) !=
+          std::future_status::ready)
+        throw std::runtime_error(
+          "optional expert dispatch fetch did not complete");
+      const auto dispatchBundle = dispatchFuture.get();
+      const auto dispatchTensors = decodeTensorBundle(dispatchBundle.payload);
+      if (dispatchTensors.size() != 2U)
+        throw std::runtime_error(
+          "optional expert dispatch tensor count mismatch");
+      const auto& idsTensor =
+        findTensor(dispatchTensors, "selected_expert_ids");
+      const auto& activationTensor =
+        findTensor(dispatchTensors, "shared_activation");
+      const std::vector<std::int64_t> idShape{
+        static_cast<std::int64_t>(rows), 2};
+      const std::vector<std::int64_t> activationShape{
+        static_cast<std::int64_t>(rows),
+        static_cast<std::int64_t>(OPTIONAL_EXPERT_WIDTH)};
+      if (idsTensor.elementType != TensorElementType::Int64 ||
+          idsTensor.shape != idShape ||
+          activationTensor.elementType != TensorElementType::Float32 ||
+          activationTensor.shape != activationShape)
+        throw std::runtime_error(
+          "optional expert dispatch shape or class mismatch");
+      const auto admittedIds = decodeOptionalInt64Tensor(idsTensor);
+      const auto admittedActivation =
+        decodeOptionalFloat32Tensor(activationTensor);
+      if (admittedIds.size() != rows * 2U ||
+          admittedActivation.size() != rows * OPTIONAL_EXPERT_WIDTH)
+        throw std::runtime_error(
+          "optional expert dispatch payload size mismatch");
+
+      // The admitted WORK fixed the batch size. Validate the row-associated
+      // IDs and remote expert ownership before any expert evaluation.
+      for (std::size_t row = 0; row < rows; ++row) {
+        for (std::size_t slot = 0; slot < 2; ++slot) {
+          const auto expertId = admittedIds[row * 2 + slot];
+          if (expertId != 1 && expertId != 2)
+            throw std::runtime_error(
+              "routed expert ID is not owned by the remote Provider");
+          state->ownershipChecks.fetch_add(1);
+        }
+      }
+
+      std::vector<std::uint8_t> rowsPayload;
+      for (std::size_t row = 0; row < rows; ++row) {
+        const std::vector<float> rowActivation(
+          admittedActivation.begin() + row * OPTIONAL_EXPERT_WIDTH,
+          admittedActivation.begin() + (row + 1) * OPTIONAL_EXPERT_WIDTH);
+        for (std::size_t slot = 0; slot < 2; ++slot) {
+          appendFloat32(rowsPayload,
+            toyExpertOutput(admittedIds[row * 2 + slot], rowActivation));
+        }
+      }
+      const std::vector<std::int64_t> outputRowsShape{
+        static_cast<std::int64_t>(rows), 2,
+        static_cast<std::int64_t>(OPTIONAL_EXPERT_WIDTH)};
+      const TensorBundle returnBundle = makeEncodedTensorBundle(
+        returnDirection.endpoint.tensorId,
+        {NamedTensor{"expert_output_ids", TensorElementType::Int64,
+                     idShape, encodeInt64Values(admittedIds)},
+         NamedTensor{"expert_output_rows", TensorElementType::Float32,
+                     outputRowsShape, std::move(rowsPayload)}});
+      if (!context.hasCurrentWorkAuthority())
+        throw std::runtime_error("remote context lost authority before return");
+      io.publishOutput(requestIdUri, returnDirection.edge, returnBundle);
+      state->returnPublishes.fetch_add(1);
+
+      const auto endEvents = context.waitFor(
+        OPTIONAL_EXPERT_EVENT_SCOPE, OPTIONAL_EXPERT_END_TOPIC, 1, 15000);
+      if (endEvents.empty())
+        throw std::runtime_error(
+          "optional expert request END did not arrive");
+      const auto& endEvent = endEvents.front();
+      if (endEvent.topic != OPTIONAL_EXPERT_END_TOPIC)
+        throw std::runtime_error(
+          "optional expert END topic differs from its exact topic");
+      validateEvent(endEvent);
+      if (eventCount(endEvent) != 1)
+        throw std::runtime_error(
+          "dispatch request END count is not one");
+      if (endEvent.sequence <= firstEvent->sequence)
+        throw std::runtime_error(
+          "optional expert request END preceded WORK");
+      for (const auto& duplicate : endEvents) {
+        if (duplicate.sequence != endEvent.sequence)
+          throw std::runtime_error(
+            "optional expert observed more than one request END");
+      }
+      state->endDeliveries.fetch_add(1);
+      state->endSequence.store(endEvent.sequence);
+      state->observedEndCount.store(1);
+      if (!context.completeRole())
+        throw std::runtime_error("remote role completion was rejected");
+    }
+    catch (const std::exception& error) {
+      recordError(std::string("remote handler failed: ") + error.what());
+    }
+    catch (...) {
+      recordError("remote handler failed");
+    }
+    state->remoteFinished.store(true);
+  };
+
+  auto unselectedHandler =
+    [state, recordError] (ServiceProvider::CollaborationContext&,
+                          const RequestMessage&) {
+    state->handlerCalls[2].fetch_add(1);
+    recordError("unselected Provider collaboration handler was invoked");
+  };
+
+  std::vector<ServiceProvider::ServiceRegistration> registrations;
+  registrations.reserve(3);
+  for (std::size_t index = 0; index < 3; ++index) {
+    auto& provider = environment.provider(index);
+    provider.setUseTokens(false);
+    auto ackHandler = [state, index] (const RequestMessage&) {
+      state->ackCalls[index].fetch_add(1);
+      ServiceProvider::AckDecision decision;
+      decision.status = true;
+      decision.message = "optional-expert-authorized";
+      return decision;
+    };
+    if (index == 0) {
+      registrations.push_back(provider.addScopedCollaborationHandler(
+        serviceName, {"main", "remote"}, ackHandler, mainHandler));
+    }
+    else if (index == 1) {
+      registrations.push_back(provider.addScopedCollaborationHandler(
+        serviceName, {"main", "remote"}, ackHandler, remoteHandler));
+    }
+    else {
+      registrations.push_back(provider.addScopedCollaborationHandler(
+        serviceName, {"main", "remote"}, ackHandler, unselectedHandler));
+    }
+  }
+  environment.user().setUseTokens(false);
+  environment.enableProductionIngressForTest();
+
+  CollaborationPlan collaborationPlan;
+  const int ackCollectionMs = 1500;
+  const int timeoutMs = 30000;
+  collaborationPlan.ackCollectionTimeMs = ackCollectionMs;
+  collaborationPlan.timeoutMs = timeoutMs;
+  CollaborationRoleSpec mainRole;
+  mainRole.role = "main";
+  mainRole.service = serviceName;
+  mainRole.terminalResponseOwner = true;
+  CollaborationRoleSpec remoteRole;
+  remoteRole.role = "remote";
+  remoteRole.service = serviceName;
+  collaborationPlan.roles = {std::move(mainRole), std::move(remoteRole)};
+  collaborationPlan.keyScopes.push_back(
+    {OPTIONAL_EXPERT_EVENT_SCOPE, {"main", "remote"}});
+  BOOST_REQUIRE_EQUAL(collaborationPlan.keyScopes.size(), 1U);
+  BOOST_CHECK_EQUAL(collaborationPlan.keyScopes.front().name,
+                    OPTIONAL_EXPERT_EVENT_SCOPE);
+  BOOST_CHECK_EQUAL(collaborationPlan.keyScopes.front().roles.size(), 2U);
+  const auto& eventRoles = collaborationPlan.keyScopes.front().roles;
+  BOOST_CHECK(std::find(eventRoles.begin(), eventRoles.end(), "main") !=
+              eventRoles.end());
+  BOOST_CHECK(std::find(eventRoles.begin(), eventRoles.end(), "remote") !=
+              eventRoles.end());
+  collaborationPlan.participantSelector =
+    std::make_shared<SparseExpertProjectionSelection>(
+      std::map<std::string, ndn::Name>{{"main", mainProviderName},
+                                       {"remote", remoteProviderName}},
+      capability);
+
+  ndn::Buffer requestPayload(
+    reinterpret_cast<const std::uint8_t*>(requestText.data()),
+    requestText.size());
+  const auto ackCoverage = [] (const std::vector<AckCandidate>& candidates) {
+    std::set<std::string> providers;
+    for (const auto& candidate : candidates) {
+      if (candidate.ack.getStatus())
+        providers.insert(candidate.providerName.toUri());
+    }
+    return providers.size() >= 3;
+  };
+  RequestCapabilities requestCapabilities;
+  requestCapabilities.setField("RequestScopedConfidentialityV1", "required");
+  std::atomic<bool> staleClosureRejected{false};
+  const auto returnedRequestId = environment.user().BeginCollaboration(
+    serviceName, requestPayload, ackCollectionMs, timeoutMs,
+    [&, state, collaborationPlan] (const CollaborationAckClosure& closure) {
+      state->ackClosed.store(true);
+      {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->ackProviders.clear();
+        std::size_t positive = 0;
+        for (const auto& candidate : closure.candidates) {
+          state->ackProviders.push_back(candidate.providerName);
+          if (candidate.ack.getStatus())
+            ++positive;
+        }
+        state->ackCandidates.store(closure.candidates.size());
+        state->positiveAcks.store(positive);
+      }
+      try {
+        if (closure.digest.empty())
+          throw std::runtime_error("ACK closure has no digest");
+        auto stale = closure.digest;
+        stale.back() = stale.back() == '0' ? '1' : '0';
+        try {
+          (void)environment.user().CommitCollaborationPlan(
+            closure.requestId, stale, collaborationPlan);
+        }
+        catch (const std::invalid_argument& error) {
+          if (std::string(error.what()) ==
+              "collaboration ACK_CLOSED digest mismatch")
+            staleClosureRejected.store(true);
+        }
+        if (!staleClosureRejected.load() ||
+            std::any_of(std::begin(state->handlerCalls),
+                        std::end(state->handlerCalls),
+                        [](const auto& calls) { return calls.load() != 0; }))
+          throw std::runtime_error("stale ACK closure admitted Provider work");
+        const bool committed = environment.user().CommitCollaborationPlan(
+          closure.requestId, closure.digest, collaborationPlan);
+        state->planCommitted.store(committed);
+        if (!committed)
+          recordError("collaboration plan commit returned false");
+      }
+      catch (const std::exception& error) {
+        recordError(std::string("collaboration plan commit failed: ") +
+                    error.what());
+      }
+      catch (...) {
+        recordError("collaboration plan commit failed");
+      }
+    },
+    [state] (const ResponseMessage& response) {
+      const auto payload = response.getPayload();
+      std::lock_guard<std::mutex> lock(state->mutex);
+      state->responsePayload.assign(payload.begin(), payload.end());
+      state->responseStatus.store(response.getStatus());
+      if (!response.getStatus()) {
+        state->error = "Provider final response failed: " +
+                       response.getErrorInfo();
+        state->failed.store(true);
+      }
+      state->responseReceived.store(true);
+    },
+    [state] (const ndn::Name&) { state->timedOut.store(true); },
+    requestId, ackCoverage, requestCapabilities);
+  BOOST_REQUIRE_EQUAL(returnedRequestId, requestId);
+
+  const auto terminal = [state] {
+    return state->responseReceived.load() || state->timedOut.load() ||
+           state->failed.load();
+  };
+  const auto deadline =
+    std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  while (!terminal() && std::chrono::steady_clock::now() < deadline)
+    environment.pumpUntil(terminal);
+  const bool reachedTerminal = terminal();
+  const auto drainDeadline =
+    std::chrono::steady_clock::now() + std::chrono::seconds(15);
+  while ((!state->mainFinished.load() || !state->remoteFinished.load()) &&
+         std::chrono::steady_clock::now() < drainDeadline) {
+    environment.pumpUntil([state] {
+      return state->mainFinished.load() && state->remoteFinished.load();
+    });
+  }
+  BOOST_REQUIRE_MESSAGE(reachedTerminal,
+    "optional expert collaboration did not reach a terminal state");
+  BOOST_REQUIRE_MESSAGE(state->error.empty(), state->error);
+  BOOST_REQUIRE(state->mainFinished.load());
+  BOOST_REQUIRE(state->remoteFinished.load());
+
+  BOOST_CHECK(!state->timedOut.load());
+  BOOST_REQUIRE(state->ackClosed.load());
+  BOOST_CHECK_EQUAL(state->ackCandidates.load(), 3U);
+  BOOST_CHECK_EQUAL(state->positiveAcks.load(), 3U);
+  std::set<ndn::Name> acknowledgedProviders(state->ackProviders.begin(),
+                                            state->ackProviders.end());
+  BOOST_CHECK_EQUAL(acknowledgedProviders.size(), 3U);
+  BOOST_CHECK(acknowledgedProviders.count(mainProviderName) == 1);
+  BOOST_CHECK(acknowledgedProviders.count(remoteProviderName) == 1);
+  BOOST_CHECK(acknowledgedProviders.count(unselectedProviderName) == 1);
+  BOOST_CHECK(state->planCommitted.load());
+  BOOST_CHECK(staleClosureRejected.load());
+
+  for (std::size_t index = 0; index < 3; ++index)
+    BOOST_CHECK_GE(state->ackCalls[index].load(), 1U);
+  BOOST_CHECK_EQUAL(state->handlerCalls[0].load(), 1U);
+  BOOST_CHECK_EQUAL(state->handlerCalls[1].load(), 1U);
+  BOOST_CHECK_EQUAL(state->handlerCalls[2].load(), 0U);
+  BOOST_CHECK_EQUAL(state->rankChecks.load(), 2U);
+  BOOST_CHECK_EQUAL(state->ownershipChecks.load(), expectedRows * 2U);
+  const std::size_t expectedWork = expectedRows == 0 ? 0U : 1U;
+  BOOST_CHECK_EQUAL(state->workPublishes.load(), expectedWork);
+  BOOST_CHECK_EQUAL(state->endPublishes.load(), 1U);
+  BOOST_CHECK_EQUAL(state->workDeliveries.load(), expectedWork);
+  BOOST_CHECK_EQUAL(state->endDeliveries.load(), 1U);
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    BOOST_CHECK_EQUAL(state->protectedWorkData.size(), expectedWork);
+    BOOST_CHECK_EQUAL(state->protectedEndData.size(), 1U);
+  }
+  BOOST_CHECK_EQUAL(state->observedWorkRows.load(),
+                    expectedRows == 0 ? -1
+                                      : static_cast<std::int64_t>(expectedRows));
+  BOOST_CHECK_EQUAL(state->observedEndCount.load(),
+                    expectedRows == 0 ? 0 : 1);
+  if (expectedRows != 0)
+    BOOST_CHECK_GT(state->endSequence.load(), state->workSequence.load());
+  BOOST_CHECK_EQUAL(state->dispatchPublishes.load(), expectedWork);
+  BOOST_CHECK_EQUAL(state->returnPublishes.load(), expectedWork);
+  if (mode != OptionalExpertMode::FIXED) {
+    BOOST_CHECK_EQUAL(state->oneDispatchInterests.load(), 0U);
+    BOOST_CHECK_EQUAL(state->oneReturnInterests.load(), 0U);
+    BOOST_CHECK_GT(state->twoDispatchInterests.load(), 0U);
+    BOOST_CHECK_GT(state->twoReturnInterests.load(), 0U);
+    const auto expectedDispatchSegments =
+      optionalSegmentCount(optionalDispatchBytes(expectedRows));
+    const auto expectedReturnSegments =
+      optionalSegmentCount(optionalReturnBytes(expectedRows));
+    BOOST_CHECK_GT(expectedDispatchSegments, 1U);
+    BOOST_CHECK_GT(expectedReturnSegments, 1U);
+    BOOST_CHECK_EQUAL(state->variableDispatchSegments.load(),
+                      expectedDispatchSegments);
+    BOOST_CHECK_EQUAL(state->variableReturnSegments.load(),
+                      expectedReturnSegments);
+    {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      BOOST_CHECK_EQUAL(state->dispatchSourceInterests.size(),
+                        expectedDispatchSegments);
+      BOOST_CHECK_EQUAL(state->returnSourceInterests.size(),
+                        expectedReturnSegments);
+    }
+    if (mode == OptionalExpertMode::BOUNDED_MANIFEST) {
+      BOOST_CHECK_LE(state->variableDispatchSegments.load(),
+                     plan.twoDispatch.maxSegments);
+      BOOST_CHECK_LE(state->variableReturnSegments.load(),
+                     plan.twoReturn.maxSegments);
+    }
+  }
+  else {
+    if (expectedRows != 1) {
+      BOOST_CHECK_EQUAL(state->oneDispatchInterests.load(), 0U);
+      BOOST_CHECK_EQUAL(state->oneReturnInterests.load(), 0U);
+    }
+    else {
+      BOOST_CHECK_GT(state->oneDispatchInterests.load(), 0U);
+      BOOST_CHECK_GT(state->oneReturnInterests.load(), 0U);
+    }
+    if (expectedRows != 2) {
+      BOOST_CHECK_EQUAL(state->twoDispatchInterests.load(), 0U);
+      BOOST_CHECK_EQUAL(state->twoReturnInterests.load(), 0U);
+    }
+    else {
+      BOOST_CHECK_GT(state->twoDispatchInterests.load(), 0U);
+      BOOST_CHECK_GT(state->twoReturnInterests.load(), 0U);
+    }
+  }
+  BOOST_CHECK_EQUAL(state->routerRows.load(), expectedRows);
+  BOOST_CHECK_EQUAL(state->mainProjectionEnvelopes, 1U);
+  BOOST_CHECK_EQUAL(state->remoteProjectionEnvelopes, 1U);
+  BOOST_CHECK_EQUAL(state->mainCapabilityDigest,
+                    state->remoteCapabilityDigest);
+  BOOST_CHECK(!state->mainCapabilityDigest.empty());
+
+  const auto expectedIds = expectedRows == 0
+    ? std::vector<std::int64_t>{} : optionalRoutedIds(expectedRows);
+  const auto expectedActivation = expectedRows == 0
+    ? std::vector<float>{} : optionalActivationRows(expectedRows);
+  const auto expectedReturn = expectedRows == 0
+    ? std::vector<float>{}
+    : optionalLiteralReturnRows(expectedIds, expectedRows);
+  const auto expectedMerged = expectedRows == 0
+    ? optionalLiteralExpertRows(0, 1)
+    : optionalLiteralMergedRows(expectedIds, expectedRows);
+
+  if (expectedRows != 0) {
+    const std::vector<std::int64_t> idShape{
+      static_cast<std::int64_t>(expectedRows), 2};
+    const std::vector<std::int64_t> activationShape{
+      static_cast<std::int64_t>(expectedRows),
+      static_cast<std::int64_t>(OPTIONAL_EXPERT_WIDTH)};
+    const std::vector<std::int64_t> outputRowsShape{
+      static_cast<std::int64_t>(expectedRows), 2,
+      static_cast<std::int64_t>(OPTIONAL_EXPERT_WIDTH)};
+    BOOST_CHECK(state->dispatchIdType == TensorElementType::Int64);
+    BOOST_CHECK(state->dispatchIdShape == idShape);
+    BOOST_CHECK(state->dispatchActivationType == TensorElementType::Float32);
+    BOOST_CHECK(state->dispatchActivationShape == activationShape);
+    BOOST_CHECK(state->returnIdType == TensorElementType::Int64);
+    BOOST_CHECK(state->returnIdShape == idShape);
+    BOOST_CHECK(state->returnRowsType == TensorElementType::Float32);
+    BOOST_CHECK(state->returnRowsShape == outputRowsShape);
+    BOOST_CHECK(state->dispatchIds == expectedIds);
+    BOOST_CHECK(state->dispatchActivation == expectedActivation);
+    BOOST_CHECK(state->returnIds == expectedIds);
+    BOOST_CHECK(state->returnRows == expectedReturn);
+  }
+  BOOST_CHECK(state->dispatchIds == expectedIds);
+  BOOST_CHECK(state->returnRows == expectedReturn);
+  BOOST_CHECK(state->mergedRows == expectedMerged);
+
+  std::vector<std::uint8_t> expectedPayload;
+  appendFloat32(expectedPayload, expectedMerged);
+  BOOST_REQUIRE(state->responseReceived.load());
+  BOOST_CHECK(state->responseStatus.load());
+  BOOST_CHECK(state->responsePayload ==
+              ndn::Buffer(expectedPayload.begin(), expectedPayload.end()));
+  BOOST_TEST_MESSAGE(
+    "T012 optional expert case=" << label << " rows=" << expectedRows
+      << " work=" << state->workPublishes.load()
+      << " end=" << state->endPublishes.load()
+      << " deliveries=" << state->workDeliveries.load() << "/"
+      << state->endDeliveries.load()
+      << " dispatch=" << state->dispatchPublishes.load()
+      << " return=" << state->returnPublishes.load()
+      << " one-interests=" << state->oneDispatchInterests.load() << "/"
+      << state->oneReturnInterests.load()
+      << " two-interests=" << state->twoDispatchInterests.load() << "/"
+      << state->twoReturnInterests.load());
+}
+
+} // namespace
+
+// T012: three real Provider SVS handlers ACK; Selection authorizes main and
+// remote with per-request projected GroupCapabilityV1 objects and the
+// spec282-expert-event scope. The toy router in main reads only generated
+// request input. For a nonempty route it publishes an authenticated WORK
+// event with the row count, admits one sealed dispatch/return pair, then
+// publishes one request-wide END with the dispatch count before the terminal
+// Response. Zero rows publish only END count zero, so the remote finishes
+// without any per-batch control, dispatch, return or result Interest. Remote
+// admits WORK/END only through the protected collaboration queue and validates
+// session, scope, topic, producer and producer role. Actual per-variant
+// Interests prove the unused exact pair was never fetched, and the literal
+// oracle checks every returned row and the merged local/remote order.
+BOOST_AUTO_TEST_CASE(SelectedProvidersRouteOptionalExpertBatches)
+{
+  BOOST_CHECK_EQUAL(optionalLiteralExpertRows(2, 1)[0], 5.0F);
+  BOOST_CHECK_EQUAL(optionalLiteralExpertRows(2, 1)[1], 8.0F);
+  BOOST_CHECK_EQUAL(optionalLiteralExpertRows(1, 1)[0], 3.0F);
+  BOOST_CHECK_EQUAL(optionalLiteralExpertRows(1, 1)[1], 5.0F);
+  BOOST_CHECK_EQUAL(optionalLiteralExpertRows(2, 2)[OPTIONAL_EXPERT_WIDTH],
+                    35.0F);
+  BOOST_CHECK_EQUAL(optionalLiteralExpertRows(1, 2)[OPTIONAL_EXPERT_WIDTH],
+                    23.0F);
+
+  runOptionalExpertCase(0, "empty", "router:rows=0", 0,
+                        OptionalExpertMode::FIXED);
+  runOptionalExpertCase(1, "one-row", "router:rows=1", 1,
+                        OptionalExpertMode::FIXED);
+  runOptionalExpertCase(2, "two-rows", "router:rows=2", 2,
+                        OptionalExpertMode::FIXED);
+}
+
+// T012 variable geometry: both row counts admit the same forward operation 3
+// and backward operation 4 with the two-row byte/segment bounds and no sealed
+// manifest geometry. The authenticated manifest before the first segment fixes
+// the actual segment count, so the one-row and two-row runs request identical
+// operation types and tensor IDs with different segment counts. The same
+// protected WORK/END sequence and per-row literal oracle still apply.
+BOOST_AUTO_TEST_CASE(SelectedProvidersRouteOptionalExpertVariableGeometry)
+{
+  const auto plan = makeOptionalExpertPlan();
+  BOOST_CHECK_EQUAL(plan.twoDispatch.operationIndex, 3U);
+  BOOST_CHECK_EQUAL(plan.twoReturn.operationIndex, 4U);
+  BOOST_CHECK_EQUAL(plan.twoDispatch.kind, "EXPERT_DISPATCH_TWO");
+  BOOST_CHECK_EQUAL(plan.twoReturn.kind, "EXPERT_RETURN_TWO");
+  BOOST_CHECK_LT(optionalSegmentCount(optionalDispatchBytes(1)),
+                 optionalSegmentCount(optionalDispatchBytes(2)));
+  BOOST_CHECK_LT(optionalSegmentCount(optionalReturnBytes(1)),
+                 optionalSegmentCount(optionalReturnBytes(2)));
+  runOptionalExpertCase(3, "variable-one-row", "router:rows=1", 1,
+                        OptionalExpertMode::VARIABLE);
+  runOptionalExpertCase(4, "variable-two-rows", "router:rows=2", 2,
+                        OptionalExpertMode::VARIABLE);
+}
+
+// T012 bounded signed root: one dispatch/return pair signed with the two-row
+// operation IDs, byte and segment limits, and discovery mode that seals only
+// the upper source bound plus the chunk bytes. The authenticated root supplies
+// the actual count (two sources for one row, three for two rows); DI must never
+// request a source beyond that count even though the signed cap is larger.
+BOOST_AUTO_TEST_CASE(SelectedProvidersRouteOptionalExpertBoundedManifestGeometry)
+{
+  const auto plan = makeOptionalExpertPlan();
+  BOOST_REQUIRE(plan.twoDispatchManifest.has_value());
+  BOOST_REQUIRE(plan.twoReturnManifest.has_value());
+  BOOST_CHECK_EQUAL(plan.twoDispatch.operationIndex, 3U);
+  BOOST_CHECK_EQUAL(plan.twoReturn.operationIndex, 4U);
+  BOOST_CHECK_EQUAL(plan.twoDispatch.maxSegments,
+                    optionalSegmentCount(optionalDispatchBytes(2)));
+  BOOST_CHECK_EQUAL(plan.twoReturn.maxSegments,
+                    optionalSegmentCount(optionalReturnBytes(2)));
+  BOOST_CHECK_LT(optionalSegmentCount(optionalDispatchBytes(1)),
+                 plan.twoDispatch.maxSegments);
+  BOOST_CHECK_LT(optionalSegmentCount(optionalReturnBytes(1)),
+                 plan.twoReturn.maxSegments);
+  runOptionalExpertCase(5, "bounded-one-row", "router:rows=1", 1,
+                        OptionalExpertMode::BOUNDED_MANIFEST);
+  runOptionalExpertCase(6, "bounded-two-rows", "router:rows=2", 2,
+                        OptionalExpertMode::BOUNDED_MANIFEST);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

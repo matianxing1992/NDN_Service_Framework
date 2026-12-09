@@ -269,6 +269,22 @@ NativeJson jsonValue(const NativeExecutionRoleV3& value)
   return result;
 }
 
+/** The one two-field shape shared by every manifest geometry serializer.
+ *
+ * A discovered geometry seals only an upper bound, so it uses the explicit
+ * `max_source_segments` spelling. Fixed geometry keeps the historical
+ * `source_segments` bytes unchanged.
+ */
+NativeJson tensorSegmentManifestJson(const TensorSegmentManifestGeometry& geometry)
+{
+  if (geometry.discoverSourceSegments) {
+    return NativeJson{{"max_source_segments", geometry.sourceSegments},
+      {"segment_payload_bytes", geometry.segmentPayloadBytes}};
+  }
+  return NativeJson{{"source_segments", geometry.sourceSegments},
+    {"segment_payload_bytes", geometry.segmentPayloadBytes}};
+}
+
 NativeJson jsonValue(const NativeTensorEndpointV3& value, bool includeNamingBinding)
 {
   auto result = NativeJson::object();
@@ -302,23 +318,19 @@ NativeJson jsonValue(const NativeTensorEndpointV3& value, bool includeNamingBind
   result["manifest_digest"] = value.manifestDigest;
   if (value.inlineFirstSegment) result["inline_first_segment"] = true;
   if (value.segmentManifest) {
-    result["segment_manifest_v1"] = {{"source_segments", value.segmentManifest->sourceSegments},
-      {"segment_payload_bytes", value.segmentManifest->segmentPayloadBytes}};
+    result["segment_manifest_v1"] = tensorSegmentManifestJson(*value.segmentManifest);
   }
   if (value.continuationSegmentManifest) {
-    const auto& geometry = *value.continuationSegmentManifest;
-    result["continuation_segment_manifest_v1"] = {{"source_segments", geometry.sourceSegments},
-      {"segment_payload_bytes", geometry.segmentPayloadBytes}};
+    result["continuation_segment_manifest_v1"] =
+      tensorSegmentManifestJson(*value.continuationSegmentManifest);
   }
   // Bounded epoch-zero prefill partition. Absent fields keep every ordinary
   // and legacy endpoint digest byte-identical.
   if (value.prefillTokenCount != 0)
     result["prefill_token_count_v1"] = value.prefillTokenCount;
   if (value.prefillTailSegmentManifest) {
-    const auto& geometry = *value.prefillTailSegmentManifest;
-    result["prefill_tail_segment_manifest_v1"] = {
-      {"source_segments", geometry.sourceSegments},
-      {"segment_payload_bytes", geometry.segmentPayloadBytes}};
+    result["prefill_tail_segment_manifest_v1"] =
+      tensorSegmentManifestJson(*value.prefillTailSegmentManifest);
   }
   result["security_profile"] = value.securityProfile;
   if (includeNamingBinding && !value.namingCapabilityDigest.empty())
@@ -954,14 +966,18 @@ executionRoleFromV3Json(const boost::property_tree::ptree& node)
 }
 
 TensorSegmentManifestGeometry
-makeSegmentManifestGeometry(uint64_t sourceSegments, uint64_t segmentPayloadBytes)
+makeSegmentManifestGeometry(uint64_t sourceSegments, uint64_t segmentPayloadBytes,
+                            bool discoverSourceSegments = false)
 {
   using ndn_service_framework::SegmentManifestVerifier;
+  // The upper bound in discovery mode is still a signed packet count, so the
+  // same minimum, ceiling and chunk-byte checks apply.
   if (sourceSegments < 2 || sourceSegments > SegmentManifestVerifier::MAX_SOURCE_PACKETS ||
       segmentPayloadBytes == 0 || segmentPayloadBytes > ndn::MAX_NDN_PACKET_SIZE) {
     throw std::invalid_argument("invalid V3 manifest-authenticated tensor geometry");
   }
-  return {static_cast<uint32_t>(sourceSegments), static_cast<uint32_t>(segmentPayloadBytes)};
+  return {static_cast<uint32_t>(sourceSegments), static_cast<uint32_t>(segmentPayloadBytes),
+          discoverSourceSegments};
 }
 
 void validateNativeTensorEndpointV3(const NativeTensorEndpointV3& endpoint)
@@ -976,7 +992,9 @@ void validateNativeTensorEndpointV3(const NativeTensorEndpointV3& endpoint)
   const bool chunkedPrefill = endpoint.prefillTokenCount != 0;
   for (const auto* geometry : {&endpoint.segmentManifest, &endpoint.continuationSegmentManifest}) {
     if (!*geometry) continue;
-    (void)makeSegmentManifestGeometry((*geometry)->sourceSegments, (*geometry)->segmentPayloadBytes);
+    (void)makeSegmentManifestGeometry((*geometry)->sourceSegments,
+                                      (*geometry)->segmentPayloadBytes,
+                                      (*geometry)->discoverSourceSegments);
     if (endpoint.sourceKind != "ROLE" || endpoint.consumerRoles.empty() ||
         (endpoint.namingOperationStride == 0 && endpoint.consumerRoles.size() != 1) ||
         (*geometry)->sourceSegments > endpoint.segmentCount ||
@@ -1013,8 +1031,10 @@ void validateNativeTensorEndpointV3(const NativeTensorEndpointV3& endpoint)
     else {
       if (!endpoint.prefillTailSegmentManifest)
         throw std::invalid_argument("prefill endpoint lacks its tail geometry");
-      (void)makeSegmentManifestGeometry(endpoint.prefillTailSegmentManifest->sourceSegments,
-                                        endpoint.prefillTailSegmentManifest->segmentPayloadBytes);
+      (void)makeSegmentManifestGeometry(
+        endpoint.prefillTailSegmentManifest->sourceSegments,
+        endpoint.prefillTailSegmentManifest->segmentPayloadBytes,
+        endpoint.prefillTailSegmentManifest->discoverSourceSegments);
       if (endpoint.prefillTailSegmentManifest->sourceSegments > endpoint.segmentCount ||
           endpoint.prefillTailSegmentManifest->segmentPayloadBytes !=
             endpoint.segmentManifest->segmentPayloadBytes)
@@ -1120,14 +1140,20 @@ tensorEndpointFromV3Json(const boost::property_tree::ptree& node, const std::str
     -> std::optional<TensorSegmentManifestGeometry> {
     const auto shape = node.get_child_optional(key);
     if (!shape) return std::nullopt;
+    const auto fixedCount = shape->count("source_segments");
+    const auto boundedCount = shape->count("max_source_segments");
     if (node.count(key) != 1 || !shape->data().empty() || shape->size() != 2 ||
-        shape->count("source_segments") != 1 || shape->count("segment_payload_bytes") != 1 ||
-        !shape->get_child("source_segments").empty() ||
+        shape->count("segment_payload_bytes") != 1 ||
+        fixedCount + boundedCount != 1) {
+      throw std::invalid_argument("invalid tensor segment manifest endpoint fields");
+    }
+    const char* countKey = fixedCount == 1 ? "source_segments" : "max_source_segments";
+    if (!shape->get_child(countKey).empty() ||
         !shape->get_child("segment_payload_bytes").empty()) {
       throw std::invalid_argument("invalid tensor segment manifest endpoint fields");
     }
-    return makeSegmentManifestGeometry(shape->get<uint64_t>("source_segments"),
-      shape->get<uint64_t>("segment_payload_bytes"));
+    return makeSegmentManifestGeometry(shape->get<uint64_t>(countKey),
+      shape->get<uint64_t>("segment_payload_bytes"), fixedCount != 1);
   };
   endpoint.segmentManifest = readManifestGeometry("segment_manifest_v1");
   endpoint.continuationSegmentManifest = readManifestGeometry("continuation_segment_manifest_v1");
@@ -3368,12 +3394,18 @@ segmentManifestBinding(const NativeJson& binding, const char* key)
   if (shape == binding.end()) {
     return std::nullopt;
   }
-  requireOnlyBindingKeys(*shape, {"source_segments", "segment_payload_bytes"});
-  if (shape->size() != 2) {
+  requireOnlyBindingKeys(*shape,
+    {"source_segments", "max_source_segments", "segment_payload_bytes"});
+  const bool fixed = shape->contains("source_segments");
+  const bool bounded = shape->contains("max_source_segments");
+  if (!shape->is_object() || shape->size() != 2 || fixed == bounded ||
+      !shape->contains("segment_payload_bytes")) {
     throw std::invalid_argument("invalid invocation segment manifest fields");
   }
-  return makeSegmentManifestGeometry(unsignedBinding(*shape, "source_segments"),
-                                     unsignedBinding(*shape, "segment_payload_bytes"));
+  const char* countKey = fixed ? "source_segments" : "max_source_segments";
+  return makeSegmentManifestGeometry(unsignedBinding(*shape, countKey),
+                                     unsignedBinding(*shape, "segment_payload_bytes"),
+                                     bounded);
 }
 
 NativeJson dependencyBindingsJson(const std::vector<NativeDependencySpec>& dependencies)
@@ -3430,21 +3462,17 @@ NativeJson endpointBindingsJson(const std::vector<NativeTensorEndpointV3>& endpo
     }
     if (endpoint.inlineFirstSegment) binding["inline_first_segment"] = true;
     if (endpoint.segmentManifest) {
-      binding["segment_manifest_v1"] = {{"source_segments", endpoint.segmentManifest->sourceSegments},
-        {"segment_payload_bytes", endpoint.segmentManifest->segmentPayloadBytes}};
+      binding["segment_manifest_v1"] = tensorSegmentManifestJson(*endpoint.segmentManifest);
     }
     if (endpoint.continuationSegmentManifest) {
-      const auto& geometry = *endpoint.continuationSegmentManifest;
-      binding["continuation_segment_manifest_v1"] = {{"source_segments", geometry.sourceSegments},
-        {"segment_payload_bytes", geometry.segmentPayloadBytes}};
+      binding["continuation_segment_manifest_v1"] =
+        tensorSegmentManifestJson(*endpoint.continuationSegmentManifest);
     }
     if (endpoint.prefillTokenCount != 0)
       binding["prefill_token_count_v1"] = endpoint.prefillTokenCount;
     if (endpoint.prefillTailSegmentManifest) {
-      const auto& geometry = *endpoint.prefillTailSegmentManifest;
-      binding["prefill_tail_segment_manifest_v1"] = {
-        {"source_segments", geometry.sourceSegments},
-        {"segment_payload_bytes", geometry.segmentPayloadBytes}};
+      binding["prefill_tail_segment_manifest_v1"] =
+        tensorSegmentManifestJson(*endpoint.prefillTailSegmentManifest);
     }
     result.push_back(std::move(binding));
   }

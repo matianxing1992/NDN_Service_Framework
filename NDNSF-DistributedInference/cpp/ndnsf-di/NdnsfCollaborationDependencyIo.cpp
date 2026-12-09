@@ -1090,17 +1090,28 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
                                             std::shared_ptr<std::atomic<bool>> batchCancelled,
                                             std::function<void()> onComplete = {}) {
       const auto& geometry = *edge.segmentManifest;
-      if (edge.inlineFirstSegment || geometry.sourceSegments > authority.operation.maxSegments ||
-          geometry.sourceSegments > edge.maxSegments) {
+      if (edge.inlineFirstSegment || geometry.sourceSegments < 2 ||
+          geometry.sourceSegments > authority.operation.maxSegments ||
+          geometry.sourceSegments > edge.maxSegments ||
+          geometry.sourceSegments >
+            ndn_service_framework::SegmentManifestVerifier::MAX_SOURCE_PACKETS ||
+          geometry.segmentPayloadBytes == 0 ||
+          geometry.segmentPayloadBytes > ndn::MAX_NDN_PACKET_SIZE) {
         throw std::invalid_argument("manifest-authenticated tensor exceeds sealed geometry");
       }
       const auto wireLimit =
         std::min<std::uint64_t>(m_groupCoordinator->capability().maxInflightBytes, 64U << 20);
       const auto window = std::max<std::uint64_t>(1, wireLimit / ndn::MAX_NDN_PACKET_SIZE);
+      // Discovery seals only the upper bound. Core reserves that bound but
+      // admits members from the authenticated root's actual source count.
+      const std::optional<std::uint32_t> expectedSources =
+        geometry.discoverSourceSegments
+          ? std::optional<std::uint32_t>{}
+          : std::optional<std::uint32_t>(geometry.sourceSegments);
       return m_ctx.startVerifiedManifestAuthenticatedExactData(
         edge.transportScope.empty() ? edge.scope : edge.transportScope,
         tensorManifestScope(edge, authority.producerName, authority.plannedName),
-        {geometry.sourceSegments, wireLimit, geometry.sourceSegments}, authority.deadline,
+        {geometry.sourceSegments, wireLimit, expectedSources}, authority.deadline,
         [cancelled, batchCancelled, coordinator = m_groupCoordinator, progressDeadline] {
           const auto ticks = progressDeadline->load(std::memory_order_acquire);
           return cancelled->load(std::memory_order_acquire) ||
@@ -1602,6 +1613,16 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           const auto consumerPresent = std::find(
             manifest.consumerRoles.begin(), manifest.consumerRoles.end(),
             edge.consumerRole) != manifest.consumerRoles.end();
+          // Fixed geometry is exact. Discovery admits only the actual count
+          // inside the signed upper bound and always requires at least two
+          // source segments, matching every manifest-authenticated object.
+          const bool manifestGeometryValid = !edge.segmentManifest ||
+            (manifest.segmentSize == edge.segmentManifest->segmentPayloadBytes &&
+             manifest.unpackedBytes == 0 &&
+             (edge.segmentManifest->discoverSourceSegments
+               ? manifest.segmentCount >= 2 &&
+                   manifest.segmentCount <= edge.segmentManifest->sourceSegments
+               : manifest.segmentCount == edge.segmentManifest->sourceSegments));
           if (manifest.capabilityDigest !=
                 canonicalSha256(capability.capabilityDigest) ||
               manifest.epochKeyId != capability.epochKeyId ||
@@ -1631,10 +1652,7 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
               manifest.unpackedBytes > operation.maxBytes ||
               manifest.unpackedBytes > capability.maxInflightBytes ||
               manifest.segmentSize > ndn::MAX_NDN_PACKET_SIZE ||
-              (edge.segmentManifest &&
-               (manifest.segmentCount != edge.segmentManifest->sourceSegments ||
-                manifest.segmentSize != edge.segmentManifest->segmentPayloadBytes ||
-                manifest.unpackedBytes != 0)) ||
+              !manifestGeometryValid ||
               manifest.endpointDigest != edge.endpointDigest ||
               manifest.manifestContractDigest != edge.manifestContractDigest ||
               manifest.noProgressMs != edge.noProgressDeadlineMs ||
@@ -1651,11 +1669,15 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
                                     manifestDecodeTiming, edge.consumerRole);
           segmentsStartedAt = ReadClock::now();
           if (ready && ready->membersReady) {
+            // The continuation checks the root before any page or source is
+            // issued, so pass the actual count while the manifest is intact.
+            const auto actualSources =
+              static_cast<std::uint32_t>(manifest.segmentCount);
             ready->admittedManifest.emplace(PendingRoot::AdmittedManifest{
               std::move(manifest), manifestFetchedAt, segmentsStartedAt, {}, {}});
             ready->operation.emplace(std::move(*authenticatedBatch));
-            if (!ready->operation->continueAfterManifest()) {
-              throw std::runtime_error("tensor manifest authority expired before member reads");
+            if (!ready->operation->continueAfterManifest(actualSources)) {
+              throw std::runtime_error("tensor manifest authority or source count rejected");
             }
             // The parked read owns its cancellation flag until the members settle.
             abortOnExit.cancelled.reset();
@@ -1737,8 +1759,10 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         const auto firstBatchIndex = (speculativeFirstStarted ||
           (!speculativeWholeUsed && collected.inlineFirstReceived)) ? 1U : 0U;
         if (authenticatedBatch) {
-          if (!resumingMembers && !authenticatedBatch->continueAfterManifest()) {
-            throw std::runtime_error("tensor manifest authority expired before member reads");
+          if (!resumingMembers &&
+              !authenticatedBatch->continueAfterManifest(
+                static_cast<std::uint32_t>(manifest.segmentCount))) {
+            throw std::runtime_error("tensor manifest authority or source count rejected");
           }
           NativeWorkScope wait(m_workStatistics, "dependency-next-batch-wait", NativeWorkKind::WAIT);
           auto result = authenticatedBatch->get();
@@ -2512,11 +2536,19 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
       chunks.emplace_back(packedPayload.data() + offset, count);
     }
     chunksWork.finish();
-    if (edge.segmentManifest &&
-        (edge.inlineFirstSegment || chunkSize != edge.segmentManifest->segmentPayloadBytes ||
-         chunks.size() != edge.segmentManifest->sourceSegments ||
-         chunks.size() > operation.maxSegments)) {
-      throw std::invalid_argument("tensor publication differs from its signed manifest geometry");
+    if (edge.segmentManifest) {
+      const auto& geometry = *edge.segmentManifest;
+      const bool sourceCountValid = geometry.discoverSourceSegments
+        ? chunks.size() >= 2 && chunks.size() <= geometry.sourceSegments
+        : chunks.size() == geometry.sourceSegments;
+      if (edge.inlineFirstSegment || chunkSize != geometry.segmentPayloadBytes ||
+          !sourceCountValid || geometry.sourceSegments > operation.maxSegments ||
+          geometry.sourceSegments > edge.maxSegments ||
+          geometry.sourceSegments >
+            ndn_service_framework::SegmentManifestVerifier::MAX_SOURCE_PACKETS) {
+        throw std::invalid_argument(
+          "tensor publication differs from its signed manifest geometry");
+      }
     }
     if (edge.declaredByV3) {
       if (edge.manifestDataName.empty() || edge.maxSegments == 0 ||
@@ -2743,9 +2775,11 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
         m_workStatistics, publicationInferenceEpochForEdge(edge));
       bool published = false;
       if (edge.segmentManifest) {
-        const auto count = edge.segmentManifest->sourceSegments;
+        const auto& geometry = *edge.segmentManifest;
+        const auto sealedMax = geometry.sourceSegments;
+        const auto actualSources = static_cast<std::uint32_t>(encodedSegments.size());
         std::vector<ndn::ConstBufferPtr> contents;
-        contents.reserve(count);
+        contents.reserve(actualSources);
         for (auto& segment : encodedSegments) {
           auto content = std::make_shared<ndn::Buffer>();
           content->swap(segment);
@@ -2755,7 +2789,7 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
         cachedPublication.manifest = m_ctx.publishManifestAuthenticatedExactData(
           edge.transportScope.empty() ? edge.scope : edge.transportScope,
           tensorManifestScope(edge, m_ctx.localProvider(), validatedNames.plannedName),
-          {count, limit, count}, contents,
+          {sealedMax, limit, actualSources}, contents,
           manifestWire, m_freshnessMs, &transportMetrics, m_exactPacketDiskBudget);
         if (!cachedPublication.manifest) {
           throw std::runtime_error("failed to publish manifest-authenticated tensor object");
@@ -2836,7 +2870,8 @@ NdnsfCollaborationDependencyIo::publishOutput(const std::string& sessionId,
             {"manifestBytes", manifestWire.size()}, {"segments", encodedSegments.size()},
             {"publishedDataPackets", edge.segmentManifest ? 1 + encodedSegments.size() +
               ndn_service_framework::SegmentManifestVerifier::pageCountFor(
-                edge.segmentManifest->sourceSegments) : publishedPacketCount},
+                static_cast<std::uint32_t>(encodedSegments.size())) :
+              publishedPacketCount},
             {"segmentManifest", edge.segmentManifest.has_value()},
             {"certificateSignatures", transportMetrics.manifestCertificateSignatures},
             {"inlineFirstSegment", !edge.segmentManifest &&

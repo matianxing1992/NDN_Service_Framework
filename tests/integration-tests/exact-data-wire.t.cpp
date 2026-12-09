@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -626,6 +627,181 @@ runSpec231ExactReadAuthorityCases(const std::vector<Spec231ReadFault>& faults)
 }
 
 } // namespace
+
+namespace {
+
+enum class VariableManifestExpectation
+{
+  COMPLETE,
+  REJECT_EXCESS_GEOMETRY,
+  REVOKE_BEFORE_RESUME
+};
+
+/** Exercise one bounded dynamic-manifest read from its validated root. */
+void
+runVariableManifestCase(uint32_t actualCount, uint32_t sealedMax,
+                        VariableManifestExpectation expectation)
+{
+  BootstrapProfile profile;
+  profile.providerCount = 2;
+  NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() == EnvironmentStatus::Ready);
+  environment.enableProductionIngressForTest();
+  environment.disconnectProviderPeerTransportForTest();
+  auto& provider = environment.provider(0);
+  auto& receiver = environment.provider(1);
+  auto& tx = environment.providerFace(0);
+  auto& rx = environment.providerFace(1);
+  std::atomic<bool> current{true};
+  ServiceProvider::CollaborationAssignment assignment;
+  assignment.role = "manifest-authority";
+  assignment.service = profile.serviceName;
+  assignment.workDeadline = std::chrono::steady_clock::now() + 90s;
+  assignment.workCurrent = [&] { return current.load(); };
+  const auto requestId =
+    ndn::Name("/fixture/manifest-variable").appendNumber(actualCount);
+  ServiceProvider::CollaborationContext producer(
+    provider, profile.userIdentity, requestId, RequestMessage(), assignment);
+  ServiceProvider::CollaborationContext consumer(
+    receiver, profile.userIdentity, requestId, RequestMessage(), assignment);
+  const SegmentManifestScope scope{provider.getName(),
+    ndn::Name(provider.getName()).append("NDNSF").append("TP")
+      .appendVersion(actualCount)};
+  const ndn::Buffer metadata{0, 1, 2, 3};
+  const auto original = ExactPublicationOracle::publishManifest(
+    producer, scope, actualCount, metadata, 65536, sealedMax);
+  BOOST_REQUIRE(original);
+  BOOST_CHECK_EQUAL(provider.evictImsPrefixForTest(scope.objectPrefix), 0U);
+  BOOST_CHECK(ExactPublicationOracle::replayManifest(producer, *original));
+
+  const auto actualPages = SegmentManifestVerifier::pageCountFor(actualCount);
+  const auto readMax = expectation == VariableManifestExpectation::REJECT_EXCESS_GEOMETRY
+    ? actualCount - 1 : sealedMax;
+  BOOST_CHECK_EQUAL(SegmentManifestVerifier::pageCountFor(sealedMax), 3U);
+
+  std::vector<ndn::Name> issued;
+  ndn::signal::ScopedConnection interests = rx.onSendInterest.connect(
+    [&] (const ndn::Interest& interest) {
+      if (scope.objectPrefix.isPrefixOf(interest.getName())) {
+        issued.push_back(interest.getName());
+      }
+      tx.receive(interest);
+    });
+  ndn::signal::ScopedConnection data = tx.onSendData.connect(
+    [&] (const ndn::Data& packet) { rx.receive(packet); });
+
+  auto awaitRoot = [&] (ServiceProvider::ExactDataFetchOperation& read) {
+    auto future = std::async(std::launch::async,
+      [&] { return read.getVerifiedManifest(); });
+    environment.pumpUntil(
+      [&] { return future.wait_for(0ms) == std::future_status::ready; });
+    return future.get();
+  };
+  std::size_t progress = 0;
+  std::size_t firstRead = 0;
+  auto operation = ExactPublicationOracle::readVariableManifest(consumer, scope,
+    readMax, [&] { ++progress; return true; }, 2s,
+    [&] (const std::exception_ptr& error) {
+      BOOST_CHECK(!error);
+      ++firstRead;
+    });
+  std::atomic<std::size_t> rootNotifications{0};
+  operation.notifyWhenReadable([&] { ++rootNotifications; });
+  BOOST_CHECK_EQUAL(rootNotifications.load(), 0U);
+  BOOST_CHECK(!operation.continueAfterManifest());
+  const auto root = awaitRoot(operation);
+  environment.pumpUntil([&] { return rootNotifications.load() != 0; });
+  if (expectation == VariableManifestExpectation::REJECT_EXCESS_GEOMETRY) {
+    BOOST_CHECK(!root);
+    BOOST_CHECK_EQUAL(rootNotifications.load(), 1U);
+    BOOST_CHECK_EQUAL(progress, 0U);
+    BOOST_REQUIRE_EQUAL(issued.size(), 1U);
+    BOOST_CHECK(issued.front() == scope.rootName());
+    environment.pumpUntil(
+      [&] { return operation.wait_for(0ms) == std::future_status::ready; });
+    BOOST_CHECK(!operation.get());
+    return;
+  }
+  BOOST_REQUIRE(root);
+  BOOST_CHECK_EQUAL(rootNotifications.load(), 1U);
+  BOOST_CHECK(*root == metadata);
+  BOOST_CHECK_EQUAL(firstRead, 1U);
+  BOOST_CHECK_EQUAL(progress, 0U);
+  BOOST_REQUIRE_EQUAL(issued.size(), 1U);
+  BOOST_CHECK(issued.front() == scope.rootName());
+  if (expectation == VariableManifestExpectation::REVOKE_BEFORE_RESUME) {
+    current.store(false);
+    BOOST_CHECK(!operation.continueAfterManifest(actualCount));
+    environment.pumpUntil(
+      [&] { return operation.wait_for(0ms) == std::future_status::ready; });
+    BOOST_CHECK(!operation.get());
+    BOOST_REQUIRE_EQUAL(issued.size(), 1U);
+    BOOST_CHECK(issued.front() == scope.rootName());
+    return;
+  }
+  BOOST_CHECK(!operation.continueAfterManifest(actualCount - 1));
+  BOOST_REQUIRE_EQUAL(issued.size(), 1U);
+  BOOST_REQUIRE(operation.continueAfterManifest(actualCount));
+  BOOST_CHECK(!operation.continueAfterManifest());
+  environment.pumpUntil(
+    [&] { return operation.wait_for(0ms) == std::future_status::ready; });
+  BOOST_REQUIRE(operation.wait_for(0ms) == std::future_status::ready);
+  const auto result = operation.get();
+  BOOST_REQUIRE(result);
+  BOOST_REQUIRE_EQUAL(result->contents.size(), actualCount);
+  for (uint32_t i = 0; i < actualCount; ++i) {
+    const ndn::Buffer expected{static_cast<uint8_t>(2 * i + 1),
+                               static_cast<uint8_t>(2 * i + 2)};
+    BOOST_CHECK(result->contents[i] == expected);
+  }
+  BOOST_CHECK_EQUAL(result->metrics.manifestCertificateValidations, 1U);
+  BOOST_CHECK_EQUAL(result->metrics.manifestVerifiedMembers,
+                    actualCount + actualPages);
+  BOOST_CHECK_EQUAL(result->metrics.rootControlInterests, 1U + actualPages);
+  BOOST_CHECK_EQUAL(result->metrics.originalInterests, actualCount);
+  BOOST_CHECK_EQUAL(result->metrics.retryCount.value_or(0), 0U);
+  BOOST_CHECK_EQUAL(result->metrics.interestCount.value_or(0),
+                    1U + actualPages + actualCount);
+
+  std::set<ndn::Name> expectedNames;
+  expectedNames.insert(scope.rootName());
+  for (uint32_t page = 0; page < actualPages; ++page) {
+    expectedNames.insert(scope.pageName(page));
+  }
+  for (uint32_t source = 0; source < actualCount; ++source) {
+    expectedNames.insert(scope.sourceName(source));
+  }
+  const auto baseName = [] (const ndn::Name& name) {
+    return !name.empty() && name.at(-1).isImplicitSha256Digest()
+      ? name.getPrefix(-1) : name;
+  };
+  BOOST_REQUIRE_EQUAL(issued.size(), expectedNames.size());
+  for (const auto& name : issued) {
+    BOOST_CHECK(expectedNames.erase(baseName(name)) == 1);
+  }
+  BOOST_CHECK(expectedNames.empty());
+}
+
+} // namespace
+
+BOOST_AUTO_TEST_CASE(ManifestReadDiscoversBoundedVariableGeometry)
+{
+  runVariableManifestCase(2, 300, VariableManifestExpectation::COMPLETE);
+  runVariableManifestCase(129, 300, VariableManifestExpectation::COMPLETE);
+}
+
+BOOST_AUTO_TEST_CASE(ManifestReadRejectsVariableGeometryBeyondSealedLimit)
+{
+  runVariableManifestCase(129, 300,
+                          VariableManifestExpectation::REJECT_EXCESS_GEOMETRY);
+}
+
+BOOST_AUTO_TEST_CASE(ManifestReadRevocationFencesVariableGeometryBeforeResume)
+{
+  runVariableManifestCase(129, 300,
+                          VariableManifestExpectation::REVOKE_BEFORE_RESUME);
+}
 
 BOOST_AUTO_TEST_SUITE(Spec181ExactDataWire)
 
