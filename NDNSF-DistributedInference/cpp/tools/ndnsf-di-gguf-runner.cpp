@@ -30,9 +30,15 @@
  * reads exactly tokens * n_embd_out F32 residuals with no count; a stage with
  * B == 0 reads none. A non-final stage replies with a uint32 residual count
  * followed by all residuals, while the final stage replies with the
- * vocabulary count and logits. `clear` remains unchanged.
+ * vocabulary count and logits. With `--report-resident-device-memory`, the
+ * reply to `clear` also carries a uint64 device allocation in MiB. Zero means
+ * the selected SDK does not supply a device allocation observation.
  */
 #include "llama.h"
+
+#ifdef NDNSF_DI_LLAMA_RESIDENT_MEMORY
+#include <llama-ext.h>
+#endif
 
 #include <algorithm>
 #include <charconv>
@@ -119,6 +125,7 @@ struct Options
   int oracleCut = 0;
   bool serve = false;
   bool serveIncremental = false;
+  bool reportResidentDeviceMemory = false;
   bool stageLayerBeginSet = false;
   bool stageLayerEndSet = false;
   std::uint32_t stageLayerBegin = 0;
@@ -162,6 +169,8 @@ parse(int argc, char** argv)
     }
     else if (flag == "--serve") options.serve = true;
     else if (flag == "--serve-incremental") options.serveIncremental = true;
+    else if (flag == "--report-resident-device-memory")
+      options.reportResidentDeviceMemory = true;
     else if (flag == "--stage-layer-begin") {
       if (options.stageLayerBeginSet)
         throw std::runtime_error("repeated --stage-layer-begin");
@@ -210,6 +219,8 @@ parse(int argc, char** argv)
     throw std::runtime_error("incremental CUDA execution requires an explicit device and layers");
   if (options.serveIncremental && options.context > (1 << 20))
     throw std::runtime_error("incremental context exceeds supported limit");
+  if (options.reportResidentDeviceMemory && (!options.serveIncremental || options.cudaDevice < 0))
+    throw std::runtime_error("resident device memory reporting requires incremental CUDA serving");
   if (options.stageLayerBeginSet != options.stageLayerEndSet)
     throw std::runtime_error("--stage-layer-begin and --stage-layer-end must be supplied together");
   if (options.stageLayerBeginSet) {
@@ -711,19 +722,47 @@ parseIncrementalTokens(std::string_view csv, std::size_t maximumTokens,
   return tokens;
 }
 
-void
-serveIncrementally(llama_context* context, int32_t contextTokens, llama_token vocabularySize,
-                   const StageServeConfig& stage)
+std::uint64_t
+residentDeviceMemoryMb([[maybe_unused]] const llama_context* context,
+                       [[maybe_unused]] ggml_backend_dev_t device)
 {
+#ifdef NDNSF_DI_LLAMA_RESIDENT_MEMORY
+  std::uint64_t bytes = 0;
+  for (const auto& [bufferType, usage] : llama_get_memory_breakdown(context)) {
+    if (!ggml_backend_buft_is_host(bufferType) &&
+        ggml_backend_buft_get_device(bufferType) == device) {
+      bytes += usage.total();
+    }
+  }
+  return bytes / (1024 * 1024);
+#else
+  return 0;
+#endif
+}
+
+using LlamaContextOwner = std::unique_ptr<llama_context, decltype(&llama_free)>;
+
+void
+serveIncrementally(LlamaContextOwner& contextOwner, llama_model* model,
+                   const llama_context_params& contextParams, const Options& options,
+                   llama_token vocabularySize, const StageServeConfig& stage,
+                   ggml_backend_dev_t reportDevice)
+{
+  const auto contextTokens = options.context;
   if (contextTokens <= 0 || vocabularySize <= 0)
     throw std::runtime_error("incremental serve requires a positive vocabulary and context");
   const auto residualWidth = static_cast<std::size_t>(stage.residualWidth);
   if (stage.enabled && residualWidth == 0)
     throw std::runtime_error("stage serve requires a positive residual width");
-  auto* const memory = llama_get_memory(context);
+  auto* context = contextOwner.get();
+  auto* memory = llama_get_memory(context);
   if (memory == nullptr)
     throw std::runtime_error("incremental serve has no memory");
   const auto configured = static_cast<std::uint64_t>(contextTokens);
+  // Mixed CPU/GPU expert misses choose kernels based on prior cache contents.
+  // Reuse the model but start the next admitted sequence with fresh placement.
+  const bool resetPlacement = reportDevice && options.moeCacheCpuSharePct > 0;
+  bool needsFreshContext = false;
   IncrementalServeState state;
   if (std::fwrite("GGUF", 1, 4, stdout) != 4 || std::fflush(stdout) != 0)
     throw std::runtime_error("incremental ready response write failed");
@@ -731,9 +770,13 @@ serveIncrementally(llama_context* context, int32_t contextTokens, llama_token vo
   while (std::getline(std::cin, line)) {
     if (line == "clear") {
       llama_memory_clear(memory, true);
+      needsFreshContext = resetPlacement && (needsFreshContext || state.reset);
       state = {};
       const std::uint32_t count = 0;
-      if (std::fwrite(&count, sizeof(count), 1, stdout) != 1 || std::fflush(stdout) != 0)
+      const auto deviceMemory = reportDevice ? residentDeviceMemoryMb(context, reportDevice) : 0;
+      if (std::fwrite(&count, sizeof(count), 1, stdout) != 1 ||
+          (reportDevice && std::fwrite(&deviceMemory, sizeof(deviceMemory), 1, stdout) != 1) ||
+          std::fflush(stdout) != 0)
         throw std::runtime_error("incremental clear response write failed");
       continue;
     }
@@ -762,8 +805,6 @@ serveIncrementally(llama_context* context, int32_t contextTokens, llama_token vo
     else {
       throw std::runtime_error("unknown incremental command");
     }
-    if (command == "reset")
-      llama_memory_clear(memory, true);
     std::vector<float> residualInput;
     std::size_t residualCount = 0;
     if (stage.enabled && tokens.size() > MAX_STAGE_FRAME_FLOATS / residualWidth)
@@ -779,6 +820,17 @@ serveIncrementally(llama_context* context, int32_t contextTokens, llama_token vo
                        [](float value) { return std::isfinite(value); })) {
         throw std::runtime_error("stage residual input is not finite");
       }
+    }
+    if (command == "reset") {
+      if (resetPlacement && (needsFreshContext || state.reset)) {
+        contextOwner.reset();
+        contextOwner.reset(llama_init_from_model(model, contextParams));
+        context = contextOwner.get();
+        if (!context || !(memory = llama_get_memory(context)))
+          throw std::runtime_error("incremental expert placement reset failed");
+        needsFreshContext = false;
+      }
+      llama_memory_clear(memory, true);
     }
     auto batch = llama_batch_init(static_cast<int32_t>(tokens.size()), 0, 1);
     for (std::size_t index = 0; index < tokens.size(); ++index) {
@@ -874,7 +926,7 @@ main(int argc, char** argv)
       modelParams.tensor_buft_overrides = cpuMoeOverrides;
     const auto modelOwner = std::unique_ptr<llama_model, decltype(&llama_model_free)>(
       loadRunnerModel(options, modelParams), llama_model_free);
-    const auto* model = modelOwner.get();
+    auto* model = modelOwner.get();
     if (model == nullptr) {
       std::fprintf(stderr, "model load failed\n");
       return 2;
@@ -933,8 +985,7 @@ main(int argc, char** argv)
       contextParams.cb_eval = OracleCapture::evaluate;
       contextParams.cb_eval_user_data = &capture;
     }
-    const auto contextOwner = std::unique_ptr<llama_context, decltype(&llama_free)>(
-      llama_init_from_model(modelOwner.get(), contextParams), llama_free);
+    LlamaContextOwner contextOwner(llama_init_from_model(model, contextParams), llama_free);
     auto* context = contextOwner.get();
     if (context == nullptr) {
       std::fprintf(stderr, "context init failed\n");
@@ -944,7 +995,8 @@ main(int argc, char** argv)
       const auto* vocabForServe = llama_model_get_vocab(model);
       const auto nVocabForServe = llama_vocab_n_tokens(vocabForServe);
       if (options.serveIncremental) {
-        serveIncrementally(context, options.context, nVocabForServe, stage);
+        serveIncrementally(contextOwner, model, contextParams, options, nVocabForServe, stage,
+                           options.reportResidentDeviceMemory ? devices[0] : nullptr);
         return 0;
       }
       std::string line;

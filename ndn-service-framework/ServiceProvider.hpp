@@ -274,6 +274,8 @@ namespace ndn_service_framework{
                 std::optional<ndn::Buffer> getVerifiedManifest();
                 /** Release proven member reads after the handler admits the root. */
                 bool continueAfterManifest();
+                /** Release members only when the root's actual source count matches. */
+                bool continueAfterManifest(std::uint32_t expectedActualSources);
                 void cancel();
               private:
                 friend class ServiceProvider;
@@ -1475,6 +1477,15 @@ namespace ndn_service_framework{
              * supplied certificate and private key. Production providers keep
              * using their process KeyChain. */
             void useSigningKeyChainForTest(ndn::KeyChain& keyChain);
+
+            /** Switch LocalMock Data signing to another certificate belonging
+             * to this Provider's identity inside the bound test KeyChain. */
+            void useSigningCertificateForTest(
+                const ndn::security::Certificate& cert);
+
+            /** Reload the LocalMock validator trust schema from a test
+             * trust.conf file. */
+            void reloadTrustSchemaForTest(const std::string& trustSchemaPath);
 
             /** Return whether the active LocalMock NAC-ABE Consumer has
              * obtained its DKEY. */

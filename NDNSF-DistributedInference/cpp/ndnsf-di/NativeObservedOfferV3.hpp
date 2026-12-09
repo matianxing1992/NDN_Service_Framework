@@ -6,6 +6,14 @@
 
 namespace ndnsf::di {
 
+/** Signed Provider capability for exact resident GGUF device-memory credit. */
+inline constexpr const char* NATIVE_GGUF_RESIDENT_DEVICE_MEMORY_V1 =
+  "gguf-resident-device-memory-v1";
+
+/** Signed Provider capability for exact idle warm-headroom accounting. */
+inline constexpr const char* NATIVE_GGUF_RESIDENT_WARM_DEVICE_MEMORY_V1 =
+  "gguf-resident-warm-device-memory-v1";
+
 struct NativeDeviceResourceObservationV3
 {
   std::string device;
@@ -43,6 +51,12 @@ struct NativeResidencyObservationV3
   std::uint64_t missingVerifiedBytes = 0;
   double estimatedAssemblyMs = 0;
   double estimatedLoadMs = 0;
+  /** Signed exact loaded resident device bytes; absent (zero) keeps legacy cost. */
+  std::uint64_t residentDeviceMemoryMb = 0;
+  /** Signed free headroom required for a new request on an idle exact loaded
+   * Strata session; it is not a claimed device allocation. Zero is absent and
+   * never appears together with residentDeviceMemoryMb. */
+  std::uint64_t residentWarmDeviceMemoryMb = 0;
 };
 
 /** Data-only decoded observation: no authentication, admission or lease authority.

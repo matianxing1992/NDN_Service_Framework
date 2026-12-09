@@ -140,11 +140,90 @@ requireFolder(const fs::path& directory)
 
 } // namespace
 
+NativeGgufStrataProfile
+openNativeGgufStrataProfile(const fs::path& manifest,
+                          const std::string& profileDigest,
+                          const std::string& sourceDigest, std::uint64_t maxBytes,
+                          const std::function<void()>& requireActive)
+{
+  if (requireActive)
+    requireActive();
+  if (!isDigest(profileDigest) || !isDigest(sourceDigest) || maxBytes == 0 ||
+      !manifest.is_absolute() || fs::canonical(manifest) != manifest) {
+    throw std::invalid_argument("DI_GGUF_STRATA_PROFILE_PATH");
+  }
+  const auto profile = nativeParseJson(readManifest(manifest), 4);
+  if (!profile.is_object() || profile.size() != 4 ||
+      profile.at("schema") != GGUF_STRATA_SCHEMA ||
+      profile.at("sourceDigest") != sourceDigest ||
+      nativePlanningDigest(nativeCanonicalJson(profile)) != profileDigest) {
+    throw std::invalid_argument("DI_GGUF_STRATA_PROFILE_IDENTITY");
+  }
+  const auto& arguments = profile.at("arguments");
+  const auto& files = profile.at("files");
+  if (!arguments.is_array() || arguments.empty() || arguments.size() > 128 ||
+      !files.is_array() || files.empty() || files.size() > 256) {
+    throw std::invalid_argument("DI_GGUF_STRATA_PROFILE_EXTENT");
+  }
+  NativeGgufStrataProfile result;
+  const auto root = manifest.parent_path().string();
+  constexpr std::string_view rootPlaceholder = "{root}";
+  for (const auto& field : arguments) {
+    auto argument = field.get<std::string>();
+    if (argument.empty() || argument.size() > 4096 || argument.find('\0') != argument.npos)
+      throw std::invalid_argument("DI_GGUF_STRATA_PROFILE_ARGUMENT");
+    for (auto pos = argument.find(rootPlaceholder); pos != argument.npos;
+         pos = argument.find(rootPlaceholder, pos + root.size())) {
+      argument.replace(pos, rootPlaceholder.size(), root);
+    }
+    result.arguments.push_back(std::move(argument));
+  }
+  std::set<fs::path> seen;
+  std::uint64_t remainingBytes = maxBytes;
+  for (const auto& row : files) {
+    if (requireActive)
+      requireActive();
+    if (!row.is_object() || row.size() != 3 || !row.at("bytes").is_number_unsigned())
+      throw std::invalid_argument("DI_GGUF_STRATA_PROFILE_FILE");
+    const auto local = row.at("path").get<std::string>();
+    const fs::path relative(local);
+    const auto bytes = row.at("bytes").get<std::uint64_t>();
+    const auto digest = row.at("digest").get<std::string>();
+    if (relative.empty() || relative.is_absolute() || relative != relative.lexically_normal() ||
+        local.find('\0') != local.npos ||
+        std::find(relative.begin(), relative.end(), fs::path("..")) != relative.end() ||
+        !seen.insert(relative).second || bytes == 0 || bytes > remainingBytes ||
+        !isDigest(digest)) {
+      throw std::invalid_argument("DI_GGUF_STRATA_PROFILE_FILE");
+    }
+    const auto path = manifest.parent_path() / relative;
+    if (fs::canonical(path) != path)
+      throw std::invalid_argument("DI_GGUF_STRATA_PROFILE_FILE");
+    const auto identity = deepseek::nativeGgufFileIdentity(path);
+    if (identity.size != bytes || deepseek::nativeGgufShardSha256(
+          path, bytes, requireActive, deepseek::GgufIntegrityReadMode::DROP_BEHIND) != digest ||
+        deepseek::nativeGgufFileIdentity(path) != identity) {
+      throw std::invalid_argument("DI_GGUF_STRATA_PROFILE_FILE_DIGEST");
+    }
+    remainingBytes -= bytes;
+    result.files.push_back(identity);
+  }
+  const auto& entry = result.arguments.front();
+  if (std::none_of(result.files.begin(), result.files.end(),
+      [&entry](const auto& identity) { return identity.path == entry; })) {
+    throw std::invalid_argument("DI_GGUF_STRATA_PROFILE_EXECUTABLE");
+  }
+  return result;
+}
+
 NativeGgufFolder
 openNativeGgufFolder(const fs::path& directory, const std::string& expectedDigest,
                      std::uint64_t maxSourceBytes, bool verifyPayload,
-                     const std::function<void()>& requireActive)
+                     const std::function<void()>& requireActive,
+                     std::vector<deepseek::GgufFileIdentity>* verifiedShardIdentities)
 {
+  if (verifiedShardIdentities && !verifyPayload)
+    throw std::invalid_argument("GGUF file identities require payload verification");
   requireFolder(directory);
   const auto manifest = parseManifest(readManifest(directory / FOLDER_MANIFEST), maxSourceBytes);
   if (!isDigest(expectedDigest) || nativePlanningDigest(manifest.canonical) != expectedDigest)
@@ -156,12 +235,19 @@ openNativeGgufFolder(const fs::path& directory, const std::string& expectedDiges
   result.tokenizerDigest = manifest.tokenizerDigest;
   result.sourceBytes = manifest.sourceBytes;
   auto indexBytes = GGUF_FOLDER_INDEX_BYTES;
+  std::vector<deepseek::GgufFileIdentity> identities;
+  // A serving Provider can rehash the folder while an existing model uses its cached pages.
+  const auto readMode = verifiedShardIdentities != nullptr
+    ? deepseek::GgufIntegrityReadMode::DROP_BEHIND
+    : deepseek::GgufIntegrityReadMode::BUFFERED;
   for (const auto& file : manifest.shards) {
     if (requireActive)
       requireActive();
     const auto path = directory / file.file;
     if (!fs::is_regular_file(fs::symlink_status(path)) || fs::file_size(path) != file.bytes)
       throw std::invalid_argument("DI_GGUF_FOLDER_SHARD_FILE");
+    const auto before = verifiedShardIdentities
+      ? std::optional(deepseek::nativeGgufFileIdentity(path)) : std::nullopt;
     if (indexBytes == 0)
       throw std::invalid_argument("DI_GGUF_FOLDER_INDEX_BUDGET");
     auto shard = deepseek::nativeReadGgufShardIndex(path, indexBytes);
@@ -170,9 +256,15 @@ openNativeGgufFolder(const fs::path& directory, const std::string& expectedDiges
     if (metadataNumber(shard, "split.no").value_or(0) != number ||
         metadataNumber(shard, "split.count").value_or(1) != manifest.shards.size())
       throw std::invalid_argument("DI_GGUF_FOLDER_SPLIT_METADATA");
-    if (verifyPayload && deepseek::nativeGgufShardSha256(path, file.bytes, requireActive) !=
-                           file.digest)
+    if (verifyPayload &&
+        deepseek::nativeGgufShardSha256(path, file.bytes, requireActive, readMode) !=
+          file.digest)
       throw std::invalid_argument("DI_GGUF_FOLDER_SHARD_DIGEST");
+    if (before) {
+      if (*before != deepseek::nativeGgufFileIdentity(path))
+        throw std::invalid_argument("DI_GGUF_RESIDENT_FILE_IDENTITY");
+      identities.push_back(*before);
+    }
     result.shards.push_back(std::move(shard));
   }
   const auto& first = result.shards.front();
@@ -200,6 +292,8 @@ openNativeGgufFolder(const fs::path& directory, const std::string& expectedDiges
     metadataNumber(first, result.architecture + ".hyper_connection.count").value_or(0);
   result.contextTokens = context;
   result.eosTokenId = static_cast<std::int64_t>(*eos);
+  if (verifiedShardIdentities)
+    *verifiedShardIdentities = std::move(identities);
   return result;
 }
 

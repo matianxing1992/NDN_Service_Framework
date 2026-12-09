@@ -372,6 +372,20 @@ NativeGroupProjectionBuilder::buildFromValidatedSealed(
       expand(projection.second.dataflow.mustFetch);
     }
   }
+  // A bounded prefill partition is meaningful only when the group capability
+  // also carries the compact epoch range that authorizes its derived slices.
+  for (const auto& projection : projections) {
+    if (projection.second.dataflow.endpointRange)
+      continue;
+    for (const auto* endpoints : {&projection.second.dataflow.mayPublish,
+                                  &projection.second.dataflow.mustFetch}) {
+      if (std::any_of(endpoints->begin(), endpoints->end(), [] (const auto& endpoint) {
+            return endpoint.prefillTokenCount != 0;
+          }))
+        throw std::invalid_argument(
+          "bounded prefill slices require a compact generation range");
+    }
+  }
   NativePlanProjectionBuilder::certify(projections, sealed, context.workStatistics);
   if (context.workStatistics) {
     context.workStatistics->observeMaximum("peak.projection.futureEndpointRecords",

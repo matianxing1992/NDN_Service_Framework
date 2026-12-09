@@ -85,17 +85,40 @@ struct RedistributionSpec
   bool completeOutput = false;
 };
 
-/** Geometry sealed into the name and endpoint digest of a manifest-authenticated tensor. */
+/** Geometry sealed into the name and endpoint digest of a manifest-authenticated tensor.
+ *
+ * In fixed mode `sourceSegments` is the exact source count. In discovery mode it
+ * is the signed upper bound and the authenticated root supplies the actual
+ * count. `segmentPayloadBytes` always remains the exact chunk size.
+ */
 struct TensorSegmentManifestGeometry
 {
   uint32_t sourceSegments = 0;
   uint32_t segmentPayloadBytes = 0;
+  bool discoverSourceSegments = false;
 
   bool operator==(const TensorSegmentManifestGeometry& other) const noexcept
   {
     return sourceSegments == other.sourceSegments &&
-           segmentPayloadBytes == other.segmentPayloadBytes;
+           segmentPayloadBytes == other.segmentPayloadBytes &&
+           discoverSourceSegments == other.discoverSourceSegments;
   }
+};
+
+/** One independently admitted slice of a bounded epoch-zero prefill.
+ *
+ * `position` is the absolute token offset from the start of the authenticated
+ * prefill prefix and `count` is the number of tokens in this slice, bounded to
+ * 1..512 for the initially qualified slice size. Each slice has its own
+ * admitted `inputsByScope`, while `generationInputTokenCount` and
+ * `generationLineage` still describe the complete logical epoch. The offsets
+ * are private Provider scheduling facts: they are not part of the plan,
+ * lineage, cache key or any wire identity.
+ */
+struct PrefillChunkContext
+{
+  std::uint32_t position = 0;
+  std::uint32_t count = 0;
 };
 
 struct DependencyEdge
@@ -168,6 +191,11 @@ struct DependencyEdge
   std::uint64_t round = 0;
   std::uint64_t namingOperationStride = 0;
   std::uint64_t microbatch = 0;
+  // Bounded epoch-zero prefill scheduling facts. `prefillTokenCount` is the
+  // complete admitted prompt length; `prefillChunk` is this ordered slice.
+  // Both are derived from the signed base endpoint and never serialized.
+  std::uint32_t prefillTokenCount = 0;
+  std::optional<PrefillChunkContext> prefillChunk;
   std::uint64_t noProgressDeadlineMs = 0;
   std::uint64_t hardDeadlineMs = 0;
   // Step binding for a sealed tensor-parallel edge. The worker matches a step's
@@ -277,6 +305,12 @@ struct RoleSpec
   std::string role;
   std::vector<DependencyEdge> inputs;
   std::vector<DependencyEdge> outputs;
+  // Ordered prefill-only slices after the normal initial edge. The first slice
+  // stays in `inputs`/`outputs` so its lineage and ordinary readiness path are
+  // unchanged; these vectors are consumed one slice at a time in microbatch
+  // order and are deliberately not a wait-all readiness set.
+  std::vector<DependencyEdge> prefillInputs;
+  std::vector<DependencyEdge> prefillOutputs;
   std::string requestId;
   std::uint64_t attemptEpoch = 0;
   // Request-scoped inference epoch. Epoch zero is prefill; every later epoch
@@ -396,6 +430,11 @@ struct RoleExecutionContext
   // Provider worker.  It lets downstream stages create position/mask inputs
   // even though they receive activations rather than input_ids.
   std::uint32_t generationInputTokenCount = 0;
+  // Optional bounded slice of one epoch-zero PREFILL invocation. Null keeps
+  // the ordinary whole-role path. A present value is valid only for a folder
+  // RANGE role with no predecessor state scope; the Provider must release or
+  // poison a partially advanced child before reusing the runner.
+  std::optional<PrefillChunkContext> prefillChunk;
   std::map<std::string, TensorBundle> inputsByScope;
   // Exact request-scoped dependency and redistribution contracts corresponding
   // to inputsByScope. Adapter runners use these to apply GATHER/SCATTER/RESHARD

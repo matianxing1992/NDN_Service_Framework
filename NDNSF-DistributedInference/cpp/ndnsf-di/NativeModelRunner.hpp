@@ -218,6 +218,18 @@ public:
   virtual std::optional<std::map<std::string, TensorBundle>>
   runStreamed(const RoleExecutionContext& ctx);
 
+  /**
+   * Return a Provider-local token preselected by the adapter for the exact
+   * terminal epoch named by sessionId/lineage, or nullopt when unsupported.
+   * The default keeps the ordinary logits path; this is not a wire contract
+   * and does not create a second sampling port.
+   */
+  virtual std::optional<std::int64_t>
+  localGreedyToken(const std::string&, const GenerationEpochLineageV1&) const
+  {
+    return std::nullopt;
+  }
+
   virtual const std::optional<ExecutionEvidence>&
   executionEvidence() const;
 

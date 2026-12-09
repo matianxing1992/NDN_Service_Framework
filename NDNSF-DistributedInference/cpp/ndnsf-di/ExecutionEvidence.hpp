@@ -27,6 +27,7 @@ enum class RunnerKind
   NativeGgufCuda,
   GgufFolderCpu,
   GgufFolderCuda,
+  GgufStrataCuda,
 };
 
 std::string toString(RunnerKind kind);
@@ -84,7 +85,8 @@ struct ExecutionEvidence
              runnerKind == RunnerKind::GgufFolderCpu) && deviceKind == "cpu") ||
            ((runnerKind == RunnerKind::OnnxRuntimeCuda ||
              runnerKind == RunnerKind::NativeGgufCuda ||
-             runnerKind == RunnerKind::GgufFolderCuda) && deviceKind == "cuda");
+             runnerKind == RunnerKind::GgufFolderCuda ||
+             runnerKind == RunnerKind::GgufStrataCuda) && deviceKind == "cuda");
   }
   bool
   warmupReady() const

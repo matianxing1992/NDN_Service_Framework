@@ -63,6 +63,17 @@ public:
   deriveGenerationEndpoint(const NativeTensorEndpointV3& base,
                            const NativeGenerationEndpointRangeV1& range,
                            std::uint64_t sequence);
+  /** Number of bounded slices for one signed prefill length; zero when the
+   * length is absent or outside the qualified derivation bound. */
+  static std::uint32_t prefillChunkCount(std::uint32_t tokenCount);
+  /** Admitted token count of one ordered slice, or zero when out of bounds. */
+  static std::uint32_t prefillChunkTokenCount(std::uint32_t tokenCount,
+                                              std::uint32_t ordinal);
+  /** Derive and certify one exact ordered slice from the signed base endpoint.
+   * Ordinal zero returns the base unchanged, so the initial endpoint and its
+   * lineage remain the ordinary path. */
+  static NativeTensorEndpointV3
+  derivePrefillChunkEndpoint(const NativeTensorEndpointV3& base, std::uint32_t ordinal);
 
 private:
   friend class NativeGroupProjectionBuilder;

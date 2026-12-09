@@ -2,6 +2,7 @@
 #include "tests/fixtures/test-resource-paths.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV3.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "ndn-service-framework/NetworkProbeRate.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
@@ -271,14 +272,8 @@ void makeInterRoleProbeInput(Input& input)
   candidate.candidateDigest = candidate.computedDigest();
 }
 
-std::string resignOfferAcceptingRole(
-  const std::string& wire, const std::string& addedRole)
+std::string signOffer(NativeJson offer)
 {
-  auto offer = nativeParseJson(wire);
-  auto acceptedRoles = offer.at("accepted_roles").get<std::vector<std::string>>();
-  if (std::find(acceptedRoles.begin(), acceptedRoles.end(), addedRole) == acceptedRoles.end())
-    acceptedRoles.push_back(addedRole);
-  offer["accepted_roles"] = std::move(acceptedRoles);
   offer["signature"] = "pending";
   const auto digest = decodeNativeProviderOfferV3(nativeCanonicalJson(offer)).offerDigest;
 
@@ -302,6 +297,17 @@ std::string resignOfferAcceptingRole(
     throw std::runtime_error("could not sign modified V3 placement fixture");
   offer["signature"] = std::string(reinterpret_cast<const char*>(encoded.data()), 88);
   return nativeCanonicalJson(offer);
+}
+
+std::string resignOfferAcceptingRole(
+  const std::string& wire, const std::string& addedRole)
+{
+  auto offer = nativeParseJson(wire);
+  auto acceptedRoles = offer.at("accepted_roles").get<std::vector<std::string>>();
+  if (std::find(acceptedRoles.begin(), acceptedRoles.end(), addedRole) == acceptedRoles.end())
+    acceptedRoles.push_back(addedRole);
+  offer["accepted_roles"] = std::move(acceptedRoles);
+  return signOffer(std::move(offer));
 }
 
 NativeJson makeV4PlacementSnapshot(
@@ -627,6 +633,210 @@ BOOST_AUTO_TEST_CASE(ProductionGpuOfferFeedsAdmissionAndMemoryConstrainedPlaceme
         pinned, input.ackDigest, input.roles, offers, 200, control), NativeNoFeasiblePlacement);
     }
   }
+}
+
+BOOST_AUTO_TEST_CASE(GgufResidentCreditUsesExactSignedLoadedProof)
+{
+  const auto fixture = oracle();
+  const auto sample = std::find_if(fixture.at("seal_cases").begin(),
+    fixture.at("seal_cases").end(), [] (const auto& row) { return row.at("name") == "cpu"; });
+  BOOST_REQUIRE(sample != fixture.at("seal_cases").end());
+  Input input(fixture, *sample);
+  BOOST_REQUIRE(!input.offers.empty());
+
+  // Reuse the maintained V3 assembly fixture as a whole-range GGUF folder role.
+  auto role = input.roles.front();
+  role.backend = GGUF_FOLDER_CUDA_BACKEND;
+  role.adapterId = GGUF_FOLDER_ADAPTER;
+  role.adapterVersion = "1";
+  role.backendAbi = GGUF_FOLDER_WHOLE_ABI;
+  role.ggufMaterialIndexDigest = nativePlanningDigest("gguf-material-index");
+  role.deviceSet.clear();
+  role.nodeIndices.clear();
+  role.canonicalInitializerDigest.clear();
+  role.assemblerDescriptorDigest.clear();
+  role.customOpDomains.clear();
+  role.sourceTransformV1.clear();
+  role.tensorShardV1.clear();
+  role.automaticContractDigest.clear();
+  role.artifactCoordinate.clear();
+  role.mergeKind.clear();
+  role.maxAssembledBytes = 0;
+  role.maxNodes = 0;
+  role.requiredDeviceMemoryMb = 9216;
+  std::vector<NativeSelectionRoleV3> roles{role};
+  const auto provider = input.offers.front().observation().provider;
+  const auto bootEpoch = input.offers.front().observation().bootEpoch;
+  const std::vector<std::string> capability{NATIVE_GGUF_RESIDENT_DEVICE_MEMORY_V1};
+
+  const auto request = nativeCanonicalJson(NativeJson{
+    {"schema", "ndnsf-di-request-envelope-v2"}, {"placementProfile", "DI_PLACEMENT_V3"},
+    {"request_id", input.context.requestId}, {"service", input.context.serviceName},
+    {"attempt", input.context.attempt}, {"plan_deadline_ms", input.context.deadlineMs},
+    {"model_identity_hash", input.context.modelDigest}, {"graphDigest", input.context.graphDigest}});
+  NativeOfferAdmission admission(fixture.at("policy").dump(),
+    {{fixture.at("key_id").get<std::string>(), fixture.at("public_pem").get<std::string>()}},
+    fixture.at("candidate"));
+
+  const auto issueWire = [&](std::uint64_t freeMb,
+                             const std::vector<std::string>& capabilities) {
+    NativeProviderOfferV3Config config;
+    config.provider = provider;
+    config.service = input.context.serviceName;
+    config.bootEpoch = bootEpoch;
+    config.signerKeyId = fixture.at("key_id").get<std::string>();
+    config.acceptedRoles = {role.role};
+    config.backends = {role.backend};
+    config.devices = {"cuda:0"};
+    config.capabilities = capabilities;
+    config.signDigest = [] (const std::string&) { return "fixture-signature-pending"; };
+    config.observeResources = [freeMb] (std::uint64_t nowMs,
+        const std::shared_ptr<NativeWorkStatistics>&) {
+      NativeDeviceResourceObservationV3 row;
+      row.device = "cuda:0";
+      row.totalMemoryMb = 11264;
+      row.freeMemoryMb = freeMb;
+      row.capturedAtMs = nowMs;
+      return std::vector<NativeDeviceResourceObservationV3>{row};
+    };
+    auto issued = issueNativeProviderOfferV3(
+      std::vector<std::uint8_t>(request.begin(), request.end()), config, 200);
+    if (!issued || !issued->status)
+      throw std::runtime_error("fixture GGUF CUDA offer was rejected");
+    return issued->payload;
+  };
+
+  const auto templateWire = issueWire(2622, capability);
+  const auto base = decodeNativeProviderOfferV3(templateWire);
+  BOOST_REQUIRE(base.residency.empty());
+  const NativeJson proof{
+    {"artifact_digest", role.artifactDigest}, {"role", role.role}, {"rank", role.rank},
+    {"tier", "GPU"}, {"device_set", NativeJson::array({std::string{"cuda:0"}})},
+    {"boot_epoch", base.bootEpoch}, {"process_epoch", base.bootEpoch},
+    {"topology_digest", base.topologyDigest},
+    {"captured_at_ms", base.capturedAtMs}, {"expires_at_ms", base.expiresAtMs},
+    {"proof_digest", nativePlanningDigest("gguf-resident-proof")},
+    {"residency_class", "LOADED_RUNTIME"},
+    {"identity_digest", role.artifactDigest},
+    {"assembly_spec_digest", role.recipeDigest},
+    {"model_manifest_digest", role.modelManifestDigest},
+    {"artifact_profile_digest", role.artifactProfileDigest},
+    {"graph_digest", role.graphDigest},
+    {"backend", GGUF_FOLDER_CUDA_BACKEND},
+    {"protection_epoch", role.protectionEpoch},
+    {"runtime_generation", std::uint64_t{1}},
+    {"fencing_token", "fence-1"},
+    {"missing_verified_bytes", std::uint64_t{0}},
+    {"estimated_assembly_ms", 0.0}, {"estimated_load_ms", 0.0},
+    {"resident_device_memory_mb", std::uint64_t{6743}}};
+
+  const auto admit = [&](std::uint64_t freeMb, const NativeJson* residency,
+                         const std::vector<std::string>& capabilities) {
+    auto value = nativeParseJson(issueWire(freeMb, capabilities));
+    if (residency != nullptr) value["residency"] = NativeJson::array({*residency});
+    const auto wire = signOffer(std::move(value));
+    auto ack = input.acks.front();
+    ndn::Buffer payload(wire.begin(), wire.end());
+    ack.ack.setPayload(payload, payload.size());
+    return admission.verify(ack, input.context, 200);
+  };
+
+  const ExtensionControl control{
+    std::chrono::steady_clock::now() + std::chrono::seconds(5), [] { return false; }};
+  const auto ordinary = [&](const std::vector<NativeAdmittedOfferV3>& offers) {
+    return NativePreSplitFirstPlacement().proposeRoles(
+      input.context, input.ackDigest, roles, offers, 200);
+  };
+  const auto fixed = [&](const std::vector<NativeAdmittedOfferV3>& offers) {
+    return NativeFixedProviderPlacement(
+      std::map<std::string, std::string>{{role.role, provider}}).proposeRoles(
+        input.context, input.ackDigest, roles, offers, 200, control);
+  };
+  const auto refusesDiscount = [&](const NativeJson& residency,
+                                   const std::vector<std::string>& capabilities) {
+    std::vector<NativeAdmittedOfferV3> offers;
+    offers.push_back(admit(2622, &residency, capabilities));
+    BOOST_CHECK_THROW(ordinary(offers), NativeNoFeasiblePlacement);
+    BOOST_CHECK_THROW(fixed(offers), NativeNoFeasiblePlacement);
+  };
+
+  // Measured cold capacity alone cannot cover the 9216 MiB role estimate.
+  std::vector<NativeAdmittedOfferV3> offers;
+  offers.push_back(admit(2622, nullptr, capability));
+  BOOST_CHECK_THROW(ordinary(offers), NativeNoFeasiblePlacement);
+  BOOST_CHECK_THROW(fixed(offers), NativeNoFeasiblePlacement);
+
+  // The exact signed 6743 MiB loaded proof leaves 2473 MiB incremental charge.
+  offers.clear();
+  offers.push_back(admit(2622, &proof, capability));
+  BOOST_REQUIRE_EQUAL(offers.front().observation().residency.size(), 1u);
+  BOOST_CHECK_EQUAL(
+    offers.front().observation().residency.front().residentDeviceMemoryMb, 6743u);
+  const auto proposal = ordinary(offers);
+  BOOST_REQUIRE_EQUAL(proposal.roles.size(), 1u);
+  BOOST_CHECK_EQUAL(proposal.roles.front().requiredDeviceMemoryMb, 9216u);
+  BOOST_CHECK_EQUAL(proposal.roles.front().backend, GGUF_FOLDER_CUDA_BACKEND);
+  BOOST_REQUIRE_EQUAL(proposal.roles.front().deviceSet.size(), 1u);
+  BOOST_CHECK_EQUAL(proposal.roles.front().deviceSet.front(), "cuda:0");
+  BOOST_CHECK_NO_THROW(validateNativeRolePlacement(proposal, roles, offers, 200));
+  const auto fixedProposal = fixed(offers);
+  BOOST_CHECK_EQUAL(fixedProposal.providerByRole.at(role.role), provider);
+  BOOST_CHECK_NO_THROW(validateNativeRolePlacement(fixedProposal, roles, offers, 200));
+
+  auto wrongRole = proof;
+  wrongRole["role"] = role.role + "/foreign";
+  refusesDiscount(wrongRole, capability);
+  auto wrongArtifact = proof;
+  wrongArtifact["artifact_digest"] = nativePlanningDigest("foreign-artifact");
+  refusesDiscount(wrongArtifact, capability);
+  auto wrongEpoch = proof;
+  wrongEpoch["boot_epoch"] = "foreign-boot";
+  refusesDiscount(wrongEpoch, capability);
+  auto wrongProcess = proof;
+  wrongProcess["process_epoch"] = "foreign-process";
+  refusesDiscount(wrongProcess, capability);
+  auto expired = proof;
+  expired["captured_at_ms"] = std::uint64_t{100};
+  expired["expires_at_ms"] = std::uint64_t{200};
+  refusesDiscount(expired, capability);
+  auto invalidRuntime = proof;
+  invalidRuntime["runtime_generation"] = std::uint64_t{0};
+  refusesDiscount(invalidRuntime, capability);
+  // The proof is signed but the offer lacks the resident-capability declaration.
+  refusesDiscount(proof, {});
+  // A 6743 MiB claim exceeds the measured 11264 - 7000 = 4264 MiB physical use.
+  offers.clear();
+  offers.push_back(admit(7000, &proof, capability));
+  BOOST_CHECK_THROW(ordinary(offers), NativeNoFeasiblePlacement);
+  BOOST_CHECK_THROW(fixed(offers), NativeNoFeasiblePlacement);
+
+  role.backend = GGUF_STRATA_CUDA_BACKEND;
+  role.backendAbi = GGUF_STRATA_WHOLE_ABI;
+  roles.front() = role;
+  const std::vector<std::string> warmCapability{NATIVE_GGUF_RESIDENT_WARM_DEVICE_MEMORY_V1};
+  auto warm = proof;
+  warm.erase("resident_device_memory_mb");
+  warm["backend"] = role.backend;
+  warm["resident_warm_device_memory_mb"] = std::uint64_t{1024};
+  offers.clear();
+  offers.push_back(admit(1481, &warm, warmCapability));
+  BOOST_REQUIRE_EQUAL(offers.front().observation().residency.size(), 1u);
+  BOOST_CHECK_EQUAL(offers.front().observation().residency.front().residentWarmDeviceMemoryMb,
+                    1024u);
+  const auto warmProposal = ordinary(offers);
+  BOOST_REQUIRE_EQUAL(warmProposal.roles.size(), 1u);
+  BOOST_CHECK_EQUAL(warmProposal.roles.front().requiredDeviceMemoryMb, 9216u);
+  BOOST_CHECK_EQUAL(fixed(offers).providerByRole.at(role.role), provider);
+  BOOST_CHECK_NO_THROW(validateNativeRolePlacement(warmProposal, roles, offers, 200));
+  for (const auto available : {1023u, 1481u}) {
+    offers.clear();
+    offers.push_back(admit(available, &warm,
+                          available == 1023u ? warmCapability : std::vector<std::string>{}));
+    BOOST_CHECK_THROW(ordinary(offers), NativeNoFeasiblePlacement);
+    BOOST_CHECK_THROW(fixed(offers), NativeNoFeasiblePlacement);
+  }
+  warm["artifact_profile_digest"] = nativePlanningDigest("another-strata-profile");
+  refusesDiscount(warm, warmCapability);
 }
 
 BOOST_AUTO_TEST_CASE(StepCapabilitiesReachSignedPlacementAndIndependentSealing)

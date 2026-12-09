@@ -3,10 +3,12 @@
 #include "ndn-service-framework/InvocationStream.hpp"
 #include "ndn-service-framework/HybridMessageCrypto.hpp"
 
-#include <chrono>
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -826,6 +828,250 @@ BOOST_AUTO_TEST_CASE(StreamEventConsumerReordersDeduplicatesAndClosesOnMatchingR
   BOOST_CHECK_EQUAL(errors, 0);
   BOOST_CHECK(consumerLifecycle->terminalAuthority()->state() ==
               StreamTerminalState::Completed);
+}
+
+BOOST_AUTO_TEST_CASE(StreamEventConsumerRollsBoundedExactWindow)
+{
+  ndn::KeyChain keyChain("pib-memory:spec282-rolling-window",
+                         "tpm-memory:spec282-rolling-window");
+  const ndn::Name provider("/test/provider/rolling-window");
+  const ndn::Name requester("/test/user/rolling-window");
+  const ndn::Name service("/LLM/RollingWindow");
+  const ndn::Name requestId("/request-rolling-window");
+  const auto identity = keyChain.createIdentity(provider, ndn::RsaKeyParams(2048));
+  const auto signingCertificate =
+    keyChain.createKey(identity, ndn::EcKeyParams()).getDefaultCertificate();
+
+  StreamBinding binding;
+  binding.requestId = requestId;
+  binding.requester = requester;
+  binding.serviceName = service;
+  binding.producer = provider;
+  binding.producerBootId = "boot-rolling-window";
+  binding.attemptEpoch = 1;
+  const std::string selectionDigest = "selection-digest-rolling-window";
+  binding.planDigest = computeStreamSha256(
+    ndn::span<const uint8_t>(
+      reinterpret_cast<const uint8_t*>(selectionDigest.data()),
+      selectionDigest.size()));
+  binding.generationId.fill(0x66);
+  binding.streamEpoch = 1;
+  binding.userToken = ndn::Buffer(
+    reinterpret_cast<const uint8_t*>("rolling-token"), 13);
+  binding.policyEpoch = 7;
+  binding.deadlineEpochMs = static_cast<uint64_t>(
+    std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count()) + 10000;
+  ndn::Buffer eventKey(32, 0x42);
+  binding.eventKeyCommitment = computeStreamSha256(
+    ndn::span<const uint8_t>(eventKey.data(), eventKey.size()));
+
+  StreamRequestOptions options;
+  options.generationId = binding.generationId;
+  options.streamEpoch = binding.streamEpoch;
+  options.eventKeyCommitment = binding.eventKeyCommitment;
+  options.deadlineEpochMs = binding.deadlineEpochMs;
+  options.maxEvents = 8;
+  options.interestWindow = 3;
+  options.reorderCapacity = 4;
+  options.maxEventRetries = 3;
+  options.interestLifetimeMs = 100;
+  options.maxEventWireBytes = 4096;
+
+  auto providerLifecycle = std::make_shared<StreamInvocationLifecycle>();
+  std::vector<PublishedStreamEvent> wire;
+  StreamEventPublisher publisher(
+    binding, options, eventKey, providerLifecycle, keyChain,
+    ndn::security::signingByCertificate(signingCertificate),
+    [&] (const PublishedStreamEvent& event) { wire.push_back(event); });
+  publisher.start();
+  const auto makePayload = [] (const char* text) {
+    return ndn::Buffer(reinterpret_cast<const uint8_t*>(text), std::strlen(text));
+  };
+  for (int index = 0; index < 6; ++index) {
+    const auto text = "token-" + std::to_string(index);
+    BOOST_REQUIRE(publisher.publish(
+      makePayload(text.c_str()),
+      std::chrono::steady_clock::now() + std::chrono::seconds(1)));
+  }
+  const auto completion = publisher.finish(
+    makePayload("final"), StreamFinishReason::Eos,
+    std::chrono::steady_clock::now() + std::chrono::seconds(1));
+  BOOST_REQUIRE(completion);
+  BOOST_REQUIRE_EQUAL(wire.size(), 7U);
+
+  auto consumerLifecycle = std::make_shared<StreamInvocationLifecycle>();
+  std::set<uint64_t> simulatedPending;
+  std::vector<uint64_t> issuedCursors;
+  std::vector<uint64_t> retiredCursors;
+  std::vector<std::string> received;
+  size_t maxPending = 0;
+  size_t retryAccounting = 0;
+  size_t cancelled = 0;
+  size_t errors = 0;
+  bool completed = false;
+  StreamEventConsumer consumer(
+    binding, options, eventKey, consumerLifecycle,
+    [&] (const ndn::Data& data) {
+      return ndn::security::verifySignature(data, signingCertificate);
+    },
+    [&] (const InvocationEventMessage& event) {
+      received.emplace_back(reinterpret_cast<const char*>(event.payload.data()),
+                            event.payload.size());
+    },
+    [&] (const ResponseMessage&) { completed = true; },
+    [&] (const StreamedInvocationError&) { ++errors; },
+    [&] (const ndn::Name& name) {
+      const auto parsed = parseInvocationEventName(name, binding);
+      BOOST_REQUIRE(parsed);
+      issuedCursors.push_back(parsed->cursor);
+      simulatedPending.insert(parsed->cursor);
+      maxPending = std::max(maxPending, simulatedPending.size());
+    },
+    [&] (const ndn::Name&) { ++retryAccounting; },
+    {}, {},
+    [&] (uint64_t cursor) {
+      retiredCursors.push_back(cursor);
+      simulatedPending.erase(cursor);
+    },
+    [&] {
+      ++cancelled;
+      simulatedPending.clear();
+    });
+  consumer.start();
+
+  // Priming issues exactly the accepted window and is not a retransmission.
+  consumer.prefetchWindow();
+  const std::vector<uint64_t> initialCursors{1, 2, 3};
+  BOOST_CHECK_EQUAL_COLLECTIONS(issuedCursors.begin(), issuedCursors.end(),
+                                initialCursors.begin(), initialCursors.end());
+  BOOST_CHECK_EQUAL(simulatedPending.size(), 3U);
+  BOOST_CHECK_EQUAL(maxPending, 3U);
+  BOOST_CHECK_EQUAL(retryAccounting, 0U);
+  BOOST_CHECK_EQUAL(consumer.retryCount(), 0);
+
+  // The authoritative expiry of the expected cursor consumes one bounded
+  // retry and re-expresses the same name; a speculative cursor must not.
+  consumer.onRetryTimeout(makeInvocationEventName(binding, 1),
+                          std::chrono::steady_clock::now());
+  BOOST_REQUIRE_EQUAL(issuedCursors.size(), 4U);
+  BOOST_CHECK_EQUAL(issuedCursors.back(), 1U);
+  BOOST_CHECK_EQUAL(retryAccounting, 1U);
+  BOOST_CHECK_EQUAL(consumer.retryCount(), 1);
+  BOOST_CHECK_LE(simulatedPending.size(), options.interestWindow);
+
+  // A future SVS delivery is buffered and retires its own speculative exact
+  // handle, but does not trigger a duplicate Interest or consume retries.
+  ndn::Data second;
+  second.wireDecode(ndn::Block(wire[1].signedWire));
+  BOOST_REQUIRE(consumer.accept(second));
+  BOOST_CHECK_EQUAL(consumer.expectedCursor(), 1U);
+  BOOST_CHECK_EQUAL(consumer.reorderSize(), 1U);
+  BOOST_CHECK_EQUAL(issuedCursors.size(), 4U);
+  BOOST_CHECK_EQUAL(simulatedPending.count(2), 0U);
+  BOOST_CHECK(std::find(retiredCursors.begin(), retiredCursors.end(), 2) !=
+              retiredCursors.end());
+
+  // Ordered progress drains the buffer and rolls the window by one new
+  // frontier cursor per delivery while keeping the in-flight bound at W.
+  ndn::Data first;
+  first.wireDecode(ndn::Block(wire[0].signedWire));
+  BOOST_REQUIRE(consumer.accept(first));
+  BOOST_CHECK_EQUAL(consumer.expectedCursor(), 3U);
+  BOOST_REQUIRE_EQUAL(issuedCursors.size(), 6U);
+  BOOST_CHECK_EQUAL(issuedCursors[4], 4U);
+  BOOST_CHECK_EQUAL(issuedCursors[5], 5U);
+  BOOST_CHECK_EQUAL(simulatedPending.size(), 3U);
+  BOOST_CHECK_EQUAL(maxPending, 3U);
+  BOOST_CHECK_EQUAL(retryAccounting, 1U);
+  BOOST_CHECK_EQUAL(consumer.retryCount(), 0);
+
+  // A duplicate of an already delivered event is suppressed without a new
+  // Interest, another retirement, or another application callback.
+  BOOST_REQUIRE(consumer.accept(first));
+  BOOST_CHECK_EQUAL(issuedCursors.size(), 6U);
+  BOOST_CHECK_EQUAL(received.size(), 2U);
+
+  // An SVS delivery outside the current ordered frontier retires the matching
+  // speculative handle instead of leaving it in the Face.
+  ndn::Data fifth;
+  fifth.wireDecode(ndn::Block(wire[4].signedWire));
+  BOOST_REQUIRE(consumer.accept(fifth));
+  BOOST_CHECK_EQUAL(consumer.expectedCursor(), 3U);
+  BOOST_CHECK_EQUAL(simulatedPending.count(5), 0U);
+  BOOST_CHECK_EQUAL(issuedCursors.size(), 6U);
+  BOOST_CHECK_EQUAL(simulatedPending.size(), 2U);
+
+  ndn::Data third;
+  third.wireDecode(ndn::Block(wire[2].signedWire));
+  BOOST_REQUIRE(consumer.accept(third));
+  BOOST_CHECK_EQUAL(consumer.expectedCursor(), 4U);
+  BOOST_REQUIRE_EQUAL(issuedCursors.size(), 7U);
+  BOOST_CHECK_EQUAL(issuedCursors.back(), 6U);
+  BOOST_CHECK_EQUAL(simulatedPending.size(), 2U);
+
+  ndn::Data fourth;
+  fourth.wireDecode(ndn::Block(wire[3].signedWire));
+  BOOST_REQUIRE(consumer.accept(fourth));
+  BOOST_CHECK_EQUAL(consumer.expectedCursor(), 6U);
+  BOOST_REQUIRE_EQUAL(issuedCursors.size(), 9U);
+  BOOST_CHECK_EQUAL(issuedCursors[7], 7U);
+  BOOST_CHECK_EQUAL(issuedCursors[8], 8U);
+  BOOST_CHECK_EQUAL(simulatedPending.size(), 3U);
+  BOOST_CHECK_EQUAL(maxPending, 3U);
+  BOOST_CHECK_EQUAL(consumer.reorderSize(), 0U);
+
+  // End may arrive before its preceding event.  It retires its own handle but
+  // remains buffered; terminal cancellation happens only when the ordered End
+  // actually closes the cursor.
+  ndn::Data end;
+  end.wireDecode(ndn::Block(wire[6].signedWire));
+  BOOST_REQUIRE(consumer.accept(end));
+  BOOST_CHECK_EQUAL(consumer.expectedCursor(), 6U);
+  BOOST_CHECK_EQUAL(consumer.reorderSize(), 1U);
+  BOOST_CHECK_EQUAL(simulatedPending.count(7), 0U);
+  BOOST_CHECK_EQUAL(issuedCursors.size(), 9U);
+  BOOST_CHECK_EQUAL(cancelled, 0U);
+
+  ndn::Data sixth;
+  sixth.wireDecode(ndn::Block(wire[5].signedWire));
+  BOOST_REQUIRE(consumer.accept(sixth));
+  BOOST_CHECK_EQUAL(consumer.expectedCursor(), 8U);
+  BOOST_CHECK_EQUAL(consumer.reorderSize(), 0U);
+  BOOST_CHECK_EQUAL(cancelled, 1U);
+  BOOST_CHECK(simulatedPending.empty());
+  BOOST_CHECK_EQUAL(issuedCursors.size(), 9U);
+  BOOST_CHECK_EQUAL(retryAccounting, 1U);
+
+  // Every cursor delivered at or before End was retired exactly once; the
+  // speculative cursor beyond End was released by terminal cancellation.
+  std::set<uint64_t> retiredSet(retiredCursors.begin(), retiredCursors.end());
+  for (uint64_t cursor = 1; cursor <= 7; ++cursor) {
+    BOOST_CHECK_EQUAL(retiredSet.count(cursor), 1U);
+  }
+  BOOST_CHECK_EQUAL(retiredSet.count(8), 0U);
+
+  // A late duplicate after End neither reopens the window nor issues retries.
+  BOOST_REQUIRE(consumer.accept(end));
+  BOOST_CHECK_EQUAL(cancelled, 1U);
+  BOOST_CHECK_EQUAL(issuedCursors.size(), 9U);
+
+  ResponseMessage response;
+  response.setStatus(true);
+  auto finalPayload = makePayload("final");
+  response.setPayload(finalPayload, finalPayload.size());
+  response.setStreamCompletion(*completion);
+  BOOST_REQUIRE(consumer.acceptResponse(response));
+  BOOST_CHECK(completed);
+  BOOST_CHECK(consumerLifecycle->user().state() == StreamUserLifecycleState::Completed);
+  BOOST_CHECK_EQUAL(errors, 0U);
+  BOOST_CHECK_EQUAL(cancelled, 1U);
+  BOOST_CHECK_EQUAL(retryAccounting, 1U);
+
+  // Terminal state cannot arm another exact Interest.
+  consumer.onInactivityTimeout(std::chrono::steady_clock::now());
+  BOOST_CHECK_EQUAL(issuedCursors.size(), 9U);
+  BOOST_CHECK_EQUAL(received.size(), 6U);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

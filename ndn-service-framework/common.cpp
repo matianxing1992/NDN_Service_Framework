@@ -682,16 +682,17 @@ public:
   tryFastValidateData(const ndn::Data& data, ValidationError& error) const
   {
     if (!m_compiledDataPolicy || m_rootValidityPeriods.empty() || m_pinnedKeys.empty() ||
-        data.getContentType() == ndn::tlv::ContentType_Key ||
-        data.getTag<ManifestRootValidationTag>() != nullptr) {
+        data.getContentType() == ndn::tlv::ContentType_Key) {
       return TrustSchemaValidator::FastValidateOutcome::Fallback;
     }
     const auto now = ndn::time::system_clock::now();
+    auto keyExpires = m_verifiedUntil;
     for (const auto& validity : m_rootValidityPeriods) {
       if (!validity.isValid(now)) {
         // Let the standard path execute resetVerifiedCertificates() and report EXPIRED_CERT.
         return TrustSchemaValidator::FastValidateOutcome::Fallback;
       }
+      keyExpires = std::min(keyExpires, validity.getPeriod().second);
     }
     if (now >= m_verifiedUntil) {
       return TrustSchemaValidator::FastValidateOutcome::Fallback;
@@ -707,6 +708,7 @@ public:
     const auto& keyLocatorName = keyLocator.getName();
     const ndn::security::transform::PublicKey* verifiedKey = nullptr;
     ndn::KeyType verifiedKeyType = ndn::KeyType::NONE;
+    const auto currentGen = m_generation->load(std::memory_order_acquire);
     if (const auto pinnedIt = m_pinnedKeys.find(keyLocatorName);
         pinnedIt != m_pinnedKeys.end()) {
       if (pinnedIt->second.ambiguous || !pinnedIt->second.publicKey ||
@@ -715,10 +717,10 @@ public:
       }
       verifiedKey = pinnedIt->second.publicKey.get();
       verifiedKeyType = pinnedIt->second.keyType;
+      keyExpires = std::min(keyExpires, pinnedIt->second.validity.getPeriod().second);
     }
     else if (const auto cachedIt = m_verifiedFastKeys.find(keyLocatorName);
              cachedIt != m_verifiedFastKeys.end()) {
-      const auto currentGen = m_generation->load(std::memory_order_acquire);
       if (cachedIt->second.ambiguous || !cachedIt->second.publicKey ||
           cachedIt->second.generation != currentGen ||
           now < cachedIt->second.notBefore || now >= cachedIt->second.expires) {
@@ -726,6 +728,7 @@ public:
       }
       verifiedKey = cachedIt->second.publicKey.get();
       verifiedKeyType = cachedIt->second.keyType;
+      keyExpires = std::min(keyExpires, cachedIt->second.expires);
     }
     else {
       return TrustSchemaValidator::FastValidateOutcome::Fallback;
@@ -773,6 +776,16 @@ public:
       error = ValidationError(ValidationError::INVALID_SIGNATURE,
         "Invalid signature of data `" + dataName.toUri() + "`");
       return TrustSchemaValidator::FastValidateOutcome::Rejected;
+    }
+    if (const auto tag = data.getTag<ManifestRootValidationTag>()) {
+      std::weak_ptr<const std::atomic<uint64_t>> generation = m_generation;
+      tag->get()->isCurrent = [generation, epoch = currentGen,
+                               started = now, expires = keyExpires] {
+        const auto live = generation.lock();
+        const auto current = ndn::time::system_clock::now();
+        return live && live->load(std::memory_order_acquire) == epoch &&
+               current >= started && current < expires;
+      };
     }
     return TrustSchemaValidator::FastValidateOutcome::Accepted;
   }

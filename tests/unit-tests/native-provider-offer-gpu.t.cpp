@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV3.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/cuda-device-memory.hpp"
 #include "NDNSF-DistributedInference/cpp/vendor/nlohmann/json.hpp"
@@ -73,6 +74,90 @@ BOOST_AUTO_TEST_CASE(GpuOfferWithoutMemoryObservationsFailsClosed)
   BOOST_REQUIRE(offer);
   BOOST_CHECK(!offer->status);
   BOOST_CHECK_EQUAL(signedOffers, 0);
+}
+
+BOOST_AUTO_TEST_CASE(ResidentDeviceMemoryIsSignedWithExactIdentityAndUnchangedFreeMemory)
+{
+  unsigned signedOffers = 0;
+  auto config = providerConfig(signedOffers);
+  config.backends = {"gguf-llama-folder-cuda"};
+  config.devices = {"cuda:0"};
+  config.capabilities = {NATIVE_GGUF_RESIDENT_DEVICE_MEMORY_V1};
+  config.observeResources = [] (std::uint64_t nowMs, const auto&) {
+    return std::vector<NativeDeviceResourceObservationV3>{
+      {"cuda:0", 11264, 2622, 0, 1, nowMs, {}}};
+  };
+  unsigned residentObservations = 0;
+  std::uint64_t residentMb = 6743;
+  std::uint64_t warmMb = 0;
+  const auto modelContentDigest = nativePlanningDigest("manifest");
+  const auto graphDigest = nativePlanningDigest("graph");
+  config.observeResidentDeviceMemory = [&] {
+    ++residentObservations;
+    NativeResidencyObservationV3 row;
+    row.artifactDigest = nativePlanningDigest("artifact");
+    row.role = "worker";
+    row.deviceSet = {"cuda:0"};
+    row.assemblySpecDigest = nativePlanningDigest("recipe");
+    row.modelManifestDigest = modelContentDigest;
+    row.artifactProfileDigest = nativePlanningDigest("profile");
+    row.graphDigest = graphDigest;
+    row.backend = config.backends.front();
+    row.protectionEpoch = "epoch-1";
+    row.runtimeGeneration = 2;
+    row.residentDeviceMemoryMb = residentMb;
+    row.residentWarmDeviceMemoryMb = warmMb;
+    return std::vector<NativeResidencyObservationV3>{row};
+  };
+  std::string signedDigest;
+  config.signDigest = [&] (const std::string& digest) {
+    signedDigest = digest;
+    return "signature";
+  };
+  const auto encoded = requestWire();
+  auto request = nlohmann::json::parse(encoded);
+  request["model"] = {{"content_digest", modelContentDigest}};
+  const auto measure = [&] {
+    const auto bytes = request.dump();
+    const auto issued = issueNativeProviderOfferV3({bytes.begin(), bytes.end()}, config, 1000);
+    BOOST_REQUIRE(issued);
+    BOOST_REQUIRE(issued->status);
+    return decodeNativeProviderOfferV3(issued->payload);
+  };
+  const auto warm = measure();
+  BOOST_CHECK_EQUAL(warm.offerDigest, signedDigest);
+  BOOST_CHECK_EQUAL(residentObservations, 1u);
+  BOOST_REQUIRE_EQUAL(warm.residency.size(), 1u);
+  BOOST_CHECK_EQUAL(warm.residency.front().residentDeviceMemoryMb, 6743u);
+  BOOST_CHECK_EQUAL(warm.residency.front().topologyDigest, warm.topologyDigest);
+  BOOST_CHECK_EQUAL(warm.residency.front().graphDigest, graphDigest);
+  BOOST_REQUIRE_EQUAL(warm.resources.size(), 1u);
+  BOOST_CHECK_EQUAL(warm.resources.front().freeMemoryMb, 2622u);
+
+  request["model"]["content_digest"] = nativePlanningDigest("different-model");
+  BOOST_CHECK(measure().residency.empty());
+  request["graph_digest"] = graphDigest;
+  BOOST_REQUIRE_EQUAL(measure().residency.size(), 1u);
+  residentMb = 9000;
+  BOOST_CHECK(measure().residency.empty());
+  config.capabilities.clear();
+  BOOST_CHECK(measure().residency.empty());
+  BOOST_CHECK_EQUAL(residentObservations, 4u);
+
+  config.backends = {"gguf-strata-folder-cuda"};
+  config.capabilities = {NATIVE_GGUF_RESIDENT_WARM_DEVICE_MEMORY_V1};
+  residentMb = 0;
+  warmMb = 1024;
+  const auto headroom = measure();
+  BOOST_REQUIRE_EQUAL(headroom.residency.size(), 1u);
+  BOOST_CHECK_EQUAL(headroom.residency.front().residentWarmDeviceMemoryMb, 1024u);
+  BOOST_CHECK_EQUAL(headroom.residency.front().residentDeviceMemoryMb, 0u);
+  BOOST_CHECK_EQUAL(headroom.resources.front().freeMemoryMb, 2622u);
+  warmMb = 2623;
+  BOOST_CHECK(measure().residency.empty());
+  warmMb = 1024;
+  residentMb = 1;
+  BOOST_CHECK(measure().residency.empty());
 }
 
 BOOST_AUTO_TEST_CASE(OfferWorkObserverClosesBeforeDeliveryAndCannotChangeAdmission)

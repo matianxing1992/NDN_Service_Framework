@@ -269,6 +269,22 @@ NativeJson jsonValue(const NativeExecutionRoleV3& value)
   return result;
 }
 
+/** The one two-field shape shared by every manifest geometry serializer.
+ *
+ * A discovered geometry seals only an upper bound, so it uses the explicit
+ * `max_source_segments` spelling. Fixed geometry keeps the historical
+ * `source_segments` bytes unchanged.
+ */
+NativeJson tensorSegmentManifestJson(const TensorSegmentManifestGeometry& geometry)
+{
+  if (geometry.discoverSourceSegments) {
+    return NativeJson{{"max_source_segments", geometry.sourceSegments},
+      {"segment_payload_bytes", geometry.segmentPayloadBytes}};
+  }
+  return NativeJson{{"source_segments", geometry.sourceSegments},
+    {"segment_payload_bytes", geometry.segmentPayloadBytes}};
+}
+
 NativeJson jsonValue(const NativeTensorEndpointV3& value, bool includeNamingBinding)
 {
   auto result = NativeJson::object();
@@ -302,13 +318,19 @@ NativeJson jsonValue(const NativeTensorEndpointV3& value, bool includeNamingBind
   result["manifest_digest"] = value.manifestDigest;
   if (value.inlineFirstSegment) result["inline_first_segment"] = true;
   if (value.segmentManifest) {
-    result["segment_manifest_v1"] = {{"source_segments", value.segmentManifest->sourceSegments},
-      {"segment_payload_bytes", value.segmentManifest->segmentPayloadBytes}};
+    result["segment_manifest_v1"] = tensorSegmentManifestJson(*value.segmentManifest);
   }
   if (value.continuationSegmentManifest) {
-    const auto& geometry = *value.continuationSegmentManifest;
-    result["continuation_segment_manifest_v1"] = {{"source_segments", geometry.sourceSegments},
-      {"segment_payload_bytes", geometry.segmentPayloadBytes}};
+    result["continuation_segment_manifest_v1"] =
+      tensorSegmentManifestJson(*value.continuationSegmentManifest);
+  }
+  // Bounded epoch-zero prefill partition. Absent fields keep every ordinary
+  // and legacy endpoint digest byte-identical.
+  if (value.prefillTokenCount != 0)
+    result["prefill_token_count_v1"] = value.prefillTokenCount;
+  if (value.prefillTailSegmentManifest) {
+    result["prefill_tail_segment_manifest_v1"] =
+      tensorSegmentManifestJson(*value.prefillTailSegmentManifest);
   }
   result["security_profile"] = value.securityProfile;
   if (includeNamingBinding && !value.namingCapabilityDigest.empty())
@@ -745,13 +767,16 @@ validateSelectionRoleFields(const NativeSelectionRoleV3& role,
     isSha256Digest(role.artifactProfileDigest) && isSha256Digest(role.graphDigest) &&
     isSha256Digest(role.adapterDescriptorDigest);
   const bool ggufFolder = isGgufFolderBackend(role.backend);
+  const bool ggufStrata = role.backend == GGUF_STRATA_CUDA_BACKEND;
   const bool ggufBackend = ggufFolder || role.backend == "deepseek-v41-gguf-cpu" ||
                            role.backend == "deepseek-v41-gguf-cuda";
   if (ggufBackend || !role.ggufMaterialIndexDigest.empty()) {
     if (!isSha256Digest(role.ggufMaterialIndexDigest) || !completeNativeIdentity ||
         role.adapterId != (ggufFolder ? GGUF_FOLDER_ADAPTER : "deepseek-v41") ||
         role.roleKind != "PIPELINE_RANGE" ||
-        (ggufFolder && role.backendAbi != GGUF_FOLDER_RANGE_ABI &&
+        (ggufStrata && role.backendAbi != GGUF_STRATA_RANGE_ABI &&
+         (role.backendAbi != GGUF_STRATA_WHOLE_ABI || role.layerBegin != 0)) ||
+        (ggufFolder && !ggufStrata && role.backendAbi != GGUF_FOLDER_RANGE_ABI &&
          (role.backendAbi != GGUF_FOLDER_WHOLE_ABI || role.layerBegin != 0)) ||
         role.rank != 0 || role.tensorParallelDegree != 0 || role.tensorParallelRank != 0 ||
         !ggufBackend ||
@@ -941,14 +966,18 @@ executionRoleFromV3Json(const boost::property_tree::ptree& node)
 }
 
 TensorSegmentManifestGeometry
-makeSegmentManifestGeometry(uint64_t sourceSegments, uint64_t segmentPayloadBytes)
+makeSegmentManifestGeometry(uint64_t sourceSegments, uint64_t segmentPayloadBytes,
+                            bool discoverSourceSegments = false)
 {
   using ndn_service_framework::SegmentManifestVerifier;
+  // The upper bound in discovery mode is still a signed packet count, so the
+  // same minimum, ceiling and chunk-byte checks apply.
   if (sourceSegments < 2 || sourceSegments > SegmentManifestVerifier::MAX_SOURCE_PACKETS ||
       segmentPayloadBytes == 0 || segmentPayloadBytes > ndn::MAX_NDN_PACKET_SIZE) {
     throw std::invalid_argument("invalid V3 manifest-authenticated tensor geometry");
   }
-  return {static_cast<uint32_t>(sourceSegments), static_cast<uint32_t>(segmentPayloadBytes)};
+  return {static_cast<uint32_t>(sourceSegments), static_cast<uint32_t>(segmentPayloadBytes),
+          discoverSourceSegments};
 }
 
 void validateNativeTensorEndpointV3(const NativeTensorEndpointV3& endpoint)
@@ -960,18 +989,60 @@ void validateNativeTensorEndpointV3(const NativeTensorEndpointV3& endpoint)
     throw std::invalid_argument("invalid tensor naming capability digest");
   if (endpoint.inlineFirstSegment && endpoint.sourceKind != "ROLE")
     throw std::invalid_argument("inline first segment requires a ROLE endpoint");
+  const bool chunkedPrefill = endpoint.prefillTokenCount != 0;
   for (const auto* geometry : {&endpoint.segmentManifest, &endpoint.continuationSegmentManifest}) {
     if (!*geometry) continue;
-    (void)makeSegmentManifestGeometry((*geometry)->sourceSegments, (*geometry)->segmentPayloadBytes);
+    (void)makeSegmentManifestGeometry((*geometry)->sourceSegments,
+                                      (*geometry)->segmentPayloadBytes,
+                                      (*geometry)->discoverSourceSegments);
     if (endpoint.sourceKind != "ROLE" || endpoint.consumerRoles.empty() ||
         (endpoint.namingOperationStride == 0 && endpoint.consumerRoles.size() != 1) ||
         (*geometry)->sourceSegments > endpoint.segmentCount ||
         (geometry == &endpoint.segmentManifest && endpoint.inlineFirstSegment) ||
-        (endpoint.namingOperationStride != 0 && endpoint.operation != "TENSOR_PARTIAL") ||
+        (chunkedPrefill && (endpoint.operation != "PIPELINE" ||
+                            endpoint.consumerRoles.size() != 1 ||
+                            geometry == &endpoint.continuationSegmentManifest)) ||
+        (!chunkedPrefill && endpoint.namingOperationStride != 0 &&
+         endpoint.operation != "TENSOR_PARTIAL" &&
+         (endpoint.operation != "PIPELINE" || endpoint.consumerRoles.size() != 1 ||
+          endpoint.round >= endpoint.namingOperationStride ||
+          geometry == &endpoint.continuationSegmentManifest)) ||
         (geometry == &endpoint.continuationSegmentManifest &&
          (endpoint.namingOperationStride == 0 || endpoint.round >= endpoint.namingOperationStride))) {
       throw std::invalid_argument("invalid V3 manifest-authenticated tensor endpoint");
     }
+  }
+  if (chunkedPrefill) {
+    const auto chunks =
+      NativePlanProjectionBuilder::prefillChunkCount(endpoint.prefillTokenCount);
+    if (endpoint.sourceKind != "ROLE" || endpoint.operation != "PIPELINE" ||
+        endpoint.namingOperationStride == 0 ||
+        endpoint.round >= endpoint.namingOperationStride ||
+        endpoint.consumerRoles.size() != 1 || endpoint.microbatch >= chunks ||
+        !endpoint.segmentManifest || endpoint.inlineFirstSegment ||
+        endpoint.continuationSegmentManifest || chunks < 2) {
+      throw std::invalid_argument("invalid bounded prefill tensor endpoint");
+    }
+    const auto tail = endpoint.prefillTokenCount % NATIVE_PREFILL_CHUNK_TOKENS_V1;
+    if (tail == 0) {
+      if (endpoint.prefillTailSegmentManifest)
+        throw std::invalid_argument("prefill endpoint declares an unused tail geometry");
+    }
+    else {
+      if (!endpoint.prefillTailSegmentManifest)
+        throw std::invalid_argument("prefill endpoint lacks its tail geometry");
+      (void)makeSegmentManifestGeometry(
+        endpoint.prefillTailSegmentManifest->sourceSegments,
+        endpoint.prefillTailSegmentManifest->segmentPayloadBytes,
+        endpoint.prefillTailSegmentManifest->discoverSourceSegments);
+      if (endpoint.prefillTailSegmentManifest->sourceSegments > endpoint.segmentCount ||
+          endpoint.prefillTailSegmentManifest->segmentPayloadBytes !=
+            endpoint.segmentManifest->segmentPayloadBytes)
+        throw std::invalid_argument("prefill tail geometry differs from its base slice");
+    }
+  }
+  else if (endpoint.prefillTailSegmentManifest) {
+    throw std::invalid_argument("prefill tail geometry requires a prefill token count");
   }
   if ((endpoint.prefetchBundleBytes == 0) != (endpoint.prefetchSegmentBytes == 0) ||
       endpoint.prefetchSegmentBytes > ndn::MAX_NDN_PACKET_SIZE ||
@@ -1069,17 +1140,29 @@ tensorEndpointFromV3Json(const boost::property_tree::ptree& node, const std::str
     -> std::optional<TensorSegmentManifestGeometry> {
     const auto shape = node.get_child_optional(key);
     if (!shape) return std::nullopt;
+    const auto fixedCount = shape->count("source_segments");
+    const auto boundedCount = shape->count("max_source_segments");
     if (node.count(key) != 1 || !shape->data().empty() || shape->size() != 2 ||
-        shape->count("source_segments") != 1 || shape->count("segment_payload_bytes") != 1 ||
-        !shape->get_child("source_segments").empty() ||
+        shape->count("segment_payload_bytes") != 1 ||
+        fixedCount + boundedCount != 1) {
+      throw std::invalid_argument("invalid tensor segment manifest endpoint fields");
+    }
+    const char* countKey = fixedCount == 1 ? "source_segments" : "max_source_segments";
+    if (!shape->get_child(countKey).empty() ||
         !shape->get_child("segment_payload_bytes").empty()) {
       throw std::invalid_argument("invalid tensor segment manifest endpoint fields");
     }
-    return makeSegmentManifestGeometry(shape->get<uint64_t>("source_segments"),
-      shape->get<uint64_t>("segment_payload_bytes"));
+    return makeSegmentManifestGeometry(shape->get<uint64_t>(countKey),
+      shape->get<uint64_t>("segment_payload_bytes"), fixedCount != 1);
   };
   endpoint.segmentManifest = readManifestGeometry("segment_manifest_v1");
   endpoint.continuationSegmentManifest = readManifestGeometry("continuation_segment_manifest_v1");
+  endpoint.prefillTailSegmentManifest =
+    readManifestGeometry("prefill_tail_segment_manifest_v1");
+  const auto prefillTokenCount = node.get<std::uint64_t>("prefill_token_count_v1", 0);
+  if (prefillTokenCount > std::numeric_limits<std::uint32_t>::max())
+    throw std::invalid_argument("invalid V3 prefill token count");
+  endpoint.prefillTokenCount = static_cast<std::uint32_t>(prefillTokenCount);
   if (endpoint.sourceKind == "ROLE")
     endpoint.namingCapabilityDigest = namingCapability;
   endpoint.manifestDigest = node.get<std::string>("manifest_digest", "");
@@ -1192,6 +1275,23 @@ validateNativeRoleDataflowContractV3(const NativeRoleDataflowContractV3& dataflo
             " manifestEqual=" + (certified.manifestDigest == endpoint.manifestDigest ? "1" : "0") +
             " diff=" + diff);
         }
+        if (endpoint.prefillTokenCount != 0) {
+          const auto chunks = NativePlanProjectionBuilder::prefillChunkCount(
+            endpoint.prefillTokenCount);
+          if (chunks < 2)
+            throw std::invalid_argument("prefill base endpoint has no bounded slices");
+          std::set<std::string> sliceDigests{endpoint.endpointDigest};
+          for (std::uint32_t ordinal = 1; ordinal < chunks; ++ordinal) {
+            const auto slice = NativePlanProjectionBuilder::derivePrefillChunkEndpoint(
+              endpoint, ordinal);
+            if (slice.microbatch != ordinal ||
+                slice.prefillTokenCount != endpoint.prefillTokenCount ||
+                slice.round != endpoint.round || slice.operation != endpoint.operation ||
+                slice.consumerRoles != endpoint.consumerRoles ||
+                !sliceDigests.insert(slice.endpointDigest).second)
+              throw std::invalid_argument("prefill slice derivation is not ordered or exact");
+          }
+        }
       }
     }
     auto recipe = jsonValue(dataflow);
@@ -1216,7 +1316,6 @@ validateNativeRoleDataflowContractV3(const NativeRoleDataflowContractV3& dataflo
       throw std::invalid_argument("compact generation dataflow digest mismatch: " + diff);
     }
   }
-
   std::set<std::string> endpointDigests;
   for (const auto& endpoint : dataflow.mayPublish) {
     validateNativeTensorEndpointV3(endpoint);
@@ -1307,6 +1406,15 @@ dataflowFromV3Json(const boost::property_tree::ptree& node)
     dataflow.endpointRange = NativeGenerationEndpointRangeV1{
       range->get<std::uint64_t>("epoch_count"), range->get<std::uint64_t>("operation_stride")};
   }
+  if (!dataflow.endpointRange) {
+    for (const auto* endpoints : {&dataflow.mayPublish, &dataflow.mustFetch}) {
+      if (std::any_of(endpoints->begin(), endpoints->end(), [] (const auto& endpoint) {
+            return endpoint.prefillTokenCount != 0;
+          }))
+        throw std::invalid_argument(
+          "serialized bounded prefill slices require a compact generation range");
+    }
+  }
   validateNativeRoleDataflowContractV3(dataflow);
   return dataflow;
 }
@@ -1366,6 +1474,8 @@ sameTensorEndpoint(const NativeTensorEndpointV3& left,
          left.inlineFirstSegment == right.inlineFirstSegment &&
          left.segmentManifest == right.segmentManifest &&
          left.continuationSegmentManifest == right.continuationSegmentManifest &&
+         left.prefillTokenCount == right.prefillTokenCount &&
+         left.prefillTailSegmentManifest == right.prefillTailSegmentManifest &&
          left.manifestDigest == right.manifestDigest &&
          left.securityProfile == right.securityProfile &&
          left.noProgressDeadlineMs == right.noProgressDeadlineMs &&
@@ -3124,6 +3234,10 @@ NativeFixedExecutionTemplateV1 normalizeExecutionTemplate(NativeFixedExecutionTe
       endpoint.inlineFirstSegment = false;
       endpoint.segmentManifest.reset();
       endpoint.continuationSegmentManifest.reset();
+      // The bounded prefill partition and its exact slice geometry are
+      // invocation facts carried by the compact binding, not the fixed template.
+      endpoint.prefillTokenCount = 0;
+      endpoint.prefillTailSegmentManifest.reset();
       if (endpoint.sourceKind == "APPLICATION_INPUT")
         endpoint.tensorDigest = endpoint.layoutDigest = endpoint.targetLayoutDigest = fixedTemplateDigestPlaceholder();
       endpoint.manifestDigest = fixedTemplateDigestPlaceholder();
@@ -3280,12 +3394,18 @@ segmentManifestBinding(const NativeJson& binding, const char* key)
   if (shape == binding.end()) {
     return std::nullopt;
   }
-  requireOnlyBindingKeys(*shape, {"source_segments", "segment_payload_bytes"});
-  if (shape->size() != 2) {
+  requireOnlyBindingKeys(*shape,
+    {"source_segments", "max_source_segments", "segment_payload_bytes"});
+  const bool fixed = shape->contains("source_segments");
+  const bool bounded = shape->contains("max_source_segments");
+  if (!shape->is_object() || shape->size() != 2 || fixed == bounded ||
+      !shape->contains("segment_payload_bytes")) {
     throw std::invalid_argument("invalid invocation segment manifest fields");
   }
-  return makeSegmentManifestGeometry(unsignedBinding(*shape, "source_segments"),
-                                     unsignedBinding(*shape, "segment_payload_bytes"));
+  const char* countKey = fixed ? "source_segments" : "max_source_segments";
+  return makeSegmentManifestGeometry(unsignedBinding(*shape, countKey),
+                                     unsignedBinding(*shape, "segment_payload_bytes"),
+                                     bounded);
 }
 
 NativeJson dependencyBindingsJson(const std::vector<NativeDependencySpec>& dependencies)
@@ -3342,13 +3462,17 @@ NativeJson endpointBindingsJson(const std::vector<NativeTensorEndpointV3>& endpo
     }
     if (endpoint.inlineFirstSegment) binding["inline_first_segment"] = true;
     if (endpoint.segmentManifest) {
-      binding["segment_manifest_v1"] = {{"source_segments", endpoint.segmentManifest->sourceSegments},
-        {"segment_payload_bytes", endpoint.segmentManifest->segmentPayloadBytes}};
+      binding["segment_manifest_v1"] = tensorSegmentManifestJson(*endpoint.segmentManifest);
     }
     if (endpoint.continuationSegmentManifest) {
-      const auto& geometry = *endpoint.continuationSegmentManifest;
-      binding["continuation_segment_manifest_v1"] = {{"source_segments", geometry.sourceSegments},
-        {"segment_payload_bytes", geometry.segmentPayloadBytes}};
+      binding["continuation_segment_manifest_v1"] =
+        tensorSegmentManifestJson(*endpoint.continuationSegmentManifest);
+    }
+    if (endpoint.prefillTokenCount != 0)
+      binding["prefill_token_count_v1"] = endpoint.prefillTokenCount;
+    if (endpoint.prefillTailSegmentManifest) {
+      binding["prefill_tail_segment_manifest_v1"] =
+        tensorSegmentManifestJson(*endpoint.prefillTailSegmentManifest);
     }
     result.push_back(std::move(binding));
   }
@@ -3404,7 +3528,8 @@ NativeRoleDataflowContractV3 bindFixedTemplateDataflow(
       requireOnlyBindingKeys(binding, {"producer_namespace", "requester", "group_id", "group_epoch", "microbatch",
         "segment_count", "manifest_digest", "endpoint_digest", "no_progress_deadline_ms", "hard_deadline_ms",
         "tensor_digest", "layout_digest", "target_layout_digest", "prefetch_bundle_bytes", "prefetch_segment_bytes",
-        "inline_first_segment", "segment_manifest_v1", "continuation_segment_manifest_v1"});
+        "inline_first_segment", "segment_manifest_v1", "continuation_segment_manifest_v1",
+        "prefill_token_count_v1", "prefill_tail_segment_manifest_v1"});
       const bool input = endpoint.sourceKind == "APPLICATION_INPUT";
       for (const auto* field : {"tensor_digest", "layout_digest", "target_layout_digest"})
         if (binding.contains(field) != input) throw std::invalid_argument("invocation input binding fields mismatch");
@@ -3432,6 +3557,19 @@ NativeRoleDataflowContractV3 bindFixedTemplateDataflow(
         binding, "continuation_segment_manifest_v1");
       if (endpoint.continuationSegmentManifest && !compact)
         throw std::invalid_argument("continuation segment manifest requires a compact generation range");
+      if (binding.contains("prefill_token_count_v1")) {
+        const auto count = unsignedBinding(binding, "prefill_token_count_v1");
+        if (count > std::numeric_limits<std::uint32_t>::max())
+          throw std::invalid_argument("invocation prefill token count is out of range");
+        endpoint.prefillTokenCount = static_cast<std::uint32_t>(count);
+      }
+      else {
+        endpoint.prefillTokenCount = 0;
+      }
+      endpoint.prefillTailSegmentManifest = segmentManifestBinding(
+        binding, "prefill_tail_segment_manifest_v1");
+      if (endpoint.prefillTailSegmentManifest && !compact)
+        throw std::invalid_argument("prefill tail manifest requires a compact generation range");
       if (!input) endpoint.namingCapabilityDigest = namingCapability;
       if (input) {
         endpoint.tensorDigest = binding.at("tensor_digest").get<std::string>();
@@ -3775,7 +3913,8 @@ void validateNativeSelectionInvocationBindingShapeV1(const NativeJson& value)
       requireOnlyBindingKeys(binding, {"producer_namespace", "requester", "group_id", "group_epoch", "microbatch",
         "segment_count", "manifest_digest", "endpoint_digest", "no_progress_deadline_ms", "hard_deadline_ms",
         "tensor_digest", "layout_digest", "target_layout_digest", "prefetch_bundle_bytes", "prefetch_segment_bytes",
-        "inline_first_segment", "segment_manifest_v1", "continuation_segment_manifest_v1"});
+        "inline_first_segment", "segment_manifest_v1", "continuation_segment_manifest_v1",
+        "prefill_token_count_v1", "prefill_tail_segment_manifest_v1"});
       for (const auto* field : {"producer_namespace", "requester", "group_id", "group_epoch", "manifest_digest", "endpoint_digest"})
         if (!binding.at(field).is_string()) throw std::invalid_argument("invocation endpoint binding must be a string");
       if (rangeInvocation &&
@@ -3798,6 +3937,13 @@ void validateNativeSelectionInvocationBindingShapeV1(const NativeJson& value)
       (void)segmentManifestBinding(binding, "segment_manifest_v1");
       if (segmentManifestBinding(binding, "continuation_segment_manifest_v1") && !rangeInvocation)
         throw std::invalid_argument("continuation segment manifest requires a compact generation range");
+      if (binding.contains("prefill_token_count_v1") &&
+          unsignedBinding(binding, "prefill_token_count_v1") >
+            std::numeric_limits<std::uint32_t>::max())
+        throw std::invalid_argument("invocation prefill token count is out of range");
+      if (segmentManifestBinding(binding, "prefill_tail_segment_manifest_v1") &&
+          !rangeInvocation)
+        throw std::invalid_argument("prefill tail manifest requires a compact generation range");
     }
   }
   if (value.contains("generation_contract"))
@@ -5133,23 +5279,41 @@ roleSpecFromSelectionProjectionV3Impl(
   const auto& dataflow = projection.dataflow;
   std::vector<NativeTensorEndpointV3> currentPublishes;
   std::vector<NativeTensorEndpointV3> currentFetches;
+  std::vector<NativeTensorEndpointV3> prefillPublishes;
+  std::vector<NativeTensorEndpointV3> prefillFetches;
   if (dataflow.endpointRange) {
     if (validateGenerationContract) {
       validateNativeRoleDataflowContractV3(dataflow);
       validateTensorNamingStrideContract(dataflow, projection.generationContract);
     }
-    const auto derive = [&](const auto& endpoints) {
+    const auto derive = [&](const auto& endpoints, auto& slices) {
       std::vector<NativeTensorEndpointV3> current;
       current.reserve(endpoints.size());
       for (const auto& endpoint : endpoints) {
         if (endpoint.sourceKind != "ROLE" && sequence != 0) continue;
         current.push_back(NativePlanProjectionBuilder::deriveGenerationEndpoint(
           endpoint, *dataflow.endpointRange, sequence));
+        // Epoch zero keeps the first bounded slice as the ordinary initial
+        // edge. Every remaining slice is an ordered prefill-only edge; later
+        // epochs must not derive them again.
+        if (sequence == 0 && endpoint.sourceKind == "ROLE" &&
+            endpoint.prefillTokenCount != 0) {
+          if (!slices.empty())
+            throw std::invalid_argument(
+              "a role direction cannot bind multiple bounded prefill edges");
+          const auto chunks = NativePlanProjectionBuilder::prefillChunkCount(
+            endpoint.prefillTokenCount);
+          if (chunks < 2)
+            throw std::invalid_argument("prefill endpoint has no bounded slices");
+          for (std::uint32_t ordinal = 1; ordinal < chunks; ++ordinal)
+            slices.push_back(NativePlanProjectionBuilder::derivePrefillChunkEndpoint(
+              endpoint, ordinal));
+        }
       }
       return current;
     };
-    currentPublishes = derive(dataflow.mayPublish);
-    currentFetches = derive(dataflow.mustFetch);
+    currentPublishes = derive(dataflow.mayPublish, prefillPublishes);
+    currentFetches = derive(dataflow.mustFetch, prefillFetches);
   }
   const auto& mayPublish = dataflow.endpointRange ? currentPublishes : dataflow.mayPublish;
   const auto& mustFetch = dataflow.endpointRange ? currentFetches : dataflow.mustFetch;
@@ -5269,6 +5433,11 @@ roleSpecFromSelectionProjectionV3Impl(
     // Separate local tensor storage scopes without changing the transport
     // authorization group. tensorId remains the adapter tensor identity.
     edge.scope = runtimeScopeFor(endpoint);
+    // Slices after the initial one share the signed dependency but must not
+    // alias its local storage slot. The ordinal is the signed microbatch that
+    // already distinguishes their object names.
+    if (endpoint.prefillTokenCount != 0 && endpoint.microbatch != 0)
+      edge.scope += "/prefill/" + std::to_string(endpoint.microbatch);
     edge.producerRole = endpoint.producerRole;
     edge.consumerRole = endpoint.consumerRole;
     edge.consumerRoles = endpoint.consumerRoles;
@@ -5322,6 +5491,18 @@ roleSpecFromSelectionProjectionV3Impl(
     edge.namingLayerEnd = endpoint.namingLayerEnd;
     edge.namingPortId = endpoint.namingPortId;
     edge.microbatch = endpoint.microbatch;
+    edge.prefillTokenCount = endpoint.prefillTokenCount;
+    if (endpoint.prefillTokenCount != 0) {
+      const auto position = static_cast<std::uint64_t>(endpoint.microbatch) *
+        NATIVE_PREFILL_CHUNK_TOKENS_V1;
+      if (position >= endpoint.prefillTokenCount)
+        throw std::invalid_argument("prefill slice starts outside its admitted prefix");
+      const auto remaining = endpoint.prefillTokenCount - position;
+      edge.prefillChunk = PrefillChunkContext{
+        static_cast<std::uint32_t>(position),
+        static_cast<std::uint32_t>(std::min<std::uint64_t>(
+          remaining, NATIVE_PREFILL_CHUNK_TOKENS_V1))};
+    }
     edge.noProgressDeadlineMs = endpoint.noProgressDeadlineMs;
     edge.hardDeadlineMs = endpoint.hardDeadlineMs;
     // The endpoint names the sealed dependency it carries material for. Comparing that
@@ -5410,6 +5591,12 @@ roleSpecFromSelectionProjectionV3Impl(
   for (const auto& endpoint : mustFetch) {
     if (atSequence(endpoint)) spec.inputs.push_back(makeEdge(endpoint, false));
   }
+  spec.prefillInputs.reserve(prefillFetches.size());
+  for (const auto& endpoint : prefillFetches)
+    spec.prefillInputs.push_back(makeEdge(endpoint, false));
+  spec.prefillOutputs.reserve(prefillPublishes.size());
+  for (const auto& endpoint : prefillPublishes)
+    spec.prefillOutputs.push_back(makeEdge(endpoint, true));
   for (const auto& dependency : projection.plan.dependencies) {
     if (!isSharedTensorPartial(dependency)) continue;
     const auto checkBinding = [&] (const auto& edges, const auto& roles) {

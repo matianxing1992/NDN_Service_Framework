@@ -78,7 +78,39 @@ DecodeStateIdentityV1 samplingIdentity()
   return identity;
 }
 
-Observations sample(NamedTensor logits, bool seeded = false, std::uint64_t seed = 0)
+class LocalGreedyRunner final : public NativeModelRunner
+{
+public:
+  explicit LocalGreedyRunner(std::optional<std::int64_t> token)
+    : m_token(token)
+  {
+  }
+
+  std::map<std::string, TensorBundle>
+  run(const RoleExecutionContext& ctx) override
+  {
+    m_session = ctx.sessionId;
+    m_lineage = ctx.generationLineage;
+    return {};
+  }
+
+  std::optional<std::int64_t>
+  localGreedyToken(const std::string& session,
+                   const GenerationEpochLineageV1& lineage) const override
+  {
+    if (session != m_session || !m_lineage || !(lineage == *m_lineage))
+      throw std::runtime_error("incorrect local token lineage");
+    return m_token;
+  }
+
+private:
+  std::optional<std::int64_t> m_token;
+  std::string m_session;
+  std::optional<GenerationEpochLineageV1> m_lineage;
+};
+
+Observations sample(NamedTensor logits, bool seeded = false, std::uint64_t seed = 0,
+                    std::shared_ptr<LocalGreedyRunner> localRunner = {})
 {
   // Observations outlive IO and the worker runtime, including exception drain.
   Observations observed;
@@ -92,10 +124,13 @@ Observations sample(NamedTensor logits, bool seeded = false, std::uint64_t seed 
     {"evidence.planDigest", digest('0')}, {"evidence.providerName", identity.providerIdentity},
     {"evidence.providerBootId", identity.providerBootId}, {"state.securityEpoch", "1"},
     {"state.generationId", identity.generationId}, {"state.schemaDigest", identity.stateSchemaDigest}};
-  auto runner = makeNativeModelRunner([logits](const RoleExecutionContext&) {
-    return std::map<std::string, TensorBundle>{{"onnx-output-bundle",
-      makeEncodedTensorBundle("onnx-output-bundle", {logits})}};
-  });
+  std::shared_ptr<NativeModelRunner> runner = localRunner;
+  if (!runner) {
+    runner = makeNativeModelRunner([logits](const RoleExecutionContext&) {
+      return std::map<std::string, TensorBundle>{{"onnx-output-bundle",
+        makeEncodedTensorBundle("onnx-output-bundle", {logits})}};
+    });
+  }
   runtime.registerRunner(spec, runner);
   NativeExecutionPlan plan; plan.roles = {spec.role};
   NativeDependencySpec feedback;
@@ -112,6 +147,8 @@ Observations sample(NamedTensor logits, bool seeded = false, std::uint64_t seed 
   config.lineagePlanDigest = digest('0'); config.maxEpochs = 1;
   config.stateIdentityTemplate = identity; config.positionPolicyDigest = identity.positionDigest;
   config.samplingDigest = digest('1'); config.prepareRunner = [runner] { return runner; };
+  if (localRunner)
+    config.localGreedyVocabulary = 4;
   config.initialInputs = {{"input_ids", makeEncodedTensorBundle("prompt", {
     NamedTensor{"input_ids", TensorElementType::Int64, {1, 1}, bytes<std::int64_t>({1})}})}};
   config.eventSink = [&observed](const std::vector<std::uint8_t>&) {
@@ -504,6 +541,29 @@ BOOST_AUTO_TEST_CASE(Spec220WorkerFetchTimingPreservesOriginalProvenance)
       }
     }
   }
+}
+
+BOOST_AUTO_TEST_CASE(Spec282LocalGreedyTokenUsesExecutedLineage)
+{
+  requireToken(sample({}, false, 0, std::make_shared<LocalGreedyRunner>(3)), 3);
+}
+
+BOOST_AUTO_TEST_CASE(Spec282LocalGreedyRejectsBeforeTokenPublication)
+{
+  const auto check = [](const Observations& result, const std::string& error) {
+    BOOST_CHECK_NE(result.error.find(error), std::string::npos);
+    BOOST_CHECK_EQUAL(result.events, 0);
+    BOOST_CHECK(result.feedback.empty());
+    BOOST_CHECK(result.final.empty());
+  };
+  check(sample({}, false, 0, std::make_shared<LocalGreedyRunner>(std::nullopt)),
+        "LOCAL_GREEDY_TOKEN_MISSING");
+  check(sample({}, false, 0, std::make_shared<LocalGreedyRunner>(-1)),
+        "LOCAL_GREEDY_TOKEN_INVALID");
+  check(sample({}, false, 0, std::make_shared<LocalGreedyRunner>(4)),
+        "LOCAL_GREEDY_TOKEN_INVALID");
+  check(sample({}, true, 7, std::make_shared<LocalGreedyRunner>(3)),
+        "invalid local greedy sampling contract");
 }
 
 BOOST_AUTO_TEST_CASE(Spec189LogitsHalfAndFloatUseLastTimestep)

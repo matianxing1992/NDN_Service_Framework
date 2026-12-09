@@ -1,6 +1,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeObservedOfferV3.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 
 #include <algorithm>
 #include <set>
@@ -77,7 +78,8 @@ NativeResidencyObservationV3 residency(NativeJson& value)
     "process_epoch", "topology_digest", "captured_at_ms", "expires_at_ms", "proof_digest",
     "residency_class", "identity_digest", "assembly_spec_digest", "model_manifest_digest",
     "artifact_profile_digest", "graph_digest", "backend", "protection_epoch", "runtime_generation",
-    "fencing_token", "missing_verified_bytes", "estimated_assembly_ms", "estimated_load_ms"});
+    "fencing_token", "missing_verified_bytes", "estimated_assembly_ms", "estimated_load_ms",
+    "resident_device_memory_mb", "resident_warm_device_memory_mb"});
   NativeResidencyObservationV3 result;
   required(value, {"artifact_digest", "role", "rank", "tier"});
 #define TEXT(member, key) result.member = field<std::string>(value, key)
@@ -96,6 +98,21 @@ NativeResidencyObservationV3 residency(NativeJson& value)
   UINT(missingVerifiedBytes, "missing_verified_bytes");
   result.estimatedAssemblyMs = field<double>(value, "estimated_assembly_ms");
   result.estimatedLoadMs = field<double>(value, "estimated_load_ms");
+  // Optional so a legacy offer keeps its exact signed digest. When present the
+  // signed value must be an unsigned integer; non-loaded rows never receive credit.
+  if (value.contains("resident_device_memory_mb"))
+    result.residentDeviceMemoryMb = field<std::uint64_t>(value, "resident_device_memory_mb");
+  // Warm headroom is a distinct, positive proof scoped to the Strata CUDA
+  // backend. It cannot coexist with the claimed cold allocation field.
+  if (value.contains("resident_warm_device_memory_mb")) {
+    result.residentWarmDeviceMemoryMb =
+      field<std::uint64_t>(value, "resident_warm_device_memory_mb");
+    require(result.residentWarmDeviceMemoryMb > 0 &&
+            !value.contains("resident_device_memory_mb") &&
+            result.residencyClass == "LOADED_RUNTIME" && result.tier == "GPU" &&
+            result.backend == GGUF_STRATA_CUDA_BACKEND,
+            "invalid warm resident device memory observation");
+  }
 #undef TEXT
 #undef UINT
   require(digest(result.artifactDigest) && !result.role.empty() && !result.bootEpoch.empty() &&

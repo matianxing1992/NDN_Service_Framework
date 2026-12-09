@@ -258,6 +258,12 @@ executableRoleForEpoch(const NativeEpochCoordinatorConfig& config,
     edge.requestId = executable.requestId;
     edge.attemptEpoch = executable.attemptEpoch;
   }
+  for (auto* slices : {&executable.prefillInputs, &executable.prefillOutputs}) {
+    for (auto& edge : *slices) {
+      edge.requestId = executable.requestId;
+      edge.attemptEpoch = executable.attemptEpoch;
+    }
+  }
 
   executable.inferenceEpoch = epoch;
   if (config.stateIdentityTemplate) {
@@ -1429,6 +1435,29 @@ sampleToken(const std::map<std::string, TensorBundle>& outputs,
   throw std::logic_error("native sampler failed to select a token");
 }
 
+std::int64_t
+sampleLocalGreedyToken(const ProviderRoleResult& roleResult,
+                       const RoleSpec& executable,
+                       const NativeEpochCoordinatorConfig& config)
+{
+  // Consume a token only from the runner that actually produced this result.
+  if (!roleResult.runner)
+    throw std::runtime_error("LOCAL_GREEDY_RUNNER_REQUIRED");
+  if (roleResult.exactForwardCacheHit)
+    throw std::runtime_error("LOCAL_GREEDY_CACHE_HIT_UNSUPPORTED");
+  if (!executable.generationLineage)
+    throw std::runtime_error("LOCAL_GREEDY_LINEAGE_REQUIRED");
+  const auto token = roleResult.runner->localGreedyToken(
+    config.sessionId, *executable.generationLineage);
+  if (!token)
+    throw std::runtime_error("LOCAL_GREEDY_TOKEN_MISSING");
+  if (*token < 0 ||
+      static_cast<std::uint64_t>(*token) >= config.localGreedyVocabulary) {
+    throw std::runtime_error("LOCAL_GREEDY_TOKEN_INVALID");
+  }
+  return *token;
+}
+
 std::string
 jsonEscape(const std::string& value)
 {
@@ -1598,6 +1627,23 @@ public:
     }
     if (!terminalRole && config.eventSink) {
       throw std::invalid_argument("only the terminal role may publish token events");
+    }
+    if (config.localGreedyVocabulary != 0) {
+      // Reject an unsupported compact-sampling request before any computation.
+      if (!terminalRole) {
+        throw std::invalid_argument(
+          "local greedy token requires terminal role ownership");
+      }
+      if (config.samplingMode != "Greedy" ||
+          config.samplingTemperature != 0.0 ||
+          config.samplingRepetitionPenalty != 1.0 ||
+          config.samplingTopK == 0 ||
+          config.samplingTopK > config.localGreedyVocabulary ||
+          !std::isfinite(config.samplingTopP) ||
+          config.samplingTopP <= 0.0 || config.samplingTopP > 1.0) {
+        throw std::invalid_argument(
+          "invalid local greedy sampling contract");
+      }
     }
     stateRelease.emplace(config.runtime, config.sessionId, config.role);
     generated.reserve(config.maxEpochs);
@@ -1998,7 +2044,7 @@ private:
     auto& executable = current.role;
     const auto& epochLineage = current.lineage;
     const auto checkpointFinalization = current.checkpointFinalization;
-    const auto& cacheObservation = current.cache;
+    auto& cacheObservation = current.cache;
     traceEpoch("role_done", config.role, epoch);
     if (roleResult.executionEvidence && roleResult.executionEvidence->executionCompleted)
       lastRoleExecutionEvidence = roleResult.executionEvidence;
@@ -2019,6 +2065,10 @@ private:
       if (!checkpointFinalization) {
         recordRuntimeMetrics();
       }
+      if (roleResult.additionalPrefillInputExtent >
+          std::numeric_limits<std::size_t>::max() - cacheObservation.actualNewInputExtent)
+        throw std::overflow_error("native epoch cache observation extent overflow");
+      cacheObservation.actualNewInputExtent += roleResult.additionalPrefillInputExtent;
       result.cacheObservations.push_back(cacheObservation);
       ++result.epochsExecuted;
 
@@ -2134,8 +2184,9 @@ private:
       }
       const auto samplingTiming = detail::nativePhaseStarted();
       NativeWorkScope sampleWork(config.workStatistics, "epoch-sample", NativeWorkKind::LOCAL);
-      const auto token = sampleToken(roleResult.outputsByScope, config,
-                                     generated, epoch);
+      const auto token = config.localGreedyVocabulary == 0
+        ? sampleToken(roleResult.outputsByScope, config, generated, epoch)
+        : sampleLocalGreedyToken(roleResult, executable, config);
       sampleWork.finish();
       detail::logNativeWorkPhase(config.requestId, "epoch_sample_token",
                                 samplingTiming, config.role,

@@ -861,6 +861,69 @@ BOOST_FIXTURE_TEST_CASE(ProtectedRuntimeCompactGenerationAuthorizesOnlySealedCur
     certifyFlow(value);
     BOOST_CHECK_THROW(changed.validate(), std::invalid_argument);
   }
+
+  auto slicedBinding = binding;
+  auto& slicedFlow = *slicedBinding.compactDataflow;
+  auto& base = slicedFlow.mayPublish.front();
+  base.prefillTokenCount = 2 * NATIVE_PREFILL_CHUNK_TOKENS_V1 + 64;
+  base.segmentManifest = TensorSegmentManifestGeometry{16, 4096};
+  base.prefillTailSegmentManifest = TensorSegmentManifestGeometry{3, 4096};
+  certifyFlow(slicedFlow);
+  slicedBinding.mayPublishEndpointDigests = {base.endpointDigest};
+  slicedBinding.mayPublishConsumerByEndpoint = {{base.endpointDigest, base.consumerRole}};
+  slicedBinding.validate();
+
+  // Build the expected last slice directly from the signed coordinates.
+  auto tail = base;
+  tail.microbatch = 2;
+  tail.segmentManifest = base.prefillTailSegmentManifest;
+  NativePlanProjectionBuilder::certifyEndpoint(tail);
+  BOOST_CHECK_EQUAL(NativePlanProjectionBuilder::derivePrefillChunkEndpoint(base, 2)
+                      .endpointDigest, tail.endpointDigest);
+  BOOST_CHECK_NE(makeTensorObjectName(base), makeTensorObjectName(tail));
+  BOOST_CHECK_THROW(NativePlanProjectionBuilder::derivePrefillChunkEndpoint(base, 3),
+                    std::invalid_argument);
+  auto shiftedBase = base;
+  shiftedBase.microbatch = 1;
+  BOOST_CHECK_THROW(NativePlanProjectionBuilder::derivePrefillChunkEndpoint(shiftedBase, 0),
+                    std::invalid_argument);
+  auto forgedBinding = slicedBinding;
+  auto& forgedBase = forgedBinding.compactDataflow->mayPublish.front();
+  forgedBase.endpointDigest = nativePlanningDigest("foreign prefill base");
+  const auto recertified = NativePlanProjectionBuilder::deriveGenerationEndpoint(
+    forgedBase, *forgedBinding.compactDataflow->endpointRange, 0);
+  BOOST_CHECK_EQUAL(recertified.endpointDigest, base.endpointDigest);
+  auto forgedFlowJson = nativeDataflowJson(*forgedBinding.compactDataflow);
+  forgedFlowJson.erase("dataflow_digest");
+  forgedBinding.compactDataflow->dataflowDigest =
+    nativePlanningDigest(nativeCanonicalJson(forgedFlowJson));
+  forgedBinding.mayPublishEndpointDigests = {forgedBase.endpointDigest};
+  forgedBinding.mayPublishConsumerByEndpoint = {{forgedBase.endpointDigest, forgedBase.consumerRole}};
+  BOOST_CHECK_THROW(forgedBinding.validate(), std::invalid_argument);
+  const auto publish = ProtectedDataflowDirection::Publish;
+  ProtectedRuntime sliced(slicedBinding, config);
+  sliced.verifyGrant(slicedBinding, now);
+  auto role = cacheInput(tail, publish);
+  role.prefillOutputs.push_back(std::move(role.outputs.front()));
+  role.outputs.clear();
+  sliced.prepareCompactDataflow(role);
+  BOOST_CHECK_NO_THROW(sliced.authorizeDataflow(publish, tail.endpointDigest,
+    tail.producerRole, tail.consumerRole, now, tail.round));
+
+  ProtectedRuntime wrongRound(slicedBinding, config);
+  wrongRound.verifyGrant(slicedBinding, now);
+  wrongRound.prepareCompactDataflow(role);
+  BOOST_CHECK_THROW(wrongRound.authorizeDataflow(publish, tail.endpointDigest,
+    tail.producerRole, tail.consumerRole, now, tail.round + 4), std::runtime_error);
+  BOOST_CHECK(wrongRound.state() == ProtectedRuntimeState::FailedClosed);
+
+  auto outside = tail;
+  outside.microbatch = 3;
+  NativePlanProjectionBuilder::certifyEndpoint(outside);
+  BOOST_CHECK_THROW(makeTensorObjectName(outside), std::invalid_argument);
+  BOOST_CHECK_THROW(sliced.authorizeDataflow(publish, outside.endpointDigest,
+    outside.producerRole, outside.consumerRole, now, outside.round), std::runtime_error);
+  BOOST_CHECK(sliced.state() == ProtectedRuntimeState::FailedClosed);
 }
 
 BOOST_FIXTURE_TEST_CASE(SignedOpaqueRequestGrantDecryptsWithProducerUriAlias, BoundGrantFixture)

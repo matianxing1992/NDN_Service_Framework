@@ -4,15 +4,20 @@
 #include "deepseek-v41-gguf-logits-runner.hpp"
 #include "deepseek-v41-gguf.hpp"
 #include "gguf-cpu-stage.hpp"
+#include "gguf-strata-session.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/onnx/cuda-device-memory.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeModelRunner.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativePhaseTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-generation-feedback.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cstring>
 #include <iterator>
 #include <limits>
@@ -88,13 +93,21 @@ makeCudaExpertBackend(const NativeModelRunnerSpec& spec, const NativeSelectionRo
   return makeGgufCudaExpertBackend(slot, weights, graph);
 }
 
+void
+requireTensor(const NamedTensorView& tensor, TensorElementType type,
+              const std::vector<std::int64_t>& shape)
+{
+  if (tensor.elementType != type || tensor.shape != shape ||
+      tensor.payload.size() != tensorStorageByteSize(type, shape))
+    throw std::invalid_argument("GGUF_CPU_RUNNER_TENSOR: " + tensor.name);
+}
+
 template<typename T>
 std::vector<T>
 readValues(const NamedTensorView& tensor, TensorElementType type,
            const std::vector<std::int64_t>& shape)
 {
-  if (tensor.elementType != type || tensor.shape != shape)
-    throw std::invalid_argument("GGUF_CPU_RUNNER_TENSOR: " + tensor.name);
+  requireTensor(tensor, type, shape);
   std::vector<T> values(tensor.payload.size() / sizeof(T));
   std::memcpy(values.data(), tensor.payload.data(), tensor.payload.size());
   return values;
@@ -115,8 +128,38 @@ folderOption(const NativeModelRunnerSpec& spec, const char* field,
   return value;
 }
 
-std::unique_ptr<GgufServeBackend>
-makeFolderBackend(const NativeModelRunnerSpec& spec, std::uint32_t contextTokens, bool cuda)
+struct FolderRunnerConfig
+{
+  std::string runner;
+  std::string model;
+  std::uint32_t contextTokens = 0;
+  std::uint32_t threads = 0;
+  std::int32_t gpuLayers = 0;
+  std::uint32_t timeoutMs = 0;
+  bool cpuMoe = false;
+  bool reportResidentDeviceMemory = false;
+  std::uint32_t moeCacheMib = 0;
+  std::uint32_t moeCacheCpuSharePct = 0;
+  std::int32_t cudaDevice = -1;
+  std::optional<GgufServeStageRange> layers;
+};
+
+std::int32_t
+folderCudaDevice(const std::string& name)
+{
+  if (name.rfind("cuda:", 0) != 0)
+    throw std::invalid_argument("DI_GGUF_FOLDER_RUNNER_DEVICE");
+  std::int32_t device;
+  const auto [end, error] = std::from_chars(name.data() + 5, name.data() + name.size(), device);
+  if (error != std::errc{} || end != name.data() + name.size() || device < 0 ||
+      std::to_string(device) != name.substr(5)) {
+    throw std::invalid_argument("DI_GGUF_FOLDER_RUNNER_DEVICE");
+  }
+  return device;
+}
+
+FolderRunnerConfig
+readFolderRunnerConfig(const NativeModelRunnerSpec& spec, std::uint32_t contextTokens, bool cuda)
 {
   const auto& role = *spec.ggufPipelineMaterials->contract;
   const auto& shards = spec.ggufPipelineMaterials->shards;
@@ -124,17 +167,7 @@ makeFolderBackend(const NativeModelRunnerSpec& spec, std::uint32_t contextTokens
       (role.layerBegin != 0 && role.backendAbi != GGUF_FOLDER_RANGE_ABI) ||
       (cuda ? role.deviceSet.size() != 1 : !role.deviceSet.empty()))
     throw std::invalid_argument("DI_GGUF_FOLDER_RUNNER_MATERIAL");
-  std::int32_t device = -1;
-  if (cuda) {
-    const auto& name = role.deviceSet.front();
-    if (name.rfind("cuda:", 0) != 0)
-      throw std::invalid_argument("DI_GGUF_FOLDER_RUNNER_DEVICE");
-    const auto [end, error] =
-      std::from_chars(name.data() + 5, name.data() + name.size(), device);
-    if (error != std::errc{} || end != name.data() + name.size() || device < 0 ||
-        std::to_string(device) != name.substr(5))
-      throw std::invalid_argument("DI_GGUF_FOLDER_RUNNER_DEVICE");
-  }
+  const auto device = cuda ? folderCudaDevice(role.deviceSet.front()) : -1;
   const auto defaultGpuLayers = role.backendAbi == GGUF_FOLDER_RANGE_ABI ? 4096 :
                                 static_cast<std::uint32_t>(role.layerEnd);
   const auto layers = folderOption(spec, "gguf_gpu_layers", cuda ? defaultGpuLayers : 0, 4096);
@@ -153,15 +186,97 @@ makeFolderBackend(const NativeModelRunnerSpec& spec, std::uint32_t contextTokens
   if (cacheCpuSharePct > 0 && (!cuda || !cpuMoe || cache == 0))
     throw std::invalid_argument(
       "DI_GGUF_FOLDER_RUNNER_OPTION: gguf_moe_cache_cpu_share_pct");
-  std::optional<GgufServeStageRange> range;
+  FolderRunnerConfig config;
+  config.runner = spec.metadata.at("gguf_runner");
+  config.model = shards.front().path;
+  config.contextTokens = contextTokens;
+  config.threads = folderOption(spec, "gguf_threads", 4, 256);
+  config.gpuLayers = static_cast<std::int32_t>(layers);
+  config.timeoutMs = folderOption(spec, "gguf_timeout_ms", 180000, 1800000);
+  config.cpuMoe = cpuMoe;
+  config.reportResidentDeviceMemory = folderOption(
+    spec, "gguf_report_resident_device_memory", 0, 1) != 0;
+  if (config.reportResidentDeviceMemory && (!cuda || !spec.ggufPipelineMaterials->residentSlot))
+    throw std::invalid_argument("DI_GGUF_FOLDER_RUNNER_RESIDENT_DEVICE_MEMORY");
+  config.moeCacheMib = cache;
+  config.moeCacheCpuSharePct = cacheCpuSharePct;
+  config.cudaDevice = device;
   if (role.backendAbi == GGUF_FOLDER_RANGE_ABI)
-    range = GgufServeStageRange{static_cast<std::uint32_t>(role.layerBegin),
-                                static_cast<std::uint32_t>(role.layerEnd)};
+    config.layers = GgufServeStageRange{static_cast<std::uint32_t>(role.layerBegin),
+                                        static_cast<std::uint32_t>(role.layerEnd)};
+  return config;
+}
+
+std::unique_ptr<GgufServeBackend>
+makeFolderBackend(const FolderRunnerConfig& config)
+{
   return std::make_unique<GgufServeBackend>(
-    spec.metadata.at("gguf_runner"), shards.front().path, folderOption(spec, "gguf_threads", 4, 256),
-    static_cast<std::int32_t>(layers), contextTokens,
-    folderOption(spec, "gguf_timeout_ms", 180000, 1800000), cpuMoe, cache,
-    cacheCpuSharePct, true, device, range);
+    config.runner, config.model, config.threads, config.gpuLayers, config.contextTokens,
+    config.timeoutMs, config.cpuMoe, config.moeCacheMib, config.moeCacheCpuSharePct,
+    true, config.cudaDevice, config.layers, config.reportResidentDeviceMemory);
+}
+
+std::unique_ptr<GgufServeBackend>
+makeFolderBackend(const NativeModelRunnerSpec& spec, std::uint32_t contextTokens, bool cuda)
+{
+  return makeFolderBackend(readFolderRunnerConfig(spec, contextTokens, cuda));
+}
+
+std::string
+canonicalFolderRunnerOptions(const FolderRunnerConfig& config)
+{
+  std::string value = "context=" + std::to_string(config.contextTokens);
+  value += ";threads=" + std::to_string(config.threads);
+  value += ";gpu_layers=" + std::to_string(config.gpuLayers);
+  value += ";cpu_moe=" + std::to_string(config.cpuMoe ? 1 : 0);
+  value += ";moe_cache_mib=" + std::to_string(config.moeCacheMib);
+  value += ";moe_cache_cpu_share_pct=" + std::to_string(config.moeCacheCpuSharePct);
+  value += ";timeout_ms=" + std::to_string(config.timeoutMs);
+  value += ";cuda_device=" + std::to_string(config.cudaDevice);
+  value += ";report_resident_device_memory=" + std::to_string(config.reportResidentDeviceMemory);
+  value += ";layers=";
+  if (config.layers)
+    value += std::to_string(config.layers->begin) + "-" + std::to_string(config.layers->end);
+  else
+    value += "whole";
+  return value;
+}
+
+GgufResidentIdentity
+makeResidentIdentity(const NativeModelRunnerSpec& spec, const std::string& runner,
+                     std::string effectiveOptions)
+{
+  const auto& role = *spec.ggufPipelineMaterials->contract;
+  const auto& materials = *spec.ggufPipelineMaterials;
+  if (materials.shards.empty() || materials.shardIdentities.size() < materials.shards.size() ||
+      (!materials.strata && materials.shardIdentities.size() != materials.shards.size()))
+    throw std::invalid_argument("DI_GGUF_RESIDENT_MATERIAL_IDENTITY");
+  GgufResidentIdentity identity;
+  identity.role = role.role;
+  identity.rank = role.rank;
+  identity.backend = role.backend;
+  identity.backendAbi = role.backendAbi;
+  identity.layerBegin = role.layerBegin;
+  identity.layerEnd = role.layerEnd;
+  identity.devices = role.deviceSet;
+  identity.artifactDigest = role.artifactDigest;
+  identity.modelManifestDigest = role.modelManifestDigest;
+  identity.recipeDigest = role.recipeDigest;
+  identity.materialIndexDigest = role.ggufMaterialIndexDigest;
+  identity.protectionEpoch = role.protectionEpoch;
+  identity.artifactProfileDigest = role.artifactProfileDigest;
+  identity.graphDigest = role.graphDigest;
+  identity.effectiveOptions = std::move(effectiveOptions);
+  identity.executable = nativeGgufFileIdentity(runner);
+  identity.shards.reserve(materials.shardIdentities.size());
+  for (std::size_t index = 0; index < materials.shardIdentities.size(); ++index) {
+    const auto& verified = materials.shardIdentities[index];
+    if ((index < materials.shards.size() && verified.path != materials.shards[index].path) ||
+        nativeGgufFileIdentity(verified.path) != verified)
+      throw std::invalid_argument("DI_GGUF_RESIDENT_FILE_IDENTITY");
+    identity.shards.push_back(verified);
+  }
+  return identity;
 }
 
 template<typename T>
@@ -173,6 +288,21 @@ view(std::string name, TensorElementType type, std::vector<std::int64_t> shape,
           {reinterpret_cast<const std::uint8_t*>(values.data()), values.size() * sizeof(T)}};
 }
 
+void
+observeFolderChild(const RoleExecutionContext& ctx, std::uint64_t instance, bool resident)
+{
+  if (!detail::nativePhaseStarted().enabled)
+    return;
+  try {
+    logRuntimeEvidence("NDNSF_DI_GGUF_CHILD requestId=" + ctx.requestId +
+      " role=" + ctx.role + " instance=" + std::to_string(instance) +
+      " resident=" + (resident ? "true" : "false"));
+  }
+  catch (...) {
+    // Diagnostics do not affect request execution.
+  }
+}
+
 class GgufStageRunner final : public NativeModelRunner
 {
 public:
@@ -181,16 +311,22 @@ public:
     : m_role(spec.ggufPipelineMaterials->contract)
     , m_lifetime(spec.lifetime)
     , m_protectedResidentUse(spec.protectedResidentUse)
+    , m_strata(spec.ggufPipelineMaterials->strata)
+    , m_strataRange(m_role->backendAbi == GGUF_STRATA_RANGE_ABI)
     , m_limits(isGgufFolderBackend(spec.backend) ? GgufCpuStageLimits{} : readLimits(spec))
     , m_contextTokens(isGgufFolderBackend(spec.backend) ?
         folderOption(spec, "gguf_context_tokens", 0, 1 << 20) : m_limits.contextTokens)
-    , m_stage(isGgufFolderBackend(spec.backend) ? nullptr :
+    , m_folderBackend(isGgufFolderBackend(spec.backend))
+    , m_residentSlot(m_folderBackend && spec.ggufPipelineMaterials ?
+        spec.ggufPipelineMaterials->residentSlot : nullptr)
+    , m_stage(m_folderBackend ? nullptr :
         std::make_unique<GgufCpuStage>(spec.ggufPipelineMaterials, m_limits,
           cuda ? makeCudaExpertBackend(spec, *m_role) : GgufExpertBackend{}))
-    , m_folder(isGgufFolderBackend(spec.backend) ? makeFolderBackend(spec, m_contextTokens, cuda)
-                                               : nullptr)
+    , m_folder(m_folderBackend && !m_residentSlot && !m_strata ?
+        makeFolderBackend(spec, m_contextTokens, cuda) : nullptr)
     , m_evidence(executionEvidenceFromRunnerSpec(spec,
-        m_folder ? (cuda ? RunnerKind::GgufFolderCuda : RunnerKind::GgufFolderCpu) :
+        m_strata ? RunnerKind::GgufStrataCuda :
+        m_folderBackend ? (cuda ? RunnerKind::GgufFolderCuda : RunnerKind::GgufFolderCpu) :
                    (cuda ? RunnerKind::NativeGgufCuda : RunnerKind::NativeGgufCpu),
         m_role->backendAbi, cuda ? "cuda" : "cpu",
         cuda ? m_role->deviceSet.front().substr(5) : "0"))
@@ -201,6 +337,88 @@ public:
     if (m_evidence->modelDigest != m_role->modelManifestDigest ||
         m_evidence->artifactDigests.at(spec.role) != m_role->artifactDigest)
       throw std::invalid_argument("GGUF_CPU_RUNNER_EVIDENCE");
+    if (m_strata) {
+      if (!m_residentSlot || (!m_strataRange && !m_final) || !cuda ||
+          m_contextTokens != m_strata->contextTokens ||
+          m_strata->arguments.empty() || m_role->deviceSet.size() != 1) {
+        throw std::invalid_argument("DI_GGUF_STRATA_RUNNER_MATERIAL");
+      }
+      const auto& args = m_strata->arguments;
+      const auto option = [&args](std::string_view name) -> std::string_view {
+        const auto first = std::find(args.begin(), args.end(), name);
+        if (first == args.end() || std::next(first) == args.end() ||
+            std::find(std::next(first), args.end(), name) != args.end())
+          throw std::invalid_argument("DI_GGUF_STRATA_RUNNER_OPTIONS");
+        return *std::next(first);
+      };
+      const auto card = folderCudaDevice(m_role->deviceSet.front());
+      const auto headroomText = option("--vram-reserve-mib");
+      std::uint64_t headroom = 0;
+      const auto [end, ec] = std::from_chars(
+        headroomText.data(), headroomText.data() + headroomText.size(), headroom);
+      if (ec != std::errc{} || end != headroomText.data() + headroomText.size() ||
+          headroom == 0 || headroom > m_role->requiredDeviceMemoryMb ||
+          option("--gpu") != std::to_string(card) ||
+          option("--max-context") != std::to_string(m_contextTokens) ||
+          option("--pcie-frac") != "1" ||
+          std::find(args.begin(), args.end(), "--vram-elastic") != args.end() ||
+          std::count(args.begin(), args.end(), "--serve") != 1 ||
+          std::count(args.begin(), args.end(), "--deterministic") != 1) {
+        throw std::invalid_argument("DI_GGUF_STRATA_RUNNER_OPTIONS");
+      }
+      const auto timeout = folderOption(spec, "gguf_timeout_ms", 180000, 1800000);
+      auto identity = makeResidentIdentity(spec, args.front(),
+        "context=" + std::to_string(m_contextTokens) + ";timeout_ms=" + std::to_string(timeout));
+      if (!m_strataRange)
+        identity.warmDeviceMemoryMb = headroom;
+      if (std::find(identity.shards.begin(), identity.shards.end(), identity.executable) ==
+          identity.shards.end())
+        throw std::invalid_argument("DI_GGUF_STRATA_RUNNER_EXECUTABLE");
+      const auto requireDeviceCapacity = [card](std::uint64_t memoryMb) {
+        const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch()).count();
+        if (queryCudaDeviceMemory(card, nowMs, 1, 0).freeMemoryMb < memoryMb)
+          throw std::runtime_error("DI_GGUF_STRATA_DEVICE_CAPACITY");
+      };
+      if (m_strataRange) {
+        if (option("--prefill") != std::to_string(NATIVE_PREFILL_CHUNK_TOKENS_V1))
+          throw std::invalid_argument("DI_GGUF_STRATA_RANGE_CHUNK");
+        m_residentLease = m_residentSlot->acquire(identity, [&] {
+          requireDeviceCapacity(m_role->requiredDeviceMemoryMb);
+          return std::make_unique<GgufServeBackend>(args, GgufStrataStageProtocol{
+            m_contextTokens, timeout,
+            {static_cast<std::uint32_t>(m_role->layerBegin),
+             static_cast<std::uint32_t>(m_role->layerEnd)},
+            GGUF_STRATA_QWEN4_LAYERS, m_strata->vocabularySize,
+            GGUF_STRATA_QWEN4_PREFILL_WIDTH,
+            GGUF_STRATA_QWEN4_VERIFY_WIDTH, NATIVE_PREFILL_CHUNK_TOKENS_V1},
+            std::vector<std::string>{"STRATA_NO_ARENA_THP=1", "STRATA_PREFILL_CPU_SHARE=0"});
+        });
+      }
+      else {
+        m_residentLease = m_residentSlot->acquireStrata(identity, [&] {
+          requireDeviceCapacity(m_role->requiredDeviceMemoryMb);
+          return std::make_unique<GgufStrataSession>(args, m_contextTokens,
+            m_strata->vocabularySize, std::chrono::milliseconds(timeout),
+            std::vector<std::string>{"STRATA_NO_ARENA_THP=1", "STRATA_PREFILL_CPU_SHARE=0"});
+        });
+      }
+      requireDeviceCapacity(headroom);
+    }
+    else if (m_residentSlot) {
+      const auto config = readFolderRunnerConfig(spec, m_contextTokens, cuda);
+      m_residentLease = m_residentSlot->acquire(
+        makeResidentIdentity(spec, config.runner, canonicalFolderRunnerOptions(config)), [&] {
+        if (config.reportResidentDeviceMemory) {
+          const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+          const auto device = queryCudaDeviceMemory(config.cudaDevice, nowMs, 1, 0);
+          if (device.freeMemoryMb < m_role->requiredDeviceMemoryMb)
+            throw std::runtime_error("DI_GGUF_RESIDENT_COLD_DEVICE_CAPACITY");
+        }
+        return makeFolderBackend(config);
+      });
+    }
     m_evidence->loadCompleted = true;
     m_evidence->warmupDeferredDependencyInput = true;
     m_evidence->validate();
@@ -210,9 +428,40 @@ public:
   run(const RoleExecutionContext& ctx) final
   {
     std::lock_guard<std::mutex> lock(m_mutex);
+    const bool chunked = ctx.prefillChunk.has_value();
+    try {
+      return runLocked(ctx);
+    }
+    catch (...) {
+      // A chunk failure discards this attempt's partial child/KV and tentative
+      // progress. A committed state owned by another request is never torn down
+      // by a stale or replayed slice.
+      if ((m_prefill && m_prefill->sessionId == ctx.sessionId) ||
+          (chunked && !m_prefill && !m_state))
+        discardPrefill();
+      if (m_strata && m_residentLease &&
+          (!m_state || m_state->handle.sessionId == ctx.sessionId)) {
+        try {
+          m_residentLease->releaseHealthy();
+        }
+        catch (...) {
+          // A broken process is already evicted by the lease.
+        }
+        m_residentLease.reset();
+        m_state.reset();
+        m_greedyToken.reset();
+      }
+      throw;
+    }
+  }
+
+private:
+  std::map<std::string, TensorBundle>
+  runLocked(const RoleExecutionContext& ctx)
+  {
     if (ctx.executionGuard)
       ctx.executionGuard();
-    if ((!m_stage && !m_folder) || !ctx.streamingStateExecution || !ctx.generationLineage ||
+    if ((!m_stage && !m_folderBackend) || !ctx.streamingStateExecution || !ctx.generationLineage ||
         ctx.role != m_role->selectedRole || ctx.sessionId.empty() ||
         ctx.providerBootId != m_evidence->providerBootId) {
       throw std::invalid_argument("GGUF_CPU_RUNNER_CONTEXT");
@@ -227,7 +476,53 @@ public:
       throw std::invalid_argument("GGUF_CPU_RUNNER_LINEAGE");
     }
     const auto begin = lineage.logicalPrefixTokenCount - count;
-    requireState(ctx, lineage, begin);
+    const auto chunk = ctx.prefillChunk;
+    const bool chunked = chunk.has_value();
+    std::uint32_t sliceBegin = begin;
+    std::uint32_t sliceCount = count;
+    bool resetSequence = begin == 0;
+    bool chunkTerminal = true;
+    if (chunked) {
+      // The slice is an adapter-local scheduling fact over an authenticated
+      // epoch-zero prefill. It must not create, continue or replace any state
+      // and it cannot carry a predecessor bundle.
+      if (!m_folderBackend || !isGgufFolderRangeAbi(m_role->backendAbi) ||
+          ctx.inferenceEpoch != 0 ||
+          lineage.transitionKind != GenerationEpochLineageV1::PREFILL ||
+          ctx.inputsByScope.find(STATE_SCOPE) != ctx.inputsByScope.end() ||
+          count != lineage.logicalPrefixTokenCount || m_state) {
+        throw std::invalid_argument("GGUF_CPU_RUNNER_PREFILL_CHUNK_CONTEXT");
+      }
+      if (chunk->count == 0 || chunk->count > NATIVE_PREFILL_CHUNK_TOKENS_V1 ||
+          chunk->position > count || chunk->count > count - chunk->position) {
+        throw std::invalid_argument("GGUF_CPU_RUNNER_PREFILL_CHUNK_RANGE");
+      }
+      if (!m_prefill) {
+        if (chunk->position != 0)
+          throw std::invalid_argument("GGUF_CPU_RUNNER_PREFILL_CHUNK_ORDER");
+      }
+      else {
+        // Every slice must describe the same admitted request, session, plan
+        // and full logical lineage, and continue exactly where the previous
+        // successful slice stopped.
+        if (m_prefill->sessionId != ctx.sessionId ||
+            !(m_prefill->lineage == lineage) ||
+            m_prefill->nextToken != chunk->position) {
+          throw std::invalid_argument("GGUF_CPU_RUNNER_PREFILL_CHUNK_IDENTITY");
+        }
+      }
+      sliceBegin = chunk->position;
+      sliceCount = chunk->count;
+      resetSequence = chunk->position == 0;
+      chunkTerminal = chunk->position + chunk->count == count;
+      if (chunk->position == 0)
+        m_lastExecution.reset();
+    }
+    else {
+      if (m_prefill)
+        throw std::invalid_argument("GGUF_CPU_RUNNER_PREFILL_CHUNK_STATE");
+      requireState(ctx, lineage, begin);
+    }
 
     const auto inputSuffix = m_role->layerBegin == 0 ? std::string{} :
                              "." + std::to_string(m_role->layerBegin);
@@ -258,36 +553,132 @@ public:
         throw std::invalid_argument("GGUF_CPU_RUNNER_MISSING_INPUT: " + name);
       return found->second;
     };
-    const std::size_t inputCount = m_role->layerBegin == 0 ? 1 : m_folder ? 3 : 4;
+    const std::size_t inputCount = m_role->layerBegin == 0 ? 1 : m_folderBackend ? 3 : 4;
     if (inputs.size() != inputCount)
       throw std::invalid_argument("GGUF_CPU_RUNNER_INPUT_COUNT");
 
-    const auto ids = readValues<std::int64_t>(need("input_ids" + inputSuffix),
-      TensorElementType::Int64, {1, count});
+    auto ids = readValues<std::int64_t>(need("input_ids" + inputSuffix),
+      TensorElementType::Int64, {1, sliceCount});
     std::vector<std::uint32_t> tokens;
-    tokens.reserve(count);
+    tokens.reserve(sliceCount);
     for (const auto id : ids) {
       if (id < 0 || id > std::numeric_limits<std::uint32_t>::max())
         throw std::invalid_argument("GGUF_CPU_RUNNER_TOKEN");
       tokens.push_back(static_cast<std::uint32_t>(id));
     }
     GgufDecoderLayerState boundary;
+    ndn::span<const std::uint8_t> folderResidual;
     if (m_role->layerBegin != 0) {
       const auto positions = readValues<std::int64_t>(need("position_ids" + inputSuffix),
-                                                      TensorElementType::Int64, {count});
+                                                      TensorElementType::Int64, {sliceCount});
       for (std::size_t i = 0; i < positions.size(); ++i) {
-        if (positions[i] != static_cast<std::int64_t>(begin) + static_cast<std::int64_t>(i))
+        if (positions[i] != static_cast<std::int64_t>(sliceBegin) +
+                            static_cast<std::int64_t>(i))
           throw std::invalid_argument("GGUF_CPU_RUNNER_POSITION");
       }
       const auto hiddenName = "h." + std::to_string(m_role->layerBegin);
-      boundary.hidden = readValues<float>(need(hiddenName), TensorElementType::Float32,
-        {count, 4, fixedWidth(m_role->expectedInputs, hiddenName)});
-      if (!m_folder) {
+      const auto& hidden = need(hiddenName);
+      const std::vector<std::int64_t> shape{sliceCount, m_strataRange ? 1 : 4,
+                                           fixedWidth(m_role->expectedInputs, hiddenName)};
+      if (m_folderBackend) {
+        requireTensor(hidden, TensorElementType::Float32, shape);
+        folderResidual = hidden.payload;
+      }
+      else {
+        boundary.hidden = readValues<float>(hidden, TensorElementType::Float32, shape);
         boundary.preMix = readValues<float>(need("pre_mix" + inputSuffix),
-                                            TensorElementType::Float32, {count, 4});
+                                            TensorElementType::Float32, {sliceCount, 4});
       }
     }
 
+    std::map<std::string, TensorBundle> outputs;
+    NativeWorkScope work(ctx.workStatistics, "gguf-stage", NativeWorkKind::BACKEND,
+                         ctx.inferenceEpoch);
+    GgufServeBackend* folder = m_folder.get();
+    if (m_residentLease && (!m_strata || m_strataRange))
+      folder = &m_residentLease->backend();
+    if (m_folderBackend && !folder && !m_strata)
+      throw std::runtime_error("DI_GGUF_FOLDER_SESSION_CLOSED");
+    std::optional<std::int64_t> greedyToken;
+    if (m_strata && !m_strataRange) {
+      if (!m_residentLease || chunked ||
+          ctx.inferenceEpoch >= m_strata->maxNewTokens ||
+          (!resetSequence && (ids.size() != 1 || !m_greedyToken || ids.front() != *m_greedyToken))) {
+        throw std::invalid_argument("DI_GGUF_STRATA_RUNNER_SEQUENCE");
+      }
+      auto& child = m_residentLease->strataBackend();
+      if (resetSequence) {
+        observeFolderChild(ctx, child.instanceIdentity(), true);
+        child.start(ids, m_strata->maxNewTokens);
+      }
+      greedyToken = child.next(ctx.executionGuard);
+      if (!greedyToken)
+        throw std::runtime_error("DI_GGUF_STRATA_UNEXPECTED_TERMINAL");
+      if ((*greedyToken == m_strata->eosTokenId ||
+           ctx.inferenceEpoch + 1 == m_strata->maxNewTokens) &&
+          child.next(ctx.executionGuard)) {
+        m_residentLease->poison();
+        throw std::runtime_error("DI_GGUF_STRATA_MISSING_TERMINAL");
+      }
+    }
+    else if (folder) {
+      try {
+        if (ctx.inferenceEpoch == 0 && resetSequence)
+          observeFolderChild(ctx, folder->instanceIdentity(), m_residentLease != nullptr);
+        auto values = m_strataRange ? advanceStrataRange(*folder, ids, folderResidual,
+                        resetSequence, ctx.inferenceEpoch == 0, chunkTerminal, ctx.executionGuard) :
+                        folder->advanceFromResidualWire(ids, resetSequence, folderResidual);
+        if (ctx.executionGuard)
+          ctx.executionGuard();
+        if (m_final) {
+          const auto width = fixedWidth(m_role->expectedOutputs, "logits");
+          const auto expected = m_strataRange && !chunkTerminal ? 0 :
+                                static_cast<std::size_t>(width);
+          if (values.size() != expected)
+            throw std::invalid_argument("DI_GGUF_FOLDER_LOGITS_SIZE");
+          if (chunkTerminal) {
+            outputs.emplace("logits", makeEncodedTensorBundleViews("logits",
+              {view("logits", TensorElementType::Float32, {1, 1, width}, values)}));
+          }
+        }
+        else if (!m_final) {
+          // Every Stage0 slice advances its own KV and returns the boundary
+          // for the matching Stage1 slice. Intermediate Stage1 slices only
+          // advance state; their logits must never reach a sampler.
+          auto output = packFolderBoundary(std::move(values), std::move(ids), sliceBegin);
+          const auto scope = output.name;
+          outputs.emplace(scope, std::move(output));
+        }
+      }
+      catch (...) {
+        if (m_residentLease) {
+          m_residentLease->poison();
+          m_residentLease.reset();
+        }
+        else {
+          m_folder->cancel();
+        }
+        throw;
+      }
+    }
+    else {
+      m_stage->run(sliceBegin, tokens, std::move(boundary), ctx.executionGuard,
+        [&](const GgufCpuStageResult& result) {
+          auto output = packOutput(result, ids, sliceBegin);
+          const auto scope = output.name;
+          outputs.emplace(scope, std::move(output));
+        }, ctx.observeBackendTensor, ctx.workStatistics.get());
+    }
+    work.finish();
+    if (chunked && !chunkTerminal) {
+      m_prefill = PrefillProgression{lineage, ctx.sessionId, sliceBegin + sliceCount};
+      m_lastExecution.reset();
+      return outputs;
+    }
+
+    // Only the terminal slice publishes a committed state handle and completed
+    // evidence. Earlier slices leave m_state null, so a terminal or canceled
+    // request can release the child without exposing a partial epoch.
     auto next = std::make_unique<GenerationState>();
     next->lineage = lineage;
     next->handle = {m_evidence->providerName, ctx.providerBootId, ctx.sessionId, ctx.role,
@@ -299,45 +690,22 @@ public:
     evidence->attemptEpoch = ctx.attemptEpoch;
     evidence->executionCompleted = true;
     evidence->validate();
-
-    std::map<std::string, TensorBundle> outputs;
-    NativeWorkScope work(ctx.workStatistics, "gguf-stage", NativeWorkKind::BACKEND,
-                         ctx.inferenceEpoch);
-    if (m_folder) {
-      try {
-        const auto values = m_folder->advance(ids, begin == 0, boundary.hidden);
-        if (ctx.executionGuard)
-          ctx.executionGuard();
-        if (m_final) {
-          const auto width = fixedWidth(m_role->expectedOutputs, "logits");
-          if (values.size() != static_cast<std::size_t>(width))
-            throw std::invalid_argument("DI_GGUF_FOLDER_LOGITS_SIZE");
-          outputs.emplace("logits", makeEncodedTensorBundleViews("logits",
-            {view("logits", TensorElementType::Float32, {1, 1, width}, values)}));
-        }
-        else {
-          auto output = packBoundary(values, {}, ids, begin);
-          const auto scope = output.name;
-          outputs.emplace(scope, std::move(output));
-        }
-      }
-      catch (...) {
-        m_folder->cancel();
-        throw;
-      }
-    }
-    else {
-      m_stage->run(begin, tokens, std::move(boundary), ctx.executionGuard,
-        [&](const GgufCpuStageResult& result) {
-          auto output = packOutput(result, ids, begin);
-          const auto scope = output.name;
-          outputs.emplace(scope, std::move(output));
-        }, ctx.observeBackendTensor, ctx.workStatistics.get());
-    }
-    work.finish();
     m_state = std::move(next);
+    m_greedyToken = greedyToken;
     m_lastExecution.swap(evidence);
+    m_prefill.reset();
     return outputs;
+  }
+
+public:
+  std::optional<std::int64_t>
+  localGreedyToken(const std::string& session,
+                   const GenerationEpochLineageV1& lineage) const final
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_strata && m_state && m_state->handle.sessionId == session && m_state->lineage == lineage)
+      return m_greedyToken;
+    return std::nullopt;
   }
 
   const std::optional<ExecutionEvidence>&
@@ -372,20 +740,33 @@ public:
   releaseSessionState(const std::string& sessionId) final
   {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_state && m_state->handle.sessionId == sessionId) {
-      m_state.reset();
-      m_stage.reset();
-      m_lastExecution.reset();
-      if (m_folder) {
-        try {
-          m_folder->clear();
-        }
-        catch (...) {
-          m_folder->cancel();
-          m_folder.reset();
-        }
+    const bool committed = m_state && m_state->handle.sessionId == sessionId;
+    const bool tentative = m_prefill && m_prefill->sessionId == sessionId;
+    if (!committed && !tentative)
+      return;
+    if (m_residentLease) {
+      try {
+        m_residentLease->releaseHealthy();
+      }
+      catch (...) {
+        // The lease discards the child if clearing fails.
+      }
+      m_residentLease.reset();
+    }
+    else if (m_folder) {
+      try {
+        m_folder->clear();
+      }
+      catch (...) {
+        m_folder->cancel();
+        m_folder.reset();
       }
     }
+    m_state.reset();
+    m_greedyToken.reset();
+    m_stage.reset();
+    m_lastExecution.reset();
+    m_prefill.reset();
   }
 
 private:
@@ -394,6 +775,29 @@ private:
     GenerationEpochLineageV1 lineage;
     NativeOpaqueStateHandleV1 handle;
   };
+
+  /** Local-only progress of one prefill split across adapter invocations. */
+  struct PrefillProgression
+  {
+    GenerationEpochLineageV1 lineage;
+    std::string sessionId;
+    std::uint32_t nextToken = 0;
+  };
+
+  void
+  discardPrefill() noexcept
+  {
+    if (m_residentLease) {
+      m_residentLease->poison();
+      m_residentLease.reset();
+    }
+    else if (m_folder) {
+      m_folder->cancel();
+      m_folder.reset();
+    }
+    m_prefill.reset();
+    m_lastExecution.reset();
+  }
 
   void
   requireState(const RoleExecutionContext& ctx, const GenerationEpochLineageV1& lineage,
@@ -455,6 +859,100 @@ private:
     return packBoundary(result.boundary.hidden, result.boundary.preMix, ids, begin);
   }
 
+  std::vector<float>
+  advanceStrataRange(GgufServeBackend& backend, const std::vector<std::int64_t>& ids,
+                     ndn::span<const std::uint8_t> residual, bool reset,
+                     bool prefill, bool terminal, const std::function<void()>& requireActive) const
+  {
+    if (reset) {
+      backend.clear();
+      if (requireActive)
+        requireActive();
+    }
+    if (!prefill)
+      return backend.advanceStrataStageFromResidualWire(ids, false, residual);
+
+    constexpr std::size_t promptWidth = GGUF_STRATA_QWEN4_PREFILL_WIDTH;
+    constexpr std::size_t verifyWidth = GGUF_STRATA_QWEN4_VERIFY_WIDTH;
+    constexpr std::size_t promptBytes = promptWidth * sizeof(float);
+    constexpr std::size_t verifyBytes = verifyWidth * sizeof(float);
+    const auto promptRows = ids.size() - (terminal ? 1 : 0);
+    std::vector<float> boundary;
+    if (promptRows > 0) {
+      std::vector<std::uint8_t> promptResidual;
+      if (!residual.empty()) {
+        promptResidual.resize(promptRows * promptBytes);
+        for (std::size_t row = 0; row < promptRows; ++row) {
+          std::copy_n(residual.data() + row * verifyBytes, promptBytes,
+                      promptResidual.data() + row * promptBytes);
+        }
+      }
+      auto values = backend.advanceStrataStageFromResidualWire(
+        std::vector<std::int64_t>(ids.begin(), ids.begin() + promptRows), true, promptResidual);
+      if (requireActive)
+        requireActive();
+      if (!m_final) {
+        boundary.resize(promptRows * verifyWidth);
+        for (std::size_t row = 0; row < promptRows; ++row) {
+          std::copy_n(values.data() + row * promptWidth, promptWidth,
+                      boundary.data() + row * verifyWidth);
+        }
+      }
+    }
+    if (!terminal)
+      return boundary;
+
+    // The last prompt token stays on the decode path, as in Strata's whole-model
+    // engine. Its hand-off includes the pending write and injection coefficients.
+    auto values = backend.advanceStrataStageFromResidualWire({ids.back()}, false, residual.empty() ?
+      ndn::span<const std::uint8_t>{} : residual.subspan(promptRows * verifyBytes, verifyBytes));
+    if (m_final)
+      return values;
+    boundary.insert(boundary.end(), values.begin(), values.end());
+    return boundary;
+  }
+
+  TensorBundle
+  packFolderBoundary(std::vector<float> hidden, std::vector<std::int64_t> ids,
+                     std::uint32_t begin) const
+  {
+    const auto count = static_cast<std::int64_t>(ids.size());
+    const auto cut = std::to_string(m_role->layerEnd);
+    const auto hiddenName = "h." + cut;
+    const auto width = fixedWidth(m_role->expectedOutputs, hiddenName);
+    const std::vector<std::int64_t> shape{count, m_strataRange ? 1 : 4, width};
+    if (hidden.size() != tensorStorageByteSize(TensorElementType::Float32, shape) / sizeof(float))
+      throw std::invalid_argument("DI_GGUF_FOLDER_RESIDUAL_SIZE");
+    struct BoundaryStorage
+    {
+      std::vector<float> hidden;
+      std::vector<std::int64_t> ids;
+      std::vector<std::int64_t> positions;
+    };
+    auto storage = std::make_shared<const BoundaryStorage>(BoundaryStorage{
+      std::move(hidden), std::move(ids), boundaryPositions(count, begin)});
+    auto local = std::make_shared<LocalTensorBundle>();
+    local->tensors = {
+      view(hiddenName, TensorElementType::Float32, shape, storage->hidden),
+      view("position_ids." + cut, TensorElementType::Int64, {count}, storage->positions),
+      view("input_ids." + cut, TensorElementType::Int64, {1, count}, storage->ids)};
+    local->owner = std::move(storage);
+    TensorBundle bundle;
+    bundle.name = "gguf-stage-" + cut;
+    bundle.expectedBytes = tensorBundleWireSize(*local);
+    bundle.localTensors = std::move(local);
+    return bundle;
+  }
+
+  static std::vector<std::int64_t>
+  boundaryPositions(std::size_t count, std::uint32_t begin)
+  {
+    std::vector<std::int64_t> positions(count);
+    for (std::size_t i = 0; i < positions.size(); ++i)
+      positions[i] = static_cast<std::int64_t>(begin) + static_cast<std::int64_t>(i);
+    return positions;
+  }
+
   TensorBundle
   packBoundary(const std::vector<float>& hidden, const std::vector<float>& preMix,
                const std::vector<std::int64_t>& ids, std::uint32_t begin) const
@@ -463,31 +961,32 @@ private:
     const auto cut = std::to_string(m_role->layerEnd);
     const auto hiddenName = "h." + cut;
     const auto width = fixedWidth(m_role->expectedOutputs, hiddenName);
-    if (m_folder && hidden.size() != static_cast<std::size_t>(count * 4 * width))
-      throw std::invalid_argument("DI_GGUF_FOLDER_RESIDUAL_SIZE");
-    std::vector<std::int64_t> positions(ids.size());
-    for (std::size_t i = 0; i < positions.size(); ++i)
-      positions[i] = static_cast<std::int64_t>(begin) + static_cast<std::int64_t>(i);
-    std::vector<NamedTensorView> tensors{
-      view(hiddenName, TensorElementType::Float32, {count, 4, width}, hidden)};
-    if (!m_folder)
-      tensors.push_back(view("pre_mix." + cut, TensorElementType::Float32, {count, 4}, preMix));
-    tensors.push_back(view("position_ids." + cut, TensorElementType::Int64, {count}, positions));
-    tensors.push_back(view("input_ids." + cut, TensorElementType::Int64, {1, count}, ids));
-    return makeEncodedTensorBundleViews("gguf-stage-" + cut, tensors);
+    const auto positions = boundaryPositions(ids.size(), begin);
+    return makeEncodedTensorBundleViews("gguf-stage-" + cut, {
+      view(hiddenName, TensorElementType::Float32, {count, 4, width}, hidden),
+      view("pre_mix." + cut, TensorElementType::Float32, {count, 4}, preMix),
+      view("position_ids." + cut, TensorElementType::Int64, {count}, positions),
+      view("input_ids." + cut, TensorElementType::Int64, {1, count}, ids)});
   }
 
   std::shared_ptr<const NativeSelectionRoleV3> m_role;
   std::shared_ptr<const void> m_lifetime;
   std::shared_ptr<const void> m_protectedResidentUse;
+  std::optional<GgufPipelineMaterials::StrataExecution> m_strata;
+  bool m_strataRange;
   GgufCpuStageLimits m_limits;
   std::uint32_t m_contextTokens;
+  bool m_folderBackend;
+  std::shared_ptr<GgufResidentSlot> m_residentSlot;
   std::unique_ptr<GgufCpuStage> m_stage;
   std::unique_ptr<GgufServeBackend> m_folder;
+  std::unique_ptr<GgufResidentLease> m_residentLease;
   std::optional<ExecutionEvidence> m_evidence;
   std::string m_statePort;
   bool m_final;
   std::unique_ptr<GenerationState> m_state;
+  std::optional<std::int64_t> m_greedyToken;
+  std::optional<PrefillProgression> m_prefill;
   std::optional<ExecutionEvidence> m_lastExecution;
   mutable std::mutex m_mutex;
 };
@@ -496,15 +995,23 @@ std::shared_ptr<NativeModelRunner>
 makeStageRunner(const NativeModelRunnerSpec& spec, bool cuda, bool folder = false)
 {
   const auto& materials = spec.ggufPipelineMaterials;
-  const auto* backend = folder ? (cuda ? GGUF_FOLDER_CUDA_BACKEND : GGUF_FOLDER_CPU_BACKEND) :
+  const bool strata = spec.backend == GGUF_STRATA_CUDA_BACKEND;
+  const auto* backend = strata ? GGUF_STRATA_CUDA_BACKEND :
+    folder ? (cuda ? GGUF_FOLDER_CUDA_BACKEND : GGUF_FOLDER_CPU_BACKEND) :
     (cuda ? GGUF_CUDA_STAGE_BACKEND : GGUF_CPU_STAGE_BACKEND);
   const std::string_view abi = materials && materials->contract ?
     std::string_view(materials->contract->backendAbi) : std::string_view{};
-  const bool supportedAbi = folder ? abi == GGUF_FOLDER_WHOLE_ABI || abi == GGUF_FOLDER_RANGE_ABI :
+  const bool supportedAbi = strata ? abi == GGUF_STRATA_WHOLE_ABI || abi == GGUF_STRATA_RANGE_ABI :
+    folder ? abi == GGUF_FOLDER_WHOLE_ABI || abi == GGUF_FOLDER_RANGE_ABI :
     abi == (cuda ? GGUF_CUDA_STAGE_ABI : GGUF_CPU_STAGE_ABI);
   if (spec.kind != "gguf" || !spec.path.empty() || !materials || !materials->contract ||
       materials->contract->selectedRole != spec.role || materials->contract->backend != backend ||
-      !supportedAbi || (!cuda && !materials->contract->deviceSet.empty())) {
+      !supportedAbi || strata != materials->strata.has_value() ||
+      (strata && (!folder || !cuda ||
+                  (abi == GGUF_STRATA_WHOLE_ABI && materials->contract->layerBegin != 0) ||
+                  materials->contract->deviceSet.size() != 1 ||
+                  materials->contract->deviceSet.front().rfind("cuda:", 0) != 0)) ||
+      (!cuda && !materials->contract->deviceSet.empty())) {
     throw std::invalid_argument(cuda ? "GGUF_CUDA_RUNNER_MATERIAL" : "GGUF_CPU_RUNNER_MATERIAL");
   }
   const auto& role = *materials->contract;
@@ -537,6 +1044,9 @@ registerGgufStageBackends(RegistryNativeModelRunnerFactory& factory)
     return makeStageRunner(spec, false, true);
   });
   factory.registerBackend(GGUF_FOLDER_CUDA_BACKEND, [](const NativeModelRunnerSpec& spec) {
+    return makeStageRunner(spec, true, true);
+  });
+  factory.registerBackend(GGUF_STRATA_CUDA_BACKEND, [](const NativeModelRunnerSpec& spec) {
     return makeStageRunner(spec, true, true);
   });
 }

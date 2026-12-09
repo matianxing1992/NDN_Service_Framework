@@ -31,10 +31,14 @@ ADAPTER_ID = "gguf-llama-folder"
 BACKENDS = {"cuda": "gguf-llama-folder-cuda", "cpu": "gguf-llama-folder-cpu"}
 WHOLE_ABI = "ndnsf-di-gguf-llama-folder-v1"
 RANGE_ABI = "ndnsf-di-gguf-llama-qwen4-range-v1"
+STRATA_BACKEND = "gguf-strata-folder-cuda"
+STRATA_ABI = "ndnsf-di-gguf-strata-greedy-v1"
+STRATA_RANGE_ABI = "ndnsf-di-gguf-strata-qwen4-range-v1"
 EOS_TOKEN_ID = 248046
 CONTEXT_TOKENS = 2048
 MAX_FIXTURE_PAYLOAD_BYTES = 64 * 1024
 QWEN4_PP_ELEMENTS_PER_TOKEN = 4 * 2048 + 2
+QWEN4_STRATA_PP_ELEMENTS_PER_TOKEN = 5 * 2048 + 4 + 2
 EXPECTED_ARCHITECTURE = "qwen4exp"
 PROTECTION_EPOCH = "epoch-1"
 GROUP = BASE + "/group"
@@ -156,7 +160,10 @@ def prepare_profile(work, env, fixture, cache, tokenizer, reference, backend, op
     roles = list(roles_by_actor.values())
     actors = dict(CONTROL_ACTORS, **{actor: SPEC273_MODULE["ACTORS"][actor]
                                      for actor in roles_by_actor})
-    backend_abi = RANGE_ABI if options.cut else WHOLE_ABI
+    if options.strata_profile:
+        backend_abi = STRATA_RANGE_ABI if options.cut else STRATA_ABI
+    else:
+        backend_abi = RANGE_ABI if options.cut else WHOLE_ABI
     planner_kind = "gguf-folder-pp" if options.cut else "gguf-folder-whole"
     credentials = prepare_actor_credentials(work, env, fixture, base=BASE, actors=actors)
     environments = credentials["environments"]
@@ -175,6 +182,8 @@ def prepare_profile(work, env, fixture, cache, tokenizer, reference, backend, op
     profile_digest = digest({"schema": "ndnsf-di-gguf-folder-artifact-profile-v1",
                              "backend_abi": backend_abi, "quantization": options.quantization,
                              "context_tokens": options.context_tokens})
+    if options.strata_profile:
+        profile_digest = digest(json.loads(options.strata_profile.read_bytes()))
     adapter = SPEC273_MODULE["adapter_descriptor"](
         ADAPTER_ID, "1", schema, backend_abi, ["gguf"], ["task"], [backend],
         ["float32"], schema, schema, schema, schema, schema, schema, True, False)
@@ -214,6 +223,15 @@ def prepare_profile(work, env, fixture, cache, tokenizer, reference, backend, op
         "gguf_timeout_ms": str(options.runner_timeout_ms)}
     if options.moe_cache_cpu_share_pct:
         metadata["gguf_moe_cache_cpu_share_pct"] = str(options.moe_cache_cpu_share_pct)
+    if options.strata_profile:
+        for key in ("gguf_runner", "gguf_threads", "gguf_gpu_layers", "gguf_cpu_moe",
+                    "gguf_moe_cache_mib"):
+            del metadata[key]
+        metadata["gguf_strata_profile"] = str(options.strata_profile)
+    if options.keep_model_resident:
+        metadata["gguf_keep_model_resident"] = "true"
+    if options.report_resident_device_memory:
+        metadata["gguf_report_resident_device_memory"] = "1"
     planner = {"schemaVersion": 2, "modelFamily": MODEL_FAMILY, "modelFormat": "gguf",
                "plannerKind": planner_kind, "runtimeBackend": backend,
                "executionPolicy": "DATA_DRIVEN_V2"}
@@ -292,6 +310,11 @@ def prepare_profile(work, env, fixture, cache, tokenizer, reference, backend, op
             "--tokenizer-json", options.tokenizer, "--statistics-file", directory / "stats.jsonl"]
         if backend.endswith("-cuda"):
             command += ["--offer-device", "cuda:" + str(options.cuda_device)]
+        if options.exact_packet_disk_mib:
+            command += ["--exact-packet-disk-mib", str(options.exact_packet_disk_mib)]
+        if options.capture_logits and role == "Stage1":
+            command += ["--capture-complete-kv-state", "--capture-logits-output", "logits",
+                        "--capture-max-request-bytes", str(3 * 1024**3)]
         commands[actor] = command
     policy.write_text(
         f"name {BASE}/controller/NDNSF/ControllerPolicy/v1\n"
@@ -381,17 +404,39 @@ def prepare_profile(work, env, fixture, cache, tokenizer, reference, backend, op
             "inputDigest": sha(input_bundle.read_bytes())}
 
 
-def load_provider_statistics(path, expected_requests, backend, prompt_count, tokens, role):
+def load_provider_statistics(path, expected_requests, backend, prompt_count, tokens, role,
+                             cancelled_request=None, expected_runner=None):
     if not path.is_file():
         raise RuntimeError("Provider did not write its statistics file")
     rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-    requests = {row["requestId"]: row for row in rows if row.get("type") == "request"}
+    request_rows = [row for row in rows if row.get("type") == "request"]
+    requests = {row["requestId"]: row for row in request_rows}
+    if len(requests) != len(request_rows):
+        raise RuntimeError("Provider statistics repeat a request identity")
+    cancelled = None
+    if cancelled_request is not None:
+        cancelled = requests.pop(cancelled_request, None)
+        reason = (cancelled or {}).get("failureReason")
+        # NativeProviderHandler records one of DI_EXECUTION_CANCELLED[_OR_EXPIRED],
+        # DI_CANCELLATION_* or "Provider role group cancelled" after the monitor fences.
+        if (cancelled is None or cancelled.get("completionAdmitted") is not False or
+                not isinstance(reason, str) or "CANCEL" not in reason.upper()):
+            raise RuntimeError("cancelled request did not fail closed in Provider statistics")
+        cancelled = {"requestId": cancelled_request,
+                     "completionAdmitted": cancelled.get("completionAdmitted"),
+                     "failureReason": reason,
+                     "hasEpochStatistics": bool(cancelled.get("hasEpochStatistics")),
+                     "epochsExecuted": cancelled.get("epochsExecuted"),
+                     "eventsPublished": cancelled.get("eventsPublished")}
     if set(requests) != set(expected_requests):
         raise RuntimeError("Provider statistics do not cover exactly the admitted requests")
     dashboard = []
-    runner = BACKENDS[backend]
-    # Stage1 receives four residual streams, a position and a token ID per position.
-    input_scale = QWEN4_PP_ELEMENTS_PER_TOKEN if role == "Stage1" else 1
+    runner = expected_runner or BACKENDS[backend]
+    input_scale = 1
+    if role == "Stage1":
+        # Strata carries the pending write and its four injection coefficients.
+        input_scale = (QWEN4_STRATA_PP_ELEMENTS_PER_TOKEN if runner == STRATA_BACKEND
+                       else QWEN4_PP_ELEMENTS_PER_TOKEN)
     epochs = events = 0
     for request_id in expected_requests:
         row = requests[request_id]
@@ -436,8 +481,11 @@ def load_provider_statistics(path, expected_requests, backend, prompt_count, tok
                                     row["startedProcessCpuNs"]) / 1e9
                                    if isinstance(row.get("finishedProcessCpuNs"), int) and
                                    isinstance(row.get("startedProcessCpuNs"), int) else None)})
-    return {"requests": len(requests), "epochsExecuted": epochs,
-            "eventsPublished": events, "dashboard": dashboard}
+    result = {"requests": len(requests), "epochsExecuted": epochs,
+              "eventsPublished": events, "dashboard": dashboard}
+    if cancelled is not None:
+        result["cancelledRequest"] = cancelled
+    return result
 
 
 def main():
@@ -453,6 +501,8 @@ def main():
                         help="frozen promptTokenIds/tokenIds or NDNSF runner JSON")
     parser.add_argument("--extra-library-path", type=Path, action="append", default=[],
                         help="additional library directory (repeatable)")
+    parser.add_argument("--nfd-face-protocol", choices=("tcp", "udp"), default="tcp",
+                        help="transport used between the temporary MiniNDN forwarders")
     parser.add_argument("--model-name", default=MODEL_NAME)
     parser.add_argument("--architecture", default=EXPECTED_ARCHITECTURE)
     parser.add_argument("--backend", choices=sorted(BACKENDS), default="cuda")
@@ -462,6 +512,12 @@ def main():
     parser.add_argument("--context-tokens", type=int, default=CONTEXT_TOKENS)
     parser.add_argument("--moe-cache-mib", type=int, default=0)
     parser.add_argument("--moe-cache-cpu-share-pct", type=int, default=0)
+    parser.add_argument("--keep-model-resident", action="store_true",
+                        help="reuse each Provider's GGUF child across admitted requests")
+    parser.add_argument("--report-resident-device-memory", action="store_true",
+                        help="offer measured CUDA allocation of an idle resident model")
+    parser.add_argument("--exact-packet-disk-mib", type=int, default=0,
+                        help="per-Provider disk bound for original signed dependency Data")
     parser.add_argument("--device-budget-mib", type=int, default=9216)
     parser.add_argument("--eos-token-id", type=int, default=EOS_TOKEN_ID)
     parser.add_argument("--quantization", default="ud-iq4-xs")
@@ -475,19 +531,46 @@ def main():
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument("--cleanup-timeout", type=int, default=60)
     parser.add_argument("--gguf-runner", type=Path, help="installed GGUF runner executable")
+    parser.add_argument("--strata-profile", type=Path,
+                        help="verified Strata launch profile for resident CUDA execution")
     parser.add_argument("--cut", type=int, help="two Provider decoder cut, in layer indices")
+    parser.add_argument("--capture-logits", action="store_true",
+                        help="retain bounded Stage1 logits for a separate numerical check")
+    parser.add_argument("--check-cancellation", action="store_true",
+                        help="run a separate live-cancellation recovery diagnostic")
+    parser.add_argument("--cancel-after-first-token", action="store_true",
+                        help="with --check-cancellation, wait for a verified token before cancelling")
     parser.add_argument("--prepare-only", action="store_true")
     args = parser.parse_args()
     if args.cut is not None and (args.cut <= 0 or args.architecture != EXPECTED_ARCHITECTURE):
         parser.error("a layer cut needs Qwen4 and a positive index")
+    if args.strata_profile and (
+            args.backend != "cuda" or not args.keep_model_resident or
+            args.gguf_runner or args.moe_cache_mib or args.report_resident_device_memory):
+        parser.error("--strata-profile requires resident CUDA execution")
+    if args.capture_logits and (args.cut is None or args.prepare_only):
+        parser.error("--capture-logits requires a live two-Provider run")
+    if args.check_cancellation and args.prepare_only:
+        parser.error("--check-cancellation requires a live run")
+    if args.check_cancellation and args.capture_logits:
+        parser.error("--check-cancellation and --capture-logits are separate diagnostics")
+    if args.check_cancellation and args.rounds < 2:
+        parser.error("--check-cancellation needs a round before and after cancellation")
+    if args.cancel_after_first_token and not args.check_cancellation:
+        parser.error("--cancel-after-first-token requires --check-cancellation")
     if args.rounds < 1:
         parser.error("--rounds must be positive")
     if args.context_tokens <= 0 or args.threads <= 0 or args.device_budget_mib <= 0:
         parser.error("context tokens, threads and device budget must be positive")
     if args.cuda_device < 0:
         parser.error("--cuda-device must not be negative")
+    if args.report_resident_device_memory and (
+            args.backend != "cuda" or not args.keep_model_resident):
+        parser.error("resident device memory reporting requires CUDA with --keep-model-resident")
     if args.moe_cache_mib < 0 or args.moe_cache_mib > 1024 * 1024:
         parser.error("--moe-cache-mib is outside the native bound")
+    if args.exact_packet_disk_mib < 0 or args.exact_packet_disk_mib > 128 * 1024:
+        parser.error("--exact-packet-disk-mib is outside the native bound")
     if not 0 <= args.moe_cache_cpu_share_pct <= 100:
         parser.error("--moe-cache-cpu-share-pct must be within 0..100")
     if args.moe_cache_cpu_share_pct and (args.backend != "cuda" or args.moe_cache_mib == 0):
@@ -509,13 +592,23 @@ def main():
         reference_path = args.reference.resolve(strict=True)
         args.tokenizer = tokenizer_path
         commands = {name: prefix / relative for name, relative in PATHS.items()}
-        args.gguf_runner = (args.gguf_runner or commands["runner"]).absolute()
-        if not os.access(args.gguf_runner, os.X_OK):
-            raise ValueError("the configured GGUF runner is not executable")
-        commands["runner"] = args.gguf_runner
+        backend = STRATA_BACKEND if args.strata_profile else BACKENDS[args.backend]
+        if args.strata_profile:
+            args.strata_profile = args.strata_profile.resolve(strict=True)
+            commands["runnerProfile"] = args.strata_profile
+            del commands["runner"]
+        else:
+            args.gguf_runner = (args.gguf_runner or commands["runner"]).absolute()
+            if not os.access(args.gguf_runner, os.X_OK):
+                raise ValueError("the configured GGUF runner is not executable")
+            commands["runner"] = args.gguf_runner
         receipt["artifactDigests"] = {name: sha(path.read_bytes())
                                       for name, path in commands.items()}
         receipt["launcherDigest"] = sha(Path(__file__).read_bytes())
+        if args.cut is not None or args.check_cancellation:
+            receipt["transportOracleDigest"] = sha(SPEC273.read_bytes())
+        if args.cut is not None:
+            receipt["captureStage1Logits"] = args.capture_logits
         receipt["topologyDigest"] = sha(TOPOLOGY.read_bytes())
         receipt["cacheIdentityFileDigest"] = sha(
             (cache_path / "cache-identity.json").read_bytes())
@@ -528,6 +621,8 @@ def main():
             raise ValueError("tokenizer differs from the prepared cache identity")
         reference = load_reference(reference_path, cache["sourceDigest"], tokenizer_digest,
                                    args.eos_token_id, args.context_tokens)
+        if args.cancel_after_first_token and len(reference["tokenIds"]) < 2:
+            raise ValueError("--cancel-after-first-token needs a multi-token reference")
         reference["tokenizerDigest"] = tokenizer_digest
         args.source_revision = args.source_revision or reference.get("sourceRevision", "")
         cache["sourceRevision"] = args.source_revision
@@ -551,18 +646,24 @@ def main():
         with tempfile.TemporaryDirectory(prefix="gguf-spec282-") as directory:
             work = Path(directory)
             profile = prepare_profile(work, env, fixture, cache, tokenizer_path,
-                                      reference, BACKENDS[args.backend], args)
+                                      reference, backend, args)
             receipt.update({
                 "cacheIdentityDigest": profile["sourceDigest"],
                 "sourceBytes": profile["sourceBytes"],
                 "maxSourceBytes": profile["maxSourceBytes"],
                 "modelName": args.model_name, "roles": profile["roles"], "cutLayer": args.cut,
-                "backend": BACKENDS[args.backend], "backendAbi": profile["backendAbi"],
-                "contextTokens": args.context_tokens, "threads": args.threads,
-                "gpuLayers": args.gpu_layers,
-                "cpuMoe": BACKENDS[args.backend].endswith("-cuda"),
+                "recoveryDiagnostic": args.check_cancellation,
+                "backend": backend, "backendAbi": profile["backendAbi"],
+                "nfdFaceProtocol": args.nfd_face_protocol,
+                "contextTokens": args.context_tokens,
+                "threads": None if args.strata_profile else args.threads,
+                "gpuLayers": None if args.strata_profile else args.gpu_layers,
+                "cpuMoe": not args.strata_profile and args.backend == "cuda",
                 "moeCacheMib": args.moe_cache_mib,
                 "moeCacheCpuSharePct": args.moe_cache_cpu_share_pct,
+                "keepModelResident": args.keep_model_resident,
+                "reportResidentDeviceMemory": args.report_resident_device_memory,
+                "exactPacketDiskMiB": args.exact_packet_disk_mib,
                 "graphDigest": profile["graphDigest"],
                 "artifactProfileDigest": profile["profileDigest"],
                 "tokenizerDigest": profile["tokenizerDigest"],
@@ -570,7 +671,7 @@ def main():
                 "referenceTokenIds": reference["tokenIds"],
                 "configurationDigest": sha(profile["requester"].read_bytes()),
                 "inputDigest": profile["inputDigest"],
-                "placement": {"backend": BACKENDS[args.backend],
+                "placement": {"backend": backend,
                               "device": ("cuda:" + str(args.cuda_device)
                                          if args.backend == "cuda" else "cpu"),
                               "cpuModelExecution": args.backend == "cpu",
@@ -622,12 +723,33 @@ def main():
                     row["tokenIds"] = final["tokenIds"]
                     row["finishReason"] = final.get("finishReason")
 
+                cancel_live = None
+                if args.check_cancellation:
+                    def cancel_live(ndn, start, processes):
+                        completed = []
+                        for row in receipt["rounds"]:
+                            completed.extend(re.findall(
+                                r"NDNSF_DI_NATIVE_SELECTION_COMMITTED requestId=(\S+)",
+                                (output / (row["round"] + ".log")).read_text()))
+                        SPEC273_MODULE["check_live_cancellation"](
+                            ndn, start, commands, profile["requester"], work,
+                            output, work, receipt, actors=profile["roles"],
+                            input_path=profile["input"],
+                            wait_seconds=max(60.0, args.timeout_ms / 1000.0),
+                            drain_seconds=max(30.0, args.cleanup_timeout),
+                            delay_link=False, exclude_requests=completed,
+                            after_first_token=args.cancel_after_first_token)
+                        processes.pop("cancelled", None)
+
                 run_minindn_sessions(
                     parser, output, work, profile["environments"], receipt,
                     topology=TOPOLOGY, base=BASE, actors=profile["actors"], startup=startup,
                     rounds=rounds, extra_route_prefixes=(SERVICE,),
                     wait_marker=fixture["wait_marker"], verify=verify,
-                    actor_cleanup_seconds=args.cleanup_timeout)
+                    cancel=cancel_live,
+                    cancel_after_rounds=1 if args.check_cancellation else 0,
+                    actor_cleanup_seconds=args.cleanup_timeout,
+                    nfd_face_protocol=args.nfd_face_protocol)
                 receipt["boundary"] = "actor-cleanup"
                 if any(row["forced"] or row["exit"] != 0 for row in receipt["cleanup"]):
                     raise RuntimeError("a native actor failed to drain and exit")
@@ -642,10 +764,33 @@ def main():
                     request_ids.append(found[0])
                 if len(set(request_ids)) != len(request_ids):
                     raise RuntimeError("request identity repeated across rounds")
+                cancelled_request = (receipt.get("cancellation") or {}).get("requestId")
+                if args.check_cancellation and not cancelled_request:
+                    raise RuntimeError("cancellation run recorded no request identity")
+                if cancelled_request in request_ids:
+                    raise RuntimeError("cancelled request appears among ordinary rounds")
                 receipt["boundary"] = "requester-statistics"
                 requester_stats = work / "user/request-statistics.jsonl"
                 shutil.copyfile(requester_stats, output / "requester-statistics.jsonl")
                 timing_rows = [json.loads(line) for line in requester_stats.read_text().splitlines()]
+                if cancelled_request:
+                    cancelled_timing = [entry for entry in timing_rows
+                                        if entry.get("requestId") == cancelled_request]
+                    if (len(cancelled_timing) != 1 or
+                            cancelled_timing[0].get("completed") is not False or
+                            cancelled_timing[0].get("terminalSeen") is not False):
+                        raise RuntimeError("cancelled request has no fail-closed Requester record")
+                    record = cancelled_timing[0]
+                    if args.cancel_after_first_token and not (
+                            0 < record.get("observedEvents", 0) < len(reference["tokenIds"])):
+                        raise RuntimeError("cancelled request did not stop during token emission")
+                    receipt["cancellation"]["requesterStatistics"] = {
+                        "requestId": cancelled_request,
+                        "completed": record.get("completed"),
+                        "terminalSeen": record.get("terminalSeen"),
+                        "observedEvents": record.get("observedEvents")}
+                    timing_rows = [entry for entry in timing_rows
+                                   if entry.get("requestId") != cancelled_request]
                 if [entry.get("requestId") for entry in timing_rows] != request_ids:
                     raise RuntimeError("Requester timing does not cover exactly the completed rounds")
                 for row, timing in zip(receipt["rounds"], timing_rows):
@@ -656,10 +801,13 @@ def main():
                     last = timing["lastTokenEmittedSteadyNs"]
                     if not 0 < submitted <= first <= last:
                         raise RuntimeError("Requester timing omits token emission boundaries")
-                    row["timeToFirstTokenMs"] = (first - submitted) / 1e6
-                    if len(reference["tokenIds"]) > 1:
-                        row["decodeTokensPerSecond"] = (len(reference["tokenIds"]) - 1) * 1e9 / (last - first)
-                        row["interTokenEmissionP50Ms"] = timing["interTokenEmissionP50Ns"] / 1e6
+                    # Recovery diagnostics still validate the stream boundaries but do not
+                    # publish performance aggregates from a cancellation-disturbed run.
+                    if not args.check_cancellation:
+                        row["timeToFirstTokenMs"] = (first - submitted) / 1e6
+                        if len(reference["tokenIds"]) > 1:
+                            row["decodeTokensPerSecond"] = (len(reference["tokenIds"]) - 1) * 1e9 / (last - first)
+                            row["interTokenEmissionP50Ms"] = timing["interTokenEmissionP50Ns"] / 1e6
                 receipt["boundary"] = "provider-statistics"
                 statistics = {}
                 for actor, role in profile["roles"].items():
@@ -667,19 +815,72 @@ def main():
                     shutil.copyfile(stats_path, output / (actor + "-statistics.jsonl"))
                     statistics[actor] = load_provider_statistics(
                         stats_path, request_ids, args.backend, len(reference["promptTokenIds"]),
-                        reference["tokenIds"], role)
+                        reference["tokenIds"], role, cancelled_request=cancelled_request,
+                        expected_runner=backend)
                     provider_log = (output / (actor + ".log")).read_text()
                     for row in receipt["rounds"]:
-                        if f"NDNSF_DI_GRANT_VERIFIED requestId={row['requestId']} " not in provider_log:
+                        request = row["requestId"]
+                        if f"NDNSF_DI_GRANT_VERIFIED requestId={request} " not in provider_log:
                             raise RuntimeError(f"{actor} did not verify the grant for a round")
+                        if f"stage=EPOCH_COORDINATOR_BEGIN requestId={request} " not in provider_log:
+                            raise RuntimeError(f"{actor} did not enter its coordinator for a round")
+                    if cancelled_request:
+                        marker = f"stage=EPOCH_COORDINATOR_BEGIN requestId={cancelled_request} "
+                        cancellation_position = provider_log.find(marker)
+                        if cancellation_position < 0:
+                            raise RuntimeError(f"{actor} has no cancelled coordinator entry")
+                        positions = {
+                            row["requestId"]: provider_log.find(
+                                f"stage=EPOCH_COORDINATOR_BEGIN requestId={row['requestId']} ")
+                            for row in receipt["rounds"]}
+                        if (positions[receipt["rounds"][0]["requestId"]] >= cancellation_position or
+                                not any(position > cancellation_position
+                                        for position in positions.values())):
+                            raise RuntimeError(f"{actor} did not reacquire its coordinator after cancellation")
+                    if args.keep_model_resident:
+                        children = re.findall(
+                            r"NDNSF_DI_GGUF_CHILD requestId=(\S+) role=(\S+) "
+                            r"instance=([1-9]\d*) resident=true\b", provider_log)
+                        if cancelled_request:
+                            children = [row for row in children
+                                        if row[0] != cancelled_request]
+                        if [(request, name) for request, name, _ in children] != [
+                                (request, role) for request in request_ids]:
+                            raise RuntimeError(f"{actor} did not identify its resident child for every round")
+                        instances = [int(instance) for _, _, instance in children]
+                        # A cancelled in-flight lease can be poisoned. Recovery
+                        # may load one replacement before the next ordinary round.
+                        reusable = instances[1:] if cancelled_request else instances
+                        if len(set(reusable)) != 1:
+                            raise RuntimeError(f"{actor} did not reuse its resident child across ordinary rounds")
+                        statistics[actor]["residentChildInstance"] = reusable[0]
+                        if cancelled_request:
+                            statistics[actor]["residentChildBeforeCancellation"] = instances[0]
                 for row in receipt["rounds"]:
                     if args.cut:
+                        # The Spec 282 oracle freezes 512-token epoch-zero slices.
+                        prefill_chunks = (len(reference["promptTokenIds"]) + 511) // 512
                         row["ndnHandoffs"] = SPEC273_MODULE["verify_handoffs"](
-                            output, row["round"], len(reference["tokenIds"]))
+                            output, row["round"], len(reference["tokenIds"]), prefill_chunks)
                     row["validatedEpochs"] = len(reference["tokenIds"])
                 receipt["providerStatistics"] = statistics
+                if cancelled_request:
+                    receipt["recovery"] = {
+                        "cancelledRequestId": cancelled_request,
+                        "preCancellationRequestId": receipt["rounds"][0]["requestId"],
+                        "postCancellationRequestId": receipt["rounds"][-1]["requestId"],
+                        "participants": list(profile["roles"])}
                 receipt["promptTokenIds"] = reference["promptTokenIds"]
                 receipt["tokenIds"] = reference["tokenIds"]
+                if args.capture_logits:
+                    receipt["boundary"] = "stage1-logits"
+                    capture = work / "provider2/stats.jsonl.kv-complete"
+                    records = len(reference["tokenIds"]) * len(request_ids)
+                    if {path.name for path in capture.glob("*.json")} != {
+                            f"{index}.json" for index in range(records)}:
+                        raise RuntimeError("Stage1 logits do not cover every committed epoch")
+                    shutil.move(capture, output / "stage1-logits")
+                    receipt["stage1LogitRecords"] = records
             receipt["boundary"] = None
             receipt["status"] = "PREPARED" if args.prepare_only else "PASS"
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:

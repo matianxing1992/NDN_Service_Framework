@@ -954,9 +954,16 @@ public:
   // Controller revocation update.
   using AuthorizationCallback = std::function<bool()>;
   // Called only when the bounded retry state machine consumes retry budget.
-  // Initial exact-interest prefetches use RetryCallback but must not be
-  // reported as retransmissions.
+  // Initial exact-interest prefetches and rolling replacements use
+  // RetryCallback but must not be reported as retransmissions.
   using RetryAccountingCallback = std::function<void(const ndn::Name&)>;
+  // A validated event (including one supplied by SVS) makes its speculative
+  // exact Interest unnecessary.  The transport owner uses this callback to
+  // cancel that still-pending Face handle without consuming retry budget.
+  using RetireInterestCallback = std::function<void(uint64_t cursor)>;
+  // Called once when the stream reaches a terminal state.  The transport
+  // owner releases every remaining exact Interest handle for the request.
+  using CancelInterestsCallback = std::function<void()>;
 
   StreamEventConsumer(StreamBinding binding,
                       StreamRequestOptions options,
@@ -970,7 +977,9 @@ public:
                       RetryAccountingCallback onRetryAccounting = {},
                       std::string expectedProgressOperationId = {},
                       std::vector<StreamProgressBinding>
-                        expectedProgressBindings = {});
+                        expectedProgressBindings = {},
+                      RetireInterestCallback onRetireInterest = {},
+                      CancelInterestsCallback onCancelInterests = {});
 
   ~StreamEventConsumer();
 
@@ -982,7 +991,9 @@ public:
    * Express the initial bounded exact-name window without consuming the
    * retry budget.  The caller wires the callback to the transport after the
    * consumer is installed, so events published immediately after Selection
-   * cannot be lost before the first inactivity timer fires.
+   * cannot be lost before the first inactivity timer fires.  Once primed,
+   * each ordered delivery rolls the same window forward by one cursor, so
+   * the next event is already in flight without a new wire option.
    */
   void prefetchWindow();
   /** Add one exact Provider/Selection/operation tuple to a collaboration
@@ -1003,6 +1014,15 @@ public:
   void onInactivityTimeout(std::chrono::steady_clock::time_point now);
   void onRetryTimeout(const ndn::Name& timedOutName,
                       std::chrono::steady_clock::time_point now);
+  /** An authoritative Nack ends the exact Interest just like its timeout. */
+  void onRetryNack(const ndn::Name& nackedName,
+                   std::chrono::steady_clock::time_point now);
+  /**
+   * Release all transport exact Interests without changing event state.  The
+   * owning service calls this when it cancels or otherwise retires a stream
+   * while another callback may still hold the consumer alive.
+   */
+  void releaseExactInterests();
   void reject(StreamedInvocationErrorCode code, const std::string& message);
 
   uint64_t expectedCursor() const;
@@ -1016,6 +1036,11 @@ private:
                          std::string& message) const;
   bool bufferOrDeliver(InvocationEventMessage event);
   bool deliverReady();
+  void traceCursor(const char* phase, uint64_t cursor) const noexcept;
+  void onExactInterestExpired(const ndn::Name& expiredName,
+                              std::chrono::steady_clock::time_point now,
+                              const char* phase);
+  void cancelExactInterests();
   void fail(StreamedInvocationErrorCode code, const std::string& message);
   void requestGapRetry();
   bool dispatchApplicationCallback(const InvocationEventMessage& event,
@@ -1042,6 +1067,8 @@ private:
   ErrorCallback onError_;
   RetryCallback onRetry_;
   RetryAccountingCallback onRetryAccounting_;
+  RetireInterestCallback onRetireInterest_;
+  CancelInterestsCallback onCancelInterests_;
   // Legacy single-provider callers bind progress to one exact operation.
   std::string expectedProgressOperationId_;
   // A streamed collaboration may wait for a nonterminal Provider to assemble
@@ -1056,12 +1083,16 @@ private:
   std::thread callbackThread_;
   mutable std::mutex mutex_;
   std::map<uint64_t, InvocationEventMessage> reorder_;
-  // Exact names issued by the initial bounded window.  A future event must
-  // not trigger a duplicate retry while its initial Interest is still in
-  // flight; the initial timeout is the first retry trigger for that cursor.
-  std::set<uint64_t> initialInterestCursors_;
+  // Every exact cursor with a live or awaited Interest, whether it came from
+  // the initial window, a rolling replacement, or a bounded gap retry.  A
+  // cursor is removed only by an authoritative expiry (Face timeout/Nack) or
+  // by another validated delivery for the same cursor.
+  std::set<uint64_t> exactInterestCursors_;
   std::set<uint64_t> timedOutCursors_;
   std::optional<uint64_t> retryInFlightCursor_;
+  // Set by the first terminal transition so the transport releases all exact
+  // handles exactly once; no later rolling replacement may be issued.
+  bool interestsCancelled_ = false;
   std::optional<InvocationEventMessage> observedEnd_;
   ndn::Name observedEndName_;
   // A valid encrypted Response may arrive before the exact End Data (most

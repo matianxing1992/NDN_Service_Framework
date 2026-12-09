@@ -466,8 +466,32 @@ ProtectedRuntime::matchesCompactEndpoint(ProtectedDataflowDirection direction,
   for (const auto baseIndex : bucket->second) {
     const auto& base = bases[baseIndex];
     if (base.producerRole != producerRole || base.consumerRole != consumerRole ||
-        round < base.round) {
+        round < base.round || base.planDigest != m_binding.planDigest) {
       continue;
+    }
+    // The endpoint must belong to the same signed group capability that this
+    // runtime was bound to; an untrusted Name or digest from another group
+    // cannot select a mathematically similar endpoint.
+    if (!base.namingCapabilityDigest.empty() &&
+        (m_binding.capabilityDigest.empty() ||
+         base.namingCapabilityDigest != "sha256:" + m_binding.capabilityDigest)) {
+      continue;
+    }
+    if (round == base.round && base.prefillTokenCount != 0) {
+      // All ordered slices of one prefill share the operation round. Only the
+      // exact derived child identity is accepted; the requested Name is not an
+      // input to this decision.
+      const auto chunks = NativePlanProjectionBuilder::prefillChunkCount(
+        base.prefillTokenCount);
+      if (chunks != 0) {
+        for (std::uint32_t ordinal = 0; ordinal < chunks; ++ordinal) {
+          if (NativePlanProjectionBuilder::derivePrefillChunkEndpoint(base, ordinal)
+                .endpointDigest == endpointDigest) {
+            return true;
+          }
+        }
+        continue;
+      }
     }
     const auto sequence = (round - base.round) / range.operationStride;
     if (sequence < range.epochCount &&
@@ -516,13 +540,15 @@ ProtectedRuntime::prepareCompactDataflow(const RoleSpec& role)
     for (const auto* edge : verified) {
       if (cache.size() == MAX_COMPACT_CACHE_ENTRIES)
         break;
-      cache.try_emplace(edge->round,
+      cache.try_emplace(edge->endpointDigest,
                        CachedCompactEndpoint{edge->producerRole, edge->consumerRole,
-                                             edge->endpointDigest});
+                                             edge->round});
     }
   };
   prepare(role.inputs, ProtectedDataflowDirection::Fetch);
+  prepare(role.prefillInputs, ProtectedDataflowDirection::Fetch);
   prepare(role.outputs, ProtectedDataflowDirection::Publish);
+  prepare(role.prefillOutputs, ProtectedDataflowDirection::Publish);
 }
 
 void
@@ -562,11 +588,10 @@ ProtectedRuntime::authorizeDataflow(ProtectedDataflowDirection direction,
     auto& verifiedCache = direction == ProtectedDataflowDirection::Publish
       ? m_compactVerifiedPublish : m_compactVerifiedFetch;
     if (round) {
-      const auto cached = verifiedCache.find(*round);
+      const auto cached = verifiedCache.find(endpointDigest);
       if (cached != verifiedCache.end() &&
           cached->second.producerRole == producerRole &&
-          cached->second.consumerRole == consumerRole &&
-          cached->second.endpointDigest == endpointDigest) {
+          cached->second.consumerRole == consumerRole && cached->second.round == *round) {
         endpointMatches = true;
       }
       else {
@@ -574,7 +599,7 @@ ProtectedRuntime::authorizeDataflow(ProtectedDataflowDirection direction,
                                                  consumerRole, *round);
         if (endpointMatches && verifiedCache.size() < MAX_COMPACT_CACHE_ENTRIES) {
           verifiedCache.emplace(
-            *round, CachedCompactEndpoint{producerRole, consumerRole, endpointDigest});
+            endpointDigest, CachedCompactEndpoint{producerRole, consumerRole, *round});
         }
       }
     }

@@ -1987,7 +1987,9 @@ StreamEventConsumer::StreamEventConsumer(
   EventCallback onEvent, CompletionCallback onComplete, ErrorCallback onError,
   RetryCallback onRetry, RetryAccountingCallback onRetryAccounting,
   std::string expectedProgressOperationId,
-  std::vector<StreamProgressBinding> expectedProgressBindings)
+  std::vector<StreamProgressBinding> expectedProgressBindings,
+  RetireInterestCallback onRetireInterest,
+  CancelInterestsCallback onCancelInterests)
   : binding_(std::move(binding))
   , options_(std::move(options))
   , eventKey_(std::move(eventKey))
@@ -1998,6 +2000,8 @@ StreamEventConsumer::StreamEventConsumer(
   , onError_(std::move(onError))
   , onRetry_(std::move(onRetry))
   , onRetryAccounting_(std::move(onRetryAccounting))
+  , onRetireInterest_(std::move(onRetireInterest))
+  , onCancelInterests_(std::move(onCancelInterests))
   , expectedProgressOperationId_(std::move(expectedProgressOperationId))
   , expectedProgressBindings_(std::move(expectedProgressBindings))
   , callbackQueue_(options_.callbackQueueCapacity)
@@ -2023,6 +2027,7 @@ StreamEventConsumer::parseEventName(const ndn::Name& name) const
 
 StreamEventConsumer::~StreamEventConsumer()
 {
+  cancelExactInterests();
   stopCallbackWorker();
 }
 
@@ -2048,7 +2053,7 @@ StreamEventConsumer::prefetchWindow()
   std::vector<ndn::Name> names;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!started_ || failed_ || complete_ || !onRetry_) {
+    if (!started_ || failed_ || complete_ || !onRetry_ || interestsCancelled_) {
       return;
     }
     const auto count = std::min<uint64_t>(options_.interestWindow,
@@ -2058,8 +2063,15 @@ StreamEventConsumer::prefetchWindow()
     names.reserve(count);
     for (uint64_t cursor = firstCursor; cursor < firstCursor + count;
          ++cursor) {
-      initialInterestCursors_.insert(cursor);
-      names.push_back(makeEventNameWithDigest(binding_, bindingDigest_, cursor));
+      // An SVS delivery may already have supplied a cursor between Selection
+      // and this priming call.  It is already buffered or ordered, so a
+      // speculative exact Interest would only duplicate the transfer.
+      if (reorder_.find(cursor) != reorder_.end()) {
+        continue;
+      }
+      if (exactInterestCursors_.insert(cursor).second) {
+        names.push_back(makeEventNameWithDigest(binding_, bindingDigest_, cursor));
+      }
     }
   }
   // Do not hold the consumer mutex while handing names to the transport.  In
@@ -2190,17 +2202,21 @@ StreamEventConsumer::requestGapRetry()
   bool exhausted = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (failed_ || complete_) {
+    if (failed_ || complete_ || interestsCancelled_) {
       return;
     }
-    // The initial exact-interest window is already in flight for this
-    // cursor.  Wait for its authoritative timeout before consuming retry
-    // budget; otherwise a future SVS event causes a duplicate same-name
-    // Interest and its timeout can be mistaken for another retry.
-    if (initialInterestCursors_.count(expectedCursor_) != 0) {
+    // The exact window is already in flight for this cursor.  Wait for its
+    // authoritative timeout/Nack before consuming retry budget; otherwise a
+    // future SVS event causes a duplicate same-name Interest and its expiry
+    // can be mistaken for another retry.  The same check also covers a gap
+    // retry that has not yet reached its own timeout.
+    if (exactInterestCursors_.count(expectedCursor_) != 0) {
       return;
     }
     if (retryInFlightCursor_ && *retryInFlightCursor_ == expectedCursor_) {
+      return;
+    }
+    if (reorder_.find(expectedCursor_) != reorder_.end()) {
       return;
     }
     const auto now = std::chrono::steady_clock::now();
@@ -2221,6 +2237,9 @@ StreamEventConsumer::requestGapRetry()
     if (!exhausted) {
       ++retryCount_;
       retryInFlightCursor_ = expectedCursor_;
+      // Track the retry with the same exact-cursor set as window Interests so
+      // a later duplicate or rolling shift cannot express it twice.
+      exactInterestCursors_.insert(expectedCursor_);
       nextRetryAt_ = now + std::chrono::milliseconds(options_.interestLifetimeMs);
       retryName = makeEventNameWithDigest(binding_, bindingDigest_, expectedCursor_);
     }
@@ -2318,8 +2337,12 @@ StreamEventConsumer::deliverReady()
   while (true) {
     InvocationEventMessage event;
     std::shared_ptr<ResponseMessage> responseAfterEnd;
+    std::vector<ndn::Name> rollingNames;
     bool hasEvent = false;
     bool retryTimedOutGap = false;
+    bool terminalDelivered = false;
+    bool retireInterest = false;
+    uint64_t retiredCursor = 0;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       const auto it = reorder_.find(expectedCursor_);
@@ -2329,12 +2352,16 @@ StreamEventConsumer::deliverReady()
       else {
         hasEvent = true;
         event = std::move(it->second);
+        retiredCursor = event.cursor;
         reorder_.erase(it);
-        initialInterestCursors_.erase(event.cursor);
-        if (retryInFlightCursor_ && *retryInFlightCursor_ == event.cursor) {
+        // Normally bufferOrDeliver already retired this cursor when the Data
+        // was validated.  Keep the ordered path authoritative as well so a
+        // buffered event cannot retain its speculative handle.
+        retireInterest = exactInterestCursors_.erase(retiredCursor) != 0;
+        if (retryInFlightCursor_ && *retryInFlightCursor_ == retiredCursor) {
           retryInFlightCursor_.reset();
         }
-        timedOutCursors_.erase(event.cursor);
+        timedOutCursors_.erase(retiredCursor);
         ++expectedCursor_;
         // Retry budget is per cursor. A late timeout/retry for a delivered
         // cursor must not consume the next cursor's bounded budget.
@@ -2342,10 +2369,29 @@ StreamEventConsumer::deliverReady()
         nextRetryAt_ = std::chrono::steady_clock::time_point{};
         if (event.terminal) {
           observedEnd_ = event;
-          observedEndName_ = makeEventNameWithDigest(binding_, bindingDigest_, event.cursor);
+          observedEndName_ = makeEventNameWithDigest(binding_, bindingDigest_,
+                                                      event.cursor);
           responseAfterEnd = std::move(pendingResponse_);
+          terminalDelivered = true;
+        }
+        else if (prefetchStarted_ && !failed_ && !complete_ &&
+                 !interestsCancelled_) {
+          // Roll the primed exact window forward by exactly one cursor.  The
+          // window always spans [expectedCursor, expectedCursor + W - 1], so
+          // one ordered delivery retires one old cursor and arms one new
+          // frontier cursor.  No new wire option is involved.
+          const uint64_t edge = expectedCursor_ + options_.interestWindow - 1;
+          if (edge >= expectedCursor_ && edge <= options_.maxEvents &&
+              reorder_.find(edge) == reorder_.end() &&
+              exactInterestCursors_.insert(edge).second) {
+            rollingNames.push_back(
+              makeEventNameWithDigest(binding_, bindingDigest_, edge));
+          }
         }
       }
+    }
+    if (retireInterest && onRetireInterest_) {
+      onRetireInterest_(retiredCursor);
     }
     if (!hasEvent) {
       bool endObserved = false;
@@ -2369,6 +2415,7 @@ StreamEventConsumer::deliverReady()
     // buffered events after that terminal claim.
     if (lifecycle_->terminalAuthority()->isTerminal() ||
         lifecycle_->terminalAuthority()->isFenced()) {
+      cancelExactInterests();
       return false;
     }
 
@@ -2386,6 +2433,7 @@ StreamEventConsumer::deliverReady()
     if (event.eventType == InvocationEventType::Application) {
       auto code = StreamedInvocationErrorCode::ApplicationCallbackFailed;
       std::string message;
+      traceCursor("orderedDispatch", event.cursor);
       if (!dispatchApplicationCallback(event, code, message)) {
         fail(code, message);
         return false;
@@ -2405,6 +2453,21 @@ StreamEventConsumer::deliverReady()
       }
     }
 
+    // End has closed the cursor, so no later application event can be
+    // admitted.  Release every remaining speculative handle before waiting
+    // for the separately published Response.
+    if (terminalDelivered) {
+      cancelExactInterests();
+    }
+    // Issue replacements only after the ordered event has been admitted (and
+    // its application callback, if any, succeeded).  A failure above retires
+    // the whole window instead of leaving an unissued cursor marked pending.
+    for (const auto& name : rollingNames) {
+      if (onRetry_) {
+        onRetry_(name);
+      }
+    }
+
     // Response and End are independent encrypted Data packets. A provider
     // may enqueue Response before the exact End Interest is satisfied,
     // especially for a zero-event stream. Complete only after End delivery,
@@ -2418,33 +2481,50 @@ StreamEventConsumer::deliverReady()
 bool
 StreamEventConsumer::bufferOrDeliver(InvocationEventMessage event)
 {
+  const auto cursor = event.cursor;
   bool requestRetry = false;
   bool overflow = false;
+  bool duplicate = false;
+  bool retireInterest = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!started_ || failed_ || complete_) {
       return false;
     }
+    if (interestsCancelled_) {
+      return observedEnd_.has_value() && cursor < expectedCursor_;
+    }
     retryBudgetArmed_ = true;
-    if (event.cursor < expectedCursor_) {
-      return true; // exact duplicate or a late retry
+    // A validated delivery, whether SVS or exact, supplies this cursor
+    // authoritatively.  Cancel any speculative handle still pending for it
+    // before deciding on the next gap, so duplicates and buffered events do
+    // not leave extra Face PendingInterestHandles alive.
+    retireInterest = exactInterestCursors_.erase(cursor) != 0;
+    if (cursor < expectedCursor_) {
+      duplicate = true; // exact duplicate or a late retry
     }
-    if (reorder_.find(event.cursor) != reorder_.end()) {
-      return true;
+    else if (reorder_.find(cursor) != reorder_.end()) {
+      duplicate = true;
     }
-    if (event.cursor > expectedCursor_) {
+    else if (cursor > expectedCursor_) {
       if (reorder_.size() >= options_.reorderCapacity) {
         // Fail outside the mutex so the error callback cannot re-enter us.
         overflow = true;
       }
       else {
-        reorder_.emplace(event.cursor, std::move(event));
+        reorder_.emplace(cursor, std::move(event));
         requestRetry = true;
       }
     }
     else {
-      reorder_.emplace(event.cursor, std::move(event));
+      reorder_.emplace(cursor, std::move(event));
     }
+  }
+  if (retireInterest && onRetireInterest_) {
+    onRetireInterest_(cursor);
+  }
+  if (duplicate) {
+    return true;
   }
   if (overflow) {
     fail(StreamedInvocationErrorCode::QueueDeadline,
@@ -2457,6 +2537,21 @@ StreamEventConsumer::bufferOrDeliver(InvocationEventMessage event)
   return deliverReady();
 }
 
+void
+StreamEventConsumer::traceCursor(const char* phase, uint64_t cursor) const noexcept
+{
+  if (!phaseTimingEnvEnabled())
+    return;
+  try {
+    logPhaseTiming("stream-consumer", phase, binding_.requestId,
+      {{"attempt", std::to_string(binding_.attemptEpoch)},
+       {"cursor", std::to_string(cursor)}});
+  }
+  catch (...) {
+    // Optional timing must not change stream state.
+  }
+}
+
 bool
 StreamEventConsumer::accept(const ndn::Data& data)
 {
@@ -2467,6 +2562,7 @@ StreamEventConsumer::accept(const ndn::Data& data)
     fail(code, message);
     return false;
   }
+  traceCursor("eventValidated", event.cursor);
   return bufferOrDeliver(std::move(event));
 }
 
@@ -2512,6 +2608,7 @@ StreamEventConsumer::acceptResponse(const ResponseMessage& response)
     std::lock_guard<std::mutex> lock(mutex_);
     complete_ = true;
   }
+  cancelExactInterests();
   stopCallbackWorker();
   if (onComplete_) {
     onComplete_(response);
@@ -2628,33 +2725,51 @@ StreamEventConsumer::onRetryTimeout(
   const ndn::Name& timedOutName,
   std::chrono::steady_clock::time_point now)
 {
+  onExactInterestExpired(timedOutName, now, "interestTimeout");
+}
+
+void
+StreamEventConsumer::onRetryNack(
+  const ndn::Name& nackedName,
+  std::chrono::steady_clock::time_point now)
+{
+  onExactInterestExpired(nackedName, now, "interestNack");
+}
+
+void
+StreamEventConsumer::onExactInterestExpired(
+  const ndn::Name& expiredName,
+  std::chrono::steady_clock::time_point now,
+  const char* phase)
+{
   (void)now;
-  const auto parsed = parseEventName(timedOutName);
-  if (!parsed || timedOutName != makeEventNameWithDigest(binding_, bindingDigest_, parsed->cursor)) {
+  const auto parsed = parseEventName(expiredName);
+  if (!parsed || expiredName != makeEventNameWithDigest(binding_, bindingDigest_, parsed->cursor)) {
     return;
   }
+  traceCursor(phase, parsed->cursor);
   bool due = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    // InterestWindow speculatively expresses several exact names. Only a
-    // timeout for the cursor currently blocking delivery may consume retry
+    // The exact window speculatively expresses several names. Only an
+    // expiry for the cursor currently blocking delivery may consume retry
     // budget. Unlike the old reorder-only condition, this also detects a
     // Provider that becomes completely silent after the last delivered event.
     if (failed_ || complete_ || observedEnd_ || parsed->cursor < expectedCursor_) {
       return;
     }
-    const bool initialInterest =
-      initialInterestCursors_.erase(parsed->cursor) != 0;
+    const bool trackedInterest =
+      exactInterestCursors_.erase(parsed->cursor) != 0;
     timedOutCursors_.insert(parsed->cursor);
     // Direct users of the low-level consumer may express an initial exact
     // Interest themselves instead of calling prefetchWindow().  In that
-    // mode there is no speculative-window bookkeeping, so the timeout for
+    // mode there is no speculative-window bookkeeping, so the expiry for
     // the expected cursor is still authoritative.
     const bool externallyTrackedInterest =
-      !prefetchStarted_ && initialInterestCursors_.empty() &&
+      !prefetchStarted_ && exactInterestCursors_.empty() &&
       !retryInFlightCursor_;
     due = parsed->cursor == expectedCursor_ &&
-          (initialInterest ||
+          (trackedInterest ||
            (retryInFlightCursor_ && *retryInFlightCursor_ == parsed->cursor) ||
            externallyTrackedInterest);
     if (due) {
@@ -2665,8 +2780,7 @@ StreamEventConsumer::onRetryTimeout(
       // observed timeout advances the bounded retry state machine exactly once.
       timedOutCursors_.erase(parsed->cursor);
       nextRetryAt_ = std::chrono::steady_clock::time_point{};
-      if (!initialInterest && retryInFlightCursor_ &&
-          *retryInFlightCursor_ == parsed->cursor) {
+      if (retryInFlightCursor_ && *retryInFlightCursor_ == parsed->cursor) {
         retryInFlightCursor_.reset();
       }
     }
@@ -2677,10 +2791,39 @@ StreamEventConsumer::onRetryTimeout(
 }
 
 void
+StreamEventConsumer::releaseExactInterests()
+{
+  cancelExactInterests();
+}
+
+void
 StreamEventConsumer::reject(StreamedInvocationErrorCode code,
                             const std::string& message)
 {
   fail(code, message);
+}
+
+void
+StreamEventConsumer::cancelExactInterests()
+{
+  CancelInterestsCallback callback;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (interestsCancelled_) {
+      return;
+    }
+    interestsCancelled_ = true;
+    exactInterestCursors_.clear();
+    timedOutCursors_.clear();
+    retryInFlightCursor_.reset();
+    callback = onCancelInterests_;
+  }
+  // The transport callback captures only its own Face-handle registry, never
+  // this consumer or the Face itself.  PendingInterestHandle::cancel only
+  // retains a weak Face::Impl, so cancellation cannot form a callback cycle.
+  if (callback) {
+    callback();
+  }
 }
 
 void
@@ -2698,6 +2841,7 @@ StreamEventConsumer::fail(StreamedInvocationErrorCode code,
     expectedCursor = expectedCursor_;
     callback = onError_;
   }
+  cancelExactInterests();
   try {
     if (!lifecycle_->terminalAuthority()->isTerminal() && started_) {
       lifecycle_->user().fail();

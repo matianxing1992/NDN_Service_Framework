@@ -11,6 +11,8 @@ namespace ndnsf::di {
 class OnnxKvStateObserver;
 class OnnxRuntimeSessionCache;
 
+namespace deepseek { class GgufResidentSlot; }
+
 void registerMaintainedNativeProviderBackends(RegistryNativeModelRunnerFactory& factory,
   std::shared_ptr<OnnxRuntimeSessionCache> sessionCache,
   std::shared_ptr<OnnxKvStateObserver> stateObserver = {});
@@ -28,6 +30,11 @@ struct NativeGgufPipelineDeployment
   std::string cpuLimits;
   std::string cudaLimits;
   std::map<std::string, std::string> runnerOptions;
+  /** Opt-in local manifest flag for a folder role. */
+  bool keepModelResident = false;
+  bool reportResidentDeviceMemory = false;
+  /** Provider-owned single child slot when `keepModelResident` is set. */
+  std::shared_ptr<deepseek::GgufResidentSlot> residentSlot;
 };
 
 std::map<std::string, NativeGgufPipelineDeployment>

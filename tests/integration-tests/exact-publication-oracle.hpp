@@ -8,6 +8,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -18,7 +19,8 @@ struct ExactPublicationOracle
 {
   static auto
   publishManifest(ServiceProvider::CollaborationContext& context, const SegmentManifestScope& scope,
-                  uint32_t count = 2, ndn::span<const uint8_t> app = {}, uint64_t diskLimit = 0)
+                  uint32_t count = 2, ndn::span<const uint8_t> app = {}, uint64_t diskLimit = 0,
+                  uint32_t maxSourceSegments = 4096)
   {
     std::vector<ndn::ConstBufferPtr> contents;
     contents.reserve(count);
@@ -27,7 +29,7 @@ struct ExactPublicationOracle
         static_cast<uint8_t>(2 * i + 1), static_cast<uint8_t>(2 * i + 2)}));
     }
     return context.publishManifestAuthenticatedExactData("manifest-authority", scope,
-      {4096, 65536, count}, contents, app, 60000, nullptr, diskLimit);
+      {maxSourceSegments, 65536, count}, contents, app, 60000, nullptr, diskLimit);
   }
 
   static ServiceProvider::ExactDataFetchOperation
@@ -38,6 +40,20 @@ struct ExactPublicationOracle
   {
     return context.startVerifiedManifestAuthenticatedExactData("manifest-authority", scope,
       {4096, 65536, count}, std::chrono::steady_clock::now() + timeout, {},
+      std::move(onFirstRead), std::move(onValidatedData), 16);
+  }
+
+  /** Start a read whose actual source geometry is admitted from the root. */
+  static ServiceProvider::ExactDataFetchOperation
+  readVariableManifest(ServiceProvider::CollaborationContext& context,
+                       const SegmentManifestScope& scope, uint32_t maxSourceSegments,
+                       std::function<bool()> onValidatedData,
+                       std::chrono::milliseconds timeout = std::chrono::seconds(2),
+                       std::function<void(std::exception_ptr)> onFirstRead = {})
+  {
+    return context.startVerifiedManifestAuthenticatedExactData("manifest-authority", scope,
+      {maxSourceSegments, 65536, std::nullopt},
+      std::chrono::steady_clock::now() + timeout, {},
       std::move(onFirstRead), std::move(onValidatedData), 16);
   }
 

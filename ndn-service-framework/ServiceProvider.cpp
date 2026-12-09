@@ -4621,6 +4621,39 @@ namespace ndn_service_framework
         m_testNacProducer->refreshPublicParameters();
     }
 
+    void
+    ServiceProvider::useSigningCertificateForTest(
+        const ndn::security::Certificate& cert)
+    {
+        if (!m_isLocalMock) {
+            throw std::logic_error(
+                "useSigningCertificateForTest is valid only on LocalMock Providers");
+        }
+        ensureSameIdentity(identityCert, cert, "ServiceProvider");
+        auto& activeKeyChain = m_testSigningKeyChain ? *m_testSigningKeyChain : m_keyChain;
+        const auto pibIdentity = activeKeyChain.getPib().getIdentity(cert.getIdentity());
+        const auto key = pibIdentity.getKey(cert.getKeyName());
+        (void)key.getCertificate(cert.getName());
+        signingCert = cert;
+        m_signingInfo = ndn::security::signingByCertificate(signingCert);
+    }
+
+    void
+    ServiceProvider::reloadTrustSchemaForTest(
+        const std::string& trustSchemaPath)
+    {
+        if (!m_isLocalMock) {
+            throw std::logic_error(
+                "reloadTrustSchemaForTest is valid only on LocalMock Providers");
+        }
+        if (!validator) {
+            throw std::logic_error(
+                "LocalMock ServiceProvider validator is not initialized");
+        }
+        loadTrustSchema(
+            validator->getConfiguredValidatorForSegmentFetcher(), trustSchemaPath);
+    }
+
     bool
     ServiceProvider::isNacConsumerReadyForTest()
     {
@@ -7775,11 +7808,15 @@ namespace ndn_service_framework
         std::function<bool()> onValidatedData, std::size_t maxOutstanding,
         CollaborationLocalWorkObserver observer, std::function<void()> onComplete)
     {
-        const auto count = limits.expectedSourceSegments.value_or(0);
+        // A dynamic read seals only the upper bound. Reserve the complete
+        // bounded geometry so slots, names and expressions stay immutable
+        // while the authenticated root reveals the actual one.
+        const auto reserved = std::min(limits.maxSourceSegments,
+                                       SegmentManifestVerifier::MAX_SOURCE_PACKETS);
+        const auto count = limits.expectedSourceSegments.value_or(reserved);
         if (m_assignment.dependencyTransport.redundancy != DependencyRedundancy::None ||
             scope.producer.empty() || !scope.producer.isPrefixOf(scope.objectPrefix) ||
-            scope.producer == scope.objectPrefix || count < 2 ||
-            count > std::min(limits.maxSourceSegments, SegmentManifestVerifier::MAX_SOURCE_PACKETS) ||
+            scope.producer == scope.objectPrefix || count < 2 || count > reserved ||
             limits.maxWireBytes == 0) {
             throw std::invalid_argument("invalid manifest exact read scope or geometry");
         }
@@ -14823,7 +14860,7 @@ namespace ndn_service_framework
         std::future<std::optional<ExactDataBatchResult>> result;
         std::future<std::optional<ndn::Buffer>> verifiedManifest;
         std::function<bool()> manifestCurrent;
-        std::function<bool()> continueManifest;
+        std::function<bool(std::optional<std::uint32_t>)> continueManifest;
         std::function<void()> confirmBatchPublication;
         bool manifestTaken = false;
         CollaborationTransferMetrics metrics;
@@ -14941,7 +14978,15 @@ namespace ndn_service_framework
     ServiceProvider::ExactDataFetchOperation::continueAfterManifest()
     {
         return m_impl && m_impl->manifestTaken && m_impl->continueManifest &&
-               m_impl->continueManifest();
+               m_impl->continueManifest(std::nullopt);
+    }
+
+    bool
+    ServiceProvider::ExactDataFetchOperation::continueAfterManifest(
+        std::uint32_t expectedActualSources)
+    {
+        return m_impl && m_impl->manifestTaken && m_impl->continueManifest &&
+               m_impl->continueManifest(expectedActualSources);
     }
 
     void
@@ -15191,11 +15236,38 @@ namespace ndn_service_framework
             bool rootSettled = false;
 
             std::size_t firstSource() const { return 1 + read.pageCount; }
+            bool dynamicGeometry() const
+            {
+                return !read.limits.expectedSourceSegments.has_value();
+            }
+            std::size_t reservedSources() const
+            {
+                return read.limits.expectedSourceSegments.value_or(
+                    std::min(read.limits.maxSourceSegments,
+                             SegmentManifestVerifier::MAX_SOURCE_PACKETS));
+            }
 
             void allowSources(std::size_t start, std::size_t end)
             {
                 for (auto i = start; i < end; ++i) {
                     ready.push_back(firstSource() + i);
+                }
+            }
+
+            /** Enqueue only indices admitted by the verified root.
+             *
+             * Reserved pages and sources retain their fixed slot offsets; an
+             * unused tail is never issued. */
+            void allowVerifiedMembers()
+            {
+                if (!verifier) return;
+                if (verifier->pageCount() == 0) {
+                    allowSources(0, verifier->sourceCount());
+                }
+                else {
+                    for (std::size_t i = 1; i < 1 + verifier->pageCount(); ++i) {
+                        ready.push_back(i);
+                    }
                 }
             }
         };
@@ -15445,7 +15517,8 @@ namespace ndn_service_framework
             }
         };
         if (state->manifest) {
-            operation->continueManifest = [state, shouldCancel, refill] {
+            operation->continueManifest = [state, shouldCancel, refill](
+                std::optional<std::uint32_t> expectedActualSources) {
                 if (ExactClock::now() >= state->deadline || (shouldCancel && shouldCancel())) {
                     return false;
                 }
@@ -15456,15 +15529,14 @@ namespace ndn_service_framework
                         !manifest.verifier || !manifest.verifier->isCurrent()) {
                         return false;
                     }
+                    // A discovered root reserves the signed upper bound but
+                    // only the verified actual count may become issuable.
+                    if (expectedActualSources &&
+                        manifest.verifier->sourceCount() != *expectedActualSources) {
+                        return false;
+                    }
                     manifest.resumed = true;
-                    if (manifest.read.pageCount == 0) {
-                        manifest.allowSources(0, manifest.verifier->sourceCount());
-                    }
-                    else {
-                        for (std::size_t i = 1; i < manifest.firstSource(); ++i) {
-                            manifest.ready.push_back(i);
-                        }
-                    }
+                    manifest.allowVerifiedMembers();
                 }
                 (*refill)();
                 return true;
@@ -15638,13 +15710,7 @@ namespace ndn_service_framework
                             rootReadable = true;
                             if (!manifest->read.deferSourceAdmission) {
                                 manifest->resumed = true;
-                                if (manifest->read.pageCount == 0) {
-                                    manifest->allowSources(0, manifest->verifier->sourceCount());
-                                }
-                                else {
-                                    for (size_t i = 1; i < manifest->firstSource(); ++i)
-                                        manifest->ready.push_back(i);
-                                }
+                                manifest->allowVerifiedMembers();
                             }
                         }
                         else {
@@ -15732,8 +15798,11 @@ namespace ndn_service_framework
                         std::size_t payloadBytes = 0;
                         const auto first = manifest && !state->strict
                             ? manifest->firstSource() : 0;
-                        result->contents.reserve(state->content.size() - first);
-                        for (std::size_t i = first; i < state->content.size(); ++i) {
+                        const auto last = manifest && !state->strict && manifest->verifier
+                            ? manifest->firstSource() + manifest->verifier->sourceCount()
+                            : state->content.size();
+                        result->contents.reserve(last - first);
+                        for (std::size_t i = first; i < last; ++i) {
                             if (state->slots[i].optional) continue;
                             payloadBytes += state->content[i].size();
                             result->contents.push_back(std::move(state->content[i]));
@@ -16612,6 +16681,26 @@ namespace ndn_service_framework
                                                 manifest.verifier.emplace(
                                                     std::move(*root), manifest.read.scope,
                                                     manifest.read.limits);
+                                                const auto& verifier = *manifest.verifier;
+                                                const auto pageCount = verifier.pageCount();
+                                                const auto sourceCount = verifier.sourceCount();
+                                                const bool dynamic =
+                                                    manifest.dynamicGeometry();
+                                                if (sourceCount < 2 ||
+                                                    (dynamic &&
+                                                     (pageCount > manifest.read.pageCount ||
+                                                      sourceCount > manifest.reservedSources() ||
+                                                      verifier.preservesOriginalPackets()))) {
+                                                    throw std::invalid_argument(
+                                                        "manifest geometry exceeds "
+                                                        "reserved bounds");
+                                                }
+                                                if (dynamic) {
+                                                    // The root is still outstanding. Count it
+                                                    // once here; its completion consumes one.
+                                                    state->remaining = 1 + pageCount + sourceCount;
+                                                    state->networkRemaining = state->remaining;
+                                                }
                                                 const auto content = manifest.verifier->applicationManifest();
                                                 app.assign(content.begin(), content.end());
                                                 ++state->metrics.manifestCertificateValidations;
@@ -21993,13 +22082,14 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                 return true;
             }
         }
-        const auto streamEvent = parseOwnedStreamEventName(interest.getName());
-        std::optional<ndn::Data> dataToSend;
+        static const bool spec175Trace = std::getenv("SPEC175_TRACE") != nullptr;
+        const auto streamEvent = spec175Trace
+            ? parseOwnedStreamEventName(interest.getName())
+            : decltype(parseOwnedStreamEventName(interest.getName())){};
+        std::shared_ptr<const ndn::Data> dataToSend;
         {
             std::lock_guard<std::mutex> lock(_cache_mutex);
-            if (auto data = m_IMS.find(interest)) {
-                dataToSend.emplace(*data);
-            }
+            dataToSend = m_IMS.find(interest);
         }
         if (dataToSend)
         {
@@ -22028,9 +22118,9 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                 auto finalized = *dataToSend;
                 finalized.setFinalBlock(
                     ndn::name::Component::fromSegment(finalSegment));
-                dataToSend = std::move(finalized);
+                dataToSend = std::make_shared<const ndn::Data>(std::move(finalized));
             }
-            if (streamEvent && std::getenv("SPEC175_TRACE") != nullptr) {
+            if (streamEvent) {
                 NDN_LOG_INFO("SPEC175_TRACE stream-exact-ims-hit name="
                              << interest.getName()
                              << " cursor=" << streamEvent->cursor);
@@ -22043,7 +22133,7 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
             return true;
         }else{
             if (replyFromRetainedPackets(interest)) return true;
-            if (streamEvent && std::getenv("SPEC175_TRACE") != nullptr) {
+            if (streamEvent) {
                 NDN_LOG_INFO("SPEC175_TRACE stream-exact-ims-miss name="
                              << interest.getName()
                              << " cursor=" << streamEvent->cursor);
@@ -22403,6 +22493,13 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
     void ServiceProvider::onInterest(const ndn::InterestFilter& filter,
                                      const ndn::Interest& interest)
     {
+        static const ndn::name::Component kDiComponent("NDNSF-DI");
+        if (!filter.getPrefix().empty() && filter.getPrefix().at(-1) == kDiComponent) {
+            if (!replyFromIMS(interest)) {
+                rememberPendingImsInterest(interest);
+            }
+            return;
+        }
         const auto cachedProfile = std::atomic_load(&m_localSecurityProfile);
         if (cachedProfile && interest.getName() == cachedProfile->packet->getName()) {
             m_face.put(*cachedProfile->packet);

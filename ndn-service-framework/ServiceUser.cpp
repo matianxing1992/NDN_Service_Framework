@@ -11,6 +11,7 @@
 #include "ProtectedBlobManifest.hpp"
 #include <future>
 
+#include <boost/asio/dispatch.hpp>
 #include <boost/asio/post.hpp>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -59,6 +60,69 @@ namespace ndn_service_framework
 
     namespace
     {
+        template<typename Parse>
+        void
+        traceStreamTransport(const char* phase, Parse&& parse) noexcept
+        {
+            if (!phaseTimingEnvEnabled()) return;
+            try {
+                const auto& event = parse();
+                if (!event) return;
+                logPhaseTiming("stream-transport", phase, event->requestId,
+                    {{"attempt", std::to_string(event->attemptEpoch)},
+                     {"cursor", std::to_string(event->cursor)}});
+            }
+            catch (...) {
+                // Tracing cannot affect Interest handling.
+            }
+        }
+
+        struct StreamTransportState
+        {
+            struct Pending
+            {
+                ndn::PendingInterestHandle interest;
+                ndn::scheduler::ScopedEventId nackExpiry;
+            };
+            std::mutex mutex;
+            std::map<uint64_t, Pending> pending;
+            std::optional<uint32_t> svsSubscription;
+            bool closed = false;
+        };
+
+        bool
+        retireStreamExactInterest(
+            const std::shared_ptr<StreamTransportState>& registry,
+            uint64_t cursor, bool cancel)
+        {
+            StreamTransportState::Pending pending;
+            {
+                std::lock_guard<std::mutex> lock(registry->mutex);
+                const auto it = registry->pending.find(cursor);
+                if (it == registry->pending.end()) return false;
+                pending = std::move(it->second);
+                registry->pending.erase(it);
+            }
+            if (cancel) pending.interest.cancel();
+            return true;
+        }
+
+        std::optional<uint32_t>
+        closeStreamTransport(const std::shared_ptr<StreamTransportState>& registry)
+        {
+            decltype(registry->pending) pending;
+            std::optional<uint32_t> subscription;
+            {
+                std::lock_guard<std::mutex> lock(registry->mutex);
+                if (registry->closed) return std::nullopt;
+                registry->closed = true;
+                pending.swap(registry->pending);
+                subscription.swap(registry->svsSubscription);
+            }
+            for (auto& entry : pending) entry.second.interest.cancel();
+            return subscription;
+        }
+
         bool
         isSpec192SelectedRequestTraceEnabled()
         {
@@ -12875,6 +12939,10 @@ namespace ndn_service_framework
                     }
                     catch (const std::logic_error&) {
                     }
+                    if (const auto consumer = m_streamConsumers.find(requestId);
+                        consumer != m_streamConsumers.end()) {
+                        consumer->second->releaseExactInterests();
+                    }
                     m_streamConsumers.erase(requestId);
                     if (onError) {
                         onError(StreamedInvocationError{
@@ -19124,10 +19192,6 @@ void ServiceUser::finishRequestAckOnEventLoop(
         m_svsps->subscribeWithRegex(ndn::Regex(regex_str2),
                                     std::bind(&ServiceUser::OnResponse, this, _1),
                                     true, false);
-        const std::string eventRegex = "^(<>*)" + NameToRegexString(ndn::Name("/NDNSF/event")) + "(<>*)$";
-        m_svsps->subscribeWithRegex(ndn::Regex(eventRegex),
-                                    std::bind(&ServiceUser::onStreamEvent, this, _1),
-                                    true, true);
         const std::string collaborationRegex =
             "^(<>*)" + NameToRegexString(ndn::Name("/NDNSF/COLLAB")) + "(<>*)$";
         m_svsps->subscribeWithRegex(
@@ -19587,6 +19651,12 @@ void ServiceUser::finishRequestAckOnEventLoop(
             state->status = StreamedInvocationStatus::Streaming;
         }
         auto consumerSlot = std::make_shared<std::weak_ptr<StreamEventConsumer>>();
+        // The transport registry owns the actual Face handles.  Consumer
+        // callbacks retain weak references, so neither the Face callback
+        // records nor this registry form a shared ownership cycle.
+        auto exactInterests = std::make_shared<StreamTransportState>();
+        const auto faceExecutor = m_face.getIoContext().get_executor();
+        const std::weak_ptr<ndn::svs::SVSPubSub> pubSub = m_svsps;
         auto consumer = std::make_shared<StreamEventConsumer>(
             binding, options, pending->second.streamEventKey, lifecycle,
             [providerName] (const ndn::Data& data) {
@@ -19654,21 +19724,29 @@ void ServiceUser::finishRequestAckOnEventLoop(
                 disarmStreamInactivityTimer(requestId);
                 if (onError) onError(error);
             },
-            [this, consumerSlot, state,
+            [this, consumerSlot, exactInterests,
              interestLifetimeMs = options.interestLifetimeMs](const ndn::Name& name) {
-                // A retry can be requested from inside the timeout callback of
-                // the previous exact Interest. Defer the same-name expression
-                // by one io_context turn so Face finishes removing the old
-                // pending Interest before the replacement is registered.
+                const auto owner = consumerSlot->lock();
+                if (!owner) return;
+                const auto parsed = owner->parseEventName(name);
+                if (!parsed) return;
+                const auto cursor = parsed->cursor;
+                {
+                    std::lock_guard<std::mutex> lock(exactInterests->mutex);
+                    if (exactInterests->closed ||
+                        !exactInterests->pending.try_emplace(cursor).second) {
+                        return;
+                    }
+                }
+                // Reserve before posting so a validated SVS delivery can
+                // remove the reservation even before the Face sees it.
                 boost::asio::post(
                     m_face.getIoContext(),
-                    [this, consumerSlot, state, interestLifetimeMs, name] {
-                        if (!consumerSlot->lock()) {
-                            if (std::getenv("SPEC175_TRACE") != nullptr) {
-                                std::cerr << "SPEC175_TRACE stream-retry-owner-expired "
-                                          << name << std::endl;
-                            }
-                            return;
+                    [this, consumerSlot, exactInterests, interestLifetimeMs, name, cursor, parsed] {
+                        if (!consumerSlot->lock()) return;
+                        {
+                            std::lock_guard<std::mutex> lock(exactInterests->mutex);
+                            if (exactInterests->pending.count(cursor) == 0) return;
                         }
                         ndn::Interest interest(name);
                         interest.setCanBePrefix(false);
@@ -19680,12 +19758,21 @@ void ServiceUser::finishRequestAckOnEventLoop(
                                       << name << " lifetimeMs="
                                       << interestLifetimeMs << std::endl;
                         }
-                        m_face.expressInterest(
+                        traceStreamTransport("interestExpressed",
+                            [&] { return parsed; });
+                        auto handle = m_face.expressInterest(
                             interest,
-                            [this, consumerSlot](const ndn::Interest&,
-                                                 const ndn::Data& data) {
+                            [this, consumerSlot](
+                                const ndn::Interest&, const ndn::Data& data) {
                                 auto consumer = consumerSlot->lock();
                                 if (!consumer) return;
+                                const auto parsedData =
+                                    consumer->parseEventName(data.getName());
+                                traceStreamTransport("exactDataReceived",
+                                    [&] { return parsedData; });
+                                // The consumer retires this handle when the
+                                // validated Data is admitted; Face has already
+                                // removed the satisfied Interest itself.
                                 validator->validateData(
                                     data,
                                     [consumer](const ndn::Data& validated) {
@@ -19699,18 +19786,42 @@ void ServiceUser::finishRequestAckOnEventLoop(
                                             "stream event signature validation failed");
                                     });
                             },
-                            [](const ndn::Interest&, const ndn::lp::Nack&) {},
-                            [consumerSlot](const ndn::Interest& timedOut) {
-                                if (std::getenv("SPEC175_TRACE") != nullptr) {
-                                    std::cerr << "SPEC175_TRACE stream-retry-timeout "
-                                              << timedOut.getName() << std::endl;
-                                }
+                            [this, consumerSlot, exactInterests, cursor, interestLifetimeMs](
+                                const ndn::Interest& nacked, const ndn::lp::Nack&) {
+                                const std::weak_ptr<StreamTransportState> weak = exactInterests;
+                                std::lock_guard<std::mutex> lock(exactInterests->mutex);
+                                const auto pending = exactInterests->pending.find(cursor);
+                                if (pending == exactInterests->pending.end()) return;
+                                // Bound retries for a route that Nacks immediately.
+                                // A validated event or terminal state cancels this wait.
+                                pending->second.nackExpiry = m_scheduler.schedule(
+                                    ndn::time::milliseconds(interestLifetimeMs),
+                                    [weak, consumerSlot, cursor, name = nacked.getName()] {
+                                        const auto registry = weak.lock();
+                                        if (!registry ||
+                                            !retireStreamExactInterest(registry, cursor, false)) {
+                                            return;
+                                        }
+                                        if (auto consumer = consumerSlot->lock()) {
+                                            consumer->onRetryNack(name, std::chrono::steady_clock::now());
+                                        }
+                                    });
+                            },
+                            [consumerSlot, exactInterests, cursor](const ndn::Interest& timedOut) {
+                                if (!retireStreamExactInterest(exactInterests, cursor, false)) return;
                                 if (auto consumer = consumerSlot->lock()) {
-                                    consumer->onRetryTimeout(
-                                        timedOut.getName(),
+                                    consumer->onRetryTimeout(timedOut.getName(),
                                         std::chrono::steady_clock::now());
                                 }
                             });
+                        bool cancelHandle = false;
+                        {
+                            std::lock_guard<std::mutex> lock(exactInterests->mutex);
+                            const auto pending = exactInterests->pending.find(cursor);
+                            if (pending == exactInterests->pending.end()) cancelHandle = true;
+                            else pending->second.interest = std::move(handle);
+                        }
+                        if (cancelHandle) handle.cancel();
                     });
             },
             [state](const ndn::Name&) {
@@ -19718,7 +19829,20 @@ void ServiceUser::finishRequestAckOnEventLoop(
                 ++state->metrics.retryCount;
             },
             expectedProgressOperationId,
-            std::move(expectedProgressBindings));
+            std::move(expectedProgressBindings),
+            [exactInterests](uint64_t cursor) {
+                retireStreamExactInterest(exactInterests, cursor, true);
+            },
+            [exactInterests, pubSub, faceExecutor] {
+                const auto subscription = closeStreamTransport(exactInterests);
+                if (subscription && !pubSub.expired()) {
+                    boost::asio::post(faceExecutor, [pubSub, subscription] {
+                        if (const auto owner = pubSub.lock()) {
+                            owner->unsubscribe(*subscription);
+                        }
+                    });
+                }
+            });
         consumer->setAuthorizationCallback(
             [this, serviceName, version = binding.controllerVersion] {
                 return isAcceptableControllerVersion(serviceName, version) &&
@@ -19727,6 +19851,26 @@ void ServiceUser::finishRequestAckOnEventLoop(
         *consumerSlot = consumer;
         consumer->start();
         m_streamConsumers[requestId] = consumer;
+        // Subscribe only to the bound stream so history from old requests
+        // cannot fill the SVS fetch window ahead of current ACKs.
+        const auto eventPrefix = makeInvocationEventName(binding, 1).getPrefix(-1);
+        boost::asio::dispatch(faceExecutor, [this, exactInterests, pubSub, eventPrefix] {
+            const auto owner = pubSub.lock();
+            if (!owner) return;
+            std::lock_guard<std::mutex> lock(exactInterests->mutex);
+            if (exactInterests->closed) return;
+            const std::weak_ptr<StreamTransportState> transport = exactInterests;
+            exactInterests->svsSubscription = owner->subscribe(eventPrefix,
+                [this, transport](const ndn::svs::SVSPubSub::SubscriptionData& data) {
+                    const auto activeTransport = transport.lock();
+                    if (!activeTransport) return;
+                    {
+                        std::lock_guard<std::mutex> lock(activeTransport->mutex);
+                        if (activeTransport->closed) return;
+                    }
+                    onStreamEvent(data);
+                }, true);
+        });
         // The caller primes the bounded exact-name window after authenticated
         // Selection has been published. Targeted requests call it immediately
         // after this method returns because they already have their binding;
@@ -19755,6 +19899,7 @@ void ServiceUser::finishRequestAckOnEventLoop(
             consumer = owner.second;
         }
         if (!parsed || !consumer) return;
+        traceStreamTransport("svsDataReceived", [&]() -> const auto& { return parsed; });
         // Stream events are protected transitions too.  A stream may have
         // been selected under an older ControllerVersion, so check the
         // current signed revocation state immediately before admitting each
@@ -19786,6 +19931,10 @@ void ServiceUser::finishRequestAckOnEventLoop(
         if (consumer != m_streamConsumers.end()) {
             auto lifecycle = getStreamLifecycle(requestId);
             if (lifecycle) lifecycle->user().cancel();
+            // A validation callback can still hold this consumer after the
+            // map erase, so release the Face handles explicitly instead of
+            // relying only on the destructor.
+            consumer->second->releaseExactInterests();
             m_streamConsumers.erase(consumer);
         }
         auto state = m_streamStates.find(requestId);

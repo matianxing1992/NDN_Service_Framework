@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -32,6 +33,21 @@
 #include <string_view>
 #include <type_traits>
 #include <vector>
+
+// preadv2 is a glibc wrapper over the Linux preadv2 syscall. Older glibc
+// releases have no symbol to link, so only use it on Linux with glibc >= 2.26.
+#if defined(__linux__) && defined(__GLIBC__) && defined(__GLIBC_PREREQ) && defined(__USE_GNU)
+#if __GLIBC_PREREQ(2, 26)
+#define NDNSF_DI_HAVE_PREADV2 1
+#endif
+#endif
+
+#ifdef NDNSF_DI_HAVE_PREADV2
+// Stable Linux UAPI RWF_DONTCACHE value; older SDK headers do not define it.
+#ifndef RWF_DONTCACHE
+#define RWF_DONTCACHE 0x80
+#endif
+#endif
 
 namespace ndnsf::di::deepseek {
 namespace {
@@ -71,8 +87,9 @@ parseUnsigned(const std::string& text, const char* code)
 class Reader
 {
 public:
-  explicit Reader(const std::filesystem::path& path)
+  explicit Reader(const std::filesystem::path& path, bool dropBehind = false)
     : m_fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK))
+    , m_dropBehind(dropBehind)
   {
     if (m_fd < 0)
       fail("GGUF_OPEN_FAILED", path.string());
@@ -146,7 +163,7 @@ public:
     }
     auto* out = static_cast<char*>(destination);
     for (std::size_t done = 0; done < bytes;) {
-      const auto count = ::pread(m_fd, out + done, bytes - done, static_cast<off_t>(m_position));
+      const auto count = readAt(out + done, bytes - done);
       if (count < 0 && errno == EINTR)
         continue;
       if (count <= 0)
@@ -192,11 +209,34 @@ public:
   }
 
 private:
+  ssize_t
+  readAt(char* destination, std::size_t bytes)
+  {
+#ifdef NDNSF_DI_HAVE_PREADV2
+    if (m_dropBehind) {
+      struct iovec iov{};
+      iov.iov_base = destination;
+      iov.iov_len = bytes;
+      const auto count = ::preadv2(m_fd, &iov, 1, static_cast<off_t>(m_position),
+                                   RWF_DONTCACHE);
+      if (count >= 0)
+        return count;
+      if (errno != ENOSYS && errno != EOPNOTSUPP)
+        return count;
+      // The kernel or filesystem rejects drop-behind: keep hashing this
+      // descriptor with buffered reads from the same offset.
+      m_dropBehind = false;
+    }
+#endif
+    return ::pread(m_fd, destination, bytes, static_cast<off_t>(m_position));
+  }
+
   int m_fd = -1;
   const std::vector<std::uint8_t>* m_bytes = nullptr;
   std::uint64_t m_size = 0;
   std::uint64_t m_position = 0;
   std::uint64_t m_readLimit = 0;
+  [[maybe_unused]] bool m_dropBehind = false;
 };
 
 struct BlockLayout
@@ -1262,9 +1302,10 @@ struct ShardIntegrity
 ShardIntegrity
 readShardIntegrity(const std::filesystem::path& path, bool includeBlocks,
                    std::optional<std::uint64_t> expectedSize = std::nullopt,
-                   const std::function<void()>& requireActive = {})
+                   const std::function<void()>& requireActive = {},
+                   GgufIntegrityReadMode readMode = GgufIntegrityReadMode::BUFFERED)
 {
-  Reader input(path);
+  Reader input(path, readMode == GgufIntegrityReadMode::DROP_BEHIND);
   if (expectedSize && input.size() != *expectedSize)
     fail("GGUF_INTEGRITY_FILE", path.string());
   ShardIntegrity result;
@@ -1302,7 +1343,15 @@ std::string
 nativeGgufShardSha256(const std::filesystem::path& path, std::uint64_t expectedSize,
                       const std::function<void()>& requireActive)
 {
-  return readShardIntegrity(path, false, expectedSize, requireActive).digest;
+  return nativeGgufShardSha256(path, expectedSize, requireActive, GgufIntegrityReadMode::BUFFERED);
+}
+
+std::string
+nativeGgufShardSha256(const std::filesystem::path& path, std::uint64_t expectedSize,
+                      const std::function<void()>& requireActive,
+                      GgufIntegrityReadMode readMode)
+{
+  return readShardIntegrity(path, false, expectedSize, requireActive, readMode).digest;
 }
 
 namespace {
