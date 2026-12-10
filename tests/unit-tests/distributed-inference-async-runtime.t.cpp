@@ -5882,7 +5882,19 @@ BOOST_AUTO_TEST_CASE(NativeEpochCoordinatorKeepsDecodeStateProviderLocal)
   BOOST_CHECK_EQUAL(state.pinnedEntries, 0);
   BOOST_CHECK_EQUAL(state.candidates, 0);
   BOOST_CHECK_EQUAL(state.cleanups, 1);
-  BOOST_REQUIRE_EQUAL(io->publishedNames.size(), 4);
+  // Two execution epochs publish one ACTIVATION each, and every terminal
+  // epoch drains its activation-only peer with one FEEDBACK marker, including
+  // the final answer epoch. d7c175ae1 introduced that terminal drain; the
+  // earlier expectation of four publications predates it.
+  BOOST_REQUIRE_EQUAL(io->publishedNames.size(), 5);
+  const auto expectedPublications = std::vector<std::string>{
+    "/provider/A/NDNSF/DI/ACTIVATION/session-a/Stage/0/bundle/0",
+    "/provider/A/NDNSF/DI/FEEDBACK/session-a/Stage/0/bundle/1",
+    "/provider/A/NDNSF/DI/ACTIVATION/session-a/Stage/0/bundle/1",
+    "/provider/A/NDNSF/DI/FEEDBACK/session-a/Stage/0/bundle/2",
+    "/provider/A/NDNSF/DI/ACTIVATION/session-a/Stage/0/bundle/2",
+  };
+  BOOST_CHECK(io->publishedNames == expectedPublications);
   for (const auto& name : io->publishedNames) {
     BOOST_CHECK(name.find("attention_kv") == std::string::npos);
     BOOST_CHECK(name.find("provider_decode_state") == std::string::npos);
