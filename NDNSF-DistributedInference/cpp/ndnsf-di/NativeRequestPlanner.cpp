@@ -1886,6 +1886,15 @@ NativePlannedRequest planNativeRequestImpl(
   // artifact publication happens until one complete placement is validated.
   try {
   for (std::size_t candidateIndex = 0; candidateIndex < candidateCount; ++candidateIndex) {
+    // A cheaper candidate was identified in this ACK snapshot: do not seal an
+    // earlier, more expensive one. Candidates after the winner stay reachable so
+    // a winner that fails its own full validation still falls back in order.
+    if (comparedWinner && candidateIndex < *comparedWinner) {
+      logRuntimeEvidence("NDNSF_DI_PLAN_CANDIDATE_SKIPPED requestId=" + control.requestId +
+        " candidate=" + std::to_string(candidateIndex) +
+        " winner=" + std::to_string(*comparedWinner));
+      continue;
+    }
     const auto candidateCopyTiming = planPhaseStarted();
     // Keep one request-local candidate before handing it to publication
     // callbacks. Their mutable aliases must never poison the static template.
