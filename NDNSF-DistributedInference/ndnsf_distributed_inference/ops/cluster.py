@@ -199,7 +199,7 @@ def _diagnostic_log_filter():
 def _environment(home, socket, actor_id, state):
     # Avoid development overrides or credentials from the invoking shell.
     env = {key: value for key, value in os.environ.items()
-           if key in ('LANG', 'LC_ALL', 'TZ')}
+           if key in ('LANG', 'LC_ALL', 'TZ', 'NDNSF_DI_MAX_GRANT_TTL_MS')}
     env.update(PATH='/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
                HOME=str(home), NDN_CLIENT_TRANSPORT='unix://' + str(socket),
                NDN_CLIENT_PIB='pib-sqlite3:' + str(Path(home) / '.ndn'),
@@ -1004,7 +1004,7 @@ def _inspect_trust_resources(config, timeout):
     schema = config['security']['trust_schema']
     command = [str(Path(config['release']['prefix']) / 'bin/ndnsf-identity-check'),
                '--trust-resources', schema]
-    env = {key: value for key, value in os.environ.items() if key in ('LANG', 'LC_ALL', 'TZ')}
+    env = {key: value for key, value in os.environ.items() if key in ('LANG', 'LC_ALL', 'TZ', 'NDNSF_DI_MAX_GRANT_TTL_MS')}
     env.update(PATH='/usr/local/bin:/usr/bin:/bin', NDN_LOG='*=NONE')
     resources, proof = inspect_resources(command, schema, env, timeout)
     try:

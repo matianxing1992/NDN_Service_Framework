@@ -8,6 +8,8 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstddef>
+#include <cstdio>
+#include <fstream>
 #include <fcntl.h>
 #include <system_error>
 #include <sys/stat.h>
@@ -55,7 +57,109 @@ writeAll(int fd, const std::uint8_t* data, std::size_t size)
   return true;
 }
 
+constexpr std::uint64_t PACK_LIMIT_BYTES = 1ull << 30;
+constexpr std::size_t INDEX_FLUSH_BYTES = 1u << 20;
+
 } // namespace
+
+NativeMaterialFragmentCache::~NativeMaterialFragmentCache()
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  flushIndex();
+  if (m_packFd >= 0) ::close(m_packFd);
+  if (m_indexFd >= 0) ::close(m_indexFd);
+}
+
+std::filesystem::path
+NativeMaterialFragmentCache::packPath(std::uint64_t sequence) const
+{
+  char name[32];
+  std::snprintf(name, sizeof(name), "pack-%06llu.bin",
+                static_cast<unsigned long long>(sequence));
+  return m_root / "packs" / name;
+}
+
+void
+NativeMaterialFragmentCache::loadIndex() const
+{
+  if (m_loaded)
+    return;
+  m_loaded = true;
+  std::ifstream index(m_root / "packs" / "index.txt");
+  std::string hex;
+  std::uint64_t pack = 0, offset = 0, length = 0;
+  while (index >> hex >> pack >> offset >> length) {
+    if (hex.size() == 64)
+      m_index.emplace("sha256:" + hex, Location{pack, offset, length});
+  }
+}
+
+void
+NativeMaterialFragmentCache::flushIndex() const
+{
+  if (m_pendingIndex.empty())
+    return;
+  if (m_packFd >= 0 && ::fsync(m_packFd) != 0)
+    return;
+  if (m_indexFd < 0) {
+    std::error_code error;
+    std::filesystem::create_directories(m_root / "packs", error);
+    if (error)
+      return;
+    m_indexFd = ::open((m_root / "packs" / "index.txt").c_str(),
+      O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, S_IRUSR | S_IWUSR);
+    if (m_indexFd < 0)
+      return;
+  }
+  if (!writeAll(m_indexFd, reinterpret_cast<const std::uint8_t*>(m_pendingIndex.data()),
+                m_pendingIndex.size()) ||
+      ::fsync(m_indexFd) != 0)
+    return;
+  m_pendingIndex.clear();
+}
+
+bool
+NativeMaterialFragmentCache::appendToPack(const std::string& digest,
+                                          ndn::span<const std::uint8_t> bytes) const
+{
+  std::error_code error;
+  std::filesystem::create_directories(m_root / "packs", error);
+  if (error)
+    return false;
+  std::filesystem::permissions(m_root / "packs", std::filesystem::perms::owner_all,
+                               std::filesystem::perm_options::replace, error);
+  if (m_packFd < 0 || m_packBytes + bytes.size() > PACK_LIMIT_BYTES) {
+    flushIndex();
+    if (m_packFd >= 0) {
+      ::fsync(m_packFd);
+      ::close(m_packFd);
+      m_packFd = -1;
+    }
+    for (;;) {
+      ++m_packSequence;
+      const auto path = packPath(m_packSequence);
+      if (std::filesystem::exists(path, error))
+        continue;
+      m_packFd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                        S_IRUSR | S_IWUSR);
+      if (m_packFd >= 0) {
+        m_packBytes = 0;
+        break;
+      }
+      if (++m_packSequence > 999999)
+        return false;
+    }
+  }
+  if (!writeAll(m_packFd, bytes.data(), bytes.size()))
+    return false;
+  m_index.emplace(digest, Location{m_packSequence, m_packBytes, bytes.size()});
+  m_pendingIndex += digest.substr(7) + ' ' + std::to_string(m_packSequence) + ' ' +
+    std::to_string(m_packBytes) + ' ' + std::to_string(bytes.size()) + '\n';
+  m_packBytes += bytes.size();
+  if (m_pendingIndex.size() >= INDEX_FLUSH_BYTES)
+    flushIndex();
+  return true;
+}
 
 NativeMaterialFragmentCache::NativeMaterialFragmentCache(std::filesystem::path root)
   : m_root(std::move(root))
@@ -77,6 +181,89 @@ NativeMaterialFragmentCache::read(const std::string& digest,
   if (m_root.empty() || !isSha256Digest(digest) || expectedBytes == 0 ||
       maxBytes == 0 || expectedBytes > maxBytes)
     return std::nullopt;
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    loadIndex();
+    const auto found = m_index.find(digest);
+    if (found != m_index.end()) {
+      if (found->second.length != expectedBytes)
+        return std::nullopt;
+      const int fd = ::open(packPath(found->second.pack).c_str(),
+                            O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+      if (fd < 0)
+        return std::nullopt;
+      std::vector<std::uint8_t> bytes(static_cast<std::size_t>(expectedBytes));
+      std::size_t offset = 0;
+      while (offset < bytes.size()) {
+        const auto count = ::pread(fd, bytes.data() + offset, bytes.size() - offset,
+                                   static_cast<off_t>(found->second.offset + offset));
+        if (count <= 0) {
+          if (count < 0 && errno == EINTR)
+            continue;
+          ::close(fd);
+          return std::nullopt;
+        }
+        offset += static_cast<std::size_t>(count);
+      }
+      ::close(fd);
+      if (sha256Hex(ndn::span<const std::uint8_t>(bytes.data(), bytes.size())) != digest)
+        return std::nullopt;
+      return bytes;
+    }
+  }
+  return readLegacy(digest, expectedBytes);
+}
+
+std::optional<std::vector<std::uint8_t>>
+NativeMaterialFragmentCache::readAny(const std::string& digest, std::uint64_t maxBytes) const
+{
+  if (m_root.empty() || !isSha256Digest(digest) || maxBytes == 0)
+    return std::nullopt;
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    loadIndex();
+    const auto found = m_index.find(digest);
+    if (found != m_index.end()) {
+      if (found->second.length == 0 || found->second.length > maxBytes)
+        return std::nullopt;
+      const int fd = ::open(packPath(found->second.pack).c_str(),
+                            O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+      if (fd < 0)
+        return std::nullopt;
+      std::vector<std::uint8_t> bytes(static_cast<std::size_t>(found->second.length));
+      std::size_t offset = 0;
+      while (offset < bytes.size()) {
+        const auto count = ::pread(fd, bytes.data() + offset, bytes.size() - offset,
+                                   static_cast<off_t>(found->second.offset + offset));
+        if (count <= 0) {
+          if (count < 0 && errno == EINTR)
+            continue;
+          ::close(fd);
+          return std::nullopt;
+        }
+        offset += static_cast<std::size_t>(count);
+      }
+      ::close(fd);
+      if (sha256Hex(ndn::span<const std::uint8_t>(bytes.data(), bytes.size())) != digest)
+        return std::nullopt;
+      return bytes;
+    }
+  }
+  std::error_code error;
+  const auto path = objectPath(digest);
+  if (std::filesystem::symlink_status(path, error).type() !=
+        std::filesystem::file_type::regular || error)
+    return std::nullopt;
+  const auto size = std::filesystem::file_size(path, error);
+  if (error || size == 0 || size > maxBytes)
+    return std::nullopt;
+  return readLegacy(digest, size);
+}
+
+std::optional<std::vector<std::uint8_t>>
+NativeMaterialFragmentCache::readLegacy(const std::string& digest,
+                                        std::uint64_t expectedBytes) const
+{
   const auto path = objectPath(digest);
   std::error_code error;
   const auto status = std::filesystem::symlink_status(path, error);
@@ -116,63 +303,11 @@ NativeMaterialFragmentCache::write(const std::string& digest,
   if (m_root.empty() || !isSha256Digest(digest) || bytes.empty() ||
       sha256Hex(bytes) != digest)
     return false;
-  const auto path = objectPath(digest);
-  std::error_code error;
-  const auto existing = std::filesystem::symlink_status(path, error);
-  if (!error) {
-    if (existing.type() == std::filesystem::file_type::regular) {
-      if (read(digest, bytes.size(), bytes.size()))
-        return true;
-      std::filesystem::remove(path, error);
-    }
-    else if (existing.type() != std::filesystem::file_type::not_found) {
-      std::filesystem::remove_all(path, error);
-    }
-  }
-  const auto parent = path.parent_path();
-  std::filesystem::create_directories(parent, error);
-  if (error)
-    return false;
-  for (const auto& directory : {m_root, m_root / "sha256", parent}) {
-    std::error_code permissionError;
-    std::filesystem::permissions(directory, std::filesystem::perms::owner_all,
-                                 std::filesystem::perm_options::replace,
-                                 permissionError);
-  }
-  const auto staging = m_root / "staging";
-  std::filesystem::create_directories(staging, error);
-  if (error)
-    return false;
-  {
-    std::error_code permissionError;
-    std::filesystem::permissions(staging, std::filesystem::perms::owner_all,
-                                 std::filesystem::perm_options::replace,
-                                 permissionError);
-  }
-  static std::atomic<std::uint64_t> sequence{0};
-  const auto temporary = staging / ("fragment-" + std::to_string(::getpid()) + "-" +
-    std::to_string(sequence.fetch_add(1)));
-  const int fd = ::open(temporary.c_str(),
-    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR);
-  if (fd < 0)
-    return false;
-  bool written = writeAll(fd, bytes.data(), bytes.size());
-  if (written && ::fsync(fd) != 0)
-    written = false;
-  if (::close(fd) != 0)
-    written = false;
-  if (!written) {
-    std::filesystem::remove(temporary, error);
-    return false;
-  }
-  std::filesystem::rename(temporary, path, error);
-  if (error) {
-    // A concurrent writer may have committed the same digest first.
-    const auto current = read(digest, bytes.size(), bytes.size());
-    std::filesystem::remove(temporary, error);
-    return current.has_value();
-  }
-  return true;
+  std::lock_guard<std::mutex> lock(m_mutex);
+  loadIndex();
+  if (m_index.find(digest) != m_index.end())
+    return true;
+  return appendToPack(digest, bytes);
 }
 
 } // namespace ndnsf::di

@@ -13,11 +13,13 @@ namespace ndnsf::di::wan {
 using WanCheckpointShards =
   std::map<std::string, std::shared_ptr<const NativeCanonicalByteRangeSource>>;
 
-/** Check the F32/F16/BF16 SafeTensors index and headers without reading payloads.
- * Half-precision tensors keep their raw file extents but expose FP32 virtual
- * coordinates to the existing FP32 lowering; the reader widens only the bytes
- * actually requested. Shard names are explicit local labels and must match the
- * archive index. An unsharded checkpoint may omit the index.
+/** Check the SafeTensors index and headers without reading tensor payloads.
+ * Tensors are FP32, F16/BF16 widened on read, or INT8 weights with F32/F16
+ * per-channel scales named "<weight>.scale". Half-precision tensors keep their
+ * raw file extents but expose FP32 virtual coordinates to the existing FP32
+ * lowering; the reader widens only the bytes actually requested. Shard names
+ * are explicit local labels and must match the archive index. An unsharded
+ * checkpoint may omit the index.
  */
 class WanCheckpoint
 {
@@ -27,6 +29,12 @@ public:
   const std::map<std::string, onnx::TensorProto>& parameters() const noexcept
   {
     return m_parameters;
+  }
+
+  /** Per-channel scale tensors of INT8 weights, keyed by "<weight>.scale". */
+  const std::map<std::string, onnx::TensorProto>& scales() const noexcept
+  {
+    return m_scales;
   }
 
   /** Read only within one verified tensor extent. The reader owns its shard sources. */
@@ -39,6 +47,7 @@ public:
 private:
   struct Shard;
   std::map<std::string, onnx::TensorProto> m_parameters;
+  std::map<std::string, onnx::TensorProto> m_scales;
   std::shared_ptr<const std::map<std::string, Shard>> m_shards;
 };
 

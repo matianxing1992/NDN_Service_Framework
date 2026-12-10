@@ -24,7 +24,10 @@ enum class StorageWidth
 {
   F32,
   F16,
-  BF16
+  BF16,
+  // Weight-only int8 keeps its own bytes; it is not widened to FP32 because
+  // the lowering dequantizes it with its per-channel scale tensor.
+  INT8
 };
 
 /** One source tensor, with both its raw file extent and its FP32 virtual extent. */
@@ -64,13 +67,19 @@ storageWidth(const NativeJson& row, const std::string& name)
     return StorageWidth::F16;
   if (dtype == "BF16")
     return StorageWidth::BF16;
+  if (dtype == "I8")
+    return StorageWidth::INT8;
   throw std::invalid_argument("Wan checkpoint has an unsupported tensor dtype: " + name);
 }
 
 std::uint64_t
 sourceElementBytes(StorageWidth storage)
 {
-  return storage == StorageWidth::F32 ? FLOAT_BYTES : 2;
+  if (storage == StorageWidth::F32)
+    return FLOAT_BYTES;
+  if (storage == StorageWidth::INT8)
+    return 1;
+  return 2;
 }
 
 NativeJson
@@ -108,18 +117,28 @@ setExternalRange(onnx::TensorProto& tensor, const std::string& shard,
   }
 }
 
+bool
+isScaleName(const std::string& name)
+{
+  constexpr std::string_view SUFFIX = ".scale";
+  return name.size() > SUFFIX.size() &&
+         name.compare(name.size() - SUFFIX.size(), SUFFIX.size(), SUFFIX) == 0;
+}
+
 onnx::TensorProto
 externalTensor(const std::string& name, const NativeJson& row,
                StorageWidth storage, std::uint64_t rawLength, std::uint64_t& elementCount)
 {
   if (!row.is_object() || row.size() != 3 || !row.contains("shape") ||
-      !row.at("shape").is_array() || row.at("shape").size() > 5 ||
-      name.empty() || name.find('\0') != std::string::npos)
-    throw std::invalid_argument("Wan checkpoint has an unsupported tensor descriptor: " + name);
+      !row.at("shape").is_array() || row.at("shape").size() > 5 || name.empty() ||
+      name.find('\0') != std::string::npos)
+    throw std::invalid_argument("Wan checkpoint has an unsupported tensor descriptor: " +
+                                name + " " + row.dump());
 
   onnx::TensorProto tensor;
   tensor.set_name(name);
-  tensor.set_data_type(onnx::TensorProto::FLOAT);
+  tensor.set_data_type(storage == StorageWidth::INT8 ? onnx::TensorProto::INT8
+                                                    : onnx::TensorProto::FLOAT);
   const auto elementBytes = sourceElementBytes(storage);
   std::uint64_t expected = elementBytes;
   for (const auto& extent : row.at("shape")) {
@@ -334,7 +353,8 @@ WanCheckpoint::WanCheckpoint(WanCheckpointShards shards, const std::string& inde
       if (rawBegin != next)
         throw std::invalid_argument("Wan checkpoint tensors overlap or leave a gap");
       next = entry.rawEnd;
-      const auto virtualLength = entry.elementCount * FLOAT_BYTES;
+      const auto virtualLength = entry.elementCount *
+        (entry.storage == StorageWidth::INT8 ? 1 : FLOAT_BYTES);
       if (rawBegin > std::numeric_limits<std::uint64_t>::max() - widening ||
           rawBegin + widening > std::numeric_limits<std::uint64_t>::max() - virtualLength)
         throw std::invalid_argument("Wan checkpoint virtual tensor range overflows: " +
@@ -356,6 +376,30 @@ WanCheckpoint::WanCheckpoint(WanCheckpointShards shards, const std::string& inde
   if (!weights.is_null() && (weights.size() != m_parameters.size() ||
       unsignedInteger(index.at("metadata").at("total_size")) != totalBytes))
     throw std::invalid_argument("Wan checkpoint index does not cover its declared payload");
+  for (auto entry = m_parameters.begin(); entry != m_parameters.end();) {
+    if (!isScaleName(entry->first)) {
+      ++entry;
+      continue;
+    }
+    m_scales.emplace(entry->first, std::move(entry->second));
+    entry = m_parameters.erase(entry);
+  }
+  for (const auto& [name, tensor] : m_parameters) {
+    if (tensor.data_type() != onnx::TensorProto::INT8)
+      continue;
+    if (tensor.dims_size() != 2 ||
+        m_scales.find(name + ".scale") == m_scales.end())
+      throw std::invalid_argument("Wan INT8 weight requires a 2D tensor and a scale: " + name);
+  }
+  for (const auto& [name, tensor] : m_scales) {
+    const auto weight = m_parameters.find(name.substr(0, name.size() - 6));
+    if (weight == m_parameters.end() ||
+        weight->second.data_type() != onnx::TensorProto::INT8)
+      throw std::invalid_argument("Wan scale does not belong to an INT8 weight: " + name);
+    if (tensor.dims_size() != 1 ||
+        (tensor.dims(0) != weight->second.dims(0) && tensor.dims(0) != weight->second.dims(1)))
+      throw std::invalid_argument("Wan scale length differs from its weight: " + name);
+  }
   m_shards = std::move(validated);
 }
 
@@ -377,7 +421,7 @@ WanCheckpoint::reader() const
     --range;
     if (length == 0 || offset >= range->virtualEnd || length > range->virtualEnd - offset)
       throw std::out_of_range("Wan checkpoint read crosses its tensor range");
-    if (range->storage == StorageWidth::F32) {
+    if (range->storage == StorageWidth::F32 || range->storage == StorageWidth::INT8) {
       const auto rawOffset = range->rawBegin + (offset - range->virtualBegin);
       auto result = shard->second.owner->read(rawOffset, length);
       if (result.size() != length)
@@ -391,7 +435,12 @@ WanCheckpoint::reader() const
 std::shared_ptr<const NativeCanonicalByteRangeSource>
 WanCheckpoint::tensorSource(const std::string& name) const
 {
-  const auto& tensor = m_parameters.at(name);
+  auto found = m_parameters.find(name);
+  if (found == m_parameters.end())
+    found = m_scales.find(name);
+  if (found == m_parameters.end() && found == m_scales.end())
+    throw std::out_of_range("Wan checkpoint tensor is unknown: " + name);
+  const auto& tensor = found->second;
   // These three fields were built by setExternalRange during checkpoint admission.
   return std::make_shared<TensorRange>(reader(), tensor.external_data(0).value(),
     std::stoull(tensor.external_data(1).value()), std::stoull(tensor.external_data(2).value()));
@@ -419,9 +468,15 @@ onnx::TensorProto
 WanCheckpointSidecar::addSlice(const WanCheckpoint& checkpoint, const std::string& name,
                               std::size_t axis, std::uint64_t begin, std::uint64_t end)
 {
-  const auto& tensor = checkpoint.parameters().at(name);
+  auto found = checkpoint.parameters().find(name);
+  if (found == checkpoint.parameters().end())
+    found = checkpoint.scales().find(name);
+  if (found == checkpoint.parameters().end() && found == checkpoint.scales().end())
+    throw std::invalid_argument("Wan checkpoint slice source is unknown: " + name);
+  const auto& tensor = found->second;
   const std::vector<std::uint64_t> dimensions(tensor.dims().begin(), tensor.dims().end());
-  const InitializerSlice range(dimensions, axis, begin, end, sizeof(float));
+  const auto elementBytes = tensor.data_type() == onnx::TensorProto::INT8 ? 1 : 4;
+  const InitializerSlice range(dimensions, axis, begin, end, elementBytes);
   onnx::TensorProto result = tensor;
   result.set_dims(static_cast<int>(axis), static_cast<std::int64_t>(end - begin));
   const auto offset = append(

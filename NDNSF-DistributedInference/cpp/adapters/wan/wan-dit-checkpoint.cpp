@@ -116,10 +116,13 @@ void
 lowerCheckpointMatrixOperands(VideoDenoiserLayout& layout,
                               const std::set<std::uint64_t>& physicalMatrices,
                               const std::set<std::uint64_t>& fp64KeyWeights,
-                              const std::set<std::uint64_t>& fp64KeyBiases)
+                              const std::set<std::uint64_t>& fp64KeyBiases,
+                              const WanCheckpoint& checkpoint,
+                              const std::map<std::uint64_t, onnx::TensorProto>& scaleByOffset)
 {
   auto& graph = *layout.model.mutable_graph();
   std::set<std::string> remaining;
+  std::set<std::string> quantized;
   std::map<std::string, std::int64_t> keyWeights;
   std::map<std::string, std::int64_t> keyBiases;
   for (auto& tensor : *graph.mutable_initializer()) {
@@ -128,6 +131,14 @@ lowerCheckpointMatrixOperands(VideoDenoiserLayout& layout,
     if (physicalMatrices.count(offset) != 0) {
       if (tensor.dims_size() != 2 || !remaining.insert(tensor.name()).second)
         throw std::logic_error("invalid Wan DiT checkpoint matrix operand");
+      if (tensor.data_type() == onnx::TensorProto::INT8) {
+        if (fp64KeyWeights.count(offset) != 0 || scaleByOffset.find(offset) == scaleByOffset.end())
+          throw std::logic_error("Wan DiT INT8 checkpoint matrix has no usable scale");
+        quantized.insert(tensor.name());
+      }
+      else if (tensor.data_type() != onnx::TensorProto::FLOAT) {
+        throw std::logic_error("Wan DiT checkpoint matrix has an unsupported dtype");
+      }
       tensor.mutable_dims()->SwapElements(0, 1);
       if (fp64KeyWeights.count(offset) != 0 && tensor.data_type() == onnx::TensorProto::FLOAT)
         keyWeights.emplace(tensor.name(), tensor.dims(0));
@@ -155,8 +166,31 @@ lowerCheckpointMatrixOperands(VideoDenoiserLayout& layout,
       if (node.op_type() != "MatMul" || port != 1 || remaining.erase(name) != 1)
         throw std::logic_error("Wan DiT checkpoint matrix requires one MatMul consumer");
       const auto transpose = name + "/checkpoint-transpose";
+      std::string source = name;
+      if (quantized.count(name) != 0) {
+        // Keep the checkpoint orientation: dequantize after the dim swap, before the
+        // transpose the cuts consume, so per-output-channel scales stay on axis 1.
+        const auto matrix = std::find_if(graph.initializer().begin(), graph.initializer().end(),
+                                         [&] (const auto& value) { return value.name() == name; });
+        if (matrix == graph.initializer().end())
+          throw std::logic_error("Wan DiT INT8 matrix initializer disappeared");
+        const auto found = scaleByOffset.find(offsetOf(*matrix));
+        if (found == scaleByOffset.end())
+          throw std::logic_error("Wan DiT INT8 matrix scale slice is missing");
+        const auto scaleName = "ndnsf-wan-scale/" + std::to_string(offsetOf(found->second));
+        *graph.add_initializer() = found->second;
+        graph.mutable_initializer()->Mutable(graph.initializer_size() - 1)->set_name(scaleName);
+        const std::int64_t axisIndex = found->second.dims(0) == matrix->dims(1) ? 1 : 0;
+        source = name + ".dequantized";
+        auto& dequantized =
+          emit(graph, "DequantizeLinear", source.c_str(), {name.c_str(), scaleName.c_str()});
+        auto& axis = *dequantized.add_attribute();
+        axis.set_name("axis");
+        axis.set_type(onnx::AttributeProto::INT);
+        axis.set_i(axisIndex);
+      }
       auto& permutation =
-        *emit(graph, "Transpose", transpose.c_str(), {name.c_str()}).add_attribute();
+        *emit(graph, "Transpose", transpose.c_str(), {source.c_str()}).add_attribute();
       permutation.set_name("perm");
       permutation.set_type(onnx::AttributeProto::INTS);
       permutation.add_ints(1);
@@ -288,6 +322,7 @@ lowerWan21Denoiser(const WanCheckpoint& checkpoint, const WanDenoiserGeometry& s
     linearNames.insert(weight.name());
     return Matrix{std::move(weight), bind(prefix + ".bias")};
   };
+  std::map<std::uint64_t, onnx::TensorProto> scaleByOffset;
   const WanInitializerAccess material{checkpoint.reader(),
     [&](const auto& tensor, auto axis, auto begin, auto end) {
       const auto& name = sourceNames.at(coordinate(tensor));
@@ -297,6 +332,16 @@ lowerWan21Denoiser(const WanCheckpoint& checkpoint, const WanDenoiserGeometry& s
         const auto offset = offsetOf(result);
         physicalMatrices.insert(offset);
         if (name == fp64WeightName) fp64KeyWeights.insert(offset);
+        const auto weight = checkpoint.parameters().find(name);
+        if (weight != checkpoint.parameters().end() &&
+            weight->second.data_type() == onnx::TensorProto::INT8) {
+          auto scale = axis == 1
+            ? sidecar->addSlice(checkpoint, name + ".scale", 0, begin, end)
+            : sidecar->addSlice(checkpoint, name + ".scale", 0, 0,
+                                static_cast<std::uint64_t>(weight->second.dims(0)));
+          scale.set_name("ndnsf-wan-scale/" + std::to_string(offset));
+          scaleByOffset.emplace(offset, std::move(scale));
+        }
         // The fragments still use logical MatMul dimensions until all cuts are connected.
         result.mutable_dims()->SwapElements(0, 1);
       }
@@ -389,7 +434,8 @@ lowerWan21Denoiser(const WanCheckpoint& checkpoint, const WanDenoiserGeometry& s
     throw std::logic_error("Wan FP64 self-attention key requires exactly two rank slices");
   auto layout = connectVideoDenoiser(std::move(patch), std::move(text), std::move(time),
                                     std::move(blocks), std::move(head), shape.grid, stage);
-  lowerCheckpointMatrixOperands(layout, physicalMatrices, fp64KeyWeights, fp64KeyBiases);
+  lowerCheckpointMatrixOperands(layout, physicalMatrices, fp64KeyWeights, fp64KeyBiases,
+                                checkpoint, scaleByOffset);
   return {std::move(layout), std::move(sidecar), std::move(rankRanges)};
 }
 

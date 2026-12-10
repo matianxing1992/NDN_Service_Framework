@@ -1099,6 +1099,26 @@ SharedGpuInitializer::~SharedGpuInitializer() noexcept
   }
 }
 
+namespace {
+
+/** Quantized graphs carry DequantizeLinear nodes whose int8 weights the ORT
+ * optimizer would rewrite into a QDQ pattern the runtime cannot type-check.
+ * Keep such graphs literal; non-quantized graphs keep the existing tuning.
+ */
+bool
+graphCarriesDequantizeLinear(const std::string& path)
+{
+  if (path.empty())
+    return false;
+  std::ifstream in(path, std::ios::binary);
+  if (!in)
+    return false;
+  std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  return data.find("DequantizeLinear") != std::string::npos;
+}
+
+} // namespace
+
 Ort::SessionOptions
 makeSessionOptions(
   const OnnxRuntimeProviderSelection& selection,
@@ -1118,8 +1138,10 @@ makeSessionOptions(
     // A sealed dependency entry may be entirely shape arithmetic. Preserve
     // its executable nodes so the request's device profile can attest it.
     // A fused interval needs the ordinary CPU constant folding, including the head weights.
-    options.SetGraphOptimizationLevel(spec.deferDependencyInputWarmup && tensorExchange == nullptr
-      ? GraphOptimizationLevel::ORT_DISABLE_ALL : GraphOptimizationLevel::ORT_ENABLE_BASIC);
+    const bool quantized = graphCarriesDequantizeLinear(spec.path);
+    options.SetGraphOptimizationLevel(
+      (spec.deferDependencyInputWarmup && tensorExchange == nullptr) || quantized
+        ? GraphOptimizationLevel::ORT_DISABLE_ALL : GraphOptimizationLevel::ORT_ENABLE_BASIC);
     if (runnerMetadataBool(spec, {"disableCpuMemArena"}))
       options.DisableCpuMemArena();
   }
@@ -1202,6 +1224,21 @@ makeSessionOptions(
       keys.push_back("gpu_mem_limit");
       values.push_back(gpuMemLimitBytes.c_str());
     }
+    // A weight-only quantized graph dequantizes each layer to F32 at run
+    // time. Bound the arena and request exact blocks so the transient F32
+    // weights do not fragment the device memory used by the resident package.
+    std::string quantizedArenaStrategy = "kSameAsRequested";
+    std::string quantizedMemLimit = std::to_string(20ULL * 1024ULL * 1024ULL * 1024ULL);
+    if (graphCarriesDequantizeLinear(spec.path)) {
+      if (arenaSetting.empty()) {
+        keys.push_back("arena_extend_strategy");
+        values.push_back(quantizedArenaStrategy.c_str());
+      }
+      if (gpuMemLimit.empty()) {
+        keys.push_back("gpu_mem_limit");
+        values.push_back(quantizedMemLimit.c_str());
+      }
+    }
     std::string sharedStreamValue;
     if (cudaComputeStream != nullptr) {
       sharedStreamValue = std::to_string(
@@ -1211,7 +1248,12 @@ makeSessionOptions(
       keys.push_back("user_compute_stream");
       values.push_back(sharedStreamValue.c_str());
     }
-    if (cudaContext != nullptr && cudaContext->hasSharedEnvAllocator()) {
+    // A quantized graph dequantizes weights per layer; a process-wide shared
+    // CUDA arena would keep those transient blocks after the session ends and
+    // starve the next role of device memory. Keep such sessions on their own
+    // arena so it is returned when the runner is released.
+    if (cudaContext != nullptr && cudaContext->hasSharedEnvAllocator() &&
+        !graphCarriesDequantizeLinear(spec.path)) {
       options.AddConfigEntry("session.use_env_allocators", "1");
     }
     for (const auto& [name, initializer] : sharedInitializers) {
@@ -1230,7 +1272,11 @@ makeSessionOptions(
       spec, {"declaredCpuOps", "declared_cpu_ops"});
     if (declaredCpuOps.empty() &&
         !runnerMetadataBool(spec, {"allowCpuFallback", "allow_cpu_fallback"}) &&
+        !graphCarriesDequantizeLinear(spec.path) &&
         graphMetadata.hostMetadataNodes.empty() && graphMetadata.hostExchangeNodes.empty()) {
+      // Quantized weight-only graphs may contain bounded shape/quantize ops
+      // without a CUDA kernel on older devices; keep CPU fallback available so
+      // the declared backend can still execute the role.
       options.AddConfigEntry("session.disable_cpu_ep_fallback", "1");
     }
   }
@@ -4141,17 +4187,22 @@ void
 registerOnnxRuntimeBackend(
   RegistryNativeModelRunnerFactory& factory,
   std::shared_ptr<OnnxRuntimeSessionCache> sessionCache,
-  std::shared_ptr<OnnxKvStateObserver> stateObserver)
+  std::shared_ptr<OnnxKvStateObserver> stateObserver,
+  std::function<std::shared_ptr<NativeModelRunner>(
+    const NativeModelRunnerSpec&, std::shared_ptr<NativeModelRunner>)> decorate)
 {
   const auto creator = [sessionCache = std::move(sessionCache),
-                        stateObserver = std::move(stateObserver)] (
+                        stateObserver = std::move(stateObserver),
+                        decorate = std::move(decorate)] (
                          const NativeModelRunnerSpec& spec) {
     if (sessionCache) {
       // Keep eviction owner-local and wakeable at the next runner admission;
       // no background thread is needed for the bounded one-slot cache.
       sessionCache->evictIdle();
     }
-    return std::make_shared<OnnxRuntimeModelRunner>(spec, sessionCache, stateObserver);
+    auto runner = std::make_shared<OnnxRuntimeModelRunner>(spec, sessionCache, stateObserver);
+    if (decorate) return decorate(spec, std::move(runner));
+    return std::shared_ptr<NativeModelRunner>(std::move(runner));
   };
   // Explicit CPU/CUDA backend names constrain provider selection. Generic
   // onnxruntime retains the metadata-selected provider and legacy CPU default.

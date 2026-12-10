@@ -43,7 +43,8 @@ lowerHeadProjection(const onnx::ModelProto& source, std::uint64_t headWidth,
                                  [&] (const auto& value) { return value.name() == name; });
     if (name.empty() || name == input || name == output || name == multiply.output(0) ||
         it == graph.initializer().end() || it->data_type() != onnx::TensorProto::FLOAT) {
-      throw std::invalid_argument("Wan head projection parameter must be a unique FP32 initializer");
+      throw std::invalid_argument("Wan head projection parameter must be a unique FP32 initializer: " +
+                                name + " dtype " + std::to_string(it == graph.initializer().end() ? -1 : int(it->data_type())));
     }
     return *it;
   };

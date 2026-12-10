@@ -34,6 +34,18 @@ REPO_MANIFEST_BENCHMARK_OPTIONS = {
 }
 
 
+def _native_assembly_limit_ms():
+    """Operator ceiling for local experiment assembly budgets (default one hour)."""
+    raw = os.environ.get("NDNSF_DI_MAX_GRANT_TTL_MS")
+    if not raw:
+        return 3600000
+    try:
+        value = int(raw)
+    except ValueError:
+        return 3600000
+    return min(max(value, 1), 86400000)
+
+
 def invalid_repo_manifest_benchmark_option(options, phase):
     for option, (choices, phase_limit) in REPO_MANIFEST_BENCHMARK_OPTIONS.items():
         if option in options and (options[option] not in choices or
@@ -944,7 +956,33 @@ def _translate_native(config, by_kind, resolve):
                 "enable-admission-lease", "require-execution-lease", "execution-policy", "admission-lease-ttl-ms",
                 "grant-authority-public-key", "recipient-key-map", "repo-fetch-timeout-ms",
                 "assembly-timeout-ms", "core-work-timeout-ms", "core-svs-periodic-sync-ms",
-                "conversation-retention-ms", "kv-handoff-config"})
+                "conversation-retention-ms", "kv-handoff-config",
+                "wan-denoise-loop"})
+            if "wan-denoise-loop" in parameters:
+                # The DiT Provider owns the whole denoise schedule, so its
+                # bounded loop is part of the sealed configuration rather than
+                # an operator environment variable.
+                loop_field = "provider.parameters.wan-denoise-loop"
+                loop = _string(parameters["wan-denoise-loop"], loop_field)
+                try:
+                    import json as _json
+                    decoded = _json.loads(loop)
+                except ValueError:
+                    _fail(loop_field, "expected a JSON object")
+                if not isinstance(decoded, dict) or set(decoded) - {"steps", "guidance", "shift",
+                                                                   "latent_slot", "output_slot",
+                                                                   "context_slot", "timestep_slot",
+                                                                   "positive_context_slot",
+                                                                   "negative_context_slot",
+                                                                   "video_valid_slot"}:
+                    _fail(loop_field, "unsupported denoise loop fields")
+                steps = decoded.get("steps")
+                if type(steps) is not int or not 1 <= steps <= 4096:
+                    _fail(loop_field, "steps must be within 1..4096")
+                for key in ("guidance", "shift"):
+                    value = decoded.get(key)
+                    if value is not None and (type(value) not in (int, float) or not value > 0):
+                        _fail(loop_field, key + " must be positive")
             if "core-work-timeout-ms" in parameters:
                 field = "provider.parameters.core-work-timeout-ms"
                 work_timeout = _integer(parameters["core-work-timeout-ms"], field, minimum=100)
@@ -1042,7 +1080,7 @@ def _translate_native(config, by_kind, resolve):
                 _fail("provider.parameters.tensor-segment-bytes", "exceeds native NDN packet ceiling")
             if parameters.get("conversation-retention-ms", 1) > 3600000:
                 _fail("provider.parameters.conversation-retention-ms", "exceeds native retention limit")
-            if parameters.get("assembly-timeout-ms", 1) > 3600000:
+            if parameters.get("assembly-timeout-ms", 1) > _native_assembly_limit_ms():
                 _fail("provider.parameters.assembly-timeout-ms", "exceeds native assembly limit")
             for key in ("roles", "offer-backend", "execution-policy"):
                 if key in parameters:

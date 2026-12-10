@@ -915,6 +915,7 @@ runWanRequester(const ptree& config, const std::filesystem::path& base, Runtime&
   options.vaeSpatialStride = config.get<std::int64_t>("vae_spatial_stride", 8);
   if (traceMaxBytes != 0) options.traceMaxBytes = traceMaxBytes;
   options.steps = config.get<std::size_t>("steps");
+  options.singleRequest = config.get<bool>("single_request", false);
   options.shift = config.get<double>("shift");
   options.guidance = config.get<float>("guidance");
   options.seed = config.get<std::uint64_t>("seed");

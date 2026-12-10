@@ -63,6 +63,22 @@ singleFloatOutput(const Result& result, const std::string& name,
   return std::move(tensors.front());
 }
 
+// The denoise result port is the sealed step's output slot, which the WAN
+// catalog names `prediction`; the loop returns the same latent-shaped tensor.
+NamedTensorView
+singleDenoiseOutput(const Result& result, const std::vector<std::int64_t>& shape)
+{
+  auto tensors = decodeTensorBundleViews(result.payload);
+  const bool latentShaped = tensors.size() == 1 &&
+    tensors.front().elementType == TensorElementType::Float32 &&
+    tensors.front().shape == shape;
+  if (latentShaped && (tensors.front().name == "prediction" ||
+                       tensors.front().name == "latent"))
+    return std::move(tensors.front());
+  std::string actual = tensors.empty() ? "none" : tensors.front().name;
+  throw std::invalid_argument("Wan denoise result does not match its output port: " + actual);
+}
+
 std::vector<float>
 initialNoise(std::size_t count, std::uint64_t seed, const std::function<void()>& current)
 {
@@ -305,7 +321,30 @@ runWanGeneration(const User& user, const PreparedModel& textEncoder,
   observeChild(negativeContext);
   std::vector<std::uint8_t> videoMask(options.paddedVideoTokens, 0);
   std::fill_n(videoMask.begin(), videoTokens, 1);
-  while (!sampler.finished()) {
+  // A Provider-side denoise loop turns the whole schedule into one request.
+  // The option is sealed in the workload so the requester and the provider
+  // cannot disagree about whether the loop is active.
+  const bool singleRequest = options.singleRequest;
+  std::vector<float> finalLatent;
+  if (singleRequest) {
+    auto bundle = submit(denoiser, "denoise/all", encodeTensorBundleViews({
+      {"latent", TensorElementType::Float32, latentShape, bytesOf<float>(sampler.latent())},
+      {"context", TensorElementType::Float32, positiveContext.shape,
+       positiveContext.payload},
+      // The loop applies classifier-free guidance itself, so one request must
+      // carry both conditions: the negative one rides beside the positive one
+      // and the Provider's loop selects it for the unconditional branch.
+      {"context-negative", TensorElementType::Float32, negativeContext.shape,
+       negativeContext.payload},
+      {"timestep", TensorElementType::Int64, {1},
+       bytesOf<std::int64_t>({sampler.timestep()})},
+      {"video-valid", TensorElementType::Bool, {1, 1, 1, options.paddedVideoTokens}, videoMask}}));
+    const auto latent = singleDenoiseOutput(bundle, latentShape);
+    requireFinite(latent, current);
+    finalLatent.assign(latentCells, 0.0f);
+    std::memcpy(finalLatent.data(), latent.payload.data(), latent.payload.size());
+  }
+  else while (!sampler.finished()) {
     const auto step = sampler.stepIndex();
     const std::array<std::int64_t, 1> timestep{sampler.timestep()};
     const auto predict = [&] (const NamedTensorView& context, const std::string& branch) {
@@ -334,8 +373,9 @@ runWanGeneration(const User& user, const PreparedModel& textEncoder,
     }
   }
 
+  if (!singleRequest) finalLatent = sampler.latent();
   const auto clip = submit(decoder, "decode", encodeTensorBundleViews({
-    {"latent-clip", TensorElementType::Float32, latentShape, bytesOf<float>(sampler.latent())}}));
+    {"latent-clip", TensorElementType::Float32, latentShape, bytesOf<float>(finalLatent)}}));
   const auto [rgbFrames, rgbHeight, rgbWidth] = clipOutput.framesHeightWidth;
   const auto rgb = singleFloatOutput(clip, "rgb", {1, 3, rgbFrames, rgbHeight, rgbWidth});
   if (observe) {

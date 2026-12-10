@@ -135,17 +135,54 @@ NativeFilesystemArtifactPublisher::publish(
   NativePreparedCanonicalPublication result;
   result.artifactPrefetchRequired = false;
   result.preparedMetadataJson = source.preparedMetadataJson;
-  NativeJson records = NativeJson::array();
-  for (const auto& payload : manifest.payloads) {
+  // Bundle small payloads the way the Repo publisher does: thousands of
+  // per-node/tensor objects become a few bounded bundle objects, so a Provider
+  // fetches one object per bundle and slices payloads locally instead of
+  // issuing one Interest per payload.
+  std::vector<NativeJson> materialRecords(manifest.payloads.size());
+  struct PendingPayload
+  {
+    std::size_t index = 0;
+    std::size_t offset = 0;
+  };
+  std::vector<std::uint8_t> bundle;
+  std::vector<PendingPayload> pending;
+  std::size_t bundleIndex = 0;
+  const auto flushBundle = [&] {
+    if (bundle.empty())
+      return;
     control.requireActive();
+    const auto bundleDigest = nativePlanningDigest(bundle.data(), bundle.size());
+    const auto name = store(std::string(bundle.begin(), bundle.end()));
+    for (const auto& item : pending) {
+      const auto& payload = manifest.payloads.at(item.index);
+      result.materialPayloadIds.at(item.index) = payload.payloadId;
+      result.materialDataNames.at(item.index) = name;
+      result.materialDigests.at(item.index) = payload.digest;
+      materialRecords.at(item.index) = NativeJson{
+        {"payloadId", payload.payloadId}, {"dataName", name},
+        {"digest", payload.digest}, {"bytes", payload.byteSize()},
+        {"bundleDigest", bundleDigest},
+        {"bundleBytes", static_cast<std::uint64_t>(bundle.size())},
+        {"bundleOffset", static_cast<std::uint64_t>(item.offset)}};
+    }
+    bundle.clear();
+    pending.clear();
+    ++bundleIndex;
+  };
+  result.materialPayloadIds.resize(manifest.payloads.size());
+  result.materialDataNames.resize(manifest.payloads.size());
+  result.materialDigests.resize(manifest.payloads.size());
+  for (std::size_t index = 0; index < manifest.payloads.size(); ++index) {
+    control.requireActive();
+    const auto& payload = manifest.payloads.at(index);
     const auto bytes = payload.byteSize();
     if (payload.digest.size() != 71 || payload.digest.substr(0, 7) != "sha256:" ||
         !validHex(payload.digest.substr(7)) || bytes == 0 ||
         bytes > NativeCanonicalMaterialBundleMaxBytes)
       throw std::invalid_argument("DI_FILESYSTEM_CACHE_PAYLOAD_INVALID");
-    std::string name;
     if (payload.rangeSource) {
-      // The manifest authenticates the range; readers hash each selected slice.
+      // Ranges reference the initializer file; readers hash each slice.
       if (payload.rangeSource->size() != model.canonicalInitializerBytes ||
           payload.rangeOffset > payload.rangeSource->size() ||
           bytes > payload.rangeSource->size() - payload.rangeOffset)
@@ -154,23 +191,32 @@ NativeFilesystemArtifactPublisher::publish(
       if (initializer.size() != 71 || initializer.substr(0, 7) != "sha256:" ||
           !validHex(initializer.substr(7)))
         throw std::invalid_argument("DI_FILESYSTEM_CACHE_INITIALIZER_IDENTITY_INVALID");
-      name = ndn::Name(m_prefix).append("RANGE").append(initializer.substr(7))
+      const auto name = ndn::Name(m_prefix).append("RANGE").append(initializer.substr(7))
         .append(std::to_string(payload.rangeOffset))
         .append(std::to_string(bytes)).append(payload.digest.substr(7))
         .toUri(ndn::name::UriFormat::CANONICAL);
+      result.materialPayloadIds.at(index) = payload.payloadId;
+      result.materialDataNames.at(index) = name;
+      result.materialDigests.at(index) = payload.digest;
+      materialRecords.at(index) = NativeJson{
+        {"payloadId", payload.payloadId}, {"dataName", name},
+        {"digest", payload.digest}, {"bytes", bytes}};
+      continue;
     }
-    else {
-      const auto value = payload.copyBytes([&] { control.requireActive(); });
-      if (nativePlanningDigest(value.data(), value.size()) != payload.digest)
-        throw std::runtime_error("DI_FILESYSTEM_CACHE_PAYLOAD_DIGEST_MISMATCH");
-      name = store(std::string(value.begin(), value.end()));
-    }
-    result.materialPayloadIds.push_back(payload.payloadId);
-    result.materialDataNames.push_back(name);
-    result.materialDigests.push_back(payload.digest);
-    records.push_back(NativeJson{{"payloadId", payload.payloadId}, {"dataName", name},
-                                {"digest", payload.digest}, {"bytes", bytes}});
+    const auto value = payload.copyBytes([&] { control.requireActive(); });
+    if (nativePlanningDigest(value.data(), value.size()) != payload.digest)
+      throw std::runtime_error("DI_FILESYSTEM_CACHE_PAYLOAD_DIGEST_MISMATCH");
+    if (!bundle.empty() &&
+        value.size() > NativeCanonicalMaterialPublicationMaxBytes - bundle.size())
+      flushBundle();
+    const auto offset = bundle.size();
+    bundle.insert(bundle.end(), value.begin(), value.end());
+    pending.push_back(PendingPayload{index, offset});
   }
+  flushBundle();
+  NativeJson records = NativeJson::array();
+  for (auto& record : materialRecords)
+    records.push_back(std::move(record));
   const auto manifestJson = manifest.canonicalJson();
   result.materialManifestDataName = store(manifestJson);
   result.materialManifestDigest = nativePlanningDigest(manifestJson);
@@ -231,10 +277,7 @@ readNativeFilesystemArtifact(const std::filesystem::path& root, const ndn::Name&
   if (!validHex(hex)) return std::nullopt;
   maxBytes = std::min<std::uint64_t>(maxBytes, NativeCanonicalMaterialPublicationMaxBytes);
   if (name.size() == prefix.size() + 2 && componentText(name[-2]) == "OBJECT") {
-    std::error_code error;
-    const auto bytes = std::filesystem::file_size(objectPath(root, hex), error);
-    if (error || bytes == 0 || bytes > maxBytes) return std::nullopt;
-    auto value = NativeMaterialFragmentCache(root / "objects").read("sha256:" + hex, bytes, maxBytes);
+    auto value = NativeMaterialFragmentCache(root / "objects").readAny("sha256:" + hex, maxBytes);
     if (!value) return std::nullopt;
     ndn::Buffer buffer;
     buffer.swap(*value);

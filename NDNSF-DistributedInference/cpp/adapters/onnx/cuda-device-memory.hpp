@@ -6,6 +6,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -13,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 #include <dlfcn.h>
@@ -90,10 +92,30 @@ public:
       initialize();
     }
     Memory memory{};
-    const auto status = [&] {
+    auto status = [&] {
       NativeWorkScope queryWork(statistics, "gpu-resource-query", NativeWorkKind::UNCLASSIFIED);
       return m_getMemory(m_device, &memory);
     }();
+    // A just-finished execution may still be returning its device memory when
+    // the next offer is built. An idle provider waits a short bounded window
+    // for the recovered capacity instead of advertising a stale low value that
+    // makes the next role unplaceable.
+    if (status == 0 && memory.total != 0) {
+      constexpr std::uint64_t MIB_WAIT = 1024 * 1024;
+      constexpr std::uint64_t RECOVERED_MB = 8192;
+      std::uint64_t lastFreeMb = memory.free / MIB_WAIT;
+      int idlePolls = 0;
+      for (int poll = 0; poll < 20 && lastFreeMb < RECOVERED_MB && idlePolls < 3; ++poll) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        Memory next{};
+        if (m_getMemory(m_device, &next) != 0 || next.total == 0)
+          break;
+        const auto nextFreeMb = next.free / MIB_WAIT;
+        idlePolls = nextFreeMb > lastFreeMb ? 0 : idlePolls + 1;
+        lastFreeMb = nextFreeMb;
+        memory = next;
+      }
+    }
     NativeWorkScope fieldsWork(statistics, "gpu-resource-fields", NativeWorkKind::LOCAL);
     if (status != 0 ||
         memory.total == 0 || memory.free > memory.total || memory.used > memory.total)

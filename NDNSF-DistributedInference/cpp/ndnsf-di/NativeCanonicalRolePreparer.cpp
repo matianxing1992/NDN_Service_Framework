@@ -15,6 +15,29 @@
 
 namespace ndnsf::di {
 namespace {
+namespace {
+
+/** Share one parsed graph-metadata document across role preparers.
+ * The document is immutable and keyed by its digest, so every preparer for
+ * the same inspected source reuses a single parse.
+ */
+std::shared_ptr<const NativeJson>
+cachedGraphMetadata(const std::string& json)
+{
+  static std::mutex mutex;
+  static std::map<std::string, std::shared_ptr<const NativeJson>> cache;
+  const auto key = nativePlanningDigest(json);
+  std::lock_guard<std::mutex> lock(mutex);
+  const auto found = cache.find(key);
+  if (found != cache.end())
+    return found->second;
+  auto parsed = std::make_shared<const NativeJson>(nativeParseJson(json));
+  cache.emplace(key, parsed);
+  return parsed;
+}
+
+} // namespace
+
 bool digest(const std::string& s)
 {
   return s.size() == 71 && s.compare(0, 7, "sha256:") == 0 &&
@@ -225,6 +248,8 @@ NativeCanonicalRolePreparer::NativeCanonicalRolePreparer(NativeInspectedModel mo
           m_model.canonicalInitializerObjectDigest)))
     throw std::invalid_argument("native role source differs from inspected catalog");
   m_sourceGraph = inspectNativeOnnxSourceGraph(source, m_model.descriptor, bounded);
+  if (!m_sourceGraph.graphMetadataJson.empty())
+    m_graphMetadata = cachedGraphMetadata(m_sourceGraph.graphMetadataJson);
   checkOnnxAssemblerDescriptorBinding(p.assemblerDescriptorDigest, source, bounded);
   validateFrozen(control);
 }
@@ -237,6 +262,8 @@ NativeCanonicalRolePreparer::NativeCanonicalRolePreparer(NativeInspectedModel mo
 {
   if (!control.requireActive) throw std::invalid_argument("native role preparation requires an owner fence");
   control.requireActive();
+  if (!m_sourceGraph.graphMetadataJson.empty())
+    m_graphMetadata = cachedGraphMetadata(m_sourceGraph.graphMetadataJson);
   validateFrozen(control);
 }
 
@@ -256,7 +283,7 @@ void NativeCanonicalRolePreparer::validateFrozen(const NativeAssemblyControl& co
        m_sourceGraph.canonicalIdentity.initializerDigest != m_model.canonicalInitializerDigest) ||
       m_sourceGraph.graph.nodes.size() > p.maxNodes || m_sourceGraph.graphMetadataJson.empty())
     throw std::invalid_argument("native role canonical source identity or node bound differs");
-  const auto metadata = nativeParseJson(m_sourceGraph.graphMetadataJson);
+  const auto& metadata = *m_graphMetadata;
   const auto initializers = metadata.at("initializers").get<std::vector<std::string>>();
   if (m_sourceGraph.initializerConsumers.size() != initializers.size())
     throw std::invalid_argument("native initializer ownership is incomplete; reprepare source");
@@ -311,7 +338,7 @@ NativeCanonicalRolePreparer::sourceRegion(const std::vector<std::string>& nodeId
       throw std::invalid_argument("native source region repeats or names a foreign semantic node");
     owned.insert(found->second.begin(), found->second.end());
   }
-  const auto metadata = nativeParseJson(m_sourceGraph.graphMetadataJson);
+  const auto& metadata = *m_graphMetadata;
   if (additionalOutputs.size() > metadata.at("tensors").size())
     throw std::invalid_argument("native source region exceeds its output tensor bound");
   auto result = inspectNativeSourceBoundary(m_sourceGraph.graph, metadata, owned, additionalOutputs,
@@ -385,7 +412,7 @@ NativeSplitCandidate NativeCanonicalRolePreparer::bindStateContracts(const Nativ
   sourceCandidate.roleStateOutputsByRole.clear();
   sourceCandidate.candidateDigest = sourceCandidate.computedDigest();
   const auto roles = prepare(model, sourceCandidate, control);
-  const auto metadata = nativeParseJson(m_sourceGraph.graphMetadataJson);
+  const auto& metadata = *m_graphMetadata;
   auto result = candidate;
   const auto bind = [&](const auto& declared, const NativeStateTensorMapping::Roles& mapped,
                         auto& destination, bool input) {
@@ -456,7 +483,7 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
       model.canonicalInitializerDigest != m_model.canonicalInitializerDigest)
     throw std::invalid_argument("native role preparation model differs from frozen source");
   candidate.validate(m_model.graph);
-  const auto metadata = nativeParseJson(m_sourceGraph.graphMetadataJson);
+  const auto& metadata = *m_graphMetadata;
   const auto initializers = metadata.at("initializers").get<std::vector<std::string>>();
   const auto postprocessing = nativeParseJson(candidate.postprocessingJson);
   const std::regex layerPattern("layer-([0-9]+)");

@@ -26,6 +26,26 @@
 
 namespace ndnsf::di::wan {
 namespace {
+namespace {
+
+/** Share one parsed graph-metadata document across split candidates. */
+std::shared_ptr<const NativeJson>
+cachedWanGraphMetadata(const std::string& json)
+{
+  static std::mutex mutex;
+  static std::map<std::string, std::shared_ptr<const NativeJson>> cache;
+  const auto key = nativePlanningDigest(json);
+  std::lock_guard<std::mutex> lock(mutex);
+  const auto found = cache.find(key);
+  if (found != cache.end())
+    return found->second;
+  auto parsed = std::make_shared<const NativeJson>(nativeParseJson(json));
+  cache.emplace(key, parsed);
+  return parsed;
+}
+
+} // namespace
+
 
 NativeJson
 bindPorts(const std::vector<NativeAssemblyTensorContractV3>& ports,
@@ -121,6 +141,37 @@ compileWanComponent(onnx::ModelProto model, OnnxParallelPlan layout,
     if (step.operation != "CALL_SUBGRAPH") continue;
     step.onnxNodeIndices = tiled.execution.entries.at(step.artifactEntry).nodeIndices;
     std::sort(step.onnxNodeIndices.begin(), step.onnxNodeIndices.end());
+  }
+  // A denoise program may chain the same subgraph call so one request runs the
+  // whole loop inside the Provider. The latent output of step i feeds the
+  // latent input of step i+1; every other input stays a request input.
+  if (catalog.contains("denoise_steps")) {
+    const auto requested = catalog.at("denoise_steps").get<std::uint64_t>();
+    if (requested > 1) {
+      std::vector<NativeExecutionStepSpec> chained;
+      for (const auto& step : tiled.execution.plan.steps) {
+        if (step.operation != "CALL_SUBGRAPH" || step.unitId.find("/dit/") ==
+            std::string::npos) {
+          chained.push_back(step);
+          continue;
+        }
+        chained.push_back(step);
+        std::string previous = step.stepId;
+        for (std::uint64_t index = 1; index < requested; ++index) {
+          auto next = step;
+          next.stepId = step.stepId + "/step-" + std::to_string(index);
+          for (auto& slot : next.inputSlots) {
+            if (slot.slotId != "latent") continue;
+            slot.source = "LOCAL_STEP";
+            slot.producerStepId = previous;
+            slot.producerSlotId = "prediction";
+          }
+          chained.push_back(next);
+          previous = next.stepId;
+        }
+      }
+      tiled.execution.plan.steps = std::move(chained);
+    }
   }
   split["step_template_v2"] = nativeV2StepTemplateJson(tiled.execution.plan);
   split["dependencies"] = nativeDependenciesJson(tiled.execution.plan.dependencies);
@@ -513,7 +564,7 @@ makeWanSplitCandidate(const NativeInspectedModel& model, const NativeOnnxGraphIn
   const auto mapping = makeWanMaterialNodeMap(source);
   std::vector<std::string> nodeIds(mapping.size());
   for (const auto& [id, indices] : mapping) nodeIds.at(indices.front()) = id;
-  const auto metadata = nativeParseJson(source.graphMetadataJson);
+  const auto metadata = *cachedWanGraphMetadata(source.graphMetadataJson);
   const auto& nodes = metadata.at("nodes");
   const auto& tensors = metadata.at("tensors");
   const auto& producers = metadata.at("tensorProducers");

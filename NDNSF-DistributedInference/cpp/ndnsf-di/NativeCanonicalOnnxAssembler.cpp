@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalOnnxAssembler.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeBoundedTime.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/native-onnx-source-transform.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/native-onnx-entry-extraction.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
@@ -1884,7 +1885,7 @@ validateNativeAutomaticCachedRunnerSource(
   const NativeCanonicalOnnxAssemblerOptions& options)
 {
   if (!projection.automaticShapeSeed) return;
-  if (options.assemblyTimeoutMs == 0 || options.assemblyTimeoutMs > 3600000)
+  if (options.assemblyTimeoutMs == 0 || options.assemblyTimeoutMs > nativeMaxGrantTtlMs())
     throw std::runtime_error("DI_NATIVE_ASSEMBLY_LIMITS_INVALID");
   NativeAssemblyControl control;
   control.deadline = std::min(ctx.assignment().workDeadline,
@@ -2173,7 +2174,7 @@ tryLoadNativeCanonicalOnnxRoleFromCache(
   qwen::validateQwenFullKRankPorts(projection.plan, projection.assemblyContract().selectedRole,
                                  projection.assemblyContract().layerEnd);
 
-  if (options.assemblyTimeoutMs == 0 || options.assemblyTimeoutMs > 3600000)
+  if (options.assemblyTimeoutMs == 0 || options.assemblyTimeoutMs > nativeMaxGrantTtlMs())
     throw std::runtime_error("DI_NATIVE_ASSEMBLY_LIMITS_INVALID");
   const auto cacheWallNow = nowMs();
   const auto cacheRemainingMs = projection.deadlineMs == 0 ? options.assemblyTimeoutMs :
@@ -2842,7 +2843,7 @@ prepareNativeCanonicalOnnxRole(
   const NativeSelectionProjectionV3& projection,
   const NativeCanonicalOnnxAssemblerOptions& options)
 {
-  if (options.assemblyTimeoutMs == 0 || options.assemblyTimeoutMs > 3600000 ||
+  if (options.assemblyTimeoutMs == 0 || options.assemblyTimeoutMs > nativeMaxGrantTtlMs() ||
       projection.assemblyContract().maxSourceBytes == 0 || projection.assemblyContract().maxAssembledBytes == 0 ||
       projection.assemblyContract().maxAssembledBytes > std::numeric_limits<std::uint64_t>::max() - MaxAssemblyMetadataBytes)
     throw std::runtime_error("DI_NATIVE_ASSEMBLY_LIMITS_INVALID");

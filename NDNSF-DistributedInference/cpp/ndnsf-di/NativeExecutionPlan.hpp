@@ -129,9 +129,16 @@ struct NativeExecutionStepSpec
   // Canonical source node selection for ONNX CALLs. Its owning
   // role's assembly recipe independently restricts the union of these cuts.
   std::vector<std::uint64_t> onnxNodeIndices;
+  // Bounded repetition of this step inside one request. A step that repeats
+  // must feed at least one output back into an input slot so the iterations
+  // form a state chain instead of an unrelated replay.
+  std::uint32_t iterations = 1;
 
   void validate() const;
 };
+
+/** Upper bound for an explicitly bounded in-request loop. */
+inline constexpr std::uint32_t NATIVE_STEP_MAX_ITERATIONS = 4096;
 
 /** Step-plan version a plan must declare before its steps may run. */
 inline constexpr const char* NATIVE_STEP_PLAN_VERSION_V1 = "step-plan-v1";

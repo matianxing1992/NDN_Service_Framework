@@ -15,7 +15,8 @@ namespace deepseek { class GgufResidentSlot; }
 
 void registerMaintainedNativeProviderBackends(RegistryNativeModelRunnerFactory& factory,
   std::shared_ptr<OnnxRuntimeSessionCache> sessionCache,
-  std::shared_ptr<OnnxKvStateObserver> stateObserver = {});
+  std::shared_ptr<OnnxKvStateObserver> stateObserver = {},
+  std::string wanDenoiseLoop = {});
 
 /** Local manifest entries for file-backed GGUF roles, independent of Selection. */
 struct NativeGgufPipelineDeployment

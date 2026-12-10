@@ -3,6 +3,8 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -27,6 +29,7 @@ class NativeMaterialFragmentCache
 {
 public:
   explicit NativeMaterialFragmentCache(std::filesystem::path root);
+  ~NativeMaterialFragmentCache();
 
   /**
    * Read one fragment. Returns nullopt for a missing, malformed, symlinked or
@@ -35,6 +38,10 @@ public:
   std::optional<std::vector<std::uint8_t>>
   read(const std::string& digest, std::uint64_t expectedBytes,
        std::uint64_t maxBytes) const;
+
+  /** Read an object whose exact size is recorded by the cache itself. */
+  std::optional<std::vector<std::uint8_t>>
+  readAny(const std::string& digest, std::uint64_t maxBytes) const;
 
   /**
    * Store one fragment atomically. Returns true when a valid file with the
@@ -49,9 +56,30 @@ public:
   }
 
 private:
+  struct Location
+  {
+    std::uint64_t pack = 0;
+    std::uint64_t offset = 0;
+    std::uint64_t length = 0;
+  };
+
   std::filesystem::path objectPath(const std::string& digest) const;
+  std::filesystem::path packPath(std::uint64_t sequence) const;
+  void loadIndex() const;
+  bool appendToPack(const std::string& digest, ndn::span<const std::uint8_t> bytes) const;
+  void flushIndex() const;
+  std::optional<std::vector<std::uint8_t>>
+  readLegacy(const std::string& digest, std::uint64_t expectedBytes) const;
 
   std::filesystem::path m_root;
+  mutable std::mutex m_mutex;
+  mutable std::map<std::string, Location> m_index;
+  mutable bool m_loaded = false;
+  mutable int m_packFd = -1;
+  mutable std::uint64_t m_packSequence = 0;
+  mutable std::uint64_t m_packBytes = 0;
+  mutable int m_indexFd = -1;
+  mutable std::string m_pendingIndex;
 };
 
 } // namespace ndnsf::di

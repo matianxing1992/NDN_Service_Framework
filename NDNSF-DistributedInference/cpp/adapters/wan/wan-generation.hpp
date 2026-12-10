@@ -36,6 +36,9 @@ struct WanGenerationOptions
   std::int64_t paddedVideoTokens = 0;
   std::int64_t textWidth = 0;
   std::size_t steps = 0;
+  // The Provider owns the whole denoise schedule inside one request; the
+  // requester then submits a single denoise call instead of one call per step.
+  bool singleRequest = false;
   double shift = 1;
   float guidance = 1;
   std::uint64_t seed = 0;

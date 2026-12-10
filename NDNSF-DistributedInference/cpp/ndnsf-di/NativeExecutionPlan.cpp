@@ -1193,11 +1193,29 @@ NativeExecutionPlan::validateSteps() const
   for (const auto& step : steps) {
     step.validate();
     if (withOnnxCuts && step.operation == "CALL_SUBGRAPH") {
-      if (!stepPlanV2 || step.onnxNodeIndices.empty() || !onnxEntries.insert(step.artifactEntry).second)
-        throw std::invalid_argument("canonical ONNX step plan requires a distinct cut per CALL");
-      for (const auto node : step.onnxNodeIndices) {
-        if (!onnxNodes.insert(node).second)
-          throw std::invalid_argument("canonical ONNX step plans cannot overlap node cuts");
+      if (!stepPlanV2 || step.onnxNodeIndices.empty() ||
+          step.iterations == 0 || step.iterations > NATIVE_STEP_MAX_ITERATIONS)
+        throw std::invalid_argument("canonical ONNX step plan requires a bounded CALL");
+      if (step.iterations > 1) {
+        // A bounded loop replays one cut; it must carry state back into an
+        // input slot so iterations are a chain, and it must not overlap the
+        // cut of any other step.
+        const auto feedsBack = std::any_of(step.inputSlots.begin(), step.inputSlots.end(),
+          [] (const auto& slot) { return slot.source == "LOCAL_STEP"; });
+        if (!feedsBack || !onnxEntries.insert(step.artifactEntry).second)
+          throw std::invalid_argument("canonical ONNX loop step requires a state feedback slot");
+        for (const auto node : step.onnxNodeIndices) {
+          if (!onnxNodes.insert(node).second)
+            throw std::invalid_argument("canonical ONNX step plans cannot overlap node cuts");
+        }
+      }
+      else {
+        if (!onnxEntries.insert(step.artifactEntry).second)
+          throw std::invalid_argument("canonical ONNX step plan requires a distinct cut per CALL");
+        for (const auto node : step.onnxNodeIndices) {
+          if (!onnxNodes.insert(node).second)
+            throw std::invalid_argument("canonical ONNX step plans cannot overlap node cuts");
+        }
       }
     }
     if (roleSet.count(step.unitId) == 0) {

@@ -1927,6 +1927,8 @@ NativeJson nativeStepsJson(const std::vector<NativeExecutionStepSpec>& steps)
                             {"input_slots", slots(step.inputSlots)},
                             {"output_slots", slots(step.outputSlots)},
                             {"local_state_slots", step.localStateSlots}};
+    if (step.iterations > 1)
+      entry["iterations"] = step.iterations;
     if (!step.artifactEntry.empty()) entry["artifact_entry"] = step.artifactEntry;
     if (step.sourceLayers.second != 0) entry["source_layers"] = step.sourceLayers;
     if (!step.onnxNodeIndices.empty()) entry["onnx_node_indices"] = step.onnxNodeIndices;
@@ -1989,6 +1991,7 @@ std::vector<NativeExecutionStepSpec> nativeStepsFromJson(const boost::property_t
     spec.inputSlots = slotsOf(step, "input_slots");
     spec.outputSlots = slotsOf(step, "output_slots");
     spec.localStateSlots = stringArrayFromJson(step, "local_state_slots");
+    spec.iterations = static_cast<std::uint32_t>(step.get<std::uint64_t>("iterations", 1));
     if (const auto layers = step.get_child_optional("source_layers")) {
       if (layers->size() != 2 ||
           std::any_of(layers->begin(), layers->end(), [](const auto& item) {

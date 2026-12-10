@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeArtifactPolicyAuthority.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeBoundedTime.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativePhaseTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/deployment-readiness.hpp"
@@ -193,7 +194,8 @@ main(int argc, char** argv)
     auto issuer = std::make_shared<const NativeArtifactGrantIssuer>(std::move(issuerConfig));
 
     const auto maxTtlMs = root.value("max_grant_ttl_ms", static_cast<std::uint64_t>(60000));
-    if (maxTtlMs == 0 || maxTtlMs > 3600000) throw std::invalid_argument("invalid max_grant_ttl_ms");
+    if (maxTtlMs == 0 || maxTtlMs > ndnsf::di::nativeMaxGrantTtlMs())
+      throw std::invalid_argument("invalid max_grant_ttl_ms");
 
     ndn::Face face;
     ndn::security::KeyChain keyChain;

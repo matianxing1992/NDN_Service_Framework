@@ -1056,6 +1056,14 @@ NativeEntryRunner::run(const RoleExecutionContext& ctx)
     }
     child.inputsByScope.emplace(graphInput, value->second);
   }
+  // Request-scoped tensors the entry does not consume stay visible to the
+  // runner. A composite caller (for example the WAN denoise loop, which needs
+  // one condition per CFG branch) reads them by name, while the plain child
+  // resolves its own graph inputs and ignores unrelated scopes.
+  for (const auto& [scope, bundle] : ctx.inputsByScope) {
+    if (child.inputsByScope.count(scope) == 0)
+      child.inputsByScope.emplace(scope, bundle);
+  }
   if (child.inputsByScope.empty())
     throw std::invalid_argument(
       "active step provides no input for this entry");

@@ -102,7 +102,7 @@ public:
 
 // Individual material payloads and initializer reads keep a small bounded
 // window. Oversized initializers use ordered chunks rather than one allocation.
-inline constexpr std::uint64_t NativeCanonicalMaterialBundleMaxBytes = 1U << 20;
+inline constexpr std::uint64_t NativeCanonicalMaterialBundleMaxBytes = 16U << 20;
 
 // Aggregate bounded material payloads into one protected publication. Keep the
 // source read/chunk window above unchanged: publication overhead is per object,

@@ -22,6 +22,18 @@ PROVIDERS = ('provider', 'provider2', 'control', 'provider3')
 COMPONENTS = ('umt5', 'dit', 'vae')
 
 
+def max_grant_ttl_ms():
+    """Operator ceiling for local experiment budgets (default one hour)."""
+    raw = os.environ.get('NDNSF_DI_MAX_GRANT_TTL_MS')
+    if not raw:
+        return 3600000
+    try:
+        value = int(raw)
+    except ValueError:
+        return 3600000
+    return min(max(value, 1), 86400000)
+
+
 def requester_task(catalog):
     tasks = catalog['model']['adapter']['tasks']
     if (not isinstance(tasks, list) or len(tasks) != 1 or
@@ -39,7 +51,8 @@ def installed_ledger(prefix, file_digest, capture_fixture_trace, local_model_cac
         paths.append(prefix / 'bin/DistributedRepoServer')
     if capture_fixture_trace:
         paths.append(prefix / 'bin/di-wan-video-oracle')
-    paths += [prefix / 'libexec/ndnsf-di/DI_NativeOnnxAssemblyWorker']
+    paths += [prefix / 'libexec/ndnsf-di/DI_NativeOnnxAssemblyWorker',
+              prefix / 'libexec/ndnsf-di/ndnsf-di-device-query']
     paths += [prefix / 'lib' / name for name in (
         'libndn-service-framework.so', 'libndnsf-distributed-inference.so')]
     for path in paths:
@@ -55,6 +68,7 @@ def installed_ledger(prefix, file_digest, capture_fixture_trace, local_model_cac
 def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_disk_mib,
             capture_fixture_trace, tile_dit=False, tensor_segment_bytes=None, wire_320p=False,
             checkpoint_workload=None, local_model_cache=False, vae_no_progress_ms=None,
+            local_gpu_device=None,
             slurm_placement=None, proportional_layout=False, chunked_vae=False,
             child_timeout_ms=None, generation_timeout_ms=None, mixed_backend=False,
             single_gpu_layout=None):
@@ -157,6 +171,12 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
             raise ValueError('Slurm placement requires one node per Wan Provider in the fixture')
     providers = ['provider-' + str(rank) for rank in range(count)]
     by_role = {role: providers[slot] for role, slot in by_slot.items()}
+    gpu_providers = set()
+    if local_gpu_device is not None:
+        for group in roles_by_component[1:]:
+            gpu_providers.update(by_role[role] for role in group)
+        if local_gpu_device < 0 or not gpu_providers:
+            raise ValueError('local GPU device requires DiT or VAE roles')
     provider_roles = {provider: [role for role, actor in by_role.items() if actor == provider]
                       for provider in providers}
     external_provider = None
@@ -173,18 +193,27 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
         if slurm_placement is not None:
             slots = slurm_placement.get('provider_slots')
         if slots is None:
-            raise ValueError('mixed backend requires explicit Provider slots')
+            if local_gpu_device is None:
+                raise ValueError('mixed backend requires explicit Provider slots')
+            umt5_providers = {by_role[role] for role in roles_by_component[0]}
+            other_providers = {by_role[role] for group in roles_by_component[1:] for role in group}
+            if len(umt5_providers) != 1 or umt5_providers & other_providers:
+                raise ValueError('local mixed backend requires one dedicated UMT5 Provider')
+            if not other_providers:
+                raise ValueError('local mixed backend requires DiT/VAE Providers')
+            slots = None
         umt5_roles = set(roles_by_component[0])
-        cpu_slots = {index for index, slot in enumerate(slots) if slot[1] == -1}
+        cpu_slots = ({index for index, slot in enumerate(slots) if slot[1] == -1}
+                     if slots is not None else set())
         provider_slots = {provider: index for index, provider in enumerate(providers)}
-        for role, provider in by_role.items():
+        for role, provider in (by_role.items() if slots is not None else ()):
             slot = slots[provider_slots[provider]]
             if role in umt5_roles:
                 if slot[1] != -1:
                     raise ValueError('mixed backend requires UMT5 on a CPU Provider')
             elif slot[1] < 0:
                 raise ValueError('mixed backend requires DiT/VAE on CUDA Providers')
-        if not umt5_roles or len(cpu_slots) != 1:
+        if not umt5_roles or (slots is not None and len(cpu_slots) != 1):
             raise ValueError('mixed backend requires exactly one CPU Provider for UMT5')
 
     topology = root / 'topology.conf'
@@ -198,7 +227,10 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
                    for provider, host in zip(providers, PROVIDERS)]
     identities = {actor: namespace + '/' + actor for actor, _, _ in actor_rows}
     actors = [dict(id=actor, kind=kind, node=node, identity=identities[actor],
-                   resources=dict(cpus=1, allow_sharing=True), parameters={})
+                   resources=dict(cpus=1, allow_sharing=True,
+                                  gpu_devices=([str(local_gpu_device)]
+                                               if actor in gpu_providers else [])),
+                   parameters={})
               for actor, kind, node in actor_rows]
     if checkpoint_workload is not None and not local_model_cache:
         next(actor for actor in actors if actor['kind'] == 'repo')['parameters'].update({
@@ -262,7 +294,8 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
         actor['parameters'].update({
             'roles': ','.join(provider_roles[name]), 'grant-authority-public-key': str(hint),
             'recipient-key-map': str(mapping), 'selection-offer-key-file': str(offer),
-            'offer-backend': 'onnxruntime-cpu', 'offer-can-provision': True,
+            'offer-backend': ('onnxruntime-cuda' if name in gpu_providers
+                              else 'onnxruntime-cpu'), 'offer-can-provision': True,
             'enable-segment-manifest': True,
             'assembly-timeout-ms': 120000, 'permission-wait-ms': 30000,
             'repo-fetch-timeout-ms': 60000,
@@ -271,7 +304,7 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
             actor['parameters']['exact-packet-disk-mib'] = exact_packet_disk_mib
         if checkpoint_workload is not None:
             actor['parameters'].update({
-                'assembly-timeout-ms': 3600000, 'repo-fetch-timeout-ms': 3600000,
+                'assembly-timeout-ms': max_grant_ttl_ms(), 'repo-fetch-timeout-ms': max_grant_ttl_ms(),
                 # Admission reserves source + assembled ceilings for all three components.
                 'artifact-cache-max-mib': 393216,
             })
@@ -413,8 +446,22 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
                timeout_ms=generation_timeout_ms or (
                    86400000 if checkpoint_workload else 900000),
                inline_limit_bytes=inline_limit)
+    # A loop catalog makes the Provider own the whole denoise schedule. Both
+    # sides then read the same generation block: the requester sends one call
+    # and the DiT Provider loops with exactly these parameters, so the deployed
+    # configuration (not an environment variable) decides the schedule.
+    if catalogs['dit'][0].get('denoise_loop'):
+        wan['single_request'] = True
+        loop = dict(steps=int(wan['steps']), guidance=float(wan['guidance']),
+                    shift=float(wan['shift']))
+        for actor in actors:
+            if actor['kind'] != 'provider':
+                continue
+            roles = str(actor['parameters'].get('roles', '')).split(',')
+            if any(role.startswith('/dit/') for role in roles):
+                actor['parameters']['wan-denoise-loop'] = json.dumps(loop, sort_keys=True)
     if checkpoint_workload:
-        request['timeout_ms'] = child_timeout_ms or 3600000
+        request['timeout_ms'] = child_timeout_ms or max_grant_ttl_ms()
         if mode != 'single':
             # A real VAE edge can exceed the default 4096 segments.
             request['max_segments'] = 16384
@@ -439,7 +486,7 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
         requester_public_key_files={requester: str(user_public)},
         recipient_public_key_files=recipients, allowed_model_manifests=sorted(publication_sources),
         publication_sources=publication_sources),
-        max_grant_ttl_ms=3600000 if checkpoint_workload else 900000)
+        max_grant_ttl_ms=(max_grant_ttl_ms() if checkpoint_workload else 900000))
     ledger_path = root / 'installed.json'
     if ledger is not None:
         write_json(ledger_path, ledger)
@@ -449,7 +496,10 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
         release=dict(prefix=str(prefix), manifest=str(ledger_path)),
         platform=dict(kind='minindn', topology=str(topology),
                       topology_sha256=digest(topology.read_bytes())),
-        nodes=[dict(id=node, host=node, cpus=8, gpu_devices=[], nfd=dict(
+        nodes=[dict(id=node, host=node, cpus=8,
+                    gpu_devices=([str(local_gpu_device)]
+                                 if node in {PROVIDERS[int(p.split('-')[1])] for p in gpu_providers}
+                                 else []), nfd=dict(
             mode='managed', socket=str(root / 'sockets' / (node + '.sock')),
             address='127.0.0.1', port=6363)) for node in HOSTS],
         actors=actors, network=network,
@@ -590,6 +640,8 @@ def main():
                         help='require UMT5 roles on a CPU Provider and DiT/VAE roles on CUDA')
     parser.add_argument('--single-gpu-layout', choices=('pp', 'tp', 'pp-tp', 'tp-pp'),
                         help='choose the local DiT cut in the tiny single-provider fixture')
+    parser.add_argument('--local-gpu-device', type=int,
+                        help='assign this local CUDA device to the DiT/VAE Providers')
     parser.add_argument('--slurm-placement', type=Path,
                         help='JSON for allocation nodes, Provider slots and optional workstation')
     args = parser.parse_args()
@@ -600,15 +652,15 @@ def main():
     if args.tensor_segment_bytes is not None and args.tensor_segment_bytes <= 0:
         parser.error('--tensor-segment-bytes must be positive')
     if args.vae_no_progress_ms is not None:
-        if not args.checkpoint_workload or not 0 < args.vae_no_progress_ms <= 3600000:
+        if not args.checkpoint_workload or not 0 < args.vae_no_progress_ms <= max_grant_ttl_ms():
             parser.error('--vae-no-progress-ms requires a checkpoint and must be in [1, 3600000]')
-    if args.child_timeout_ms is not None and not 0 < args.child_timeout_ms <= 3600000:
-        parser.error('--child-timeout-ms must be in [1, 3600000]')
+    if args.child_timeout_ms is not None and not 0 < args.child_timeout_ms <= max_grant_ttl_ms():
+        parser.error('--child-timeout-ms must be in [1, %d]' % max_grant_ttl_ms())
     if args.generation_timeout_ms is not None and not 0 < args.generation_timeout_ms <= 259200000:
         parser.error('--generation-timeout-ms must be in [1, 259200000]')
-    if args.mixed_backend and (not args.slurm_placement or
+    if args.mixed_backend and ((not args.slurm_placement and args.local_gpu_device is None) or
                                args.mode not in ('single', 'tp', 'pp', 'pp-tp', 'tp-pp')):
-        parser.error('--mixed-backend requires Slurm single, TP, PP or HYBRID')
+        parser.error('--mixed-backend requires Slurm or a local GPU, with single/TP/PP/HYBRID')
     if args.proportional_layout and (args.checkpoint_workload or args.tile_dit or
                                    args.mode not in ('pp', 'pp-tp')):
         parser.error('--proportional-layout requires a tiny pp or pp-tp fixture without --tile-dit')
@@ -694,7 +746,8 @@ def main():
                       args.tensor_segment_bytes,
                       args.wire_320p,
                       args.checkpoint_workload.resolve() if args.checkpoint_workload else None,
-                      args.local_model_cache, args.vae_no_progress_ms, placement,
+                      args.local_model_cache, args.vae_no_progress_ms, args.local_gpu_device,
+                      placement,
                       args.proportional_layout, args.chunked_vae,
                       args.child_timeout_ms, args.generation_timeout_ms,
                       args.mixed_backend, args.single_gpu_layout))

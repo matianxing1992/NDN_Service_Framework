@@ -49,6 +49,8 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
+#include <atomic>
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
@@ -2636,6 +2638,11 @@ struct TensorIndexEntry
   std::string sharedReference;
 };
 
+void digestSourceRangesParallel(
+  const NativeCanonicalSource& source, std::vector<TensorIndexEntry>& entries,
+  const std::vector<std::tuple<std::size_t, std::uint64_t, std::uint64_t>>& tasks,
+  const NativeAssemblyControl& control);
+
 // Python reference layout: sorted by tensor name; contentDigest of the
 // canonical bytes; sharedReference is the first (smallest) alias name when
 // more than one tensor shares the digest, else empty.  Top-level external
@@ -2652,6 +2659,7 @@ std::vector<TensorIndexEntry> buildTensorIndex(
 {
   std::vector<TensorIndexEntry> entries;
   entries.reserve(static_cast<std::size_t>(model.graph().initializer_size()));
+  std::vector<std::tuple<std::size_t, std::uint64_t, std::uint64_t>> pendingDigests;
   for (int i = 0; i < model.graph().initializer_size(); ++i) {
     if (control != nullptr) checkActive(*control);
     const auto& initializer = model.graph().initializer(i);
@@ -2684,13 +2692,14 @@ std::vector<TensorIndexEntry> buildTensorIndex(
         entry.byteLength = static_cast<std::size_t>(expected);
         if (externalSource != nullptr) {
           if (control == nullptr) fail("SOURCE_OWNERSHIP");
-          entry.contentDigest = digestInitializerRange(*externalSource, range.offset, expected, *control);
+          entries.push_back(std::move(entry));
+          pendingDigests.emplace_back(entries.size() - 1, range.offset, expected);
         }
         else {
           entry.contentDigest = digest(externalBytes->data() + range.offset,
                                        static_cast<std::size_t>(expected));
+          entries.push_back(std::move(entry));
         }
-        entries.push_back(std::move(entry));
         if (control != nullptr) checkActive(*control);
         continue;
       }
@@ -2712,6 +2721,12 @@ std::vector<TensorIndexEntry> buildTensorIndex(
     entry.contentDigest = digest(normalized.content);
     entries.push_back(std::move(entry));
     if (control != nullptr) checkActive(*control);
+  }
+  if (!pendingDigests.empty()) {
+    if (externalSource == nullptr || control == nullptr)
+      fail("SOURCE_OWNERSHIP");
+    // Digests must be complete before alias resolution and the canonical JSON.
+    digestSourceRangesParallel(*externalSource, entries, pendingDigests, *control);
   }
   std::stable_sort(entries.begin(), entries.end(),
             [] (const TensorIndexEntry& left, const TensorIndexEntry& right) {
@@ -3178,6 +3193,146 @@ readNativeCanonicalInitializerRange(const NativeCanonicalSource& source,
   return bytes;
 }
 
+
+/** Digest independent initializer chunks on a bounded pool.
+ * Chunk digests are position-preserving and the caller assembles the manifest
+ * in order; source readers use positional reads and are safe to share.
+ */
+std::vector<std::string>
+digestInitializerChunks(const NativeCanonicalSource& source,
+                        const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges,
+                        const NativeAssemblyControl& control)
+{
+  std::vector<std::string> digests(ranges.size());
+  if (ranges.empty())
+    return digests;
+  const auto hardware = std::thread::hardware_concurrency();
+  const auto workers = std::max<std::size_t>(1, std::min<std::size_t>({
+    ranges.size(), static_cast<std::size_t>(hardware == 0 ? 1 : hardware),
+    static_cast<std::size_t>(8)}));
+  std::atomic<std::size_t> next{0};
+  std::mutex errorMutex;
+  std::exception_ptr failure;
+  const auto run = [&] {
+    try {
+      for (;;) {
+        const auto index = next.fetch_add(1, std::memory_order_relaxed);
+        if (index >= ranges.size())
+          return;
+        const auto [offset, length] = ranges[index];
+        if (length > NativeCanonicalMaterialBundleMaxBytes)
+          throw std::invalid_argument("initializer chunk exceeds its bundle bound");
+        std::vector<std::uint8_t> bytes;
+        if (source.initializerRangeSource) {
+          bytes = source.initializerRangeSource->read(offset, length);
+          if (bytes.size() != length)
+            throw std::runtime_error("initializer chunk read returned a short range");
+          if (source.initializerBytes && !std::equal(bytes.begin(), bytes.end(),
+              source.initializerBytes->data() + static_cast<std::size_t>(offset)))
+            throw std::runtime_error("initializer chunk differs from its in-memory copy");
+        }
+        else {
+          const auto* first = source.initializerBytes->data() + static_cast<std::size_t>(offset);
+          bytes.assign(first, first + static_cast<std::size_t>(length));
+        }
+        digests[index] = digest(bytes);
+      }
+    }
+    catch (...) {
+      std::lock_guard<std::mutex> lock(errorMutex);
+      if (!failure)
+        failure = std::current_exception();
+    }
+  };
+  std::vector<std::thread> pool;
+  pool.reserve(workers);
+  for (std::size_t i = 0; i < workers; ++i)
+    pool.emplace_back(run);
+  for (auto& worker : pool)
+    worker.join();
+  if (failure)
+    std::rethrow_exception(failure);
+  checkActive(control);
+  return digests;
+}
+
+namespace {
+/** Fill entry digests for independent initializer ranges on a bounded pool.
+ * Ranges are positional and read-only, so workers share the verified source.
+ */
+void
+digestSourceRangesParallel(
+  const NativeCanonicalSource& source, std::vector<TensorIndexEntry>& entries,
+  const std::vector<std::tuple<std::size_t, std::uint64_t, std::uint64_t>>& tasks,
+  const NativeAssemblyControl& control)
+{
+  if (tasks.empty())
+    return;
+  const auto hardware = std::thread::hardware_concurrency();
+  const auto workers = std::max<std::size_t>(1, std::min<std::size_t>({
+    tasks.size(), static_cast<std::size_t>(hardware == 0 ? 1 : hardware),
+    static_cast<std::size_t>(8)}));
+  std::atomic<std::size_t> next{0};
+  std::mutex errorMutex;
+  std::exception_ptr failure;
+  const auto run = [&] {
+    try {
+      for (;;) {
+        const auto index = next.fetch_add(1, std::memory_order_relaxed);
+        if (index >= tasks.size())
+          return;
+        const auto [entryIndex, offset, length] = tasks[index];
+        auto context = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>(
+          EVP_MD_CTX_new(), EVP_MD_CTX_free);
+        if (!context || EVP_DigestInit_ex(context.get(), EVP_sha256(), nullptr) != 1)
+          throw std::runtime_error("INITIALIZER_DIGEST");
+        for (std::uint64_t consumed = 0; consumed < length;) {
+          const auto count = std::min<std::uint64_t>(NativeCanonicalMaterialBundleMaxBytes,
+                                                     length - consumed);
+          std::vector<std::uint8_t> bytes;
+          if (source.initializerRangeSource) {
+            bytes = source.initializerRangeSource->read(offset + consumed, count);
+            if (bytes.size() != count)
+              throw std::runtime_error("INITIALIZER_RANGE");
+          }
+          else {
+            const auto* first = source.initializerBytes->data() + offset + consumed;
+            bytes.assign(first, first + count);
+          }
+          if (EVP_DigestUpdate(context.get(), bytes.data(), bytes.size()) != 1)
+            throw std::runtime_error("INITIALIZER_DIGEST");
+          consumed += count;
+        }
+        unsigned char hash[SHA256_DIGEST_LENGTH];
+        unsigned int hashLength = 0;
+        if (EVP_DigestFinal_ex(context.get(), hash, &hashLength) != 1)
+          throw std::runtime_error("INITIALIZER_DIGEST");
+        std::string value = "sha256:";
+        for (unsigned int i = 0; i < hashLength; ++i) {
+          value += "0123456789abcdef"[hash[i] >> 4];
+          value += "0123456789abcdef"[hash[i] & 0x0f];
+        }
+        entries[entryIndex].contentDigest = std::move(value);
+      }
+    }
+    catch (...) {
+      std::lock_guard<std::mutex> lock(errorMutex);
+      if (!failure)
+        failure = std::current_exception();
+    }
+  };
+  std::vector<std::thread> pool;
+  pool.reserve(workers);
+  for (std::size_t i = 0; i < workers; ++i)
+    pool.emplace_back(run);
+  for (auto& worker : pool)
+    worker.join();
+  if (failure)
+    std::rethrow_exception(failure);
+  checkActive(control);
+}
+} // namespace
+
 std::string
 nativeCanonicalInitializerDigest(const NativeCanonicalSource& source,
                                  const NativeAssemblyControl& control)
@@ -3326,23 +3481,25 @@ deriveNativeCanonicalMaterialManifest(const NativeCanonicalSource& source,
       const auto offset = range.offset;
       const auto length = range.length;
 
+      std::vector<std::pair<std::uint64_t, std::uint64_t>> chunkRanges;
+      for (std::uint64_t consumed = 0; consumed < length;) {
+        const auto chunkBytes = std::min<std::uint64_t>(
+          NativeCanonicalMaterialBundleMaxBytes, length - consumed);
+        chunkRanges.emplace_back(offset + consumed, chunkBytes);
+        consumed += chunkBytes;
+      }
+      // Chunk digests are independent; the caller keeps manifest order.
+      const auto chunkDigests = digestInitializerChunks(source, chunkRanges, control);
       std::vector<std::string> chunkPayloadIds;
-      std::uint64_t consumed = 0;
-      std::uint64_t chunkIndex = 0;
-      while (consumed < length) {
+      for (std::size_t chunkIndex = 0; chunkIndex < chunkRanges.size(); ++chunkIndex) {
         checkActive(control);
-        const auto chunkBytes = static_cast<std::size_t>(std::min<std::uint64_t>(
-          NativeCanonicalMaterialBundleMaxBytes, length - consumed));
-        const auto chunkOffset = offset + consumed;
-        const auto chunkDigest = source.initializerRangeSource
-          ? digest(readNativeCanonicalInitializerRange(source, chunkOffset, chunkBytes, control))
-          : digest(source.initializerBytes->data() + static_cast<std::size_t>(chunkOffset),
-                   chunkBytes);
-        const auto chunkPayloadId = headerPayloadId + "-chunk-" + std::to_string(chunkIndex++);
+        const auto [chunkOffset, chunkBytes] = chunkRanges[chunkIndex];
+        const auto chunkPayloadId =
+          headerPayloadId + "-chunk-" + std::to_string(chunkIndex);
         accountMaterial(chunkBytes);
         NativeCanonicalSource::MaterialPayload chunk;
         chunk.payloadId = chunkPayloadId;
-        chunk.digest = chunkDigest;
+        chunk.digest = chunkDigests[chunkIndex];
         if (source.initializerRangeSource) {
           chunk.rangeSource = source.initializerRangeSource;
           chunk.rangeOffset = chunkOffset;
@@ -3355,7 +3512,6 @@ deriveNativeCanonicalMaterialManifest(const NativeCanonicalSource& source,
         }
         result->payloads.push_back(std::move(chunk));
         chunkPayloadIds.push_back(chunkPayloadId);
-        consumed += chunkBytes;
       }
       result->references.push_back({
         headerPayloadId, std::move(chunkPayloadIds), "shared-initializer", initializer.name(), 0,

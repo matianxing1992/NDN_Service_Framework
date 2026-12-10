@@ -19,6 +19,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <set>
+#include "NDNSF-DistributedInference/cpp/adapters/wan/wan-loop-runner.hpp"
+
 #include <stdexcept>
 #include <sstream>
 #include <unistd.h>
@@ -28,9 +30,14 @@ namespace ndnsf::di {
 void
 registerMaintainedNativeProviderBackends(RegistryNativeModelRunnerFactory& factory,
   std::shared_ptr<OnnxRuntimeSessionCache> sessionCache,
-  std::shared_ptr<OnnxKvStateObserver> stateObserver)
+  std::shared_ptr<OnnxKvStateObserver> stateObserver,
+  std::string wanDenoiseLoop)
 {
-  registerOnnxRuntimeBackend(factory, std::move(sessionCache), std::move(stateObserver));
+  registerOnnxRuntimeBackend(factory, std::move(sessionCache), std::move(stateObserver),
+    [loop = std::move(wanDenoiseLoop)] (const NativeModelRunnerSpec& spec,
+                                       std::shared_ptr<NativeModelRunner> runner) {
+      return wan::decorateWanDenoiseLoop(spec, std::move(runner), loop);
+    });
   factory.registerBackend("native-yolo-postprocess", makeNativeYoloMergeRunner);
   qwen::registerQwenTensorBackend(factory);
   deepseek::registerGgufProcessBackend(factory);

@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/Conversation.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeBoundedTime.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCheckpointExport.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeInferenceClient.hpp"
@@ -110,7 +111,7 @@ std::uint64_t configuredRetentionDeadlineFromPackage(const PreparedModelPackage&
   if (!hasDuration)
     return milliseconds;
   const auto now = nowMs();
-  if (milliseconds > 3600000 || milliseconds > std::numeric_limits<std::uint64_t>::max() - now)
+  if (milliseconds > nativeMaxGrantTtlMs() || milliseconds > std::numeric_limits<std::uint64_t>::max() - now)
     throw std::invalid_argument("conversation retention_duration_ms exceeds one hour or clock range");
   return now + milliseconds;
 }

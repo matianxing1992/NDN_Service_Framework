@@ -332,7 +332,10 @@ registerOnnxRuntimeBackend(
 void
 registerOnnxRuntimeBackend(RegistryNativeModelRunnerFactory& factory,
                            std::shared_ptr<OnnxRuntimeSessionCache> sessionCache,
-                           std::shared_ptr<OnnxKvStateObserver> stateObserver);
+                           std::shared_ptr<OnnxKvStateObserver> stateObserver,
+                           std::function<std::shared_ptr<NativeModelRunner>(
+                             const NativeModelRunnerSpec&,
+                             std::shared_ptr<NativeModelRunner>)> decorate = {});
 
 } // namespace ndnsf::di
 

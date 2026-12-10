@@ -69,8 +69,9 @@ lowerProjection(const onnx::ModelProto& source, const WanInitializerAccess& mate
         result = &initializer;
       }
     }
-    if (result == nullptr || result->data_type() != onnx::TensorProto::FLOAT) {
-      throw std::invalid_argument("Wan FFN parameter must be a FP32 initializer");
+    if (result == nullptr || (result->data_type() != onnx::TensorProto::FLOAT &&
+                              result->data_type() != onnx::TensorProto::INT8)) {
+      throw std::invalid_argument("Wan FFN parameter must be an FP32 or INT8 initializer");
     }
     return *result;
   };
@@ -78,6 +79,9 @@ lowerProjection(const onnx::ModelProto& source, const WanInitializerAccess& mate
   const auto& expansionBias = parameter(1);
   const auto& contraction = parameter(3);
   const auto& contractionBias = parameter(4);
+  if (expansionBias.data_type() != onnx::TensorProto::FLOAT ||
+      contractionBias.data_type() != onnx::TensorProto::FLOAT)
+    throw std::invalid_argument("Wan FFN bias must remain FP32");
   if (expansion.dims_size() != 2 || contraction.dims_size() != 2 ||
       expansionBias.dims_size() != 1 || contractionBias.dims_size() != 1 ||
       expansion.dims(0) <= 0 || expansion.dims(1) < 2 ||

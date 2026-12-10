@@ -26,7 +26,7 @@ def float32(value):
 
 
 def make_request(args):
-    recipe = json.loads(RECIPE.read_bytes())
+    recipe = json.loads((args.recipe or RECIPE).read_bytes())
     root = args.asset_root.resolve(strict=True)
     if args.frames <= 0 or args.frames % 4 != 1:
         raise ValueError('frames must be positive and 4n+1')
@@ -95,7 +95,7 @@ def make_request(args):
     committed_shards = {name: {key: row[key] for key in ('bytes', 'digest')}
                         for name, row in shards.items()}
     committed_index = None if index is None else {key: index[key] for key in ('bytes', 'digest')}
-    binding = dict(recipe=digest(RECIPE.read_bytes()), component=component, geometry=geometry,
+    binding = dict(recipe=digest((args.recipe or RECIPE).read_bytes()), component=component, geometry=geometry,
                    shards=committed_shards, index=committed_index)
     content = digest(binding)
     checkout = Path(__file__).resolve().parents[1]
@@ -117,13 +117,15 @@ def make_request(args):
     preparation = digest(preparation_input)
     adapter = dict(name='wan', version='1', abi='wan-onnx-source-v1',
                    state_digest=source_identity, model_formats=['onnx'], tasks=['video-generation'],
-                   backends=['onnxruntime'], precisions=['fp32'], graph_inspectable=True,
+                   backends=['onnxruntime', 'onnxruntime-cuda'], precisions=['fp32'], graph_inspectable=True,
                    splittable=True, deterministic_analysis=True)
     for field in ('input', 'options', 'result', 'graph', 'split', 'state'):
         adapter[field + '_schema_digest'] = digest(['wan-native-v1', field, source_identity])
     model = dict(model_name='Wan2.2-TI2V-5B/' + component, content_digest=content,
                  semantics_digest=digest(binding), graph_digest=content, model_format='onnx',
                  precision='fp32', source_revision=recipe['revision'], adapter=adapter)
+    if args.quantization != 'none':
+        model['quantization_subtype'] = args.quantization
     resources = {role: dict(backends=['onnxruntime'], weight_bytes=32 << 30,
                            workspace_bytes=32 << 30, kv_bytes=0, activation_bytes=2 << 30,
                            transient_bytes=4 << 30, safety_margin=1.0)
@@ -136,8 +138,8 @@ def make_request(args):
         for role, budget in configured.items():
             if not isinstance(budget, dict) or set(budget) != set(resources[role]):
                 raise ValueError('resource budget fields are incomplete for ' + role)
-            if budget['backends'] != ['onnxruntime']:
-                raise ValueError('resource budget backend must be onnxruntime')
+            if budget['backends'] not in (['onnxruntime'], ['onnxruntime-cuda']):
+                raise ValueError('resource budget backend must be onnxruntime or onnxruntime-cuda')
             for field in ('weight_bytes', 'workspace_bytes', 'kv_bytes',
                           'activation_bytes', 'transient_bytes'):
                 value = budget[field]
@@ -156,7 +158,8 @@ def make_request(args):
                                model_manifest_digest=digest(['manifest', preparation])),
                    recipe=dict(artifact_profile_digest=digest(['fp32', source_identity]),
                                assembler_descriptor_digest=source_identity,
-                               backend_abi='onnxruntime-cpu-v1', precision='fp32', quantization='none',
+                               backend_abi='onnxruntime-cpu-v1', precision='fp32',
+                               quantization=args.quantization,
                                layout='native', padding='right', protection_epoch=args.epoch,
                                max_source_bytes=64 << 30, max_assembled_bytes=64 << 30,
                                max_nodes=1048576),
@@ -164,6 +167,10 @@ def make_request(args):
                    input_format='OPAQUE', max_payload_bytes=512 << 20,
                    splitter=dict(kind='ONNX_SOURCE', service_name=args.service,
                                  resources_by_role=resources))
+    if args.denoise_steps > 1:
+        catalog['denoise_steps'] = args.denoise_steps
+    if args.denoise_loop:
+        catalog['denoise_loop'] = True
     request = dict(schema='ndnsf-di-wan-checkpoint-preparation-v1', component=component,
                    stages=stages, shards=shards, geometry=geometry, catalog=catalog,
                    max_exact_bundle_bytes=MAX_EXACT_BUNDLE_BYTES, timeout_ms=86400000)
@@ -182,6 +189,11 @@ def make_request(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--denoise-loop', action='store_true',
+                        help='expose both CFG contexts so one request runs the whole schedule')
+    parser.add_argument('--denoise-steps', type=int, default=0,
+                        help='chain this many denoise subgraph calls into one request')
+    parser.add_argument('--recipe', type=Path, help='explicit Wan metadata recipe')
     parser.add_argument('--asset-root', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--component', choices=COMPONENTS, required=True)
@@ -201,6 +213,8 @@ def main():
     parser.add_argument('--requester-prefix', required=True)
     parser.add_argument('--service', required=True)
     parser.add_argument('--epoch', default='epoch-1')
+    parser.add_argument('--quantization', choices=('none', 'weight_only_int8'), default='none',
+                        help='weight representation of the prepared checkpoint shards')
     parser.add_argument('--resources-by-role', type=Path,
                         help='JSON resource budgets covering exactly this component and layout')
     args = parser.parse_args()

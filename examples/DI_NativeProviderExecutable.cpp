@@ -226,6 +226,10 @@ struct Options
   int artifactCacheEntries = 8;
   int runnerCacheEntries = 8;
   std::string cacheCompatibilitySourceDir;
+  // Sealed WAN denoise loop for the DiT role. It is part of the deployment
+  // configuration, so a sampled run is reproducible from its configuration
+  // identity rather than an operator environment variable.
+  std::string wanDenoiseLoop;
   // Deployment-local standalone tokenizer.  It is deliberately configured
   // outside the Selection wire contract and bound to the authenticated
   // tokenizer digest only after Selection.
@@ -1009,6 +1013,9 @@ parseArgs(int argc, char** argv)
     else if (arg == "--cuda-gpu-mem-limit-mb") {
       options.cudaGpuMemLimitMb = readValue();
     }
+    else if (arg == "--wan-denoise-loop") {
+      options.wanDenoiseLoop = readValue();
+    }
     else if (arg == "--offer-backend") {
       options.offerBackend = readValue();
     }
@@ -1604,7 +1611,8 @@ main(int argc, char** argv)
         options.providerName, options.captureCompleteKvState, options.captureLogitsOutput,
         captureMaxRequestBytes);
     }
-    registerMaintainedNativeProviderBackends(*factory, sessionCache, stateProbe);
+    registerMaintainedNativeProviderBackends(*factory, sessionCache, stateProbe,
+                                             options.wanDenoiseLoop);
     if (options.wiringCheckOnly || options.tracerDeterministicRunner) {
       factory->registerBackend(
         "onnxruntime",

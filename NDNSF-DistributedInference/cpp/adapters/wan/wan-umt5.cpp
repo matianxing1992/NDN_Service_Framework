@@ -96,18 +96,38 @@ emit(onnx::GraphProto& graph, const char* op, const std::string& output,
   return *node;
 }
 
+std::uint64_t
+offsetOf(const onnx::TensorProto& tensor)
+{
+  for (const auto& field : tensor.external_data())
+    if (field.key() == "offset")
+      return std::stoull(field.value());
+  throw std::invalid_argument("Wan UMT5 tensor has no external offset");
+}
+
 struct ParameterAccess
 {
   const NativeOnnxExternalReader& external;
   const WanCheckpoint* checkpoint = nullptr;
   WanCheckpointSidecar* sidecar = nullptr;
+  mutable std::map<std::uint64_t, onnx::TensorProto> scales;
 
   onnx::TensorProto
   slice(const onnx::TensorProto& tensor, int axis, std::uint64_t begin, std::uint64_t end) const
   {
-    if (checkpoint)
-      return sidecar->addSlice(*checkpoint, tensor.name(), axis, begin, end);
-    return sliceNativeOnnxFloatInitializer(tensor, axis, begin, end, external);
+    if (!checkpoint)
+      return sliceNativeOnnxFloatInitializer(tensor, axis, begin, end, external);
+    auto result = sidecar->addSlice(*checkpoint, tensor.name(), axis, begin, end);
+    const auto weight = checkpoint->parameters().find(tensor.name());
+    if (weight != checkpoint->parameters().end() &&
+        weight->second.data_type() == onnx::TensorProto::INT8) {
+      auto scale = axis == 0
+        ? sidecar->addSlice(*checkpoint, tensor.name() + ".scale", 0, begin, end)
+        : sidecar->addSlice(*checkpoint, tensor.name() + ".scale", 0, 0,
+                            static_cast<std::uint64_t>(weight->second.dims(0)));
+      scales.emplace(offsetOf(result), std::move(scale));
+    }
+    return result;
   }
 };
 
@@ -115,8 +135,30 @@ std::string
 matMulWeight(onnx::GraphProto& graph, const std::string& stored, const ParameterAccess& weights)
 {
   if (!weights.checkpoint) return stored;
+  std::string source = stored;
+  const auto matrix = std::find_if(graph.initializer().begin(), graph.initializer().end(),
+                                   [&] (const auto& value) { return value.name() == stored; });
+  if (matrix == graph.initializer().end())
+    throw std::invalid_argument("Wan UMT5 MatMul weight is missing: " + stored);
+  if (matrix->data_type() == onnx::TensorProto::INT8) {
+    const auto found = weights.scales.find(offsetOf(*matrix));
+    if (found == weights.scales.end())
+      throw std::invalid_argument("Wan UMT5 MatMul weight has no scale slice: " + stored);
+    const auto scaleName = "ndnsf-wan-scale/" + std::to_string(offsetOf(found->second));
+    *graph.add_initializer() = found->second;
+    graph.mutable_initializer()->Mutable(graph.initializer_size() - 1)->set_name(scaleName);
+    source = stored + "/dequantized";
+    auto& dequantized = emit(graph, "DequantizeLinear", source, {stored, scaleName});
+    auto& axis = *dequantized.add_attribute();
+    axis.set_name("axis");
+    axis.set_type(onnx::AttributeProto::INT);
+    axis.set_i(found->second.dims(0) == matrix->dims(1) ? 1 : 0);
+  }
+  else if (matrix->data_type() != onnx::TensorProto::FLOAT) {
+    throw std::invalid_argument("Wan UMT5 MatMul weight has an unsupported dtype: " + stored);
+  }
   const auto value = stored + "/transpose";
-  auto* perm = emit(graph, "Transpose", value, {stored}).add_attribute();
+  auto* perm = emit(graph, "Transpose", value, {source}).add_attribute();
   perm->set_name("perm");
   perm->set_type(onnx::AttributeProto::INTS);
   perm->add_ints(1);
@@ -219,7 +261,8 @@ lowerUmt5FeedForwardImpl(std::int64_t tokens, const onnx::TensorProto& gate,
                      const ParameterAccess& parameters)
 {
   for (const auto* weight : {&gate, &expansion, &contraction}) {
-    if (weight->data_type() != onnx::TensorProto::FLOAT || weight->dims_size() != 2 ||
+    if ((weight->data_type() != onnx::TensorProto::FLOAT &&
+         weight->data_type() != onnx::TensorProto::INT8) || weight->dims_size() != 2 ||
         weight->dims(0) <= 0 || weight->dims(1) <= 0)
       throw std::invalid_argument("invalid UMT5 feed-forward matrix");
   }
@@ -278,12 +321,16 @@ lowerUmt5AttentionImpl(std::int64_t tokens, const Umt5AttentionParameters& param
                    std::uint64_t scoreBytes, const ParameterAccess& weights)
 {
   const auto& [query, key, value, output, relativeBias] = parameters;
-  for (const auto* weight : {&query, &key, &value, &output, &relativeBias}) {
-    if (weight->data_type() != onnx::TensorProto::FLOAT || weight->dims_size() != 2 ||
+  for (const auto* weight : {&query, &key, &value, &output}) {
+    if ((weight->data_type() != onnx::TensorProto::FLOAT &&
+         weight->data_type() != onnx::TensorProto::INT8) || weight->dims_size() != 2 ||
         weight->dims(0) <= 0 || weight->dims(1) <= 0) {
       throw std::invalid_argument("invalid UMT5 attention initializer");
     }
   }
+  if (relativeBias.data_type() != onnx::TensorProto::FLOAT ||
+      relativeBias.dims_size() != 2 || relativeBias.dims(0) <= 0 || relativeBias.dims(1) <= 0)
+    throw std::invalid_argument("invalid UMT5 relative bias initializer");
   const int inputAxis = weights.checkpoint ? 1 : 0;
   const int outputAxis = 1 - inputAxis;
   const auto hidden = query.dims(inputAxis);

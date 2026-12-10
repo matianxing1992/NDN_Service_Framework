@@ -5,6 +5,7 @@
 
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -77,6 +78,7 @@ private:
   NativeInspectedModel m_model;
   NativeRoleRecipeProfile m_profile;
   NativeOnnxGraphInspection m_sourceGraph;
+  std::shared_ptr<const NativeJson> m_graphMetadata;
   NodeMap m_mapping;
 };
 
