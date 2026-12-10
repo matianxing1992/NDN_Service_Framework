@@ -571,11 +571,18 @@ approval again or hide an exception in a special-case branch.
   For other work, commit only when requested. Push still requires an explicit
   user instruction.
 - Keep an active goal running while builds or jobs run, resources are queued,
-  or a failed check can still be diagnosed or repaired. Intermediate success
-  does not complete the goal. Use blocked only for a repeated actual impasse
-  with no meaningful next action; report the concrete condition. If the host
-  goal state cannot be resumed through available tools, explain that limitation
-  without claiming it was restored, and continue authorized work in the turn.
+  or a failed check can still be diagnosed or repaired. Missing in-scope code,
+  tests, generated configuration or recoverable local setup are work items.
+  A downstream task awaiting an earlier task is a dependency. Resume at the
+  first unchecked action in the current task. Narrow a large implementation
+  gap to a production entry point and one observable check and execute it within
+  the existing authorization. Intermediate success does not complete the goal.
+  Use blocked only for the same concrete condition across the required
+  consecutive rounds after recovery attempts leave no meaningful next action.
+  After resumption, recheck the condition against current source and results.
+  A prior blocked reason or the goal's cumulative round count does not establish
+  a new impasse. If available tools cannot resume the host goal, report that
+  limitation and continue authorized work in the turn.
 - Before reporting a DSH context shortage, verify the latest usage and effective
   context limit for the active agent's session and model. Check whether the
   displayed percentage means used or remaining, and account for the next step's
