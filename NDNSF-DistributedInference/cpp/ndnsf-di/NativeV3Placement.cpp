@@ -609,6 +609,9 @@ NativeRolePlacementProposalV3 NativePreSplitFirstPlacement::proposeRolesImpl(
   std::set<std::string> used;
   std::set<std::pair<std::string, std::string>> usedDevices;
   std::map<std::pair<std::string, std::string>, std::uint64_t> reservedMemory;
+  // Spec 236 D2: roles that share one Provider must fit its advertised host
+  // budget together, not one at a time. Unknown budgets stay compatible.
+  std::map<std::string, std::uint64_t> admittedHostBytes;
   for (auto role : ordered) {
     if (control) control->requireActive();
     const auto key = ranks.at(role.role).size() == 1 ? role.role : role.role + "#" + std::to_string(role.rank);
@@ -651,6 +654,18 @@ NativeRolePlacementProposalV3 NativePreSplitFirstPlacement::proposeRolesImpl(
           }))
         continue;
       const auto v4Offer = v4OfferByProvider.find(offer.provider);
+      const auto advertisedHost = v4Offer == v4OfferByProvider.end()
+        ? std::optional<std::uint64_t>{}
+        : detail::advertisedHostMemoryBytes(*v4Offer->second);
+      const auto roleHost = detail::roleHostMemoryBytes(role.maxSourceBytes,
+                                                       role.maxAssembledBytes);
+      if (advertisedHost && roleHost) {
+        const auto already = admittedHostBytes.find(offer.provider);
+        const auto used = already == admittedHostBytes.end() ? 0 : already->second;
+        if (used > std::numeric_limits<std::uint64_t>::max() - *roleHost ||
+            used + *roleHost > *advertisedHost)
+          continue;
+      }
       const auto eligible = feasibleChoices(role, offer, context.requiredExecutionCapabilities,
         nowMs, control,
         v4Offer == v4OfferByProvider.end() ? nullptr : v4Offer->second);
@@ -678,6 +693,9 @@ NativeRolePlacementProposalV3 NativePreSplitFirstPlacement::proposeRolesImpl(
     if (!result.providerByRole.emplace(key, provider).second)
       throw std::invalid_argument("ambiguous V3 role assignment key");
     used.insert(provider);
+    if (const auto charged = detail::roleHostMemoryBytes(role.maxSourceBytes,
+                                                        role.maxAssembledBytes))
+      admittedHostBytes[provider] += *charged;
     role.selectedRole = key;
     role.backend = std::get<10>(choice);
     role.deviceSet = device == "cpu" ? std::vector<std::string>{} : std::vector<std::string>{device};
