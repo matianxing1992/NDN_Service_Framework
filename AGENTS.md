@@ -99,6 +99,37 @@ UI, and preparing or orchestrating experiments. Python must not be the sole
 owner of a production protocol, authorization, planning, placement, task or
 artifact lifecycle, tracking decision, or Repo storage/repair algorithm.
 
+### NDNSF-DI deployment and request contract
+
+- A Provider can start independently with its identity, service permissions,
+  supported backends, and assigned GPU, host memory, CPU cores, network
+  capacity and disk quota. It publishes fresh capability and resource facts
+  through the existing Request/ACK exchange. Account for effective job or
+  container limits and current reservations. Treat link estimates and cache
+  residency as observations with a source and freshness bound. The Requester
+  chooses a compatible model partition and placement from available Providers
+  it is authorized to use. A deployment may pin a placement for a particular
+  run. General deployment must support selecting a feasible layout without
+  hard-coding host names and rank assignments.
+- Generic Providers accept compatible roles within their local policy and
+  resource budget. They need no workload-specific model shard or rank at
+  startup. After validating the Selection, a selected Provider reserves its
+  resources, resolves the admitted immutable material identity from a local
+  cache or Repo, and prepares only its assigned role. Cache residency may
+  improve placement. A compatible cache miss can be provisioned through the
+  normal material path when the role and budget allow it. Reject unsupported
+  operators, missing material and insufficient resources explicitly. Release
+  reservations on completion, cancellation or failure.
+- One application API request owns one complete inference result, such as an
+  entire answer or a generated video. Prefill, token generation, denoising and
+  tensor exchange may use bounded internal steps or child requests. The caller
+  uses a stable operation handle or ID to query progress, wait for the result
+  and cancel. Progress describes the actual phase and completed work, includes
+  a total when known, and reports terminal state and failure. Streaming may
+  expose tokens and progress within the same operation. The caller need not
+  submit a request for each token or drive an internal loop. A later user turn
+  can open a new request using explicitly retained conversation state.
+
 Use these source entry points, then trace the affected callers and consumers:
 
 | Responsibility | Source entry points |
