@@ -199,6 +199,14 @@ struct NativeCandidateCostObservation
   bool complete = false;
 };
 
+/** Whether the comparison already proved this candidate more expensive.
+ *
+ * Only candidates enumerated before the winner are blocked: a later candidate
+ * stays reachable so a winner that fails its own full validation still falls
+ * back in enumeration order. */
+bool nativeCandidateBlockedByWinner(const std::optional<std::size_t>& winner,
+                                    std::size_t candidateIndex);
+
 /** Comparable cost of one candidate, read from its recorded placement decision.
  *
  * Only a DETERMINED decision with a numeric `score_ms` is comparable; anything

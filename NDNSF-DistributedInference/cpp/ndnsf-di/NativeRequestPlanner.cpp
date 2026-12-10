@@ -1890,7 +1890,7 @@ NativePlannedRequest planNativeRequestImpl(
     // A cheaper candidate was identified in this ACK snapshot: do not seal an
     // earlier, more expensive one. Candidates after the winner stay reachable so
     // a winner that fails its own full validation still falls back in order.
-    if (comparedWinner && candidateIndex < *comparedWinner) {
+    if (nativeCandidateBlockedByWinner(comparedWinner, candidateIndex)) {
       logRuntimeEvidence("NDNSF_DI_PLAN_CANDIDATE_SKIPPED requestId=" + control.requestId +
         " candidate=" + std::to_string(candidateIndex) +
         " winner=" + std::to_string(*comparedWinner));
@@ -2715,6 +2715,13 @@ NativePlannedRequest planNativeRequestImpl(
 }
 
 } // namespace
+
+bool
+nativeCandidateBlockedByWinner(const std::optional<std::size_t>& winner,
+                               std::size_t candidateIndex)
+{
+  return winner.has_value() && candidateIndex < *winner;
+}
 
 NativeCandidateCostObservation
 nativeCandidateCostFromDecision(const NativeJson& decision)

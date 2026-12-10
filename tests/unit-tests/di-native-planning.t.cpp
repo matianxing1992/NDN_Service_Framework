@@ -4560,4 +4560,20 @@ BOOST_AUTO_TEST_CASE(CandidateCostComesOnlyFromADeterminedScore)
   BOOST_CHECK(!nativeCandidateCostFromDecision(NativeJson::array()).complete);
 }
 
+BOOST_AUTO_TEST_CASE(CandidateSkipBlocksOnlyEarlierCandidates)
+{
+  using ndnsf::di::nativeCandidateBlockedByWinner;
+  // No comparison outcome keeps every candidate reachable.
+  BOOST_CHECK(!nativeCandidateBlockedByWinner(std::nullopt, 0));
+  BOOST_CHECK(!nativeCandidateBlockedByWinner(std::nullopt, 3));
+  // The winner itself and everything after it stays reachable so the loop can
+  // fall back in enumeration order when the winner fails its own validation.
+  BOOST_CHECK(nativeCandidateBlockedByWinner(std::size_t{2}, 0));
+  BOOST_CHECK(nativeCandidateBlockedByWinner(std::size_t{2}, 1));
+  BOOST_CHECK(!nativeCandidateBlockedByWinner(std::size_t{2}, 2));
+  BOOST_CHECK(!nativeCandidateBlockedByWinner(std::size_t{2}, 3));
+  // A winner at the first position blocks nothing.
+  BOOST_CHECK(!nativeCandidateBlockedByWinner(std::size_t{0}, 0));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
