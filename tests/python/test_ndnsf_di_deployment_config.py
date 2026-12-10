@@ -5985,7 +5985,8 @@ def _role_environment(monkeypatch, args, role_id):
 
 
 @pytest.mark.parametrize('cuda', [False, True])
-def test_gguf_process_samples_exclude_unowned_pid(ops, tmp_path, monkeypatch, cuda):
+@pytest.mark.parametrize('io_available', [True, False])
+def test_gguf_process_samples_exclude_unowned_pid(ops, tmp_path, monkeypatch, cuda, io_available):
     node = importlib.import_module('_spec217_ops.node')
     processes = importlib.import_module('_spec217_ops.processes')
     env = dict(os.environ, NDNSF_DEPLOYMENT_ACTOR_ID='stage0',
@@ -5993,6 +5994,17 @@ def test_gguf_process_samples_exclude_unowned_pid(ops, tmp_path, monkeypatch, cu
     with subprocess.Popen(['/bin/sleep', '30'], env=env, start_new_session=True) as child:
         try:
             proof = processes.process_identity(child.pid)
+            io_path = Path('/proc') / str(child.pid) / 'io'
+            real_read_text = Path.read_text
+
+            def read_text(path, *args, **kwargs):
+                if path != io_path:
+                    return real_read_text(path, *args, **kwargs)
+                if not io_available:
+                    raise FileNotFoundError(path)
+                return 'read_bytes: 4096\n'
+
+            monkeypatch.setattr(Path, 'read_text', read_text)
             path = tmp_path / 'provider.jsonl'
             series = dict(file=str(path), count=0, error=None)
             if cuda:
@@ -6007,7 +6019,7 @@ def test_gguf_process_samples_exclude_unowned_pid(ops, tmp_path, monkeypatch, cu
             boot_id = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
             assert series['clockDomain'].startswith(f'linux-monotonic:{boot_id}:')
             assert 0 < first['steadyNs'] < second['steadyNs']
-            assert 0 <= first['readBytes'] <= second['readBytes']
+            assert first['readBytes'] == second['readBytes'] == (4096 if io_available else None)
             assert 0 < first['peakRssBytes'] <= second['peakRssBytes']
             if cuda:
                 assert first['gpuMemoryBytes'] == second['gpuMemoryBytes'] == {'GPU-a': 252 << 20}

@@ -4,6 +4,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-stage-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/OnnxRuntimeModelRunner.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/onnx/cuda-device-memory.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/yolo/NativeYoloMergeRunner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-io.hpp"
@@ -181,13 +182,14 @@ prepareMaintainedNativeRole(const NativeSelectionProjectionV3& projection,
           !generation.committedPrefixTokenIds.empty() || projection.conversationTurnBinding) {
         throw std::invalid_argument("DI_GGUF_STRATA_GENERATION");
       }
+      const auto geometry = whole ? GgufStrataGeometry{} : nativeGgufStrataGeometry(folder);
       auto profile = openNativeGgufStrataProfile(
         deployment.runnerOptions.at("gguf_strata_profile"), role.artifactProfileDigest,
         folder.digest, role.maxSourceBytes, requireActive);
       // The PLE table is already verified as part of the selected source.
       const auto pleOption = std::find(profile.arguments.begin(), profile.arguments.end(),
                                        "--ple-gguf");
-      if (folder.architecture != "qwen4exp" || folder.shards.size() != 2 ||
+      if (folder.architecture != "qwen4exp" ||
           pleOption == profile.arguments.end() ||
           std::next(pleOption) == profile.arguments.end() ||
           *std::next(pleOption) != "{ple}" ||
@@ -195,16 +197,28 @@ prepareMaintainedNativeRole(const NativeSelectionProjectionV3& projection,
             profile.arguments.end()) {
         throw std::invalid_argument("DI_GGUF_STRATA_PLE_BINDING");
       }
-      *std::next(pleOption) = folder.shards.back().path;
+      *std::next(pleOption) = nativeGgufFolderPlePath(folder);
       if (!whole) {
         const bool carriesLayerFlags = std::any_of(profile.arguments.begin(),
           profile.arguments.end(), [](std::string_view argument) {
             return argument == "--ndnsf-stage-begin" || argument == "--ndnsf-stage-end";
           });
-        if (folder.layerCount != GGUF_STRATA_QWEN4_LAYERS ||
-            folder.embeddingWidth != GGUF_STRATA_QWEN4_EMBEDDING ||
-            (role.layerBegin == 0) == (role.layerEnd == folder.layerCount) ||
-            carriesLayerFlags)
+        const auto matchesBoundary = [&](const auto& ports, const std::string& name,
+                                         std::uint64_t width) {
+          return nativeGgufStrataBoundaryWidth(ports, name) == width;
+        };
+        // The catalog seals this shape from the same folder facts, so a
+        // mismatch here means the independently sealed role is not the range
+        // this verified model can execute.
+        if ((role.layerBegin == 0) == (role.layerEnd == folder.layerCount) ||
+            carriesLayerFlags ||
+            (role.layerBegin != 0 &&
+             !matchesBoundary(role.expectedInputs,
+                              "h." + std::to_string(role.layerBegin), geometry.verifyWidth)) ||
+            (role.layerEnd == folder.layerCount
+               ? !matchesBoundary(role.expectedOutputs, "logits", folder.vocabSize)
+               : !matchesBoundary(role.expectedOutputs,
+                                  "h." + std::to_string(role.layerEnd), geometry.verifyWidth)))
           throw std::invalid_argument("DI_GGUF_STRATA_RANGE_BINDING");
         profile.arguments.insert(profile.arguments.end(), {"--ndnsf-stage-begin",
           std::to_string(role.layerBegin), "--ndnsf-stage-end", std::to_string(role.layerEnd)});
@@ -212,7 +226,9 @@ prepareMaintainedNativeRole(const NativeSelectionProjectionV3& projection,
       shardIdentities.insert(shardIdentities.end(), profile.files.begin(), profile.files.end());
       strataExecution.emplace(deepseek::GgufPipelineMaterials::StrataExecution{
         std::move(profile.arguments), context, static_cast<std::uint32_t>(folder.vocabSize),
-        static_cast<std::uint32_t>(generation.maxGeneratedTokens), folder.eosTokenId});
+        static_cast<std::uint32_t>(generation.maxGeneratedTokens), folder.eosTokenId,
+        static_cast<std::uint32_t>(folder.layerCount), geometry.prefillWidth,
+        geometry.verifyWidth});
     }
     shards = std::move(folder.shards);
   }
@@ -407,18 +423,8 @@ bindNativeRunnerPreparationContext(NativeModelRunnerSpec& spec,
   }
   if (const auto* limit = std::getenv("NDNSF_DI_CUDA_GPU_MEM_LIMIT_MB");
       limit != nullptr && *limit != '\0') {
-    const std::string value(limit);
-    if (value.size() > 6)
-      throw std::invalid_argument("CUDA GPU memory limit is too large");
-    long long megabytes = 0;
-    for (const auto ch : value) {
-      if (ch < '0' || ch > '9')
-        throw std::invalid_argument("invalid CUDA GPU memory limit");
-      megabytes = megabytes * 10 + (ch - '0');
-    }
-    if (megabytes <= 0 || megabytes > 65536)
-      throw std::invalid_argument("invalid CUDA GPU memory limit");
-    spec.metadata["gpuMemLimitMb"] = std::to_string(megabytes);
+    const auto bytes = parseCudaMemoryLimitBytes(limit);
+    spec.metadata["gpuMemLimitMb"] = std::to_string(bytes / (1024 * 1024));
   }
   const auto* profilePrefix = std::getenv("NDNSF_DI_ORT_PROFILE_PREFIX");
   if (!residentSession && profilePrefix != nullptr && *profilePrefix != '\0') {

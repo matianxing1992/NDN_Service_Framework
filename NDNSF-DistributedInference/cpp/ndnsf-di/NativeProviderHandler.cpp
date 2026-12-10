@@ -7,6 +7,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV4.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-io.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-admission.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/yolo/NativeYoloMergeRunner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-split.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeConversationWire.hpp"
@@ -2237,6 +2238,26 @@ validateNativePreparedRunnerSpec(
                   "postprocess_confidence_threshold"},
                  std::to_string(assembly.postprocessConfidenceThreshold))) {
       return "DI_PROVIDER_NATIVE_MERGE_METADATA_MISMATCH";
+    }
+    if (assembly.postprocessIdentity != NATIVE_YOLO_POSTPROCESS_LEGACY_IDENTITY &&
+        assembly.postprocessIdentity != NATIVE_YOLO_POSTPROCESS_ONE2ONE_IDENTITY) {
+      return "DI_PROVIDER_NATIVE_MERGE_METADATA_MISMATCH";
+    }
+    if (assembly.postprocessIdentity == NATIVE_YOLO_POSTPROCESS_ONE2ONE_IDENTITY) {
+      // Derive the admitted interleaved order from the signed role. The runner
+      // must consume that metadata rather than infer names from shapes.
+      std::string expectedInputNames;
+      try {
+        expectedInputNames = nativeCanonicalJson(NativeJson(
+          nativeYoloPostprocessInputNames(
+            assembly.postprocessIdentity, assembly.expectedInputs)));
+      }
+      catch (const std::invalid_argument&) {
+        return "DI_PROVIDER_NATIVE_MERGE_METADATA_MISMATCH";
+      }
+      if (!matches({"postprocessInputNames"}, expectedInputNames)) {
+        return "DI_PROVIDER_NATIVE_MERGE_METADATA_MISMATCH";
+      }
     }
     return std::nullopt;
   }

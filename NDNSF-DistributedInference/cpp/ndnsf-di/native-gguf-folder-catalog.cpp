@@ -3,6 +3,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalOnnxAssembler.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 
+#include <optional>
 #include <stdexcept>
 
 namespace ndnsf::di {
@@ -54,10 +55,9 @@ buildNativeGgufFolderCatalog(const NativeJson& root, NativeModelDescriptor descr
     source.at("gguf_folder").get<std::string>(), model.canonicalSourceDigest,
     control.maxSourceBytes, false, [&] { control.requireActive(); });
   model.canonicalSourceBytes = folder.sourceBytes;
-  if (strataRange && (folder.architecture != "qwen4exp" ||
-                      folder.layerCount != GGUF_STRATA_QWEN4_LAYERS ||
-                      folder.embeddingWidth != GGUF_STRATA_QWEN4_EMBEDDING))
-    throw std::invalid_argument("DI_GGUF_STRATA_RANGE_GEOMETRY");
+  std::optional<GgufStrataGeometry> strataGeometry;
+  if (strataRange)
+    strataGeometry = nativeGgufStrataGeometry(folder);
   const auto contextBudget = recipe.at("context_tokens").get<std::uint64_t>();
   if (!recipe.at("context_tokens").is_number_unsigned() || contextBudget == 0 ||
       contextBudget > folder.contextTokens)
@@ -118,7 +118,7 @@ buildNativeGgufFolderCatalog(const NativeJson& root, NativeModelDescriptor descr
       // One signed row schema serves both phases. Prefill rows use a zero
       // tail in place of the decode hand-off's pending write and injection.
       boundary.front().shape = {tokens, std::int64_t{1},
-                                 std::int64_t{GGUF_STRATA_QWEN4_VERIFY_WIDTH}};
+                                 std::int64_t{strataGeometry->verifyWidth}};
     }
     for (const auto& port : boundary) {
       graph.edges.push_back({port.name, graph.topologicalOrder[cut - 1],

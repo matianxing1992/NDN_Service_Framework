@@ -168,8 +168,9 @@ sliceProjectionInitializer(onnx::TensorProto& tensor, std::uint64_t rows, std::u
                std::uint64_t& sidecarOffset)
 {
   const bool isFloat = tensor.data_type() == onnx::TensorProto::FLOAT;
-  const std::uint64_t itemBytes = isFloat ? 4 : 1;
-  if ((!isFloat && tensor.data_type() != onnx::TensorProto::UINT8) ||
+  const bool isHalf = tensor.data_type() == onnx::TensorProto::FLOAT16;
+  const std::uint64_t itemBytes = isFloat ? 4 : isHalf ? 2 : 1;
+  if ((!isFloat && !isHalf && tensor.data_type() != onnx::TensorProto::UINT8) ||
       rows == 0 || columns == 0 ||
       rows > std::numeric_limits<std::size_t>::max() / itemBytes / columns ||
       rowBegin >= rowEnd || rowEnd > rows || columnBegin >= columnEnd || columnEnd > columns)
@@ -238,8 +239,8 @@ sliceInt4Projection(onnx::ModelProto& model, onnx::NodeProto& node,
                     const NativeOnnxExternalReader& external,
                     const NativeOnnxExternalAppender& append, std::uint64_t& sidecarOffset)
 {
-  constexpr auto block = NativeOnnxLinearProjection::BLOCK;
-  constexpr auto blob = NativeOnnxLinearProjection::BLOB_BYTES;
+  const auto block = static_cast<std::uint64_t>(layout.blockSize);
+  const auto blob = block / 2;
   const auto k = static_cast<std::uint64_t>(layout.k);
   const auto n = static_cast<std::uint64_t>(layout.n);
   if (begin >= end || end > (splitK ? k : n) ||
@@ -874,20 +875,22 @@ inspectNativeOnnxLinearProjection(const onnx::ModelProto& model, const onnx::Nod
          name != "accuracy_level") || !attrs.emplace(name, attr.i()).second)
       throw std::invalid_argument("unsupported MatMulNBits attribute");
   }
-  const NativeOnnxLinearProjection result{attrs["K"], attrs["N"], true};
-  constexpr auto block = NativeOnnxLinearProjection::BLOCK;
-  const auto blocks = result.k / block;
-  if (attrs["bits"] != 4 || attrs["block_size"] != block ||
+  const auto block = attrs["block_size"];
+  const NativeOnnxLinearProjection result{attrs["K"], attrs["N"], true, block};
+  if (attrs["bits"] != 4 || !isSupportedNativeOnnxInt4BlockSize(block) ||
       attrs["accuracy_level"] < 0 || attrs["accuracy_level"] > 4 ||
-      result.k <= 0 || result.n <= 0 || result.k % block != 0 ||
-      result.n > std::numeric_limits<std::int64_t>::max() / blocks)
-    throw std::invalid_argument("invalid block-32 MatMulNBits geometry");
+      result.k <= 0 || result.n <= 0 || result.k % block != 0)
+    throw std::invalid_argument("invalid INT4 MatMulNBits geometry");
+  const auto blocks = result.k / block;
+  if (result.n > std::numeric_limits<std::int64_t>::max() / blocks)
+    throw std::invalid_argument("invalid INT4 MatMulNBits geometry");
   const auto& weight = initializer(1);
   const auto& scales = initializer(2);
   if (weight.data_type() != onnx::TensorProto::UINT8 || weight.dims_size() != 3 ||
       weight.dims(0) != result.n || weight.dims(1) != blocks ||
-      weight.dims(2) != NativeOnnxLinearProjection::BLOB_BYTES ||
-      scales.data_type() != onnx::TensorProto::FLOAT ||
+      weight.dims(2) != block / 2 ||
+      (scales.data_type() != onnx::TensorProto::FLOAT &&
+       scales.data_type() != onnx::TensorProto::FLOAT16) ||
       !((scales.dims_size() == 1 && scales.dims(0) == result.n * blocks) ||
         (scales.dims_size() == 2 && scales.dims(0) == result.n && scales.dims(1) == blocks)))
     throw std::invalid_argument("MatMulNBits weight or scale shape differs from K/N");

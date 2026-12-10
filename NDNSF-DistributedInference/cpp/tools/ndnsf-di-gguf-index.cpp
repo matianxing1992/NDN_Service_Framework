@@ -3,6 +3,7 @@
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -125,6 +126,34 @@ inspectPipelineMaterial(const std::filesystem::path& requesterPath, const char* 
 int
 main(int argc, char** argv)
 {
+  if (argc >= 2 && std::string_view(argv[1]) == "--folder-facts") {
+    try {
+      if (argc != 5 && (argc != 6 || std::string_view(argv[5]) != "--strata-range"))
+        throw std::invalid_argument("usage: ndnsf-di-gguf-index --folder-facts DIR DIGEST MAX_BYTES "
+                                    "[--strata-range]");
+      std::uint64_t maxBytes = 0;
+      const std::string_view limit(argv[4]);
+      const auto end = limit.data() + limit.size();
+      const auto parsed = std::from_chars(limit.data(), end, maxBytes);
+      if (parsed.ec != std::errc{} || parsed.ptr != end || maxBytes == 0)
+        throw std::invalid_argument("invalid GGUF folder size bound");
+
+      const auto folder = ndnsf::di::openNativeGgufFolder(argv[2], argv[3], maxBytes, false);
+      ndnsf::di::NativeJson facts{{"sourceDigest", folder.digest},
+        {"layerCount", folder.layerCount}, {"eosTokenId", folder.eosTokenId},
+        {"contextTokens", folder.contextTokens}, {"embeddingWidth", folder.embeddingWidth},
+        {"residualStreams", folder.residualStreams},
+        {"prefillChunkTokens", ndnsf::di::NATIVE_PREFILL_CHUNK_TOKENS_V1}};
+      if (argc == 6)
+        facts["strataVerifyWidth"] = ndnsf::di::nativeGgufStrataGeometry(folder).verifyWidth;
+      std::cout << ndnsf::di::nativeCanonicalJson(facts) << '\n';
+      return 0;
+    }
+    catch (const std::exception& error) {
+      std::cerr << error.what() << '\n';
+      return 1;
+    }
+  }
   if (argc >= 3 && std::string(argv[1]) == "--roles") {
     std::vector<std::filesystem::path> shards;
     shards.reserve(static_cast<std::size_t>(argc - 2));
@@ -287,7 +316,8 @@ main(int argc, char** argv)
     }
   }
   if (argc < 2 || std::string(argv[1]).rfind("--", 0) == 0) {
-    std::cerr << "usage: ndnsf-di-gguf-index SHARD... | --roles SHARD... | "
+    std::cerr << "usage: ndnsf-di-gguf-index SHARD... | "
+                 "--folder-facts DIR DIGEST MAX_BYTES [--strata-range] | --roles SHARD... | "
                  "--roles-from-index INDEX [PIN] | --verify INDEX [ROLE_INDEX] | "
                  "--verify-pinned INDEX ROLE_INDEX DIGEST SHARD_DIRECTORY [MATERIAL_ROLE ...] | "
                  "--pipeline-material REQUESTER_CONFIG [ROLE STAGED_SHARD_DIRECTORY] | "

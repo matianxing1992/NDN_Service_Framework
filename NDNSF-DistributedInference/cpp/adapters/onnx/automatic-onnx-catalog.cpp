@@ -7,6 +7,16 @@
 namespace ndnsf::di {
 
 NativeJson
+automaticOnnxExternalFilesJson(const std::vector<AutomaticOnnxSourceFile>& files)
+{
+  auto inventory = NativeJson::array();
+  for (const auto& file : files)
+    inventory.push_back({{"location", file.location}, {"bytes", file.bytes},
+                         {"digest", file.digest}});
+  return inventory;
+}
+
+NativeJson
 automaticOnnxCatalogJson(const AutomaticOnnxModel& model,
                          const AutomaticOnnxCatalogSpec& spec,
                          const NativeAssemblyControl& control)
@@ -27,8 +37,15 @@ automaticOnnxCatalogJson(const AutomaticOnnxModel& model,
       std::uint64_t(model.opened.source.modelBytes.size())},
     {"model_manifest_digest", spec.modelManifestDigest},
     {"canonical_graph_digest", model.inspection.canonicalIdentity.graphDigest}};
-  if (!spec.initializerFile.empty()) {
-    if (spec.initializerDigest.empty() || model.opened.externalFiles.size() > 1)
+  if (!model.opened.externalFiles.empty() && spec.initializerFile.empty()) {
+    catalog["source"]["initializer_files"] = automaticOnnxExternalFilesJson(model.opened.externalFiles);
+    catalog["source"]["initializer_digest"] = spec.initializerDigest.empty()
+      ? nativeCanonicalInitializerDigest(model.opened.source, control) : spec.initializerDigest;
+  }
+  else if (!spec.initializerFile.empty()) {
+    if (model.opened.externalFiles.size() > 1)
+      throw std::invalid_argument("automatic multi-file initializer identity is incomplete");
+    if (spec.initializerDigest.empty())
       throw std::invalid_argument("automatic catalog external initializer has no digest");
     catalog["source"]["initializer_file"] = spec.initializerFile;
     catalog["source"]["initializer_digest"] = spec.initializerDigest;
@@ -52,7 +69,7 @@ automaticOnnxCatalogJson(const AutomaticOnnxModel& model,
     {"max_nodes", spec.maxNodes}};
   catalog["publication"] = {{"artifact_root", "/ndnsf/di/automatic/artifacts"}};
   catalog["input_format"] = "JSON";
-  catalog["max_payload_bytes"] = std::uint64_t{64};
+  catalog["max_payload_bytes"] = spec.maxPayloadBytes;
   catalog["splitter"] = {{"kind", "AUTOMATIC"}};
   return catalog;
 }

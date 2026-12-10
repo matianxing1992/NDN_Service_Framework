@@ -36,6 +36,7 @@
 #include <future>
 #include <thread>
 #include <algorithm>
+#include <array>
 #include <filesystem>
 #include <unistd.h>
 #include <limits>
@@ -3269,6 +3270,122 @@ BOOST_AUTO_TEST_CASE(CanonicalRoleProducerMapsSemanticNodesToActualOnnxSource)
       {{"layer-00", {0}}, {"layer-0", {1}}});
     BOOST_CHECK_THROW(aliasesOwner.prepare(aliases, aliasesCandidate, input.control), std::invalid_argument);
   }
+}
+
+NativeSelectionRoleV3 one2OneMergeRole(
+  const CanonicalPublisherInput& input,
+  const std::array<std::string, 6>& names)
+{
+  auto merge = input.roles.front();
+  merge.role = merge.selectedRole = "/Merge";
+  merge.roleKind = "COMPONENT_SET";
+  merge.layerBegin = merge.layerEnd = 0;
+  merge.nodeIndices = {1};
+  merge.mergeKind = "NATIVE_POSTPROCESS";
+  merge.postprocessIdentity = NATIVE_YOLO_POSTPROCESS_ONE2ONE_IDENTITY;
+  merge.postprocessOutputName = "predictions";
+  merge.postprocessConfidenceThreshold = .001;
+  merge.postprocessSort = "confidence-desc,class-asc,xyxy-asc";
+  merge.expectedInputs = {
+    {names[0], "float32", {"1", "4", "4", "8"}},
+    {names[1], "float32", {"1", "4", "4", "8"}},
+    {names[2], "float32", {"1", "4", "2", "4"}},
+    {names[3], "float32", {"1", "4", "2", "4"}},
+    {names[4], "float32", {"1", "4", "1", "2"}},
+    {names[5], "float32", {"1", "4", "1", "2"}},
+  };
+  merge.expectedOutputs = {{"predictions", "float32",
+    {std::int64_t(1), std::int64_t(300), std::int64_t(6)}}};
+  merge.artifactDigest = nativePlanningDigest("native-merge-fragment");
+  merge.recipeDigest = nativePlanningDigest("native-merge-candidate-recipe");
+  merge.canonicalInitializerDigest.clear();
+  merge.assemblerDescriptorDigest.clear();
+  merge.backendAbi.clear();
+  merge.precision.clear();
+  merge.quantization.clear();
+  merge.layout.clear();
+  merge.padding.clear();
+  merge.maxSourceBytes = merge.maxAssembledBytes = merge.maxNodes = 0;
+  return merge;
+}
+
+BOOST_AUTO_TEST_CASE(NativeMergeOne2OneAdmissionBindsCandidateInputOrder)
+{
+  const std::array<std::string, 6> names{
+    "/toy/box-8", "/toy/score-8",
+    "/toy/box-16", "/toy/score-16",
+    "/toy/box-32", "/toy/score-32"};
+  CanonicalPublisherInput input(false);
+  const auto merge = one2OneMergeRole(input, names);
+  auto roles = input.roles;
+  roles.insert(roles.begin(), merge);
+
+  auto candidate = input.candidate;
+  candidate.executionPlan.roles.insert(
+    candidate.executionPlan.roles.begin(), merge.role);
+  candidate.nodeRoles["n1"] = merge.role;
+  candidate.artifactsByRole[merge.role] = {merge.artifactDigest};
+  candidate.rankArtifactDigestsByRole[merge.role] = {merge.artifactDigest};
+  candidate.fragmentsByRole[merge.role] = merge.artifactDigest;
+  candidate.tensorDegreesByRole[merge.role] = 1;
+  candidate.requirementsByRole[merge.role] =
+    {{"onnxruntime"}, 16, 0, 0, 0, 0, 1.0};
+  candidate.inputIngressRole = "/role";
+  candidate.resultEgressRole = merge.role;
+  candidate.mergeKind = merge.mergeKind;
+  candidate.postprocessingJson = nativeCanonicalJson(NativeJson{
+    {"identity", merge.postprocessIdentity},
+    {"outputName", merge.postprocessOutputName},
+    {"confidenceThreshold", merge.postprocessConfidenceThreshold},
+    {"sort", merge.postprocessSort},
+    {"inputNames", std::vector<std::string>(names.begin(), names.end())}});
+  candidate.candidateDigest = candidate.computedDigest();
+
+  BOOST_CHECK_NO_THROW(
+    NativeRequestPreparation::validateRoles(input.model, candidate, roles));
+
+  auto reorderedRoles = roles;
+  std::swap(reorderedRoles.front().expectedInputs[0],
+            reorderedRoles.front().expectedInputs[1]);
+  BOOST_CHECK_EXCEPTION(
+    NativeRequestPreparation::validateRoles(input.model, candidate, reorderedRoles),
+    std::runtime_error, [] (const auto& error) {
+      return std::string(error.what()) == "DI_NATIVE_ROLE_BINDING_MISMATCH";
+    });
+
+  auto swapped = candidate;
+  auto postprocessing = nativeParseJson(swapped.postprocessingJson);
+  std::swap(postprocessing["inputNames"][0], postprocessing["inputNames"][1]);
+  swapped.postprocessingJson = nativeCanonicalJson(postprocessing);
+  swapped.candidateDigest = swapped.computedDigest();
+  BOOST_CHECK_NE(candidate.candidateDigest, swapped.candidateDigest);
+  BOOST_CHECK_EXCEPTION(
+    NativeRequestPreparation::validateRoles(input.model, swapped, roles),
+    std::runtime_error, [] (const auto& error) {
+      return std::string(error.what()) == "DI_NATIVE_ROLE_BINDING_MISMATCH";
+    });
+
+  auto duplicate = candidate;
+  postprocessing = nativeParseJson(duplicate.postprocessingJson);
+  postprocessing["inputNames"][1] = postprocessing["inputNames"][0];
+  duplicate.postprocessingJson = nativeCanonicalJson(postprocessing);
+  duplicate.candidateDigest = duplicate.computedDigest();
+  BOOST_CHECK_EXCEPTION(
+    NativeRequestPreparation::validateRoles(input.model, duplicate, roles),
+    std::runtime_error, [] (const auto& error) {
+      return std::string(error.what()) == "DI_NATIVE_ROLE_BINDING_MISMATCH";
+    });
+
+  auto missing = candidate;
+  postprocessing = nativeParseJson(missing.postprocessingJson);
+  postprocessing.erase("inputNames");
+  missing.postprocessingJson = nativeCanonicalJson(postprocessing);
+  missing.candidateDigest = missing.computedDigest();
+  BOOST_CHECK_EXCEPTION(
+    NativeRequestPreparation::validateRoles(input.model, missing, roles),
+    std::runtime_error, [] (const auto& error) {
+      return std::string(error.what()) == "DI_NATIVE_ROLE_BINDING_MISMATCH";
+    });
 }
 
 BOOST_AUTO_TEST_CASE(NativeMergePublishesAndSealsWithoutOnnxRecipe)

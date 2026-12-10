@@ -510,20 +510,44 @@ probeOfficialVaeConv(const onnx::ModelProto& model, std::uint64_t initializerByt
 }
 
 std::shared_ptr<const NativeCanonicalByteRangeSource>
-writeFixtureSafeTensors(const std::filesystem::path& file, const std::string& header,
-                        const std::vector<float>& payload, const NativeAssemblyControl& control)
+writeFixtureSafeTensorsBytes(const std::filesystem::path& file, const std::string& header,
+                             const std::vector<std::uint8_t>& payload,
+                             const NativeAssemblyControl& control)
 {
   std::string wire(8, '\0');
   for (std::size_t i = 0; i < wire.size(); ++i)
     wire[i] = static_cast<char>((static_cast<std::uint64_t>(header.size()) >> (8 * i)) & 0xff);
   wire += header;
-  wire.append(reinterpret_cast<const char*>(payload.data()), payload.size() * sizeof(float));
+  if (!payload.empty())
+    wire.append(reinterpret_cast<const char*>(payload.data()), payload.size());
   std::ofstream out(file, std::ios::binary);
   out << wire;
   out.close();
   BOOST_REQUIRE(out.good());
   return openNativeCanonicalInitializerFile(file.string(), wire.size(),
                                             nativePlanningDigest(wire), control);
+}
+
+std::shared_ptr<const NativeCanonicalByteRangeSource>
+writeFixtureSafeTensors(const std::filesystem::path& file, const std::string& header,
+                        const std::vector<float>& payload, const NativeAssemblyControl& control)
+{
+  std::vector<std::uint8_t> bytes(payload.size() * sizeof(float));
+  if (!bytes.empty())
+    std::memcpy(bytes.data(), payload.data(), bytes.size());
+  return writeFixtureSafeTensorsBytes(file, header, bytes, control);
+}
+
+std::vector<std::uint8_t>
+littleEndianHalves(const std::vector<std::uint16_t>& values)
+{
+  std::vector<std::uint8_t> bytes;
+  bytes.reserve(values.size() * 2);
+  for (const auto value : values) {
+    bytes.push_back(static_cast<std::uint8_t>(value & 0xff));
+    bytes.push_back(static_cast<std::uint8_t>(value >> 8));
+  }
+  return bytes;
 }
 
 NativeJson
@@ -1952,6 +1976,10 @@ BOOST_AUTO_TEST_CASE(SafeTensorsCheckpointBindsDisjointWanPatchRanks)
                           const std::vector<float>& payload) {
     return writeFixtureSafeTensors(directory / shard, header, payload, control);
   };
+  const auto writeBytes = [&] (const std::string& shard, const std::string& header,
+                               const std::vector<std::uint8_t>& payload) {
+    return writeFixtureSafeTensorsBytes(directory / shard, header, payload, control);
+  };
   const auto weight = write("weights.safetensors", R"({
     "patch_embedding.weight":{"dtype":"F32","shape":[2,2,1,2,2],"data_offsets":[0,64]}})",
     {1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 3, 0, 0, 0, 0, -1});
@@ -1976,17 +2004,125 @@ BOOST_AUTO_TEST_CASE(SafeTensorsCheckpointBindsDisjointWanPatchRanks)
   BOOST_CHECK_THROW(WanCheckpoint(shards, R"({"metadata":{"total_size":71},"weight_map":{
     "patch_embedding.weight":"weights.safetensors","patch_embedding.bias":"bias.safetensors"}})"),
     std::invalid_argument);
-  const auto bfloat = write("bfloat.safetensors", R"({
-    "bad":{"dtype":"BF16","shape":[1],"data_offsets":[0,4]}})", {1});
+  // Half tensors are admitted as virtual FP32 sources. 1.0f is 0x3F80 in
+  // BF16 and 0x3C00 in F16, so both widen to the exact FP32 bit pattern.
+  const auto bfloat = writeBytes("bfloat.safetensors", R"({
+    "bad":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}})",
+    littleEndianHalves({0x3F80}));
+  const WanCheckpoint bfloatCheckpoint({{"bfloat.safetensors", bfloat}});
+  const auto& bfloatTensor = bfloatCheckpoint.parameters().at("bad");
+  BOOST_CHECK_EQUAL(bfloatTensor.data_type(), onnx::TensorProto::FLOAT);
+  const auto bfloatOffset = std::stoull(bfloatTensor.external_data(1).value());
+  BOOST_CHECK_EQUAL(std::stoull(bfloatTensor.external_data(2).value()), 4);
+  const auto widened = bfloatCheckpoint.reader()("bfloat.safetensors", bfloatOffset, 4);
+  const std::array<std::uint8_t, 4> oneFloat{0x00, 0x00, 0x80, 0x3F};
+  BOOST_CHECK(std::memcmp(widened.data(), oneFloat.data(), oneFloat.size()) == 0);
+
+  // F16 widening preserves subnormals, signed zero, infinities, and NaN payloads.
+  const auto halfBits = writeBytes("half-bits.safetensors", R"({
+    "bits":{"dtype":"F16","shape":[5],"data_offsets":[0,10]}})",
+    littleEndianHalves({0x0001, 0x8000, 0x7C00, 0x7E01, 0x03FF}));
+  const WanCheckpoint halfBitsCheckpoint({{"half-bits.safetensors", halfBits}});
+  const auto halfBitsOffset = std::stoull(
+    halfBitsCheckpoint.parameters().at("bits").external_data(1).value());
+  const auto halfBitsWidened = halfBitsCheckpoint.reader()("half-bits.safetensors",
+                                                           halfBitsOffset, 20);
+  const std::vector<std::uint8_t> expectedHalfBits{
+    0x00, 0x00, 0x80, 0x33,  // 2^-24
+    0x00, 0x00, 0x00, 0x80,  // -0.0
+    0x00, 0x00, 0x80, 0x7F,  // infinity
+    0x00, 0x20, 0xC0, 0x7F,  // NaN with a preserved payload
+    0x00, 0xC0, 0x7F, 0x38}; // largest subnormal
+  BOOST_CHECK(halfBitsWidened == expectedHalfBits);
+
+  // Metadata-only owners prove admission never reads tensor payloads.
+  const std::string halfHeader =
+    R"({"half":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})";
+  std::string halfWire(8, '\0');
+  for (std::size_t i = 0; i < halfWire.size(); ++i)
+    halfWire[i] = static_cast<char>((static_cast<std::uint64_t>(halfHeader.size()) >>
+                                     (8 * i)) & 0xff);
+  halfWire += halfHeader;
+  const WanCheckpoint metadataOnly({{"meta.safetensors",
+    std::make_shared<HeaderSource>(halfWire, halfWire.size() + 4)}});
+  BOOST_CHECK_EQUAL(metadataOnly.parameters().size(), 1);
+
+  // Unsupported widths, unknown dtypes, and half ranges still fail closed.
+  const auto unknownHalf = writeBytes("unknown-half.safetensors", R"({
+    "bad":{"dtype":"F8_E4M3","shape":[1],"data_offsets":[0,1]}})", {0});
+  const auto wideHalf = writeBytes("wide-half.safetensors", R"({
+    "bad":{"dtype":"F64","shape":[1],"data_offsets":[0,8]}})",
+    std::vector<std::uint8_t>(8));
+  const auto shortHalf = writeBytes("short-half.safetensors", R"({
+    "bad":{"dtype":"F16","shape":[2],"data_offsets":[0,2]}})",
+    littleEndianHalves({0x3C00}));
+  const auto oddHalf = writeBytes("odd-half.safetensors", R"({
+    "bad":{"dtype":"F16","shape":[2],"data_offsets":[0,3]}})",
+    std::vector<std::uint8_t>{0x00, 0x3C, 0x00});
+  const auto overrunHalf = writeBytes("overrun-half.safetensors", R"({
+    "bad":{"dtype":"F16","shape":[2],"data_offsets":[0,6]}})",
+    littleEndianHalves({0x3C00, 0x4000}));
   const auto overlap = write("overlap.safetensors", R"({
     "a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},
     "b":{"dtype":"F32","shape":[1],"data_offsets":[4,8]}})", {1, 2});
   const auto duplicate = write("duplicate.safetensors", R"({
     "x":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},
     "x":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}})", {0});
-  BOOST_CHECK_THROW(WanCheckpoint({{"bfloat.safetensors", bfloat}}), std::invalid_argument);
+  BOOST_CHECK_THROW(WanCheckpoint({{"unknown-half.safetensors", unknownHalf}}),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(WanCheckpoint({{"wide-half.safetensors", wideHalf}}),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(WanCheckpoint({{"short-half.safetensors", shortHalf}}),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(WanCheckpoint({{"odd-half.safetensors", oddHalf}}),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(WanCheckpoint({{"overrun-half.safetensors", overrunHalf}}),
+                    std::invalid_argument);
   BOOST_CHECK_THROW(WanCheckpoint({{"overlap.safetensors", overlap}}), std::invalid_argument);
   BOOST_CHECK_THROW(WanCheckpoint({{"duplicate.safetensors", duplicate}}), std::invalid_argument);
+
+  // Mixed shards keep F32 bytes at their raw offsets and widen half tensors in
+  // physical order, yielding one contiguous virtual FP32 coordinate space.
+  const std::vector<std::uint8_t> mixedPayload{
+    0x00, 0x00, 0xC0, 0x3F,  // F32 1.5f
+    0x00, 0x40,              // F16 2.0f
+    0x40, 0x40};             // BF16 3.0f
+  const auto mixed = writeBytes("mixed.safetensors", R"({
+    "a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},
+    "b":{"dtype":"F16","shape":[1],"data_offsets":[4,6]},
+    "c":{"dtype":"BF16","shape":[1],"data_offsets":[6,8]}})", mixedPayload);
+  const WanCheckpoint mixedCheckpoint({{"mixed.safetensors", mixed}});
+  const auto mixedStart = mixed->size() - mixedPayload.size();
+  const auto rangeOf = [&] (const std::string& name) {
+    const auto& tensor = mixedCheckpoint.parameters().at(name);
+    return std::pair<std::uint64_t, std::uint64_t>{
+      static_cast<std::uint64_t>(std::stoull(tensor.external_data(1).value())),
+      static_cast<std::uint64_t>(std::stoull(tensor.external_data(2).value()))};
+  };
+  BOOST_CHECK(rangeOf("a") == (std::pair<std::uint64_t, std::uint64_t>{mixedStart, 4}));
+  BOOST_CHECK(rangeOf("b") == (std::pair<std::uint64_t, std::uint64_t>{mixedStart + 4, 4}));
+  BOOST_CHECK(rangeOf("c") == (std::pair<std::uint64_t, std::uint64_t>{mixedStart + 8, 4}));
+  const auto slice = [&] (const std::string& name, std::uint64_t offset, std::uint64_t length) {
+    return mixedCheckpoint.reader()("mixed.safetensors", rangeOf(name).first + offset, length);
+  };
+  const auto checkBytes = [] (const std::vector<std::uint8_t>& actual,
+                              std::initializer_list<std::uint8_t> expected) {
+    BOOST_REQUIRE_EQUAL(actual.size(), expected.size());
+    BOOST_CHECK(std::equal(actual.begin(), actual.end(), expected.begin()));
+  };
+  checkBytes(slice("a", 0, 4), {0x00, 0x00, 0xC0, 0x3F});
+  checkBytes(slice("b", 1, 3), {0x00, 0x00, 0x40});
+  checkBytes(slice("c", 0, 4), {0x00, 0x00, 0x40, 0x40});
+  checkBytes(mixedCheckpoint.tensorSource("b")->read(1, 3), {0x00, 0x00, 0x40});
+  BOOST_CHECK_THROW(slice("a", 3, 2), std::out_of_range);
+  BOOST_CHECK_THROW(slice("b", 3, 2), std::out_of_range);
+  BOOST_CHECK_THROW(mixedCheckpoint.reader()("mixed.safetensors", mixedStart + 7, 2),
+                    std::out_of_range);
+  BOOST_CHECK_THROW(mixedCheckpoint.reader()("mixed.safetensors", mixedStart - 1, 1),
+                    std::out_of_range);
+  BOOST_CHECK_THROW(mixedCheckpoint.reader()("mixed.safetensors", mixedStart, 5),
+                    std::out_of_range);
+
   BOOST_CHECK_THROW(lowerWan21PatchEmbedding(checkpoint, {3, 1, 2, 2}), std::invalid_argument);
   BOOST_CHECK_THROW(lowerWan21PatchEmbedding(WanCheckpoint({{"bias.safetensors", bias}}),
                                               {2, 1, 2, 2}), std::invalid_argument);
@@ -2026,6 +2162,49 @@ BOOST_AUTO_TEST_CASE(SafeTensorsCheckpointBindsDisjointWanPatchRanks)
     BOOST_CHECK_EQUAL(result[1], -1);
   };
   checkPatch(checkpoint);
+
+  // The existing FP32 lowering consumes exactly representable half sources.
+  const std::vector<std::uint16_t> halfWeights{
+    0x3C00, 0, 0, 0, 0, 0x4000, 0, 0, 0, 0, 0x4200, 0, 0, 0, 0, 0xBC00};
+  auto halfPayload = littleEndianHalves(halfWeights);
+  const auto halfBias = littleEndianHalves({0x4500, 0xC000});
+  halfPayload.insert(halfPayload.end(), halfBias.begin(), halfBias.end());
+  const auto half = writeBytes("half.safetensors", R"({
+    "patch_embedding.weight":{"dtype":"F16","shape":[2,2,1,2,2],"data_offsets":[0,32]},
+    "patch_embedding.bias":{"dtype":"F16","shape":[2],"data_offsets":[32,36]}})",
+    halfPayload);
+  const std::string halfIndex = R"({"metadata":{"total_size":36},"weight_map":{
+    "patch_embedding.weight":"half.safetensors",
+    "patch_embedding.bias":"half.safetensors"}})";
+  checkPatch(WanCheckpoint({{"half.safetensors", half}}, halfIndex));
+  BOOST_CHECK_THROW(WanCheckpoint({{"half.safetensors", half}}, R"({
+    "metadata":{"total_size":72},"weight_map":{
+    "patch_embedding.weight":"half.safetensors",
+    "patch_embedding.bias":"half.safetensors"}})"), std::invalid_argument);
+
+  const std::vector<std::uint16_t> bf16Weights{
+    0x3F80, 0, 0, 0, 0, 0x4000, 0, 0, 0, 0, 0x4040, 0, 0, 0, 0, 0xBF80};
+  auto bf16Payload = littleEndianHalves(bf16Weights);
+  const auto bf16Bias = littleEndianHalves({0x40A0, 0xC000});
+  bf16Payload.insert(bf16Payload.end(), bf16Bias.begin(), bf16Bias.end());
+  const auto bfloatModel = writeBytes("bfloat-model.safetensors", R"({
+    "patch_embedding.weight":{"dtype":"BF16","shape":[2,2,1,2,2],"data_offsets":[0,32]},
+    "patch_embedding.bias":{"dtype":"BF16","shape":[2],"data_offsets":[32,36]}})",
+    bf16Payload);
+  checkPatch(WanCheckpoint({{"bfloat-model.safetensors", bfloatModel}}));
+
+  // A mixed shard keeps the F32 bias bytes intact while widening the BF16 weight.
+  auto mixedWeightsPayload = littleEndianHalves(bf16Weights);
+  for (const auto value : {5.0F, -2.0F}) {
+    std::array<std::uint8_t, 4> bytes{};
+    std::memcpy(bytes.data(), &value, sizeof(value));
+    mixedWeightsPayload.insert(mixedWeightsPayload.end(), bytes.begin(), bytes.end());
+  }
+  const auto mixedModel = writeBytes("mixed-model.safetensors", R"({
+    "patch_embedding.weight":{"dtype":"BF16","shape":[2,2,1,2,2],"data_offsets":[0,32]},
+    "patch_embedding.bias":{"dtype":"F32","shape":[2],"data_offsets":[32,40]}})",
+    mixedWeightsPayload);
+  checkPatch(WanCheckpoint({{"mixed-model.safetensors", mixedModel}}));
   if (const auto* path = std::getenv("NDNSF_DI_WAN_CONVERTED_CHECKPOINT")) {
     const auto length = std::filesystem::file_size(path);
     BOOST_REQUIRE_LT(length, 2U << 20);

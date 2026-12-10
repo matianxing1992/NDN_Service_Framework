@@ -47,6 +47,14 @@ OpenedAutomaticOnnxSource
 openAutomaticOnnxSource(const std::filesystem::path& modelFile,
                         const NativeAssemblyControl& control);
 
+/** Rebuild the ordered external inventory from the authenticated range map.
+ * Every location, offset and size is validated, and each object's SHA-256 is
+ * streamed from the same verified bounded ranges. An empty map yields an empty
+ * inventory; missing or inconsistent range data is rejected. */
+std::vector<AutomaticOnnxSourceFile>
+automaticOnnxExternalInventory(const NativeCanonicalSource& source,
+                               const NativeAssemblyControl& control);
+
 /** Source-scoped operator facts; names are graph value IDs, never Producer names. */
 struct AutomaticOnnxOperatorFact
 {

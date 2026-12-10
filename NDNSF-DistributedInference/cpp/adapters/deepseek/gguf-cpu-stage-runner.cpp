@@ -343,6 +343,27 @@ public:
           m_strata->arguments.empty() || m_role->deviceSet.size() != 1) {
         throw std::invalid_argument("DI_GGUF_STRATA_RUNNER_MATERIAL");
       }
+      if (m_strataRange &&
+          (m_strata->totalLayers == 0 || m_strata->prefillWidth == 0 ||
+           m_strata->verifyWidth == 0 ||
+           m_strata->prefillWidth % GGUF_STRATA_QWEN4_STREAMS != 0 ||
+           m_strata->verifyWidth !=
+             m_strata->prefillWidth + m_strata->prefillWidth / GGUF_STRATA_QWEN4_STREAMS +
+               GGUF_STRATA_QWEN4_STREAMS ||
+           m_role->layerBegin >= m_role->layerEnd ||
+           m_role->layerEnd > m_strata->totalLayers ||
+           (m_role->layerBegin == 0 && m_role->layerEnd == m_strata->totalLayers) ||
+           (m_role->layerBegin != 0 &&
+            nativeGgufStrataBoundaryWidth(m_role->expectedInputs,
+              "h." + std::to_string(m_role->layerBegin)) != m_strata->verifyWidth) ||
+           (m_final
+              ? (m_role->layerEnd != m_strata->totalLayers ||
+                 nativeGgufStrataBoundaryWidth(m_role->expectedOutputs, "logits") !=
+                   m_strata->vocabularySize)
+              : nativeGgufStrataBoundaryWidth(m_role->expectedOutputs,
+                  "h." + std::to_string(m_role->layerEnd)) != m_strata->verifyWidth))) {
+        throw std::invalid_argument("DI_GGUF_STRATA_RUNNER_GEOMETRY");
+      }
       const auto& args = m_strata->arguments;
       const auto option = [&args](std::string_view name) -> std::string_view {
         const auto first = std::find(args.begin(), args.end(), name);
@@ -389,9 +410,9 @@ public:
             m_contextTokens, timeout,
             {static_cast<std::uint32_t>(m_role->layerBegin),
              static_cast<std::uint32_t>(m_role->layerEnd)},
-            GGUF_STRATA_QWEN4_LAYERS, m_strata->vocabularySize,
-            GGUF_STRATA_QWEN4_PREFILL_WIDTH,
-            GGUF_STRATA_QWEN4_VERIFY_WIDTH, NATIVE_PREFILL_CHUNK_TOKENS_V1},
+            m_strata->totalLayers, m_strata->vocabularySize,
+            m_strata->prefillWidth, m_strata->verifyWidth,
+            NATIVE_PREFILL_CHUNK_TOKENS_V1},
             std::vector<std::string>{"STRATA_NO_ARENA_THP=1", "STRATA_PREFILL_CPU_SHARE=0"});
         });
       }
@@ -872,10 +893,12 @@ private:
     if (!prefill)
       return backend.advanceStrataStageFromResidualWire(ids, false, residual);
 
-    constexpr std::size_t promptWidth = GGUF_STRATA_QWEN4_PREFILL_WIDTH;
-    constexpr std::size_t verifyWidth = GGUF_STRATA_QWEN4_VERIFY_WIDTH;
-    constexpr std::size_t promptBytes = promptWidth * sizeof(float);
-    constexpr std::size_t verifyBytes = verifyWidth * sizeof(float);
+    if (!m_strata)
+      throw std::invalid_argument("DI_GGUF_STRATA_RUNNER_GEOMETRY");
+    const auto promptWidth = static_cast<std::size_t>(m_strata->prefillWidth);
+    const auto verifyWidth = static_cast<std::size_t>(m_strata->verifyWidth);
+    const auto promptBytes = promptWidth * sizeof(float);
+    const auto verifyBytes = verifyWidth * sizeof(float);
     const auto promptRows = ids.size() - (terminal ? 1 : 0);
     std::vector<float> boundary;
     if (promptRows > 0) {

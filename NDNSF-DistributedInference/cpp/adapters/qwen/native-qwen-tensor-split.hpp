@@ -1,6 +1,7 @@
 #ifndef NDNSF_DI_QWEN_TENSOR_SPLIT_HPP
 #define NDNSF_DI_QWEN_TENSOR_SPLIT_HPP
 
+#include "NDNSF-DistributedInference/cpp/adapters/onnx/native-onnx-source-transform.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/NativeQwenPlanner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
@@ -14,6 +15,7 @@
 #include <functional>
 #include <filesystem>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <utility>
@@ -27,12 +29,27 @@ struct NativeStateTensorMapping;
 
 namespace ndnsf::di::qwen {
 
-/** Block width of the frozen weight-only INT4 export (`MatMulNBits`). */
+/** Bits per packed weight element (`MatMulNBits`). */
 inline constexpr std::uint64_t QWEN_INT4_BITS = 4;
+/** Legacy/default block width; the source graph declares the actual value. */
 inline constexpr std::uint64_t QWEN_INT4_BLOCK_SIZE = 32;
-/** Nibbles packed per byte, i.e. the innermost `MatMulNBits` weight stride. */
+/** Nibbles packed per byte for the default block, i.e. its innermost weight stride. */
 inline constexpr std::uint64_t QWEN_INT4_BLOB_BYTES =
   QWEN_INT4_BLOCK_SIZE * QWEN_INT4_BITS / 8;
+
+/** Block widths this tensor-parallel partition supports. */
+inline constexpr bool
+isSupportedQwenInt4BlockSize(std::uint64_t blockSize)
+{
+  return isSupportedNativeOnnxInt4BlockSize(blockSize);
+}
+
+/** Packed bytes of one `blockSize`-wide INT4 block: `block * 4 / 8`. */
+inline constexpr std::uint64_t
+qwenInt4BlobBytes(std::uint64_t blockSize)
+{
+  return blockSize * QWEN_INT4_BITS / 8;
+}
 
 /** Shape facts a tensor-parallel plan needs. These are read from the frozen
  * export; nothing here may be guessed from a model name. */
@@ -64,7 +81,27 @@ struct QwenTpShape
    * not a guess from the hidden width.
    */
   std::uint64_t vocab = 0;
+  /** Legacy/default `MatMulNBits` block width. A shape derived from a graph
+   * carries `blockSizeByWeightInitializer`; this field remains the fallback for
+   * hand-authored legacy fixtures and is set to the common width only when every
+   * graph projection uses one width.
+   */
+  std::uint64_t blockSize = QWEN_INT4_BLOCK_SIZE;
+  /** Per packed weight initializer block fact, keyed by the actual initializer
+   * name (`...weight_Q4`). An empty map means "legacy fallback only".
+   */
+  std::map<std::string, std::uint64_t> blockSizeByWeightInitializer;
 
+  /** Block width of one actual packed initializer, or the legacy fallback. A
+   * non-empty graph fact map must contain the initializer; a missing fact is an
+   * error rather than a reason to reuse another projection's width.
+   */
+  std::uint64_t blockSizeForWeight(const std::string& weightInitializer) const;
+  /** Same lookup for the logical slice base (`...MatMul.weight`, without `_Q4`). */
+  std::uint64_t blockSizeForSlice(const std::string& base) const
+  {
+    return blockSizeForWeight(base + "_Q4");
+  }
   /** Reject a shape that the TP arithmetic cannot split exactly. */
   void validate() const;
   /** Query projection output width: `queryHeads * headDim`. */
@@ -93,6 +130,8 @@ struct QwenInitializerSlice
   std::uint64_t slicedK = 0;
   /** `N` after slicing; only meaningful for OutputChannels slices. */
   std::uint64_t slicedN = 0;
+  /** `MatMulNBits` block width of this initializer's own packed weight fact. */
+  std::uint64_t blockSize = QWEN_INT4_BLOCK_SIZE;
 
   void validate() const;
 };
@@ -163,12 +202,14 @@ planQwenTensorSlices(const QwenTpShape& shape, std::uint64_t degree, std::uint64
  * @param k          Source reduction width.
  * @param axis       Slice axis.
  * @param begin,end  Half-open range on that axis.
+ * @param blockSize  `MatMulNBits` block width. Defaulted only
+ *                   for legacy callers that still slice the frozen block-32 export.
  * @returns The rank's packed bytes.
  */
 std::vector<std::uint8_t>
 slicePackedInt4(const std::vector<std::uint8_t>& packed, std::uint64_t n,
                 std::uint64_t k, QwenSliceAxis axis, std::uint64_t begin,
-                std::uint64_t end);
+                std::uint64_t end, std::uint64_t blockSize = QWEN_INT4_BLOCK_SIZE);
 
 /**
  * Slice the per-block scales that accompany a packed INT4 initializer.
@@ -182,15 +223,20 @@ slicePackedInt4(const std::vector<std::uint8_t>& packed, std::uint64_t n,
  * @param axis        Slice axis; must match the weight slice.
  * @param begin,end   Half-open range on that axis.
  * @param scaleBytes  Width of one scale element (4 for float32).
+ * @param blockSize   `MatMulNBits` block width. Defaulted only
+ *                    for legacy callers that still slice the frozen block-32 export.
  * @returns The rank's scale bytes.
  */
 std::vector<std::uint8_t>
 sliceInt4Scales(const std::vector<std::uint8_t>& scales, std::uint64_t n,
                 std::uint64_t k, QwenSliceAxis axis, std::uint64_t begin,
-                std::uint64_t end, std::size_t scaleBytes = 4);
+                std::uint64_t end, std::size_t scaleBytes = 4,
+                std::uint64_t blockSize = QWEN_INT4_BLOCK_SIZE);
 
 /** Total packed-weight bytes of one `[N, K]` INT4 initializer. */
-std::uint64_t packedInt4Bytes(std::uint64_t n, std::uint64_t k);
+std::uint64_t
+packedInt4Bytes(std::uint64_t n, std::uint64_t k,
+                std::uint64_t blockSize = QWEN_INT4_BLOCK_SIZE);
 
 /** One `MatMulNBits` node found while reading the frozen export. */
 struct QwenNBitsNode
@@ -213,8 +259,10 @@ struct QwenNBitsNode
  *
  * This is the only place TP shape facts come from. It parses the graph on the
  * caller's behalf so `planQwenTensorSlices` never trusts a model name or a
- * hand-written constant: an unsupported export (extra operator, non-INT4
- * bits, block size mismatch, zero-point/g_idx) is rejected by name. Bias is reported;
+ * hand-written constant: an unsupported export (extra operator, non-INT4 bits,
+ * a block size outside 16..256 powers of two, a K not aligned to its own block,
+ * zero-point/g_idx) is rejected by name. Different projections may declare
+ * different block widths; each fact travels with its own weight initializer. Bias is reported;
  * sharded entry adaptation rejects it when no partition rule exists for the projection.
  *
  * @param modelBytes Serialized ONNX bytes (external data may stay on disk).
@@ -525,6 +573,15 @@ struct QwenTpRankGeometry
   std::uint64_t hidden = 0;
   std::uint64_t ffn = 0;
   std::optional<QwenTpRankRange> range;
+  /** Legacy/default block width; graph-derived geometry also carries the exact
+   * per-initializer facts below.
+   */
+  std::uint64_t blockSize = QWEN_INT4_BLOCK_SIZE;
+  /** Per packed weight initializer block fact from the admitted source graph. */
+  std::map<std::string, std::uint64_t> blockSizeByWeightInitializer;
+
+  /** Block width of one actual packed initializer, or the legacy fallback. */
+  std::uint64_t blockSizeForWeight(const std::string& weightInitializer) const;
 
   void validate() const;
 };
@@ -643,11 +700,19 @@ deriveQwenTpShape(const std::vector<std::uint8_t>& modelBytes, std::uint64_t lay
  * graph, so the byte-based derivation cannot run there. The metadata carries what the
  * derivation reads -- node op types and integer attributes, tensor shapes, and the
  * initializer table -- so the geometry is recovered from recorded facts rather than
- * guessed, which is what the tensor-parallel contract requires.
+ * guessed, which is what the tensor-parallel contract requires. Block widths are
+ * bound to the packed weight tensor of each projection, not to one global
+ * quantum, because a valid export may mix them.
  */
 QwenTpShape
 deriveQwenTpShapeFromGraphMetadata(const std::string& graphMetadataJson,
                                    std::uint64_t layers);
+
+/** Restore per-projection block facts using the admitted initializer ownership table. */
+QwenTpShape
+deriveQwenTpShapeFromGraphMetadata(
+  const std::string& graphMetadataJson, std::uint64_t layers,
+  const std::map<std::string, std::vector<std::uint64_t>>& initializerConsumers);
 
 /** Assemble a rank's entry table with its own weight shards. */
 std::vector<QwenTpEntryContract>

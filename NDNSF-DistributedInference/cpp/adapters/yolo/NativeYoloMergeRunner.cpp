@@ -1,5 +1,6 @@
 #include "NDNSF-DistributedInference/cpp/adapters/yolo/NativeYoloMergeRunner.hpp"
 
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 
 #include <algorithm>
@@ -18,6 +19,7 @@
 namespace ndnsf::di {
 namespace {
 
+// The legacy identity has a fixed adapter-owned dependency set.
 const std::vector<std::string>&
 canonicalInputNames()
 {
@@ -32,11 +34,49 @@ canonicalInputNames()
   return names;
 }
 
+std::vector<std::string>
+parseSixUniqueNames(const NativeJson& names, const std::string& failure)
+{
+  if (!names.is_array() || names.size() != 6) {
+    throw std::invalid_argument(failure);
+  }
+  std::vector<std::string> parsed;
+  parsed.reserve(names.size());
+  std::set<std::string> unique;
+  for (const auto& item : names) {
+    if (!item.is_string()) {
+      throw std::invalid_argument(failure);
+    }
+    const auto& name = item.get_ref<const std::string&>();
+    if (name.empty() || !unique.insert(name).second) {
+      throw std::invalid_argument(failure);
+    }
+    parsed.push_back(name);
+  }
+  return parsed;
+}
+
+std::vector<std::string>
+one2oneInputNames(const NativeJson& postprocessing)
+{
+  if (!postprocessing.is_object()) {
+    throw std::invalid_argument("YOLO one2one postprocessing must be an object");
+  }
+  const auto found = postprocessing.find("inputNames");
+  if (found == postprocessing.end()) {
+    throw std::invalid_argument(
+      "YOLO one2one postprocessing is missing inputNames");
+  }
+  return parseSixUniqueNames(*found,
+    "YOLO one2one postprocessing requires exactly six unique input names");
+}
+
 struct ScaleInputs
 {
   const NamedTensor* boxes = nullptr;
   const NamedTensor* scores = nullptr;
-  std::size_t grid = 0;
+  std::size_t height = 0;
+  std::size_t width = 0;
   float stride = 0.0f;
 };
 
@@ -134,12 +174,30 @@ public:
         m_spec.backend != "native-yolo-postprocess" || !m_spec.path.empty()) {
       throw std::invalid_argument("YOLO Merge runner must be native and pathless");
     }
+    const auto identity = metadataValue(m_spec, "postprocessIdentity");
     if (metadataValue(m_spec, "mergeKind") != "NATIVE_POSTPROCESS" ||
-        metadataValue(m_spec, "postprocessIdentity") != "YOLO26n-canonical-detection-rows" ||
+        (identity != NATIVE_YOLO_POSTPROCESS_LEGACY_IDENTITY &&
+         identity != NATIVE_YOLO_POSTPROCESS_ONE2ONE_IDENTITY) ||
         metadataValue(m_spec, "postprocessOutputName").empty() ||
         metadataValue(m_spec, "postprocessSort") !=
           "confidence-desc,class-asc,xyxy-asc") {
       throw std::invalid_argument("YOLO Merge postprocessing contract is incomplete");
+    }
+    if (identity == NATIVE_YOLO_POSTPROCESS_ONE2ONE_IDENTITY) {
+      // The splitter declares box/score pairs for strides 8, 16 and 32. Use
+      // that order directly; never infer a role from a name suffix or shape.
+      m_inputNames = parseSixUniqueNames(
+        nativeParseJson(metadataValue(m_spec, "postprocessInputNames")),
+        "YOLO Merge one2one input names are invalid");
+      m_scaleNames = {{m_inputNames[0], m_inputNames[1]},
+                      {m_inputNames[2], m_inputNames[3]},
+                      {m_inputNames[4], m_inputNames[5]}};
+    }
+    else {
+      m_inputNames = canonicalInputNames();
+      m_scaleNames = {{canonicalInputNames()[0], canonicalInputNames()[3]},
+                      {canonicalInputNames()[1], canonicalInputNames()[4]},
+                      {canonicalInputNames()[2], canonicalInputNames()[5]}};
     }
     m_outputName = metadataValue(m_spec, "postprocessOutputName");
     m_outputShape = parseShape(metadataValue(m_spec, "expectedOutputShape"));
@@ -164,7 +222,7 @@ public:
   {
     std::map<std::string, NamedTensor> tensors;
     if (ctx.inputEdgesByScope.empty() ||
-        ctx.inputEdgesByScope.size() > canonicalInputNames().size()) {
+        ctx.inputEdgesByScope.size() > m_inputNames.size()) {
       throw std::invalid_argument("YOLO Merge dependency scope count is invalid");
     }
     for (const auto& item : ctx.inputEdgesByScope) {
@@ -225,71 +283,72 @@ public:
           item.first);
       }
     }
-    if (tensors.size() != canonicalInputNames().size()) {
+    if (tensors.size() != m_inputNames.size()) {
       throw std::invalid_argument("YOLO Merge dependency tensor set is incomplete or foreign");
     }
-    for (const auto& name : canonicalInputNames()) {
+    for (const auto& name : m_inputNames) {
       if (tensors.find(name) == tensors.end()) {
-        throw std::invalid_argument("YOLO Merge dependency tensor is not canonical: " + name);
+        throw std::invalid_argument("YOLO Merge dependency tensor is not admitted: " + name);
       }
     }
 
-    const std::vector<std::pair<std::string, std::string>> scaleNames{
-      {canonicalInputNames()[0], canonicalInputNames()[3]},
-      {canonicalInputNames()[1], canonicalInputNames()[4]},
-      {canonicalInputNames()[2], canonicalInputNames()[5]},
-    };
     const std::array<std::int64_t, 3> strides{8, 16, 32};
-    std::array<std::size_t, 3> grids{};
-    std::int64_t inputExtent = 0;
-    for (std::size_t scale = 0; scale < scaleNames.size(); ++scale) {
-      const auto& boxes = tensors.at(scaleNames[scale].first);
-      const auto& scores = tensors.at(scaleNames[scale].second);
+    std::array<ScaleInputs, 3> scales;
+    std::int64_t inputHeight = 0;
+    std::int64_t inputWidth = 0;
+    std::size_t classCount = 0;
+    for (std::size_t scale = 0; scale < m_scaleNames.size(); ++scale) {
+      const auto& boxes = tensors.at(m_scaleNames[scale].first);
+      const auto& scores = tensors.at(m_scaleNames[scale].second);
       if (boxes.elementType != TensorElementType::Float32 ||
           scores.elementType != TensorElementType::Float32 ||
           boxes.shape.size() != 4 || scores.shape.size() != 4 ||
           boxes.shape[0] != 1 || boxes.shape[1] != 4 ||
-          scores.shape[0] != 1 || scores.shape[1] != 80 ||
-          boxes.shape[2] <= 0 || boxes.shape[2] != boxes.shape[3] ||
+          scores.shape[0] != 1 || scores.shape[1] <= 0 ||
+          boxes.shape[2] <= 0 || boxes.shape[3] <= 0 ||
           scores.shape[2] != boxes.shape[2] || scores.shape[3] != boxes.shape[3] ||
-          boxes.shape[2] > std::numeric_limits<std::int64_t>::max() / strides[scale]) {
+          boxes.shape[2] > std::numeric_limits<std::int64_t>::max() / strides[scale] ||
+          boxes.shape[3] > std::numeric_limits<std::int64_t>::max() / strides[scale]) {
         throw std::invalid_argument("YOLO Merge dependency shape/dtype contract mismatch");
       }
-      const auto extent = boxes.shape[2] * strides[scale];
-      if (scale != 0 && extent != inputExtent) {
+      const auto scaleClassCount = static_cast<std::size_t>(scores.shape[1]);
+      const auto extentHeight = boxes.shape[2] * strides[scale];
+      const auto extentWidth = boxes.shape[3] * strides[scale];
+      if (scale != 0 && scaleClassCount != classCount) {
+        throw std::invalid_argument("YOLO Merge scales do not agree on class count");
+      }
+      if (scale != 0 && (extentHeight != inputHeight || extentWidth != inputWidth)) {
         throw std::invalid_argument("YOLO Merge scales do not match one input resolution");
       }
-      inputExtent = extent;
-      grids[scale] = static_cast<std::size_t>(boxes.shape[2]);
+      classCount = scaleClassCount;
+      inputHeight = extentHeight;
+      inputWidth = extentWidth;
+      scales[scale] = {
+        &boxes, &scores, static_cast<std::size_t>(boxes.shape[2]),
+        static_cast<std::size_t>(boxes.shape[3]),
+        static_cast<float>(strides[scale])};
     }
     std::vector<Detection> detections;
+    std::vector<float> confidences(classCount);
     std::size_t ordinal = 0;
-    for (std::size_t scale = 0; scale < scaleNames.size(); ++scale) {
-      const auto& boxes = tensors.at(scaleNames[scale].first);
-      const auto& scores = tensors.at(scaleNames[scale].second);
-      for (std::size_t y = 0; y < grids[scale]; ++y) {
-        for (std::size_t x = 0; x < grids[scale]; ++x) {
-          const auto cell = y * grids[scale] + x;
+    for (const auto& [boxes, scores, height, width, stride] : scales) {
+      const auto plane = height * width;
+      for (std::size_t y = 0; y < height; ++y) {
+        for (std::size_t x = 0; x < width; ++x) {
+          const auto cell = y * width + x;
           float maxConfidence = 0.0f;
-          std::size_t bestClass = 0;
-          std::vector<float> confidences(80);
-          for (std::size_t classId = 0; classId < 80; ++classId) {
-            const auto value = sigmoid(readFloat(
-              scores, classId * grids[scale] * grids[scale] + cell));
+          for (std::size_t classId = 0; classId < classCount; ++classId) {
+            const auto value = sigmoid(readFloat(*scores, classId * plane + cell));
             confidences[classId] = value;
-            if (value > maxConfidence) {
-              maxConfidence = value;
-              bestClass = classId;
-            }
+            maxConfidence = std::max(maxConfidence, value);
           }
           if (maxConfidence < m_confidenceThreshold) {
             continue;
           }
-          const auto left = readFloat(boxes, cell);
-          const auto top = readFloat(boxes, grids[scale] * grids[scale] + cell);
-          const auto right = readFloat(boxes, 2 * grids[scale] * grids[scale] + cell);
-          const auto bottom = readFloat(boxes, 3 * grids[scale] * grids[scale] + cell);
-          const auto stride = static_cast<float>(strides[scale]);
+          const auto left = readFloat(*boxes, cell);
+          const auto top = readFloat(*boxes, plane + cell);
+          const auto right = readFloat(*boxes, 2 * plane + cell);
+          const auto bottom = readFloat(*boxes, 3 * plane + cell);
           const auto centerX = (static_cast<float>(x) + 0.5f) * stride;
           const auto centerY = (static_cast<float>(y) + 0.5f) * stride;
           const auto x1 = centerX - left * stride;
@@ -300,7 +359,6 @@ public:
               !std::isfinite(x2) || !std::isfinite(y2)) {
             throw std::invalid_argument("YOLO Merge decoded box is non-finite");
           }
-          (void)bestClass; // maxConfidence only bounds the candidate set.
           for (std::size_t classId = 0; classId < confidences.size(); ++classId) {
             if (confidences[classId] >= m_confidenceThreshold) {
               detections.push_back({x1, y1, x2, y2, confidences[classId],
@@ -350,11 +408,77 @@ private:
   NativeModelRunnerSpec m_spec;
   std::string m_outputName;
   std::vector<std::int64_t> m_outputShape;
+  // Exactly six admitted dependency names. Legacy keeps the canonical set;
+  // one2one uses the order declared by splitter.postprocessing.inputNames.
+  std::vector<std::string> m_inputNames;
+  std::vector<std::pair<std::string, std::string>> m_scaleNames;
   double m_confidenceThreshold = 0.0;
   std::optional<ExecutionEvidence> m_evidence;
 };
 
 } // namespace
+
+std::vector<NativeAssemblyTensorContractV3>
+nativeYoloOrderedPostprocessInputs(
+  const std::string& identity, const NativeJson& postprocessing,
+  const std::vector<NativeAssemblyTensorContractV3>& boundary)
+{
+  if (identity != NATIVE_YOLO_POSTPROCESS_ONE2ONE_IDENTITY) {
+    return boundary;
+  }
+  const auto names = one2oneInputNames(postprocessing);
+  if (boundary.size() != names.size()) {
+    throw std::invalid_argument(
+      "YOLO one2one input names do not exactly cover the signed boundary");
+  }
+  std::map<std::string, NativeAssemblyTensorContractV3> byName;
+  for (const auto& contract : boundary) {
+    if (contract.name.empty() ||
+        !byName.emplace(contract.name, contract).second) {
+      throw std::invalid_argument(
+        "YOLO one2one signed boundary names must be six unique tensors");
+    }
+  }
+  std::vector<NativeAssemblyTensorContractV3> ordered;
+  ordered.reserve(names.size());
+  for (const auto& name : names) {
+    const auto found = byName.find(name);
+    if (found == byName.end()) {
+      throw std::invalid_argument(
+        "YOLO one2one input name is not a signed boundary tensor: " + name);
+    }
+    ordered.push_back(found->second);
+  }
+  return ordered;
+}
+
+std::vector<std::string>
+nativeYoloPostprocessInputNames(
+  const std::string& identity,
+  const std::vector<NativeAssemblyTensorContractV3>& expectedInputs)
+{
+  if (identity == NATIVE_YOLO_POSTPROCESS_LEGACY_IDENTITY) {
+    return canonicalInputNames();
+  }
+  if (identity != NATIVE_YOLO_POSTPROCESS_ONE2ONE_IDENTITY) {
+    throw std::invalid_argument("unknown YOLO postprocess identity");
+  }
+  if (expectedInputs.size() != 6) {
+    throw std::invalid_argument(
+      "YOLO one2one postprocessing requires exactly six signed inputs");
+  }
+  std::vector<std::string> names;
+  names.reserve(expectedInputs.size());
+  std::set<std::string> unique;
+  for (const auto& contract : expectedInputs) {
+    if (contract.name.empty() || !unique.insert(contract.name).second) {
+      throw std::invalid_argument(
+        "YOLO one2one postprocessing requires six unique signed input names");
+    }
+    names.push_back(contract.name);
+  }
+  return names;
+}
 
 NativeModelRunnerSpec
 nativeYoloMergeRunnerSpecFromProjection(
@@ -364,6 +488,11 @@ nativeYoloMergeRunnerSpecFromProjection(
   if (assembly.mergeKind != "NATIVE_POSTPROCESS" ||
       assembly.selectedRole.empty() || assembly.expectedOutputs.size() != 1) {
     throw std::invalid_argument("projection does not declare a native YOLO Merge");
+  }
+  if (assembly.postprocessIdentity != NATIVE_YOLO_POSTPROCESS_LEGACY_IDENTITY &&
+      assembly.postprocessIdentity != NATIVE_YOLO_POSTPROCESS_ONE2ONE_IDENTITY) {
+    throw std::invalid_argument(
+      "projection does not declare a supported YOLO Merge postprocess identity");
   }
   const auto output = std::find_if(
     assembly.expectedOutputs.begin(), assembly.expectedOutputs.end(),
@@ -399,6 +528,11 @@ nativeYoloMergeRunnerSpecFromProjection(
     {"outputScope", "final-response"},
     {"evidence.artifactDigest", assembly.artifactDigest},
   };
+  if (assembly.postprocessIdentity == NATIVE_YOLO_POSTPROCESS_ONE2ONE_IDENTITY) {
+    spec.metadata["postprocessInputNames"] = nativeCanonicalJson(NativeJson(
+      nativeYoloPostprocessInputNames(
+        assembly.postprocessIdentity, assembly.expectedInputs)));
+  }
   return spec;
 }
 

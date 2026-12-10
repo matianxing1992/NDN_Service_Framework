@@ -44,6 +44,7 @@
 #include <ggml-cpu.h>
 #endif
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -56,6 +57,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace ndnsf::di::deepseek {
@@ -145,7 +147,7 @@ BOOST_AUTO_TEST_CASE(PreparedGgufFolderPreservesSplitNamesAndRejectsChangedPaylo
       bytes.string("tokenizer.ggml.eos_token_id");
       bytes.scalar(4, 1);
     }
-    bytes.string(first ? "token_embd.weight" : "per_layer_token_embd.weight");
+    bytes.string(first ? "per_layer_token_embd.weight" : "token_embd.weight");
     bytes.u32(2);
     bytes.u64(2);
     bytes.u64(4);
@@ -176,6 +178,18 @@ BOOST_AUTO_TEST_CASE(PreparedGgufFolderPreservesSplitNamesAndRejectsChangedPaylo
   BOOST_CHECK_EQUAL(opened.vocabSize, 4);
   BOOST_CHECK_EQUAL(opened.shards.front().path, (entry / first).string());
   BOOST_CHECK(std::filesystem::equivalent(entry / second, source / second));
+  auto pleLayout = opened;
+  BOOST_CHECK_EQUAL(nativeGgufFolderPlePath(pleLayout), (entry / first).string());
+  std::reverse(pleLayout.shards.begin(), pleLayout.shards.end());
+  BOOST_CHECK_EQUAL(nativeGgufFolderPlePath(pleLayout), (entry / first).string());
+  pleLayout.shards.erase(pleLayout.shards.begin());
+  BOOST_CHECK_EQUAL(nativeGgufFolderPlePath(pleLayout), (entry / first).string());
+  pleLayout.shards.push_back(opened.shards.front());
+  BOOST_CHECK_EXCEPTION(nativeGgufFolderPlePath(pleLayout), std::invalid_argument,
+    [] (const auto& error) { return std::string_view(error.what()) == "DI_GGUF_STRATA_PLE_AMBIGUOUS"; });
+  pleLayout.shards = {opened.shards.back()};
+  BOOST_CHECK_EXCEPTION(nativeGgufFolderPlePath(pleLayout), std::invalid_argument,
+    [] (const auto& error) { return std::string_view(error.what()) == "DI_GGUF_STRATA_PLE_MISSING"; });
   BOOST_CHECK(prepareNativeGgufFolder(manifestPath, source, temp.path("cache")) == handle);
   const auto graph = nativePlanningDigest(nativeCanonicalJson(NativeJson{
     {"schema", "ndnsf-di-gguf-folder-graph-v1"}, {"manifest", pin}}));
@@ -266,6 +280,44 @@ BOOST_AUTO_TEST_CASE(PreparedGgufFolderPreservesSplitNamesAndRejectsChangedPaylo
     "{producerProvider}/NDNSF/DI/GgufFolder/Pipeline/"
     "{sessionId}/{producerRole}/{keyScope}/{sequence}");
   BOOST_CHECK(dependency.tensors == (std::vector<std::string>{"h.1", "position_ids.1", "input_ids.1"}));
+
+  auto strataModel = model;
+  strataModel.adapter.backends = {GGUF_STRATA_CUDA_BACKEND};
+  const NativeRoleResourceRequirement strataResource{
+    {GGUF_STRATA_CUDA_BACKEND}, 1, 0, 0, 0, 0, 1.0};
+  auto strataCatalog = splitCatalog;
+  strataCatalog["model"] = nativeParseJson(strataModel.canonicalJson());
+  const auto strataResourceJson = nativeParseJson(strataResource.canonicalJson());
+  strataCatalog["splitter"]["resources_by_role"] = {{"Front", strataResourceJson},
+                                                     {"Back", strataResourceJson}};
+  strataCatalog["recipe"]["backend_abi"] = GGUF_STRATA_RANGE_ABI;
+  const auto strata = NativeRequestCatalog::load(nativeCanonicalJson(strataCatalog), {}, control);
+  const auto& strataRoles = strata.planningCache->candidates.at(0).roles;
+  BOOST_REQUIRE_EQUAL(strataRoles.size(), 2u);
+  const auto geometry = nativeGgufStrataGeometry(opened);
+  BOOST_CHECK_EQUAL(geometry.layerCount, 2u);
+  BOOST_CHECK_EQUAL(geometry.embeddingWidth, 2u);
+  BOOST_CHECK_EQUAL(geometry.prefillWidth, 8u);
+  BOOST_CHECK_EQUAL(geometry.verifyWidth, 14u);
+  const auto boundaryWidth = [] (const auto& ports,
+                                 const std::string& name) -> std::optional<std::int64_t> {
+    const auto found = std::find_if(ports.begin(), ports.end(),
+      [&] (const auto& port) { return port.name == name; });
+    if (found == ports.end() || found->shape.size() != 3)
+      return std::nullopt;
+    const auto* width = std::get_if<std::int64_t>(&found->shape.back());
+    return width == nullptr ? std::nullopt : std::optional<std::int64_t>(*width);
+  };
+  const auto frontOutputWidth = boundaryWidth(strataRoles.front().expectedOutputs, "h.1");
+  const auto backInputWidth = boundaryWidth(strataRoles.back().expectedInputs, "h.1");
+  const auto backLogitsWidth = boundaryWidth(strataRoles.back().expectedOutputs, "logits");
+  BOOST_REQUIRE(frontOutputWidth);
+  BOOST_REQUIRE(backInputWidth);
+  BOOST_REQUIRE(backLogitsWidth);
+  BOOST_CHECK_EQUAL(*frontOutputWidth, std::int64_t{14});
+  BOOST_CHECK_EQUAL(*backInputWidth, std::int64_t{14});
+  BOOST_CHECK_EQUAL(*backLogitsWidth, std::int64_t{4});
+
   auto brokenSplit = splitCatalog;
   brokenSplit["splitter"]["cuts"] = {std::uint64_t{2}};
   BOOST_CHECK_THROW(NativeRequestCatalog::load(nativeCanonicalJson(brokenSplit), {}, control),
@@ -288,6 +340,34 @@ BOOST_AUTO_TEST_CASE(PreparedGgufFolderPreservesSplitNamesAndRejectsChangedPaylo
     std::invalid_argument, [](const auto& error) {
       return std::string(error.what()) == "DI_GGUF_FOLDER_SHARD_DIGEST";
     });
+}
+
+BOOST_AUTO_TEST_CASE(StrataGeometryDerivesFromQwen4FolderFacts)
+{
+  NativeGgufFolder folder;
+  folder.architecture = "qwen4exp";
+  folder.layerCount = 6;
+  folder.embeddingWidth = 8;
+  folder.residualStreams = 4;
+  const auto geometry = nativeGgufStrataGeometry(folder);
+  BOOST_CHECK_EQUAL(geometry.layerCount, 6u);
+  BOOST_CHECK_EQUAL(geometry.embeddingWidth, 8u);
+  BOOST_CHECK_EQUAL(geometry.prefillWidth, 32u);
+  BOOST_CHECK_EQUAL(geometry.verifyWidth, 44u);
+
+  const auto rejects = [&] (auto change) {
+    auto wrong = folder;
+    change(wrong);
+    BOOST_CHECK_EXCEPTION(nativeGgufStrataGeometry(wrong), std::invalid_argument,
+      [] (const auto& error) {
+        return std::string_view(error.what()) == "DI_GGUF_STRATA_GEOMETRY";
+      });
+  };
+  rejects([] (auto& value) { value.architecture = "llama"; });
+  rejects([] (auto& value) { value.residualStreams = 2; });
+  rejects([] (auto& value) { value.layerCount = 0; });
+  rejects([] (auto& value) { value.embeddingWidth = 0; });
+  rejects([] (auto& value) { value.embeddingWidth = 16385; });
 }
 
 BOOST_AUTO_TEST_CASE(IndexValidatesTypesShapesOffsetsAndMetadata)
@@ -318,6 +398,22 @@ BOOST_AUTO_TEST_CASE(IndexValidatesTypesShapesOffsetsAndMetadata)
   BOOST_CHECK_EQUAL(index.fileSize, std::filesystem::file_size(path));
   BOOST_CHECK_EQUAL(nativeGgufTensorBytes(GgufTensorType::IQ2_XXS, {256, 2}), 132u);
   BOOST_CHECK_EQUAL(nativeGgufTensorBytes(GgufTensorType::IQ4_NL, {32}), 18u);
+}
+
+BOOST_AUTO_TEST_CASE(IndexReadsAdditionalPackedTensorTypes)
+{
+  TempDirectory directory;
+  const auto path = directory.path("packed.gguf");
+  for (const auto& [id, block, bytes, name] :
+       std::array<std::tuple<std::uint32_t, std::uint64_t, std::uint64_t, const char*>, 5>{{
+         {34, 256, 54, "TQ1_0"}, {35, 256, 66, "TQ2_0"}, {39, 32, 17, "MXFP4"},
+         {40, 64, 36, "NVFP4"}, {41, 128, 18, "Q1_0"}}}) {
+    writeFile(path, makeShard({{"toy.weight", {block, 2}, id, 0}}));
+    const auto index = nativeReadGgufShardIndex(path);
+    BOOST_REQUIRE_EQUAL(index.tensors.size(), 1u);
+    BOOST_CHECK_EQUAL(nativeGgufTensorTypeName(index.tensors.front().type), name);
+    BOOST_CHECK_EQUAL(index.tensors.front().dataBytes, 2 * bytes);
+  }
 }
 
 BOOST_AUTO_TEST_CASE(IndexRejectsMalformedHeadersAndBounds)
@@ -1503,6 +1599,154 @@ BOOST_AUTO_TEST_CASE(CpuExpertRunsThePinnedTripletFromColdAndCachedWeights)
     [](const auto& error) { return std::string(error.what()).find("GGUF_BLOCK_DIGEST_MISMATCH") == 0; });
 }
 
+BOOST_AUTO_TEST_CASE(CpuExpertRunsKQuantPackedTripletsFromNvmeAndHost)
+{
+  // Each K-quant super-block holds exactly one 256-wide matrix row.
+  constexpr std::size_t WIDTH = 256;
+  constexpr std::size_t EXPERTS = 2;
+  struct Packing
+  {
+    GgufTensorType type;
+    std::array<float, 3> routed;
+  };
+  const std::array<Packing, 2> packings{{
+    {GgufTensorType::Q4_K, {1.0f, 2.0f, 3.0f}},
+    {GgufTensorType::Q6_K, {2.0f, 3.0f, 1.0f}},
+  }};
+  std::optional<std::vector<float>> previous;
+  for (const auto& pack : packings) {
+    TempDirectory directory;
+    const auto metadata = directory.path("metadata.gguf");
+    const auto weights = directory.path("weights.gguf");
+    auto metadataBytes = makePipelineMetadata({0}, {}, {}, -1, 1, true);
+    const std::string metadataText(metadataBytes.begin(), metadataBytes.end());
+    const auto patchMetadata = [&](const std::string& key, std::uint32_t value) {
+      const auto found = metadataText.find("deepseek41." + key);
+      BOOST_REQUIRE(found != std::string::npos);
+      // The key string is followed by its metadata type then the u32 value.
+      const auto at = found + std::string("deepseek41." + key).size() +
+                      sizeof(std::uint32_t);
+      for (unsigned byte = 0; byte < 4; ++byte)
+        metadataBytes[at + byte] = static_cast<std::uint8_t>(value >> (8 * byte));
+    };
+    patchMetadata("embedding_length", WIDTH);
+    patchMetadata("expert_feed_forward_length", WIDTH);
+    writeFile(metadata, metadataBytes);
+
+    const auto blockBytes = nativeGgufTypeBlockBytes(pack.type);
+    const auto sharedBytes = blockBytes * WIDTH;
+    const auto routedBytes = sharedBytes * EXPERTS;
+    const auto routerBytes = WIDTH * EXPERTS * sizeof(std::uint16_t);
+    const auto biasBytes = EXPERTS * sizeof(float);
+    const auto sharedGate = 3 * routedBytes;
+    const auto sharedUp = sharedGate + sharedBytes;
+    const auto sharedDown = sharedUp + sharedBytes;
+    const auto router = sharedDown + sharedBytes;
+    const auto bias = router + routerBytes;
+    const auto dataBytes = bias + biasBytes;
+    const auto routedType = static_cast<std::uint32_t>(pack.type);
+    const std::vector<std::uint64_t> routedShape{WIDTH, WIDTH, EXPERTS};
+    const std::vector<std::uint64_t> sharedShape{WIDTH, WIDTH};
+    const std::vector<TensorSpec> tensors{
+      {"blk.0.ffn_gate_exps.weight", routedShape, routedType, 0},
+      {"blk.0.ffn_up_exps.weight", routedShape, routedType, routedBytes},
+      {"blk.0.ffn_down_exps.weight", routedShape, routedType, 2 * routedBytes},
+      {"blk.0.ffn_gate_shexp.weight", sharedShape, routedType, sharedGate},
+      {"blk.0.ffn_up_shexp.weight", sharedShape, routedType, sharedUp},
+      {"blk.0.ffn_down_shexp.weight", sharedShape, routedType, sharedDown},
+      {"blk.0.ffn_gate_inp.weight", {WIDTH, EXPERTS},
+       static_cast<std::uint32_t>(GgufTensorType::BF16), router},
+      {"blk.0.exp_probs_b.bias", {EXPERTS},
+       static_cast<std::uint32_t>(GgufTensorType::F32), bias}};
+    auto bytes = makeShard(tensors, false, 3, dataBytes);
+    const auto base = bytes.size() - dataBytes;
+    // The constant scale selects one exact representable weight per row.  Q4_K
+    // stores it as the super-block scale of unit sub-scales and nibbles; Q6_K
+    // uses unit int8 scales and the signed code 33 (decoded value 1).
+    const auto writeBlock = [&](std::uint64_t offset, float scale) {
+      const auto at = base + offset;
+      const auto half = ggml_fp32_to_fp16(scale);
+      if (pack.type == GgufTensorType::Q4_K) {
+        const auto zero = ggml_fp32_to_fp16(0.0f);
+        std::memcpy(bytes.data() + at, &half, sizeof(half));
+        std::memcpy(bytes.data() + at + 2, &zero, sizeof(zero));
+        const std::array<std::uint8_t, 12> scales{1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1};
+        for (std::size_t index = 0; index < scales.size(); ++index)
+          bytes[at + 4 + index] = scales[index];
+        for (std::size_t index = 0; index < 128; ++index)
+          bytes[at + 16 + index] = 0x11;
+      }
+      else {
+        for (std::size_t index = 0; index < 128; ++index)
+          bytes[at + index] = 0x11;
+        for (std::size_t index = 0; index < 64; ++index)
+          bytes[at + 128 + index] = 0xAA;
+        for (std::size_t index = 0; index < 16; ++index)
+          bytes[at + 192 + index] = 0x01;
+        std::memcpy(bytes.data() + at + 208, &half, sizeof(half));
+      }
+    };
+    const auto writeRows = [&](std::uint64_t offset, std::size_t rows, float value) {
+      for (std::size_t row = 0; row < rows; ++row)
+        writeBlock(offset + row * blockBytes, value);
+    };
+    writeRows(0, EXPERTS * WIDTH, pack.routed[0]);
+    writeRows(routedBytes, EXPERTS * WIDTH, pack.routed[1]);
+    writeRows(2 * routedBytes, EXPERTS * WIDTH, pack.routed[2]);
+    writeRows(sharedGate, WIDTH, 1.0f);
+    writeRows(sharedUp, WIDTH, 1.0f);
+    writeRows(sharedDown, WIDTH, 1.0f);
+    writeFile(weights, bytes);
+
+    const auto index = directory.path("index.json");
+    const auto inventory = nativeGgufMaterialIndexJson({metadata, weights});
+    std::ofstream(index) << inventory;
+    const auto pin = nativePlanningDigest(inventory);
+    auto role = std::make_shared<NativeSelectionRoleV3>();
+    role->layerEnd = 1;
+    role->adapterId = "deepseek-v41";
+    role->ggufMaterialIndexDigest = pin;
+    auto material = std::make_shared<const GgufPipelineMaterials>(GgufPipelineMaterials{
+      role, nativeOpenPinnedGgufMaterialIndexFile(index, pin)});
+    GgufCpuExpert runner(material, 12 * sharedBytes, 8 << 20, 2);
+    const std::vector<float> input(WIDTH, 0.005f);
+    const auto cold = runner.run(0, 0, input, GgufExpertTier::NVME);
+    const auto host = runner.run(0, 0, input, GgufExpertTier::HOST);
+    BOOST_REQUIRE_EQUAL(cold.size(), input.size());
+    BOOST_CHECK(cold == host);
+    BOOST_CHECK_NE(cold.front(), 0.0f);
+    // Constant operands make the Q8_K activation rounding exact, so the
+    // analytical silu(scale * sum) result can be compared tightly.
+    const auto sum = static_cast<double>(input.front()) * WIDTH;
+    const auto gate = static_cast<double>(pack.routed[0]) * sum;
+    const auto up = static_cast<double>(pack.routed[1]) * sum;
+    BOOST_REQUIRE(std::abs(gate) < 10.0);
+    BOOST_REQUIRE(std::abs(up) < 10.0);
+    const auto expected = static_cast<double>(pack.routed[2]) * WIDTH *
+      gate / (1.0 + std::exp(-gate)) * up;
+    const auto tolerance = 1e-5 * (1.0 + std::abs(expected));
+    for (const auto value : cold)
+      BOOST_CHECK_SMALL(static_cast<double>(value) - expected, tolerance);
+
+    // The same packed rows through the host backend exercise the production
+    // Q8_K activation ABI check without claiming CUDA hardware coverage.
+    GgufCpuExpert accelerated(material, 12 * sharedBytes, 8 << 20, 2,
+      GgufExpertBackend{
+        std::shared_ptr<ggml_backend>(ggml_backend_cpu_init(), ggml_backend_free),
+        12 * sharedBytes, 8 << 20});
+    const auto device = accelerated.run(0, 0, input, GgufExpertTier::NVME);
+    BOOST_REQUIRE_EQUAL(device.size(), cold.size());
+    for (std::size_t index = 0; index < device.size(); ++index)
+      BOOST_CHECK_SMALL(static_cast<double>(device[index]) - cold[index], tolerance);
+
+    if (previous) {
+      BOOST_REQUIRE_EQUAL(previous->size(), cold.size());
+      BOOST_CHECK(*previous != cold);
+    }
+    previous = cold;
+  }
+}
+
 BOOST_AUTO_TEST_CASE(CpuSlidingWindowKeepsOnlyCausalRowsAndDoesNotMutatePriorState)
 {
   TempDirectory directory;
@@ -2219,6 +2463,81 @@ BOOST_AUTO_TEST_CASE(CpuStageRunsClosedRangesAndRollsBackAfterOutputFailure)
   BOOST_CHECK_EXCEPTION(GgufCpuStage(whole, limits), std::runtime_error, [](const auto& error) {
     return std::string(error.what()) == "GGUF_CPU_STAGE_STATE_BUDGET";
   });
+}
+
+BOOST_AUTO_TEST_CASE(CpuStageRunsQ8_0EdgesAgainstF32Fixture)
+{
+  constexpr auto WIDTH = ndnsf::test::deepseek::GGUF_STAGE_FIXTURE_WIDTH;
+  TempDirectory directory;
+  const auto metadata = directory.path("metadata.gguf");
+  const auto f32Weights = directory.path("weights-f32.gguf");
+  const auto f32Output = directory.path("output-f32.gguf");
+  ndnsf::test::deepseek::writeGgufStageFixture(metadata, f32Weights, f32Output);
+  const auto q8Weights = directory.path("weights-q8.gguf");
+  const auto q8Output = directory.path("output-q8.gguf");
+  ndnsf::test::deepseek::writeGgufStageFixture(
+    metadata, q8Weights, q8Output, ndnsf::test::deepseek::GgufStageEdgePacking::Q8_0);
+
+  const auto q8BlockBytes = nativeGgufTypeBlockBytes(GgufTensorType::Q8_0);
+  BOOST_CHECK_EQUAL(q8BlockBytes, 34u);
+  const auto q8WeightIndex = nativeReadGgufShardIndex(q8Weights);
+  const auto q8OutputIndex = nativeReadGgufShardIndex(q8Output);
+  const auto embedding = std::find_if(q8WeightIndex.tensors.begin(), q8WeightIndex.tensors.end(),
+    [](const auto& tensor) { return tensor.name == "token_embd.weight"; });
+  BOOST_REQUIRE(embedding != q8WeightIndex.tensors.end());
+  BOOST_CHECK(embedding->type == GgufTensorType::Q8_0);
+  BOOST_CHECK(embedding->shape == (std::vector<std::uint64_t>{WIDTH, 3}));
+  BOOST_CHECK_EQUAL(embedding->dataBytes, 3 * q8BlockBytes);
+  const auto head = std::find_if(q8OutputIndex.tensors.begin(), q8OutputIndex.tensors.end(),
+    [](const auto& tensor) { return tensor.name == "output.weight"; });
+  BOOST_REQUIRE(head != q8OutputIndex.tensors.end());
+  BOOST_CHECK(head->type == GgufTensorType::Q8_0);
+  BOOST_CHECK(head->shape == (std::vector<std::uint64_t>{WIDTH, 3}));
+  BOOST_CHECK_EQUAL(head->dataBytes, 3 * q8BlockBytes);
+  const auto norm = std::find_if(q8OutputIndex.tensors.begin(), q8OutputIndex.tensors.end(),
+    [](const auto& tensor) { return tensor.name == "output_norm.weight"; });
+  BOOST_REQUIRE(norm != q8OutputIndex.tensors.end());
+  BOOST_CHECK(norm->type == GgufTensorType::F32);
+  BOOST_CHECK_EQUAL(norm->dataBytes, WIDTH * sizeof(float));
+
+  const auto makeMaterial = [&](const std::filesystem::path& weights,
+                                const std::filesystem::path& output,
+                                const std::filesystem::path& index) {
+    const auto inventory = nativeGgufMaterialIndexJson({metadata, weights, output});
+    std::ofstream(index) << inventory;
+    const auto pin = nativePlanningDigest(inventory);
+    auto role = std::make_shared<NativeSelectionRoleV3>();
+    role->adapterId = "deepseek-v41";
+    role->layerBegin = 0;
+    role->layerEnd = 3;
+    role->ggufMaterialIndexDigest = pin;
+    return std::make_shared<const GgufPipelineMaterials>(GgufPipelineMaterials{
+      role, nativeOpenPinnedGgufMaterialIndexFile(index, pin)});
+  };
+  GgufCpuStageLimits limits{8, 1U << 20, 1U << 20, 4U << 20, 4U << 20,
+                            4U << 20, 4U << 20, 4U << 20, 4U << 20, 2};
+  const auto f32Material = makeMaterial(f32Weights, f32Output, directory.path("index-f32.json"));
+  const auto q8Material = makeMaterial(q8Weights, q8Output, directory.path("index-q8.json"));
+  GgufCpuStage f32Stage(f32Material, limits);
+  GgufCpuStage q8Stage(q8Material, limits);
+  const auto reference = f32Stage.run(0, {0, 1, 2}, {});
+  const auto quantized = q8Stage.run(0, {0, 1, 2}, {});
+  const auto expected = ndnsf::test::deepseek::ggufStageFixtureLogits();
+  // Q8_0 MatMul also quantizes each activation row. Both fixture peaks use
+  // FP16 scale exponent -5 after division by 127, with a 2^-15 scale step.
+  const auto roundedPeak = [] (double peak) {
+    constexpr double scaleStepsPerUnit = 32768.0;
+    return 127.0 * std::round(peak * scaleStepsPerUnit / 127.0) / scaleStepsPerUnit;
+  };
+  const auto a = roundedPeak(std::sqrt(32.0));
+  const auto b = roundedPeak(4.0);
+  const std::array<double, 9> q8Expected{a, 0, -a, 0, a, a, b, -b, -2 * b};
+  BOOST_REQUIRE_EQUAL(reference.logits.size(), expected.size());
+  BOOST_REQUIRE_EQUAL(quantized.logits.size(), q8Expected.size());
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    BOOST_CHECK_SMALL(reference.logits[i] - expected[i], 1e-5f);
+    BOOST_CHECK_SMALL(quantized.logits[i] - q8Expected[i], 1e-5);
+  }
 }
 #endif
 
@@ -3155,6 +3474,51 @@ BOOST_AUTO_TEST_CASE(StrataStageProtocolCarriesPrefillStepResetAndBoundaries)
   BOOST_REQUIRE_EQUAL(logits.size(), 7u);
   BOOST_CHECK_EQUAL(logits.front(), 0.0F);
   BOOST_CHECK_EQUAL(logits.back(), 6.0F);
+}
+
+BOOST_AUTO_TEST_CASE(StrataStageProtocolUsesDerivedGeometryAndRejectsMismatch)
+{
+  TempDirectory directory;
+  const auto runner = writeStrataStageToy(directory, "strata-stage-derived.py");
+  GgufStrataStageProtocol protocol;
+  protocol.contextTokens = 16;
+  protocol.timeoutMs = 2000;
+  protocol.layers = {0, 2};
+  protocol.totalLayers = 4;
+  protocol.vocabularySize = 7;
+  // A non-default decoder width of 2 gives 4*2 prefill and 4*2+2+4 verify.
+  protocol.prefillWidth = 8;
+  protocol.verifyWidth = 14;
+  protocol.maxPrefillChunk = 2;
+  GgufServeBackend front({runner.string(), "0", "2", "4", "8", "14", "7", "2"}, protocol);
+  front.clear();
+  const auto prefill = front.advanceStrataStage({1, 2}, true);
+  BOOST_REQUIRE_EQUAL(prefill.size(), 2 * protocol.prefillWidth);
+  BOOST_CHECK_EQUAL(prefill.front(), 0.0F);
+  BOOST_CHECK_EQUAL(prefill.back(), 15.0F);
+  const auto step = front.advanceStrataStage({3}, false);
+  BOOST_REQUIRE_EQUAL(step.size(), protocol.verifyWidth);
+  BOOST_CHECK_EQUAL(step.back(), 13.0F);
+
+  auto finalProtocol = protocol;
+  finalProtocol.layers = {2, 4};
+  GgufServeBackend back({runner.string(), "2", "4", "4", "8", "14", "7", "2"}, finalProtocol);
+  back.clear();
+  std::vector<float> prefillResidual;
+  for (const auto token : {1.0F, 2.0F})
+    prefillResidual.insert(prefillResidual.end(), protocol.prefillWidth, token);
+  BOOST_CHECK(back.advanceStrataStage({1, 2}, true, prefillResidual).empty());
+  const std::vector<float> stepResidual(protocol.verifyWidth, 3.0F);
+  const auto logits = back.advanceStrataStage({3}, false, stepResidual);
+  BOOST_REQUIRE_EQUAL(logits.size(), protocol.vocabularySize);
+  BOOST_CHECK_EQUAL(logits.front(), 0.0F);
+  BOOST_CHECK_EQUAL(logits.back(), 6.0F);
+
+  BOOST_CHECK_EXCEPTION(
+    GgufServeBackend({runner.string(), "0", "2", "4", "8", "13", "7", "2"}, protocol),
+    std::runtime_error, [] (const auto& error) {
+      return std::string_view(error.what()) == "GGUF_STRATA_STAGE_READY";
+    });
 }
 
 BOOST_AUTO_TEST_CASE(StrataStageProtocolRejectsLocalInputsAndPoisonsBadReply)

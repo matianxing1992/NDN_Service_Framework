@@ -2,6 +2,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-split.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/OnnxRuntimeSessionCache.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/CudaDeviceIdentity.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/onnx/cuda-device-memory.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/onnx-runtime-graph-metadata.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/onnx-tensor-exchange.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/onnx-tensor-type.hpp"
@@ -1024,17 +1025,8 @@ private:
       std::vector<std::size_t> arenaValues;
       const auto gpuMemLimit = runnerMetadataValue(spec, {"gpuMemLimitMb", "gpu_mem_limit_mb"});
       if (!gpuMemLimit.empty()) {
-        if (gpuMemLimit.size() > 6 ||
-            !std::all_of(gpuMemLimit.begin(), gpuMemLimit.end(),
-                         [] (char ch) { return ch >= '0' && ch <= '9'; })) {
-          throw std::invalid_argument("invalid gpuMemLimitMb runner metadata");
-        }
-        const std::uint64_t megabytes = std::stoull(gpuMemLimit);
-        if (megabytes == 0 || megabytes > 65536) {
-          throw std::invalid_argument("invalid gpuMemLimitMb runner metadata");
-        }
         arenaKeys.push_back("max_mem");
-        arenaValues.push_back(static_cast<std::size_t>(megabytes * 1024ULL * 1024ULL));
+        arenaValues.push_back(parseCudaMemoryLimitBytes(gpuMemLimit));
       }
       const auto arenaSetting = runnerMetadataValue(
         spec, {"arenaExtendStrategy", "arena_extend_strategy"});
@@ -1206,15 +1198,7 @@ makeSessionOptions(
     const auto gpuMemLimit = runnerMetadataValue(spec, {"gpuMemLimitMb", "gpu_mem_limit_mb"});
     std::string gpuMemLimitBytes;
     if (!gpuMemLimit.empty()) {
-      std::uint64_t megabytes = 0;
-      if (gpuMemLimit.size() > 6 ||
-          !std::all_of(gpuMemLimit.begin(), gpuMemLimit.end(),
-                       [] (char ch) { return ch >= '0' && ch <= '9'; }))
-        throw std::invalid_argument("invalid gpuMemLimitMb runner metadata");
-      megabytes = std::stoull(gpuMemLimit);
-      if (megabytes == 0 || megabytes > 65536)
-        throw std::invalid_argument("invalid gpuMemLimitMb runner metadata");
-      gpuMemLimitBytes = std::to_string(megabytes * 1024ULL * 1024ULL);
+      gpuMemLimitBytes = std::to_string(parseCudaMemoryLimitBytes(gpuMemLimit));
       keys.push_back("gpu_mem_limit");
       values.push_back(gpuMemLimitBytes.c_str());
     }
@@ -1416,6 +1400,8 @@ sampleKvState(const Ort::Value& value, const std::string& inputName, bool comple
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16: sample.elementType = "bfloat16"; width = 2; break;
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64: sample.elementType = "int64"; width = 8; break;
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32: sample.elementType = "int32"; width = 4; break;
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8: sample.elementType = "int8"; width = 1; break;
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8: sample.elementType = "uint8"; width = 1; break;
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL: sample.elementType = "bool"; width = 1; break;
     default: throw std::runtime_error("unsupported qualification KV scalar type");
   }
@@ -1482,6 +1468,14 @@ sampleKvState(const Ort::Value& value, const std::string& inputName, bool comple
       std::int32_t scalar;
       std::memcpy(&scalar, bytes.data(), sizeof(scalar));
       number = scalar;
+    }
+    else if (sample.elementType == "int8") {
+      std::int8_t scalar;
+      std::memcpy(&scalar, bytes.data(), sizeof(scalar));
+      number = scalar;
+    }
+    else if (sample.elementType == "uint8") {
+      number = bytes.front();
     }
     else {
       if (bytes.front() > 1)
@@ -3988,26 +3982,37 @@ OnnxRuntimeModelRunner::runStreamedImpl(const RoleExecutionContext& ctx)
     }
     const auto tensors = decodeTensorBundle(outputBundle->second.payload);
     const auto& logits = findTensor(tensors, "logits");
-    if (logits.elementType != TensorElementType::Float32 || logits.shape.size() < 2) {
+    const auto type = logits.elementType;
+    if ((type != TensorElementType::Float32 && type != TensorElementType::Float16 &&
+         type != TensorElementType::BFLOAT16) || logits.shape.size() < 2) {
       throw std::invalid_argument(
-        "streaming ONNX runner requires float32 logits with a sequence dimension");
+        "streaming ONNX runner requires floating-point logits with a sequence dimension");
     }
+    const auto width = tensorElementByteSize(type);
     const auto vocabulary = static_cast<std::size_t>(logits.shape.back());
-    if (vocabulary == 0 || logits.payload.size() % (vocabulary * sizeof(float)) != 0) {
+    if (vocabulary == 0 || vocabulary > logits.payload.size() / width ||
+        logits.payload.size() % (vocabulary * width) != 0) {
       throw std::invalid_argument("streaming ONNX logits shape is invalid");
     }
-    const auto sequence = logits.payload.size() / (vocabulary * sizeof(float));
-    // Argmax over the last row, read value by value through memcpy. The payload is a byte vector
-    // and only byte-aligned, so casting it to float* is unaligned access; the same defect was
-    // reported by UBSan in the tensor codec's sum helper.
-    const auto rowOffset = (sequence - 1) * vocabulary * sizeof(float);
+    // Read the last row without requiring the byte-vector payload to be scalar-aligned.
+    const auto* row = logits.payload.data() + logits.payload.size() - vocabulary * width;
+    const auto readLogit = [row, type, width] (std::size_t index) {
+      const auto* bytes = row + index * width;
+      if (type == TensorElementType::Float32) {
+        float value;
+        std::memcpy(&value, bytes, sizeof(value));
+        return value;
+      }
+      std::uint16_t bits;
+      std::memcpy(&bits, bytes, sizeof(bits));
+      if (type == TensorElementType::Float16)
+        return Ort::Float16_t::FromBits(bits).ToFloat();
+      return Ort::BFloat16_t::FromBits(bits).ToFloat();
+    };
     std::size_t bestIndex = 0;
-    float bestValue = 0.0f;
-    std::memcpy(&bestValue, logits.payload.data() + rowOffset, sizeof(float));
+    auto bestValue = readLogit(0);
     for (std::size_t index = 1; index < vocabulary; ++index) {
-      float value = 0.0f;
-      std::memcpy(&value, logits.payload.data() + rowOffset + index * sizeof(float),
-                  sizeof(float));
+      const auto value = readLogit(index);
       if (value > bestValue) {
         bestValue = value;
         bestIndex = index;

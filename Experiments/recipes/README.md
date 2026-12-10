@@ -16,8 +16,9 @@ python3 -m venv /path/to/model-tools
   --recipe qwen3-0.6b-int4 --asset-root /persistent/models/qwen3-0.6b-int4-v1 --allow-download
 ```
 
-The parent of `--asset-root` must already exist. The preparer needs at least 4 GiB free for
-source and conversion outputs. It retains roughly 1.8 GiB of immutable model inputs and outputs,
+The parent of `--asset-root` must already exist. The preparer estimates disk space from the
+recipe's staged file sizes and the larger of the intermediate and canonical outputs. The 0.6B
+recipe retains roughly 1.8 GiB of immutable model inputs and outputs. The preparer
 uses one exclusive purpose lock, rejects an existing incomplete directory, and removes its own
 large partial output after failure or interruption. Choose persistent model storage outside the
 checkout and temporary directories. Reusing a SEALED directory rechecks all committed files and
@@ -32,7 +33,8 @@ weights, insufficient space or failed conversion cannot produce an admissible SE
 `qwen3-4b-q4f16.json` pins a Qwen3-4B ONNX export with separate INT4 weight files
 and FP16 attention state. The same preparer verifies the raw files, rebases their
 external tensor ranges into one sidecar, and verifies the final graph and sidecar
-before sealing the manifest.
+before sealing the manifest. Use `--recipe qwen3-4b-q4f16` for this pin or
+`--recipe-file` to supply an explicit recipe for an inline or external ONNX export.
 
 ```sh
 /path/to/model-tools/bin/python Experiments/prepare-model-assets.py \
@@ -46,7 +48,7 @@ the same filesystem, the preparer links verified source files into the package
 and allocates space for the canonical graph and sidecar. With a mirror on a
 separate filesystem, it also budgets space for the source copies.
 
-The asset contains two distinct representations of the same upstream model. `sourceModel`
+The 0.6B asset contains two representations of the same upstream model. Its `sourceModel`
 is the original inline `onnx/model_q4.onnx` for automatic ONNX inspection. `canonicalGraph` and
 `canonicalWeights` are the normalized external-data representation used by TP diagnostics.
 Their identities must not be substituted for one another. Historical diagnostic token fixtures
@@ -112,7 +114,9 @@ printf '%s  %s\n' acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a1539769698326
 Use the returned `directory` as the local Provider cache entry. The explicit
 `tests/minindn/run-spec282-gguf-folder.py` launcher takes that directory via `--gguf-cache-dir`,
 the compatible tokenizer via `--tokenizer`, and a frozen input/output reference via
-`--reference`. The llama.cpp runner uses the optional llama.cpp v1.1.1 SDK
+`--reference`. The launcher reads the architecture and EOS from the prepared GGUF metadata.
+Use `--architecture` or `--eos-token-id` to require a specific match. The llama.cpp runner uses
+the optional llama.cpp v1.1.1 SDK
 (`1579b02545274244eb159d204218d8dfab37baf0`). Pass `--llama-prefix=/path/to/llama-sdk` to Waf
 or after `--` in `install_ndnsf_stack.sh` when installing the GGUF runner.
 

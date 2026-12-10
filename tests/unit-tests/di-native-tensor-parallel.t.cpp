@@ -1348,152 +1348,173 @@ BOOST_AUTO_TEST_CASE(SlicedMatMulNBitsMatchesTheUnsplitKernel)
   // The shard arithmetic is only useful if the sliced initializers still produce
   // the same numbers through the real MatMulNBits kernel. Reimplementing the
   // multiply here would check the helper against itself, so this case builds
-  // genuine ONNX graphs and runs them in ORT.
-  constexpr std::uint64_t K = 64;      // two 32-wide blocks
-  constexpr std::uint64_t N = 8;
-  constexpr std::uint64_t blocks = K / qwen::QWEN_INT4_BLOCK_SIZE;
-  constexpr std::uint64_t rowBytes = blocks * qwen::QWEN_INT4_BLOB_BYTES;
-
-  // One environment for the whole case; every session below borrows it.
+  // genuine ONNX graphs and runs them in ORT. The same toy is repeated for every
+  // block width the source graph may declare, with per-block scales rather than
+  // one scale for the whole tensor.
   Ort::Env& ortEnv = testOrtEnv();
 
-  std::mt19937 rng(7);
-  std::vector<std::uint8_t> packed(N * rowBytes, 0);
-  for (auto& byte : packed) byte = std::uint8_t(rng() & 0xFF);
-  std::vector<float> scales(N * blocks, 0.5f);
-  std::vector<float> activation(2 * K);
-  for (auto& value : activation) value = float(int(rng() % 21) - 10) * 0.25f;
+  for (const std::uint64_t blockSize : {16, 32, 64, 128, 256}) {
+    BOOST_TEST_CONTEXT("MatMulNBits block " << blockSize) {
+      constexpr std::uint64_t N = 8;
+      const auto K = blockSize * 2;      // two blocks at every supported width
+      const auto blocks = K / blockSize;
+      const auto blobBytes = qwen::qwenInt4BlobBytes(blockSize);
+      const auto rowBytes = blocks * blobBytes;
 
-  const auto scaleBytes = [&] {
-    std::vector<std::uint8_t> bytes(scales.size() * sizeof(float));
-    std::memcpy(bytes.data(), scales.data(), bytes.size());
-    return bytes;
-  }();
-  const auto toFloat = [] (const std::vector<std::uint8_t>& bytes) {
-    std::vector<float> values(bytes.size() / sizeof(float));
-    std::memcpy(values.data(), bytes.data(), bytes.size());
-    return values;
-  };
+      std::mt19937 rng(static_cast<std::mt19937::result_type>(7 + blockSize));
+      std::vector<std::uint8_t> packed(static_cast<std::size_t>(N * rowBytes), 0);
+      for (auto& byte : packed) byte = std::uint8_t(rng() & 0xFF);
+      std::vector<float> scales(static_cast<std::size_t>(N * blocks));
+      for (std::size_t index = 0; index < scales.size(); ++index)
+        scales[index] = 0.25f + 0.01f * float(index % 7);
+      std::vector<float> activation(2 * K);
+      for (auto& value : activation) value = float(int(rng() % 21) - 10) * 0.25f;
 
-  // Build and run one MatMulNBits graph. Input is [1, 2, k], output [1, 2, n].
-  const auto runKernel = [&] (std::uint64_t k, std::uint64_t n,
-                              const std::vector<std::uint8_t>& weight,
-                              const std::vector<float>& rankScales,
-                              const std::vector<float>& input) {
-    onnx::ModelProto model;
-    model.set_ir_version(7);
-    auto* opset = model.add_opset_import();
-    opset->set_domain(""); opset->set_version(17);
-    auto* ms = model.add_opset_import();
-    ms->set_domain("com.microsoft"); ms->set_version(1);
-    auto* graph = model.mutable_graph(); graph->set_name("spec224-shard-math");
-    auto* node = graph->add_node();
-    node->set_name("mm"); node->set_op_type("MatMulNBits");
-    node->set_domain("com.microsoft");
-    node->add_input("A"); node->add_input("B"); node->add_input("S");
-    node->add_output("Y");
-    const auto addInt = [&] (const char* name, std::int64_t value) {
-      auto* attribute = node->add_attribute();
-      attribute->set_name(name);
-      attribute->set_type(onnx::AttributeProto::INT);
-      attribute->set_i(value);
-    };
-    addInt("K", std::int64_t(k));
-    addInt("N", std::int64_t(n));
-    addInt("bits", 4);
-    addInt("block_size", std::int64_t(qwen::QWEN_INT4_BLOCK_SIZE));
+      const auto scaleBytes = [&] {
+        std::vector<std::uint8_t> bytes(scales.size() * sizeof(float));
+        std::memcpy(bytes.data(), scales.data(), bytes.size());
+        return bytes;
+      }();
+      const auto toFloat = [] (const std::vector<std::uint8_t>& bytes) {
+        std::vector<float> values(bytes.size() / sizeof(float));
+        std::memcpy(values.data(), bytes.data(), bytes.size());
+        return values;
+      };
 
-    auto* weightInit = graph->add_initializer();
-    weightInit->set_name("B");
-    weightInit->set_data_type(onnx::TensorProto_DataType_UINT8);
-    weightInit->add_dims(std::int64_t(n));
-    weightInit->add_dims(std::int64_t(k / qwen::QWEN_INT4_BLOCK_SIZE));
-    weightInit->add_dims(std::int64_t(qwen::QWEN_INT4_BLOB_BYTES));
-    weightInit->set_raw_data(weight.data(), weight.size());
+      // Build and run one MatMulNBits graph. Input is [1, 2, k], output [1, 2, n].
+      const auto runKernel = [&] (std::uint64_t k, std::uint64_t n,
+                                  const std::vector<std::uint8_t>& weight,
+                                  const std::vector<float>& rankScales,
+                                  const std::vector<float>& input) {
+        onnx::ModelProto model;
+        model.set_ir_version(7);
+        auto* opset = model.add_opset_import();
+        opset->set_domain(""); opset->set_version(17);
+        auto* ms = model.add_opset_import();
+        ms->set_domain("com.microsoft"); ms->set_version(1);
+        auto* graph = model.mutable_graph(); graph->set_name("spec224-shard-math");
+        auto* node = graph->add_node();
+        node->set_name("mm"); node->set_op_type("MatMulNBits");
+        node->set_domain("com.microsoft");
+        node->add_input("A"); node->add_input("B"); node->add_input("S");
+        node->add_output("Y");
+        const auto addInt = [&] (const char* name, std::int64_t value) {
+          auto* attribute = node->add_attribute();
+          attribute->set_name(name);
+          attribute->set_type(onnx::AttributeProto::INT);
+          attribute->set_i(value);
+        };
+        addInt("K", std::int64_t(k));
+        addInt("N", std::int64_t(n));
+        addInt("bits", 4);
+        addInt("block_size", std::int64_t(blockSize));
 
-    auto* scaleInit = graph->add_initializer();
-    scaleInit->set_name("S");
-    scaleInit->set_data_type(onnx::TensorProto_DataType_FLOAT);
-    scaleInit->add_dims(std::int64_t(rankScales.size()));
-    scaleInit->set_raw_data(rankScales.data(), rankScales.size() * sizeof(float));
+        auto* weightInit = graph->add_initializer();
+        weightInit->set_name("B");
+        weightInit->set_data_type(onnx::TensorProto_DataType_UINT8);
+        weightInit->add_dims(std::int64_t(n));
+        weightInit->add_dims(std::int64_t(k / blockSize));
+        weightInit->add_dims(std::int64_t(blobBytes));
+        weightInit->set_raw_data(weight.data(), weight.size());
 
-    const auto addIO = [&] (const char* name, bool input) {
-      auto* value = input ? graph->add_input() : graph->add_output();
-      value->set_name(name);
-      auto* tensor = value->mutable_type()->mutable_tensor_type();
-      tensor->set_elem_type(onnx::TensorProto_DataType_FLOAT);
-      tensor->mutable_shape()->add_dim()->set_dim_value(1);
-      tensor->mutable_shape()->add_dim()->set_dim_value(2);
-      tensor->mutable_shape()->add_dim()->set_dim_value(std::int64_t(input ? k : n));
-    };
-    addIO("A", true);
-    addIO("Y", false);
+        auto* scaleInit = graph->add_initializer();
+        scaleInit->set_name("S");
+        scaleInit->set_data_type(onnx::TensorProto_DataType_FLOAT);
+        scaleInit->add_dims(std::int64_t(rankScales.size()));
+        scaleInit->set_raw_data(rankScales.data(), rankScales.size() * sizeof(float));
 
-    std::string bytes;
-    model.SerializeToString(&bytes);
-    Ort::SessionOptions options;
-    options.SetIntraOpNumThreads(1);
-    Ort::Session session(ortEnv, bytes.data(), bytes.size(), options);
-    const std::vector<std::int64_t> shape{1, 2, std::int64_t(k)};
-    auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-    auto inputValue = Ort::Value::CreateTensor<float>(memory,
-      const_cast<float*>(input.data()), input.size(), shape.data(), shape.size());
-    const char* inputNames[] = {"A"};
-    const char* outputNames[] = {"Y"};
-    auto outputs = session.Run(Ort::RunOptions{nullptr}, inputNames, &inputValue, 1,
-                               outputNames, 1);
-    const auto* data = outputs[0].GetTensorData<float>();
-    return std::vector<float>(data, data + 2 * n);
-  };
+        const auto addIO = [&] (const char* name, bool input) {
+          auto* value = input ? graph->add_input() : graph->add_output();
+          value->set_name(name);
+          auto* tensor = value->mutable_type()->mutable_tensor_type();
+          tensor->set_elem_type(onnx::TensorProto_DataType_FLOAT);
+          tensor->mutable_shape()->add_dim()->set_dim_value(1);
+          tensor->mutable_shape()->add_dim()->set_dim_value(2);
+          tensor->mutable_shape()->add_dim()->set_dim_value(std::int64_t(input ? k : n));
+        };
+        addIO("A", true);
+        addIO("Y", false);
 
-  const auto reference = runKernel(K, N, packed, scales, activation);
-  BOOST_REQUIRE_EQUAL(reference.size(), 2 * N);
+        std::string bytes;
+        model.SerializeToString(&bytes);
+        Ort::SessionOptions options;
+        options.SetIntraOpNumThreads(1);
+        Ort::Session session(ortEnv, bytes.data(), bytes.size(), options);
+        const std::vector<std::int64_t> shape{1, 2, std::int64_t(k)};
+        auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+        auto inputValue = Ort::Value::CreateTensor<float>(memory,
+          const_cast<float*>(input.data()), input.size(), shape.data(), shape.size());
+        const char* inputNames[] = {"A"};
+        const char* outputNames[] = {"Y"};
+        auto outputs = session.Run(Ort::RunOptions{nullptr}, inputNames, &inputValue, 1,
+                                   outputNames, 1);
+        const auto* data = outputs[0].GetTensorData<float>();
+        return std::vector<float>(data, data + 2 * n);
+      };
 
-  // Output-channel split: each rank owns whole rows of B and their scales, and
-  // its columns must equal the corresponding reference columns.
-  {
-    const auto leftWeight = qwen::slicePackedInt4(packed, N, K,
-      qwen::QwenSliceAxis::OutputChannels, 0, N / 2);
-    const auto rightWeight = qwen::slicePackedInt4(packed, N, K,
-      qwen::QwenSliceAxis::OutputChannels, N / 2, N);
-    const auto leftScales = toFloat(qwen::sliceInt4Scales(scaleBytes, N, K,
-      qwen::QwenSliceAxis::OutputChannels, 0, N / 2));
-    const auto rightScales = toFloat(qwen::sliceInt4Scales(scaleBytes, N, K,
-      qwen::QwenSliceAxis::OutputChannels, N / 2, N));
-    const auto left = runKernel(K, N / 2, leftWeight, leftScales, activation);
-    const auto right = runKernel(K, N / 2, rightWeight, rightScales, activation);
-    for (std::uint64_t i = 0; i < 2; ++i) {
-      for (std::uint64_t c = 0; c < N / 2; ++c) {
-        BOOST_CHECK_SMALL(left[i * (N / 2) + c] - reference[i * N + c], 1e-4f);
-        BOOST_CHECK_SMALL(right[i * (N / 2) + c] - reference[i * N + N / 2 + c], 1e-4f);
+      const auto reference = runKernel(K, N, packed, scales, activation);
+      BOOST_REQUIRE_EQUAL(reference.size(), 2 * N);
+      for (std::uint64_t row = 0; row < 2; ++row) {
+        for (std::uint64_t column = 0; column < N; ++column) {
+          double expected = 0;
+          for (std::uint64_t channel = 0; channel < K; ++channel) {
+            const auto weight = packed[column * rowBytes + channel / 2];
+            const auto quantized = static_cast<int>((weight >> (4 * (channel % 2))) & 0xf);
+            const auto scale = scales[column * blocks + channel / blockSize];
+            expected += activation[row * K + channel] * (quantized - 8) * scale;
+          }
+          BOOST_CHECK_SMALL(reference[row * N + column] - expected, 1e-4);
+        }
+      }
+
+      // Output-channel split: each rank owns whole rows of B and their scales, and
+      // its columns must equal the corresponding reference columns.
+      {
+        const auto leftWeight = qwen::slicePackedInt4(packed, N, K,
+          qwen::QwenSliceAxis::OutputChannels, 0, N / 2, blockSize);
+        const auto rightWeight = qwen::slicePackedInt4(packed, N, K,
+          qwen::QwenSliceAxis::OutputChannels, N / 2, N, blockSize);
+        const auto leftScales = toFloat(qwen::sliceInt4Scales(scaleBytes, N, K,
+          qwen::QwenSliceAxis::OutputChannels, 0, N / 2, sizeof(float), blockSize));
+        const auto rightScales = toFloat(qwen::sliceInt4Scales(scaleBytes, N, K,
+          qwen::QwenSliceAxis::OutputChannels, N / 2, N, sizeof(float), blockSize));
+        const auto left = runKernel(K, N / 2, leftWeight, leftScales, activation);
+        const auto right = runKernel(K, N / 2, rightWeight, rightScales, activation);
+        for (std::uint64_t i = 0; i < 2; ++i) {
+          for (std::uint64_t c = 0; c < N / 2; ++c) {
+            BOOST_CHECK_SMALL(left[i * (N / 2) + c] - reference[i * N + c], 1e-4f);
+            BOOST_CHECK_SMALL(right[i * (N / 2) + c] - reference[i * N + N / 2 + c], 1e-4f);
+          }
+        }
+      }
+
+      // Input-channel split: each rank reduces over half of K and the two partials
+      // must sum to the unsplit result. Half of `blockSize * 2` is one whole block
+      // at every supported width.
+      {
+        const std::uint64_t half = K / 2;
+        const auto leftWeight = qwen::slicePackedInt4(packed, N, K,
+          qwen::QwenSliceAxis::InputChannels, 0, half, blockSize);
+        const auto rightWeight = qwen::slicePackedInt4(packed, N, K,
+          qwen::QwenSliceAxis::InputChannels, half, K, blockSize);
+        const auto leftScales = toFloat(qwen::sliceInt4Scales(scaleBytes, N, K,
+          qwen::QwenSliceAxis::InputChannels, 0, half, sizeof(float), blockSize));
+        const auto rightScales = toFloat(qwen::sliceInt4Scales(scaleBytes, N, K,
+          qwen::QwenSliceAxis::InputChannels, half, K, sizeof(float), blockSize));
+        // Row-major [1,2,K]: take the matching half of each row, not a flat range.
+        std::vector<float> leftInput(2 * half), rightInput(2 * half);
+        for (std::uint64_t row = 0; row < 2; ++row) {
+          for (std::uint64_t k = 0; k < half; ++k) {
+            leftInput[row * half + k] = activation[row * K + k];
+            rightInput[row * half + k] = activation[row * K + half + k];
+          }
+        }
+        const auto left = runKernel(half, N, leftWeight, leftScales, leftInput);
+        const auto right = runKernel(half, N, rightWeight, rightScales, rightInput);
+        for (std::size_t i = 0; i < reference.size(); ++i)
+          BOOST_CHECK_SMALL((left[i] + right[i]) - reference[i], 1e-3f);
       }
     }
-  }
-
-  // Input-channel split: each rank reduces over half of K and the two partials
-  // must sum to the unsplit result.
-  {
-    const std::uint64_t half = K / 2;
-    const auto leftWeight = qwen::slicePackedInt4(packed, N, K,
-      qwen::QwenSliceAxis::InputChannels, 0, half);
-    const auto rightWeight = qwen::slicePackedInt4(packed, N, K,
-      qwen::QwenSliceAxis::InputChannels, half, K);
-    const auto leftScales = toFloat(qwen::sliceInt4Scales(scaleBytes, N, K,
-      qwen::QwenSliceAxis::InputChannels, 0, half));
-    const auto rightScales = toFloat(qwen::sliceInt4Scales(scaleBytes, N, K,
-      qwen::QwenSliceAxis::InputChannels, half, K));
-    // Row-major [1,2,K]: take the matching half of each row, not a flat range.
-    std::vector<float> leftInput(2 * half), rightInput(2 * half);
-    for (std::uint64_t row = 0; row < 2; ++row) {
-      for (std::uint64_t k = 0; k < half; ++k) {
-        leftInput[row * half + k] = activation[row * K + k];
-        rightInput[row * half + k] = activation[row * K + half + k];
-      }
-    }
-    const auto left = runKernel(half, N, leftWeight, leftScales, leftInput);
-    const auto right = runKernel(half, N, rightWeight, rightScales, rightInput);
-    for (std::size_t i = 0; i < reference.size(); ++i)
-      BOOST_CHECK_SMALL((left[i] + right[i]) - reference[i], 1e-3f);
   }
 }
 
@@ -6194,6 +6215,40 @@ makeTinyRankGraph(std::uint64_t layers = 2)
 
 } // namespace
 
+BOOST_AUTO_TEST_CASE(NamedLogitsWinsOverLargeHiddenOutput)
+{
+  auto model = makeTinyRankGraph();
+  auto& graph = *model.mutable_graph();
+  const auto logitsPort = graph.output(0);
+  graph.add_output()->CopyFrom(logitsPort);
+  graph.mutable_output(0)->set_name("x_final");
+  for (auto* values : {graph.mutable_input(), graph.mutable_output(), graph.mutable_value_info()}) {
+    for (auto& value : *values)
+      value.mutable_type()->mutable_tensor_type()->mutable_shape()->mutable_dim(1)->
+        set_dim_value(4097);
+  }
+  std::string wire;
+  BOOST_REQUIRE(model.SerializeToString(&wire));
+  const std::vector<std::uint8_t> bytes(wire.begin(), wire.end());
+  const auto root = std::filesystem::temp_directory_path() /
+    ("ndnsf-qwen-logits-slot-" + std::to_string(getpid()));
+  const auto table = qwen::assembleQwenTpEntryTable(root, "S0R0", bytes, 2);
+  const auto head = std::find_if(table.begin(), table.end(),
+    [] (const auto& entry) { return entry.kind == "HEAD"; });
+  BOOST_CHECK(head != table.end());
+  if (head != table.end()) {
+    const auto logits = head->outputSlotByGraphName.find("logits");
+    BOOST_CHECK(logits != head->outputSlotByGraphName.end());
+    if (logits != head->outputSlotByGraphName.end())
+      BOOST_CHECK_EQUAL(logits->second, "logits");
+    BOOST_CHECK(std::count(head->outputNames.begin(), head->outputNames.end(), "x_final") == 1);
+    const auto residual = head->outputSlotByGraphName.find("x_final");
+    if (residual != head->outputSlotByGraphName.end())
+      BOOST_CHECK_NE(residual->second, "logits");
+  }
+  std::filesystem::remove_all(root);
+}
+
 BOOST_AUTO_TEST_CASE(TinyRankArtifactRunsAStepThroughTheRealFactory)
 {
   // The whole chain on a real artifact: classify, extract, write, table, spec,
@@ -7614,9 +7669,16 @@ BOOST_AUTO_TEST_CASE(HiddenWidthIsNotPartitionedEvenWhenItEqualsKvWidth)
       node->set_op_type("MatMulNBits");
       node->set_domain("com.microsoft");
       node->add_input("in");
+      node->add_input(name + ".weight_Q4");
+      node->add_input(name + ".weight_scales");
       node->add_output(name + "_out");
-      for (const auto& attr : {std::pair<std::string, std::int64_t>{"K", static_cast<std::int64_t>(k)},
-                               std::pair<std::string, std::int64_t>{"N", static_cast<std::int64_t>(n)}}) {
+      for (const auto& attr : {
+             std::pair<std::string, std::int64_t>{"K", static_cast<std::int64_t>(k)},
+             std::pair<std::string, std::int64_t>{"N", static_cast<std::int64_t>(n)},
+             std::pair<std::string, std::int64_t>{"bits", 4},
+                               std::pair<std::string, std::int64_t>{
+               "block_size", static_cast<std::int64_t>(
+                 qwen::QWEN_INT4_BLOCK_SIZE)}}) {
         auto* a = node->add_attribute();
         a->set_name(attr.first);
         a->set_type(onnx::AttributeProto::INT);
@@ -9693,6 +9755,14 @@ BOOST_AUTO_TEST_CASE(ShardedEntryDeclaresTheWidthsItsWeightsActuallyHave)
       nAttr->set_name("N");
       nAttr->set_type(onnx::AttributeProto::INT);
       nAttr->set_i(static_cast<std::int64_t>(n));
+      auto* bitsAttr = node->add_attribute();
+      bitsAttr->set_name("bits");
+      bitsAttr->set_type(onnx::AttributeProto::INT);
+      bitsAttr->set_i(4);
+      auto* blockAttr = node->add_attribute();
+      blockAttr->set_name("block_size");
+      blockAttr->set_type(onnx::AttributeProto::INT);
+      blockAttr->set_i(static_cast<std::int64_t>(qwen::QWEN_INT4_BLOCK_SIZE));
     };
     addPacked("model.layers.0.attn.q_proj.MatMul.weight", queryWidth, hidden);
     addNBits("q_proj.MatMul", queryWidth, hidden);
@@ -9787,6 +9857,51 @@ BOOST_AUTO_TEST_CASE(ShardedEntryDeclaresTheWidthsItsWeightsActuallyHave)
   }
 }
 
+
+BOOST_AUTO_TEST_CASE(AdaptationRejectsAGraphPlanBlockMismatch)
+{
+  // The operator's own `block_size` is part of the graph, while the plan's
+  // geometry is a separate carrier. A rank that slices with one width and then
+  // rewrites an operator declaring another is inconsistent and must be refused.
+  const auto makeGraph = [] (std::uint64_t blockSize) {
+    onnx::ModelProto model;
+    auto* graph = model.mutable_graph();
+    auto* node = graph->add_node();
+    node->set_name("model.layers.0.attn.q_proj.MatMul");
+    node->set_op_type("MatMulNBits");
+    node->set_domain("com.microsoft");
+    node->add_input("in");
+    node->add_input("model.layers.0.attn.q_proj.MatMul.weight_Q4");
+    node->add_input("model.layers.0.attn.q_proj.MatMul.weight_scales");
+    node->add_output("out");
+    const auto addInt = [&] (const char* name, std::int64_t value) {
+      auto* attribute = node->add_attribute();
+      attribute->set_name(name);
+      attribute->set_type(onnx::AttributeProto::INT);
+      attribute->set_i(value);
+    };
+    addInt("K", 1024);
+    addInt("N", 2048);
+    addInt("bits", 4);
+    addInt("block_size", static_cast<std::int64_t>(blockSize));
+    return model;
+  };
+  qwen::QwenTpRankGeometry geometry;
+  geometry.degree = 2;
+  geometry.rank = 0;
+  geometry.headDim = 128;
+  geometry.queryWidth = 2048;
+  geometry.kvWidth = 1024;
+  geometry.hidden = 1024;
+  geometry.ffn = 3072;
+  geometry.blockSize = 64;
+
+  auto matching = makeGraph(64);
+  BOOST_CHECK_NO_THROW(qwen::adaptQwenTpEntryParameters(matching, geometry));
+  auto mismatched = makeGraph(32);
+  BOOST_CHECK_THROW(qwen::adaptQwenTpEntryParameters(mismatched, geometry),
+                    std::invalid_argument);
+}
 
 static void
 checkUnitStartsBeforeItsPeerPublishesLaterPartials(bool stepScopedReads)
@@ -12105,6 +12220,9 @@ BOOST_AUTO_TEST_CASE(MetadataDerivationAgreesWithTheGraphDerivation)
   BOOST_CHECK_EQUAL(fromMetadata.headDim, fromBytes.headDim);
   BOOST_CHECK_EQUAL(fromMetadata.ffn, fromBytes.ffn);
   BOOST_CHECK_EQUAL(fromMetadata.vocab, fromBytes.vocab);
+  BOOST_CHECK_EQUAL(fromMetadata.blockSize, fromBytes.blockSize);
+  BOOST_CHECK(fromMetadata.blockSizeByWeightInitializer ==
+              fromBytes.blockSizeByWeightInitializer);
   // And the frozen export's own values, so both routes are anchored to the model rather
   // than to each other alone.
   BOOST_CHECK_EQUAL(fromMetadata.hidden, 1024U);
@@ -21738,6 +21856,180 @@ BOOST_AUTO_TEST_CASE(RankSlicesCoverDistinctDisjointChannels)
   }
 }
 
+BOOST_AUTO_TEST_CASE(PackedInt4HelpersHonorDeclaredBlockWidth)
+{
+  for (const std::uint64_t blockSize : {16, 64, 128, 256}) {
+    BOOST_TEST_CONTEXT("block " << blockSize) {
+      const std::uint64_t n = 3, k = blockSize * 2;
+      const auto blobBytes = qwen::qwenInt4BlobBytes(blockSize);
+      const auto bytes = qwen::packedInt4Bytes(n, k, blockSize);
+      BOOST_CHECK_EQUAL(bytes, n * 2U * blobBytes);
+      std::vector<std::uint8_t> packed(static_cast<std::size_t>(bytes));
+      for (std::size_t i = 0; i < packed.size(); ++i)
+        packed[i] = static_cast<std::uint8_t>((i * 11) & 0xff);
+
+      const auto sliced = qwen::slicePackedInt4(
+        packed, n, k, qwen::QwenSliceAxis::InputChannels, blockSize, k, blockSize);
+      BOOST_REQUIRE_EQUAL(sliced.size(), n * blobBytes);
+      for (std::uint64_t row = 0; row < n; ++row) {
+        for (std::size_t byte = 0; byte < blobBytes; ++byte) {
+          BOOST_CHECK_EQUAL(sliced[row * blobBytes + byte],
+                            packed[row * 2U * blobBytes + blobBytes + byte]);
+        }
+      }
+      BOOST_CHECK_THROW(qwen::slicePackedInt4(
+        packed, n, k, qwen::QwenSliceAxis::InputChannels, 8, k, blockSize),
+        std::invalid_argument);
+
+      const auto blocks = k / blockSize;
+      std::vector<std::uint8_t> scales(static_cast<std::size_t>(n * blocks * 4U));
+      for (std::size_t i = 0; i < scales.size(); ++i)
+        scales[i] = static_cast<std::uint8_t>((i * 5) & 0xff);
+      const auto cols = qwen::sliceInt4Scales(
+        scales, n, k, qwen::QwenSliceAxis::InputChannels, blockSize, k,
+        sizeof(float), blockSize);
+      BOOST_REQUIRE_EQUAL(cols.size(), n * 1U * 4U);
+      for (std::uint64_t row = 0; row < n; ++row) {
+        for (std::size_t byte = 0; byte < 4; ++byte) {
+          BOOST_CHECK_EQUAL(cols[row * 4U + byte],
+                            scales[(row * blocks + 1U) * 4U + byte]);
+        }
+      }
+    }
+  }
+}
+
+BOOST_AUTO_TEST_CASE(ExternalMaterialOffsetsFollowTheDeclaredBlockSize)
+{
+  // Output-channel shards keep the sidecar and narrow its window; input-channel
+  // shards materialize whole block columns. Both paths must use the graph's block
+  // width, or the offset and the narrowed dims point at the wrong bytes.
+  const auto makeModel = [] (std::uint64_t n, std::uint64_t k,
+                             std::uint64_t blockSize) {
+    onnx::ModelProto model;
+    auto* graph = model.mutable_graph();
+    const auto base = std::string("model.layers.0.attn.q_proj.MatMul.weight");
+    const auto blobBytes = qwen::qwenInt4BlobBytes(blockSize);
+    auto* weight = graph->add_initializer();
+    weight->set_name(base + "_Q4");
+    weight->set_data_type(onnx::TensorProto::UINT8);
+    weight->set_data_location(onnx::TensorProto::EXTERNAL);
+    weight->add_dims(static_cast<std::int64_t>(n));
+    weight->add_dims(static_cast<std::int64_t>(k / blockSize));
+    weight->add_dims(static_cast<std::int64_t>(blobBytes));
+    for (const auto& [key, value] : std::vector<std::pair<std::string, std::string>>{
+          {"location", "model.onnx.data"}, {"offset", "4096"},
+          {"length", std::to_string(qwen::packedInt4Bytes(n, k, blockSize))}}) {
+      auto* entry = weight->add_external_data();
+      entry->set_key(key);
+      entry->set_value(value);
+    }
+    auto* scales = graph->add_initializer();
+    scales->set_name(base + "_scales");
+    scales->set_data_type(onnx::TensorProto::FLOAT);
+    scales->set_data_location(onnx::TensorProto::EXTERNAL);
+    const auto scaleCount = n * (k / blockSize);
+    scales->add_dims(static_cast<std::int64_t>(scaleCount));
+    for (const auto& [key, value] : std::vector<std::pair<std::string, std::string>>{
+          {"location", "model.onnx.data"}, {"offset", "8192"},
+          {"length", std::to_string(scaleCount * sizeof(float))}}) {
+      auto* entry = scales->add_external_data();
+      entry->set_key(key);
+      entry->set_value(value);
+    }
+    return model;
+  };
+  const auto find = [] (onnx::ModelProto& model, const std::string& name)
+    -> const onnx::TensorProto* {
+    for (const auto& init : model.graph().initializer())
+      if (init.name() == name) return &init;
+    return nullptr;
+  };
+  const auto externalField = [] (const onnx::TensorProto& tensor, const std::string& key)
+    -> std::uint64_t {
+    for (const auto& entry : tensor.external_data())
+      if (entry.key() == key) return std::stoull(entry.value());
+    return std::uint64_t{0};
+  };
+
+  for (const std::uint64_t blockSize : {std::uint64_t{64}, std::uint64_t{128}}) {
+    BOOST_TEST_CONTEXT("block " << blockSize) {
+      const std::uint64_t n = 4, k = blockSize * 2;
+      const auto blobBytes = qwen::qwenInt4BlobBytes(blockSize);
+      const auto rowBytes = 2U * blobBytes;
+
+      // Output-channel shard: offset moves by whole rows, length shrinks by rows.
+      {
+        auto model = makeModel(n, k, blockSize);
+        qwen::QwenRankLayerSlices layer;
+        layer.layer = 0;
+        qwen::QwenInitializerSlice slice;
+        slice.name = "model.layers.0.attn.q_proj.MatMul.weight";
+        slice.axis = qwen::QwenSliceAxis::OutputChannels;
+        slice.begin = 1;
+        slice.end = 3;
+        slice.slicedK = k;
+        slice.slicedN = 2;
+        slice.blockSize = blockSize;
+        slice.validate();
+        layer.initializers.push_back(slice);
+        std::size_t reads = 0;
+        const auto read = [&reads] (std::uint64_t, std::uint64_t length) {
+          ++reads;
+          return std::vector<std::uint8_t>(length, 0);
+        };
+        (void)qwen::applyQwenTpRankSlices(model, &layer, read);
+        const auto* weight = find(model, slice.name + "_Q4");
+        const auto* scales = find(model, slice.name + "_scales");
+        BOOST_REQUIRE(weight != nullptr);
+        BOOST_REQUIRE(scales != nullptr);
+        BOOST_CHECK_EQUAL(weight->data_location(), onnx::TensorProto::EXTERNAL);
+        BOOST_CHECK_EQUAL(externalField(*weight, "offset"), 4096U + rowBytes);
+        BOOST_CHECK_EQUAL(externalField(*weight, "length"), 2U * rowBytes);
+        BOOST_CHECK_EQUAL(weight->dims(0), 2);
+        BOOST_CHECK_EQUAL(scales->data_location(), onnx::TensorProto::DEFAULT);
+        BOOST_CHECK_EQUAL(scales->dims(0), static_cast<std::int64_t>(2U * 2U));
+        BOOST_CHECK_EQUAL(reads, 1U);  // only the scales are read for an external row slice
+      }
+
+      // Input-channel shard: whole block columns of every row are materialized.
+      {
+        auto model = makeModel(n, k, blockSize);
+        qwen::QwenRankLayerSlices layer;
+        layer.layer = 0;
+        qwen::QwenInitializerSlice slice;
+        slice.name = "model.layers.0.attn.q_proj.MatMul.weight";
+        slice.axis = qwen::QwenSliceAxis::InputChannels;
+        slice.begin = blockSize;
+        slice.end = k;
+        slice.slicedK = blockSize;
+        slice.slicedN = n;
+        slice.blockSize = blockSize;
+        slice.validate();
+        layer.initializers.push_back(slice);
+        std::size_t reads = 0;
+        const auto read = [&reads] (std::uint64_t, std::uint64_t length) {
+          ++reads;
+          return std::vector<std::uint8_t>(length, 0x5A);
+        };
+        (void)qwen::applyQwenTpRankSlices(model, &layer, read);
+        const auto* weight = find(model, slice.name + "_Q4");
+        const auto* scales = find(model, slice.name + "_scales");
+        BOOST_REQUIRE(weight != nullptr);
+        BOOST_REQUIRE(scales != nullptr);
+        BOOST_CHECK_EQUAL(weight->data_location(), onnx::TensorProto::DEFAULT);
+        BOOST_CHECK_EQUAL(static_cast<std::uint64_t>(weight->raw_data().size()),
+                          n * blobBytes);
+        BOOST_CHECK_EQUAL(weight->dims(1), 1);
+        BOOST_CHECK_EQUAL(scales->dims(0), static_cast<std::int64_t>(n));
+        BOOST_CHECK_EQUAL(static_cast<std::uint64_t>(scales->raw_data().size()),
+                          n * sizeof(float));
+        BOOST_CHECK_EQUAL(reads, 2U);  // weight + scales
+      }
+    }
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // ---------------------------------------------------------------------------
@@ -21752,7 +22044,8 @@ namespace {
 /** Build one INT4 linear node with the maintained MatMulNBits attributes. */
 void
 appendNBitsNode(onnx::GraphProto& graph, const std::string& name,
-                std::uint64_t k, std::uint64_t n, int optionalThrough = 0)
+                std::uint64_t k, std::uint64_t n, int optionalThrough = 0,
+                std::uint64_t blockSize = qwen::QWEN_INT4_BLOCK_SIZE)
 {
   auto* node = graph.add_node();
   node->set_name(name);
@@ -21763,8 +22056,8 @@ appendNBitsNode(onnx::GraphProto& graph, const std::string& name,
   // The frozen export uses exactly the first three. Optional slots appear as
   // empty names, which is how ONNX spells "absent".
   node->add_input("/model/layers.0/input_layernorm/output_0");
-  node->add_input(name + "_B");
-  node->add_input(name + "_scales");
+  node->add_input(name + ".weight_Q4");
+  node->add_input(name + ".weight_scales");
   // `optionalThrough` names the last optional slot that is actually present:
   // 0 none, 3 zero_points, 4 g_idx, 5 bias. Slots before it are emitted as
   // empty names, which is the ONNX spelling for an absent optional input.
@@ -21779,7 +22072,7 @@ appendNBitsNode(onnx::GraphProto& graph, const std::string& name,
     attribute->set_i(static_cast<std::int64_t>(value));
   };
   addInt("bits", 4);
-  addInt("block_size", 32);
+  addInt("block_size", blockSize);
   addInt("K", k);
   addInt("N", n);
 }
@@ -21793,9 +22086,20 @@ struct QwenLogWidths
   std::uint64_t ffn = 3072;
 };
 
+using QwenBlockOverrides = std::map<std::string, std::uint64_t>;
+
+std::uint64_t
+blockFor(const QwenBlockOverrides& overrides, const char* marker, std::uint64_t fallback)
+{
+  const auto found = overrides.find(marker);
+  return found == overrides.end() ? fallback : found->second;
+}
+
 /** Serialize an ONNX model holding the given projections. */
 std::vector<std::uint8_t>
-graphWith(QwenLogWidths widths, std::uint64_t layers, int optionalThroughOnQ = 0)
+graphWith(QwenLogWidths widths, std::uint64_t layers, int optionalThroughOnQ = 0,
+          std::uint64_t blockSize = qwen::QWEN_INT4_BLOCK_SIZE,
+          const QwenBlockOverrides& overrides = {})
 {
   onnx::ModelProto model;
   model.set_ir_version(7);
@@ -21803,21 +22107,68 @@ graphWith(QwenLogWidths widths, std::uint64_t layers, int optionalThroughOnQ = 0
   graph->set_name("tp");
   for (std::uint64_t layer = 0; layer < layers; ++layer) {
     const auto prefix = "model.layers." + std::to_string(layer) + ".";
-    appendNBitsNode(*graph, prefix + "attn.q_proj.MatMul_Q4", widths.hidden,
-                    widths.query * widths.headDim, optionalThroughOnQ);
-    appendNBitsNode(*graph, prefix + "attn.k_proj.MatMul_Q4", widths.hidden,
-                    widths.kv * widths.headDim);
-    appendNBitsNode(*graph, prefix + "attn.v_proj.MatMul_Q4", widths.hidden,
-                    widths.kv * widths.headDim);
-    appendNBitsNode(*graph, prefix + "attn.o_proj.MatMul_Q4",
-                    widths.query * widths.headDim, widths.hidden);
-    appendNBitsNode(*graph, prefix + "mlp.gate_proj.MatMul_Q4", widths.hidden, widths.ffn);
-    appendNBitsNode(*graph, prefix + "mlp.up_proj.MatMul_Q4", widths.hidden, widths.ffn);
-    appendNBitsNode(*graph, prefix + "mlp.down_proj.MatMul_Q4", widths.ffn, widths.hidden);
+    appendNBitsNode(*graph, prefix + "attn.q_proj.MatMul", widths.hidden,
+                    widths.query * widths.headDim, optionalThroughOnQ,
+                    blockFor(overrides, "q_proj", blockSize));
+    appendNBitsNode(*graph, prefix + "attn.k_proj.MatMul", widths.hidden,
+                    widths.kv * widths.headDim, 0,
+                    blockFor(overrides, "k_proj", blockSize));
+    appendNBitsNode(*graph, prefix + "attn.v_proj.MatMul", widths.hidden,
+                    widths.kv * widths.headDim, 0,
+                    blockFor(overrides, "v_proj", blockSize));
+    appendNBitsNode(*graph, prefix + "attn.o_proj.MatMul",
+                    widths.query * widths.headDim, widths.hidden, 0,
+                    blockFor(overrides, "o_proj", blockSize));
+    appendNBitsNode(*graph, prefix + "mlp.gate_proj.MatMul", widths.hidden,
+                    widths.ffn, 0, blockFor(overrides, "gate_proj", blockSize));
+    appendNBitsNode(*graph, prefix + "mlp.up_proj.MatMul", widths.hidden,
+                    widths.ffn, 0, blockFor(overrides, "up_proj", blockSize));
+    appendNBitsNode(*graph, prefix + "mlp.down_proj.MatMul", widths.ffn,
+                    widths.hidden, 0, blockFor(overrides, "down_proj", blockSize));
   }
   std::string bytes;
   model.SerializeToString(&bytes);
   return std::vector<std::uint8_t>(bytes.begin(), bytes.end());
+}
+
+/** Minimal prepared-graph metadata carrying only the facts the shape derives. */
+NativeJson
+qwenMetadataJson(std::uint64_t blockSize, const QwenBlockOverrides& overrides = {})
+{
+  auto nodes = NativeJson::array();
+  auto tensors = NativeJson::object();
+  const auto addNode = [&nodes, &tensors, &overrides, blockSize] (
+      const std::string& name, const std::string& op,
+      std::uint64_t k, std::uint64_t n, const char* marker) {
+    auto attributes = NativeJson::object();
+    attributes["bits"] = 4;
+    const auto block = blockFor(overrides, marker, blockSize);
+    attributes["block_size"] = block;
+    if (k != 0) attributes["K"] = k;
+    if (n != 0) attributes["N"] = n;
+    nodes.push_back(NativeJson{{"opType", op}, {"name", name},
+                               {"integerAttributes", attributes}});
+    if (op == "MatMulNBits") {
+      const auto blobBytes = qwen::qwenInt4BlobBytes(block);
+      tensors[name + ".weight_Q4"] = NativeJson{
+        {"shape", NativeJson::array({n, k / block, blobBytes})}, {"dtype", "uint8"}};
+      tensors[name + ".weight_scales"] = NativeJson{
+        {"shape", NativeJson::array({n * (k / block)})}, {"dtype", "float32"}};
+    }
+  };
+  addNode("model.layers.0.self_attn", "GroupQueryAttention", 0, 0, "attention");
+  nodes.back()["integerAttributes"]["num_heads"] = 16;
+  nodes.back()["integerAttributes"]["kv_num_heads"] = 8;
+  addNode("model.layers.0.attn.q_proj.MatMul", "MatMulNBits", 1024, 2048, "q_proj");
+  addNode("model.layers.0.attn.k_proj.MatMul", "MatMulNBits", 1024, 1024, "k_proj");
+  addNode("model.layers.0.attn.v_proj.MatMul", "MatMulNBits", 1024, 1024, "v_proj");
+  addNode("model.layers.0.attn.o_proj.MatMul", "MatMulNBits", 2048, 1024, "o_proj");
+  addNode("model.layers.0.mlp.gate_proj.MatMul", "MatMulNBits", 1024, 3072, "gate_proj");
+  addNode("model.layers.0.mlp.up_proj.MatMul", "MatMulNBits", 1024, 3072, "up_proj");
+  addNode("model.layers.0.mlp.down_proj.MatMul", "MatMulNBits", 3072, 1024, "down_proj");
+  tensors["embed_tokens.weight"] = NativeJson{{"shape", NativeJson::array({151936, 1024})},
+                                              {"dtype", "float32"}};
+  return NativeJson{{"nodes", nodes}, {"tensors", tensors}};
 }
 
 } // namespace
@@ -21836,8 +22187,8 @@ BOOST_AUTO_TEST_CASE(GraphInspectionReadsFrozenProjectionWidths)
   BOOST_CHECK_EQUAL(q.blockSize, 32U);
   // The parser must take B and scales from their schema positions, not from
   // inputs 0/1: input 0 is the activation and is not an initializer at all.
-  BOOST_CHECK_EQUAL(q.weightInitializer, q.nodeName + "_B");
-  BOOST_CHECK_EQUAL(q.scalesInitializer, q.nodeName + "_scales");
+  BOOST_CHECK_EQUAL(q.weightInitializer, q.nodeName + ".weight_Q4");
+  BOOST_CHECK_EQUAL(q.scalesInitializer, q.nodeName + ".weight_scales");
   BOOST_CHECK(!q.hasBias);
   BOOST_CHECK(!q.hasZeroPoint);
   BOOST_CHECK(!q.hasGroupIndex);
@@ -21895,6 +22246,7 @@ BOOST_AUTO_TEST_CASE(FrozenExportMatchesTheRecordedShapeFacts)
   BOOST_CHECK(!q.hasGroupIndex);
 
   const auto shape = qwen::qwenTpShapeFromNodes(nodes, 1024, 28, 16, 8, 128, 3072, 151936);
+  BOOST_CHECK_EQUAL(shape.blockSize, 32U);
   const auto rank0 = qwen::planQwenTensorSlices(shape, 2, 0);
   const auto rank1 = qwen::planQwenTensorSlices(shape, 2, 1);
   BOOST_REQUIRE_EQUAL(rank0.size(), 28U);
@@ -21931,6 +22283,392 @@ BOOST_AUTO_TEST_CASE(UnsupportedExportFeaturesAreRejectedByName)
 
   const auto groupIndex = graphWith(QwenLogWidths{}, 1, 4);
   BOOST_CHECK_THROW(qwen::inspectQwenNBitsGraph(groupIndex, 1), std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(DeclaredBlockWidthsAreReadAndPlanned)
+{
+  for (const std::uint64_t blockSize : {16, 64, 128, 256}) {
+    BOOST_TEST_CONTEXT("block " << blockSize) {
+      const auto bytes = graphWith(QwenLogWidths{}, 1, 0, blockSize);
+      const auto nodes = qwen::inspectQwenNBitsGraph(bytes, 1);
+      BOOST_REQUIRE_EQUAL(nodes.size(), 7U);
+      for (const auto& node : nodes) BOOST_CHECK_EQUAL(node.blockSize, blockSize);
+
+      const auto shape = qwen::qwenTpShapeFromNodes(nodes, 1024, 1, 16, 8, 128, 3072,
+                                                    151936);
+      BOOST_CHECK_EQUAL(shape.blockSize, blockSize);
+      BOOST_REQUIRE_EQUAL(shape.blockSizeByWeightInitializer.size(), 7U);
+      for (const auto& [name, block] : shape.blockSizeByWeightInitializer) {
+        BOOST_TEST_CONTEXT(name) { BOOST_CHECK_EQUAL(block, blockSize); }
+      }
+      const auto ranges = qwen::resolveQwenTpRankRanges(shape, {1, 1});
+      const auto groupWidth = shape.queryWidth() / shape.kvHeads;
+      for (const auto& range : ranges) {
+        BOOST_CHECK_EQUAL((range.kvBegin * groupWidth) % blockSize, 0U);
+        BOOST_CHECK_EQUAL((range.kvEnd * groupWidth) % blockSize, 0U);
+        BOOST_CHECK_EQUAL(range.ffnBegin % blockSize, 0U);
+        BOOST_CHECK_EQUAL(range.ffnEnd % blockSize, 0U);
+      }
+      const auto rank0 = qwen::planQwenTensorSlices(shape, 2, 0);
+      const auto rank1 = qwen::planQwenTensorSlices(shape, 2, 1);
+      BOOST_REQUIRE_EQUAL(rank0.size(), 1U);
+      for (std::size_t i = 0; i < rank0.front().initializers.size(); ++i) {
+        const auto& left = rank0.front().initializers[i];
+        const auto& right = rank1.front().initializers[i];
+        BOOST_CHECK_EQUAL(left.blockSize, blockSize);
+        BOOST_CHECK_EQUAL(left.end, right.begin);
+        if (left.axis == qwen::QwenSliceAxis::InputChannels) {
+          BOOST_CHECK_EQUAL(left.begin % blockSize, 0U);
+          BOOST_CHECK_EQUAL(left.end % blockSize, 0U);
+          BOOST_CHECK_EQUAL(left.slicedK % blockSize, 0U);
+        }
+      }
+      // The derived shape and the graph metadata route must agree on the block.
+      const auto fromMetadata = qwen::deriveQwenTpShapeFromGraphMetadata(
+        nativeCanonicalJson(qwenMetadataJson(blockSize)), 1);
+      BOOST_CHECK_EQUAL(fromMetadata.blockSize, blockSize);
+      BOOST_CHECK_NO_THROW(qwen::planQwenTensorSlices(fromMetadata, 2, 0));
+    }
+  }
+}
+
+BOOST_AUTO_TEST_CASE(MixedBlockWidthsFollowInputSlicedProjections)
+{
+  // Attention and FFN cuts follow O and down respectively. A 384-channel
+  // FFN cut fits the down blocks even though gate and up use width 256.
+  const QwenBlockOverrides blocks{
+    {"q_proj", 256}, {"k_proj", 256}, {"v_proj", 16}, {"o_proj", 128},
+    {"gate_proj", 256}, {"up_proj", 256}, {"down_proj", 64}};
+  const auto bytes = graphWith(QwenLogWidths{}, 1, 0, 32, blocks);
+  const auto nodes = qwen::inspectQwenNBitsGraph(bytes, 1);
+  BOOST_REQUIRE_EQUAL(nodes.size(), 7U);
+  const auto expectedBlock = [&blocks] (const std::string& name) {
+    for (const auto& [marker, width] : blocks)
+      if (name.find(marker) != std::string::npos) return width;
+    return std::uint64_t{0};
+  };
+  for (const auto& node : nodes)
+    BOOST_CHECK_EQUAL(node.blockSize, expectedBlock(node.nodeName));
+
+  const auto shape = qwen::qwenTpShapeFromNodes(
+    nodes, 1024, 1, 16, 8, 128, 3072, 151936);
+  BOOST_CHECK_EQUAL(shape.blockSize, 0U);
+  BOOST_REQUIRE_EQUAL(shape.blockSizeByWeightInitializer.size(), 7U);
+  BOOST_CHECK_EQUAL(shape.blockSizeForWeight(
+    "model.layers.0.attn.o_proj.MatMul.weight_Q4"), 128U);
+  BOOST_CHECK_EQUAL(shape.blockSizeForWeight(
+    "model.layers.0.mlp.down_proj.MatMul.weight_Q4"), 64U);
+  BOOST_CHECK_EQUAL(shape.blockSizeForWeight(
+    "model.layers.0.attn.q_proj.MatMul.weight_Q4"), 256U);
+  BOOST_CHECK_THROW(shape.blockSizeForWeight("model.layers.0.mlp.missing.weight_Q4"),
+                    std::invalid_argument);
+
+  const auto ranges = qwen::resolveQwenTpRankRanges(shape, {1, 7});
+  BOOST_REQUIRE_EQUAL(ranges.size(), 2U);
+  const auto groupWidth = shape.queryWidth() / shape.kvHeads;
+  BOOST_CHECK_EQUAL(ranges[0].kvBegin, 0U);
+  BOOST_CHECK_EQUAL(ranges[0].kvEnd, 1U);
+  BOOST_CHECK_EQUAL(ranges[0].kvEnd * groupWidth, 256U);
+  BOOST_CHECK_EQUAL((ranges[0].kvEnd * groupWidth) % 128U, 0U);
+  BOOST_CHECK_EQUAL(ranges[0].ffnBegin, 0U);
+  BOOST_CHECK_EQUAL(ranges[0].ffnEnd, 384U);
+  BOOST_CHECK_EQUAL(ranges[0].ffnEnd % 64U, 0U);
+  BOOST_CHECK_NE(ranges[0].ffnEnd % 256U, 0U);
+  BOOST_CHECK_EQUAL(ranges[1].kvBegin, 1U);
+  BOOST_CHECK_EQUAL(ranges[1].kvEnd, 8U);
+  BOOST_CHECK_EQUAL(ranges[1].ffnBegin, 384U);
+  BOOST_CHECK_EQUAL(ranges[1].ffnEnd, 3072U);
+  BOOST_CHECK_EQUAL(ranges[1].ffnEnd % 64U, 0U);
+
+  const auto findSlice = [] (const qwen::QwenRankLayerSlices& slices,
+                             const std::string& marker)
+    -> const qwen::QwenInitializerSlice& {
+    for (const auto& slice : slices.initializers)
+      if (slice.name.find(marker) != std::string::npos) return slice;
+    throw std::logic_error("missing slice for " + marker);
+  };
+  const auto rank0 = qwen::planQwenTensorSlices(shape, ranges[0], 0, 1);
+  const auto rank1 = qwen::planQwenTensorSlices(shape, ranges[1], 0, 1);
+  BOOST_REQUIRE_EQUAL(rank0.size(), 1U);
+  BOOST_REQUIRE_EQUAL(rank1.size(), 1U);
+  const auto& q0 = findSlice(rank0.front(), "q_proj");
+  const auto& o0 = findSlice(rank0.front(), "o_proj");
+  const auto& gate0 = findSlice(rank0.front(), "gate_proj");
+  const auto& down0 = findSlice(rank0.front(), "down_proj");
+  BOOST_CHECK_EQUAL(q0.blockSize, 256U);
+  BOOST_CHECK_EQUAL(q0.begin, 0U);
+  BOOST_CHECK_EQUAL(q0.end, 256U);
+  BOOST_CHECK_EQUAL(q0.slicedK, 1024U);
+  BOOST_CHECK_EQUAL(o0.blockSize, 128U);
+  BOOST_CHECK(o0.axis == qwen::QwenSliceAxis::InputChannels);
+  BOOST_CHECK_EQUAL(o0.begin, 0U);
+  BOOST_CHECK_EQUAL(o0.end, 256U);
+  BOOST_CHECK_EQUAL(gate0.blockSize, 256U);
+  BOOST_CHECK_EQUAL(gate0.begin, 0U);
+  BOOST_CHECK_EQUAL(gate0.end, 384U);
+  BOOST_CHECK_EQUAL(down0.blockSize, 64U);
+  BOOST_CHECK_EQUAL(down0.begin, 0U);
+  BOOST_CHECK_EQUAL(down0.end, 384U);
+  BOOST_CHECK_EQUAL(down0.slicedK, 384U);
+  const auto& o1 = findSlice(rank1.front(), "o_proj");
+  const auto& down1 = findSlice(rank1.front(), "down_proj");
+  BOOST_CHECK_EQUAL(o1.begin, 256U);
+  BOOST_CHECK_EQUAL(o1.end, 2048U);
+  BOOST_CHECK_EQUAL(o1.begin % 128U, 0U);
+  BOOST_CHECK_EQUAL(o1.end % 128U, 0U);
+  BOOST_CHECK_EQUAL(down1.begin, 384U);
+  BOOST_CHECK_EQUAL(down1.end, 3072U);
+  BOOST_CHECK_EQUAL(down1.begin % 64U, 0U);
+  BOOST_CHECK_EQUAL(down1.end % 64U, 0U);
+
+  // The metadata route carries the same per-initializer facts and the same plan.
+  const auto metadata = qwenMetadataJson(32, blocks);
+  std::map<std::string, std::vector<std::uint64_t>> ownership;
+  for (const auto& node : nodes) {
+    // Node zero in the metadata describes the attention operator.
+    ownership.emplace(node.weightInitializer, std::vector<std::uint64_t>{node.nodeIndex + 1});
+  }
+  const auto wire = nativeCanonicalJson(metadata);
+  BOOST_CHECK_THROW(qwen::deriveQwenTpShapeFromGraphMetadata(wire, 1), std::invalid_argument);
+  const auto fromMetadata = qwen::deriveQwenTpShapeFromGraphMetadata(wire, 1, ownership);
+  BOOST_CHECK_EQUAL(fromMetadata.blockSize, 0U);
+  BOOST_CHECK(fromMetadata.blockSizeByWeightInitializer ==
+              shape.blockSizeByWeightInitializer);
+  const auto metadataRanges = qwen::resolveQwenTpRankRanges(fromMetadata, {1, 7});
+  BOOST_REQUIRE_EQUAL(metadataRanges.size(), 2U);
+  BOOST_CHECK_EQUAL(metadataRanges[0].kvEnd, ranges[0].kvEnd);
+  BOOST_CHECK_EQUAL(metadataRanges[0].ffnEnd, ranges[0].ffnEnd);
+  const auto metadataRank0 =
+    qwen::planQwenTensorSlices(fromMetadata, metadataRanges[0], 0, 1);
+  BOOST_REQUIRE_EQUAL(metadataRank0.size(), 1U);
+  BOOST_CHECK_EQUAL(findSlice(metadataRank0.front(), "o_proj").blockSize, 128U);
+  BOOST_CHECK_EQUAL(findSlice(metadataRank0.front(), "down_proj").blockSize, 64U);
+
+  // Real prepared metadata may name a projection node after its activation
+  // (`model.layers.0/attn.q_proj`) while the packed initializer keeps the dotted
+  // module path. The admitted ownership table binds the block facts in both cases.
+  auto slashMetadata = metadata;
+  for (auto& node : slashMetadata.at("nodes")) {
+    if (node.at("opType") != "MatMulNBits") continue;
+    auto name = node.at("name").get<std::string>();
+    for (const auto* segment : {".attn.", ".mlp."}) {
+      const auto found = name.find(segment);
+      if (found == std::string::npos) continue;
+      const std::string path(segment);
+      name.replace(found, path.size(), "/" + path.substr(1, path.size() - 2) + ".");
+      break;
+    }
+    node["name"] = name;
+  }
+  const auto fromSlashMetadata = qwen::deriveQwenTpShapeFromGraphMetadata(
+    nativeCanonicalJson(slashMetadata), 1, ownership);
+  BOOST_CHECK(fromSlashMetadata.blockSizeByWeightInitializer ==
+              shape.blockSizeByWeightInitializer);
+
+  auto mismatched = ownership;
+  mismatched.begin()->second = {0};
+  BOOST_CHECK_THROW(qwen::deriveQwenTpShapeFromGraphMetadata(wire, 1, mismatched),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(qwen::planQwenTensorSlices(
+    shape, {0, 1, 32, 64}, 0, 1), std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(MixedBlockWidthsMaterializeEachOwnStride)
+{
+  const QwenBlockOverrides blocks{
+    {"q_proj", 256}, {"o_proj", 128}, {"down_proj", 64}};
+  const auto bytes = graphWith(QwenLogWidths{}, 1, 0, 32, blocks);
+  const auto nodes = qwen::inspectQwenNBitsGraph(bytes, 1);
+  const auto shape = qwen::qwenTpShapeFromNodes(
+    nodes, 1024, 1, 16, 8, 128, 3072, 151936);
+  const auto ranges = qwen::resolveQwenTpRankRanges(shape, {1, 3});
+  const auto slices = qwen::planQwenTensorSlices(shape, ranges[0], 0, 1);
+
+  onnx::ModelProto model;
+  auto* graph = model.mutable_graph();
+  const auto addPacked = [graph] (const std::string& base, std::uint64_t n,
+                                  std::uint64_t k, std::uint64_t blockSize) {
+    const auto blobBytes = qwen::qwenInt4BlobBytes(blockSize);
+    auto* weight = graph->add_initializer();
+    weight->set_name(base + "_Q4");
+    weight->set_data_type(onnx::TensorProto::UINT8);
+    weight->add_dims(static_cast<std::int64_t>(n));
+    weight->add_dims(static_cast<std::int64_t>(k / blockSize));
+    weight->add_dims(static_cast<std::int64_t>(blobBytes));
+    const std::vector<std::uint8_t> packed(
+      static_cast<std::size_t>(qwen::packedInt4Bytes(n, k, blockSize)), 0x5a);
+    weight->set_raw_data(packed.data(), packed.size());
+    auto* scales = graph->add_initializer();
+    scales->set_name(base + "_scales");
+    scales->set_data_type(onnx::TensorProto::FLOAT);
+    scales->add_dims(static_cast<std::int64_t>(n * (k / blockSize)));
+    const std::vector<std::uint8_t> scaleBytes(
+      static_cast<std::size_t>(n * (k / blockSize)) * sizeof(float), 0);
+    scales->set_raw_data(scaleBytes.data(), scaleBytes.size());
+  };
+  addPacked("model.layers.0.attn.q_proj.MatMul.weight", 2048, 1024, 256);
+  addPacked("model.layers.0.attn.o_proj.MatMul.weight", 1024, 2048, 128);
+  addPacked("model.layers.0.mlp.down_proj.MatMul.weight", 1024, 3072, 64);
+  const auto tensorByName = [&model] (const std::string& name) {
+    for (const auto& tensor : model.graph().initializer())
+      if (tensor.name() == name) return &tensor;
+    return static_cast<const onnx::TensorProto*>(nullptr);
+  };
+  const auto read = [] (std::uint64_t, std::uint64_t) {
+    return std::vector<std::uint8_t>{};
+  };
+  (void)qwen::applyQwenTpRankSlices(model, &slices.front(), read);
+
+  const auto* qWeight = tensorByName("model.layers.0.attn.q_proj.MatMul.weight_Q4");
+  const auto* oWeight = tensorByName("model.layers.0.attn.o_proj.MatMul.weight_Q4");
+  const auto* oScales = tensorByName("model.layers.0.attn.o_proj.MatMul.weight_scales");
+  const auto* downWeight =
+    tensorByName("model.layers.0.mlp.down_proj.MatMul.weight_Q4");
+  BOOST_REQUIRE(qWeight != nullptr);
+  BOOST_REQUIRE(oWeight != nullptr);
+  BOOST_REQUIRE(oScales != nullptr);
+  BOOST_REQUIRE(downWeight != nullptr);
+  // q: output-channel slice keeps its 256-wide block stride and drops rows.
+  BOOST_CHECK_EQUAL(qWeight->dims(0), 512);
+  BOOST_CHECK_EQUAL(qWeight->dims(1), 4);
+  BOOST_CHECK_EQUAL(static_cast<std::uint64_t>(qWeight->raw_data().size()),
+                    512U * 4U * 128U);
+  // o: input-channel slice keeps all 1024 rows but only four 128-wide blocks.
+  BOOST_CHECK_EQUAL(oWeight->dims(0), 1024);
+  BOOST_CHECK_EQUAL(oWeight->dims(1), 4);
+  BOOST_CHECK_EQUAL(oWeight->dims(2), 64);
+  BOOST_CHECK_EQUAL(static_cast<std::uint64_t>(oWeight->raw_data().size()),
+                    1024U * 4U * 64U);
+  BOOST_CHECK_EQUAL(oScales->dims(0), 1024 * 4);
+  // down: twelve 64-wide blocks, not the q projection's width.
+  BOOST_CHECK_EQUAL(downWeight->dims(0), 1024);
+  BOOST_CHECK_EQUAL(downWeight->dims(1), 12);
+  BOOST_CHECK_EQUAL(downWeight->dims(2), 32);
+  BOOST_CHECK_EQUAL(static_cast<std::uint64_t>(downWeight->raw_data().size()),
+                    1024U * 12U * 32U);
+
+  // A plan fact that disagrees with the actual tensor stride must fail before a
+  // byte is copied under the wrong block width.
+  auto wrongBlock = slices.front();
+  for (auto& slice : wrongBlock.initializers)
+    if (slice.name.find("o_proj") != std::string::npos) slice.blockSize = 64;
+  BOOST_CHECK_THROW(qwen::applyQwenTpRankSlices(model, &wrongBlock, read),
+                    std::runtime_error);
+  auto wrongOffset = slices.front();
+  for (auto& slice : wrongOffset.initializers)
+    if (slice.name.find("o_proj") != std::string::npos) slice.begin = 64;
+  BOOST_CHECK_THROW(qwen::applyQwenTpRankSlices(model, &wrongOffset, read),
+                    std::runtime_error);
+}
+
+BOOST_AUTO_TEST_CASE(MixedProjectionAdaptationChecksEachLocalBlockFact)
+{
+  const auto makeGraph = [] (const QwenBlockOverrides& blocks) {
+    onnx::ModelProto model;
+    auto* graph = model.mutable_graph();
+    const auto add = [&] (const std::string& name, std::uint64_t k,
+                          std::uint64_t n, std::uint64_t block) {
+      auto* node = graph->add_node();
+      node->set_name(name);
+      node->set_op_type("MatMulNBits");
+      node->set_domain("com.microsoft");
+      node->add_input("in");
+      node->add_input(name + ".weight_Q4");
+      node->add_input(name + ".weight_scales");
+      node->add_output("out");
+      const auto addInt = [&] (const char* attrName, std::int64_t value) {
+        auto* attribute = node->add_attribute();
+        attribute->set_name(attrName);
+        attribute->set_type(onnx::AttributeProto::INT);
+        attribute->set_i(value);
+      };
+      addInt("K", static_cast<std::int64_t>(k));
+      addInt("N", static_cast<std::int64_t>(n));
+      addInt("bits", 4);
+      addInt("block_size", static_cast<std::int64_t>(block));
+    };
+    add("model.layers.0.attn.q_proj.MatMul", 1024, 2048,
+        blockFor(blocks, "q_proj", 32));
+    add("model.layers.0.attn.o_proj.MatMul", 2048, 1024,
+        blockFor(blocks, "o_proj", 32));
+    add("model.layers.0.mlp.down_proj.MatMul", 3072, 1024,
+        blockFor(blocks, "down_proj", 32));
+    return model;
+  };
+  const QwenBlockOverrides blocks{
+    {"q_proj", 256}, {"o_proj", 128}, {"down_proj", 64}};
+  qwen::QwenTpRankGeometry geometry;
+  geometry.degree = 2;
+  geometry.rank = 0;
+  geometry.headDim = 128;
+  geometry.queryWidth = 2048;
+  geometry.kvWidth = 1024;
+  geometry.hidden = 1024;
+  geometry.ffn = 3072;
+  geometry.range = qwen::QwenTpRankRange{0, 2, 0, 768};
+  geometry.blockSize = 0;
+  geometry.blockSizeByWeightInitializer = {
+    {"model.layers.0.attn.q_proj.MatMul.weight_Q4", 256},
+    {"model.layers.0.attn.o_proj.MatMul.weight_Q4", 128},
+    {"model.layers.0.mlp.down_proj.MatMul.weight_Q4", 64}};
+  auto adapted = makeGraph(blocks);
+  BOOST_CHECK_NO_THROW(qwen::adaptQwenTpEntryParameters(adapted, geometry));
+  for (const auto& node : adapted.graph().node()) {
+    std::int64_t k = 0, n = 0;
+    for (const auto& attribute : node.attribute()) {
+      if (attribute.name() == "K") k = attribute.i();
+      if (attribute.name() == "N") n = attribute.i();
+    }
+    if (node.name().find("q_proj") != std::string::npos) BOOST_CHECK_EQUAL(n, 512);
+    if (node.name().find("o_proj") != std::string::npos) BOOST_CHECK_EQUAL(k, 512);
+    if (node.name().find("down_proj") != std::string::npos) BOOST_CHECK_EQUAL(k, 768);
+  }
+
+  // An operator whose local block attribute disagrees with its own admitted
+  // initializer fact is refused even if another projection uses that width.
+  auto wrongO = makeGraph(blocks);
+  for (auto& node : *wrongO.mutable_graph()->mutable_node())
+    if (node.name().find("o_proj") != std::string::npos)
+      for (auto& attribute : *node.mutable_attribute())
+        if (attribute.name() == "block_size") attribute.set_i(64);
+  BOOST_CHECK_THROW(qwen::adaptQwenTpEntryParameters(wrongO, geometry),
+                    std::invalid_argument);
+  // A missing graph fact is not a licence to reuse the fallback width either.
+  auto missingFact = geometry;
+  missingFact.blockSizeByWeightInitializer.erase(
+    "model.layers.0.mlp.down_proj.MatMul.weight_Q4");
+  auto missingGraph = makeGraph(blocks);
+  BOOST_CHECK_THROW(qwen::adaptQwenTpEntryParameters(missingGraph, missingFact),
+                    std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(UnsupportedOrUnalignedBlockFactsAreRejected)
+{
+  // Only the widths the slice carriers model are accepted.
+  BOOST_CHECK_THROW(qwen::inspectQwenNBitsGraph(graphWith(QwenLogWidths{}, 1, 0, 512), 1),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(qwen::inspectQwenNBitsGraph(graphWith(QwenLogWidths{}, 1, 0, 96), 1),
+                    std::invalid_argument);
+
+  // A K that is not a whole number of blocks cannot be cut at any boundary.
+  auto unaligned = QwenLogWidths{};
+  unaligned.hidden = 96;
+  BOOST_CHECK_THROW(qwen::inspectQwenNBitsGraph(
+    graphWith(unaligned, 1, 0, 128), 1), std::invalid_argument);
+
+  BOOST_CHECK_THROW(qwen::deriveQwenTpShapeFromGraphMetadata(
+    nativeCanonicalJson(qwenMetadataJson(96)), 1), std::invalid_argument);
+
+  qwen::QwenTpShape badShape;
+  badShape.hidden = 1024; badShape.layers = 1; badShape.queryHeads = 16;
+  badShape.kvHeads = 8; badShape.headDim = 128; badShape.ffn = 3072;
+  badShape.blockSize = 128;
+  BOOST_CHECK_NO_THROW(badShape.validate());
+  badShape.ffn = 3000;
+  BOOST_CHECK_THROW(badShape.validate(), std::invalid_argument);
+  badShape.ffn = 3072;
+  badShape.blockSize = 96;
+  BOOST_CHECK_THROW(badShape.validate(), std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

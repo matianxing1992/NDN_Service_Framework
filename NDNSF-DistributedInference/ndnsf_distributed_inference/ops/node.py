@@ -243,11 +243,16 @@ def _append_gguf_process_sample(state, proof):
             seconds, nanos = next(line.split()[1:] for line in offsets
                                   if line.split()[:1] == ['monotonic'])
             series['clockDomain'] = f'linux-monotonic:{boot}:{int(seconds)}:{int(nanos)}'
-        io = dict(line.split(':', 1) for line in (proc / 'io').read_text().splitlines())
+        try:
+            io = dict(line.split(':', 1) for line in (proc / 'io').read_text().splitlines())
+        except (FileNotFoundError, PermissionError):
+            # Some kernels expose memory counters without per-process I/O accounting.
+            io = {}
+        read_bytes = io.get('read_bytes')
         time_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
         rss = next(line.split()[1] for line in (proc / 'status').read_text().splitlines()
                    if line.startswith('VmHWM:'))
-        sample = dict(steadyNs=time_ns, readBytes=int(io['read_bytes']),
+        sample = dict(steadyNs=time_ns, readBytes=None if read_bytes is None else int(read_bytes),
                       peakRssBytes=int(rss) * 1024)
         if series.get('gpuUuids') and not series['gpuError']:
             try:

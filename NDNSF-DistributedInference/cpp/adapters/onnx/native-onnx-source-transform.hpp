@@ -59,14 +59,23 @@ std::vector<NativeOnnxNodeLayout>
 deriveNativeOnnxTwoRankLayouts(const onnx::ModelProto& model,
                                const std::function<void()>& requireActive = {});
 
-/** Geometry of a dense or symmetric block-32 linear projection. */
+/** INT4 block widths supported by the maintained MatMulNBits CPU kernel. */
+constexpr bool
+isSupportedNativeOnnxInt4BlockSize(std::uint64_t size)
+{
+  return size >= 16 && size <= 256 && (size & (size - 1)) == 0;
+}
+
+/** Geometry of a dense or symmetric INT4 linear projection. */
 struct NativeOnnxLinearProjection
 {
+  // Legacy layout constants for callers constructing block-32 weights.
   static constexpr std::int64_t BLOCK = 32;
   static constexpr std::int64_t BLOB_BYTES = BLOCK / 2;
   std::int64_t k = 0;
   std::int64_t n = 0;
   bool packed = false;
+  std::int64_t blockSize = 0;
 };
 
 /** Check the operator and its initializer ABI before deriving any rank range. */

@@ -3,6 +3,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-source-transform.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxAssemblyWorker.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-split.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/yolo/NativeYoloMergeRunner.hpp"
 
 #include <ndn-cxx/name.hpp>
 
@@ -814,6 +815,10 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
         role.postprocessSort = postprocessing.value("sort", std::string{});
       }
       if (role.mergeKind == "NATIVE_POSTPROCESS") {
+        if (role.postprocessIdentity == NATIVE_YOLO_POSTPROCESS_ONE2ONE_IDENTITY) {
+          role.expectedInputs = nativeYoloOrderedPostprocessInputs(
+            role.postprocessIdentity, postprocessing, role.expectedInputs);
+        }
         role.nodeIndices = planningIndices;
         role.recipeDigest = nativePlanningDigest(nativeCanonicalJson(NativeJson{{"candidate", candidate.candidateDigest},
           {"role", name}, {"rank", rank}, {"tensorDegree", degree}, {"begin", role.layerBegin}, {"end", role.layerEnd},
@@ -853,7 +858,7 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
               m_model.graph.topologicalOrder.end(),
               [&](const auto& node) { return std::regex_match(node, layerPattern); });
             qwenShape = qwen::deriveQwenTpShapeFromGraphMetadata(m_sourceGraph.graphMetadataJson,
-              static_cast<std::uint64_t>(totalLayers));
+              static_cast<std::uint64_t>(totalLayers), m_sourceGraph.initializerConsumers);
           }
           const auto ranges = qwen::resolveQwenTpRankRanges(*qwenShape,
             std::vector<std::uint64_t>(role.tensorParallelDegree, 1));

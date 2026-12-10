@@ -278,6 +278,11 @@ layoutOf(GgufTensorType type)
   case GgufTensorType::IQ2_S: return {256, 82};
   case GgufTensorType::IQ4_XS: return {256, 136};
   case GgufTensorType::IQ1_M: return {256, 56};
+  case GgufTensorType::TQ1_0: return {256, 54};
+  case GgufTensorType::TQ2_0: return {256, 66};
+  case GgufTensorType::MXFP4: return {32, 17};
+  case GgufTensorType::NVFP4: return {64, 36};
+  case GgufTensorType::Q1_0: return {128, 18};
   }
   fail("GGUF_TENSOR_TYPE_UNSUPPORTED", std::to_string(static_cast<std::uint32_t>(type)));
 }
@@ -1051,6 +1056,11 @@ nativeGgufTensorTypeName(GgufTensorType type) noexcept
   case GgufTensorType::F64: return "F64";
   case GgufTensorType::IQ1_M: return "IQ1_M";
   case GgufTensorType::BF16: return "BF16";
+  case GgufTensorType::TQ1_0: return "TQ1_0";
+  case GgufTensorType::TQ2_0: return "TQ2_0";
+  case GgufTensorType::MXFP4: return "MXFP4";
+  case GgufTensorType::NVFP4: return "NVFP4";
+  case GgufTensorType::Q1_0: return "Q1_0";
   }
   return "UNKNOWN";
 }

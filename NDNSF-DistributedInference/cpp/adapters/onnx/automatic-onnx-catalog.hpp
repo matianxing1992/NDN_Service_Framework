@@ -8,6 +8,9 @@
 
 namespace ndnsf::di {
 
+NativeJson
+automaticOnnxExternalFilesJson(const std::vector<AutomaticOnnxSourceFile>& files);
+
 /** Caller-owned catalog identities that are not derived from the source bytes.
  * They must match the maintained recipe/assembler/publication configuration. */
 struct AutomaticOnnxCatalogSpec
@@ -16,9 +19,9 @@ struct AutomaticOnnxCatalogSpec
   /** Physical size of the pinned graph file. The inspection consumes the
    * source bytes, so the caller records the size before inspection. */
   std::uint64_t sourceBytes = 0;
-  /** Optional external-initializer file (for example model.onnx_data) and its
-   * pinned object digest. Empty means the source is self-contained. */
+  /** Optional legacy single sidecar. Otherwise use the graph's external inventory. */
   std::string initializerFile;
+  /** Pinned digest of the initializer bytes in external inventory order. */
   std::string initializerDigest;
   std::string dataName;
   std::string modelManifestDigest;
@@ -30,6 +33,7 @@ struct AutomaticOnnxCatalogSpec
   std::uint64_t maxSourceBytes = 1ULL << 30;
   std::uint64_t maxAssembledBytes = 1ULL << 30;
   std::uint64_t maxNodes = 4096;
+  std::uint64_t maxPayloadBytes = 64;
 };
 
 /** Build the maintained native request catalog entry for one inspected

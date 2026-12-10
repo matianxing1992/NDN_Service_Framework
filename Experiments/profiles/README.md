@@ -6,6 +6,20 @@ JSON uses `schema: ndnsf-di-deployment-v1`. Model, grants, role placement, backe
 resources and conversation turns are configuration inputs. Python manages network
 facilities and processes; it does not implement inference or the request protocol.
 
+To use another model size or quantization, supply a matched asset recipe, catalog,
+and generation options through `--local-profile-file` or `--profile-file`. The
+preparer verifies their pinned identities and matches the model revision, precision,
+and quantization against the catalog. Use `--model-cache-dir` for local runs that
+should prepare and read a reusable source cache.
+
+For an ONNX YOLO export with a three-scale one-to-one distance head, set
+`splitter.postprocessing.identity` to `YOLO-one2one-distance-rows-v1` and set
+`splitter.postprocessing.inputNames` to the six exact graph boundary names.
+List each box tensor immediately before its score tensor, in stride order
+8, 16, 32. The Requester binds that order to the Merge role. The box and score
+branches can have equal channel counts, so the declaration determines their
+meaning.
+
 ## Qwen3-4B INT4/FP16 on two Slurm nodes
 
 The [PP 1:1 preset](qwen3-4b-pp11/profile.json) binds the frozen model to two

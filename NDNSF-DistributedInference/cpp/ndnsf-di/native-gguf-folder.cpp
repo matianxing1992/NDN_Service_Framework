@@ -13,6 +13,8 @@
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
+#include <variant>
 
 namespace ndnsf::di {
 namespace {
@@ -29,6 +31,24 @@ isDigest(std::string_view value)
   if (value.size() != 71 || value.substr(0, 7) != "sha256:")
     return false;
   return value.substr(7).find_first_not_of("0123456789abcdef") == std::string_view::npos;
+}
+
+std::pair<const deepseek::GgufShardIndex*, const deepseek::GgufTensorInfo*>
+findUniqueTensor(const NativeGgufFolder& folder, const char* name, const char* duplicateError)
+{
+  const deepseek::GgufShardIndex* owner = nullptr;
+  const deepseek::GgufTensorInfo* tensor = nullptr;
+  for (const auto& shard : folder.shards) {
+    const auto found = std::find_if(shard.tensors.begin(), shard.tensors.end(),
+      [name] (const auto& item) { return item.name == name; });
+    if (found == shard.tensors.end())
+      continue;
+    if (tensor != nullptr)
+      throw std::invalid_argument(duplicateError);
+    owner = &shard;
+    tensor = &*found;
+  }
+  return {owner, tensor};
 }
 
 std::string
@@ -277,11 +297,11 @@ openNativeGgufFolder(const fs::path& directory, const std::string& expectedDiges
   const auto context =
     metadataNumber(first, result.architecture + ".context_length").value_or(0);
   const auto eos = metadataNumber(first, "tokenizer.ggml.eos_token_id");
-  const auto embedding = std::find_if(first.tensors.begin(), first.tensors.end(),
-    [](const auto& tensor) { return tensor.name == "token_embd.weight"; });
+  const auto embedding = findUniqueTensor(result, "token_embd.weight",
+                                          "DI_GGUF_FOLDER_EMBEDDING_AMBIGUOUS").second;
   constexpr auto MAX_RUNTIME_TOKENS = std::numeric_limits<std::int32_t>::max();
   if (blocks <= extra || blocks > 4096 || context == 0 || context > MAX_RUNTIME_TOKENS ||
-      embedding == first.tensors.end() || embedding->shape.size() != 2 ||
+      embedding == nullptr || embedding->shape.size() != 2 ||
       embedding->shape.back() > MAX_RUNTIME_TOKENS || !eos || *eos >= embedding->shape.back()) {
     throw std::invalid_argument("DI_GGUF_FOLDER_TEXT_FACTS");
   }
@@ -297,6 +317,16 @@ openNativeGgufFolder(const fs::path& directory, const std::string& expectedDiges
   return result;
 }
 
+const std::string&
+nativeGgufFolderPlePath(const NativeGgufFolder& folder)
+{
+  const auto owner = findUniqueTensor(folder, "per_layer_token_embd.weight",
+                                      "DI_GGUF_STRATA_PLE_AMBIGUOUS").first;
+  if (owner == nullptr)
+    throw std::invalid_argument("DI_GGUF_STRATA_PLE_MISSING");
+  return owner->path;
+}
+
 std::string
 nativeGgufFolderRangeDigest(const NativeGgufFolder& folder, std::uint64_t begin, std::uint64_t end)
 {
@@ -304,12 +334,49 @@ nativeGgufFolderRangeDigest(const NativeGgufFolder& folder, std::uint64_t begin,
     throw std::invalid_argument("DI_GGUF_FOLDER_RANGE");
   if (begin == 0 && end == folder.layerCount)
     return folder.digest;
-  if (folder.architecture != "qwen4exp" || folder.residualStreams != 4 || !folder.embeddingWidth ||
-      folder.embeddingWidth > 16384)
+  if (folder.architecture != "qwen4exp" ||
+      folder.residualStreams != GGUF_STRATA_QWEN4_STREAMS || !folder.embeddingWidth ||
+      folder.embeddingWidth > GGUF_STRATA_MAX_EMBEDDING_WIDTH)
     throw std::invalid_argument("DI_GGUF_FOLDER_RANGE_ARCHITECTURE");
   return nativePlanningDigest(nativeCanonicalJson(NativeJson{
     {"schema", "ndnsf-di-gguf-folder-range-v1"}, {"manifest", folder.digest},
     {"begin", begin}, {"end", end}}));
+}
+
+GgufStrataGeometry
+nativeGgufStrataGeometry(const NativeGgufFolder& folder)
+{
+  constexpr auto MAX_UINT32 = std::numeric_limits<std::uint32_t>::max();
+  if (folder.architecture != "qwen4exp" ||
+      folder.residualStreams != GGUF_STRATA_QWEN4_STREAMS ||
+      folder.layerCount == 0 || folder.layerCount > MAX_UINT32 ||
+      folder.embeddingWidth == 0 ||
+      folder.embeddingWidth > GGUF_STRATA_MAX_EMBEDDING_WIDTH)
+    throw std::invalid_argument("DI_GGUF_STRATA_GEOMETRY");
+  // The v1 range ABI carries four concatenated residual streams, the pending
+  // write and the injection coefficients.  The model fixes only the width.
+  const auto prefill = folder.embeddingWidth * GGUF_STRATA_QWEN4_STREAMS;
+  const auto verify = prefill + folder.embeddingWidth + GGUF_STRATA_QWEN4_STREAMS;
+  if (prefill > MAX_UINT32 || verify > MAX_UINT32)
+    throw std::invalid_argument("DI_GGUF_STRATA_GEOMETRY");
+  return {static_cast<std::uint32_t>(folder.layerCount),
+          static_cast<std::uint32_t>(folder.embeddingWidth),
+          static_cast<std::uint32_t>(prefill), static_cast<std::uint32_t>(verify)};
+}
+
+std::optional<std::uint64_t>
+nativeGgufStrataBoundaryWidth(const std::vector<NativeAssemblyTensorContractV3>& ports,
+                              std::string_view name)
+{
+  const auto found = std::find_if(ports.begin(), ports.end(),
+    [name] (const auto& port) { return port.name == name; });
+  if (found == ports.end() || found->dtype != "float32" || found->shape.size() != 3)
+    return std::nullopt;
+  const auto* streams = std::get_if<std::int64_t>(&found->shape[1]);
+  const auto* width = std::get_if<std::int64_t>(&found->shape[2]);
+  if (streams == nullptr || *streams != 1 || width == nullptr || *width <= 0)
+    return std::nullopt;
+  return static_cast<std::uint64_t>(*width);
 }
 
 NativeJson

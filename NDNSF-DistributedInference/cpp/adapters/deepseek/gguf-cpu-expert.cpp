@@ -69,7 +69,9 @@ matrixType(GgufTensorType type)
 {
   switch (type) {
     case GgufTensorType::F32: return GGML_TYPE_F32;
+    case GgufTensorType::Q4_K: return GGML_TYPE_Q4_K;
     case GgufTensorType::Q5_K: return GGML_TYPE_Q5_K;
+    case GgufTensorType::Q6_K: return GGML_TYPE_Q6_K;
     case GgufTensorType::IQ1_M: return GGML_TYPE_IQ1_M;
     case GgufTensorType::IQ2_XXS: return GGML_TYPE_IQ2_XXS;
     case GgufTensorType::IQ2_XS: return GGML_TYPE_IQ2_XS;

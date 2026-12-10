@@ -5,16 +5,35 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeObservedOfferV3.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 
+#include <charconv>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include <dlfcn.h>
 
 namespace ndnsf::di {
+
+/** Convert a positive CUDA allocator limit from MiB to ORT's size_t byte count. */
+inline std::size_t
+parseCudaMemoryLimitBytes(std::string_view text)
+{
+  constexpr std::size_t MIB = 1024 * 1024;
+  std::size_t megabytes = 0;
+  if (text.empty())
+    throw std::invalid_argument("invalid CUDA GPU memory limit");
+  const auto end = text.data() + text.size();
+  const auto result = std::from_chars(text.data(), end, megabytes);
+  if (result.ec != std::errc{} || result.ptr != end || megabytes == 0 ||
+      megabytes > std::numeric_limits<std::size_t>::max() / MIB)
+    throw std::invalid_argument("invalid CUDA GPU memory limit");
+  return megabytes * MIB;
+}
 
 /** Provider-owned device binding; memory values are queried afresh on every call. */
 class CudaDeviceMemoryQuery

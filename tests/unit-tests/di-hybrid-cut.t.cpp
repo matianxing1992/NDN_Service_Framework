@@ -1777,11 +1777,9 @@ BOOST_AUTO_TEST_CASE(WindowAssemblyWritesOnlyOwnedEntriesAndAcceptsRegionGraphs)
 
 namespace {
 
-/** One MatMulNBits kernel over given packed weights, for a numeric slice check. */
-std::vector<float>
-runMatMulNBits(const std::vector<std::uint8_t>& packed,
-               const std::vector<float>& scales, std::uint64_t n, std::uint64_t k,
-               const std::vector<float>& input, std::uint64_t rows)
+onnx::ModelProto
+makeMatMulNBits(const std::vector<std::uint8_t>& packed, const std::vector<float>& scales,
+                std::uint64_t n, std::uint64_t k, std::uint64_t rows, std::int64_t blockSize)
 {
   onnx::ModelProto model;
   auto* graph = model.mutable_graph();
@@ -1799,7 +1797,7 @@ runMatMulNBits(const std::vector<std::uint8_t>& packed,
     attr->set_type(onnx::AttributeProto::INT);
     attr->set_i(value);
   };
-  attribute("block_size", 32);
+  attribute("block_size", blockSize);
   attribute("K", static_cast<std::int64_t>(k));
   attribute("N", static_cast<std::int64_t>(n));
   attribute("bits", 4);
@@ -1814,7 +1812,8 @@ runMatMulNBits(const std::vector<std::uint8_t>& packed,
     init->set_raw_data(data, bytes);
   };
   addInitializer("w", packed.data(), packed.size(), false,
-                 {static_cast<std::int64_t>(n), static_cast<std::int64_t>(k / 32), 16});
+                 {static_cast<std::int64_t>(n), static_cast<std::int64_t>(k / blockSize),
+                  blockSize / 2});
   addInitializer("s", scales.data(), scales.size() * sizeof(float), true,
                  {static_cast<std::int64_t>(scales.size())});
 
@@ -1838,30 +1837,42 @@ runMatMulNBits(const std::vector<std::uint8_t>& packed,
   auto* contrib = model.add_opset_import();
   contrib->set_domain("com.microsoft");
   contrib->set_version(1);
+  return model;
+}
 
-  HybridScratch workspace("spec242-slice-check");
-  const auto& root = workspace.root;
-  const auto path = root / ("kernel-" + std::to_string(n) + ".onnx");
+void
+useHalfProjection(onnx::ModelProto& model, const std::vector<float>& scales)
+{
+  std::vector<Ort::Float16_t> halfScales(scales.begin(), scales.end());
+  auto* graph = model.mutable_graph();
+  auto* scale = graph->mutable_initializer(1);
+  scale->set_data_type(onnx::TensorProto::FLOAT16);
+  scale->set_raw_data(halfScales.data(), halfScales.size() * sizeof(halfScales.front()));
+  graph->mutable_input(0)->mutable_type()->mutable_tensor_type()->set_elem_type(
+    onnx::TensorProto::FLOAT16);
+  graph->mutable_output(0)->mutable_type()->mutable_tensor_type()->set_elem_type(
+    onnx::TensorProto::FLOAT16);
+}
+
+template<typename T>
+std::vector<T>
+runMatMulNBits(const onnx::ModelProto& model, std::vector<T> input)
+{
   const std::string serialized = model.SerializeAsString();
-  {
-    std::ofstream out(path, std::ios::binary);
-    out.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
-  }
-
   static Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "spec242-slice-check");
   Ort::SessionOptions options;
-  Ort::Session session(env, path.c_str(), options);
+  Ort::Session session(env, serialized.data(), serialized.size(), options);
   Ort::MemoryInfo memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-  const std::array<std::int64_t, 3> shape{1, static_cast<std::int64_t>(rows),
-                                          static_cast<std::int64_t>(k)};
-  auto tensor = Ort::Value::CreateTensor<float>(memory, const_cast<float*>(input.data()),
-                                                input.size(), shape.data(), shape.size());
+  const auto& graphShape = model.graph().input(0).type().tensor_type().shape();
+  const std::array<std::int64_t, 3> shape{1, graphShape.dim(1).dim_value(),
+                                          graphShape.dim(2).dim_value()};
+  auto tensor = Ort::Value::CreateTensor<T>(memory, input.data(), input.size(),
+                                           shape.data(), shape.size());
   const char* inputNames[] = {"x"};
   const char* outputNames[] = {"y"};
   auto outputs = session.Run(Ort::RunOptions{nullptr}, inputNames, &tensor, 1, outputNames, 1);
-  const float* data = outputs[0].GetTensorData<float>();
-  std::vector<float> result(data, data + rows * n);
-  return result;
+  const T* data = outputs[0].template GetTensorData<T>();
+  return {data, data + outputs[0].GetTensorTypeAndShapeInfo().GetElementCount()};
 }
 
 } // namespace
@@ -1896,13 +1907,13 @@ BOOST_AUTO_TEST_CASE(SlicedKernelMatchesTheUnsplitColumns)
   for (std::size_t i = 0; i < x.size(); ++i)
     x[i] = static_cast<float>(static_cast<int>(i % 7) - 3) * 0.25f;
 
-  const auto unsplit = runMatMulNBits(packed, scaleValues, n, k, x, rows);
+  const auto unsplit = runMatMulNBits(makeMatMulNBits(packed, scaleValues, n, k, rows, 32), x);
 
   // The C++ slicer's own bytes for rank 0, and the matching half of the flattened scales.
   const auto left = qwen::slicePackedInt4(packed, n, k, qwen::QwenSliceAxis::OutputChannels, 0, 32);
   std::vector<float> leftScales(scaleValues.begin(),
                                 scaleValues.begin() + 32 * (k / 32));
-  const auto shard = runMatMulNBits(left, leftScales, 32, k, x, rows);
+  const auto shard = runMatMulNBits(makeMatMulNBits(left, leftScales, 32, k, rows, 32), x);
 
   BOOST_REQUIRE_EQUAL(shard.size(), rows * 32);
   for (std::uint64_t row = 0; row < rows; ++row) {
@@ -1911,6 +1922,120 @@ BOOST_AUTO_TEST_CASE(SlicedKernelMatchesTheUnsplitColumns)
       BOOST_CHECK_SMALL(shard[row * 32 + column] - expected, 1e-4f);
     }
   }
+}
+
+BOOST_AUTO_TEST_CASE(GenericProjectionSlicingUsesTheDeclaredInt4BlockWidth)
+{
+  constexpr std::uint64_t N = 4;
+  for (const std::int64_t block : {64, 128}) {
+    const auto k = static_cast<std::uint64_t>(2 * block);
+    // Every nibble decodes to +1 before applying its row/block scale.
+    const std::vector<std::uint8_t> packed(N * k / 2, 0x99);
+    const std::vector<float> scales{1, 2, 2, 3, 3, 4, 4, 5};
+    auto source = makeMatMulNBits(packed, scales, N, k, 1, block);
+    if (block == 128)
+      useHalfProjection(source, scales);
+    auto sliced = source;
+    auto* graph = sliced.mutable_graph();
+    std::uint64_t offset = 0;
+    BOOST_CHECK_EXCEPTION(sliceNativeOnnxLinearProjection(sliced, *graph->mutable_node(0),
+      NativeOnnxProjectionAxis::INPUT, block / 2, k, {}, {}, offset), std::invalid_argument,
+      [] (const auto& error) {
+        return std::string_view(error.what()) == "invalid or unaligned packed projection range";
+      });
+    sliceNativeOnnxLinearProjection(sliced, *graph->mutable_node(0),
+      NativeOnnxProjectionAxis::INPUT, block, k, {}, {}, offset);
+    graph->mutable_input(0)->mutable_type()->mutable_tensor_type()->mutable_shape()
+      ->mutable_dim(2)->set_dim_value(block);
+    std::vector<float> actual;
+    if (block == 128) {
+      const auto half = runMatMulNBits(sliced,
+        std::vector<Ort::Float16_t>(block, Ort::Float16_t(.5f)));
+      std::transform(half.begin(), half.end(), std::back_inserter(actual),
+                     [] (auto value) { return value.ToFloat(); });
+    }
+    else {
+      actual = runMatMulNBits(sliced, std::vector<float>(block, .5f));
+    }
+    BOOST_REQUIRE_EQUAL(actual.size(), N);
+    for (std::uint64_t row = 0; row < N; ++row)
+      BOOST_CHECK_EQUAL(actual[row], .5f * block * scales[2 * row + 1]);
+  }
+}
+
+BOOST_AUTO_TEST_CASE(FullKGatherAssemblesProjectionsWithIndependentBlockWidths)
+{
+  HybridScratch workspace("spec242-full-k-mixed-block");
+  qwen::QwenTpAssemblyShards shards;
+  shards.fullKRankRanges = {{0, 1, 0, 128}, {1, 2, 128, 256}};
+  shards.geometry = {2, 1, 32, 128, 64, 64, 256, shards.fullKRankRanges[1], 32,
+                     {{"o_proj_Q4", 64}, {"down_proj_Q4", 128}}};
+  Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "spec242-full-k-mixed-block");
+  Ort::SessionOptions options;
+  options.SetIntraOpNumThreads(1);
+  const auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+  const auto compare = [&] (bool attention, auto first, auto second) {
+    using Value = decltype(first);
+    const char* kind = attention ? "ATTN_PROJECTION" : "MLP_PROJECTION";
+    const std::string base = attention ? "o_proj" : "down_proj";
+    const std::uint64_t k = attention ? 128 : 256;
+    const std::int64_t block = attention ? 64 : 128;
+    const std::vector<std::uint8_t> packed(64 * k / 2, 0x99);
+    std::vector<float> scales(128);
+    for (std::size_t index = 0; index < scales.size(); ++index) {
+      scales[index] = static_cast<float>(index + 1) / 16;
+    }
+    auto source = makeMatMulNBits(packed, scales, 64, k, 1, block);
+    auto* graph = source.mutable_graph();
+    graph->mutable_node(0)->set_input(1, base + "_Q4");
+    graph->mutable_node(0)->set_input(2, base + "_scales");
+    graph->mutable_initializer(0)->set_name(base + "_Q4");
+    graph->mutable_initializer(1)->set_name(base + "_scales");
+    if (!attention) {
+      useHalfProjection(source, scales);
+      auto* scale = graph->mutable_initializer(1);
+      scale->set_dims(0, 64);
+      scale->add_dims(2);
+    }
+    std::vector<Value> x(k, first);
+    std::fill(x.begin() + k / 2, x.end(), second);
+    const auto expected = runMatMulNBits(source, x);
+    BOOST_REQUIRE_EQUAL(expected.size(), 64U);
+
+    qwen::QwenTpEntryNodes entry;
+    entry.kind = kind;
+    entry.nodeIndices = {0};
+    const auto contract = qwen::writeQwenTpEntry(
+      workspace.root, "rank-1", entry, source, base + ".onnx", &shards);
+    BOOST_REQUIRE_EQUAL(contract.inputNames.size(), 2U);
+    BOOST_CHECK_EQUAL(contract.inputSlotByGraphName.at(contract.inputNames[0]), "activation.0");
+    BOOST_CHECK_EQUAL(contract.inputSlotByGraphName.at(contract.inputNames[1]), "activation.1");
+    Ort::Session session(env, (workspace.root / contract.relativeGraphPath).c_str(), options);
+    const std::array<std::int64_t, 3> dimensions{1, 1, static_cast<std::int64_t>(k / 2)};
+    const std::array<const char*, 2> names{contract.inputNames[0].c_str(),
+                                         contract.inputNames[1].c_str()};
+    const std::array<Ort::Value, 2> inputs{
+      Ort::Value::CreateTensor<Value>(memory, x.data(), k / 2, dimensions.data(), 3),
+      Ort::Value::CreateTensor<Value>(memory, x.data() + k / 2, k / 2, dimensions.data(), 3)};
+    const char* outputName = contract.outputNames.at(0).c_str();
+    const auto result = session.Run(Ort::RunOptions{nullptr}, names.data(), inputs.data(),
+                                    inputs.size(), &outputName, 1);
+    BOOST_REQUIRE_EQUAL(result[0].GetTensorTypeAndShapeInfo().GetElementCount(), 32U);
+    const auto* actual = result[0].GetTensorData<Value>();
+    BOOST_CHECK_EQUAL(std::memcmp(actual, expected.data() + 32, 32 * sizeof(Value)), 0);
+
+    auto inconsistent = shards;
+    inconsistent.geometry.blockSizeByWeightInitializer.at(base + "_Q4") = 32;
+    BOOST_CHECK_EXCEPTION(qwen::writeQwenTpEntry(
+      workspace.root, "rank-1", entry, source, "inconsistent.onnx", &inconsistent),
+      std::invalid_argument, [] (const auto& error) {
+        return std::string_view(error.what()) ==
+               "full-K projection block width differs from the admitted weight";
+      });
+    BOOST_CHECK(!std::filesystem::exists(workspace.root / "inconsistent.onnx"));
+  };
+  compare(true, .25f, .5f);
+  compare(false, Ort::Float16_t(.25f), Ort::Float16_t(.5f));
 }
 
 BOOST_AUTO_TEST_CASE(AttentionHeadPackingPreservesTokenCoordinates)
@@ -3021,14 +3146,50 @@ verifyHybridExecution(const std::string& source, const NativeExecutionPlan& base
 }
 
 void
-verifyThreeUnitModel(bool dynamic)
+verifyThreeUnitModel(bool dynamic, bool mixedBlocks = false)
 {
-  const std::string source = hybridFixturePath(
+  auto source = hybridFixturePath(
     dynamic ? "four-layer-decode.onnx" : "four-layer-qwen.onnx");
+  HybridScratch workspace("spec242-three-workers");
   std::ifstream input(source, std::ios::binary);
   BOOST_REQUIRE(static_cast<bool>(input));
-  const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)),
-                                        std::istreambuf_iterator<char>());
+  std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)),
+                                  std::istreambuf_iterator<char>());
+  if (mixedBlocks) {
+    onnx::ModelProto model;
+    BOOST_REQUIRE(model.ParseFromArray(bytes.data(), static_cast<int>(bytes.size())));
+    auto& graph = *model.mutable_graph();
+    std::map<std::string, onnx::TensorProto*> initializers;
+    for (auto& tensor : *graph.mutable_initializer())
+      initializers.emplace(tensor.name(), &tensor);
+    std::size_t changed = 0;
+    for (auto& node : *graph.mutable_node()) {
+      if (node.op_type() != "MatMulNBits" || node.name().find("model.layers.0") != 0)
+        continue;
+      const std::int64_t block = node.name().find("q_proj") != std::string::npos ? 64 :
+        node.name().find("o_proj") != std::string::npos ? 16 : 32;
+      if (block == 32) continue;
+      ++changed;
+      auto& weight = *initializers.at(node.input(1));
+      auto& scales = *initializers.at(node.input(2));
+      const auto blocks = weight.dims(1) * weight.dims(2) * 2 / block;
+      weight.set_dims(1, blocks);
+      weight.set_dims(2, block / 2);
+      const std::vector<float> values(weight.dims(0) * blocks, 0.00390625f);
+      scales.clear_float_data();
+      scales.set_dims(0, values.size());
+      scales.set_raw_data(values.data(), values.size() * sizeof(float));
+      for (auto& attribute : *node.mutable_attribute())
+        if (attribute.name() == "block_size") attribute.set_i(block);
+    }
+    BOOST_REQUIRE_EQUAL(changed, 2U);
+    const auto wire = model.SerializeAsString();
+    bytes.assign(wire.begin(), wire.end());
+    source = (workspace.root / "mixed-reference.onnx").string();
+    std::ofstream output(source, std::ios::binary);
+    output.write(wire.data(), wire.size());
+    BOOST_REQUIRE(output);
+  }
   const auto shape = qwen::deriveQwenTpShape(bytes, 4);
   NativeCanonicalSource canonicalSource;
   canonicalSource.modelBytes = bytes;
@@ -3048,7 +3209,7 @@ verifyThreeUnitModel(bool dynamic)
                                                                  nullptr, control);
   const auto restored = decodeNativePreparedOnnxMetadata(nativeParseJson(preparedMetadata), control);
   const auto metadataShape = qwen::deriveQwenTpShapeFromGraphMetadata(
-    restored.graph.graphMetadataJson, 4);
+    restored.graph.graphMetadataJson, 4, restored.graph.initializerConsumers);
   BOOST_CHECK_EQUAL(metadataShape.layers, shape.layers);
   BOOST_CHECK_EQUAL(metadataShape.hidden, shape.hidden);
   BOOST_CHECK_EQUAL(metadataShape.queryHeads, shape.queryHeads);
@@ -3056,6 +3217,7 @@ verifyThreeUnitModel(bool dynamic)
   BOOST_CHECK_EQUAL(metadataShape.headDim, shape.headDim);
   BOOST_CHECK_EQUAL(metadataShape.ffn, shape.ffn);
   BOOST_CHECK_EQUAL(metadataShape.vocab, shape.vocab);
+  BOOST_CHECK(metadataShape.blockSizeByWeightInitializer == shape.blockSizeByWeightInitializer);
   auto brokenInspection = inspection;
   brokenInspection.initializerConsumers.begin()->second = {inspection.graph.nodes.size()};
   BOOST_CHECK_THROW(qwen::describeQwenTpEntryContracts(brokenInspection, 4,
@@ -3068,7 +3230,8 @@ verifyThreeUnitModel(bool dynamic)
     break;
   }
   BOOST_CHECK_THROW(qwen::deriveQwenTpShapeFromGraphMetadata(
-    nativeCanonicalJson(brokenMetadata), 4), std::invalid_argument);
+    nativeCanonicalJson(brokenMetadata), 4, restored.graph.initializerConsumers),
+    std::invalid_argument);
   brokenMetadata = nativeParseJson(restored.graph.graphMetadataJson);
   for (auto& node : brokenMetadata.at("nodes")) {
     if (node.at("opType") != "MatMulNBits" ||
@@ -3077,9 +3240,8 @@ verifyThreeUnitModel(bool dynamic)
     break;
   }
   BOOST_CHECK_THROW(qwen::deriveQwenTpShapeFromGraphMetadata(
-    nativeCanonicalJson(brokenMetadata), 4), std::invalid_argument);
-  HybridScratch workspace("spec242-three-workers");
-
+    nativeCanonicalJson(brokenMetadata), 4, restored.graph.initializerConsumers),
+    std::invalid_argument);
   std::vector<std::vector<qwen::QwenTpUnit>> units(2);
   std::vector<std::vector<qwen::QwenTpEntryContract>> tables(2);
   std::map<std::string, std::filesystem::path> roots;
@@ -3102,6 +3264,8 @@ verifyThreeUnitModel(bool dynamic)
         shards.geometry.kvWidth = shape.kvWidth();
         shards.geometry.hidden = shape.hidden;
         shards.geometry.ffn = shape.ffn;
+        shards.geometry.blockSize = shape.blockSize;
+        shards.geometry.blockSizeByWeightInitializer = shape.blockSizeByWeightInitializer;
       }
       shards.readExternal = [] (std::uint64_t, std::uint64_t) -> std::vector<std::uint8_t> {
         throw std::runtime_error("self-contained fixture unexpectedly reads a sidecar");
@@ -3243,6 +3407,11 @@ BOOST_AUTO_TEST_CASE(ThreeUnitsRecomposeTheCompletePrefillGraph)
   verifyThreeUnitModel(false);
 }
 
+BOOST_AUTO_TEST_CASE(ThreeUnitsRecomposeTheMixedBlockPrefillGraph)
+{
+  verifyThreeUnitModel(false, true);
+}
+
 BOOST_AUTO_TEST_CASE(CompleteSourceSupportsThirtyTwoTokensInBothConversationTurns)
 {
   auto run = makeCompleteSourceReference(hybridFixturePath("four-layer-conversation.onnx"));
@@ -3297,6 +3466,11 @@ BOOST_AUTO_TEST_CASE(CompleteSourceSupportsThirtyTwoTokensInBothConversationTurn
 BOOST_AUTO_TEST_CASE(ThreeUnitsDecodeWithCompleteKvAndRotary)
 {
   verifyThreeUnitModel(true);
+}
+
+BOOST_AUTO_TEST_CASE(ThreeUnitsDecodeTheMixedBlockGraphWithCompleteKv)
+{
+  verifyThreeUnitModel(true, true);
 }
 
 BOOST_AUTO_TEST_CASE(LegacyKvObserverKeepsItsSixteenPointContract)

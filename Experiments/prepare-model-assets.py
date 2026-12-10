@@ -21,7 +21,7 @@ from model_assets import (contained_file, file_digest, read_json, sealed_manifes
                           validate_manifest, verify_file)
 
 HERE = Path(__file__).resolve().parent
-RECIPE_PATH = HERE / "recipes/qwen3-0.6b-int4.json"
+BUILTIN_RECIPES = ("qwen3-0.6b-int4", "qwen3-4b-q4f16")
 MERGE_TOOL = "tools/ndnsf-di/merge-onnx-external-data.py"
 
 
@@ -40,8 +40,23 @@ def tool_paths():
 
 def external_layout(recipe):
     """Return the frozen ONNX source and sidecar roles after checking path boundaries."""
+    files = recipe["files"]
+    paths = [Path(row["path"]) for row in files.values()]
+    source_paths = [Path(name) for name in recipe["sourceFiles"].values()]
+    if (len(set(paths)) != len(paths) or
+            any(not path.parts or path.is_absolute() or ".." in path.parts
+                for path in (*paths, *source_paths))):
+        raise ValueError("ASSET_RECIPE_DESTINATION_INVALID")
     layout = recipe.get("externalOnnx")
     if layout is None:
+        graph = Path(files["canonicalGraph"]["path"])
+        weights = Path(files["canonicalWeights"]["path"])
+        transforms = recipe["transforms"]
+        if (len(transforms) != 2 or transforms[1].get("tool") != "onnx.save_model" or
+                transforms[1].get("save_as_external_data") is not True or
+                transforms[1].get("all_tensors_to_one_file") is not True or
+                graph.parent != weights.parent or transforms[1].get("location") != weights.name):
+            raise ValueError("ASSET_INLINE_ONNX_LAYOUT_INVALID")
         return None
     roles = layout["sidecarRoles"]
     if (set(layout) != {"sidecarRoles", "normalizeShapes"} or
@@ -49,11 +64,6 @@ def external_layout(recipe):
             not isinstance(roles, list) or not roles or len(set(roles)) != len(roles) or
             "sourceModel" in roles):
         raise ValueError("ASSET_EXTERNAL_ONNX_LAYOUT_INVALID")
-    paths = [Path(row["path"]) for row in recipe["files"].values()]
-    if (len(set(paths)) != len(paths) or
-            any(not path.parts or path.is_absolute() or ".." in path.parts for path in paths)):
-        raise ValueError("ASSET_RECIPE_DESTINATION_INVALID")
-    files = recipe["files"]
     source = Path(files["sourceModel"]["path"]).parent
     if (any(Path(files[role]["path"]).parent != source for role in roles) or
             not set(["sourceModel", *roles]) <= set(recipe["sourceFiles"]) or
@@ -127,7 +137,7 @@ def check_model(graph, recipe):
     if "logits" not in outputs:
         raise ValueError("ASSET_LOGITS_MISSING")
     kv_dtype = onnx.TensorProto.DataType.Value(contract.get("kvDtype", "FLOAT"))
-    if kv_dtype not in (onnx.TensorProto.FLOAT, onnx.TensorProto.FLOAT16):
+    if kv_dtype == onnx.TensorProto.UNDEFINED:
         raise ValueError("ASSET_KV_DTYPE_UNSUPPORTED")
     for layer in range(contract["layers"]):
         for kind in ("key", "value"):
@@ -139,11 +149,12 @@ def check_model(graph, recipe):
                         dims[1].dim_value != contract["kvHeads"] or
                         dims[3].dim_value != contract["headDimension"]):
                     raise ValueError("ASSET_KV_IO_CONTRACT_MISMATCH: " + name)
+    weight_name = Path(recipe["files"]["canonicalWeights"]["path"]).name
     for tensor in graph_value.initializer:
         if tensor.data_location != onnx.TensorProto.EXTERNAL:
             continue
         fields = {item.key: item.value for item in tensor.external_data}
-        if fields.get("location") != "model.onnx_data":
+        if fields.get("location") != weight_name:
             raise ValueError("ASSET_EXTERNAL_DATA_LOCATION_MISMATCH")
         sidecar = graph.parent / fields["location"]
         offset, length = int(fields.get("offset", "0")), int(fields["length"])
@@ -225,9 +236,9 @@ def interrupted(signum, frame):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     recipes = parser.add_mutually_exclusive_group(required=True)
-    recipes.add_argument("--recipe", choices=["qwen3-0.6b-int4"])
+    recipes.add_argument("--recipe", choices=BUILTIN_RECIPES)
     recipes.add_argument("--recipe-file", type=Path,
-                         help="explicit immutable external-ONNX recipe")
+                         help="explicit immutable ONNX asset recipe")
     parser.add_argument("--asset-root", required=True, type=Path)
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--source-dir", type=Path)
@@ -239,10 +250,8 @@ def main(argv=None):
     root = args.asset_root.expanduser().absolute()
     owned = False
     try:
-        recipe = read_json(args.recipe_file or RECIPE_PATH)
+        recipe = read_json(args.recipe_file or HERE / "recipes" / f"{args.recipe}.json")
         layout = external_layout(recipe)
-        if args.recipe_file is not None and layout is None:
-            raise ValueError("ASSET_RECIPE_FILE_REQUIRES_EXTERNAL_ONNX_LAYOUT")
         if root.is_symlink():
             raise ValueError("ASSET_ROOT_SYMLINK_REJECTED")
         if root.exists():
@@ -254,15 +263,14 @@ def main(argv=None):
         normalizer, downloader = verify_tools(recipe)
         if not root.parent.is_dir():
             raise ValueError("ASSET_PARENT_MISSING: " + str(root.parent))
-        needed = 4 * 1024 ** 3
-        if layout is not None:
-            files = recipe["files"]
-            output_bytes = files["canonicalGraph"]["bytes"] + files["canonicalWeights"]["bytes"]
-            same_device = args.source_dir is not None and (
-                args.source_dir.stat().st_dev == root.parent.stat().st_dev)
-            copied_bytes = 0 if same_device else sum(files[role]["bytes"]
-                            for role in (*recipe["sourceFiles"], "license"))
-            needed = max(needed, output_bytes + copied_bytes + 2 * 1024 ** 3)
+        files = recipe["files"]
+        linked_source = layout is not None and args.source_dir is not None and (
+            args.source_dir.stat().st_dev == root.parent.stat().st_dev)
+        input_bytes = 0 if linked_source else sum(
+            files[role]["bytes"] for role in (*recipe["sourceFiles"], "license"))
+        output_bytes = files["canonicalGraph"]["bytes"] + files["canonicalWeights"]["bytes"]
+        intermediate_bytes = recipe["transforms"][0]["outputBytes"] if layout is None else 0
+        needed = input_bytes + max(output_bytes, intermediate_bytes)
         if shutil.disk_usage(root.parent).free < needed:
             raise ValueError("ASSET_CAPACITY_INSUFFICIENT: require {} bytes free".format(needed))
         lock_path = root.parent / ("." + root.name + ".prepare.lock")

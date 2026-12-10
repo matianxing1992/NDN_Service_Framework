@@ -3,10 +3,12 @@
 
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -23,13 +25,8 @@ inline constexpr auto GGUF_FOLDER_RANGE_ABI = "ndnsf-di-gguf-llama-qwen4-range-v
 inline constexpr auto GGUF_STRATA_CUDA_BACKEND = "gguf-strata-folder-cuda";
 inline constexpr auto GGUF_STRATA_WHOLE_ABI = "ndnsf-di-gguf-strata-greedy-v1";
 inline constexpr auto GGUF_STRATA_RANGE_ABI = "ndnsf-di-gguf-strata-qwen4-range-v1";
-inline constexpr std::uint32_t GGUF_STRATA_QWEN4_LAYERS = 40;
-inline constexpr std::uint32_t GGUF_STRATA_QWEN4_EMBEDDING = 2048;
 inline constexpr std::uint32_t GGUF_STRATA_QWEN4_STREAMS = 4;
-inline constexpr auto GGUF_STRATA_QWEN4_PREFILL_WIDTH =
-  GGUF_STRATA_QWEN4_STREAMS * GGUF_STRATA_QWEN4_EMBEDDING;
-inline constexpr auto GGUF_STRATA_QWEN4_VERIFY_WIDTH =
-  GGUF_STRATA_QWEN4_PREFILL_WIDTH + GGUF_STRATA_QWEN4_EMBEDDING + GGUF_STRATA_QWEN4_STREAMS;
+inline constexpr std::uint64_t GGUF_STRATA_MAX_EMBEDDING_WIDTH = 16384;
 
 inline bool
 isGgufFolderRangeAbi(std::string_view abi)
@@ -78,6 +75,38 @@ struct NativeGgufFolder
   std::int64_t eosTokenId = -1;
   std::vector<deepseek::GgufShardIndex> shards;
 };
+
+/** Widths and layer count of one qwen4exp four-stream Strata range boundary. */
+struct GgufStrataGeometry
+{
+  std::uint32_t layerCount = 0;
+  std::uint32_t embeddingWidth = 0;
+  std::uint32_t prefillWidth = 0;
+  std::uint32_t verifyWidth = 0;
+};
+
+/** Derive the Strata range geometry from verified folder facts.
+ *
+ * The four-stream boundary arithmetic stays fixed by the v1 range ABI; only
+ * the decoder width and layer count come from the model.  Fails unless the
+ * folder is a qwen4exp model with four residual streams and a width that the
+ * v1 protocol can represent.
+ */
+GgufStrataGeometry
+nativeGgufStrataGeometry(const NativeGgufFolder& folder);
+
+/** Last-dimension width of one independently sealed `[tokens, 1, width]`
+ *  float32 Strata boundary port, or nullopt when the port does not match that
+ *  shape.  Both the Provider preparation and the resident runner use this to
+ *  check the sealed role against the geometry derived from model facts.
+ */
+std::optional<std::uint64_t>
+nativeGgufStrataBoundaryWidth(const std::vector<NativeAssemblyTensorContractV3>& ports,
+                              std::string_view name);
+
+/** Locate the unique Qwen4 PLE table in the selected GGUF directory. */
+const std::string&
+nativeGgufFolderPlePath(const NativeGgufFolder& folder);
 
 /** Bind the actual decoder interval to the same pinned model directory. */
 std::string

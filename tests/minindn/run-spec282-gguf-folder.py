@@ -25,7 +25,6 @@ digest = SPEC273_MODULE["digest"]
 prepare_actor_credentials = SPEC273_MODULE["prepare_actor_credentials"]
 run_minindn_sessions = SPEC273_MODULE["run_minindn_sessions"]
 
-MODEL_NAME = "/Model/Qwen4-35B-A3B"
 MODEL_FAMILY = "gguf-llama-folder"
 ADAPTER_ID = "gguf-llama-folder"
 BACKENDS = {"cuda": "gguf-llama-folder-cuda", "cpu": "gguf-llama-folder-cpu"}
@@ -34,11 +33,8 @@ RANGE_ABI = "ndnsf-di-gguf-llama-qwen4-range-v1"
 STRATA_BACKEND = "gguf-strata-folder-cuda"
 STRATA_ABI = "ndnsf-di-gguf-strata-greedy-v1"
 STRATA_RANGE_ABI = "ndnsf-di-gguf-strata-qwen4-range-v1"
-EOS_TOKEN_ID = 248046
 CONTEXT_TOKENS = 2048
 MAX_FIXTURE_PAYLOAD_BYTES = 64 * 1024
-QWEN4_PP_ELEMENTS_PER_TOKEN = 4 * 2048 + 2
-QWEN4_STRATA_PP_ELEMENTS_PER_TOKEN = 5 * 2048 + 4 + 2
 EXPECTED_ARCHITECTURE = "qwen4exp"
 PROTECTION_EPOCH = "epoch-1"
 GROUP = BASE + "/group"
@@ -49,6 +45,7 @@ PATHS = {"controller": "bin/App_ServiceController",
          "provider": "bin/di-native-provider",
          "requester": "bin/DI_NativeRequester",
          "runner": "bin/ndnsf-di-gguf-runner",
+         "ggufIndex": "bin/ndnsf-di-gguf-index",
          "library": "lib/libndnsf-distributed-inference.so"}
 
 
@@ -70,7 +67,7 @@ def first_array(document, keys):
     return None
 
 
-def load_reference(path, source_digest, tokenizer_digest, eos_token_id, context_tokens):
+def load_reference(path, source_digest, tokenizer_digest, eos_token_id):
     document = json.loads(path.read_bytes())
     if not isinstance(document, dict):
         raise ValueError("reference JSON must be an object")
@@ -92,8 +89,6 @@ def load_reference(path, source_digest, tokenizer_digest, eos_token_id, context_
             raise ValueError(f"reference {field} differs from tokenizer EOS {eos_token_id}")
     if "maxNewTokens" in document and document["maxNewTokens"] != len(generated):
         raise ValueError("reference maxNewTokens differs from the generated token count")
-    if len(prompt) + len(generated) > context_tokens:
-        raise ValueError("reference workload exceeds the recipe context_tokens budget")
     # The installed C++ tokenizer emits the actual inference input. The
     # independent reference runner supplies the expected generated token IDs.
     bundle = bytes.fromhex(document.get("inputBundleHex", ""))
@@ -119,7 +114,13 @@ def load_cache_entry(path, source_revision, architecture):
         raise ValueError("cache-identity.json must contain schema, architecture, tokenizerDigest and shards")
     if manifest["schema"] != "ndnsf-di-gguf-folder-v1":
         raise ValueError("cache-identity.json schema is not ndnsf-di-gguf-folder-v1")
-    if manifest["architecture"] != architecture:
+    declared_architecture = manifest["architecture"]
+    if (not isinstance(declared_architecture, str) or not declared_architecture or
+            len(declared_architecture) > 64 or
+            any(char not in "abcdefghijklmnopqrstuvwxyz0123456789_"
+                for char in declared_architecture)):
+        raise ValueError("cache-identity.json contains an invalid architecture")
+    if architecture is not None and declared_architecture != architecture:
         raise ValueError("cache-identity.json architecture is not " + architecture)
     shards = manifest["shards"]
     if not isinstance(shards, list) or not shards:
@@ -143,16 +144,6 @@ def load_cache_entry(path, source_revision, architecture):
     source_digest = digest(manifest)
     return {"manifest": manifest, "directory": path, "sourceDigest": source_digest,
             "sourceBytes": source_bytes, "sourceRevision": source_revision}
-
-
-def load_tokenizer(path, eos_token_id):
-    encoded = path.read_bytes()
-    document = json.loads(encoded)
-    added = document.get("added_tokens", []) if isinstance(document, dict) else []
-    if not isinstance(added, list) or not any(
-            isinstance(item, dict) and item.get("id") == eos_token_id for item in added):
-        raise ValueError(f"official tokenizer does not declare EOS token ID {eos_token_id}")
-    return sha(encoded)
 
 
 def prepare_profile(work, env, fixture, cache, tokenizer, reference, backend, options):
@@ -217,14 +208,15 @@ def prepare_profile(work, env, fixture, cache, tokenizer, reference, backend, op
         "gguf_runner": str(options.gguf_runner),
         "gguf_context_tokens": str(options.context_tokens),
         "gguf_threads": str(options.threads),
-        "gguf_gpu_layers": str(options.gpu_layers),
         "gguf_cpu_moe": "true" if backend.endswith("-cuda") else "false",
         "gguf_moe_cache_mib": str(options.moe_cache_mib),
         "gguf_timeout_ms": str(options.runner_timeout_ms)}
+    if options.gpu_layers is not None and not options.strata_profile:
+        metadata["gguf_gpu_layers"] = str(options.gpu_layers)
     if options.moe_cache_cpu_share_pct:
         metadata["gguf_moe_cache_cpu_share_pct"] = str(options.moe_cache_cpu_share_pct)
     if options.strata_profile:
-        for key in ("gguf_runner", "gguf_threads", "gguf_gpu_layers", "gguf_cpu_moe",
+        for key in ("gguf_runner", "gguf_threads", "gguf_cpu_moe",
                     "gguf_moe_cache_mib"):
             del metadata[key]
         metadata["gguf_strata_profile"] = str(options.strata_profile)
@@ -404,8 +396,8 @@ def prepare_profile(work, env, fixture, cache, tokenizer, reference, backend, op
             "inputDigest": sha(input_bundle.read_bytes())}
 
 
-def load_provider_statistics(path, expected_requests, backend, prompt_count, tokens, role,
-                             cancelled_request=None, expected_runner=None):
+def load_provider_statistics(path, expected_requests, backend, prompt_count, tokens,
+                             input_scale, cancelled_request=None, expected_runner=None):
     if not path.is_file():
         raise RuntimeError("Provider did not write its statistics file")
     rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
@@ -432,11 +424,6 @@ def load_provider_statistics(path, expected_requests, backend, prompt_count, tok
         raise RuntimeError("Provider statistics do not cover exactly the admitted requests")
     dashboard = []
     runner = expected_runner or BACKENDS[backend]
-    input_scale = 1
-    if role == "Stage1":
-        # Strata carries the pending write and its four injection coefficients.
-        input_scale = (QWEN4_STRATA_PP_ELEMENTS_PER_TOKEN if runner == STRATA_BACKEND
-                       else QWEN4_PP_ELEMENTS_PER_TOKEN)
     epochs = events = 0
     for request_id in expected_requests:
         row = requests[request_id]
@@ -503,13 +490,14 @@ def main():
                         help="additional library directory (repeatable)")
     parser.add_argument("--nfd-face-protocol", choices=("tcp", "udp"), default="tcp",
                         help="transport used between the temporary MiniNDN forwarders")
-    parser.add_argument("--model-name", default=MODEL_NAME)
-    parser.add_argument("--architecture", default=EXPECTED_ARCHITECTURE)
+    parser.add_argument("--model-name", help="override the name derived from the cache identity")
+    parser.add_argument("--architecture", help="require an exact prepared-cache architecture")
     parser.add_argument("--backend", choices=sorted(BACKENDS), default="cuda")
     parser.add_argument("--cuda-device", type=int, default=0)
-    parser.add_argument("--gpu-layers", type=int)
+    parser.add_argument("--gpu-layers", type=int, help="override native layer placement")
     parser.add_argument("--threads", type=int, default=4)
-    parser.add_argument("--context-tokens", type=int, default=CONTEXT_TOKENS)
+    parser.add_argument("--context-tokens", type=int,
+                        help="context limit (default fits the workload, bounded by the GGUF)")
     parser.add_argument("--moe-cache-mib", type=int, default=0)
     parser.add_argument("--moe-cache-cpu-share-pct", type=int, default=0)
     parser.add_argument("--keep-model-resident", action="store_true",
@@ -519,8 +507,9 @@ def main():
     parser.add_argument("--exact-packet-disk-mib", type=int, default=0,
                         help="per-Provider disk bound for original signed dependency Data")
     parser.add_argument("--device-budget-mib", type=int, default=9216)
-    parser.add_argument("--eos-token-id", type=int, default=EOS_TOKEN_ID)
-    parser.add_argument("--quantization", default="ud-iq4-xs")
+    parser.add_argument("--eos-token-id", type=int, help="require the GGUF EOS token ID to match")
+    parser.add_argument("--quantization", default="unspecified",
+                        help="record the actual quantization label if known")
     parser.add_argument("--source-revision", default="")
     parser.add_argument("--timeout-ms", type=int, default=600000)
     parser.add_argument("--ack-timeout-ms", type=int, default=10000)
@@ -542,8 +531,8 @@ def main():
                         help="with --check-cancellation, wait for a verified token before cancelling")
     parser.add_argument("--prepare-only", action="store_true")
     args = parser.parse_args()
-    if args.cut is not None and (args.cut <= 0 or args.architecture != EXPECTED_ARCHITECTURE):
-        parser.error("a layer cut needs Qwen4 and a positive index")
+    if args.cut is not None and args.cut <= 0:
+        parser.error("a layer cut needs a positive index")
     if args.strata_profile and (
             args.backend != "cuda" or not args.keep_model_resident or
             args.gguf_runner or args.moe_cache_mib or args.report_resident_device_memory):
@@ -560,7 +549,8 @@ def main():
         parser.error("--cancel-after-first-token requires --check-cancellation")
     if args.rounds < 1:
         parser.error("--rounds must be positive")
-    if args.context_tokens <= 0 or args.threads <= 0 or args.device_budget_mib <= 0:
+    if ((args.context_tokens is not None and args.context_tokens <= 0) or
+            args.threads <= 0 or args.device_budget_mib <= 0):
         parser.error("context tokens, threads and device budget must be positive")
     if args.cuda_device < 0:
         parser.error("--cuda-device must not be negative")
@@ -616,30 +606,52 @@ def main():
         receipt["tokenizerFileDigest"] = sha(tokenizer_path.read_bytes())
         receipt["boundary"] = "local-inputs"
         cache = load_cache_entry(cache_path, args.source_revision, args.architecture)
-        tokenizer_digest = load_tokenizer(tokenizer_path, args.eos_token_id)
-        if tokenizer_digest != cache["manifest"]["tokenizerDigest"]:
-            raise ValueError("tokenizer differs from the prepared cache identity")
-        reference = load_reference(reference_path, cache["sourceDigest"], tokenizer_digest,
-                                   args.eos_token_id, args.context_tokens)
-        if args.cancel_after_first_token and len(reference["tokenIds"]) < 2:
-            raise ValueError("--cancel-after-first-token needs a multi-token reference")
-        reference["tokenizerDigest"] = tokenizer_digest
-        args.source_revision = args.source_revision or reference.get("sourceRevision", "")
-        cache["sourceRevision"] = args.source_revision
-        args.gpu_layers = (args.gpu_layers if args.gpu_layers is not None
-                           else 42 if args.backend == "cuda" else 0)
-        if args.gpu_layers < 0:
-            raise ValueError("--gpu-layers must not be negative")
-        if args.backend == "cpu" and (args.gpu_layers != 0 or args.moe_cache_mib != 0):
-            raise ValueError("CPU backend requires --gpu-layers 0 and --moe-cache-mib 0")
-        if args.backend == "cuda" and args.gpu_layers == 0:
-            raise ValueError("CUDA backend requires positive --gpu-layers")
+        architecture = cache["manifest"]["architecture"]
+        if args.model_name is None:
+            args.model_name = f"/Model/Gguf/{architecture}/{cache['sourceDigest'][7:]}"
+        if args.cut is not None and architecture != EXPECTED_ARCHITECTURE:
+            raise ValueError("the current GGUF range backend requires a Qwen4 cache")
         libraries = [prefix / "lib", *[path.resolve(strict=True)
                                       for path in args.extra_library_path]]
         env = dict(os.environ, LD_LIBRARY_PATH=":".join(map(str, libraries)),
                    NDN_LOG=os.environ.get(
                        "NDN_LOG", "ndn_service_framework.*=INFO:ndnsf.di.*=DEBUG"),
                    NDNSF_DI_RUNTIME_TIMING="1", NDNSF_PHASE_TIMING="1")
+        index_args = [commands["ggufIndex"], "--folder-facts", cache_path,
+                      cache["sourceDigest"], str(cache["sourceBytes"])]
+        if args.cut and args.strata_profile:
+            index_args.append("--strata-range")
+        facts = json.loads(subprocess.check_output(
+            index_args, env=env, timeout=args.timeout_ms / 1000))
+        if args.eos_token_id is not None and args.eos_token_id != facts["eosTokenId"]:
+            raise ValueError("--eos-token-id differs from the prepared GGUF")
+        args.eos_token_id = facts["eosTokenId"]
+        if args.cut is not None and args.cut >= facts["layerCount"]:
+            raise ValueError("--cut must be within the GGUF decoder")
+        # EOS comes from the GGUF. The Provider opens the pinned tokenizer bytes.
+        tokenizer_digest = sha(tokenizer_path.read_bytes())
+        if tokenizer_digest != cache["manifest"]["tokenizerDigest"]:
+            raise ValueError("tokenizer differs from the prepared cache identity")
+        reference = load_reference(reference_path, cache["sourceDigest"], tokenizer_digest,
+                                   args.eos_token_id)
+        required_tokens = len(reference["promptTokenIds"]) + len(reference["tokenIds"])
+        if args.context_tokens is None:
+            args.context_tokens = min(max(CONTEXT_TOKENS, required_tokens), facts["contextTokens"])
+        elif args.context_tokens > facts["contextTokens"]:
+            raise ValueError("--context-tokens exceeds the prepared GGUF context")
+        if required_tokens > args.context_tokens:
+            raise ValueError("reference workload exceeds the recipe context_tokens budget")
+        if args.cancel_after_first_token and len(reference["tokenIds"]) < 2:
+            raise ValueError("--cancel-after-first-token needs a multi-token reference")
+        reference["tokenizerDigest"] = tokenizer_digest
+        args.source_revision = args.source_revision or reference.get("sourceRevision", "")
+        cache["sourceRevision"] = args.source_revision
+        if args.gpu_layers is not None and not 0 <= args.gpu_layers <= 4096:
+            raise ValueError("--gpu-layers is outside the native bound")
+        if args.backend == "cpu" and (args.gpu_layers not in (None, 0) or args.moe_cache_mib != 0):
+            raise ValueError("CPU backend requires --gpu-layers 0 and --moe-cache-mib 0")
+        if args.backend == "cuda" and args.gpu_layers == 0:
+            raise ValueError("CUDA backend requires positive --gpu-layers")
         args.prefix = prefix
         fixture = runpy.run_path(
             str(ROOT / "tests/standalone/run-spec182-native-grant-process.py"))
@@ -813,9 +825,14 @@ def main():
                 for actor, role in profile["roles"].items():
                     stats_path = work / actor / "stats.jsonl"
                     shutil.copyfile(stats_path, output / (actor + "-statistics.jsonl"))
+                    input_scale = 1
+                    if role == "Stage1":
+                        hidden = (facts["strataVerifyWidth"] if args.strata_profile else
+                                  facts["residualStreams"] * facts["embeddingWidth"])
+                        input_scale = hidden + 2  # Token IDs and positions.
                     statistics[actor] = load_provider_statistics(
                         stats_path, request_ids, args.backend, len(reference["promptTokenIds"]),
-                        reference["tokenIds"], role, cancelled_request=cancelled_request,
+                        reference["tokenIds"], input_scale, cancelled_request=cancelled_request,
                         expected_runner=backend)
                     provider_log = (output / (actor + ".log")).read_text()
                     for row in receipt["rounds"]:
@@ -858,8 +875,8 @@ def main():
                             statistics[actor]["residentChildBeforeCancellation"] = instances[0]
                 for row in receipt["rounds"]:
                     if args.cut:
-                        # The Spec 282 oracle freezes 512-token epoch-zero slices.
-                        prefill_chunks = (len(reference["promptTokenIds"]) + 511) // 512
+                        chunk = facts["prefillChunkTokens"]
+                        prefill_chunks = (len(reference["promptTokenIds"]) + chunk - 1) // chunk
                         row["ndnHandoffs"] = SPEC273_MODULE["verify_handoffs"](
                             output, row["round"], len(reference["tokenIds"]), prefill_chunks)
                     row["validatedEpochs"] = len(reference["tokenIds"])

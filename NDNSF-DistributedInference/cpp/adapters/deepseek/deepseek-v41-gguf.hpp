@@ -53,6 +53,11 @@ enum class GgufTensorType : std::uint32_t
   F64 = 28,
   IQ1_M = 29,
   BF16 = 30,
+  TQ1_0 = 34,
+  TQ2_0 = 35,
+  MXFP4 = 39,
+  NVFP4 = 40,
+  Q1_0 = 41,
 };
 
 /** One tensor entry from a GGUF shard header.
@@ -389,6 +394,11 @@ struct GgufPipelineMaterials
     std::uint32_t vocabularySize = 0;
     std::uint32_t maxNewTokens = 0;
     std::int64_t eosTokenId = -1;
+    /** Verified decoder layer count, used by the v1 range protocol. */
+    std::uint32_t totalLayers = 0;
+    /** qwen4exp four-stream boundary widths derived from the model once. */
+    std::uint32_t prefillWidth = 0;
+    std::uint32_t verifyWidth = 0;
   };
 
   std::shared_ptr<const NativeSelectionRoleV3> contract;

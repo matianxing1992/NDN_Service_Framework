@@ -272,21 +272,69 @@ makePipelineMetadata(const std::vector<std::uint32_t>& ratios,
 
 inline constexpr std::size_t GGUF_STAGE_FIXTURE_WIDTH = 32;
 
+/** Test-only packing for the embedding and vocabulary-head edge tensors. */
+enum class GgufStageEdgePacking
+{
+  F32,
+  Q8_0,
+};
+
+inline void
+writeGgufStageEdgeRows(
+  std::vector<std::uint8_t>& bytes, std::size_t base,
+  const std::array<std::array<float, GGUF_STAGE_FIXTURE_WIDTH>, 3>& rows,
+  GgufStageEdgePacking packing)
+{
+  for (std::size_t row = 0; row < rows.size(); ++row) {
+    if (packing == GgufStageEdgePacking::F32) {
+      std::memcpy(bytes.data() + base + row * GGUF_STAGE_FIXTURE_WIDTH * sizeof(float),
+                  rows[row].data(), GGUF_STAGE_FIXTURE_WIDTH * sizeof(float));
+      continue;
+    }
+    // Q8_0 stores one binary16 scale followed by 32 signed codes.  A unit scale
+    // keeps the fixture's small integer weights exactly representable.
+    const auto blockBytes = ndnsf::di::deepseek::nativeGgufTypeBlockBytes(
+      ndnsf::di::deepseek::GgufTensorType::Q8_0);
+    const auto at = base + row * blockBytes;
+    const std::uint16_t scale = 0x3c00;
+    std::memcpy(bytes.data() + at, &scale, sizeof(scale));
+    for (std::size_t i = 0; i < GGUF_STAGE_FIXTURE_WIDTH; ++i) {
+      const auto value = std::llround(rows[row][i]);
+      if (std::abs(rows[row][i] - static_cast<float>(value)) > 1e-6f ||
+          value < -127 || value > 127)
+        throw std::invalid_argument("GGUF stage Q8_0 fixture row is not representable");
+      bytes[at + sizeof(scale) + i] =
+        static_cast<std::uint8_t>(static_cast<std::int8_t>(value));
+    }
+  }
+}
+
 /** Write a three-layer model closed at layer 2 and return the output shard bytes. */
 inline std::vector<std::uint8_t>
 writeGgufStageFixture(const std::filesystem::path& metadata,
                       const std::filesystem::path& weights,
-                      const std::filesystem::path& output)
+                      const std::filesystem::path& output,
+                      GgufStageEdgePacking packing = GgufStageEdgePacking::F32)
 {
   constexpr auto WIDTH = GGUF_STAGE_FIXTURE_WIDTH;
   writeFile(metadata, makePipelineMetadata({2, 2, 0}, {0}, {0}, -1, {}, true, true, true, true));
+  const auto edgeType = packing == GgufStageEdgePacking::Q8_0
+    ? ndnsf::di::deepseek::GgufTensorType::Q8_0
+    : ndnsf::di::deepseek::GgufTensorType::F32;
   std::vector<TensorSpec> tensors;
   std::size_t dataBytes = 0;
-  const auto add = [&](std::string name, std::vector<std::uint64_t> shape) {
+  const auto add = [&](std::string name, std::vector<std::uint64_t> shape,
+                       ndnsf::di::deepseek::GgufTensorType type =
+                         ndnsf::di::deepseek::GgufTensorType::F32) {
     const auto elements = std::accumulate(shape.begin(), shape.end(), std::uint64_t{1},
                                           std::multiplies<>{});
-    tensors.push_back({std::move(name), std::move(shape), 0, dataBytes});
-    dataBytes += (elements * sizeof(float) + 31) / 32 * 32;
+    tensors.push_back({std::move(name), std::move(shape), static_cast<std::uint32_t>(type),
+                       dataBytes});
+    const auto bytes = type == ndnsf::di::deepseek::GgufTensorType::Q8_0
+      ? (elements / ndnsf::di::deepseek::nativeGgufTypeBlockElements(type)) *
+          ndnsf::di::deepseek::nativeGgufTypeBlockBytes(type)
+      : elements * sizeof(float);
+    dataBytes += (bytes + 31) / 32 * 32;
   };
   for (const auto layer : {0, 1, 2}) {
     const auto base = "blk." + std::to_string(layer) + ".";
@@ -326,28 +374,40 @@ writeGgufStageFixture(const std::filesystem::path& metadata,
                      static_cast<std::uint32_t>(IQ4_NL), dataBytes});
   const auto tableBytes = 7 * ndnsf::di::deepseek::nativeGgufTypeBlockBytes(IQ4_NL);
   dataBytes += (tableBytes + 31) / 32 * 32;
-  add("token_embd.weight", {WIDTH, 3});
+  add("token_embd.weight", {WIDTH, 3}, edgeType);
   auto weightBytes = makeShard(tensors, false, 3, dataBytes);
   const auto store = [](auto& bytes, std::size_t offset, float value) {
     std::memcpy(bytes.data() + offset, &value, sizeof(value));
   };
   const auto embedding = weightBytes.size() - dataBytes + tensors.back().offset;
-  store(weightBytes, embedding, 1.0f);
-  store(weightBytes, embedding + (WIDTH + 1) * sizeof(float), 2.0f);
-  store(weightBytes, embedding + 2 * WIDTH * sizeof(float), 1.0f);
-  store(weightBytes, embedding + (2 * WIDTH + 1) * sizeof(float), -1.0f);
+  std::array<std::array<float, WIDTH>, 3> embeddingRows{};
+  embeddingRows[0][0] = 1.0f;
+  embeddingRows[1][1] = 2.0f;
+  embeddingRows[2][0] = 1.0f;
+  embeddingRows[2][1] = -1.0f;
+  writeGgufStageEdgeRows(weightBytes, embedding, embeddingRows, packing);
   writeFile(weights, weightBytes);
-  constexpr std::size_t HEAD_BYTES = 4 * WIDTH * sizeof(float);
-  auto headBytes = makeShard({{"output.weight", {WIDTH, 3}, 0, 0},
-                              {"output_norm.weight", {WIDTH}, 0, 3 * WIDTH * sizeof(float)}},
+  const auto headRowBytes = packing == GgufStageEdgePacking::Q8_0
+    ? ndnsf::di::deepseek::nativeGgufTypeBlockBytes(edgeType)
+    : WIDTH * sizeof(float);
+  const auto headNormOffset = (3 * headRowBytes + 31) / 32 * 32;
+  const std::size_t HEAD_BYTES = headNormOffset + WIDTH * sizeof(float);
+  auto headBytes = makeShard({{"output.weight", {WIDTH, 3},
+                               static_cast<std::uint32_t>(edgeType), 0},
+                              {"output_norm.weight", {WIDTH},
+                               static_cast<std::uint32_t>(
+                                 ndnsf::di::deepseek::GgufTensorType::F32),
+                               headNormOffset}},
                              false, 3, HEAD_BYTES);
   const auto headBase = headBytes.size() - HEAD_BYTES;
-  store(headBytes, headBase, 1.0f);
-  store(headBytes, headBase + (WIDTH + 1) * sizeof(float), 1.0f);
-  store(headBytes, headBase + 2 * WIDTH * sizeof(float), -1.0f);
-  store(headBytes, headBase + (2 * WIDTH + 1) * sizeof(float), 1.0f);
+  std::array<std::array<float, WIDTH>, 3> headRows{};
+  headRows[0][0] = 1.0f;
+  headRows[1][1] = 1.0f;
+  headRows[2][0] = -1.0f;
+  headRows[2][1] = 1.0f;
+  writeGgufStageEdgeRows(headBytes, headBase, headRows, packing);
   for (std::size_t i = 0; i < WIDTH; ++i)
-    store(headBytes, headBase + (3 * WIDTH + i) * sizeof(float), 1.0f);
+    store(headBytes, headBase + headNormOffset + i * sizeof(float), 1.0f);
   writeFile(output, headBytes);
   return headBytes;
 }

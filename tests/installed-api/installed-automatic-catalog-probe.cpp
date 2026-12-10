@@ -7,15 +7,14 @@
 #include <string>
 
 /**
- * Emit the maintained automatic ONNX request catalog for one self-contained
- * source model.
+ * Emit the maintained automatic ONNX request catalog for one source model.
  *
  * Usage:
  *   spec233-automatic-catalog --model FILE
  *       [--source-file NAME] [--data-name NAME] [--manifest-digest DIGEST]
  *       [--artifact-profile DIGEST] [--assembler DIGEST]
  *       [--protection-epoch EPOCH] [--max-source-bytes N]
- *       [--max-assembled-bytes N] [--max-nodes N]
+ *       [--max-assembled-bytes N] [--max-nodes N] [--max-payload-bytes N]
  *
  * The caller supplies the identities that are not derived from the source
  * bytes; every derived identity comes from the same inspection the runtime
@@ -43,6 +42,7 @@ main(int argc, char** argv)
     else if (option == "--max-source-bytes") spec.maxSourceBytes = std::stoull(value());
     else if (option == "--max-assembled-bytes") spec.maxAssembledBytes = std::stoull(value());
     else if (option == "--max-nodes") spec.maxNodes = std::stoull(value());
+    else if (option == "--max-payload-bytes") spec.maxPayloadBytes = std::stoull(value());
     else throw std::invalid_argument("unknown option " + option);
   }
   if (modelFile.empty()) {
@@ -56,12 +56,8 @@ main(int argc, char** argv)
     auto opened = ndnsf::di::openAutomaticOnnxSource(modelFile, control);
     spec.sourceBytes = opened.source.modelBytes.size();
     auto model = ndnsf::di::inspectAutomaticOnnxModel(std::move(opened), control);
-    if (!model.opened.externalFiles.empty()) {
-      if (model.opened.externalFiles.size() != 1) {
-        std::cerr << "spec233-automatic-catalog: more than one external initializer is not "
-                     "supported" << std::endl;
-        return 3;
-      }
+    if (model.opened.externalFiles.size() == 1 &&
+        model.opened.externalFiles.front().location.find('/') == std::string::npos) {
       const auto& file = model.opened.externalFiles.front();
       spec.initializerFile = std::filesystem::path(file.location).filename().string();
       spec.initializerDigest = file.digest;

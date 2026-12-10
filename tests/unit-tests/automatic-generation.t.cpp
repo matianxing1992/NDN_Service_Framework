@@ -10,6 +10,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-catalog.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-io.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-inference.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/onnx/cuda-device-memory.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/onnx-tensor-type.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPreparation.hpp"
@@ -4838,6 +4839,126 @@ writeExternalInitializerSource(const std::filesystem::path& directory)
   return modelPath;
 }
 
+std::filesystem::path
+writeTwoPairGenerationSource(const std::filesystem::path& directory, bool useTwoFiles)
+{
+  auto model = generationSourceModel(false);
+  auto* graph = model.mutable_graph();
+  const auto findInput = [&] (const std::string& name) -> onnx::ValueInfoProto* {
+    for (auto& input : *graph->mutable_input())
+      if (input.name() == name) return &input;
+    throw std::runtime_error("fixture input is missing: " + name);
+  };
+  const auto findOutput = [&] (const std::string& name) -> onnx::ValueInfoProto* {
+    for (auto& output : *graph->mutable_output())
+      if (output.name() == name) return &output;
+    throw std::runtime_error("fixture output is missing: " + name);
+  };
+  for (const auto* role : {"key", "value"}) {
+    auto* past = graph->add_input();
+    past->CopyFrom(*findInput(std::string("old,") + role + "=0"));
+    past->set_name(std::string("old,") + role + "=1");
+    auto* present = graph->add_output();
+    present->CopyFrom(*findOutput(std::string("new,") + role + "=0"));
+    present->set_name(std::string("new,") + role + "=1");
+  }
+  const auto addFloatInitializer = [&] (const char* name,
+                                        std::initializer_list<std::int64_t> dims) {
+    auto* initializer = graph->add_initializer();
+    initializer->set_name(name);
+    initializer->set_data_type(onnx::TensorProto::FLOAT);
+    std::uint64_t count = 1;
+    for (const auto dimension : dims) {
+      initializer->add_dims(dimension);
+      count *= static_cast<std::uint64_t>(dimension);
+    }
+    for (std::uint64_t index = 0; index < count; ++index)
+      initializer->add_float_data(0.05F);
+    return initializer;
+  };
+  auto* queryWeights = addFloatInitializer("wq1", {24, 24});
+  auto* keyWeights = addFloatInitializer("wk1", {24, 8});
+  auto* valueWeights = addFloatInitializer("wv1", {24, 8});
+  for (const auto& [name, width] : std::map<std::string, std::int64_t>{
+         {"attended", 24}, {"q1", 24}, {"k1", 8}, {"v1", 8}, {"attended1", 24}}) {
+    auto* value = graph->add_value_info();
+    value->set_name(name);
+    auto* type = value->mutable_type()->mutable_tensor_type();
+    type->set_elem_type(onnx::TensorProto::FLOAT);
+    type->mutable_shape()->add_dim()->set_dim_param("B");
+    type->mutable_shape()->add_dim()->set_dim_param("S");
+    type->mutable_shape()->add_dim()->set_dim_value(width);
+  }
+  int attentionIndex = -1;
+  int scoresIndex = -1;
+  for (int index = 0; index < graph->node_size(); ++index) {
+    const auto& node = graph->node(index);
+    if (node.op_type() == "GroupQueryAttention") attentionIndex = index;
+    if (node.op_type() == "MatMul" && node.output_size() == 1 &&
+        node.output(0) == "scores")
+      scoresIndex = index;
+  }
+  if (attentionIndex < 0 || scoresIndex < 0)
+    throw std::runtime_error("fixture attention or scores node is missing");
+  std::vector<onnx::NodeProto> nodes(graph->node().begin(), graph->node().end());
+  const auto attention = nodes[attentionIndex];
+  auto scores = nodes[scoresIndex];
+  nodes.erase(nodes.begin() + scoresIndex);
+  const auto projection = [&] (const char* weights, const char* output) {
+    onnx::NodeProto node;
+    node.set_op_type("MatMul");
+    node.add_input("attended");
+    node.add_input(weights);
+    node.add_output(output);
+    nodes.push_back(std::move(node));
+  };
+  projection("wq1", "q1");
+  projection("wk1", "k1");
+  projection("wv1", "v1");
+  auto secondAttention = attention;
+  secondAttention.set_input(0, "q1");
+  secondAttention.set_input(1, "k1");
+  secondAttention.set_input(2, "v1");
+  secondAttention.set_input(3, "old,key=1");
+  secondAttention.set_input(4, "old,value=1");
+  secondAttention.set_output(0, "attended1");
+  secondAttention.set_output(1, "new,key=1");
+  secondAttention.set_output(2, "new,value=1");
+  nodes.push_back(std::move(secondAttention));
+  scores.set_input(0, "attended1");
+  nodes.push_back(std::move(scores));
+  graph->clear_node();
+  for (auto& node : nodes) graph->add_node()->Swap(&node);
+  std::filesystem::create_directories(directory / "weights");
+  const auto externalize = [&] (onnx::TensorProto* initializer, const std::string& location) {
+    std::vector<std::uint8_t> bytes(initializer->float_data_size() * sizeof(float));
+    std::memcpy(bytes.data(), initializer->float_data().data(), bytes.size());
+    std::ofstream output(directory / location, std::ios::binary);
+    output.write(reinterpret_cast<const char*>(bytes.data()),
+                 static_cast<std::streamsize>(bytes.size()));
+    output.close();
+    if (!output) throw std::runtime_error("weights write failed");
+    initializer->clear_float_data();
+    initializer->set_data_location(onnx::TensorProto::EXTERNAL);
+    const auto addExternal = [&] (const char* key, const std::string& value) {
+      auto* entry = initializer->add_external_data();
+      entry->set_key(key);
+      entry->set_value(value);
+    };
+    addExternal("location", location);
+    addExternal("offset", "0");
+    addExternal("length", std::to_string(bytes.size()));
+  };
+  externalize(queryWeights, "weights/a.bin");
+  if (useTwoFiles) externalize(valueWeights, "weights/b.bin");
+  (void)keyWeights;
+  const auto modelPath = directory / "model.onnx";
+  std::ofstream output(modelPath, std::ios::binary);
+  if (!output || !model.SerializeToOstream(&output))
+    throw std::runtime_error("fixture write failed");
+  return modelPath;
+}
+
 } // namespace
 
 
@@ -4877,6 +4998,226 @@ BOOST_AUTO_TEST_CASE(CatalogPathAcceptsAnExternalInitializerSource)
   std::filesystem::remove_all(root, ignored);
 }
 
+
+BOOST_AUTO_TEST_CASE(CatalogPathLoadsTwoFileGenerationSource)
+{
+  const auto root = std::filesystem::temp_directory_path() /
+    ("spec233-external-generation-" + std::to_string(::getpid()));
+  std::filesystem::create_directories(root);
+  try {
+    const auto modelPath = writeTwoPairGenerationSource(root, true);
+    const NativeAssemblyControl control{std::chrono::steady_clock::now() +
+      std::chrono::minutes(5), [] {}, 4ULL << 20, 4ULL << 20};
+    auto opened = openAutomaticOnnxSource(modelPath, control);
+    BOOST_REQUIRE_EQUAL(opened.externalFiles.size(), 2U);
+    BOOST_CHECK_EQUAL(opened.externalFiles[0].location, "weights/a.bin");
+    BOOST_CHECK_EQUAL(opened.externalFiles[1].location, "weights/b.bin");
+    auto model = inspectAutomaticOnnxModel(std::move(opened), control);
+    BOOST_REQUIRE_MESSAGE(model.contract.generation, model.generationDiagnostic);
+    BOOST_REQUIRE_EQUAL(model.contract.generation->states.size(), 4U);
+    const auto inventory = automaticOnnxExternalInventory(model.opened.source, control);
+    BOOST_REQUIRE_EQUAL(inventory.size(), 2U);
+    for (std::size_t index = 0; index < inventory.size(); ++index)
+      BOOST_CHECK_EQUAL(inventory[index].digest,
+                        model.opened.externalFiles[index].digest);
+    NativeCanonicalSource source = model.opened.source;
+    AutomaticOnnxCatalogSpec catalogSpec;
+    catalogSpec.sourceFile = modelPath.string();
+    catalogSpec.dataName = "/fixture/external/generation";
+    catalogSpec.modelManifestDigest = nativePlanningDigest("external-generation-manifest");
+    catalogSpec.artifactProfileDigest = nativePlanningDigest("external-generation-profile");
+    catalogSpec.assemblerDescriptorDigest = nativePlanningDigest("external-generation-assembler");
+    catalogSpec.maxSourceBytes = 4ULL << 20;
+    catalogSpec.maxAssembledBytes = 4ULL << 20;
+    catalogSpec.maxPayloadBytes = 4096;
+    const auto catalog = automaticOnnxCatalogJson(model, catalogSpec, control);
+    BOOST_CHECK_EQUAL(catalog.at("max_payload_bytes").get<std::uint64_t>(), 4096U);
+    const auto loaded = NativeRequestCatalog::load(nativeCanonicalJson(catalog),
+                                                   source, control);
+    BOOST_REQUIRE(loaded.automaticContract);
+    BOOST_REQUIRE(loaded.automaticContract->generation);
+    BOOST_CHECK_EQUAL(loaded.automaticContract->generation->states.size(), 4U);
+    BOOST_CHECK_EQUAL(loaded.automaticContract->sourceDigest,
+                      model.opened.sourceDigest);
+    BOOST_REQUIRE(loaded.cooperativeSplitter);
+    BOOST_CHECK_EQUAL(loaded.cooperativeSplitter->identity().name,
+                      "native-automatic-onnx-stage");
+
+    auto wrongDigest = catalog;
+    wrongDigest["source"]["initializer_digest"] = nativePlanningDigest("wrong-initializer");
+    BOOST_CHECK_EXCEPTION(NativeRequestCatalog::load(nativeCanonicalJson(wrongDigest), source,
+                           control), std::invalid_argument,
+      [] (const auto& error) {
+        return std::string_view(error.what()) == "request initializer bytes differ from pinned digest";
+      });
+    auto wrongInventory = catalog;
+    wrongInventory["source"]["initializer_files"][1]["digest"] = nativePlanningDigest("wrong-file");
+    BOOST_CHECK_EXCEPTION(NativeRequestCatalog::load(nativeCanonicalJson(wrongInventory), source,
+                           control), std::invalid_argument,
+      [] (const auto& error) {
+        return std::string_view(error.what()) ==
+          "automatic external initializer inventory differs from catalog";
+      });
+    auto badRanges = source;
+    badRanges.externalFileRanges.at("weights/b.bin").offset += 1;
+    BOOST_CHECK_EXCEPTION(automaticOnnxExternalInventory(badRanges, control), std::runtime_error,
+      [] (const auto& error) {
+        return std::string_view(error.what()) == "DI_AUTOMATIC_ONNX_INVENTORY";
+      });
+
+    const auto nested = writeTwoPairGenerationSource(root / "nested-single", false);
+    auto single = inspectAutomaticOnnxModel(openAutomaticOnnxSource(nested, control), control);
+    catalogSpec.sourceFile = nested.string();
+    const auto nestedCatalog = automaticOnnxCatalogJson(single, catalogSpec, control);
+    BOOST_REQUIRE_EQUAL(nestedCatalog.at("source").at("initializer_files").size(), 1U);
+    const auto nestedLoaded = NativeRequestCatalog::load(nativeCanonicalJson(nestedCatalog),
+                                                         single.opened.source, control);
+    BOOST_REQUIRE(nestedLoaded.automaticContract);
+    BOOST_CHECK_EQUAL(nestedLoaded.automaticContract->sourceDigest, single.opened.sourceDigest);
+
+    // Keep the graph and initializer size fixed while changing one weight value.
+    {
+      std::fstream weights(nested.parent_path() / "weights/a.bin",
+                           std::ios::binary | std::ios::in | std::ios::out);
+      const float changed = 1.25f;
+      weights.write(reinterpret_cast<const char*>(&changed), sizeof(changed));
+      BOOST_REQUIRE(weights);
+    }
+    const auto variant = openAutomaticOnnxSource(nested, control);
+    BOOST_CHECK_EQUAL(variant.modelDigest, single.opened.modelDigest);
+    BOOST_CHECK_NE(variant.sourceDigest, single.opened.sourceDigest);
+  }
+  catch (...) {
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+    throw;
+  }
+  std::error_code ignored;
+  std::filesystem::remove_all(root, ignored);
+}
+
+
+BOOST_AUTO_TEST_CASE(CudaAllocatorLimitUsesThePlatformByteRange)
+{
+  constexpr std::size_t MIB = 1024 * 1024;
+  const auto maxMiB = std::numeric_limits<std::size_t>::max() / MIB;
+  if (maxMiB >= 81920)
+    BOOST_CHECK_EQUAL(parseCudaMemoryLimitBytes("81920"), std::uint64_t{80} << 30);
+  BOOST_CHECK_EQUAL(parseCudaMemoryLimitBytes(std::to_string(maxMiB)), maxMiB * MIB);
+  BOOST_CHECK_THROW(parseCudaMemoryLimitBytes(std::to_string(maxMiB + 1)),
+                    std::invalid_argument);
+  for (const auto* text : {"", "0", "-1", "+1", "2MiB", " 2"})
+    BOOST_CHECK_THROW(parseCudaMemoryLimitBytes(text), std::invalid_argument);
+}
+
+#ifdef NDNSF_DI_ENABLE_ONNXRUNTIME_CPP
+BOOST_AUTO_TEST_CASE(StreamingRunnerSamplesHalfPrecisionLogitsAndQuantizedState)
+{
+  struct StateSamples final : OnnxKvStateObserver
+  {
+    bool wants(const RoleExecutionContext& context) const final
+    {
+      return context.sessionId == "toy-stream-session";
+    }
+    void record(const RoleExecutionContext&, std::vector<OnnxKvStateSample> values) final
+    {
+      samples = std::move(values);
+    }
+    std::vector<OnnxKvStateSample> samples;
+  };
+  for (const auto dtype : {onnx::TensorProto::FLOAT16, onnx::TensorProto::BFLOAT16}) {
+    onnx::ModelProto model;
+    model.set_ir_version(8);
+    model.add_opset_import()->set_version(13);
+    auto* graph = model.mutable_graph();
+    graph->set_name("toy-stream-logits");
+    const auto port = [] (onnx::ValueInfoProto* value, const char* name, int type,
+                          std::initializer_list<std::int64_t> dimensions) {
+      value->set_name(name);
+      auto* tensor = value->mutable_type()->mutable_tensor_type();
+      tensor->set_elem_type(type);
+      for (const auto extent : dimensions)
+        tensor->mutable_shape()->add_dim()->set_dim_value(extent);
+    };
+    port(graph->add_input(), "input_ids", onnx::TensorProto::INT64, {1, 1});
+    port(graph->add_output(), "logits", dtype, {1, 1, 4});
+    for (const auto& [family, type] : std::array<std::pair<std::string, int>, 3>{{
+           {"attention_kv", onnx::TensorProto::INT8},
+           {"recurrent_state", onnx::TensorProto::UINT8},
+           {"convolution_state", onnx::TensorProto::FLOAT}}}) {
+      const auto input = family + "_in";
+      const auto output = family + "_out";
+      port(graph->add_input(), input.c_str(), type, {4, 8});
+      port(graph->add_output(), output.c_str(), type, {4, 8});
+      auto* state = graph->add_node();
+      state->set_op_type("Identity");
+      state->add_input(input);
+      state->add_output(output);
+    }
+    auto* scores = graph->add_initializer();
+    scores->set_name("scores");
+    scores->set_data_type(onnx::TensorProto::FLOAT);
+    for (const auto extent : {1, 1, 4})
+      scores->add_dims(extent);
+    for (const auto score : {-1.5f, 0.25f, 2.0f, -3.0f})
+      scores->add_float_data(score);
+    auto* cast = graph->add_node();
+    cast->set_op_type("Cast");
+    cast->add_input("scores");
+    cast->add_output("logits");
+    auto* castType = cast->add_attribute();
+    castType->set_name("to");
+    castType->set_type(onnx::AttributeProto::INT);
+    castType->set_i(dtype);
+    const GenerationModelFile fixture(model);
+
+    NativeModelRunnerSpec spec;
+    spec.role = "Whole";
+    spec.kind = "onnx";
+    spec.backend = "onnxruntime";
+    spec.path = fixture.path.string();
+    spec.metadata = {{"executionProvider", "cpu"}, {"statefulModel", "true"},
+      {"inputNames", "input_ids,attention_kv_in,recurrent_state_in,convolution_state_in"},
+      {"outputNames", "logits,attention_kv_out,recurrent_state_out,convolution_state_out"},
+      {"stateInputNames", "attention_kv_in,recurrent_state_in,convolution_state_in"},
+      {"stateOutputNames", "attention_kv_out,recurrent_state_out,convolution_state_out"},
+      {"providerIdentity", "/toy/onnx-stream/provider"}, {"providerBootId", "toy-onnx-stream"},
+      {"streamingGeneration", "true"}, {"maxGeneratedTokens", "2"}, {"eosTokenIds", "2"},
+      {"samplingDigest", nativePlanningDigest("toy-stream-sampling")}};
+    auto observer = std::make_shared<StateSamples>();
+    OnnxRuntimeModelRunner runner(spec, nullptr, observer);
+    RoleExecutionContext context;
+    context.sessionId = "toy-stream-session";
+    context.role = spec.role;
+    context.inputsByScope["input_ids"] = makeEncodedTensorBundle("input_ids", {
+      NamedTensor{"input_ids", TensorElementType::Int64, {1, 1}, std::vector<std::uint8_t>(8)}});
+    context.inputsByScope["attention_kv_in"] = makeEncodedTensorBundle("attention_kv_in", {
+      NamedTensor{"attention_kv_in", TensorElementType::INT8, {4, 8},
+                  std::vector<std::uint8_t>(32, static_cast<std::uint8_t>(-7))}});
+    context.inputsByScope["recurrent_state_in"] = makeEncodedTensorBundle("recurrent_state_in", {
+      NamedTensor{"recurrent_state_in", TensorElementType::UInt8, {4, 8},
+                  std::vector<std::uint8_t>(32, 200)}});
+    std::vector<NativeJson> events;
+    context.streamEventSink = [&] (const std::vector<std::uint8_t>& bytes) {
+      events.push_back(nativeParseJson(std::string(bytes.begin(), bytes.end())));
+      return true;
+    };
+    BOOST_REQUIRE(runner.runStreamed(context).has_value());
+    BOOST_REQUIRE_EQUAL(events.size(), 1U);
+    BOOST_CHECK(events.front().at("tokenId") == 2);
+    BOOST_CHECK(events.front().at("finishHint") == "EOS");
+    for (const auto& [type, expected] :
+         std::array<std::pair<const char*, double>, 2>{{{"int8", -7}, {"uint8", 200}}}) {
+      const auto sample = std::find_if(observer->samples.begin(), observer->samples.end(),
+        [type] (const auto& item) { return item.elementType == type; });
+      BOOST_REQUIRE(sample != observer->samples.end());
+      BOOST_REQUIRE(!sample->values.empty());
+      for (const auto value : sample->values)
+        BOOST_CHECK_EQUAL(value, expected);
+    }
+  }
+}
+#endif
 
 BOOST_AUTO_TEST_CASE(TypedTensorBundleLocalAndEncodedViewsAgree)
 {

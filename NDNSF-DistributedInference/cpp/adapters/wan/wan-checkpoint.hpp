@@ -13,9 +13,11 @@ namespace ndnsf::di::wan {
 using WanCheckpointShards =
   std::map<std::string, std::shared_ptr<const NativeCanonicalByteRangeSource>>;
 
-/** Check the FP32 SafeTensors index and headers without reading tensor payloads.
- * Shard names are explicit local labels and must match the archive index.
- * An unsharded checkpoint may omit the index.
+/** Check the F32/F16/BF16 SafeTensors index and headers without reading payloads.
+ * Half-precision tensors keep their raw file extents but expose FP32 virtual
+ * coordinates to the existing FP32 lowering; the reader widens only the bytes
+ * actually requested. Shard names are explicit local labels and must match the
+ * archive index. An unsharded checkpoint may omit the index.
  */
 class WanCheckpoint
 {

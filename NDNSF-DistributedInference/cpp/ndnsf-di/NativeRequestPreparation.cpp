@@ -5,6 +5,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanSealer.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxAssemblyWorker.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/yolo/NativeYoloMergeRunner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/RuntimeTiming.hpp"
 
 #include <algorithm>
@@ -468,6 +469,26 @@ void NativeRequestPreparation::validateRoleBindingsForCheckedCandidate(
         role.postprocessConfidenceThreshold != (egress ? postprocessing.value("confidenceThreshold", 0.0) : 0.0) ||
         role.postprocessSort != (egress ? postprocessing.value("sort", std::string{}) : ""))
       throw std::runtime_error("DI_NATIVE_ROLE_BINDING_MISMATCH");
+    if (nativeMerge &&
+        role.postprocessIdentity == NATIVE_YOLO_POSTPROCESS_ONE2ONE_IDENTITY) {
+      // The candidate declares the dependency order through the splitter
+      // postprocessing object; the signed role boundary must reproduce it
+      // exactly. This is the admission check, not a name/shape inference.
+      bool ordered = false;
+      try {
+        const auto admitted = nativeYoloOrderedPostprocessInputs(
+          role.postprocessIdentity, postprocessing, role.expectedInputs);
+        ordered = admitted.size() == role.expectedInputs.size() &&
+          std::equal(admitted.begin(), admitted.end(), role.expectedInputs.begin(),
+            [] (const auto& left, const auto& right) {
+              return left.name == right.name;
+            });
+      }
+      catch (const std::invalid_argument&) {
+        ordered = false;
+      }
+      if (!ordered) throw std::runtime_error("DI_NATIVE_ROLE_BINDING_MISMATCH");
+    }
     if (!expected.erase({role.role, role.rank}) || role.graphDigest != model.canonicalGraphDigest ||
         role.modelManifestDigest != model.modelManifestDigest ||
         role.adapterId != model.descriptor.adapterId || role.adapterVersion != model.descriptor.adapterVersion ||

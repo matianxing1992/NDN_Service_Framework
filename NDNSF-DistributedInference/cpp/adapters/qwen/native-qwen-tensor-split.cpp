@@ -332,7 +332,7 @@ checkedPart(std::uint64_t total, std::uint64_t degree, const char* label)
 void
 addSlice(QwenRankLayerSlices& out, const std::string& base,
          QwenSliceAxis axis, std::uint64_t begin, std::uint64_t end,
-         std::uint64_t slicedK, std::uint64_t slicedN)
+         std::uint64_t slicedK, std::uint64_t slicedN, std::uint64_t blockSize)
 {
   QwenInitializerSlice slice;
   slice.name = base;
@@ -341,11 +341,63 @@ addSlice(QwenRankLayerSlices& out, const std::string& base,
   slice.end = end;
   slice.slicedK = slicedK;
   slice.slicedN = slicedN;
+  slice.blockSize = blockSize;
   slice.validate();
   out.initializers.push_back(std::move(slice));
 }
 
+/** LCM of the block widths whose actual initializer names contain `marker`.
+ *
+ * A projection interval is cut on the input axis by its own weight, so only
+ * O-derived query intervals and down-derived FFN intervals constrain the
+ * partition. Output-sliced Q/K/V/gate/up widths never do.
+ */
+std::uint64_t
+projectionAlignment(const std::map<std::string, std::uint64_t>& facts,
+                    const std::string& marker, std::uint64_t fallback,
+                    const char* label)
+{
+  if (facts.empty()) {
+    if (!isSupportedQwenInt4BlockSize(fallback))
+      throw std::invalid_argument(std::string("tensor-parallel ") + label +
+                                  " has no supported INT4 block fact");
+    return fallback;
+  }
+  std::uint64_t result = 0;
+  for (const auto& [name, blockSize] : facts) {
+    if (name.find(marker) == std::string::npos) continue;
+    if (!isSupportedQwenInt4BlockSize(blockSize))
+      throw std::invalid_argument(std::string("tensor-parallel ") + label +
+                                  " has an unsupported INT4 block size");
+    result = result == 0 ? blockSize : std::lcm(result, blockSize);
+  }
+  if (result == 0)
+    throw std::invalid_argument(std::string("tensor-parallel ") + label +
+                                " has no graph block fact");
+  return result;
+}
+
 } // namespace
+
+std::uint64_t
+QwenTpShape::blockSizeForWeight(const std::string& weightInitializer) const
+{
+  if (!blockSizeByWeightInitializer.empty()) {
+    const auto found = blockSizeByWeightInitializer.find(weightInitializer);
+    if (found == blockSizeByWeightInitializer.end())
+      throw std::invalid_argument(
+        "tensor-parallel shape has no INT4 block fact for initializer: " +
+        weightInitializer);
+    if (!isSupportedQwenInt4BlockSize(found->second))
+      throw std::invalid_argument(
+        "tensor-parallel shape has an unsupported INT4 block size for initializer: " +
+        weightInitializer);
+    return found->second;
+  }
+  if (!isSupportedQwenInt4BlockSize(blockSize))
+    throw std::invalid_argument("tensor-parallel shape has an unsupported INT4 block size");
+  return blockSize;
+}
 
 void
 QwenTpShape::validate() const
@@ -365,6 +417,32 @@ QwenTpShape::validate() const
       kvHeads > std::numeric_limits<std::uint64_t>::max() / headDim) {
     throw std::overflow_error("tensor-parallel head geometry exceeds uint64");
   }
+  if (blockSizeByWeightInitializer.empty()) {
+    if (!isSupportedQwenInt4BlockSize(blockSize)) {
+      throw std::invalid_argument("tensor-parallel shape has an unsupported INT4 block size");
+    }
+    // Every packed projection reduces over `hidden`, `queryWidth` or `ffn`, so a
+    // source graph can only be cut on whole INT4 blocks when each is aligned.
+    if (hidden % blockSize != 0 || queryWidth() % blockSize != 0 || ffn % blockSize != 0) {
+      throw std::invalid_argument("tensor-parallel shape width is not INT4 block aligned");
+    }
+  }
+  else {
+    // Each graph projection carries its own packed width; validate each tensor's full
+    // K against that width and never borrow another projection's quantum.
+    for (const auto& [name, projectionBlock] : blockSizeByWeightInitializer) {
+      if (!isSupportedQwenInt4BlockSize(projectionBlock)) {
+        throw std::invalid_argument(
+          "tensor-parallel shape has an unsupported INT4 block size: " + name);
+      }
+      const auto width = name.find("o_proj") != std::string::npos ? queryWidth() :
+        name.find("down_proj") != std::string::npos ? ffn : hidden;
+      if (width % projectionBlock != 0) {
+        throw std::invalid_argument(
+          "tensor-parallel projection K is not INT4 block aligned: " + name);
+      }
+    }
+  }
   // The residual stream is the hidden width; every projection that produces a
   // full-width partial must therefore reduce over a multiple of it.
   if (hidden > std::numeric_limits<std::uint64_t>::max() / layers) {
@@ -378,9 +456,16 @@ QwenInitializerSlice::validate() const
   if (name.empty() || end <= begin) {
     throw std::invalid_argument("tensor-parallel initializer slice is empty");
   }
+  if (!isSupportedQwenInt4BlockSize(blockSize)) {
+    throw std::invalid_argument("tensor-parallel initializer slice has an unsupported block size");
+  }
+  // The tensor's full source K must be a whole number of its own blocks even for
+  // an output-channel slice: the packed row stride is K / block.
+  if (slicedK == 0 || (slicedK % blockSize) != 0) {
+    throw std::invalid_argument("tensor-parallel full K is not block aligned");
+  }
   if (axis == QwenSliceAxis::InputChannels) {
-    if (slicedK == 0 || (begin % QWEN_INT4_BLOCK_SIZE) != 0 ||
-        (end % QWEN_INT4_BLOCK_SIZE) != 0) {
+    if ((begin % blockSize) != 0 || (end % blockSize) != 0) {
       throw std::invalid_argument("tensor-parallel K slice is not block aligned");
     }
   }
@@ -463,9 +548,17 @@ resolveQwenTpRankRanges(const QwenTpShape& shape, const std::vector<std::uint64_
     return counts;
   };
   const auto groupWidth = shape.queryWidth() / shape.kvHeads;
-  const auto groupQuantum = QWEN_INT4_BLOCK_SIZE / std::gcd(QWEN_INT4_BLOCK_SIZE, groupWidth);
+  // The query interval is input-sliced by O, so its head quantum is the LCM of
+  // the admitted O block widths (power-of-two => the widest). The FFN interval is
+  // input-sliced by down, so only its block widths constrain that cut. Q/K/V and
+  // gate/up are output-sliced and must not force the head/FFN interval.
+  const auto queryAlignment = projectionAlignment(
+    shape.blockSizeByWeightInitializer, "o_proj", shape.blockSize, "O projection");
+  const auto ffnAlignment = projectionAlignment(
+    shape.blockSizeByWeightInitializer, "down_proj", shape.blockSize, "down projection");
+  const auto groupQuantum = queryAlignment / std::gcd(queryAlignment, groupWidth);
   const auto heads = allocate(shape.kvHeads, groupQuantum);
-  const auto channels = allocate(shape.ffn, QWEN_INT4_BLOCK_SIZE);
+  const auto channels = allocate(shape.ffn, ffnAlignment);
   std::vector<QwenTpRankRange> result;
   std::uint64_t kvBegin = 0;
   std::uint64_t ffnBegin = 0;
@@ -495,36 +588,49 @@ planQwenTensorSlices(const QwenTpShape& shape, const QwenTpRankRange& range,
   const auto ffnBegin = range.ffnBegin;
   const auto ffnEnd = range.ffnEnd;
   const auto ffnPerRank = ffnEnd - ffnBegin;
-  if (queryBegin % QWEN_INT4_BLOCK_SIZE != 0 || queryEnd % QWEN_INT4_BLOCK_SIZE != 0 ||
-      ffnBegin % QWEN_INT4_BLOCK_SIZE != 0 || ffnEnd % QWEN_INT4_BLOCK_SIZE != 0)
-    throw std::invalid_argument("tensor-parallel range is not block aligned");
 
   std::vector<QwenRankLayerSlices> result;
   result.reserve(layerEnd - layerBegin);
   for (std::uint64_t layer = layerBegin; layer < layerEnd; ++layer) {
     const auto prefix = "model.layers." + std::to_string(layer) + ".";
+    const auto queryBlock = shape.blockSizeForSlice(prefix + "attn.q_proj.MatMul.weight");
+    const auto keyBlock = shape.blockSizeForSlice(prefix + "attn.k_proj.MatMul.weight");
+    const auto valueBlock = shape.blockSizeForSlice(prefix + "attn.v_proj.MatMul.weight");
+    const auto outBlock = shape.blockSizeForSlice(prefix + "attn.o_proj.MatMul.weight");
+    const auto gateBlock = shape.blockSizeForSlice(prefix + "mlp.gate_proj.MatMul.weight");
+    const auto upBlock = shape.blockSizeForSlice(prefix + "mlp.up_proj.MatMul.weight");
+    const auto downBlock = shape.blockSizeForSlice(prefix + "mlp.down_proj.MatMul.weight");
+    // O and down own the input-sliced axes, so those intervals must be cut on
+    // their own block boundaries. Their occurrence inside a range is checked per
+    // layer because a mixed export could admit a different width in another layer.
+    if (queryBegin % outBlock != 0 || queryEnd % outBlock != 0)
+      throw std::invalid_argument("tensor-parallel O range is not block aligned");
+    if (ffnBegin % downBlock != 0 || ffnEnd % downBlock != 0)
+      throw std::invalid_argument("tensor-parallel down range is not block aligned");
+
     QwenRankLayerSlices slices;
     slices.layer = layer;
 
-    // Q/K/V: whole heads, output-channel slices.
+    // Q/K/V: whole heads, output-channel slices. Their own blocks describe the
+    // full packed K stride; their output cuts need no block alignment.
     addSlice(slices, prefix + "attn.q_proj.MatMul.weight", QwenSliceAxis::OutputChannels,
-             queryBegin, queryEnd, shape.hidden, queryEnd - queryBegin);
+             queryBegin, queryEnd, shape.hidden, queryEnd - queryBegin, queryBlock);
     addSlice(slices, prefix + "attn.k_proj.MatMul.weight", QwenSliceAxis::OutputChannels,
-             kvBegin, kvEnd, shape.hidden, kvEnd - kvBegin);
+             kvBegin, kvEnd, shape.hidden, kvEnd - kvBegin, keyBlock);
     addSlice(slices, prefix + "attn.v_proj.MatMul.weight", QwenSliceAxis::OutputChannels,
-             kvBegin, kvEnd, shape.hidden, kvEnd - kvBegin);
+             kvBegin, kvEnd, shape.hidden, kvEnd - kvBegin, valueBlock);
 
     // O: reduction over the same attention channels, producing a full-D partial.
     addSlice(slices, prefix + "attn.o_proj.MatMul.weight", QwenSliceAxis::InputChannels,
-             queryBegin, queryEnd, queryEnd - queryBegin, shape.hidden);
+             queryBegin, queryEnd, queryEnd - queryBegin, shape.hidden, outBlock);
 
     // gate/up share one FFN interval; down reduces over it.
     addSlice(slices, prefix + "mlp.gate_proj.MatMul.weight", QwenSliceAxis::OutputChannels,
-             ffnBegin, ffnEnd, shape.hidden, ffnPerRank);
+             ffnBegin, ffnEnd, shape.hidden, ffnPerRank, gateBlock);
     addSlice(slices, prefix + "mlp.up_proj.MatMul.weight", QwenSliceAxis::OutputChannels,
-             ffnBegin, ffnEnd, shape.hidden, ffnPerRank);
+             ffnBegin, ffnEnd, shape.hidden, ffnPerRank, upBlock);
     addSlice(slices, prefix + "mlp.down_proj.MatMul.weight", QwenSliceAxis::InputChannels,
-             ffnBegin, ffnEnd, ffnPerRank, shape.hidden);
+             ffnBegin, ffnEnd, ffnPerRank, shape.hidden, downBlock);
 
     // Norm weights stay replicated: splitting a normalization axis would add a
     // second cross-rank reduction, so each rank keeps the full vector.
@@ -534,32 +640,37 @@ planQwenTensorSlices(const QwenTpShape& shape, const QwenTpRankRange& range,
 }
 
 std::uint64_t
-packedInt4Bytes(std::uint64_t n, std::uint64_t k)
+packedInt4Bytes(std::uint64_t n, std::uint64_t k, std::uint64_t blockSize)
 {
-  if (n == 0 || k == 0 || k % QWEN_INT4_BLOCK_SIZE != 0) {
+  if (!isSupportedQwenInt4BlockSize(blockSize)) {
+    throw std::invalid_argument("packed INT4 block size is unsupported");
+  }
+  if (n == 0 || k == 0 || k % blockSize != 0) {
     throw std::invalid_argument("packed INT4 initializer geometry is invalid");
   }
-  const auto blocks = k / QWEN_INT4_BLOCK_SIZE;
+  const auto blocks = k / blockSize;
+  const auto blobBytes = qwenInt4BlobBytes(blockSize);
   if (n > std::numeric_limits<std::uint64_t>::max() / blocks ||
-      n * blocks > std::numeric_limits<std::uint64_t>::max() / QWEN_INT4_BLOB_BYTES) {
+      n * blocks > std::numeric_limits<std::uint64_t>::max() / blobBytes) {
     throw std::overflow_error("packed INT4 initializer size exceeds uint64");
   }
-  return n * blocks * QWEN_INT4_BLOB_BYTES;
+  return n * blocks * blobBytes;
 }
 
 std::vector<std::uint8_t>
 slicePackedInt4(const std::vector<std::uint8_t>& packed, std::uint64_t n,
                 std::uint64_t k, QwenSliceAxis axis, std::uint64_t begin,
-                std::uint64_t end)
+                std::uint64_t end, std::uint64_t blockSize)
 {
-  if (packed.size() != packedInt4Bytes(n, k)) {
+  const auto blobBytes = qwenInt4BlobBytes(blockSize);
+  if (packed.size() != packedInt4Bytes(n, k, blockSize)) {
     throw std::invalid_argument("packed INT4 initializer byte count is inconsistent");
   }
   if (end <= begin || end > (axis == QwenSliceAxis::OutputChannels ? n : k)) {
     throw std::invalid_argument("packed INT4 slice range is outside the tensor");
   }
-  const auto blocks = k / QWEN_INT4_BLOCK_SIZE;
-  const auto rowBytes = blocks * QWEN_INT4_BLOB_BYTES;
+  const auto blocks = k / blockSize;
+  const auto rowBytes = blocks * blobBytes;
 
   if (axis == QwenSliceAxis::OutputChannels) {
     // Whole outer rows: no nibble is split.
@@ -571,16 +682,16 @@ slicePackedInt4(const std::vector<std::uint8_t>& packed, std::uint64_t n,
 
   // Input-channel slice: keep every output row, but only the selected block
   // columns. Block alignment is what makes this a whole-byte copy.
-  if (begin % QWEN_INT4_BLOCK_SIZE != 0 || end % QWEN_INT4_BLOCK_SIZE != 0) {
+  if (begin % blockSize != 0 || end % blockSize != 0) {
     throw std::invalid_argument("packed INT4 K slice is not block aligned");
   }
-  const auto firstBlock = begin / QWEN_INT4_BLOCK_SIZE;
-  const auto blockCount = (end - begin) / QWEN_INT4_BLOCK_SIZE;
-  const auto sliceRowBytes = blockCount * QWEN_INT4_BLOB_BYTES;
+  const auto firstBlock = begin / blockSize;
+  const auto blockCount = (end - begin) / blockSize;
+  const auto sliceRowBytes = blockCount * blobBytes;
   std::vector<std::uint8_t> result;
   result.reserve(static_cast<std::size_t>(n) * sliceRowBytes);
   for (std::uint64_t row = 0; row < n; ++row) {
-    const auto rowStart = row * rowBytes + firstBlock * QWEN_INT4_BLOB_BYTES;
+    const auto rowStart = row * rowBytes + firstBlock * blobBytes;
     result.insert(result.end(),
                   packed.begin() + static_cast<std::ptrdiff_t>(rowStart),
                   packed.begin() + static_cast<std::ptrdiff_t>(rowStart + sliceRowBytes));
@@ -591,12 +702,15 @@ slicePackedInt4(const std::vector<std::uint8_t>& packed, std::uint64_t n,
 std::vector<std::uint8_t>
 sliceInt4Scales(const std::vector<std::uint8_t>& scales, std::uint64_t n,
                 std::uint64_t k, QwenSliceAxis axis, std::uint64_t begin,
-                std::uint64_t end, std::size_t scaleBytes)
+                std::uint64_t end, std::size_t scaleBytes, std::uint64_t blockSize)
 {
-  if (scaleBytes == 0 || k % QWEN_INT4_BLOCK_SIZE != 0) {
+  if (!isSupportedQwenInt4BlockSize(blockSize)) {
+    throw std::invalid_argument("INT4 scale block size is unsupported");
+  }
+  if (scaleBytes == 0 || k % blockSize != 0) {
     throw std::invalid_argument("INT4 scale geometry is invalid");
   }
-  const auto blocks = k / QWEN_INT4_BLOCK_SIZE;
+  const auto blocks = k / blockSize;
   if (scales.size() != static_cast<std::size_t>(n * blocks) * scaleBytes) {
     throw std::invalid_argument("INT4 scale byte count is inconsistent");
   }
@@ -612,11 +726,11 @@ sliceInt4Scales(const std::vector<std::uint8_t>& scales, std::uint64_t n,
                                      scales.begin() + static_cast<std::ptrdiff_t>(last));
   }
 
-  if (begin % QWEN_INT4_BLOCK_SIZE != 0 || end % QWEN_INT4_BLOCK_SIZE != 0) {
+  if (begin % blockSize != 0 || end % blockSize != 0) {
     throw std::invalid_argument("INT4 scale K slice is not block aligned");
   }
-  const auto firstBlock = begin / QWEN_INT4_BLOCK_SIZE;
-  const auto blockCount = (end - begin) / QWEN_INT4_BLOCK_SIZE;
+  const auto firstBlock = begin / blockSize;
+  const auto blockCount = (end - begin) / blockSize;
   const auto rowBytes = static_cast<std::size_t>(blocks) * scaleBytes;
   std::vector<std::uint8_t> result;
   result.reserve(static_cast<std::size_t>(n) * blockCount * scaleBytes);
@@ -666,12 +780,20 @@ inspectQwenNBitsGraph(const std::vector<std::uint8_t>& modelBytes,
       else if (attribute.name() == "K") facts.k = static_cast<std::uint64_t>(attribute.i());
       else if (attribute.name() == "N") facts.n = static_cast<std::uint64_t>(attribute.i());
     }
-    if (facts.bits != QWEN_INT4_BITS || facts.blockSize != QWEN_INT4_BLOCK_SIZE) {
-      throw std::invalid_argument("tensor-parallel graph is not weight-only INT4 with block " +
-                                  std::to_string(QWEN_INT4_BLOCK_SIZE));
+    if (facts.bits != QWEN_INT4_BITS) {
+      throw std::invalid_argument("tensor-parallel graph is not weight-only INT4");
+    }
+    if (!isSupportedQwenInt4BlockSize(facts.blockSize)) {
+      throw std::invalid_argument(
+        "tensor-parallel graph has an unsupported MatMulNBits block size: " +
+        std::to_string(facts.blockSize));
     }
     if (facts.k == 0 || facts.n == 0) {
       throw std::invalid_argument("tensor-parallel graph has a MatMulNBits without K/N");
+    }
+    if (facts.k % facts.blockSize != 0) {
+      throw std::invalid_argument(
+        "tensor-parallel graph has a MatMulNBits K that is not aligned to its block size");
     }
     // Official com.microsoft.MatMulNBits input order:
     //   A (activation), B (packed weight), scales,
@@ -730,6 +852,31 @@ qwenTpShapeFromNodes(const std::vector<QwenNBitsNode>& nodes,
                      std::uint64_t headDim, std::uint64_t ffn,
                      std::uint64_t vocab)
 {
+  std::map<std::string, std::uint64_t> blockFacts;
+  std::uint64_t commonBlockSize = 0;
+  bool uniformBlockSize = true;
+  for (const auto& node : nodes) {
+    if (node.bits != QWEN_INT4_BITS || node.k == 0 || node.n == 0) {
+      throw std::invalid_argument("tensor-parallel node facts are not weight-only INT4");
+    }
+    if (!isSupportedQwenInt4BlockSize(node.blockSize) || node.k % node.blockSize != 0) {
+      throw std::invalid_argument("tensor-parallel node facts have an unsupported block size");
+    }
+    if (node.weightInitializer.empty()) {
+      throw std::invalid_argument(
+        "tensor-parallel node facts have no packed weight initializer");
+    }
+    const auto inserted = blockFacts.emplace(node.weightInitializer, node.blockSize);
+    if (!inserted.second && inserted.first->second != node.blockSize) {
+      throw std::invalid_argument(
+        "tensor-parallel node facts disagree about a packed weight block size");
+    }
+    if (commonBlockSize == 0) commonBlockSize = node.blockSize;
+    else if (commonBlockSize != node.blockSize) uniformBlockSize = false;
+  }
+  if (blockFacts.empty()) {
+    throw std::invalid_argument("tensor-parallel shape has no MatMulNBits block size");
+  }
   QwenTpShape shape;
   shape.hidden = hidden;
   shape.layers = layers;
@@ -738,6 +885,8 @@ qwenTpShapeFromNodes(const std::vector<QwenNBitsNode>& nodes,
   shape.headDim = headDim;
   shape.ffn = ffn;
   shape.vocab = vocab;
+  shape.blockSize = uniformBlockSize ? commonBlockSize : 0;
+  shape.blockSizeByWeightInitializer = std::move(blockFacts);
   shape.validate();
   // Cross-check the declared geometry against the graph itself: a projection
   // whose width disagrees with `heads * headDim` (or the FFN width) means the
@@ -2383,6 +2532,14 @@ QwenTpShape
 deriveQwenTpShapeFromGraphMetadata(const std::string& graphMetadataJson,
                                    std::uint64_t layers)
 {
+  return deriveQwenTpShapeFromGraphMetadata(graphMetadataJson, layers, {});
+}
+
+QwenTpShape
+deriveQwenTpShapeFromGraphMetadata(
+  const std::string& graphMetadataJson, std::uint64_t layers,
+  const std::map<std::string, std::vector<std::uint64_t>>& initializerConsumers)
+{
   if (graphMetadataJson.empty() || layers == 0)
     throw std::invalid_argument(
       "tensor-parallel shape derivation needs graph metadata and layers");
@@ -2415,6 +2572,68 @@ deriveQwenTpShapeFromGraphMetadata(const std::string& graphMetadataJson,
   if (queryHeads == 0)
     throw std::invalid_argument(
       "tensor-parallel metadata derivation found no attention head counts");
+
+  std::vector<const std::string*> packedWeightByNode(nodesJson.size(), nullptr);
+  for (const auto& [name, consumers] : initializerConsumers) {
+    const auto& tensor = tensors.at(name);
+    if (tensor.value("dtype", std::string{}) != "uint8" || tensor.at("shape").size() != 3)
+      continue;
+    for (const auto index : consumers) {
+      if (index >= nodesJson.size())
+        throw std::invalid_argument("tensor-parallel initializer consumer is outside the graph");
+      if (nodesJson.at(index).value("opType", std::string{}) != "MatMulNBits") continue;
+      auto& packed = packedWeightByNode[index];
+      if (packed != nullptr && *packed != name)
+        throw std::invalid_argument("tensor-parallel projection has multiple packed weights");
+      packed = &name;
+    }
+  }
+  std::map<std::string, std::uint64_t> metadataBlockFacts;
+  std::uint64_t metadataCommonBlock = 0;
+  bool metadataUniformBlock = true;
+  for (std::size_t index = 0; index < nodesJson.size(); ++index) {
+    const auto& node = nodesJson.at(index);
+    if (node.value("opType", std::string{}) != "MatMulNBits") continue;
+    const auto& attributes = node.at("integerAttributes");
+    const auto block = attributes.find("block_size");
+    const auto bits = attributes.find("bits");
+    const auto k = attributes.find("K");
+    const auto n = attributes.find("N");
+    if (block == attributes.end() || k == attributes.end() || n == attributes.end())
+      throw std::invalid_argument("tensor-parallel metadata lacks MatMulNBits block facts");
+    const auto blockValue = block->get<std::int64_t>();
+    const auto kValue = k->get<std::int64_t>();
+    const auto nValue = n->get<std::int64_t>();
+    if (blockValue <= 0 || !isSupportedQwenInt4BlockSize(
+          static_cast<std::uint64_t>(blockValue)))
+      throw std::invalid_argument("tensor-parallel metadata has an unsupported block size");
+    if (bits != attributes.end() && bits->get<std::int64_t>() !=
+        static_cast<std::int64_t>(QWEN_INT4_BITS))
+      throw std::invalid_argument("tensor-parallel metadata is not weight-only INT4");
+    const auto unsignedBlock = static_cast<std::uint64_t>(blockValue);
+    if (kValue <= 0 || static_cast<std::uint64_t>(kValue) % unsignedBlock != 0 ||
+        nValue <= 0)
+      throw std::invalid_argument("tensor-parallel metadata K is not block aligned");
+
+    if (metadataCommonBlock == 0) metadataCommonBlock = unsignedBlock;
+    else if (metadataCommonBlock != unsignedBlock) metadataUniformBlock = false;
+    if (initializerConsumers.empty()) continue;
+    const auto* weight = packedWeightByNode[index];
+    if (weight == nullptr)
+      throw std::invalid_argument("tensor-parallel metadata has no packed weight owner");
+    const auto& storedShape = tensors.at(*weight).at("shape");
+    if (storedShape != NativeJson::array({nValue, kValue / blockValue,
+                                        qwenInt4BlobBytes(unsignedBlock)}))
+      throw std::invalid_argument(
+        "tensor-parallel metadata packed weight storage disagrees with its attributes: " + *weight);
+    const auto [it, inserted] = metadataBlockFacts.emplace(*weight, unsignedBlock);
+    if (!inserted && it->second != unsignedBlock)
+      throw std::invalid_argument("tensor-parallel metadata disagrees about a packed block width");
+  }
+  if (metadataCommonBlock == 0)
+    throw std::invalid_argument("tensor-parallel metadata has no MatMulNBits block size");
+  if (!metadataUniformBlock && initializerConsumers.empty())
+    throw std::invalid_argument("mixed MatMulNBits block widths require initializer ownership");
 
   // N is the MatMulNBits output-channel count. Tensor inventories also contain packed
   // weights/scales whose final dimensions are storage geometry, never output widths.
@@ -2464,6 +2683,8 @@ deriveQwenTpShapeFromGraphMetadata(const std::string& graphMetadataJson,
   shape.headDim = headDim;
   shape.ffn = gateWidth;
   shape.vocab = vocab;
+  shape.blockSize = metadataUniformBlock ? metadataCommonBlock : 0;
+  shape.blockSizeByWeightInitializer = std::move(metadataBlockFacts);
   shape.validate();
   return shape;
 }
@@ -2865,15 +3086,19 @@ validateWeightedQwenRegion(const NativeOnnxGraphInspection& source, const Native
           throw std::invalid_argument("weighted Qwen source has a missing or mispaired projection: " +
                                       slice.name);
         const auto& attrs = nodes.at(weightOwners->second.front()).at("integerAttributes");
-        const auto blocks = slice.slicedK / QWEN_INT4_BLOCK_SIZE;
-        const auto scaleCount = packedInt4Bytes(slice.slicedN, slice.slicedK) / QWEN_INT4_BLOB_BYTES;
+        const auto blockSize = shape.blockSizeForWeight(weight);
+        const auto blobBytes = qwenInt4BlobBytes(blockSize);
+        const auto blocks = slice.slicedK / blockSize;
+        const auto scaleCount = packedInt4Bytes(
+          slice.slicedN, slice.slicedK, blockSize) / blobBytes;
         const auto& scaleType = tensors.at(scale).at("dtype");
         if (attrs.at("K") != slice.slicedK || attrs.at("N") != slice.slicedN ||
-            attrs.at("bits") != QWEN_INT4_BITS || attrs.at("block_size") != QWEN_INT4_BLOCK_SIZE ||
+            attrs.at("bits") != QWEN_INT4_BITS || attrs.at("block_size") != blockSize ||
+            slice.blockSize != blockSize ||
             tensors.at(weight).at("dtype") != "uint8" ||
             (scaleType != "float32" && scaleType != "float16") ||
             tensors.at(weight).at("shape") != NativeJson::array({
-              slice.slicedN, blocks, QWEN_INT4_BLOB_BYTES}) ||
+              slice.slicedN, blocks, blobBytes}) ||
             tensors.at(scale).at("shape") != NativeJson::array({scaleCount}))
           throw std::invalid_argument("weighted Qwen source has inconsistent projection facts: " +
                                       slice.name);
@@ -3106,8 +3331,10 @@ buildQwenHybridCandidateImpl(const NativeGraphSnapshot& graph, const QwenTpShape
       for (std::size_t rank = 0; rank < list.size(); ++rank) {
         const auto& range = window.rankRanges[rank];
         // Validate the physical geometry before sealing; derive entry slices at assembly.
-        QwenTpRankGeometry{list.size(), rank, shape.headDim, shape.queryWidth(),
-          shape.kvWidth(), shape.hidden, shape.ffn, range}.validate();
+        QwenTpRankGeometry geometry{list.size(), rank, shape.headDim, shape.queryWidth(),
+          shape.kvWidth(), shape.hidden, shape.ffn, range, shape.blockSize};
+        geometry.blockSizeByWeightInitializer = shape.blockSizeByWeightInitializer;
+        geometry.validate();
         rankedAxes.push_back({{"role", list[rank].roleId}, {"axes", NativeJson::array({
           {{"axis", "ffn-channel"}, {"begin", range.ffnBegin}, {"end", range.ffnEnd},
            {"extent", shape.ffn}},
@@ -3467,6 +3694,26 @@ buildQwenTpGenerationContract(const NativeExecutionPlan& plan, const QwenTpShape
   return contract;
 }
 
+std::uint64_t
+QwenTpRankGeometry::blockSizeForWeight(const std::string& weightInitializer) const
+{
+  if (!blockSizeByWeightInitializer.empty()) {
+    const auto found = blockSizeByWeightInitializer.find(weightInitializer);
+    if (found == blockSizeByWeightInitializer.end())
+      throw std::invalid_argument(
+        "tensor-parallel geometry has no INT4 block fact for initializer: " +
+        weightInitializer);
+    if (!isSupportedQwenInt4BlockSize(found->second))
+      throw std::invalid_argument(
+        "tensor-parallel geometry has an unsupported INT4 block size for initializer: " +
+        weightInitializer);
+    return found->second;
+  }
+  if (!isSupportedQwenInt4BlockSize(blockSize))
+    throw std::invalid_argument("tensor-parallel geometry has an unsupported INT4 block size");
+  return blockSize;
+}
+
 void
 QwenTpRankGeometry::validate() const
 {
@@ -3479,6 +3726,25 @@ QwenTpRankGeometry::validate() const
   if (headDim == 0 || queryWidth == 0 || kvWidth == 0 || hidden == 0 || ffn == 0) {
     throw std::invalid_argument("tensor-parallel geometry is incomplete");
   }
+  if (blockSizeByWeightInitializer.empty()) {
+    if (!isSupportedQwenInt4BlockSize(blockSize)) {
+      throw std::invalid_argument("tensor-parallel geometry has an unsupported INT4 block size");
+    }
+  }
+  else {
+    for (const auto& [name, projectionBlock] : blockSizeByWeightInitializer) {
+      if (!isSupportedQwenInt4BlockSize(projectionBlock)) {
+        throw std::invalid_argument(
+          "tensor-parallel geometry has an unsupported INT4 block size: " + name);
+      }
+      const auto width = name.find("o_proj") != std::string::npos ? queryWidth :
+        name.find("down_proj") != std::string::npos ? ffn : hidden;
+      if (width % projectionBlock != 0) {
+        throw std::invalid_argument(
+          "tensor-parallel geometry projection K is not INT4 block aligned: " + name);
+      }
+    }
+  }
   if (range) {
     if (kvWidth % headDim != 0 || queryWidth % kvWidth != 0 ||
         range->kvBegin >= range->kvEnd || range->kvEnd > kvWidth / headDim ||
@@ -3486,10 +3752,14 @@ QwenTpRankGeometry::validate() const
       throw std::invalid_argument("invalid explicit tensor-parallel geometry");
     }
     const auto groupWidth = queryWidth / (kvWidth / headDim);
-    if ((range->kvBegin * groupWidth) % QWEN_INT4_BLOCK_SIZE != 0 ||
-        (range->kvEnd * groupWidth) % QWEN_INT4_BLOCK_SIZE != 0 ||
-        range->ffnBegin % QWEN_INT4_BLOCK_SIZE != 0 ||
-        range->ffnEnd % QWEN_INT4_BLOCK_SIZE != 0) {
+    const auto queryAlignment = projectionAlignment(
+      blockSizeByWeightInitializer, "o_proj", blockSize, "O projection");
+    const auto ffnAlignment = projectionAlignment(
+      blockSizeByWeightInitializer, "down_proj", blockSize, "down projection");
+    if ((range->kvBegin * groupWidth) % queryAlignment != 0 ||
+        (range->kvEnd * groupWidth) % queryAlignment != 0 ||
+        range->ffnBegin % ffnAlignment != 0 ||
+        range->ffnEnd % ffnAlignment != 0) {
       throw std::invalid_argument("unaligned explicit tensor-parallel geometry");
     }
   }
@@ -3532,9 +3802,31 @@ adaptQwenTpEntryParameters(onnx::ModelProto& entry, const QwenTpRankGeometry& ge
           !node->input(5).empty())
         throw std::invalid_argument("tensor-parallel projection has an unsupported bias: " +
                                     node->name());
+      if (node->input_size() < 2 || node->input(1).empty())
+        throw std::invalid_argument(
+          "tensor-parallel projection lacks its packed weight: " + node->name());
+      const auto blockSize = geometry.blockSizeForWeight(node->input(1));
+      bool blockAttributeSeen = false;
+      bool bitsAttributeSeen = false;
       for (int a = 0; a < node->attribute_size(); ++a) {
         auto* attr = node->mutable_attribute(a);
         if (!attr->has_i()) continue;
+        if (attr->name() == "block_size") {
+          if (attr->i() <= 0 ||
+              static_cast<std::uint64_t>(attr->i()) != blockSize)
+            throw std::invalid_argument(
+              "tensor-parallel projection block size disagrees with the plan: " +
+              node->name());
+          blockAttributeSeen = true;
+          continue;
+        }
+        if (attr->name() == "bits") {
+          if (attr->i() != static_cast<std::int64_t>(QWEN_INT4_BITS))
+            throw std::invalid_argument(
+              "tensor-parallel projection is not weight-only INT4: " + node->name());
+          bitsAttributeSeen = true;
+          continue;
+        }
         if (attr->name() == "N" && outputSharded) {
           if (range) {
             const auto& name = node->name();
@@ -3565,6 +3857,17 @@ adaptQwenTpEntryParameters(onnx::ModelProto& entry, const QwenTpRankGeometry& ge
           ++changes;
         }
       }
+      if (!blockAttributeSeen || !bitsAttributeSeen)
+        throw std::invalid_argument(
+          "tensor-parallel projection lacks block_size or bits: " + node->name());
+      // Both the source and the narrowed K must remain whole blocks of this
+      // projection's own width. An output-channel slice keeps the source K.
+      for (const auto& attr : node->attribute())
+        if (attr.name() == "K" &&
+            (attr.i() <= 0 ||
+             static_cast<std::uint64_t>(attr.i()) % blockSize != 0))
+          throw std::invalid_argument(
+            "tensor-parallel projection K is not block aligned: " + node->name());
     }
     else if (node->op_type() == "GroupQueryAttention") {
       for (int a = 0; a < node->attribute_size(); ++a) {
@@ -4032,19 +4335,25 @@ verifyExplicitShardEntry(const std::filesystem::path& root, const onnx::GraphPro
       slice.axis == QwenSliceAxis::InputChannels ? geometry.hidden :
       !attention ? geometry.ffn :
       slice.name.find(".q_proj.") != std::string::npos ? geometry.queryWidth : geometry.kvWidth;
-    const auto bytes = packedInt4Bytes(n, k);
-    const auto scalesCount = bytes / QWEN_INT4_BLOB_BYTES;
+    const auto blockSize = geometry.blockSizeForWeight(weightName);
+    if (slice.blockSize != blockSize)
+      throw std::invalid_argument(
+        "tensor shard slice block size disagrees with the admitted geometry: " + slice.name);
+    const auto blobBytes = qwenInt4BlobBytes(blockSize);
+    const auto bytes = packedInt4Bytes(n, k, blockSize);
+    const auto scalesCount = bytes / blobBytes;
     const auto& node = *projections.at(weightName);
     const auto& weight = *tensors.at(weightName);
     const auto& scales = *tensors.at(scaleName);
     requireShardOpAttribute(node, "K", k);
     requireShardOpAttribute(node, "N", n);
     requireShardOpAttribute(node, "bits", QWEN_INT4_BITS);
-    requireShardOpAttribute(node, "block_size", QWEN_INT4_BLOCK_SIZE);
+    requireShardOpAttribute(node, "block_size", blockSize);
     if (weight.data_type() != onnx::TensorProto::UINT8 || weight.dims_size() != 3 ||
         weight.dims(0) != static_cast<std::int64_t>(n) ||
-        weight.dims(1) != static_cast<std::int64_t>(k / QWEN_INT4_BLOCK_SIZE) ||
-        weight.dims(2) != QWEN_INT4_BLOB_BYTES || !isQwenFloatingType(scales.data_type()) ||
+        weight.dims(1) != static_cast<std::int64_t>(k / blockSize) ||
+        weight.dims(2) != static_cast<std::int64_t>(blobBytes) ||
+        !isQwenFloatingType(scales.data_type()) ||
         scales.dims_size() != 1 || scales.dims(0) != static_cast<std::int64_t>(scalesCount))
       throw std::invalid_argument("invalid packed tensor shard shape: " + slice.name);
     validateShardTensorStorage(root, weight, bytes);
@@ -4062,9 +4371,6 @@ applyQwenTpRankSlices(onnx::ModelProto& entry,
                         std::uint64_t offset, std::uint64_t length)>& readExternal)
 {
   if (layerSlices == nullptr) return 0;
-  if (!readExternal) {
-    throw std::invalid_argument("tensor-parallel slicing needs a sidecar reader");
-  }
   auto* graph = entry.mutable_graph();
   if (graph->initializer_size() == 0) return 0;
 
@@ -4092,7 +4398,14 @@ applyQwenTpRankSlices(onnx::ModelProto& entry,
       continue;
     }
     auto* scales = findByName(scaleName);
-    // Packed layout is [N, K/block, blob]; the dims are the authority on N and K.
+    // Packed layout is [N, K/block, blob]; the dims are the authority on N and K,
+    // while the plan's slice carries the block width the graph declared.
+    const auto blockSize = slice.blockSize;
+    if (!isSupportedQwenInt4BlockSize(blockSize)) {
+      throw std::runtime_error(
+        "tensor-parallel slice has an unsupported INT4 block size: " + weightName);
+    }
+    const auto blobBytes = qwenInt4BlobBytes(blockSize);
     if (weight->dims_size() < 1 || weight->dims_size() > 3) {
       throw std::runtime_error(
         "tensor-parallel weight has an unexpected rank: " + weightName);
@@ -4100,8 +4413,13 @@ applyQwenTpRankSlices(onnx::ModelProto& entry,
     const auto n = static_cast<std::uint64_t>(weight->dims(0));
     const auto blocks = weight->dims_size() >= 2
       ? static_cast<std::uint64_t>(weight->dims(1)) : 0;
-    const auto k = blocks * QWEN_INT4_BLOCK_SIZE;
-    if (k == 0 || packedInt4Bytes(n, k) !=
+    if (weight->dims_size() == 3 &&
+        weight->dims(2) != static_cast<std::int64_t>(blobBytes)) {
+      throw std::runtime_error(
+        "tensor-parallel weight blob stride disagrees with its block size: " + weightName);
+    }
+    const auto k = blocks * blockSize;
+    if (k == 0 || packedInt4Bytes(n, k, blockSize) !=
         static_cast<std::uint64_t>(weight->raw_data().size()) &&
         weight->data_location() == onnx::TensorProto::DEFAULT) {
       // Inline weights are validated by size; external ones by dims alone.
@@ -4120,8 +4438,8 @@ applyQwenTpRankSlices(onnx::ModelProto& entry,
     if (slice.axis == QwenSliceAxis::OutputChannels) {
       // Contiguous rows: keep the sidecar, narrow the window. This is the case
       // that keeps a rank from loading its peer's weight rows at all.
-      const auto blocksPerRow = k / QWEN_INT4_BLOCK_SIZE;
-      const auto rowBytes = blocksPerRow * QWEN_INT4_BLOB_BYTES;
+      const auto blocksPerRow = k / blockSize;
+      const auto rowBytes = blocksPerRow * blobBytes;
       std::uint64_t baseOffset = 0;
       std::string location;
       for (const auto& kv : weight->external_data()) {
@@ -4151,7 +4469,7 @@ applyQwenTpRankSlices(onnx::ModelProto& entry,
       else {
         const auto sliced = slicePackedInt4(
           std::vector<std::uint8_t>(weight->raw_data().begin(), weight->raw_data().end()),
-          n, k, slice.axis, slice.begin, slice.end);
+          n, k, slice.axis, slice.begin, slice.end, blockSize);
         weight->set_raw_data(sliced.data(), sliced.size());
         weight->set_dims(0, static_cast<std::int64_t>(slice.end - slice.begin));
         referenced += sliced.size();
@@ -4162,13 +4480,15 @@ applyQwenTpRankSlices(onnx::ModelProto& entry,
       // result. Only this entry's own weight is materialized.
       std::vector<std::uint8_t> source;
       if (weight->data_location() == onnx::TensorProto::EXTERNAL) {
+        if (!readExternal)
+          throw std::invalid_argument("tensor-parallel slicing needs a sidecar reader");
         std::uint64_t baseOffset = 0;
         std::uint64_t length = 0;
         for (const auto& kv : weight->external_data()) {
           if (kv.key() == "offset") baseOffset = std::stoull(kv.value());
           if (kv.key() == "length") length = std::stoull(kv.value());
         }
-        if (length != packedInt4Bytes(n, k)) {
+        if (length != packedInt4Bytes(n, k, blockSize)) {
           throw std::runtime_error(
             "tensor-parallel external weight length disagrees with its dims: " +
             weightName);
@@ -4178,14 +4498,18 @@ applyQwenTpRankSlices(onnx::ModelProto& entry,
       else {
         source.assign(weight->raw_data().begin(), weight->raw_data().end());
       }
+      if (slice.begin % blockSize != 0 || slice.end % blockSize != 0) {
+        throw std::runtime_error(
+          "tensor-parallel K slice is not block aligned: " + weightName);
+      }
       const auto sliced = slicePackedInt4(source, n, k, slice.axis,
-                                          slice.begin, slice.end);
+                                          slice.begin, slice.end, blockSize);
       weight->set_data_location(onnx::TensorProto::DEFAULT);
       weight->clear_external_data();
       weight->set_raw_data(sliced.data(), sliced.size());
       weight->set_dims(0, static_cast<std::int64_t>(n));
       weight->set_dims(1, static_cast<std::int64_t>(
-        (slice.end - slice.begin) / QWEN_INT4_BLOCK_SIZE));
+        (slice.end - slice.begin) / blockSize));
       referenced += sliced.size();
     }
 
@@ -4196,6 +4520,8 @@ applyQwenTpRankSlices(onnx::ModelProto& entry,
       const auto width = tensorElementByteSize(onnxTensorWireType(scales->data_type()).value());
       std::vector<std::uint8_t> scaleBytes;
       if (scales->data_location() == onnx::TensorProto::EXTERNAL) {
+        if (!readExternal)
+          throw std::invalid_argument("tensor-parallel slicing needs a sidecar reader");
         std::uint64_t baseOffset = 0;
         std::uint64_t length = 0;
         for (const auto& kv : scales->external_data()) {
@@ -4208,17 +4534,20 @@ applyQwenTpRankSlices(onnx::ModelProto& entry,
         scaleBytes.assign(scales->raw_data().begin(), scales->raw_data().end());
       }
       const auto slicedScales = sliceInt4Scales(scaleBytes, n, k, slice.axis,
-                                                slice.begin, slice.end, width);
+                                                slice.begin, slice.end, width, blockSize);
       scales->set_data_location(onnx::TensorProto::DEFAULT);
       scales->clear_external_data();
       scales->set_raw_data(slicedScales.data(), slicedScales.size());
-      if (slice.axis == QwenSliceAxis::OutputChannels) {
-        scales->set_dims(0, static_cast<std::int64_t>(
-          (slice.end - slice.begin) * (k / QWEN_INT4_BLOCK_SIZE)));
+      const auto slicedRows = slice.axis == QwenSliceAxis::OutputChannels
+        ? slice.end - slice.begin : n;
+      const auto slicedBlocks = slice.axis == QwenSliceAxis::InputChannels
+        ? (slice.end - slice.begin) / blockSize : k / blockSize;
+      if (scales->dims_size() == 2) {
+        scales->set_dims(0, static_cast<std::int64_t>(slicedRows));
+        scales->set_dims(1, static_cast<std::int64_t>(slicedBlocks));
       }
       else {
-        scales->set_dims(0, static_cast<std::int64_t>(
-          n * ((slice.end - slice.begin) / QWEN_INT4_BLOCK_SIZE)));
+        scales->set_dims(0, static_cast<std::int64_t>(slicedRows * slicedBlocks));
       }
       referenced += slicedScales.size();
     }
@@ -4418,6 +4747,8 @@ configureQwenTpRankSpec(NativeModelRunnerSpec& spec, std::uint64_t layers,
     shards.geometry.kvWidth = shape.kvWidth();
     shards.geometry.hidden = shape.hidden;
     shards.geometry.ffn = shape.ffn;
+    shards.geometry.blockSize = shape.blockSize;
+    shards.geometry.blockSizeByWeightInitializer = shape.blockSizeByWeightInitializer;
     if (!tensorShardV1.empty()) {
       const auto shard = parseNativeTensorShardV1(tensorShardV1);
       const auto& axes = shard.at("axes");
@@ -4869,20 +5200,23 @@ bindQwenTpEntrySlots(const onnx::ModelProto& model, QwenTpEntryContract& contrac
     // normalization's own output as well. Only the projection is a plan slot; binding both
     // would give two graph tensors the same slot id and the step validator rejects that as
     // ambiguous, so the extra one is recorded as unbound rather than guessed at.
-    bool logitsBound = false;
+    const auto declaredLogits = std::find_if(graph.output().begin(), graph.output().end(),
+      [] (const auto& output) { return output.name() == "logits"; });
+    bool logitsBound = declaredLogits != graph.output().end();
+    if (logitsBound)
+      contract.outputSlotByGraphName[declaredLogits->name()] = "logits";
     for (const auto& output : graph.output()) {
       if (isStateTensorName(output.name())) {
         contract.stateOutputGraphNames.push_back(output.name());
         continue;
       }
-      // The projection is the one declared with the vocabulary width, which is the only
-      // output that wide.
+      // Preserve the width-based convention for legacy graphs without a named logits port.
       const auto& type = output.type().tensor_type();
       const bool vocabularyWide = type.has_shape() && type.shape().dim_size() >= 2 &&
         type.shape().dim(type.shape().dim_size() - 1).has_dim_value() &&
         static_cast<std::uint64_t>(
           type.shape().dim(type.shape().dim_size() - 1).dim_value()) > 4096;
-      if (!logitsBound && (vocabularyWide || output.name() == "logits")) {
+      if (!logitsBound && vocabularyWide) {
         contract.outputSlotByGraphName[output.name()] = "logits";
         logitsBound = true;
       }
@@ -5329,10 +5663,14 @@ assembleFullKProjection(const std::filesystem::path& root, onnx::ModelProto& mod
   const auto base = weight.substr(0, weight.size() - 3);
   if (projection.input(2) != base + "_scales" || graph.initializer_size() != 2)
     throw std::invalid_argument("full-K projection contains unexpected weight operands");
-  const auto packedBytes = packedInt4Bytes(geometry.hidden, fullK);
+  const auto blockSize = geometry.blockSizeForWeight(weight);
+  if (linear.blockSize != static_cast<std::int64_t>(blockSize))
+    throw std::invalid_argument("full-K projection block width differs from the admitted weight");
+  const auto packedBytes = packedInt4Bytes(geometry.hidden, fullK, blockSize);
+  const auto blobBytes = qwenInt4BlobBytes(blockSize);
   for (const auto& tensor : graph.initializer()) {
     const auto bytes = tensor.name() == weight ? packedBytes :
-      packedBytes / QWEN_INT4_BLOB_BYTES * sizeof(float);
+      packedBytes / blobBytes * tensorElementByteSize(onnxTensorWireType(tensor.data_type()).value());
     validateShardTensorStorage(root, tensor, bytes);
   }
   if (!shards.readExternal &&
@@ -5343,7 +5681,8 @@ assembleFullKProjection(const std::filesystem::path& root, onnx::ModelProto& mod
   const auto begin = shards.localProjectionOutput ? 0 : own.kvBegin * hiddenPerGroup;
   const auto end = shards.localProjectionOutput ? geometry.hidden : own.kvEnd * hiddenPerGroup;
   const QwenRankLayerSlices slices{entry.layer,
-    {{base, QwenSliceAxis::OutputChannels, begin, end, fullK, end - begin}}};
+    {{base, QwenSliceAxis::OutputChannels, begin, end, fullK, end - begin,
+      blockSize}}};
   (void)applyQwenTpRankSlices(model, &slices, shards.readExternal);
   for (auto& attr : *projection.mutable_attribute())
     if (attr.name() == "N") attr.set_i(static_cast<std::int64_t>(end - begin));

@@ -97,6 +97,7 @@ def build(bld):
                             '../NDNSF-DistributedInference/cpp/ndnsf-di/NativeInferenceClient.cpp',
                             '../NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.cpp',
                             '../NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderHandler.cpp',
+                            '../NDNSF-DistributedInference/cpp/adapters/yolo/NativeYoloMergeRunner.cpp',
                             '../NDNSF-DistributedInference/cpp/ndnsf-di/native-automatic-shape-seed.cpp',
                             '../NDNSF-DistributedInference/cpp/adapters/onnx/prepared-onnx-metadata.cpp',
                             '../NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.cpp',

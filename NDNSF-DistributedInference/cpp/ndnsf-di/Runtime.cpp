@@ -340,23 +340,38 @@ PreparationSpec preparationSpec(const FrozenConfig& frozen, const std::string& k
         const auto catalog = nativeParseJson(current.catalogConfigurationJson);
         const auto& source = catalog.at("source");
         const auto sourceFile = requiredString(source, "file");
-        NativeCanonicalSource result;
         const auto modelPath = (current.baseDirectory / sourceFile).lexically_normal();
+        NativeAssemblyControl control{
+          deadline,
+          [deadline, cancelled = current.cancelled] {
+            if (cancelled && cancelled())
+              throw DiError("PREPARATION_CANCELLED", "local", "preparation",
+                            "preparation cancelled while opening initializer");
+            if (std::chrono::steady_clock::now() >= deadline)
+              throw DiError("PREPARATION_TIMEOUT", "local", "preparation",
+                            "preparation deadline expired while opening initializer");
+          },
+          current.maxSourceBytes, current.maxAssembledBytes};
+        if (source.contains("initializer_files")) {
+          if (source.contains("initializer_file") || catalog.at("splitter").at("kind") != "AUTOMATIC")
+            throw std::invalid_argument("automatic external initializer configuration is inconsistent");
+          try {
+            auto opened = openAutomaticOnnxSource(modelPath, control);
+            if (opened.externalFiles.empty() ||
+                automaticOnnxExternalFilesJson(opened.externalFiles) != source.at("initializer_files"))
+              throw std::invalid_argument("automatic external initializer inventory differs from catalog");
+            return std::move(opened.source);
+          }
+          catch (...) {
+            control.requireActive();
+            throw;
+          }
+        }
+        NativeCanonicalSource result;
         result.modelBytes = readOperatorBytes(modelPath, current.maxSourceBytes);
         if (source.contains("initializer_file")) {
           const auto initializerFile = requiredString(source, "initializer_file");
           const auto initializerPath = (current.baseDirectory / initializerFile).lexically_normal();
-          NativeAssemblyControl control{
-            deadline,
-            [deadline, cancelled = current.cancelled] {
-              if (cancelled && cancelled())
-                throw DiError("PREPARATION_CANCELLED", "local", "preparation",
-                              "preparation cancelled while opening initializer");
-              if (std::chrono::steady_clock::now() >= deadline)
-                throw DiError("PREPARATION_TIMEOUT", "local", "preparation",
-                              "preparation deadline expired while opening initializer");
-            },
-            current.maxSourceBytes, current.maxAssembledBytes};
           try {
             control.requireActive();
             const auto bytes = source.contains("initializer_bytes")
@@ -2532,37 +2547,38 @@ User::prepareOnnx(const std::filesystem::path& source, const PrepareOptions& opt
                     "Runtime closed during prepareOnnx inspection");
   }, maxSource, maxAssembled};
   const auto model = inspectAutomaticOnnxModel({source}, control);
+  const auto& materialDigest = model.opened.externalFiles.empty()
+    ? model.opened.modelDigest : model.opened.sourceDigest;
   AutomaticOnnxCatalogSpec catalogSpec;
   catalogSpec.sourceFile = source.string();
-  catalogSpec.dataName = "/NDNSF/DI/ONNX/" + model.opened.modelDigest.substr(7, 16);
+  catalogSpec.dataName = "/NDNSF/DI/ONNX/" + materialDigest.substr(7, 16);
   catalogSpec.modelManifestDigest = nativePlanningDigest(
-    "automatic-onnx-manifest:" + model.opened.modelDigest);
+    "automatic-onnx-manifest:" + materialDigest);
   catalogSpec.artifactProfileDigest = nativePlanningDigest("automatic-onnx-profile:v1");
   const auto normalizationRevision = onnxInitializerNormalizationRevision(
     model.opened.source, control);
   catalogSpec.assemblerDescriptorDigest = normalizationRevision == 2
     ? "sha256:5291ee00f425c59605f72e26c9b27a73aca43b976421218515fc1a38085c7a89"
     : nativePlanningDigest("automatic-onnx-assembler:v1");
-  if (!model.opened.externalFiles.empty()) {
-    if (model.opened.externalFiles.size() != 1 ||
-        model.opened.source.externalFileRanges.size() != 1)
-      throw DiError("ONNX_EXTERNAL_UNSUPPORTED", "local", "preparation",
-                    "prepareOnnx accepts one external initializer object");
+  if (model.opened.externalFiles.size() == 1 &&
+      model.opened.externalFiles.front().location.find('/') == std::string::npos) {
     const auto& external = model.opened.externalFiles.front();
     const auto initializerPath =
       (source.parent_path() / external.location).lexically_normal();
     catalogSpec.initializerFile = initializerPath.string();
-    catalogSpec.initializerDigest =
-      nativeCanonicalInitializerDigest(model.opened.source, control);
+    catalogSpec.initializerDigest = nativeCanonicalInitializerDigest(model.opened.source, control);
   }
   catalogSpec.maxSourceBytes = maxSource;
   catalogSpec.maxAssembledBytes = maxAssembled;
+  const auto& templateCatalog = templateRoot.at("catalog");
+  catalogSpec.maxNodes = templateCatalog.at("recipe").value("max_nodes", catalogSpec.maxNodes);
+  catalogSpec.maxPayloadBytes = templateCatalog.value("max_payload_bytes", catalogSpec.maxPayloadBytes);
   auto derived = templateFrozen;
-  auto root = nativeParseJson(derived.canonicalJson);
+  auto root = templateRoot;
   root["catalog"] = automaticOnnxCatalogJson(model, catalogSpec, control);
   derived.canonicalJson = nativeCanonicalJson(root);
   derived.configurationDigest = nativePlanningDigest(derived.canonicalJson);
-  const auto key = "onnx-" + model.opened.modelDigest.substr(7, 16);
+  const auto key = "onnx-" + materialDigest.substr(7, 16);
   const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
     deadline - std::chrono::steady_clock::now());
   if (remaining.count() <= 0)

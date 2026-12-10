@@ -1,4 +1,6 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
+
+#include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-catalog.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/native-onnx-rank-transfers.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeSourcePartitionStrategy.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
@@ -279,7 +281,7 @@ buildNativeSourceBlockEntries(NativeSourcePartitionProfile& profile,
       const auto heads = static_cast<std::uint64_t>(geometry[2]);
       const auto width = static_cast<std::uint64_t>(geometry[3]);
       const auto split = nativeConvInputChannelRanges(heads, 2).front().second;
-      if (oDims.packed && split * width % NativeOnnxLinearProjection::BLOCK != 0)
+      if (oDims.packed && split * width % oDims.blockSize != 0)
         throw std::invalid_argument("source attention output rank splits a packed K block");
       const auto bind = [&] (NativeSourceBlockEntry& window, const char* kind) -> auto& {
         auto& transform = window.recipe.transform;
@@ -1157,7 +1159,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
               window.inputShape.back() != upShape.k || window.outputShape.back() != downShape.n ||
               (!pair.bias.empty() && floatShape(pair.bias) != std::vector<std::int64_t>{upShape.n}))
             throw std::invalid_argument("paired FFN source shapes do not contract");
-          if (downShape.packed && upShape.n % (2 * NativeOnnxLinearProjection::BLOCK) != 0)
+          if (downShape.packed && upShape.n % (2 * downShape.blockSize) != 0)
             throw std::invalid_argument("paired FFN rank boundary splits a packed K block");
           for (const auto& [name, owner] :
                {std::make_pair(pair.weight, start), std::make_pair(pair.downWeight, finish),
@@ -1357,28 +1359,32 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     detail::logNativeWorkPhase(preparationId, "catalog-deepseek-layout", graphWork);
   }
   else {
-    if (referenceOnly || source.externalFileRanges.size() > 1)
+    if (referenceOnly)
       throw std::invalid_argument("DI_NATIVE_PREPARATION_AUTOMATIC_SOURCE_UNSUPPORTED");
     const auto initializerFile = sourceConfig.value("initializer_file", std::string{});
     OpenedAutomaticOnnxSource opened;
     opened.source = source;
     opened.modelDigest = nativePlanningDigest(opened.source.modelBytes.data(),
                                               opened.source.modelBytes.size());
-    if (source.initializerBytes || source.initializerRangeSource) {
-      // One external object is supported; its location comes from the pinned
-      // catalog entry and its identity was already checked by the load above.
+    if (sourceConfig.contains("initializer_files") || source.externalFileRanges.size() > 1) {
+      if (!initializerFile.empty() || !sourceConfig.contains("initializer_files") ||
+          source.externalFileRanges.empty())
+        throw std::invalid_argument("automatic external initializer configuration is inconsistent");
+      opened.externalFiles = automaticOnnxExternalInventory(source, control);
+      if (automaticOnnxExternalFilesJson(opened.externalFiles) != sourceConfig.at("initializer_files"))
+        throw std::invalid_argument("automatic external initializer inventory differs from catalog");
+    }
+    else if (source.initializerBytes || source.initializerRangeSource) {
       if (initializerFile.empty() || entry.model.canonicalInitializerObjectDigest.empty() ||
           entry.model.canonicalInitializerBytes == 0)
         throw std::invalid_argument("automatic external initializer identity is incomplete");
-      // The catalog's initializer_file is the on-disk path; the source
-      // inventory keeps the model's external location, which is the file name
-      // for maintained exports (a single external object is accepted here).
+      // Preserve the legacy pinned single-sidecar identity.
       opened.externalFiles.push_back(AutomaticOnnxSourceFile{
         std::filesystem::path(initializerFile).filename().string(),
         entry.model.canonicalInitializerBytes,
         entry.model.canonicalInitializerObjectDigest});
     }
-    else if (!initializerFile.empty())
+    else if (!initializerFile.empty() || !source.externalFileRanges.empty())
       throw std::invalid_argument("pinned automatic initializer object is missing");
     opened.sourceDigest = automaticOnnxSourceDigest(opened.modelDigest,
                                                     opened.externalFiles, control);
@@ -1462,24 +1468,24 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       }
     }
   }
-  std::optional<qwen::QwenTpShape> hybridColdShape;
-  if (sourceBoundTensorPlan && !source.modelBytes.empty()) {
-    // Preserve full byte-based operator/quantization admission before releasing the bytes.
-    // Only the small geometry survives the move; port descriptions use inspected facts.
-    hybridColdShape = qwen::deriveQwenTpShape(source.modelBytes,
-      split.at("layer_ranges").back().at(1).get<std::uint64_t>());
+  std::optional<qwen::QwenTpShape> tensorShape;
+  if (route == CatalogRoute::QWEN &&
+      std::any_of(split.at("tensor_degrees").begin(), split.at("tensor_degrees").end(),
+                  [] (const auto& degree) { return degree.template get<std::uint64_t>() > 1; })) {
+    const auto& ranges = split.at("layer_ranges");
+    const auto& last = sourceBoundTensorPlan ? ranges.back() : ranges.front();
+    const auto layers = last.at(1).get<std::uint64_t>();
+    if (!source.modelBytes.empty()) {
+      tensorShape = qwen::deriveQwenTpShape(source.modelBytes, layers);
+    }
+    else {
+      if (!entry.sourceGraphInspection)
+        throw std::invalid_argument("Qwen tensor planning requires inspected graph facts");
+      const auto& facts = *entry.sourceGraphInspection;
+      tensorShape = qwen::deriveQwenTpShapeFromGraphMetadata(
+        facts.graphMetadataJson, layers, facts.initializerConsumers);
+    }
   }
-  // Hybrid cold/restore planning consumes the same inspected facts, without retaining
-  // another model-sized byte copy after the source moves into the preparation catalog.
-  const std::vector<std::uint8_t> planningGraphBytes =
-    route == CatalogRoute::QWEN && !sourceBoundTensorPlan ? source.modelBytes :
-      std::vector<std::uint8_t>{};
-  // The same holds for the recorded graph facts: the sharded branch runs after the entry
-  // has moved into the preparation catalog, so a reference-only restore could not reach
-  // them there.
-  const std::string planningGraphMetadata =
-    entry.sourceGraphInspection ? entry.sourceGraphInspection->graphMetadataJson
-                                : std::string{};
   const auto planningGraphInspection = sourceBoundTensorPlan
     ? entry.sourceGraphInspection : std::optional<NativeOnnxGraphInspection>{};
   const bool shareLegacyQwenEmbedding = route == CatalogRoute::QWEN && !sourceBoundTensorPlan &&
@@ -1542,44 +1548,28 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   // The stage list still describes the topology, but each stage's ranks are separate
   // units with their own plan, so the candidate is built from the projection instead of
   // from the splitter's per-stage enumeration.
-  if (route == CatalogRoute::QWEN &&
-      std::any_of(split.at("tensor_degrees").begin(), split.at("tensor_degrees").end(),
-                  [] (const auto& degree) {
-                    return degree.template get<std::uint64_t>() > 1;
-                  })) {
+  if (tensorShape) {
     // Existing single-stage catalogs retain the V1 projection. Explicit rank weights
     // use the source-bound V2 plan, even when the catalog declares one stage.
     const auto& degrees = split.at("tensor_degrees");
-    const auto& layerRanges = split.at("layer_ranges");
     const auto& stageRoles = split.at("roles");
     if (sourceBoundTensorPlan) {
-      const auto totalLayers = layerRanges.back().at(1).get<std::uint64_t>();
-      const auto hybridShape = hybridColdShape ? *hybridColdShape
-        : qwen::deriveQwenTpShapeFromGraphMetadata(planningGraphMetadata, totalLayers);
       if (!planningGraphInspection)
         throw std::invalid_argument("hybrid Qwen catalog requires inspected source port facts");
       const qwen::QwenTpSourceRegionPort region = [&] (const auto& nodes, const auto& outputs) {
         return result.preparation->sourceRegion(result.model, nodes, outputs, planningControl);
       };
       auto [candidate, unitStages] = transformerStrategy->lowerSourceHybrid(
-        result.model.descriptor, result.model.graph, hybridShape, resourceProfiles,
+        result.model.descriptor, result.model.graph, *tensorShape, resourceProfiles,
         *planningGraphInspection, region, result.stateMapping, extensionControl, rankWeights,
         projection);
       projectedCandidate = std::move(candidate);
       sourceRoleByUnit = std::move(unitStages);
     }
     else {
-    const auto layers = layerRanges.at(0).at(1).get<std::uint64_t>();
     const auto degree = degrees.at(0).get<std::uint64_t>();
     const auto stageRole = stageRoles.at(0).get<std::string>();
-    // A complete preparation-cache hit restores bounded graph facts instead of the
-    // serialized graph, so the byte-based derivation has nothing to parse there. The
-    // recorded metadata carries the same facts -- attention attributes, projection widths
-    // and the embedding table -- and deriving from those is what the tensor-parallel
-    // contract asks for: read recorded facts instead of guessing dimensions.
-    const auto shape = planningGraphBytes.empty()
-      ? qwen::deriveQwenTpShapeFromGraphMetadata(planningGraphMetadata, layers)
-      : qwen::deriveQwenTpShape(planningGraphBytes, layers);
+    const auto& shape = *tensorShape;
 
     const auto ranked = rankArtifacts.find(stageRole);
     if (ranked == rankArtifacts.end() || ranked->second.size() != degree) {
@@ -1604,7 +1594,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       unit.rank = rank;
       // Every unit covers every layer: a shard is a weight slice, not a layer slice.
       unit.layerBegin = 0;
-      unit.layerEnd = layers;
+      unit.layerEnd = shape.layers;
       artifactByUnit[unit.roleId] = ranked->second.at(rank);
       requirementByUnit[unit.roleId] = profile->second;
       sourceRoleByUnit.emplace(unit.roleId, stageRole);

@@ -247,6 +247,38 @@ private:
   std::uint64_t m_size = 0;
 };
 
+class ExternalFileRangeView final : public NativeCanonicalByteRangeSource
+{
+public:
+  ExternalFileRangeView(std::shared_ptr<const NativeCanonicalByteRangeSource> source,
+                        std::uint64_t offset, std::uint64_t bytes)
+    : m_source(std::move(source))
+    , m_offset(offset)
+    , m_bytes(bytes)
+  {
+  }
+
+  std::uint64_t
+  size() const noexcept override
+  {
+    return m_bytes;
+  }
+
+  std::vector<std::uint8_t>
+  read(std::uint64_t offset, std::uint64_t length) const override
+  {
+    if (!m_source || offset > m_bytes || length > m_bytes - offset ||
+        length > NativeCanonicalMaterialBundleMaxBytes)
+      failSource("INVENTORY");
+    return m_source->read(m_offset + offset, length);
+  }
+
+private:
+  std::shared_ptr<const NativeCanonicalByteRangeSource> m_source;
+  std::uint64_t m_offset;
+  std::uint64_t m_bytes;
+};
+
 std::string
 fileDigest(const std::shared_ptr<SourceFile>& file, const NativeAssemblyControl& control)
 {
@@ -338,6 +370,39 @@ openAutomaticOnnxSource(const std::filesystem::path& modelFile,
     result.source.initializerRangeSource = std::make_shared<FileRanges>(std::move(files));
   }
   result.sourceDigest = automaticOnnxSourceDigest(result.modelDigest, result.externalFiles, control);
+  requireActive(control);
+  return result;
+}
+
+std::vector<AutomaticOnnxSourceFile>
+automaticOnnxExternalInventory(const NativeCanonicalSource& source,
+                               const NativeAssemblyControl& control)
+{
+  requireActive(control);
+  if (source.externalFileRanges.empty()) return {};
+  if (!source.initializerRangeSource || source.initializerBytes ||
+      source.externalFileRanges.size() > NATIVE_ONNX_MAX_EXTERNAL_FILES)
+    failSource("INVENTORY");
+  const auto total = nativeCanonicalInitializerByteSize(source);
+  std::vector<AutomaticOnnxSourceFile> result;
+  result.reserve(source.externalFileRanges.size());
+  std::uint64_t offset = 0;
+  for (const auto& [location, range] : source.externalFileRanges) {
+    requireActive(control);
+    // The location is a graph-declared relative path, never an on-disk path.
+    components(location, false);
+    if (range.offset != offset || range.bytes == 0 ||
+        range.bytes > total - offset)
+      failSource("INVENTORY");
+    NativeCanonicalSource view;
+    view.initializerRangeSource = std::make_shared<ExternalFileRangeView>(
+      source.initializerRangeSource, range.offset, range.bytes);
+    const auto digest = nativeCanonicalInitializerDigest(view, control);
+    if (digest.empty()) failSource("INVENTORY");
+    result.push_back({location, range.bytes, digest});
+    offset += range.bytes;
+  }
+  if (offset != total) failSource("INVENTORY");
   requireActive(control);
   return result;
 }

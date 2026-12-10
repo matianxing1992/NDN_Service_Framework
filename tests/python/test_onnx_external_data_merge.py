@@ -153,12 +153,52 @@ class ExternalDataMergeTest(unittest.TestCase):
             recipe_path.write_text(json.dumps(recipe))
             package = root / "assets"
             args = ["--recipe-file", str(recipe_path), "--asset-root", str(package), "--offline"]
-            with patch.object(prepare.shutil, "disk_usage", return_value=SimpleNamespace(free=5 << 30)):
+            with patch.object(prepare.shutil, "disk_usage", return_value=SimpleNamespace(free=1 << 20)):
                 self.assertEqual(prepare.main(args + ["--source-dir", str(source)]), 0)
             self.assertEqual(prepare.main(args), 0)
             self.assertTrue((package / "source/weights_a").samefile(source / "weights_a"))
             self.assertEqual((package / "canonical/model.onnx_data").read_bytes(),
                              (source / "weights_a").read_bytes() + (source / "weights_b").read_bytes())
+
+            inline = onnx.load(source / "source.onnx")
+            onnx.external_data_helper.convert_model_from_external_data(inline)
+            for port in (*inline.graph.input, *inline.graph.output):
+                if port.name.startswith(("past_key_values.", "present.")):
+                    port.type.tensor_type.elem_type = TensorProto.BFLOAT16
+            inline_source = source / "inline.onnx"
+            inline_source.write_bytes(inline.SerializeToString())
+            prepare.load_module(normalizer, "toy_normalizer").normalize(inline)
+            normalized = inline.SerializeToString()
+            inline_output = root / "inline-expected"
+            inline_output.mkdir()
+            export = dict(save_as_external_data=True, all_tensors_to_one_file=True,
+                          location="toy.weights", size_threshold=0, convert_attribute=False)
+            onnx.save_model(inline, inline_output / "toy.onnx", **export)
+            del recipe["externalOnnx"]
+            recipe["modelContract"]["kvDtype"] = "BFLOAT16"
+            recipe["sourceFiles"] = {"sourceModel": inline_source.name}
+            recipe["files"] = {
+                "sourceModel": commitment(inline_source, "source/inline.onnx"),
+                "license": files["license"],
+                "canonicalGraph": commitment(inline_output / "toy.onnx", "canonical/toy.onnx"),
+                "canonicalWeights": commitment(inline_output / "toy.weights", "canonical/toy.weights")
+            }
+            recipe["transforms"] = [
+                dict(tool="tools/ndnsf-di/normalize_onnx_constants.py",
+                     sha256=prepare.file_digest(normalizer), outputBytes=len(normalized),
+                     outputSha256=hashlib.sha256(normalized).hexdigest()),
+                dict(tool="onnx.save_model", **export)
+            ]
+            recipe_path.write_text(json.dumps(recipe))
+            inline_package = root / "assets-inline"
+            inline_args = ["--recipe-file", str(recipe_path), "--asset-root", str(inline_package),
+                           "--offline"]
+            with patch.object(prepare.shutil, "disk_usage", return_value=SimpleNamespace(free=1 << 20)):
+                self.assertEqual(prepare.main(inline_args + ["--source-dir", str(source)]), 0)
+            self.assertEqual(prepare.main(inline_args), 0)
+            inline_graph = onnx.load(inline_package / "canonical/toy.onnx")
+            self.assertEqual([struct.unpack("<f", t.raw_data)[0] for t in inline_graph.graph.initializer],
+                             [2., -3.])
 
 
 if __name__ == "__main__":

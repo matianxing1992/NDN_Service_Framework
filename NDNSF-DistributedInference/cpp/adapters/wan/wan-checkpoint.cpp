@@ -3,17 +3,39 @@
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/initializer-slice.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <iterator>
 #include <limits>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace ndnsf::di::wan {
 namespace {
 
 constexpr std::uint64_t PREFIX_BYTES = 8;
 constexpr std::uint64_t MAX_HEADER_BYTES = 4U << 20;
+constexpr std::uint64_t FLOAT_BYTES = 4;
+
+enum class StorageWidth
+{
+  F32,
+  F16,
+  BF16
+};
+
+/** One source tensor, with both its raw file extent and its FP32 virtual extent. */
+struct TensorExtent
+{
+  std::uint64_t rawBegin = 0;
+  std::uint64_t rawLength = 0;
+  std::uint64_t virtualBegin = 0;
+  std::uint64_t virtualEnd = 0;
+  StorageWidth storage = StorageWidth::F32;
+};
 
 std::uint64_t
 unsignedInteger(const NativeJson& value)
@@ -30,6 +52,25 @@ isShardLabel(const std::string& name)
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.";
   return !name.empty() && name != "." && name != ".." &&
          name.find_first_not_of(ALLOWED) == std::string::npos;
+}
+
+StorageWidth
+storageWidth(const NativeJson& row, const std::string& name)
+{
+  const auto dtype = row.value("dtype", NativeJson());
+  if (dtype == "F32")
+    return StorageWidth::F32;
+  if (dtype == "F16")
+    return StorageWidth::F16;
+  if (dtype == "BF16")
+    return StorageWidth::BF16;
+  throw std::invalid_argument("Wan checkpoint has an unsupported tensor dtype: " + name);
+}
+
+std::uint64_t
+sourceElementBytes(StorageWidth storage)
+{
+  return storage == StorageWidth::F32 ? FLOAT_BYTES : 2;
 }
 
 NativeJson
@@ -68,18 +109,19 @@ setExternalRange(onnx::TensorProto& tensor, const std::string& shard,
 }
 
 onnx::TensorProto
-externalTensor(const std::string& name, const std::string& shard, const NativeJson& row,
-               std::uint64_t start, std::uint64_t length)
+externalTensor(const std::string& name, const NativeJson& row,
+               StorageWidth storage, std::uint64_t rawLength, std::uint64_t& elementCount)
 {
   if (!row.is_object() || row.size() != 3 || !row.contains("shape") ||
-      row.value("dtype", NativeJson()) != "F32" || !row.at("shape").is_array() ||
-      row.at("shape").size() > 5 || name.empty() || name.find('\0') != std::string::npos)
+      !row.at("shape").is_array() || row.at("shape").size() > 5 ||
+      name.empty() || name.find('\0') != std::string::npos)
     throw std::invalid_argument("Wan checkpoint has an unsupported tensor descriptor: " + name);
 
   onnx::TensorProto tensor;
   tensor.set_name(name);
   tensor.set_data_type(onnx::TensorProto::FLOAT);
-  std::uint64_t expected = 4;
+  const auto elementBytes = sourceElementBytes(storage);
+  std::uint64_t expected = elementBytes;
   for (const auto& extent : row.at("shape")) {
     const auto dim = unsignedInteger(extent);
     if (dim == 0 || dim > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
@@ -88,11 +130,82 @@ externalTensor(const std::string& name, const std::string& shard, const NativeJs
     expected *= dim;
     tensor.add_dims(static_cast<std::int64_t>(dim));
   }
-  if (expected != length)
+  if (expected != rawLength)
     throw std::invalid_argument("Wan checkpoint tensor shape and byte length differ: " + name);
+  elementCount = expected / elementBytes;
+  if (elementCount > std::numeric_limits<std::uint64_t>::max() / FLOAT_BYTES)
+    throw std::invalid_argument("Wan checkpoint tensor extent overflows: " + name);
 
-  setExternalRange(tensor, shard, start, length);
   return tensor;
+}
+
+std::uint32_t
+halfToFloatBits(std::uint16_t value)
+{
+  const auto sign = static_cast<std::uint32_t>(value & 0x8000U) << 16;
+  const auto exponent = static_cast<std::uint32_t>((value >> 10) & 0x1FU);
+  const auto mantissa = static_cast<std::uint32_t>(value & 0x3FFU);
+  if (exponent == 0) {
+    if (mantissa == 0)
+      return sign;
+    auto normalized = mantissa;
+    std::uint32_t shift = 0;
+    while ((normalized & 0x400U) == 0) {
+      normalized <<= 1;
+      ++shift;
+    }
+    const auto biased = static_cast<std::uint32_t>(113 - shift);
+    return sign | (biased << 23) | ((normalized & 0x3FFU) << 13);
+  }
+  if (exponent == 0x1FU)
+    return sign | 0x7F800000U | (mantissa << 13);
+  return sign | ((exponent - 15 + 127) << 23) | (mantissa << 13);
+}
+
+std::uint32_t
+widenedBits(std::uint16_t value, StorageWidth storage)
+{
+  if (storage == StorageWidth::BF16)
+    return static_cast<std::uint32_t>(value) << 16;
+  return halfToFloatBits(value);
+}
+
+std::vector<std::uint8_t>
+readHalfExtent(const NativeCanonicalByteRangeSource& owner, const TensorExtent& extent,
+               std::uint64_t virtualOffset, std::uint64_t length)
+{
+  const auto relative = virtualOffset - extent.virtualBegin;
+  const auto first = relative / FLOAT_BYTES;
+  const auto inner = relative % FLOAT_BYTES;
+  const auto last = (relative + length - 1) / FLOAT_BYTES;
+  const auto count = last - first + 1;
+  if (count > std::numeric_limits<std::uint64_t>::max() / 2 ||
+      count > std::numeric_limits<std::size_t>::max() / FLOAT_BYTES)
+    throw std::out_of_range("Wan checkpoint widened range overflows");
+  const auto sourceBytes = count * 2;
+  const auto sourceOffset = extent.rawBegin + first * 2;
+  if (sourceOffset < extent.rawBegin || sourceOffset > extent.rawBegin + extent.rawLength ||
+      sourceBytes > extent.rawLength - (sourceOffset - extent.rawBegin))
+    throw std::out_of_range("Wan checkpoint widened range exceeds its tensor");
+  auto source = owner.read(sourceOffset, sourceBytes);
+  if (source.size() != sourceBytes)
+    throw std::invalid_argument("Wan checkpoint tensor read returned a short range");
+
+  std::vector<std::uint8_t> widened(static_cast<std::size_t>(length));
+  for (std::uint64_t index = 0; index < count; ++index) {
+    const auto position = static_cast<std::size_t>(index * 2);
+    const auto value = static_cast<std::uint16_t>(
+      static_cast<std::uint16_t>(source[position]) |
+      (static_cast<std::uint16_t>(source[position + 1]) << 8));
+    const auto bits = widenedBits(value, extent.storage);
+    for (std::uint64_t byte = 0; byte < FLOAT_BYTES; ++byte) {
+      const auto position = index * FLOAT_BYTES + byte;
+      if (position >= inner && position - inner < length)
+        widened[static_cast<std::size_t>(position - inner)] =
+          static_cast<std::uint8_t>(bits >> (8 * byte));
+    }
+  }
+  return widened;
 }
 
 class TensorRange final : public NativeCanonicalByteRangeSource
@@ -158,7 +271,7 @@ private:
 struct WanCheckpoint::Shard
 {
   std::shared_ptr<const NativeCanonicalByteRangeSource> owner;
-  std::map<std::uint64_t, std::uint64_t> tensorsByOffset;
+  std::vector<TensorExtent> tensors;
 };
 
 WanCheckpoint::WanCheckpoint(WanCheckpointShards shards, const std::string& indexJson)
@@ -186,6 +299,16 @@ WanCheckpoint::WanCheckpoint(WanCheckpointShards shards, const std::string& inde
       throw std::invalid_argument("Wan checkpoint shard contains no tensors");
     auto& shard = validated->try_emplace(label, Shard{source, {}}).first->second;
     const auto payloadSize = source->size() - payloadStart;
+
+    struct Pending
+    {
+      std::string name;
+      std::uint64_t rawEnd;
+      std::uint64_t elementCount;
+      StorageWidth storage;
+      onnx::TensorProto tensor;
+    };
+    std::map<std::uint64_t, Pending> pending;
     for (const auto& [name, row] : header.items()) {
       if (!weights.is_null() && (!weights.contains(name) || weights.at(name) != label))
         throw std::invalid_argument("Wan checkpoint index disagrees with tensor shard: " + name);
@@ -195,18 +318,35 @@ WanCheckpoint::WanCheckpoint(WanCheckpointShards shards, const std::string& inde
       const auto& range = row.at("data_offsets");
       const auto begin = unsignedInteger(range.at(0));
       const auto end = unsignedInteger(range.at(1));
-      if (begin >= end || end > payloadSize ||
-          !shard.tensorsByOffset.emplace(payloadStart + begin, payloadStart + end).second)
+      if (begin >= end || end > payloadSize)
         throw std::invalid_argument("Wan checkpoint tensor outside its shard: " + name);
-      auto tensor = externalTensor(name, label, row, payloadStart + begin, end - begin);
-      if (!m_parameters.emplace(name, std::move(tensor)).second)
-        throw std::invalid_argument("duplicate Wan checkpoint tensor: " + name);
+      const auto storage = storageWidth(row, name);
+      std::uint64_t elementCount = 0;
+      auto tensor = externalTensor(name, row, storage, end - begin, elementCount);
+      if (!pending.emplace(payloadStart + begin,
+          Pending{name, payloadStart + end, elementCount, storage, std::move(tensor)}).second)
+        throw std::invalid_argument("Wan checkpoint tensor outside its shard: " + name);
     }
+    shard.tensors.reserve(pending.size());
     auto next = payloadStart;
-    for (const auto& [begin, end] : shard.tensorsByOffset) {
-      if (begin != next)
+    std::uint64_t widening = 0;
+    for (auto& [rawBegin, entry] : pending) {
+      if (rawBegin != next)
         throw std::invalid_argument("Wan checkpoint tensors overlap or leave a gap");
-      next = end;
+      next = entry.rawEnd;
+      const auto virtualLength = entry.elementCount * FLOAT_BYTES;
+      if (rawBegin > std::numeric_limits<std::uint64_t>::max() - widening ||
+          rawBegin + widening > std::numeric_limits<std::uint64_t>::max() - virtualLength)
+        throw std::invalid_argument("Wan checkpoint virtual tensor range overflows: " +
+                                    entry.name);
+      const auto rawLength = entry.rawEnd - rawBegin;
+      const auto virtualBegin = rawBegin + widening;
+      setExternalRange(entry.tensor, label, virtualBegin, virtualLength);
+      shard.tensors.push_back({rawBegin, rawLength, virtualBegin, virtualBegin + virtualLength,
+                               entry.storage});
+      widening += virtualLength - rawLength;
+      if (!m_parameters.emplace(entry.name, std::move(entry.tensor)).second)
+        throw std::invalid_argument("duplicate Wan checkpoint tensor: " + entry.name);
     }
     if (next != source->size() ||
         payloadSize > std::numeric_limits<std::uint64_t>::max() - totalBytes)
@@ -227,17 +367,24 @@ WanCheckpoint::reader() const
     const auto shard = shards->find(label);
     if (shard == shards->end())
       throw std::invalid_argument("Wan checkpoint reader received an unknown shard");
-    const auto& offsets = shard->second.tensorsByOffset;
-    auto range = offsets.upper_bound(offset);
-    if (range == offsets.begin())
+    const auto& tensors = shard->second.tensors;
+    auto range = std::upper_bound(tensors.begin(), tensors.end(), offset,
+      [] (std::uint64_t value, const TensorExtent& extent) {
+        return value < extent.virtualBegin;
+      });
+    if (range == tensors.begin())
       throw std::out_of_range("Wan checkpoint reader received a header offset");
     --range;
-    if (length == 0 || offset >= range->second || length > range->second - offset)
+    if (length == 0 || offset >= range->virtualEnd || length > range->virtualEnd - offset)
       throw std::out_of_range("Wan checkpoint read crosses its tensor range");
-    auto result = shard->second.owner->read(offset, length);
-    if (result.size() != length)
-      throw std::invalid_argument("Wan checkpoint tensor read returned a short range");
-    return result;
+    if (range->storage == StorageWidth::F32) {
+      const auto rawOffset = range->rawBegin + (offset - range->virtualBegin);
+      auto result = shard->second.owner->read(rawOffset, length);
+      if (result.size() != length)
+        throw std::invalid_argument("Wan checkpoint tensor read returned a short range");
+      return result;
+    }
+    return readHalfExtent(*shard->second.owner, *range, offset, length);
   };
 }
 
