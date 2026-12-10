@@ -4536,4 +4536,28 @@ BOOST_AUTO_TEST_CASE(CandidateComparisonPrefersLowestCompleteEstimate)
   BOOST_CHECK_EQUAL(*chooseNativePlanningCandidate(unmeasured), 0U);
 }
 
+BOOST_AUTO_TEST_CASE(CandidateCostComesOnlyFromADeterminedScore)
+{
+  using ndnsf::di::nativeCandidateCostFromDecision;
+  const auto determined = NativeJson{
+    {"status", "DETERMINED"}, {"score_ms", 41.5}};
+  const auto measured = nativeCandidateCostFromDecision(determined);
+  BOOST_CHECK(measured.complete);
+  BOOST_REQUIRE(measured.scoreMs.has_value());
+  BOOST_CHECK_CLOSE(*measured.scoreMs, 41.5, 1e-9);
+
+  // A fallback decision is not comparable even when it carries a number.
+  const auto fallback = nativeCandidateCostFromDecision(NativeJson{
+    {"status", "FALLBACK"}, {"score_ms", 3.0}});
+  BOOST_CHECK(!fallback.complete);
+  BOOST_CHECK(!fallback.scoreMs.has_value());
+
+  // A determined decision without a numeric estimate stays unknown.
+  BOOST_CHECK(!nativeCandidateCostFromDecision(NativeJson{{"status", "DETERMINED"}}).complete);
+  BOOST_CHECK(!nativeCandidateCostFromDecision(
+    NativeJson{{"status", "DETERMINED"}, {"score_ms", nullptr}}).complete);
+  BOOST_CHECK(!nativeCandidateCostFromDecision(NativeJson()).complete);
+  BOOST_CHECK(!nativeCandidateCostFromDecision(NativeJson::array()).complete);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

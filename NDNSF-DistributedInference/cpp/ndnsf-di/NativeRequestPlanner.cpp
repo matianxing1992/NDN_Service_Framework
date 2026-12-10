@@ -1855,17 +1855,9 @@ NativePlannedRequest planNativeRequestImpl(
                                              offers, epochMs(), extensionControl);
         if (firstFeasible == candidateCount)
           firstFeasible = index;
-        double score = 0;
-        bool complete = false;
-        if (probe.placementDecisionV4) {
-          const auto& decision = *probe.placementDecisionV4;
-          complete = decision.value("status", std::string{}) == "DETERMINED" &&
-                     decision.contains("score_ms") && decision.at("score_ms").is_number();
-          if (complete)
-            score = decision.at("score_ms").get<double>();
-        }
-        candidateCosts.push_back(NativeCandidateCostObservation{
-          complete ? std::optional<double>(score) : std::nullopt, complete});
+        candidateCosts.push_back(probe.placementDecisionV4
+          ? nativeCandidateCostFromDecision(*probe.placementDecisionV4)
+          : NativeCandidateCostObservation{});
       }
       catch (const NativeNoFeasiblePlacement&) {
         candidateCosts.push_back(NativeCandidateCostObservation{});
@@ -2714,6 +2706,17 @@ NativePlannedRequest planNativeRequestImpl(
 }
 
 } // namespace
+
+NativeCandidateCostObservation
+nativeCandidateCostFromDecision(const NativeJson& decision)
+{
+  if (!decision.is_object() ||
+      decision.value("status", std::string{}) != "DETERMINED" ||
+      !decision.contains("score_ms") || !decision.at("score_ms").is_number())
+    return NativeCandidateCostObservation{};
+  return NativeCandidateCostObservation{
+    std::optional<double>(decision.at("score_ms").get<double>()), true};
+}
 
 std::optional<std::size_t>
 chooseNativePlanningCandidate(const std::vector<NativeCandidateCostObservation>& candidates)

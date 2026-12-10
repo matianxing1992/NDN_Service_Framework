@@ -199,6 +199,13 @@ struct NativeCandidateCostObservation
   bool complete = false;
 };
 
+/** Comparable cost of one candidate, read from its recorded placement decision.
+ *
+ * Only a DETERMINED decision with a numeric `score_ms` is comparable; anything
+ * else stays unknown so the caller never treats a missing estimate as free. */
+NativeCandidateCostObservation
+nativeCandidateCostFromDecision(const NativeJson& decision);
+
 /** Index of the candidate a plan must seal, or nullopt when none is feasible.
  *
  * Complete estimates compare by `scoreMs`; equal scores keep the splitter
