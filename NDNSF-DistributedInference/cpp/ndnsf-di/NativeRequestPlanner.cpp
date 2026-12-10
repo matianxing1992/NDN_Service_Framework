@@ -1826,7 +1826,7 @@ NativePlannedRequest planNativeRequestImpl(
   // the cold path keeps its historical first-feasible order because deriving
   // roles there has side effects.
   std::optional<std::size_t> comparedWinner;
-  if (preparedTemplate || usingPreparedPlanningCache) {
+  {
     std::vector<NativeCandidateCostObservation> candidateCosts;
     candidateCosts.reserve(candidateCount);
     std::size_t firstFeasible = candidateCount;
@@ -1838,7 +1838,7 @@ NativePlannedRequest planNativeRequestImpl(
       if (preparedTemplate) {
         probeRoles = preparedTemplate->candidates()[index].roles;
       }
-      else {
+      else if (usingPreparedPlanningCache) {
         const auto found = std::find_if(runtime.planningCache->candidates.begin(),
           runtime.planningCache->candidates.end(), [&](const auto& prepared) {
             return prepared.candidate.candidateDigest == probeCandidate.candidateDigest;
@@ -1846,6 +1846,15 @@ NativePlannedRequest planNativeRequestImpl(
         if (found == runtime.planningCache->candidates.end())
           throw std::invalid_argument("native prepared planning cache candidate is missing");
         probeRoles = found->roles;
+      }
+      else {
+        // Cold path: the loop below derives its own copy, so this comparison
+        // derivation must stay side-effect free beyond its local candidate.
+        if (runtime.catalog) {
+          probeCandidate = runtime.catalog->bindCatalogStateContracts(
+            model, probeCandidate, runtime.stateMapping, control);
+        }
+        probeRoles = preparation.prepareRoles(model, probeCandidate, control);
       }
       auto probeContext = context;
       probeContext.requiredExecutionCapabilities = nativePlanRequiredCapabilities(probeCandidate);
