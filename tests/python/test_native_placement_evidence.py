@@ -48,6 +48,32 @@ class RequestIdentityTest(unittest.TestCase):
         self.assertEqual(module.native_placement_request_ids('plain log line'), [])
 
 
+class CandidateComparisonRowsTest(unittest.TestCase):
+    def test_rows_report_the_planner_comparison_fields(self):
+        module = load_module()
+        text = '\n'.join([
+            'noise line',
+            'NDNSF_DI_PLAN_CANDIDATE_COMPARISON requestId=/req/a candidates=2 '
+            'firstFeasible=0 comparedWinner=1 agree=0',
+            'NDNSF_DI_PLAN_CANDIDATE_COMPARISON requestId=/req/b candidates=1 '
+            'firstFeasible=0 comparedWinner=0 agree=1',
+        ])
+        rows = module.native_candidate_comparison_rows(text)
+        self.assertEqual([row['requestId'] for row in rows], ['/req/a', '/req/b'])
+        self.assertEqual(rows[0]['comparedWinner'], '1')
+        self.assertEqual(rows[0]['agree'], '0')
+        self.assertEqual(rows[1]['agree'], '1')
+
+    def test_no_receipt_means_no_rows(self):
+        module = load_module()
+        self.assertEqual(module.native_candidate_comparison_rows('plain log'), [])
+
+    def test_a_row_without_a_request_id_is_dropped(self):
+        module = load_module()
+        text = 'NDNSF_DI_PLAN_CANDIDATE_COMPARISON candidates=2 firstFeasible=0'
+        self.assertEqual(module.native_candidate_comparison_rows(text), [])
+
+
 class AmbiguousRequestGateTest(unittest.TestCase):
     def test_two_requests_without_a_selection_fail_both_boundaries(self):
         module = load_module()

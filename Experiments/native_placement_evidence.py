@@ -449,6 +449,35 @@ def _validate_native_placement_evidence(
     }
 
 
+_CANDIDATE_COMPARISON_MARKER = "NDNSF_DI_PLAN_CANDIDATE_COMPARISON "
+
+
+def native_candidate_comparison_rows(user_text: str) -> list[dict[str, Any]]:
+    """Report what the planner's cross-candidate comparison decided.
+
+    Spec 236 records one row per plan; a report that claims resource-driven
+    placement needs this evidence next to the placement decision. Values stay
+    strings exactly as the receipt printed them, and a missing comparison row is
+    an empty list, never a fabricated agreement.
+    """
+    rows: list[dict[str, Any]] = []
+    for line in user_text.splitlines():
+        if _CANDIDATE_COMPARISON_MARKER not in line:
+            continue
+        fields = _evidence_fields(line[line.index(_CANDIDATE_COMPARISON_MARKER):])
+        request = fields.get("requestId", "")
+        if not request:
+            continue
+        rows.append({
+            "requestId": request,
+            "candidates": fields.get("candidates", ""),
+            "firstFeasible": fields.get("firstFeasible", ""),
+            "comparedWinner": fields.get("comparedWinner", ""),
+            "agree": fields.get("agree", ""),
+        })
+    return rows
+
+
 def native_placement_request_ids(user_text: str) -> list[str]:
     """Return network request identities in their original log order."""
     markers = _PLACEMENT_REQUEST_MARKERS
