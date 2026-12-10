@@ -188,6 +188,25 @@ bool isCompleteNativePlacementProbeCacheResponseV1(
   const std::string& nonce, const NativeJson& response,
   std::uint64_t nowMs);
 
+/** One feasible candidate's comparable cost, as recorded by its proposal.
+ *
+ * Spec 236 D3 keeps the splitter's enumeration order as the tie-break and as
+ * the fallback when no candidate carries a complete estimate: a missing score
+ * is unknown, never a zero-cost win. */
+struct NativeCandidateCostObservation
+{
+  std::optional<double> scoreMs;
+  bool complete = false;
+};
+
+/** Index of the candidate a plan must seal, or nullopt when none is feasible.
+ *
+ * Complete estimates compare by `scoreMs`; equal scores keep the splitter
+ * order. When no candidate is complete the first feasible one wins, which is
+ * the historical behaviour and the documented degraded path. */
+std::optional<std::size_t>
+chooseNativePlanningCandidate(const std::vector<NativeCandidateCostObservation>& candidates);
+
 /** Freeze one exact, authenticated V4 roster and only those link rows whose
  * endpoint boots and observer topology still match the signed provider offers. */
 NativePlacementObservationSnapshotV4 buildNativePlacementObservationSnapshotV4(

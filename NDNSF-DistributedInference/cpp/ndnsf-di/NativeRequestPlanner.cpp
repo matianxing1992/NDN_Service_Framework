@@ -2645,6 +2645,31 @@ NativePlannedRequest planNativeRequestImpl(
 
 } // namespace
 
+std::optional<std::size_t>
+chooseNativePlanningCandidate(const std::vector<NativeCandidateCostObservation>& candidates)
+{
+  if (candidates.empty())
+    return std::nullopt;
+  std::optional<std::size_t> best;
+  std::optional<double> bestScore;
+  for (std::size_t index = 0; index < candidates.size(); ++index) {
+    const auto& row = candidates[index];
+    if (!row.complete || !row.scoreMs)
+      continue;
+    // Strictly smaller wins, so equal estimates keep the splitter order.
+    if (!bestScore || *row.scoreMs < *bestScore) {
+      best = index;
+      bestScore = row.scoreMs;
+    }
+  }
+  if (best)
+    return best;
+  // No comparable estimate: the first feasible candidate is the degraded but
+  // documented choice, and the caller records the missing-cost reason.
+  return std::size_t{0};
+}
+
+
 std::optional<NativeJson> bindNativeRequestTransferProfileV1(
   const NativeJson& profile, const std::string& sourceDigest,
   const NativeEncodedRequest& request)

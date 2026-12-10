@@ -4505,4 +4505,35 @@ BOOST_AUTO_TEST_CASE(RequestCatalogRejectsRetiredLegacyYolo)
     });
 }
 
+BOOST_AUTO_TEST_CASE(CandidateComparisonPrefersLowestCompleteEstimate)
+{
+  using ndnsf::di::NativeCandidateCostObservation;
+  using ndnsf::di::chooseNativePlanningCandidate;
+  BOOST_CHECK(!chooseNativePlanningCandidate({}).has_value());
+
+  // A complete estimate wins over the splitter's first position.
+  const std::vector<NativeCandidateCostObservation> comparable{
+    {120.0, true}, {80.0, true}, {200.0, true}};
+  BOOST_CHECK_EQUAL(*chooseNativePlanningCandidate(comparable), 1U);
+
+  // Equal estimates keep the splitter order (strict comparison).
+  const std::vector<NativeCandidateCostObservation> tied{
+    {90.0, true}, {90.0, true}};
+  BOOST_CHECK_EQUAL(*chooseNativePlanningCandidate(tied), 0U);
+
+  // An incomplete estimate is unknown, never a zero-cost win.
+  const std::vector<NativeCandidateCostObservation> mixed{
+    {0.5, false}, {500.0, true}};
+  BOOST_CHECK_EQUAL(*chooseNativePlanningCandidate(mixed), 1U);
+
+  const std::vector<NativeCandidateCostObservation> missingScore{
+    {std::nullopt, true}, {40.0, true}};
+  BOOST_CHECK_EQUAL(*chooseNativePlanningCandidate(missingScore), 1U);
+
+  // No comparable estimate anywhere falls back to the first feasible candidate.
+  const std::vector<NativeCandidateCostObservation> unmeasured{
+    {std::nullopt, false}, {std::nullopt, false}};
+  BOOST_CHECK_EQUAL(*chooseNativePlanningCandidate(unmeasured), 0U);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
