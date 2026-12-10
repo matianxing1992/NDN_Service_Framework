@@ -195,7 +195,7 @@ resourceValue(const ProviderResourceSnapshot& resources)
 {
   NativeJson topologyDigest = resources.topologyDigest.empty()
     ? NativeJson(nullptr) : NativeJson(resources.topologyDigest);
-  return NativeJson{
+  NativeJson row{
     {"source", resources.source},
     {"sequence", resources.sequence},
     {"measured_at_ms", static_cast<std::uint64_t>(resources.measuredAtMs)},
@@ -204,6 +204,17 @@ resourceValue(const ProviderResourceSnapshot& resources)
     {"process_rss_bytes", resources.processRssBytes},
     {"visible_devices", resources.visibleDevices},
     {"topology_digest", std::move(topologyDigest)}};
+  // Declared caps are a versioned extension: a Provider that declares none
+  // keeps the original canonical row byte for byte.
+  if (resources.limits.isDeclared()) {
+    row["limits"] = NativeJson{
+      {"cpu_millicores", resources.limits.cpuMillicores},
+      {"host_memory_bytes", resources.limits.hostMemoryBytes},
+      {"disk_bytes", resources.limits.diskBytes},
+      {"nic_bytes_per_second", resources.limits.nicBytesPerSecond},
+      {"disk_media", std::string(toString(resources.limits.diskMedia))}};
+  }
+  return row;
 }
 
 NativeJson
@@ -247,7 +258,7 @@ validateResourceValue(const NativeJson& value)
 {
   requireKeys(value, {"source", "sequence", "measured_at_ms",
     "host_total_memory_bytes", "host_available_memory_bytes", "process_rss_bytes",
-    "visible_devices", "topology_digest"});
+    "visible_devices", "topology_digest", "limits"});
   const auto source = required<std::string>(value, "source");
   const auto sequence = required<std::uint64_t>(value, "sequence");
   const auto measuredAt = required<std::uint64_t>(value, "measured_at_ms");
@@ -266,6 +277,26 @@ validateResourceValue(const NativeJson& value)
   const auto& topology = value.at("topology_digest");
   if (!topology.is_null() && (!topology.is_string() || !isDigest(topology.get<std::string>())))
     throw std::invalid_argument("V4 Provider topology digest is invalid");
+  if (value.contains("limits")) {
+    const auto& limits = value.at("limits");
+    requireKeys(limits, {"cpu_millicores", "host_memory_bytes", "disk_bytes",
+                         "nic_bytes_per_second", "disk_media"});
+    if (limits.size() != 5)
+      throw std::invalid_argument("V4 Provider resource limits have extra fields");
+    const auto cpu = required<std::uint64_t>(limits, "cpu_millicores");
+    const auto memory = required<std::uint64_t>(limits, "host_memory_bytes");
+    const auto disk = required<std::uint64_t>(limits, "disk_bytes");
+    (void)required<std::uint64_t>(limits, "nic_bytes_per_second");
+    const auto media = required<std::string>(limits, "disk_media");
+    static const std::set<std::string> mediaValues{
+      "unknown", "ssd", "nvme", "hdd", "network", "memory"};
+    if (!mediaValues.count(media))
+      throw std::invalid_argument("V4 Provider disk media is invalid");
+    if (cpu == 0 && memory == 0 && disk == 0 && media == "unknown")
+      throw std::invalid_argument("V4 Provider resource limits are empty");
+    if (media != "unknown" && disk == 0)
+      throw std::invalid_argument("V4 Provider disk media is declared without a byte cap");
+  }
 }
 
 void
@@ -1542,3 +1573,19 @@ decodeNativeProviderOfferV4(const std::string& wire)
 }
 
 } // namespace ndnsf::di
+
+namespace ndnsf::di::detail {
+
+NativeJson
+nativeProviderResourceRowForTest(const ProviderResourceSnapshot& resources)
+{
+  return resourceValue(resources);
+}
+
+void
+validateNativeProviderResourceRowForTest(const NativeJson& row)
+{
+  validateResourceValue(row);
+}
+
+} // namespace ndnsf::di::detail

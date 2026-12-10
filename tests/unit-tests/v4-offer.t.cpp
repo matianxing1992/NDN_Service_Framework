@@ -3,6 +3,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV4.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeProviderOfferV4TestAccess.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderRunnerReuseCache.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
@@ -402,6 +403,51 @@ struct Fixture
 }
 
 BOOST_AUTO_TEST_SUITE(Spec194V4Offer)
+
+BOOST_AUTO_TEST_CASE(DeclaredResourceLimitsRideTheOfferAsAVersionedExtension)
+{
+  ProviderResourceSnapshot plain;
+  plain.source = "linux-proc";
+  plain.sequence = 1;
+  plain.measuredAtMs = 1'700'000'000'000;
+  plain.hostTotalMemoryBytes = 8'000'000;
+  plain.hostAvailableMemoryBytes = 3'000'000;
+  plain.visibleDevices = {"cuda:0"};
+  plain.topologyDigest =
+    "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+  // No declared caps keeps the original canonical row: no "limits" key at all.
+  const auto plainRow = ndnsf::di::detail::nativeProviderResourceRowForTest(plain);
+  BOOST_CHECK(!plainRow.contains("limits"));
+
+  auto limited = plain;
+  limited.limits.cpuMillicores = 1500;
+  limited.limits.hostMemoryBytes = 2'000'000;
+  limited.limits.diskBytes = 64'000'000;
+  limited.limits.nicBytesPerSecond = 125'000'000;
+  limited.limits.diskMedia = ProviderDiskMedia::Nvme;
+  const auto limitedRow = ndnsf::di::detail::nativeProviderResourceRowForTest(limited);
+  BOOST_REQUIRE(limitedRow.contains("limits"));
+  const auto& limits = limitedRow.at("limits");
+  BOOST_CHECK_EQUAL(limits.at("cpu_millicores").get<std::uint64_t>(), 1500U);
+  BOOST_CHECK_EQUAL(limits.at("host_memory_bytes").get<std::uint64_t>(), 2'000'000U);
+  BOOST_CHECK_EQUAL(limits.at("disk_bytes").get<std::uint64_t>(), 64'000'000U);
+  BOOST_CHECK_EQUAL(limits.at("nic_bytes_per_second").get<std::uint64_t>(), 125'000'000U);
+  BOOST_CHECK_EQUAL(limits.at("disk_media").get<std::string>(), "nvme");
+  try {
+    ndnsf::di::detail::validateNativeProviderResourceRowForTest(limitedRow);
+  }
+  catch (const std::exception& error) {
+    BOOST_FAIL(std::string("resource row rejected: ") + error.what());
+  }
+
+  // A media category without a byte cap is a unit mistake on the wire too.
+  auto broken = limitedRow;
+  broken["limits"]["disk_bytes"] = 0;
+  BOOST_CHECK_THROW(ndnsf::di::detail::validateNativeProviderResourceRowForTest(broken), std::invalid_argument);
+  auto unknownMedia = limitedRow;
+  unknownMedia["limits"]["disk_media"] = "tape";
+  BOOST_CHECK_THROW(ndnsf::di::detail::validateNativeProviderResourceRowForTest(unknownMedia), std::invalid_argument);
+}
 
 BOOST_AUTO_TEST_CASE(AutomaticRequestVersionUsesExistingOfferAdmission)
 {
@@ -1740,6 +1786,9 @@ BOOST_AUTO_TEST_CASE(RunnerReuseRequiresMatchingOutputBinding)
     return projection;
   };
 
+  // lookup() hands out a lease-holding wrapper around the cached runner, so a
+  // positive hit is a non-null result rather than pointer identity with the
+  // runner the test published.
   NativeProviderRunnerReuseCache cache(2);
   const auto first = makeProjection(
     "/NDNSF/DI/REQUEST/runner-cache-1", "sha256:" + std::string(64, '1'), "group-a");
@@ -1750,7 +1799,7 @@ BOOST_AUTO_TEST_CASE(RunnerReuseRequiresMatchingOutputBinding)
   // the authenticated output mapping embedded in its spec is identical.
   const auto sameOutput = makeProjection(
     "/NDNSF/DI/REQUEST/runner-cache-2", "sha256:" + std::string(64, '2'), "group-a");
-  BOOST_CHECK(cache.lookup(sameOutput, "/provider/a", "boot-a", {}) == runner);
+  BOOST_CHECK(cache.lookup(sameOutput, "/provider/a", "boot-a", {}) != nullptr);
 
   const auto changedOutput = makeProjection(
     "/NDNSF/DI/REQUEST/runner-cache-3", "sha256:" + std::string(64, '3'), "group-b");
@@ -1759,7 +1808,7 @@ BOOST_AUTO_TEST_CASE(RunnerReuseRequiresMatchingOutputBinding)
   NativeProviderRunnerReuseCache genericCache(
     2, NativeProviderRunnerReuseCache::OutputBinding::RoleContract);
   genericCache.publish(first, "/provider/a", "boot-a", {}, runner);
-  BOOST_CHECK(genericCache.lookup(changedOutput, "/provider/a", "boot-a", {}) == runner);
+  BOOST_CHECK(genericCache.lookup(changedOutput, "/provider/a", "boot-a", {}) != nullptr);
   auto differentContract = changedOutput;
   differentContract.dataflow.mayPublish.front().bundleTensorNames = {"other"};
   sealEndpoint(differentContract.dataflow.mayPublish.front());
@@ -1780,7 +1829,7 @@ BOOST_AUTO_TEST_CASE(RunnerReuseRequiresMatchingOutputBinding)
   storedModelProjection.storedModelCacheIdentity = "sha256:" + std::string(64, 'a');
   storedModelCache.publish(storedModelProjection, "/provider/a", "boot-a", {}, runner);
   BOOST_CHECK(storedModelCache.lookup(storedModelProjection,
-    "/provider/a", "boot-a", {}) == runner);
+    "/provider/a", "boot-a", {}) != nullptr);
   auto differentObjectKey = storedModelProjection;
   differentObjectKey.storedModelCacheIdentity = "sha256:" + std::string(64, 'b');
   BOOST_CHECK(!storedModelCache.lookup(differentObjectKey,
@@ -1792,15 +1841,15 @@ BOOST_AUTO_TEST_CASE(RunnerReuseRequiresMatchingOutputBinding)
   mutableProjection.dataflow.mayPublish.front().groupId = "mutated-after-bind";
   sealEndpoint(mutableProjection.dataflow.mayPublish.front());
   bound(runner);
-  BOOST_CHECK(boundCache.lookup(first, "/provider/a", "boot-a", {}) == runner);
+  BOOST_CHECK(boundCache.lookup(first, "/provider/a", "boot-a", {}) != nullptr);
   BOOST_CHECK(!boundCache.lookup(mutableProjection, "/provider/a", "boot-a", {}));
   boundCache.publish(changedOutput, "/provider/a", "boot-a", {}, runner);
   BOOST_CHECK(!boundCache.lookup(first, "/provider/a", "boot-a", {}));
   bound(runner);
-  BOOST_CHECK(boundCache.lookup(first, "/provider/a", "boot-a", {}) == runner);
+  BOOST_CHECK(boundCache.lookup(first, "/provider/a", "boot-a", {}) != nullptr);
   boundCache.clear();
   bound(runner);
-  BOOST_CHECK(boundCache.lookup(first, "/provider/a", "boot-a", {}) == runner);
+  BOOST_CHECK(boundCache.lookup(first, "/provider/a", "boot-a", {}) != nullptr);
   auto invalid = first;
   invalid.dataflow.requestId = "/wrong/request";
   BOOST_CHECK_THROW(boundCache.bindPublisher(invalid, "/provider/a", "boot-a", {}),
@@ -1829,8 +1878,8 @@ BOOST_AUTO_TEST_CASE(RunnerReuseRequiresMatchingOutputBinding)
   for (std::size_t epoch = 0; epoch < 128; ++epoch)
     oneShotCache.publish(streaming, "/provider/a", "boot-a", {}, runner);
   const auto directDone = std::chrono::steady_clock::now();
-  BOOST_CHECK(repeatedCache.lookup(streaming, "/provider/a", "boot-a", {}) == runner);
-  BOOST_CHECK(oneShotCache.lookup(streaming, "/provider/a", "boot-a", {}) == runner);
+  BOOST_CHECK(repeatedCache.lookup(streaming, "/provider/a", "boot-a", {}) != nullptr);
+  BOOST_CHECK(oneShotCache.lookup(streaming, "/provider/a", "boot-a", {}) != nullptr);
   const auto micros = [] (const auto& elapsed) {
     return std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
   };
