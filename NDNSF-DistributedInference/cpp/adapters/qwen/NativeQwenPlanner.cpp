@@ -36,7 +36,8 @@ NativeQwenLayerSplit::NativeQwenLayerSplit(
   std::string inputIngressRole,
   std::string resultEgressRole,
   std::string modelFamily,
-  std::map<std::string, std::vector<std::string>> rankArtifactDigestsByRole)
+  std::map<std::string, std::vector<std::string>> rankArtifactDigestsByRole,
+  bool tensorEqualAlignment)
   : m_layerRanges(std::move(layerRanges))
   , m_artifactDigestsByRole(std::move(artifactDigestsByRole))
   , m_weightBytesByRole(std::move(weightBytesByRole))
@@ -46,6 +47,7 @@ NativeQwenLayerSplit::NativeQwenLayerSplit(
   , m_resultEgressRole(std::move(resultEgressRole))
   , m_modelFamily(std::move(modelFamily))
   , m_rankArtifactDigestsByRole(std::move(rankArtifactDigestsByRole))
+  , m_tensorEqualAlignment(tensorEqualAlignment)
 {
   if (m_modelFamily != "qwen" && m_modelFamily != "llama")
     throw std::invalid_argument("native splitter model family is unsupported");
@@ -157,7 +159,7 @@ NativeQwenLayerSplit::lowerSourceHybrid(const NativeModelDescriptor& model,
     if (const auto weights = rankWeights.find(role); weights != rankWeights.end()) {
       if (degree < 2 || weights->second.size() != degree)
         throw std::invalid_argument("tensor rank weights disagree with stage degree");
-      auto ranges = resolveQwenTpRankRanges(shape, weights->second);
+      auto ranges = resolveQwenTpRankRanges(shape, weights->second, m_tensorEqualAlignment);
       const bool equal = std::all_of(ranges.begin(), ranges.end(), [&](const auto& range) {
         return range.kvEnd - range.kvBegin == ranges.front().kvEnd &&
                range.ffnEnd - range.ffnBegin == ranges.front().ffnEnd;
@@ -166,8 +168,9 @@ NativeQwenLayerSplit::lowerSourceHybrid(const NativeModelDescriptor& model,
         window.rankRanges = std::move(ranges);
       ++resolvedStages;
     }
-    else if (fullK) {
-      window.rankRanges = resolveQwenTpRankRanges(shape, std::vector<std::uint64_t>(degree, 1));
+    else if (fullK || m_tensorEqualAlignment) {
+      window.rankRanges = resolveQwenTpRankRanges(
+        shape, std::vector<std::uint64_t>(degree, 1), m_tensorEqualAlignment);
     }
     if (stage > 0) {
       window.upstreamUnit = stageUnits[stage - 1].front().roleId;
@@ -193,6 +196,7 @@ NativeQwenLayerSplit::lowerSourceHybrid(const NativeModelDescriptor& model,
   const auto unitState = detail::remapNativeStateRoles(stateMapping, sourceRoleByUnit);
   auto candidate = buildQwenHybridCandidate(graph, shape, windows, stageUnits, "entry", egress,
     model, artifacts, requirements, source, region, unitState);
+  candidate.tensorEqualAlignment = m_tensorEqualAlignment;
   candidate.inputIngressRole = ingress;
   candidate.splitter = identity();
   candidate.candidateDigest = candidate.computedDigest();

@@ -369,6 +369,9 @@ struct NativeSplitCandidate
   std::string postprocessingJson = "{}";
   std::map<std::string, NativeEstimatedCost> estimatedCosts;
   std::optional<NativeHybridPlan> hybridPlan;
+  /** Equally weighted TP stages may use the native largest-remainder allocator
+   * instead of the historical whole-head equal split. */
+  bool tensorEqualAlignment = false;
   /** Caller-supplied claim, verified against computedDigest() at every candidate boundary. */
   std::string candidateDigest;
 

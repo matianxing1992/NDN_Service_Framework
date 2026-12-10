@@ -494,7 +494,8 @@ planQwenTensorSlices(const QwenTpShape& shape, std::uint64_t degree,
 }
 
 std::vector<QwenTpRankRange>
-resolveQwenTpRankRanges(const QwenTpShape& shape, const std::vector<std::uint64_t>& weights)
+resolveQwenTpRankRanges(const QwenTpShape& shape, const std::vector<std::uint64_t>& weights,
+                        bool allowUnevenEqual)
 {
   shape.validate();
   if (weights.size() < 2 || weights.size() > shape.kvHeads) {
@@ -518,7 +519,7 @@ resolveQwenTpRankRanges(const QwenTpShape& shape, const std::vector<std::uint64_
     if (extent % quantum != 0 || total < weights.size())
       throw std::invalid_argument("tensor-parallel axis cannot cover all ranks");
     std::vector<std::uint64_t> counts(weights.size());
-    if (sum == weights.size()) {
+    if (sum == weights.size() && !allowUnevenEqual) {
       std::fill(counts.begin(), counts.end(), checkedPart(total, sum, "aligned units") * quantum);
       return counts;
     }

@@ -344,7 +344,8 @@ def _decode_bundle(payload):
 
 class LocalProfileProjectionTest(unittest.TestCase):
     def fixture(self, root, *, platform=None, providers=None, turns=None,
-                nodes=None, budgets=None, generation=None):
+                nodes=None, budgets=None, generation=None, catalog_roles=None,
+                catalog_degrees=None):
         def commit(name, value):
             payload = json.dumps(value).encode()
             (root / name).write_bytes(payload)
@@ -359,7 +360,10 @@ class LocalProfileProjectionTest(unittest.TestCase):
             model=dict(model_name="deepseek-v41-toy", source_revision="frozen",
                        precision="float32"),
             splitter=dict(kind="DEEPSEEK_V41",
-                          roles=["/deepseek/pipeline/stage/0", "/deepseek/pipeline/stage/1"]))
+                          roles=(catalog_roles if catalog_roles is not None else
+                                 ["/deepseek/pipeline/stage/0", "/deepseek/pipeline/stage/1"])))
+        if catalog_degrees is not None:
+            catalog["splitter"]["tensor_degrees"] = catalog_degrees
         options = dict(maxNewTokens=4, outputMode="TOKEN_STREAMING", useCache=True,
                        tokenInputName="input_ids", sampling={"mode": "Greedy"})
         if generation is not None:
@@ -430,6 +434,38 @@ class LocalProfileProjectionTest(unittest.TestCase):
             self.assertEqual((name, element_type, shape), ("input_ids", 3, [1, 7]))
             import struct
             self.assertEqual(list(struct.unpack("<7q", payload)), [0, 3, 7, 11, 19, 23, 5])
+
+    def test_local_profile_accepts_three_pipeline_stages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            roles = ["/deepseek/pipeline/stage/0", "/deepseek/pipeline/stage/1",
+                     "/deepseek/pipeline/stage/2"]
+            target, _ = self.fixture(
+                root, catalog_roles=roles, catalog_degrees=[1, 1, 1],
+                providers=[dict(roles=[role], node="local", gpu_devices=[str(index)])
+                           for index, role in enumerate(roles)],
+                nodes=[dict(id="local", cpus=8, gpu_devices=["0", "1", "2"])])
+            loaded, _, catalog, _, expanded, projection = prepare.load_local_profile(target)
+            self.assertEqual(expanded, roles)
+            self.assertEqual(projection["stage_providers"], [0, 1, 2])
+            self.assertEqual([row["roles"] for row in loaded["providers"]],
+                             [[role] for role in roles])
+
+    def test_local_profile_expands_one_three_rank_tensor_stage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            base = "/LLM/Pipeline/Stage/0"
+            roles = [base + "/Tensor/Rank/" + str(rank) for rank in range(3)]
+            target, _ = self.fixture(
+                root, catalog_roles=[base], catalog_degrees=[3],
+                providers=[dict(roles=[role], node="local", gpu_devices=[str(index)])
+                           for index, role in enumerate(roles)])
+            loaded, _, catalog, _, expanded, projection = prepare.load_local_profile(target)
+            self.assertEqual(catalog["splitter"]["roles"], [base])
+            self.assertEqual(expanded, roles)
+            self.assertEqual(projection["stage_providers"], [0, 1, 2])
+            self.assertEqual([row["roles"] for row in loaded["providers"]],
+                             [[role] for role in roles])
 
     def test_local_profile_infers_one_node_with_distinct_devices(self):
         with tempfile.TemporaryDirectory() as tmp:

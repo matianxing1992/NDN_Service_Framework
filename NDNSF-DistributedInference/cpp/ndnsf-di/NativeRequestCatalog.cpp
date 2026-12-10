@@ -891,6 +891,11 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   std::optional<deepseek::DeepSeekV41CatalogLayout> deepseekLayout;
   std::optional<deepseek::DeepSeekV41Facts> deepseekFacts;
   std::map<std::string, std::string> sourceRoleByUnit;
+  const auto& splitter = split;
+  if (splitter.contains("tensor_equal_alignment") &&
+      !splitter.at("tensor_equal_alignment").is_boolean())
+    throw std::invalid_argument("tensor_equal_alignment must be a boolean");
+  const bool tensorEqualAlignment = splitter.value("tensor_equal_alignment", false);
   std::shared_ptr<qwen::NativeQwenLayerSplit> transformerStrategy;
   if (sourceDefined) {
     const auto modelFamily = route == CatalogRoute::LLAMA ? "llama" : "qwen";
@@ -903,7 +908,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       split.at("weight_bytes_by_role").get<std::map<std::string, std::uint64_t>>(),
       split.at("roles").get<std::vector<std::string>>(), split.at("tensor_degrees").get<std::vector<std::uint64_t>>(),
       split.value("input_ingress_role", std::string{}), split.value("result_egress_role", std::string{}),
-      modelFamily, rankArtifacts);
+      modelFamily, rankArtifacts, tensorEqualAlignment);
     model.graph = transformerStrategy->inspectGraph(
       model.descriptor, model.descriptor.sourceRevision, entry.recipe.maxNodes);
     result.cooperativeSplitter = transformerStrategy;

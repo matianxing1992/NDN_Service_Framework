@@ -922,6 +922,37 @@ BOOST_AUTO_TEST_CASE(FourRankEqualSplitProjectsACompletePlan)
                     std::invalid_argument);
 }
 
+BOOST_AUTO_TEST_CASE(ThreeRankEqualAlignmentUsesLargestRemainder)
+{
+  qwen::QwenTpShape shape;
+  shape.hidden = 1024; shape.layers = 1; shape.queryHeads = 16;
+  shape.kvHeads = 8; shape.headDim = 128; shape.ffn = 3072;
+
+  // Strict equal weights preserve the historical whole-head rejection: the
+  // eight KV heads cannot be split into three equal groups.
+  BOOST_CHECK_THROW(qwen::resolveQwenTpRankRanges(shape, {1, 1, 1}),
+                    std::invalid_argument);
+
+  // Spec 283's optional alignment keeps the native largest-remainder allocator:
+  // KV heads cover 3/3/2 in rank order and the FFN axis stays block aligned.
+  const auto ranges = qwen::resolveQwenTpRankRanges(shape, {1, 1, 1}, true);
+  BOOST_REQUIRE_EQUAL(ranges.size(), 3U);
+  BOOST_CHECK_EQUAL(ranges[0].kvBegin, 0U);
+  BOOST_CHECK_EQUAL(ranges[0].kvEnd, 3U);
+  BOOST_CHECK_EQUAL(ranges[1].kvBegin, 3U);
+  BOOST_CHECK_EQUAL(ranges[1].kvEnd, 6U);
+  BOOST_CHECK_EQUAL(ranges[2].kvBegin, 6U);
+  BOOST_CHECK_EQUAL(ranges[2].kvEnd, 8U);
+  BOOST_CHECK_EQUAL(ranges.front().ffnBegin, 0U);
+  BOOST_CHECK_EQUAL(ranges.back().ffnEnd, shape.ffn);
+  for (std::size_t index = 1; index < ranges.size(); ++index) {
+    BOOST_CHECK_EQUAL(ranges[index - 1].kvEnd, ranges[index].kvBegin);
+    BOOST_CHECK_EQUAL(ranges[index - 1].ffnEnd, ranges[index].ffnBegin);
+  }
+  const auto slices = qwen::planQwenTensorSlices(shape, ranges[2], 0, 1);
+  BOOST_CHECK_EQUAL(slices.size(), 1U);
+}
+
 BOOST_AUTO_TEST_CASE(ProviderWithoutCapabilityCannotExecuteStepPlan)
 {
   qwen::QwenTpShape shape;

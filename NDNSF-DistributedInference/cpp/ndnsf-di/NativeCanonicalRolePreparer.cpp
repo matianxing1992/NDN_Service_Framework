@@ -888,7 +888,8 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
               static_cast<std::uint64_t>(totalLayers), m_sourceGraph.initializerConsumers);
           }
           const auto ranges = qwen::resolveQwenTpRankRanges(*qwenShape,
-            std::vector<std::uint64_t>(role.tensorParallelDegree, 1));
+            std::vector<std::uint64_t>(role.tensorParallelDegree, 1),
+            candidate.tensorEqualAlignment);
           uniformSlice = ranges.at(role.tensorParallelRank);
         }
         role.artifactCoordinate = assembledArtifactCoordinate(candidate, role, planningIndices,

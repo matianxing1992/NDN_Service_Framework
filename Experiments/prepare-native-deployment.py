@@ -475,7 +475,7 @@ def load_local_profile(path):
     if not isinstance(split, dict):
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID")
     roles = split.get("roles")
-    if (not isinstance(roles, list) or not 1 <= len(roles) <= 2 or
+    if (not isinstance(roles, list) or not 1 <= len(roles) <= 4 or
             any(not isinstance(role, str) or not role for role in roles) or
             len(set(roles)) != len(roles)):
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID")
@@ -489,6 +489,13 @@ def load_local_profile(path):
         # These are provisioned role names. The C++ catalog verifies the physical graph and
         # derives the candidate that can actually execute on the declared Providers.
         roles = [f"{stage}/Tensor/Rank/{rank}" for stage in roles for rank in range(2)]
+    elif len(roles) == 1:
+        # A single tensor-parallel stage is addressed by its expanded rank roles.
+        # Pipeline profiles keep their declared stage roles and use degree one.
+        degrees = split.get("tensor_degrees")
+        if (isinstance(degrees, list) and len(degrees) == 1 and
+                2 <= degrees[0] <= 4 and (len(roles) == 1)):
+            roles = [f"{roles[0]}/Tensor/Rank/{rank}" for rank in range(degrees[0])]
     model = profile["model"]
     for field in ("name", "family"):
         if not isinstance(model.get(field), str) or not model[field]:
@@ -1436,7 +1443,7 @@ def slurm_single_node_projection_summary(profile, local_projection, placement, r
 def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, namespace,
             install_receipt, ndnsec, openssl, env, resources, interpreter, facilities, placement=None,
             explicit_inputs=None, image_tools=False, local_projection=None, *, provider_cpus=None,
-            model_cache=None):
+            model_cache=None, omit_repo=False):
     inputs = root / "inputs"
     inputs.mkdir(mode=0o700)
     credentials = root / "credentials"
@@ -1557,7 +1564,7 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
     devices_by_provider = {"provider-" + str(index): provider_devices[index]
                            for index in range(len(provider_nodes))}
     names = ["controller", "authority", "requester", *provider_roles]
-    if placement is None:
+    if placement is None and not omit_repo:
         names.insert(3, "repo")
     identities = {name: namespace + "/" + name for name in names}
     if local_projection is not None:
@@ -2041,7 +2048,7 @@ def main(argv=None):
                         help="use a pinned workload with a built-in local model profile")
     parser.add_argument("--provider-cpus", type=int,
                         help="CPU count per Provider for a built-in local MiniNDN profile")
-    parser.add_argument("--tensor-rank-weights", type=int, nargs=2, metavar=("RANK0", "RANK1"),
+    parser.add_argument("--tensor-rank-weights", type=int, nargs="+", metavar="WEIGHT",
                         help="relative shard sizes for the two-rank local Qwen TP profile")
     tensor_projection = parser.add_mutually_exclusive_group()
     tensor_projection.add_argument("--tensor-full-k", dest="tensor_projection", action="store_const",
@@ -2302,7 +2309,8 @@ def main(argv=None):
                              args.namespace, receipt, ndnsec, openssl, env, resources,
                              interpreter, facilities, placement, explicit_inputs,
                              args.slurm_image_tools, local_projection,
-                             provider_cpus=args.provider_cpus, model_cache=model_cache)
+                             provider_cpus=args.provider_cpus, model_cache=model_cache,
+                             omit_repo=args.model_cache_dir is not None)
         finally:
             signal.signal(signal.SIGTERM, previous)
             os.umask(mask)
