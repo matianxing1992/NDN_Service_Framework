@@ -1821,6 +1821,67 @@ NativePlannedRequest planNativeRequestImpl(
     logRuntimeEvidence("NDNSF_DI_NATIVE_PLANNING_TEMPLATE requestId=" + control.requestId +
       " reused=1 candidates=" + std::to_string(candidateCount));
 
+  // Spec 236 D3: compare the feasible candidates inside one ACK snapshot before
+  // anything is sealed. This pass only reuses already-prepared role contracts;
+  // the cold path keeps its historical first-feasible order because deriving
+  // roles there has side effects.
+  std::optional<std::size_t> comparedWinner;
+  if (preparedTemplate || usingPreparedPlanningCache) {
+    std::vector<NativeCandidateCostObservation> candidateCosts;
+    candidateCosts.reserve(candidateCount);
+    std::size_t firstFeasible = candidateCount;
+    for (std::size_t index = 0; index < candidateCount; ++index) {
+      control.requireActive();
+      std::vector<NativeSelectionRoleV3> probeRoles;
+      auto probeCandidate = preparedTemplate
+        ? preparedTemplate->candidates()[index].candidate : candidates[index];
+      if (preparedTemplate) {
+        probeRoles = preparedTemplate->candidates()[index].roles;
+      }
+      else {
+        const auto found = std::find_if(runtime.planningCache->candidates.begin(),
+          runtime.planningCache->candidates.end(), [&](const auto& prepared) {
+            return prepared.candidate.candidateDigest == probeCandidate.candidateDigest;
+          });
+        if (found == runtime.planningCache->candidates.end())
+          throw std::invalid_argument("native prepared planning cache candidate is missing");
+        probeRoles = found->roles;
+      }
+      auto probeContext = context;
+      probeContext.requiredExecutionCapabilities = nativePlanRequiredCapabilities(probeCandidate);
+      probeContext.distinctProviderPairs = nativeDistinctProviderPairs(probeCandidate);
+      try {
+        const auto probe = ports.proposeRoles(probeContext, closure.digest, probeRoles,
+                                             offers, epochMs(), extensionControl);
+        if (firstFeasible == candidateCount)
+          firstFeasible = index;
+        double score = 0;
+        bool complete = false;
+        if (probe.placementDecisionV4) {
+          const auto& decision = *probe.placementDecisionV4;
+          complete = decision.value("status", std::string{}) == "DETERMINED" &&
+                     decision.contains("score_ms") && decision.at("score_ms").is_number();
+          if (complete)
+            score = decision.at("score_ms").get<double>();
+        }
+        candidateCosts.push_back(NativeCandidateCostObservation{
+          complete ? std::optional<double>(score) : std::nullopt, complete});
+      }
+      catch (const NativeNoFeasiblePlacement&) {
+        candidateCosts.push_back(NativeCandidateCostObservation{});
+      }
+    }
+    comparedWinner = chooseNativePlanningCandidate(candidateCosts);
+    logRuntimeEvidence("NDNSF_DI_PLAN_CANDIDATE_COMPARISON requestId=" +
+      control.requestId + " candidates=" + std::to_string(candidateCount) +
+      " firstFeasible=" + (firstFeasible == candidateCount ? std::string("none")
+                                                           : std::to_string(firstFeasible)) +
+      " comparedWinner=" + (comparedWinner ? std::to_string(*comparedWinner)
+                                           : std::string("none")) +
+      " agree=" + ((comparedWinner && firstFeasible != candidateCount &&
+                    *comparedWinner == firstFeasible) ? "1" : "0"));
+  }
+
   // The splitter supplies its deterministic candidate preference order. No
   // artifact publication happens until one complete placement is validated.
   try {
