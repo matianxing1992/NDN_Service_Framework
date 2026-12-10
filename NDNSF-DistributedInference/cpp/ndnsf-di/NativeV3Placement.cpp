@@ -372,6 +372,12 @@ std::vector<Cost> feasibleChoices(const NativeSelectionRoleV3& role,
               detail::advertisedHostMemoryBytes(*v4FallbackOffer),
               detail::roleHostMemoryBytes(role.maxSourceBytes,
                                           role.maxAssembledBytes))) continue;
+        // The assembled artifact must also fit the declared disk cap, using the
+        // same "known insufficiency rejects, unknown stays compatible" rule.
+        if (v4FallbackOffer != nullptr && role.maxAssembledBytes != 0) {
+          const auto disk = detail::advertisedDiskBytes(*v4FallbackOffer);
+          if (disk && role.maxAssembledBytes > *disk) continue;
+        }
         const auto reuse = v4FallbackOffer == nullptr ?
           reuseCost(role, offer, device, backend, nowMs, control) :
           v4FallbackReuseCost(role, offer, device, backend, *v4FallbackOffer,

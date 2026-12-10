@@ -48,6 +48,33 @@ advertisedHostMemoryBytes(const NativeJson& v4OfferRow)
   return bytes;
 }
 
+
+/** Disk bytes a Provider advertises for staging one role's assembled artifact.
+ *
+ * Only the declared cap is provable: the probe cannot measure a directory's
+ * free space on every node, so an undeclared cap leaves the quantity unknown
+ * instead of assuming the host filesystem size. */
+inline std::optional<std::uint64_t>
+advertisedDiskBytes(const NativeJson& v4OfferRow)
+{
+  if (!v4OfferRow.is_object() || !v4OfferRow.contains("values"))
+    return std::nullopt;
+  const auto& values = v4OfferRow.at("values");
+  if (!values.is_object() || !values.contains("resources"))
+    return std::nullopt;
+  const auto& resources = values.at("resources");
+  if (!resources.is_object() || !resources.contains("limits"))
+    return std::nullopt;
+  const auto& limits = resources.at("limits");
+  if (!limits.is_object() || !limits.contains("disk_bytes"))
+    return std::nullopt;
+  const auto& cap = limits.at("disk_bytes");
+  if (!cap.is_number_unsigned())
+    return std::nullopt;
+  const auto bytes = cap.get<std::uint64_t>();
+  return bytes == 0 ? std::nullopt : std::optional<std::uint64_t>(bytes);
+}
+
 /** Host bytes one role keeps resident while it assembles and runs. */
 inline std::optional<std::uint64_t>
 roleHostMemoryBytes(std::uint64_t maxSourceBytes, std::uint64_t maxAssembledBytes)

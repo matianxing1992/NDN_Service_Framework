@@ -405,6 +405,34 @@ struct Fixture
 
 BOOST_AUTO_TEST_SUITE(Spec194V4Offer)
 
+BOOST_AUTO_TEST_CASE(PlacementDiskBudgetOnlyRejectsAKnownShortfall)
+{
+  NativeJson row{
+    {"values", NativeJson{
+      {"resources", NativeJson{
+        {"host_available_memory_bytes", 8'000'000ULL},
+        {"limits", NativeJson{{"disk_bytes", 4'000'000ULL}}},
+      }},
+    }},
+  };
+  const auto disk = ndnsf::di::detail::advertisedDiskBytes(row);
+  BOOST_REQUIRE(disk.has_value());
+  BOOST_CHECK_EQUAL(*disk, 4'000'000ULL);
+  // The assembled artifact must fit the declared cap.
+  BOOST_CHECK(!(3'000'000ULL > *disk));
+  BOOST_CHECK(5'000'000ULL > *disk);
+
+  // Undeclared disk stays unknown: the host filesystem size is not measurable
+  // through the probe, so legacy offers keep their compatibility path.
+  row["values"]["resources"].erase("limits");
+  BOOST_CHECK(!ndnsf::di::detail::advertisedDiskBytes(row).has_value());
+  NativeJson zero{
+    {"values", NativeJson{{"resources", NativeJson{
+      {"limits", NativeJson{{"disk_bytes", 0ULL}}}}}}},
+  };
+  BOOST_CHECK(!ndnsf::di::detail::advertisedDiskBytes(zero).has_value());
+}
+
 BOOST_AUTO_TEST_CASE(PlacementHostMemoryUsesTheDeclaredCapIntersection)
 {
   NativeJson row{
