@@ -612,6 +612,7 @@ NativeRolePlacementProposalV3 NativePreSplitFirstPlacement::proposeRolesImpl(
   // Spec 236 D2: roles that share one Provider must fit its advertised host
   // budget together, not one at a time. Unknown budgets stay compatible.
   std::map<std::string, std::uint64_t> admittedHostBytes;
+  std::map<std::string, std::uint64_t> admittedDiskBytes;
   for (auto role : ordered) {
     if (control) control->requireActive();
     const auto key = ranks.at(role.role).size() == 1 ? role.role : role.role + "#" + std::to_string(role.rank);
@@ -659,6 +660,16 @@ NativeRolePlacementProposalV3 NativePreSplitFirstPlacement::proposeRolesImpl(
         : detail::advertisedHostMemoryBytes(*v4Offer->second);
       const auto roleHost = detail::roleHostMemoryBytes(role.maxSourceBytes,
                                                        role.maxAssembledBytes);
+      const auto advertisedDisk = v4Offer == v4OfferByProvider.end()
+        ? std::optional<std::uint64_t>{}
+        : detail::advertisedDiskBytes(*v4Offer->second);
+      if (advertisedDisk && role.maxAssembledBytes != 0) {
+        const auto alreadyDisk = admittedDiskBytes.find(offer.provider);
+        const auto usedDisk = alreadyDisk == admittedDiskBytes.end() ? 0 : alreadyDisk->second;
+        if (usedDisk > std::numeric_limits<std::uint64_t>::max() - role.maxAssembledBytes ||
+            usedDisk + role.maxAssembledBytes > *advertisedDisk)
+          continue;
+      }
       if (advertisedHost && roleHost) {
         const auto already = admittedHostBytes.find(offer.provider);
         const auto used = already == admittedHostBytes.end() ? 0 : already->second;
@@ -696,6 +707,7 @@ NativeRolePlacementProposalV3 NativePreSplitFirstPlacement::proposeRolesImpl(
     if (const auto charged = detail::roleHostMemoryBytes(role.maxSourceBytes,
                                                         role.maxAssembledBytes))
       admittedHostBytes[provider] += *charged;
+    admittedDiskBytes[provider] += role.maxAssembledBytes;
     role.selectedRole = key;
     role.backend = std::get<10>(choice);
     role.deviceSet = device == "cpu" ? std::vector<std::string>{} : std::vector<std::string>{device};
