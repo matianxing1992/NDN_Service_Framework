@@ -204,6 +204,9 @@ public:
   }
 };
 
+ProviderDiskMedia
+parseProviderDiskMedia(const std::string& value);
+
 struct Options
 {
   std::string planPath;
@@ -274,6 +277,12 @@ struct Options
   int admissionLeaseTtlMs = 60000;
   std::string selectionOfferKeyFile;
   std::string declaredCpuOps;
+  // Spec 236: operator-declared resource caps. Zero keeps the quantity unknown.
+  std::uint64_t limitCpuMillicores = 0;
+  std::uint64_t limitMemoryMiB = 0;
+  std::uint64_t limitDiskMiB = 0;
+  std::uint64_t limitNicMbps = 0;
+  ProviderDiskMedia limitDiskMedia = ProviderDiskMedia::Unknown;
   std::string cudaArenaStrategy;
   std::string cudaGpuMemLimitMb;
   std::string offerBackend = "onnxruntime-cpu";
@@ -1007,6 +1016,22 @@ parseArgs(int argc, char** argv)
     else if (arg == "--declared-cpu-ops") {
       options.declaredCpuOps = readValue();
     }
+    else if (arg == "--limit-cpu-millicores") {
+      options.limitCpuMillicores =
+        parsePositiveInt(readValue(), "--limit-cpu-millicores");
+    }
+    else if (arg == "--limit-memory-mib") {
+      options.limitMemoryMiB = parsePositiveInt(readValue(), "--limit-memory-mib");
+    }
+    else if (arg == "--limit-disk-mib") {
+      options.limitDiskMiB = parsePositiveInt(readValue(), "--limit-disk-mib");
+    }
+    else if (arg == "--limit-nic-mbps") {
+      options.limitNicMbps = parsePositiveInt(readValue(), "--limit-nic-mbps");
+    }
+    else if (arg == "--disk-media") {
+      options.limitDiskMedia = parseProviderDiskMedia(readValue());
+    }
     else if (arg == "--cuda-arena-strategy") {
       options.cudaArenaStrategy = readValue();
     }
@@ -1380,7 +1405,35 @@ printUsage(const char* program)
     << "[--admission-lease-ttl-ms <ms>] "
     << "[--selection-offer-key-file <ed25519.pem>] "
     << "[--offer-backend <name>] [--offer-device <device>] "
-    << "[--offer-can-provision] [--offer-has-model]\n";
+    << "[--offer-can-provision] [--offer-has-model]\n"
+    << "[--limit-cpu-millicores <positive>] [--limit-memory-mib <positive-MiB>] "
+    << "[--limit-disk-mib <positive-MiB>] [--limit-nic-mbps <positive>] "
+    << "[--disk-media ssd|nvme|hdd|network|memory]\n";
+}
+
+ProviderDiskMedia
+parseProviderDiskMedia(const std::string& value)
+{
+  if (value.empty()) {
+    return ProviderDiskMedia::Unknown;
+  }
+  if (value == "ssd") {
+    return ProviderDiskMedia::Ssd;
+  }
+  if (value == "nvme") {
+    return ProviderDiskMedia::Nvme;
+  }
+  if (value == "hdd") {
+    return ProviderDiskMedia::Hdd;
+  }
+  if (value == "network") {
+    return ProviderDiskMedia::Network;
+  }
+  if (value == "memory") {
+    return ProviderDiskMedia::Memory;
+  }
+  throw std::invalid_argument(
+    "--disk-media must be ssd, nvme, hdd, network or memory");
 }
 
 } // namespace
@@ -1784,6 +1837,12 @@ main(int argc, char** argv)
       ProviderResourceProbeConfig resourceConfig;
       resourceConfig.providerName = options.providerName;
       resourceConfig.providerBootId = providerBootId;
+      resourceConfig.limits.cpuMillicores = options.limitCpuMillicores;
+      resourceConfig.limits.hostMemoryBytes = options.limitMemoryMiB * 1024ULL * 1024ULL;
+      resourceConfig.limits.diskBytes = options.limitDiskMiB * 1024ULL * 1024ULL;
+      // Mbps is decimal: one million bits per second, i.e. 125,000 bytes per second.
+      resourceConfig.limits.nicBytesPerSecond = options.limitNicMbps * 125000ULL;
+      resourceConfig.limits.diskMedia = options.limitDiskMedia;
       auto resourceProbe = std::make_shared<LinuxProviderResourceProbe>(resourceConfig);
       auto telemetryCollector = std::make_shared<NativeProviderTelemetryCollector>(
         resourceProbe,
