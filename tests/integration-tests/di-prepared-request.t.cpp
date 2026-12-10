@@ -3593,6 +3593,8 @@ BOOST_AUTO_TEST_CASE(PreparedConversationCommitsTwoNativeTurns)
         if (!context.isStreamed() || !projection.conversationTurnBinding)
           throw std::runtime_error("Di T007 conversation stream projection missing");
         const auto binding = *projection.conversationTurnBinding;
+        if (binding.parentContextEpoch == 1)
+          BOOST_CHECK_EQUAL(projection.deadlineMs + 1, binding.retentionDeadlineMs);
         const bool terminal = context.role() == terminalRole;
         const auto publishToken = [&context, &projection] (std::int64_t token,
                                                             std::uint64_t epoch,
@@ -3828,7 +3830,15 @@ BOOST_AUTO_TEST_CASE(PreparedConversationCommitsTwoNativeTurns)
   // A successful result is already visible to the caller here. Submit the
   // next turn immediately, before any explicit Face pump, and let the normal
   // two-turn path below verify that it commits and remains usable.
-  auto second = conversation.request(Input::inlineBytes({0x04, 0x05, 0x06}), options);
+  auto appendOptions = options;
+  appendOptions.timeout = std::chrono::seconds(620);
+  auto insufficient = appendOptions;
+  insufficient.ackTimeout = std::chrono::seconds(610);
+  BOOST_CHECK_EXCEPTION(conversation.request(Input::inlineBytes({0x04, 0x05, 0x06}), insufficient),
+    DiError, [] (const DiError& error) {
+      return error.code() == "CONVERSATION_RETENTION_SHORTER_THAN_ACK";
+    });
+  auto second = conversation.request(Input::inlineBytes({0x04, 0x05, 0x06}), appendOptions);
   auto checkpoint = conversation.checkpoint();
   const auto checkpointBytes = checkpoint.bytes();
   const auto firstExpiry = nativeParseJson(std::string(checkpointBytes.begin(), checkpointBytes.end()))

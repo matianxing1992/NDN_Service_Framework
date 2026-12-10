@@ -4085,16 +4085,29 @@ NativeInferenceHandle NativeInferenceClient::requestImpl(
     operation->requestId = ndn::Name("/NDNSF/DI/REQUEST").append(operation->publicRequestId).toUri();
     operation->coreRequestId = operation->requestId;
     operation->attempt = 1;
-    // Absolute budget: computed once from the submission clock; waits and
-    // cancels never re-arm it (deadline / operation row, CD-007).
-    operation->deadline = m_now() + std::chrono::milliseconds(options.timeoutMs);
+    // Compute both deadlines at submission. Waits and cancels never re-arm them.
+    const auto submittedAt = m_now();
     // Freeze the wire wall-clock expiry at the same submission boundary.
     // Dispatch/ACK latency must not grant a new relative request budget.
     const auto epochMs = std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::system_clock::now().time_since_epoch()).count();
     if (epochMs <= 0) throw NativeDiError("INVALID_REQUEST_CLOCK", "local", "request",
                                         "request wall clock precedes the epoch");
-    operation->wireDeadlineMs = static_cast<std::uint64_t>(epochMs) + options.timeoutMs;
+    const auto submittedEpochMs = static_cast<std::uint64_t>(epochMs);
+    if (options.conversation) {
+      const auto retentionDeadline = options.conversation->retentionDeadlineMs;
+      if (retentionDeadline <= submittedEpochMs)
+        throw NativeDiError("CONVERSATION_RETENTION_EXPIRED", "conversation", "request",
+                            "conversation retention deadline has expired");
+      // The request must expire strictly before its conversation grant.
+      const auto remainingMs = retentionDeadline - submittedEpochMs - 1;
+      operation->options.timeoutMs = std::min(options.timeoutMs, remainingMs);
+      if (operation->options.timeoutMs <= options.ackTimeoutMs)
+        throw NativeDiError("CONVERSATION_RETENTION_SHORTER_THAN_ACK", "conversation", "request",
+                            "conversation retention cannot cover the ACK window");
+    }
+    operation->deadline = submittedAt + std::chrono::milliseconds(operation->options.timeoutMs);
+    operation->wireDeadlineMs = submittedEpochMs + operation->options.timeoutMs;
     if (operation->options.stream) {
       auto& stream = *operation->options.stream;
       const bool generationRequested = operation->options.generation.has_value() ||
@@ -4210,7 +4223,7 @@ NativeInferenceHandle NativeInferenceClient::requestImpl(
     }
     else {
       auto deadlineSubscription = operation->coreState->resultAsync(
-        std::chrono::milliseconds(options.timeoutMs),
+        std::chrono::milliseconds(operation->options.timeoutMs),
         [weak = std::weak_ptr<NativeInferenceHandle::Operation>(operation)]
         (std::optional<NativeInferenceResult>, std::exception_ptr error) {
           if (!error) return;
