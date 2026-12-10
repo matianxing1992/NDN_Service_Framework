@@ -1,3 +1,4 @@
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-host-memory.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-backend-variant.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanSealer.hpp"
@@ -363,6 +364,14 @@ std::vector<Cost> feasibleChoices(const NativeSelectionRoleV3& role,
               r->freeMemoryMb < chargedDeviceMemoryMb(
                 role, offer, device, backend, nowMs, pinned)) continue;
         }
+        // Spec 236 D2: a known host budget that cannot hold this role's
+        // resident source and assembled bytes is a hard rejection. An unknown
+        // budget keeps the legacy compatibility path.
+        if (v4FallbackOffer != nullptr &&
+            !detail::hostMemoryFits(
+              detail::advertisedHostMemoryBytes(*v4FallbackOffer),
+              detail::roleHostMemoryBytes(role.maxSourceBytes,
+                                          role.maxAssembledBytes))) continue;
         const auto reuse = v4FallbackOffer == nullptr ?
           reuseCost(role, offer, device, backend, nowMs, control) :
           v4FallbackReuseCost(role, offer, device, backend, *v4FallbackOffer,

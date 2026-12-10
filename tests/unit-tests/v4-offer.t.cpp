@@ -3,6 +3,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV4.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-host-memory.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeProviderOfferV4TestAccess.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderRunnerReuseCache.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
@@ -403,6 +404,38 @@ struct Fixture
 }
 
 BOOST_AUTO_TEST_SUITE(Spec194V4Offer)
+
+BOOST_AUTO_TEST_CASE(PlacementHostMemoryUsesTheDeclaredCapIntersection)
+{
+  NativeJson row{
+    {"values", NativeJson{
+      {"resources", NativeJson{
+        {"host_available_memory_bytes", 8'000'000ULL},
+        {"limits", NativeJson{{"host_memory_bytes", 3'000'000ULL}}},
+      }},
+    }},
+  };
+  const auto advertised = ndnsf::di::detail::advertisedHostMemoryBytes(row);
+  BOOST_REQUIRE(advertised.has_value());
+  BOOST_CHECK_EQUAL(*advertised, 3'000'000ULL);
+  BOOST_CHECK(ndnsf::di::detail::hostMemoryFits(advertised,
+    ndnsf::di::detail::roleHostMemoryBytes(1'000'000, 1'500'000)));
+  BOOST_CHECK(!ndnsf::di::detail::hostMemoryFits(advertised,
+    ndnsf::di::detail::roleHostMemoryBytes(2'000'000, 1'500'000)));
+
+  // Without a declared cap the kernel figure is the budget.
+  row["values"]["resources"].erase("limits");
+  const auto uncapped = ndnsf::di::detail::advertisedHostMemoryBytes(row);
+  BOOST_REQUIRE(uncapped.has_value());
+  BOOST_CHECK_EQUAL(*uncapped, 8'000'000ULL);
+
+  // A row without resource facts leaves the quantity unknown, not zero.
+  NativeJson legacy{{"values", NativeJson::object()}};
+  BOOST_CHECK(!ndnsf::di::detail::advertisedHostMemoryBytes(legacy).has_value());
+  BOOST_CHECK(ndnsf::di::detail::hostMemoryFits(std::nullopt,
+    ndnsf::di::detail::roleHostMemoryBytes(9'000'000, 9'000'000)));
+  BOOST_CHECK(!ndnsf::di::detail::roleHostMemoryBytes(0, 0).has_value());
+}
 
 BOOST_AUTO_TEST_CASE(DeclaredResourceLimitsRideTheOfferAsAVersionedExtension)
 {
