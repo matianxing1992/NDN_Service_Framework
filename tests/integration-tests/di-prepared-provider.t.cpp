@@ -2397,7 +2397,10 @@ BOOST_AUTO_TEST_CASE(ProviderArtifactCachePinsEvictsAndSeparatesIdentity)
   stepped.plan.steps.front().artifactEntry = "second-entry";
   auto secondStep = cache.acquireWithRunner(key, stepped, control, makeArtifact);
   BOOST_REQUIRE(secondStep);
-  BOOST_CHECK(!secondStep.cacheHit());
+  // artifactEntry is a plan-owned rebinding target: the cache keeps one
+  // immutable artifact and the current plan supplies the entry id, so changing
+  // only that id must still hit (nativeRoleStepContractDigest clears it).
+  BOOST_CHECK(secondStep.cacheHit());
   secondStep = {};
   cache.invalidate(key, stepped);
   auto invalidatedStep = cache.acquireWithRunner(key, stepped, control, makeArtifact);
