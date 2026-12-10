@@ -8027,6 +8027,75 @@ BOOST_AUTO_TEST_CASE(LinuxProviderResourceProbeParsesExactMemoryFacts)
   BOOST_CHECK(snapshot.errorCode.empty());
 }
 
+BOOST_AUTO_TEST_CASE(ProviderResourceLimitsIntersectWithMeasuredAvailability)
+{
+  ProviderResourceProbeConfig config;
+  config.providerName = "/provider/limits";
+  config.providerBootId = "boot-limits";
+  config.limits.cpuMillicores = 1500;
+  config.limits.hostMemoryBytes = 2'000'000;
+  config.limits.diskBytes = 64'000'000;
+  config.limits.nicBytesPerSecond = 125'000'000;
+  config.limits.diskMedia = ProviderDiskMedia::Nvme;
+  LinuxProviderResourceProbe probe(config, [] (const std::string& path,
+                                                std::chrono::milliseconds) {
+    if (path == "/proc/meminfo") {
+      return ResourceTextRead{ResourceProbeStatus::Measured,
+                              "MemTotal:       8000 kB\nMemAvailable:   3000 kB\n", ""};
+    }
+    if (path == "/proc/self/status") {
+      return ResourceTextRead{ResourceProbeStatus::Measured,
+                              "Name:\tdi-native\nVmRSS:\t1250 kB\n", ""};
+    }
+    return ResourceTextRead{ResourceProbeStatus::Unsupported, "", "unsupported-source"};
+  });
+
+  const auto snapshot = probe.sample(std::chrono::milliseconds(25));
+  BOOST_CHECK(snapshot.isMeasured());
+  BOOST_CHECK(snapshot.limits.isDeclared());
+  BOOST_CHECK_EQUAL(snapshot.limits.cpuMillicores, 1500U);
+  BOOST_CHECK(std::string(toString(snapshot.limits.diskMedia)) == "nvme");
+  // The kernel reports 3,072,000 B available; the declared 2,000,000 B cap wins.
+  BOOST_CHECK_EQUAL(snapshot.hostAvailableMemoryBytes, 3'072'000U);
+  BOOST_CHECK_EQUAL(snapshot.effectiveAvailableMemoryBytes(), 2'000'000U);
+  BOOST_CHECK_EQUAL(snapshot.effectiveCpuMillicores(), 1500U);
+}
+
+BOOST_AUTO_TEST_CASE(ProviderResourceLimitsLeaveUnmeasuredQuantitiesUnknown)
+{
+  ProviderResourceProbeConfig config;
+  config.providerName = "/provider/plain";
+  config.providerBootId = "boot-plain";
+  LinuxProviderResourceProbe probe(config, [] (const std::string& path,
+                                                std::chrono::milliseconds) {
+    if (path == "/proc/meminfo") {
+      return ResourceTextRead{ResourceProbeStatus::Measured,
+                              "MemTotal:       8000 kB\nMemAvailable:   3000 kB\n", ""};
+    }
+    if (path == "/proc/self/status") {
+      return ResourceTextRead{ResourceProbeStatus::Measured,
+                              "Name:\tdi-native\nVmRSS:\t1250 kB\n", ""};
+    }
+    return ResourceTextRead{ResourceProbeStatus::Unsupported, "", "unsupported-source"};
+  });
+  const auto snapshot = probe.sample(std::chrono::milliseconds(25));
+  BOOST_CHECK(snapshot.isMeasured());
+  BOOST_CHECK(!snapshot.limits.isDeclared());
+  BOOST_CHECK_EQUAL(snapshot.effectiveAvailableMemoryBytes(), snapshot.hostAvailableMemoryBytes);
+  BOOST_CHECK_EQUAL(snapshot.effectiveCpuMillicores(), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(ProviderResourceLimitsRejectUnitMistakes)
+{
+  ProviderResourceLimits mediaWithoutCap;
+  mediaWithoutCap.diskMedia = ProviderDiskMedia::Ssd;
+  BOOST_CHECK_THROW(mediaWithoutCap.validate(), std::invalid_argument);
+
+  ProviderResourceLimits absurdCpu;
+  absurdCpu.cpuMillicores = 1000ULL * 4097ULL;
+  BOOST_CHECK_THROW(absurdCpu.validate(), std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_CASE(LinuxProviderResourceProbeFailsClosedAndRedactsReaderErrors)
 {
   const std::vector<ResourceProbeStatus> statuses = {

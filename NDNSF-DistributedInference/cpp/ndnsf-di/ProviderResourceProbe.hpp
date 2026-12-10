@@ -43,6 +43,64 @@ toString(ResourceProbeStatus status) noexcept
   return "unsupported";
 }
 
+/** Storage medium the Provider declares for its artifact/state directory. The
+ * category is an operator fact: it changes cost grouping but is never measured. */
+enum class ProviderDiskMedia
+{
+  Unknown,
+  Ssd,
+  Nvme,
+  Hdd,
+  Network,
+  Memory
+};
+
+inline const char*
+toString(ProviderDiskMedia media) noexcept
+{
+  switch (media) {
+  case ProviderDiskMedia::Unknown:
+    return "unknown";
+  case ProviderDiskMedia::Ssd:
+    return "ssd";
+  case ProviderDiskMedia::Nvme:
+    return "nvme";
+  case ProviderDiskMedia::Hdd:
+    return "hdd";
+  case ProviderDiskMedia::Network:
+    return "network";
+  case ProviderDiskMedia::Memory:
+    return "memory";
+  }
+  return "unknown";
+}
+
+/** Per-Provider resource caps declared by the operator at startup.
+ *
+ * Units are explicit and fixed by the contract: CPU is thousandths of a core
+ * (the cgroup quota unit), memory/disk/NIC are the stated byte or byte-per-second
+ * quantities. A zero field means "not declared", which keeps the observed value
+ * authoritative instead of inventing a limit.
+ */
+struct ProviderResourceLimits
+{
+  std::uint64_t cpuMillicores = 0;
+  std::uint64_t hostMemoryBytes = 0;
+  std::uint64_t diskBytes = 0;
+  std::uint64_t nicBytesPerSecond = 0;
+  ProviderDiskMedia diskMedia = ProviderDiskMedia::Unknown;
+
+  bool
+  isDeclared() const noexcept
+  {
+    return cpuMillicores != 0 || hostMemoryBytes != 0 || diskBytes != 0 ||
+           nicBytesPerSecond != 0 || diskMedia != ProviderDiskMedia::Unknown;
+  }
+
+  /** Reject values the offer contract cannot carry in its declared units. */
+  void validate() const;
+};
+
 struct ProviderResourceSnapshot
 {
   ResourceProbeStatus status = ResourceProbeStatus::Unsupported;
@@ -60,6 +118,31 @@ struct ProviderResourceSnapshot
   // is represented by the other measured fields.
   std::vector<std::string> visibleDevices;
   std::string topologyDigest;
+  /** Operator-declared caps; empty/zero fields stay unknown. */
+  ProviderResourceLimits limits;
+
+  /** Memory a placement may admit: the declared cap intersected with the value
+   * the kernel currently reports. Zero means the quantity is unknown. */
+  std::uint64_t
+  effectiveAvailableMemoryBytes() const noexcept
+  {
+    if (hostAvailableMemoryBytes == 0) {
+      return 0;
+    }
+    if (limits.hostMemoryBytes == 0) {
+      return hostAvailableMemoryBytes;
+    }
+    return hostAvailableMemoryBytes < limits.hostMemoryBytes
+             ? hostAvailableMemoryBytes
+             : limits.hostMemoryBytes;
+  }
+
+  /** CPU capacity in millicores: only the declared quota is provable locally. */
+  std::uint64_t
+  effectiveCpuMillicores() const noexcept
+  {
+    return limits.cpuMillicores;
+  }
 
   bool
   hasValidTopology() const noexcept
@@ -113,6 +196,7 @@ struct ProviderResourceProbeConfig
   std::chrono::milliseconds readTimeout{250};
   std::chrono::milliseconds maximumAge{2000};
   std::vector<std::string> visibleDevices;
+  ProviderResourceLimits limits;
 };
 
 class ProviderResourceProbe

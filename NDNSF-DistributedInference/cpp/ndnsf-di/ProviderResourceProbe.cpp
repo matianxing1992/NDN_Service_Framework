@@ -7,12 +7,37 @@
 #include <limits>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 #include <cstdlib>
 #include <openssl/sha.h>
 
 namespace ndnsf::di {
+namespace {
+
+bool
+limitsAreContradictory(const ProviderResourceLimits& limits)
+{
+  return limits.diskBytes == 0 && limits.diskMedia != ProviderDiskMedia::Unknown;
+}
+
+} // namespace
+
+void
+ProviderResourceLimits::validate() const
+{
+  // One core is 1000 millicores; a multi-core quota is any positive multiple.
+  // Values above 1000 * 4096 cannot come from a cgroup v2 cpu.max quota and are
+  // treated as a unit mistake rather than a deliberate cap.
+  if (cpuMillicores > 1000ULL * 4096ULL) {
+    throw std::invalid_argument("provider cpu limit exceeds the cgroup milicore ceiling");
+  }
+  if (limitsAreContradictory(*this)) {
+    throw std::invalid_argument("provider disk media is declared without a byte cap");
+  }
+}
+
 namespace {
 
 constexpr std::size_t MAX_PROC_TEXT_BYTES = 1024 * 1024;
@@ -183,9 +208,11 @@ public:
     : config(std::move(config))
     , reader(reader ? std::move(reader) : TextReader(readProcText))
   {
+    this->config.limits.validate();
     latestSnapshot.source = "linux-proc";
     latestSnapshot.providerName = this->config.providerName;
     latestSnapshot.providerBootId = this->config.providerBootId;
+    latestSnapshot.limits = this->config.limits;
     latestSnapshot.errorCode = "not-sampled";
   }
 
@@ -208,6 +235,7 @@ public:
     snapshot.measuredAtMs = nowMs();
     snapshot.visibleDevices = configuredDevices(config);
     snapshot.topologyDigest = topologyDigest(snapshot.visibleDevices);
+    snapshot.limits = config.limits;
     if (snapshot.providerName.empty() || snapshot.providerBootId.empty()) {
       snapshot.status = ResourceProbeStatus::IdentityMismatch;
       snapshot.errorCode = "probe-identity-missing";
