@@ -508,6 +508,17 @@ BOOST_AUTO_TEST_CASE(DeclaredResourceLimitsRideTheOfferAsAVersionedExtension)
   auto unknownMedia = limitedRow;
   unknownMedia["limits"]["disk_media"] = "tape";
   BOOST_CHECK_THROW(ndnsf::di::detail::validateNativeProviderResourceRowForTest(unknownMedia), std::invalid_argument);
+  // The extension has a closed key set: an unknown limit field is a contract
+  // violation, not something a future writer may append silently.
+  auto extraKey = limitedRow;
+  extraKey["limits"]["cpu_shares"] = 512;
+  BOOST_CHECK_THROW(ndnsf::di::detail::validateNativeProviderResourceRowForTest(extraKey), std::invalid_argument);
+  // An all-zero limits object carries no fact and is refused.
+  auto emptyLimits = limitedRow;
+  emptyLimits["limits"] = NativeJson{{"cpu_millicores", 0}, {"host_memory_bytes", 0},
+                                     {"disk_bytes", 0}, {"nic_bytes_per_second", 0},
+                                     {"disk_media", "unknown"}};
+  BOOST_CHECK_THROW(ndnsf::di::detail::validateNativeProviderResourceRowForTest(emptyLimits), std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_CASE(AutomaticRequestVersionUsesExistingOfferAdmission)
