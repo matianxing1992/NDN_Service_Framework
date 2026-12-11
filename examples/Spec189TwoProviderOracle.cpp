@@ -3919,6 +3919,157 @@ validateDeepSeekStateReconciliationProbe(const std::filesystem::path& path)
 }
 
 NativeJson
+bindReferenceSource(const NativeJson& requesterConfig,
+                    const std::filesystem::path& referenceSourcePath, NativeJson& receipt)
+{
+  auto referenceRequester = requesterConfig;
+  if (!referenceSourcePath.empty()) {
+    const int sourceFd = ::open(referenceSourcePath.c_str(),
+                               O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (sourceFd < 0) chainFailure("reference-source-descriptor-open");
+    const auto closeSource = ndn::make_scope_exit([sourceFd] { ::close(sourceFd); });
+    struct stat sourceStat{};
+    if (::fstat(sourceFd, &sourceStat) != 0 || !S_ISREG(sourceStat.st_mode) ||
+        sourceStat.st_size < 0 || sourceStat.st_size > 16384)
+      chainFailure("reference-source-descriptor-bound");
+    std::array<char, 16385> sourceBytes{};
+    std::size_t sourceSize = 0;
+    while (sourceSize < sourceBytes.size()) {
+      const auto count = ::read(sourceFd, sourceBytes.data() + sourceSize,
+                                sourceBytes.size() - sourceSize);
+      if (count < 0 && errno == EINTR) continue;
+      if (count < 0) chainFailure("reference-source-descriptor-read");
+      if (count == 0) break;
+      sourceSize += static_cast<std::size_t>(count);
+    }
+    if (sourceSize > 16384) chainFailure("reference-source-descriptor-bound");
+    const auto descriptor = ndnsf::di::nativeParseJson(
+      std::string(sourceBytes.data(), sourceSize));
+    if (!descriptor.is_object() || descriptor.size() != 2 ||
+        descriptor.value("schema", "") != "ndnsf-di-model-reference-source-v1" ||
+        !descriptor.contains("source") || !descriptor.at("source").is_object())
+      chainFailure("reference-source-descriptor");
+    const auto& supplied = descriptor.at("source");
+    auto expectedIdentity = requesterConfig.at("catalog").at("source");
+    auto suppliedIdentity = supplied;
+    for (const auto* key : {"file", "initializer_file"}) {
+      expectedIdentity.erase(key);
+      suppliedIdentity.erase(key);
+    }
+    if (suppliedIdentity != expectedIdentity) chainFailure("reference-source-identity");
+    auto& referenceSource = referenceRequester.at("catalog").at("source");
+    for (const auto* key : {"file", "initializer_file"}) {
+      const bool required = std::string(key) == "file" ||
+        expectedIdentity.value("initializer_bytes", std::uint64_t{0}) != 0;
+      if (!required && supplied.contains(key)) chainFailure("reference-source-extra-path");
+      if (!required) continue;
+      if (!supplied.contains(key) || !supplied.at(key).is_string() ||
+          supplied.at(key).get<std::string>().empty() ||
+          !std::filesystem::path(supplied.at(key).get<std::string>()).is_absolute())
+        chainFailure("reference-source-absolute-path");
+      referenceSource[key] = supplied.at(key);
+    }
+    receipt["referenceSourceIdentity"] = ndnsf::di::nativePlanningDigest(
+      ndnsf::di::nativeCanonicalJson(expectedIdentity));
+  }
+  return referenceRequester;
+}
+
+NativeJson
+validateIndependentOnnxDeployment(const NativeJson& config, const NativeJson& requester,
+                                  const std::filesystem::path& root,
+                                  const std::string& requesterId,
+                                  const std::string& boot, const std::string& digest,
+                                  const std::filesystem::path& referenceSource,
+                                  bool requireMultiToken)
+{
+  if (requester.at("request").value("generation_mode", "") != "TOKEN_STREAMING" ||
+      requester.at("request").value("task", "") != "text-generation" ||
+      requester.contains("conversation") || requester.contains("kv_handoff") ||
+      config.value("warmup_first_turn", false))
+    chainFailure("independent-onnx-configuration");
+  const auto& turns = requester.at("turns");
+  if (!turns.is_array() || turns.empty() || turns.size() > 8)
+    chainFailure("independent-onnx-turn-count");
+  const auto rounds = static_cast<unsigned>(turns.size());
+  const auto statsPath = requester.at("statistics_file").get<std::string>();
+  auto expected = config.at("requester");
+  if (!expected.contains("statistics_file")) {
+    const auto defaultPath = root / (requesterId + "-statistics.jsonl");
+    if (std::filesystem::path(statsPath) != defaultPath)
+      chainFailure("independent-onnx-statistics-path");
+    expected["statistics_file"] = defaultPath.string();
+  }
+  if (expected != requester)
+    chainFailure("independent-onnx-requester-binding");
+
+  const auto requesterRows = readStatistics(statsPath,
+    "ndnsf-di-native-requester-statistics-v1", rounds, false);
+  std::map<std::string, unsigned> requestTurns;
+  std::set<std::filesystem::path> outputPaths;
+  for (unsigned i = 0; i < rounds; ++i) {
+    const auto& row = requesterRows.requests.at(i);
+    const auto id = row.at("requestId").get<std::string>();
+    const auto out = std::filesystem::canonical(turns.at(i).at("output_file").get<std::string>());
+    if (id.empty() || !requestTurns.emplace(id, i).second || !outputPaths.insert(out).second ||
+        nonnegativeInteger(row.at("turn")) != i || row.at("completed") != true ||
+        row.at("terminalSeen") != true || row.at("streaming") != true ||
+        row.at("checkpointWritten") != false)
+      chainFailure("independent-onnx-terminal-or-output");
+  }
+
+  std::vector<std::set<std::string>> executedRoles(rounds);
+  std::set<std::string> runtimeVersions;
+  for (const auto& actor : config.at("actors")) {
+    if (actor.at("kind") != "provider") continue;
+    const auto id = actor.at("id").get<std::string>();
+    const auto defaultPath = (root / (id + "-statistics.jsonl")).string();
+    const auto path = actor.value("parameters", NativeJson::object())
+      .value("statistics-file", defaultPath);
+    const auto rows = readStatistics(path, "ndnsf-di-native-request-statistics-v1",
+                                     rounds, true, true);
+    if (rows.provider != actor.at("identity"))
+      chainFailure("independent-onnx-provider-identity");
+    for (const auto& row : rows.requests) {
+      const auto request = requestTurns.find(row.at("requestId").get<std::string>());
+      if (request == requestTurns.end())
+        chainFailure("independent-onnx-provider-request");
+      const auto turn = request->second;
+      const auto& evidence = row.at("finalExecutionEvidence");
+      const auto role = row.at("role").get<std::string>();
+      if (role.empty() || !executedRoles.at(turn).insert(role).second ||
+          row.at("provider") != rows.provider || row.at("providerBootId") != rows.boot ||
+          row.at("completionAdmitted") != true || !row.at("failureReason").is_null() ||
+          row.at("planDigest") != requesterRows.requests.at(turn).at("planDigest") ||
+          evidence.at("requestId") != request->first || evidence.at("planDigest") != row.at("planDigest") ||
+          evidence.at("executionCompleted") != "true" || evidence.at("realCompute") != "true" ||
+          evidence.at("device").at("kind") != "cpu")
+        chainFailure("independent-onnx-provider-execution");
+      runtimeVersions.insert(evidence.at("runtimeVersion").get<std::string>());
+    }
+  }
+  if (runtimeVersions.size() != 1 ||
+      std::any_of(executedRoles.begin(), executedRoles.end(),
+                  [] (const auto& roles) { return roles.empty(); }))
+    chainFailure("independent-onnx-provider-runtime");
+  NativeJson receipt = {{"scope", "deployment-unsplit-independent-output"},
+    {"bootId", boot}, {"configurationSha256", digest}, {"cleanup", "ZERO_NONFORCED"}};
+  const auto referenceRequester = bindReferenceSource(requester, referenceSource, receipt);
+  auto reference = spec220::oracle::validateOnnxReference(referenceRequester, *runtimeVersions.begin());
+  for (unsigned i = 0; i < rounds; ++i) {
+    const auto& row = requesterRows.requests.at(i);
+    auto& round = reference.at("rounds").at(i);
+    const auto count = round.at("tokenIds").size();
+    if (nonnegativeInteger(row.at("observedEvents")) != count || (requireMultiToken && count < 2))
+      chainFailure("independent-onnx-stream-count");
+    round["requestId"] = row.at("requestId");
+    round["executedRoles"] = executedRoles.at(i);
+  }
+  receipt["modelReference"] = std::move(reference);
+  return receipt;
+}
+
+NativeJson
 validateDeployment(const std::filesystem::path& statePath, bool requireMultiToken,
                    bool requireDistributedGpu = false, bool modelReference = false,
                    const std::filesystem::path& referenceSourcePath = {},
@@ -4030,12 +4181,14 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
       {"modelReference", std::move(reference)}, {"checkpointAuthentication", "VERIFIED"},
       {"providerRuntimeVersionMatch", "NOT_EVALUATED"}, {"cleanup", "ZERO_NONFORCED"}};
   }
-  // Spec 272 C8: an independent-request deployment has no conversation; the
-  // DeepSeek tensor branch must run before the conversation configuration is
-  // required, and it fails explicitly when its independent reference is absent.
-  if (request.contains("independent_requests") &&
-      request.at("independent_requests").is_boolean() &&
-      request.at("independent_requests") == true) {
+  if (request.value("independent_requests", false)) {
+    if (modelReference) {
+      if (slurm || requireDistributedGpu || cudaReferenceDevice || exact || fixed ||
+          !deepseekReferenceIndex.empty())
+        chainFailure("independent-onnx-reference-options");
+      return validateIndependentOnnxDeployment(config, requesterConfig, requesterRoot,
+        requesterId, boot, digest, referenceSourcePath, requireMultiToken);
+    }
     return validateIndependentDeepSeekDeployment(root, config, state, boot, digest,
       requesterId, requesterRoot, requesterConfig, roleReceipts,
       deepseekReferenceIndex, deepseekDiagnostic, requireDistributedGpu);
@@ -4662,56 +4815,7 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
       for (const auto& row : provider.requests)
         versions.insert(row.at("finalExecutionEvidence").at("runtimeVersion").get<std::string>());
     if (versions.size() != 1) chainFailure("reference-provider-runtime-version");
-    auto referenceRequester = requesterConfig;
-    if (!referenceSourcePath.empty()) {
-      const int sourceFd = ::open(referenceSourcePath.c_str(),
-                                 O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-      if (sourceFd < 0) chainFailure("reference-source-descriptor-open");
-      const auto closeSource = ndn::make_scope_exit([sourceFd] { ::close(sourceFd); });
-      struct stat sourceStat{};
-      if (::fstat(sourceFd, &sourceStat) != 0 || !S_ISREG(sourceStat.st_mode) ||
-          sourceStat.st_size < 0 || sourceStat.st_size > 16384)
-        chainFailure("reference-source-descriptor-bound");
-      std::array<char, 16385> sourceBytes{};
-      std::size_t sourceSize = 0;
-      while (sourceSize < sourceBytes.size()) {
-        const auto count = ::read(sourceFd, sourceBytes.data() + sourceSize,
-                                  sourceBytes.size() - sourceSize);
-        if (count < 0 && errno == EINTR) continue;
-        if (count < 0) chainFailure("reference-source-descriptor-read");
-        if (count == 0) break;
-        sourceSize += static_cast<std::size_t>(count);
-      }
-      if (sourceSize > 16384) chainFailure("reference-source-descriptor-bound");
-      const auto descriptor = ndnsf::di::nativeParseJson(
-        std::string(sourceBytes.data(), sourceSize));
-      if (!descriptor.is_object() || descriptor.size() != 2 ||
-          descriptor.value("schema", "") != "ndnsf-di-model-reference-source-v1" ||
-          !descriptor.contains("source") || !descriptor.at("source").is_object())
-        chainFailure("reference-source-descriptor");
-      const auto& supplied = descriptor.at("source");
-      auto expectedIdentity = requesterConfig.at("catalog").at("source");
-      auto suppliedIdentity = supplied;
-      for (const auto* key : {"file", "initializer_file"}) {
-        expectedIdentity.erase(key);
-        suppliedIdentity.erase(key);
-      }
-      if (suppliedIdentity != expectedIdentity) chainFailure("reference-source-identity");
-      auto& referenceSource = referenceRequester.at("catalog").at("source");
-      for (const auto* key : {"file", "initializer_file"}) {
-        const bool required = std::string(key) == "file" ||
-          expectedIdentity.value("initializer_bytes", std::uint64_t{0}) != 0;
-        if (!required && supplied.contains(key)) chainFailure("reference-source-extra-path");
-        if (!required) continue;
-        if (!supplied.contains(key) || !supplied.at(key).is_string() ||
-            supplied.at(key).get<std::string>().empty() ||
-            !std::filesystem::path(supplied.at(key).get<std::string>()).is_absolute())
-          chainFailure("reference-source-absolute-path");
-        referenceSource[key] = supplied.at(key);
-      }
-      receipt["referenceSourceIdentity"] = ndnsf::di::nativePlanningDigest(
-        ndnsf::di::nativeCanonicalJson(expectedIdentity));
-    }
+    auto referenceRequester = bindReferenceSource(requesterConfig, referenceSourcePath, receipt);
     std::vector<spec220::oracle::CompleteKvCapture> captures;
     if (exact) {
       for (std::size_t i = 0; i < providers.size(); ++i) {
