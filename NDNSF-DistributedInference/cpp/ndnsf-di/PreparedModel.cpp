@@ -578,6 +578,7 @@ struct RequestHandle::State
 {
   std::function<std::string()> id;
   std::function<RequestStatus()> status;
+  std::function<RequestProgress()> progress;
   std::function<Result(std::chrono::milliseconds)> result;
   std::function<void()> cancel;
   std::function<EventReader()> events;
@@ -611,6 +612,14 @@ RequestStatus RequestHandle::status() const
   if (!m_state || !m_state->status)
     throw DiError("INVALID_HANDLE", "local", "handle", "request handle is empty");
   return m_state->status();
+}
+
+RequestProgress
+RequestHandle::progress() const
+{
+  if (!m_state || !m_state->progress)
+    throw DiError("INVALID_HANDLE", "local", "handle", "request handle is empty");
+  return m_state->progress();
 }
 
 Result RequestHandle::result() const
@@ -873,6 +882,23 @@ NativeRequestOptions PreparedModel::projectOptions(const RequestOptions& options
                     std::string("invalid provider identity: ") + error.what());
     }
   }
+  if (native.outputMode == FULL_WITH_PROGRESS) {
+    if (m_package->capabilities.streaming || options.generation ||
+        (options.stream && (!options.stream->enabled || options.stream->allowReplacement ||
+                            options.stream->maxReplacements != 0)))
+      throw DiError("INVALID_STREAM_OPTIONS", "local", "request",
+                    "full-result progress requires a non-token stream without replacement");
+    native.stream.emplace();
+    // The reliable transport reserves a cursor for End as well as application events.
+    native.stream->maxEvents = 1024;
+    if (options.stream) {
+      native.stream->interestLifetimeMs = options.stream->interestLifetimeMs;
+      native.stream->maxEventRetries = options.stream->maxEventRetries;
+    }
+    if (options.placement && !options.placement->m_strategy)
+      throw DiError("STRATEGY_NOT_FOUND", "local", "request", "placement strategy is unavailable");
+    return native;
+  }
   if (native.outputMode != "FULL" && native.outputMode != "TOKEN_STREAMING")
     throw DiError("INVALID_ARGUMENT", "local", "request", "unsupported request output mode");
   const bool verifiedStreamingDefault = m_package->capabilities.streaming;
@@ -1084,6 +1110,7 @@ RequestHandle PreparedModel::requestInternal(
     state->packageLease = std::move(requestLease);
     state->defaultTimeout = options.timeout;
     state->id = [native] { return native->requestId(); };
+    state->progress = [native] { return native->progress(); };
     state->status = [native] {
       switch (native->status()) {
       case NativeRequestStatus::Pending: return RequestStatus::Pending;

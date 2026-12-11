@@ -213,6 +213,13 @@ WanLoopModelRunner::run(const RoleExecutionContext& ctx)
     sampler.advance(step, conditioned, unconditioned,
                     static_cast<float>(m_config.guidance), guard);
     ++iteration;
+    if (ctx.streamEventSink) {
+      const auto event = nativeCanonicalJson(NativeJson{
+        {"schema", "ndnsf-di-wan-denoise-progress-v1"}, {"completed", iteration},
+        {"total", m_config.steps}});
+      if (!ctx.streamEventSink({event.begin(), event.end()}))
+        throw std::runtime_error("Wan denoise progress publication failed");
+    }
     const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::steady_clock::now() - loopStart).count();
     std::fprintf(stderr, "NDNSF_DI_PROVIDER_LOOP_PROGRESS iteration=%llu total=%llu"

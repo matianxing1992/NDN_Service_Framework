@@ -1973,6 +1973,9 @@ BOOST_AUTO_TEST_CASE(PreparedRequestsSharePackageButAllocateIndependentIds)
   options.ackTimeout = std::chrono::milliseconds(50);
   auto first = user.request(prepared, bytes, options);
   auto second = user.request(prepared, bytes, options);
+  const auto progress = first.progress();
+  BOOST_CHECK(!progress.completed);
+  BOOST_CHECK(!progress.total);
   BOOST_REQUIRE(!first.id().empty());
   BOOST_REQUIRE(!second.id().empty());
   BOOST_CHECK(first.id() != second.id());
@@ -2021,6 +2024,12 @@ BOOST_AUTO_TEST_CASE(StreamingRequestReaderPreservesTerminalEventAcrossCancel)
   options.ackTimeout = std::chrono::milliseconds(50);
   options.stream = StreamOptions{true};
   auto handle = runtime->user().request(prepared, Input::inlineBytes({0x01, 0x02, 0x03}), options);
+  const auto pending = handle.progress();
+  BOOST_REQUIRE(pending.completed);
+  BOOST_REQUIRE(pending.total);
+  BOOST_CHECK_EQUAL(*pending.completed, 0U);
+  BOOST_CHECK_EQUAL(*pending.total, 32U);
+  BOOST_CHECK(pending.failureCode.empty());
   auto reader = handle.events();
   BOOST_CHECK_EXCEPTION(reader.next(std::chrono::milliseconds(0)), DiError,
                         [] (const DiError& error) {
@@ -2053,6 +2062,10 @@ BOOST_AUTO_TEST_CASE(StreamingRequestReaderPreservesTerminalEventAcrossCancel)
   BOOST_CHECK(terminal->terminal);
   BOOST_CHECK_EQUAL(terminal->requestId, handle.id());
   BOOST_CHECK_EQUAL(terminal->sequence, 1U);
+  const auto cancelled = handle.progress();
+  BOOST_CHECK(cancelled.phase == RequestPhase::CANCELLED);
+  BOOST_CHECK_EQUAL(cancelled.failureCode, "CANCELLED");
+  BOOST_CHECK_EQUAL(cancelled.failureBoundary, "request");
   BOOST_CHECK_EQUAL(cancelledCallbacks->load(std::memory_order_relaxed), 0U);
   BOOST_CHECK_EXCEPTION(movedReader.next(std::chrono::milliseconds(0)), DiError,
                         [] (const DiError& error) {
@@ -3505,6 +3518,8 @@ BOOST_AUTO_TEST_CASE(PreparedConversationCommitsTwoNativeTurns)
 
   auto ackCount = std::make_shared<std::atomic<unsigned>>(0);
   auto completedTurns = std::make_shared<std::atomic<unsigned>>(0);
+  std::promise<void> allowSecondToken;
+  const auto secondTokenAllowed = allowSecondToken.get_future().share();
   environment.provider().addCollaborationHandler(
     ndn::Name(serviceName),
     [offerConfig, ackCount] (const ndn_service_framework::RequestMessage& request) {
@@ -3525,7 +3540,8 @@ BOOST_AUTO_TEST_CASE(PreparedConversationCommitsTwoNativeTurns)
       decision.pendingStateTtlMs = issued->pendingStateTtlMs;
       return decision;
     },
-    [model, serviceName, providerName, policyDigest, terminalRole, completedTurns] (
+    [model, serviceName, providerName, policyDigest, terminalRole, completedTurns,
+     secondTokenAllowed] (
       ndn_service_framework::ServiceProvider::CollaborationContext& context,
       const ndn_service_framework::RequestMessage&) {
       try {
@@ -3620,6 +3636,9 @@ BOOST_AUTO_TEST_CASE(PreparedConversationCommitsTwoNativeTurns)
           }
           else {
             publishToken(1, 1, "1", "a", "NONE");
+            if (secondTokenAllowed.wait_for(std::chrono::seconds(20)) !=
+                std::future_status::ready)
+              throw std::runtime_error("Di T007 progress observation timed out");
             publishToken(2, 2, "1,2", "b", "EOS");
           }
           const auto final = nativeCanonicalJson(NativeJson{
@@ -3823,10 +3842,36 @@ BOOST_AUTO_TEST_CASE(PreparedConversationCommitsTwoNativeTurns)
   // sanitizer observes the production exception boundary without coupling it
   // to this integration test's large stack frame.
   BOOST_CHECK(conversationRejectsBusyTurn(conversation, options));
+  const auto initialProgress = first.progress();
+  BOOST_REQUIRE(initialProgress.total);
+  BOOST_CHECK_EQUAL(*initialProgress.total, 8U);
+  BOOST_REQUIRE(initialProgress.completed);
+  BOOST_CHECK_EQUAL(*initialProgress.completed, 0U);
+  RequestProgress liveProgress;
+  const auto liveDeadline = std::chrono::steady_clock::now() + conversationResultWait;
+  const auto observedExecution = [&] {
+    liveProgress = first.progress();
+    return liveProgress.phase == RequestPhase::EXECUTING ||
+           first.status() != RequestStatus::Pending;
+  };
+  while (std::chrono::steady_clock::now() < liveDeadline && !observedExecution())
+    environment.pumpUntil(observedExecution);
+  allowSecondToken.set_value();
+  BOOST_CHECK(liveProgress.phase == RequestPhase::EXECUTING);
+  BOOST_REQUIRE(liveProgress.completed);
+  BOOST_CHECK_EQUAL(*liveProgress.completed, 1U);
   pumpUntilRequestTerminal(environment, first, conversationTimeout);
   Result firstResult;
   firstResult = first.result(std::chrono::milliseconds(0));
   BOOST_CHECK(!firstResult.payload.empty());
+  const auto firstProgress = first.progress();
+  const auto firstOutput = nativeParseJson(
+    std::string(firstResult.payload.begin(), firstResult.payload.end()));
+  BOOST_CHECK(firstProgress.phase == RequestPhase::SUCCEEDED);
+  BOOST_REQUIRE(firstProgress.completed);
+  BOOST_CHECK_EQUAL(*firstProgress.completed, firstOutput.at("tokenIds").size());
+  BOOST_CHECK_GE(*firstProgress.completed, *liveProgress.completed);
+  BOOST_CHECK(firstProgress.failureCode.empty());
   // A successful result is already visible to the caller here. Submit the
   // next turn immediately, before any explicit Face pump, and let the normal
   // two-turn path below verify that it commits and remains usable.

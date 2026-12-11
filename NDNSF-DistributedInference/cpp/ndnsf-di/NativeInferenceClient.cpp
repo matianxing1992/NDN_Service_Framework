@@ -3162,6 +3162,8 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
           observed.payload = payload;
           observed.terminal = false;
           publishEvent(operation, std::move(observed), true);
+          if (operation->options.outputMode == FULL_WITH_PROGRESS)
+            return;
           std::string conversationId = "none";
           std::string contextEpoch = "none";
           std::size_t tokenIndex = 0;
@@ -3272,8 +3274,9 @@ needsProtectedInputPublication(const NativeInferenceHandle::Operation& operation
 {
   const auto limit = operation.options.maxInlineInputBytes;
   if (!limit) return false;
-  if (*limit == 0 || operation.options.stream || operation.options.generation ||
-      operation.options.conversation || !operation.runtime ||
+  if (*limit == 0 ||
+      (operation.options.stream && operation.options.outputMode != FULL_WITH_PROGRESS) ||
+      operation.options.generation || operation.options.conversation || !operation.runtime ||
       operation.runtime->automaticShapeSeedFactory || !input.repositoryReference.empty())
     throw std::invalid_argument("protected input offload requires an ordinary inline request");
   return input.payload.size() > *limit;
@@ -3630,6 +3633,69 @@ NativeRequestStatus NativeInferenceHandle::status() const
     catch (...) {}
   }
   return NativeRequestStatus::Failed;
+}
+
+RequestProgress
+NativeInferenceHandle::progress() const
+{
+  if (!m_operation)
+    throw NativeDiError("INVALID_HANDLE", "local", "handle", "native inference handle is empty");
+  RequestProgress snapshot;
+  {
+    std::lock_guard<std::mutex> lock(m_operation->mutex);
+    if (m_operation->maxGenerationTokens != 0) {
+      snapshot.completed = m_operation->acceptedTokenIds.size();
+      snapshot.total = m_operation->maxGenerationTokens;
+    }
+    switch (m_operation->phase) {
+      case DiRequestPhase::New:
+        return snapshot;
+      case DiRequestPhase::PreparingInput:
+        snapshot.phase = RequestPhase::PREPARING_INPUT;
+        return snapshot;
+      case DiRequestPhase::Requesting:
+        snapshot.phase = RequestPhase::DISCOVERING;
+        return snapshot;
+      case DiRequestPhase::Planning:
+        snapshot.phase = RequestPhase::PLANNING;
+        return snapshot;
+      case DiRequestPhase::Committed:
+        snapshot.phase = RequestPhase::AWAITING_EXECUTION;
+        if (m_operation->acceptedTerminalHint != "NONE")
+          snapshot.phase = RequestPhase::FINALIZING;
+        else if (!m_operation->acceptedTokenIds.empty())
+          snapshot.phase = RequestPhase::EXECUTING;
+        return snapshot;
+      case DiRequestPhase::Terminal:
+        break;
+    }
+  }
+
+  // The internal terminal phase fences callbacks. Core publishes the result after rollback.
+  // Read Core outside the request mutex, since Core's event gate takes both in the other order.
+  if (m_operation->coreState->isPending()) {
+    snapshot.phase = RequestPhase::FINALIZING;
+    return snapshot;
+  }
+  if (m_operation->coreState->succeeded()) {
+    snapshot.phase = RequestPhase::SUCCEEDED;
+    return snapshot;
+  }
+  snapshot.phase = RequestPhase::FAILED;
+  snapshot.failureCode = "NATIVE_REQUEST_FAILED";
+  snapshot.failureBoundary = "request";
+  if (const auto failure = m_operation->coreState->failure()) {
+    try {
+      std::rethrow_exception(failure);
+    }
+    catch (const NativeDiError& error) {
+      if (error.code() == "CANCELLED") snapshot.phase = RequestPhase::CANCELLED;
+      snapshot.failureCode = error.code();
+      snapshot.failureBoundary = error.boundary();
+    }
+    catch (...) {}
+  }
+  return snapshot;
 }
 
 NativeInferenceDiagnostics NativeInferenceHandle::diagnostics() const
@@ -4026,6 +4092,12 @@ NativeInferenceHandle NativeInferenceClient::requestImpl(
         throw NativeDiError("INVALID_GENERATION_OPTIONS", "local", "request",
                             "generation options require a TOKEN_STREAMING runtime contract");
     }
+    if (options.outputMode == FULL_WITH_PROGRESS &&
+        (!options.stream || options.stream->allowReplacement || options.stream->maxReplacements ||
+         options.generation || options.conversation ||
+         (requestContract && requestContract->generationMode == "TOKEN_STREAMING")))
+      throw NativeDiError("INVALID_STREAM_OPTIONS", "local", "request",
+                          "full-result progress requires a non-token stream without replacement");
     if (options.generation && !options.stream)
       throw NativeDiError("INVALID_GENERATION_OPTIONS", "local", "request",
                           "generation options require stream options");

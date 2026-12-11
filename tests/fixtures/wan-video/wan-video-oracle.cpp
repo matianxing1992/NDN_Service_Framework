@@ -1087,7 +1087,7 @@ validateCheckpoint(const fs::path& operation, const fs::path& referenceFile,
 template<typename CheckRoles>
 void
 validateFixtureClip(const fs::path& clip, const NativeJson& fixtureInput,
-                    const CheckRoles& checkRoles)
+                    const CheckRoles& checkRoles, bool providerLoop = false)
 {
   const auto redBias = fixtureInput.value("decoder_red_bias", 0.0);
   require(redBias == 0.0 || redBias == -0.25, "unknown fixture decoder weights");
@@ -1095,7 +1095,7 @@ validateFixtureClip(const fs::path& clip, const NativeJson& fixtureInput,
   const auto manifest = readJson(clip / "manifest.json");
   ClipVerifier verifier(clip, manifest);
   const auto& receipts = manifest.at("children");
-  require(receipts.size() == 9, "missing or surplus child requests");
+  require(receipts.size() == (providerLoop ? 4 : 9), "missing or surplus child requests");
   std::set<std::string> seenRequests;
   std::size_t child = 0;
   const auto bindChild = [&] (const std::string& phase, const std::string& input) {
@@ -1132,24 +1132,38 @@ validateFixtureClip(const fs::path& clip, const NativeJson& fixtureInput,
   constexpr std::array<int, 3> predictor{1, 2, 1}, corrector{0, 1, 2};
   std::array<std::uint8_t, 12> keyMask;
   keyMask.fill(1);
-  for (std::size_t index = 0; index < reference.steps.size(); ++index) {
-    const auto& step = reference.steps[index];
-    const std::array<std::int64_t, 1> timestep{step.timestep};
-    for (std::size_t branch = 0; branch < branches.size(); ++branch) {
-      const auto phase = "denoise/" + std::to_string(index) + "/" + branches[branch];
-      const auto binding = bindChild(phase, inputDigest({
-        {"latent", TensorElementType::Float32, latentShape, bytes<float>(latent)},
-        {"context", TensorElementType::Float32, {1, valid[branch], 2},
-                     bytes<float>(contexts[branch])},
-        {"timestep", TensorElementType::Int64, {1}, bytes<std::int64_t>(timestep)},
-        {"video-valid", TensorElementType::Bool, {1, 1, 1, 12}, keyMask}}));
-      verifier.tensor(phase, "prediction", latentShape, step.predictions[branch], 2e-6, 2e-6,
-                      binding);
+  if (providerLoop) {
+    const std::array<std::int64_t, 1> timestep{reference.steps.front().timestep};
+    const auto binding = bindChild("denoise/all", inputDigest({
+      {"latent", TensorElementType::Float32, latentShape, bytes<float>(latent)},
+      {"context", TensorElementType::Float32, {1, valid[0], 2}, bytes<float>(contexts[0])},
+      {"context-negative", TensorElementType::Float32, {1, valid[1], 2},
+       bytes<float>(contexts[1])},
+      {"timestep", TensorElementType::Int64, {1}, bytes<std::int64_t>(timestep)},
+      {"video-valid", TensorElementType::Bool, {1, 1, 1, 12}, keyMask}}));
+    latent = verifier.tensor("denoise/all", "latent", latentShape, reference.steps.back().latent,
+                             2e-6, 2e-6, binding);
+  }
+  else {
+    for (std::size_t index = 0; index < reference.steps.size(); ++index) {
+      const auto& step = reference.steps[index];
+      const std::array<std::int64_t, 1> timestep{step.timestep};
+      for (std::size_t branch = 0; branch < branches.size(); ++branch) {
+        const auto phase = "denoise/" + std::to_string(index) + "/" + branches[branch];
+        const auto binding = bindChild(phase, inputDigest({
+          {"latent", TensorElementType::Float32, latentShape, bytes<float>(latent)},
+          {"context", TensorElementType::Float32, {1, valid[branch], 2},
+                       bytes<float>(contexts[branch])},
+          {"timestep", TensorElementType::Int64, {1}, bytes<std::int64_t>(timestep)},
+          {"video-valid", TensorElementType::Bool, {1, 1, 1, 12}, keyMask}}));
+        verifier.tensor(phase, "prediction", latentShape, step.predictions[branch], 2e-6, 2e-6,
+                        binding);
+      }
+      latent = verifier.tensor("latent/" + std::to_string(index), "latent", latentShape, step.latent,
+                               2e-6, 2e-6, {{"timestep", step.timestep},
+                                {"predictor_order", predictor[index]},
+                                {"corrector_order", corrector[index]}});
     }
-    latent = verifier.tensor("latent/" + std::to_string(index), "latent", latentShape, step.latent,
-                             2e-6, 2e-6, {{"timestep", step.timestep},
-                              {"predictor_order", predictor[index]},
-                              {"corrector_order", corrector[index]}});
   }
   const auto binding = bindChild("decode", inputDigest({
     {"latent-clip", TensorElementType::Float32, latentShape, bytes<float>(latent)}}));
@@ -1284,10 +1298,42 @@ validate(const fs::path& operation, const fs::path& fixtureFile)
   const auto& mode = fixtureInput.at("modes").at(deployment.substr(10));
   const auto& placement = requester.at("fixed_placement").at("role_providers");
   const fs::path clip = options.at("output_directory").get<std::string>();
-  require(observed.requests.size() == 9, "missing or surplus Provider requests");
+  const bool providerLoop = options.value("single_request", false);
+  require(observed.requests.size() == (providerLoop ? 4 : 9),
+          "missing or surplus Provider requests");
   validateFixtureClip(clip, fixtureInput, [&](const auto& phase, const auto& receipt) {
     verifyRoles(phase, receipt, mode, placement, observed);
-  });
+  }, providerLoop);
+  if (providerLoop) {
+    const auto manifest = readJson(clip / "manifest.json");
+    const auto appId = options.at("generation_id");
+    require(manifest.at("request_id") == appId, "clip request identity");
+    std::ifstream log(root / "requester.log");
+    require(log.is_open(), "Provider loop Requester progress log missing");
+    constexpr std::string_view prefix = "NATIVE_REQUEST_PROGRESS ";
+    const auto total = options.at("steps").get<std::uint64_t>();
+    auto completed = std::uint64_t{0};
+    bool observedInFlight = false;
+    bool terminal = false;
+    std::string line;
+    while (std::getline(log, line)) {
+      if (line.compare(0, prefix.size(), prefix) != 0)
+        continue;
+      const auto row = nativeParseJson(line.substr(prefix.size()));
+      require(!terminal && row.at("requestId") == appId && row.at("total") == total,
+              "Provider loop progress identity, count, or terminal ordering");
+      const auto phase = row.at("phase").get<std::string>();
+      const auto next = row.at("completed").get<std::uint64_t>();
+      require(next >= completed && next <= total, "Provider loop progress regressed");
+      completed = next;
+      observedInFlight |= phase == "EXECUTING" && completed > 0 && completed < total;
+      if (row.at("boundary") == "wan-result") {
+        require(phase == "SUCCEEDED" && completed == total, "Provider loop terminal failure");
+        terminal = true;
+      }
+    }
+    require(observedInFlight && terminal, "Provider loop live progress or terminal missing");
+  }
   require(observed.requests.empty(), "unmatched Provider requests");
   std::cout << deployment << " verified, boot=" << state.at("boot_id") << '\n';
 }

@@ -126,7 +126,7 @@ struct RequestOptions
   /** Optional request-owned observations; has no protocol or cache authority. */
   std::shared_ptr<class NativeWorkStatistics> workStatistics;
   /** Publish larger encoded inputs as service-protected Data for this request.
-   * Applies to ordinary non-streaming requests using Input::inlineBytes.
+   * Applies to full-result requests using Input::inlineBytes, with or without progress.
    */
   std::optional<std::size_t> maxInlineInputBytes;
   /** Require a signed segment manifest for every multi-segment remote tensor. */
@@ -232,6 +232,8 @@ public:
   RequestHandle() = default;
   std::string id() const;
   RequestStatus status() const;
+  /** Observe progress without consuming stream events or waiting for completion. */
+  RequestProgress progress() const;
   Result result() const;
   Result result(std::chrono::milliseconds timeout) const;
   Result wait() const { return result(); }

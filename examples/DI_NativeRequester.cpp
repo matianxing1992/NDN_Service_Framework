@@ -80,6 +80,45 @@ constexpr std::uint64_t MAX_NATIVE_INPUT_BYTES = 16 * 1024 * 1024;
 static_assert(std::atomic<std::sig_atomic_t>::is_always_lock_free);
 std::atomic<std::sig_atomic_t> interrupted{0};
 
+std::string_view
+requestPhaseName(RequestPhase phase)
+{
+  switch (phase) {
+    case RequestPhase::QUEUED: return "QUEUED";
+    case RequestPhase::PREPARING_INPUT: return "PREPARING_INPUT";
+    case RequestPhase::DISCOVERING: return "DISCOVERING";
+    case RequestPhase::PLANNING: return "PLANNING";
+    case RequestPhase::AWAITING_EXECUTION: return "AWAITING_EXECUTION";
+    case RequestPhase::EXECUTING: return "EXECUTING";
+    case RequestPhase::FINALIZING: return "FINALIZING";
+    case RequestPhase::SUCCEEDED: return "SUCCEEDED";
+    case RequestPhase::FAILED: return "FAILED";
+    case RequestPhase::CANCELLED: return "CANCELLED";
+  }
+  return "UNKNOWN";
+}
+
+void
+logRequestProgress(const std::string& requestId, const RequestProgress& progress,
+                   const char* boundary)
+{
+  NativeJson snapshot = {{"requestId", requestId}, {"boundary", boundary},
+    {"phase", requestPhaseName(progress.phase)},
+    {"completed", progress.completed ? NativeJson(*progress.completed) : NativeJson(nullptr)},
+    {"total", progress.total ? NativeJson(*progress.total) : NativeJson(nullptr)}};
+  if (!progress.failureCode.empty()) {
+    snapshot["failureCode"] = progress.failureCode;
+    snapshot["failureBoundary"] = progress.failureBoundary;
+  }
+  std::cout << "NATIVE_REQUEST_PROGRESS " << nativeCanonicalJson(snapshot) << std::endl;
+}
+
+void
+logRequestProgress(const RequestHandle& handle, const char* boundary)
+{
+  logRequestProgress(handle.id(), handle.progress(), boundary);
+}
+
 void
 onSignal(int)
 {
@@ -793,7 +832,6 @@ writeWanClip(const std::filesystem::path& destination, std::uint32_t framesPerSe
     observe = [&](const std::string& phase, const NamedTensorView& tensor,
                   const wan::WanChildReceipt* child,
                   const std::optional<wan::WanSamplingReceipt>& sample) {
-      current();
       const auto wire = encodeTensorBundleViews({tensor});
       if (wire.size() > traceMaxBytes - traceBytes)
         throw std::runtime_error("Wan fixture trace exceeded its byte budget");
@@ -840,6 +878,7 @@ writeWanClip(const std::filesystem::path& destination, std::uint32_t framesPerSe
       {"width", result.framesHeightWidth[2]}, {"bytes", written},
       {"first_pts", 0}, {"time_base", {1, framesPerSecond}}, {"ticks_per_frame", 1},
       {"digest", "sha256:" + ndn::toHex(*frameDigest.computeDigest(), false)},
+      {"request_id", result.requestId},
       {"initial_latent_digest", result.initialLatentDigest}, {"children", std::move(children)}};
     if (traceMaxBytes != 0) {
       clip["fixture_trace"] = std::move(trace);
@@ -951,36 +990,91 @@ runWanRequester(const ptree& config, const std::filesystem::path& base, Runtime&
     if (std::chrono::steady_clock::now() >= options.deadline)
       throw DiError("WAN_GENERATION_TIMEOUT", "local", "wan-generation", "deadline expired");
   };
-  const auto denoiser = prepareWanComponent(user, "wan-denoiser",
-    componentConfigs.at("wan-denoiser"), target, preparationTimeout, options.deadline,
-    runtime, current);
-  const auto decoder = prepareWanComponent(user, "wan-decoder",
-    componentConfigs.at("wan-decoder"), target, preparationTimeout, options.deadline,
-    runtime, current);
-  writeWanClip(destination, framesPerSecond, current, traceMaxBytes,
-               [&](const wan::WanRgb24Sink& sink, const wan::WanTensorObserver& observe) {
-    std::optional<wan::WanGenerationResult> result;
-    std::exception_ptr failure;
+  RequestProgress progress{RequestPhase::PREPARING_INPUT, 0, options.steps, {}, {}};
+  logRequestProgress(options.generationId, progress, "wan-progress");
+  bool closing = false;
+  const auto drain = [&](std::chrono::seconds budget) {
+    closing = true;
+    runtime.close();
+    if (!runtime.drain(budget))
+      throw DiError("WAN_GENERATION_DRAIN_TIMEOUT", "local", "wan-cleanup",
+                    "runtime did not drain");
+  };
+  // Prepared models retain their native clients through the cleanup barrier.
+  std::optional<PreparedModel> denoiser;
+  std::optional<PreparedModel> decoder;
+  try {
+    denoiser.emplace(prepareWanComponent(user, "wan-denoiser",
+      componentConfigs.at("wan-denoiser"), target, preparationTimeout, options.deadline,
+      runtime, current));
+    decoder.emplace(prepareWanComponent(user, "wan-decoder",
+      componentConfigs.at("wan-decoder"), target, preparationTimeout, options.deadline,
+      runtime, current));
+    writeWanClip(destination, framesPerSecond, current, traceMaxBytes,
+                 [&](const wan::WanRgb24Sink& sink, const wan::WanTensorObserver& observe) {
+      wan::WanGenerationHandle video(user, textEncoder, *denoiser, *decoder,
+                                    prompts[0], prompts[1], options, sink, observe);
+      for (;;) {
+        if (interrupted)
+          video.cancel();
+        const auto next = video.progress();
+        if ((next.phase == RequestPhase::EXECUTING ||
+             next.phase == RequestPhase::FINALIZING) &&
+            (progress.phase != next.phase || progress.completed != next.completed)) {
+          progress = next;
+          logRequestProgress(options.generationId, progress, "wan-progress");
+        }
+        std::optional<wan::WanGenerationResult> result;
+        try {
+          result.emplace(video.result(Milliseconds{10}));
+        }
+        catch (const DiError& error) {
+          if (error.code() == "LOCAL_WAIT_TIMEOUT")
+            continue;
+          progress = video.progress();
+          throw;
+        }
+        catch (...) {
+          progress = video.progress();
+          throw;
+        }
+        progress = video.progress();
+        progress.phase = RequestPhase::FINALIZING;
+        drain(std::chrono::seconds(5));
+        return std::move(*result);
+      }
+    });
+  }
+  catch (...) {
     try {
-      result.emplace(wan::runWanGeneration(user, textEncoder, denoiser, decoder,
-                                            prompts[0], prompts[1], options, sink, current, observe));
+      throw;
+    }
+    catch (const DiError& error) {
+      progress.phase = error.code() == "WAN_GENERATION_CANCELLED"
+                         ? RequestPhase::CANCELLED : RequestPhase::FAILED;
+      progress.failureCode = error.code();
+      progress.failureBoundary = error.boundary();
     }
     catch (...) {
-      failure = std::current_exception();
+      if (progress.failureCode.empty()) {
+        progress.failureCode = "WAN_CLIP_DELIVERY_FAILED";
+        progress.failureBoundary = "wan-clip";
+      }
+      progress.phase = RequestPhase::FAILED;
     }
-    runtime.close();
-    try {
-      const auto drainBudget = failure ? std::chrono::seconds(6) : std::chrono::seconds(5);
-      if (!runtime.drain(drainBudget))
-        throw std::runtime_error("WAN_GENERATION_DRAIN_TIMEOUT");
+    if (!closing) {
+      try {
+        drain(std::chrono::seconds(6));
+      }
+      catch (const std::exception& error) {
+        std::cerr << "Wan request cleanup: " << error.what() << '\n';
+      }
     }
-    catch (const std::exception& error) {
-      if (!failure) throw;
-      std::cerr << "Wan request cleanup: " << error.what() << '\n';
-    }
-    if (failure) std::rethrow_exception(failure);
-    return std::move(*result);
-  });
+    logRequestProgress(options.generationId, progress, "wan-result");
+    throw;
+  }
+  progress.phase = RequestPhase::SUCCEEDED;
+  logRequestProgress(options.generationId, progress, "wan-result");
   return 0;
 }
 
@@ -1957,6 +2051,8 @@ run(int argc, char** argv, bool& drainFailed)
 
     const auto cancelAndDrain = [&] {
       handle.cancel();
+      if (diagnosticOutputEnabled())
+        logRequestProgress(handle, "cancel");
       if (!runtimeGuard.close(std::chrono::seconds(6)))
         throw std::runtime_error("NATIVE_REQUEST_CANCEL_DRAIN_TIMEOUT");
       std::cout << "NATIVE_REQUEST_CANCEL_DRAINED request=" << handle.id() << std::endl;
@@ -2054,6 +2150,7 @@ run(int argc, char** argv, bool& drainFailed)
           lastTokenEmittedSteadyNs = emitted;
         }
         if (firstEvent && diagnosticOutputEnabled()) {
+          logRequestProgress(handle, "first-token");
           std::cout << "NATIVE_STREAM_FIRST_EVENT index=" << turnIndex
                     << " request=" << handle.id() << std::endl;
           std::cout << "NATIVE_STREAM_FIRST_EVENT_STATUS="
@@ -2094,6 +2191,8 @@ run(int argc, char** argv, bool& drainFailed)
         }
       }
     }
+    if (diagnosticOutputEnabled())
+      logRequestProgress(handle, "result");
     if (streaming && !terminalSeen)
       throw std::runtime_error("NATIVE_STREAM_ORACLE_FAILED: terminal event missing");
     validateStreamOracle(config, result, observedEvents);

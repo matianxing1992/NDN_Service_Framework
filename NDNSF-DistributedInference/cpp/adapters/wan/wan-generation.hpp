@@ -7,6 +7,7 @@
 #include <array>
 #include <chrono>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -72,6 +73,7 @@ using WanTensorObserver = std::function<void(const std::string&, const NamedTens
 
 struct WanGenerationResult
 {
+  std::string requestId;
   std::array<std::int64_t, 3> framesHeightWidth{};
   std::uint64_t rgb24Bytes = 0;
   std::string initialLatentDigest;
@@ -99,6 +101,32 @@ planWanGenerationTraceBytes(const WanGenerationOptions& options,
 
 /** The sink consumes each RGB24 chunk before returning. The view is borrowed. */
 using WanRgb24Sink = std::function<void(ndn::span<const std::uint8_t>)>;
+
+/** Own one complete video request and its dedicated blocking continuation.
+ * Sink and trace callbacks execute on that continuation. They must return
+ * promptly and must not wait on or destroy this handle.
+ */
+class WanGenerationHandle
+{
+public:
+  WanGenerationHandle(User user, PreparedModel textEncoder, PreparedModel denoiser,
+                      PreparedModel decoder, WanPromptTokens positive, WanPromptTokens negative,
+                      WanGenerationOptions options, WanRgb24Sink sink,
+                      WanTensorObserver observe = {});
+  WanGenerationHandle(WanGenerationHandle&&) noexcept;
+  WanGenerationHandle& operator=(WanGenerationHandle&&) noexcept;
+  ~WanGenerationHandle();
+
+  std::string id() const;
+  RequestProgress progress() const;
+  WanGenerationResult result(std::chrono::milliseconds timeout) const;
+  void cancel() const;
+
+private:
+  struct Operation;
+  Operation& operation() const;
+  std::unique_ptr<Operation> m_operation;
+};
 
 void
 writeWanRgb24(ndn::span<const std::uint8_t> planarRgb, const WanRgb24Sink& sink,

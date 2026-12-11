@@ -71,7 +71,7 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
             local_gpu_device=None,
             slurm_placement=None, proportional_layout=False, chunked_vae=False,
             child_timeout_ms=None, generation_timeout_ms=None, mixed_backend=False,
-            single_gpu_layout=None):
+            single_gpu_layout=None, denoise_loop=False):
     if exact_packet_disk_mib is None:
         exact_packet_disk_mib = 0
         if checkpoint_workload and mode != 'single':
@@ -450,7 +450,7 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
     # sides then read the same generation block: the requester sends one call
     # and the DiT Provider loops with exactly these parameters, so the deployed
     # configuration (not an environment variable) decides the schedule.
-    if catalogs['dit'][0].get('denoise_loop'):
+    if denoise_loop or catalogs['dit'][0].get('denoise_loop'):
         wan['single_request'] = True
         loop = dict(steps=int(wan['steps']), guidance=float(wan['guidance']),
                     shift=float(wan['shift']))
@@ -640,6 +640,8 @@ def main():
                         help='require UMT5 roles on a CPU Provider and DiT/VAE roles on CUDA')
     parser.add_argument('--single-gpu-layout', choices=('pp', 'tp', 'pp-tp', 'tp-pp'),
                         help='choose the local DiT cut in the tiny single-provider fixture')
+    parser.add_argument('--denoise-loop', action='store_true',
+                        help='run the toy DiT schedule in one full-graph Provider request')
     parser.add_argument('--local-gpu-device', type=int,
                         help='assign this local CUDA device to the DiT/VAE Providers')
     parser.add_argument('--slurm-placement', type=Path,
@@ -669,6 +671,9 @@ def main():
         parser.error('--wire-320p applies only to the generated tiny fixture')
     if args.mode == 'single' and args.tile_dit:
         parser.error('--tile-dit requires a split layout')
+    if args.denoise_loop and (args.checkpoint_workload or args.mode != 'single' or
+                              args.single_gpu_layout):
+        parser.error('--denoise-loop requires a generated single-provider full graph')
     if args.single_gpu_layout and (args.checkpoint_workload or args.mode != 'single'):
         parser.error('--single-gpu-layout requires a generated single-provider fixture')
     if args.chunked_vae and (args.checkpoint_workload or args.tile_dit or
@@ -750,7 +755,7 @@ def main():
                       placement,
                       args.proportional_layout, args.chunked_vae,
                       args.child_timeout_ms, args.generation_timeout_ms,
-                      args.mixed_backend, args.single_gpu_layout))
+                      args.mixed_backend, args.single_gpu_layout, args.denoise_loop))
 
 
 if __name__ == '__main__':

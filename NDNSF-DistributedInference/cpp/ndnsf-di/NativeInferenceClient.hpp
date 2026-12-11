@@ -4,6 +4,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeConversationCoordinator.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/PreparedModelTypes.hpp"
 #include "ndn-service-framework/InvocationStream.hpp"
 #include "ndn-service-framework/OperationState.hpp"
 
@@ -167,6 +168,7 @@ public:
   // request, an in-flight turn, or a failed/cancelled turn has no checkpoint.
   std::optional<std::string> conversationCheckpoint() const;
   NativeRequestStatus status() const;
+  RequestProgress progress() const;
   NativeInferenceResult result(std::chrono::milliseconds waitTimeout) const;
   NativeInferenceDiagnostics diagnostics() const;
   void cancel();

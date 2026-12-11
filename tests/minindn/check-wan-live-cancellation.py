@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check cancellation and expiry at the installed Wan Requester boundary."""
+"""Check cancellation, expiry, and clip commit at the installed Wan Requester boundary."""
 import argparse
 import json
 import os
@@ -122,7 +122,7 @@ def main():
     parser.add_argument('--cluster-cli', type=Path, help='installed ndnsf-di host launcher')
     input_group = parser.add_mutually_exclusive_group(required=True)
     input_group.add_argument('--warm-deployment', type=Path,
-                             help='completed warm TP deployment')
+                             help='completed warm Wan fixture deployment')
     input_group.add_argument('--source-deployment', type=Path,
                              help='fresh source-mode deployment; cancel when its journal is created')
     parser.add_argument('--logs', type=Path, required=True, help='fresh log directory')
@@ -131,28 +131,46 @@ def main():
                              help='hold the first negative DiT request across the deadline')
     fault_group.add_argument('--cancel-after-publication', action='store_true',
                              help='cancel after the first DiT stores a signed exact object')
+    fault_group.add_argument('--cancel-after-first-step', action='store_true',
+                             help='cancel after step zero, during the next DiT request')
+    fault_group.add_argument('--fail-clip-commit', action='store_true',
+                             help='occupy the destination during the final decode request')
     args = parser.parse_args()
     args.cluster_cli = (args.cluster_cli or args.prefix / 'libexec/ndnsf-python/bin/ndnsf-di')
     args.cluster_cli = args.cluster_cli.resolve(strict=True)
     if args.source_deployment:
-        if args.expire_inflight or args.cancel_after_publication:
+        if (args.expire_inflight or args.cancel_after_publication or
+                args.cancel_after_first_step or args.fail_clip_commit):
             parser.error('source preparation cancellation does not select an inference fault')
         check_preparation_cancellation(args)
         return
 
     warm = args.warm_deployment.resolve(strict=True)
-    tp = warm.parent
+    run_root = warm.parent
     prefix = args.prefix.resolve(strict=True)
     raw = json.loads(warm.read_text())
-    require(raw['deployment_id'] == 'wan-video-tp' and
+    allowed = (('wan-video-single', 'wan-video-tp')
+               if args.cancel_after_first_step or args.fail_clip_commit else ('wan-video-tp',))
+    require(raw['deployment_id'] in allowed and
             raw['requester']['model_input']['mode'] in ('source-cache', 'stored'),
-            'expected a completed warm TP deployment')
+            'expected a completed warm deployment for the selected fault')
     args.logs.mkdir(mode=0o700)
     logs = args.logs.resolve()
     run_name = logs.name
     gen = raw['requester']['wan_generation']
     fault = 'expired' if args.expire_inflight else 'cancelled'
+    if args.fail_clip_commit:
+        fault = 'commit-conflict'
     child_number = 4 if args.expire_inflight else 3
+    if args.cancel_after_first_step:
+        require(raw['requester'].get('test_wan_fixture_trace') and
+                not gen.get('single_request') and gen['steps'] >= 2,
+                'step cancellation requires the multi-step fixture trace')
+        # The first two children encode text and the next two complete step zero.
+        child_number = 5
+    if args.fail_clip_commit:
+        require(not gen.get('single_request'), 'commit conflict requires the stepped fixture')
+        child_number = 2 + 2 * gen['steps'] + 1
     if args.cancel_after_publication:
         providers = [actor for actor in raw['actors'] if actor['kind'] == 'provider']
         require(len(providers) == 2 and all(
@@ -162,13 +180,13 @@ def main():
         require(raw['requester'].get('test_wan_fixture_trace'),
                 'expiry check requires the existing fixture trace')
         gen['timeout_ms'] = 30_000
-    destination = tp / 'evidence' / f'clip-{fault}-{run_name}'
+    destination = run_root / 'evidence' / f'clip-{fault}-{run_name}'
     gen['output_directory'] = str(destination)
     gen['generation_id'] += f'-{fault}-{run_name}'
-    source = tp / f'deployment-{fault}-{run_name}.json'
+    source = run_root / f'deployment-{fault}-{run_name}.json'
     with source.open('x') as stream:
         json.dump(raw, stream, sort_keys=True)
-    state_path = tp / raw['storage']['state_root'] / raw['deployment_id'] / 'state.json'
+    state_path = run_root / raw['storage']['state_root'] / raw['deployment_id'] / 'state.json'
     old_boot = json.loads(state_path.read_text())['boot_id']
     command = [str(args.cluster_cli), 'cluster']
     config = ['--config', str(source)]
@@ -179,6 +197,7 @@ def main():
     up = subprocess.Popen(command + ['up'] + config + ['--timing', '--timeout', '120'],
                           stdout=up_log, stderr=subprocess.STDOUT, cwd=logs)
     paused = None
+    occupied_destination = False
     try:
         deadline = time.monotonic() + 75
         injected = None
@@ -208,7 +227,14 @@ def main():
                             continue
                     proof = actor['proof']
                     requester_state(proof, prefix)
-                    if args.expire_inflight:
+                    if args.cancel_after_first_step:
+                        traces = list(destination.parent.glob(destination.name + '-*/trace-4.bundle'))
+                        require(len(traces) == 1 and traces[0].stat().st_size > 0,
+                                'first completed sampler step was not recorded')
+                    if args.fail_clip_commit:
+                        destination.mkdir(mode=0o700)
+                        occupied_destination = True
+                    elif args.expire_inflight:
                         os.kill(proof['pid'], signal.SIGSTOP)
                         paused = proof
                     else:
@@ -218,6 +244,8 @@ def main():
                                     timestamp_ns=time.time_ns())
                     if publication is not None:
                         injected['retained_publication'] = publication
+                    if args.cancel_after_first_step:
+                        injected['completed_sampler_steps'] = 1
                     break
             except (FileNotFoundError, ProcessLookupError):
                 pass
@@ -251,22 +279,63 @@ def main():
         issued = {int(match.group(2)) for match in issued if match is not None}
         require(issued == set(range(1, child_number + 1)),
                 f'unexpected submitted child requests: {sorted(issued)}')
-        expected = (('WAN_GENERATION_TIMEOUT', 'NATIVE_REQUEST_TIMEOUT')
-                    if args.expire_inflight else ('WAN_GENERATION_CANCELLED',))
-        failures = [line for line in lines if 'NATIVE_REQUEST_STAGE_FAILED code=' in line]
-        require(failures and failures[0].split('code=', 1)[1].split()[0] in expected,
-                f'wrong first failure: {failures[:1]}')
+        if args.fail_clip_commit:
+            failures = [line for line in lines
+                        if 'Wan clip output directory could not be committed' in line]
+            require(failures, 'the owned requester did not fail at clip commit')
+        else:
+            expected = (('WAN_GENERATION_TIMEOUT', 'NATIVE_REQUEST_TIMEOUT')
+                        if args.expire_inflight else ('WAN_GENERATION_CANCELLED',))
+            failures = [line for line in lines if 'NATIVE_REQUEST_STAGE_FAILED code=' in line]
+            require(failures and failures[0].split('code=', 1)[1].split()[0] in expected,
+                    f'wrong first failure: {failures[:1]}')
         request_field = 'requestId=' + injected['request_id'] + ' '
         child_events = [line for line in lines if request_field in line]
-        require(not any('event=CALLBACK_FIRED' in line for line in child_events),
-                'the selected child delivered a result')
-        if not args.expire_inflight:
-            require(any('event=CANCELLED_OR_DROPPED' in line for line in child_events),
-                    'the selected child did not reach the Core cancellation boundary')
+        if args.fail_clip_commit:
+            require(any('event=CALLBACK_FIRED' in line for line in child_events),
+                    'the decode child did not deliver a result before clip commit')
+        else:
+            require(not any('event=CALLBACK_FIRED' in line for line in child_events),
+                    'the selected child delivered a result')
+            if not args.expire_inflight:
+                require(any('event=CANCELLED_OR_DROPPED' in line for line in child_events),
+                        'the selected child did not reach the Core cancellation boundary')
+            if args.cancel_after_first_step:
+                receipts = [re.search(r' expected=(\d+) fenced=(\d+) drained=(\d+)$', line)
+                            for line in child_events
+                            if 'NDNSF_DI_NATIVE_CANCELLATION_RECEIPT' in line]
+                require(any(receipt and int(receipt[1]) > 0 and
+                            receipt[1] == receipt[2] == receipt[3] for receipt in receipts),
+                        'the active child has no complete Provider cancellation receipt')
+        if args.cancel_after_first_step or args.fail_clip_commit:
+            progress_prefix = 'NATIVE_REQUEST_PROGRESS '
+            snapshots = [json.loads(line[len(progress_prefix):]) for line in lines
+                         if line.startswith(progress_prefix)]
+            wan_snapshots = [row for row in snapshots if row['boundary'].startswith('wan-')]
+            require(wan_snapshots and all(row['requestId'] == gen['generation_id']
+                                          for row in wan_snapshots),
+                    'Wan progress changed its application request identity')
+            terminal_progress = [row for row in wan_snapshots
+                                 if row['phase'] in ('SUCCEEDED', 'FAILED', 'CANCELLED')]
+            require(len(terminal_progress) == 1 and
+                    terminal_progress[0]['boundary'] == 'wan-result' and
+                    terminal_progress[0]['phase'] ==
+                    ('FAILED' if args.fail_clip_commit else 'CANCELLED') and
+                    terminal_progress[0]['completed'] ==
+                    (gen['steps'] if args.fail_clip_commit else 1) and
+                    terminal_progress[0]['total'] == gen['steps'] and
+                    terminal_progress[0].get('failureCode') ==
+                    ('WAN_CLIP_DELIVERY_FAILED' if args.fail_clip_commit
+                     else 'WAN_GENERATION_CANCELLED'),
+                    f'wrong Wan application terminal snapshot: {terminal_progress}')
         staging = any(path.name.startswith(destination.name + '-')
                       for path in destination.parent.iterdir())
-        require(not destination.exists() and not staging,
-                'cancelled execution exposed clip output or left staging files')
+        if args.fail_clip_commit:
+            require(destination.is_dir() and not any(destination.iterdir()),
+                    'clip commit changed the competing destination')
+        else:
+            require(not destination.exists(), 'cancelled execution exposed clip output')
+        require(not staging, 'failed execution left clip staging files')
         require(terminal['boot_id'] == injected['boot'] and terminal['requester']['exit_code'] != 0,
                 'the injected requester did not fail')
         cleanup = terminal['cleanup'] + terminal['facility']['cleanup']
@@ -276,7 +345,7 @@ def main():
         require(len(terminal['cleanup']) == len(expected_actors) and
                 {row['id'] for row in terminal['cleanup']} == expected_actors and
                 len(terminal['facility']['cleanup']) == len(raw['nodes']),
-                'incomplete TP deployment cleanup')
+                'incomplete Wan deployment cleanup')
         require(all(row['forced'] is False and row['status'] == 'ZERO'
                     for row in cleanup) and
                 not terminal['facility']['remaining_interfaces'] and
@@ -295,6 +364,8 @@ def main():
         with (logs / 'down.log').open('x') as stream:
             subprocess.run(command + ['down'] + config + ['--timeout', '30'], stdout=stream,
                            stderr=subprocess.STDOUT, cwd=logs, timeout=65, check=True)
+        if occupied_destination:
+            destination.rmdir()
 
 if __name__ == '__main__':
     main()
