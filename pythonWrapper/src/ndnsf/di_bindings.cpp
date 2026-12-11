@@ -429,6 +429,25 @@ bindDistributedInference(py::module_& module)
     .value("FAILED", di::RequestStatus::Failed)
     .value("CANCELLED", di::RequestStatus::Cancelled);
 
+  py::enum_<di::RequestPhase>(module, "RequestPhase")
+    .value("QUEUED", di::RequestPhase::QUEUED)
+    .value("PREPARING_INPUT", di::RequestPhase::PREPARING_INPUT)
+    .value("DISCOVERING", di::RequestPhase::DISCOVERING)
+    .value("PLANNING", di::RequestPhase::PLANNING)
+    .value("AWAITING_EXECUTION", di::RequestPhase::AWAITING_EXECUTION)
+    .value("EXECUTING", di::RequestPhase::EXECUTING)
+    .value("FINALIZING", di::RequestPhase::FINALIZING)
+    .value("SUCCEEDED", di::RequestPhase::SUCCEEDED)
+    .value("FAILED", di::RequestPhase::FAILED)
+    .value("CANCELLED", di::RequestPhase::CANCELLED);
+
+  py::class_<di::RequestProgress>(module, "RequestProgress")
+    .def_readonly("phase", &di::RequestProgress::phase)
+    .def_readonly("completed", &di::RequestProgress::completed)
+    .def_readonly("total", &di::RequestProgress::total)
+    .def_readonly("failure_code", &di::RequestProgress::failureCode)
+    .def_readonly("failure_boundary", &di::RequestProgress::failureBoundary);
+
   py::class_<di::ModelRegistration>(module, "ModelRegistration")
     .def(py::init<>())
     .def_readwrite("key", &di::ModelRegistration::key)
@@ -653,6 +672,7 @@ bindDistributedInference(py::module_& module)
   py::class_<di::RequestHandle>(module, "RequestHandle")
     .def_property_readonly("id", &di::RequestHandle::id)
     .def_property_readonly("status", &di::RequestHandle::status)
+    .def_property_readonly("progress", &di::RequestHandle::progress)
     .def_property_readonly("status_name", [] (const di::RequestHandle& handle) {
       switch (handle.status()) {
         case di::RequestStatus::Pending: return std::string("PENDING");

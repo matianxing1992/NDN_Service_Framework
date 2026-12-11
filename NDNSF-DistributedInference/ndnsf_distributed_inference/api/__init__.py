@@ -51,6 +51,9 @@ if _native is not None and hasattr(_native, "Runtime"):
     PreparationStatus = _native.PreparationStatus
     PreparationOrigin = _native.PreparationOrigin
     RequestStatus = _native.RequestStatus
+    if hasattr(_native, "RequestProgress"):
+        RequestPhase = _native.RequestPhase
+        RequestProgress = _native.RequestProgress
     ModelRegistration = _native.ModelRegistration
     RuntimeConfig = _native.RuntimeConfig
     PrepareOptions = _native.PrepareOptions
@@ -126,3 +129,5 @@ if _native is not None and hasattr(_native, "Runtime"):
         "events_async", "next_event", "preparation_result", "prepare", "request_result",
         "runtime_enter", "runtime_exit",
     ]
+    if hasattr(_native, "RequestProgress"):
+        __all__ += ["RequestPhase", "RequestProgress"]
