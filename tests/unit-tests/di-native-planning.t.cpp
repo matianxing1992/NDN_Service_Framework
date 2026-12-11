@@ -2542,6 +2542,7 @@ BOOST_AUTO_TEST_CASE(OnnxSourceHybridPlanPreparesTransformedRoles)
   NativeCanonicalSource source;
   source.modelBytes.assign(std::istreambuf_iterator<char>(file), {});
   auto descriptor = model("fixture", "ConvBypass", digest("conv-bypass-placeholder"));
+  descriptor.adapter.backends = {"onnxruntime-cpu"};
   NativeAssemblyControl control{std::chrono::steady_clock::now() + std::chrono::seconds(30),
     [] {}, 4 * 1024 * 1024, 4 * 1024 * 1024};
   const auto inspected = inspectNativeOnnxSourceGraph(source, descriptor, control);
@@ -3909,7 +3910,8 @@ BOOST_AUTO_TEST_CASE(NativeOnnxSourceTransformShardsBothFfnProjections)
   external.mutable_node()->DeleteSubrange(1, 1);
   external.mutable_node(1)->set_input(0, "expanded");
   external.mutable_initializer()->DeleteSubrange(2, 1);
-  constexpr std::uint64_t EXTENT = 524296;
+  // The contiguous down-projection slice crosses the source read window.
+  constexpr std::uint64_t EXTENT = NativeCanonicalMaterialBundleMaxBytes / 8 + 8;
   constexpr auto HALF = EXTENT / 2;
   constexpr auto MATRIX1_BYTES = 3 * EXTENT * 4;
   const auto setStorage = [&] (int index, std::uint64_t start, std::uint64_t length) {
@@ -3947,7 +3949,7 @@ BOOST_AUTO_TEST_CASE(NativeOnnxSourceTransformShardsBothFfnProjections)
       BOOST_CHECK_EQUAL(offset, expected);
       return std::vector<std::uint8_t>(length, 11);
     }, [&] (const auto& bytes) { emitted += bytes.size(); });
-  BOOST_CHECK_EQUAL(largestRead, 1U << 20);
+  BOOST_CHECK_EQUAL(largestRead, NativeCanonicalMaterialBundleMaxBytes);
   BOOST_CHECK_EQUAL(emitted, UP_BYTES + HALF * 4 * 4);
   BOOST_CHECK_EQUAL(streamed.graph().initializer(0).external_data(1).value(), "0");
   BOOST_CHECK_EQUAL(streamed.graph().initializer(1).external_data(1).value(),
@@ -3988,6 +3990,7 @@ BOOST_AUTO_TEST_CASE(NativeOnnxSourceTransformShardsBothFfnProjections)
   const auto modelWire = source.SerializeAsString();
   canonicalSource.modelBytes.assign(modelWire.begin(), modelWire.end());
   auto descriptor = model("fixture", "PairedFFN", digest("ffn-placeholder"));
+  descriptor.adapter.backends = {"onnxruntime-cpu"};
   NativeAssemblyControl control{std::chrono::steady_clock::now() + std::chrono::seconds(30),
     [] {}, 4 * 1024 * 1024, 4 * 1024 * 1024};
   const auto inspected = inspectNativeOnnxSourceGraph(canonicalSource, descriptor, control);
